@@ -170,18 +170,76 @@ fn nic_needs_the_pci_configuration_device() {
     );
 }
 
+fn linux_nic_config() -> FirmwareBoardConfig {
+    FirmwareBoardConfig {
+        nic: Some(NicConfig { mac: GUEST_MAC }),
+        ..linux_config()
+    }
+}
+
+/// ISSUE-702: the OS profile of a ROM board (`linux_profile`, the unified loop) takes the NIC.
 #[test]
-fn nic_is_refused_with_the_linux_profile_until_its_loops_serve_it() {
-    let config = FirmwareBoardConfig {
-        linux_profile: true,
-        acpi_pm: true,
-        acpi_tables: true,
-        ..nic_config()
-    };
+fn nic_is_accepted_with_the_linux_profile_on_a_rom_board() {
+    let board = load_firmware_image(&minor2_image(&[0xf4]), &linux_nic_config()).unwrap();
+    assert!(board.nic().is_some());
+}
+
+/// ISSUE-702, end to end on the assembled board: the Windows guest of the unified loop routes
+/// INTIN18 (IOREGSEL 0x34) to vector 0x62 (level, active low), unmasks TXDW in IMS and sets it
+/// through ICS; the register write ends the quantum, the NIC source samples INTA at the next
+/// boundary, the line reaches INTIN18 and the Local APIC, and the vector is delivered through the
+/// guest IDT right after `sti` (the handler sees RCX near the start of the spin loop). The
+/// handler reads ICR (read to clear: the line drops), writes EOI and halts at IF = 0.
+#[test]
+fn an_ics_cause_reaches_the_guest_through_intin18_and_the_local_apic() {
+    #[rustfmt::skip]
+    let mut rom = vec![
+        0x48, 0xB8, 0x00, 0x00, 0xE0, 0xFE, 0, 0, 0, 0,       // mov rax, 0xfee00000
+        0xC7, 0x80, 0xF0, 0x00, 0x00, 0x00, 0xFF, 0x01, 0, 0, // mov dword [rax+0xf0], 0x1ff
+        0x48, 0xBB, 0x00, 0x00, 0xC0, 0xFE, 0, 0, 0, 0,       // mov rbx, 0xfec00000
+        0xC7, 0x03, 0x34, 0, 0, 0,                            // mov dword [rbx], 0x34
+        0xC7, 0x43, 0x10, 0x62, 0xA0, 0, 0,                   // mov dword [rbx+0x10], 0xa062
+        0xB9, 0xD0, 0x00, 0x02, 0xFC,                         // mov ecx, 0xfc0200d0 (IMS)
+        0xC7, 0x01, 0x01, 0, 0, 0,                            // mov dword [rcx], 1 (TXDW)
+        0xC7, 0x41, 0xF8, 0x01, 0, 0, 0,                      // mov dword [rcx-8], 1 (ICS)
+        0xFB,                                                 // sti
+        0xB9, 0xE8, 0x03, 0, 0,                               // mov ecx, 1000
+        0xFF, 0xC9,                                           // L: dec ecx
+        0x75, 0xFC,                                           // jnz L
+        0xF4,                                                 // hlt
+    ];
+    rom.resize(0x100, 0x90);
+    #[rustfmt::skip]
+    rom.extend_from_slice(&[
+        0x49, 0x89, 0xC9,                                     // mov r9, rcx
+        0x41, 0xB8, 0x01, 0, 0, 0,                            // mov r8d, 1
+        0xBA, 0xC0, 0x00, 0x02, 0xFC,                         // mov edx, 0xfc0200c0 (ICR)
+        0x8B, 0x12,                                           // mov edx, [rdx]
+        0xC7, 0x80, 0xB0, 0x00, 0x00, 0x00, 0, 0, 0, 0,       // mov dword [rax+0xb0], 0 (EOI)
+        0xF4,                                                 // hlt (IF = 0)
+    ]);
+    let (board, run) = windows_idt_run(&linux_nic_config(), &rom, 0x100, 0x62, 10_000, |board| {
+        board
+            .bus_mut()
+            .write_physical(cfg(4), AccessWidth::Dword, 0x6, |_| {})
+            .unwrap();
+    });
+    assert_eq!(run.run.exit, PagedProbeExit::Halted, "{run:?}");
     assert_eq!(
-        firmware_handoff_block(&config).unwrap_err(),
-        FirmwareBoardError::Config("nic is served by the firmware profile only (no linux_profile)")
+        board.state().gpr[Register::R8 as usize],
+        1,
+        "the handler ran"
     );
+    assert_eq!(run.interrupts.irqs_delivered, 1, "{run:?}");
+    let rcx = board.state().gpr[Register::R9 as usize];
+    assert!(
+        rcx >= 995,
+        "delivered right after sti, not after the loop: rcx = {rcx}"
+    );
+    // The handler read the cause: the line is low, nothing waits in the LAPIC.
+    assert_eq!(board.state().gpr[Register::Rdx as usize], 1, "ICR = TXDW");
+    assert!(!board.nic().unwrap().sample_pci_interrupts());
+    assert_eq!(board.lapic.pending(), None);
 }
 
 #[test]

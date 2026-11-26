@@ -62,6 +62,9 @@ pub enum ManifestError {
     BadRtc(&'static str),
     BadTpmCrb,
     BadPciNvme,
+    /// An opt-in PCI function route that the DSDT cannot describe (see
+    /// [`BoardManifest::with_pci_function`]).
+    BadPciFunction,
 }
 
 /// One 48-byte device entry.
@@ -157,21 +160,53 @@ impl DeviceEntry {
     }
 }
 
+/// Most opt-in PCI functions a manifest describes besides NVMe (xHCI, NIC, audio).
+pub const MAX_PCI_FUNCTIONS: usize = 3;
+
 /// The seven base handoff entries and validated optional devices used by ACPI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BoardManifest {
     devices: [DeviceEntry; DEVICE_COUNT],
-    pci_nvme: Option<PciNvmeRoute>,
+    pci_nvme: Option<PciRoute>,
     rtc: Option<DeviceEntry>,
+    /// Opt-in PCI functions found on bus 0 (`with_pci_function`), in the order they were added.
+    pci_functions: [Option<PciRoute>; MAX_PCI_FUNCTIONS],
 }
 
+/// The BAR window and the hardwired INTA route of one PCI function on bus 0: the producer
+/// window of `PCI0._CRS` and the entry of `PCI0._PRT`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct PciNvmeRoute {
+pub struct PciRoute {
     pub min: u32,
     pub max: u32,
     pub length: u32,
     pub slot: u8,
     pub gsi: u32,
+}
+
+impl PciRoute {
+    /// The route of a function at device number `slot` with BAR0 at `base` (`length` bytes)
+    /// and INTA on `gsi`. `None` when the window does not end at or below 4 GiB or `length`
+    /// does not fit 32 bits; the rest is checked by [`BoardManifest::with_pci_function`].
+    pub const fn new(slot: u8, base: u64, length: u64, gsi: u32) -> Option<Self> {
+        let Some(end) = base.checked_add(length) else {
+            return None;
+        };
+        if length == 0 || length > u32::MAX as u64 || end > (1u64 << 32) {
+            return None;
+        }
+        Some(PciRoute {
+            min: base as u32,
+            max: (end - 1) as u32,
+            length: length as u32,
+            slot,
+            gsi,
+        })
+    }
+
+    const fn overlaps(&self, other: &PciRoute) -> bool {
+        self.min <= other.max && other.min <= self.max
+    }
 }
 
 impl BoardManifest {
@@ -220,6 +255,7 @@ impl BoardManifest {
             devices: slots,
             pci_nvme: None,
             rtc: None,
+            pci_functions: [None; MAX_PCI_FUNCTIONS],
         })
     }
 
@@ -264,7 +300,7 @@ impl BoardManifest {
         {
             return Err(ManifestError::BadPciNvme);
         }
-        self.pci_nvme = Some(PciNvmeRoute {
+        self.pci_nvme = Some(PciRoute {
             min: entry.base as u32,
             max: (end - 1) as u32,
             length: entry.length as u32,
@@ -274,8 +310,63 @@ impl BoardManifest {
         Ok(self)
     }
 
-    pub(super) const fn pci_nvme(&self) -> Option<PciNvmeRoute> {
+    pub(super) const fn pci_nvme(&self) -> Option<PciRoute> {
         self.pci_nvme
+    }
+
+    /// Adds an opt-in PCI function of bus 0 (found by the firmware's ECAM scan, not a handoff
+    /// entry). Refused (`BadPciFunction`) without a present ECAM window and IOAPIC, for a BAR0
+    /// window that is not a power of two, not aligned to its size, overlaps ECAM, the NVMe window
+    /// or another function, a device number above 31 or already routed, a GSI outside the IOAPIC
+    /// inputs 16..=23 of PCI, or more than [`MAX_PCI_FUNCTIONS`] functions.
+    pub const fn with_pci_function(mut self, route: PciRoute) -> Result<Self, ManifestError> {
+        let (Some(ecam), Some(ioapic)) = (
+            self.device(device_type::PCIE_ECAM),
+            self.device(device_type::IOAPIC),
+        ) else {
+            return Err(ManifestError::BadPciFunction);
+        };
+        let ecam_end = ecam.base.saturating_add(ecam.length);
+        if !ecam.is_present()
+            || !ioapic.is_present()
+            || !(route.length as u64).is_power_of_two()
+            || route.min & (route.length - 1) != 0
+            || ((route.min as u64) < ecam_end && ecam.base <= route.max as u64)
+            || route.slot > 31
+            || route.gsi < 16
+            || route.gsi >= 24
+        {
+            return Err(ManifestError::BadPciFunction);
+        }
+        if let Some(nvme) = self.pci_nvme
+            && (nvme.slot == route.slot || nvme.overlaps(&route))
+        {
+            return Err(ManifestError::BadPciFunction);
+        }
+        let mut free = None;
+        let mut i = 0;
+        while i < MAX_PCI_FUNCTIONS {
+            match self.pci_functions[i] {
+                Some(other) if other.slot == route.slot || other.overlaps(&route) => {
+                    return Err(ManifestError::BadPciFunction);
+                }
+                None if free.is_none() => free = Some(i),
+                _ => {}
+            }
+            i += 1;
+        }
+        let Some(free) = free else {
+            return Err(ManifestError::BadPciFunction);
+        };
+        self.pci_functions[free] = Some(route);
+        Ok(self)
+    }
+
+    /// The opt-in PCI functions in the order they were added (`None` slots last). A reference,
+    /// not a copy: a by-value copy of the array compiles to `rep movsd`, which the firmware CPU
+    /// profile of `run_boot` does not execute (ISSUE-702, found by the ROM test).
+    pub(super) const fn pci_functions(&self) -> &[Option<PciRoute>; MAX_PCI_FUNCTIONS] {
+        &self.pci_functions
     }
 
     pub(super) const fn with_rtc(mut self, entry: DeviceEntry) -> Result<Self, ManifestError> {

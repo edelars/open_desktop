@@ -49,7 +49,7 @@ use super::fadt::{FACS_LEN, FacsError, FadtAddresses, FadtError, build_facs, bui
 use super::madt::{MadtError, build_madt};
 use super::manifest::{
     AcpiPmEntry, BoardManifest, DEVICE_ENTRY_SIZE, DeviceEntry, FLAG_PIO, FLAG_PRESENT, GSI_NONE,
-    IRQ_ACTIVE_LOW, IRQ_LEVEL, ManifestError, device_type,
+    IRQ_ACTIVE_LOW, IRQ_LEVEL, ManifestError, PciRoute, device_type,
 };
 use super::mcfg::{McfgError, build_mcfg};
 use super::rsdp::{RsdpError, build_rsdp, build_xsdt};
@@ -218,7 +218,7 @@ const fn room(out: &[u8], needed: usize) -> Result<(), BlobError> {
 /// MCFG (only with a `PRESENT` PCIe ECAM entry), XSDT; the FACS follows the payload as a
 /// separate segment loaded at 0xE_F000 (see the module comment).
 pub const fn build_blob(devices: &[DeviceEntry], out: &mut [u8]) -> Result<usize, BlobError> {
-    Ok(tri!(build_segments::<true>(devices, out)).end)
+    Ok(tri!(build_segments::<true>(devices, &[], out)).end)
 }
 
 /// Split points in the serialized blob for the adjacent reclaim and NVS payloads.
@@ -228,8 +228,11 @@ pub(super) struct AcpiSegments {
     pub(super) end: usize,
 }
 
+/// The tables of `devices` plus the opt-in PCI functions `pci_functions` (found by the firmware's
+/// ECAM scan, not in the device table and not in the manifest hash; the packaged blob has none).
 pub(super) const fn build_segments<const PACKAGE: bool>(
     devices: &[DeviceEntry],
+    pci_functions: &[PciRoute],
     out: &mut [u8],
 ) -> Result<AcpiSegments, BlobError> {
     let hash = if PACKAGE {
@@ -237,7 +240,15 @@ pub(super) const fn build_segments<const PACKAGE: bool>(
     } else {
         [0; 32]
     };
-    let (manifest, pm) = tri!(split_devices(devices));
+    let (mut manifest, pm) = tri!(split_devices(devices));
+    let mut function = 0;
+    while function < pci_functions.len() {
+        manifest = tri!(
+            manifest.with_pci_function(pci_functions[function]),
+            BlobError::Manifest
+        );
+        function += 1;
+    }
     let with_mcfg = match manifest.device(device_type::PCIE_ECAM) {
         Some(ecam) => ecam.is_present(),
         None => false,

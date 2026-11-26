@@ -94,20 +94,16 @@ fn xhci_needs_the_pci_configuration_device() {
     );
 }
 
+/// ISSUE-702: the OS profile of a ROM board (`linux_profile`, the unified loop) takes the
+/// controller.
 #[test]
-fn xhci_is_refused_with_the_linux_profile_until_its_loops_serve_it() {
+fn xhci_is_accepted_with_the_linux_profile_on_a_rom_board() {
     let config = FirmwareBoardConfig {
-        linux_profile: true,
-        acpi_pm: true,
-        acpi_tables: true,
-        ..xhci_config()
+        xhci: xhci_config().xhci,
+        ..linux_config()
     };
-    assert_eq!(
-        firmware_handoff_block(&config).unwrap_err(),
-        FirmwareBoardError::Config(
-            "xhci is served by the firmware profile only (no linux_profile)"
-        )
-    );
+    let board = load_firmware_image(&minor2_image(&[0xf4]), &config).unwrap();
+    assert!(board.xhci().is_some());
 }
 
 #[test]
@@ -606,4 +602,72 @@ fn firmware_code_reaches_the_bar_registers_through_the_exact_window() {
         get(&mut board, 0x0300_0000, 4),
         0x0100_0020u32.to_le_bytes()
     );
+}
+
+/// ISSUE-702, end to end on the assembled board: the host starts the controller with USBCMD.INTE,
+/// so its first service (at the start of the unified run) writes the two Port Status Change
+/// Events and sets IP. The Windows guest of the unified loop routes INTIN17 (IOREGSEL 0x32) to
+/// vector 0x63 (level, active low) first — the IOAPIC refuses to reprogram an asserted level
+/// input — and then sets IMAN.IE, which raises INTA; the register write ends the quantum, the
+/// xHCI source samples the line, and the vector is delivered through the guest IDT right after
+/// `sti`. The handler clears IMAN.IP (keeping IE), writes EOI and halts at IF = 0.
+#[test]
+fn a_controller_event_reaches_the_guest_through_intin17_and_the_local_apic() {
+    let config = FirmwareBoardConfig {
+        xhci: xhci_config().xhci,
+        ..linux_config()
+    };
+    #[rustfmt::skip]
+    let mut rom = vec![
+        0x48, 0xB8, 0x00, 0x00, 0xE0, 0xFE, 0, 0, 0, 0,       // mov rax, 0xfee00000
+        0xC7, 0x80, 0xF0, 0x00, 0x00, 0x00, 0xFF, 0x01, 0, 0, // mov dword [rax+0xf0], 0x1ff
+        0x48, 0xBB, 0x00, 0x00, 0xC0, 0xFE, 0, 0, 0, 0,       // mov rbx, 0xfec00000
+        0xC7, 0x03, 0x32, 0, 0, 0,                            // mov dword [rbx], 0x32
+        0xC7, 0x43, 0x10, 0x63, 0xA0, 0, 0,                   // mov dword [rbx+0x10], 0xa063
+        0xBA, 0x20, 0x90, 0x00, 0xFC,                         // mov edx, 0xfc009020 (IMAN)
+        0xC7, 0x02, 0x02, 0, 0, 0,                            // mov dword [rdx], 2 (IE)
+        0xFB,                                                 // sti
+        0xB9, 0xE8, 0x03, 0, 0,                               // mov ecx, 1000
+        0xFF, 0xC9,                                           // L: dec ecx
+        0x75, 0xFC,                                           // jnz L
+        0xF4,                                                 // hlt
+    ];
+    rom.resize(0x100, 0x90);
+    #[rustfmt::skip]
+    rom.extend_from_slice(&[
+        0x49, 0x89, 0xC9,                                     // mov r9, rcx
+        0x41, 0xB8, 0x01, 0, 0, 0,                            // mov r8d, 1
+        0xBA, 0x20, 0x90, 0x00, 0xFC,                         // mov edx, 0xfc009020 (IMAN)
+        0xC7, 0x02, 0x03, 0, 0, 0,                            // mov dword [rdx], 3 (IP, IE)
+        0xC7, 0x80, 0xB0, 0x00, 0x00, 0x00, 0, 0, 0, 0,       // mov dword [rax+0xb0], 0 (EOI)
+        0xF4,                                                 // hlt (IF = 0)
+    ]);
+    let (board, run) = windows_idt_run(&config, &rom, 0x100, 0x63, 10_000, |board| {
+        write(board, cfg(4), 0x6);
+        put(board, EVENT_RING, &vec![0u8; 0x1000]);
+        put(board, ERST, &{
+            let mut entry = [0u8; 16];
+            entry[0..8].copy_from_slice(&EVENT_RING.to_le_bytes());
+            entry[8..12].copy_from_slice(&16u32.to_le_bytes());
+            entry
+        });
+        write(board, bar(0x1028), 1);
+        write_qword(board, bar(0x1030), ERST);
+        write_qword(board, bar(0x1038), EVENT_RING);
+        write(board, bar(0x20), 0x5); // USBCMD: R/S | INTE
+    });
+    assert_eq!(run.run.exit, PagedProbeExit::Halted, "{run:?}");
+    assert_eq!(
+        board.state().gpr[Register::R8 as usize],
+        1,
+        "the handler ran"
+    );
+    assert_eq!(run.interrupts.irqs_delivered, 1, "{run:?}");
+    let rcx = board.state().gpr[Register::R9 as usize];
+    assert!(
+        rcx >= 995,
+        "delivered right after sti, not after the loop: rcx = {rcx}"
+    );
+    assert!(!board.xhci().unwrap().sample_pci_interrupts(), "IP cleared");
+    assert_eq!(board.lapic.pending(), None);
 }

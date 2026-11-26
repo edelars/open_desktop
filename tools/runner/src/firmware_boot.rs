@@ -2007,9 +2007,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         return Err("--xhci-keys requires --xhci".to_owned());
     }
     if unified && xhci {
-        return Err(
-            "--xhci is served by the firmware profile loop, not --cpu-loop unified".to_owned(),
-        );
+        return Err("--xhci with --cpu-loop unified is not wired in the runner yet".to_owned());
     }
     if unified {
         // The unified loop has no per-instruction RIP observer, and the reboot paths run the

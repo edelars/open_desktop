@@ -25,6 +25,7 @@ import hashlib
 import os
 import platform
 import shutil
+import re
 import struct
 import subprocess
 import sys
@@ -340,6 +341,37 @@ def resolve_tools(env: Mapping[str, str] | None = None) -> Tools:
     return Tools(clang, cargo, rustc, objcopy.absolute(), sysroot, tool_env)
 
 
+# --- Instructions the firmware profile does not execute ------------------------------------
+
+# The firmware profile of `od-machine` (`run_boot`) does not execute `REP MOVSD` (F3 A5 without REX.W): the
+# first version of ISSUE-702 copied an array by value, the compiler emitted it, and every board with
+# `pci_ecam` + `acpi_tables` stopped while building the DSDT (FIRMWARE_BOOT.md, "Opt-in PCI-функции в DSDT").
+# The check runs on the disassembly of the linked ELF (llvm-objdump of the Rust sysroot, AT&T syntax).
+UNSUPPORTED_INSTRUCTIONS = re.compile(r"\brep\s+movs(?:l|d)\b")
+
+
+def unsupported_instructions(disassembly: str) -> list[str]:
+    """Lines of an `llvm-objdump -d` listing whose instruction the firmware profile cannot execute."""
+    return [line.strip() for line in disassembly.splitlines() if UNSUPPORTED_INSTRUCTIONS.search(line)]
+
+
+def check_instructions(tools: "Tools", elf_path: Path) -> None:
+    objdump = tools.objcopy.parent / "llvm-objdump"
+    if not objdump.is_file() or not os.access(objdump, os.X_OK):
+        raise BuildError(
+            f"could not find llvm-objdump at {objdump}: it ships with rust-objcopy "
+            "(`rustup component add llvm-tools`); the firmware ELF is checked for REP MOVSD"
+        )
+    listing = _run([str(objdump), "-d", "--no-show-raw-insn", str(elf_path)], env=tools.tool_env)
+    found = unsupported_instructions(listing)
+    if found:
+        sample = "\n  ".join(found[:5])
+        raise BuildError(
+            f"the firmware ELF has {len(found)} REP MOVSD instruction(s), which the firmware profile "
+            f"(run_boot) does not execute:\n  {sample}\nAvoid copying large values by value on these paths."
+        )
+
+
 # --- Build ------------------------------------------------------------------------------------
 
 
@@ -395,6 +427,7 @@ def build_image(
     elf_path = build_elf(tools, target_dir, fv_archive=fv_archive)
     elf = elf_path.read_bytes()
     entry, offset, filesz = inspect_elf(elf)
+    check_instructions(tools, elf_path)
     raw_path = elf_path.with_suffix(".raw")
     _run([str(tools.objcopy), "-O", "binary", str(elf_path), str(raw_path)], env=tools.tool_env)
     raw = raw_path.read_bytes()

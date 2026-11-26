@@ -97,20 +97,152 @@ fn audio_needs_the_pci_configuration_device() {
     );
 }
 
+/// ISSUE-702: the OS profile of a ROM board (`linux_profile`, the unified loop) takes the
+/// controller; the parallel loops, which do not service it, refuse the board.
 #[test]
-fn audio_is_refused_with_the_linux_profile_until_its_loops_serve_it() {
-    let config = FirmwareBoardConfig {
-        linux_profile: true,
-        acpi_pm: true,
-        acpi_tables: true,
-        ..audio_config()
-    };
+fn audio_is_accepted_with_the_linux_profile_on_a_rom_board() {
+    let mut board = load_firmware_image(&minor2_image(&[0xf4]), &linux_audio_config()).unwrap();
+    assert!(board.audio().is_some());
+    assert_eq!(read(&mut board, cfg(0)), 0x2668_8086);
+    board.set_execution_mode(crate::ExecutionMode::Parallel);
+    board.enable_clock_owner().unwrap();
     assert_eq!(
-        firmware_handoff_block(&config).unwrap_err(),
-        FirmwareBoardError::Config(
-            "audio is served by the firmware profile only (no linux_profile)"
-        )
+        board.thread_parts().err(),
+        Some(FirmwareBoardError::Config(
+            "thread_parts: the xHCI, NIC and audio functions are not serviced by the parallel loops"
+        ))
     );
+}
+
+fn linux_audio_config() -> FirmwareBoardConfig {
+    FirmwareBoardConfig {
+        audio: true,
+        ..linux_config()
+    }
+}
+
+const BDL_GPA: u64 = 0x0200_0000;
+const BUFFER_GPA: u64 = 0x0210_0000;
+/// 4 800 bytes of 48 kHz 16-bit stereo: entry 0 ends 25 ms after RUN.
+const ENTRY_BYTES: u32 = 4800;
+const IOC_NS: u64 = 25_000_000;
+
+fn bar_write(board: &mut LoadedFirmwareBoard, offset: u64, width: AccessWidth, value: u64) {
+    board
+        .bus_mut()
+        .write_physical(bar(offset), width, value, |_| {})
+        .unwrap();
+}
+
+/// Host-side driver set-up, as `snd_hda_intel` does it: decoding and bus mastering, out of reset,
+/// a two-entry BDL (IOC on entry 0 only), the 48 kHz format, stream tag 1, GIE and the stream 0
+/// interrupt, then RUN with IOCE. No codec path: the stream plays silence, position and IOC run.
+fn start_ioc_stream(board: &mut LoadedFirmwareBoard) {
+    start_stream_of(board, ENTRY_BYTES);
+}
+
+fn start_stream_of(board: &mut LoadedFirmwareBoard, entry_bytes: u32) {
+    write(board, cfg(4), 0x6);
+    write(board, bar(0x08), 1);
+    for (index, ioc) in [(0u64, true), (1, false)] {
+        let mut entry = [0u8; 16];
+        entry[0..8].copy_from_slice(&(BUFFER_GPA + index * u64::from(entry_bytes)).to_le_bytes());
+        entry[8..12].copy_from_slice(&entry_bytes.to_le_bytes());
+        entry[12] = u8::from(ioc);
+        put(board, BDL_GPA + index * 16, &entry);
+    }
+    write(board, bar(0x98), BDL_GPA);
+    write(board, bar(0x9C), 0);
+    write(board, bar(0x88), u64::from(2 * entry_bytes));
+    bar_write(board, 0x8C, AccessWidth::Word, 1);
+    bar_write(board, 0x92, AccessWidth::Word, 0x0011);
+    bar_write(board, 0x82, AccessWidth::Byte, 1 << 4);
+    write(board, bar(0x20), 0x8000_0001);
+    // SD0CTL: RUN | IOCE.
+    bar_write(board, 0x80, AccessWidth::Byte, 0x06);
+}
+
+/// The guest: software-enable the Local APIC, route INTIN19 (IOREGSEL 0x36) to vector 0x61 as a
+/// level-triggered, active-low input (`redirection_low`), `sti; hlt`. The handler at 0x100 marks
+/// R8, clears SD0STS.BCIS (write 1 to clear), writes EOI and halts at IF = 0.
+fn audio_wake_rom(redirection_low: u32) -> Vec<u8> {
+    #[rustfmt::skip]
+    let mut rom = vec![
+        0x48, 0xB8, 0x00, 0x00, 0xE0, 0xFE, 0, 0, 0, 0,       // mov rax, 0xfee00000
+        0xC7, 0x80, 0xF0, 0x00, 0x00, 0x00, 0xFF, 0x01, 0, 0, // mov dword [rax+0xf0], 0x1ff
+        0x48, 0xBB, 0x00, 0x00, 0xC0, 0xFE, 0, 0, 0, 0,       // mov rbx, 0xfec00000
+        0xC7, 0x03, 0x36, 0, 0, 0,                            // mov dword [rbx], 0x36
+        0xC7, 0x43, 0x10,                                     // mov dword [rbx+0x10], imm32
+    ];
+    rom.extend_from_slice(&redirection_low.to_le_bytes());
+    rom.extend_from_slice(&[0xFB, 0xF4]); // sti; hlt
+    rom.resize(0x100, 0x90);
+    #[rustfmt::skip]
+    rom.extend_from_slice(&[
+        0x41, 0xB8, 0x01, 0, 0, 0,                            // mov r8d, 1
+        0xB9, 0x83, 0xC0, 0x00, 0xFC,                         // mov ecx, 0xfc00c083 (SD0STS)
+        0xC6, 0x01, 0x04,                                     // mov byte [rcx], 4 (BCIS)
+        0xC7, 0x80, 0xB0, 0x00, 0x00, 0x00, 0, 0, 0, 0,       // mov dword [rax+0xb0], 0 (EOI)
+        0xF4,                                                 // hlt (IF = 0)
+    ]);
+    rom
+}
+
+/// ISSUE-702, end to end on the assembled board: the Windows guest of the unified loop halts at
+/// IF = 1; the IOC completion of entry 0 is its wake (`HdaIoapicIrqSource::wake_ns`), the board
+/// skips the idle time, services the controller (BCIS, INTA), the line reaches INTIN19 and the
+/// Local APIC, and vector 0x61 is delivered through the guest IDT at the completion time.
+#[test]
+fn an_ioc_completion_wakes_the_halted_cpu_through_intin19_and_the_local_apic() {
+    let (mut board, run) = windows_idt_run(
+        &linux_audio_config(),
+        &audio_wake_rom(0xA061),
+        0x100,
+        0x61,
+        1_000,
+        start_ioc_stream,
+    );
+    assert_eq!(run.run.exit, PagedProbeExit::Halted, "{run:?}");
+    assert_eq!(
+        board.state().gpr[Register::R8 as usize],
+        1,
+        "the handler ran"
+    );
+    assert_eq!(run.interrupts.irqs_delivered, 1, "{run:?}");
+    assert_eq!(run.interrupts.halt_wakes, 1, "{run:?}");
+    let now = board.clock().now_ns();
+    assert!(
+        (IOC_NS..IOC_NS + 1_000_000).contains(&now),
+        "woken at the completion of entry 0: {now} ns"
+    );
+    // The handler took the completion: BCIS clear, the line low, nothing left in the LAPIC.
+    let sts = board
+        .bus_mut()
+        .read_physical(bar(0x83), AccessWidth::Byte)
+        .unwrap();
+    assert_eq!(sts & 0x04, 0);
+    assert_eq!(board.lapic.pending(), None);
+    let counters = board.audio().unwrap().counters();
+    assert!(counters.blocks_without_sink >= 2, "{counters:?}");
+}
+
+/// The same run with INTIN19 masked: no route, so no wake and no vector; the CPU stays halted at
+/// IF = 1 and the clock never reaches the completion.
+#[test]
+fn a_masked_intin19_leaves_the_cpu_halted_without_a_vector() {
+    let (board, run) = windows_idt_run(
+        &linux_audio_config(),
+        &audio_wake_rom(0x1_A061),
+        0x100,
+        0x61,
+        1_000,
+        start_ioc_stream,
+    );
+    assert_eq!(run.run.exit, PagedProbeExit::Halted, "{run:?}");
+    assert_eq!(board.state().gpr[Register::R8 as usize], 0);
+    assert_eq!(run.interrupts.irqs_delivered, 0, "{run:?}");
+    assert_eq!(run.interrupts.halt_wakes, 0, "{run:?}");
+    assert!(board.clock().now_ns() < IOC_NS);
 }
 
 #[test]
@@ -313,5 +445,49 @@ fn firmware_code_reaches_the_bar_registers_through_the_exact_window() {
     assert_eq!(
         get(&mut board, 0x0300_0000, 4),
         0x0100_1001u32.to_le_bytes()
+    );
+}
+
+/// ISSUE-702: the stream event cuts the quantum of a running CPU. A 48-byte entry 0 completes
+/// 250 us after RUN; the guest spins at IF = 1 in a 1 000 000-iteration loop (two instructions,
+/// 2 ns per iteration) without touching a device, so only the source's deadline
+/// (`next_deadline_ns`, the end of the IOC entry) can end the quantum there: the handler sees
+/// RCX near 1 000 000 - 125 000, not 0.
+#[test]
+fn a_stream_event_cuts_the_quantum_of_a_spinning_cpu() {
+    let mut rom = audio_wake_rom(0xA061);
+    // Replace `sti; hlt` with `sti; mov ecx, 1000000; L: dec ecx; jnz L; hlt`.
+    let at = rom.windows(2).position(|w| w == [0xFB, 0xF4]).unwrap();
+    #[rustfmt::skip]
+    let body = [
+        0xFB,                         // sti
+        0xB9, 0x40, 0x42, 0x0F, 0x00, // mov ecx, 1000000
+        0xFF, 0xC9,                   // L: dec ecx
+        0x75, 0xFC,                   // jnz L
+        0xF4,                         // hlt
+    ];
+    rom[at..at + body.len()].copy_from_slice(&body);
+    // The handler also copies RCX into R9 before it clobbers ECX.
+    rom.splice(0x100..0x100, [0x49, 0x89, 0xC9]); // mov r9, rcx
+    let (board, run) = windows_idt_run(
+        &linux_audio_config(),
+        &rom,
+        0x100,
+        0x61,
+        3_000_000,
+        |board| start_stream_of(board, 48),
+    );
+    assert_eq!(run.run.exit, PagedProbeExit::Halted, "{run:?}");
+    assert_eq!(
+        board.state().gpr[Register::R8 as usize],
+        1,
+        "the handler ran"
+    );
+    assert_eq!(run.interrupts.irqs_delivered, 1, "{run:?}");
+    assert_eq!(run.interrupts.halt_wakes, 0, "{run:?}");
+    let rcx = board.state().gpr[Register::R9 as usize];
+    assert!(
+        (860_000..890_000).contains(&rcx),
+        "delivered at the completion, not after the loop: rcx = {rcx}"
     );
 }

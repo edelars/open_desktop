@@ -6,7 +6,10 @@
 
 use core::ptr;
 
-use crate::{acpi::manifest::device_type, handoff::Handoff};
+use crate::{
+    acpi::manifest::{MAX_PCI_FUNCTIONS, PciRoute, device_type},
+    handoff::Handoff,
+};
 
 pub(crate) const COMMAND_REGISTER: u16 = 0x04;
 pub(crate) const COMMAND_MEMORY_SPACE: u32 = 1 << 1;
@@ -137,6 +140,93 @@ pub(crate) fn probe_bar0(
     Ok(address)
 }
 
+/// An opt-in PCI function of the board whose INTA line is hardwired to an IOAPIC input: device
+/// number on bus 0 (function 0), class code, BAR0 size and GSI. Board facts of `od-machine`
+/// (XHCI_DEVICE.md §2, NIC_DEVICE.md §2, AUDIO_DEVICE.md §11.5); the handoff carries no entry for
+/// them, so the firmware describes a function only when its class is found at that slot.
+///
+/// The same table is a literal in `od-machine`
+/// (`firmware_board::tests::pci_intx_table::INTX_FUNCTIONS`), checked there against the board's
+/// constants and its ECAM, and checked here by `the_intx_table_is_the_board_contract`; the ignored
+/// ROM test `the_rom_routes_the_opt_in_functions_in_its_dsdt` checks the DSDT the real ROM builds.
+/// Change all of them together.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct IntxFunction {
+    pub(crate) device: u8,
+    pub(crate) class: u32,
+    pub(crate) bar_bytes: u64,
+    pub(crate) gsi: u32,
+}
+
+/// xHCI `00:05.0` (GSI 17), NIC `00:06.0` (GSI 18), HD Audio `00:07.0` (GSI 19).
+pub(crate) const INTX_FUNCTIONS: [IntxFunction; MAX_PCI_FUNCTIONS] = [
+    IntxFunction {
+        device: 5,
+        class: 0x0c_0330,
+        bar_bytes: 0x4000,
+        gsi: 17,
+    },
+    IntxFunction {
+        device: 6,
+        class: 0x02_0000,
+        bar_bytes: 0x2_0000,
+        gsi: 18,
+    },
+    IntxFunction {
+        device: 7,
+        class: 0x04_0300,
+        bar_bytes: 0x4000,
+        gsi: 19,
+    },
+];
+
+/// The programmed address of a memory BAR0 (32- or 64-bit), read only (no size probe, so it is
+/// safe whatever Command holds). `None` for an I/O BAR, a reserved type or address 0.
+pub(crate) fn memory_bar0(config: &impl ConfigSpace, device: u8) -> Option<u64> {
+    let low = config.read(device, 0, BAR0_LOW);
+    let high = match (low & 1, (low >> 1) & 3) {
+        (0, 0) => 0,
+        (0, 2) => config.read(device, 0, BAR0_HIGH),
+        _ => return None,
+    };
+    let address = (u64::from(high) << 32) | u64::from(low & !0xf);
+    (address != 0).then_some(address)
+}
+
+/// No route: a board without an ECAM window (the unused array slots are never read).
+pub(crate) const NO_INTX_ROUTES: ([PciRoute; MAX_PCI_FUNCTIONS], usize) = (
+    [PciRoute {
+        min: 0,
+        max: 0,
+        length: 0,
+        slot: 0,
+        gsi: 0,
+    }; MAX_PCI_FUNCTIONS],
+    0,
+);
+
+/// The routes of the [`INTX_FUNCTIONS`] present on bus 0, in slot order, and their count. A
+/// function is present when its slot holds its class. A present function whose BAR0 the DSDT
+/// cannot describe (an I/O BAR or a reserved type, address 0, a window ending above 4 GiB) is a
+/// board error, `Err(device)`: the caller refuses the ACPI tables rather than drop the device,
+/// the same policy as for a window the manifest refuses (`ManifestError::BadPciFunction`).
+pub(crate) fn intx_routes(
+    config: &impl ConfigSpace,
+) -> Result<([PciRoute; MAX_PCI_FUNCTIONS], usize), u8> {
+    let (mut routes, mut count) = NO_INTX_ROUTES;
+    for function in INTX_FUNCTIONS {
+        if function_class(config, function.device) != Some(function.class) {
+            continue;
+        }
+        let route = memory_bar0(config, function.device).and_then(|base| {
+            PciRoute::new(function.device, base, function.bar_bytes, function.gsi)
+        });
+        routes[count] = route.ok_or(function.device)?;
+        count += 1;
+    }
+    Ok((routes, count))
+}
+
 /// A bus-0 configuration space for host tests: function 0 of a few devices, BAR0 with a size mask.
 #[cfg(test)]
 pub(crate) mod fake {
@@ -216,6 +306,92 @@ mod tests {
         assert_eq!(function_class(&fake, 6), None);
         assert_eq!(find_class(&fake, 0x01_0802), Some(4));
         assert_eq!(find_class(&fake, 0x02_0000), None);
+    }
+
+    /// ISSUE-702: the board's NVMe and xHCI plus a NIC (32-bit BAR0) and an audio function
+    /// (64-bit BAR0) at their slots.
+    fn board_with_nic_and_audio() -> Fake {
+        let fake = Fake::board();
+        let nic = [0x100e_8086, 0, 0x0200_0002, 0, 0xfc02_0000, 0, 0, 0];
+        let audio = [0x2668_8086, 0, 0x0403_0001, 0, 0xfc00_c004, 0, 0, 0];
+        fake.functions.borrow_mut().extend([(6, nic), (7, audio)]);
+        fake
+    }
+
+    /// The board contract of the opt-in functions, written out as literals (the same rows as
+    /// the literal table of `od-machine`, `firmware_board::tests::pci_intx_table`).
+    #[test]
+    fn the_intx_table_is_the_board_contract() {
+        assert_eq!(
+            INTX_FUNCTIONS.map(|f| (f.device, f.class, f.bar_bytes, f.gsi)),
+            [
+                (5, 0x0c_0330, 0x4000, 17),
+                (6, 0x02_0000, 0x2_0000, 18),
+                (7, 0x04_0300, 0x4000, 19),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_intx_scan_routes_the_present_opt_in_functions_in_slot_order() {
+        let (routes, count) = intx_routes(&board_with_nic_and_audio()).unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(
+            routes
+                .iter()
+                .map(|r| (r.slot, r.min, r.max, r.length, r.gsi))
+                .collect::<Vec<_>>(),
+            [
+                (5, 0xfc00_8000, 0xfc00_bfff, 0x4000, 17),
+                (6, 0xfc02_0000, 0xfc03_ffff, 0x2_0000, 18),
+                (7, 0xfc00_c000, 0xfc00_ffff, 0x4000, 19),
+            ]
+        );
+        // The default board of the scan (NVMe and xHCI only) gives the xHCI route alone; the NVMe
+        // function is the handoff's business (code 8), not the scan's.
+        let (routes, count) = intx_routes(&Fake::board()).unwrap();
+        assert_eq!((count, routes[0].slot), (1, 5));
+    }
+
+    #[test]
+    fn absent_and_foreign_functions_are_not_routed() {
+        let fake = board_with_nic_and_audio();
+        {
+            let mut functions = fake.functions.borrow_mut();
+            // xHCI removed; the NIC slot holds another class.
+            functions.retain(|(number, _)| *number != 5);
+            functions.iter_mut().find(|(n, _)| *n == 6).unwrap().1[2] = 0x0108_0201;
+        }
+        let (routes, count) = intx_routes(&fake).unwrap();
+        assert_eq!((count, routes[0].slot), (1, 7));
+        // The scan only reads: no BAR write happened.
+        assert!(fake.bar_write_commands.borrow().is_empty());
+    }
+
+    /// A present function whose BAR0 the DSDT cannot describe is a board error, not a silently
+    /// dropped device: I/O BAR, reserved type, address 0, window above 4 GiB.
+    #[test]
+    fn a_present_function_with_an_indescribable_bar_is_refused() {
+        for (low, high) in [
+            (0x0000_c001, 0),
+            (0xfc00_c006, 0),
+            (0x4, 0),
+            (0x0, 0),
+            (0xfc00_c004, 1),
+        ] {
+            let fake = board_with_nic_and_audio();
+            let mut functions = fake.functions.borrow_mut();
+            let audio = &mut functions.iter_mut().find(|(n, _)| *n == 7).unwrap().1;
+            audio[4] = low;
+            audio[5] = high;
+            drop(functions);
+            assert_eq!(intx_routes(&fake), Err(7), "{low:#x} {high:#x}");
+        }
+        assert_eq!(
+            memory_bar0(&Fake::board(), 4),
+            Some(0xfc00_4000),
+            "64-bit BAR"
+        );
     }
 
     #[test]

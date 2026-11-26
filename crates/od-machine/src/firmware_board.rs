@@ -646,40 +646,24 @@ fn validate_config(config: &FirmwareBoardConfig) -> Result<(), FirmwareBoardErro
             "linux_profile needs acpi_pm, acpi_tables and pci_ecam",
         ));
     }
+    // ISSUE-702: the opt-in PCI functions (xHCI, NIC, audio) are allowed with `linux_profile`
+    // too. Their interrupt path (INTx through the IOAPIC chain, quantum cut, HLT wake) exists only
+    // in the unified loop of a ROM board (`run_firmware_unified_guest`, Windows guest); the Linux
+    // direct loader (`load_linux_direct`), the parallel loops (`thread_parts`) and the Linux variant
+    // of `run_firmware_unified_guest` (8259 model) refuse them.
     if config.xhci.is_some() && !config.pci_ecam {
         return Err(FirmwareBoardError::Config("xhci needs pci_ecam"));
-    }
-    // The Linux-profile loops do not serve the controller yet (the set loop opens no BAR0
-    // window, the port reset has no wake deadline, the multi-vCPU path does not service it).
-    if config.xhci.is_some() && config.linux_profile {
-        return Err(FirmwareBoardError::Config(
-            "xhci is served by the firmware profile only (no linux_profile)",
-        ));
     }
     if let Some(nic) = &config.nic {
         if !config.pci_ecam {
             return Err(FirmwareBoardError::Config("nic needs pci_ecam"));
         }
-        // Like the xHCI function: the Linux-profile loops do not serve it.
-        if config.linux_profile {
-            return Err(FirmwareBoardError::Config(
-                "nic is served by the firmware profile only (no linux_profile)",
-            ));
-        }
         nic.validate().map_err(|_| {
             FirmwareBoardError::Config("nic mac must be unicast, non-zero and not the gateway")
         })?;
     }
-    if config.audio {
-        if !config.pci_ecam {
-            return Err(FirmwareBoardError::Config("audio needs pci_ecam"));
-        }
-        // Like the xHCI and NIC functions: the Linux-profile loops do not serve it.
-        if config.linux_profile {
-            return Err(FirmwareBoardError::Config(
-                "audio is served by the firmware profile only (no linux_profile)",
-            ));
-        }
+    if config.audio && !config.pci_ecam {
+        return Err(FirmwareBoardError::Config("audio needs pci_ecam"));
     }
     if config.nvme_pci && !(config.nvme.is_some() && config.linux_profile) {
         return Err(FirmwareBoardError::Config(
@@ -1808,11 +1792,18 @@ impl LoadedFirmwareBoard {
         self.bus.execution_mode()
     }
 
+    /// ISSUE-702: whether the board has one of the opt-in PCI functions (xHCI, NIC, audio), whose
+    /// INTx lines only the IOAPIC chain of the unified loop's Windows guest delivers.
+    pub(crate) fn has_opt_in_pci_function(&self) -> bool {
+        self.xhci.is_some() || self.nic.is_some() || self.audio.is_some()
+    }
+
     /// S6-34: split the board for the vCPU threads of the parallel mode. Refused (`Config`) when
     /// the board is not in [`crate::ExecutionMode::Parallel`], has no clock owner, or has one of the
     /// diagnostic hooks that read the COM1 stream inside the pump (`console_context_parser`,
-    /// `uart_output_context`: they sample per byte on one thread), or the agent channel (COM2,
-    /// which the parallel loops do not pump). Everything but the vCPUs, the
+    /// `uart_output_context`: they sample per byte on one thread), the agent channel (COM2,
+    /// which the parallel loops do not pump), or an opt-in PCI function (xHCI, NIC, audio: not
+    /// serviced there). Everything but the vCPUs, the
     /// clock owner, the interrupt source and the log is shared.
     pub(crate) fn thread_parts(&mut self) -> Result<ThreadParts<'_>, FirmwareBoardError> {
         if self.bus.execution_mode() != crate::ExecutionMode::Parallel {
@@ -1830,6 +1821,12 @@ impl LoadedFirmwareBoard {
         if self.agent_channel.is_some() {
             return Err(FirmwareBoardError::Config(
                 "thread_parts: the agent channel (COM2) is not pumped by the parallel loops",
+            ));
+        }
+        // ISSUE-702: nor do they service the opt-in PCI functions or sample their INTx lines.
+        if self.has_opt_in_pci_function() {
+            return Err(FirmwareBoardError::Config(
+                "thread_parts: the xHCI, NIC and audio functions are not serviced by the parallel loops",
             ));
         }
         let owner = match &mut self.clock_driver {
@@ -2690,8 +2687,10 @@ impl LoadedFirmwareBoard {
     /// nothing changed unless [`Self::enable_pit_ioapic_irq`] installed the PIT source first (so the
     /// IOAPIC and the Local APIC windows are open). The 8259 variant ([`Self::enable_uart_irq4`])
     /// cannot coexist: it needs the 8259 PIT source, which excludes the IOAPIC one. A PCI NVMe
-    /// endpoint and the xHCI function also contribute their INTx lines (GSI 16 and 17) through
-    /// the same IOAPIC source.
+    /// endpoint and the opt-in xHCI, NIC and audio functions also contribute their INTx lines
+    /// (GSI 16, 17, 18 and 19) through the same IOAPIC source; the audio source also cuts the
+    /// quantum at its stream events and wakes a halted CPU at a buffer completion (ISSUE-702: the
+    /// Windows guest of the unified loop installs this chain on a ROM board with `linux_profile`).
     pub fn enable_uart_ioapic_irq4(&mut self) -> bool {
         if self.uart_ioapic_source.is_some() {
             return true;
@@ -5735,6 +5734,7 @@ mod failure_smoke_tests;
 mod tests {
     mod audio_board;
     mod nic_board;
+    mod pci_intx_table;
     mod xhci_board;
     use super::*;
     use crate::{
@@ -9750,7 +9750,6 @@ mod tests {
         handler_offset: usize,
         budget: u64,
     ) -> (LoadedFirmwareBoard, crate::FirmwareUnifiedRun) {
-        const IDT: u64 = 0x2000;
         let mut rom = code.to_vec();
         rom.resize(handler_offset, 0x90);
         #[rustfmt::skip]
@@ -9760,7 +9759,23 @@ mod tests {
             0xC7, 0x80, 0xB0, 0x00, 0x00, 0x00, 0, 0, 0, 0,       // mov dword [rax+0xb0], 0 (EOI)
             0xF4,                                                 // hlt (IF = 0)
         ]);
-        let mut board = load_firmware_image(&minor2_image(&rom), &linux_config()).unwrap();
+        windows_idt_run(&linux_config(), &rom, handler_offset, 0x40, budget, |_| {})
+    }
+
+    /// The Windows unified run of `rom` on a board of `config` with a guest IDT whose gate for
+    /// `vector` (64-bit interrupt gate, selector 8) points at `handler_offset` of the ROM. `prepare`
+    /// gets the loaded board before the run (host-side device set-up). Returns the board and the
+    /// report.
+    fn windows_idt_run(
+        config: &FirmwareBoardConfig,
+        rom: &[u8],
+        handler_offset: usize,
+        vector: u8,
+        budget: u64,
+        prepare: impl FnOnce(&mut LoadedFirmwareBoard),
+    ) -> (LoadedFirmwareBoard, crate::FirmwareUnifiedRun) {
+        const IDT: u64 = 0x2000;
+        let mut board = load_firmware_image(&minor2_image(rom), config).unwrap();
         let handler = board.state().rip + handler_offset as u64;
         let mut write = |address: u64, bytes: &[u8]| {
             for (index, byte) in bytes.iter().enumerate() {
@@ -9782,7 +9797,7 @@ mod tests {
         gate[5] = 0x8E;
         gate[6..8].copy_from_slice(&((handler >> 16) as u16).to_le_bytes());
         gate[8..12].copy_from_slice(&((handler >> 32) as u32).to_le_bytes());
-        write(IDT + 0x40 * 16, &gate);
+        write(IDT + u64::from(vector) * 16, &gate);
         let state = board.state_mut();
         state.idtr = Some(od_isa::state::Idtr {
             base: IDT,
@@ -9795,6 +9810,7 @@ mod tests {
             access: 0x9B,
             flags: 0xA,
         });
+        prepare(&mut board);
         let run = crate::run_firmware_unified_guest(
             &mut board,
             budget,

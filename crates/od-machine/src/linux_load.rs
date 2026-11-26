@@ -469,6 +469,14 @@ pub(crate) fn load_linux_direct(
     if !config.linux_profile {
         return Err(LinuxLoadError::NotLinuxProfile);
     }
+    // ISSUE-702: the opt-in PCI functions are served by a ROM board only: the Linux direct set
+    // loop opens none of their BAR windows, its ACPI blob routes none of them, and its SMP paths
+    // do not service them.
+    if config.xhci.is_some() || config.nic.is_some() || config.audio {
+        return Err(LinuxLoadError::Board(FirmwareBoardError::Config(
+            "the xHCI, NIC and audio functions need a firmware board (no Linux direct boot)",
+        )));
+    }
     let header = parse_linux_bzimage_header(input.bzimage).map_err(LinuxLoadError::Header)?;
     if let Some(at) = input.cmdline.iter().position(|&b| b == 0) {
         return Err(LinuxLoadError::CmdlineContainsNul { at });
@@ -1791,6 +1799,45 @@ mod tests {
                 pm_code_size: 0x200
             })
         );
+    }
+
+    /// ISSUE-702: the opt-in PCI functions are served by a ROM board only; the Linux direct
+    /// loader refuses each of them before it reads the kernel.
+    #[test]
+    fn the_linux_direct_loader_refuses_the_opt_in_pci_functions() {
+        let (acpi, blob) = acpi();
+        let base = config(128 * MIB);
+        for config in [
+            FirmwareBoardConfig {
+                audio: true,
+                ..base.clone()
+            },
+            FirmwareBoardConfig {
+                nic: Some(crate::NicConfig {
+                    mac: [0x02, 0, 0, 0, 0, 1],
+                }),
+                ..base.clone()
+            },
+            FirmwareBoardConfig {
+                xhci: Some(Default::default()),
+                ..base.clone()
+            },
+        ] {
+            let input = LinuxLoadInput {
+                config: &config,
+                bzimage: b"",
+                initrd: None,
+                cmdline: b"",
+                acpi: &acpi,
+                acpi_blob: &blob,
+            };
+            assert!(matches!(
+                load_linux_direct(&input),
+                Err(LinuxLoadError::Board(FirmwareBoardError::Config(
+                    "the xHCI, NIC and audio functions need a firmware board (no Linux direct boot)"
+                )))
+            ));
+        }
     }
 
     // ---- input errors, reported before the board exists ----

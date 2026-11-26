@@ -2081,6 +2081,13 @@ pub fn run_firmware_unified_guest(
             "run_firmware_unified (Windows) needs the Linux-profile PIT and no 8259 source",
         ));
     }
+    // ISSUE-702: the Linux guest runs on the 8259 model (PIT -> IR0, UART -> IR4); the INTx lines
+    // of the opt-in PCI functions reach only the IOAPIC, so they would never reach this guest.
+    if !windows && board.has_opt_in_pci_function() {
+        return Err(crate::FirmwareBoardError::Config(
+            "run_firmware_unified (Linux) does not deliver the xHCI, NIC and audio INTx lines (8259 model)",
+        ));
+    }
     // The entry state of a ROM models no descriptors; see `model_unified_entry_descriptors`.
     crate::firmware_board::model_unified_entry_descriptors(board.state_mut());
 
@@ -2131,9 +2138,9 @@ pub fn run_firmware_unified_guest(
     }
     // S7-32: the Windows guest runs on the xAPIC platform the MADT describes (one LAPIC, the
     // IOAPIC with the ISA overrides): PIT channel 0 -> INTIN2, COM1 -> INTIN4 and the PCI INTx
-    // lines (NVMe GSI 16, xHCI 17, NIC 18) through the IOAPIC, MSI-X to the LAPIC, the LAPIC timer
-    // dispatched by the clock owner, and CR8 bound to the TPR (`with_cr8_tpr`, see
-    // `Cr8TprLink`). The windows of the LAPIC and IOAPIC open here, before the set windows are
+    // lines (NVMe GSI 16, xHCI 17, NIC 18, audio 19) through the IOAPIC, MSI-X to the LAPIC,
+    // the LAPIC timer dispatched by the clock owner, and CR8 bound to the TPR (`with_cr8_tpr`,
+    // see `Cr8TprLink`). The windows of the LAPIC and IOAPIC open here, before the set windows are
     // taken from the bus. The 8259 is still bound as ports (the firmware masks it) but injects
     // nothing: one board source at a time.
     let cr8 = Cell::new(0u8);
