@@ -19,6 +19,14 @@
 //! - A zero guest window with data waiting and nothing in flight starts a probe (an empty ACK one byte
 //!   behind the sequence number) with the interval doubling from 1 s to 8 s; it never gives up
 //!   (L10 is about unacknowledged segments, and a guest may keep a window closed for long).
+//! - The window to the guest is the free space of the guest-to-host buffer, at most 65 535 (so one
+//!   byte of the 65 536-byte buffer stays unoffered while the buffer is empty). Its right edge only
+//!   moves forward and only by min(TCP_BUFFER / 2, MSS) or more (receiver SWS avoidance, RFC 9293,
+//!   section 3.8.6.2.2); data beyond the edge is cut off, so a guest that fills the window sees a zero
+//!   window. A FIN is taken even beyond the edge once all data before it is taken (it needs no
+//!   buffer; RFC 9293, section 3.10.7.4 would cut it, Linux takes it too). After the host socket
+//!   drained the buffer, an ACK announces the new edge when the guest is held by the window (less
+//!   than that step open) and the edge can move by the step (ISSUE-706).
 //! - The initial sequence number advances by a fixed odd step per connection (no randomness: the
 //!   guest is the only peer and sees no other flows).
 //! - A segment without a flow gets RST unless it is a plain SYN (opens a flow) or carries RST
@@ -45,6 +53,15 @@ pub const TCP_MSS: u16 = 1460;
 pub const TCP_WINDOW: u16 = 65_535;
 /// L7: the buffer of each direction of a flow.
 pub const TCP_BUFFER: usize = 65_536;
+/// Receiver SWS avoidance (RFC 9293, section 3.8.6.2.2, MUST-39): the right edge of the window moves
+/// only when it can move by at least min(Fr * RCV.BUFF, Eff.snd.MSS) with Fr = 1/2. The guest's
+/// effective send MSS is not known; it is at most the MSS we announce, which is taken (the larger,
+/// conservative step).
+const WINDOW_STEP: u32 = if TCP_BUFFER / 2 < TCP_MSS as usize {
+    (TCP_BUFFER / 2) as u32
+} else {
+    TCP_MSS as u32
+};
 /// L9: how long a host connect may take.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// L10: the first retransmission timeout, its ceiling, and the number of retransmissions of the
@@ -342,8 +359,11 @@ struct TcpFlow {
     host_eof: bool,
     fin_acked: bool,
     shut_wr: bool,
-    /// The window of the last segment sent to the guest.
+    /// The window of the last segment sent to the guest (for `tcp_zero_window`).
     last_adv_window: u16,
+    /// The right edge of the window last announced to the guest (`rcv_nxt` + window): data beyond it is
+    /// not taken, and it only moves forward.
+    rcv_edge: u32,
     started: Instant,
     last_activity: Instant,
     rto: Duration,
@@ -355,8 +375,24 @@ struct TcpFlow {
 }
 
 impl TcpFlow {
+    /// What is left of the window last announced (0 once the guest has filled it, also when its FIN
+    /// took the number after the edge).
+    fn open_window(&self) -> u32 {
+        let open = self.rcv_edge.wrapping_sub(self.rcv_nxt);
+        if (open as i32) < 0 { 0 } else { open }
+    }
+
+    /// The window the next segment announces: the free buffer (at most 65 535, no scaling), but the
+    /// right edge moves only by [`WINDOW_STEP`] or more (receiver SWS avoidance); a smaller gain keeps
+    /// the old edge. The free buffer never falls below the open window, so the window never shrinks.
     fn advertised_window(&self) -> u16 {
-        self.to_host.free().min(usize::from(TCP_WINDOW)) as u16
+        let open = self.open_window();
+        let free = self.to_host.free().min(usize::from(TCP_WINDOW)) as u32;
+        (if free >= open + WINDOW_STEP {
+            free
+        } else {
+            open
+        }) as u16
     }
 
     fn send(
@@ -386,6 +422,7 @@ impl TcpFlow {
                 bump(&mut ctx.counters.tcp_zero_window);
             }
             self.last_adv_window = window;
+            self.rcv_edge = self.rcv_nxt.wrapping_add(u32::from(window));
         }
         sent
     }
@@ -400,9 +437,9 @@ impl TcpFlow {
         self.send(ctx, key, iss, SYN | ACK, true, &[]);
     }
 
-    /// RST valid when its number lies inside the window we announce (RFC 9293, section 3.10.7.4).
+    /// RST valid when its number lies inside the window we announced (RFC 9293, section 3.10.7.4).
     fn rst_in_window(&self, seg: &TcpSegment<'_>) -> bool {
-        seg.seq.wrapping_sub(self.rcv_nxt) < u32::from(self.advertised_window()).max(1)
+        seg.seq.wrapping_sub(self.rcv_nxt) < self.open_window().max(1)
     }
 
     /// New data acknowledged by the guest: frees the buffer and restarts the timer with RTO 1 s.
@@ -422,7 +459,10 @@ impl TcpFlow {
         self.rto_deadline = (self.snd_una != self.snd_max).then_some(now + RTO_INITIAL);
     }
 
-    /// Data and FIN of a segment that starts at or before `rcv_nxt`; later data is not queued.
+    /// Data and FIN of a segment that starts at or before `rcv_nxt`; later data is not queued, and data
+    /// beyond the announced window is cut off (RFC 9293, section 3.10.7.4), so the buffer never holds
+    /// more than the guest was offered. The FIN is taken when every byte before it is, also beyond the
+    /// right edge (a deviation from section 3.10.7.4: the FIN takes no buffer).
     fn accept_data(&mut self, seg: &TcpSegment<'_>, counters: &mut od_machine::NetCounters) {
         let ahead = seg.seq.wrapping_sub(self.rcv_nxt) as i32;
         if ahead > 0 {
@@ -434,7 +474,8 @@ impl TcpFlow {
         }
         let skip = (-i64::from(ahead)) as usize;
         let fresh = seg.data.get(skip..).unwrap_or(&[]);
-        let taken = self.to_host.push(fresh);
+        let room = (self.open_window() as usize).min(fresh.len());
+        let taken = self.to_host.push(&fresh[..room]);
         self.rcv_nxt = self.rcv_nxt.wrapping_add(taken as u32);
         if seg.flags & FIN != 0 && taken == fresh.len() {
             let fin_seq = seg.seq.wrapping_add(seg.data.len() as u32);
@@ -625,11 +666,19 @@ impl TcpFlow {
         }
     }
 
-    /// A window update after the host socket drained a buffer that had closed the window.
+    /// A window update after the host socket drained the guest-to-host buffer: the ACKs of this turn
+    /// left before the drain and carry the old edge, so a sender that has filled the window would wait
+    /// for its own timer. Sent when the guest is held by the window (less than [`WINDOW_STEP`] of it is
+    /// open, whether zero or not) and the right edge can move by [`WINDOW_STEP`] or more; smaller gains
+    /// wait (receiver SWS avoidance). A guest with a wider open window still sends, and our ACKs carry
+    /// the new edge. Called after `send_data`: a data segment of this turn already carried the edge.
+    /// After the guest's FIN no data follows and no update is needed.
     fn send_window_update(&mut self, ctx: &mut Ctx<'_>, key: &FlowKey) {
-        if self.last_adv_window == 0
+        let open = self.open_window();
+        if !self.guest_fin
+            && open < WINDOW_STEP
+            && u32::from(self.advertised_window()) > open
             && ctx.rx_has_room()
-            && (self.to_host.free() >= usize::from(TCP_MSS) || self.to_host.is_empty())
         {
             self.send_ack(ctx, key);
         }
@@ -765,8 +814,8 @@ impl TcpFlow {
                 if !self.pump_host(ctx, key, now) {
                     return Outcome::Remove;
                 }
-                self.send_window_update(ctx, key);
                 self.send_data(ctx, key, now);
+                self.send_window_update(ctx, key);
                 self.check_linger(now);
                 self.run_timers(ctx, key, now)
             }
@@ -925,6 +974,7 @@ impl TcpEngine {
             fin_acked: false,
             shut_wr: false,
             last_adv_window: TCP_WINDOW,
+            rcv_edge: rcv_nxt.wrapping_add(u32::from(TCP_WINDOW)),
             started: now,
             last_activity: now,
             rto: RTO_INITIAL,

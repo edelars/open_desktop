@@ -244,15 +244,16 @@ def main() -> int:
             "One thread runs the generator and the backend, so every number includes the generator "
             "(series generator_tcp_frame gives its cost per 1460-byte segment).",
             "Tight loop: run_at is called again at once; sleep_1ms: thread::sleep(1 ms) after each run_at "
-            "(actual period in extra.mean_turn_us, about 1.51 ms). A sleep_1ms series is bounded by what one "
-            "run_at moves divided by the period: TCP host->guest 65 535 B (guest window), TCP guest->host about "
-            "half of it (window-update defect), UDP host->guest UDP_RECV_BATCH 32 x 1472 B; each description gives "
+            "(actual period in extra.mean_turn_us; it depends on the run, 1.27-1.52 ms seen). A sleep_1ms series is bounded by what one "
+            "run_at moves divided by the period: TCP host->guest 65 535 B (guest window), TCP guest->host "
+            "65 535 B (backend window), UDP host->guest UDP_RECV_BATCH 32 x 1472 B; each description gives "
             "the bound.",
-            "Window-update defect of the backend (tcp.rs send_window_update sends an update only after a zero "
-            "window, and TCP_BUFFER 65 536 > TCP_WINDOW 65 535 keeps the window above zero): tcp_guest_to_host and "
-            "tcp_guest_to_host_sleep_1ms are understated about twofold (one more turn per window for a 1-byte "
-            "segment); tcp_guest_to_host_full_segments counts the stalls, its MB/s (extra.mb_per_s) is set by the "
-            "300 ms timer of the bench, not by the backend.",
+            "Window update (ISSUE-706, fixed after the S11-31e baseline of 2026-11-26): the backend announces the "
+            "window drained by the host socket in the same run_at when the guest has less than min(32 KiB, MSS) "
+            "open and the right edge can move by that step; "
+            "before the fix it did so only after a zero window that was never reached, and the guest->host series "
+            "were understated about twofold. tcp_guest_to_host_full_segments counts the stalls, its MB/s "
+            "(extra.mb_per_s) is set by the 300 ms timer of the bench, not by the backend.",
             "UDP throughput values are delivered rates; losses are in extra.delivered_fraction. udp_host_to_guest "
             "delivers every datagram, so its rate is set by the server: a lower bound of the backend. "
             "extra.system_udp_full_socket_buffer_drops is the system-wide delta of netstat -s -p udp "

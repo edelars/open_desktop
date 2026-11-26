@@ -1055,10 +1055,10 @@ fn specs() -> Vec<Spec> {
         Spec {
             name: "tcp_guest_to_host",
             unit: "MB/s",
-            description: "64 MiB guest -> host server, run_at in a tight loop, the guest fills the usable window. \
-                Understated by the window-update defect (tcp.rs send_window_update fires only after a zero window, \
-                which TCP_BUFFER 65536 > TCP_WINDOW 65535 never reaches): every window costs one more turn for a \
-                1-byte segment (extra.guest_short_segments, about 2 per 64 KiB)",
+            description: "64 MiB guest -> host server, run_at in a tight loop, the guest fills the usable window \
+                (extra.guest_short_segments: segments shorter than the MSS it sent for that). Since ISSUE-706 the \
+                backend announces the drained window in the same turn; the S11-31e baseline of 2026-11-26 was \
+                taken before that fix",
             run: ok(|| tcp_guest_to_host(TCP_BYTES, None, Sender::FillWindow)),
         },
         Spec {
@@ -1066,7 +1066,8 @@ fn specs() -> Vec<Spec> {
             unit: "stalls per 64 MiB",
             description: "64 MiB guest -> host, tight loop, the guest sends only full segments: the value is the number \
                 of times the usable window stayed below the MSS until the guest's own 300 ms timer (GUEST_RTO of the \
-                bench). extra.mb_per_s is set by that timer, not a throughput of the backend",
+                bench). extra.mb_per_s is set by that timer, not a throughput of the backend. Expected 0 since \
+                ISSUE-706 (the window update after the drain)",
             run: ok(|| {
                 value_from(
                     tcp_guest_to_host(TCP_BYTES, None, Sender::FullSegments),
@@ -1084,16 +1085,17 @@ fn specs() -> Vec<Spec> {
         Spec {
             name: "tcp_guest_to_host_sleep_1ms",
             unit: "MB/s",
-            description: "16 MiB guest -> host, thread::sleep(1 ms) after every run_at (actual period extra.mean_turn_us, \
-                about 1.51 ms). Bound: about half the window per period (the window-update defect, see \
-                tcp_guest_to_host): 32 768 B / 1.51 ms = 21.7 MB/s",
+            description: "16 MiB guest -> host, thread::sleep(1 ms) after every run_at (actual period extra.mean_turn_us; \
+                it depends on the run). Bound: the backend window per period, 65 535 B / extra.mean_turn_us \
+                (43.4 MB/s at 1.51 ms; before ISSUE-706 about half of it)",
             run: ok(|| tcp_guest_to_host(TCP_BYTES_PERIOD, PERIOD_1MS, Sender::FillWindow)),
         },
         Spec {
             name: "tcp_host_to_guest_sleep_1ms",
             unit: "MB/s",
-            description: "16 MiB host -> guest, thread::sleep(1 ms) after every run_at (actual period about 1.51 ms). \
-                Bound: the guest window per period, 65 535 B / 1.51 ms = 43.4 MB/s",
+            description: "16 MiB host -> guest, thread::sleep(1 ms) after every run_at (actual period \
+                extra.mean_turn_us; it depends on the run). Bound: the guest window per period, \
+                65 535 B / extra.mean_turn_us (43.4 MB/s at 1.51 ms)",
             run: ok(|| tcp_host_to_guest(TCP_BYTES_PERIOD, PERIOD_1MS)),
         },
         Spec {
@@ -1115,7 +1117,7 @@ fn specs() -> Vec<Spec> {
             name: "udp_host_to_guest_sleep_1ms",
             unit: "fraction lost",
             description: "20000 datagrams host -> guest, unpaced server, thread::sleep(1 ms) after every run_at: the value \
-                is the fraction lost. Bound of the delivered rate: UDP_RECV_BATCH 32 x 1472 B / 1.51 ms = 31.2 MB/s \
+                is the fraction lost. Bound of the delivered rate: UDP_RECV_BATCH 32 x 1472 B / extra.mean_turn_us (31.2 MB/s at 1.51 ms) \
                 (extra.delivered_mb_per_s); the rest overflows a socket buffer (extra.system_udp_full_socket_buffer_drops)",
             run: ok(|| lost(udp_host_to_guest(UDP_COUNT, PERIOD_1MS, None))),
         },

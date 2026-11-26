@@ -3,7 +3,7 @@
 //! replies of the backend are checked field by field with the reference checksum, not with the
 //! production one.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 use std::sync::{Arc, Mutex};
@@ -255,7 +255,11 @@ impl Rig {
     }
 
     fn open_to(&mut self, dst: Ipv4Addr, dst_port: u16, guest_port: u16) -> Conn {
-        self.send_syn(dst, guest_port, dst_port, 1000, &MSS_1460);
+        self.open_with_isn(dst, dst_port, guest_port, 1000)
+    }
+
+    fn open_with_isn(&mut self, dst: Ipv4Addr, dst_port: u16, guest_port: u16, isn: u32) -> Conn {
+        self.send_syn(dst, guest_port, dst_port, isn, &MSS_1460);
         let replies = self.tcp_replies();
         assert_eq!(replies.len(), 1, "one SYN-ACK");
         assert_eq!(replies[0].flags, SYN | ACK);
@@ -263,7 +267,7 @@ impl Rig {
             dst,
             guest_port,
             dst_port,
-            g_seq: 1001,
+            g_seq: isn.wrapping_add(1),
             h_next: replies[0].seq.wrapping_add(1),
             window: 65535,
         };
@@ -910,7 +914,8 @@ fn a_window_update_that_the_full_l3_queue_refused_is_sent_later() {
     let mut c = rig.open();
     let stream = rig.stream(0);
     stream.lock().unwrap().write_budget = 0;
-    let data = pattern(65_536);
+    // The whole first window (65 535) closes it.
+    let data = pattern(65_535);
     for chunk in data.chunks(1024) {
         rig.guest(&mut c, ACK | PSH, chunk);
         rig.replies();
@@ -1325,23 +1330,22 @@ fn broken_tcp_segments_are_dropped_before_any_socket_or_flow() {
 // ---- Buffers, windows, retransmission ---------------------------------------------------------
 
 #[test]
-fn guest_to_host_buffer_l7_closes_the_window_and_one_more_byte_is_not_taken() {
+fn guest_to_host_window_l8_closes_at_its_right_edge_and_one_more_byte_is_not_taken() {
     let mut rig = Rig::new();
     let mut c = rig.open();
     let stream = rig.stream(0);
     stream.lock().unwrap().write_budget = 0;
-    let data = pattern(65_536);
+    // The first window is 65 535 (no scaling); the buffer holds 65 536, but the right edge does not
+    // move for the one byte it has more (less than min(32 KiB, MSS)), so the window falls to zero.
+    let data = pattern(65_535);
+    let mut sent = 0;
     for (i, chunk) in data.chunks(1024).enumerate() {
         rig.guest(&mut c, ACK | PSH, chunk);
+        sent += chunk.len();
         let r = rig.tcp_replies();
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].ack, c.g_seq);
-        let free = 65_536 - (i + 1) * 1024;
-        assert_eq!(
-            usize::from(r[0].window),
-            free.min(65_535),
-            "after chunk {i}"
-        );
+        assert_eq!(usize::from(r[0].window), 65_535 - sent, "after chunk {i}");
     }
     assert_eq!(rig.counters().tcp_zero_window, 1);
 
@@ -1364,8 +1368,299 @@ fn guest_to_host_buffer_l7_closes_the_window_and_one_more_byte_is_not_taken() {
     rig.guest(&mut c, ACK | PSH, &[0xEE]);
     assert_eq!(rig.tcp_replies()[0].ack, c.g_seq);
     let s = stream.lock().unwrap();
-    assert_eq!(s.written.len(), 65_537);
-    assert_eq!(s.written[65_536], 0xEE);
+    assert_eq!(s.written.len(), 65_536);
+    assert_eq!(s.written[65_535], 0xEE);
+}
+
+#[test]
+fn guest_to_host_buffer_l7_holds_65_536_bytes_and_one_more_is_not_taken() {
+    // The buffer reaches its limit when a window is announced while it still holds data: 1 byte
+    // left + a window of 65 535 = 65 536.
+    let mut rig = Rig::new();
+    let mut c = rig.open();
+    let stream = rig.stream(0);
+    stream.lock().unwrap().write_budget = 0;
+    guest_burst(&mut rig, &mut c, 65_535);
+    assert_eq!(rig.tcp_replies().last().unwrap().window, 0);
+    stream.lock().unwrap().write_budget = 65_534;
+    rig.tick(Duration::from_millis(1));
+    let r = rig.tcp_replies();
+    assert_eq!((r.len(), r[0].ack, r[0].window), (1, c.g_seq, 65_535));
+    assert_eq!(stream.lock().unwrap().written.len(), 65_534);
+    assert_eq!(stream.lock().unwrap().write_budget, 0);
+
+    // The second window fills the buffer to 65 536.
+    let first = c.g_seq;
+    guest_burst(&mut rig, &mut c, 65_535);
+    let r = rig.tcp_replies();
+    assert_eq!(
+        (r.last().unwrap().ack, r.last().unwrap().window),
+        (c.g_seq, 0)
+    );
+    assert_eq!(c.g_seq.wrapping_sub(first), 65_535);
+    assert_eq!(rig.counters().tcp_zero_window, 2);
+
+    // Byte 65 537 of the buffer: not taken.
+    rig.guest(&mut c, ACK | PSH, &[0xEE]);
+    c.g_seq = c.g_seq.wrapping_sub(1);
+    let r = rig.tcp_replies();
+    assert_eq!((r.len(), r[0].ack, r[0].window), (1, c.g_seq, 0));
+
+    // The host takes everything, in order.
+    stream.lock().unwrap().write_budget = usize::MAX;
+    rig.tick(Duration::from_millis(1));
+    let r = rig.tcp_replies();
+    assert_eq!((r.len(), r[0].ack, r[0].window), (1, c.g_seq, 65_535));
+    let mut expected = pattern(65_535);
+    expected.extend(pattern(65_535));
+    assert_eq!(stream.lock().unwrap().written, expected);
+}
+
+/// The guest sends `bytes` in full segments within one turn (all frames first, then one `run_at`),
+/// as a sender does between two turns of the I/O loop.
+fn guest_burst(rig: &mut Rig, c: &mut Conn, bytes: usize) {
+    for chunk in pattern(bytes).chunks(1460) {
+        let frame = c.frame(ACK | PSH, chunk);
+        c.g_seq = c.g_seq.wrapping_add(chunk.len() as u32);
+        rig.b.transmit(&frame).unwrap();
+    }
+    rig.tick(Duration::from_millis(1));
+}
+
+#[test]
+fn after_the_host_drains_the_buffer_the_guest_gets_the_window_without_sending_again() {
+    // ISSUE-706: the ACKs of a turn leave before the host socket is written and carry the old edge;
+    // the window update after the drain must come when the guest is held by the window (less than
+    // an MSS open), zero or not.
+    for (bytes, open) in [(65_535, 0), (64_240, 1_295)] {
+        let mut rig = Rig::new();
+        let mut c = rig.open();
+        guest_burst(&mut rig, &mut c, bytes);
+        let r = rig.tcp_replies();
+        let segments = bytes.div_ceil(1460);
+        assert_eq!(
+            r.len(),
+            segments + 1,
+            "{bytes}: an ACK per segment and one update"
+        );
+        assert_eq!(r[segments - 1].window, open, "{bytes}");
+        let update = &r[segments];
+        assert_eq!(
+            (update.flags, update.ack, update.window, update.data.len()),
+            (ACK, c.g_seq, 65_535, 0),
+            "{bytes}"
+        );
+        assert_eq!(rig.stream(0).lock().unwrap().written.len(), bytes);
+        assert_eq!(rig.counters().tcp_zero_window, u64::from(open == 0));
+        // Nothing more moved: the next turn sends nothing.
+        rig.tick(Duration::from_millis(1));
+        assert!(rig.replies().is_empty(), "{bytes}");
+    }
+}
+
+#[test]
+fn a_guest_with_an_mss_of_window_open_gets_the_new_edge_with_the_next_ack_only() {
+    let mut rig = Rig::new();
+    let mut c = rig.open();
+    guest_burst(&mut rig, &mut c, 40_880);
+    let r = rig.tcp_replies();
+    assert_eq!(r.len(), 28, "an ACK per segment, no update");
+    assert_eq!(r[27].window, 65_535 - 40_880);
+    assert_eq!(rig.stream(0).lock().unwrap().written.len(), 40_880);
+    rig.tick(Duration::from_millis(1));
+    assert!(rig.replies().is_empty());
+    // The guest still had 24 655 open and sends; its ACK carries the drained window.
+    rig.guest(&mut c, ACK | PSH, &[1]);
+    let r = rig.tcp_replies();
+    assert_eq!((r.len(), r[0].ack, r[0].window), (1, c.g_seq, 65_535));
+}
+
+#[test]
+fn a_data_segment_to_the_guest_carries_the_window_update() {
+    let mut rig = Rig::new();
+    let mut c = rig.open();
+    rig.stream(0).lock().unwrap().inbound.extend(pattern(1_000));
+    guest_burst(&mut rig, &mut c, 65_535);
+    let r = rig.tcp_replies();
+    let segments = 65_535usize.div_ceil(1460);
+    assert_eq!(r.len(), segments + 1, "no separate update");
+    let data = &r[segments];
+    assert_eq!(
+        (data.ack, data.window, data.data.len()),
+        (c.g_seq, 65_535, 1_000)
+    );
+}
+
+#[test]
+fn an_rst_beyond_the_announced_edge_is_ignored_even_where_the_buffer_has_room() {
+    let mut rig = Rig::new();
+    let mut c = rig.open();
+    let stream = rig.stream(0);
+    stream.lock().unwrap().write_budget = 0;
+    // 10 000 open; the host takes 1 000 more, which is not announced: the buffer has 11 001 free.
+    guest_burst(&mut rig, &mut c, 55_535);
+    assert_eq!(rig.tcp_replies().last().unwrap().window, 10_000);
+    stream.lock().unwrap().write_budget = 1_000;
+    rig.tick(Duration::from_millis(1));
+    assert!(rig.replies().is_empty());
+    let at = |offset: u32| Conn {
+        g_seq: c.g_seq.wrapping_add(offset),
+        ..c.clone()
+    };
+    rig.push(&at(10_500).frame(RST, &[]));
+    assert_eq!(rig.flows(), 1, "beyond the edge: ignored");
+    assert!(!stream.lock().unwrap().closed);
+    rig.push(&at(9_999).frame(RST, &[]));
+    assert_eq!(rig.flows(), 0, "inside the window: the flow goes");
+    assert!(stream.lock().unwrap().closed);
+}
+
+#[test]
+fn the_window_edge_wraps_past_zero_of_the_sequence_space() {
+    let mut rig = Rig::new();
+    let mut c = rig.open_with_isn(SERVER, 80, 40000, u32::MAX - 20_000);
+    let stream = rig.stream(0);
+    stream.lock().unwrap().write_budget = 0;
+    guest_burst(&mut rig, &mut c, 65_535);
+    let r = rig.tcp_replies();
+    assert_eq!(
+        (r.last().unwrap().ack, r.last().unwrap().window),
+        (c.g_seq, 0)
+    );
+    assert!(c.g_seq < 50_000, "the sequence wrapped");
+    rig.guest(&mut c, ACK | PSH, &[0xEE]);
+    c.g_seq = c.g_seq.wrapping_sub(1);
+    let r = rig.tcp_replies();
+    assert_eq!((r.len(), r[0].ack, r[0].window), (1, c.g_seq, 0));
+    stream.lock().unwrap().write_budget = usize::MAX;
+    rig.tick(Duration::from_millis(1));
+    let r = rig.tcp_replies();
+    assert_eq!((r.len(), r[0].ack, r[0].window), (1, c.g_seq, 65_535));
+    rig.guest(&mut c, ACK | PSH, &pattern(1_000));
+    let r = rig.tcp_replies();
+    assert_eq!((r[0].ack, r[0].window), (c.g_seq, 64_535));
+    let mut expected = pattern(65_535);
+    expected.extend(pattern(1_000));
+    assert_eq!(stream.lock().unwrap().written, expected);
+}
+
+#[test]
+fn a_fin_is_taken_beyond_the_right_edge_once_all_data_before_it_is() {
+    // A bare FIN into a zero window, and the last data up to the edge with the FIN: both taken; the
+    // window stays 0 (the FIN's number lies past the edge) and no update follows the drain.
+    for last in [0usize, 1_460] {
+        let mut rig = Rig::new();
+        let mut c = rig.open();
+        let stream = rig.stream(0);
+        stream.lock().unwrap().write_budget = 0;
+        guest_burst(&mut rig, &mut c, 65_535 - last);
+        rig.tcp_replies();
+        let tail = pattern(65_535)[65_535 - last..].to_vec();
+        rig.guest(&mut c, FIN | ACK, &tail);
+        let r = rig.tcp_replies();
+        assert_eq!((r.len(), r[0].ack, r[0].window), (1, c.g_seq, 0), "{last}");
+        stream.lock().unwrap().write_budget = usize::MAX;
+        rig.tick(Duration::from_millis(1));
+        assert!(rig.replies().is_empty(), "{last}: no update after the FIN");
+        let s = stream.lock().unwrap();
+        assert_eq!(s.written, pattern(65_535), "{last}");
+        assert!(s.shut_wr, "{last}");
+    }
+
+    // Data beyond the edge with a FIN: the data is cut and the FIN waits for the rest.
+    let mut rig = Rig::new();
+    let mut c = rig.open();
+    let stream = rig.stream(0);
+    stream.lock().unwrap().write_budget = 0;
+    guest_burst(&mut rig, &mut c, 65_000);
+    rig.tcp_replies();
+    let data = pattern(1_000);
+    rig.guest(&mut c, FIN | ACK | PSH, &data);
+    let r = rig.tcp_replies();
+    assert_eq!(
+        (r.len(), r[0].ack, r[0].window),
+        (1, c.g_seq.wrapping_sub(466), 0)
+    );
+    stream.lock().unwrap().write_budget = usize::MAX;
+    rig.tick(Duration::from_millis(1));
+    let r = rig.tcp_replies();
+    assert_eq!(
+        (r.len(), r[0].window),
+        (1, 65_535),
+        "no FIN yet: the update goes"
+    );
+    c.g_seq = c.g_seq.wrapping_sub(466);
+    rig.guest(&mut c, FIN | ACK | PSH, &data[535..]);
+    let r = rig.tcp_replies();
+    assert_eq!(r[0].ack, c.g_seq);
+    assert!(stream.lock().unwrap().shut_wr);
+}
+
+#[test]
+fn a_gain_of_the_window_smaller_than_the_mss_is_not_announced() {
+    let mut rig = Rig::new();
+    let mut c = rig.open();
+    let stream = rig.stream(0);
+    stream.lock().unwrap().write_budget = 0;
+    // An open window: 10 000 left, the host takes 1 000 bytes.
+    guest_burst(&mut rig, &mut c, 55_535);
+    assert_eq!(rig.tcp_replies().last().unwrap().window, 10_000);
+    stream.lock().unwrap().write_budget = 1_000;
+    rig.tick(Duration::from_millis(1));
+    assert!(rig.replies().is_empty(), "no update for 1 000 bytes");
+    // The next ACK keeps the old right edge.
+    rig.guest(&mut c, ACK | PSH, &[1]);
+    let r = rig.tcp_replies();
+    assert_eq!((r.len(), r[0].ack, r[0].window), (1, c.g_seq, 9_999));
+
+    // A closed window opens at 1 460 bytes, not before.
+    guest_burst(&mut rig, &mut c, 9_999);
+    assert_eq!(rig.tcp_replies().last().unwrap().window, 0);
+    assert_eq!(rig.counters().tcp_zero_window, 1);
+    // Written so far: 1 000; the buffer holds 64 535, free 1 001 (the gain of the edge).
+    stream.lock().unwrap().write_budget = 458;
+    rig.tick(Duration::from_millis(1));
+    assert!(rig.replies().is_empty(), "free 1 459: below the MSS");
+    // A probe of the guest is answered with the zero window.
+    let probe = Conn {
+        g_seq: c.g_seq.wrapping_sub(1),
+        ..c.clone()
+    };
+    rig.push(&probe.frame(ACK, &[]));
+    let r = rig.tcp_replies();
+    assert_eq!((r.len(), r[0].ack, r[0].window), (1, c.g_seq, 0));
+    stream.lock().unwrap().write_budget = 1;
+    rig.tick(Duration::from_millis(1));
+    let r = rig.tcp_replies();
+    assert_eq!((r.len(), r[0].ack, r[0].window), (1, c.g_seq, 1_460));
+    assert_eq!(stream.lock().unwrap().written.len(), 1_459);
+}
+
+#[test]
+fn a_segment_beyond_the_right_edge_is_cut_at_it() {
+    let mut rig = Rig::new();
+    let mut c = rig.open();
+    let stream = rig.stream(0);
+    stream.lock().unwrap().write_budget = 0;
+    guest_burst(&mut rig, &mut c, 65_000);
+    assert_eq!(rig.tcp_replies().last().unwrap().window, 535);
+    // 1 000 bytes into a window of 535: 535 are taken, the window is closed.
+    let data = pattern(1_000);
+    rig.guest(&mut c, ACK | PSH, &data);
+    c.g_seq -= 465;
+    let r = rig.tcp_replies();
+    assert_eq!((r.len(), r[0].ack, r[0].window), (1, c.g_seq, 0));
+    assert_eq!(rig.counters().tcp_zero_window, 1);
+    // The host drains it: the window opens and the rest of the segment is taken.
+    stream.lock().unwrap().write_budget = usize::MAX;
+    rig.tick(Duration::from_millis(1));
+    let r = rig.tcp_replies();
+    assert_eq!((r.len(), r[0].ack, r[0].window), (1, c.g_seq, 65_535));
+    rig.guest(&mut c, ACK | PSH, &data[535..]);
+    assert_eq!(rig.tcp_replies()[0].ack, c.g_seq);
+    let s = stream.lock().unwrap();
+    assert_eq!(s.written.len(), 65_000 + 1_000);
+    assert_eq!(&s.written[65_000..], &data[..]);
 }
 
 #[test]
@@ -1794,6 +2089,8 @@ fn mutated_tcp_conversations_never_panic_leak_a_socket_or_lose_count_of_a_frame(
         bases.push(conv(0, 1000, b"x", port));
     }
     let mut calls = 0u64;
+    // The right edge (ack + window) announced to each flow, from its SYN-ACK on: it never moves back.
+    let mut edges: HashMap<(Ipv4Addr, u16, u16), u32> = HashMap::new();
     for _ in 0..30_000 {
         let mut frame = bases[rng.below(bases.len())].clone();
         if rng.below(4) == 0 {
@@ -1838,7 +2135,23 @@ fn mutated_tcp_conversations_never_panic_leak_a_socket_or_lose_count_of_a_frame(
         rig.b.run_at(rig.now);
         let mut buf = [0u8; NET_MAX_FRAME];
         while let Some(len) = rig.b.poll_receive(&mut buf) {
-            let _ = parse_reply(&buf[..len]);
+            let Reply::Tcp(t) = parse_reply(&buf[..len]) else {
+                continue;
+            };
+            if t.flags & RST != 0 {
+                continue;
+            }
+            let key = (t.src_ip, t.src_port, t.dst_port);
+            let edge = t.ack.wrapping_add(u32::from(t.window));
+            if t.flags & SYN != 0 {
+                edges.insert(key, edge);
+            } else if let Some(prev) = edges.get_mut(&key) {
+                assert!(
+                    edge.wrapping_sub(*prev) as i32 >= 0,
+                    "{key:?}: the right edge moved back from {prev} to {edge}"
+                );
+                *prev = edge;
+            }
         }
         // Flows in the table, flows in the handler and open host sockets are the same set.
         let open_sockets = rig

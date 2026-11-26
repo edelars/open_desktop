@@ -1,0 +1,1002 @@
+{
+ "task": "S11-31e",
+ "title": "NAT backend on the host loopback: TCP/UDP throughput, TCP/UDP/ICMP round trip, idle run_at cost",
+ "status": "preliminary",
+ "preliminary_reasons": [
+  "no NIC model and no guest: the generator calls transmit/run_at/poll_receive in one thread"
+ ],
+ "runs_per_series": 8,
+ "warmup_runs": 1,
+ "repeats_counted": 7,
+ "command": "python3 tools/bench/nat_loopback_bench.py --only tcp_guest_to_host,tcp_guest_to_host_sleep_1ms,tcp_guest_to_host_full_segments,tcp_host_to_guest,tcp_host_to_guest_sleep_1ms --date 2026-11-26-issue706",
+ "only_series": [
+  "tcp_guest_to_host",
+  "tcp_guest_to_host_sleep_1ms",
+  "tcp_guest_to_host_full_segments",
+  "tcp_host_to_guest",
+  "tcp_host_to_guest_sleep_1ms"
+ ],
+ "units": {
+  "MB/s": "10^6 bytes of payload per second",
+  "us": "microseconds",
+  "ns": "nanoseconds",
+  "fraction lost": "datagrams sent by the server and not delivered to the guest, 0..1",
+  "stalls per 64 MiB": "times the guest waited for its own 300 ms timer"
+ },
+ "fingerprint": {
+  "mac_model": "Mac15,11",
+  "chip": "Apple M3 Max",
+  "cpu_cores_performance_efficiency": [
+   "10",
+   "4"
+  ],
+  "macos_version": "26.7.1",
+  "macos_build": "25G241",
+  "host_page_size": "16384",
+  "build_mode": "release: cargo test --release (profile bench, inherits [profile.release]: lto=fat, codegen-units=1, debug-assertions off); the od-host lib unit-test binary",
+  "build_command": "cargo test -p od-host --release --lib --offline --no-run --message-format=json",
+  "executable": "target/release/deps/od_host-45e82feeed3d4c35",
+  "executable_sha256": "9f458f777a6fa85e45ca0d8d3f86b401d1994ffbae8d44026e1a5af3a6f848e5",
+  "sources": {
+   "git_diff_head_sha256": "deb42ece6768cb6dc4beabf4f692bc6518d49d09c3980ab5dc7186f8c124baf7",
+   "git_diff_head_bytes": 179738,
+   "untracked_od_host_nat_files": [],
+   "untracked_od_host_nat_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)",
+  "cargo": "cargo 1.99.0 (5f94df478 2026-08-27)",
+  "git_revision": "89109b3",
+  "git_branch": "stage11",
+  "git_tracked_changes": 24,
+  "nice": {
+   "target": -5,
+   "inside_bench_process": -5,
+   "how": "sudo -n nice -n -10 sudo -n -u $USER (shell niceness 5)"
+  },
+  "sysctl": {
+   "net.inet.udp.recvspace": "786896",
+   "net.inet.udp.maxdgram": "9216",
+   "net.inet.tcp.sendspace": "131072",
+   "net.inet.tcp.recvspace": "131072",
+   "kern.ipc.maxsockbuf": "8388608",
+   "net.inet.icmp.icmplim": ""
+  }
+ },
+ "conditions": {
+  "power": "Now drawing from 'AC Power'",
+  "load_average_1_5_15_min_before": [
+   5.96,
+   5.2,
+   4.78
+  ],
+  "python": "3.15.2",
+  "other_load": "not controlled: an ordinary interactive session; other builds and processes of the user may run"
+ },
+ "series": {
+  "tcp_guest_to_host": {
+   "unit": "MB/s",
+   "description": "64 MiB guest -> host server, run_at in a tight loop, the guest fills the usable window (extra.guest_short_segments: segments shorter than the MSS it sent for that). Since ISSUE-706 the backend announces the drained window in the same turn; the S11-31e baseline of 2026-11-26 was taken before that fix",
+   "warmup": {
+    "value": 2419.91,
+    "counted": false,
+    "note": "warm-up run, discarded from statistics"
+   },
+   "samples": [
+    2624.49,
+    2646.64,
+    2754.4,
+    1772.03,
+    2676.26,
+    2590.09,
+    2661.99
+   ],
+   "min": 1772.03,
+   "median": 2646.64,
+   "max": 2754.4,
+   "mean": 2532.27,
+   "stdev": 339.067,
+   "stdev_percent_of_mean": 13.3898,
+   "extra_per_counted_run": [
+    {
+     "bytes": 67108864,
+     "bytes_per_run_at": 64403.9,
+     "counters": {
+      "drop_host_resource": 0,
+      "drop_rx_queue_full": 0,
+      "drop_tx_queue_full": 0,
+      "icmp_echo_forwarded": 0,
+      "rx_frames": 47105,
+      "tcp_retransmits": 0,
+      "tcp_zero_window": 1024,
+      "tx_frames": 46081,
+      "udp_forwarded": 0
+     },
+     "guest_sender": "fill_window",
+     "guest_short_segments": 1024,
+     "guest_stalls_300ms": 0,
+     "loop_thread_cpu_s": 0.025543,
+     "max_frames_to_guest_per_turn": 46,
+     "mean_turn_us": 24.5396,
+     "run_at_calls": 1042,
+     "wall_s": 0.0255703
+    },
+    {
+     "bytes": 67108864,
+     "bytes_per_run_at": 64403.9,
+     "counters": {
+      "drop_host_resource": 0,
+      "drop_rx_queue_full": 0,
+      "drop_tx_queue_full": 0,
+      "icmp_echo_forwarded": 0,
+      "rx_frames": 47105,
+      "tcp_retransmits": 0,
+      "tcp_zero_window": 1024,
+      "tx_frames": 46081,
+      "udp_forwarded": 0
+     },
+     "guest_sender": "fill_window",
+     "guest_short_segments": 1024,
+     "guest_stalls_300ms": 0,
+     "loop_thread_cpu_s": 0.0253019,
+     "max_frames_to_guest_per_turn": 46,
+     "mean_turn_us": 24.3342,
+     "run_at_calls": 1042,
+     "wall_s": 0.0253562
+    },
+    {
+     "bytes": 67108864,
+     "bytes_per_run_at": 44561.0,
+     "counters": {
+      "drop_host_resource": 0,
+      "drop_rx_queue_full": 0,
+      "drop_tx_queue_full": 0,
+      "icmp_echo_forwarded": 0,
+      "rx_frames": 47107,
+      "tcp_retransmits": 0,
+      "tcp_zero_window": 1024,
+      "tx_frames": 46082,
+      "udp_forwarded": 0
+     },
+     "guest_sender": "fill_window",
+     "guest_short_segments": 1024,
+     "guest_stalls_300ms": 0,
+     "loop_thread_cpu_s": 0.0242353,
+     "max_frames_to_guest_per_turn": 46,
+     "mean_turn_us": 16.1781,
+     "run_at_calls": 1506,
+     "wall_s": 0.0243642
+    },
+    {
+     "bytes": 67108864,
+     "bytes_per_run_at": 5443.61,
+     "counters": {
+      "drop_host_resource": 0,
+      "drop_rx_queue_full": 0,
+      "drop_tx_queue_full": 0,
+      "icmp_echo_forwarded": 0,
+      "rx_frames": 47111,
+      "tcp_retransmits": 0,
+      "tcp_zero_window": 1026,
+      "tx_frames": 46084,
+      "udp_forwarded": 0
+     },
+     "guest_sender": "fill_window",
+     "guest_short_segments": 1026,
+     "guest_stalls_300ms": 0,
+     "loop_thread_cpu_s": 0.0377349,
+     "max_frames_to_guest_per_turn": 46,
+     "mean_turn_us": 3.07196,
+     "run_at_calls": 12328,
+     "wall_s": 0.0378712
+    },
+    {
+     "bytes": 67108864,
+     "bytes_per_run_at": 64403.9,
+     "counters": {
+      "drop_host_resource": 0,
+      "drop_rx_queue_full": 0,
+      "drop_tx_queue_full": 0,
+      "icmp_echo_forwarded": 0,
+      "rx_frames": 47105,
+      "tcp_retransmits": 0,
+      "tcp_zero_window": 1024,
+      "tx_frames": 46081,
+      "udp_forwarded": 0
+     },
+     "guest_sender": "fill_window",
+     "guest_short_segments": 1024,
+     "guest_stalls_300ms": 0,
+     "loop_thread_cpu_s": 0.0250215,
+     "max_frames_to_guest_per_turn": 46,
+     "mean_turn_us": 24.0649,
+     "run_at_calls": 1042,
+     "wall_s": 0.0250756
+    },
+    {
+     "bytes": 67108864,
+     "bytes_per_run_at": 64465.8,
+     "counters": {
+      "drop_host_resource": 0,
+      "drop_rx_queue_full": 0,
+      "drop_tx_queue_full": 0,
+      "icmp_echo_forwarded": 0,
+      "rx_frames": 47105,
+      "tcp_retransmits": 0,
+      "tcp_zero_window": 1024,
+      "tx_frames": 46081,
+      "udp_forwarded": 0
+     },
+     "guest_sender": "fill_window",
+     "guest_short_segments": 1024,
+     "guest_stalls_300ms": 0,
+     "loop_thread_cpu_s": 0.0258983,
+     "max_frames_to_guest_per_turn": 46,
+     "mean_turn_us": 24.8894,
+     "run_at_calls": 1041,
+     "wall_s": 0.0259098
+    },
+    {
+     "bytes": 67108864,
+     "bytes_per_run_at": 64839.5,
+     "counters": {
+      "drop_host_resource": 0,
+      "drop_rx_queue_full": 0,
+      "drop_tx_queue_full": 0,
+      "icmp_echo_forwarded": 0,
+      "rx_frames": 47105,
+      "tcp_retransmits": 0,
+      "tcp_zero_window": 1024,
+      "tx_frames": 46081,
+      "udp_forwarded": 0
+     },
+     "guest_sender": "fill_window",
+     "guest_short_segments": 1024,
+     "guest_stalls_300ms": 0,
+     "loop_thread_cpu_s": 0.0251553,
+     "max_frames_to_guest_per_turn": 46,
+     "mean_turn_us": 24.3575,
+     "run_at_calls": 1035,
+     "wall_s": 0.02521
+    }
+   ]
+  },
+  "tcp_guest_to_host_full_segments": {
+   "unit": "stalls per 64 MiB",
+   "description": "64 MiB guest -> host, tight loop, the guest sends only full segments: the value is the number of times the usable window stayed below the MSS until the guest's own 300 ms timer (GUEST_RTO of the bench). extra.mb_per_s is set by that timer, not a throughput of the backend. Expected 0 since ISSUE-706 (the window update after the drain)",
+   "warmup": {
+    "value": 0.0,
+    "counted": false,
+    "note": "warm-up run, discarded from statistics"
+   },
+   "samples": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "min": 0.0,
+   "median": 0.0,
+   "max": 0.0,
+   "mean": 0.0,
+   "stdev": 0.0,
+   "stdev_percent_of_mean": 0.0,
+   "extra_per_counted_run": [
+    {
+     "bytes": 67108864,
+     "bytes_per_run_at": 63131.6,
+     "counters": {
+      "drop_host_resource": 0,
+      "drop_rx_queue_full": 0,
+      "drop_tx_queue_full": 0,
+      "icmp_echo_forwarded": 0,
+      "rx_frames": 47010,
+      "tcp_retransmits": 0,
+      "tcp_zero_window": 0,
+      "tx_frames": 45965,
+      "udp_forwarded": 0
+     },
+     "guest_sender": "full_segments",
+     "guest_short_segments": 0,
+     "guest_stalls_300ms": 0,
+     "loop_thread_cpu_s": 0.025155,
+     "max_frames_to_guest_per_turn": 45,
+     "mb_per_s": 2665.1,
+     "mean_turn_us": 23.6882,
+     "run_at_calls": 1063,
+     "wall_s": 0.0251806
+    },
+    {
+     "bytes": 67108864,
+     "bytes_per_run_at": 63550.1,
+     "counters": {
+      "drop_host_resource": 0,
+      "drop_rx_queue_full": 0,
+      "drop_tx_queue_full": 0,
+      "icmp_echo_forwarded": 0,
+      "rx_frames": 47010,
+      "tcp_retransmits": 0,
+      "tcp_zero_window": 0,
+      "tx_frames": 45965,
+      "udp_forwarded": 0
+     },
+     "guest_sender": "full_segments",
+     "guest_short_segments": 0,
+     "guest_stalls_300ms": 0,
+     "loop_thread_cpu_s": 0.023807,
+     "max_frames_to_guest_per_turn": 45,
+     "mb_per_s": 2812.06,
+     "mean_turn_us": 22.5991,
+     "run_at_calls": 1056,
+     "wall_s": 0.0238647
+    },
+    {
+     "bytes": 67108864,
+     "bytes_per_run_at": 63610.3,
+     "counters": {
+      "drop_host_resource": 0,
+      "drop_rx_queue_full": 0,
+      "drop_tx_queue_full": 0,
+      "icmp_echo_forwarded": 0,
+      "rx_frames": 47010,
+      "tcp_retransmits": 0,
+      "tcp_zero_window": 0,
+      "tx_frames": 45965,
+      "udp_forwarded": 0
+     },
+     "guest_sender": "full_segments",
+     "guest_short_segments": 0,
+     "guest_stalls_300ms": 0,
+     "loop_thread_cpu_s": 0.0233164,
+     "max_frames_to_guest_per_turn": 45,
+     "mb_per_s": 2872.66,
+     "mean_turn_us": 22.1434,
+     "run_at_calls": 1055,
+     "wall_s": 0.0233613
+    },
+    {
+     "bytes": 67108864,
+     "bytes_per_run_at": 63550.1,
+     "counters": {
+      "drop_host_resource": 0,
+      "drop_rx_queue_full": 0,
+      "drop_tx_queue_full": 0,
+      "icmp_echo_forwarded": 0,
+      "rx_frames": 47010,
+      "tcp_retransmits": 0,
+      "tcp_zero_window": 0,
+      "tx_frames": 45965,
+      "udp_forwarded": 0
+     },
+     "guest_sender": "full_segments",
+     "guest_short_segments": 0,
+     "guest_stalls_300ms": 0,
+     "loop_thread_cpu_s": 0.0253629,
+     "max_frames_to_guest_per_turn": 45,
+     "mb_per_s": 2643.34,
+     "mean_turn_us": 24.0415,
+     "run_at_calls": 1056,
+     "wall_s": 0.0253879
+    },
+    {
+     "bytes": 67108864,
+     "bytes_per_run_at": 63370.0,
+     "counters": {
+      "drop_host_resource": 0,
+      "drop_rx_queue_full": 0,
+      "drop_tx_queue_full": 0,
+      "icmp_echo_forwarded": 0,
+      "rx_frames": 47010,
+      "tcp_retransmits": 0,
+      "tcp_zero_window": 0,
+      "tx_frames": 45965,
+      "udp_forwarded": 0
+     },
+     "guest_sender": "full_segments",
+     "guest_short_segments": 0,
+     "guest_stalls_300ms": 0,
+     "loop_thread_cpu_s": 0.0254159,
+     "max_frames_to_guest_per_turn": 45,
+     "mb_per_s": 2636.86,
+     "mean_turn_us": 24.0324,
+     "run_at_calls": 1059,
+     "wall_s": 0.0254503
+    },
+    {
+     "bytes": 67108864,
+     "bytes_per_run_at": 63610.3,
+     "counters": {
+      "drop_host_resource": 0,
+      "drop_rx_queue_full": 0,
+      "drop_tx_queue_full": 0,
+      "icmp_echo_forwarded": 0,
+      "rx_frames": 47010,
+      "tcp_retransmits": 0,
+      "tcp_zero_window": 0,
+      "tx_frames": 45965,
+      "udp_forwarded": 0
+     },
+     "guest_sender": "full_segments",
+     "guest_short_segments": 0,
+     "guest_stalls_300ms": 0,
+     "loop_thread_cpu_s": 0.0250613,
+     "max_frames_to_guest_per_turn": 45,
+     "mb_per_s": 2674.13,
+     "mean_turn_us": 23.7873,
+     "run_at_calls": 1055,
+     "wall_s": 0.0250956
+    },
+    {
+     "bytes": 67108864,
+     "bytes_per_run_at": 63489.9,
+     "counters": {
+      "drop_host_resource": 0,
+      "drop_rx_queue_full": 0,
+      "drop_tx_queue_full": 0,
+      "icmp_echo_forwarded": 0,
+      "rx_frames": 47010,
+      "tcp_retransmits": 0,
+      "tcp_zero_window": 0,
+      "tx_frames": 45965,
+      "udp_forwarded": 0
+     },
+     "guest_sender": "full_segments",
+     "guest_short_segments": 0,
+     "guest_stalls_300ms": 0,
+     "loop_thread_cpu_s": 0.023343,
+     "max_frames_to_guest_per_turn": 45,
+     "mb_per_s": 2867.81,
+     "mean_turn_us": 22.1388,
+     "run_at_calls": 1057,
+     "wall_s": 0.0234007
+    }
+   ]
+  },
+  "tcp_host_to_guest": {
+   "unit": "MB/s",
+   "description": "64 MiB host server -> guest, run_at in a tight loop, one guest ACK per turn",
+   "warmup": {
+    "value": 4434.2,
+    "counted": false,
+    "note": "warm-up run, discarded from statistics"
+   },
+   "samples": [
+    3874.37,
+    4164.32,
+    3797.76,
+    3544.57,
+    3792.6,
+    3871.27,
+    4109.8
+   ],
+   "min": 3544.57,
+   "median": 3871.27,
+   "max": 4164.32,
+   "mean": 3879.24,
+   "stdev": 208.432,
+   "stdev_percent_of_mean": 5.37301,
+   "extra_per_counted_run": [
+    {
+     "bytes": 67108864,
+     "bytes_per_run_at": 60295.5,
+     "counters": {
+      "drop_host_resource": 0,
+      "drop_rx_queue_full": 0,
+      "drop_tx_queue_full": 0,
+      "icmp_echo_forwarded": 0,
+      "rx_frames": 46081,
+      "tcp_retransmits": 0,
+      "tcp_zero_window": 0,
+      "tx_frames": 1024,
+      "udp_forwarded": 0
+     },
+     "loop_thread_cpu_s": 0.0172979,
+     "max_frames_to_guest_per_turn": 45,
+     "mean_turn_us": 15.5627,
+     "run_at_calls": 1113,
+     "segments_out_of_order": 0,
+     "wall_s": 0.0173212
+    },
+    {
+     "bytes": 67108864,
+     "bytes_per_run_at": 61680.9,
+     "counters": {
+      "drop_host_resource": 0,
+      "drop_rx_queue_full": 0,
+      "drop_tx_queue_full": 0,
+      "icmp_echo_forwarded": 0,
+      "rx_frames": 46082,
+      "tcp_retransmits": 0,
+      "tcp_zero_window": 0,
+      "tx_frames": 1024,
+      "udp_forwarded": 0
+     },
+     "loop_thread_cpu_s": 0.0160772,
+     "max_frames_to_guest_per_turn": 45,
+     "mean_turn_us": 14.8118,
+     "run_at_calls": 1088,
+     "segments_out_of_order": 0,
+     "wall_s": 0.0161152
+    },
+    {
+     "bytes": 67108864,
+     "bytes_per_run_at": 63550.1,
+     "counters": {
+      "drop_host_resource": 0,
+      "drop_rx_queue_full": 0,
+      "drop_tx_queue_full": 0,
+      "icmp_echo_forwarded": 0,
+      "rx_frames": 46081,
+      "tcp_retransmits": 0,
+      "tcp_zero_window": 0,
+      "tx_frames": 1024,
+      "udp_forwarded": 0
+     },
+     "loop_thread_cpu_s": 0.0176465,
+     "max_frames_to_guest_per_turn": 45,
+     "mean_turn_us": 16.7335,
+     "run_at_calls": 1056,
+     "segments_out_of_order": 0,
+     "wall_s": 0.0176706
+    },
+    {
+     "bytes": 67108864,
+     "bytes_per_run_at": 64035.2,
+     "counters": {
+      "drop_host_resource": 0,
+      "drop_rx_queue_full": 0,
+      "drop_tx_queue_full": 0,
+      "icmp_echo_forwarded": 0,
+      "rx_frames": 46081,
+      "tcp_retransmits": 0,
+      "tcp_zero_window": 0,
+      "tx_frames": 1024,
+      "udp_forwarded": 0
+     },
+     "loop_thread_cpu_s": 0.0189255,
+     "max_frames_to_guest_per_turn": 45,
+     "mean_turn_us": 18.0657,
+     "run_at_calls": 1048,
+     "segments_out_of_order": 0,
+     "wall_s": 0.0189329
+    },
+    {
+     "bytes": 67108864,
+     "bytes_per_run_at": 64403.9,
+     "counters": {
+      "drop_host_resource": 0,
+      "drop_rx_queue_full": 0,
+      "drop_tx_queue_full": 0,
+      "icmp_echo_forwarded": 0,
+      "rx_frames": 46081,
+      "tcp_retransmits": 0,
+      "tcp_zero_window": 0,
+      "tx_frames": 1024,
+      "udp_forwarded": 0
+     },
+     "loop_thread_cpu_s": 0.0176765,
+     "max_frames_to_guest_per_turn": 45,
+     "mean_turn_us": 16.9814,
+     "run_at_calls": 1042,
+     "segments_out_of_order": 0,
+     "wall_s": 0.0176947
+    },
+    {
+     "bytes": 67108864,
+     "bytes_per_run_at": 65091.0,
+     "counters": {
+      "drop_host_resource": 0,
+      "drop_rx_queue_full": 0,
+      "drop_tx_queue_full": 0,
+      "icmp_echo_forwarded": 0,
+      "rx_frames": 46081,
+      "tcp_retransmits": 0,
+      "tcp_zero_window": 0,
+      "tx_frames": 1024,
+      "udp_forwarded": 0
+     },
+     "loop_thread_cpu_s": 0.017309,
+     "max_frames_to_guest_per_turn": 45,
+     "mean_turn_us": 16.8139,
+     "run_at_calls": 1031,
+     "segments_out_of_order": 0,
+     "wall_s": 0.0173351
+    },
+    {
+     "bytes": 67108864,
+     "bytes_per_run_at": 64527.8,
+     "counters": {
+      "drop_host_resource": 0,
+      "drop_rx_queue_full": 0,
+      "drop_tx_queue_full": 0,
+      "icmp_echo_forwarded": 0,
+      "rx_frames": 46081,
+      "tcp_retransmits": 0,
+      "tcp_zero_window": 0,
+      "tx_frames": 1024,
+      "udp_forwarded": 0
+     },
+     "loop_thread_cpu_s": 0.0163072,
+     "max_frames_to_guest_per_turn": 45,
+     "mean_turn_us": 15.701,
+     "run_at_calls": 1040,
+     "segments_out_of_order": 0,
+     "wall_s": 0.016329
+    }
+   ]
+  },
+  "tcp_guest_to_host_sleep_1ms": {
+   "unit": "MB/s",
+   "description": "16 MiB guest -> host, thread::sleep(1 ms) after every run_at (actual period extra.mean_turn_us, about 1.51 ms). Bound: the backend window per period, 65 535 B / 1.51 ms = 43.4 MB/s (before ISSUE-706 about half of it, 21.7 MB/s)",
+   "warmup": {
+    "value": 42.6445,
+    "counted": false,
+    "note": "warm-up run, discarded from statistics"
+   },
+   "samples": [
+    42.8713,
+    42.7999,
+    42.7732,
+    42.6572,
+    42.5526,
+    41.8404,
+    42.4833
+   ],
+   "min": 41.8404,
+   "median": 42.6572,
+   "max": 42.8713,
+   "mean": 42.5683,
+   "stdev": 0.349443,
+   "stdev_percent_of_mean": 0.8209,
+   "extra_per_counted_run": [
+    {
+     "bytes": 16777216,
+     "bytes_per_run_at": 65028.0,
+     "counters": {
+      "drop_host_resource": 0,
+      "drop_rx_queue_full": 0,
+      "drop_tx_queue_full": 0,
+      "icmp_echo_forwarded": 0,
+      "rx_frames": 11777,
+      "tcp_retransmits": 0,
+      "tcp_zero_window": 256,
+      "tx_frames": 11521,
+      "udp_forwarded": 0
+     },
+     "guest_sender": "fill_window",
+     "guest_short_segments": 256,
+     "guest_stalls_300ms": 0,
+     "loop_thread_cpu_s": 0.00932929,
+     "max_frames_to_guest_per_turn": 46,
+     "mean_turn_us": 1516.82,
+     "run_at_calls": 258,
+     "wall_s": 0.391339
+    },
+    {
+     "bytes": 16777216,
+     "bytes_per_run_at": 65028.0,
+     "counters": {
+      "drop_host_resource": 0,
+      "drop_rx_queue_full": 0,
+      "drop_tx_queue_full": 0,
+      "icmp_echo_forwarded": 0,
+      "rx_frames": 11777,
+      "tcp_retransmits": 0,
+      "tcp_zero_window": 256,
+      "tx_frames": 11521,
+      "udp_forwarded": 0
+     },
+     "guest_sender": "fill_window",
+     "guest_short_segments": 256,
+     "guest_stalls_300ms": 0,
+     "loop_thread_cpu_s": 0.0100244,
+     "max_frames_to_guest_per_turn": 46,
+     "mean_turn_us": 1519.35,
+     "run_at_calls": 258,
+     "wall_s": 0.391992
+    },
+    {
+     "bytes": 16777216,
+     "bytes_per_run_at": 65028.0,
+     "counters": {
+      "drop_host_resource": 0,
+      "drop_rx_queue_full": 0,
+      "drop_tx_queue_full": 0,
+      "icmp_echo_forwarded": 0,
+      "rx_frames": 11777,
+      "tcp_retransmits": 0,
+      "tcp_zero_window": 256,
+      "tx_frames": 11521,
+      "udp_forwarded": 0
+     },
+     "guest_sender": "fill_window",
+     "guest_short_segments": 256,
+     "guest_stalls_300ms": 0,
+     "loop_thread_cpu_s": 0.00955904,
+     "max_frames_to_guest_per_turn": 46,
+     "mean_turn_us": 1520.3,
+     "run_at_calls": 258,
+     "wall_s": 0.392236
+    },
+    {
+     "bytes": 16777216,
+     "bytes_per_run_at": 65028.0,
+     "counters": {
+      "drop_host_resource": 0,
+      "drop_rx_queue_full": 0,
+      "drop_tx_queue_full": 0,
+      "icmp_echo_forwarded": 0,
+      "rx_frames": 11777,
+      "tcp_retransmits": 0,
+      "tcp_zero_window": 256,
+      "tx_frames": 11521,
+      "udp_forwarded": 0
+     },
+     "guest_sender": "fill_window",
+     "guest_short_segments": 256,
+     "guest_stalls_300ms": 0,
+     "loop_thread_cpu_s": 0.0112397,
+     "max_frames_to_guest_per_turn": 46,
+     "mean_turn_us": 1524.43,
+     "run_at_calls": 258,
+     "wall_s": 0.393303
+    },
+    {
+     "bytes": 16777216,
+     "bytes_per_run_at": 65028.0,
+     "counters": {
+      "drop_host_resource": 0,
+      "drop_rx_queue_full": 0,
+      "drop_tx_queue_full": 0,
+      "icmp_echo_forwarded": 0,
+      "rx_frames": 11777,
+      "tcp_retransmits": 0,
+      "tcp_zero_window": 256,
+      "tx_frames": 11521,
+      "udp_forwarded": 0
+     },
+     "guest_sender": "fill_window",
+     "guest_short_segments": 256,
+     "guest_stalls_300ms": 0,
+     "loop_thread_cpu_s": 0.0117272,
+     "max_frames_to_guest_per_turn": 46,
+     "mean_turn_us": 1528.18,
+     "run_at_calls": 258,
+     "wall_s": 0.39427
+    },
+    {
+     "bytes": 16777216,
+     "bytes_per_run_at": 65281.0,
+     "counters": {
+      "drop_host_resource": 0,
+      "drop_rx_queue_full": 0,
+      "drop_tx_queue_full": 0,
+      "icmp_echo_forwarded": 0,
+      "rx_frames": 11777,
+      "tcp_retransmits": 0,
+      "tcp_zero_window": 256,
+      "tx_frames": 11521,
+      "udp_forwarded": 0
+     },
+     "guest_sender": "fill_window",
+     "guest_short_segments": 256,
+     "guest_stalls_300ms": 0,
+     "loop_thread_cpu_s": 0.0122784,
+     "max_frames_to_guest_per_turn": 46,
+     "mean_turn_us": 1560.24,
+     "run_at_calls": 257,
+     "wall_s": 0.400981
+    },
+    {
+     "bytes": 16777216,
+     "bytes_per_run_at": 65028.0,
+     "counters": {
+      "drop_host_resource": 0,
+      "drop_rx_queue_full": 0,
+      "drop_tx_queue_full": 0,
+      "icmp_echo_forwarded": 0,
+      "rx_frames": 11777,
+      "tcp_retransmits": 0,
+      "tcp_zero_window": 256,
+      "tx_frames": 11521,
+      "udp_forwarded": 0
+     },
+     "guest_sender": "fill_window",
+     "guest_short_segments": 256,
+     "guest_stalls_300ms": 0,
+     "loop_thread_cpu_s": 0.0123374,
+     "max_frames_to_guest_per_turn": 46,
+     "mean_turn_us": 1530.67,
+     "run_at_calls": 258,
+     "wall_s": 0.394913
+    }
+   ]
+  },
+  "tcp_host_to_guest_sleep_1ms": {
+   "unit": "MB/s",
+   "description": "16 MiB host -> guest, thread::sleep(1 ms) after every run_at (actual period about 1.51 ms). Bound: the guest window per period, 65 535 B / 1.51 ms = 43.4 MB/s",
+   "warmup": {
+    "value": 42.5657,
+    "counted": false,
+    "note": "warm-up run, discarded from statistics"
+   },
+   "samples": [
+    42.6327,
+    42.3841,
+    42.6406,
+    42.9021,
+    42.7024,
+    41.0378,
+    42.6697
+   ],
+   "min": 41.0378,
+   "median": 42.6406,
+   "max": 42.9021,
+   "mean": 42.4242,
+   "stdev": 0.629822,
+   "stdev_percent_of_mean": 1.48458,
+   "extra_per_counted_run": [
+    {
+     "bytes": 16777216,
+     "bytes_per_run_at": 65028.0,
+     "counters": {
+      "drop_host_resource": 0,
+      "drop_rx_queue_full": 0,
+      "drop_tx_queue_full": 0,
+      "icmp_echo_forwarded": 0,
+      "rx_frames": 11521,
+      "tcp_retransmits": 0,
+      "tcp_zero_window": 0,
+      "tx_frames": 256,
+      "udp_forwarded": 0
+     },
+     "loop_thread_cpu_s": 0.0096305,
+     "max_frames_to_guest_per_turn": 45,
+     "mean_turn_us": 1525.31,
+     "run_at_calls": 258,
+     "segments_out_of_order": 0,
+     "wall_s": 0.393529
+    },
+    {
+     "bytes": 16777216,
+     "bytes_per_run_at": 65028.0,
+     "counters": {
+      "drop_host_resource": 0,
+      "drop_rx_queue_full": 0,
+      "drop_tx_queue_full": 0,
+      "icmp_echo_forwarded": 0,
+      "rx_frames": 11521,
+      "tcp_retransmits": 0,
+      "tcp_zero_window": 0,
+      "tx_frames": 256,
+      "udp_forwarded": 0
+     },
+     "loop_thread_cpu_s": 0.00963233,
+     "max_frames_to_guest_per_turn": 45,
+     "mean_turn_us": 1534.26,
+     "run_at_calls": 258,
+     "segments_out_of_order": 0,
+     "wall_s": 0.395838
+    },
+    {
+     "bytes": 16777216,
+     "bytes_per_run_at": 65028.0,
+     "counters": {
+      "drop_host_resource": 0,
+      "drop_rx_queue_full": 0,
+      "drop_tx_queue_full": 0,
+      "icmp_echo_forwarded": 0,
+      "rx_frames": 11521,
+      "tcp_retransmits": 0,
+      "tcp_zero_window": 0,
+      "tx_frames": 256,
+      "udp_forwarded": 0
+     },
+     "loop_thread_cpu_s": 0.00873346,
+     "max_frames_to_guest_per_turn": 45,
+     "mean_turn_us": 1525.02,
+     "run_at_calls": 258,
+     "segments_out_of_order": 0,
+     "wall_s": 0.393456
+    },
+    {
+     "bytes": 16777216,
+     "bytes_per_run_at": 65028.0,
+     "counters": {
+      "drop_host_resource": 0,
+      "drop_rx_queue_full": 0,
+      "drop_tx_queue_full": 0,
+      "icmp_echo_forwarded": 0,
+      "rx_frames": 11521,
+      "tcp_retransmits": 0,
+      "tcp_zero_window": 0,
+      "tx_frames": 256,
+      "udp_forwarded": 0
+     },
+     "loop_thread_cpu_s": 0.00863233,
+     "max_frames_to_guest_per_turn": 45,
+     "mean_turn_us": 1515.73,
+     "run_at_calls": 258,
+     "segments_out_of_order": 0,
+     "wall_s": 0.391058
+    },
+    {
+     "bytes": 16777216,
+     "bytes_per_run_at": 65028.0,
+     "counters": {
+      "drop_host_resource": 0,
+      "drop_rx_queue_full": 0,
+      "drop_tx_queue_full": 0,
+      "icmp_echo_forwarded": 0,
+      "rx_frames": 11521,
+      "tcp_retransmits": 0,
+      "tcp_zero_window": 0,
+      "tx_frames": 256,
+      "udp_forwarded": 0
+     },
+     "loop_thread_cpu_s": 0.00816842,
+     "max_frames_to_guest_per_turn": 45,
+     "mean_turn_us": 1522.82,
+     "run_at_calls": 258,
+     "segments_out_of_order": 0,
+     "wall_s": 0.392887
+    },
+    {
+     "bytes": 16777216,
+     "bytes_per_run_at": 65028.0,
+     "counters": {
+      "drop_host_resource": 0,
+      "drop_rx_queue_full": 0,
+      "drop_tx_queue_full": 0,
+      "icmp_echo_forwarded": 0,
+      "rx_frames": 11521,
+      "tcp_retransmits": 0,
+      "tcp_zero_window": 0,
+      "tx_frames": 256,
+      "udp_forwarded": 0
+     },
+     "loop_thread_cpu_s": 0.0100524,
+     "max_frames_to_guest_per_turn": 45,
+     "mean_turn_us": 1584.59,
+     "run_at_calls": 258,
+     "segments_out_of_order": 0,
+     "wall_s": 0.408823
+    },
+    {
+     "bytes": 16777216,
+     "bytes_per_run_at": 65028.0,
+     "counters": {
+      "drop_host_resource": 0,
+      "drop_rx_queue_full": 0,
+      "drop_tx_queue_full": 0,
+      "icmp_echo_forwarded": 0,
+      "rx_frames": 11521,
+      "tcp_retransmits": 0,
+      "tcp_zero_window": 0,
+      "tx_frames": 256,
+      "udp_forwarded": 0
+     },
+     "loop_thread_cpu_s": 0.00904846,
+     "max_frames_to_guest_per_turn": 45,
+     "mean_turn_us": 1523.98,
+     "run_at_calls": 258,
+     "segments_out_of_order": 0,
+     "wall_s": 0.393188
+    }
+   ]
+  }
+ },
+ "notes": [
+  "Generator: crates/od-host/src/nat/loopback_bench.rs builds guest Ethernet frames in place; host side: real sockets on 127.0.0.1 served by threads of the same process.",
+  "One thread runs the generator and the backend, so every number includes the generator (series generator_tcp_frame gives its cost per 1460-byte segment).",
+  "Tight loop: run_at is called again at once; sleep_1ms: thread::sleep(1 ms) after each run_at (actual period in extra.mean_turn_us, about 1.51 ms). A sleep_1ms series is bounded by what one run_at moves divided by the period: TCP host->guest 65 535 B (guest window), TCP guest->host 65 535 B (backend window), UDP host->guest UDP_RECV_BATCH 32 x 1472 B; each description gives the bound.",
+  "Window update (ISSUE-706, fixed after the S11-31e baseline of 2026-11-26): the backend announces the window drained by the host socket in the same run_at once its right edge moves by min(32 KiB, MSS); before the fix it did so only after a zero window that was never reached, and the guest->host series were understated about twofold. tcp_guest_to_host_full_segments counts the stalls, its MB/s (extra.mb_per_s) is set by the 300 ms timer of the bench, not by the backend.",
+  "UDP throughput values are delivered rates; losses are in extra.delivered_fraction. udp_host_to_guest delivers every datagram, so its rate is set by the server: a lower bound of the backend. extra.system_udp_full_socket_buffer_drops is the system-wide delta of netstat -s -p udp 'dropped due to full socket buffers' over the run (other traffic of the host adds to it).",
+  "Round trips: the value of a run is its median; the p99 and extremes of each run are in extra; read them as the min..max of the medians with the p99 beside them.",
+  "idle_run_at_* include one Instant::now() per call, as the I/O loop would take it.",
+  "The FillWindow sender (fills the usable window with a short segment) is an assumption about a Linux guest, not checked against one.",
+  "No comparison of variants is made here: the numbers are a baseline, not a choice of optimisation."
+ ]
+}
