@@ -381,6 +381,9 @@ final class ControlClientV2XCTests: XCTestCase {
     }
 
     func testAnImpossibleTransitionBreaksTheProtocol() throws {
+        // S11-22: back to running after shutdown_timeout or shutdown_refused, and the way in.
+        XCTAssertTrue(ControlV2Transitions.isAllowed(from: .shuttingDown, to: .running))
+        XCTAssertTrue(ControlV2Transitions.isAllowed(from: .running, to: .shuttingDown))
         for (from, to) in [(ControlV2State.stopped, ControlV2State.paused), (.paused, .shuttingDown), (.stopped, .stopped), (.failed, .stopped)] {
             XCTAssertFalse(ControlV2Transitions.isAllowed(from: from, to: to), "\(from) -> \(to)")
         }

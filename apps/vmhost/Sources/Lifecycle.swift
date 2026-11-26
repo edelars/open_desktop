@@ -39,7 +39,7 @@ protocol ProfileRunner: AnyObject {
     /// Stops polling and publishing; the last published frame stays in its slot. Resources are kept.
     /// Throws `ProfileUnsupportedError` when the profile has no pause: nothing changed and the answer is `unsupported`.
     func pause() throws
-    /// Starts polling again. `reason` is where the TIME_SYNC hook of S11-22 will look (no guest clock exists yet).
+    /// Starts polling again. The guest clock is corrected by the agent link (TIME_SYNC reason 2, S11-22), not here.
     /// Throws `ProfileUnsupportedError` like `pause`.
     func resume(reason: ControlV2Reason) throws
     /// Destroys the session. A throw means resources are in an unknown state (`failed`).
@@ -116,11 +116,9 @@ enum DiskImageStorage {
 }
 
 final class Lifecycle {
-    /// S9-06 (ISSUE-055) is not closed: every guest `SHUTDOWN` answers `unsupported_durability` (section 7.2), and
-    /// `unsupported_no_agent` is unreachable. The constant keeps the order of section 7.2 step 7 visible.
-    static let durabilityClosed = false
-
     private let runner: ProfileRunner
+    /// The guest agent (S11-22); nil when the process has no agent channel. Without it `SHUTDOWN` is `unsupported_no_agent`.
+    private let agent: GuestAgentLink?
     private let lockFailure: BundleLockFailure?
     private let hostMemoryBytes: UInt64
     /// `--bundle` of the process. `PREPARE_DISK` opens `<bundle>/disks` itself (section 9); nil only in unit tests.
@@ -133,11 +131,15 @@ final class Lifecycle {
     /// `H` of section 5: the largest accepted request ID.
     private(set) var highestRequestID: UInt32 = 0
     private var ring: [CompletedRequest] = []
+    /// The request in flight (section 5): accepted, without its terminal answer yet. Only `SHUTDOWN` is ever in flight.
+    private(set) var inFlight: (requestID: UInt32, kind: ControlV2Kind)?
     /// Descriptors stored by `ATTACH_RESOURCE`: nothing is done with them before S11-08 and later tasks (section 8 item 4).
     private(set) var attached: [UInt16: [UInt16: Int32]] = [:]
 
-    init(runner: ProfileRunner, lockFailure: BundleLockFailure?, hostMemoryBytes: UInt64, bundlePath: String? = nil) {
+    init(runner: ProfileRunner, lockFailure: BundleLockFailure?, hostMemoryBytes: UInt64, bundlePath: String? = nil,
+         agent: GuestAgentLink? = nil) {
         self.runner = runner
+        self.agent = agent
         self.lockFailure = lockFailure
         self.hostMemoryBytes = hostMemoryBytes
         self.bundlePath = bundlePath
@@ -207,8 +209,14 @@ final class Lifecycle {
             return replay(requestID: requestID, kind: frame.kind)
         }
         highestRequestID = requestID
-        // Every request of this implementation completes before the next frame is read, so a request is never in flight:
-        // `in_progress` and `operation_in_progress` (sections 5, 7.2 step 3) are never produced.
+        // Step 3: a request in flight (only `SHUTDOWN`, waiting for the agent). `QUERY` is answered, `STOP` interrupts the
+        // shutdown (section 7.2 note 4), everything else is `operation_in_progress`.
+        if inFlight != nil, frame.kind != .query, frame.kind != .stop {
+            closeDescriptor(received.descriptor)
+            let report = errorReport(.operationInProgress, kind: frame.kind)
+            remember(requestID: requestID, kind: frame.kind, response: .error(report))
+            return LifecycleOutput(frames: [ControlV2Frame(response: .error(report), requestID: requestID)])
+        }
         let output = dispatch(request, requestID: requestID, descriptor: received.descriptor)
         if let terminal = output.terminal {
             remember(requestID: requestID, kind: frame.kind, response: terminal)
@@ -241,6 +249,14 @@ final class Lifecycle {
 
     /// ID not above `H`: a status request, never a second execution. The state does not change and `H` does not move.
     private func replay(requestID: UInt32, kind: ControlV2Kind) -> LifecycleOutput {
+        if let inFlight, inFlight.requestID == requestID {
+            guard inFlight.kind == kind else {
+                return LifecycleOutput(frames: [errorFrame(.requestIDConflict, kind: kind, requestID: requestID)])
+            }
+            // Not terminal: the answer of the request in flight comes later with the same ID (section 6.2).
+            let ack = ControlV2Ack(code: ControlV2Ack.codeInProgress, ackedKind: kind.rawValue, state: state.rawValue)
+            return LifecycleOutput(frames: [ControlV2Frame(response: .ack(ack), requestID: requestID)])
+        }
         guard let entry = ring.first(where: { $0.requestID == requestID }) else {
             return LifecycleOutput(frames: [errorFrame(.requestIDStale, kind: kind, requestID: requestID)])
         }
@@ -281,11 +297,11 @@ final class Lifecycle {
             return fail(ControlV2ValueError(.unsupported, detail: "suspend, save, checkpoint and restore belong to stage 9"))
         default: break
         }
-        // Step 5: a non-zero operation ID cannot be recorded before S9-06 (VM_STATE 3.2).
+        // Step 5: a non-zero operation ID cannot be recorded: no durable operation record exists (VM_STATE 3.2; the narrowed S9-06 gave none).
         switch request {
         case .start(let operationID), .stop(let operationID), .shutdown(let operationID):
             if operationID != 0 {
-                return fail(ControlV2ValueError(.unsupportedDurability, detail: "operation id needs S9-06"))
+                return fail(ControlV2ValueError(.unsupportedDurability, detail: "no durable operation record"))
             }
         default: break
         }
@@ -348,7 +364,7 @@ final class Lifecycle {
     /// Section 7.3 in the order of VM_BUNDLE 3.5 items 2, 3, 4 and 7.
     private func startChecks(_ configuration: ControlV2Configure) -> ControlV2ValueError? {
         if configuration.hasDisks {
-            return ControlV2ValueError(.unsupportedDurability, detail: "a machine with a disk needs S9-06")
+            return ControlV2ValueError(.unsupportedDurability, detail: "a machine with a disk (VM_BUNDLE 3.4 item 4)")
         }
         let unsupported: [(Bool, UInt64, String)] = [
             (configuration.network != 0, 12, "network"), (configuration.audio != 0, 13, "audio"),
@@ -376,6 +392,7 @@ final class Lifecycle {
         } catch {
             return failure(kind: .start, requestID: requestID, detail: "profile session could not be created: \(error)")
         }
+        agent?.machineStarted()
         return accept(.start, requestID: requestID, after: transition(to: .running, reason: .user, requestID: requestID))
     }
 
@@ -393,6 +410,7 @@ final class Lifecycle {
         } catch {
             return failure(kind: .pause, requestID: requestID, detail: "profile session could not be paused: \(error)")
         }
+        agent?.machinePaused()
         return accept(.pause, requestID: requestID, after: transition(to: .paused, reason: pauseReason, requestID: requestID))
     }
 
@@ -408,6 +426,7 @@ final class Lifecycle {
         } catch {
             return failure(kind: .resume, requestID: requestID, detail: "profile session could not be resumed: \(error)")
         }
+        agent?.machineResumed()
         return accept(.resume, requestID: requestID, after: transition(to: .running, reason: resumeReason, requestID: requestID))
     }
 
@@ -415,7 +434,7 @@ final class Lifecycle {
         switch state {
         case .stopped:
             if let configuration, configuration.hasDisks {
-                return reject(ControlV2ValueError(.unsupportedDurability, detail: "STOP of a machine with a disk needs S9-06"),
+                return reject(ControlV2ValueError(.unsupportedDurability, detail: "STOP of a machine with a disk (VM_BUNDLE 3.4 item 4)"),
                               kind: .stop, requestID: requestID)
             }
             // `stopped` to `stopped` is not a transition: ACK without STATE_CHANGED, then the connection ends (section 6.4).
@@ -423,6 +442,11 @@ final class Lifecycle {
             dispatched.result.exitStatus = VMHostExitStatus.ok
             return dispatched
         case .running, .paused, .shuttingDown:
+            if state == .shuttingDown {
+                // The SHUTDOWN in flight ends without a terminal answer (section 5, section 7.2 note 4).
+                agent?.cancelShutdown()
+                inFlight = nil
+            }
             do {
                 try runner.stop()
             } catch {
@@ -436,14 +460,62 @@ final class Lifecycle {
         }
     }
 
+    /// Section 7.2 step 7. S9-06 is closed (2026-11-18, narrowed v1): durability is refused by `disk_count > 0` while VM_BUNDLE
+    /// 3.4 item 4 holds, then the agent decides: none (or without the `SHUTDOWN` capability) is `unsupported_no_agent`; with one
+    /// the request goes in flight, `STATE_CHANGED → shutting_down` is sent and the answer comes with `agentShutdownFinished`.
     private func shutdown(requestID: UInt32) -> Dispatched {
         guard state == .running else { return reject(ControlV2ValueError(.invalidState), kind: .shutdown, requestID: requestID) }
-        // Section 7.2 step 7: durability first (until S9-06 always), the agent only after it.
-        if !Self.durabilityClosed || configuration?.hasDisks == true {
-            return reject(ControlV2ValueError(.unsupportedDurability, detail: "guest shutdown needs S9-06"), kind: .shutdown,
-                          requestID: requestID)
+        if configuration?.hasDisks == true {
+            return reject(ControlV2ValueError(.unsupportedDurability, detail: "guest shutdown of a machine with a disk (VM_BUNDLE 3.4 item 4)"),
+                          kind: .shutdown, requestID: requestID)
         }
-        return reject(ControlV2ValueError(.unsupportedNoAgent, detail: "no guest agent"), kind: .shutdown, requestID: requestID)
+        guard let agent, agent.canShutdown else {
+            return reject(ControlV2ValueError(.unsupportedNoAgent, detail: "no guest agent with the SHUTDOWN capability"),
+                          kind: .shutdown, requestID: requestID)
+        }
+        agent.beginShutdown()
+        inFlight = (requestID, .shutdown)
+        var dispatched = Dispatched()
+        dispatched.result.frames = transition(to: .shuttingDown, reason: .user, requestID: requestID)
+        return dispatched
+    }
+
+    /// The end of a guest shutdown in flight (S11-22 step 3). `done` on a profile without a persistent root (test-only): the
+    /// session is destroyed, `STATE_CHANGED → stopped` (`guest_shutdown`), `ACK`, then the connection ends (status 0). A timeout or
+    /// a refusal of the agent returns to `running` with `STATE_CHANGED → running` (`guest_shutdown`) and a non-fatal `ERROR`;
+    /// the VMHost does not stop.
+    func agentShutdownFinished(_ outcome: AgentShutdownOutcome) -> LifecycleOutput {
+        guard let flight = inFlight, flight.kind == .shutdown, state == .shuttingDown else { return LifecycleOutput() }
+        inFlight = nil
+        let requestID = flight.requestID
+        let dispatched: Dispatched
+        switch outcome {
+        case .done:
+            do {
+                try runner.stop()
+            } catch {
+                return failure(kind: .shutdown, requestID: requestID, detail: "profile session could not be destroyed: \(error)").result
+            }
+            var accepted = accept(.shutdown, requestID: requestID,
+                                  after: transition(to: .stopped, reason: .guestShutdown, requestID: requestID))
+            accepted.result.exitStatus = VMHostExitStatus.ok
+            dispatched = accepted
+        case .timedOut:
+            let events = transition(to: .running, reason: .guestShutdown, requestID: requestID)
+            var refused = reject(ControlV2ValueError(.shutdownTimeout, detail: "the guest did not confirm the shutdown"),
+                                 kind: .shutdown, requestID: requestID)
+            refused.result.frames = events + refused.result.frames
+            dispatched = refused
+        case .refused(let ackStatus, let osError):
+            let events = transition(to: .running, reason: .guestShutdown, requestID: requestID)
+            var refused = reject(ControlV2ValueError(.shutdownRefused, aux0: UInt64(ackStatus), aux1: UInt64(osError),
+                                                     detail: "the guest agent refused the shutdown"),
+                                 kind: .shutdown, requestID: requestID)
+            refused.result.frames = events + refused.result.frames
+            dispatched = refused
+        }
+        if let terminal = dispatched.terminal { remember(requestID: requestID, kind: .shutdown, response: terminal) }
+        return dispatched.result
     }
 
     // MARK: ATTACH_RESOURCE (section 8)

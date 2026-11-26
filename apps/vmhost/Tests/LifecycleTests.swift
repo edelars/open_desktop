@@ -29,6 +29,16 @@ private final class FakeRunner: ProfileRunner {
     }
 }
 
+private final class FakeAgent: GuestAgentLink {
+    var canShutdown = true
+    var calls: [String] = []
+    func machineStarted() { calls.append("started") }
+    func machinePaused() { calls.append("paused") }
+    func machineResumed() { calls.append("resumed") }
+    func beginShutdown() { calls.append("beginShutdown") }
+    func cancelShutdown() { calls.append("cancelShutdown") }
+}
+
 final class LifecycleXCTests: XCTestCase {
     private let gib: UInt64 = 1 << 30
 
@@ -122,7 +132,8 @@ final class LifecycleXCTests: XCTestCase {
         _ = try send(lifecycle, .start(operationID: 0), id: 12)
         // While running: pause with a reason that belongs to RESUME, SHUTDOWN, PREPARE_DISK.
         XCTAssertEqual(try error(try send(lifecycle, .pause(reason: 3), id: 13)).code, ControlV2ErrorCode.invalidArgument.rawValue)
-        XCTAssertEqual(try error(try send(lifecycle, .shutdown(operationID: 0), id: 14)).code, ControlV2ErrorCode.unsupportedDurability.rawValue)
+        // S9-06 is closed (narrowed v1): a machine without a disk and without an agent link is `unsupported_no_agent`.
+        XCTAssertEqual(try error(try send(lifecycle, .shutdown(operationID: 0), id: 14)).code, ControlV2ErrorCode.unsupportedNoAgent.rawValue)
         XCTAssertEqual(try error(try send(lifecycle, .prepareDisk(ControlV2PrepareDisk(capacityBytes: 4096, name: Array("d".utf8))), id: 15)).code,
                        ControlV2ErrorCode.invalidState.rawValue)
         XCTAssertEqual(lifecycle.state, .running)
@@ -320,5 +331,110 @@ final class LifecycleXCTests: XCTestCase {
         XCTAssertEqual(report.code, ControlV2ErrorCode.invalidArgument.rawValue)
         XCTAssertEqual(report.aux0, 8)
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: bundle + "/disks"), ["disk0.img"])
+    }
+
+    // MARK: SHUTDOWN through the guest agent (S11-22)
+
+    private func makeWithAgent(canShutdown: Bool = true) -> (Lifecycle, FakeRunner, FakeAgent) {
+        let runner = FakeRunner()
+        let agent = FakeAgent()
+        agent.canShutdown = canShutdown
+        return (Lifecycle(runner: runner, lockFailure: nil, hostMemoryBytes: 64 << 30, agent: agent), runner, agent)
+    }
+
+    private func running(_ lifecycle: Lifecycle) throws -> UInt32 {
+        let id = try ready(lifecycle)
+        _ = try send(lifecycle, .start(operationID: 0), id: id)
+        return id + 1
+    }
+
+    func testShutdownGoesInFlightAndDoneStopsTheMachine() throws {
+        let (lifecycle, runner, agent) = makeWithAgent()
+        let id = try running(lifecycle)
+        XCTAssertEqual(agent.calls, ["started"])
+        // running -> shutting_down (reason user) and no terminal frame yet.
+        XCTAssertEqual(try responses(try send(lifecycle, .shutdown(operationID: 0), id: id)), [.stateChanged(from: 2, to: 4, reason: 1)])
+        XCTAssertEqual(agent.calls, ["started", "beginShutdown"])
+        XCTAssertEqual(lifecycle.state, .shuttingDown)
+        // The same ID again: `ACK in_progress` (not terminal); the same ID with another kind: conflict.
+        XCTAssertEqual(try responses(try send(lifecycle, .shutdown(operationID: 0), id: id)),
+                       [.ack(ControlV2Ack(code: ControlV2Ack.codeInProgress, ackedKind: 10, state: 4))])
+        XCTAssertEqual(try error(try send(lifecycle, .query, id: id)).code, ControlV2ErrorCode.requestIDConflict.rawValue)
+        // QUERY is answered; any other new request is `operation_in_progress`, the in-flight request is untouched.
+        XCTAssertEqual(try responses(try send(lifecycle, .query, id: id + 1)), [.state(ControlV2StateReport(state: 4, flags: 1, lastReason: 1))])
+        XCTAssertEqual(try error(try send(lifecycle, .pause(reason: 1), id: id + 2)).code, ControlV2ErrorCode.operationInProgress.rawValue)
+        XCTAssertEqual(try error(try send(lifecycle, .setClipboard([]), id: id + 3)).code, ControlV2ErrorCode.operationInProgress.rawValue)
+        XCTAssertEqual(try error(try send(lifecycle, .shutdown(operationID: 0), id: id + 4)).code, ControlV2ErrorCode.operationInProgress.rawValue)
+        // A replay of a request refused in flight is its stored answer.
+        XCTAssertTrue(try error(try send(lifecycle, .pause(reason: 1), id: id + 2)).replayed)
+        let done = lifecycle.agentShutdownFinished(.done)
+        XCTAssertEqual(try responses(done), [
+            .stateChanged(from: 4, to: 1, reason: 4), .ack(ControlV2Ack(ackedKind: 10, state: 1)),
+        ])
+        XCTAssertEqual(done.frames.map(\.requestID), [id, id])
+        XCTAssertEqual(done.exitStatus, VMHostExitStatus.ok)
+        XCTAssertEqual(runner.calls, ["start(1,1)", "stop"])
+        // After the answer the ID is a completed request.
+        XCTAssertTrue(try responses(try send(lifecycle, .shutdown(operationID: 0), id: id)).contains { if case .ack(let ack) = $0 { return ack.replayed }; return false })
+    }
+
+    func testShutdownTimeoutAndRefusalReturnToRunning() throws {
+        let (lifecycle, runner, agent) = makeWithAgent()
+        var id = try running(lifecycle)
+        _ = try send(lifecycle, .shutdown(operationID: 0), id: id)
+        let timedOut = lifecycle.agentShutdownFinished(.timedOut)
+        let frames = try responses(timedOut)
+        XCTAssertEqual(frames.first, .stateChanged(from: 4, to: 2, reason: 4))
+        guard case .error(let report) = frames.last else { return XCTFail("ERROR expected") }
+        XCTAssertEqual(report.code, ControlV2ErrorCode.shutdownTimeout.rawValue)
+        XCTAssertEqual(report.state, 2)
+        XCTAssertFalse(report.fatal)
+        XCTAssertNil(timedOut.exitStatus)
+        XCTAssertEqual(lifecycle.state, .running)
+        id += 1
+        _ = try send(lifecycle, .shutdown(operationID: 0), id: id)
+        let refused = try responses(lifecycle.agentShutdownFinished(.refused(ackStatus: 1, osError: 1314)))
+        guard case .error(let refusal) = refused.last else { return XCTFail("ERROR expected") }
+        XCTAssertEqual(refusal.code, ControlV2ErrorCode.shutdownRefused.rawValue)
+        XCTAssertEqual([refusal.aux0, refusal.aux1], [1, 1314])
+        XCTAssertEqual(lifecycle.state, .running)
+        // An outcome with nothing in flight changes nothing.
+        XCTAssertEqual(lifecycle.agentShutdownFinished(.done).frames, [])
+        XCTAssertEqual(runner.calls, ["start(1,1)"])
+        XCTAssertEqual(agent.calls, ["started", "beginShutdown", "beginShutdown"])
+    }
+
+    func testStopInterruptsShutdownInFlight() throws {
+        let (lifecycle, _, agent) = makeWithAgent()
+        let id = try running(lifecycle)
+        _ = try send(lifecycle, .shutdown(operationID: 0), id: id)
+        let stop = try send(lifecycle, .stop(operationID: 0), id: id + 1)
+        // STATE_CHANGED -> stopped (user), ACK of STOP; the SHUTDOWN gets no terminal answer.
+        XCTAssertEqual(try responses(stop), [.stateChanged(from: 4, to: 1, reason: 1), .ack(ControlV2Ack(ackedKind: 9, state: 1))])
+        XCTAssertEqual(stop.exitStatus, VMHostExitStatus.ok)
+        XCTAssertEqual(agent.calls, ["started", "beginShutdown", "cancelShutdown"])
+        XCTAssertEqual(lifecycle.agentShutdownFinished(.done).frames, [])
+    }
+
+    func testShutdownWithoutTheCapabilityAndWithAnOperationID() throws {
+        // The disk rule of section 7.2 step 7 is not reachable here: a machine with a disk cannot START (section 7.3).
+        // An agent without the SHUTDOWN capability is no agent for SHUTDOWN.
+        let (lifecycle, _, agent) = makeWithAgent(canShutdown: false)
+        let id = try running(lifecycle)
+        XCTAssertEqual(try error(try send(lifecycle, .shutdown(operationID: 0), id: id)).code, ControlV2ErrorCode.unsupportedNoAgent.rawValue)
+        XCTAssertEqual(try error(try send(lifecycle, .shutdown(operationID: 7), id: id + 1)).code, ControlV2ErrorCode.unsupportedDurability.rawValue)
+        XCTAssertEqual(agent.calls, ["started"])
+        XCTAssertEqual(lifecycle.state, .running)
+    }
+
+    func testPauseAndResumeReachTheAgent() throws {
+        let (lifecycle, _, agent) = makeWithAgent()
+        let id = try running(lifecycle)
+        _ = try send(lifecycle, .pause(reason: 1), id: id)
+        _ = try send(lifecycle, .resume(reason: 1), id: id + 1)
+        XCTAssertEqual(agent.calls, ["started", "paused", "resumed"])
+        // EOF while shutting down is a lost transport (status 5), not a clean shutdown.
+        _ = try send(lifecycle, .shutdown(operationID: 0), id: id + 2)
+        XCTAssertEqual(lifecycle.statusOnEndOfStream(), VMHostExitStatus.transportLost)
     }
 }

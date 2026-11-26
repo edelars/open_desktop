@@ -18,12 +18,12 @@ import Foundation
 
 public enum ControlV2Transitions {
     /// Transitions of section 7.2 that the VMHost may report in `STATE_CHANGED`: `stopped -> running`, `running <-> paused`,
-    /// `running` or `paused` or `shutting_down -> stopped`, `running -> shutting_down` (not reachable before S9-06 and S11-22), and
-    /// any state other than `failed` to `failed`. `failed` is terminal.
+    /// `running` or `paused` or `shutting_down -> stopped`, `running <-> shutting_down` (S11-22: back to `running` after
+    /// `shutdown_timeout` or `shutdown_refused`), and any state other than `failed` to `failed`. `failed` is terminal.
     public static func isAllowed(from: ControlV2State, to: ControlV2State) -> Bool {
         switch (from, to) {
         case (.stopped, .running), (.running, .paused), (.paused, .running), (.running, .stopped), (.paused, .stopped),
-             (.shuttingDown, .stopped), (.running, .shuttingDown):
+             (.shuttingDown, .stopped), (.running, .shuttingDown), (.shuttingDown, .running):
             return true
         case (.failed, _):
             return false

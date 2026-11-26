@@ -126,6 +126,8 @@ public enum ControlV2ErrorCode: UInt32, CaseIterable {
     case requestIDStale = 23
     case ioError = 24
     case hostFailure = 25
+    /// S11-22: the guest agent refused `SHUTDOWN` (`SHUTDOWN_ACK` status 1, 2, 4, or an agent `ERROR`); state `running`.
+    case shutdownRefused = 26
 }
 
 /// Roles of `ATTACH_RESOURCE` (section 8).

@@ -1,0 +1,455 @@
+import XCTest
+import ODShared
+@testable import od_vmhost
+
+// Unit tests of the host side of the guest agent protocol v1 (apps/vmhost/Sources/AgentProtocol.swift, AgentService.swift;
+// protocols/guest/AGENT_PROTOCOL_V1.md, S11-22). The channel and the clocks are fakes: no ABI, no sockets, no guest.
+// Run with `swift test --filter AgentServiceXCTests` from apps/.
+
+private final class FakeChannel: AgentByteChannel {
+    var fromGuest: [UInt8] = []
+    var toGuest: [UInt8] = []
+    /// Bytes the host may still write; nil is unlimited.
+    var room: Int?
+
+    func readFromGuest(maxCount: Int) throws -> [UInt8] {
+        let count = min(maxCount, fromGuest.count)
+        defer { fromGuest.removeFirst(count) }
+        return Array(fromGuest[..<count])
+    }
+
+    func writeToGuest(_ bytes: [UInt8]) throws -> Int {
+        let accepted = min(bytes.count, room ?? bytes.count)
+        toGuest += bytes[..<accepted]
+        if let room { self.room = room - accepted }
+        return accepted
+    }
+}
+
+private final class FakeClock: AgentClock {
+    var monotonicNs: UInt64 = 1_000_000_000
+    var utcNs: Int64? = 1_700_000_000_000_000_000
+    func advance(seconds: Double) { monotonicNs += UInt64(seconds * 1e9) }
+}
+
+private func le<T: FixedWidthInteger>(_ value: T) -> [UInt8] { withUnsafeBytes(of: value.littleEndian) { Array($0) } }
+
+private func helloPayload(protoMin: UInt16 = 1, protoMax: UInt16 = 1, bits: UInt32 = 0xF, maxPayload: UInt32 = 61_440,
+                          osKind: UInt8 = 2, build: String = "probe-1") -> [UInt8] {
+    let buildBytes = Array(build.utf8)
+    return le(protoMin) + le(protoMax) + le(bits) + le(maxPayload) + [osKind, 0] + le(UInt16(buildBytes.count)) + buildBytes
+}
+
+final class AgentServiceXCTests: XCTestCase {
+    private var channel = FakeChannel()
+    private var clock = FakeClock()
+    private var service: AgentService!
+
+    override func setUp() {
+        channel = FakeChannel()
+        clock = FakeClock()
+        var configuration = AgentService.Configuration()
+        configuration.hostSessionID = 0x1122_3344_5566_7788
+        service = AgentService(channel: channel, configuration: configuration, clock: clock)
+        service.machineStarted()
+    }
+
+    /// Everything the host wrote, parsed (the host side writes whole frames unless the channel refuses bytes).
+    private func sent() -> [AgentFrame] {
+        var parser = AgentStreamParser()
+        parser.receiveLimit = AgentProtocol.maxPayload
+        parser.append(channel.toGuest, nowNs: 0)
+        channel.toGuest.removeAll()
+        var frames: [AgentFrame] = []
+        while case .frame(let frame)? = parser.next(nowNs: 0) { frames.append(frame) }
+        return frames
+    }
+
+    private func guestSends(_ type: AgentFrameType, seq: UInt32, _ payload: [UInt8]) throws -> [AgentShutdownOutcome] {
+        channel.fromGuest += AgentFrame(type: type, seq: seq, payload: payload).encoded()
+        return try service.service()
+    }
+
+    private func hello(bits: UInt32 = 0xF) throws {
+        _ = try guestSends(.hello, seq: 1, helloPayload(bits: bits))
+    }
+
+    // MARK: codec
+
+    func testCRC32CheckValueAndTheExampleOfTheSpecification() {
+        XCTAssertEqual(AgentCRC32.checksum(Array("123456789".utf8)), 0xCBF4_3926)
+        XCTAssertEqual(AgentCRC32.checksum([UInt8]()), 0)
+        // Section 2: PING, seq 1, nonce 0x0123456789ABCDEF.
+        let frame = AgentFrame(type: .ping, seq: 1, payload: le(UInt64(0x0123_4567_89AB_CDEF))).encoded()
+        XCTAssertEqual(frame, [0x4f, 0x44, 0x41, 0x47, 0x01, 0x00, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00,
+                               0x47, 0xe2, 0x3b, 0x44, 0x25, 0x98, 0x36, 0xb1, 0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01])
+    }
+
+    // MARK: stream parser (section 7, the cases the test list requires)
+
+    private func parseAll(_ bytes: [UInt8], limit: Int = AgentProtocol.maxPayload, now: UInt64 = 0) -> ([AgentParsed], AgentStreamParser) {
+        var parser = AgentStreamParser()
+        parser.receiveLimit = limit
+        parser.append(bytes, nowNs: now)
+        var results: [AgentParsed] = []
+        while let next = parser.next(nowNs: now) { results.append(next) }
+        return (results, parser)
+    }
+
+    func testGarbageBeforeAFrameAndTwoFramesInARow() {
+        let a = AgentFrame(type: .ping, seq: 1, payload: le(UInt64(1)))
+        let b = AgentFrame(type: .pong, seq: 2, payload: le(UInt64(2)))
+        let (results, parser) = parseAll(Array("OD garbage OO".utf8) + a.encoded() + b.encoded())
+        XCTAssertEqual(results, [.frame(a), .frame(b)])
+        XCTAssertEqual(parser.counters.droppedBytes, 13)
+        XCTAssertTrue(parser.buffer.isEmpty)
+    }
+
+    func testATruncatedFrameTimesOutAndTheNextFrameIsFound() {
+        let good = AgentFrame(type: .ping, seq: 5, payload: le(UInt64(5)))
+        var parser = AgentStreamParser()
+        let truncated = Array(AgentFrame(type: .ping, seq: 4, payload: le(UInt64(4))).encoded().prefix(28))
+        parser.append(truncated, nowNs: 0)
+        XCTAssertNil(parser.next(nowNs: 1_000_000_000))
+        XCTAssertEqual(parser.byteDeadline(), AgentStreamParser.byteTimeoutNs)
+        // T_BYTE runs out: the candidate is dropped by its first byte and the rest is scanned again (nothing complete).
+        XCTAssertNil(parser.next(nowNs: AgentStreamParser.byteTimeoutNs))
+        XCTAssertEqual(parser.counters.byteTimeouts, 1)
+        parser.append(good.encoded(), nowNs: 3_000_000_000)
+        XCTAssertEqual(parser.next(nowNs: 3_000_000_000), .frame(good))
+    }
+
+    func testAFrameInsideThePayloadOfABrokenFrameAndMagicInsideAPayload() {
+        let inner = AgentFrame(type: .pong, seq: 9, payload: le(UInt64(9)))
+        // A header that claims 32 payload bytes, then the real frame (32 bytes) as its "payload", with a wrong payload CRC.
+        var header = AgentProtocol.magic + le(UInt16(1)) + le(UInt16(3)) + le(UInt32(8)) + le(UInt32(32)) + le(UInt32(0xDEAD_BEEF))
+        header += le(AgentCRC32.checksum(header))
+        let (results, parser) = parseAll(header + inner.encoded())
+        XCTAssertEqual(results, [.frame(inner)])
+        XCTAssertEqual(parser.counters.payloadCRCErrors, 1)
+        // ODAG inside a payload does not split a valid frame.
+        let carrier = AgentFrame(type: .ping, seq: 1, payload: Array("ODAGODAG".utf8))
+        XCTAssertEqual(parseAll(carrier.encoded()).0, [.frame(carrier)])
+    }
+
+    func testACorruptedLengthAndAMaximalFrameAndAFrameAboveTheLimit() {
+        var bytes = AgentFrame(type: .ping, seq: 1, payload: le(UInt64(1))).encoded()
+        bytes[12] = 0x09 // length 9: the header CRC no longer matches, the parser does not wait for 9 bytes
+        let good = AgentFrame(type: .ping, seq: 2, payload: le(UInt64(2)))
+        let (results, parser) = parseAll(bytes + good.encoded())
+        XCTAssertEqual(results, [.frame(good)])
+        XCTAssertEqual(parser.counters.headerCRCErrors, 1)
+        let maximal = AgentFrame(type: .clipboardSet, seq: 3, payload: [UInt8](repeating: 0x41, count: AgentProtocol.maxPayload))
+        XCTAssertEqual(parseAll(maximal.encoded()).0, [.frame(maximal)])
+        // Above the declared receive limit: refused with the limit, then scanning goes on.
+        let large = AgentFrame(type: .clipboardSet, seq: 4, payload: [UInt8](repeating: 0x42, count: 2_000))
+        XCTAssertEqual(parseAll(large.encoded() + good.encoded(), limit: 1_024).0.first, .tooLarge(seq: 4, type: 0x30, limit: 1_024))
+        XCTAssertTrue(parseAll(large.encoded() + good.encoded(), limit: 1_024).0.contains(.frame(good)))
+    }
+
+    // MARK: HELLO, CAPABILITIES, TIME_SYNC
+
+    func testHelloGetsCapabilitiesAndATimeSync() throws {
+        try hello()
+        let frames = sent()
+        XCTAssertEqual(frames.map(\.type), [AgentFrameType.capabilities.rawValue, AgentFrameType.timeSync.rawValue])
+        let capabilities = frames[0]
+        XCTAssertEqual(capabilities.seq, 1)
+        XCTAssertEqual(capabilities.payload.readLE(UInt16.self, at: 0), 1)
+        // Only SHUTDOWN and TIME_SET are enabled (no clipboard before S11-24, no file drop before S11-25).
+        XCTAssertEqual(capabilities.payload.readLE(UInt32.self, at: 4), AgentCapability.shutdown | AgentCapability.timeSet)
+        XCTAssertEqual(capabilities.payload.readLE(UInt32.self, at: 8), 61_440)
+        XCTAssertEqual(capabilities.payload.readLE(UInt32.self, at: 12), 60)
+        XCTAssertEqual(capabilities.payload.readLE(UInt64.self, at: 16), 0x1122_3344_5566_7788)
+        let sync = frames[1]
+        XCTAssertEqual(sync.payload.count, 24)
+        XCTAssertEqual(Int64(bitPattern: sync.payload.readLE(UInt64.self, at: 0)), clock.utcNs)
+        XCTAssertEqual(sync.payload.readLE(UInt64.self, at: 8), clock.monotonicNs)
+        XCTAssertEqual(sync.payload.readLE(UInt32.self, at: 16), 1)
+        XCTAssertEqual(sync.payload.readLE(UInt32.self, at: 20), 0)
+        XCTAssertTrue(service.present)
+        XCTAssertTrue(service.canShutdown)
+        XCTAssertEqual(service.agentBuild, "probe-1")
+        // TIME_SYNC_ACK with the seq of the request.
+        _ = try guestSends(.timeSyncAck, seq: sync.seq, le(UInt32(1)) + le(UInt32(0)) + le(Int64(-250_000_000)))
+        XCTAssertEqual(service.counters.timeSyncAcks, 1)
+        XCTAssertEqual(service.counters.lastTimeSyncStatus, 1)
+        XCTAssertEqual(service.counters.lastTimeSyncOffsetNs, -250_000_000)
+    }
+
+    func testFramesBeforeHelloAndInvalidHellosAreRefused() throws {
+        _ = try guestSends(.ping, seq: 7, le(UInt64(1)))
+        var frames = sent()
+        XCTAssertEqual(frames.count, 1)
+        XCTAssertEqual(frames[0].type, AgentFrameType.error.rawValue)
+        XCTAssertEqual(frames[0].seq, 7)
+        XCTAssertEqual(frames[0].payload, le(UInt16(5)) + le(UInt16(3)) + le(UInt32(0))) // not_ready, offending PING
+        // A version range without 1, a bad os_kind, a build with NUL, max_payload below 1 024.
+        _ = try guestSends(.hello, seq: 8, helloPayload(protoMin: 2, protoMax: 3))
+        _ = try guestSends(.hello, seq: 9, helloPayload(osKind: 3))
+        _ = try guestSends(.hello, seq: 10, helloPayload(build: "a\u{0}b"))
+        _ = try guestSends(.hello, seq: 11, helloPayload(maxPayload: 512))
+        frames = sent()
+        XCTAssertEqual(frames.map { $0.payload.readLE(UInt16.self, at: 0) }, [1, 3, 3, 3])
+        XCTAssertEqual(frames.map { $0.payload.readLE(UInt32.self, at: 4) }, [1, 12, 16, 8])
+        XCTAssertFalse(service.present)
+        // Unknown type, a type in the wrong direction, a wrong version: ERROR, the stream goes on.
+        _ = try guestSends(.capabilities, seq: 12, [UInt8](repeating: 0, count: 24))
+        channel.fromGuest += AgentFrame(version: 2, rawType: 1, seq: 13, payload: helloPayload()).encoded()
+        channel.fromGuest += AgentFrame(version: 1, rawType: 0x0100, seq: 14, payload: []).encoded()
+        _ = try service.service()
+        frames = sent()
+        XCTAssertEqual(frames.map { $0.payload.readLE(UInt16.self, at: 0) }, [2, 1, 2])
+        XCTAssertTrue(frames.allSatisfy { $0.version == 1 })
+        // No answer to an ERROR.
+        _ = try guestSends(.error, seq: 15, le(UInt16(8)) + le(UInt16(0)) + le(UInt32(0)))
+        XCTAssertEqual(sent(), [])
+    }
+
+    func testPingPongPresenceAndPeriodicTimeSync() throws {
+        try hello()
+        _ = sent()
+        // The agent PINGs: PONG with the same seq and nonce.
+        _ = try guestSends(.ping, seq: 2, le(UInt64(0xABCD)))
+        XCTAssertEqual(sent(), [AgentFrame(type: .pong, seq: 2, payload: le(UInt64(0xABCD)))])
+        // 10 s: the host PINGs.
+        clock.advance(seconds: 10)
+        _ = try service.service()
+        let ping = sent()
+        XCTAssertEqual(ping.map(\.type), [AgentFrameType.ping.rawValue])
+        _ = try guestSends(.pong, seq: ping[0].seq, ping[0].payload)
+        XCTAssertEqual(service.counters.pongsReceived, 1)
+        // 60 s after HELLO: periodic TIME_SYNC (reason 3); the first one was not answered. The agent PINGs every 10 s meanwhile.
+        var periodic: [AgentFrame] = []
+        for step in 0..<5 {
+            clock.advance(seconds: 10)
+            _ = try guestSends(.ping, seq: 40 + UInt32(step), le(UInt64(step)))
+            periodic += sent().filter { $0.type == AgentFrameType.timeSync.rawValue }
+        }
+        XCTAssertEqual(periodic.map { $0.payload.readLE(UInt32.self, at: 16) }, [3])
+        XCTAssertEqual(service.counters.timeSyncUnanswered, 1)
+        // 30 s of silence: the agent is absent and SHUTDOWN is not possible.
+        clock.advance(seconds: 30)
+        _ = try service.service()
+        XCTAssertFalse(service.present)
+        XCTAssertFalse(service.canShutdown)
+        XCTAssertEqual(service.counters.agentLost, 1)
+    }
+
+    func testPauseFreezesTheTimersAndResumeSendsTimeSync() throws {
+        try hello()
+        _ = sent()
+        clock.advance(seconds: 5)
+        service.machinePaused()
+        clock.advance(seconds: 600)
+        _ = try service.service()
+        XCTAssertEqual(sent(), [])
+        XCTAssertNil(service.nextDeadlineNs())
+        service.machineResumed()
+        XCTAssertTrue(service.present, "a pause is not a break of the channel")
+        let resumed = sent()
+        XCTAssertEqual(resumed.map { $0.payload.readLE(UInt32.self, at: 16) }, [2])
+        // 5 s were left of the PING period.
+        clock.advance(seconds: 4.9)
+        _ = try service.service()
+        XCTAssertEqual(sent().filter { $0.type == AgentFrameType.ping.rawValue }.count, 0)
+        clock.advance(seconds: 0.2)
+        _ = try service.service()
+        XCTAssertEqual(sent().filter { $0.type == AgentFrameType.ping.rawValue }.count, 1)
+    }
+
+    func testClipboardFromTheAgentIsRefusedAsDisabled() throws {
+        try hello()
+        _ = sent()
+        _ = try guestSends(.clipboardSet, seq: 3, le(UInt32(1)) + le(UInt32(2)) + Array("hi".utf8))
+        let reply = sent()
+        XCTAssertEqual(reply, [AgentFrame(type: .clipboardAck, seq: 3, payload: le(UInt32(1)) + le(UInt16(1)) + le(UInt16(0)))])
+        _ = try guestSends(.clipboardSet, seq: 4, le(UInt32(2)) + le(UInt32(2)) + [0xC3, 0x28])
+        XCTAssertEqual(sent().first?.payload.readLE(UInt16.self, at: 4), 3)
+        // text_len and the length of the payload disagree: ERROR invalid_payload at offset 4.
+        _ = try guestSends(.clipboardSet, seq: 5, le(UInt32(3)) + le(UInt32(9)) + Array("hi".utf8))
+        XCTAssertEqual(sent().first?.payload, le(UInt16(3)) + le(UInt16(0x30)) + le(UInt32(4)))
+    }
+
+    // MARK: SHUTDOWN
+
+    func testShutdownWithAckAndDone() throws {
+        try hello()
+        _ = sent()
+        service.beginShutdown()
+        let request = sent()
+        XCTAssertEqual(request.map(\.type), [AgentFrameType.shutdownRequest.rawValue])
+        XCTAssertEqual(request[0].payload, le(UInt32(90_000)) + le(UInt32(0)))
+        XCTAssertEqual(try guestSends(.shutdownAck, seq: request[0].seq, le(UInt16(0)) + le(UInt16(0)) + le(UInt32(0))), [])
+        // 40 s later the ACK is still valid; no retry is sent after an ACK.
+        clock.advance(seconds: 40)
+        XCTAssertEqual(try guestSends(.ping, seq: 9, le(UInt64(1))), [])
+        XCTAssertFalse(sent().contains { $0.type == AgentFrameType.shutdownRequest.rawValue })
+        // DONE with another seq is not the answer; with the request's seq it is.
+        XCTAssertEqual(try guestSends(.shutdownDone, seq: request[0].seq &+ 100, le(UInt32(1)) + le(UInt32(0))), [])
+        XCTAssertEqual(try guestSends(.shutdownDone, seq: request[0].seq, le(UInt32(1)) + le(UInt32(0))), [.done])
+        XCTAssertFalse(service.shutdownInFlight)
+    }
+
+    func testShutdownWithoutAckIsRetriedTwiceThenTimesOut() throws {
+        try hello()
+        _ = sent()
+        service.beginShutdown()
+        let first = sent()
+        for _ in 0..<2 {
+            clock.advance(seconds: 5)
+            _ = try guestSends(.ping, seq: 30, le(UInt64(0))) // keeps the agent present
+            let again = sent().filter { $0.type == AgentFrameType.shutdownRequest.rawValue }
+            XCTAssertEqual(again.map(\.seq), [first[0].seq], "a retry keeps the seq")
+        }
+        clock.advance(seconds: 5)
+        XCTAssertEqual(try service.service(), [.timedOut])
+        XCTAssertEqual(service.counters.shutdownRequestsSent, 3)
+    }
+
+    func testShutdownDoneTimeoutAndRefusalAndRestartOfTheAgent() throws {
+        try hello()
+        _ = sent()
+        service.beginShutdown()
+        var seq = sent()[0].seq
+        _ = try guestSends(.shutdownAck, seq: seq, le(UInt16(0)) + le(UInt16(0)) + le(UInt32(0)))
+        clock.advance(seconds: 90)
+        XCTAssertEqual(try service.service(), [.timedOut])
+        // 90 s of silence also made the agent absent: it says HELLO again.
+        XCTAssertFalse(service.present)
+        try hello()
+        _ = sent()
+        // Refusal: no privilege, with the OS code.
+        service.beginShutdown()
+        seq = sent().last!.seq
+        XCTAssertEqual(try guestSends(.shutdownAck, seq: seq, le(UInt16(1)) + le(UInt16(0)) + le(UInt32(1314))),
+                       [.refused(ackStatus: 1, osError: 1314)])
+        // An ERROR for the request ends the wait as a refusal.
+        service.beginShutdown()
+        seq = sent().last!.seq
+        XCTAssertEqual(try guestSends(.error, seq: seq, le(UInt16(8)) + le(UInt16(0x20)) + le(UInt32(0))),
+                       [.refused(ackStatus: 0, osError: 8)])
+        // A new HELLO during the wait: the request is not confirmed and is sent again to the new agent.
+        service.beginShutdown()
+        seq = sent().last!.seq
+        _ = try guestSends(.shutdownAck, seq: seq, le(UInt16(0)) + le(UInt16(0)) + le(UInt32(0)))
+        _ = try guestSends(.hello, seq: 1, helloPayload())
+        let afterHello = sent()
+        XCTAssertEqual(afterHello.filter { $0.type == AgentFrameType.shutdownRequest.rawValue }.map(\.seq), [seq])
+        XCTAssertTrue(service.shutdownInFlight)
+        service.cancelShutdown()
+        XCTAssertFalse(service.shutdownInFlight)
+    }
+
+    func testAgentWithoutShutdownCapabilityAndAShortChannel() throws {
+        try hello(bits: AgentCapability.clipboard)
+        XCTAssertTrue(service.present)
+        XCTAssertFalse(service.canShutdown)
+        XCTAssertEqual(sent().map(\.type), [AgentFrameType.capabilities.rawValue], "no TIME_SYNC without TIME_SET")
+        // A full channel loses bytes and counts them; the service does not fail.
+        channel.room = 10
+        _ = try guestSends(.ping, seq: 2, le(UInt64(1)))
+        XCTAssertEqual(service.counters.bytesRefusedByChannel, 22)
+    }
+
+    // MARK: review of S11-22
+
+    func testAnErrorMatchesARequestBySeqAndOffendingType() throws {
+        try hello()
+        let first = sent()
+        let timeSync = first[1]
+        // The first TIME_SYNC of the host and the CAPABILITIES answer share seq 1 (independent counters, section 3).
+        XCTAssertEqual(timeSync.seq, 1)
+        _ = try guestSends(.error, seq: 1, le(UInt16(3)) + le(UInt16(AgentFrameType.capabilities.rawValue)) + le(UInt32(0)))
+        clock.advance(seconds: 5)
+        _ = try guestSends(.ping, seq: 50, le(UInt64(0)))
+        XCTAssertEqual(service.counters.timeSyncUnanswered, 1, "an ERROR about CAPABILITIES does not answer TIME_SYNC")
+        service.beginShutdown()
+        let seq = sent().last!.seq
+        XCTAssertEqual(try guestSends(.error, seq: seq, le(UInt16(3)) + le(UInt16(AgentFrameType.pong.rawValue)) + le(UInt32(0))), [])
+        XCTAssertTrue(service.shutdownInFlight)
+        // An ERROR with another version gets no answer either.
+        channel.fromGuest += AgentFrame(version: 2, rawType: AgentFrameType.error.rawValue, seq: 51, payload: [UInt8](repeating: 0, count: 8)).encoded()
+        _ = try service.service()
+        XCTAssertFalse(sent().contains { $0.type == AgentFrameType.error.rawValue })
+        XCTAssertEqual(service.counters.unsupportedVersion, 1)
+    }
+
+    func testHelloAfterAbsenceResendsTheShutdownRequestAndNothingGoesToAnAbsentAgent() throws {
+        try hello()
+        _ = sent()
+        service.beginShutdown()
+        let seq = sent()[0].seq
+        // 30 s of silence: the agent is absent; retries of SHUTDOWN_REQUEST stop (section 5.1).
+        clock.advance(seconds: 31)
+        _ = try service.service()
+        XCTAssertFalse(service.present)
+        _ = sent()
+        clock.advance(seconds: 6)
+        _ = try service.service()
+        XCTAssertEqual(sent(), [])
+        XCTAssertNotNil(service.nextDeadlineNs().map { $0 > clock.monotonicNs }, "no busy loop on a past deadline")
+        XCTAssertGreaterThan(service.nextDeadlineNs()!, clock.monotonicNs)
+        // The restarted agent says HELLO: the request goes to it again with the same seq.
+        _ = try guestSends(.hello, seq: 1, helloPayload())
+        XCTAssertEqual(sent().filter { $0.type == AgentFrameType.shutdownRequest.rawValue }.map(\.seq), [seq])
+        XCTAssertEqual(try guestSends(.shutdownDone, seq: seq, le(UInt32(1)) + le(UInt32(0))), [.done])
+    }
+
+    func testPayloadTooLargeAndTheReceiveLimitBeforeAndAfterHello() throws {
+        // Before HELLO the limit is 1 024.
+        _ = try guestSends(.clipboardSet, seq: 3, le(UInt32(1)) + le(UInt32(1_100)) + [UInt8](repeating: 0x41, count: 1_100))
+        var error = sent()
+        XCTAssertEqual(error.map(\.seq), [3])
+        XCTAssertEqual(error[0].payload, le(UInt16(4)) + le(UInt16(0x30)) + le(UInt32(1_024)))
+        try hello()
+        _ = sent()
+        // After CAPABILITIES 61 440 is accepted.
+        _ = try guestSends(.clipboardSet, seq: 4, le(UInt32(1)) + le(UInt32(1_100)) + [UInt8](repeating: 0x41, count: 1_100))
+        XCTAssertEqual(sent().first?.type, AgentFrameType.clipboardAck.rawValue)
+        // Absence brings the limit back to 1 024.
+        clock.advance(seconds: 31)
+        _ = try service.service()
+        _ = sent()
+        _ = try guestSends(.clipboardSet, seq: 5, le(UInt32(1)) + le(UInt32(1_100)) + [UInt8](repeating: 0x41, count: 1_100))
+        error = sent()
+        XCTAssertEqual(error.first?.payload, le(UInt16(4)) + le(UInt16(0x30)) + le(UInt32(1_024)))
+    }
+
+    func testAPauseDoesNotRunOutTheByteTimeout() throws {
+        try hello()
+        _ = sent()
+        let frame = AgentFrame(type: .ping, seq: 60, payload: le(UInt64(60))).encoded()
+        channel.fromGuest += frame[..<20]
+        _ = try service.service()
+        clock.advance(seconds: 1)
+        service.machinePaused()
+        clock.advance(seconds: 10)
+        service.machineResumed()
+        _ = sent()
+        // 1 s of T_BYTE was used before the pause; the rest of the frame within the remaining second completes it.
+        clock.advance(seconds: 0.5)
+        channel.fromGuest += frame[20...]
+        _ = try service.service()
+        XCTAssertEqual(sent().filter { $0.type == AgentFrameType.pong.rawValue }.map(\.seq), [60])
+        XCTAssertEqual(service.streamCounters.byteTimeouts, 0)
+    }
+
+    func testAChannelFailureDuringAShutdownRequestIsThrownByTheNextService() throws {
+        final class FailingChannel: AgentByteChannel {
+            var fail = false
+            func readFromGuest(maxCount: Int) throws -> [UInt8] { [] }
+            func writeToGuest(_ bytes: [UInt8]) throws -> Int {
+                if fail { throw AgentChannelABIError(function: "write", status: 4) }
+                return bytes.count
+            }
+        }
+        let failing = FailingChannel()
+        let local = AgentService(channel: failing, clock: clock)
+        local.machineStarted()
+        failing.fail = true
+        local.beginShutdown()
+        XCTAssertThrowsError(try local.service())
+        XCTAssertNoThrow(try local.service(), "the error is reported once")
+    }
+}

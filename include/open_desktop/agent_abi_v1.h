@@ -88,6 +88,13 @@ uint32_t od_agent_channel_test_create_v1(od_agent_channel **out_channel);
  * and counted in tx_overflow_bytes). */
 uint32_t od_agent_channel_test_inject_v1(od_agent_channel *channel, const uint8_t *buf, size_t len, size_t *out_injected);
 
+/* TEST-ONLY. Takes up to len host-to-guest bytes as the guest would read them
+ * (LSR data-ready, then RBR, pumping between bytes) and stores the number in
+ * *out_drained (0: nothing queued). Only for a channel made by
+ * od_agent_channel_test_create_v1; any other handle gives INVALID_HANDLE.
+ * Added for the VMHost agent service smoke (S11-22). */
+uint32_t od_agent_channel_test_drain_v1(od_agent_channel *channel, uint8_t *buf, size_t len, size_t *out_drained);
+
 #ifdef __cplusplus
 }
 #endif

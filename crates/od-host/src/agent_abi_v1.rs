@@ -11,15 +11,19 @@
 //! lock, so any thread may use a handle and no `BUSY` status exists.
 //!
 //! The session that runs guest code with bus and devices (S10-09) does not exist yet. Until it
-//! does, the ABI is exercised by [`od_agent_channel_test_create_v1`] (a detached device) and by
-//! the unit tests below, which bind the device on a bus without a CPU and drive the guest side
+//! does, the ABI is exercised by [`od_agent_channel_test_create_v1`] (a detached device whose
+//! guest side is `test_inject` and `test_drain`, used by the VMHost agent service of S11-22) and
+//! by the unit tests below, which bind the device on a bus without a CPU and drive the guest side
 //! through port accesses.
 
-use od_machine::{AgentChannel, AgentChannelStats};
+use od_machine::{
+    AccessWidth, AgentChannel, AgentChannelStats, BusDevice, DeviceAccess, IoSpace,
+    Uart16550PollingTx,
+};
 use std::collections::BTreeMap;
 use std::mem::{align_of, size_of};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 const ABI_VERSION: u32 = 0x0001_0000;
 
@@ -61,11 +65,15 @@ struct Registry {
     /// Identifiers are never reused; zero is never issued (NULL).
     next_id: usize,
     entries: BTreeMap<usize, AgentChannel>,
+    /// TEST-ONLY: the detached COM2 device of a channel made by `test_create`, through which
+    /// `test_drain` reads like the guest. Channels of a session have no entry here.
+    test_devices: BTreeMap<usize, Arc<Mutex<Uart16550PollingTx>>>,
 }
 
 static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
     next_id: 1,
     entries: BTreeMap::new(),
+    test_devices: BTreeMap::new(),
 });
 
 fn registry() -> std::sync::MutexGuard<'static, Registry> {
@@ -76,7 +84,10 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
 /// session that owns the machine calls this to hand the channel to the host (S10-09, S11-22); the
 /// test constructor below uses it too.
 pub(crate) fn register_agent_channel(channel: AgentChannel) -> *mut OdAgentChannel {
-    let mut registry = registry();
+    register_locked(&mut registry(), channel)
+}
+
+fn register_locked(registry: &mut Registry, channel: AgentChannel) -> *mut OdAgentChannel {
     let id = registry.next_id;
     let Some(next) = id.checked_add(1) else {
         return std::ptr::null_mut();
@@ -222,7 +233,9 @@ pub unsafe extern "C" fn od_agent_channel_release_v1(channel: *mut OdAgentChanne
         if channel.is_null() {
             return STATUS_INVALID_ARGUMENT;
         }
-        let removed = registry().entries.remove(&channel.addr());
+        let mut registry = registry();
+        let removed = registry.entries.remove(&channel.addr());
+        registry.test_devices.remove(&channel.addr());
         match removed {
             Some(_) => STATUS_OK,
             None => STATUS_INVALID_HANDLE,
@@ -243,10 +256,21 @@ pub unsafe extern "C" fn od_agent_channel_test_create_v1(
         if unsafe { !(*out_channel).is_null() } {
             return STATUS_INVALID_ARGUMENT;
         }
-        // The bus device is dropped: the channel keeps the register state alive and the host
-        // queues work without a bus (the guest side is `test_inject`).
-        let (_device, channel) = AgentChannel::new();
-        let handle = register_agent_channel(channel);
+        // The bus device is not bound anywhere: the host queues work without a bus. The guest
+        // side is `test_inject` (guest to host) and `test_drain` (host to guest), which reads the
+        // receive register through this device as a guest would.
+        let (device, channel) = AgentChannel::new();
+        // One hold of the registry: a `release` of a guessed handle cannot run between the two inserts.
+        let handle = {
+            let mut registry = registry();
+            let handle = register_locked(&mut registry, channel);
+            if !handle.is_null() {
+                registry
+                    .test_devices
+                    .insert(handle.addr(), Arc::new(Mutex::new(device)));
+            }
+            handle
+        };
         if handle.is_null() {
             return STATUS_INTERNAL_ERROR;
         }
@@ -280,6 +304,66 @@ pub unsafe extern "C" fn od_agent_channel_test_inject_v1(
             unsafe { out_injected.write(count) };
             STATUS_OK
         })
+    })
+}
+
+/// UART register offsets read by `test_drain` with DLAB clear (the device is never programmed).
+const UART_RBR: u64 = 0;
+const UART_LSR: u64 = 5;
+const UART_LSR_DATA_READY: u64 = 0x01;
+
+/// TEST-ONLY (see the header): host-to-guest bytes read back as the guest would read them.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn od_agent_channel_test_drain_v1(
+    channel: *mut OdAgentChannel,
+    buf: *mut u8,
+    len: usize,
+    out_drained: *mut usize,
+) -> u32 {
+    guarded(|| {
+        if !data_args_valid(buf, len, out_drained) {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        if channel.is_null() {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        let (found, device) = {
+            let registry = registry();
+            (
+                registry.entries.get(&channel.addr()).cloned(),
+                registry.test_devices.get(&channel.addr()).cloned(),
+            )
+        };
+        // A channel of a session has a real guest behind it: draining it is not allowed.
+        let (Some(found), Some(device)) = (found, device) else {
+            return STATUS_INVALID_HANDLE;
+        };
+        let mut device = device.lock().unwrap_or_else(PoisonError::into_inner);
+        let register = |offset| DeviceAccess {
+            space: IoSpace::Pio,
+            offset,
+            width: AccessWidth::Byte,
+        };
+        let mut count = 0usize;
+        while count < len {
+            // The pump moves the next queued byte into an empty receive register.
+            found.pump();
+            let Ok(lsr) = device.read(register(UART_LSR)) else {
+                return STATUS_INTERNAL_ERROR;
+            };
+            if lsr & UART_LSR_DATA_READY == 0 {
+                break;
+            }
+            let Ok(byte) = device.read(register(UART_RBR)) else {
+                return STATUS_INTERNAL_ERROR;
+            };
+            // SAFETY: shape checked above; `count < len`.
+            unsafe { buf.add(count).write(byte as u8) };
+            count += 1;
+        }
+        // SAFETY: shape checked above.
+        unsafe { out_drained.write(count) };
+        STATUS_OK
     })
 }
 

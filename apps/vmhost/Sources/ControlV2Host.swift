@@ -24,14 +24,19 @@ struct ControlV2UsageError: Error, CustomStringConvertible {
     var description: String { message }
 }
 
-/// Command line of the v2 mode: `--control-v2 --socket-fd N --bundle PATH [--display-fd N] [--input-fd N]`.
+/// Command line of the v2 mode: `--control-v2 --socket-fd N --bundle PATH [--display-fd N] [--input-fd N]`, plus the TEST-ONLY
+/// agent flags of S11-22: `--agent-test-inject FD` (the guest side of a detached agent channel is this stream socket) and
+/// `--agent-test-shutdown-timeout-ms N` (shorter wait for `SHUTDOWN_DONE`; only together with `--agent-test-inject`).
 struct ControlV2Options {
     let socketFD: Int32
     let bundlePath: String
     let displayFD: Int32?
     let inputFD: Int32?
+    let agentTestFD: Int32?
+    let agentTestShutdownTimeoutMs: UInt32?
 
-    static let usage = "usage: od-vmhost --control-v2 --socket-fd FD --bundle PATH [--display-fd FD] [--input-fd FD]"
+    static let usage = "usage: od-vmhost --control-v2 --socket-fd FD --bundle PATH [--display-fd FD] [--input-fd FD] "
+        + "[--agent-test-inject FD [--agent-test-shutdown-timeout-ms MS]]"
 
     /// Returns nil when `--control-v2` is absent. Any other problem is a usage error (exit status 2, no frames).
     static func parse(_ args: [String]) throws -> ControlV2Options? {
@@ -40,6 +45,8 @@ struct ControlV2Options {
         var bundle: String?
         var displayFD: Int32?
         var inputFD: Int32?
+        var agentTestFD: Int32?
+        var agentTestShutdownTimeoutMs: UInt32?
         var sawFlag = false
         var index = 0
         while index < args.count {
@@ -57,20 +64,31 @@ struct ControlV2Options {
             case "--display-fd": displayFD = try descriptor(value)
             case "--input-fd": inputFD = try descriptor(value)
             case "--bundle": bundle = value
+            case "--agent-test-inject": agentTestFD = try descriptor(value)
+            case "--agent-test-shutdown-timeout-ms":
+                // AGENT_PROTOCOL_V1 5.4: host_timeout_ms is 1 000..3 600 000.
+                guard let milliseconds = UInt32(value), (1_000...3_600_000).contains(milliseconds) else {
+                    throw ControlV2UsageError(message: "--agent-test-shutdown-timeout-ms must be 1000..3600000")
+                }
+                agentTestShutdownTimeoutMs = milliseconds
             default: throw ControlV2UsageError(message: usage)
             }
             index += 2
         }
         guard let socketFD, let bundle else { throw ControlV2UsageError(message: usage) }
-        let descriptors = [socketFD] + [displayFD, inputFD].compactMap { $0 }
+        guard agentTestShutdownTimeoutMs == nil || agentTestFD != nil else {
+            throw ControlV2UsageError(message: "--agent-test-shutdown-timeout-ms needs --agent-test-inject")
+        }
+        let descriptors = [socketFD] + [displayFD, inputFD, agentTestFD].compactMap { $0 }
         guard Set(descriptors).count == descriptors.count else {
-            throw ControlV2UsageError(message: "descriptors of control, display and input must differ")
+            throw ControlV2UsageError(message: "descriptors of control, display, input and agent test must differ")
         }
         for descriptor in descriptors where fcntl(descriptor, F_GETFD) < 0 {
             throw ControlV2UsageError(message: "descriptor \(descriptor) is not open")
         }
         try validateBundlePath(bundle)
-        return ControlV2Options(socketFD: socketFD, bundlePath: bundle, displayFD: displayFD, inputFD: inputFD)
+        return ControlV2Options(socketFD: socketFD, bundlePath: bundle, displayFD: displayFD, inputFD: inputFD,
+                                agentTestFD: agentTestFD, agentTestShutdownTimeoutMs: agentTestShutdownTimeoutMs)
     }
 
     private static func descriptor(_ text: String) throws -> Int32 {
@@ -160,7 +178,7 @@ final class DisplayProfileRunner: ProfileRunner {
     func pause() { isPolling = false }
 
     func resume(reason: ControlV2Reason) {
-        // S11-22: the guest clock is corrected here by `reason` (TIME_SYNC). No guest clock exists on these profiles.
+        // The guest clock is corrected by the agent link (TIME_SYNC reason 2, S11-22); these profiles have no guest clock.
         isPolling = true
     }
 
@@ -365,13 +383,20 @@ enum ControlV2Host {
         }
         let runner: DisplayProfileRunner
         let input: InputHostChannel?
+        var agentChannel: TestAgentChannel?
         do {
             runner = try DisplayProfileRunner(displayFD: options.displayFD)
             input = try options.inputFD.map { try InputHostChannel(fd: $0, trace: false) }
+            // TEST-ONLY (S11-22): without the flag the process has no agent channel and `SHUTDOWN` is `unsupported_no_agent`.
+            agentChannel = try options.agentTestFD.map { try TestAgentChannel(fd: $0) }
         } catch {
             fputs("od-vmhost: control-v2: \(error)\n", stderr)
             return VMHostExitStatus.usage
         }
+        var agentConfiguration = AgentService.Configuration()
+        if let timeout = options.agentTestShutdownTimeoutMs { agentConfiguration.shutdownTimeoutMs = timeout }
+        let agent = agentChannel.map { AgentService(channel: $0, configuration: agentConfiguration) }
+        defer { agentChannel?.close() }
 
         // VM_BUNDLE 2.1: the lock is taken at process start, before HELLO; the outcome is reported instead of READY.
         var lock: BundleLock?
@@ -384,8 +409,9 @@ enum ControlV2Host {
             lockFailure = .io(EIO)
         }
         let lifecycle = Lifecycle(runner: runner, lockFailure: lockFailure, hostMemoryBytes: physicalMemoryBytes(),
-                              bundlePath: options.bundlePath)
-        let connection = ControlV2Connection(fd: socketFD, lifecycle: lifecycle, runner: runner, input: input)
+                              bundlePath: options.bundlePath, agent: agent)
+        let connection = ControlV2Connection(fd: socketFD, lifecycle: lifecycle, runner: runner, input: input,
+                                             agent: agent, agentChannel: agentChannel)
         let status = connection.run()
         runner.teardown()
         lifecycle.closeAttachedDescriptors()
@@ -407,6 +433,8 @@ private final class ControlV2Connection {
     private let lifecycle: Lifecycle
     private let runner: DisplayProfileRunner
     private let input: InputHostChannel?
+    private let agent: AgentService?
+    private let agentChannel: TestAgentChannel?
     private var decoder = ControlV2Decoder(direction: .towardHost)
     private var outgoing: [UInt8] = []
     /// The 1000 ms of STATS has run out; the frame itself is built when it is put in the output queue (`flushOutput`).
@@ -417,11 +445,14 @@ private final class ControlV2Connection {
     private var nextStatsNs: UInt64?
     private var drainStalledSinceNs: UInt64?
 
-    init(fd: Int32, lifecycle: Lifecycle, runner: DisplayProfileRunner, input: InputHostChannel?) {
+    init(fd: Int32, lifecycle: Lifecycle, runner: DisplayProfileRunner, input: InputHostChannel?, agent: AgentService?,
+         agentChannel: TestAgentChannel?) {
         self.fd = fd
         self.lifecycle = lifecycle
         self.runner = runner
         self.input = input
+        self.agent = agent
+        self.agentChannel = agentChannel
     }
 
     func run() -> Int32 {
@@ -429,6 +460,7 @@ private final class ControlV2Connection {
             let now = monotonicNs()
             if let status = processFrames() { return finish(status) }
             if let status = tickProfile(now: now) { return finish(status) }
+            serviceAgent()
             scheduleStats(now: now)
             if let status = flushOutput(now: now) { return finish(status) }
             if endOfStream, !decoder.hasPendingFrames, exitStatus == nil {
@@ -453,6 +485,11 @@ private final class ControlV2Connection {
                 inputIndex = descriptors.count
                 descriptors.append(pollfd(fd: input.fd, events: input.pollEvents, revents: 0))
             }
+            var agentIndex: Int?
+            if let agentChannel, agentChannel.guestSideOpen {
+                agentIndex = descriptors.count
+                descriptors.append(pollfd(fd: agentChannel.fd, events: agentChannel.pollEvents, revents: 0))
+            }
             let timeout = pollTimeoutMs(now: monotonicNs())
             let ready = Darwin.poll(&descriptors, nfds_t(descriptors.count), timeout)
             if ready < 0 {
@@ -465,6 +502,7 @@ private final class ControlV2Connection {
                 input.service(revents: events, nowNs: monotonicNs()) { runner.currentInputMode() }
             }
             if let displayIndex { runner.serviceDisplay(revents: descriptors[displayIndex].revents) }
+            if let agentIndex, let status = pumpAgentGuestSide(revents: descriptors[agentIndex].revents) { return finish(status) }
             if descriptors[0].revents & Int16(POLLIN | POLLHUP | POLLERR) != 0, canRead {
                 if let status = receive() { return finish(status) }
             } else if descriptors[0].revents & Int16(POLLERR | POLLNVAL) != 0 {
@@ -610,8 +648,11 @@ private final class ControlV2Connection {
 
     // MARK: profile, stats, output
 
+    /// The guest runs in `running` and while it shuts down (`shutting_down`).
+    private var profileRuns: Bool { lifecycle.state == .running || lifecycle.state == .shuttingDown }
+
     private func tickProfile(now: UInt64) -> Int32? {
-        guard exitStatus == nil, lifecycle.state == .running, runner.isPolling, now >= nextTickNs else { return nil }
+        guard exitStatus == nil, profileRuns, runner.isPolling, now >= nextTickNs else { return nil }
         nextTickNs = now + Self.pollTickNs
         do {
             try runner.pollOnce()
@@ -619,6 +660,39 @@ private final class ControlV2Connection {
             // A failed ABI call leaves the session in an unknown state: `failed`, a fatal ERROR, status 6 (section 7.1).
             fputs("od-vmhost: control-v2: \(error)\n", stderr)
             let output = lifecycle.hostFailure(detail: "\(error)")
+            for frame in output.frames { outgoing.append(contentsOf: frame.encoded()) }
+            exitStatus = output.exitStatus
+        }
+        return nil
+    }
+
+    /// The agent service (S11-22): reads the channel, answers, runs its timers; a shutdown outcome becomes the answer of the
+    /// `SHUTDOWN` in flight. A failure of the channel ABI is a host failure (`failed`, status 6), not a guest error.
+    private func serviceAgent() {
+        guard exitStatus == nil, let agent else { return }
+        do {
+            for outcome in try agent.service() {
+                let output = lifecycle.agentShutdownFinished(outcome)
+                for frame in output.frames { outgoing.append(contentsOf: frame.encoded()) }
+                if let status = output.exitStatus { exitStatus = status }
+            }
+            try agentChannel?.drainToSocket()
+        } catch {
+            fputs("od-vmhost: control-v2: agent channel: \(error)\n", stderr)
+            let output = lifecycle.hostFailure(detail: "agent channel: \(error)")
+            for frame in output.frames { outgoing.append(contentsOf: frame.encoded()) }
+            exitStatus = output.exitStatus
+        }
+    }
+
+    /// TEST-ONLY guest side of `--agent-test-inject`: bytes of the smoke socket into the channel, host bytes back.
+    private func pumpAgentGuestSide(revents: Int16) -> Int32? {
+        guard exitStatus == nil, let agentChannel else { return nil }
+        do {
+            try agentChannel.pumpGuestSide(revents: revents)
+        } catch {
+            fputs("od-vmhost: control-v2: agent channel: \(error)\n", stderr)
+            let output = lifecycle.hostFailure(detail: "agent channel: \(error)")
             for frame in output.frames { outgoing.append(contentsOf: frame.encoded()) }
             exitStatus = output.exitStatus
         }
@@ -678,7 +752,8 @@ private final class ControlV2Connection {
 
     private func pollTimeoutMs(now: UInt64) -> Int32 {
         var deadlines: [UInt64] = []
-        if exitStatus == nil, lifecycle.state == .running, runner.isPolling { deadlines.append(nextTickNs) }
+        if exitStatus == nil, profileRuns, runner.isPolling { deadlines.append(nextTickNs) }
+        if exitStatus == nil, let agentDue = agent?.nextDeadlineNs() { deadlines.append(agentDue) }
         if let nextStatsNs, !statsDue { deadlines.append(nextStatsNs) }
         if let since = drainStalledSinceNs { deadlines.append(since + Self.drainTimeoutNs) }
         var timeout: Int32 = -1

@@ -5,6 +5,7 @@
 #include "../../../../../include/open_desktop/session_abi_v1.h"
 #include "../../../../../include/open_desktop/display_abi_v1.h"
 #include "../../../../../include/open_desktop/storage_abi_v1.h"
+#include "../../../../../include/open_desktop/agent_abi_v1.h"
 #include "../../../../macos/Sources/ODAtomics/include/FrameTransportAtomics.h"
 #include <fcntl.h>
 #include <sys/mman.h>

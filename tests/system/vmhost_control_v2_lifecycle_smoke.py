@@ -367,7 +367,8 @@ def scenario_lifecycle(binary: Path, bundle: str) -> None:
         conn.expect_error(ATTACH, INVALID_STATE, attach_payload(BOOT_MEDIA, 0), fds=[os.open("/dev/null", os.O_RDONLY)])
         conn.expect_error(SET_CLIPBOARD, UNSUPPORTED)
         conn.expect_error(SUSPEND, UNSUPPORTED)
-        conn.expect_error(SHUTDOWN, UNSUPPORTED_DURABILITY, struct.pack("<Q", 0))
+        # S9-06 closed (narrowed v1): without a disk and without an agent channel (S11-22) the answer is no agent.
+        conn.expect_error(SHUTDOWN, UNSUPPORTED_NO_AGENT, struct.pack("<Q", 0))
         # PAUSE.
         events, ack = conn.expect_ok(PAUSE, struct.pack("<II", USER, 0))
         check(events == [(RUNNING, PAUSED, USER)] and ack["state"] == PAUSED, "PAUSE: running -> paused (user)")

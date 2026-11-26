@@ -85,6 +85,7 @@ fn the_header_and_the_rust_mirror_agree() {
         "od_agent_channel_release_v1",
         "od_agent_channel_test_create_v1",
         "od_agent_channel_test_inject_v1",
+        "od_agent_channel_test_drain_v1",
     ] {
         assert!(HEADER.contains(symbol), "{symbol}");
     }
@@ -225,6 +226,62 @@ fn the_host_write_reports_the_accepted_count_and_counts_the_overflow() {
     assert_eq!(write(handle, &[1, 2, 3]), (STATUS_OK, 1));
     assert_eq!(stats(handle).rx_overflow_bytes, 102);
     assert_eq!(unsafe { od_agent_channel_release_v1(handle) }, STATUS_OK);
+}
+
+fn drain(handle: *mut OdAgentChannel, capacity: usize) -> (u32, Vec<u8>) {
+    let mut buf = vec![0u8; capacity];
+    let mut count = usize::MAX;
+    let status =
+        unsafe { od_agent_channel_test_drain_v1(handle, buf.as_mut_ptr(), buf.len(), &mut count) };
+    if status == STATUS_OK {
+        buf.truncate(count);
+    }
+    (status, buf)
+}
+
+#[test]
+fn test_drain_reads_host_bytes_in_order_as_the_guest_would() {
+    let handle = create();
+    assert_eq!(drain(handle, 8), (STATUS_OK, vec![]));
+    assert_eq!(write(handle, b"hello"), (STATUS_OK, 5));
+    // A short buffer leaves the rest queued; the order is kept across calls.
+    assert_eq!(drain(handle, 2), (STATUS_OK, b"he".to_vec()));
+    assert_eq!(write(handle, b"!"), (STATUS_OK, 1));
+    assert_eq!(drain(handle, 64), (STATUS_OK, b"llo!".to_vec()));
+    let s = stats(handle);
+    assert_eq!(s.rx_queued, 0);
+    assert_eq!(s.rx_bytes_delivered, 6);
+    // A whole queue drains, so the host can write again.
+    let big = vec![0x5a_u8; AGENT_CHANNEL_RX_QUEUE_BYTES];
+    assert_eq!(
+        write(handle, &big),
+        (STATUS_OK, AGENT_CHANNEL_RX_QUEUE_BYTES)
+    );
+    assert_eq!(
+        drain(handle, AGENT_CHANNEL_RX_QUEUE_BYTES + 1),
+        (STATUS_OK, big)
+    );
+    // Zero length and argument shape follow the other data calls.
+    let mut count = usize::MAX;
+    assert_eq!(
+        unsafe { od_agent_channel_test_drain_v1(handle, std::ptr::null_mut(), 0, &mut count) },
+        STATUS_OK
+    );
+    assert_eq!(count, 0);
+    assert_eq!(
+        unsafe { od_agent_channel_test_drain_v1(handle, std::ptr::null_mut(), 1, &mut count) },
+        STATUS_INVALID_ARGUMENT
+    );
+    assert_eq!(unsafe { od_agent_channel_release_v1(handle) }, STATUS_OK);
+    // A released handle, and a channel that `test_create` did not make, cannot be drained.
+    assert_eq!(drain(handle, 1).0, STATUS_INVALID_HANDLE);
+    let (_device, channel) = AgentChannel::new();
+    let session_handle = register_agent_channel(channel);
+    assert_eq!(drain(session_handle, 1).0, STATUS_INVALID_HANDLE);
+    assert_eq!(
+        unsafe { od_agent_channel_release_v1(session_handle) },
+        STATUS_OK
+    );
 }
 
 #[test]

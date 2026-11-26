@@ -20,7 +20,7 @@ ABI не расширяет `host_abi.h`, `session_abi_v1.h` и `display_abi_v1.
 
 Сессии «CPU + устройства» (S10-09) ещё нет. Привязка заложена так: сессия, построив машину, вызывает Rust-функцию `register_agent_channel(AgentChannel)` и отдаёт handle VMHost; будущая функция C для получения handle у сессии — решение S10-09 и S11-22 (открытый вопрос, здесь не определена). До этого ABI проверяется:
 
-1. тестовым конструктором `od_agent_channel_test_create_v1` (канал без сессии, устройство отсоединено от шины; гостевая сторона — `test_inject`);
+1. тестовым конструктором `od_agent_channel_test_create_v1` (канал без сессии, устройство отсоединено от шины; гостевая сторона — `test_inject` и `test_drain`); так его использует test-only флаг VMHost `--agent-test-inject` (S11-22, [apps/vmhost/README.md](../../apps/vmhost/README.md));
 2. unit-harness в `od-host`: устройство на шине по `0x2F8` без CPU, гостевая сторона — обращения к портам, host — ABI (тест `bytes_cross_between_port_accesses_of_the_guest_and_the_abi`).
 
 ## 4. Функции
@@ -35,6 +35,7 @@ ABI не расширяет `host_abi.h`, `session_abi_v1.h` и `display_abi_v1.
 | `od_agent_channel_release_v1(channel)` | снимает ссылку host |
 | `od_agent_channel_test_create_v1(out_channel)` | **TEST-ONLY.** Канал без сессии, ёмкости по умолчанию; `*out_channel` должен быть NULL |
 | `od_agent_channel_test_inject_v1(channel, buf, len, out_injected)` | **TEST-ONLY.** Байты «от гостя» без CPU; правило переполнения TX как у настоящего байта; не часть контракта продукта |
+| `od_agent_channel_test_drain_v1(channel, buf, len, out_drained)` | **TEST-ONLY** (S11-22). Байты host → гость, прочитанные так, как их прочёл бы гость: LSR (бит DR), затем RBR через отсоединённое устройство, pump между байтами. Только для канала из `test_create`; другой handle — `INVALID_HANDLE`. Нужен smoke сервиса агента VMHost, не часть контракта продукта |
 
 `len = 0` допустим (тогда `buf` может быть NULL). Порядок байтов сохраняется в обоих направлениях.
 
@@ -58,4 +59,4 @@ ABI не расширяет `host_abi.h`, `session_abi_v1.h` и `display_abi_v1.
 
 - Работа с настоящим гостем (CPU-путь PIO к `0x2F8` в сессии S10-09 и probe S11-23).
 - Скорость канала: pump и стоимость PIO-обращения не измерены (порог перехода — ADR-0007).
-- Вызовы из Swift/C: заголовок проверен только текстовым тестом соответствия констант Rust-зеркалу; компиляция C-клиента не выполнялась.
+- Вызовы из Swift/C: с S11-22 заголовок компилируется в цель `ODHostABI` пакета `apps/`, а VMHost вызывает `test_create`, `read`, `write`, `test_inject`, `test_drain`, `release` (smoke `tests/system/vmhost_agent_service_smoke.py`); `stats` из Swift не вызывается.
