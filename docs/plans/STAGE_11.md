@@ -526,6 +526,7 @@
 ### S11-22. Сервис агента в VMHost: handshake, время, shutdown
 
 - [ ] Принято после ревью.
+- **Текущий статус (2026-11-26):** реализован в ветке `stage11`, **не принят**. Код: `apps/vmhost/Sources/AgentProtocol.swift`, `AgentService.swift`, `Lifecycle.swift` (`SHUTDOWN` в полёте, `shutting_down`), test-only флаги `--agent-test-inject`, `--agent-test-shutdown-timeout-ms` и TEST-ONLY `od_agent_channel_test_drain_v1`. Решения (S9-06 закрыта 2026-11-18 → `SHUTDOWN` без диска идёт к агенту; тайм-аут и отказ — `shutting_down → running`; новый код 26 `shutdown_refused`; на test-only профиле `DONE` сразу даёт `stopped`) — в [CONTROL_PROTOCOL_V2.md](../../protocols/control/CONTROL_PROTOCOL_V2.md) §13 п. 22. Проверки: `swift test` (36 тестов агента и lifecycle, каталог и клиент — 51), smoke `tests/system/vmhost_agent_service_smoke.py --repeat 5` и `vmhost_control_v2_lifecycle_smoke.py` — ok. Ревью Opus high: blocker/major нет, 7 minor и nit исправлены, повторная проверка — в [отчёте](../reports/STAGE_11_REPORT.md). Только test-only канал без гостя ([ISSUE-701](../KNOWN_ISSUES.md)).
 - **Где:** `apps/vmhost/Sources/AgentService.swift` (новый), `Lifecycle.swift` (`SHUTDOWN`, состояние `shutting_down`), `tests/system/vmhost_agent_service_smoke.py` (новый: гостевая сторона — test-only инъекция `od_agent_channel_test_inject_v1` через test-only флаг VMHost `--agent-test-inject`, помеченный в README).
 - **Сделать:**
   1. Кадрирование по S11-20, ресинхронизация, лимиты; `HELLO` → `CAPABILITIES`; без `HELLO` агент считается отсутствующим.
@@ -659,6 +660,7 @@
 ### S11-31e. Измерение NAT на loopback
 
 - [ ] Принято после ревью.
+- **Текущий статус (2026-11-26):** замер выполнен как предварительный (без NIC и гостя): `tools/bench/nat_loopback_bench.py` и `crates/od-host/src/nat/loopback_bench.rs` (`cfg(test)`); данные — `docs/reports/data/stage11/s11-31e-nat-loopback-2026-11-26.json`; nice −5, 1 прогрев + 7 повторов. Найден дефект обновления окна TCP ([ISSUE-706](../KNOWN_ISSUES.md)). Ревью выполнено, оформление исправлено, повторное ревью не выполнено; **не принято**. Подробности — в [отчёте](../reports/STAGE_11_REPORT.md).
 - **Где:** `tools/bench/nat_loopback_bench.rs` или Python-обвязка над тестовым генератором, `docs/reports/data/stage11/`, раздел в отчёте.
 - **Сделать:** пропускная способность TCP/UDP и задержка ICMP на loopback собственным генератором кадров; ≥ 5 повторов; fingerprint; записать как предварительное (без устройства и гостя).
 - **Проверить:** JSON ≤ 100 KiB; выводы без слова «быстро» без сравнения.
@@ -715,6 +717,7 @@
 ### S11-42. Модель аудиоустройства
 
 - [ ] blocked до S4-30, если выбран PCI-класс (S11-40).
+- **Текущий статус (2026-11-26):** модель реализована opt-in (`FirmwareBoardConfig::audio`, по умолчанию выключена; плата по умолчанию не изменена) по Intel HDA Rev. 1.0a: `crates/od-machine/src/audio_hda.rs` (+ `audio_hda/`), trait `AudioSink` (`audio_sink.rs`), реализация в `od-host` поверх `AudioProducer`. PCI `8086:2668` на `00:07.0`, BAR0 `0xFC00_C000`, GSI 19. Узкие тесты: `audio` — 64 (49 модели, 12 платы, 3 IOAPIC), `firmware_board::tests::` — 205, соседние группы зелёные; полный прогон `od-machine` не выполнялся. Ревью Opus high: blocker нет, 2 major и 5 minor исправлены; повторное ревью выявило предел платы — на допустимой плате нет IOAPIC-цепочки, прерывания гостю не доставляются ([ISSUE-702](../KNOWN_ISSUES.md)). Ожидает подтверждения владельца (класс, PCI ID), **не принято**; распознавание драйвером — S11-43. Подробности — [AUDIO_DEVICE.md](../specs/AUDIO_DEVICE.md) §11, ISSUE-703…705.
 - **Где:** `crates/od-machine/src/audio_hda.rs` (или имя по классу), контракт S11-40.
 - **Сделать:** регистры и кольца по публичной спецификации с указанием редакции; подключение к trait `AudioSink`; unit-тесты регистров, DMA-позиций и underrun.
 - **Готово:** inbox-драйвер имеет шанс распознать устройство; подтверждение — S11-43.
