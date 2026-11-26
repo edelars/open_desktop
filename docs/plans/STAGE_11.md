@@ -660,7 +660,7 @@
 ### S11-31e. Измерение NAT на loopback
 
 - [ ] Принято после ревью.
-- **Текущий статус (2026-11-26):** замер выполнен как предварительный (без NIC и гостя): `tools/bench/nat_loopback_bench.py` и `crates/od-host/src/nat/loopback_bench.rs` (`cfg(test)`); данные — `docs/reports/data/stage11/s11-31e-nat-loopback-2026-11-26.json`; nice −5, 1 прогрев + 7 повторов. Найден дефект обновления окна TCP ([ISSUE-706](../KNOWN_ISSUES.md)). Ревью выполнено, оформление исправлено, повторное ревью не выполнено; **не принято**. Подробности — в [отчёте](../reports/STAGE_11_REPORT.md).
+- **Текущий статус (2026-11-26):** замер выполнен как предварительный (без NIC и гостя): `tools/bench/nat_loopback_bench.py` и `crates/od-host/src/nat/loopback_bench.rs` (`cfg(test)`); данные — `docs/reports/data/stage11/s11-31e-nat-loopback-2026-11-26.json`; nice −5, 1 прогрев + 7 повторов. Найден дефект обновления окна TCP ([ISSUE-706](../KNOWN_ISSUES.md)). Ревью выполнено, оформление исправлено, повторное ревью чистое; **не принято**. Подробности — в [отчёте](../reports/STAGE_11_REPORT.md).
 - **Где:** `tools/bench/nat_loopback_bench.rs` или Python-обвязка над тестовым генератором, `docs/reports/data/stage11/`, раздел в отчёте.
 - **Сделать:** пропускная способность TCP/UDP и задержка ICMP на loopback собственным генератором кадров; ≥ 5 повторов; fingerprint; записать как предварительное (без устройства и гостя).
 - **Проверить:** JSON ≤ 100 KiB; выводы без слова «быстро» без сравнения.
