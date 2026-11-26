@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod firmware_tests;
 
+use crate::audio_hda::{HDA_PCI_BAR_BASE, HDA_PCI_BAR_BYTES, HdaDevice};
 use crate::display_device::{DISPLAY_REGISTERS_BASE, DISPLAY_REGISTERS_BYTES, DisplayDevice};
 use crate::nic_e1000::{NIC_PCI_BAR_BASE, NIC_PCI_BAR_BYTES, NicDevice};
 use crate::nvme::{NVME_MMIO_BASE, NVME_MMIO_BYTES, NvmeDevice};
@@ -200,6 +201,8 @@ pub(crate) struct FirmwareMmio<'a> {
     pub(crate) xhci: Option<&'a XhciDevice>,
     /// The NIC (BAR0 of PCI 00:06.0), found by PCI enumeration as well.
     pub(crate) nic: Option<&'a NicDevice>,
+    /// The audio controller (BAR0 of PCI 00:07.0), found by PCI enumeration as well.
+    pub(crate) audio: Option<&'a HdaDevice>,
     /// The PCI configuration device (ECAM window): the firmware enumerates PCI through it.
     pub(crate) ecam: Option<&'a crate::pci_ecam::SharedPciEcam>,
 }
@@ -207,7 +210,7 @@ pub(crate) struct FirmwareMmio<'a> {
 /// The exact register windows of the devices a board has (at most one per device).
 #[derive(Default)]
 struct FirmwareWindows {
-    entries: [(u64, u64); 7],
+    entries: [(u64, u64); 8],
     len: usize,
 }
 
@@ -226,6 +229,7 @@ impl FirmwareMmio<'_> {
         const TPM: (u64, u64) = (TPM_CRB_BASE, TPM_CRB_LEN);
         const XHCI: (u64, u64) = (XHCI_PCI_BAR_BASE, XHCI_PCI_BAR_BYTES);
         const NIC: (u64, u64) = (NIC_PCI_BAR_BASE, NIC_PCI_BAR_BYTES);
+        const AUDIO: (u64, u64) = (HDA_PCI_BAR_BASE, HDA_PCI_BAR_BYTES);
         const ECAM: (u64, u64) = (
             crate::PCI_ECAM_DESCRIPTOR.base,
             crate::PCI_ECAM_DESCRIPTOR.size,
@@ -238,6 +242,7 @@ impl FirmwareMmio<'_> {
             (self.tpm.is_some(), TPM),
             (self.xhci.is_some(), XHCI),
             (self.nic.is_some(), NIC),
+            (self.audio.is_some(), AUDIO),
             (self.ecam.is_some(), ECAM),
         ] {
             if present {
@@ -321,6 +326,17 @@ impl FirmwareMmio<'_> {
                 operation,
                 |access| nic.read_mmio(access),
                 |access, value| nic.write_mmio(access, value),
+            );
+        }
+        if let Some(audio) = self.audio
+            && (HDA_PCI_BAR_BASE..HDA_PCI_BAR_BASE + HDA_PCI_BAR_BYTES).contains(&address.get())
+        {
+            return access_device_registers(
+                "audio",
+                address.get() - HDA_PCI_BAR_BASE,
+                operation,
+                |access| audio.read_mmio(access),
+                |access, value| audio.write_mmio(access, value),
             );
         }
         if let Some(tpm) = self.tpm

@@ -6,6 +6,8 @@ mod acpi_pm;
 mod agent_channel;
 mod ap_legacy_exec;
 mod apic_pair;
+mod audio_hda;
+mod audio_sink;
 mod bus;
 mod clock_owner;
 mod console_output_context;
@@ -136,6 +138,15 @@ pub use acpi_pm::{
     ACPI_PM1_CNT_SLP_TYP_SHIFT, ACPI_PM1_EVT_LEN, ACPI_PM1A_CNT_BLK, ACPI_PM1A_EVT_BLK,
     ACPI_RESET_REG, ACPI_RESET_REG_WIDTH_BITS, ACPI_RESET_VALUE, ACPI_SCI_GSI, ACPI_SCI_IRQ_FLAGS,
     ACPI_SLP_TYP_S5, ACPI_SMI_CMD, AcpiPm, AcpiPmDescriptor, AcpiPmHandle, MachineStopReason,
+};
+pub use audio_hda::{
+    HDA_CLASS_CODE, HDA_CODEC_VENDOR_DEVICE_ID, HDA_DEVICE_ID, HDA_INTX_GSI, HDA_PCI_BAR_BASE,
+    HDA_PCI_BAR_BYTES, HDA_PCI_SLOT, HDA_REVISION_ID, HDA_VENDOR_ID, HdaAttachError, HdaCounters,
+    HdaDevice, HdaHandle, HdaPciFunction, HdaServiceReport,
+};
+pub use audio_sink::{
+    AUDIO_BLOCK_BYTES, AUDIO_BLOCK_FRAMES, AUDIO_BLOCK_SAMPLES, AUDIO_CHANNELS,
+    AUDIO_SAMPLE_RATE_HZ, AudioBlock, AudioSink, AudioWriteResult,
 };
 pub use bus::{
     AccessWidth, BusAccessError, BusBuildError, BusDevice, DeviceAccess, DeviceError,

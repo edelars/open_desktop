@@ -7,6 +7,8 @@
 //! hands over a `LongModeState`. It is not a reset vector and not real mode.
 
 use crate::agent_channel::AgentChannel;
+use crate::audio_hda::irq_source::HdaIoapicIrqSource;
+use crate::audio_hda::{HDA_PCI_BAR_BASE, HDA_PCI_BAR_BYTES, HDA_PCI_SLOT, HdaDevice, HdaHandle};
 use crate::clock_owner::{ClockOwner, ClockOwnerError, IdleOutcome};
 use crate::console_output_context::{
     ConsoleContextTrigger, ConsoleLineTrigger, ConsoleOutputContextSnapshot, MAX_CAPTURE_COUNT,
@@ -311,6 +313,14 @@ pub struct FirmwareBoardConfig {
     /// code (firmware finds it by PCI enumeration), only the memory map and its region table
     /// gain the BAR window. The host connects the backend with `NicHandle::attach_backend`.
     pub nic: Option<NicConfig>,
+    /// Audio controller (S11-42; `AUDIO_DEVICE.md`): an Intel HD Audio-compatible controller
+    /// (8086:2668, class 0x040300) with one output stream and one codec at PCI function 00:07.0,
+    /// BAR0 `[0xFC00_C000, 0xFC01_0000)`, INTA on GSI 19. Opt-in and off by default: the board
+    /// of `VIRTUAL_BOARD.md` does not include it until its owner decides. Requires `pci_ecam`.
+    /// `false` keeps the board, the handoff block and the ACPI manifest hash byte for byte; with
+    /// it only the memory map and its region table gain the BAR window. The host connects the
+    /// output with `HdaHandle::attach_sink`.
+    pub audio: bool,
     /// PCI configuration device (S4-30c): ECAM window plus conf1 ports 0xCF8..=0xCFF
     /// over bus 0. `false` keeps handoff v1.0 byte for byte (code 7
     /// `PRESENT = 0`); `true` makes code 7 `PRESENT = 1` (a v1.0 slot, so
@@ -375,6 +385,7 @@ impl Default for FirmwareBoardConfig {
             nvme_pci: false,
             xhci: None,
             nic: None,
+            audio: false,
             pci_ecam: false,
             acpi_pm: false,
             acpi_tables: false,
@@ -659,6 +670,17 @@ fn validate_config(config: &FirmwareBoardConfig) -> Result<(), FirmwareBoardErro
             FirmwareBoardError::Config("nic mac must be unicast, non-zero and not the gateway")
         })?;
     }
+    if config.audio {
+        if !config.pci_ecam {
+            return Err(FirmwareBoardError::Config("audio needs pci_ecam"));
+        }
+        // Like the xHCI and NIC functions: the Linux-profile loops do not serve it.
+        if config.linux_profile {
+            return Err(FirmwareBoardError::Config(
+                "audio is served by the firmware profile only (no linux_profile)",
+            ));
+        }
+    }
     if config.nvme_pci && !(config.nvme.is_some() && config.linux_profile) {
         return Err(FirmwareBoardError::Config(
             "nvme_pci needs nvme and linux_profile",
@@ -937,6 +959,13 @@ fn board_map(
     if config.nic.is_some() {
         regions.push(MemoryRegionSpec::new(
             range(NIC_PCI_BAR_BASE, NIC_PCI_BAR_BYTES)?,
+            MemoryRegionKind::Mmio,
+        ));
+    }
+    // And for the audio controller BAR0.
+    if config.audio {
+        regions.push(MemoryRegionSpec::new(
+            range(HDA_PCI_BAR_BASE, HDA_PCI_BAR_BYTES)?,
             MemoryRegionKind::Mmio,
         ));
     }
@@ -1523,9 +1552,11 @@ pub struct LoadedFirmwareBoard {
     nvme: Option<NvmeHandle>,
     xhci_mmio: Option<XhciDevice>,
     nic_mmio: Option<NicDevice>,
+    audio_mmio: Option<HdaDevice>,
     ecam_mmio: Option<crate::pci_ecam::SharedPciEcam>,
     xhci: Option<XhciHandle>,
     nic: Option<NicHandle>,
+    audio: Option<HdaHandle>,
     hid: Option<HidDevices>,
     nvram: Option<NvramHandle>,
     tpm: Option<TpmCrbHandle>,
@@ -2110,6 +2141,9 @@ impl LoadedFirmwareBoard {
         if let Some(nic) = &self.nic {
             nic.platform_reset();
         }
+        if let Some(audio) = &self.audio {
+            audio.platform_reset();
+        }
         if let Some(pm) = &self.acpi_pm {
             pm.platform_reset();
         }
@@ -2508,6 +2542,12 @@ impl LoadedFirmwareBoard {
         self.nic.clone()
     }
 
+    /// Handle of the audio controller; `None` unless `FirmwareBoardConfig::audio` was set. The
+    /// host attaches the output with [`HdaHandle::attach_sink`]; the run loops service it.
+    pub fn audio(&self) -> Option<HdaHandle> {
+        self.audio.clone()
+    }
+
     /// Host-side handles of the keyboard and the pointer behind the xHCI ports (LED state,
     /// counters); `None` without `FirmwareBoardConfig::xhci`.
     pub fn hid_devices(&self) -> Option<HidDevices> {
@@ -2688,7 +2728,11 @@ impl LoadedFirmwareBoard {
         }
         // The NIC INTA line (GSI 18) on top of that.
         if let Some(nic) = &self.nic {
-            chain = Box::new(NicIoapicIrqSource::new(chain, nic.clone(), io_apic));
+            chain = Box::new(NicIoapicIrqSource::new(chain, nic.clone(), io_apic.clone()));
+        }
+        // The audio INTA line (GSI 19) on top; its stream events also cut the quantum.
+        if let Some(audio) = &self.audio {
+            chain = Box::new(HdaIoapicIrqSource::new(chain, audio.clone(), io_apic));
         }
         self.irq_source = chain;
         self.uart_ioapic_source = Some(source);
@@ -3174,6 +3218,9 @@ impl LoadedFirmwareBoard {
         if self.nic.is_some() {
             apertures.push((NIC_PCI_BAR_BASE, NIC_PCI_BAR_BYTES));
         }
+        if self.audio.is_some() {
+            apertures.push((HDA_PCI_BAR_BASE, HDA_PCI_BAR_BYTES));
+        }
         self.bus.serve_firmware_set_windows(&apertures);
     }
 
@@ -3458,6 +3505,7 @@ impl LoadedFirmwareBoard {
                     tpm: self.tpm.as_ref(),
                     xhci: self.xhci_mmio.as_ref(),
                     nic: self.nic_mmio.as_ref(),
+                    audio: self.audio_mmio.as_ref(),
                     ecam: self.ecam_mmio.as_ref(),
                 },
                 self.page_table_root,
@@ -3830,6 +3878,7 @@ impl LoadedFirmwareBoard {
         let nvme = self.nvme.clone();
         let xhci = self.xhci.clone();
         let nic = self.nic.clone();
+        let audio = self.audio.clone();
         let acpi_pm = self.acpi_pm.clone();
         let pit = self.pit.clone();
         let rdtsc_tick = self.rdtsc_tick.clone();
@@ -3854,6 +3903,9 @@ impl LoadedFirmwareBoard {
         }
         if let Some(nic) = &nic {
             nic.service(&mut self.bus, |_| {});
+        }
+        if let Some(audio) = &audio {
+            audio.service(&mut self.bus, |_| {});
         }
         self.vcpus[BOOT_VCPU_INDEX].state.cr3 = Some(self.page_table_root);
         let mut irq_counters = IrqCounters::default();
@@ -3910,6 +3962,12 @@ impl LoadedFirmwareBoard {
             if let Some((halted_after_ns, nmi_was_blocked)) = previous_halt.take() {
                 let now = board.clock().now_ns();
                 let woke_for_nmi = !nmi_was_blocked && board.state().nmi_blocked;
+                // A wake the scheduler gave may be an audio buffer completion: the controller
+                // reports it (BCIS, the INTx level) before the route check and the next boundary
+                // ask the source (see the idle skip below).
+                if let Some(audio) = &audio {
+                    audio.service(&mut board.bus, |_| {});
+                }
                 if !schedule_standalone
                     && !woke_for_nmi
                     && board.pit_ioapic_source.is_none()
@@ -4046,6 +4104,8 @@ impl LoadedFirmwareBoard {
                         .as_ref()
                         .is_some_and(AcpiPmHandle::timer_tick_pending)
                     || pit.as_ref().is_some_and(Pit8254Handle::port_tick_pending)
+                    // A guest write to an audio register (CORBWP, RUN) is a device access too.
+                    || audio.as_ref().is_some_and(HdaHandle::wakeup_pending)
                     || lapic_timer.as_ref().is_some_and(|lapic| {
                         Some(lapic.timer_register_writes()) != lapic_timer_writes
                     })
@@ -4120,6 +4180,7 @@ impl LoadedFirmwareBoard {
                     && agent.is_none()
                     && xhci.is_none()
                     && nic.is_none()
+                    && audio.is_none()
                     && rdtsc_tick.is_some();
                 let shortened_cell = Cell::new(shortened);
                 let device_mark = Cell::new(device_accesses.load(Ordering::Relaxed));
@@ -4303,6 +4364,9 @@ impl LoadedFirmwareBoard {
             }
             if let Some(nic) = &nic {
                 nic.service(&mut board.bus, |_| {});
+            }
+            if let Some(audio) = &audio {
+                audio.service(&mut board.bus, |_| {});
             }
             retired += report.instructions_executed;
             remaining = remaining.saturating_sub(report.instructions_executed);
@@ -4493,6 +4557,11 @@ impl LoadedFirmwareBoard {
                     Ok(idle) => idle,
                     Err(error) => return ControlFlow::Break(Err(failure(error))),
                 };
+                // The wake may be an audio buffer completion: the controller reports it (BCIS,
+                // the INTx level) before the next boundary samples the line.
+                if let Some(audio) = &audio {
+                    audio.service(&mut board.bus, |_| {});
+                }
                 irq_counters.halt_wakes += 1;
                 irq_counters.halt_idle_ns += idle;
                 if execution_observations
@@ -4709,6 +4778,7 @@ impl LoadedFirmwareBoard {
         let nvme = self.nvme.clone();
         let xhci = self.xhci.clone();
         let nic = self.nic.clone();
+        let audio = self.audio.clone();
         let acpi_pm = self.acpi_pm.clone();
         let pit = self.pit.clone();
         let rdtsc_tick = self.rdtsc_tick.clone();
@@ -4736,6 +4806,9 @@ impl LoadedFirmwareBoard {
         if let Some(nic) = &nic {
             nic.service(&mut self.bus, |_| {});
         }
+        if let Some(audio) = &audio {
+            audio.service(&mut self.bus, |_| {});
+        }
         loop {
             let uart = self.uart.clone();
             let agent = self.agent_channel.clone();
@@ -4751,6 +4824,8 @@ impl LoadedFirmwareBoard {
                         || xhci.as_ref().is_some_and(XhciHandle::wakeup_pending)
                         // A guest write to a NIC register (the tail pointers) ends it as well.
                         || nic.as_ref().is_some_and(NicHandle::wakeup_pending)
+                        // And a write to an audio register (CORBWP, RUN).
+                        || audio.as_ref().is_some_and(HdaHandle::wakeup_pending)
                         || acpi_pm
                             .as_ref()
                             .is_some_and(|pm| pm.stop_request().is_some())
@@ -4778,6 +4853,9 @@ impl LoadedFirmwareBoard {
             }
             if let Some(nic) = &nic {
                 nic.service(&mut self.bus, |_| {});
+            }
+            if let Some(audio) = &audio {
+                audio.service(&mut self.bus, |_| {});
             }
             retired += report.instructions_executed;
             remaining = remaining.saturating_sub(report.instructions_executed);
@@ -4886,9 +4964,11 @@ pub(crate) struct AssembledBoard {
     nvme: Option<NvmeHandle>,
     xhci_mmio: Option<XhciDevice>,
     nic_mmio: Option<NicDevice>,
+    audio_mmio: Option<HdaDevice>,
     ecam_mmio: Option<crate::pci_ecam::SharedPciEcam>,
     xhci: Option<XhciHandle>,
     nic: Option<NicHandle>,
+    audio: Option<HdaHandle>,
     hid: Option<HidDevices>,
     nvram: Option<NvramHandle>,
     tpm: Option<TpmCrbHandle>,
@@ -5155,6 +5235,27 @@ fn assemble_board_with_layout(
         bus_devices.push(Box::new(device));
         nic = Some(handle);
     }
+    // The audio function (S11-42): PCI 00:07.0 with BAR0 on the bus; it reads the board clock
+    // for the stream position and the wall clock. The sink is attached by the host afterwards.
+    let mut audio = None;
+    let mut audio_mmio = None;
+    if config.audio {
+        let (device, handle, function) = HdaDevice::new_pci(clock.clone());
+        pci.add_function(0, HDA_PCI_SLOT, 0, Box::new(function))
+            .map_err(|_| FirmwareBoardError::Config("audio PCI slot is occupied"))?;
+        audio_mmio = Some(device.mmio_endpoint());
+        mmio.push(MmioBinding {
+            region_start: GuestPhysicalAddress::new(HDA_PCI_BAR_BASE),
+            device_index: bus_devices.len(),
+        });
+        bus_devices.push(Box::new(device));
+        audio = Some(handle);
+        // INTIN19 gets the level/active-low rules only on a board with the controller; without
+        // the option it stays an input without a line, as it always was.
+        IoApic::new(lapic_handle.clone())
+            .handle()
+            .connect_audio_line();
+    }
     let com1 = PortRange::new(
         PortAddress::new(devices[DEV_COM1].base as u16),
         devices[DEV_COM1].length as u32,
@@ -5307,9 +5408,11 @@ fn assemble_board_with_layout(
         nvme,
         xhci_mmio,
         nic_mmio,
+        audio_mmio,
         ecam_mmio,
         xhci,
         nic,
+        audio,
         hid,
         nvram,
         tpm,
@@ -5362,9 +5465,11 @@ impl AssembledBoard {
             nvme,
             xhci_mmio,
             nic_mmio,
+            audio_mmio,
             ecam_mmio,
             xhci,
             nic,
+            audio,
             hid,
             nvram,
             tpm,
@@ -5433,9 +5538,11 @@ impl AssembledBoard {
             nvme,
             xhci_mmio,
             nic_mmio,
+            audio_mmio,
             ecam_mmio,
             xhci,
             nic,
+            audio,
             hid,
             nvram,
             tpm,
@@ -5505,6 +5612,7 @@ impl AssembledBoard {
             nvme,
             xhci,
             nic,
+            audio,
             hid,
             nvram,
             tpm,
@@ -5530,9 +5638,11 @@ impl AssembledBoard {
             nvme,
             xhci_mmio: None,
             nic_mmio: None,
+            audio_mmio: None,
             ecam_mmio: None,
             xhci,
             nic,
+            audio,
             hid,
             nvram,
             tpm,
@@ -5623,6 +5733,7 @@ mod failure_smoke_tests;
 
 #[cfg(test)]
 mod tests {
+    mod audio_board;
     mod nic_board;
     mod xhci_board;
     use super::*;

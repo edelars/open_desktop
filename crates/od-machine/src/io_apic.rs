@@ -1,6 +1,6 @@
 use crate::apic_pair::{
-    COM2_PIN, DELIVERY_LOWEST_PRIORITY, DEST_LOGICAL, LEVEL, MASK, NIC_PIN, NVME_PIN, POLARITY_LOW,
-    PairState, REMOTE_IRR, SCI_LEVEL_LOW, SCI_PIN, XHCI_PIN,
+    AUDIO_PIN, COM2_PIN, DELIVERY_LOWEST_PRIORITY, DEST_LOGICAL, LEVEL, MASK, NIC_PIN, NVME_PIN,
+    POLARITY_LOW, PairState, REMOTE_IRR, SCI_LEVEL_LOW, SCI_PIN, XHCI_PIN,
 };
 use crate::lock_wait_metrics::MeasuredMutex;
 use crate::{AccessWidth, BusDevice, DeviceAccess, DeviceError, IoSpace, LocalApicHandle};
@@ -89,6 +89,32 @@ impl IoApicHandle {
             .set_nic_line(asserted)
     }
 
+    /// Connects the audio controller line to INTIN19 (the board has the `audio` option): from then
+    /// on INTIN19 is a level, active-low input like GSI 16..=18. Idempotent.
+    pub(crate) fn connect_audio_line(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .connect_audio_line();
+    }
+
+    /// Whether a request on INTIN19 can be delivered now (connected, unmasked, Remote IRR clear).
+    pub(crate) fn audio_route_open(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .audio_route_open()
+    }
+
+    /// The audio controller INTA line on INTIN19 (GSI 19): level, active low; refused while the
+    /// line is not connected.
+    pub(crate) fn set_audio_line(&self, asserted: bool) -> Result<(), DeviceError> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_audio_line(asserted)
+    }
+
     /// S4-38L8f: the route of INTIN2 as a question that changes nothing: `Some((cpu, vector))`
     /// when the entry is unmasked (an edge would request `vector` on the Local APIC of vCPU
     /// `cpu`), `None` when it is masked (an edge is lost).
@@ -154,16 +180,19 @@ fn register(selector: u8) -> Option<Register> {
 /// polarity (bit 13) is accepted on entries other than INTIN4 (and connected INTIN3) while masked
 /// (the MADT declares the SCI on GSI 9 as level/active-low), and unmasked only on the SCI entry
 /// together with the level trigger (bit 15): exactly the entry form the MADT interrupt source
-/// override describes (S4-38L8e). Every other unmasked active-low entry is refused.
+/// override describes (S4-38L8e), on the PCI INTx inputs (NVMe GSI 16, xHCI 17, NIC 18) and on
+/// INTIN19 once the audio controller line is connected (`audio_wired`, the opt-in `audio` board
+/// option). Every other unmasked active-low entry is refused.
 ///
 /// S7-32: the logical destination mode (bit 11) and the lowest-priority delivery mode (bits 10:8
 /// = 001) are accepted on every entry (the Windows HAL programs them); with one target they
 /// deliver like the fixed physical form. SMI, NMI, INIT and ExtINT stay refused.
-fn valid_low(pin: usize, value: u64, com2_wired: bool) -> bool {
+fn valid_low(pin: usize, value: u64, com2_wired: bool, audio_wired: bool) -> bool {
     let masked = value & u64::from(MASK) != 0;
     let mut allowed =
         u64::from(MASK | LEVEL | READ_ONLY_STATUS | DEST_LOGICAL | DELIVERY_LOWEST_PRIORITY) | 0xff;
-    let level_low_form = matches!(pin, SCI_PIN | NVME_PIN | XHCI_PIN | NIC_PIN)
+    let level_low_form = (matches!(pin, SCI_PIN | NVME_PIN | XHCI_PIN | NIC_PIN)
+        || (pin == AUDIO_PIN && audio_wired))
         && value & u64::from(SCI_LEVEL_LOW) == u64::from(SCI_LEVEL_LOW);
     if pin != 4 && !(pin == COM2_PIN && com2_wired) && (masked || level_low_form) {
         allowed |= u64::from(POLARITY_LOW);
@@ -231,6 +260,14 @@ impl BusDevice for IoApic {
                         0
                     }
             }
+            Register::Redirection { pin: AUDIO_PIN, .. } => {
+                state.route.pins[AUDIO_PIN]
+                    | if state.route.audio_remote_irr {
+                        REMOTE_IRR
+                    } else {
+                        0
+                    }
+            }
             Register::Redirection { pin, .. } => state.route.pins[pin],
         };
         Ok(u64::from(value))
@@ -265,7 +302,7 @@ impl BusDevice for IoApic {
                 result
             }
             Register::Redirection { pin, high: false }
-                if valid_low(pin, value, state.com2_wired) =>
+                if valid_low(pin, value, state.com2_wired, state.audio_wired) =>
             {
                 let low = value as u32 & !READ_ONLY_STATUS;
                 let saved = state.clone();
@@ -282,6 +319,7 @@ impl BusDevice for IoApic {
                         || pin == NVME_PIN
                         || pin == XHCI_PIN
                         || pin == NIC_PIN
+                        || (pin == AUDIO_PIN && state.audio_wired)
                     {
                         state.set_level_low(pin, low)
                     } else {
@@ -1260,6 +1298,80 @@ mod tests {
             io.set_nic_line(true),
             Err(DeviceError::UnsupportedConfiguration)
         );
+    }
+
+    const AUDIO_ENTRY: u64 = 0x10 + 2 * 19;
+
+    #[test]
+    fn audio_gsi_19_is_a_level_active_low_input_independent_of_the_nic_line() {
+        let (mut bus, io, apic) = sci_setup();
+        io.connect_audio_line();
+        let entry = u64::from(SCI_LEVEL_LOW);
+        select(&mut bus, NIC_ENTRY);
+        write(&mut bus, IO_APIC_MMIO_BASE, 0x10, entry | 0x51).unwrap();
+        select(&mut bus, AUDIO_ENTRY);
+        write(&mut bus, IO_APIC_MMIO_BASE, 0x10, entry | 0x61).unwrap();
+        assert_eq!(read(&mut bus, 0x10), Ok(entry | 0x61));
+        io.set_audio_line(true).unwrap();
+        assert_eq!(apic.acknowledge(), Some(0x61));
+        assert_ne!(read(&mut bus, 0x10).unwrap() & u64::from(REMOTE_IRR), 0);
+        // The NIC entry is untouched.
+        select(&mut bus, NIC_ENTRY);
+        assert_eq!(read(&mut bus, 0x10).unwrap() & u64::from(REMOTE_IRR), 0);
+        // Still asserted: the EOI redelivers; released: it does not.
+        lapic_eoi(&mut bus);
+        assert_eq!(apic.acknowledge(), Some(0x61));
+        io.set_audio_line(false).unwrap();
+        lapic_eoi(&mut bus);
+        assert_eq!(apic.pending(), None);
+    }
+
+    #[test]
+    fn audio_pin_refuses_an_unmasked_edge_entry_with_the_line_asserted() {
+        let (mut bus, io, _apic) = sci_setup();
+        io.connect_audio_line();
+        select(&mut bus, AUDIO_ENTRY);
+        write(&mut bus, IO_APIC_MMIO_BASE, 0x10, 0x61).unwrap();
+        assert_eq!(
+            io.set_audio_line(true),
+            Err(DeviceError::UnsupportedConfiguration)
+        );
+    }
+
+    #[test]
+    fn without_the_audio_line_intin19_is_a_plain_input() {
+        let (mut bus, io, _apic) = sci_setup();
+        select(&mut bus, AUDIO_ENTRY);
+        // The level/active-low form is refused unmasked, as on boards before S11-42.
+        assert!(matches!(
+            write(
+                &mut bus,
+                IO_APIC_MMIO_BASE,
+                0x10,
+                u64::from(SCI_LEVEL_LOW) | 0x61
+            ),
+            Err(BusAccessError::Device {
+                source: DeviceError::UnsupportedConfiguration,
+                ..
+            })
+        ));
+        assert_eq!(
+            io.set_audio_line(true),
+            Err(DeviceError::UnsupportedConfiguration)
+        );
+        assert!(!io.audio_route_open());
+        // Connected: the form is taken, and the route is open until the delivery sets Remote IRR.
+        io.connect_audio_line();
+        write(
+            &mut bus,
+            IO_APIC_MMIO_BASE,
+            0x10,
+            u64::from(SCI_LEVEL_LOW) | 0x61,
+        )
+        .unwrap();
+        assert!(io.audio_route_open());
+        io.set_audio_line(true).unwrap();
+        assert!(!io.audio_route_open(), "Remote IRR until the EOI");
     }
 
     #[test]
