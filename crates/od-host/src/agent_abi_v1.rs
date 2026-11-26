@@ -82,7 +82,9 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
 
 /// Registers `channel` and returns its handle (null when the identifiers are exhausted). The
 /// session that owns the machine calls this to hand the channel to the host (S10-09, S11-22); the
-/// test constructor below uses it too.
+/// test constructor uses the same registration under one hold of the registry. Until that session
+/// exists only the tests call it.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn register_agent_channel(channel: AgentChannel) -> *mut OdAgentChannel {
     register_locked(&mut registry(), channel)
 }
