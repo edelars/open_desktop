@@ -1,6 +1,6 @@
 # Этап 11. Отчёт: интеграция с macOS и качество настольного продукта
 
-Статус отчёта: **промежуточный. Этап 11 НЕ принят.** Документ фиксирует результаты коммитов и проверок на ветке `feat/s9-stage` (исходная точка — коммит `5e9e4e9`, добавление плана этапа 11). S11-00…S11-04 и S11-05a приняты после соответствующих ревью 2026-11-27; остальные 41 из 47 задач не приняты. Это не закрывает gates G1–G3. Создание документов, каталогов или пустых модулей само по себе не закрывает задачи. Любой результат на профилях без гостевой ОС помечается «test-only, без гостя».
+Статус отчёта: **промежуточный. Этап 11 НЕ принят.** Документ фиксирует результаты коммитов и проверок на ветке `feat/s9-stage` (исходная точка — коммит `5e9e4e9`, добавление плана этапа 11). S11-00…S11-04, S11-05a и S11-07 приняты после соответствующих ревью 2026-11-27; остальные 40 из 47 задач не приняты. Это не закрывает gates G1–G3. Создание документов, каталогов или пустых модулей само по себе не закрывает задачи. Любой результат на профилях без гостевой ОС помечается «test-only, без гостя».
 
 Связанные документы: [план этапа 11](../plans/STAGE_11.md), [этап 11 дорожной карты](../ROADMAP.md#этап-11-интеграция-с-macos-и-качество-настольного-продукта), [ADR-0006](../decisions/ADR-0006-desktop-app-shell.md), [архитектура](../ARCHITECTURE.md), [карта проекта](../PROJECT_LAYOUT.md), [состояние VM](../specs/VM_STATE.md), [реестр проблем](../KNOWN_ISSUES.md), [отчёт этапа 10](STAGE_10_REPORT.md).
 
@@ -14,7 +14,7 @@
 - **Подтверждено владельцем 2026-11-07:** решение (б) ADR-0006 (без App Sandbox) и путь печати A как целевой. Гипотезы про `SCM_RIGHTS` и TCC на macOS остаются непроверенными.
 - **Открытые решения владельца:** расхождения план ↔ спецификация (`SHUTDOWN` без агента, `busy`); доступ гостя к CUPS на host; подтверждение scope USB (только HID) и пути C; метрика RSS для длительного прогона (`phys_footprint`) и порог.
 - **Не проверено на железе:** сон Mac и пробуждение, смена дисплеев, давление памяти и нехватка места, окна и диалоги глазами, гость.
-- **Архитектурная приёмка:** 6 приняты (S11-00, S11-01, S11-02, S11-03, S11-04, S11-05a); остальные 41 из 47 задач не приняты. S11-02 принята только по нормативному bundle v1 контракту; S11-03 — по нормативному control v2 контракту; S11-04 — по test-only lifecycle process slice без гостя; S11-05a — по SwiftPM package/build/test boundary и release smoke parity. Эти приёмки не закрывают S11-05b, функциональную приёмку CLI, runtime follow-ups или gates G1–G3.
+- **Приёмка задач:** 7 приняты (S11-00, S11-01, S11-02, S11-03, S11-04, S11-05a, S11-07); остальные 40 из 47 задач не приняты. S11-02 принята только по нормативному bundle v1 контракту; S11-03 — по нормативному control v2 контракту; S11-04 — по test-only lifecycle process slice без гостя; S11-05a — по SwiftPM package/build/test boundary и release smoke parity; S11-07 — только по RAW create/inspect C ABI и его проверкам. Эти приёмки не закрывают S11-05b, S11-08, функциональную приёмку CLI, runtime follow-ups или gates G1–G3.
 
 ## 1. Сводка
 
@@ -22,12 +22,12 @@
 
 | Статус | Количество | Задачи |
 |---|---|---|
-| Принято | 6 | S11-00, S11-01, S11-02, S11-03, S11-04, S11-05a |
-| Не приняты | 41 | Остальные задачи; частичные статусы и детали — в таблице ниже |
+| Принято | 7 | S11-00, S11-01, S11-02, S11-03, S11-04, S11-05a, S11-07 |
+| Не приняты | 40 | Остальные задачи; частичные статусы и детали — в таблице ниже |
 
-S11-00…S11-04 и S11-05a приняты после соответствующих ревью 2026-11-27; таблица задач ниже отражает их статусы.
+S11-00…S11-04, S11-05a и S11-07 приняты после соответствующих ревью 2026-11-27; таблица задач ниже отражает их статусы.
 
-В плане отмечены S11-00…S11-04 и S11-05a после ревью; остальные задачи и gates G1–G7 не приняты.
+В плане отмечены S11-00…S11-04, S11-05a и S11-07 после ревью; остальные задачи и gates G1–G7 не приняты.
 
 ## 2. Таблица задач
 
@@ -44,7 +44,7 @@ S11-00 принят после архитектурного ревью 2026-11-2
 | S11-05b | not_started | — | — | Сборка `OpenDesktop.app`, entitlements и `Info.plist` | S11-05a |
 | S11-05c | not_started | — | — | Перевод smoke и README на новую сборку | S11-05b |
 | S11-06 | in_progress (Catalog/bookmark review pending; UI gate open) | — | — | Библиотека машин: список, запуск, пауза, остановка, удаление, события | S11-02, S11-04, S11-05a |
-| S11-07 | not_started | — | — | C ABI создания и проверки RAW-образа | S11-02 |
+| S11-07 | accepted | — | Независимое code/spec review пройдено 2026-11-27; приёмка только RAW create/inspect ABI | C ABI создания и проверки RAW-образа | S11-02 |
 | S11-08 | not_started | — | — | Мастер создания VM и команда `PREPARE_DISK` | S11-06, S11-07 |
 | S11-09 | not_started | — | — | Каталог ошибок и их показ | S11-03, S11-06 |
 | S11-10 | not_started | — | — | Окно дисплея и ввод внутри приложения | S11-06 |
@@ -89,7 +89,7 @@ S11-00 принят после архитектурного ревью 2026-11-2
 
 ### S11-00. Зафиксировать scope, завести отчёт, принять решения ADR-0006 и обновить карту
 
-**Текущий статус (2026-11-27):** S11-00 принят после архитектурного ревью без замечаний ([ADR-0006](../decisions/ADR-0006-desktop-app-shell.md#архитектурное-ревью-s11-00-2026-11-27)); остальные 41 задача не приняты. Приёмка S11-00 не закрывает gates G1–G3. `Package.swift`, `apps/cli/` и `apps/macos/Sources/Shared/` не создавались в рамках первоначального среза S11-00. Актуальные непроверенные свойства `SCM_RIGHTS`/TCC перечислены в текущих формулировках документов, а не в исторических открытых вопросах ниже.
+**Текущий статус (2026-11-27):** S11-00 принят после архитектурного ревью без замечаний ([ADR-0006](../decisions/ADR-0006-desktop-app-shell.md#архитектурное-ревью-s11-00-2026-11-27)); остальные 40 задач не приняты. Приёмка S11-00 не закрывает gates G1–G3. `Package.swift`, `apps/cli/` и `apps/macos/Sources/Shared/` не создавались в рамках первоначального среза S11-00. Актуальные непроверенные свойства `SCM_RIGHTS`/TCC перечислены в текущих формулировках документов, а не в исторических открытых вопросах ниже.
 
 #### Историческая запись первоначального среза (2026-11-06)
 
@@ -231,15 +231,23 @@ swift test -c release --cache-path "$PWD/.build/swiftpm-cache" --disable-depende
 
 ### S11-07. C ABI создания и проверки RAW-образа
 
-**Текущий статус (2026-11-06):** реализован в рабочем дереве, ревью пройдено, **не принят** (архитектурного принятия нет).
+**Исторический статус (2026-11-06):** реализован в рабочем дереве, ревью пройдено, **не принят** (архитектурного принятия нет).
+
+**Текущий статус (2026-11-27): принято после независимого code/spec review.** Scope — RAW create/inspect C ABI и перечисленные проверки; это не принимает S11-08 или Stage 11 целиком.
+
+**Проверка (2026-11-27; реализация без изменений).** Header/Rust ABI ownership, input/output struct bounds, UTF-8 name bounds, directory-relative `openat`, `O_EXCL|O_NOFOLLOW`, identity-checked rollback, injected free-space probe и inspect отказ malformed/non-regular entries подтверждены чтением реализации и 18 focused tests (`cargo test -p od-host --offline storage_abi_v1::tests` — 18 passed). `cargo fmt --all -- --check`, `cargo check --workspace --all-targets --offline`, `cargo build -p od-host --offline` and `python3 tools/check_layout.py` passed; layout reported OK. C smoke compile/run passed with `-framework AudioToolbox` (full staticlib also contains `audio_output` symbols); без этого framework компоновщик сообщал undefined `_AudioComponentInstanceDispose`, `_AudioOutputUnitStop`, `_AudioUnitUninitialize`, `_ExtAudioFileDispose`. `git diff --check` and changed-document links passed.
+
+- **Полный `od-host` test gate:** в sandbox запуск `cargo test -p od-host --offline` дал 743 passed, 18 failed, 5 ignored; все failed test names были из `nat::*`/loopback. Representative ICMP test получил `EPERM` внутри sandbox и прошёл тот же test вне sandbox; отдельный TCP loopback test тоже прошёл вне sandbox — результат согласуется с ограничением socket access в sandbox, причины всех 18 падений по отдельности не заявляются. Полный elevated run сначала завершился на `tests/system/stage9_storage_kill.rs::killing_the_writer_process_at_every_mutating_call_leaves_old_or_new`: compact step 17 saw signal 6 вместо ожидаемого SIGKILL 9. Один targeted elevated rerun прошёл с обеими исходами старое/новое во всех мутационных точках; следующий полный elevated `cargo test -p od-host --offline` прошёл (включая `stage9_storage_kill`, 2 passed/1 ignored). Этот уже описанный full-load flake записан как [ISSUE-720](../KNOWN_ISSUES.md#issue-720), без утверждения о дефекте данных или ABI.
+- **C smoke command:** `clang -std=c11 -Wall -Wextra -Werror -Iinclude tests/system/storage_abi_smoke.c target/debug/libod_host.a -ldl -lpthread -lm -framework Security -framework SystemConfiguration -framework CoreFoundation -framework CoreServices -framework Foundation -framework AudioToolbox -o /private/tmp/od-storage-abi-smoke`; `/private/tmp/od-storage-abi-smoke` — exit 0.
+- Не проверено: file-data flush/directory-entry durability для этого create/publication path и power-loss (ISSUE-055; S9-06 закрыта узко для file-data flush на writer route), реальные network/non-APFS тома, `fstatvfs` на объёмах выше saturation bound, cross-compilation вне macOS и полный guest/runtime lifecycle acceptance. VMHost вызывает ABI в `PREPARE_DISK`, но S11-08 integration acceptance remains open. S11-07 accepted scope не снимает эти ограничения.
 
 - Файлы: `crates/od-host/src/storage_abi_v1.rs` (новый, C ABI и 18 тестов), `crates/od-host/src/lib.rs` (модуль только под macOS), `crates/od-host/src/storage_io.rs` (директорно-относительная форма создания `create_new_exclusive_at`; общая часть блокировки и размера вынесена в `lock_and_size`; поведение пути `Anchor::Path` не менялось), `include/open_desktop/storage_abi_v1.h`, `docs/specs/STORAGE_HOST_ABI_V1.md` (новый; создан вопреки запрету `docs/specs/*`, потому что файл назван в «Где» задачи), `tests/system/storage_abi_smoke.c`.
 - ABI: `od_storage_abi_version`, `od_storage_create_raw_v1(dir_fd, name, name_len, capacity_bytes, flags, out_error)`, `od_storage_inspect_v1(dir_fd, name, name_len, out_info)`; статусы 0–11 закрытым списком; структуры по 32 байта с `struct_size`.
 - Имя по VM_BUNDLE §3.3 (1–249 байт, UTF-8, без `.`/`..`/`/`/управляющих). Ёмкость кратна 512 (512 — гипотеза, кандидат LBA). Создание через `openat(O_CREAT|O_EXCL|O_NOFOLLOW)`; симлинк и любая существующая запись — `ALREADY_EXISTS`; откат только своего файла по совпадению identity; выход за каталог невозможен. Inspect не читает байты образа и не берёт lock.
 - Durability создания не заявляется (ISSUE-055); статуса `unsupported_durability` в этом ABI нет по решению VM_BUNDLE §3.4.
 - Проверки: `cargo test -p od-host --offline --lib -- storage_ raw_file` — 87 passed, 0 failed; `cargo clippy -p od-host --all-targets` по новым файлам — чисто; `rustfmt --check` по своим файлам — чисто; C smoke собран `clang -std=c11 -Wall -Wextra -Werror` и завершился с exit 0; `python3 tools/check_layout.py` — 45 ошибок (без изменений).
-- Известные падения, не связанные с S11-07: полный `cargo test -p od-host --offline` падает (ISSUE-061: `MappingAlreadyLive`, `refusing to overwrite` в `work/`; на HEAD так же). `cargo fmt --all -- --check` падает в чужих файлах — ISSUE-062. Ошибки из-за отсутствующих `work/` в `check_layout` — прежние.
-- Не проверено: реальная потеря питания и durability (ISSUE-055); сетевые и не-APFS тома; `fstatvfs` даёт 32-битный `f_bavail` (место насыщается около 16 ТиБ); открытие символьного устройства `O_RDONLY|O_NONBLOCK` до отказа по `fstat` (низкий риск); Linux-сборка модуля не проверялась (модуль только для macOS); вызов из VMHost и Swift — S11-04, S11-08.
+- **Исторические ограничения на 2026-11-06:** полные suite и workspace format failures, зафиксированные тогда, описаны выше как исторический снимок; layout-check тогда сообщил 45 ошибок без новых нарушений. Актуальный layout результат 2026-11-27: `Layout OK`.
+- Не проверено на 2026-11-06: реальная потеря питания и durability (ISSUE-055); сетевые и не-APFS тома; `fstatvfs` даёт 32-битный `f_bavail` (место насыщается около 16 ТиБ); открытие символьного устройства `O_RDONLY|O_NONBLOCK` до отказа по `fstat` (низкий риск); Linux-сборка модуля не проверялась (модуль только для macOS). Позднее S11-08 подключил вызов создания из VMHost; его текущие ограничения приведены выше.
 - Открытые вопросы: маппинг статусов `od_storage_*` на коды control v2 — S11-03/S11-09; `INSUFFICIENT_SPACE` для smoke S11-08 — только заведомо большая ёмкость, инъекции через ABI нет (нужен test-only механизм в VMHost).
 
 ### S11-08. Мастер создания VM и команда `PREPARE_DISK`

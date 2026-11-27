@@ -1,11 +1,11 @@
 # Storage host ABI v1: create and inspect a RAW image
 
-**Status:** normative contract with a Rust implementation (S11-07, 2026-11-06); not reviewed, not accepted. The header
+**Status:** normative contract with a Rust implementation, accepted after independent code/spec review on 2026-11-27 within the RAW create/inspect ABI scope. This does not accept S11-08 integration or the broader durability/runtime guarantees. The header
 [`storage_abi_v1.h`](../../include/open_desktop/storage_abi_v1.h) is the sole source of C declarations and numeric
 constants. The exported symbols are in [`storage_abi_v1.rs`](../../crates/od-host/src/storage_abi_v1.rs). Tests: the
 `od-host` unit tests (`cargo test -p od-host`) and the C smoke
-[`storage_abi_smoke.c`](../../tests/system/storage_abi_smoke.c). Nothing here is wired into VMHost or the app yet
-(S11-03, S11-08). MUST and MUST NOT are normative.
+[`storage_abi_smoke.c`](../../tests/system/storage_abi_smoke.c). VMHost calls the create function for `PREPARE_DISK` (S11-08);
+the macOS app does not call this ABI. MUST and MUST NOT are normative.
 
 The ABI serves one job: VMHost creates the RAW disk image of a new machine inside the bundle's `disks/` directory and
 checks an existing image, without parsing formats in Swift. It is not a disk manager: no resize, convert, snapshot,
@@ -17,12 +17,13 @@ are the macOS SDK values, checked with a C probe on macOS 26.7.1. On other targe
 
 ## Durability: not claimed
 
-A successful create is **completion only**. The ABI neither flushes the file data (`F_FULLFSYNC`) nor the directory
-entry and promises nothing about power loss, kernel panic or drive failure. Directory-entry (namespace) durability is
-unconfirmed until S9-06 closes [ISSUE-055](../KNOWN_ISSUES.md#issue-055--host-durability-guarantee-for-macosapfs-is-unconfirmed);
-a caller MUST NOT present success as "saved reliably". Creating a disk is an operation on the bundle before the VM
-identity exists ([VM_BUNDLE.md](VM_BUNDLE.md) sections 3.4 and 6), so it has no `unsupported_durability` status;
-refusing `START` of a machine with a disk before S9-06 is the job of control v2, not of this ABI.
+A successful create is **completion only**. This ABI does not flush file data (`F_FULLFSYNC`) or the directory entry and
+promises nothing about power loss, kernel panic or drive failure. S9-06 closed narrowly on 2026-11-18 for file-data flush
+on the writer route; it does not establish durability for this create/publication path and does not close [ISSUE-055](../KNOWN_ISSUES.md#issue-055-s9-host-durability-guarantee-unconfirmed) on namespace durability. A caller MUST NOT present success as "saved reliably".
+Creating a disk is an operation on the bundle before the VM identity exists ([VM_BUNDLE.md](VM_BUNDLE.md) sections 3.4 and 6),
+so this ABI has no `unsupported_durability` status. Control v2 specifies `unsupported_durability` for machine operations
+when the bundle has non-empty `disks` ([CONTROL_PROTOCOL_V2 §7](../../protocols/control/CONTROL_PROTOCOL_V2.md#7-состояния-и-переходы),
+[VM_BUNDLE §3.4](VM_BUNDLE.md#34-межполевые-правила)); this rule is independent of whether S9-06's narrower file-data path is closed.
 
 ## Identification
 
@@ -141,3 +142,9 @@ S11-03 and S11-09.
 * Known low-risk limits, not changed: the free-space figure uses the 32-bit `f_bavail` of macOS `statvfs` (saturates);
   inspect opens a character device `O_RDONLY | O_NONBLOCK` before `fstat` refuses it (side effects of opening some
   devices are not excluded).
+
+## Verification and acceptance (2026-11-27)
+
+`cargo fmt --all -- --check`, `cargo check --workspace --all-targets --offline`, `cargo build -p od-host --offline` and the focused ABI tests (`cargo test -p od-host --offline storage_abi_v1::tests`, 18 passed) succeeded. The C smoke compiled with `-std=c11 -Wall -Wextra -Werror` and ran successfully when linked with `-framework AudioToolbox` as well as the Foundation/OS frameworks: the full static library also contains audio output symbols.
+
+The sandbox package run had 18 failing test names, all in `nat::*`/loopback; the representative ICMP test failed with `EPERM`, while that same test and a TCP loopback test passed outside the sandbox. This is consistent with sandbox socket restrictions; the cause of every individual failure was not independently verified. An initial elevated full-suite run hit the intermittent Stage 9 writer-kill failure at compact step 17 (signal 6 instead of 9); one targeted elevated rerun and the next full elevated run passed. See the [S11-07 report](../reports/STAGE_11_REPORT.md) and [ISSUE-720](../KNOWN_ISSUES.md#issue-720). These checks do not verify power-loss or namespace durability, network/non-APFS volumes, or guest runtime behavior; ISSUE-055 and S11-08 remain open. S9-06 is closed only for the narrower file-data flush route and does not change that boundary.

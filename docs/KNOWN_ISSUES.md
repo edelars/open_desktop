@@ -3966,10 +3966,10 @@ and [shared report](reports/STAGE_2_REPORT.md#s2-30cr--bounded-fsubr-st0-sti).
 
 - **Дата обнаружения:** 2026-11-06, при проверке S11-07.
 - **Компонент:** ранее отмеченные `crates/od-host/src/display.rs`, `crates/od-machine/src/lib.rs` и `tools/power-loss/src/main.rs`; на 2026-11-14 также `crates/od-host/src/storage_abi_v1.rs` и `tools/image-tool/tests/cli.rs`.
-- **Статус:** открыта; проверка форматирования, не runtime-дефект.
+- **Статус:** закрыта 2026-11-27; проверка форматирования, не runtime-дефект.
 - **Суть и последствия:** на HEAD `cargo fmt --all -- --check` возвращает exit 1 из-за неотформатированных файлов, которые не относятся к задаче S11-07. Новый код этапа 11 проверяется `rustfmt --check` по своим файлам и проходит.
 - **Основание:** вывод `cargo fmt --all -- --check` на worktree `feat/s9-stage` после S11-07 (exit 1); повтор 2026-11-14 в `codex` (exit 1; diff в `storage_abi_v1.rs` и `tools/image-tool/tests/cli.rs`). Затронутые файлы не относятся к Stage 5 изменениям.
-- **Следующий шаг:** отдельным change-only-формат коммитом привести перечисленные файлы к `rustfmt`, не смешивая с функциональными правками; после этого вернуть полный `cargo fmt --all -- --check` в обязательные проверки.
+- **Результат закрытия:** `cargo fmt --all -- --check` на текущем HEAD завершился exit 0 2026-11-27. Более ранние ошибки и их дата выше сохранены как история; отдельный формат-коммит больше не требуется.
 
 <a id="issue-056-layout-check-unmapped-smoke-root"></a>
 
@@ -8197,3 +8197,13 @@ LinuxDirect с двумя vCPU, принятым RAW и seed `24301` запус�
 - **Что нужно по спецификации.** Intel SDM 325462-093US Vol. 2B «MOV»: на CPL3 `MOV r64, r/m64` исполняется как на CPL0 (доступ к памяти — с привилегией пользователя).
 - **Статус.** Открыта (класс — ISA CPL3, ISSUE-711).
 - **Следующий шаг.** Реализация ADR-0023 (срез C1: классификация операций на входе CPL3 вместо allow-list); прогон Windows до следующей остановки.
+
+<a id="issue-720"></a>
+### ISSUE-720 — Stage 9 writer-kill sweep intermittently aborts under full `od-host` test load
+
+- **Дата обнаружения:** 2026-11-27, при проверке S11-07.
+- **Компонент:** `crates/od-host` package test gate, integration test `tests/system/stage9_storage_kill.rs::killing_the_writer_process_at_every_mutating_call_leaves_old_or_new`.
+- **Условие и последствия:** один elevated full `cargo test -p od-host --offline` run дошёл до `compact` mutation point 17, где дочерний процесс завершился сигналом 6 (SIGABRT), хотя sweep ожидал SIGKILL (signal 9); полный package gate завершился неуспешно. Это даёт intermittent test failure и блокирует детерминированную полную проверку; наблюдение не указывает на повреждение образа.
+- **Проверка воспроизводимости:** один targeted elevated run того же test прошёл (raw=2, commit=11, snapshot=7, delete=7, branch=12, compact=61, export=3, import=35, salvage=31 kill points; оба состояния старое/новое достигнуты); следующий полный elevated package run прошёл. Аналогичная flaky-full-load запись есть в [CPU_CORE_PERF_REPORT.md](reports/CPU_CORE_PERF_REPORT.md) (раздел о тестах).
+- **Статус:** открыта, intermittent; storage data defect не подтверждён.
+- **Следующий шаг:** воспроизвести под полной нагрузкой, сохранить дочерний crash reason/stack и определить, почему helper получает SIGABRT вместо SIGKILL; не менять тест-код до выяснения причины.
