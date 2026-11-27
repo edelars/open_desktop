@@ -331,7 +331,7 @@
 ### S10-09. Собрать сквозной срез
 
 - [ ] Принято после ревью.
-- **Текущий статус (2026-11-27):** код и автоматический сквозной smoke выполнены (merge `feaa3eb`, 5/5 прогонов; review fix `7083862`). Приёмка задачи остаётся открытой: обязательный ручной скриншот окна отсутствует, см. [ISSUE-663](../KNOWN_ISSUES.md#issue-663-s10-09-ручной-скриншот-окна-probe-не-получен). Не считать offscreen-дамп заменой ручной проверке.
+- **Текущий статус (2026-11-27):** `cargo build -p od-host --offline`, `swift build --package-path apps` (локальный SwiftPM cache, sandbox отключён из-за отказа доступа к системному module cache), `cargo check --workspace --all-targets --offline` и `display_end_to_end_smoke.py --repeat 5` прошли. Пять прогонов подтвердили HLT после 25 983 retired instructions, кадр 64×48/12 288 байт, generation 1 и байтовое совпадение с манифестом; допуск сравнения 0, 0 отличающихся пикселей. Реальное окно probe запущено для ручного скриншота, но screenshot пока не получен. Приёмка задачи остаётся открытой по [ISSUE-663](../KNOWN_ISSUES.md#issue-663-s10-09-ручной-скриншот-окна-probe-не-получен). Не считать offscreen-дамп заменой ручной проверке.
 - **Где:** `apps/vmhost/Sources/` (режим `--display-smoke probe`), `apps/macos/Sources/display_viewer_main.swift` (флаг выбора профиля VMHost), `tests/system/display_end_to_end_smoke.py`, отчёт.
 - **Сделать:**
   1. VMHost в режиме `--display-smoke probe` создаёт сессию с `OD_DISPLAY_PROFILE_STAGE10_PROBE` (добавлен в S10-08) и продвигает гостя квантами через `od_display_session_step` до `HLT` или исчерпания бюджета.
