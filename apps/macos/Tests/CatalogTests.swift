@@ -5,7 +5,7 @@ import XCTest
 
 // Tests of Shared/Catalog.swift (S11-06a): the index `Library.plist` of docs/specs/VM_BUNDLE.md section 8. A temporary directory stands
 // in for `~/Library/Application Support/OpenDesktop` and `~/Documents/Open Desktop`; the user's real library is never touched.
-// Locations are paths, not bookmarks (assumption of this slice, see Catalog.swift). Run: `swift test --filter CatalogXCTests` from apps/.
+// Each test injects a temporary index and bundle directory; no test uses the real user library. Run: `swift test --filter CatalogXCTests` from apps/.
 
 final class CatalogXCTests: XCTestCase {
     private var root: URL!
@@ -24,6 +24,10 @@ final class CatalogXCTests: XCTestCase {
     }
 
     private func makeCatalog() -> Catalog { Catalog(indexURL: indexURL, defaultDirectory: defaultDirectory) }
+
+    private func bookmarkData(for url: URL) throws -> Data {
+        try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+    }
 
     /// A bundle directory with a valid `config.plist` (written through the product code) and the `lock` file.
     @discardableResult
@@ -336,36 +340,64 @@ final class CatalogXCTests: XCTestCase {
         XCTAssertEqual(NSDictionary(dictionary: machines[1] as! [String: Any]), bookmarkOnly as NSDictionary)
         XCTAssertEqual(machines[2] as? String, "not a dict")
         XCTAssertEqual((machines[3] as! [String: Any])["path"] as? Int, 5)
-        XCTAssertEqual((machines[4] as! [String: Any])["path"] as? String, added.standardizedFileURL.path)
+        let migrated = machines[0] as! [String: Any]
+        XCTAssertNil(migrated["path"], "legacy path is removed after migration")
+        XCTAssertNotNil(migrated["bookmark"] as? Data)
+        XCTAssertEqual((machines[4] as! [String: Any])["bookmark"] as? Data, catalog.entries.last?.bookmark)
+        XCTAssertNil((machines[4] as! [String: Any])["path"], "new entries persist bookmarks rather than paths")
     }
 
-    func testAnEntryWithPathAndBookmarkPassesThroughAndABookmarkOfTheWrongTypeIsKept() throws {
+    func testAddedBundlePersistsBookmarkAndReloadResolvesIt() throws {
+        let bundle = try makeBundle("Outside", in: root.appendingPathComponent("external"))
+        let catalog = makeCatalog()
+        catalog.load()
+        guard case .added = try catalog.add(bundle: bundle) else { return XCTFail("expected bundle to be added") }
+
+        let machine = try XCTUnwrap((try indexDictionary()["machines"] as? [[String: Any]])?.first)
+        XCTAssertNil(machine["path"])
+        let storedBookmark = try XCTUnwrap(machine["bookmark"] as? Data)
+        XCTAssertFalse(storedBookmark.isEmpty)
+
+        let reloaded = makeCatalog()
+        reloaded.load()
+        XCTAssertEqual(reloaded.entries.map(\.bundleURL), [bundle.standardizedFileURL])
+        XCTAssertEqual(reloaded.entries.first?.bookmark, storedBookmark)
+    }
+
+    func testBookmarkEntriesResolveAndLegacyPathMigratesWithoutDroppingUnknownData() throws {
         let one = try makeBundle("One", in: root.appendingPathComponent("o"))
         let two = try makeBundle("Two", in: root.appendingPathComponent("o"))
+        let legacy = try makeBundle("Legacy", in: root.appendingPathComponent("o"))
         let added = try makeBundle("Added", in: root.appendingPathComponent("o"))
-        let data = Data([9, 8, 7])
+        let data = try bookmarkData(for: one)
+        let invalidBookmark: [String: Any] = ["path": two.path, "bookmark": "not data", "identity": 42, "x_invalid": ["kept": true]]
         try writeRawIndex([
             "schema_version": 1,
             "machines": [
-                ["path": one.path, "bookmark": data, "x_one": 1] as [String: Any],
-                ["path": two.path, "bookmark": "not data", "identity": 42] as [String: Any],
+                ["path": two.path, "bookmark": data, "x_one": 1] as [String: Any],
+                invalidBookmark,
+                ["path": legacy.path, "x_legacy": "kept"] as [String: Any],
             ],
         ])
         let catalog = makeCatalog()
         catalog.load()
-        XCTAssertEqual(names(catalog), ["One.odvm", "Two.odvm"])
+        XCTAssertEqual(names(catalog), ["One.odvm", "Legacy.odvm"])
         XCTAssertEqual(catalog.entries[0].bookmark, data)
-        XCTAssertNil(catalog.entries[1].bookmark)
+        XCTAssertNotNil(catalog.entries[1].bookmark)
         _ = try catalog.add(bundle: added)
         let machines = try indexDictionary()["machines"] as! [Any]
         let first = machines[0] as! [String: Any]
         XCTAssertEqual(first["bookmark"] as? Data, data)
+        XCTAssertNil(first["path"])
         XCTAssertEqual(first["x_one"] as? Int, 1)
-        let second = machines[1] as! [String: Any]
-        XCTAssertEqual(second["bookmark"] as? String, "not data", "a bookmark that is not data is not lost on rewrite")
-        XCTAssertEqual(second["path"] as? String, two.path)
-        // The hint is filled from the bundle (it replaces the raw value that was no UUID).
-        XCTAssertEqual(second["identity"] as? String, BundleConfigCodec.read(bundle: two).config?.identity)
+        XCTAssertEqual(NSDictionary(dictionary: machines[1] as! [String: Any]), invalidBookmark as NSDictionary,
+                       "an invalid bookmark entry is preserved verbatim and cannot fall back to its path")
+        let migrated = machines[2] as! [String: Any]
+        XCTAssertNotNil(migrated["bookmark"] as? Data)
+        XCTAssertNil(migrated["path"])
+        XCTAssertEqual(migrated["x_legacy"] as? String, "kept")
+        XCTAssertEqual((machines[3] as! [String: Any])["bookmark"] as? Data, catalog.entries.last?.bookmark)
+        XCTAssertNil((machines[3] as! [String: Any])["path"])
     }
 
     func testIdentityHintsSurviveAChangeSoAConflictDoesNotDisappear() throws {
@@ -417,11 +449,13 @@ final class CatalogXCTests: XCTestCase {
     }
 
     func testAnIndexWithExactlyThe1000ElementsIsValid() throws {
-        try writeRawIndex(["schema_version": 1, "machines": (0..<1_000).map { ["path": "/nowhere/\($0).odvm"] }])
+        let bundle = try makeBundle("Shared", in: root.appendingPathComponent("o"))
+        let bookmark = try bookmarkData(for: bundle)
+        try writeRawIndex(["schema_version": 1, "machines": (0..<1_000).map { _ in ["bookmark": bookmark] }])
         let catalog = makeCatalog()
         catalog.load()
         XCTAssertEqual(catalog.indexState, .loaded)
         XCTAssertEqual(catalog.entries.count, 1_000)
-        XCTAssertEqual(catalog.status(of: catalog.entries[0]), .directoryMissing)
+        XCTAssertEqual(catalog.status(of: catalog.entries[0]), .config(BundleConfigCodec.read(bundle: bundle)))
     }
 }

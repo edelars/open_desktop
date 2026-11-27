@@ -384,6 +384,7 @@
 - [ ] Принято после ревью.
 - **Текущий статус (2026-11-06):** S11-06a закоммичен (`4789d7f`); S11-06b реализован и ревьюирован, закоммичен (`fa0ec52`), **не принят**. Ручной чеклист не выполнен. Детали и расхождения — в [отчёте](../reports/STAGE_11_REPORT.md).
 - **Статус зависимости (2026-11-27):** S11-02, S11-04 и S11-05a приняты; зависимость S11-06 разблокирована. Сама S11-06 остаётся не принятой, ручной чеклист не выполнен.
+- **Текущая проверка Catalog (2026-11-27):** bookmark-срез S11-06a реализован, code review ожидается. `Library.plist` теперь пишет `machines[].bookmark`; старые path-only записи мигрируются при успешном создании bookmark, а элементы с невалидным/неразрешимым bookmark сохраняются непрозрачно. Debug build и Catalog/unit suites прошли; детали — в отчёте. Это не принимает S11-06: ручной UI-чеклист и screenshot остаются обязательными.
 - **Где:** `apps/macos/Sources/App/OpenDesktopApp.swift`, `LibraryView.swift`, `MachineRowView.swift`, `MachineController.swift` (новые); `apps/macos/Sources/Shared/Catalog.swift`, `BundleConfig.swift`, `ControlClientV2.swift` (новые, цель `ODShared`); `apps/macos/Sources/Shared/VMHostLaunch.swift` (расширить `spawnHelper`: `--bundle`, `--display-fd 5`, `--control-v2`; существующие вызовы без изменений); `apps/macos/Tests/CatalogTests.swift`, `ControlClientV2Tests.swift` (новые).
 - **Сделать:**
   1. `BundleConfig`: чтение/запись `config.plist` по S11-02 с валидацией и атомарной записью; неизвестная версия → состояние «несовместимый».

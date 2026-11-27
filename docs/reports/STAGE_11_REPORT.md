@@ -43,7 +43,7 @@ S11-00 принят после архитектурного ревью 2026-11-2
 | S11-05a | accepted | — | Независимое ревью пройдено 2026-11-27 | Swift Package: цели, перевод тестов, паритет бинарников | S11-00 |
 | S11-05b | not_started | — | — | Сборка `OpenDesktop.app`, entitlements и `Info.plist` | S11-05a |
 | S11-05c | not_started | — | — | Перевод smoke и README на новую сборку | S11-05b |
-| S11-06 | not_started (dependencies unblocked 2026-11-27) | — | — | Библиотека машин: список, запуск, пауза, остановка, удаление, события | S11-02, S11-04, S11-05a |
+| S11-06 | in_progress (Catalog/bookmark review pending; UI gate open) | — | — | Библиотека машин: список, запуск, пауза, остановка, удаление, события | S11-02, S11-04, S11-05a |
 | S11-07 | not_started | — | — | C ABI создания и проверки RAW-образа | S11-02 |
 | S11-08 | not_started | — | — | Мастер создания VM и команда `PREPARE_DISK` | S11-06, S11-07 |
 | S11-09 | not_started | — | — | Каталог ошибок и их показ | S11-03, S11-06 |
@@ -223,6 +223,11 @@ swift test -c release --cache-path "$PWD/.build/swiftpm-cache" --disable-depende
 - Находка: `HOME` не меняет `Catalog.standard()`; для изолированных запусков нужен `CFFIXED_USER_HOME`. Первый ручной запуск одного агента записал индекс в реальный `~/Library/Application Support/OpenDesktop` и был откатан; для smoke S11-14 нужна изоляция. Без индекса первый запуск сканирует `~/Documents/Open Desktop` и может вызвать запрос TCC. Вынести решение владельцу или в KNOWN_ISSUES.
 - Проверки: `swift build` — exit 0; `swift test` — 165 тестов, 0 падений; `python3 tools/build/build_app_bundle.py` — exit 0, `codesign --verify --strict` — ok; `python3 tools/check_layout.py` — 45 ошибок (без изменений); реальные каталоги пользователя не созданы тестами.
 - Не проверено: окно глазами и ручной чеклист `DESKTOP_APP.md` пункты 1–8; запуск test-only машины через UI; выход из приложения при запущенных машинах (S11-11); macOS 14.
+
+**Текущая проверка Catalog (2026-11-27; code review pending).** Реализован bookmark-контракт `VM_BUNDLE.md` §8. Новые записи создаются и сериализуются как `machines[].bookmark` без path; path-only entries старого индекса мигрируются, если удаётся создать bookmark; элемент с существующим невалидным или неразрешимым bookmark не обходит его через path, пропускается в списке и сохраняется как opaque. Неизвестные ключи, порядок массива и атомарная замена индекса сохранены. `Catalog.standard()` не вызывался: тесты используют инъецированные временные index/default directories, а процессу задан `CFFIXED_USER_HOME=apps/.build/s11-06a-home`.
+
+- Проверки: `cargo build -p od-host --offline` — exit 0 (одно ранее существовавшее предупреждение dead code); `swift build` — exit 0; `CatalogXCTests` — 17/17; `BundleConfigXCTests|CatalogXCTests|ControlClientV2XCTests|MachineControllerXCTests|AppOptionsXCTests` — 121/121, 0 failures. XCTest запускался вне workspace sandbox с локальными SwiftPM cache paths, потому что sandbox блокировал системные file/bookmark/process операции. Bookmark create→persist→resolve, legacy path migration, malformed bookmark preservation, unknown entry/order и limits проверены.
+- Это принимает только текущий кодовый под-срез Catalog после ожидающего независимого review. Полная S11-06 остаётся **не принятой** до ручного UI-чеклиста `DESKTOP_APP.md` и screenshot с состояниями `running`/`paused`/`stopped`, удалением только из библиотеки и filesystem evidence. Security-scoped access, TCC и bookmark access после перезапуска не проверялись и не обещаются; S11-08/S11-10/S11-11 overlap остаётся.
 
 ### S11-07. C ABI создания и проверки RAW-образа
 
