@@ -126,15 +126,18 @@ final class LifecycleXCTests: XCTestCase {
         XCTAssertEqual(try error(try send(lifecycle, .start(operationID: 1), id: 7)).code, ControlV2ErrorCode.unsupportedDurability.rawValue)
         XCTAssertEqual(try error(try send(lifecycle, .shutdown(operationID: 0), id: 8)).code, ControlV2ErrorCode.invalidState.rawValue)
         XCTAssertEqual(try error(try send(lifecycle, .setClipboard([]), id: 9)).code, ControlV2ErrorCode.unsupported.rawValue)
-        XCTAssertEqual(try error(try send(lifecycle, .reservedStage9(.restore), id: 10)).code, ControlV2ErrorCode.unsupported.rawValue)
-        XCTAssertEqual(try error(try send(lifecycle, .prepareDisk(ControlV2PrepareDisk(capacityBytes: 4096, name: Array("d".utf8))), id: 11)).code,
+        for (offset, kind) in [ControlV2Kind.suspend, .save, .checkpoint, .restore].enumerated() {
+            XCTAssertEqual(try error(try send(lifecycle, .reservedStage9(kind), id: UInt32(10 + offset))).code,
+                           ControlV2ErrorCode.unsupported.rawValue, "reserved kind \(kind.rawValue)")
+        }
+        XCTAssertEqual(try error(try send(lifecycle, .prepareDisk(ControlV2PrepareDisk(capacityBytes: 4096, name: Array("d".utf8))), id: 14)).code,
                        ControlV2ErrorCode.unsupported.rawValue)
-        _ = try send(lifecycle, .start(operationID: 0), id: 12)
+        _ = try send(lifecycle, .start(operationID: 0), id: 15)
         // While running: pause with a reason that belongs to RESUME, SHUTDOWN, PREPARE_DISK.
-        XCTAssertEqual(try error(try send(lifecycle, .pause(reason: 3), id: 13)).code, ControlV2ErrorCode.invalidArgument.rawValue)
+        XCTAssertEqual(try error(try send(lifecycle, .pause(reason: 3), id: 16)).code, ControlV2ErrorCode.invalidArgument.rawValue)
         // S9-06 is closed (narrowed v1): a machine without a disk and without an agent link is `unsupported_no_agent`.
-        XCTAssertEqual(try error(try send(lifecycle, .shutdown(operationID: 0), id: 14)).code, ControlV2ErrorCode.unsupportedNoAgent.rawValue)
-        XCTAssertEqual(try error(try send(lifecycle, .prepareDisk(ControlV2PrepareDisk(capacityBytes: 4096, name: Array("d".utf8))), id: 15)).code,
+        XCTAssertEqual(try error(try send(lifecycle, .shutdown(operationID: 0), id: 17)).code, ControlV2ErrorCode.unsupportedNoAgent.rawValue)
+        XCTAssertEqual(try error(try send(lifecycle, .prepareDisk(ControlV2PrepareDisk(capacityBytes: 4096, name: Array("d".utf8))), id: 18)).code,
                        ControlV2ErrorCode.invalidState.rawValue)
         XCTAssertEqual(lifecycle.state, .running)
         XCTAssertEqual(runner.calls, ["start(1,1)"])

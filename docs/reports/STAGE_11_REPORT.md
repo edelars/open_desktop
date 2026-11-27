@@ -1,6 +1,6 @@
 # Этап 11. Отчёт: интеграция с macOS и качество настольного продукта
 
-Статус отчёта: **промежуточный. Этап 11 НЕ принят.** Документ фиксирует результаты коммитов и проверок на ветке `feat/s9-stage` (исходная точка — коммит `5e9e4e9`, добавление плана этапа 11). S11-00…S11-03 и S11-05a приняты после соответствующих ревью 2026-11-27; остальные 42 из 47 задач не приняты. Это не закрывает gates G1–G3. Создание документов, каталогов или пустых модулей само по себе не закрывает задачи. Любой результат на профилях без гостевой ОС помечается «test-only, без гостя».
+Статус отчёта: **промежуточный. Этап 11 НЕ принят.** Документ фиксирует результаты коммитов и проверок на ветке `feat/s9-stage` (исходная точка — коммит `5e9e4e9`, добавление плана этапа 11). S11-00…S11-04 и S11-05a приняты после соответствующих ревью 2026-11-27; остальные 41 из 47 задач не приняты. Это не закрывает gates G1–G3. Создание документов, каталогов или пустых модулей само по себе не закрывает задачи. Любой результат на профилях без гостевой ОС помечается «test-only, без гостя».
 
 Связанные документы: [план этапа 11](../plans/STAGE_11.md), [этап 11 дорожной карты](../ROADMAP.md#этап-11-интеграция-с-macos-и-качество-настольного-продукта), [ADR-0006](../decisions/ADR-0006-desktop-app-shell.md), [архитектура](../ARCHITECTURE.md), [карта проекта](../PROJECT_LAYOUT.md), [состояние VM](../specs/VM_STATE.md), [реестр проблем](../KNOWN_ISSUES.md), [отчёт этапа 10](STAGE_10_REPORT.md).
 
@@ -14,7 +14,7 @@
 - **Подтверждено владельцем 2026-11-07:** решение (б) ADR-0006 (без App Sandbox) и путь печати A как целевой. Гипотезы про `SCM_RIGHTS` и TCC на macOS остаются непроверенными.
 - **Открытые решения владельца:** расхождения план ↔ спецификация (`SHUTDOWN` без агента, `busy`); доступ гостя к CUPS на host; подтверждение scope USB (только HID) и пути C; метрика RSS для длительного прогона (`phys_footprint`) и порог.
 - **Не проверено на железе:** сон Mac и пробуждение, смена дисплеев, давление памяти и нехватка места, окна и диалоги глазами, гость.
-- **Архитектурная приёмка:** 5 приняты (S11-00, S11-01, S11-02, S11-03, S11-05a); остальные 42 из 47 задач не приняты. S11-02 принята только по нормативному bundle v1 контракту; S11-03 — по нормативному control v2 контракту; S11-05a — по SwiftPM package/build/test boundary и release smoke parity. Эти приёмки не закрывают S11-04, S11-05b, функциональную приёмку CLI, runtime follow-ups или gates G1–G3.
+- **Архитектурная приёмка:** 6 приняты (S11-00, S11-01, S11-02, S11-03, S11-04, S11-05a); остальные 41 из 47 задач не приняты. S11-02 принята только по нормативному bundle v1 контракту; S11-03 — по нормативному control v2 контракту; S11-04 — по test-only lifecycle process slice без гостя; S11-05a — по SwiftPM package/build/test boundary и release smoke parity. Эти приёмки не закрывают S11-05b, функциональную приёмку CLI, runtime follow-ups или gates G1–G3.
 
 ## 1. Сводка
 
@@ -22,12 +22,12 @@
 
 | Статус | Количество | Задачи |
 |---|---|---|
-| Принято | 5 | S11-00, S11-01, S11-02, S11-03, S11-05a |
-| Не приняты | 42 | Остальные задачи; частичные статусы и детали — в таблице ниже |
+| Принято | 6 | S11-00, S11-01, S11-02, S11-03, S11-04, S11-05a |
+| Не приняты | 41 | Остальные задачи; частичные статусы и детали — в таблице ниже |
 
-S11-00…S11-03 и S11-05a приняты после соответствующих ревью 2026-11-27; таблица задач ниже отражает их статусы.
+S11-00…S11-04 и S11-05a приняты после соответствующих ревью 2026-11-27; таблица задач ниже отражает их статусы.
 
-В плане отмечены S11-00…S11-03 и S11-05a после ревью; остальные задачи и gates G1–G7 не приняты.
+В плане отмечены S11-00…S11-04 и S11-05a после ревью; остальные задачи и gates G1–G7 не приняты.
 
 ## 2. Таблица задач
 
@@ -39,11 +39,11 @@ S11-00 принят после архитектурного ревью 2026-11-2
 | S11-01 | accepted | — | Review 2026-11-27: passed | Написать методику проверки приложения и lifecycle | S11-00 |
 | S11-02 | accepted | — | Архитектурное ревью 2026-11-27: принято только нормативное описание bundle v1; runtime-проверки остаются follow-up | Контракт bundle VM и каталога машин | S11-00 |
 | S11-03 | accepted | — | Независимое архитектурное ревью пройдено 2026-11-27 | Нормативный control protocol v2: жизненный цикл VM | S11-00, S11-02 |
-| S11-04 | implemented, reviewed (not accepted) | — | Prior implementation review passed; runtime boundaries remain open | Lifecycle v2 в VMHost на test-only профилях без гостя | S11-03 |
+| S11-04 | accepted | — | Независимое code/spec review пройдено 2026-11-27; приёмка только process lifecycle test-only, runtime gates открыты | Lifecycle v2 в VMHost на test-only профилях без гостя | S11-03 |
 | S11-05a | accepted | — | Независимое ревью пройдено 2026-11-27 | Swift Package: цели, перевод тестов, паритет бинарников | S11-00 |
 | S11-05b | not_started | — | — | Сборка `OpenDesktop.app`, entitlements и `Info.plist` | S11-05a |
 | S11-05c | not_started | — | — | Перевод smoke и README на новую сборку | S11-05b |
-| S11-06 | not_started | — | — | Библиотека машин: список, запуск, пауза, остановка, удаление, события | S11-02, S11-04, S11-05a |
+| S11-06 | not_started (dependencies unblocked 2026-11-27) | — | — | Библиотека машин: список, запуск, пауза, остановка, удаление, события | S11-02, S11-04, S11-05a |
 | S11-07 | not_started | — | — | C ABI создания и проверки RAW-образа | S11-02 |
 | S11-08 | not_started | — | — | Мастер создания VM и команда `PREPARE_DISK` | S11-06, S11-07 |
 | S11-09 | not_started | — | — | Каталог ошибок и их показ | S11-03, S11-06 |
@@ -89,7 +89,7 @@ S11-00 принят после архитектурного ревью 2026-11-2
 
 ### S11-00. Зафиксировать scope, завести отчёт, принять решения ADR-0006 и обновить карту
 
-**Текущий статус (2026-11-27):** S11-00 принят после архитектурного ревью без замечаний ([ADR-0006](../decisions/ADR-0006-desktop-app-shell.md#архитектурное-ревью-s11-00-2026-11-27)); остальные 42 задачи не приняты. Приёмка S11-00 не закрывает gates G1–G3. `Package.swift`, `apps/cli/` и `apps/macos/Sources/Shared/` не создавались в рамках первоначального среза S11-00. Актуальные непроверенные свойства `SCM_RIGHTS`/TCC перечислены в текущих формулировках документов, а не в исторических открытых вопросах ниже.
+**Текущий статус (2026-11-27):** S11-00 принят после архитектурного ревью без замечаний ([ADR-0006](../decisions/ADR-0006-desktop-app-shell.md#архитектурное-ревью-s11-00-2026-11-27)); остальные 41 задача не приняты. Приёмка S11-00 не закрывает gates G1–G3. `Package.swift`, `apps/cli/` и `apps/macos/Sources/Shared/` не создавались в рамках первоначального среза S11-00. Актуальные непроверенные свойства `SCM_RIGHTS`/TCC перечислены в текущих формулировках документов, а не в исторических открытых вопросах ниже.
 
 #### Историческая запись первоначального среза (2026-11-06)
 
@@ -135,12 +135,12 @@ S11-00 принят после архитектурного ревью 2026-11-2
 - Согласованы handshake и lock refusal (`ERROR` вместо `READY` после корректного `HELLO`, exit 3); структурная ошибка/неверная версия закрывает соединение без ответа, exit 4. `ACK` только `ok` или nonterminal `in_progress`; все terminal refusals идут через `ERROR`, закрытый кодовый диапазон — 1–26. `STOP` из `stopped` даёт `ACK ok` без `STATE_CHANGED`.
 - Request ID строго последовательные без пропусков; кольцо последних 64 завершённых запросов и replay semantics; один non-`QUERY` запрос in-flight, `QUERY` может идти параллельно; повтор in-flight — nonterminal `in_progress`. Operation ID есть только в `START`/`STOP`/`SHUTDOWN`; ненулевой ID отвергается `unsupported_durability` при отсутствии durable operation record. PAUSE/RESUME reason sets соответствуют `ControlV2Reason`.
 - `SHUTDOWN` после узкого закрытия S9-06 применяет порядок operation ID → state → disk gate → agent, как в текущем `Lifecycle.shutdown`; в `paused`/`stopped` возвращается `invalid_state`, даже при непустом `disks`, а в `running` диск даёт `unsupported_durability`. Отказ/timeout возвращает состояние в `running`. Каналы control и frame transport независимы; fd 5 согласован с FRAME_TRANSPORT_V1 §2.3.
-- **Открытые runtime-границы:** TCC/bookmark; `SCM_RIGHTS` на macOS и доступ внешних writer FDs; backpressure/тайминги; межканальный порядок; `drop_file` cleanup; guest/agent integration и связанные ISSUE. В текущем ControlClientV2 нет response/HELLO deadline; см. §13.15. Эти ограничения не закрывают S11-04 или G1–G3.
+- **Открытые runtime-границы:** TCC/bookmark; `SCM_RIGHTS` на macOS и доступ внешних writer FDs; backpressure/тайминги; межканальный порядок; `drop_file` cleanup; guest/agent integration и связанные ISSUE. В текущем ControlClientV2 нет response/HELLO deadline; см. §13.15. Эти ограничения остаются открытыми после ограниченной приёмки S11-04 и не закрывают G1–G3.
 - **Проверки документации:** `git diff --check`, локальные Markdown targets/anchors и `python3 tools/check_layout.py` пройдены; CPU/runtime tests не запускались. Независимое архитектурное review этой редакции пройдено 2026-11-27.
 
 ### S11-04. Lifecycle v2 в VMHost на test-only профилях без гостя
 
-**Текущий статус (2026-11-06):** реализовано в рабочем дереве, ревью пройдено (Opus: два прохода, замечания исправлены), **не принято** (архитектурного принятия нет).
+**Исторический снимок (2026-11-06):** реализовано в рабочем дереве, ревью пройдено (Opus: два прохода, замечания исправлены), **не принято** (архитектурного принятия нет).
 
 - Файлы: `apps/vmhost/Sources/Lifecycle.swift` (машина состояний по CONTROL_PROTOCOL_V2 §7.2), `apps/vmhost/Sources/ControlV2Host.swift` (цикл poll, приём `SCM_RIGHTS`, очередь вывода 131 072 байта с backpressure, `STATS`, раннер display-сессии), `apps/vmhost/Sources/BundleLock.swift` (lock по VM_BUNDLE §2.1), `apps/vmhost/Sources/VMHostMain.swift` (режим `--control-v2`; v0, v1 и `--display-smoke` не менялись), `apps/macos/Sources/Shared/ControlV2.swift` (кодек в `ODShared`), тесты `apps/vmhost/Tests/LifecycleTests.swift` (10) и `apps/macos/Tests/ControlV2Tests.swift` (11), smoke `tests/system/vmhost_control_v2_lifecycle_smoke.py`. В `tests/cpu/stage3_harness.py` добавлены четыре новых файла в списки сборки VMHost.
 - Реализовано: `HELLO/READY`; `CONFIGURE` с проверкой полей; `START`/`PAUSE`/`RESUME`/`STOP`/`QUERY`/`STATS`; `ATTACH_RESOURCE` (один дескриптор через `SCM_RIGHTS`, закрытие лишних, хранение по роли без использования); кольцо request ID на 64; `unsupported_durability` для непустого `disks` и ненулевого operation ID; `unsupported` для сетевых, аудио, буфера обмена, `boot_media`, `shared_folders`.
@@ -149,6 +149,15 @@ S11-00 принят после архитектурного ревью 2026-11-2
 - Пробелы спецификации, найденные при реализации: EOF до `HELLO` при неудачном lock — в реализации статус 4 по аналогии с мусором до HELLO (§4 п. 2 это не называет явно); EOF до `HELLO` при взятом lock — статус 0. Толкование «в полёте»: терминальный ответ считается поставленным, когда попал в очередь вывода; поэтому `operation_in_progress` и `in_progress` не отправляются. Записано в `apps/vmhost/README.md`.
 - Проверки: `cd apps && swift build` и `swift build -c release` — exit 0; `swift test` — 36 тестов, 0 падений; `python3 tests/system/vmhost_control_v2_lifecycle_smoke.py` — exit 0, `ok` (5 запусков подряд в ходе работы, все exit 0; подпись не нужна); `python3 tools/check_layout.py` — ошибок по задаче нет; `grep` на пробелы в конце строк пуст.
 - Не проверено: backpressure очереди вывода и таймаут дренирования 5000 мс живым прогоном; SIGTERM; `lock_changed` (гонка) и `io_error` по lock; `--input-fd` в v2-smoke не прогоняется (только в `--display-smoke`); порядок `running` на fd 3 относительно `ANNOUNCE` на fd 5 (§13 п. 11 спецификации); утечка лишних дескрипторов проверена косвенно (smoke «два дескриптора → статус 4» и код).
+
+**Текущий статус и повторная проверка (2026-11-27):** S11-04 принята после независимого code/spec review. Приёмка ограничена test-only lifecycle process slice без гостя и не охватывает TCC/bookmark, реальное поведение `SCM_RIGHTS` между процессами на поддерживаемых системах, backpressure/тайминги, межканальный порядок, очистку `drop_file`, гостевую интеграцию, SIGTERM, ручные UI-сценарии или performance gates.
+
+- `cargo build -p od-host --offline` — exit 0 (одно предупреждение `dead_code` в `od-machine/src/page_walk.rs`).
+- Из `apps/`: `swift build --cache-path "$PWD/.build/swiftpm-cache" --disable-dependency-cache --manifest-cache local --disable-sandbox` с `SWIFTPM_MODULECACHE_OVERRIDE="$PWD/.build/clang-module-cache"` — exit 0.
+- `swift test --filter ControlV2XCTests` — 11 тестов, 0 failures; `swift test --filter LifecycleXCTests` — 17 тестов, 0 failures (с теми же локальными cache flags).
+- Evidence mapping: smoke `scenario_lock` checks HELLO/READY and lock refusal (`ERROR`/fatal/status 3); `scenario_fatal_protocol_errors` checks wrong-version EOF/status 4, invalid frames and descriptor-kind violations; `scenario_lifecycle` checks CONFIGURE, transitions, request replay/conflict, operation IDs, ACK/ERROR fields and frame order; `scenario_disk_and_unsupported` checks disk gate and STOP from stopped; `scenario_request_ids` checks stale/conflicting IDs; `scenario_attach` checks passed descriptors. XCTest `LifecycleXCTests.testHandshakeAndLockFailureInsteadOfReady`, `.testStartPauseResumeStopOrderOfFramesAndStates`, `.testStopOfStoppedMachineHasNoStateChanged`, `.testRequestIDsReplayConflictStaleAndSkip`, `.testMachineWithDiskAndUnsupportedDevices`, `.testRefusalsDoNotChangeTheState` (all reserved kinds 40–43 return `unsupported`), and `.testShutdownGoesInFlightAndDoneStopsTheMachine` (in-flight `ACK in_progress` and `QUERY`) cover model semantics. `ControlV2XCTests.testResponsesRoundTripAndErrorDetail` and `.testParseChecksLengthAndAckCode` cover ACK/ERROR codec framing; process smokes parse actual frames.
+- С явным debug binary `apps/.build/debug/od-vmhost`: `python3 tests/system/vmhost_control_v2_lifecycle_smoke.py` — 5/5 последовательных прогонов прошли; `python3 tests/system/display_transport_smoke.py` и `python3 tests/system/input_channel_smoke.py` — оба прошли. Последний проверяет input channel в `--display-smoke`, он не добавляет проверку `--input-fd` в v2 lifecycle process.
+- Первый запуск lifecycle smoke внутри workspace sandbox завершился `shm_open errno 1`; повторные проверки выполнялись вне sandbox, поскольку smoke создаёт test-only display shared memory. Это ограничение запуска, не результат smoke.
 
 ### S11-05a. Swift Package: цели, перевод тестов, паритет бинарников
 
@@ -205,6 +214,8 @@ swift test -c release --cache-path "$PWD/.build/swiftpm-cache" --disable-depende
 ### S11-06. Библиотека машин: список, запуск, пауза, остановка, удаление, события
 
 **Текущий статус (2026-11-06):** S11-06 реализован в рабочем дереве по частям: S11-06a (модель и клиент, пункты 1–3) закоммичен (`4789d7f`); S11-06b (библиотека и контроллер, пункты 4–6) реализован и ревьюирован, закоммичен (`fa0ec52`), **не принят**. Ручной чеклист не выполнен (нет прав на запись экрана и assistive access).
+
+**Статус зависимости (2026-11-27):** S11-02, S11-04 и S11-05a приняты; S11-06 разблокирована для продолжения, но сама задача не принята. Ручной чеклист остаётся невыполненным.
 
 - S11-06a: `BundleConfig.swift`, `Catalog.swift`, `ControlClientV2.swift` (ODShared), `VMHostLaunch.swift` (`display:`, `closeOtherDescriptors:`), тесты `BundleConfigTests`, `CatalogTests`, `ControlClientV2Tests`. Допущение: в `Library.plist` хранится путь `path` вместо bookmark (решение (б) ADR-0006 на дату фиксации S11-06a ещё не было подтверждено).
 - S11-06b: `apps/macos/Sources/App/MachineController.swift` (состояние только по событиям клиента и exit status; кнопки по таблице §7.2; «Прервать запуск» в `starting`), `LibraryModel.swift` (каталог, открытые в этом запуске, удаление файлов с проверкой `.odvm` и регулярного `config.plist`), `LibraryView.swift`, `MachineRowView.swift`, `OpenDesktopApp.swift` (`--open <bundle>`, `--open=PATH`), `AppOptions.swift`; тесты `MachineControllerTests`, `AppOptionsTests`, включая реальный `od-vmhost` (запуск, пауза, продолжение, остановка, `busy`).
