@@ -62,9 +62,9 @@
 
 - **Дата обнаружения:** 2026-11-26, задача S11-42.
 - **Компонент:** `crates/od-machine/src/audio_hda.rs`, [AUDIO_DEVICE.md](specs/AUDIO_DEVICE.md) §9, §11.1.
-- **Статус:** открыта. PCI ID `8086:2668` подтверждён владельцем 2026-11-26; поведение драйверов ждёт S11-43.
-- **Основание и последствия:** выбран `8086:2668` (ICH6 HDA). Расчёт на то, что Linux пишет SSYNC в `0x34` и TCSEL в PCI `0x44` и сам выбирает между буфером позиций и LPIB; это взято из пересказа `intel.c`, на ОС не проверено. Отклонения модели, которые нужно проверить на ОС: LPIB по модулю CBL; IOC по позиции линии; FIFOS = 1920; нет PM- и MSI-capability; ISS = 0; выдача блока в sink до 10 мс раньше; Status.Interrupt Status без маски INTx Disable (отличается от NIC/xHCI).
-- **Следующий шаг:** трасса регистров и verbs с `snd_hda_intel` и `hdaudbus` в S11-43.
+- **Статус:** открыта. PCI ID `8086:2668` подтверждён владельцем 2026-11-26; S11-40 также остаётся открытой до выбора проверяемого Linux образа и завершения static driver audit. Гостевое поведение остаётся S11-43.
+- **Основание и последствия:** выбран `8086:2668` (ICH6 HDA). Прежний Linux вывод о `HDA_ICH6`, `OLD_SSYNC`, TCSEL `0x44` и fallback position buffer → LPIB основан на пересказе mutable `intel.c`, не на воспроизводимом pinned-source audit; Linux образ-кандидат Ubuntu Server 26.04.1 ещё не подтверждён по provenance (см. SUPPORT_MATRIX/S5-07). Intel HDA 1.0a §3.3.37/Table 36 задаёт LPIB: первый цикл 0…CBL включительно, последующие 1…CBL включительно; модель S11-42 использует 0…CBL−1 по модулю CBL и это отклонение сохраняется как открытая модельная неопределённость. Другие отклонения для проверки на ОС: IOC обработка модельным событием `service`; FIFOS = 1920; нет PM- и MSI-capability; ISS = 0; Status.Interrupt Status без маски INTx Disable (отличается от NIC/xHCI).
+- **Следующий шаг:** выбрать Linux ISO/kernel и зафиксировать происхождение; повторить upstream audit с immutable URL+commit для `HDA_ICH6`, `OLD_SSYNC`, TCSEL и fallback LPIB, проверить inbox `snd_hda_intel` статически в выбранном образе; затем S11-43 трассировать регистры/verbs вместе с `hdaudbus` и `snd_hda_intel` в госте.
 
 <a id="issue-704-s11-42-hda-no-snapshot"></a>
 ### ISSUE-704 — S11-42: состояние HDA не входит в снимок VM
