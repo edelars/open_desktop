@@ -21,16 +21,28 @@ The viewer links no Rust code: it only spawns VMHost, so `libod_host.a` is neede
 | `open-desktop-display-viewer` | executable, depends on `ODShared` and `ODDisplay` | `display_viewer_main` (this directory); keeps `--dump-frame` |
 | `ODHostConstants` | C (header plus one translation unit that compiles it) | `Sources/ODHostConstants/include/ODHostConstants.h`: includes only `include/open_desktop/host_abi.h` (`OD_HOST_ABI_VERSION_V0`, `OD_FRAGMENT_MAX_LENGTH_V0`); no session or display ABI, no VMHost helpers |
 | `open-desktop-launcher-smoke` | executable | `launcher.swift`; depends on `ODShared` and `ODHostConstants` (constants only), does not link `libod_host.a` |
+| `OpenDesktop` | executable | `Sources/App/`; depends on `ODShared` and `ODDisplay`, does not link `libod_host.a` |
+| `odctl` | executable | `../cli/Sources/odctl/`; depends on `ODShared`, does not link `libod_host.a` |
 | `OpenDesktopMacTests` | tests (XCTest) | `Tests/ViewportTests.swift`, `Tests/InputTests.swift`, `Tests/ControlV2Tests.swift` (`swift test --filter ControlV2XCTests`, 11 tests); `@testable import` of `ODShared` and `ODDisplay` (since S11-10; before it, of the viewer module), because the tests use internal API |
 
-`OpenDesktop` (S11-05b, the SwiftUI application) is described in the next section; `odctl` does not exist yet and is not declared: S11-13 adds it with its sources. The VMHost targets (`od-vmhost`, `ODHostABI`, `OpenDesktopVMHostTests`) are described in [`apps/vmhost/README.md`](../vmhost/README.md).
+The `OpenDesktop` and `odctl` rows describe manifest target registration only; they do not claim bundle/runtime or CLI behavior acceptance. The VMHost targets (`od-vmhost`, `ODHostABI`, `OpenDesktopVMHostTests`) are described in [`apps/vmhost/README.md`](../vmhost/README.md).
 
 From the repository root (the Rust staticlib first, because `od-vmhost` links `target/<profile>/libod_host.a`; `swift build` is debug, `-c release` needs `cargo build --release -p od-host --offline`):
 
 ```sh
 cargo build -p od-host --offline
 (cd apps && swift build && swift test)
-(cd apps && swift build -c release)   # binaries: apps/.build/release/{od-vmhost,open-desktop-display-viewer,open-desktop-launcher-smoke}
+cargo build --release -p od-host --offline
+(cd apps && swift build -c release && swift test -c release)
+```
+
+S11-05a release parity smokes, with explicit SwiftPM-built binaries:
+
+```sh
+python3 tests/system/display_viewer_dump_smoke.py apps/.build/release/open-desktop-display-viewer apps/.build/release/od-vmhost
+python3 tests/system/display_transport_smoke.py apps/.build/release/od-vmhost
+python3 tests/system/input_channel_smoke.py apps/.build/release/od-vmhost
+python3 tests/system/vmhost_control_v1_same_code_smoke.py apps/.build/release/od-vmhost
 ```
 
 Binaries are in `apps/.build/debug/` (or `apps/.build/release/` after `-c release`): `od-vmhost`, `open-desktop-display-viewer`, `open-desktop-launcher-smoke`, `OpenDesktop`. The smokes in `tests/system/` take these paths as optional arguments; **by default they use `apps/.build/debug/`** (the same rule everywhere: run `cargo build -p od-host --offline` and `cd apps && swift build` first). SwiftPM links `od-vmhost` ad hoc without hardened runtime and without entitlements; MAP_JIT works in that state, so the smokes run the unsigned debug binary. The signed helper with `com.apple.security.cs.allow-jit` is checked separately: `sh tests/system/vmhost_app_bundle_smoke.sh` builds the bundle (`build_app_bundle.py`, `target/app-bundle/OpenDesktop.app`) and runs a fragment through `Contents/Helpers/od-vmhost`.

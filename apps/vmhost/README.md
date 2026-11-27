@@ -11,10 +11,19 @@
 - `OpenDesktopVMHostTests` (XCTest): `Tests/CursorTransportTests.swift`, `Tests/TwoScreenTransportTests.swift` (S10-15), `Tests/LifecycleTests.swift` (S11-04, `swift test --filter LifecycleXCTests`, 10 tests). It depends on `od-vmhost` (`@testable import od_vmhost`), so the test bundle links `libod_host.a` as well: that is the code of `od-vmhost`, not a second consumer of the library in the manifest. Build the staticlib before `swift test`.
 
 ```sh
-cargo build -p od-host --offline            # debug staticlib; add --release for `swift build -c release`
+cargo build -p od-host --offline            # debug staticlib
 (cd apps && swift build && swift test)
 apps/.build/debug/open-desktop-launcher-smoke --vmhost "$PWD/apps/.build/debug/od-vmhost" --hex '48 2b c1 75 fb' --rax 3 --rcx 1 --budget 32
 ```
+
+For release artifacts and tests, build the matching static library first:
+
+```sh
+cargo build --release -p od-host --offline
+(cd apps && swift build -c release && swift test -c release)
+```
+
+The four S11-05a release-parity smoke commands with explicit binary paths are listed in [`apps/macos/README.md`](../macos/README.md#swift-package-s11-05a).
 
 The binary is `apps/.build/debug/od-vmhost` (it replaces the `target/od-vmhost-smoke` of the former `swiftc` recipe). The smoke scripts in `tests/system/` take the paths as optional arguments and **default to `apps/.build/debug/`**. SwiftPM links the binary ad hoc, without hardened runtime and without entitlements; MAP_JIT works in that state, so the smokes below run the unsigned debug binary. The entitled and signed helper (`com.apple.security.cs.allow-jit`, hardened runtime) is the one inside the application bundle, see `vmhost_app_bundle_smoke.sh` below.
 

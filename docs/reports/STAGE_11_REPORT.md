@@ -1,6 +1,6 @@
 # Этап 11. Отчёт: интеграция с macOS и качество настольного продукта
 
-Статус отчёта: **промежуточный. Этап 11 НЕ принят.** Документ фиксирует результаты коммитов и проверок на ветке `feat/s9-stage` (исходная точка — коммит `5e9e4e9`, добавление плана этапа 11). S11-00…S11-03 приняты после соответствующих ревью 2026-11-27; остальные 43 из 47 задач не приняты. Это не закрывает gates G1–G3. Создание документов, каталогов или пустых модулей само по себе не закрывает задачи. Любой результат на профилях без гостевой ОС помечается «test-only, без гостя».
+Статус отчёта: **промежуточный. Этап 11 НЕ принят.** Документ фиксирует результаты коммитов и проверок на ветке `feat/s9-stage` (исходная точка — коммит `5e9e4e9`, добавление плана этапа 11). S11-00…S11-03 и S11-05a приняты после соответствующих ревью 2026-11-27; остальные 42 из 47 задач не приняты. Это не закрывает gates G1–G3. Создание документов, каталогов или пустых модулей само по себе не закрывает задачи. Любой результат на профилях без гостевой ОС помечается «test-only, без гостя».
 
 Связанные документы: [план этапа 11](../plans/STAGE_11.md), [этап 11 дорожной карты](../ROADMAP.md#этап-11-интеграция-с-macos-и-качество-настольного-продукта), [ADR-0006](../decisions/ADR-0006-desktop-app-shell.md), [архитектура](../ARCHITECTURE.md), [карта проекта](../PROJECT_LAYOUT.md), [состояние VM](../specs/VM_STATE.md), [реестр проблем](../KNOWN_ISSUES.md), [отчёт этапа 10](STAGE_10_REPORT.md).
 
@@ -14,7 +14,7 @@
 - **Подтверждено владельцем 2026-11-07:** решение (б) ADR-0006 (без App Sandbox) и путь печати A как целевой. Гипотезы про `SCM_RIGHTS` и TCC на macOS остаются непроверенными.
 - **Открытые решения владельца:** расхождения план ↔ спецификация (`SHUTDOWN` без агента, `busy`); доступ гостя к CUPS на host; подтверждение scope USB (только HID) и пути C; метрика RSS для длительного прогона (`phys_footprint`) и порог.
 - **Не проверено на железе:** сон Mac и пробуждение, смена дисплеев, давление памяти и нехватка места, окна и диалоги глазами, гость.
-- **Архитектурная приёмка:** 4 приняты (S11-00, S11-01, S11-02, S11-03); остальные 43 из 47 задач не приняты. S11-02 приёмка ограничена нормативным bundle v1 контрактом; S11-03 — нормативным control v2 контрактом. Эти приёмки не закрывают runtime follow-ups, S11-04 или gates G1–G3.
+- **Архитектурная приёмка:** 5 приняты (S11-00, S11-01, S11-02, S11-03, S11-05a); остальные 42 из 47 задач не приняты. S11-02 принята только по нормативному bundle v1 контракту; S11-03 — по нормативному control v2 контракту; S11-05a — по SwiftPM package/build/test boundary и release smoke parity. Эти приёмки не закрывают S11-04, S11-05b, функциональную приёмку CLI, runtime follow-ups или gates G1–G3.
 
 ## 1. Сводка
 
@@ -22,12 +22,12 @@
 
 | Статус | Количество | Задачи |
 |---|---|---|
-| Принято | 4 | S11-00, S11-01, S11-02, S11-03 |
-| Не приняты | 43 | Остальные задачи; частичные статусы и детали — в таблице ниже |
+| Принято | 5 | S11-00, S11-01, S11-02, S11-03, S11-05a |
+| Не приняты | 42 | Остальные задачи; частичные статусы и детали — в таблице ниже |
 
-S11-00…S11-03 приняты после соответствующих ревью 2026-11-27; таблица задач ниже отражает их статусы.
+S11-00…S11-03 и S11-05a приняты после соответствующих ревью 2026-11-27; таблица задач ниже отражает их статусы.
 
-В плане отмечены S11-00…S11-03 после ревью; остальные задачи и gates G1–G7 не приняты.
+В плане отмечены S11-00…S11-03 и S11-05a после ревью; остальные задачи и gates G1–G7 не приняты.
 
 ## 2. Таблица задач
 
@@ -40,7 +40,7 @@ S11-00 принят после архитектурного ревью 2026-11-2
 | S11-02 | accepted | — | Архитектурное ревью 2026-11-27: принято только нормативное описание bundle v1; runtime-проверки остаются follow-up | Контракт bundle VM и каталога машин | S11-00 |
 | S11-03 | accepted | — | Независимое архитектурное ревью пройдено 2026-11-27 | Нормативный control protocol v2: жизненный цикл VM | S11-00, S11-02 |
 | S11-04 | implemented, reviewed (not accepted) | — | Prior implementation review passed; runtime boundaries remain open | Lifecycle v2 в VMHost на test-only профилях без гостя | S11-03 |
-| S11-05a | not_started | — | — | Swift Package: цели, перевод тестов, паритет бинарников | S11-00 |
+| S11-05a | accepted | — | Независимое ревью пройдено 2026-11-27 | Swift Package: цели, перевод тестов, паритет бинарников | S11-00 |
 | S11-05b | not_started | — | — | Сборка `OpenDesktop.app`, entitlements и `Info.plist` | S11-05a |
 | S11-05c | not_started | — | — | Перевод smoke и README на новую сборку | S11-05b |
 | S11-06 | not_started | — | — | Библиотека машин: список, запуск, пауза, остановка, удаление, события | S11-02, S11-04, S11-05a |
@@ -89,7 +89,7 @@ S11-00 принят после архитектурного ревью 2026-11-2
 
 ### S11-00. Зафиксировать scope, завести отчёт, принять решения ADR-0006 и обновить карту
 
-**Текущий статус (2026-11-27):** S11-00 принят после архитектурного ревью без замечаний ([ADR-0006](../decisions/ADR-0006-desktop-app-shell.md#архитектурное-ревью-s11-00-2026-11-27)); остальные 43 задачи не приняты. Приёмка S11-00 не закрывает gates G1–G3. `Package.swift`, `apps/cli/` и `apps/macos/Sources/Shared/` не создавались в рамках первоначального среза S11-00. Актуальные непроверенные свойства `SCM_RIGHTS`/TCC перечислены в текущих формулировках документов, а не в исторических открытых вопросах ниже.
+**Текущий статус (2026-11-27):** S11-00 принят после архитектурного ревью без замечаний ([ADR-0006](../decisions/ADR-0006-desktop-app-shell.md#архитектурное-ревью-s11-00-2026-11-27)); остальные 42 задачи не приняты. Приёмка S11-00 не закрывает gates G1–G3. `Package.swift`, `apps/cli/` и `apps/macos/Sources/Shared/` не создавались в рамках первоначального среза S11-00. Актуальные непроверенные свойства `SCM_RIGHTS`/TCC перечислены в текущих формулировках документов, а не в исторических открытых вопросах ниже.
 
 #### Историческая запись первоначального среза (2026-11-06)
 
@@ -152,7 +152,24 @@ S11-00 принят после архитектурного ревью 2026-11-2
 
 ### S11-05a. Swift Package: цели, перевод тестов, паритет бинарников
 
-**Текущий статус (2026-11-06):** реализован в рабочем дереве, ревью пройдено, **не принят** (архитектурного принятия нет).
+**Текущий статус (2026-11-27):** S11-05a принята после независимого ревью. Приёмка ограничена SwiftPM package/build/test boundary и release smoke parity; S11-05b, функциональная приёмка CLI, S11-04 и runtime gates остаются открытыми. `cargo build -p od-host --offline`, release-вариант и `swift build` debug/release прошли; `swift test` debug/release завершились exit 0. По уникальным именам кейсов в каждом XCTest логе: 439 passed, один skipped, 0 failures; пропуск — `LinuxDirectXCTests.testTheRealRunnerRefusesAForeignKernelAndVMHostReportsItsCode`, так как `target/debug/od-runner` не был собран. С явными release binary paths прошли `display_viewer_dump_smoke.py`, `display_transport_smoke.py`, `input_channel_smoke.py` и `vmhost_control_v1_same_code_smoke.py`. Package manifest не имеет внешних зависимостей; единственный target с линковкой `libod_host.a` — `od-vmhost`. Граф также регистрирует `OpenDesktop` и `odctl`; это сведения о target registration, не приёмка функциональности/упаковки приложения или CLI.
+
+Для воспроизведения debug/release SwiftPM build и test использовались из `apps/` локальный `SWIFTPM_MODULECACHE_OVERRIDE="$PWD/.build/clang-module-cache"`, `--cache-path "$PWD/.build/swiftpm-cache"`, `--disable-dependency-cache`, `--manifest-cache local`, `--disable-sandbox`; для XCTest и release build потребовался запуск вне workspace sandbox, поскольку sandbox отказывал `shm_open`, проверке свободного места и `dsymutil`. Логи/exit sidecars в текущем ignored worktree: `apps/.build/s11-05a-debug-test-elevated.log` / `.exit` (0), `apps/.build/s11-05a-release-build.log` / `.exit` (0), `apps/.build/s11-05a-release-test.log` / `.exit` (0). Debug Swift build и четыре smoke outputs не сохранялись в файлы; команды smoke с явными release paths приведены в [`apps/macos/README.md`](../../apps/macos/README.md#swift-package-s11-05a). Эти локальные `.build` логи не являются tracked evidence.
+
+```sh
+# From repository root:
+cargo build -p od-host --offline
+cargo build --release -p od-host --offline
+cd apps
+mkdir -p .build/clang-module-cache .build/swiftpm-cache
+export SWIFTPM_MODULECACHE_OVERRIDE="$PWD/.build/clang-module-cache"
+swift build --cache-path "$PWD/.build/swiftpm-cache" --disable-dependency-cache --manifest-cache local --disable-sandbox
+swift test --cache-path "$PWD/.build/swiftpm-cache" --disable-dependency-cache --manifest-cache local --disable-sandbox
+swift build -c release --cache-path "$PWD/.build/swiftpm-cache" --disable-dependency-cache --manifest-cache local --disable-sandbox
+swift test -c release --cache-path "$PWD/.build/swiftpm-cache" --disable-dependency-cache --manifest-cache local --disable-sandbox
+```
+
+**Исторический снимок (2026-11-06):** реализован в рабочем дереве, прежнее ревью пройдено, **не принят** (архитектурного принятия нет).
 
 - Файлы: `apps/Package.swift` (новый, без внешних зависимостей); C-цели `ODAtomics` (`apps/macos/Sources/ODAtomics/`), `ODHostABI` (`apps/vmhost/Sources/ODHostABI/`), `ODHostConstants` (`apps/macos/Sources/ODHostConstants/`, отступление от плана — см. ниже); `ODShared` (`apps/macos/Sources/Shared/`, переносы через `git mv`, публичный API помечен `public`); `od-vmhost` (единственная цель, линкующая `libod_host.a`); `open-desktop-display-viewer`; `open-desktop-launcher-smoke`; тесты `OpenDesktopMacTests` и `OpenDesktopVMHostTests` на XCTest. `main.swift` переименован в `VMHostMain.swift`.
 - Не объявлены: `OpenDesktop` и `odctl` (исходников нет; пустые цели запрещены).
