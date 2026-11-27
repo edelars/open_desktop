@@ -6,14 +6,16 @@
 //! is observable there, and no oracle count was taken for it), so there is no hardware oracle count
 //! for this slice (all rows are modelled).
 
+use od_isa::cpuid::CpuidProfile;
 use od_isa::execute::{
     ControlRegisterPolicy, Cpl0ProfileSet, Cpl0ProfileSetExit, Cpl0ProfileSetInputError,
     Cpl0ProfileSetResult, RunConfig, RunExit, run_with_cpl0_profile_set, run_with_cpl3_profile_set,
 };
 use od_isa::msr::{
-    IA32_MISC_ENABLE_RESET, IA32_PAT_RESET, MsrProfile, WindowsMsrWrite,
-    windows_msr_cell_value_valid, windows_msr_is_known, windows_msr_stored_value,
-    windows_msr_write_decision,
+    IA32_MISC_ENABLE_RESET, IA32_PAT_RESET, MsrProfile, WINDOWS_MSR_ABSENT_BY_CPUID,
+    WINDOWS_MSR_ABSENT_UNDEFINED, WindowsMsrWrite, windows_msr_absent,
+    windows_msr_cell_value_valid, windows_msr_is_known, windows_msr_read_only_value,
+    windows_msr_stored_value, windows_msr_write_decision,
 };
 use od_isa::{
     AccessContext, AccessKind, AccessOrigin, ArchitecturalFault, CodeSegmentDescriptorCache,
@@ -540,24 +542,29 @@ fn misc_enable_models_only_the_fast_string_bit() {
 #[test]
 fn unknown_indexes_are_gp0_for_rdmsr_and_wrmsr() {
     // IA32_TSC (0x10), IA32_PLATFORM_ID (0x17) and IA32_BIOS_SIGN_ID (0x8B) left this list in S7-32
-    // slice F (`tsc_reads_the_rdtsc_source_...`, `platform_id_...`, `bios_sign_id_...`).
+    // slice F (`tsc_reads_the_rdtsc_source_...`, `platform_id_...`, `bios_sign_id_...`); IA32_MTRRCAP
+    // (0xFE), IA32_MCG_CAP (0x179), the MTRR pairs (0x200, 0x201) and IA32_MTRR_DEF_TYPE (0x2FF) in
+    // slice I (`mtrr_...`, `mca_...`). The MSRs that the declared MTRR/MCA capabilities say do not
+    // exist stay unknown: IA32_MCG_CTL (0x17B, MCG_CTL_P = 0), the ninth variable pair (0x210,
+    // VCNT = 8), IA32_MC0_CTL2 (0x280, MCG_CMCI_P = 0), the fifth bank (0x410, Count = 4) and the
+    // index between the fixed-range MTRRs (0x251).
     let unknown: [u32; 21] = [
         0x0,
         0x1c,
-        0xfe,
         0x3a,
         0x87,
         0x173,
         0x177,
-        0x179,
+        0x17b,
         0x19a,
         0x1a1,
         0x1b0,
-        0x200,
-        0x201,
+        0x210,
+        0x251,
         0x276,
         0x278,
-        0x2ff,
+        0x280,
+        0x410,
         0x6e0,
         0x802,
         0xc000_0085,
@@ -842,11 +849,34 @@ fn prefixed_and_other_forms_keep_their_refusal() {
     }
 }
 
+/// CPL3 comes first: every class of index — cell-owned, the read-only MSRs of rule R3 (S7-32 slice
+/// T), the absent ones of R1/R2 and the undecided stops of M1 — is #GP(0) at CPL3, with and without
+/// the stop option.
 #[test]
 fn every_access_at_cpl3_is_gp0_without_change() {
     let cells = Cells::new();
-    let set = cells.windows();
-    for index in [IA32_PAT, IA32_LSTAR, IA32_EFER, IA32_APIC_BASE, 0x10] {
+    for (set, index) in [
+        cells.windows(),
+        cells.windows().with_msr_windows_unknown_as_stop(),
+    ]
+    .iter()
+    .flat_map(|set| {
+        [
+            IA32_PAT,
+            IA32_LSTAR,
+            IA32_EFER,
+            IA32_APIC_BASE,
+            0x10,
+            0x60d,
+            0x606,
+            0x3fa,
+            0x800,
+            0x4000_0000,
+            0x1,
+            0xdead_0000,
+        ]
+        .map(|index| (set, index))
+    }) {
         for code in [RDMSR, WRMSR] {
             let mut state = user_state();
             state.gpr[Register::Rcx as usize] = u64::from(index);
@@ -1085,4 +1115,474 @@ fn the_decision_table_matches_the_documented_rules() {
     );
     // Indexes outside the cell-owned list have no decision here.
     assert_eq!(windows_msr_write_decision(IA32_EFER, 0, 0), Unsupported);
+}
+
+// ---- S7-32 slice I: the MTRR and MCA files of the Windows member. Expected values by hand from
+// the Intel SDM (Vol. 4 Table 2-2: IA32_MTRRCAP FEH, IA32_MTRR_PHYSBASEn/PHYSMASKn 200H.., the
+// fixed-range MTRRs 250H/258H/259H/268H..26FH, IA32_MTRR_DEF_TYPE 2FFH, IA32_MCG_CAP 179H,
+// IA32_MCG_STATUS 17AH, IA32_MCi_CTL/STATUS/ADDR/MISC 400H + 4i; Vol. 3A "Memory Type Range
+// Registers (MTRRs)": field layout, valid memory types 0, 1, 4, 5, 6, MTRRs disabled after reset;
+// Vol. 3B "Machine-Check MSRs": STATUS/ADDR/MISC are cleared by writing 0s, writing 1s is #GP). ----
+
+use od_isa::msr::{McaState, MtrrState};
+
+const IA32_MTRRCAP: u32 = 0xfe;
+const IA32_MTRR_DEF_TYPE: u32 = 0x2ff;
+const IA32_MCG_CAP: u32 = 0x179;
+const IA32_MCG_STATUS: u32 = 0x17a;
+
+/// One access in a Windows set with the MTRR and MCA files.
+fn file_access(
+    mtrr: &Cell<MtrrState>,
+    mca: &Cell<McaState>,
+    code: [u8; 2],
+    index: u32,
+    value: u64,
+) -> (Cpl0ProfileSetResult, LongModeState, LongModeState) {
+    let cells = Cells::new();
+    let set = cells.windows().with_msr_mtrr(mtrr).with_msr_mca(mca);
+    access(&set, code, index, value)
+}
+
+/// A retired `RDMSR` returns `value` in EDX:EAX (upper halves of RAX/RDX cleared) and changes
+/// nothing but RAX, RDX and RIP.
+fn assert_read(
+    result: &Cpl0ProfileSetResult,
+    before: &LongModeState,
+    after: &LongModeState,
+    value: u64,
+    label: &str,
+) {
+    assert_eq!(
+        result.instructions_executed, 1,
+        "{label}: {:?}",
+        result.exit
+    );
+    let mut expected = before.clone();
+    expected.gpr[Register::Rax as usize] = value & 0xffff_ffff;
+    expected.gpr[Register::Rdx as usize] = value >> 32;
+    expected.rip += 2;
+    assert_eq!(after, &expected, "{label}");
+}
+
+#[test]
+fn mtrr_file_reports_its_capabilities_and_is_disabled_at_power_up() {
+    let (mtrr, mca) = (
+        Cell::new(MtrrState::default()),
+        Cell::new(McaState::default()),
+    );
+    // VCNT = 8, FIX (bit 8), WC (bit 10); no SMRR.
+    let (result, before, after) = file_access(&mtrr, &mca, RDMSR, IA32_MTRRCAP, 0);
+    assert_read(&result, &before, &after, 0x508, "IA32_MTRRCAP");
+    // E = 0 (and the rest 0) in DEF_TYPE, V = 0 in every PHYSMASK; the fixed ranges read 0.
+    for index in [
+        IA32_MTRR_DEF_TYPE,
+        0x200,
+        0x201,
+        0x20e,
+        0x20f,
+        0x250,
+        0x258,
+        0x259,
+        0x268,
+        0x26f,
+    ] {
+        let (result, before, after) = file_access(&mtrr, &mca, RDMSR, index, 0);
+        assert_read(&result, &before, &after, 0, &format!("{index:#x}"));
+    }
+}
+
+#[test]
+fn mtrr_file_takes_valid_values_and_reads_them_back() {
+    let (mtrr, mca) = (
+        Cell::new(MtrrState::default()),
+        Cell::new(McaState::default()),
+    );
+    // The firmware's layout: WB by default with E = 1, the 128 MiB below 4 GiB UC; one fixed range
+    // of each width with every valid type (UC 0, WC 1, WT 4, WP 5, WB 6).
+    let writes: [(u32, u64); 9] = [
+        (0x200, 0x0000_0000_f800_0000),
+        (0x201, 0x0000_000f_f800_0800),
+        (0x20e, 0x0000_000f_ffff_f006),
+        (0x20f, 0x0000_000f_ffff_f800),
+        (0x250, 0x0606_0606_0606_0606),
+        (0x258, 0x0001_0405_0600_0104),
+        (0x26f, 0x0505_0505_0404_0101),
+        (IA32_MTRR_DEF_TYPE, 0xc06),
+        (IA32_MTRR_DEF_TYPE, 0x806),
+    ];
+    for (index, value) in writes {
+        let (result, before, after) = file_access(&mtrr, &mca, WRMSR, index, value);
+        assert_eq!(
+            result.instructions_executed, 1,
+            "{index:#x}: {:?}",
+            result.exit
+        );
+        let mut expected = before.clone();
+        expected.rip += 2;
+        assert_eq!(after, expected, "WRMSR {index:#x} changes only RIP");
+        let (result, before, after) = file_access(&mtrr, &mca, RDMSR, index, 0);
+        assert_read(&result, &before, &after, value, &format!("{index:#x}"));
+    }
+    assert_eq!(mtrr.get().def_type(), 0x806);
+    assert_eq!(mtrr.get().variable_pair(0), (0xf800_0000, 0xf_f800_0800));
+    assert_eq!(mtrr.get().variable_pair(7), (0xf_ffff_f006, 0xf_ffff_f800));
+    // The other pairs keep their power-up value.
+    assert_eq!(mtrr.get().variable_pair(1), (0, 0));
+}
+
+#[test]
+fn mtrr_reserved_bits_reserved_types_and_the_capability_register_are_gp0_without_change() {
+    let mut programmed = MtrrState::default();
+    assert!(programmed.write(IA32_MTRR_DEF_TYPE, 0x806).is_some());
+    assert!(programmed.write(0x201, 0xf_f800_0800).is_some());
+    let cases: &[(u32, u64, &str)] = &[
+        (IA32_MTRRCAP, 0x508, "read-only IA32_MTRRCAP"),
+        (IA32_MTRRCAP, 0, "read-only IA32_MTRRCAP"),
+        (IA32_MTRR_DEF_TYPE, 0x906, "DEF_TYPE bit 8"),
+        (IA32_MTRR_DEF_TYPE, 0x1806, "DEF_TYPE bit 12"),
+        (IA32_MTRR_DEF_TYPE, 1 << 63 | 0x806, "DEF_TYPE bit 63"),
+        (IA32_MTRR_DEF_TYPE, 0x802, "DEF_TYPE type 2"),
+        (IA32_MTRR_DEF_TYPE, 0x803, "DEF_TYPE type 3"),
+        (IA32_MTRR_DEF_TYPE, 0x807, "DEF_TYPE type 7"),
+        (IA32_MTRR_DEF_TYPE, 0x8ff, "DEF_TYPE type 0xFF"),
+        (0x200, 0xf800_0100, "PHYSBASE bit 8"),
+        (0x200, 0xf800_0800, "PHYSBASE bit 11"),
+        (0x200, 1 << 36, "PHYSBASE above MAXPHYADDR 36"),
+        (0x200, 0xf800_0002, "PHYSBASE type 2"),
+        (0x200, 0xf800_0010, "PHYSBASE type 0x10"),
+        (0x201, 0xf_f800_0801, "PHYSMASK bit 0"),
+        (0x201, 0xf_f800_0c00, "PHYSMASK bit 10"),
+        (0x201, 0x1f_f800_0800, "PHYSMASK above MAXPHYADDR 36"),
+        (0x250, 0x0206_0606_0606_0606, "FIX64K byte 7 type 2"),
+        (0x26b, 0x0000_0000_0000_0007, "FIX4K byte 0 type 7"),
+    ];
+    for &(index, value, label) in cases {
+        let (mtrr, mca) = (Cell::new(programmed), Cell::new(McaState::default()));
+        let (result, before, after) = file_access(&mtrr, &mca, WRMSR, index, value);
+        assert_gp0_unchanged(&result, &before, &after, label);
+        assert_eq!(mtrr.get(), programmed, "{label}");
+    }
+}
+
+#[test]
+fn mca_file_reports_four_banks_and_keeps_only_the_enables_and_mcg_status() {
+    let (mtrr, mca) = (
+        Cell::new(MtrrState::default()),
+        Cell::new(McaState::default()),
+    );
+    // Count = 4; MCG_CTL_P, MCG_EXT_P, MCG_CMCI_P, MCG_TES_P, MCG_SER_P, MCG_LMCE_P are 0.
+    let (result, before, after) = file_access(&mtrr, &mca, RDMSR, IA32_MCG_CAP, 0);
+    assert_read(&result, &before, &after, 4, "IA32_MCG_CAP");
+    for index in [IA32_MCG_STATUS, 0x400, 0x401, 0x402, 0x403, 0x40c, 0x40f] {
+        let (result, before, after) = file_access(&mtrr, &mca, RDMSR, index, 0);
+        assert_read(&result, &before, &after, 0, &format!("power-up {index:#x}"));
+    }
+    // What an OS writes when it enables MCA: every bank's CTL to all 1s, every STATUS to 0, and
+    // MCG_STATUS back to 0 after an #MC (here: the three defined bits, then 0).
+    let writes: [(u32, u64, u64); 9] = [
+        (0x400, u64::MAX, u64::MAX),
+        (0x404, 0x1234_5678_9abc_def0, 0x1234_5678_9abc_def0),
+        (0x40c, u64::MAX, u64::MAX),
+        (0x401, 0, 0),
+        (0x40d, 0, 0),
+        (0x402, 0, 0),
+        (0x40f, 0, 0),
+        (IA32_MCG_STATUS, 0b111, 0b111),
+        (IA32_MCG_STATUS, 0, 0),
+    ];
+    for (index, value, read_back) in writes {
+        let (result, before, after) = file_access(&mtrr, &mca, WRMSR, index, value);
+        assert_eq!(
+            result.instructions_executed, 1,
+            "{index:#x}: {:?}",
+            result.exit
+        );
+        assert_eq!(after.rip, before.rip + 2);
+        let (result, before, after) = file_access(&mtrr, &mca, RDMSR, index, 0);
+        assert_read(&result, &before, &after, read_back, &format!("{index:#x}"));
+    }
+    assert_eq!(mca.get().bank_ctl(0), u64::MAX);
+    assert_eq!(mca.get().bank_ctl(1), 0x1234_5678_9abc_def0);
+    assert_eq!(mca.get().bank_ctl(2), 0);
+    assert_eq!(mca.get().bank_ctl(3), u64::MAX);
+}
+
+#[test]
+fn mca_writes_the_sdm_does_not_define_for_this_cpu_are_gp0_without_change() {
+    let mut programmed = McaState::default();
+    assert!(programmed.write(0x400, u64::MAX).is_some());
+    assert!(programmed.write(IA32_MCG_STATUS, 0b100).is_some());
+    let cases: &[(u32, u64, &str)] = &[
+        (IA32_MCG_CAP, 4, "read-only IA32_MCG_CAP"),
+        (IA32_MCG_CAP, 0, "read-only IA32_MCG_CAP"),
+        (
+            IA32_MCG_STATUS,
+            0b1000,
+            "MCG_STATUS LMCE_S without MCG_LMCE_P",
+        ),
+        (IA32_MCG_STATUS, 1 << 63, "MCG_STATUS reserved bit 63"),
+        (0x401, 1, "MC0_STATUS non-zero"),
+        (0x401, 1 << 63, "MC0_STATUS VAL"),
+        (0x40e, 0x1000, "MC3_ADDR non-zero"),
+        (0x403, u64::MAX, "MC0_MISC non-zero"),
+    ];
+    for &(index, value, label) in cases {
+        let (mtrr, mca) = (Cell::new(MtrrState::default()), Cell::new(programmed));
+        let (result, before, after) = file_access(&mtrr, &mca, WRMSR, index, value);
+        assert_gp0_unchanged(&result, &before, &after, label);
+        assert_eq!(mca.get(), programmed, "{label}");
+    }
+}
+
+/// Without their cells the indexes of the two files are explicit stops (like IA32_BIOS_SIGN_ID),
+/// at CPL3 they are #GP(0) like every MSR, and the Windows list knows them.
+#[test]
+fn mtrr_and_mca_indexes_without_their_cells_stop_and_are_gp0_at_cpl3() {
+    let indexes = [
+        IA32_MTRRCAP,
+        IA32_MTRR_DEF_TYPE,
+        0x200,
+        0x26f,
+        IA32_MCG_CAP,
+        IA32_MCG_STATUS,
+        0x400,
+        0x40f,
+    ];
+    let cells = Cells::new();
+    let set = cells.windows();
+    for index in indexes {
+        assert!(windows_msr_is_known(index), "{index:#x}");
+        for code in [RDMSR, WRMSR] {
+            let (result, before, after) = access(&set, code, index, 0);
+            assert!(
+                matches!(exit(&result), RunExit::Unsupported { .. }),
+                "{code:02x?} {index:#x}: {:?}",
+                result.exit
+            );
+            assert_eq!(result.instructions_executed, 0);
+            assert_eq!(after, before);
+        }
+    }
+    let (mtrr, mca) = (
+        Cell::new(MtrrState::default()),
+        Cell::new(McaState::default()),
+    );
+    let set = cells.windows().with_msr_mtrr(&mtrr).with_msr_mca(&mca);
+    for index in indexes {
+        for code in [RDMSR, WRMSR] {
+            let mut state = user_state();
+            state.gpr[Register::Rcx as usize] = u64::from(index);
+            let before = state.clone();
+            let mut memory = Memory::code(&code);
+            let result = run_with_cpl3_profile_set(
+                &mut state,
+                &mut memory,
+                config(PrivilegeLevel::Ring3, 1),
+                od_isa::INTEGER_FLAGS,
+                &set,
+                None,
+                || false,
+            )
+            .unwrap();
+            assert_gp0_unchanged(
+                &result,
+                &before,
+                &state,
+                &format!("CPL3 {code:02x?} {index:#x}"),
+            );
+        }
+    }
+    assert_eq!(
+        (mtrr.get(), mca.get()),
+        (MtrrState::default(), McaState::default())
+    );
+}
+
+/// The index list of rules R1 and R2 (S7-32 slice T), every row and the edges of the two ranges.
+fn slice_t_absent_indexes() -> Vec<u32> {
+    let mut indexes: Vec<u32> = WINDOWS_MSR_ABSENT_BY_CPUID
+        .iter()
+        .map(|(index, _)| *index)
+        .chain(WINDOWS_MSR_ABSENT_UNDEFINED.iter().copied())
+        .collect();
+    indexes.extend([
+        0x800,
+        0x80b,
+        0x830,
+        0x844,
+        0x8ff,
+        0x4000_0000,
+        0x4000_0020,
+        0x4000_ffff,
+    ]);
+    indexes
+}
+
+/// S7-32 slice T, rules R1/R2 (ADR-0013 addendum «срез T»): an MSR the virtual CPU does not have is
+/// #GP(0) for RDMSR and WRMSR without a state change, also with the stop option of decision M1.
+#[test]
+fn slice_t_absent_msrs_are_gp0_also_with_the_stop_option() {
+    let cells = Cells::new();
+    for set in [
+        cells.windows(),
+        cells.windows().with_msr_windows_unknown_as_stop(),
+    ] {
+        for index in slice_t_absent_indexes() {
+            assert!(windows_msr_absent(index), "{index:#x}");
+            for (code, name) in [(RDMSR, "rdmsr"), (WRMSR, "wrmsr")] {
+                let (result, before, after) = access(&set, code, index, 0x1234_5678);
+                assert_gp0_unchanged(&result, &before, &after, &format!("{name} {index:#x}"));
+            }
+        }
+    }
+}
+
+/// The edges of the ranges and the neighbours of listed indexes stay undecided: a stop with the
+/// option (M1), as before the slice. The AMD MSRs are a list, not a range.
+#[test]
+fn slice_t_undecided_neighbours_stay_a_stop() {
+    let cells = Cells::new();
+    let set = cells.windows().with_msr_windows_unknown_as_stop();
+    for index in [
+        0x7ffu32,
+        0x900,
+        0x3fff_ffff,
+        0x4001_0000,
+        0xc001_0000,
+        0xc001_0016,
+        0x3fb,
+        0x62f,
+        0x633,
+        0x1,
+        0x3a,
+        0x79,
+        0x199,
+        0x1d9,
+    ] {
+        assert!(!windows_msr_absent(index), "{index:#x}");
+        for code in [RDMSR, WRMSR] {
+            let (result, before, after) = access(&set, code, index, 0);
+            assert!(
+                matches!(exit(&result), RunExit::Unsupported { .. }),
+                "{code:02x?} {index:#x}: {:?}",
+                result.exit
+            );
+            assert_eq!(after, before);
+        }
+    }
+}
+
+/// S7-32 slice T, rule R3: the read-only MSRs of the Tremont set (SDM Vol. 4 Table 2-12) read their
+/// value into EDX:EAX (upper halves cleared, RCX and the rest unchanged); a WRMSR is #GP(0) (R/O).
+#[test]
+fn slice_t_read_only_msrs_read_their_value_and_a_write_is_gp0() {
+    let expected: [(u32, u64); 9] = [
+        (0x60d, 0),
+        (0x3f8, 0),
+        (0x3f9, 0),
+        (0x632, 0),
+        (0x611, 0),
+        (0x619, 0),
+        (0x639, 0),
+        (0x641, 0),
+        (0x606, 0x000a_0e08),
+    ];
+    let cells = Cells::new();
+    for set in [
+        cells.windows(),
+        cells.windows().with_msr_windows_unknown_as_stop(),
+    ] {
+        for (index, value) in expected {
+            assert_eq!(
+                windows_msr_read_only_value(index),
+                Some(value),
+                "{index:#x}"
+            );
+            assert!(windows_msr_is_known(index));
+            let (result, before, after) = access(&set, RDMSR, index, 0);
+            assert_eq!(result.instructions_executed, 1, "{index:#x}");
+            assert_eq!(after.gpr[Register::Rax as usize], value & 0xffff_ffff);
+            assert_eq!(after.gpr[Register::Rdx as usize], value >> 32);
+            let mut rest = after.clone();
+            rest.gpr[Register::Rax as usize] = before.gpr[Register::Rax as usize];
+            rest.gpr[Register::Rdx as usize] = before.gpr[Register::Rdx as usize];
+            rest.rip = before.rip;
+            assert_eq!(rest, before, "{index:#x}");
+            // A write of any value — 0, the value read, all ones — is #GP(0) without a change.
+            for written in [0, value, u64::MAX] {
+                let (result, before, after) = access(&set, WRMSR, index, written);
+                assert_gp0_unchanged(
+                    &result,
+                    &before,
+                    &after,
+                    &format!("wrmsr {index:#x} {written:#x}"),
+                );
+            }
+        }
+    }
+}
+
+/// S7-32 slice T, rule R1 against the profile itself: for every row every alternative of the CPUID
+/// condition (SDM Table 2-2, any of) is false on `OdX8664V2Windows`. A leaf above the maximum basic
+/// or extended leaf is asserted to read four zeros through the profile itself (not skipped); then
+/// the masked register is 0. The x2APIC range rests on CPUID.01H:ECX[21].
+#[test]
+fn slice_t_every_r1_condition_is_undeclared_by_the_windows_cpuid() {
+    let profile = CpuidProfile::OdX8664V2Windows;
+    let max_basic = profile.query(0, 0).eax;
+    let max_extended = profile.query(0x8000_0000, 0).eax;
+    assert_eq!(max_basic, 6);
+    let mut alternatives = 0;
+    for (index, condition) in WINDOWS_MSR_ABSENT_BY_CPUID {
+        assert!(!condition.is_empty(), "{index:#x}: an empty condition");
+        for alternative in condition.iter() {
+            let result = profile.query(alternative.leaf, alternative.subleaf);
+            let above_maximum = if alternative.leaf >= 0x8000_0000 {
+                alternative.leaf > max_extended
+            } else {
+                alternative.leaf > max_basic
+            };
+            if above_maximum {
+                assert_eq!(
+                    [result.eax, result.ebx, result.ecx, result.edx],
+                    [0; 4],
+                    "{index:#x}: leaf {:#x} above the maximum must read zeros",
+                    alternative.leaf
+                );
+            }
+            let register =
+                [result.eax, result.ebx, result.ecx, result.edx][alternative.register as usize];
+            assert_eq!(
+                register & alternative.mask,
+                0,
+                "{index:#x}: {alternative:?} is declared"
+            );
+            alternatives += 1;
+        }
+    }
+    assert!(
+        alternatives > WINDOWS_MSR_ABSENT_BY_CPUID.len(),
+        "the «or» rows"
+    );
+    assert_eq!(profile.query(1, 0).ecx >> 21 & 1, 0, "x2APIC");
+}
+
+/// The two decisions never meet: no index is both absent (#GP) and modelled.
+#[test]
+fn slice_t_absent_and_known_are_disjoint() {
+    let ranges = [
+        0..0x2000u32,
+        0x4000_0000..0x4001_0000,
+        0xc000_0000..0xc000_2000,
+        0xc001_0000..0xc001_2000,
+    ];
+    for range in ranges {
+        for index in range {
+            assert!(
+                !(windows_msr_absent(index) && windows_msr_is_known(index)),
+                "{index:#x}"
+            );
+        }
+    }
 }

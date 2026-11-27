@@ -11,6 +11,7 @@ mod audio_sink;
 mod bus;
 mod clock_owner;
 mod console_output_context;
+mod cr0_journal;
 mod crc32;
 mod diagnostic_vcpu;
 mod display_device;
@@ -35,6 +36,7 @@ mod lapic_irq_source;
 mod linux_boot;
 mod linux_boot_params;
 mod linux_checkpoints;
+mod msr_gp_journal;
 pub use linux_checkpoints::{
     CALL_TRACE_MAX_ENTRIES, CallTraceEntry, CallTraceReport, CallTraceTarget,
 };
@@ -149,10 +151,12 @@ pub use audio_sink::{
     AUDIO_SAMPLE_RATE_HZ, AudioBlock, AudioSink, AudioWriteResult,
 };
 pub use bus::{
-    AccessWidth, BusAccessError, BusBuildError, BusDevice, DeviceAccess, DeviceError,
-    DisplayBindingError, FramebufferBinding, IoSpace, MachineBus, MmioBinding, PortAddress,
-    PortRange, PortRegionBinding, TrackedCodePatchError, TrackedCodeSnapshot,
-    TrackedCodeSnapshotError, TrackedCrossPageCodeSnapshot,
+    AccessWidth, BusAccessError, BusBuildError, BusDevice, DEVICE_ERROR_LOG_GROUP_LIMIT,
+    DeviceAccess, DeviceError, DeviceErrorDirection, DeviceErrorGroup, DeviceErrorKey,
+    DeviceErrorKind, DeviceErrorLog, DeviceErrorLogReport, DeviceErrorLogStop, DisplayBindingError,
+    FramebufferBinding, IoSpace, MachineBus, MmioBinding, PortAddress, PortRange,
+    PortRegionBinding, TrackedCodePatchError, TrackedCodeSnapshot, TrackedCodeSnapshotError,
+    TrackedCrossPageCodeSnapshot,
 };
 pub use net_backend::{
     Dropped, FrameQueue, NET_MAX_FRAME, NET_MIN_FRAME, NET_RX_QUEUE_LIMIT, NET_TX_QUEUE_LIMIT,
@@ -257,11 +261,11 @@ pub use linux_direct::{
     LinuxInterleavedRunReport, LinuxInterleavedVcpu, LinuxParallelRunReport, LinuxStopInputs,
     LinuxStopRecord, LinuxThreadedOptions, LinuxThreadedRunReport, LinuxVcpuRunMode,
     LinuxVcpuRunState, SYSCALL_JOURNAL_CAPACITY, SyscallJournal, SyscallJournalEntry, UnifiedGuest,
-    UnsupportedMsr, load_linux_direct_board, load_linux_direct_board_with_nvme,
-    load_linux_direct_board_with_nvme_and_vcpus, load_linux_direct_board_with_vcpus,
-    run_firmware_unified, run_firmware_unified_guest, run_firmware_unified_marked,
-    run_firmware_unified_profiled, run_firmware_unified_traced, run_linux_direct_board,
-    run_linux_direct_board_set, run_linux_direct_board_set_observed,
+    UnifiedGuestCellSeed, UnifiedGuestCpl0Cells, UnsupportedMsr, load_linux_direct_board,
+    load_linux_direct_board_with_nvme, load_linux_direct_board_with_nvme_and_vcpus,
+    load_linux_direct_board_with_vcpus, run_firmware_unified, run_firmware_unified_guest,
+    run_firmware_unified_marked, run_firmware_unified_profiled, run_firmware_unified_traced,
+    run_linux_direct_board, run_linux_direct_board_set, run_linux_direct_board_set_observed,
     run_linux_direct_board_set_user_mode, run_linux_direct_board_set_user_mode_interleaved,
     run_linux_direct_board_set_user_mode_parallel, run_linux_direct_board_set_user_mode_threaded,
     run_linux_direct_board_set_user_mode_with_delay_tsc_summary,
@@ -320,12 +324,14 @@ pub use firmware_board::{
     QuantumProgress, firmware_handoff_block, load_firmware_image,
 };
 
+pub use cr0_journal::{Cr0Journal, Cr0JournalEntry, Cr0WriteOutcome};
 pub use identity_memory_adapter::{DiagnosticFlatAccess, IdentityMemoryAdapter};
 pub use io_apic::{IO_APIC_MMIO_BASE, IO_APIC_MMIO_SIZE, IoApic, IoApicHandle};
 pub use local_apic::{
     InterruptAcknowledge, LOCAL_APIC_MMIO_BASE, LOCAL_APIC_MMIO_SIZE, LocalApic, LocalApicHandle,
     step_apic_base_msr, step_local_apic_cr8,
 };
+pub use msr_gp_journal::{MsrGpEntry, MsrGpJournal};
 
 pub use page_walk::pae::{
     PaeAccessRequest, PaeConfigError, PaeOperandOperation, PaePageSize, PaeProbeConfig,
@@ -379,10 +385,10 @@ pub use paged_exception_delivery::{
     step_paged_iretq_and_user_load, step_paged_iretq_to_cpl3, step_paged_syscall_profile,
 };
 pub use paged_memory_adapter::{
-    PagedAtomicOperand, PagedCpl0ExceptionFailure, PagedDwordStoreStepReport, PagedInvlpgStepError,
-    PagedInvlpgStepReport, PagedMovCr0StepReport, PagedMovCr3StepError, PagedMovCr3StepReport,
-    PagedMovMemoryAdapter, PagedMovMemoryScope, PagedMovStepError, PagedMovStepReport,
-    PagedMovStoreScope, PagedStateOpStepReport, PagedStoreRefusal, deliver_host_native_fault,
+    NativeFaultDelivery, PagedAtomicOperand, PagedCpl0ExceptionFailure, PagedDwordStoreStepReport,
+    PagedInvlpgStepError, PagedInvlpgStepReport, PagedMovCr0StepReport, PagedMovCr3StepError,
+    PagedMovCr3StepReport, PagedMovMemoryAdapter, PagedMovMemoryScope, PagedMovStepError,
+    PagedMovStepReport, PagedMovStoreScope, PagedStateOpStepReport, PagedStoreRefusal,
     locate_paged_atomic_operand, step_paged_hlt, step_paged_invlpg, step_paged_mov,
     step_paged_mov_2m_ram, step_paged_mov_cr0_wp, step_paged_mov_cr3_wp, step_paged_mov_dword_read,
     step_paged_mov_dword_store, step_paged_mov_word_read,

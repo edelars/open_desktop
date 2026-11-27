@@ -1070,6 +1070,18 @@ impl ConditionCode {
     }
 }
 
+/// The layout of the 512-byte FXSAVE area of a 64-bit-mode FXSAVE/FXRSTOR (Intel SDM Rev. 093,
+/// Vol. 2A FXSAVE, Tables 3-48 and 3-49; Vol. 1 §8.1.8 and §10.5.1, Table 10-2). Both layouts hold FCW, FSW, the
+/// abridged FTW, FOP, MXCSR, MXCSR_MASK, ST0-7 and XMM0-15 at the same offsets; they differ in
+/// bytes 8..24.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FxsaveLayout {
+    /// REX.W = 0 (`FXSAVE`/`FXRSTOR`): FIP[31:0] at 8, FCS at 12, FDP[31:0] at 16, FDS at 20.
+    Plain,
+    /// REX.W = 1 (`FXSAVE64`/`FXRSTOR64`): the 64-bit FIP at 8 and FDP at 16, no selectors.
+    Long64,
+}
+
 /// S7-32: the carry-flag instructions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CarryFlagOp {
@@ -2030,6 +2042,22 @@ pub enum Operation {
     Fxrstor64RipRelative(MemoryOperand),
     /// Exact Linux `48 0F AE 0F` FXRSTOR64 `[RDI]` form.
     Fxrstor64Rdi(MemoryOperand),
+    /// S7-32 (ISA batch W4): `NP [REX.W] 0F AE /0` FXSAVE/FXSAVE64 m512byte at any memory operand
+    /// the exact forms above do not claim: any base, index, scale and displacement, RIP-relative,
+    /// REX.R/X/B, `67`, a null segment override and (through the segment-override fallback) FS/GS.
+    /// `layout` is [`FxsaveLayout::Long64`] with REX.W, [`FxsaveLayout::Plain`] without. Decoded
+    /// only by the fallback `decode_s7_32_system`; executed by the FP member of the CPL0 set (at
+    /// CPL0 and, under the CPL3 entry, at CPL3), like the exact forms.
+    Fxsave {
+        area: MemoryOperand,
+        layout: FxsaveLayout,
+    },
+    /// S7-32 (ISA batch W4): `NP [REX.W] 0F AE /1` FXRSTOR/FXRSTOR64 m512byte, the forms of
+    /// [`Operation::Fxsave`].
+    Fxrstor {
+        area: MemoryOperand,
+        layout: FxsaveLayout,
+    },
     /// Local-only legacy `0F 10/11 /r` MOVUPS XMM-to-XMM register form.
     MovupsRegister {
         destination: u8,
@@ -3382,6 +3410,19 @@ pub enum Operation {
     FistM32IntRax,
     /// Bare `DB 00` FILD dword integer at [RAX], bounded stack-push profile.
     FildM32IntRax,
+    /// S7-32 (ISA batch W4): `[REX] DB /0` FILD m32int at any memory operand without a segment
+    /// override (the exact `[RAX]` form stays [`Operation::FildM32IntRax`]). Decoded only by the
+    /// fallback `decode_s7_32_x87`; executed only by the FP member of the CPL0 set at CPL0.
+    FildM32Int {
+        source: MemoryOperand,
+    },
+    /// S7-32 (ISA batch W4): `[REX] DD /6` FNSAVE m108byte (the 32-bit protected-mode image) at any
+    /// memory operand without a segment override (the exact `[RAX]` form stays
+    /// [`Operation::FnsaveRax`]; the FP member of the CPL0 set runs both through one executor).
+    /// Decoded only by `decode_s7_32_x87`; executed only by the FP member of the CPL0 set at CPL0.
+    FnsaveMemory {
+        destination: MemoryOperand,
+    },
     /// Bare `DF 00` FILD word integer at [RAX], bounded stack-push profile.
     FildM16IntRax,
     /// Bare `DF 28` FILD qword integer at [RAX], bounded stack-push profile.
@@ -3575,6 +3616,12 @@ pub enum Operation {
     RepScas {
         size: OperandSize,
     },
+    /// S7-32 slice S: one bounded invocation of long-mode REPNE SCAS (address size 64) at the
+    /// selected width; the `67` spellings are [`Self::RepneScasbAddr32`] and
+    /// [`Self::RepneScasWdqAddr32`].
+    RepneScas {
+        size: OperandSize,
+    },
     /// Bounded Long64 REPNE SCASB with address-size 32; continuation is explicit.
     RepneScasbAddr32,
     /// Bounded Long64 REPNE SCASW/D/Q with address-size 32.
@@ -3684,10 +3731,21 @@ pub enum Operation {
         condition: ConditionCode,
         displacement: i32,
     },
-    /// Decode-only S6-08 form of the bare Long64 `E2 cb` LOOP instruction.
-    /// The displacement is signed; execution remains unsupported until a
-    /// guest profile owns RCX decrement/branch semantics.
+    /// `E2 cb` LOOP (S6-08 decode form; since S7-32 slice S executed by the CPL0 set at CPL0). The
+    /// displacement is signed; the counter is RCX, or ECX with `67` (`Instruction::address_size`).
     Loop {
+        displacement: i8,
+    },
+    /// S7-32 slice S: `E1 cb` LOOPE/LOOPZ (counter as [`Self::Loop`]; branch also needs ZF = 1).
+    Loope {
+        displacement: i8,
+    },
+    /// S7-32 slice S: `E0 cb` LOOPNE/LOOPNZ (counter as [`Self::Loop`]; branch also needs ZF = 0).
+    Loopne {
+        displacement: i8,
+    },
+    /// S7-32 slice S: `E3 cb` JRCXZ, or JECXZ with `67`: branch when the counter is 0.
+    Jrcxz {
         displacement: i8,
     },
     /// SETcc stores one condition result byte into a register or memory. The raw
@@ -3939,7 +3997,11 @@ impl Instruction {
                 defined: crate::ARITHMETIC_FLAGS,
                 undefined: 0,
             },
-            Operation::RepScas { .. } => FlagEffects {
+            // S7-32 slice S: REPNE SCAS in every spelling, as REPE SCAS and the REPNE CMPS forms.
+            Operation::RepScas { .. }
+            | Operation::RepneScas { .. }
+            | Operation::RepneScasbAddr32
+            | Operation::RepneScasWdqAddr32 { .. } => FlagEffects {
                 defined: crate::ARITHMETIC_FLAGS,
                 undefined: 0,
             },
@@ -4932,7 +4994,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                         | 0xe6
                 ))
             || matches!((opcode.map, opcode.byte),
-            (OpcodeMap::Primary, 0x50..=0x5f | 0x68 | 0x6a | 0x69 | 0x6b | 0x70..=0x7f | 0x8c | 0x8e | 0x8f | 0x9b | 0x9c | 0x9d | 0x9e | 0x9f | 0x98 | 0x99 | 0xb0..=0xbf | 0x84..=0x8b | 0x8d | 0x90..=0x97 | 0xa0..=0xa7 | 0xa8 | 0xa9 | 0xaa | 0xab | 0xac | 0xad | 0xae | 0xaf | 0xc0 | 0xc1 | 0xc2 | 0xc3 | 0xc9 | 0xcb | 0xcc | 0xcf | 0xd0..=0xd3 | 0xd8 | 0xd9 | 0xda | 0xdb | 0xdc | 0xdd | 0xde | 0xdf | 0xc6 | 0xc7 | 0x63 | 0xe2 | 0xe4 | 0xe6 | 0xe8 | 0xe9 | 0xeb | 0xec | 0xed | 0xee | 0xef | 0x80 | 0x81 | 0x83 | 0xfe | 0xff | 0xf4 | 0xf6 | 0xf7 | 0xfa | 0xfb | 0xfc | 0xfd)
+            (OpcodeMap::Primary, 0x50..=0x5f | 0x68 | 0x6a | 0x69 | 0x6b | 0x70..=0x7f | 0x8c | 0x8e | 0x8f | 0x9b | 0x9c | 0x9d | 0x9e | 0x9f | 0x98 | 0x99 | 0xb0..=0xbf | 0x84..=0x8b | 0x8d | 0x90..=0x97 | 0xa0..=0xa7 | 0xa8 | 0xa9 | 0xaa | 0xab | 0xac | 0xad | 0xae | 0xaf | 0xc0 | 0xc1 | 0xc2 | 0xc3 | 0xc9 | 0xcb | 0xcc | 0xcf | 0xd0..=0xd3 | 0xd8 | 0xd9 | 0xda | 0xdb | 0xdc | 0xdd | 0xde | 0xdf | 0xc6 | 0xc7 | 0x63 | 0xe0..=0xe3 | 0xe4 | 0xe6 | 0xe8 | 0xe9 | 0xeb | 0xec | 0xed | 0xee | 0xef | 0x80 | 0x81 | 0x83 | 0xfe | 0xff | 0xf4 | 0xf6 | 0xf7 | 0xfa | 0xfb | 0xfc | 0xfd)
                 | (OpcodeMap::Escape0f, 0x00 | 0x0d | 0x10 | 0x12 | 0x16 | 0x23 | 0x11 | 0x28 | 0x29 | 0x40..=0x4f | 0x52 | 0x53 | 0x54..=0x57 | 0x58 | 0x59 | 0x5a | 0x5c | 0x5d | 0x5e | 0x60 | 0x61 | 0x62 | 0x63 | 0x64 | 0x65 | 0x66 | 0x67 | 0x68 | 0x69 | 0x6a | 0x6b | 0x6c | 0x6d | 0x6e | 0x6f | 0x70 | 0x71 | 0x72 | 0x73 | 0x74 | 0x75 | 0x76 | 0x7e | 0x80..=0x8f | 0x90..=0x9f | 0xa3 | 0xab | 0xae | 0xaf | 0xb0 | 0xb1 | 0xb3 | 0xbb | 0xba | 0xa4 | 0xa5 | 0xac | 0xad | 0xb6 | 0xb7 | 0xbc | 0xbd | 0xbe | 0xbf | 0xc0 | 0xc1 | 0xc4 | 0xc7 | 0xc8..=0xcf | 0xd4 | 0xd5 | 0xd6 | 0xd7 | 0xd8 | 0xd9 | 0xda | 0xdb | 0xdc | 0xdd | 0xde | 0xdf | 0xe0 | 0xe3 | 0xe4 | 0xe8 | 0xe9 | 0xea | 0xeb | 0xec | 0xed | 0xee | 0xef | 0xf4 | 0xf5 | 0xf6 | 0xf8 | 0xf9 | 0xfa | 0xfb | 0xfc | 0xfd | 0xfe));
         if opcode.map == OpcodeMap::Escape0f && opcode.byte == 0x0b {
             return Err(DecodeError::Invalid {
@@ -5069,37 +5131,45 @@ impl<M: GuestMemory> Fetch<'_, M> {
                         }))
                     || (opcode.byte == 0xa5 && prefixes.rex.is_none_or(|rex| rex & 8 != 0))
             });
-        let rep_scas = opcode.map == OpcodeMap::Primary
-            && matches!(opcode.byte, 0xae | 0xaf)
-            && prefixes.group1 == Some(0xf3)
-            && prefixes.segment.is_none()
-            && if opcode.byte == 0xae {
-                (self.length == 2
-                    && prefixes
-                        == (Prefixes {
-                            group1: Some(0xf3),
-                            ..Prefixes::default()
-                        }))
-                    || (self.length == 3
+        // `REP SCAS` with the group-1 prefix `group1` (`F3` REPE, `F2` REPNE): the exact forms of
+        // the REPE profile; `67` only where `address32` admits it (S7-32 slice S: REPNE SCAS
+        // without `67`; its `67` spellings are the bounded `RepneScas*Addr32` forms below).
+        let rep_scas_form = |group1: u8, address32: bool| {
+            opcode.map == OpcodeMap::Primary
+                && matches!(opcode.byte, 0xae | 0xaf)
+                && prefixes.group1 == Some(group1)
+                && prefixes.segment.is_none()
+                && (address32 || !prefixes.address_override)
+                && if opcode.byte == 0xae {
+                    (self.length == 2
                         && prefixes
                             == (Prefixes {
-                                group1: Some(0xf3),
-                                address_override: true,
+                                group1: Some(group1),
                                 ..Prefixes::default()
                             }))
-            } else {
-                if prefixes.address_override {
-                    prefixes.rex.is_none_or(|rex| rex & 8 != 0)
-                        && match (self.length, prefixes.operand_override, prefixes.rex) {
-                            (3, false, None) | (4, false, None) => true,
-                            (4, true, None) | (4, false, Some(0x48..=0x4f)) => true,
-                            (5, true, None) | (5, true, Some(0x48..=0x4f)) => true,
-                            _ => false,
-                        }
+                        || (self.length == 3
+                            && prefixes
+                                == (Prefixes {
+                                    group1: Some(group1),
+                                    address_override: true,
+                                    ..Prefixes::default()
+                                }))
                 } else {
-                    prefixes.rex.is_none_or(|rex| rex & 8 != 0)
+                    if prefixes.address_override {
+                        prefixes.rex.is_none_or(|rex| rex & 8 != 0)
+                            && match (self.length, prefixes.operand_override, prefixes.rex) {
+                                (3, false, None) | (4, false, None) => true,
+                                (4, true, None) | (4, false, Some(0x48..=0x4f)) => true,
+                                (5, true, None) | (5, true, Some(0x48..=0x4f)) => true,
+                                _ => false,
+                            }
+                    } else {
+                        prefixes.rex.is_none_or(|rex| rex & 8 != 0)
+                    }
                 }
-            };
+        };
+        let rep_scas = rep_scas_form(0xf3, true);
+        let repne_scas = rep_scas_form(0xf2, false);
         let repne_scasb_addr32 = opcode.map == OpcodeMap::Primary
             && opcode.byte == 0xae
             && prefixes.group1 == Some(0xf2)
@@ -7380,6 +7450,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 && !rep_lods
                 && !rep_movs
                 && !rep_scas
+                && !repne_scas
                 && !repne_scasb_addr32
                 && !repne_scas_wdq_addr32
                 && !repne_cmpsb_addr32
@@ -10700,6 +10771,9 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 if repne_scasb_addr32 {
                     size = OperandSize::Byte;
                     Operation::RepneScasbAddr32
+                } else if repne_scas {
+                    size = OperandSize::Byte;
+                    Operation::RepneScas { size }
                 } else if rep_scas {
                     size = OperandSize::Byte;
                     Operation::RepScas { size }
@@ -10726,6 +10800,15 @@ impl<M: GuestMemory> Fetch<'_, M> {
                         OperandSize::Dword
                     };
                     Operation::RepneScasWdqAddr32 { size }
+                } else if repne_scas {
+                    size = if prefixes.rex.is_some_and(|rex| rex & 8 != 0) {
+                        OperandSize::Qword
+                    } else if prefixes.operand_override {
+                        OperandSize::Word
+                    } else {
+                        OperandSize::Dword
+                    };
+                    Operation::RepneScas { size }
                 } else if rep_scas {
                     size = if prefixes.rex.is_some_and(|rex| rex & 8 != 0) {
                         OperandSize::Qword
@@ -12527,13 +12610,26 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     }
                 }
             }
-            (OpcodeMap::Primary, 0xe2) => {
-                if prefixes != Prefixes::default() {
+            // S7-32 slice S (ISSUE-713): LOOPNE/LOOPE/LOOP/JRCXZ rel8 without a prefix (counter RCX)
+            // or with exactly `67` (counter ECX; JECXZ). `66` (Intel and AMD differ on the operand
+            // size of near branches), REX, segment, LOCK and REP prefixes stay refused.
+            (OpcodeMap::Primary, 0xe0..=0xe3) => {
+                if prefixes != Prefixes::default()
+                    && prefixes
+                        != (Prefixes {
+                            address_override: true,
+                            ..Prefixes::default()
+                        })
+                {
                     return Err(self.unsupported(opcode));
                 }
                 size = OperandSize::Qword;
-                Operation::Loop {
-                    displacement: self.byte()? as i8,
+                let displacement = self.byte()? as i8;
+                match opcode.byte {
+                    0xe0 => Operation::Loopne { displacement },
+                    0xe1 => Operation::Loope { displacement },
+                    0xe2 => Operation::Loop { displacement },
+                    _ => Operation::Jrcxz { displacement },
                 }
             }
             (OpcodeMap::Primary, 0xeb) => {
@@ -13148,6 +13244,64 @@ impl<M: GuestMemory> Fetch<'_, M> {
         }))
     }
 
+    /// S7-32 (ISA batch W4): x87 `DB /0` FILD m32int and `DD /6` FNSAVE m108byte with any ModR/M
+    /// memory operand, tried by [`decode`] after the profile decoder (which owns the exact `[RAX]`
+    /// forms) and `decode_fisttp` refused `DB`/`DD`. LOCK is #UD (SDM Vol. 2A FILD, FSAVE/FNSAVE:
+    /// "If the LOCK prefix is used"). Refused (`Ok(None)`): the register forms, other /r values,
+    /// every segment override (the executor records the default segment's selector in FDS),
+    /// `66` (the 16-bit FNSAVE image), `F2`/`F3` and REX.W (their effect on these opcodes is not
+    /// asserted). REX.R/X/B and `67` take part in the address.
+    fn decode_s7_32_x87(&mut self) -> Result<Option<Instruction>, DecodeError> {
+        let Some((prefixes, locked, first)) = self.scan_slice_c_prefixes()? else {
+            return Ok(None);
+        };
+        if !matches!(first, 0xdb | 0xdd)
+            || prefixes.operand_override
+            || prefixes.group1.is_some()
+            || prefixes.segment.is_some()
+            || prefixes.rex.is_some_and(|rex| rex & 8 != 0)
+        {
+            return Ok(None);
+        }
+        let opcode = Opcode {
+            map: OpcodeMap::Primary,
+            byte: first,
+        };
+        let modrm = self.byte()?;
+        let digit = (modrm >> 3) & 7;
+        if modrm >> 6 == 3 || !matches!((first, digit), (0xdb, 0) | (0xdd, 6)) {
+            return Ok(None);
+        }
+        if locked {
+            return Err(DecodeError::Invalid {
+                opcode,
+                length: self.length,
+            });
+        }
+        let size = if first == 0xdb {
+            OperandSize::Dword
+        } else {
+            OperandSize::Qword
+        };
+        let Operand::Memory(memory) = self.rm_operand(modrm, prefixes, size)? else {
+            return Ok(None);
+        };
+        Ok(Some(Instruction {
+            length: self.length,
+            opcode,
+            prefixes,
+            operand_size: OperandSize::Qword,
+            address_size: memory.address_size,
+            operation: if first == 0xdb {
+                Operation::FildM32Int { source: memory }
+            } else {
+                Operation::FnsaveMemory {
+                    destination: memory,
+                }
+            },
+        }))
+    }
+
     /// S2-54 slice D: `66 0F 38 00..0B/1C..1E /r` and `66 0F 3A 0F /r ib` (the integer SSSE3 forms) with an
     /// XMM or memory source, tried by [`decode`] only after the profile decoder returned `Unsupported`
     /// for the opcode. Without `66` the same opcodes are the MMX forms (S2-33; [`Operation::MmxSsse3`]): the
@@ -13617,7 +13771,8 @@ impl<M: GuestMemory> Fetch<'_, M> {
     /// opcode (so every form the profile decoder already decodes, or calls `Invalid`, keeps its
     /// answer): `SLDT`/`STR`/`LLDT m` (`0F 00 /0,/1,/2`), `SIDT m` (`0F 01 /1`), RDSSP and ENDBR32
     /// as NOPs (`F3 0F 1E`), `MOV r64, CRn` / `MOV CRn, r64` for CR0, CR2 and CR8 (`0F 20`/`0F 22`),
-    /// `MOV r64, DRn` (`0F 21`), `RDPMC` (`0F 33`), `CLFLUSH m8` (`0F AE /7`), `MOVNTI` (`0F C3`),
+    /// `MOV r64, DRn` (`0F 21`), `RDPMC` (`0F 33`), `CLFLUSH m8` (`0F AE /7`), FXSAVE/FXRSTOR
+    /// m512byte (`[REX.W] 0F AE /0, /1`, S7-32 W4; with LOCK `#UD`), `MOVNTI` (`0F C3`),
     /// `MOV r/m, Sreg` with `66` (`8C`), `MOV Sreg, r/m16` (`8E`), `INT imm8` (`CD`), `CMC`/`CLC`/
     /// `STC` (`F5`/`F8`/`F9`) and the `66 66 .. 90` NOP. Encodings from the Intel SDM Vol. 2
     /// (instruction pages and Appendix A opcode maps). `Ok(None)` keeps the profile decoder's
@@ -13657,6 +13812,25 @@ impl<M: GuestMemory> Fetch<'_, M> {
             return Ok(None);
         };
         if locked {
+            // S7-32 W4: LOCK FXSAVE/FXRSTOR with a memory operand (`F0 [REX] 0F AE /0, /1`, no
+            // mandatory prefix) is #UD (SDM Vol. 2A FXSAVE and FXRSTOR: "If the LOCK prefix is
+            // used"); every other locked form keeps the profile decoder's answer.
+            if first == 0x0f
+                && prefixes.group1.is_none()
+                && !prefixes.operand_override
+                && self.byte()? == 0xae
+            {
+                let modrm = self.byte()?;
+                if modrm >> 6 != 3 && (modrm >> 3) & 7 <= 1 {
+                    return Err(DecodeError::Invalid {
+                        opcode: Opcode {
+                            map: OpcodeMap::Escape0f,
+                            byte: 0xae,
+                        },
+                        length: self.length,
+                    });
+                }
+            }
             return Ok(None);
         }
         let rex = prefixes.rex.unwrap_or(0);
@@ -13925,23 +14099,56 @@ impl<M: GuestMemory> Fetch<'_, M> {
             0x33 if prefixes.group1.is_none() && !prefixes.operand_override => Ok(Some(
                 instruction(self.length, opcode, OperandSize::Qword, Operation::Rdpmc),
             )),
-            // CLFLUSH m8: no mandatory prefix (66 0F AE /7 is CLFLUSHOPT, not modeled).
+            // CLFLUSH m8 (/7) and, S7-32 W4, FXSAVE/FXRSTOR m512byte (/0, /1): no mandatory prefix
+            // (`66`, `F2` and `F3` select other instructions of the group, such as CLFLUSHOPT
+            // `66 0F AE /7` or RDFSBASE `F3 0F AE /0`, none modeled). REX.W selects the 64-bit
+            // FXSAVE layout; REX.R does not matter (the reg field is the /digit). An FS/GS
+            // override is left to the segment-override fallback, which gives the operand its
+            // segment; a null override is stamped by `rm_operand`.
             0xae if prefixes.group1.is_none() && !prefixes.operand_override && !fs_gs => {
                 let modrm = self.byte()?;
-                if (modrm >> 3) & 7 != 7 || modrm >> 6 == 3 {
+                if modrm >> 6 == 3 {
                     return Ok(None);
                 }
-                let Operand::Memory(memory) =
-                    self.rm_operand(modrm, prefixes, OperandSize::Byte)?
-                else {
-                    unreachable!("a memory ModRM form")
-                };
-                Ok(Some(instruction(
-                    self.length,
-                    opcode,
-                    OperandSize::Byte,
-                    Operation::Clflush { memory },
-                )))
+                match (modrm >> 3) & 7 {
+                    digit @ (0 | 1) => {
+                        let Operand::Memory(area) =
+                            self.rm_operand(modrm, prefixes, OperandSize::Qword)?
+                        else {
+                            unreachable!("a memory ModRM form")
+                        };
+                        let layout = if rex & 8 != 0 {
+                            FxsaveLayout::Long64
+                        } else {
+                            FxsaveLayout::Plain
+                        };
+                        let operation = if digit == 0 {
+                            Operation::Fxsave { area, layout }
+                        } else {
+                            Operation::Fxrstor { area, layout }
+                        };
+                        Ok(Some(instruction(
+                            self.length,
+                            opcode,
+                            OperandSize::Qword,
+                            operation,
+                        )))
+                    }
+                    7 => {
+                        let Operand::Memory(memory) =
+                            self.rm_operand(modrm, prefixes, OperandSize::Byte)?
+                        else {
+                            unreachable!("a memory ModRM form")
+                        };
+                        Ok(Some(instruction(
+                            self.length,
+                            opcode,
+                            OperandSize::Byte,
+                            Operation::Clflush { memory },
+                        )))
+                    }
+                    _ => Ok(None),
+                }
             }
             // MOVNTI m32/m64, r32/r64: a plain store for the model (no caches, no write combining).
             // The register form and the 66 form are #UD.
@@ -15126,6 +15333,17 @@ impl Operation {
             | Operation::MovssLoadMemory { source, .. }
             | Operation::LdmxcsrMemory { source } => visit(source),
             Operation::Stmxcsr(memory) => visit(memory),
+            // S7-32 W4: the 512-byte area (`size` is not its width; the executor checks the range).
+            // The exact kernel forms too: without the override they are those operations, and the
+            // FP member runs every FXSAVE/FXRSTOR through one executor that adds the base.
+            Operation::Fxsave { area, .. }
+            | Operation::Fxrstor { area, .. }
+            | Operation::FxsaveRipRelative(area)
+            | Operation::Fxsave64RaxDisp8(area)
+            | Operation::Fxsave64R12(area)
+            | Operation::Fxrstor64RbxDisp8(area)
+            | Operation::Fxrstor64RipRelative(area)
+            | Operation::Fxrstor64Rdi(area) => visit(area),
             Operation::Lea { .. } | Operation::NopModrm => {}
             _ => return false,
         }
@@ -15205,7 +15423,17 @@ fn decode_uncached(
             fetch.decode_mmx_int()
         }
         (OpcodeMap::Escape0f, 0x12 | 0x16 | 0xf0) => fetch.decode_sse3_permute(),
-        (OpcodeMap::Primary, 0xdb | 0xdd | 0xdf) => fetch.decode_fisttp(),
+        (OpcodeMap::Primary, 0xdb | 0xdd | 0xdf) => match fetch.decode_fisttp() {
+            // S7-32 W4: FILD m32int and FNSAVE at any memory operand after FISTTP.
+            Ok(None) if opcode.byte != 0xdf => Fetch {
+                memory: &mut *fetch.memory,
+                start: rip,
+                length: 0,
+                context,
+            }
+            .decode_s7_32_x87(),
+            other => other,
+        },
         // S2-33: EMMS.
         (OpcodeMap::Escape0f, 0x77) => fetch.decode_emms(),
         // S2-54 slice D: the integer SSSE3 forms.
@@ -27597,8 +27825,9 @@ mod tests {
                 vec![0x67, rex, 0xf3, 0xae],
             ]);
         }
+        // S7-32 slice S: `F2 AE` is REPNE SCASB (`RepneScas`) now; `F2 66 AE` takes its place here.
         rejected.extend([
-            vec![0xf2, 0xae],
+            vec![0xf2, 0x66, 0xae],
             vec![0xf3, 0x66, 0xae],
             vec![0xf3, 0x67, 0x67, 0xae],
             vec![0x67, 0x67, 0xf3, 0xae],
@@ -27625,8 +27854,17 @@ mod tests {
             assert_eq!(instruction.address_size, OperandSize::Dword);
             assert_eq!(instruction.length, 3);
         }
+        // S7-32 slice S: without `67` the REPNE SCASB form is `RepneScas` (address size 64).
+        let bare = Memory::new(&[0xf2, 0xae]).decode().unwrap();
+        assert_eq!(
+            bare.operation,
+            Operation::RepneScas {
+                size: OperandSize::Byte
+            }
+        );
+        assert_eq!(bare.address_size, OperandSize::Qword);
         for bytes in [
-            &[0xf2, 0xae][..],
+            &[0xf2, 0x66, 0xae][..],
             &[0xf2, 0x67, 0x67, 0xae][..],
             &[0xf2, 0x66, 0x67, 0xae][..],
             &[0xf2, 0x48, 0x67, 0xae][..],
@@ -27673,8 +27911,24 @@ mod tests {
                 }
             );
         }
+        // S7-32 slice S: without `67` the REPNE SCAS forms are `RepneScas` (address size 64).
+        for (bytes, size) in [
+            (&[0xf2, 0xaf][..], OperandSize::Dword),
+            (&[0x66, 0xf2, 0xaf][..], OperandSize::Word),
+            (&[0xf2, 0x66, 0xaf][..], OperandSize::Word),
+            (&[0xf2, 0x48, 0xaf][..], OperandSize::Qword),
+        ] {
+            let instruction = Memory::new(bytes).decode().unwrap();
+            assert_eq!(
+                instruction.operation,
+                Operation::RepneScas { size },
+                "{bytes:02x?}"
+            );
+            assert_eq!(instruction.address_size, OperandSize::Qword);
+        }
         for bytes in [
-            &[0xf2, 0xaf][..],
+            &[0xf2, 0x40, 0xaf][..],
+            &[0x26, 0xf2, 0xaf][..],
             &[0xf2, 0xf2, 0x67, 0xaf][..],
             &[0xf2, 0x67, 0xf2, 0xaf][..],
             &[0xf2, 0x67, 0x67, 0xaf][..],
@@ -30085,20 +30339,38 @@ mod tests {
             Err(DecodeError::Memory(MemoryError::Unmapped { .. }))
         ));
 
-        for bytes in [
-            &[0x66, 0xe2, 0xfe][..],
-            &[0x67, 0xe2, 0xfe][..],
-            &[0xf0, 0xe2, 0xfe][..],
-            &[0xf2, 0xe2, 0xfe][..],
-            &[0xf3, 0xe2, 0xfe][..],
-            &[0x2e, 0xe2, 0xfe][..],
-            &[0x48, 0xe2, 0xfe][..],
-        ] {
-            let mut memory = Memory::new(bytes);
-            assert!(
-                matches!(memory.decode(), Err(DecodeError::Unsupported { .. })),
-                "{bytes:02x?}"
-            );
+        // S7-32 slice S: `67` selects the ECX counter (address size 32); every other prefix before
+        // LOOP, LOOPE, LOOPNE and JRCXZ stays refused.
+        for opcode in 0xe0..=0xe3u8 {
+            for (bytes, address_size) in [
+                (vec![opcode, 0xfe], OperandSize::Qword),
+                (vec![0x67, opcode, 0xfe], OperandSize::Dword),
+            ] {
+                let mut memory = Memory::new(&bytes);
+                let decoded = memory.decode().unwrap();
+                assert_eq!(usize::from(decoded.length), bytes.len(), "{bytes:02x?}");
+                assert_eq!(decoded.address_size, address_size, "{bytes:02x?}");
+                let displacement = -2;
+                assert_eq!(
+                    decoded.operation,
+                    match opcode {
+                        0xe0 => Operation::Loopne { displacement },
+                        0xe1 => Operation::Loope { displacement },
+                        0xe2 => Operation::Loop { displacement },
+                        _ => Operation::Jrcxz { displacement },
+                    },
+                    "{bytes:02x?}"
+                );
+            }
+            for prefix in [0x66u8, 0xf0, 0xf2, 0xf3, 0x2e, 0x40, 0x48] {
+                for bytes in [vec![prefix, opcode, 0xfe], vec![0x67, prefix, opcode, 0xfe]] {
+                    let mut memory = Memory::new(&bytes);
+                    assert!(
+                        matches!(memory.decode(), Err(DecodeError::Unsupported { .. })),
+                        "{bytes:02x?}"
+                    );
+                }
+            }
         }
     }
 

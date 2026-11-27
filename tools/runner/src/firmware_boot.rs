@@ -28,7 +28,8 @@ const USAGE: &str = "boot-firmware --image <bin> --com1-out <file> --budget <ste
                     [--reboot-cycles <n> [--reboot-kind cold|warm]] \
                     [--nvram-in <file>] [--nvram-out <file>] \
                     [--acpi-out <file>] [--framebuffer-out <file>] [(--nvme-image <raw> | --disk <path>[,ro]) [--nvme-pci]] \
-                    [--cpu-loop firmware|unified [--guest linux|windows]] [--ram-mib <n>] [--mark-rip <hex>] [--sample-rip <hex> ...] [--op-histogram-out <file>] [--no-turbo] [--turbo-stats] \
+                    [--cpu-loop firmware|unified [--guest linux|windows]] [--ram-mib <n>] [--mark-rip <hex>] [--sample-rip <hex> ...] [--op-histogram-out <file>] [--no-turbo] [--turbo-stats] [--turbo-profile] \
+                    [--device-errors stop|log[:<n>]] [--cr0-log <n>] \
                     [--stop-snapshot <file> [--peek (<hex>|rip_module+<hex>)[:<bytes>] ...]] [--phase-log <file>] \
                     [--framebuffer-every <virtual seconds> --framebuffer-dir <dir> \
                     [--framebuffer-max-files <n>] [--framebuffer-max-bytes <n>]]\n\
@@ -40,14 +41,37 @@ board is dropped, so the writer lock (LOCK_EX) is released between the two boots
 (limitation until S8-23).\n\
 \x20\x20--cpu-loop unified runs through the turbo engine (a template JIT) where the host has one; \
 --no-turbo runs every instruction through the general interpreter step (the reference mode), and \
---turbo-stats prints the statistics of the engine to stderr at the end of the run.\n\
+--turbo-stats prints the statistics of the engine to stderr at the end of the run; --turbo-profile \
+prints them with the profile of its slow exits (the forms the general step ran for it, why, and the \
+host time after them; it reads the clock twice per run: never for speed).\n\
 \x20\x20--nvme-pci (--cpu-loop unified, with --nvme-image or --disk): the NVMe controller is a PCI \
 function (bus 0, slot 4, BAR0 0xFC004000, INTx to GSI 16) instead of the firmware's fixed window; \
 the firmware finds it through ECAM and the report records nvme_pci: true.\n\
 \x20\x20--peek (with --stop-snapshot, up to 16): the snapshot also holds the guest-virtual bytes at the \
 hexadecimal address, or at the hexadecimal offset from the base of the image that covers RIP \
 (rip_module+<hex>), 64 bytes unless :<bytes> (decimal, 1 to 4096) is given; reads only, like the \
-rest of the snapshot.";
+rest of the snapshot.\n\
+\x20\x20--device-errors (--cpu-loop unified): stop (the default) ends the run on the first guest PIO or \
+MMIO access a device refuses or no device serves; log is a DIAGNOSTIC run: such an access is \
+completed as an open bus (a write is dropped, a read returns all ones) and counted by device, \
+address, direction, width and error in the report's device_errors, up to <n> accesses (100000 \
+by default) and 4096 groups, after which the next refusal stops the run as with stop. The \
+result of a log run is not a compatibility result: the guest runs on past what the model refused.\n\
+\x20\x20--cr0-log <n> (--cpu-loop unified, n from 1 to 4096): the report's cr0_writes lists the first \
+<n> instructions that changed CR0 and failed attempts of MOV CR0 (RIP with its module and RVA, CPL, \
+old and new CR0 or the fault, RAX, RCX, RDI, and the run's retired instructions, delivered \
+exceptions and interrupts at that point) and counts all of them; it changes no result.";
+/// The largest `<n>` of `--cr0-log`.
+const CR0_LOG_MAX_LIMIT: usize = 4096;
+/// `--device-errors log` without a limit: the accesses the log absorbs before it stops the run.
+const DEVICE_ERROR_LOG_DEFAULT_LIMIT: u64 = 100_000;
+/// The largest `<n>` of `--device-errors log:<n>`.
+const DEVICE_ERROR_LOG_MAX_LIMIT: u64 = 1_000_000_000;
+/// The status of a `--device-errors log` run that reached a completed stop after it absorbed at
+/// least one refused access, and its exit code (the codes of `boot-firmware`: 0 completed,
+/// 3 invalid input, 4 loader error, 5 error, 6 firmware stop, 7 this).
+const STATUS_COMPLETED_WITH_ABSORBED_DEVICE_ERRORS: &str = "completed_with_absorbed_device_errors";
+const EXIT_COMPLETED_WITH_ABSORBED_DEVICE_ERRORS: u8 = 7;
 // Match the milestones in the given order. Repeated RIPs consume separate
 // visits, and later milestones remain pending until the next expected RIP.
 const MAX_RIP_SAMPLES: usize = 64;
@@ -122,6 +146,16 @@ struct Options {
     /// `--turbo-stats` (unified loop only): the statistics of the turbo engine go to stderr at the
     /// end of the run.
     turbo_stats: bool,
+    /// S7-32 `--turbo-profile` (unified loop only): `--turbo-stats` with the profile of the slow
+    /// exits.
+    turbo_profile: bool,
+    /// S7-32 diagnostic `--device-errors log[:<n>]` (unified loop only): the number of refused
+    /// device accesses the run absorbs and logs; `None` (`stop`, the default) ends the run on
+    /// the first one.
+    device_error_limit: Option<u64>,
+    /// S7-32 slice R `--cr0-log <n>` (unified loop only): the journal of `MOV CR0` keeps `n`
+    /// entries.
+    cr0_log: Option<usize>,
 }
 
 /// `--framebuffer-every`, `--framebuffer-dir` and the limits.
@@ -418,9 +452,12 @@ pub fn run(args: &[String]) -> ExitCode {
         peeks: options.peeks.clone(),
         op_histogram_out: options.op_histogram_out.clone(),
         no_turbo: options.no_turbo,
-        turbo_stats: options.turbo_stats,
+        turbo_stats: options.turbo_stats || options.turbo_profile,
+        turbo_profile: options.turbo_profile,
         journal_config: journal_config(&options),
         journal: None,
+        device_error_limit: options.device_error_limit,
+        cr0_log: options.cr0_log,
     };
     let nvme = options.nvme_source();
     let mut first = match boot(
@@ -440,97 +477,20 @@ pub fn run(args: &[String]) -> ExitCode {
         Ok(run) => run,
         Err((value, code)) => return emit(value, code),
     };
-    if let Some(path) = &options.acpi_out {
-        if !first.finished_app(b"OD-FW image acpi: EFI_SUCCESS\r\n") {
-            first.report["status"] = json!("error");
-            first.report["error"] = json!({
-                "kind": "acpi_out",
-                "detail": "firmware did not complete the acpi application",
-            });
-            return emit(first.report, first.code.max(5));
-        }
-        let write = validate_output_paths(&options.image, &options.com1_out, path)
-            .and_then(|()| {
-                first
-                    .board
-                    .read_acpi_reservations()
-                    .map_err(|error| format!("{error:?}"))
-            })
-            .and_then(|bytes| fs::write(path, bytes).map_err(|error| error.to_string()));
-        if let Err(error) = write {
-            return emit(failure("run_error", "acpi_out", error), 5);
-        }
-    }
-    if let Some(path) = &options.framebuffer_out {
-        // The unified loop has no FV application: the frame is whatever the guest left (S7-31p).
-        if !options.unified && !first.finished_app(b"OD-FW image gop: EFI_SUCCESS\r\n") {
-            first.report["status"] = json!("error");
-            first.report["error"] = json!({
-                "kind": "framebuffer_out",
-                "detail": "firmware did not complete the gop application",
-            });
-            return emit(first.report, first.code.max(5));
-        }
-        if let Err(error) = validate_framebuffer_paths(&options.image, &options.com1_out, path) {
-            return emit(failure("invalid_input", "paths", error), 3);
-        }
-        let display = first.board.display();
-        let mode = display.current_mode();
-        let mut pixels = vec![0; mode.frame_bytes() as usize];
-        let frame = match display.read_frame_into(first.board.bus_mut(), &mut pixels) {
-            Ok(frame) => frame,
-            Err(error) => {
-                return emit(
-                    failure("run_error", "framebuffer_out", format!("{error:?}")),
-                    5,
-                );
-            }
-        };
-        if let Err(error) = fs::write(path, &pixels) {
-            return emit(
-                failure("run_error", "framebuffer_out", error.to_string()),
-                5,
-            );
-        }
-        first.report["framebuffer"] = json!({
-            "width": frame.mode.width, "height": frame.mode.height, "stride": frame.mode.stride,
-            "format": frame.mode.format, "generation": frame.generation,
-            "mode_change_count": frame.mode_change_count, "sha256": sha256_hex(&pixels),
-        });
-    }
-    if let Some(path) = &options.nvram_out {
-        if let Err(error) = validate_nvram_paths(&options) {
-            return emit(failure("invalid_input", "paths", error), 3);
-        }
-        let Some(snapshot) = first.board.nvram_snapshot() else {
-            return emit(
-                failure("run_error", "nvram_out", "NVRAM was not bound".to_owned()),
-                5,
-            );
-        };
-        if let Err(error) = fs::write(path, &snapshot) {
-            return emit(failure("run_error", "nvram_out", error.to_string()), 5);
-        }
-        first.report["nvram_snapshot_sha256"] = json!(sha256_hex(&snapshot));
-        // The new snapshot path now has an inode. A previously absent reboot
-        // output can resolve to it on a case-insensitive filesystem.
-        if options.nvram_reboot_out.is_some()
-            && let Err(error) = validate_nvram_paths(&options)
-        {
-            return emit(failure("invalid_input", "paths", error), 3);
-        }
+    if let Err((value, code)) = write_boot_outputs(&options, &mut first) {
+        return emit(value, code);
     }
     let Some(reboot_out) = options.nvram_reboot_out.clone() else {
         return emit(first.report, first.code);
     };
     if !first.returned_to_firmware() {
         let mut report = first.report;
-        if first.code == 0 {
+        if matches!(first.code, 0 | EXIT_COMPLETED_WITH_ABSORBED_DEVICE_ERRORS) {
             report["status"] = json!("error");
             report["error"] =
                 json!({"kind": "nvram_reboot", "detail": "first boot did not finish vars"});
         }
-        return emit(report, first.code.max(5));
+        return emit(report, error_exit_code(first.code));
     }
     let Some(snapshot) = first.board.nvram_snapshot() else {
         return emit(
@@ -604,6 +564,119 @@ pub fn run(args: &[String]) -> ExitCode {
         }),
         if completed { 0 } else { second.code.max(5) },
     )
+}
+
+/// The outputs a single boot writes after it ran (`--acpi-out`, `--framebuffer-out`,
+/// `--nvram-out`), through the one exit of every failure after the boot (S7-32): the failure
+/// report keeps the diagnostic mark and the log of a `--device-errors log` run (nothing for
+/// `stop`). `Err` is the report and the exit code of the first output that failed.
+fn write_boot_outputs(options: &Options, first: &mut BootRun) -> Result<(), (Value, u8)> {
+    boot_outputs(options, first).map_err(|(mut value, code)| {
+        mark_device_error_diagnostic(&mut value, &first.board, options.device_error_limit);
+        (value, code)
+    })
+}
+
+/// The body of [`write_boot_outputs`], without the diagnostic mark.
+fn boot_outputs(options: &Options, first: &mut BootRun) -> Result<(), (Value, u8)> {
+    if let Some(path) = &options.acpi_out {
+        if !first.finished_app(b"OD-FW image acpi: EFI_SUCCESS\r\n") {
+            first.report["status"] = json!("error");
+            first.report["error"] = json!({
+                "kind": "acpi_out",
+                "detail": "firmware did not complete the acpi application",
+            });
+            return Err((
+                std::mem::take(&mut first.report),
+                error_exit_code(first.code),
+            ));
+        }
+        let write = validate_output_paths(&options.image, &options.com1_out, path)
+            .and_then(|()| {
+                first
+                    .board
+                    .read_acpi_reservations()
+                    .map_err(|error| format!("{error:?}"))
+            })
+            .and_then(|bytes| fs::write(path, bytes).map_err(|error| error.to_string()));
+        if let Err(error) = write {
+            return Err((failure("run_error", "acpi_out", error), 5));
+        }
+    }
+    if let Some(path) = &options.framebuffer_out {
+        // The unified loop has no FV application: the frame is whatever the guest left (S7-31p).
+        if !options.unified && !first.finished_app(b"OD-FW image gop: EFI_SUCCESS\r\n") {
+            first.report["status"] = json!("error");
+            first.report["error"] = json!({
+                "kind": "framebuffer_out",
+                "detail": "firmware did not complete the gop application",
+            });
+            return Err((
+                std::mem::take(&mut first.report),
+                error_exit_code(first.code),
+            ));
+        }
+        if let Err(error) = validate_framebuffer_paths(&options.image, &options.com1_out, path) {
+            return Err((failure("invalid_input", "paths", error), 3));
+        }
+        let display = first.board.display();
+        let mode = display.current_mode();
+        let mut pixels = vec![0; mode.frame_bytes() as usize];
+        let frame = match display.read_frame_into(first.board.bus_mut(), &mut pixels) {
+            Ok(frame) => frame,
+            Err(error) => {
+                return Err((
+                    failure("run_error", "framebuffer_out", format!("{error:?}")),
+                    5,
+                ));
+            }
+        };
+        if let Err(error) = fs::write(path, &pixels) {
+            return Err((
+                failure("run_error", "framebuffer_out", error.to_string()),
+                5,
+            ));
+        }
+        first.report["framebuffer"] = json!({
+            "width": frame.mode.width, "height": frame.mode.height, "stride": frame.mode.stride,
+            "format": frame.mode.format, "generation": frame.generation,
+            "mode_change_count": frame.mode_change_count, "sha256": sha256_hex(&pixels),
+        });
+    }
+    if let Some(path) = &options.nvram_out {
+        if let Err(error) = validate_nvram_paths(&options) {
+            return Err((failure("invalid_input", "paths", error), 3));
+        }
+        let Some(snapshot) = first.board.nvram_snapshot() else {
+            return Err((
+                failure("run_error", "nvram_out", "NVRAM was not bound".to_owned()),
+                5,
+            ));
+        };
+        if let Err(error) = fs::write(path, &snapshot) {
+            return Err((failure("run_error", "nvram_out", error.to_string()), 5));
+        }
+        first.report["nvram_snapshot_sha256"] = json!(sha256_hex(&snapshot));
+        // The new snapshot path now has an inode. A previously absent reboot
+        // output can resolve to it on a case-insensitive filesystem.
+        if options.nvram_reboot_out.is_some()
+            && let Err(error) = validate_nvram_paths(&options)
+        {
+            return Err((failure("invalid_input", "paths", error), 3));
+        }
+    }
+    Ok(())
+}
+
+/// The exit code of a report whose status the runner turned into `error` after the boot: at
+/// least 5, as always; the 7 of a `--device-errors log` run that completed with absorbed
+/// refusals becomes the 5 of `error`.
+fn error_exit_code(code: u8) -> u8 {
+    if code == EXIT_COMPLETED_WITH_ABSORBED_DEVICE_ERRORS {
+        5
+    } else {
+        code.max(5)
+    }
 }
 
 /// Builds a cold-start Secure Boot store through the machine's provisioning API.
@@ -1018,11 +1091,18 @@ struct Diagnostics {
     op_histogram_out: Option<String>,
     /// The unified loop runs the general interpreter step only (`--no-turbo`).
     no_turbo: bool,
-    /// The statistics of the turbo engine go to stderr after the unified run (`--turbo-stats`).
+    /// The statistics of the turbo engine go to stderr after the unified run (`--turbo-stats`,
+    /// also `--turbo-profile`).
     turbo_stats: bool,
+    /// The engine profiles its slow exits (`--turbo-profile`).
+    turbo_profile: bool,
     /// What `boot` builds the journal from; taken when the journal is created.
     journal_config: Option<JournalConfig>,
     journal: Option<RunJournal>,
+    /// The limit of `--device-errors log` (`None`: stop).
+    device_error_limit: Option<u64>,
+    /// The limit of `--cr0-log` (`None`: no journal).
+    cr0_log: Option<usize>,
 }
 
 /// The vCPU the single-processor firmware boot runs on.
@@ -1490,12 +1570,24 @@ fn boot(
                 Ok(arena) => {
                     if !board.enable_turbo(Box::new(arena)) {
                         eprintln!("turbo: not available on this host; the general step runs alone");
+                    } else if diagnostics.turbo_profile {
+                        board.enable_turbo_profile();
                     }
                 }
                 Err(error) => eprintln!(
                     "turbo: no executable region ({error:?}); the general step runs alone"
                 ),
             }
+        }
+        // S7-32 slice R diagnostic: `--cr0-log` journals the `MOV CR0` of the unified loop.
+        if let Some(limit) = diagnostics.cr0_log {
+            board.enable_cr0_journal(limit);
+        }
+        // S7-32 diagnostic: `--device-errors log` absorbs and logs refused device accesses.
+        if let Some(limit) = diagnostics.device_error_limit {
+            board
+                .bus_mut()
+                .enable_device_error_log(limit, od_machine::DEVICE_ERROR_LOG_GROUP_LIMIT);
         }
         // S7-31c: the ROM and the guest in the CPL0 profile set loop (ADR-0013 variant (b)).
         let unified_run = od_machine::run_firmware_unified_guest(
@@ -1630,8 +1722,10 @@ fn boot(
             }
         })
     };
+    let device_error_limit = diagnostics.device_error_limit;
+    let cr0_log_limit = diagnostics.cr0_log;
     let inputs = || {
-        json!({
+        let mut inputs = json!({
             "image_sha256": sha256_hex(image),
             "handoff_sha256": handoff_sha256,
             "budget": budget,
@@ -1642,13 +1736,23 @@ fn boot(
                 _ => Value::Null,
             },
             "nvme": nvme_input,
-        })
+        });
+        // Only a diagnostic `--device-errors log` run names the mode: every other snapshot keeps
+        // its fields.
+        if let Some(limit) = device_error_limit {
+            inputs["device_errors"] = json!(format!("log:{limit}"));
+        }
+        if let Some(limit) = cr0_log_limit {
+            inputs["cr0_log"] = json!(limit);
+        }
+        inputs
     };
     let report = match run {
         Ok(report) => report,
         Err(error) => {
             // Keep the bytes the guest already wrote (even an empty transcript).
             let mut value = failure("run_error", "run", format!("{error:?}"));
+            mark_device_error_diagnostic(&mut value, &board, device_error_limit);
             // The machine stays as the failed run left it; the diagnostics only read it.
             if let Some(journal) = &mut diagnostics.journal {
                 value["journal"] = journal.finish(
@@ -1679,7 +1783,9 @@ fn boot(
         }
     };
     if let Err(error) = std::fs::write(com1_out, &report.com1) {
-        return Err((failure("invalid_input", "com1_out", error.to_string()), 3));
+        let mut value = failure("invalid_input", "com1_out", error.to_string());
+        mark_device_error_diagnostic(&mut value, &board, device_error_limit);
+        return Err((value, 3));
     }
     let fw_stop = parse_fw_stop(&report.com1);
     let exit = exit_label(&report.exit);
@@ -1696,6 +1802,21 @@ fn boot(
         (true, None) => ("completed", 0),
         (true, Some(_)) => ("firmware_stop", 6),
         (false, _) => ("error", 5),
+    };
+    // S7-32 diagnostic: a `--device-errors log` run that absorbed a refusal did not complete on
+    // the machine the model claims to be, so it never reports `completed` nor exit code 0.
+    let (status, code) = if status == "completed"
+        && board
+            .bus()
+            .device_error_log()
+            .is_some_and(|log| log.events() > 0)
+    {
+        (
+            STATUS_COMPLETED_WITH_ABSORBED_DEVICE_ERRORS,
+            EXIT_COMPLETED_WITH_ABSORBED_DEVICE_ERRORS,
+        )
+    } else {
+        (status, code)
     };
     let state = board.state();
     let mut result = json!({
@@ -1745,9 +1866,15 @@ fn boot(
     if config.nvme_pci {
         result["nvme_pci"] = json!(true);
     }
+    // S7-32: a `--device-errors log` run is a diagnostic; a `stop` run has neither field.
+    mark_device_error_diagnostic(&mut result, &board, device_error_limit);
     match op_histogram_result {
         Some(Ok(summary)) => result["op_histogram"] = summary,
-        Some(Err(error)) => return Err((failure("run_error", "op_histogram", error), 5)),
+        Some(Err(error)) => {
+            let mut value = failure("run_error", "op_histogram", error);
+            mark_device_error_diagnostic(&mut value, &board, device_error_limit);
+            return Err((value, 5));
+        }
         None => {}
     }
     if !sample_rips.is_empty() {
@@ -1841,9 +1968,12 @@ fn parse(args: &[String]) -> Result<Options, String> {
     let mut op_histogram_out = None;
     let mut no_turbo = false;
     let mut turbo_stats = false;
+    let mut turbo_profile = false;
     let mut guest: Option<od_machine::UnifiedGuest> = None;
     let mut ram_mib: Option<u64> = None;
     let mut nvme_pci = false;
+    let mut device_errors: Option<Option<u64>> = None;
+    let mut cr0_log: Option<usize> = None;
     let mut index = 0;
     while index < args.len() {
         let name = args[index].as_str();
@@ -1869,6 +1999,11 @@ fn parse(args: &[String]) -> Result<Options, String> {
         }
         if name == "--turbo-stats" && !turbo_stats {
             turbo_stats = true;
+            index += 1;
+            continue;
+        }
+        if name == "--turbo-profile" && !turbo_profile {
+            turbo_profile = true;
             index += 1;
             continue;
         }
@@ -1981,6 +2116,22 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--trace-call" if trace_calls.len() < MAX_TRACE_CALLS => {
                 trace_calls.push(parse_trace_call(value)?)
             }
+            "--device-errors" if device_errors.is_none() => {
+                device_errors = Some(parse_device_errors(value)?)
+            }
+            "--cr0-log" if cr0_log.is_none() => {
+                cr0_log = Some(
+                    value
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|limit| (1..=CR0_LOG_MAX_LIMIT).contains(limit))
+                        .ok_or_else(|| {
+                            format!(
+                                "invalid --cr0-log '{value}'; expected 1 to {CR0_LOG_MAX_LIMIT}"
+                            )
+                        })?,
+                );
+            }
             "--mark-rip" if mark_rip.is_none() => {
                 let hex = value.strip_prefix("0x").unwrap_or(value);
                 mark_rip = Some(
@@ -2039,6 +2190,16 @@ fn parse(args: &[String]) -> Result<Options, String> {
     }
     if turbo_stats && !unified {
         return Err("--turbo-stats requires --cpu-loop unified".to_owned());
+    }
+    if turbo_profile && !unified {
+        return Err("--turbo-profile requires --cpu-loop unified".to_owned());
+    }
+    let device_error_limit = device_errors.flatten();
+    if device_error_limit.is_some() && !unified {
+        return Err("--device-errors log requires --cpu-loop unified".to_owned());
+    }
+    if cr0_log.is_some() && !unified {
+        return Err("--cr0-log requires --cpu-loop unified".to_owned());
     }
     if reboot_cycles.is_some() {
         if fv_app != Some(FirmwareFvApp::Reboot) {
@@ -2191,6 +2352,176 @@ fn parse(args: &[String]) -> Result<Options, String> {
         op_histogram_out,
         no_turbo,
         turbo_stats,
+        turbo_profile,
+        device_error_limit,
+        cr0_log,
+    })
+}
+
+/// `--device-errors stop|log|log:<n>`: `None` for stop, the limit for log.
+fn parse_device_errors(value: &str) -> Result<Option<u64>, String> {
+    let invalid = || {
+        format!(
+            "invalid --device-errors '{value}'; expected stop, log or log:<n> \
+             (n from 1 to {DEVICE_ERROR_LOG_MAX_LIMIT})"
+        )
+    };
+    match value {
+        "stop" => Ok(None),
+        "log" => Ok(Some(DEVICE_ERROR_LOG_DEFAULT_LIMIT)),
+        _ => {
+            let limit = value
+                .strip_prefix("log:")
+                .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|digits| digits.parse::<u64>().ok())
+                .filter(|limit| (1..=DEVICE_ERROR_LOG_MAX_LIMIT).contains(limit))
+                .ok_or_else(invalid)?;
+            Ok(Some(limit))
+        }
+    }
+}
+
+/// S7-32: every report of a `--device-errors log` run (also a failed one) says that the run is a
+/// diagnostic and carries the log; a `stop` run (`limit` = `None`) gets neither field.
+fn mark_device_error_diagnostic(
+    value: &mut Value,
+    board: &LoadedFirmwareBoard,
+    limit: Option<u64>,
+) {
+    // S7-32 slice R: the journal of `MOV CR0` (`--cr0-log`) goes into every report of the run as
+    // well; it is an observation, not a diagnostic mode, so it adds no `diagnostic_run`.
+    if let Some(journal) = board.cr0_journal() {
+        value["cr0_writes"] = cr0_journal_report(board, journal);
+    }
+    // S7-32 slice T: the MSR accesses refused with #GP(0) because the virtual CPU lacks the MSR
+    // (Windows unified runs install the journal); an observation, not a diagnostic mode.
+    if let Some(journal) = board.bus().msr_gp_journal() {
+        value["msr_gp"] = msr_gp_journal_report(board, journal);
+    }
+    if limit.is_some() {
+        value["diagnostic_run"] = json!(true);
+        value["device_errors"] = device_errors_report(board);
+    }
+}
+
+/// The `msr_gp` field of a Windows unified run: the `RDMSR`/`WRMSR` the set answered with #GP(0)
+/// because the virtual CPU lacks the MSR (ADR-0013, addendum «срез T»), each RIP with its image.
+fn msr_gp_journal_report(board: &LoadedFirmwareBoard, journal: &od_machine::MsrGpJournal) -> Value {
+    let memory = BoardMemory { board, vcpu: 0 };
+    let entries: Vec<Value> = journal
+        .entries()
+        .iter()
+        .map(|entry| {
+            json!({
+                "index": format!("{:#x}", entry.index),
+                "op": if entry.write { "wrmsr" } else { "rdmsr" },
+                "rip": format!("0x{:016x}", entry.rip),
+                "module": stop_snapshot::module_json(&memory, entry.rip),
+                "cpl": entry.cpl,
+                "retired": entry.retired,
+            })
+        })
+        .collect();
+    json!({"limit": journal.limit(), "count": journal.count(), "entries": entries})
+}
+
+/// The `cr0_writes` field of a `--cr0-log` run: the journaled `MOV CR0` in order, each RIP with the
+/// image that covers it at the end of the run (as the stop snapshot finds it; an INIT section the
+/// guest freed since may not translate any more: then `module` holds the reason).
+fn cr0_journal_report(board: &LoadedFirmwareBoard, journal: &od_machine::Cr0Journal) -> Value {
+    let hex = |value: u64| format!("0x{value:016x}");
+    let memory = BoardMemory { board, vcpu: 0 };
+    let entries: Vec<Value> = journal
+        .entries()
+        .iter()
+        .map(|entry| {
+            let mut value = json!({
+                "rip": hex(entry.rip),
+                "module": stop_snapshot::module_json(&memory, entry.rip),
+                "cpl": entry.cpl,
+                "old_cr0": hex(entry.old),
+                "rax": hex(entry.rax),
+                "rcx": hex(entry.rcx),
+                "rdi": hex(entry.rdi),
+                "retired": entry.retired,
+                "exceptions_delivered": entry.exceptions_delivered,
+                "interrupts_delivered": entry.interrupts_delivered,
+            });
+            match entry.outcome {
+                od_machine::Cr0WriteOutcome::Changed { new } => {
+                    value["outcome"] = json!("changed");
+                    value["new_cr0"] = json!(hex(new));
+                }
+                od_machine::Cr0WriteOutcome::Fault { vector, error_code } => {
+                    value["outcome"] = json!("fault");
+                    value["vector"] = json!(vector);
+                    value["error_code"] = json!(error_code);
+                }
+                od_machine::Cr0WriteOutcome::Unsupported { opcode } => {
+                    value["outcome"] = json!("unsupported");
+                    value["opcode"] = json!(opcode);
+                }
+            }
+            value
+        })
+        .collect();
+    json!({
+        "limit": journal.limit(),
+        "count": journal.count(),
+        "entries": entries,
+    })
+}
+
+/// The `device_errors` field of a `--device-errors log` run: the groups of absorbed accesses in
+/// the order of their first access. The run is a diagnostic, and the field says so.
+fn device_errors_report(board: &LoadedFirmwareBoard) -> Value {
+    let Some(log) = board.bus().device_error_log() else {
+        return Value::Null;
+    };
+    let report = log.report();
+    let hex = |value: u64| format!("0x{value:x}");
+    json!({
+        "mode": "log",
+        "diagnostic": true,
+        "compatibility_result": false,
+        "note": "refused guest device accesses were completed as an open bus (writes dropped, \
+                 reads all ones) and the run went on; from the first absorbed access the guest \
+                 may behave differently than on real hardware",
+        "event_limit": report.event_limit,
+        "group_limit": report.group_limit,
+        "events": report.events,
+        "stopped": report.stopped.map(|stop| match stop {
+            od_machine::DeviceErrorLogStop::EventLimit => "event_limit",
+            od_machine::DeviceErrorLogStop::GroupLimit => "group_limit",
+        }),
+        "groups": report.groups.iter().map(|group| json!({
+            "space": match group.key.space {
+                od_machine::IoSpace::Pio => "pio",
+                od_machine::IoSpace::Mmio => "mmio",
+            },
+            "device_index": group.key.device_index,
+            "region_base": group.region_base.map(hex),
+            "address": hex(group.key.address),
+            "direction": match group.key.direction {
+                od_machine::DeviceErrorDirection::Read => "read",
+                od_machine::DeviceErrorDirection::Write => "write",
+            },
+            "width": group.key.width.bytes(),
+            "kind": match &group.key.kind {
+                od_machine::DeviceErrorKind::Device(error) => format!("{error:?}"),
+                od_machine::DeviceErrorKind::UnmappedPort => "UnmappedPort".to_owned(),
+                od_machine::DeviceErrorKind::CrossesRegion => "CrossesRegion".to_owned(),
+                od_machine::DeviceErrorKind::SuppressedAfterAbsorbedRead => {
+                    "SuppressedAfterAbsorbedRead".to_owned()
+                }
+            },
+            "count": group.count,
+            "first_retired": group.first_retired,
+            "last_retired": group.last_retired,
+            "first_rip": hex(group.first_rip),
+            "first_cpl": group.first_cpl,
+            "first_value": group.first_value.map(hex),
+        })).collect::<Vec<_>>(),
     })
 }
 
@@ -2550,9 +2881,46 @@ mod tests {
         given
     }
 
-    /// `--no-turbo` and `--turbo-stats` belong to the unified loop, are off by default and are
-    /// taken once each; without `--cpu-loop unified` (the firmware profile loop, given or by
-    /// default) each is refused.
+    /// S7-32 slice R: `--cr0-log <n>` belongs to the unified loop, takes 1 to 4096 and is off by
+    /// default.
+    #[test]
+    fn cr0_log_needs_the_unified_loop_and_a_limit_from_1_to_4096() {
+        assert_eq!(parse(&unified_with(&[])).unwrap().cr0_log, None);
+        assert_eq!(
+            parse(&unified_with(&["--cr0-log", "64"])).unwrap().cr0_log,
+            Some(64)
+        );
+        assert_eq!(
+            parse(&unified_with(&["--cr0-log", "4096"]))
+                .unwrap()
+                .cr0_log,
+            Some(4096)
+        );
+        for value in ["0", "4097", "-1", "x", ""] {
+            let error = parse(&unified_with(&["--cr0-log", value])).err().unwrap();
+            assert!(error.contains("invalid --cr0-log"), "{value}: {error}");
+        }
+        let error = parse(&args(&[
+            "--image",
+            "rom.bin",
+            "--com1-out",
+            "out.com1",
+            "--budget",
+            "10",
+            "--cr0-log",
+            "8",
+        ]))
+        .err()
+        .unwrap();
+        assert!(
+            error.contains("--cr0-log requires --cpu-loop unified"),
+            "{error}"
+        );
+    }
+
+    /// `--no-turbo`, `--turbo-stats` and `--turbo-profile` belong to the unified loop, are off by
+    /// default and are taken once each; without `--cpu-loop unified` (the firmware profile loop,
+    /// given or by default) each is refused.
     #[test]
     fn no_turbo_and_turbo_stats_need_the_unified_loop_are_taken_once_and_are_off_by_default() {
         let options = parse(&unified_with(&[])).unwrap();
@@ -2563,7 +2931,10 @@ mod tests {
         assert!(!options.no_turbo && options.turbo_stats);
         let options = parse(&unified_with(&["--no-turbo", "--turbo-stats"])).unwrap();
         assert!(options.no_turbo && options.turbo_stats);
-        for flag in ["--no-turbo", "--turbo-stats"] {
+        assert!(!options.turbo_profile);
+        let options = parse(&unified_with(&["--turbo-profile"])).unwrap();
+        assert!(options.turbo_profile && !options.turbo_stats && !options.no_turbo);
+        for flag in ["--no-turbo", "--turbo-stats", "--turbo-profile"] {
             assert!(parse(&unified_with(&[flag, flag])).is_err(), "{flag} twice");
             let required = [
                 "--image",
@@ -3297,8 +3668,192 @@ mod tests {
         )
     }
 
+    /// S7-32 diagnostic: every failure after the boot leaves through `write_boot_outputs`, which
+    /// marks the report of a `--device-errors log` run: the `--framebuffer-out` path that aliases
+    /// COM1 (the check after the boot), `NVRAM was not bound` (a board without NVRAM), and an
+    /// `--acpi-out` whose application did not complete — a report the runner turns into `error`,
+    /// with exit code 5, not the 7 the run had (it absorbed a refusal). `stop` adds nothing.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn every_failure_after_the_boot_keeps_the_mark_and_an_error_has_code_5() {
+        // mov dx, 0x1234 (no device); in al, dx; hlt
+        let rom = rom_with_code(&[0x66, 0xBA, 0x34, 0x12, 0xEC, 0xF4]);
+        let dir = std::env::temp_dir().join(format!("od-runner-outputs-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let com1 = dir.join("com1.txt");
+        let com1 = com1.to_str().unwrap();
+        let mut config = board_config(None, false, None);
+        apply_unified(&mut config);
+        assert!(config.nvram.is_none(), "the board binds no NVRAM");
+        let outputs: [(&[&str], &str, &str, u8); 3] = [
+            (&["--framebuffer-out", com1], "paths", "invalid_input", 3),
+            (&["--nvram-out", "nvram.out"], "nvram_out", "run_error", 5),
+            (
+                &["--fv-app", "acpi", "--acpi-out", "acpi.out"],
+                "acpi_out",
+                "error",
+                5,
+            ),
+        ];
+        for (extra, kind, status, code) in outputs {
+            for mode in ["log", "stop"] {
+                let mut arguments = args(&[
+                    "--image",
+                    "rom.bin",
+                    "--com1-out",
+                    com1,
+                    "--budget",
+                    "100",
+                    "--cpu-loop",
+                    "unified",
+                    "--device-errors",
+                    mode,
+                ]);
+                arguments.extend(args(extra));
+                let options = parse(&arguments).unwrap();
+                let mut diagnostics = Diagnostics {
+                    device_error_limit: options.device_error_limit,
+                    ..Diagnostics::default()
+                };
+                let mut first = boot(
+                    &rom,
+                    &config,
+                    100,
+                    com1,
+                    None,
+                    &[],
+                    &mut diagnostics,
+                    Some(od_machine::UnifiedGuest::Linux),
+                    None,
+                    &[],
+                    None,
+                    &[],
+                )
+                .unwrap_or_else(|(value, _)| panic!("{value}"));
+                // The boot itself: a refusal absorbed in log mode, a stop on it in stop mode.
+                assert_eq!(first.code, if mode == "log" { 7 } else { 5 });
+                let (value, got) = write_boot_outputs(&options, &mut first)
+                    .expect_err("the output fails after the boot");
+                assert_eq!(got, code, "{kind} {mode}: {value}");
+                assert_eq!(value["status"], status, "{kind} {mode}: {value}");
+                assert_eq!(value["error"]["kind"], kind, "{kind} {mode}: {value}");
+                if mode == "log" {
+                    assert_eq!(value["diagnostic_run"], true, "{kind}: {value}");
+                    assert_eq!(value["device_errors"]["events"], 1, "{kind}: {value}");
+                } else {
+                    assert!(value.get("diagnostic_run").is_none(), "{kind}: {value}");
+                    assert!(value.get("device_errors").is_none(), "{kind}: {value}");
+                }
+            }
+        }
+        // The codes of a report turned into `error`: at least 5, a firmware stop keeps its 6.
+        assert_eq!(
+            [0, 5, 6, 7].map(error_exit_code),
+            [5, 5, 6, 5],
+            "7 (completed with absorbed refusals) becomes the 5 of error"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// S7-32 slice R: a `--cr0-log` run carries `cr0_writes` in every report (here the run error
+    /// of the unified loop on a board without the Linux profile), and adds no diagnostic mark; a
+    /// run without it has no such field.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn a_cr0_log_run_reports_the_journal_and_is_no_diagnostic_run() {
+        let rom = halting_rom();
+        let dir = std::env::temp_dir().join(format!("od-runner-cr0-log-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let com1 = dir.join("com1.txt");
+        let config = board_config(None, false, None);
+        for limit in [Some(4), None] {
+            let mut diagnostics = Diagnostics {
+                cr0_log: limit,
+                ..Diagnostics::default()
+            };
+            let result = boot(
+                &rom,
+                &config,
+                100,
+                com1.to_str().unwrap(),
+                None,
+                &[],
+                &mut diagnostics,
+                Some(od_machine::UnifiedGuest::Windows),
+                None,
+                &[],
+                None,
+                &[],
+            );
+            let Err((value, _)) = result else {
+                panic!("the unified loop refuses a board without the Linux profile");
+            };
+            assert!(value.get("diagnostic_run").is_none(), "{value}");
+            if limit.is_some() {
+                assert_eq!(value["cr0_writes"]["limit"], 4, "{value}");
+                assert_eq!(value["cr0_writes"]["count"], 0, "{value}");
+                assert_eq!(value["cr0_writes"]["entries"], json!([]), "{value}");
+            } else {
+                assert!(value.get("cr0_writes").is_none(), "{value}");
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// S7-32 diagnostic: a `--device-errors log` run that fails in the run itself (`run_error`;
+    /// here the unified loop refuses a board without the Linux profile) still says that it is a
+    /// diagnostic and carries the log; a `stop` run gets neither field.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn a_run_error_of_a_device_errors_log_run_keeps_the_diagnostic_mark() {
+        let rom = halting_rom();
+        let dir = std::env::temp_dir().join(format!("od-runner-run-error-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let com1 = dir.join("com1.txt");
+        let config = board_config(None, false, None);
+        for limit in [Some(5), None] {
+            let mut diagnostics = Diagnostics {
+                device_error_limit: limit,
+                ..Diagnostics::default()
+            };
+            let result = boot(
+                &rom,
+                &config,
+                100,
+                com1.to_str().unwrap(),
+                None,
+                &[],
+                &mut diagnostics,
+                Some(od_machine::UnifiedGuest::Windows),
+                None,
+                &[],
+                None,
+                &[],
+            );
+            let Err((value, code)) = result else {
+                panic!("the unified loop refuses a board without the Linux profile");
+            };
+            assert_eq!((value["status"].as_str(), code), (Some("run_error"), 5));
+            if limit.is_some() {
+                assert_eq!(value["diagnostic_run"], true, "{value}");
+                assert_eq!(value["device_errors"]["events"], 0, "{value}");
+                assert_eq!(value["device_errors"]["event_limit"], 5, "{value}");
+            } else {
+                assert!(value.get("diagnostic_run").is_none(), "{value}");
+                assert!(value.get("device_errors").is_none(), "{value}");
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn halting_rom() -> Vec<u8> {
+        rom_with_code(&[0xf4]) // hlt
+    }
+
+    /// The ROM of [`halting_rom`] with `code` at its entry.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn rom_with_code(code: &[u8]) -> Vec<u8> {
         const HANDOFF_MINOR_MAX: u16 = 12;
         const IMAGE_BYTES: usize = 0x40_0000;
         let mut image = vec![0u8; IMAGE_BYTES];
@@ -3311,7 +3866,7 @@ mod tests {
         image[0x28..0x2A].copy_from_slice(&1u16.to_le_bytes());
         // The NVMe handoff descriptor needs a ROM that declares its minor version.
         image[0x2a..0x2c].copy_from_slice(&HANDOFF_MINOR_MAX.to_le_bytes());
-        image[0x40] = 0xf4; // hlt
+        image[0x40..0x40 + code.len()].copy_from_slice(code);
         let mut crc = 0xFFFF_FFFFu32;
         for &byte in &image {
             crc ^= u32::from(byte);

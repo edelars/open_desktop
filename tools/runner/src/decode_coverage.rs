@@ -12,26 +12,41 @@
 //! byte, the ModRM group or register form); a decoded instruction whose length differs from the
 //! measured one is reported separately (a defect of one of the two).
 //!
-//! This is a static diagnostic: it does not run code, does not decide what executes (the profile
-//! set of a run admits a subset of the decoded forms), and a function range may hold data the
-//! sweep reads as code. It writes one JSON report to stdout.
+//! This is a static diagnostic: it does not run guest code, and a function range may hold data the
+//! sweep reads as code. Without `--exec` it does not decide what executes (the profile set of a run
+//! admits a subset of the decoded forms). With `--exec windows` (S7-32 slice S, CPL0 only) every
+//! decoded form is also executed one step in a sandbox by the CPL0 set of the unified loop for the
+//! Windows guest ([`exec`]); the sweep then also follows the targets of `call rel32` outside
+//! `.pdata`, and what it finds there is reported only in the `exec` section (the `images`, `gaps`
+//! and `length_mismatches` fields stay those of the `.pdata` sweep). It writes one JSON report to
+//! stdout.
+
+mod exec;
+mod seh;
 
 use od_isa::length::long64_length;
-use od_isa::long_decode::{DecodeError, Opcode, OpcodeMap, decode};
+use od_isa::long_decode::{DecodeError, Opcode, OpcodeMap, Operation, decode};
 use od_isa::memory::{
     AccessContext, AccessOrigin, GuestMemory, InstructionMode, MemoryError, PrivilegeLevel,
 };
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: decode-coverage [--cpl 0|3] [--top <n>] <pe32+ image> ...";
+const USAGE: &str =
+    "usage: decode-coverage [--cpl 0|3] [--exec windows] [--top <n>] <pe32+ image> ...";
 
 struct Image {
     base: u64,
     bytes: Vec<u8>,
     subsystem: u16,
     functions: Vec<(u32, u32)>,
+    /// `RUNTIME_FUNCTION` entries (begin, end, unwind info RVA), sorted by begin (S7-32 slice T:
+    /// the `__try` scopes of `--exec`).
+    runtime_functions: Vec<(u32, u32, u32)>,
+    /// Export (index 0) and import (index 1) directories: (RVA, size).
+    export_directory: (usize, usize),
+    import_directory: (usize, usize),
 }
 
 struct ImageMemory<'a> {
@@ -98,6 +113,17 @@ fn load_image(file: &[u8]) -> Result<Image, String> {
     let size_of_headers = u32_at(file, optional + 60).ok_or("short optional header")? as usize;
     let subsystem = u16_at(file, optional + 68).ok_or("short optional header")?;
     let directories = u32_at(file, optional + 108).ok_or("short optional header")?;
+    let directory = |index: usize| -> (usize, usize) {
+        if directories as usize > index {
+            (
+                u32_at(file, optional + 112 + index * 8).unwrap_or(0) as usize,
+                u32_at(file, optional + 112 + index * 8 + 4).unwrap_or(0) as usize,
+            )
+        } else {
+            (0, 0)
+        }
+    };
+    let (export_directory, import_directory) = (directory(0), directory(1));
     let (pdata_rva, pdata_size) = if directories > 3 {
         (
             u32_at(file, optional + 112 + 3 * 8).ok_or("short directories")? as usize,
@@ -130,14 +156,17 @@ fn load_image(file: &[u8]) -> Result<Image, String> {
         bytes[rva..rva + length].copy_from_slice(&file[raw..raw + length]);
     }
     let mut functions = Vec::new();
+    let mut runtime_functions = Vec::new();
     for entry in (pdata_rva..pdata_rva + pdata_size).step_by(12) {
         let (Some(begin), Some(end)) = (u32_at(&bytes, entry), u32_at(&bytes, entry + 4)) else {
             break;
         };
         if begin < end && (end as usize) <= size_of_image {
             functions.push((begin, end));
+            runtime_functions.push((begin, end, u32_at(&bytes, entry + 8).unwrap_or(0)));
         }
     }
+    runtime_functions.sort_unstable();
     functions.sort_unstable();
     functions.dedup();
     Ok(Image {
@@ -145,6 +174,9 @@ fn load_image(file: &[u8]) -> Result<Image, String> {
         bytes,
         subsystem,
         functions,
+        runtime_functions,
+        export_directory,
+        import_directory,
     })
 }
 
@@ -279,6 +311,7 @@ fn hex(bytes: &[u8]) -> String {
 
 pub fn run(args: &[String]) -> ExitCode {
     let mut cpl = None;
+    let mut exec_set = false;
     let mut top = 200usize;
     let mut files = Vec::new();
     let mut iter = args.iter();
@@ -287,6 +320,13 @@ pub fn run(args: &[String]) -> ExitCode {
             "--cpl" => match iter.next().map(String::as_str) {
                 Some("0") => cpl = Some(PrivilegeLevel::Ring0),
                 Some("3") => cpl = Some(PrivilegeLevel::Ring3),
+                _ => {
+                    eprintln!("{USAGE}");
+                    return ExitCode::from(3);
+                }
+            },
+            "--exec" => match iter.next().map(String::as_str) {
+                Some("windows") => exec_set = true,
                 _ => {
                     eprintln!("{USAGE}");
                     return ExitCode::from(3);
@@ -302,14 +342,33 @@ pub fn run(args: &[String]) -> ExitCode {
             _ => files.push(arg.clone()),
         }
     }
-    if files.is_empty() {
+    // The sandbox runs the CPL0 set: an explicit CPL3 is a usage error.
+    if files.is_empty() || (exec_set && cpl == Some(PrivilegeLevel::Ring3)) {
         eprintln!("{USAGE}");
         return ExitCode::from(3);
     }
+    match coverage(&files, cpl, exec_set, top) {
+        Ok(report) => {
+            println!("{}", serde_json::to_string_pretty(&report).expect("JSON"));
+            ExitCode::SUCCESS
+        }
+        Err(code) => ExitCode::from(code),
+    }
+}
+
+/// The report of the command for `files` (the arguments already checked). `Err` is the exit code:
+/// 4 when the sandbox state of `--exec` is refused by the set (a defect of the tool).
+fn coverage(
+    files: &[String],
+    cpl: Option<PrivilegeLevel>,
+    exec_set: bool,
+    top: usize,
+) -> Result<Value, u8> {
+    let mut exec = exec_set.then(exec::ExecCoverage::windows);
     let mut gaps: HashMap<String, Gap> = HashMap::new();
     let mut reports = Vec::new();
     let mut mismatches = Vec::new();
-    for path in &files {
+    for path in files {
         let name = std::path::Path::new(path)
             .file_name()
             .map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned());
@@ -339,57 +398,148 @@ pub fn run(args: &[String]) -> ExitCode {
             bytes: &image.bytes,
         };
         let (mut decoded, mut refused, mut invalid, mut unmeasured) = (0u64, 0u64, 0u64, 0u64);
-        for &(begin, end) in &image.functions {
+        // The exec sandbox runs CPL0 images only.
+        let mut image_exec = exec.as_mut().filter(|_| privilege == PrivilegeLevel::Ring0);
+        let inside_pdata = |target: u32| {
+            let index = image
+                .functions
+                .partition_point(|function| function.0 <= target);
+            index > 0 && image.functions[index - 1].1 > target
+        };
+        // `.pdata` ranges first; with `--exec`, then sweeps from the targets of `call rel32` outside
+        // `.pdata` (to the first RET, JMP or INT3), which count only in the exec section.
+        let seh_scopes = seh::SehScopes::new(&image);
+        let mut queue: VecDeque<(u32, u32, bool)> = image
+            .functions
+            .iter()
+            .map(|&(begin, end)| (begin, end, false))
+            .collect();
+        let mut call_targets = BTreeSet::new();
+        let mut followed = BTreeSet::new();
+        while let Some((begin, end, extra)) = queue.pop_front() {
             let mut rva = begin;
+            let mut last_ecx = None;
             while rva < end {
                 let at = rva as usize;
                 let window = &image.bytes[at..image.bytes.len().min(at + 15)];
                 let measured = long64_length(window);
                 let rip = image.base.wrapping_add(u64::from(rva));
+                let mut stop = false;
                 let step = match decode(&mut memory, rip, context) {
                     Ok(instruction) => {
-                        decoded += 1;
                         let length = usize::from(instruction.length);
-                        if measured != Ok(length) && mismatches.len() < 50 {
-                            mismatches.push(json!({
-                                "file": name, "rva": format!("{rva:#x}"),
-                                "bytes": hex(&window[..window.len().min(length.max(1))]),
-                                "decoder": length, "measured": format!("{measured:?}"),
-                            }));
+                        if !extra {
+                            decoded += 1;
+                            if measured != Ok(length) && mismatches.len() < 50 {
+                                mismatches.push(json!({
+                                    "file": name, "rva": format!("{rva:#x}"),
+                                    "bytes": hex(&window[..window.len().min(length.max(1))]),
+                                    "decoder": length, "measured": format!("{measured:?}"),
+                                }));
+                            }
+                        }
+                        if let Some(exec) = image_exec.as_deref_mut() {
+                            let bytes = &window[..length.min(window.len())];
+                            // S7-32 slice T: whether an `RDMSR`/`WRMSR` lies inside a `__try` scope
+                            // (only for those: the scope walk is not free).
+                            let in_try = matches!(
+                                instruction.operation,
+                                Operation::ReadMsr | Operation::WriteMsr
+                            ) && seh_scopes.inside_try(rva);
+                            if let Err(error) = exec.observe(
+                                &name,
+                                rva,
+                                window,
+                                bytes,
+                                &instruction,
+                                last_ecx,
+                                extra,
+                                in_try,
+                            ) {
+                                eprintln!(
+                                    "decode-coverage --exec: the sandbox state is refused: {error:?}"
+                                );
+                                return Err(4);
+                            }
+                            if bytes.len() == 5 && bytes[0] == 0xb9 {
+                                last_ecx = Some(u32::from_le_bytes([
+                                    bytes[1], bytes[2], bytes[3], bytes[4],
+                                ]));
+                            }
+                            if let Operation::Call { displacement } = instruction.operation {
+                                let target =
+                                    (i64::from(rva) + length as i64 + i64::from(displacement))
+                                        as u32;
+                                call_targets.insert(target);
+                                if (target as usize) < image.bytes.len()
+                                    && !inside_pdata(target)
+                                    && followed.insert(target)
+                                {
+                                    queue.push_back((target, image.bytes.len() as u32, true));
+                                }
+                            }
+                            stop = extra
+                                && matches!(
+                                    instruction.operation,
+                                    Operation::Return { .. }
+                                        | Operation::Jump { .. }
+                                        | Operation::IndirectJump { .. }
+                                        | Operation::Int3
+                                );
                         }
                         length
                     }
                     Err(error) => {
                         let Ok(length) = measured else {
-                            unmeasured += 1;
+                            if !extra {
+                                unmeasured += 1;
+                            }
                             break;
                         };
                         let kind = match error {
-                            DecodeError::Unsupported { .. } => {
-                                refused += 1;
-                                ""
-                            }
+                            DecodeError::Unsupported { .. } => "",
                             DecodeError::Memory(_) => {
-                                unmeasured += 1;
+                                if !extra {
+                                    unmeasured += 1;
+                                }
                                 break;
                             }
-                            _ => {
-                                invalid += 1;
-                                "#UD "
-                            }
+                            _ => "#UD ",
                         };
                         let key = format!("{kind}{}", signature(&window[..length]));
-                        let gap = gaps.entry(key).or_default();
-                        gap.count += 1;
-                        *gap.files.entry(name.clone()).or_default() += 1;
-                        gap.example.get_or_insert_with(|| {
-                            (name.clone(), u64::from(rva), hex(&window[..length]))
-                        });
+                        if extra {
+                            if let Some(exec) = image_exec.as_deref_mut() {
+                                exec.extra_refusal(key);
+                            }
+                        } else {
+                            if kind.is_empty() {
+                                refused += 1;
+                            } else {
+                                invalid += 1;
+                            }
+                            let gap = gaps.entry(key).or_default();
+                            gap.count += 1;
+                            *gap.files.entry(name.clone()).or_default() += 1;
+                            gap.example.get_or_insert_with(|| {
+                                (name.clone(), u64::from(rva), hex(&window[..length]))
+                            });
+                        }
                         length
                     }
                 };
                 rva += step.max(1) as u32;
+                if stop {
+                    break;
+                }
             }
+        }
+        if let Some(exec) = image_exec {
+            exec.call_targets_outside_pdata(
+                call_targets
+                    .iter()
+                    .filter(|target| !inside_pdata(**target))
+                    .count() as u64,
+            );
         }
         reports.push(json!({
             "file": name,
@@ -420,15 +570,17 @@ pub fn run(args: &[String]) -> ExitCode {
             })
         })
         .collect();
-    let report = json!({
+    let mut report = json!({
         "command": "decode-coverage",
         "images": reports,
         "distinct_forms": total_gaps,
         "gaps": gaps,
         "length_mismatches": mismatches,
     });
-    println!("{}", serde_json::to_string_pretty(&report).expect("JSON"));
-    ExitCode::SUCCESS
+    if let Some(exec) = &exec {
+        report["exec"] = exec.report(top);
+    }
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -495,5 +647,386 @@ mod tests {
         let mut outside = file.clone();
         outside[section + 12..section + 16].copy_from_slice(&0x3000u32.to_le_bytes());
         assert!(load_image(&outside).is_ok());
+    }
+
+    /// A PE32+ with one section at RVA 0x1000 (0x1000 bytes) holding `code` at its start and a
+    /// `.pdata` table at RVA 0x1800 with `functions`; subsystem native (CPL0).
+    fn pe(code: &[(u32, &[u8])], functions: &[(u32, u32)]) -> Vec<u8> {
+        let mut file = vec![0u8; 0x1200];
+        file[0x3c] = 0x80;
+        file[0x80..0x84].copy_from_slice(b"PE\0\0");
+        file[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        file[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        file[0x94..0x96].copy_from_slice(&240u16.to_le_bytes());
+        let optional = 0x98;
+        file[optional..optional + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        file[optional + 24..optional + 32].copy_from_slice(&0x1_4000_0000u64.to_le_bytes());
+        file[optional + 56..optional + 60].copy_from_slice(&0x2000u32.to_le_bytes());
+        file[optional + 60..optional + 64].copy_from_slice(&0x200u32.to_le_bytes());
+        file[optional + 68..optional + 70].copy_from_slice(&1u16.to_le_bytes());
+        file[optional + 108..optional + 112].copy_from_slice(&16u32.to_le_bytes());
+        file[optional + 112 + 24..optional + 112 + 28].copy_from_slice(&0x1800u32.to_le_bytes());
+        let pdata_size = (functions.len() * 12) as u32;
+        file[optional + 112 + 28..optional + 112 + 32].copy_from_slice(&pdata_size.to_le_bytes());
+        let section = optional + 240;
+        file[section + 8..section + 12].copy_from_slice(&0x1000u32.to_le_bytes());
+        file[section + 12..section + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        file[section + 16..section + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+        file[section + 20..section + 24].copy_from_slice(&0x200u32.to_le_bytes());
+        for (rva, bytes) in code {
+            let at = 0x200 + (*rva as usize - 0x1000);
+            file[at..at + bytes.len()].copy_from_slice(bytes);
+        }
+        for (index, (begin, end)) in functions.iter().enumerate() {
+            let at = 0x200 + 0x800 + index * 12;
+            file[at..at + 4].copy_from_slice(&begin.to_le_bytes());
+            file[at + 4..at + 8].copy_from_slice(&end.to_le_bytes());
+        }
+        file
+    }
+
+    fn exec_report(name: &str, file: &[u8]) -> Value {
+        let path = std::env::temp_dir().join(format!(
+            "od-decode-coverage-{}-{name}.sys",
+            std::process::id()
+        ));
+        std::fs::write(&path, file).unwrap();
+        let report = coverage(&[path.to_string_lossy().into_owned()], None, true, 50);
+        std::fs::remove_file(&path).unwrap();
+        report.unwrap()
+    }
+
+    fn rows<'a>(report: &'a Value, list: &str) -> &'a Vec<Value> {
+        report["exec"][list].as_array().unwrap()
+    }
+
+    #[test]
+    fn exec_reports_a_form_the_set_refuses_and_the_forms_it_runs() {
+        // S7-32 slice S: `67 F2 A6` (REPNE CMPSB, address size 32) decodes and the CPL0 set never
+        // runs it; NOP and RET run; `F3 6C` (REP INSB) is a decoder refusal and stays in `gaps`.
+        let code: &[u8] = &[0x67, 0xf2, 0xa6, 0x90, 0xf3, 0x6c, 0xc3];
+        let report = exec_report("refuse", &pe(&[(0x1000, code)], &[(0x1000, 0x1007)]));
+        assert_eq!(report["exec"]["verdicts"]["never"], 1, "{report}");
+        assert_eq!(report["exec"]["verdicts"]["exec"], 2, "{report}");
+        let never = &rows(&report, "families")[0];
+        assert_eq!(never["verdict"], "never");
+        assert_eq!(never["operation"], "RepneCmpsbAddr32");
+        assert_eq!(rows(&report, "forms")[0]["form"], "67 F2 A6");
+        assert_eq!(report["gaps"][0]["form"], "F3 6C");
+        assert_eq!(report["images"][0]["decoded"], 3);
+        assert_eq!(report["images"][0]["refused"], 1);
+    }
+
+    #[test]
+    fn exec_follows_a_call_target_outside_pdata_only_in_the_exec_section() {
+        // `call 0x1100; ret` in `.pdata`; at 0x1100, outside it, `67 F2 A6; F3 6C; ret`.
+        let call: &[u8] = &[0xe8, 0xfb, 0x00, 0x00, 0x00, 0xc3];
+        let target: &[u8] = &[0x67, 0xf2, 0xa6, 0xf3, 0x6c, 0xc3];
+        let file = pe(&[(0x1000, call), (0x1100, target)], &[(0x1000, 0x1006)]);
+        let report = exec_report("follow", &file);
+        assert_eq!(report["images"][0]["decoded"], 2, "{report}");
+        assert_eq!(report["images"][0]["refused"], 0);
+        assert!(report["gaps"].as_array().unwrap().is_empty());
+        assert_eq!(report["exec"]["extra_instructions"], 2);
+        assert_eq!(report["exec"]["call_targets_outside_pdata"], 1);
+        assert_eq!(report["exec"]["verdicts"]["never"], 1);
+        assert_eq!(rows(&report, "extra_decoder_refusals")[0]["form"], "F3 6C");
+    }
+
+    /// S7-32 slice T: `msr_indexes` counts the `RDMSR`/`WRMSR` inside a `__try` scope only under
+    /// `__C_specific_handler` (named through the `jmp [IAT]` stub of a driver), not under
+    /// `__GSHandlerCheck` (no scope table) and not in a `__finally` scope (`JumpTarget` 0); and the
+    /// decision of each (index, direction) is the set's own: `60DH` is modelled, `3FAH` is #GP(0).
+    #[test]
+    fn exec_counts_msr_accesses_inside_try_only_under_the_c_specific_handler() {
+        let le = |value: u32| value.to_le_bytes();
+        let unwind = |handler: u32, scopes: &[(u32, u32, u32, u32)]| -> Vec<u8> {
+            let mut info = vec![0x09, 0, 0, 0]; // version 1, UNW_FLAG_EHANDLER, no codes
+            info.extend(le(handler));
+            info.extend(le(scopes.len() as u32));
+            for &(begin, end, filter, target) in scopes {
+                for value in [begin, end, filter, target] {
+                    info.extend(le(value));
+                }
+            }
+            info
+        };
+        let mut pdata = Vec::new();
+        for (begin, end, info) in [
+            (0x1000u32, 0x1008u32, 0x1100u32),
+            (0x1010, 0x1018, 0x1140),
+            (0x1020, 0x1028, 0x1180),
+            (0x1030, 0x1038, 0x11c0),
+        ] {
+            for value in [begin, end, info] {
+                pdata.extend(le(value));
+            }
+        }
+        let mut import = Vec::new();
+        for value in [0x1300u32, 0, 0, 0x1380, 0x1340, 0, 0, 0, 0, 0] {
+            import.extend(le(value));
+        }
+        let thunks: Vec<u8> = [0x1400u64, 0x1420, 0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let f1: &[u8] = &[0xb9, 0x0d, 0x06, 0x00, 0x00, 0x0f, 0x32, 0xc3]; // mov ecx, 0x60d; rdmsr; ret
+        let f2: &[u8] = &[0xb9, 0xfa, 0x03, 0x00, 0x00, 0x0f, 0x32, 0xc3]; // mov ecx, 0x3fa; rdmsr; ret
+        let f3: &[u8] = &[0xb9, 0x11, 0x06, 0x00, 0x00, 0x0f, 0x32, 0xc3]; // mov ecx, 0x611; rdmsr; ret
+        let stub_c = [0xff, 0x25, 0xfa, 0x02, 0x00, 0x00]; // jmp [0x1340]
+        let stub_gs = [0xff, 0x25, 0xf2, 0x02, 0x00, 0x00]; // jmp [0x1348]
+        // A static `__GSHandlerCheck_SEH` without a name: it calls the `__C_specific_handler` stub.
+        let static_seh = [0xe8, 0xdb, 0xff, 0xff, 0xff, 0xc3]; // call 0x1040; ret
+        let f4: &[u8] = &[0xb9, 0x06, 0x06, 0x00, 0x00, 0x0f, 0x32, 0xc3]; // mov ecx, 0x606; rdmsr; ret
+        let u4 = unwind(0x1060, &[(0x1035, 0x1037, 1, 0x1037)]);
+        let u1 = unwind(0x1040, &[(0x1005, 0x1007, 1, 0x1007)]);
+        // Under `__GSHandlerCheck` the bytes after the handler are GS data, not a scope table, even
+        // when they would read as a scope that covers the `rdmsr`.
+        let u2 = unwind(0x1050, &[(0x1015, 0x1017, 1, 0x1017)]);
+        let u3 = unwind(0x1040, &[(0x1025, 0x1027, 0x1060, 0)]);
+        let c_name = b"\0\0__C_specific_handler\0";
+        let gs_name = b"\0\0__GSHandlerCheck\0";
+        let code: Vec<(u32, &[u8])> = vec![
+            (0x1000, f1),
+            (0x1010, f2),
+            (0x1020, f3),
+            (0x1030, f4),
+            (0x1040, &stub_c),
+            (0x1050, &stub_gs),
+            (0x1100, &u1),
+            (0x1140, &u2),
+            (0x1180, &u3),
+            (0x11c0, &u4),
+            (0x1060, &static_seh),
+            (0x1200, &import),
+            (0x1300, &thunks),
+            (0x1340, &thunks),
+            (0x1380, b"ntoskrnl.exe\0"),
+            (0x1400, c_name),
+            (0x1420, gs_name),
+        ];
+        let mut file = pe(&code, &[]);
+        // The .pdata table at 0x1800 (four entries) and the import directory (index 1).
+        let optional = 0x98;
+        file[0x200 + 0x800..0x200 + 0x800 + pdata.len()].copy_from_slice(&pdata);
+        file[optional + 112 + 28..optional + 112 + 32]
+            .copy_from_slice(&(pdata.len() as u32).to_le_bytes());
+        file[optional + 112 + 8..optional + 112 + 12].copy_from_slice(&0x1200u32.to_le_bytes());
+        file[optional + 112 + 12..optional + 112 + 16].copy_from_slice(&40u32.to_le_bytes());
+        let report = exec_report("seh", &file);
+        let msr = |index: &str| -> Value {
+            rows(&report, "msr_indexes")
+                .iter()
+                .find(|row| row["index"] == index)
+                .cloned()
+                .unwrap_or_else(|| panic!("{index}: {report}"))
+        };
+        assert_eq!(msr("0x60d")["in_try"], 1, "{report}");
+        assert_eq!(msr("0x60d")["decision"], "model");
+        assert_eq!(
+            msr("0x3fa")["in_try"],
+            0,
+            "__GSHandlerCheck has no scope table"
+        );
+        assert_eq!(msr("0x3fa")["decision"], "gp");
+        assert_eq!(
+            msr("0x611")["in_try"],
+            0,
+            "a __finally scope is not a __try"
+        );
+        assert_eq!(msr("0x606")["in_try"], 1, "a static __GSHandlerCheck_SEH");
+    }
+
+    /// S7-32 slice T: the scope walk follows chained unwind info to the primary entry, places the
+    /// language-specific data after an odd number of unwind codes rounded up to even, and names a
+    /// static handler only by what its straight-line body reaches: a `call`/tail `jmp` to
+    /// `__C_specific_handler` (direct or through the import) counts; a call after `ret`, `ret n`,
+    /// `rep ret`, `int3` or an unconditional `jmp` belongs to another function and does not.
+    #[test]
+    fn exec_in_try_follows_chains_odd_codes_and_the_static_handler_body() {
+        // Layout: functions 0x1000.., the stub 0x1180, handlers 0x1200.., .pdata 0x1800,
+        // unwind info 0x1900.. (0x40 apart: a chained record takes 0x34), imports 0x1e00..
+        const C_STUB: u32 = 0x1180;
+        const C_SLOT: u32 = 0x1e40;
+        let le = |value: u32| value.to_le_bytes();
+        let function = |k: u32| 0x1000 + 0x10 * k;
+        let handler_at = |k: u32| 0x1200 + 0x20 * k;
+        let unwind_at = |k: u32| 0x1900 + 0x40 * k;
+        let rel32 = |from_next: u32, to: u32| (to as i64 - from_next as i64) as i32;
+        // EHANDLER unwind info with `codes` unwind codes, then the handler and one scope over the
+        // `rdmsr` of function `k`.
+        let unwind = |k: u32, codes: u8, handler: u32| -> Vec<u8> {
+            let mut info = vec![0x09, 2 * codes, codes, 0];
+            info.extend(vec![0x11; 2 * usize::from(codes)]);
+            if codes % 2 == 1 {
+                info.extend([0, 0]); // the padding slot
+            }
+            info.extend(le(handler));
+            info.extend(le(1));
+            for value in [function(k) + 5, function(k) + 7, 1, function(k) + 7] {
+                info.extend(le(value));
+            }
+            info
+        };
+        let call_c = |at: u32| -> Vec<u8> {
+            let mut code = vec![0xe8];
+            code.extend(rel32(at + 5, C_STUB).to_le_bytes());
+            code
+        };
+        let mut code: Vec<(u32, Vec<u8>)> = Vec::new();
+        let mut pdata = Vec::new();
+        let mut expected = Vec::new();
+        let mut stub = vec![0xff, 0x25];
+        stub.extend(rel32(C_STUB + 6, C_SLOT).to_le_bytes());
+        code.push((C_STUB, stub));
+        // (static handler body or None for the named stub, unwind codes, chained, expected)
+        let mut handlers: Vec<(Option<Vec<u8>>, u8, bool, u64)> = vec![
+            (None, 0, true, 1), // chained to a primary entry under __C_specific_handler
+            (None, 1, false, 1),
+            (None, 3, false, 1),
+        ];
+        for (prefix, counts) in [
+            (vec![0xc3], 0u64),          // ret, then a call of the next function
+            (vec![0xc2, 0x00, 0x00], 0), // ret 0
+            (vec![0xf3, 0xc3], 0),       // rep ret
+            (vec![0xeb, 0x05], 0),       // jmp over the call
+            (vec![0xcc], 0),             // int3
+            (vec![0xff, 0xe0], 0),       // jmp rax
+            (vec![0x48, 0x89, 0xc8], 1), // mov rax, rcx; call __C_specific_handler
+            (vec![0x48, 0xff, 0xe0], 0), // rex.w jmp rax
+            (vec![0x3e, 0xff, 0xe0], 0), // notrack jmp rax
+            (vec![0xff, 0x28], 0),       // jmp far [rax]
+        ] {
+            handlers.push((Some(prefix), 0, false, counts));
+        }
+        // Tail jumps and an indirect call through the import.
+        handlers.push((Some(vec![0xe9]), 0, false, 1)); // jmp rel32 __C_specific_handler
+        handlers.push((Some(vec![0x48, 0xff, 0x25]), 0, false, 1)); // jmp [rip+slot]
+        handlers.push((Some(vec![0xff, 0x15]), 0, false, 1)); // call [rip+slot]
+        // mov rax, rcx; rex.w jmp [rip+slot]: the tail jump after a prologue.
+        handlers.push((Some(vec![0x48, 0x89, 0xc8, 0x48, 0xff, 0x25]), 0, false, 1));
+        // call [rbp+disp32] with the displacement of the slot: not RIP-relative, not the import.
+        handlers.push((Some(vec![0xff, 0x95]), 0, false, 0));
+        for (k, (body, codes, chained, counts)) in handlers.into_iter().enumerate() {
+            let k = k as u32;
+            let index = 0x701 + k;
+            let mut f = vec![0xb9];
+            f.extend(le(index));
+            f.extend([0x0f, 0x32, 0xc3]);
+            code.push((function(k), f));
+            let handler = match body {
+                None => C_STUB,
+                Some(prefix) => {
+                    let at = handler_at(k);
+                    let mut h = prefix.clone();
+                    let len = h.len() as u32;
+                    match prefix.as_slice() {
+                        [0xe9] => h.extend(rel32(at + 5, C_STUB).to_le_bytes()),
+                        [.., 0xff, 0x25] => h.extend(rel32(at + len + 4, C_SLOT).to_le_bytes()),
+                        [0xff, 0x15] | [0xff, 0x95] => {
+                            h.extend(rel32(at + 6, C_SLOT).to_le_bytes());
+                            h.push(0xc3);
+                        }
+                        _ => {
+                            h.extend(call_c(at + len));
+                            h.push(0xc3);
+                        }
+                    }
+                    code.push((at, h));
+                    at
+                }
+            };
+            let info = if chained {
+                // CHAININFO (flags 4), no codes, then the primary RUNTIME_FUNCTION.
+                let primary = unwind_at(k) + 0x18;
+                let mut info = vec![0x21, 0, 0, 0];
+                for value in [function(k), function(k) + 8, primary] {
+                    info.extend(le(value));
+                }
+                info.resize(0x18, 0);
+                info.extend(unwind(k, 0, handler));
+                info
+            } else {
+                unwind(k, codes, handler)
+            };
+            code.push((unwind_at(k), info));
+            for value in [function(k), function(k) + 8, unwind_at(k)] {
+                pdata.extend(le(value));
+            }
+            expected.push((format!("{index:#x}"), counts));
+        }
+        let mut import = Vec::new();
+        for value in [C_SLOT, 0, 0, 0x1e80, C_SLOT, 0, 0, 0, 0, 0] {
+            import.extend(le(value));
+        }
+        let thunks: Vec<u8> = [0x1ea0u64, 0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        code.push((0x1e00, import));
+        code.push((C_SLOT, thunks));
+        code.push((0x1e80, b"ntoskrnl.exe\0".to_vec()));
+        code.push((0x1ea0, b"\0\0__C_specific_handler\0".to_vec()));
+        let slices: Vec<(u32, &[u8])> = code.iter().map(|(at, b)| (*at, b.as_slice())).collect();
+        let mut file = pe(&slices, &[]);
+        let optional = 0x98;
+        file[0x200 + 0x800..0x200 + 0x800 + pdata.len()].copy_from_slice(&pdata);
+        file[optional + 112 + 28..optional + 112 + 32]
+            .copy_from_slice(&(pdata.len() as u32).to_le_bytes());
+        file[optional + 112 + 8..optional + 112 + 12].copy_from_slice(&0x1e00u32.to_le_bytes());
+        file[optional + 112 + 12..optional + 112 + 16].copy_from_slice(&40u32.to_le_bytes());
+        // No two pieces overlap (a record that overwrote its neighbour would pass unnoticed).
+        let mut spans: Vec<(u32, u32)> = code
+            .iter()
+            .map(|(at, b)| (*at, *at + b.len() as u32))
+            .collect();
+        spans.push((0x1800, 0x1800 + pdata.len() as u32));
+        spans.sort_unstable();
+        assert!(
+            spans.windows(2).all(|pair| pair[0].1 <= pair[1].0),
+            "{spans:x?}"
+        );
+        let report = exec_report("seh-chain", &file);
+        for (index, counts) in expected {
+            let row = rows(&report, "msr_indexes")
+                .iter()
+                .find(|row| row["index"] == index.as_str())
+                .cloned()
+                .unwrap_or_else(|| panic!("{index}: {report}"));
+            assert_eq!(row["in_try"], counts, "{index}");
+        }
+    }
+
+    /// S7-32 slice T: `decision` is the set's own outcome: `stop` for an index the set refuses
+    /// (`WRMSR 0x10`, a write of the TSC, rule M1), `model` for a modelled read, `gp` for an absent
+    /// MSR.
+    #[test]
+    fn exec_msr_decision_is_stop_model_or_gp() {
+        // mov ecx, 0x10; wrmsr; mov ecx, 0x60d; rdmsr; mov ecx, 0x3fa; rdmsr; ret
+        let code: &[u8] = &[
+            0xb9, 0x10, 0, 0, 0, 0x0f, 0x30, 0xb9, 0x0d, 0x06, 0, 0, 0x0f, 0x32, 0xb9, 0xfa, 0x03,
+            0, 0, 0x0f, 0x32, 0xc3,
+        ];
+        let report = exec_report("decision", &pe(&[(0x1000, code)], &[(0x1000, 0x1016)]));
+        let decision = |op: &str, index: &str| -> Value {
+            rows(&report, "msr_indexes")
+                .iter()
+                .find(|row| row["op"] == op && row["index"] == index)
+                .unwrap_or_else(|| panic!("{op} {index}: {report}"))["decision"]
+                .clone()
+        };
+        assert_eq!(decision("wrmsr", "0x10"), "stop");
+        assert_eq!(decision("rdmsr", "0x60d"), "model");
+        assert_eq!(decision("rdmsr", "0x3fa"), "gp");
+    }
+
+    #[test]
+    fn exec_takes_only_the_windows_set_at_cpl0() {
+        let args = |list: &[&str]| list.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+        let code = |list: &[&str]| format!("{:?}", run(&args(list)));
+        let usage = format!("{:?}", ExitCode::from(3));
+        assert_eq!(code(&["--exec", "linux", "x.sys"]), usage);
+        assert_eq!(code(&["--exec"]), usage);
+        assert_eq!(code(&["--cpl", "3", "--exec", "windows", "x.sys"]), usage);
     }
 }

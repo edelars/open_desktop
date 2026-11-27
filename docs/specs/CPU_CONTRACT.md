@@ -558,6 +558,8 @@ boot сохраняют прежние правила допуска.
 
 #### Расширение S7-10: восстановление NVRAM
 
+С ISSUE-696 точные кортежи «адресация — immediate» этого раздела заменены правилом по семейству — см. раздел «ISSUE-696: `ADD`, `ADC`, `SUB` с imm8 и `MOVSX r32, m8` при любой адресации».
+
 Профиль `PagedCpl0FirmwareBootV1` допускает `66 85 C9` (`TEST CX,CX`),
 `48 83 44 24 38 09` (`ADD qword [RSP+0x38],9`) и `40 D0 EF`
 (`SHR DIL,1`) из собранного ROM. При разборе восстановленной записи
@@ -568,6 +570,8 @@ boot сохраняют прежние правила допуска.
 
 #### Расширение S7-25: `LoadImage` из буфера
 
+С ISSUE-696 точные кортежи «адресация — immediate» этого раздела заменены правилом по семейству — см. раздел «ISSUE-696: `ADD`, `ADC`, `SUB` с imm8 и `MOVSX r32, m8` при любой адресации».
+
 `PagedCpl0FirmwareBootV1` допускает точную форму `48 83 84 24 C8 00 00 00 02`
 (`ADD qword [RSP+0xC8],2`). Прошивка считает области fixup и сохранённого исходного PE.
 Применяется общая арифметика x86 и проверяемая запись по адресу из декодера.
@@ -575,6 +579,8 @@ boot сохраняют прежние правила допуска.
 сохраняет состояние CPU. Соседние формы и базовый профиль сохраняют прежний допуск.
 
 #### Расширение S7-24 для таблицы выполнения образов
+
+С ISSUE-696 точные кортежи «адресация — immediate» этого раздела заменены правилом по семейству — см. раздел «ISSUE-696: `ADD`, `ADC`, `SUB` с imm8 и `MOVSX r32, m8` при любой адресации».
 
 Сборка загрузчика с таблицей отказов использует `09 84 24 E0 00 00 00`
 (`OR dword [RSP+0xE0],EAX`) для слияния прав секций PE,
@@ -584,6 +590,87 @@ boot сохраняют прежние правила допуска.
 в обновлённом стеке.
 Точный допуск ограничен `PagedCpl0FirmwareBootV1`. Тесты проверяют успешное
 выполнение и неизменность CPU при отказе доступа к операнду.
+
+#### ISSUE-696: `ADD`, `ADC`, `SUB` с imm8 и `MOVSX r32, m8` при любой адресации
+
+`PagedCpl0FirmwareBootV1` исполняет `83 /0 ib`, `83 /2 ib` и `83 /5 ib`
+(`ADD`, `ADC`, `SUB` r/m32, а с REX.W — r/m64; imm8 знаково расширяется до
+ширины операнда, Intel SDM Vol. 2) с операндом-приёмником в памяти при любой
+64-битной адресации (база, индекс с масштабом, disp8/disp32, RIP-relative,
+`[disp32]` через SIB) и любом imm8. Допускается только REX; `66`, `67`, LOCK,
+`F2`/`F3` и сегментные префиксы, а также `83 /1`, `/3`, `/4`, `/6`, формы
+`80` и `81` под это правило не входят (`81 /0`, `/2`, `/5` с памятью допущены
+срезом L S7-32, см. следующий раздел). Чтение с намерением записи и запись
+идут через `update_memory_operand`, результат и шесть арифметических флагов —
+через `arithmetic_result`; RIP и флаги фиксируются после успешной записи, отказ
+чтения, записи или неканонический адрес (`#GP(0)`, для базы RSP — `#SS(0)`)
+оставляют CPU и память без изменений. Правило заменило точные кортежи
+«адресация — immediate» из разделов S7-09, S7-10, S7-24, S7-25, формы счётчика SHA-384 и перечисления разделов (`717b23c`) и формы курсора
+каталога FAT (`41 83 46 28 20`, `49 83 46 30 20`): после среза G S7-32 тот же
+курсор сместился в `DirectoryCursor` (`41 83 86 38 02 00 00 20`,
+`49 83 86 40 02 00 00 20`), и firmware-цикл останавливался на нём. Базовый
+профиль `PagedCpl0ProbeV1` не расширен. Тесты — `crates/od-isa/tests/paged_probe_profile.rs`
+(`firmware_boot_add_adc_sub_imm8_memory_for_every_addressing_form`: 12 форм
+адресации × 3 операции × 6 imm8 × 2 значения CF × 15 начальных значений
+(7 dword и 8 qword), 6 480 случаев против независимого расчёта по SDM;
+`firmware_boot_add_imm8_memory_faults_do_not_commit_and_neighbors_stay_outside`,
+`firmware_boot_fat_directory_cursor_adds_commit_only_after_store`).
+
+Тот же профиль исполняет `[REX] 0F BE /r` (`MOVSX r32, m8`) при любой 64-битной
+адресации, как уже принятый dword `MOVZX` (`0F B6`/`0F B7`): байт знаково
+расширяется до 32 бит, старшая половина регистра обнуляется, флаги и их
+определённость сохраняются, отказ чтения не меняет состояние. Прежде профиль
+принимал одну форму разбора короткого имени FAT `0F BE 54 04 40`
+(`[RSP+RAX+0x40]`); после среза G она стала `0F BE 54 04 30`, а в
+`get_info` есть форма того же семейства `41 0F BE 54 00 4D`. Ширины `66` и REX.W, источник `m16`
+(`0F BF`), `67` и сегментные префиксы не входят; регистровые формы `MOVSX`
+прежние. Тест — `firmware_boot_movsx_dword_from_byte_memory_for_every_addressing_form`
+(9 форм адресации × 6 значений байта, соседние формы, базовый профиль).
+
+#### S7-32, срез L: `ADD`, `ADC`, `SUB` с imm32 в память и `OR r16, r16` при любых регистрах
+
+Правило ISSUE-696 распространено на `81 /0 id`, `81 /2 id` и `81 /5 id`
+(`ADD`, `ADC`, `SUB` r/m32, а с REX.W — r/m64; imm32 знаково расширяется до
+64 бит, Intel SDM Vol. 2) с операндом-приёмником в памяти при любой 64-битной
+адресации и любом imm32, с теми же условиями: только REX, исполнение через
+`update_memory_operand` и `arithmetic_result`, отказ доступа или неканонический
+адрес (`#GP(0)`, для базы RSP — `#SS(0)`) без изменений CPU и памяти. Это та же
+операция, что `83 /x ib`: компилятор выбирает imm32 только потому, что
+константа не помещается в imm8. Повод — подсчёт свободного места FAT
+([ISSUE-697](../KNOWN_ISSUES.md#issue-697)), встроенный в `get_info`:
+`48 81 44 24 48 00 FE FF FF` (`ADD qword [RSP+0x48],-0x200`, счётчик окна на
+стеке). Не входят: `81 /1`, `/3`, `/4`, `/6` (`/7` — `CMP` — допущен прежними
+правилами), ширина `66` (imm16), `80` (байт), `67`, LOCK, `F2`/`F3`,
+сегментные префиксы, базовый профиль `PagedCpl0ProbeV1`.
+
+Тот же профиль исполняет `66 [REX] 09 /r` и `66 [REX] 0B /r` с двумя
+регистрами (`OR r16, r16`, обе записи одной операции) при любой паре регистров,
+как dword- и qword-формы `09`/`0B`: младшие 16 бит приёмника заменяются OR,
+старшие 48 сохраняются, CF и OF сбрасываются, SF, ZF и PF — по результату, AF
+не определён. Прежде профиль принимал четыре перечисленные пары (`OR SI,R11W`,
+`OR SI,R10W`, `OR R15W,R14W`, `OR R12W,R15W` в сравнениях GUID и путей
+`get_info` и защищённого NVRAM); со встроенным подсчётом свободного места
+распределение регистров `get_info` сменилось, и сравнение GUID стало
+`66 45 09 D3` (`OR R11W,R10W`). `OR r16, m16` (`66 0B /r` с памятью) допускался
+и раньше. Не входят: формы с immediate (`66 0D`, `66 81 /1`, `66 83 /1`),
+другие операции (`66 21`, `66 31`), приёмник в памяти (кроме прежней формы
+слота прав секций PE), `67`, `F3`, лишний `66` при REX.W, базовый профиль.
+
+Тесты — `crates/od-isa/tests/paged_probe_profile.rs`:
+`firmware_boot_add_adc_sub_imm32_memory_for_every_addressing_form` (12 форм
+адресации × 3 операции × 9 imm32 × 2 значения CF × 15 начальных значений,
+9 720 случаев против независимого расчёта по SDM; общий с imm8 помощник
+`check_group1_memory_immediate`),
+`firmware_boot_fat_free_space_window_counter_subtracts_0x200_in_its_stack_slot`,
+`firmware_boot_group1_immediate_memory_faults_do_not_commit_and_neighbors_stay_outside`
+(прежний `…_add_imm8_memory_faults_…`: imm32-форма перенесена из соседей в
+допущенные, добавлены отказы и соседи imm32),
+`firmware_boot_word_or_registers_for_every_register_pair` (2 опкода × 256 пар
+и 64 пары без REX, 640 случаев), `firmware_boot_word_or_neighbors_stay_outside`.
+Из списка соседей `firmware_boot_mode_rejects_prefixed_and_neighboring_forms`
+убраны ставшие допущенными `66 09 F8` (`OR AX,DI`) и
+`48 81 03 28 00 00 00` (`ADD qword [RBX],0x28`), на их место — `66 31 F8`
+и `48 81 1B 28 00 00 00` (`SBB`).
 
 #### Расширение S7-28 для фиксированных устройств ACPI
 
@@ -596,6 +683,8 @@ RIP продвигается после успешной записи, флаг�
 оставляет CPU и стек в исходном состоянии.
 
 #### Расширение S7-09: переменные UEFI и приложение vars
+
+С ISSUE-696 точные кортежи «адресация — immediate» этого раздела заменены правилом по семейству — см. раздел «ISSUE-696: `ADD`, `ADC`, `SUB` с imm8 и `MOVSX r32, m8` при любой адресации».
 
 Компиляция прошивки и PE `vars` потребовала следующие формы в
 `PagedCpl0FirmwareBootV1`.
@@ -1290,6 +1379,76 @@ Intel SDM Vol. 2B RDMSR, Vol. 2D WRMSR, Vol. 3A §14.12.4, Figure 6-14, Vol. 4 T
 No physical oracle exists for the accepted CPL0 rows (RDMSR/WRMSR are privileged); they are model-only. Only the
 CPL3 `#GP(0)` of a bare RDMSR/WRMSR could be observed from user space; no oracle count was taken.
 
+**S7-32 slice I (2026-11-26): MTRR and MCA files.** The Windows profile declares MTRR and MCA (CPUID.01H:EDX[12],
+[14]; ADR-0013, addendum «S7-32, срез I»), so the Windows member gains two cell-held files, bound by the unified
+Windows run per vCPU (`Vcpu::guest_mtrr`, `guest_mca`; carried between runs, unchanged by INIT):
+`with_msr_mtrr(&Cell<MtrrState>)` and `with_msr_mca(&Cell<McaState>)` (`crates/od-isa/src/msr.rs`). Without its
+cell an index of a file is a stop. Values are SDM-exact; memory types have no effect on any access (the model has
+no caches and runs every access in order).
+
+| MSR | Index | Read | Write |
+|---|---|---|---|
+| IA32_MTRRCAP | `0xFE` | `0x508`: VCNT 8, FIX, WC; no SMRR | `#GP(0)` (read-only) |
+| IA32_MTRR_DEF_TYPE | `0x2FF` | stored; 0 after reset (E = 0) | Type 7:0 (0, 1, 4, 5, 6), FE 10, E 11; any other bit or type `#GP(0)` |
+| IA32_MTRR_PHYSBASE0..7 | `0x200 + 2n` | stored; 0 after reset | Type 7:0 as above, PhysBase 35:12; bits 11:8 and 63:36 (MAXPHYADDR 36) `#GP(0)` |
+| IA32_MTRR_PHYSMASK0..7 | `0x201 + 2n` | stored; 0 after reset (V = 0) | PhysMask 35:12, V 11; bits 10:0 and 63:36 `#GP(0)` |
+| Fixed-range MTRRs | `0x250`, `0x258`, `0x259`, `0x268..=0x26F` | stored; 0 after reset | each byte a valid type, else `#GP(0)` |
+| IA32_MCG_CAP | `0x179` | `0x4`: 4 banks; MCG_CTL_P, EXT_P, CMCI_P, TES_P, SER_P, EMC_P, ELOG_P, LMCE_P = 0 | `#GP(0)` (read-only) |
+| IA32_MCG_STATUS | `0x17A` | stored; 0 after reset | RIPV, EIPV, MCIP (bits 2:0); LMCE_S and the rest `#GP(0)` |
+| IA32_MCi_CTL, i = 0..3 | `0x400 + 4i` | stored; 0 after reset | any value (all 64 enables) |
+| IA32_MCi_STATUS / ADDR / MISC | `0x401/2/3 + 4i` | 0 (no error is ever logged) | 0 accepted (clear); non-zero `#GP(0)` |
+
+Indexes the declared capabilities say do not exist — IA32_MCG_CTL `0x17B` (MCG_CTL_P = 0), banks 4 and up
+(`0x410..`), IA32_MCi_CTL2 `0x280..` (MCG_CMCI_P = 0), variable pairs 8 and up (`0x210..`) — are not in the file: they
+stay unknown indexes (`#GP(0)`, a stop with `with_msr_windows_unknown_as_stop`). On the declared CPU they are
+architecturally `#GP(0)`; the unified Windows run keeps them as stops so that a guest that probes them is visible.
+The choices VCNT = 8 and 4 banks are model decisions (the physical N5105 values are not sourced). The firmware
+programs the MTRRs at boot when CPUID declares MTRR (`firmware/uefi/src/mtrr.rs`: DEF_TYPE = E | WB = `0x806`,
+FE = 0, the device window from the lowest non-RAM handoff region up to 4 GiB UC; on the Windows board one pair,
+`0xF8000000 | UC`, mask `0xFF8000800`); the Linux profiles do not declare MTRR and see no MTRR access.
+
+**S7-32 slice I: control registers.** The CPL0 set policy (`ControlRegisterPolicy::Cpl0BaseLong64V1`) stores
+CR4.DE (bit 3), CR4.MCE (bit 6), CR0.CD (bit 30) and CR0.NW (bit 29); the board walker admits them as snapshot-only
+bits (they do not take part in translation; `crates/od-machine/src/page_walk.rs`, `CR0_ALLOWED`/`CR4_ALLOWED`,
+shared by the Long64, PAE and 32-bit walkers). The policy checked at every step is a mask only; the rules that need
+more are checked by the writes and at the entry of the set. `MOV CR0` with NW = 1 and CD = 0 is `#GP(0)` (SDM Vol.
+2B MOV CR); such a CR0 is refused at entry (`Cr0OutsidePolicy`). `MOV CR4` setting DE or MCE is `#GP(0)` while the
+set's CPUID member does not declare the feature (CPUID.01H:EDX[2] DE, [7] MCE), and such a CR4 is refused at entry
+(`Cr4OutsidePolicy`, also when it comes from `ProtectedCpu::into_long_mode`): only the Windows profile declares
+them, so the Linux profiles cannot run the CPL0 set with CR4.DE/MCE. The protected-mode model (`ProtectedCpu`) does
+not check CR4 against CPUID ([ISSUE-694](../KNOWN_ISSUES.md#issue-694)). `MOV` to or from DR4/DR5 is `#UD` while
+CR4.DE = 1 and otherwise aliases DR6/DR7 with their rules. No #MC is ever raised; caches are not modelled, so CD/NW
+and `WBINVD` change nothing observable. `CLFLUSH m8` is `#UD` while the set's CPUID member does not declare CLFSH
+(CPUID.01H:EDX[19]; SDM Vol. 2A CLFLUSH), and with it the byte-read access check, also at CPL3 (the user's
+privilege; SDM: not a privileged instruction); the read reaches an MMIO window too
+([ISSUE-695](../KNOWN_ISSUES.md#issue-695)). The Windows member's IA32_BIOS_SIGN_ID, MTRR and MCA cells sit behind one
+reference of the per-step profiles, so the profiles passed to every step did not grow (96-byte `GuestMsrCells`, as
+before the slice).
+
+**Changes for the Linux profiles (S7-32 slice I; architectural answers, CPUID unchanged).** CR0.CD and CR0.NW are
+accepted (before: a stop); DR4/DR5 alias DR6/DR7 (before: a write of them was a stop); `MOV CR4` with DE or MCE is
+`#GP(0)` and such a CR4 is refused at entry (before: a stop); `CLFLUSH` is `#UD`, because no Linux profile declares
+CLFSH (before: the byte-read check of W1). The firmware has no `CLFLUSH`; whether a Linux run reaches one was not
+checked by a run (the kernel guards its `CLFLUSH` paths by the CLFSH feature).
+
+### MSR Windows-профиля: решения по SDM (S7-32, срез T)
+
+Правило — [ADR-0013, дополнение «срез T»](../decisions/ADR-0013-windows-cpu-profile.md#дополнение-s7-32-срез-t-2026-11-27-msr-windows-профиля-по-таблицам-sdm-правила-r1r4); источник — Intel SDM Vol. 4 335592-093US (§2.1, таблица 2-2, §2.7 и таблицы 2-6, 2-12, 2-13, 2-14 набора Tremont для 06_9CH), Vol. 2B «RDMSR»/«WRMSR». Полная таблица решений со ссылками — `docs/reports/data/stage7/s7-32t-msr-decisions.tsv` (177 индексов; наши решения, не таблица SDM). Член MSR Windows (`with_msr_windows`) проверяет по порядку:
+
+1. CPL3 — `#GP(0)` для любого индекса (как прежде).
+2. **Отсутствующий MSR** (`od_isa::msr::windows_msr_absent`) — `#GP(0)` для `RDMSR` и `WRMSR`, с опцией `with_msr_windows_unknown_as_stop` и без неё; RAX, RDX и RIP не меняются. Состав: `WINDOWS_MSR_ABSENT_BY_CPUID` — 51 индекс таблицы 2-2, чьё условие «If CPUID…» профиль не объявляет (условие строки — список альтернатив «или» таблицы 2-2: лист, подлист, регистр и маска бита или поля; MSR отсутствует, только если ложны все; для листов выше 6 — лист не объявлен: максимальный базовый лист = 6, профиль отвечает нулями; строки без «If CPUID…» в редакции 093 — `0x122`, `0x48B`, `0xD93`, `0x14CE`, `0x14CF`, `0x17DA` — несут выведенное условие с пометкой в коде); `WINDOWS_MSR_ABSENT_UNDEFINED` — 42 индекса, которых нет в таблицах для 06_9CH (в том числе `0x3FA`, `0x630`, `0x631`, `0x5000_0001`, `0x5000_0002` и индексы AMD `0xC001_xxxx` поштучно); диапазоны x2APIC `0x800..=0x8FF` (CPUID.01H:ECX[21] = 0) и гипервизора `0x4000_0000..=0x4000_FFFF` (Vol. 4 §2.1, «specially reserved range»). Множество не пересекается с известными индексами (`windows_msr_is_known`).
+3. **Известные**, в том числе новые R/O-регистры среза T (`windows_msr_read_only_value`): чтение — значение, запись — `#GP(0)`:
+
+| MSR | Индекс | Чтение | Основание |
+|---|---|---|---|
+| `MSR_PKG_C2_RESIDENCY`, `MSR_PKG_C3_RESIDENCY`, `MSR_PKG_C6_RESIDENCY`, `MSR_PKG_C10_RESIDENCY` | `0x60D`, `0x3F8`, `0x3F9`, `0x632` | 0 | таблица 2-12, R/O; у виртуального CPU нет C-состояний пакета |
+| `MSR_RAPL_POWER_UNIT` | `0x606` | `0x000A_0E08` | таблица 2-12, R/O; умолчания PU = 1000b, ESU = 01110b, TU = 1010b |
+| `MSR_PKG_ENERGY_STATUS`, `MSR_DRAM_ENERGY_STATUS`, `MSR_PP0_ENERGY_STATUS`, `MSR_PP1_ENERGY_STATUS` | `0x611`, `0x619`, `0x639`, `0x641` | 0 | таблица 2-12, R/O; энергию модель не измеряет |
+
+4. Иначе — остановка `Unsupported` с `with_msr_windows_unknown_as_stop` (единый прогон Windows; правило M1), без опции — `#GP(0)`. Остановкой остаются и существующие на 06_9CH R/W-регистры без модели (`0x1`, запись `0x10`, `0x79`, `0x199`, `0x1C8`, `0x1C9`, `0x1D9`) и `0x3A` (исключение, ADR).
+
+Решение — по паре (индекс, направление): `WRMSR 0x10` — остановка, хотя чтение TSC смоделировано. Единый прогон Windows журналирует обращения шага 2 (первые 64: индекс, направление, RIP, CPL, ретированные; и общее число — поле `msr_gp` отчёта runner; `od_machine::MsrGpJournal`); журнал только наблюдает. Тесты — `crates/od-isa/tests/s2_26_msr_windows.rs` (`slice_t_*`: каждая строка обоих списков и края диапазонов, условия R1 против настоящего CPUID `OdX8664V2Windows`, непересечение с известными на `0..0x2000`, `0x4000_0000..0x4001_0000`, `0xC000_0000..0xC000_2000`, `0xC001_0000..0xC001_2000`, значения R3, соседи — остановка) и тест платы `s7_32_slice_t_the_windows_run_with_turbo_equals_the_general_step` (`firmware_board.rs`: turbo против общего шага, журнал). Turbo `RDMSR`/`WRMSR` не компилирует: общий шаг.
+
 ### Локальный профиль `RdtscSourceV1` (S2-26e)
 
 `RDTSC` исполняется только для точной bare Long64 кодировки `0F 31` в
@@ -1762,7 +1921,7 @@ i5-3210M, лист 1 EAX `0x306a9`) даёт значения, не совпад
 
 **S6-14h** — добавлен профиль `OdX8664V1Neutral` с полной таблицей цели; по умолчанию не выбирается; путь успеха `verify_cpu` проверен unit-тестом с этим профилем; сравнение с оракулом невозможно (оракул — хост Intel i5-3210M). Пометка с S6-14i: остановка `NotRealMode` по `0x1044` вместо `Unsupported` по `0x102c`, см. раздел S6-14i; тесты `s6_14g_verify_cpu_success_path_on_the_contract_target_table` и `s6_14h_verify_cpu_success_path_on_the_neutral_profile` изменены в S6-14i.
 
-**S6-18a — CPUID на vCPU и профиль AP.** `CpuidProfile::query_for_vcpu(leaf, subleaf, apic_id, cpu_count)`: равен `query` на всех листах, кроме `CPUID.01H:EBX` при `cpu_count > 1`, где биты 23:16 = `cpu_count`, биты 31:24 = `apic_id`, биты 15:0 — как у профиля (для `cpu_count <= 1` — побайтно `query`, EBX = `0x100`). Листья `0xB`, `0x1F`, `0x80000026` отсутствуют (нули), EDX не меняется (HTT не объявлен; см. открытый пункт в `MACHINE_CONTRACT.md`, S6-18a). Источник `CpuidSource::ProfileOnVcpu { profile, apic_id, cpu_count }` применяет это в `RealModeCpu`; таблицу цели и профили `cpuid.rs` это не меняет (тесты профилей прежние). Для `verify_cpu` на AP выбран профиль `OdX8664V1Neutral` (единственный из четырёх, на котором функция возвращает 0, S6-14h); он применяется к legacy-моделям AP платы `linux-direct`, EDX после INIT — `CPUID.01H:EAX` профиля (`0x600` у всех). В long mode S6-21 использует профиль, выбранный через `Cpl0ProfileSet::with_cpuid`, и топологию запущенного vCPU. Допущения и расхождения модели (ревью S6-18a): (1) профиль `OdX8664V1Neutral` — только для legacy-модели AP до перехода в long mode; на железе CPUID от режима не зависит, поэтому разница legacy- и long-mode профилей остаётся осознанным ограничением модели. В long mode у BSP и AP единый профиль, различия ограничены полями APIC ID и числа vCPU в EBX листа 1. (2) По SDM EBX[23:16] — «максимальное число адресуемых ID логических процессоров», на железе округляется до степени двойки; здесь при `N = 3` пишется 3 как есть. Допущение безвредно: Linux берёт порядок через `get_count_order`. (3) `ProtectedCpu` не исполняет `CPUID` вне тестов: `CPUID` исполняется только в real-mode trampoline (`verify_cpu`) и в long mode.
+**S6-18a — CPUID на vCPU и профиль AP.** `CpuidProfile::query_for_vcpu(leaf, subleaf, apic_id, cpu_count)`: равен `query` на всех листах, кроме `CPUID.01H:EBX` при `cpu_count > 1` (с S7-32, срез O, — и `CPUID.04H` EAX Windows-профиля: поля ядер и общих кэшей по числу vCPU, [раздел среза O](#s7-32-срез-o--максимальный-базовый-лист-6-и-листы-26-windows-профиля-issue-703)), где биты 23:16 = `cpu_count`, биты 31:24 = `apic_id`, биты 15:0 — как у профиля (для `cpu_count <= 1` — побайтно `query`, EBX = `0x100`). Листья `0xB`, `0x1F`, `0x80000026` отсутствуют (нули), EDX не меняется (HTT не объявлен; см. открытый пункт в `MACHINE_CONTRACT.md`, S6-18a). Источник `CpuidSource::ProfileOnVcpu { profile, apic_id, cpu_count }` применяет это в `RealModeCpu`; таблицу цели и профили `cpuid.rs` это не меняет (тесты профилей прежние). Для `verify_cpu` на AP выбран профиль `OdX8664V1Neutral` (единственный из четырёх, на котором функция возвращает 0, S6-14h); он применяется к legacy-моделям AP платы `linux-direct`, EDX после INIT — `CPUID.01H:EAX` профиля (`0x600` у всех). В long mode S6-21 использует профиль, выбранный через `Cpl0ProfileSet::with_cpuid`, и топологию запущенного vCPU. Допущения и расхождения модели (ревью S6-18a): (1) профиль `OdX8664V1Neutral` — только для legacy-модели AP до перехода в long mode; на железе CPUID от режима не зависит, поэтому разница legacy- и long-mode профилей остаётся осознанным ограничением модели. В long mode у BSP и AP единый профиль, различия ограничены полями APIC ID и числа vCPU в EBX листа 1. (2) По SDM EBX[23:16] — «максимальное число адресуемых ID логических процессоров», на железе округляется до степени двойки; здесь при `N = 3` пишется 3 как есть. Допущение безвредно: Linux берёт порядок через `get_count_order`. (3) `ProtectedCpu` не исполняет `CPUID` вне тестов: `CPUID` исполняется только в real-mode trampoline (`verify_cpu`) и в long mode.
 
 ### S6-14i — блок 4 trampoline (LGDT/LIDT, MOV CR0 с PE)
 
@@ -2714,6 +2873,87 @@ encoding claim is made. See the [S2-39i plan](../plans/STAGE_2.md#s2-39i-exact-f
 [report](../reports/STAGE_2_REPORT.md#s2-39i--exact-fp-init-plus-fxrstor64-composition),
 [fixture](../../tests/fixtures/x86/stage2/README.md#s2-39i-fp-init-plus-fxrstor64-composition),
 and [format](../testing/TEST_CASE_FORMAT.md#s2-39i-fp-init-plus-fxrstor64-profile).
+
+### S7-32 W4 — FXSAVE/FXRSTOR at any memory operand in the CPL0 set; x87 forms of the kernel FXRSTOR probe
+
+Scope of execution: the FP member of the CPL0 set (`Cpl0ProfileSet::with_fp_state`, x87 state in
+the `GuestFpState` cell, SSE state in `state.sse` while the set runs). The bare `step`, the S2-39
+schema-v2 profiles and the paged firmware probe keep executing only the exact forms under the
+contracts above and refuse the new operations. The decoder changes apply wherever the decoder is
+used: LOCK FXSAVE/FXRSTOR (`F0 [REX] 0F AE /0, /1` with memory) and LOCK FILD m32int/FNSAVE
+(`F0 DB /0`, `F0 DD /6` with memory) decode as `#UD` (`DecodeError::Invalid`), which the bare
+`step`, the paged probe and the firmware loop deliver as `#UD` too (the paged-probe profiles
+`mov_cr3` and `allow_cr0_wp` report a decoder `#UD` as `Unsupported`).
+
+**Decode.** `NP [REX.W] 0F AE /0` (FXSAVE/FXSAVE64) and `/1` (FXRSTOR/FXRSTOR64) with any memory
+operand that the profile decoder's exact forms (S2-39c/d/e, the Linux kernel forms) do not claim
+decode to `Operation::Fxsave`/`Operation::Fxrstor { area, layout }` in the fallback
+`decode_s7_32_system`: any base, index, scale, disp8/disp32, RIP-relative, REX.R/X/B, `67`, a null
+segment override (its fault class is stamped on the operand) and FS/GS through the
+segment-override fallback (the operand carries the segment, the base is added to the linear
+address; the exact forms accept the stamp too). REX.W selects `FxsaveLayout::Long64`, otherwise
+`Plain`. `66`, `F2`, `F3` (other instructions of the group) and mod = 11 stay refused; LOCK with
+`/0` or `/1` and memory is `#UD`.
+
+**Execution** (one executor for the exact and the general forms, `step_cpl0_fx_state`), in order
+before any memory access: the encoding (no mandatory prefix, REX.W matching the layout, a segment
+override carried by the operand), CR4.OSFXSR = 0 `Unsupported` (S2-39 convention), CR0.EM or
+CR0.TS `#NM`, the 512-byte area — first and last byte canonical (`#SS(0)` for a stack reference by
+segment and base, `#GP(0)` otherwise), an area past 2^64 `#GP(0)` (S2-39c local policy), a linear
+address not 16-byte aligned `#GP(0)`; at CPL3 with RFLAGS.AC = 1 and CR0.AM = 1 a misaligned area
+is `Unsupported` (`#AC` or `#GP` is implementation-specific, SDM Vol. 2A FXSAVE "#AC"). `#UD`
+without CPUID.FXSR is not reachable: the member is admitted only with FXSR declared
+(`FpFeaturesNotDeclared`).
+
+- FXSAVE stores the 13 defined fields ascending in 1/2/4/8-byte pieces (SDM Rev. 093 Vol. 2A
+  Tables 3-48 and 3-49; Vol. 1 Table 10-2): the
+  `Plain` layout FIP[31:0] at 8, FCS at 12, FDP[31:0] at 16, FDS at 20 (bytes 14..16 and 22..24 not
+  written; FCS/FDS saved as their values, CPUID leaf 7 is not declared), the `Long64` layout the
+  64-bit FIP at 8 and FDP at 16; MXCSR_MASK is `TARGET_FXSAVE_MXCSR_MASK` (`0xFFBF`, ISSUE-680) in
+  both. Reserved bytes, the upper six bytes of each ST slot and 416..512 are not written. A backend
+  fault on a later piece leaves the earlier pieces written (not a transaction; re-executing writes
+  the same bytes); CPU state and RIP do not change.
+- FXRSTOR reads the whole image as 64 ascending qwords, then checks MXCSR against
+  `TARGET_FXSAVE_MXCSR_MASK` (`#GP(0)`), and only then replaces the x87 and SSE state (FCW, FSW,
+  abridged FTW with the tags reconstructed from the payloads, FOP[10:0], ST0-7, MXCSR, XMM0-15).
+  Pointers by layout (SDM Vol. 1 §8.1.8): `Plain` loads FIP[31:0]/FDP[31:0] with the upper halves
+  cleared and FCS/FDS from bytes 12 and 20; `Long64` loads the 64-bit FIP/FDP and clears FCS and FDS
+  (before W4 the set kept them). MXCSR_MASK, reserved and available bytes are ignored.
+- CPL3: every FXSAVE/FXRSTOR form is admitted under the CPL3 entry with the FP member
+  (`cpl3_sse_set_form`), with user accesses (a supervisor page is a `#PF` with U/S = 1).
+
+**x87 forms** of the probe `ntkrnlmp` + `0xb596c0` (`fxsave64; fnclex; ffree st(7); fild dword
+[rsp]; mov [rsp+8], -1; fxrstor64; fnsave [rsp]; mov ecx, [rsp+0xc]`: does FXRSTOR64 restore FIP),
+at CPL0 of the member only:
+
+- `FNCLEX` (`DB E2`): `#NM` gate; FSW bits 0..7 and 15 cleared, C0..C3, TOP, pointers, selectors
+  and FOP kept (control instruction).
+- `FFREE ST(i)` (`DD C0+i`): `#NM`; a pending unmasked exception (ES with an unmasked flag) is `#MF`
+  (CR0.NE = 0 would be FERR#, refused; the set's CR0 policy keeps NE set); the tag of ST(i) becomes
+  empty; FIP/FCS take the instruction's RIP and the CS selector; FDP/FDS (undefined without a
+  memory operand) and FOP (changed only with an unmasked exception, §8.1.9) are kept.
+- `FILD m32int` (`[REX] DB /0` at any memory operand without a segment override, and the exact
+  `DB 00`): `#NM`, `#MF` as above, the operand address (`#SS(0)`/`#GP(0)`), a stack overflow (ST(7)
+  not empty) `Unsupported` (the `#IS` response is not modeled), the dword read; then TOP − 1, ST(0)
+  the exact binary80 value (tag Zero or Valid), C1 = 0, FIP/FCS the instruction and CS, FDP the
+  operand offset, FDS the selector of the default segment (SS for an RSP/RBP base, DS otherwise),
+  FOP kept. REX.W, `66`, `F2`/`F3` and segment overrides are refused; LOCK is `#UD`.
+- `FNSAVE m108byte` (`[REX] DD /6` at any memory operand without a segment override, the exact
+  `DD 30` and its S2-32f FSAVE spelling `9B DD 30`; one executor, `step_cpl0_fnsave`, which
+  replaces the bounded S2-32e path of the set for FNSAVE): no pending-exception check (the no-wait
+  form stores any state, an unmasked FCW, ES or B included); `#NM`; the 108-byte range canonical
+  before any store; the S2-32c 32-bit protected-mode image (`x87_save_image`, reproduced against
+  the 324 Core i5-3210M rows) stored in naturally aligned 1/2/4/8-byte pieces (none crosses a
+  page; not a transaction), then FNINIT with FCS/FDS cleared (§8.1.8). The FSAVE spelling does the
+  FWAIT checks first (`#NM` for MP and TS, `#MF` for a pending unmasked exception, RIP at `9B`); a
+  fault of its FNSAVE part leaves RIP after the `9B`. `66` (the 16-bit image), REX.W and segment
+  overrides are refused; LOCK is `#UD`.
+
+Tests: `crates/od-isa/tests/cpl0_profile_set.rs` (`s7_32_w4_*`: byte-for-byte images of both
+layouts, 17 addressing forms for each of FXSAVE and FXRSTOR, decode, round trips, every fault and
+refusal, the probe sequence end to end), `crates/od-isa/tests/s2_39_cpl3_sse.rs` (`s7_32_w4_*`:
+CPL3 against the CPL0 set, supervisor page, a page-crossing area, AC, the x87 forms refused at
+CPL3), and the translated S2-32c/e/f pins (FNSAVE of the set in aligned pieces). Limits: ISSUE-699.
 
 ## Предлагаемый профиль тестового прототипа S0-09
 
@@ -11958,8 +12198,11 @@ Bare encodings only: no prefix (so no 16-bit image and no REX.W), modrm `/6` or 
   selector stays `None` when it was `None`. `FNSAVE` clears FIP, FDP, FOP and the known selectors (`Some` becomes `Some(0)`,
   `None` stays) and applies the FNINIT values (FCW 037FH, FSW 0, tag word FFFFH); the data registers survive. `FNSTENV` changes
   nothing but the control word (`| 003FH`: all exceptions masked) and RIP; FIP, FDP, FOP and the selectors are kept (control
-  instructions do not update them). All three are exempt from the refusal of every `D8..DF` opcode while a selector is represented
-  (the other bounded x87 forms still refuse then, because they would have to update FCS/FDS from an unmodeled CS).
+  instructions do not update them). All three (and `FLDENV`, S2-32d) are exempt from the refusal of every `D8..DF` opcode while a
+  selector is represented; since S7-32 slice S `FNSTSW AX` (`DF E0`) is exempt too — an x87 control instruction that neither reads
+  nor updates FIP/FCS/FDP/FDS (Vol. 1 §8.1.8), so the bare step and the FP member of the CPL0 set run it with represented
+  selectors (section «REPNE SCAS, LOOP/LOOPcc/JRCXZ и FNSTSW AX в наборе CPL0»). The other bounded x87 forms still refuse then,
+  because they would have to update FCS/FDS from an unmodeled CS.
 - **Admission.** x87 state present, one of the twelve all-exception-masked control words (so `FNSTENV`'s masking is the identity),
   ES (bit 7) and B (bit 15) of the status word clear; the sticky exception flags may hold any value. `FRSTOR` applies the same two
   checks to the image after the 108-byte read, refusing (`Unsupported`) with no change; an image with an unmasked exception, the X
@@ -12011,7 +12254,9 @@ p. 3-390 (each lists `#NM` for CR0.EM[bit 2] or CR0.TS[bit 3] = 1 and no CR4.OSF
 - **Mechanism.** Like S2-39o for MMX: for one instruction the x87 half of the member's cell is moved into `state.x87`, the bounded
   profile of the bare run (`step_configured_with_profile_mode`, S2-32a/b/c) executes it unchanged, and the state is stored back with
   whatever the instruction left (a refusal or a fault leaves it as it was). `state.x87` is `None` between instructions; the SSE half
-  of the cell is not touched. Only these 16 operations are routed (`cpl0_bounded_x87_form`); every other x87 form stays `Unsupported`.
+  of the cell is not touched. Only these 15 operations are routed (`cpl0_bounded_x87_form`); every other x87 form stays `Unsupported`
+  (except the S7-32 W4 forms of `step_cpl0_fp`). S7-32 W4: FNSAVE and `9B DD 30` in the set are executed by `step_cpl0_fnsave`
+  (the image of S2-32c in aligned pieces, any x87 state, see [S7-32 W4](#s7-32-w4--fxsavefxrstor-at-any-memory-operand-in-the-cpl0-set-x87-forms-of-the-kernel-fxrstor-probe)).
 - **Gates (before the lend).** CR0 not modeled: `Unsupported`; CR0.EM or CR0.TS set: `#NM` (the gate of `FNINIT` in the set), no state
   change, no memory access. CR4.OSFXSR is not a gate of x87 forms (it is a gate of FXSAVE and the SSE forms). Pending unmasked
   exceptions: the bounded profile's own admission (all-masked control word, ES and B clear for the environment forms) applies, the
@@ -12025,7 +12270,7 @@ p. 3-390 (each lists `#NM` for CR0.EM[bit 2] or CR0.TS[bit 3] = 1 and no CR4.OSF
   admission) or model FCS/FDS of executed instructions.
 - **Tests.** `crates/od-isa/tests/s2_32e_cpl0_x87.rs` (13): set against the bare `step` on five x87 states (images of FNSTENV/FNSAVE, FRSTOR of
   five images, FLDENV of the 28-byte environment of five images (one 28-byte read, register stack unchanged), programs of five forms), 324 oracle rows of S2-32c replayed through the set in two selector states (648 replays, every
-  byte of the three outputs), `#NM` for EM, TS and EM+TS on all 16 forms with no change, OSFXSR clear gives the same outcome, selector
+  byte of the three outputs), `#NM` for EM, TS and EM+TS on all 16 forms (FNSAVE among them, since S7-32 W4 through `step_cpl0_fnsave`) with no change, OSFXSR clear gives the same outcome, selector
   refusal of the 12 S2-32a/b forms with a control that the same form completes in the bare run without selectors, refusals and faults
   (unmasked control word, ES, B, unmasked or ES image, `#PF`, non-canonical) equal to the bare run, other x87 forms still refused.
   Not covered: FWAIT-prefixed forms beyond one `9B D9 30` pair, the `#MF` of pending exceptions for the S2-32a/b forms (refused by the
@@ -12053,10 +12298,12 @@ FSAVE/FNSAVE p. 3-375 (the mnemonics with F are the non-waiting form preceded by
   cell stay as they were). A model error of the store (unmapped memory, wrapping address past 2^64, backend failure) is not an x86 exception: as in FLDENV/FNSTENV it is returned as an error, the state is
   untouched and RIP stays at the first byte (`9B`). Without a fault RIP advances by 3.
 - **Bounded profile.** FWAIT is a no-op: the admission of the environment forms (control word one of the twelve all-masked words, ES and B clear) leaves no pending unmasked
-  exception. The rest is the non-waiting form (image, one write, state), RIP advances by 3. A state that the SDM would answer with `#MF` at the FWAIT (unmasked control word,
+  exception. The rest is the non-waiting form (image, one write, state), RIP advances by 3. S7-32 W4: FNSAVE and `9B DD 30` in the set are executed by
+  `step_cpl0_fnsave` (aligned pieces; with the FWAIT checks of this section first), the bare run keeps this bounded profile. A state that the SDM would answer with `#MF` at the FWAIT (unmasked control word,
   ES, B) is refused, `Unsupported` with opcode `9B`, no state change, no memory access (carried over). The refusal of the other `D8..DF` forms while a selector is represented
   does not apply (the opcode is `9B`; the environment forms define the selectors themselves).
-- **CPL0 set.** `step_cpl0_bounded_x87` first applies the checks of the FWAIT of `step_cpl0_fp`: CR0 and CR4 modeled (else `Unsupported`), `#NM` for CR0.MP and CR0.TS, a pending unmasked
+- **CPL0 set.** (S7-32 W4: FNSAVE and `9B DD 30` in the set are executed by `step_cpl0_fnsave`, with the same FWAIT checks, gates and RIP rules; the rest
+  of this item is `9B D9 30`.) `step_cpl0_bounded_x87` first applies the checks of the FWAIT of `step_cpl0_fp`: CR0 and CR4 modeled (else `Unsupported`), `#NM` for CR0.MP and CR0.TS, a pending unmasked
   exception (ES set and a status exception flag unmasked by the control word) is `#MF` with CR0.NE set (NE clear is `Unsupported`; the policy of the set admits only NE set), then the gates of
   the x87 forms (`#NM` for CR0.EM or CR0.TS) and the bounded profile. The outcome with a pending exception is that of the bare FWAIT in the set (RIP `9B`), also with CR0.EM set:
   EM is no condition of FWAIT, so a pending exception is `#MF`, not `#NM`. The `#NM` of the gates (EM, or TS with MP clear) has RIP `9B` + 1; nothing else changes on a fault.
@@ -23146,13 +23393,233 @@ interrupt gate), бит 1 = 1; CR2 = линейный адрес сбоя (за�
 
 **Не сделано.** `#DF` и вложенные исключения при доставке, IST, шлюзы не по CPL0, TSS/смена стека, векторы кроме
 14 (в том числе `#GP`, `#UD`), доставка с CPL3, внешние прерывания на этой плате, TF в живых флагах (кадр несёт его как есть, обработчик
-получает TF = 0).
+получает TF = 0). *Обновление S7-32, срез Q:* плата больше не вызывает эту функцию — все исключения набора, вложенные
+исключения, `#DF`, shutdown, IST и CPL3 доставляет `deliver_exception_cpl0_set` ([раздел ниже](#доставка-исключений-набора-cpl0-по-sdm-s7-32-срез-q));
+сама функция и её отказы не менялись.
 
 Тесты: `cpl0_profile_set` `pf_delivery_*` (кадр, выравнивание, trap gate, A-бит, возврат `IRETQ` и повтор, отказы
 по шлюзу/дескриптору/состоянию, сбои записи без изменения CPU); `linux_direct::tests::cpl0_set_board_*page_fault*`,
 `cpl0_set_board_delivers_a_page_fault_and_the_handler_restarts_the_store` (RF = 1 после `IRETQ`, сброс после
 повтора), `cpl0_set_board_a_fault_chain_that_retires_nothing_ends_at_the_repeat_limit`,
 `set_facade_keeps_cr2_between_calls_and_reports_the_delivery`.
+
+### Доставка исключений набора CPL0 по SDM (S7-32, срез Q)
+
+**Основание.** [ISSUE-705](../KNOWN_ISSUES.md#issue-705): ядро Windows (`ntkrnlmp` + `0xbed1a0`, `KeInitAmd64SpecificState`)
+намеренно делит `0x80000000` на −1 внутри `__try` и ждёт `#DE` через вектор 0 (фильтр области `+0xc7c2c6` запускает
+инициализацию PatchGuard); плата доставляла гостю только `#PF` (S4-38L5c) и `#GP(0)` (S4-38L9v). Срез заменяет
+доставку по векторам одной архитектурной доставкой всех исключений, которые поднимает исполнитель.
+
+**Источник.** Intel® 64 and IA-32 Architectures SDM, сводный том 325462-093US (локальная копия текста): Vol. 3A
+глава 7 — §7.5 (классы), Table 7-1 (векторы, класс, код ошибки), §7.6, §7.12.1.2 (DPL шлюза не проверяется для
+аппаратных событий), §7.12.1.3 (TF, VM, RF, NT, IF), §7.13 (формат кода ошибки: EXT, IDT, TI, индекс), §7.14.1–§7.14.5
+(шлюзы 16 байт, 64-битный код цели, кадр из пяти/шести qword всегда с SS:RSP, выравнивание RSP по 16, null SS при смене
+CPL, IST), §7.15 «Event 0…21» и «Event 8» (Tables 7-4, 7-5: `#DF` и shutdown), сноска 1 «Event 14» (CR2); Vol. 3B
+§20.3.1.1 (RF в образе RFLAGS); Vol. 2A «INT n/INTO/INT3/INT1—Call to Interrupt Procedure» (ветвь IA-32e, порядок
+проверок и исключение каждой). Всё ниже сверено с этим текстом (а не по памяти, как в S4-38L5c).
+
+**API** (`crates/od-isa/src/interrupt/exception.rs`). `od_isa::deliver_exception_cpl0_set(state, memory, CpuException,
+context) -> Cpl0ExceptionDelivery`. Своего RIP у события нет: сохранённый RIP кадра — `state.rip` границы, на которой
+вызвана доставка (одно предусловие вместо второго RIP, который мог бы разойтись с состоянием и с вложенными
+исключениями — по ревью среза Q): для fault — состояние до инструкции, для trap — после неё, для abort — граница.
+Событие строится конструкторами по Table 7-1:
+- `CpuException::fault(&ArchitecturalFault)` — fault инструкции по `state.rip`, которая не ретирована (выход
+  `RunExit::Fault` набора: состояние — до инструкции). Вектор должен иметь класс fault, код ошибки — ровно у векторов с
+  кодом, у `#PF` — линейный адрес (CR2). Отказы: `NotAnException(v)` (2 — NMI, 9 и 15 — reserved, 22…255),
+  `ClassMismatch(v)` (`#BP`, `#OF`, `#DF`, `#MC`; `#DB` — его класс и RF зависят от условия отладки, которого
+  `ArchitecturalFault` не несёт), `ErrorCodeMismatch(v)`, `MissingFaultMetadata`.
+- `CpuException::debug_trap()` — trap `#DB` (single step, data/I/O breakpoint) после инструкции: `state.rip` —
+  следующая инструкция, RF как есть. `#BP` (`INT3`) и `#OF` (`INTO`) — программные прерывания с проверкой DPL шлюза и EXT = 0; их
+  доставляют пути `INT3`/`INT n` набора (`deliver_int3_cpl0_set`, `deliver_software_interrupt_cpl0_set`), `INTO` в
+  64-битном режиме — `#UD`.
+- `CpuException::abort(18)` — `#MC` на границе `state.rip`; `#DF` строится только внутри доставки.
+
+| Вектор | Класс | Код ошибки |
+|---|---|---|
+| 0 `#DE`, 5 `#BR`, 6 `#UD`, 7 `#NM`, 16 `#MF`, 19 `#XM`, 20 `#VE` | fault | нет |
+| 1 `#DB` | trap (`debug_trap`) | нет |
+| 8 `#DF` | abort (из Table 7-5) | 0 |
+| 10 `#TS`, 11 `#NP`, 12 `#SS`, 13 `#GP`, 17 `#AC`, 21 `#CP` | fault | селектор/IDT/0 |
+| 14 `#PF` | fault | формат `#PF`, CR2 |
+| 18 `#MC` | abort (`abort`) | нет |
+
+**Условия входа** (один раз, до любого доступа): Long64 на CPL0 или на CPL3 под CS с RPL 3 (`NotRing0Long64`), CPU
+`Running` (`ActivityOutsideProfile`), тень `Clear` или `Blocking` при IF = 1 на CPL0 — доставка её заканчивает
+(`StiShadowActive`, как у `#PF`/`#GP`). DPL шлюза не проверяется (§7.12.1.2).
+
+**Кадр и вход.** Новый RSP — текущий (CPL0, IST 0), `TSS.RSP0` (с CPL3, IST 0) или `TSS.IST[n]` (IST = n, и с CPL3 — IST
+главнее RSP0), выровненный вниз до 16; по убыванию — SS, старый RSP, образ RFLAGS, CS, сохранённый RIP и код ошибки
+(вектора с кодом), по 8 байт; записи доставки с CPL3 — с привилегией CPL0. Образ RFLAGS: fault — RF = 1 (§20.3.1.1:
+«For any fault-class exception except a debug exception generated in response to an instruction breakpoint, the value
+pushed for RF is 1»; модель не поднимает `#DB` по instruction breakpoint), trap и abort — RF как есть, бит 1 = 1. Вход:
+CS из шлюза (RPL 0, кэш: база 0, предел 4 ГиБ − 1, access с A = 1), RIP — смещение шлюза, RSP — низ кадра; SS без смены
+CPL не меняется — и через IST (ветвь `INTRA-PRIVILEGE-LEVEL-INTERRUPT` псевдокода не загружает SS; проза §7.14.5 говорит
+«the new SS selector is forced to NULL» — следуем псевдокоду), с CPL3 — null (селектор 0, кэш unusable); сброшены TF, VM,
+RF, NT и, для interrupt gate, IF (AC не трогается: псевдокод чистит его только в real-address mode); тень снята; CR2 —
+адрес последнего `#PF` цепочки. Ничего не ретировано.
+
+**Проверка, которая не прошла, — исключение, а не остановка**, где SDM определяет, что делает CPU (порядок — ветвь
+IA-32e и `TRAP-OR-INTERRUPT-GATE` псевдокода; EXT = 1: событие — исключение процессора):
+
+| Условие | Второе исключение |
+|---|---|
+| шлюз за пределом IDT; тип не 0xE/0xF или S = 1 (тип проверяется раньше P: нулевой шлюз — `#GP`) | `#GP(v·8+2+1)` |
+| шлюз P = 0 при верном типе | `#NP(v·8+2+1)` |
+| селектор шлюза null | `#GP(1)` |
+| дескриптор цели за пределом GDT; не код или DPL > CPL | `#GP((sel & 0xFFFC) | 1)` |
+| дескриптор цели P = 0 | `#NP((sel & 0xFFFC) | 1)` |
+| цель не 64-битный код (L = 0 или D = 1, §7.14.1) | `#GP(v·8+2+1)` |
+| поле `RSP0`/`IST[n]` за пределом TR | `#TS((TR.selector & 0xFFFC) | 1)` |
+| новый RSP неканонический: значение `RSP0`/`IST[n]` или, на CPL0 без IST, текущий RSP («IF NewRSP contains a non-canonical address THEN #SS(EXT)») | `#SS(1)` |
+| адрес обработчика неканонический (после стека, как в псевдокоде) | `#GP(1)` |
+| кадр уходит в неканонический адрес (запись слова) | `#SS(1)` |
+| `#PF` чтения шлюза, дескриптора, поля TSS, записи слова кадра или бита Accessed | `#PF` (код и CR2 доступа) |
+
+Второе исключение и первое решает Table 7-5 по классам Table 7-4 (benign — 1–7, 9, 16–19, `INT n`, INTR;
+contributory — 0, 10–13, 21; page fault — 14, 20): «serially» — доставляется второе (первое теряется, инструкция
+поднимет его снова после обработчика), «double fault» — `#DF` (код 0, сохранённый RIP — RIP границы, по SDM
+неопределён; RF как есть; IST — как в шлюзе 8), contributory или `#PF` при доставке `#DF` — shutdown:
+`activity = Shutdown`, обработчик не вызван (RIP, RSP, CS, RFLAGS — до первого исключения), CR2 — адрес последнего `#PF`
+(сноска 1 «Event 14»: CR2 обновляется при каждом обнаруженном `#PF`, и при `#DF`, и при его доставке). У каждого
+исключения цепочки сохранённый RIP — RIP границы (инструкция, вызвавшая доставку). Цепочка конечна: второе исключение
+никогда не benign, поэтому после contributory/`#PF` остаются только `#DF` или serial в `#PF`, после `#DF` — доставка
+или shutdown (не больше пяти записей в `nested`: например, `#UD` → `#GP` → `#PF` → `#PF` → `#DF` → shutdown). Результат: `Delivered { vector, target_rip, new_rsp, trap_gate, nested }`
+(`vector` — вектор, чей обработчик вызван; `nested` — исключения после первого, в том числе сгенерированный `#DF`),
+`Shutdown { nested }`.
+
+**Остановки модели** (`Refused { vector, reason, nested }`, состояние CPU не меняется): условия входа; формы, которых
+модель не исполняет — нет IDTR/GDTR, нет селекторов или кэша текущих CS/SS, неканонический диапазон шлюза, дескриптора
+или поля TSS (база таблицы у конца нижней половины), зарезервированные биты шлюза (консервативно: псевдокод их не
+проверяет), селектор шлюза с TI = 1 (LDT нет) или RPL ≠ 0 (CPU его игнорирует, §7.12.1.2), conforming-сегмент цели или
+nonconforming с DPL 1–3 (обработчик на CPL 1–3), нет TR при IST или с CPL3 (`MissingTaskRegister`), кадр ниже адреса 0
+(`StackAddressOverflow`). `Aborted { vector, phase, cause, nested }` — ошибка памяти, не архитектурный `#PF` (backend,
+хост); состояние CPU не меняется. В обоих случаях слова кадра, уже записанные неудачной попыткой цепочки, остаются ниже её
+стека (мёртвый стек, как на железе).
+
+**Общий код с прежними доставками.** Чтения шлюза, дескриптора и поля TSS и фиксация кадра — общие с
+`deliver_page_fault_cpl0_set`, `deliver_general_protection_cpl0_set`, внешними прерываниями, NMI, `INT3` и `INT n`
+(`inspect_idt_gate`, `inspect_target_code`, `read_tss_stack`, `commit_cpl0_gate`); внутренние причины отказа несут
+селектор и вид ошибки дескриптора, публичные отказы прежних функций и их порядок не менялись (тесты `cpl0_profile_set`
+без изменений). Порядок проверок по SDM (тип раньше P; дескриптор и стек — в том числе неканонический текущий RSP —
+раньше канонического RIP обработчика) есть только у новой доставки; прежние функции проверяют P раньше типа, RIP
+обработчика раньше дескриптора, а текущий RSP — при записи кадра. `deliver_page_fault_cpl0_set` и
+`deliver_general_protection_cpl0_set` со среза Q вызываются только тестами (`cpl0_profile_set`): плата и нативный шаг
+доставляют через `deliver_exception_cpl0_set`.
+
+**Расхождения прозы и псевдокода SDM** (модель следует псевдокоду «INT n»): (1) §7.14.5 — «the new SS selector is
+forced to NULL» при IST, ветвь `INTRA-PRIVILEGE-LEVEL-INTERRUPT` SS не загружает (SS без смены CPL сохраняется);
+(2) §7.14.1 — 16-битный шлюз (тип 06H/07H) даёт «#GP(0)», псевдокод для шлюза не interrupt/trap-типа —
+`#GP(error_code(vector,1,EXT))`; модель поднимает `#GP(v·8+2+1)` для любого неверного типа.
+
+**Не сделано.** Вложенные исключения доставки `INT3`/`INT n` (отказ шлюза — по-прежнему `Unsupported` исполнителя;
+`#PF` записи кадра уже доставляется платой как `#PF` инструкции, что верно: `#BP`/`INT n` benign) и внешних прерываний и
+NMI (`IrqDeliveryFailed`, ошибка прогона) — [ISSUE-710](../KNOWN_ISSUES.md#issue-710); `#DB` исполнитель не поднимает
+(TF не моделируется); `#DB` класса fault (instruction breakpoint, RF как есть) не представлен; `hardware_reset_only`
+shutdown в обработчике NMI не записывается.
+
+**Тесты.** `crates/od-isa/tests/s7_32_exception_delivery.rs` (12) против независимой модели SDM в тесте: все 16 событий
+(14 fault-векторов, trap `#DB`, abort `#MC`) × CPL0/CPL3 × шлюзы 0x8E/0x8F/0xEE × IST 0/1/7 × три смещения RSP × три
+набора RFLAGS (с TF, NT, RF, AC) × бит Accessed — 5 184 доставки, кадр, состояние, CR2; матрица 16 событий × 22 поломки
+доставки (каждая проверка таблицы выше, `#PF` чтения IDT/GDT/TSS, записи кадра и бита Accessed) × шлюз `#DF` (IST 1,
+сломан так же, нулевой) × CPL0/CPL3 — serial, `#DF` и shutdown против модели; кадр поперёк страницы; классические
+цепочки вручную; пары поломок в порядке псевдокода (стек раньше RIP обработчика, DPL раньше P дескриптора, бит S и тип раньше P шлюза); сверка записей (без вложенных исключений — ровно слова кадра и бит Accessed); отказы модели без записи; backend-ошибки; форма `#DE` Windows.
+
+### CR0.WP в политике набора CPL0 (S7-32, срез R)
+
+**Основание.** [ISSUE-709](../KNOWN_ISSUES.md#issue-709): ядро Windows (`ntkrnlmp` + `0xc185ff`, секция INIT) на
+IRQL 15 снимает CR0.WP (`btr rax, 16; mov cr0, rax`, RAX = `0x80040033`) и тут же возвращает сохранённое значение
+(`+0xc1862b`, `mov cr0, rcx`); там же проба `+0xc17394` снимает WP, пишет `ret` во второй байт функции в коде только
+для чтения, вызывает её и ждёт EAX = 0, а проверки PatchGuard (`.text` `+0x50a090` и копии) в таком окне пишут PTE,
+копируют данные в страницы только для чтения и пишут `ret` в код. Политика `Cpl0BaseLong64V1` допускала только CR0 с WP:
+запись без WP была `Unsupported { opcode: 0x22 }`. Разбор окон — `work/s7-32/r/plan-r.md`, раздел 2.
+
+**Что изменено.** `ControlRegisterPolicy::accepts_cr0` (`execute.rs`) принимает CR0 с WP = 0 и WP = 1: предикат
+`FpInitLong64V1` берётся от `(value | CR0_WP) & !(AM | CD | NW)`. Все исполнители `MOV CR0` набора (`WriteCr0` —
+`0F 22 C0`, `WriteControl { cr: 0 }` — `[REX] 0F 22 /0` с любым GPR, `WriteCr0Rdi` — `0F 22 C7` с FP-членом) и допуск
+состояния (`admits_state`, вход `Cr0OutsidePolicy`) идут через этот предикат; декодер не менялся. PE, PG, CR0[63:32] и
+зарезервированные биты остаются вне политики (`Unsupported`), NW без CD — `#GP(0)`, как раньше. Набор WP только хранит:
+права записи по WP применяет обходчик платы (MACHINE_CONTRACT, «S7-32, срез R»). CPUID-признака у WP нет.
+
+**SDM 325462-093US.** Vol. 3A §2.5 (CR0.WP: «when clear, allows supervisor-level procedures to write into read-only
+pages»; WP «cannot be cleared as long as CR4.CET = 1»), §5.6.1 (права записи супервизора), Vol. 2B «MOV—Move to/from
+Control Registers» (снятие WP не входит в исключения 64-битного режима). Политика CR4 не допускает CET; это закреплено
+проверкой при компиляции рядом с `CR0_WP` (`accepts_cr4(BASE | CR4_CET)` ложно): допуск CET сломает сборку и потребует
+`#GP(0)` при снятии WP с CR4.CET = 1.
+
+**Тесты** (`crates/od-isa/tests/cpl0_profile_set.rs`): `s7_32_slice_r_cr0_wp_is_cleared_and_restored_by_every_mov_cr0_form`
+(RAX, RCX, R14; с AM/CD и без; состояние, RIP, неопределённость флагов, без обращений к памяти);
+`s7_32_slice_r_a_cr0_without_wp_is_admitted_at_the_entry_and_pe_pg_stay_outside`;
+`s7_32_slice_r_the_windows_wp_window_clears_and_restores_cr0_and_cr8` (окно `+0xc185d8…+0xc18635` байт в байт с членом
+CR8: после девяти инструкций CR0 без WP и IRQL 15, после шестнадцати — CR0 и CR8 восстановлены, слоты стека ядра
+записаны). Форма RDI — в `mov_cr0_rdi_follows_the_set_policy_...`. Ожидания трёх прежних тестов изменены только в пунктах
+WP (`cr0_write_outside_policy_is_unsupported_without_mutation`, `cr0_am_does_not_widen_the_policy_to_other_bits`,
+`mov_cr0_rdi_follows_the_set_policy_...`).
+
+**Замечание.** Точная форма `0F 22 C7` (`WriteCr0Rdi`) исполняется только с FP-членом (S4-38L9d); без него она
+`Unsupported`, хотя `WriteControl` исполняет `mov cr0, r64` с любым другим GPR. На плате Windows FP-член есть; срез это не
+менял.
+
+### REPNE SCAS, LOOP/LOOPcc/JRCXZ и FNSTSW AX в наборе CPL0 (S7-32, срез S)
+
+**Основание.** [ISSUE-712](../KNOWN_ISSUES.md#issue-712): `iaStorV.sys` + `0x19d0`, `66 f2 af` (`repne scasw`, адрес 64,
+встроенный `wcslen`) — `REPNE SCAS` без `67` не декодировался, формы с `67` набор не исполнял.
+[ISSUE-713](../KNOWN_ISSUES.md#issue-713): `e2 ef` (`loop rel8`) в заглушке расшифровки контекста PatchGuard (код
+`ntkrnlmp` + `0xc1871e`, скопированный в пул) — `Operation::Loop` был формой только для декодера (S6-08). Статическое
+покрытие исполнителя (`od-runner decode-coverage --exec windows`, срез S) показало в коде ядра и драйверов ещё
+`LOOPE`/`LOOPNE`/`JRCXZ` (отказ декодера; все попадания — данные в диапазонах `.pdata`, они добавлены как сверка
+семейства `E0–E3`) и `FNSTSW AX` в FP-члене (`ntkrnlmp` + `0x6be08b`, путь x87/SIMD-исключения).
+
+**REPNE SCAS.** Декодер: новая `Operation::RepneScas { size }` для `F2 AE`, `F2 AF` с `66`, без префикса размера или с
+`REX.W` (REX без W — отказ, сегментный префикс — отказ, порядок `66`/`F2` любой; предикат один с `REPE SCAS`,
+`rep_scas_form`), только адрес 64; формы с `67` остаются `RepneScasbAddr32`/`RepneScasWdqAddr32` (их точные порядки
+префиксов прежние). `flag_effects` всех трёх — шесть арифметических флагов определены (как `RepScas` и `RepneCmps*`;
+для `run_with_rep_continuation` это ничего не меняет: он ведёт определённость сам и `flag_effects` этих форм не
+применяет). Исполнение — только в наборе (`control_policy.is_some()`) и только на CPL0 (проверка `context.privilege == Ring0` в допуске — запасная: на CPL3 форму раньше отказывает общий шлюз CPL3 набора, поэтому снятие этой проверки тестами не ловится); вне набора формы с `67`
+по-прежнему `Unsupported` (на этом стоит путь продолжения), а `RepneScas` — `Unsupported` везде вне набора. Итерации —
+общая функция `rep_scas_iterations` вместе с `REPE SCAS`: сравнение `AL/AX/EAX/RAX − [RDI]` с флагами `CMP`, RDI ± размер
+по DF, RCX − 1 (с `67` — ECX и EDI с нулевым расширением, S2-19m/o), конец при счёте 0 или ZF = 1 (REPE — ZF = 0);
+частичный выход каждые 1 024 итерации, стоп между итерациями; после первого сравнения шесть флагов определены. Intel SDM
+325462-093US Vol. 2B «REP/REPE/REPZ/REPNE/REPNZ», «SCAS/SCASB/SCASW/SCASD/SCASQ». Отклонения — те же, что у `REPE SCAS`:
+при нулевом счёте определённость шести флагов ставят статические эффекты ([ISSUE-707](../KNOWN_ISSUES.md#issue-707)),
+fault на k-м элементе (k ≥ 2) оставляет флаги последнего сравнения ([ISSUE-708](../KNOWN_ISSUES.md#issue-708)).
+**Две семантики `67 F2 AE/AF` при fault:** набор — флаги последнего сравнения (отклонение), `run_with_rep_continuation`
+— входные флаги и определённость из токена (`restore_rep_entry_flags`, как SDM); в остальном (RCX, RDI, RIP, число
+чтений, частичные выходы против токена) оба пути совпадают — дифференциальный тест. `REPNE CMPS` в наборе нет (0
+вхождений в 314 образах CPL0 Windows). Turbo форму не компилирует: общий шаг.
+
+**LOOP, LOOPE, LOOPNE, JRCXZ.** Декодер: `E0`/`E1`/`E2`/`E3 cb` без префиксов (счётчик RCX) или ровно с `67` (счётчик
+ECX, JECXZ) — `Operation::Loopne`/`Loope`/`Loop`/`Jrcxz { displacement }` (`Loop` сохранил форму для литмусов S6-05;
+их допуск по-прежнему принимает только `E2 cb` без префиксов). `66` (Intel и AMD расходятся в размере операнда
+ближних переходов), REX, сегментные, `F0`/`F2`/`F3` — отказ декодера. Исполнение — только в наборе и только на CPL0
+(на CPL3 и вне набора — `Unsupported`, как раньше). Семантика — Vol. 2A «LOOP/LOOPcc» и «Jcc»: `Count := Count − 1`
+без изменения флагов, переход при новом счёте ≠ 0 (LOOPE — и ZF = 1, LOOPNE — и ZF = 0); JRCXZ/JECXZ — переход при
+счёте 0, счёт не меняется; цель `next_rip + rel8`, неканоническая — `#GP(0)`, инструкция не исполняется (RCX и RIP
+прежние). **Решение:** при адресе 32 новый ECX записывается с нулевым расширением в RCX (Vol. 1 §3.4.1.1, как у форм
+REP с `67`); SDM в псевдокоде LOOP старшую половину не называет. RFLAGS и их определённость не меняются. Turbo
+формы не компилирует: блок кончается перед ними, общий шаг.
+
+**FNSTSW AX** (`DF E0`, точная форма). FP-член исполняет её через ветвь ограниченных x87-форм
+(`cpl0_bounded_x87_form` → `step_cpl0_bounded_x87`: смоделированный CR0, `#NM` при CR0.EM или CR0.TS, затем
+ограниченный профиль голого шага на x87-половине ячейки): AX := слово состояния, RAX[63:16], флаги, FIP/FDP/FOP и
+ячейка не меняются (Vol. 2A «FSTSW/FNSTSW», Vol. 1 §8.1.8). Чтобы ограниченный профиль её принял, `FnstswAx` добавлена к
+исключениям глобального отказа «x87-форма при представленных FCS/FDS» (рядом с FNSTENV/FNSAVE/FRSTOR/FLDENV): FNSTSW —
+управляющая инструкция и указатели не обновляет. Следствие вне набора: голый шаг с `state.x87`, где селекторы
+представлены, теперь тоже исполняет `FNSTSW AX` (раньше `Unsupported`); других изменений голого шага нет. С REX/`66`
+и без FP-члена — `Unsupported`.
+
+**Тесты.** `crates/od-isa/tests/s7_32_repne_scas_set.rs` (6: модель SDM на 4 ширинах × 2 размерах адреса, 5 счётчиках,
+4 положениях совпадения, DF 0/1, двух состояниях флагов — 320 случаев; fault на k-м элементе; стоп между итерациями;
+`wcslen` `iaStorV` байт в байт; отказ вне набора; набор против `run_with_rep_continuation` для `67`, в том числе EDI
+через 4 ГиБ и 1 500 элементов), `s7_32_loop_set.rs` (5: модель на 4 операциях × 2 адресах × 7 счётчиках × ZF × 4
+смещениях — 448 случаев; RCX = 2³²; `#GP(0)` неканонической цели; заглушка PatchGuard `+0xc1870f…+0xc18720` байт в
+байт на 3 и 0x3a3a итерациях; вне набора `E0..E3` и `67 E0..E3` — прежний `Unsupported`), `s7_32_fnstsw_ax_set.rs` (4, в том числе голый шаг с представленными селекторами), отказы на CPL3 — `cpl3_profile_set.rs`
+(`forbidden_forms_stop_as_unsupported_without_change`: `67 E2`, `67 E3`, REPNE SCAS), декодер —
+`bare_loop_decode_preserves_signed_rel8_but_rejects_prefix_variants`; `s7_32_rep_scas_set.rs` —
+`repne_cmps_stays_outside_the_set` вместо `repne_scas_and_cmps_stay_outside_the_set`; тесты декодера `rep_scasb_admits_only_exact_f3_ae`, `repne_scasb_addr32_admits_only_two_normalized_prefix_orders`, `repne_scas_wdq_addr32_accepts_exact_normalized_width_prefixes` — `F2 AE`/`F2 AF` без `67` теперь `RepneScas`; `s2_32e_cpl0_x87.rs` и `cpl0_profile_set.rs` (`every_other_fp_and_sse_form_keeps_its_exact_opcode_refusal_under_the_member`) — `fnstsw ax`
+убрана из списка форм, отказывающих в наборе; закреплённое число декодов `fast_step_static_filter_tests` — +123
+(допущенный быстрым правилом набор и его хеш не изменились). Turbo против общего шага — `od-machine`
+`turbo::tests::{repne_scas_matches_the_general_step, loop_family_matches_the_general_step,
+s7_32_slice_s_a_quantum_split_inside_a_loop_changes_nothing}`.
 
 ### MOV r64, CR2 в любой регистр общего назначения на CPL0 в наборе (S4-38L5d)
 
@@ -28651,7 +29118,7 @@ SIMD-формы из пакета используют живую FP-ячейк�
 
 Основание: граница S4-39f22 — `fb f4` (`sti; hlt`, `native_safe_halt`) на `0xffffffff82728f09`/`0f0a` (по дизассемблеру vmlinux, только чтение), ядро с «APIC disabled by BIOS» и «Keep in PIC mode(8259)» ждёт таймер через 8259, а не через IOAPIC. Замечание к тексту S4-39f22 выше: утверждение «STI вне набора» устарело, STI в наборе платы с S4-38L7bp (`linux_default().sti`), доставка внешнего вектора на границе — с S4-38L8a/b; не хватало PIC как источника (IRR/ISR/INTA/EOI), PIT -> IR0 и пробуждения из `HLT`. HLT в наборе — существующий член `with_halt` (`LinuxCpl0SetMembers.halt`), в `linux_default()` он `false` и не менялся.
 
-**Модель 8259 (`crates/od-machine/src/pic_8259.rs`).** Снимок чипа получил `irr` и `isr` (оба 0 после сброса и после ICW1). `Pic8259Handle::raise_irq(line)` — фронт на входе: бит IRR ставится **и при маскированной линии** (чип защёлкивает запрос; снятие маски доставляет его; повторные фронты сливаются). `pending_vector()` — выход `INTR`: старшая по приоритету (фиксированный приоритет, IR0 высший) незамаскированная линия из IRR, перед которой нет линии в обслуживании (линия в ISR блокирует себя и все младшие); вектор = ICW2 + линия (`0x30` для IR0); до окончания ICW1..ICW4 — `None`. `acknowledge(vector)` — цикл INTA: `true` только для вектора, который дал `pending_vector`; бит IRR сбрасывается, бит ISR ставится (при AEOI, ICW4 `0x03` на master, ISR не ставится); иначе `false` без изменений. `would_deliver(line)` — доставился бы фронт на `line` сейчас. OCW2: неспецифический EOI (`0x20`) сбрасывает старший по приоритету бит ISR, специфический (`0x60 | n`) — бит `n`; формы с вращением (`0xA0`, `0xE0 | n`) сбрасывают то же, вращение игнорируется; прочие формы (`0x80`, `0xC0 | n`, `0x40`, `0x00`) без эффекта, как раньше; EOI при пустом ISR ничего не меняет. Чтение порта команды после OCW3 (`0x0A`/`0x0B`) возвращает IRR/ISR (раньше всегда 0). Поведение инициализации, IMR, ELCR, отказов не менялось (старые 28 тестов чипа проходят без правок ожиданий, кроме литералов снимка).
+**Модель 8259 (`crates/od-machine/src/pic_8259.rs`).** Снимок чипа получил `irr` и `isr` (оба 0 после сброса и после ICW1). `Pic8259Handle::raise_irq(line)` — фронт на входе: бит IRR ставится **и при маскированной линии** (чип защёлкивает запрос; снятие маски доставляет его; повторные фронты сливаются). `pending_vector()` — выход `INTR`: старшая по приоритету (фиксированный приоритет, IR0 высший) незамаскированная линия из IRR, перед которой нет линии в обслуживании (линия в ISR блокирует себя и все младшие); вектор = ICW2 + линия (`0x30` для IR0; *S7-32, срез O:* `(ICW2 & 0xF8) | линия` по даташиту 8259A, для ICW2 Linux — то же значение); до окончания ICW1..ICW4 — `None`. `acknowledge(vector)` — цикл INTA: `true` только для вектора, который дал `pending_vector`; бит IRR сбрасывается, бит ISR ставится (при AEOI, ICW4 `0x03` на master, ISR не ставится); иначе `false` без изменений. `would_deliver(line)` — доставился бы фронт на `line` сейчас. OCW2: неспецифический EOI (`0x20`) сбрасывает старший по приоритету бит ISR, специфический (`0x60 | n`) — бит `n`; формы с вращением (`0xA0`, `0xE0 | n`) сбрасывают то же, вращение игнорируется; прочие формы (`0x80`, `0xC0 | n`, `0x40`, `0x00`) без эффекта, как раньше; EOI при пустом ISR ничего не меняет. Чтение порта команды после OCW3 (`0x0A`/`0x0B`) возвращает IRR/ISR (раньше всегда 0). Поведение инициализации, IMR, ELCR, отказов не менялось (старые 28 тестов чипа проходят без правок ожиданий, кроме литералов снимка).
 
 **Источник (`crates/od-machine/src/pit_pic_irq_source.rs`, `PitPicIrqSource`, реализация `BoardIrqSource`).** Те же формулы фронта OUT0 PIT (`next_out0_rising_tick`, `pit_tick_deadline_ns`), тот же `EventQueue` с поколениями, что у `PitIoapicIrqSource` (S4-38L8c), код цепочки событий скопирован, а не общий (IOAPIC-источник и его тесты не менялись); отличается приёмник: фронт — `raise_irq(0)` на master. `pending_vector` — догон часов + `Pic8259Handle::pending_vector`; `acknowledge` — INTA; `next_deadline_ns` — срок следующего не применённого фронта; `pit_write_ends_quantum` = `true`. **Быстрый путь:** догон пропускается, если часы платы равны часам прошлого догона. Это верно в цикле платы: часы не двигаются внутри кванта, запись в порты PIT заканчивает квант, а плата двигает часы минимум на 1 нс (retired-инструкция) до следующего вопроса (`next_deadline_ns` перед каждым квантом); вне цикла, при перепрограммировании PIT без сдвига часов, вопрос вернёт устаревшее состояние (тесты двигают часы на 1 нс после записи). **Новый вопрос трейта `BoardIrqSource::wake_ns()`** (по умолчанию `None`; `NoIrqSource`, `PitIoapicIrqSource` и тестовый источник не менялись): момент, когда CPU, остановленный `HLT` при IF = 1, можно разбудить: «сейчас», если вектор доставляется сейчас; время следующего фронта, если такой фронт был бы доставлен (`would_deliver(0)`); `None`, если IR0 замаскирован или в обслуживании (EOI не было) либо фронтов нет.
 
@@ -28663,7 +29130,7 @@ SIMD-формы из пакета используют живую FP-ячейк�
 
 **Числа.** `cargo test -p od-machine --lib` — 1129 passed, 6 ignored (30 новых: 10 + 13 + 7; один тест — правка ожидания); интеграционные `pit_irq0_pump` — 18, `stage4_pit_calibrate_probe` — 8, `stage4_paged_irq_probe` — 9 passed; `cargo test -p od-isa --lib` — 2321 passed, `--test cpl0_profile_set` — 1576 passed (od-isa не менялся); `cargo check --workspace --all-targets` чист (предупреждения `od-host` и `page_walk.rs` существовали до среза); `rustfmt --check` по затронутым файлам чист.
 
-**Известные границы и открытое.** (1) **Внешнее прерывание в CPL3.** Доставка внешнего IRQ из CPL3 реализована (ISSUE-090, коммит 994d522, перенесён слиянием линии этапа 5): проверяются текущее состояние кольца 3, шлюз IDT и целевой дескриптор, читается `TSS.RSP0`, пишется кадр со сменой привилегии, а цикл платы после успешной доставки перезапускает границу и заново считает CPL и контекст; прогон на живом госте и стенде не выполнялся (ISSUE-081). Прежний отказ (`NotRing0Long64` -> `IrqDeliveryFailed` -> `run_failed`, S4-39h) снят; пункт (1а) о неизвестной первой границе устарел. (2) Не проверено на ядре: обработчик IRQ ядра (`common_interrupt`, `asm_common_interrupt` и далее: EOI `0x60+irq` через порт `0x20`, маскирование IMR) исполняется на синтетике только как `OUT`/`IRETQ`; на стенде могут быть новые опкоды вне набора. (3) Каскад IR2 и slave-чип не подключены (ни один источник не поднимает линию slave); вращение приоритетов, special mask mode, level-режим, poll — вне модели. (4) Накладные расходы горячего пути: `pending_vector` источника вызывается на каждой границе инструкции под `--user-mode`; быстрый путь пропускает догон при тех же часах, но остаётся блокировка `Mutex` чипа и `RefCell` источника; замер retired/с на ядре не делался (диагностику не запускали). (5) Простой «прыжок часов» применяется к `virtual_ns`, TSC и PIT, но не к таймеру PM отдельно (он читает те же часы). (6) Ложное пробуждение/возврат из `HLT` без вектора не моделируется: пробуждение происходит только вместе с доставкой вектора. (7) Семантика 8259 — по памяти (datasheet 8259A), первоисточника в репозитории нет: порядок приоритета, вектор ICW2 + линия, поведение EOI, защёлкивание IRR при маске. (8) Скопированная цепочка событий PIT дублирует код `PitIoapicIrqSource` (замечание на будущее: общий модуль).
+**Известные границы и открытое.** (1) **Внешнее прерывание в CPL3.** Доставка внешнего IRQ из CPL3 реализована (ISSUE-090, коммит 994d522, перенесён слиянием линии этапа 5): проверяются текущее состояние кольца 3, шлюз IDT и целевой дескриптор, читается `TSS.RSP0`, пишется кадр со сменой привилегии, а цикл платы после успешной доставки перезапускает границу и заново считает CPL и контекст; прогон на живом госте и стенде не выполнялся (ISSUE-081). Прежний отказ (`NotRing0Long64` -> `IrqDeliveryFailed` -> `run_failed`, S4-39h) снят; пункт (1а) о неизвестной первой границе устарел. (2) Не проверено на ядре: обработчик IRQ ядра (`common_interrupt`, `asm_common_interrupt` и далее: EOI `0x60+irq` через порт `0x20`, маскирование IMR) исполняется на синтетике только как `OUT`/`IRETQ`; на стенде могут быть новые опкоды вне набора. (3) Каскад IR2 и slave-чип не подключены (ни один источник не поднимает линию slave); вращение приоритетов, special mask mode, level-режим, poll — вне модели. (4) Накладные расходы горячего пути: `pending_vector` источника вызывается на каждой границе инструкции под `--user-mode`; быстрый путь пропускает догон при тех же часах, но остаётся блокировка `Mutex` чипа и `RefCell` источника; замер retired/с на ядре не делался (диагностику не запускали). (5) Простой «прыжок часов» применяется к `virtual_ns`, TSC и PIT, но не к таймеру PM отдельно (он читает те же часы). (6) Ложное пробуждение/возврат из `HLT` без вектора не моделируется: пробуждение происходит только вместе с доставкой вектора. (7) Семантика 8259 — по памяти (datasheet 8259A), первоисточника в репозитории нет: порядок приоритета, вектор ICW2 + линия, поведение EOI, защёлкивание IRR при маске. *S7-32, срез O:* вектор режима 8086 (T7–T3 из ICW2, биты 2:0 — номер линии, биты 2:0 ICW2 игнорируются) и действия ICW1 (сброс фронтов, очистка IMR, приоритет IR7 — 7, чтение IRR) сверены с даташитом Intel 8259A 231468-003 (с. 9–10, [MACHINE_CONTRACT](MACHINE_CONTRACT.md#минимальная-пара-8259-s4-29a)); порядок приоритета, EOI и защёлкивание IRR при маске в этом срезе не сверялись. Модель по ICW1 ещё и обнуляет IRR, ISR и флаг AEOI (`pic_8259.rs`, `write_command`): среди действий a–f даташита этого нет — выбор модели (IRR — ближайшее к «сбросу схемы фронтов» (a); AEOI всё равно задаёт следующий ICW4, без IC4 = 1 модель ICW1 не принимает). (8) Скопированная цепочка событий PIT дублирует код `PitIoapicIrqSource` (замечание на будущее: общий модуль).
 
 **Результат диагностики S4-39g (`--cpuid-profile stage4a --user-mode`, JSON `docs/reports/data/stage4/s4-39g-pic-pit-hlt-stage4a-run.json`, `acceptance` = `diagnostic_not_counted`).** Прогон не дошёл до пользовательского режима: `cpl3_retired` 0, журнал syscall 0/0, `halt_wakes` 0, `halt_idle_ns` 0. Граница ранней загрузки ядра — `0xffffffff81591b14` (CPL 0, `f0 48 0f ba b0 e0 00 00 00 00` = `lock btrq $0x0, 0xe0(%rax)`, `REX.W 0F BA /6` с LOCK): `exit_kind = unsupported`, `Unsupported { opcode: 186 }` (`0xba`), `cpl` 0, `retired` 1547804851. Это ожидаемое следствие члена `irq` с первой инструкции `--user-mode`-прогона (см. раздел «Подключение»): таймерные IRQ идут уже в ранней загрузке, и траектория ядра больше не совпадает с прежней до `hlt`. Путей `/Users/` в JSON нет. Новые JSON-ключи `halt_wakes` и `halt_idle_ns` теперь выводятся (значения 0, так как пробуждений не было).
 
@@ -32485,16 +32952,21 @@ MMX-формы (`step_sse_mmx_convert`): MMn — младшие 64 бита фи
 
 | Лист | Значение | Основание |
 |---|---|---|
-| `0` | EAX = 1 (максимальный базовый лист); EBX/EDX/ECX = `Genu`/`ineI`/`ntel` (`0x756E6547`, `0x49656E69`, `0x6C65746E`) | как у Linux-цели (лист 1 — последний реализованный); порядок регистров — SDM |
+| `0` | EAX = 6 (максимальный базовый лист; до S7-32, срез O — 1); EBX/EDX/ECX = `Genu`/`ineI`/`ntel` (`0x756E6547`, `0x49656E69`, `0x6C65746E`) | срез O: наименьший максимум, при котором действителен лист 6 (ARAT), [раздел ниже](#s7-32-срез-o--максимальный-базовый-лист-6-и-листы-26-windows-профиля-issue-703); до него — как у Linux-цели; порядок регистров — SDM |
 | `1` EAX | `0x000906C0` (family 6, model `0x9C`, stepping 0, type 0) | ADR-0013, UCODE 06-9c-00; раскладка по SDM; `/proc/cpuinfo` внешнего образца (OpenBenchmarking) подтверждает family 6, model 156, stepping 0 |
-| `1` EBX | `0x100` (по vCPU — `query_for_vcpu`, S6-18a: логические процессоры и APIC ID в EBX[23:16], APIC ID в EBX[31:24]) | как у Linux-цели; HTT не объявлен |
+| `1` EBX | `0x800` (по vCPU — `query_for_vcpu`, S6-18a: логические процессоры и APIC ID в EBX[23:16], APIC ID в EBX[31:24]) | S7-32, срез I: EBX[15:8] = 8 — размер строки `CLFLUSH` 8·8 = 64 байта (поле действительно при объявленном CLFSH; SDM Vol. 2A CPUID, EBX биты 15–08), индекс бренда 0; до среза I — `0x100` Linux-цели (поле 1 без смысла при CLFSH = 0); HTT не объявлен |
 | `1` ECX | `0x00982201` | биты ниже |
-| `1` EDX | `0x0781A379` | FPU, PSE, TSC, MSR, PAE, CX8, APIC, PGE, CMOV, PAT, MMX, FXSR, SSE, SSE2 — решение S7-32 от 2026-11-25 ([ADR-0013, дополнение S7-32](../decisions/ADR-0013-windows-cpu-profile.md#дополнение-s7-32-2026-11-25-весь-edx-целевой-таблицы)); до него `0x00008340` (CX8, CMOV, PAE, APIC) |
+| `1` EDX | `0x0789F3FD` | FPU, PSE, TSC, MSR, PAE, CX8, APIC, PGE, CMOV, PAT, MMX, FXSR, SSE, SSE2 — решение S7-32 от 2026-11-25 ([ADR-0013, дополнение S7-32](../decisions/ADR-0013-windows-cpu-profile.md#дополнение-s7-32-2026-11-25-весь-edx-целевой-таблицы)); DE, MCE, MTRR, MCA, CLFSH — S7-32, срез I, 2026-11-26 ([ADR-0013, дополнение «S7-32, срез I»](../decisions/ADR-0013-windows-cpu-profile.md#дополнение-s7-32-срез-i-2026-11-26-признаки-обязательные-для-ядра-windows); ядро требует маску `0x0789F3FD`, иначе bugcheck 0x5D); до среза I `0x0781A379`, до 2026-11-25 `0x00008340` (CX8, CMOV, PAE, APIC) |
+| `2` | EAX = `0x0000FF01`, EBX = ECX = EDX = 0 | срез O: AL = 01H, дескриптор FFH («use CPUID leaf 4»), остальные — нулевые (SDM Vol. 1, Table 21-11, 21-12) |
+| `3` | четыре нуля | срез O: серийного номера нет (Table 21-13: только Pentium III) |
+| `4` | по ECX: 0 — L1D `0x00000121`/`0x01C0003F`/`0x3F`/0; 1 — L1I `0x00000122`/`0x01C0003F`/`0x3F`/0; 2 — L2 `0x00000143`/`0x02C0003F`/`0x7FF`/0; 3 — L3 `0x00000163`/`0x03C0003F`/`0xFFF`/`0x6`; 4 и выше — нули (EAX/EBX/ECX/EDX). Для N > 1 vCPU (`query_for_vcpu`) EAX[31:26] = N − 1, EAX[25:14] = N − 1 у L2/L3, 0 у L1 (N ≤ 4, `MAX_VCPUS`; при HTT = 0 — осознанное расширение S6-18a, абзац «Лист 4» ниже) | срез O: кэши идентичности (Table 21-14), единственный лист, читающий ECX |
+| `5` | четыре нуля | срез O: MONITOR (`1` ECX[3]) не объявлен (Table 21-15) |
+| `6` | EAX = `0x4` (ARAT [2]), EBX = ECX = EDX = 0 | срез O, ISSUE-703 (Table 21-16; SDM Vol. 3A §13.5.4) |
 | `0x80000000` | EAX = `0x80000008` | как у Linux-цели |
 | `0x80000001` | ECX = `0x101`, EDX = `0x20100800`, EAX = EBX = 0 | EDX: SYSCALL [11], NX [20], LM [29] — решение S7-32 от 2026-11-25 (S4-10 принят 2026-11-21); до него EDX = 0; EAX в SDM зарезервирован |
 | `0x80000002..4` | `Intel(R) Celeron(R) N5105 @ 2.00GHz`, добито нулями до 48 байт | ADR-0013; строка подтверждена только внешним `/proc/cpuinfo` (OpenBenchmarking) и страницей Intel ARK (имя и базовая частота 2.00 GHz); строки физического экземпляра нет |
 | `0x80000008` | EAX = `0x3024` (48 бит линейного, 36 бит физического) | как у Linux-цели; значение у настоящего N5105 не сверено (первоисточника нет), совпадает с моделью памяти платы |
-| прочие | четыре нуля при любом ECX (листы 2, 4, 7, `0xB`, `0xD`, `0x80000007` — инвариантного TSC нет, `0x4000_0000` и выше — гипервизора нет) | ADR-0013, решения 3–5 |
+| прочие | четыре нуля при любом ECX (листы 7, `0xB`, `0xD`, `0x15` и любой выше максимального базового, `0x80000007` — инвариантного TSC нет, `0x4000_0000` и выше — гипервизора нет, выше `0x80000008`); до среза O нулями были и листы 2–6 | ADR-0013, решения 3–5; отличие от SDM для листа выше максимального — раздел среза O |
 
 | Лист и бит | Функция | Владелец | Состояние | Проверка |
 |---|---|---|---|---|
@@ -32516,6 +32988,7 @@ MMX-формы (`step_sse_mmx_convert`): MMn — младшие 64 бита фи
 | `80000001` EDX[20] | NX | S2-58 (зависимости S2-25f, S4-08, S4-10d) | объявлен решением S7-32 от 2026-11-25 (было: «не объявлен, отложен до приёмки S4-10 (решение владельца 2026-11-21)») | `pae_apic_and_nx_are_declared_at_their_sdm_positions` (до S7-32 — `pae_and_apic_are_declared_at_their_sdm_positions_and_nx_is_not`), `wrmsr_efer_setting_nxe_is_gp0_with_a_member_that_does_not_declare_nx`, `wrmsr_efer_setting_nxe_is_admitted_with_a_member_that_declares_nx` |
 | `1` EDX[3], [13], [16] | PSE, PGE, PAT | задачи нет | объявлен решением S7-32 от 2026-11-25 (было: «не объявлены») | то же |
 | `80000001` EDX[11], [29] | SYSCALL, LM | S2-27, S2-24/S2-25: не приняты | объявлен решением S7-32 от 2026-11-25 (было: «не объявлены, блокеры (срез C)») | то же |
+| `1` EDX[2], [7], [12], [14], [19] | DE, MCE, MTRR, MCA, CLFSH | S7-32, срез I (CR4.DE/MCE и CR0.CD/NW в политике набора CPL0, MSR MTRR и MCA, `CLFLUSH` с W1, на CPL3 со среза I; EBX[15:8] = 8) | объявлены решением S7-32, срез I, 2026-11-26 (ядро требует маску `0x0789F3FD`, иначе bugcheck 0x5D; было: «не объявлены») | `every_declared_bit_is_set`, `mtrr_*`, `mca_*` (`s2_26_msr_windows.rs`), `s7_32_slice_i_*` (`cpl0_profile_set.rs`, `cpl3_profile_set.rs`) |
 | `1` ECX[3], [5], [26], [27], [28], [31] и др. | MONITOR, VMX, XSAVE, OSXSAVE, AVX, гипервизор | ADR-0013, решения 3 и 4; MONITOR/MWAIT не входят в S2-54 | не объявлены | то же; `windows_does_not_copy_the_linux_table_nor_declare_forbidden_bits` |
 
 Условие «принята» для S2-51…S2-56 по плану (S2-54, S2-57 п.1) — приёмка владельцем задачи; чекбоксы родителей S2-51…S2-56 открыты. **Отклонение от плана, подтверждено владельцем 2026-11-21 (вариант «1»):** 8 битов (SSE3, SSSE3, CX16, SSE4.1, SSE4.2, POPCNT, LAHF-SAHF, PRFCHW) объявлены ДО приёмки владельцем S2-51…S2-56 по решению координатора, на основании слияния реализованных и сверенных срезов в `stage8`. Это не приёмка владельцем; если владелец не подтвердит, объявленные биты откатываются. Следствие: профиль объявляет SSE3…SSE4.2 без SSE/SSE2 (EDX[25], [26]): это промежуточное состояние, а не набор x86-64-v2; Windows не должна запускаться на нём до объявления SSE/SSE2, CMOV, CX8, LM и остальных (PAE и APIC объявлены срезом S2-58, NX отложен до приёмки S4-10, см. ниже). *Обновление 2026-11-25 (S7-32):* SSE/SSE2, LM, NX и остальной EDX целевой таблицы объявлены решением S7-32 ([ADR-0013, дополнение S7-32](../decisions/ADR-0013-windows-cpu-profile.md#дополнение-s7-32-2026-11-25-весь-edx-целевой-таблицы)); профиль используется прогонами `--guest windows`.
@@ -32524,6 +32997,30 @@ MMX-формы (`step_sse_mmx_convert`): MMn — младшие 64 бита фи
 
 Проверки: `cargo test -p od-isa --lib cpuid` (26, из них 5 новых `windows_*`; `ALL_PROFILES` теста S6-18a расширен Windows-профилем), `crates/od-isa/tests/s2_57_cpuid_windows.rs` (14 на момент первого среза, 19 после среза C: таблица объявленных и необъявленных битов целиком, идентичность, Linux-профиль не изменился, `CPUID` в Long64 по каждому листу, по одной форме на объявленный бит; контрольное значение CRC-32C строки «123456789» `0xE3069283` — RFC 3720).
 
+
+### S7-32, срез O — максимальный базовый лист 6 и листы 2–6 Windows-профиля (ISSUE-703)
+
+*Решение 2026-11-26 (архитектурное, исполнитель S7-32 Opus high по поручению координатора; [ADR-0013, дополнение «срез O»](../decisions/ADR-0013-windows-cpu-profile.md#дополнение-s7-32-срез-o-2026-11-26-максимальный-базовый-лист-6-arat-и-листы-25)). Номера таблиц и разделов — Intel SDM 325462-093US (сентябрь 2026), `pdftotext`, локальная копия `.claude/worktrees/stage8/work/stage8/s2_37_sdm/sdm.txt`.*
+
+**Почему.** HAL ядра Windows (`ntkrnlmp` + `0x5620ac`) регистрирует таймер локального APIC (`+0x561ea0`, тип 7) как годный в таймер часов, только если для Intel максимальный базовый лист ≥ 6 и `CPUID.06H:EAX[2]` (ALWAYS_RUNNING_APIC_TIMER, ARAT) = 1; иначе таймер получает возможности `0x2000|0x4000`, которые исключает каждый запрос поиска таймера часов, и HAL останавливает процессор bugcheck `0x5C` (стадия `0x14`, ISSUE-703). Код: `crates/od-isa/src/cpuid.rs` (`WINDOWS_MAX_BASIC_LEAF`, `WINDOWS_LEAF2_EAX`, `WINDOWS_CACHES`, `WINDOWS_LEAF6_EAX`, `windows_query(leaf, subleaf)`, `query_for_vcpu`).
+
+**Лист 0.** EAX = 6 — наименьший максимум с листом 6. Больше не поднимается: лист 7 и выше Windows-профиль не реализует (набор CPL0 не исполняет ни одной формы листа 7, а `0xB`/`0x1F` (топология), `0xD` (XSAVE), `0x15`/`0x16` (частоты) — отдельные решения).
+
+**Лист 2** (Table 21-11, 21-12, «CPUID.02H»): EAX[7:0] = 01H («Reserved with a value of 1»), EAX[15:8] = FFH («CPUID leaf 2 does not report cache descriptor information, use CPUID leaf 4 to query cache parameters»), остальные байты — нулевой дескриптор 00H, бит 31 каждого регистра 0. Процессоры Jasper Lake идентичности отвечают `0x00FEFF01` (ещё FEH: TLB через лист 18H); FEH не объявлен, потому что лист 18H выше максимального. TLB-дескрипторов нет: ядро (`+0xc376b8`, путь Intel) ищет пять известных дескрипторов DTLB и при их отсутствии берёт 0 — то же, что до среза (лист 2 не читался).
+
+**Лист 3** (Table 21-13): нули — «Processor serial number (PSN) is not supported in the Pentium 4 processor or later»; `1` EDX[18] (PSN) не объявлен.
+
+**Лист 4** (Table 21-14, «CPUID.04H»): по под-листу ECX — L1D 32 КиБ (8-way, 64 набора), L1I 32 КиБ (8-way), L2 1,5 МиБ (12-way, 2048 наборов), L3 4 МиБ (16-way, 4096 наборов, EDX: inclusive [1] и complex indexing [2]); строка 64 байта (совпадает со строкой `CLFLUSH` `1` EBX[15:8] = 8), один раздел, self-initializing [8]; под-лист 4 и выше — четыре нуля (тип 0 завершает перечисление: «If ECX contains an invalid sub-leaf index, EAX/EBX/ECX/EDX return 0»). Значения — кэши Jasper Lake (06-9C-00, тот же кристалл, что N5105): дампы CPUID InstLatx64 (`GenuineIntel00906C0_JasperLake_06_CPUID.txt` — N5095A, `…_CPUID01.txt` — N4505; github.com/InstLatx64/InstLatx64, загружены 2026-11-26) — вторичный источник, измеренный на железе; размер L3 совпадает с «4 MB» Intel ARK для N5105. Кэшей в модели нет: значения только сведения, ни одна инструкция по ним не ведёт себя иначе; наблюдаемо только 64-байтная строка (шаг `CLFLUSH`). Топология: для одного vCPU EAX[25:14] и EAX[31:26] — 0 (один логический процессор, одно ядро; `1` EBX[23:16] = 0, HTT не объявлен); `query_for_vcpu` для N > 1 vCPU (все vCPU — ядра одного корпуса без SMT, как 4 ядра / 4 потока идентичности) ставит EAX[31:26] = N − 1 на каждом действительном под-листе (6-битное поле ограничено 63 лишь против переноса в соседние поля; плата допускает не больше 4 vCPU — `MAX_VCPUS`, `SMP_CONTRACT.md` 2, — так что граница недостижима; насыщенное значение SDM относится к процессорам с листами `0xB`/`0x1F`, которых у профиля нет) и EAX[25:14] = N − 1 у L2 и L3 (общие для всех ядер, как у идентичности), 0 у L1. Для N > 1 это осознанное расширение открытого пункта S6-18a, а не согласованность: лист 1 даёт EBX[23:16] = N при HTT (EDX[28]) = 0, что по SDM Vol. 1 Table 21-10 означает «only a single logical processor in the package», а лист 4 объявляет N ядер — по SDM это противоречие. Ядро Windows (`ntkrnlmp` + `0x5c9714`) берёт число ядер из листа 4 независимо от HTT; гость, буквально следующий SDM, увидит противоречие. Гостем не проверено: прогоны Windows идут с одним vCPU. Это единственный лист всех профилей, читающий ECX: `CpuidProfile::query(leaf, subleaf)`; набор CPL0 передаёт RCX (`execute.rs`), модель реального режима лист 4 не исполняет (она допускает только листы 0, 1, `0x80000000`, `0x80000001`, S6-14g).
+
+**Лист 5** (Table 21-15): нули — MONITOR/MWAIT (`1` ECX[3]) не объявлен (ADR-0013), размеры строки монитора и подсостояния C без MWAIT не имеют смысла. У идентичности MONITOR есть (`0x40`, `0x40`, 3, `0x11122020`).
+
+**Лист 6** (Table 21-16): EAX = ARAT [2], всё остальное 0. ARAT по SDM Vol. 3A §13.5.4 («APIC Timer»): «If CPUID.06H:EAX.ALWAYS_RUNNING_APIC_TIMER[2] = 1, the processor’s APIC timer runs at a constant rate regardless of P-state transitions and it continues to run at the same rate in deep C-states». Таймер LAPIC платы считает по часам платы (виртуальное время, 100 МГц до делителя, `FIRMWARE_APIC_TIMER_HZ`); P-состояний и глубоких C-состояний в модели нет, единственное состояние простоя — `HLT`, и часы платы в нём идут (`idle_to`). Не объявлены (их MSR и поведения в модели нет): датчик температуры [0], Turbo Boost [1], PLN [4], ECMD [5], PTM [6], HWP [7–11, 15–18, 20, 22], HDC [13], Turbo Boost Max [14], HW feedback [19], Thread Director [23]; EBX (пороги датчика), ECX (MPERF/APERF [0], ENERGY_PERF_BIAS [3], классы Thread Director), EDX — нули. У идентичности EAX `0x00178FF7`, EBX 2, ECX 9. Тест `absent_thermal_and_cmci_lvts_match_the_cpu_identity` (`local_apic.rs`, срез M) остаётся верным: HWP-уведомления [8], HWP [7] и HFI [19] не объявлены.
+
+**Лист выше максимального.** SDM Vol. 1 §21.1.3: «If a value entered for CPUID.EAX is higher than the maximum input value for basic or extended function for that processor then the data for the highest basic information leaf is returned. Software should not rely on the values returned by the processor outside of the above ranges.» Профиль возвращает **четыре нуля** на любой лист вне перечисленных (7, `0xB`, `0xD`, `0x15`, …, `0x40000000`…, выше `0x80000008`) — осознанное отличие, как и до среза (тогда нулями отвечали и листы 2–6 вместо данных листа 1). Основание: загрузчик Windows вызывает лист 7 раньше листа 0 (трасса ниже: `bootmgfw` по `0x102b2c79`, `winload` по `0x1f8e1c9`), то есть без проверки максимума; ответ «данные листа 6» дал бы в листе 7 EAX = 4 (четыре под-листа) и неопределённые признаки, а нули — «признаков нет», как до подъёма. Поэтому поведение запросов листов 7, `0xB`, `0xD`, `0x15`, `0x16`, `0x1F` не изменилось; изменилось только то, что ПО, проверяющее максимум (≥ 2, ≥ 4, ≥ 5, ≥ 6), теперь читает листы 2–6.
+
+**Что читает Windows** (временная трасса `CPUID` в общем шаге набора, сборка вне коммита, прогон `work/s7-32/o/o0`, 99 различных пар (RIP, лист, под-лист); выдержки дизассемблирования — `work/s7-32/o/dis_cpuid_consumers.txt`). Лист 2 и лист 5 на пройденном пути не читаются. Лист 4: ядро `+0xb68960` (INIT, построение `KPRCB.Cache[]`, не больше 5 записей; размер — произведение четырёх полей, ассоциативность — EBX[31:22] + 1 или `0xFF` при fully associative, при EAX[25:14] ≠ 0 — маски общих кэшей по APIC ID), `+0x5c9700…+0x5c9932` (топология: ядра в корпусе — `1 << bsr(2·EAX[31:26] + 1)`; маски общих L2 и LLC по EAX[25:14]; деление только на число ядер, которое ≥ 1, и только при HTT, который не объявлен), загрузчик `0x1f8e1c9` (только под-лист 0). Все циклы ядра по под-листам кончаются на типе 0 (под-лист 4). Лист 6: HAL `+0x5620ac` через обёртку `+0x4a6ad1` (ARAT), таблица признаков ядра `+0xb6fb6b` (лист 6: EAX[13] HDC и ECX[1] — оба 0, признаков ядра не добавляет; таблица проверяет максимум), `+0x5d7df2` (EDX[31:16] в `KPRCB` при `[+0xfc5003] == 2`; смысл флага не установлен, на пройденном пути этот запрос не исполнялся; EDX = 0), `+0xb6f5bb` (Thread Director — только при максимуме ≥ 7). Ни деления на значение листов 2–6, ни цикла по листу 2 на пути нет.
+
+**Не изменилось.** Linux-профили (`DiagnosticV1`, `X8664V1Stage4A*`, `OdX8664V1Neutral`): максимальный лист 1, все ответы прежние; прошивка листы 2–6 не читает (`firmware/uefi/src/main.rs`: листы 1, `0x80000000`, `0x80000008`). Проверки: `cargo test -p od-isa --lib cpuid` (31: 3 новых — `windows_leaves_2_3_5_and_6_are_the_slice_o_values`, `windows_leaf_4_enumerates_the_caches_of_the_identity_and_ends`, `windows_leaf_4_follows_the_vcpu_topology`; обновлены ожидания листа 0 и список нулевых листов), `crates/od-isa/tests/s2_57_cpuid_windows.rs` (`CPUID` в Long64 с ECX для листа 4), `local_apic` (`absent_thermal_and_cmci_lvts_match_the_cpu_identity`).
 
 ### Срез C задачи S2-57 — CX8 и CMOV объявлены, TSC не объявлен; FPU, MSR, SYSCALL и LM остаются блокерами (подтверждено владельцем 2026-11-21)
 
@@ -32542,8 +33039,8 @@ MMX-формы (`step_sse_mmx_convert`): MMn — младшие 64 бита фи
 **Не объявлены, блокеры (проверка — `the_forms_that_block_fpu_msr_and_syscall_are_still_unsupported` и таблица `UNDECLARED` теста):**
 
 - **TSC** (`1` EDX[4]). Блокера по реализации нет (`RDTSC` работает, см. таблицу выше), но решение владельца 2026-11-21 (пункт 8): не объявлять до отдельного решения владельца; приёмка S2-26 не состоялась. Проверка — строка TSC в `UNDECLARED` теста и `feature_registers_are_exactly_the_declared_bits`.
-- **FPU** (`1` EDX[0]). Набор x87 для CPL0 не полный: `FSIN`, `FCOS`, `FSINCOS`, `FPTAN`, `FPATAN`, `F2XM1`, `FYL2X`, `FYL2XP1`, `FSCALE`, `FXTRACT`, `FBLD`, `FBSTP`, `FNSTENV`, `FNSAVE`, `FRSTOR`, `FLDENV` реализованы в `crates/od-isa` только ограниченно (S2-32a/S2-32b/S2-32c/S2-32d, локальный профиль `step`), и подключены к набору CPL0 в пределах ограниченного профиля (S2-32e: x87-половина ячейки FP-участника берётся на одну инструкцию; после проверки `#NM` по CR0.EM/TS `FNSTENV`/`FNSAVE`/`FRSTOR`/`FLDENV` выполняются, а `FSIN`…`FXTRACT` и `FBLD`/`FBSTP` отказывают `Unsupported`, пока в ячейке представлены FCS/FDS, а набор принимает только такие ячейки; остальные x87-формы в наборе отказывают); `FLDENV` подключён к набору после слияния S2-32d (`FldenvRax` в `cpl0_bounded_x87_form`), написания `FSTENV`/`FSAVE` — это `FWAIT` набора плюс форма без ожидания. Бит FPU не объявлен. Проверка — `Unsupported` для этих форм на состоянии без x87, а для `FNSTENV` при чистом x87 тест подтверждает выполнение в ограниченном профиле; подключение к набору — `crates/od-isa/tests/s2_32e_cpl0_x87.rs`. Родители S2-28, S2-29, S2-30, S2-31, S2-32 открыты. Задача для снятия блокера: S2-32 (трансцендентные, `FSCALE`, `FXTRACT`, BCD и `FNSTENV`/`FNSAVE`/`FRSTOR`/`FLDENV` реализованы в ограниченном профиле, S2-32a/b/c/d; остаются FCS/FDS выполненных инструкций (из-за их отсутствия `FSIN`…`FBSTP` в наборе отказывают) и остальные x87-формы в наборе CPL0) после S2-30 и S2-31.
-- **MSR** (`1` EDX[5]). Моделируются отдельные MSR: EFER (S2-25d…f, NXE), `IA32_FS_BASE`/`GS_BASE`/`KERNEL_GS_BASE`, ячейки записи STAR, LSTAR, CSTAR, SYSCALL_MASK, SYSENTER_CS/ESP/EIP (S4-38L7). Нет `IA32_TIME_STAMP_COUNTER` (`0x10`), `IA32_APIC_BASE` (`0x1B`), `IA32_PAT` (`0x277`), `IA32_MISC_ENABLE`, MTRR, а у STAR/LSTAR/CSTAR нет чтения. *Обновление 2026-11-26 (S7-32, срез F):* единый цикл Windows-гостя подключает файл MSR Windows (`with_msr_windows`): `IA32_PAT`, `IA32_MISC_ENABLE` (ячейки vCPU), чтение ячеек STAR/LSTAR/CSTAR/SYSENTER/FMASK/KERNEL_GS_BASE, `IA32_APIC_BASE` (член `msr_apic_base`), `IA32_TIME_STAMP_COUNTER`, `IA32_PLATFORM_ID`, `IA32_BIOS_SIGN_ID`; MSR вне списка — остановка с индексом в отчёте; MTRR не моделируются (бит MTRR не объявлен). Перечень MSR, которые Windows читает и пишет при загрузке, не составлен. Задача для снятия блокера: S2-25 (CR, MSR) и S2-26 п.2 (RDMSR/WRMSR) — составить перечень и реализовать набор; до этого бит MSR означал бы поддержку набора, которого нет.
+- **FPU** (`1` EDX[0]). Набор x87 для CPL0 не полный: `FSIN`, `FCOS`, `FSINCOS`, `FPTAN`, `FPATAN`, `F2XM1`, `FYL2X`, `FYL2XP1`, `FSCALE`, `FXTRACT`, `FBLD`, `FBSTP`, `FNSTENV`, `FNSAVE`, `FRSTOR`, `FLDENV` реализованы в `crates/od-isa` только ограниченно (S2-32a/S2-32b/S2-32c/S2-32d, локальный профиль `step`), и подключены к набору CPL0 в пределах ограниченного профиля (S2-32e: x87-половина ячейки FP-участника берётся на одну инструкцию; после проверки `#NM` по CR0.EM/TS `FNSTENV`/`FNSAVE`/`FRSTOR`/`FLDENV` выполняются, а `FSIN`…`FXTRACT` и `FBLD`/`FBSTP` отказывают `Unsupported`, пока в ячейке представлены FCS/FDS, а набор принимает только такие ячейки; остальные x87-формы в наборе отказывают); `FLDENV` подключён к набору после слияния S2-32d (`FldenvRax` в `cpl0_bounded_x87_form`), написания `FSTENV`/`FSAVE` — это `FWAIT` набора плюс форма без ожидания. S7-32 W4: `FNSAVE` и `9B DD 30` в наборе исполняет `step_cpl0_fnsave` (любое состояние x87, любая адресация); там же `FNCLEX`, `FFREE`, `FILD m32int` с моделью FCS/FDS. Бит FPU не объявлен. Проверка — `Unsupported` для этих форм на состоянии без x87, а для `FNSTENV` при чистом x87 тест подтверждает выполнение в ограниченном профиле; подключение к набору — `crates/od-isa/tests/s2_32e_cpl0_x87.rs`. Родители S2-28, S2-29, S2-30, S2-31, S2-32 открыты. Задача для снятия блокера: S2-32 (трансцендентные, `FSCALE`, `FXTRACT`, BCD и `FNSTENV`/`FNSAVE`/`FRSTOR`/`FLDENV` реализованы в ограниченном профиле, S2-32a/b/c/d; остаются FCS/FDS выполненных инструкций (из-за их отсутствия `FSIN`…`FBSTP` в наборе отказывают) и остальные x87-формы в наборе CPL0) после S2-30 и S2-31.
+- **MSR** (`1` EDX[5]). Моделируются отдельные MSR: EFER (S2-25d…f, NXE), `IA32_FS_BASE`/`GS_BASE`/`KERNEL_GS_BASE`, ячейки записи STAR, LSTAR, CSTAR, SYSCALL_MASK, SYSENTER_CS/ESP/EIP (S4-38L7). Нет `IA32_TIME_STAMP_COUNTER` (`0x10`), `IA32_APIC_BASE` (`0x1B`), `IA32_PAT` (`0x277`), `IA32_MISC_ENABLE`, MTRR, а у STAR/LSTAR/CSTAR нет чтения. *Обновление 2026-11-26 (S7-32, срез F):* единый цикл Windows-гостя подключает файл MSR Windows (`with_msr_windows`): `IA32_PAT`, `IA32_MISC_ENABLE` (ячейки vCPU), чтение ячеек STAR/LSTAR/CSTAR/SYSENTER/FMASK/KERNEL_GS_BASE, `IA32_APIC_BASE` (член `msr_apic_base`), `IA32_TIME_STAMP_COUNTER`, `IA32_PLATFORM_ID`, `IA32_BIOS_SIGN_ID`; MSR вне списка — остановка с индексом в отчёте; MTRR не моделируются (бит MTRR не объявлен). *Обновление 2026-11-26 (S7-32, срез I):* объявлены MTRR и MCA, файл дополнен MSR MTRR (`IA32_MTRRCAP`, `IA32_MTRR_DEF_TYPE`, 8 пар, фиксированные) и MCA (`IA32_MCG_CAP`, `IA32_MCG_STATUS`, 4 банка) — раздел «Windows MSR file (S2-26h)», абзац «S7-32 slice I». Перечень MSR, которые Windows читает и пишет при загрузке, не составлен. Задача для снятия блокера: S2-25 (CR, MSR) и S2-26 п.2 (RDMSR/WRMSR) — составить перечень и реализовать набор; до этого бит MSR означал бы поддержку набора, которого нет.
 - **SYSCALL** (`80000001` EDX[11]). `SYSCALL` с CPL3 (S4-39e) и `SYSRETQ` с CPL0 (S4-39f) реализованы только в наборах платы Linux, только простые формы (без префиксов), семантика записана «по памяти SDM» и по первоисточнику не сверена (CPU_CONTRACT, S4-39e); не реализованы `SYSRET` без REX.W (32-битный возврат), доставка `#UD` при `EFER.SCE = 0`, переходы из compatibility mode, CSTAR; физического oracle у инструкции нет. Задача для снятия блокера: S2-27 (SYSCALL/SYSRET) со сверкой с SDM Vol. 2B и S2-24 (compatibility mode).
 - **LM** (`80000001` EDX[29]). Набор CPL0 уже в длинном режиме: смена `EFER.LME`/`LMA` отказывает (`Unsupported`), переход из защищённого режима есть только в преобразовании `ProtectedCpu::into_long_mode` (S6-16b, текст SDM «по памяти»), compatibility mode (WoW64) не реализован. Задача для снятия блокера: S2-24 (protected и compatibility mode, критерий WoW64 из ADR-0013), S2-25 (`EFER.LME/LMA`), S2-41, S2-44.
 
@@ -32577,7 +33074,8 @@ MMX-формы (`step_sse_mmx_convert`): MMn — младшие 64 бита фи
 
 - `REX.W 83 /4 ib` `AND r/m64, imm8` с операндом в памяти и `F3 0F 1E FA` `ENDBR64`: набор исполнял их и до S7-31c (общая арифметика, NOP без CET IBT); тесты на точные байты и флаги — `crates/od-isa/tests/s7_31c_firmware_forms.rs`.
 - `3E FF /4` `NOTRACK JMP r64` на CPL0 (раньше только CPL3): без CET IBT NOTRACK ничего не меняет.
-- `F3 A6` `REPE CMPSB` из любого состояния арифметических флагов: после первого сравнения шесть флагов определены; при нулевом счёте флаги и их определённость не меняются. Входной допуск «флаги ровно PF|ZF» оставлен для путей вне набора.
+- `REPE CMPS` (`F3 A6`, `F3 A7` с `66`/`REX.W`, с `67` и без — все формы набора; Ubuntu-stub исполняет `F3 A6`) из любого состояния арифметических флагов: после первого сравнения шесть флагов определены; при нулевом счёте значения флагов не меняются (определённость — пункт «срез P», ISSUE-707). Входной допуск «флаги ровно PF|ZF» оставлен для путей вне набора.
+- *S7-32, срез P (ISSUE-704):* `REPE SCAS` (`F3 AE`; `F3 AF` с `66` или `REX.W`; с `67` и без — все формы, которые набор допускал и раньше) из любого состояния арифметических флагов, как `REPE CMPS` в S7-31c: входной допуск «флаги ровно PF|ZF, все шесть определены» оставлен только для путей вне набора (`control_policy.is_none()`). Семантика — Intel SDM Vol. 2B «REPE/REPZ—Repeat String Operation While Zero (Prefix)» (с. 4-565: «The ZF flag does not require initialization because both the CMPS and SCAS instructions affect the ZF flag according to the results of the comparisons they make») и «SCAS/SCASB/SCASW/SCASD—Scan String» (с. 4-616–4-618): сравнение `AL/AX/EAX/RAX − [RDI]` с флагами `CMP`, RDI ± размер по DF, RCX − 1, конец при RCX = 0 или ZF = 0; с `67` — ECX и EDI с нулевым расширением (S2-19m/S2-19o). После первого сравнения шесть флагов определены и на границе частичного выхода (предел 1 024 итерации или стоп), как у `REPE CMPS`; при нулевом счёте значения RFLAGS не меняются, а определённость шести флагов ставят статические эффекты ретирации (как у `REPE CMPS` и как их компонует turbo JIT). Соседние формы: `REP STOS/LODS/MOVS` флагов не читают и входного допуска флагов не имели; `REPNE CMPS` в наборе нет (декодер знает только формы с `67`, набор отвечает `Unsupported`) — это отсутствие формы, а не допуск; `REPNE SCAS` — срез S (раздел «REPNE SCAS, LOOP/LOOPcc/JRCXZ и FNSTSW AX в наборе CPL0»). Turbo JIT `REPE SCAS` не компилирует: инструкция идёт общим шагом, плата возобновляет частичный выход (S4-38L4b). Fault посреди REPE (осознанное отклонение, [ISSUE-708](../KNOWN_ISSUES.md#issue-708)): при архитектурной ошибке на k-м элементе (k ≥ 2) RCX, RSI, RDI сохраняют прогресс и RIP остаётся на инструкции, как по SDM, но RFLAGS и их определённость остаются от последнего завершённого сравнения, тогда как SDM (Vol. 2B, REPE/REPZ, с. 4-566) требует «the EFLAGS value is restored to the state prior to the execution of the instruction» — так у `REPE CMPS` с S7-31c и у `REPE SCAS`; на первом элементе флаги и определённость — входные. Тесты: `crates/od-isa/tests/s7_32_rep_scas_set.rs` (7), прежние тесты допуска вне набора (`rep_scas_rejects_every_bad_value_or_definedness_gate_without_reading`) проходят. Уточнение к пункту S7-31c про `REPE CMPS` выше: «при нулевом счёте флаги и их определённость не меняются» — неточно; значения флагов не меняются, а определённость шести флагов ставят статические эффекты ретирации, так что неопределённые до инструкции флаги после неё считаются определёнными (то же у `REPE SCAS`; [ISSUE-707](../KNOWN_ISSUES.md#issue-707)).
 - `DD /7` `FNSTSW m2byte` и `D9 /7` `FNSTCW m2byte` с любым адресом памяти без префиксов (кроме точных форм `[RAX]`, которые остаются прежними операциями) — только на CPL0 в наборе с членом FP (`with_fp_state`); на CPL3 форма остаётся `Unsupported` (тест `cpl3_fnstsw_fnstcw_m16_with_any_address_stay_unsupported`): сохраняется слово состояния или управления из ячейки FP, без проверки отложенных исключений (без FWAIT); флаги, регистры, указатели FIP/FDP и регистр кода операции не меняются (управляющая инструкция x87, Vol. 1, 8.1.8); #NM при CR0.EM=1 или CR0.TS=1 до обращения к памяти; обычные #PF/#GP/#SS адреса (для основания RSP/RBP неканонический адрес — #SS(0)). Любой префикс (в том числе REX, например `REX.B` для r8–r15) остаётся `Unsupported`. Тесты: `crates/od-isa/tests/s7_31d_x87_status_store.rs`, `long_decode::tests::fnstsw_and_fnstcw_m16_…`. Следующие за ними формы stub (`66 83 7C 24 0E 00` `CMP r/m16, imm8`, `0F B7 44 24 0C` `MOVZX r32, m16`, `66 25 3F 10` `AND AX, imm16`, `66 83 F8 3F` `CMP AX, imm8`) набор исполнял и до S7-31d; те же тесты проверяют их флаги и результат.
 
 ## S7-31g: `MOV SS` и теневое окно прерываний в наборе CPL0

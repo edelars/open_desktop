@@ -916,6 +916,13 @@ fn forbidden_forms_stop_as_unsupported_without_change() {
         ("loope rel8 (E1)", &[0xe1, 0x00], 0xe1),
         ("loop rel8 (E2)", &[0xe2, 0x00], 0xe2),
         ("jrcxz rel8 (E3)", &[0xe3, 0x00], 0xe3),
+        // S7-32 slice S: the LOOP family (with `67` too) and REPNE SCAS run in the CPL0 set only
+        // at CPL0; at CPL3 they stay outside (ADR-0023).
+        ("addr32 loop rel8", &[0x67, 0xe2, 0x00], 0xe2),
+        ("addr32 jecxz rel8", &[0x67, 0xe3, 0x00], 0xe3),
+        ("repne scasb", &[0xf2, 0xae], 0xae),
+        ("repne scasw", &[0x66, 0xf2, 0xaf], 0xaf),
+        ("addr32 repne scasd", &[0xf2, 0x67, 0xaf], 0xaf),
         ("cs-hint jne rel8", &[0x2e, 0x75, 0x00], 0x75),
         ("ds-hint je rel8", &[0x3e, 0x74, 0x00], 0x74),
         ("lock je rel8", &[0xf0, 0x74, 0x00], 0x74),
@@ -11897,4 +11904,161 @@ fn lock_misuse_is_ud(code: &[u8], result: &Cpl0ProfileSetResult) -> bool {
     );
     assert_eq!(result.instructions_executed, 0, "{code:02x?}");
     true
+}
+
+/// S7-32 slice I: `CLFLUSH m8` executes at CPL3 (Intel SDM Vol. 2A "CLFLUSH": not a privileged
+/// instruction; it faults like a byte read). The model has no caches, so the instruction is the
+/// access check of a one-byte read with the user's privilege: a user page passes, a supervisor page
+/// is the #PF of a user read (error code U = 1, P = 1, W = 0) and nothing retires.
+#[test]
+fn s7_32_slice_i_clflush_runs_at_cpl3_as_a_user_byte_read() {
+    const USER_LINE: u64 = 0x50_0040;
+    const SUPERVISOR_LINE: u64 = 0xffff_8000_0000_1000;
+    struct Lines {
+        code: Vec<u8>,
+        reads: Vec<(u64, usize, PrivilegeLevel)>,
+    }
+    impl GuestMemory for Lines {
+        fn fetch(&mut self, address: u64, _: AccessContext) -> Result<u8, MemoryError> {
+            let offset = address.checked_sub(RIP).unwrap_or(u64::MAX) as usize;
+            self.code.get(offset).copied().ok_or(MemoryError::Unmapped {
+                address,
+                access: AccessKind::Fetch,
+            })
+        }
+        fn read(
+            &mut self,
+            address: u64,
+            context: AccessContext,
+            bytes: &mut [u8],
+        ) -> Result<(), MemoryError> {
+            self.reads
+                .push((address, bytes.len(), context.page_privilege()));
+            if address == SUPERVISOR_LINE && context.page_privilege() == PrivilegeLevel::Ring3 {
+                return Err(MemoryError::Architectural(ArchitecturalFault {
+                    vector: 14,
+                    error_code: Some(page_fault_error_code(
+                        AccessKind::Read,
+                        context,
+                        true,
+                        false,
+                        false,
+                    )),
+                    linear_address: Some(address),
+                }));
+            }
+            bytes.fill(0);
+            Ok(())
+        }
+        fn write(&mut self, address: u64, _: AccessContext, _: &[u8]) -> Result<(), MemoryError> {
+            Err(MemoryError::Backend(format!(
+                "unexpected write {address:#x}"
+            )))
+        }
+        fn atomic_exchange_integer(
+            &mut self,
+            _: u64,
+            _: AccessContext,
+            _: OperandSize,
+            _: u64,
+        ) -> Result<u64, MemoryError> {
+            unreachable!()
+        }
+        fn atomic_fetch_add_integer(
+            &mut self,
+            _: u64,
+            _: AccessContext,
+            _: OperandSize,
+            _: u64,
+        ) -> Result<u64, MemoryError> {
+            unreachable!()
+        }
+        fn atomic_compare_exchange_integer(
+            &mut self,
+            _: u64,
+            _: AccessContext,
+            _: OperandSize,
+            _: u64,
+            _: u64,
+        ) -> Result<u64, MemoryError> {
+            unreachable!()
+        }
+        fn mfence(&mut self, _: AccessContext) -> Result<(), MemoryError> {
+            unreachable!()
+        }
+    }
+    // The Windows CPUID member declares CLFSH (S7-32 slice I); without it CLFLUSH is #UD (below).
+    static WINDOWS: od_isa::cpuid::CpuidProfile = od_isa::cpuid::CpuidProfile::OdX8664V2Windows;
+    let set = Cpl0ProfileSet::new(ControlRegisterPolicy::Cpl0BaseLong64V1).with_cpuid(&WINDOWS);
+    // clflush (%rbx)
+    for (line, faults) in [(USER_LINE, false), (SUPERVISOR_LINE, true)] {
+        let mut state = user_state();
+        state.gpr[Register::Rbx as usize] = line;
+        let before = state.clone();
+        let mut memory = Lines {
+            code: vec![0x0f, 0xae, 0x3b],
+            reads: Vec::new(),
+        };
+        let result = run_with_cpl3_profile_set(
+            &mut state,
+            &mut memory,
+            config(PrivilegeLevel::Ring3, 1),
+            od_isa::INTEGER_FLAGS,
+            &set,
+            None,
+            || false,
+        )
+        .unwrap();
+        assert_eq!(
+            memory.reads,
+            vec![(line, 1, PrivilegeLevel::Ring3)],
+            "{line:#x}"
+        );
+        if faults {
+            assert_eq!(
+                exit(&result),
+                &RunExit::Fault(ArchitecturalFault {
+                    vector: 14,
+                    error_code: Some(0b101),
+                    linear_address: Some(SUPERVISOR_LINE),
+                }),
+            );
+            assert_eq!(result.instructions_executed, 0);
+            assert_eq!(state, before);
+        } else {
+            assert_eq!(result.instructions_executed, 1, "{:?}", result.exit);
+            let mut expected = before;
+            expected.rip += 3;
+            assert_eq!(state, expected);
+        }
+    }
+    // Without a CPUID member that declares CLFSH: #UD before any access.
+    let plain = Cpl0ProfileSet::new(ControlRegisterPolicy::Cpl0BaseLong64V1);
+    let mut state = user_state();
+    state.gpr[Register::Rbx as usize] = USER_LINE;
+    let before = state.clone();
+    let mut memory = Lines {
+        code: vec![0x0f, 0xae, 0x3b],
+        reads: Vec::new(),
+    };
+    let result = run_with_cpl3_profile_set(
+        &mut state,
+        &mut memory,
+        config(PrivilegeLevel::Ring3, 1),
+        od_isa::INTEGER_FLAGS,
+        &plain,
+        None,
+        || false,
+    )
+    .unwrap();
+    assert_eq!(
+        exit(&result),
+        &RunExit::Fault(ArchitecturalFault {
+            vector: 6,
+            error_code: None,
+            linear_address: None,
+        })
+    );
+    assert!(memory.reads.is_empty());
+    assert_eq!(state, before);
 }

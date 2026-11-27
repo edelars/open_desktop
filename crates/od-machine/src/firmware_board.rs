@@ -1263,12 +1263,14 @@ pub(crate) struct LinuxSetRunReport {
     /// The system calls of this call (S4-39f, `with_user_mode`): `SYSCALL` entries and `SYSRETQ`
     /// returns, as a ring of the last entries. Empty for a set without the member.
     pub(crate) syscall_journal: crate::linux_direct::SyscallJournal,
-    /// `#PF` and `#GP(0)` exceptions delivered to the guest through its IDT in this call; a
-    /// delivery is not a retired instruction.
+    /// Exceptions delivered to the guest through its IDT in this call (S4-38L5c `#PF`, S4-38L9v
+    /// `#GP(0)`, since S7-32 slice Q every fault-class exception, counted once per handler entry
+    /// also when nested exceptions or `#DF` led to it); a delivery is not a retired instruction.
     pub(crate) exceptions_delivered: u64,
     /// Successfully delivered guest `#PF` exceptions in this call.
     pub(crate) page_faults_delivered: u64,
-    /// Successfully delivered guest `#GP(0)` exceptions in this call.
+    /// Successfully delivered guest `#GP` exceptions in this call (any error code since S7-32
+    /// slice Q).
     pub(crate) general_protection_faults_delivered: u64,
     /// Present only for a one-shot opt-in execution-observation run.
     pub(crate) execution_observations: Option<LinuxExecutionObservations>,
@@ -1414,7 +1416,13 @@ pub(crate) fn set_exit_to_probe_exit(
             })
         }
         PagedCpl0SetExit::PortIo(error) => PagedProbeExit::PortIo(error),
-        // S4-38L5c: the guest `#PF` stays the stop, as it was before delivery existed; the
+        // S7-32 slice Q: a triple fault is the shutdown of the CPU (Intel SDM Vol. 3A Table 7-5);
+        // the chain of nested exceptions is in the `Debug` text of the set exit (`detail`).
+        PagedCpl0SetExit::ExceptionDeliveryFailed {
+            failure: crate::PagedCpl0ExceptionFailure::TripleFault { .. },
+            ..
+        } => PagedProbeExit::Shutdown,
+        // S4-38L5c: the guest fault stays the stop, as it was before delivery existed; the
         // reason it was not delivered is in the `Debug` text of the set exit (`detail`).
         PagedCpl0SetExit::ExceptionDeliveryFailed { fault, .. } => PagedProbeExit::Fault(fault),
         // A stop of the board, not an exit of the CPU: `Stopped`, told apart by the report's
@@ -1619,6 +1627,10 @@ pub struct LoadedFirmwareBoard {
     fetch_cache_sweep_configs: Option<Vec<SweepConfig>>,
     /// S4-13d: what one entry of the CPL0-set loop's fetch cache covers; 4 KiB unless asked.
     fetch_cache_tag: FetchCacheTag,
+    /// S7-32 slice R (`--cr0-log`): the journal of `MOV CR0` of the unified loop; it lives as
+    /// long as the board and keeps adding the runs of the board; `None` unless
+    /// [`Self::enable_cr0_journal`] was called.
+    cr0_journal: Option<std::sync::Arc<crate::cr0_journal::Cr0Journal>>,
     /// The turbo engine (template JIT) of the unified loop, created by [`Self::enable_turbo`] (the
     /// unified run calls it) on a host that supports it. It lives between quanta and is reset by
     /// `platform_reset`, `restart_vcpus` and a snapshot restore. `None`: every instruction runs
@@ -2874,6 +2886,33 @@ impl LoadedFirmwareBoard {
     /// The statistics of the turbo engine as text (`None` without an engine).
     pub fn turbo_report(&self) -> Option<String> {
         self.turbo.as_ref().map(|engine| engine.report())
+    }
+
+    /// S7-32 slice R: the unified loop journals the instructions that changed CR0 and the failed
+    /// attempts of `MOV CR0` (the first `limit` of them and the count of all; see
+    /// [`crate::Cr0Journal`]). A diagnostic: it changes no guest-visible result.
+    pub fn enable_cr0_journal(&mut self, limit: usize) {
+        self.cr0_journal = Some(std::sync::Arc::new(crate::cr0_journal::Cr0Journal::new(
+            limit,
+        )));
+    }
+
+    /// The journal of [`Self::enable_cr0_journal`], if enabled.
+    pub fn cr0_journal(&self) -> Option<&crate::cr0_journal::Cr0Journal> {
+        self.cr0_journal.as_deref()
+    }
+
+    /// S7-32: the turbo engine profiles its slow exits (forms, reasons, CPL, the host time after
+    /// them; two clock reads per run); [`Self::turbo_report`] then carries the profile. A
+    /// diagnostic: it changes no guest-visible result. `false` without an engine.
+    pub fn enable_turbo_profile(&mut self) -> bool {
+        match self.turbo.as_mut() {
+            Some(engine) => {
+                engine.enable_profile();
+                true
+            }
+            None => false,
+        }
     }
 
     /// S4-13b: the report the last run left (also after a failed run, with what was counted up to
@@ -4170,6 +4209,24 @@ impl LoadedFirmwareBoard {
                 && scheduler_budget.is_none()
                 && !cpuid_boundary
                 && irq_hook;
+            // S7-32 diagnostic (`--device-errors log`): the log counts the retired instructions of
+            // an absorbed access from the run's count before this call (and before each merged
+            // quantum of the turbo engine, below). Once per quantum, nothing per instruction.
+            let device_error_log = board.bus.device_error_log().cloned();
+            if let Some(log) = &device_error_log {
+                log.set_retired_base(retired);
+            }
+            // S7-32 slice T: the same base for the journal of MSR #GP(0) of absent MSRs.
+            let msr_gp_journal = board.bus.msr_gp_journal().cloned();
+            if let Some(journal) = &msr_gp_journal {
+                journal.set_retired_base(retired);
+            }
+            // S7-32 slice R (`--cr0-log`): the same bases for the journal of `MOV CR0`.
+            let cr0_journal = board.cr0_journal.clone();
+            if let Some(journal) = &cr0_journal {
+                journal.set_retired_base(retired);
+                journal.set_exceptions_base(exceptions_delivered);
+            }
             let report = if turbo_quantum {
                 // The merged transition skips the services between quanta: only for a board
                 // whose devices have no work of their own in virtual time (xHCI port resets, NIC
@@ -4226,6 +4283,15 @@ impl LoadedFirmwareBoard {
                         quanta += 1;
                         retired += n;
                         remaining -= n;
+                        if let Some(log) = &device_error_log {
+                            log.set_retired_base(retired);
+                        }
+                        if let Some(journal) = &cr0_journal {
+                            journal.set_retired_base(retired);
+                        }
+                        if let Some(journal) = &msr_gp_journal {
+                            journal.set_retired_base(retired);
+                        }
                         let now = now_cell.get() + n + RDTSC_TICK_NS;
                         now_cell.set(now);
                         tick.store(false, Ordering::Relaxed);
@@ -4299,6 +4365,7 @@ impl LoadedFirmwareBoard {
                             tick: rdtsc_tick.as_deref(),
                             fast_quantum: Some(&mut fast),
                         },
+                        cr0_journal.as_deref(),
                     )
                 };
                 shortened = shortened_cell.get();
@@ -4337,6 +4404,7 @@ impl LoadedFirmwareBoard {
                     execution_observations.as_mut(),
                     fetch_sweep.as_ref(),
                     board.fetch_cache_tag,
+                    cr0_journal.as_deref(),
                 )
             };
             quanta += 1;
@@ -5362,13 +5430,15 @@ fn assemble_board_with_layout(
         bind(PIC_SLAVE_BASE_PORT, PIC_PORT_BYTES, Box::new(pair.slave))?;
         bind(PIC_ELCR_BASE_PORT, PIC_ELCR_PORT_BYTES, Box::new(pair.elcr))?;
         // COM3 and COM4 (and COM2 unless the agent channel owns it) are not declared by the board:
-        // absent UARTs read 0xFF (S7-31j).
+        // absent UARTs read 0xFF (S7-31j). The VMware backdoor `0x5658..0x5660` is absent too and
+        // reads all ones at widths 1, 2 and 4 (S7-32 slice T, ISSUE-714: `pvscsii.sys` probes it).
         for region in [
             AbsentPortRegion::IoDelay,
             AbsentPortRegion::Post,
             AbsentPortRegion::Uart2,
             AbsentPortRegion::Uart3,
             AbsentPortRegion::Uart4,
+            AbsentPortRegion::VmwareBackdoor,
         ]
         .into_iter()
         .filter(|region| !(config.agent_channel && *region == AbsentPortRegion::Uart2))
@@ -5575,6 +5645,7 @@ impl AssembledBoard {
             fetch_cache_report: None,
             fetch_cache_sweep_configs: None,
             fetch_cache_tag: FetchCacheTag::Page4K,
+            cr0_journal: None,
             turbo: None,
             turbo_disabled: false,
             fetch_cache_sweep_report: None,
@@ -5675,6 +5746,7 @@ impl AssembledBoard {
             fetch_cache_report: None,
             fetch_cache_sweep_configs: None,
             fetch_cache_tag: FetchCacheTag::Page4K,
+            cr0_journal: None,
             turbo: None,
             turbo_disabled: false,
             fetch_cache_sweep_report: None,
@@ -9678,6 +9750,55 @@ mod tests {
         assert_ne!(linux.state().gpr[Register::R8 as usize], 0x0007_0406);
     }
 
+    /// S7-32 slice I: the Windows unified run binds the MTRR and MCA files (IA32_MTRRCAP reads
+    /// VCNT 8 | FIX | WC, IA32_MCG_CAP reads 4 banks; the DEF_TYPE and MC0_CTL writes are committed
+    /// to the vCPU) and runs with CR4.DE | CR4.MCE and a CR0.CD round trip: the board's walker takes
+    /// the new CR4 when the CR3 reload rebuilds it (before slice I it refused DE and MCE).
+    #[test]
+    fn s7_32_the_windows_unified_run_binds_the_mtrrs_the_mca_and_the_new_control_bits() {
+        #[rustfmt::skip]
+        let code = [
+            0xB9, 0xFE, 0x00, 0x00, 0x00,       // mov ecx, 0xfe (IA32_MTRRCAP)
+            0x0F, 0x32,                         // rdmsr
+            0x49, 0x89, 0xC0,                   // mov r8, rax
+            0xB9, 0xFF, 0x02, 0x00, 0x00,       // mov ecx, 0x2ff (IA32_MTRR_DEF_TYPE)
+            0xB8, 0x06, 0x08, 0x00, 0x00,       // mov eax, 0x806 (E | WB)
+            0x31, 0xD2,                         // xor edx, edx
+            0x0F, 0x30,                         // wrmsr
+            0xB9, 0x00, 0x04, 0x00, 0x00,       // mov ecx, 0x400 (IA32_MC0_CTL)
+            0xB8, 0xFF, 0xFF, 0xFF, 0xFF,       // mov eax, 0xffffffff
+            0xBA, 0xFF, 0xFF, 0xFF, 0xFF,       // mov edx, 0xffffffff
+            0x0F, 0x30,                         // wrmsr
+            0xB9, 0x79, 0x01, 0x00, 0x00,       // mov ecx, 0x179 (IA32_MCG_CAP)
+            0x0F, 0x32,                         // rdmsr
+            0x49, 0x89, 0xC1,                   // mov r9, rax
+            0x0F, 0x20, 0xE0,                   // mov rax, cr4
+            0x48, 0x83, 0xC8, 0x48,             // or rax, 0x48 (DE | MCE)
+            0x0F, 0x22, 0xE0,                   // mov cr4, rax
+            0x0F, 0x20, 0xC0,                   // mov rax, cr0
+            0x48, 0x0D, 0x00, 0x00, 0x00, 0x40, // or rax, 0x40000000 (CD)
+            0x0F, 0x22, 0xC0,                   // mov cr0, rax
+            0x0F, 0x09,                         // wbinvd
+            0x48, 0x25, 0xFF, 0xFF, 0xFF, 0xBF, // and rax, ~0x40000000
+            0x0F, 0x22, 0xC0,                   // mov cr0, rax
+            0x0F, 0x20, 0xD8,                   // mov rax, cr3
+            0x0F, 0x22, 0xD8,                   // mov cr3, rax (the walker is rebuilt)
+            0x90,                               // nop (fetched through the new walker)
+            0xF4,                               // hlt (IF = 0: the run ends)
+        ];
+        let (board, run) = windows_msr_run(&code);
+        assert_eq!(run.run.exit, PagedProbeExit::Halted, "{run:?}");
+        assert!(run.unsupported_msr.is_none());
+        let state = board.state();
+        assert_eq!(state.gpr[Register::R8 as usize], 0x508);
+        assert_eq!(state.gpr[Register::R9 as usize], 4);
+        assert_eq!(state.cr4.map(|cr4| cr4 & 0x48), Some(0x48));
+        assert_eq!(state.cr0.map(|cr0| cr0 & (1 << 30)), Some(0));
+        let vcpu = &board.vcpus[BOOT_VCPU_INDEX];
+        assert_eq!(vcpu.guest_mtrr.def_type(), 0x806);
+        assert_eq!(vcpu.guest_mca.bank_ctl(0), u64::MAX);
+    }
+
     /// S7-32 slice F (decision M1): in the Windows unified run, `WRMSR 0x10` (no TSC offset in the
     /// model) and an MSR outside the modelled list (`RDMSR 0xCE`, MSR_PLATFORM_INFO) are stops, and
     /// the report names the index and the direction; nothing of the access is executed.
@@ -9993,6 +10114,412 @@ mod tests {
         turbo.reset_turbo_engine();
         assert!(!turbo.bus().physical_memory().code_watch(code));
         assert!(turbo.turbo_engine().is_some(), "a reset keeps the engine");
+    }
+
+    /// S7-32 diagnostic: the program of the device error log tests. Two refused LAPIC accesses
+    /// (reserved offset 0x3F0: a write, then a read), a read of a port no device serves, two
+    /// dword writes to a byte register of COM1, then `hlt`.
+    #[rustfmt::skip]
+    const DEVICE_ERROR_PROGRAM: [u8; 46] = [
+        0x48, 0xB8, 0x00, 0x00, 0xE0, 0xFE, 0, 0, 0, 0,    //  0: mov rax, 0xfee00000
+        0xC7, 0x80, 0xF0, 0x03, 0x00, 0x00, 0x5A, 0, 0, 0, // 10: mov dword [rax+0x3f0], 0x5a
+        0x8B, 0x98, 0xF0, 0x03, 0x00, 0x00,                // 20: mov ebx, [rax+0x3f0]
+        0x66, 0xBA, 0x34, 0x12,                            // 26: mov dx, 0x1234
+        0xEC,                                              // 30: in al, dx
+        0x0F, 0xB6, 0xC8,                                  // 31: movzx ecx, al
+        0x66, 0xBA, 0xFC, 0x03,                            // 34: mov dx, 0x3fc
+        0xB8, 0x44, 0x33, 0x22, 0x11,                      // 38: mov eax, 0x11223344
+        0xEF,                                              // 43: out dx, eax
+        0xEF,                                              // 44: out dx, eax
+        0xF4,                                              // 45: hlt
+    ];
+
+    /// One Windows unified run of [`DEVICE_ERROR_PROGRAM`], with the log of `limit` accesses
+    /// (`None`: stop, the default) and with or without the turbo engine.
+    fn device_error_run(
+        limit: Option<u64>,
+        turbo: bool,
+    ) -> (LoadedFirmwareBoard, crate::FirmwareUnifiedRun, u64) {
+        device_error_run_of(&DEVICE_ERROR_PROGRAM, limit, turbo)
+    }
+
+    /// [`device_error_run`] of any `code`.
+    fn device_error_run_of(
+        code: &[u8],
+        limit: Option<u64>,
+        turbo: bool,
+    ) -> (LoadedFirmwareBoard, crate::FirmwareUnifiedRun, u64) {
+        let mut image = minor2_image(&vec![0x90u8; 0x80]);
+        image[0x40..0x40 + code.len()].copy_from_slice(code);
+        seal(&mut image);
+        let mut board = load_firmware_image(&image, &linux_config()).unwrap();
+        if turbo {
+            if let Some(arena) = crate::turbo::test_arena() {
+                board.enable_turbo(arena);
+            }
+        } else {
+            board.disable_turbo();
+        }
+        if let Some(limit) = limit {
+            board.bus_mut().enable_device_error_log(limit, 16);
+        }
+        let entry = board.state().rip;
+        let run = crate::run_firmware_unified_guest(
+            &mut board,
+            100,
+            None,
+            Vec::new(),
+            None,
+            false,
+            crate::UnifiedGuest::Windows,
+        )
+        .unwrap();
+        (board, run, entry)
+    }
+
+    /// S7-32 diagnostic (`--device-errors log`): with the log each refused access of the unified
+    /// loop is completed as an open bus — the LAPIC write is dropped, the LAPIC read and the read
+    /// of an unserved port give all ones — and the program reaches its `hlt`; the groups come in
+    /// the order of their first access with the RIP of that instruction and the instructions
+    /// retired before it. The turbo engine gives the same run (its refused access goes to the
+    /// general step, which logs it). Without the log the run stops on the first refusal as it
+    /// always did.
+    #[test]
+    fn s7_32_the_device_error_log_completes_refused_accesses_and_groups_them() {
+        let (stopped, stop_run, entry) = device_error_run(None, false);
+        assert_eq!(stop_run.run.retired, 1, "{stop_run:?}");
+        assert_eq!(
+            stopped.state().rip,
+            entry + 10,
+            "stopped at the LAPIC write"
+        );
+        assert!(
+            format!("{:?}", stop_run.run.exit)
+                .contains("MMIO device 1 write failed: UnknownOffset"),
+            "{stop_run:?}"
+        );
+        assert!(stopped.bus().device_error_log().is_none());
+        let (stopped_turbo, stop_turbo_run, _) = device_error_run(None, true);
+        assert_eq!(stop_turbo_run.run.retired, stop_run.run.retired);
+        assert_eq!(stopped_turbo.state(), stopped.state());
+
+        let (board, run, entry) = device_error_run(Some(100), false);
+        assert_eq!(run.run.exit, PagedProbeExit::Halted, "{run:?}");
+        assert_eq!(run.run.retired, 11);
+        let gpr = board.state().gpr;
+        assert_eq!(
+            gpr[Register::Rbx as usize],
+            0xffff_ffff,
+            "a refused dword read"
+        );
+        assert_eq!(gpr[Register::Rcx as usize], 0xff, "an unserved port read");
+        let report = board.bus().device_error_log().unwrap().report();
+        assert_eq!((report.events, report.stopped), (5, None));
+        let groups: Vec<_> = report
+            .groups
+            .iter()
+            .map(|group| {
+                (
+                    group.key.space,
+                    group.key.device_index,
+                    group.key.address,
+                    group.key.direction,
+                    group.key.width,
+                    group.key.kind.clone(),
+                    group.count,
+                    group.first_retired,
+                    group.last_retired,
+                    group.first_rip - entry,
+                    group.first_cpl,
+                    group.first_value,
+                )
+            })
+            .collect();
+        use crate::DeviceErrorDirection::{Read, Write};
+        use crate::DeviceErrorKind::{Device, UnmappedPort};
+        let width = |bytes| match bytes {
+            1 => crate::AccessWidth::Byte,
+            _ => crate::AccessWidth::Dword,
+        };
+        assert_eq!(
+            groups,
+            [
+                (
+                    crate::IoSpace::Mmio,
+                    Some(DEV_LAPIC),
+                    0xfee0_03f0,
+                    Write,
+                    width(4),
+                    Device(crate::DeviceError::UnknownOffset),
+                    1,
+                    1,
+                    1,
+                    10,
+                    0,
+                    Some(0x5a)
+                ),
+                (
+                    crate::IoSpace::Mmio,
+                    Some(DEV_LAPIC),
+                    0xfee0_03f0,
+                    Read,
+                    width(4),
+                    Device(crate::DeviceError::UnknownOffset),
+                    1,
+                    2,
+                    2,
+                    20,
+                    0,
+                    None
+                ),
+                (
+                    crate::IoSpace::Pio,
+                    None,
+                    0x1234,
+                    Read,
+                    width(1),
+                    UnmappedPort,
+                    1,
+                    4,
+                    4,
+                    30,
+                    0,
+                    None
+                ),
+                (
+                    crate::IoSpace::Pio,
+                    Some(DEV_COM1),
+                    0x3fc,
+                    Write,
+                    width(4),
+                    Device(crate::DeviceError::UnsupportedWidth),
+                    2,
+                    8,
+                    9,
+                    43,
+                    0,
+                    Some(0x1122_3344)
+                ),
+            ]
+        );
+        assert_eq!(report.groups[0].region_base, Some(LOCAL_APIC_MMIO_BASE));
+        assert_eq!(report.groups[3].region_base, Some(0x3f8));
+
+        let (turbo, turbo_run, _) = device_error_run(Some(100), true);
+        assert_eq!(turbo_run.run, run.run);
+        assert_eq!(turbo.state(), board.state());
+        assert_eq!(turbo.bus().device_error_log().unwrap().report(), report);
+        // On a host with the engine the LAPIC accesses were first made by generated code: the
+        // device refused them there too, so it was reached once more for each of them.
+        let accesses = |board: &LoadedFirmwareBoard| {
+            board.bus().device_access_counter().load(Ordering::Relaxed)
+        };
+        if turbo.turbo_engine().is_some() {
+            assert_eq!(accesses(&turbo), accesses(&board) + 2);
+        } else {
+            assert!(
+                !cfg!(all(target_os = "macos", target_arch = "aarch64")),
+                "no turbo engine"
+            );
+        }
+    }
+
+    /// S7-32 diagnostic: once the log has absorbed its limit the next refusal stops the run as
+    /// without the log, and the log says that the limit stopped it.
+    #[test]
+    fn s7_32_the_device_error_log_stops_the_run_at_its_limit() {
+        for turbo in [false, true] {
+            let (board, run, entry) = device_error_run(Some(4), turbo);
+            assert_eq!(
+                run.run.exit,
+                PagedProbeExit::PortIo(crate::BusAccessError::Device {
+                    device_index: DEV_COM1,
+                    source: crate::DeviceError::UnsupportedWidth,
+                }),
+                "{run:?}"
+            );
+            assert_eq!(run.run.retired, 9);
+            assert_eq!(board.state().rip, entry + 44, "stopped at the second write");
+            let report = board.bus().device_error_log().unwrap().report();
+            assert_eq!(report.events, 4);
+            assert_eq!(report.groups[3].count, 1);
+            assert_eq!(report.stopped, Some(crate::DeviceErrorLogStop::EventLimit));
+        }
+        // A full log on an MMIO refusal: generated code makes the LAPIC read, the device refuses
+        // it, the general step finds the log full and stops as without the log, with the engine
+        // and without it.
+        let (general, general_run, entry) = device_error_run(Some(1), false);
+        let (turbo, turbo_run, _) = device_error_run(Some(1), true);
+        assert_eq!(general_run.run.retired, 2, "{general_run:?}");
+        assert_eq!(general.state().rip, entry + 20, "stopped at the LAPIC read");
+        assert!(
+            format!("{:?}", general_run.run.exit)
+                .contains("MMIO device 1 read failed: UnknownOffset"),
+            "{general_run:?}"
+        );
+        assert_eq!(turbo_run.run, general_run.run);
+        assert_eq!(turbo.state(), general.state());
+        for board in [&general, &turbo] {
+            let report = board.bus().device_error_log().unwrap().report();
+            assert_eq!(report.events, 1);
+            assert_eq!(report.stopped, Some(crate::DeviceErrorLogStop::EventLimit));
+        }
+    }
+
+    /// S7-32 diagnostic: a read-modify-write of a LAPIC register at CPL0 reads its operand with a
+    /// plain read; when the log absorbed that read (all ones), the write of the same instruction
+    /// does not reach the device and is logged as `SuppressedAfterAbsorbedRead`: `ADD` to a
+    /// reserved register (the device would refuse the write too) and `OR` of the write-only EOI
+    /// register (the device would accept a write derived from the invented all ones). With the
+    /// engine and without it; without the log the run stops on the first read.
+    #[test]
+    fn s7_32_a_lapic_read_modify_write_after_an_absorbed_read_does_not_write_the_device() {
+        #[rustfmt::skip]
+        let code = [
+            0x48, 0xB8, 0x00, 0x00, 0xE0, 0xFE, 0, 0, 0, 0, //  0: mov rax, 0xfee00000
+            0x83, 0x80, 0xF0, 0x03, 0x00, 0x00, 0x01,       // 10: add dword [rax+0x3f0], 1
+            0x83, 0x88, 0xB0, 0x00, 0x00, 0x00, 0x00,       // 17: or dword [rax+0xb0], 0
+            0xF4,                                           // 24: hlt
+        ];
+        let (stopped, stop_run, entry) = device_error_run_of(&code, None, false);
+        assert_eq!((stop_run.run.retired, stopped.state().rip), (1, entry + 10));
+        assert!(
+            format!("{:?}", stop_run.run.exit).contains("MMIO device 1 read failed: UnknownOffset"),
+            "{stop_run:?}"
+        );
+        let accesses = |board: &LoadedFirmwareBoard| {
+            board.bus().device_access_counter().load(Ordering::Relaxed)
+        };
+        let (general, general_run, _) = device_error_run_of(&code, Some(100), false);
+        assert_eq!(
+            general_run.run.exit,
+            PagedProbeExit::Halted,
+            "{general_run:?}"
+        );
+        assert_eq!(general_run.run.retired, 4);
+        assert_eq!(
+            accesses(&general),
+            2,
+            "the two reads; neither write reached the LAPIC"
+        );
+        let report = general.bus().device_error_log().unwrap().report();
+        let groups: Vec<_> = report
+            .groups
+            .iter()
+            .map(|group| {
+                (
+                    group.key.address,
+                    group.key.direction,
+                    group.key.kind.clone(),
+                    group.count,
+                    group.first_retired,
+                    group.first_rip - entry,
+                    group.first_value,
+                )
+            })
+            .collect();
+        use crate::DeviceErrorDirection::{Read, Write};
+        use crate::DeviceErrorKind::{Device, SuppressedAfterAbsorbedRead as Suppressed};
+        assert_eq!(
+            groups,
+            [
+                (
+                    0xfee0_03f0,
+                    Read,
+                    Device(crate::DeviceError::UnknownOffset),
+                    1,
+                    1,
+                    10,
+                    None
+                ),
+                (0xfee0_03f0, Write, Suppressed, 1, 1, 10, Some(0)),
+                (
+                    0xfee0_00b0,
+                    Read,
+                    Device(crate::DeviceError::WriteOnly),
+                    1,
+                    2,
+                    17,
+                    None
+                ),
+                (0xfee0_00b0, Write, Suppressed, 1, 2, 17, Some(0xffff_ffff)),
+            ]
+        );
+        let (turbo, turbo_run, _) = device_error_run_of(&code, Some(100), true);
+        assert_eq!(turbo_run.run, general_run.run);
+        assert_eq!(turbo.state(), general.state());
+        assert_eq!(turbo.bus().device_error_log().unwrap().report(), report);
+        // The engine may make the plain reads first (refused there too, then again by the
+        // general step); no write reaches the LAPIC either way.
+        assert!(accesses(&turbo) >= accesses(&general));
+    }
+
+    /// S7-32 diagnostic: the retired count of an absorbed access stays that of the run after the
+    /// turbo engine merged quanta at RDTSC ticks (the board moves the log's base at each merge):
+    /// a refusal after a loop of `RDTSC` is logged with the count at which the run without the log
+    /// stops on it, with the engine and without it.
+    #[test]
+    fn s7_32_the_device_error_log_counts_retired_across_merged_turbo_quanta() {
+        #[rustfmt::skip]
+        let code = [
+            0xB9, 0x20, 0x00, 0x00, 0x00, //  0: mov ecx, 32
+            0x0F, 0x31,                   //  5: L: rdtsc
+            0xFF, 0xC9,                   //  7: dec ecx
+            0x75, 0xFA,                   //  9: jnz L
+            0x66, 0xBA, 0x34, 0x12,       // 11: mov dx, 0x1234
+            0xEC,                         // 15: in al, dx (no device)
+            0xF4,                         // 16: hlt
+        ];
+        let mut image = minor2_image(&vec![0x90u8; 0x80]);
+        image[0x40..0x40 + code.len()].copy_from_slice(&code);
+        seal(&mut image);
+        let run = |limit: Option<u64>, turbo: bool| {
+            let mut board = load_firmware_image(&image, &linux_config()).unwrap();
+            if turbo {
+                if let Some(arena) = crate::turbo::test_arena() {
+                    board.enable_turbo(arena);
+                }
+            } else {
+                board.disable_turbo();
+            }
+            if let Some(limit) = limit {
+                board.bus_mut().enable_device_error_log(limit, 16);
+            }
+            let run = crate::run_firmware_unified(&mut board, 1_000).unwrap();
+            (board, run)
+        };
+        let (_, stopped) = run(None, true);
+        assert_eq!(
+            stopped.run.exit,
+            PagedProbeExit::PortIo(crate::BusAccessError::UnmappedPort(
+                crate::PortAddress::new(0x1234)
+            )),
+            "{stopped:?}"
+        );
+        assert_eq!(stopped.run.retired, 1 + 32 * 3 + 1);
+        for turbo in [true, false] {
+            let (board, logged) = run(Some(10), turbo);
+            assert_eq!(logged.run.exit, PagedProbeExit::Halted, "{logged:?}");
+            let report = board.bus().device_error_log().unwrap().report();
+            assert_eq!(report.events, 1);
+            assert_eq!(
+                report.groups[0].first_retired, stopped.run.retired,
+                "turbo {turbo}"
+            );
+            if turbo {
+                match board.turbo_engine() {
+                    Some(engine) => assert!(
+                        engine.stats.fast_transitions > 0,
+                        "the loop merged no quanta: {:?}",
+                        engine.stats
+                    ),
+                    None => assert!(
+                        !cfg!(all(target_os = "macos", target_arch = "aarch64")),
+                        "no turbo engine"
+                    ),
+                }
+            }
+        }
     }
 
     /// S7-31q: a runtime services table slot is followed once a traced call refreshed it, a NULL
@@ -10605,6 +11132,266 @@ mod tests {
         }
         // COM1 unchanged by the new bindings.
         assert_eq!(inb(&mut board, 0x3fd), Ok(com1_lsr));
+    }
+
+    /// S7-32 slice T (ISSUE-714): the Linux-profile board (the board of the Windows and Linux unified
+    /// runs) binds the VMware backdoor `0x5658..0x5660` as absent: reads of width 1, 2 and 4 give all
+    /// ones, writes are ignored, a word or dword that leaves the binding crosses its end, and the
+    /// neighbours stay traps; without the profile the ports are unbound.
+    #[test]
+    fn linux_profile_binds_the_vmware_backdoor_as_absent() {
+        let mut board = linux_board();
+        for port in 0x5658u16..0x5660 {
+            assert_eq!(inb(&mut board, port), Ok(0xff), "byte {port:#x}");
+        }
+        for (port, width, ones) in [
+            (0x5658u16, AccessWidth::Word, 0xffff),
+            (0x5658, AccessWidth::Dword, 0xffff_ffff),
+            (0x5659, AccessWidth::Dword, 0xffff_ffff),
+            (0x565c, AccessWidth::Dword, 0xffff_ffff),
+        ] {
+            assert_eq!(
+                board.bus_mut().read_port(io_port(port), width),
+                Ok(ones),
+                "{port:#x} {width:?}"
+            );
+            board
+                .bus_mut()
+                .write_port(io_port(port), width, 0x564d_5868)
+                .unwrap();
+        }
+        for (port, width) in [(0x565fu16, AccessWidth::Word), (0x565d, AccessWidth::Dword)] {
+            assert_eq!(
+                board.bus_mut().read_port(io_port(port), width),
+                Err(BusAccessError::CrossesRegion),
+                "{port:#x} {width:?}"
+            );
+        }
+        for port in [0x5657u16, 0x5660] {
+            assert_eq!(
+                inb(&mut board, port),
+                Err(BusAccessError::UnmappedPort(io_port(port))),
+                "{port:#x}"
+            );
+        }
+        let mut plain = load_firmware_image(&minor2_image(&[0xf4]), &tables_config()).unwrap();
+        assert_eq!(
+            inb(&mut plain, 0x5658),
+            Err(BusAccessError::UnmappedPort(io_port(0x5658)))
+        );
+    }
+
+    /// S7-32 slice T: the program of the turbo test of the slice. The probe of `pvscsii.sys` (`in
+    /// eax, dx` from the VMware backdoor with EAX = `VMXh`), two modelled MSRs (`60DH` PC2
+    /// residency, `606H` RAPL units) and, last, an MSR the virtual CPU lacks (`3FAH` PC7), which is
+    /// #GP(0). The board has no guest IDT here, so the fault is not delivered: the run ends with
+    /// the set's `Fault(#GP(0))` at the `rdmsr` (MACHINE_CONTRACT: without an IDT a fault stays
+    /// the stop it was), the same exit for both engines. The results are kept in R8..R13. First a
+    /// byte to COM1: the UART write ends the quantum, so the journal's retired count crosses a
+    /// quantum boundary.
+    #[rustfmt::skip]
+    const SLICE_T_PROGRAM: [u8; 82] = [
+        0x66, 0xBA, 0xF8, 0x03, 0xB0, 0x54, 0xEE,                   //  0: mov dx, 0x3f8; mov al, 'T'; out dx, al
+        0x48, 0xB8, 0x68, 0x58, 0x4D, 0x56, 0x22, 0x22, 0x11, 0x11, //  7: mov rax, 0x11112222_564d5868
+        0x48, 0xBB, 0x34, 0x12, 0x00, 0x00, 0x44, 0x44, 0x33, 0x33, // 17: mov rbx, 0x33334444_00001234
+        0x48, 0xB9, 0xAA, 0x55, 0x00, 0x00, 0x66, 0x66, 0x55, 0x55, // 27: mov rcx, 0x55556666_000055aa
+        0xBA, 0x58, 0x56, 0x00, 0x00,                               // 37: mov edx, 0x5658
+        0xED,                                                       // 42: in eax, dx
+        0x49, 0x89, 0xC0,                                           // 43: mov r8, rax
+        0x49, 0x89, 0xD3,                                           // 46: mov r11, rdx
+        0x49, 0x89, 0xCC,                                           // 49: mov r12, rcx
+        0xB9, 0x0D, 0x06, 0x00, 0x00,                               // 52: mov ecx, 0x60d
+        0x0F, 0x32,                                                 // 57: rdmsr
+        0x49, 0x89, 0xC1,                                           // 59: mov r9, rax
+        0x49, 0x89, 0xD5,                                           // 62: mov r13, rdx
+        0xB9, 0x06, 0x06, 0x00, 0x00,                               // 65: mov ecx, 0x606
+        0x0F, 0x32,                                                 // 70: rdmsr
+        0x49, 0x89, 0xC2,                                           // 72: mov r10, rax
+        0xB9, 0xFA, 0x03, 0x00, 0x00,                               // 75: mov ecx, 0x3fa
+        0x0F, 0x32,                                                 // 80: rdmsr (#GP)
+    ];
+
+    /// S7-32 slice T: the Windows unified run of [`SLICE_T_PROGRAM`] through the turbo engine equals
+    /// the run of the general step (run, exit, state, COM1), the absent port and the R3 MSRs give
+    /// their values, the MSR the CPU lacks is #GP(0) and is journaled once with its RIP.
+    #[test]
+    fn s7_32_slice_t_the_windows_run_with_turbo_equals_the_general_step() {
+        let (general, without, entry) = device_error_run_of(&SLICE_T_PROGRAM, None, false);
+        let (turbo, with, _) = device_error_run_of(&SLICE_T_PROGRAM, None, true);
+        assert_eq!(with.run, without.run);
+        assert_eq!(with.set_exit_detail, without.set_exit_detail);
+        assert_eq!(turbo.state(), general.state());
+        assert_eq!(turbo.com1_transcript(), general.com1_transcript());
+        let state = general.state();
+        let gpr = |register: od_isa::Register| state.gpr[register as usize];
+        // `in eax, dx` writes EAX and clears RAX[63:32]; RBX, RCX and RDX stay (no VMware).
+        assert_eq!(gpr(od_isa::Register::R8), 0x0000_0000_ffff_ffff);
+        assert_eq!(gpr(od_isa::Register::Rbx), 0x3333_4444_0000_1234);
+        assert_eq!(gpr(od_isa::Register::R11), 0x5658);
+        assert_eq!(gpr(od_isa::Register::R12), 0x5555_6666_0000_55aa);
+        assert_eq!(gpr(od_isa::Register::R9), 0, "MSR_PKG_C2_RESIDENCY");
+        assert_eq!(gpr(od_isa::Register::R13), 0);
+        assert_eq!(
+            gpr(od_isa::Register::R10),
+            0x000a_0e08,
+            "MSR_RAPL_POWER_UNIT"
+        );
+        assert_eq!(general.com1_transcript(), b"T");
+        let rdmsr_rip = entry + 80;
+        // The exit: #GP(0) of the `rdmsr 0x3fa`, not delivered (no IDT), nothing retired after the
+        // 19 instructions before it.
+        assert_eq!(
+            without.run.exit,
+            PagedProbeExit::Fault(ArchitecturalFault {
+                vector: 13,
+                error_code: Some(0),
+                linear_address: None,
+            }),
+            "{}",
+            without.set_exit_detail
+        );
+        assert_eq!(state.rip, rdmsr_rip);
+        assert_eq!(without.run.retired, 19);
+        for board in [&general, &turbo] {
+            let journal = board
+                .bus()
+                .msr_gp_journal()
+                .expect("the Windows run journals");
+            assert_eq!(journal.count(), 1);
+            let entries = journal.entries();
+            assert_eq!(
+                (
+                    entries[0].index,
+                    entries[0].write,
+                    entries[0].rip,
+                    entries[0].cpl
+                ),
+                (0x3fa, false, rdmsr_rip, 0)
+            );
+            assert_eq!(entries[0].retired, with.run.retired);
+        }
+    }
+
+    /// S7-32 slice T: the Windows unified run of `code`, started at CPL3 without a kernel when
+    /// `cpl3`: CS `0x33`/SS `0x2b` with DPL 3 caches set in the state (no segment load, no GDT
+    /// access) and the user bit on every level of the walk of the code page.
+    fn windows_run_at_cpl(
+        code: &[u8],
+        cpl3: bool,
+    ) -> (LoadedFirmwareBoard, crate::FirmwareUnifiedRun) {
+        let mut image = minor2_image(&vec![0x90u8; 0x80]);
+        image[0x40..0x40 + code.len()].copy_from_slice(code);
+        seal(&mut image);
+        let mut board = load_firmware_image(&image, &linux_config()).unwrap();
+        board.disable_turbo();
+        if cpl3 {
+            let rip = board.state().rip;
+            let mut table = board.cr3() & 0x000f_ffff_ffff_f000;
+            for level in (0..4).rev() {
+                let entry = table + ((rip >> (12 + 9 * level)) & 0x1ff) * 8;
+                let address = GuestPhysicalAddress::new(entry);
+                let value = board
+                    .bus_mut()
+                    .read_physical(address, AccessWidth::Qword)
+                    .unwrap();
+                board
+                    .bus_mut()
+                    .write_physical(address, AccessWidth::Qword, value | 4, |_| {})
+                    .unwrap();
+                if level == 0 || value & 0x80 != 0 {
+                    break;
+                }
+                table = value & 0x000f_ffff_ffff_f000;
+            }
+            let state = board.state_mut();
+            state.cs_selector = Some(0x33);
+            state.cs_cache = Some(od_isa::CodeSegmentDescriptorCache {
+                base: 0,
+                limit: 0xffff_ffff,
+                access: 0xfb,
+                flags: 0x2,
+            });
+            state.ss_selector = Some(0x2b);
+            state.ss_cache = Some(od_isa::DataSegmentDescriptorCache {
+                base: 0,
+                limit: 0xffff_ffff,
+                access: 0xf3,
+                flags: 0xc,
+            });
+            (state.ds_selector, state.es_selector) = (0, 0);
+            (state.fs_selector, state.gs_selector) = (0, 0);
+        }
+        let run = crate::run_firmware_unified_guest(
+            &mut board,
+            100,
+            None,
+            Vec::new(),
+            None,
+            false,
+            crate::UnifiedGuest::Windows,
+        )
+        .unwrap();
+        (board, run)
+    }
+
+    /// S7-32 slice T: the Windows set lets the bare `RDMSR` reach the step at CPL3
+    /// (`cpl3_allows` with the Windows MSR member), where it is #GP(0) by the CPL rule — not
+    /// because the CPU lacks the MSR — and the journal (`!cpl3` in the set loop) records nothing;
+    /// the same `rdmsr 0x3fa` at CPL0 is journaled. No guest IDT: the #GP is the stop of the run.
+    #[test]
+    fn s7_32_slice_t_a_cpl3_rdmsr_of_an_absent_msr_is_gp0_and_not_journaled() {
+        let code = [0xB9, 0xFA, 0x03, 0, 0, 0x0F, 0x32]; // mov ecx, 0x3fa; rdmsr
+        for (cpl3, journaled) in [(true, 0), (false, 1)] {
+            let (board, run) = windows_run_at_cpl(&code, cpl3);
+            assert_eq!(
+                run.run.exit,
+                PagedProbeExit::Fault(ArchitecturalFault {
+                    vector: 13,
+                    error_code: Some(0),
+                    linear_address: None,
+                }),
+                "cpl3 {cpl3}: {}",
+                run.set_exit_detail
+            );
+            assert_eq!(run.run.retired, 1, "cpl3 {cpl3}");
+            assert_eq!(run.cpl3_retired, u64::from(cpl3), "cpl3 {cpl3}");
+            let journal = board
+                .bus()
+                .msr_gp_journal()
+                .expect("the Windows run journals");
+            assert_eq!(journal.count(), journaled, "cpl3 {cpl3}");
+        }
+    }
+
+    /// S7-32 slice T: the journal records only an `RDMSR`/`WRMSR` the set refused because the CPU
+    /// lacks the MSR. A `WRMSR` of a modelled read-only MSR (`606H`, rule R3) is #GP(0) but not
+    /// journaled; a #GP(0) of another instruction (a non-canonical load) with an absent index in
+    /// ECX is not journaled; the `RDMSR 3FAH` is. Each program ends in its #GP (no guest IDT). The
+    /// CPL3 case is `s7_32_slice_t_a_cpl3_rdmsr_of_an_absent_msr_is_gp0_and_not_journaled`.
+    #[test]
+    fn s7_32_slice_t_the_journal_records_only_absent_msrs() {
+        #[rustfmt::skip]
+        let programs: [(&[u8], u64); 3] = [
+            // mov ecx, 0x606; xor eax, eax; xor edx, edx; wrmsr
+            (&[0xB9, 0x06, 0x06, 0, 0, 0x31, 0xC0, 0x31, 0xD2, 0x0F, 0x30], 0),
+            // mov ecx, 0x3fa; mov rax, 0x8000_0000_0000_0000; mov al, [rax]
+            (&[0xB9, 0xFA, 0x03, 0, 0, 0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0x80, 0x8A, 0x00], 0),
+            // mov ecx, 0x3fa; rdmsr
+            (&[0xB9, 0xFA, 0x03, 0, 0, 0x0F, 0x32], 1),
+        ];
+        for (code, journaled) in programs {
+            let (board, run, _) = device_error_run_of(code, None, false);
+            assert!(
+                matches!(run.run.exit, PagedProbeExit::Fault(fault) if fault.vector == 13),
+                "{code:02x?}: {}",
+                run.set_exit_detail
+            );
+            let journal = board
+                .bus()
+                .msr_gp_journal()
+                .expect("the Windows run journals");
+            assert_eq!(journal.count(), journaled, "{code:02x?}");
+        }
     }
 
     /// S7-31k: without the Linux profile the absent UARTs are not bound: COM2..COM4 stay traps
@@ -11233,7 +12020,7 @@ mod tests {
                 })
             ));
             // The rest of the LAPIC answers as before.
-            assert_eq!(apic_read(&mut board, 0x30), Ok(0x0003_0014));
+            assert_eq!(apic_read(&mut board, 0x30), Ok(0x0004_0014));
             assert_eq!(apic_read(&mut board, 0xf0), Ok(0xff));
         }
     }

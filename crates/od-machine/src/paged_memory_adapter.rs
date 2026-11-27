@@ -47,11 +47,9 @@ use od_isa::memory::{
     MemoryError, PageFaultRecord, PrivilegeLevel,
 };
 use od_isa::{
-    Cpl0ExternalInterruptDelivery, Cpl0ExternalInterruptPhase, Cpl0ExternalInterruptRefusal,
-    Cpl0GeneralProtectionDelivery, Cpl0GeneralProtectionPhase, Cpl0GeneralProtectionRefusal,
-    Cpl0PageFaultDelivery, Cpl0PageFaultDeliveryPhase, Cpl0PageFaultRefusal,
-    deliver_external_interrupt_cpl0_set, deliver_general_protection_cpl0_set, deliver_nmi_cpl0_set,
-    deliver_page_fault_cpl0_set,
+    Cpl0ExceptionDelivery, Cpl0ExceptionPhase, Cpl0ExceptionRefusal, Cpl0ExternalInterruptDelivery,
+    Cpl0ExternalInterruptPhase, Cpl0ExternalInterruptRefusal, CpuException, NestedException,
+    deliver_exception_cpl0_set, deliver_external_interrupt_cpl0_set, deliver_nmi_cpl0_set,
 };
 use od_isa::{IretqUserEntry, LongModeState};
 use std::rc::Rc;
@@ -918,10 +916,11 @@ pub(crate) enum PagedCpl0SetExit {
     /// The set reported an exit variant this board does not know (the exit enum
     /// is `#[non_exhaustive]`).
     UnknownSetExit,
-    /// A guest `#PF` (vector 14, S4-38L5c) or `#GP(0)` (vector 13, error code 0, S4-38L9v) could
-    /// not be delivered through the guest IDT (the IDT is loaded): the original fault is the
-    /// stop, `failure` says why delivery failed. Without a loaded IDT, and for every other fault
-    /// vector, the fault is a plain `Run(Fault)` as before.
+    /// A guest exception of the set (`Run(Fault)`: S4-38L5c `#PF`, S4-38L9v `#GP(0)`, since S7-32
+    /// slice Q every fault-class exception of Table 7-1) could not be delivered through the guest
+    /// IDT (the IDT is loaded): the original fault is the stop, `failure` says why. A triple fault
+    /// (`failure` = `TripleFault`) is the shutdown of the CPU, not a model stop. Without a loaded
+    /// IDT the fault is a plain `Run(Fault)` as before.
     ExceptionDeliveryFailed {
         fault: ArchitecturalFault,
         failure: PagedCpl0ExceptionFailure,
@@ -951,30 +950,140 @@ pub(crate) enum IrqDeliveryFailure {
     },
 }
 
-/// Why a guest `#PF` or `#GP(0)` did not enter its CPL0 handler.
+/// Why a guest exception did not enter its handler (S4-38L5c, S4-38L9v; S7-32 slice Q: every
+/// fault-class exception through [`od_isa::deliver_exception_cpl0_set`]).
 #[derive(Debug, Eq, PartialEq)]
 pub enum PagedCpl0ExceptionFailure {
-    /// The walker left no precise `PageFaultRecord` for the fault (integration error).
+    /// The walker left no precise `PageFaultRecord` for the `#PF` (integration error).
     NoPageFaultRecord,
-    /// The delivery was refused before any write (see `Cpl0PageFaultRefusal`).
-    Refused(Cpl0PageFaultRefusal),
-    /// A memory access of the delivery failed (a `#PF` there is a double fault, not modeled).
-    /// The CPU state is unchanged; frame words may have been stored below the old RSP.
+    /// The delivery of `vector` (the fault, or the last exception of `nested`) was refused: a form
+    /// outside the model. The CPU state is unchanged.
+    Refused {
+        vector: u8,
+        reason: Cpl0ExceptionRefusal,
+        nested: Vec<NestedException>,
+    },
+    /// A memory access of the delivery of `vector` failed with an error that is not an
+    /// architectural `#PF`. The CPU state is unchanged; frame words may have been stored below
+    /// the stack of the attempt.
     Aborted {
-        phase: Cpl0PageFaultDeliveryPhase,
+        vector: u8,
+        phase: Cpl0ExceptionPhase,
         cause: MemoryError,
+        nested: Vec<NestedException>,
     },
-    /// The `#GP(0)` delivery was refused before any write (S4-38L9v).
-    GeneralProtectionRefused(Cpl0GeneralProtectionRefusal),
-    /// A memory access of the `#GP(0)` delivery failed (S4-38L9v); the CPU state is unchanged.
-    GeneralProtectionAborted {
-        phase: Cpl0GeneralProtectionPhase,
-        cause: MemoryError,
-    },
+    /// S7-32 slice Q: a contributory exception or a page fault while delivering `#DF` (Intel SDM
+    /// Vol. 3A Table 7-5): the CPU entered shutdown (`activity = Shutdown`), `nested` is the chain
+    /// after the original fault. The board reports the stop as `PagedProbeExit::Shutdown`.
+    TripleFault { nested: Vec<NestedException> },
     /// [`MAX_DELIVERIES_WITHOUT_RETIREMENT`] deliveries in a row retired nothing: a fault
     /// that the handler chain does not resolve and that would otherwise never use up the
     /// instruction budget.
     RepeatLimit,
+}
+
+/// S7-32 slice Q: what [`deliver_guest_exception`] did with a fault of the set.
+enum GuestExceptionEntry {
+    /// The CPU entered the handler of `vector`. `page_fault`: a `#PF` was detected in the chain
+    /// (the fault itself or a nested one), so the translations it invalidates must go.
+    Delivered { vector: u8, page_fault: bool },
+    /// Not delivered: a model stop, or the triple fault (the CPU is in shutdown then).
+    Failed {
+        failure: PagedCpl0ExceptionFailure,
+        page_fault: bool,
+    },
+}
+
+/// S7-32 slice Q: deliver the fault the set raised for the instruction at `state.rip` (which did
+/// not retire) through the guest IDT, the one delivery of the set loop and of the host-native step.
+/// A `#PF` must come with the walker's record of that very fault (else `NoPageFaultRecord`) whose
+/// saved RIP is the instruction (else `Refused(FaultRipMismatch)`). Every fault-class vector of
+/// Table 7-1 is delivered ([`CpuException::fault`]); a failed check of the delivery raises the
+/// exception the CPU raises, and Table 7-5 decides between a serial delivery, `#DF` and shutdown
+/// ([`od_isa::deliver_exception_cpl0_set`]).
+fn deliver_guest_exception<'a>(
+    state: &mut LongModeState,
+    memory: &mut PagedMovMemoryAdapter<'a>,
+    gate: Option<&'a dyn crate::bus::SplitLockGate>,
+    fault: &ArchitecturalFault,
+    record: Option<&PageFaultRecord>,
+    context: AccessContext,
+) -> GuestExceptionEntry {
+    let refused = |reason| GuestExceptionEntry::Failed {
+        failure: PagedCpl0ExceptionFailure::Refused {
+            vector: fault.vector,
+            reason,
+            nested: Vec::new(),
+        },
+        page_fault: false,
+    };
+    if fault.vector == 14 {
+        match record {
+            Some(record) if record.fault() == fault => {
+                if record.saved_rip() != state.rip {
+                    return refused(Cpl0ExceptionRefusal::FaultRipMismatch);
+                }
+            }
+            _ => {
+                return GuestExceptionEntry::Failed {
+                    failure: PagedCpl0ExceptionFailure::NoPageFaultRecord,
+                    page_fault: false,
+                };
+            }
+        }
+    }
+    let exception = match CpuException::fault(fault) {
+        Ok(exception) => exception,
+        Err(reason) => return refused(reason),
+    };
+    let delivery = with_gated_cpl0_delivery(memory, gate, |memory| {
+        deliver_exception_cpl0_set(state, memory, exception, context)
+    })
+    .unwrap_or_else(|cause| Cpl0ExceptionDelivery::Aborted {
+        vector: fault.vector,
+        phase: Cpl0ExceptionPhase::IdtGateRead,
+        cause,
+        nested: Vec::new(),
+    });
+    let page_fault = |nested: &[NestedException]| {
+        fault.vector == 14 || nested.iter().any(|exception| exception.vector == 14)
+    };
+    match delivery {
+        Cpl0ExceptionDelivery::Delivered { vector, nested, .. } => GuestExceptionEntry::Delivered {
+            vector,
+            page_fault: page_fault(&nested),
+        },
+        Cpl0ExceptionDelivery::Shutdown { nested } => GuestExceptionEntry::Failed {
+            page_fault: page_fault(&nested),
+            failure: PagedCpl0ExceptionFailure::TripleFault { nested },
+        },
+        Cpl0ExceptionDelivery::Refused {
+            vector,
+            reason,
+            nested,
+        } => GuestExceptionEntry::Failed {
+            failure: PagedCpl0ExceptionFailure::Refused {
+                vector,
+                reason,
+                nested,
+            },
+            page_fault: false,
+        },
+        Cpl0ExceptionDelivery::Aborted {
+            vector,
+            phase,
+            cause,
+            nested,
+        } => GuestExceptionEntry::Failed {
+            failure: PagedCpl0ExceptionFailure::Aborted {
+                vector,
+                phase,
+                cause,
+                nested,
+            },
+            page_fault: false,
+        },
+    }
 }
 
 /// RFLAGS.RF (resume flag), bit 16.
@@ -1265,9 +1374,15 @@ impl GuestMemory for HistogramFetch<'_> {
     }
 }
 
+/// The memory error of an operand access a device refused (`MmioBackend`), as the step sees it.
+/// S7-32: also the turbo engine's device access (`TurboExit::DeviceError`).
+fn mmio_backend_error(error: &TrackedAccessError) -> MemoryError {
+    MemoryError::Backend(format!("tracked Long64 MMIO access failed: {error:?}"))
+}
+
 /// PERF-20: the instruction at `rip` decoded without any side effect; `None` when its bytes do not
 /// translate or the decoder refuses them (the step then reports that itself).
-fn histogram_decode(
+pub(crate) fn histogram_decode(
     rip: u64,
     memory: &crate::PhysicalMemory,
     paging: &Long64ProbeConfig,
@@ -2272,12 +2387,14 @@ pub(crate) struct PagedCpl0SetReport {
     /// The walker's EFER at the end of the call: the `efer` handed in, with `NXE` as a retired
     /// `WRMSR IA32_EFER` of this call left it (S2-25 NXE slice).
     pub(crate) efer: u64,
-    /// `#PF` and `#GP(0)` exceptions the loop delivered through the guest IDT. A delivery is not
-    /// a retired instruction: `instructions_executed` does not count it.
+    /// Exceptions the loop delivered through the guest IDT (S7-32 slice Q: every fault-class
+    /// exception, one per handler entry, also when nested exceptions or `#DF` led to it). A
+    /// delivery is not a retired instruction: `instructions_executed` does not count it.
     pub(crate) delivered_exceptions: u64,
     /// Successfully delivered guest `#PF` exceptions in this call.
     pub(crate) delivered_page_faults: u64,
-    /// Successfully delivered guest `#GP(0)` exceptions in this call.
+    /// Successfully delivered guest `#GP` exceptions in this call (any error code since S7-32
+    /// slice Q).
     pub(crate) delivered_general_protection_faults: u64,
     pub(crate) pit_written: bool,
     pub(crate) port_accessed: bool,
@@ -2502,6 +2619,7 @@ pub(crate) fn run_cpl0_set_paged_2m_ram_observed(
         execution_observations,
         None,
         FetchCacheTag::Page4K,
+        None,
     )
 }
 
@@ -2533,6 +2651,7 @@ pub(crate) fn run_cpl0_set_paged_2m_ram_observed_with_sweep(
     execution_observations: Option<&mut LinuxExecutionObservationCollector>,
     sweep: Option<&Rc<FetchCacheSweep>>,
     tag: FetchCacheTag,
+    cr0_journal: Option<&crate::cr0_journal::Cr0Journal>,
 ) -> PagedCpl0SetReport {
     // S4-13: the translation cache of the instruction fetch lives in this call only.
     let cache = fetch_cache.map(|invalidation| {
@@ -2564,6 +2683,7 @@ pub(crate) fn run_cpl0_set_paged_2m_ram_observed_with_sweep(
         ExceptionDeliveryMode::Quantum,
         false,
         None,
+        cr0_journal,
     )
 }
 
@@ -2585,6 +2705,7 @@ pub(crate) fn run_cpl0_set_paged_turbo(
     committed_write: impl FnMut(GuestPhysicalRange),
     irq: Option<IrqBoundaryHook<'_>>,
     turbo: crate::turbo::TurboHook<'_>,
+    cr0_journal: Option<&crate::cr0_journal::Cr0Journal>,
 ) -> PagedCpl0SetReport {
     run_cpl0_set_loop_impl::<false, false, false>(
         state,
@@ -2609,6 +2730,7 @@ pub(crate) fn run_cpl0_set_paged_turbo(
         false,
         None,
         Some(turbo),
+        cr0_journal,
     )
 }
 
@@ -2668,6 +2790,7 @@ pub(crate) fn run_cpl0_set_paged_2m_ram_with_cache(
         execution_observations,
         ExceptionDeliveryMode::Quantum,
         false,
+        None,
         None,
     )
 }
@@ -2750,6 +2873,7 @@ pub(crate) fn run_cpl0_set_loop(
     exception_delivery: ExceptionDeliveryMode<'_>,
     stop_after_mmio: bool,
     on_syscall: Option<&mut dyn FnMut(SyscallEvent)>,
+    cr0_journal: Option<&crate::cr0_journal::Cr0Journal>,
 ) -> PagedCpl0SetReport {
     let trace = execution_observations
         .as_deref()
@@ -2793,6 +2917,7 @@ pub(crate) fn run_cpl0_set_loop(
             stop_after_mmio,
             on_syscall,
             None,
+            cr0_journal,
         );
     }
     match (trace, elf) {
@@ -2819,6 +2944,7 @@ pub(crate) fn run_cpl0_set_loop(
             stop_after_mmio,
             on_syscall,
             None,
+            cr0_journal,
         ),
         (true, false) => run_cpl0_set_loop_impl::<true, false, false>(
             state,
@@ -2843,6 +2969,7 @@ pub(crate) fn run_cpl0_set_loop(
             stop_after_mmio,
             on_syscall,
             None,
+            cr0_journal,
         ),
         (false, true) => run_cpl0_set_loop_impl::<false, true, false>(
             state,
@@ -2867,6 +2994,7 @@ pub(crate) fn run_cpl0_set_loop(
             stop_after_mmio,
             on_syscall,
             None,
+            cr0_journal,
         ),
         (false, false) => run_cpl0_set_loop_impl::<false, false, false>(
             state,
@@ -2891,6 +3019,7 @@ pub(crate) fn run_cpl0_set_loop(
             stop_after_mmio,
             on_syscall,
             None,
+            cr0_journal,
         ),
     }
 }
@@ -2923,6 +3052,7 @@ fn run_cpl0_set_loop_impl<
     stop_after_mmio: bool,
     mut on_syscall: Option<&mut dyn FnMut(SyscallEvent)>,
     turbo: Option<crate::turbo::TurboHook<'_>>,
+    cr0_journal: Option<&crate::cr0_journal::Cr0Journal>,
 ) -> PagedCpl0SetReport {
     // S7-32: a set with the CR8 member keeps CR8 in a cell the board binds to the LAPIC TPR at
     // the boundaries of this loop; without the binding the TPR would never see a CR8 write.
@@ -3026,7 +3156,17 @@ fn run_cpl0_set_loop_impl<
     let mut pit_written = false;
     let mut port_accessed = false;
     let mut mmio_written = false;
+    // S7-32 slice T: the journal of MSR #GP(0) of absent MSRs, taken once per call (not per
+    // instruction: the hot path stays as it was).
+    let msr_gp_journal = bus.machine().msr_gp_journal().cloned();
     let (exit, page_fault, memory_error) = loop {
+        // S7-32 slice R: the walker snapshot follows CR0 at every instruction boundary (rebuilt
+        // after a step that changed it, below); nothing else in the loop writes CR0.
+        debug_assert_eq!(
+            state.cr0,
+            Some(paging.cr0()),
+            "the walker snapshot holds the CR0 of the boundary"
+        );
         let stopped = stop();
         if stopped || (stop_after_mmio && mmio_written) {
             // The turbo engine: a quantum ended by the RDTSC tick alone goes on here, after
@@ -3264,8 +3404,19 @@ fn run_cpl0_set_loop_impl<
                         irq_hook,
                     )
                 });
+                // S7-32: the step view of the general step, for the plain loads and stores of
+                // generated code that reach a device.
+                let (ram, io) = bus.split_for_set_step_of_vcpu(vcpu, split_gate);
+                // SAFETY (the transmute): lifetime only; `run` alone uses the view, which lives
+                // until after it.
+                let mmio_ptr = unsafe {
+                    std::mem::transmute::<
+                        *const (dyn crate::bus::SetStepMmio + '_),
+                        *const (dyn crate::bus::SetStepMmio + 'static),
+                    >(&io as &dyn crate::bus::SetStepMmio)
+                };
                 let mut env = crate::turbo::RunEnv {
-                    ram: bus.ram(),
+                    ram,
                     paging,
                     context,
                     engine: std::ptr::null_mut(),
@@ -3278,6 +3429,8 @@ fn run_cpl0_set_loop_impl<
                     cpl: 0,
                     tick: hook.tick.map(|tick| tick as *const AtomicBool),
                     tsc_next: None,
+                    fp: set.fp_state().map(std::cell::RefCell::as_ptr),
+                    mmio: Some(mmio_ptr),
                 };
                 // In the STI shadow: one instruction, then the shadow clears (as after any
                 // retired instruction of the set loop).
@@ -3295,6 +3448,8 @@ fn run_cpl0_set_loop_impl<
                     budget,
                     masked && !in_shadow && known,
                 );
+                mmio_written |= io.mmio_written();
+                drop(io);
                 if in_shadow && outcome.retired == 1 {
                     state.sti_shadow = Some(od_isa::StiShadow::Clear);
                 }
@@ -3335,10 +3490,35 @@ fn run_cpl0_set_loop_impl<
                             None,
                         );
                     }
+                    // S7-32: a device refused an access of generated code: the end of the call
+                    // the general step's refused access gives, the device reached once.
+                    crate::turbo::TurboExit::DeviceError => {
+                        let error = hook
+                            .engine
+                            .take_device_error()
+                            .expect("a device error ends the run");
+                        // S7-32 diagnostic (`--device-errors log`): the general step runs the
+                        // instruction again and absorbs the refusal with the instruction's RIP,
+                        // CPL and retired count (or stops on it once the log is full); the
+                        // refused access committed nothing in the device (`BusDevice`).
+                        if bus.machine().device_error_log().is_none() {
+                            break (
+                                PagedCpl0SetExit::Run(RunExit::MemoryError(mmio_backend_error(
+                                    &error,
+                                ))),
+                                None,
+                                Some(error),
+                            );
+                        }
+                        if outcome.retired > 0 {
+                            turbo_force_slow = Some(state.rip);
+                            continue;
+                        }
+                    }
                 }
             }
             turbo_force_slow = None;
-            hook.engine.note_general_step();
+            hook.engine.note_general_step(state);
         }
         let instruction_rip = state.rip;
         // PERF-20: the instruction about to run, decoded read-only (no accessed/dirty bit, no cache
@@ -3444,6 +3624,13 @@ fn run_cpl0_set_loop_impl<
             && invlpg_at_rip(state, bus.ram(), &paging, context, None);
         let control_before = (state.cr0, state.cr4);
         let (ram, io) = bus.split_for_set_step_of_vcpu(vcpu, split_gate);
+        // S7-32 diagnostic: the instruction a refused access of this step belongs to; the bus
+        // reads it only on the error path, and only with a log installed (`--device-errors log`).
+        let io = io.with_device_error_context(crate::bus::DeviceErrorContext {
+            rip: instruction_rip,
+            cpl: if cpl3 { 3 } else { 0 },
+            retired_in_call: instructions_executed - quantum_base,
+        });
         let mut port = SetPortWatch {
             inner: io.port_io(),
             pit_written: false,
@@ -3514,6 +3701,67 @@ fn run_cpl0_set_loop_impl<
         mmio_written |= io.mmio_written();
         pit_write_pending |= pit_write_ends_quantum && port.pit_written;
         if let Ok(done) = &result {
+            // S7-32 slice R (`--cr0-log`): a `MOV CR0` that did not retire. Only with the journal:
+            // the instruction is decoded again read-only (no accessed bit, no cache) from the
+            // walker snapshot, on the path of a fault or a refusal only.
+            if let Some(journal) = cr0_journal
+                && done.instructions_executed == 0
+                && let Some(outcome) = match &done.exit {
+                    Cpl0ProfileSetExit::Run(RunExit::Fault(fault)) => {
+                        Some(crate::cr0_journal::Cr0WriteOutcome::Fault {
+                            vector: fault.vector,
+                            error_code: fault.error_code,
+                        })
+                    }
+                    Cpl0ProfileSetExit::Run(RunExit::Unsupported { opcode }) => {
+                        Some(crate::cr0_journal::Cr0WriteOutcome::Unsupported { opcode: *opcode })
+                    }
+                    _ => None,
+                }
+                && histogram_decode(instruction_rip, ram, &paging, context).is_some_and(
+                    |instruction| crate::cr0_journal::writes_cr0(&instruction.operation),
+                )
+            {
+                journal.record(cr0_journal_entry(
+                    journal,
+                    state,
+                    instruction_rip,
+                    cpl3,
+                    paging.cr0(),
+                    outcome,
+                    instructions_executed - quantum_base,
+                    delivered_exceptions,
+                    irq.as_ref().map_or(0, |hook| hook.counters.irqs_delivered),
+                ));
+            }
+            // S7-32 slice T: an `RDMSR`/`WRMSR` the set answered with #GP(0) because the virtual
+            // CPU lacks the MSR (`od_isa::msr::windows_msr_absent`). Only with the journal, at CPL0,
+            // on the path of a #GP: the instruction is decoded again read-only, as for the journal
+            // of `MOV CR0` above.
+            if let Some(journal) = msr_gp_journal.as_deref()
+                && !cpl3
+                && done.instructions_executed == 0
+                && matches!(
+                    &done.exit,
+                    Cpl0ProfileSetExit::Run(RunExit::Fault(fault)) if fault.vector == 13
+                )
+                && let index = state.gpr[od_isa::Register::Rcx as usize] as u32
+                && od_isa::msr::windows_msr_absent(index)
+                && let Some(write) = histogram_decode(instruction_rip, ram, &paging, context)
+                    .and_then(|instruction| match instruction.operation {
+                        od_isa::long_decode::Operation::ReadMsr => Some(false),
+                        od_isa::long_decode::Operation::WriteMsr => Some(true),
+                        _ => None,
+                    })
+            {
+                journal.record(crate::msr_gp_journal::MsrGpEntry {
+                    index,
+                    write,
+                    rip: instruction_rip,
+                    cpl: 0,
+                    retired: journal.retired_base() + (instructions_executed - quantum_base),
+                });
+            }
             if iretq_detected && done.instructions_executed == 1 {
                 if let Some(pending) = pending_post_iret.as_ref() {
                     let restored_context_matches = post_iret_context_matches(pending, state);
@@ -3542,186 +3790,138 @@ fn run_cpl0_set_loop_impl<
                     state.rflags &= !RFLAGS_RF;
                 }
             }
-            // S4-38L5c: a guest `#PF` goes through the guest IDT when one is loaded; without
-            // an IDT, and for every other vector, the fault stays the stop it was.
+            // S4-38L5c (#PF), S4-38L9v (#GP(0)), S7-32 slice Q (every fault-class exception of the
+            // set): a guest exception goes through the guest IDT when one is loaded; the instruction
+            // did not retire. Without an IDT the fault stays the stop it was.
             if let Cpl0ProfileSetExit::Run(RunExit::Fault(fault)) = &done.exit
-                && fault.vector == 14
                 && state.idtr.is_some()
             {
-                let faulting_context = execution_observations.as_ref().map(|_| {
-                    let rbp = state.gpr[od_isa::Register::Rbp as usize];
-                    let (frame_chain, frame_chain_end) =
-                        memory.capture_fault_frame_chain(instruction_rip, rbp);
-                    FaultingPageFaultContext {
-                        cr3: reported_cr3,
-                        rsp: state.gpr[od_isa::Register::Rsp as usize],
-                        rbp,
-                        rcx: state.gpr[od_isa::Register::Rcx as usize],
-                        rsi: state.gpr[od_isa::Register::Rsi as usize],
-                        rdi: state.gpr[od_isa::Register::Rdi as usize],
-                        cs_selector: state.cs_selector,
-                        frame_chain,
-                        frame_chain_end,
-                        page_walk: memory.page_fault_trace.clone(),
-                    }
-                });
+                let faulting_context = execution_observations
+                    .as_ref()
+                    .filter(|_| fault.vector == 14)
+                    .map(|_| {
+                        let rbp = state.gpr[od_isa::Register::Rbp as usize];
+                        let (frame_chain, frame_chain_end) =
+                            memory.capture_fault_frame_chain(instruction_rip, rbp);
+                        FaultingPageFaultContext {
+                            cr3: reported_cr3,
+                            rsp: state.gpr[od_isa::Register::Rsp as usize],
+                            rbp,
+                            rcx: state.gpr[od_isa::Register::Rcx as usize],
+                            rsi: state.gpr[od_isa::Register::Rsi as usize],
+                            rdi: state.gpr[od_isa::Register::Rdi as usize],
+                            cs_selector: state.cs_selector,
+                            frame_chain,
+                            frame_chain_end,
+                            page_walk: memory.page_fault_trace.clone(),
+                        }
+                    });
                 let fault = fault.clone();
                 let original_record = memory.page_fault.clone();
-                let failure = if *deliveries_without_retirement >= MAX_DELIVERIES_WITHOUT_RETIREMENT
-                {
-                    Some(PagedCpl0ExceptionFailure::RepeatLimit)
+                let entry = if *deliveries_without_retirement >= MAX_DELIVERIES_WITHOUT_RETIREMENT {
+                    GuestExceptionEntry::Failed {
+                        failure: PagedCpl0ExceptionFailure::RepeatLimit,
+                        page_fault: false,
+                    }
                 } else {
-                    match &original_record {
-                        Some(record) if record.fault() == &fault => {
-                            match with_gated_cpl0_delivery(&mut memory, split_gate, |memory| {
-                                deliver_page_fault_cpl0_set(state, memory, record, context)
-                            })
-                            .unwrap_or_else(|cause| {
-                                Cpl0PageFaultDelivery::Aborted {
-                                    phase: Cpl0PageFaultDeliveryPhase::IdtGateRead,
-                                    cause,
-                                }
-                            }) {
-                                Cpl0PageFaultDelivery::Delivered { .. } => None,
-                                Cpl0PageFaultDelivery::Refused(reason) => {
-                                    Some(PagedCpl0ExceptionFailure::Refused(reason))
-                                }
-                                Cpl0PageFaultDelivery::Aborted { phase, cause } => {
-                                    Some(PagedCpl0ExceptionFailure::Aborted { phase, cause })
-                                }
-                            }
-                        }
-                        _ => Some(PagedCpl0ExceptionFailure::NoPageFaultRecord),
-                    }
+                    deliver_guest_exception(
+                        state,
+                        &mut memory,
+                        split_gate,
+                        &fault,
+                        original_record.as_ref(),
+                        context,
+                    )
                 };
-                match failure {
-                    None => {
-                        // S4-14h: a delivered `#PF` invalidates the translations of its linear
-                        // address (SDM Vol. 3A, "Invalidation of TLBs and Paging-Structure Caches",
-                        // cited from memory, not checked against the primary source). Under
-                        // `GuestOnly` the whole cache is dropped, which is always allowed; the
-                        // handler may repair the page tables without `INVLPG`.
-                        if let Some(cache) = cache {
-                            if guest_only {
-                                cache.flush_after_page_fault();
-                            } else {
-                                cache.sweep_guest_page_fault();
-                            }
-                        }
-                        delivered_exceptions += 1;
-                        delivered_page_faults += 1;
-                        if let Some((observations, faulting_context)) =
-                            execution_observations.as_deref_mut().zip(faulting_context)
-                        {
-                            if pending_post_iret.is_some() {
-                                observations.note_nested_delivery();
-                            }
-                            observations.record_page_fault(DeliveredPageFaultObservation {
-                                rip: original_record
-                                    .as_ref()
-                                    .map_or(instruction_rip, |record| record.saved_rip()),
-                                cr2: original_record
-                                    .as_ref()
-                                    .map_or(fault.linear_address.unwrap_or(0), |record| {
-                                        record.cr2_value()
-                                    }),
-                                error_code: fault.error_code.unwrap_or_default(),
-                                access: original_record.as_ref().map_or_else(
-                                    || "unknown".to_string(),
-                                    |record| format!("{:?}", record.access()),
-                                ),
-                                cpl: u8::from(cpl3) * 3,
-                                faulting_context,
-                            });
-                        }
-                        *deliveries_without_retirement += 1;
-                        if let Some(recorder) = checkpoints.as_deref_mut() {
-                            recorder.note_page_fault_delivered();
-                            recorder.note_page_fault_detail(
-                                original_record
-                                    .as_ref()
-                                    .map_or(fault.linear_address.unwrap_or(0), |record| {
-                                        record.cr2_value()
-                                    }),
-                                fault.error_code.unwrap_or_default(),
-                            );
-                        }
-                        if yield_after_delivery {
-                            break (PagedCpl0SetExit::Run(RunExit::StopRequested), None, None);
-                        }
-                        continue;
-                    }
-                    Some(failure) => {
-                        // `memory.memory_error` is the walker's classification of an access
-                        // made by the DELIVERY (IDT/GDT read, frame store); the faulting
-                        // instruction itself raised an architectural `#PF`, never a
-                        // non-architectural one. `page_fault` is the original record.
-                        break (
-                            PagedCpl0SetExit::ExceptionDeliveryFailed { fault, failure },
-                            original_record,
-                            memory.memory_error,
-                        );
+                // S4-14h: a `#PF` of the chain invalidates the translations of its linear address
+                // (SDM Vol. 3A, "Invalidation of TLBs and Paging-Structure Caches", cited from
+                // memory, not checked against the primary source). Under `GuestOnly` the whole
+                // cache is dropped, which is always allowed; the handler may repair the page tables
+                // without `INVLPG`.
+                if let GuestExceptionEntry::Delivered {
+                    page_fault: true, ..
+                }
+                | GuestExceptionEntry::Failed {
+                    page_fault: true, ..
+                } = &entry
+                    && let Some(cache) = cache
+                {
+                    if guest_only {
+                        cache.flush_after_page_fault();
+                    } else {
+                        cache.sweep_guest_page_fault();
                     }
                 }
-            }
-            // S4-38L9v: a guest `#GP(0)` (an instruction of the set refused with vector 13 and
-            // code 0, for example `RDMSR` of an MSR the set does not model) goes through the
-            // guest IDT gate of vector 13 when an IDT is loaded; the instruction did not retire.
-            // Without an IDT, and for any other code, the fault stays the stop it was.
-            if let Cpl0ProfileSetExit::Run(RunExit::Fault(fault)) = &done.exit
-                && fault.vector == 13
-                && fault.error_code == Some(0)
-                && state.idtr.is_some()
-            {
-                let fault = fault.clone();
-                let original_record = memory.page_fault.clone();
-                let failure = if *deliveries_without_retirement >= MAX_DELIVERIES_WITHOUT_RETIREMENT
-                {
-                    Some(PagedCpl0ExceptionFailure::RepeatLimit)
-                } else {
-                    match with_gated_cpl0_delivery(&mut memory, split_gate, |memory| {
-                        deliver_general_protection_cpl0_set(state, memory, &fault, context)
-                    })
-                    .unwrap_or_else(|cause| {
-                        Cpl0GeneralProtectionDelivery::Aborted {
-                            phase: Cpl0GeneralProtectionPhase::IdtGateRead,
-                            cause,
-                        }
-                    }) {
-                        Cpl0GeneralProtectionDelivery::Delivered { .. } => None,
-                        Cpl0GeneralProtectionDelivery::Refused(reason) => {
-                            Some(PagedCpl0ExceptionFailure::GeneralProtectionRefused(reason))
-                        }
-                        Cpl0GeneralProtectionDelivery::Aborted { phase, cause } => {
-                            Some(PagedCpl0ExceptionFailure::GeneralProtectionAborted {
-                                phase,
-                                cause,
-                            })
-                        }
-                    }
-                };
-                match failure {
-                    None => {
+                match entry {
+                    GuestExceptionEntry::Delivered { vector, .. } => {
                         delivered_exceptions += 1;
-                        delivered_general_protection_faults += 1;
-                        if ELF_COPY_ENABLED
-                            && let Some(observations) = execution_observations.as_deref_mut()
-                            && observations.tracks_elf_copy_counters()
-                        {
-                            observations.record_elf_copy_general_protection();
+                        // The `#PF` observations and checkpoint notes are those of a `#PF` of the
+                        // instruction that entered its own handler, as before S7-32 slice Q (a
+                        // `#PF` first and `#PF` delivered means no nested exception: Table 7-5 makes
+                        // a `#DF` of any second exception after a `#PF`).
+                        let plain_page_fault = vector == 14 && fault.vector == 14;
+                        if vector == 14 {
+                            delivered_page_faults += 1;
+                        }
+                        if vector == 13 {
+                            delivered_general_protection_faults += 1;
+                            if ELF_COPY_ENABLED
+                                && let Some(observations) = execution_observations.as_deref_mut()
+                                && observations.tracks_elf_copy_counters()
+                            {
+                                observations.record_elf_copy_general_protection();
+                            }
                         }
                         if pending_post_iret.is_some()
                             && let Some(observations) = execution_observations.as_deref_mut()
                         {
                             observations.note_nested_delivery();
                         }
+                        if plain_page_fault {
+                            if let Some((observations, faulting_context)) =
+                                execution_observations.as_deref_mut().zip(faulting_context)
+                            {
+                                observations.record_page_fault(DeliveredPageFaultObservation {
+                                    rip: original_record
+                                        .as_ref()
+                                        .map_or(instruction_rip, |record| record.saved_rip()),
+                                    cr2: original_record
+                                        .as_ref()
+                                        .map_or(fault.linear_address.unwrap_or(0), |record| {
+                                            record.cr2_value()
+                                        }),
+                                    error_code: fault.error_code.unwrap_or_default(),
+                                    access: original_record.as_ref().map_or_else(
+                                        || "unknown".to_string(),
+                                        |record| format!("{:?}", record.access()),
+                                    ),
+                                    cpl: u8::from(cpl3) * 3,
+                                    faulting_context,
+                                });
+                            }
+                            if let Some(recorder) = checkpoints.as_deref_mut() {
+                                recorder.note_page_fault_delivered();
+                                recorder.note_page_fault_detail(
+                                    original_record
+                                        .as_ref()
+                                        .map_or(fault.linear_address.unwrap_or(0), |record| {
+                                            record.cr2_value()
+                                        }),
+                                    fault.error_code.unwrap_or_default(),
+                                );
+                            }
+                        }
                         *deliveries_without_retirement += 1;
                         if yield_after_delivery {
                             break (PagedCpl0SetExit::Run(RunExit::StopRequested), None, None);
                         }
                         continue;
                     }
-                    Some(failure) => {
+                    GuestExceptionEntry::Failed { failure, .. } => {
+                        // `memory.memory_error` is the walker's classification of an access
+                        // made by the DELIVERY (IDT/GDT/TSS read, frame store); the faulting
+                        // instruction itself raised an architectural fault, never a
+                        // non-architectural one. `page_fault` is the original record.
                         break (
                             PagedCpl0SetExit::ExceptionDeliveryFailed { fault, failure },
                             original_record,
@@ -3901,6 +4101,45 @@ fn run_cpl0_set_loop_impl<
             &mut changes,
         ) {
             break (exit, page_fault, memory_error);
+        }
+        // S7-32 slice R (ISSUE-709): a retired change of CR0 (`MOV CR0` is `Advanced` in the set,
+        // not a translation context effect) rebuilds the walker snapshot before the next boundary,
+        // so the next access of this quantum already sees the new CR0.WP. SDM 325462-093US Vol. 3A
+        // §5.6.1 (the rights of a supervisor write depend on CR0.WP) and §5.10.2.2 (a TLB entry
+        // holds the AND of the R/W flags, not the decision): a new WP applies to the next access.
+        // No cache is flushed (§5.10.4.1: MOV CR0 must invalidate only when PG goes 1 -> 0): the
+        // fetch cache, the turbo contexts and the turbo TLB view of the general step are keyed by
+        // the whole snapshot, so the entries made under the old CR0 are never found under the new
+        // one. CR4 is not compared: the CR4 bits the policy lets change (PSE, PGE, DE, MCE,
+        // OSFXSR, OSXMMEXCPT) are not read by the walker, and the Windows kernel toggles PGE on
+        // every global TLB flush. `handle_set_exit` rebuilt the snapshot from the state itself on
+        // a CR3 or NXE change, so the comparison sees only a change of this step.
+        if state.cr0 != Some(paging.cr0()) {
+            let old_cr0 = paging.cr0();
+            paging = match Long64ProbeConfig::from_cpu_state(state, paging.cr3(), efer) {
+                Ok(paging) => paging,
+                // Not reachable: every CR0 of the set policy is a walker CR0 (tested).
+                Err(error) => {
+                    break (
+                        PagedCpl0SetExit::Configuration(error),
+                        page_fault,
+                        memory_error,
+                    );
+                }
+            };
+            if let Some(journal) = cr0_journal {
+                journal.record(cr0_journal_entry(
+                    journal,
+                    state,
+                    instruction_rip,
+                    cpl3,
+                    old_cr0,
+                    crate::cr0_journal::Cr0WriteOutcome::Changed { new: paging.cr0() },
+                    instructions_executed - quantum_base - result.instructions_executed,
+                    delivered_exceptions,
+                    irq.as_ref().map_or(0, |hook| hook.counters.irqs_delivered),
+                ));
+            }
         }
     };
     // S4-14i: the end of the call seals the cache with the context a continuing call is handed;
@@ -4631,33 +4870,24 @@ fn gate_acquisition_failure(cause: MemoryError) -> Cpl0ExternalInterruptDelivery
     }
 }
 
-/// Deliver a native instruction's already observed CPL0 fault without executing it again.
-/// As in the CPL0 set loop, only #PF with its walk record and #GP(0) enter the guest IDT.
-/// The caller holds exclusive guest RAM access. Running workers use their `HostSplitGate`.
-pub fn deliver_host_native_fault(
-    state: &mut LongModeState,
-    bus: &MachineBus,
-    paging: &Long64ProbeConfig,
-    context: AccessContext,
-    fault: &ArchitecturalFault,
-    page_fault: Option<&PageFaultRecord>,
-    consecutive: u64,
-    committed_write: impl FnMut(GuestPhysicalRange),
-) -> bool {
-    deliver_host_native_fault_gated(
-        state,
-        bus,
-        paging,
-        context,
-        fault,
-        page_fault,
-        consecutive,
-        None,
-        committed_write,
-    )
-    .unwrap_or(false)
+/// S7-32 slice Q: what [`deliver_host_native_fault_gated`] did with a native fault.
+#[derive(Debug, Eq, PartialEq)]
+pub enum NativeFaultDelivery {
+    /// The CPU entered the handler (also after nested exceptions or `#DF`).
+    Delivered,
+    /// Not delivered and nothing changed: the fault is the caller's stop (no IDT, the repeat limit,
+    /// a model refusal, or without a gate an aborted access).
+    NotDelivered,
+    /// A triple fault: the CPU entered shutdown (`activity = Shutdown`, CR2 of the last `#PF` of the
+    /// chain), the native counterpart of the set step's `PagedProbeExit::Shutdown`.
+    Shutdown,
 }
 
+/// Deliver a native instruction's already observed fault without executing it again, through the
+/// one delivery of the CPL0 set loop (S7-32 slice Q: every fault-class exception, nested
+/// exceptions, `#DF` and shutdown; a `#PF` needs its walk record). Without a gate the caller holds
+/// exclusive guest RAM access; running workers pass their `HostSplitGate`. `Err`: with a gate, an
+/// aborted access of the delivery (the CPU state is unchanged).
 pub(crate) fn deliver_host_native_fault_gated(
     state: &mut LongModeState,
     bus: &MachineBus,
@@ -4668,9 +4898,9 @@ pub(crate) fn deliver_host_native_fault_gated(
     consecutive: u64,
     gate: Option<&dyn crate::bus::SplitLockGate>,
     mut committed_write: impl FnMut(GuestPhysicalRange),
-) -> Result<bool, PagedCpl0ExceptionFailure> {
+) -> Result<NativeFaultDelivery, PagedCpl0ExceptionFailure> {
     if state.idtr.is_none() || consecutive >= MAX_DELIVERIES_WITHOUT_RETIREMENT {
-        return Ok(false);
+        return Ok(NativeFaultDelivery::NotDelivered);
     }
     let mut memory = set_loop_adapter(
         bus.physical_memory(),
@@ -4681,43 +4911,17 @@ pub(crate) fn deliver_host_native_fault_gated(
         None,
         None,
     );
-    match (fault.vector, fault.error_code) {
-        (14, _) => {
-            let Some(record) = page_fault.filter(|record| record.fault() == fault) else {
-                return Ok(false);
-            };
-            let delivery = with_gated_cpl0_delivery(&mut memory, gate, |memory| {
-                deliver_page_fault_cpl0_set(state, memory, record, context)
-            })
-            .unwrap_or_else(|cause| Cpl0PageFaultDelivery::Aborted {
-                phase: Cpl0PageFaultDeliveryPhase::IdtGateRead,
-                cause,
-            });
-            match delivery {
-                Cpl0PageFaultDelivery::Delivered { .. } => Ok(true),
-                Cpl0PageFaultDelivery::Aborted { phase, cause } if gate.is_some() => {
-                    Err(PagedCpl0ExceptionFailure::Aborted { phase, cause })
-                }
-                _ => Ok(false),
-            }
-        }
-        (13, Some(0)) => {
-            let delivery = with_gated_cpl0_delivery(&mut memory, gate, |memory| {
-                deliver_general_protection_cpl0_set(state, memory, fault, context)
-            })
-            .unwrap_or_else(|cause| Cpl0GeneralProtectionDelivery::Aborted {
-                phase: Cpl0GeneralProtectionPhase::IdtGateRead,
-                cause,
-            });
-            match delivery {
-                Cpl0GeneralProtectionDelivery::Delivered { .. } => Ok(true),
-                Cpl0GeneralProtectionDelivery::Aborted { phase, cause } if gate.is_some() => {
-                    Err(PagedCpl0ExceptionFailure::GeneralProtectionAborted { phase, cause })
-                }
-                _ => Ok(false),
-            }
-        }
-        _ => Ok(false),
+    match deliver_guest_exception(state, &mut memory, gate, fault, page_fault, context) {
+        GuestExceptionEntry::Delivered { .. } => Ok(NativeFaultDelivery::Delivered),
+        GuestExceptionEntry::Failed {
+            failure: PagedCpl0ExceptionFailure::TripleFault { .. },
+            ..
+        } => Ok(NativeFaultDelivery::Shutdown),
+        GuestExceptionEntry::Failed {
+            failure: failure @ PagedCpl0ExceptionFailure::Aborted { .. },
+            ..
+        } if gate.is_some() => Err(failure),
+        GuestExceptionEntry::Failed { .. } => Ok(NativeFaultDelivery::NotDelivered),
     }
 }
 
@@ -4746,6 +4950,35 @@ pub(crate) fn deliver_nmi_at_boundary(
     )
     .map(|(delivery, _, _)| delivery)
     .unwrap_or_else(gate_acquisition_failure)
+}
+
+/// One entry of the `MOV CR0` journal (S7-32 slice R): the run's counters are the journal's bases
+/// plus the counts of this call (`retired_in_quantum`: instructions of the current quantum before
+/// the journaled one).
+#[allow(clippy::too_many_arguments)]
+fn cr0_journal_entry(
+    journal: &crate::cr0_journal::Cr0Journal,
+    state: &LongModeState,
+    rip: u64,
+    cpl3: bool,
+    old: u64,
+    outcome: crate::cr0_journal::Cr0WriteOutcome,
+    retired_in_quantum: u64,
+    delivered_exceptions: u64,
+    interrupts_delivered: u64,
+) -> crate::cr0_journal::Cr0JournalEntry {
+    crate::cr0_journal::Cr0JournalEntry {
+        rip,
+        cpl: if cpl3 { 3 } else { 0 },
+        old,
+        outcome,
+        rax: state.gpr[od_isa::Register::Rax as usize],
+        rcx: state.gpr[od_isa::Register::Rcx as usize],
+        rdi: state.gpr[od_isa::Register::Rdi as usize],
+        retired: journal.retired_base() + retired_in_quantum,
+        exceptions_delivered: journal.exceptions_base() + delivered_exceptions,
+        interrupts_delivered,
+    }
 }
 
 /// What the set loop does with the exit of one set call: `None` continues with the next
@@ -6232,9 +6465,9 @@ impl<'a> PagedMovMemoryAdapter<'a> {
                 MemoryError::Architectural(record.fault().clone())
             }
             error @ TrackedAccessError::MmioBackend { .. } => {
-                let message = format!("tracked Long64 MMIO access failed: {error:?}");
+                let message = mmio_backend_error(&error);
                 self.memory_error = Some(error);
-                MemoryError::Backend(message)
+                message
             }
             error => {
                 let message = format!("tracked Long64 RAM access failed: {error:?}");
@@ -8500,6 +8733,67 @@ mod tests {
             callbacks,
             [range(0x1000), range(0x2000), range(0x3020), range(0x5000)]
         );
+    }
+
+    #[test]
+    fn s7_32_slice_r_write_rights_follow_cr0_wp_for_the_supervisor_only() {
+        // SDM 325462-093US Vol. 3A §5.6.1: a supervisor write needs R/W = 1 on the path only while
+        // WP = 1 (to a supervisor or, with SMAP = 0, a user page); a user write needs R/W = 1 and
+        // U/S = 1 whatever WP is. Error codes: P | W (3) for the supervisor, P | W | U (7) for the
+        // user. The PTE of `DATA_LINEAR` varies; the upper levels are P | R/W | U/S.
+        const WP: u64 = 1 << 16;
+        let cases = [
+            // (PTE, WP, user, expected error code or None for a completed write)
+            (0x9001, false, false, None),
+            (0x9001, true, false, Some(3)),
+            (0x9005, false, false, None),
+            (0x9005, true, false, Some(3)),
+            (0x9005, false, true, Some(7)),
+            (0x9005, true, true, Some(7)),
+            (0x9001, false, true, Some(7)),
+            (0x9007, false, true, None),
+            (0x9007, true, true, None),
+        ];
+        for (pte, wp, user, expected) in cases {
+            let label = format!("PTE {pte:#x}, WP {wp}, user {user}");
+            let mut bus = bus(pte);
+            let mut callback = |_| {};
+            let mut memory = adapter(&mut bus, &mut callback);
+            memory.paging =
+                Long64ProbeConfig::new(if wp { CR0 } else { CR0 & !WP }, ROOT, CR4, EFER).unwrap();
+            let context = if user { user_context() } else { context() };
+            let result = memory.write(
+                DATA_LINEAR,
+                context,
+                &0x5a5a_5a5a_5a5a_5a5au64.to_le_bytes(),
+            );
+            match expected {
+                None => {
+                    assert!(result.is_ok(), "{label}: {result:?}");
+                    drop(memory);
+                    let ram = bus.physical_memory();
+                    assert_eq!(
+                        ram.load_u64(GuestPhysicalAddress::new(0x9000)).unwrap(),
+                        0x5a5a_5a5a_5a5a_5a5a,
+                        "{label}"
+                    );
+                    assert_ne!(
+                        ram.load_u64(GuestPhysicalAddress::new(0x5000)).unwrap() & (1 << 6),
+                        0,
+                        "{label}: the dirty bit of the leaf"
+                    );
+                }
+                Some(code) => {
+                    assert!(
+                        matches!(result, Err(MemoryError::Architectural(_))),
+                        "{label}: {result:?}"
+                    );
+                    let record = memory.page_fault.take().expect("a #PF record");
+                    assert_eq!(record.fault().error_code, Some(code), "{label}");
+                    assert_eq!(record.fault().linear_address, Some(DATA_LINEAR), "{label}");
+                }
+            }
+        }
     }
 
     #[test]

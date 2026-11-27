@@ -3,7 +3,7 @@
 use super::LinuxCpl0SetMembers;
 use crate::vcpu::{BOOT_VCPU_INDEX, Vcpu};
 use od_isa::execute::{ControlRegisterPolicy, Cpl0ProfileSet, GuestFpState, MovCr3Long64V1};
-use od_isa::msr::MsrProfile;
+use od_isa::msr::{McaState, MsrProfile, MtrrState};
 use od_isa::{CliProfile, HaltProfile, StiProfile};
 use std::cell::{Cell, RefCell};
 use std::fmt::Arguments;
@@ -24,6 +24,8 @@ pub(super) struct LinuxVcpuCells {
     pat: Cell<u64>,
     misc_enable: Cell<u64>,
     bios_sign_id: Cell<u64>,
+    mtrr: Cell<MtrrState>,
+    mca: Cell<McaState>,
     fp: RefCell<GuestFpState>,
 }
 
@@ -43,8 +45,49 @@ impl LinuxVcpuCells {
             pat: Cell::new(vcpu.guest_pat),
             misc_enable: Cell::new(vcpu.guest_misc_enable),
             bios_sign_id: Cell::new(vcpu.guest_bios_sign_id),
+            mtrr: Cell::new(vcpu.guest_mtrr),
+            mca: Cell::new(vcpu.guest_mca),
             fp: RefCell::new(vcpu.guest_fp.clone()),
         }
+    }
+
+    /// Give every cell the value of the same cell of `other` (S7-32 slice S: the static coverage of
+    /// the set resets the cells before each sandbox step). `is_bsp` is not a cell and stays.
+    pub(super) fn assign(&self, other: &Self) {
+        self.efer.set(other.efer.get());
+        self.star.set(other.star.get());
+        self.lstar.set(other.lstar.get());
+        self.cstar.set(other.cstar.get());
+        self.sysenter_cs.set(other.sysenter_cs.get());
+        self.sysenter_esp.set(other.sysenter_esp.get());
+        self.sysenter_eip.set(other.sysenter_eip.get());
+        self.syscall_mask.set(other.syscall_mask.get());
+        self.kernel_gs_base.set(other.kernel_gs_base.get());
+        self.pat.set(other.pat.get());
+        self.misc_enable.set(other.misc_enable.get());
+        self.bios_sign_id.set(other.bios_sign_id.get());
+        self.mtrr.set(other.mtrr.get());
+        self.mca.set(other.mca.get());
+        self.fp.borrow_mut().clone_from(&other.fp.borrow());
+    }
+
+    /// The cells a caller seeds for a diagnostic step (S7-32 slice S, see
+    /// `UnifiedGuestCellSeed`): FP state, EFER and the SYSCALL MSRs.
+    pub(super) fn seed(
+        &self,
+        fp: &GuestFpState,
+        efer: u64,
+        star: u64,
+        lstar: u64,
+        cstar: u64,
+        syscall_mask: u64,
+    ) {
+        self.fp.borrow_mut().clone_from(fp);
+        self.efer.set(efer);
+        self.star.set(star);
+        self.lstar.set(lstar);
+        self.cstar.set(cstar);
+        self.syscall_mask.set(syscall_mask);
     }
 
     pub(super) fn commit(self, vcpu: &mut Vcpu) {
@@ -60,6 +103,8 @@ impl LinuxVcpuCells {
         vcpu.guest_pat = self.pat.into_inner();
         vcpu.guest_misc_enable = self.misc_enable.into_inner();
         vcpu.guest_bios_sign_id = self.bios_sign_id.into_inner();
+        vcpu.guest_mtrr = self.mtrr.into_inner();
+        vcpu.guest_mca = self.mca.into_inner();
         vcpu.guest_fp = self.fp.into_inner();
     }
 }
@@ -151,12 +196,15 @@ impl LinuxCpl0Profile {
         // S7-32 slice F: the Windows MSR file (IA32_PAT, IA32_MISC_ENABLE, IA32_TSC and read access
         // to the other MSR cells); it needs the other MSR members (checked at entry).
         // An MSR outside the modelled list stops the run (decision M1, ADR-0013: known gaps are
-        // stops), IA32_BIOS_SIGN_ID has its cell.
+        // stops), IA32_BIOS_SIGN_ID has its cell. S7-32 slice I: the MTRR and MCA files, which the
+        // Windows profile declares (CPUID.01H:EDX MTRR, MCA), have theirs.
         if members.msr_windows {
             set = set
                 .with_msr_windows(&cpu.pat, &cpu.misc_enable)
                 .with_msr_windows_unknown_as_stop()
-                .with_msr_bios_sign_id(&cpu.bios_sign_id);
+                .with_msr_bios_sign_id(&cpu.bios_sign_id)
+                .with_msr_mtrr(&cpu.mtrr)
+                .with_msr_mca(&cpu.mca);
             record_member(format_args!("msr:windows"));
         }
         if members.fp_state {

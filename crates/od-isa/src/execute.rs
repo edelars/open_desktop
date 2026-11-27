@@ -7,10 +7,10 @@ use crate::binary_float::{Binary32, Binary64, BinaryClass};
 use crate::cpuid::{CpuidProfile, CpuidResult};
 use crate::long_decode::{
     self, AddressBase, ArithmeticKind, BitKind, BitOffset, BitScanKind, ConditionCode, DecodeError,
-    FlagEffects, LockedRmwOp, LogicKind, MemoryOperand, OpcodeMap, Operand, Operation, Prefixes,
-    ShiftKind, Sse3PermuteKind, Sse3Source, Sse41FpKind, Sse41Kind, Sse41Operand, Sse128MoveKind,
-    SseFpArithKind, SseFpMiscKind, SseFpShape, SseLogicPermuteKind, Ssse3IntKind, canonical,
-    general_protection,
+    FlagEffects, FxsaveLayout, LockedRmwOp, LogicKind, MemoryOperand, OpcodeMap, Operand,
+    Operation, Prefixes, ShiftKind, Sse3PermuteKind, Sse3Source, Sse41FpKind, Sse41Kind,
+    Sse41Operand, Sse128MoveKind, SseFpArithKind, SseFpMiscKind, SseFpShape, SseLogicPermuteKind,
+    Ssse3IntKind, canonical, general_protection,
 };
 use crate::memory::{
     AccessContext, AccessKind, AccessOrigin, ArchitecturalFault, FenceKind, GuestMemory,
@@ -1849,6 +1849,64 @@ const FP_FEATURE_SSE: u32 = 1 << 25;
 const CR4_PSE: u64 = 1 << 4;
 /// CR4.PGE (bit 7), added to the CPL0 set policy in S4-38L7d.
 const CR4_PGE: u64 = 1 << 7;
+/// CR4.DE (bit 3), added to the CPL0 set policy in S7-32 slice I (SDM Vol. 3A "Control Registers",
+/// CR4.DE "Debugging Extensions"): with DE = 1 `MOV` to or from DR4/DR5 is #UD, with DE = 0 DR4/DR5
+/// alias DR6/DR7. I/O breakpoints (DR7 R/W = 10b), the other effect of DE, cannot occur: the set
+/// refuses to enable any breakpoint in DR7. Settable only while the set's CPUID member declares DE
+/// (CPUID.01H:EDX[2]).
+const CR4_DE: u64 = 1 << 3;
+/// CR4.MCE (bit 6), added to the CPL0 set policy in S7-32 slice I: enables the machine-check
+/// exception (#MC, vector 18). The model never raises #MC (no hardware error is modelled), so the
+/// bit is stored and has no other effect. Settable only while the CPUID member declares MCE
+/// (CPUID.01H:EDX[7]).
+const CR4_MCE: u64 = 1 << 6;
+/// CPUID.01H:EDX bit 2 (DE) and bit 7 (MCE), the features CR4.DE and CR4.MCE need declared, and
+/// bit 19 (CLFSH), which `CLFLUSH` needs declared (S7-32 slice I).
+const CPUID_LEAF1_EDX_DE: u32 = 1 << 2;
+const CPUID_LEAF1_EDX_MCE: u32 = 1 << 7;
+const CPUID_LEAF1_EDX_CLFSH: u32 = 1 << 19;
+/// CR0.NW (bit 29) and CR0.CD (bit 30), added to the CPL0 set policy in S7-32 slice I (SDM Vol. 3A
+/// "Control Registers" and "Preventing Caching"): cache control. The model has no caches and
+/// executes every access in program order, so the bits are stored and change nothing observable; a
+/// write with NW = 1 and CD = 0 is the architectural #GP(0) ([`cr0_write_is_gp`]). No CPUID feature
+/// gates them.
+const CR0_NW: u64 = 1 << 29;
+const CR0_CD: u64 = 1 << 30;
+/// CR0.WP (bit 16), free in the CPL0 set policy since S7-32 slice R (ISSUE-709). SDM 325462-093US
+/// Vol. 3A §2.5: "When set, inhibits supervisor-level procedures from writing into read-only pages;
+/// when clear, allows supervisor-level procedures to write into read-only pages (regardless of the
+/// U/S bit setting; see Section 5.1.3 and Section 5.6)". The set only stores it; the board walker
+/// reads it (`Long64ProbeConfig::write_protect`, the rights of Vol. 3A §5.6.1) and the set loop
+/// rebuilds the walker snapshot after any retired CR0 change. No CPUID feature gates it. §2.5 also
+/// says WP "cannot be cleared as long as CR4.CET = 1": the CR4 policy refuses CET (checked below at
+/// compile time), so that #GP(0) is unreachable; admitting CET needs it.
+const CR0_WP: u64 = 1 << 16;
+/// CR4.CET (bit 23): outside the CR4 policy of the set. Clearing CR0.WP is accepted only because of
+/// that (SDM Vol. 3A §2.5); admitting CET must add the #GP(0) of a WP clear while CET = 1.
+const CR4_CET: u64 = 1 << 23;
+// S7-32 slice R: the CR4 policy keeps CET out, which is what lets the CR0 policy accept a WP clear
+// without the #GP(0) of SDM Vol. 3A §2.5 ([`CR0_WP`]). Admitting CET breaks this build.
+const _: () =
+    assert!(!ControlRegisterPolicy::Cpl0BaseLong64V1.accepts_cr4(Cr4Profile::BASE | CR4_CET));
+
+/// S7-32 slice I: a CR0 value that `MOV CR0` refuses with #GP(0) before any policy check: NW set
+/// while CD is clear (SDM Vol. 2B "MOV—Move to/from Control Registers", 64-Bit Mode Exceptions:
+/// "an attempt to write invalid bit combinations in CR0 (such as ... setting the CD flag to 0 when
+/// the NW flag is set to 1)").
+const fn cr0_write_is_gp(value: u64) -> bool {
+    value & CR0_NW != 0 && value & CR0_CD == 0
+}
+
+/// S7-32 slice I: a CR4 value that `MOV CR4` refuses with #GP(0) before any policy check, and that
+/// the entry of the set refuses (`Cr4OutsidePolicy`): CR4.DE or CR4.MCE set while the CPUID member
+/// of the set (`leaf1_edx`, CPUID.01H:EDX; 0 without a member) does not declare the feature (SDM
+/// Vol. 2B "MOV—Move to/from Control Registers": #GP(0) on an attempt to set a reserved CR4 bit; a
+/// CR4 bit of a feature the processor does not report is reserved, Vol. 3A "Control Registers").
+/// Clearing them is always allowed.
+const fn cr4_sets_undeclared_feature(value: u64, leaf1_edx: u32) -> bool {
+    (value & CR4_DE != 0 && leaf1_edx & CPUID_LEAF1_EDX_DE == 0)
+        || (value & CR4_MCE != 0 && leaf1_edx & CPUID_LEAF1_EDX_MCE == 0)
+}
 
 /// The bounded mutable CR4 contract used by the S2-25b FP-init composition.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1885,22 +1943,34 @@ pub enum ControlRegisterPolicy {
 
 impl ControlRegisterPolicy {
     /// CR0 values of the CPL0 set: the `FpInitLong64V1` values, since S4-38L7f optionally with
-    /// AM (bit 18). `Cr0Profile::accepts` itself is unchanged for the per-register profiles.
+    /// AM (bit 18), since S7-32 slice I optionally with CD (bit 30) and NW (bit 29), since S7-32
+    /// slice R optionally without WP (bit 16, [`CR0_WP`]: the Windows kernel clears it at IRQL 15 to
+    /// write read-only pages and sets it back, ISSUE-709). The policy is
+    /// a mask only, checked at every step (`admits_state`); NW without CD, which the register
+    /// cannot hold, is refused by every `MOV CR0` (#GP(0), [`cr0_write_is_gp`]) and at the entry
+    /// of the set (`Cr0OutsidePolicy`). `Cr0Profile::accepts` itself is unchanged for the
+    /// per-register profiles.
     /// Clearing PE or PG while PG=1 in long mode is architecturally `#GP(0)` (from memory); the
     /// policy keeps it a conservative `Unsupported` (out-of-policy value, no state change).
     const fn accepts_cr0(self, value: u64) -> bool {
         match self {
-            Self::Cpl0BaseLong64V1 => Cr0Profile::FpInitLong64V1.accepts(value & !CR0_AM),
+            Self::Cpl0BaseLong64V1 => {
+                Cr0Profile::FpInitLong64V1.accepts((value | CR0_WP) & !(CR0_AM | CR0_CD | CR0_NW))
+            }
         }
     }
 
     /// CR4 values of the CPL0 set: PAE, optionally with OSFXSR/OSXMMEXCPT
-    /// (the `FpInitLong64V1` bits), since S4-38L7c PSE (bit 4) and since S4-38L7d PGE (bit 7).
+    /// (the `FpInitLong64V1` bits), since S4-38L7c PSE (bit 4), since S4-38L7d PGE (bit 7) and
+    /// since S7-32 slice I DE (bit 3) and MCE (bit 6). The policy is a mask only, checked at every
+    /// step; whether DE and MCE may be set also depends on the CPUID member
+    /// ([`cr4_sets_undeclared_feature`], checked by the writes and at the entry of the set).
     /// `Cr4Profile::accepts` itself is unchanged for the per-register profiles.
     const fn accepts_cr4(self, value: u64) -> bool {
         match self {
             Self::Cpl0BaseLong64V1 => {
-                value & !(CR4_PSE | CR4_PGE | (1 << 9) | (1 << 10)) == Cr4Profile::BASE
+                value & !(CR4_DE | CR4_PSE | CR4_MCE | CR4_PGE | (1 << 9) | (1 << 10))
+                    == Cr4Profile::BASE
             }
         }
     }
@@ -1963,7 +2033,8 @@ pub struct Cpl0ProfileSet<'a> {
     /// S2-26h: the Windows-boot MSR file; `(IA32_PAT cell, IA32_MISC_ENABLE cell)`.
     msr_windows: Option<(&'a Cell<u64>, &'a Cell<u64>)>,
     msr_windows_unknown_stop: bool,
-    msr_bios_sign_id: Option<&'a Cell<u64>>,
+    /// S7-32 slices F and I: IA32_BIOS_SIGN_ID and the MTRR and MCA files of the Windows member.
+    msr_files: WindowsMsrFiles<'a>,
     halt: Option<&'a crate::HaltProfile>,
     cpu_owned_cr3: bool,
     pio_u8: bool,
@@ -1998,7 +2069,11 @@ impl<'a> Cpl0ProfileSet<'a> {
             msr_apic_base: None,
             msr_windows: None,
             msr_windows_unknown_stop: false,
-            msr_bios_sign_id: None,
+            msr_files: WindowsMsrFiles {
+                bios_sign_id: None,
+                mtrr: None,
+                mca: None,
+            },
             halt: None,
             cpu_owned_cr3: false,
             pio_u8: false,
@@ -2266,7 +2341,11 @@ impl<'a> Cpl0ProfileSet<'a> {
     /// `#GP(0)`, a MISC_ENABLE bit the model lacks is `Unsupported`, both without a state change;
     /// SYSENTER_CS bits 63:32 are ignored on write and read as zero);
     /// `RDMSR` of IA32_TSC (`0x10`) returns the set's RDTSC source (`WRMSR 0x10` is a stop, S7-32);
-    /// `RDMSR` and `WRMSR` of any index outside the list are `#GP(0)`, and
+    /// since S7-32 slice T the read-only MSRs of [`crate::msr::windows_msr_read_only_value`] read
+    /// their value (`WRMSR` is `#GP(0)`) and the MSRs the virtual CPU does not have
+    /// ([`crate::msr::windows_msr_absent`]) are `#GP(0)` for both directions, also with
+    /// [`Self::with_msr_windows_unknown_as_stop`];
+    /// `RDMSR` and `WRMSR` of any other index outside the list are `#GP(0)`, and
     /// at CPL3 every `RDMSR`/`WRMSR` is `#GP(0)`. APIC_BASE, EFER, FS_BASE and GS_BASE keep the
     /// semantics of their own members. The CPUID MSR bit is not declared by this member (S2-57).
     pub const fn with_msr_windows(
@@ -2280,7 +2359,9 @@ impl<'a> Cpl0ProfileSet<'a> {
 
     /// S7-32 slice F (decision M1): with the Windows member, an `RDMSR`/`WRMSR` of an index outside
     /// the modelled list is an explicit stop (`Unsupported`, no state change) instead of the
-    /// architectural `#GP(0)`. ADR-0013 keeps known gaps as stops of a run: a Windows run must not
+    /// architectural `#GP(0)`. Since S7-32 slice T the indexes of
+    /// [`crate::msr::windows_msr_absent`] (rules R1/R2: MSRs the virtual CPU does not have) are
+    /// `#GP(0)` with this option too; the stop stays for the undecided ones. ADR-0013 keeps known gaps as stops of a run: a Windows run must not
     /// turn an MSR the model lacks into a guest fault the guest may swallow. The member without this
     /// option keeps `#GP(0)` (pinned by the S2-26h tests). The caller names the index from ECX and
     /// the direction from the opcode at RIP (`0F 32` read, `0F 30` write).
@@ -2296,7 +2377,32 @@ impl<'a> Cpl0ProfileSet<'a> {
     /// field remains zero following CPUID, no update is loaded"). A non-zero modelled revision
     /// would need `CPUID(1)` to load it from a board value; no such setter exists.
     pub const fn with_msr_bios_sign_id(mut self, cell: &'a Cell<u64>) -> Self {
-        self.msr_bios_sign_id = Some(cell);
+        self.msr_files.bios_sign_id = Some(cell);
+        self
+    }
+
+    /// S7-32 slice I: the MTRR file of the Windows member ([`crate::msr::MtrrState`]: IA32_MTRRCAP,
+    /// IA32_MTRR_DEF_TYPE, the variable pairs and the fixed-range MTRRs; SDM Vol. 3A "Memory Type
+    /// Range Registers (MTRRs)"). `RDMSR` returns the file's value, `WRMSR` follows
+    /// [`crate::msr::MtrrState::write`] (a reserved bit, a reserved memory type or a write to
+    /// IA32_MTRRCAP is #GP(0) without a change). The memory types have no effect on any access (no
+    /// caches are modelled). Without the cell an access to these indexes is a stop. The caller
+    /// binds it with a CPUID member that declares MTRR (CPUID.01H:EDX[12], the Windows profile);
+    /// the set does not check that pairing.
+    pub const fn with_msr_mtrr(mut self, cell: &'a Cell<crate::msr::MtrrState>) -> Self {
+        self.msr_files.mtrr = Some(cell);
+        self
+    }
+
+    /// S7-32 slice I: the MCA file of the Windows member ([`crate::msr::McaState`]: IA32_MCG_CAP,
+    /// IA32_MCG_STATUS and the banks' CTL/STATUS/ADDR/MISC; SDM Vol. 3B "Machine-Check MSRs").
+    /// `RDMSR` returns the file's value (STATUS/ADDR/MISC always 0: no error is ever logged),
+    /// `WRMSR` follows [`crate::msr::McaState::write`] (IA32_MCG_CAP, reserved MCG_STATUS bits and
+    /// a non-zero STATUS/ADDR/MISC are #GP(0) without a change). Without the cell an access to
+    /// these indexes is a stop. Bound with a CPUID member that declares MCA and MCE
+    /// (CPUID.01H:EDX[14], [7]).
+    pub const fn with_msr_mca(mut self, cell: &'a Cell<crate::msr::McaState>) -> Self {
+        self.msr_files.mca = Some(cell);
         self
     }
 
@@ -2387,6 +2493,13 @@ impl<'a> Cpl0ProfileSet<'a> {
     pub const fn with_fp_state(mut self, cell: &'a RefCell<GuestFpState>) -> Self {
         self.fp_state = Some(cell);
         self
+    }
+
+    /// S7-32: the FP member's cell (`with_fp_state`), `None` without the member. The turbo engine
+    /// of `od-machine` runs the SSE forms of its templates on the XMM registers of this cell
+    /// between the steps of the set (each step moves them into `state.sse` and back).
+    pub const fn fp_state(&self) -> Option<&'a RefCell<GuestFpState>> {
+        self.fp_state
     }
 
     /// S4-38L9e: admit the bare `INT3` (`CC`, no prefix, no REX) at CPL0 under Long64: the software
@@ -2753,6 +2866,16 @@ enum FxCr0GateControls {
     Restore(Fxrstor64Cr0Controls),
 }
 
+/// S7-32 slices F and I: the Windows member's MSRs that live in caller-owned cells beyond IA32_PAT
+/// and IA32_MISC_ENABLE: IA32_BIOS_SIGN_ID ([`Cpl0ProfileSet::with_msr_bios_sign_id`]) and the MTRR
+/// and MCA files ([`Cpl0ProfileSet::with_msr_mtrr`], [`Cpl0ProfileSet::with_msr_mca`]).
+#[derive(Clone, Copy, Debug)]
+struct WindowsMsrFiles<'a> {
+    bios_sign_id: Option<&'a Cell<u64>>,
+    mtrr: Option<&'a Cell<crate::msr::MtrrState>>,
+    mca: Option<&'a Cell<crate::msr::McaState>>,
+}
+
 /// S4-38L7ao/S4-38L7ap/S4-38L7aq/S4-38L7ar/S4-38L7as/S4-38L7at/S4-38L7au: the guest-owned write-only
 /// MSR cells of a set: the SYSCALL ones (IA32_STAR, IA32_LSTAR, IA32_CSTAR, IA32_SYSCALL_MASK),
 /// IA32_SYSENTER_CS, _ESP and _EIP, and IA32_KERNEL_GS_BASE.
@@ -2777,8 +2900,10 @@ struct GuestMsrCells<'a> {
     windows: Option<(&'a Cell<u64>, &'a Cell<u64>)>,
     /// S7-32 slice F: an index outside the Windows list is a stop instead of `#GP(0)`.
     windows_unknown_stop: bool,
-    /// S7-32 slice F: the IA32_BIOS_SIGN_ID cell of the Windows member.
-    bios_sign_id: Option<&'a Cell<u64>>,
+    /// S7-32 slices F and I: the IA32_BIOS_SIGN_ID cell and the MTRR and MCA files of the Windows
+    /// member, behind one reference: the profiles are passed to every step by value, so a new
+    /// file does not grow them.
+    files: &'a WindowsMsrFiles<'a>,
     /// S4-39e: the set carries `with_syscall`; `SYSCALL` consumes the EFER cell of the profiles
     /// and the STAR, LSTAR and SYSCALL_MASK cells above.
     syscall: bool,
@@ -21155,7 +21280,15 @@ fn step_paged_probe_mode<P: crate::PortIo>(
                     kind: LogicKind::Or,
                     ..
                 } => {
-                    // File metadata and path parsing combine word comparisons.
+                    // File metadata and path parsing combine word comparisons. S7-32 slice L:
+                    // `66 [REX] 09 /r` and `66 [REX] 0B /r` with two registers (OR r16, r16;
+                    // Intel SDM Vol. 2) for every register pair, like the dword and qword forms
+                    // above. Which registers the compiler gives a GUID or path comparison follows
+                    // the register allocation of the whole function (`get_info` changed it when
+                    // the FAT free-space scan was inlined); a list of exact pairs broke on that.
+                    // The two encodings are the same operation in either direction; here both
+                    // have a register source (the word OR with a memory source is the arm
+                    // above). Immediate word forms (`66 0D`, `66 81 /1`, `66 83 /1`) stay out.
                     matches!(
                         (instruction.opcode.byte, instruction.operand_size),
                         (0x08 | 0x0a | 0x80, OperandSize::Byte)
@@ -21163,26 +21296,8 @@ fn step_paged_probe_mode<P: crate::PortIo>(
                                 0x09 | 0x0b | 0x0d | 0x81 | 0x83,
                                 OperandSize::Dword | OperandSize::Qword
                             )
-                    ) || (instruction.opcode.byte == 0x09
-                        && instruction.operand_size == OperandSize::Word
-                        && match (instruction.prefixes.rex, source) {
-                            (Some(0x44), Operand::Register(src)) => {
-                                destination == RegisterView::low(Register::Rsi, OperandSize::Word)
-                                    && (src == RegisterView::low(Register::R11, OperandSize::Word)
-                                        || src
-                                            == RegisterView::low(Register::R10, OperandSize::Word))
-                            }
-                            (Some(0x45), Operand::Register(src)) => {
-                                (destination == RegisterView::low(Register::R15, OperandSize::Word)
-                                    && src == RegisterView::low(Register::R14, OperandSize::Word))
-                                    || (instruction.length == 4
-                                        && destination
-                                            == RegisterView::low(Register::R12, OperandSize::Word)
-                                        && src
-                                            == RegisterView::low(Register::R15, OperandSize::Word))
-                            }
-                            _ => false,
-                        })
+                            | (0x09 | 0x0b, OperandSize::Word)
+                    )
                 }
                 Operation::Arithmetic {
                     kind: ArithmeticKind::Add,
@@ -21764,7 +21879,7 @@ fn step_paged_probe_mode<P: crate::PortIo>(
                 | ArithmeticKind::Inc
                 | ArithmeticKind::Dec),
             dst: Operand::Memory(destination),
-            src: source @ (Operand::Register(_) | Operand::Immediate(0 | 1 | 2 | 9 | 0x20)),
+            src: source @ (Operand::Register(_) | Operand::Immediate(_)),
         } if firmware_boot_profile
             && instruction.opcode.map == OpcodeMap::Primary
             && match (kind, source, instruction.operand_size) {
@@ -21773,53 +21888,21 @@ fn step_paged_probe_mode<P: crate::PortIo>(
                     Operand::Register(_),
                     OperandSize::Dword | OperandSize::Qword,
                 ) => instruction.opcode.byte == 0x01,
-                (ArithmeticKind::Adc, Operand::Immediate(0), OperandSize::Qword) => {
-                    // Partition enumeration and firmware SHA-384 count with carry.
-                    instruction.opcode.byte == 0x83
-                }
-                (ArithmeticKind::Add, Operand::Immediate(1), OperandSize::Qword) => {
-                    // SHA-384 increments the low word of its block count for a buffered block.
-                    instruction.opcode.byte == 0x83
-                        && instruction.length == 9
-                        && instruction.prefixes.rex == Some(0x48)
-                        && destination.base == AddressBase::Register(Register::Rsp)
-                        && destination.index.is_none()
-                        && destination.scale == 1
-                        && matches!(destination.displacement, 0xf0 | 0x1c0)
-                }
-                (ArithmeticKind::Add, Operand::Immediate(9), OperandSize::Qword) => {
-                    // Current firmware advances its default-variable iterator in a stack slot.
-                    instruction.opcode.byte == 0x83
-                        && instruction.length == 6
-                        && instruction.prefixes.rex == Some(0x48)
-                        && destination.base == AddressBase::Register(Register::Rsp)
-                        && destination.index.is_none()
-                        && destination.scale == 1
-                        && matches!(destination.displacement, 0x10 | 0x38)
-                }
-                (ArithmeticKind::Add, Operand::Immediate(2), OperandSize::Qword) => {
-                    // LoadImage counts the fixup and protected source regions for a caller buffer.
-                    instruction.opcode.byte == 0x83
-                        && instruction.length == 9
-                        && instruction.prefixes.rex == Some(0x48)
-                        && destination.base == AddressBase::Register(Register::Rsp)
-                        && destination.index.is_none()
-                        && destination.scale == 1
-                        && matches!(destination.displacement, 0xc0 | 0xc8)
-                }
-                (ArithmeticKind::Add, Operand::Immediate(0x20), size) => {
-                    // FAT directory traversal updates the sector and logical cursors in place.
-                    instruction.opcode.byte == 0x83
-                        && instruction.length == 5
-                        && destination.base == AddressBase::Register(Register::R14)
-                        && destination.index.is_none()
-                        && destination.scale == 1
-                        && matches!(
-                            (size, instruction.prefixes.rex, destination.displacement),
-                            (OperandSize::Dword, Some(0x41), 0x28)
-                                | (OperandSize::Qword, Some(0x49), 0x30)
-                        )
-                }
+                // ISSUE-696: `83 /0`, `83 /2` and `83 /5` ib (ADD, ADC and SUB r/m32 or, with
+                // REX.W, r/m64 and the sign-extended imm8; Intel SDM Vol. 2) at any memory
+                // addressing and any imm8. The ROM keeps counters and cursors in stack slots and
+                // structure fields, whose displacement and constant follow its code and data
+                // layout (FAT directory cursor, SHA-384 block count, LoadImage regions, the
+                // default-variable iterator); a list of exact tuples broke on each such change.
+                // S7-32 slice L: the same three operations with `81 /0, /2, /5 id` (imm32,
+                // sign-extended to 64 bits with REX.W). The encoding follows only the constant:
+                // the FAT free-space scan steps its window counter by -0x200, which does not fit
+                // an imm8. Word (`66`) and byte (`80`) widths and the other selectors stay out.
+                (
+                    ArithmeticKind::Add | ArithmeticKind::Adc | ArithmeticKind::Sub,
+                    Operand::Immediate(_),
+                    OperandSize::Dword | OperandSize::Qword,
+                ) => matches!(instruction.opcode.byte, 0x81 | 0x83),
                 (ArithmeticKind::Sub, Operand::Register(_), OperandSize::Qword) => {
                     instruction.opcode.byte == 0x29
                 }
@@ -22158,20 +22241,18 @@ fn step_paged_probe_mode<P: crate::PortIo>(
                     (
                         OpcodeMap::Escape0f,
                         Operation::Extend {
-                            dst,
                             src: Operand::Memory(source),
                             signed: true,
+                            ..
                         },
                     ) => {
-                        // The FAT short-name decoder uses the sign bit of an OEM byte.
+                        // The FAT short-name decoder and `get_info` use the sign bit of an OEM
+                        // byte. ISSUE-696: `[REX] 0F BE /r` (MOVSX r32, m8) at any memory
+                        // addressing, like the dword MOVZX above: the stack slot of the
+                        // short-name buffer moved with the layout of `DirectoryCursor::next`.
                         instruction.opcode.byte == 0xbe
-                            && instruction.prefixes == Prefixes::default()
-                            && dst == RegisterView::low(Register::Rdx, OperandSize::Dword)
+                            && instruction.operand_size == OperandSize::Dword
                             && source.size == OperandSize::Byte
-                            && source.base == AddressBase::Register(Register::Rsp)
-                            && source.index == Some(Register::Rax)
-                            && source.scale == 1
-                            && source.displacement == 0x40
                     }
                     (
                         OpcodeMap::Escape0f,
@@ -31002,12 +31083,18 @@ pub fn run_with_cpl3_profile_set(
             // S2-39: with the FP member the general SSE/SSE2 forms of the CPL0 set run at CPL3 too, on the same
             // `state.sse` (see `cpl3_sse_set_form`); the step decides each of them, the MMX forms and the
             // others stay `Unsupported` there.
+            // S7-32 slice I: `CLFLUSH m8` too, which the SDM allows at every privilege level
+            // ("CLFLUSH": not a privileged instruction); its byte-read access check is a user
+            // access here, so a supervisor page is the #PF of a user read, and without CLFSH in the
+            // CPUID member it is #UD (the step). It is tested after the allow-list (only on its
+            // refusal path), so the admission of the other forms costs nothing more.
             if !cpl3_allows(
                 &instruction,
                 set.syscall,
                 lea_modrm_selects_sib(memory, state.rip, config.context, &instruction),
                 set.msr_windows.is_some(),
             ) && !(set.fp_state.is_some() && cpl3_sse_set_form(&instruction))
+                && !matches!(instruction.operation, Operation::Clflush { .. })
             {
                 return Ok(Cpl0ProfileSetResult {
                     exit: Cpl0ProfileSetExit::Run(RunExit::Unsupported {
@@ -34302,11 +34389,15 @@ fn run_cpl0_profile_set_inner<M: GuestMemory>(
         });
     }
     let cr0 = state.cr0.ok_or(Error::Cr0Missing)?;
-    if !set.policy.accepts_cr0(cr0) {
+    // S7-32 slice I: NW without CD is not a CR0 the register can hold (the writes refuse it).
+    if !set.policy.accepts_cr0(cr0) || cr0_write_is_gp(cr0) {
         return Err(Error::Cr0OutsidePolicy { value: cr0 });
     }
     let cr4 = state.cr4.ok_or(Error::Cr4Missing)?;
-    if !set.policy.accepts_cr4(cr4) {
+    // S7-32 slice I: CR4.DE/MCE only with the CPUID feature, also when the CR4 comes from outside
+    // the set (e.g. `ProtectedCpu::into_long_mode`, which does not check CR4 against CPUID).
+    let leaf1_edx = set.cpuid.map_or(0, |selection| selection.query(1, 0).edx);
+    if !set.policy.accepts_cr4(cr4) || cr4_sets_undeclared_feature(cr4, leaf1_edx) {
         return Err(Error::Cr4OutsidePolicy { value: cr4 });
     }
     if set.cpu_owned_cr3 {
@@ -34450,7 +34541,7 @@ fn run_cpl0_profile_set_inner<M: GuestMemory>(
                     apic_base: set.msr_apic_base,
                     windows: set.msr_windows,
                     windows_unknown_stop: set.msr_windows_unknown_stop,
-                    bios_sign_id: set.msr_bios_sign_id,
+                    files: &set.msr_files,
                     syscall: set.syscall,
                 })
             } else {
@@ -41922,6 +42013,35 @@ fn execute_sysret(
     StepOutcome::Advanced
 }
 
+/// S7-32 slice I: the outcome of one access to a cell-held MSR file (MTRR, MCA).
+enum MsrFileAccess {
+    /// `RDMSR`: the value for EDX:EAX.
+    Read(u64),
+    /// `WRMSR`: the file's decision; the cell changed only on `Accept`.
+    Written(crate::msr::MsrWrite),
+}
+
+/// S7-32 slice I: `RDMSR` (`write = None`) or `WRMSR` of `index` on the file in `cell`, through the
+/// file's own `read`/`write` rules. The cell takes the new file only when the write is accepted.
+/// `None` when the file does not hold the index.
+fn msr_file_access<F: Copy>(
+    cell: &Cell<F>,
+    index: u32,
+    write: Option<u64>,
+    read_file: fn(&F, u32) -> Option<u64>,
+    write_file: fn(&mut F, u32, u64) -> Option<crate::msr::MsrWrite>,
+) -> Option<MsrFileAccess> {
+    let mut file = cell.get();
+    let Some(value) = write else {
+        return read_file(&file, index).map(MsrFileAccess::Read);
+    };
+    let written = write_file(&mut file, index, value)?;
+    if written == crate::msr::MsrWrite::Accept {
+        cell.set(file);
+    }
+    Some(MsrFileAccess::Written(written))
+}
+
 #[inline(always)]
 fn step_configured(
     state: &mut LongModeState,
@@ -48037,7 +48157,9 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
     }
 
     // S2-32c: FNSTENV, FNSAVE and FRSTOR are exempt: none of them updates FIP/FCS/FDP/FDS from the
-    // instruction, each defines the selectors itself (saved, cleared, loaded).
+    // instruction, each defines the selectors itself (saved, cleared, loaded). S7-32 slice S: and
+    // FNSTSW AX, an x87 control instruction that leaves the pointers and the opcode register as they
+    // are (Intel SDM Vol. 1 §8.1.8), so the represented selectors are neither read nor changed.
     if instruction.opcode.map == long_decode::OpcodeMap::Primary
         && (0xd8..=0xdf).contains(&instruction.opcode.byte)
         && !matches!(
@@ -48046,6 +48168,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                 | Operation::FnsaveRax
                 | Operation::FrstorRax
                 | Operation::FldenvRax
+                | Operation::FnstswAx
         )
         && state
             .x87
@@ -48134,6 +48257,8 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
     // S4-38L9d/E, S4-39f22 and S6-22 ISSUE-578: the FP member of the CPL0 set owns `FNINIT`, the
     // plain `FXSAVE` and the exact `FXSAVE64`/`FXRSTOR64` kernel forms; its state lives in the
     // member's cell, so these operations never reach the `state.x87`/`state.sse` paths below.
+    // S7-32 W4: and every other memory form of FXSAVE/FXRSTOR (`Fxsave`/`Fxrstor`), FNCLEX,
+    // FFREE ST(i), FILD m32int and FNSAVE at any memory operand (the Windows kernel's FXRSTOR probe).
     if let Some(fp_cell) = fp_cpl0
         && control_policy.is_some()
         && matches!(
@@ -48146,6 +48271,14 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                 | Operation::Fxrstor64RbxDisp8(_)
                 | Operation::Fxrstor64RipRelative(_)
                 | Operation::Fxrstor64Rdi(_)
+                | Operation::Fxsave { .. }
+                | Operation::Fxrstor { .. }
+                | Operation::Fnclex
+                | Operation::FfreeSti { .. }
+                | Operation::FildM32IntRax
+                | Operation::FildM32Int { .. }
+                | Operation::FnsaveRax
+                | Operation::FnsaveMemory { .. }
                 | Operation::FnstswM16 { .. }
                 | Operation::FnstcwM16 { .. }
                 | Operation::LdmxcsrMemory { .. }
@@ -48318,8 +48451,10 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             }
             let value = state.gpr[src as usize];
             // Long mode cannot clear CR4.PAE (SDM Vol. 3 §4.1.2, from memory):
-            // #GP(0), no state change.
-            if value & Cr4Profile::BASE == 0 {
+            // #GP(0), no state change. S7-32 slice I: so is setting DE or MCE without the
+            // CPUID feature.
+            let leaf1_edx = cpuid_profile.map_or(0, |selection| selection.query(1, 0).edx);
+            if value & Cr4Profile::BASE == 0 || cr4_sets_undeclared_feature(value, leaf1_edx) {
                 return Ok(StepOutcome::Fault(ArchitecturalFault {
                     vector: 13,
                     error_code: Some(0),
@@ -48342,7 +48477,14 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             let is_cr0 = instruction.operation == Operation::WriteCr0;
             // S2-25: the Long64 profiles run with IA-32e active (LMA = 1); clearing CR4.PAE then
             // is #GP(0) with no state change (SDM Vol. 3A §12.8.5), as for `MOV CR4, r64` below.
-            if !is_cr0 && value & Cr4Profile::BASE == 0 {
+            // S7-32 slice I: so are CR0.NW without CD and CR4.DE/MCE without the CPUID feature.
+            let gp = if is_cr0 {
+                cr0_write_is_gp(value)
+            } else {
+                let leaf1_edx = cpuid_profile.map_or(0, |selection| selection.query(1, 0).edx);
+                value & Cr4Profile::BASE == 0 || cr4_sets_undeclared_feature(value, leaf1_edx)
+            };
+            if gp {
                 return Ok(StepOutcome::Fault(ArchitecturalFault {
                     vector: 13,
                     error_code: Some(0),
@@ -48383,7 +48525,18 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                 && instruction.operand_size == OperandSize::Qword
                 && instruction.address_size == OperandSize::Qword;
             let value = state.gpr[Register::Rdi as usize];
-            if !exact_form || !policy.accepts_cr0(value) {
+            if !exact_form {
+                return Ok(StepOutcome::Unsupported { opcode: 0x22 });
+            }
+            // S7-32 slice I: NW without CD is #GP(0) (SDM MOV CR), before the policy.
+            if cr0_write_is_gp(value) {
+                return Ok(StepOutcome::Fault(ArchitecturalFault {
+                    vector: 13,
+                    error_code: Some(0),
+                    linear_address: None,
+                }));
+            }
+            if !policy.accepts_cr0(value) {
                 return Ok(StepOutcome::Unsupported { opcode: 0x22 });
             }
             state.cr0 = Some(value);
@@ -48584,6 +48737,14 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             let value = state.gpr[src as usize];
             match cr {
                 0 => {
+                    // S7-32 slice I: NW without CD is #GP(0) (SDM MOV CR), before the policy.
+                    if cr0_write_is_gp(value) {
+                        return Ok(StepOutcome::Fault(ArchitecturalFault {
+                            vector: 13,
+                            error_code: Some(0),
+                            linear_address: None,
+                        }));
+                    }
                     if !policy.accepts_cr0(value) {
                         return Ok(StepOutcome::Unsupported { opcode: 0x22 });
                     }
@@ -48614,7 +48775,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         // value (DR0..DR3 0, DR6 0xFFFF0FF0, DR7 0x400; SDM Vol. 3A Table 10-1). CPL > 0 was
         // refused with #GP(0) above; DR7.GD (#DB) is never set (MOV DR7 refuses it).
         Operation::ReadDebugRegister { index, dst } if control_policy.is_some() => {
-            let cr4_de = state.cr4.is_some_and(|cr4| cr4 & (1 << 3) != 0);
+            let cr4_de = state.cr4.is_some_and(|cr4| cr4 & CR4_DE != 0);
             let index = match index {
                 4 | 5 if cr4_de => {
                     return Ok(StepOutcome::Fault(ArchitecturalFault {
@@ -48981,6 +49142,13 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             let tdx_read = instruction.operation == Operation::ReadMsr
                 && msr_index == 0x87
                 && cells.tdx_keyid_partitioning_read;
+            // S7-32 slice T, rules R1/R2 (ADR-0013 addendum «срез T»): an MSR the virtual CPU does not
+            // have — its CPUID condition is not declared, or no SDM table gives it to 06_9CH — is
+            // `#GP(0)` for `RDMSR` and `WRMSR` (Vol. 2B RDMSR/WRMSR: «a reserved or unimplemented MSR
+            // address»), not a stop. Every other unknown index stays a stop (M1).
+            if crate::msr::windows_msr_absent(msr_index) {
+                return gp0();
+            }
             if !crate::msr::windows_msr_is_known(msr_index) && !tdx_read {
                 if cells.windows_unknown_stop {
                     return Ok(StepOutcome::Unsupported {
@@ -49001,10 +49169,22 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                 state.rip = next_rip;
                 return Ok(StepOutcome::Advanced);
             }
+            // S7-32 slice T, rule R3: the read-only MSRs of the Tremont set the member models
+            // (package C-state residency, RAPL units and energy status): `RDMSR` reads the value,
+            // `WRMSR` is #GP(0) (R/O in SDM Vol. 4, as IA32_PLATFORM_ID).
+            if let Some(value) = crate::msr::windows_msr_read_only_value(msr_index) {
+                if instruction.operation != Operation::ReadMsr {
+                    return gp0();
+                }
+                state.gpr[Register::Rax as usize] = value & 0xffff_ffff;
+                state.gpr[Register::Rdx as usize] = value >> 32;
+                state.rip = next_rip;
+                return Ok(StepOutcome::Advanced);
+            }
             // S7-32 slice F: IA32_BIOS_SIGN_ID (8BH) reads and writes its cell; without the cell
             // (a set without `with_msr_bios_sign_id`) the access is a stop.
             if msr_index == crate::msr::IA32_BIOS_SIGN_ID {
-                let Some(cell) = cells.bios_sign_id else {
+                let Some(cell) = cells.files.bios_sign_id else {
                     return Ok(StepOutcome::Unsupported {
                         opcode: instruction.opcode.byte,
                     });
@@ -49016,6 +49196,55 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                 } else {
                     // Bits 31:0 are reserved (SDM Vol. 4 Table 2-2, 8BH): only EDX is kept.
                     cell.set(u64::from(state.gpr[Register::Rdx as usize] as u32) << 32);
+                }
+                state.rip = next_rip;
+                return Ok(StepOutcome::Advanced);
+            }
+            // S7-32 slice I: the MTRR and MCA files (SDM Vol. 3A "MTRRs", Vol. 3B "Machine-Check
+            // MSRs"). Each file decides its own reads and writes; without its cell the access is a
+            // stop.
+            let write = (instruction.operation == Operation::WriteMsr).then(|| {
+                (u64::from(state.gpr[Register::Rdx as usize] as u32) << 32)
+                    | u64::from(state.gpr[Register::Rax as usize] as u32)
+            });
+            let file_access = if crate::msr::MtrrState::handles(msr_index) {
+                Some(cells.files.mtrr.and_then(|cell| {
+                    msr_file_access(
+                        cell,
+                        msr_index,
+                        write,
+                        crate::msr::MtrrState::read,
+                        crate::msr::MtrrState::write,
+                    )
+                }))
+            } else if crate::msr::McaState::handles(msr_index) {
+                Some(cells.files.mca.and_then(|cell| {
+                    msr_file_access(
+                        cell,
+                        msr_index,
+                        write,
+                        crate::msr::McaState::read,
+                        crate::msr::McaState::write,
+                    )
+                }))
+            } else {
+                None
+            };
+            if let Some(access) = file_access {
+                match access {
+                    Some(MsrFileAccess::Read(value)) => {
+                        state.gpr[Register::Rax as usize] = u64::from(value as u32);
+                        state.gpr[Register::Rdx as usize] = value >> 32;
+                    }
+                    Some(MsrFileAccess::Written(crate::msr::MsrWrite::Accept)) => {}
+                    Some(MsrFileAccess::Written(crate::msr::MsrWrite::GeneralProtection)) => {
+                        return gp0();
+                    }
+                    None => {
+                        return Ok(StepOutcome::Unsupported {
+                            opcode: instruction.opcode.byte,
+                        });
+                    }
                 }
                 state.rip = next_rip;
                 return Ok(StepOutcome::Advanced);
@@ -49362,19 +49591,18 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         state.rip = next_rip;
         return Ok(StepOutcome::Advanced);
     }
-    if matches!(instruction.operation, Operation::RepScas { .. })
-        && (state.rflags & crate::ARITHMETIC_FLAGS != (crate::PF | crate::ZF)
-            || *rflags_defined & crate::ARITHMETIC_FLAGS != crate::ARITHMETIC_FLAGS)
-    {
-        return Ok(StepOutcome::Unsupported {
-            opcode: instruction.opcode.byte,
-        });
-    }
-    // S7-31c: the CPL0 profile set runs `REPE CMPS` from any arithmetic-flag state (the stub of
-    // the Ubuntu kernel runs `F3 A6` after arbitrary code, and a zero count leaves the flags
-    // as they are); every other path keeps the exact entry gate PF|ZF, all six defined.
+    // S7-31c (`REPE CMPS`) and S7-32 slice P (`REPE SCAS`, ISSUE-704): the CPL0 profile set runs
+    // both from any arithmetic-flag state. Intel SDM Vol. 2B, REPE/REPZ: "The ZF flag does not
+    // require initialization because both the CMPS and SCAS instructions affect the ZF flag
+    // according to the results of the comparisons they make"; with a zero count no comparison
+    // runs and the flags stay as they are. The stub of the Ubuntu kernel runs `F3 A6` and the
+    // Windows kernel's `RtlCompareMemoryUlong` runs `F3 AF` after arbitrary code. Every other
+    // path keeps the exact entry gate PF|ZF, all six defined.
     if control_policy.is_none()
-        && matches!(instruction.operation, Operation::RepCmps { .. })
+        && matches!(
+            instruction.operation,
+            Operation::RepScas { .. } | Operation::RepCmps { .. }
+        )
         && (state.rflags & crate::ARITHMETIC_FLAGS != (crate::PF | crate::ZF)
             || *rflags_defined & crate::ARITHMETIC_FLAGS != crate::ARITHMETIC_FLAGS)
     {
@@ -51138,8 +51366,6 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::OutImm8Al { .. }
         | Operation::InDx { .. }
         | Operation::OutDx { .. }
-        // S6-08 currently admits LOOP for corpus boundary validation only.
-        | Operation::Loop { .. }
         // S4-38L9e: INT3 commits in its own gated path before this point.
         | Operation::Int3
         // ISSUE-578: FWAIT is owned only by the CPL0 FP-state member.
@@ -53045,56 +53271,23 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                         && instruction.prefixes.rex.is_some_and(|rex| rex & 8 != 0)
                         && size == OperandSize::Qword))
         }
-        Operation::RepScas { size } => {
-            instruction.opcode.map == OpcodeMap::Primary
-                && instruction.prefixes.group1 == Some(0xf3)
-                && instruction.prefixes.segment.is_none()
-                && if instruction.opcode.byte == 0xae {
-                    ((instruction.length == 2
-                        && instruction.prefixes
-                            == (Prefixes {
-                                group1: Some(0xf3),
-                                ..Prefixes::default()
-                            })
-                        && instruction.address_size == OperandSize::Qword)
-                        || (instruction.length == 3
-                            && instruction.prefixes
-                                == (Prefixes {
-                                    group1: Some(0xf3),
-                                    address_override: true,
-                                    ..Prefixes::default()
-                                })
-                            && instruction.address_size == OperandSize::Dword))
-                        && size == OperandSize::Byte
-                } else if instruction.opcode.byte == 0xaf {
-                    instruction.prefixes.rex.is_none_or(|rex| rex & 8 != 0)
-                        && if instruction.address_size == OperandSize::Dword {
-                            match (
-                                instruction.length,
-                                instruction.prefixes.operand_override,
-                                instruction.prefixes.rex,
-                            ) {
-                                (3 | 4, false, None) => size == OperandSize::Dword,
-                                (4 | 5, true, None) => size == OperandSize::Word,
-                                (4, false, Some(0x48..=0x4f)) | (5, true, Some(0x48..=0x4f)) => {
-                                    size == OperandSize::Qword
-                                }
-                                _ => false,
-                            }
-                        } else {
-                            !instruction.prefixes.address_override
-                                && size
-                                    == if instruction.prefixes.rex.is_some_and(|rex| rex & 8 != 0) {
-                                        OperandSize::Qword
-                                    } else if instruction.prefixes.operand_override {
-                                        OperandSize::Word
-                                    } else {
-                                        OperandSize::Dword
-                                    }
-                        }
-                } else {
-                    false
-                }
+        Operation::RepScas { size } => rep_scas_admitted(&instruction, size, 0xf3),
+        // S7-32 slice S (ISSUE-713): LOOP/LOOPE/LOOPNE/JRCXZ (the decoder admits only the bare and
+        // the `67` forms) only in the CPL0 set at CPL0; before the slice LOOP was a decode-only
+        // form (S6-08) and refused everywhere, as it still is outside the set and at CPL3.
+        Operation::Loop { .. }
+        | Operation::Loope { .. }
+        | Operation::Loopne { .. }
+        | Operation::Jrcxz { .. } => {
+            control_policy.is_some() && context.privilege == PrivilegeLevel::Ring0
+        }
+        // S7-32 slice S: REPNE SCAS only in the CPL0 set and at CPL0 (CPL3 is ADR-0023). The CPL
+        // check is a backstop: at CPL3 an earlier gate of the set refuses the form first.
+        Operation::RepneScas { size } => {
+            control_policy.is_some()
+                && context.privilege == PrivilegeLevel::Ring0
+                && instruction.address_size == OperandSize::Qword
+                && rep_scas_admitted(&instruction, size, 0xf2)
         }
         Operation::RepCmps { size } => {
             instruction.opcode.map == OpcodeMap::Primary
@@ -53310,8 +53503,11 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                 && instruction.operand_size == destination.size
                 && matches!(destination.size, OperandSize::Word | OperandSize::Qword)
         }
-        Operation::RepneScasbAddr32 => false,
-        Operation::RepneScasWdqAddr32 { .. } => false,
+        // S7-32 slice S: the `67` REPNE SCAS spellings (the decoder checked the form) run in the CPL0
+        // set at CPL0; elsewhere they stay refused (`run_with_rep_continuation` takes them).
+        Operation::RepneScasbAddr32 | Operation::RepneScasWdqAddr32 { .. } => {
+            control_policy.is_some() && context.privilege == PrivilegeLevel::Ring0
+        }
         Operation::RepneCmpsbAddr32 | Operation::RepneCmpsWdqAddr32 { .. } => false,
         Operation::MulsdRegister { .. } => false,
         Operation::PminubMemory { .. } => false,
@@ -53322,6 +53518,12 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::Fxsave64R12(_)
         | Operation::Fxrstor64RipRelative(_)
         | Operation::Fxrstor64Rdi(_)
+        // S7-32 W4: the general FXSAVE/FXRSTOR, FILD m32int and FNSAVE forms run only in the FP
+        // member of the set.
+        | Operation::Fxsave { .. }
+        | Operation::Fxrstor { .. }
+        | Operation::FildM32Int { .. }
+        | Operation::FnsaveMemory { .. }
         // S7-31d: FNSTSW/FNSTCW with any memory operand run only in the FP member of the set.
         | Operation::FnstswM16 { .. }
         | Operation::FnstcwM16 { .. }
@@ -54560,6 +54762,12 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         }
         Operation::Fxrstor64RipRelative(_) | Operation::Fxrstor64Rdi(_) => {
             unreachable!("FXRSTOR64 commits in its prevalidated field-load path")
+        }
+        Operation::Fxsave { .. }
+        | Operation::Fxrstor { .. }
+        | Operation::FildM32Int { .. }
+        | Operation::FnsaveMemory { .. } => {
+            unreachable!("the W4 forms are not executable outside the FP member of the set")
         }
         Operation::FnstswM16 { .. }
         | Operation::FnstcwM16 { .. }
@@ -66532,7 +66740,18 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             };
         }
         // S7-32: no caches are modeled; the access check of a byte read is all CLFLUSH does.
+        // S7-32 slice I: #UD when the CPUID member of the set does not declare CLFSH
+        // (CPUID.01H:EDX[19]; SDM Vol. 2A "CLFLUSH", 64-Bit Mode Exceptions), before any access.
         Operation::Clflush { memory: operand } => {
+            if cpuid_profile
+                .is_none_or(|selection| selection.query(1, 0).edx & CPUID_LEAF1_EDX_CLFSH == 0)
+            {
+                return Ok(StepOutcome::Fault(ArchitecturalFault {
+                    vector: 6,
+                    error_code: None,
+                    linear_address: None,
+                }));
+            }
             if let Err(error) = read_memory_operand(state, memory, context, next_rip, operand) {
                 return report_memory_error(error);
             }
@@ -66579,11 +66798,23 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             // while no breakpoint is enabled); DR6 and DR7 are narrowed to the modeled values:
             // a one in the upper 32 bits is #GP(0) on hardware (SDM from memory) and DR7 bits
             // L0..G3 (0xff) and GD (bit 13) enable breakpoints / #DB, which are not modeled, so
-            // those writes are refused. Only RIP and the stored slot change. DR4/DR5 depend on
-            // CR4.DE (alias of DR6/DR7 or #UD). Every refusal carries the opcode, no mutation.
+            // those writes are refused. Only RIP and the stored slot change. S7-32 slice I: DR4/DR5
+            // are #UD while CR4.DE = 1 and otherwise alias DR6/DR7 (SDM Vol. 3B "Debug Registers
+            // DR4 and DR5"), exactly as `MOV r64, DR4/DR5` reads them. Every refusal carries the
+            // opcode, no mutation.
             let value = state.gpr[source as usize];
+            let index = match index {
+                4 | 5 if state.cr4.is_some_and(|cr4| cr4 & CR4_DE != 0) => {
+                    return Ok(StepOutcome::Fault(ArchitecturalFault {
+                        vector: 6,
+                        error_code: None,
+                        linear_address: None,
+                    }));
+                }
+                4 | 5 => index + 2,
+                other => other,
+            };
             let refused = match index {
-                4 | 5 => true,
                 6 => value >> 32 != 0,
                 7 => value >> 32 != 0 || value & 0x20ff != 0,
                 _ => false,
@@ -67064,69 +67295,59 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             }
         }
         Operation::RepScas { size } => {
-            let mut completed = 0;
-            let address32 = instruction.address_size == OperandSize::Dword;
-            let count = |state: &LongModeState| {
-                if address32 {
-                    state.gpr[Register::Rcx as usize] as u32 as u64
-                } else {
-                    state.gpr[Register::Rcx as usize]
-                }
-            };
-            while count(state) != 0 {
-                let destination = Operand::Memory(MemoryOperand { segment: crate::long_decode::MemorySegment::Flat,
-                    base: AddressBase::Register(Register::Rdi),
-                    index: None,
-                    scale: 1,
-                    displacement: 0,
-                    address_size: instruction.address_size,
-                    size,
-                });
-                let observed = match read_operand(state, memory, context, next_rip, destination) {
-                    Ok(value) => value,
-                    Err(MemoryError::Architectural(fault)) => {
-                        return Ok(StepOutcome::Fault(fault));
-                    }
-                    Err(error) => return Err(error),
-                };
-                let accumulator = state.gpr[Register::Rax as usize] & size.mask();
-                let (_, flags) = arithmetic_result(
-                    size,
-                    ArithmeticKind::Cmp,
-                    accumulator,
-                    observed,
-                    state.rflags,
-                );
-                state.rflags = flags;
-                let step = if state.rflags & (1 << 10) == 0 {
-                    size.bytes() as u64
-                } else {
-                    0u64.wrapping_sub(size.bytes() as u64)
-                };
-                if address32 {
-                    let updated =
-                        (state.gpr[Register::Rdi as usize] as u32).wrapping_add(step as u32);
-                    state.gpr[Register::Rdi as usize] = u64::from(updated);
-                    state.gpr[Register::Rcx as usize] = count(state).wrapping_sub(1);
-                } else {
-                    state.gpr[Register::Rdi as usize] =
-                        state.gpr[Register::Rdi as usize].wrapping_add(step);
-                    state.gpr[Register::Rcx as usize] -= 1;
-                }
-                completed += 1;
-                // Completion or a mismatch terminates REPE before STOP/limit.
-                if count(state) == 0 || state.rflags & crate::ZF == 0 {
-                    break;
-                }
-                if stop_requested() {
-                    return Ok(StepOutcome::StopRequested);
-                }
-                if completed == REP_ITERATION_WORK_LIMIT {
-                    return Ok(StepOutcome::RepIterationBudgetExhausted);
-                }
+            if let Some(outcome) = rep_scas_iterations(
+                state,
+                memory,
+                context,
+                next_rip,
+                size,
+                instruction.address_size,
+                true,
+                rflags_defined,
+                stop_requested,
+            )? {
+                return Ok(outcome);
             }
         }
-        Operation::RepneScasbAddr32 | Operation::RepneScasWdqAddr32 { .. } => {
+        // S7-32 slice S (ISSUE-712): REPNE SCAS of every width and address size runs only in the
+        // CPL0 set (admission); the same iterations as REPE SCAS with the opposite end condition.
+        // Outside the set the `67` spellings keep their `Unsupported` (`run_with_rep_continuation`
+        // relies on it).
+        Operation::RepneScas { size } | Operation::RepneScasWdqAddr32 { size }
+            if control_policy.is_some() =>
+        {
+            if let Some(outcome) = rep_scas_iterations(
+                state,
+                memory,
+                context,
+                next_rip,
+                size,
+                instruction.address_size,
+                false,
+                rflags_defined,
+                stop_requested,
+            )? {
+                return Ok(outcome);
+            }
+        }
+        Operation::RepneScasbAddr32 if control_policy.is_some() => {
+            if let Some(outcome) = rep_scas_iterations(
+                state,
+                memory,
+                context,
+                next_rip,
+                OperandSize::Byte,
+                instruction.address_size,
+                false,
+                rflags_defined,
+                stop_requested,
+            )? {
+                return Ok(outcome);
+            }
+        }
+        Operation::RepneScas { .. }
+        | Operation::RepneScasbAddr32
+        | Operation::RepneScasWdqAddr32 { .. } => {
             return Ok(StepOutcome::Unsupported {
                 opcode: instruction.opcode.byte,
             });
@@ -67182,7 +67403,9 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                 state.rflags = flags;
                 // S7-31c: after one comparison the six arithmetic flags are those of the
                 // compare (Intel SDM, CMPS: the flags are set as CMP sets them); with a zero
-                // count nothing runs and RFLAGS and its definedness stay as they were.
+                // count nothing runs and the values of RFLAGS stay as they were, while the
+                // retired instruction still counts the six as defined (the static effects of
+                // the decode, `FlagEffects` of `RepCmps`, applied at retirement).
                 *rflags_defined |= crate::ARITHMETIC_FLAGS;
                 let step = if state.rflags & (1 << 10) == 0 {
                     size.bytes() as u64
@@ -67673,10 +67896,52 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                 return Ok(StepOutcome::Branched);
             }
         }
-        Operation::Loop { .. } => {
-            return Ok(StepOutcome::Unsupported {
-                opcode: instruction.opcode.byte,
-            });
+        Operation::Loop { displacement }
+        | Operation::Loope { displacement }
+        | Operation::Loopne { displacement }
+        | Operation::Jrcxz { displacement } => {
+            // S7-32 slice S. Intel SDM 325462-093US Vol. 2A, LOOP/LOOPcc: the count (RCX, or ECX
+            // at address size 32) is decremented without touching the flags; the branch is taken
+            // when the new count is not 0 (LOOPE also needs ZF = 1, LOOPNE ZF = 0). Jcc, JRCXZ /
+            // JECXZ: branch when the count is 0, the count is not changed. A target outside the
+            // canonical space is #GP(0) and the instruction does not execute (RCX and RIP stay).
+            // With address size 32 the new ECX is zero-extended into RCX (Vol. 1 3.4.1.1, as the
+            // `67` REP forms, S2-19m/o).
+            let address32 = instruction.address_size == OperandSize::Dword;
+            let rcx = state.gpr[Register::Rcx as usize];
+            let count = if address32 { rcx & 0xffff_ffff } else { rcx };
+            let zf = state.rflags & crate::ZF != 0;
+            let (branch, new_count) = match instruction.operation {
+                Operation::Jrcxz { .. } => (count == 0, None),
+                _ => {
+                    let decremented = if address32 {
+                        u64::from((count as u32).wrapping_sub(1))
+                    } else {
+                        count.wrapping_sub(1)
+                    };
+                    let condition = match instruction.operation {
+                        Operation::Loope { .. } => zf,
+                        Operation::Loopne { .. } => !zf,
+                        _ => true,
+                    };
+                    (decremented != 0 && condition, Some(decremented))
+                }
+            };
+            let target = if branch {
+                match relative_target(next_rip, i32::from(displacement)) {
+                    Ok(target) => Some(target),
+                    Err(fault) => return Ok(StepOutcome::Fault(fault)),
+                }
+            } else {
+                None
+            };
+            if let Some(count) = new_count {
+                state.gpr[Register::Rcx as usize] = count;
+            }
+            if let Some(target) = target {
+                state.rip = target;
+                return Ok(StepOutcome::Branched);
+            }
         }
         Operation::Jump { displacement } => {
             let target = match relative_target(next_rip, displacement) {
@@ -73348,8 +73613,9 @@ fn step_mmx_operation(
 }
 
 /// S2-32e: the x87 forms of the bounded S2-32 slices that the CPL0 set connects: the ten transcendental forms
-/// of S2-32a (`D9 F0..FF`), FBLD/FBSTP of S2-32b, FNSTENV/FNSAVE/FRSTOR of S2-32c and FLDENV of S2-32d. Every other x87 form stays
-/// refused in the set (`state.x87` is `None` there).
+/// of S2-32a (`D9 F0..FF`), FBLD/FBSTP of S2-32b, FNSTENV/FRSTOR of S2-32c and FLDENV of S2-32d. FNSAVE (S2-32c) runs
+/// in `step_cpl0_fp` since S7-32 W4 (`step_cpl0_fnsave`, with every memory operand). Every other x87 form stays
+/// refused in the set (`state.x87` is `None` there), except the W4 forms of `step_cpl0_fp`.
 fn cpl0_bounded_x87_form(operation: &Operation) -> bool {
     matches!(
         operation,
@@ -73366,9 +73632,10 @@ fn cpl0_bounded_x87_form(operation: &Operation) -> bool {
             | Operation::FbldM80Rax
             | Operation::FbstpM80Rax
             | Operation::FnstenvRax
-            | Operation::FnsaveRax
             | Operation::FrstorRax
             | Operation::FldenvRax
+            // S7-32 slice S: `DF E0` FNSTSW AX (the x87/SIMD exception path of the Windows kernel).
+            | Operation::FnstswAx
     )
 }
 
@@ -75149,7 +75416,10 @@ fn sse_cpl0_cpl3_handler_form(operation: &Operation) -> bool {
 fn cpl3_sse_set_form(instruction: &long_decode::Instruction) -> bool {
     let operation = instruction.operation;
     // S7-31i LDMXCSR (merge 56c60c9, "main priority"): executed by `step_cpl0_fp` on `state.sse`, also at CPL3.
+    // S7-32 W4: FXSAVE/FXRSTOR (SDM: not privileged) too, every form through `step_cpl0_fx_state`
+    // on the member's cell and `state.sse`, with user accesses.
     matches!(operation, Operation::LdmxcsrMemory { .. })
+        || fx_state_form(operation).is_some()
         || sse_cpl0_form(instruction)
         || sse_cpl0_cpl3_handler_form(&operation)
         || sse_fp_arith_from_narrow(operation).is_some()
@@ -75776,15 +76046,6 @@ fn step_fisttp(
     x87.data_pointer = address;
     state.rip = next_rip;
     Ok(StepOutcome::Advanced)
-}
-
-/// Store the defined fields of the exact bounded plain-Long64 FXSAVE profile.
-/// The callback granularity is deliberately field-driven: failures keep prior
-/// successful private-RAM slices, and no reads or global rollback are implied.
-#[derive(Clone, Copy)]
-enum FxsaveLayout {
-    Plain,
-    Long64,
 }
 
 fn punpcklbw_xmm(xmm: &mut [[u8; 16]; 16], destination: u8, source: u8) {
@@ -76489,17 +76750,18 @@ fn step_cpl3_xmm(
     Ok(StepOutcome::Advanced)
 }
 
-/// S4-38L9d/ISSUE-578: `FNINIT` (`DB E3`), `FWAIT` (`9B`), and the plain RIP-relative `FXSAVE` (`0F AE 05 disp32`) of the CPL0
-/// set under `with_fp_state`. The caller guarantees the operation, a control-register policy and
-/// the admitted CR0/CR4 (both modeled). Order of the checks: exact encoding (else `Unsupported`
-/// with the opcode byte); `FWAIT` raises #UD for LOCK, #NM only for CR0.MP && CR0.TS, then #MF for
-/// a pending unmasked x87 exception when CR0.NE is set. With NE clear, the required FERR#/IRQ13
-/// path has no model here and remains Unsupported. For `FXSAVE`, CR4.OSFXSR = 0 (`Unsupported`,
-/// the S2-39 convention: the architecture leaves it implementation-dependent), then CR0.EM or
-/// CR0.TS (`#NM`, the S2-39 convention), then for `FXSAVE` the image store (16-byte alignment and canonical range are
-/// `#GP(0)`, a page fault is the memory's own fault) before anything commits. The FP cell is
-/// changed only by `FNINIT` and (S4-38L9E, same gates, the image read as the last step before the
-/// commit) `FXRSTOR64`; the CPU state changes only by the RIP.
+/// S4-38L9d/ISSUE-578: the instructions the FP member of the CPL0 set owns (`with_fp_state`):
+/// `FNINIT` (`DB E3`), `FWAIT` (`9B`), FNSTSW/FNSTCW m16 and LDMXCSR (S7-31d/i), and, since S7-32
+/// W4, every FXSAVE/FXRSTOR form (`step_cpl0_fx_state`), FNCLEX, FFREE ST(i), FILD m32int
+/// (`step_cpl0_fild_m32`) and FNSAVE (`step_cpl0_fnsave`, also the FSAVE spelling `9B DD 30`).
+/// The caller guarantees the operation, a control-register policy and the admitted CR0/CR4 (both
+/// modeled). Order of the checks: exact encoding (else `Unsupported` with the opcode byte); `FWAIT`
+/// raises #UD for LOCK, #NM only for CR0.MP && CR0.TS, then #MF for a pending unmasked x87
+/// exception when CR0.NE is set (`x87_pending_exception`; with NE clear the FERR#/IRQ13 path has
+/// no model and remains Unsupported). The other forms check CR0.EM/CR0.TS (`#NM`) first, then
+/// their own rules (see each executor) before anything commits. The FP cell is changed by
+/// `FNINIT`, FXRSTOR/FXRSTOR64, FNCLEX, FFREE, FILD and FNSAVE (`state.sse` by LDMXCSR and
+/// FXRSTOR); the CPU state changes only by the RIP.
 fn step_cpl0_fp(
     state: &mut LongModeState,
     memory: &mut impl GuestMemory,
@@ -76549,26 +76811,123 @@ fn step_cpl0_fp(
             if cr0 & (1 << 1) != 0 && cr0 & (1 << 3) != 0 {
                 return device_not_available;
             }
-            let fp = cell.borrow();
-            let x87 = &fp.x87;
-            let pending_unmasked = x87.status_word & (1 << 7) != 0
-                && x87.status_word & 0x003f & !x87.control_word != 0;
-            if pending_unmasked {
-                // NE=1 routes a pending x87 exception through #MF (Vol. 1 §8.7.1).
-                // With NE=0 the architecture signals FERR#/IRQ13 externally; this bounded
-                // CPU profile has no x87 error-line input, so fail closed without retirement.
-                if cr0 & (1 << 5) == 0 {
-                    return unsupported;
-                }
-                return Ok(StepOutcome::Fault(ArchitecturalFault {
-                    vector: 16,
-                    error_code: None,
-                    linear_address: None,
-                }));
+            if let Some(outcome) = x87_pending_exception(&cell.borrow().x87, cr0, instruction) {
+                return outcome;
             }
-            drop(fp);
             state.rip = next_rip;
             Ok(StepOutcome::Advanced)
+        }
+        // S7-32 W4: FNCLEX (`DB E2`), a control instruction: the exception flags, SF, ES and B are
+        // cleared (C0..C3 keep their values, the SDM leaves them undefined); FIP/FDP/FOP and the
+        // selectors stay (Vol. 1 §8.1.8). No pending-exception check (the no-wait form).
+        Operation::Fnclex => {
+            if instruction.opcode.map != OpcodeMap::Primary
+                || instruction.opcode.byte != 0xdb
+                || instruction.length != 2
+                || instruction.prefixes != Prefixes::default()
+            {
+                return unsupported;
+            }
+            if cr0 & 0xc != 0 {
+                return device_not_available;
+            }
+            cell.borrow_mut().x87.fnclex();
+            state.rip = next_rip;
+            Ok(StepOutcome::Advanced)
+        }
+        // S7-32 W4: FFREE ST(i) (`DD C0+i`): the tag of ST(i) becomes empty; TOP and the register
+        // stay. A pending unmasked exception is #MF first (SDM Vol. 2A FFREE). FIP and FCS take the
+        // address and the CS selector of this instruction: Vol. 1 §8.1.8 keeps them only for the
+        // listed control instructions (FCLEX, FLDCW, FSTCW, FSTSW, FSTENV, FLDENV, WAIT), and
+        // FFREE is not among them; FDP/FDS (undefined without a memory operand, §8.1.8) and FOP
+        // (changed only with an unmasked exception, §8.1.9) stay.
+        Operation::FfreeSti { index } => {
+            if instruction.opcode.map != OpcodeMap::Primary
+                || instruction.opcode.byte != 0xdd
+                || instruction.length != 2
+                || instruction.prefixes != Prefixes::default()
+            {
+                return unsupported;
+            }
+            if cr0 & 0xc != 0 {
+                return device_not_available;
+            }
+            if let Some(outcome) = x87_pending_exception(&cell.borrow().x87, cr0, instruction) {
+                return outcome;
+            }
+            let Some(cs) = state.cs_selector else {
+                return unsupported;
+            };
+            let mut fp = cell.borrow_mut();
+            let x87 = &mut fp.x87;
+            let physical = x87.top().wrapping_add(index) & 7;
+            x87.set_tag(physical, X87Tag::Empty);
+            x87.instruction_pointer = state.rip;
+            x87.instruction_selector = Some(cs);
+            state.rip = next_rip;
+            Ok(StepOutcome::Advanced)
+        }
+        Operation::FildM32IntRax | Operation::FildM32Int { .. } => {
+            step_cpl0_fild_m32(state, memory, context, instruction, next_rip, cell, cr0)
+        }
+        // S7-32 W4: FNSAVE at any memory operand, the exact `DD 30` at [RAX] and its S2-32f FSAVE
+        // spelling `9B DD 30` (one instruction of three bytes) have one executor. The FSAVE spelling
+        // is FWAIT first, with the checks of the FWAIT arm (#NM for MP and TS, then a pending
+        // unmasked exception); a fault of the FNSAVE part leaves RIP after the `9B` (the FWAIT part
+        // retired, SDM FSAVE: "the save EIP points to the instruction that caused the exception").
+        Operation::FnsaveRax | Operation::FnsaveMemory { .. } => {
+            let (destination, fwait) = match instruction.operation {
+                Operation::FnsaveMemory { destination }
+                    if instruction.opcode.byte == 0xdd
+                        && instruction.prefixes.segment.is_none()
+                        && instruction.prefixes.group1.is_none()
+                        && !instruction.prefixes.operand_override
+                        && destination.segment == crate::long_decode::MemorySegment::Flat =>
+                {
+                    (destination, false)
+                }
+                Operation::FnsaveRax
+                    if instruction.prefixes == Prefixes::default()
+                        && matches!(
+                            (instruction.opcode.byte, instruction.length),
+                            (0xdd, 2) | (0x9b, 3)
+                        ) =>
+                {
+                    let destination = MemoryOperand {
+                        segment: crate::long_decode::MemorySegment::Flat,
+                        base: AddressBase::Register(Register::Rax),
+                        index: None,
+                        scale: 1,
+                        displacement: 0,
+                        address_size: OperandSize::Qword,
+                        size: OperandSize::Qword,
+                    };
+                    (destination, instruction.opcode.byte == 0x9b)
+                }
+                _ => return unsupported,
+            };
+            if instruction.opcode.map != OpcodeMap::Primary
+                || context.privilege != PrivilegeLevel::Ring0
+            {
+                return unsupported;
+            }
+            if fwait {
+                if cr0 & (1 << 1) != 0 && cr0 & (1 << 3) != 0 {
+                    return device_not_available;
+                }
+                if let Some(outcome) = x87_pending_exception(&cell.borrow().x87, cr0, instruction) {
+                    return outcome;
+                }
+            }
+            let outcome = if cr0 & 0xc != 0 {
+                device_not_available
+            } else {
+                step_cpl0_fnsave(state, memory, context, next_rip, cell, destination)
+            };
+            if fwait && matches!(outcome, Ok(StepOutcome::Fault(_))) {
+                state.rip = state.rip.wrapping_add(1);
+            }
+            outcome
         }
         Operation::LdmxcsrMemory { source } => {
             // S7-31i. Intel SDM Vol. 2A, LDMXCSR: load MXCSR from a 32-bit memory operand. #UD if
@@ -76684,211 +77043,323 @@ fn step_cpl0_fp(
             state.rip = next_rip;
             Ok(StepOutcome::Advanced)
         }
-        Operation::FxsaveRipRelative(area) => {
-            if instruction.opcode.map != OpcodeMap::Escape0f
-                || instruction.opcode.byte != 0xae
-                || instruction.length != 7
-                || instruction.prefixes != Prefixes::default()
-                || instruction.address_size != OperandSize::Qword
-                || area.base != AddressBase::NextRip
-                || area.index.is_some()
-                || area.size != OperandSize::Qword
-                || cr4 & (1 << 9) == 0
-            {
-                return unsupported;
-            }
-            if cr0 & 0xc != 0 {
-                return device_not_available;
-            }
-            let fp = cell.borrow();
-            if fp.x87.instruction_selector.is_none() || fp.x87.data_selector.is_none() {
-                return unsupported;
-            }
-            let address = area.effective_address(state, next_rip);
-            if let Err(error) = fxsave(
-                &fp.x87,
-                sse_ref(state),
-                memory,
-                context,
-                address,
-                FxsaveLayout::Plain,
-                // The paged adapter of the board stores 1/2/4/8 bytes per call.
-                true,
-            ) {
-                return report_memory_error(error);
-            }
-            state.rip = next_rip;
-            Ok(StepOutcome::Advanced)
-        }
-        Operation::Fxsave64RaxDisp8(area) => {
-            // S4-39f22: `48 0F AE 40 40` (`fxsave64 0x40(%rax)`, the kernel's FP-state save).
-            // The mirror of the FXRSTOR64 arm below: the same encoding checks and CR4/CR0 gates,
-            // only the REX.W form with the fixed base (`rax`) and displacement exists. The image
-            // is the Long64 layout (64-bit FIP/FDP, XMM0-15); the selectors are not part of it, so
-            // they need not be modeled. The cell is not changed; only the RIP.
-            if instruction.opcode.map != OpcodeMap::Escape0f
-                || instruction.opcode.byte != 0xae
-                || instruction.length != 5
-                || instruction.prefixes
-                    != (Prefixes {
-                        rex: Some(0x48),
-                        ..Prefixes::default()
-                    })
-                || instruction.address_size != OperandSize::Qword
-                || area.base != AddressBase::Register(Register::Rax)
-                || area.index.is_some()
-                || area.displacement != 0x40
-                || area.size != OperandSize::Qword
-                || cr4 & (1 << 9) == 0
-            {
-                return unsupported;
-            }
-            if cr0 & 0xc != 0 {
-                return device_not_available;
-            }
-            let address = area.effective_address(state, next_rip);
-            let fp = cell.borrow();
-            if let Err(error) = fxsave(
-                &fp.x87,
-                sse_ref(state),
-                memory,
-                context,
-                address,
-                FxsaveLayout::Long64,
-                // The paged adapter of the board stores 1/2/4/8 bytes per call.
-                true,
-            ) {
-                return report_memory_error(error);
-            }
-            state.rip = next_rip;
-            Ok(StepOutcome::Advanced)
-        }
-        Operation::Fxsave64R12(area) => {
-            if instruction.opcode.map != OpcodeMap::Escape0f
-                || instruction.opcode.byte != 0xae
-                || instruction.length != 5
-                || instruction.prefixes
-                    != (Prefixes {
-                        rex: Some(0x49),
-                        ..Prefixes::default()
-                    })
-                || instruction.address_size != OperandSize::Qword
-                || area.base != AddressBase::Register(Register::R12)
-                || area.index.is_some()
-                || area.displacement != 0
-                || area.size != OperandSize::Qword
-                || cr4 & (1 << 9) == 0
-            {
-                return unsupported;
-            }
-            if cr0 & 0xc != 0 {
-                return device_not_available;
-            }
-            let address = area.effective_address(state, next_rip);
-            let fp = cell.borrow();
-            if let Err(error) = fxsave(
-                &fp.x87,
-                sse_ref(state),
-                memory,
-                context,
-                address,
-                FxsaveLayout::Long64,
-                true,
-            ) {
-                return report_memory_error(error);
-            }
-            state.rip = next_rip;
-            Ok(StepOutcome::Advanced)
-        }
-        Operation::Fxrstor64RbxDisp8(area) => {
-            // S4-38L9E: `48 0F AE 4B 40` (`fxrstor64 0x40(%rbx)`, the kernel's
-            // `restore_fpregs_from_fpstate`). The same encoding checks and CR4/CR0 gates as the
-            // FXSAVE above; only the REX.W form with the fixed base and displacement exists.
-            if instruction.opcode.map != OpcodeMap::Escape0f
-                || instruction.opcode.byte != 0xae
-                || instruction.length != 5
-                || instruction.prefixes
-                    != (Prefixes {
-                        rex: Some(0x48),
-                        ..Prefixes::default()
-                    })
-                || instruction.address_size != OperandSize::Qword
-                || area.base != AddressBase::Register(Register::Rbx)
-                || area.index.is_some()
-                || area.displacement != 0x40
-                || area.size != OperandSize::Qword
-                || cr4 & (1 << 9) == 0
-            {
-                return unsupported;
-            }
-            if cr0 & 0xc != 0 {
-                return device_not_available;
-            }
-            let address = area.effective_address(state, next_rip);
-            if let Err(error) = fxrstor64_cpl0(cell, state, memory, context, address) {
-                return report_memory_error(error);
-            }
-            state.rip = next_rip;
-            Ok(StepOutcome::Advanced)
-        }
-        Operation::Fxrstor64RipRelative(area) => {
-            if instruction.opcode.map != OpcodeMap::Escape0f
-                || instruction.opcode.byte != 0xae
-                || instruction.length != 8
-                || instruction.prefixes
-                    != (Prefixes {
-                        rex: Some(0x48),
-                        ..Prefixes::default()
-                    })
-                || instruction.address_size != OperandSize::Qword
-                || area.base != AddressBase::NextRip
-                || area.index.is_some()
-                || area.displacement != 0x01ca_c498
-                || area.size != OperandSize::Qword
-                || cr4 & (1 << 9) == 0
-            {
-                return unsupported;
-            }
-            if cr0 & 0xc != 0 {
-                return device_not_available;
-            }
-            let address = area.effective_address(state, next_rip);
-            if let Err(error) = fxrstor64_cpl0(cell, state, memory, context, address) {
-                return report_memory_error(error);
-            }
-            state.rip = next_rip;
-            Ok(StepOutcome::Advanced)
-        }
-        Operation::Fxrstor64Rdi(area) => {
-            if instruction.opcode.map != OpcodeMap::Escape0f
-                || instruction.opcode.byte != 0xae
-                || instruction.length != 4
-                || instruction.prefixes
-                    != (Prefixes {
-                        rex: Some(0x48),
-                        ..Prefixes::default()
-                    })
-                || instruction.address_size != OperandSize::Qword
-                || area.base != AddressBase::Register(Register::Rdi)
-                || area.index.is_some()
-                || area.displacement != 0
-                || area.size != OperandSize::Qword
-                || cr4 & (1 << 9) == 0
-            {
-                return unsupported;
-            }
-            if cr0 & 0xc != 0 {
-                return device_not_available;
-            }
-            let address = area.effective_address(state, next_rip);
-            if let Err(error) = fxrstor64_cpl0(cell, state, memory, context, address) {
-                return report_memory_error(error);
-            }
-            state.rip = next_rip;
-            Ok(StepOutcome::Advanced)
-        }
+        // S7-32 W4: every FXSAVE/FXRSTOR of the member, the exact S2-39/S4-38L9 kernel forms and
+        // the general forms of the W4 decoder, has one executor.
+        Operation::FxsaveRipRelative(_)
+        | Operation::Fxsave64RaxDisp8(_)
+        | Operation::Fxsave64R12(_)
+        | Operation::Fxrstor64RbxDisp8(_)
+        | Operation::Fxrstor64RipRelative(_)
+        | Operation::Fxrstor64Rdi(_)
+        | Operation::Fxsave { .. }
+        | Operation::Fxrstor { .. } => step_cpl0_fx_state(
+            state,
+            memory,
+            context,
+            instruction,
+            next_rip,
+            cell,
+            cr0,
+            cr4,
+        ),
         _ => unsupported,
     }
+}
+
+/// The pending-exception check of a waiting x87 instruction of the FP member (FWAIT, and the
+/// non-control forms): with ES set and an exception flag whose mask is clear, CR0.NE = 1 delivers
+/// `#MF` before the instruction (Vol. 1 §8.7.1); with NE = 0 the architecture signals FERR#/IRQ13
+/// externally, which this CPU profile has no input for, so the instruction is refused without
+/// retirement. `None` when nothing is pending.
+fn x87_pending_exception(
+    x87: &X87State,
+    cr0: u64,
+    instruction: &long_decode::Instruction,
+) -> Option<Result<StepOutcome, MemoryError>> {
+    let pending =
+        x87.status_word & (1 << 7) != 0 && x87.status_word & 0x003f & !x87.control_word != 0;
+    if !pending {
+        return None;
+    }
+    Some(Ok(if cr0 & (1 << 5) == 0 {
+        StepOutcome::Unsupported {
+            opcode: instruction.opcode.byte,
+        }
+    } else {
+        StepOutcome::Fault(ArchitecturalFault {
+            vector: 16,
+            error_code: None,
+            linear_address: None,
+        })
+    }))
+}
+
+/// S7-32 W4: FILD m32int (`DB /0`) of the FP member at CPL0, at any memory operand without a
+/// segment override (Intel SDM Vol. 2A FILD; Vol. 1 §8.1.8, §8.1.9). In order: the encoding (the
+/// exact `[RAX]` form or the general one), CR0.EM/TS `#NM`, a pending unmasked exception (`#MF`,
+/// see [`x87_pending_exception`]), the operand address (`#SS(0)`/`#GP(0)` when not canonical),
+/// a stack overflow (the destination ST(7) not empty: the masked `#IS` response and the unmasked
+/// `#MF` are not modeled, `Unsupported`), then the dword read (its fault changes nothing). The
+/// push: TOP - 1, ST(0) the exact binary80 value (tag Zero for 0, Valid otherwise), C1 = 0
+/// (C0, C2, C3 keep their values, the SDM leaves them undefined); FIP and FCS take this
+/// instruction's address and CS selector, FDP and FDS the operand offset and the selector of its
+/// default segment (SS for an RSP/RBP base, DS otherwise); FOP stays (it changes only with an
+/// unmasked exception, §8.1.9).
+fn step_cpl0_fild_m32(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    instruction: &long_decode::Instruction,
+    next_rip: u64,
+    cell: &RefCell<GuestFpState>,
+    cr0: u64,
+) -> Result<StepOutcome, MemoryError> {
+    let unsupported = Ok(StepOutcome::Unsupported {
+        opcode: instruction.opcode.byte,
+    });
+    let source = match instruction.operation {
+        Operation::FildM32IntRax
+            if instruction.length == 2 && instruction.prefixes == Prefixes::default() =>
+        {
+            MemoryOperand {
+                segment: crate::long_decode::MemorySegment::Flat,
+                base: AddressBase::Register(Register::Rax),
+                index: None,
+                scale: 1,
+                displacement: 0,
+                address_size: OperandSize::Qword,
+                size: OperandSize::Dword,
+            }
+        }
+        Operation::FildM32Int { source }
+            if instruction.prefixes.segment.is_none()
+                && instruction.prefixes.group1.is_none()
+                && !instruction.prefixes.operand_override =>
+        {
+            source
+        }
+        _ => return unsupported,
+    };
+    if instruction.opcode.map != OpcodeMap::Primary
+        || instruction.opcode.byte != 0xdb
+        || source.size != OperandSize::Dword
+        || source.segment != crate::long_decode::MemorySegment::Flat
+        || context.privilege != PrivilegeLevel::Ring0
+    {
+        return unsupported;
+    }
+    if cr0 & 0xc != 0 {
+        return Ok(StepOutcome::Fault(ArchitecturalFault {
+            vector: 7,
+            error_code: None,
+            linear_address: None,
+        }));
+    }
+    if let Some(outcome) = x87_pending_exception(&cell.borrow().x87, cr0, instruction) {
+        return outcome;
+    }
+    let stack_segment = matches!(
+        source.base,
+        AddressBase::Register(Register::Rsp | Register::Rbp)
+    );
+    let (Some(cs), Some(data_selector)) = (
+        state.cs_selector,
+        if stack_segment {
+            state.ss_selector
+        } else {
+            Some(state.ds_selector)
+        },
+    ) else {
+        return unsupported;
+    };
+    let address = match source.access_address_48(state, next_rip) {
+        Ok(address) => address,
+        Err(error) => return report_memory_error(error),
+    };
+    let destination = cell.borrow().x87.top().wrapping_add(7) & 7;
+    if cell.borrow().x87.tag(destination) != Some(X87Tag::Empty) {
+        return unsupported;
+    }
+    let value = match memory.read_integer(address, context, OperandSize::Dword) {
+        Ok(value) => i64::from(value as u32 as i32),
+        Err(error) => return report_memory_error(error),
+    };
+    let (payload, tag) = pack_i64_binary80(value);
+    let mut fp = cell.borrow_mut();
+    let x87 = &mut fp.x87;
+    x87.registers[usize::from(destination)] = payload;
+    x87.set_tag(destination, tag);
+    x87.status_word = (x87.status_word & !((7 << 11) | (1 << 9))) | (u16::from(destination) << 11);
+    x87.instruction_pointer = state.rip;
+    x87.instruction_selector = Some(cs);
+    x87.data_pointer = source.effective_address(state, next_rip);
+    x87.data_selector = Some(data_selector);
+    state.rip = next_rip;
+    Ok(StepOutcome::Advanced)
+}
+
+/// S7-32 W4: FNSAVE m108byte (`DD /6`) of the FP member at CPL0 (Intel SDM Vol. 2A FSAVE/FNSAVE;
+/// Vol. 1 §8.1.8, §8.1.10, Figure 8-9): the 32-bit protected-mode image of S2-32c
+/// (`x87_save_image`: FCW, FSW, the full tag word, FIP[31:0], FCS with FOP, FDP[31:0], FDS, then
+/// ST(0)..ST(7)) at `destination`, without a pending-exception check (the no-wait form). The
+/// 108-byte range must be canonical (`#SS(0)`/`#GP(0)`, before any store); the image is stored in
+/// naturally aligned pieces of 8, 4, 2 and 1 bytes (none crosses a page). A failing piece leaves
+/// the earlier ones written (not a transaction; executed again the instruction stores the same
+/// bytes) and changes no state. After the stores the FPU is initialized as by FNINIT, and FCS and
+/// FDS are cleared (§8.1.8: "FSAVE/FNSAVE clears FIP, FCS, FDP, and FDS").
+fn step_cpl0_fnsave(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    next_rip: u64,
+    cell: &RefCell<GuestFpState>,
+    destination: MemoryOperand,
+) -> Result<StepOutcome, MemoryError> {
+    const IMAGE_BYTES: usize = 108;
+    let address = match destination.access_range_address_48(state, next_rip, IMAGE_BYTES) {
+        Ok(address) => address,
+        Err(error) => return report_memory_error(error),
+    };
+    let image = x87_save_image(&cell.borrow().x87, true);
+    let mut offset = 0;
+    while offset < IMAGE_BYTES {
+        let at = address.wrapping_add(offset as u64);
+        let width = [8, 4, 2, 1]
+            .into_iter()
+            .find(|&width| at % width as u64 == 0 && offset + width <= IMAGE_BYTES)
+            .expect("a one-byte piece always fits");
+        if let Err(error) = memory.write(at, context, &image[offset..offset + width]) {
+            return report_memory_error(error);
+        }
+        offset += width;
+    }
+    let mut fp = cell.borrow_mut();
+    fp.x87.fninit();
+    fp.x87.instruction_selector = Some(0);
+    fp.x87.data_selector = Some(0);
+    state.rip = next_rip;
+    Ok(StepOutcome::Advanced)
+}
+
+/// S7-32 W4: the operands of an FXSAVE/FXRSTOR operation of the FP member: the memory operand of
+/// the 512-byte area, its layout and whether it restores (`None` for any other operation). The
+/// exact kernel forms of the profile decoder have the layout of their REX.W.
+fn fx_state_form(operation: Operation) -> Option<(MemoryOperand, FxsaveLayout, bool)> {
+    Some(match operation {
+        Operation::FxsaveRipRelative(area) => (area, FxsaveLayout::Plain, false),
+        Operation::Fxsave64RaxDisp8(area) | Operation::Fxsave64R12(area) => {
+            (area, FxsaveLayout::Long64, false)
+        }
+        Operation::Fxrstor64RbxDisp8(area)
+        | Operation::Fxrstor64RipRelative(area)
+        | Operation::Fxrstor64Rdi(area) => (area, FxsaveLayout::Long64, true),
+        Operation::Fxsave { area, layout } => (area, layout, false),
+        Operation::Fxrstor { area, layout } => (area, layout, true),
+        _ => return None,
+    })
+}
+
+/// S4-38L9d/E, S4-39f22, S6-22 and S7-32 W4: FXSAVE/FXSAVE64 and FXRSTOR/FXRSTOR64 of the FP member
+/// of the CPL0 set at any memory operand (Intel SDM Vol. 2A FXSAVE and FXRSTOR, Vol. 1 §8.1.8,
+/// §10.5). In order, before any memory access:
+/// - the encoding: `0F AE` without a mandatory prefix (`66`/`F2`/`F3` are other instructions),
+///   REX.W matching the layout, a segment override carried by the operand (FS/GS add their base);
+///   anything else stays `Unsupported`;
+/// - CR4.OSFXSR = 0: `Unsupported` (the SDM leaves the SSE part implementation-dependent; the
+///   S2-39 convention). Without CPUID.FXSR the instruction is #UD, but the member is admitted only
+///   with FXSR declared (`FpFeaturesNotDeclared`), so that case does not reach this step;
+/// - CR0.EM = 1 or CR0.TS = 1: `#NM`;
+/// - the area: the first and the last of its 512 bytes canonical (`#SS(0)` for a stack reference,
+///   `#GP(0)` otherwise, by the operand's segment and base), an area past the end of the address
+///   space `#GP(0)` (local policy of S2-39c), then a linear address that is not 16-byte aligned
+///   `#GP(0)`; at CPL3 with RFLAGS.AC and CR0.AM set a misaligned area is `Unsupported` (the SDM
+///   allows `#AC` or `#GP` there, `#AC` is not modeled).
+///
+/// FXSAVE then stores the 13 defined fields in ascending order (`fxsave`; reserved and available
+/// bytes untouched; the plain layout needs both selectors known, which the member's admission
+/// guarantees). A backend fault in a later store leaves the earlier stores written (the image is
+/// not a transaction, S2-39c; re-executing the instruction after the fault writes the same
+/// bytes); CPU state and RIP do not change. FXRSTOR reads the whole image and commits only after
+/// every read and the MXCSR check ([`fxrstor_cpl0`]). On success only RIP (and, for FXRSTOR, the
+/// FP state) changes.
+#[allow(clippy::too_many_arguments)]
+fn step_cpl0_fx_state(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    instruction: &long_decode::Instruction,
+    next_rip: u64,
+    cell: &RefCell<GuestFpState>,
+    cr0: u64,
+    cr4: u64,
+) -> Result<StepOutcome, MemoryError> {
+    const AREA_BYTES: usize = 512;
+    let unsupported = Ok(StepOutcome::Unsupported {
+        opcode: instruction.opcode.byte,
+    });
+    let gp0 = Ok(StepOutcome::Fault(ArchitecturalFault {
+        vector: 13,
+        error_code: Some(0),
+        linear_address: None,
+    }));
+    let Some((area, layout, restore)) = fx_state_form(instruction.operation) else {
+        return unsupported;
+    };
+    let rex_w = instruction.prefixes.rex.is_some_and(|rex| rex & 8 != 0);
+    if instruction.opcode.map != OpcodeMap::Escape0f
+        || instruction.opcode.byte != 0xae
+        || instruction.prefixes.group1.is_some()
+        || instruction.prefixes.operand_override
+        || rex_w != (layout == FxsaveLayout::Long64)
+        || !operand_carries_segment(instruction.prefixes.segment, area.segment)
+        || cr4 & (1 << 9) == 0
+    {
+        return unsupported;
+    }
+    if cr0 & 0xc != 0 {
+        return Ok(StepOutcome::Fault(ArchitecturalFault {
+            vector: 7,
+            error_code: None,
+            linear_address: None,
+        }));
+    }
+    let address = match area.access_range_address_48(state, next_rip, AREA_BYTES) {
+        Ok(address) => address,
+        Err(MemoryError::Architectural(fault)) => return Ok(StepOutcome::Fault(fault)),
+        Err(MemoryError::AddressOverflow { .. }) => return gp0,
+        Err(error) => return Err(error),
+    };
+    if cpl3_ac_unmodeled(state, context, address, 16) {
+        return unsupported;
+    }
+    if address & 0xf != 0 {
+        return gp0;
+    }
+    let result = if restore {
+        fxrstor_cpl0(cell, state, memory, context, address, layout)
+    } else {
+        let fp = cell.borrow();
+        if layout == FxsaveLayout::Plain
+            && (fp.x87.instruction_selector.is_none() || fp.x87.data_selector.is_none())
+        {
+            return unsupported;
+        }
+        // The paged adapter of the board stores 1/2/4/8 bytes per call.
+        fxsave(
+            &fp.x87,
+            sse_ref(state),
+            memory,
+            context,
+            address,
+            layout,
+            true,
+        )
+    };
+    if let Err(error) = result {
+        return report_memory_error(error);
+    }
+    state.rip = next_rip;
+    Ok(StepOutcome::Advanced)
 }
 
 #[cfg(test)]
@@ -77144,25 +77615,57 @@ fn apply_fxrstor64_fields(
     }
 }
 
-/// S4-38L9E: `FXRSTOR64` of the CPL0 set member (state in its `GuestFpState` cell). Order: the
-/// 16-byte alignment and the canonical range of the whole image (`#GP(0)`, Intel SDM Vol. 2
-/// FXRSTOR, from memory), then the whole 512-byte image is read as 64 ascending qword
+/// S4-38L9E, S7-32 W4: `FXRSTOR`/`FXRSTOR64` of the CPL0 set member (x87 state in its
+/// `GuestFpState` cell, SSE state in `state.sse`) at the linear `address` the caller validated.
+/// Order: the 16-byte alignment and the canonical range of the whole image (`#GP(0)`, Intel SDM
+/// Vol. 2A FXRSTOR), then the whole 512-byte image is read as 64 ascending qword
 /// `GuestMemory::read` calls (the address is 16-byte aligned, so no qword crosses a page and the
 /// paged adapter needs no narrower read width), then reserved MXCSR bits (`MXCSR & !MXCSR_MASK`,
-/// `#GP(0)`, from memory). Only then the x87 half (the cell) and the SSE half (`state.sse`) are
-/// replaced; a failing read or a check leaves both unchanged. The x87 selectors (FCS/FDS) are not part of the Long64 image and stay as they are.
-fn fxrstor64_cpl0(
+/// `#GP(0)`, Vol. 1 §10.5.3). Only then the x87 half (the cell) and the SSE half (`state.sse`)
+/// are replaced; a failing read or a check leaves both unchanged ([`restore_fxsave_image`]).
+fn fxrstor_cpl0(
     cell: &RefCell<GuestFpState>,
     state: &mut LongModeState,
     memory: &mut impl GuestMemory,
     context: AccessContext,
     address: u64,
+    layout: FxsaveLayout,
 ) -> Result<(), MemoryError> {
     let image = read_fxrstor64_narrow(memory, context, address)?;
     // The cell is borrowed only after every memory callback has returned. The x87 half lives in the
     // cell, the SSE half in `state.sse` (S2-39).
     let mut fp = cell.borrow_mut();
-    restore_fxrstor64_image(&mut fp.x87, sse_mut(state), &image)
+    restore_fxsave_image(&mut fp.x87, sse_mut(state), &image, layout)
+}
+
+/// S7-32 W4: the FXRSTOR of the CPL0 set by the layout of the image (Intel SDM Vol. 1 §8.1.8 and
+/// §10.5.1): the shared fields and the MXCSR check of [`restore_fxrstor64_image`], then the
+/// pointers. `Long64` (REX.W = 1) loads the 64-bit FIP and FDP and clears FCS and FDS; `Plain`
+/// (REX.W = 0) loads FIP[31:0] (bytes 8..12) and FDP[31:0] (bytes 16..20) with the upper 32 bits
+/// cleared, and FCS (bytes 12..14) and FDS (bytes 20..22). Bytes 14..16 and 22..24 of a plain
+/// image are not used. A failed MXCSR check changes nothing.
+fn restore_fxsave_image(
+    x87: &mut crate::state::X87State,
+    sse: &mut crate::state::SseState,
+    image: &[u8; 512],
+    layout: FxsaveLayout,
+) -> Result<(), MemoryError> {
+    restore_fxrstor64_image(x87, sse, image)?;
+    let word = |at: usize| u16::from_le_bytes([image[at], image[at + 1]]);
+    let dword = |at: usize| u32::from_le_bytes(image[at..at + 4].try_into().expect("4 bytes"));
+    match layout {
+        FxsaveLayout::Long64 => {
+            x87.instruction_selector = Some(0);
+            x87.data_selector = Some(0);
+        }
+        FxsaveLayout::Plain => {
+            x87.instruction_pointer = u64::from(dword(8));
+            x87.instruction_selector = Some(word(12));
+            x87.data_pointer = u64::from(dword(16));
+            x87.data_selector = Some(word(20));
+        }
+    }
+    Ok(())
 }
 
 fn read_fxrstor64_narrow(
@@ -78800,6 +79303,155 @@ fn extended_source(
 #[inline(always)]
 fn exec_lea(state: &mut LongModeState, next_rip: u64, dst: RegisterView, src: MemoryOperand) {
     state.write(dst, src.effective_address(state, next_rip));
+}
+
+/// The exact `REP SCAS` forms of the profile with the group-1 prefix `group1` (`F3` REPE since
+/// S2-19, `F2` REPNE at address size 64 since S7-32 slice S; the decoder yields `RepneScas` only for
+/// those).
+fn rep_scas_admitted(
+    instruction: &long_decode::Instruction,
+    size: OperandSize,
+    group1: u8,
+) -> bool {
+    instruction.opcode.map == OpcodeMap::Primary
+        && instruction.prefixes.group1 == Some(group1)
+        && instruction.prefixes.segment.is_none()
+        && if instruction.opcode.byte == 0xae {
+            ((instruction.length == 2
+                && instruction.prefixes
+                    == (Prefixes {
+                        group1: Some(group1),
+                        ..Prefixes::default()
+                    })
+                && instruction.address_size == OperandSize::Qword)
+                || (instruction.length == 3
+                    && instruction.prefixes
+                        == (Prefixes {
+                            group1: Some(group1),
+                            address_override: true,
+                            ..Prefixes::default()
+                        })
+                    && instruction.address_size == OperandSize::Dword))
+                && size == OperandSize::Byte
+        } else if instruction.opcode.byte == 0xaf {
+            instruction.prefixes.rex.is_none_or(|rex| rex & 8 != 0)
+                && if instruction.address_size == OperandSize::Dword {
+                    match (
+                        instruction.length,
+                        instruction.prefixes.operand_override,
+                        instruction.prefixes.rex,
+                    ) {
+                        (3 | 4, false, None) => size == OperandSize::Dword,
+                        (4 | 5, true, None) => size == OperandSize::Word,
+                        (4, false, Some(0x48..=0x4f)) | (5, true, Some(0x48..=0x4f)) => {
+                            size == OperandSize::Qword
+                        }
+                        _ => false,
+                    }
+                } else {
+                    !instruction.prefixes.address_override
+                        && size
+                            == if instruction.prefixes.rex.is_some_and(|rex| rex & 8 != 0) {
+                                OperandSize::Qword
+                            } else if instruction.prefixes.operand_override {
+                                OperandSize::Word
+                            } else {
+                                OperandSize::Dword
+                            }
+                }
+        } else {
+            false
+        }
+}
+
+/// The iterations of one bounded `REP SCAS` step (REPE: `repeat_while_zf`, REPNE: not), shared by
+/// `REPE SCAS` (S7-32 slice P) and `REPNE SCAS` (slice S). Intel SDM 325462-093US Vol. 2B,
+/// REP/REPE/REPZ/REPNE/REPNZ and SCAS: compare AL/AX/EAX/RAX with `[RDI]` as `CMP` does, step RDI by
+/// DF, decrement the count (RCX, or ECX with EDI zero-extended at address size 32); REPE ends when
+/// the count is 0 or ZF = 0, REPNE when the count is 0 or ZF = 1; with a zero count nothing runs.
+/// `None`: the instruction completed (retirement follows); `Some`: the step ends early (a fault,
+/// a stop between iterations, the `REP_ITERATION_WORK_LIMIT` partial exit).
+#[allow(clippy::too_many_arguments)]
+fn rep_scas_iterations(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    next_rip: u64,
+    size: OperandSize,
+    address_size: OperandSize,
+    repeat_while_zf: bool,
+    rflags_defined: &mut u64,
+    stop_requested: &mut dyn FnMut() -> bool,
+) -> Result<Option<StepOutcome>, MemoryError> {
+    let mut completed = 0;
+    let address32 = address_size == OperandSize::Dword;
+    let count = |state: &LongModeState| {
+        if address32 {
+            state.gpr[Register::Rcx as usize] as u32 as u64
+        } else {
+            state.gpr[Register::Rcx as usize]
+        }
+    };
+    while count(state) != 0 {
+        let destination = Operand::Memory(MemoryOperand {
+            segment: crate::long_decode::MemorySegment::Flat,
+            base: AddressBase::Register(Register::Rdi),
+            index: None,
+            scale: 1,
+            displacement: 0,
+            address_size,
+            size,
+        });
+        let observed = match read_operand(state, memory, context, next_rip, destination) {
+            Ok(value) => value,
+            Err(MemoryError::Architectural(fault)) => {
+                return Ok(Some(StepOutcome::Fault(fault)));
+            }
+            Err(error) => return Err(error),
+        };
+        let accumulator = state.gpr[Register::Rax as usize] & size.mask();
+        let (_, flags) = arithmetic_result(
+            size,
+            ArithmeticKind::Cmp,
+            accumulator,
+            observed,
+            state.rflags,
+        );
+        state.rflags = flags;
+        // S7-32 slice P, as `REPE CMPS` (S7-31c): after one comparison the six arithmetic flags are
+        // those of the compare (Intel SDM, SCAS: `temp := EAX - SRC; SetStatusFlags(temp)`), also
+        // when the step ends at the work limit or a stop before the instruction retires. With a
+        // zero count nothing runs: the values of RFLAGS stay, and retirement counts the six as
+        // defined (static effects of the decode, as for `REPE CMPS` and as the turbo JIT composes
+        // them).
+        *rflags_defined |= crate::ARITHMETIC_FLAGS;
+        let step = if state.rflags & (1 << 10) == 0 {
+            size.bytes() as u64
+        } else {
+            0u64.wrapping_sub(size.bytes() as u64)
+        };
+        if address32 {
+            let updated = (state.gpr[Register::Rdi as usize] as u32).wrapping_add(step as u32);
+            state.gpr[Register::Rdi as usize] = u64::from(updated);
+            state.gpr[Register::Rcx as usize] = count(state).wrapping_sub(1);
+        } else {
+            state.gpr[Register::Rdi as usize] =
+                state.gpr[Register::Rdi as usize].wrapping_add(step);
+            state.gpr[Register::Rcx as usize] -= 1;
+        }
+        completed += 1;
+        // Completion or the end condition terminates the instruction before STOP/limit.
+        if count(state) == 0 || (state.rflags & crate::ZF != 0) != repeat_while_zf {
+            break;
+        }
+        if stop_requested() {
+            return Ok(Some(StepOutcome::StopRequested));
+        }
+        if completed == REP_ITERATION_WORK_LIMIT {
+            return Ok(Some(StepOutcome::RepIterationBudgetExhausted));
+        }
+    }
+    Ok(None)
 }
 
 fn read_operand(

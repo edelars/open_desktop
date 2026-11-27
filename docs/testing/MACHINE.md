@@ -628,6 +628,44 @@ diagnostic_vcpu` (34), `--lib uart` (13), `--lib io_apic` (11), `--test
 stage4_uart_irq_probe` (10), `cargo fmt --all -- --check`. Тесты не проверяют
 доставку с LINT-пинов, NMI, Error LVT delivery, CPUID, x2APIC и Linux (S4-38).
 
+### S7-32, срез M: LVT счётчиков производительности `0x340`
+
+Запуск: `cargo test -p od-machine --lib local_apic --offline -- --test-threads=1`
+(86 тестов фильтра: 81 модуля `local_apic` — 76 прежних и 5 новых — и 5 тестов других модулей с
+`local_apic` в имени). Новые тесты: `pmc_lvt_resets_masked_and_stores_vector_delivery_mode_and_mask`
+(сброс `0x10000`, при software disable маскированная запись хранится, снятие маски отклоняется;
+Fixed/SMI/NMI с маской и без; Delivery Status отбрасывается; вектор < 16 хранится; значение Linux
+`0x400`), `windows_hal_local_unit_initialisation_is_accepted` (записи HAL Windows `ntkrnlmp` +
+`0x569990` по порядку и линия PMI `0x100FF`/`0xFE`, запросов нет),
+`linux_maxlvt_four_paths_are_accepted` (`lapic_setup_esr` и `clear_local_APIC` Linux 7.0 при
+Max LVT = 4), `linux_ap_startup_with_maxlvt_four_clears_esr_around_init_and_startup` (запуск AP
+Linux 7.0 при Max LVT > 3 на двух LAPIC: ESR = 0 и чтение, INIT assert/deassert, дважды ESR / STARTUP /
+ESR, всего пять записей ESR; у AP ждут INIT и SIPI), `absent_thermal_and_cmci_lvts_match_the_cpu_identity`
+(ни один CPUID-профиль не объявляет ACPI/TM/TM2, HWP/HFI листа 6, `IA32_MCG_CAP.MCG_CMCI_P`; профили
+перечисляет `every_cpuid_profile` — цепочка исчерпывающего `match`, новый вариант не скомпилируется,
+пока его туда не добавят). Изменены: Version
+`0x00040014` и согласованность Max LVT + 1 = числу реализованных LVT на устройстве с таймером
+(`version_reads_integrated_five_lvt_and_is_read_only`); `LVT_REGS` включает `0x340`, поэтому
+сброс, маскирование при software disable и отсутствие влияния на IRR/ISR/TMR проверяются и для
+PMC (`storage_lvts_reset_masked_and_store_mask_and_vector`, `storage_lvts_have_no_effect_on_requests`,
+`software_disable_masks_new_lvts_and_unmask_is_refused_until_enable`); перебор ошибочных обращений
+содержит `0x340` в реализованных и 14 отвергаемых записей PMC (режимы `001/011/101/110/111`, в том
+числе маскированные INIT/ExtINT, биты 11, 13, 14, 15, 17, 31, выше 32); `0x340` добавлен в
+`dirty`, reset-матрицу (с ревью — и путь `reset_all`), INIT-сброс и проверку ширины/выравнивания;
+состояние снимков `vm_snapshot` содержит немаскированный PMC (`dirty`: `0x400`), поэтому сброс платы и
+восстановление снимка проверяют и его; перебор режимов доставки LINT (`000/010/100/101/111`) идёт для
+`0x350` и `0x360`; `UnknownOffset` закреплён только
+за `0x2f0`/`0x330` (`lvt_entries_without_a_model_are_unsupported_without_effect`,
+`thermal_and_cmci_stay_unknown_offset`). Литерал Version обновлён в
+`without_the_linux_profile_the_lapic_has_no_timer_as_before` (`firmware_board.rs`) и
+`the_guest_reads_the_lapic_version_and_the_ioapic_version_under_the_apic_profile`
+(`linux_direct.rs`). Инъекции (после каждой файл возвращался копией): Version `0x00030014` — 1
+падение, software disable не маскирует PMC — 1, PMC принимает INIT/ExtINT — 1, сброс PMC = 0 — 3,
+Delivery Status хранится — 1, PMC никогда не снимает маску — 9, LINT теряет ExtINT — 5; по ревью:
+`reset_all` сохраняет PMC — 1 (`local_apic`) и 2 (`vm_snapshot`), восстановление снимка маскирует PMC —
+1 (`vm_snapshot`), LINT1 сужен до Fixed/SMI/NMI — 1. Гостевые
+проверки (Windows, Linux `stage4a-apic`, единый цикл Linux) — в [отчёте этапа 7, срез M](../reports/STAGE_7_REPORT.md#срез-m-lvt-счётчиков-производительности-локального-apic-2026-11-26).
+
 ## S4-26a: fixed-edge IOAPIC route
 
 Run `cargo test -p od-machine --lib io_apic::tests --offline -- --test-threads=1`
@@ -672,7 +710,8 @@ discovery.
 Version (`0x00170020`: версия `0x20`, MRE 23) и Arbitration ID (`0x01000000`) через
 IOREGSEL/IOWIN; ID пишется только в битах 27:24 (Arbitration ID следует за ним,
 reset возвращает 1), запись reserved-битов ID и любая запись в Version/Arbitration
-ID — `UnsupportedConfiguration` без изменения снимка `PairState`; чтение и запись
+ID — `UnsupportedConfiguration` без изменения снимка `PairState` (с S7-32, срез N, запись в
+Version/Arbitration ID принимается без изменений, см. ниже); чтение и запись
 всех 24 redirection entries (low/high), независимость входов, запись high только
 0, отсутствие входа 24; записи через окно меняют маску, vector и trigger INTIN4 и
 реально меняют доставку, а остальные входы никогда не доставляют и не имеют
@@ -699,6 +738,176 @@ reset-ID 2 — 3, Version `0x17_0011` — 3, vector < 16 допущен — 2, d
 `--test stage4_uart_irq_probe`, `cargo fmt --all -- --check`. Тесты не
 проверяют logical destination routing, несколько IOAPIC, MSI, доставку с входов
 кроме INTIN4 и приём Linux (S4-38).
+
+### S7-32, срез N: запись в Version и Arbitration ID IOAPIC
+
+Запуск: `cargo test -p od-machine --lib io_apic --offline -- --test-threads=1` (57 тестов: 56
+прежних и 1 новый). Тест `id_is_writable_in_27_24_only_and_version_arbitration_ignore_writes`
+(прежде `…_are_read_only`): запись reserved-битов ID по-прежнему отказ без изменений; запись `0`,
+`0x00170020` и `0xFFFFFFFF` в Version и `0`, `0x06000000`, `0xFFFFFFFF` в Arbitration ID принимается,
+снимок `PairState` не меняется, чтения Version и Arbitration ID прежние (перед записями состояние далеко от сброса: INTIN4 — немаскированный уровневый маршрут `0x51` с поднятой линией и Remote IRR, вход 7 — `MASK | 0x77` с адресатом 3; в конце они читаются прежними); значение `0x1_0000_0000`
+прямо в устройство на этих селекторах — `UnsupportedConfiguration` без изменений (82093AA Table 2,
+§3.2.1–3.2.3). Новый `windows_hal_io_unit_initialisation_is_accepted` повторяет инициализацию IOAPIC
+HAL Windows (`ntkrnlmp` + `0x5697b0`, ISSUE-701): две записи 0 в Version с чтением (оба —
+`0x00170020`), запись ID `чтение | 1 << 24`, для всех 24 входов чтение low, low `0x000100FF`, high `0`;
+итог — ID `0x01000000`, все входы `0x000100FF`/`0`, запросов в LAPIC нет, подъём INTIN4 под маской
+ничего не доставляет. Инъекции (файл возвращался копией): отказ снова — 2 падения, запись в Version
+меняет ID — 1, без проверки ширины — 1, правило только для Version — 1; по ревью — запись сбрасывает
+таблицу перенаправления, снимает Remote IRR INTIN4, маскирует INTIN4, обнуляет адресат входа 7 — по 1. Затем полный
+`cargo test -p od-machine --lib`, `cargo fmt --all -- --check`, `cargo check --workspace --all-targets`;
+комментарии `IOAPIC_ID`/`IOAPIC_PIN_COUNT` прошивки (`acpi/madt.rs`) исправлены без изменения числа
+строк — host-тесты прошивки и SHA-256 ROM (`5e47acc1…`, совпадает с `fw-l.bin`) проверены. Гостевой
+прогон — [отчёт этапа 7, срез N](../reports/STAGE_7_REPORT.md#срез-n-запись-в-read-only-регистры-ioapic-2026-11-26).
+
+### S7-32, срез O: ICW2 8259 в режиме 8086 и листы CPUID 2–6 Windows-профиля
+
+**8259** (`cargo test -p od-machine --lib pic_8259 --offline`, 41 тест: 38 прежних с переделанным
+тестом ICW2/ICW3 и 3 новых). `every_icw2_is_accepted_and_stored_as_written` — все 256 значений ICW2
+у обоих кристаллов принимаются, хранятся как записаны и переводят автомат к ICW3, остальное
+состояние ICW1 не меняется (IMR 0); `unsupported_icw3_is_refused_and_the_step_can_be_retried`
+(бывший `unsupported_icw2_icw3_…`) — ICW3 по-прежнему строгий, после ICW2 `0xD8`;
+`windows_hal_init_sequence_is_accepted_on_both_chips` — последовательность HAL Windows
+(`ntkrnlmp` + `0x56a500`: ICW1 `0x11`, ICW2 `0xD8`, ICW3 `0x04`/`0x02`, ICW4 `0x01`, OCW1 `0xFF`)
+через реальные привязки портов шины, полный снимок обоих кристаллов, IMR читается `0xFF`, фронт под
+маской ничего не даёт; `irq_tests::the_vector_is_t7_t3_of_icw2_with_the_line_in_bits_2_to_0` — для
+ICW2 `0xD8`, `0xDF`, `0x30`, `0x37`, `0xFF`, `0x07` и каждой линии 0–7 вектор `(ICW2 & 0xF8) | line`
+(оракул по таблице «Content of Interrupt Vector Byte for 8086 System Mode» даташита 8259A
+231468-003), сумма `ICW2 + line` при ненулевых битах 2:0 не подтверждается и ничего не меняет, INTA
+ставит ISR, EOI снимает. Прежние тесты пути Linux (ICW2 `0x30`/`0x38`, векторы `0x30`–`0x35`,
+`stage4_pit_irq0_probe`) проходят без правок ожиданий. Инъекции (файл возвращался копией): вектор
+`ICW2 + line` в обеих функциях — 1 падение, только в `acknowledge` — 1, маска `0xF0` — 1, ICW2 снова
+строгий — 4, ICW2 хранится маскированным — 1, ICW3 без проверки — 1.
+
+**CPUID** (`cargo test -p od-isa --lib cpuid --offline`, 31 тест, 3 новых;
+`cargo test -p od-isa --test s2_57_cpuid_windows --test s2_58_cpuid_windows --offline`, 19 и 13).
+`windows_leaves_2_3_5_and_6_are_the_slice_o_values` — лист 2 по байтам (AL = 01H, единственный
+ненулевой дескриптор FFH, бит 31 регистров 0), листы 3 и 5 нули (MONITOR не объявлен), лист 6 —
+только ARAT; `windows_leaf_4_enumerates_the_caches_of_the_identity_and_ends` — тип, уровень,
+self-initializing, строка 64 (= строке `CLFLUSH` листа 1), разделы, ассоциативность, наборы и
+размер каждого кэша по формуле SDM Vol. 1 Table 21-14, под-листы 4, 5, `0x100`, `u32::MAX` —
+нули; `windows_leaf_4_follows_the_vcpu_topology` — для 2, 4, 64, 65, 255 vCPU поля EAX[31:26] и
+EAX[25:14] (L1 — 0; числа больше 4 — выше предела платы `MAX_VCPUS` — закрепляют только границу 6-битного поля ядер, 63) и три слова, посчитанные вручную; у прочих профилей листа 4 нет.
+Обновлены ожидания максимального листа (6), список нулевых листов и `CPUID` в Long64 (`mov ecx`
+под-листа для листа 4). Инъекции: максимум 5 — 1 падение (и `cpuid_in_long64_…` интеграционного
+теста), без ARAT — 1, под-лист 4 и выше повторяет L3 (цикл гостя не кончится) — 2, лист 4 без
+под-листа — 2 (и интеграционный тест), общий L1 — 1, без границы поля ядер — 1, дескриптор FEH —
+1, лист 5 как у идентичности — 2, `query_for_vcpu` без под-листа — 2, HWP в листе 6 —
+`absent_thermal_and_cmci_lvts_match_the_cpu_identity` (`od-machine`). Затем полные `cargo test -p od-isa`,
+`cargo test -p od-machine --lib`, `cargo test -p od-runner`, `cargo check --workspace --all-targets`,
+`cargo fmt --all -- --check`, `python3 tests/system/firmware_boot_smoke.py`. Гостевой прогон Windows —
+[отчёт этапа 7, срез O](../reports/STAGE_7_REPORT.md#срез-o-icw2-8259-и-arat-в-cpuid-windows-профиля-2026-11-26); Linux не повторялся: путь Linux (ICW2
+`0x30`/`0x38`, Linux-профили CPUID) не изменился.
+
+### S7-32, срез Q: доставка исключений гостю по SDM
+
+**Модель SDM** (`cargo test -p od-isa --test s7_32_exception_delivery --offline`, 12 тестов). Модель доставки
+написана в тесте заново по Intel SDM 325462-093US (Vol. 3A Table 7-1, 7-4, 7-5, §7.12–§7.14, Vol. 3B §20.3.1.1,
+порядок проверок псевдокода Vol. 2A «INT n») и проходит те же проверки по виду памяти только на чтение; память
+теста — страницы с отсутствием и защитой от записи (`#PF` с кодом P/W/U) и инъекцией backend-ошибки.
+`every_vector_from_cpl0_and_cpl3_matches_the_model` — 16 событий (fault-векторы 0, 5, 6, 7, 10–14, 16, 17, 19,
+20, 21; trap `#DB`; abort `#MC`) × CPL0/CPL3 × шлюзы `0x8E`/`0x8F`/`0xEE` × IST 0/1/7 × три смещения RSP × три
+набора RFLAGS × бит Accessed: 5 184 доставки, результат, состояние целиком, кадр по словам, CR2;
+`a_broken_delivery_raises_the_sdm_exception_and_table_7_5_decides` — 16 событий × 22 поломки доставки × шлюз `#DF`
+(IST 1, сломан так же, нулевой) × CPL0/CPL3 против модели, достигнуты serial-доставки `#GP`/`#NP`/`#TS`/`#SS`/`#PF`,
+`#DF` и shutdown; `two_broken_checks_raise_the_exception_of_the_earlier_one` — пары поломок в порядке псевдокода (стек и неканонический текущий RSP раньше RIP обработчика, DPL раньше P дескриптора, бит S и тип раньше P шлюза и др.: первое вложенное исключение названо явно); сверка записей — без вложенных исключений ровно слова кадра и бит Accessed по порядку; ручные кадры `#DE`, `#PF` с CPL3 и `#DB`; конструкторы по Table 7-1; классические цепочки;
+кадр поперёк страницы; отказы модели без записи; тень `Blocking`; backend-ошибки; shutdown через IST-`#DF`; форма
+`#DE` Windows. В модуле — `interrupt::exception::tests::table_7_5_pairs`. Прежние тесты доставок
+(`cpl0_profile_set`, 1 682) проходят без правок ожиданий.
+
+**Плата и turbo** (`cargo test -p od-machine --lib --offline`). Новые: `cpl0_set_board_windows_divide_error_under_try_continues_at_the_scope_target`
+(функция ядра `+0xbed1a0` байт в байт с данными, обработчик делает то, что SEH ядра: 23 ретирации, RAX/RDX/R8 не
+тронуты, кадр с RIP `idiv` и RF = 1), `cpl0_set_board_a_not_present_divide_gate_is_a_double_fault_on_the_ist_stack`,
+`cpl0_set_board_delivers_a_ud_through_its_gate`, `cpl0_set_board_page_fault_through_a_gate_beyond_the_idt_limit_is_a_triple_fault`,
+`cpl0_set_board_page_fault_with_an_unmapped_stack_is_a_triple_fault`,
+`user_mode_facade_a_cpl3_ud_is_delivered_through_rsp0_and_through_an_ist`,
+`guest_only_a_nested_page_fault_drops_the_cache_too`, по ревью — `guest_only_a_triple_fault_with_a_page_fault_in_its_chain_drops_the_cache`, `cpl0_set_board_page_fault_observations_are_for_a_page_fault_entered_as_itself`, `native_fault_delivery_needs_the_page_fault_record_of_the_instruction`; od-host — `paged_host_loop::tests::s6_42c::s7_32q_a_native_triple_fault_is_the_shutdown_of_the_vcpu`; `turbo::tests::exceptions_after_generated_code_match_the_general_step`
+(шесть исключений после сгенерированного кода, обработчик `HLT` и обработчик с возвратом: turbo равен общему шагу).
+Переписаны тесты прежних остановок, которые по SDM — вложенные исключения или тройная ошибка (список — в
+[отчёте этапа 7, срез Q](../reports/STAGE_7_REPORT.md#срез-q-доставка-исключений-гостю-по-sdm-2026-11-27)).
+
+**Инъекции** (16, исходный файл возвращался): RF кадра fault, правило contributory → `#PF`, бит EXT, порядок тип/P,
+IST, CR2 вложенного `#PF`, RF кадра trap, `activity` shutdown, селектор `#TS`, код `#DF`, `#GP` 32-битного
+обработчика, `#SS` неканонического стека TSS, сохранённый RIP вложенного исключения, счётчик `#GP` платы, доставка
+только `#PF`/`#GP` на плате — пойманы; сброс кэша при вложенном `#PF` — пойман после добавления
+`guest_only_a_nested_page_fault_drops_the_cache_too`. По ревью ещё 9, все пойманы: тройная ошибка нативного шага как «не доставлено», RIP обработчика раньше стека, без проверки текущего RSP, P дескриптора раньше DPL, тип не present шлюза без бита S, без `FaultRipMismatch`, тройная ошибка без сброса кэша, наблюдения для любого доставленного `#PF` (после проверки `first_page_fault` регистратора), бит Accessed пишется при A = 1.
+
+**Итоговые проверки** (свой `CARGO_TARGET_DIR`; после доработки по ревью — один раз на итоговом коде): `cargo test -p od-isa` —
+7 140 тестов, 53 бинарника, 0 отказов (`s7_32_exception_delivery` 12, `cpl0_profile_set` 1 682);
+`cargo test -p od-machine --lib` — 2 720, 18 ignored, 0 отказов (из них `cpl0_set_board*` 69, `guest_only*` 15,
+`user_mode_facade*` 14, `set_facade*` 29, `irq_hook` 18, `nmi::` 8); `cargo test -p od-host --lib paged_host_loop` — 93,
+1 ignored, 0 отказов; `cargo test -p od-runner` — 1 118, 5 ignored, 0 отказов;
+`cargo check --workspace --all-targets --offline` — чисто (предупреждения прежние: `s7_31i_ldmxcsr`, `page_walk.rs`,
+`bus.rs`, od-host); `cargo fmt --all -- --check` — чисто; `python3 tests/system/firmware_boot_smoke.py` — код 0
+(до доработки; транскрипты прошивки не менялись, доработка путь прошивки не трогает). Linux (рецепт S6-21 `stage4a-apic`, `--seed 24301`, бюджет 2,5·10⁹, 1 296 с):
+до доработки (доработка путь Linux не меняет: см. отчёт) запись остановки совпадает со срезом M поле в поле (`budget_exhausted`, 2 499 983 194 ретирации, 11 286 в CPL3, 18 072
+прерывания, 35 исключений — 34 `#PF` и 1 `#GP`), COM1 тот же (23 101 байт, SHA-256 `0ca15a89…`), проверка
+`build_stage6_smp_initramfs.py --verify-report` — код 0. Гостевой прогон Windows —
+[отчёт этапа 7, срез Q](../reports/STAGE_7_REPORT.md#срез-q-доставка-исключений-гостю-по-sdm-2026-11-27); запись данных —
+[`s7-32q-exception-delivery.json`](../reports/data/stage7/s7-32q-exception-delivery.json). Независимое ревью — «доработать»,
+после исправлений повторное — «принять».
+
+### S7-32, срез R: CR0.WP = 0 в наборе CPL0, снимок обходчика и журнал `MOV CR0`
+
+**ISA** (`cargo test -p od-isa --test cpl0_profile_set --offline`). Новые:
+`s7_32_slice_r_cr0_wp_is_cleared_and_restored_by_every_mov_cr0_form` (формы RAX, RCX, R14; CR0 с AM/CD и без; состояние
+целиком, RIP, неопределённость флагов, без обращений к памяти), `s7_32_slice_r_a_cr0_without_wp_is_admitted_at_the_entry_and_pe_pg_stay_outside`,
+`s7_32_slice_r_the_windows_wp_window_clears_and_restores_cr0_and_cr8` (окно ядра `+0xc185d8…+0xc18635` байт в байт с
+членом CR8). Ожидания изменены только в пунктах WP: `cr0_write_outside_policy_is_unsupported_without_mutation`,
+`cr0_am_does_not_widen_the_policy_to_other_bits`, `mov_cr0_rdi_follows_the_set_policy_...`.
+
+**Плата, адаптер, turbo** (`cargo test -p od-machine --lib --offline`). Плата (`linux_direct`):
+`cpl0_set_board_a_cleared_wp_writes_a_read_only_page_and_the_restored_wp_faults` (страница супервизора и пользовательская
+страница только для чтения, один квант: запись при WP = 0, `#PF` с кодом 3 после восстановления; контроль без снятия WP),
+`cpl0_set_board_a_quantum_split_inside_the_wp_window_changes_nothing` (вызовы по k = 1…7 инструкций с постоянным кэшем
+выборки `WriteWatch` и `GuestOnly`), `cpl0_set_board_every_cr0_of_the_set_policy_is_a_walker_cr0` (48 значений CR0 политики),
+`cpl0_set_board_the_windows_wp_smc_probe_returns_zero_and_the_journal_shows_it` (проба `+0xc17394…+0xc17434` байт в байт
+на цикле платы с членами CR8 и FP, цель `33 c0 ff c0 c3` в странице только для чтения: EAX = 0, байт восстановлен, журнал —
+две записи с ECX = 0 и равным числом исключений), `cpl0_set_board_the_patchguard_wp_window_writes_ptes_and_read_only_pages`
+(окно 2.4 сокращённое: PDE страницы 2 MiB R/W 0 → 1 → 0 через окно таблиц, переключение CR4.PGE после каждой записи,
+16 байт в страницу только для чтения, `ret` в неё же, восстановление WP, вызов записанного `ret`; затем запись — `#PF` с
+кодом 3 и CR2 на последней инструкции; проверяются RIP остановки, 31 ретирация, CR0 и CR4, 16 байт, байт `c3`, PDE снова
+только для чтения), `cpl0_set_board_the_journal_records_a_faulting_and_a_refused_mov_cr0` (записи `#GP(0)` и `Unsupported`;
+тот же прогон без журнала даёт то же состояние, выход, ретирации и исключения).
+Адаптер: `s7_32_slice_r_write_rights_follow_cr0_wp_for_the_supervisor_only` (PTE супервизора/пользователя × WP × CPL;
+ошибки 3 и 7, бит D). Turbo против общего шага (`turbo::tests::s7_32_slice_r_*`, 9): окно ядра (CR8 — NOP той же длины),
+запись в страницу только для чтения сгенерированным кодом и формой с GS без шаблона, кванты по 1, 2, 3, 5, 8 инструкций,
+проба SMC (кванты 1, 2, 3, 7), цель с медленно декодируемой формой (`65 8b 04 25 …`: до записи её декод лежит в `slow_insns`,
+после — декод новых байтов), `REP STOSB`, окно PatchGuard (запись PTE, переключение CR4.PGE, копирование, `ret` в код), PTE
+между двумя окнами (перенос на другой кадр и снятие P), представление TLB для общего шага. Модуль: `cr0_journal::tests`.
+Сравнение с общим шагом не ловит ошибку, общую для обоих путей (снимок обходчика не пересобран — оба исполняют окно с WP = 1
+одинаково), поэтому тесты окна PatchGuard, PTE между окнами (оба варианта) и разбиения кванта (программа с записью)
+проверяют и абсолютный итог по RAM машины turbo (`Outcome::turbo`): записи окна в кадре страницы только для чтения, байт
+`c3`, PTE, CR0 и CR4 после остановки, код ошибки, сохранённый RIP кадра `#PF` (инструкция после окна, а не запись внутри
+него) и CR2. Окно ядра (`+0xc185d8…`) пишет только в стек (страница для записи): ошибку снимка в нём видит только
+инвариант `debug_assert` на границе (в инъекции он снят).
+
+**Runner** (`cargo test -p od-runner --offline`): `cr0_log_needs_the_unified_loop_and_a_limit_from_1_to_4096`,
+`a_cr0_log_run_reports_the_journal_and_is_no_diagnostic_run`.
+
+**Инъекции** (файл возвращался исходным, `work/s7-32/r/mut/`, второй прогон — после ревью на усиленных тестах): политика без
+WP — 14 + 4 падения (od-machine + od-isa); цикл без пересборки снимка (инвариант снят) — 12, в том числе окно PatchGuard
+turbo и платы, PTE между окнами только с вариантом «снятие P» (отдельный прогон: 1) и разбиение кванта turbo только с
+программой записи (отдельный прогон: 1); окно ядра turbo при ней не падает (записей в страницы только для чтения нет, см. выше), тестов ISA она не касается (цикл — в od-machine);
+пересборка только по CR4 — 12; ключ слота turbo без WP — 4; `view_host` без сравнения снимков — 1; политика допускает и
+PG = 0 — 4 (od-isa, первый прогон: od-isa не менялся); блоки не удаляются при записи в код — 1 (проба SMC; в первом прогоне
+падал и тест медленного декода — до его переделки при разборе следующей инъекции); `fast_translate` без WP — 4;
+`table_written` пропускает листовой кадр — 1 (первый прогон); журнал без формы RAX — 1. Не пойманы и записаны с причиной: запись
+`slow_insns` не удаляется при записи в код — не наблюдаема (следующий прогон компилирует цель заново, и `keep_decodes`
+заменяет запись; тест проверяет, что запомнен декод новых байтов); листовой кадр сбрасывает только записи поиска — маскируется
+(кадр снимается с наблюдения, следующий обход ставит его как новый, и `flush_write_tlb` очищает TLB записи всех слотов).
+
+**Итоговые проверки** (один раз, свой `CARGO_TARGET_DIR`): `cargo fmt --all -- --check` — чисто;
+`cargo check --workspace --all-targets --offline` — чисто (предупреждения прежние: `page_walk.rs`, `bus.rs`, od-host,
+`s7_31i_ldmxcsr`); `cargo test -p od-isa` — 7 143, 0 отказов; `cargo test -p od-machine --lib` — 2 736, 18 ignored,
+0 отказов; `cargo test -p od-runner` — 1 120, 5 ignored, 0 отказов; `cargo test -p od-testkit -p od-host -p od-jit` — 2 046,
+15 ignored, 0 отказов; `python3 tests/system/firmware_boot_smoke.py` — код 0. Linux (рецепт S6-21 `stage4a-apic`, `--seed 24301`, 2,5·10⁹, 1 293 с,
+`work/s7-32/r/lrun.sh`): запись совпадает со срезом Q во всех 177 полях (`budget_exhausted`, 2 499 983 194 ретирации,
+11 286 в CPL3, 18 072 прерывания, 35 исключений — 34 `#PF` и 1 `#GP`, COM1 тот же); `--verify-report` — код 0.
+Статистических полей (счётчиков кэша выборки и обходов) запись `linux-direct` без `OD_FETCH_CACHE_STATS` не содержит, сравнивать
+нечего. Turbo против `--no-turbo` того же runner (`tools/bench/linux_boot_perf.py record` и `compare`, Linux через прошивку, ядро Linux патчит свой код в turbo): G100 и G3200 — `GOLDEN: MATCH` (G3200: 3,5 с turbo и 1 440 с общим шагом, строка `Run /init` в COM1, 21 005 прерываний, 190 инструкций CPL3). Прогоны Windows — [отчёт этапа 7, срез R](../reports/STAGE_7_REPORT.md#срез-r-cr0wp--0-в-наборе-cpl0-2026-11-27).
+После ревью (только затронутые наборы, свой `CARGO_TARGET_DIR`): `cargo fmt --all -- --check` и `cargo check --workspace
+--all-targets --offline` — чисто; `cargo test -p od-machine --lib` — 2 737, 18 ignored; `cargo test -p od-runner` — 1 120,
+5 ignored; 0 отказов.
 
 ## S4-27a: caller-driven APIC interrupt entry
 
