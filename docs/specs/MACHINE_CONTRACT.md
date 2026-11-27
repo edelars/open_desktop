@@ -496,18 +496,21 @@ unchanged (see the S4-27i5 section). See the
 
 Нормативно: [DISPLAY_DEVICE.md](DISPLAY_DEVICE.md), раздел 14, и
 [DISPLAY_DRIVER_V1.md](../../protocols/guest/DISPLAY_DRIVER_V1.md). Здесь записаны
-только границы, реализованные в `crates/od-machine/src/display_device.rs`. Код
-написан и ожидает ревью.
+только границы, реализованные в `crates/od-machine/src/display_device.rs`.
+Targeted gates и независимое ревью прошли 2026-11-27; задача S10-13 принята.
 
-- **Ревизия.** `VERSION = 2`, `CAPS = 0x3` на момент S10-13 (бит 0 `MODE_LIST`,
-  бит 1 `EVENTS`; биты 2–3 без своих блоков равны `0`). С блоком курсора
-  (раздел «Display device, cursor (S10-14)» ниже) `CAPS = 0x7`, в конфигурации с двумя
-  экранами (раздел «Display device, second screen (S10-15)» ниже) `CAPS = 0xF`. Один тип `DisplayDevice` обслуживает
+- **Ревизия.** `VERSION = 2`; базовая конфигурация S10-13 имела `CAPS = 0x3`
+  (бит 0 `MODE_LIST`, бит 1 `EVENTS`). Cursor-enabled конфигурация одного экрана
+  имеет `CAPS = 0x7`, двухэкранная — `CAPS = 0xF`; эти опциональные расширения
+  описаны в разделах «Display device, cursor (S10-14)» и «Display device, second
+  screen (S10-15)» ниже и имеют отдельные открытые критерии приёмки. Один тип `DisplayDevice` обслуживает
   гостей обеих ревизий: регистры ревизии 1, их значения, порядок проверок,
   счётчики, backend-ошибки и host API раздела «Display device (S10-03)» не
   изменены; меняются только значения `VERSION` и `CAPS`. Новые регистры
-  занимают бывший резерв `0x100–0x1FC` и `0x400–0x7FC`; `0x200–0x3FC`, `IRQ_*` и
-  остальной резерв читаются как `0`, запись игнорируется.
+  занимают бывший резерв `0x100–0x1FC` и `0x400–0x7FC`; блоки `0x200–0x3FC`
+  используются опциональными функциями при соответствующих битах `CAPS`, а
+  когда эти функции выключены, остаются резервом; `IRQ_*` и прочий резерв
+  читаются как `0`, запись игнорируется.
 - **Регистры.** 17 именованных (`DRIVER_PROTOCOLS`, `DRIVER_PROTOCOL`,
   `EVENT_STATUS`, `MODE_COUNT`, `EVENT_PENDING`, `EVENT_CAPACITY`, `EVENT_POP`,
   `EVENT_SEQ_LO/HI`, `EVENT_TYPE`, `EVENT_ARG0..3`, `RESPONSE_SEQ_LO/HI`,
@@ -544,11 +547,11 @@ unchanged (see the S4-27i5 section). See the
   `DRIVER_PROTOCOL <- 0` (открытый запрос → `Cancelled`), обнуляет
   `RESPONSE_SEQ_*` и `EVENT_STATUS`; `next_event_seq` и последний запрос
   сохраняются.
-- **Не реализовано.** Прерывания, snapshot,
-  путь запроса UI → VMHost → C ABI `od-host` (ABI в этом срезе не менялся;
-  DISPLAY_DEVICE.md, 14.15.1), драйверы. Гостевой CPU-путь по-прежнему не имеет
-  dword MMIO-записи (13.1), поэтому гостевой код не проверен: события и ответы
-  проверены записями и чтениями через `MachineBus`.
+- **Не реализовано в S10-13.** Прерывания, snapshot, путь запроса UI → VMHost →
+  C ABI `od-host` (ABI в этом срезе не менялся; DISPLAY_DEVICE.md, 14.15.1),
+  гостевые display-драйверы. Блокер dword MMIO §13.1 снят S10-08 для firmware-board
+  CPU-пути. Сам протокол событий/ответов S10-13 всё ещё проверен через
+  `MachineBus`, а не гостевым display-driver кодом.
 - **Проверено.** Unit-тесты `display_device.rs` и интеграционные
   `tests/display_device.rs`: значения после reset регистров 14.5, неизменность
   при записи в RO и резерв, проба ревизии 1, таблица режимов (побайтное сравнение образа, собранного из dword-чтений; каждая
@@ -562,7 +565,7 @@ unchanged (see the S4-27i5 section). See the
 
 Нормативно: [DISPLAY_DEVICE.md](DISPLAY_DEVICE.md), раздел 15. Здесь записаны
 только границы, реализованные в `crates/od-machine/src/display_device.rs`. Код
-устройства написан и ожидает ревью. Display host ABI ([DISPLAY_HOST_ABI_V1.md](DISPLAY_HOST_ABI_V1.md),
+устройства прошёл review; путь ABI/VMHost/UI ожидает отдельного review. Display host ABI ([DISPLAY_HOST_ABI_V1.md](DISPLAY_HOST_ABI_V1.md),
 раздел 9), публикация в VMHost (frame transport v2) и наложение в UI реализованы в S10-14.
 
 - **Блок.** Опциональный блок ревизии 2 по `CAPS` биту 2: `CAPS = 0x7`,
@@ -630,7 +633,8 @@ display host ABI — [DISPLAY_HOST_ABI_V1.md](DISPLAY_HOST_ABI_V1.md), разд�
 последовательность драйвера — [DISPLAY_DRIVER_V1.md](../../protocols/guest/DISPLAY_DRIVER_V1.md),
 раздел 10a. Здесь записаны только границы, реализованные в
 `crates/od-machine/src/display_device.rs`, `physical_memory.rs` и `bus.rs`. Код
-написан и ожидает ревью.
+прошёл review; критерии S10-15 закрыты частично и задача остаётся открытой до
+сквозной проверки двух гостевых кадров.
 
 - **Конфигурация.** Число экранов задаёт конструктор при создании устройства и не
   меняется: `DisplayDevice::new_with_handle()` — один экран (`CAPS = 0x7`, блок
