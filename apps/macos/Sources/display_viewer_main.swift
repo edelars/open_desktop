@@ -14,7 +14,7 @@ import ODShared
 // the frames of FRAME_TRANSPORT_V1.md in a Metal window, or, with `--dump-frame PATH`, renders offscreen
 // without any window and writes the raw frame (B, G, R, X rows, stride = width * 4).
 //
-// usage: display-viewer --vmhost PATH [--profile pattern|probe] [--dump-frame PATH [--dump-size WxH] [--backing-scale S] [--dump-cursor-test X,Y,HX,HY,E[,T]]] [--pixel-exact] [--input-channel] [--timeout-ms N] [--close-after-ms N]
+// usage: display-viewer --vmhost PATH [--profile pattern|probe] [--dump-frame PATH [--dump-size WxH] [--backing-scale S] [--dump-cursor-test X,Y,HX,HY,E[,T]]] [--dump-screen1 PATH --screens 2] [--pixel-exact] [--input-channel] [--timeout-ms N] [--close-after-ms N]
 //
 // S10-24 `--watch-ms N` (test-only, offscreen, no window, no dump): prints one `viewer-state: ...` line for every change of the
 // reader state of screen 0 until the connection ends or N ms have passed, then stops VMHost and prints one `viewer-end: ...` line.
@@ -48,7 +48,7 @@ private enum ViewerError: Error, CustomStringConvertible {
     var description: String {
         switch self {
         case let .usage(text):
-            return "\(text)\nusage: display-viewer --vmhost PATH [--profile pattern|probe] [--dump-frame PATH [--dump-size WxH] [--backing-scale S] [--dump-cursor-test X,Y,HX,HY,E[,T]]] [--pixel-exact] [--input-channel] [--watch-ms N] [--timeout-ms N] [--close-after-ms N]"
+            return "\(text)\nusage: display-viewer --vmhost PATH [--profile pattern|probe] [--dump-frame PATH [--dump-size WxH] [--backing-scale S] [--dump-cursor-test X,Y,HX,HY,E[,T]]] [--dump-screen1 PATH --screens 2] [--pixel-exact] [--input-channel] [--watch-ms N] [--timeout-ms N] [--close-after-ms N]"
         case let .metal(text): return "Metal: \(text)"
         case let .state(text): return "viewer state: \(text)"
         case let .vmhost(text): return "VMHost: \(text)"
@@ -65,6 +65,8 @@ private struct ViewerConfig {
     /// S10-15, test-only: which screen the offscreen dump renders (1 needs `--screens 2`).
     var dumpScreen = 0
     var dumpPath: String?
+    /// S10-15, test-only paired dump; used with --dump-frame and --screens 2.
+    var dumpScreen1Path: String?
     /// S10-24, test-only: watch the reader state for this long (see the header comment).
     var watchMs: UInt64?
     var timeoutMs: UInt64 = 10_000
@@ -101,7 +103,7 @@ private struct ViewerConfig {
             index += 2
         }
         let known: Set<String> = [
-            "vmhost", "profile", "dump-frame", "timeout-ms", "close-after-ms", "dump-size", "backing-scale", "screens", "dump-screen",
+            "vmhost", "profile", "dump-frame", "dump-screen1", "timeout-ms", "close-after-ms", "dump-size", "backing-scale", "screens", "dump-screen",
             "dump-cursor-test", "watch-ms",
         ]
         if let unknown = values.keys.first(where: { !known.contains($0) }) {
@@ -130,6 +132,20 @@ private struct ViewerConfig {
             config.profile = profile
         }
         config.dumpPath = values["dump-frame"]
+        config.dumpScreen1Path = values["dump-screen1"]
+        if config.dumpScreen1Path != nil {
+            guard config.dumpPath != nil, config.screens == 2, values["dump-screen"] == nil else {
+                throw ViewerError.usage("--dump-screen1 needs --dump-frame and --screens 2; do not combine with --dump-screen")
+            }
+            guard let screen0Path = config.dumpPath, let screen1Path = config.dumpScreen1Path,
+                  !outputPathsAlias(screen0Path, screen1Path) else {
+                throw ViewerError.usage("paired dump output paths must resolve to distinct files")
+            }
+            guard !inputChannel, values["dump-size"] == nil, values["backing-scale"] == nil,
+                  values["dump-cursor-test"] == nil else {
+                throw ViewerError.usage("--dump-screen1 supports only an unscaled paired frame dump")
+            }
+        }
         if let text = values["watch-ms"] {
             guard let value = UInt64(text), value > 0, value <= 600_000 else { throw ViewerError.usage("bad --watch-ms (1...600000)") }
             guard config.dumpPath == nil, !inputChannel, config.screens == 1 else {
@@ -447,6 +463,127 @@ private func runOffscreen(config: ViewerConfig, dumpPath: String) throws {
         + "cursor=\(describe(rendered.cursor)) path=\(dumpPath)")
 }
 
+/// S10-15 profile-4 smoke: both screens must be SHOWING before either output is written.
+private func normalizedOutputPath(_ path: String) -> String {
+    let isAbsolute = path.hasPrefix("/")
+    let basePath = isAbsolute ? "/" : URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        .resolvingSymlinksInPath().standardizedFileURL.path
+    var resolved = basePath.split(separator: "/").map(String.init)
+    var unresolved: [String] = []
+
+    // Resolve existing prefixes as each component is consumed. Lexically collapsing `..` first is incorrect when
+    // the preceding component is a symlink (for example, `link/../out` uses the link target's parent).
+    for component in path.split(separator: "/", omittingEmptySubsequences: true).map(String.init) {
+        if component == "." { continue }
+        if component == ".." {
+            if !unresolved.isEmpty { unresolved.removeLast() }
+            else if !resolved.isEmpty { resolved.removeLast() }
+            continue
+        }
+        if !unresolved.isEmpty {
+            unresolved.append(component)
+            continue
+        }
+        let candidate = "/" + (resolved + [component]).joined(separator: "/")
+        if FileManager.default.fileExists(atPath: candidate) {
+            let canonical = URL(fileURLWithPath: candidate).resolvingSymlinksInPath().standardizedFileURL.path
+            resolved = canonical.split(separator: "/").map(String.init)
+        } else {
+            unresolved.append(component)
+        }
+    }
+    return "/" + (resolved + unresolved).joined(separator: "/")
+}
+
+private func fileIdentity(_ path: String) -> (volume: NSNumber, file: NSNumber)? {
+    guard let attributes = try? FileManager.default.attributesOfItem(atPath: path),
+          let volume = attributes[.systemNumber] as? NSNumber,
+          let file = attributes[.systemFileNumber] as? NSNumber else { return nil }
+    return (volume, file)
+}
+
+private func existingAncestor(of path: String) -> URL {
+    var url = URL(fileURLWithPath: path).deletingLastPathComponent()
+    while !FileManager.default.fileExists(atPath: url.path), url.path != "/" {
+        url = url.deletingLastPathComponent()
+    }
+    return url
+}
+
+private func volumeProperties(for path: String) -> (caseSensitive: Bool?, uuid: String?, ancestor: URL) {
+    let ancestor = existingAncestor(of: path)
+    let values = try? ancestor.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey, .volumeUUIDStringKey])
+    return (values?.volumeSupportsCaseSensitiveNames, values?.volumeUUIDString, ancestor)
+}
+
+private func outputPathsAlias(_ first: String, _ second: String) -> Bool {
+    let firstPath = normalizedOutputPath(first)
+    let secondPath = normalizedOutputPath(second)
+    if firstPath == secondPath { return true }
+
+    // Existing hard links have different paths but share the same filesystem and file numbers.
+    if let firstIdentity = fileIdentity(firstPath), let secondIdentity = fileIdentity(secondPath),
+       firstIdentity.volume == secondIdentity.volume && firstIdentity.file == secondIdentity.file { return true }
+
+    // Non-existing output files on a case-insensitive volume can still alias. Query volume properties from an
+    // existing ancestor, then compare case-folded paths only when both destinations are on the same volume.
+    let firstVolume = volumeProperties(for: firstPath)
+    let secondVolume = volumeProperties(for: secondPath)
+    let sameVolume: Bool
+    if let firstUUID = firstVolume.uuid, let secondUUID = secondVolume.uuid {
+        sameVolume = firstUUID == secondUUID
+    } else if let firstParent = fileIdentity(firstVolume.ancestor.path),
+              let secondParent = fileIdentity(secondVolume.ancestor.path) {
+        sameVolume = firstParent.volume == secondParent.volume && firstParent.file == secondParent.file
+    } else {
+        sameVolume = firstVolume.ancestor.path == secondVolume.ancestor.path
+    }
+    return sameVolume && (firstVolume.caseSensitive == false || secondVolume.caseSensitive == false)
+        && firstPath.compare(secondPath, options: [.caseInsensitive]) == .orderedSame
+}
+
+private func runPairedOffscreen(config: ViewerConfig, screen0Path: String, screen1Path: String) throws {
+    let session = try ViewerSession(config: config, presenter: try MetalPresenter())
+    func states() -> [FrameReaderState] {
+        [session.reader.windowState(screen: 0), session.reader.windowState(screen: 1)]
+    }
+    let deadline = DispatchTime.now().uptimeNanoseconds + config.timeoutMs * 1_000_000
+    while states().contains(where: { $0 != .showing && !$0.isTerminal }) {
+        if states().contains(.disabled) { break }
+        if DispatchTime.now().uptimeNanoseconds >= deadline { break }
+        session.step(timeoutMs: 50)
+    }
+    let finalStates = states()
+    guard finalStates == [.showing, .showing] else {
+        let status = session.shutdown()
+        throw ViewerError.state("paired dump requires both screens SHOWING; screen0=\(describe(finalStates[0])) "
+            + "screen1=\(describe(finalStates[1])) (VMHost exit status \(status))")
+    }
+
+    var outputs: [(path: String, frame: AcceptedFrame, pixels: [UInt8], generation: UInt64)] = []
+    for screen in 0..<2 {
+        let presenter = session.presenters[screen]
+        guard let frame = session.reader.screens[screen].lastFrame,
+              let rendered = presenter.renderOffscreen(targetWidth: frame.width, targetHeight: frame.height, mode: config.mode) else {
+            _ = session.shutdown()
+            throw ViewerError.metal("offscreen render failed for screen \(screen)")
+        }
+        outputs.append((screen == 0 ? screen0Path : screen1Path, frame, rendered.pixels,
+            session.reader.screens[screen].lastFrame?.generation ?? 0))
+    }
+    let status = session.shutdown()
+    guard status == 0 else { throw ViewerError.vmhost("exit status \(status) after EOF") }
+    for output in outputs {
+        guard FileManager.default.createFile(atPath: output.path, contents: Data(output.pixels)) else {
+            throw ViewerError.io("cannot write \(output.path)")
+        }
+    }
+    for (screen, output) in outputs.enumerated() {
+        print("dump-frame ok: screen=\(screen) state=SHOWING width=\(output.frame.width) height=\(output.frame.height) "
+            + "bytes=\(output.pixels.count) generation=\(output.generation) path=\(output.path)")
+    }
+}
+
 // MARK: Watch (S10-24)
 
 private func runWatch(config: ViewerConfig, watchMs: UInt64) throws {
@@ -628,7 +765,11 @@ struct DisplayViewerMain {
         }
         if let dumpPath = config.dumpPath {
             do {
-                try runOffscreen(config: config, dumpPath: dumpPath)
+                if let screen1Path = config.dumpScreen1Path {
+                    try runPairedOffscreen(config: config, screen0Path: dumpPath, screen1Path: screen1Path)
+                } else {
+                    try runOffscreen(config: config, dumpPath: dumpPath)
+                }
             } catch {
                 fputs("display-viewer: \(error)\n", stderr)
                 exit(1)
