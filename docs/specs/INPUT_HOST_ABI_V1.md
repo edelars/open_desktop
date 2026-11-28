@@ -1,15 +1,17 @@
 # Opt-in host input ABI v1
 
-**Status (2026-11-28):** normative event and operation contract for a future
-host ABI. The internal Rust owner registry and batch adapter are implemented
-in `od-host::firmware_input_owner`; they are not a public C ABI, and do not
-provide VMHost socket integration or guest delivery. The owner entry MUST retain the exact
+**Status (2026-11-28):** normative contract for the opt-in public input C ABI.
+The header and exported symbols are implemented in
+`include/open_desktop/input_abi_v1.h` and `od-host::input_abi_v1`, over the
+internal Rust owner registry and batch adapter in
+`od-host::firmware_input_owner`. They do not provide VMHost socket integration
+or guest delivery. The owner entry MUST retain the exact
 `LoadedFirmwareBoard` returned by `load_firmware_image(image, &config)` and
 delegate run, display and input operations to that same entry. Input binding
 uses a distinct opaque machine-owner token, not a display or CPU-session
 handle. Logical batch queuing and conversion to the existing xHCI primitive
-queue are implemented and tested for the internal Rust path. Public ABI and
-VMHost integration remain open under [ISSUE-721](../KNOWN_ISSUES.md#issue-721).
+queue are implemented and tested for the internal Rust and public C ABI paths.
+VMHost integration remains open under [ISSUE-721](../KNOWN_ISSUES.md#issue-721).
 S10-16 remains partial/open and `GUEST_DELIVERY = 0`.
 
 This is a separate opt-in ABI. It does not extend or reinterpret
@@ -22,9 +24,9 @@ v1 wire format remains unchanged and is not silently translated or retried as
 v2. An adapter from wire v1 to this ABI requires a separate explicit contract.
 
 The words MUST, MUST NOT, SHOULD, and MAY are normative within the scope below.
-Function symbol spellings and C declarations remain deferred to implementation;
-this specification does not define a new Rust function or alter existing ABI
-headers.
+The separate C declarations are in
+[`input_abi_v1.h`](../../include/open_desktop/input_abi_v1.h); they do not alter
+existing ABI headers.
 
 ## 1. Identification and opt-in
 
@@ -54,8 +56,9 @@ through that one owner entry; an operation MUST NOT reload or clone a second
 board. The entry uses the board's existing run operations, `display()` /
 `read_display_frame_into()` surface, and optional `xhci()` handle. The
 authoritative display mode and `mode_change_count` MUST be read from that same
-board. This selects the Rust owner object, not a public symbol or C struct;
-those declarations remain future implementation work.
+board. The public wrapper uses that same registry entry and never reloads or
+clones the board. Its C ABI types are described in §3 and exported symbol names
+are declared in `input_abi_v1.h`.
 
 The C-facing machine-owner token is a process-local opaque registry token
 distinct from every display ABI handle, CPU-session ABI handle, and input
@@ -83,18 +86,24 @@ producer for that machine.
 The input endpoint handle representation is a fixed-width opaque `uint64_t`
 token; zero is invalid. The machine-owner token is a separate opaque registry
 token. Both are process-local and MUST be validated through their owning
-registries, never interpreted as pointers. Zero is
+registries, never interpreted as pointers. Implementations reserve bit 63 for
+this input-token domain and monotonically allocate the remaining token bits;
+clients MUST treat the complete value as opaque. This separates them from the
+low-valued display-session IDs and canonical user-space pointers used by other
+host ABIs on the supported macOS target. Zero is
 `INVALID_ARGUMENT`; an unknown, fabricated, or already-destroyed nonzero token
 is `INVALID_HANDLE`. Tokens MUST NOT be reused during one process lifetime.
-The future C type spelling and Rust registry adapter are not specified here;
-the semantic target is the unique owner entry for one `LoadedFirmwareBoard`,
-not either existing display or CPU-session handle.
+The C type spellings are `od_input_machine_handle_v1` and
+`od_input_endpoint_handle_v1`; the Rust registry adapter validates them against
+the unique owner entry for one `LoadedFirmwareBoard`, never against a display
+or CPU-session handle.
 
-The only operations specified here are: query ABI identifier/capabilities;
-bind/unbind an endpoint to an existing machine-owner token; query endpoint
-device presence; and try to submit one logical event batch. Exported C symbol
-names and declarations remain implementation work. No symbols are implied to
-exist by this document.
+The operations are query ABI identifier/capabilities; create, bounded-run,
+query display snapshot and destroy one machine owner; bind/unbind an endpoint;
+query endpoint device presence; and submit one logical event. Their exact C
+symbol names and layouts are in `input_abi_v1.h`; the public wrappers resolve
+through the same Rust registry entry used for run/display/input. There is no
+VMHost socket binding in this slice.
 
 Unbind MUST release all keys and pointer buttons currently accepted through
 the endpoint before invalidating it. It does so by atomically accepting one
@@ -113,7 +122,8 @@ structures, and no serialized representation. Every structure starts with
 `abi_version` and `struct_size`; both MUST exactly match the constants for the
 structure. A larger structure is not an extension mechanism. A new layout
 requires a new exact-match ABI version. Input reserved fields MUST be zero;
-output reserved fields MUST be written as zero.
+output reserved fields MUST be supplied as zero by the caller and are written
+as zero on success.
 
 ### 3.1 `od_input_event_v1`
 
@@ -142,7 +152,36 @@ exact `struct_size`, and all reserved fields. Unknown kinds, unknown flag bits,
 or nonzero fields not assigned to that kind are `INVALID_ARGUMENT`. A valid
 but unsupported event or device feature returns `UNSUPPORTED_EVENT`.
 
-### 3.2 `od_input_endpoint_info_v1`
+### 3.0 Machine creation and result structures
+
+`od_input_machine_config_v1` is 16 bytes, alignment 4, with four `uint32_t`
+fields at offsets 0 (`abi_version`), 4 (`struct_size`), 8 (`flags`), and 12
+(`reserved`). The only supported flag is bit 0, `OD_INPUT_MACHINE_FLAG_XHCI_V1`;
+other bits and `reserved` MUST be zero. The wrapper uses
+`FirmwareBoardConfig::default()` (including the primary display and default
+RAM); the XHCI flag also enables PCI ECAM and attaches the default modeled xHCI
+HID devices. Firmware image length MUST be exactly
+`OD_INPUT_FIRMWARE_IMAGE_BYTES_V1` (4 MiB). Creation writes the nonzero
+machine token only on success and requires the caller's output token slot to
+contain zero.
+
+`od_input_run_result_v1` is 32 bytes, alignment 8. Its fields are
+`abi_version@0`, `struct_size@4`, `outcome@8`, `reserved@12`, `retired@16`,
+and `quanta@24`. Caller initializes the header and zero `reserved`; on
+success, output `reserved` is zero. Run outcome values are fixed: 1 budget
+exhausted, 2 stopped, 3 halted, 4 shutdown, 5 rejected, 6 integration error,
+7 unsupported instruction, 8 architectural fault, 9 backend error, and 10 port
+I/O error. These are run outcomes, not host-call statuses.
+
+`od_input_display_info_v1` is 48 bytes, alignment 8, with fields
+`abi_version@0`, `struct_size@4`, `flags@8`, `width@12`, `height@16`,
+`stride@20`, `format@24`, `reserved@28`, `mode_epoch@32`, and
+`frame_generation@40`. Flag bit 0 means active mode; all other flags are zero.
+The wrapper returns the dimensions, epoch, and frame generation sampled in the
+owner display snapshot; the active flag indicates whether the current mode is
+active.
+
+### 3.1 `od_input_event_v1`
 
 Size 24 bytes, alignment 8:
 
@@ -154,7 +193,8 @@ Size 24 bytes, alignment 8:
 | 12 | 4 | `reserved` | Zero |
 | 16 | 8 | `current_mode_epoch` | Current active display mode epoch; `0` if `DISPLAY_MODE_ACTIVE` is clear |
 
-The caller initializes both header fields before query. If the output header
+The caller initializes both header fields and zeroes the output `reserved`
+field before query. If the output header
 does not match exactly, the call returns `ABI_MISMATCH` and leaves all output
 bytes unchanged. On success the implementation writes the complete structure,
 including zero reserved bits. `HID_DEVICE_PRESENT` means the bound machine has
@@ -165,7 +205,39 @@ mode epoch is sampled from the same bound machine-owner entry's
 `LoadedFirmwareBoard` display and is the authoritative epoch for input
 validation. The internal Rust registry resolves both this display source and
 the optional XHCI input handle through that same owner token. Public C ABI
-binding remains unimplemented under ISSUE-721.
+binding is implemented by `od_input_bind_v1` and `od_input_endpoint_get_info_v1`;
+VMHost socket binding remains open under ISSUE-721.
+
+### 3.3 Exported operations and failure behavior
+
+The header declares `od_input_abi_version`, `od_input_abi_capabilities`,
+`od_input_machine_create_v1`, `od_input_machine_run_v1`,
+`od_input_machine_display_v1`, `od_input_machine_destroy_v1`,
+`od_input_bind_v1`, `od_input_endpoint_get_info_v1`,
+`od_input_submit_v1`, and `od_input_unbind_v1`. Each operation resolves
+through one process-global `FirmwareMachineRegistry`; machine tokens own one
+board and endpoint tokens are subordinate registry entries. No second board
+is created for display or input.
+
+All pointer arguments MUST be non-null and naturally aligned for their C type.
+The caller remains responsible for making the indicated memory readable or
+writable; inaccessible memory cannot be portably validated. Structure headers
+MUST exactly match version and size, reserved input fields MUST be zero, and
+output fields are written only when the call returns `OK`. Creation rejects
+overlapping image/config/output ranges, malformed config, nonzero output
+slot, or an unsupported image length before loading the firmware. Token zero
+returns `INVALID_ARGUMENT`; unknown, stale, cross-kind, or destroyed nonzero
+tokens return `INVALID_HANDLE`. The ABI functions contain Rust unwinding and
+return `INTERNAL_ERROR` if an unwind is caught; no panic crosses the C boundary.
+
+The machine owner is bound to its creating thread. Calls made from another
+thread or while the owner is busy return `BUSY`. Submit only validates and
+queues; it does not run guest instructions. Accepted input is serviced at the
+existing board run safe points. `DEVICE_NOT_PRESENT`, `STALE_EVENT`,
+`QUEUE_FULL`, and `UNSUPPORTED_EVENT` preserve the no-mutation rules in §5.
+Whole-machine destroy fences and invalidates all subordinate tokens and drops
+machine-owned input; it does not promise guest-side release. Normal unbind
+remains retryable while the machine is alive, as specified in §2.
 
 ## 4. Event values
 
@@ -318,11 +390,12 @@ a caller contract violation and is not promised to be safely detectable.
   `load_firmware_image`; run, display state and optional xHCI resolve through
   that same board. It implements a bounded atomic logical-batch FIFO, safe-point
   service, epoch revalidation, wide-wheel residuals, focus release and token
-  lifetime. This internal module is not exported through C and is not yet bound
-  to VMHost's input socket. `XhciHandle::push_input_batch` provides all-or-none
+  lifetime. The public C wrapper exposes that owner registry, but it is not yet
+  bound to VMHost's input socket. `XhciHandle::push_input_batch` provides all-or-none
   primitive queue admission without changing the existing single-event API or
   guest-visible reports.
-- The owner tests and existing xHCI HID test driver verify queue behavior and
-  unchanged keyboard report bytes. No public header/symbols or VMHost-to-owner
-  binding exists, and no guest delivery is claimed. `GUEST_DELIVERY = 0`;
-  S10-16 remains partial/open under ISSUE-721.
+- Owner tests and the existing xHCI HID test driver verify queue behavior and
+  unchanged keyboard report bytes. Rust tests and a linked C smoke call the
+  public header/symbols. VMHost-to-owner binding remains absent and no guest
+  delivery is claimed. `GUEST_DELIVERY = 0`; S10-16 remains partial/open under
+  ISSUE-721.

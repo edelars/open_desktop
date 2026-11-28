@@ -371,6 +371,16 @@ fn id_to_handle(id: usize) -> *mut OdDisplaySession {
     std::ptr::without_provenance_mut(id)
 }
 
+fn allocate_display_id(registry: &mut Registry) -> Option<usize> {
+    let id = registry.next_id;
+    // Keep opaque display IDs below the tagged input-owner token range.
+    if id as u64 >= crate::firmware_input_owner::INPUT_TOKEN_DOMAIN {
+        return None;
+    }
+    registry.next_id = id.checked_add(1)?;
+    Some(id)
+}
+
 fn lookup(handle: *mut OdDisplaySession) -> Option<Arc<Entry>> {
     registry().entries.get(&handle_to_id(handle)).cloned()
 }
@@ -655,11 +665,9 @@ pub unsafe extern "C" fn od_display_session_create(
         });
         let id = {
             let mut registry = registry();
-            let id = registry.next_id;
-            let Some(next) = id.checked_add(1) else {
+            let Some(id) = allocate_display_id(&mut registry) else {
                 return STATUS_INTERNAL_ERROR;
             };
-            registry.next_id = next;
             registry.entries.insert(id, entry);
             id
         };
@@ -1224,6 +1232,23 @@ mod tests {
             profile,
             reserved: 0,
         }
+    }
+
+    #[test]
+    fn display_id_allocator_stops_before_the_input_token_domain() {
+        let mut local = Registry {
+            next_id: crate::firmware_input_owner::INPUT_TOKEN_DOMAIN as usize - 1,
+            entries: BTreeMap::new(),
+        };
+        assert_eq!(
+            allocate_display_id(&mut local),
+            Some(crate::firmware_input_owner::INPUT_TOKEN_DOMAIN as usize - 1)
+        );
+        assert_eq!(
+            allocate_display_id(&mut local),
+            None,
+            "display ids must never enter the tagged input token range"
+        );
     }
 
     fn mode_out() -> OdDisplayMode {

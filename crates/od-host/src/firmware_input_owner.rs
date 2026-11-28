@@ -16,6 +16,12 @@ use std::thread::ThreadId;
 const INPUT_BATCH_CAPACITY: usize = 256;
 const MAX_PRIMITIVE_EVENTS_PER_SAFE_POINT: usize = 64;
 
+// Public input tokens live in a numeric domain that cannot be confused with
+// the low-valued opaque IDs used by the display ABI or canonical user pointers
+// used by the session ABI.
+pub(crate) const INPUT_TOKEN_DOMAIN: u64 = 1 << 63;
+const INPUT_TOKEN_COUNTER_MASK: u64 = !INPUT_TOKEN_DOMAIN;
+
 static NEXT_OWNER_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 /// Opaque Rust machine-owner token. It is process-local and never reused.
@@ -26,6 +32,10 @@ impl FirmwareMachineToken {
     pub fn value(self) -> u64 {
         self.0
     }
+
+    pub(crate) fn from_abi_value(value: u64) -> Self {
+        Self(value)
+    }
 }
 
 /// Opaque Rust input endpoint token subordinate to one firmware machine.
@@ -35,6 +45,10 @@ pub struct FirmwareInputToken(u64);
 impl FirmwareInputToken {
     pub fn value(self) -> u64 {
         self.0
+    }
+
+    pub(crate) fn from_abi_value(value: u64) -> Self {
+        Self(value)
     }
 }
 
@@ -354,9 +368,12 @@ impl FirmwareMachineRegistry {
 fn next_token() -> Option<u64> {
     NEXT_OWNER_TOKEN
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |token| {
-            token.checked_add(1)
+            token
+                .checked_add(1)
+                .filter(|next| *next <= INPUT_TOKEN_COUNTER_MASK)
         })
         .ok()
+        .map(|counter| INPUT_TOKEN_DOMAIN | counter)
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

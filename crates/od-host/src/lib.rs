@@ -4,6 +4,7 @@ mod agent_abi_v1;
 pub mod audio_output;
 mod display;
 pub mod firmware_input_owner;
+mod input_abi_v1;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod jit_region;
 /// Placeholder so the publication API compiles where `MAP_JIT` is unsupported.
