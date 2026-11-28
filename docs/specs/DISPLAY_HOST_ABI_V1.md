@@ -4,6 +4,8 @@
 
 Это отдельный opt-in ABI. [`host_abi.h`](../../include/open_desktop/host_abi.h) и [`session_abi_v1.h`](../../include/open_desktop/session_abi_v1.h) не расширяются и не меняются. Модель устройства и host Rust API, которые он оборачивает, — [DISPLAY_DEVICE.md](DISPLAY_DEVICE.md) и раздел «Display device (S10-03)» в [MACHINE_CONTRACT.md](MACHINE_CONTRACT.md). Пиксели через [control protocol](../../protocols/control/CONTROL_PROTOCOL_V1.md) не передаются; транспорт кадров в UI — S10-05.
 
+Input ABI — отдельный opt-in contract, не расширение display ABI v1; его partial docs-only status описан в [INPUT_HOST_ABI_V1.md](INPUT_HOST_ABI_V1.md). Этот документ не публикует функции ввода и не выбирает display session как общий machine handle.
+
 Это первое production-использование `od-machine` из `od-host` (схема `od-host → od-machine` разрешена картой проекта).
 
 **Курсор (S10-14).** Расширение для курсора описано в разделе 9: две функции, одна структура с идентификатором `OD_DISPLAY_ABI_VERSION_V2`, два новых статуса. Символы, размеры, смещения и значения v1 не менялись. Написано, ожидает ревью.

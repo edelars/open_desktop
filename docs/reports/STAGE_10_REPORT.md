@@ -1,6 +1,6 @@
 # Этап 10. Отчёт: графика и ускорение через Metal
 
-Статус отчёта: **промежуточный. Этап 10 НЕ принят.** Отчёт начат по состоянию ветки `feat/s9-stage` (исходная точка — `ce87a74`) и ниже обновлён по подтверждённым merges и проверкам в `stage11` на 2026-11-27. Подготовленный файл, каталог или пустой модуль сами по себе не закрывают задачу.
+Статус отчёта: **промежуточный. Этап 10 НЕ принят.** Отчёт начат по состоянию ветки `feat/s9-stage` (исходная точка — `ce87a74`) и ниже обновлён по подтверждённым merges и проверкам в `stage11` на 2026-11-28. Подготовленный файл, каталог или пустой модуль сами по себе не закрывают задачу.
 
 Связанные документы: [план этапа 10](../plans/STAGE_10.md), [этап 10 дорожной карты](../ROADMAP.md#этап-10-графика-и-ускорение-через-metal), [виртуальная плата](../specs/VIRTUAL_BOARD.md), [реестр проблем](../KNOWN_ISSUES.md), [отчёт этапа 9](STAGE_9_REPORT.md).
 
@@ -15,7 +15,7 @@
 | Ревью пройдено (код od-machine) | 1 | S10-03 |
 | Ревью пройдено (код od-host + ABI) | 1 | S10-04 |
 | Ревью пройдено (код VMHost) | 1 | S10-06 |
-| Исторический v1 host transport сохранён; v2 host slice реализован, ожидает независимого ревью (доставка в гостя blocked) | 1 | S10-16 |
+| v1 wire сохранён; v2 host slice прошёл review; input host ABI contract частичный/открытый, machine binding не выбран | 1 | S10-16 |
 | Код и review частично завершены, плановый критерий приёмки не закрыт | 1 | S10-15 (нет гостевого probe двух экранов и последовательности драйвера экрана 1) |
 | `not_started` | 18 | остальные задачи, см. таблицу ниже |
 
@@ -41,7 +41,7 @@
 | S10-13 | принято 2026-11-27 после архитектурного и независимого code review | (см. коммит ниже) | спецификация: ревью 1 major 1, minor 8 — исправлены; повторное: blocker и major нет. код: ревью 1 minor 3 — исправлены; финальный независимый review PASS после 65+10+7 targeted tests | Протокол display-only драйвера и версия 2 устройства (`od-machine`); UI/VMHost/C ABI request route и гостевые драйверы вне среза; см. раздел S10-13 |
 | S10-14 | принято 2026-11-27 после проверки evidence и независимого review | — | review PASS; 65 device tests + 15 Swift tests; Metal offscreen smoke 16/16 | Offscreen overlay/oracle, generation, hotspot/show-hide, suppression и tolerance проверены послойно; путь registers → ABI → VMHost → Metal не проверен; no guest/window integration claim; см. раздел S10-14 |
 | S10-15 | host-side paired dump + app multiwindow lifecycle slice прошли review; полная задача открыта | f4dc5aa + current uncommitted slice | paired smoke + 13 transport tests PASS; coordinator/window slice independent review PASS, 43 focused XCTest PASS | ISSUE-653 решена; открыты ISSUE-654, guest two-screen probe and driver sequence |
-| S10-16 | v1 host transport сохранён; v2 host slice реализован, ожидает независимого review; гостевая доставка blocked | текущий slice, без коммита | XCTest + v1/v2 process smoke; review v2 ожидает | v2 UI sender → VMHost input queue; `GUEST_DELIVERY = 0`; см. текущий status block S10-16 |
+| S10-16 | wire v1 сохранён; v2 host slice принят review; ABI contract slice частичный/открытый | host v2 commit + текущий docs-only slice | v2 host review PASS; новый ABI contract ожидает architecture review | ABI layout/semantics описаны; binding к existing machine/XHCI не выбран; `GUEST_DELIVERY = 0` |
 | S10-17 | not_started | — | — | Решение по IOSurface по замерам |
 | S10-18 | not_started | — | — | GOP этапа 7 (blocked до этапа 7) |
 | S10-19 | not_started | — | — | Linux на GOP (blocked до этапов 5 и 7) |
@@ -328,6 +328,13 @@
 - UI sender пишет абсолютную позицию до pointer-button `DOWN`; v2 ограничен кнопками 1–3, v1 сохраняет прежние пять button usages. VMHost принимает `DOWN` только после позиции с текущим epoch и активным display mode, проверяет epoch при приёме и dequeue, пропускает `UP` без позиции и использует `FOCUS LOST` для освобождения удержанных usages. Оба пути используют ограниченную очередь; v2 сохраняет только host-side очередь и `GUEST_DELIVERY=0`.
 - Проверено: `swift test --package-path apps --filter 'InputXCTests|InputTransportV2XCTests|ViewportXCTests'` (34 XCTest: 22 input/UI, 6 VMHost v2, 6 viewport; 0 failures; input checks report 2,925,493); `python3 tests/system/input_channel_smoke.py apps/.build/debug/od-vmhost` (v1 compatibility, exit 0); `python3 tests/system/input_transport_v2_smoke.py apps/.build/debug/od-vmhost` (selected v2 sender/parser, absolute HID trace and VERSION/close on a v1 peer, exit 0); `python3 tools/check_layout.py` and `git diff --check` (exit 0). Swift/system checks requiring the existing module cache were executed outside the sandbox.
 - Независимое review v2 host slice пройдено (2026-11-27). Полная S10-16 остаётся открытой: нет input C ABI/доставки в xHCI и гостя; ручной ввод `NSEvent` через настоящее окно отдельно не проверялся. Не заявлять input end-to-end или работу ввода в гостевой ОС.
+
+#### Input host ABI contract slice (2026-11-28)
+
+- [INPUT_HOST_ABI_V1.md](../specs/INPUT_HOST_ABI_V1.md) задаёт отдельный exact-match host ABI contract: version/capability, 64-byte event and 24-byte endpoint-info layouts, exact header/reserved validation, status values, opaque endpoint lifecycle, single-record nonblocking queue semantics, queue-head retention on `QUEUE_FULL`, initial-and-retry epoch validation, unsupported pan, button-up/FOCUS LOST/unbind cleanup, safe-point threading, and panic/invalid-handle behavior.
+- Event semantics follow current input wire v2 absolute HID coordinates and three-button limit. Wire v1 keeps its historical payload and guest-pixel/relative-motion meaning; the new ABI is neither an extension nor fallback for display/session/host ABIs. No wire or public C header was changed.
+- Binding review of existing ownership APIs found `od-machine` has `XhciHandle::push_input(InputEvent)` and the firmware-board owner returns an optional XHCI handle. No generic `od-host` machine handle or authoritative display-epoch provider has been selected for that board-owned handle. Its existing `InputEvent` is a single `Key`/`PointerAbs`/`Buttons`/`Wheel(i8)`; it cannot directly atomically consume ABI's combined absolute + wide-wheel record or `FOCUS_LOST`. The future adapter must preflight/batch conversions, split wide wheel values without partial acceptance, and atomically release held usages on focus loss/unbind. These binding/conversion blockers are tracked in [ISSUE-721](../KNOWN_ISSUES.md#issue-721).
+- Docs-only checks: layout (55 required directories, 8 crate scaffolds, 14 instruction scopes), explicit local-link check (18 changed links/anchors), and `git diff --check` pass. No runtime ABI, target binding, report delivery, manual window input, or guest input was tested. The ABI contract is a partial slice, not S10-16 acceptance; `GUEST_DELIVERY = 0`.
 
 #### Историческая v1 реализация и ревью (2026-11-06)
 
