@@ -16,6 +16,14 @@ fn image() -> Vec<u8> {
     image
 }
 
+fn display_probe_image() -> Vec<u8> {
+    let trimmed =
+        include_bytes!("../../../tests/fixtures/guest/stage10/display_probe_bars_64x48_seed0.img");
+    let mut image = vec![0u8; FIRMWARE_IMAGE_BYTES];
+    image[..trimmed.len()].copy_from_slice(trimmed);
+    image
+}
+
 fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = !0u32;
     for byte in bytes {
@@ -64,7 +72,10 @@ fn event(kind: u32) -> EventV1 {
 #[test]
 fn exported_abi_creates_runs_queries_binds_and_destroys_one_owner() {
     assert_eq!(od_input_abi_version(), ABI_VERSION);
-    assert_eq!(od_input_abi_capabilities(), CAP_HID_EVENT_QUEUE);
+    assert_eq!(
+        od_input_abi_capabilities(),
+        CAP_HID_EVENT_QUEUE | CAP_DISPLAY_FRAME_COPY
+    );
     let machine = create(MACHINE_FLAG_XHCI);
     let mut display = DisplayInfoV1 {
         abi_version: ABI_VERSION,
@@ -77,6 +88,24 @@ fn exported_abi_creates_runs_queries_binds_and_destroys_one_owner() {
         STATUS_OK
     );
     assert_eq!(display.flags & DISPLAY_FLAG_ACTIVE, 0);
+    let mut no_frame = [0xa5u8; 16];
+    let unchanged_no_frame = no_frame;
+    let mut no_frame_info = display;
+    assert_eq!(
+        unsafe {
+            od_input_machine_read_frame_v1(
+                machine,
+                no_frame.as_mut_ptr(),
+                no_frame.len(),
+                &mut no_frame_info,
+            )
+        },
+        STATUS_STALE_EVENT
+    );
+    assert_eq!(no_frame, unchanged_no_frame);
+    assert_eq!(no_frame_info.abi_version, display.abi_version);
+    assert_eq!(no_frame_info.struct_size, display.struct_size);
+    assert_eq!(no_frame_info.flags, display.flags);
 
     let mut endpoint = 0;
     // SAFETY: valid output slot.
@@ -151,6 +180,73 @@ fn exported_abi_creates_runs_queries_binds_and_destroys_one_owner() {
     assert_eq!(od_input_unbind_v1(endpoint), STATUS_INVALID_HANDLE);
     assert_eq!(od_input_machine_destroy_v1(machine), STATUS_OK);
     assert_eq!(od_input_machine_destroy_v1(machine), STATUS_INVALID_HANDLE);
+}
+
+#[test]
+fn exported_frame_copy_reads_the_same_owner_frame_atomically() {
+    assert_eq!(
+        od_input_abi_capabilities(),
+        CAP_HID_EVENT_QUEUE | CAP_DISPLAY_FRAME_COPY
+    );
+    let image = display_probe_image();
+    let config = config(MACHINE_FLAG_XHCI);
+    let mut machine = 0;
+    assert_eq!(
+        unsafe { od_input_machine_create_v1(image.as_ptr(), image.len(), &config, &mut machine) },
+        STATUS_OK
+    );
+    let mut run = RunResultV1 {
+        abi_version: ABI_VERSION,
+        struct_size: RUN_RESULT_SIZE as u32,
+        ..RunResultV1::default()
+    };
+    assert_eq!(
+        unsafe { od_input_machine_run_v1(machine, 51_966, &mut run) },
+        STATUS_OK
+    );
+    assert_eq!(run.outcome, RUN_HALTED);
+    assert_eq!(run.retired, 25_983);
+
+    let mut short = vec![0xa5u8; 12_287];
+    let before_short = short.clone();
+    let mut info = DisplayInfoV1 {
+        abi_version: ABI_VERSION,
+        struct_size: DISPLAY_INFO_SIZE as u32,
+        width: 0xfeed,
+        ..DisplayInfoV1::default()
+    };
+    assert_eq!(
+        unsafe {
+            od_input_machine_read_frame_v1(machine, short.as_mut_ptr(), short.len(), &mut info)
+        },
+        STATUS_INVALID_ARGUMENT
+    );
+    assert_eq!(short, before_short);
+    assert_eq!(info.width, 0xfeed);
+
+    let expected = include_bytes!("../../../tests/fixtures/guest/stage10/bars_64x48_seed0.raw");
+    assert_eq!(expected.len(), 12_288);
+    let mut frame = vec![0u8; expected.len()];
+    let mut info = DisplayInfoV1 {
+        abi_version: ABI_VERSION,
+        struct_size: DISPLAY_INFO_SIZE as u32,
+        ..DisplayInfoV1::default()
+    };
+    assert_eq!(
+        unsafe {
+            od_input_machine_read_frame_v1(machine, frame.as_mut_ptr(), frame.len(), &mut info)
+        },
+        STATUS_OK
+    );
+    assert_eq!(frame.as_slice(), expected);
+    assert_eq!(info.flags, DISPLAY_FLAG_ACTIVE);
+    assert_eq!(
+        (info.width, info.height, info.stride, info.format),
+        (64, 48, 256, 1)
+    );
+    assert_eq!(info.mode_epoch, 1);
+    assert_eq!(info.frame_generation, 1);
+    assert_eq!(od_input_machine_destroy_v1(machine), STATUS_OK);
 }
 
 #[test]

@@ -50,6 +50,9 @@ static inline uint32_t vmhost_input_run_result_size_v1(void) { return OD_INPUT_R
 static inline uint32_t vmhost_input_display_info_size_v1(void) { return OD_INPUT_DISPLAY_INFO_SIZE_V1; }
 static inline uint32_t vmhost_input_endpoint_info_size_v1(void) { return OD_INPUT_ENDPOINT_INFO_SIZE_V1; }
 static inline uint32_t vmhost_input_flag_xhci_v1(void) { return OD_INPUT_MACHINE_FLAG_XHCI_V1; }
+static inline uint64_t vmhost_input_required_capabilities_v1(void) {
+    return OD_INPUT_CAP_HID_EVENT_QUEUE_V1 | OD_INPUT_CAP_DISPLAY_FRAME_COPY_V1;
+}
 
 /* shm_open is variadic and unavailable to Swift: exclusive create, mode 0600 (FRAME_TRANSPORT_V1.md 2.2). */
 static inline int vmhost_shm_create_excl(const char *name) {

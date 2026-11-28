@@ -10,7 +10,8 @@ use crate::firmware_input_owner::{
     FirmwareMachineRegistry, FirmwareMachineToken, FirmwareOwnerCreateError, FirmwareOwnerError,
 };
 use od_machine::{
-    FirmwareBoardConfig, FirmwareBoardError, FirmwareRunReport, PagedProbeExit, XhciConfig,
+    DisplayReadError, FirmwareBoardConfig, FirmwareBoardError, FirmwareRunReport, PagedProbeExit,
+    XhciConfig,
 };
 use std::mem::{align_of, offset_of, size_of};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -18,6 +19,7 @@ use std::sync::OnceLock;
 
 const ABI_VERSION: u32 = 0x0001_0000;
 const CAP_HID_EVENT_QUEUE: u64 = 1;
+const CAP_DISPLAY_FRAME_COPY: u64 = 1 << 1;
 const FIRMWARE_IMAGE_BYTES: usize = 0x0040_0000;
 const MACHINE_CONFIG_SIZE: usize = 16;
 const RUN_RESULT_SIZE: usize = 32;
@@ -219,6 +221,25 @@ fn status_owner(error: FirmwareOwnerError) -> u32 {
     }
 }
 
+fn status_frame(error: FirmwareOwnerError) -> u32 {
+    match error {
+        FirmwareOwnerError::Input(error) => status_input(error),
+        FirmwareOwnerError::Display(
+            DisplayReadError::NoActiveMode
+            | DisplayReadError::NoFrame
+            | DisplayReadError::ModeChanged,
+        ) => STATUS_STALE_EVENT,
+        FirmwareOwnerError::Display(DisplayReadError::BufferLength { .. }) => {
+            STATUS_INVALID_ARGUMENT
+        }
+        FirmwareOwnerError::Display(
+            DisplayReadError::NoSuchScreen | DisplayReadError::Memory(_),
+        )
+        | FirmwareOwnerError::Firmware(_)
+        | FirmwareOwnerError::TokenExhausted => STATUS_INTERNAL_ERROR,
+    }
+}
+
 fn status_create(error: FirmwareOwnerCreateError) -> u32 {
     match error {
         FirmwareOwnerCreateError::Firmware(
@@ -362,7 +383,7 @@ pub extern "C" fn od_input_abi_version() -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn od_input_abi_capabilities() -> u64 {
-    CAP_HID_EVENT_QUEUE
+    CAP_HID_EVENT_QUEUE | CAP_DISPLAY_FRAME_COPY
 }
 
 #[unsafe(no_mangle)]
@@ -508,6 +529,82 @@ pub unsafe extern "C" fn od_input_machine_display_v1(
             }
             Err(error) => status_owner(error),
         }
+    })
+}
+
+/// Copies the active frame owned by this same firmware machine token. Pixel bytes and metadata are staged and published
+/// only after the board confirms one stable frame copy; a failed call leaves both caller outputs unchanged.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn od_input_machine_read_frame_v1(
+    machine: u64,
+    frame_buffer: *mut u8,
+    frame_capacity: usize,
+    out_display: *mut DisplayInfoV1,
+) -> u32 {
+    guarded(|| {
+        if machine == 0 || frame_buffer.is_null() || frame_capacity > isize::MAX as usize {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        // Validate the exact output structure header before reading its reserved field or using caller memory.
+        if let Err(status) = unsafe { output_header(out_display, DISPLAY_INFO_SIZE) } {
+            return status;
+        }
+        // SAFETY: the exact structure header and alignment were checked; caller supplies readable metadata bytes.
+        if unsafe { (*out_display).reserved } != 0 {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        if ranges_overlap(frame_buffer, frame_capacity, out_display, DISPLAY_INFO_SIZE) {
+            return STATUS_INVALID_ARGUMENT;
+        }
+
+        let token = FirmwareMachineToken::from_abi_value(machine);
+        let snapshot = match registry().display_snapshot(token) {
+            Ok(value) => value,
+            Err(error) => return status_frame(error),
+        };
+        if !snapshot.mode.is_active() {
+            return STATUS_STALE_EVENT;
+        }
+        let Some(expected_len) = usize::try_from(snapshot.mode.frame_bytes()).ok() else {
+            return STATUS_INTERNAL_ERROR;
+        };
+        // Exact length mirrors DisplayHandle::read_frame_into and bounds both allocation and caller writes to the active
+        // frame's stride*height. Larger buffers are rejected rather than silently widening the ABI copy region.
+        if expected_len == 0 || frame_capacity != expected_len {
+            return STATUS_INVALID_ARGUMENT;
+        }
+
+        let mut staged = Vec::new();
+        if staged.try_reserve_exact(expected_len).is_err() {
+            return STATUS_INTERNAL_ERROR;
+        }
+        staged.resize(expected_len, 0);
+        let frame = match registry().read_display_frame_into(token, &mut staged) {
+            Ok(value) => value,
+            Err(error) => return status_frame(error),
+        };
+        if usize::try_from(frame.mode.frame_bytes()).ok() != Some(expected_len) {
+            return STATUS_INTERNAL_ERROR;
+        }
+        let output = DisplayInfoV1 {
+            abi_version: ABI_VERSION,
+            struct_size: DISPLAY_INFO_SIZE as u32,
+            flags: DISPLAY_FLAG_ACTIVE,
+            width: frame.mode.width,
+            height: frame.mode.height,
+            stride: frame.mode.stride,
+            format: frame.mode.format,
+            reserved: 0,
+            mode_epoch: frame.mode_change_count,
+            frame_generation: frame.generation,
+        };
+        // SAFETY: caller guarantees writable `frame_capacity == expected_len` bytes and writable, non-overlapping
+        // metadata. Both outputs are written only after the full board-owned copy succeeded.
+        unsafe {
+            std::ptr::copy_nonoverlapping(staged.as_ptr(), frame_buffer, expected_len);
+            out_display.write(output);
+        }
+        STATUS_OK
     })
 }
 

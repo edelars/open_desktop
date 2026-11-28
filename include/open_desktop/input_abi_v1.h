@@ -13,6 +13,7 @@ extern "C" {
  * either input socket protocol. Contract: docs/specs/INPUT_HOST_ABI_V1.md. */
 #define OD_INPUT_ABI_VERSION_V1 UINT32_C(0x00010000)
 #define OD_INPUT_CAP_HID_EVENT_QUEUE_V1 (UINT64_C(1) << 0)
+#define OD_INPUT_CAP_DISPLAY_FRAME_COPY_V1 (UINT64_C(1) << 1)
 #define OD_INPUT_FIRMWARE_IMAGE_BYTES_V1 UINT64_C(0x00400000)
 
 #define OD_INPUT_MACHINE_CONFIG_SIZE_V1 16
@@ -207,6 +208,13 @@ uint32_t od_input_machine_run_v1(od_input_machine_handle_v1 machine,
  * written only on OK. Same owner thread. */
 uint32_t od_input_machine_display_v1(od_input_machine_handle_v1 machine,
                                      od_input_display_info_v1 *out_display);
+
+/* Copies one current primary-display frame from this same owner. frame_capacity MUST equal the active
+ * stride*height byte count. On any non-OK result, neither frame_buffer nor out_display is modified. */
+uint32_t od_input_machine_read_frame_v1(od_input_machine_handle_v1 machine,
+                                        uint8_t *frame_buffer,
+                                        size_t frame_capacity,
+                                        od_input_display_info_v1 *out_display);
 
 /* Invalidates the owner and subordinate endpoint. Does not promise guest-side
  * focus release while destroying the machine. Same owner thread. */

@@ -16,6 +16,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_VMHOST = ROOT / "apps" / ".build" / "debug" / "od-vmhost"
 IMAGE = ROOT / "tests" / "fixtures" / "guest" / "stage10" / "display_probe_bars_64x48_seed0.img"
+FRAME_SHA256 = "a738f2f35ccf34d9bca698c40fcca5cc8ab4bda80b58004f6b42a71228a5a3e2"
 BASE_PATH = ROOT / "tests" / "system" / "input_channel_smoke.py"
 K_HELLO, K_ACCEPT, K_FOCUS, K_USAGE, K_MOTION = 1, 2, 3, 4, 5
 
@@ -145,6 +146,17 @@ def scenario_owner_pipeline(binary: Path) -> None:
         check(match is not None, f"probe owner missing active display/HID: {ready}")
         epoch = int(match.group(1))
         check(epoch > 0, f"probe mode epoch must be nonzero for stale-epoch case: {ready}")
+        frame_log = child.wait_log("input-owner frame ")
+        frame_match = re.search(
+            r"input-owner frame width=(\d+) height=(\d+) bytes=(\d+) generation=(\d+) mode_epoch=(\d+) sha256=([0-9a-f]{64})",
+            frame_log,
+        )
+        check(frame_match is not None, f"same-owner frame-copy evidence is missing: {frame_log}")
+        width, height, byte_count, generation, frame_epoch = map(int, frame_match.groups()[:5])
+        digest = frame_match.group(6)
+        check((width, height, byte_count, generation, frame_epoch, digest) ==
+              (64, 48, 12_288, 1, epoch, FRAME_SHA256),
+              f"same-owner frame-copy metadata/hash mismatch: {frame_log}")
         child.expect_accept()
         child.sock.sendall(b"".join([
             focus(True),
@@ -165,7 +177,8 @@ def scenario_owner_pipeline(binary: Path) -> None:
         check(wheel_match is not None and int(wheel_match.group(1)) == 120,
               f"stale absolute's wheel was not preserved exactly once: {text}")
         check("focus_lost=1" in text and "endpoint_unbound=true" in text, f"EOF focus release/unbind missing: {text}")
-        print("socket->C owner pipeline ok: queue-full retry, stale absolute, pan reject, focus release; GUEST_DELIVERY=0")
+        print(f"same-owner frame+socket->C input ok: 64x48/12288 generation=1 sha256={FRAME_SHA256}; "
+              "queue-full retry, stale absolute, pan reject, focus release; GUEST_DELIVERY=0")
     finally:
         child.kill()
 

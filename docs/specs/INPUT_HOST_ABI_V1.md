@@ -4,14 +4,16 @@
 The header and exported symbols are implemented in
 `include/open_desktop/input_abi_v1.h` and `od-host::input_abi_v1`, over the
 internal Rust owner registry and batch adapter in
-`od-host::firmware_input_owner`. They do not provide VMHost socket integration
-or guest delivery. The owner entry MUST retain the exact
+`od-host::firmware_input_owner`. A test-only headless VMHost smoke now routes a
+v2 socket, same-owner frame copy and input through this ABI; the production
+app/control/display lifecycle is not integrated, and no guest delivery is
+provided. The owner entry MUST retain the exact
 `LoadedFirmwareBoard` returned by `load_firmware_image(image, &config)` and
 delegate run, display and input operations to that same entry. Input binding
 uses a distinct opaque machine-owner token, not a display or CPU-session
 handle. Logical batch queuing and conversion to the existing xHCI primitive
 queue are implemented and tested for the internal Rust and public C ABI paths.
-VMHost integration remains open under [ISSUE-721](../KNOWN_ISSUES.md#issue-721).
+Production VMHost integration remains open under [ISSUE-721](../KNOWN_ISSUES.md#issue-721).
 S10-16 remains partial/open and `GUEST_DELIVERY = 0`.
 
 This is a separate opt-in ABI. It does not extend or reinterpret
@@ -38,6 +40,9 @@ existing ABI headers.
   admission contract
   in this document. It does not mean a machine has an xHCI controller, that a
   guest has configured a HID endpoint, or that an event reached a guest.
+- Capability bit `OD_INPUT_CAP_DISPLAY_FRAME_COPY_V1 = UINT64_C(1) << 1`
+  means the implementation exports the same-owner active-frame copy operation
+  in §3.3. It does not imply an app/display-session binding or window publish.
 - All other capability bits MUST be zero in v1. A missing required bit, a
   missing query operation, or a different identifier means the client MUST
   treat this opt-in ABI as unavailable. It MUST NOT fall back to display ABI,
@@ -99,11 +104,13 @@ the unique owner entry for one `LoadedFirmwareBoard`, never against a display
 or CPU-session handle.
 
 The operations are query ABI identifier/capabilities; create, bounded-run,
-query display snapshot and destroy one machine owner; bind/unbind an endpoint;
-query endpoint device presence; and submit one logical event. Their exact C
+query display snapshot, copy the active frame and destroy one machine owner;
+bind/unbind an endpoint; query endpoint device presence; and submit one logical event. Their exact C
 symbol names and layouts are in `input_abi_v1.h`; the public wrappers resolve
-through the same Rust registry entry used for run/display/input. There is no
-VMHost socket binding in this slice.
+through the same Rust registry entry used for run/display/input. A test-only
+headless VMHost path uses this owner for probe run, frame copy and v2 input
+socket consumption; the production app/control/display socket lifecycle is not
+bound to this owner.
 
 Unbind MUST release all keys and pointer buttons currently accepted through
 the endpoint before invalidating it. It does so by atomically accepting one
@@ -206,18 +213,33 @@ mode epoch is sampled from the same bound machine-owner entry's
 validation. The internal Rust registry resolves both this display source and
 the optional XHCI input handle through that same owner token. Public C ABI
 binding is implemented by `od_input_bind_v1` and `od_input_endpoint_get_info_v1`;
-VMHost socket binding remains open under ISSUE-721.
+the headless smoke consumes socket input through that C endpoint, while
+production VMHost app/control/display binding remains open under ISSUE-721.
 
 ### 3.3 Exported operations and failure behavior
 
 The header declares `od_input_abi_version`, `od_input_abi_capabilities`,
 `od_input_machine_create_v1`, `od_input_machine_run_v1`,
-`od_input_machine_display_v1`, `od_input_machine_destroy_v1`,
+`od_input_machine_display_v1`, `od_input_machine_read_frame_v1`,
+`od_input_machine_destroy_v1`,
 `od_input_bind_v1`, `od_input_endpoint_get_info_v1`,
 `od_input_submit_v1`, and `od_input_unbind_v1`. Each operation resolves
 through one process-global `FirmwareMachineRegistry`; machine tokens own one
 board and endpoint tokens are subordinate registry entries. No second board
 is created for display or input.
+
+`od_input_machine_read_frame_v1(machine, frame_buffer, frame_capacity,
+out_display)` copies the active frame from the same owner token. The caller
+MUST provide a non-null byte buffer whose capacity is exactly the active
+`stride * height`, plus a valid writable `od_input_display_info_v1` whose
+version, size and reserved fields pass the normal exact checks. The buffer and
+metadata ranges MUST NOT overlap. The operation returns `STALE_EVENT` when no
+active mode/frame exists or the mode changes during the copy, and
+`INVALID_ARGUMENT` for a capacity mismatch. It stages the frame and metadata;
+on every non-`OK` status it MUST leave both caller outputs unchanged. On
+success it writes the complete pixel frame and matching active mode epoch and
+frame generation. The operation is serialized by the same owner-thread gate
+and does not execute guest instructions.
 
 All pointer arguments MUST be non-null and naturally aligned for their C type.
 The caller remains responsible for making the indicated memory readable or
@@ -383,19 +405,25 @@ a caller contract violation and is not promised to be safely detectable.
 
 ## 7. Explicit boundary and unresolved implementation
 
-- The current app sender selects input transport v2 and the VMHost consumer
-  ends at its bounded queue. Wire-v1 remains available to existing callers and
-  unchanged; it is not a silent fallback for this ABI.
+- The current app sender selects input transport v2 and the regular
+  production/control VMHost consumer remains separate from this owner. A
+  test-only headless smoke now sends v2 socket input to the C ABI owner and
+  copies that owner's frame through the new operation. Wire-v1 remains
+  available to existing callers and unchanged; it is not a silent fallback for
+  this ABI.
 - The internal Rust registry owns the exact `LoadedFirmwareBoard` returned by
   `load_firmware_image`; run, display state and optional xHCI resolve through
   that same board. It implements a bounded atomic logical-batch FIFO, safe-point
   service, epoch revalidation, wide-wheel residuals, focus release and token
-  lifetime. The public C wrapper exposes that owner registry, but it is not yet
-  bound to VMHost's input socket. `XhciHandle::push_input_batch` provides all-or-none
+  lifetime. The public C wrapper exposes that owner registry, including
+  same-owner active-frame copy. The test-only socket smoke exercises run, frame
+  copy and input with that one token; the production app/control/display route
+  is not bound to it. `XhciHandle::push_input_batch` provides all-or-none
   primitive queue admission without changing the existing single-event API or
   guest-visible reports.
 - Owner tests and the existing xHCI HID test driver verify queue behavior and
-  unchanged keyboard report bytes. Rust tests and a linked C smoke call the
-  public header/symbols. VMHost-to-owner binding remains absent and no guest
-  delivery is claimed. `GUEST_DELIVERY = 0`; S10-16 remains partial/open under
-  ISSUE-721.
+  unchanged keyboard report bytes. Rust tests and linked C smokes call the
+  public header/symbols; the opt-in headless socket smoke verifies a 64x48
+  frame copied from the same owner before exercising input. Production
+  app/control/display lifecycle binding and guest delivery remain absent and
+  unclaimed. `GUEST_DELIVERY = 0`; S10-16 remains partial/open under ISSUE-721.

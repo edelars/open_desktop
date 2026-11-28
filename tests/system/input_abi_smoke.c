@@ -51,7 +51,8 @@ int main(void) {
     assert(sizeof(od_input_endpoint_info_v1) == OD_INPUT_ENDPOINT_INFO_SIZE_V1);
     assert(_Alignof(od_input_endpoint_info_v1) == 8);
     assert(od_input_abi_version() == OD_INPUT_ABI_VERSION_V1);
-    assert(od_input_abi_capabilities() == OD_INPUT_CAP_HID_EVENT_QUEUE_V1);
+    assert(od_input_abi_capabilities() ==
+           (OD_INPUT_CAP_HID_EVENT_QUEUE_V1 | OD_INPUT_CAP_DISPLAY_FRAME_COPY_V1));
 
     od_display_session_config display_config = {
         .abi_version = OD_DISPLAY_ABI_VERSION_V1,
@@ -80,6 +81,17 @@ int main(void) {
     };
     assert(od_input_machine_display_v1(machine, &display) == OD_INPUT_STATUS_OK_V1);
     assert((display.flags & OD_INPUT_DISPLAY_FLAG_ACTIVE_V1) == 0);
+    uint8_t no_frame[16];
+    memset(no_frame, 0xa5, sizeof(no_frame));
+    od_input_display_info_v1 no_frame_info = {
+        .abi_version = OD_INPUT_ABI_VERSION_V1,
+        .struct_size = sizeof(no_frame_info),
+        .width = UINT32_C(0xfeed),
+    };
+    assert(od_input_machine_read_frame_v1(machine, no_frame, sizeof(no_frame), &no_frame_info) ==
+           OD_INPUT_STATUS_STALE_EVENT_V1);
+    for (size_t i = 0; i < sizeof(no_frame); ++i) assert(no_frame[i] == 0xa5);
+    assert(no_frame_info.width == UINT32_C(0xfeed));
 
     od_input_endpoint_handle_v1 endpoint = 0;
     assert(od_input_bind_v1(machine, &endpoint) == OD_INPUT_STATUS_OK_V1);

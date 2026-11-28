@@ -1,4 +1,5 @@
 import Darwin
+import CryptoKit
 import Foundation
 import ODHostABI
 import ODShared
@@ -57,10 +58,12 @@ private final class FirmwareInputOwner {
     private(set) var accepted = 0
     private(set) var focusLostAccepted = 0
     private(set) var wheelAcceptedSum: Int64 = 0
+    private(set) var frameSHA256: String?
 
     func start(imagePath: String, withXHCI: Bool, primeQueueFull: Bool) throws {
+        let requiredCapabilities = vmhost_input_required_capabilities_v1()
         guard od_input_abi_version() == vmhost_input_abi_version_v1(),
-              od_input_abi_capabilities() & 1 != 0 else {
+              od_input_abi_capabilities() & requiredCapabilities == requiredCapabilities else {
             throw InputChannelHostError.setup("input ABI version/capability mismatch")
         }
         var image = try Data(contentsOf: URL(fileURLWithPath: imagePath), options: [.mappedIfSafe])
@@ -84,6 +87,7 @@ private final class FirmwareInputOwner {
         try check(runStatus, "machine_run")
         guard runResult.outcome == 3 else { throw InputChannelHostError.setup("probe did not halt (outcome \(runResult.outcome))") }
         try refreshMode()
+        try readProbeFrame()
         var bound: od_input_endpoint_handle_v1 = 0
         try check(od_input_bind_v1(machine, &bound), "bind")
         endpoint = bound
@@ -114,6 +118,41 @@ private final class FirmwareInputOwner {
             mode = nil
             return nil
         }
+    }
+
+    private func readProbeFrame() throws {
+        guard let mode, mode.width == 64, mode.height == 48 else {
+            throw InputChannelHostError.setup("headless frame probe expected active 64x48 mode")
+        }
+        var before = od_input_display_info_v1()
+        before.abi_version = vmhost_input_abi_version_v1()
+        before.struct_size = vmhost_input_display_info_size_v1()
+        try check(od_input_machine_display_v1(machine, &before), "display_snapshot_before_frame")
+        guard before.flags & 1 != 0, before.mode_epoch == mode.modeChangeCount,
+              before.width == 64, before.height == 48, before.format == 1 else {
+            throw InputChannelHostError.setup("headless frame probe display snapshot mismatch")
+        }
+        let (frameBytes, strideOverflow) = Int(before.stride).multipliedReportingOverflow(by: Int(before.height))
+        guard !strideOverflow, frameBytes == 12_288 else {
+            throw InputChannelHostError.setup("headless frame probe has unexpected size \(frameBytes)")
+        }
+        var bytes = [UInt8](repeating: 0, count: frameBytes)
+        var info = od_input_display_info_v1()
+        info.abi_version = vmhost_input_abi_version_v1()
+        info.struct_size = vmhost_input_display_info_size_v1()
+        let status = bytes.withUnsafeMutableBufferPointer { buffer in
+            od_input_machine_read_frame_v1(machine, buffer.baseAddress, buffer.count, &info)
+        }
+        try check(status, "read_display_frame")
+        guard info.flags & 1 != 0, info.width == 64, info.height == 48, info.stride == 256,
+              info.format == 1, info.frame_generation == 1, info.mode_epoch == mode.modeChangeCount else {
+            throw InputChannelHostError.setup("headless frame metadata mismatch")
+        }
+        let digest = SHA256.hash(data: Data(bytes)).map { String(format: "%02x", $0) }.joined()
+        let expected = "a738f2f35ccf34d9bca698c40fcca5cc8ab4bda80b58004f6b42a71228a5a3e2"
+        guard digest == expected else { throw InputChannelHostError.setup("probe frame SHA-256 mismatch: \(digest)") }
+        frameSHA256 = digest
+        fputs("od-vmhost: input-owner frame width=\(info.width) height=\(info.height) bytes=\(frameBytes) generation=\(info.frame_generation) mode_epoch=\(info.mode_epoch) sha256=\(digest)\n", stderr)
     }
 
     func submit(_ record: InputRecord, currentMode: InputDisplayMode?) -> InputHostChannel.OwnerDisposition {
