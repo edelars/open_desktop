@@ -10,7 +10,7 @@
 
 | Статус | Количество | Задачи |
 |---|---|---|
-| Принято после review | 9 | S10-00, S10-01, S10-07, S10-08, S10-09, S10-11, S10-13, S10-14, S10-24 |
+| Принято после review | 10 | S10-00, S10-01, S10-07, S10-08, S10-09, S10-10, S10-11, S10-13, S10-14, S10-24 |
 | Ревью пройдено (контракт, без кода) | 2 | S10-02, S10-05 (2 прохода) |
 | Ревью пройдено (код od-machine) | 1 | S10-03 |
 | Ревью пройдено (код od-host + ABI) | 1 | S10-04 |
@@ -18,10 +18,9 @@
 | v1 wire сохранён; v2 host, Rust owner/C ABI и объединённый headless VMHost/firmware input probe проверены; production app/guest delivery partial/open | 1 | S10-16 |
 | Код и review частично завершены, плановый критерий приёмки не закрыт | 1 | S10-15 (проверка драйверной последовательности screen 1 и фактических AppKit окон остаётся открытой; guest-MMIO probe двух кадров проверен 2026-11-28) |
 | Кодовый вертикальный срез реализован, независимый review pending; критерий приёмки открыт | 1 | S10-12 (локальный test-only PCI profile; без product/guest OS/GOP claims) |
-| Данные замера собраны; приёмка ожидает независимого review | 1 | S10-10 |
 | `not_started` | 16 | остальные задачи, см. таблицу ниже |
 
-Чекбоксы в плане отражают закрытие критериев конкретной задачи после ревью. S10-10 остаётся открытой до независимого review замерного пути и данных; S10-15 остаётся открытой, хотя часть реализации и review уже завершены.
+Чекбоксы в плане отражают закрытие критериев конкретной задачи после ревью. S10-10 принята в пределах измерительного среза; S10-15 остаётся открытой, хотя часть реализации и review уже завершены.
 
 ## 2. Таблица задач
 
@@ -37,7 +36,7 @@
 | S10-07 | принято 2026-11-27 после проверки evidence | 65afcdb | ревью 1 учтено; ревью 2: major исправлен, повторное — замечаний нет; предоставленный пользователем скриншот визуально проверен | На `f18ab62` свежая сборка и smoke вне sandbox: 64×48, 0 отличий; реальное окно с test pattern подтверждено скриншотом в `work/stage10/s10-07-2026-11-27/`; без гостя |
 | S10-08 | принято после review | 37622e4 | Opus review; исправление `628c0e3` | Гостевой probe по firmware-board пути; прежний blocker dword MMIO снят, см. `DISPLAY_DEVICE.md` §13.1 |
 | S10-09 | принято 2026-11-27 после проверки evidence | feaa3eb | review fix `7083862`; 5/5 сквозных smoke; ручной probe screenshot визуально проверен | Собственный test-only guest probe, не гостевая ОС; evidence и SHA-256 в разделе S10-09 |
-| S10-10 | данные собраны; review pending | — | независимое review ещё не проводилось | 2 режима × 3 повтора × 20 matched кадров; raw JSON и границы метода — в разделе S10-10 |
+| S10-10 | принято 2026-11-28 после review | 599977d | audit_stage10: PASS; raw values и агрегаты независимо перепроверены | 2 режима × 3 повтора × 20 matched кадров; raw JSON и границы метода — в разделе S10-10 |
 | S10-11 | принято 2026-11-27 после review | (см. коммит ниже) | ревью 1: major 1, minor 5 — исправлены; ревью 2: blocker и major нет; текущие проверки подтверждены | Размер окна, масштаб, Retina; live resize, смена монитора и гостевого режима остаются непроверенными; см. раздел S10-11 |
 | S10-12 | кодовый срез реализован; review pending; S10-12 не принято | — | независимое code/contract review ожидается; текущие тесты перечислены ниже | Одноэкранный single-vCPU test-only профиль; временный VID `0x4F44`; dynamic BAR0/BAR1 decode работает в локальном test builder. Нет guest OS/GOP/product/distribution пути |
 | S10-13 | принято 2026-11-27 после архитектурного и независимого code review | (см. коммит ниже) | спецификация: ревью 1 major 1, minor 8 — исправлены; повторное: blocker и major нет. код: ревью 1 minor 3 — исправлены; финальный независимый review PASS после 65+10+7 targeted tests | Протокол display-only драйвера и версия 2 устройства (`od-machine`); UI/VMHost/C ABI request route и гостевые драйверы вне среза; см. раздел S10-13 |
@@ -191,7 +190,7 @@
 - **Ручная проверка уровня 4:** пользовательский screenshot [`display-viewer-probe-window.png`](../../work/stage10/s10-09-2026-11-27/display-viewer-probe-window.png), 1362×1074, SHA-256 `8237ae12929b6cbe6d5cc3a5f30bbfaf99daf5c0f614bcddeb0078ff301ac01a`. Визуально проверены заголовок `Open Desktop display viewer (probe)` и полный цветовой probe pattern без no-signal/error overlay. Это свидетельствует о показе кадра собственным test-only гостевым probe; не подтверждает запуск гостевой ОС или завершение этапа 10. ISSUE-663 закрыта.
 - Текущие проверки (2026-11-27): `cargo build -p od-host --offline`, `cargo check --workspace --all-targets --offline` и `swift build --package-path apps` прошли; SwiftPM использовал локальный module cache и `--disable-sandbox` после отказа sandbox-доступа к системному cache. `python3 tests/system/display_end_to_end_smoke.py --repeat 5 apps/.build/debug/open-desktop-display-viewer apps/.build/debug/od-vmhost` — exit 0, все 5 запусков прошли и Metal-цепочка не была blocked. Для каждого запуска VMHost подтвердил HLT после манифестных 25 983 инструкций в 4 квантах, опубликовал generation 1; дамп — 64×48, 12 288 байт, SHA-256 `a738f2f35ccf34d9bca698c40fcca5cc8ab4bda80b58004f6b42a71228a5a3e2`, byte-for-byte равен reference; comparator tolerance 0, 3072 pixels, max diff 0, differing pixels 0. Манифестный image hash: `4ebe326b92f544575cc2d3ffbe0874c91ef6e8c37ae8070dcda86f03a2cb6a4a`. Полный stdout/stderr пяти прогонов сохранён в ignored `work/stage10/s10-09-2026-11-27/display_end_to_end_repeat5.log`. Пользовательский screenshot подтверждённого probe window сохранён в `work/stage10/s10-09-2026-11-27/display-viewer-probe-window.png`; окно завершилось с кодом 0, лог сообщил `logical=640x480 physical=1280x960 scale=2.0`. Задача S10-09 принята; оставшиеся границы указаны выше.
 
-### S10-10. Измерение пути кадра — данные собраны, review pending
+### S10-10. Измерение пути кадра — принято 2026-11-28
 
 - Добавлен opt-in test-only `--profile benchmark`. Гостевой ODFW probe один раз рисует полосу в реальной framebuffer-памяти, затем обновляет только generation; VMHost исполняет тот же `LoadedFirmwareBoard`, читает память кадра через C input-owner ABI, публикует по одному поколению через один постоянный ODFT `FrameTransportWriter` и ждёт ACK от Metal перед следующим bounded run. ODFT wire не менялся; синтетический host pattern не использовался.
 - Для каждого измеренного поколения сопоставлены `FRAME` publication, фактическое копирование slot → `MTLTexture` и `MTLDrawable.presentedTime`; latency считается только при совпадающих generation. Mach absolute time и `presentedTime` приведены к host nanoseconds. CPU метрики ограничены участками инструментирования: VMHost — только guest-memory → slot read/copy; UI — slot → texture copy плюс render submission. Они не включают VMHost guest execution, protocol/dispatch/commit/ACK, общий процессный CPU или GPU execution. Окно и drawable соответствовали guest mode: 1920×1080 и 2560×1600. Дисплей хоста: 5120×2880, 60 Hz.
@@ -205,7 +204,7 @@
   | 2560×1600 | 4,660,034 / 4,532,354 / 5,394,377 / 1,373,459 | 1,134,092 / 1,016,020 / 1,848,302 / 1,878,958 | 36,165,637 / 36,573,500 / 48,688,479 / 31,955,583 | 4,657,100 / 4,531,438 / 5,392,977 / 1,373,167 | 1,179,957 / 1,062,042 / 1,900,216 / 1,880,958 |
 
 - Воспроизведение: `cargo build --release -p od-host --offline && swift build --package-path apps -c release`, затем от обычного пользователя `senya` (uid 501) с nice −5: `sudo -n /usr/bin/nice -n -5 /usr/bin/sudo -u senya /bin/sh -c 'id -u; ps -o ni= -p $$; exec python3 tools/bench/display_frame_bench.py --samples 20 --repeats 3 --out-dir docs/reports/data/stage10'`. Runner проверяет uid/nice самого себя, viewer и VMHost; запуск от root не использовался.
-- Проверки: benchmark generator/harness unittest — 15/15; `DisplayFrameBenchmarkXCTests` — 1/1; release `cargo build -p od-host --offline` и `swift build --package-path apps -c release` прошли. 20-frame presentation pilot подтвердил 20 уникальных ACK; final runner проверил exact drawable, hashes, process uid/nice, matched records и JSON limit. Независимое review не проведено: S10-10 и плановый checkbox остаются открыты. Эти описательные числа не являются сравнением до/после и не подтверждают ускорение; S10-17/IOSurface и dirty-rect решения по ним не приняты.
+- Проверки: benchmark generator/harness unittest — 15/15; `DisplayFrameBenchmarkXCTests` — 1/1; release `cargo build -p od-host --offline` и `swift build --package-path apps -c release` прошли. 20-frame presentation pilot подтвердил 20 уникальных ACK; final runner проверил exact drawable, hashes, process uid/nice, matched records и JSON limit. Независимое review `audit_stage10` — PASS; reviewer независимо пересчитал 120 сырых значений и агрегаты. Срез принят 2026-11-28 и закоммичен как `599977d`. Эти описательные числа не являются сравнением до/после и не подтверждают ускорение; S10-17/IOSurface и dirty-rect решения по ним не приняты.
 
 ### S10-11. Размер окна, масштаб, Retina — ревью пройдено (2 прохода)
 
