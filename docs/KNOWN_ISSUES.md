@@ -7630,15 +7630,15 @@ LinuxDirect с двумя vCPU, принятым RAW и seed `24301` запус�
 - **Статус:** открыта.
 - **Следующий шаг:** `cargo fmt` по файлу отдельным коммитом владельца S10-15.
 
-### ISSUE-663. S10-09: ручной скриншот окна probe не получен
+### ISSUE-663. S10-09: ручной скриншот окна probe не получен — решена
 
 - **Дата обнаружения:** 2026-11-22, при проверке S10-09.
 - **Компонент:** `tests/system/display_end_to_end_smoke.py`.
-- **Суть:** оконный режим просмотрщика с `--profile probe` запущен (VMHost: `probe halted after 25983 instructions in 4 quanta`, `published generation 1`, `window geometry: logical=640x480 physical=1280x960 scale=2.0`, выход 0), но `screencapture -x` в этой среде вернул полностью чёрный кадр 5120×2880 (экран заблокирован или нет разрешения записи экрана). Скриншот окна как «уровень 4» (DISPLAY.md) **не получен**; сквозное доказательство — уровни 2–3 скрипта (дамп offscreen, 0 отличий).
-- **Последствия:** нет глазами проверенного скриншота.
-- **Условие воспроизведения:** запустить `open-desktop-display-viewer --vmhost apps/.build/debug/od-vmhost --profile probe --close-after-ms 8000` и снять экран в сессии с разблокированным экраном.
-- **Статус:** открыта.
-- **Следующий шаг:** владелец делает скриншот на разблокированном экране и прикладывает к отчёту.
+- **Суть:** исторически `screencapture -x` вернул чёрный кадр и ручное evidence отсутствовало. 2026-11-27 пользователь предоставил проверенный screenshot реального viewer окна; изображение показывает title `Open Desktop display viewer (probe)` и полный цветовой pattern.
+- **Последствия:** исходный пробел ручного evidence устранён. Скриншот подтверждает собственный test-only guest probe, не загрузку гостевой ОС и не приёмку этапа 10.
+- **Условие воспроизведения/evidence:** [`work/stage10/s10-09-2026-11-27/display-viewer-probe-window.png`](../work/stage10/s10-09-2026-11-27/display-viewer-probe-window.png), 1362×1074; SHA-256 `8237ae12929b6cbe6d5cc3a5f30bbfaf99daf5c0f614bcddeb0078ff301ac01a`. Сквозной `display_end_to_end_smoke.py --repeat 5` дал 5/5 проходов; probe halted after 25 983 instructions in 4 quanta, generation 1; offscreen dump точно совпал с manifest reference при tolerance 0.
+- **Статус:** решена 2026-11-27 после визуальной проверки screenshot и сверки с автоматическим evidence; см. [отчёт S10-09](reports/STAGE_10_REPORT.md#s10-09-сквозной-probe-до-окна--принято-2026-11-27).
+- **Следующий шаг:** нет. Guest OS и полная приёмка Stage 10 вне scope этого issue.
 
 ### ISSUE-672. S10-24: отказ повторного `ftruncate` POSIX shm подтверждён только на одной версии macOS
 
