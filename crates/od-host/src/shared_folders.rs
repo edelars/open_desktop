@@ -80,6 +80,7 @@ const PC_CASE_PRESERVING: i32 = 12;
 const DT_DIR: u8 = 4;
 const DT_REG: u8 = 8;
 const DT_LNK: u8 = 10;
+const DT_UNKNOWN: u8 = 0;
 const EPERM: i32 = 1;
 const ENOENT: i32 = 2;
 const ENXIO: i32 = 6;
@@ -257,6 +258,21 @@ fn file_stat(metadata: &libc::stat) -> FileStat {
             .st_mtime
             .saturating_mul(1_000_000_000)
             .saturating_add(metadata.st_mtime_nsec),
+    }
+}
+
+/// Uses `d_type` directly when known; only `DT_UNKNOWN` needs a no-follow
+/// metadata lookup. If that lookup fails (including an entry removed during
+/// enumeration), keep the name and conservatively report `Other`.
+fn dir_entry_kind(d_type: u8, metadata: impl FnOnce() -> io::Result<libc::stat>) -> EntryKind {
+    match d_type {
+        DT_REG => EntryKind::File,
+        DT_DIR => EntryKind::Directory,
+        DT_LNK => EntryKind::Symlink,
+        DT_UNKNOWN => metadata()
+            .map(|stat| EntryKind::from_mode(stat.st_mode as u32))
+            .unwrap_or(EntryKind::Other),
+        _ => EntryKind::Other,
     }
 }
 
@@ -687,12 +703,22 @@ impl SharedFolder {
         start: u32,
         max_entries: usize,
     ) -> Result<DirPage> {
+        self.readdir_with_type(path, start, max_entries, |d_type| d_type)
+    }
+
+    fn readdir_with_type(
+        &self,
+        path: impl AsRef<[u8]>,
+        start: u32,
+        max_entries: usize,
+        override_type: impl FnMut(u8) -> u8,
+    ) -> Result<DirPage> {
         if max_entries == 0 || max_entries > MAX_READDIR_PAGE {
             return Err(SharedFolderError::TooLarge);
         }
         let components = parse_path(path.as_ref())?;
         let dir = self.open_directory(&components)?;
-        let (mut all, skipped) = list_directory(dir)?;
+        let (mut all, skipped) = list_directory(dir, override_type)?;
         all.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
         let start = start as usize;
         let end = start.saturating_add(max_entries).min(all.len());
@@ -779,7 +805,11 @@ impl SharedFolder {
 }
 
 /// Reads every entry of an open directory (consumes the descriptor).
-fn list_directory(dir: OwnedFd) -> Result<(Vec<DirEntry>, u32)> {
+/// `override_type` is identity in production and forces `DT_UNKNOWN` in tests.
+fn list_directory(
+    dir: OwnedFd,
+    mut override_type: impl FnMut(u8) -> u8,
+) -> Result<(Vec<DirEntry>, u32)> {
     let raw = dir.as_raw_fd();
     // SAFETY: `raw` is an open directory descriptor. On success the stream
     // owns it, so ownership is released from `dir` below; on failure `dir` still
@@ -815,7 +845,7 @@ fn list_directory(dir: OwnedFd) -> Result<(Vec<DirEntry>, u32)> {
         // bytes, which every entry has) and the name only up to
         // `min(d_namlen, d_reclen - D_NAME_OFFSET, size of d_name)` bytes, copied
         // out before the next call.
-        let (name_bytes, d_type) = unsafe {
+        let (name_bytes, mut d_type) = unsafe {
             let reclen = std::ptr::addr_of!((*entry).d_reclen).read_unaligned() as usize;
             let namlen = std::ptr::addr_of!((*entry).d_namlen).read_unaligned() as usize;
             let d_type = std::ptr::addr_of!((*entry).d_type).read();
@@ -826,6 +856,7 @@ fn list_directory(dir: OwnedFd) -> Result<(Vec<DirEntry>, u32)> {
                 std::slice::from_raw_parts(std::ptr::addr_of!((*entry).d_name).cast::<u8>(), len);
             (name.to_vec(), d_type)
         };
+        d_type = override_type(d_type);
         if name_bytes == b"." || name_bytes == b".." {
             continue;
         }
@@ -840,25 +871,19 @@ fn list_directory(dir: OwnedFd) -> Result<(Vec<DirEntry>, u32)> {
                 continue;
             }
         };
-        let kind = match d_type {
-            DT_REG => Some(EntryKind::File),
-            DT_DIR => Some(EntryKind::Directory),
-            DT_LNK => Some(EntryKind::Symlink),
-            _ => None,
-        };
-        entries.push((name, kind));
+        let kind = dir_entry_kind(d_type, || {
+            let name = cstring(&name).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "validated directory name")
+            })?;
+            // SAFETY: `fdopendir` owns `raw` until `closedir` below. This
+            // temporary borrowed descriptor is used only during fstatat here.
+            let dir = unsafe { BorrowedFd::borrow_raw(raw) };
+            metadata_at(dir, &name)
+        });
+        entries.push(DirEntry { name, kind });
     };
     // SAFETY: `stream` is live; this closes it and its descriptor.
     unsafe { closedir(stream) };
     result?;
-    // The directory descriptor is gone; entries whose type the volume did not
-    // report are listed as `Other` rather than guessed.
-    let entries = entries
-        .into_iter()
-        .map(|(name, kind)| DirEntry {
-            name,
-            kind: kind.unwrap_or(EntryKind::Other),
-        })
-        .collect();
     Ok((entries, skipped))
 }

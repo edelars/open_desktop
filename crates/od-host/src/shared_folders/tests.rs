@@ -778,6 +778,89 @@ fn readdir_is_sorted_paged_and_skips_unrepresentable_names() {
 }
 
 #[test]
+fn readdir_forced_dt_unknown_resolves_types_and_preserves_paging() {
+    let tree = Tree::new();
+    let folder = tree.folder(false);
+    let file = tree.root().join("a-file");
+    std::fs::write(&file, b"hidden mode").unwrap();
+    std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0)).unwrap();
+    std::fs::create_dir(tree.root().join("b-dir")).unwrap();
+    symlink(tree.secret(), tree.root().join("c-link"));
+    let status = std::process::Command::new("mkfifo")
+        .arg(tree.root().join("d-pipe"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    // Force every host dirent through the same DT_UNKNOWN branch, including
+    // the symlink to an outside file. Successful classification also proves
+    // fstatat runs while the directory stream's descriptor is still live.
+    let first = folder.readdir_with_type("", 0, 2, |_| DT_UNKNOWN).unwrap();
+    assert_eq!(
+        first.entries,
+        [
+            DirEntry {
+                name: "a-file".to_owned(),
+                kind: EntryKind::File,
+            },
+            DirEntry {
+                name: "b-dir".to_owned(),
+                kind: EntryKind::Directory,
+            },
+        ]
+    );
+    assert_eq!(first.next, Some(2));
+    assert_eq!(first.skipped, 0);
+
+    let second = folder
+        .readdir_with_type("", first.next.unwrap(), 2, |_| DT_UNKNOWN)
+        .unwrap();
+    assert_eq!(
+        second.entries,
+        [
+            DirEntry {
+                name: "c-link".to_owned(),
+                kind: EntryKind::Symlink,
+            },
+            DirEntry {
+                name: "d-pipe".to_owned(),
+                kind: EntryKind::Other,
+            },
+        ]
+    );
+    assert_eq!(second.next, None);
+    tree.assert_secret_intact();
+}
+
+#[test]
+fn known_dirent_types_skip_metadata_and_unknown_errors_fall_back_to_other() {
+    for (d_type, expected) in [
+        (DT_REG, EntryKind::File),
+        (DT_DIR, EntryKind::Directory),
+        (DT_LNK, EntryKind::Symlink),
+    ] {
+        let mut called = false;
+        assert_eq!(
+            dir_entry_kind(d_type, || {
+                called = true;
+                Err(io::Error::from_raw_os_error(libc::EACCES))
+            }),
+            expected
+        );
+        assert!(!called, "known d_type {d_type} queried metadata");
+    }
+
+    // ENOENT is the deterministic form of the entry disappearing between
+    // readdir and fstatat; metadata failures keep the entry but report Other.
+    assert_eq!(
+        dir_entry_kind(DT_UNKNOWN, || {
+            Err(io::Error::from_raw_os_error(libc::ENOENT))
+        }),
+        EntryKind::Other
+    );
+}
+
+#[test]
 fn case_behaviour_matches_the_probed_volume() {
     let tree = Tree::new();
     let mut folder = tree.folder(false);
