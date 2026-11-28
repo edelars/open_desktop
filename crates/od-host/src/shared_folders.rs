@@ -21,11 +21,12 @@
 //! `*at` family relative to its parent descriptor, so no host path string is ever
 //! built or passed to the kernel.
 //!
-//! Sources (macOS, `man 2 open`, `man 2 rename`, SDK headers; numeric flag, `errno`,
-//! `dirent` layout and `_PC_*` values verified with a C probe on macOS arm64):
+//! Sources (macOS, `man 2 open`, `man 2 stat`, `man 2 rename`, SDK headers; numeric flag, `errno`,
+//! `dirent` layout and `_PC_*` values verified with a C probe on macOS arm64;
+//! fstatat/stat layout additionally checked against the current SDK 27.0):
 //! `O_NOFOLLOW` "do not follow symlinks" (`ELOOP` at the last component),
-//! `O_SYMLINK` "allow open of symlinks" (used to inspect an entry without following
-//! it), `O_DIRECTORY`, `O_NONBLOCK` (a FIFO planted in the folder cannot block
+//! `fstatat` with `AT_SYMLINK_NOFOLLOW` (inspect a name without opening or following
+//! the final entry), `O_DIRECTORY`, `O_NONBLOCK` (a FIFO planted in the folder cannot block
 //! the open), `renameatx_np` with `RENAME_EXCL` (fails with `EEXIST` instead of
 //! replacing), `fpathconf` `_PC_CASE_SENSITIVE`/`_PC_CASE_PRESERVING`
 //! (`<unistd.h>`). `O_NOFOLLOW_ANY` and `O_RESOLVE_BENEATH` exist in newer macOS
@@ -68,7 +69,6 @@ const O_NOFOLLOW: i32 = 0x0100;
 const O_CREAT: i32 = 0x0200;
 const O_EXCL: i32 = 0x0800;
 const O_DIRECTORY: i32 = 0x0010_0000;
-const O_SYMLINK: i32 = 0x0020_0000;
 const O_CLOEXEC: i32 = 0x0100_0000;
 const F_GETFL: i32 = 3;
 const F_SETFD: i32 = 2;
@@ -127,6 +127,10 @@ unsafe extern "C" {
     // mode is passed as `c_uint`. SAFETY contract: `fd` is an open directory
     // descriptor and `path` a NUL-terminated string that outlives the call.
     fn openat(fd: i32, path: *const c_char, oflag: i32, ...) -> i32;
+    // SAFETY contract: `fd` is an open directory descriptor, `path` is a
+    // NUL-terminated name relative to it, and `statbuf` is writable for the
+    // duration of the call. `AT_SYMLINK_NOFOLLOW` reports the final link.
+    fn fstatat(fd: i32, path: *const c_char, statbuf: *mut libc::stat, flags: i32) -> i32;
     // SAFETY contract: as for `openat`; `flag` is 0 (a non-directory).
     fn unlinkat(fd: i32, path: *const c_char, flag: i32) -> i32;
     // SAFETY contract: both descriptors open directories, both names
@@ -232,16 +236,27 @@ pub enum EntryKind {
 
 impl EntryKind {
     fn of(metadata: &Metadata) -> Self {
-        let kind = metadata.file_type();
-        if kind.is_file() {
-            Self::File
-        } else if kind.is_dir() {
-            Self::Directory
-        } else if kind.is_symlink() {
-            Self::Symlink
-        } else {
-            Self::Other
+        Self::from_mode(metadata.mode())
+    }
+
+    fn from_mode(mode: u32) -> Self {
+        match mode & libc::S_IFMT as u32 {
+            value if value == libc::S_IFREG as u32 => Self::File,
+            value if value == libc::S_IFDIR as u32 => Self::Directory,
+            value if value == libc::S_IFLNK as u32 => Self::Symlink,
+            _ => Self::Other,
         }
+    }
+}
+
+fn file_stat(metadata: &libc::stat) -> FileStat {
+    FileStat {
+        kind: EntryKind::from_mode(metadata.st_mode as u32),
+        size: u64::try_from(metadata.st_size).unwrap_or(0),
+        modified_ns: metadata
+            .st_mtime
+            .saturating_mul(1_000_000_000)
+            .saturating_add(metadata.st_mtime_nsec),
     }
 }
 
@@ -343,10 +358,31 @@ fn openat_fd(dir: BorrowedFd<'_>, name: &CStr, flags: i32, mode: u32) -> io::Res
     }
 }
 
-/// Opens the entry itself without following a symlink and without blocking
-/// (a FIFO opens immediately); the caller inspects the descriptor.
-fn open_entry(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<File> {
-    openat_fd(dir, name, O_RDONLY | O_SYMLINK | O_NONBLOCK | O_CLOEXEC, 0).map(File::from)
+/// Reads metadata for one name relative to an open directory, without
+/// following the final symlink or opening the entry.
+fn metadata_at(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<libc::stat> {
+    loop {
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `dir` is live, `name` is NUL-terminated, and `stat` points
+        // to writable storage matching the SDK-compatible `struct stat`.
+        // On success, fstatat initialized the complete structure.
+        let rc = unsafe {
+            fstatat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                stat.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc == 0 {
+            // SAFETY: successful fstatat initializes `stat`.
+            return Ok(unsafe { stat.assume_init() });
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
 }
 
 /// Opens a sub-directory without following links. A symlink is reported as
@@ -361,10 +397,8 @@ fn open_dir(dir: BorrowedFd<'_>, name: &CStr) -> Result<OwnedFd> {
     ) {
         Ok(fd) => Ok(fd),
         Err(error) if matches!(error.raw_os_error(), Some(ELOOP | ENOTDIR)) => {
-            let metadata = open_entry(dir, name)
-                .and_then(|file| file.metadata())
-                .map_err(from_io)?;
-            if metadata.file_type().is_symlink() {
+            let metadata = metadata_at(dir, name).map_err(from_io)?;
+            if EntryKind::from_mode(metadata.st_mode as u32) == EntryKind::Symlink {
                 Err(SharedFolderError::SymlinkRefused)
             } else {
                 Err(SharedFolderError::NotADirectory)
@@ -498,25 +532,25 @@ impl SharedFolder {
     /// Metadata of the entry a path names, without following a symlink.
     pub fn stat(&self, path: impl AsRef<[u8]>) -> Result<FileStat> {
         let components = parse_path(path.as_ref())?;
-        let metadata = if components.is_empty() {
-            File::from(self.root.try_clone().map_err(from_io)?)
+        if components.is_empty() {
+            let metadata = File::from(self.root.try_clone().map_err(from_io)?)
                 .metadata()
-                .map_err(from_io)?
-        } else {
+                .map_err(from_io)?;
+            let modified_ns = metadata
+                .mtime()
+                .saturating_mul(1_000_000_000)
+                .saturating_add(metadata.mtime_nsec());
+            return Ok(FileStat {
+                kind: EntryKind::of(&metadata),
+                size: metadata.len(),
+                modified_ns,
+            });
+        }
+        let metadata = {
             let (parent, last) = self.walk_to_parent(&components)?;
-            open_entry(dir_fd(&parent, &self.root), &cstring(last)?)
-                .and_then(|file| file.metadata())
-                .map_err(from_io)?
+            metadata_at(dir_fd(&parent, &self.root), &cstring(last)?).map_err(from_io)?
         };
-        let modified_ns = metadata
-            .mtime()
-            .saturating_mul(1_000_000_000)
-            .saturating_add(metadata.mtime_nsec());
-        Ok(FileStat {
-            kind: EntryKind::of(&metadata),
-            size: metadata.len(),
-            modified_ns,
-        })
+        Ok(file_stat(&metadata))
     }
 
     /// Opens a regular file. Every mode but [`OpenMode::Read`] is refused in a
@@ -731,9 +765,10 @@ impl SharedFolder {
         let error = io::Error::last_os_error();
         if matches!(error.raw_os_error(), Some(EPERM | EISDIR)) {
             // macOS reports a directory as EPERM; tell it from a real refusal.
-            let is_dir = open_entry(dir, &name)
-                .and_then(|file| file.metadata())
-                .map(|metadata| metadata.file_type().is_dir())
+            let is_dir = metadata_at(dir, &name)
+                .map(|metadata| {
+                    EntryKind::from_mode(metadata.st_mode as u32) == EntryKind::Directory
+                })
                 .unwrap_or(false);
             if is_dir {
                 return Err(SharedFolderError::IsADirectory);

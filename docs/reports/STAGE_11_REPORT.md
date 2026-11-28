@@ -434,7 +434,7 @@ _Не начата. Раздел заполняется вместе с зада
 
 ### S11-26. Общие папки: контракт и host-сервис с защитой корня
 
-_Не начата. Раздел заполняется вместе с задачей._
+Статус S11-26 в целом остаётся **не принят**. 2026-11-28 выполнен отдельный кодовый срез ISSUE-656(2): `stat` конечной записи, fallback-классификация `open_dir` и `unlink` используют `fstatat` относительно проверенного родительского дескриптора с `AT_SYMLINK_NOFOLLOW`, без открытия конечной записи. Версия ABI сверена с текущим macOS SDK 27.0 и закреплённым `libc 0.2.190`: `struct stat` 144 байта, align 8, проверенные offsets mode=4, ino=8, mtime=48, mtime_nsec=56, size=96, flags=116, gen=120; C-проверка сигнатуры `fstatat` скомпилирована. Регрессии покрывают mode-000 file, final symlink, FIFO/socket classification и ошибки промежуточного пути/выхода за корень. `cargo test -p od-host --offline --lib shared_folders::` — 27 passed, 0 failed; в тесте FIFO подтвердился, но AF_UNIX bind запрещён host-окружением (EPERM), поэтому socket subcase пропущен. `cargo fmt --all -- --check`, `cargo check -p od-host --all-targets --offline`, `python3 tools/check_layout.py` и проверка относительных ссылок изменённых документов — прошли; `git diff --check` — чисто. Независимое ревью этого среза ожидает выполнения; статус acceptance не меняется. Остальные ограничения ISSUE-656 остаются открытыми.
 
 ### S11-27. Гостевой агент Windows
 

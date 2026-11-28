@@ -170,6 +170,7 @@ fn symlink_to_root_directory_is_not_followed_anywhere() {
     // The link itself is visible and can be inspected.
     let stat = folder.stat("to_slash").unwrap();
     assert_eq!(stat.kind, EntryKind::Symlink);
+    assert_eq!(stat.size, 1);
     for path in ["to_slash", "to_slash/etc/hosts", "to_slash/etc"] {
         assert_eq!(
             folder.open(path, OpenMode::Read).unwrap_err(),
@@ -195,6 +196,83 @@ fn symlink_to_root_directory_is_not_followed_anywhere() {
             .unwrap_err(),
         SharedFolderError::SymlinkRefused
     );
+}
+
+#[test]
+fn stat_reads_mode_zero_file_without_opening_it() {
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipping permission regression: test process is root");
+        return;
+    }
+    let tree = Tree::new();
+    let folder = tree.folder(false);
+    let path = tree.root().join("unreadable");
+    std::fs::write(&path, b"metadata only").unwrap();
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0)).unwrap();
+
+    let stat = folder.stat("unreadable").unwrap();
+    assert_eq!(stat.kind, EntryKind::File);
+    assert_eq!(stat.size, b"metadata only".len() as u64);
+}
+
+#[test]
+fn stat_classifies_fifo_and_socket_without_opening_them() {
+    let tree = Tree::new();
+    let folder = tree.folder(false);
+    let fifo = tree.root().join("pipe");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::set_permissions(&fifo, std::os::unix::fs::PermissionsExt::from_mode(0)).unwrap();
+    assert_eq!(folder.stat("pipe").unwrap().kind, EntryKind::Other);
+
+    let socket_path = tree.root().join("local.sock");
+    let listener = match std::os::unix::net::UnixListener::bind(&socket_path) {
+        Ok(listener) => listener,
+        Err(error) if error.raw_os_error() == Some(libc::EPERM) => {
+            eprintln!("skipping socket metadata check: AF_UNIX bind returned {error}");
+            return;
+        }
+        Err(error) => panic!("bind Unix socket: {error}"),
+    };
+    assert_eq!(folder.stat("local.sock").unwrap().kind, EntryKind::Other);
+    drop(listener);
+}
+
+#[test]
+fn intermediate_component_errors_are_classified_without_opening_the_leaf() {
+    let tree = Tree::new();
+    let folder = tree.folder(false);
+    std::fs::write(tree.root().join("plain"), b"not a directory").unwrap();
+
+    assert_eq!(
+        folder.stat("plain/child").unwrap_err(),
+        SharedFolderError::NotADirectory
+    );
+    assert_eq!(
+        folder.stat("missing/child").unwrap_err(),
+        SharedFolderError::NotFound
+    );
+    assert_eq!(
+        folder.stat("../outside/secret.txt").unwrap_err(),
+        SharedFolderError::InvalidPath
+    );
+    tree.assert_secret_intact();
+}
+
+#[test]
+fn darwin_stat_binding_matches_sdk_layout() {
+    assert_eq!(std::mem::size_of::<libc::stat>(), 144);
+    assert_eq!(std::mem::align_of::<libc::stat>(), 8);
+    assert_eq!(std::mem::offset_of!(libc::stat, st_mode), 4);
+    assert_eq!(std::mem::offset_of!(libc::stat, st_ino), 8);
+    assert_eq!(std::mem::offset_of!(libc::stat, st_mtime), 48);
+    assert_eq!(std::mem::offset_of!(libc::stat, st_mtime_nsec), 56);
+    assert_eq!(std::mem::offset_of!(libc::stat, st_size), 96);
+    assert_eq!(std::mem::offset_of!(libc::stat, st_flags), 116);
+    assert_eq!(std::mem::offset_of!(libc::stat, st_gen), 120);
 }
 
 #[test]
