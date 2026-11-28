@@ -1,14 +1,15 @@
 # Opt-in host input ABI v1
 
 **Status (2026-11-28):** normative event and operation contract for a future
-host ABI; the machine-owner binding is now selected at the architecture level,
-but no public C header, exported symbols, Rust adapter, owner registry, or guest
-delivery is implemented. The owner entry MUST retain the exact
+host ABI. The internal Rust owner registry and batch adapter are implemented
+in `od-host::firmware_input_owner`; they are not a public C ABI, and do not
+provide VMHost socket integration or guest delivery. The owner entry MUST retain the exact
 `LoadedFirmwareBoard` returned by `load_firmware_image(image, &config)` and
 delegate run, display and input operations to that same entry. Input binding
 uses a distinct opaque machine-owner token, not a display or CPU-session
 handle. Logical batch queuing and conversion to the existing xHCI primitive
-queue remain unimplemented under [ISSUE-721](../KNOWN_ISSUES.md#issue-721).
+queue are implemented and tested for the internal Rust path. Public ABI and
+VMHost integration remain open under [ISSUE-721](../KNOWN_ISSUES.md#issue-721).
 S10-16 remains partial/open and `GUEST_DELIVERY = 0`.
 
 This is a separate opt-in ABI. It does not extend or reinterpret
@@ -162,9 +163,9 @@ controller; it does not mean their interrupt endpoints are configured or
 active. Flag bit 1 is `DISPLAY_MODE_ACTIVE`; other bits are reserved zero. The
 mode epoch is sampled from the same bound machine-owner entry's
 `LoadedFirmwareBoard` display and is the authoritative epoch for input
-validation. The implementation MUST resolve both this display source and the
-optional XHCI input handle through that same owner token; the registry and
-adapter remain unimplemented under ISSUE-721.
+validation. The internal Rust registry resolves both this display source and
+the optional XHCI input handle through that same owner token. Public C ABI
+binding remains unimplemented under ISSUE-721.
 
 ## 4. Event values
 
@@ -289,8 +290,8 @@ proves end-to-end device/report delivery.
 
 Version/capability queries MAY be called from any thread. Machine creation
 loads one board from its firmware image/config, registers that `LoadedFirmwareBoard`
-under the distinct owner token, and gives its owner thread exclusive mutable
-access. The same owner thread runs bounded guest quanta, reads display state,
+under the distinct owner token; the creating thread is its owner thread and is
+given exclusive mutable access. The same owner thread runs bounded guest quanta, reads display state,
 validates mode epochs, and services input batches at safe points between
 quanta. Binding, device query, submit, normal unbind, display operations, and
 run operations are serialized through that entry. Concurrent or out-of-owner
@@ -313,13 +314,15 @@ a caller contract violation and is not promised to be safely detectable.
 - The current app sender selects input transport v2 and the VMHost consumer
   ends at its bounded queue. Wire-v1 remains available to existing callers and
   unchanged; it is not a silent fallback for this ABI.
-- The machine-owner target is selected as one owner-registry entry containing
-  the exact `LoadedFirmwareBoard` returned by `load_firmware_image`; display
-  state and optional xHCI are obtained from that same board. The entry/token
-  and adapter are not implemented. Existing `InputEvent` is a one-event
-  primitive with `Wheel(i8)` and has no `FOCUS_LOST`; implementing the bounded
-  atomic logical-batch queue, wide-wheel residual service, and held-usage
-  release adapter remains open under ISSUE-721.
-- No header or Rust implementation is part of this docs slice. No C ABI →
-  xHCI → guest report path has been implemented or verified. `GUEST_DELIVERY =
-  0`; S10-16 remains partial/open.
+- The internal Rust registry owns the exact `LoadedFirmwareBoard` returned by
+  `load_firmware_image`; run, display state and optional xHCI resolve through
+  that same board. It implements a bounded atomic logical-batch FIFO, safe-point
+  service, epoch revalidation, wide-wheel residuals, focus release and token
+  lifetime. This internal module is not exported through C and is not yet bound
+  to VMHost's input socket. `XhciHandle::push_input_batch` provides all-or-none
+  primitive queue admission without changing the existing single-event API or
+  guest-visible reports.
+- The owner tests and existing xHCI HID test driver verify queue behavior and
+  unchanged keyboard report bytes. No public header/symbols or VMHost-to-owner
+  binding exists, and no guest delivery is claimed. `GUEST_DELIVERY = 0`;
+  S10-16 remains partial/open under ISSUE-721.

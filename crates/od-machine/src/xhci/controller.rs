@@ -1252,6 +1252,23 @@ impl XhciHandle {
         Ok(())
     }
 
+    /// Atomically queues a bounded group of host input events. If the complete
+    /// slice does not fit, no prefix is appended and `InputQueueFull` is
+    /// returned. This lets a machine-owner adapter preserve logical batch
+    /// boundaries while retaining `push_input` for existing callers.
+    pub fn push_input_batch(&self, events: &[InputEvent]) -> Result<(), InputQueueFull> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let mut state = lock(&self.state);
+        if events.len() > INPUT_QUEUE_CAPACITY.saturating_sub(state.input.len()) {
+            return Err(InputQueueFull);
+        }
+        state.input.extend(events.iter().copied());
+        state.host_dirty.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
     /// The INTx level of the function (before the IO-APIC): Interrupter 0 or Host System Error.
     pub fn sample_pci_interrupts(&self) -> bool {
         let mut state = lock(&self.state);

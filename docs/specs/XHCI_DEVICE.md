@@ -343,6 +343,8 @@ that same board entry. The input endpoint receives an owner token distinct
 from display/session handles; neither existing handle may be cast or reused as
 the machine owner. The board's `xhci()` is optional: absence is reported as
 `DEVICE_NOT_PRESENT` without queue mutation; no device is created by binding.
+When xHCI/HID is absent, unbind invalidates the endpoint as a no-op without
+adding a `FOCUS_LOST` record to an input queue that cannot be serviced.
 
 The existing 256-entry `InputEvent` queue remains a queue of primitive device
 events and its guest-visible HID reports do not change. The owner adapter MUST
@@ -352,10 +354,12 @@ implement the ABI by a sequence of individually fallible `push_input` calls
 whose prefix can be accepted while the logical record reports failure. Before
 materializing primitive events, the adapter MUST stage/reserve the entire
 primitive batch for that service step; on insufficient xHCI queue capacity it
-retains the logical FIFO head without appending a prefix. This requires a
-batch-capable internal queue operation or equivalent reservation owned by
-`od-machine`; this normative contract does not claim that the current
-single-event `push_input` API already provides it.
+retains the logical FIFO head without appending a prefix. `XhciHandle` now
+provides `push_input_batch(&[InputEvent])`, which checks available capacity and
+appends the whole slice under one queue lock or appends nothing. The existing
+single-event `push_input` API and guest-visible reports are unchanged. The
+firmware-owner adapter using this operation is internal Rust only; it is not a
+public C ABI or VMHost integration claim.
 
 The ABI's combined absolute-position plus vertical-wheel record remains one
 logical batch. Since its signed wheel field is `int32_t` and the primitive
