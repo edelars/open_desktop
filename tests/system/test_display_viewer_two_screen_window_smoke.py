@@ -14,7 +14,8 @@ class ViewerWindowSmokeFailureTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.viewer = self.root / "fake-viewer"
         self.vmhost = self.root / "fake-vmhost"
-        self.log = self.root / "window-smoke.log"
+        self.log_dir = self.root / "logs"
+        self.log = self.log_dir / "window_lifecycle_aux_first.log"
         self.vmhost.write_text("unused fixture\n")
 
     def tearDown(self) -> None:
@@ -26,14 +27,14 @@ class ViewerWindowSmokeFailureTests(unittest.TestCase):
 
     def test_nonzero_viewer_exit_is_reported(self) -> None:
         self.make_viewer("exit 17")
-        with patch.object(smoke, "LOG", self.log):
+        with patch.object(smoke, "LOG_DIR", self.log_dir):
             with self.assertRaisesRegex(smoke.Failure, "viewer exited 17"):
                 smoke.main(["smoke", str(self.viewer), str(self.vmhost)])
         self.assertIn("EXIT 17", self.log.read_text())
 
     def test_hung_viewer_is_killed_at_the_smoke_deadline(self) -> None:
         self.make_viewer("sleep 5")
-        with patch.object(smoke, "LOG", self.log), patch.object(smoke, "TIMEOUT_SECONDS", 0.1):
+        with patch.object(smoke, "LOG_DIR", self.log_dir), patch.object(smoke, "TIMEOUT_SECONDS", 0.1):
             with self.assertRaisesRegex(smoke.Failure, "timed out after 0.1s"):
                 smoke.main(["smoke", str(self.viewer), str(self.vmhost)])
         self.assertIn("EXIT timeout", self.log.read_text())

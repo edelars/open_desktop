@@ -141,6 +141,7 @@ python3 tests/system/cursor_overlay_smoke.py [VIEWER [VMHOST]]
 
 - `--screens 2` — viewer ждёт ANNOUNCE обоих экранов, создаёт два окна (экран 0 — основное, его закрытие завершает viewer и VMHost; экран 1 — только окно) и запускает VMHost с `--display-screens 2` (профиль 4, DISPLAY_HOST_ABI_V1.md, раздел 10).
 - `--dump-screen 1` (нужен `--screens 2`) — offscreen-дамп экрана 1; без флага дампится экран 0.
+- `tests/system/display_viewer_two_screen_window_smoke.py <viewer> <vmhost> [aux-first|single|primary-first]` — opt-in реальный AppKit lifecycle smoke: auxiliary-first (по умолчанию), одно окно profile 1, либо закрытие primary при видимом auxiliary. Это проверка shared viewer path, не product `MachineWindowController` и не guest driver.
 - Пример (после `cargo build -p od-host --offline` и `cd apps && swift build`):
 
 ```bash
