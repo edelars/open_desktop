@@ -11,10 +11,9 @@ import ODShared
 // its payload, runs the bounded queue of section 7 (InputQueue.swift, shared with the UI), answers HELLO with ACCEPT and
 // reports counters with STATUS (at most every 100 ms).
 //
-// THERE IS NO CONSUMER: the `od-host` C ABI has no input functions (section 10), so records stay in the queue; it fills up to
-// 256 records and then merges motions and refuses DOWNs by the rules of 7.3. `GUEST_DELIVERY = 0` in ACCEPT. The only consumer is
-// the TEST-ONLY trace (`--input-trace 1`, section 10): it takes records from the head through `popForConsumer`, which repeats the
-// `mode_change_count` check at the queue exit, and prints them to stderr.
+// Normal display/control modes retain the existing test-only trace consumer. A separate headless owner smoke can drain v2
+// records into the public input C ABI; it uses that ABI's own firmware owner for run and display epoch and does not use a
+// display session or claim guest HID delivery.
 //
 // An error on this channel (EOF, socket error, protocol error) closes only this channel (section 8.3): FOCUS LOST is queued if the
 // state was FOCUSED, the descriptor is closed, frame transport goes on.
@@ -55,16 +54,21 @@ final class InputHostChannel {
     private var reportedCounters: (UInt64, UInt64, UInt64) = (0, 0, 0)
     private var lastStatusNs: UInt64?
     private let trace: Bool
+    private let rejectPanRecordsBeforeQueueMerge: Bool
     private var protocolErrors = 0
     private var lastCurrentV2PointerEpoch: UInt64?
+    private(set) var staleV2AbsoluteRecords: UInt64 = 0
+    private(set) var rejectedV2PanRecords: UInt64 = 0
 
-    init(fd: Int32, trace: Bool = false, protocolVersion: UInt16 = 1) throws {
+    init(fd: Int32, trace: Bool = false, protocolVersion: UInt16 = 1,
+         rejectPanRecordsBeforeQueueMerge: Bool = false) throws {
         self.fd = fd
         self.trace = trace
         guard protocolVersion == 1 || protocolVersion == 2 else {
             throw InputChannelHostError.setup("unsupported input version \(protocolVersion)")
         }
         self.protocolVersion = protocolVersion
+        self.rejectPanRecordsBeforeQueueMerge = rejectPanRecordsBeforeQueueMerge
         // Section 2.2 item 3: other children of VMHost must not inherit the channel; non-blocking mode on this end.
         guard fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 else { throw InputChannelHostError.setup("FD_CLOEXEC errno \(errno)") }
         guard InputSocket.makeNonBlocking(fd) else { throw InputChannelHostError.setup("O_NONBLOCK errno \(errno)") }
@@ -123,6 +127,36 @@ final class InputHostChannel {
         reportStatusIfDue(nowNs: nowNs)
         if isOpen { flushOutput() }
         if trace { drainTrace(mode: mode()) }
+    }
+
+    enum OwnerDisposition { case accepted, discard, retry, fatal(UInt32) }
+
+    /// Drains only after the caller has submitted the current head. QUEUE_FULL preserves the exact head for a later retry.
+    func drainToOwner(mode: () -> InputDisplayMode?, submit: (InputRecord, InputDisplayMode?) -> OwnerDisposition,
+                      serviceOwner: () -> Bool) {
+        while let head = queue.records.first {
+            switch submit(head, mode()) {
+            case .accepted, .discard:
+                _ = queue.pop()
+            case .fatal(let status):
+                closeChannel(reason: "input owner ABI status \(status)")
+                return
+            case .retry:
+                // Bounded retries per service call. The queue head remains intact if the owner did not become available.
+                var attempts = 0
+                while attempts < 8 {
+                    attempts += 1
+                    guard serviceOwner() else { return }
+                    switch submit(head, mode()) {
+                    case .accepted, .discard: _ = queue.pop(); break
+                    case .fatal(let status): closeChannel(reason: "input owner ABI status \(status)"); return
+                    case .retry: continue
+                    }
+                    break
+                }
+                if attempts == 8 { return }
+            }
+        }
     }
 
     private func readAvailable(mode: () -> InputDisplayMode?) {
@@ -222,8 +256,16 @@ final class InputHostChannel {
                     break
                 }
                 if protocolVersion == 2 {
+                    // The headless C-owner adapter does not support PAN. Reject each wire record before the generic queue can
+                    // merge it with a wheel/absolute record or cancel it against an opposite PAN; regular v1/v2 queues retain
+                    // their established coalescing behavior.
+                    if rejectPanRecordsBeforeQueueMerge, motion.pan != 0 {
+                        rejectedV2PanRecords &+= 1
+                        break
+                    }
                     var current = motion
                     if current.absValid, mode()?.modeChangeCount != current.modeChangeCount {
+                        staleV2AbsoluteRecords &+= 1
                         current.modeChangeCount = 0
                         current.absX = 0
                         current.absY = 0

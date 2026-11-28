@@ -6,6 +6,7 @@
 #include "../../../../../include/open_desktop/display_abi_v1.h"
 #include "../../../../../include/open_desktop/storage_abi_v1.h"
 #include "../../../../../include/open_desktop/agent_abi_v1.h"
+#include "../../../../../include/open_desktop/input_abi_v1.h"
 #include "../../../../macos/Sources/ODAtomics/include/FrameTransportAtomics.h"
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -42,6 +43,13 @@ static inline uint32_t vmhost_display_mode_flag_active(void) {
 static inline uint32_t vmhost_display_mode_flag_has_frame(void) {
     return OD_DISPLAY_MODE_FLAG_HAS_FRAME;
 }
+
+static inline uint32_t vmhost_input_abi_version_v1(void) { return OD_INPUT_ABI_VERSION_V1; }
+static inline uint32_t vmhost_input_machine_config_size_v1(void) { return OD_INPUT_MACHINE_CONFIG_SIZE_V1; }
+static inline uint32_t vmhost_input_run_result_size_v1(void) { return OD_INPUT_RUN_RESULT_SIZE_V1; }
+static inline uint32_t vmhost_input_display_info_size_v1(void) { return OD_INPUT_DISPLAY_INFO_SIZE_V1; }
+static inline uint32_t vmhost_input_endpoint_info_size_v1(void) { return OD_INPUT_ENDPOINT_INFO_SIZE_V1; }
+static inline uint32_t vmhost_input_flag_xhci_v1(void) { return OD_INPUT_MACHINE_FLAG_XHCI_V1; }
 
 /* shm_open is variadic and unavailable to Swift: exclusive create, mode 0600 (FRAME_TRANSPORT_V1.md 2.2). */
 static inline int vmhost_shm_create_excl(const char *name) {

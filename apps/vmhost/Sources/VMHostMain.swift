@@ -31,6 +31,16 @@ struct VmHostSmoke {
             }
             // S4-41b: the Linux direct-boot machine as a child process of VMHost (`od-runner linux-direct`); explicit flag only.
             if args.first == "--linux-direct" { exit(LinuxDirectCommand.run(args)) }
+            // Explicit headless input integration smoke: one firmware owner is shared by bounded run, display epoch, and v2 input.
+            if args.contains("--input-owner-smoke") {
+                do {
+                    guard let options = try InputOwnerSmokeOptions.parse(args) else { exit(VMHostExitStatus.usage) }
+                    exit(try InputOwnerSmoke.run(options))
+                } catch {
+                    fputs("od-vmhost: input-owner-smoke: \(error)\n", stderr)
+                    exit(VMHostExitStatus.usage)
+                }
+            }
             // TEST-ONLY display smoke (S10-06): selected only by the explicit flag, never implicitly.
             if let smoke = try DisplaySmokeOptions.parse(args) {
                 socketFD = smoke.socketFD
