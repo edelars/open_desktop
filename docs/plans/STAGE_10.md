@@ -408,13 +408,15 @@
 - **Проверить:** coordinate/viewport tests; v1 и v2 socket codecs; v2 UI sender → VMHost selected parser/queue; stale epoch на receive/dequeue; button DOWN после позиции, UP и FOCUS LOST при выходе за viewport; v1/v2 mismatch; v1 `input_channel_smoke.py` и отдельный v2 process smoke. Public input C ABI tested via exported-symbol Rust and linked C smoke; real window input and guest delivery остаются отдельными критериями.
 - **Готово:** host-only Rust owner/adapter и public C ABI slice соединяют один board owner с bounded atomic input queue и existing xHCI HID report path. Проверены owner queue semantics, safe-point service, HID keyboard reports через test driver, C/Rust layouts и exported C calls. VMHost binding, настоящее окно/manual input и guest OS delivery остаются открыты. Полная задача не принята; `GUEST_DELIVERY=0`.
 
+<a id="s10-17-plan"></a>
 ### S10-17. Решение по IOSurface
 
 - [ ] Принято после архитектурного ревью.
-- **Где:** `docs/decisions/ADR-000N-frame-transport-iosurface.md`, при положительном решении — изменения S10-05/06/07.
+- **Текущий статус (2026-11-28):** решение отложено, задача остаётся открытой. S10-10 baseline принят, но bounded API spike не проверил передачу IOSurface right, cross-process lookup/read и teardown в текущем app → VMHost process model. No A/B was run, and the ODFT path is unchanged. Exact evidence and revisit gates: [ADR-0024](../decisions/ADR-0024-iosurface-frame-transport.md) and [ISSUE-722](../KNOWN_ISSUES.md#issue-722).
+- **Где:** [ADR-0024](../decisions/ADR-0024-iosurface-frame-transport.md); возможные transport-only изменения — после доказанного cross-process bootstrap и только в S10-05/06/07 scope.
 - **Сделать:** по замерам S10-10 оценить, где теряется время; прототип IOSurface-пути только если копирование — измеримая доля; сравнить A/B на одинаковой нагрузке; принять ADR с данными.
 - **Проверить:** оба варианта проходят тот же offscreen тест; разброс учтён.
-- **Готово:** решение принято по числам, не по ожиданию; при отказе от IOSurface записано, при каких числах вернуться.
+- **Готово:** bootstrap/right transfer and PRESENT/RELEASE lifetime pass across processes; then paired A/B meets the documented gates or records a measured rejection. The current deferred ADR does not close S10-17.
 
 ### S10-18. GOP этапа 7 поверх нашего устройства
 
