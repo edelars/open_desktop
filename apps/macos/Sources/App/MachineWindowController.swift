@@ -11,28 +11,69 @@ import ODShared
 // (section 13, item 11). This file does not depend on it: the window opens on `running`, the reader sends its `HELLO` then, and until
 // the `ANNOUNCE` arrives (or the 10 s limit ends) the window says "Нет сигнала". VMHost reads the `HELLO` only after `START`.
 //
-// One screen. A machine with two screens (the test profile) shows screen 0; the second screen is the remainder of S10-15.
+// S10-15: one machine owns one frame session/reader. Screen 1 gets an auxiliary window and presenter only after its ANNOUNCE;
+// closing it detaches that presenter while the reader keeps validating the hidden screen. Input and cursor remain on screen 0.
 // The state of the machine comes from `MachineController` (the events of VMHost); the window never decides it.
 // Everything except the reader thread runs on the main thread.
 
 // MARK: reader thread
 
-/// Owns the `FrameReader` of one run and its thread; uploads the frames into the presenter and tells the main thread what changed.
-/// The reader belongs to the thread until the thread ends; it tears the reader down itself (munmap and close of the socket).
+/// Owns one `FrameReader` per run; routes each screen on the reader thread into that screen's presenter and publishes state by screen ID.
+/// Shared-memory pointers never leave a reader copy callback. The reader tears down mappings and the socket on its own thread.
 final class MachineFrameSession {
     private let reader: FrameReader
-    private let presenter: MetalPresenter
     private let lock = NSLock()
+    private var presenters: [Int: MetalPresenter]
+    private var replayRequested = Set<Int>()
     private var stopFlag = false
-    /// Reader state of screen 0 and the shown frame, on the main thread, after every change.
-    var onUpdate: ((FrameReaderState, ShownFrame?) -> Void)?
+    let runID: UUID
+    /// Per-screen callbacks are delivered on the main thread and carry the immutable run identity.
+    var onScreenAnnounced: ((UUID, Int) -> Void)?
+    var onUpdate: ((UUID, Int, FrameReaderState, ShownFrame?) -> Void)?
 
     static let announceTimeoutMs: UInt64 = 10_000
 
     /// Takes ownership of `fd`.
-    init(fd: Int32, presenter: MetalPresenter) {
+    init(fd: Int32, presenter: MetalPresenter, runID: UUID = UUID()) {
         reader = FrameReader(fd: fd)
-        self.presenter = presenter
+        presenters = [0: presenter]
+        self.runID = runID
+    }
+
+    /// Called on the main thread after screen 1's ANNOUNCE creates its auxiliary window.
+    func attachPresenter(_ presenter: MetalPresenter, screen: Int, runID callbackRunID: UUID) {
+        guard screen == 1, callbackRunID == runID else { return }
+        lock.lock()
+        presenters[screen] = presenter
+        replayRequested.insert(screen)
+        lock.unlock()
+    }
+
+    /// Detaching the auxiliary presenter does not stop the reader: it continues validating the screen's protocol traffic.
+    func detachPresenter(screen: Int, runID callbackRunID: UUID) {
+        guard screen == 1, callbackRunID == runID else { return }
+        lock.lock()
+        presenters[screen] = nil
+        replayRequested.remove(screen)
+        lock.unlock()
+    }
+
+    func clearPresenter(screen: Int) {
+        currentPresenter(screen)?.clear()
+    }
+
+    private func currentPresenter(_ screen: Int) -> MetalPresenter? {
+        lock.lock()
+        defer { lock.unlock() }
+        return presenters[screen]
+    }
+
+    private func takeReplayRequests() -> Set<Int> {
+        lock.lock()
+        defer { lock.unlock() }
+        let result = replayRequested
+        replayRequested.removeAll()
+        return result
     }
 
     func start() {
@@ -54,53 +95,90 @@ final class MachineFrameSession {
     }
 
     private func loop() {
-        var published: FrameReaderState?
-        var publishedShown: ShownFrame?
-        // Same commit/discard/clear rules as the viewer's step, for screen 0.
+        var publishedStates: [Int: FrameReaderState] = [:]
+        var publishedShown: [Int: ShownFrame] = [:]
+        var publishedCounts: [Int: Int] = [:]
+        var publishedCursorCount = -1
+        var announcedScreen1 = false
         while !isStopRequested {
-            let before = (reader.primary?.acceptedCount ?? 0, reader.primary?.cursorAcceptedCount ?? 0)
-            var uploaded = false
+            let beforeCounts = reader.screens.map(\.acceptedCount)
+            let beforeCursorCount = reader.primary?.cursorAcceptedCount ?? 0
+            var uploaded = Set<Int>()
             var cursorUploaded = false
-            let presenter = presenter
-            let changed = reader.pump(
+            _ = reader.pump(
                 timeoutMs: 100,
                 copy: { screen, pixels, frame in
-                    guard screen == 0 else { return false } // the other screens are the remainder of S10-15
-                    uploaded = presenter.upload(pixels: pixels, frame: frame)
-                    return uploaded
+                    guard let presenter = currentPresenter(screen) else { return false }
+                    let staged = presenter.upload(pixels: pixels, frame: frame)
+                    if staged { uploaded.insert(screen) }
+                    return staged
                 },
                 cursorCopy: { pixels, cursor in
                     cursorUploaded = true
-                    return presenter.uploadCursor(pixels: pixels, cursor: cursor)
+                    return currentPresenter(0)?.uploadCursor(pixels: pixels, cursor: cursor) ?? false
                 })
+
+            let replayScreens = takeReplayRequests()
+            for screen in replayScreens {
+                _ = reader.replayLatestFrame(screen: screen) { screen, pixels, frame in
+                    guard let presenter = currentPresenter(screen) else { return false }
+                    let staged = presenter.upload(pixels: pixels, frame: frame)
+                    if staged { uploaded.insert(screen) }
+                    return staged
+                }
+            }
+
             if let primary = reader.primary {
-                if primary.acceptedCount != before.0 {
+                if primary.cursorAcceptedCount != beforeCursorCount {
+                    currentPresenter(0)?.commitCursor(primary.cursor)
+                } else if cursorUploaded {
+                    currentPresenter(0)?.discardCursor()
+                }
+            }
+
+            for screen in reader.screens.indices where reader.screens[screen].announced {
+                guard let presenter = currentPresenter(screen) else { continue }
+                if reader.screens[screen].acceptedCount != (beforeCounts.indices.contains(screen) ? beforeCounts[screen] : 0) {
                     presenter.commit()
-                } else if uploaded {
+                } else if uploaded.contains(screen) {
                     presenter.discard()
                 }
-                if primary.state != .showing { presenter.clear() }
-                if primary.cursorAcceptedCount != before.1 {
-                    presenter.commitCursor(primary.cursor)
-                } else if cursorUploaded {
-                    presenter.discardCursor()
+                if reader.windowState(screen: screen) != .showing { presenter.clear() }
+            }
+
+            if reader.isTerminal {
+                for screen in 0...1 { currentPresenter(screen)?.clear() }
+                currentPresenter(0)?.commitCursor(nil)
+            }
+
+            if !announcedScreen1, reader.screens.indices.contains(1), reader.screens[1].announced {
+                announcedScreen1 = true
+                let runID = runID
+                DispatchQueue.main.async { [weak self] in self?.onScreenAnnounced?(runID, 1) }
+            }
+
+            for screen in 0...1 {
+                if screen == 1 && (!announcedScreen1 || !reader.screens.indices.contains(1) || !reader.screens[1].announced) {
+                    continue
+                }
+                let state = reader.windowState(screen: screen)
+                var shown: ShownFrame?
+                if screen < reader.screens.count, reader.screens[screen].state == .showing,
+                   let frame = reader.screens[screen].lastFrame {
+                    shown = ShownFrame(width: frame.width, height: frame.height, modeChangeCount: frame.modeChangeCount)
+                }
+                let count = screen < reader.screens.count ? reader.screens[screen].acceptedCount : 0
+                let cursorChanged = screen == 0 && publishedCursorCount != (reader.primary?.cursorAcceptedCount ?? 0)
+                if publishedStates[screen] != state || publishedShown[screen] != shown || publishedCounts[screen] != count || cursorChanged {
+                    publishedStates[screen] = state
+                    if let shown { publishedShown[screen] = shown } else { publishedShown.removeValue(forKey: screen) }
+                    publishedCounts[screen] = count
+                    if screen == 0 { publishedCursorCount = reader.primary?.cursorAcceptedCount ?? 0 }
+                    let runID = runID
+                    DispatchQueue.main.async { [weak self] in self?.onUpdate?(runID, screen, state, shown) }
                 }
             }
-            if reader.state.isTerminal {
-                presenter.clear()
-                presenter.commitCursor(nil)
-            }
-            let state = reader.state
-            var shown: ShownFrame?
-            if let primary = reader.primary, primary.state == .showing, let frame = primary.lastFrame {
-                shown = ShownFrame(width: frame.width, height: frame.height, modeChangeCount: frame.modeChangeCount)
-            }
-            if changed || published != state || shown != publishedShown {
-                published = state
-                publishedShown = shown
-                DispatchQueue.main.async { [weak self] in self?.onUpdate?(state, shown) }
-            }
-            if state.isTerminal { break }
+            if reader.isTerminal { break }
         }
         reader.teardown()
     }
@@ -113,8 +191,11 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
     let display: DisplayWindow
     private weak var center: MachineWindowCenter?
     private let frames: MachineFrameSession
+    private let runID: UUID
     private let input: InputChannelUI?
     private let profileText: String?
+    private var screenCoordinator: MachineScreenCoordinator!
+    private var auxiliaryWindow: MachineAuxiliaryWindowController?
     private var closed = false
 
     private(set) var runState: MachineRunState
@@ -133,6 +214,7 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
         self.machine = machine
         self.center = center
         runState = machine.runState
+        runID = UUID()
         profileText = machine.config.map { MachinePresentation.profileText($0.machineProfile) }
         let presenter: MetalPresenter
         do {
@@ -147,8 +229,21 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
         input = channel
         display = DisplayWindow(
             presenter: presenter, title: machine.displayName, contentSize: NSSize(width: 800, height: 600), mode: .fit, input: channel)
-        frames = MachineFrameSession(fd: displayFD, presenter: presenter)
+        frames = MachineFrameSession(fd: displayFD, presenter: presenter, runID: runID)
         super.init()
+        let sessionRunID = self.runID
+        screenCoordinator = MachineScreenCoordinator(runID: runID, sinks: .init(
+            openAuxiliary: { [weak self] callbackRunID in self?.openAuxiliaryWindow(runID: callbackRunID) },
+            updateWindow: { [weak self] screen, state, shown in self?.updateScreen(screen, state: state, shown: shown) },
+            clearPresenter: { [weak self] screen in self?.frames.clearPresenter(screen: screen) },
+            detachPresenter: { [weak self] screen in self?.frames.detachPresenter(screen: screen, runID: sessionRunID) },
+            closeAuxiliary: { [weak self] in self?.closeAuxiliaryProgrammatically() },
+            stopMachine: { [weak self] in self?.machine.stop() },
+            teardownPrimarySession: { [weak self] in
+                guard let self else { return }
+                self.frames.stop()
+                self.display.tearDownInput()
+            }))
         let window = display.window
         window.delegate = self
         window.collectionBehavior.insert(.fullScreenPrimary)
@@ -166,13 +261,12 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
         }
         // The subtitle also without a channel.
         if channel == nil { window.subtitle = MachineWindowModel.subtitle(input: nil, profile: profile) }
-        frames.onUpdate = { [weak self] state, shown in
+        frames.onScreenAnnounced = { [weak self] callbackRunID, screen in
+            self?.screenCoordinator.announced(screen: screen, runID: callbackRunID)
+        }
+        frames.onUpdate = { [weak self] callbackRunID, screen, state, shown in
             guard let self else { return }
-            // The frame is drawn on every update; menus and the title are redone only when the reader state really changed.
-            let stateChanged = self.frameState != state
-            self.frameState = state
-            self.display.update(state: state, detail: nil, shown: shown)
-            if stateChanged { self.apply() }
+            self.screenCoordinator.update(screen: screen, state: state, shown: shown, runID: callbackRunID)
         }
         apply()
         display.show()
@@ -188,6 +282,45 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
         runState = state
         if state == .stopped || state == .failed { endRun() }
         apply()
+        auxiliaryWindow?.machineStateChanged(state)
+    }
+
+    private func updateScreen(_ screen: Int, state: FrameReaderState, shown: ShownFrame?) {
+        guard !closed else { return }
+        if screen == 0 {
+            let stateChanged = frameState != state
+            frameState = state
+            display.update(state: state, detail: nil, shown: shown)
+            if stateChanged { apply() }
+        } else if screen == 1 {
+            auxiliaryWindow?.readerUpdated(state: state, shown: shown, runID: runID)
+        }
+    }
+
+    private func openAuxiliaryWindow(runID callbackRunID: UUID) {
+        guard callbackRunID == runID, !closed, !isEnded, auxiliaryWindow == nil else { return }
+        do {
+            let presenter = try MetalPresenter()
+            let auxiliary = MachineAuxiliaryWindowController(
+                machine: machine, presenter: presenter, runID: runID,
+                onClose: { [weak self] closedRunID in
+                    guard let self else { return }
+                    self.screenCoordinator.auxiliaryWindowClosed(runID: closedRunID)
+                    if self.auxiliaryWindow?.runID == closedRunID { self.auxiliaryWindow = nil }
+                })
+            auxiliaryWindow = auxiliary
+            frames.attachPresenter(presenter, screen: 1, runID: runID)
+            auxiliary.show()
+            auxiliary.machineStateChanged(runState)
+        } catch {
+            FileHandle.standardError.write(Data("OpenDesktop: окно экрана 1 не открыто: \(error)\n".utf8))
+        }
+    }
+
+    private func closeAuxiliaryProgrammatically() {
+        let auxiliary = auxiliaryWindow
+        auxiliaryWindow = nil
+        auxiliary?.closeWithoutQuestion()
     }
 
     /// Redraws the window for the current machine state, reader state and capture.
@@ -219,8 +352,10 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
         guard !isEnded else { return }
         isEnded = true
         capture.release()
+        screenCoordinator.endSession(runID: runID)
         frames.stop()
         display.tearDownInput()
+        auxiliaryWindow?.machineStateChanged(runState)
     }
 
     // MARK: menu actions
@@ -249,6 +384,7 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
             if target != window.frame { window.setFrame(target, display: true) }
         }
         display.screenParametersChanged()
+        auxiliaryWindow?.screenParametersChanged()
     }
 
     /// Closes without asking (a new run replaces this window, or the application ends).
@@ -276,7 +412,7 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
             guard alert.runModal() == .alertFirstButtonReturn else { return false }
             // The state may have changed while the question was open: the stop is repeated only if it is still allowed.
             guard machine.allows(.stop) else { return false }
-            machine.stop()
+            screenCoordinator.confirmedPrimaryClose(runID: runID)
             return true
         case .refuse:
             let alert = NSAlert()
@@ -297,8 +433,7 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
         capture.release()
         display.setInputCaptured(false)
         display.hidesHostCursor = false
-        frames.stop()
-        display.tearDownInput()
+        screenCoordinator.primaryWindowClosed(runID: runID)
         center?.windowClosed(self)
     }
 
@@ -317,6 +452,73 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
     func windowDidMiniaturize(_ notification: Notification) {
         capture.enforce(canCapture: false)
         applyCapture()
+    }
+}
+
+/// Screen 1 is only a window/presenter. It deliberately owns no VMHost, frame reader, input channel, or control session.
+private final class MachineAuxiliaryWindowController: NSObject, NSWindowDelegate {
+    let runID: UUID
+    let display: DisplayWindow
+    private let machine: MachineController
+    private let onClose: (UUID) -> Void
+    private var runState: MachineRunState
+    private var frameState: FrameReaderState = .connecting
+    private var closed = false
+
+    init(machine: MachineController, presenter: MetalPresenter, runID: UUID, onClose: @escaping (UUID) -> Void) {
+        self.machine = machine
+        self.runID = runID
+        self.onClose = onClose
+        runState = machine.runState
+        display = DisplayWindow(
+            presenter: presenter, title: "\(machine.displayName) — Экран 1",
+            contentSize: NSSize(width: 800, height: 600), mode: .fit)
+        super.init()
+        display.window.delegate = self
+        display.window.collectionBehavior.insert(.fullScreenPrimary)
+        display.update(state: frameState, detail: nil, shown: nil)
+        display.setOverlay(MachineWindowModel.overlay(run: runState, frame: frameState, endReason: machine.crashText))
+    }
+
+    func show() { display.show() }
+
+    func readerUpdated(state: FrameReaderState, shown: ShownFrame?, runID callbackRunID: UUID) {
+        guard !closed, callbackRunID == runID else { return }
+        frameState = state
+        display.update(state: state, detail: nil, shown: shown)
+        display.setOverlay(MachineWindowModel.overlay(run: runState, frame: state, endReason: machine.crashText))
+    }
+
+    func machineStateChanged(_ state: MachineRunState) {
+        guard !closed else { return }
+        runState = state
+        display.setOverlay(MachineWindowModel.overlay(run: state, frame: frameState, endReason: machine.crashText))
+    }
+
+    func screenParametersChanged() {
+        guard !closed else { return }
+        let window = display.window
+        let screens = NSScreen.screens
+        if !window.styleMask.contains(.fullScreen), let primary = screens.first?.visibleFrame {
+            let target = WindowPlacement.adjusted(window.frame, visibleFrames: screens.map(\.visibleFrame), primary: primary)
+            if target != window.frame { window.setFrame(target, display: true) }
+        }
+        display.screenParametersChanged()
+    }
+
+    func closeWithoutQuestion() {
+        guard !closed else { return }
+        closed = true
+        display.window.delegate = nil
+        display.window.close()
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool { true }
+
+    func windowWillClose(_ notification: Notification) {
+        guard !closed else { return }
+        closed = true
+        onClose(runID)
     }
 }
 

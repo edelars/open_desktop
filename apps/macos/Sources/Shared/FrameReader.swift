@@ -192,6 +192,7 @@ public final class ScreenReader {
     private var maxHeight = 0
 
     private var lastMode: ModeMessage?
+    private var latestFrameNotification: (generation: UInt64, modeChangeCount: UInt64, slot: Int)?
     private var lastFrameNotificationGeneration: UInt64 = 0
     private var sawFrameNotification = false
     private var lastCursorNotificationSeq: UInt64 = 0
@@ -388,6 +389,7 @@ public final class ScreenReader {
         modeHeight = height
         // Section 7.2: no frame of the new mode yet.
         lastFrame = nil
+        latestFrameNotification = nil
         if disabled {
             state = .disabled
         } else if !active {
@@ -418,7 +420,9 @@ public final class ScreenReader {
         guard slot < slotCount else { throw ProtocolFailure("FRAME slot_index \(slot) out of range") }
         sawFrameNotification = true
         lastFrameNotificationGeneration = generation
-        return (generation, modeChangeCount, slot)
+        let notification = (generation, modeChangeCount, slot)
+        latestFrameNotification = notification
+        return notification
     }
 
     /// CURSOR payload: 16 bytes; `screen` at offset 12, which must be 0 (cursors exist for screen 0 only).
@@ -591,6 +595,11 @@ public final class ScreenReader {
         shownOnce = true
         state = .showing
     }
+
+    func replayLatestFrame(copy: (UnsafeRawPointer, AcceptedFrame) -> Bool) throws {
+        guard lastMode?.active == true, let latestFrameNotification else { return }
+        try readSlot(latestFrameNotification, copy: copy)
+    }
 }
 
 /// The connection (section 7.1 and 11.4.1): owns the socket, reads the ANNOUNCE of every screen with its descriptor,
@@ -646,6 +655,22 @@ public final class FrameReader {
     }
 
     public var isTerminal: Bool { connectionState.isTerminal }
+
+    /// Re-reads the newest announced slot on the reader thread after a screen presenter is attached. This avoids losing the
+    /// only frame if ANNOUNCE, MODE, and FRAME were received before the main thread created the screen's window.
+    @discardableResult
+    public func replayLatestFrame(screen: Int, copy: FrameCopy) -> Bool {
+        guard !connectionState.isTerminal, screens.indices.contains(screen), screens[screen].announced else { return false }
+        let count = screens[screen].acceptedCount
+        do {
+            try screens[screen].replayLatestFrame { pixels, frame in copy(screen, pixels, frame) }
+        } catch let failure as ProtocolFailure {
+            fail(.disconnected("protocol error: \(failure.reason)"))
+        } catch {
+            fail(.disconnected("\(error)"))
+        }
+        return screens[screen].acceptedCount != count
+    }
 
     /// Screen 0 accessors kept for the single-screen callers.
     public var lastFrame: AcceptedFrame? { primary?.lastFrame }

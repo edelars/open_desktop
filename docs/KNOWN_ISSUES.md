@@ -7580,11 +7580,11 @@ LinuxDirect с двумя vCPU, принятым RAW и seed `24301` запус�
 ### ISSUE-653. S10-15: приложение OpenDesktop показывает только экран 0; второе окно есть только у смоук-просмотрщика
 
 - **Компонент:** UI (`apps/macos/Sources/App/MachineWindowController.swift`, `MachineWindowModel.swift`).
-- **Суть:** reader `FrameReader` и writer VMHost обслуживают два экрана (frame transport v3), `open-desktop-display-viewer` создаёт окно на каждый экран, но окно приложения `OpenDesktop` читает только `reader.primary` и отвергает копирование кадров других экранов (`guard screen == 0`). Окна экрана 1 в приложении нет, FRAME_TRANSPORT_V1.md 11.8 (окно на экран, закрытие окна экрана 1 не останавливает VMHost) для приложения не выполнено.
-- **Последствия:** при конфигурации машины с двумя экранами пользователь приложения видит только экран 0. Сегодня два экрана доставляет только test-only профиль 4 (`--display-smoke`, `--screens 2`), реальной машины с двумя экранами нет, поэтому на пользователя это не влияет.
-- **Условие воспроизведения:** основание обнаружения — чтение кода (`copy`-замыкание цикла `MachineWindowController.loop`), поведение не запускалось.
-- **Статус:** открыта.
-- **Следующий шаг:** окно на экран в приложении по 11.8 (отдельная задача UI) и тест окон (11.10 п. 7).
+- **Суть:** прежняя реализация `OpenDesktop` показывала только screen 0, хотя transport v3 и smoke viewer обслуживали два экрана.
+- **Последствия:** исправлено в host UI срезе 2026-11-28: `MachineFrameSession` маршрутизирует два screen ID в отдельные presenters; окно screen 1 создаётся после `ANNOUNCE(1)`. Его закрытие детачит presenter, не останавливает VMHost/session и не допускает повторного открытия. Один reader продолжает валидировать скрытый screen; cursor/input остаются на screen 0.
+- **Условие воспроизведения:** основание открытия — чтение старого кода; закрытие screen 1, disable, global failure и stale run callbacks проверяются детерминированными coordinator/state tests.
+- **Статус:** решена 2026-11-28. Автоматическая проверка реальных AppKit окон остаётся отдельно в [ISSUE-654](#issue-654-s10-15-оконная-проверка-п-7-frame_transport_v1md-1110-не-автоматизирована).
+- **Проверка и реализация:** [отчёт S10-15](reports/STAGE_10_REPORT.md#s10-15-opendesktop-multiwindow-host-slice--2026-11-28), `MachineScreenCoordinatorXCTests` и `TwoScreenTransportXCTests`.
 
 ### ISSUE-654. S10-15: оконная проверка п. 7 FRAME_TRANSPORT_V1.md 11.10 не автоматизирована
 

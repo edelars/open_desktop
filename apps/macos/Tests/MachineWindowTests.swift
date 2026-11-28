@@ -344,11 +344,12 @@ final class MachineWindowRealHostXCTests: XCTestCase {
         XCTAssertEqual(ready.wait(timeout: .now() + 30), .success)
         guard let displayFD = client.takeDisplaySocket(), let inputFD = client.takeInputSocket() else { return XCTFail("no sockets") }
 
-        let channel = try InputChannelUI(fd: inputFD)
+        let channel = try InputChannelUI(fd: inputFD, protocolVersion: 2)
         let frames = MachineFrameSession(fd: displayFD, presenter: presenter)
         var states: [FrameReaderState] = []
         var shownFrames: [ShownFrame] = []
-        frames.onUpdate = { state, shown in
+        frames.onUpdate = { _, screen, state, shown in
+            guard screen == 0 else { return }
             states.append(state)
             if let shown { shownFrames.append(shown) }
         }
