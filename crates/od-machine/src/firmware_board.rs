@@ -1540,6 +1540,8 @@ pub struct LoadedFirmwareBoard {
     agent_channel: Option<AgentChannel>,
     display: DisplayHandle,
     display_mmio: Option<DisplayDevice>,
+    /// Test-profile-only PCI configuration owner for relocatable display BARs.
+    display_pci: Option<crate::pci_ecam::DisplayPciHandle>,
     nvme_mmio: Option<NvmeDevice>,
     nvme: Option<NvmeHandle>,
     xhci_mmio: Option<XhciDevice>,
@@ -1799,6 +1801,31 @@ impl LoadedFirmwareBoard {
         self.bus.set_execution_mode(mode);
     }
 
+    fn apply_pending_display_pci_update(&mut self) -> Result<(), FirmwareBoardError> {
+        let Some(handle) = self.display_pci.as_ref() else {
+            return Ok(());
+        };
+        let Some(snapshot) = handle.take_snapshot() else {
+            return Ok(());
+        };
+        let enabled = self
+            .bus
+            .update_display_bar_decode(snapshot.bar0, snapshot.bar1, snapshot.memory_enabled)
+            .map_err(|_| FirmwareBoardError::Config("display PCI BAR decode update failed"))?;
+        if let Some(display) = &self.display_mmio {
+            display.set_pci_bases(
+                u64::from(snapshot.bar0 & 0xFFFF_F000),
+                u64::from(snapshot.bar1 & 0xFC00_0000),
+                enabled,
+            );
+        }
+        Ok(())
+    }
+
+    fn can_use_turbo_quantum(&self) -> bool {
+        self.turbo.is_some() && self.display_pci.is_none()
+    }
+
     /// S6-32: the execution mode of the board.
     pub fn execution_mode(&self) -> crate::ExecutionMode {
         self.bus.execution_mode()
@@ -1833,6 +1860,11 @@ impl LoadedFirmwareBoard {
         if self.agent_channel.is_some() {
             return Err(FirmwareBoardError::Config(
                 "thread_parts: the agent channel (COM2) is not pumped by the parallel loops",
+            ));
+        }
+        if self.display_pci.is_some() {
+            return Err(FirmwareBoardError::Config(
+                "thread_parts: dynamic PCI display requires exclusive instruction-boundary remapping",
             ));
         }
         // ISSUE-702: nor do they service the opt-in PCI functions or sample their INTx lines.
@@ -3917,6 +3949,10 @@ impl LoadedFirmwareBoard {
         let xhci = self.xhci.clone();
         let nic = self.nic.clone();
         let audio = self.audio.clone();
+        let display_pci_pending = self
+            .display_pci
+            .as_ref()
+            .map(crate::pci_ecam::DisplayPciHandle::pending_flag);
         let acpi_pm = self.acpi_pm.clone();
         let pit = self.pit.clone();
         let rdtsc_tick = self.rdtsc_tick.clone();
@@ -4144,6 +4180,9 @@ impl LoadedFirmwareBoard {
                     || pit.as_ref().is_some_and(Pit8254Handle::port_tick_pending)
                     // A guest write to an audio register (CORBWP, RUN) is a device access too.
                     || audio.as_ref().is_some_and(HdaHandle::wakeup_pending)
+                    || display_pci_pending
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::Acquire))
                     || lapic_timer.as_ref().is_some_and(|lapic| {
                         Some(lapic.timer_register_writes()) != lapic_timer_writes
                     })
@@ -4203,7 +4242,7 @@ impl LoadedFirmwareBoard {
             // scheduler budget or CPUID boundary and with the interrupt hook, with the board's
             // transition between RDTSC quanta done inside the loop. Every other quantum runs the
             // general step only.
-            let turbo_quantum = board.turbo.is_some()
+            let turbo_quantum = board.can_use_turbo_quantum()
                 && ordinary_run
                 && board.checkpoints.is_none()
                 && scheduler_budget.is_none()
@@ -4407,6 +4446,12 @@ impl LoadedFirmwareBoard {
                     cr0_journal.as_deref(),
                 )
             };
+            if let Err(error) = board.apply_pending_display_pci_update() {
+                return ControlFlow::Break(Err(LinuxRunFailure {
+                    error,
+                    retired: retired.saturating_add(report.instructions_executed),
+                }));
+            }
             quanta += 1;
             partial_rep = matches!(
                 report.exit,
@@ -4846,6 +4891,10 @@ impl LoadedFirmwareBoard {
         let xhci = self.xhci.clone();
         let nic = self.nic.clone();
         let audio = self.audio.clone();
+        let display_pci_pending = self
+            .display_pci
+            .as_ref()
+            .map(crate::pci_ecam::DisplayPciHandle::pending_flag);
         let acpi_pm = self.acpi_pm.clone();
         let pit = self.pit.clone();
         let rdtsc_tick = self.rdtsc_tick.clone();
@@ -4905,11 +4954,16 @@ impl LoadedFirmwareBoard {
                         || rdtsc_tick
                             .as_ref()
                             .is_some_and(|flag| flag.load(Ordering::Relaxed))
+                        || display_pci_pending
+                            .as_ref()
+                            .is_some_and(|flag| flag.load(Ordering::Acquire))
                 },
                 |_| {},
                 |rip, retired_in_quantum| observe(rip, retired + retired_in_quantum, quanta),
             );
             quanta += 1;
+            self.apply_pending_display_pci_update()
+                .map_err(|error| LinuxRunFailure { error, retired })?;
             // Doorbell writes only record queue pointers: execute the submitted
             // commands and post completions between quanta (NVME_DEVICE.md).
             if let Some(nvme) = &nvme {
@@ -5027,6 +5081,7 @@ pub(crate) struct AssembledBoard {
     agent_channel: Option<AgentChannel>,
     display: DisplayHandle,
     display_mmio: Option<DisplayDevice>,
+    display_pci: Option<crate::pci_ecam::DisplayPciHandle>,
     nvme_mmio: Option<NvmeDevice>,
     nvme: Option<NvmeHandle>,
     xhci_mmio: Option<XhciDevice>,
@@ -5141,7 +5196,7 @@ pub(crate) fn assemble_board(
             NvramContentsError::ProtectionRequiresFirmware,
         ));
     }
-    assemble_board_with_layout(config, pci, pit_clock, apic_timer_clock, layout)
+    assemble_board_with_layout(config, pci, pit_clock, apic_timer_clock, layout, false)
 }
 
 fn assemble_board_with_layout(
@@ -5150,7 +5205,18 @@ fn assemble_board_with_layout(
     pit_clock: Option<VirtualClockHandle>,
     apic_timer_clock: Option<VirtualClockHandle>,
     layout: FirmwareLayout,
+    display_pci_test_profile: bool,
 ) -> Result<AssembledBoard, FirmwareBoardError> {
+    if display_pci_test_profile
+        && (!config.pci_ecam
+            || !config.display_enabled
+            || config.second_screen
+            || config.vcpu_count != 1)
+    {
+        return Err(FirmwareBoardError::Config(
+            "test PCI display requires ECAM, one display, and one vCPU",
+        ));
+    }
     let FirmwareLayout {
         devices,
         map,
@@ -5190,6 +5256,14 @@ fn assemble_board_with_layout(
         DisplayDevice::new_with_handle()
     };
     let display_mmio = config.display_enabled.then(|| display_device.clone());
+    let display_pci = if display_pci_test_profile {
+        let (handle, function) = crate::pci_ecam::DisplayPciHandle::new();
+        pci.add_function(0, 3, 0, function)
+            .map_err(|_| FirmwareBoardError::Config("test display PCI slot is occupied"))?;
+        Some(handle)
+    } else {
+        None
+    };
     // Bus order: COM1, LAPIC, IOAPIC, optional display, then NVMe,
     // the optional PCI configuration device and the optional ACPI PM block, then the optional
     // COM2 agent channel (S11-21), the RTC (or the absent CMOS) and the 0x80..; the
@@ -5464,6 +5538,14 @@ fn assemble_board_with_layout(
         ports,
     )
     .map_err(FirmwareBoardError::BusBuild)?;
+    if display_pci_test_profile {
+        let enabled = bus
+            .update_display_bar_decode(0xFC00_0000, 0xF800_0000, false)
+            .map_err(|_| FirmwareBoardError::Config("test display BAR map is unavailable"))?;
+        if let Some(display_device) = &display_mmio {
+            display_device.set_pci_bases(0xFC00_0000, 0xF800_0000, enabled);
+        }
+    }
     if config.nvme_pci {
         bus.enable_nvme_pci_mmio_window();
     }
@@ -5473,6 +5555,7 @@ fn assemble_board_with_layout(
         agent_channel,
         display,
         display_mmio,
+        display_pci,
         nvme_mmio,
         nvme,
         xhci_mmio,
@@ -5530,6 +5613,7 @@ impl AssembledBoard {
             agent_channel,
             display,
             display_mmio,
+            display_pci,
             nvme_mmio,
             nvme,
             xhci_mmio,
@@ -5603,6 +5687,7 @@ impl AssembledBoard {
             agent_channel,
             display,
             display_mmio,
+            display_pci,
             nvme_mmio,
             nvme,
             xhci_mmio,
@@ -5679,6 +5764,8 @@ impl AssembledBoard {
             uart,
             agent_channel,
             display,
+            display_mmio,
+            display_pci,
             nvme,
             xhci,
             nic,
@@ -5703,7 +5790,8 @@ impl AssembledBoard {
             uart,
             agent_channel,
             display,
-            display_mmio: None,
+            display_mmio,
+            display_pci,
             nvme_mmio: None,
             nvme,
             xhci_mmio: None,
@@ -5773,6 +5861,32 @@ fn load_firmware_image_inner(
     pit_clock: Option<VirtualClockHandle>,
     apic_timer_clock: Option<VirtualClockHandle>,
 ) -> Result<LoadedFirmwareBoard, FirmwareBoardError> {
+    load_firmware_image_inner_with_display_profile(
+        image,
+        config,
+        pci,
+        pit_clock,
+        apic_timer_clock,
+        false,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn load_firmware_image_with_display_pci_test_profile(
+    image: &[u8],
+    config: &FirmwareBoardConfig,
+) -> Result<LoadedFirmwareBoard, FirmwareBoardError> {
+    load_firmware_image_inner_with_display_profile(image, config, PciEcam::new(), None, None, true)
+}
+
+fn load_firmware_image_inner_with_display_profile(
+    image: &[u8],
+    config: &FirmwareBoardConfig,
+    pci: PciEcam,
+    pit_clock: Option<VirtualClockHandle>,
+    apic_timer_clock: Option<VirtualClockHandle>,
+    display_pci_test_profile: bool,
+) -> Result<LoadedFirmwareBoard, FirmwareBoardError> {
     let devices = configured_board_devices(config);
     let entry_offset = validate_image(image, handoff_minor(config, &devices))?;
     // S7-32: `nvme_pci` (validated with `linux_profile` by `validate_config`) is served to a ROM
@@ -5789,8 +5903,15 @@ fn load_firmware_image_inner(
             NvramContentsError::ProtectionRequiresFirmware,
         ));
     }
-    assemble_board_with_layout(config, pci, pit_clock, apic_timer_clock, layout)?
-        .load_firmware(image, entry_offset)
+    assemble_board_with_layout(
+        config,
+        pci,
+        pit_clock,
+        apic_timer_clock,
+        layout,
+        display_pci_test_profile,
+    )?
+    .load_firmware(image, entry_offset)
 }
 
 #[cfg(test)]
@@ -12456,11 +12577,132 @@ mod tests {
         let mut board = load(&test_image(&code, &[]));
         let rip = board.state().rip;
         let report = board.run_boot(32).unwrap();
-        assert!(matches!(report.exit, PagedProbeExit::Backend(_)));
+        assert!(
+            matches!(report.exit, PagedProbeExit::Backend(_)),
+            "unexpected report: {report:?}"
+        );
         assert_eq!(report.retired, 2);
         assert_eq!(board.state().rip, rip + 10);
         assert_eq!(board.display().frame_generation(), 0);
         assert!(format!("{:?}", report.memory_error).contains("UnsupportedWidth"));
+    }
+
+    fn display_pci_test_profile_config() -> FirmwareBoardConfig {
+        FirmwareBoardConfig {
+            pci_ecam: true,
+            display_enabled: true,
+            ..FirmwareBoardConfig::default()
+        }
+    }
+
+    fn guest_store_ecam_dword(code: &mut Vec<u8>, register: u32, value: u32) {
+        code.push(0xB8); // mov eax, ECAM address
+        code.extend_from_slice(
+            &((crate::pci_ecam::PCI_ECAM_BASE as u32) + 0x0001_8000 + register).to_le_bytes(),
+        );
+        code.push(0xB9); // mov ecx, value
+        code.extend_from_slice(&value.to_le_bytes());
+        code.extend([0x89, 0x08]); // mov [rax], ecx
+    }
+
+    fn map_test_identity_page(board: &mut LoadedFirmwareBoard, address: u64) {
+        fn entry(board: &mut LoadedFirmwareBoard, at: u64) -> u64 {
+            let mut bytes = [0; 8];
+            board
+                .bus_mut()
+                .read_flat_bytes(GuestPhysicalAddress::new(at), &mut bytes)
+                .unwrap();
+            u64::from_le_bytes(bytes)
+        }
+        fn set_entry(board: &mut LoadedFirmwareBoard, at: u64, value: u64) {
+            board
+                .bus_mut()
+                .write_flat_bytes(GuestPhysicalAddress::new(at), &value.to_le_bytes(), |_| {})
+                .unwrap();
+        }
+
+        let pml4_index = (address >> 39) & 0x1FF;
+        let pdpt_index = (address >> 30) & 0x1FF;
+        let pd_index = (address >> 21) & 0x1FF;
+        let pt_index = (address >> 12) & 0x1FF;
+        let pdpt = entry(board, board.page_table_root + pml4_index * 8) & 0x000F_FFFF_FFFF_F000;
+        let pd = entry(board, pdpt + pdpt_index * 8) & 0x000F_FFFF_FFFF_F000;
+        let pde_at = pd + pd_index * 8;
+        assert_eq!(
+            entry(board, pde_at),
+            0,
+            "test BAR destination should be unmapped"
+        );
+        let pt = board.page_table_root + board.page_table_bytes;
+        board
+            .bus_mut()
+            .write_flat_bytes(GuestPhysicalAddress::new(pt), &[0; PAGE as usize], |_| {})
+            .unwrap();
+        set_entry(board, pt + pt_index * 8, address | 0x3);
+        set_entry(board, pde_at, pt | 0x3);
+    }
+
+    #[test]
+    fn display_pci_config_commit_precedes_the_next_guest_read_and_removes_old_alias() {
+        let config = display_pci_test_profile_config();
+        let mut code = vec![0xBB]; // mov ebx, new BAR0; keep this ready before the config write
+        code.extend_from_slice(&0xFD00_0000u32.to_le_bytes());
+        guest_store_ecam_dword(&mut code, 0x10, 0xFD00_0000);
+        guest_store_ecam_dword(&mut code, 0x14, 0xE000_0000);
+        guest_store_ecam_dword(&mut code, 0x04, 0x0000_0002);
+        code.extend([0x8B, 0x13]); // immediately after the final config write: mov edx, [rbx]
+        code.push(0xBB); // probe the old BAR after the new read
+        code.extend_from_slice(&0xFC00_0000u32.to_le_bytes());
+        code.extend([0x8B, 0x13, 0xF4]); // this read must fault; HLT is unreachable
+
+        let image = test_image(&code, &[]);
+        let mut board = load_firmware_image_with_display_pci_test_profile(&image, &config).unwrap();
+        map_test_identity_page(&mut board, 0xFD00_0000);
+        let report = board.run_boot(64).unwrap();
+        assert!(
+            matches!(report.exit, PagedProbeExit::Backend(_)),
+            "unexpected exit: {:?}; retired={}",
+            report.exit,
+            report.retired
+        );
+        assert_eq!(report.retired, 12, "the old BAR read is not retired");
+        assert_eq!(
+            board.state().gpr[Register::Rdx as usize],
+            0x4246_444F,
+            "the instruction immediately after Command.MSE reads BAR0's display ID"
+        );
+        assert!(
+            board
+                .bus_mut()
+                .read_physical(GuestPhysicalAddress::new(0xFC00_0000), AccessWidth::Dword,)
+                .is_err(),
+            "the previous BAR0 GPA has no stale display alias"
+        );
+        assert_eq!(
+            board
+                .bus_mut()
+                .read_physical(GuestPhysicalAddress::new(0xFD00_0000), AccessWidth::Dword,)
+                .unwrap(),
+            0x4246_444F
+        );
+    }
+
+    #[test]
+    fn display_pci_test_profile_disables_turbo_and_refuses_parallel_parts() {
+        let image = test_image(&[0xF4], &[]);
+        let mut board = load_firmware_image_with_display_pci_test_profile(
+            &image,
+            &display_pci_test_profile_config(),
+        )
+        .unwrap();
+        assert!(!board.can_use_turbo_quantum());
+        board.set_execution_mode(crate::ExecutionMode::Parallel);
+        assert_eq!(
+            board.thread_parts().err(),
+            Some(FirmwareBoardError::Config(
+                "thread_parts: dynamic PCI display requires exclusive instruction-boundary remapping"
+            ))
+        );
     }
 
     #[test]

@@ -223,7 +223,6 @@ impl FirmwareWindows {
 impl FirmwareMmio<'_> {
     /// The register windows of the devices present, in a fixed order.
     fn windows(self) -> FirmwareWindows {
-        const DISPLAY: (u64, u64) = (DISPLAY_REGISTERS_BASE, DISPLAY_REGISTERS_BYTES);
         const NVRAM: (u64, u64) = (NVRAM_MMIO_BASE, NVRAM_MMIO_BYTES);
         const NVME: (u64, u64) = (NVME_MMIO_BASE, NVME_MMIO_BYTES);
         const TPM: (u64, u64) = (TPM_CRB_BASE, TPM_CRB_LEN);
@@ -236,7 +235,14 @@ impl FirmwareMmio<'_> {
         );
         let mut windows = FirmwareWindows::default();
         for (present, window) in [
-            (self.display.is_some(), DISPLAY),
+            (
+                self.display
+                    .is_some_and(DisplayDevice::pci_mmio_decode_enabled),
+                self.display
+                    .map_or((DISPLAY_REGISTERS_BASE, DISPLAY_REGISTERS_BYTES), |d| {
+                        (d.registers_base(), DISPLAY_REGISTERS_BYTES)
+                    }),
+            ),
             (self.nvram.is_some(), NVRAM),
             (self.nvme.is_some(), NVME),
             (self.tpm.is_some(), TPM),
@@ -260,12 +266,13 @@ impl FirmwareMmio<'_> {
         sample_time: &dyn Fn() -> Result<u64, crate::DeviceError>,
     ) -> Result<u64, MmioDispatchError> {
         if let Some(display) = self.display
-            && (DISPLAY_REGISTERS_BASE..DISPLAY_REGISTERS_BASE + DISPLAY_REGISTERS_BYTES)
+            && display.pci_mmio_decode_enabled()
+            && (display.registers_base()..display.registers_base() + DISPLAY_REGISTERS_BYTES)
                 .contains(&address.get())
         {
             return access_device_registers(
                 "display",
-                address.get() - DISPLAY_REGISTERS_BASE,
+                address.get() - display.registers_base(),
                 operation,
                 |access| display.read_mmio(access),
                 |access, value| display.write_mmio(access, value),

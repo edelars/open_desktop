@@ -14,6 +14,11 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, MutexGuard, PoisonError};
 
+fn overlaps(first: GuestPhysicalRange, second: GuestPhysicalRange) -> bool {
+    u128::from(first.start().get()) < second.end_exclusive()
+        && u128::from(second.start().get()) < first.end_exclusive()
+}
+
 // Must match the bounded 36-bit physical-address format accepted by
 // page_walk.rs. Higher PTE bits can contain software metadata or NX.
 const TRACKED_CODE_FRAME_MASK: u64 = ((1u64 << 36) - 1) & !0xfff;
@@ -295,8 +300,13 @@ pub struct MachineBus {
     /// Byte length of the region of each `mmio` binding (same order), for the set-step MMIO
     /// dispatch, which must not look at `memory` while the page walk holds it (S4-38L9s).
     mmio_lens: Vec<u64>,
+    /// The movable display BAR mapping, when this bus owns the display device.
+    display_bar_slots: Option<DisplayBarSlots>,
+    /// Whether the current display BAR0 is guest-decodable (legacy maps start enabled).
+    display_bar_decode_enabled: bool,
+    display_mapping_epoch: u64,
     /// Selected once by the board to restrict set-step MMIO to its opt-in devices.
-    set_step_windows: &'static [crate::page_walk::MmioWindow],
+    set_step_windows: Vec<crate::page_walk::MmioWindow>,
     /// S7-31c: the windows the set loop serves when the board runs the firmware ROM in it:
     /// `set_step_windows` and the firmware device apertures. `None` for every other board.
     firmware_set_windows: Option<Vec<crate::page_walk::MmioWindow>>,
@@ -313,6 +323,21 @@ pub struct MachineBus {
     /// S7-32 slice T: the journal of the MSR accesses the CPL0 set answered with `#GP(0)` because
     /// the virtual CPU lacks the MSR; `None` (the default) journals nothing.
     msr_gp_journal: Option<Arc<crate::msr_gp_journal::MsrGpJournal>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DisplayBarSlots {
+    framebuffer_region: usize,
+    secondary_framebuffer_region: Option<usize>,
+    registers_region: usize,
+    mmio_binding: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DisplayBarMapError {
+    NoDisplay,
+    InvalidRange,
+    AllocationFailed,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1339,6 +1364,7 @@ impl MachineBus {
             device_accesses,
             device_errors,
             msr_gp_journal: _,
+            ..
         } = self;
         (
             memory,
@@ -1351,7 +1377,9 @@ impl MachineBus {
                 ports,
                 mmio,
                 mmio_lens,
-                windows: firmware_set_windows.as_deref().unwrap_or(*set_step_windows),
+                windows: firmware_set_windows
+                    .as_deref()
+                    .unwrap_or(set_step_windows.as_slice()),
                 vcpu,
                 device_accesses,
                 device_errors: device_errors.as_deref(),
@@ -1381,7 +1409,7 @@ impl MachineBus {
                 windows: self
                     .firmware_set_windows
                     .as_deref()
-                    .unwrap_or(self.set_step_windows),
+                    .unwrap_or(&self.set_step_windows),
                 vcpu,
                 device_accesses: &self.device_accesses,
                 device_errors: self.device_errors.as_deref(),
@@ -1395,9 +1423,9 @@ impl MachineBus {
     /// APIC profile of the Linux board turns it on.
     pub(crate) fn enable_apic_mmio_windows(&mut self) {
         self.set_step_windows = if self.set_step_windows.contains(&NVME_PCI_WINDOW) {
-            &SET_STEP_APIC_NVME_WINDOWS
+            SET_STEP_APIC_NVME_WINDOWS.to_vec()
         } else {
-            &SET_STEP_APIC_WINDOWS
+            SET_STEP_APIC_WINDOWS.to_vec()
         };
     }
 
@@ -1412,8 +1440,31 @@ impl MachineBus {
     ) {
         let mut windows = self.set_step_windows.to_vec();
         for aperture in apertures {
+            // Firmware board callers still describe the legacy fixed display window. Replace
+            // that entry with the currently programmed BAR below, rather than retaining a stale
+            // fixed-address aperture after relocation.
+            if self.display_bar_slots.is_some()
+                && *aperture
+                    == (
+                        crate::display_device::DISPLAY_REGISTERS_BASE,
+                        crate::display_device::DISPLAY_REGISTERS_BYTES,
+                    )
+            {
+                continue;
+            }
             if !windows.contains(aperture) {
                 windows.push(*aperture);
+            }
+        }
+        if self.display_bar_decode_enabled {
+            if let Some(slots) = self.display_bar_slots {
+                let aperture = (
+                    self.mmio[slots.mmio_binding].region_start.get(),
+                    crate::display_device::DISPLAY_REGISTERS_BYTES,
+                );
+                if !windows.contains(&aperture) {
+                    windows.push(aperture);
+                }
             }
         }
         self.firmware_set_windows = Some(windows);
@@ -1450,9 +1501,9 @@ impl MachineBus {
 
     pub(crate) fn enable_nvme_pci_mmio_window(&mut self) {
         self.set_step_windows = if self.set_step_windows.contains(&SET_STEP_APIC_WINDOWS[1]) {
-            &SET_STEP_APIC_NVME_WINDOWS
+            SET_STEP_APIC_NVME_WINDOWS.to_vec()
         } else {
-            &SET_STEP_NVME_WINDOWS
+            SET_STEP_NVME_WINDOWS.to_vec()
         };
     }
 
@@ -1776,7 +1827,106 @@ impl MachineBus {
         base: GuestPhysicalAddress,
         output: &mut [u8],
     ) -> Result<(), MemoryAccessError> {
-        self.memory.read_framebuffer_bytes(base, output)
+        let slots = self
+            .display_bar_slots
+            .ok_or(MemoryAccessError::Unmapped(base))?;
+        if base.get() == crate::display_device::DISPLAY_SECOND_FRAMEBUFFER_BASE {
+            let slot = slots
+                .secondary_framebuffer_region
+                .ok_or(MemoryAccessError::Unmapped(base))?;
+            self.memory.read_framebuffer_slot(slot, output)
+        } else {
+            self.memory
+                .read_framebuffer_slot(slots.framebuffer_region, output)
+        }
+    }
+
+    /// Rebuilds the display's complete BAR decode at an exclusive instruction boundary. `bar1`
+    /// has a 64 MiB aperture, though only its first 36 MiB has framebuffer backing. Invalid or
+    /// conflicting addresses are committed as disabled decodes, removing every old GPA alias.
+    pub(crate) fn update_display_bar_decode(
+        &mut self,
+        bar0: u32,
+        bar1: u32,
+        memory_enabled: bool,
+    ) -> Result<bool, DisplayBarMapError> {
+        const BAR0_BYTES: u64 = 0x1000;
+        const BAR1_APERTURE_BYTES: u64 = 0x0400_0000;
+        const BAR1_BACKING_BYTES: u64 = crate::display_device::DISPLAY_FRAMEBUFFER_BYTES;
+        let slots = self
+            .display_bar_slots
+            .ok_or(DisplayBarMapError::NoDisplay)?;
+        let registers_range = GuestPhysicalRange::new(
+            GuestPhysicalAddress::new(u64::from(bar0 & 0xFFFF_F000)),
+            BAR0_BYTES,
+        )
+        .map_err(|_| DisplayBarMapError::InvalidRange)?;
+        let framebuffer_range = GuestPhysicalRange::new(
+            GuestPhysicalAddress::new(u64::from(bar1 & 0xFC00_0000)),
+            BAR1_BACKING_BYTES,
+        )
+        .map_err(|_| DisplayBarMapError::InvalidRange)?;
+        let framebuffer_aperture =
+            GuestPhysicalRange::new(framebuffer_range.start(), BAR1_APERTURE_BYTES)
+                .map_err(|_| DisplayBarMapError::InvalidRange)?;
+        let slots_to_ignore = [slots.framebuffer_region, slots.registers_region];
+        let conflict = !self.memory.range_fits_physical_width(registers_range)
+            || !self.memory.range_fits_physical_width(framebuffer_aperture)
+            || overlaps(registers_range, framebuffer_aperture)
+            || self.memory.region_specs_with_slots().any(|(slot, region)| {
+                !slots_to_ignore.contains(&slot)
+                    && (overlaps(registers_range, region.range)
+                        || overlaps(framebuffer_aperture, region.range))
+            });
+        let decode_enabled = memory_enabled && !conflict;
+        // Prepare the firmware's next served-window list before publishing any decode state.
+        // Keep windows owned by other devices even when their GPA is the rejected BAR candidate.
+        let next_firmware_windows = if let Some(windows) = self.firmware_set_windows.as_ref() {
+            let old_registers_start = self.mmio[slots.mmio_binding].region_start.get();
+            let new_len = windows
+                .len()
+                .checked_add(usize::from(decode_enabled))
+                .ok_or(DisplayBarMapError::AllocationFailed)?;
+            let mut next = Vec::new();
+            next.try_reserve_exact(new_len)
+                .map_err(|_| DisplayBarMapError::AllocationFailed)?;
+            next.extend(
+                windows
+                    .iter()
+                    .copied()
+                    .filter(|window| *window != (old_registers_start, BAR0_BYTES)),
+            );
+            if decode_enabled {
+                let window = (registers_range.start().get(), BAR0_BYTES);
+                if !next.contains(&window) {
+                    next.push(window);
+                }
+            }
+            Some(next)
+        } else {
+            None
+        };
+
+        // From here to publication all operations are in-place and non-allocating.
+        self.memory.replace_region_decodes(&[
+            (slots.framebuffer_region, framebuffer_range, decode_enabled),
+            (slots.registers_region, registers_range, decode_enabled),
+        ]);
+        if decode_enabled {
+            self.mmio[slots.mmio_binding].region_start = registers_range.start();
+        }
+        self.mmio_lens[slots.mmio_binding] = BAR0_BYTES;
+        self.display_bar_decode_enabled = decode_enabled;
+        if let Some(windows) = next_firmware_windows {
+            self.firmware_set_windows = Some(windows);
+        }
+        self.display_mapping_epoch = self.display_mapping_epoch.wrapping_add(1);
+        Ok(decode_enabled)
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn display_mapping_epoch(&self) -> u64 {
+        self.display_mapping_epoch
     }
 
     pub fn new(
@@ -1845,12 +1995,54 @@ impl MachineBus {
             })
             .collect();
         let memory = PhysicalMemory::new(&map, ram_limits).map_err(BusBuildError::Memory)?;
+        let display_bar_slots = devices
+            .iter()
+            .enumerate()
+            .find_map(|(device_index, device)| {
+                let framebuffer = device.framebuffer_binding()?;
+                let framebuffer_range = GuestPhysicalRange::new(framebuffer.base, framebuffer.size)
+                    .expect("validated display framebuffer range");
+                let framebuffer_region =
+                    memory.region_slot(framebuffer_range, MemoryRegionKind::Framebuffer)?;
+                let secondary_framebuffer_region =
+                    device.secondary_framebuffer_binding().and_then(|binding| {
+                        GuestPhysicalRange::new(binding.base, binding.size)
+                            .ok()
+                            .and_then(|range| {
+                                memory.region_slot(range, MemoryRegionKind::Framebuffer)
+                            })
+                    });
+                let mmio_binding = mmio.iter().position(|binding| {
+                    binding.device_index == device_index
+                        && map.regions().iter().any(|region| {
+                            region.kind == MemoryRegionKind::Mmio
+                                && region.range.start() == binding.region_start
+                        })
+                })?;
+                let registers_region = map
+                    .regions()
+                    .iter()
+                    .find(|region| {
+                        region.kind == MemoryRegionKind::Mmio
+                            && region.range.start() == mmio[mmio_binding].region_start
+                    })
+                    .and_then(|region| memory.region_slot(region.range, MemoryRegionKind::Mmio))?;
+                Some(DisplayBarSlots {
+                    framebuffer_region,
+                    secondary_framebuffer_region,
+                    registers_region,
+                    mmio_binding,
+                })
+            });
         Ok(Self {
             memory,
             devices: MeasuredMutex::new(devices),
             mmio,
             mmio_lens,
-            set_step_windows: &SET_STEP_WINDOWS,
+            display_bar_slots,
+            display_bar_decode_enabled: true,
+            display_mapping_epoch: 0,
+            set_step_windows: SET_STEP_WINDOWS.to_vec(),
             firmware_set_windows: None,
             ports,
             device_accesses: Arc::new(AtomicU64::new(0)),
@@ -2548,6 +2740,258 @@ mod tests {
         (bus, state)
     }
 
+    fn display_bus() -> (MachineBus, crate::display_device::DisplayHandle) {
+        use crate::display_device::{
+            DISPLAY_FRAMEBUFFER_BASE, DISPLAY_FRAMEBUFFER_BYTES, DISPLAY_REGISTERS_BASE,
+            DISPLAY_REGISTERS_BYTES, DisplayDevice,
+        };
+        let (display, handle) = DisplayDevice::new_with_handle();
+        let regions = vec![
+            crate::MemoryRegionSpec::new(range(0, 0x0800_0000), MemoryRegionKind::Ram),
+            crate::MemoryRegionSpec::new(
+                range(DISPLAY_FRAMEBUFFER_BASE, DISPLAY_FRAMEBUFFER_BYTES),
+                MemoryRegionKind::Framebuffer,
+            ),
+            crate::MemoryRegionSpec::new(
+                range(DISPLAY_REGISTERS_BASE, DISPLAY_REGISTERS_BYTES),
+                MemoryRegionKind::Mmio,
+            ),
+        ];
+        let map = MachineMemoryMap::new(36, regions).unwrap();
+        let bus = MachineBus::new(
+            map,
+            RamLimits::new(0x0800_0000),
+            vec![Box::new(display)],
+            vec![MmioBinding {
+                region_start: GuestPhysicalAddress::new(DISPLAY_REGISTERS_BASE),
+                device_index: 0,
+            }],
+            Vec::new(),
+        )
+        .unwrap();
+        (bus, handle)
+    }
+
+    fn display_bus_with_mmio_collision() -> (
+        MachineBus,
+        crate::display_device::DisplayHandle,
+        Arc<Mutex<DeviceState>>,
+    ) {
+        use crate::display_device::{
+            DISPLAY_FRAMEBUFFER_BASE, DISPLAY_FRAMEBUFFER_BYTES, DISPLAY_REGISTERS_BASE,
+            DISPLAY_REGISTERS_BYTES, DisplayDevice,
+        };
+        const COLLIDING_MMIO_BASE: u64 = 0xFD00_0000;
+        let (display, handle) = DisplayDevice::new_with_handle();
+        let counter = Arc::new(Mutex::new(DeviceState {
+            calls: 0,
+            value: 0xAABB_CCDD,
+        }));
+        let regions = vec![
+            crate::MemoryRegionSpec::new(range(0, 0x0800_0000), MemoryRegionKind::Ram),
+            crate::MemoryRegionSpec::new(
+                range(DISPLAY_FRAMEBUFFER_BASE, DISPLAY_FRAMEBUFFER_BYTES),
+                MemoryRegionKind::Framebuffer,
+            ),
+            crate::MemoryRegionSpec::new(
+                range(DISPLAY_REGISTERS_BASE, DISPLAY_REGISTERS_BYTES),
+                MemoryRegionKind::Mmio,
+            ),
+            crate::MemoryRegionSpec::new(
+                range(COLLIDING_MMIO_BASE, 0x1000),
+                MemoryRegionKind::Mmio,
+            ),
+        ];
+        let map = MachineMemoryMap::new(36, regions).unwrap();
+        let bus = MachineBus::new(
+            map,
+            RamLimits::new(0x0800_0000),
+            vec![
+                Box::new(display),
+                Box::new(CountingDevice(Arc::clone(&counter))),
+            ],
+            vec![
+                MmioBinding {
+                    region_start: GuestPhysicalAddress::new(DISPLAY_REGISTERS_BASE),
+                    device_index: 0,
+                },
+                MmioBinding {
+                    region_start: GuestPhysicalAddress::new(COLLIDING_MMIO_BASE),
+                    device_index: 1,
+                },
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+        (bus, handle, counter)
+    }
+
+    #[test]
+    fn display_bar_transaction_moves_decode_and_fails_closed_on_full_aperture_conflict() {
+        use crate::display_device::{DISPLAY_FRAMEBUFFER_BASE, DISPLAY_REGISTERS_BASE};
+        let (mut bus, display) = display_bus();
+        bus.serve_firmware_set_windows(&[(DISPLAY_REGISTERS_BASE, 0x1000)]);
+        assert_eq!(
+            bus.update_display_bar_decode(0xFC00_0000, 0xF800_0000, true),
+            Ok(true)
+        );
+        assert_eq!(
+            bus.read_physical(
+                GuestPhysicalAddress::new(DISPLAY_REGISTERS_BASE),
+                AccessWidth::Dword,
+            ),
+            Ok(0x4246_444F)
+        );
+
+        for (offset, value) in [(0x40, 1), (0x44, 1), (0x48, 1), (0x4C, 1), (0x80, 1)] {
+            bus.write_physical(
+                GuestPhysicalAddress::new(DISPLAY_REGISTERS_BASE + offset),
+                AccessWidth::Dword,
+                value,
+                |_| {},
+            )
+            .unwrap();
+        }
+        let frame_pixel = [0x11, 0x22, 0x33, 0xFF];
+        bus.write_flat_bytes(
+            GuestPhysicalAddress::new(DISPLAY_FRAMEBUFFER_BASE),
+            &frame_pixel,
+            |_| {},
+        )
+        .unwrap();
+        let mut frame_before = [0; 4];
+        let before = display.read_frame_into(&bus, &mut frame_before).unwrap();
+        assert_eq!(frame_before, frame_pixel);
+
+        assert_eq!(
+            bus.update_display_bar_decode(0xFD00_0000, 0xE000_0000, true),
+            Ok(true)
+        );
+        assert!(
+            bus.split_for_set_step_of_vcpu(0)
+                .1
+                .windows()
+                .contains(&(0xFD00_0000, 0x1000))
+        );
+        assert_eq!(
+            bus.read_physical(GuestPhysicalAddress::new(0xFD00_0000), AccessWidth::Dword,),
+            Ok(0x4246_444F)
+        );
+        assert!(
+            bus.read_physical(
+                GuestPhysicalAddress::new(DISPLAY_REGISTERS_BASE),
+                AccessWidth::Dword,
+            )
+            .is_err()
+        );
+        bus.write_physical(
+            GuestPhysicalAddress::new(0xE000_0100),
+            AccessWidth::Dword,
+            0x1234_5678,
+            |_| {},
+        )
+        .unwrap();
+        let mut frame_after = [0; 4];
+        let after = display.read_frame_into(&bus, &mut frame_after).unwrap();
+        assert_eq!(
+            frame_after, frame_before,
+            "host frame copy follows stable backing"
+        );
+        assert_eq!(after.generation, before.generation);
+        assert_eq!(after.mode, before.mode);
+
+        // A conflict anywhere in BAR1's 64 MiB aperture disables both decodes. The candidate
+        // starts in RAM; a stale framebuffer alias at the old GPA would be visible here.
+        assert_eq!(
+            bus.update_display_bar_decode(0xFD00_0000, 0x0400_0000, true),
+            Ok(false)
+        );
+        assert!(
+            !bus.split_for_set_step_of_vcpu(0)
+                .1
+                .windows()
+                .contains(&(0xFD00_0000, 0x1000))
+        );
+        assert_eq!(
+            bus.read_physical(GuestPhysicalAddress::new(0x0400_0100), AccessWidth::Dword),
+            Ok(0)
+        );
+        assert!(
+            bus.read_physical(
+                GuestPhysicalAddress::new(DISPLAY_FRAMEBUFFER_BASE + 0x100),
+                AccessWidth::Dword,
+            )
+            .is_err()
+        );
+        assert!(
+            bus.read_physical(GuestPhysicalAddress::new(0xFD00_0000), AccessWidth::Dword,)
+                .is_err()
+        );
+        assert!(bus.display_mapping_epoch() >= 3);
+    }
+
+    #[test]
+    fn display_bar_mmio_collision_preserves_other_device_and_recovers_windows() {
+        use crate::display_device::{DISPLAY_REGISTERS_BASE, DISPLAY_REGISTERS_BYTES};
+        const COLLIDING_MMIO_BASE: u64 = 0xFD00_0000;
+        const RECOVERED_DISPLAY_BASE: u64 = 0xFE00_0000;
+        const FRAMEBUFFER_BAR: u32 = 0xE000_0000;
+        let (mut bus, _, counter) = display_bus_with_mmio_collision();
+        bus.serve_firmware_set_windows(&[
+            (DISPLAY_REGISTERS_BASE, DISPLAY_REGISTERS_BYTES),
+            (COLLIDING_MMIO_BASE, 0x1000),
+        ]);
+        assert_eq!(
+            bus.update_display_bar_decode(0xFD00_0000, FRAMEBUFFER_BAR, true),
+            Ok(false),
+            "BAR collision fails closed"
+        );
+        assert_eq!(
+            bus.read_physical(
+                GuestPhysicalAddress::new(COLLIDING_MMIO_BASE),
+                AccessWidth::Dword,
+            ),
+            Ok(0xAABB_CCDD),
+            "the colliding MMIO device retains its binding"
+        );
+        assert_eq!(counter.lock().unwrap().calls, 1);
+        {
+            let (_, io) = bus.split_for_set_step_of_vcpu(0);
+            let windows = io.windows();
+            assert!(!windows.contains(&(DISPLAY_REGISTERS_BASE, DISPLAY_REGISTERS_BYTES)));
+            assert!(windows.contains(&(COLLIDING_MMIO_BASE, 0x1000)));
+        }
+
+        // The board supplies its legacy display aperture on every window rebuild. The bus must
+        // replace it with the active BAR and keep the other function's aperture intact.
+        bus.serve_firmware_set_windows(&[
+            (DISPLAY_REGISTERS_BASE, DISPLAY_REGISTERS_BYTES),
+            (COLLIDING_MMIO_BASE, 0x1000),
+        ]);
+        assert_eq!(
+            bus.update_display_bar_decode(RECOVERED_DISPLAY_BASE as u32, FRAMEBUFFER_BAR, true),
+            Ok(true)
+        );
+        bus.serve_firmware_set_windows(&[
+            (DISPLAY_REGISTERS_BASE, DISPLAY_REGISTERS_BYTES),
+            (COLLIDING_MMIO_BASE, 0x1000),
+        ]);
+        {
+            let (_, io) = bus.split_for_set_step_of_vcpu(0);
+            let windows = io.windows();
+            assert!(!windows.contains(&(DISPLAY_REGISTERS_BASE, DISPLAY_REGISTERS_BYTES)));
+            assert!(windows.contains(&(COLLIDING_MMIO_BASE, 0x1000)));
+            assert!(windows.contains(&(RECOVERED_DISPLAY_BASE, DISPLAY_REGISTERS_BYTES)));
+        }
+        assert_eq!(
+            bus.read_physical(
+                GuestPhysicalAddress::new(RECOVERED_DISPLAY_BASE),
+                AccessWidth::Dword,
+            ),
+            Ok(0x4246_444F)
+        );
+    }
+
     #[test]
     fn shared_and_exclusive_set_views_keep_apic_and_nvme_in_either_order() {
         for apic_first in [false, true] {
@@ -2663,7 +3107,7 @@ mod tests {
 
     #[test]
     fn diagnostic_ram_read_refuses_unmapped_second_virtual_page() {
-        let (mut bus, paging) = diagnostic_page_bus(false);
+        let (bus, paging) = diagnostic_page_bus(false);
         let mut output = [0xaa; 16];
         let error = bus
             .read_virtual_ram_diagnostic(
@@ -3109,7 +3553,7 @@ mod tests {
 
         // The fetch sets PML4 and PDPT Accessed bits, then faults on the
         // absent PD entry. Only those two committed writes are reported.
-        let (mut snapshot_bus, paging) = make_bus();
+        let (snapshot_bus, paging) = make_bus();
         let fault_linear = 0x4000_0000_0000;
         let mut snapshot_writes = Vec::new();
         let snapshot_error = snapshot_bus

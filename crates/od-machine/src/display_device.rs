@@ -360,6 +360,9 @@ struct QueuedEvent {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct DisplayState {
+    framebuffer_base: u64,
+    registers_base: u64,
+    pci_decode_enabled: bool,
     requested_width: u32,
     requested_height: u32,
     requested_format: u32,
@@ -417,6 +420,9 @@ impl DisplayState {
         debug_assert!(staging.len() == DISPLAY_CURSOR_IMAGE_WORDS);
         debug_assert!(active.len() == DISPLAY_CURSOR_IMAGE_WORDS);
         Self {
+            framebuffer_base: DISPLAY_FRAMEBUFFER_BASE,
+            registers_base: DISPLAY_REGISTERS_BASE,
+            pci_decode_enabled: true,
             requested_width: 0,
             requested_height: 0,
             requested_format: 0,
@@ -560,8 +566,8 @@ impl DisplayState {
             reg::MAX_WIDTH => DISPLAY_MAX_WIDTH,
             reg::MAX_HEIGHT => DISPLAY_MAX_HEIGHT,
             reg::FORMATS => FORMATS,
-            reg::FB_BASE_LO => DISPLAY_FRAMEBUFFER_BASE as u32,
-            reg::FB_BASE_HI => (DISPLAY_FRAMEBUFFER_BASE >> 32) as u32,
+            reg::FB_BASE_LO => self.framebuffer_base as u32,
+            reg::FB_BASE_HI => (self.framebuffer_base >> 32) as u32,
             reg::FB_SIZE => DISPLAY_FRAMEBUFFER_BYTES as u32,
             reg::WIDTH => self.requested_width,
             reg::HEIGHT => self.requested_height,
@@ -1113,6 +1119,26 @@ impl DisplayDevice {
     pub(crate) fn write_mmio(&self, access: DeviceAccess, value: u64) -> Result<(), DeviceError> {
         lock(&self.state).write(access, value)
     }
+
+    pub(crate) fn registers_base(&self) -> u64 {
+        lock(&self.state).registers_base
+    }
+
+    pub(crate) fn pci_mmio_decode_enabled(&self) -> bool {
+        lock(&self.state).pci_decode_enabled
+    }
+
+    pub(crate) fn set_pci_bases(
+        &self,
+        registers_base: u64,
+        framebuffer_base: u64,
+        decode_enabled: bool,
+    ) {
+        let mut state = lock(&self.state);
+        state.registers_base = registers_base;
+        state.framebuffer_base = framebuffer_base;
+        state.pci_decode_enabled = decode_enabled;
+    }
 }
 
 fn lock(state: &Mutex<DisplayState>) -> std::sync::MutexGuard<'_, DisplayState> {
@@ -1132,7 +1158,7 @@ impl BusDevice for DisplayDevice {
 
     fn framebuffer_binding(&self) -> Option<FramebufferBinding> {
         Some(FramebufferBinding {
-            base: GuestPhysicalAddress::new(DISPLAY_FRAMEBUFFER_BASE),
+            base: GuestPhysicalAddress::new(lock(&self.state).framebuffer_base),
             size: DISPLAY_FRAMEBUFFER_BYTES,
         })
     }

@@ -309,6 +309,14 @@ struct Region {
     code_watch: Vec<std::sync::atomic::AtomicU8>,
 }
 
+#[derive(Clone, Copy)]
+struct DecodeEntry {
+    start: u64,
+    len: u64,
+    slot: usize,
+    enabled: bool,
+}
+
 /// S6-41c: what generated code needs for one inline atomic operation on a RAM operand
 /// ([`PhysicalMemory::atomic_operand_window`]). It borrows the memory, so it cannot outlive it;
 /// the raw pointer it carries is for one synchronous call and is accessed only by host-atomic
@@ -390,7 +398,13 @@ impl RamFrame {
 /// }
 /// ```
 pub struct PhysicalMemory {
+    /// Backing slots never move after construction. In particular, `RamFrame` handles retain
+    /// their region identity while the guest address decode is reconfigured.
     regions: Vec<Region>,
+    /// GPA-ordered decode entries; BAR relocation updates this compact index without moving
+    /// backing storage or invalidating cached `RamFrame` identities.
+    decode_order: Vec<DecodeEntry>,
+    physical_address_width: u8,
     /// S6-32: the machine's execution mode. It chooses the host memory order of ordinary scalar
     /// accesses and of bulk copies, and the host fence of the guest fences. Set once, before the memory is shared (`&mut self`), so
     /// no access reads it through an atomic. The default is [`ExecutionMode::Interleaved`].
@@ -520,8 +534,21 @@ impl PhysicalMemory {
                 code_watch,
             });
         }
+        let mut decode_order = regions
+            .iter()
+            .enumerate()
+            .map(|(slot, region)| DecodeEntry {
+                start: region.spec.range.start().get(),
+                len: region.spec.range.len(),
+                slot,
+                enabled: true,
+            })
+            .collect::<Vec<_>>();
+        decode_order.sort_unstable_by_key(|entry| entry.start);
         Ok(Self {
             regions,
+            decode_order,
+            physical_address_width: map.physical_address_width,
             mode: ExecutionMode::default(),
             code_watch_hits: std::sync::Mutex::new(Vec::new()),
             code_watch_pending: std::sync::atomic::AtomicBool::new(false),
@@ -746,6 +773,7 @@ impl PhysicalMemory {
 
     /// Copies bytes out of the `Framebuffer` region containing `address` for
     /// host-side frame readers. Any other region kind is rejected.
+    #[cfg(test)]
     pub(crate) fn read_framebuffer_bytes(
         &self,
         address: GuestPhysicalAddress,
@@ -757,6 +785,33 @@ impl PhysicalMemory {
             return Err(MemoryAccessError::UnreadableRegion(region.spec.kind));
         }
         self.load_bytes(address, output)
+    }
+
+    pub(crate) fn read_framebuffer_slot(
+        &self,
+        slot: usize,
+        output: &mut [u8],
+    ) -> Result<(), MemoryAccessError> {
+        let region = self
+            .regions
+            .get(slot)
+            .ok_or(MemoryAccessError::Unmapped(GuestPhysicalAddress::new(0)))?;
+        if region.spec.kind != MemoryRegionKind::Framebuffer {
+            return Err(MemoryAccessError::UnreadableRegion(region.spec.kind));
+        }
+        let len = checked_access_len(output.len())?;
+        if len > region.spec.range.len() {
+            return Err(MemoryAccessError::AccessCrossesRegion(GuestPhysicalRange {
+                start: region.spec.range.start(),
+                len,
+            }));
+        }
+        let backing = region
+            .backing
+            .as_ref()
+            .ok_or(MemoryAccessError::UnreadableRegion(region.spec.kind))?;
+        by_mode!(self.mode, order => backing.copy_out(0, output, order));
+        Ok(())
     }
 
     /// S6-25, S6-31: compare-and-replace of one 8-byte value, the single backend operation under
@@ -1236,10 +1291,96 @@ impl PhysicalMemory {
     }
 
     pub(crate) fn region_specs(&self) -> impl Iterator<Item = MemoryRegionSpec> + '_ {
-        self.regions.iter().map(|region| region.spec)
+        self.decode_order
+            .iter()
+            .filter_map(|entry| entry.enabled.then_some(self.regions[entry.slot].spec))
+    }
+
+    pub(crate) fn region_specs_with_slots(
+        &self,
+    ) -> impl Iterator<Item = (usize, MemoryRegionSpec)> + '_ {
+        self.decode_order.iter().filter_map(|entry| {
+            entry
+                .enabled
+                .then_some((entry.slot, self.regions[entry.slot].spec))
+        })
+    }
+
+    pub(crate) fn range_fits_physical_width(&self, range: GuestPhysicalRange) -> bool {
+        range_fits_width(range, self.physical_address_width)
+    }
+
+    /// Returns the stable backing slot for an initially mapped region.
+    pub(crate) fn region_slot(
+        &self,
+        range: GuestPhysicalRange,
+        kind: MemoryRegionKind,
+    ) -> Option<usize> {
+        self.regions
+            .iter()
+            .position(|region| region.spec.range == range && region.spec.kind == kind)
+    }
+
+    /// Replaces GPA decodes while retaining each region's backing slot. Callers validate the
+    /// complete map before invoking this under exclusive board ownership. No allocation occurs
+    /// here, so several regions can be changed as one execution-boundary transaction.
+    pub(crate) fn replace_region_decodes(&mut self, updates: &[(usize, GuestPhysicalRange, bool)]) {
+        for &(slot, range, enabled) in updates {
+            self.regions[slot].spec.range = range;
+            let entry = self
+                .decode_order
+                .iter_mut()
+                .find(|entry| entry.slot == slot)
+                .expect("every backing region has one decode entry");
+            entry.start = range.start().get();
+            entry.len = range.len();
+            entry.enabled = enabled;
+        }
+        self.decode_order.sort_unstable_by_key(|entry| entry.start);
     }
 
     fn locate_index(
+        &self,
+        address: GuestPhysicalAddress,
+        len: u64,
+    ) -> Result<(usize, usize), MemoryAccessError> {
+        let end = u128::from(address.0) + u128::from(len);
+        if end > (1u128 << 64) {
+            return Err(MemoryAccessError::AddressOverflow);
+        }
+        let insertion = self
+            .decode_order
+            .partition_point(|entry| entry.start <= address.0);
+        let mut crossing = false;
+        for entry in self.decode_order[..insertion].iter().rev() {
+            let offset = address.0 - entry.start;
+            if offset >= entry.len {
+                if entry.enabled && !crossing {
+                    break;
+                }
+                continue;
+            }
+            if !entry.enabled {
+                continue;
+            }
+            if len <= entry.len - offset {
+                let offset =
+                    usize::try_from(offset).map_err(|_| MemoryAccessError::AddressOverflow)?;
+                return Ok((entry.slot, offset));
+            }
+            crossing = true;
+        }
+        if crossing {
+            return Err(MemoryAccessError::AccessCrossesRegion(GuestPhysicalRange {
+                start: address,
+                len,
+            }));
+        }
+        Err(MemoryAccessError::Unmapped(address))
+    }
+
+    #[cfg(test)]
+    fn locate_index_legacy_for_benchmark(
         &self,
         address: GuestPhysicalAddress,
         len: u64,
@@ -1454,6 +1595,98 @@ mod tests {
             RamLimits::new(1 << 20),
         )
         .unwrap()
+    }
+
+    #[test]
+    #[ignore = "manual S10-12 baseline/new physical-decode lookup benchmark"]
+    fn benchmark_decode_index_lookup_vs_legacy_binary_search() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let make_memory = |specs: &[(u64, u64, MemoryRegionKind)]| {
+            let regions = specs
+                .iter()
+                .map(|&(start, len, kind)| MemoryRegionSpec::new(range(start, len), kind))
+                .collect();
+            PhysicalMemory::new(
+                &MachineMemoryMap::new(36, regions).unwrap(),
+                RamLimits::new(0x0080_0000),
+            )
+            .unwrap()
+        };
+        let mut decode_index = make_memory(&[
+            (0, 0x0080_0000, MemoryRegionKind::Ram),
+            (0xF800_0000, 0x0040_0000, MemoryRegionKind::Framebuffer),
+            (0xFC00_0000, 0x1000, MemoryRegionKind::Mmio),
+            (0xFC01_8000, 0x0010_0000, MemoryRegionKind::Mmio),
+            (0xFEE0_0000, 0x1000, MemoryRegionKind::Mmio),
+            (0xFEC0_0000, 0x1000, MemoryRegionKind::Mmio),
+            (0xFFC0_0000, 0x0040_0000, MemoryRegionKind::Rom),
+        ]);
+        let legacy_memory = make_memory(&[
+            (0, 0x0080_0000, MemoryRegionKind::Ram),
+            (0xFC00_0000, 0x1000, MemoryRegionKind::Mmio),
+            (0xFC01_8000, 0x0010_0000, MemoryRegionKind::Mmio),
+            (0xFD00_0000, 0x0040_0000, MemoryRegionKind::Framebuffer),
+            (0xFEC0_0000, 0x1000, MemoryRegionKind::Mmio),
+            (0xFEE0_0000, 0x1000, MemoryRegionKind::Mmio),
+            (0xFFC0_0000, 0x0040_0000, MemoryRegionKind::Rom),
+        ]);
+        let fb = decode_index
+            .region_slot(
+                range(0xF800_0000, 0x0040_0000),
+                MemoryRegionKind::Framebuffer,
+            )
+            .unwrap();
+        decode_index.replace_region_decodes(&[(fb, range(0xFD00_0000, 0x0040_0000), true)]);
+        let addresses = [
+            0x0000_1000,
+            0x0012_3000,
+            0x007F_F000,
+            0xFD00_1000,
+            0xFD2A_4000,
+            0xFC00_0000,
+            0xFC01_8000,
+            0xFEE0_0000,
+            0xFEC0_0000,
+        ]
+        .map(GuestPhysicalAddress::new);
+        const OPERATIONS: usize = 1_000_000;
+        let pid = std::process::id().to_string();
+        let process = std::process::Command::new("ps")
+            .args(["-o", "uid=,ni=", "-p", &pid])
+            .output()
+            .expect("ps reports the benchmark process UID and nice value");
+        eprintln!(
+            "benchmark_process_uid_nice={}",
+            String::from_utf8_lossy(&process.stdout).trim()
+        );
+        let time = |old_lookup: bool| {
+            let start = Instant::now();
+            for i in 0..OPERATIONS {
+                let address = black_box(addresses[i % addresses.len()]);
+                let result = if old_lookup {
+                    legacy_memory.locate_index_legacy_for_benchmark(address, 4)
+                } else {
+                    decode_index.locate_index(address, 4)
+                };
+                black_box(result.unwrap());
+            }
+            start.elapsed()
+        };
+        let _warmup = (time(true), time(false));
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        for round in 0..7 {
+            if round % 2 == 0 {
+                old.push(time(true));
+                new.push(time(false));
+            } else {
+                new.push(time(false));
+                old.push(time(true));
+            }
+        }
+        eprintln!("legacy={old:?} decode_index={new:?} ops_per_sample={OPERATIONS}");
     }
 
     /// S6-34 step 12: the counters that vCPU threads write sit on cache lines of their own, away
@@ -1808,6 +2041,58 @@ mod tests {
         assert_eq!(
             memory.read_framebuffer_bytes(GuestPhysicalAddress::new(0x1000), &mut out),
             Err(MemoryAccessError::UnreadableRegion(MemoryRegionKind::Ram))
+        );
+    }
+
+    #[test]
+    fn framebuffer_bar_relocation_preserves_backing_and_removes_the_old_gpa() {
+        let map = MachineMemoryMap::new(
+            32,
+            vec![
+                MemoryRegionSpec::new(range(0, 0x4000), MemoryRegionKind::Ram),
+                MemoryRegionSpec::new(range(0x4000, 0x2000), MemoryRegionKind::Framebuffer),
+            ],
+        )
+        .unwrap();
+        let mut memory = PhysicalMemory::new(
+            &map,
+            RamLimits {
+                max_total_bytes: 0x4000,
+            },
+        )
+        .unwrap();
+        let fb_slot = memory
+            .region_slot(range(0x4000, 0x2000), MemoryRegionKind::Framebuffer)
+            .unwrap();
+        let ram_frame_before = memory.ram_frame(GuestPhysicalAddress::new(0x1000)).unwrap();
+        memory
+            .store_u32(GuestPhysicalAddress::new(0x4100), 0x1234_5678, |_| {})
+            .unwrap();
+
+        memory.replace_region_decodes(&[(fb_slot, range(0x8000, 0x2000), true)]);
+
+        assert_eq!(
+            memory.load_u32(GuestPhysicalAddress::new(0x8100)).unwrap(),
+            0x1234_5678
+        );
+        assert_eq!(
+            memory.load_u8(GuestPhysicalAddress::new(0x4100)),
+            Err(MemoryAccessError::Unmapped(GuestPhysicalAddress::new(
+                0x4100
+            )))
+        );
+        assert_eq!(
+            memory.ram_frame(GuestPhysicalAddress::new(0x1000)),
+            Some(ram_frame_before),
+            "GPA decode order must not change stable RAM frame identities"
+        );
+
+        memory.replace_region_decodes(&[(fb_slot, range(0x8000, 0x2000), false)]);
+        assert_eq!(
+            memory.load_u8(GuestPhysicalAddress::new(0x8100)),
+            Err(MemoryAccessError::Unmapped(GuestPhysicalAddress::new(
+                0x8100
+            )))
         );
     }
 

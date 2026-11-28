@@ -63,6 +63,140 @@ pub(crate) const COMMAND_BUS_MASTER: u16 = 1 << 2;
 pub(crate) const COMMAND_INTX_DISABLE: u16 = 1 << 10;
 const STATUS_INTERRUPT: u32 = 1 << 19;
 const BAR_TYPE_64_BIT: u32 = 0x4;
+const DISPLAY_BAR0_MASK: u32 = 0xFFFF_F000;
+const DISPLAY_BAR1_MASK: u32 = 0xFC00_0000;
+const DISPLAY_COMMAND_MEMORY_ENABLE: u16 = COMMAND_MEMORY_ENABLE;
+
+/// Snapshot of the test-only display PCI function's guest-programmed decode.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct DisplayPciSnapshot {
+    pub(crate) bar0: u32,
+    pub(crate) bar1: u32,
+    pub(crate) memory_enabled: bool,
+}
+
+#[derive(Default)]
+struct DisplayPciState {
+    bar0: u32,
+    bar1: u32,
+    command: u16,
+}
+
+/// Shared owner view of the runtime PCI config function. Guest config writes set `pending` while
+/// holding the PCI function lock; the exclusive board runner observes it at the next instruction
+/// boundary and applies the snapshot after that lock has been released.
+#[derive(Clone)]
+pub(crate) struct DisplayPciHandle {
+    state: std::sync::Arc<std::sync::Mutex<DisplayPciState>>,
+    pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl DisplayPciHandle {
+    pub(crate) fn new() -> (Self, Box<dyn PciFunction>) {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(DisplayPciState {
+            bar0: 0xFC00_0000,
+            bar1: 0xF800_0000,
+            command: 0,
+        }));
+        let pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handle = Self {
+            state: std::sync::Arc::clone(&state),
+            pending: std::sync::Arc::clone(&pending),
+        };
+        (handle, Box::new(DisplayPciFunction { state, pending }))
+    }
+
+    pub(crate) fn pending_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        std::sync::Arc::clone(&self.pending)
+    }
+
+    pub(crate) fn take_snapshot(&self) -> Option<DisplayPciSnapshot> {
+        if !self
+            .pending
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            return None;
+        }
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Some(DisplayPciSnapshot {
+            bar0: state.bar0,
+            bar1: state.bar1,
+            memory_enabled: state.command & DISPLAY_COMMAND_MEMORY_ENABLE != 0,
+        })
+    }
+}
+
+struct DisplayPciFunction {
+    state: std::sync::Arc<std::sync::Mutex<DisplayPciState>>,
+    pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl PciFunction for DisplayPciFunction {
+    fn config_read(&mut self, register: u16, width: AccessWidth) -> u32 {
+        let register = register & 0xFFF;
+        if register >= 0x100 {
+            return all_ones(width);
+        }
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dword = match register & !3 {
+            0x00 => 0x0001_4F44,
+            0x04 => u32::from(state.command),
+            0x08 => 0x0380_0000,
+            0x10 => state.bar0,
+            0x14 => state.bar1,
+            _ => 0,
+        };
+        let shift = u32::from(register & 3) * 8;
+        match width {
+            AccessWidth::Byte => (dword >> shift) & 0xFF,
+            AccessWidth::Word => (dword >> shift) & 0xFFFF,
+            _ => dword >> shift,
+        }
+    }
+
+    fn config_write(&mut self, register: u16, width: AccessWidth, value: u32) {
+        let register = register & 0xFFF;
+        if register >= 0x100 {
+            return;
+        }
+        let shift = u32::from(register & 3) * 8;
+        let width_mask = match width {
+            AccessWidth::Byte => 0xFF,
+            AccessWidth::Word => 0xFFFF,
+            _ => 0xFFFF_FFFF,
+        } << shift;
+        let shifted = value << shift;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let register = register & !3;
+        match register {
+            0x04 => {
+                state.command = ((u32::from(state.command) & !width_mask) | (shifted & width_mask))
+                    as u16
+                    & DISPLAY_COMMAND_MEMORY_ENABLE;
+            }
+            0x10 => {
+                state.bar0 =
+                    ((state.bar0 & !width_mask) | (shifted & width_mask)) & DISPLAY_BAR0_MASK;
+            }
+            0x14 => {
+                state.bar1 =
+                    ((state.bar1 & !width_mask) | (shifted & width_mask)) & DISPLAY_BAR1_MASK;
+            }
+            _ => return,
+        }
+        self.pending
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
 
 // Offsets inside the conf1 block.
 const CONF1_ADDRESS_OFFSET: u64 = 0; // 0xCF8, latch changes by dword write only
@@ -558,6 +692,14 @@ mod tests {
         }
     }
 
+    fn pio(offset: u64, width: AccessWidth) -> DeviceAccess {
+        DeviceAccess {
+            space: IoSpace::Pio,
+            offset,
+            width,
+        }
+    }
+
     fn off(dev: u64, func: u64, reg: u64) -> u64 {
         (dev << 15) | (func << 12) | reg
     }
@@ -713,6 +855,53 @@ mod tests {
         let present = off(3, 0, 4);
         assert_eq!(ecam.read(acc(present, Word)), Ok(0));
         assert_eq!(ecam.read(acc(off(3, 0, 0x3C), Byte)), Ok(0));
+    }
+
+    #[test]
+    fn display_bar_function_uses_fixed_masks_partial_writes_and_shared_frontends() {
+        let (handle, function) = DisplayPciHandle::new();
+        let mut ecam = PciEcam::new();
+        ecam.add_function(0, 3, 0, function).unwrap();
+        assert_eq!(ecam.read(acc(off(3, 0, 0x00), Dword)).unwrap(), 0x0001_4F44);
+        assert_eq!(ecam.read(acc(off(3, 0, 0x08), Dword)).unwrap(), 0x0380_0000);
+
+        ecam.write(acc(off(3, 0, 0x10), Dword), 0xFFFF_FFFF)
+            .unwrap();
+        ecam.write(acc(off(3, 0, 0x14), Dword), 0xFFFF_FFFF)
+            .unwrap();
+        assert_eq!(ecam.read(acc(off(3, 0, 0x10), Dword)).unwrap(), 0xFFFF_F000);
+        assert_eq!(ecam.read(acc(off(3, 0, 0x14), Dword)).unwrap(), 0xFC00_0000);
+        let snapshot = handle.take_snapshot().unwrap();
+        assert_eq!(snapshot.bar0, 0xFFFF_F000);
+        assert_eq!(snapshot.bar1, 0xFC00_0000);
+        assert!(!snapshot.memory_enabled);
+
+        ecam.write(acc(off(3, 0, 0x13), Byte), 0xFD).unwrap();
+        ecam.write(acc(off(3, 0, 0x17), Byte), 0xE0).unwrap();
+        ecam.write(acc(off(3, 0, 0x04), Word), u64::from(COMMAND_MEMORY_ENABLE))
+            .unwrap();
+        let snapshot = handle.take_snapshot().unwrap();
+        assert_eq!(snapshot.bar0, 0xFDFF_F000);
+        assert_eq!(snapshot.bar1, 0xE000_0000);
+        assert!(snapshot.memory_enabled);
+        ecam.write(
+            pio(CONF1_ADDRESS_OFFSET, Dword),
+            0x8000_0000 | (3 << 11) | 0x10,
+        )
+        .unwrap();
+        assert_eq!(
+            ecam.read(pio(CONF1_DATA_OFFSET, Dword)).unwrap(),
+            0xFDFF_F000
+        );
+        ecam.write(
+            pio(CONF1_ADDRESS_OFFSET, Dword),
+            0x8000_0000 | (3 << 11) | 0x14,
+        )
+        .unwrap();
+        assert_eq!(
+            ecam.read(pio(CONF1_DATA_OFFSET, Dword)).unwrap(),
+            0xE000_0000
+        );
     }
 
     #[test]
