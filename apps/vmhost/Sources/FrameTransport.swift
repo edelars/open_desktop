@@ -963,6 +963,70 @@ enum DisplaySmoke {
         return published ? writer.lastPublishedGeneration : nil
     }
 
+    /// Persistent same-owner publication used only by the combined input/ConIn smoke. The writer and shared-memory
+    /// mapping remain alive across READY, DOWN, and UP so an independent reader observes one ODFT connection.
+    static func openOwnerFrameStream(
+        on fd: Int32,
+        mode: od_display_mode,
+        read: (UnsafeMutablePointer<UInt8>, Int, inout od_display_frame_info) -> UInt32
+    ) throws -> OwnerFrameStream {
+        guard mode.flags & vmhost_display_mode_flag_active() != 0,
+              mode.width > 0, mode.height > 0, mode.mode_change_count > 0 else {
+            throw FrameTransportError.hostRefusal("owner frame stream requires an active mode")
+        }
+        var noSignal: Int32 = 1
+        guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
+            throw FrameTransportError.channel("owner frame SO_NOSIGPIPE errno \(errno)")
+        }
+        guard let hello = try readHello(from: fd) else { throw FrameTransportError.channel("EOF before owner frame HELLO") }
+        guard Array(hello[0..<4]) == Message.magic else { throw FrameTransportError.protocolViolation("owner frame HELLO has foreign magic") }
+        let peerVersion: UInt16 = readLE(hello, 4, as: UInt16.self)
+        guard peerVersion == Message.version else {
+            let reply = Message.header(kind: Message.kindVersion, payloadLength: 0)
+            _ = reply.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, $0.count, 0) }
+            throw FrameTransportError.hostRefusal("owner frame peer version \(peerVersion) is not \(Message.version)")
+        }
+        let kind: UInt16 = readLE(hello, 6, as: UInt16.self)
+        let reserved: UInt32 = readLE(hello, 8, as: UInt32.self)
+        let length: UInt32 = readLE(hello, 12, as: UInt32.self)
+        guard kind == Message.kindHello, reserved == 0, length == 0 else {
+            throw FrameTransportError.protocolViolation("malformed owner frame HELLO")
+        }
+        let flags = fcntl(fd, F_GETFL)
+        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else {
+            throw FrameTransportError.channel("owner frame O_NONBLOCK errno \(errno)")
+        }
+        let writer = try FrameTransportWriter(maxWidth: mode.width, maxHeight: mode.height, screen: 0)
+        try writer.sendAnnounce(on: fd, screenCount: 1)
+        try writer.queueMode(count: mode.mode_change_count, active: true, width: mode.width, height: mode.height,
+                             stride: mode.stride, format: mode.format)
+        try flushOwnerFrameOutput(writer, fd: fd)
+        guard try writer.publishFrame(mode: mode, read: read) else {
+            throw FrameTransportError.hostRefusal("owner READY frame was not published")
+        }
+        try flushOwnerFrameOutput(writer, fd: fd)
+        return OwnerFrameStream(fd: fd, writer: writer)
+    }
+
+    /// Queues and fully drains one newer frame on the persistent owner stream.
+    static func publishOwnerFrame(
+        stream: OwnerFrameStream,
+        mode: od_display_mode,
+        read: (UnsafeMutablePointer<UInt8>, Int, inout od_display_frame_info) -> UInt32
+    ) throws -> UInt64? {
+        guard mode.flags & vmhost_display_mode_flag_active() != 0,
+              mode.width > 0, mode.height > 0, mode.mode_change_count > 0 else {
+            throw FrameTransportError.hostRefusal("owner frame publication requires an active mode")
+        }
+        if mode.mode_change_count != stream.writer.queuedMode {
+            try stream.writer.queueMode(count: mode.mode_change_count, active: true, width: mode.width,
+                                        height: mode.height, stride: mode.stride, format: mode.format)
+        }
+        let published = try stream.writer.publishFrame(mode: mode, read: read)
+        try flushOwnerFrameOutput(stream.writer, fd: stream.fd)
+        return published ? stream.writer.lastPublishedGeneration : nil
+    }
+
     /// The one-frame smoke has no event loop after this helper returns, so it must drain the existing writer queue before
     /// releasing its shared-memory mapping. Partial sends/EAGAIN retain FRAME_TRANSPORT's normal queue state.
     private static func flushOwnerFrameOutput(_ writer: FrameTransportWriter, fd: Int32) throws {
@@ -1223,4 +1287,24 @@ enum DisplaySmoke {
             }
         }
     }
+}
+
+/// Owns one ODFT socket, writer, and shared-memory mapping across multiple publications.
+final class OwnerFrameStream {
+    fileprivate let fd: Int32
+    fileprivate let writer: FrameTransportWriter
+    private var closed = false
+
+    fileprivate init(fd: Int32, writer: FrameTransportWriter) {
+        self.fd = fd
+        self.writer = writer
+    }
+
+    func close() {
+        guard !closed else { return }
+        closed = true
+        Darwin.close(fd)
+    }
+
+    deinit { close() }
 }

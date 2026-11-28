@@ -12,12 +12,16 @@ struct InputOwnerSmokeOptions {
     let imagePath: String
     let withXHCI: Bool
     let primeQueueFull: Bool
+    let conInProbe: Bool
 
     static func parse(_ args: [String]) throws -> InputOwnerSmokeOptions? {
         let inputOnly = args.contains("--input-owner-smoke")
         let inputWithFrame = args.contains("--input-owner-frame-smoke")
-        guard inputOnly || inputWithFrame else { return nil }
-        guard inputOnly != inputWithFrame else { throw InputChannelHostError.setup("choose one input-owner smoke mode") }
+        let inputConInFrame = args.contains("--input-owner-conin-frame-smoke")
+        guard inputOnly || inputWithFrame || inputConInFrame else { return nil }
+        guard [inputOnly, inputWithFrame, inputConInFrame].filter({ $0 }).count == 1 else {
+            throw InputChannelHostError.setup("choose one input-owner smoke mode")
+        }
         var fd: Int32?
         var frameFD: Int32?
         var image: String?
@@ -27,8 +31,8 @@ struct InputOwnerSmokeOptions {
         var i = 0
         while i < args.count {
             let name = args[i]
-            if name == "--input-owner-smoke" || name == "--input-owner-frame-smoke" { i += 1; continue }
-            guard i + 1 < args.count else { throw InputChannelHostError.setup("usage: --input-owner-frame-smoke --frame-fd FD --input-fd FD --input-image PATH --input-version 2 [--input-prime-queue-full 1]") }
+            if name == "--input-owner-smoke" || name == "--input-owner-frame-smoke" || name == "--input-owner-conin-frame-smoke" { i += 1; continue }
+            guard i + 1 < args.count else { throw InputChannelHostError.setup("usage: --input-owner-conin-frame-smoke --frame-fd FD --input-fd FD --input-image PATH --input-version 2") }
             let value = args[i + 1]
             switch name {
             case "--input-fd": guard let parsed = Int32(value), parsed >= 0 else { throw InputChannelHostError.setup("invalid --input-fd") }; fd = parsed
@@ -41,20 +45,48 @@ struct InputOwnerSmokeOptions {
             }
             i += 2
         }
+        let needsFrame = inputWithFrame || inputConInFrame
         guard let fd, let image, !image.isEmpty, version == 2,
-              (inputWithFrame == (frameFD != nil)), !inputWithFrame || withXHCI else {
-            throw InputChannelHostError.setup("usage: --input-owner-frame-smoke --frame-fd FD --input-fd FD --input-image PATH --input-version 2 [--input-prime-queue-full 1]")
+              (needsFrame == (frameFD != nil)), !needsFrame || withXHCI,
+              !inputConInFrame || !prime else {
+            throw InputChannelHostError.setup("usage: --input-owner-conin-frame-smoke --frame-fd FD --input-fd FD --input-image PATH --input-version 2")
         }
         var st = stat()
         guard stat(image, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, fd != STDIN_FILENO else {
             throw InputChannelHostError.setup("input image must be a regular file and input FD must be inherited")
         }
         guard frameFD != fd else { throw InputChannelHostError.setup("frame and input descriptors must differ") }
-        return InputOwnerSmokeOptions(inputFD: fd, frameFD: frameFD, imagePath: image, withXHCI: withXHCI, primeQueueFull: prime)
+        return InputOwnerSmokeOptions(inputFD: fd, frameFD: frameFD, imagePath: image, withXHCI: withXHCI,
+                                      primeQueueFull: prime, conInProbe: inputConInFrame)
+    }
+}
+
+enum OwnerConInRunOutcome {
+    /// A terminal HALTED is accepted only for the expected final framebuffer stage; intermediate stages need a full chunk.
+    static func accepts(outcome: UInt32, retired: UInt64, chunk: UInt64, allowHaltedAfterExpectedFrame: Bool) -> Bool {
+        (outcome == 1 && retired == chunk) || (allowHaltedAfterExpectedFrame && outcome == 3)
     }
 }
 
 private final class FirmwareInputOwner {
+    private enum ConInStage: Equatable {
+        case ready
+        case down
+        case up
+    }
+
+    private struct OwnedFrame {
+        let info: od_input_display_info_v1
+        let bytes: [UInt8]
+        let sha256: String
+    }
+
+    private static let conInReadySHA256 = "5fb54a52d1ff462760e082c3affd1c70184d14b36c32b805cf531bba28347279"
+    private static let conInDownSHA256 = "c496aeb060e1332889e16df0e7374e97ec40b98cb9231342dd96f01b3c3b2e27"
+    private static let conInUpSHA256 = "ce8d0b31eed3a2a78cc828b265788551a28734e80fc823f96a0ade93d42438a1"
+    private static let conInChunk: UInt64 = 1_000_000
+    private static let conInMaxChunks = 96
+
     private(set) var machine: od_input_machine_handle_v1 = 0
     private(set) var endpoint: od_input_endpoint_handle_v1 = 0
     private(set) var mode: InputDisplayMode?
@@ -67,6 +99,11 @@ private final class FirmwareInputOwner {
     private(set) var focusLostAccepted = 0
     private(set) var wheelAcceptedSum: Int64 = 0
     private(set) var frameSHA256: String?
+    private var conInProbe = false
+    private var confirmedConInStage: ConInStage?
+    private(set) var pendingConInDown: Bool?
+    private(set) var conInInputViolation: String?
+    private(set) var lastConInGeneration: UInt64 = 0
 
     func publishFrame(on fd: Int32) throws {
         guard machine != 0 else { throw InputChannelHostError.setup("frame publication without machine owner") }
@@ -133,7 +170,7 @@ private final class FirmwareInputOwner {
         fputs("od-vmhost: input-owner FRAME_TRANSPORT screen=0 generation=\(generation) mode_epoch=\(mode.mode_change_count)\n", stderr)
     }
 
-    func start(imagePath: String, withXHCI: Bool, primeQueueFull: Bool) throws {
+    func start(imagePath: String, withXHCI: Bool, primeQueueFull: Bool, conInProbe: Bool = false) throws {
         let requiredCapabilities = vmhost_input_required_capabilities_v1()
         guard od_input_abi_version() == vmhost_input_abi_version_v1(),
               od_input_abi_capabilities() & requiredCapabilities == requiredCapabilities else {
@@ -153,6 +190,26 @@ private final class FirmwareInputOwner {
         }
         try check(createStatus, "machine_create")
         machine = created
+        if conInProbe {
+            guard withXHCI, !primeQueueFull else {
+                throw InputChannelHostError.setup("ConIn probe requires xHCI and an unprimed keyboard queue")
+            }
+            self.conInProbe = true
+            try bindInputEndpoint()
+            var endpointInfo = od_input_endpoint_info_v1()
+            endpointInfo.abi_version = vmhost_input_abi_version_v1()
+            endpointInfo.struct_size = vmhost_input_endpoint_info_size_v1()
+            try check(od_input_endpoint_get_info_v1(endpoint, &endpointInfo), "endpoint_info")
+            guard endpointInfo.flags & 1 != 0 else {
+                throw InputChannelHostError.setup("ConIn probe owner has no modeled xHCI keyboard")
+            }
+            let ready = try runConInUntil(sha256: Self.conInReadySHA256, minimumGeneration: 2, label: "READY")
+            confirmedConInStage = .ready
+            lastConInGeneration = ready.info.frame_generation
+            mode = InputDisplayMode(modeChangeCount: ready.info.mode_epoch, width: ready.info.width, height: ready.info.height)
+            fputs("od-vmhost: input-owner ConIn READY generation=\(ready.info.frame_generation) epoch=\(ready.info.mode_epoch) sha256=\(ready.sha256) GUEST_DELIVERY=0\n", stderr)
+            return
+        }
         var runResult = od_input_run_result_v1()
         runResult.abi_version = vmhost_input_abi_version_v1()
         runResult.struct_size = vmhost_input_run_result_size_v1()
@@ -161,15 +218,139 @@ private final class FirmwareInputOwner {
         guard runResult.outcome == 3 else { throw InputChannelHostError.setup("probe did not halt (outcome \(runResult.outcome))") }
         try refreshMode()
         try readProbeFrame()
-        var bound: od_input_endpoint_handle_v1 = 0
-        try check(od_input_bind_v1(machine, &bound), "bind")
-        endpoint = bound
+        try bindInputEndpoint()
         var info = od_input_endpoint_info_v1()
         info.abi_version = vmhost_input_abi_version_v1()
         info.struct_size = vmhost_input_endpoint_info_size_v1()
         try check(od_input_endpoint_get_info_v1(endpoint, &info), "endpoint_info")
         if primeQueueFull && withXHCI { try primeBoundedQueue() }
         fputs("od-vmhost: input-owner headless board ready epoch=\(mode?.modeChangeCount ?? 0) hid=\((info.flags & 1) != 0) GUEST_DELIVERY=0\n", stderr)
+    }
+
+    private func bindInputEndpoint() throws {
+        var bound: od_input_endpoint_handle_v1 = 0
+        try check(od_input_bind_v1(machine, &bound), "bind")
+        endpoint = bound
+    }
+
+    private func readConInFrame() throws -> OwnedFrame {
+        var info = od_input_display_info_v1()
+        info.abi_version = vmhost_input_abi_version_v1()
+        info.struct_size = vmhost_input_display_info_size_v1()
+        try check(od_input_machine_display_v1(machine, &info), "ConIn display_snapshot")
+        guard info.flags & 1 != 0, info.width == 640, info.height == 480, info.stride == 2560,
+              info.format == 1, info.mode_epoch == 1 else {
+            throw InputChannelHostError.setup("ConIn probe display mode/epoch mismatch")
+        }
+        var bytes = [UInt8](repeating: 0, count: Int(info.stride) * Int(info.height))
+        var copied = od_input_display_info_v1()
+        copied.abi_version = vmhost_input_abi_version_v1()
+        copied.struct_size = vmhost_input_display_info_size_v1()
+        let status = bytes.withUnsafeMutableBufferPointer { buffer in
+            od_input_machine_read_frame_v1(machine, buffer.baseAddress, buffer.count, &copied)
+        }
+        try check(status, "ConIn frame_copy")
+        guard copied.flags == info.flags, copied.width == info.width, copied.height == info.height,
+              copied.stride == info.stride, copied.format == info.format, copied.mode_epoch == info.mode_epoch,
+              copied.frame_generation == info.frame_generation else {
+            throw InputChannelHostError.setup("ConIn frame metadata changed during copy")
+        }
+        let digest = SHA256.hash(data: Data(bytes)).map { String(format: "%02x", $0) }.joined()
+        return OwnedFrame(info: copied, bytes: bytes, sha256: digest)
+    }
+
+    private func runConInUntil(sha256 expectedSHA256: String, minimumGeneration: UInt64, label: String,
+                               allowHaltedAfterExpectedFrame: Bool = false) throws -> OwnedFrame {
+        var lastObservedGeneration = lastConInGeneration
+        for attempt in 0..<Self.conInMaxChunks {
+            var result = od_input_run_result_v1()
+            result.abi_version = vmhost_input_abi_version_v1()
+            result.struct_size = vmhost_input_run_result_size_v1()
+            try check(od_input_machine_run_v1(machine, Self.conInChunk, &result), "ConIn run")
+            let display = try displaySnapshot()
+            if display.frame_generation != lastObservedGeneration {
+                let frame = try readConInFrame()
+                lastObservedGeneration = frame.info.frame_generation
+                if frame.info.frame_generation >= minimumGeneration {
+                    guard frame.sha256 == expectedSHA256 else {
+                        throw InputChannelHostError.setup("ConIn \(label) frame SHA-256 mismatch at generation \(frame.info.frame_generation): \(frame.sha256)")
+                    }
+                    guard OwnerConInRunOutcome.accepts(outcome: result.outcome, retired: result.retired,
+                                                       chunk: Self.conInChunk,
+                                                       allowHaltedAfterExpectedFrame: allowHaltedAfterExpectedFrame) else {
+                        throw InputChannelHostError.setup("ConIn \(label) frame advanced with invalid run outcome \(result.outcome), retired \(result.retired)")
+                    }
+                    return frame
+                }
+            }
+            guard OwnerConInRunOutcome.accepts(outcome: result.outcome, retired: result.retired,
+                                               chunk: Self.conInChunk,
+                                               allowHaltedAfterExpectedFrame: false) else {
+                throw InputChannelHostError.setup("ConIn \(label) run stopped before framebuffer stage (outcome \(result.outcome), retired \(result.retired))")
+            }
+            if (attempt & 7) == 7 {
+                fputs("od-vmhost: input-owner ConIn waiting_for=\(label) chunks=\(attempt + 1)\n", stderr)
+            }
+        }
+        throw InputChannelHostError.setup("ConIn bounded instruction budget expired before \(label)")
+    }
+
+    private func displaySnapshot() throws -> od_input_display_info_v1 {
+        var info = od_input_display_info_v1()
+        info.abi_version = vmhost_input_abi_version_v1()
+        info.struct_size = vmhost_input_display_info_size_v1()
+        try check(od_input_machine_display_v1(machine, &info), "ConIn display_snapshot")
+        return info
+    }
+
+    func publishPendingConInStage(on stream: OwnerFrameStream) throws {
+        guard conInProbe, let down = pendingConInDown else { return }
+        guard let confirmedConInStage, (down && confirmedConInStage == .ready) || (!down && confirmedConInStage == .down) else {
+            throw InputChannelHostError.setup("unexpected ConIn keyboard edge ordering")
+        }
+        let label = down ? "DOWN" : "UP"
+        let digest = down ? Self.conInDownSHA256 : Self.conInUpSHA256
+        let next = try runConInUntil(sha256: digest, minimumGeneration: lastConInGeneration + 1, label: label,
+                                     allowHaltedAfterExpectedFrame: !down)
+        var mode = od_display_mode()
+        mode.abi_version = vmhost_display_abi_version_v1()
+        mode.struct_size = UInt32(OD_DISPLAY_MODE_SIZE_V1)
+        mode.width = next.info.width
+        mode.height = next.info.height
+        mode.stride = next.info.stride
+        mode.format = next.info.format
+        mode.flags = vmhost_display_mode_flag_active()
+        mode.generation = next.info.frame_generation
+        mode.mode_change_count = next.info.mode_epoch
+        let published = try DisplaySmoke.publishOwnerFrame(stream: stream, mode: mode, read: readFrameInto)
+        guard published == next.info.frame_generation else {
+            throw InputChannelHostError.setup("ConIn \(label) frame generation was not published")
+        }
+        lastConInGeneration = next.info.frame_generation
+        self.confirmedConInStage = down ? .down : .up
+        pendingConInDown = nil
+        fputs("od-vmhost: input-owner ConIn \(label) generation=\(next.info.frame_generation) epoch=\(next.info.mode_epoch) sha256=\(next.sha256)\n", stderr)
+    }
+
+    fileprivate func readFrameInto(_ destination: UnsafeMutablePointer<UInt8>, _ length: Int,
+                                   _ displayInfo: inout od_display_frame_info) -> UInt32 {
+        var frameInfo = od_input_display_info_v1()
+        frameInfo.abi_version = vmhost_input_abi_version_v1()
+        frameInfo.struct_size = vmhost_input_display_info_size_v1()
+        let status = od_input_machine_read_frame_v1(machine, destination, length, &frameInfo)
+        switch status {
+        case UInt32(OD_INPUT_STATUS_OK_V1):
+            displayInfo.width = frameInfo.width
+            displayInfo.height = frameInfo.height
+            displayInfo.stride = frameInfo.stride
+            displayInfo.format = frameInfo.format
+            displayInfo.generation = frameInfo.frame_generation
+            displayInfo.mode_change_count = frameInfo.mode_epoch
+            return OD_DISPLAY_STATUS_OK.rawValue
+        case UInt32(OD_INPUT_STATUS_STALE_EVENT_V1): return OD_DISPLAY_STATUS_MODE_CHANGED.rawValue
+        case UInt32(OD_INPUT_STATUS_INVALID_ARGUMENT_V1): return OD_DISPLAY_STATUS_BUFFER_LENGTH.rawValue
+        default: return OD_DISPLAY_STATUS_INTERNAL_ERROR.rawValue
+        }
     }
 
     func refreshMode() throws {
@@ -236,9 +417,26 @@ private final class FirmwareInputOwner {
         switch record {
         case .focus(gained: true): return .discard
         case .focus(gained: false):
+            if conInProbe, confirmedConInStage != .up {
+                conInInputViolation = "FOCUS_LOST arrived before the verified UP stage"
+                return .discard
+            }
             event.kind = 4
             lastSubmittedAbsoluteEpoch = nil
         case .usage(let usage):
+            if conInProbe {
+                guard usage.page == InputUsagePage.keyboard, usage.id == 0x04 else {
+                    unsupported += 1
+                    conInInputViolation = "only keyboard usage 0x07/0x04 is valid in the ConIn probe"
+                    return .discard
+                }
+                guard let confirmedConInStage,
+                      (usage.down && confirmedConInStage == .ready) || (!usage.down && confirmedConInStage == .down),
+                      pendingConInDown == nil else {
+                    conInInputViolation = "keyboard DOWN/UP arrived out of ConIn stage order"
+                    return .discard
+                }
+            }
             event.kind = usage.page == InputUsagePage.keyboard ? 1 : (usage.page == InputUsagePage.button ? 3 : 0)
             event.usage_page = usage.page
             event.usage = usage.id
@@ -249,6 +447,11 @@ private final class FirmwareInputOwner {
                 event.mode_epoch = lastSubmittedAbsoluteEpoch
             }
         case .motion(let motion):
+            if conInProbe {
+                unsupported += 1
+                conInInputViolation = "pointer input is outside the keyboard ConIn smoke"
+                return .discard
+            }
             // A v2 PAN record is rejected whole, including any absolute component.
             if motion.pan != 0 { unsupported += 1; return .discard }
             event.kind = 2
@@ -269,6 +472,7 @@ private final class FirmwareInputOwner {
         let status = od_input_submit_v1(endpoint, &event)
         if status == 0 {
             accepted += 1
+            if conInProbe, case .usage(let usage) = record { pendingConInDown = usage.down }
             if case .motion(let motion) = record, motion.absValid,
                motion.pan == 0, currentMode?.modeChangeCount == motion.modeChangeCount {
                 lastSubmittedAbsoluteEpoch = motion.modeChangeCount
@@ -301,6 +505,10 @@ private final class FirmwareInputOwner {
         let status = od_input_machine_run_v1(machine, 1024, &result)
         if status != 0 { fputs("od-vmhost: input-owner safe-point status=\(status)\n", stderr); return false }
         return true
+    }
+
+    var conInComplete: Bool {
+        conInProbe && confirmedConInStage == .up && pendingConInDown == nil && conInInputViolation == nil
     }
 
     func close() {
@@ -349,11 +557,31 @@ enum InputOwnerSmoke {
         guard options.inputFD >= 0 else { return VMHostExitStatus.usage }
         let owner = FirmwareInputOwner()
         var channel: InputHostChannel?
+        var frameStream: OwnerFrameStream?
+        var frameFDClosed = false
+        defer {
+            frameStream?.close()
+            if !frameFDClosed, let frameFD = options.frameFD { Darwin.close(frameFD) }
+        }
         do {
-            try owner.start(imagePath: options.imagePath, withXHCI: options.withXHCI, primeQueueFull: options.primeQueueFull)
+            try owner.start(imagePath: options.imagePath, withXHCI: options.withXHCI,
+                            primeQueueFull: options.primeQueueFull, conInProbe: options.conInProbe)
             if let frameFD = options.frameFD {
-                defer { Darwin.close(frameFD) }
-                try owner.publishFrame(on: frameFD)
+                if options.conInProbe {
+                    guard let mode = owner.mode else { throw InputChannelHostError.setup("ConIn READY has no active mode") }
+                    let displayMode = od_display_mode(
+                        abi_version: vmhost_display_abi_version_v1(), struct_size: UInt32(OD_DISPLAY_MODE_SIZE_V1),
+                        width: mode.width, height: mode.height, stride: mode.width * 4, format: 1,
+                        flags: vmhost_display_mode_flag_active(), reserved: 0,
+                        generation: owner.lastConInGeneration, mode_change_count: mode.modeChangeCount)
+                    frameStream = try DisplaySmoke.openOwnerFrameStream(on: frameFD, mode: displayMode,
+                                                                        read: owner.readFrameInto)
+                    frameFDClosed = true
+                } else {
+                    try owner.publishFrame(on: frameFD)
+                    Darwin.close(frameFD)
+                    frameFDClosed = true
+                }
             }
             channel = try InputHostChannel(fd: options.inputFD, protocolVersion: 2,
                                            rejectPanRecordsBeforeQueueMerge: true)
@@ -365,7 +593,16 @@ enum InputOwnerSmoke {
                 if ready < 0 && errno != EINTR { throw InputChannelHostError.setup("poll errno \(errno)") }
                 channel?.service(revents: descriptor.revents, nowNs: DispatchTime.now().uptimeNanoseconds,
                                  mode: { owner.currentModeSnapshot() })
-                channel?.drainToOwner(mode: { owner.currentModeSnapshot() }, submit: owner.submit, serviceOwner: owner.serviceSafePoint)
+                channel?.drainToOwner(mode: { owner.currentModeSnapshot() }, submit: owner.submit,
+                                      serviceOwner: owner.serviceSafePoint,
+                                      pauseWhen: { options.conInProbe && owner.pendingConInDown != nil })
+                if let violation = owner.conInInputViolation {
+                    throw InputChannelHostError.setup("ConIn input sequence failed: \(violation)")
+                }
+                if options.conInProbe {
+                    guard let frameStream else { throw InputChannelHostError.setup("ConIn probe lost its persistent frame stream") }
+                    try owner.publishPendingConInStage(on: frameStream)
+                }
                 if channel?.isOpen == false {
                     if closedSince == nil { closedSince = DispatchTime.now().uptimeNanoseconds }
                     if channel?.queue.count == 0 { break }
@@ -373,6 +610,9 @@ enum InputOwnerSmoke {
                         throw InputChannelHostError.setup("timed out draining input after EOF")
                     }
                 }
+            }
+            if options.conInProbe, !owner.conInComplete {
+                throw InputChannelHostError.setup("ConIn input ended before verified UP frame")
             }
             fputs("od-vmhost: input-owner socket summary vmhost_stale_abs=\(channel?.staleV2AbsoluteRecords ?? 0) vmhost_pan_rejected=\(channel?.rejectedV2PanRecords ?? 0) guest_delivery=0\n", stderr)
             owner.close()

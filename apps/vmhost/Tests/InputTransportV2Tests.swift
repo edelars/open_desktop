@@ -25,6 +25,56 @@ private func inputV2Receive(_ fd: Int32) -> [UInt8] {
 }
 
 final class InputTransportV2XCTests: XCTestCase {
+    func testConInRunRejectsHaltBeforeExpectedFinalStage() {
+        let chunk: UInt64 = 1_000_000
+        XCTAssertTrue(OwnerConInRunOutcome.accepts(outcome: 1, retired: chunk, chunk: chunk,
+                                                   allowHaltedAfterExpectedFrame: false))
+        XCTAssertFalse(OwnerConInRunOutcome.accepts(outcome: 1, retired: chunk - 1, chunk: chunk,
+                                                    allowHaltedAfterExpectedFrame: false))
+        XCTAssertFalse(OwnerConInRunOutcome.accepts(outcome: 3, retired: 907_548, chunk: chunk,
+                                                    allowHaltedAfterExpectedFrame: false),
+                       "READY/DOWN cannot accept an early guest HALT")
+        XCTAssertTrue(OwnerConInRunOutcome.accepts(outcome: 3, retired: 907_548, chunk: chunk,
+                                                   allowHaltedAfterExpectedFrame: true),
+                      "the final UP stage may halt only after its expected frame has already matched")
+        XCTAssertFalse(OwnerConInRunOutcome.accepts(outcome: 4, retired: 0, chunk: chunk,
+                                                    allowHaltedAfterExpectedFrame: true))
+    }
+
+    func testOwnerDrainCanPauseAfterEdgeAndKeepFollowingHead() throws {
+        let (hostFD, uiFD) = inputV2SocketPair()
+        let host = try InputHostChannel(fd: hostFD, protocolVersion: 2)
+        inputV2Send(uiFD, try InputTransportV2.Message.hello.encoded())
+        host.service(revents: Int16(POLLIN), nowNs: 0, mode: { nil })
+        _ = inputV2Receive(uiFD)
+        let records: [InputTransportV2.Message] = [
+            .focus(gained: true),
+            .usage(InputUsage(page: InputUsagePage.keyboard, id: 0x04, down: true)),
+            .usage(InputUsage(page: InputUsagePage.keyboard, id: 0x04, down: false)),
+        ]
+        inputV2Send(uiFD, try records.flatMap { try $0.encoded() })
+        host.service(revents: Int16(POLLIN), nowNs: 1, mode: { nil })
+
+        var pendingOwnerFrame = false
+        var submitted: [InputRecord] = []
+        host.drainToOwner(mode: { nil }, submit: { record, _ in
+            submitted.append(record)
+            if case let .usage(usage) = record, usage.down { pendingOwnerFrame = true }
+            return .accepted
+        }, serviceOwner: { true }, pauseWhen: { pendingOwnerFrame })
+        XCTAssertEqual(submitted.count, 2, "FOCUS_GAINED and DOWN are accepted through the DOWN frame boundary")
+        XCTAssertEqual(host.queue.records.count, 1, "UP remains the unchanged queue head until DOWN publication completes")
+        guard case let .usage(queuedUp) = host.queue.records[0] else { return XCTFail("queued input head is not UP") }
+        XCTAssertFalse(queuedUp.down)
+
+        pendingOwnerFrame = false
+        host.drainToOwner(mode: { nil }, submit: { record, _ in submitted.append(record); return .accepted },
+                          serviceOwner: { true })
+        XCTAssertEqual(submitted.count, 3)
+        XCTAssertEqual(host.queue.records.count, 0)
+        Darwin.close(uiFD)
+    }
+
     func testVMHostSelectsV2AndRejectsV1BeforePayload() throws {
         let (hostFD, uiFD) = inputV2SocketPair()
         let host = try InputHostChannel(fd: hostFD, protocolVersion: 2)

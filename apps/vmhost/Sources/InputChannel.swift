@@ -133,11 +133,12 @@ final class InputHostChannel {
 
     /// Drains only after the caller has submitted the current head. QUEUE_FULL preserves the exact head for a later retry.
     func drainToOwner(mode: () -> InputDisplayMode?, submit: (InputRecord, InputDisplayMode?) -> OwnerDisposition,
-                      serviceOwner: () -> Bool) {
+                      serviceOwner: () -> Bool, pauseWhen: () -> Bool = { false }) {
         while let head = queue.records.first {
             switch submit(head, mode()) {
             case .accepted, .discard:
                 _ = queue.pop()
+                if pauseWhen() { return }
             case .fatal(let status):
                 closeChannel(reason: "input owner ABI status \(status)")
                 return
@@ -148,7 +149,10 @@ final class InputHostChannel {
                     attempts += 1
                     guard serviceOwner() else { return }
                     switch submit(head, mode()) {
-                    case .accepted, .discard: _ = queue.pop(); break
+                    case .accepted, .discard:
+                        _ = queue.pop()
+                        if pauseWhen() { return }
+                        break
                     case .fatal(let status): closeChannel(reason: "input owner ABI status \(status)"); return
                     case .retry: continue
                     }
