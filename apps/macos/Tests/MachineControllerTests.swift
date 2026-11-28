@@ -626,6 +626,52 @@ final class LibraryModelXCTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: bundle.path))
     }
 
+    func testDeleteWithFilesRemovesPersistedBookmarkEntryBeforeItBecomesUnresolvable() throws {
+        let bundle = try makeBundle("GoneWithBookmark")
+        let model = makeModel()
+        model.load()
+        XCTAssertTrue(try model.catalog.save(), "persist the bookmark before deleting its bundle")
+        let machine = try XCTUnwrap(model.machines.first)
+
+        try model.delete(machine, deleteFiles: true)
+
+        XCTAssertTrue(model.machines.isEmpty, "a removed bundle must not remain as a missing-catalog row")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: bundle.path))
+        let persisted = try PropertyListSerialization.propertyList(from: Data(contentsOf: indexURL), options: [], format: nil) as! [String: Any]
+        XCTAssertEqual((persisted["machines"] as? [Any])?.count, 0)
+        let reopened = makeModel()
+        reopened.load()
+        XCTAssertTrue(reopened.machines.isEmpty)
+    }
+
+    func testDeleteWithFilesFailureForOpenedEntryDoesNotPretendTheFilesWereDeleted() throws {
+        let bundle = try makeDirectory("OpenedWithStaleIndex.odvm", config: true, in: root.appendingPathComponent("Elsewhere", isDirectory: true))
+        let model = makeModel()
+        model.load()
+        XCTAssertTrue(model.open(bundle: bundle))
+        let machine = try XCTUnwrap(model.machines.first)
+        let savedIndex = try Data(contentsOf: indexURL)
+
+        // Simulate another writer removing this entry, then refresh retaining the explicitly opened row.
+        let otherWriter = Catalog(indexURL: indexURL, defaultDirectory: defaultDirectory)
+        otherWriter.load()
+        try otherWriter.remove(machine.entry)
+        model.refresh()
+        XCTAssertTrue(model.catalog.entries.isEmpty)
+        XCTAssertEqual(model.machines.map(\.id), [machine.id])
+
+        // The bookmark becomes valid again before deletion, while the model's current Catalog still has no listed entry.
+        try savedIndex.write(to: indexURL)
+        try FileManager.default.removeItem(at: bundle.appendingPathComponent(BundleConfigLimits.fileName))
+
+        XCTAssertThrowsError(try model.delete(machine, deleteFiles: true)) {
+            XCTAssertEqual($0 as? BundleRemovalError, .notABundle)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: bundle.path))
+        XCTAssertTrue(model.machines.contains(where: { $0.id == machine.id }))
+        XCTAssertFalse(model.banner?.contains("Файлы машины удалены") == true)
+    }
+
     func testDeleteIsRefusedWhileAProcessExists() throws {
         let bundle = try makeBundle("Busy")
         let launcher = FakeLauncher()
@@ -737,10 +783,13 @@ final class LibraryModelXCTests: XCTestCase {
         let bundle = try makeDirectory("NoConfig.odvm", config: false, in: defaultDirectory) // the scan of the default directory lists it
         let model = makeModel()
         model.load()
+        XCTAssertTrue(try model.catalog.save(), "persist the bookmark before the refused file deletion")
         let machine = try XCTUnwrap(model.machines.first)
         XCTAssertThrowsError(try model.delete(machine, deleteFiles: true)) { XCTAssertEqual($0 as? BundleRemovalError, .notABundle) }
         XCTAssertTrue(FileManager.default.fileExists(atPath: bundle.appendingPathComponent("photo.jpg").path))
         XCTAssertEqual(model.machines.count, 1, "nothing changed")
+        let persisted = try PropertyListSerialization.propertyList(from: Data(contentsOf: indexURL), options: [], format: nil) as! [String: Any]
+        XCTAssertEqual((persisted["machines"] as? [Any])?.count, 1, "failed file deletion must leave the catalog record intact")
         try model.delete(machine, deleteFiles: false)
         XCTAssertTrue(model.machines.isEmpty)
         XCTAssertTrue(FileManager.default.fileExists(atPath: bundle.path))

@@ -305,17 +305,33 @@ final class LibraryModel: ObservableObject {
         guard machine.allows(.delete) else { throw BundleRemovalError.notStopped }
         if deleteFiles {
             guard Self.canDeleteFiles(of: machine) else { throw BundleRemovalError.unsupportedDurability }
-            try Self.removeBundleFiles(at: machine.entry.bundleURL)
         }
-        openedThisRun.removeAll { Self.key($0.bundleURL) == Self.key(machine.entry.bundleURL) }
+        var persisted = false
+        var filesDeleted = false
         var indexFailure: Error?
         do {
-            try catalog.remove(machine.entry)
-        } catch CatalogError.notFound {
-            // Already gone from the index: the goal is reached.
+            persisted = try catalog.remove(machine.entry) {
+                if deleteFiles {
+                    try Self.removeBundleFiles(at: machine.entry.bundleURL)
+                    filesDeleted = true
+                }
+            }
         } catch {
-            indexFailure = error // the entry is already out of the list in memory (the write is the last step of the change)
+            // For delete-with-files, only an error from the index write after the callback completed may be
+            // reported as a completed filesystem deletion. Catalog membership can be stale when this row is
+            // retained from `openedThisRun`, so it cannot distinguish a callback failure from a write failure.
+            if deleteFiles && !filesDeleted { throw error }
+            // A write error happens after Catalog has removed the entry in memory; earlier failures leave it listed. In particular, a
+            // missing entry is not success while the current in-memory catalog still has the row.
+            guard !catalog.entries.contains(where: { $0.id == machine.id }) else { throw error }
+            if let catalogError = error as? CatalogError, case .notFound = catalogError {
+                guard !deleteFiles || filesDeleted else { throw error }
+            } else {
+                indexFailure = error
+            }
         }
+        guard !catalog.entries.contains(where: { $0.id == machine.id }) else { throw CatalogError.notFound(machine.id) }
+        openedThisRun.removeAll { Self.key($0.bundleURL) == Self.key(machine.entry.bundleURL) }
         if pendingDelete?.id == machine.id { pendingDelete = nil }
         rebuild()
         if let indexFailure {
@@ -324,6 +340,11 @@ final class LibraryModel: ObservableObject {
             setBanner(
                 "\(done), но \(failure.text). При следующем запуске она может появиться снова.",
                 details: ["Что делать: \(failure.hint)", failure.details].compactMap { $0 }.joined(separator: "\n"))
+        } else if !persisted {
+            let done = deleteFiles ? "Файлы машины удалены" : "Машина убрана из списка"
+            setBanner(
+                "\(done), но изменение списка не сохранено. При следующем запуске запись может появиться снова.",
+                details: "Library.plist записан более новой версией приложения; обновите OpenDesktop.")
         }
     }
 

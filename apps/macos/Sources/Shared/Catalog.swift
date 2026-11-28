@@ -255,14 +255,17 @@ public final class Catalog {
         return result
     }
 
-    /// Removes the entry from the index. No file of the bundle is touched (the deletion of files is a separate, confirmed action).
+    /// Removes an entry from the index. `beforePersist` runs after the entry has been removed from the candidate list but before the
+    /// in-memory list or index is changed; if it throws, the catalog is untouched. This lets a caller delete a bundle while its bookmark
+    /// still resolves, without losing the index entry if file removal fails.
     @discardableResult
-    public func remove(_ entry: CatalogEntry) throws -> Bool {
+    public func remove(_ entry: CatalogEntry, beforePersist: () throws -> Void = {}) throws -> Bool {
         try mutate { slots in
             guard let index = slots.firstIndex(where: {
                 if case .entry(let candidate) = $0 { return candidate.id == entry.id } else { return false }
             }) else { throw CatalogError.notFound(entry.id) }
             slots.remove(at: index)
+            try beforePersist()
         }
     }
 
