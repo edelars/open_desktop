@@ -310,7 +310,7 @@ Report descriptor (Usage Page Generic Desktop, Usage Keyboard, Application Colle
 6. **Остановка при выходе из Boot Services.** Обработчик события группы выхода из Boot Services выполняет раздел 12.3 и восстанавливает Command.
 7. **Проверка (S7-34).** Runner вставляет HID-события в очередь ввода; приложение `echo` печатает нажатые клавиши; после выхода из Boot Services значения регистров — раздел 12.3.
 
-**Срез A (2026-11-22, `firmware/uefi/src/usb/`): перечисление и опрос, без `ConIn`.** Сделаны пункты 1–3, опрос Interrupt IN и перевод boot-отчёта в очередь `EFI_INPUT_KEY` (`hid_keyboard.rs`, Usage ID страницы 0x07, раскладка US, CapsLock, без автоповтора), остановка контроллера при выходе из Boot Services с восстановлением Command (пункт 6). Не сделаны: `ConIn`/`ConInEx` и `KEY_STATE` (пункты 4–5, срез B), запись LED при смене CapsLock (срез B; при перечислении LED = 0 записывается; допустимость повторного входа `next_key` во время трансфера — [ISSUE-647](../KNOWN_ISSUES.md#issue-647)), проверка через runner и по регистрам модели после выхода из Boot Services (пункт 7, срез C, обязательно — [ISSUE-648](../KNOWN_ISSUES.md#issue-648)). Сбой остановки при выходе печатается строкой `OD-FW xhci: stop at exit failed step=… detail=0x…`. Перед HCRST драйвер ждёт CNR = 0 (xHCI 1.2, 4.2). Решения среза, контрактом прямо не заданные:
+**Срез A (2026-11-22, `firmware/uefi/src/usb/`): перечисление и опрос, без `ConIn`.** Сделаны пункты 1–3, опрос Interrupt IN и перевод boot-отчёта в очередь `EFI_INPUT_KEY` (`hid_keyboard.rs`, Usage ID страницы 0x07, раскладка US, CapsLock, без автоповтора), остановка контроллера при выходе из Boot Services с восстановлением Command (пункт 6). Не сделаны: `ConIn`/`ConInEx` и `KEY_STATE` (пункты 4–5, срез B), запись LED при смене CapsLock (срез B; при перечислении LED = 0 записывается; допустимость повторного входа `next_key` во время трансфера — [ISSUE-647](../KNOWN_ISSUES.md#issue-647-s7-34-вызов-next_key-из-таймера-conin-во-время-управляющего-трансфера-драйвера-xhci-запись-led)), проверка через runner и по регистрам модели после выхода из Boot Services (пункт 7, срез C, обязательно — [ISSUE-648](../KNOWN_ISSUES.md#issue-648-s7-34-остановка-контроллера-при-выходе-из-boot-services-не-проверена-по-регистрам-модели)). Сбой остановки при выходе печатается строкой `OD-FW xhci: stop at exit failed step=… detail=0x…`. Перед HCRST драйвер ждёт CNR = 0 (xHCI 1.2, 4.2). Решения среза, контрактом прямо не заданные:
 
 - Перечисление идёт по портам 1.. и останавливается на первой boot-клавиатуре; устройство не-клавиатура (указатель) получает Disable Slot. Прошивка требует bMaxPacketSize0 = 64 (значение из Address Device), иначе ошибка, а не молчаливая подстановка.
 - Ожидания ограничены по времени через `stall` (виртуальные часы платы: рабочая TSC): регистры 20 мс, команда или трансфер 100 мс, сброс порта 200 мс при 50 мс контракта. Часы контроллера внутри кванта гостя стоят (раздел 14, п. 19в), поэтому каждый опрос ожидания пишет USBSTS = 0 (бит RW1C, ничего не снимает): запись в регистр xHCI заканчивает квант, плата двигает время и вызывает `service`. Без этого сброс порта не завершается.
@@ -332,7 +332,66 @@ Report descriptor (Usage Page Generic Desktop, Usage Keyboard, Application Colle
 
 ## 16. Потребители модели, тесты и API
 
-**Очередь событий ввода машины** — ограниченная (256 событий), принадлежит `od-machine`: производитель (тестовый API runner; после S10-16 — host-путь из окна, [STAGE_10.md](../plans/STAGE_10.md)) вызывает `push_input(InputEvent)`, при переполнении получает `InputQueueFull`, событие не теряется молча. Модель только потребляет очередь в `service` и не вызывает host-API ввода. Для тестов — чтение LED клавиатуры, чтение счётчиков отбрасываний/слияния и счётчика обращений к RAM. Имена API ориентировочные, фиксирует S8-42.
+**Очередь событий ввода машины** — ограниченная (256 primitive events), принадлежит `od-machine`: тестовый API runner вызывает `push_input(InputEvent)`, при переполнении получает `InputQueueFull`, событие не теряется молча. Production host path из окна после S10-16 входит через owner adapter (§16.1), который атомарно принимает logical batches и затем service-ит primitive events в эту очередь. Модель только потребляет очередь в `service` и не вызывает host-API ввода. Для тестов — чтение LED клавиатуры, чтение счётчиков отбрасываний/слияния и счётчика обращений к RAM. Имена API ориентировочные, фиксирует S8-42.
+
+### 16.1 Host input owner adapter (S10-16)
+
+Host ABI input MUST bind through one machine-owner registry entry that owns
+the exact `LoadedFirmwareBoard` produced from a firmware image and
+`FirmwareBoardConfig`. Run, display epoch and input service MUST resolve to
+that same board entry. The input endpoint receives an owner token distinct
+from display/session handles; neither existing handle may be cast or reused as
+the machine owner. The board's `xhci()` is optional: absence is reported as
+`DEVICE_NOT_PRESENT` without queue mutation; no device is created by binding.
+
+The existing 256-entry `InputEvent` queue remains a queue of primitive device
+events and its guest-visible HID reports do not change. The owner adapter MUST
+first accept a complete ABI logical record into its own finite FIFO as one
+atomic batch; `OK` means machine-owned queue ownership only. It MUST NOT
+implement the ABI by a sequence of individually fallible `push_input` calls
+whose prefix can be accepted while the logical record reports failure. Before
+materializing primitive events, the adapter MUST stage/reserve the entire
+primitive batch for that service step; on insufficient xHCI queue capacity it
+retains the logical FIFO head without appending a prefix. This requires a
+batch-capable internal queue operation or equivalent reservation owned by
+`od-machine`; this normative contract does not claim that the current
+single-event `push_input` API already provides it.
+
+The ABI's combined absolute-position plus vertical-wheel record remains one
+logical batch. Since its signed wheel field is `int32_t` and the primitive
+event is `Wheel(i8)`, the owner adapter stores the accepted delta as an `i64`
+residual and emits at most one nonzero `Wheel(i8)` chunk in `-127…127` per
+safe point. It subtracts the residual only when the primitive batch is
+accepted; it retains the FIFO head and residual on backpressure, so later
+logical records do not overtake it. Absolute position precedes the first
+wheel chunk. Horizontal pan is currently unsupported and rejects the whole
+logical record without accepting its other components.
+
+`FOCUS_LOST` is host-adapter state, not a new guest-visible xHCI event. At its
+FIFO position it snapshots all accepted held keyboard usages and pointer
+buttons, including downs still pending in the owner FIFO, and represents their
+releases as one atomic logical batch. If the full release batch cannot be
+owned, the ABI returns `QUEUE_FULL` without partial insertion or held-state
+mutation. The adapter keeps this accepted-held ledger separate from
+primitive-admitted HID state: `Buttons { mask }` is formed only from button
+edges which passed service-time epoch validation and were accepted by the
+primitive queue. A stale dropped DOWN never contributes to a later mask; when
+FOCUS_LOST reaches the FIFO head, it releases only effectively admitted
+usages and clears that primitive state. Normal endpoint unbind follows the
+same release rule. Whole-machine
+teardown instead fences calls, invalidates subordinate tokens, and discards
+machine-owned pending input with the board; it does not wait for guest release.
+
+All owner-adapter operations and xHCI service are serialized by the
+`LoadedFirmwareBoard` owner at safe points between bounded guest quanta. The
+adapter revalidates an absolute mode epoch at both admission and each later
+service attempt; a now-stale absolute component or button down is dropped
+without being restamped, preserving supported wheel/release ordering. ABI
+acceptance means only that the complete logical record is owned by the host;
+it does not mean a primitive event was serviced or a HID report was delivered
+to the guest. `GUEST_DELIVERY = 0` until a separate end-to-end implementation
+is tested. This subsection adds no code/API claim and does not change input
+wire v1 or xHCI guest-visible semantics.
 
 **Обязательные тесты S8-42** (каждый отказ контракта — отдельный тест): значения всех регистров разделов 4–7 и ширины доступа (в том числе HCIVERSION = `0x0100` и HCCPARAMS1 = `0x0800_0001` по разделу 4); BAR, MSE, BME, INTx Disable; HCRST из любого состояния; Enable/Disable Slot (включая No Slots Available, Slot Not Enabled); Address Device (BSR 0/1, каждый Parameter/Context State Error, порт не сброшен); Configure Endpoint (добавление DCI 3, отказы, DC); Evaluate Context; No Op; неподдерживаемый тип (Force Event и прочие → TRB Error); срез B — Stop Endpoint (с Transfer Event 26 или 27 перед Command Completion), Reset Endpoint, Set TR Dequeue Pointer, Reset Device (каждый отказ) и восстановление после STALL; цепочки TRB в control и Interrupt IN; CLEAR/SET_FEATURE(ENDPOINT_HALT); Link TRB и перенос cycle; кольцо событий (wrap, Event Ring Full); Port Status Change (отложенное событие, повторный сброс порта); control GET_DESCRIPTOR device/configuration/string (в том числе 0xEE) с драйвером-тестом на Rust через гостевую RAM и MMIO; interrupt IN: отчёт после события ввода; все пути раздела 12 (HSE при DMA-ошибке, буфер вне RAM, остановка при выходе из Boot Services с проверкой отсутствия обращений к RAM).
 

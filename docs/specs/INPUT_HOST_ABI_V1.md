@@ -1,11 +1,14 @@
 # Opt-in host input ABI v1
 
 **Status (2026-11-28):** normative event and operation contract for a future
-host ABI; no public C header, exported symbols, Rust adapter, or guest delivery
-is implemented. This document intentionally does not choose a Rust target API:
-the endpoint must bind to an existing machine, but the host-owned machine
-handle that reaches its optional firmware-board xHCI handle has not been
-selected (see [ISSUE-721](../KNOWN_ISSUES.md#issue-721)).
+host ABI; the machine-owner binding is now selected at the architecture level,
+but no public C header, exported symbols, Rust adapter, owner registry, or guest
+delivery is implemented. The owner entry MUST retain the exact
+`LoadedFirmwareBoard` returned by `load_firmware_image(image, &config)` and
+delegate run, display and input operations to that same entry. Input binding
+uses a distinct opaque machine-owner token, not a display or CPU-session
+handle. Logical batch queuing and conversion to the existing xHCI primitive
+queue remain unimplemented under [ISSUE-721](../KNOWN_ISSUES.md#issue-721).
 S10-16 remains partial/open and `GUEST_DELIVERY = 0`.
 
 This is a separate opt-in ABI. It does not extend or reinterpret
@@ -18,9 +21,9 @@ v1 wire format remains unchanged and is not silently translated or retried as
 v2. An adapter from wire v1 to this ABI requires a separate explicit contract.
 
 The words MUST, MUST NOT, SHOULD, and MAY are normative within the scope below.
-Function symbol spellings and the machine-handle parameter are deferred until
-the target binding blocker is resolved; this specification does not define a
-new machine API or Rust function.
+Function symbol spellings and C declarations remain deferred to implementation;
+this specification does not define a new Rust function or alter existing ABI
+headers.
 
 ## 1. Identification and opt-in
 
@@ -28,7 +31,8 @@ new machine API or Rust function.
   opaque equality token, not an arithmetic version or a socket protocol
   version. A client MUST require exact equality before binding or submitting.
 - Capability bit `OD_INPUT_CAP_HID_EVENT_QUEUE_V1 = UINT64_C(1) << 0` means the
-  implementation supports the event layout and single-record queue contract
+  implementation supports the event layout and atomic logical-record batch
+  admission contract
   in this document. It does not mean a machine has an xHCI controller, that a
   guest has configured a HID endpoint, or that an event reached a guest.
 - All other capability bits MUST be zero in v1. A missing required bit, a
@@ -41,34 +45,55 @@ new machine API or Rust function.
 
 ## 2. Target binding and lifetime
 
-The ABI binds an endpoint to one already-created machine owned by the caller.
-Binding MUST NOT create, reset, run, stop, or destroy that machine. The opaque
-input endpoint is subordinate to that exact machine and MUST be invalidated
-before its machine or firmware-board owner is destroyed. Normal endpoint
-unbind while the machine remains alive follows the graceful-release rule
-below. Whole-machine owner teardown is a separate operation: it first stops
-and fences further endpoint calls, invalidates all endpoint tokens, and
-discards the machine-owned pending input queue together with the machine. It
-does not wait for a device queue to drain or require guest `FOCUS_LOST`
-delivery; no guest-release claim is made for a machine being destroyed.
-Destroying only the input endpoint MUST NOT stop or destroy the machine. At
-most one input endpoint may be bound to a machine at a time so one ordered
-producer owns its input queue.
+The machine-owner entry is created by the machine creation path after
+`od_machine::load_firmware_image(image, &FirmwareBoardConfig)` returns one
+`LoadedFirmwareBoard`. The entry exclusively owns that exact board for its
+lifetime. The run loop, display reads/state and input endpoint MUST all resolve
+through that one owner entry; an operation MUST NOT reload or clone a second
+board. The entry uses the board's existing run operations, `display()` /
+`read_display_frame_into()` surface, and optional `xhci()` handle. The
+authoritative display mode and `mode_change_count` MUST be read from that same
+board. This selects the Rust owner object, not a public symbol or C struct;
+those declarations remain future implementation work.
 
-The endpoint handle representation is a fixed-width opaque `uint64_t` token;
-zero is invalid. Tokens are process-local and MUST be validated through an
-owned handle registry, never interpreted as pointers. Zero is
+The C-facing machine-owner token is a process-local opaque registry token
+distinct from every display ABI handle, CPU-session ABI handle, and input
+endpoint token. A caller MUST NOT cast, reinterpret, or reuse a display/session
+handle as a machine-owner token. Display and input capabilities used together
+for this firmware-backed machine MUST be derived from the same owner entry;
+standalone display/session ABI objects remain separate machines and cannot be
+used as this input target.
+
+Binding an input endpoint MUST NOT create, reset, run, stop, or destroy the
+machine. It attaches a subordinate endpoint to that exact owner entry. The
+board's xHCI/HID device is optional: binding may succeed when it is absent,
+endpoint query reports absence, and submission returns `DEVICE_NOT_PRESENT`
+without queue or held-state mutation. The endpoint MUST be invalidated before
+its owner board is destroyed. Normal endpoint unbind while the machine remains
+alive follows the graceful-release rule below. Whole-machine teardown is a
+separate owner operation: it first fences run and endpoint calls, invalidates
+all subordinate tokens, and discards owner and device pending input with the
+machine. It MUST NOT wait for xHCI queue drain or guest `FOCUS_LOST` delivery;
+no guest-release claim is made for a machine being destroyed. Destroying only
+the endpoint MUST NOT stop or destroy the machine. At most one input endpoint
+may be bound to one owner entry at a time, so it remains the single ordered
+producer for that machine.
+
+The input endpoint handle representation is a fixed-width opaque `uint64_t`
+token; zero is invalid. The machine-owner token is a separate opaque registry
+token. Both are process-local and MUST be validated through their owning
+registries, never interpreted as pointers. Zero is
 `INVALID_ARGUMENT`; an unknown, fabricated, or already-destroyed nonzero token
 is `INVALID_HANDLE`. Tokens MUST NOT be reused during one process lifetime.
-The machine-handle C type and Rust adapter are intentionally unspecified:
-current `od-host` display and CPU-session handles are separate contracts, and
-this specification does not declare either to be a general machine handle.
+The future C type spelling and Rust registry adapter are not specified here;
+the semantic target is the unique owner entry for one `LoadedFirmwareBoard`,
+not either existing display or CPU-session handle.
 
 The only operations specified here are: query ABI identifier/capabilities;
-bind/unbind an endpoint to an existing machine; query endpoint device
-presence; and try to submit one event. Their exported C symbol names and
-machine-handle parameter MUST be assigned together with the Rust target
-binding. No symbols are implied to exist by this document.
+bind/unbind an endpoint to an existing machine-owner token; query endpoint
+device presence; and try to submit one logical event batch. Exported C symbol
+names and declarations remain implementation work. No symbols are implied to
+exist by this document.
 
 Unbind MUST release all keys and pointer buttons currently accepted through
 the endpoint before invalidating it. It does so by atomically accepting one
@@ -135,10 +160,11 @@ including zero reserved bits. `HID_DEVICE_PRESENT` means the bound machine has
 the modeled keyboard and absolute-pointer devices attached to its xHCI
 controller; it does not mean their interrupt endpoints are configured or
 active. Flag bit 1 is `DISPLAY_MODE_ACTIVE`; other bits are reserved zero. The
-mode epoch is sampled from the same bound machine's display-mode owner and is
-the authoritative epoch for input validation. The C/Rust binding must tie the
-input endpoint to that owner as well as the XHCI input handle; that selection
-remains blocked by ISSUE-721.
+mode epoch is sampled from the same bound machine-owner entry's
+`LoadedFirmwareBoard` display and is the authoritative epoch for input
+validation. The implementation MUST resolve both this display source and the
+optional XHCI input handle through that same owner token; the registry and
+adapter remain unimplemented under ISSUE-721.
 
 ## 4. Event values
 
@@ -151,7 +177,7 @@ units.
 | Kind | Fields and validity |
 |---|---|
 | `KEY` | `usage_page = 0x07`; `usage` is one of the keyboard usages admitted by [INPUT_TRANSPORT_V1 §6.1](../../protocols/control/INPUT_TRANSPORT_V1.md#61-допустимые-usage); `value` is exactly 0 (up) or 1 (down). Epoch, flags, absolute coordinates, wheel and pan are zero. |
-| `POINTER_MOTION` | `flags` is either 0 or `ABS_VALID = 1`. With `ABS_VALID`, `DISPLAY_MODE_ACTIVE` MUST be set, `mode_epoch` MUST equal `current_mode_epoch`, and both coordinates are HID values `0…32767`; this absolute update may be combined with wheel/pan. Without it, epoch and coordinates are zero and at least one of wheel/pan is nonzero. Relative `dx`/`dy` do not exist. `pan != 0` is unsupported by the current modeled pointer and returns `UNSUPPORTED_EVENT` without side effects. For a combined record, VMHost may remove only `pan` and retry the remaining supported absolute/wheel fields; a pan-only record is dropped. |
+| `POINTER_MOTION` | `flags` is either 0 or `ABS_VALID = 1`. With `ABS_VALID`, `DISPLAY_MODE_ACTIVE` MUST be set, `mode_epoch` MUST equal `current_mode_epoch`, and both coordinates are HID values `0…32767`; this absolute update may be combined with vertical wheel. Without it, epoch and coordinates are zero and vertical wheel is nonzero. Relative `dx`/`dy` do not exist. Any `pan != 0` is unsupported by the current modeled pointer and returns `UNSUPPORTED_EVENT` for the whole record without accepting its absolute or wheel components. |
 | `BUTTON` | `usage_page = 0x09`, `usage` is button 1, 2, or 3, and `value` is 0 (up) or 1 (down). For down, `DISPLAY_MODE_ACTIVE` MUST be set and `mode_epoch` MUST equal `current_mode_epoch`; for up the epoch is zero. Other fields are zero. Wire v2 button `USAGE` has no epoch field: VMHost derives this ABI field from the most recent accepted absolute position, and only if that position still matches the current epoch. The endpoint MUST track the latest accepted absolute epoch; a mode change invalidates that eligibility until another valid absolute event is accepted. A down is accepted only after an absolute position for the same current epoch has already been accepted. Up is permitted outside the viewport and after mode changes so a held button can always be released. |
 | `FOCUS_LOST` | `flags`, epoch, usage fields, value, coordinates, wheel and pan are zero. Acceptance releases every held key and pointer button and clears pointer-position eligibility for subsequent downs. The release is one atomic queue operation: partial release batches MUST NOT be reported as accepted. |
 
@@ -163,8 +189,9 @@ IDs, never macOS keycodes or PS/2 scancodes.
 ## 5. Queue result and epoch rules
 
 The submit operation is nonblocking and attempts to transfer exactly one
-validated record into the bound machine's bounded input queue. Result values
-are fixed:
+validated logical record into the bound owner's bounded FIFO of input batches.
+The logical record is the atomic admission unit; it may later expand into
+multiple primitive `InputEvent` values. Result values are fixed:
 
 | Value | Name | Meaning |
 |---:|---|---|
@@ -183,39 +210,96 @@ On `QUEUE_FULL`, the call MUST NOT consume, mutate, partially apply, or retain
 the record. The VMHost consumer keeps that record at the head of its queue and
 retries the same record later. Before every submit attempt, including the
 initial call and each retry, VMHost MUST revalidate any `mode_epoch`; it MUST
-NOT refresh an old epoch by stamping the new mode onto the old coordinates.
-The ABI implementation MUST independently compare absolute positions against
-the authoritative current mode epoch at the same machine safe point, so a
-mode change racing past VMHost's precheck returns `STALE_EVENT` without queue
+NOT refresh an old epoch by stamping the new mode onto old coordinates. The
+ABI implementation MUST independently compare absolute positions against the
+authoritative current mode epoch at the same machine safe point, so a mode
+change racing past VMHost's precheck returns `STALE_EVENT` without queue
 mutation. If the absolute component is stale, the consumer drops that
-component while retaining wheel if present; an empty motion is then dropped.
-A stale button down is dropped. `BUTTON` DOWN with no previously accepted
-absolute position from the current epoch also returns `STALE_EVENT` without
-mutation. Button up and `FOCUS_LOST` are never discarded solely because the
-pointer left the viewport or the mode changed. Queue-full retries preserve
-FIFO order and do not permit later records to overtake the head.
+component while retaining a supported wheel component; an empty motion is
+then dropped. A stale button down is dropped. `BUTTON` DOWN with no previously
+accepted absolute position from the current epoch also returns `STALE_EVENT`
+without mutation. Button up and `FOCUS_LOST` are never discarded solely
+because the pointer left the viewport or the mode changed. Queue-full retries
+preserve FIFO order and do not permit later records to overtake the head.
+The owner adapter MUST repeat the mode/epoch check at each safe-point service
+attempt for already accepted batches too: discard a now-stale absolute
+component (retaining supported vertical wheel), discard a stale button down,
+and never restamp old coordinates. It MUST preserve FIFO order for all
+remaining components and release batches.
+
+The owner adapter MUST stage a complete logical batch before accepting it. A
+combined absolute-position plus wheel record is one batch; it MUST NOT report
+`OK` after queueing only the position or only the wheel component. `FOCUS_LOST`
+captures the complete set of currently accepted held key/button usages at its
+FIFO position and enqueues the matching releases as one batch. If the bounded
+owner batch queue cannot own the entire batch, return `QUEUE_FULL` with no
+partial queue insertion and no change to accepted held-state or pointer
+eligibility. The owner batch queue MUST be finite. The implementation MUST
+reserve all required staging capacity before committing a batch, even though
+its later service into the xHCI primitive queue may span several safe points.
+
+The owner MUST keep separate logical accepted-held state and primitive-admitted
+HID state. The former follows ABI acceptance order and supplies the immutable
+`FOCUS_LOST` snapshot, including accepted downs that have not reached xHCI yet.
+For the pointer, the latter is the button mask built only from button edges
+that passed service-time epoch validation and were successfully admitted to
+the primitive xHCI queue. The adapter MUST derive each `Buttons { mask }` value
+from this primitive-admitted state, not from the logical accepted-held set.
+A `DOWN` dropped as stale MUST NOT enter the primitive mask or be revived by a
+later button edge in another mode epoch. At the queued `FOCUS_LOST` position,
+the adapter releases only usages effectively admitted before it, clears the
+primitive-admitted keys/buttons and pointer eligibility, and then services
+later records. This keeps full-mask button events from resurrecting a stale
+press while preserving the accepted-order focus-loss snapshot.
+
+Wheel is signed `int32_t` in this ABI and `i8` in the current primitive
+`InputEvent`. The adapter MUST retain each accepted wheel delta as an `i64`
+residual owned by its logical batch and emit only nonzero `Wheel(i8)` chunks in
+the range `-127…127` at bounded service points. It MUST emit at most one wheel
+chunk for a batch at one safe point; subtract only after the primitive event is
+accepted, and retain the signed remainder at the FIFO head on backpressure.
+Later batches MUST NOT overtake a wheel residual. The temporary residual does
+not expand into an unbounded number of queued primitive events and MUST stay
+within the finite owner batch queue. A combined absolute position precedes its
+wheel chunks. Unsupported nonzero pan returns `UNSUPPORTED_EVENT` for the
+whole logical record without accepting its supported components. No partial
+acceptance is permitted.
+
+`FOCUS_LOST` releases all usages accepted before its FIFO position, including
+usages whose DOWN records are still in the owner queue. It snapshots those
+usages once, stages the release batch atomically, then clears logical held
+state and pointer-position eligibility only when that batch is accepted. If
+capacity is unavailable it returns `QUEUE_FULL` and leaves state unchanged.
+Normal unbind uses the same atomic release rule; whole-owner destruction uses
+the separate invalidation path in §2.
 
 `STALE_EVENT`, `DEVICE_NOT_PRESENT`, and `UNSUPPORTED_EVENT` have no side
 effects and are not retried unchanged. For `STALE_EVENT`, VMHost removes the
 stale absolute component or stale button down as above, preserving a supported
-wheel component if present. `UNSUPPORTED_EVENT` for a combined motion permits
-VMHost to remove only the unsupported pan field and retry the remaining
-supported fields; otherwise it records the condition and drops the unsupported
-record rather than pinning the queue head forever. Device absence is not
-retryable. Device v1 has no hotplug; this status MUST NOT be used to imply
-future hotplug support. The queue remains bounded in every state.
+vertical-wheel component if present. `UNSUPPORTED_EVENT` for any record with
+nonzero pan rejects the complete logical record; VMHost records and drops it
+rather than partially applying it or pinning the queue head forever. Device
+absence is not retryable. Device v1 has no hotplug; this status MUST NOT be
+used to imply future hotplug support. The queue remains bounded in every
+state.
 `GUEST_DELIVERY` remains zero until a separately accepted implementation
 proves end-to-end device/report delivery.
 
 ## 6. Threading, safe points, and failure containment
 
-Version/capability queries MAY be called from any thread. Binding, device
-query, submit, and unbind are serialized by the single VMHost machine-owner
-thread at a safe point between guest quanta. Calls MUST NOT execute guest
-instructions, block waiting for a guest, call back into Swift, or retain
-caller-owned pointers. They enqueue owned values; the machine services xHCI
-between guest quanta according to its device contract. The ABI endpoint does
-not own the machine's run loop or stop policy.
+Version/capability queries MAY be called from any thread. Machine creation
+loads one board from its firmware image/config, registers that `LoadedFirmwareBoard`
+under the distinct owner token, and gives its owner thread exclusive mutable
+access. The same owner thread runs bounded guest quanta, reads display state,
+validates mode epochs, and services input batches at safe points between
+quanta. Binding, device query, submit, normal unbind, display operations, and
+run operations are serialized through that entry. Concurrent or out-of-owner
+operations return `BUSY` without state mutation; they MUST NOT touch cloned
+device handles around the owner ordering. Calls MUST NOT execute guest
+instructions beyond the caller's scheduled bounded run, wait for guest
+progress, call back into Swift, or retain caller-owned pointers. The owner
+services the optional xHCI controller between guest quanta. Input endpoints do
+not own the board's run loop or stop policy.
 
 Invalid handles are checked without dereferencing their opaque representation.
 A Rust panic MUST NOT unwind through C. An internal panic/error maps to
@@ -229,13 +313,13 @@ a caller contract violation and is not promised to be safely detectable.
 - The current app sender selects input transport v2 and the VMHost consumer
   ends at its bounded queue. Wire-v1 remains available to existing callers and
   unchanged; it is not a silent fallback for this ABI.
-- `od-machine` has an xHCI `InputEvent` queue and a board accessor for its
-  optional `XhciHandle`, but the C ABI has no selected existing machine handle
-  that can bind to that board-owned handle or authoritative display epoch.
-  Existing `InputEvent` also cannot atomically represent this ABI's combined
-  absolute+wide-wheel record or `FOCUS_LOST`; the target adapter must batch,
-  split wheel reports, and release held usages atomically. These binding and
-  conversion requirements remain open under ISSUE-721.
+- The machine-owner target is selected as one owner-registry entry containing
+  the exact `LoadedFirmwareBoard` returned by `load_firmware_image`; display
+  state and optional xHCI are obtained from that same board. The entry/token
+  and adapter are not implemented. Existing `InputEvent` is a one-event
+  primitive with `Wheel(i8)` and has no `FOCUS_LOST`; implementing the bounded
+  atomic logical-batch queue, wide-wheel residual service, and held-usage
+  release adapter remains open under ISSUE-721.
 - No header or Rust implementation is part of this docs slice. No C ABI →
   xHCI → guest report path has been implemented or verified. `GUEST_DELIVERY =
   0`; S10-16 remains partial/open.
