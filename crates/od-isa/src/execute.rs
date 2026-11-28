@@ -30811,6 +30811,13 @@ pub fn run_with_cpl3_profile_set(
     }
 }
 
+/// ADR-0023 slice C5b: whether `instruction` is one of the forms the CPL3 entry runs one iteration
+/// per budget unit until slice C2b (ADR-0023 decision 3, [`cpl3_rep_string_shape`]); the turbo
+/// engine leaves them to that entry. Slice C2b removes it with the budgeted path.
+pub fn cpl3_rep_string_form(instruction: &long_decode::Instruction) -> bool {
+    cpl3_rep_string_shape(instruction).is_some()
+}
+
 /// Only the traced forward forms with 64-bit addresses enter the budgeted CPL3 path.
 fn cpl3_rep_string_shape(instruction: &long_decode::Instruction) -> Option<(OperandSize, bool)> {
     if instruction.opcode.map != OpcodeMap::Primary

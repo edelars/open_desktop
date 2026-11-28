@@ -339,32 +339,49 @@ const _: () = assert!(std::mem::offset_of!(TurboCtx, cmp_b) == CTX_CMP_B as usiz
 /// key of the code cache (`blocks`, `singles`, `crossings`), computed once per run by the set loop
 /// from the state; the engine has no field "current mode" (no global CPL state). A function of the
 /// translation context's [`SlotKey`] (CPL and AC there, CR0.AM in the walker snapshot): the lookup
-/// table of a context holds code of one mode only. Slice C5b adds `User` (templates at CPL3).
+/// table of a context holds code of one mode only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum CodeMode {
     /// CPL0: every template of `jit::plan`.
     Supervisor,
-    /// CPL3 without templates (slice C5a): the engine decodes, keeps the code pages and the
-    /// tables watched and hands the general step its decode; it runs no generated instruction.
+    /// CPL3 with the templates of the operations whose semantics do not depend on the CPL (slice
+    /// C5b, `jit::plan_for`): no CPL check in generated code, the rights are those of the CPL3
+    /// translation context.
+    User,
+    /// CPL3 with CR0.AM = 1 and RFLAGS.AC = 1 (ADR-0023 decision 7, "alignment": the templates do
+    /// not check alignment): no generated code; the engine decodes, keeps the code pages and the
+    /// tables watched and hands the general step its decode (slice C5a).
     UserNoCode,
 }
 
 impl CodeMode {
     /// Every mode (the code of a written page is dropped for each).
-    pub(crate) const ALL: [CodeMode; 2] = [CodeMode::Supervisor, CodeMode::UserNoCode];
+    pub(crate) const ALL: [CodeMode; 3] =
+        [CodeMode::Supervisor, CodeMode::User, CodeMode::UserNoCode];
 
-    /// The mode of a run from `state` under `set`: CPL0 `Supervisor`; CPL3 `UserNoCode` only when
-    /// the CPL3 entry admits the state with the set (`od_isa::execute::cpl3_entry_admits`: CS.L = 1,
-    /// DPL 3, the caches, RPL SS 3, the cells of the set), otherwise `None`: the entry refuses before
-    /// any fetch, so the engine must not walk, decode or watch either (review F1); CPL 1 and 2 `None`
-    /// (not reachable: the CPL0 entry refuses RPL 1 and 2). With `None` the engine does not run.
+    /// The mode of a run from `state` under `set` with the walker snapshot `paging`: CPL0
+    /// `Supervisor`; CPL3 only when the CPL3 entry admits the state with the set
+    /// (`od_isa::execute::cpl3_entry_admits`: CS.L = 1, DPL 3, the caches, RPL SS 3, the cells of
+    /// the set) — `UserNoCode` with CR0.AM = 1 (`paging`) and RFLAGS.AC = 1, `User` otherwise;
+    /// without the admission `None`: the entry refuses before any fetch, so the engine must not
+    /// walk, decode or watch either (review F1); CPL 1 and 2 `None` (not reachable: the CPL0 entry
+    /// refuses RPL 1 and 2). With `None` the engine does not run.
     pub(crate) fn of(
         state: &LongModeState,
         set: &od_isa::execute::Cpl0ProfileSet<'_>,
+        paging: &Long64ProbeConfig,
     ) -> Option<CodeMode> {
+        const CR0_AM: u64 = 1 << 18;
+        const RFLAGS_AC: u64 = 1 << 18;
         match cpl_of(state) {
             0 => Some(CodeMode::Supervisor),
-            3 if od_isa::execute::cpl3_entry_admits(state, set) => Some(CodeMode::UserNoCode),
+            3 if od_isa::execute::cpl3_entry_admits(state, set) => Some(
+                if paging.cr0() & CR0_AM != 0 && state.rflags & RFLAGS_AC != 0 {
+                    CodeMode::UserNoCode
+                } else {
+                    CodeMode::User
+                },
+            ),
             _ => None,
         }
     }
@@ -699,6 +716,10 @@ pub struct TurboStats {
     pub rom_reads: u64,
     /// S7-32: REPE CMPS executions of generated code (`cmps_helper`).
     pub cmps_calls: u64,
+    /// ADR-0023 slice C5b: the runs of a CPL3 code mode and the instructions they retired (in
+    /// generated code; diagnostics of `--turbo-stats` only).
+    pub cpl3_runs: u64,
+    pub cpl3_retired: u64,
 }
 
 impl TurboEngine {
@@ -1596,13 +1617,14 @@ impl TurboEngine {
         let reason = match instruction {
             _ if no_code => SlowReason::NoCode,
             None => SlowReason::NoCode,
-            // A CPL3 form without generated code is classified as at CPL0: whether a template
-            // exists for it (slice C5a; the profile line carries the CPL and the operation).
+            // A form of a CPL3 run without generated code (CR0.AM and RFLAGS.AC) is classified as
+            // in a `User` run: whether a CPL3 template exists for it (its stub is `no-code`); the
+            // profile line carries the CPL and the operation.
             Some(instruction)
                 if !jit::admitted(
                     &instruction,
                     match env.mode {
-                        CodeMode::UserNoCode => CodeMode::Supervisor,
+                        CodeMode::UserNoCode => CodeMode::User,
                         mode => mode,
                     },
                 ) =>
@@ -1851,6 +1873,10 @@ impl TurboEngine {
             }
         }
         self.stats.retired += retired;
+        if env.mode != CodeMode::Supervisor {
+            self.stats.cpl3_runs += 1;
+            self.stats.cpl3_retired += retired;
+        }
         TurboOutcome { retired, exit }
     }
 
@@ -2828,6 +2854,8 @@ unsafe extern "C" fn rdtsc_helper(
     let ctx = unsafe { &mut *ctx };
     let env = unsafe { &mut *ctx.env };
     let state = unsafe { &mut *state };
+    // ADR-0023 slice C5b: RDTSC has no template at CPL3 (class `Cr4Gated`).
+    debug_assert!(env.cpl == 0, "a turbo RDTSC at CPL{}", env.cpl);
     let Some(source) = env.rdtsc else {
         return -3;
     };

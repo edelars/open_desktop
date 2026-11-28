@@ -3368,11 +3368,11 @@ fn run_cpl0_set_loop_impl<
                 Some(polled) => polled.is_some(),
             };
             let in_shadow = crate::turbo::admits_in_shadow(state);
-            // ADR-0023 slice C5a: the engine runs CPL0 and CPL3 (the code mode of the run, a key of
-            // its code; CPL 1 and 2 and a CPL3 state the CPL3 entry refuses have none and leave the
-            // engine out).
+            // ADR-0023 slices C5a, C5b: the engine runs CPL0 and CPL3 (the code mode of the run, a
+            // key of its code: templates at CPL3 except with CR0.AM and RFLAGS.AC; CPL 1 and 2 and
+            // a CPL3 state the CPL3 entry refuses have none and leave the engine out).
             if turbo_force_slow != Some(state.rip)
-                && let Some(mode) = crate::turbo::CodeMode::of(state, set)
+                && let Some(mode) = crate::turbo::CodeMode::of(state, set, &paging)
                 && (crate::turbo::admits(state) || in_shadow)
             {
                 let masked = polled
@@ -3456,24 +3456,27 @@ fn run_cpl0_set_loop_impl<
                 );
                 mmio_written |= io.mmio_written();
                 drop(io);
-                // C5a: no generated code at CPL3 (slice C5b counts its retirements in
-                // `cpl3_retired`).
-                debug_assert!(
-                    !cpl3 || outcome.retired == 0,
-                    "turbo retired {} CPL3 instructions at {:#x}",
-                    outcome.retired,
-                    state.rip
-                );
                 if in_shadow && outcome.retired == 1 {
                     state.sti_shadow = Some(od_isa::StiShadow::Clear);
                 }
                 instructions_executed += outcome.retired;
+                // ADR-0023 slice C5b: a run keeps the CPL and RFLAGS.AC it starts with, so a run
+                // that starts at CPL3 retires CPL3 instructions only: whatever can change the CPL or
+                // AC (`SYSCALL`, `INT n`, `IRETQ`, `POPF`, an exception) has no template and is a
+                // general step, the generated code exits before it.
+                if cpl3 {
+                    cpl3_retired += outcome.retired;
+                }
                 if outcome.retired > 0 {
                     *deliveries_without_retirement = 0;
                 }
                 match outcome.exit {
                     crate::turbo::TurboExit::Budget => continue,
                     crate::turbo::TurboExit::Rdtsc => {
+                        // This path retires the RDTSC itself without counting `cpl3_retired`: the
+                        // engine stops at an RDTSC only at CPL0 (no template at CPL3, class
+                        // `Cr4Gated`).
+                        debug_assert!(!cpl3, "a turbo RDTSC exit at CPL3 at {:#x}", state.rip);
                         if outcome.retired == 0
                             && let Some(source) = rdtsc.as_mut()
                         {
@@ -3662,8 +3665,8 @@ fn run_cpl0_set_loop_impl<
         memory.capture_page_fault_trace = execution_observations.is_some();
         memory.descriptor_gate = split_gate;
         if let Some(hook) = turbo.as_mut() {
-            // ADR-0023 slice C5a: the engine runs CPL3 too (without generated code until C5b) and
-            // hands the step its decode; the decoder does not depend on the CPL.
+            // ADR-0023 slice C5a: the engine runs CPL3 too and hands the step its decode of an
+            // instruction without generated code; the decoder does not depend on the CPL.
             memory.turbo_insn = hook.engine.take_slow_decode(instruction_rip);
             memory.turbo_tlb = Some(hook.engine.tlbs());
         }

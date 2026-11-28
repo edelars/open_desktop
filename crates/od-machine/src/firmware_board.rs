@@ -11244,10 +11244,10 @@ mod tests {
     /// general step — exit, state, COM1 and `cpl3_retired` — over forms the allow-list refused before
     /// C2a: `mov rbx, rcx` (ISSUE-719), `add [rsp-0x40], eax`, `lock xadd [rsp-0x48], eax`, `movups
     /// [rsp-0x60], xmm0`, `mov rax, gs:[0x30]` (the TEB load of ntdll), a loop of `dec ecx; jnz`, and a
-    /// `wrmsr` (#GP(0) at CPL3, the end of the run without an IDT). ADR-0023 slice C5a: the turbo
-    /// engine runs CPL3 too, without generated code until slice C5b: it decodes every instruction
-    /// and the general step runs it with that decode; the test pins that a CPL3 phase under the
-    /// turbo hook equals the general step and that the engine ran there (runs, no retirements).
+    /// `wrmsr` (#GP(0) at CPL3, the end of the run without an IDT). ADR-0023 slices C5a, C5b: the
+    /// turbo engine runs CPL3 in generated code (the templates of class `Neutral`) and hands the
+    /// general step its decode of the rest (`wrmsr`); the test pins that a CPL3 phase under the
+    /// turbo hook equals the general step and that the engine retired CPL3 instructions there.
     /// The `SYSCALL`/`SYSRETQ` round trip of the plan needs a kernel this helper does not have (the
     /// CPL0 phases are the slice T test).
     #[test]
@@ -11293,11 +11293,21 @@ mod tests {
             );
             return;
         };
-        // The phase has no CPL0 instruction: every run of the engine was a CPL3 one, at least one
-        // before each of the 98 retired instructions and the `wrmsr`; none ran generated code
-        // (slice C5a; slice C5b turns this into retirements at CPL3).
-        assert!(engine.stats.runs >= 2 + 16 * 6 + 1, "{:?}", engine.stats);
-        assert_eq!(engine.stats.retired, 0, "{:?}", engine.stats);
+        // The phase has no CPL0 instruction: every run of the engine was a CPL3 one, and its
+        // generated code retired CPL3 instructions (slice C5b), all of them counted in
+        // `cpl3_retired` above (equal to the general step's).
+        assert!(engine.stats.runs > 0, "{:?}", engine.stats);
+        assert_eq!(
+            engine.stats.cpl3_runs, engine.stats.runs,
+            "{:?}",
+            engine.stats
+        );
+        assert!(engine.stats.cpl3_retired > 0, "{:?}", engine.stats);
+        assert_eq!(
+            engine.stats.cpl3_retired, engine.stats.retired,
+            "{:?}",
+            engine.stats
+        );
     }
 
     /// S7-32 slice T: the Windows set lets the bare `RDMSR` reach the step at CPL3 (the privilege

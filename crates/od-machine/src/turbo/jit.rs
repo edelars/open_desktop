@@ -998,12 +998,20 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
     }
 }
 
-/// The plan of `insn` for code of `mode` (ADR-0023 decision 7): the templates at CPL0; none at
-/// CPL3 until slice C5b (`UserNoCode`: the engine only decodes there and leaves every instruction
-/// to the general step).
+/// The plan of `insn` for code of `mode` (ADR-0023 decision 7): every template at CPL0; at CPL3
+/// (`User`, slice C5b) only those of class `Neutral` (`od_isa::cpl3_class`: the semantics do not
+/// depend on the CPL, explicit accesses take the rights of the context, which are the rights of
+/// the CPL3 translation context) — no template with a CPL0 rule (`CLI`, `STI`, `INVLPG`, `RDTSC`)
+/// — and none of the REP strings the CPL3 entry runs one iteration per budget unit until slice
+/// C2b (`od_isa::execute::cpl3_rep_string_form`, decision 3); none with CR0.AM and RFLAGS.AC
+/// (`UserNoCode`: the templates do not check alignment).
 fn plan_for(insn: &Instruction, mode: CodeMode) -> Option<Plan> {
     match mode {
         CodeMode::Supervisor => plan(insn),
+        CodeMode::User => plan(insn).filter(|_| {
+            od_isa::cpl3_class(&insn.operation) == od_isa::Cpl3Class::Neutral
+                && !od_isa::execute::cpl3_rep_string_form(insn)
+        }),
         CodeMode::UserNoCode => None,
     }
 }

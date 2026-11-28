@@ -273,6 +273,51 @@ struct Machine {
     /// ADR-0023 slice C5a: the set has the user-mode member (the CPL3 entry), see
     /// [`Machine::user`].
     user: bool,
+    /// ADR-0023 slice C5b: the set has the SYSCALL member and these MSR cells, see
+    /// [`Machine::syscall`].
+    msrs: Option<Msrs>,
+}
+
+/// ADR-0023 slice C5b: the guest MSR cells of the SYSCALL member (EFER, STAR, LSTAR, FMASK) and
+/// IA32_KERNEL_GS_BASE (`SWAPGS` exchanges it with the GS base), carried between calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Msrs {
+    efer: u64,
+    star: u64,
+    lstar: u64,
+    mask: u64,
+    kernel_gs_base: u64,
+}
+
+/// The cells of [`Msrs`] for one call of the set loop.
+struct MsrCells {
+    efer: std::cell::Cell<u64>,
+    star: std::cell::Cell<u64>,
+    lstar: std::cell::Cell<u64>,
+    mask: std::cell::Cell<u64>,
+    kernel_gs_base: std::cell::Cell<u64>,
+}
+
+impl MsrCells {
+    fn new(msrs: Msrs) -> Self {
+        Self {
+            efer: msrs.efer.into(),
+            star: msrs.star.into(),
+            lstar: msrs.lstar.into(),
+            mask: msrs.mask.into(),
+            kernel_gs_base: msrs.kernel_gs_base.into(),
+        }
+    }
+
+    fn values(&self) -> Msrs {
+        Msrs {
+            efer: self.efer.get(),
+            star: self.star.get(),
+            lstar: self.lstar.get(),
+            mask: self.mask.get(),
+            kernel_gs_base: self.kernel_gs_base.get(),
+        }
+    }
 }
 
 /// The interrupt source of a case and the counters of its hook.
@@ -513,7 +558,24 @@ impl Machine {
             device_accesses,
             fp: None,
             user: false,
+            msrs: None,
         }
+    }
+
+    /// ADR-0023 slice C5b: the set gets the SYSCALL member with its cells: EFER.SCE (also in the
+    /// walker's EFER), STAR (`SYSCALL` to CS `0x08`/SS `0x10`, `SYSRETQ` to CS `0x33`/SS `0x2b`),
+    /// LSTAR `lstar`, FMASK TF | IF | DF | NT (as Windows), and IA32_KERNEL_GS_BASE
+    /// `kernel_gs_base` (`SWAPGS`).
+    fn syscall(&mut self, lstar: u64, kernel_gs_base: u64) {
+        const SCE: u64 = 1;
+        self.efer |= SCE;
+        self.msrs = Some(Msrs {
+            efer: self.efer,
+            star: (0x20 << 48) | (0x08 << 32),
+            lstar,
+            mask: 0x4700,
+            kernel_gs_base,
+        });
     }
 
     /// ADR-0023 slice C5a: the machine of `new` at CPL3. U = 1 in every present entry of both
@@ -639,11 +701,12 @@ impl Machine {
 const FP_CPUID: od_isa::cpuid::CpuidProfile = od_isa::cpuid::CpuidProfile::X8664V1Stage4A;
 
 /// The CPL0 set of the tests: the members the board's unified loop has for these programs, the FP
-/// member over `fp` when given, and with `user` the user-mode member (the CPL3 entry, ADR-0023
-/// slice C5a).
+/// member over `fp` when given, with `user` the user-mode member (the CPL3 entry, ADR-0023 slice
+/// C5a), with `msrs` the SYSCALL member and its cells (slice C5b).
 fn with_set<R>(
     fp: Option<&RefCell<GuestFpState>>,
     user: bool,
+    msrs: Option<&MsrCells>,
     f: impl FnOnce(&Cpl0ProfileSet<'_>) -> R,
 ) -> R {
     let (cli, sti, halt) = (
@@ -663,6 +726,16 @@ fn with_set<R>(
         None => set,
     };
     let set = if user { set.with_user_mode() } else { set };
+    let set = match msrs {
+        Some(cells) => set
+            .with_syscall()
+            .with_msr_efer_write(&cells.efer)
+            .with_msr_star_write(&cells.star)
+            .with_msr_lstar_write(&cells.lstar)
+            .with_msr_syscall_mask_write(&cells.mask)
+            .with_msr_kernel_gs_base_write(&cells.kernel_gs_base),
+        None => set,
+    };
     f(&set)
 }
 
@@ -689,7 +762,8 @@ fn irq_hook<'a>(
 fn run_reference(machine: &mut Machine, budget: u64) -> PagedCpl0SetReport {
     let mut tsc = machine.rdtsc;
     let fp = machine.fp.take().map(RefCell::new);
-    let report = with_set(fp.as_ref(), machine.user, |set| {
+    let msrs = machine.msrs.map(MsrCells::new);
+    let report = with_set(fp.as_ref(), machine.user, msrs.as_ref(), |set| {
         let mut source = || {
             tsc += 1000;
             tsc
@@ -713,6 +787,7 @@ fn run_reference(machine: &mut Machine, budget: u64) -> PagedCpl0SetReport {
     });
     machine.rdtsc = tsc;
     machine.fp = fp.map(RefCell::into_inner);
+    machine.msrs = msrs.as_ref().map(MsrCells::values);
     report
 }
 
@@ -721,7 +796,8 @@ fn run_reference(machine: &mut Machine, budget: u64) -> PagedCpl0SetReport {
 fn run_turbo(machine: &mut Machine, engine: &mut TurboEngine, budget: u64) -> PagedCpl0SetReport {
     let mut tsc = machine.rdtsc;
     let fp = machine.fp.take().map(RefCell::new);
-    let report = with_set(fp.as_ref(), machine.user, |set| {
+    let msrs = machine.msrs.map(MsrCells::new);
+    let report = with_set(fp.as_ref(), machine.user, msrs.as_ref(), |set| {
         let mut source = || {
             tsc += 1000;
             tsc
@@ -749,6 +825,7 @@ fn run_turbo(machine: &mut Machine, engine: &mut TurboEngine, budget: u64) -> Pa
     });
     machine.rdtsc = tsc;
     machine.fp = fp.map(RefCell::into_inner);
+    machine.msrs = msrs.as_ref().map(MsrCells::values);
     report
 }
 
@@ -973,6 +1050,13 @@ fn difference(
         return Some(format!(
             "rdtsc reads: reference {:#x} turbo {:#x}",
             reference.rdtsc, turbo.rdtsc
+        ));
+    }
+    // ADR-0023 slice C5b: the MSR cells (`SWAPGS` writes IA32_KERNEL_GS_BASE).
+    if reference.msrs != turbo.msrs {
+        return Some(format!(
+            "msr cells: reference {:x?} turbo {:x?}",
+            reference.msrs, turbo.msrs
         ));
     }
     None
@@ -3303,10 +3387,23 @@ fn run_program_user(
     program: &[u8],
     budget: u64,
 ) -> Result<Outcome, String> {
+    run_program_user_iopl(name, seed, rip, program, budget, 0)
+}
+
+/// ADR-0023 slice C5b: [`run_program_user`] with RFLAGS.IOPL = `iopl`.
+fn run_program_user_iopl(
+    name: &str,
+    seed: u64,
+    rip: u64,
+    program: &[u8],
+    budget: u64,
+    iopl: u64,
+) -> Result<Outcome, String> {
     let prepare = |machine: &mut Machine| {
         machine.code(CODE + (rip & 0x7FFF), program);
         machine.state.rip = rip;
         randomize(machine, &mut Rng::new(seed ^ 0x5EED));
+        machine.state.rflags |= iopl << 12;
         machine.sse(seed);
     };
     Case::new(name, seed, &prepare)
@@ -3379,17 +3476,58 @@ fn check_templates(names: &[&str], seeds: u64) {
 /// [`check_templates`] where the variants in `slow` ("name variant") always take the general path
 /// at run time (for example REP STOS with DF = 1).
 fn check_templates_except(names: &[&str], seeds: u64, slow: &[&str]) {
+    check_templates_at(names, seeds, slow, false);
+}
+
+/// ADR-0023 slice C5b: [`check_templates_except`] on the CPL3 machine ([`run_program_user_iopl`],
+/// IOPL 0 for even seed indexes and 3 for odd ones: `CLI`/`STI` are `#GP(0)` or run, both through
+/// the general step). Besides `slow`, the variants of [`CPL3_EXCLUDED`] never run in generated
+/// code at CPL3.
+fn check_templates_user(names: &[&str], seeds: u64, slow: &[&str]) {
+    check_templates_at(names, seeds, slow, true);
+}
+
+/// The template variants with a CPL0 template and none at CPL3 (slice C5b-1, item 4: the forms of
+/// class other than `Neutral` — `CLI`, `STI`, `INVLPG` of `misc`, `rdtsc` — and the REP forms of
+/// `od_isa::execute::cpl3_rep_string_form`: `F3 A4`, `F3 A5`, `F3 AA`, `F3 AB`, `F3 48 AB` of `rep`,
+/// that is MOVSB, MOVSD, STOSB, STOSD and STOSQ); `cpl3_template_exclusions_are_the_forms_with_cpl0_rules`
+/// pins the set of operations.
+const CPL3_EXCLUDED: &[&str] = &[
+    "misc 7", "misc 8", "misc 9", "misc 10", "rdtsc 0", "rep 0", "rep 1", "rep 4", "rep 5",
+    "rep 7", "rep 8", "rep 9", "rep 12", "rep 13", "rep 15", "rep 16", "rep 17", "rep 20",
+    "rep 21", "rep 23", "rep 24", "rep 25", "rep 28", "rep 29", "rep 31", "rep 32", "rep 33",
+    "rep 36", "rep 37", "rep 39", "rep 40", "rep 41", "rep 44", "rep 45", "rep 47",
+];
+
+fn check_templates_at(names: &[&str], seeds: u64, slow: &[&str], user: bool) {
     let mut failures = Vec::new();
     let mut never_generated = Vec::new();
+    // At CPL3: whether any run of the families retired a CPL3 instruction in generated code (also
+    // for the families of the general path: the consumers around their forms are templates).
+    let mut any_in_code = false;
     for name in names {
         let template = template(name);
         for variant in 0..template.variants {
             let mut generated = false;
-            for seed in 0..seeds {
-                let seed = seed * 0x1_0000 + variant * 0x100 + name.len() as u64;
+            for index in 0..seeds {
+                let seed = index * 0x1_0000 + variant * 0x100 + name.len() as u64;
                 let program = template_program(template, variant, seed);
                 let case = format!("{name} {variant}");
-                match run_program(&case, seed, CODE, &program, 100_000) {
+                let result = if user {
+                    let iopl = if index % 2 == 1 { 3 } else { 0 };
+                    run_program_user_iopl(&case, seed, CODE, &program, 100_000, iopl)
+                } else {
+                    run_program(&case, seed, CODE, &program, 100_000)
+                };
+                match result {
+                    // At CPL3: to the `#GP(0)` of the final HLT, whose handler HLT ends the call,
+                    // with nothing else on the general path, and CPL3 retirements of the engine.
+                    Ok(outcome) if user => {
+                        any_in_code |= outcome.stats.cpl3_retired > 0;
+                        generated |= outcome.report.exit == "Run(Halted)"
+                            && outcome.stats.general_steps <= 2
+                            && outcome.stats.cpl3_retired > 0;
+                    }
                     Ok(outcome) => {
                         // To the final HLT with nothing but it on the general path (an RDTSC
                         // through the engine's helper, not the loop's own path).
@@ -3405,7 +3543,11 @@ fn check_templates_except(names: &[&str], seeds: u64, slow: &[&str]) {
                 }
             }
             let key = format!("{name} {variant}");
-            if (template.jit)(variant) && !generated && !slow.contains(&key.as_str()) {
+            if (template.jit)(variant)
+                && !generated
+                && !slow.contains(&key.as_str())
+                && !(user && CPL3_EXCLUDED.contains(&key.as_str()))
+            {
                 never_generated.push(format!("{name} {variant}"));
             }
         }
@@ -3419,6 +3561,10 @@ fn check_templates_except(names: &[&str], seeds: u64, slow: &[&str]) {
     assert!(
         never_generated.is_empty(),
         "variants never run in generated code: {never_generated:?}"
+    );
+    assert!(
+        !user || any_in_code,
+        "no CPL3 instruction of {names:?} ran in generated code"
     );
 }
 
@@ -3571,6 +3717,12 @@ fn sse_forms_match_the_general_step() {
 /// and CR4.OSFXSR = 0 (`#UD`), with an IDT (the handler halts) and without one (the loop stops).
 #[test]
 fn sse_forms_with_the_gate_closed_match_the_general_step() {
+    sse_gate_closed_cases(false);
+}
+
+/// The cases of [`sse_forms_with_the_gate_closed_match_the_general_step`], with `user` on the CPL3
+/// machine (ADR-0023 slice C5b; "without an IDT" clears its IDTR).
+fn sse_gate_closed_cases(user: bool) {
     let mut rng = Rng::new(0x55E0);
     let mut asm = Asm::new(CODE);
     for (name, variants) in [("sse_reg", 28u64), ("sse_mem", 19)] {
@@ -3607,9 +3759,12 @@ fn sse_forms_with_the_gate_closed_match_the_general_step() {
                 setup(machine);
                 if with_idt {
                     machine.idt();
+                } else {
+                    machine.state.idtr = None;
                 }
             };
-            Case::new(format!("sse gate: {name}, idt {with_idt}"), 1, &prepare)
+            let case = Case::new(format!("sse gate: {name}, idt {with_idt}"), 1, &prepare);
+            if user { case.user() } else { case }
                 .program(&program)
                 .check();
         }
@@ -3622,6 +3777,12 @@ fn sse_forms_with_the_gate_closed_match_the_general_step() {
 /// store into the page table (through its window) and into translated code (both watched).
 #[test]
 fn sse_access_edges_match_the_general_step() {
+    sse_access_edge_cases(false);
+}
+
+/// The cases of [`sse_access_edges_match_the_general_step`], with `user` on the CPL3 machine and
+/// the supervisor page too (ADR-0023 slice C5b: `fill128` takes the rights of the CPL3 context).
+fn sse_access_edge_cases(user: bool) {
     let mut cases: Vec<(String, Vec<u8>)> = Vec::new();
     let mut add = |name: &str, build: &dyn Fn(&mut Asm)| {
         let mut asm = Asm::new(CODE);
@@ -3659,14 +3820,22 @@ fn sse_access_edges_match_the_general_step() {
             )
         });
     }
-    for (address, name) in [
+    let supervisor: &[(u64, &str)] = if user {
+        &[(SUPERVISOR + 0x30, "supervisor")]
+    } else {
+        &[]
+    };
+    for &(address, name) in [
         (0x0000_8000_0000_0000u64, "non-canonical"),
         (MMIO_LINEAR + 0x40, "mmio"),
         (UNMAPPED + 0x10, "unmapped"),
         (READ_ONLY + 0x20, "read-only"),
         (PT_WINDOW + 0x100, "page table"),
         (CODE + 0x10, "translated code"),
-    ] {
+    ]
+    .iter()
+    .chain(supervisor)
+    {
         add(&format!("movups load {name}"), &|asm| {
             asm.mov_imm(RDI, address);
             asm.enc(&[], false, false, &[0x0F, 0x10], 7, Rm::M(RDI, 0), &[]);
@@ -3680,6 +3849,9 @@ fn sse_access_edges_match_the_general_step() {
             asm.enc(&[0x66], false, false, &[0x0F, 0x6E], 8, Rm::M(RDI, 0), &[]);
         });
     }
+    // At CPL3: the engine ran CPL3 code and its memory helper (the edges are reached from
+    // generated code, not only by the general step).
+    let (mut in_code, mut helper) = (0, 0);
     for (name, program) in &cases {
         for with_idt in [false, true] {
             let prepare = |machine: &mut Machine| {
@@ -3688,12 +3860,20 @@ fn sse_access_edges_match_the_general_step() {
                 machine.sse(12);
                 if with_idt {
                     machine.idt();
+                } else {
+                    machine.state.idtr = None;
                 }
             };
-            Case::new(format!("sse edge: {name}, idt {with_idt}"), 1, &prepare)
+            let case = Case::new(format!("sse edge: {name}, idt {with_idt}"), 1, &prepare);
+            let outcome = if user { case.user() } else { case }
                 .program(program)
                 .check();
+            in_code += outcome.stats.cpl3_retired;
+            helper += outcome.stats.helper_reads + outcome.stats.helper_writes;
         }
+    }
+    if user {
+        assert!(in_code > 0 && helper > 0, "{in_code} {helper}");
     }
 }
 
@@ -3803,19 +3983,35 @@ fn exceptions_after_generated_code_match_the_general_step() {
 /// (they cross into the next pages), every fourth through the high alias; run to the end and with
 /// a budget that ends in the middle.
 fn check_sequences(pool: &[&Template], seeds: std::ops::Range<u64>) {
+    check_sequences_at(pool, seeds, false);
+}
+
+/// ADR-0023 slice C5b: [`check_sequences`] with `user` on the CPL3 machine (IOPL 3 for odd seeds,
+/// 0 for even ones, as [`check_templates_user`]).
+fn check_sequences_at(pool: &[&Template], seeds: std::ops::Range<u64>, user: bool) {
+    let run = |name: &str, seed: u64, rip: u64, program: &[u8], budget: u64| {
+        if user {
+            run_program_user_iopl(name, seed, rip, program, budget, (seed % 2) * 3)
+        } else {
+            run_program(name, seed, rip, program, budget)
+        }
+    };
     let mut failures = Vec::new();
+    // At CPL3: the instructions the engine retired there (the sequences run generated code).
+    let mut in_code = 0;
     for seed in seeds {
         let mut rng = Rng::new(seed ^ 0xC0DE);
         let offset = rng.below(0x1000);
         let rip = if seed % 4 == 3 { HIGH } else { 0 } + CODE + offset;
         let program = sequence(rip, seed, pool);
         let name = format!("sequence {seed}");
-        match run_program(&name, seed, rip, &program, 100_000) {
+        match run(&name, seed, rip, &program, 100_000) {
             Ok(outcome) => {
+                in_code += outcome.stats.cpl3_retired;
                 let total = outcome.retired;
                 if total > 2 {
                     let budget = 1 + rng.below(total - 1);
-                    if let Err(message) = run_program(
+                    if let Err(message) = run(
                         &format!("{name} budget {budget}"),
                         seed,
                         rip,
@@ -3836,6 +4032,10 @@ fn check_sequences(pool: &[&Template], seeds: std::ops::Range<u64>) {
         failures.is_empty(),
         "turbo mismatch:\n{}",
         failures.join("\n\n")
+    );
+    assert!(
+        !user || in_code > 0,
+        "no CPL3 instruction ran in generated code"
     );
 }
 
@@ -5695,679 +5895,7 @@ fn resume_user(machine: &mut Machine, rip: u64) {
     machine.state.activity = Some(CpuActivity::Running);
 }
 
-#[test]
-fn user_machine_runs_a_user_program_through_the_general_step() {
-    // mov eax, [rbx]; add [rbx+8], eax; hlt (#GP(0) at CPL3, delivered through TSS.RSP0).
-    let mut machine = Machine::user(5);
-    machine.code(CODE, &[0x8B, 0x03, 0x01, 0x43, 0x08, 0xF4]);
-    let user_rsp = machine.state.gpr[Register::Rsp as usize];
-    let report = run_reference(&mut machine, 1_000);
-    assert_eq!(format!("{:?}", report.exit), "Run(Halted)");
-    assert_eq!(report.cpl3_retired, 2);
-    assert_eq!(report.delivered_general_protection_faults, 1);
-    assert_eq!(report.delivered_page_faults, 0);
-    assert_eq!(
-        machine.state.cs_selector,
-        Some(0x08),
-        "the handler runs at CPL0"
-    );
-    let rsp = machine.state.gpr[Register::Rsp as usize];
-    assert_eq!(rsp, KSTACK_TOP - 48, "the frame is on the RSP0 stack");
-    let frame: Vec<u64> = (0..6)
-        .map(|index| get_qword(&machine.bus, rsp + 8 * index))
-        .collect();
-    assert_eq!(frame[0], 0, "#GP(0)");
-    assert_eq!(frame[1], CODE + 5, "the RIP of the HLT");
-    assert_eq!(frame[2], 0x33);
-    assert_eq!(frame[4], user_rsp);
-    assert_eq!(frame[5], 0x2b);
-    // mov eax, [SUPERVISOR]: #PF with U = 1, P = 1 (W = 0), CR2 the address.
-    let mut machine = Machine::user(5);
-    let mut asm = Asm::new(CODE);
-    asm.op(&[], 4, &[0x8B], RAX, Rm::Abs(SUPERVISOR as i32), &[]);
-    asm.hlt();
-    machine.code(CODE, &asm.bytes);
-    let report = run_reference(&mut machine, 1_000);
-    assert_eq!(format!("{:?}", report.exit), "Run(Halted)");
-    assert_eq!(report.cpl3_retired, 0);
-    assert_eq!(report.delivered_page_faults, 1);
-    let rsp = machine.state.gpr[Register::Rsp as usize];
-    assert_eq!(get_qword(&machine.bus, rsp), P | US);
-    assert_eq!(get_qword(&machine.bus, rsp + 8), CODE);
-    assert_eq!(machine.state.cr2, Some(SUPERVISOR));
-}
-
-/// The fast walk of the engine agrees with the general walker (`translate_long64_2m_ram_read_only`)
-/// on every combination of U/S and R/W on every level (4 KiB and 2 MiB leaves), the NX bit of the
-/// leaf, EFER.NXE, CR0.WP, CPL0 and CPL3, and read, write and fetch; and on P = 0 at each level.
-#[test]
-fn fast_translate_agrees_with_the_general_walker_for_every_permission() {
-    use super::WalkKind;
-    use od_isa::memory::AccessKind;
-    // PML4_A[1] -> T_PDPT[0] -> T_PD[0] -> T_PT[0] -> FRAME; T_PD[1]: a 2 MiB leaf over frame 0.
-    const T_PDPT: u64 = 0xA0000;
-    const T_PD: u64 = 0xA1000;
-    const T_PT: u64 = 0xA2000;
-    const FRAME: u64 = 0xA3000;
-    const LINEAR_4K: u64 = (1 << 39) | 0x123;
-    const LINEAR_2M: u64 = (1 << 39) | (1 << 21) | FRAME | 0x123;
-    fn agree(
-        machine: &Machine,
-        entries: &[(u64, u64)],
-        linear: u64,
-        wrong: &mut Vec<String>,
-    ) -> u64 {
-        for &(address, value) in entries {
-            put_qword(&machine.bus, address, value);
-        }
-        let ram = machine.bus.physical_memory();
-        let mut count = 0;
-        for nxe in [false, true] {
-            for wp in [false, true] {
-                let cr0 = if wp { CR0 } else { CR0 & !CR0_WP };
-                let efer = if nxe { EFER } else { EFER & !(1 << 11) };
-                let paging = crate::Long64ProbeConfig::new(cr0, PML4_A, CR4, efer).unwrap();
-                for user in [false, true] {
-                    for (fast, kind) in [
-                        (WalkKind::Read, AccessKind::Read),
-                        (WalkKind::Write, AccessKind::Write),
-                        (WalkKind::Fetch, AccessKind::Fetch),
-                    ] {
-                        let context = AccessContext {
-                            privilege: if user {
-                                PrivilegeLevel::Ring3
-                            } else {
-                                PrivilegeLevel::Ring0
-                            },
-                            ..context()
-                        };
-                        let expected = crate::page_walk::translate_long64_2m_ram_read_only(
-                            ram,
-                            &paging,
-                            linear,
-                            crate::GuestLinearAddress::new(linear),
-                            context,
-                            kind,
-                        )
-                        .ok()
-                        .map(|physical| physical.get());
-                        let actual = super::fast_translate(ram, &paging, linear, fast, user)
-                            .map(|walk| walk.physical);
-                        if expected != actual {
-                            wrong.push(format!(
-                                "{linear:#x} entries {entries:x?} nxe {nxe} wp {wp} user {user} \
-                                 {kind:?}: walker {expected:x?} fast {actual:x?}"
-                            ));
-                        }
-                        count += 1;
-                    }
-                }
-            }
-        }
-        count
-    }
-    let machine = Machine::new(3);
-    let mut wrong = Vec::new();
-    let mut checked = 0;
-    let bits = |mask: u32, level: u32| {
-        (if mask >> (2 * level) & 1 != 0 { US } else { 0 })
-            | (if mask >> (2 * level + 1) & 1 != 0 {
-                RW
-            } else {
-                0
-            })
-    };
-    for nx in [0, NX] {
-        for mask in 0..256u32 {
-            let entries = [
-                (PML4_A + 8, T_PDPT | P | bits(mask, 0)),
-                (T_PDPT, T_PD | P | bits(mask, 1)),
-                (T_PD, T_PT | P | bits(mask, 2)),
-                (T_PT, FRAME | P | bits(mask, 3) | nx),
-            ];
-            checked += agree(&machine, &entries, LINEAR_4K, &mut wrong);
-        }
-        for mask in 0..64u32 {
-            let entries = [
-                (PML4_A + 8, T_PDPT | P | bits(mask, 0)),
-                (T_PDPT, T_PD | P | bits(mask, 1)),
-                (T_PD + 8, P | PS | bits(mask, 2) | nx),
-            ];
-            checked += agree(&machine, &entries, LINEAR_2M, &mut wrong);
-        }
-    }
-    // P = 0 at each level (the other rights all granted).
-    let full_4k = [
-        (PML4_A + 8, T_PDPT | P | US | RW),
-        (T_PDPT, T_PD | P | US | RW),
-        (T_PD, T_PT | P | US | RW),
-        (T_PT, FRAME | P | US | RW),
-    ];
-    for level in 0..4 {
-        let mut entries = full_4k;
-        entries[level].1 &= !P;
-        checked += agree(&machine, &entries, LINEAR_4K, &mut wrong);
-    }
-    let full_2m = [
-        (PML4_A + 8, T_PDPT | P | US | RW),
-        (T_PDPT, T_PD | P | US | RW),
-        (T_PD + 8, P | PS | US | RW),
-    ];
-    for level in 0..3 {
-        let mut entries = full_2m;
-        entries[level].1 &= !P;
-        checked += agree(&machine, &entries, LINEAR_2M, &mut wrong);
-    }
-    assert!(
-        wrong.is_empty(),
-        "{} of {checked} differ:\n{}",
-        wrong.len(),
-        wrong[..wrong.len().min(20)].join("\n")
-    );
-    println!("fast_translate: {checked} cases agree with the general walker");
-    // 4 KiB: 2 NX × 256 × 24; 2 MiB: 2 NX × 64 × 24; P = 0: (4 + 3) × 24.
-    assert_eq!(checked, 12_288 + 3_072 + 168);
-}
-
-#[test]
-fn the_tlb_view_answers_only_the_privilege_of_its_slot() {
-    let paging = crate::Long64ProbeConfig::new(CR0, PML4_A, CR4, EFER).unwrap();
-    // CPL0: generated code reads `DATA_PTR` and fills the read TLB of the CPL0 context.
-    let mut machine = Machine::new(77);
-    machine.code(CODE, &[0x48, 0x8B, 0x03, 0xF4]); // mov rax, [rbx]; hlt
-    let mut engine = Engine::take(&machine);
-    let report = run_turbo(&mut machine, engine.get(), 1_000);
-    assert_eq!(format!("{:?}", report.exit), "Run(Halted)");
-    let view = engine.get().tlbs();
-    // SAFETY: the view of the live engine.
-    assert_eq!(unsafe { (*view).privilege }, PrivilegeLevel::Ring0);
-    assert!(super::view_host(view, &paging, PrivilegeLevel::Ring0, false, DATA_PTR, 8).is_some());
-    assert!(super::view_host(view, &paging, PrivilegeLevel::Ring3, false, DATA_PTR, 8).is_none());
-    // CPL3 (C5a-5 (i)): a call that ends at CPL3 leaves the context of CPL3 active; it answers no
-    // supervisor access.
-    let mut machine = Machine::user(77);
-    machine.code(CODE, &[0x48, 0x8B, 0x03, 0x90, 0x90, 0xF4]); // mov rax, [rbx]; nop; nop; hlt
-    let mut engine = Engine::take(&machine);
-    let report = run_turbo(&mut machine, engine.get(), 2);
-    assert_eq!(
-        format!("{:?}", report.exit),
-        "Run(InstructionBudgetExhausted)"
-    );
-    assert_eq!(machine.state.cs_selector, Some(0x33));
-    let view = engine.get().tlbs();
-    // SAFETY: as above.
-    assert_eq!(unsafe { (*view).privilege }, PrivilegeLevel::Ring3);
-    assert!(super::view_host(view, &paging, PrivilegeLevel::Ring0, false, DATA_PTR, 8).is_none());
-}
-
-/// C5a-5 (a): a loop of 4 instructions × 1 000 at CPL3 under turbo takes the engine's decode: the
-/// general step's fetch walks no byte of it (the general step alone walks every byte).
-#[test]
-fn a_cpl3_loop_under_turbo_fetches_each_instruction_once() {
-    let mut asm = Asm::new(CODE);
-    asm.mov_imm32(RCX, 1_000);
-    let top = asm.pc();
-    asm.raw(&[0x48, 0x83, 0xC0, 0x01]); // add rax, 1
-    asm.raw(&[0x48, 0x31, 0xC2]); // xor rdx, rax
-    asm.raw(&[0xFF, 0xC9]); // dec ecx
-    let rel = top.wrapping_sub(asm.pc() + 2) as u8;
-    asm.raw(&[0x75, rel]); // jnz top
-    asm.hlt();
-    let mut reference = Machine::user(11);
-    let mut turbo = Machine::user(11);
-    reference.code(CODE, &asm.bytes);
-    turbo.code(CODE, &asm.bytes);
-    let mut engine = Engine::take(&turbo);
-    let left = run_reference(&mut reference, 100_000);
-    let right = run_turbo(&mut turbo, engine.get(), 100_000);
-    if let Some(difference) = difference(&reference, &turbo, &view(&left), &view(&right)) {
-        panic!("turbo mismatch: {difference}");
-    }
-    assert_eq!(left.cpl3_retired, 1 + 4 * 1_000);
-    println!(
-        "fetch walks: general step {}, turbo {}",
-        left.walk_counts.fetch, right.walk_counts.fetch
-    );
-    assert!(left.walk_counts.fetch >= 4_000, "{:?}", left.walk_counts);
-    // Measured: 0 (every CPL3 instruction runs with the engine's decode; 11 007 without turbo).
-    assert_eq!(right.walk_counts.fetch, 0, "{:?}", right.walk_counts);
-}
-
-/// C5a-5 (b): a CPL3 store into its own (user, writable) code page changes the immediate of the
-/// next instruction, which then runs with the new byte; the second pass changes the instruction
-/// the engine decoded in the first.
-#[test]
-fn a_cpl3_store_into_its_own_code_is_seen() {
-    let mut asm = Asm::new(CODE);
-    asm.mov_imm32(RCX, 2);
-    let top = asm.pc();
-    // mov [rip + 2], cl: the low byte of the immediate of the `add` after it.
-    asm.enc(&[], false, false, &[0x88], RCX, Rm::Rip(top + 8), &[]);
-    asm.raw(&[0x81, 0xC2]); // add edx, 0x100
-    asm.raw(&0x100u32.to_le_bytes());
-    asm.raw(&[0xFF, 0xC9]); // dec ecx
-    let rel = top.wrapping_sub(asm.pc() + 2) as u8;
-    asm.raw(&[0x75, rel]); // jnz top
-    asm.hlt();
-    let program = asm.bytes;
-    let prepare = |machine: &mut Machine| {
-        machine.code(CODE, &program);
-        machine.state.gpr[Register::Rdx as usize] = 0;
-    };
-    let outcome = Case::new("cpl3 self-modifying code", 17, &prepare)
-        .user()
-        .program(&program)
-        .check();
-    // 0x102 in the first pass, 0x101 in the second.
-    assert_eq!(outcome.state.gpr[Register::Rdx as usize], 0x203);
-    assert_eq!(outcome.report.cpl3_retired, 1 + 2 * 4);
-}
-
-/// C5a-5 (c): the same user code page `cli; mov rax, [SUPERVISOR]; hlt` at the same RIP, first at
-/// CPL0 (the engine compiles the block and runs it), then at CPL3 with IOPL 0 without a reset of
-/// the engine: `#GP(0)` at the `cli`, IF unchanged in the frame, as the general step.
-#[test]
-fn the_same_code_at_cpl0_and_cpl3_runs_by_the_rules_of_each() {
-    let mut asm = Asm::new(CODE);
-    asm.raw(&[0xFA]); // cli
-    asm.op(&[], 8, &[0x8B], RAX, Rm::Abs(SUPERVISOR as i32), &[]);
-    asm.hlt();
-    let program = asm.bytes;
-    let prepare = |machine: &mut Machine| {
-        machine.code(CODE, &program);
-        ring0(&mut machine.state);
-        machine.state.rflags = 2 | IF;
-    };
-    let between = |machine: &mut Machine, _call: usize| resume_user(machine, CODE);
-    let outcome = Case::new("cpl0 then cpl3", 19, &prepare)
-        .user()
-        .program(&program)
-        .between(&between)
-        .calls(2)
-        .check();
-    assert!(
-        outcome.stats.compiled_blocks >= 1 && outcome.stats.retired >= 2,
-        "the CPL0 call ran the block: {:?}",
-        outcome.stats
-    );
-    assert_eq!(outcome.report.delivered.2, 1, "#GP at CPL3");
-    let rsp = outcome.state.gpr[Register::Rsp as usize];
-    let bus = &outcome.turbo.bus;
-    assert_eq!(get_qword(bus, rsp), 0, "#GP(0)");
-    assert_eq!(get_qword(bus, rsp + 8), CODE, "at the cli");
-    assert_ne!(get_qword(bus, rsp + 24) & IF, 0, "IF unchanged");
-}
-
-/// C5a-5 (d): after a CPL0 run read `SUPERVISOR` (an entry of the read TLB of the CPL0 context),
-/// the view gives that entry to no user access.
-#[test]
-fn a_cpl3_access_never_uses_a_cpl0_translation() {
-    let mut machine = Machine::user(23);
-    ring0(&mut machine.state);
-    let mut asm = Asm::new(CODE);
-    asm.op(&[], 8, &[0x8B], RAX, Rm::Abs(SUPERVISOR as i32), &[]);
-    // Review F2: a write too (an entry of the write TLB of the CPL0 context).
-    asm.op(&[], 8, &[0x89], RAX, Rm::Abs(SUPERVISOR as i32 + 8), &[]);
-    asm.hlt();
-    machine.code(CODE, &asm.bytes);
-    let mut engine = Engine::take(&machine);
-    let report = run_turbo(&mut machine, engine.get(), 1_000);
-    assert_eq!(format!("{:?}", report.exit), "Run(Halted)");
-    assert!(engine.get().stats.retired >= 1, "{:?}", engine.get().stats);
-    let paging = crate::Long64ProbeConfig::new(CR0, PML4_A, CR4, EFER).unwrap();
-    let view = engine.get().tlbs();
-    assert!(super::view_host(view, &paging, PrivilegeLevel::Ring0, false, SUPERVISOR, 8).is_some());
-    assert!(super::view_host(view, &paging, PrivilegeLevel::Ring3, false, SUPERVISOR, 8).is_none());
-    assert!(
-        super::view_host(
-            view,
-            &paging,
-            PrivilegeLevel::Ring0,
-            true,
-            SUPERVISOR + 8,
-            8
-        )
-        .is_some()
-    );
-    assert!(
-        super::view_host(
-            view,
-            &paging,
-            PrivilegeLevel::Ring3,
-            true,
-            SUPERVISOR + 8,
-            8
-        )
-        .is_none()
-    );
-}
-
-/// C5a-5 (e): between two CPL3 calls the PTE of the user code page is rewritten to another frame
-/// (a write the engine sees in its journal, as a device's); the second call runs the code of the
-/// new frame.
-#[test]
-fn a_remapped_user_code_page_is_fetched_from_the_new_frame() {
-    let page = CODE + 0x3000;
-    let frame = ALT + 0x6000;
-    let prepare = |machine: &mut Machine| {
-        machine.code(page, &[0xB8, 1, 0, 0, 0, 0xF4]); // mov eax, 1; hlt
-        machine.code(frame, &[0xB8, 2, 0, 0, 0, 0xF4]); // mov eax, 2; hlt
-        machine.state.rip = page;
-    };
-    let between = |machine: &mut Machine, _call: usize| {
-        put_qword(&machine.bus, PT_A + (page >> 12) * 8, frame | P | RW | US);
-        resume_user(machine, page);
-    };
-    let outcome = Case::new("remapped user code", 29, &prepare)
-        .user()
-        .between(&between)
-        .calls(2)
-        .check();
-    let frame_rip = get_qword(
-        &outcome.turbo.bus,
-        outcome.state.gpr[Register::Rsp as usize] + 8,
-    );
-    assert_eq!(frame_rip, page + 5, "the HLT of the new frame");
-    assert_eq!(outcome.state.gpr[Register::Rax as usize] as u32, 2);
-}
-
-/// C5a-5 (f): template forms at CPL3 (`add`, `mov m, r`, `dec`, `jnz`, `cli` at IOPL 0): the engine
-/// runs no generated instruction and compiles no block; `cli` is `#GP(0)`; turbo equals the
-/// general step. Slice C5b-3 turns "no retirement" into retirements at CPL3.
-#[test]
-fn cpl3_runs_no_generated_code_in_c5a() {
-    let mut asm = Asm::new(CODE);
-    asm.mov_imm32(RCX, 5);
-    let top = asm.pc();
-    asm.raw(&[0x01, 0xD8]); // add eax, ebx
-    asm.raw(&[0x48, 0x89, 0x43, 0x10]); // mov [rbx+16], rax
-    asm.raw(&[0xFF, 0xC9]); // dec ecx
-    let rel = top.wrapping_sub(asm.pc() + 2) as u8;
-    asm.raw(&[0x75, rel]); // jnz top
-    let cli = asm.pc();
-    asm.raw(&[0xFA]); // cli
-    asm.hlt();
-    let outcome = run_program_user("cpl3 templates", 31, CODE, &asm.bytes, 100_000)
-        .unwrap_or_else(|message| panic!("turbo mismatch: {message}"));
-    assert_eq!(outcome.report.exit, "Run(Halted)");
-    assert_eq!(outcome.report.cpl3_retired, 1 + 5 * 4);
-    assert_eq!(outcome.stats.retired, 0, "{:?}", outcome.stats);
-    assert_eq!(outcome.stats.compiled_blocks, 0, "{:?}", outcome.stats);
-    assert!(outcome.stats.runs > 1 + 5 * 4, "{:?}", outcome.stats);
-    assert_eq!(outcome.report.delivered.2, 1);
-    let (error, rip, _) = delivered_page_fault(&outcome);
-    assert_eq!((error, rip), (0, cli), "#GP(0) at the cli");
-}
-
-/// C5a-5 (h): the fetch rights of CPL3. After slice C5a the general step with the engine's decode
-/// fetches nothing, so U and NX of a CPL3 fetch are decided by `code_for` and the lookup table of
-/// the slot. CPL3 jumps from its page to a target page of a path of its own whose entries have
-/// U = 0 at one level (PML4E, PDPTE, PDE, PTE; and the 2 MiB PDE leaf with its upper levels), or
-/// NX = 1 at the leaf (with EFER.NXE = 1; with NXE = 0 the bit is reserved); A = 0 at every level
-/// before the jump. And the same target RIP with U = 0,
-/// first run at CPL0 (a block and a lookup entry of the CPL0 slot), then reached from CPL3. Every
-/// case: the `#PF` of the fetch with U = 1 (I/D = 1 with NXE = 1), CR2 the target, the accessed
-/// bits of the general step.
-#[test]
-fn cpl3_fetch_rights_match_the_general_step() {
-    const T_PDPT: u64 = 0xA0000;
-    const T_PD: u64 = 0xA1000;
-    const T_PT: u64 = 0xA2000;
-    const FRAME: u64 = 0xA3000;
-    const TARGET_4K: u64 = 1 << 39;
-    const TARGET_2M: u64 = (1 << 39) | (1 << 21) | FRAME;
-    const ID: u64 = 1 << 4;
-    const RSVD: u64 = 1 << 3;
-    struct Fetch {
-        name: &'static str,
-        target: u64,
-        /// The entry changed and the bits cleared and set in it.
-        entry: u64,
-        clear: u64,
-        set: u64,
-        nxe: bool,
-        cpl0_first: bool,
-        error: u64,
-    }
-    let user_fault = P | US | ID;
-    let u0 = |name, target, entry| Fetch {
-        name,
-        target,
-        entry,
-        clear: US,
-        set: 0,
-        nxe: true,
-        cpl0_first: false,
-        error: user_fault,
-    };
-    let cases = [
-        u0("u0 pml4e 4k", TARGET_4K, PML4_A + 8),
-        u0("u0 pdpte 4k", TARGET_4K, T_PDPT),
-        u0("u0 pde 4k", TARGET_4K, T_PD),
-        u0("u0 pte 4k", TARGET_4K, T_PT),
-        u0("u0 pml4e 2m", TARGET_2M, PML4_A + 8),
-        u0("u0 pdpte 2m", TARGET_2M, T_PDPT),
-        u0("u0 pde leaf 2m", TARGET_2M, T_PD + 8),
-        Fetch {
-            name: "nx leaf nxe 1",
-            clear: 0,
-            set: NX,
-            ..u0("", TARGET_4K, T_PT)
-        },
-        // EFER.NXE = 0: bit 63 is reserved, a reserved-bit #PF; I/D = 0 (SDM Vol. 3A §4.7: I/D
-        // is set for a fetch only with EFER.NXE = 1 or CR4.SMEP = 1).
-        Fetch {
-            name: "nx leaf nxe 0",
-            clear: 0,
-            set: NX,
-            nxe: false,
-            error: P | US | RSVD,
-            ..u0("", TARGET_4K, T_PT)
-        },
-        Fetch {
-            name: "u0 pte after cpl0",
-            cpl0_first: true,
-            ..u0("", TARGET_4K, T_PT)
-        },
-    ];
-    for case in &cases {
-        let prepare = |machine: &mut Machine| {
-            for (address, value) in [
-                (PML4_A + 8, T_PDPT | P | RW | US),
-                (T_PDPT, T_PD | P | RW | US),
-                (T_PD, T_PT | P | RW | US),
-                (T_PD + 8, P | RW | US | PS),
-                (T_PT, FRAME | P | RW | US),
-            ] {
-                let value = if address == case.entry {
-                    (value & !case.clear) | case.set
-                } else {
-                    value
-                };
-                put_qword(&machine.bus, address, value);
-            }
-            if !case.nxe {
-                // No NX bit may remain where the delivery walks (bit 63 is reserved then).
-                machine.efer &= !(1 << 11);
-                for linear in [TSS, KSTACK] {
-                    put_qword(
-                        &machine.bus,
-                        PT_A + (linear >> 12) * 8,
-                        linear | P | RW | US,
-                    );
-                }
-            }
-            machine.code(FRAME, &[0xB8, 7, 0, 0, 0, 0xF4]); // mov eax, 7; hlt
-            let mut asm = Asm::new(CODE);
-            asm.mov_imm(RAX, case.target);
-            asm.raw(&[0xFF, 0xE0]); // jmp rax
-            machine.code(CODE, &asm.bytes);
-            if case.cpl0_first {
-                ring0(&mut machine.state);
-                machine.state.rip = case.target;
-            }
-        };
-        let between = |machine: &mut Machine, _call: usize| resume_user(machine, CODE);
-        let mut run = Case::new(case.name, 37, &prepare).user();
-        if case.cpl0_first {
-            run = run.between(&between).calls(2);
-        }
-        let outcome = run.check();
-        assert_eq!(outcome.report.exit, "Run(Halted)", "{}", case.name);
-        assert_eq!(outcome.report.delivered.1, 1, "{}: one #PF", case.name);
-        assert_eq!(
-            delivered_page_fault(&outcome),
-            (case.error, case.target, Some(case.target)),
-            "{}",
-            case.name
-        );
-    }
-}
-
-/// C5a-5 (k): the slow-exit profile classifies a CPL3 form by whether a template exists for it at
-/// CPL0: `add eax, ebx` (a template) exits as `no-code` (the stub of `UserNoCode`), `cpuid` (none)
-/// as `no-template`.
-#[test]
-fn the_slow_exit_profile_classifies_cpl3_forms_by_their_template() {
-    let mut machine = Machine::user(13);
-    machine.sse(13);
-    machine.code(CODE, &[0x01, 0xD8, 0x0F, 0xA2, 0xF4]); // add eax, ebx; cpuid; hlt
-    let mut engine = Engine::take(&machine);
-    engine.get().enable_profile();
-    let report = run_turbo(&mut machine, engine.get(), 1_000);
-    let text = engine.get().report();
-    engine.get().profile = None;
-    assert_eq!(format!("{:?}", report.exit), "Run(Halted)", "{text}");
-    let line = |rip: u64| {
-        let rip = format!("{rip:#018x}");
-        text.lines()
-            .find(|line| line.contains(&rip))
-            .unwrap_or_else(|| panic!("no profile line of {rip}:\n{text}"))
-            .to_owned()
-    };
-    assert!(line(CODE).contains(" no-code cpl3 "), "{text}");
-    assert!(line(CODE + 2).contains(" no-template cpl3 "), "{text}");
-}
-
-/// Review F2: a CPL3 write with RF = 1 (the engine does not run: the active context stays the CPL0
-/// one of the same CR3, whose write TLB holds `SUPERVISOR` from the CPL0 call before) is a `#PF` as
-/// at the general step: the adapter's write path takes no CPL0 entry for a user write.
-#[test]
-fn a_cpl3_write_with_rf_set_never_uses_a_cpl0_write_translation() {
-    const RF: u64 = 1 << 16;
-    let user_rip = CODE + 0x100;
-    let mut asm = Asm::new(CODE);
-    asm.op(&[], 8, &[0x89], RAX, Rm::Abs(SUPERVISOR as i32 + 8), &[]);
-    asm.hlt();
-    let kernel = asm.bytes;
-    let mut asm = Asm::new(user_rip);
-    asm.op(&[], 8, &[0x89], RAX, Rm::Abs(SUPERVISOR as i32 + 8), &[]);
-    asm.hlt();
-    let user = asm.bytes;
-    let prepare = |machine: &mut Machine| {
-        machine.code(CODE, &kernel);
-        machine.code(user_rip, &user);
-        ring0(&mut machine.state);
-    };
-    let between = |machine: &mut Machine, _call: usize| {
-        resume_user(machine, user_rip);
-        machine.state.rflags |= RF;
-    };
-    let outcome = Case::new("cpl3 write with RF", 41, &prepare)
-        .user()
-        .between(&between)
-        .calls(2)
-        .check();
-    assert!(
-        outcome.stats.retired >= 1,
-        "the CPL0 call wrote in generated code"
-    );
-    assert_eq!(outcome.report.delivered.1, 1, "#PF at CPL3");
-    assert_eq!(
-        delivered_page_fault(&outcome),
-        (P | RW | US, user_rip, Some(SUPERVISOR + 8))
-    );
-}
-
-/// Review F3: one instruction across a page boundary (`mov rax, imm64` from 4 bytes before the end
-/// of a code page) at the same RIP, first at CPL0 (a crossing block of the engine runs it), then at
-/// CPL3 without a reset of the engine: the CPL3 call runs it through the general step (no
-/// generated code at CPL3), as the reference.
-#[test]
-fn a_page_crossing_instruction_at_cpl0_and_cpl3_runs_by_the_rules_of_each() {
-    let rip = CODE + 0x1000 - 4;
-    let mut asm = Asm::new(rip);
-    asm.mov_imm(RAX, 0x1122_3344_5566_7788);
-    asm.hlt();
-    let program = asm.bytes;
-    let prepare = |machine: &mut Machine| {
-        machine.code(rip, &program);
-        ring0(&mut machine.state);
-        machine.state.rip = rip;
-    };
-    let between = |machine: &mut Machine, _call: usize| {
-        resume_user(machine, rip);
-        machine.state.gpr[Register::Rax as usize] = 0;
-    };
-    let outcome = Case::new("crossing cpl0 then cpl3", 43, &prepare)
-        .user()
-        .program(&program)
-        .between(&between)
-        .calls(2)
-        .check();
-    assert!(
-        outcome.stats.compiled_blocks >= 1 && outcome.stats.retired >= 1,
-        "the CPL0 call ran the crossing block: {:?}",
-        outcome.stats
-    );
-    assert_eq!(outcome.report.cpl3_retired, 1);
-    assert_eq!(
-        outcome.state.gpr[Register::Rax as usize],
-        0x1122_3344_5566_7788
-    );
-}
-
-/// Review F3: a CPL3 instruction across a page boundary whose second page is a supervisor page
-/// (U = 0 at its PTE, A = 0 everywhere): the `#PF` of the fetch at the start of the second page
-/// (U = 1, I/D = 1), with the accessed bits of the general step.
-#[test]
-fn a_page_crossing_cpl3_fetch_into_a_supervisor_page_faults_like_the_general_step() {
-    let rip = CODE + 0x1000 - 4;
-    let second = CODE + 0x1000;
-    let mut asm = Asm::new(rip);
-    asm.mov_imm(RAX, 0x1122_3344_5566_7788);
-    asm.hlt();
-    let program = asm.bytes;
-    let prepare = |machine: &mut Machine| {
-        machine.code(rip, &program);
-        machine.state.rip = rip;
-        put_qword(&machine.bus, PT_A + (second >> 12) * 8, second | P | RW);
-    };
-    let outcome = Case::new("crossing into a supervisor page", 47, &prepare)
-        .user()
-        .program(&program)
-        .check();
-    assert_eq!(outcome.report.delivered.1, 1, "one #PF");
-    assert_eq!(
-        delivered_page_fault(&outcome),
-        (P | US | (1 << 4), rip, Some(second))
-    );
-}
-
-/// Review F1: a CPL3 state the CPL3 entry refuses (CS.L = 0, compatibility mode; DPL of CS not 3)
-/// is refused before anything happens, with turbo as without: the engine does not run on it (no
-/// fetch walk with its accessed bits, no watch, no decode).
-#[test]
-fn a_cpl3_state_the_entry_refuses_leaves_the_engine_out() {
-    for (name, flags, access) in [("cs.l 0", 4u8, 0xFBu8), ("cs dpl 0", 2, 0x9B)] {
-        let prepare = |machine: &mut Machine| {
-            machine.code(CODE, &[0x90, 0x90, 0xF4]);
-            let cache = machine.state.cs_cache.as_mut().unwrap();
-            cache.flags = flags;
-            cache.access = access;
-        };
-        let outcome = Case::new(name, 53, &prepare).user().check();
-        assert_eq!(outcome.report.exit, "Rejected(WrongPrivilege)", "{name}");
-        assert_eq!(outcome.stats.runs, 0, "{name}: {:?}", outcome.stats);
-    }
-}
+// The CPL3 tests (ADR-0023 slices C5a and C5b): a child module, so that it uses the machine, the
+// cases and the templates above as they are.
+#[path = "tests_cpl3.rs"]
+mod cpl3;
