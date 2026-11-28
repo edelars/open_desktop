@@ -7,11 +7,12 @@ use od_isa::memory::{AccessContext, AccessOrigin, InstructionMode, MemoryError, 
 use od_isa::{INTEGER_FLAGS, LongModeState, Register};
 use od_machine::{
     AccessWidth, CursorReadError, CursorShapeInfo, CursorState, DISPLAY_FRAMEBUFFER_BASE,
-    DISPLAY_FRAMEBUFFER_BYTES, DISPLAY_REGISTERS_BASE, DISPLAY_REGISTERS_BYTES, DisplayDevice,
-    DisplayHandle, DisplayReadError, DisplayRejectReason, DisplayRequestError,
-    GuestPhysicalAddress, GuestPhysicalRange, MachineBus, MachineMemoryMap, MemoryAccessError,
-    MemoryRegionKind, MemoryRegionSpec, MmioBinding, ModeRequestOutcome, RamLimits,
-    TrackedAccessError, step_diagnostic_pio_u8, step_paged_mov, step_paged_pio_u8,
+    DISPLAY_FRAMEBUFFER_BYTES, DISPLAY_REGISTERS_BASE, DISPLAY_REGISTERS_BYTES,
+    DISPLAY_SECOND_FRAMEBUFFER_BASE, DisplayDevice, DisplayHandle, DisplayReadError,
+    DisplayRejectReason, DisplayRequestError, GuestPhysicalAddress, GuestPhysicalRange, MachineBus,
+    MachineMemoryMap, MemoryAccessError, MemoryRegionKind, MemoryRegionSpec, MmioBinding,
+    ModeRequestOutcome, RamLimits, TrackedAccessError, step_diagnostic_pio_u8, step_paged_mov,
+    step_paged_pio_u8,
 };
 
 const CR0: u64 = 0x8001_0033;
@@ -29,22 +30,37 @@ fn range(start: u64, len: u64) -> GuestPhysicalRange {
 }
 
 fn make_bus() -> (MachineBus, DisplayHandle) {
-    let (device, handle) = DisplayDevice::new_with_handle();
-    let map = MachineMemoryMap::new(
-        36,
-        vec![
-            MemoryRegionSpec::new(range(0, RAM_SIZE), MemoryRegionKind::Ram),
-            MemoryRegionSpec::new(
-                range(DISPLAY_FRAMEBUFFER_BASE, DISPLAY_FRAMEBUFFER_BYTES),
-                MemoryRegionKind::Framebuffer,
-            ),
-            MemoryRegionSpec::new(
-                range(DISPLAY_REGISTERS_BASE, DISPLAY_REGISTERS_BYTES),
-                MemoryRegionKind::Mmio,
-            ),
-        ],
-    )
-    .unwrap();
+    make_bus_with_screens(false)
+}
+
+fn make_two_screen_bus() -> (MachineBus, DisplayHandle) {
+    make_bus_with_screens(true)
+}
+
+fn make_bus_with_screens(second_screen: bool) -> (MachineBus, DisplayHandle) {
+    let (device, handle) = if second_screen {
+        DisplayDevice::new_two_screens_with_handle()
+    } else {
+        DisplayDevice::new_with_handle()
+    };
+    let mut regions = vec![
+        MemoryRegionSpec::new(range(0, RAM_SIZE), MemoryRegionKind::Ram),
+        MemoryRegionSpec::new(
+            range(DISPLAY_FRAMEBUFFER_BASE, DISPLAY_FRAMEBUFFER_BYTES),
+            MemoryRegionKind::Framebuffer,
+        ),
+    ];
+    if second_screen {
+        regions.push(MemoryRegionSpec::new(
+            range(DISPLAY_SECOND_FRAMEBUFFER_BASE, DISPLAY_FRAMEBUFFER_BYTES),
+            MemoryRegionKind::Framebuffer,
+        ));
+    }
+    regions.push(MemoryRegionSpec::new(
+        range(DISPLAY_REGISTERS_BASE, DISPLAY_REGISTERS_BYTES),
+        MemoryRegionKind::Mmio,
+    ));
+    let map = MachineMemoryMap::new(36, regions).unwrap();
     let bus = MachineBus::new(
         map,
         RamLimits::new(RAM_SIZE),
@@ -420,6 +436,305 @@ fn version_2_request_exchange_through_public_api() {
     );
     reg_write(&mut bus, 0x104, 1);
     assert!(display.post_mode_request(1280, 720, 1).unwrap() > open);
+}
+
+#[test]
+fn second_screen_driver_protocol_lifecycle_through_public_bus() {
+    let (mut bus, display) = make_two_screen_bus();
+    let s1_read = |bus: &mut MachineBus, offset| reg_read(bus, 0x300u64 + offset);
+    let s1_write = |bus: &mut MachineBus, offset, value| reg_write(bus, 0x300u64 + offset, value);
+    let write_pixels = |bus: &mut MachineBus, base: u64, pixels: &[u32]| {
+        for (index, pixel) in pixels.iter().copied().enumerate() {
+            put(
+                bus,
+                base + u64::try_from(index).unwrap() * 4,
+                AccessWidth::Dword,
+                u64::from(pixel),
+            );
+        }
+    };
+    let event_registers = |bus: &mut MachineBus| {
+        [
+            0x108, 0x140, 0x150, 0x154, 0x158, 0x15C, 0x160, 0x164, 0x168,
+        ]
+        .map(|offset| reg_read(bus, offset))
+    };
+    let reset_interrupt_aperture_is_polling_only = |bus: &mut MachineBus| {
+        assert_eq!(
+            [0x0C0, 0x0C4, 0x0C8].map(|offset| reg_read(bus, offset)),
+            [0; 3]
+        );
+    };
+    let primary_pixels = [0xFF00_0001, 0xFF00_0002, 0xFF00_0003, 0xFF00_0004];
+    let screen1_pixels = [0xFF10_0001, 0xFF10_0002, 0xFF10_0003, 0xFF10_0004];
+
+    // Driver discovery must precede any access to the optional 0x300 block.
+    assert_eq!(reg_read(&mut bus, 0x000), 0x4246_444F);
+    assert_eq!(reg_read(&mut bus, 0x004), 2);
+    let caps = reg_read(&mut bus, 0x008);
+    assert_ne!(caps & (1 << 3), 0, "CAPS advertises SECOND_SCREEN");
+    assert_eq!(s1_read(&mut bus, 0x00C), 4096);
+    assert_eq!(s1_read(&mut bus, 0x010), 2304);
+    assert_eq!(s1_read(&mut bus, 0x014), 2);
+    assert_eq!(
+        s1_read(&mut bus, 0x018),
+        DISPLAY_SECOND_FRAMEBUFFER_BASE as u32
+    );
+    assert_eq!(s1_read(&mut bus, 0x01C), 0);
+    assert_eq!(s1_read(&mut bus, 0x020), DISPLAY_FRAMEBUFFER_BYTES as u32);
+
+    // Driver v1 discovery handshake, then initialize screen 0 and leave one host request open.
+    assert_eq!(reg_read(&mut bus, 0x100), 2);
+    reg_write(&mut bus, 0x104, 0);
+    reg_write(&mut bus, 0x104, 1);
+    assert_eq!(reg_read(&mut bus, 0x104), 1);
+    assert_eq!(reg_read(&mut bus, 0x108) >> 16 & 0xFF, 0);
+    for (offset, value) in [(0x40, 2), (0x44, 2), (0x48, 1), (0x4C, 1)] {
+        reg_write(&mut bus, offset, value);
+    }
+    write_pixels(&mut bus, DISPLAY_FRAMEBUFFER_BASE, &primary_pixels);
+    reg_write(&mut bus, 0x080, 1);
+    let mut primary_frame = [0u8; 16];
+    display.read_frame_into(&bus, &mut primary_frame).unwrap();
+    assert_eq!(display.current_mode().width, 2);
+    assert_eq!(display.frame_generation(), 1);
+
+    // Give the primary screen a nontrivial cursor state to guard while screen 1 changes.
+    for (offset, value) in [(0x210, 1), (0x214, 1), (0x218, 2), (0x224, 0xFF12_3456)] {
+        reg_write(&mut bus, offset, value);
+    }
+    reg_write(&mut bus, 0x228, 1);
+    reg_write(&mut bus, 0x230, (1 << 16) | 1);
+    reg_write(&mut bus, 0x234, 1);
+    let primary_cursor = display.cursor_state();
+    assert!(primary_cursor.enabled);
+
+    let primary_request = display.post_mode_request(1920, 1080, 1).unwrap();
+    assert_eq!(
+        display.mode_request_state().unwrap(),
+        od_machine::ModeRequestState {
+            seq: primary_request,
+            width: 1920,
+            height: 1080,
+            format: 1,
+            outcome: ModeRequestOutcome::Pending,
+        }
+    );
+    let primary_event_state = event_registers(&mut bus);
+    assert_eq!(
+        primary_event_state[1], 1,
+        "one polled primary event is queued"
+    );
+    reset_interrupt_aperture_is_polling_only(&mut bus);
+    let primary_mode = display.current_mode();
+    let primary_generation = display.frame_generation();
+    let primary_mode_changes = display.mode_change_count();
+
+    // Screen 1 is configured by the guest's mirrored registers; the framebuffer is guest-writable.
+    for (offset, value) in [(0x40, 2), (0x44, 2), (0x48, 1), (0x4C, 1)] {
+        s1_write(&mut bus, offset, value);
+    }
+    let active_status = s1_read(&mut bus, 0x070);
+    assert_eq!(active_status & 1, 1);
+    assert_eq!((s1_read(&mut bus, 0x060), s1_read(&mut bus, 0x064)), (2, 2));
+    assert_eq!(s1_read(&mut bus, 0x06C), 8);
+    write_pixels(&mut bus, DISPLAY_SECOND_FRAMEBUFFER_BASE, &screen1_pixels);
+    s1_write(&mut bus, 0x080, 1);
+    let mut screen1_frame = [0u8; 16];
+    let first_info = display
+        .read_second_frame_into(&bus, &mut screen1_frame)
+        .unwrap();
+    assert_eq!((first_info.mode.width, first_info.mode.height), (2, 2));
+    assert_eq!(first_info.generation, 1);
+    assert_eq!(
+        screen1_frame,
+        [1, 0, 16, 255, 2, 0, 16, 255, 3, 0, 16, 255, 4, 0, 16, 255]
+    );
+
+    // An invalid screen-1 commit changes only S1_STATUS.COMMIT_ERROR, not its active mode/frame.
+    let active_screen1 = display.second_screen_state().unwrap();
+    let primary_status = reg_read(&mut bus, 0x070);
+    s1_write(&mut bus, 0x048, 0);
+    s1_write(&mut bus, 0x04C, 1);
+    let invalid_status = s1_read(&mut bus, 0x070);
+    assert_eq!((invalid_status >> 8) & 0xFF, 3, "UNSUPPORTED_FORMAT");
+    assert_eq!(invalid_status & 1, 1, "active mode is preserved");
+    assert_eq!(reg_read(&mut bus, 0x070), primary_status);
+    assert_eq!(display.second_screen_state().unwrap(), active_screen1);
+    assert_eq!(
+        display
+            .read_second_frame_into(&bus, &mut screen1_frame)
+            .unwrap(),
+        first_info
+    );
+    assert_eq!(
+        screen1_frame,
+        [1, 0, 16, 255, 2, 0, 16, 255, 3, 0, 16, 255, 4, 0, 16, 255]
+    );
+
+    let generation_before_disable = display.second_screen_state().unwrap().generation;
+    s1_write(&mut bus, 0x04C, 2);
+    let disabled_count = display.second_screen_state().unwrap().mode_change_count;
+    let disabled_status = s1_read(&mut bus, 0x070);
+    assert_eq!(disabled_status & 1, 0);
+    assert_eq!(disabled_status & 4, 4, "DISABLED");
+    assert_eq!(
+        display.read_second_frame_into(&bus, &mut screen1_frame),
+        Err(DisplayReadError::NoActiveMode)
+    );
+    s1_write(&mut bus, 0x080, 0);
+    assert_eq!(
+        (s1_read(&mut bus, 0x070) >> 16) & 0xFF,
+        5,
+        "rejected doorbell reports NO_ACTIVE_MODE"
+    );
+    assert_eq!(
+        display.second_screen_state().unwrap().generation,
+        generation_before_disable
+    );
+    s1_write(&mut bus, 0x04C, 2);
+    assert_eq!(
+        display.second_screen_state().unwrap().mode_change_count,
+        disabled_count,
+        "disabling an already disabled screen is idempotent"
+    );
+
+    // Re-enable only via a successful commit, then publish the next generation.
+    for (offset, value) in [(0x40, 2), (0x44, 2), (0x48, 1), (0x4C, 1)] {
+        s1_write(&mut bus, offset, value);
+    }
+    assert_eq!(display.second_screen_state().unwrap().generation, 1);
+    assert_eq!(
+        display.read_second_frame_into(&bus, &mut screen1_frame),
+        Err(DisplayReadError::NoFrame)
+    );
+    write_pixels(&mut bus, DISPLAY_SECOND_FRAMEBUFFER_BASE, &screen1_pixels);
+    s1_write(&mut bus, 0x080, 1);
+    assert_eq!(display.second_screen_state().unwrap().generation, 2);
+
+    // Screen-1 operations did not touch the primary mode, cursor, frame, request, or event latch.
+    assert_eq!(display.current_mode(), primary_mode);
+    assert_eq!(display.frame_generation(), primary_generation);
+    assert_eq!(display.mode_change_count(), primary_mode_changes);
+    assert_eq!(display.cursor_state(), primary_cursor);
+    assert_eq!(
+        display.mode_request_state().unwrap().outcome,
+        ModeRequestOutcome::Pending
+    );
+    assert_eq!(event_registers(&mut bus), primary_event_state);
+    let mut frame_after = [0u8; 16];
+    display.read_frame_into(&bus, &mut frame_after).unwrap();
+    assert_eq!(frame_after, primary_frame);
+    reset_interrupt_aperture_is_polling_only(&mut bus);
+
+    let first_reset_generation = display.second_screen_state().unwrap().generation;
+    let first_reset_pixel = bus
+        .read_physical(
+            GuestPhysicalAddress::new(DISPLAY_SECOND_FRAMEBUFFER_BASE),
+            AccessWidth::Dword,
+        )
+        .unwrap();
+    // A reset while screen 1 is active cancels the primary request and clears the shared session.
+    display.reset();
+    assert_eq!(display.driver_protocol(), 0);
+    assert_eq!(reg_read(&mut bus, 0x104), 0);
+    assert_eq!(reg_read(&mut bus, 0x140), 0);
+    assert_eq!(
+        reg_read(&mut bus, 0x158),
+        0,
+        "primary event latch is cleared"
+    );
+    assert_eq!(
+        display.mode_request_state().unwrap().outcome,
+        ModeRequestOutcome::Cancelled
+    );
+    assert_eq!(display.current_mode(), od_machine::DisplayMode::NONE);
+    assert_eq!(
+        display.second_screen_state().unwrap().mode,
+        od_machine::DisplayMode::NONE
+    );
+    assert!(!display.second_screen_state().unwrap().disabled);
+    assert_eq!(
+        display.second_screen_state().unwrap().generation,
+        first_reset_generation
+    );
+    assert_eq!(
+        bus.read_physical(
+            GuestPhysicalAddress::new(DISPLAY_SECOND_FRAMEBUFFER_BASE),
+            AccessWidth::Dword,
+        )
+        .unwrap(),
+        first_reset_pixel,
+        "screen-1 framebuffer memory survives device reset"
+    );
+    assert!(!display.cursor_state().enabled);
+    assert_eq!(display.cursor_state().shape, None);
+
+    // Repeat discovery handshake and mode setup. This time reset begins from DISABLED.
+    reg_write(&mut bus, 0x104, 0);
+    reg_write(&mut bus, 0x104, 1);
+    assert_eq!(reg_read(&mut bus, 0x108) >> 16 & 0xFF, 0);
+    for (offset, value) in [(0x40, 2), (0x44, 2), (0x48, 1), (0x4C, 1)] {
+        reg_write(&mut bus, offset, value);
+    }
+    write_pixels(&mut bus, DISPLAY_FRAMEBUFFER_BASE, &primary_pixels);
+    reg_write(&mut bus, 0x080, 1);
+    for (offset, value) in [(0x40, 2), (0x44, 2), (0x48, 1), (0x4C, 1)] {
+        s1_write(&mut bus, offset, value);
+    }
+    write_pixels(&mut bus, DISPLAY_SECOND_FRAMEBUFFER_BASE, &screen1_pixels);
+    s1_write(&mut bus, 0x080, 1);
+    s1_write(&mut bus, 0x04C, 2);
+    assert_eq!(s1_read(&mut bus, 0x070) & 4, 4);
+    let disabled_reset_generation = display.second_screen_state().unwrap().generation;
+    let disabled_reset_pixel = bus
+        .read_physical(
+            GuestPhysicalAddress::new(DISPLAY_SECOND_FRAMEBUFFER_BASE),
+            AccessWidth::Dword,
+        )
+        .unwrap();
+    let second_request = display.post_mode_request(1280, 720, 1).unwrap();
+    assert_eq!(display.mode_request_state().unwrap().seq, second_request);
+    display.reset();
+    assert_eq!(display.driver_protocol(), 0);
+    assert_eq!(
+        display.mode_request_state().unwrap().outcome,
+        ModeRequestOutcome::Cancelled
+    );
+    assert_eq!(display.current_mode(), od_machine::DisplayMode::NONE);
+    let after_disabled_reset = display.second_screen_state().unwrap();
+    assert_eq!(after_disabled_reset.mode, od_machine::DisplayMode::NONE);
+    assert!(!after_disabled_reset.disabled);
+    assert_eq!(after_disabled_reset.generation, disabled_reset_generation);
+    assert_eq!(
+        bus.read_physical(
+            GuestPhysicalAddress::new(DISPLAY_SECOND_FRAMEBUFFER_BASE),
+            AccessWidth::Dword,
+        )
+        .unwrap(),
+        disabled_reset_pixel
+    );
+    assert_eq!(reg_read(&mut bus, 0x140), 0);
+    assert_eq!(reg_read(&mut bus, 0x158), 0);
+
+    // Final re-handshake/re-init restores the OS's intentional screen-1-off state.
+    reg_write(&mut bus, 0x104, 0);
+    reg_write(&mut bus, 0x104, 1);
+    for (offset, value) in [(0x40, 2), (0x44, 2), (0x48, 1), (0x4C, 1)] {
+        reg_write(&mut bus, offset, value);
+    }
+    for (offset, value) in [(0x40, 2), (0x44, 2), (0x48, 1), (0x4C, 1)] {
+        s1_write(&mut bus, offset, value);
+    }
+    write_pixels(&mut bus, DISPLAY_SECOND_FRAMEBUFFER_BASE, &screen1_pixels);
+    s1_write(&mut bus, 0x080, 1);
+    s1_write(&mut bus, 0x04C, 2);
+    let final_state = display.second_screen_state().unwrap();
+    assert!(final_state.disabled);
+    assert_eq!(final_state.mode, od_machine::DisplayMode::NONE);
+    assert_eq!(final_state.generation, disabled_reset_generation + 1);
+    assert_eq!(display.driver_protocol(), 1);
+    reset_interrupt_aperture_is_polling_only(&mut bus);
 }
 
 /// Cursor registers through the public API (DISPLAY_DEVICE.md, section 15).
