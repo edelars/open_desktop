@@ -440,9 +440,16 @@ a caller contract violation and is not promised to be safely detectable.
   completions and accepts only exact keyboard usage-4 DOWN/UP records. The C
   client starts that firmware through the public input ABI on one owner, submits
   those edges separately, and verifies READY/DOWN/UP framebuffer bytes and
-  generations using same-owner frame copy. The ordinary ROM build omits the
-  capture hook and probe app. This proves firmware-driver raw report handling
-  only; it does not prove guest OS delivery or a generic UEFI raw-report API.
-  Production app/control/display lifecycle binding and guest delivery remain
-  absent and unclaimed. `GUEST_DELIVERY = 0`; S10-16 remains partial/open under
-  ISSUE-721.
+  generations using same-owner frame copy. The app also reads the standard UEFI
+  `EFI_SIMPLE_TEXT_INPUT_PROTOCOL`: it records a real `EFI_SUCCESS` with scan
+  code 0 and Unicode `0x0061` for DOWN, then makes a distinct read after the
+  actual UP transfer and requires fresh `EFI_NOT_READY` without another
+  success. A separate no-input owner requires four actual `EFI_NOT_READY`
+  polls and publishes a fresh negative frame. The C oracle decodes these values
+  from framebuffer bytes and compares the complete reconstructed frame. The
+  ordinary ROM build omits the capture hook and probe app. This proves
+  firmware-driver raw reports and UEFI ConIn key translation only; it does not
+  prove guest OS delivery or a generic UEFI raw-HID API. Production
+  app/control/display lifecycle binding and guest delivery remain absent and
+  unclaimed. `GUEST_DELIVERY = 0`; S10-16 remains partial/open under ISSUE-721.
+  Evidence and hashes are recorded in the [Stage 10 report](../reports/STAGE_10_REPORT.md#s10-16-uefi-conin-translation-probe-2026-11-28).

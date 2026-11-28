@@ -73,7 +73,7 @@ def main() -> int:
                 str(executable),
             ]
         )
-        run([str(executable), str(rom_a)], timeout=180)
+        run([str(executable), str(rom_a)], timeout=600)
 
     return 0
 

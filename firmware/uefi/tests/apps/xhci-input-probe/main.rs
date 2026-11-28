@@ -22,8 +22,11 @@ const PIXELS: usize = WIDTH * HEIGHT;
 const STAGE_READY: u8 = 1;
 const STAGE_DOWN: u8 = 2;
 const STAGE_UP: u8 = 3;
+const STAGE_NO_INPUT: u8 = 4;
+const REQUIRED_NO_INPUT_POLLS: u32 = 4;
 const USAGE_A_DOWN: [u8; 8] = [0, 0, 0x04, 0, 0, 0, 0, 0];
 const USAGE_A_UP: [u8; 8] = [0; 8];
+const PROBE_DATA_BYTES: usize = 44;
 
 const BLACK: BltPixel = pixel(0, 0, 0);
 const DARK: BltPixel = pixel(0x20, 0x20, 0x20);
@@ -35,6 +38,45 @@ const fn pixel(red: u8, green: u8, blue: u8) -> BltPixel {
         green,
         red,
         reserved: 0,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ProbeState {
+    last_status: u64,
+    last_scan_code: u16,
+    last_unicode_char: u16,
+    success_count: u32,
+    not_ready_count: u32,
+    raw_report_count: u32,
+    no_input_poll_count: u32,
+}
+
+impl ProbeState {
+    const fn new() -> Self {
+        Self {
+            last_status: 0,
+            last_scan_code: 0,
+            last_unicode_char: 0,
+            success_count: 0,
+            not_ready_count: 0,
+            raw_report_count: 0,
+            no_input_poll_count: 0,
+        }
+    }
+
+    fn encode(self, reports: [[u8; 8]; 2]) -> [u8; PROBE_DATA_BYTES] {
+        let mut bytes = [0; PROBE_DATA_BYTES];
+        bytes[0..8].copy_from_slice(&self.last_status.to_le_bytes());
+        bytes[8..10].copy_from_slice(&self.last_scan_code.to_le_bytes());
+        bytes[10..12].copy_from_slice(&self.last_unicode_char.to_le_bytes());
+        bytes[12..16].copy_from_slice(&self.success_count.to_le_bytes());
+        bytes[16..20].copy_from_slice(&self.not_ready_count.to_le_bytes());
+        bytes[20..24].copy_from_slice(&self.raw_report_count.to_le_bytes());
+        bytes[24..28].copy_from_slice(&self.no_input_poll_count.to_le_bytes());
+        bytes[28..36].copy_from_slice(&reports[0]);
+        bytes[36..44].copy_from_slice(&reports[1]);
+        bytes
     }
 }
 
@@ -104,41 +146,129 @@ unsafe extern "efiapi" fn efi_main(handle: Handle, system: *mut SystemTable) -> 
     {
         return Status::COMPROMISED_DATA;
     }
-    if render(gop, STAGE_READY, &[0; 8]) != Status::SUCCESS {
+    let mut state = ProbeState::new();
+    let mut first_key = InputKey {
+        scan_code: 0,
+        unicode_char: 0,
+    };
+    let initial_status = unsafe { ((*input).read_key_stroke)(input, &mut first_key) };
+    let mut reports = [[0u8; 8]; 2];
+    if initial_status != Status::NOT_READY
+        || unsafe { ptr::addr_of!((*capture).report_count).read_volatile() } != 0
+    {
+        return Status::DEVICE_ERROR;
+    }
+    state.last_status = initial_status.raw() as u64;
+    state.not_ready_count = 1;
+    if render(gop, STAGE_READY, state, reports) != Status::SUCCESS {
         return Status::DEVICE_ERROR;
     }
 
-    let mut stage = STAGE_READY;
+    let mut down_consumed = false;
+    let mut no_input_published = false;
     loop {
-        // ReadKeyStroke calls the firmware driver's polling path, which consumes actual
-        // xHCI Interrupt IN completions; the diagnostic capture observes raw DMA bytes.
+        let mut report_count = unsafe { ptr::addr_of!((*capture).report_count).read_volatile() };
+        let mut overflow = unsafe { ptr::addr_of!((*capture).overflow).read_volatile() };
+        if overflow != 0 || report_count > 2 {
+            return Status::COMPROMISED_DATA;
+        }
+        state.raw_report_count = u32::from(report_count);
+        reports = [
+            unsafe { ptr::addr_of!((*capture).reports[0]).read_volatile() },
+            unsafe { ptr::addr_of!((*capture).reports[1]).read_volatile() },
+        ];
+
+        // Once the actual UP DMA completion is visible, make a new protocol call.
+        // This must not reuse the NOT_READY returned by the poll that discovered UP.
+        if down_consumed && report_count == 2 {
+            let mut key = InputKey {
+                scan_code: 0,
+                unicode_char: 0,
+            };
+            let status = unsafe { ((*input).read_key_stroke)(input, &mut key) };
+            state.last_status = status.raw() as u64;
+            report_count = unsafe { ptr::addr_of!((*capture).report_count).read_volatile() };
+            overflow = unsafe { ptr::addr_of!((*capture).overflow).read_volatile() };
+            reports = [
+                unsafe { ptr::addr_of!((*capture).reports[0]).read_volatile() },
+                unsafe { ptr::addr_of!((*capture).reports[1]).read_volatile() },
+            ];
+            if status != Status::NOT_READY {
+                return Status::DEVICE_ERROR;
+            }
+            state.not_ready_count = state.not_ready_count.saturating_add(1);
+            if overflow != 0
+                || report_count != 2
+                || state.success_count != 1
+                || reports[0] != USAGE_A_DOWN
+                || reports[1] != USAGE_A_UP
+            {
+                return Status::COMPROMISED_DATA;
+            }
+            state.raw_report_count = 2;
+            if render(gop, STAGE_UP, state, reports) != Status::SUCCESS {
+                return Status::DEVICE_ERROR;
+            }
+            return Status::SUCCESS;
+        }
+
+        // ReadKeyStroke drives the normal firmware xHCI/ConIn path. Only inspect
+        // InputKey after SUCCESS; a NOT_READY call leaves its output undefined.
         let mut key = InputKey {
             scan_code: 0,
             unicode_char: 0,
         };
-        let key_status = unsafe { ((*input).read_key_stroke)(input, &mut key) };
-        if key_status != Status::SUCCESS && key_status != Status::NOT_READY {
-            return key_status;
-        }
-
-        let count = unsafe { ptr::addr_of!((*capture).report_count).read_volatile() };
-        let overflow = unsafe { ptr::addr_of!((*capture).overflow).read_volatile() };
-        if overflow != 0 || count > 2 {
+        let status = unsafe { ((*input).read_key_stroke)(input, &mut key) };
+        state.last_status = status.raw() as u64;
+        report_count = unsafe { ptr::addr_of!((*capture).report_count).read_volatile() };
+        overflow = unsafe { ptr::addr_of!((*capture).overflow).read_volatile() };
+        if overflow != 0 || report_count > 2 {
             return Status::COMPROMISED_DATA;
         }
-        if count >= 1 && stage == STAGE_READY {
-            let down = unsafe { ptr::addr_of!((*capture).reports[0]).read_volatile() };
-            if down != USAGE_A_DOWN || render(gop, STAGE_DOWN, &down) != Status::SUCCESS {
+        state.raw_report_count = u32::from(report_count);
+        reports = [
+            unsafe { ptr::addr_of!((*capture).reports[0]).read_volatile() },
+            unsafe { ptr::addr_of!((*capture).reports[1]).read_volatile() },
+        ];
+
+        if status == Status::SUCCESS {
+            if down_consumed
+                || key.scan_code != 0
+                || key.unicode_char != 0x0061
+                || report_count != 1
+                || reports[0] != USAGE_A_DOWN
+                || state.success_count != 0
+            {
                 return Status::DEVICE_ERROR;
             }
-            stage = STAGE_DOWN;
-        }
-        if count == 2 && stage == STAGE_DOWN {
-            let up = unsafe { ptr::addr_of!((*capture).reports[1]).read_volatile() };
-            if up != USAGE_A_UP || render(gop, STAGE_UP, &up) != Status::SUCCESS {
+            state.last_scan_code = key.scan_code;
+            state.last_unicode_char = key.unicode_char;
+            state.success_count = 1;
+            down_consumed = true;
+            if render(gop, STAGE_DOWN, state, reports) != Status::SUCCESS {
                 return Status::DEVICE_ERROR;
             }
-            return Status::SUCCESS;
+        } else if status == Status::NOT_READY {
+            state.not_ready_count = state.not_ready_count.saturating_add(1);
+            if !down_consumed && report_count == 0 {
+                if state.no_input_poll_count < REQUIRED_NO_INPUT_POLLS {
+                    state.no_input_poll_count += 1;
+                    if state.no_input_poll_count == REQUIRED_NO_INPUT_POLLS && !no_input_published {
+                        if render(gop, STAGE_NO_INPUT, state, reports) != Status::SUCCESS {
+                            return Status::DEVICE_ERROR;
+                        }
+                        no_input_published = true;
+                    }
+                }
+            } else if !down_consumed && report_count != 0 {
+                // A raw DOWN without its matching text protocol result is not success.
+                return Status::DEVICE_ERROR;
+            } else if down_consumed && report_count == 2 {
+                // The next loop makes a distinct ReadKeyStroke after both raw reports.
+                continue;
+            }
+        } else {
+            return status;
         }
         if unsafe { (boot.stall)(1_000) } != Status::SUCCESS {
             return Status::DEVICE_ERROR;
@@ -146,7 +276,12 @@ unsafe extern "efiapi" fn efi_main(handle: Handle, system: *mut SystemTable) -> 
     }
 }
 
-fn render(gop: *mut GraphicsOutputProtocol, stage: u8, report: &[u8; 8]) -> Status {
+fn render(
+    gop: *mut GraphicsOutputProtocol,
+    stage: u8,
+    state: ProbeState,
+    reports: [[u8; 8]; 2],
+) -> Status {
     let frame = ptr::addr_of_mut!(FRAME).cast::<BltPixel>();
     // Keep the freestanding test app within the modeled instruction set: LLVM lowers
     // `write_bytes` to REP STOSQ on this target, which this firmware CPU profile does not
@@ -158,6 +293,7 @@ fn render(gop: *mut GraphicsOutputProtocol, stage: u8, report: &[u8; 8]) -> Stat
         STAGE_READY => pixel(0, 0xff, 0),
         STAGE_DOWN => pixel(0, 0x80, 0xff),
         STAGE_UP => pixel(0xff, 0x80, 0),
+        STAGE_NO_INPUT => pixel(0xff, 0, 0xff),
         _ => pixel(0xff, 0, 0),
     };
     for y in 0..16 {
@@ -170,10 +306,11 @@ fn render(gop: *mut GraphicsOutputProtocol, stage: u8, report: &[u8; 8]) -> Stat
             fill_rect(frame, 8 + bit * 24, 20, 16, 12, WHITE);
         }
     }
-    for (byte_index, byte) in report.iter().copied().enumerate() {
+    let encoded = state.encode(reports);
+    for (byte_index, byte) in encoded.iter().copied().enumerate() {
         for bit in 0..8 {
             let color = if byte & (1 << bit) != 0 { WHITE } else { DARK };
-            fill_rect(frame, 8 + byte_index * 24, 48 + bit * 24, 16, 16, color);
+            fill_rect(frame, 8 + byte_index * 14, 48 + bit * 18, 10, 12, color);
         }
     }
     unsafe {
