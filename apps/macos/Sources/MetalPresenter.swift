@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import Metal
 import QuartzCore
 #if canImport(ODShared)
@@ -81,6 +82,10 @@ package final class MetalPresenter {
     /// Counters for tests and reports: frame texture uploads and cursor texture uploads.
     package private(set) var frameUploadCount = 0
     package private(set) var cursorUploadCount = 0
+    /// Test-only S10-10 observation; installed only by the opt-in benchmark viewer.
+    package var benchmarkPresented: ((UInt64, UInt64, UInt64, UInt64) -> Void)?
+    private var shownGeneration: UInt64?
+    private var benchmarkAcknowledgedGeneration: UInt64?
 
     package init() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw MetalPresenterError.noDevice }
@@ -223,12 +228,13 @@ package final class MetalPresenter {
     }
 
     /// Reader accepted the frame: the staging texture becomes the shown one.
-    package func commit() {
+    package func commit(frameGeneration: UInt64? = nil) {
         lock.lock()
         if let staged = staging {
             if let old = shown { addSpare(old) }
             shown = staged
             staging = nil
+            shownGeneration = frameGeneration
         }
         lock.unlock()
     }
@@ -248,6 +254,7 @@ package final class MetalPresenter {
         lock.lock()
         if let old = shown { addSpare(old) }
         shown = nil
+        shownGeneration = nil
         lock.unlock()
     }
 
@@ -342,9 +349,29 @@ package final class MetalPresenter {
     /// Window path: draws the shown texture into the drawable (aspect-preserving or pixel-exact), margins are `background`.
     /// A resize only changes the drawable and the viewport; the shown texture is not touched or recreated.
     @discardableResult
-    package func render(to drawable: CAMetalDrawable, background: MTLClearColor, mode: PresentMode, drawFrame: Bool = true) -> Viewport? {
+    package func render(
+        to drawable: CAMetalDrawable, background: MTLClearColor, mode: PresentMode, drawFrame: Bool = true,
+        benchmarkGeneration: UInt64? = nil
+    ) -> Viewport? {
         guard let commandBuffer = queue.makeCommandBuffer() else { return nil }
+        lock.lock()
+        let generation = benchmarkGeneration ?? shownGeneration
+        let benchmarkCallback = benchmarkPresented
+        let shouldAcknowledge = generation != nil && generation != benchmarkAcknowledgedGeneration
+        if shouldAcknowledge, let generation { benchmarkAcknowledgedGeneration = generation }
+        lock.unlock()
+        let cpuStart = benchmarkCallback == nil ? 0 : s10PresenterThreadCPUTimeNs()
+        let wallStart = benchmarkCallback == nil ? 0 : s10PresenterMachTimeNs()
         let drawn = encode(into: drawable.texture, background: background, mode: mode, drawFrame: drawFrame, commandBuffer: commandBuffer)
+        if shouldAcknowledge, let generation, let benchmarkCallback {
+            let renderCPU = s10PresenterThreadCPUTimeNs() &- cpuStart
+            let renderWall = s10PresenterMachTimeNs() &- wallStart
+            drawable.addPresentedHandler { drawable in
+                let presented = drawable.presentedTime
+                let presentedNs = presented > 0 ? UInt64(presented * 1_000_000_000.0) : 0
+                benchmarkCallback(generation, presentedNs, renderWall, renderCPU)
+            }
+        }
         commandBuffer.present(drawable)
         commandBuffer.commit()
         return drawn?.viewport
@@ -403,4 +430,17 @@ package final class MetalPresenter {
         }
         return pixels
     }
+}
+
+private func s10PresenterMachTimeNs() -> UInt64 {
+    var timebase = mach_timebase_info_data_t()
+    mach_timebase_info(&timebase)
+    guard timebase.denom != 0 else { return 0 }
+    return mach_absolute_time() &* UInt64(timebase.numer) / UInt64(timebase.denom)
+}
+
+private func s10PresenterThreadCPUTimeNs() -> UInt64 {
+    var value = timespec()
+    guard clock_gettime(CLOCK_THREAD_CPUTIME_ID, &value) == 0 else { return 0 }
+    return UInt64(value.tv_sec) &* 1_000_000_000 &+ UInt64(value.tv_nsec)
 }

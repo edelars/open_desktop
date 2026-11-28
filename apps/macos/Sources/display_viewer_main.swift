@@ -1,4 +1,5 @@
 import AppKit
+import CoreGraphics
 import Darwin
 import Dispatch
 import Foundation
@@ -60,6 +61,11 @@ private enum ViewerError: Error, CustomStringConvertible {
 private struct ViewerConfig {
     var vmhost: String
     var profile = "pattern"
+    var benchmarkImage: String?
+    var benchmarkWidth: UInt32?
+    var benchmarkHeight: UInt32?
+    var benchmarkSamples = 20
+    var benchmarkProgress = false
     /// S10-15, test-only: 1 (default) or 2 screens; 2 starts VMHost with profile 4 (DISPLAY_HOST_ABI_V1.md, section 10).
     var screens = 1
     /// S10-15, test-only: which screen the offscreen dump renders (1 needs `--screens 2`).
@@ -85,6 +91,7 @@ private struct ViewerConfig {
         var index = 0
         var pixelExact = false
         var inputChannel = false
+        var benchmarkProgress = false
         while index < args.count {
             if args[index] == "--pixel-exact" {
                 pixelExact = true
@@ -96,6 +103,11 @@ private struct ViewerConfig {
                 index += 1
                 continue
             }
+            if args[index] == "--benchmark-progress" {
+                benchmarkProgress = true
+                index += 1
+                continue
+            }
             guard args[index].hasPrefix("--"), index + 1 < args.count else {
                 throw ViewerError.usage("bad argument \(args[index])")
             }
@@ -104,7 +116,7 @@ private struct ViewerConfig {
         }
         let known: Set<String> = [
             "vmhost", "profile", "dump-frame", "dump-screen1", "timeout-ms", "close-after-ms", "dump-size", "backing-scale", "screens", "dump-screen",
-            "dump-cursor-test", "watch-ms",
+            "dump-cursor-test", "watch-ms", "benchmark-image", "benchmark-width", "benchmark-height", "benchmark-samples",
         ]
         if let unknown = values.keys.first(where: { !known.contains($0) }) {
             throw ViewerError.usage("unknown option --\(unknown)")
@@ -123,13 +135,33 @@ private struct ViewerConfig {
             }
         }
         if let profile = values["profile"] {
-            guard profile == "pattern" || profile == "probe" else {
-                throw ViewerError.usage("unsupported --profile \(profile) (`pattern` or `probe`)")
+            guard profile == "pattern" || profile == "probe" || profile == "benchmark" else {
+                throw ViewerError.usage("unsupported --profile \(profile) (`pattern`, `probe`, or `benchmark`)")
             }
             guard profile == "pattern" || config.screens == 1 else {
-                throw ViewerError.usage("--profile probe has one screen (no --screens 2)")
+                throw ViewerError.usage("--profile \(profile) has one screen (no --screens 2)")
             }
             config.profile = profile
+        }
+        config.benchmarkImage = values["benchmark-image"]
+        config.benchmarkProgress = benchmarkProgress
+        if let text = values["benchmark-width"] { config.benchmarkWidth = UInt32(text) }
+        if let text = values["benchmark-height"] { config.benchmarkHeight = UInt32(text) }
+        if let text = values["benchmark-samples"] {
+            guard let samples = Int(text), (1...100).contains(samples) else { throw ViewerError.usage("bad --benchmark-samples (1...100)") }
+            config.benchmarkSamples = samples
+        }
+        if config.profile == "benchmark" {
+            guard let image = config.benchmarkImage, !image.isEmpty,
+                  let width = config.benchmarkWidth, let height = config.benchmarkHeight,
+                  width > 0, width <= 4096, height > 0, height <= 2304,
+                  values["dump-frame"] == nil, !inputChannel, config.screens == 1,
+                  values["watch-ms"] == nil, values["dump-screen1"] == nil else {
+                throw ViewerError.usage("benchmark needs --benchmark-image PATH --benchmark-width W --benchmark-height H, one live window, and no dump/input/watch")
+            }
+        } else if config.benchmarkImage != nil || config.benchmarkWidth != nil || config.benchmarkHeight != nil ||
+                    values["benchmark-samples"] != nil || benchmarkProgress {
+            throw ViewerError.usage("benchmark options require --profile benchmark")
         }
         config.dumpPath = values["dump-frame"]
         config.dumpScreen1Path = values["dump-screen1"]
@@ -209,6 +241,7 @@ private final class ViewerSession {
     var presenter: MetalPresenter { presenters[0] }
     /// S10-16: the UI end of the input socketpair; nil without `--input-channel`.
     let input: InputChannelUI?
+    let benchmarkAck: BenchmarkPresentationAck?
     private let pid: pid_t
 
     init(config: ViewerConfig, presenter: MetalPresenter) throws {
@@ -218,6 +251,7 @@ private final class ViewerSession {
         self.presenters = presenters
         let sockets = try VMHostLaunch.makeSocketPair()
         var inputSockets: (parent: Int32, child: Int32)?
+        var benchmarkSockets: (parent: Int32, child: Int32)?
         if config.inputChannel {
             do {
                 inputSockets = try VMHostLaunch.makeSocketPair()
@@ -227,13 +261,33 @@ private final class ViewerSession {
                 throw error
             }
         }
+        if config.profile == "benchmark" {
+            do {
+                benchmarkSockets = try VMHostLaunch.makeSocketPair()
+            } catch {
+                Darwin.close(sockets.parent)
+                Darwin.close(sockets.child)
+                if let inputSockets { Darwin.close(inputSockets.parent); Darwin.close(inputSockets.child) }
+                throw error
+            }
+        }
         let child: pid_t
         do {
+            let extraArguments: [String]
+            if config.profile == "benchmark", let image = config.benchmarkImage,
+               let width = config.benchmarkWidth, let height = config.benchmarkHeight {
+                extraArguments = ["--display-frame-benchmark", image, "--display-benchmark-width", String(width),
+                                  "--display-benchmark-height", String(height), "--display-benchmark-samples", String(config.benchmarkSamples)]
+                    + (config.benchmarkProgress ? ["--display-benchmark-progress"] : [])
+            } else {
+                extraArguments = ["--display-smoke", config.profile]
+                    + (config.screens == 2 ? ["--display-screens", "2"] : [])
+            }
             child = try VMHostLaunch.spawnHelper(
                 path: config.vmhost,
-                extraArguments: ["--display-smoke", config.profile]
-                    + (config.screens == 2 ? ["--display-screens", "2"] : []),
-                parentFD: sockets.parent, childFD: sockets.child, input: inputSockets, inputVersion: 2)
+                extraArguments: extraArguments,
+                parentFD: sockets.parent, childFD: sockets.child, input: inputSockets, inputVersion: 2,
+                benchmarkAck: benchmarkSockets)
         } catch {
             Darwin.close(sockets.parent)
             Darwin.close(sockets.child)
@@ -241,6 +295,7 @@ private final class ViewerSession {
                 Darwin.close(inputSockets.parent)
                 Darwin.close(inputSockets.child)
             }
+            if let benchmarkSockets { Darwin.close(benchmarkSockets.parent); Darwin.close(benchmarkSockets.child) }
             throw error
         }
         pid = child
@@ -251,7 +306,19 @@ private final class ViewerSession {
         } else {
             input = nil
         }
+        if let benchmarkSockets {
+            Darwin.close(benchmarkSockets.child)
+            benchmarkAck = BenchmarkPresentationAck(fd: benchmarkSockets.parent)
+        } else {
+            benchmarkAck = nil
+        }
         reader = FrameReader(fd: sockets.parent)
+        if config.profile == "benchmark" {
+            reader.benchmarkSlotTextureObserver = { screen, frame, wall, cpu in
+                guard screen == 0 else { return }
+                fputs("S10_BENCH|slot_texture|gen=\(frame.generation)|slot_to_texture_ns=\(wall)|ui_copy_cpu_ns=\(cpu)\n", stderr)
+            }
+        }
         reader.start(announceTimeoutMs: config.timeoutMs)
     }
 
@@ -284,7 +351,7 @@ private final class ViewerSession {
             // A screen announced during this pump had no counts before it (0 is the value before any frame).
             let acceptedBefore = screen < counts.count ? counts[screen].0 : 0
             if current.acceptedCount != acceptedBefore {
-                presenter.commit()
+                presenter.commit(frameGeneration: current.lastFrame?.generation)
             } else if uploaded[screen] {
                 presenter.discard()
             }
@@ -356,6 +423,7 @@ private final class ViewerSession {
     /// munmap + close the socket, then stop VMHost. Returns VMHost's exit status.
     func shutdown() -> Int32 {
         reader.teardown()
+        benchmarkAck?.close()
         return stopChild()
     }
 
@@ -366,6 +434,56 @@ private final class ViewerSession {
             if DispatchTime.now().uptimeNanoseconds >= deadline { break }
             step(timeoutMs: 20)
         }
+    }
+}
+
+/// Benchmark-only ACK channel. The ACK is sent only from Metal's presented handler and is keyed by
+/// the generation actually committed to the drawable, never by the latest reader state.
+private final class BenchmarkPresentationAck {
+    private let fd: Int32
+    private let lock = NSLock()
+    private var closed = false
+    private var count = 0
+
+    init(fd: Int32) {
+        self.fd = fd
+        var noPipe: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noPipe, socklen_t(MemoryLayout<Int32>.size))
+    }
+
+    var acknowledgementCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
+    }
+
+    func send(generation: UInt64, presentedMachNs: UInt64) {
+        var bytes = [UInt8](repeating: 0, count: 16)
+        for i in 0..<8 {
+            bytes[i] = UInt8(truncatingIfNeeded: generation >> UInt64(i * 8))
+            bytes[8 + i] = UInt8(truncatingIfNeeded: presentedMachNs >> UInt64(i * 8))
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed else { return }
+        var sent = 0
+        while sent < bytes.count {
+            let result = bytes.withUnsafeBytes { raw in
+                Darwin.send(fd, raw.baseAddress!.advanced(by: sent), raw.count - sent, 0)
+            }
+            if result > 0 { sent += result }
+            else if result < 0 && errno == EINTR { continue }
+            else { return }
+        }
+        count += 1
+    }
+
+    func close() {
+        lock.lock()
+        guard !closed else { lock.unlock(); return }
+        closed = true
+        lock.unlock()
+        Darwin.close(fd)
     }
 }
 
@@ -644,15 +762,36 @@ private final class ViewerDelegate: NSObject, NSApplicationDelegate {
             let presenter = try MetalPresenter()
             let session = try ViewerSession(config: config, presenter: presenter)
             self.session = session
+            if config.profile == "benchmark", let ack = session.benchmarkAck {
+                presenter.benchmarkPresented = { generation, presentedNs, renderWallNs, renderCpuNs in
+                    fputs("S10_BENCH|present|gen=\(generation)|present_mach_ns=\(presentedNs)|ui_render_wall_ns=\(renderWallNs)|ui_render_cpu_ns=\(renderCpuNs)\n", stderr)
+                    ack.send(generation: generation, presentedMachNs: presentedNs)
+                }
+                let displayID = CGMainDisplayID()
+                let refreshHz = CGDisplayCopyDisplayMode(displayID)?.refreshRate ?? 0
+                let displayMode = CGDisplayCopyDisplayMode(displayID)
+                fputs("S10_BENCH|display|id=\(displayID)|pixel_width=\(displayMode?.pixelWidth ?? 0)|pixel_height=\(displayMode?.pixelHeight ?? 0)|refresh_hz=\(refreshHz)\n", stderr)
+            }
             // The windows are created after the ANNOUNCE of every screen, on the main thread, before the reader thread.
             session.waitForAnnounce(timeoutMs: config.timeoutMs)
             let title = session.presenters.count == 2 ? "Open Desktop display viewer (screen 0)"
                 : "Open Desktop display viewer (\(config.profile == "probe" ? "probe" : "test pattern"))"
+            let benchmarkSize: NSSize
+            if config.profile == "benchmark", let width = config.benchmarkWidth, let height = config.benchmarkHeight {
+                let scale = NSScreen.main?.backingScaleFactor ?? 1
+                benchmarkSize = NSSize(width: CGFloat(width) / scale, height: CGFloat(height) / scale)
+            } else {
+                benchmarkSize = NSSize(width: 640, height: 480)
+            }
             let first = DisplayWindow(
                 presenter: session.presenters[0], title: title,
-                contentSize: NSSize(width: 640, height: 480), mode: config.mode, input: session.input)
+                contentSize: benchmarkSize, mode: config.mode, input: session.input)
             windows.append(first)
             first.show()
+            if config.profile == "benchmark", let width = config.benchmarkWidth, let height = config.benchmarkHeight {
+                let geometry = first.benchmarkGeometry
+                fputs("S10_BENCH|window|guest_width=\(width)|guest_height=\(height)|logical_width=\(geometry.logicalWidth)|logical_height=\(geometry.logicalHeight)|drawable_width=\(geometry.physicalWidth)|drawable_height=\(geometry.physicalHeight)|scale=\(geometry.scale)\n", stderr)
+            }
             if session.presenters.count == 2 {
                 let second = DisplayWindow(
                     presenter: session.presenters[1], title: "Open Desktop display viewer (screen 1)",
@@ -683,31 +822,50 @@ private final class ViewerDelegate: NSObject, NSApplicationDelegate {
         var published: [FrameReaderState] = []
         var statusDetail: String?
         var publishedShown: ShownFrame?
+        var publishedGeneration: UInt64?
         while !isStopRequested() {
             let changed = session.step(timeoutMs: 100)
             let connection = session.reader.connection
             if connection.isTerminal, statusDetail == nil {
                 // section 7.2: munmap and close are done by the reader; stop and reap VMHost, keep its real status.
+                if config.profile == "benchmark" {
+                    fputs("S10_BENCH|reader_terminal|detail=\(describe(connection))\n", stderr)
+                }
                 let status = session.stopChild()
                 statusDetail = "\(describe(connection)) (VMHost exit status \(status))"
-                setFailed()
+                if config.profile == "benchmark" {
+                    fputs("S10_BENCH|child_exit|status=\(status)|acks=\(session.benchmarkAck?.acknowledgementCount ?? 0)\n", stderr)
+                }
+                if config.profile == "benchmark" {
+                    let expected = config.benchmarkSamples + 1
+                    if status != 0 || session.benchmarkAck?.acknowledgementCount ?? 0 < expected {
+                        setFailed()
+                    }
+                    DispatchQueue.main.async { NSApp.terminate(nil) }
+                } else {
+                    setFailed()
+                }
             }
             // Each window shows its own screen (the connection state while connecting or after a failure, 11.7); the state
             // of screen 0 never stands in for another screen.
             let states: [FrameReaderState] = session.presenters.indices.map { session.reader.windowState(screen: $0) }
             // S10-16: the shown frame for absolute mouse positions: only while SHOWING, with the mode count of that frame.
             var shown: ShownFrame?
+            var shownGeneration: UInt64?
             if let primary = session.reader.primary, primary.state == .showing, let frame = primary.lastFrame {
                 shown = ShownFrame(width: frame.width, height: frame.height, modeChangeCount: frame.modeChangeCount)
+                shownGeneration = frame.generation
             }
-            if changed || published != states || shown != publishedShown {
+            if changed || published != states || shown != publishedShown || shownGeneration != publishedGeneration {
                 published = states
                 publishedShown = shown
+                publishedGeneration = shownGeneration
                 let detail = statusDetail
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
                     for (index, window) in self.windows.enumerated() where index < states.count {
-                        window.update(state: states[index], detail: detail, shown: index == 0 ? shown : nil)
+                        window.update(state: states[index], detail: detail, shown: index == 0 ? shown : nil,
+                                      benchmarkGeneration: index == 0 ? shownGeneration : nil)
                     }
                 }
             }
@@ -741,6 +899,7 @@ private final class ViewerDelegate: NSObject, NSApplicationDelegate {
             if let text = window.inputStatusText { print("input channel: \(text)") }
             window.tearDownInput() // closes the input channel: VMHost sees EOF on it
         }
+        session?.benchmarkAck?.close()
         if let status = session?.shutdown(), status != 0 {
             fputs("display-viewer: VMHost exit status \(status)\n", stderr)
             setFailed()

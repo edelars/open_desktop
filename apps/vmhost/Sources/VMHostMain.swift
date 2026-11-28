@@ -31,6 +31,16 @@ struct VmHostSmoke {
             }
             // S4-41b: the Linux direct-boot machine as a child process of VMHost (`od-runner linux-direct`); explicit flag only.
             if args.first == "--linux-direct" { exit(LinuxDirectCommand.run(args)) }
+            // S10-10: opt-in same-owner frame measurement, separate from the product and ODFT wire path.
+            if args.contains("--display-frame-benchmark") {
+                do {
+                    guard let options = try DisplayFrameBenchmarkOptions.parse(args) else { exit(VMHostExitStatus.usage) }
+                    exit(DisplayFrameBenchmark.run(options))
+                } catch {
+                    fputs("od-vmhost: display frame benchmark: \(error)\n", stderr)
+                    exit(VMHostExitStatus.usage)
+                }
+            }
             // Explicit headless owner smokes share one firmware board for bounded run, optional FRAME_TRANSPORT publication, and v2 input.
             if args.contains("--input-owner-smoke") || args.contains("--input-owner-frame-smoke") ||
                 args.contains("--input-owner-conin-frame-smoke") {

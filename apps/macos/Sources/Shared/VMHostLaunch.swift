@@ -27,6 +27,8 @@ public enum VMHostLaunch {
     static let childInputFD: Int32 = 4
     /// S11-06: the VMHost end of the frame-transport socketpair of control v2 is descriptor 5 (`--display-fd 5`, CONTROL_PROTOCOL_V2.md 1).
     static let childDisplayFD: Int32 = 5
+    /// S10-10: benchmark-only presentation acknowledgement sidecar; never part of ODFT/control wire.
+    static let childBenchmarkAckFD: Int32 = 6
 
     static func configureSocket(_ fd: Int32) throws {
         var noSignal: Int32 = 1
@@ -72,6 +74,7 @@ public enum VMHostLaunch {
         input: (parent: Int32, child: Int32)? = nil,
         inputVersion: UInt16 = 1,
         display: (parent: Int32, child: Int32)? = nil,
+        benchmarkAck: (parent: Int32, child: Int32)? = nil,
         closeOtherDescriptors: Bool = false
     ) throws -> pid_t {
         var actions: posix_spawn_file_actions_t?
@@ -81,7 +84,7 @@ public enum VMHostLaunch {
         guard posix_spawnattr_init(&attributes) == 0 else { throw VMHostLaunchError.spawnFailed }
         defer { posix_spawnattr_destroy(&attributes) }
         if closeOtherDescriptors {
-            // Only the descriptors named below reach the child (3, 4, 5 and the standard ones): nothing else of the application leaks
+            // Only the descriptors named below reach the child (3, 4, 5, 6 and the standard ones): nothing else of the application leaks
             // into a VMHost (the parent end of another machine's socket would hide our EOF from that VMHost).
             guard posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT)) == 0 else { throw VMHostLaunchError.spawnFailed }
             for standard: Int32 in 0...2 {
@@ -93,11 +96,12 @@ public enum VMHostLaunch {
         var temporaries: [Int32] = []
         defer { temporaries.forEach { Darwin.close($0) } }
         var arguments = [path, "--socket-fd", String(targetFD)] + extraArguments
-        if input != nil || display != nil {
+        if input != nil || display != nil || benchmarkAck != nil {
             var mappings: [(source: Int32, target: Int32)] = [(childFD, targetFD)]
             if let input { mappings.append((input.child, childInputFD)) }
             if let display { mappings.append((display.child, childDisplayFD)) }
-            // The child ends could sit on 3, 4 or 5 and be overwritten by the first dup2: move them above 9 first. The copies
+            if let benchmarkAck { mappings.append((benchmarkAck.child, childBenchmarkAckFD)) }
+            // The child ends could sit on 3-6 and be overwritten by the first dup2: move them above 9 first. The copies
             // are closed in the child after the dup2 and in this process after the spawn.
             var sources: [Int32] = []
             for mapping in mappings {
@@ -116,6 +120,7 @@ public enum VMHostLaunch {
             var originals = [childFD, parentFD]
             if let input { originals += [input.child, input.parent] }
             if let display { originals += [display.child, display.parent] }
+            if let benchmarkAck { originals += [benchmarkAck.child, benchmarkAck.parent] }
             for descriptor in originals where !targets.contains(descriptor) {
                 _ = posix_spawn_file_actions_addclose(&actions, descriptor)
             }
@@ -125,6 +130,7 @@ public enum VMHostLaunch {
                 if inputVersion != 1 { arguments += ["--input-version", String(inputVersion)] }
             }
             if display != nil { arguments += ["--display-fd", String(childDisplayFD)] }
+            if benchmarkAck != nil { arguments += ["--display-benchmark-ack-fd", String(childBenchmarkAckFD)] }
         } else {
             guard posix_spawn_file_actions_adddup2(&actions, childFD, targetFD) == 0 else {
                 throw VMHostLaunchError.spawnFailed

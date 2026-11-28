@@ -57,6 +57,28 @@ class Stage10DisplayProbeBuilderTest(unittest.TestCase):
                          b"".join(BUILDER.u32(value) for value in BUILDER.bars_table_dwords()))
         self.assertEqual(manifest["expected_retired"], 73_294)
 
+    def test_opt_in_benchmark_loop_keeps_pixels_guest_owned_and_generation_loop_bounded(self) -> None:
+        for width, height in [(1920, 1080), (2560, 1600)]:
+            with self.subTest(width=width, height=height):
+                image, manifest = BUILDER.build("bars", width, height, 0, benchmark_loop=True)
+                repeated, repeated_manifest = BUILDER.build("bars", width, height, 0, benchmark_loop=True)
+                self.assertEqual(image, repeated)
+                self.assertEqual(manifest, repeated_manifest)
+                self.assertTrue(BUILDER.image_crc_is_valid(image))
+                self.assertEqual(manifest["frame_bytes"], width * height * 4)
+                self.assertEqual(
+                    manifest["expected_frame_sha256"],
+                    BUILDER.sha256(BUILDER.DISPLAY_PATTERN.render("bars", width, height, 0)),
+                )
+                self.assertEqual(manifest["benchmark"]["generation_loop_instructions"], 1_500_004)
+                self.assertTrue(manifest["benchmark"]["requires_presentation_ack_before_next_owner_step"])
+                # The opt-in loop is in guest code after the normal frame setup; it is absent from the legacy fixture.
+                self.assertIn(b"\x41\xbb\x01\x00\x00\x00\x41\xff\xc3", image[BUILDER.CODE_OFFSET:0x200])
+
+    def test_two_screen_and_benchmark_loop_are_mutually_exclusive(self) -> None:
+        with self.assertRaises(BUILDER.BuildError):
+            BUILDER.build("bars", 64, 48, 0, second_screen=True, benchmark_loop=True)
+
     def test_guest_algorithm_equals_the_reference_for_other_sizes_and_seeds(self) -> None:
         pattern = BUILDER.DISPLAY_PATTERN
         for width, height, seed in [

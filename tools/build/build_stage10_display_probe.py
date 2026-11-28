@@ -144,6 +144,7 @@ def assemble_probe(
     halt: bool = True,
     read_frame_status: bool = True,
     save_frame_status: bool = False,
+    benchmark_loop: bool = False,
 ) -> tuple[bytes, int]:
     """Return (machine code, retired instruction count up to and including HLT)."""
     a = Assembler()
@@ -181,6 +182,19 @@ def assemble_probe(
         a.emit(0x44, 0x8B, 0x4E, 0x70)  # mov r9d, [rsi+STATUS]
         if save_frame_status:
             a.emit(0x45, 0x89, 0xCC)  # mov r12d, r9d (screen-1 loop uses r9d)
+    if benchmark_loop:
+        # S10-10 opt-in: pixels are drawn once, then the guest produces one new
+        # generation per owner-run quantum.  The host holds execution until the
+        # matching Metal presentation ACK, so this loop cannot outrun the reader.
+        a.emit(0x41, 0xBB, u32(1))  # mov r11d, 1 (frame generation already published above)
+        a.label("benchmark_generation")
+        a.emit(0x41, 0xFF, 0xC3)  # inc r11d
+        a.emit(0x44, 0x89, 0x9E, u32(0x80))  # mov [rsi+FRAME_GENERATION], r11d
+        a.emit(0xB9, u32(750_000))  # mov ecx, 750000
+        a.label("benchmark_delay")
+        a.emit(0xFF, 0xC9)  # dec ecx
+        a.jump8(0x75, "benchmark_delay")  # jnz; 1.5M instructions separate generations
+        a.jump8(0xEB, "benchmark_generation")
     if halt:
         a.emit(0xF4)  # hlt
     tail = (5 if save_frame_status else 4) if read_frame_status else 3
@@ -291,13 +305,16 @@ def simulate_guest_bars(width: int, height: int, seed: int) -> bytes:
 
 
 def build(
-    pattern: str, width: int, height: int, seed: int, second_screen: bool = False
+    pattern: str, width: int, height: int, seed: int, second_screen: bool = False,
+    benchmark_loop: bool = False,
 ) -> tuple[bytes, dict]:
     validate_parameters(pattern, width, height, seed)
-    table_offset = TABLE_OFFSET
-    table_gva = LINK_BASE + TABLE_OFFSET
-    code, retired = assemble_probe(width, height, seed, table_gva=table_gva, halt=not second_screen,
-                                   save_frame_status=second_screen)
+    if second_screen and benchmark_loop:
+        raise BuildError("the benchmark loop is single-screen only")
+    table_offset = 0x200 if benchmark_loop else TABLE_OFFSET
+    table_gva = LINK_BASE + table_offset
+    code, retired = assemble_probe(width, height, seed, table_gva=table_gva, halt=not (second_screen or benchmark_loop),
+                                   save_frame_status=second_screen, benchmark_loop=benchmark_loop)
     if second_screen:
         checker_code, checker_retired = assemble_checker_second_screen()
         # Keep the established table address. Jump across its reserved 32-byte range to
@@ -312,19 +329,25 @@ def build(
     reference = DISPLAY_PATTERN.render(pattern, width, height, seed)
     if simulate_guest_bars(width, height, seed) != reference:
         raise BuildError("guest algorithm disagrees with the reference pattern")
-    stem = f"display_probe_{pattern}_{width}x{height}_seed{seed:#x}" if seed else (
+    stem = f"display_bench_{pattern}_{width}x{height}_seed{seed:#x}" if benchmark_loop and seed else (
+        f"display_bench_{pattern}_{width}x{height}_seed0" if benchmark_loop else
+        f"display_probe_{pattern}_{width}x{height}_seed{seed:#x}" if seed else (
         f"display_probe_{pattern}_{width}x{height}_seed0"
+        )
     )
     if second_screen:
         stem = f"{stem}_two_screen"
     manifest = {
         "schema_version": 1,
-        "name": "Stage10DisplayProbeV1TwoScreen" if second_screen else "Stage10DisplayProbeV1",
+        "name": "Stage10DisplayFrameBenchmarkProbeV1" if benchmark_loop else (
+            "Stage10DisplayProbeV1TwoScreen" if second_screen else "Stage10DisplayProbeV1"
+        ),
         "generator": "tools/build/build_stage10_display_probe.py",
         "command": (
             f"python3 tools/build/build_stage10_display_probe.py --pattern {pattern} "
             f"--width {width} --height {height} --seed {seed:#x} "
-            f"{'--second-screen ' if second_screen else ''}--output-dir tests/fixtures/guest/stage10"
+            f"{'--second-screen ' if second_screen else ''}{'--benchmark-loop ' if benchmark_loop else ''}"
+            f"--output-dir tests/fixtures/guest/stage10"
         ),
         "image": f"{stem}.img",
         "image_container": "ODFWIMG1, trailing zero bytes trimmed; zero-padded to image_padded_bytes before load",
@@ -362,6 +385,14 @@ def build(
             "reference_frame": "checker_80x60_seed0x204080.raw",
             "expected_generation": 1,
         }
+    if benchmark_loop:
+        manifest["benchmark"] = {
+            "pixel_writes_per_frame": "guest draws the frame once before generation 1; later generations reuse those guest bytes",
+            "generation_loop_instructions": 1_500_004,
+            "generation_register": "r11d",
+            "bounded_owner_step": 1_000_000,
+            "requires_presentation_ack_before_next_owner_step": True,
+        }
     return image, manifest
 
 
@@ -376,6 +407,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--height", type=int, required=True, help=f"1..{MAX_HEIGHT}")
     parser.add_argument("--seed", type=lambda text: int(text, 0), default=0)
     parser.add_argument("--second-screen", action="store_true", help="also configure and draw screen 1")
+    parser.add_argument("--benchmark-loop", action="store_true", help="draw once, then emit paced guest generations for S10-10")
     parser.add_argument("--output-dir", type=Path, required=True)
     return parser.parse_args(argv)
 
@@ -383,7 +415,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
-        image, manifest = build(args.pattern, args.width, args.height, args.seed, args.second_screen)
+        image, manifest = build(args.pattern, args.width, args.height, args.seed, args.second_screen, args.benchmark_loop)
     except (BuildError, DISPLAY_PATTERN.PatternError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2

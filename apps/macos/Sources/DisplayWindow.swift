@@ -138,6 +138,7 @@ package final class DisplayWindow {
     private let input: InputChannelUI?
     /// The frame that is shown, as published with the last reader state (S10-16, section 5.3 step 6).
     private var shownInfo: ShownFrame?
+    private var benchmarkGeneration: UInt64?
     private var keyMonitor: Any?
     private var focusObservers: [NSObjectProtocol] = []
 
@@ -222,6 +223,12 @@ package final class DisplayWindow {
             + "physical=\(Int(drawable.width))x\(Int(drawable.height)) scale=\(scale)"
     }
 
+    package var benchmarkGeometry: (logicalWidth: Int, logicalHeight: Int, physicalWidth: Int, physicalHeight: Int, scale: Double) {
+        let scale = window.backingScaleFactor
+        let drawable = view.layerForPresentation.drawableSize
+        return (Int(view.bounds.width), Int(view.bounds.height), Int(drawable.width), Int(drawable.height), Double(scale))
+    }
+
     /// Redraws the current state after a resize or scale change; the last frame stays in the presenter.
     private func redraw() {
         refresh(state: lastState, detail: lastDetail)
@@ -243,8 +250,9 @@ package final class DisplayWindow {
 
     /// Reader state together with the frame that is shown (nil when no frame is current). `shown` feeds the absolute
     /// position of mouse events (INPUT_TRANSPORT_V1.md 5.3 step 6).
-    package func update(state: FrameReaderState, detail: String?, shown: ShownFrame?) {
+    package func update(state: FrameReaderState, detail: String?, shown: ShownFrame?, benchmarkGeneration: UInt64? = nil) {
         shownInfo = shown
+        self.benchmarkGeneration = benchmarkGeneration
         refresh(state: state, detail: detail)
     }
 
@@ -296,7 +304,8 @@ package final class DisplayWindow {
             logicalWidth: Double(view.bounds.width), logicalHeight: Double(view.bounds.height), scale: Double(scale))
         layer.drawableSize = CGSize(width: size.width, height: size.height)
         guard let drawable = layer.nextDrawable() else { return }
-        presenter.render(to: drawable, background: background, mode: mode, drawFrame: drawFrame)
+        presenter.render(to: drawable, background: background, mode: mode, drawFrame: drawFrame,
+                         benchmarkGeneration: benchmarkGeneration)
     }
 }
 

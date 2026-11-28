@@ -640,6 +640,7 @@ final class FrameTransportWriter {
     }
 
     var hasPendingOutput: Bool { !queue.isEmpty }
+    var statistics: String { queue.statistics }
 
     func flush(fd: Int32) throws { try queue.flush(fd: fd) }
 
@@ -676,7 +677,8 @@ final class FrameTransportWriter {
     /// synthetic writer without a device (FRAME_TRANSPORT_V1.md 11.10, item 5).
     func publishFrame(
         mode: od_display_mode,
-        read: (UnsafeMutablePointer<UInt8>, Int, inout od_display_frame_info) -> UInt32
+        read: (UnsafeMutablePointer<UInt8>, Int, inout od_display_frame_info) -> UInt32,
+        benchmarkSample: ((UInt64, UInt64, UInt64, UInt64) -> Void)? = nil
     ) throws -> Bool {
         // 11.5: a screen whose last MODE is inactive (no signal, disabled) has no frame to publish; nothing is chosen,
         // invalidated or read for it. A frame of a newer mode queues its MODE first, below.
@@ -698,7 +700,11 @@ final class FrameTransportWriter {
         var info = od_display_frame_info()
         info.abi_version = vmhost_display_abi_version_v1()
         info.struct_size = UInt32(OD_DISPLAY_FRAME_INFO_SIZE_V1)
+        let copyWallStart = benchmarkSample == nil ? 0 : DispatchTime.now().uptimeNanoseconds
+        let copyCPUStart = benchmarkSample == nil ? 0 : s10BenchmarkThreadCPUTimeNs()
         let status = read(slotPixels(slot), length, &info)
+        let copyCPUTime = benchmarkSample == nil ? 0 : s10BenchmarkThreadCPUTimeNs() &- copyCPUStart
+        let copyWallTime = benchmarkSample == nil ? 0 : DispatchTime.now().uptimeNanoseconds &- copyWallStart
         if status != OD_DISPLAY_STATUS_OK.rawValue {
             switch status {
             case OD_DISPLAY_STATUS_NO_FRAME.rawValue, OD_DISPLAY_STATUS_NO_ACTIVE_MODE.rawValue,
@@ -734,9 +740,11 @@ final class FrameTransportWriter {
         odft_store_relaxed_u64(word64(descriptor + 48), 0)
         odft_store_relaxed_u64(word64(descriptor + 56), 0)
         odft_store_release_u64(word64(descriptor), generation)
+        let publishMachTime = benchmarkSample == nil ? 0 : s10BenchmarkMachTimeNs()
         slotGeneration[slot] = generation
         front = slot
         lastPublished = generation
+        benchmarkSample?(generation, copyWallTime, copyCPUTime, publishMachTime)
         // Step 8: the socket write happens after the publication.
         queue.queueFrame(screen: screen, Message.frame(generation: generation, modeChangeCount: modeCount, slot: UInt32(slot), screen: UInt32(screen)))
         return true
@@ -968,7 +976,8 @@ enum DisplaySmoke {
     static func openOwnerFrameStream(
         on fd: Int32,
         mode: od_display_mode,
-        read: (UnsafeMutablePointer<UInt8>, Int, inout od_display_frame_info) -> UInt32
+        read: (UnsafeMutablePointer<UInt8>, Int, inout od_display_frame_info) -> UInt32,
+        benchmarkSample: ((UInt64, UInt64, UInt64, UInt64) -> Void)? = nil
     ) throws -> OwnerFrameStream {
         guard mode.flags & vmhost_display_mode_flag_active() != 0,
               mode.width > 0, mode.height > 0, mode.mode_change_count > 0 else {
@@ -1001,7 +1010,7 @@ enum DisplaySmoke {
         try writer.queueMode(count: mode.mode_change_count, active: true, width: mode.width, height: mode.height,
                              stride: mode.stride, format: mode.format)
         try flushOwnerFrameOutput(writer, fd: fd)
-        guard try writer.publishFrame(mode: mode, read: read) else {
+        guard try writer.publishFrame(mode: mode, read: read, benchmarkSample: benchmarkSample) else {
             throw FrameTransportError.hostRefusal("owner READY frame was not published")
         }
         try flushOwnerFrameOutput(writer, fd: fd)
@@ -1012,7 +1021,8 @@ enum DisplaySmoke {
     static func publishOwnerFrame(
         stream: OwnerFrameStream,
         mode: od_display_mode,
-        read: (UnsafeMutablePointer<UInt8>, Int, inout od_display_frame_info) -> UInt32
+        read: (UnsafeMutablePointer<UInt8>, Int, inout od_display_frame_info) -> UInt32,
+        benchmarkSample: ((UInt64, UInt64, UInt64, UInt64) -> Void)? = nil
     ) throws -> UInt64? {
         guard mode.flags & vmhost_display_mode_flag_active() != 0,
               mode.width > 0, mode.height > 0, mode.mode_change_count > 0 else {
@@ -1022,7 +1032,7 @@ enum DisplaySmoke {
             try stream.writer.queueMode(count: mode.mode_change_count, active: true, width: mode.width,
                                         height: mode.height, stride: mode.stride, format: mode.format)
         }
-        let published = try stream.writer.publishFrame(mode: mode, read: read)
+        let published = try stream.writer.publishFrame(mode: mode, read: read, benchmarkSample: benchmarkSample)
         try flushOwnerFrameOutput(stream.writer, fd: stream.fd)
         return published ? stream.writer.lastPublishedGeneration : nil
     }
@@ -1293,6 +1303,7 @@ enum DisplaySmoke {
 final class OwnerFrameStream {
     fileprivate let fd: Int32
     fileprivate let writer: FrameTransportWriter
+    var statistics: String { writer.statistics }
     private var closed = false
 
     fileprivate init(fd: Int32, writer: FrameTransportWriter) {
