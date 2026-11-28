@@ -378,4 +378,29 @@ package final class MetalPresenter {
         }
         return (targetWidth, targetHeight, pixels, viewport.viewport, viewport.cursor)
     }
+
+    /// Test seam for the no-frame states used by NO_SIGNAL and MODE_CHANGING. The caller clears the shown frame first;
+    /// an accepted cursor may remain cached, but encode must leave this cleared target untouched without a shown frame.
+    package func renderOffscreenNoFrame(targetWidth: Int, targetHeight: Int) -> [UInt8]? {
+        guard targetWidth > 0, targetHeight > 0, shownSize == nil else { return nil }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm, width: targetWidth, height: targetHeight, mipmapped: false)
+        descriptor.usage = .renderTarget
+        descriptor.storageMode = .shared
+        guard let target = device.makeTexture(descriptor: descriptor),
+              let commandBuffer = queue.makeCommandBuffer() else { return nil }
+        _ = encode(
+            into: target, background: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0), mode: .fit,
+            commandBuffer: commandBuffer)
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        guard commandBuffer.status == .completed else { return nil }
+        var pixels = [UInt8](repeating: 0, count: targetWidth * targetHeight * 4)
+        pixels.withUnsafeMutableBytes { raw in
+            target.getBytes(
+                raw.baseAddress!, bytesPerRow: targetWidth * 4,
+                from: MTLRegionMake2D(0, 0, targetWidth, targetHeight), mipmapLevel: 0)
+        }
+        return pixels
+    }
 }

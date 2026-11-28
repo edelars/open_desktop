@@ -381,11 +381,12 @@
 
 ### S10-14. Курсор
 
-- [ ] Принято после ревью.
+- [x] Принято 2026-11-27 после независимого review.
 - **Где:** `od-machine` (регистры и память курсора), `FRAME_TRANSPORT_V1.md` (поле курсора в описателе слота или отдельная область), `apps/macos/Sources/MetalPresenter.swift` (наложение).
 - **Сделать:** аппаратный курсор как отдельное маленькое изображение с позицией и hotspot; host накладывает его при показе, не меняя кадр гостя; скрытие/показ.
-- **Проверить:** offscreen дамп с курсором в известной позиции совпадает с эталоном, построенным скриптом; перемещение курсора не меняет поколение кадра.
+- **Проверить:** offscreen Metal overlay сравнивается с независимым эталоном для позиции, hotspot, show/hide, clipping и drawable scale; translucent texels допускают только заранее записанный допуск DISPLAY.md §3. Перемещение, hotspot и show/hide не меняют generation; `NO_SIGNAL` и `MODE_CHANGING` после clear не показывают закешированный курсор. Тесты UI проверяют presenter и viewer state handling раздельно; полный guest registers → ABI → VMHost → Metal путь не заявляется.
 - **Готово:** курсор не требует перерисовки всего кадра гостем.
+- **Текущий статус (2026-11-27):** offscreen goldens, generation, geometry/transport и no-frame suppression проверки прошли локально и independent review PASS. Драйвер/гостевой путь и сквозная проверка registers → ABI → VMHost → Metal остаются непроверенными.
 
 ### S10-15. Несколько экранов
 

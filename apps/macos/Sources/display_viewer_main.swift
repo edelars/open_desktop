@@ -440,7 +440,15 @@ private func runOffscreen(config: ViewerConfig, dumpPath: String) throws {
             _ = session.shutdown()
             throw ViewerError.usage("drawable \(physical.width)x\(physical.height) exceeds 16384")
         }
-        if let test = config.cursorTest { injectTestCursor(test, into: presenter) }
+        if let test = config.cursorTest {
+            let generationBefore = session.reader.screens[target].lastFrame?.generation
+            injectTestCursor(test, into: presenter)
+            let generationAfter = session.reader.screens[target].lastFrame?.generation
+            guard generationBefore == generationAfter else {
+                _ = session.shutdown()
+                throw ViewerError.state("cursor overlay changed frame generation \(generationBefore ?? 0) -> \(generationAfter ?? 0)")
+            }
+        }
         rendered = presenter.renderOffscreen(targetWidth: physical.width, targetHeight: physical.height, mode: config.mode)
     }
     let frameSize = presenter.shownSize
