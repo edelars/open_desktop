@@ -30,6 +30,7 @@ enum DisplayTestFault: Equatable {
     case midWrite(publication: Int)
     case flood(frames: Int)
     case modeChange
+    case windowLifecycle
 
     static var isCompiledIn: Bool {
         #if DEBUG
@@ -50,6 +51,8 @@ enum DisplayTestFault: Equatable {
             return .flood(frames: frames)
         case ("mode-change", 1):
             return .modeChange
+        case ("window-lifecycle", 1):
+            return .windowLifecycle
         default:
             return nil
         }
@@ -66,8 +69,12 @@ final class DisplayFaultDriver {
     private var deadlineNs: UInt64 = 0
     private var floodPublished = 0
     private var firstModeCount: UInt64 = 0
+    private let windowLifecycleTriggerFD: Int32?
 
-    init(fault: DisplayTestFault) { self.fault = fault }
+    init(fault: DisplayTestFault, windowLifecycleTriggerFD: Int32? = nil) {
+        self.fault = fault
+        self.windowLifecycleTriggerFD = windowLifecycleTriggerFD
+    }
 
     private func log(_ text: String) {
         fputs("od-vmhost-smoke: fault-hook \(text)\n", stderr)
@@ -94,6 +101,11 @@ final class DisplayFaultDriver {
             try flood(frames: frames, writer: writer, session: session, fd: fd, publishFromDevice: publishFromDevice)
         case .modeChange:
             try modeChange(writer: writer, session: session, publishFromDevice: publishFromDevice)
+        case .windowLifecycle:
+            guard let triggerFD = windowLifecycleTriggerFD else {
+                throw FrameTransportError.hostRefusal("window-lifecycle trigger descriptor is missing")
+            }
+            try windowLifecycle(writer: writer, session: session, triggerFD: triggerFD, publishFromDevice: publishFromDevice)
         }
     }
 
@@ -212,6 +224,50 @@ final class DisplayFaultDriver {
                                                  generation: writer.lastPublishedGeneration + 1, modeCount: newCount)
             log("mode-change: first frame of mode \(newCount) published=\(published), generation \(writer.lastPublishedGeneration)")
             phase = 3
+        default:
+            break
+        }
+    }
+
+    // MARK: two-screen window lifecycle
+
+    /// Profile 4 has a static test pattern. Publish its real first frames, then wait for the viewer's explicit auxiliary
+    /// willClose acknowledgement before publishing one follow-up generation through the same writer.
+    private func windowLifecycle(
+        writer: FrameTransportWriter, session: OpaquePointer, triggerFD: Int32, publishFromDevice: () throws -> Void
+    ) throws {
+        switch phase {
+        case 0:
+            try publishFromDevice() // real screen-0 and screen-1 frames from the profile-4 display session
+            if writer.lastPublishedGeneration > 0 {
+                firstModeCount = writer.queuedMode
+                phase = 1
+                deadlineNs = Self.nowNs() + 15_000_000_000
+            }
+        case 1:
+            var trigger: UInt8 = 0
+            let received = recv(triggerFD, &trigger, 1, MSG_DONTWAIT)
+            if received < 0 {
+                if errno == EAGAIN || errno == EWOULDBLOCK {
+                    guard Self.nowNs() < deadlineNs else {
+                        throw FrameTransportError.hostRefusal("window-lifecycle close trigger timed out")
+                    }
+                    return
+                }
+                throw FrameTransportError.hostRefusal("window-lifecycle trigger read failed: \(errno)")
+            }
+            guard received == 1, trigger == 1 else {
+                throw FrameTransportError.hostRefusal("window-lifecycle close trigger was malformed or closed")
+            }
+            let triggerNs = Self.nowNs()
+            let device = try deviceMode(session)
+            let generation = writer.lastPublishedGeneration + 1
+            let published = try publishSynthetic(writer, width: device.width, height: device.height,
+                                                 generation: generation, modeCount: firstModeCount)
+            guard published else { throw FrameTransportError.hostRefusal("window-lifecycle follow-up frame was not published") }
+            let publishedNs = Self.nowNs()
+            log("window-lifecycle: close trigger received_ns=\(triggerNs); screen 0 follow-up generation \(generation) published_ns=\(publishedNs) through the profile-4 writer")
+            phase = 2
         default:
             break
         }

@@ -82,6 +82,8 @@ struct DisplaySmokeOptions {
     let screens: Int
     /// S10-24, test-only fault injection (DisplayFaultHook.swift); parsed in every build, acted on only in a debug build.
     let testFault: DisplayTestFault?
+    /// S10-15, DEBUG-only event from the window harness; causes one post-close frame through the existing writer.
+    let windowLifecycleTriggerFD: Int32?
 
     /// Returns nil when `--display-smoke` is absent (normal VMHost path).
     static func parse(_ args: [String]) throws -> DisplaySmokeOptions? {
@@ -94,6 +96,7 @@ struct DisplaySmokeOptions {
         var inputTrace = false
         var screens = 1
         var testFault: DisplayTestFault?
+        var windowLifecycleTriggerFD: Int32?
         var profile: DisplaySmokeProfile?
         var probeBudget: UInt64?
         var index = 0
@@ -136,6 +139,9 @@ struct DisplaySmokeOptions {
                 // S10-24: the hook exists only in a debug build; a release build refuses the flag like any unknown one.
                 guard DisplayTestFault.isCompiledIn, let fault = DisplayTestFault.parse(value) else { throw FrameTransportError.usage }
                 testFault = fault
+            case "--display-window-lifecycle-trigger-fd":
+                guard let fd = Int32(value), fd >= 0 else { throw FrameTransportError.usage }
+                windowLifecycleTriggerFD = fd
             default:
                 throw FrameTransportError.usage
             }
@@ -149,11 +155,19 @@ struct DisplaySmokeOptions {
         // The input descriptor must be another one than the frame socket; the trace needs a channel.
         guard inputFD != socketFD, inputFD != nil || !inputTrace else { throw FrameTransportError.usage }
         guard inputFD != nil || inputVersion == 1 else { throw FrameTransportError.usage }
-        // The fault hook drives screen 0 of the test pattern; it excludes the other profiles and the gate.
-        guard testFault == nil || (profile == .pattern && screens == 1 && !hold) else { throw FrameTransportError.usage }
+        guard windowLifecycleTriggerFD.map({ $0 != socketFD && $0 != inputFD }) ?? true,
+              (testFault == .windowLifecycle) == (windowLifecycleTriggerFD != nil) else {
+            throw FrameTransportError.usage
+        }
+        // S10-24 fault hooks drive screen 0 on one-screen profile 1. The S10-15 lifecycle hook is the only two-screen
+        // exception: it publishes profile-4 screen frames first, then one bounded screen-0 follow-up generation.
+        guard testFault == nil || (profile == .pattern && !hold
+              && (screens == 1 || (screens == 2 && testFault == .windowLifecycle))) else {
+            throw FrameTransportError.usage
+        }
         return DisplaySmokeOptions(
             socketFD: socketFD, profile: profile, probeBudget: probeBudget ?? defaultProbeBudget, pollHz: pollHz, holdUntilClaim: hold, inputFD: inputFD, inputVersion: inputVersion, inputTrace: inputTrace,
-            screens: screens, testFault: testFault)
+            screens: screens, testFault: testFault, windowLifecycleTriggerFD: windowLifecycleTriggerFD)
     }
 }
 
@@ -1216,7 +1230,9 @@ enum DisplaySmoke {
             }
         }
         #if DEBUG
-        let faultDriver = options.testFault.map { DisplayFaultDriver(fault: $0) }
+        let faultDriver = options.testFault.map {
+            DisplayFaultDriver(fault: $0, windowLifecycleTriggerFD: options.windowLifecycleTriggerFD)
+        }
         #endif
         while true {
             // One quantum, then a check no more often than the poll rate (the wait below).

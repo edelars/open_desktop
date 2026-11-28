@@ -16,6 +16,7 @@ import ODShared
 // without any window and writes the raw frame (B, G, R, X rows, stride = width * 4).
 //
 // usage: display-viewer --vmhost PATH [--profile pattern|probe] [--dump-frame PATH [--dump-size WxH] [--backing-scale S] [--dump-cursor-test X,Y,HX,HY,E[,T]]] [--dump-screen1 PATH --screens 2] [--pixel-exact] [--input-channel] [--timeout-ms N] [--close-after-ms N]
+// S10-15 `--window-lifecycle-smoke` (test-only): profile-4 two-screen AppKit window creation, frame, close and teardown assertions.
 //
 // S10-24 `--watch-ms N` (test-only, offscreen, no window, no dump): prints one `viewer-state: ...` line for every change of the
 // reader state of screen 0 until the connection ends or N ms have passed, then stops VMHost and prints one `viewer-end: ...` line.
@@ -77,6 +78,7 @@ private struct ViewerConfig {
     var watchMs: UInt64?
     var timeoutMs: UInt64 = 10_000
     var closeAfterMs: UInt64?
+    var windowLifecycleSmoke = false
     var pixelExact = false
     var inputChannel = false
     var dumpLogicalSize: (width: Int, height: Int)?
@@ -92,6 +94,7 @@ private struct ViewerConfig {
         var pixelExact = false
         var inputChannel = false
         var benchmarkProgress = false
+        var windowLifecycleSmoke = false
         while index < args.count {
             if args[index] == "--pixel-exact" {
                 pixelExact = true
@@ -105,6 +108,11 @@ private struct ViewerConfig {
             }
             if args[index] == "--benchmark-progress" {
                 benchmarkProgress = true
+                index += 1
+                continue
+            }
+            if args[index] == "--window-lifecycle-smoke" {
+                windowLifecycleSmoke = true
                 index += 1
                 continue
             }
@@ -187,6 +195,14 @@ private struct ViewerConfig {
         }
         config.pixelExact = pixelExact
         config.inputChannel = inputChannel
+        config.windowLifecycleSmoke = windowLifecycleSmoke
+        if windowLifecycleSmoke {
+            guard config.profile == "pattern", config.screens == 2, config.dumpPath == nil, !inputChannel,
+                  config.watchMs == nil, values["dump-cursor-test"] == nil, values["dump-size"] == nil,
+                  values["backing-scale"] == nil, values["close-after-ms"] == nil else {
+                throw ViewerError.usage("--window-lifecycle-smoke needs profile pattern, two screens, and normal live window mode")
+            }
+        }
         if inputChannel, config.dumpPath != nil {
             throw ViewerError.usage("--input-channel needs the window mode (no --dump-frame)")
         }
@@ -243,8 +259,21 @@ private final class ViewerSession {
     let input: InputChannelUI?
     let benchmarkAck: BenchmarkPresentationAck?
     private let pid: pid_t
+    private let windowLifecycleSmoke: Bool
+    private let windowLifecycleTriggerFD: Int32?
+    private(set) var lastFrameFingerprints: [Int: UInt64] = [:]
+
+    private static func fnv64(_ bytes: UnsafeRawBufferPointer) -> UInt64 {
+        var value: UInt64 = 14_695_981_039_346_656_037
+        for byte in bytes {
+            value ^= UInt64(byte)
+            value = value &* 1_099_511_628_211
+        }
+        return value
+    }
 
     init(config: ViewerConfig, presenter: MetalPresenter) throws {
+        windowLifecycleSmoke = config.windowLifecycleSmoke
         // One presenter per configured screen, created before any frame can arrive (main thread).
         var presenters = [presenter]
         if config.screens == 2 { presenters.append(try MetalPresenter()) }
@@ -252,12 +281,23 @@ private final class ViewerSession {
         let sockets = try VMHostLaunch.makeSocketPair()
         var inputSockets: (parent: Int32, child: Int32)?
         var benchmarkSockets: (parent: Int32, child: Int32)?
+        var lifecycleSockets: (parent: Int32, child: Int32)?
+        if config.windowLifecycleSmoke {
+            do {
+                lifecycleSockets = try VMHostLaunch.makeSocketPair()
+            } catch {
+                Darwin.close(sockets.parent)
+                Darwin.close(sockets.child)
+                throw error
+            }
+        }
         if config.inputChannel {
             do {
                 inputSockets = try VMHostLaunch.makeSocketPair()
             } catch {
                 Darwin.close(sockets.parent)
                 Darwin.close(sockets.child)
+                if let lifecycleSockets { Darwin.close(lifecycleSockets.parent); Darwin.close(lifecycleSockets.child) }
                 throw error
             }
         }
@@ -268,6 +308,7 @@ private final class ViewerSession {
                 Darwin.close(sockets.parent)
                 Darwin.close(sockets.child)
                 if let inputSockets { Darwin.close(inputSockets.parent); Darwin.close(inputSockets.child) }
+                if let lifecycleSockets { Darwin.close(lifecycleSockets.parent); Darwin.close(lifecycleSockets.child) }
                 throw error
             }
         }
@@ -282,12 +323,13 @@ private final class ViewerSession {
             } else {
                 extraArguments = ["--display-smoke", config.profile]
                     + (config.screens == 2 ? ["--display-screens", "2"] : [])
+                    + (config.windowLifecycleSmoke ? ["--display-test-fault", "window-lifecycle"] : [])
             }
             child = try VMHostLaunch.spawnHelper(
                 path: config.vmhost,
                 extraArguments: extraArguments,
                 parentFD: sockets.parent, childFD: sockets.child, input: inputSockets, inputVersion: 2,
-                benchmarkAck: benchmarkSockets)
+                benchmarkAck: benchmarkSockets, windowLifecycleTrigger: lifecycleSockets)
         } catch {
             Darwin.close(sockets.parent)
             Darwin.close(sockets.child)
@@ -296,6 +338,7 @@ private final class ViewerSession {
                 Darwin.close(inputSockets.child)
             }
             if let benchmarkSockets { Darwin.close(benchmarkSockets.parent); Darwin.close(benchmarkSockets.child) }
+            if let lifecycleSockets { Darwin.close(lifecycleSockets.parent); Darwin.close(lifecycleSockets.child) }
             throw error
         }
         pid = child
@@ -311,6 +354,12 @@ private final class ViewerSession {
             benchmarkAck = BenchmarkPresentationAck(fd: benchmarkSockets.parent)
         } else {
             benchmarkAck = nil
+        }
+        if let lifecycleSockets {
+            Darwin.close(lifecycleSockets.child)
+            windowLifecycleTriggerFD = lifecycleSockets.parent
+        } else {
+            windowLifecycleTriggerFD = nil
         }
         reader = FrameReader(fd: sockets.parent)
         if config.profile == "benchmark" {
@@ -338,6 +387,10 @@ private final class ViewerSession {
             copy: { screen, pixels, frame in
                 guard screen < presentersNow.count else { return false }
                 let succeeded = presentersNow[screen].upload(pixels: pixels, frame: frame)
+                if succeeded && windowLifecycleSmoke {
+                    lastFrameFingerprints[screen] = Self.fnv64(
+                        UnsafeRawBufferPointer(start: pixels, count: frame.stride * frame.height))
+                }
                 uploaded[screen] = succeeded
                 return succeeded
             },
@@ -352,6 +405,9 @@ private final class ViewerSession {
             let acceptedBefore = screen < counts.count ? counts[screen].0 : 0
             if current.acceptedCount != acceptedBefore {
                 presenter.commit(frameGeneration: current.lastFrame?.generation)
+                if windowLifecycleSmoke, let frame = current.lastFrame {
+                    fputs("WINDOW_LIFECYCLE|READER_ACCEPTED|screen=\(screen)|generation=\(frame.generation)|accepted_count=\(current.acceptedCount)|fnv64=\(String(format: "%016llx", lastFrameFingerprints[screen] ?? 0))\n", stderr)
+                }
             } else if uploaded[screen] {
                 presenter.discard()
             }
@@ -420,11 +476,28 @@ private final class ViewerSession {
         return childStatus ?? 255
     }
 
+    var childIsRunning: Bool {
+        childLock.lock()
+        defer { childLock.unlock() }
+        return reapLocked(timeoutMs: 0) == nil
+    }
+
     /// munmap + close the socket, then stop VMHost. Returns VMHost's exit status.
     func shutdown() -> Int32 {
         reader.teardown()
         benchmarkAck?.close()
+        if let windowLifecycleTriggerFD { Darwin.close(windowLifecycleTriggerFD) }
         return stopChild()
+    }
+
+    @discardableResult
+    func signalAuxiliaryWindowClosed() -> UInt64? {
+        guard windowLifecycleSmoke, let windowLifecycleTriggerFD else { return nil }
+        var byte: UInt8 = 1
+        let sendStartedNs = DispatchTime.now().uptimeNanoseconds
+        let written = Darwin.send(windowLifecycleTriggerFD, &byte, 1, 0)
+        guard written == 1 else { return nil }
+        return sendStartedNs
     }
 
     /// Pumps until the connection is announced (or failed), before any window exists (S10-15).
@@ -745,6 +818,13 @@ private func runWatch(config: ViewerConfig, watchMs: UInt64) throws {
 // MARK: Window
 
 private final class ViewerDelegate: NSObject, NSApplicationDelegate {
+    private enum WindowLifecycleStage {
+        case waitingForFrames
+        case waitingAfterAuxiliaryClose
+        case closingPrimary
+        case finished
+    }
+
     private let config: ViewerConfig
     private var session: ViewerSession?
     /// One window per screen (S10-15); index 0 is the primary window whose closing ends the viewer (16.11).
@@ -754,6 +834,21 @@ private final class ViewerDelegate: NSObject, NSApplicationDelegate {
     private var stopFlag = false
     private var exitStatus: Int32 = 0
     private var readerStarted = false
+    private var lifecycleStage: WindowLifecycleStage = .waitingForFrames
+    private weak var lifecyclePrimaryDisplay: DisplayWindow?
+    private weak var lifecyclePrimaryWindow: NSWindow?
+    private weak var lifecycleAuxiliaryDisplay: DisplayWindow?
+    private weak var lifecycleAuxiliaryWindow: NSWindow?
+    private var lifecycleAuxiliaryWillClose = false
+    private var lifecyclePrimaryWillClose = false
+    private var lifecyclePrimaryHiddenAfterClose = false
+    private var lifecycleFollowupSnapshotLogged = false
+    private var lifecycleInitialGenerations: [UInt64] = []
+    private var lifecycleInitialAccepted: [Int] = []
+    private var lifecycleInitialFingerprints: [UInt64] = []
+    private var lifecycleAuxiliaryClosedAtNs: UInt64 = 0
+    private var lifecycleAuxiliaryCloseEventNs: UInt64 = 0
+    private var lifecycleCloseObservers: [Int: NSObjectProtocol] = [:]
 
     init(config: ViewerConfig) { self.config = config }
 
@@ -774,6 +869,14 @@ private final class ViewerDelegate: NSObject, NSApplicationDelegate {
             }
             // The windows are created after the ANNOUNCE of every screen, on the main thread, before the reader thread.
             session.waitForAnnounce(timeoutMs: config.timeoutMs)
+            if config.windowLifecycleSmoke {
+                guard session.reader.connection == .noSignal,
+                      session.reader.screens.count == 2,
+                      session.reader.screens.allSatisfy(\.announced) else {
+                    throw ViewerError.state("window lifecycle smoke did not receive ANNOUNCE for both screens")
+                }
+                print("WINDOW_LIFECYCLE|ANNOUNCED|screens=0,1|screen1=\(session.reader.screens[1].announced)")
+            }
             let title = session.presenters.count == 2 ? "Open Desktop display viewer (screen 0)"
                 : "Open Desktop display viewer (\(config.profile == "probe" ? "probe" : "test pattern"))"
             let benchmarkSize: NSSize
@@ -786,8 +889,21 @@ private final class ViewerDelegate: NSObject, NSApplicationDelegate {
             let first = DisplayWindow(
                 presenter: session.presenters[0], title: title,
                 contentSize: benchmarkSize, mode: config.mode, input: session.input)
+            if config.windowLifecycleSmoke {
+                first.window.identifier = NSUserInterfaceItemIdentifier("org.opendesk.s10-15.window-lifecycle.screen0")
+                lifecyclePrimaryDisplay = first
+                lifecyclePrimaryWindow = first.window
+                lifecycleCloseObservers[0] = NotificationCenter.default.addObserver(
+                    forName: NSWindow.willCloseNotification, object: first.window, queue: .main
+                ) { [weak self] notification in
+                    self?.windowLifecycleWillClose(screen: 0, window: notification.object as? NSWindow)
+                }
+            }
             windows.append(first)
             first.show()
+            if config.windowLifecycleSmoke {
+                try logLifecycleWindow(first, screen: 0, phase: "CREATED_SHOWN")
+            }
             if config.profile == "benchmark", let width = config.benchmarkWidth, let height = config.benchmarkHeight {
                 let geometry = first.benchmarkGeometry
                 fputs("S10_BENCH|window|guest_width=\(width)|guest_height=\(height)|logical_width=\(geometry.logicalWidth)|logical_height=\(geometry.logicalHeight)|drawable_width=\(geometry.physicalWidth)|drawable_height=\(geometry.physicalHeight)|scale=\(geometry.scale)\n", stderr)
@@ -796,17 +912,38 @@ private final class ViewerDelegate: NSObject, NSApplicationDelegate {
                 let second = DisplayWindow(
                     presenter: session.presenters[1], title: "Open Desktop display viewer (screen 1)",
                     contentSize: NSSize(width: 640, height: 480), mode: config.mode, input: nil)
+                if config.windowLifecycleSmoke {
+                    second.window.identifier = NSUserInterfaceItemIdentifier("org.opendesk.s10-15.window-lifecycle.screen1")
+                    lifecycleAuxiliaryDisplay = second
+                    lifecycleAuxiliaryWindow = second.window
+                    lifecycleCloseObservers[1] = NotificationCenter.default.addObserver(
+                        forName: NSWindow.willCloseNotification, object: second.window, queue: .main
+                    ) { [weak self] notification in
+                        self?.windowLifecycleWillClose(screen: 1, window: notification.object as? NSWindow)
+                    }
+                }
                 windows.append(second)
                 second.show()
+                if config.windowLifecycleSmoke {
+                    try logLifecycleWindow(second, screen: 1, phase: "CREATED_SHOWN")
+                }
             }
             // Closing the screen-0 window ends the viewer and therefore VMHost (FRAME_TRANSPORT_V1.md, 11.8).
-            NotificationCenter.default.addObserver(
-                forName: NSWindow.willCloseNotification, object: first.window, queue: .main
-            ) { _ in NSApp.terminate(nil) }
+            if !config.windowLifecycleSmoke {
+                NotificationCenter.default.addObserver(
+                    forName: NSWindow.willCloseNotification, object: first.window, queue: .main
+                ) { _ in NSApp.terminate(nil) }
+            }
             session.input?.start()
             NSApp.activate(ignoringOtherApps: true)
             readerStarted = true
             Thread.detachNewThread { [weak self] in self?.readerLoop(session) }
+            if config.windowLifecycleSmoke {
+                DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(20)) { [weak self] in
+                    guard let self, self.lifecycleStage != .finished else { return }
+                    self.failWindowLifecycle("timed out before primary-window teardown")
+                }
+            }
             if let delay = config.closeAfterMs {
                 DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Int(delay))) { NSApp.terminate(nil) }
             }
@@ -848,7 +985,11 @@ private final class ViewerDelegate: NSObject, NSApplicationDelegate {
             }
             // Each window shows its own screen (the connection state while connecting or after a failure, 11.7); the state
             // of screen 0 never stands in for another screen.
+            let acceptedAtNs = DispatchTime.now().uptimeNanoseconds
             let states: [FrameReaderState] = session.presenters.indices.map { session.reader.windowState(screen: $0) }
+            let generations = session.reader.screens.map { $0.lastFrame?.generation ?? 0 }
+            let acceptedCounts = session.reader.screens.map(\.acceptedCount)
+            let fingerprints = session.reader.screens.indices.map { session.lastFrameFingerprints[$0] ?? 0 }
             // S10-16: the shown frame for absolute mouse positions: only while SHOWING, with the mode count of that frame.
             var shown: ShownFrame?
             var shownGeneration: UInt64?
@@ -866,6 +1007,12 @@ private final class ViewerDelegate: NSObject, NSApplicationDelegate {
                     for (index, window) in self.windows.enumerated() where index < states.count {
                         window.update(state: states[index], detail: detail, shown: index == 0 ? shown : nil,
                                       benchmarkGeneration: index == 0 ? shownGeneration : nil)
+                        if self.config.windowLifecycleSmoke { window.window.displayIfNeeded() }
+                    }
+                    if self.config.windowLifecycleSmoke {
+                        self.advanceWindowLifecycleSmoke(session: session, states: states,
+                                                         generations: generations, acceptedCounts: acceptedCounts,
+                                                         fingerprints: fingerprints, acceptedAtNs: acceptedAtNs)
                     }
                 }
             }
@@ -873,6 +1020,132 @@ private final class ViewerDelegate: NSObject, NSApplicationDelegate {
         }
         // The reader belongs to this thread; ownership returns to the main thread through the semaphore.
         stopped.signal()
+    }
+
+    private func logLifecycleWindow(_ display: DisplayWindow, screen: Int, phase: String) throws {
+        let window = display.window
+        let expectedIdentifier = "org.opendesk.s10-15.window-lifecycle.screen\(screen)"
+        guard window.identifier?.rawValue == expectedIdentifier,
+              window.windowNumber > 0, window.isVisible,
+              NSApp.windows.contains(where: { $0 === window }) else {
+            throw ViewerError.state("screen \(screen) NSWindow was not created and ordered visibly")
+        }
+        print("WINDOW_LIFECYCLE|\(phase)|screen=\(screen)|id=\(expectedIdentifier)|window_number=\(window.windowNumber)|visible=\(window.isVisible)|listed=true")
+        fflush(stdout)
+        fflush(stdout)
+    }
+
+    private func windowLifecycleWillClose(screen: Int, window: NSWindow?) {
+        guard config.windowLifecycleSmoke, let window else { return }
+        let identifier = window.identifier?.rawValue ?? "missing"
+        print("WINDOW_LIFECYCLE|WILL_CLOSE|screen=\(screen)|id=\(identifier)|window_number=\(window.windowNumber)")
+        fflush(stdout)
+        if let observer = lifecycleCloseObservers.removeValue(forKey: screen) {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if screen == 1 {
+            guard identifier == "org.opendesk.s10-15.window-lifecycle.screen1" else {
+                failWindowLifecycle("unexpected NSWindow closed for auxiliary screen")
+                return
+            }
+            lifecycleAuxiliaryWillClose = true
+            let closeEventNs = DispatchTime.now().uptimeNanoseconds
+            lifecycleAuxiliaryCloseEventNs = closeEventNs
+            guard let triggerSentNs = session?.signalAuxiliaryWindowClosed() else {
+                failWindowLifecycle("could not send auxiliary close acknowledgement to VMHost")
+                return
+            }
+            print("WINDOW_LIFECYCLE|AUX_CLOSE_ACK|close_event_ns=\(closeEventNs)|trigger_send_started_ns=\(triggerSentNs)")
+        } else {
+            guard identifier == "org.opendesk.s10-15.window-lifecycle.screen0",
+                  lifecycleStage == .closingPrimary else {
+                failWindowLifecycle("primary NSWindow closed before lifecycle assertions completed")
+                return
+            }
+            lifecyclePrimaryWillClose = true
+        }
+    }
+
+    private func advanceWindowLifecycleSmoke(session: ViewerSession, states: [FrameReaderState],
+                                               generations: [UInt64], acceptedCounts: [Int], fingerprints: [UInt64],
+                                               acceptedAtNs: UInt64) {
+        guard config.windowLifecycleSmoke else { return }
+        switch lifecycleStage {
+        case .waitingForFrames:
+            guard states.count == 2, generations.count == 2, acceptedCounts.count == 2,
+                  fingerprints.count == 2, fingerprints[0] != 0, fingerprints[1] != 0,
+                  states[0] == .showing, states[1] == .showing,
+                  generations[0] > 0, generations[1] > 0,
+                  windows.count == 2 else { return }
+            lifecycleInitialGenerations = generations
+            lifecycleInitialAccepted = acceptedCounts
+            lifecycleInitialFingerprints = fingerprints
+            print("WINDOW_LIFECYCLE|SHOWING|screen0_generation=\(generations[0])|screen1_generation=\(generations[1])|screen0_accepted=\(acceptedCounts[0])|screen1_accepted=\(acceptedCounts[1])|screen0_fnv64=\(String(format: "%016llx", fingerprints[0]))|screen1_fnv64=\(String(format: "%016llx", fingerprints[1]))")
+            let auxiliary = windows[1]
+            lifecycleAuxiliaryDisplay = auxiliary
+            lifecycleAuxiliaryWindow = auxiliary.window
+            lifecycleAuxiliaryClosedAtNs = DispatchTime.now().uptimeNanoseconds
+            auxiliary.window.close()
+            windows.remove(at: 1)
+            lifecycleStage = .waitingAfterAuxiliaryClose
+        case .waitingAfterAuxiliaryClose:
+            guard lifecycleAuxiliaryWillClose else { return }
+            if !lifecycleFollowupSnapshotLogged, (generations.first ?? 0) > (lifecycleInitialGenerations.first ?? 0) {
+                lifecycleFollowupSnapshotLogged = true
+                print("WINDOW_LIFECYCLE|FOLLOWUP_SNAPSHOT|accepted_ns=\(acceptedAtNs)|close_event_ns=\(lifecycleAuxiliaryCloseEventNs)|state=\(states.first?.name ?? "missing")|generation=\(generations.first ?? 0)|fingerprint=\(String(format: "%016llx", fingerprints.first ?? 0))|initial_generation=\(lifecycleInitialGenerations.first ?? 0)|initial_fingerprint=\(String(format: "%016llx", lifecycleInitialFingerprints.first ?? 0))|screens=\(generations.count)|windows=\(windows.count)")
+                fflush(stdout)
+            }
+            guard generations.count == 2, acceptedCounts.count == 2,
+                  states.first == .showing, generations[0] > lifecycleInitialGenerations[0],
+                  acceptedAtNs > lifecycleAuxiliaryCloseEventNs else { return }
+            guard fingerprints.count == 2, fingerprints[0] != lifecycleInitialFingerprints[0] else {
+                failWindowLifecycle("screen 0 follow-up frame reused the prior pixel bytes")
+                return
+            }
+            guard session.childIsRunning else {
+                failWindowLifecycle("VMHost exited after auxiliary window close")
+                return
+            }
+            guard windows.count == 1, let primary = windows.first,
+                  primary.window.isVisible,
+                  NSApp.windows.contains(where: { $0 === primary.window }) else {
+                failWindowLifecycle("primary window or shared reader did not remain live")
+                return
+            }
+            let auxiliaryID = "org.opendesk.s10-15.window-lifecycle.screen1"
+            let auxiliaryStillListed = NSApp.windows.contains { $0.identifier?.rawValue == auxiliaryID }
+            if auxiliaryStillListed || lifecycleAuxiliaryDisplay != nil || lifecycleAuxiliaryWindow != nil {
+                let elapsed = DispatchTime.now().uptimeNanoseconds &- lifecycleAuxiliaryClosedAtNs
+                if elapsed > 2_000_000_000 {
+                    failWindowLifecycle("closed auxiliary NSWindow remained listed or retained")
+                } else {
+                    // Profile 4 has no further frames after the one lifecycle stimulus, so recheck AppKit release on a
+                    // bounded main-queue timer instead of waiting for another reader callback that may never arrive.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(50)) { [weak self] in
+                        self?.advanceWindowLifecycleSmoke(session: session, states: states, generations: generations,
+                                                          acceptedCounts: acceptedCounts, fingerprints: fingerprints,
+                                                          acceptedAtNs: acceptedAtNs)
+                    }
+                }
+                return
+            }
+            print("WINDOW_LIFECYCLE|AUX_DESTROYED_AND_READER_CONTINUED|accepted_ns=\(acceptedAtNs)|close_event_ns=\(lifecycleAuxiliaryCloseEventNs)|screen0_generation=\(generations[0])|screen0_initial_fnv64=\(String(format: "%016llx", lifecycleInitialFingerprints[0]))|screen0_fnv64=\(String(format: "%016llx", fingerprints[0]))|screen1_accepted=\(acceptedCounts[1])|vmhost_alive=true|primary_visible=true|aux_listed=false|aux_released=true")
+            lifecycleStage = .closingPrimary
+            primary.window.close()
+        case .closingPrimary, .finished:
+            break
+        }
+        fflush(stdout)
+    }
+
+    private func failWindowLifecycle(_ reason: String) {
+        guard config.windowLifecycleSmoke, lifecycleStage != .finished else { return }
+        fputs("WINDOW_LIFECYCLE|FAIL|\(reason)\n", stderr)
+        fflush(stderr)
+        setFailed()
+        lifecycleStage = .finished
+        if let primary = windows.first { primary.window.close() }
+        NSApp.terminate(nil)
     }
 
     private func setFailed() {
@@ -887,22 +1160,83 @@ private final class ViewerDelegate: NSObject, NSApplicationDelegate {
         return stopFlag
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        if config.windowLifecycleSmoke {
+            print("WINDOW_LIFECYCLE|LAST_WINDOW_TERMINATION_DECISION|return=true")
+            fflush(stdout)
+        }
+        return true
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard config.windowLifecycleSmoke, lifecyclePrimaryWillClose else { return .terminateNow }
+        // Defer only the final termination reply so AppKit can finish hiding the closed NSWindow. The actual request still
+        // comes through applicationShouldTerminateAfterLastWindowClosed returning true.
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) { [weak self] in
+            guard let self else {
+                sender.reply(toApplicationShouldTerminate: false)
+                return
+            }
+            let visible = NSApp.windows.contains {
+                $0.identifier?.rawValue == "org.opendesk.s10-15.window-lifecycle.screen0" && $0.isVisible
+            }
+            self.lifecyclePrimaryHiddenAfterClose = !visible
+            print("WINDOW_LIFECYCLE|PRIMARY_CLOSE_SETTLED|visible=\(visible)")
+            fflush(stdout)
+            sender.reply(toApplicationShouldTerminate: !visible)
+        }
+        return .terminateLater
+    }
 
     func applicationWillTerminate(_ notification: Notification) {
         stopLock.lock()
         stopFlag = true
         stopLock.unlock()
-        if readerStarted { _ = stopped.wait(timeout: .now() + 8) }
-        if let window = windows.first {
+        let readerStopped = !readerStarted || stopped.wait(timeout: .now() + 8) == .success
+        if config.windowLifecycleSmoke && (!readerStopped || !lifecyclePrimaryWillClose
+            || !lifecyclePrimaryHiddenAfterClose || lifecycleStage != .closingPrimary) {
+            fputs("WINDOW_LIFECYCLE|FAIL|primary close or reader termination did not complete cleanly\n", stderr)
+            setFailed()
+        }
+        if config.windowLifecycleSmoke {
+            if let geometry = windows.first?.geometryDescription { print("window geometry: \(geometry)") }
+            if let text = windows.first?.inputStatusText { print("input channel: \(text)") }
+            windows.first?.tearDownInput() // closes the input channel: VMHost sees EOF on it
+        } else if let window = windows.first {
             print("window geometry: \(window.geometryDescription)")
             if let text = window.inputStatusText { print("input channel: \(text)") }
-            window.tearDownInput() // closes the input channel: VMHost sees EOF on it
+            window.tearDownInput()
         }
         session?.benchmarkAck?.close()
-        if let status = session?.shutdown(), status != 0 {
+        let vmhostStatus = session?.shutdown()
+        if let status = vmhostStatus, status != 0 {
             fputs("display-viewer: VMHost exit status \(status)\n", stderr)
             setFailed()
+        }
+        if config.windowLifecycleSmoke {
+            let knownIdentifiers: Set<String> = [
+                "org.opendesk.s10-15.window-lifecycle.screen0", "org.opendesk.s10-15.window-lifecycle.screen1",
+            ]
+            // Drop the delegate's last strong references before asking AppKit whether the closed windows remain.
+            windows.removeAll()
+            let retainedClosedWindows = NSApp.windows.filter { window in
+                guard let identifier = window.identifier?.rawValue else { return false }
+                return knownIdentifiers.contains(identifier)
+            }
+            let visibleClosedWindows = retainedClosedWindows.filter(\.isVisible).count
+            let wrappersReleased = lifecyclePrimaryDisplay == nil && lifecycleAuxiliaryDisplay == nil
+            if visibleClosedWindows != 0 || !wrappersReleased || vmhostStatus != 0 {
+                fputs("WINDOW_LIFECYCLE|FAIL|closed window visibility, wrapper release, or VMHost exit check failed\n", stderr)
+                setFailed()
+            }
+            for observer in lifecycleCloseObservers.values { NotificationCenter.default.removeObserver(observer) }
+            lifecycleCloseObservers.removeAll()
+            stopLock.lock()
+            let lifecycleStatus = exitStatus
+            stopLock.unlock()
+            print("WINDOW_LIFECYCLE|TEARDOWN|reader_stopped=\(readerStopped)|screen0_will_close=\(lifecyclePrimaryWillClose)|vmhost_exit=\(vmhostStatus ?? 255)|visible_closed_windows=\(visibleClosedWindows)|appkit_retained_closed_windows=\(retainedClosedWindows.count)|display_wrappers_released=\(wrappersReleased)|exit=\(lifecycleStatus)")
+            fflush(stdout)
+            lifecycleStage = .finished
         }
         stopLock.lock()
         let code = exitStatus
