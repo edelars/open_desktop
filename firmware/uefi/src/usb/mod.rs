@@ -20,6 +20,8 @@ use crate::{
 mod desc;
 mod exclusive;
 mod hid_keyboard;
+#[cfg(feature = "xhci-input-probe")]
+pub mod input_probe;
 mod pci;
 mod trb;
 mod xhci;
@@ -66,6 +68,9 @@ pub enum Step {
     SetReport,
     /// Registering the ExitBootServices handler (detail: EFI_STATUS).
     ExitHandler,
+    /// Installing the opt-in firmware keyboard-probe report protocol (detail: EFI_STATUS).
+    #[cfg(feature = "xhci-input-probe")]
+    ProbeProtocol,
     /// ExitBootServices found the driver in use (a driver call that cannot be nested).
     ExitBusy,
 }
@@ -92,6 +97,8 @@ impl Step {
             Self::SetIdle => "set-idle",
             Self::SetReport => "set-report",
             Self::ExitHandler => "exit-handler",
+            #[cfg(feature = "xhci-input-probe")]
+            Self::ProbeProtocol => "input-probe-protocol",
             Self::ExitBusy => "exit-busy",
         }
     }
@@ -333,6 +340,20 @@ pub unsafe fn install(handoff: &Handoff<'_>, system: *mut SystemTable) -> Outcom
                 }
                 return Outcome::Failed(UsbError::new(Step::ExitHandler, status.raw() as u32));
             }
+            #[cfg(feature = "xhci-input-probe")]
+            {
+                let status = unsafe { input_probe::install(system) };
+                if status != Status::SUCCESS {
+                    if controller.quiesce().is_ok() {
+                        // SAFETY: quiesced controller no longer owns these pages.
+                        unsafe { controller.free_dma() };
+                    }
+                    return Outcome::Failed(UsbError::new(
+                        Step::ProbeProtocol,
+                        status.raw() as u32,
+                    ));
+                }
+            }
             DRIVER.set(controller);
             Outcome::Enumerated
         }
@@ -476,6 +497,8 @@ mod tests {
             Step::SetIdle,
             Step::SetReport,
             Step::ExitHandler,
+            #[cfg(feature = "xhci-input-probe")]
+            Step::ProbeProtocol,
             Step::ExitBusy,
         ];
         let mut names: Vec<&str> = steps.iter().map(|step| step.name()).collect();

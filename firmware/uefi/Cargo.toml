@@ -16,6 +16,8 @@ description = "Open Desktop own UEFI firmware (S7-01: build skeleton, not a firm
 linux-nvme-acpi = []
 handoff-acpi = []
 runtime-driver = []
+# Opt-in diagnostic ROM/app used only by the same-owner firmware keyboard probe.
+xhci-input-probe = []
 
 [dependencies]
 od-uefi-security = { path = "../../crates/od-uefi-security", features = ["protected-nvram"] }

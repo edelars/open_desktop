@@ -5,9 +5,13 @@ The header and exported symbols are implemented in
 `include/open_desktop/input_abi_v1.h` and `od-host::input_abi_v1`, over the
 internal Rust owner registry and batch adapter in
 `od-host::firmware_input_owner`. A test-only headless VMHost smoke now routes a
-v2 socket, same-owner frame copy and input through this ABI; the production
-app/control/display lifecycle is not integrated, and no guest delivery is
-provided. The owner entry MUST retain the exact
+v2 socket, same-owner frame copy and input through this ABI. A separate opt-in
+firmware probe runs under a C-created xHCI-enabled owner: the real firmware
+keyboard driver consumes successful raw DMA Interrupt IN reports, the probe
+checks exact DOWN/UP bytes, and same-owner C frame copy verifies the resulting
+READY/DOWN/UP frames. The production app/control/display lifecycle is not
+integrated, and no guest OS delivery is provided. The owner entry MUST retain
+the exact
 `LoadedFirmwareBoard` returned by `load_firmware_image(image, &config)` and
 delegate run, display and input operations to that same entry. Input binding
 uses a distinct opaque machine-owner token, not a display or CPU-session
@@ -430,6 +434,15 @@ a caller contract violation and is not promised to be safely detectable.
   unchanged keyboard report bytes. Rust tests and linked C smokes call the
   public header/symbols; opt-in headless smokes verify a 64x48 frame copied
   from the same owner and one smoke publishes it through FRAME_TRANSPORT before
-  exercising input. Production
-  app/control/display lifecycle binding and guest delivery remain absent and
-  unclaimed. `GUEST_DELIVERY = 0`; S10-16 remains partial/open under ISSUE-721.
+  exercising input. A separate feature-gated ODFWIMG1 probe is built only by
+  `tools/build/build_firmware.py --xhci-input-probe`: its app reads a bounded
+  raw-report capture written after actual successful xHCI DMA Interrupt IN
+  completions and accepts only exact keyboard usage-4 DOWN/UP records. The C
+  client starts that firmware through the public input ABI on one owner, submits
+  those edges separately, and verifies READY/DOWN/UP framebuffer bytes and
+  generations using same-owner frame copy. The ordinary ROM build omits the
+  capture hook and probe app. This proves firmware-driver raw report handling
+  only; it does not prove guest OS delivery or a generic UEFI raw-report API.
+  Production app/control/display lifecycle binding and guest delivery remain
+  absent and unclaimed. `GUEST_DELIVERY = 0`; S10-16 remains partial/open under
+  ISSUE-721.
