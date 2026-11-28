@@ -1,4 +1,4 @@
-//! Board manifest: the device table of the handoff block v1.0 (FIRMWARE_BOOT.md, section 6.3).
+//! Board manifest: base device table of the handoff block v1.0 plus validated optional records.
 //!
 //! Only fields defined there exist here. The region table, header fields and the parsing of a
 //! whole handoff block belong to the firmware core (S7-04); this module covers the 48-byte
@@ -38,6 +38,8 @@ pub mod device_type {
     pub const ACPI_PM: u32 = 9;
     /// CMOS RTC at PIO 0x70/0x71 with a deterministic UTC base time (handoff v1.4, S7-14).
     pub const RTC_CMOS: u32 = 10;
+    /// Optional second serial port for the agent channel (handoff v1.17, S11-21).
+    pub const COM2: u32 = 11;
     pub const MAX_RTC_UNIX_SECONDS: u64 = 253_402_300_799;
 }
 
@@ -60,10 +62,12 @@ pub enum ManifestError {
     BadAcpiPm(&'static str),
     /// A handoff RTC entry (code 10) that does not match its fixed PIO/time contract.
     BadRtc(&'static str),
+    BadCom2(&'static str),
+    DuplicateCom2,
     BadTpmCrb,
     BadPciNvme,
     /// An opt-in PCI function route that the DSDT cannot describe (see
-    /// [`BoardManifest::with_pci_function`]).
+    /// [`BoardManifest::add_pci_function`]).
     BadPciFunction,
 }
 
@@ -112,7 +116,7 @@ const fn le64(bytes: &[u8], at: usize) -> u64 {
 impl DeviceEntry {
     /// An NVMe entry of handoff v1.3 with its PCI aperture and INTx route (`gsi`, `irq_flags` or the
     /// slot in `param0`); the v1.1/v1.2 entry of the fixed polled window has none of them. Whether
-    /// the rest of the entry is consistent is checked by `BoardManifest::with_nvme`.
+    /// the rest of the entry is consistent is checked by `BoardManifest::add_nvme`.
     pub(crate) const fn is_pci_nvme(&self) -> bool {
         !(self.gsi == GSI_NONE && self.irq_flags == 0 && self.param0 == 0 && self.param1 == 0)
     }
@@ -169,7 +173,9 @@ pub struct BoardManifest {
     devices: [DeviceEntry; DEVICE_COUNT],
     pci_nvme: Option<PciRoute>,
     rtc: Option<DeviceEntry>,
-    /// Opt-in PCI functions found on bus 0 (`with_pci_function`), in the order they were added.
+    /// Presence of the validated fixed COM2 agent channel (handoff v1.17).
+    com2: bool,
+    /// Opt-in PCI functions found on bus 0 (`add_pci_function`), in the order they were added.
     pci_functions: [Option<PciRoute>; MAX_PCI_FUNCTIONS],
 }
 
@@ -187,7 +193,7 @@ pub struct PciRoute {
 impl PciRoute {
     /// The route of a function at device number `slot` with BAR0 at `base` (`length` bytes)
     /// and INTA on `gsi`. `None` when the window does not end at or below 4 GiB or `length`
-    /// does not fit 32 bits; the rest is checked by [`BoardManifest::with_pci_function`].
+    /// does not fit 32 bits; the rest is checked by [`BoardManifest::add_pci_function`].
     pub const fn new(slot: u8, base: u64, length: u64, gsi: u32) -> Option<Self> {
         let Some(end) = base.checked_add(length) else {
             return None;
@@ -210,9 +216,36 @@ impl PciRoute {
 }
 
 impl BoardManifest {
+    pub(super) const fn empty() -> Self {
+        let mut devices = [ABSENT_ENTRY; DEVICE_COUNT];
+        let mut index = 0;
+        while index < DEVICE_COUNT {
+            devices[index].device_type = index as u32 + 1;
+            index += 1;
+        }
+        Self {
+            devices,
+            pci_nvme: None,
+            rtc: None,
+            com2: false,
+            pci_functions: [None; MAX_PCI_FUNCTIONS],
+        }
+    }
+
     /// Accepts the entries in any order and checks FIRMWARE_BOOT.md 6.3/6.5 for devices: each
     /// type 1..=7 exactly once, reserved bits zero, no address for an absent device.
     pub const fn from_entries(entries: [DeviceEntry; DEVICE_COUNT]) -> Result<Self, ManifestError> {
+        let mut manifest = Self::empty();
+        match manifest.set_base_entries(entries) {
+            Ok(()) => Ok(manifest),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(super) const fn set_base_entries(
+        &mut self,
+        entries: [DeviceEntry; DEVICE_COUNT],
+    ) -> Result<(), ManifestError> {
         let mut slots = [ABSENT_ENTRY; DEVICE_COUNT];
         let mut seen = [false; DEVICE_COUNT];
         let mut i = 0;
@@ -251,12 +284,8 @@ impl BoardManifest {
             slots[index] = entry;
         }
         // Seven entries, no repeats and all in range: every slot is filled.
-        Ok(BoardManifest {
-            devices: slots,
-            pci_nvme: None,
-            rtc: None,
-            pci_functions: [None; MAX_PCI_FUNCTIONS],
-        })
+        self.devices = slots;
+        Ok(())
     }
 
     pub const fn tpm_crb(&self) -> Option<&DeviceEntry> {
@@ -266,10 +295,10 @@ impl BoardManifest {
         }
     }
 
-    pub(super) const fn with_nvme(mut self, entry: &DeviceEntry) -> Result<Self, ManifestError> {
+    pub(super) const fn add_nvme(&mut self, entry: &DeviceEntry) -> Result<(), ManifestError> {
         // Handoff v1.1/v1.2 NVMe is polled at a fixed MMIO address.
         if !entry.is_pci_nvme() {
-            return Ok(self);
+            return Ok(());
         }
         let Some(ecam) = self.device(device_type::PCIE_ECAM) else {
             return Err(ManifestError::BadPciNvme);
@@ -307,7 +336,7 @@ impl BoardManifest {
             slot: entry.param0 as u8,
             gsi: entry.gsi,
         });
-        Ok(self)
+        Ok(())
     }
 
     pub(super) const fn pci_nvme(&self) -> Option<PciRoute> {
@@ -319,7 +348,7 @@ impl BoardManifest {
     /// window that is not a power of two, not aligned to its size, overlaps ECAM, the NVMe window
     /// or another function, a device number above 31 or already routed, a GSI outside the IOAPIC
     /// inputs 16..=23 of PCI, or more than [`MAX_PCI_FUNCTIONS`] functions.
-    pub const fn with_pci_function(mut self, route: PciRoute) -> Result<Self, ManifestError> {
+    pub const fn add_pci_function(&mut self, route: PciRoute) -> Result<(), ManifestError> {
         let (Some(ecam), Some(ioapic)) = (
             self.device(device_type::PCIE_ECAM),
             self.device(device_type::IOAPIC),
@@ -359,7 +388,7 @@ impl BoardManifest {
             return Err(ManifestError::BadPciFunction);
         };
         self.pci_functions[free] = Some(route);
-        Ok(self)
+        Ok(())
     }
 
     /// The opt-in PCI functions in the order they were added (`None` slots last). A reference,
@@ -369,7 +398,7 @@ impl BoardManifest {
         &self.pci_functions
     }
 
-    pub(super) const fn with_rtc(mut self, entry: DeviceEntry) -> Result<Self, ManifestError> {
+    pub(super) const fn add_rtc(&mut self, entry: DeviceEntry) -> Result<(), ManifestError> {
         if entry.flags != (FLAG_PRESENT | FLAG_PIO) {
             return Err(ManifestError::BadRtc("flags"));
         }
@@ -383,7 +412,33 @@ impl BoardManifest {
             return Err(ManifestError::BadRtc("base UTC time"));
         }
         self.rtc = Some(entry);
-        Ok(self)
+        Ok(())
+    }
+
+    pub(super) const fn add_com2(&mut self, entry: DeviceEntry) -> Result<(), ManifestError> {
+        if self.com2 {
+            return Err(ManifestError::DuplicateCom2);
+        }
+        if entry.device_type != device_type::COM2 || entry.flags != (FLAG_PRESENT | FLAG_PIO) {
+            return Err(ManifestError::BadCom2("type or flags"));
+        }
+        if entry.base != 0x2f8 || entry.length != 8 {
+            return Err(ManifestError::BadCom2("ports"));
+        }
+        if entry.gsi != 3 || entry.irq_flags != 0 || entry.param0 != 2 || entry.param1 != 0 {
+            return Err(ManifestError::BadCom2("interrupt or UID"));
+        }
+        if self.devices[device_type::COM1 as usize - 1].is_present()
+            && self.devices[device_type::COM1 as usize - 1].param0 == entry.param0
+        {
+            return Err(ManifestError::BadCom2("UID conflicts with COM1"));
+        }
+        self.com2 = true;
+        Ok(())
+    }
+
+    pub(super) const fn has_com2(&self) -> bool {
+        self.com2
     }
 
     pub(super) const fn rtc(&self) -> Option<&DeviceEntry> {
@@ -575,6 +630,48 @@ mod tests {
             BoardManifest::from_entries(unknown),
             Err(ManifestError::UnknownDeviceType(9))
         );
+    }
+
+    #[test]
+    fn com2_is_an_optional_extension_without_expanding_the_v10_base_table() {
+        assert_eq!(DEVICE_COUNT, 7);
+        let base = BoardManifest::from_entries(all_absent()).unwrap();
+        let com2 = DeviceEntry {
+            device_type: device_type::COM2,
+            flags: FLAG_PRESENT | FLAG_PIO,
+            base: 0x2f8,
+            length: 8,
+            gsi: 3,
+            param0: 2,
+            ..DeviceEntry::default()
+        };
+        let mut with_com2 = base;
+        with_com2.add_com2(com2).unwrap();
+        assert!(with_com2.has_com2());
+        assert_eq!(with_com2.add_com2(com2), Err(ManifestError::DuplicateCom2));
+        for bad in [
+            DeviceEntry {
+                base: 0x3f8,
+                ..com2
+            },
+            DeviceEntry { length: 7, ..com2 },
+            DeviceEntry { gsi: 4, ..com2 },
+            DeviceEntry {
+                irq_flags: IRQ_LEVEL,
+                ..com2
+            },
+            DeviceEntry {
+                flags: FLAG_PRESENT,
+                ..com2
+            },
+            DeviceEntry { param0: 1, ..com2 },
+        ] {
+            let mut candidate = base;
+            assert!(matches!(
+                candidate.add_com2(bad),
+                Err(ManifestError::BadCom2(_))
+            ));
+        }
     }
 
     #[test]

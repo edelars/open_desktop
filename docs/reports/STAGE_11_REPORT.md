@@ -54,7 +54,7 @@ S11-00 принят после архитектурного ревью 2026-11-2
 | S11-13 | not_started | — | — | CLI `odctl` на том же контракте | S11-06, S11-08, S11-09 |
 | S11-14 | not_started | — | — | Сквозной срез оболочки и измерения | S11-05c, S11-08, S11-10, S11-11, S11-13 |
 | S11-20 | accepted | — | Независимое ADR/protocol review прошло 2026-11-28; owner choice COM2 подтверждён 2026-11-28 | ADR-0007 и протокол гостевого агента | S11-00 |
-| S11-21 | not_started | — | — | Устройство канала агента в `od-machine` и ABI | S11-20; граница с открытой S4-24 зафиксирована |
+| S11-21 | implemented, review passed (not accepted) | stage11 | Независимое code review PASS; целевые firmware regressions пройдены | Устройство канала агента в `od-machine` и ABI | S11-20; граница с открытой S4-24 зафиксирована |
 | S11-22 | implemented, review passed (not accepted) | stage11 | Opus high: 7 minor исправлены |  Сервис агента в VMHost: handshake, время, shutdown | S11-04, S11-21 |
 | S11-23 | not_started | — | — | Freestanding probe агента — сквозной срез без ОС | S11-21, S11-22; blocked до S10-09 (сессия «CPU + устройства») |
 | S11-24 | not_started | — | — | Буфер обмена (текст): host-часть | S11-22, S11-10 |
@@ -356,7 +356,15 @@ swift test -c release --cache-path "$PWD/.build/swiftpm-cache" --disable-depende
 
 ### S11-21. Устройство канала агента в `od-machine` и ABI
 
-_Не начата. Раздел заполняется вместе с задачей._
+**Дата:** 2026-11-28. **Статус:** реализация и целевые regressions пройдены; независимое code review PASS. S11-21 пока не принято.
+
+**Результат среза:** opt-in `agent_channel` публикует COM2 как type 11 в handoff v1.17 (`PRESENT|PIO`, `0x2F8`, длина 8, GSI 3, UID 2). Семь базовых устройств остаются прежними; COM2 добавляется рядом с включёнными optional entries. Handoff v1.17 расширен append-only заголовком `0xB8`: PE и PKCS#7 capabilities вынесены в поле `0xB0`, `0xB4` остаётся нулевым; minor ≤16 сохраняют прежние version-dependent размеры и байты (v1.9–v1.16 используют `0xB0`) и историческую Secure Boot семантику. Защищённый v1.17 требует ROM с `handoff_minor_max ≥ 17`; COM2-only profile допустим с нулевыми security bits без NVRAM. При channel opt-in ACPI manifest/blob и DSDT получают второй сериал resource `PNP0501`, UID 2, с COM2 I/O и IRQ3; без opt-in сохраняются COM1-only ресурсы. Все COM2 значения берутся из `UartPortSpec::COM2`.
+
+**Проверки:** UEFI library — 423 passed; `od-machine::firmware_board::tests` — 226 passed, 2 ignored (ROM-required); Python firmware builder — 36 passed; rustfmt изменённых Rust файлов — passed; firmware image builder/checker — passed, включая проверку всего linked ELF на запрещённый REP MOVSD. `firmware_boot_smoke.py`, `firmware_esp_boot_smoke.py` и `firmware_nvram_smoke.py` после обновления 17 затронутых COM1 golden-файлов прошли полностью. Во всех 46 захваченных транскриптах единственными изменениями после существующей маски BS/RT CRC были три строки карты памяти: область BootServicesCode увеличилась на страницу (`0x5B` → `0x5C`), соседний Data сдвинулся на страницу, а следующий Data уменьшился на страницу; типы, атрибуты и остальные строки совпали. Golden и SHA-256 манифестов обновлены только для этих трёх suites.
+
+**Полный system check:** первый `firmware_check_all.py --reset-cycles 2` завершился **12/17**. Три golden-сбоя (boot, ESP, NVRAM) устранены и подтверждены повторными проходами этих трёх suites. `firmware_reset_smoke.py` остался непроверенным: в этом sandbox `ps -o rss= -p <pid>` и `footprint -p <pid> --format bytes --noCategories` возвращают `Operation not permitted`, поэтому runner получает `None` для обоих показателей. Python selftest упал на двух уже присутствующих в baseline, но не зарегистрированных smoke scripts: `firmware_xhci_conin_v2_owner_smoke.py` и `firmware_xhci_input_owner_smoke.py`; checker и оба файла не изменены в этом срезе. Полный suite после golden-обновлений не повторялся.
+
+**Ограничения:** COM2 остаётся профилем 16450 без FIFO. Общая регистровая семантика/IRQ остаётся границей открытой S4-24; IRQ3 через 8259 на плате не подключён. Полная guest OS serial compatibility и CPU PIO end-to-end остаются последующими проверками S11-23/S11-27/28 и здесь не заявляются.
 
 ### S11-22. Сервис агента в VMHost: handshake, время, shutdown
 

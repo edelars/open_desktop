@@ -191,6 +191,7 @@ const HANDOFF_MAGIC: &[u8; 8] = b"ODHANDOF";
 const HANDOFF_HEADER_BYTES: usize = 0xA0;
 const FV_APP_HANDOFF_HEADER_BYTES: usize = 0xA8;
 const ACPI_HANDOFF_HEADER_BYTES: usize = 0xB0;
+const COM2_HANDOFF_HEADER_BYTES: usize = 0xB8;
 
 /// Charge one virtual execution cycle for each retired instruction on this board.
 pub const FIRMWARE_EXECUTION_CYCLE_NS: u64 = 1;
@@ -237,6 +238,8 @@ const DEVICE_CODE_ECAM: u32 = 7;
 const DEVICE_CODE_ACPI_PM: u32 = 9;
 /// RTC/CMOS ports and deterministic UTC base time (handoff v1.4, S7-14).
 const DEVICE_CODE_RTC_CMOS: u32 = 10;
+/// Optional second UART (COM2) for the agent channel (handoff v1.17, S11-21).
+const DEVICE_CODE_COM2: u32 = 11;
 const HANDOFF_MINOR_RTC: u16 = 4;
 const HANDOFF_MINOR_FV_APP: u16 = 5;
 const HANDOFF_MINOR_FV_APP_VARS: u16 = 6;
@@ -250,6 +253,9 @@ const HANDOFF_MINOR_TPM: u16 = 13;
 const HANDOFF_MINOR_PROTECTED_NVRAM: u16 = 14;
 const HANDOFF_MINOR_SECURE_BOOT: u16 = 15;
 const HANDOFF_MINOR_PKCS7: u16 = od_uefi_security::pkcs7::transport::HANDOFF_MINOR;
+const HANDOFF_MINOR_COM2: u16 = HANDOFF_MINOR_PKCS7 + 1;
+const HANDOFF_FEATURE_ENFORCE_PE: u32 = 1 << 0;
+const HANDOFF_FEATURE_PKCS7_VERIFY: u32 = 1 << 1;
 const MAX_RTC_BASE_UNIX_SECONDS: u64 = 253_402_300_799;
 /// Handoff minor version emitted when the NVMe entry is present.
 const HANDOFF_MINOR_NVME: u16 = 1;
@@ -837,6 +843,19 @@ fn configured_board_devices(config: &FirmwareBoardConfig) -> Vec<DeviceEntry> {
             param1: 0,
         });
     }
+    if config.agent_channel {
+        let spec = UartPortSpec::COM2;
+        devices.push(DeviceEntry {
+            code: DEVICE_CODE_COM2,
+            flags: DEVICE_PRESENT | DEVICE_PIO,
+            base: u64::from(spec.base_port),
+            length: u64::from(UartPortSpec::PORT_BYTES),
+            gsi: u32::from(spec.irq_line),
+            irq_flags: 0,
+            param0: 2,
+            param1: 0,
+        });
+    }
     if let Some(nvme) = devices.get_mut(DEV_NVME_TABLE)
         && config.nvme_pci
         && nvme.code == DEVICE_CODE_NVME
@@ -852,7 +871,9 @@ fn configured_board_devices(config: &FirmwareBoardConfig) -> Vec<DeviceEntry> {
 
 /// `version_minor` of the handoff block, per FIRMWARE_BOOT.md 6.4.
 fn handoff_minor(config: &FirmwareBoardConfig, devices: &[DeviceEntry]) -> u16 {
-    if config.nvram.as_ref().is_some_and(NvramConfig::is_protected) {
+    if config.agent_channel {
+        HANDOFF_MINOR_COM2
+    } else if config.nvram.as_ref().is_some_and(NvramConfig::is_protected) {
         HANDOFF_MINOR_PROTECTED_NVRAM
     } else if config.tpm.is_some() {
         HANDOFF_MINOR_TPM
@@ -1149,8 +1170,11 @@ fn build_handoff(
     devices: &[DeviceEntry],
     regions: &[HandoffRegion],
     minor: u16,
+    security_features: u32,
 ) -> Vec<u8> {
-    let header_size = if minor >= HANDOFF_MINOR_FV_APP_ACPI {
+    let header_size = if minor >= HANDOFF_MINOR_COM2 {
+        COM2_HANDOFF_HEADER_BYTES
+    } else if minor >= HANDOFF_MINOR_FV_APP_ACPI {
         ACPI_HANDOFF_HEADER_BYTES
     } else if minor >= HANDOFF_MINOR_FV_APP {
         FV_APP_HANDOFF_HEADER_BYTES
@@ -1197,6 +1221,9 @@ fn build_handoff(
             0xA8,
             (1_000 / FIRMWARE_EXECUTION_CYCLE_NS) as u32,
         );
+    }
+    if minor >= HANDOFF_MINOR_COM2 {
+        put32(&mut block, 0xB0, security_features);
     }
     for (index, region) in regions.iter().enumerate() {
         let at = region_table_offset + index * REGION_ENTRY_BYTES;
@@ -5115,7 +5142,7 @@ struct FirmwareLayout {
     devices: Vec<DeviceEntry>,
     map: MachineMemoryMap,
     table_pages: u64,
-    minor: u16,
+    security_features: u32,
     handoff: Vec<u8>,
     nvram: Option<NvramDevice>,
 }
@@ -5150,20 +5177,32 @@ impl FirmwareLayout {
                 Some(NvramDevice::for_firmware_boot(bytes).map_err(FirmwareBoardError::Nvram)?)
             }
         };
-        let minor = if nvram
+        let protected_secure_boot = nvram
             .as_ref()
-            .is_some_and(|device| device.has_protected_store() && !device.secure_boot_disabled())
-        {
+            .is_some_and(|device| device.has_protected_store() && !device.secure_boot_disabled());
+        let security_features = if protected_secure_boot {
+            HANDOFF_FEATURE_ENFORCE_PE
+                | if secure_boot_minor >= HANDOFF_MINOR_PKCS7 {
+                    HANDOFF_FEATURE_PKCS7_VERIFY
+                } else {
+                    0
+                }
+        } else {
+            0
+        };
+        let minor = if config.agent_channel {
+            HANDOFF_MINOR_COM2
+        } else if protected_secure_boot {
             secure_boot_minor
         } else {
             handoff_minor(config, &devices)
         };
-        let handoff = build_handoff(config, &devices, &regions, minor);
+        let handoff = build_handoff(config, &devices, &regions, minor, security_features);
         Ok(Self {
             devices,
             map,
             table_pages,
-            minor,
+            security_features,
             handoff,
             nvram,
         })
@@ -5191,7 +5230,7 @@ pub(crate) fn assemble_board(
     apic_timer_clock: Option<VirtualClockHandle>,
 ) -> Result<AssembledBoard, FirmwareBoardError> {
     let layout = FirmwareLayout::for_config(config, HANDOFF_MINOR_SECURE_BOOT)?;
-    if layout.minor == HANDOFF_MINOR_SECURE_BOOT {
+    if layout.security_features & HANDOFF_FEATURE_ENFORCE_PE != 0 {
         return Err(FirmwareBoardError::Nvram(
             NvramContentsError::ProtectionRequiresFirmware,
         ));
@@ -5898,7 +5937,9 @@ fn load_firmware_image_inner_with_display_profile(
         HANDOFF_MINOR_SECURE_BOOT
     };
     let layout = FirmwareLayout::for_config(config, secure_boot_minor)?;
-    if layout.minor >= HANDOFF_MINOR_SECURE_BOOT && advertised < layout.minor {
+    if layout.security_features & HANDOFF_FEATURE_ENFORCE_PE != 0
+        && advertised < HANDOFF_MINOR_SECURE_BOOT
+    {
         return Err(FirmwareBoardError::Nvram(
             NvramContentsError::ProtectionRequiresFirmware,
         ));
@@ -8651,6 +8692,153 @@ mod tests {
         test_image(code, &[(0x2A, &HANDOFF_MINOR_RTC.to_le_bytes())])
     }
 
+    /// An image that declares support for the opt-in COM2 handoff extension.
+    fn minor17_image(code: &[u8]) -> Vec<u8> {
+        test_image(code, &[(0x2A, &HANDOFF_MINOR_COM2.to_le_bytes())])
+    }
+
+    #[test]
+    fn handoff_com2_entry_is_opt_in_and_uses_the_shared_uart_port_spec() {
+        let off = FirmwareBoardConfig::default();
+        let off_devices = configured_board_devices(&off);
+        assert!(
+            !off_devices
+                .iter()
+                .any(|device| device.code == DEVICE_CODE_COM2)
+        );
+        assert_eq!(handoff_minor(&off, &off_devices), 0);
+        let off_handoff = firmware_handoff_block(&off).unwrap();
+        assert_eq!(le_u16(&off_handoff, 0x0A), Ok(0));
+        assert_eq!(le_u32(&off_handoff, 0x0C), Ok(HANDOFF_HEADER_BYTES as u32));
+        assert_eq!(le_u32(&off_handoff, 0x40), Ok(BASE_DEVICE_COUNT as u32));
+        assert!(crc_is_valid(&off_handoff));
+
+        let on = FirmwareBoardConfig {
+            agent_channel: true,
+            ..FirmwareBoardConfig::default()
+        };
+        let on_devices = configured_board_devices(&on);
+        let entry = on_devices
+            .iter()
+            .find(|device| device.code == DEVICE_CODE_COM2)
+            .unwrap();
+        assert_eq!(
+            (
+                entry.flags,
+                entry.base,
+                entry.length,
+                entry.gsi,
+                entry.irq_flags,
+                entry.param0,
+                entry.param1
+            ),
+            (
+                DEVICE_PRESENT | DEVICE_PIO,
+                u64::from(UartPortSpec::COM2.base_port),
+                u64::from(UartPortSpec::PORT_BYTES),
+                u32::from(UartPortSpec::COM2.irq_line),
+                0,
+                2,
+                0,
+            )
+        );
+        assert_eq!(handoff_minor(&on, &on_devices), HANDOFF_MINOR_COM2);
+        let on_handoff = firmware_handoff_block(&on).unwrap();
+        assert_eq!(le_u16(&on_handoff, 0x0A), Ok(HANDOFF_MINOR_COM2));
+        assert_eq!(
+            le_u32(&on_handoff, 0x0C),
+            Ok(COM2_HANDOFF_HEADER_BYTES as u32)
+        );
+        assert_eq!(le_u32(&on_handoff, 0x40), Ok(8));
+        let device_table = le_u32(&on_handoff, 0x3C).unwrap() as usize;
+        let com2_record = on_handoff[device_table..]
+            .chunks_exact(DEVICE_ENTRY_BYTES)
+            .find(|record| le_u32(record, 0).ok() == Some(DEVICE_CODE_COM2))
+            .unwrap();
+        assert_eq!(
+            (
+                le_u32(com2_record, 4),
+                le_u64(com2_record, 8),
+                le_u64(com2_record, 16),
+                le_u32(com2_record, 24),
+                le_u32(com2_record, 28),
+                le_u64(com2_record, 32),
+                le_u64(com2_record, 40),
+            ),
+            (
+                Ok(DEVICE_PRESENT | DEVICE_PIO),
+                Ok(u64::from(UartPortSpec::COM2.base_port)),
+                Ok(u64::from(UartPortSpec::PORT_BYTES)),
+                Ok(u32::from(UartPortSpec::COM2.irq_line)),
+                Ok(0),
+                Ok(2),
+                Ok(0),
+            )
+        );
+        assert!(crc_is_valid(&on_handoff));
+    }
+
+    #[test]
+    fn v17_secure_boot_flags_are_composed_and_require_a_v17_rom() {
+        use od_uefi_security::protected::{Flags, HEADER_BYTES, Image};
+
+        let mut store = [0; HEADER_BYTES];
+        Image::write_header(
+            &mut store,
+            Flags {
+                secure_boot_disabled: false,
+                vendor_keys_modified: false,
+            },
+        )
+        .unwrap();
+        let snapshot = NvramDevice::with_protected_store(&store)
+            .unwrap()
+            .nvram_snapshot();
+        let config = FirmwareBoardConfig {
+            agent_channel: true,
+            nvram: Some(NvramConfig::Snapshot(snapshot)),
+            ..reference_config()
+        };
+        let v16 = test_image(&[0xf4], &[(0x2A, &HANDOFF_MINOR_PKCS7.to_le_bytes())]);
+        assert!(matches!(
+            load_firmware_image(&v16, &config),
+            Err(FirmwareBoardError::ImageHeader {
+                field: "handoff_minor_max",
+                value: v,
+            })
+                if v == u64::from(HANDOFF_MINOR_PKCS7)
+        ));
+
+        let v17 = minor17_image(&[0xf4]);
+        let board = load_firmware_image(&v17, &config).unwrap();
+        let handoff = board.handoff_block();
+        assert_eq!(le_u16(handoff, 0x0A), Ok(HANDOFF_MINOR_COM2));
+        assert_eq!(le_u32(handoff, 0x0C), Ok(COM2_HANDOFF_HEADER_BYTES as u32));
+        assert_eq!(
+            le_u32(handoff, 0xB0),
+            Ok(HANDOFF_FEATURE_ENFORCE_PE | HANDOFF_FEATURE_PKCS7_VERIFY)
+        );
+        assert_eq!(le_u32(handoff, 0xB4), Ok(0));
+        assert!(crc_is_valid(handoff));
+        assert!(matches!(
+            assemble_board(&config, PciEcam::new(), None, None),
+            Err(FirmwareBoardError::Nvram(
+                NvramContentsError::ProtectionRequiresFirmware
+            ))
+        ));
+
+        let com2_only = FirmwareBoardConfig {
+            agent_channel: true,
+            ..reference_config()
+        };
+        let board = load_firmware_image(&minor17_image(&[0xf4]), &com2_only).unwrap();
+        assert_eq!(le_u16(board.handoff_block(), 0x0A), Ok(HANDOFF_MINOR_COM2));
+        assert_eq!(le_u32(board.handoff_block(), 0xB0), Ok(0));
+        assert_eq!(le_u32(board.handoff_block(), 0xB4), Ok(0));
+        assert!(crc_is_valid(board.handoff_block()));
+        assert!(assemble_board(&com2_only, PciEcam::new(), None, None).is_ok());
+    }
+
     fn crc_is_valid(block: &[u8]) -> bool {
         let mut zeroed = block.to_vec();
         zeroed[0x14..0x18].copy_from_slice(&[0; 4]);
@@ -9121,6 +9309,7 @@ mod tests {
             le_u16(board.handoff_block(), 0x0A).unwrap(),
             HANDOFF_MINOR_SECURE_BOOT
         );
+        assert_eq!(le_u32(board.handoff_block(), 0x0C), Ok(0xB0));
         assert_eq!(
             firmware_handoff_block(&config).unwrap(),
             board.handoff_block()
@@ -9131,6 +9320,7 @@ mod tests {
             le_u16(board.handoff_block(), 0x0A).unwrap(),
             HANDOFF_MINOR_PKCS7
         );
+        assert_eq!(le_u32(board.handoff_block(), 0x0C), Ok(0xB0));
         assert!(matches!(
             assemble_board(&config, PciEcam::new(), None, None),
             Err(FirmwareBoardError::Nvram(
@@ -11546,7 +11736,7 @@ mod tests {
             agent_channel: true,
             ..linux_config()
         };
-        let mut board = load_firmware_image(&minor2_image(&[0xf4]), &config).unwrap();
+        let mut board = load_firmware_image(&minor17_image(&[0xf4]), &config).unwrap();
         let com1_lsr = inb(&mut board, 0x3fd).expect("COM1 line status");
         // COM2 is a declared UART: THR and transmitter empty, not the absent `0xFF`.
         assert_eq!(inb(&mut board, 0x2fd), Ok(0x60));
@@ -11610,7 +11800,7 @@ mod tests {
             agent_channel: true,
             ..tables_config()
         };
-        let mut board = load_firmware_image(&minor2_image(&[0xf4]), &config).unwrap();
+        let mut board = load_firmware_image(&minor17_image(&[0xf4]), &config).unwrap();
         for port in [0x3e8u16, 0x2e8] {
             assert_eq!(
                 inb(&mut board, port),
@@ -11646,7 +11836,7 @@ mod tests {
             agent_channel: true,
             ..linux_config()
         };
-        let mut board = load_firmware_image(&minor2_image(&[0xf4]), &config).unwrap();
+        let mut board = load_firmware_image(&minor17_image(&[0xf4]), &config).unwrap();
         assert!(board.enable_pit_ioapic_irq());
         assert!(board.enable_uart_ioapic_irq4());
         let channel = board.agent_channel().expect("the channel handle");
@@ -11699,7 +11889,7 @@ mod tests {
     #[test]
     fn thread_parts_refuses_a_board_with_the_agent_channel() {
         let mut board = load_firmware_image(
-            &minor2_image(&[0xf4]),
+            &minor17_image(&[0xf4]),
             &FirmwareBoardConfig {
                 agent_channel: true,
                 ..linux_config()

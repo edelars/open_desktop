@@ -5,7 +5,7 @@
       "name": "boot_core",
       "fv_app": null,
       "fixture": "boot_core_com1.txt",
-      "fixture_sha256": "8a960c812bb68416a7498b658d945284da30af7d64bb8cd6c3c52b7330fd77a6",
+      "fixture_sha256": "2b5ea88ab65929b1cddedc7ff38cb601035698f672ce7ec28cce9b01c40a43f7",
       "repetitions": 1,
       "returncode": 0,
       "status": "completed",
@@ -17,7 +17,7 @@
       "name": "hello",
       "fv_app": "hello",
       "fixture": "hello_com1.txt",
-      "fixture_sha256": "41fe57512b4495b5f593a9bee68df0d3c07a110233010226c39acab84b6404ab",
+      "fixture_sha256": "394e6f425ec58233a757599c4c669d7d9437f78f437e7f96b19f99eb198eb0a2",
       "repetitions": 5,
       "returncode": 6,
       "status": "firmware_stop",
@@ -32,7 +32,7 @@
       "name": "ebs",
       "fv_app": "ebs",
       "fixture": "ebs_com1.txt",
-      "fixture_sha256": "cfb87098f83dfab986de370344a2d7515f4eb2cbdd9d2f87401e61d6b65b2524",
+      "fixture_sha256": "feb30b55c5a80373c0461a39cf6d7cd30883d4a749fd059ecc5251c35d0f23e3",
       "repetitions": 5,
       "returncode": 0,
       "status": "completed",
@@ -44,7 +44,7 @@
       "name": "vars",
       "fv_app": "vars",
       "fixture": "vars_com1.txt",
-      "fixture_sha256": "5e85a7b7d951c7f4633a70e6dafacbd888fa320fc5cbb8c781e371f247f79683",
+      "fixture_sha256": "61ca5511268d55d07677f5422fcd773b89ff299bb1df24f02ce1773ede3f7a3a",
       "repetitions": 1,
       "returncode": 6,
       "status": "firmware_stop",
@@ -59,7 +59,7 @@
       "name": "rt",
       "fv_app": "rt",
       "fixture": "rt_com1.txt",
-      "fixture_sha256": "8c6578f9c7aabf02965bed9030c851eb0bc389c3cd3a4bd48336c78750703e3a",
+      "fixture_sha256": "c590222f263b8f784ba5e9aca0cc93716e89dddf30531169bb358febef7267ca",
       "repetitions": 5,
       "returncode": 0,
       "status": "completed",
@@ -73,7 +73,7 @@
       "name": "acpi",
       "fv_app": "acpi",
       "fixture": "acpi_com1.txt",
-      "fixture_sha256": "4f1fa9b586a7a5a4fd6306624430bda602f1bc4b5c5da585328d7b98b80d162d",
+      "fixture_sha256": "eb25d3a18f78d87dc0e250ffce5caab6ffca8e7798b0ff3514b097de267acbb0",
       "acpi_blob_sha256": "3c1a323131c814909f7dfcfe5a9633f8b96dee6800de1b0081f11d3ba740a862",
       "repetitions": 5,
       "returncode": 6,
@@ -89,7 +89,7 @@
       "name": "gop",
       "fv_app": "gop",
       "fixture": "gop_com1.txt",
-      "fixture_sha256": "9d460d82f2dd54cd21c8d40c6f98661f78a89cf311709faf8475689efed4da5f",
+      "fixture_sha256": "c6870545b6ebe9bcddf85bbfb724d4e7fe12e99bfe9ff436a6436c1319c34887",
       "framebuffer": {
         "width": 640,
         "height": 480,
@@ -114,7 +114,7 @@
       "fv_app": "blk",
       "nvme_damage": "none",
       "fixture": "blk_com1.txt",
-      "fixture_sha256": "03ed2808e95eab8f46bd6212c295b3c478f8eb313d014817765d59e200b47e92",
+      "fixture_sha256": "8886a867dc81d10096d4c48c131bf47ac4c29470e242e921ebd05f96fac32319",
       "repetitions": 3,
       "returncode": 6,
       "status": "firmware_stop",
@@ -131,7 +131,7 @@
       "fv_app": "blk",
       "nvme_damage": "primary",
       "fixture": "blk_com1.txt",
-      "fixture_sha256": "03ed2808e95eab8f46bd6212c295b3c478f8eb313d014817765d59e200b47e92",
+      "fixture_sha256": "8886a867dc81d10096d4c48c131bf47ac4c29470e242e921ebd05f96fac32319",
       "repetitions": 3,
       "returncode": 6,
       "status": "firmware_stop",
@@ -148,7 +148,7 @@
       "fv_app": "blk",
       "nvme_damage": "both",
       "fixture": "blk_no_gpt_com1.txt",
-      "fixture_sha256": "cbd36c6860e802ab491094abdcbdd0a7da60add4c66aee9d8349caf30deca617",
+      "fixture_sha256": "a4db0429c9ca9acaed0165806e87b79814650f3c49012502586792c0c2d4efb7",
       "repetitions": 3,
       "returncode": 6,
       "status": "firmware_stop",
@@ -164,7 +164,7 @@
       "name": "fs",
       "fv_app": "fs",
       "fixture": "fs_com1.txt",
-      "fixture_sha256": "dff358d5ebf48dbaf19d353221549854b4f06166396868c0147fbb89082cda2f",
+      "fixture_sha256": "5cf931cc5e87a86e7b1f30b039b4cfe4a305437e9c4effa4c10a3f3407abaf78",
       "repetitions": 3,
       "returncode": 6,
       "status": "firmware_stop",
@@ -188,11 +188,11 @@
     "boots": [
       {
         "fixture": "nvram_first_com1.txt",
-        "fixture_sha256": "1b1110b391b50a008a953c68943da41bc5426e8d32e937d8e184df7bdd5f6cf3"
+        "fixture_sha256": "c1e413bc6baf75929eb16d10a1875f082394ded9679e6531ace064080538ec17"
       },
       {
         "fixture": "nvram_second_com1.txt",
-        "fixture_sha256": "9f01f6e8a6fac78446edf72f00eafef493604e1fad0d086a8529d5d3cb587745"
+        "fixture_sha256": "232ea6123e0d8ad1b9187298e19cb7197ada9e4e49358f8b127affed9d4b80b1"
       }
     ]
   }

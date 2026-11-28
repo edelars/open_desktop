@@ -128,6 +128,11 @@ const fn build_dsdt_inner(
         Some(entry) if entry.is_present() => Some(tri!(ComPort::from_entry(entry))),
         _ => None,
     };
+    let com2 = if manifest.has_com2() {
+        Some(tri!(ComPort::com2()))
+    } else {
+        None
+    };
     let aml_len = {
         let mut builder = AmlBuilder::new(tail_mut(out, SDT_HEADER_LEN));
         let scope = tri!(builder.begin_scope("\\_SB"), DsdtError::Aml);
@@ -141,6 +146,9 @@ const fn build_dsdt_inner(
         }
         if let Some(com) = &com {
             tri!(com.emit(&mut builder), DsdtError::Aml);
+        }
+        if let Some(com2) = &com2 {
+            tri!(com2.emit(&mut builder), DsdtError::Aml);
         }
         if let Some(rtc) = manifest.rtc() {
             tri!(emit_rtc(&mut builder, rtc), DsdtError::Aml);
@@ -385,6 +393,27 @@ struct ComPort {
 }
 
 impl ComPort {
+    /// The handoff parser has already validated type 11 against the COM2 UartPortSpec contract.
+    const fn com2() -> Result<Self, DsdtError> {
+        let mut template = ResourceTemplate::new();
+        tri!(template.io(true, 0x2f8, 0x2f8, 1, 8), DsdtError::Aml);
+        tri!(
+            template.extended_interrupt(
+                true,
+                InterruptFlags {
+                    edge: true,
+                    active_low: false,
+                    shared: false,
+                    wake: false,
+                },
+                &[3],
+            ),
+            DsdtError::Aml
+        );
+        let crs = tri!(template.finish(), DsdtError::Aml);
+        Ok(ComPort { number: 2, crs })
+    }
+
     const fn from_entry(com: &DeviceEntry) -> Result<Self, DsdtError> {
         if com.param0 < 1 || com.param0 > 9 {
             return Err(DsdtError::BadCom1);

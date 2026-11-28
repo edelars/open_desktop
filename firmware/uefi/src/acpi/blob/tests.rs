@@ -42,6 +42,36 @@ fn const_blob_equals_the_runtime_blob_byte_for_byte() {
     assert_eq!(&CONST_BLOB[..], build(&STAGE4_DEVICES, 0).as_slice());
 }
 
+#[test]
+fn optional_com2_changes_the_manifest_hash_and_emits_a_second_serial_resource() {
+    let mut devices = STAGE4_DEVICES.to_vec();
+    devices.push(DeviceEntry {
+        device_type: device_type::COM2,
+        flags: FLAG_PRESENT | FLAG_PIO,
+        base: 0x2f8,
+        length: 8,
+        gsi: 3,
+        param0: 2,
+        ..DeviceEntry::default()
+    });
+    let blob = build(&devices, 0);
+    assert_ne!(&blob[0x10..0x30], &manifest_hash(&STAGE4_DEVICES).unwrap());
+    let dsdt = table(&blob, b"DSDT");
+    assert_eq!(
+        dsdt.windows(4)
+            .filter(|bytes| *bytes == [0x41, 0xD0, 0x05, 0x01])
+            .count(),
+        2
+    );
+
+    devices.push(devices[8]);
+    let mut out = [0; STAGE4_BLOB_CAPACITY];
+    assert_eq!(
+        build_blob(&devices, &mut out),
+        Err(BlobError::Manifest(ManifestError::DeviceTypeNotUnique(11)))
+    );
+}
+
 /// Directory entry `i` as (signature, payload offset, length).
 fn dir_entry(blob: &[u8], i: usize) -> ([u8; 4], usize, usize) {
     let at = 0x60 + i * 16;

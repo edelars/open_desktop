@@ -140,7 +140,10 @@ pub const fn manifest_hash(devices: &[DeviceEntry]) -> Result<[u8; 32], Manifest
 }
 
 /// The board manifest (types 1–8 and 10) and the validated PM entry (type 9).
-const fn split_devices(devices: &[DeviceEntry]) -> Result<(BoardManifest, AcpiPmEntry), BlobError> {
+const fn split_devices(
+    devices: &[DeviceEntry],
+    manifest: &mut BoardManifest,
+) -> Result<AcpiPmEntry, BlobError> {
     let filler = DeviceEntry {
         device_type: 0,
         flags: 0,
@@ -156,6 +159,7 @@ const fn split_devices(devices: &[DeviceEntry]) -> Result<(BoardManifest, AcpiPm
     let mut pm: Option<AcpiPmEntry> = None;
     let mut nvme = None;
     let mut rtc = None;
+    let mut com2 = None;
     let mut i = 0;
     while i < devices.len() {
         let entry = devices[i];
@@ -166,23 +170,28 @@ const fn split_devices(devices: &[DeviceEntry]) -> Result<(BoardManifest, AcpiPm
             nvme = Some(entry);
         } else if entry.device_type == device_type::RTC_CMOS {
             rtc = Some(entry);
+        } else if entry.device_type == device_type::COM2 {
+            if com2.is_some() {
+                return Err(BlobError::Manifest(ManifestError::DuplicateCom2));
+            }
+            com2 = Some(entry);
         } else if entry.device_type >= 1 && entry.device_type <= 7 && count < 7 {
             base_entries[count] = entry;
             count += 1;
         }
     }
-    let mut manifest = tri!(
-        BoardManifest::from_entries(base_entries),
-        BlobError::Manifest
-    );
+    tri!(manifest.set_base_entries(base_entries), BlobError::Manifest);
     if let Some(entry) = nvme {
-        manifest = tri!(manifest.with_nvme(&entry), BlobError::Manifest);
+        tri!(manifest.add_nvme(&entry), BlobError::Manifest);
     }
     if let Some(entry) = rtc {
-        manifest = tri!(manifest.with_rtc(entry), BlobError::Manifest);
+        tri!(manifest.add_rtc(entry), BlobError::Manifest);
+    }
+    if let Some(entry) = com2 {
+        tri!(manifest.add_com2(entry), BlobError::Manifest);
     }
     match pm {
-        Some(pm) => Ok((manifest, pm)),
+        Some(pm) => Ok(pm),
         None => Err(BlobError::MissingAcpiPm),
     }
 }
@@ -240,11 +249,12 @@ pub(super) const fn build_segments<const PACKAGE: bool>(
     } else {
         [0; 32]
     };
-    let (mut manifest, pm) = tri!(split_devices(devices));
+    let mut manifest = BoardManifest::empty();
+    let pm = tri!(split_devices(devices, &mut manifest));
     let mut function = 0;
     while function < pci_functions.len() {
-        manifest = tri!(
-            manifest.with_pci_function(pci_functions[function]),
+        tri!(
+            manifest.add_pci_function(pci_functions[function]),
             BlobError::Manifest
         );
         function += 1;

@@ -53,7 +53,7 @@ class ImageHeaderTest(unittest.TestCase):
         self.assertEqual(struct.unpack_from("<Q", image, 0)[0], 0x3147_4D49_5746_444F)
         self.assertEqual(struct.unpack_from("<II", image, 0x08), (1, 0x40))
         self.assertEqual(struct.unpack_from("<QQQ", image, 0x10), (0x0040_0000, 0x0020_0000, 0x40))
-        self.assertEqual(struct.unpack_from("<HHI", image, 0x28), (1, 16, 0))
+        self.assertEqual(struct.unpack_from("<HHI", image, 0x28), (1, 17, 0))
         self.assertEqual(image[0x34:0x40], bytes(12))
         # code after the header is untouched, the tail is zero padding
         self.assertEqual(image[0x40:0x100], sample_raw()[0x40:])
@@ -141,6 +141,10 @@ class UnsupportedInstructionTest(unittest.TestCase):
 
 
 class CrossValidatorTest(unittest.TestCase):
+    def test_default_image_header_advertises_current_handoff_minor(self) -> None:
+        header = BUILDER.build_header(0x40)
+        self.assertEqual(struct.unpack_from("<H", header, 0x2A)[0], 17)
+
     def test_header_matches_reference_bytes_checked_by_rust(self) -> None:
         header = BUILDER.build_header(0x40, 0x1234_5678, handoff_minor_max=7)
         self.assertEqual(header.hex(), REFERENCE_HEADER_HEX)

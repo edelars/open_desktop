@@ -63,6 +63,19 @@ fn com1(base: u64, length: u64, gsi: u32, irq: u32, number: u64) -> DeviceEntry 
     )
 }
 
+fn com2() -> DeviceEntry {
+    entry(
+        device_type::COM2,
+        FLAG_PRESENT | FLAG_PIO,
+        0x2F8,
+        8,
+        3,
+        0,
+        2,
+        0,
+    )
+}
+
 /// ECAM entry at the board base `0xFC10_0000`: buses `start..=end`, length
 /// `(end - start + 1) << 20` for a consistent range (1 MiB otherwise). `param1 = start | end << 8`.
 fn ecam(start: u64, end: u64) -> DeviceEntry {
@@ -225,6 +238,35 @@ fn dsdt_for_com2_with_level_active_low_irq_matches_the_reference() {
         absent(device_type::PCIE_ECAM),
     );
     assert_eq!(build(&m), reference_com2_only());
+}
+
+#[test]
+fn opt_in_manifest_emits_both_serial_resources_and_checks_the_table() {
+    let base = manifest(com1(0x3F8, 8, 4, 0, 1), absent(device_type::PCIE_ECAM));
+    let mut manifest = base;
+    manifest.add_com2(com2()).unwrap();
+    let table = build(&manifest);
+    assert_eq!(
+        table
+            .windows(4)
+            .filter(|bytes| *bytes == [0x41, 0xD0, 0x05, 0x01])
+            .count(),
+        2,
+        "COM1 and COM2 both expose PNP0501"
+    );
+    assert!(table.windows(4).any(|bytes| bytes == b"COM1"));
+    assert!(table.windows(4).any(|bytes| bytes == b"COM2"));
+    assert!(
+        table
+            .windows(8)
+            .any(|bytes| bytes == [0x47, 0x01, 0xF8, 0x03, 0xF8, 0x03, 1, 8])
+    );
+    assert!(
+        table
+            .windows(8)
+            .any(|bytes| bytes == [0x47, 0x01, 0xF8, 0x02, 0xF8, 0x02, 1, 8])
+    );
+    assert_eq!(validate_dsdt(&table), Ok(()));
 }
 
 #[test]
@@ -833,11 +875,10 @@ fn prt_entry_bytes(slot: u8, gsi: u8) -> Vec<u8> {
 #[test]
 fn opt_in_pci_functions_add_crs_windows_and_prt_entries_in_the_order_added() {
     let base = manifest(absent(device_type::COM1), board_ecam());
-    let with = base
-        .with_pci_function(xhci_route())
-        .and_then(|m| m.with_pci_function(nic_route()))
-        .and_then(|m| m.with_pci_function(audio_route()))
-        .unwrap();
+    let mut with = base;
+    with.add_pci_function(xhci_route()).unwrap();
+    with.add_pci_function(nic_route()).unwrap();
+    with.add_pci_function(audio_route()).unwrap();
     let table = build(&with);
     validate_dsdt(&table).unwrap();
     // `_CRS`: the three producer windows follow the conf1 range, in order, then the End Tag.
@@ -860,7 +901,9 @@ fn opt_in_pci_functions_add_crs_windows_and_prt_entries_in_the_order_added() {
 #[test]
 fn one_opt_in_function_adds_exactly_its_window_and_route() {
     let base = manifest(absent(device_type::COM1), board_ecam());
-    let table = build(&base.with_pci_function(audio_route()).unwrap());
+    let mut with = base;
+    with.add_pci_function(audio_route()).unwrap();
+    let table = build(&with);
     let mut prt = vec![0x08, b'_', b'P', b'R', b'T', 0x12, 0x0e, 1];
     prt.extend(prt_entry_bytes(7, 19));
     assert!(contains(&table, &prt));
@@ -880,7 +923,6 @@ fn one_opt_in_function_adds_exactly_its_window_and_route() {
 #[test]
 fn opt_in_pci_functions_that_the_dsdt_cannot_describe_are_refused() {
     let base = manifest(absent(device_type::COM1), board_ecam());
-    let refused = |route: PciRoute| base.with_pci_function(route).unwrap_err();
     // Misaligned window, not a power of two, inside the ECAM window, slot above 31, GSI outside
     // the PCI inputs of the IOAPIC.
     for route in [
@@ -891,32 +933,41 @@ fn opt_in_pci_functions_that_the_dsdt_cannot_describe_are_refused() {
         PciRoute::new(7, 0xFC00_C000, 0x4000, 15).unwrap(),
         PciRoute::new(7, 0xFC00_C000, 0x4000, 24).unwrap(),
     ] {
-        assert_eq!(refused(route), ManifestError::BadPciFunction, "{route:?}");
+        let mut candidate = base;
+        assert_eq!(
+            candidate.add_pci_function(route),
+            Err(ManifestError::BadPciFunction),
+            "{route:?}"
+        );
     }
     // A window above 4 GiB has no route at all.
     assert_eq!(PciRoute::new(7, 0xFFFF_C000, 0x8000, 19), None);
     // The same slot twice, an overlapping window, a fourth function.
-    let one = base.with_pci_function(audio_route()).unwrap();
+    let mut one = base;
+    one.add_pci_function(audio_route()).unwrap();
+    let mut duplicate = one;
     assert_eq!(
-        one.with_pci_function(PciRoute::new(7, 0xFC00_8000, 0x4000, 17).unwrap()),
+        duplicate.add_pci_function(PciRoute::new(7, 0xFC00_8000, 0x4000, 17).unwrap()),
         Err(ManifestError::BadPciFunction)
     );
+    let mut overlap = one;
     assert_eq!(
-        one.with_pci_function(PciRoute::new(5, 0xFC00_C000, 0x4000, 17).unwrap()),
+        overlap.add_pci_function(PciRoute::new(5, 0xFC00_C000, 0x4000, 17).unwrap()),
         Err(ManifestError::BadPciFunction)
     );
-    let three = one
-        .with_pci_function(xhci_route())
-        .and_then(|m| m.with_pci_function(nic_route()))
-        .unwrap();
+    let mut three = one;
+    three.add_pci_function(xhci_route()).unwrap();
+    three.add_pci_function(nic_route()).unwrap();
+    let mut full = three;
     assert_eq!(
-        three.with_pci_function(PciRoute::new(8, 0xFC04_0000, 0x1000, 20).unwrap()),
+        full.add_pci_function(PciRoute::new(8, 0xFC04_0000, 0x1000, 20).unwrap()),
         Err(ManifestError::BadPciFunction)
     );
     // No ECAM window: no PCI0, so nothing to route.
     let no_pci = manifest(absent(device_type::COM1), absent(device_type::PCIE_ECAM));
+    let mut no_pci = no_pci;
     assert_eq!(
-        no_pci.with_pci_function(audio_route()),
+        no_pci.add_pci_function(audio_route()),
         Err(ManifestError::BadPciFunction)
     );
 }
