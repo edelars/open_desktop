@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the Stage 10 guest display probe (S10-08): image and JSON manifest.
+"""Build the Stage 10 guest display probe (S10-08/S10-15): image and JSON manifest.
 
 The probe is own freestanding x86-64 code, hand-assembled here (no external
 assembler, no foreign boot code). It is wrapped in the ODFWIMG1 firmware image
@@ -9,7 +9,7 @@ executes dword MMIO stores for the display registers (DISPLAY_DEVICE.md 13.1).
 
 Guest program, Long64 CPL0, identity-mapped boot page tables:
 
-1. write WIDTH, HEIGHT, FORMAT and MODE_COMMIT (dword MMIO stores);
+1. by default, write WIDTH, HEIGHT, FORMAT and MODE_COMMIT (dword MMIO stores);
 2. read STATUS into EDX (expected 0x1: ACTIVE);
 3. store the `bars` pattern of tests/fixtures/guest/stage10/README.md into the
    framebuffer memory, one dword per pixel, computed by the guest;
@@ -24,6 +24,10 @@ index `idx` (seed mod 8 at the start of each row) is incremented, modulo 8, each
 The stored image is the container with trailing zero bytes trimmed; the loader
 pads it with zeros to 4 MiB. The CRC32 in the header is computed over the padded
 image, exactly as the firmware board checks it.
+
+With `--second-screen`, the same guest continues after screen 0 and configures
+screen 1 at its mirrored register block, paints the fixed 80x60 checker fixture
+into its own framebuffer, rings its generation doorbell, and then halts.
 """
 
 from __future__ import annotations
@@ -131,7 +135,16 @@ def validate_parameters(pattern: str, width: int, height: int, seed: int) -> Non
         raise BuildError("seed must fit in 32 bits")
 
 
-def assemble_probe(width: int, height: int, seed: int) -> tuple[bytes, int]:
+def assemble_probe(
+    width: int,
+    height: int,
+    seed: int,
+    *,
+    table_gva: int = TABLE_GVA,
+    halt: bool = True,
+    read_frame_status: bool = True,
+    save_frame_status: bool = False,
+) -> tuple[bytes, int]:
     """Return (machine code, retired instruction count up to and including HLT)."""
     a = Assembler()
     # Display registers: ESI = 0xFC000000.
@@ -149,7 +162,7 @@ def assemble_probe(width: int, height: int, seed: int) -> tuple[bytes, int]:
     a.emit(0x45, 0x31, 0xC0)  # xor r8d, r8d  (acc)
     a.emit(0xBB, u32(seed & 7))  # mov ebx, seed mod 8  (idx)
     a.label("pixel")
-    a.emit(0x8B, 0x04, 0x9D, u32(TABLE_GVA))  # mov eax, [rbx*4 + table]
+    a.emit(0x8B, 0x04, 0x9D, u32(table_gva))  # mov eax, [rbx*4 + table]
     a.emit(0x89, 0x07)  # mov [rdi], eax
     a.emit(0x83, 0xC7, 0x04)  # add edi, 4
     a.emit(0x41, 0x83, 0xC0, 0x08)  # add r8d, 8
@@ -164,18 +177,73 @@ def assemble_probe(width: int, height: int, seed: int) -> tuple[bytes, int]:
     a.emit(0xFF, 0xCD)  # dec ebp
     a.jump8(0x75, "row")  # jnz row
     a.emit(0xB9, u32(1), 0x89, 0x8E, u32(0x80))  # mov ecx, 1 ; mov [rsi+FRAME_GENERATION], ecx
-    a.emit(0x44, 0x8B, 0x4E, 0x70)  # mov r9d, [rsi+STATUS]
-    a.emit(0xF4)  # hlt
-    tail = 4
+    if read_frame_status:
+        a.emit(0x44, 0x8B, 0x4E, 0x70)  # mov r9d, [rsi+STATUS]
+        if save_frame_status:
+            a.emit(0x45, 0x89, 0xCC)  # mov r12d, r9d (screen-1 loop uses r9d)
+    if halt:
+        a.emit(0xF4)  # hlt
+    tail = (5 if save_frame_status else 4) if read_frame_status else 3
     # Per row: 3 before the pixel loop, 2 after; per pixel 8, and 3 more for each of
     # the 8 carries (WIDTH >= 8: acc < WIDTH after each pixel, so one subtraction suffices).
     per_row = 3 + 2 + 8 * width + 3 * BAR_COUNT
     return a.finish(), setup + height * per_row + tail
 
 
-def build_image(code: bytes) -> bytes:
+def assemble_checker_second_screen() -> tuple[bytes, int]:
+    """Guest code that commits and paints screen 1's 80x60 seeded checker."""
+    a = Assembler()
+    # Screen 1 mirrors screen 0's register block at +0x300; framebuffer 1 is 0xF4000000.
+    a.emit(0xBE, u32(DISPLAY_REGISTERS_BASE + 0x300))  # mov esi, S1 registers
+    a.emit(0xB9, u32(80), 0x89, 0x8E, u32(0x40))  # width at S1_WIDTH (+0x340)
+    a.emit(0xB9, u32(60), 0x89, 0x8E, u32(0x44))  # height at S1_HEIGHT (+0x344)
+    a.emit(0xB9, u32(FORMAT_BGRX8888), 0x89, 0x8E, u32(0x48))
+    a.emit(0xB9, u32(1), 0x89, 0x8E, u32(0x4C))  # S1_MODE_COMMIT
+    a.emit(0xBF, u32(0xF400_0000))  # framebuffer 1
+    a.emit(0xBD, u32(60))  # ebp = row count
+    a.emit(0x45, 0x31, 0xC0)  # r8d = vertical checker parity
+    a.emit(0x45, 0x31, 0xC9)  # r9d = rows in current 8-row cell
+    a.label("checker_row")
+    a.emit(0xB9, u32(80))  # ecx = pixels in row
+    a.emit(0x44, 0x89, 0xC3)  # ebx = vertical parity (initial horizontal parity)
+    a.emit(0x41, 0xBA, u32(8))  # r10d = pixels left in this 8-pixel cell
+    a.label("checker_pixel")
+    a.emit(0x85, 0xDB)  # test ebx, ebx
+    a.jump8(0x75, "checker_light")
+    a.emit(0xB8, u32(0))  # black cell
+    a.jump8(0xEB, "checker_store")
+    a.label("checker_light")
+    a.emit(0xB8, u32(0x007F_BFDF))  # seed 0x204080 in BGRX memory order
+    a.label("checker_store")
+    a.emit(0x89, 0x07, 0x83, 0xC7, 0x04)  # store pixel; advance framebuffer
+    a.emit(0x41, 0xFF, 0xCA)  # dec r10d
+    a.jump8(0x75, "checker_same_cell")
+    a.emit(0x83, 0xF3, 0x01)  # xor ebx, 1
+    a.emit(0x41, 0xBA, u32(8))
+    a.label("checker_same_cell")
+    a.emit(0xFF, 0xC9)  # dec ecx
+    a.jump8(0x75, "checker_pixel")
+    a.emit(0x41, 0xFF, 0xC1)  # inc r9d
+    a.emit(0x41, 0x83, 0xF9, 0x08)  # cmp r9d, 8
+    a.jump8(0x75, "checker_next_row")
+    a.emit(0x41, 0x83, 0xF0, 0x01)  # xor r8d, 1
+    a.emit(0x45, 0x31, 0xC9)  # reset r9d row-in-cell counter
+    a.label("checker_next_row")
+    a.emit(0xFF, 0xCD)  # dec ebp
+    a.jump8(0x75, "checker_row")
+    a.emit(0xB9, u32(1), 0x89, 0x8E, u32(0x80))  # S1_FRAME_GENERATION
+    # Guest HLT follows the return; this block itself does not terminate.
+    # Count is exact for the fixed 80x60 loop, including taken/not-taken branches and
+    # the generation doorbell. Kept as a named fixture constant and checked by the loader.
+    retired = 47_310
+    return a.finish(), retired
+
+
+def build_image(
+    code: bytes, *, table_offset: int = TABLE_OFFSET, allow_code_table_gap: bool = False
+) -> bytes:
     """ODFWIMG1 container, trailing zero bytes trimmed; CRC32 over the padded image."""
-    if CODE_OFFSET + len(code) > TABLE_OFFSET:
+    if CODE_OFFSET + len(code) > table_offset and not allow_code_table_gap:
         raise BuildError("code overlaps the color table")
     table = b"".join(u32(value) for value in bars_table_dwords())
     full = bytearray(IMAGE_BYTES)
@@ -188,9 +256,9 @@ def build_image(code: bytes) -> bytes:
     full[0x28:0x2A] = struct.pack("<H", 1)  # handoff_major
     full[0x2A:0x2C] = struct.pack("<H", 0)  # handoff_minor_max (0: every minor passes)
     full[CODE_OFFSET : CODE_OFFSET + len(code)] = code
-    full[TABLE_OFFSET : TABLE_OFFSET + len(table)] = table
+    full[table_offset : table_offset + len(table)] = table
     full[CRC_OFFSET : CRC_OFFSET + 4] = u32(zlib.crc32(bytes(full)))
-    return bytes(full[: TABLE_OFFSET + len(table)])
+    return bytes(full[: max(table_offset + len(table), CODE_OFFSET + len(code))])
 
 
 def pad_image(stored: bytes) -> bytes:
@@ -222,23 +290,41 @@ def simulate_guest_bars(width: int, height: int, seed: int) -> bytes:
     return bytes(out)
 
 
-def build(pattern: str, width: int, height: int, seed: int) -> tuple[bytes, dict]:
+def build(
+    pattern: str, width: int, height: int, seed: int, second_screen: bool = False
+) -> tuple[bytes, dict]:
     validate_parameters(pattern, width, height, seed)
-    code, retired = assemble_probe(width, height, seed)
-    image = build_image(code)
+    table_offset = TABLE_OFFSET
+    table_gva = LINK_BASE + TABLE_OFFSET
+    code, retired = assemble_probe(width, height, seed, table_gva=table_gva, halt=not second_screen,
+                                   save_frame_status=second_screen)
+    if second_screen:
+        checker_code, checker_retired = assemble_checker_second_screen()
+        # Keep the established table address. Jump across its reserved 32-byte range to
+        # screen-1 code, so the screen-0 instruction sequence remains byte-identical.
+        checker_offset = 0x120 - CODE_OFFSET
+        displacement = checker_offset - (len(code) + 5)
+        code += b"\xE9" + struct.pack("<i", displacement)
+        code += bytes(checker_offset - len(code))
+        code += checker_code + b"\xF4"
+        retired += checker_retired
+    image = build_image(code, table_offset=table_offset, allow_code_table_gap=second_screen)
     reference = DISPLAY_PATTERN.render(pattern, width, height, seed)
     if simulate_guest_bars(width, height, seed) != reference:
         raise BuildError("guest algorithm disagrees with the reference pattern")
     stem = f"display_probe_{pattern}_{width}x{height}_seed{seed:#x}" if seed else (
         f"display_probe_{pattern}_{width}x{height}_seed0"
     )
+    if second_screen:
+        stem = f"{stem}_two_screen"
     manifest = {
         "schema_version": 1,
-        "name": "Stage10DisplayProbeV1",
+        "name": "Stage10DisplayProbeV1TwoScreen" if second_screen else "Stage10DisplayProbeV1",
         "generator": "tools/build/build_stage10_display_probe.py",
         "command": (
             f"python3 tools/build/build_stage10_display_probe.py --pattern {pattern} "
-            f"--width {width} --height {height} --seed {seed:#x} --output-dir tests/fixtures/guest/stage10"
+            f"--width {width} --height {height} --seed {seed:#x} "
+            f"{'--second-screen ' if second_screen else ''}--output-dir tests/fixtures/guest/stage10"
         ),
         "image": f"{stem}.img",
         "image_container": "ODFWIMG1, trailing zero bytes trimmed; zero-padded to image_padded_bytes before load",
@@ -261,6 +347,21 @@ def build(pattern: str, width: int, height: int, seed: int) -> tuple[bytes, dict
         "expected_retired": retired,
         "instruction_budget": retired * BUDGET_FACTOR,
     }
+    if second_screen:
+        checker_reference = DISPLAY_PATTERN.render("checker", 80, 60, 0x204080)
+        manifest["second_screen"] = {
+            "screen": 1,
+            "pattern": "checker",
+            "width": 80,
+            "height": 60,
+            "seed": 0x204080,
+            "format": FORMAT_BGRX8888,
+            "stride": 80 * 4,
+            "frame_bytes": len(checker_reference),
+            "expected_frame_sha256": sha256(checker_reference),
+            "reference_frame": "checker_80x60_seed0x204080.raw",
+            "expected_generation": 1,
+        }
     return image, manifest
 
 
@@ -274,6 +375,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--width", type=int, required=True, help=f"{MIN_WIDTH}..{MAX_WIDTH}")
     parser.add_argument("--height", type=int, required=True, help=f"1..{MAX_HEIGHT}")
     parser.add_argument("--seed", type=lambda text: int(text, 0), default=0)
+    parser.add_argument("--second-screen", action="store_true", help="also configure and draw screen 1")
     parser.add_argument("--output-dir", type=Path, required=True)
     return parser.parse_args(argv)
 
@@ -281,7 +383,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
-        image, manifest = build(args.pattern, args.width, args.height, args.seed)
+        image, manifest = build(args.pattern, args.width, args.height, args.seed, args.second_screen)
     except (BuildError, DISPLAY_PATTERN.PatternError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2

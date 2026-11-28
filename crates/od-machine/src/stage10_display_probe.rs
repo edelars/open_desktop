@@ -71,6 +71,17 @@ pub struct Stage10DisplayProbeReport {
     /// can be read (see `frame_error`).
     pub frame_sha256: Option<[u8; 32]>,
     pub frame_error: Option<String>,
+    /// Screen 1 is present only for the opt-in two-screen guest probe.
+    pub second_screen: Option<Stage10DisplayScreenReport>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Stage10DisplayScreenReport {
+    pub mode: DisplayMode,
+    pub generation: u64,
+    pub mode_change_count: u64,
+    pub frame_sha256: Option<[u8; 32]>,
+    pub frame_error: Option<String>,
 }
 
 impl Stage10DisplayProbeReport {
@@ -97,6 +108,14 @@ pub struct LoadedStage10DisplayProbe {
 pub fn load_stage10_display_probe(
     image: &[u8],
 ) -> Result<LoadedStage10DisplayProbe, Stage10DisplayProbeError> {
+    load_stage10_display_probe_with_second_screen(image, false)
+}
+
+/// Loads the opt-in two-screen guest probe configuration. The image must itself program screen 1.
+pub fn load_stage10_display_probe_with_second_screen(
+    image: &[u8],
+    second_screen: bool,
+) -> Result<LoadedStage10DisplayProbe, Stage10DisplayProbeError> {
     if image.len() > FIRMWARE_IMAGE_BYTES {
         return Err(Stage10DisplayProbeError::ImageTooLarge {
             actual: image.len(),
@@ -104,8 +123,9 @@ pub fn load_stage10_display_probe(
     }
     let mut padded = vec![0u8; FIRMWARE_IMAGE_BYTES];
     padded[..image.len()].copy_from_slice(image);
-    let board = load_firmware_image(&padded, &FirmwareBoardConfig::default())
-        .map_err(Stage10DisplayProbeError::Board)?;
+    let mut config = FirmwareBoardConfig::default();
+    config.second_screen = second_screen;
+    let board = load_firmware_image(&padded, &config).map_err(Stage10DisplayProbeError::Board)?;
     Ok(LoadedStage10DisplayProbe {
         board,
         finished: None,
@@ -173,6 +193,18 @@ impl LoadedStage10DisplayProbe {
         Ok((info, frame))
     }
 
+    pub fn read_second_frame(&self) -> Result<(FrameInfo, Vec<u8>), DisplayReadError> {
+        let display = self.board.display();
+        let mode = display
+            .second_screen_state()
+            .ok_or(DisplayReadError::NoSuchScreen)?
+            .mode;
+        let bytes = usize::try_from(mode.frame_bytes()).unwrap_or(0);
+        let mut frame = vec![0u8; bytes];
+        let info = display.read_second_frame_into(self.board.bus(), &mut frame)?;
+        Ok((info, frame))
+    }
+
     pub fn report(&self) -> Stage10DisplayProbeReport {
         let display = self.board.display();
         let gpr = &self.board.state().gpr;
@@ -181,17 +213,38 @@ impl LoadedStage10DisplayProbe {
             Ok((_, frame)) => (Some(sha256(&frame)), None),
             Err(error) => (None, Some(format!("{error:?}"))),
         };
+        let second_screen = display.second_screen_state().map(|screen| {
+            let (frame_sha256, frame_error) = match self.read_second_frame() {
+                Ok((_, frame)) => (Some(sha256(&frame)), None),
+                Err(error) => (None, Some(format!("{error:?}"))),
+            };
+            Stage10DisplayScreenReport {
+                mode: screen.mode,
+                generation: screen.generation,
+                mode_change_count: screen.mode_change_count,
+                frame_sha256,
+                frame_error,
+            }
+        });
         Stage10DisplayProbeReport {
             outcome: self.finished,
             failure: self.failure.clone(),
             retired: self.retired,
             status_after_commit: halted.then(|| gpr[Register::Rdx as usize] as u32),
-            status_after_frame: halted.then(|| gpr[Register::R9 as usize] as u32),
+            status_after_frame: halted.then(|| {
+                let status_register = if second_screen.is_some() {
+                    Register::R12
+                } else {
+                    Register::R9
+                };
+                gpr[status_register as usize] as u32
+            }),
             mode: display.current_mode(),
             generation: display.frame_generation(),
             mode_change_count: display.mode_change_count(),
             frame_sha256,
             frame_error,
+            second_screen,
         }
     }
 }
@@ -207,9 +260,61 @@ mod tests {
         include_str!("../../../tests/fixtures/guest/stage10/display_probe_bars_64x48_seed0.json");
     const REFERENCE: &[u8] =
         include_bytes!("../../../tests/fixtures/guest/stage10/bars_64x48_seed0.raw");
+    const TWO_SCREEN_IMAGE: &[u8] = include_bytes!(
+        "../../../tests/fixtures/guest/stage10/display_probe_bars_64x48_seed0_two_screen.img"
+    );
+    const TWO_SCREEN_MANIFEST: &str = include_str!(
+        "../../../tests/fixtures/guest/stage10/display_probe_bars_64x48_seed0_two_screen.json"
+    );
+    const SECOND_REFERENCE: &[u8] =
+        include_bytes!("../../../tests/fixtures/guest/stage10/checker_80x60_seed0x204080.raw");
 
     fn manifest() -> Value {
         serde_json::from_str(MANIFEST).unwrap()
+    }
+
+    #[test]
+    fn two_screen_guest_probe_draws_both_manifest_frames() {
+        let manifest: Value = serde_json::from_str(TWO_SCREEN_MANIFEST).unwrap();
+        assert_eq!(manifest["image_sha256"], hex(&sha256(TWO_SCREEN_IMAGE)));
+        assert_eq!(manifest["expected_frame_sha256"], hex(&sha256(REFERENCE)));
+        assert_eq!(
+            manifest["second_screen"]["expected_frame_sha256"],
+            hex(&sha256(SECOND_REFERENCE))
+        );
+        let mut probe =
+            load_stage10_display_probe_with_second_screen(TWO_SCREEN_IMAGE, true).unwrap();
+        let step = probe.step(number(&manifest, "instruction_budget")).unwrap();
+        assert_eq!(step.outcome, Stage10ProbeOutcome::Halted, "{step:?}");
+        assert_eq!(step.retired, number(&manifest, "expected_retired"));
+        let report = probe.report();
+        assert_eq!(report.generation, 1);
+        assert_eq!(report.mode_change_count, 1);
+        assert_eq!(
+            report.status_after_commit,
+            Some(number(&manifest, "expected_status_after_commit") as u32)
+        );
+        assert_eq!(
+            report.status_after_frame,
+            Some(number(&manifest, "expected_status_after_frame") as u32)
+        );
+        assert_eq!(report.mode.width, 64);
+        let (primary_info, primary_frame) = probe.read_frame().unwrap();
+        assert_eq!(primary_info.generation, 1);
+        assert_eq!(primary_info.mode.width, 64);
+        assert_eq!(primary_info.mode.height, 48);
+        assert_eq!(primary_frame, REFERENCE);
+        let second = report.second_screen.unwrap();
+        assert_eq!(second.mode.width, 80);
+        assert_eq!(second.mode.height, 60);
+        assert_eq!(second.generation, 1);
+        assert_eq!(second.mode_change_count, 1);
+        let (second_info, actual_second) = probe.read_second_frame().unwrap();
+        assert_eq!(second_info.generation, 1);
+        assert_eq!(second_info.mode.width, 80);
+        assert_eq!(second_info.mode.height, 60);
+        assert_eq!(second.frame_sha256.unwrap(), sha256(SECOND_REFERENCE));
+        assert_eq!(actual_second, SECOND_REFERENCE);
     }
 
     fn number(manifest: &Value, key: &str) -> u64 {

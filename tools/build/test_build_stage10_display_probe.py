@@ -40,6 +40,23 @@ class Stage10DisplayProbeBuilderTest(unittest.TestCase):
         self.assertEqual(manifest["frame_bytes"], len(reference))
         self.assertEqual(manifest["reference_frame"], "bars_64x48_seed0.raw")
 
+    def test_opt_in_two_screen_fixture_is_generated_and_references_both_goldens(self) -> None:
+        stem = f"{STEM}_two_screen"
+        image, manifest = BUILDER.build("bars", 64, 48, 0, second_screen=True)
+        self.assertEqual((FIXTURES / f"{stem}.img").read_bytes(), image)
+        self.assertEqual(
+            json.loads((FIXTURES / f"{stem}.json").read_text(encoding="utf-8")), manifest
+        )
+        primary = (FIXTURES / "bars_64x48_seed0.raw").read_bytes()
+        secondary = (FIXTURES / "checker_80x60_seed0x204080.raw").read_bytes()
+        self.assertEqual(manifest["expected_frame_sha256"], BUILDER.sha256(primary))
+        self.assertEqual(manifest["second_screen"]["expected_frame_sha256"], BUILDER.sha256(secondary))
+        self.assertEqual(manifest["second_screen"]["frame_bytes"], len(secondary))
+        self.assertTrue(BUILDER.image_crc_is_valid(image))
+        self.assertEqual(image[BUILDER.TABLE_OFFSET : BUILDER.TABLE_OFFSET + 32],
+                         b"".join(BUILDER.u32(value) for value in BUILDER.bars_table_dwords()))
+        self.assertEqual(manifest["expected_retired"], 73_294)
+
     def test_guest_algorithm_equals_the_reference_for_other_sizes_and_seeds(self) -> None:
         pattern = BUILDER.DISPLAY_PATTERN
         for width, height, seed in [
