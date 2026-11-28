@@ -4,17 +4,22 @@ import Foundation
 import ODHostABI
 import ODShared
 
-/// Explicit test-only path for exercising v2 socket messages through the public input ABI and one firmware owner.
-/// It creates no display session, exposes no frame pixels, and makes no guest-delivery claim.
+/// Explicit test-only paths exercise v2 socket messages through the public input ABI and one firmware owner.
+/// The optional frame transport publishes only that owner's screen-0 pixels; neither mode creates a display session or claims guest delivery.
 struct InputOwnerSmokeOptions {
     let inputFD: Int32
+    let frameFD: Int32?
     let imagePath: String
     let withXHCI: Bool
     let primeQueueFull: Bool
 
     static func parse(_ args: [String]) throws -> InputOwnerSmokeOptions? {
-        guard args.contains("--input-owner-smoke") else { return nil }
+        let inputOnly = args.contains("--input-owner-smoke")
+        let inputWithFrame = args.contains("--input-owner-frame-smoke")
+        guard inputOnly || inputWithFrame else { return nil }
+        guard inputOnly != inputWithFrame else { throw InputChannelHostError.setup("choose one input-owner smoke mode") }
         var fd: Int32?
+        var frameFD: Int32?
         var image: String?
         var withXHCI = true
         var prime = false
@@ -22,11 +27,12 @@ struct InputOwnerSmokeOptions {
         var i = 0
         while i < args.count {
             let name = args[i]
-            if name == "--input-owner-smoke" { i += 1; continue }
-            guard i + 1 < args.count else { throw InputChannelHostError.setup("usage: --input-owner-smoke --input-fd FD --input-image PATH --input-version 2 [--input-no-xhci 1] [--input-prime-queue-full 1]") }
+            if name == "--input-owner-smoke" || name == "--input-owner-frame-smoke" { i += 1; continue }
+            guard i + 1 < args.count else { throw InputChannelHostError.setup("usage: --input-owner-frame-smoke --frame-fd FD --input-fd FD --input-image PATH --input-version 2 [--input-prime-queue-full 1]") }
             let value = args[i + 1]
             switch name {
             case "--input-fd": guard let parsed = Int32(value), parsed >= 0 else { throw InputChannelHostError.setup("invalid --input-fd") }; fd = parsed
+            case "--frame-fd": guard let parsed = Int32(value), parsed >= 0 else { throw InputChannelHostError.setup("invalid --frame-fd") }; frameFD = parsed
             case "--input-image": image = value
             case "--input-version": guard let parsed = UInt16(value) else { throw InputChannelHostError.setup("invalid --input-version") }; version = parsed
             case "--input-no-xhci": guard value == "1" else { throw InputChannelHostError.setup("invalid --input-no-xhci") }; withXHCI = false
@@ -35,14 +41,16 @@ struct InputOwnerSmokeOptions {
             }
             i += 2
         }
-        guard let fd, let image, !image.isEmpty, version == 2 else {
-            throw InputChannelHostError.setup("usage: --input-owner-smoke --input-fd FD --input-image PATH --input-version 2 [--input-no-xhci 1] [--input-prime-queue-full 1]")
+        guard let fd, let image, !image.isEmpty, version == 2,
+              (inputWithFrame == (frameFD != nil)), !inputWithFrame || withXHCI else {
+            throw InputChannelHostError.setup("usage: --input-owner-frame-smoke --frame-fd FD --input-fd FD --input-image PATH --input-version 2 [--input-prime-queue-full 1]")
         }
         var st = stat()
         guard stat(image, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, fd != STDIN_FILENO else {
             throw InputChannelHostError.setup("input image must be a regular file and input FD must be inherited")
         }
-        return InputOwnerSmokeOptions(inputFD: fd, imagePath: image, withXHCI: withXHCI, primeQueueFull: prime)
+        guard frameFD != fd else { throw InputChannelHostError.setup("frame and input descriptors must differ") }
+        return InputOwnerSmokeOptions(inputFD: fd, frameFD: frameFD, imagePath: image, withXHCI: withXHCI, primeQueueFull: prime)
     }
 }
 
@@ -59,6 +67,71 @@ private final class FirmwareInputOwner {
     private(set) var focusLostAccepted = 0
     private(set) var wheelAcceptedSum: Int64 = 0
     private(set) var frameSHA256: String?
+
+    func publishFrame(on fd: Int32) throws {
+        guard machine != 0 else { throw InputChannelHostError.setup("frame publication without machine owner") }
+        var inputMode = od_input_display_info_v1()
+        inputMode.abi_version = vmhost_input_abi_version_v1()
+        inputMode.struct_size = vmhost_input_display_info_size_v1()
+        try check(od_input_machine_display_v1(machine, &inputMode), "display_snapshot_for_frame_transport")
+        guard inputMode.flags & 1 != 0, inputMode.width == 64, inputMode.height == 48,
+              inputMode.stride == 256, inputMode.format == 1, inputMode.mode_epoch == 1,
+              inputMode.frame_generation == 1 else {
+            throw InputChannelHostError.setup("frame transport requires the active 64x48 owner probe frame")
+        }
+        let mode = od_display_mode(
+            abi_version: vmhost_display_abi_version_v1(),
+            struct_size: UInt32(OD_DISPLAY_MODE_SIZE_V1),
+            width: inputMode.width,
+            height: inputMode.height,
+            stride: inputMode.stride,
+            format: inputMode.format,
+            flags: vmhost_display_mode_flag_active(),
+            reserved: 0,
+            generation: inputMode.frame_generation,
+            mode_change_count: inputMode.mode_epoch
+        )
+        var inputReadFailure: UInt32?
+        let generation: UInt64?
+        do {
+            generation = try DisplaySmoke.publishOwnerFrame(on: fd, mode: mode) { destination, length, displayInfo in
+                var frameInfo = od_input_display_info_v1()
+                frameInfo.abi_version = vmhost_input_abi_version_v1()
+                frameInfo.struct_size = vmhost_input_display_info_size_v1()
+                let inputStatus = od_input_machine_read_frame_v1(self.machine, destination, length, &frameInfo)
+                switch inputStatus {
+                case UInt32(OD_INPUT_STATUS_OK_V1):
+                    displayInfo.width = frameInfo.width
+                    displayInfo.height = frameInfo.height
+                    displayInfo.stride = frameInfo.stride
+                    displayInfo.format = frameInfo.format
+                    displayInfo.generation = frameInfo.frame_generation
+                    displayInfo.mode_change_count = frameInfo.mode_epoch
+                    return OD_DISPLAY_STATUS_OK.rawValue
+                case UInt32(OD_INPUT_STATUS_STALE_EVENT_V1):
+                    return OD_DISPLAY_STATUS_MODE_CHANGED.rawValue
+                case UInt32(OD_INPUT_STATUS_INVALID_ARGUMENT_V1):
+                    inputReadFailure = inputStatus
+                    return OD_DISPLAY_STATUS_BUFFER_LENGTH.rawValue
+                default:
+                    inputReadFailure = inputStatus
+                    return OD_DISPLAY_STATUS_INTERNAL_ERROR.rawValue
+                }
+            }
+        } catch {
+            if let inputReadFailure {
+                throw InputChannelHostError.setup("input ABI frame copy failed with status \(inputReadFailure)")
+            }
+            throw error
+        }
+        if let inputReadFailure {
+            throw InputChannelHostError.setup("input ABI frame copy failed with status \(inputReadFailure)")
+        }
+        guard let generation else {
+            throw InputChannelHostError.setup("same-owner frame became stale before FRAME publication")
+        }
+        fputs("od-vmhost: input-owner FRAME_TRANSPORT screen=0 generation=\(generation) mode_epoch=\(mode.mode_change_count)\n", stderr)
+    }
 
     func start(imagePath: String, withXHCI: Bool, primeQueueFull: Bool) throws {
         let requiredCapabilities = vmhost_input_required_capabilities_v1()
@@ -278,6 +351,10 @@ enum InputOwnerSmoke {
         var channel: InputHostChannel?
         do {
             try owner.start(imagePath: options.imagePath, withXHCI: options.withXHCI, primeQueueFull: options.primeQueueFull)
+            if let frameFD = options.frameFD {
+                defer { Darwin.close(frameFD) }
+                try owner.publishFrame(on: frameFD)
+            }
             channel = try InputHostChannel(fd: options.inputFD, protocolVersion: 2,
                                            rejectPanRecordsBeforeQueueMerge: true)
             defer { owner.close() }

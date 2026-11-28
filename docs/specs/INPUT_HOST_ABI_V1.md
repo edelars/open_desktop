@@ -407,10 +407,15 @@ a caller contract violation and is not promised to be safely detectable.
 
 - The current app sender selects input transport v2 and the regular
   production/control VMHost consumer remains separate from this owner. A
-  test-only headless smoke now sends v2 socket input to the C ABI owner and
-  copies that owner's frame through the new operation. Wire-v1 remains
-  available to existing callers and unchanged; it is not a silent fallback for
-  this ABI.
+  test-only headless smoke sends v2 socket input to the C ABI owner, copies
+  that owner's frame through the new operation, and optionally publishes that
+  same frame through the existing `FRAME_TRANSPORT_V1` writer. The owner
+  display-info/status types are explicitly converted to frame-transport
+  mode/frame-info types: `OK` maps to display `OK`, input `STALE_EVENT` maps to
+  display `MODE_CHANGED`, and input `INVALID_ARGUMENT` maps to display
+  `BUFFER_LENGTH`; other input failures are reported as input failures, never
+  passed through as display status numbers. Wire-v1 remains available to
+  existing callers and unchanged; it is not a silent fallback for this ABI.
 - The internal Rust registry owns the exact `LoadedFirmwareBoard` returned by
   `load_firmware_image`; run, display state and optional xHCI resolve through
   that same board. It implements a bounded atomic logical-batch FIFO, safe-point
@@ -423,7 +428,8 @@ a caller contract violation and is not promised to be safely detectable.
   guest-visible reports.
 - Owner tests and the existing xHCI HID test driver verify queue behavior and
   unchanged keyboard report bytes. Rust tests and linked C smokes call the
-  public header/symbols; the opt-in headless socket smoke verifies a 64x48
-  frame copied from the same owner before exercising input. Production
+  public header/symbols; opt-in headless smokes verify a 64x48 frame copied
+  from the same owner and one smoke publishes it through FRAME_TRANSPORT before
+  exercising input. Production
   app/control/display lifecycle binding and guest delivery remain absent and
   unclaimed. `GUEST_DELIVERY = 0`; S10-16 remains partial/open under ISSUE-721.

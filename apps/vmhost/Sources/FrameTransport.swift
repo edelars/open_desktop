@@ -911,6 +911,75 @@ enum DisplaySmoke {
         return writers
     }
 
+    /// Test-only same-owner producer for S10-16: publish one firmware-owner frame over the existing frame transport.
+    /// The `read` closure supplies bytes and metadata from the same C owner token; no display session is created here.
+    static func publishOwnerFrame(
+        on fd: Int32,
+        mode: od_display_mode,
+        read: (UnsafeMutablePointer<UInt8>, Int, inout od_display_frame_info) -> UInt32
+    ) throws -> UInt64? {
+        guard mode.flags & vmhost_display_mode_flag_active() != 0,
+              mode.width > 0, mode.height > 0, mode.mode_change_count > 0 else {
+            throw FrameTransportError.hostRefusal("owner frame publication requires an active mode")
+        }
+        // Protect every protocol write, including VERSION on a foreign HELLO, from SIGPIPE.
+        var noSignal: Int32 = 1
+        guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
+            throw FrameTransportError.channel("owner frame SO_NOSIGPIPE errno \(errno)")
+        }
+        guard let hello = try readHello(from: fd) else {
+            throw FrameTransportError.channel("EOF before owner frame HELLO")
+        }
+        guard Array(hello[0..<4]) == Message.magic else {
+            throw FrameTransportError.protocolViolation("owner frame HELLO has foreign magic")
+        }
+        let peerVersion: UInt16 = readLE(hello, 4, as: UInt16.self)
+        guard peerVersion == Message.version else {
+            let reply = Message.header(kind: Message.kindVersion, payloadLength: 0)
+            _ = reply.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, $0.count, 0) }
+            throw FrameTransportError.hostRefusal("owner frame peer version \(peerVersion) is not \(Message.version)")
+        }
+        let kind: UInt16 = readLE(hello, 6, as: UInt16.self)
+        let reserved: UInt32 = readLE(hello, 8, as: UInt32.self)
+        let length: UInt32 = readLE(hello, 12, as: UInt32.self)
+        guard kind == Message.kindHello, reserved == 0, length == 0 else {
+            throw FrameTransportError.protocolViolation("malformed owner frame HELLO")
+        }
+
+        let flags = fcntl(fd, F_GETFL)
+        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else {
+            throw FrameTransportError.channel("owner frame O_NONBLOCK errno \(errno)")
+        }
+        let queue = NotificationQueue()
+        let writer = try FrameTransportWriter(maxWidth: mode.width, maxHeight: mode.height,
+                                              screen: 0, queue: queue)
+        try writer.sendAnnounce(on: fd, screenCount: 1)
+        try writer.queueMode(count: mode.mode_change_count, active: true, width: mode.width,
+                             height: mode.height, stride: mode.stride, format: mode.format)
+        try flushOwnerFrameOutput(writer, fd: fd)
+        let published = try writer.publishFrame(mode: mode, read: read)
+        try flushOwnerFrameOutput(writer, fd: fd)
+        fputs("od-vmhost-smoke: owner frame notification queue \(queue.statistics)\n", stderr)
+        return published ? writer.lastPublishedGeneration : nil
+    }
+
+    /// The one-frame smoke has no event loop after this helper returns, so it must drain the existing writer queue before
+    /// releasing its shared-memory mapping. Partial sends/EAGAIN retain FRAME_TRANSPORT's normal queue state.
+    private static func flushOwnerFrameOutput(_ writer: FrameTransportWriter, fd: Int32) throws {
+        let deadline = DispatchTime.now().uptimeNanoseconds + 5_000_000_000
+        while writer.hasPendingOutput {
+            try writer.flush(fd: fd)
+            if !writer.hasPendingOutput { return }
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard now < deadline else { throw FrameTransportError.channel("owner frame output timed out before FRAME drained") }
+            let remainingMs = Int32(min(100, max(1, (deadline - now + 999_999) / 1_000_000)))
+            let events = try wait(fd: fd, events: Int16(POLLOUT), timeoutMs: remainingMs)
+            if events & Int16(POLLERR | POLLHUP | POLLNVAL) != 0 {
+                throw FrameTransportError.channel("owner frame peer closed before queued output drained")
+            }
+        }
+    }
+
     /// Mode, flags and counters of one screen (DISPLAY_DEVICE.md 16.10). Flags: 1 ACTIVE, 2 HAS_FRAME, 4 DISABLED.
     static func screenMode(_ session: OpaquePointer, screen: Int) throws -> od_display_screen_mode {
         var mode = od_display_screen_mode()
