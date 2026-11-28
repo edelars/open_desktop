@@ -43,6 +43,20 @@
 - `python3 tests/system/display_failure_smoke.py [--repeat N] [--only 1a,3a,...] [VIEWER [VMHOST]]` (S10-24) — сценарии отказов транспорта и процесса, раздел 6. Код выхода 0 — все прошли; 1 — проверка не прошла; 2 — нет бинарников; 3 — `BLOCKED`: просмотрщик сообщил `no Metal device`, сценарии с состоянием UI через просмотрщик **не проверены** (это не успех). Нужна **debug**-сборка VMHost (хук отказов, раздел 6.1). Узкие XCTest: `(cd apps && swift test --filter DisplayFailureXCTests)` (`apps/vmhost/Tests/DisplayFailureTests.swift`; сначала `cargo build -p od-host --offline`).
 - `python3 -m unittest tools/build/test_display_pattern.py` — тесты генератора и сравнения (повторная генерация, зафиксированные хеши эталонов, детекция сдвига одного байта, допуск, ошибка размера).
 
+<a id="s10-26-reproduction"></a>
+### S10-26: единая команда проверки G1–G3
+
+Из корня чистого checkout, в обычной macOS-сессии с доступным Metal. Требуются Rust/Cargo с зависимостями в offline cache, штатный Xcode/Swift toolchain с macOS SDK и Python 3 (см. [стенд](STAND.md)); debug-сборка обязательна для fault hooks S10-24. Проверенная конфигурация: Mac15,11, arm64, macOS 26.7.1 build 25G241, rustc 1.99.0, Apple Swift 6.4, Python 3.15.2, uid 501/nice 0. Это smoke-проверка, не новый benchmark:
+
+```sh
+cargo build -p od-host --offline &&
+SWIFTPM_MODULECACHE_OVERRIDE=/private/tmp/od-s10-26-modulecache CLANG_MODULE_CACHE_PATH=/private/tmp/od-s10-26-modulecache swift build --package-path apps --disable-sandbox &&
+python3 tests/system/display_end_to_end_smoke.py --repeat 5 apps/.build/debug/open-desktop-display-viewer apps/.build/debug/od-vmhost &&
+python3 tests/system/display_failure_smoke.py apps/.build/debug/open-desktop-display-viewer apps/.build/debug/od-vmhost
+```
+
+Составная команда проверена на чистом `dd10192` 2026-11-28: exit 0, последние сообщения — `display end-to-end smoke ok (5 consecutive run(s))` и `display_failure_smoke: ok (1 run(s))`; все 12 failure-сценариев прошли. SwiftPM cache overrides и `--disable-sandbox` соответствуют проверенному запуску вне workspace sandbox. Exit 3 (`BLOCKED`, Metal недоступен) не является PASS. Это воспроизведение двух обязательных smoke S10-26; исходные screenshots, измерения и отдельные unit/integration проверки перечислены в [отчёте G1–G3](../reports/STAGE_10_REPORT.md#s10-26-gates-g1-g3). Ограничение macOS для повторного `ftruncate` остаётся в ISSUE-672. G4–G5 остаются открыты: команда не проверяет гостевые ОС или display-only драйверы и не принимает этап 10 целиком.
+
 ## 5. Ограничения методики
 
 - Генератор/reference formulas unit-tested на существующих эталонах 64×48. S10-10 запускает реальный guest code на 1920×1080 и 2560×1600 и измеряет transport/presentation, но не byte-compares каждый полноразмерный guest frame с reference image. Полный размер здесь означает guest mode и Metal drawable, а не физический размер основного экрана (в текущем fingerprint экран 5120×2880).

@@ -10,7 +10,7 @@
 
 | Статус | Количество | Задачи |
 |---|---|---|
-| Принято после review | 10 | S10-00, S10-01, S10-07, S10-08, S10-09, S10-10, S10-11, S10-13, S10-14, S10-24 |
+| Принято после review | 11 | S10-00, S10-01, S10-07, S10-08, S10-09, S10-10, S10-11, S10-13, S10-14, S10-24, S10-26 |
 | Ревью пройдено (контракт, без кода) | 2 | S10-02, S10-05 (2 прохода) |
 | Ревью пройдено (код od-machine) | 1 | S10-03 |
 | Ревью пройдено (код od-host + ABI) | 1 | S10-04 |
@@ -19,9 +19,9 @@
 | Код и review частично завершены, плановый критерий приёмки не закрыт | 1 | S10-15 (проверка драйверной последовательности screen 1 и фактических AppKit окон остаётся открытой; guest-MMIO probe двух кадров проверен 2026-11-28) |
 | Кодовый вертикальный срез реализован, независимый review pending; критерий приёмки открыт | 1 | S10-12 (локальный test-only PCI profile; без product/guest OS/GOP claims) |
 | API spike выполнен; решение отложено, критерий S10-17 открыт | 1 | S10-17; A/B не проводился из-за отсутствия проверенного cross-process right bootstrap |
-| `not_started` | 15 | остальные задачи, см. таблицу ниже |
+| `not_started` | 14 | остальные задачи, см. таблицу ниже |
 
-Чекбоксы в плане отражают закрытие критериев конкретной задачи после ревью. S10-10 принята в пределах измерительного среза; S10-15 остаётся открытой, хотя часть реализации и review уже завершены. По S10-17 выполнена только API-разведка; оценка IOSurface отложена до проверенного cross-process bootstrap.
+Чекбоксы в плане отражают закрытие критериев конкретной задачи после ревью. S10-10 принята в пределах измерительного среза; S10-15 остаётся открытой, хотя часть реализации и review уже завершены. По S10-17 выполнена только API-разведка; оценка IOSurface отложена до проверенного cross-process bootstrap. S10-26 принимает G1–G3 в проверенных границах; G4–G5 и этап 10 целиком не приняты.
 
 ## 2. Таблица задач
 
@@ -53,7 +53,7 @@
 | S10-23 | not_started | — | — | Динамическое разрешение и т. д. в Windows |
 | S10-24 | принято после review; открыто ограничение платформы | 4d3b9a9 | review fixes включены в merge | Сценарии отказов реализованы; повторный `ftruncate` проверен только на macOS 26.7.1, см. [ISSUE-672](../KNOWN_ISSUES.md#issue-672-s10-24-отказ-повторного-ftruncate-posix-shm-подтверждён-только-на-одной-версии-macos) |
 | S10-25 | not_started | — | — | Длительный прогон ступени 2 |
-| S10-26 | not_started | — | — | Промежуточное ревью G1–G3 |
+| S10-26 | принято 2026-11-28: G1–G3 в проверенных границах | текущий docs-only срез | gpt-6.1-sol/high; независимое review фиксации PASS, конкретных замечаний нет | Gate-by-gate evidence и ограничения — в разделе S10-26; G4–G5 не приняты, ISSUE-672 открыта |
 | S10-30 | not_started | — | — | Scope ускоренного пути (после S10-23) |
 | S10-31 | not_started | — | — | Контракт графического протокола |
 | S10-32 | not_started | — | — | Контракт трансляции шейдеров |
@@ -526,8 +526,27 @@ The evidence in this subsection records the initial raw-report-only frame encodi
 - Merge `4d3b9a9` добавляет сценарии отказа в `tests/system/display_failure_smoke.py`, fault hook только для debug-сборки и `DisplayFailureTests.swift`. Реализация и review приняты; открытая проблема не отменяет проверенные сценарии.
 - Остаётся платформенное ограничение [ISSUE-672](../KNOWN_ISSUES.md#issue-672-s10-24-отказ-повторного-ftruncate-posix-shm-подтверждён-только-на-одной-версии-macos): повторный `ftruncate` проверен на macOS 26.7.1, но не на минимальной macOS 14.6.1. Это не доказывает поведение на всех поддерживаемых версиях; следующий шаг указан в реестре проблем.
 
+<a id="s10-26-gates-g1-g3"></a>
+### S10-26. Промежуточное ревью G1–G3 — 2026-11-28
+
+**Область и статус:** выполнено review-only ревью S10-00…11 и S10-24 по исходной таблице gates. Исходники не менялись. Заключение ревьюера и независимое review этой документационной фиксации (`gpt-6.1-sol/high`) — PASS, конкретных замечаний нет. G1–G3 приняты 2026-11-28 в указанных ниже границах; checkbox S10-26 закрыт. Принятый baseline S10-10 — `599977d`, фиксация приёмки — `31f269d`. Проверки начаты на чистом HEAD `dd10192`; build outputs и локальные логи не входят в Git.
+
+| Gate | Вердикт ревью | Подтверждение и граница |
+|---|---|---|
+| G1 — устройство | Принято | Контракт `DISPLAY_DEVICE` и реализация регистров/режимов/doorbell, Framebuffer backing и display C ABI согласованы. Свежие device unit tests 50/50, public-bus integration 11/11 и display ABI tests 25/25 прошли, включая отказы, смену режима, неверные размеры/ширины, BUSY и panic containment. Проверен non-PCI test/probe путь; PCI/OS приёмка сюда не входит. |
+| G2 — транспорт и показ | Принято на проверенной macOS | Просмотрены публикация generation=0 → release fence → bytes/metadata → release generation, acquire/g2 reader check, сброс reader claim и fd/mapping teardown. Swift failure/transport suites — 13/13 и 15/15; полный process failure smoke — 12/12 сценариев. Offscreen Metal кадр совпадает с эталоном. Платформенное ограничение ISSUE-672 остаётся открытым. |
+| G3 — сквозной probe | Принято | Реальный собственный ODFWIMG1 probe проходит guest → устройство → ABI → ODFT → Metal: 5/5 повторов, 64×48, 12 288 байт, generation 1, comparator tolerance 0 и 0 отличий. Исходный screenshot probe window повторно осмотрен. Масштабирование — 16 smoke cases и 6 viewport tests; принятые S10-10 данные и границы измерения повторно проверены. Это test-only probe, не гостевая ОС. |
+
+**Исходные evidence.** Fixture `bars_64x48_seed0.raw` имеет SHA-256 `a738f2f35ccf34d9bca698c40fcca5cc8ab4bda80b58004f6b42a71228a5a3e2`; probe image — `4ebe326b92f544575cc2d3ffbe0874c91ef6e8c37ae8070dcda86f03a2cb6a4a`. Проверенный ранее пользовательский [screenshot S10-09](../../work/stage10/s10-09-2026-11-27/display-viewer-probe-window.png) по-прежнему имеет SHA-256 `8237ae12929b6cbe6d5cc3a5f30bbfaf99daf5c0f614bcddeb0078ff301ac01a`: видны заголовок probe viewer и полный цветовой узор. Нового screenshot в S10-26 не снималось. [Raw JSON S10-10](data/stage10/s10-10-display-frame-2026-11-28.json) — 67 838 байт, 6 условий и 120 samples; все сохранённые average/p50/p95/spread пересчитаны, source fingerprint совпал. Новых benchmark-прогонов и A/B здесь нет; scoped CPU не объявляется полным CPU процессов.
+
+**Свежие проверки.** `cargo build -p od-host --offline` и debug SwiftPM build прошли; SwiftPM выполнялся вне sandbox с локальным module cache. `cargo test -p od-machine --lib --offline display_device::tests` — 50/50; `cargo test -p od-machine --test display_device --offline` — 11/11; `cargo test -p od-host --lib --offline display::tests` — 25/25. Swift filter `DisplayFailureXCTests|ViewportXCTests|DisplayFrameBenchmarkXCTests|TwoScreenTransportXCTests` — 35/35, включая 1 benchmark metadata test. Pattern/reference unittest — 11/11. Полная [единая команда сборки и двух обязательных smoke](../testing/DISPLAY.md#s10-26-reproduction) прошла с exit 0 на Mac15,11/macOS 26.7.1 build 25G241, arm64, rustc 1.99.0, Swift 6.4 и Python 3.15.2; окружение smoke-запуска — uid 501/nice 0. Metal не был blocked. Failure smoke проверил 30 001 публикацию при заполненном сокете, EAGAIN и последний целый кадр; частичная отправка не наблюдалась (`partial_sends=0`).
+
+Локальные stdout/stderr сохранены в ignored `work/stage10/s10-26-2026-11-28/`: [единая команда](../../work/stage10/s10-26-2026-11-28/clean-checkout-gates.log), [device tests](../../work/stage10/s10-26-2026-11-28/device-tests.log), [public-bus tests](../../work/stage10/s10-26-2026-11-28/device-integration-tests.log), [ABI tests](../../work/stage10/s10-26-2026-11-28/display-abi-tests.log), [Swift suites](../../work/stage10/s10-26-2026-11-28/swift-focused-tests.log), [scaled smoke](../../work/stage10/s10-26-2026-11-28/scaled-smoke.log). Эти локальные файлы не обещаются в чистом clone; воспроизводимы команды и tracked fixtures.
+
+**Оставшиеся границы.** [ISSUE-672](../KNOWN_ISSUES.md#issue-672-s10-24-отказ-повторного-ftruncate-posix-shm-подтверждён-только-на-одной-версии-macos) не закрыта: повторный `ftruncate` снова отвергнут только на macOS 26.7.1, macOS 14.6.1 не проверялась. История failure UI подтверждается настоящим reader/строками viewer и unit tests, а не новыми визуальными screenshots отказов; live resize и смена монитора не проверены. G4–G5 остаются непринятыми: GOP/guest OS/display-driver задачи не закрываются этим probe, S10-12 test-only BAR slice, S10-16 firmware ConIn или S10-17 API spike. Этап 10 и ступени 1–2 целиком не принимаются.
+
 ## 4. Открытые ограничения
 
-- Этапы 5, 7 и 8 не начаты: GOP, Linux и Windows display-only задачи заблокированы.
+- G4–G5 не приняты: S10-18…23 и соответствующие гостевые OS/display-driver критерии остаются открытыми. Наличие собственной UEFI или частичных результатов этапов 5/7/8 не является приёмкой этих gates.
 - S10-12 получил owner decision для локального VID `0x4F44`; динамический BAR0/BAR1 decode реализован только в одноэкранном single-vCPU test profile и ожидает независимого review. S10-12 остаётся открытым; guest OS, GOP, product/distribution path и назначенный VID не проверялись. Non-PCI probe продолжает использовать фиксированные адреса.
 - Ускоренный путь (ступени 3–5) не начат и зависит от принятой ступени 2 и Windows-драйвера.
