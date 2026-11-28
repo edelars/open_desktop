@@ -184,7 +184,9 @@ apps/.build/debug/open-desktop-display-viewer --vmhost apps/.build/debug/od-vmho
 
 **Не проверено.** Окно глазами (оверлеи, заголовок, подзаголовок, меню «Вид» и «Машина», порядок меню: `CommandMenu("Вид")` может оказаться рядом с системным меню «View»), полноэкранный режим, скрытие курсора, переключение захвата с клавиатуры, вопрос при закрытии, перенос позиции окна на новый запуск, поведение под несколькими мониторами и @2x. Скриншотов нет.
 
-**Viewer.** `open-desktop-display-viewer` остаётся (цель, `--dump-frame`, `--input-channel`, `--screens 2`): `DisplayWindow`, `MetalPresenter`, `InputChannel` вынесены в цель `ODDisplay` без переноса файлов, поведение viewer не менялось (по умолчанию ввод «захвачен», как раньше).
+**Viewer.** `open-desktop-display-viewer` остаётся (цель, `--dump-frame`, `--input-channel`, `--screens 2`): `DisplayWindow`, `MetalPresenter`, `InputChannel` находятся в цели `ODDisplay`; по умолчанию ввод по-прежнему «захвачен».
+
+Input-enabled viewer and MachineWindow launchers select input transport v2 explicitly (`--input-version 2` on VMHost, `InputChannelUI(protocolVersion: 2)` on the UI). V2 maps the current shown pointer to absolute HID coordinates `0…32767` and sends button position before `DOWN`; v1 remains available to callers that omit the version and retains its guest-pixel/relative motion fields unchanged. The mapping and wire contract are in [`INPUT_TRANSPORT_V2.md`](../../protocols/control/INPUT_TRANSPORT_V2.md). Automated tests cover v1 compatibility, v2 selection/mismatch and coordinate mapping; live window `NSEvent` behavior and guest delivery are not verified. `GUEST_DELIVERY=0`: the VMHost queue has no consumer through the C ABI.
 
 ## Сон, экраны, место и память (S11-12)
 

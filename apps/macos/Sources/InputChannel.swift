@@ -48,9 +48,11 @@ package final class InputChannelUI {
     static let acceptTimeoutMs = 5000
 
     private let fd: Int32
+    private let protocolVersion: UInt16
     private(set) var state = State.handshake
     private(set) var queue = InputQueue()
     private var decoder = InputDecoder(direction: .hostToUI)
+    private var decoderV2 = InputTransportV2.Decoder(direction: .hostToUI)
     private var partial: [UInt8] = []
     private var windowIsKey = false
     private(set) var acceptFlags: UInt32?
@@ -64,8 +66,13 @@ package final class InputChannelUI {
     /// Called on every change of what the window shows about input.
     var onChange: (() -> Void)?
 
-    package init(fd: Int32) throws {
+    package init(fd: Int32, protocolVersion: UInt16 = 1) throws {
         self.fd = fd
+        self.protocolVersion = protocolVersion
+        guard protocolVersion == 1 || protocolVersion == 2 else {
+            Darwin.close(fd)
+            throw InputProtocolError.incompatibleVersion(protocolVersion)
+        }
         guard InputSocket.makeNonBlocking(fd), InputSocket.setNoSigpipe(fd) else {
             Darwin.close(fd)
             throw InputChannelError.socketSetup
@@ -86,6 +93,7 @@ package final class InputChannelUI {
     }
 
     var isFocused: Bool { state == .ready && queue.state == .focused }
+    var usesProtocolV2: Bool { protocolVersion == 2 }
 
     /// `GUEST_DELIVERY` of ACCEPT; nil before ACCEPT.
     var guestDelivery: Bool? { acceptFlags.map { $0 & InputProtocol.acceptGuestDeliveryFlag != 0 } }
@@ -111,7 +119,7 @@ package final class InputChannelUI {
 
     /// Sends HELLO and, with `attachTimer`, starts the 10 ms pump on the main queue.
     package func start(attachTimer: Bool = true) {
-        partial = InputMessage.hello.encoded()
+        partial = encode(.hello)
         handshakeDeadline = DispatchTime.now() + .milliseconds(InputChannelUI.acceptTimeoutMs)
         flush()
         guard attachTimer else { return }
@@ -159,18 +167,28 @@ package final class InputChannelUI {
     }
 
     private func readAvailable() {
-        var buffer = [UInt8](repeating: 0, count: InputProtocol.maxMessageToUI)
+        var buffer = [UInt8](repeating: 0, count: protocolVersion == 2 ? 48 : InputProtocol.maxMessageToUI)
         var reads = 0
         while isCollecting, reads < 64 {
             reads += 1
             switch InputSocket.receive(fd: fd, into: &buffer, maxBytes: buffer.count) {
             case let .data(count):
                 do {
-                    for message in try decoder.append(Array(buffer[0..<count])) {
+                    let bytes = Array(buffer[0..<count])
+                    let messages: [InputMessage]
+                    if protocolVersion == 2 {
+                        messages = try decoderV2.append(bytes).map { $0.queueAdapterMessage() }
+                    } else {
+                        messages = try decoder.append(bytes)
+                    }
+                    for message in messages {
                         try handle(message)
                         if !isCollecting { return }
                     }
                 } catch InputProtocolError.incompatibleVersion(let version) {
+                    enterFinal(.incompatible(version))
+                    return
+                } catch InputTransportV2.HeaderError.incompatibleVersion(let version) {
                     enterFinal(.incompatible(version))
                     return
                 } catch {
@@ -216,7 +234,7 @@ package final class InputChannelUI {
         while isCollecting {
             if partial.isEmpty {
                 guard let record = queue.pop() else { return }
-                partial = record.message.encoded()
+                partial = encode(record.message)
             }
             switch InputSocket.send(fd: fd, partial) {
             case let .written(count):
@@ -310,11 +328,19 @@ package final class InputChannelUI {
     /// A mouse button. The position goes first as a MOTION with zero deltas and `ABS_VALID = 1` (section 5.2); without a
     /// computable position there is no such MOTION.
     func button(number: Int, down: Bool, absolute: InputAbsolute?) {
+        if protocolVersion == 2, !(0...2).contains(number) {
+            noteIgnoredButton()
+            return
+        }
         guard let id = HIDUsage.buttonUsage(forButtonNumber: number) else {
             noteIgnoredButton()
             return
         }
         guard admit() else { return }
+        if protocolVersion == 2, down, absolute == nil {
+            counters.ignoredButtons += 1
+            return
+        }
         let page = InputUsagePage.button
         let known = queue.isPressed(page: page, id: id) || queue.isSuppressed(page: page, id: id)
         if down == known {
@@ -330,6 +356,7 @@ package final class InputChannelUI {
     /// Relative motion, wheel, pan and an optional position. Nothing to send (all zero, no position) is dropped silently.
     func motion(dx: Int32, dy: Int32, wheel: Int32, pan: Int32, absolute: InputAbsolute?) {
         guard admit() else { return }
+        if protocolVersion == 2, dx != 0 || dy != 0 { return }
         guard dx != 0 || dy != 0 || wheel != 0 || pan != 0 || absolute != nil else { return }
         enqueueMotion(dx: dx, dy: dy, wheel: wheel, pan: pan, absolute: absolute)
         flush()
@@ -351,6 +378,24 @@ package final class InputChannelUI {
             motion.absHeight = absolute.height
         }
         note(queue.motion(motion))
+    }
+
+    /// V2 pointer event. `InputAbsolute` is a private queue adapter; its coordinate values are HID units, not guest pixels.
+    func motionV2(wheel: Int32, pan: Int32, absolute: HIDAbsolutePointerV2?) {
+        guard protocolVersion == 2, admit() else { return }
+        guard wheel != 0 || pan != 0 || absolute != nil else { return }
+        let queuePosition = absolute.map {
+            InputAbsolute(x: UInt32($0.x), y: UInt32($0.y), width: 32_768, height: 32_768, modeChangeCount: $0.modeEpoch)
+        }
+        enqueueMotion(dx: 0, dy: 0, wheel: wheel, pan: pan, absolute: queuePosition)
+        flush()
+        onChange?()
+    }
+
+    private func encode(_ message: InputMessage) -> [UInt8] {
+        guard protocolVersion == 2 else { return message.encoded() }
+        guard let outgoing = InputTransportV2.Message.adapting(message) else { return [] }
+        return (try? outgoing.encoded()) ?? []
     }
 
     /// Pointer remainders (5.4, 5.5) live here so that `FOCUS LOST` resets them together with the queue state.

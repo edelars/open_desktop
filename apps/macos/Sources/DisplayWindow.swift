@@ -358,6 +358,22 @@ extension DisplayWindow {
             scale: Double(window.backingScaleFactor), mode: mode, shown: shown)
     }
 
+    /// Version-2 absolute pointer geometry uses the current drawable size and the current shown frame, never a cached viewport.
+    private func currentPointerMapperV2() -> HostPointerMapperV2? {
+        var frame: HostPointerFrameV2?
+        if lastState == .showing, let info = shownInfo, let size = presenter.shownSize,
+           size.width == info.width, size.height == info.height {
+            frame = HostPointerFrameV2(width: info.width, height: info.height, modeEpoch: info.modeChangeCount)
+        }
+        let drawable = view.layerForPresentation.drawableSize
+        guard drawable.width.isFinite, drawable.height.isFinite,
+              drawable.width >= 1, drawable.height >= 1,
+              drawable.width <= 32_768, drawable.height <= 32_768 else { return nil }
+        return HostPointerMapperV2(
+            boundsWidth: Double(view.bounds.width), boundsHeight: Double(view.bounds.height),
+            drawableWidth: Int(drawable.width), drawableHeight: Int(drawable.height), mode: mode, frame: frame)
+    }
+
     /// Keyboard (6.2, 6.3): the local monitor sees `keyDown`/`keyUp` before menu key equivalents. nil swallows the event.
     fileprivate func handleKey(_ event: NSEvent) -> NSEvent? {
         guard let input, inputCaptured, event.window === window, input.isCollecting else { return event }
@@ -392,8 +408,30 @@ extension DisplayWindow {
     /// Mouse and wheel (5.2 to 5.5).
     fileprivate func handleMouse(_ event: NSEvent) {
         guard let input, inputCaptured, input.isCollecting else { return }
-        let geometry = currentGeometry()
         let point = view.convert(event.locationInWindow, from: nil)
+        if input.usesProtocolV2 {
+            let absolute = currentPointerMapperV2()?.absolute(pointX: Double(point.x), pointY: Double(point.y))
+            switch event.type {
+            case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+                input.motionV2(wheel: 0, pan: 0, absolute: absolute)
+            case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+                let positioned = absolute.map {
+                    InputAbsolute(x: UInt32($0.x), y: UInt32($0.y), width: 32_768, height: 32_768, modeChangeCount: $0.modeEpoch)
+                }
+                input.button(number: event.buttonNumber, down: true, absolute: positioned)
+            case .leftMouseUp, .rightMouseUp, .otherMouseUp:
+                input.button(number: event.buttonNumber, down: false, absolute: nil)
+            case .scrollWheel:
+                let units = input.scrollUnits(
+                    deltaX: Double(event.scrollingDeltaX), deltaY: Double(event.scrollingDeltaY),
+                    precise: event.hasPreciseScrollingDeltas, invertedFromDevice: event.isDirectionInvertedFromDevice)
+                input.motionV2(wheel: units.wheel, pan: units.pan, absolute: absolute)
+            default:
+                break
+            }
+            return
+        }
+        let geometry = currentGeometry()
         let absolute = geometry.absolute(pointX: Double(point.x), pointY: Double(point.y))
         switch event.type {
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:

@@ -143,7 +143,7 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
             throw error
         }
         // The channel closes the descriptor itself when it cannot be configured; the window then has no input.
-        let channel = inputFD.flatMap { try? InputChannelUI(fd: $0) }
+        let channel = inputFD.flatMap { try? InputChannelUI(fd: $0, protocolVersion: 2) }
         input = channel
         display = DisplayWindow(
             presenter: presenter, title: machine.displayName, contentSize: NSSize(width: 800, height: 600), mode: .fit, input: channel)

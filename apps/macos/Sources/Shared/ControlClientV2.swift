@@ -422,7 +422,7 @@ public final class ControlClientV2 {
         do {
             child = try VMHostLaunch.spawnHelper(
                 path: launch.vmhostPath, extraArguments: ["--control-v2", "--bundle", launch.bundlePath],
-                parentFD: control.parent, childFD: control.child, input: input, display: display,
+                parentFD: control.parent, childFD: control.child, input: input, inputVersion: 2, display: display,
                 closeOtherDescriptors: true)
         } catch {
             closeAll()

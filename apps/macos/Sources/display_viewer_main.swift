@@ -233,7 +233,7 @@ private final class ViewerSession {
                 path: config.vmhost,
                 extraArguments: ["--display-smoke", config.profile]
                     + (config.screens == 2 ? ["--display-screens", "2"] : []),
-                parentFD: sockets.parent, childFD: sockets.child, input: inputSockets)
+                parentFD: sockets.parent, childFD: sockets.child, input: inputSockets, inputVersion: 2)
         } catch {
             Darwin.close(sockets.parent)
             Darwin.close(sockets.child)
@@ -247,7 +247,7 @@ private final class ViewerSession {
         Darwin.close(sockets.child) // the UI closes its copy of the VMHost end after spawn
         if let inputSockets {
             Darwin.close(inputSockets.child)
-            input = try InputChannelUI(fd: inputSockets.parent)
+            input = try InputChannelUI(fd: inputSockets.parent, protocolVersion: 2)
         } else {
             input = nil
         }

@@ -70,6 +70,7 @@ public enum VMHostLaunch {
         parentFD: Int32,
         childFD: Int32,
         input: (parent: Int32, child: Int32)? = nil,
+        inputVersion: UInt16 = 1,
         display: (parent: Int32, child: Int32)? = nil,
         closeOtherDescriptors: Bool = false
     ) throws -> pid_t {
@@ -118,7 +119,11 @@ public enum VMHostLaunch {
             for descriptor in originals where !targets.contains(descriptor) {
                 _ = posix_spawn_file_actions_addclose(&actions, descriptor)
             }
-            if input != nil { arguments += ["--input-fd", String(childInputFD)] }
+            if input != nil {
+                guard inputVersion == 1 || inputVersion == 2 else { throw VMHostLaunchError.spawnFailed }
+                arguments += ["--input-fd", String(childInputFD)]
+                if inputVersion != 1 { arguments += ["--input-version", String(inputVersion)] }
+            }
             if display != nil { arguments += ["--display-fd", String(childDisplayFD)] }
         } else {
             guard posix_spawn_file_actions_adddup2(&actions, childFD, targetFD) == 0 else {

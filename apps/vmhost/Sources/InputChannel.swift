@@ -45,19 +45,26 @@ final class InputHostChannel {
     static let guestDelivery = false
 
     private(set) var fd: Int32
+    private let protocolVersion: UInt16
     private(set) var phase = Phase.waitHello
     private(set) var queue = InputQueue()
     private var decoder = InputDecoder(direction: .uiToHost, requiredFirstKind: .hello)
+    private var decoderV2 = InputTransportV2.Decoder(direction: .uiToHost, requiredFirstKind: .hello)
     private var partial: [UInt8] = []
     private var pendingStatus: [UInt8]?
     private var reportedCounters: (UInt64, UInt64, UInt64) = (0, 0, 0)
     private var lastStatusNs: UInt64?
     private let trace: Bool
     private var protocolErrors = 0
+    private var lastCurrentV2PointerEpoch: UInt64?
 
-    init(fd: Int32, trace: Bool = false) throws {
+    init(fd: Int32, trace: Bool = false, protocolVersion: UInt16 = 1) throws {
         self.fd = fd
         self.trace = trace
+        guard protocolVersion == 1 || protocolVersion == 2 else {
+            throw InputChannelHostError.setup("unsupported input version \(protocolVersion)")
+        }
+        self.protocolVersion = protocolVersion
         // Section 2.2 item 3: other children of VMHost must not inherit the channel; non-blocking mode on this end.
         guard fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 else { throw InputChannelHostError.setup("FD_CLOEXEC errno \(errno)") }
         guard InputSocket.makeNonBlocking(fd) else { throw InputChannelHostError.setup("O_NONBLOCK errno \(errno)") }
@@ -119,19 +126,31 @@ final class InputHostChannel {
     }
 
     private func readAvailable(mode: () -> InputDisplayMode?) {
-        var buffer = [UInt8](repeating: 0, count: InputProtocol.maxMessageToHost)
+        var buffer = [UInt8](repeating: 0, count: protocolVersion == 2 ? 48 : InputProtocol.maxMessageToHost)
         var reads = 0
         while isOpen, reads < InputHostChannel.maxReadsPerService {
             reads += 1
             switch InputSocket.receive(fd: fd, into: &buffer, maxBytes: buffer.count) {
             case let .data(count):
                 do {
-                    for message in try decoder.append(Array(buffer[0..<count])) {
+                    let bytes = Array(buffer[0..<count])
+                    let messages: [InputMessage]
+                    if protocolVersion == 2 {
+                        messages = try decoderV2.append(bytes).map { $0.queueAdapterMessage() }
+                    } else {
+                        messages = try decoder.append(bytes)
+                    }
+                    for message in messages {
                         try handle(message, mode: mode)
                         if !isOpen { return }
                     }
                 } catch InputProtocolError.incompatibleVersion(let version) {
                     // Section 9.1: one VERSION with our version, then close.
+                    protocolErrors += 1
+                    sendVersionReply()
+                    closeChannel(reason: "peer protocol version \(version)")
+                    return
+                } catch InputTransportV2.HeaderError.incompatibleVersion(let version) {
                     protocolErrors += 1
                     sendVersionReply()
                     closeChannel(reason: "peer protocol version \(version)")
@@ -166,7 +185,7 @@ final class InputHostChannel {
         case .waitHello:
             // Section 8.2 item 1: the first message must be HELLO; ACCEPT goes out at once, then UNFOCUSED.
             guard case .hello = message else { throw InputProtocolError.malformed("first message is \(message.kind), not HELLO") }
-            partial = InputMessage.accept(flags: InputHostChannel.guestDelivery ? InputProtocol.acceptGuestDeliveryFlag : 0).encoded()
+            partial = encode(.accept(flags: InputHostChannel.guestDelivery ? InputProtocol.acceptGuestDeliveryFlag : 0))
             phase = .running
             flushOutput()
         case .running:
@@ -174,9 +193,23 @@ final class InputHostChannel {
             case .hello:
                 throw InputProtocolError.malformed("second HELLO")
             case let .focus(gained):
+                if !gained { lastCurrentV2PointerEpoch = nil }
                 try expect(queue.focus(gained: gained))
             case let .usage(usage):
+                if protocolVersion == 2, usage.page == InputUsagePage.button, !(1...3).contains(usage.id) {
+                    throw InputProtocolError.malformed("v2 supports pointer buttons 1 through 3")
+                }
+                if protocolVersion == 2, usage.page == InputUsagePage.button, usage.down {
+                    guard let currentMode = mode(),
+                          let pointerEpoch = lastCurrentV2PointerEpoch,
+                          pointerEpoch == currentMode.modeChangeCount else {
+                        throw InputProtocolError.malformed("button DOWN without current v2 absolute position")
+                    }
+                }
                 try expect(queue.usage(page: usage.page, id: usage.id, down: usage.down))
+                if protocolVersion == 2, usage.page == InputUsagePage.button, usage.down {
+                    lastCurrentV2PointerEpoch = nil
+                }
             case let .motion(motion):
                 // Section 8.2 item 4, on receipt: a stale absolute part is reset (not an error); the same count with another
                 // size is an error; a record that has nothing left is dropped. In UNFOCUSED the queue reports the error.
@@ -186,6 +219,30 @@ final class InputHostChannel {
                 // merged (`merged_motions`, section 4.2) and not a refusal.
                 if queue.state == .gainedPending {
                     try expect(queue.motion(motion))
+                    break
+                }
+                if protocolVersion == 2 {
+                    var current = motion
+                    if current.absValid, mode()?.modeChangeCount != current.modeChangeCount {
+                        current.modeChangeCount = 0
+                        current.absX = 0
+                        current.absY = 0
+                        current.absWidth = 0
+                        current.absHeight = 0
+                        current.absValid = false
+                        lastCurrentV2PointerEpoch = nil
+                    }
+                    if current.absValid || current.wheel != 0 || current.pan != 0 {
+                        let outcome = queue.motion(current)
+                        try expect(outcome)
+                        if current.absValid, outcome == .queued || outcome == .merged {
+                            lastCurrentV2PointerEpoch = current.modeChangeCount
+                        } else if !current.absValid {
+                            // A wheel-only record may merge into a position record and replace its absolute fields.
+                            // Require a fresh position before the next button DOWN.
+                            lastCurrentV2PointerEpoch = nil
+                        }
+                    }
                     break
                 }
                 switch try motion.reconciled(with: mode()) {
@@ -229,14 +286,20 @@ final class InputHostChannel {
     private func reportStatusIfDue(nowNs: UInt64) {
         guard isOpen, phase == .running, countersChanged else { return }
         if let last = lastStatusNs, nowNs < last + InputHostChannel.statusIntervalNs { return }
-        pendingStatus = InputMessage.status(status).encoded()
+        pendingStatus = encode(.status(status))
         reportedCounters = (queue.rejectedDowns, queue.mergedMotions, queue.droppedUnfocused)
         lastStatusNs = nowNs
     }
 
     private func sendVersionReply() {
         guard partial.isEmpty else { return } // a message is cut in the middle: nothing may follow it
-        _ = InputSocket.send(fd: fd, InputMessage.version.encoded())
+        _ = InputSocket.send(fd: fd, encode(.version))
+    }
+
+    private func encode(_ message: InputMessage) -> [UInt8] {
+        guard protocolVersion == 2 else { return message.encoded() }
+        guard let value = InputTransportV2.Message.adapting(message) else { return [] }
+        return (try? value.encoded()) ?? []
     }
 
     // MARK: Closing (section 8.3)
@@ -262,11 +325,11 @@ final class InputHostChannel {
 
     private func drainTrace(mode: InputDisplayMode?) {
         while let record = queue.popForConsumer(currentMode: mode) {
-            fputs("od-vmhost-smoke: input-trace \(InputHostChannel.describe(record))\n", stderr)
+            fputs("od-vmhost-smoke: input-trace \(InputHostChannel.describe(record, protocolVersion: protocolVersion))\n", stderr)
         }
     }
 
-    static func describe(_ record: InputRecord) -> String {
+    static func describe(_ record: InputRecord, protocolVersion: UInt16 = 1) -> String {
         switch record {
         case let .focus(gained):
             return "FOCUS \(gained ? "GAINED" : "LOST")"
@@ -275,7 +338,11 @@ final class InputHostChannel {
         case let .motion(m):
             var text = "MOTION dx=\(m.dx) dy=\(m.dy) wheel=\(m.wheel) pan=\(m.pan)"
             if m.absValid {
-                text += " abs=\(m.absX),\(m.absY) size=\(m.absWidth)x\(m.absHeight) mode=\(m.modeChangeCount)"
+                if protocolVersion == 2 {
+                    text += " absHID=\(m.absX),\(m.absY) mode=\(m.modeChangeCount)"
+                } else {
+                    text += " abs=\(m.absX),\(m.absY) size=\(m.absWidth)x\(m.absHeight) mode=\(m.modeChangeCount)"
+                }
             } else {
                 text += " abs=none"
             }

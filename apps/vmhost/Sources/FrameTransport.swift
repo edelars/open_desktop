@@ -75,6 +75,7 @@ struct DisplaySmokeOptions {
     let holdUntilClaim: Bool
     /// S10-16: descriptor of the input channel (INPUT_TRANSPORT_V1.md 2.2); nil = no input channel.
     let inputFD: Int32?
+    let inputVersion: UInt16
     /// S10-16, test-only: print the records that leave the VMHost input queue (section 10) instead of leaving them in the queue.
     let inputTrace: Bool
     /// S10-15, test-only: 1 (default, transport v3 with one screen) or 2 (two screens, profile 4).
@@ -89,6 +90,7 @@ struct DisplaySmokeOptions {
         var pollHz = 60
         var hold = false
         var inputFD: Int32?
+        var inputVersion: UInt16 = 1
         var inputTrace = false
         var screens = 1
         var testFault: DisplayTestFault?
@@ -121,6 +123,9 @@ struct DisplaySmokeOptions {
             case "--input-fd":
                 guard let fd = Int32(value), fd >= 0 else { throw FrameTransportError.usage }
                 inputFD = fd
+            case "--input-version":
+                guard let version = UInt16(value), version == 1 || version == 2 else { throw FrameTransportError.usage }
+                inputVersion = version
             case "--input-trace":
                 guard value == "1" else { throw FrameTransportError.usage }
                 inputTrace = true
@@ -143,10 +148,11 @@ struct DisplaySmokeOptions {
         }
         // The input descriptor must be another one than the frame socket; the trace needs a channel.
         guard inputFD != socketFD, inputFD != nil || !inputTrace else { throw FrameTransportError.usage }
+        guard inputFD != nil || inputVersion == 1 else { throw FrameTransportError.usage }
         // The fault hook drives screen 0 of the test pattern; it excludes the other profiles and the gate.
         guard testFault == nil || (profile == .pattern && screens == 1 && !hold) else { throw FrameTransportError.usage }
         return DisplaySmokeOptions(
-            socketFD: socketFD, profile: profile, probeBudget: probeBudget ?? defaultProbeBudget, pollHz: pollHz, holdUntilClaim: hold, inputFD: inputFD, inputTrace: inputTrace,
+            socketFD: socketFD, profile: profile, probeBudget: probeBudget ?? defaultProbeBudget, pollHz: pollHz, holdUntilClaim: hold, inputFD: inputFD, inputVersion: inputVersion, inputTrace: inputTrace,
             screens: screens, testFault: testFault)
     }
 }
@@ -981,7 +987,7 @@ enum DisplaySmoke {
         var one: Int32 = 1
         _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
         // S10-16: the input channel exists only with --input-fd (CLOEXEC and non-blocking are set here).
-        let input = try options.inputFD.map { try InputHostChannel(fd: $0, trace: options.inputTrace) }
+        let input = try options.inputFD.map { try InputHostChannel(fd: $0, trace: options.inputTrace, protocolVersion: options.inputVersion) }
 
         var config = od_display_session_config()
         config.abi_version = vmhost_display_abi_version_v1()

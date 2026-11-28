@@ -802,6 +802,103 @@ struct InputTests {
         check(e.physicalPixel(pointX: 100, pointY: 480 - 50) == (200, 100), "Retina @2 point to pixel")
     }
 
+    static func pointerV2Mapping() {
+        let shown = HostPointerFrameV2(width: 8, height: 4, modeEpoch: 17)
+        let mapper = HostPointerMapperV2(
+            boundsWidth: 4, boundsHeight: 2, drawableWidth: 8, drawableHeight: 4,
+            mode: .fit, frame: shown)
+        check(mapper?.absolute(pointX: 0, pointY: 2) == HIDAbsolutePointerV2(x: 0, y: 0, modeEpoch: 17), "Retina top-left endpoint")
+        check(mapper?.absolute(pointX: 4, pointY: 0) == HIDAbsolutePointerV2(x: 32_767, y: 32_767, modeEpoch: 17), "far boundary clamps to last backing pixel and HID endpoint")
+        check(mapper?.absolute(pointX: 0, pointY: 0) == HIDAbsolutePointerV2(x: 0, y: 32_767, modeEpoch: 17), "AppKit Y is inverted")
+
+        let downscaled = HostPointerMapperV2(
+            boundsWidth: 4, boundsHeight: 2, drawableWidth: 4, drawableHeight: 2,
+            mode: .fit, frame: shown)
+        check(downscaled?.absolute(pointX: 0, pointY: 2)?.x == 0, "downscale first endpoint")
+        check(downscaled?.absolute(pointX: 4, pointY: 0)?.x == 32_767, "downscale last endpoint")
+
+        let cropped = HostPointerMapperV2(
+            boundsWidth: 4, boundsHeight: 2, drawableWidth: 4, drawableHeight: 2,
+            mode: .pixelExact, frame: shown)
+        check(cropped?.absolute(pointX: 0, pointY: 2)?.x == 9_362, "crop preserves full viewport coordinates instead of stretching visible crop")
+        check(cropped?.absolute(pointX: 3, pointY: 2)?.x == 23_405, "crop right edge uses original viewport denominator")
+
+        let singletonAxis = HostPointerMapperV2(
+            boundsWidth: 1, boundsHeight: 1, drawableWidth: 1, drawableHeight: 1,
+            mode: .fit, frame: HostPointerFrameV2(width: 4, height: 1, modeEpoch: 5))
+        check(singletonAxis?.absolute(pointX: 0.5, pointY: 0.5)?.x == 21_845, "one physical pixel selects round-half-up middle guest pixel")
+        check(singletonAxis?.absolute(pointX: 0.5, pointY: 0.5)?.y == 0, "one guest pixel maps to HID zero")
+        let singletonFrame = HostPointerMapperV2(
+            boundsWidth: 1, boundsHeight: 1, drawableWidth: 1, drawableHeight: 1,
+            mode: .fit, frame: HostPointerFrameV2(width: 1, height: 1, modeEpoch: 6))
+        check(singletonFrame?.absolute(pointX: 0, pointY: 1) == HIDAbsolutePointerV2(x: 0, y: 0, modeEpoch: 6), "1x1 maps to HID origin")
+
+        check(HostPointerMapperV2(boundsWidth: .nan, boundsHeight: 1, drawableWidth: 1, drawableHeight: 1, mode: .fit, frame: shown) == nil, "reject NaN bounds")
+        check(HostPointerMapperV2(boundsWidth: 0, boundsHeight: 1, drawableWidth: 1, drawableHeight: 1, mode: .fit, frame: shown) == nil, "reject nonpositive bounds")
+        check(HostPointerMapperV2(boundsWidth: 1, boundsHeight: 1, drawableWidth: 1, drawableHeight: 1, mode: .fit, frame: nil) == nil, "no showing frame has no absolute position")
+        check(mapper?.absolute(pointX: -.infinity, pointY: 0) == nil, "reject nonfinite event coordinate")
+        check(mapper?.absolute(pointX: -0.01, pointY: 1) == nil, "outside view has no absolute position")
+
+        let letterbox = HostPointerMapperV2(
+            boundsWidth: 4, boundsHeight: 4, drawableWidth: 4, drawableHeight: 4,
+            mode: .fit, frame: HostPointerFrameV2(width: 4, height: 2, modeEpoch: 9))
+        check(letterbox?.absolute(pointX: 2, pointY: 3.5) == nil, "letterbox has no absolute position")
+        check(letterbox?.absolute(pointX: 2, pointY: 2)?.modeEpoch == 9, "current shown mode epoch travels with the pointer")
+    }
+
+    static func v2ProtocolPrefixAndMotion() {
+        var header = InputTransportV2.magic + [2, 0, 5, 0, 0, 0, 0, 0, 32, 0, 0, 0]
+        do { try InputTransportV2.validateHeaderPrefix(header); check(true, "v2 header accepted") }
+        catch { check(false, "v2 header rejected: \(error)") }
+        header[4] = 1
+        do {
+            try InputTransportV2.validateHeaderPrefix(header)
+            check(false, "v1 header silently downgraded")
+        } catch let error as InputTransportV2.HeaderError {
+            check(error == .incompatibleVersion(1), "v1 rejected explicitly: \(error)")
+        } catch { check(false, "wrong version error: \(error)") }
+
+        var motion = InputTransportV2.Motion()
+        motion.modeEpoch = 21
+        motion.absX = 32_767
+        motion.absY = 17_000
+        motion.absValid = true
+        do {
+            let payload = try motion.encodedPayload()
+            check(payload.count == 32, "v2 motion payload length")
+            check(try InputTransportV2.Motion.decodePayload(payload) == motion, "v2 HID absolute motion roundtrip")
+        } catch { check(false, "v2 motion roundtrip failed: \(error)") }
+
+        var invalid = InputTransportV2.Motion()
+        invalid.absX = 32_768
+        invalid.absValid = true
+        do { _ = try invalid.encodedPayload(); check(false, "out-of-range HID value accepted") }
+        catch let error as InputTransportV2.HeaderError { check(error == .malformedMotion, "invalid HID value rejected") }
+        catch { check(false, "wrong malformed-motion error: \(error)") }
+        do { _ = try InputTransportV2.Motion.decodePayload(Array(repeating: 0, count: 31)); check(false, "short v2 motion accepted") }
+        catch let error as InputTransportV2.HeaderError { check(error == .malformedMotion, "short v2 motion rejected") }
+        catch { check(false, "wrong payload length error: \(error)") }
+
+        for id in UInt16(1)...UInt16(3) {
+            do {
+                let frame = try InputTransportV2.Message.usage(InputUsage(page: InputUsagePage.button, id: id, down: true)).encoded()
+                var decoder = InputTransportV2.Decoder(direction: .uiToHost)
+                check(try decoder.append(frame) == [.usage(InputUsage(page: InputUsagePage.button, id: id, down: true))], "v2 button \(id) accepted")
+            } catch { check(false, "v2 button \(id) rejected: \(error)") }
+        }
+        for id in UInt16(4)...UInt16(5) {
+            do {
+                _ = try InputTransportV2.Message.usage(InputUsage(page: InputUsagePage.button, id: id, down: true)).encoded()
+                check(false, "v2 button \(id) encoded")
+            } catch { check(true, "v2 button \(id) rejected by encoder") }
+            var frame = InputMessage.usage(InputUsage(page: InputUsagePage.button, id: id, down: true)).encoded()
+            frame[4] = 2
+            var decoder = InputTransportV2.Decoder(direction: .uiToHost)
+            do { _ = try decoder.append(frame); check(false, "v2 button \(id) decoded") }
+            catch { check(true, "v2 button \(id) rejected by decoder") }
+        }
+    }
+
     static func accumulators() {
         var a = FractionalAccumulator()
         check(a.add(0.4) == 0 && a.add(0.4) == 0 && a.add(0.4) == 1, "fractions add up")
@@ -943,6 +1040,47 @@ struct InputTests {
         var byte: UInt8 = 0
         check(Darwin.recv(hostFD, &byte, 1, 0) == 0, "the UI closed its end: VMHost reads EOF")
         Darwin.close(hostFD)
+    }
+
+    static func v2SelectedChannel() {
+        let (uiFD, peerFD) = socketPair()
+        guard let channel = try? InputChannelUI(fd: uiFD, protocolVersion: 2) else { check(false, "v2 channel init"); return }
+        channel.start(attachTimer: false)
+        let helloBytes = drain(peerFD)
+        check(helloBytes.count == 16 && helloBytes[4] == 2 && helloBytes[5] == 0, "selected sender uses v2 HELLO")
+        let accept = try? InputTransportV2.Message.accept(flags: 0).encoded()
+        if let accept { _ = InputSocket.send(fd: peerFD, accept) }
+        channel.pump()
+        check(channel.state == .ready, "v2 selected channel accepts only v2 ACCEPT")
+        channel.windowFocus(gained: true)
+        let abs = HIDAbsolutePointerV2(x: 32_767, y: 1_234, modeEpoch: 9)
+        channel.motionV2(wheel: 0, pan: 0, absolute: abs)
+        channel.button(number: 0, down: true, absolute: nil) // rejected on the sender; the later DOWN has a position first
+        let buttonPosition = InputAbsolute(x: 32_767, y: 1_234, width: 32_768, height: 32_768, modeChangeCount: 9)
+        channel.button(number: 0, down: true, absolute: buttonPosition)
+        channel.button(number: 0, down: false, absolute: nil)
+        channel.button(number: 3, down: true, absolute: buttonPosition)
+        var received = InputTransportV2.Decoder(direction: .uiToHost, requiredFirstKind: .hello)
+        let decoded = try? received.append(helloBytes + drain(peerFD))
+        check(decoded?.first == .hello, "selected sender emits v2 HELLO frame")
+        // FOCUS, absolute MOTION, DOWN and positionless UP remain v2 messages after the handshake.
+        check(decoded?.contains(.focus(gained: true)) == true, "v2 channel emits focus")
+        check(decoded?.contains(.motion(InputTransportV2.Motion(modeEpoch: 9, absX: 32_767, absY: 1_234, absValid: true))) == true,
+              "v2 channel emits absolute HID values")
+        check(decoded?.contains(.usage(InputUsage(page: InputUsagePage.button, id: 1, down: true))) == true, "v2 button DOWN transmitted")
+        check(decoded?.contains(.usage(InputUsage(page: InputUsagePage.button, id: 1, down: false))) == true, "v2 button UP transmitted outside")
+        check(decoded?.contains(.usage(InputUsage(page: InputUsagePage.button, id: 4, down: true))) == false, "v2 ignores pointer buttons above three")
+        channel.shutdown()
+        Darwin.close(peerFD)
+
+        let (mismatchUI, mismatchPeer) = socketPair()
+        guard let mismatch = try? InputChannelUI(fd: mismatchUI, protocolVersion: 2) else { check(false, "v2 mismatch channel init"); return }
+        mismatch.start(attachTimer: false)
+        _ = drain(mismatchPeer)
+        write(mismatchPeer, .accept(flags: 0)) // explicit v1 peer
+        mismatch.pump()
+        check(mismatch.state == .incompatible(1), "v2 receiver rejects v1 response without downgrade")
+        Darwin.close(mismatchPeer)
     }
 
     static func channelFailures() {
@@ -1117,6 +1255,16 @@ final class InputXCTests: XCTestCase {
         finish("coordinateAppKitPoint")
     }
 
+    func testPointerV2Mapping() {
+        InputTests.pointerV2Mapping()
+        finish("pointerV2Mapping")
+    }
+
+    func testV2ProtocolPrefixAndMotion() {
+        InputTests.v2ProtocolPrefixAndMotion()
+        finish("v2ProtocolPrefixAndMotion")
+    }
+
     func testAccumulators() {
         InputTests.accumulators()
         finish("accumulators")
@@ -1130,6 +1278,11 @@ final class InputXCTests: XCTestCase {
     func testChannelHandshakeAndFocusRelease() {
         InputTests.channelHandshakeAndFocusRelease()
         finish("channelHandshakeAndFocusRelease")
+    }
+
+    func testV2SelectedChannel() {
+        InputTests.v2SelectedChannel()
+        finish("v2SelectedChannel")
     }
 
     func testChannelFailures() {

@@ -32,11 +32,12 @@ struct ControlV2Options {
     let bundlePath: String
     let displayFD: Int32?
     let inputFD: Int32?
+    let inputVersion: UInt16
     let agentTestFD: Int32?
     let agentTestShutdownTimeoutMs: UInt32?
 
     static let usage = "usage: od-vmhost --control-v2 --socket-fd FD --bundle PATH [--display-fd FD] [--input-fd FD] "
-        + "[--agent-test-inject FD [--agent-test-shutdown-timeout-ms MS]]"
+        + "[--input-version 1|2] [--agent-test-inject FD [--agent-test-shutdown-timeout-ms MS]]"
 
     /// Returns nil when `--control-v2` is absent. Any other problem is a usage error (exit status 2, no frames).
     static func parse(_ args: [String]) throws -> ControlV2Options? {
@@ -45,6 +46,7 @@ struct ControlV2Options {
         var bundle: String?
         var displayFD: Int32?
         var inputFD: Int32?
+        var inputVersion: UInt16 = 1
         var agentTestFD: Int32?
         var agentTestShutdownTimeoutMs: UInt32?
         var sawFlag = false
@@ -63,6 +65,9 @@ struct ControlV2Options {
             case "--socket-fd": socketFD = try descriptor(value)
             case "--display-fd": displayFD = try descriptor(value)
             case "--input-fd": inputFD = try descriptor(value)
+            case "--input-version":
+                guard let version = UInt16(value), version == 1 || version == 2 else { throw ControlV2UsageError(message: usage) }
+                inputVersion = version
             case "--bundle": bundle = value
             case "--agent-test-inject": agentTestFD = try descriptor(value)
             case "--agent-test-shutdown-timeout-ms":
@@ -76,6 +81,7 @@ struct ControlV2Options {
             index += 2
         }
         guard let socketFD, let bundle else { throw ControlV2UsageError(message: usage) }
+        guard inputFD != nil || inputVersion == 1 else { throw ControlV2UsageError(message: usage) }
         guard agentTestShutdownTimeoutMs == nil || agentTestFD != nil else {
             throw ControlV2UsageError(message: "--agent-test-shutdown-timeout-ms needs --agent-test-inject")
         }
@@ -87,7 +93,7 @@ struct ControlV2Options {
             throw ControlV2UsageError(message: "descriptor \(descriptor) is not open")
         }
         try validateBundlePath(bundle)
-        return ControlV2Options(socketFD: socketFD, bundlePath: bundle, displayFD: displayFD, inputFD: inputFD,
+        return ControlV2Options(socketFD: socketFD, bundlePath: bundle, displayFD: displayFD, inputFD: inputFD, inputVersion: inputVersion,
                                 agentTestFD: agentTestFD, agentTestShutdownTimeoutMs: agentTestShutdownTimeoutMs)
     }
 
@@ -386,7 +392,7 @@ enum ControlV2Host {
         var agentChannel: TestAgentChannel?
         do {
             runner = try DisplayProfileRunner(displayFD: options.displayFD)
-            input = try options.inputFD.map { try InputHostChannel(fd: $0, trace: false) }
+            input = try options.inputFD.map { try InputHostChannel(fd: $0, trace: false, protocolVersion: options.inputVersion) }
             // TEST-ONLY (S11-22): without the flag the process has no agent channel and `SHUTDOWN` is `unsupported_no_agent`.
             agentChannel = try options.agentTestFD.map { try TestAgentChannel(fd: $0) }
         } catch {
