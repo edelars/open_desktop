@@ -849,6 +849,22 @@ final class LibraryModelXCTests: XCTestCase {
         XCTAssertNoThrow(try LibraryModel.removeBundleFiles(at: root.appendingPathComponent("Nowhere.odvm")))
     }
 
+    func testDeleteAfterBundleDisappearsKeepsUnresolvableBookmark() throws {
+        let bundle = try makeBundle("Disappeared")
+        let model = makeModel()
+        model.load()
+        XCTAssertTrue(try model.catalog.save())
+        let machine = try XCTUnwrap(model.machines.first)
+        try FileManager.default.removeItem(at: bundle)
+
+        XCTAssertThrowsError(try model.delete(machine, deleteFiles: true)) {
+            XCTAssertEqual($0 as? CatalogError, .notFound(machine.id))
+        }
+        XCTAssertEqual(model.machines.map(\.id), [machine.id])
+        let persisted = try PropertyListSerialization.propertyList(from: Data(contentsOf: indexURL), options: [], format: nil) as! [String: Any]
+        XCTAssertEqual((persisted["machines"] as? [Any])?.count, 1)
+    }
+
     func testFileSystemErrorsAreInRussianWithTheCodeOnlyInTheDetails() {
         let underlying = NSError(domain: NSPOSIXErrorDomain, code: Int(EACCES))
         let wrapped = NSError(domain: NSCocoaErrorDomain, code: 513, userInfo: [NSUnderlyingErrorKey: underlying])
