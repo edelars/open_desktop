@@ -9,12 +9,34 @@ import json
 import os
 import platform
 import shutil
+import struct
 import subprocess
+import zlib
 from pathlib import Path
 
 
 class BuildError(Exception):
     pass
+
+
+FIRMWARE_IMAGE_BYTES = 0x0040_0000
+FIRMWARE_HEADER_BYTES = 0x40
+FIRMWARE_LINK_BASE = 0x0020_0000
+FIRMWARE_CRC_OFFSET = 0x30
+FIRMWARE_HANDOFF_MINOR_MAX = 17
+
+
+def firmware_image(code: bytes) -> bytes:
+    """Wrap the fixture in a trimmed ODFWIMG1 image with S11-21 handoff v1.17 support."""
+    if not code or FIRMWARE_HEADER_BYTES + len(code) > FIRMWARE_IMAGE_BYTES:
+        raise BuildError("guest code must fit after the ODFWIMG1 header")
+    padded = bytearray(FIRMWARE_IMAGE_BYTES)
+    padded[:8] = b"ODFWIMG1"
+    struct.pack_into("<IIQQQHH", padded, 0x08, 1, FIRMWARE_HEADER_BYTES, FIRMWARE_IMAGE_BYTES,
+                     FIRMWARE_LINK_BASE, FIRMWARE_HEADER_BYTES, 1, FIRMWARE_HANDOFF_MINOR_MAX)
+    padded[FIRMWARE_HEADER_BYTES : FIRMWARE_HEADER_BYTES + len(code)] = code
+    struct.pack_into("<I", padded, FIRMWARE_CRC_OFFSET, zlib.crc32(padded))
+    return bytes(padded[: FIRMWARE_HEADER_BYTES + len(code)])
 
 
 def executable(value: str | None, name: str) -> Path:
@@ -88,6 +110,7 @@ def main() -> int:
     object_path = build_dir / "entry.o"
     elf_path = build_dir / "agent_pio_probe.elf"
     binary_path = build_dir / "agent_pio_probe.bin"
+    image_path = build_dir / "agent_pio_probe.img"
     run(
         [
             str(clang),
@@ -123,6 +146,8 @@ def main() -> int:
     binary = binary_path.read_bytes()
     if not binary or 0xF4 not in binary or b"\xec" not in binary or b"\xee" not in binary:
         raise BuildError("generated code must contain IN AL,DX, OUT DX,AL, and HLT")
+    image = firmware_image(binary)
+    image_path.write_bytes(image)
 
     manifest = {
         "schema": "stage11-agent-hello-caps-pio-v1",
@@ -143,6 +168,17 @@ def main() -> int:
             ],
             "linker_flags": ["-m elf_x86_64", "--build-id=none"],
             "objcopy_format": "binary",
+            "firmware_image": {
+                "format": "ODFWIMG1",
+                "output": "agent_pio_probe.img",
+                "padded_bytes": FIRMWARE_IMAGE_BYTES,
+                "link_base": "0x00200000",
+                "entry_offset": FIRMWARE_HEADER_BYTES,
+                "handoff_major": 1,
+                "handoff_minor_max": FIRMWARE_HANDOFF_MINOR_MAX,
+                "crc32_offset": FIRMWARE_CRC_OFFSET,
+                "crc32_scope": "full 4 MiB zero-padded image with CRC field zeroed",
+            },
             "hello_frame": {
                 "type": "HELLO",
                 "seq": 1,
@@ -170,6 +206,8 @@ def main() -> int:
         "linker_sha256": hashlib.sha256(linker_script.read_bytes()).hexdigest(),
         "binary_sha256": hashlib.sha256(binary).hexdigest(),
         "binary_bytes": len(binary),
+        "firmware_image_sha256": hashlib.sha256(image).hexdigest(),
+        "firmware_image_bytes": len(image),
         "toolchain": {
             "clang": clang_version,
             "ld_lld": linker_version,
@@ -182,10 +220,12 @@ def main() -> int:
 
     if args.install_fixture:
         target_binary = fixture / "agent_pio_probe.bin"
+        target_image = fixture / "agent_pio_probe.img"
         target_manifest = fixture / "manifest.json"
         shutil.copyfile(binary_path, target_binary)
+        shutil.copyfile(image_path, target_image)
         target_manifest.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-        print(f"installed {target_binary} and {target_manifest}")
+        print(f"installed {target_binary}, {target_image}, and {target_manifest}")
     return 0
 
 

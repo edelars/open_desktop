@@ -1,6 +1,6 @@
 {
   "schema": "stage11-agent-hello-caps-pio-v1",
-  "source_revision": "796adb4be2a94f922232160563bd0b4284f49f88",
+  "source_revision": "b60054671bd9fa5bd1c746e9cc1f329c0439ab50",
   "generator": "tools/build/build_stage11_agent_probe.py",
   "generation_command": "python3 tools/build/build_stage11_agent_probe.py --install-fixture",
   "profile": "COM2 polling PIO protocol exchange: transmit HELLO seq 1, receive CAPABILITIES seq 1, store, HLT",
@@ -20,6 +20,17 @@
       "--build-id=none"
     ],
     "objcopy_format": "binary",
+    "firmware_image": {
+      "format": "ODFWIMG1",
+      "output": "agent_pio_probe.img",
+      "padded_bytes": 4194304,
+      "link_base": "0x00200000",
+      "entry_offset": 64,
+      "handoff_major": 1,
+      "handoff_minor_max": 17,
+      "crc32_offset": 48,
+      "crc32_scope": "full 4 MiB zero-padded image with CRC field zeroed"
+    },
     "hello_frame": {
       "type": "HELLO",
       "seq": 1,
@@ -47,6 +58,8 @@
   "linker_sha256": "118dbe9b130dbf4a1d2863fa6e9c6951d420434ea1b3eb2d8cea28ed0e8fc0ff",
   "binary_sha256": "faa7f682a246c9f7064fba4666907746dca2bcb1f3321285fae7d2eeea9ab5a4",
   "binary_bytes": 216,
+  "firmware_image_sha256": "350cbc59d939100a4b75d7c783ce0d97bab5046bd35ed0c88eff750474b9f660",
+  "firmware_image_bytes": 280,
   "toolchain": {
     "clang": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
     "ld_lld": "LLD 23.1.1 (https://github.com/rust-lang/llvm-project.git 1b9c0d5ff9bbe7634aead059efe6b11a7eeba145) (compatible with GNU linkers)",

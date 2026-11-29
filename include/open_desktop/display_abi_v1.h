@@ -54,7 +54,7 @@ enum od_display_status {
 };
 
 /* Session profiles. Existing values never change; new profiles are appended
- * with new values (S10-08 adds 2, S11-22 adds opt-in agent profile 8, S10-15 adds guest two-screen probe 16). A
+ * with new values (S10-08 adds 2, S11-22 adds opt-in agent profile 8, S10-15 adds guest two-screen probe 16, S11-23 adds agent probe 32). A
  * consumer rejects values it does not know. */
 enum od_display_profile {
     /* TEST-ONLY. Machine with a display device and no guest code. create
@@ -76,7 +76,7 @@ enum od_display_profile {
      * bars frame; screen 1 is the 80x60 BGRX8888 `checker` pattern, seed 0x204080
      * (stride 320, tests/fixtures/guest/stage10/checker_80x60_seed0x204080.raw),
      * programmed through its mirror registers at create. One of three
-     * test-only profiles (1, 4 and 8); see DISPLAY_HOST_ABI_V1.md rule 0. */
+     * test-only profiles (1, 4, 8, 16 and 32); see DISPLAY_HOST_ABI_V1.md rule 0. */
     OD_DISPLAY_PROFILE_TWO_SCREENS_TEST = 4,
     /* TEST-ONLY S11-22: the Stage 10 probe firmware board with COM2 enabled.
      * The existing S10-09 profile remains unchanged. */
@@ -84,7 +84,11 @@ enum od_display_profile {
     /* TEST-ONLY S10-15: two-screen guest probe image, using the same bounded
      * guest execution path as profile 2. Create has no active mode/frame on
      * either screen; the guest programs both screens before HLT. */
-    OD_DISPLAY_PROFILE_STAGE10_TWO_SCREEN_PROBE_TEST = 16
+    OD_DISPLAY_PROFILE_STAGE10_TWO_SCREEN_PROBE_TEST = 16,
+    /* TEST-ONLY S11-23: guest HELLO/CAPABILITIES PIO probe with opt-in COM2.
+      * The guest frame bytes travel through CPU IN/OUT and the firmware board;
+      * it is only an integration fixture, not a guest OS agent. */
+    OD_DISPLAY_PROFILE_STAGE11_AGENT_PROBE_TEST = 32
 };
 
 /* Pixel formats of od_display_mode.format / od_display_frame_info.format

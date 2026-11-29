@@ -64,6 +64,8 @@ const PROFILE_STAGE10_PROBE: u32 = 2;
 const PROFILE_TWO_SCREENS_TEST: u32 = 4;
 /// Test-only S11-22 session with the Stage 10 probe image and an attached COM2 channel.
 const PROFILE_STAGE11_AGENT_SESSION_TEST: u32 = 8;
+/// Test-only S11-23 profile with the real HELLO/CAPABILITIES guest fixture and COM2.
+const PROFILE_STAGE11_AGENT_PROBE_TEST: u32 = 32;
 /// Test-only S10-15: the existing freestanding probe programs both screens.
 const PROFILE_STAGE10_TWO_SCREEN_PROBE_TEST: u32 = 16;
 const MODE_FLAG_DISABLED: u32 = 4;
@@ -120,6 +122,9 @@ const STAGE10_TWO_SCREEN_PROBE_IMAGE: &[u8] = include_bytes!(
 const STAGE11_AGENT_PROBE_IMAGE: &[u8] = include_bytes!(
     "../../../tests/fixtures/guest/stage10/display_probe_bars_64x48_seed0_handoff_minor_17.img"
 );
+/// S11-23 real guest PIO probe in an ODFWIMG1 wrapper declaring handoff v1.17.
+const STAGE11_AGENT_PROBE_TEST_IMAGE: &[u8] =
+    include_bytes!("../../../tests/fixtures/guest/stage11/agent_pio_probe/agent_pio_probe.img");
 
 const MODE_FLAG_ACTIVE: u32 = 1;
 const MODE_FLAG_HAS_FRAME: u32 = 2;
@@ -518,6 +523,18 @@ fn build_stage11_agent_session() -> Option<Session> {
     })
 }
 
+/// Test-only S11-23 profile: the freestanding HELLO/CAPABILITIES probe on COM2.
+fn build_stage11_agent_probe_session() -> Option<Session> {
+    let probe =
+        load_stage10_display_probe_with_agent_channel(STAGE11_AGENT_PROBE_TEST_IMAGE).ok()?;
+    let display = probe.display();
+    Some(Session {
+        profile: PROFILE_STAGE11_AGENT_PROBE_TEST,
+        machine: Machine::Probe(Box::new(probe)),
+        display,
+    })
+}
+
 /// Test-only S10-15 profile: the existing two-screen freestanding probe image on a board with screen 1 enabled.
 /// Create only loads the image; neither display has a mode or frame until `od_display_session_step` runs the guest.
 fn build_stage10_two_screen_probe_session() -> Option<Session> {
@@ -700,6 +717,10 @@ pub unsafe extern "C" fn od_display_session_create(
                 None => return STATUS_INTERNAL_ERROR,
             },
             PROFILE_STAGE11_AGENT_SESSION_TEST => match build_stage11_agent_session() {
+                Some(session) => session,
+                None => return STATUS_INTERNAL_ERROR,
+            },
+            PROFILE_STAGE11_AGENT_PROBE_TEST => match build_stage11_agent_probe_session() {
                 Some(session) => session,
                 None => return STATUS_INTERNAL_ERROR,
             },
@@ -1143,6 +1164,7 @@ pub unsafe extern "C" fn od_display_session_step(
                 (
                     PROFILE_STAGE10_PROBE
                     | PROFILE_STAGE11_AGENT_SESSION_TEST
+                    | PROFILE_STAGE11_AGENT_PROBE_TEST
                     | PROFILE_STAGE10_TWO_SCREEN_PROBE_TEST,
                     Machine::Probe(probe),
                 ) => match probe.step(budget) {
@@ -1406,6 +1428,125 @@ mod tests {
         assert_eq!(status, STATUS_OK);
         assert!(!handle.is_null());
         handle
+    }
+
+    #[test]
+    fn stage11_agent_probe_profile_steps_hello_caps_over_com2() {
+        const HELLO: &[u8] = &[
+            0x4f, 0x44, 0x41, 0x47, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x17, 0x00,
+            0x00, 0x00, 0x84, 0xa3, 0xa0, 0x7f, 0xe5, 0x63, 0xdd, 0xc3, 0x01, 0x00, 0x01, 0x00,
+            0x0f, 0x00, 0x00, 0x00, 0x00, 0xf0, 0x00, 0x00, 0x02, 0x00, 0x07, 0x00, 0x70, 0x72,
+            0x6f, 0x62, 0x65, 0x2d, 0x31,
+        ];
+        const CAPABILITIES: &[u8] = &[
+            0x4f, 0x44, 0x41, 0x47, 0x01, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x00, 0x18, 0x00,
+            0x00, 0x00, 0x39, 0xed, 0x3c, 0xd0, 0x70, 0x19, 0x1d, 0x68, 0x01, 0x00, 0x00, 0x00,
+            0x0c, 0x00, 0x00, 0x00, 0x00, 0xf0, 0x00, 0x00, 0x3c, 0x00, 0x00, 0x00, 0x88, 0x77,
+            0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+        ];
+
+        let mut session = null_mut();
+        assert_eq!(
+            unsafe {
+                od_display_session_create(&config(PROFILE_STAGE11_AGENT_PROBE_TEST), &mut session)
+            },
+            STATUS_OK
+        );
+        assert!(!session.is_null());
+        let mut channel = null_mut();
+        assert_eq!(
+            unsafe { od_display_session_agent_channel_v1(session, &mut channel) },
+            STATUS_OK
+        );
+        assert!(!channel.is_null());
+
+        let mut hello = Vec::new();
+        let mut report = report_out();
+        for _ in 0..128 {
+            assert_eq!(
+                unsafe { od_display_session_step(session, 64, &mut report) },
+                STATUS_OK
+            );
+            assert_eq!(report.outcome, STEP_BUDGET_EXHAUSTED);
+            let mut bytes = [0u8; 64];
+            let mut read = usize::MAX;
+            assert_eq!(
+                unsafe {
+                    crate::agent_abi_v1::od_agent_channel_read_v1(
+                        channel,
+                        bytes.as_mut_ptr(),
+                        bytes.len(),
+                        &mut read,
+                    )
+                },
+                0
+            );
+            hello.extend_from_slice(&bytes[..read]);
+            if hello.len() >= HELLO.len() {
+                break;
+            }
+        }
+        assert_eq!(
+            hello, HELLO,
+            "profile 32 must execute the real HELLO PIO fixture"
+        );
+
+        let mut halted = false;
+        for fragment in CAPABILITIES.chunks(5) {
+            let mut written = usize::MAX;
+            assert_eq!(
+                unsafe {
+                    crate::agent_abi_v1::od_agent_channel_write_v1(
+                        channel,
+                        fragment.as_ptr(),
+                        fragment.len(),
+                        &mut written,
+                    )
+                },
+                0
+            );
+            assert_eq!(written, fragment.len());
+            for _ in 0..8 {
+                assert_eq!(
+                    unsafe { od_display_session_step(session, 64, &mut report) },
+                    STATUS_OK
+                );
+                if report.outcome == STEP_HALTED {
+                    halted = true;
+                    break;
+                }
+                assert_eq!(report.outcome, STEP_BUDGET_EXHAUSTED);
+            }
+            if halted {
+                break;
+            }
+        }
+        for _ in 0..128 {
+            if halted {
+                break;
+            }
+            assert_eq!(
+                unsafe { od_display_session_step(session, 64, &mut report) },
+                STATUS_OK
+            );
+            halted = report.outcome == STEP_HALTED;
+            assert!(matches!(
+                report.outcome,
+                STEP_HALTED | STEP_BUDGET_EXHAUSTED
+            ));
+        }
+        assert!(halted, "profile 32 did not consume CAPABILITIES and halt");
+        assert_eq!(
+            unsafe { od_display_session_step(session, 64, &mut report) },
+            STATUS_OK
+        );
+        assert_eq!(report.outcome, STEP_HALTED, "HLT is terminal");
+
+        assert_eq!(
+            unsafe { crate::agent_abi_v1::od_agent_channel_release_v1(channel) },
+            0
+        );
+        assert_eq!(unsafe { od_display_session_destroy(session) }, STATUS_OK);
     }
 
     #[test]
