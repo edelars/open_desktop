@@ -1,15 +1,15 @@
 # ADR-0024 — Defer IOSurface frame transport pending cross-process bootstrap proof
 
-**Date:** 2026-11-28  
+**Date:** 2026-11-29
 **Status:** Deferred; S10-17 remains open.  
 **Task:** [S10-17](../plans/STAGE_10.md#s10-17-plan), following accepted baseline [S10-10](../reports/STAGE_10_REPORT.md#s10-10-baseline).  
 **Tracking:** [ISSUE-722](../KNOWN_ISSUES.md#issue-722).
 
 ## Decision
 
-Do not implement or select the IOSurface B path yet. The current ODFT path remains unchanged. The bounded API spike did not prove that the existing app → VMHost process model can transfer an IOSurface send right, reconstruct the surface in the other process, read shared pixels, and tear down the right/surface safely. It produced no valid B measurement, so no A/B conclusion is recorded.
+Do not implement or select the IOSurface B path yet. The current ODFT path remains unchanged. A new isolated system harness proved per-user launchd broker bootstrap, anonymous XPC endpoint relay, XPC Mach-send transfer, receiver IOSurface lookup, matching cross-process pixels over two generations, and reference/right lifetime. It did not exercise the existing app → VMHost process model, product identity policy, renderer or PRESENT/RELEASE path. It produced no valid B measurement, so no A/B conclusion is recorded.
 
-This is a deferral, not a finding that cross-process IOSurface is impossible. Revisit after a supported XPC/launchd bootstrap is defined for the app and VMHost processes and a fresh spike passes the full transfer, pixel-visibility, and teardown checks.
+This remains a deferral, not a finding that cross-process IOSurface is impossible. Revisit after a supported XPC/launchd bootstrap is defined and integrated for the app and VMHost processes and the frame protocol is measured against ODFT.
 
 ## Evidence and constraints
 
@@ -24,11 +24,12 @@ The API spike was temporary and bounded:
 - `IOSurfaceCreate` and `IOSurfaceCreateMachPort` succeeded in a standalone process outside the workspace sandbox. The test surface was 64×64 BGRA with a 256-byte row stride. This verified local allocation and port creation only.
 - A per-user launchd service described by a temporary plist in `/private/tmp` bootstrapped successfully outside the sandbox. The sandboxed launch attempt returned EIO; it was not treated as evidence that launchd bootstrap is unsupported.
 - The client then exited with SIGTRAP (133) inside `xpc_connection_create_mach_service`, before connection resume or message send. The launchd service was active, but it received no request. There was no `xpc_dictionary_set_mach_send` transfer, `IOSurfaceLookupFromMachPort` in the receiver, cross-process pixel read, or verified right/reference teardown. The temporary service was booted out. The spike source and temporary launchd files were not added to the repository.
+- On 2026-11-29, `python3 tests/system/iosurface_bootstrap_smoke.py --output /private/tmp/od-s10-17-bootstrap` passed on macOS 26.7.1 arm64, UID 501. It creates a unique per-user LaunchAgent broker, spawns app-role producer and VMHost-role receiver PIDs 965/966, and relays an anonymous XPC endpoint. PING/PONG passed. A 64×64 BGRA surface with 256-byte row stride was sent as an XPC Mach-send capability and imported by `IOSurfaceLookupFromMachPort`; full-pixel SHA-256 matched across generation 1 (`6e026978b464fb31badd3a07cdc6fea49d0246d716e685a992544b63c640f12d`) and generation 2 (`2db017a53d696f5a68bca6d6e0e4c8178b15b9438b313e7da0d1371e5ab66bfe`). Receiver RELEASE preceded rewrite. Receiver retained and reread gen2 after producer IOSurface and send-right release; QUIT_ACK and receiver exit passed. Producer counts were 1 create/1 release for surface and send right; receiver counts were 2 imports/2 reference releases and 2 copied rights/2 deallocations. Python enforced the exact evidence stages and balanced counters before reporting PASS; timeout cleanup terminates and verifies the producer process group, while `finally` boots out the unique broker. `launchctl bootstrap` and `launchctl bootout` both returned 0. Broker PID was 962; ad-hoc binary SHA-256 `983ad481efbf225a4dd83076b9ed875283cc3fb88fb0b1ef397fb165e5cdd153`. Detailed logs and report: `/private/tmp/od-s10-17-bootstrap/run-501-ab0ad3fa25e94a089a5f68916288ae8c/`.
 - Apple advises replacing direct Mach-message use with XPC and warns against relying on unsupported direct Mach APIs ([Mach IPC security restrictions](https://developer.apple.com/documentation/xcode/conforming-to-mach-ipc-security-restrictions)). This ADR therefore does not adopt a hand-built `mach_msg` transport as a shortcut.
 
 ## Revisit gate
 
-First establish and test a supported XPC bootstrap in the intended process model. The proof must transfer the IOSurface send right as a capability, not a numeric identifier, then verify that the receiving process can look up the same surface, observe producer writes, and release the imported reference/right without leaking or reusing a surface while a consumer still owns it. Define producer/consumer generation ownership and synchronize before reusing the surface. Do not begin A/B until this proof passes.
+Next integrate the proven capability transfer into a supported app→VMHost bootstrap with an explicit identity policy. Then connect surface generations to the product frame PRESENT/RELEASE protocol and exercise process crash/timeout teardown. Do not begin A/B until those integration checks pass.
 
 If the bootstrap is proven, compare the existing ODFT baseline against an opt-in IOSurface candidate using the same guest, dimensions, Metal renderer and offscreen oracle. Use 1920×1080 and 2560×1600; warm up and collect at least 20 matched presented frames per condition and repeat at least three alternating pairs. Run as the ordinary user at nice −5. Preserve generation/hash matches, dropped/coalesced counts, presentation latency, process CPU, IOSurface/texture pool and lifetime counts, and machine/build/display fingerprint in bounded raw data. Match frames by generation; do not claim a result from a locally shared test object or asynchronous publish without presentation acknowledgement.
 

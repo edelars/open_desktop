@@ -414,8 +414,8 @@
 <a id="s10-17-plan"></a>
 ### S10-17. Решение по IOSurface
 
-- [ ] Критерий задачи не принят; независимое review PASS (`gpt-6.1-sol/high`, 2026-11-28) для docs-only фиксации отложения `dd10192`.
-- **Текущий статус (2026-11-28):** решение отложено, S10-17 остаётся открытой. Review охватывало только committed ADR/отчёт об отложенном решении; в рамках review проверки API spike не повторялись. Bounded API spike не доказал cross-process IOSurface right transfer, receiver lookup/read пикселей или teardown. A/B не проводился, действующий ODFT путь не менялся. Это не вывод о невозможности IOSurface. Evidence и условия возобновления: [ADR-0024](../decisions/ADR-0024-iosurface-frame-transport.md) и [ISSUE-722](../KNOWN_ISSUES.md#issue-722).
+- [ ] Критерий задачи не принят; bounded test harness PASS (2026-11-29), product integration/A-B remain open.
+- **Текущий статус (2026-11-29):** отдельный system harness доказал per-user launchd broker, anonymous XPC endpoint relay, cross-process Mach-send transfer/IOSurface lookup, два точных pixel SHA-256, RELEASE-before-rewrite, held-reference read после producer release и balanced ownership counters. Это не app→VMHost product integration; identity policy, renderer/PRESENT/RELEASE lifecycle, B path и A/B не проверялись. Действующий ODFT путь не менялся. S10-17 остаётся открытой. Evidence и следующий шаг: [ADR-0024](../decisions/ADR-0024-iosurface-frame-transport.md) и [ISSUE-722](../KNOWN_ISSUES.md#issue-722).
 - **Где:** [ADR-0024](../decisions/ADR-0024-iosurface-frame-transport.md); возможные transport-only изменения — после доказанного cross-process bootstrap и только в S10-05/06/07 scope.
 - **Сделать:** по замерам S10-10 оценить, где теряется время; прототип IOSurface-пути только если копирование — измеримая доля; сравнить A/B на одинаковой нагрузке; принять ADR с данными.
 - **Проверить:** оба варианта проходят тот же offscreen тест; разброс учтён.
