@@ -599,11 +599,12 @@ public struct ControlV2Configure: Equatable {
                 return config(base + 4, "duplicate disk name")
             }
         }
+        var guestNameKeys = Set<[UInt8]>()
         for (index, folder) in sharedFolders.enumerated() {
             let base = Self.sharedFoldersOffset + index * Self.sharedFolderSlotLength
             guard folder.readOnly <= 1 else { return config(base, "shared folder read_only") }
             guard ControlV2Names.isValidGuestName(folder.guestName) else { return config(base + 4, "guest_name") }
-            for earlier in sharedFolders[..<index] where earlier.guestName == folder.guestName {
+            guard let key = GuestNameKeyV1.make(folder.guestName), guestNameKeys.insert(key).inserted else {
                 return config(base + 4, "duplicate guest_name")
             }
         }

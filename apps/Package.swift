@@ -1,5 +1,5 @@
 // swift-tools-version: 5.9
-// Swift Package of the macOS products (S11-05a, docs/decisions/ADR-0006-desktop-app-shell.md). No external dependencies.
+// Swift Package of the macOS products (S11-05a, docs/decisions/ADR-0006-desktop-app-shell.md). Vendored dependencies are declared below.
 //
 // Build from this directory: `swift build` / `swift build -c release` / `swift test`. `od-vmhost` links the Rust
 // staticlib: build it first from the repository root (`cargo build -p od-host --offline` for debug, add `--release` for
@@ -25,13 +25,22 @@ let package = Package(
     targets: [
         // Atomic C shim of the frame transport (FRAME_TRANSPORT_V1.md 5.3). Only this header; no engine ABI.
         .target(name: "ODAtomics", path: "macos/Sources/ODAtomics", publicHeadersPath: "include"),
+        // Vendored Unicode 17 normalization/case-folding primitives; only ODShared consumes this leaf target.
+        .target(
+            name: "ODUtf8proc",
+            path: "macos/Sources/ODUtf8proc",
+            exclude: ["utf8proc_data.c"],
+            sources: ["utf8proc.c"],
+            resources: [.copy("LICENSE.md")],
+            publicHeadersPath: "include"
+        ),
         // Only include/open_desktop/host_abi.h (ABI version and fragment length constants) for the launcher smoke.
         .target(name: "ODHostConstants", path: "macos/Sources/ODHostConstants", publicHeadersPath: "include"),
         // C ABI of the engine (include/open_desktop/*.h) and the VMHost helpers. Used by `od-vmhost` and its tests only;
         // it declares symbols, it does not link `libod_host.a`.
         .target(name: "ODHostABI", dependencies: ["ODAtomics"], path: "vmhost/Sources/ODHostABI", publicHeadersPath: "include"),
         // Code shared by the application, the CLI and VMHost. No FrameTransport, no libod_host.a.
-        .target(name: "ODShared", dependencies: ["ODAtomics"], path: "macos/Sources/Shared"),
+        .target(name: "ODShared", dependencies: ["ODAtomics", "ODUtf8proc"], path: "macos/Sources/Shared"),
         // The only target that links the Rust engine.
         .executableTarget(
             name: "od-vmhost",
@@ -70,7 +79,7 @@ let package = Package(
             name: "ODDisplay",
             dependencies: ["ODShared"],
             path: "macos/Sources",
-            exclude: ["Shared", "App", "ODAtomics", "ODHostConstants", "launcher.swift", "display_viewer_main.swift", ".gitkeep"],
+            exclude: ["Shared", "App", "ODAtomics", "ODHostConstants", "ODUtf8proc", "launcher.swift", "display_viewer_main.swift", ".gitkeep"],
             sources: ["DisplayWindow.swift", "MetalPresenter.swift", "InputChannel.swift"],
             linkerSettings: [.linkedFramework("AppKit"), .linkedFramework("Metal"), .linkedFramework("QuartzCore")]
         ),
@@ -79,7 +88,7 @@ let package = Package(
             name: "open-desktop-display-viewer",
             dependencies: ["ODShared", "ODDisplay"],
             path: "macos/Sources",
-            exclude: ["Shared", "App", "ODAtomics", "ODHostConstants", "launcher.swift", "DisplayWindow.swift", "MetalPresenter.swift", "InputChannel.swift", ".gitkeep"],
+            exclude: ["Shared", "App", "ODAtomics", "ODHostConstants", "ODUtf8proc", "launcher.swift", "DisplayWindow.swift", "MetalPresenter.swift", "InputChannel.swift", ".gitkeep"],
             sources: ["display_viewer_main.swift"],
             linkerSettings: [.linkedFramework("AppKit"), .linkedFramework("Metal"), .linkedFramework("QuartzCore")]
         ),
@@ -88,7 +97,7 @@ let package = Package(
             dependencies: ["ODShared", "ODHostConstants"],
             path: "macos/Sources",
             exclude: [
-                "Shared", "App", "ODAtomics", "ODHostConstants", "DisplayWindow.swift", "MetalPresenter.swift", "InputChannel.swift",
+                "Shared", "App", "ODAtomics", "ODHostConstants", "ODUtf8proc", "DisplayWindow.swift", "MetalPresenter.swift", "InputChannel.swift",
                 "display_viewer_main.swift", ".gitkeep",
             ],
             sources: ["launcher.swift"]

@@ -105,6 +105,22 @@ final class ControlV2XCTests: XCTestCase {
             XCTAssertTrue(code(ControlV2Configure(sharedFolders: [.init(guestName: Array(name.utf8))]))! == (.invalidConfig, 1048), name)
         }
         XCTAssertTrue(code(ControlV2Configure(sharedFolders: [.init(guestName: [0xc0, 0x80])]))! == (.invalidConfig, 1048))
+        for (left, right) in [("Data", "data"), ("é", "e\u{0301}"), ("Straße", "STRASSE"), ("Σ", "ς")] {
+            let duplicate = ControlV2Configure(sharedFolders: [
+                .init(guestName: Array(left.utf8)), .init(guestName: Array(right.utf8)),
+            ])
+            XCTAssertEqual(code(duplicate)?.0, .invalidConfig, "\(left) and \(right)")
+            XCTAssertEqual(code(duplicate)?.1, 1116, "the second slot reports its guest_name field offset")
+        }
+        let distinctGuestNames = ControlV2Configure(sharedFolders: [
+            .init(guestName: Array("I".utf8)), .init(guestName: Array("ı".utf8)),
+        ])
+        XCTAssertNil(distinctGuestNames.validate(), "default folding preserves dotless-i distinction")
+        XCTAssertEqual(distinctGuestNames.sharedFolders.map(\.guestName), [Array("I".utf8), Array("ı".utf8)])
+        let decomposed = ControlV2Configure(sharedFolders: [.init(guestName: Array("e\u{0301}".utf8))])
+        XCTAssertNil(decomposed.validate())
+        XCTAssertEqual(try ControlV2Configure.parse(decomposed.encoded()).sharedFolders[0].guestName, Array("e\u{0301}".utf8),
+                       "wire bytes are not normalized")
         // The error of the field with the smaller offset wins.
         XCTAssertTrue(code(ControlV2Configure(memoryMiB: 1, disks: [.init(name: Array("a/b".utf8))]))! == (.invalidConfig, 4))
     }

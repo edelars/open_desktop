@@ -170,7 +170,48 @@ final class BundleConfigXCTests: XCTestCase {
         assertInvalid(core() + "<key>shared_folders</key><array><dict><key>bookmark</key><data>AAEC</data><key>guest_name</key><string>a:b</string></dict></array>",
                       field: "shared_folders[0].guest_name")
         let folder = "<dict><key>bookmark</key><data>AAEC</data><key>guest_name</key><string>same</string></dict>"
-        assertInvalid(core() + "<key>shared_folders</key><array>\(folder)\(folder)</array>", field: "shared_folders[1].guest_name") // 3.3: bytewise unique
+        assertInvalid(core() + "<key>shared_folders</key><array>\(folder)\(folder)</array>", field: "shared_folders[1].guest_name")
+    }
+
+    func testGuestNameKeyV1UsesUnicode17NormalizationAndFullCaseFold() {
+        func key(_ value: String) -> [UInt8]? { GuestNameKeyV1.make(Array(value.utf8)) }
+        for (left, right) in [("Data", "data"), ("é", "e\u{0301}"), ("Straße", "STRASSE"), ("Σ", "σ"), ("Σ", "ς")] {
+            XCTAssertEqual(key(left), key(right), "\(left) and \(right)")
+        }
+        XCTAssertNotEqual(key("I"), key("ı"), "default case folding is not Turkic folding")
+        XCTAssertNotEqual(key("A"), key("Ａ"), "compatibility folding is not enabled")
+
+        let raw = String(repeating: "Å", count: 32)
+        let expanded = key(raw)
+        XCTAssertEqual(raw.utf8.count, 64)
+        XCTAssertGreaterThan(expanded?.count ?? 0, 64, "normalized keys are never truncated to the source field limit")
+        XCTAssertEqual(expanded, key(String(repeating: "a\u{030A}", count: 32)))
+        XCTAssertNil(GuestNameKeyV1.make([0xC0, 0x80]), "overlong UTF-8 is invalid")
+        XCTAssertNil(GuestNameKeyV1.make([0x61, 0]), "NUL is invalid even with an explicit input length")
+    }
+
+    func testSharedFolderGuestNameDuplicatesUseGuestNameKeyV1() throws {
+        func folder(_ name: String) -> String {
+            "<dict><key>bookmark</key><data>AAEC</data><key>guest_name</key><string>\(name)</string></dict>"
+        }
+        for (first, second) in [("Data", "data"), ("é", "e\u{0301}"), ("Straße", "STRASSE"), ("Σ", "ς")] {
+            assertInvalid(
+                core() + "<key>shared_folders</key><array>\(folder(first))\(folder(second))</array>",
+                field: "shared_folders[1].guest_name"
+            )
+        }
+        let distinct = state(core() + "<key>shared_folders</key><array>\(folder("I"))\(folder("ı"))</array>")
+        guard case .valid(let config) = distinct else { return XCTFail("default case folding must preserve the I/dotless-i distinction") }
+        XCTAssertEqual(config.sharedFolders.map(\.guestName), ["I", "ı"], "stored spellings are preserved")
+
+        let decomposed = "e\u{0301}"
+        guard case .valid(let sourceConfig) = state(core() + "<key>shared_folders</key><array>\(folder(decomposed))</array>") else {
+            return XCTFail("a single decomposed spelling is valid")
+        }
+        XCTAssertEqual(Array(sourceConfig.sharedFolders[0].guestName.utf8), Array(decomposed.utf8))
+        let encoded = try BundleConfigCodec.encode(sourceConfig)
+        guard case .valid(let roundTripped) = BundleConfigCodec.parse(data: encoded) else { return XCTFail("encoded config should remain valid") }
+        XCTAssertEqual(Array(roundTripped.sharedFolders[0].guestName.utf8), Array(decomposed.utf8), "plist spelling is not normalized")
     }
 
     func testInvalidFiles() throws {

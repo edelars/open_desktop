@@ -508,8 +508,8 @@ public enum BundleConfigCodec {
             for (index, element) in elements.enumerated() {
                 switch parseSharedFolder(element, field: "shared_folders[\(index)]") {
                 case .success(let folder):
-                    // 3.3: `guest_name` is unique among the elements, compared byte by byte.
-                    guard seenGuestNames.insert(Array(folder.guestName.utf8)).inserted else {
+                    // 3.3: preserve the stored guest_name bytes, but compare by the normative GuestNameKeyV1.
+                    guard let key = GuestNameKeyV1.make(Array(folder.guestName.utf8)), seenGuestNames.insert(key).inserted else {
                         return invalid("shared_folders[\(index)].guest_name", "duplicates an earlier shared folder")
                     }
                     sharedFolders.append(folder)

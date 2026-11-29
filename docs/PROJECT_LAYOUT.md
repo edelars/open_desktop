@@ -44,6 +44,7 @@ memory forms. S2-37be добавил CVTSD2SS: обновляется тольк
 | Общая Swift-библиотека приложения и CLI (цель `ODShared`, без `libod_host.a`; решение [ADR-0006](decisions/ADR-0006-desktop-app-shell.md)) | `apps/macos/Sources/Shared/` |
 | Манифест Swift Package приложения, VMHost и CLI | `apps/Package.swift` |
 | C-цель атомных функций транспорта кадров (`ODAtomics`) | `apps/macos/Sources/ODAtomics/` |
+| Vendored C leaf для Unicode 17 `GuestNameKeyV1` (`ODUtf8proc`, только потребитель `ODShared`) | `apps/macos/Sources/ODUtf8proc/` |
 | C-цель объявлений C ABI движка для VMHost (`ODHostABI`) | `apps/vmhost/Sources/ODHostABI/` |
 | CLI управления машинами (`odctl`) | `apps/cli/Sources/` (создаётся в S11-13) |
 | Жизненный цикл VMHost, IPC transport, мост к Rust | `apps/vmhost/Sources/` |
@@ -179,6 +180,7 @@ apps/macos/Configuration
 apps/macos/Tests
 apps/macos/Sources/Shared
 apps/macos/Sources/ODAtomics/include
+apps/macos/Sources/ODUtf8proc/include
 apps/cli/Sources/odctl
 apps/vmhost/Sources
 apps/vmhost/Sources/ODHostABI/include

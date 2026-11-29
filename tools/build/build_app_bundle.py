@@ -7,6 +7,7 @@ Steps: `cargo build -p od-host` (the staticlib that only `od-vmhost` links), `sw
     OpenDesktop.app/Contents/Info.plist
     OpenDesktop.app/Contents/MacOS/OpenDesktop      (no engine, no JIT entitlement)
     OpenDesktop.app/Contents/Helpers/od-vmhost      (allow-jit, apps/vmhost/Configuration/vmhost.entitlements)
+    OpenDesktop.app/Contents/Resources/ThirdParty/utf8proc/LICENSE.md
 
 The helper is signed first, then the application bundle (the same order as tests/system/vmhost_app_bundle_smoke.sh).
 Both use `--options runtime`; the application has no JIT entitlement and no App Sandbox (ADR-0006 (b)).
@@ -28,6 +29,7 @@ APPS = ROOT / "apps"
 INFO_PLIST = APPS / "macos" / "Resources" / "Info.plist"
 APP_ENTITLEMENTS = APPS / "macos" / "Configuration" / "OpenDesktop.entitlements"
 VMHOST_ENTITLEMENTS = APPS / "vmhost" / "Configuration" / "vmhost.entitlements"
+UTF8PROC_LICENSE = APPS / "macos" / "Sources" / "ODUtf8proc" / "LICENSE.md"
 APP_EXECUTABLE = "OpenDesktop"
 HELPER_RELATIVE = Path("Contents") / "Helpers" / "od-vmhost"
 # Keep in sync with VMHostLocation.bundledRelativePath in apps/macos/Sources/App/AppOptions.swift.
@@ -74,9 +76,12 @@ def assemble(bin_path: Path, output: Path, codesign: str) -> Path:
     helper = app / HELPER_RELATIVE
     macos_dir.mkdir(parents=True)
     helper.parent.mkdir(parents=True)
+    license_dir = app / "Contents" / "Resources" / "ThirdParty" / "utf8proc"
+    license_dir.mkdir(parents=True)
     shutil.copy2(bin_path / APP_EXECUTABLE, macos_dir / APP_EXECUTABLE)
     shutil.copy2(bin_path / "od-vmhost", helper)
     shutil.copy2(INFO_PLIST, app / "Contents" / "Info.plist")
+    shutil.copy2(UTF8PROC_LICENSE, license_dir / "LICENSE.md")
     run(["plutil", "-lint", str(app / "Contents" / "Info.plist")])
     run([codesign, "--force", "--sign", "-", "--options", "runtime", "--entitlements", str(VMHOST_ENTITLEMENTS), str(helper)])
     run([codesign, "--force", "--sign", "-", "--options", "runtime", "--entitlements", str(APP_ENTITLEMENTS), str(app)])
@@ -96,7 +101,7 @@ def main(argv: list[str]) -> int:
     if sys.platform != "darwin":
         print("error: macOS only", file=sys.stderr)
         return 1
-    for required in (INFO_PLIST, APP_ENTITLEMENTS, VMHOST_ENTITLEMENTS):
+    for required in (INFO_PLIST, APP_ENTITLEMENTS, VMHOST_ENTITLEMENTS, UTF8PROC_LICENSE):
         if not required.is_file():
             print(f"error: missing {required}", file=sys.stderr)
             return 1

@@ -11,12 +11,13 @@ The viewer links no Rust code: it only spawns VMHost, so `libod_host.a` is neede
 
 ## Swift Package (S11-05a)
 
-`apps/Package.swift` ([ADR-0006](../../docs/decisions/ADR-0006-desktop-app-shell.md), solution (a)) is the only normative build system of the macOS products (S11-05c removed the former `xcrun swiftc` command lines); the application bundle is built by `tools/build/build_app_bundle.py` (next section). No external dependencies. Targets that exist now:
+`apps/Package.swift` ([ADR-0006](../../docs/decisions/ADR-0006-desktop-app-shell.md), solution (a)) is the only normative build system of the macOS products (S11-05c removed the former `xcrun swiftc` command lines); the application bundle is built by `tools/build/build_app_bundle.py` (next section). There are no remote SwiftPM package dependencies; Unicode normalization uses the locally vendored utf8proc 2.11.3 target. Targets that exist now:
 
 | Target | Kind | Sources |
 | --- | --- | --- |
 | `ODAtomics` | C (header only plus one translation unit that compiles it) | `Sources/ODAtomics/include/FrameTransportAtomics.h` |
-| `ODShared` | library, depends on `ODAtomics` | `Sources/Shared/`: `ControlFrame`, `ControlV2` (S11-04: codec of control protocol v2), `ErrorCatalog` (S11-09: user-facing words for every code, exit status and issue), `InputProtocol`, `InputQueue`, `VMHostLaunch`, `FrameReader`, `HIDUsage`, `InputTranslation`, `Viewport`. Public API for the other targets; no `FrameTransport`, no `libod_host.a` |
+| `ODUtf8proc` | vendored C leaf (utf8proc 2.11.3, Unicode 17 tables; full upstream license in target directory) | `Sources/ODUtf8proc/` |
+| `ODShared` | library, depends on `ODAtomics` and `ODUtf8proc` | `Sources/Shared/`: `GuestNameKey` (Unicode 17 guest-name collision key), `ControlFrame`, `ControlV2` (S11-04: codec of control protocol v2), `ErrorCatalog` (S11-09: user-facing words for every code, exit status and issue), `InputProtocol`, `InputQueue`, `VMHostLaunch`, `FrameReader`, `HIDUsage`, `InputTranslation`, `Viewport`. Public API for the other targets; no `FrameTransport`, no `libod_host.a` |
 | `ODDisplay` | library, depends on `ODShared` (S11-10) | `DisplayWindow`, `MetalPresenter`, `InputChannel` (this directory, not moved); `package` access for the application and the viewer |
 | `open-desktop-display-viewer` | executable, depends on `ODShared` and `ODDisplay` | `display_viewer_main` (this directory); keeps `--dump-frame` |
 | `ODHostConstants` | C (header plus one translation unit that compiles it) | `Sources/ODHostConstants/include/ODHostConstants.h`: includes only `include/open_desktop/host_abi.h` (`OD_HOST_ABI_VERSION_V0`, `OD_FRAGMENT_MAX_LENGTH_V0`); no session or display ABI, no VMHost helpers |
