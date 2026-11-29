@@ -229,6 +229,9 @@ final class DisplayProfileRunner: ProfileRunner, SessionAgentChannelProvider {
     private var inputOwner: FirmwareInputOwner?
     private var writers: [FrameTransportWriter] = []
     private var lastOwnerFrameGeneration: UInt64 = 0
+    /// Bounded, profile-16-only evidence for accepted keyboard records. Focus records are intentionally omitted.
+    private var acceptedKeyboardUsageEvidence: [String] = []
+    private var keyboardUsageEvidenceOverflow = 0
 #if DEBUG
     /// Opt-in only for the inherited S10-15 product lifecycle socket and profile 4.
     private var windowLifecycleTriggerFD: Int32?
@@ -351,7 +354,8 @@ final class DisplayProfileRunner: ProfileRunner, SessionAgentChannelProvider {
         writers = []
         closeLink()
         if let inputOwner {
-            fputs("od-vmhost: control-v2: firmware-owner test stopped acceptedInput=\(inputOwner.accepted)\n", stderr)
+            let usages = acceptedKeyboardUsageEvidence.joined(separator: ",")
+            fputs("od-vmhost: control-v2: firmware-owner test stopped acceptedInput=\(inputOwner.accepted) keyboardUsages=\(usages) keyboardUsageOverflow=\(keyboardUsageEvidenceOverflow)\n", stderr)
             try inputOwner.closeChecked()
         }
         inputOwner = nil
@@ -630,7 +634,15 @@ final class DisplayProfileRunner: ProfileRunner, SessionAgentChannelProvider {
 
     func submitOwnerInput(_ record: InputRecord, mode: InputDisplayMode?) -> InputHostChannel.OwnerDisposition {
         guard let inputOwner else { return .discard }
-        return inputOwner.submit(record, currentMode: mode)
+        let result = inputOwner.submit(record, currentMode: mode)
+        if case .accepted = result, case .usage(let usage) = record, usage.page == InputUsagePage.keyboard {
+            if acceptedKeyboardUsageEvidence.count < 32 {
+                acceptedKeyboardUsageEvidence.append(String(format: "%04x/%04x:%@", usage.page, usage.id, usage.down ? "DOWN" : "UP"))
+            } else {
+                keyboardUsageEvidenceOverflow += 1
+            }
+        }
+        return result
     }
 
     func serviceOwnerSafePoint() -> Bool { inputOwner?.serviceSafePoint() ?? false }
