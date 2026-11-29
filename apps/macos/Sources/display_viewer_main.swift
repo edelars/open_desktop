@@ -153,8 +153,8 @@ private struct ViewerConfig {
             guard profile == "pattern" || profile == "probe" || profile == "benchmark" else {
                 throw ViewerError.usage("unsupported --profile \(profile) (`pattern`, `probe`, or `benchmark`)")
             }
-            guard profile == "pattern" || config.screens == 1 else {
-                throw ViewerError.usage("--profile \(profile) has one screen (no --screens 2)")
+            guard profile == "pattern" || config.screens == 1 || config.screens == 2 else {
+                throw ViewerError.usage("--profile \(profile) does not support the requested screen count")
             }
             config.profile = profile
         }
@@ -205,11 +205,12 @@ private struct ViewerConfig {
         config.windowLifecycleSmoke = windowLifecycleSmoke
         config.windowLifecyclePrimaryFirst = windowLifecyclePrimaryFirst
         if windowLifecycleSmoke {
-            guard config.profile == "pattern", config.dumpPath == nil, !inputChannel,
+            guard config.profile == "pattern" || (config.profile == "probe" && config.screens == 2),
+                  config.dumpPath == nil, !inputChannel,
                   windowLifecyclePrimaryFirst ? config.screens == 2 : (config.screens == 1 || config.screens == 2),
                   config.watchMs == nil, values["dump-cursor-test"] == nil, values["dump-size"] == nil,
                   values["backing-scale"] == nil, values["close-after-ms"] == nil else {
-                throw ViewerError.usage("--window-lifecycle-smoke needs profile pattern and normal live window mode; primary-first needs two screens")
+                throw ViewerError.usage("--window-lifecycle-smoke needs profile pattern or two-screen probe and normal live window mode; primary-first needs two screens")
             }
         } else if windowLifecyclePrimaryFirst {
             throw ViewerError.usage("--window-lifecycle-primary-first needs --window-lifecycle-smoke")
@@ -293,7 +294,7 @@ private final class ViewerSession {
         var inputSockets: (parent: Int32, child: Int32)?
         var benchmarkSockets: (parent: Int32, child: Int32)?
         var lifecycleSockets: (parent: Int32, child: Int32)?
-        if config.windowLifecycleSmoke && config.screens == 2 && !config.windowLifecyclePrimaryFirst {
+        if config.windowLifecycleSmoke && config.profile == "pattern" && config.screens == 2 && !config.windowLifecyclePrimaryFirst {
             do {
                 lifecycleSockets = try VMHostLaunch.makeSocketPair()
             } catch {
@@ -334,7 +335,7 @@ private final class ViewerSession {
             } else {
                 extraArguments = ["--display-smoke", config.profile]
                     + (config.screens == 2 ? ["--display-screens", "2"] : [])
-                    + (config.windowLifecycleSmoke && config.screens == 2 && !config.windowLifecyclePrimaryFirst
+                    + (config.windowLifecycleSmoke && config.profile == "pattern" && config.screens == 2 && !config.windowLifecyclePrimaryFirst
                         ? ["--display-test-fault", "window-lifecycle"] : [])
             }
             child = try VMHostLaunch.spawnHelper(
@@ -1072,11 +1073,13 @@ private final class ViewerDelegate: NSObject, NSApplicationDelegate {
             lifecycleAuxiliaryWillClose = true
             let closeEventNs = DispatchTime.now().uptimeNanoseconds
             lifecycleAuxiliaryCloseEventNs = closeEventNs
-            guard let triggerSentNs = session?.signalAuxiliaryWindowClosed() else {
-                failWindowLifecycle("could not send auxiliary close acknowledgement to VMHost")
-                return
+            if config.profile == "pattern" {
+                guard let triggerSentNs = session?.signalAuxiliaryWindowClosed() else {
+                    failWindowLifecycle("could not send auxiliary close acknowledgement to VMHost")
+                    return
+                }
+                print("WINDOW_LIFECYCLE|AUX_CLOSE_ACK|close_event_ns=\(closeEventNs)|trigger_send_started_ns=\(triggerSentNs)")
             }
-            print("WINDOW_LIFECYCLE|AUX_CLOSE_ACK|close_event_ns=\(closeEventNs)|trigger_send_started_ns=\(triggerSentNs)")
         } else {
             guard identifier == "org.opendesk.s10-15.window-lifecycle.screen0",
                   lifecycleStage == .closingPrimary else {
@@ -1155,6 +1158,11 @@ private final class ViewerDelegate: NSObject, NSApplicationDelegate {
             lifecycleAuxiliaryClosedAtNs = DispatchTime.now().uptimeNanoseconds
             auxiliary.window.close()
             windows.remove(at: 1)
+            if config.profile == "probe" {
+                lifecycleStage = .closingPrimary
+                closeProbePrimaryAfterAuxiliaryClose()
+                return
+            }
             lifecycleStage = .waitingAfterAuxiliaryClose
         case .waitingAfterAuxiliaryClose:
             guard lifecycleAuxiliaryWillClose else { return }
@@ -1204,6 +1212,30 @@ private final class ViewerDelegate: NSObject, NSApplicationDelegate {
             break
         }
         fflush(stdout)
+    }
+
+    private func closeProbePrimaryAfterAuxiliaryClose() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) { [weak self] in
+            guard let self, self.lifecycleStage == .closingPrimary, let primary = self.windows.first else { return }
+            let auxiliaryID = "org.opendesk.s10-15.window-lifecycle.screen1"
+            let auxiliaryListed = NSApp.windows.contains { $0.identifier?.rawValue == auxiliaryID }
+            if auxiliaryListed || self.lifecycleAuxiliaryDisplay != nil || self.lifecycleAuxiliaryWindow != nil {
+                let elapsed = DispatchTime.now().uptimeNanoseconds &- self.lifecycleAuxiliaryClosedAtNs
+                if elapsed < 2_000_000_000 {
+                    self.closeProbePrimaryAfterAuxiliaryClose()
+                } else {
+                    self.failWindowLifecycle("guest-probe auxiliary NSWindow was not released")
+                }
+                return
+            }
+            guard self.session?.childIsRunning == true, primary.window.isVisible,
+                  self.readerStarted else {
+                self.failWindowLifecycle("reader, VMHost, or primary window did not remain live after auxiliary close")
+                return
+            }
+            print("WINDOW_LIFECYCLE|PROBE_AUX_CLOSED_READER_LIVE|aux_listed=false|aux_released=true|primary_visible=true|vmhost_alive=true|reader_started=true")
+            primary.window.close()
+        }
     }
 
     private func failWindowLifecycle(_ reason: String) {

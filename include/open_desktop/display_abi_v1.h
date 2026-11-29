@@ -54,7 +54,7 @@ enum od_display_status {
 };
 
 /* Session profiles. Existing values never change; new profiles are appended
- * with new values (S10-08 adds 2, S11-22 adds opt-in agent profile 8). A
+ * with new values (S10-08 adds 2, S11-22 adds opt-in agent profile 8, S10-15 adds guest two-screen probe 16). A
  * consumer rejects values it does not know. */
 enum od_display_profile {
     /* TEST-ONLY. Machine with a display device and no guest code. create
@@ -80,7 +80,11 @@ enum od_display_profile {
     OD_DISPLAY_PROFILE_TWO_SCREENS_TEST = 4,
     /* TEST-ONLY S11-22: the Stage 10 probe firmware board with COM2 enabled.
      * The existing S10-09 profile remains unchanged. */
-    OD_DISPLAY_PROFILE_STAGE11_AGENT_SESSION_TEST = 8
+    OD_DISPLAY_PROFILE_STAGE11_AGENT_SESSION_TEST = 8,
+    /* TEST-ONLY S10-15: two-screen guest probe image, using the same bounded
+     * guest execution path as profile 2. Create has no active mode/frame on
+     * either screen; the guest programs both screens before HLT. */
+    OD_DISPLAY_PROFILE_STAGE10_TWO_SCREEN_PROBE_TEST = 16
 };
 
 /* Pixel formats of od_display_mode.format / od_display_frame_info.format

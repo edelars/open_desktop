@@ -21,6 +21,7 @@ use od_machine::{
     GuestPhysicalAddress, GuestPhysicalRange, LoadedStage10DisplayProbe, MachineBus,
     MachineMemoryMap, MemoryRegionKind, MemoryRegionSpec, MmioBinding, RamLimits,
     Stage10ProbeOutcome, load_stage10_display_probe, load_stage10_display_probe_with_agent_channel,
+    load_stage10_display_probe_with_second_screen,
 };
 use std::cell::UnsafeCell;
 use std::collections::BTreeMap;
@@ -63,6 +64,8 @@ const PROFILE_STAGE10_PROBE: u32 = 2;
 const PROFILE_TWO_SCREENS_TEST: u32 = 4;
 /// Test-only S11-22 session with the Stage 10 probe image and an attached COM2 channel.
 const PROFILE_STAGE11_AGENT_SESSION_TEST: u32 = 8;
+/// Test-only S10-15: the existing freestanding probe programs both screens.
+const PROFILE_STAGE10_TWO_SCREEN_PROBE_TEST: u32 = 16;
 const MODE_FLAG_DISABLED: u32 = 4;
 /// Screen 1 of profile 4: `checker`, seed 0x204080, as in `tools/build/display_pattern.py` and
 /// `tests/fixtures/guest/stage10/checker_80x60_seed0x204080.raw` (stride 320, 19 200 bytes).
@@ -110,6 +113,9 @@ const STEP_FAILED: u32 = 4;
 /// manifest next to it. The reference frame is `bars_64x48_seed0.raw`.
 const STAGE10_PROBE_IMAGE: &[u8] =
     include_bytes!("../../../tests/fixtures/guest/stage10/display_probe_bars_64x48_seed0.img");
+const STAGE10_TWO_SCREEN_PROBE_IMAGE: &[u8] = include_bytes!(
+    "../../../tests/fixtures/guest/stage10/display_probe_bars_64x48_seed0_two_screen.img"
+);
 /// Same display probe, declaring the S11-21 COM2 handoff minor for the opt-in channel session.
 const STAGE11_AGENT_PROBE_IMAGE: &[u8] = include_bytes!(
     "../../../tests/fixtures/guest/stage10/display_probe_bars_64x48_seed0_handoff_minor_17.img"
@@ -512,6 +518,19 @@ fn build_stage11_agent_session() -> Option<Session> {
     })
 }
 
+/// Test-only S10-15 profile: the existing two-screen freestanding probe image on a board with screen 1 enabled.
+/// Create only loads the image; neither display has a mode or frame until `od_display_session_step` runs the guest.
+fn build_stage10_two_screen_probe_session() -> Option<Session> {
+    let probe =
+        load_stage10_display_probe_with_second_screen(STAGE10_TWO_SCREEN_PROBE_IMAGE, true).ok()?;
+    let display = probe.display();
+    Some(Session {
+        profile: PROFILE_STAGE10_TWO_SCREEN_PROBE_TEST,
+        machine: Machine::Probe(Box::new(probe)),
+        display,
+    })
+}
+
 /// Profile 4 (test-only): two screens. Screen 0 is the profile-1 bars frame;
 /// screen 1 gets the checker pattern programmed through its mirror registers
 /// (DISPLAY_DEVICE.md 16.4) and stored into its own framebuffer region.
@@ -681,6 +700,11 @@ pub unsafe extern "C" fn od_display_session_create(
                 None => return STATUS_INTERNAL_ERROR,
             },
             PROFILE_STAGE11_AGENT_SESSION_TEST => match build_stage11_agent_session() {
+                Some(session) => session,
+                None => return STATUS_INTERNAL_ERROR,
+            },
+            PROFILE_STAGE10_TWO_SCREEN_PROBE_TEST => match build_stage10_two_screen_probe_session()
+            {
                 Some(session) => session,
                 None => return STATUS_INTERNAL_ERROR,
             },
@@ -1117,7 +1141,9 @@ pub unsafe extern "C" fn od_display_session_step(
                     (STEP_NOTHING_TO_EXECUTE, 0)
                 }
                 (
-                    PROFILE_STAGE10_PROBE | PROFILE_STAGE11_AGENT_SESSION_TEST,
+                    PROFILE_STAGE10_PROBE
+                    | PROFILE_STAGE11_AGENT_SESSION_TEST
+                    | PROFILE_STAGE10_TWO_SCREEN_PROBE_TEST,
                     Machine::Probe(probe),
                 ) => match probe.step(budget) {
                     Ok(step) => {
@@ -1984,6 +2010,95 @@ mod tests {
         );
         assert_eq!(frame, REFERENCE);
         assert_eq!(info.generation, 1);
+        assert_eq!(unsafe { od_display_session_destroy(handle) }, STATUS_OK);
+    }
+
+    #[test]
+    fn stage10_two_screen_probe_profile_starts_empty_and_steps_both_guest_frames() {
+        const SCREEN0: &[u8] =
+            include_bytes!("../../../tests/fixtures/guest/stage10/bars_64x48_seed0.raw");
+        const SCREEN1: &[u8] =
+            include_bytes!("../../../tests/fixtures/guest/stage10/checker_80x60_seed0x204080.raw");
+        let mut handle = null_mut();
+        assert_eq!(
+            unsafe {
+                od_display_session_create(
+                    &config(PROFILE_STAGE10_TWO_SCREEN_PROBE_TEST),
+                    &mut handle,
+                )
+            },
+            STATUS_OK
+        );
+        let mut count = 0;
+        assert_eq!(
+            unsafe { od_display_session_screen_count(handle, &mut count) },
+            STATUS_OK
+        );
+        assert_eq!(count, 2);
+        for screen in 0..2 {
+            let (status, mode) = screen_mode(handle, screen);
+            assert_eq!(status, STATUS_OK);
+            assert_eq!(
+                (mode.flags, mode.width, mode.height, mode.generation),
+                (0, 0, 0, 0)
+            );
+            let mut frame = [0u8; 4];
+            let mut info = info_out();
+            assert_eq!(
+                unsafe {
+                    od_display_session_read_screen_frame(
+                        handle,
+                        screen,
+                        frame.as_mut_ptr(),
+                        frame.len(),
+                        &mut info,
+                    )
+                },
+                STATUS_NO_ACTIVE_MODE
+            );
+        }
+
+        let report = step(handle, 146_588);
+        assert_eq!(
+            (report.outcome, report.instructions_executed),
+            (STEP_HALTED, 73_294)
+        );
+        for (screen, expected, width, height, stride) in
+            [(0, SCREEN0, 64, 48, 256), (1, SCREEN1, 80, 60, 320)]
+        {
+            let mut mode = screen_out();
+            assert_eq!(
+                unsafe { od_display_session_screen_mode(handle, screen, &mut mode) },
+                STATUS_OK
+            );
+            assert_eq!(
+                (mode.width, mode.height, mode.stride),
+                (width, height, stride)
+            );
+            assert_eq!(
+                (mode.flags, mode.generation, mode.mode_change_count),
+                (MODE_FLAG_ACTIVE | MODE_FLAG_HAS_FRAME, 1, 1)
+            );
+            let mut frame = vec![0u8; expected.len()];
+            let mut info = info_out();
+            assert_eq!(
+                unsafe {
+                    od_display_session_read_screen_frame(
+                        handle,
+                        screen,
+                        frame.as_mut_ptr(),
+                        frame.len(),
+                        &mut info,
+                    )
+                },
+                STATUS_OK
+            );
+            assert_eq!(frame.as_slice(), expected);
+            assert_eq!(
+                (info.width, info.height, info.stride, info.generation),
+                (width, height, stride, 1)
+            );
+        }
         assert_eq!(unsafe { od_display_session_destroy(handle) }, STATUS_OK);
     }
 

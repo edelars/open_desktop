@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""S10-15 smoke: dump both profile-4 screens from one viewer/VMHost session."""
+"""S10-15 smoke: dump profile-4 and guest-probe profile-16 screens over the paired viewer transport."""
 
 from __future__ import annotations
 
@@ -66,25 +66,28 @@ def main(argv: list[str]) -> int:
         with tempfile.TemporaryDirectory(prefix="display_viewer_two_screen_") as workdir:
             screen0 = Path(workdir) / "screen0.raw"
             screen1 = Path(workdir) / "screen1.raw"
-            result = run([
-                str(viewer), "--vmhost", str(vmhost), "--profile", "pattern", "--screens", "2",
-                "--dump-frame", str(screen0), "--dump-screen1", str(screen1),
-            ])
-            print(result.stdout.strip())
-            check(result.returncode == 0, f"viewer exit {result.returncode}: {result.stderr.strip()}")
-            for index, (output, (reference, width, height, expected_hash)) in enumerate(
-                zip((screen0, screen1), REFERENCES)
-            ):
-                check(f"screen={index} state=SHOWING width={width} height={height}" in result.stdout,
-                      f"screen {index} did not report SHOWING {width}x{height}")
-                check(output.is_file() and output.stat().st_size == width * height * 4,
-                      f"screen {index} dump missing or has the wrong size")
-                actual_hash = hashlib.sha256(output.read_bytes()).hexdigest()
-                reference_hash = hashlib.sha256(reference.read_bytes()).hexdigest()
-                check(reference_hash == expected_hash, f"screen {index} reference hash changed: {reference_hash}")
-                check(actual_hash == expected_hash,
-                      f"screen {index} differs from golden: sha256={actual_hash}, expected={expected_hash}")
-                print(f"screen {index} exact match: {width}x{height} sha256={actual_hash}")
+            for profile in ("pattern", "probe"):
+                for output in (screen0, screen1):
+                    output.unlink(missing_ok=True)
+                result = run([
+                    str(viewer), "--vmhost", str(vmhost), "--profile", profile, "--screens", "2",
+                    "--dump-frame", str(screen0), "--dump-screen1", str(screen1),
+                ])
+                print(result.stdout.strip())
+                check(result.returncode == 0, f"{profile} viewer exit {result.returncode}: {result.stderr.strip()}")
+                for index, (output, (reference, width, height, expected_hash)) in enumerate(
+                    zip((screen0, screen1), REFERENCES)
+                ):
+                    check(f"screen={index} state=SHOWING width={width} height={height}" in result.stdout,
+                          f"{profile} screen {index} did not report SHOWING {width}x{height}")
+                    check(output.is_file() and output.stat().st_size == width * height * 4,
+                          f"{profile} screen {index} dump missing or has the wrong size")
+                    actual_hash = hashlib.sha256(output.read_bytes()).hexdigest()
+                    reference_hash = hashlib.sha256(reference.read_bytes()).hexdigest()
+                    check(reference_hash == expected_hash, f"screen {index} reference hash changed: {reference_hash}")
+                    check(actual_hash == expected_hash,
+                          f"{profile} screen {index} differs from golden: sha256={actual_hash}, expected={expected_hash}")
+                    print(f"{profile} screen {index} exact match: {width}x{height} sha256={actual_hash}")
 
             # Paired mode is opt-in. Invalid pairs fail during argument validation without starting VMHost.
             result = run([str(viewer), "--vmhost", str(vmhost), "--dump-screen1", str(screen1)])

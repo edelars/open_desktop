@@ -154,11 +154,17 @@ def check_vmhost_without_gpu(vmhost: Path, manifest: dict) -> None:
     """The probe must end in a failure of VMHost, not in a silent no-frame state, when it cannot finish (no GPU needed)."""
     retired = manifest["expected_retired"]
     budget = retired // 2
-    code, text = run_vmhost_alone(vmhost, ["--display-smoke", "probe", "--display-probe-budget", str(budget)])
-    check(code == 1, f"budget {budget} (< {retired} instructions): exit {code}, expected 1; stderr: {text.strip()}")
-    check(f"did not reach HLT within {budget} instructions" in text, f"budget exhaustion not reported: {text.strip()}")
-    check("published generation" not in text, "a frame was published although the guest did not finish")
-    for bad in (["--display-smoke", "probe", "--display-screens", "2"], ["--display-smoke", "pattern", "--display-probe-budget", "5"]):
+    for screens in (1, 2):
+        arguments = ["--display-smoke", "probe", "--display-probe-budget", str(budget)]
+        if screens == 2:
+            arguments += ["--display-screens", "2"]
+        code, text = run_vmhost_alone(vmhost, arguments)
+        check(code == 1, f"screens={screens} budget {budget} (< {retired} instructions): exit {code}, expected 1; stderr: {text.strip()}")
+        check(f"did not reach HLT within {budget} instructions" in text,
+              f"screens={screens} budget exhaustion not reported: {text.strip()}")
+        check("published generation" not in text,
+              f"screens={screens} frame was published although the guest did not finish")
+    for bad in (["--display-smoke", "probe", "--display-screens", "3"], ["--display-smoke", "pattern", "--display-probe-budget", "5"]):
         code, text = run_vmhost_alone(vmhost, bad)
         check(code == 1 and "usage" in text, f"{' '.join(bad)}: exit {code}, expected a usage error; stderr: {text.strip()}")
 

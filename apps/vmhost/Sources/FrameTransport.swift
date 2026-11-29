@@ -13,7 +13,8 @@ import ODHostABI
 // Writer side of frame transport v3 (protocols/control/FRAME_TRANSPORT_V1.md; section 10 is the cursor, S10-14;
 // section 11 is up to two screens, S10-15: one shared-memory object and one notification stream per screen).
 //
-// TEST-ONLY entry point: `--display-smoke pattern` runs a VMHost without a guest.
+// TEST-ONLY entry point: `--display-smoke pattern` runs a VMHost without a guest. `--display-smoke probe --display-screens 2`
+// uses the S10-15 two-screen guest image through test-only profile 16.
 // It creates a display session with OD_DISPLAY_PROFILE_TEST_PATTERN (one screen) or, with `--display-screens 2`,
 // OD_DISPLAY_PROFILE_TWO_SCREENS_TEST (profile 4), publishes the frame of each screen into the shared-memory
 // slot of its object and notifies the reader.
@@ -78,7 +79,7 @@ struct DisplaySmokeOptions {
     let inputVersion: UInt16
     /// S10-16, test-only: print the records that leave the VMHost input queue (section 10) instead of leaving them in the queue.
     let inputTrace: Bool
-    /// S10-15, test-only: 1 (default, transport v3 with one screen) or 2 (two screens, profile 4).
+    /// S10-15, test-only: 1 (default) or 2 (profile 4 pattern / profile 16 guest probe).
     let screens: Int
     /// S10-24, test-only fault injection (DisplayFaultHook.swift); parsed in every build, acted on only in a debug build.
     let testFault: DisplayTestFault?
@@ -148,8 +149,8 @@ struct DisplaySmokeOptions {
             index += 2
         }
         guard socketFD >= 0, let profile else { throw FrameTransportError.usage }
-        // The probe is one screen and the only profile with a guest to run; the budget has no meaning without it.
-        guard profile == .probe || probeBudget == nil, profile == .pattern || screens == 1 else {
+        // The probe is the only profile with a guest to run; its bounded budget has no meaning without it.
+        guard profile == .probe || probeBudget == nil, screens == 1 || screens == 2 else {
             throw FrameTransportError.usage
         }
         // The input descriptor must be another one than the frame socket; the trace needs a channel.
@@ -1149,9 +1150,11 @@ enum DisplaySmoke {
         var config = od_display_session_config()
         config.abi_version = vmhost_display_abi_version_v1()
         config.struct_size = UInt32(OD_DISPLAY_SESSION_CONFIG_SIZE_V1)
-        // Profile 1: one screen; profile 4 (test-only): two screens (DISPLAY_DEVICE.md 16.2); profile 2 (S10-09): the guest probe.
+        // Profiles 1/4: pattern; profile 2: one-screen guest probe; profile 16: test-only two-screen guest probe.
         switch options.profile {
-        case .probe: config.profile = OD_DISPLAY_PROFILE_STAGE10_PROBE.rawValue
+        case .probe:
+            config.profile = options.screens == 2 ? OD_DISPLAY_PROFILE_STAGE10_TWO_SCREEN_PROBE_TEST.rawValue
+                : OD_DISPLAY_PROFILE_STAGE10_PROBE.rawValue
         case .pattern:
             config.profile = options.screens == 2 ? OD_DISPLAY_PROFILE_TWO_SCREENS_TEST.rawValue
                 : OD_DISPLAY_PROFILE_TEST_PATTERN.rawValue

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""S10-15 test-only native AppKit window lifecycle smoke for the profile-4 viewer."""
+"""S10-15 native AppKit lifecycle smoke for profile 4 and the guest-produced profile-16 path."""
 
 from __future__ import annotations
 
@@ -30,10 +30,11 @@ def main(argv: list[str]) -> int:
     viewer = Path(argv[1]) if len(argv) > 1 else DEFAULT_VIEWER
     vmhost = Path(argv[2]) if len(argv) > 2 else DEFAULT_VMHOST
     mode = argv[3] if len(argv) > 3 else "aux-first"
-    check(mode in {"aux-first", "single", "primary-first"}, f"unknown lifecycle mode: {mode}")
+    check(mode in {"aux-first", "single", "primary-first", "probe"}, f"unknown lifecycle mode: {mode}")
     check(viewer.is_file(), f"missing viewer binary: {viewer}")
     check(vmhost.is_file(), f"missing VMHost binary: {vmhost}")
-    command = [str(viewer), "--vmhost", str(vmhost), "--profile", "pattern", "--window-lifecycle-smoke"]
+    profile = "probe" if mode == "probe" else "pattern"
+    command = [str(viewer), "--vmhost", str(vmhost), "--profile", profile, "--window-lifecycle-smoke"]
     if mode != "single":
         command += ["--screens", "2"]
     if mode == "primary-first":
@@ -76,6 +77,18 @@ def main(argv: list[str]) -> int:
               f"single-screen window/frame oracle failed; log: {log}")
         check("WINDOW_LIFECYCLE|WILL_CLOSE|screen=0|id=org.opendesk.s10-15.window-lifecycle.screen0|" in text,
               f"single-screen primary did not close natively; log: {log}")
+    elif mode == "probe":
+        showing = next((line for line in text.splitlines() if line.startswith("WINDOW_LIFECYCLE|SHOWING|")), "")
+        check(showing and "screen0_generation=1" in showing and "screen1_generation=1" in showing
+              and "screen0_fnv64=a7e57409c99a3b25" in showing
+              and "screen1_fnv64=9c1b4fa5897f2025" in showing,
+              f"guest-produced frames did not reach both native presenters: {log}")
+        for screen, fingerprint in ((0, "a7e57409c99a3b25"), (1, "9c1b4fa5897f2025")):
+            check(any(line.startswith(f"WINDOW_LIFECYCLE|READER_ACCEPTED|screen={screen}|generation=1|")
+                      and f"fnv64={fingerprint}" in line for line in text.splitlines()),
+                  f"reader did not accept guest-produced screen {screen} generation 1: {log}")
+        check("WINDOW_LIFECYCLE|PROBE_AUX_CLOSED_READER_LIVE|aux_listed=false|aux_released=true|primary_visible=true|vmhost_alive=true|reader_started=true" in text,
+              f"reader/VMHost did not survive auxiliary window teardown: {log}")
     else:
         showing = next((line for line in text.splitlines() if line.startswith("WINDOW_LIFECYCLE|SHOWING|")), "")
         check(showing and "screen0_generation=1" in showing and "screen1_generation=1" in showing
