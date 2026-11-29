@@ -26,6 +26,8 @@ use od_jit::translation::{CodeDependencySpan, TranslationKey};
 use serde::{Deserialize, Serialize};
 
 pub mod calibration_report;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod m1_turbo_order;
 pub mod page_walk_compare;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod stage6_host_memory;

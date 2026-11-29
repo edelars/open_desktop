@@ -22,6 +22,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         print_usage();
         return Err("missing command".into());
     };
+    if mode == "m1-order" || mode == "m1-order-probe" {
+        return m1_order(&mode, args.collect());
+    }
     let mut input = None::<PathBuf>;
     let mut corpus_path = None::<PathBuf>;
     let mut case_list = None::<PathBuf>;
@@ -841,6 +844,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// M1-0 memory-order microbenchmark (`od_bench::m1_turbo_order`); its own arguments.
+fn m1_order(mode: &str, args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        if mode == "m1-order-probe" {
+            let case = args.first().ok_or("m1-order-probe requires a case")?;
+            std::process::exit(od_bench::m1_turbo_order::probe_child(case));
+        }
+        od_bench::m1_turbo_order::main_with_args(&args)
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    {
+        let _ = (mode, args);
+        Err("m1-order requires native Apple Silicon macOS execution".into())
+    }
+}
+
 fn write_json(
     path: Option<&PathBuf>,
     serializable: &impl serde::Serialize,
@@ -874,7 +894,7 @@ fn two_site_memory_cache_journal_path(output: &PathBuf) -> PathBuf {
 
 fn print_usage() {
     eprintln!(
-        "Usage:\n  od-bench record --case-list PATH [--output trace.json]\n  od-bench measure --trace trace.json [--process-run 1..3] [--output report.json]\n  od-bench synthetic [--process-run 1..3] [--output report.json]\n  od-bench page-walk-compare --process-run 1..3 --output report.json\n  od-bench translation-micro [--process-run 1..3] --output report.json\n  od-bench translation-hit-share [--process-run 1..3] --output report.json\n  od-bench stage6-host-memory --process-run 1..3 --output report.json\n  od-bench dispatch-cache --case-list PATH --trace trace.json --process-run 1..3 --output report.json\n  od-bench cold-first-run --case-list PATH --trace trace.json --process-run 1..3 --output report.json [--generic-register] [--relocated-s3-17-paths]\n\
+        "Usage:\n  od-bench record --case-list PATH [--output trace.json]\n  od-bench measure --trace trace.json [--process-run 1..3] [--output report.json]\n  od-bench synthetic [--process-run 1..3] [--output report.json]\n  od-bench page-walk-compare --process-run 1..3 --output report.json\n  od-bench translation-micro [--process-run 1..3] --output report.json\n  od-bench translation-hit-share [--process-run 1..3] --output report.json\n  od-bench stage6-host-memory --process-run 1..3 --output report.json\n  od-bench m1-order [--process-run 1..3] [--output report.json] [--quick] [--rounds N] [--jitter N] [--only access,rmw,cmpxchg16b,probe,litmus,litmus-mp]\n  od-bench dispatch-cache --case-list PATH --trace trace.json --process-run 1..3 --output report.json\n  od-bench cold-first-run --case-list PATH --trace trace.json --process-run 1..3 --output report.json [--generic-register] [--relocated-s3-17-paths]\n\
   od-bench cold-phases --case-list PATH --trace PATH --process-run 1..3 --output report.json [--relocated-s3-17-paths]\n\
   od-bench warm-first-run --case-list PATH --trace PATH --process-run 1..3 --output report.json [--generic-register]\n\
   od-bench warm-branch-helper --case-list PATH --trace PATH --process-run 1..3 --output report.json\n\
