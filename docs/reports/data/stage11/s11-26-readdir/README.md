@@ -31,7 +31,7 @@ Two deterministic live-enumeration seams cover races/errors that were previously
 
 The real-filesystem test `open_limit_refusals_do_not_create_or_truncate_and_recover_after_close` fills the service's 64 slots with valid `Read` handles. It then asserts `CreateNew` on an absent path and `Truncate` on a sentinel return `TooManyOpenFiles`, the new path stays absent, the sentinel bytes and length stay unchanged, all existing handles remain readable, and the tracked count remains 64. After freeing one slot, `CreateNew` succeeds and restores the count to 64; after freeing another slot, `Truncate` succeeds and restores the count to 64. `close_all` then makes original and newly acquired handles return `BadHandle`.
 
-Verification status: `cargo check -p od-host --all-targets --offline` type-checks the added test. The focused `cargo test` build was attempted but did not reach the test runner before the agreed compile resource/time cap: standard-profile `rustc` reached about 9.4 GiB RSS after 2m37s; a `codegen-units=256` retry spent four minutes rebuilding and still had not started the test process, so it was stopped. The runtime assertions are therefore **not yet confirmed**. This is a correctness-only addition; no timing matrix was rerun or updated.
+Verification status: `cargo check -p od-host --all-targets --offline` type-checks the test. The exact focused command `cargo test -p od-host --offline --lib --quiet open_limit_refusals_do_not_create_or_truncate_and_recover_after_close` passed on 2026-11-29: 1 passed, 0 failed, 809 filtered out. This confirms the runtime assertions for this regression only. It is a correctness-only addition; no timing matrix was rerun or updated, and S11-26 remains open.
 
 ## Release results
 
