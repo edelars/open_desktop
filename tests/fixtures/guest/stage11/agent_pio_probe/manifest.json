@@ -1,9 +1,9 @@
 {
-  "schema": "stage11-agent-hello-caps-pio-v1",
-  "source_revision": "b60054671bd9fa5bd1c746e9cc1f329c0439ab50",
+  "schema": "stage11-agent-caps-timesync-ack-pio-v1",
+  "source_revision": "3b868a4cfde4dbb54d2b8f82a6c227cf61cd4f87",
   "generator": "tools/build/build_stage11_agent_probe.py",
   "generation_command": "python3 tools/build/build_stage11_agent_probe.py --install-fixture",
-  "profile": "COM2 polling PIO protocol exchange: transmit HELLO seq 1, receive CAPABILITIES seq 1, store, HLT",
+  "profile": "COM2 PIO HELLO; reject bad-CRC and invalid CAPABILITIES; validate/store CAPABILITIES and TIME_SYNC; send TIME_SYNC_ACK seq 1; HLT",
   "target": "x86_64-unknown-none-elf, Long64 CPL0 firmware-board entry",
   "generation_parameters": {
     "assembly_source": "tests/fixtures/guest/stage11/agent_pio_probe/entry.S",
@@ -41,6 +41,10 @@
       "os_kind": 2,
       "build": "probe-1"
     },
+    "negative_host_frames": {
+      "bad_crc_capabilities": "CAPABILITIES with payload mutation and stale payload CRC",
+      "invalid_capabilities": "CAPABILITIES with enabled_bits outside HELLO capability_bits and valid CRCs"
+    },
     "host_response_frame": {
       "type": "CAPABILITIES",
       "seq": 1,
@@ -51,15 +55,44 @@
       "host_session_id": "0x1122334455667788"
     },
     "guest_store_gpa": "0x00800000",
-    "host_response_delivery_chunk_bytes": 5,
+    "guest_ram_records": {
+      "validation_flags": "0x00800080 (bad CRC rejected=1, invalid CAPS rejected=2, valid CAPS accepted=4)",
+      "capabilities_payload": "0x00800090 (24 bytes)",
+      "time_sync_payload": "0x008000b0 (24 bytes; fixture data only, no OS clock set)",
+      "time_sync_ack_payload": "0x008000d0 (status=2, synthetic observed_offset_ns=-250000000)"
+    },
+    "time_sync_ack": {
+      "type": "TIME_SYNC_ACK",
+      "seq": 1,
+      "status": 2,
+      "reserved": 0,
+      "synthetic_observed_offset_ns": -250000000,
+      "os_clock_modified": false
+    },
+    "time_sync_frame": {
+      "type": "TIME_SYNC",
+      "seq": 1,
+      "host_utc_ns": 1700000000000000000,
+      "host_mono_ns": 1000000000,
+      "reason": 1,
+      "reserved": 0
+    },
+    "rust_board_host_injection_order": [
+      "CAPABILITIES bad payload CRC",
+      "CAPABILITIES enabled_bits outside HELLO mask, valid CRCs",
+      "valid CAPABILITIES",
+      "TIME_SYNC"
+    ],
+    "rust_board_host_injection_bytes": 192,
+    "swift_host_path": "production AgentService through session-owned COM2 in one engine display session",
     "uart": "COM2 0x2f8..0x2ff, polling LSR at 0x2fd, 8N1 divisor 1"
   },
-  "source_sha256": "3a92d475ae5a9bdea3a5c64ea5878ee3f80d3a8885f97678e203f539202506f5",
+  "source_sha256": "6283851693c8e2f24f618613687f2442ba1389efb93c09a12a846a77a3f0e056",
   "linker_sha256": "118dbe9b130dbf4a1d2863fa6e9c6951d420434ea1b3eb2d8cea28ed0e8fc0ff",
-  "binary_sha256": "faa7f682a246c9f7064fba4666907746dca2bcb1f3321285fae7d2eeea9ab5a4",
-  "binary_bytes": 216,
-  "firmware_image_sha256": "350cbc59d939100a4b75d7c783ce0d97bab5046bd35ed0c88eff750474b9f660",
-  "firmware_image_bytes": 280,
+  "binary_sha256": "762529c6b8f844132bd9535c885cc54825990a4756b08bbf6e2b999b4ca3f985",
+  "binary_bytes": 832,
+  "firmware_image_sha256": "70dd1ab287622dca8424db3182462ca9a2b2e650e3bdf4c08ab81a9717cddb29",
+  "firmware_image_bytes": 896,
   "toolchain": {
     "clang": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
     "ld_lld": "LLD 23.1.1 (https://github.com/rust-lang/llvm-project.git 1b9c0d5ff9bbe7634aead059efe6b11a7eeba145) (compatible with GNU linkers)",

@@ -314,6 +314,14 @@ impl Machine {
         }
     }
 
+    #[cfg(test)]
+    fn bus_mut_for_test(&mut self) -> &mut MachineBus {
+        match self {
+            Machine::Bare(bus) => bus,
+            Machine::Probe(probe) => probe.bus_mut(),
+        }
+    }
+
     fn agent_channel(&self) -> Option<AgentChannel> {
         match self {
             Machine::Bare(_) => None,
@@ -1431,7 +1439,7 @@ mod tests {
     }
 
     #[test]
-    fn stage11_agent_probe_profile_steps_hello_caps_over_com2() {
+    fn stage11_agent_probe_profile_validates_caps_and_acknowledges_time_sync_over_com2() {
         const HELLO: &[u8] = &[
             0x4f, 0x44, 0x41, 0x47, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x17, 0x00,
             0x00, 0x00, 0x84, 0xa3, 0xa0, 0x7f, 0xe5, 0x63, 0xdd, 0xc3, 0x01, 0x00, 0x01, 0x00,
@@ -1444,6 +1452,31 @@ mod tests {
             0x0c, 0x00, 0x00, 0x00, 0x00, 0xf0, 0x00, 0x00, 0x3c, 0x00, 0x00, 0x00, 0x88, 0x77,
             0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
         ];
+        const INVALID_CAPABILITIES: &[u8] = &[
+            0x4f, 0x44, 0x41, 0x47, 0x01, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x00, 0x18, 0x00,
+            0x00, 0x00, 0x1c, 0x46, 0xfa, 0x30, 0x4d, 0x66, 0x76, 0x17, 0x01, 0x00, 0x00, 0x00,
+            0x1c, 0x00, 0x00, 0x00, 0x00, 0xf0, 0x00, 0x00, 0x3c, 0x00, 0x00, 0x00, 0x88, 0x77,
+            0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+        ];
+        const TIME_SYNC: &[u8] = &[
+            0x4f, 0x44, 0x41, 0x47, 0x01, 0x00, 0x10, 0x00, 0x01, 0x00, 0x00, 0x00, 0x18, 0x00,
+            0x00, 0x00, 0xc3, 0xde, 0xb7, 0xec, 0xbc, 0x71, 0x2f, 0xd7, 0x00, 0x00, 0x2a, 0x36,
+            0xfe, 0x9c, 0x97, 0x17, 0x00, 0xca, 0x9a, 0x3b, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        const TIME_SYNC_ACK: &[u8] = &[
+            0x4f, 0x44, 0x41, 0x47, 0x01, 0x00, 0x11, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0x00,
+            0x00, 0x00, 0x08, 0xf5, 0xca, 0x92, 0xf9, 0x10, 0xbd, 0x21, 0x02, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x80, 0x4d, 0x19, 0xf1, 0xff, 0xff, 0xff, 0xff,
+        ];
+
+        let mut bad_crc_capabilities = CAPABILITIES.to_vec();
+        bad_crc_capabilities[28] ^= 1;
+        let mut incoming = Vec::new();
+        incoming.extend_from_slice(&bad_crc_capabilities);
+        incoming.extend_from_slice(INVALID_CAPABILITIES);
+        incoming.extend_from_slice(CAPABILITIES);
+        incoming.extend_from_slice(TIME_SYNC);
 
         let mut session = null_mut();
         assert_eq!(
@@ -1486,61 +1519,113 @@ mod tests {
                 break;
             }
         }
+        assert_eq!(hello, HELLO, "guest must transmit the exact HELLO frame");
+
+        let mut written = usize::MAX;
         assert_eq!(
-            hello, HELLO,
-            "profile 32 must execute the real HELLO PIO fixture"
+            unsafe {
+                crate::agent_abi_v1::od_agent_channel_write_v1(
+                    channel,
+                    incoming.as_ptr(),
+                    incoming.len(),
+                    &mut written,
+                )
+            },
+            0
         );
+        assert_eq!(written, incoming.len());
 
         let mut halted = false;
-        for fragment in CAPABILITIES.chunks(5) {
-            let mut written = usize::MAX;
-            assert_eq!(
-                unsafe {
-                    crate::agent_abi_v1::od_agent_channel_write_v1(
-                        channel,
-                        fragment.as_ptr(),
-                        fragment.len(),
-                        &mut written,
-                    )
-                },
-                0
-            );
-            assert_eq!(written, fragment.len());
-            for _ in 0..8 {
-                assert_eq!(
-                    unsafe { od_display_session_step(session, 64, &mut report) },
-                    STATUS_OK
-                );
-                if report.outcome == STEP_HALTED {
-                    halted = true;
-                    break;
-                }
-                assert_eq!(report.outcome, STEP_BUDGET_EXHAUSTED);
-            }
-            if halted {
-                break;
-            }
-        }
-        for _ in 0..128 {
-            if halted {
-                break;
-            }
+        let mut guest_output = Vec::new();
+        for _ in 0..512 {
             assert_eq!(
                 unsafe { od_display_session_step(session, 64, &mut report) },
                 STATUS_OK
             );
-            halted = report.outcome == STEP_HALTED;
-            assert!(matches!(
-                report.outcome,
-                STEP_HALTED | STEP_BUDGET_EXHAUSTED
-            ));
+            if report.outcome == STEP_HALTED {
+                halted = true;
+            } else {
+                assert_eq!(report.outcome, STEP_BUDGET_EXHAUSTED);
+            }
+            let mut bytes = [0u8; 64];
+            let mut read = usize::MAX;
+            assert_eq!(
+                unsafe {
+                    crate::agent_abi_v1::od_agent_channel_read_v1(
+                        channel,
+                        bytes.as_mut_ptr(),
+                        bytes.len(),
+                        &mut read,
+                    )
+                },
+                0
+            );
+            guest_output.extend_from_slice(&bytes[..read]);
+            if halted {
+                break;
+            }
         }
-        assert!(halted, "profile 32 did not consume CAPABILITIES and halt");
+        assert!(
+            halted,
+            "guest did not validate CAPS, process TIME_SYNC, and halt"
+        );
+        assert_eq!(
+            guest_output, TIME_SYNC_ACK,
+            "guest must emit normative ACK seq 1"
+        );
         assert_eq!(
             unsafe { od_display_session_step(session, 64, &mut report) },
             STATUS_OK
         );
         assert_eq!(report.outcome, STEP_HALTED, "HLT is terminal");
+        let mut trailing = [0u8; 64];
+        let mut trailing_len = usize::MAX;
+        assert_eq!(
+            unsafe {
+                crate::agent_abi_v1::od_agent_channel_read_v1(
+                    channel,
+                    trailing.as_mut_ptr(),
+                    trailing.len(),
+                    &mut trailing_len,
+                )
+            },
+            0
+        );
+        assert_eq!(trailing_len, 0, "halted guest must not emit stale bytes");
+
+        let mut ram = [0u8; 0x60];
+        assert_eq!(
+            with_session(session, |session| {
+                for (index, byte) in ram.iter_mut().enumerate() {
+                    *byte = session
+                        .machine
+                        .bus_mut_for_test()
+                        .read_physical(
+                            GuestPhysicalAddress::new(0x0080_0080 + index as u64),
+                            AccessWidth::Byte,
+                        )
+                        .unwrap() as u8;
+                }
+                STATUS_OK
+            }),
+            STATUS_OK
+        );
+        assert_eq!(
+            &ram[..4],
+            &7u32.to_le_bytes(),
+            "bad CRC, invalid CAPS, valid CAPS"
+        );
+        assert_eq!(
+            &ram[0x10..0x28],
+            &CAPABILITIES[24..48],
+            "validated CAPS fields are stored at GPA 0x00800090"
+        );
+        assert_eq!(
+            &ram[0x30..0x48],
+            &TIME_SYNC[24..48],
+            "host clock data is stored at GPA 0x008000b0 without setting OS time"
+        );
+        assert_eq!(&ram[0x50..0x60], &TIME_SYNC_ACK[24..40]);
 
         assert_eq!(
             unsafe { crate::agent_abi_v1::od_agent_channel_release_v1(channel) },

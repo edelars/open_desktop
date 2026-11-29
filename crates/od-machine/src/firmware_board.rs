@@ -11846,6 +11846,17 @@ mod tests {
             0x0c, 0x00, 0x00, 0x00, 0x00, 0xf0, 0x00, 0x00, 0x3c, 0x00, 0x00, 0x00, 0x88, 0x77,
             0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
         ];
+        const TIME_SYNC: &[u8] = &[
+            0x4f, 0x44, 0x41, 0x47, 0x01, 0x00, 0x10, 0x00, 0x01, 0x00, 0x00, 0x00, 0x18, 0x00,
+            0x00, 0x00, 0xc3, 0xde, 0xb7, 0xec, 0xbc, 0x71, 0x2f, 0xd7, 0x00, 0x00, 0x2a, 0x36,
+            0xfe, 0x9c, 0x97, 0x17, 0x00, 0xca, 0x9a, 0x3b, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        const TIME_SYNC_ACK: &[u8] = &[
+            0x4f, 0x44, 0x41, 0x47, 0x01, 0x00, 0x11, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0x00,
+            0x00, 0x00, 0x08, 0xf5, 0xca, 0x92, 0xf9, 0x10, 0xbd, 0x21, 0x02, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x80, 0x4d, 0x19, 0xf1, 0xff, 0xff, 0xff, 0xff,
+        ];
 
         let config = FirmwareBoardConfig {
             agent_channel: true,
@@ -11874,47 +11885,64 @@ mod tests {
         );
         assert!(retired > 0, "the CPU must retire guest instructions");
 
-        // The guest waits for a host response after HELLO. Split the CAPS frame across writes and
-        // CPU quanta to exercise the UART byte stream rather than a message-oriented shortcut.
-        let waiting = board.run_boot(8).unwrap();
-        assert_eq!(waiting.exit, PagedProbeExit::BudgetExhausted);
-        for chunk in CAPABILITIES.chunks(5) {
-            assert_eq!(channel.write_to_guest(chunk), chunk.len());
-            let report = board.run_boot(16).unwrap();
-            assert!(report.com1.is_empty(), "probe must not write COM1");
-            assert_eq!(report.exit, PagedProbeExit::BudgetExhausted);
-            retired += report.retired;
+        // Fragment both host frames over the UART byte stream and instruction quanta.
+        for frame in [CAPABILITIES, TIME_SYNC] {
+            for chunk in frame.chunks(5) {
+                assert_eq!(channel.write_to_guest(chunk), chunk.len());
+                let report = board.run_boot(16).unwrap();
+                assert!(report.com1.is_empty(), "probe must not write COM1");
+                assert_eq!(report.exit, PagedProbeExit::BudgetExhausted);
+                retired += report.retired;
+            }
         }
 
         let mut halted = false;
-        for _ in 0..128 {
-            let report = board.run_boot(16).unwrap();
+        let mut guest_output = Vec::new();
+        for _ in 0..512 {
+            let report = board.run_boot(64).unwrap();
             assert!(report.com1.is_empty(), "probe must not write COM1");
             retired += report.retired;
             if report.exit == PagedProbeExit::Halted {
                 halted = true;
+            } else {
+                assert_eq!(report.exit, PagedProbeExit::BudgetExhausted);
+            }
+            let mut bytes = [0; 64];
+            let count = channel.read_from_guest(&mut bytes);
+            guest_output.extend_from_slice(&bytes[..count]);
+            if halted {
                 break;
             }
-            assert_eq!(report.exit, PagedProbeExit::BudgetExhausted);
         }
         assert!(halted, "probe did not reach HLT within bounded quanta");
         assert!(retired > 0, "the CPU must retire guest instructions");
+        assert_eq!(
+            guest_output, TIME_SYNC_ACK,
+            "guest must ACK seq 1 through COM2"
+        );
 
-        let mut stored = [0; 48];
+        let mut stored = [0; 0x60];
         board
             .bus_mut()
-            .read_flat_bytes(GuestPhysicalAddress::new(GUEST_DATA), &mut stored)
+            .read_flat_bytes(GuestPhysicalAddress::new(GUEST_DATA + 0x80), &mut stored)
             .unwrap();
         assert_eq!(
-            &stored, CAPABILITIES,
-            "guest CPU must receive the exact CAPS frame"
+            &stored[..4],
+            &4u32.to_le_bytes(),
+            "valid CAPS acceptance flag"
         );
+        assert_eq!(&stored[0x10..0x28], &CAPABILITIES[24..48]);
+        assert_eq!(&stored[0x30..0x48], &TIME_SYNC[24..48]);
+        assert_eq!(&stored[0x50..0x60], &TIME_SYNC_ACK[24..40]);
 
         assert_eq!(
             channel.stats().rx_bytes_delivered,
-            CAPABILITIES.len() as u64
+            (CAPABILITIES.len() + TIME_SYNC.len()) as u64
         );
-        assert_eq!(channel.stats().tx_bytes_accepted, HELLO.len() as u64);
+        assert_eq!(
+            channel.stats().tx_bytes_accepted,
+            (HELLO.len() + TIME_SYNC_ACK.len()) as u64
+        );
         assert!(board.uart().received_byte().is_none());
 
         let after_halt = board.run_boot(16).unwrap();
@@ -11922,7 +11950,10 @@ mod tests {
         assert!(after_halt.com1.is_empty());
         let mut stale = [0; 64];
         assert_eq!(channel.read_from_guest(&mut stale), 0);
-        assert_eq!(channel.stats().tx_bytes_accepted, HELLO.len() as u64);
+        assert_eq!(
+            channel.stats().tx_bytes_accepted,
+            (HELLO.len() + TIME_SYNC_ACK.len()) as u64
+        );
     }
 
     /// S11-21: the board's loop cycle (`pump_uart_transmit`) pumps the agent channel and samples

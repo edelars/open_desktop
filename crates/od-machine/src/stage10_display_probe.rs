@@ -206,6 +206,12 @@ impl LoadedStage10DisplayProbe {
         self.board.bus()
     }
 
+    /// Mutable bus access for bounded host-side fixture inspection and diagnostics.
+    #[doc(hidden)]
+    pub fn bus_mut(&mut self) -> &mut MachineBus {
+        self.board.bus_mut()
+    }
+
     /// Copies the current frame through `DisplayHandle::read_frame_into`.
     pub fn read_frame(&self) -> Result<(FrameInfo, Vec<u8>), DisplayReadError> {
         let display = self.board.display();

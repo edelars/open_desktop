@@ -41,7 +41,7 @@ final class AgentSessionIntegrationXCTests: XCTestCase {
         service?.machineStarted()
 
         var halted = false
-        for _ in 0..<128 {
+        for _ in 0..<512 {
             var report = od_display_step_report()
             report.abi_version = vmhost_display_abi_version_v1()
             report.struct_size = UInt32(OD_DISPLAY_STEP_REPORT_SIZE_V1)
@@ -70,6 +70,10 @@ final class AgentSessionIntegrationXCTests: XCTestCase {
             XCTAssertTrue(agent.canShutdown)
             XCTAssertEqual(agent.counters.framesSent, 2, "CAPABILITIES and immediate TIME_SYNC were sent")
             XCTAssertEqual(agent.counters.timeSyncsSent, 1)
+            XCTAssertEqual(agent.counters.timeSyncAcks, 1)
+            XCTAssertEqual(agent.counters.timeSyncUnanswered, 0)
+            XCTAssertEqual(agent.counters.lastTimeSyncStatus, 2, "probe does not set OS time")
+            XCTAssertEqual(agent.counters.lastTimeSyncOffsetNs, -250_000_000)
             XCTAssertEqual(agent.counters.bytesRefusedByChannel, 0)
         }
 

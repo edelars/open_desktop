@@ -150,11 +150,11 @@ def main() -> int:
     image_path.write_bytes(image)
 
     manifest = {
-        "schema": "stage11-agent-hello-caps-pio-v1",
+        "schema": "stage11-agent-caps-timesync-ack-pio-v1",
         "source_revision": run(["git", "rev-parse", "HEAD"], env).strip(),
         "generator": "tools/build/build_stage11_agent_probe.py",
         "generation_command": "python3 tools/build/build_stage11_agent_probe.py --install-fixture",
-        "profile": "COM2 polling PIO protocol exchange: transmit HELLO seq 1, receive CAPABILITIES seq 1, store, HLT",
+        "profile": "COM2 PIO HELLO; reject bad-CRC and invalid CAPABILITIES; validate/store CAPABILITIES and TIME_SYNC; send TIME_SYNC_ACK seq 1; HLT",
         "target": "x86_64-unknown-none-elf, Long64 CPL0 firmware-board entry",
         "generation_parameters": {
             "assembly_source": "tests/fixtures/guest/stage11/agent_pio_probe/entry.S",
@@ -189,6 +189,10 @@ def main() -> int:
                 "os_kind": 2,
                 "build": "probe-1",
             },
+            "negative_host_frames": {
+                "bad_crc_capabilities": "CAPABILITIES with payload mutation and stale payload CRC",
+                "invalid_capabilities": "CAPABILITIES with enabled_bits outside HELLO capability_bits and valid CRCs",
+            },
             "host_response_frame": {
                 "type": "CAPABILITIES",
                 "seq": 1,
@@ -199,7 +203,36 @@ def main() -> int:
                 "host_session_id": "0x1122334455667788",
             },
             "guest_store_gpa": "0x00800000",
-            "host_response_delivery_chunk_bytes": 5,
+            "guest_ram_records": {
+                "validation_flags": "0x00800080 (bad CRC rejected=1, invalid CAPS rejected=2, valid CAPS accepted=4)",
+                "capabilities_payload": "0x00800090 (24 bytes)",
+                "time_sync_payload": "0x008000b0 (24 bytes; fixture data only, no OS clock set)",
+                "time_sync_ack_payload": "0x008000d0 (status=2, synthetic observed_offset_ns=-250000000)",
+            },
+            "time_sync_ack": {
+                "type": "TIME_SYNC_ACK",
+                "seq": 1,
+                "status": 2,
+                "reserved": 0,
+                "synthetic_observed_offset_ns": -250000000,
+                "os_clock_modified": False,
+            },
+            "time_sync_frame": {
+                "type": "TIME_SYNC",
+                "seq": 1,
+                "host_utc_ns": 1700000000000000000,
+                "host_mono_ns": 1000000000,
+                "reason": 1,
+                "reserved": 0,
+            },
+            "rust_board_host_injection_order": [
+                "CAPABILITIES bad payload CRC",
+                "CAPABILITIES enabled_bits outside HELLO mask, valid CRCs",
+                "valid CAPABILITIES",
+                "TIME_SYNC",
+            ],
+            "rust_board_host_injection_bytes": 192,
+            "swift_host_path": "production AgentService through session-owned COM2 in one engine display session",
             "uart": "COM2 0x2f8..0x2ff, polling LSR at 0x2fd, 8N1 divisor 1",
         },
         "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
