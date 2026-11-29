@@ -67,6 +67,17 @@ class Stage10DisplayProbeBuilderTest(unittest.TestCase):
         with self.assertRaises(BUILDER.BuildError):
             BUILDER.build("bars", 64, 48, 0, screen1_lifecycle=True)
 
+    def test_reset_reinit_fixture_is_reproducible(self) -> None:
+        stem = f"{STEM}_two_screen_reset_reinit"
+        image, manifest = BUILDER.build("bars", 64, 48, 0, second_screen=True, reset_reinit=True)
+        self.assertEqual((FIXTURES / f"{stem}.img").read_bytes(), image)
+        self.assertEqual(json.loads((FIXTURES / f"{stem}.json").read_text()), manifest)
+        self.assertTrue(BUILDER.image_crc_is_valid(image))
+        with self.assertRaises(BUILDER.BuildError):
+            BUILDER.build("bars", 64, 48, 0, reset_reinit=True)
+        with self.assertRaises(BUILDER.BuildError):
+            BUILDER.build("bars", 64, 48, 0, second_screen=True, screen1_lifecycle=True, reset_reinit=True)
+
     def test_opt_in_handoff_minor_fixture_declares_com2_minor_and_matches_generator(self) -> None:
         stem = f"{STEM}_handoff_minor_17"
         image, manifest = BUILDER.build("bars", 64, 48, 0, handoff_minor_max=17)

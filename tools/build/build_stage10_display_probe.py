@@ -310,16 +310,24 @@ def simulate_guest_bars(width: int, height: int, seed: int) -> bytes:
 def build(
     pattern: str, width: int, height: int, seed: int, second_screen: bool = False,
     benchmark_loop: bool = False, handoff_minor_max: int = 0, screen1_lifecycle: bool = False,
+    reset_reinit: bool = False,
 ) -> tuple[bytes, dict]:
     validate_parameters(pattern, width, height, seed)
     if screen1_lifecycle and not second_screen:
         raise BuildError("screen1 lifecycle requires --second-screen")
+    if reset_reinit and (not second_screen or screen1_lifecycle):
+        raise BuildError("reset reinit requires --second-screen without --screen1-lifecycle")
     if second_screen and benchmark_loop:
         raise BuildError("the benchmark loop is single-screen only")
     table_offset = 0x200 if benchmark_loop else TABLE_OFFSET
     table_gva = LINK_BASE + table_offset
     code, retired = assemble_probe(width, height, seed, table_gva=table_gva, halt=not (second_screen or benchmark_loop),
                                    save_frame_status=second_screen, benchmark_loop=benchmark_loop)
+    if reset_reinit:
+        # Initial negotiation and guest readback precede the two screen frames.
+        code = (b"\xBE" + u32(DISPLAY_REGISTERS_BASE) + b"\xB9" + u32(1)
+                + b"\x89\x8E" + u32(0x104) + b"\x44\x8B\xAE" + u32(0x104) + code)
+        retired += 4
     if second_screen:
         checker_code, checker_retired = assemble_checker_second_screen()
         # Keep the established table address. Jump across its reserved 32-byte range to
@@ -338,6 +346,21 @@ def build(
             code += b"\x44\x8B\x76\x70"  # mov r14d, [rsi+STATUS]
             retired += 8
         code += checker_code
+        if reset_reinit:
+            # Host resets at this instruction boundary. Read reset protocol and renegotiate.
+            code += (b"\xBE" + u32(DISPLAY_REGISTERS_BASE)
+                     + b"\x8B\x5E\x40" + b"\x44\x8B\x66\x70"  # ebx/r12d: S0 width/status
+                     + b"\xBE" + u32(DISPLAY_REGISTERS_BASE + 0x300)
+                     + b"\x44\x8B\x56\x40" + b"\x44\x8B\x5E\x70"  # r10d/r11d: S1 width/status
+                     + b"\xBE" + u32(DISPLAY_REGISTERS_BASE)
+                     + b"\x44\x8B\xB6" + u32(0x104)
+                     + b"\xB9" + u32(1) + b"\x89\x8E" + u32(0x104)
+                     + b"\x44\x8B\xBE" + u32(0x104))
+            second_primary, primary_retired = assemble_probe(width, height, seed, table_gva=table_gva,
+                                                            halt=False, save_frame_status=True)
+            code += second_primary + checker_code
+            # Both helpers count a terminal HLT that is shared by the combined image.
+            retired += 11 + primary_retired + checker_retired - 2
         if screen1_lifecycle:
             # Snapshot each result in a register before proceeding to the next guest operation.
             code += b"\xB9" + u32(2) + b"\x89\x8E" + u32(0x4C)
@@ -364,6 +387,8 @@ def build(
         stem = f"{stem}_two_screen"
     if screen1_lifecycle:
         stem = f"{stem}_lifecycle"
+    if reset_reinit:
+        stem = f"{stem}_reset_reinit"
     if handoff_minor_max:
         stem = f"{stem}_handoff_minor_{handoff_minor_max}"
     manifest = {
@@ -377,6 +402,7 @@ def build(
             f"--width {width} --height {height} --seed {seed:#x} "
             f"{'--second-screen ' if second_screen else ''}{'--benchmark-loop ' if benchmark_loop else ''}"
             f"{'--screen1-lifecycle ' if screen1_lifecycle else ''}"
+            f"{'--reset-reinit ' if reset_reinit else ''}"
             f"{'--handoff-minor-max ' + str(handoff_minor_max) + ' ' if handoff_minor_max else ''}"
             f"--output-dir tests/fixtures/guest/stage10"
         ),
@@ -397,7 +423,7 @@ def build(
         "reference_frame": "bars_64x48_seed0.raw" if (pattern, width, height, seed) == ("bars", 64, 48, 0) else None,
         "expected_status_after_commit": STATUS_AFTER_COMMIT,
         "expected_status_after_frame": STATUS_AFTER_FRAME,
-        "expected_generation": 1,
+        "expected_generation": 2 if reset_reinit else 1,
         "expected_retired": retired,
         "instruction_budget": retired * BUDGET_FACTOR,
     }
@@ -414,7 +440,7 @@ def build(
             "frame_bytes": len(checker_reference),
             "expected_frame_sha256": sha256(checker_reference),
             "reference_frame": "checker_80x60_seed0x204080.raw",
-            "expected_generation": 2 if screen1_lifecycle else 1,
+            "expected_generation": 2 if (screen1_lifecycle or reset_reinit) else 1,
         }
     if screen1_lifecycle:
         manifest["screen1_lifecycle"] = {"caps_register": "r13d", "invalid_status_register": "r14d",
@@ -445,6 +471,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--seed", type=lambda text: int(text, 0), default=0)
     parser.add_argument("--second-screen", action="store_true", help="also configure and draw screen 1")
     parser.add_argument("--screen1-lifecycle", action="store_true", help="exercise screen 1 errors, disable and re-enable")
+    parser.add_argument("--reset-reinit", action="store_true", help="resume after host reset and reinitialize both screens")
     parser.add_argument("--benchmark-loop", action="store_true", help="draw once, then emit paced guest generations for S10-10")
     parser.add_argument("--handoff-minor-max", type=int, default=0,
                         help="maximum firmware handoff minor this test image accepts")
@@ -456,7 +483,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
         image, manifest = build(args.pattern, args.width, args.height, args.seed, args.second_screen,
-                                args.benchmark_loop, args.handoff_minor_max, args.screen1_lifecycle)
+                                args.benchmark_loop, args.handoff_minor_max, args.screen1_lifecycle, args.reset_reinit)
     except (BuildError, DISPLAY_PATTERN.PatternError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2

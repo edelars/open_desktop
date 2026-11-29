@@ -614,6 +614,12 @@ The evidence in this subsection records the initial raw-report-only frame encodi
 
 Проверки: `cargo test -p od-machine --offline --lib stage10_display_probe::tests` — 10/10; `python3 -m unittest tools.build.test_build_stage10_display_probe` — 15/15; `cargo check -p od-machine --offline`, `cargo fmt --all -- --check` и `git diff --check` — PASS. Сборка сообщает о двух существующих предупреждениях dead code в `page_walk.rs` и `physical_memory.rs`.
 
+### S10-15 guest reset re-init probe — 2026-11-29
+
+Отдельная fixture создаётся командой `python3 tools/build/build_stage10_display_probe.py --width 64 --height 48 --second-screen --reset-reinit --output-dir tests/fixtures/guest/stage10`. Гость включает и считывает `DRIVER_PROTOCOL = 1`, рисует оба экрана. На instruction checkpoint host вызывает настоящий `DisplayHandle::reset()` того же owner: оба reader возвращают `NoActiveMode`, поколения остаются 1, оба framebuffer содержат прежние bytes, mode counters становятся 2. Затем гость считывает `DRIVER_PROTOCOL = 0`, включает и считывает `1`, вновь задаёт оба режима и перерисовывает кадры; до нового doorbell screen 0 возвращает `NoFrame`. Оба кадра имеют generation 2, mode counter/epoch 3 и те же эталонные байты. Переход screen 1 после reset проверен по `frame_mode_epoch`; `FrameInfo` screen 0 подтверждает mode counter и валидность кадра. Профиль 16 и другие fixtures не изменены.
+
+Проверки: `cargo test -p od-machine --offline --lib stage10_display_probe::tests` — 11/11; `python3 -m unittest tools.build.test_build_stage10_display_probe` — 16/16; `cargo check -p od-machine --offline`, `cargo fmt --all -- --check` и `git diff --check` — PASS. `cargo check` сообщает два предупреждения dead code в `page_walk.rs` и `physical_memory.rs`. Независимое ревью `gpt-6.1-sol/high` 2026-11-29 — PASS. Это headless fixture; reset из `DISABLED`, guest OS/driver и product UI/transport reset не проверялись. S10-15 остаётся открытой.
+
 ## 4. Открытые ограничения
 
 - G4–G5 не приняты: S10-18…23 и соответствующие гостевые OS/display-driver критерии остаются открытыми. Наличие собственной UEFI или частичных результатов этапов 5/7/8 не является приёмкой этих gates.

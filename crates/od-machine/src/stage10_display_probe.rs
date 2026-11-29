@@ -302,6 +302,12 @@ mod tests {
     const LIFECYCLE_MANIFEST: &str = include_str!(
         "../../../tests/fixtures/guest/stage10/display_probe_bars_64x48_seed0_two_screen_lifecycle.json"
     );
+    const RESET_IMAGE: &[u8] = include_bytes!(
+        "../../../tests/fixtures/guest/stage10/display_probe_bars_64x48_seed0_two_screen_reset_reinit.img"
+    );
+    const RESET_MANIFEST: &str = include_str!(
+        "../../../tests/fixtures/guest/stage10/display_probe_bars_64x48_seed0_two_screen_reset_reinit.json"
+    );
 
     fn manifest() -> Value {
         serde_json::from_str(MANIFEST).unwrap()
@@ -464,6 +470,106 @@ mod tests {
         assert_eq!(step.outcome, Stage10ProbeOutcome::Halted, "{step:?}");
         assert_eq!(probe.board.state().gpr[Register::R13 as usize] & 8, 0);
         assert!(probe.display().second_screen_state().is_none());
+    }
+
+    #[test]
+    fn guest_reinitializes_both_screens_after_host_reset() {
+        use crate::physical_memory::GuestPhysicalAddress;
+        let manifest: Value = serde_json::from_str(RESET_MANIFEST).unwrap();
+        assert_eq!(manifest["image_sha256"], hex(&sha256(RESET_IMAGE)));
+        let mut probe = load_stage10_display_probe_with_second_screen(RESET_IMAGE, true).unwrap();
+        let step = probe.step(73_297).unwrap();
+        assert_eq!(
+            step.outcome,
+            Stage10ProbeOutcome::BudgetExhausted,
+            "{step:?}"
+        );
+        assert_eq!(probe.board.state().gpr[Register::R13 as usize], 1);
+        let (first0, pixels0) = probe.read_frame().unwrap();
+        let (first1, pixels1) = probe.read_second_frame().unwrap();
+        assert_eq!((first0.generation, first1.generation), (1, 1));
+        assert_eq!(sha256(&pixels0), sha256(REFERENCE));
+        assert_eq!(sha256(&pixels1), sha256(SECOND_REFERENCE));
+        let handle = probe.display();
+        handle.reset();
+        assert_eq!(
+            probe.read_frame().unwrap_err(),
+            DisplayReadError::NoActiveMode
+        );
+        assert_eq!(
+            probe.read_second_frame().unwrap_err(),
+            DisplayReadError::NoActiveMode
+        );
+        assert_eq!(handle.frame_generation(), 1);
+        let reset1 = handle.second_screen_state().unwrap();
+        assert_eq!(reset1.generation, 1);
+        assert!(!reset1.disabled);
+        assert_eq!(handle.mode_change_count(), 2);
+        assert_eq!(reset1.mode_change_count, 2);
+        let mut backing0 = vec![0; pixels0.len()];
+        let mut backing1 = vec![0; pixels1.len()];
+        probe
+            .bus()
+            .read_framebuffer_bytes(GuestPhysicalAddress::new(0xF800_0000), &mut backing0)
+            .unwrap();
+        probe
+            .bus()
+            .read_framebuffer_bytes(GuestPhysicalAddress::new(0xF400_0000), &mut backing1)
+            .unwrap();
+        assert_eq!(backing0, pixels0);
+        assert_eq!(backing1, pixels1);
+        let step = probe.step(11).unwrap();
+        assert_eq!(
+            step.outcome,
+            Stage10ProbeOutcome::BudgetExhausted,
+            "{step:?}"
+        );
+        for reg in [Register::Rbx, Register::R12, Register::R10, Register::R11] {
+            assert_eq!(
+                probe.board.state().gpr[reg as usize],
+                0,
+                "guest-read reset width/status: {reg:?}"
+            );
+        }
+        assert_eq!(
+            probe.board.state().gpr[Register::R14 as usize],
+            0,
+            "guest-read protocol after reset"
+        );
+        assert_eq!(
+            probe.board.state().gpr[Register::R15 as usize],
+            1,
+            "guest-read renegotiated protocol"
+        );
+        let step = probe.step(8).unwrap();
+        assert_eq!(
+            step.outcome,
+            Stage10ProbeOutcome::BudgetExhausted,
+            "{step:?}"
+        );
+        assert_eq!(probe.read_frame().unwrap_err(), DisplayReadError::NoFrame);
+        assert_eq!(
+            probe.read_second_frame().unwrap_err(),
+            DisplayReadError::NoActiveMode
+        );
+        let step = probe.step(200_000).unwrap();
+        assert_eq!(step.outcome, Stage10ProbeOutcome::Halted, "{step:?}");
+        let (second0, pixels0_after) = probe.read_frame().unwrap();
+        let (second1, pixels1_after) = probe.read_second_frame().unwrap();
+        assert_eq!((second0.generation, second1.generation), (2, 2));
+        assert_eq!(
+            (second0.mode_change_count, second1.mode_change_count),
+            (3, 3)
+        );
+        assert_eq!(handle.mode_change_count(), 3);
+        let state1 = handle.second_screen_state().unwrap();
+        assert_eq!((state1.mode_change_count, state1.frame_mode_epoch), (3, 3));
+        assert_eq!(pixels0_after, pixels0);
+        assert_eq!(pixels1_after, pixels1);
+        assert_eq!(
+            probe.report().retired,
+            number(&manifest, "expected_retired")
+        );
     }
 
     fn number(manifest: &Value, key: &str) -> u64 {
