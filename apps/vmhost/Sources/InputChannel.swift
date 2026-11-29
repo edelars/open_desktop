@@ -138,6 +138,7 @@ final class InputHostChannel {
                       serviceOwner: () -> Bool, pauseWhen: () -> Bool = { false }) {
         guard enabled else { return }
         while let head = queue.records.first {
+            guard !pauseWhen() else { return }
             switch submit(head, mode()) {
             case .accepted, .discard:
                 _ = queue.pop()
@@ -151,6 +152,7 @@ final class InputHostChannel {
                 while attempts < 8 {
                     attempts += 1
                     guard serviceOwner() else { return }
+                    guard !pauseWhen() else { return }
                     switch submit(head, mode()) {
                     case .accepted, .discard:
                         _ = queue.pop()

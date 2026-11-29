@@ -37,10 +37,11 @@ struct ControlV2Options {
     let agentTestFD: Int32?
     let agentTestShutdownTimeoutMs: UInt32?
     let firmwareOwnerTestImagePath: String?
+    let firmwareOwnerConInTest: Bool
     let stage11AgentProbeTest: Bool
 
     static let usage = "usage: od-vmhost --control-v2 --socket-fd FD --bundle PATH [--display-fd FD] [--input-fd FD] "
-        + "[--input-version 1|2] [--firmware-owner-test-image PATH] [--stage11-agent-probe-test] "
+        + "[--input-version 1|2] [--firmware-owner-test-image PATH [--firmware-owner-conin-test]] [--stage11-agent-probe-test] "
         + "[--agent-test-inject FD [--agent-test-shutdown-timeout-ms MS]]"
 
     /// Returns nil when `--control-v2` is absent. Any other problem is a usage error (exit status 2, no frames).
@@ -54,6 +55,7 @@ struct ControlV2Options {
         var agentTestFD: Int32?
         var agentTestShutdownTimeoutMs: UInt32?
         var firmwareOwnerTestImagePath: String?
+        var firmwareOwnerConInTest = false
         var stage11AgentProbeTest = false
         var sawFlag = false
         var index = 0
@@ -68,6 +70,12 @@ struct ControlV2Options {
             if name == "--stage11-agent-probe-test" {
                 guard !stage11AgentProbeTest else { throw ControlV2UsageError(message: usage) }
                 stage11AgentProbeTest = true
+                index += 1
+                continue
+            }
+            if name == "--firmware-owner-conin-test" {
+                guard !firmwareOwnerConInTest else { throw ControlV2UsageError(message: usage) }
+                firmwareOwnerConInTest = true
                 index += 1
                 continue
             }
@@ -111,6 +119,8 @@ struct ControlV2Options {
                   info.st_size > 0, info.st_size <= 4 * 1024 * 1024 else {
                 throw ControlV2UsageError(message: "--firmware-owner-test-image must be a non-empty file no larger than 4 MiB")
             }
+        } else if firmwareOwnerConInTest {
+            throw ControlV2UsageError(message: "--firmware-owner-conin-test requires --firmware-owner-test-image")
         }
         let descriptors = [socketFD] + [displayFD, inputFD, agentTestFD].compactMap { $0 }
         guard Set(descriptors).count == descriptors.count else {
@@ -133,6 +143,7 @@ struct ControlV2Options {
                                 inputVersion: inputVersion, agentTestFD: agentTestFD,
                                 agentTestShutdownTimeoutMs: agentTestShutdownTimeoutMs,
                                 firmwareOwnerTestImagePath: firmwareOwnerTestImagePath,
+                                firmwareOwnerConInTest: firmwareOwnerConInTest,
                                 stage11AgentProbeTest: stage11AgentProbeTest)
     }
 
@@ -221,6 +232,7 @@ final class DisplayProfileRunner: ProfileRunner, SessionAgentChannelProvider {
 
     private let displayFD: Int32?
     private let firmwareOwnerTestImagePath: String?
+    private let firmwareOwnerConInTest: Bool
     private let stage11AgentProbeTest: Bool
     private var link: Link
     private var helloBuffer: [UInt8] = []
@@ -241,9 +253,11 @@ final class DisplayProfileRunner: ProfileRunner, SessionAgentChannelProvider {
     private(set) var pollCount: UInt64 = 0
     private(set) var framesPublished: UInt64 = 0
 
-    init(displayFD: Int32?, firmwareOwnerTestImagePath: String? = nil, stage11AgentProbeTest: Bool = false) throws {
+    init(displayFD: Int32?, firmwareOwnerTestImagePath: String? = nil, firmwareOwnerConInTest: Bool = false,
+         stage11AgentProbeTest: Bool = false) throws {
         self.displayFD = displayFD
         self.firmwareOwnerTestImagePath = firmwareOwnerTestImagePath
+        self.firmwareOwnerConInTest = firmwareOwnerConInTest
         self.stage11AgentProbeTest = stage11AgentProbeTest
         link = displayFD == nil ? .none : .awaitingHello
         if let displayFD {
@@ -267,7 +281,8 @@ final class DisplayProfileRunner: ProfileRunner, SessionAgentChannelProvider {
             }
             let owner = FirmwareInputOwner()
             do {
-                try owner.start(imagePath: imagePath, withXHCI: true, primeQueueFull: false)
+                try owner.start(imagePath: imagePath, withXHCI: true, primeQueueFull: false,
+                                conInProbe: firmwareOwnerConInTest)
                 guard let mode = owner.currentModeSnapshot() else {
                     throw FrameTransportError.hostRefusal("firmware-owner test profile has no active display mode")
                 }
@@ -354,6 +369,9 @@ final class DisplayProfileRunner: ProfileRunner, SessionAgentChannelProvider {
         writers = []
         closeLink()
         if let inputOwner {
+            if firmwareOwnerConInTest, !inputOwner.conInComplete {
+                throw FrameTransportError.hostRefusal("firmware-owner ConIn fixture stopped before verified UP")
+            }
             let usages = acceptedKeyboardUsageEvidence.joined(separator: ",")
             fputs("od-vmhost: control-v2: firmware-owner test stopped acceptedInput=\(inputOwner.accepted) keyboardUsages=\(usages) keyboardUsageOverflow=\(keyboardUsageEvidenceOverflow)\n", stderr)
             try inputOwner.closeChecked()
@@ -403,6 +421,18 @@ final class DisplayProfileRunner: ProfileRunner, SessionAgentChannelProvider {
                   let mode = inputOwner.currentModeSnapshot(), mode.modeChangeCount > 0 else { return }
             let frameInfo = try inputOwner.displayInfoForHost()
             guard frameInfo.frame_generation > 0 else { return }
+            if firmwareOwnerConInTest, inputOwner.pendingConInDown != nil {
+                try inputOwner.publishPendingConInStage { stageMode in
+                    let published = try writer.publishFrame(mode: stageMode) { destination, length, info in
+                        inputOwner.readFrameInto(destination, length, &info)
+                    }
+                    try writer.flush(fd: displayFD)
+                    guard published else { return nil }
+                    self.lastOwnerFrameGeneration = stageMode.generation
+                    self.framesPublished += 1
+                    return stageMode.generation
+                }
+            }
             if frameInfo.frame_generation != lastOwnerFrameGeneration {
                 var odMode = od_display_mode()
                 odMode.abi_version = vmhost_display_abi_version_v1()
@@ -631,6 +661,7 @@ final class DisplayProfileRunner: ProfileRunner, SessionAgentChannelProvider {
     }
 
     var hasInputOwner: Bool { inputOwner != nil }
+    var pauseOwnerInputDrain: Bool { firmwareOwnerConInTest && inputOwner?.pendingConInDown != nil }
 
     func submitOwnerInput(_ record: InputRecord, mode: InputDisplayMode?) -> InputHostChannel.OwnerDisposition {
         guard let inputOwner else { return .discard }
@@ -695,6 +726,7 @@ enum ControlV2Host {
         do {
             runner = try DisplayProfileRunner(displayFD: options.displayFD,
                                               firmwareOwnerTestImagePath: options.firmwareOwnerTestImagePath,
+                                              firmwareOwnerConInTest: options.firmwareOwnerConInTest,
                                               stage11AgentProbeTest: options.stage11AgentProbeTest)
             input = try options.inputFD.map { try InputHostChannel(fd: $0, trace: false, protocolVersion: options.inputVersion) }
         } catch {
@@ -818,7 +850,8 @@ final class ControlV2Connection {
                 if runner.hasInputOwner {
                     input.drainToOwner(enabled: lifecycle.state == .running, mode: { runner.currentInputMode() },
                                        submit: { runner.submitOwnerInput($0, mode: $1) },
-                                       serviceOwner: { runner.serviceOwnerSafePoint() })
+                                       serviceOwner: { runner.serviceOwnerSafePoint() },
+                                       pauseWhen: { runner.pauseOwnerInputDrain })
                 }
             }
             if let displayIndex { runner.serviceDisplay(revents: descriptors[displayIndex].revents) }

@@ -267,6 +267,14 @@ final class FirmwareInputOwner {
     }
 
     func publishPendingConInStage(on stream: OwnerFrameStream) throws {
+        try publishPendingConInStage { mode in
+            try DisplaySmoke.publishOwnerFrame(stream: stream, mode: mode, read: self.readFrameInto)
+        }
+    }
+
+    /// Verifies the executing guest's next ConIn stage and publishes it through the caller's existing ODFT writer.
+    /// Keeping the writer at the caller lets the ControlV2 profile share its regular persistent frame connection.
+    func publishPendingConInStage(publish: (od_display_mode) throws -> UInt64?) throws {
         guard conInProbe, let down = pendingConInDown else { return }
         guard let confirmedConInStage, (down && confirmedConInStage == .ready) || (!down && confirmedConInStage == .down) else {
             throw InputChannelHostError.setup("unexpected ConIn keyboard edge ordering")
@@ -285,7 +293,7 @@ final class FirmwareInputOwner {
         mode.flags = vmhost_display_mode_flag_active()
         mode.generation = next.info.frame_generation
         mode.mode_change_count = next.info.mode_epoch
-        let published = try DisplaySmoke.publishOwnerFrame(stream: stream, mode: mode, read: readFrameInto)
+        let published = try publish(mode)
         guard published == next.info.frame_generation else {
             throw InputChannelHostError.setup("ConIn \(label) frame generation was not published")
         }

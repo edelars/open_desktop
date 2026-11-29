@@ -67,6 +67,21 @@ final class InputTransportV2XCTests: XCTestCase {
         guard case let .usage(queuedUp) = host.queue.records[0] else { return XCTFail("queued input head is not UP") }
         XCTAssertFalse(queuedUp.down)
 
+        let pendingHead = host.queue.records
+        var safePointCalls = 0
+        for _ in 0..<2 {
+            host.drainToOwner(mode: { nil }, submit: { record, _ in
+                submitted.append(record)
+                return .accepted
+            }, serviceOwner: {
+                safePointCalls += 1
+                return true
+            }, pauseWhen: { pendingOwnerFrame })
+        }
+        XCTAssertEqual(submitted.count, 2, "pending DOWN prevents submitting UP on later drains")
+        XCTAssertEqual(safePointCalls, 0)
+        XCTAssertEqual(host.queue.records, pendingHead, "the exact UP head remains until DOWN publication completes")
+
         pendingOwnerFrame = false
         host.drainToOwner(mode: { nil }, submit: { record, _ in submitted.append(record); return .accepted },
                           serviceOwner: { true })
