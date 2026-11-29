@@ -126,10 +126,10 @@ Kind — значение из таблицы; остальные значени
 
 | Смещение | Байт | Поле | Значения |
 |---:|---:|---|---|
-| 0 | 4 | `machine_profile` | `1` — `display-test-pattern`, `4` — `display-two-screens-test` (номера профилей [display ABI](../../include/open_desktop/display_abi_v1.h); оба test-only, без гостя). Профиль 2 (probe) добавляется только после принятия S10-08/S10-09 |
+| 0 | 4 | `machine_profile` | `1` — `display-test-pattern`, `4` — `display-two-screens-test`, `8` — `display-agent-session-test` (профили [display ABI](../../include/open_desktop/display_abi_v1.h); test-only). Профиль 8 включает session-owned COM2, но его probe не подтверждает guest PIO или agent HELLO. Профиль 2 (probe) не используется через CONFIGURE |
 | 4 | 4 | `memory_mib` | 256–65536 |
-| 8 | 2 | `vcpu_count` | 1–32; для профилей `1` и `4` ровно `1` |
-| 10 | 2 | `display_screens` | 1–2; для профиля `1` — `1`, для профиля `4` — `2` |
+| 8 | 2 | `vcpu_count` | 1–32; для профилей `1`, `4` и `8` ровно `1` |
+| 10 | 2 | `display_screens` | 1–2; для профилей `1` и `8` — `1`, для профиля `4` — `2` |
 | 12 | 1 | `network` | `0` — `none`, `1` — `nat` |
 | 13 | 1 | `audio` | `0` или `1` |
 | 14 | 1 | `clipboard_sync` | `0` или `1` |

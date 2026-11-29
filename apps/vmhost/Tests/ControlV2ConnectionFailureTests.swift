@@ -170,6 +170,50 @@ final class ControlV2ConnectionFailureXCTests: XCTestCase {
         XCTAssertFalse(runner.isPolling)
     }
 
+    func testControlV2Profile8UsesSessionCOM2AndKeepsShutdownUnsupportedWithoutGuestHello() throws {
+        let control = try socketPair()
+        defer { Darwin.close(control.1) }
+        var controlHostFD = control.0
+        defer { if controlHostFD >= 0 { Darwin.close(controlHostFD) } }
+
+        let runner = try DisplayProfileRunner(displayFD: nil)
+        defer { runner.teardown() }
+        let lifecycle = Lifecycle(runner: runner, lockFailure: nil, hostMemoryBytes: 64 << 30)
+        let connection = ControlV2Connection(fd: controlHostFD, lifecycle: lifecycle, runner: runner, input: nil,
+                                             agent: nil, agentChannel: nil)
+        let reader = ControlV2FrameReader(fd: control.1)
+        send(ControlV2Frame(request: .hello, requestID: 0), to: control.1)
+        send(ControlV2Frame(request: .configure(ControlV2Configure(machineProfile: 8, displayScreens: 1)), requestID: 1),
+             to: control.1)
+        send(ControlV2Frame(request: .start(operationID: 0), requestID: 2), to: control.1)
+        send(ControlV2Frame(request: .query, requestID: 3), to: control.1)
+        send(ControlV2Frame(request: .shutdown(operationID: 0), requestID: 4), to: control.1)
+        send(ControlV2Frame(request: .stop(operationID: 0), requestID: 5), to: control.1)
+        XCTAssertEqual(shutdown(control.1, SHUT_WR), 0)
+
+        XCTAssertEqual(connection.run(), VMHostExitStatus.ok)
+        XCTAssertEqual(try responses(1, from: reader), [.ready(profile: 2)])
+        XCTAssertEqual(try responses(1, from: reader),
+                       [.ack(ControlV2Ack(ackedKind: ControlV2Kind.configure.rawValue, state: 1))])
+        XCTAssertEqual(try responses(2, from: reader), [
+            .stateChanged(from: 1, to: 2, reason: 1),
+            .ack(ControlV2Ack(ackedKind: ControlV2Kind.start.rawValue, state: 2)),
+        ])
+        XCTAssertEqual(try responses(1, from: reader), [.state(ControlV2StateReport(state: 2, flags: ControlV2StateReport.flagConfigured, lastReason: 1))])
+        guard case .error(let noAgent) = try responses(1, from: reader).first else {
+            return XCTFail("a display test probe without guest HELLO must not claim an agent")
+        }
+        XCTAssertEqual(noAgent.code, ControlV2ErrorCode.unsupportedNoAgent.rawValue)
+        XCTAssertEqual(try responses(2, from: reader), [
+            .stateChanged(from: 2, to: 1, reason: 1),
+            .ack(ControlV2Ack(ackedKind: ControlV2Kind.stop.rawValue, state: 1)),
+        ])
+        XCTAssertFalse(runner.isPolling)
+        Darwin.close(controlHostFD)
+        controlHostFD = -1
+        XCTAssertNil(try reader.nextFrame(deadlineNs: DispatchTime.now().uptimeNanoseconds + 1_000_000_000))
+    }
+
     private func assertRuntimeAgentABIFailure(_ operation: AgentChannelABIOperation) throws {
         let control = try socketPair()
         let agentSocket = try socketPair()

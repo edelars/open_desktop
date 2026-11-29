@@ -565,10 +565,10 @@ public struct ControlV2Configure: Equatable {
         func config(_ offset: Int, _ what: String) -> ControlV2ValueError {
             ControlV2ValueError(.invalidConfig, aux0: UInt64(offset), detail: what)
         }
-        guard machineProfile == 1 || machineProfile == 4 else { return config(0, "machine_profile") }
+        guard machineProfile == 1 || machineProfile == 4 || machineProfile == 8 else { return config(0, "machine_profile") }
         guard (256...65_536).contains(memoryMiB) else { return config(4, "memory_mib") }
         guard (1...32).contains(vcpuCount), vcpuCount == 1 else { return config(8, "vcpu_count") }
-        let expectedScreens: UInt16 = machineProfile == 1 ? 1 : 2
+        let expectedScreens: UInt16 = machineProfile == 4 ? 2 : 1
         guard displayScreens == expectedScreens else { return config(10, "display_screens") }
         guard network <= 1 else { return config(12, "network") }
         guard audio <= 1 else { return config(13, "audio") }

@@ -153,9 +153,9 @@ func queueChangedProfileModes(_ modes: [DisplayProfileModeSnapshot], writers: [F
     }
 }
 
-/// A display session of a test-only profile (1 or 4), stepped by `pollOnce` and published through the frame transport writer
+/// A display session of a test-only profile (1, 4 or opt-in 8), stepped by `pollOnce` and published through the frame transport writer
 /// (FrameTransport.swift as it is). Without `--display-fd` the session is stepped and counted, and nothing is published.
-final class DisplayProfileRunner: ProfileRunner {
+final class DisplayProfileRunner: ProfileRunner, SessionAgentChannelProvider {
     private enum Link { case none, awaitingHello, streaming, closed }
 
     private let displayFD: Int32?
@@ -190,11 +190,17 @@ final class DisplayProfileRunner: ProfileRunner {
     // MARK: ProfileRunner
 
     func start(profile: UInt32, screens: Int) throws {
+        let expectedScreens = profile == OD_DISPLAY_PROFILE_TWO_SCREENS_TEST.rawValue ? 2 : 1
+        guard profile == OD_DISPLAY_PROFILE_TEST_PATTERN.rawValue ||
+                profile == OD_DISPLAY_PROFILE_TWO_SCREENS_TEST.rawValue ||
+                profile == OD_DISPLAY_PROFILE_STAGE11_AGENT_SESSION_TEST.rawValue,
+              screens == expectedScreens else {
+            throw FrameTransportError.hostRefusal("unsupported test-only display profile/screens")
+        }
         var config = od_display_session_config()
         config.abi_version = vmhost_display_abi_version_v1()
         config.struct_size = UInt32(OD_DISPLAY_SESSION_CONFIG_SIZE_V1)
-        config.profile = profile == OD_DISPLAY_PROFILE_TWO_SCREENS_TEST.rawValue
-            ? OD_DISPLAY_PROFILE_TWO_SCREENS_TEST.rawValue : OD_DISPLAY_PROFILE_TEST_PATTERN.rawValue
+        config.profile = profile
         var created: OpaquePointer?
         let status = od_display_session_create(&config, &created)
         guard status == OD_DISPLAY_STATUS_OK.rawValue, let created else {
@@ -204,11 +210,8 @@ final class DisplayProfileRunner: ProfileRunner {
         if displayFD != nil {
             do {
                 // Section 11.3 of the frame transport: one object per screen, all created before the first ANNOUNCE.
-                // Screen 0 of a test-only profile always has a mode; a screen without one (screen 1) is not a refusal: its object
-                // gets the device limits and its window shows "no signal" (DISPLAY_DEVICE.md 16.2).
-                guard try DisplaySmoke.screenMode(created, screen: 0).flags & vmhost_display_mode_flag_active() != 0 else {
-                    throw FrameTransportError.hostRefusal("test pattern profile has no active mode")
-                }
+                // The profile-8 guest has no mode until it runs; writerLimits uses the device bounds and MODE reports
+                // inactive, so the viewer remains in its normal no-signal state until the guest programs a mode.
                 built = try DisplaySmoke.makeWriters(session: created, screens: screens, queue: NotificationQueue())
             } catch {
                 _ = od_display_session_destroy(created)
@@ -231,6 +234,13 @@ final class DisplayProfileRunner: ProfileRunner {
     }
 
     func pause() { isPolling = false }
+
+    func makeSessionAgentChannel() throws -> AgentByteChannel {
+        guard let session else {
+            throw AgentChannelABIError(function: "profile 8 session is unavailable", status: UInt32(OD_AGENT_STATUS_INVALID_HANDLE.rawValue))
+        }
+        return try SessionAgentChannel.acquire(session: session)
+    }
 
     func resume(reason: ControlV2Reason) {
         // The guest clock is corrected by the agent link (TIME_SYNC reason 2, S11-22); these profiles have no guest clock.
@@ -530,7 +540,8 @@ enum ControlV2Host {
             lockFailure = .io(EIO)
         }
         let lifecycle = Lifecycle(runner: runner, lockFailure: lockFailure, hostMemoryBytes: physicalMemoryBytes(),
-                                  bundlePath: options.bundlePath)
+                                  bundlePath: options.bundlePath, hasDetachedAgentInjection: options.agentTestFD != nil,
+                                  agentConfiguration: agentConfiguration)
         let connection = ControlV2Connection(fd: socketFD, lifecycle: lifecycle, runner: runner, input: input,
                                              agent: nil, agentChannel: nil, startupAgentFactory: agentFactory,
                                              startupAgentFD: options.agentTestFD, agentConfiguration: agentConfiguration)
@@ -645,13 +656,20 @@ final class ControlV2Connection {
     private func finish(_ status: Int32) -> Int32 {
         _ = flushOutput(now: monotonicNs(), final: true)
         decoder.discard()
+        var finalStatus = status
+        do {
+            try lifecycle.closeAgent()
+        } catch {
+            fputs("od-vmhost: control-v2: agent channel release: \(error)\n", stderr)
+            finalStatus = VMHostExitStatus.failed
+        }
         agentChannel?.close()
         agentChannel = nil
         if let startupAgentFD {
             Darwin.close(startupAgentFD)
             self.startupAgentFD = nil
         }
-        return status
+        return finalStatus
     }
 
     // MARK: requests
@@ -828,7 +846,7 @@ final class ControlV2Connection {
     /// The agent service (S11-22): reads the channel, answers, runs its timers; a shutdown outcome becomes the answer of the
     /// `SHUTDOWN` in flight. A failure of the channel ABI is a host failure (`failed`, status 6), not a guest error.
     private func serviceAgent() {
-        guard exitStatus == nil, let agent else { return }
+        guard exitStatus == nil, let agent = lifecycle.activeAgentService ?? agent else { return }
         do {
             for outcome in try agent.service() {
                 let output = lifecycle.agentShutdownFinished(outcome)

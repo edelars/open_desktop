@@ -8,16 +8,27 @@ import ODShared
 // the table "state x operation", the order of checks, request IDs and the replay ring, ATTACH_RESOURCE checks. The profile is a
 // fake runner: no display session, no sockets. Run with `swift test --filter LifecycleXCTests` from apps/.
 
+private final class LifecycleTimeline { var events: [String] = [] }
+
 private final class FakeRunner: ProfileRunner {
     var calls: [String] = []
     var failStart = false
     var failStop = false
+    let timeline = LifecycleTimeline()
+    private(set) var sessionAgentChannel = FakeSessionAgentChannel()
 
     struct Failure: Error {}
 
     func start(profile: UInt32, screens: Int) throws {
         calls.append("start(\(profile),\(screens))")
+        timeline.events.append("start(\(profile),\(screens))")
         if failStart { throw Failure() }
+    }
+
+    func makeSessionAgentChannel() throws -> AgentByteChannel {
+        timeline.events.append("acquire")
+        sessionAgentChannel.timeline = timeline
+        return sessionAgentChannel
     }
 
     func pause() { calls.append("pause") }
@@ -25,9 +36,19 @@ private final class FakeRunner: ProfileRunner {
 
     func stop() throws {
         calls.append("stop")
+        timeline.events.append("stop")
         if failStop { throw Failure() }
     }
 }
+
+private final class FakeSessionAgentChannel: AgentByteChannel, AgentChannelReference {
+    var timeline = LifecycleTimeline()
+    func readFromGuest(maxCount: Int) throws -> [UInt8] { [] }
+    func writeToGuest(_ bytes: [UInt8]) throws -> Int { bytes.count }
+    func close() throws { timeline.events.append("release") }
+}
+
+extension FakeRunner: SessionAgentChannelProvider {}
 
 private final class FakeAgent: GuestAgentLink {
     var canShutdown = true
@@ -206,6 +227,32 @@ final class LifecycleXCTests: XCTestCase {
         XCTAssertEqual(report.code, ControlV2ErrorCode.hostFailure.rawValue)
         XCTAssertTrue(report.fatal)
         XCTAssertEqual(lifecycle.state, .failed)
+    }
+
+    func testProfile8AcquiresOwnedAgentChannelOnStartAndReleasesBeforeDestroy() throws {
+        let runner = FakeRunner()
+        let lifecycle = Lifecycle(runner: runner, lockFailure: nil, hostMemoryBytes: 64 << 30)
+        let id = try ready(lifecycle, configuration: ControlV2Configure(machineProfile: 8, displayScreens: 1))
+        XCTAssertEqual(runner.timeline.events, [])
+        let started = try send(lifecycle, .start(operationID: 0), id: id)
+        XCTAssertEqual(try responses(started).first, .stateChanged(from: 1, to: 2, reason: 1))
+        XCTAssertEqual(runner.timeline.events, ["start(8,1)", "acquire"])
+        // The test-only profile has no guest HELLO, so START does not pretend an agent is present.
+        let shutdown = try send(lifecycle, .shutdown(operationID: 0), id: id + 1)
+        XCTAssertEqual(try error(shutdown).code, ControlV2ErrorCode.unsupportedNoAgent.rawValue)
+        _ = try send(lifecycle, .stop(operationID: 0), id: id + 2)
+        XCTAssertEqual(runner.timeline.events, ["start(8,1)", "acquire", "release", "stop"])
+    }
+
+    func testProfile8RejectsDetachedAgentInjectionBeforeCreatingSession() throws {
+        let runner = FakeRunner()
+        let lifecycle = Lifecycle(runner: runner, lockFailure: nil, hostMemoryBytes: 64 << 30,
+                                  hasDetachedAgentInjection: true)
+        let id = try ready(lifecycle, configuration: ControlV2Configure(machineProfile: 8, displayScreens: 1))
+        let output = try send(lifecycle, .start(operationID: 0), id: id)
+        XCTAssertEqual(try error(output).code, ControlV2ErrorCode.unsupported.rawValue)
+        XCTAssertTrue(runner.calls.isEmpty)
+        XCTAssertTrue(runner.timeline.events.isEmpty)
     }
 
     func testRequestIDsReplayConflictStaleAndSkip() throws {

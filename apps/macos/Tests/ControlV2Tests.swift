@@ -72,6 +72,7 @@ final class ControlV2XCTests: XCTestCase {
         }
         XCTAssertNil(ControlV2Configure().validate())
         XCTAssertNil(ControlV2Configure(machineProfile: 4, displayScreens: 2).validate())
+        XCTAssertNil(ControlV2Configure(machineProfile: 8, displayScreens: 1).validate())
         XCTAssertTrue(code(ControlV2Configure(machineProfile: 2))! == (.invalidConfig, 0))
         XCTAssertTrue(code(ControlV2Configure(memoryMiB: 255))! == (.invalidConfig, 4))
         XCTAssertTrue(code(ControlV2Configure(memoryMiB: 65_537))! == (.invalidConfig, 4))
@@ -79,6 +80,7 @@ final class ControlV2XCTests: XCTestCase {
         XCTAssertTrue(code(ControlV2Configure(vcpuCount: 2))! == (.invalidConfig, 8))
         XCTAssertTrue(code(ControlV2Configure(machineProfile: 1, displayScreens: 2))! == (.invalidConfig, 10))
         XCTAssertTrue(code(ControlV2Configure(machineProfile: 4, displayScreens: 1))! == (.invalidConfig, 10))
+        XCTAssertTrue(code(ControlV2Configure(machineProfile: 8, displayScreens: 2))! == (.invalidConfig, 10))
         XCTAssertTrue(code(ControlV2Configure(network: 2))! == (.invalidConfig, 12))
         XCTAssertTrue(code(ControlV2Configure(bootMedia: 2))! == (.invalidConfig, 15))
         // Disk slots: names are `invalid_name` at the offset of the name field, the rest `invalid_config`.

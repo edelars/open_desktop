@@ -25,6 +25,70 @@ protocol AgentByteChannel: AnyObject {
     func writeToGuest(_ bytes: [UInt8]) throws -> Int
 }
 
+/// A channel backed by an owned session handle. The session owner must release this reference before destroying the session.
+protocol AgentChannelReference: AnyObject {
+    func close() throws
+}
+
+/// A session-owned COM2 reference acquired from the display-session ABI. This is the normal profile-8 path; unlike
+/// `TestAgentChannel`, it has no socket, test creation, injection, or drain operations.
+final class SessionAgentChannel: AgentByteChannel, AgentChannelReference {
+    private var handle: OpaquePointer?
+
+    init(handle: OpaquePointer) { self.handle = handle }
+
+    static func acquire(session: OpaquePointer) throws -> SessionAgentChannel {
+        var acquired: OpaquePointer?
+        let status = od_display_session_agent_channel_v1(session, &acquired)
+        guard status == OD_DISPLAY_STATUS_OK.rawValue else {
+            throw AgentChannelABIError(function: "od_display_session_agent_channel_v1", status: status)
+        }
+        guard let acquired else {
+            throw AgentChannelABIError(function: "od_display_session_agent_channel_v1 returned OK with NULL", status: status)
+        }
+        return SessionAgentChannel(handle: acquired)
+    }
+
+    deinit { try? close() }
+
+    func readFromGuest(maxCount: Int) throws -> [UInt8] {
+        guard maxCount > 0 else { return [] }
+        guard let handle else { throw AgentChannelABIError(function: "od_agent_channel_read_v1", status: UInt32(OD_AGENT_STATUS_INVALID_HANDLE.rawValue)) }
+        var buffer = [UInt8](repeating: 0, count: maxCount)
+        var count = 0
+        let status = buffer.withUnsafeMutableBufferPointer { od_agent_channel_read_v1(handle, $0.baseAddress, $0.count, &count) }
+        guard status == UInt32(OD_AGENT_STATUS_OK.rawValue) else {
+            throw AgentChannelABIError(function: "od_agent_channel_read_v1", status: status)
+        }
+        guard count <= buffer.count else {
+            throw AgentChannelABIError(function: "od_agent_channel_read_v1 returned an invalid byte count", status: UInt32(OD_AGENT_STATUS_INTERNAL_ERROR.rawValue))
+        }
+        return Array(buffer[..<count])
+    }
+
+    func writeToGuest(_ bytes: [UInt8]) throws -> Int {
+        guard let handle else { throw AgentChannelABIError(function: "od_agent_channel_write_v1", status: UInt32(OD_AGENT_STATUS_INVALID_HANDLE.rawValue)) }
+        var count = 0
+        let status = bytes.withUnsafeBufferPointer { od_agent_channel_write_v1(handle, $0.baseAddress, $0.count, &count) }
+        guard status == UInt32(OD_AGENT_STATUS_OK.rawValue) else {
+            throw AgentChannelABIError(function: "od_agent_channel_write_v1", status: status)
+        }
+        guard count <= bytes.count else {
+            throw AgentChannelABIError(function: "od_agent_channel_write_v1 returned an invalid byte count", status: UInt32(OD_AGENT_STATUS_INTERNAL_ERROR.rawValue))
+        }
+        return count
+    }
+
+    func close() throws {
+        guard let handle else { return }
+        self.handle = nil // Release is attempted once even if the ABI reports a failure.
+        let status = od_agent_channel_release_v1(handle)
+        guard status == UInt32(OD_AGENT_STATUS_OK.rawValue) else {
+            throw AgentChannelABIError(function: "od_agent_channel_release_v1", status: status)
+        }
+    }
+}
+
 /// Clocks of `TIME_SYNC` (section 5.3) and of the timers.
 protocol AgentClock: AnyObject {
     /// Monotonic nanoseconds that do not go back (timers and `host_mono_ns`).
@@ -199,6 +263,14 @@ final class AgentService: GuestAgentLink {
     }
 
     func cancelShutdown() { shutdown = nil }
+
+    /// Stops protocol timers and releases an owned session reference, if this channel has one.
+    func close() throws {
+        active = false
+        pausedAtNs = nil
+        shutdown = nil
+        if let reference = channel as? AgentChannelReference { try reference.close() }
+    }
 
     private func deferring(_ body: () throws -> Void) {
         do { try body() } catch { if deferredChannelError == nil { deferredChannelError = error } }

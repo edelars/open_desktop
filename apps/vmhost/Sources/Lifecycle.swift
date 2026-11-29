@@ -12,7 +12,7 @@ import ODHostABI
 // This file is the state machine of section 7: states, the table "state x operation" (7.2), the order of checks, request IDs
 // and the replay ring (section 5), ATTACH_RESOURCE checks (section 8). It reads no sockets and runs no profile itself: frames
 // come in through `handle`, frames to send and the exit status come out, and the profile session is behind `ProfileRunner`.
-// Only test-only profiles 1 and 4 exist (no guest, no disks reachable by a guest); nothing here is a statement about a VM.
+// Only test-only profiles 1, 4 and the opt-in profile 8 exist; nothing here is a statement about a supported guest OS.
 
 /// Exit statuses of the VMHost process in the v2 mode (section 12.3).
 enum VMHostExitStatus {
@@ -44,6 +44,11 @@ protocol ProfileRunner: AnyObject {
     func resume(reason: ControlV2Reason) throws
     /// Destroys the session. A throw means resources are in an unknown state (`failed`).
     func stop() throws
+}
+
+/// Profile 8 exposes a session-owned COM2 reference only after its display session has been created.
+protocol SessionAgentChannelProvider: AnyObject {
+    func makeSessionAgentChannel() throws -> AgentByteChannel
 }
 
 /// What the I/O loop does after one request.
@@ -119,6 +124,8 @@ final class Lifecycle {
     private let runner: ProfileRunner
     /// The guest agent (S11-22); nil when the process has no agent channel. Without it `SHUTDOWN` is `unsupported_no_agent`.
     private var agent: GuestAgentLink?
+    private let hasDetachedAgentInjection: Bool
+    private let agentConfiguration: AgentService.Configuration
     private let lockFailure: BundleLockFailure?
     private let hostMemoryBytes: UInt64
     /// `--bundle` of the process. `PREPARE_DISK` opens `<bundle>/disks` itself (section 9); nil only in unit tests.
@@ -137,9 +144,12 @@ final class Lifecycle {
     private(set) var attached: [UInt16: [UInt16: Int32]] = [:]
 
     init(runner: ProfileRunner, lockFailure: BundleLockFailure?, hostMemoryBytes: UInt64, bundlePath: String? = nil,
-         agent: GuestAgentLink? = nil) {
+         agent: GuestAgentLink? = nil, hasDetachedAgentInjection: Bool = false,
+         agentConfiguration: AgentService.Configuration = AgentService.Configuration()) {
         self.runner = runner
         self.agent = agent
+        self.hasDetachedAgentInjection = hasDetachedAgentInjection
+        self.agentConfiguration = agentConfiguration
         self.lockFailure = lockFailure
         self.hostMemoryBytes = hostMemoryBytes
         self.bundlePath = bundlePath
@@ -147,6 +157,7 @@ final class Lifecycle {
 
     var attachedDescriptorCount: Int { attached.values.reduce(0) { $0 + $1.count } }
     var hasLockFailure: Bool { lockFailure != nil }
+    var activeAgentService: AgentService? { agent as? AgentService }
 
     /// Validate the first frame before startup resources are created. The normal `handle` path repeats this validation while
     /// applying the handshake state change, so no malformed HELLO can cause side effects.
@@ -169,6 +180,13 @@ final class Lifecycle {
     }
 
     func installAgent(_ agent: GuestAgentLink) { self.agent = agent }
+
+    /// Called by the connection teardown before the session owner is destroyed.
+    func closeAgent() throws {
+        let current = agent
+        agent = nil
+        if let service = current as? AgentService { try service.close() }
+    }
 
     /// A proven operating-system resource preparation failure before READY. The state remains stopped and no state event is sent.
     func startupIOFailure(function: String, errno: Int32) -> LifecycleOutput {
@@ -398,6 +416,10 @@ final class Lifecycle {
         if configuration.hasDisks {
             return ControlV2ValueError(.unsupportedDurability, detail: "a machine with a disk (VM_BUNDLE 3.4 item 4)")
         }
+        if configuration.machineProfile == 8, hasDetachedAgentInjection {
+            return ControlV2ValueError(.unsupported, aux0: 8,
+                                       detail: "profile 8 owns its COM2 channel through the display session; detached test injection cannot be combined")
+        }
         let unsupported: [(Bool, UInt64, String)] = [
             (configuration.network != 0, 12, "network"), (configuration.audio != 0, 13, "audio"),
             (configuration.clipboardSync != 0, 14, "clipboard_sync"), (configuration.bootMedia != 0, 15, "boot_media"),
@@ -421,7 +443,19 @@ final class Lifecycle {
         if let violation = startChecks(configuration) { return reject(violation, kind: .start, requestID: requestID) }
         do {
             try runner.start(profile: configuration.machineProfile, screens: Int(configuration.displayScreens))
+            if configuration.machineProfile == 8 {
+                guard let provider = runner as? SessionAgentChannelProvider else {
+                    throw AgentChannelABIError(function: "profile 8 session channel provider is unavailable", status: UInt32(OD_AGENT_STATUS_INTERNAL_ERROR.rawValue))
+                }
+                let channel = try provider.makeSessionAgentChannel()
+                let service = AgentService(channel: channel, configuration: agentConfiguration)
+                agent = service
+            }
         } catch {
+            // A failed session-channel acquisition is fatal, but release any acquired service reference and destroy the session
+            // before returning the START failure. The normal process teardown repeats these operations idempotently.
+            try? closeAgent()
+            try? runner.stop()
             return failure(kind: .start, requestID: requestID, detail: "profile session could not be created: \(error)")
         }
         agent?.machineStarted()
@@ -479,6 +513,10 @@ final class Lifecycle {
                 agent?.cancelShutdown()
                 inFlight = nil
             }
+            do { try closeAgent() } catch {
+                try? runner.stop()
+                return failure(kind: .stop, requestID: requestID, detail: "agent channel could not be released: \(error)")
+            }
             do {
                 try runner.stop()
             } catch {
@@ -523,6 +561,10 @@ final class Lifecycle {
         let dispatched: Dispatched
         switch outcome {
         case .done:
+            do { try closeAgent() } catch {
+                try? runner.stop()
+                return failure(kind: .shutdown, requestID: requestID, detail: "agent channel could not be released: \(error)").result
+            }
             do {
                 try runner.stop()
             } catch {
