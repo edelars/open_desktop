@@ -412,10 +412,15 @@ swift test -c release --cache-path "$PWD/.build/swiftpm-cache" --disable-depende
 
 Исправлены и nit: `ERROR` любой версии остаётся без ответа, `canShutdown` учитывает 30 с, проверка `status` в `FILE_*`, регистрация test-канала под одним захватом реестра. Повторная проверка — ниже, если выполнена.
 
+**Дополнительная проверка (2026-11-28, срез не закрывает S11-22):**
+- `ControlV2Options.parse` проверяет test agent FD через `getsockopt(SO_TYPE)` до передачи управления host; `TestAgentChannel.init` повторяет проверку до `setsockopt`, `fcntl` и создания ABI handle. Это ограничено `--agent-test-inject`; проверки `--display-fd` и `--input-fd` сюда не входят.
+- `ControlV2ConnectionFailureXCTests` — 3/3: stream socket принимается; regular file, pipe, datagram и закрытый FD отклоняются; при инъекции однократного ABI read или write status реальный `ControlV2Connection.run()` выдаёт `STATE_CHANGED → failed`, fatal `ERROR host_failure`, не добавляет кадров после него и возвращает status 6. Тестовый harness закрывает локальный FD и подтверждает EOF. Production CLI fault-injection flag не добавлялся.
+- `swift build --disable-sandbox` — ok. `swift test --disable-sandbox --filter ControlV2ConnectionFailureXCTests` — 3/3. `python3 tests/system/vmhost_agent_service_smoke.py apps/.build/debug/od-vmhost --repeat 5` — 30/30 сценариев, включая новые типы FD. `vmhost_control_v2_lifecycle_smoke.py` — ok при запуске с scoped escalation: sandbox-вызов до этого завершался ошибкой `shm_open errno 1`. `python3 tools/check_layout.py`, `py_compile` smoke и `git diff --check` — ok.
+- Context7 не нашёл документацию Darwin POSIX sockets; для `SO_TYPE` использована первичная страница Apple [`getsockopt(2)`](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/getsockopt.2.html).
+
 **Не сделано и не проверено:**
 - канал сессии S10-09 (настоящий COM2) и гость;
-- тест пути «ошибка ABI → `failed`/6» на уровне `ControlV2Host`;
-- проверка `S_ISSOCK` у test-дескриптора;
+- `od_agent_channel_test_create_v1` failure возникает до HELLO и всё ещё классифицируется как status 2; его поведение требует отдельного решения о startup failure до lifecycle/HELLO и не менялось в этом срезе;
 - все таймауты — гипотезы.
 
 См. [ISSUE-701](../KNOWN_ISSUES.md).

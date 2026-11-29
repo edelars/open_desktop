@@ -565,6 +565,11 @@ struct AgentChannelABIError: Error, CustomStringConvertible {
     var description: String { "\(function) failed with status \(status)" }
 }
 
+enum AgentChannelABIOperation: Equatable {
+    case read
+    case write
+}
+
 /// TEST-ONLY channel of `--agent-test-inject FD` (S11-22): a detached COM2 device from `od_agent_channel_test_create_v1`.
 /// Its guest side is a stream socket of the smoke: bytes read from the socket enter the channel through
 /// `od_agent_channel_test_inject_v1`, and what the host wrote is taken by `od_agent_channel_test_drain_v1` (as the guest
@@ -576,12 +581,15 @@ final class TestAgentChannel: AgentByteChannel {
     let fd: Int32
     private var handle: OpaquePointer?
     private var pendingToSocket: [UInt8] = []
+    private let testFailureLock = NSLock()
+    private var testABIFailure: (operation: AgentChannelABIOperation, status: UInt32)?
     private(set) var guestSideOpen = true
     private(set) var bytesLostToSocket: UInt64 = 0
     /// Socket bytes that did not fit into the TX queue of the channel (the ABI counts them too, as `tx_overflow_bytes`).
     private(set) var bytesLostToChannel: UInt64 = 0
 
     init(fd: Int32) throws {
+        try ControlV2Options.validateAgentTestSocket(fd)
         self.fd = fd
         var one: Int32 = 1
         _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
@@ -599,6 +607,21 @@ final class TestAgentChannel: AgentByteChannel {
 
     deinit { close() }
 
+    /// Injects one ABI status failure for a VMHost integration test. There is no command-line switch for this seam.
+    func injectABIFailureForTesting(_ operation: AgentChannelABIOperation, status: UInt32) {
+        testFailureLock.lock()
+        testABIFailure = (operation, status)
+        testFailureLock.unlock()
+    }
+
+    private func takeABIFailureForTesting(_ operation: AgentChannelABIOperation) -> UInt32? {
+        testFailureLock.lock()
+        defer { testFailureLock.unlock() }
+        guard let failure = testABIFailure, failure.operation == operation else { return nil }
+        testABIFailure = nil
+        return failure.status
+    }
+
     func close() {
         if let handle {
             _ = od_agent_channel_release_v1(handle)
@@ -612,6 +635,9 @@ final class TestAgentChannel: AgentByteChannel {
 
     func readFromGuest(maxCount: Int) throws -> [UInt8] {
         guard let handle, maxCount > 0 else { return [] }
+        if let status = takeABIFailureForTesting(.read) {
+            throw AgentChannelABIError(function: "od_agent_channel_read_v1", status: status)
+        }
         var buffer = [UInt8](repeating: 0, count: maxCount)
         var count = 0
         let status = buffer.withUnsafeMutableBufferPointer { od_agent_channel_read_v1(handle, $0.baseAddress, $0.count, &count) }
@@ -623,6 +649,9 @@ final class TestAgentChannel: AgentByteChannel {
 
     func writeToGuest(_ bytes: [UInt8]) throws -> Int {
         guard let handle else { return 0 }
+        if let status = takeABIFailureForTesting(.write) {
+            throw AgentChannelABIError(function: "od_agent_channel_write_v1", status: status)
+        }
         var count = 0
         let status = bytes.withUnsafeBufferPointer { od_agent_channel_write_v1(handle, $0.baseAddress, $0.count, &count) }
         guard status == UInt32(OD_AGENT_STATUS_OK.rawValue) else {

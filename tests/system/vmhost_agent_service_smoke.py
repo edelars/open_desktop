@@ -123,12 +123,19 @@ class AgentHost(v2.Host):
             self._agent_parent.close()
 
 
-def spawn(binary: Path, bundle: str, *, agent: bool = True, args: list[str] | None = None) -> AgentHost:
+def spawn(binary: Path, bundle: str, *, agent: bool = True, args: list[str] | None = None,
+          agent_fd_source: int | None = None) -> AgentHost:
     """The base class spawns with fd 3 only; for the agent socket its `posix_spawn` call gets one more DUP2 (fd 6)."""
     host = AgentHost.__new__(AgentHost)
+    host.guest = None
+    host._agent_parent = None
     argv_extra = list(args or [])
     child_fd = None
-    if agent:
+    if agent_fd_source is not None:
+        check(not agent, "agent_fd_source cannot be combined with the normal stream-socket guest")
+        child_fd = fcntl.fcntl(agent_fd_source, fcntl.F_DUPFD, 12)
+        argv_extra = ["--agent-test-inject", "6"] + argv_extra
+    elif agent:
         parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         child_fd = fcntl.fcntl(child.fileno(), fcntl.F_DUPFD, 12)
         child.close()
@@ -339,6 +346,48 @@ def scenario_usage(binary: Path, bundle: str) -> None:
         host.cleanup()
 
 
+def scenario_agent_fd_types(binary: Path, bundle: str) -> None:
+    """The test-only injected descriptor must be an open SOCK_STREAM and invalid fds produce no control frames."""
+
+    def reject(source_fd: int, label: str) -> None:
+        old_flags = fcntl.fcntl(source_fd, fcntl.F_GETFL)
+        host = spawn(binary, bundle, agent=False, agent_fd_source=source_fd)
+        try:
+            check(host.conn is not None, f"{label}: control connection missing")
+            check(host.conn.recv_event(timeout=2.0) is None, f"{label}: usage failure must not emit control frames")
+            expect_exit(host, 2)
+            check(fcntl.fcntl(source_fd, fcntl.F_GETFL) == old_flags,
+                  f"{label}: validation must happen before changing descriptor flags")
+        finally:
+            host.cleanup()
+
+    with tempfile.TemporaryFile() as regular_file:
+        reject(regular_file.fileno(), "regular file")
+
+    pipe_read, pipe_write = os.pipe()
+    try:
+        reject(pipe_read, "pipe")
+    finally:
+        os.close(pipe_read)
+        os.close(pipe_write)
+
+    datagram, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+    try:
+        reject(datagram.fileno(), "datagram socket")
+    finally:
+        datagram.close()
+        peer.close()
+
+    # A syntactically valid Int32 descriptor that is outside the child's open set is rejected during the open-fd check.
+    host = spawn(binary, bundle, agent=False, args=["--agent-test-inject", str(2**31 - 1)])
+    try:
+        check(host.conn is not None, "closed fd: control connection missing")
+        check(host.conn.recv_event(timeout=2.0) is None, "closed fd: usage failure must not emit control frames")
+        expect_exit(host, 2)
+    finally:
+        host.cleanup()
+
+
 def main() -> int:
     args = sys.argv[1:]
     repeat = 1
@@ -354,6 +403,7 @@ def main() -> int:
         ("shutdown timeout, refusal, stop", scenario_shutdown_timeout_and_refusal),
         ("no agent", scenario_no_agent),
         ("usage", scenario_usage),
+        ("agent fd types", scenario_agent_fd_types),
     ]
     for round_index in range(repeat):
         for name, scenario in scenarios:

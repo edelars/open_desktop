@@ -92,9 +92,20 @@ struct ControlV2Options {
         for descriptor in descriptors where fcntl(descriptor, F_GETFD) < 0 {
             throw ControlV2UsageError(message: "descriptor \(descriptor) is not open")
         }
+        if let agentTestFD { try validateAgentTestSocket(agentTestFD) }
         try validateBundlePath(bundle)
         return ControlV2Options(socketFD: socketFD, bundlePath: bundle, displayFD: displayFD, inputFD: inputFD, inputVersion: inputVersion,
                                 agentTestFD: agentTestFD, agentTestShutdownTimeoutMs: agentTestShutdownTimeoutMs)
+    }
+
+    /// The test-only injected guest endpoint is a stream socket. Validate it before ControlV2Host mutates descriptor flags.
+    static func validateAgentTestSocket(_ fd: Int32) throws {
+        var socketType: Int32 = 0
+        var length = socklen_t(MemoryLayout<Int32>.size)
+        guard getsockopt(fd, SOL_SOCKET, SO_TYPE, &socketType, &length) == 0,
+              length == socklen_t(MemoryLayout<Int32>.size), socketType == SOCK_STREAM else {
+            throw ControlV2UsageError(message: "--agent-test-inject requires an open stream socket")
+        }
     }
 
     private static func descriptor(_ text: String) throws -> Int32 {
@@ -426,7 +437,7 @@ enum ControlV2Host {
     }
 }
 
-private final class ControlV2Connection {
+final class ControlV2Connection {
     /// Room kept free in the output queue before the next request is taken: the largest answer of one request is a
     /// STATE_CHANGED and a fatal ERROR (at most 28 + 304 bytes).
     private static let responseReserve = 1_024
