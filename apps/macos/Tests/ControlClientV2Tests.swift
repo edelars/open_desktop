@@ -39,9 +39,15 @@ private extension Array where Element == ControlV2ClientCore.Action {
 
 /// Collects the events of a client on its delivery queue; `wait` blocks the test thread, never the queue.
 private final class EventLog {
+    enum Entry: Equatable {
+        case event(ControlClientEvent)
+        case marker(String)
+    }
+
     let queue = DispatchQueue(label: "test.event-log")
     private let condition = NSCondition()
     private var stored: [ControlClientEvent] = []
+    private var storedTimeline: [Entry] = []
 
     var events: [ControlClientEvent] {
         condition.lock()
@@ -49,9 +55,23 @@ private final class EventLog {
         return stored
     }
 
+    var timeline: [Entry] {
+        condition.lock()
+        defer { condition.unlock() }
+        return storedTimeline
+    }
+
     func append(_ event: ControlClientEvent) {
         condition.lock()
         stored.append(event)
+        storedTimeline.append(.event(event))
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    func mark(_ label: String) {
+        condition.lock()
+        storedTimeline.append(.marker(label))
         condition.broadcast()
         condition.unlock()
     }
@@ -563,6 +583,78 @@ final class ControlClientV2XCTests: XCTestCase {
         XCTAssertEqual(rig.host.received[1].frame.payload.count, 1588)
         XCTAssertEqual(rig.host.received[4].frame.payload, [1, 0, 0, 0, 0, 0, 0, 0], "PAUSE reason user")
         XCTAssertEqual(rig.host.received[2].frame.payload, [UInt8](repeating: 0, count: 8), "operation id 0")
+    }
+
+    func testShutdownTimeoutAndRefusalReturnToRunningAndKeepTheConnectionUsable() throws {
+        for code in [ControlV2ErrorCode.shutdownTimeout, .shutdownRefused] {
+            let rig = try makeRig { host, request in
+                let id = request.frame.requestID
+                switch request.frame.kind {
+                case .start:
+                    host.send(changed(.stopped, .running, .user, id: id))
+                    host.send(ack(.start, state: .running, id: id))
+                case .shutdown:
+                    host.send(changed(.running, .shuttingDown, .user, id: id))
+                    host.send(changed(.shuttingDown, .running, .guestShutdown, id: id))
+                    host.send(errorFrame(code, kind: .shutdown, id: id, state: .running))
+                case .query:
+                    host.send(frame(.state(ControlV2StateReport(state: ControlV2State.running.rawValue,
+                                                                flags: 1, lastReason: ControlV2Reason.guestShutdown.rawValue)), id: id))
+                default: break
+                }
+            }
+
+            XCTAssertTrue(rig.log.wait { $0.contains(.ready) })
+            XCTAssertEqual(reply { rig.client.start(completion: $0) },
+                           .success(.ack(ControlV2Ack(ackedKind: ControlV2Kind.start.rawValue,
+                                                    state: ControlV2State.running.rawValue))))
+            let shutdownResult = reply { callback in
+                rig.client.send(.shutdown(operationID: 0)) { result in
+                    rig.log.mark("SHUTDOWN completion")
+                    callback(result)
+                }
+            }
+            guard case .failure(.refused(let report))? = shutdownResult else {
+                return XCTFail("expected SHUTDOWN refusal for code \(code.rawValue), got \(String(describing: shutdownResult))")
+            }
+            XCTAssertEqual(report.code, code.rawValue)
+            XCTAssertEqual(report.failedKind, ControlV2Kind.shutdown.rawValue)
+            XCTAssertEqual(report.state, ControlV2State.running.rawValue)
+            XCTAssertTrue(rig.log.wait { events in
+                events.contains(.error(report, requestID: 2))
+            })
+            XCTAssertEqual(rig.log.events, [
+                .ready,
+                .stateChanged(from: .stopped, to: .running, reason: ControlV2Reason.user.rawValue, requestID: 1),
+                .stateChanged(from: .running, to: .shuttingDown, reason: ControlV2Reason.user.rawValue, requestID: 2),
+                .stateChanged(from: .shuttingDown, to: .running, reason: ControlV2Reason.guestShutdown.rawValue, requestID: 2),
+                .error(report, requestID: 2),
+            ], "state recovery is delivered before its terminal ERROR; no process exit occurs")
+            XCTAssertEqual(rig.log.timeline, [
+                .event(.ready),
+                .event(.stateChanged(from: .stopped, to: .running, reason: ControlV2Reason.user.rawValue, requestID: 1)),
+                .event(.stateChanged(from: .running, to: .shuttingDown, reason: ControlV2Reason.user.rawValue, requestID: 2)),
+                .event(.stateChanged(from: .shuttingDown, to: .running, reason: ControlV2Reason.guestShutdown.rawValue, requestID: 2)),
+                .event(.error(report, requestID: 2)),
+                .marker("SHUTDOWN completion"),
+            ], "the terminal completion is delivered after both state transitions and ERROR")
+
+            XCTAssertEqual(reply { callback in
+                rig.client.query { result in
+                    rig.log.mark("QUERY completion")
+                    callback(result)
+                }
+            },
+                           .success(.state(ControlV2StateReport(state: ControlV2State.running.rawValue,
+                                                              flags: 1, lastReason: ControlV2Reason.guestShutdown.rawValue))))
+            XCTAssertEqual(rig.host.received.map { ($0.frame.kind, $0.frame.requestID) }.map { "\($0.0):\($0.1)" },
+                           ["hello:0", "start:1", "shutdown:2", "query:3"],
+                           "the same control connection accepts the next request without retrying SHUTDOWN")
+            XCTAssertEqual(rig.log.timeline.last, .marker("QUERY completion"))
+            XCTAssertFalse(rig.log.events.contains { if case .exited = $0 { return true } else { return false } })
+            rig.client.terminate()
+            XCTAssertNotNil(rig.log.waitForExit())
+        }
     }
 
     func testTheClientNeverPollsTheVMHost() throws {
