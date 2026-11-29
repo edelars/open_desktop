@@ -4,7 +4,7 @@
 
 **Реализация (2026-11-26, S11-22, не принята):** host-сторона v1 без передачи файлов и буфера обмена — `apps/vmhost/Sources/AgentProtocol.swift`, `AgentService.swift`; проверена unit-тестами и smoke на test-only канале без гостя ([apps/vmhost/README.md](../../apps/vmhost/README.md), раздел S11-22). Гостевого агента нет; числа раздела 9 по-прежнему гипотезы.
 
-**Открытые implementation follow-ups (S11-22):** проверить, что `AgentProtocol`/`AgentService` валидируют код статуса `CLIPBOARD_ACK` и поля ответа `FILE_*` даже при отсутствии соответствующего ожидающего запроса; приёмка этих случаев не подтверждена. Кроме того, `AgentService.swift:227–228` пока не реализует новое правило ниже: oversized `ERROR` должен молча отбрасываться, без ответа `ERROR payload_too_large`. Эти расхождения реализации не отменяют нормативные требования протокола.
+**Implementation follow-up (2026-11-28, S11-22, review pending):** host-side implementation now validates the static fields and status codes of `CLIPBOARD_ACK`, `FILE_OFFER_REPLY`, and `FILE_RESULT` even without an outstanding request; oversized `ERROR` frames are silently discarded as required by §§2/7/8. Regression tests cover these cases. This records implementation status only and does not change the normative requirements below or accept S11-22; guest integration and clipboard/file transfer remain unimplemented.
 
 Связанные документы: [ADR-0007](../../docs/decisions/ADR-0007-agent-channel-transport.md) (выбор канала: COM2, профиль 16450), [control v2](../control/CONTROL_PROTOCOL_V2.md) (VMHost ↔ управляющий процесс; здесь не используется), [план этапа 11](../../docs/plans/STAGE_11.md), [VM_STATE.md](../../docs/specs/VM_STATE.md#3-операции-и-состояния-s9-02), [ARCHITECTURE §8](../../docs/ARCHITECTURE.md).
 

@@ -306,12 +306,24 @@ final class AgentService: GuestAgentLink {
         case .clipboardSet: try refuseClipboard(frame, now: now)
         case .clipboardAck:
             guard try expectLength(frame, 8), try reservedZero(frame, 6..<8) else { return }
+            let status = frame.payload.readLE(UInt16.self, at: 4)
+            guard status <= 4 else { return try invalid(frame, offset: 4) }
             lastValidFrameNs = now
             counters.unmatchedReplies += 1 // the host has sent no CLIPBOARD_SET (S11-24)
         case .fileOfferReply:
             guard try expectLength(frame, 16) else { return }
-            guard frame.payload.readLE(UInt16.self, at: 8) <= 6 else { return try invalid(frame, offset: 8) }
+            let transferID = frame.payload.readLE(UInt64.self, at: 0)
+            let status = frame.payload.readLE(UInt16.self, at: 8)
+            let chunkSize = frame.payload.readLE(UInt32.self, at: 12)
+            guard transferID != 0 else { return try invalid(frame, offset: 0) }
+            guard status <= 6 else { return try invalid(frame, offset: 8) }
             guard try reservedZero(frame, 10..<12) else { return }
+            if status == 0 {
+                let maxChunk = min(UInt32(16_384), min(agentMaxPayload, Self.hostMaxPayload) - 20)
+                guard chunkSize >= 1, chunkSize <= maxChunk else { return try invalid(frame, offset: 12) }
+            } else {
+                guard chunkSize == 0 else { return try invalid(frame, offset: 12) }
+            }
             lastValidFrameNs = now
             counters.unmatchedReplies += 1 // no FILE_OFFER (S11-25)
         case .fileChunkAck:
@@ -322,10 +334,21 @@ final class AgentService: GuestAgentLink {
             counters.unmatchedReplies += 1
         case .fileResult:
             guard frame.payload.count >= 16 else { return try invalid(frame, offset: 0) }
+            let transferID = frame.payload.readLE(UInt64.self, at: 0)
+            let status = frame.payload.readLE(UInt16.self, at: 8)
             let nameLength = Int(frame.payload.readLE(UInt16.self, at: 10))
             guard nameLength <= 255, frame.payload.count == 16 + nameLength else { return try invalid(frame, offset: 10) }
-            guard frame.payload.readLE(UInt16.self, at: 8) <= 5 else { return try invalid(frame, offset: 8) }
+            guard transferID != 0 else { return try invalid(frame, offset: 0) }
+            guard status <= 5 else { return try invalid(frame, offset: 8) }
             guard try reservedZero(frame, 12..<16) else { return }
+            if status != 0 {
+                guard nameLength == 0 else { return try invalid(frame, offset: 10) }
+            } else {
+                let nameBytes = Array(frame.payload[16...])
+                guard let name = String(bytes: nameBytes, encoding: .utf8), Self.validFileName(name) else {
+                    return try invalid(frame, offset: 16)
+                }
+            }
             lastValidFrameNs = now
             counters.unmatchedReplies += 1
         case .fileCancel:
@@ -527,6 +550,16 @@ final class AgentService: GuestAgentLink {
         let accepted = try channel.writeToGuest(bytes)
         counters.framesSent += 1
         if accepted < bytes.count { counters.bytesRefusedByChannel += UInt64(bytes.count - accepted) }
+    }
+
+    /// The basename syntax shared by FILE_OFFER and FILE_RESULT in protocol v1 §5.6.
+    private static func validFileName(_ name: String) -> Bool {
+        guard !name.isEmpty, name != ".", name != "..", name.last != ".", name.last != " " else { return false }
+        for scalar in name.unicodeScalars {
+            let value = scalar.value
+            if value == 0x2F || value == 0x5C || value == 0x3A || value <= 0x1F || value == 0x7F { return false }
+        }
+        return true
     }
 
     /// `ERROR` always carries version 1 (section 5.1) and the seq of the rejected frame (section 8).

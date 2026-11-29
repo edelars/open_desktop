@@ -147,6 +147,22 @@ final class AgentServiceXCTests: XCTestCase {
         XCTAssertTrue(parseAll(large.encoded() + good.encoded(), limit: 1_024).0.contains(.frame(good)))
     }
 
+    func testOversizedErrorFramesAreDiscardedAndParserFindsTheNextFrame() {
+        let oversizedError = AgentFrame(version: 2, rawType: AgentFrameType.error.rawValue, seq: 4,
+                                        payload: [UInt8](repeating: 0x41, count: 2_000))
+        let hello = AgentFrame(type: .hello, seq: 5, payload: helloPayload())
+        let ordinaryOversized = AgentFrame(type: .clipboardSet, seq: 6,
+                                           payload: [UInt8](repeating: 0x42, count: 2_000))
+
+        let (errorResults, errorParser) = parseAll(oversizedError.encoded() + hello.encoded(), limit: 1_024)
+        XCTAssertEqual(errorResults, [.frame(hello)])
+        XCTAssertEqual(errorParser.counters.tooLarge, 1)
+
+        let (ordinaryResults, ordinaryParser) = parseAll(ordinaryOversized.encoded() + hello.encoded(), limit: 1_024)
+        XCTAssertEqual(ordinaryResults, [.tooLarge(seq: 6, type: AgentFrameType.clipboardSet.rawValue, limit: 1_024), .frame(hello)])
+        XCTAssertEqual(ordinaryParser.counters.tooLarge, 1)
+    }
+
     // MARK: HELLO, CAPABILITIES, TIME_SYNC
 
     func testHelloGetsCapabilitiesAndATimeSync() throws {
@@ -269,6 +285,101 @@ final class AgentServiceXCTests: XCTestCase {
         // text_len and the length of the payload disagree: ERROR invalid_payload at offset 4.
         _ = try guestSends(.clipboardSet, seq: 5, le(UInt32(3)) + le(UInt32(9)) + Array("hi".utf8))
         XCTAssertEqual(sent().first?.payload, le(UInt16(3)) + le(UInt16(0x30)) + le(UInt32(4)))
+    }
+
+    func testClipboardAckStatusBoundsAndUnmatchedReplyLiveness() throws {
+        try hello()
+        _ = sent()
+        for status: UInt16 in [0, 4] {
+            _ = try guestSends(.clipboardAck, seq: UInt32(status) + 10,
+                               le(UInt32(status) + 1) + le(status) + le(UInt16(0)))
+            XCTAssertTrue(sent().isEmpty)
+        }
+        XCTAssertEqual(service.counters.unmatchedReplies, 2)
+        clock.advance(seconds: 29)
+        for status: UInt16 in [5, UInt16.max] {
+            _ = try guestSends(.clipboardAck, seq: UInt32(status), le(UInt32(1)) + le(status) + le(UInt16(0)))
+            let error = sent()
+            XCTAssertEqual(error.first?.payload, le(UInt16(3)) + le(UInt16(AgentFrameType.clipboardAck.rawValue)) + le(UInt32(4)))
+            XCTAssertEqual(service.counters.unmatchedReplies, 2)
+        }
+        clock.advance(seconds: 1.1)
+        _ = try service.service()
+        XCTAssertFalse(service.present, "invalid ACK status must not refresh the agent liveness timer")
+    }
+
+    func testFileOfferReplyStaticFieldsForUnmatchedReplies() throws {
+        try hello()
+        _ = sent()
+        func payload(_ status: UInt16, _ chunkSize: UInt32, transferID: UInt64 = 7, reserved: UInt16 = 0) -> [UInt8] {
+            le(transferID) + le(status) + le(reserved) + le(chunkSize)
+        }
+        for status: UInt16 in 0...6 {
+            let chunkSize: UInt32 = status == 0 ? 16_384 : 0
+            _ = try guestSends(.fileOfferReply, seq: UInt32(status) + 10, payload(status, chunkSize))
+            XCTAssertTrue(sent().isEmpty)
+        }
+        XCTAssertEqual(service.counters.unmatchedReplies, 7)
+
+        let invalidPayloads = [
+            payload(7, 0), payload(0, 0), payload(0, 16_385), payload(1, 1),
+            payload(2, 0, reserved: 1), payload(0, 1_024, transferID: 0),
+        ]
+        clock.advance(seconds: 29)
+        for (index, bytes) in invalidPayloads.enumerated() {
+            _ = try guestSends(.fileOfferReply, seq: UInt32(index) + 30, bytes)
+            XCTAssertEqual(sent().first?.payload.readLE(UInt16.self, at: 0), AgentErrorCode.invalidPayload.rawValue)
+            XCTAssertEqual(service.counters.unmatchedReplies, 7)
+        }
+        clock.advance(seconds: 1.1)
+        _ = try service.service()
+        XCTAssertFalse(service.present, "invalid reply fields must not refresh liveness")
+    }
+
+    func testFileOfferReplyChunkSizeUsesNegotiatedPayloadLimit() throws {
+        _ = try guestSends(.hello, seq: 1, helloPayload(maxPayload: 1_024))
+        _ = sent()
+        // Protocol §5.6 permits at most min(16 384, negotiated max_payload - 20).
+        _ = try guestSends(.fileOfferReply, seq: 2, le(UInt64(7)) + le(UInt16(0)) + le(UInt16(0)) + le(UInt32(1_004)))
+        XCTAssertTrue(sent().isEmpty)
+        _ = try guestSends(.fileOfferReply, seq: 3, le(UInt64(8)) + le(UInt16(0)) + le(UInt16(0)) + le(UInt32(1_005)))
+        XCTAssertEqual(sent().first?.payload.readLE(UInt16.self, at: 0), AgentErrorCode.invalidPayload.rawValue)
+        XCTAssertEqual(service.counters.unmatchedReplies, 1)
+    }
+
+    func testFileResultStaticFieldsAndFilenameSyntaxForUnmatchedReplies() throws {
+        try hello()
+        _ = sent()
+        func payload(_ status: UInt16, _ name: [UInt8], transferID: UInt64 = 9, declaredLength: UInt16? = nil,
+                     reserved: UInt32 = 0) -> [UInt8] {
+            le(transferID) + le(status) + le(declaredLength ?? UInt16(name.count)) + le(reserved) + name
+        }
+        for name in ["report.txt", "имя.txt"] {
+            _ = try guestSends(.fileResult, seq: 10, payload(0, Array(name.utf8)))
+            XCTAssertTrue(sent().isEmpty)
+        }
+        for status: UInt16 in 1...5 {
+            _ = try guestSends(.fileResult, seq: UInt32(status) + 20, payload(status, []))
+            XCTAssertTrue(sent().isEmpty)
+        }
+        XCTAssertEqual(service.counters.unmatchedReplies, 7)
+
+        var invalid = [payload(6, []), payload(1, [0x61]), payload(0, [0xC3, 0x28]),
+                       payload(0, Array("a/b".utf8)), payload(0, Array("a\\b".utf8)),
+                       payload(0, Array("a:b".utf8)), payload(0, Array("a\u{0001}b".utf8)),
+                       payload(0, Array(".".utf8)), payload(0, Array("..".utf8)),
+                       payload(0, Array("name.".utf8)), payload(0, Array("name ".utf8)),
+                       payload(0, Array("ok".utf8), transferID: 0), payload(0, Array("ok".utf8), reserved: 1)]
+        invalid.append(payload(0, Array("ok".utf8), declaredLength: 3))
+        clock.advance(seconds: 29)
+        for (index, bytes) in invalid.enumerated() {
+            _ = try guestSends(.fileResult, seq: UInt32(index) + 40, bytes)
+            XCTAssertEqual(sent().first?.payload.readLE(UInt16.self, at: 0), AgentErrorCode.invalidPayload.rawValue)
+            XCTAssertEqual(service.counters.unmatchedReplies, 7)
+        }
+        clock.advance(seconds: 1.1)
+        _ = try service.service()
+        XCTAssertFalse(service.present, "invalid result fields must not refresh liveness")
     }
 
     // MARK: SHUTDOWN

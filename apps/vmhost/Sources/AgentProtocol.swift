@@ -295,6 +295,8 @@ struct AgentStreamParser {
             guard length <= AgentProtocol.maxPayload, length <= receiveLimit else {
                 counters.tooLarge += 1
                 dropCandidate()
+                // ERROR never answers another ERROR, including when the discarded frame uses a foreign version.
+                if type == AgentFrameType.error.rawValue { continue }
                 return .tooLarge(seq: seq, type: type, limit: UInt32(receiveLimit))
             }
             // Step 4: the payload.

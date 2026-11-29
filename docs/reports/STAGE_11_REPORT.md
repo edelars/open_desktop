@@ -425,6 +425,11 @@ swift test -c release --cache-path "$PWD/.build/swiftpm-cache" --disable-depende
 
 См. [ISSUE-701](../KNOWN_ISSUES.md).
 
+**Дополнительный узкий follow-up S11-22 (2026-11-28, не закрывает задачу):**
+- Статические поля `CLIPBOARD_ACK`, `FILE_OFFER_REPLY` и `FILE_RESULT` проверяются до обновления liveness/unmatched counters, даже при отсутствии ожидающего запроса. Для `FILE_RESULT` проверяются UTF-8 и синтаксис имени §5.6; Unicode-нормализация и сравнение без учёта регистра не реализованы. Ошибки startup `od_agent_channel_test_create_v1`, clipboard/file transfer и guest integration остаются открыты.
+- Oversized `ERROR` любого version молча отбрасывается, parser продолжает искать следующий кадр; для обычного oversized кадра сохраняется `ERROR payload_too_large` и дальнейшая ресинхронизация.
+- `swift test --disable-sandbox --scratch-path /private/tmp/stage11-swiftpm-cache --filter AgentServiceXCTests` — 24/24 passed; `swift build --disable-sandbox --scratch-path /private/tmp/stage11-swiftpm-cache --product od-vmhost` — passed. `vmhost_agent_service_smoke.py ... --repeat 5` — 5 rounds × 6 scenarios = 30 total; `vmhost_control_v2_lifecycle_smoke.py` — passed. `py_compile` smoke scripts, `git diff --check` и проверка 1 654 локальных markdown-ссылок в затронутой документации — passed. `python3 tools/check_layout.py` остановился на существующем `Unmapped root directory: .build`; независимое review ещё ожидается. Приёмка S11-22 остаётся открытой.
+
 ### S11-23. Freestanding probe агента — сквозной срез без ОС
 
 _Не начата. Раздел заполняется вместе с задачей._
