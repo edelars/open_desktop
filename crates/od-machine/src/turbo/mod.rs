@@ -720,6 +720,36 @@ pub struct TurboStats {
     /// generated code; diagnostics of `--turbo-stats` only).
     pub cpl3_runs: u64,
     pub cpl3_retired: u64,
+    /// S7-32 J1-0 (diagnostics of `--turbo-stats` only, none of them changes what the engine
+    /// does): the write TLBs of every context emptied because a walk went through a table frame
+    /// the engine did not watch yet (`fill_fast`, `fill`, `code_for_physical`, `crossing_block`).
+    pub wtlb_flushes_tables: u64,
+    /// S7-32 J1-0: the write TLBs of every context emptied because a page became a page with
+    /// translated code (no write entry may point at one).
+    pub wtlb_flushes_code: u64,
+    /// S7-32 J1-0: the flushes of every translation (`flushes`) caused by a write to a table frame
+    /// of an upper level (or the leaf frame of the second page of a crossing block).
+    pub flushes_upper: u64,
+    /// S7-32 J1-0: the flushes of every translation (and of the code cache) caused by more writes
+    /// to watched pages than the log of `PhysicalMemory` keeps.
+    pub flushes_overflow: u64,
+    /// S7-32 J1-0: the drops of the whole code cache (a reset, an overflow of the write log, no
+    /// space in the arena).
+    pub code_drops: u64,
+    /// S7-32 J1-0: the drops of the code cache because the arena had no space for a block.
+    pub code_drops_nospace: u64,
+    /// S7-32 J1-0: lookups (`code_for`) that found the block already translated and only installed
+    /// it again in the lookup table.
+    pub block_reinstalls: u64,
+}
+
+/// S7-32 J1-0: why the write TLBs of every context are emptied (the counters of [`TurboStats`]).
+#[derive(Clone, Copy)]
+enum WtlbFlush {
+    /// A walk went through a table frame not watched before.
+    Tables,
+    /// A page became a page with translated code.
+    Code,
 }
 
 impl TurboEngine {
@@ -907,7 +937,11 @@ impl TurboEngine {
         self.stubs_end = self.arena.used;
     }
 
-    fn flush_write_tlb(&mut self) {
+    fn flush_write_tlb(&mut self, cause: WtlbFlush) {
+        match cause {
+            WtlbFlush::Tables => self.stats.wtlb_flushes_tables += 1,
+            WtlbFlush::Code => self.stats.wtlb_flushes_code += 1,
+        }
         self.wtlb.fill(EMPTY_TLB);
         for slot in &mut self.slots {
             slot.wtlb.fill(EMPTY_TLB);
@@ -947,7 +981,10 @@ impl TurboEngine {
     fn table_written(&mut self, ram: &PhysicalMemory, frame: u64) {
         match self.pt_frames.get(&frame).copied() {
             None => {}
-            Some(levels) if levels & 2 != 0 => self.flush_translations(ram),
+            Some(levels) if levels & 2 != 0 => {
+                self.stats.flushes_upper += 1;
+                self.flush_translations(ram);
+            }
             Some(_) => {
                 self.stats.leaf_drops += 1;
                 for reference in self.take_leaf_refs(frame) {
@@ -1145,6 +1182,7 @@ impl TurboEngine {
         if let Some((ranges, overflowed)) = ram.take_code_watch_hits() {
             if overflowed {
                 // More writes than the log keeps: what they changed is unknown, start over.
+                self.stats.flushes_overflow += 1;
                 self.drop_code(ram);
                 self.flush_translations(ram);
                 return;
@@ -1223,6 +1261,7 @@ impl TurboEngine {
 
     /// Every translated block, single and remembered decode (the code cache starts empty).
     fn drop_code(&mut self, ram: &PhysicalMemory) {
+        self.stats.code_drops += 1;
         self.arena.reset(self.stubs_end);
         self.blocks.clear();
         self.crossings.clear();
@@ -1316,12 +1355,13 @@ impl TurboEngine {
         let page = physical.get() >> 12;
         let (new, leaf) = self.watch_tables(env.ram, &tables);
         if new {
-            self.flush_write_tlb();
+            self.flush_write_tlb(WtlbFlush::Tables);
         }
         self.last_leaf = leaf;
         let mode = env.mode;
         if let Some(info) = self.blocks.get(&(rip, page, mode)) {
             let code = info.code;
+            self.stats.block_reinstalls += 1;
             self.install(rip, code, page);
             return Some(code);
         }
@@ -1331,7 +1371,7 @@ impl TurboEngine {
         if !matches!(compiled, jit::Compiled::NoSpace) && !env.ram.code_watch(physical) {
             env.ram.set_code_watch(physical, true);
             // No write entry may point at a page with code.
-            self.flush_write_tlb();
+            self.flush_write_tlb(WtlbFlush::Code);
         }
         let code = match compiled {
             jit::Compiled::Block(code, instructions, ranges) => {
@@ -1347,7 +1387,7 @@ impl TurboEngine {
                 if !env.ram.code_watch(physical) {
                     env.ram.set_code_watch(physical, true);
                     // No write entry may point at a code page.
-                    self.flush_write_tlb();
+                    self.flush_write_tlb(WtlbFlush::Code);
                 }
                 code
             }
@@ -1374,6 +1414,7 @@ impl TurboEngine {
             },
             jit::Compiled::NoSpace => {
                 // Start over with an empty code cache.
+                self.stats.code_drops_nospace += 1;
                 self.drop_code(env.ram);
                 return None;
             }
@@ -1417,7 +1458,7 @@ impl TurboEngine {
         self.keep_decodes(page);
         if !env.ram.code_watch(physical) {
             env.ram.set_code_watch(physical, true);
-            self.flush_write_tlb();
+            self.flush_write_tlb(WtlbFlush::Code);
         }
         match compiled {
             jit::Compiled::Block(code, _, ranges) => {
@@ -1428,13 +1469,14 @@ impl TurboEngine {
                 self.code_pages.entry(page).or_default();
                 if !env.ram.code_watch(physical) {
                     env.ram.set_code_watch(physical, true);
-                    self.flush_write_tlb();
+                    self.flush_write_tlb(WtlbFlush::Code);
                 }
                 Some(code)
             }
             jit::Compiled::Slow => None,
             jit::Compiled::NoSpace => {
                 // Start over with an empty code cache (the next lookup translates again).
+                self.stats.code_drops_nospace += 1;
                 self.drop_code(env.ram);
                 None
             }
@@ -1466,7 +1508,7 @@ impl TurboEngine {
         )?;
         let (new, _) = self.watch_tables(env.ram, &tables);
         if new {
-            self.flush_write_tlb();
+            self.flush_write_tlb(WtlbFlush::Tables);
         }
         // A crossing block depends on two translations; its lookup entry names the leaf of the
         // first, so any write to the second's leaf table drops all translations (as a write to an
@@ -1502,6 +1544,7 @@ impl TurboEngine {
             jit::Compiled::Block(code, _, _) => code,
             jit::Compiled::NoSpace => {
                 // Start over with an empty code cache (the next lookup translates again).
+                self.stats.code_drops_nospace += 1;
                 self.drop_code(env.ram);
                 return None;
             }
@@ -1520,7 +1563,7 @@ impl TurboEngine {
                 env.ram.set_code_watch(phys, true);
             }
         }
-        self.flush_write_tlb();
+        self.flush_write_tlb(WtlbFlush::Code);
         self.crossings.insert((rip, page, mode), (next_page, code));
         self.stats.compiled_blocks += 1;
         Some(code)
@@ -1885,7 +1928,7 @@ impl TurboEngine {
         let page = walk.physical >> 12;
         let (new_tables, leaf) = self.watch_tables(ram, &walk.tables);
         if new_tables {
-            self.flush_write_tlb();
+            self.flush_write_tlb(WtlbFlush::Tables);
         }
         if write && (self.pt_frames.contains_key(&page) || self.code_bytes.contains_key(&page)) {
             return;
@@ -1937,7 +1980,7 @@ impl TurboEngine {
         let page = physical.get() >> 12;
         let (new_tables, leaf) = self.watch_tables(ram, &tables);
         if new_tables {
-            self.flush_write_tlb();
+            self.flush_write_tlb(WtlbFlush::Tables);
         }
         if write
             && (self.pt_frames.contains_key(&page)
@@ -2860,7 +2903,12 @@ unsafe extern "C" fn rdtsc_helper(
         return -3;
     };
     // SAFETY: the engine of the run.
-    unsafe { (*env.engine).stats.rdtsc_calls += 1 };
+    let engine = unsafe { &mut *env.engine };
+    engine.stats.rdtsc_calls += 1;
+    // S7-32 J1-0: the RDTSC sites of generated code (profile only).
+    if let Some(profile) = engine.profile.as_deref_mut() {
+        profile.rdtsc(rip);
+    }
     use od_isa::Register;
     let value = match (env.tsc_next.take(), env.tick) {
         (Some(tsc), Some(tick)) => {

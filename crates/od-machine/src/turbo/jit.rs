@@ -8,7 +8,7 @@ use super::{
 use od_isa::Register;
 use od_isa::long_decode::{
     self, AddressBase, ArithmeticKind, ConditionCode, Instruction, LogicKind, MemoryOperand,
-    OpcodeMap, Operand, Operation, Prefixes, ShiftKind, Sse3Source, Sse41Operand,
+    OpcodeMap, Operand, Operation, Prefixes, ShiftKind, Sse3Source, Sse41Kind, Sse41Operand,
     SseLogicPermuteKind,
 };
 use od_isa::memory::{AccessContext, GuestMemory, MemoryError};
@@ -458,6 +458,10 @@ fn plan(insn: &Instruction) -> Option<Plan> {
         // the six as defined after it whatever the count: the static effects of the decode).
         Operation::RepCmps { .. } if repe_cmps_admitted(insn) => p(Role::Straight, F_ALL, 0, true),
         Operation::Pause | Operation::Endbr64Nop => p(Role::Straight, 0, 0, false),
+        // S7-32 J1a: PREFETCHW (SDM Vol. 2B "PREFETCHW"): a hint; no access, no exception, no
+        // state but RIP. The general step admits it in the set at CPL0 and CPL3 (the `0F 0D`
+        // decode) and runs it as a no-op.
+        Operation::Prefetchw => p(Role::Straight, 0, 0, false),
         Operation::AddGsLoad { dst, src } | Operation::CmpGsLoad { dst, src }
             if insn.prefixes.group1.is_none()
                 && mem_ok(&src)
@@ -531,6 +535,84 @@ fn plan(insn: &Instruction) -> Option<Plan> {
             if mem_ok(&destination) && !matches!(insn.prefixes.segment, Some(0x64 | 0x65)) =>
         {
             p(Role::Straight, 0, F_ALL & !F_AF, true)
+        }
+        // S7-32 J1b: the LOCK forms of the profile decoder's bit operations (BTS/BTR m64, r64;
+        // BTS/BTR m32/m64, imm8; neither decodes with a segment prefix): CF defined, the other
+        // flags kept (their definedness is the decoder's static effects).
+        Operation::LockBitMem { base: memory, .. }
+        | Operation::LockBitMemImm {
+            destination: memory,
+            ..
+        } if mem_ok(&memory) && !matches!(insn.prefixes.segment, Some(0x64 | 0x65)) => {
+            p(Role::Straight, 0, F_CF, true)
+        }
+        // S7-32 J1b: the locked read-modify-write forms of the general decoder at every width
+        // (the general step admits every lockable kind in the set at CPL0 and CPL3); 8/16-bit
+        // ADC/SBB have no emitter (as the plain forms).
+        Operation::LockedRmw { op, destination }
+            if op.is_lockable()
+                && mem_ok(&destination)
+                && !matches!(insn.prefixes.segment, Some(0x64 | 0x65)) =>
+        {
+            use od_isa::long_decode::LockedRmwOp;
+            let narrow = matches!(destination.size, OperandSize::Byte | OperandSize::Word);
+            match op {
+                LockedRmwOp::Arithmetic { kind, .. } => match kind {
+                    ArithmeticKind::Adc | ArithmeticKind::Sbb if narrow => None,
+                    ArithmeticKind::Adc | ArithmeticKind::Sbb => {
+                        p(Role::Straight, F_CF, F_ALL, true)
+                    }
+                    ArithmeticKind::Inc | ArithmeticKind::Dec => {
+                        p(Role::Straight, F_CF, F_ALL & !F_CF, true)
+                    }
+                    ArithmeticKind::Cmp => None,
+                    _ => p(Role::Straight, 0, F_ALL, true),
+                },
+                LockedRmwOp::Logic {
+                    kind: LogicKind::Not,
+                    ..
+                } => p(Role::Straight, 0, 0, true),
+                LockedRmwOp::Logic { .. } => p(Role::Straight, 0, F_ALL & !F_AF, true),
+                LockedRmwOp::Xadd { .. } | LockedRmwOp::Cmpxchg { .. } => {
+                    p(Role::Straight, 0, F_ALL, true)
+                }
+                LockedRmwOp::Xchg { .. } => p(Role::Straight, 0, 0, true),
+                LockedRmwOp::Bit { .. } => p(Role::Straight, 0, F_CF, true),
+            }
+        }
+        // S7-32 J1b: XCHG r/m, r with memory (`87`, dword or qword, always locked) exactly where
+        // the general step admits it (no 66/67, a REX.W qword or a dword without it).
+        Operation::XchgMemory { memory, .. }
+            if insn.opcode.map == OpcodeMap::Primary
+                && insn.opcode.byte == 0x87
+                && matches!(insn.prefixes.group1, None | Some(0xf0))
+                && !insn.prefixes.operand_override
+                && !insn.prefixes.address_override
+                && insn.prefixes.segment.is_none()
+                && mem_ok(&memory)
+                && match memory.size {
+                    OperandSize::Dword => {
+                        size == OperandSize::Dword
+                            && insn.prefixes.rex.is_none_or(|rex| rex & 8 == 0)
+                    }
+                    OperandSize::Qword => {
+                        size == OperandSize::Qword
+                            && insn.prefixes.rex.is_some_and(|rex| rex & 8 != 0)
+                    }
+                    _ => false,
+                } =>
+        {
+            p(Role::Straight, 0, 0, true)
+        }
+        // S7-32 J1b: CMPXCHG16B m128 (`[F0] REX.W 0F C7 /1`): ZF only.
+        Operation::Cmpxchg16b { destination }
+            if insn.opcode.map == OpcodeMap::Escape0f
+                && insn.opcode.byte == 0xc7
+                && size == OperandSize::Qword
+                && insn.prefixes.segment.is_none()
+                && mem_ok(&destination) =>
+        {
+            p(Role::Straight, 0, F_ZF, true)
         }
         Operation::Bswap { dst }
             if matches!(dst.size(), OperandSize::Dword | OperandSize::Qword)
@@ -760,6 +842,68 @@ enum SseForm {
     Punpcklqdq { dst: u8, src: u8 },
     /// PSHUFD: dword `i` of DEST := dword `(control >> 2i) & 3` of SRC.
     Pshufd { dst: u8, src: u8, control: u8 },
+    /// S7-32 J1a: one quadword of XMM `src` (the high one with `src_high`) into one quadword of
+    /// XMM `dst`, the other quadword kept: MOVLHPS (SDM Vol. 2B "MOVLHPS": DEST[127:64] :=
+    /// SRC[63:0]) and MOVHLPS ("MOVHLPS": DEST[63:0] := SRC[127:64]).
+    Half {
+        dst: u8,
+        dst_high: bool,
+        src: u8,
+        src_high: bool,
+    },
+    /// S7-32 J1a: MOVD r32, xmm and MOVQ r64, xmm (SDM Vol. 2B "MOVD/MOVQ"): the low dword
+    /// (zero-extended to 64 bits: a 32-bit destination) or quadword of XMM `src`.
+    ToGpr { src: u8, dst: Register, dword: bool },
+    /// S7-32 J1a: a load of `bytes` (4 or 8) at `mem` into the low dword/quadword (the high
+    /// quadword with `high`) of XMM `xmm`; `zero_rest` clears the rest of the register, otherwise
+    /// it is kept. MOVSS/MOVSD xmm, m32/m64 ("MOVSS", "MOVSD": the rest cleared), MOVQ xmm, m64 and
+    /// MOVD xmm, m32 ("MOVQ", "MOVD/MOVQ": the rest cleared), MOVLPS/MOVLPD xmm, m64 ("MOVLPS",
+    /// "MOVLPD": DEST[63:0] := m64) and MOVHPS/MOVHPD xmm, m64 ("MOVHPS", "MOVHPD": DEST[127:64]
+    /// := m64). No alignment check (none of them has one).
+    LoadPart {
+        xmm: u8,
+        mem: MemoryOperand,
+        bytes: u32,
+        high: bool,
+        zero_rest: bool,
+    },
+    /// S7-32 J1a: a store of the low `bytes` (4 or 8) of XMM `xmm` (of its high quadword with
+    /// `high`) at `mem`: MOVSS/MOVSD m, xmm, MOVQ m64, xmm, MOVD m32, xmm, MOVLPS/MOVLPD m64, xmm
+    /// (SRC[63:0]) and MOVHPS/MOVHPD m64, xmm ("MOVHPS", "MOVHPD": SRC[127:64]).
+    StorePart {
+        xmm: u8,
+        mem: MemoryOperand,
+        bytes: u32,
+        high: bool,
+    },
+    /// S7-32 J1a: the low `bytes` (4 or 8) of XMM `src` into XMM `dst`; `zero_rest` clears the rest
+    /// of `dst` (MOVQ xmm, xmm: "MOVQ", DEST[127:64] := 0), otherwise it is kept (the register
+    /// forms of MOVSD and MOVSS: "MOVSD"/"MOVSS", DEST[127:64] / DEST[127:32] unmodified).
+    LowMove {
+        dst: u8,
+        src: u8,
+        bytes: u32,
+        zero_rest: bool,
+    },
+    /// S7-32 J1a: the shifts of XMM `dst` by an immediate `count` (SDM Vol. 2B "PSLLW/PSLLD/PSLLQ",
+    /// "PSRLW/PSRLD/PSRLQ", "PSRAW/PSRAD/PSRAQ", "PSLLDQ", "PSRLDQ"): a count above 15/31/63 (bytes:
+    /// above 15) clears the register, an arithmetic one fills each element with its sign bit.
+    ShiftImm { kind: XmmShift, dst: u8, count: u8 },
+}
+
+/// S7-32 J1a: the immediate shifts of [`SseForm::ShiftImm`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum XmmShift {
+    /// Logical left shift of each element of `bits` bits.
+    Left { bits: u32 },
+    /// Logical right shift of each element of `bits` bits.
+    Right { bits: u32 },
+    /// Arithmetic right shift of each element of `bits` bits.
+    Arith { bits: u32 },
+    /// PSLLDQ: the whole register left by `count` bytes.
+    LeftBytes,
+    /// PSRLDQ: the whole register right by `count` bytes.
+    RightBytes,
 }
 
 /// The SSE template of `insn`, if it has one.
@@ -994,6 +1138,203 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
             src: source,
             control,
         }),
+        // S7-32 J1a: the moves of halves, scalars and general registers. Each form is executed by
+        // the general step behind the same gate as the forms above (the FP member, then `#UD` for
+        // CR0.EM = 1 or CR4.OSFXSR = 0, then `#NM` for CR0.TS = 1): `Sse2Int` by `step_sse2_int`
+        // (`sse2_gate_fault`), `MovlpdLoadMemory`/`MovhpdLoadMemory`/`MovhpsLoadMemory`/
+        // `MovqFromXmm` by `step_xmm_handler_form`, the MOVSS/MOVSD forms and the immediate shifts
+        // through `sse_cpl0_form` (`sse_cpl0_gate`), MOVNTDQA by `step_sse41`.
+        Operation::Sse2Int {
+            kind, xmm, operand, ..
+        } => sse2_int_form(kind, xmm, operand),
+        Operation::MovlpdLoadMemory {
+            destination,
+            source,
+        } => load_part(destination, source, 8, false, false),
+        Operation::MovhpdLoadMemory {
+            destination,
+            source,
+        }
+        | Operation::MovhpsLoadMemory {
+            destination,
+            source,
+        } => load_part(destination, source, 8, true, false),
+        Operation::MovsdLoadMemory {
+            destination,
+            source,
+        } => load_part(destination, source, 8, false, true),
+        Operation::MovssLoadMemory {
+            destination,
+            source,
+        } => load_part(destination, source, 4, false, true),
+        Operation::MovsdStoreMemory {
+            destination,
+            source,
+        }
+        | Operation::MovqFromXmm {
+            destination,
+            source,
+        } => store_part(source, destination, 8, false),
+        Operation::MovssStoreMemory {
+            destination,
+            source,
+        } => store_part(source, destination, 4, false),
+        Operation::MovsdRegister {
+            destination,
+            source,
+        }
+        | Operation::MovsdStoreRegister {
+            destination,
+            source,
+        } => Some(SseForm::LowMove {
+            dst: destination,
+            src: source,
+            bytes: 8,
+            zero_rest: false,
+        }),
+        Operation::MovssRegister {
+            destination,
+            source,
+        } => Some(SseForm::LowMove {
+            dst: destination,
+            src: source,
+            bytes: 4,
+            zero_rest: false,
+        }),
+        // S7-32 J1a: the shifts by an immediate (the general core of the set, `sse_cpl0_form`).
+        Operation::PsllwImmediateRegister { destination, count } => {
+            shift_imm(XmmShift::Left { bits: 16 }, destination, count)
+        }
+        Operation::PslldImmediateRegister { destination, count } => {
+            shift_imm(XmmShift::Left { bits: 32 }, destination, count)
+        }
+        Operation::PsllqImmediateRegister { destination, count } => {
+            shift_imm(XmmShift::Left { bits: 64 }, destination, count)
+        }
+        Operation::PsrlwImmediateRegister { destination, count } => {
+            shift_imm(XmmShift::Right { bits: 16 }, destination, count)
+        }
+        Operation::PsrldImmediateRegister { destination, count } => {
+            shift_imm(XmmShift::Right { bits: 32 }, destination, count)
+        }
+        Operation::PsrlqImmediateRegister { destination, count } => {
+            shift_imm(XmmShift::Right { bits: 64 }, destination, count)
+        }
+        Operation::PsrawImmediateRegister { destination, count } => {
+            shift_imm(XmmShift::Arith { bits: 16 }, destination, count)
+        }
+        Operation::PsradImmediateRegister { destination, count } => {
+            shift_imm(XmmShift::Arith { bits: 32 }, destination, count)
+        }
+        Operation::PslldqImmediateRegister { destination, count } => {
+            shift_imm(XmmShift::LeftBytes, destination, count)
+        }
+        Operation::PsrldqImmediateRegister { destination, count } => {
+            shift_imm(XmmShift::RightBytes, destination, count)
+        }
+        // S7-32 J1a: MOVNTDQA xmm, m128 (SDM Vol. 2B "MOVNTDQA": a 16-byte aligned load, `#GP(0)`
+        // otherwise; the hint has no effect here): `step_sse41` checks the same gate (CR0.EM,
+        // CR4.OSFXSR, then CR0.TS) on a state whose CR0/CR4 are known, which a turbo run needs.
+        Operation::Sse41 {
+            kind: Sse41Kind::Movntdqa,
+            xmm,
+            operand: Sse41Operand::Memory(memory),
+            ..
+        } => mem128(false, true, xmm, memory),
+        _ => None,
+    }
+}
+
+/// S7-32 J1a: [`SseForm::LoadPart`] of an operand the templates address.
+fn load_part(
+    xmm: u8,
+    mem: MemoryOperand,
+    bytes: u32,
+    high: bool,
+    zero_rest: bool,
+) -> Option<SseForm> {
+    mem_ok(&mem).then_some(SseForm::LoadPart {
+        xmm,
+        mem,
+        bytes,
+        high,
+        zero_rest,
+    })
+}
+
+/// S7-32 J1a: [`SseForm::StorePart`] of an operand the templates address.
+fn store_part(xmm: u8, mem: MemoryOperand, bytes: u32, high: bool) -> Option<SseForm> {
+    mem_ok(&mem).then_some(SseForm::StorePart {
+        xmm,
+        mem,
+        bytes,
+        high,
+    })
+}
+
+fn shift_imm(kind: XmmShift, dst: u8, count: u8) -> Option<SseForm> {
+    Some(SseForm::ShiftImm { kind, dst, count })
+}
+
+/// S7-32 J1a: the templates of the `Sse2Int` forms besides the non-temporal stores (the integer
+/// SSE2 forms of `step_sse2_int`; `xmm` is the ModRM.reg XMM register, `operand` the other one):
+/// the moves of halves, of the low quadword/dword into general registers and memory, MOVQ between
+/// XMM registers and from m64, and the register forms of MOVDQA/MOVDQU. Every other kind has no
+/// template (MOVD/MOVQ xmm, r/m decode as `MoveIntegerToXmm` for every encoding the decoder takes:
+/// `FromInteger`).
+fn sse2_int_form(kind: Sse2IntKind, xmm: u8, operand: Sse41Operand) -> Option<SseForm> {
+    let gpr = |encoding: u8| Register::from_encoding(encoding);
+    match (kind, operand) {
+        (Sse2IntKind::Movlhps, Sse41Operand::Xmm(src)) => Some(SseForm::Half {
+            dst: xmm,
+            dst_high: true,
+            src,
+            src_high: false,
+        }),
+        (Sse2IntKind::Movhlps, Sse41Operand::Xmm(src)) => Some(SseForm::Half {
+            dst: xmm,
+            dst_high: false,
+            src,
+            src_high: true,
+        }),
+        (Sse2IntKind::MovlLoad, Sse41Operand::Memory(mem)) => load_part(xmm, mem, 8, false, false),
+        (Sse2IntKind::MovhLoad, Sse41Operand::Memory(mem)) => load_part(xmm, mem, 8, true, false),
+        (Sse2IntKind::MovqLoad, Sse41Operand::Memory(mem)) => load_part(xmm, mem, 8, false, true),
+        (Sse2IntKind::MovlStore, Sse41Operand::Memory(mem)) => store_part(xmm, mem, 8, false),
+        (Sse2IntKind::MovhStore, Sse41Operand::Memory(mem)) => store_part(xmm, mem, 8, true),
+        (Sse2IntKind::MovqStore | Sse2IntKind::MovqToGeneral, Sse41Operand::Memory(mem)) => {
+            store_part(xmm, mem, 8, false)
+        }
+        (Sse2IntKind::MovdStore, Sse41Operand::Memory(mem)) => store_part(xmm, mem, 4, false),
+        (Sse2IntKind::MovqToGeneral, Sse41Operand::Gpr(encoding)) => Some(SseForm::ToGpr {
+            src: xmm,
+            dst: gpr(encoding)?,
+            dword: false,
+        }),
+        (Sse2IntKind::MovdStore, Sse41Operand::Gpr(encoding)) => Some(SseForm::ToGpr {
+            src: xmm,
+            dst: gpr(encoding)?,
+            dword: true,
+        }),
+        // MOVQ xmm, xmm (`F3 0F 7E` and `66 0F D6`): the low quadword, the high one cleared.
+        (Sse2IntKind::MovqLoad, Sse41Operand::Xmm(src)) => Some(SseForm::LowMove {
+            dst: xmm,
+            src,
+            bytes: 8,
+            zero_rest: true,
+        }),
+        (Sse2IntKind::MovqStore, Sse41Operand::Xmm(dst)) => Some(SseForm::LowMove {
+            dst,
+            src: xmm,
+            bytes: 8,
+            zero_rest: true,
+        }),
+        (Sse2IntKind::MovdqRegisterLoad, Sse41Operand::Xmm(src)) => {
+            Some(SseForm::Copy { dst: xmm, src })
+        }
+        (Sse2IntKind::MovdqRegisterStore, Sse41Operand::Xmm(dst)) => {
+            Some(SseForm::Copy { dst, src: xmm })
+        }
         _ => None,
     }
 }
@@ -1631,13 +1972,16 @@ impl<'e> Ctx<'e> {
         }
     }
 
-    /// BT/BTS/BTR/BTC with a register base, or a memory base and an immediate offset.
+    /// BT/BTS/BTR/BTC with a register base, or a memory base and an immediate offset; with
+    /// `atomic` (S7-32 J1b: the LOCK forms, a memory destination) the access is the locked walk of
+    /// [`Self::rmw_check`].
     fn bit(
         &mut self,
         kind: od_isa::long_decode::BitKind,
         dst: Operand,
         offset: od_isa::long_decode::BitOffset,
         live_after: u8,
+        atomic: bool,
     ) -> bool {
         use od_isa::long_decode::{BitKind, BitOffset};
         let size = match dst {
@@ -1647,6 +1991,71 @@ impl<'e> Ctx<'e> {
         };
         let width = size_bytes(size) * 8;
         let x64 = size == OperandSize::Qword;
+        if atomic {
+            // S7-32 J1b: LOCK BTS/BTR/BTC m, r/imm8 (SDM Vol. 2A "BTS", "BTR", "BTC"): the element
+            // the offset selects (a register offset: the signed offset / width elements from the
+            // operand, the bit offset mod width; an immediate: the bit imm8 mod width of the
+            // operand itself), read, changed and written back through its write-TLB entry (one
+            // vCPU runs turbo: a plain load and store are atomic for the guest, plan D4); CF is
+            // the old bit. A miss makes the locked walk and starts the instruction again.
+            let Operand::Memory(mem) = dst else {
+                return false;
+            };
+            if !mem_ok(&mem) || kind == BitKind::Test {
+                return false;
+            }
+            let bytes = size_bytes(size);
+            let start = self.asm.label();
+            self.asm.bind(start);
+            match offset {
+                BitOffset::Register(view) => {
+                    self.load_reg(17, view);
+                    match view.size() {
+                        OperandSize::Dword => self.asm.emit(a64::sxtw(17, 17)),
+                        OperandSize::Word => self.asm.emit(a64::sxth(17, 17)),
+                        _ => {}
+                    }
+                    self.address(&mem, false);
+                    let asm = &mut self.asm;
+                    asm.emit(a64::asr_imm(true, 16, 17, width.trailing_zeros()));
+                    asm.emit(a64::add_reg(
+                        true,
+                        ADDR,
+                        ADDR,
+                        16,
+                        LSL,
+                        bytes.trailing_zeros(),
+                    ));
+                    asm.emit(a64::and_imm(true, 17, 17, u64::from(width - 1)).unwrap());
+                }
+                BitOffset::Immediate(_) => self.address(&mem, false),
+            }
+            self.rmw_check(bytes, start);
+            // ADDR becomes the host address (no slow path after this point).
+            let asm = &mut self.asm;
+            asm.emit(a64::add_reg(true, ADDR, ADDR, 14, LSL, 0));
+            asm.emit(a64::ldr_imm(bytes, T0, ADDR, 0));
+            if let BitOffset::Immediate(value) = offset {
+                asm.emit(a64::movz(false, 17, u32::from(value) & (width - 1), 0));
+            }
+            // T1 = old bit, x16 = mask, T2 = the new element.
+            asm.emit(a64::lsrv(true, T1, T0, 17));
+            asm.emit(a64::and_imm(false, T1, T1, 1).unwrap());
+            asm.emit(a64::movz(true, 16, 1, 0));
+            asm.emit(a64::lslv(true, 16, 16, 17));
+            asm.emit(match kind {
+                BitKind::Set => a64::orr_reg(x64, T2, T0, 16),
+                BitKind::Reset => a64::bic_reg(x64, T2, T0, 16),
+                _ => a64::eor_reg(x64, T2, T0, 16),
+            });
+            asm.emit(a64::str_imm(bytes, T2, ADDR, 0));
+            if live_after & F_CF != 0 {
+                // C (ARM sense) = !CF.
+                asm.emit(a64::eor_imm(false, T1, T1, 1).unwrap());
+                asm.emit(a64::rmif(T1, 63, 2));
+            }
+            return true;
+        }
         if let (Operand::Memory(mem), BitOffset::Register(view)) = (dst, offset) {
             // The signed offset picks the element: floor(offset / width) elements from the
             // operand, the bit is offset mod width (Euclidean, a power of two).
@@ -1769,7 +2178,9 @@ impl<'e> Ctx<'e> {
 
     /// The write TLB for a read-modify-write of `bytes` at ADDR (x14 = addend on a hit). A miss
     /// makes the locked walk of the general path (accessed and dirty bits) and starts the
-    /// instruction again at `restart`; a refusal exits before it.
+    /// instruction again at `restart`; a refusal exits before it. The access after it is a plain
+    /// load and store through the host address: atomic for the guest because one vCPU runs turbo
+    /// (plan J1, contract 4.7 and D4; LSE atomics come with turbo on several vCPUs, S8-24).
     fn rmw_check(&mut self, bytes: u32, restart: Label) {
         let slow = self.asm.label();
         self.tlb_check(bytes, true, slow);
@@ -2083,8 +2494,183 @@ impl<'e> Ctx<'e> {
                 }
                 asm.emit(a64::stp(T0, T1, 16, at(dst)));
             }
+            SseForm::Half {
+                dst,
+                dst_high,
+                src,
+                src_high,
+            } => {
+                let quadword = |xmm: u8, high: bool| (at(xmm) + 8 * i32::from(high)) as u32;
+                let asm = &mut self.asm;
+                asm.emit(a64::ldr_imm(8, T0, 16, quadword(src, src_high)));
+                asm.emit(a64::str_imm(8, T0, 16, quadword(dst, dst_high)));
+            }
+            SseForm::ToGpr { src, dst, dword } => {
+                // A 32-bit load zero-extends: MOVD r32, xmm clears bits 63:32 of the register.
+                let bytes = if dword { 4 } else { 8 };
+                self.asm.emit(a64::ldr_imm(bytes, T0, 16, at(src) as u32));
+                self.store_gpr64(T0, dst);
+            }
+            SseForm::LoadPart {
+                xmm,
+                mem,
+                bytes,
+                high,
+                zero_rest,
+            } => {
+                debug_assert!(if zero_rest { !high } else { bytes == 8 });
+                self.address(&mem, false);
+                self.load_mem(bytes, T0, &[]);
+                self.xmm_reload();
+                if zero_rest {
+                    // x9 holds the value zero-extended (a 4-byte load included): the low quadword
+                    // of the register, the high one cleared.
+                    self.asm.emit(a64::stp(T0, XZR, 16, at(xmm)));
+                } else {
+                    let offset = (at(xmm) + 8 * i32::from(high)) as u32;
+                    self.asm.emit(a64::str_imm(8, T0, 16, offset));
+                }
+            }
+            SseForm::StorePart {
+                xmm,
+                mem,
+                bytes,
+                high,
+            } => {
+                // The value first (x16 is clobbered by a call of the memory helper), then the
+                // address and the store (T0 is passed to the helper on a miss).
+                let offset = (at(xmm) + 8 * i32::from(high)) as u32;
+                self.asm.emit(a64::ldr_imm(bytes, T0, 16, offset));
+                self.address(&mem, false);
+                self.store_mem(bytes, T0, &[]);
+            }
+            SseForm::LowMove {
+                dst,
+                src,
+                bytes,
+                zero_rest,
+            } => {
+                let asm = &mut self.asm;
+                asm.emit(a64::ldr_imm(bytes, T0, 16, at(src) as u32));
+                if zero_rest {
+                    debug_assert_eq!(bytes, 8);
+                    asm.emit(a64::stp(T0, XZR, 16, at(dst)));
+                } else {
+                    asm.emit(a64::str_imm(bytes, T0, 16, at(dst) as u32));
+                }
+            }
+            SseForm::ShiftImm { kind, dst, count } => {
+                self.xmm_shift(kind, at(dst), u32::from(count));
+            }
         }
         true
+    }
+
+    /// S7-32 J1a: the shift of [`SseForm::ShiftImm`] of the XMM register at `at` (from x16) by
+    /// `count`, known at translation: on its two quadwords (x9 low, x10 high), each element
+    /// independently.
+    fn xmm_shift(&mut self, kind: XmmShift, at: i32, count: u32) {
+        let asm = &mut self.asm;
+        match kind {
+            XmmShift::Left { bits } | XmmShift::Right { bits } => {
+                if count >= bits {
+                    asm.emit(a64::stp(XZR, XZR, 16, at));
+                    return;
+                }
+                if count == 0 {
+                    return;
+                }
+                let left = matches!(kind, XmmShift::Left { .. });
+                // The bits of each element that stay its own after the shift (the ones a shift of
+                // the whole quadword brings in from the next element are cleared).
+                let element = if bits == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << bits) - 1
+                };
+                let kept = if left {
+                    (element << count) & element
+                } else {
+                    element >> count
+                };
+                let mask = (0..64 / bits).fold(0u64, |mask, lane| mask | kept << (bits * lane));
+                asm.emit(a64::ldp(T0, T1, 16, at));
+                for r in [T0, T1] {
+                    asm.emit(if left {
+                        a64::lsl_imm(true, r, r, count)
+                    } else {
+                        a64::lsr_imm(true, r, r, count)
+                    });
+                    if bits != 64 {
+                        match a64::and_imm(true, r, r, mask) {
+                            Some(word) => asm.emit(word),
+                            None => {
+                                asm.mov_imm64(13, mask);
+                                asm.emit(a64::and_reg(true, r, r, 13));
+                            }
+                        }
+                    }
+                }
+                asm.emit(a64::stp(T0, T1, 16, at));
+            }
+            XmmShift::Arith { bits } => {
+                if count == 0 {
+                    return;
+                }
+                // A count of the width or more fills each element with its sign bit, as a shift by
+                // width - 1 does.
+                let c = count.min(bits - 1);
+                asm.emit(a64::ldp(T0, T1, 16, at));
+                for (source, result) in [(T0, 14), (T1, 15)] {
+                    for lane in 0..64 / bits {
+                        asm.emit(a64::sbfx(true, 13, source, bits * lane + c, bits - c));
+                        asm.emit(a64::bfi(true, result, 13, bits * lane, bits));
+                    }
+                }
+                asm.emit(a64::stp(14, 15, 16, at));
+            }
+            XmmShift::RightBytes | XmmShift::LeftBytes => {
+                if count >= 16 {
+                    asm.emit(a64::stp(XZR, XZR, 16, at));
+                    return;
+                }
+                if count == 0 {
+                    return;
+                }
+                let right = kind == XmmShift::RightBytes;
+                if count >= 8 {
+                    // One quadword moves into the other, the vacated one is cleared.
+                    let shift = 8 * (count - 8);
+                    let from = if right { at + 8 } else { at };
+                    asm.emit(a64::ldr_imm(8, T0, 16, from as u32));
+                    if shift != 0 {
+                        asm.emit(if right {
+                            a64::lsr_imm(true, T0, T0, shift)
+                        } else {
+                            a64::lsl_imm(true, T0, T0, shift)
+                        });
+                    }
+                    asm.emit(if right {
+                        a64::stp(T0, XZR, 16, at)
+                    } else {
+                        a64::stp(XZR, T0, 16, at)
+                    });
+                    return;
+                }
+                let shift = 8 * count;
+                asm.emit(a64::ldp(T0, T1, 16, at));
+                if right {
+                    // low = (high:low) >> shift, high >>= shift.
+                    asm.emit(a64::extr(true, T0, T1, T0, shift));
+                    asm.emit(a64::lsr_imm(true, T1, T1, shift));
+                } else {
+                    // high = (high:low) >> (64 - shift), low <<= shift.
+                    asm.emit(a64::extr(true, T1, T1, T0, 64 - shift));
+                    asm.emit(a64::lsl_imm(true, T0, T0, shift));
+                }
+                asm.emit(a64::stp(T0, T1, 16, at));
+            }
+        }
     }
 
     // ---- instructions -----------------------------------------------------------------------
@@ -2546,7 +3132,11 @@ impl<'e> Ctx<'e> {
                 }
                 true
             }
-            Operation::Nop | Operation::NopModrm | Operation::Pause | Operation::Endbr64Nop => true,
+            Operation::Nop
+            | Operation::NopModrm
+            | Operation::Pause
+            | Operation::Endbr64Nop
+            | Operation::Prefetchw => true,
             Operation::SetCondition { condition, dst, .. } => {
                 self.cond_value(condition, T0);
                 match dst {
@@ -2946,7 +3536,32 @@ impl<'e> Ctx<'e> {
                 asm.emit(a64::str_imm(8, T0, 19, rflags));
                 true
             }
-            Operation::Bit { kind, dst, offset } => self.bit(kind, dst, offset, live_after),
+            Operation::Bit { kind, dst, offset } => self.bit(kind, dst, offset, live_after, false),
+            // S7-32 J1b: the LOCK bit forms of the profile decoder (BTS/BTR m64, r64 and m32/m64,
+            // imm8).
+            Operation::LockBitMem { kind, base, source } => self.bit(
+                kind,
+                Operand::Memory(base),
+                od_isa::long_decode::BitOffset::Register(source),
+                live_after,
+                true,
+            ),
+            Operation::LockBitMemImm {
+                kind,
+                destination,
+                bit,
+            } => self.bit(
+                kind,
+                Operand::Memory(destination),
+                od_isa::long_decode::BitOffset::Immediate(bit),
+                live_after,
+                true,
+            ),
+            Operation::LockedRmw { op, destination } => {
+                self.locked_rmw(op, destination, live_after)
+            }
+            Operation::XchgMemory { register, memory } => self.xchg_mem(memory, register),
+            Operation::Cmpxchg16b { destination } => self.cmpxchg16b(destination),
             Operation::Divide { signed, divisor } => {
                 // The source first (an exit happens before anything changes), then the helper.
                 self.source_value(divisor, T1, size, &[]);
@@ -3180,39 +3795,7 @@ impl<'e> Ctx<'e> {
             | Operation::CmpxchgMemory {
                 destination,
                 source,
-            } => {
-                let bytes = size_bytes(destination.size);
-                let start = self.asm.label();
-                self.asm.bind(start);
-                self.address(&destination, false);
-                self.rmw_check(bytes, start);
-                // Host address in x15; x9 = expected (accumulator), x10 = replacement.
-                let accumulator = RegisterView::low(Register::Rax, destination.size);
-                self.load_reg(T0, accumulator);
-                self.load_reg(T1, source);
-                let asm = &mut self.asm;
-                asm.emit(a64::add_reg(true, ADDR, ADDR, 14, LSL, 0));
-                asm.emit(a64::ldr_imm(bytes, T2, ADDR, 0));
-                asm.emit(a64::subs_reg(
-                    destination.size == OperandSize::Qword,
-                    XZR,
-                    T0,
-                    T2,
-                ));
-                asm.emit(a64::csel(true, 13, T1, T2, Cond::Eq));
-                asm.emit(a64::str_imm(bytes, 13, ADDR, 0));
-                // The old memory value into T1 (the replacement is stored): `arith_flags` leaves
-                // its operands and writes its result to T2.
-                asm.emit(a64::mov_reg(true, T1, T2));
-                self.arith_flags(ArithmeticKind::Cmp, destination.size, T0, T1, true);
-                // RAX takes the old memory value only on inequality (a dword write zero-extends
-                // RAX).
-                let equal = self.asm.label();
-                self.asm.b_cond_to(Cond::Eq, equal);
-                self.store_reg(T1, accumulator, true);
-                self.asm.bind(equal);
-                true
-            }
+            } => self.cmpxchg_mem(destination, source),
             Operation::LockXaddMem {
                 destination,
                 source,
@@ -3224,20 +3807,7 @@ impl<'e> Ctx<'e> {
             | Operation::XaddMemory {
                 destination,
                 source,
-            } => {
-                let bytes = size_bytes(destination.size);
-                let start = self.asm.label();
-                self.asm.bind(start);
-                self.address(&destination, false);
-                self.rmw_check(bytes, start);
-                self.load_reg(T1, source);
-                self.asm.emit(a64::add_reg(true, ADDR, ADDR, 14, LSL, 0));
-                self.asm.emit(a64::ldr_imm(bytes, T0, ADDR, 0));
-                self.arith_flags(ArithmeticKind::Add, destination.size, T0, T1, true);
-                self.asm.emit(a64::str_imm(bytes, T2, ADDR, 0));
-                self.store_reg(T0, source, true);
-                true
-            }
+            } => self.xadd_mem(destination, source),
             Operation::IncDecGsMem { destination, kind } => {
                 let live = live_after & (F_ALL & !F_CF) != 0;
                 let bytes = size_bytes(destination.size);
@@ -3258,6 +3828,166 @@ impl<'e> Ctx<'e> {
             }
             _ => false,
         }
+    }
+
+    /// CMPXCHG m, r (LOCK or not) of any width through the locked walk (SDM Vol. 2A "CMPXCHG"):
+    /// the accumulator of the operand width (AL, AX, EAX, RAX) is compared with the destination;
+    /// equal: the destination takes the source, else the accumulator takes the destination, which
+    /// is written back unchanged; the flags are those of CMP accumulator, destination.
+    fn cmpxchg_mem(&mut self, destination: MemoryOperand, source: RegisterView) -> bool {
+        let bytes = size_bytes(destination.size);
+        let start = self.asm.label();
+        self.asm.bind(start);
+        self.address(&destination, false);
+        self.rmw_check(bytes, start);
+        // x9 = expected (accumulator), x10 = replacement (both zero-extended from the width, so
+        // that a 32-bit compare of narrow values is their equality).
+        let accumulator = RegisterView::low(Register::Rax, destination.size);
+        self.load_reg(T0, accumulator);
+        self.load_reg(T1, source);
+        let asm = &mut self.asm;
+        asm.emit(a64::add_reg(true, ADDR, ADDR, 14, LSL, 0));
+        asm.emit(a64::ldr_imm(bytes, T2, ADDR, 0));
+        asm.emit(a64::subs_reg(
+            destination.size == OperandSize::Qword,
+            XZR,
+            T0,
+            T2,
+        ));
+        asm.emit(a64::csel(true, 13, T1, T2, Cond::Eq));
+        asm.emit(a64::str_imm(bytes, 13, ADDR, 0));
+        // The old memory value into T1 (the replacement is stored): `arith_flags` leaves its
+        // operands and writes its result to T2.
+        asm.emit(a64::mov_reg(true, T1, T2));
+        self.arith_flags(ArithmeticKind::Cmp, destination.size, T0, T1, true);
+        // The accumulator takes the old memory value only on inequality (a dword write
+        // zero-extends RAX; AL and AX keep the rest of RAX).
+        let equal = self.asm.label();
+        self.asm.b_cond_to(Cond::Eq, equal);
+        self.store_reg(T1, accumulator, true);
+        self.asm.bind(equal);
+        true
+    }
+
+    /// XADD m, r (LOCK or not) of any width through the locked walk (SDM Vol. 2A "XADD"): the
+    /// destination takes the sum, the source register the old destination; the flags of the ADD.
+    fn xadd_mem(&mut self, destination: MemoryOperand, source: RegisterView) -> bool {
+        let bytes = size_bytes(destination.size);
+        let start = self.asm.label();
+        self.asm.bind(start);
+        self.address(&destination, false);
+        self.rmw_check(bytes, start);
+        self.load_reg(T1, source);
+        self.asm.emit(a64::add_reg(true, ADDR, ADDR, 14, LSL, 0));
+        self.asm.emit(a64::ldr_imm(bytes, T0, ADDR, 0));
+        self.arith_flags(ArithmeticKind::Add, destination.size, T0, T1, true);
+        self.asm.emit(a64::str_imm(bytes, T2, ADDR, 0));
+        self.store_reg(T0, source, true);
+        true
+    }
+
+    /// S7-32 J1b: XCHG m, r (always locked; SDM Vol. 2A "XCHG") of any width through the locked
+    /// walk: the destination takes the register, the register the old destination (a dword one
+    /// zero-extended); no flag.
+    fn xchg_mem(&mut self, memory: MemoryOperand, register: RegisterView) -> bool {
+        if !mem_ok(&memory) {
+            return false;
+        }
+        let bytes = size_bytes(memory.size);
+        let start = self.asm.label();
+        self.asm.bind(start);
+        self.address(&memory, false);
+        self.rmw_check(bytes, start);
+        self.load_reg(T1, register);
+        let asm = &mut self.asm;
+        asm.emit(a64::add_reg(true, ADDR, ADDR, 14, LSL, 0));
+        asm.emit(a64::ldr_imm(bytes, T0, ADDR, 0));
+        asm.emit(a64::str_imm(bytes, T1, ADDR, 0));
+        self.store_reg(T0, register, true);
+        true
+    }
+
+    /// S7-32 J1b: the locked read-modify-write forms of the general decoder (`LockedRmw`, any
+    /// width): ADD/ADC/SUB/SBB/INC/DEC/NEG and AND/OR/XOR/NOT through [`Self::alu`] with the
+    /// locked walk, XADD, CMPXCHG, XCHG and BTS/BTR/BTC. The plan admits the forms the emitters
+    /// have (no 8/16-bit ADC/SBB). Atomicity: one vCPU runs turbo (see [`Self::rmw_check`];
+    /// contract 4.7).
+    fn locked_rmw(
+        &mut self,
+        op: od_isa::long_decode::LockedRmwOp,
+        destination: MemoryOperand,
+        live_after: u8,
+    ) -> bool {
+        use od_isa::long_decode::LockedRmwOp;
+        let size = destination.size;
+        match op {
+            LockedRmwOp::Arithmetic { kind, source } => self.alu(
+                AluKind::Arith(kind),
+                Operand::Memory(destination),
+                source,
+                size,
+                false,
+                true,
+                live_after,
+            ),
+            LockedRmwOp::Logic { kind, source } => self.alu(
+                AluKind::Logic(kind),
+                Operand::Memory(destination),
+                source,
+                size,
+                false,
+                true,
+                live_after,
+            ),
+            LockedRmwOp::Xadd { register } => self.xadd_mem(destination, register),
+            LockedRmwOp::Cmpxchg { register } => self.cmpxchg_mem(destination, register),
+            LockedRmwOp::Xchg { register } => self.xchg_mem(destination, register),
+            LockedRmwOp::Bit { kind, offset } => {
+                self.bit(kind, Operand::Memory(destination), offset, live_after, true)
+            }
+        }
+    }
+
+    /// S7-32 J1b: CMPXCHG16B m128 (SDM Vol. 2A "CMPXCHG8B/CMPXCHG16B"): `#GP(0)` for an operand
+    /// that is not 16-byte aligned (the general step raises it); the 16 bytes through the write
+    /// TLB (`host128`: the walk with accessed and dirty bits, a watched or crossing page leaves
+    /// before the instruction); RDX:RAX equal to the operand: the operand takes RCX:RBX, ZF = 1;
+    /// otherwise the operand is written back unchanged, RDX:RAX take it, ZF = 0. No other flag
+    /// changes (Z alone is inserted into NZCV). The pair of `ldp`/`stp` is atomic for the guest
+    /// because one vCPU runs turbo (contract 4.7, as [`Self::rmw_check`]).
+    fn cmpxchg16b(&mut self, destination: MemoryOperand) -> bool {
+        if !mem_ok(&destination) {
+            return false;
+        }
+        self.address(&destination, false);
+        self.aligned128();
+        self.host128(true);
+        self.load_gpr64(14, Register::Rax);
+        self.load_gpr64(15, Register::Rdx);
+        let unequal = self.asm.label();
+        let done = self.asm.label();
+        let asm = &mut self.asm;
+        asm.emit(a64::ldp(T0, T1, 13, 0));
+        asm.emit(a64::eor_reg(true, 14, 14, T0));
+        asm.emit(a64::eor_reg(true, 15, 15, T1));
+        asm.emit(a64::orr_reg(true, 14, 14, 15));
+        asm.cbnz_to(true, 14, unequal);
+        self.load_gpr64(T0, Register::Rbx);
+        self.load_gpr64(T1, Register::Rcx);
+        let asm = &mut self.asm;
+        asm.emit(a64::stp(T0, T1, 13, 0));
+        asm.emit(a64::movz(false, 14, 1, 0));
+        asm.b_to(done);
+        asm.bind(unequal);
+        asm.emit(a64::stp(T0, T1, 13, 0));
+        self.store_gpr64(T0, Register::Rax);
+        self.store_gpr64(T1, Register::Rdx);
+        let asm = &mut self.asm;
+        asm.emit(a64::movz(false, 14, 0, 0));
+        asm.bind(done);
+        // Z := x14 bit 0 (bit 2 of the inserted nibble N Z C V).
+        asm.emit(a64::rmif(14, 62, 4));
+        true
     }
 
     /// The terminator `insn` (it retires; the block ends).

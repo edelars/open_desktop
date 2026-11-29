@@ -10,10 +10,13 @@
 //! FS/GS, LOCK, REP and address-size prefixes.
 //!
 //! Without the profile the engine pays two tests of an `Option` per run (at its start and its
-//! end), one per general step (`note_general_step`) and one per call of the REP helper, and on the
-//! refusal paths of its helpers (cold next to the general step that follows them) the store of
-//! the reason and one test. The profile reads the host clock twice per run: its times are shares,
-//! not a speed measurement.
+//! end), one per general step (`note_general_step`), one per call of the REP helper and one per
+//! call of the RDTSC helper, and on the refusal paths of its helpers (cold next to the general step
+//! that follows them) the store of the reason and one test. The profile reads the host clock twice
+//! per run: its times are shares, not a speed measurement.
+//!
+//! S7-32 J1-0: the profile also counts the RDTSC instructions of generated code by RIP (the
+//! `rdtsc_helper` calls; each one ends a quantum of a board whose clock has an owner).
 
 use super::{HashMap, TurboExit};
 use od_isa::long_decode::Instruction;
@@ -149,6 +152,8 @@ pub(crate) struct SlowProfile {
     mem_refusals: [u64; REFUSALS],
     /// The linear addresses of the not-RAM refusals (the device registers generated code reaches).
     not_ram: HashMap<u64, u64>,
+    /// S7-32 J1-0: the RIPs of the RDTSC instructions of generated code (`rdtsc_helper` calls).
+    rdtsc: HashMap<u64, u64>,
     /// REP helper: refused calls, calls that stopped at the iteration limit, host time inside.
     pub(crate) rep_refused: u64,
     pub(crate) rep_partial: u64,
@@ -173,6 +178,7 @@ impl SlowProfile {
             runs_by_exit: [0; 5],
             mem_refusals: [0; REFUSALS],
             not_ram: HashMap::default(),
+            rdtsc: HashMap::default(),
             rep_refused: 0,
             rep_partial: 0,
             rep_nanos: 0,
@@ -235,6 +241,11 @@ impl SlowProfile {
         if refusal == Refusal::NotRam {
             *self.not_ram.entry(address).or_default() += 1;
         }
+    }
+
+    /// S7-32 J1-0: generated code calls the RDTSC helper for the instruction at `rip`.
+    pub(crate) fn rdtsc(&mut self, rip: u64) {
+        *self.rdtsc.entry(rip).or_default() += 1;
     }
 
     /// The loop runs a general step at `rip` (CPL `cpl`): the one of the last slow exit, or one
@@ -350,6 +361,18 @@ impl SlowProfile {
         let _ = write!(out, "turbo profile: not-RAM addresses (top 16):");
         for (count, address) in not_ram.iter().take(16) {
             let _ = write!(out, " {address:#x} {count}");
+        }
+        let _ = writeln!(out);
+        let mut rdtsc: Vec<(u64, u64)> = self.rdtsc.iter().map(|(&r, &c)| (c, r)).collect();
+        rdtsc.sort_by(|a, b| b.cmp(a));
+        let _ = write!(
+            out,
+            "turbo profile: RDTSC RIPs (top 16 of {}, {} calls): rip count",
+            rdtsc.len(),
+            rdtsc.iter().map(|(count, _)| count).sum::<u64>()
+        );
+        for (count, rip) in rdtsc.iter().take(16) {
+            let _ = write!(out, " {rip:#x} {count}");
         }
         let _ = writeln!(out);
         let _ = writeln!(

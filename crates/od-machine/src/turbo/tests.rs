@@ -2431,7 +2431,7 @@ fn movx(asm: &mut Asm, rng: &mut Rng, v: u64) {
     );
 }
 
-/// XCHG: the general path.
+/// XCHG r, r (the general path) and XCHG m, r (S7-32 J1b: a template, `XchgMemory`).
 fn xchg(asm: &mut Asm, rng: &mut Rng, v: u64) {
     let (a, b) = two(rng);
     let size = [4u8, 8][(v / 2 % 2) as usize];
@@ -2441,6 +2441,11 @@ fn xchg(asm: &mut Asm, rng: &mut Rng, v: u64) {
         let operand = Rm::M(RBX, (rng.below(0x200) * 8) as i32);
         asm.op(&[], size, &[0x87], b, operand, &[]);
     }
+}
+
+/// S7-32 J1b: the memory forms of [`xchg`] have a template.
+fn xchg_jit(v: u64) -> bool {
+    v % 2 == 1
 }
 
 /// CMPXCHG m32/m64 with LOCK, without a prefix and with a DS prefix, the accumulator equal to the
@@ -2932,6 +2937,334 @@ fn sse_reg(asm: &mut Asm, rng: &mut Rng, v: u64) {
     }
 }
 
+/// S7-32 J1a: an 8- or 4-byte operand of the scalar and half moves: `[rax]` (RAX loaded before
+/// it), `[rbp - 24]`, RIP-relative (the forms the profile decoder of MOVSD/MOVSS returns) or the
+/// operands of [`mem`] (around RBX and RBP, sometimes crossing a page).
+fn part_mem(asm: &mut Asm, rng: &mut Rng, size: u8) -> Rm {
+    match rng.below(4) {
+        0 => {
+            let target = data_target(asm, rng, size);
+            asm.mov_imm(RAX, target);
+            Rm::M(RAX, 0)
+        }
+        1 => Rm::M(RBP, -24),
+        2 => Rm::Rip(DATA_PTR.wrapping_add(rng.below(0x800) * 8)),
+        _ => mem(rng, size),
+    }
+}
+
+/// S7-32 J1a: MOVLHPS, MOVHLPS and the loads and stores of MOVLPS/MOVLPD/MOVHPS/MOVHPD m64 (the
+/// loads of MOVHPS/MOVHPD also with REX.W).
+fn sse_half(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (dst, src) = (rng.below(16) as u8, rng.below(16) as u8);
+    match v {
+        0 => asm.enc(&[], false, false, &[0x0F, 0x16], dst, Rm::R(src), &[]),
+        1 => asm.enc(&[], false, false, &[0x0F, 0x12], dst, Rm::R(src), &[]),
+        _ => {
+            let (prefix, opcode): (&[u8], u8) = match v {
+                2 => (&[], 0x12),
+                3 => (&[0x66], 0x12),
+                4 | 10 => (&[], 0x16),
+                5 | 11 => (&[0x66], 0x16),
+                6 => (&[], 0x13),
+                7 => (&[0x66], 0x13),
+                8 => (&[], 0x17),
+                _ => (&[0x66], 0x17),
+            };
+            let operand = part_mem(asm, rng, 8);
+            // Review A2: with REX.W (10, 11: MOVHPS/MOVHPD m64 with REX.W) the general decoder's
+            // `Sse2Int` `MovhLoad` (REX.W does not change these forms).
+            asm.enc(prefix, v >= 10, false, &[0x0F, opcode], dst, operand, &[]);
+        }
+    }
+}
+
+/// S7-32 J1a: MOVSD and MOVSS: loads, stores, and both register forms (`0F 10` and `0F 11`).
+fn sse_scalar(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (xmm, other) = (rng.below(16) as u8, rng.below(16) as u8);
+    let prefix: &[u8] = if v % 2 == 0 { &[0xF2] } else { &[0xF3] };
+    let size = if v % 2 == 0 { 8 } else { 4 };
+    let opcode = if v / 2 % 2 == 0 { 0x10 } else { 0x11 };
+    let operand = if v < 4 {
+        part_mem(asm, rng, size)
+    } else {
+        Rm::R(other)
+    };
+    asm.enc(prefix, false, false, &[0x0F, opcode], xmm, operand, &[]);
+}
+
+/// S7-32 J1a: MOVD/MOVQ r/m32/r/m64, xmm (`66 [REX.W] 0F 7E`), MOVQ xmm, xmm/m64 (`F3 0F 7E`) and
+/// MOVQ xmm/m64, xmm (`66 0F D6`).
+fn sse_gpr(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let xmm = rng.below(16) as u8;
+    match v {
+        0 | 1 => asm.enc(
+            &[0x66],
+            v == 1,
+            false,
+            &[0x0F, 0x7E],
+            xmm,
+            Rm::R(free(rng)),
+            &[],
+        ),
+        2 | 3 => {
+            let operand = part_mem(asm, rng, if v == 3 { 8 } else { 4 });
+            asm.enc(&[0x66], v == 3, false, &[0x0F, 0x7E], xmm, operand, &[]);
+        }
+        4 => {
+            let operand = part_mem(asm, rng, 8);
+            asm.enc(&[0xF3], false, false, &[0x0F, 0x7E], xmm, operand, &[]);
+        }
+        5 => asm.enc(
+            &[0xF3],
+            false,
+            false,
+            &[0x0F, 0x7E],
+            xmm,
+            Rm::R(rng.below(16) as u8),
+            &[],
+        ),
+        6 => {
+            let operand = part_mem(asm, rng, 8);
+            asm.enc(&[0x66], false, false, &[0x0F, 0xD6], xmm, operand, &[]);
+        }
+        7 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0xD6],
+            xmm,
+            Rm::R(rng.below(16) as u8),
+            &[],
+        ),
+        // With REX.W (ignored by these two): the general decoder's `Sse2Int` forms.
+        8 => {
+            let operand = part_mem(asm, rng, 8);
+            asm.enc(&[0xF3], true, false, &[0x0F, 0x7E], xmm, operand, &[]);
+        }
+        9 => {
+            let operand = part_mem(asm, rng, 8);
+            asm.enc(&[0x66], true, false, &[0x0F, 0xD6], xmm, operand, &[]);
+        }
+        // MOVDQU/MOVDQA register forms (`F3 0F 6F`, `F3 0F 7F`, `66 0F 7F`).
+        10..=12 => {
+            let (prefix, opcode): (&[u8], u8) = match v {
+                10 => (&[0xF3], 0x6F),
+                11 => (&[0xF3], 0x7F),
+                _ => (&[0x66], 0x7F),
+            };
+            asm.enc(
+                prefix,
+                false,
+                false,
+                &[0x0F, opcode],
+                xmm,
+                Rm::R(rng.below(16) as u8),
+                &[],
+            );
+        }
+        _ => unreachable!("sse_gpr has 13 variants"),
+    }
+}
+
+/// S7-32 J1a: the counts of [`sse_shift_imm`] (the element widths, their neighbours, 255).
+const XMM_SHIFT_COUNTS: [u8; 11] = [0, 1, 7, 8, 15, 16, 31, 32, 63, 64, 255];
+
+/// S7-32 J1a: the shifts of an XMM register by an immediate: PSRLW, PSRAW, PSLLW (`66 0F 71`),
+/// PSRLD, PSRAD, PSLLD (`66 0F 72`), PSRLQ, PSRLDQ, PSLLQ, PSLLDQ (`66 0F 73`), each with every
+/// count of [`XMM_SHIFT_COUNTS`].
+fn sse_shift_imm(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (opcode, selector) = [
+        (0x71, 2),
+        (0x71, 4),
+        (0x71, 6),
+        (0x72, 2),
+        (0x72, 4),
+        (0x72, 6),
+        (0x73, 2),
+        (0x73, 3),
+        (0x73, 6),
+        (0x73, 7),
+    ][(v % 10) as usize];
+    let count = XMM_SHIFT_COUNTS[(v / 10) as usize];
+    let xmm = rng.below(16) as u8;
+    asm.enc(
+        &[0x66],
+        false,
+        false,
+        &[0x0F, opcode],
+        selector,
+        Rm::R(xmm),
+        &[count],
+    );
+}
+
+/// S7-32 J1a: MOVNTDQA xmm, m128 (an aligned operand).
+fn movntdqa(asm: &mut Asm, rng: &mut Rng, _: u64) {
+    let xmm = rng.below(16) as u8;
+    let operand = mem128(rng, true);
+    asm.enc(
+        &[0x66],
+        false,
+        false,
+        &[0x0F, 0x38, 0x2A],
+        xmm,
+        operand,
+        &[],
+    );
+}
+
+/// S7-32 J1a: PREFETCHW m8 at a data address, an unmapped page or a non-canonical address (a hint:
+/// no access and no fault in either run).
+fn prefetchw(asm: &mut Asm, rng: &mut Rng, _: u64) {
+    let operand = match rng.below(3) {
+        0 => mem(rng, 1),
+        1 => {
+            asm.mov_imm(RDI, UNMAPPED + rng.below(0x1000));
+            Rm::M(RDI, 0)
+        }
+        _ => {
+            asm.mov_imm(RDI, 0x8000_0000_0000_0000 | rng.below(0x1000));
+            Rm::M(RDI, 0)
+        }
+    };
+    asm.enc(&[], false, false, &[0x0F, 0x0D], 1, operand, &[]);
+}
+
+/// S7-32 J1b: a destination of the LOCK families: around RBX or RBP, aligned to `size` (most of
+/// the time), misaligned inside the page, or crossing into the next page (RBX is page-aligned).
+fn lock_mem(rng: &mut Rng, size: u8) -> Rm {
+    let size = i32::from(size);
+    let base = if rng.chance(30) { RBP } else { RBX };
+    let disp = match rng.below(8) {
+        0 if size > 1 => 0x1000 - size + 1 + rng.below(size as u64 - 1) as i32,
+        1 => (rng.below(0x200) as i32) * size + 1 + rng.below(size.max(2) as u64 - 1) as i32,
+        _ => (rng.below(0x400) as i32) * size - 0x400,
+    };
+    Rm::M(base, disp)
+}
+
+/// A free register other than RAX (the accumulator of CMPXCHG).
+fn free_not_rax(rng: &mut Rng) -> u8 {
+    loop {
+        let reg = free(rng);
+        if reg != RAX {
+            return reg;
+        }
+    }
+}
+
+/// S7-32 J1b: the LOCK bit forms of the profile decoder: LOCK BTS/BTR m32/m64, imm8 (bits 0, 7,
+/// 31, 32, 63, 67: the immediate is taken modulo the width) and LOCK BTS/BTR m64, r64 (a small
+/// signed offset: it selects a neighbouring qword).
+fn lock_bit(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let l: &[u8] = &[0xF0];
+    if v >= 24 {
+        let reg = free(rng);
+        asm.mov_imm(reg, (rng.below(0x200) as i64 - 0x100) as u64);
+        let opcode = if v == 24 { 0xAB } else { 0xB3 };
+        asm.op(l, 8, &[0x0F, opcode], reg, lock_mem(rng, 8), &[]);
+        return;
+    }
+    let selector = if v % 2 == 0 { 5 } else { 6 };
+    let size = if v / 2 % 2 == 0 { 4 } else { 8 };
+    let bit = [0u8, 7, 31, 32, 63, 67][(v / 4) as usize];
+    asm.op(
+        l,
+        size,
+        &[0x0F, 0xBA],
+        selector,
+        lock_mem(rng, size),
+        &[bit],
+    );
+}
+
+/// S7-32 J1b: the operations of [`locked_rmw`] (variant / 4), each at the widths 8, 16, 32 and 64
+/// (variant % 4; the bit forms have no 8-bit form and use 16 bits there).
+const LOCKED_RMW_OPS: u64 = 28;
+
+/// S7-32 J1b: 8- and 16-bit LOCK ADC/SBB stay on the general path (no emitter).
+fn locked_rmw_jit(v: u64) -> bool {
+    let op = v / 4;
+    !(matches!(op, 2 | 3 | 9 | 10) && v % 4 < 2)
+}
+
+/// S7-32 J1b: the locked read-modify-write forms (the general decoder's `LockedRmw` and the profile
+/// decoder's LOCK forms): ADD/OR/ADC/SBB/AND/SUB/XOR with an immediate (0..6) and a register
+/// (7..13), NOT, NEG, INC, DEC (14..17), XADD (18), CMPXCHG with the accumulator equal (19, loaded
+/// first) and not (20), XCHG (21), BTS/BTR/BTC with a register offset (22..24) and an immediate
+/// (25..27).
+fn locked_rmw(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let op = v / 4;
+    let size = SIZES[(v % 4) as usize];
+    let size = if op >= 22 && size == 1 { 2 } else { size };
+    let l: &[u8] = &[0xF0];
+    let operand = lock_mem(rng, size);
+    let reg = free_not_rax(rng);
+    let value = rng.value();
+    let imm_size = if size == 8 { 4 } else { size };
+    match op {
+        0..=6 => {
+            let opcode = if size == 1 { 0x80 } else { 0x81 };
+            asm.op(l, size, &[opcode], op as u8, operand, &imm(imm_size, value));
+        }
+        7..=13 => {
+            let opcode = wide(((op - 7) as u8) << 3, size);
+            asm.op(l, size, &[opcode], reg, operand, &[]);
+        }
+        14 | 15 => asm.op(l, size, &[wide(0xF6, size)], (op - 12) as u8, operand, &[]),
+        16 | 17 => asm.op(l, size, &[wide(0xFE, size)], (op - 16) as u8, operand, &[]),
+        18 => asm.op(l, size, &[0x0F, wide(0xC0, size)], reg, operand, &[]),
+        19 | 20 => {
+            if op == 19 {
+                asm.op(&[], size, &[wide(0x8A, size)], RAX, operand, &[]);
+            }
+            asm.op(l, size, &[0x0F, wide(0xB0, size)], reg, operand, &[]);
+        }
+        21 => {
+            let prefix: &[u8] = if rng.chance(50) { l } else { &[] };
+            asm.op(prefix, size, &[wide(0x86, size)], reg, operand, &[]);
+        }
+        22..=24 => {
+            asm.mov_imm(reg, (rng.below(0x200) as i64 - 0x100) as u64);
+            let opcode = [0xAB, 0xB3, 0xBB][(op - 22) as usize];
+            asm.op(l, size, &[0x0F, opcode], reg, operand, &[]);
+        }
+        _ => {
+            let bit = [0u8, 7, 15, 31, 32, 63, 67][rng.below(7) as usize];
+            asm.op(l, size, &[0x0F, 0xBA], (op - 20) as u8, operand, &[bit]);
+        }
+    }
+}
+
+/// S7-32 J1b: XCHG m32/m64, r (`87`, always locked) with and without the LOCK prefix, at an
+/// aligned or a misaligned address (sometimes crossing a page).
+fn xchg_mem(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let size = if v % 2 == 0 { 4 } else { 8 };
+    let prefix: &[u8] = if v / 2 % 2 == 0 { &[] } else { &[0xF0] };
+    let operand = if v / 4 == 0 {
+        Rm::M(RBX, (rng.below(0x400) * u64::from(size)) as i32 - 0x400)
+    } else {
+        lock_mem(rng, size)
+    };
+    asm.op(prefix, size, &[0x87], free(rng), operand, &[]);
+}
+
+/// S7-32 J1b: CMPXCHG16B m128 with RDX:RAX equal to the operand (both loaded first, 0), not equal
+/// (1), equal in the low quadword only (RAX loaded first, 2) or in the high one only (RDX loaded
+/// first, 3); with and without LOCK (a misaligned operand: `lock_family_edges_match_the_general_step`).
+fn cmpxchg16b(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let prefix: &[u8] = if rng.chance(50) { &[0xF0] } else { &[] };
+    let disp = (rng.below(0x100) * 16) as i32 - 0x800;
+    if matches!(v, 0 | 2) {
+        asm.op(&[], 8, &[0x8B], RAX, Rm::M(RBX, disp), &[]);
+    }
+    if matches!(v, 0 | 3) {
+        asm.op(&[], 8, &[0x8B], RDX, Rm::M(RBX, disp + 8), &[]);
+    }
+    asm.op(prefix, 8, &[0x0F, 0xC7], 1, Rm::M(RBX, disp), &[]);
+}
+
 const TEMPLATES: &[Template] = &[
     Template {
         name: "alu_rr",
@@ -3092,7 +3425,7 @@ const TEMPLATES: &[Template] = &[
     Template {
         name: "xchg",
         variants: 4,
-        jit: no,
+        jit: xchg_jit,
         emit: xchg,
     },
     Template {
@@ -3198,6 +3531,69 @@ const TEMPLATES: &[Template] = &[
         variants: 28,
         jit: yes,
         emit: sse_reg,
+    },
+    // S7-32 J1a: the SSE moves of halves, scalars and general registers, the shifts by an
+    // immediate, MOVNTDQA and PREFETCHW.
+    Template {
+        name: "sse_half",
+        variants: 12,
+        jit: yes,
+        emit: sse_half,
+    },
+    Template {
+        name: "sse_scalar",
+        variants: 8,
+        jit: yes,
+        emit: sse_scalar,
+    },
+    Template {
+        name: "sse_gpr",
+        variants: 13,
+        jit: yes,
+        emit: sse_gpr,
+    },
+    Template {
+        name: "sse_shift_imm",
+        variants: 110,
+        jit: yes,
+        emit: sse_shift_imm,
+    },
+    Template {
+        name: "movntdqa",
+        variants: 1,
+        jit: yes,
+        emit: movntdqa,
+    },
+    Template {
+        name: "prefetchw",
+        variants: 1,
+        jit: yes,
+        emit: prefetchw,
+    },
+    // S7-32 J1b: the LOCK family.
+    Template {
+        name: "lock_bit",
+        variants: 26,
+        jit: yes,
+        emit: lock_bit,
+    },
+    Template {
+        name: "locked_rmw",
+        variants: 4 * LOCKED_RMW_OPS,
+        jit: locked_rmw_jit,
+        emit: locked_rmw,
+    },
+    Template {
+        name: "xchg_mem",
+        variants: 8,
+        jit: yes,
+        emit: xchg_mem,
+    },
+    Template {
+        name: "cmpxchg16b",
+        variants: 4,
+        jit: yes,
+        emit: cmpxchg16b,
     },
 ];
 
@@ -3605,7 +4001,20 @@ fn moves_and_extensions_match_the_general_step() {
 
 #[test]
 fn atomic_forms_match_the_general_step() {
-    check_templates(&["cmpxchg", "xadd", "lock"], 4);
+    // S7-32 J1b: with the LOCK bit forms, the locked read-modify-write forms of every width, XCHG
+    // with memory and CMPXCHG16B.
+    check_templates(
+        &[
+            "cmpxchg",
+            "xadd",
+            "lock",
+            "lock_bit",
+            "locked_rmw",
+            "xchg_mem",
+            "cmpxchg16b",
+        ],
+        4,
+    );
 }
 
 #[test]
@@ -3712,6 +4121,24 @@ fn sse_forms_match_the_general_step() {
     check_templates(&["sse_mem", "sse_reg"], 6);
 }
 
+/// S7-32 J1a: the moves of halves (MOVLHPS, MOVHLPS, MOVLPS/MOVLPD/MOVHPS/MOVHPD), scalars
+/// (MOVSD/MOVSS) and general registers (MOVD/MOVQ r/m, xmm; MOVQ xmm, xmm/m64), MOVNTDQA and
+/// PREFETCHW.
+#[test]
+fn sse_part_moves_and_prefetchw_match_the_general_step() {
+    check_templates(
+        &["sse_half", "sse_scalar", "sse_gpr", "movntdqa", "prefetchw"],
+        6,
+    );
+}
+
+/// S7-32 J1a: the ten shifts of an XMM register by an immediate, each with the counts of
+/// [`XMM_SHIFT_COUNTS`].
+#[test]
+fn sse_shifts_by_an_immediate_match_the_general_step() {
+    check_templates(&["sse_shift_imm"], 3);
+}
+
 /// S7-32: an SSE program (every template variant once, then HLT) where the general step does not
 /// run the forms as the templates do: no FP member (`Unsupported`), CR0.TS = 1 (`#NM`), CR0.EM = 1
 /// and CR4.OSFXSR = 0 (`#UD`), with an IDT (the handler halts) and without one (the loop stops).
@@ -3723,16 +4150,45 @@ fn sse_forms_with_the_gate_closed_match_the_general_step() {
 /// The cases of [`sse_forms_with_the_gate_closed_match_the_general_step`], with `user` on the CPL3
 /// machine (ADR-0023 slice C5b; "without an IDT" clears its IDTR).
 fn sse_gate_closed_cases(user: bool) {
+    // S7-32 J1a (review A1): the families of the gate, every variant (of the immediate shifts each
+    // kind once, count 1) as a program of its own, "variant; HLT": with the gate closed the run
+    // ends at its first SSE instruction, so in one program of all variants only the first one
+    // would meet the gate. The program of all variants in a row is kept as the first case.
+    let families = [
+        "sse_reg",
+        "sse_mem",
+        "sse_half",
+        "sse_scalar",
+        "sse_gpr",
+        "sse_shift_imm",
+        "movntdqa",
+    ];
+    let mut programs: Vec<(String, Vec<u8>)> = Vec::new();
     let mut rng = Rng::new(0x55E0);
     let mut asm = Asm::new(CODE);
-    for (name, variants) in [("sse_reg", 28u64), ("sse_mem", 19)] {
+    for name in families {
         let template = template(name);
-        for variant in 0..variants {
+        for variant in 0..template.variants {
             (template.emit)(&mut asm, &mut rng, variant);
         }
     }
     asm.hlt();
-    let program = asm.bytes;
+    programs.push(("all variants".to_owned(), asm.bytes));
+    for name in families {
+        let template = template(name);
+        let variants = if name == "sse_shift_imm" {
+            10..20
+        } else {
+            0..template.variants
+        };
+        for variant in variants {
+            let mut rng = Rng::new(0x55E1 + variant);
+            let mut asm = Asm::new(CODE);
+            (template.emit)(&mut asm, &mut rng, variant);
+            asm.hlt();
+            programs.push((format!("{name} {variant}"), asm.bytes));
+        }
+    }
     type Setup = fn(&mut Machine);
     let setups: [(&str, Setup); 4] = [
         ("no FP member", |machine| {
@@ -3751,22 +4207,28 @@ fn sse_gate_closed_cases(user: bool) {
             machine.state.cr4 = machine.state.cr4.map(|cr4| cr4 & !CR4_OSFXSR);
         }),
     ];
-    for (name, setup) in setups {
-        for with_idt in [false, true] {
-            let prepare = |machine: &mut Machine| {
-                machine.code(CODE, &program);
-                randomize(machine, &mut Rng::new(11));
-                setup(machine);
-                if with_idt {
-                    machine.idt();
-                } else {
-                    machine.state.idtr = None;
-                }
-            };
-            let case = Case::new(format!("sse gate: {name}, idt {with_idt}"), 1, &prepare);
-            if user { case.user() } else { case }
-                .program(&program)
-                .check();
+    for (program_name, program) in &programs {
+        for (name, setup) in setups {
+            for with_idt in [false, true] {
+                let prepare = |machine: &mut Machine| {
+                    machine.code(CODE, program);
+                    randomize(machine, &mut Rng::new(11));
+                    setup(machine);
+                    if with_idt {
+                        machine.idt();
+                    } else {
+                        machine.state.idtr = None;
+                    }
+                };
+                let case = Case::new(
+                    format!("sse gate: {program_name}, {name}, idt {with_idt}"),
+                    1,
+                    &prepare,
+                );
+                if user { case.user() } else { case }
+                    .program(program)
+                    .check();
+            }
         }
     }
 }
@@ -3848,7 +4310,111 @@ fn sse_access_edge_cases(user: bool) {
             asm.mov_imm(RDI, address);
             asm.enc(&[0x66], false, false, &[0x0F, 0x6E], 8, Rm::M(RDI, 0), &[]);
         });
+        // S7-32 J1a: the 4- and 8-byte parts.
+        add(&format!("movsd load {name}"), &|asm| {
+            asm.mov_imm(RDI, address);
+            asm.enc(&[0xF2], false, false, &[0x0F, 0x10], 9, Rm::M(RDI, 0), &[]);
+        });
+        add(&format!("movsd store {name}"), &|asm| {
+            asm.mov_imm(RDI, address);
+            asm.enc(&[0xF2], false, false, &[0x0F, 0x11], 9, Rm::M(RDI, 0), &[]);
+        });
+        add(&format!("movss store {name}"), &|asm| {
+            asm.mov_imm(RDI, address);
+            asm.enc(&[0xF3], false, false, &[0x0F, 0x11], 10, Rm::M(RDI, 0), &[]);
+        });
+        add(&format!("movhps store {name}"), &|asm| {
+            asm.mov_imm(RDI, address);
+            asm.enc(&[], false, false, &[0x0F, 0x17], 11, Rm::M(RDI, 0), &[]);
+        });
+        add(&format!("movlps load {name}"), &|asm| {
+            asm.mov_imm(RDI, address);
+            asm.enc(&[], false, false, &[0x0F, 0x12], 12, Rm::M(RDI, 0), &[]);
+        });
+        add(&format!("movd store {name}"), &|asm| {
+            asm.mov_imm(RDI, address);
+            asm.enc(&[0x66], false, false, &[0x0F, 0x7E], 13, Rm::M(RDI, 0), &[]);
+        });
+        add(&format!("prefetchw {name}"), &|asm| {
+            asm.mov_imm(RDI, address);
+            asm.enc(&[], false, false, &[0x0F, 0x0D], 1, Rm::M(RDI, 0), &[]);
+        });
     }
+    // S7-32 J1a: parts crossing a page, a stack operand at a non-canonical RSP (#SS), MOVNTDQA at
+    // an address that is not 16-byte aligned (#GP), a MOVSD store into the next instruction (the
+    // translated code changes: the store and the new bytes are seen).
+    for (offset, name) in [(0xFFC, "crossing"), (0xFFF, "crossing by seven")] {
+        add(&format!("movsd load {name}"), &|asm| {
+            asm.enc(
+                &[0xF2],
+                false,
+                false,
+                &[0x0F, 0x10],
+                1,
+                Rm::M(RBX, offset),
+                &[],
+            )
+        });
+        add(&format!("movq store {name}"), &|asm| {
+            asm.enc(
+                &[0x66],
+                false,
+                false,
+                &[0x0F, 0xD6],
+                2,
+                Rm::M(RBX, offset),
+                &[],
+            )
+        });
+        // Review: a 4-byte store that crosses the page too (at 0xFFE and 0xFFF).
+        let crossing4 = if offset == 0xFFC { 0xFFE } else { 0xFFF };
+        add(&format!("movss store {name}"), &|asm| {
+            asm.enc(
+                &[0xF3],
+                false,
+                false,
+                &[0x0F, 0x11],
+                3,
+                Rm::M(RBX, crossing4),
+                &[],
+            )
+        });
+        add(&format!("movhpd load {name}"), &|asm| {
+            asm.enc(
+                &[0x66],
+                false,
+                false,
+                &[0x0F, 0x16],
+                4,
+                Rm::M(RBX, offset),
+                &[],
+            )
+        });
+    }
+    add("movsd load at a non-canonical rsp", &|asm| {
+        asm.mov_imm(RSP, 0x0000_8000_0000_0010);
+        asm.enc(&[0xF2], false, false, &[0x0F, 0x10], 5, Rm::M(RSP, 8), &[]);
+    });
+    add("movntdqa unaligned", &|asm| {
+        asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, 0x38, 0x2A],
+            6,
+            Rm::M(RBX, 8),
+            &[],
+        )
+    });
+    add("movsd store into the next instruction", &|asm| {
+        // lea rdi, [rip + 5] (the next instruction); movsd [rdi], xmm7; mov eax, imm32 (patched).
+        let mut probe = Asm::new(asm.pc());
+        lea_rip(&mut probe, RDI, 0);
+        let target = probe.pc() + 4;
+        lea_rip(asm, RDI, target);
+        asm.enc(&[0xF2], false, false, &[0x0F, 0x11], 7, Rm::M(RDI, 0), &[]);
+        asm.mov_imm32(RAX, 0x1234_5678);
+    });
     // At CPL3: the engine ran CPL3 code and its memory helper (the edges are reached from
     // generated code, not only by the general step).
     let (mut in_code, mut helper) = (0, 0);
@@ -3875,6 +4441,337 @@ fn sse_access_edge_cases(user: bool) {
     if user {
         assert!(in_code > 0 && helper > 0, "{in_code} {helper}");
     }
+}
+
+/// S7-32 J1a: a budget that ends at every instruction of a block of ALU forms, moves and the new
+/// SSE parts and shifts (MOVSD/MOVSS, MOVLHPS and the halves, MOVQ/MOVD, PSRLDQ and the other
+/// immediate shifts).
+#[test]
+fn every_budget_inside_a_block_with_sse_parts_matches_the_general_step() {
+    let pool: Vec<&Template> = [
+        "alu_rr",
+        "mov",
+        "sse_half",
+        "sse_scalar",
+        "sse_gpr",
+        "sse_shift_imm",
+    ]
+    .iter()
+    .map(|name| template(name))
+    .collect();
+    let program = sequence(CODE, 79, &pool);
+    let total = run_program("sse budget probe", 79, CODE, &program, 100_000)
+        .unwrap()
+        .retired;
+    let mut failures = Vec::new();
+    for budget in 1..=total {
+        if let Err(message) =
+            run_program(&format!("sse budget {budget}"), 79, CODE, &program, budget)
+        {
+            failures.push(message);
+            break;
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "turbo mismatch:\n{}",
+        failures.join("\n\n")
+    );
+}
+
+/// S7-32 J1a: a fault of a new SSE part as the third instruction of six (`#PF` of a MOVSD load and
+/// of a MOVHPS store at an unmapped page, `#PF` W of a MOVQ store into the read-only page, `#GP` of
+/// a MOVSS load at a non-canonical address): the two instructions before it run in generated code,
+/// the general step raises the fault; with an IDT (the handler halts) and without one.
+#[test]
+fn sse_part_faults_match_the_general_step() {
+    let mut programs: Vec<(&str, Vec<u8>)> = Vec::new();
+    let mut add = |name: &'static str, address: u64, build: &dyn Fn(&mut Asm)| {
+        let mut asm = Asm::new(CODE);
+        asm.mov_imm(RDI, address);
+        asm.op(&[], 8, &[0x01], R14, Rm::R(R13), &[]);
+        build(&mut asm);
+        asm.op(&[], 8, &[0x01], R14, Rm::R(R13), &[]);
+        asm.raw(&filler(RSI));
+        asm.raw(&filler(R10));
+        asm.hlt();
+        programs.push((name, asm.bytes));
+    };
+    add("movsd load unmapped", UNMAPPED + 0x18, &|asm| {
+        asm.enc(&[0xF2], false, false, &[0x0F, 0x10], 3, Rm::M(RDI, 0), &[])
+    });
+    add("movhps store unmapped", UNMAPPED + 0x40, &|asm| {
+        asm.enc(&[], false, false, &[0x0F, 0x17], 4, Rm::M(RDI, 0), &[])
+    });
+    add("movq store read-only", READ_ONLY + 0x20, &|asm| {
+        asm.enc(&[0x66], false, false, &[0x0F, 0xD6], 5, Rm::M(RDI, 0), &[])
+    });
+    add("movss load non-canonical", 0x8000_0000_0000_0000, &|asm| {
+        asm.enc(&[0xF3], false, false, &[0x0F, 0x10], 6, Rm::M(RDI, 0), &[])
+    });
+    for (name, program) in &programs {
+        for with_idt in [false, true] {
+            let prepare = |machine: &mut Machine| {
+                machine.code(CODE, program);
+                randomize(machine, &mut Rng::new(name.len() as u64));
+                machine.sse(5);
+                if with_idt {
+                    machine.idt();
+                }
+            };
+            let outcome = Case::new(format!("{name} idt {with_idt}"), 7, &prepare)
+                .program(program)
+                .check();
+            assert!(
+                outcome.report.exit != "Run(Halted)" || outcome.report.delivered.0 > 0,
+                "{name}: no fault ({:?})",
+                outcome.report
+            );
+            assert_generated(&outcome, name);
+        }
+    }
+}
+
+/// S7-32 J1b: the edges of the LOCK family, each against the general step: a destination in the
+/// page table (through its window) and in translated code (both watched: the general step writes,
+/// the engine sees the write), the read-only page (`#PF` with W), an unmapped page and a
+/// non-canonical address, the MMIO page (a device: the general step), an operand crossing a page
+/// (the general step) and one misaligned inside a page (the template), CMPXCHG16B at an address that
+/// is not 16-byte aligned (`#GP(0)`); with an IDT (the handler halts) and without one.
+#[test]
+fn lock_family_edges_match_the_general_step() {
+    lock_family_edge_cases(false);
+}
+
+/// The cases of [`lock_family_edges_match_the_general_step`]; with `user` on the CPL3 machine
+/// (and the supervisor page).
+pub(super) fn lock_family_edge_cases(user: bool) {
+    type Build = fn(&mut Asm);
+    let forms: [(&str, Build); 9] = [
+        ("lock bts dword, 7", |asm| {
+            asm.op(&[0xF0], 4, &[0x0F, 0xBA], 5, Rm::M(RDI, 0), &[7])
+        }),
+        ("lock btr qword, r", |asm| {
+            asm.mov_imm(RCX, 0x45);
+            asm.op(&[0xF0], 8, &[0x0F, 0xB3], RCX, Rm::M(RDI, 0), &[]);
+        }),
+        ("lock inc byte", |asm| {
+            asm.op(&[0xF0], 1, &[0xFE], 0, Rm::M(RDI, 0), &[])
+        }),
+        ("lock and dword", |asm| {
+            asm.op(&[0xF0], 4, &[0x81], 4, Rm::M(RDI, 0), &imm(4, 0xFFFF_FF7F))
+        }),
+        ("lock cmpxchg word", |asm| {
+            asm.op(&[0xF0], 2, &[0x0F, 0xB1], RCX, Rm::M(RDI, 0), &[])
+        }),
+        ("lock xadd byte", |asm| {
+            asm.op(&[0xF0], 1, &[0x0F, 0xC0], RDX, Rm::M(RDI, 0), &[])
+        }),
+        ("xchg qword", |asm| {
+            asm.op(&[], 8, &[0x87], RSI, Rm::M(RDI, 0), &[])
+        }),
+        ("cmpxchg16b", |asm| {
+            asm.op(&[0xF0], 8, &[0x0F, 0xC7], 1, Rm::M(RDI, 0), &[])
+        }),
+        // Review: RDX:RAX equal to the operand (loaded first): the exchange succeeds.
+        ("cmpxchg16b equal", |asm| {
+            asm.op(&[], 8, &[0x8B], RAX, Rm::M(RDI, 0), &[]);
+            asm.op(&[], 8, &[0x8B], RDX, Rm::M(RDI, 8), &[]);
+            asm.op(&[0xF0], 8, &[0x0F, 0xC7], 1, Rm::M(RDI, 0), &[]);
+        }),
+    ];
+    let supervisor: &[(u64, &str)] = if user {
+        &[(SUPERVISOR + 0x30, "supervisor")]
+    } else {
+        &[]
+    };
+    let addresses: &[(u64, &str)] = &[
+        (PT_WINDOW + 0x100, "page table"),
+        (CODE + 0x10, "translated code"),
+        (READ_ONLY + 0x20, "read-only"),
+        (UNMAPPED + 0x10, "unmapped"),
+        (0x0000_8000_0000_0000, "non-canonical"),
+        (MMIO_LINEAR + 0x40, "mmio"),
+        (DATA + 0xFFC, "crossing"),
+        (DATA + 0x103, "misaligned"),
+        (DATA + 0x108, "aligned to 8"),
+        (DATA + 0x110, "aligned to 16"),
+    ];
+    // The general steps of a run whose LOCK form ran in generated code: the final HLT, at CPL3
+    // with an IDT also the HLT of the handler of its #GP (review B1).
+    let in_code_steps = if user { 2 } else { 1 };
+    let (mut in_code, mut cases) = (0, 0);
+    for &(address, place) in addresses.iter().chain(supervisor) {
+        for (form, build) in forms {
+            // A form in RAM inside one page runs in generated code (CMPXCHG16B only at a 16-byte
+            // aligned operand).
+            let generated = matches!(place, "misaligned" | "aligned to 8" | "aligned to 16")
+                && (!form.starts_with("cmpxchg16b") || place == "aligned to 16");
+            let mut asm = Asm::new(CODE);
+            asm.mov_imm(RDI, address);
+            asm.raw(&filler(R10));
+            build(&mut asm);
+            asm.raw(&filler(RAX));
+            asm.hlt();
+            let program = asm.bytes;
+            for with_idt in [false, true] {
+                let prepare = |machine: &mut Machine| {
+                    machine.code(CODE, &program);
+                    randomize(machine, &mut Rng::new(14));
+                    if with_idt {
+                        machine.idt();
+                    } else {
+                        machine.state.idtr = None;
+                    }
+                };
+                let case = Case::new(
+                    format!("lock edge: {form} at {place}, idt {with_idt}"),
+                    1,
+                    &prepare,
+                );
+                let outcome = if user { case.user() } else { case }
+                    .program(&program)
+                    .check();
+                if generated {
+                    let steps = if with_idt { in_code_steps } else { 1 };
+                    assert!(
+                        outcome.stats.general_steps <= steps,
+                        "{form} at {place}, idt {with_idt}: not in generated code ({:?})",
+                        outcome.stats
+                    );
+                }
+                in_code += outcome.stats.retired;
+                cases += 1;
+            }
+        }
+    }
+    assert!(in_code >= 2 * cases, "{in_code} {cases}");
+    // Review: a bit-string element of a register offset on the neighbouring page (read-only,
+    // unmapped, translated code, plain RAM) of the operand: LOCK BTS m64, LOCK BTR m32 and LOCK BTC
+    // m16 at base ∓ 8 bytes (offset ∓64 bits).
+    type BitBuild = fn(&mut Asm);
+    let bit_forms: [(&str, BitBuild); 3] = [
+        ("lock bts qword, rcx", |asm| {
+            asm.op(&[0xF0], 8, &[0x0F, 0xAB], RCX, Rm::M(RDI, 0), &[])
+        }),
+        ("lock btr dword, ecx", |asm| {
+            asm.op(&[0xF0], 4, &[0x0F, 0xB3], RCX, Rm::M(RDI, 0), &[])
+        }),
+        ("lock btc word, cx", |asm| {
+            asm.op(&[0xF0], 2, &[0x0F, 0xBB], RCX, Rm::M(RDI, 0), &[])
+        }),
+    ];
+    let neighbours: [(u64, i64, &str); 4] = [
+        (AFTER_READ_ONLY, -64, "the read-only page"),
+        (READ_ONLY, -64, "an unmapped page"),
+        (CODE + 0x1000, -64, "the translated code page"),
+        (DATA + 0xFF8, 64, "the next page of RAM"),
+    ];
+    for (base, offset, page) in neighbours {
+        for (form, build) in bit_forms {
+            let mut asm = Asm::new(CODE);
+            asm.mov_imm(RDI, base);
+            asm.mov_imm(RCX, offset as u64);
+            asm.raw(&filler(R10));
+            build(&mut asm);
+            asm.raw(&filler(RAX));
+            asm.hlt();
+            let program = asm.bytes;
+            for with_idt in [false, true] {
+                let prepare = |machine: &mut Machine| {
+                    machine.code(CODE, &program);
+                    randomize(machine, &mut Rng::new(15));
+                    if with_idt {
+                        machine.idt();
+                    } else {
+                        machine.state.idtr = None;
+                    }
+                };
+                let case = Case::new(
+                    format!("lock bit string: {form}, element on {page}, idt {with_idt}"),
+                    1,
+                    &prepare,
+                );
+                let outcome = if user { case.user() } else { case }
+                    .program(&program)
+                    .check();
+                if offset > 0 {
+                    let steps = if with_idt { in_code_steps } else { 1 };
+                    assert!(
+                        outcome.stats.general_steps <= steps,
+                        "{form} on {page}: not in generated code ({:?})",
+                        outcome.stats
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// S7-32 J1b (review): LOCK BTS/BTR/BTC with a negative register offset of 16, 32 and 64 bits
+/// (the offset is signed at the operand width: it selects a preceding element) run in generated
+/// code and match the general step.
+#[test]
+fn lock_bit_strings_with_negative_offsets_run_in_generated_code() {
+    for size in [2u8, 4, 8] {
+        for (opcode, kind) in [(0xAB, "bts"), (0xB3, "btr"), (0xBB, "btc")] {
+            for offset in [-1i64, -9, -17, -33, -65, -129, -1000] {
+                let mut asm = Asm::new(CODE);
+                asm.mov_imm(RCX, offset as u64);
+                asm.op(&[0xF0], size, &[0x0F, opcode], RCX, Rm::M(RBX, 0x200), &[]);
+                asm.raw(&filler(RAX));
+                asm.hlt();
+                let program = asm.bytes;
+                let prepare = |machine: &mut Machine| {
+                    machine.code(CODE, &program);
+                    randomize(machine, &mut Rng::new(16));
+                };
+                let name = format!("lock {kind} m{}, offset {offset}", 8 * u32::from(size));
+                let outcome = Case::new(&name, 1, &prepare).program(&program).check();
+                assert_eq!(outcome.report.exit, "Run(Halted)", "{name}");
+                assert!(
+                    outcome.stats.general_steps <= 1,
+                    "{name}: not in generated code ({:?})",
+                    outcome.stats
+                );
+            }
+        }
+    }
+}
+
+/// S7-32 J1b: a budget that ends at every instruction of a block of ALU forms, moves and the LOCK
+/// family.
+#[test]
+fn every_budget_inside_a_block_with_lock_forms_matches_the_general_step() {
+    let pool: Vec<&Template> = [
+        "alu_rr",
+        "mov",
+        "lock_bit",
+        "locked_rmw",
+        "xchg_mem",
+        "cmpxchg16b",
+    ]
+    .iter()
+    .map(|name| template(name))
+    .collect();
+    let program = sequence(CODE, 83, &pool);
+    let total = run_program("lock budget probe", 83, CODE, &program, 100_000)
+        .unwrap()
+        .retired;
+    let mut failures = Vec::new();
+    for budget in 1..=total {
+        if let Err(message) =
+            run_program(&format!("lock budget {budget}"), 83, CODE, &program, budget)
+        {
+            failures.push(message);
+            break;
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "turbo mismatch:\n{}",
+        failures.join("\n\n")
+    );
 }
 
 /// S7-32 slice Q: an exception of the set (`#DE` of `IDIV`/`DIV`, `#UD`, `#GP`, `#PF`) leaves the
@@ -5203,6 +6100,127 @@ fn a_device_write_into_a_page_table_between_two_calls_is_seen() {
     assert_eq!(outcome.report.exit, "Run(Halted)");
     assert_generated(&outcome, "dma pte");
     assert_eq!(outcome.state.gpr[RAX as usize], 0xD3A_D3A);
+}
+
+/// S7-32 J1-0: the diagnostic counters of `TurboStats` count their events. The program reads and
+/// writes a data page and jumps to the second code page; between the two calls (a) a write to an
+/// upper table frame (an unused PDPT entry) flushes every translation (`flushes_upper`) and the
+/// blocks are only installed again (`block_reinstalls`); (b) a write to the leaf table (the PTE of
+/// another page) drops the translations through that leaf, the blocks of both code pages among
+/// them, without a flush of everything. The first call watches the new table frames
+/// (`wtlb_flushes_tables`) and the two code pages (`wtlb_flushes_code`). The literals are the
+/// counts of this program (each of them checked by hand against the code paths).
+#[test]
+fn diagnostic_counters_count_their_events() {
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RDI, DATA + 0x10);
+    asm.op(&[], 8, &[0x8B], RAX, Rm::M(RDI, 0), &[]);
+    asm.op(&[], 8, &[0x89], RAX, Rm::M(RDI, 8), &[]);
+    let jump_end = asm.pc() + 5;
+    asm.raw(&[0xE9]);
+    asm.raw(&((CODE + 0x1000).wrapping_sub(jump_end) as i32).to_le_bytes());
+    let program = asm.bytes.clone();
+    let mut second = Asm::new(CODE + 0x1000);
+    second.bump(RAX);
+    second.hlt();
+    let second = second.bytes;
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &program);
+        machine.code(CODE + 0x1000, &second);
+    };
+    let again = |machine: &mut Machine| {
+        machine.state.rip = CODE;
+        machine.state.activity = Some(CpuActivity::Running);
+    };
+    let upper = |machine: &mut Machine, _call: usize| {
+        put_qword(&machine.bus, PDPT_A + 3 * 8, 0);
+        again(machine);
+    };
+    let leaf = |machine: &mut Machine, _call: usize| {
+        put_qword(&machine.bus, PT_A + (UNMAPPED >> 12) * 8, 0);
+        again(machine);
+    };
+    let counters = |stats: &super::TurboStats| {
+        [
+            stats.flushes_upper,
+            stats.flushes,
+            stats.leaf_drops,
+            stats.block_reinstalls,
+            stats.wtlb_flushes_tables,
+            stats.wtlb_flushes_code,
+            stats.flushes_overflow,
+            stats.code_drops,
+            stats.code_drops_nospace,
+        ]
+    };
+    let one = Case::new("diagnostic counters: one call", 21, &prepare)
+        .program(&program)
+        .check();
+    assert_eq!(one.report.exit, "Run(Halted)");
+    assert_generated(&one, "diagnostic counters");
+    // flushes_upper, flushes, leaf_drops, block_reinstalls, wtlb_flushes_tables,
+    // wtlb_flushes_code, flushes_overflow, code_drops, code_drops_nospace.
+    assert_eq!(
+        counters(&one.stats),
+        [0, 0, 0, 0, 1, 2, 0, 0, 0],
+        "{:?}",
+        one.stats
+    );
+    let upper = Case::new("diagnostic counters: upper table write", 21, &prepare)
+        .program(&program)
+        .between(&upper)
+        .calls(2)
+        .check();
+    assert_eq!(upper.report.exit, "Run(Halted)");
+    assert_eq!(
+        counters(&upper.stats),
+        [1, 1, 0, 3, 2, 2, 0, 0, 0],
+        "{:?}",
+        upper.stats
+    );
+    let leaf = Case::new("diagnostic counters: leaf table write", 21, &prepare)
+        .program(&program)
+        .between(&leaf)
+        .calls(2)
+        .check();
+    assert_eq!(leaf.report.exit, "Run(Halted)");
+    assert_eq!(
+        counters(&leaf.stats),
+        [0, 0, 1, 3, 2, 2, 0, 0, 0],
+        "{:?}",
+        leaf.stats
+    );
+}
+
+/// S7-32 J1-0 (review R12): the slow-exit profile counts the RDTSC instructions of generated code by
+/// RIP: a loop of three RDTSC at one RIP and one more RDTSC after it.
+#[test]
+fn the_profile_counts_the_rdtsc_sites_of_generated_code() {
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm32(RCX, 3);
+    let again = asm.pc();
+    asm.raw(&[0x0F, 0x31]); // rdtsc
+    asm.raw(&[0xFF, 0xC9]); // dec ecx
+    let jump_end = asm.pc() + 2;
+    asm.raw(&[0x75, again.wrapping_sub(jump_end) as u8]); // jnz again
+    let last = asm.pc();
+    asm.raw(&[0x0F, 0x31]);
+    asm.hlt();
+    let mut machine = Machine::new(17);
+    machine.code(CODE, &asm.bytes);
+    let mut engine = Engine::take(&machine);
+    engine.get().enable_profile();
+    let report = run_turbo(&mut machine, engine.get(), 1_000);
+    let text = engine.get().report();
+    engine.get().profile = None;
+    assert_eq!(format!("{:?}", report.exit), "Run(Halted)", "{text}");
+    let expected = format!(
+        "turbo profile: RDTSC RIPs (top 16 of 2, 4 calls): rip count {again:#x} 3 {last:#x} 1"
+    );
+    assert!(
+        text.lines().any(|line| line == expected),
+        "no line {expected:?}:\n{text}"
+    );
 }
 
 /// An instruction crossing into the next code page; between two calls the second linear page is

@@ -883,7 +883,20 @@ fn moves_and_extensions_match_the_general_step_at_cpl3() {
 
 #[test]
 fn atomic_forms_match_the_general_step_at_cpl3() {
-    check_templates_user(&["cmpxchg", "xadd", "lock"], 4, &[]);
+    // S7-32 J1b: with the LOCK family of slice J1b (class `Neutral`).
+    check_templates_user(
+        &[
+            "cmpxchg",
+            "xadd",
+            "lock",
+            "lock_bit",
+            "locked_rmw",
+            "xchg_mem",
+            "cmpxchg16b",
+        ],
+        4,
+        &[],
+    );
 }
 
 /// A program at `CODE` on the CPL3 machine (with the FP member) whose access at `address` is a
@@ -1027,6 +1040,23 @@ fn sse_forms_match_the_general_step_at_cpl3() {
     check_templates_user(&["sse_mem", "sse_reg"], 6, &[]);
 }
 
+/// S7-32 J1a: the moves of halves, scalars and general registers, MOVNTDQA and PREFETCHW at CPL3
+/// (class `Neutral`: every variant in generated code).
+#[test]
+fn sse_part_moves_and_prefetchw_match_the_general_step_at_cpl3() {
+    check_templates_user(
+        &["sse_half", "sse_scalar", "sse_gpr", "movntdqa", "prefetchw"],
+        6,
+        &[],
+    );
+}
+
+/// S7-32 J1a: the shifts of an XMM register by an immediate at CPL3.
+#[test]
+fn sse_shifts_by_an_immediate_match_the_general_step_at_cpl3() {
+    check_templates_user(&["sse_shift_imm"], 3, &[]);
+}
+
 #[test]
 fn sse_forms_with_the_gate_closed_match_the_general_step_at_cpl3() {
     sse_gate_closed_cases(true);
@@ -1035,6 +1065,12 @@ fn sse_forms_with_the_gate_closed_match_the_general_step_at_cpl3() {
 #[test]
 fn sse_access_edges_match_the_general_step_at_cpl3() {
     sse_access_edge_cases(true);
+}
+
+/// S7-32 J1b: [`lock_family_edge_cases`] on the CPL3 machine (with the supervisor page).
+#[test]
+fn lock_family_edges_match_the_general_step_at_cpl3() {
+    lock_family_edge_cases(true);
 }
 
 #[test]
@@ -1155,7 +1191,7 @@ fn user_and_write_rights_at_every_level_match_the_general_step_at_cpl3() {
     const TARGET_2M: u64 = (1 << 39) | (1 << 21) | FRAME | 0x100;
     type Build = fn(&mut Asm);
     // (name, the W bit of the fault with U = 0, whether R/W = 0 faults, a fetch, the access at RDI)
-    let forms: [(&str, u64, bool, bool, Build); 12] = [
+    let forms: [(&str, u64, bool, bool, Build); 21] = [
         ("load", 0, false, false, |asm| {
             asm.op(&[], 8, &[0x8B], RAX, Rm::M(RDI, 0), &[])
         }),
@@ -1196,6 +1232,36 @@ fn user_and_write_rights_at_every_level_match_the_general_step_at_cpl3() {
             asm.enc(&[], false, false, &[0x0F, 0x10], 1, Rm::M(RDI, 0), &[])
         }),
         ("fetch", ID, false, true, |asm| asm.raw(&[0xFF, 0xE7])), // jmp rdi
+        // S7-32 J1a: the 8-byte SSE parts.
+        ("movsd load", 0, false, false, |asm| {
+            asm.enc(&[0xF2], false, false, &[0x0F, 0x10], 2, Rm::M(RDI, 0), &[])
+        }),
+        ("movsd store", RW, true, false, |asm| {
+            asm.enc(&[0xF2], false, false, &[0x0F, 0x11], 2, Rm::M(RDI, 0), &[])
+        }),
+        ("movq store", RW, true, false, |asm| {
+            asm.enc(&[0x66], false, false, &[0x0F, 0xD6], 3, Rm::M(RDI, 0), &[])
+        }),
+        ("movhps store", RW, true, false, |asm| {
+            asm.enc(&[], false, false, &[0x0F, 0x17], 4, Rm::M(RDI, 0), &[])
+        }),
+        // S7-32 J1b: the LOCK family (a locked access walks with write intent: W in the error
+        // code for U = 0 too).
+        ("lock btr dword", RW, true, false, |asm| {
+            asm.op(&[0xF0], 4, &[0x0F, 0xBA], 6, Rm::M(RDI, 0), &[0])
+        }),
+        ("lock inc byte", RW, true, false, |asm| {
+            asm.op(&[0xF0], 1, &[0xFE], 0, Rm::M(RDI, 0), &[])
+        }),
+        ("lock cmpxchg word", RW, true, false, |asm| {
+            asm.op(&[0xF0], 2, &[0x0F, 0xB1], RCX, Rm::M(RDI, 0), &[])
+        }),
+        ("xchg qword", RW, true, false, |asm| {
+            asm.op(&[], 8, &[0x87], RSI, Rm::M(RDI, 0), &[])
+        }),
+        ("cmpxchg16b", RW, true, false, |asm| {
+            asm.op(&[0xF0], 8, &[0x0F, 0xC7], 1, Rm::M(RDI, 0), &[])
+        }),
     ];
     let paths = [
         ("pml4e 4k", TARGET_4K, PML4_A + 8),
@@ -1207,6 +1273,9 @@ fn user_and_write_rights_at_every_level_match_the_general_step_at_cpl3() {
         ("pde leaf 2m", TARGET_2M, T_PD + 8),
     ];
     let mut checked = 0;
+    // Every form that differs from the general step (not only the first one): an injection shows
+    // which forms the matrix covers.
+    let mut failures: Vec<String> = Vec::new();
     for (path, target, entry) in paths {
         for (clear, rights) in [(0, "all rights"), (US, "u0"), (RW, "rw0")] {
             if clear == 0 && entry != PML4_A + 8 {
@@ -1237,7 +1306,16 @@ fn user_and_write_rights_at_every_level_match_the_general_step_at_cpl3() {
                     machine.code(CODE, &asm.bytes);
                 };
                 let name = format!("{path} {rights} {form}");
-                let outcome = Case::new(&name, 67, &prepare).user().check();
+                let outcome = match Case::new(&name, 67, &prepare).user().run_once() {
+                    Ok(outcome) => outcome,
+                    Err(message) => {
+                        if failures.is_empty() {
+                            failures.push(message);
+                        }
+                        failures.push(name);
+                        continue;
+                    }
+                };
                 assert!(
                     outcome.stats.cpl3_retired > 0,
                     "{name}: {:?}",
@@ -1249,8 +1327,10 @@ fn user_and_write_rights_at_every_level_match_the_general_step_at_cpl3() {
                     let (error, _, cr2) = delivered_page_fault(&outcome);
                     let write = if clear == RW { RW } else { u0_write };
                     let expected = P | US | if fetch { ID } else { write };
-                    // `lock xadd` with U = 0: the W bit is whatever both sides give.
-                    if form != "lock xadd" || clear == RW {
+                    // `lock xadd` and `cmpxchg16b` with U = 0: the W bit is whatever both sides
+                    // give (the general step reads these destinations first, W = 0: for
+                    // `cmpxchg16b` the read of the pair of `atomic_rmw_u128`, ISSUE-687).
+                    if !matches!(form, "lock xadd" | "cmpxchg16b") || clear == RW {
                         assert_eq!(error, expected, "{name}");
                     }
                     assert_eq!(cr2.map(|cr2| cr2 >> 12), Some(target >> 12), "{name}");
@@ -1261,7 +1341,13 @@ fn user_and_write_rights_at_every_level_match_the_general_step_at_cpl3() {
             }
         }
     }
-    assert_eq!(checked, (2 + 7 * 2) * 12);
+    assert!(
+        failures.is_empty(),
+        "turbo mismatch in {} cases (the first in full):\n{}",
+        failures.len() - 1,
+        failures.join("\n")
+    );
+    assert_eq!(checked, (2 + 7 * 2) * 21);
 }
 
 /// C5b-4 (b): with CR0.WP = 0 a CPL0 store into the read-only page runs (in generated code, an
@@ -1734,6 +1820,126 @@ fn alignment_check_at_cpl3_runs_no_generated_code() {
         "the first call ran in code: {:?}",
         outcome.stats
     );
+}
+
+/// S7-32 J1a: an SSE part under CR0.AM = 1 at CPL3: with RFLAGS.AC = 1 a misaligned MOVSD load is
+/// `#AC(0)` at both and the engine runs no generated code (`UserNoCode`); with AC = 0 the MOVSD runs
+/// in generated code and no `#AC` is raised (the final `HLT` is the one `#GP`).
+#[test]
+fn alignment_check_of_an_sse_part_at_cpl3_runs_no_generated_code() {
+    let mut asm = Asm::new(CODE);
+    asm.raw(&filler(RSI));
+    let load = asm.pc();
+    asm.enc(&[0xF2], false, false, &[0x0F, 0x10], 1, Rm::M(RBX, 1), &[]); // movsd xmm1, [rbx+1]
+    asm.op(&[], 4, &[0x01], RAX, Rm::R(RDX), &[]); // add edx, eax
+    asm.hlt();
+    let program = asm.bytes;
+    for ac in [true, false] {
+        let prepare = |machine: &mut Machine| {
+            machine.code(CODE, &program);
+            machine.sse(13);
+            machine.state.cr0 = Some(CR0 | CR0_AM);
+            if ac {
+                machine.state.rflags |= RFLAGS_AC;
+            }
+        };
+        let name = format!("movsd, am 1, ac {ac}");
+        let outcome = Case::new(&name, 73, &prepare)
+            .user()
+            .program(&program)
+            .check();
+        if ac {
+            assert_eq!(outcome.report.delivered, (1, 0, 0), "{name}: #AC");
+            let (error, rip, _) = delivered_page_fault(&outcome);
+            assert_eq!((error, rip), (0, load), "{name}: #AC(0) at the load");
+            assert_eq!(
+                outcome.stats.compiled_blocks, 0,
+                "{name}: {:?}",
+                outcome.stats
+            );
+            assert_eq!(outcome.stats.cpl3_retired, 0, "{name}: {:?}", outcome.stats);
+        } else {
+            assert_eq!(outcome.report.delivered, (1, 0, 1), "{name}: the final #GP");
+            assert!(
+                outcome.stats.cpl3_retired >= 3,
+                "{name}: {:?}",
+                outcome.stats
+            );
+        }
+    }
+}
+
+/// S7-32 J1b: a misaligned LOCK BTR under CR0.AM = 1 and RFLAGS.AC = 1 at CPL3 is `#AC(0)` at both;
+/// the engine runs no generated code (`UserNoCode`). With AC = 0 (review) the same misaligned
+/// LOCK BTR runs in generated code, no `#AC` (the final `HLT` is the one `#GP`).
+#[test]
+fn alignment_check_of_a_lock_form_at_cpl3_runs_no_generated_code() {
+    let mut asm = Asm::new(CODE);
+    asm.raw(&filler(RSI));
+    let access = asm.pc();
+    asm.op(&[0xF0], 4, &[0x0F, 0xBA], 6, Rm::M(RBX, 9), &[0]); // lock btr dword [rbx+9], 0
+    asm.hlt();
+    let program = asm.bytes;
+    for ac in [true, false] {
+        let prepare = |machine: &mut Machine| {
+            machine.code(CODE, &program);
+            machine.state.cr0 = Some(CR0 | CR0_AM);
+            if ac {
+                machine.state.rflags |= RFLAGS_AC;
+            }
+        };
+        let name = format!("lock btr, am 1, ac {ac}");
+        let outcome = Case::new(&name, 75, &prepare)
+            .user()
+            .program(&program)
+            .check();
+        if ac {
+            assert_eq!(outcome.report.delivered, (1, 0, 0), "{name}: #AC");
+            let (error, rip, _) = delivered_page_fault(&outcome);
+            assert_eq!((error, rip), (0, access), "{name}: #AC(0) at the lock btr");
+            assert_eq!(outcome.stats.compiled_blocks, 0, "{:?}", outcome.stats);
+            assert_eq!(outcome.stats.cpl3_retired, 0, "{:?}", outcome.stats);
+        } else {
+            assert_eq!(outcome.report.delivered, (1, 0, 1), "{name}: the final #GP");
+            assert!(
+                outcome.stats.cpl3_retired >= 2 && outcome.stats.general_steps <= 2,
+                "{name}: {:?}",
+                outcome.stats
+            );
+        }
+    }
+}
+
+/// S7-32 J1a: PREFETCHW at CPL3 of the supervisor page, an unmapped page and a non-canonical
+/// address is a hint at both (no `#PF`, no `#GP`): it runs in generated code, the final `HLT` is
+/// the one `#GP`.
+#[test]
+fn prefetchw_at_cpl3_of_a_supervisor_page_does_nothing() {
+    for (address, name) in [
+        (SUPERVISOR + 0x30, "supervisor"),
+        (UNMAPPED + 0x40, "unmapped"),
+        (0x0000_8000_0000_0000, "non-canonical"),
+    ] {
+        let mut asm = Asm::new(CODE);
+        asm.mov_imm(RDI, address);
+        asm.enc(&[], false, false, &[0x0F, 0x0D], 1, Rm::M(RDI, 0), &[]);
+        asm.raw(&filler(RSI));
+        asm.hlt();
+        let program = asm.bytes;
+        let prepare = |machine: &mut Machine| {
+            machine.code(CODE, &program);
+        };
+        let outcome = Case::new(format!("prefetchw {name}"), 74, &prepare)
+            .user()
+            .program(&program)
+            .check();
+        assert_eq!(outcome.report.delivered, (1, 0, 1), "{name}: the final #GP");
+        assert!(
+            outcome.stats.cpl3_retired >= 3,
+            "{name}: {:?}",
+            outcome.stats
+        );
+    }
 }
 
 /// C5b-4 (g): `PUSHF` (a template; VM and RF clear in the image) and `POPF` (a general step: IF

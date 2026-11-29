@@ -11465,3 +11465,91 @@ cargo test --manifest-path firmware/uefi/Cargo.toml --offline system_table      
 - **D6 — приёмка** (`work/s7-32/v/w6/`, сценарий `work/s7-32/v/wrun-v.sh`): ROM `work/s7-32/v/fw-v.bin` (SHA-256 `49b3c488126e723c974836d504e1f42f7c140f5af2f444942b6478e403de1597`), release runner среза (`2eda7e4b…`, до правки `od-isa`: единый цикл firmware-профиль не использует), `media-v.raw` только для чтения, `--tpm --nvram-in work/s7-32/sb-defaults.nv`, бюджет 1,2·10¹¹: `budget_exhausted` за 797 с, кадр — экран Setup «Select language settings» (`work/s7-32/v/w6-select-language.png`), `fb.raw` побайтно равен кадру опыта w3; COM1 — `OD-FW S7-32 image authorized by db` ×2, от w3 отличается только строкой CRC таблиц (другая сборка прошивки); `device_errors.events = 0`. Артефакты `fw-v.bin`, `media-v.raw`, `wrun-v.sh` сохранены как база следующего среза.
 
 **Не сделано.** Коммит и Graphify — координатор.
+
+### Срез J1-A S7-32: шаблоны turbo по профилю Windows — диагностика, SSE-пересылки и сдвиги, LOCK-семья (2026-11-28)
+
+По плану `work/s7-32/jit/plan-jit.md` (не в Git; подсрезы J1-0, J1a, J1b; поправки координатора §15 — один коммит J1-A, записи J2 в реестр не заводятся; вопросы раздела 14 — по рекомендациям) и [ADR-0022, «Дополнение S7-32, срез J1»](../decisions/ADR-0022-turbo-jit.md#дополнение-s7-32-срез-j1-2026-11-28-шаблоны-по-профилю-windows). **Отступление от `AGENTS.md`** («Правила для Claude»: код — Claude Sonnet `high`): код писал Claude Opus `high` по указанию пользователя от 2026-11-23. Ревью — два независимых ревьюера (Claude Opus `high`, только чтение: A — J1-0 и J1a, B — J1b и CPL3): оба «принять с правками»; ошибок в коде и расхождений с SDM и общим шагом не найдено; правки A1 (затвор — отдельной программой на вариант), A2 (`Sse2Int` MovhLoad в коде), B1 (утверждение «в коде» у краёв LOCK), B2 (запись CMPXCHG16B в [ISSUE-687](../KNOWN_ISSUES.md#issue-687)) и необязательные внесены до проверок. Запись — [ISSUE-737](../KNOWN_ISSUES.md#issue-737).
+
+**Что сделано.**
+- **J1-0 — база и диагностика.** База — runner HEAD `ebe9a4b` (срез V, `work/s7-32/jit/base/od-runner-base`, SHA-256 `eb0d8b39…`), ROM из HEAD (`fw.bin`, SHA-256 `49b3c488…` — тот же, что у приёмки V), носитель V `media-v.raw` (SHA-256 `5685466b…`, только чтение). W120-det — команда приёмки V без `--tpm` (`work/s7-32/jit/r/wrun-det-u.sh`, 1,2·10¹¹). **Детерминизм W120-det подтверждён:** два прогона базы равны по COM1, кадру, снимку останова, всем 267 полям JSON и всей строке `TurboStats`; кадр — экран «Select language settings» (тот же, что у прогона с `--tpm` и у приёмки V); `cpl3_retired` 22,22·10⁹, `cr3_changes` 1 246 894, квантов 86 173 387, `halt_wakes` 3 422 817 (с `--tpm`: 22,26·10⁹, 1 233 174, 84 550 685, 3 355 617). W48-det базы (`c5/r/wrun-det.sh`, 4,8·10¹⁰) — эталон равенства. Счётчики `TurboStats` и строка RDTSC профиля — ADR-0022, J1-0. Профиль W120-det runner J1-0 и `sample` поздней фазы (`work/s7-32/jit/j1-0/prof-summary.txt`) — вход J2: `block_reinstalls` — 99,2 % поисков, 8,64 млн сбросов TLB записи из-за новых кадров таблиц, все 452 700 полных сбросов — запись в кадр верхнего уровня, 66 % из 71,8 млн RDTSC — одна функция чтения TSC ядра (RVA `0x562598`), по `sample` общий шаг — 16–18 %, `fast_translate` с `ram_only_page_host_ptr` — 12–15 %.
+- **J1a и J1b** — шаблоны ADR-0022, «Дополнение S7-32, срез J1». Варианты декодера, исполнители общего шага и затворы сверены декодированием каждого варианта тестовых семейств (`work/s7-32/jit/j1a/decode-listing*.txt`): `Sse2Int` (Movlhps, Movhlps, MovlLoad, MovhLoad — с REX.W, MovlStore, MovhStore, MovdStore/MovqToGeneral в регистр и память, MovqLoad/MovqStore в XMM и память, MovdqRegisterLoad/Store) — `step_sse2_int` за `sse2_gate_fault`; MovlpdLoadMemory, MovhpdLoadMemory, MovhpsLoadMemory, MovqFromXmm — `step_xmm_handler_form` (тот же затвор); MOVSD/MOVSS (загрузка, сохранение, регистр) и десять сдвигов по непосредственному — общее ядро через `sse_cpl0_form` (`sse_cpl0_gate`); MOVNTDQA — `step_sse41`; PREFETCHW — no-op общего шага; LOCK BTS/BTR — `LockBitMem`/`LockBitMemImm`, прочие блокированные формы всех ширин — `LockedRmw` (8/16-битные ADC/SBB — общий шаг), XCHG m32/m64 — `XchgMemory`, CMPXCHG16B. Изменены только `crates/od-machine/src/turbo/{mod,jit,profile,tests,tests_cpl3}.rs`.
+
+**Тесты** (`turbo::` — 130 тестов против 115 до среза; подряд при одной нагрузке 128 тестов фазы 1 — 13,7–14,0 с против 13,1–13,5 с у HEAD; `od-machine --lib` — 151 с против 132 с у C5b):
+
+| Тест | Что утверждает |
+|---|---|
+| `diagnostic_counters_count_their_events` | J1-0: на программе «чтение, запись, переход на вторую страницу кода» счётчики событий — литералы, сверенные с путями кода: один вызов — `wtlb_flushes_tables` 1, `wtlb_flushes_code` 2; запись в кадр PDPT между вызовами — `flushes_upper` 1, `block_reinstalls` 3; запись в лист другой страницы — `leaf_drops` 1, `block_reinstalls` 3, полного сброса нет |
+| `the_profile_counts_the_rdtsc_sites_of_generated_code` | строка `RDTSC RIPs` профиля: два RIP, 3 и 1 вызов (ревью R12) |
+| `sse_part_moves_and_prefetchw_match_the_general_step` (+ `_at_cpl3`) | семейства `sse_half` 12, `sse_scalar` 8, `sse_gpr` 13, `movntdqa`, `prefetchw` × 6 seed: каждый вариант исполнен в коде на CPL0 и CPL3, всё состояние, RAM с A/D и ячейка FP равны общему шагу |
+| `sse_shifts_by_an_immediate_match_the_general_step` (+ `_at_cpl3`) | `sse_shift_imm` 110 вариантов (10 сдвигов × счёты 0, 1, 7, 8, 15, 16, 31, 32, 63, 64, 255) × 3 seed |
+| `sse_forms_with_the_gate_closed_match_the_general_step` (+ `_at_cpl3`), расширен | затвор закрыт (нет FP-члена, CR0.TS, CR0.EM, CR4.OSFXSR = 0; с IDT и без): программа всех вариантов и **каждый вариант SSE-семейств своей программой** (ревью A1) |
+| `sse_access_edges_match_the_general_step` (+ `_at_cpl3`), расширен | 4/8-байтовые части (MOVSD, MOVSS, MOVHPS, MOVLPS, MOVD, MOVQ, MOVHPD): пересечение страницы, неотображённая, только для чтения, неканонический адрес, окно таблицы страниц, переведённый код, устройство, супервизор на CPL3; `#SS` у неканонического RSP; MOVNTDQA не по 16 — `#GP`; MOVSD в следующую инструкцию; PREFETCHW по всем местам — ничего |
+| `every_budget_inside_a_block_with_sse_parts_matches_the_general_step` | каждый бюджет внутри блока ALU, MOV, SSE-частей и сдвигов |
+| `sse_part_faults_match_the_general_step` | `#PF` MOVSD/MOVHPS, `#PF` W MOVQ, `#GP` MOVSS третьей инструкцией из шести; с IDT и без; две инструкции до неё — в коде |
+| `atomic_forms_match_the_general_step` (+ `_at_cpl3`), расширен | семейства `lock_bit` 26 (BTS/BTR m32/m64, imm 0, 7, 31, 32, 63, 67; m64, r64 со знаковым смещением), `locked_rmw` 112 (28 операций × 8/16/32/64 бита, невыровненные и через страницу), `xchg_mem` 8, `cmpxchg16b` 4 (равно, не равно, равна младшая или старшая половина) |
+| `lock_family_edges_match_the_general_step` (+ `_at_cpl3`) | 9 форм × 10 мест (окно таблиц, код, только для чтения, неотображённая, неканонический, устройство, через страницу, невыровненный, по 8, по 16) × IDT; в RAM внутри страницы — **исполнено в коде** (ревью B1); элемент битовой строки на соседней странице (только для чтения, неотображённая, с кодом, RAM) у LOCK BTS m64, BTR m32, BTC m16 |
+| `lock_bit_strings_with_negative_offsets_run_in_generated_code` | отрицательные смещения −1…−1000 у 16/32/64 бит, BTS/BTR/BTC — в коде |
+| `every_budget_inside_a_block_with_lock_forms_matches_the_general_step` | каждый бюджет внутри блока с LOCK-семьёй |
+| `user_and_write_rights_at_every_level_match_the_general_step_at_cpl3`, расширен | 21 форма (новые: MOVSD загрузка и сохранение, MOVQ m64, MOVHPS m64, LOCK BTR m32, LOCK INC m8, LOCK CMPXCHG m16, XCHG m64, CMPXCHG16B) × U = 0 и R/W = 0 на каждом уровне 4 КиБ/2 МиБ: тот же `#PF` и те же A/D; расхождения собираются все |
+| `alignment_check_of_an_sse_part_at_cpl3_…`, `alignment_check_of_a_lock_form_at_cpl3_…`, `prefetchw_at_cpl3_of_a_supervisor_page_does_nothing` | AM ∧ AC: MOVSD и LOCK BTR невыровненные — `#AC(0)`, кода нет; AM без AC — в коде, без `#AC`; PREFETCHW по супервизору, неотображённой, неканонической — ничего |
+| `general_path_forms_match_inside_generated_code` | шаблон `xchg`: формы с памятью теперь в коде (`xchg_jit`) |
+
+**Инъекции** (`work/s7-32/jit/inj/`: патч до, лог, откат обратной правкой и сверка `git diff`; все пойманы):
+
+| Шаг | Инъекция | Поймал |
+|---|---|---|
+| J1-0 (1) | `flushes_upper` не считается | `diagnostic_counters…` |
+| J1a (1)–(4), (6) | MOVLHPS в младшую половину; MOVD r32 без обнуления 63:32; загрузка MOVSD без обнуления; регистровый MOVSD обнуляет; MOVHPS-сохранение берёт младшую | `sse_part_moves…` |
+| J1a (5) | без `xmm_reload` после загрузки | крах процесса тестов (SIGBUS: запись по x16 = адрес помощника) |
+| J1a (7)–(9) | PSRLDQ: граница `> 8`; PSRLD без маски; PSRAD при ≥ 32 обнуляет | `sse_shifts…` |
+| J1a (10) | MOVNTDQA без проверки выравнивания | `sse_access_edges…` |
+| J1a (11) | PREFETCHW читает память (по RBX: биты A таблиц; адрес операнда в декодировании не хранится) | `sse_part_moves…` |
+| J1a (12) | `plan_for(UserNoCode) = plan` | `alignment_check_of_an_sse_part_at_cpl3_…` |
+| J1a (13) | `mem_helper` с `user = false` | матрица прав CPL3: все 28 случаев новых SSE-форм при U = 0 |
+| J1b (1)–(5), (7), (9), (10) | бит imm без `mod` ширины; BTR через `orr`; CF из нового значения; узкий CMPXCHG сравнивает весь RAX; XADD без старого значения в регистр; XCHG dword без обнуления; ZF CMPXCHG16B инвертирован; сравнение только младшей половины | `atomic_forms…` |
+| J1b (6) | атомарный путь через TLB чтения и обход чтения | `lock_family_edges…`, матрица прав CPL3 |
+| J1b (8) | CMPXCHG16B без `aligned128` | `lock_family_edges…` |
+| ревью R15 | новые SSE-формы без `xmm_gate` | крах процесса (SIGSEGV: база XMM = 0) в `sse_forms_with_the_gate_closed…` — до правки A1 не ловилась |
+| ревью R14 | `MovhLoad` пишет младшую половину | `sse_part_moves…` (после A2) |
+| ревью M11 | помощник отказывает невыровненным атомарным доступам | `lock_family_edges…` (после B1) |
+
+**Проверки** (один раз на итоговом коде, `work/s7-32/jit/j1a/checks/`; runner `work/s7-32/jit/j1a/bin/od-runner-j1a`, SHA-256 `c26be1fc…`):
+| # | Проверка | Результат |
+|---|---|---|
+| 1 | `cargo fmt --all -- --check`; `cargo check --workspace --all-targets --offline` | код 0 (7 с; 28 с; предупреждения — прежние, вне `turbo/`) |
+| 2 | полные наборы (`run_checks.sh`): `od-isa` 7 205, `od-machine --lib` 2 828 (18 ignored), `od-runner` 1 130, `od-testkit`+`od-host`+`od-jit`, `od-x86-runner` | все код 0; 196, 151, 819, 277, 12 с (`od-machine --lib` у C5b — 132 с) |
+| 3 | smoke прошивки (`tests/system/firmware_boot_smoke.py`) | код 0, 164 с |
+| 4 | golden G100 и G3200: turbo против `--no-turbo` runner J1-A | оба `GOLDEN: MATCH` |
+| 5 | S6-21 | не нужен: diff только в `crates/od-machine/src/turbo/` |
+| 6 | K3200 | в замерах ниже |
+| 7 | W48-det, равенство с базой | прогоны тайминга обеих сторон (`w48t-*`) — COM1, кадр, снимок останова и все 316 полей JSON равны W48-det базы |
+| 8 | W120-det, равенство с базой | прогоны тайминга обеих сторон (`w120t-*`) — COM1, кадр, снимок останова и все 267 полей JSON равны W120-det базы; профиль J1-A (`--turbo-profile`) — COM1, кадр, снимок и все 267 полей JSON равны базе |
+| 10 | `python3 tools/check_layout.py` | OK |
+| 11 | инъекции | 24 шагов плана и 3 ревью — все пойманы (таблица выше) |
+
+**Профиль после** (W120-det, `--turbo-profile`, runner J1-A; `work/s7-32/jit/j1a/prof/`, равен базе по COM1, кадру, снимку и всем полям JSON): медленных выходов 638,8 → 298,9 млн (−53,2 %), прогонов 822,0 → 482,4 млн (−41,3 %), общих шагов 638,9 → 299,0 млн, `cpl3_runs` 198,5 → 73,1 млн; формы J1a (230,3 млн выходов, 102 с после выходов под профилем) и J1b (88,2 млн, 62 с) из топа ушли; время хоста под профилем 891,8 → 811,9 с (параллельно с чужими процессами: доли, не замер), после медленных выходов 317,0 → 182,5 с. Вверху теперь формы J1-B: запись и чтение CR8 (17,3 % и 10,4 % времени после выходов), сдвиги по CL (19,1 % вместе), затем HLT, REP STOSB на CPL3 (C2b), MOV/BT/CMP с GS, LDMXCSR/STMXCSR, IRETQ, CETNOP.
+
+**Замеры** (12.2):
+M3 Max (macOS 26.7.1, rustc 1.99.0), release без PGO; база — runner HEAD `ebe9a4b` (`od-runner-base`, SHA-256 `eb0d8b39…`), новая — J1-A (`od-runner-j1a`, `c26be1fc…`); `sudo nice -n -5 sudo -u "$USER" sh work/s7-32/jit/r/timing.sh` (итоговое nice −5), перед каждым прогоном защита: load за 1 мин < 3 (2,05–2,95), нет `od-runner` (в том числе чужих), `rustc`/`cargo` и процессов > 20 % CPU, кроме долгоживущего `node`; стороны чередуются; Windows — без `--tpm`, с `--turbo-stats` и `/usr/bin/time -l` (`work/s7-32/jit/j1a/timing/`).
+
+| | База: медиана (мин–макс) | J1-A: медиана (мин–макс) | Итог |
+|---|---|---|---|
+| W120-det (1,2·10¹¹, до экрана «Select language settings»), с | 736 (735–740) | **557 (549–558)** | ×1,32 (−24,3 %), интервалы не пересекаются |
+| W48-det (4,8·10¹⁰), с | 98 (97–100) | **75 (75–76)** | ×1,31 (−23,5 %), интервалы не пересекаются |
+| K3200, млн инстр./с (2 раунда × 3) | 936,1 (905,3–942,1) | 927,2 (915,3–938,6) | интервалы пересекаются, медиана −0,95 % — регрессии нет |
+| K3200, инстр. хоста на гостевую | 17,940 (17,940–17,950) | 17,960 (17,940–17,960) | +0,1 % |
+| пиковый след памяти W120-det, МБ | 4 869,8–4 870,4 | 4 871,0–4 871,9 | +≈ 1 МБ |
+
+`TurboStats` равны между повторами каждой стороны (детерминизм движка). W120-det: прогонов 822,0 → 482,4 млн, медленных выходов 638,8 → 298,9 млн, `cpl3_runs` 198,5 → 73,1 млн, ретираций в коде 119,36·10⁹ → 119,70·10⁹; W48-det: прогонов 96,7 → 53,6 млн, медленных выходов 76,7 → 33,5 млн. Пик RSS K3200 — 382,9 МБ у обеих сторон.
+
+**Отступления от плана.**
+- Один коммит J1-A вместо трёх (§15 п. 1); отдельных замеров J1-0/J1a/J1b нет; J1-0-4 (запись реестра и раунд K3200 J1-0) — в этом отчёте и в тайминге J1-A.
+- W120-det-1 базы шёл параллельно с W48-det (прогоны на равенство).
+- `Sse2Int` MovdLoad/MovqFromGeneral не допущены: декодер для принимаемых кодировок их не даёт (`66 66 0F 6E` — `Unsupported`), MOVD/MOVQ xmm, r/m — `MoveIntegerToXmm`.
+- Отказы и бюджеты SSE-частей и LOCK-семьи — отдельные тесты (у `faults_match…`/`every_budget…` нет FP-члена); матрица прав CPL3 собирает все расхождения (иначе инъекции 13 и 6 останавливались на первой прежней форме).
+- Сравнение топа форм J1-0-5 — по профилю всего прогона (отдельного прогона до 6·10¹⁰ не было).
+- Защита `timing.sh` ищет `od-runner` в любом месте имени файла (видит `bin-w-od-runner` среза W).
+
+**Ограничения и что осталось.** Атомарность LOCK-шаблонов — один vCPU turbo (ADR-0022, J1b, D4; LSE-атомики — с S8-24). J1-B: MOV CR8 (J1c) и сдвиги по CL (J1d), итоговый профиль, закрытие ISSUE-737. J2 — по профилю и `sample` J1-0-5 (записи в реестр — решением координатора после J1-B).
+
+**Не сделано.** Коммит и Graphify — координатор.
