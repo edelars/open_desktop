@@ -34,14 +34,14 @@ static uint64_t receiver_imports, receiver_surface_releases;
 static uint64_t receiver_right_copies, receiver_right_releases;
 static dispatch_semaphore_t broker_ready;
 static int broker_ready_flag;
-static int failed;
+static _Atomic bool failed;
 static _Atomic bool expected_close;
 static const char *role;
 
 static void fail(const char *stage, const char *why) {
     fprintf(stderr, "FAIL stage=%s reason=%s\n", stage, why);
     fflush(stderr);
-    failed = 1;
+    atomic_store(&failed, true);
 }
 
 static bool wait_sem(dispatch_semaphore_t sem) {
@@ -279,9 +279,9 @@ static int run_producer(const char *receiver_path) {
     xpc_object_t ping = xpc_dictionary_create(NULL, NULL, 0); xpc_dictionary_set_string(ping, "op", "PING");
     xpc_object_t pong = request(direct_connection, ping);
     if (!expect_reply(pong, "PONG", 0, NULL) || xpc_dictionary_get_int64(pong, "pid") == getpid() || xpc_dictionary_get_int64(pong, "uid") != getuid()) fail("ping_pong", "peer identity mismatch");
-    fprintf(stdout, "STAGE ping_pong=%s peer_pid=%lld peer_uid=%lld\n", failed ? "FAIL" : "PASS", (long long)(pong ? xpc_dictionary_get_int64(pong, "pid") : -1), (long long)(pong ? xpc_dictionary_get_int64(pong, "uid") : -1));
+    fprintf(stdout, "STAGE ping_pong=%s peer_pid=%lld peer_uid=%lld\n", atomic_load(&failed) ? "FAIL" : "PASS", (long long)(pong ? xpc_dictionary_get_int64(pong, "pid") : -1), (long long)(pong ? xpc_dictionary_get_int64(pong, "uid") : -1));
     if (pong) xpc_release(pong); xpc_release(ping);
-    if (failed) { kill(child, SIGKILL); return 2; }
+    if (atomic_load(&failed)) { kill(child, SIGKILL); return 2; }
 
     producer_surface = make_surface();
     if (!producer_surface || IOSurfaceGetBytesPerRow(producer_surface) != 256) { fail("surface_create", "64x64 BGRA surface allocation failed"); kill(child, SIGKILL); return 2; }
@@ -301,16 +301,16 @@ static int run_producer(const char *receiver_path) {
         fprintf(stdout, "STAGE publish_reply generation=%d received=%d\n", gen, ack != NULL);
         const char *expected_op = gen == 1 ? "RELEASE" : "HELD";
         if (!expect_reply(ack, expected_op, gen, checksums[gen - 1])) fail("publish", "receiver checksum/generation mismatch");
-        fprintf(stdout, "STAGE generation=%d checksum=%s receiver=%s ack=%s\n", gen, checksums[gen - 1], ack ? xpc_dictionary_get_string(ack, "checksum") : "missing", failed ? "FAIL" : expected_op);
+        fprintf(stdout, "STAGE generation=%d checksum=%s receiver=%s ack=%s\n", gen, checksums[gen - 1], ack ? xpc_dictionary_get_string(ack, "checksum") : "missing", atomic_load(&failed) ? "FAIL" : expected_op);
         if (ack) xpc_release(ack);
-        if (failed) { kill(child, SIGKILL); return 2; }
+        if (atomic_load(&failed)) { kill(child, SIGKILL); return 2; }
     }
     CFRelease(producer_surface); producer_surface = NULL; producer_surface_releases++;
     release_send_right(producer_port, "producer_right_release", &producer_right_releases); producer_port = MACH_PORT_NULL;
     xpc_object_t rel = xpc_dictionary_create(NULL, NULL, 0); xpc_dictionary_set_string(rel, "op", "PRODUCER_RELEASED");
     xpc_object_t held = request(direct_connection, rel); xpc_release(rel);
     if (!expect_reply(held, "RELEASE", 2, checksums[1])) fail("held_lifetime", "receiver could not read after producer release");
-    fprintf(stdout, "STAGE producer_refs_released receiver_ref_verified=%s final_checksum=%s\n", failed ? "FAIL" : "PASS", held ? xpc_dictionary_get_string(held, "checksum") : "missing");
+    fprintf(stdout, "STAGE producer_refs_released receiver_ref_verified=%s final_checksum=%s\n", atomic_load(&failed) ? "FAIL" : "PASS", held ? xpc_dictionary_get_string(held, "checksum") : "missing");
     if (held) xpc_release(held);
     xpc_object_t quit = xpc_dictionary_create(NULL, NULL, 0); xpc_dictionary_set_string(quit, "op", "QUIT");
     xpc_object_t qa = request(direct_connection, quit); xpc_release(quit);
@@ -321,7 +321,7 @@ static int run_producer(const char *receiver_path) {
     fprintf(stdout, "OWNERSHIP producer_surface_creates=%" PRIu64 " producer_surface_releases=%" PRIu64 " producer_send_right_creates=%" PRIu64 " producer_send_right_deallocations=%" PRIu64 "\n", producer_surface_creates, producer_surface_releases, producer_right_creates, producer_right_releases);
     int status = 0; waitpid(child, &status, 0);
     fprintf(stdout, "STAGE receiver_exit status=%d\n", status);
-    return failed || !WIFEXITED(status) || WEXITSTATUS(status) != 0 ? 2 : 0;
+    return atomic_load(&failed) || !WIFEXITED(status) || WEXITSTATUS(status) != 0 ? 2 : 0;
 }
 
 int main(int argc, char **argv) {
