@@ -40,6 +40,10 @@ pub const EDID_ACTIVE_PROTOCOL_GUID: Guid = Guid {
 };
 
 pub const PIXEL_BLUE_GREEN_RED_RESERVED_8BIT_PER_COLOR: u32 = 1;
+/// The resolution of the mode GOP starts in when the device lists it (S7-32 slice W, D3). The
+/// firmware chooses the initial mode (UEFI 2.11 §12.9), and Windows Boot Manager and Setup draw
+/// in the current one: at 640 × 480 the window of Setup is cut off on the right.
+pub const INITIAL_RESOLUTION: (u32, u32) = (1024, 768);
 pub const BLT_VIDEO_FILL: u32 = blt::VIDEO_FILL;
 pub const BLT_VIDEO_TO_BUFFER: u32 = blt::VIDEO_TO_BUFFER;
 pub const BLT_BUFFER_TO_VIDEO: u32 = blt::BUFFER_TO_VIDEO;
@@ -271,7 +275,17 @@ fn display_path() -> [u8; 28] {
     path
 }
 
-/// Install one GOP handle for the primary display and initialize mode zero.
+/// The mode GOP activates at installation: the first of the `count` device modes whose
+/// resolution (`resolution(number)`, `None` for an entry that cannot be read) is
+/// [`INITIAL_RESOLUTION`], otherwise mode 0.
+fn initial_mode(count: u32, mut resolution: impl FnMut(u32) -> Option<(u32, u32)>) -> u32 {
+    (0..count)
+        .find(|&number| resolution(number) == Some(INITIAL_RESOLUTION))
+        .unwrap_or(0)
+}
+
+/// Install one GOP handle for the primary display and initialize its initial mode
+/// ([`initial_mode`]).
 ///
 /// # Safety
 /// The BSP owns the live Boot Services tables, and `handoff` describes the active identity map.
@@ -283,7 +297,11 @@ pub unsafe fn install(handoff: &Handoff<'_>, system: *mut SystemTable) -> Status
         if !STATE.load(Ordering::Acquire).is_null() {
             return Err(Status::ALREADY_STARTED);
         }
-        let geometry = display.mode(0)?;
+        let number = initial_mode(display.mode_count, |number| {
+            let mode = display.mode(number).ok()?;
+            Some((mode.width, mode.height))
+        });
+        let geometry = display.mode(number)?;
         let boot = unsafe { &*(*system).boot_services };
         let publish = boot
             .install_multiple_protocol_interfaces
@@ -313,7 +331,7 @@ pub unsafe fn install(handoff: &Handoff<'_>, system: *mut SystemTable) -> Status
                 },
                 mode: UnsafeCell::new(Mode {
                     max_mode: display.mode_count,
-                    mode: 0,
+                    mode: number,
                     info: ptr::null(),
                     size_of_info: size_of::<ModeInformation>(),
                     frame_buffer_base: display.framebuffer,
@@ -331,7 +349,7 @@ pub unsafe fn install(handoff: &Handoff<'_>, system: *mut SystemTable) -> Status
             let mode = UnsafeCell::raw_get(ptr::addr_of!((*state).mode));
             (*state).protocol.mode = mode;
             (*mode).info = UnsafeCell::raw_get(ptr::addr_of!((*state).info));
-            if let Err(error) = (*state).activate(0, geometry) {
+            if let Err(error) = (*state).activate(number, geometry) {
                 (boot.free_pool)(memory);
                 return Err(error);
             }
@@ -359,4 +377,64 @@ pub unsafe fn install(handoff: &Handoff<'_>, system: *mut SystemTable) -> Status
         Ok(())
     })();
     result.err().unwrap_or(Status::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The 14 modes of display device revision 2 (DISPLAY_DEVICE.md §14.6).
+    const DEVICE_MODES: [(u32, u32); 14] = [
+        (640, 480),
+        (800, 600),
+        (1024, 768),
+        (1280, 720),
+        (1280, 800),
+        (1280, 1024),
+        (1440, 900),
+        (1600, 900),
+        (1680, 1050),
+        (1920, 1080),
+        (1920, 1200),
+        (2560, 1440),
+        (2560, 1600),
+        (3840, 2160),
+    ];
+
+    fn initial_of(modes: &[Option<(u32, u32)>]) -> u32 {
+        initial_mode(modes.len() as u32, |number| modes[number as usize])
+    }
+
+    #[test]
+    fn s7_32_w_gop_starts_in_1024_by_768_when_the_device_lists_it() {
+        let device: Vec<_> = DEVICE_MODES.iter().copied().map(Some).collect();
+        assert_eq!(initial_of(&device), 2);
+        assert_eq!(initial_of(&[Some((1024, 768))]), 0);
+        assert_eq!(
+            initial_of(&[Some((800, 600)), Some((1024, 768)), Some((1024, 768))]),
+            1,
+            "the first entry with the resolution"
+        );
+        // An entry that cannot be read is skipped, not taken.
+        assert_eq!(initial_of(&[Some((640, 480)), None, Some((1024, 768))]), 2);
+    }
+
+    #[test]
+    fn s7_32_w_gop_starts_in_mode_zero_without_1024_by_768() {
+        let without: Vec<_> = DEVICE_MODES
+            .iter()
+            .copied()
+            .filter(|&mode| mode != (1024, 768))
+            .map(Some)
+            .collect();
+        assert_eq!(initial_of(&without), 0);
+        assert_eq!(initial_of(&[Some((800, 600))]), 0);
+        assert_eq!(initial_of(&[None, None]), 0);
+        // Width and height both count.
+        assert_eq!(
+            initial_of(&[Some((640, 480)), Some((1024, 600)), Some((768, 1024))]),
+            0
+        );
+        assert_eq!(initial_mode(0, |_| unreachable!()), 0);
+    }
 }

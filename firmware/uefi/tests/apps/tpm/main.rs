@@ -696,7 +696,21 @@ unsafe fn exit_and_verify_final_events(
             } else {
                 b"OD-UEFI TCG2: final events verification failed\r\n"
             };
-            for &byte in output {
+            // S7-32 slice W (ISSUE-738): the OS takes the TPM over with locality 0 assigned
+            // (TPM_LOC_STATE_0: tpmRegValidSts, locAssigned, activeLocality 0; PTP 1.07 Table 37;
+            // TPM_LOC_STS_0.Granted).
+            let (state, granted) = unsafe {
+                (
+                    ptr::read_volatile(ptr::with_exposed_provenance::<u32>(0xfed4_0000)),
+                    ptr::read_volatile(ptr::with_exposed_provenance::<u32>(0xfed4_000c)),
+                )
+            };
+            let locality: &[u8] = if state & 0x9e == 0x82 && granted & 1 == 1 {
+                b"OD-UEFI TPM2: locality 0 assigned after EBS\r\n"
+            } else {
+                b"OD-UEFI TPM2: no locality assigned after EBS\r\n"
+            };
+            for &byte in output.iter().chain(locality) {
                 unsafe {
                     asm!("out dx, al", in("dx") 0x3f8u16, in("al") byte, options(nomem, nostack, preserves_flags))
                 };
@@ -852,7 +866,7 @@ unsafe fn verify_acpi(system: *mut SystemTable) -> Option<()> {
         if &table[..4] == b"TPM2" {
             validate_table(table, b"TPM2").ok()?;
             return (table.len() == 52
-                && table[8] == 6
+                && table[8] == 4
                 && le32(table, 36) == 0
                 && le64(table, 40) == 0xfed4_0040
                 && le32(table, 48) == 7)

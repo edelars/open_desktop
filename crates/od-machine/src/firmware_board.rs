@@ -47,7 +47,9 @@ use crate::smp_scheduler::{
     BoardSmpHost, Executed, QuantumPolicy, SmpError, SmpScheduler, StopRequest,
 };
 use crate::stop_diagnostic::{self, VcpuDiagnosticState};
-use crate::tpm_crb::{TPM_CRB_BASE, TPM_CRB_LEN, TpmConfig, TpmCrb, TpmCrbHandle, TpmPlatformPort};
+use crate::tpm_crb::{
+    TPM_CRB_BASE, TPM_CRB_LEN, TpmCommandLog, TpmConfig, TpmCrb, TpmCrbHandle, TpmPlatformPort,
+};
 use crate::uart_ioapic_irq_source::UartIoapicIrqSource;
 use crate::uart_pic_irq_source::UartPicIrqSource;
 use crate::vcpu::{
@@ -2542,6 +2544,12 @@ impl LoadedFirmwareBoard {
     /// Trusted platform locality controls for the board's optional CRB TPM.
     pub fn tpm_platform_port(&self) -> Option<TpmPlatformPort<'_>> {
         self.tpm.as_ref().map(|tpm| tpm.platform_port(&self.clock))
+    }
+
+    /// The diagnostic command log of the board's optional CRB TPM (S7-32 slice W): how many
+    /// commands the guest started and the first of them with their codes; never their data.
+    pub fn tpm_command_log(&self) -> Option<TpmCommandLog> {
+        self.tpm.as_ref().map(TpmCrbHandle::command_log)
     }
 
     /// Replaces the board's interrupt source (S4-38L8b). Only tests call it; production code
@@ -8678,6 +8686,26 @@ mod tests {
                 .unwrap(),
             u64::from_le_bytes(*b"ODFWIMG1")
         );
+    }
+
+    /// S7-32 slice W: the command log belongs to the board's TPM: a board without one has none,
+    /// a board with one starts with an empty log.
+    #[test]
+    fn s7_32_w_only_a_board_with_a_tpm_has_a_command_log() {
+        let image = test_image(&[0xf4], &[(0x2A, &13u16.to_le_bytes())]);
+        let default = load_firmware_image(&image, &reference_config()).unwrap();
+        assert!(default.tpm_command_log().is_none());
+        let config = FirmwareBoardConfig {
+            tpm: Some(TpmConfig {
+                entropy: vec![0x63; 48],
+                snapshot: None,
+            }),
+            acpi_pm: true,
+            acpi_tables: true,
+            ..reference_config()
+        };
+        let board = load_firmware_image(&image, &config).unwrap();
+        assert_eq!(board.tpm_command_log(), Some(TpmCommandLog::default()));
     }
 
     #[test]

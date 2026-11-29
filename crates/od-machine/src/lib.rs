@@ -170,7 +170,10 @@ pub use stop_diagnostic::{
     DiagnosticReadError, DiagnosticReadFailure, DiagnosticTranslateError, DiagnosticTranslation,
     VcpuDiagnosticState,
 };
-pub use tpm_crb::{TPM_CRB_BASE, TPM_CRB_LEN, TpmConfig, TpmPlatformPort};
+pub use tpm_crb::{
+    TPM_COMMAND_LOG_ENTRIES, TPM_CRB_BASE, TPM_CRB_LEN, TpmCommandLog, TpmCommandLogEntry,
+    TpmConfig, TpmPlatformPort, TpmRegisterAccess,
+};
 
 pub use console_output_context::{
     ConsoleContextFrame, ConsoleContextTrigger, ConsoleOutputContextSnapshot, FrameChainEnd,

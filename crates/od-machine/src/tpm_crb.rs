@@ -44,6 +44,106 @@ const HASH_DATA_END: u8 = HASH_DATA | HASH_END;
 const RESET_ESTABLISHMENT: u8 = 1 << 3;
 // MMIO CRB, interface version 3 with chunking (PTP 1.07 Table 24).
 const INTERFACE_ID: u64 = 1 | (3 << 4) | (1 << 10) | (1 << 11) | (1 << 14) | (1 << 17);
+/// The `TPM_CC` (command) and `TPM_RC` (response) fields of the TPM2 header: big endian at
+/// offset 6 after the tag and the size (TPM 2.0 Library Part 1, clause 18.2).
+const HEADER_CODE: std::ops::Range<usize> = 6..10;
+
+/// How many commands the diagnostic command log keeps: the first ones of the board's life.
+pub const TPM_COMMAND_LOG_ENTRIES: usize = 256;
+
+/// One command the CRB handed to the TPM (S7-32 slice W): when, which and how it ended. Neither
+/// the parameters nor the response data are kept.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TpmCommandLogEntry {
+    /// The board's virtual time when the guest wrote `START`, ns (the same clock as the
+    /// `virtual_ns` of a run and of its marked RIP).
+    pub virtual_ns: u64,
+    /// `TPM_CC` of the command header; `None` when the CRB received fewer octets than the header
+    /// holds or discarded the chunks of the command.
+    pub command_code: Option<u32>,
+    /// `TPM_RC` of the response header.
+    pub response_code: u32,
+}
+
+/// The guest accesses to one CRB register (S7-32 slice W, ISSUE-738): how many, and the board time
+/// of the first and of the last. Values are not kept.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TpmRegisterAccess {
+    /// The locality page (offset / 0x1000).
+    pub locality: u8,
+    /// The register within the page: the start of the register the access falls in; every
+    /// access to the data buffer counts at its start, 0x80.
+    pub offset: u16,
+    pub write: bool,
+    pub count: u64,
+    /// The board time of the first and of the last access, ns.
+    pub first_ns: u64,
+    pub last_ns: u64,
+}
+
+/// The diagnostic command log of the CRB TPM: every command the guest started is counted, the
+/// first [`TPM_COMMAND_LOG_ENTRIES`] are kept, and every accepted register access is counted per
+/// locality, register and direction. It survives a platform reset (it describes the board, not
+/// the TPM) and is never part of the TPM state or of a snapshot.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TpmCommandLog {
+    count: u64,
+    entries: Vec<TpmCommandLogEntry>,
+    accesses: Vec<TpmRegisterAccess>,
+}
+
+impl TpmCommandLog {
+    /// Every command the CRB executed, also those past the kept entries.
+    pub fn count(&self) -> u64 {
+        self.count
+    }
+
+    /// The first commands, in order, at most [`TPM_COMMAND_LOG_ENTRIES`].
+    pub fn entries(&self) -> &[TpmCommandLogEntry] {
+        &self.entries
+    }
+
+    /// The register access counters in the order of their first access. Their number is bounded
+    /// by the register map: five locality pages of at most 32 registers and the buffer, two
+    /// directions.
+    pub fn register_accesses(&self) -> &[TpmRegisterAccess] {
+        &self.accesses
+    }
+
+    fn count_access(&mut self, access: &Access, write: bool, now_ns: u64) {
+        let offset = access.offset.min(BUFFER_OFFSET) as u16;
+        let key = |entry: &&mut TpmRegisterAccess| {
+            (entry.locality, entry.offset, entry.write) == (access.locality, offset, write)
+        };
+        match self.accesses.iter_mut().find(key) {
+            Some(entry) => {
+                entry.count += 1;
+                entry.last_ns = now_ns;
+            }
+            None => self.accesses.push(TpmRegisterAccess {
+                locality: access.locality,
+                offset,
+                write,
+                count: 1,
+                first_ns: now_ns,
+                last_ns: now_ns,
+            }),
+        }
+    }
+
+    fn record(&mut self, entry: TpmCommandLogEntry) {
+        self.count += 1;
+        if self.entries.len() < TPM_COMMAND_LOG_ENTRIES {
+            self.entries.push(entry);
+        }
+    }
+}
+
+fn header_code(frame: &[u8]) -> Option<u32> {
+    frame
+        .get(HEADER_CODE)
+        .map(|code| u32::from_be_bytes(code.try_into().unwrap()))
+}
 
 /// Seed and optional persistent state supplied by the owning host.
 #[derive(Clone, Eq, PartialEq)]
@@ -75,6 +175,8 @@ pub(crate) struct TpmCrb {
 #[derive(Clone)]
 pub(crate) struct TpmCrbHandle {
     state: Arc<Mutex<State>>,
+    /// The board clock, read before the state is locked to time the register access counters.
+    clock: VirtualClockHandle,
 }
 
 /// Trusted platform access to the H-CRTM and establishment fields of CRB `TPM_LOC_CTRL`.
@@ -112,9 +214,11 @@ impl TpmCrb {
                     command: CommandChunks::First,
                     response: Zeroizing::new(Vec::new()),
                     next_response: 0,
+                    log: TpmCommandLog::default(),
                     #[cfg(test)]
                     fail_startup: false,
                 })),
+                clock: clock.clone(),
             },
             clock,
         })
@@ -161,9 +265,17 @@ impl TpmCrbHandle {
         state.go_idle();
     }
 
+    /// A copy of the diagnostic command log (S7-32 slice W).
+    pub(crate) fn command_log(&self) -> TpmCommandLog {
+        lock(&self.state).log.clone()
+    }
+
     pub(crate) fn read(&self, access: DeviceAccess) -> Result<u64, DeviceError> {
         let access = Access::checked(access)?;
-        Ok(lock(&self.state).read(access))
+        let now_ns = self.clock.snapshot().now_ns();
+        let mut state = lock(&self.state);
+        state.log.count_access(&access, false, now_ns);
+        Ok(state.read(access))
     }
 
     pub(crate) fn write(
@@ -173,7 +285,10 @@ impl TpmCrbHandle {
         sample_time: &dyn Fn() -> Result<u64, DeviceError>,
     ) -> Result<(), DeviceError> {
         let access = Access::checked(access)?;
-        lock(&self.state).write(access, value, sample_time)
+        let now_ns = self.clock.snapshot().now_ns();
+        let mut state = lock(&self.state);
+        state.log.count_access(&access, true, now_ns);
+        state.write(access, value, sample_time)
     }
 }
 
@@ -247,6 +362,7 @@ struct State {
     command: CommandChunks,
     response: Zeroizing<Vec<u8>>,
     next_response: usize,
+    log: TpmCommandLog,
     #[cfg(test)]
     fail_startup: bool,
 }
@@ -327,8 +443,8 @@ impl State {
             },
             CTRL_START => match (value & (START | RSP_RETRY | NEXT_CHUNK), self.phase) {
                 (START, Phase::Receiving(written)) => {
-                    let now_ms = sample_time()? / 1_000_000;
-                    self.execute(written, now_ms);
+                    let now_ns = sample_time()?;
+                    self.execute(written, now_ns);
                 }
                 (NEXT_CHUNK, Phase::Receiving(written)) => self.receive_chunk(written),
                 (NEXT_CHUNK, Phase::Complete) => self.show_response(self.next_response),
@@ -430,21 +546,28 @@ impl State {
         self.phase = Phase::Receiving(0);
     }
 
-    fn execute(&mut self, written: usize, now_ms: u64) {
+    fn execute(&mut self, written: usize, now_ns: u64) {
+        let now_ms = now_ns / 1_000_000;
         let command = std::mem::take(&mut self.command);
-        let response = match command {
+        let (command_code, response) = match command {
             CommandChunks::First => self.execute_first_chunk(written, now_ms),
             CommandChunks::More { size, mut bytes } if size - bytes.len() <= written => {
                 let tail = size - bytes.len();
                 bytes.extend_from_slice(&self.buffer[..tail]);
-                self.tpm.execute(0, &bytes, now_ms)
+                (header_code(&bytes), self.tpm.execute(0, &bytes, now_ms))
             }
-            _ => error_response(Rc::COMMAND_SIZE),
+            _ => (None, error_response(Rc::COMMAND_SIZE)),
         };
+        self.log.record(TpmCommandLogEntry {
+            virtual_ns: now_ns,
+            command_code,
+            // Every response, also an error one, carries the full ten-octet header.
+            response_code: header_code(&response).unwrap_or_default(),
+        });
         self.complete(response);
     }
 
-    fn execute_first_chunk(&mut self, written: usize, now_ms: u64) -> Vec<u8> {
+    fn execute_first_chunk(&mut self, written: usize, now_ms: u64) -> (Option<u32>, Vec<u8>) {
         // The TPM validates the tag and declared length. A dword write may contain padding
         // after the end of a well-formed command, but unwritten bytes cannot form a command.
         let received = if written >= HEADER_SIZE {
@@ -453,13 +576,17 @@ impl State {
         } else {
             written
         };
+        let command_code = header_code(&self.buffer[..received]);
         #[cfg(test)]
         if self.fail_startup
             && self.buffer[..received] == [0x80, 1, 0, 0, 0, 12, 0, 0, 1, 0x44, 0, 0]
         {
-            return error_response(Rc::FAILURE);
+            return (command_code, error_response(Rc::FAILURE));
         }
-        self.tpm.execute(0, &self.buffer[..received], now_ms)
+        (
+            command_code,
+            self.tpm.execute(0, &self.buffer[..received], now_ms),
+        )
     }
 
     fn complete(&mut self, response: Vec<u8>) {
@@ -1171,5 +1298,199 @@ mod tests {
         let parameters = u32::from_be_bytes(good[10..14].try_into().unwrap()) as usize;
         assert_eq!(good[14..16], [0x80, 0x26], "TPM_ST_MESSAGE_VERIFIED");
         assert!(parameters >= 6);
+    }
+
+    // S7-32 slice W: the diagnostic command log.
+
+    /// `START` at `now_ns` for the octets already in the window, then the response code.
+    fn start_now(crb: &mut TpmCrb, now_ns: u64) -> u32 {
+        crb.write_at_time(access(CTRL_START, AccessWidth::Dword), START, &|| {
+            Ok(now_ns)
+        })
+        .unwrap();
+        response_code(crb)
+    }
+
+    /// A fresh command: `goIdle`, `cmdReady`, the octets in bytes (only `command.len()` octets are
+    /// received), then `START` at `now_ns`.
+    fn start_at(crb: &mut TpmCrb, command: &[u8], now_ns: u64) -> u32 {
+        write(crb, CTRL_REQ, 2);
+        write(crb, CTRL_REQ, 1);
+        send(crb, command);
+        start_now(crb, now_ns)
+    }
+
+    fn entry(virtual_ns: u64, command_code: Option<u32>, response_code: u32) -> TpmCommandLogEntry {
+        TpmCommandLogEntry {
+            virtual_ns,
+            command_code,
+            response_code,
+        }
+    }
+
+    #[test]
+    fn s7_32_w_the_command_log_keeps_the_time_and_the_codes_of_every_started_command() {
+        use od_tpm::codes::cc;
+        let mut crb = fresh();
+        assert_eq!(crb.handle().command_log(), TpmCommandLog::default());
+        write(&mut crb, LOC_CTRL, 1);
+        // Commands that never reach START are not commands: a window without START, a START
+        // before any octet.
+        write(&mut crb, CTRL_REQ, 1);
+        write(&mut crb, CTRL_START, START);
+        send(&mut crb, &STARTUP);
+        write(&mut crb, CTRL_REQ, 2);
+        assert_eq!(crb.handle().command_log().count(), 0);
+
+        assert_eq!(start_at(&mut crb, &STARTUP, 5_000_000), Rc::SUCCESS.0);
+        assert_eq!(start_at(&mut crb, &RANDOM, 7_000_123), Rc::SUCCESS.0);
+        // A header without its parameters: the code is known, the TPM refuses the size.
+        assert_eq!(
+            start_at(&mut crb, &STARTUP[..10], 8_000_000),
+            Rc::COMMAND_SIZE.0
+        );
+        // Fewer octets than the header: no command code.
+        let short = start_at(&mut crb, &STARTUP[..6], 9_000_000);
+        assert_ne!(short, Rc::SUCCESS.0);
+        // A chunked command: the code comes from the assembled frame.
+        let size = BUFFER_LEN + 4;
+        let mut stir = vec![0x39; size];
+        stir[0..2].copy_from_slice(&0x8001u16.to_be_bytes());
+        stir[2..6].copy_from_slice(&(size as u32).to_be_bytes());
+        stir[6..10].copy_from_slice(&cc::STIR_RANDOM.to_be_bytes());
+        stir[10..12].copy_from_slice(&((size - 12) as u16).to_be_bytes());
+        write(&mut crb, CTRL_REQ, 2);
+        write(&mut crb, CTRL_REQ, 1);
+        send(&mut crb, &stir[..BUFFER_LEN]);
+        write(&mut crb, CTRL_START, NEXT_CHUNK);
+        send(&mut crb, &stir[BUFFER_LEN..]);
+        let stirred = start_now(&mut crb, 10_000_000);
+        assert_eq!(stirred, Rc::SIZE.in_param(1).0);
+        // A discarded chunk sequence (a short first chunk): no code survives.
+        write(&mut crb, CTRL_REQ, 2);
+        write(&mut crb, CTRL_REQ, 1);
+        send(&mut crb, &stir[..BUFFER_LEN - 1]);
+        write(&mut crb, CTRL_START, NEXT_CHUNK);
+        send(&mut crb, &STARTUP);
+        assert_eq!(start_now(&mut crb, 11_000_000), Rc::COMMAND_SIZE.0);
+        // A replayed response is not a new command.
+        write(&mut crb, CTRL_START, RSP_RETRY);
+        write(&mut crb, CTRL_START, START);
+
+        let log = crb.handle().command_log();
+        assert_eq!(log.count(), 6);
+        assert_eq!(
+            log.entries(),
+            [
+                entry(5_000_000, Some(cc::STARTUP), Rc::SUCCESS.0),
+                entry(7_000_123, Some(cc::GET_RANDOM), Rc::SUCCESS.0),
+                entry(8_000_000, Some(cc::STARTUP), Rc::COMMAND_SIZE.0),
+                entry(9_000_000, None, short),
+                entry(10_000_000, Some(cc::STIR_RANDOM), stirred),
+                entry(11_000_000, None, Rc::COMMAND_SIZE.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn s7_32_w_the_command_log_counts_every_command_and_keeps_the_first_256() {
+        use od_tpm::codes::cc;
+        let mut crb = fresh();
+        write(&mut crb, LOC_CTRL, 1);
+        assert_eq!(start_at(&mut crb, &STARTUP, 1), Rc::SUCCESS.0);
+        let commands = TPM_COMMAND_LOG_ENTRIES as u64 + 44;
+        for index in 1..commands {
+            assert_eq!(start_at(&mut crb, &RANDOM, 1 + index), Rc::SUCCESS.0);
+        }
+        let log = crb.handle().command_log();
+        assert_eq!(log.count(), commands);
+        assert_eq!(log.entries().len(), TPM_COMMAND_LOG_ENTRIES);
+        assert_eq!(log.entries()[0], entry(1, Some(cc::STARTUP), Rc::SUCCESS.0));
+        for (index, kept) in log.entries().iter().enumerate().skip(1) {
+            assert_eq!(
+                *kept,
+                entry(1 + index as u64, Some(cc::GET_RANDOM), Rc::SUCCESS.0)
+            );
+        }
+    }
+
+    /// S7-32 slice W (ISSUE-738): every accepted access counts per locality page, register and
+    /// direction with the board time of the first and of the last; buffer bytes count at 0x80;
+    /// refused accesses do not count; ignored writes (another locality) do.
+    #[test]
+    fn s7_32_w_register_accesses_are_counted_per_locality_register_and_direction() {
+        let mut crb = fresh();
+        let clock = crb.clock.clone();
+        clock.advance_standalone(1_000).unwrap();
+        read(&mut crb, INTF_ID);
+        crb.read(access(INTF_ID + 4, AccessWidth::Dword)).unwrap();
+        clock.advance_standalone(1_000).unwrap();
+        write(&mut crb, LOC_CTRL, 1);
+        write(&mut crb, LOCALITY_LEN + LOC_CTRL, 1);
+        read(&mut crb, LOC_STATE + LOCALITY_LEN);
+        clock.advance_standalone(1_000).unwrap();
+        write(&mut crb, CTRL_REQ, 1);
+        send(&mut crb, &STARTUP);
+        clock.advance_standalone(1_000).unwrap();
+        write(&mut crb, CTRL_START, START);
+        let code = response_code(&mut crb);
+        assert_eq!(code, Rc::SUCCESS.0);
+        read(&mut crb, INTF_ID);
+        // Refused before any effect: not counted.
+        assert!(crb.read(access(TPM_CRB_LEN, AccessWidth::Dword)).is_err());
+        assert!(
+            crb.write(access(CTRL_REQ + 1, AccessWidth::Dword), 1)
+                .is_err()
+        );
+        let counter = |locality, offset, write, count, first_ns, last_ns| TpmRegisterAccess {
+            locality,
+            offset,
+            write,
+            count,
+            first_ns,
+            last_ns,
+        };
+        assert_eq!(
+            crb.handle().command_log().register_accesses(),
+            [
+                counter(0, 0x30, false, 3, 1_000, 4_000),
+                counter(0, 0x08, true, 1, 2_000, 2_000),
+                counter(1, 0x08, true, 1, 2_000, 2_000),
+                counter(1, 0x00, false, 1, 2_000, 2_000),
+                counter(0, 0x40, true, 1, 3_000, 3_000),
+                counter(0, 0x80, true, 12, 3_000, 3_000),
+                counter(0, 0x4c, true, 1, 4_000, 4_000),
+                counter(0, 0x80, false, 4, 4_000, 4_000),
+            ]
+        );
+        assert_eq!(crb.handle().command_log().count(), 1);
+    }
+
+    #[test]
+    fn s7_32_w_the_command_log_survives_a_platform_reset_and_stays_out_of_the_snapshot() {
+        use od_tpm::codes::cc;
+        let mut crb = fresh();
+        write(&mut crb, LOC_CTRL, 1);
+        assert_eq!(start_at(&mut crb, &STARTUP, 3_000_000), Rc::SUCCESS.0);
+        let snapshot = crb.handle().persistent_snapshot(3_000_000);
+        crb.handle().platform_reset(4_000_000);
+        // After `_TPM_Init` a command other than Startup is refused, and it is logged.
+        write(&mut crb, LOC_CTRL, 1);
+        assert_eq!(start_at(&mut crb, &RANDOM, 5_000_000), Rc::INITIALIZE.0);
+        assert_eq!(
+            crb.handle().command_log().entries(),
+            [
+                entry(3_000_000, Some(cc::STARTUP), Rc::SUCCESS.0),
+                entry(5_000_000, Some(cc::GET_RANDOM), Rc::INITIALIZE.0),
+            ]
+        );
+        // The log is no TPM state: a TPM restored from the snapshot starts without one.
+        let restored = TpmCrb::new(
+            &[2; 48],
+            Some(&snapshot),
+            VirtualClockHandle::new(1_000_000_000).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(restored.handle().command_log(), TpmCommandLog::default());
     }
 }

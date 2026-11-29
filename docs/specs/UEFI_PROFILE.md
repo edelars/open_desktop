@@ -474,7 +474,26 @@ handle. Доступны все восемь функций §10.5. Пути н�
 `EFI_GRAPHICS_OUTPUT_PROTOCOL`, аппаратный Memory Mapped Device Path
 с включительными границами `0xFC00_0000` и `0xFC00_0FFF`, а также
 `EFI_EDID_DISCOVERED_PROTOCOL` и `EFI_EDID_ACTIVE_PROTOCOL` с нулевой
-длиной и указателем `NULL`. Начальный режим 0 соответствует 640×480.
+длиной и указателем `NULL`.
+
+Начальный режим (S7-32, срез W): первый режим таблицы устройства с
+разрешением 1024×768, если он там есть, иначе режим 0. У устройства
+ревизии 2 это режим 2 ([DISPLAY_DEVICE.md, раздел 14.6](DISPLAY_DEVICE.md));
+`Mode->Mode` равен его номеру, установка проходит как `SetMode`
+(очистка и публикация кадра). Windows Boot Manager и Setup рисуют в
+текущем режиме GOP и `SetMode` не вызывают: в прогонах S7-32 до среза W
+счётчик смен режима в конце прогона равен 1 (только установка прошивки),
+и окно Setup при 640×480 обрезано справа; в прогоне среза W Setup
+рисует в 1024×768 ([отчёт](../reports/STAGE_7_REPORT.md#срез-w-s7-32-приёмка-фаза-1-2026-11-28)).
+Требование Microsoft к разрешению GOP — родное разрешение дисплея
+([WINDOWS_PLATFORM_REQUIREMENTS.md](WINDOWS_PLATFORM_REQUIREMENTS.md), U-13);
+у виртуального дисплея родного разрешения нет, а предпочтительный
+режим таблица не задаёт (DISPLAY_DEVICE.md, раздел 14.6). Текст UEFI 2.11
+§12.9 о выборе начального режима не сверен (HTTP 403 на uefi.org,
+обращение 2026-11-28). Тест на хосте — `gop::protocol::tests`, гостевая
+проверка — приложение `--fv-app gop`. Начальный режим один для всех
+гостей (решение координатора S7-32, срез W, 2026-11-29): Linux через
+прошивку тоже получает GOP 1024×768 (efifb/simpledrm в этом разрешении).
 
 `QueryMode` читает размеры из таблицы устройства и выделяет результат
 в `BootServicesData`. Вызывающий освобождает его через `FreePool`.
@@ -767,6 +786,8 @@ reset-регистр ACPI из handoff. Машина фиксирует запр
 ## Trusted Computing
 
 На плате с MMIO CRB прошивка публикует TPM2 в XSDT и устройство `MSFT0101` в DSDT. Она инициализирует TPM через locality 0 и предоставляет `EFI_TCG2_PROTOCOL` с единственным активным банком SHA-256. GetEventLog выдаёт формат TCG_2, а события после первого чтения доступны в retained final events table. Измеряются ROM, конфигурация, переменные загрузки, проверенная GPT, исполняемые PE и переход ExitBootServices. PE измеряется по Authenticode до выполнения. Полный набор форматов, PCR и ограничений описан в [VTPM.md](VTPM.md#measured-boot).
+
+**Передача TPM ОС (S7-32, срез W).** Последнее действие прошивки с TPM в успешном `ExitBootServices` — после события «Exit Boot Services Returned with Success» она запрашивает locality 0 (`TPM_LOC_CTRL_0.requestAccess`), ждёт, пока `TPM_LOC_STATE_0` станет действительным и покажет её назначенной (`tpmRegValidSts`, `locAssigned`, `activeLocality` 0 — PTP 1.07 Table 37), и не освобождает: ОС получает TPM в locality 0. Основание — TCG PC Client Platform Firmware Profile 1.05 rev 23, §3.1.1, нормативный п. 1: «In Pre-OS, Platform Firmware MUST transfer control to UEFI Drivers and Applications with the TPM in Locality 0». Пункт говорит о передаче управления драйверам и приложениям UEFI; распространение его на передачу ОС в `ExitBootServices` — наше толкование по информативной части того же раздела («This section specifies the TPM’s locality for the pre-OS environment as it transitions to the Static OS») и по наблюдению: драйвер TPM Windows при Start Method 7 locality не запрашивает и без неё не работает (прогон E4c-1) ([ISSUE-738](../KNOWN_ISSUES.md#issue-738)). Таблица TPM2 — ревизии 4 (TCG ACPI 1.3), см. [VTPM.md, «CRB»](VTPM.md#crb). Между своими командами прошивка по-прежнему освобождает locality, и при запуске приложений UEFI (`StartImage`) и возврате из вызовов TCG2 активной locality нет — это расходится с буквой того же п. 1 ([ISSUE-740](../KNOWN_ISSUES.md#issue-740)).
 
 ## Secure Boot
 

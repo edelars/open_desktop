@@ -4,6 +4,10 @@ use crate::uefi::status::Status;
 use core::ptr::{read_volatile, write_volatile};
 
 const LOC_STATE: usize = 0;
+// TPM_LOC_STATE_x, PTP 1.07 Table 37: tpmRegValidSts (bit 7), activeLocality (bits 4:2) and
+// locAssigned (bit 1). Locality 0 assigned: valid, assigned, active locality 000.
+const LOC_ASSIGNED_ACTIVE_MASK: u32 = 0b1001_1110;
+const LOC_ASSIGNED_LOCALITY_0: u32 = 0b1000_0010;
 const LOC_CTRL: usize = 8;
 const LOC_STS: usize = 12;
 const INTF_ID: usize = 0x30;
@@ -145,6 +149,16 @@ impl Crb {
         self.capacity
     }
 
+    /// Leaves locality 0 assigned for the operating system (S7-32 slice W, ISSUE-738): request it
+    /// and wait until `TPM_LOC_STATE_0` is valid and shows locality 0 assigned; it is never
+    /// relinquished.
+    /// The Windows TPM driver with Start Method 7 runs the control area without requesting a
+    /// locality, and PTP 1.07 §6.5.3.5.2 drops a command whose caller has no locality.
+    pub(super) fn hand_over_locality_0(self) -> Result<(), Status> {
+        self.put(LOC_CTRL, 1);
+        self.poll(LOC_STATE, LOC_ASSIGNED_ACTIVE_MASK, LOC_ASSIGNED_LOCALITY_0)
+    }
+
     fn acquire(self) -> Result<(), Status> {
         self.put(LOC_CTRL, 1);
         self.poll(LOC_STS, 1, 1)
@@ -165,5 +179,52 @@ impl Crb {
 
     fn put(self, offset: usize, value: u32) {
         unsafe { write_volatile((self.base + offset) as *mut u32, value) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A CRB register page in host memory: the driver reads and writes it as it does the window.
+    #[repr(C, align(4096))]
+    struct Page([u32; 0x400]);
+
+    fn crb(page: &mut Page) -> Crb {
+        Crb {
+            base: page.0.as_mut_ptr() as usize,
+            capacity: CAPACITY as u16,
+        }
+    }
+
+    /// S7-32 slice W (ISSUE-738): the hand-over requests locality 0, waits until
+    /// `TPM_LOC_STATE_0` shows it assigned and leaves it so: no relinquish, no other register.
+    #[test]
+    fn s7_32_w_the_os_gets_locality_0_assigned() {
+        let mut page = Page([0; 0x400]);
+        // tpmRegValidSts, locAssigned, activeLocality 0.
+        page.0[LOC_STATE / 4] = 0x82;
+        assert_eq!(crb(&mut page).hand_over_locality_0(), Ok(()));
+        let written: Vec<_> = (0..page.0.len())
+            .filter(|&index| index != LOC_STATE / 4 && page.0[index] != 0)
+            .map(|index| (index * 4, page.0[index]))
+            .collect();
+        assert_eq!(written, [(LOC_CTRL, 1)], "requestAccess only");
+    }
+
+    /// No locality, another locality or a state without `tpmRegValidSts` is no hand-over: the
+    /// poll times out.
+    #[test]
+    fn s7_32_w_only_locality_0_assigned_completes_the_hand_over() {
+        for state in [0x00, 0x02, 0x03, 0x80, 0x84, 0x86, 0x8a, 0x92] {
+            let mut page = Page([0; 0x400]);
+            page.0[LOC_STATE / 4] = state;
+            assert_eq!(
+                crb(&mut page).hand_over_locality_0(),
+                Err(Status::TIMEOUT),
+                "{state:#x}"
+            );
+            assert_eq!(page.0[LOC_CTRL / 4], 1);
+        }
     }
 }

@@ -192,6 +192,9 @@ pub unsafe extern "efiapi" fn exit_boot_services(image: Handle, map_key: usize) 
             }
             // Once exit callbacks have run, complete the irreversible transition.
             let _ = action(5, b"Exit Boot Services Returned with Success");
+            // The last firmware command: the operating system finds locality 0 assigned. A TPM
+            // that does not grant it does not change the ExitBootServices ABI.
+            let _ = crate::tpm::hand_over_locality();
             system.as_mut().clear_boot_services();
             if let Some(runtime) = state.runtime_services
                 && let Some(variables) = core::ptr::addr_of!((*runtime.as_ptr()).variables)

@@ -73,6 +73,15 @@ pub fn active() -> bool {
     unsafe { (*ptr::addr_of!(TCG2)).is_some() }
 }
 
+/// Leaves locality 0 assigned for the operating system at the end of `ExitBootServices`
+/// (S7-32 slice W, ISSUE-738); a board without an active TPM has nothing to hand over.
+pub fn hand_over_locality() -> Result<(), Status> {
+    let Some(state) = (unsafe { (*ptr::addr_of!(TCG2)).as_ref() }) else {
+        return Ok(());
+    };
+    state.crb.hand_over_locality_0()
+}
+
 pub(super) fn active_banks() -> Option<PcrBanks> {
     unsafe {
         (*ptr::addr_of!(TCG2))

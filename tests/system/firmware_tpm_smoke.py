@@ -31,6 +31,8 @@ EXPECTED = (
     b"OD-UEFI TPM2: damaged signature response code 0x0000009b",
     b"OD-UEFI TPM2: message verified ticket 0x00008026",
     b"OD-UEFI TCG2: final events retained after EBS",
+    # S7-32 slice W (ISSUE-738): ExitBootServices leaves locality 0 assigned for the OS.
+    b"OD-UEFI TPM2: locality 0 assigned after EBS",
 )
 
 

@@ -76,7 +76,8 @@ fn tpm2_table_and_aml_are_conditional_on_the_same_validated_crb() {
     devices[5].length = 0x5000;
     let blob = build(&devices, 0xff);
     let tpm = table(&blob, b"TPM2");
-    assert_eq!((tpm.len(), tpm[8], byte_sum(tpm)), (52, 6, 0));
+    // TCG ACPI 1.3 revision 4 (S7-32 slice W, ISSUE-738), 52 bytes without LAML/LASA.
+    assert_eq!((tpm.len(), tpm[8], byte_sum(tpm)), (52, 4, 0));
     assert_eq!(le32(tpm, 36), 0);
     assert_eq!(le64(tpm, 40), 0xfed4_0040);
     assert_eq!(le32(tpm, 48), 7);

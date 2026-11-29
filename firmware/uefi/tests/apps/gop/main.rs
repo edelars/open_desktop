@@ -9,7 +9,7 @@ use od_firmware::{
     gop::protocol::{
         BLT_BUFFER_TO_VIDEO, BLT_VIDEO_FILL, BLT_VIDEO_TO_BUFFER, BLT_VIDEO_TO_VIDEO, BltPixel,
         EDID_ACTIVE_PROTOCOL_GUID, EDID_DISCOVERED_PROTOCOL_GUID, EdidProtocol,
-        GRAPHICS_OUTPUT_PROTOCOL_GUID, GraphicsOutputProtocol, ModeInformation,
+        GRAPHICS_OUTPUT_PROTOCOL_GUID, GraphicsOutputProtocol, INITIAL_RESOLUTION, ModeInformation,
         PIXEL_BLUE_GREEN_RED_RESERVED_8BIT_PER_COLOR,
     },
     uefi::{
@@ -101,9 +101,14 @@ unsafe fn inspect(system: *mut SystemTable) -> Option<()> {
     let mode = unsafe { protocol.mode.as_ref() }?;
     let max_mode = mode.max_mode;
     let active_info = mode.info;
-    if max_mode != 14 || mode.mode != 0 || !unsafe { check_active(gop, 640, 480) } {
+    // S7-32 slice W (D3): GOP starts in the first mode with the initial resolution (mode 2 of
+    // the device table, DISPLAY_DEVICE.md 14.6).
+    let initial = mode.mode;
+    let (width, height) = INITIAL_RESOLUTION;
+    if max_mode != 14 || !unsafe { check_active(gop, width, height) } {
         return None;
     }
+    let mut first_initial = None;
     let mut previous = (0, 0);
     for number in 0..max_mode {
         let mut size = 0;
@@ -124,7 +129,13 @@ unsafe fn inspect(system: *mut SystemTable) -> Option<()> {
         {
             return None;
         }
+        if current == INITIAL_RESOLUTION && first_initial.is_none() {
+            first_initial = Some(number);
+        }
         previous = current;
+    }
+    if first_initial != Some(initial) {
+        return None;
     }
     let mut size = usize::MAX;
     let mut info = ptr::null_mut();

@@ -1,6 +1,6 @@
 # Требования Windows boot path к прошивке и платформе
 
-**Дата:** 7 ноября 2026 года; evidence update и review — 18 ноября 2026 года. **Статус:** **S7-30 принят после независимого review 2026-11-18 в объёме статического media/GUID-аудита.** Это не утверждает, что Windows загружается через нашу прошивку, и не закрывает другие задачи S7-NN. Фактическая runtime-трасса протоколов, переменных и TPM остаётся за S7-32.
+**Дата:** 7 ноября 2026 года; evidence update и review — 18 ноября 2026 года. **Статус:** **S7-30 принят после независимого review 2026-11-18 в объёме статического media/GUID-аудита.** Это не утверждает, что Windows загружается через нашу прошивку, и не закрывает другие задачи S7-NN. Фактическая runtime-трасса протоколов, переменных и TPM остаётся за S7-32. **Обновление 2026-11-28 (S7-32, срез W):** трасса вызовов прошивки до `ExitBootServices`, журнал команд TPM и счётчики обращений к CRB до экрана Setup сняты — раздел «Результаты S7-32 (срез W, 2026-11-28)»; статусы пунктов выше не переписаны, результат каждого пункта чеклиста — там.
 
 **Объект аудита:** образ из [GUEST_REQUIREMENTS.md](GUEST_REQUIREMENTS.md) и [SUPPORT_MATRIX.md](SUPPORT_MATRIX.md): `/Users/senya/projects/open_desktop/iso/Windows11_Client_x64_en-us_26300_9457.iso` (9 047 330 816 байт, SHA-256 `bd4307df32bc8af33b39ccecb1174aeb345386630f89a2b86c7a4e36b55ea650`, повторно проверено 2026-11-18; ISO вне Git). WinPE/Setup — `sources/boot.wim`, build 26100.9457 (по `GUEST_REQUIREMENTS.md`).
 
@@ -274,4 +274,49 @@ S7-32 проверяет путь только **до экрана Setup WinPE**
 
 ## Чеклист для S7-32
 
-Каждый пункт S7-32 отмечает «наблюдалось / не наблюдалось» с ссылкой на журнал: A6, A7, A11, U-03, U-04, U-06, U-07, U-10, U-13, U-16, U-17, U-21, U-22, U-23, C-01, C-02, C-06, C-08, V-01, V-04, V-09…V-11, T-07, K-01…K-10, D-05, D-06, R-02, R-03, CPU-01, CPU-06, TM-01, I-03. Статусы в этом документе после S7-32 обновляются только по журналу, со ссылкой на коммит и отчёт.
+Каждый пункт S7-32 отмечает «наблюдалось / не наблюдалось» с ссылкой на журнал (результат среза W — раздел «Результаты S7-32» ниже): A6, A7, A11, U-03, U-04, U-06, U-07, U-10, U-13, U-16, U-17, U-21, U-22, U-23, C-01, C-02, C-06, C-08, V-01, V-04, V-09…V-11, T-07, K-01…K-10, D-05, D-06, R-02, R-03, CPU-01, CPU-06, TM-01, I-03. Статусы в этом документе после S7-32 обновляются только по журналу, со ссылкой на коммит и отчёт.
+
+## Результаты S7-32 (срез W, 2026-11-28)
+
+Трасса вызовов прошивки (D2 плана среза W, решение координатора: окно до `ExitBootServices` с запасом) — два прогона `od-runner boot-firmware --cpu-loop unified --guest windows --tpm --tpm-log --trace-call …` по 1,5·10¹⁰ инструкций (63 и 44 цели, ROM среза W, носитель S7-35/срез V, `sb-defaults.nv`); `ExitBootServices` вызван winload один раз на 14 462 087 425-й инструкции (виртуальное время 14 483 965 425 нс), трассы не обрезаны (855 и 8 477 вызовов). Кто вызвал — по адресу возврата: ROM — прошивка; выше 4 ГиБ — runtime-драйвер прошивки; `0x1000_0000…0x1030_0000` — Windows Boot Manager (вызовы с 7,26·10⁸ по 1,65·10⁹ инструкции); `0x01C0_0000…0x0200_0000` — winload (с 1,65·10⁹ до `ExitBootServices`). Журнал команд TPM и счётчики обращений к CRB — прогоны до экрана Setup (1,2·10¹¹). Данные — `work/s7-32/w/` (вне Git), разбор и таблица вызовов — [отчёт этапа 7, срез W](../reports/STAGE_7_REPORT.md#срез-w-s7-32-приёмка-фаза-1-2026-11-28). **Вызовы Runtime Services после `ExitBootServices` дальше окна трассы не проверены:** трасса после EBS требует turbo-совместимой трассировки ([ISSUE-739](../KNOWN_ISSUES.md#issue-739)). «Windows» ниже — Boot Manager и winload; ядро и Setup трассой не охвачены. **Команды ОС к TPM** — по прогону с исправлением среза W (таблица TPM2 ревизии 4, locality 0 оставлена прошивкой в `ExitBootServices`, [ISSUE-738](../KNOWN_ISSUES.md#issue-738)); без исправления ОС к TPM не обращалась.
+
+| Пункт | Результат | Наблюдение |
+|---|---|---|
+| A6 | наблюдалось | `\EFI\BOOT\BOOTX64.EFI` с раздела Basic Data запущен boot manager прошивки без запроса клавиши; клавиатуры у платы нет (`--xhci` не задан), прогон дошёл до экрана Setup |
+| A7 | наблюдалось | запущен `BOOTX64.EFI` носителя (`OD-FW S7-32 image authorized by db`); тождество с `bootmgfw.efi` — статически (S7-30) |
+| A11 | наблюдалось | winload исполняется (вызовы из `0x01C0_0000…`) и загружен самим Boot Manager: `LoadImage`/`StartImage` из Windows — 0 (у прошивки — 4 и 3, её собственные образы) |
+| U-03 | наблюдалось | до EBS из Windows: `OpenProtocol` 40, `CloseProtocol` 25, `LocateHandle` 48, `HandleProtocol` 2 (Loaded Image, Device Path), `LocateProtocol` 1 (`EFI_MEMORY_ATTRIBUTE_PROTOCOL`); `LocateDevicePath` и `LocateHandleBuffer` — 0 |
+| U-04 | наблюдалось | `ExitBootServices` — winload, один вызов, успешно с первого раза (расширение PCR5 «Returned with Success»); `LoadImage`/`StartImage` для winload не вызывались (A11) |
+| U-06 | не наблюдалось до EBS | событий и таймеров Windows не использует: `CreateEvent`, `SetTimer`, `WaitForEvent`, `CheckEvent` из Windows — 0; `Stall` — 6, `SetWatchdogTimer` — 2 |
+| U-07 | наблюдалось частично | до EBS: `GetTime` 193, `GetVariable` 136, `SetVariable` 23; `SetTime`, `ResetSystem`, `GetNextVariableName`, `QueryVariableInfo` — 0. После EBS — не проверено (ISSUE-739) |
+| U-10 | наблюдалось | `SetVirtualAddressMap` — winload сразу после EBS (14 462 111 239-я инструкция); runtime-драйвер прошивки внутри него вызвал `ConvertPointer` 6 раз |
+| U-13 | наблюдалось | GOP найден и открыт Boot Manager (`LocateHandle` 4, `OpenProtocol` 2), `EFI_EDID_ACTIVE_PROTOCOL` открыт winload; `QueryMode`/`SetMode`/`Blt` — 0: Windows рисует прямо в framebuffer текущего режима и после EBS (экран Setup 1024×768, `mode_change_count = 1`) |
+| U-16 | наблюдалось | Block I/O: `LocateHandle` 32, `OpenProtocol` 6, `ReadBlocks` 22; Simple File System: `OpenVolume` 2, `Open` 54, `Read` 909, `GetInfo` 58; Partition Info: `LocateHandle` 4; Disk I/O из Windows — 0 (его вызывает только драйвер FAT прошивки, 5 210 раз); Unicode Collation не запрашивался |
+| U-17 | не наблюдалось (гипотеза опровергнута) | Boot Manager читает `boot.wim` через Simple File System прошивки (`Read` 909, `GetPosition` 1 812, `SetPosition` 64), а не своими драйверами ФС |
+| U-21 | наблюдалось (RNG); не наблюдалось (Hash) | winload ищет `EFI_RNG_PROTOCOL` (`LocateHandle`, один раз; у прошивки его нет) и затем берёт энтропию у TPM (`TPM2_GetRandom`); `EFI_HASH_PROTOCOL` не запрашивался |
+| U-22 | наблюдалось | Boot Manager находит `EFI_TCG2_PROTOCOL` (`LocateHandle` 4, `OpenProtocol` 2); Windows: `GetCapability` 2, `GetEventLog` 2, `HashLogExtendEvent` 2, `SubmitCommand` 59 |
+| U-23 | не применимо | отказов проверки подписи не было (оба образа — `authorized by db`) |
+| C-01, C-02 | наблюдалось косвенно | таблицы конфигурации Windows читает из памяти (вызовов нет); ядро работает на ACPI: локальный APIC объявлен (`apic_declared`), `stornvme` нашёл NVMe по ECAM/MCFG (срез V) |
+| C-06 | не применимо | 1 vCPU — ограничение S7-32 (два ядра — срез M1 перед S8-24) |
+| C-08 | наблюдалось (с исправлением) | драйвер TPM ОС находит устройство по таблице TPM2 и объекту `MSFT0101` только при ревизии таблицы 4 (с ревизией 6 — ни одного обращения к CRB) и работает только при locality 0, оставленной прошивкой ([ISSUE-738](../KNOWN_ISSUES.md#issue-738), [ADR-0009, дополнение](../decisions/ADR-0009-vtpm-placement-and-crypto.md#дополнение-s7-32-срез-w-2026-11-29-ревизия-tpm2-и-locality-при-передаче-ос)) |
+| V-01 | наблюдалось | Windows читает `SetupMode` 3, `SecureBoot` 3, `PK` 2, `KEK` 2, `db` 40, `dbx` 24 раза; Secure Boot включён, UserMode (`authorized by db`; снимок `sb-defaults.nv` — PK, KEK 2011/2023, db, dbx 445 хешей) |
+| V-04 | наблюдалось | `bootmgfw.efi` (подпись PCA 2011) прошёл проверку по `db` с PCA 2011 |
+| V-09 | наблюдалось (чтение) | `MemoryOverwriteRequestControl` читают Boot Manager и winload (по одному разу); записи и `MemoryOverwriteRequestControlLock` нет |
+| V-10 | не наблюдалось до EBS | `BootOrder`, `Boot####`, `BootNext`, `BootCurrent`, `Timeout` Windows не читает |
+| V-11 | не наблюдалось до EBS | `OsIndications`, `OsIndicationsSupported` не читаются |
+| T-07 | не наблюдалось | проверка требований Setup — после «Next», за пределами вехи S7-32 (этап 8); TPM ОС виден (C-08) |
+| K-01 | наблюдалось (прошивка) | `TPM2_Startup`, `TPM2_SelfTest` посылает прошивка; ОС их не посылает (TPM уже запущен) |
+| K-02 | наблюдалось | `TPM2_GetCapability`: прошивка 3, загрузчики 2 до EBS; ОС — 9 |
+| K-03 | наблюдалось | до EBS `TPM2_PCR_Extend` 53 (из них 28 — прошивка: 26 при старте и 2 при EBS) и `TPM2_PCR_Read` 31 (два ответа `TPM_RC_HASH` — банка SHA-1 нет); ОС — `PCR_Read` 1, `PCR_Extend` не посылает |
+| K-04 | наблюдалось | `TPM2_GetRandom`: winload — один раз, после поиска RNG (U-21); ОС — 8 раз, повторно до 3 297 с виртуального времени |
+| K-05 | наблюдалось частично | ОС: `ReadPublic` 3 (два ответа `TPM_RC_HANDLE` — объекта ещё нет), `CreatePrimary` 2, `EvictControl` 2, `FlushContext` 2 — создание и закрепление первичных ключей; `Load` — нет |
+| K-07, K-08, K-09, K-10 | не наблюдалось | ни до, ни после EBS (до экрана Setup) |
+| K-06 | наблюдалось частично | `TPM2_NV_Read` один раз до EBS, ответ `TPM_RC_HANDLE` (индекса нет; какой индекс — журнал не пишет); ОС — `NV_ReadPublic` 2, оба `TPM_RC_HANDLE` |
+| D-05 | наблюдалось (срез V) | `stornvme`: Identify CNS 1/2/0/3, Get Log Page `0xD0`, Set Features `0x07`, очереди ввода-вывода, чтения (трасса NVMe w2 среза V) |
+| D-06 | не наблюдалось до EBS | записей через прошивку нет: `File.Write`/`SetInfo`/`Delete`/`Flush`, `WriteBlocks`, `FlushBlocks`, `WriteDisk` — 0; после EBS носитель только для чтения, запись ОС — не проверено |
+| R-02 | наблюдалось | `boot.wim` (612 МБ) загружен в RAM диск, WinPE исполняется; RAM 4 ГиБ |
+| R-03 | не проверено | счётчика размеров страниц в отчёте нет; машина принимает 2 МиБ (S4-10), отказов `UnsupportedPageSize` нет |
+| CPU-01 | наблюдалось частично | x64, профиль CPUID `OdX8664V2Windows` (ADR-0013), ядро и Setup исполняются; **1 vCPU вместо ≥ 2** — ограничение |
+| CPU-06 | не применимо | 1 vCPU |
+| TM-01 | наблюдалось частично | таймер ОС — локальный APIC (владелец часов `clock_owner`, 3,4·10⁶ прерываний), PIT не программировался, HPET нет; PM timer — не проверено |
+| I-03 | наблюдалось | до экрана Setup клавиатура не нужна: у платы нет xHCI и клавиатуры |

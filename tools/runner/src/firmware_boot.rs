@@ -24,7 +24,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
 const USAGE: &str = "boot-firmware --image <bin> --com1-out <file> --budget <steps> \
-                    [--fv-app hello|ebs|vars|rt|acpi|gop|blk|fs|tpm|reboot] [--tpm] [--xhci [--xhci-keys <list>]] [--nvram-reboot-out <file>] \
+                    [--fv-app hello|ebs|vars|rt|acpi|gop|blk|fs|tpm|reboot] [--tpm [--tpm-log]] [--xhci [--xhci-keys <list>]] [--nvram-reboot-out <file>] \
                     [--reboot-cycles <n> [--reboot-kind cold|warm]] \
                     [--nvram-in <file>] [--nvram-out <file>] \
                     [--acpi-out <file>] [--framebuffer-out <file>] [(--nvme-image <raw> | --disk <path>[,ro]) [--nvme-pci]] \
@@ -60,7 +60,13 @@ result of a log run is not a compatibility result: the guest runs on past what t
 \x20\x20--cr0-log <n> (--cpu-loop unified, n from 1 to 4096): the report's cr0_writes lists the first \
 <n> instructions that changed CR0 and failed attempts of MOV CR0 (RIP with its module and RVA, CPL, \
 old and new CR0 or the fault, RAX, RCX, RDI, and the run's retired instructions, delivered \
-exceptions and interrupts at that point) and counts all of them; it changes no result.";
+exceptions and interrupts at that point) and counts all of them; it changes no result.\n\
+\x20\x20--tpm-log (with --tpm): the report's tpm_log counts the TPM2 commands the guest started through \
+the CRB and lists the first 256 with the board's virtual time at START (ns, the clock of virtual_ns and \
+of --mark-rip), the command code and the response code, then counts the accepted guest accesses to \
+the CRB registers per locality, register and direction with the time of the first and the last (the \
+board clock, precise to a quantum of the loop); never parameters, register values or response data; \
+it changes no result.";
 /// The largest `<n>` of `--cr0-log`.
 const CR0_LOG_MAX_LIMIT: usize = 4096;
 /// `--device-errors log` without a limit: the accesses the log absorbs before it stops the run.
@@ -108,6 +114,8 @@ struct Options {
     /// S8-21: `--disk <path>,ro`: shared read lease and a write-protected namespace.
     disk_read_only: bool,
     tpm: bool,
+    /// S7-32 slice W: `--tpm-log` (with `--tpm`): the report carries the CRB command log.
+    tpm_log: bool,
     /// S7-34: the board gets the PCI ECAM window and the xHCI controller with the keyboard on
     /// port 1 and the absolute pointer on port 2 (`--xhci`; XHCI_DEVICE.md).
     xhci: bool,
@@ -458,6 +466,7 @@ pub fn run(args: &[String]) -> ExitCode {
         journal: None,
         device_error_limit: options.device_error_limit,
         cr0_log: options.cr0_log,
+        tpm_log: options.tpm_log,
     };
     let nvme = options.nvme_source();
     let mut first = match boot(
@@ -572,7 +581,12 @@ pub fn run(args: &[String]) -> ExitCode {
 /// `stop`). `Err` is the report and the exit code of the first output that failed.
 fn write_boot_outputs(options: &Options, first: &mut BootRun) -> Result<(), (Value, u8)> {
     boot_outputs(options, first).map_err(|(mut value, code)| {
-        mark_device_error_diagnostic(&mut value, &first.board, options.device_error_limit);
+        mark_device_error_diagnostic(
+            &mut value,
+            &first.board,
+            options.device_error_limit,
+            options.tpm_log,
+        );
         (value, code)
     })
 }
@@ -1103,6 +1117,8 @@ struct Diagnostics {
     device_error_limit: Option<u64>,
     /// The limit of `--cr0-log` (`None`: no journal).
     cr0_log: Option<usize>,
+    /// `--tpm-log`: the report carries the CRB command log.
+    tpm_log: bool,
 }
 
 /// The vCPU the single-processor firmware boot runs on.
@@ -1724,6 +1740,7 @@ fn boot(
     };
     let device_error_limit = diagnostics.device_error_limit;
     let cr0_log_limit = diagnostics.cr0_log;
+    let tpm_log = diagnostics.tpm_log;
     let inputs = || {
         let mut inputs = json!({
             "image_sha256": sha256_hex(image),
@@ -1752,7 +1769,7 @@ fn boot(
         Err(error) => {
             // Keep the bytes the guest already wrote (even an empty transcript).
             let mut value = failure("run_error", "run", format!("{error:?}"));
-            mark_device_error_diagnostic(&mut value, &board, device_error_limit);
+            mark_device_error_diagnostic(&mut value, &board, device_error_limit, tpm_log);
             // The machine stays as the failed run left it; the diagnostics only read it.
             if let Some(journal) = &mut diagnostics.journal {
                 value["journal"] = journal.finish(
@@ -1784,7 +1801,7 @@ fn boot(
     };
     if let Err(error) = std::fs::write(com1_out, &report.com1) {
         let mut value = failure("invalid_input", "com1_out", error.to_string());
-        mark_device_error_diagnostic(&mut value, &board, device_error_limit);
+        mark_device_error_diagnostic(&mut value, &board, device_error_limit, tpm_log);
         return Err((value, 3));
     }
     let fw_stop = parse_fw_stop(&report.com1);
@@ -1867,12 +1884,12 @@ fn boot(
         result["nvme_pci"] = json!(true);
     }
     // S7-32: a `--device-errors log` run is a diagnostic; a `stop` run has neither field.
-    mark_device_error_diagnostic(&mut result, &board, device_error_limit);
+    mark_device_error_diagnostic(&mut result, &board, device_error_limit, tpm_log);
     match op_histogram_result {
         Some(Ok(summary)) => result["op_histogram"] = summary,
         Some(Err(error)) => {
             let mut value = failure("run_error", "op_histogram", error);
-            mark_device_error_diagnostic(&mut value, &board, device_error_limit);
+            mark_device_error_diagnostic(&mut value, &board, device_error_limit, tpm_log);
             return Err((value, 5));
         }
         None => {}
@@ -1974,11 +1991,17 @@ fn parse(args: &[String]) -> Result<Options, String> {
     let mut nvme_pci = false;
     let mut device_errors: Option<Option<u64>> = None;
     let mut cr0_log: Option<usize> = None;
+    let mut tpm_log = false;
     let mut index = 0;
     while index < args.len() {
         let name = args[index].as_str();
         if name == "--tpm" && !tpm {
             tpm = true;
+            index += 1;
+            continue;
+        }
+        if name == "--tpm-log" && !tpm_log {
+            tpm_log = true;
             index += 1;
             continue;
         }
@@ -2203,6 +2226,9 @@ fn parse(args: &[String]) -> Result<Options, String> {
     if cr0_log.is_some() && !unified {
         return Err("--cr0-log requires --cpu-loop unified".to_owned());
     }
+    if tpm_log && !tpm {
+        return Err("--tpm-log requires --tpm".to_owned());
+    }
     if reboot_cycles.is_some() {
         if fv_app != Some(FirmwareFvApp::Reboot) {
             return Err("--reboot-cycles requires --fv-app reboot".to_owned());
@@ -2338,6 +2364,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         disk,
         disk_read_only,
         tpm,
+        tpm_log,
         xhci,
         xhci_keys: xhci_keys.unwrap_or_default(),
         reboot_cycles,
@@ -2389,7 +2416,13 @@ fn mark_device_error_diagnostic(
     value: &mut Value,
     board: &LoadedFirmwareBoard,
     limit: Option<u64>,
+    tpm_log: bool,
 ) {
+    // S7-32 slice W: the CRB command log (`--tpm-log`) goes into every report of the run; an
+    // observation like `cr0_writes`, not a diagnostic mode.
+    if tpm_log && let Some(log) = board.tpm_command_log() {
+        value["tpm_log"] = tpm_log_report(&log);
+    }
     // S7-32 slice R: the journal of `MOV CR0` (`--cr0-log`) goes into every report of the run as
     // well; it is an observation, not a diagnostic mode, so it adds no `diagnostic_run`.
     if let Some(journal) = board.cr0_journal() {
@@ -2404,6 +2437,44 @@ fn mark_device_error_diagnostic(
         value["diagnostic_run"] = json!(true);
         value["device_errors"] = device_errors_report(board);
     }
+}
+
+/// The `tpm_log` field of a `--tpm-log` run: the commands in the order the guest started them,
+/// codes in hexadecimal, `command` null when the CRB had no complete header; then the register
+/// access counters (ISSUE-738) in the order of their first access.
+fn tpm_log_report(log: &od_machine::TpmCommandLog) -> Value {
+    let code = |value: u32| format!("0x{value:08x}");
+    let entries: Vec<Value> = log
+        .entries()
+        .iter()
+        .map(|entry| {
+            json!({
+                "virtual_ns": entry.virtual_ns,
+                "command": entry.command_code.map(code),
+                "response": code(entry.response_code),
+            })
+        })
+        .collect();
+    let accesses: Vec<Value> = log
+        .register_accesses()
+        .iter()
+        .map(|access| {
+            json!({
+                "locality": access.locality,
+                "offset": format!("0x{:03x}", access.offset),
+                "op": if access.write { "write" } else { "read" },
+                "count": access.count,
+                "first_ns": access.first_ns,
+                "last_ns": access.last_ns,
+            })
+        })
+        .collect();
+    json!({
+        "limit": od_machine::TPM_COMMAND_LOG_ENTRIES,
+        "count": log.count(),
+        "entries": entries,
+        "register_accesses": accesses,
+    })
 }
 
 /// The `msr_gp` field of a Windows unified run: the `RDMSR`/`WRMSR` the set answered with #GP(0)
@@ -2881,6 +2952,39 @@ mod tests {
         ]);
         given.extend(args(extra));
         given
+    }
+
+    /// S7-32 slice W: `--tpm-log` is off by default, needs `--tpm` (also next to `--fv-app tpm`,
+    /// which creates a TPM without it) and is given once; both loops take it.
+    #[test]
+    fn tpm_log_needs_tpm_and_is_off_by_default() {
+        let required = args(&[
+            "--image",
+            "rom.bin",
+            "--com1-out",
+            "out.com1",
+            "--budget",
+            "10",
+        ]);
+        let with = |extra: &[&str]| {
+            let mut given = required.clone();
+            given.extend(args(extra));
+            parse(&given)
+        };
+        assert!(!with(&[]).unwrap().tpm_log);
+        assert!(!with(&["--tpm"]).unwrap().tpm_log);
+        for extra in [&["--tpm-log"][..], &["--tpm-log", "--fv-app", "tpm"]] {
+            let error = with(extra).err().unwrap();
+            assert!(
+                error.contains("--tpm-log requires --tpm"),
+                "{extra:?}: {error}"
+            );
+        }
+        assert!(with(&["--tpm", "--tpm-log"]).unwrap().tpm_log);
+        assert!(with(&["--tpm-log", "--tpm"]).unwrap().tpm_log);
+        let unified = parse(&unified_with(&["--tpm", "--tpm-log"])).unwrap();
+        assert!(unified.tpm_log && unified.unified);
+        assert!(with(&["--tpm", "--tpm-log", "--tpm-log"]).is_err());
     }
 
     /// S7-32 slice R: `--cr0-log <n>` belongs to the unified loop, takes 1 to 4096 and is off by
@@ -3802,6 +3906,178 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// S7-32 slice W: a `--tpm-log` run carries the CRB command log in every report: the boot of a
+    /// ROM that never reaches the CRB reports none, a command the test then starts through the
+    /// window is reported with its code and response code; a run without the flag has no field.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn a_tpm_log_run_reports_the_crb_commands_and_a_run_without_it_does_not() {
+        use od_machine::{AccessWidth, GuestPhysicalAddress, TPM_CRB_BASE};
+        // The TPM device descriptor needs a ROM that declares handoff minor 13.
+        let rom = rom_with_code_and_minor(&[0xf4], 13);
+        let dir = TempDir::new("od-runner-tpm-log");
+        let com1 = dir.join("com1.txt");
+        let tpm = TpmConfig {
+            entropy: vec![0x5a; 48],
+            snapshot: None,
+        };
+        let config = board_config(None, false, Some(tpm));
+        // TPM2_Startup(TPM_SU_CLEAR) in dwords, little endian as the CPU stores them.
+        let startup: [u32; 3] = [0x0000_0180, 0x0000_0c00, 0x0000_4401];
+        for tpm_log in [true, false] {
+            let mut diagnostics = Diagnostics {
+                tpm_log,
+                ..Diagnostics::default()
+            };
+            let mut first = boot(
+                &rom,
+                &config,
+                4,
+                com1.to_str().unwrap(),
+                None,
+                &[],
+                &mut diagnostics,
+                None,
+                None,
+                &[],
+                None,
+                &[],
+            )
+            .unwrap_or_else(|(value, _)| panic!("{value}"));
+            assert_eq!(first.code, 0, "{}", first.report);
+            if tpm_log {
+                assert_eq!(
+                    first.report["tpm_log"],
+                    json!({"limit": 256, "count": 0, "entries": [], "register_accesses": []})
+                );
+            } else {
+                assert!(first.report.get("tpm_log").is_none(), "{}", first.report);
+            }
+            let bus = first.board.bus_mut();
+            let mut write = |offset: u64, value: u32| {
+                bus.write_physical(
+                    GuestPhysicalAddress::new(TPM_CRB_BASE + offset),
+                    AccessWidth::Dword,
+                    u64::from(value),
+                    |_| {},
+                )
+                .unwrap()
+            };
+            write(0x08, 1); // TPM_LOC_CTRL: requestAccess
+            write(0x40, 1); // TPM_CRB_CTRL_REQ: cmdReady
+            for (index, word) in startup.iter().enumerate() {
+                write(0x80 + 4 * index as u64, *word);
+            }
+            write(0x4c, 1); // TPM_CRB_CTRL_START
+            let mut value = json!({});
+            mark_device_error_diagnostic(&mut value, &first.board, None, tpm_log);
+            if tpm_log {
+                let log = &value["tpm_log"];
+                assert_eq!(log["count"], 1, "{value}");
+                assert_eq!(log["entries"][0]["command"], "0x00000144", "{value}");
+                assert_eq!(log["entries"][0]["response"], "0x00000000", "{value}");
+                assert!(log["entries"][0]["virtual_ns"].is_u64(), "{value}");
+                let counters: Vec<_> = log["register_accesses"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|access| {
+                        (
+                            access["locality"].as_u64().unwrap(),
+                            access["offset"].as_str().unwrap().to_owned(),
+                            access["op"].as_str().unwrap().to_owned(),
+                            access["count"].as_u64().unwrap(),
+                        )
+                    })
+                    .collect();
+                let expected = [("0x008", 1), ("0x040", 1), ("0x080", 3), ("0x04c", 1)];
+                assert_eq!(
+                    counters,
+                    expected.map(|(offset, count)| (
+                        0,
+                        offset.to_owned(),
+                        "write".to_owned(),
+                        count
+                    )),
+                    "{value}"
+                );
+            } else {
+                assert_eq!(value, json!({}));
+            }
+        }
+    }
+
+    /// S7-32 slice W: `tpm_log` counts every command and lists the first 256 only.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn a_tpm_log_report_counts_every_command_and_lists_the_first_256() {
+        use od_machine::{AccessWidth, GuestPhysicalAddress, TPM_CRB_BASE};
+        let rom = rom_with_code_and_minor(&[0xf4], 13);
+        let dir = TempDir::new("od-runner-tpm-log-limit");
+        let com1 = dir.join("com1.txt");
+        let tpm = TpmConfig {
+            entropy: vec![0x5b; 48],
+            snapshot: None,
+        };
+        let config = board_config(None, false, Some(tpm));
+        let mut diagnostics = Diagnostics {
+            tpm_log: true,
+            ..Diagnostics::default()
+        };
+        let mut first = boot(
+            &rom,
+            &config,
+            4,
+            com1.to_str().unwrap(),
+            None,
+            &[],
+            &mut diagnostics,
+            None,
+            None,
+            &[],
+            None,
+            &[],
+        )
+        .unwrap_or_else(|(value, _)| panic!("{value}"));
+        // TPM2_Startup(TPM_SU_CLEAR) in dwords; the second and later ones get TPM_RC_INITIALIZE.
+        let startup: [u32; 3] = [0x0000_0180, 0x0000_0c00, 0x0000_4401];
+        let bus = first.board.bus_mut();
+        let mut write = |offset: u64, value: u32| {
+            bus.write_physical(
+                GuestPhysicalAddress::new(TPM_CRB_BASE + offset),
+                AccessWidth::Dword,
+                u64::from(value),
+                |_| {},
+            )
+            .unwrap()
+        };
+        write(0x08, 1);
+        for _ in 0..300 {
+            write(0x40, 2);
+            write(0x40, 1);
+            for (index, word) in startup.iter().enumerate() {
+                write(0x80 + 4 * index as u64, *word);
+            }
+            write(0x4c, 1);
+        }
+        let mut value = json!({});
+        mark_device_error_diagnostic(&mut value, &first.board, None, true);
+        let log = &value["tpm_log"];
+        assert_eq!(
+            (log["limit"].as_u64(), log["count"].as_u64()),
+            (Some(256), Some(300))
+        );
+        let entries = log["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 256);
+        assert_eq!(entries[0]["response"], "0x00000000");
+        assert!(
+            entries[1..]
+                .iter()
+                .all(|entry| entry["command"] == "0x00000144" && entry["response"] == "0x00000100"),
+            "{log}"
+        );
+    }
+
     /// S7-32 diagnostic: a `--device-errors log` run that fails in the run itself (`run_error`;
     /// here the unified loop refuses a board without the Linux profile) still says that it is a
     /// diagnostic and carries the log; a `stop` run gets neither field.
@@ -3856,7 +4132,13 @@ mod tests {
     /// The ROM of [`halting_rom`] with `code` at its entry.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn rom_with_code(code: &[u8]) -> Vec<u8> {
-        const HANDOFF_MINOR_MAX: u16 = 12;
+        // The NVMe handoff descriptor needs a ROM that declares its minor version.
+        rom_with_code_and_minor(code, 12)
+    }
+
+    /// [`rom_with_code`] with the handoff minor version the ROM declares.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn rom_with_code_and_minor(code: &[u8], handoff_minor_max: u16) -> Vec<u8> {
         const IMAGE_BYTES: usize = 0x40_0000;
         let mut image = vec![0u8; IMAGE_BYTES];
         image[..8].copy_from_slice(b"ODFWIMG1");
@@ -3866,8 +4148,7 @@ mod tests {
         image[0x18..0x20].copy_from_slice(&0x0020_0000u64.to_le_bytes());
         image[0x20..0x28].copy_from_slice(&0x40u64.to_le_bytes());
         image[0x28..0x2A].copy_from_slice(&1u16.to_le_bytes());
-        // The NVMe handoff descriptor needs a ROM that declares its minor version.
-        image[0x2a..0x2c].copy_from_slice(&HANDOFF_MINOR_MAX.to_le_bytes());
+        image[0x2a..0x2c].copy_from_slice(&handoff_minor_max.to_le_bytes());
         image[0x40..0x40 + code.len()].copy_from_slice(code);
         let mut crc = 0xFFFF_FFFFu32;
         for &byte in &image {
