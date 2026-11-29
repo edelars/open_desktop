@@ -2215,8 +2215,26 @@ At every instruction boundary, before an interrupt is selected, a CR8 write beco
 `TPR = CR8 << 4` (`TPR[3:0]` cleared, also when the class is unchanged after an MMIO write
 that set them), and after any device access (an MMIO TPR write) the cell is read back from
 `TPR[7:4]`; a CR8 write retired as the last instruction of a run is applied after the run.
-Interrupt delivery and HLT wakeup of that loop therefore see the CR8 value; the turbo engine
-does not translate `MOV CR8` (it ends its blocks there). TPR remains the sole state source.
+Interrupt delivery and HLT wakeup of that loop therefore see the CR8 value. TPR remains the
+sole state source.
+
+**S7-32 J1c update (2026-11-29).** The turbo engine translates `MOV r64, CR8` and `MOV CR8, r64`
+at CPL0 where the general step runs them (the set has the member; a write with bits 63:4 set and
+a set without the member leave generated code before the instruction for the general step's
+`#GP(0)` or `Unsupported`; at CPL3 both are `Privileged` and have no template). A read is the
+cell's low four bits. A write of the value the cell holds changes nothing (the cell and the link
+already agree). A write that changes the cell goes through `turbo::cr8_helper`, which does the
+loop's boundary after it inside the run: `Cr8TprLink::sync` moves the TPR there and drops the
+saved source answer, the source is asked again, so the processor priority of that boundary
+already sees the new value; when a vector is deliverable there, generated code leaves at that
+boundary and the loop delivers it. When the budget ends with the write, the boundary is the
+loop's after the run (or the board's `flush` after the call), as before. The refusal counters of
+that boundary are counted once: with the rest of the run when it goes past the boundary, by the
+loop's poll when the run ends there ([ADR-0022, «Дополнение S7-32, срез J1»](../decisions/ADR-0022-turbo-jit.md#дополнение-s7-32-срез-j1-2026-11-28-шаблоны-по-профилю-windows); the same rule fixed the boundary after an RDTSC quantum transition, [ISSUE-741](../KNOWN_ISSUES.md#issue-741)).
+Checks: the differential tests `crates/od-machine/src/turbo/tests_cr8.rs` (a local APIC as the
+source, every hook counter, TPR and APIC state compared; every budget, the STI shadow, IF = 0,
+RDTSC with the fast quantum transition) and the board tests `s7_32_cr8_*_with_turbo_*` and
+`s7_32_cr8_raise_lower_loop_with_a_lapic_timer_matches_without_turbo` (`firmware_board.rs`).
 Other boards and loops do not have the member: a set with it must run with the binding (a
 debug assertion). One vCPU only; INIT does not resynchronise the cell (no INIT on this loop). Behavior
 follows Intel [SDM release 093, Volume 3A](https://cdrdv2.intel.com/v1/dl/getContent/671190),

@@ -9788,17 +9788,33 @@ mod tests {
         handler_offset: usize,
         budget: u64,
     ) -> (LoadedFirmwareBoard, crate::FirmwareUnifiedRun) {
-        const IDT: u64 = 0x2000;
-        let mut rom = code.to_vec();
-        rom.resize(handler_offset, 0x90);
         #[rustfmt::skip]
-        rom.extend_from_slice(&[
+        let handler = [
             0x49, 0x89, 0xD8,                                     // mov r8, rbx
             0x49, 0x89, 0xC9,                                     // mov r9, rcx
             0xC7, 0x80, 0xB0, 0x00, 0x00, 0x00, 0, 0, 0, 0,       // mov dword [rax+0xb0], 0 (EOI)
             0xF4,                                                 // hlt (IF = 0)
-        ]);
+        ];
+        windows_lapic_timer_run_with(code, handler_offset, &handler, budget, false)
+    }
+
+    /// [`windows_lapic_timer_run`] with the vector 0x40 handler `handler` at `handler_offset`, with
+    /// the turbo engine (`turbo`, on a host that has one) or the general step alone.
+    fn windows_lapic_timer_run_with(
+        code: &[u8],
+        handler_offset: usize,
+        handler: &[u8],
+        budget: u64,
+        turbo: bool,
+    ) -> (LoadedFirmwareBoard, crate::FirmwareUnifiedRun) {
+        const IDT: u64 = 0x2000;
+        let mut rom = code.to_vec();
+        rom.resize(handler_offset, 0x90);
+        rom.extend_from_slice(handler);
         let mut board = load_firmware_image(&minor2_image(&rom), &linux_config()).unwrap();
+        if turbo && let Some(arena) = crate::turbo::test_arena() {
+            board.enable_turbo(arena);
+        }
         let handler = board.state().rip + handler_offset as u64;
         let mut write = |address: u64, bytes: &[u8]| {
             for (index, byte) in bytes.iter().enumerate() {
@@ -9940,6 +9956,213 @@ mod tests {
         .unwrap();
         assert_eq!(run.run.exit, PagedProbeExit::BudgetExhausted, "{run:?}");
         assert_eq!(board.lapic.for_cpu(BOOT_VCPU_INDEX).unwrap().tpr(), 0x70);
+    }
+
+    /// S7-32 J1c: the general steps of the turbo engine of `board` (`None` without one).
+    fn turbo_general_steps(board: &LoadedFirmwareBoard) -> Option<u64> {
+        board
+            .turbo_engine()
+            .map(|engine| engine.stats.general_steps)
+    }
+
+    /// S7-32 J1c: the two runs of a board test, with the turbo engine and with the general step
+    /// alone, end alike: the run report, its interrupt state and counters, the CPU state and the
+    /// TPR.
+    fn assert_turbo_run_equals_the_general_step(
+        turbo: &(LoadedFirmwareBoard, crate::FirmwareUnifiedRun),
+        general: &(LoadedFirmwareBoard, crate::FirmwareUnifiedRun),
+    ) {
+        assert_eq!(turbo.1.run, general.1.run);
+        assert_eq!(turbo.1.set_exit_detail, general.1.set_exit_detail);
+        assert_eq!(turbo.1.interrupts, general.1.interrupts);
+        assert_eq!(turbo.1.final_state, general.1.final_state);
+        assert_eq!(turbo.0.state(), general.0.state());
+        let tpr = |board: &LoadedFirmwareBoard| board.lapic.for_cpu(BOOT_VCPU_INDEX).unwrap().tpr();
+        assert_eq!(tpr(&turbo.0), tpr(&general.0));
+    }
+
+    /// S7-32 J1c: the CR8 hold-back of a LAPIC timer vector
+    /// (`s7_32_cr8_holds_a_lapic_timer_vector_back_until_it_is_lowered`) with the turbo engine:
+    /// the same delivery after `mov cr8, 0`, the same state, and the CR8 writes in generated code
+    /// (the general steps are the MMIO-free rest: the handler's `HLT` and what the engine leaves).
+    #[test]
+    fn s7_32_cr8_holds_a_lapic_timer_vector_back_with_turbo_as_without() {
+        let mut code = LAPIC_TIMER_SETUP.to_vec();
+        #[rustfmt::skip]
+        code.extend_from_slice(&[
+            0xB9, 0x0F, 0, 0, 0,          // mov ecx, 15
+            0x44, 0x0F, 0x22, 0xC1,       // mov cr8, rcx
+            0xBB, 0x01, 0, 0, 0,          // mov ebx, 1
+            0xFB,                         // sti
+            0xB9, 0xD0, 0x07, 0, 0,       // mov ecx, 2000
+            0xFF, 0xC9,                   // L: dec ecx
+            0x75, 0xFC,                   // jnz L
+            0xBB, 0x02, 0, 0, 0,          // mov ebx, 2
+            0x31, 0xC9,                   // xor ecx, ecx
+            0x44, 0x0F, 0x22, 0xC1,       // mov cr8, rcx
+            0x90,                         // nop (the vector is delivered before it)
+            0xF4,                         // hlt
+        ]);
+        #[rustfmt::skip]
+        let handler = [
+            0x49, 0x89, 0xD8,                                     // mov r8, rbx
+            0x49, 0x89, 0xC9,                                     // mov r9, rcx
+            0xC7, 0x80, 0xB0, 0x00, 0x00, 0x00, 0, 0, 0, 0,       // mov dword [rax+0xb0], 0 (EOI)
+            0xF4,                                                 // hlt (IF = 0)
+        ];
+        let turbo = windows_lapic_timer_run_with(&code, 0x100, &handler, 100_000, true);
+        let general = windows_lapic_timer_run_with(&code, 0x100, &handler, 100_000, false);
+        assert_turbo_run_equals_the_general_step(&turbo, &general);
+        assert_eq!(turbo.0.state().gpr[Register::R8 as usize], 2);
+        assert_eq!(turbo.1.interrupts.irqs_delivered, 1);
+        if let Some(steps) = turbo_general_steps(&turbo.0) {
+            assert!(
+                steps < 10,
+                "the CR8 writes ran in generated code: {steps} general steps"
+            );
+        }
+    }
+
+    /// S7-32 J1c: a CR8 write retired as the last instruction of the budget reaches the TPR with
+    /// the turbo engine too (`s7_32_a_cr8_write_at_the_end_of_the_budget_reaches_the_tpr`), and a
+    /// TPR written through the device (0x2B) reads as CR8 = 2 in generated code; `mov cr8, 2`
+    /// then clears TPR[3:0].
+    #[test]
+    fn s7_32_cr8_at_the_end_of_the_budget_and_after_a_tpr_write_with_turbo_as_without() {
+        #[rustfmt::skip]
+        let code = [
+            0xB8, 0x07, 0x00, 0x00, 0x00, // mov eax, 7
+            0x44, 0x0F, 0x22, 0xC0,       // mov cr8, rax
+            0xF4,
+        ];
+        let run = |turbo: bool, budget: u64| {
+            let mut image = minor2_image(&vec![0x90u8; 0x80]);
+            image[0x40..0x40 + code.len()].copy_from_slice(&code);
+            seal(&mut image);
+            let mut board = load_firmware_image(&image, &linux_config()).unwrap();
+            if turbo && let Some(arena) = crate::turbo::test_arena() {
+                board.enable_turbo(arena);
+            }
+            let run = crate::run_firmware_unified_guest(
+                &mut board,
+                budget,
+                None,
+                Vec::new(),
+                None,
+                false,
+                crate::UnifiedGuest::Windows,
+            )
+            .unwrap();
+            (board, run)
+        };
+        for budget in [1, 2, 3, 100] {
+            let turbo = run(true, budget);
+            let general = run(false, budget);
+            assert_turbo_run_equals_the_general_step(&turbo, &general);
+        }
+        assert_eq!(
+            run(true, 2).0.lapic.for_cpu(BOOT_VCPU_INDEX).unwrap().tpr(),
+            0x70
+        );
+        let mut code = vec![
+            0x48, 0xB8, 0x00, 0x00, 0xE0, 0xFE, 0, 0, 0, 0, // mov rax, 0xfee00000
+            0xC7, 0x80, 0xF0, 0x00, 0x00, 0x00, 0xFF, 0x01, 0,
+            0, // mov dword [rax+0xf0], 0x1ff
+            0xC7, 0x80, 0x80, 0x00, 0x00, 0x00, 0x2B, 0, 0,
+            0, // mov dword [rax+0x80], 0x2b (TPR)
+        ];
+        #[rustfmt::skip]
+        code.extend_from_slice(&[
+            0x44, 0x0F, 0x20, 0xC3,       // mov rbx, cr8
+            0xB9, 0x02, 0, 0, 0,          // mov ecx, 2
+            0x44, 0x0F, 0x22, 0xC1,       // mov cr8, rcx
+            0x44, 0x0F, 0x20, 0xC6,       // mov rsi, cr8
+            0x8B, 0xB8, 0x80, 0, 0, 0,    // mov edi, [rax+0x80] (TPR)
+            0xF4,
+        ]);
+        let turbo = windows_lapic_timer_run_with(&code, 0x100, &[0xF4], 1_000, true);
+        let general = windows_lapic_timer_run_with(&code, 0x100, &[0xF4], 1_000, false);
+        assert_turbo_run_equals_the_general_step(&turbo, &general);
+        let state = turbo.0.state();
+        assert_eq!(state.gpr[Register::Rbx as usize], 2);
+        assert_eq!(state.gpr[Register::Rsi as usize], 2);
+        assert_eq!(state.gpr[Register::Rdi as usize], 0x20);
+    }
+
+    /// S7-32 J1c (plan J1c-6): 2000 times `mov cr8, 5; lock inc [m]; mov cr8, 0` at IF = 1 under a
+    /// periodic LAPIC timer (vector 0x40, class 4: held back while CR8 = 5): the same deliveries,
+    /// counters and state as the run of the general step alone; the engine ran the CR8 writes in
+    /// generated code (far fewer general steps than writes). The handler counts in R10, writes EOI
+    /// and returns without IRETQ (pop RIP, drop the rest of the frame, `sti; jmp`): the flags of
+    /// the loop are not touched.
+    #[test]
+    fn s7_32_cr8_raise_lower_loop_with_a_lapic_timer_matches_without_turbo() {
+        #[rustfmt::skip]
+        let mut code = vec![
+            0x48, 0xB8, 0x00, 0x00, 0xE0, 0xFE, 0, 0, 0, 0,       // mov rax, 0xfee00000
+            0xC7, 0x80, 0xF0, 0x00, 0x00, 0x00, 0xFF, 0x01, 0, 0, // mov dword [rax+0xf0], 0x1ff
+            0xC7, 0x80, 0x20, 0x03, 0x00, 0x00, 0x40, 0, 0x02, 0, // mov dword [rax+0x320], 0x20040
+            0xC7, 0x80, 0x80, 0x03, 0x00, 0x00, 0x40, 0, 0, 0,    // mov dword [rax+0x380], 0x40
+            0x45, 0x31, 0xD2,                                     // xor r10d, r10d
+            0xBB, 0xD0, 0x07, 0, 0,                               // mov ebx, 2000
+            0xFB,                                                 // sti
+        ];
+        #[rustfmt::skip]
+        code.extend_from_slice(&[
+            0xB9, 0x05, 0, 0, 0,                                  // L: mov ecx, 5
+            0x44, 0x0F, 0x22, 0xC1,                               // mov cr8, rcx
+            0xF0, 0xFF, 0x84, 0x24, 0x00, 0xF8, 0xFF, 0xFF,       // lock inc dword [rsp-0x800]
+            0x31, 0xC9,                                           // xor ecx, ecx
+            0x44, 0x0F, 0x22, 0xC1,                               // mov cr8, rcx
+            0xFF, 0xCB,                                           // dec ebx
+            0x75, 0xE5,                                           // jnz L
+            0xFA,                                                 // cli
+            0xF4,                                                 // hlt
+        ]);
+        #[rustfmt::skip]
+        let handler = [
+            0x4D, 0x8D, 0x52, 0x01,                               // lea r10, [r10+1]
+            0xC7, 0x80, 0xB0, 0x00, 0x00, 0x00, 0, 0, 0, 0,       // mov dword [rax+0xb0], 0 (EOI)
+            0x41, 0x5B,                                           // pop r11 (RIP)
+            0x48, 0x8D, 0x64, 0x24, 0x20,                         // lea rsp, [rsp+0x20]
+            0xFB,                                                 // sti
+            0x41, 0xFF, 0xE3,                                     // jmp r11
+        ];
+        let turbo = windows_lapic_timer_run_with(&code, 0x100, &handler, 400_000, true);
+        let general = windows_lapic_timer_run_with(&code, 0x100, &handler, 400_000, false);
+        assert_turbo_run_equals_the_general_step(&turbo, &general);
+        assert_eq!(
+            general.1.run.exit,
+            PagedProbeExit::Halted,
+            "{:?}",
+            general.1
+        );
+        let state = turbo.0.state();
+        assert_eq!(state.gpr[Register::Rbx as usize], 0);
+        let interrupts = state.gpr[Register::R10 as usize];
+        assert!(
+            interrupts >= 5,
+            "the timer interrupted the loop: {interrupts}"
+        );
+        assert_eq!(turbo.1.interrupts.irqs_delivered, interrupts);
+        let counted = |board: &LoadedFirmwareBoard| {
+            let rsp = board.state().gpr[Register::Rsp as usize];
+            let mut bytes = [0u8; 4];
+            board
+                .bus()
+                .physical_memory()
+                .load_bytes(GuestPhysicalAddress::new(rsp - 0x800), &mut bytes)
+                .unwrap();
+            u32::from_le_bytes(bytes)
+        };
+        assert_eq!(counted(&turbo.0), counted(&general.0));
+        assert_eq!(counted(&turbo.0), 2000);
+        if let Some(steps) = turbo_general_steps(&turbo.0) {
+            assert!(
+                steps < 1_000,
+                "the 4000 CR8 writes ran in generated code: {steps} general steps"
+            );
+        }
     }
 
     /// PERF-20: the histogram alone leaves the call trace off (`call_trace` stays `None`, as in a

@@ -177,7 +177,9 @@ pub(crate) fn boundary_flags(skip_first_boundary: bool, cr8: Option<&Cr8TprLink<
 /// has bits 3:0 set (an MMIO write such as 0x2B) the link puts the class with bit 7 set into the
 /// cell (`MOV r64, CR8` reads the low four bits only): a later CR8 write of the same class still
 /// changes the cell and clears TPR[3:0]. A CR8 write retired as the last instruction of a run is
-/// applied by [`Self::flush`] after the run.
+/// applied by [`Self::flush`] after the run. A CR8 write of turbo generated code reaches the TPR
+/// at the boundary after it inside the run (`turbo::cr8_helper` polls there, so `sync` runs as
+/// the loop's would; S7-32 J1c); a write of the value the cell already holds changes nothing.
 pub(crate) struct Cr8TprLink<'a> {
     cell: &'a std::cell::Cell<u8>,
     lapic: crate::LocalApicHandle,

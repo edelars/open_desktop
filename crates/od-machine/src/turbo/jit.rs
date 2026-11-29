@@ -246,7 +246,25 @@ fn plan(insn: &Instruction) -> Option<Plan> {
             ..
         } if fast => {
             let width = size_bytes(size) * 8;
+            let by_cl = |view: RegisterView| {
+                view.register() == Register::Rcx
+                    && view.size() == OperandSize::Byte
+                    && view.shift() == 0
+            };
             if width < 32 {
+                // S7-32 J1d: 8/16-bit SHL/SHR/SAR by CL (AH..BH too): a count of 0 changes no
+                // flag (everything before stays needed); a masked count of the width or more
+                // leaves before the instruction (the general step runs it).
+                if let Operand::Register(view) = count {
+                    return (by_cl(view)
+                        && matches!(kind, ShiftKind::Shl | ShiftKind::Shr | ShiftKind::Sar))
+                    .then_some(Plan {
+                        role: Role::Straight,
+                        reads: F_ALL,
+                        writes: 0,
+                        can_exit: true,
+                    });
+                }
                 // 8/16-bit SHL/SHR/SAR by an immediate below the width.
                 let Operand::Immediate(count) = count else {
                     return None;
@@ -293,11 +311,17 @@ fn plan(insn: &Instruction) -> Option<Plan> {
                         _ => None,
                     }
                 }
+                // SHL/SHR/SAR and (S7-32 J1d) ROL/ROR r32/r64 by CL.
                 Operand::Register(view)
-                    if view.register() == Register::Rcx
-                        && view.size() == OperandSize::Byte
-                        && view.shift() == 0
-                        && matches!(kind, ShiftKind::Shl | ShiftKind::Shr | ShiftKind::Sar) =>
+                    if by_cl(view)
+                        && matches!(
+                            kind,
+                            ShiftKind::Shl
+                                | ShiftKind::Shr
+                                | ShiftKind::Sar
+                                | ShiftKind::Rol
+                                | ShiftKind::Ror
+                        ) =>
                 {
                     // A count of 0 changes no flag: everything before stays needed.
                     p(Role::Straight, F_ALL, 0, false)
@@ -444,6 +468,14 @@ fn plan(insn: &Instruction) -> Option<Plan> {
         }
         Operation::Leave => p(Role::Straight, 0, 0, true),
         Operation::Rdtsc if is_rdtsc(insn) => p(Role::Straight, 0, 0, true),
+        // S7-32 J1c: MOV r64, CR8 and MOV CR8, r64 (the canonical encodings the decoder gives these
+        // variants: a lone REX, mod = 11) where the general step runs them: the set's CR8 member
+        // (the code leaves before the instruction without it, and before a write with bits 63:4
+        // set: #GP(0)); class `Privileged`, so none at CPL3 (`plan_for`). The six arithmetic flags
+        // become undefined with their values kept (`effects_of`).
+        Operation::ReadControl { cr: 8, .. } | Operation::WriteControl { cr: 8, .. } => {
+            p(Role::Straight, 0, 0, true)
+        }
         Operation::RepMovs { size: _ } | Operation::RepStos { size: _ }
             if insn.opcode.map == OpcodeMap::Primary
                 && insn.prefixes.group1 == Some(0xf3)
@@ -1476,6 +1508,16 @@ fn effects_of(insn: &Instruction) -> long_decode::FlagEffects {
         } => insn.flag_effects_for_count(count as u8),
         // A register count: applied by the generated code itself.
         Operation::Shift { .. } => long_decode::FlagEffects::default(),
+        // S7-32 J1c: the general step's MOV to and from a control register leaves the six
+        // arithmetic flags undefined (`*rflags_defined &= !ARITHMETIC_FLAGS`, SDM Vol. 2B "MOV —
+        // Move to/from Control Registers": OF, SF, ZF, AF, PF and CF undefined); the decoder's
+        // static effects do not name them.
+        Operation::ReadControl { .. } | Operation::WriteControl { .. } => {
+            long_decode::FlagEffects {
+                defined: 0,
+                undefined: od_isa::ARITHMETIC_FLAGS,
+            }
+        }
         _ => insn.flag_effects(),
     }
 }
@@ -1529,6 +1571,10 @@ struct Ctx<'e> {
     mmio_tails: Vec<MmioTail>,
     /// After an RDTSC: (boundary exit, short-budget exit, next RIP, index, definedness so far).
     boundaries: Vec<(Label, Label, u64, usize, Defined)>,
+    /// S7-32 J1c: the loop's boundary after a CR8 write that made a vector deliverable (its
+    /// helper started the segment the write belongs to): (label, next RIP, index, definedness
+    /// after the instruction).
+    boundaries_after: Vec<(Label, u64, usize, Defined)>,
     /// The exit before the current instruction.
     exit_here: Option<Label>,
     rip: u64,
@@ -2926,6 +2972,24 @@ impl<'e> Ctx<'e> {
                 true
             }
             Operation::Shift {
+                kind: kind @ (ShiftKind::Rol | ShiftKind::Ror),
+                dst: Operand::Register(view),
+                count: Operand::Register(count_view),
+                ..
+            } => {
+                self.rotate_by_cl(kind, view, count_view, size);
+                true
+            }
+            Operation::Shift {
+                kind,
+                dst: Operand::Register(view),
+                count: Operand::Register(count_view),
+                ..
+            } if matches!(size, OperandSize::Byte | OperandSize::Word) => {
+                self.narrow_shift_by_cl(kind, view, count_view, size);
+                true
+            }
+            Operation::Shift {
                 kind,
                 dst: Operand::Register(view),
                 count: Operand::Register(count_view),
@@ -2979,7 +3043,7 @@ impl<'e> Ctx<'e> {
                 // Definedness: a count of 1 defines OF, a larger one makes it undefined; AF is
                 // undefined either way.
                 let arith = od_isa::ARITHMETIC_FLAGS;
-                let one = ((0x8u64 | 0x80 | 0x40 | 0x4 | 0x1 | 0x800) & arith) as u32; // SF ZF PF CF OF
+                let one = ((0x80u64 | 0x40 | 0x4 | 0x1 | 0x800) & arith) as u32; // SF ZF PF CF OF
                 let many = ((0x80u64 | 0x40 | 0x4 | 0x1) & arith) as u32; // SF ZF PF CF
                 asm.mov_imm32(T1, one);
                 asm.emit(a64::orr_reg(false, T1, 24, T1));
@@ -3005,6 +3069,178 @@ impl<'e> Ctx<'e> {
             }
             _ => self.emit_rest(insn, live_after, size),
         }
+    }
+
+    /// S7-32 J1d (plan J1d-1, D8): ROL/ROR r32/r64, CL (SDM Vol. 2B "RCL/RCR/ROL/ROR — Rotate",
+    /// Operation and Flags Affected; the general step's `shift_result`). The count is masked to 5
+    /// bits (6 with REX.W). A count of 0 changes no flag and writes the destination unchanged (a
+    /// dword one zero-extended, as the general step's write). Otherwise CF is the low (ROL) or the
+    /// high (ROR) bit of the result; OF only for a count of 1 (ROL: the high bit of the result
+    /// XOR CF; ROR: the XOR of its two high bits), for another count OF keeps its value and becomes
+    /// undefined; SF, ZF, AF and PF keep their values and definedness. The definedness is decided at
+    /// run time (as SHL by CL): the composition so far is applied first. NZCV is not touched before
+    /// the flags are set (the compares are `cbz`/`cbnz`): only C and V are inserted.
+    fn rotate_by_cl(
+        &mut self,
+        kind: ShiftKind,
+        view: RegisterView,
+        count_view: RegisterView,
+        size: OperandSize,
+    ) {
+        const CF: u32 = 0x1;
+        const OF: u32 = 0x800;
+        debug_assert!(
+            matches!(kind, ShiftKind::Rol | ShiftKind::Ror)
+                && matches!(size, OperandSize::Dword | OperandSize::Qword),
+            "the plan admits ROL/ROR by CL at 32 and 64 bits only"
+        );
+        let x64 = size == OperandSize::Qword;
+        let width = size_bytes(size) * 8;
+        let defined = self.defined;
+        self.emit_defined(defined);
+        self.defined = Defined::IDENTITY;
+        self.load_reg(T0, view);
+        self.load_reg(13, count_view);
+        let zero = self.asm.label();
+        let many = self.asm.label();
+        let done = self.asm.label();
+        let asm = &mut self.asm;
+        asm.emit(a64::and_imm(false, 13, 13, u64::from(width - 1)).unwrap());
+        asm.cbz_to(false, 13, zero);
+        if kind == ShiftKind::Rol {
+            // RORV takes the count modulo the width: ROL by c is ROR by -c.
+            asm.emit(a64::sub_reg(false, 14, XZR, 13, LSL, 0));
+            asm.emit(a64::rorv(x64, T2, T0, 14));
+            asm.emit(a64::and_imm(false, 15, T2, 1).unwrap());
+        } else {
+            asm.emit(a64::rorv(x64, T2, T0, 13));
+            asm.emit(a64::lsr_imm(x64, 15, T2, width - 1));
+        }
+        // C (the AArch64 sense) = !CF, in bit 0.
+        asm.emit(a64::eor_imm(false, 14, 15, 1).unwrap());
+        asm.emit(a64::sub_imm(false, 16, 13, 1, false));
+        asm.cbnz_to(false, 16, many);
+        // A count of 1: OF in bit 0, !CF in bit 1; C and V inserted, CF and OF defined.
+        asm.emit(a64::lsr_imm(x64, 16, T2, width - 1));
+        if kind == ShiftKind::Rol {
+            asm.emit(a64::eor_reg(false, 16, 16, 15));
+        } else {
+            asm.emit(a64::ubfx(x64, 17, T2, width - 2, 1));
+            asm.emit(a64::eor_reg(false, 16, 16, 17));
+        }
+        asm.emit(a64::orr_reg_shift(false, 14, 16, 14, LSL, 1));
+        asm.emit(a64::rmif(14, 0, 3));
+        asm.mov_imm32(T1, CF | OF);
+        asm.emit(a64::orr_reg(false, 24, 24, T1));
+        asm.b_to(done);
+        // A larger count: C inserted, CF defined, OF undefined (its value kept in V).
+        asm.bind(many);
+        asm.emit(a64::rmif(14, 63, 2));
+        asm.emit(a64::orr_imm(false, 24, 24, u64::from(CF)).unwrap());
+        asm.emit(a64::and_imm(false, 24, 24, u64::from(!OF)).unwrap());
+        asm.b_to(done);
+        asm.bind(zero);
+        asm.emit(a64::mov_reg(true, T2, T0));
+        asm.bind(done);
+        self.store_reg(T2, view, size == OperandSize::Dword);
+    }
+
+    /// S7-32 J1d (plan J1d-2, D8): SHL/SHR/SAR r8/r16, CL, AH..BH included (SDM Vol. 2B "SAL/SAR/
+    /// SHL/SHR — Shift", Operation and Flags Affected; the general step's `shift_result` and
+    /// `flag_effects_for_count`). The count is masked to 5 bits. A count of 0 changes nothing (the
+    /// general step writes the destination back unchanged). A masked count of the width or more
+    /// leaves before the instruction: the general step runs it (nothing done here yet but the
+    /// definedness of the instructions before, which the exit then does not apply again).
+    /// Otherwise, at the narrow width: CF the last bit shifted out, OF only for a count of 1 (SHL:
+    /// the high bit of the result XOR CF; SHR: the high bit of the source; SAR: 0), for another
+    /// count OF keeps its value and becomes undefined; SF, ZF and PF from the result; AF keeps its
+    /// value and becomes undefined. The definedness is decided at run time (as SHL r32/r64 by CL).
+    fn narrow_shift_by_cl(
+        &mut self,
+        kind: ShiftKind,
+        view: RegisterView,
+        count_view: RegisterView,
+        size: OperandSize,
+    ) {
+        debug_assert!(
+            matches!(kind, ShiftKind::Shl | ShiftKind::Shr | ShiftKind::Sar)
+                && matches!(size, OperandSize::Byte | OperandSize::Word),
+            "the plan admits SHL/SHR/SAR by CL at 8 and 16 bits only"
+        );
+        let width = size_bytes(size) * 8;
+        let mask = (1u64 << width) - 1;
+        let defined = self.defined;
+        self.emit_defined(defined);
+        self.defined = Defined::IDENTITY;
+        // After the definedness so far is applied: the exit must not apply it again.
+        let exit = self.exit_before();
+        self.load_reg(T0, view);
+        self.load_reg(13, count_view);
+        let done = self.asm.label();
+        let asm = &mut self.asm;
+        asm.emit(a64::and_imm(false, 13, 13, 31).unwrap());
+        asm.cbz_to(false, 13, done);
+        // count - width >= 0: the general step.
+        asm.emit(a64::sub_imm(false, 14, 13, width, false));
+        asm.tbz_to(14, 31, exit);
+        asm.emit(a64::mrs_nzcv(25));
+        // The result into x26 (masked to the width), the last bit out into x15.
+        match kind {
+            ShiftKind::Shl => {
+                asm.emit(a64::lslv(false, 26, T0, 13));
+                asm.emit(a64::and_imm(false, 26, 26, mask).unwrap());
+                // CF = bit (width - count) of the source.
+                asm.emit(a64::sub_reg(false, 14, XZR, 14, LSL, 0));
+                asm.emit(a64::lsrv(false, 15, T0, 14));
+            }
+            ShiftKind::Shr => {
+                asm.emit(a64::lsrv(false, 26, T0, 13));
+                asm.emit(a64::sub_imm(false, 14, 13, 1, false));
+                asm.emit(a64::lsrv(false, 15, T0, 14));
+            }
+            _ => {
+                // Arithmetic: on the sign-extended narrow value.
+                asm.emit(a64::sbfx(false, 16, T0, 0, width));
+                asm.emit(a64::asrv(false, 26, 16, 13));
+                asm.emit(a64::and_imm(false, 26, 26, mask).unwrap());
+                asm.emit(a64::sub_imm(false, 14, 13, 1, false));
+                asm.emit(a64::asrv(false, 15, 16, 14));
+            }
+        }
+        asm.emit(a64::and_imm(false, 15, 15, 1).unwrap());
+        // OF of a count of 1 (x16), the old OF (x17).
+        match kind {
+            ShiftKind::Shl => {
+                asm.emit(a64::lsr_imm(false, 16, 26, width - 1));
+                asm.emit(a64::eor_reg(false, 16, 16, 15));
+            }
+            ShiftKind::Shr => asm.emit(a64::ubfx(false, 16, T0, width - 1, 1)),
+            _ => asm.emit(a64::movz(false, 16, 0, 0)),
+        }
+        asm.emit(a64::ubfx(false, 17, 25, 28, 1));
+        asm.emit(a64::subs_imm(false, XZR, 13, 1, false));
+        asm.emit(a64::csel(false, 16, 16, 17, Cond::Eq));
+        // Definedness: SF ZF PF CF, OF only for a count of 1; AF undefined either way.
+        let arith = od_isa::ARITHMETIC_FLAGS;
+        let one = ((0x80u64 | 0x40 | 0x4 | 0x1 | 0x800) & arith) as u32; // SF ZF PF CF OF
+        let many = ((0x80u64 | 0x40 | 0x4 | 0x1) & arith) as u32; // SF ZF PF CF
+        asm.mov_imm32(T1, one);
+        asm.emit(a64::orr_reg(false, T1, 24, T1));
+        asm.mov_imm32(T2, 0x10);
+        asm.emit(a64::bic_reg(false, T1, T1, T2));
+        asm.mov_imm32(T2, many);
+        asm.emit(a64::orr_reg(false, T2, 24, T2));
+        asm.mov_imm32(12, 0x10 | 0x800);
+        asm.emit(a64::bic_reg(false, T2, T2, 12));
+        asm.emit(a64::csel(false, 24, T1, T2, Cond::Eq));
+        // N, Z from the narrow result; C = !CF, V = OF.
+        asm.emit(a64::lsl_imm(false, 14, 26, 32 - width));
+        asm.emit(a64::tst_reg(false, 14, 14));
+        asm.emit(a64::eor_imm(false, 14, 15, 1).unwrap());
+        asm.emit(a64::orr_reg_shift(false, 14, 16, 14, LSL, 1));
+        asm.emit(a64::rmif(14, 0, 3));
+        self.store_reg(26, view, true);
+        self.asm.bind(done);
     }
 
     fn emit_rest(&mut self, insn: &Instruction, live_after: u8, size: OperandSize) -> bool {
@@ -3206,6 +3442,55 @@ impl<'e> Ctx<'e> {
                 asm.emit(a64::add_imm(true, 9, 0, 3, false));
                 asm.cbz_to(true, 9, exit);
                 asm.b_to(boundary);
+                asm.bind(done);
+                true
+            }
+            // S7-32 J1c (plan J1c-2, D6): MOV r64, CR8 — the cell's low four bits (bit 7 of the
+            // cell stands for TPR[3:0] != 0 after a TPR write through the device, `Cr8TprLink`),
+            // zero-extended, as the general step reads `cell & 0xf`.
+            Operation::ReadControl { cr: 8, dst } => {
+                let exit = self.exit_before();
+                let asm = &mut self.asm;
+                asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_CR8));
+                asm.cbz_to(true, 16, exit);
+                asm.emit(a64::ldr_imm(1, T0, 16, 0));
+                asm.emit(a64::and_imm(false, T0, T0, 0xf).unwrap());
+                self.store_gpr64(T0, dst);
+                true
+            }
+            // S7-32 J1c (plan J1c-3, D7): MOV CR8, r64. NZCV is not touched before the call (the
+            // compares are `cbz`/`cbnz`): a value with bits 63:4 set (#GP(0)) and a set without
+            // the member leave before it; a write of the value the cell holds changes nothing
+            // (the cell and the link already agree: the loop's `sync` would do nothing at the
+            // boundary after it); a change goes through `cr8_helper`, which retires it and does
+            // the loop's boundary after it; when that boundary has a vector to deliver, the code
+            // leaves there.
+            Operation::WriteControl { cr: 8, src } => {
+                let exit = self.exit_before();
+                let boundary = self.asm.label();
+                let after = self.defined.then(effects_of(insn));
+                self.boundaries_after
+                    .push((boundary, self.next_rip, self.k, after));
+                let here = (self.len - self.k) as u32;
+                self.load_gpr64(T0, src);
+                let done = self.asm.label();
+                let asm = &mut self.asm;
+                asm.emit(a64::lsr_imm(true, T1, T0, 4));
+                asm.cbnz_to(true, T1, exit);
+                asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_CR8));
+                asm.cbz_to(true, 16, exit);
+                asm.emit(a64::ldr_imm(1, T2, 16, 0));
+                asm.emit(a64::eor_reg(false, T2, T2, T0));
+                asm.cbz_to(false, T2, done);
+                asm.emit(a64::mrs_nzcv(25));
+                asm.emit(a64::mov_reg(true, 0, 21));
+                asm.emit(a64::mov_reg(true, 1, 19));
+                asm.emit(a64::mov_reg(true, 2, T0));
+                asm.emit(a64::add_imm(true, 3, 20, here, false));
+                asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_CR8_HELPER));
+                asm.emit(a64::blr(16));
+                asm.emit(a64::msr_nzcv(25));
+                asm.cbnz_to(true, 0, boundary);
                 asm.bind(done);
                 true
             }
@@ -4222,6 +4507,7 @@ pub(crate) fn compile_limited(
         partials: Vec::new(),
         mmio_tails: Vec::new(),
         boundaries: Vec::new(),
+        boundaries_after: Vec::new(),
         exit_here: None,
         rip,
         next_rip: rip,
@@ -4347,10 +4633,12 @@ pub(crate) fn compile_limited(
     }
     let boundaries = std::mem::take(&mut ctx.boundaries);
     for (boundary, short, next, k, defined) in boundaries {
-        // The loop owns the boundary after the RDTSC: the budget the helper left in the context.
+        // The loop owns the boundary after the RDTSC: the budget after it, one below the budget
+        // before it the helper left in the context (the RDTSC starts the segment, ISSUE-741).
         ctx.asm.bind(boundary);
         ctx.emit_defined(defined);
         ctx.asm.emit(a64::ldr_imm(8, 20, 21, super::CTX_SEG_START));
+        ctx.asm.emit(a64::sub_imm(true, 20, 20, 1, false));
         ctx.asm.mov_imm64(1, next);
         ctx.asm
             .emit(a64::movz(true, 0, super::EXIT_BOUNDARY as u32, 0));
@@ -4362,6 +4650,19 @@ pub(crate) fn compile_limited(
             .emit(a64::add_imm(true, 20, 20, (len - k - 1) as u32, false));
         ctx.asm.mov_imm64(1, next);
         ctx.asm.emit(a64::movz(true, 0, EXIT_BUDGET as u32, 0));
+        ctx.asm.b_abs(exit_common);
+    }
+    // S7-32 J1c: the loop's boundary after a CR8 write that made a vector deliverable: the
+    // budget after the write (the write retired).
+    let after = std::mem::take(&mut ctx.boundaries_after);
+    for (label, next, k, defined) in after {
+        ctx.asm.bind(label);
+        ctx.emit_defined(defined);
+        ctx.asm
+            .emit(a64::add_imm(true, 20, 20, (len - k - 1) as u32, false));
+        ctx.asm.mov_imm64(1, next);
+        ctx.asm
+            .emit(a64::movz(true, 0, super::EXIT_BOUNDARY as u32, 0));
         ctx.asm.b_abs(exit_common);
     }
     let leaves = std::mem::take(&mut ctx.leaves);

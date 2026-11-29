@@ -308,6 +308,10 @@ pub(crate) struct TurboCtx {
     /// S7-32: the operands of the last compare of a REPE CMPS (`cmps_helper`).
     pub cmp_a: u64, // 184
     pub cmp_b: u64,        // 192
+    /// S7-32 J1c: the CR8 cell of the set (`Cpl0ProfileSet::cr8_tpr`, a `Cell<u8>`) when the set
+    /// has the member, 0 otherwise; set by each run.
+    pub cr8: usize, // 200
+    pub cr8_helper: usize, // 208
 }
 
 pub(crate) const CTX_BUDGET: u32 = 0;
@@ -329,11 +333,15 @@ pub(crate) const CTX_XMM: u32 = 168;
 pub(crate) const CTX_CMPS_HELPER: u32 = 176;
 pub(crate) const CTX_CMP_A: u32 = 184;
 pub(crate) const CTX_CMP_B: u32 = 192;
+pub(crate) const CTX_CR8: u32 = 200;
+pub(crate) const CTX_CR8_HELPER: u32 = 208;
 // S7-32: the fields generated code reaches by these offsets are where the offsets say.
 const _: () = assert!(std::mem::offset_of!(TurboCtx, xmm) == CTX_XMM as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, cmps_helper) == CTX_CMPS_HELPER as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, cmp_a) == CTX_CMP_A as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, cmp_b) == CTX_CMP_B as usize);
+const _: () = assert!(std::mem::offset_of!(TurboCtx, cr8) == CTX_CR8 as usize);
+const _: () = assert!(std::mem::offset_of!(TurboCtx, cr8_helper) == CTX_CR8_HELPER as usize);
 
 /// The code mode of a run: which generated code the engine may run (ADR-0023 decision 7). It is a
 /// key of the code cache (`blocks`, `singles`, `crossings`), computed once per run by the set loop
@@ -424,6 +432,9 @@ pub(crate) struct RunEnv<'a> {
     /// S7-32: the MMIO dispatch of the set loop's step view (the windows and devices the general
     /// step reaches), for the `OP_MMIO` accesses.
     pub mmio: Option<*const (dyn crate::bus::SetStepMmio + 'static)>,
+    /// S7-32 J1c: the CR8 cell of the set (`Cpl0ProfileSet::cr8_tpr`), bound to the TPR by the
+    /// loop's `Cr8TprLink`; `MOV CR8` of generated code reads and writes it (`cr8_helper`).
+    pub cr8: Option<*const std::cell::Cell<u8>>,
 }
 
 impl RunEnv<'_> {
@@ -810,6 +821,8 @@ impl TurboEngine {
             cmps_helper: cmps_helper as *const () as usize,
             cmp_a: 0,
             cmp_b: 0,
+            cr8: 0,
+            cr8_helper: cr8_helper as *const () as usize,
         });
         let mut engine = Box::new(Self {
             arena,
@@ -1732,13 +1745,20 @@ impl TurboEngine {
         self.ctx.run_retired = 0;
         self.ctx.masked = masked as u64;
         // S7-32: the SSE templates run where the general step would run the form: the FP member
-        // is there and its gate is open (CR0.EM = 0, CR4.OSFXSR = 1, CR0.TS = 0; the control
-        // registers do not change inside a run: their writes are general steps).
+        // is there and its gate is open (CR0.EM = 0, CR4.OSFXSR = 1, CR0.TS = 0; CR0 and CR4 do
+        // not change inside a run: their writes are general steps; CR8 is written inside a run
+        // since S7-32 J1c, and the gate does not read it).
         self.ctx.xmm = match env.fp {
             // SAFETY: the cell of the set's FP member, alive and not borrowed for the run.
             Some(fp) if sse_gate_open(state) => unsafe { (*fp).sse.xmm.as_mut_ptr() as usize },
             _ => 0,
         };
+        // S7-32 J1c: the CR8 templates run where the general step would run the form: the set has
+        // the member (`ctx.cr8 != 0`; CPL0, the only mode with the templates). SAFETY of the
+        // pointer: `Cell<u8>` is `repr(transparent)` over `UnsafeCell<u8>` (the layout of a `u8`),
+        // the set and its cell live for the whole run, which runs on the loop's thread alone;
+        // generated code only reads the byte (`ldrb`), `cr8_helper` writes it through the `Cell`.
+        self.ctx.cr8 = env.cr8.map_or(0, |cell| cell as usize);
         let mut exit;
         // The engine had no code for the RIP (profile only).
         let mut no_code = false;
@@ -2887,6 +2907,13 @@ pub(crate) fn tlb_host(tlb: *const TlbEntry, address: u64, len: usize) -> Option
 /// that boundary polls the interrupt source as the loop would. Returns the budget of the new
 /// quantum (the generated code goes on), or -1 (the boundary belongs to the loop: an interrupt to
 /// deliver, or no fast transition), or -3 (no source: the general path runs the instruction).
+///
+/// S7-32 J1-B (ISSUE-741, `docs/KNOWN_ISSUES.md`): the RDTSC is the first
+/// instruction of the next segment (`seg_start` is the budget before it), so the boundary after it
+/// is counted with that segment at the end of the run when the run goes past it, or by the loop's
+/// poll when the run ends there; the refusal the poll of the new quantum counts here is taken
+/// back (before, a run that ended at that boundary counted an IF = 0 refusal twice), as in
+/// `cr8_helper`.
 unsafe extern "C" fn rdtsc_helper(
     ctx: *mut TurboCtx,
     state: *mut LongModeState,
@@ -2922,7 +2949,7 @@ unsafe extern "C" fn rdtsc_helper(
     state.gpr[Register::Rax as usize] = u64::from(value as u32);
     state.gpr[Register::Rdx as usize] = u64::from((value >> 32) as u32);
     state.rip = rip.wrapping_add(2);
-    // The segment that ends with this RDTSC.
+    // The segment that ends with this RDTSC: its boundaries up to the RDTSC.
     let segment = (ctx.seg_start - remaining) as u64 + 1;
     if ctx.masked != 0 && segment > 1 {
         if let Some(irq) = env.irq {
@@ -2930,10 +2957,11 @@ unsafe extern "C" fn rdtsc_helper(
             unsafe { (*irq).counters.irq_refused_masked += segment - 1 };
         }
     }
-    ctx.run_retired += segment;
-    // Nothing of this segment is left to count at the end of the run.
-    ctx.seg_start = remaining - 1;
-    let executed = env.executed_at_start + ctx.run_retired;
+    // The RDTSC is the first instruction of the next segment (the boundary exit of the generated
+    // code takes the budget after it, `seg_start - 1`).
+    ctx.run_retired += segment - 1;
+    ctx.seg_start = remaining;
+    let executed = env.executed_at_start + ctx.run_retired + 1;
     let Some(fast) = env.fast else {
         return -1;
     };
@@ -2976,11 +3004,16 @@ unsafe extern "C" fn rdtsc_helper(
         if start.cut_by_deadline {
             hook.counters.quantum_cut_by_deadline += 1;
         }
-        // The first boundary of the new quantum.
-        if crate::paged_memory_adapter::poll_pending_irq(hook, state).is_some() {
+        // The first boundary of the new quantum; its refusal is counted with the next segment or
+        // by the loop (see above), and a run of several instructions is not in the STI shadow.
+        let refused = hook.counters.irq_refused_masked;
+        let deliverable = crate::paged_memory_adapter::poll_pending_irq(hook, state).is_some();
+        hook.counters.irq_refused_masked = refused;
+        debug_assert_eq!(state.sti_shadow, Some(od_isa::StiShadow::Clear));
+        if deliverable {
             // Deliverable: the loop delivers it at this boundary (its poll answers the same).
             hook.polled = None;
-            ctx.seg_start = start.budget as i64;
+            ctx.seg_start = start.budget as i64 + 1;
             ctx.masked = 0;
             return -2;
         }
@@ -2988,8 +3021,83 @@ unsafe extern "C" fn rdtsc_helper(
             && state.rflags & (1 << 9) == 0;
     }
     ctx.masked = masked as u64;
-    ctx.seg_start = start.budget as i64;
+    // The budget before the RDTSC in the new quantum: the RDTSC starts its segment.
+    ctx.seg_start = start.budget as i64 + 1;
     start.budget as i64
+}
+
+/// S7-32 J1c (plan `work/s7-32/jit/plan-jit.md`, J1c-3, D7): `MOV CR8, r64` of generated code that
+/// changes the CR8 cell (`value` 0..=15; a value with bits 63:4 set and a set without the member
+/// leave before it, a write of the value the cell holds changes nothing and calls nothing),
+/// `remaining` instructions of budget left before it. The write retires here (the general step's
+/// `cell.set`); the boundary after it is then the loop's own boundary inside the run: what the
+/// loop's poll does there (`poll_pending_irq`: `Cr8TprLink::sync` moves the TPR and drops the saved
+/// answer, the source is asked again) happens here, before the next instruction, so a lowered CR8
+/// releases a pending vector at the same boundary and a raised one holds it back from there
+/// (`irq_source.rs`, `Cr8TprLink`). Returns 1 when a vector is deliverable there (the generated code
+/// leaves at that boundary and the loop delivers it; its poll answers the same), 0 otherwise (the
+/// generated code goes on). With the budget ending at this instruction (a run in the STI shadow,
+/// with the source's answer not known yet, the end of the quantum) the boundary is the loop's
+/// after the run, which syncs it (or the board's `flush` after the call); nothing is polled here
+/// then, as nothing is polled by the loop before it stops.
+///
+/// The refusals: the write starts a new segment of the run (`seg_start` is the budget before it),
+/// so the boundary after it is one of that segment's and is counted with them at the end of the
+/// run when the run goes past it, or by the loop's poll when the run ends there (the next
+/// instruction leaves before it); the poll here counts nothing (its refusal is taken back), else
+/// a run that ends at that boundary would count it twice.
+unsafe extern "C" fn cr8_helper(
+    ctx: *mut TurboCtx,
+    state: *mut LongModeState,
+    value: u64,
+    remaining: i64,
+) -> u64 {
+    // SAFETY: called only from generated code during `TurboEngine::run`, which set `env` and the
+    // cell (`ctx.cr8`, not 0: the code checked it).
+    let ctx = unsafe { &mut *ctx };
+    let env = unsafe { &mut *ctx.env };
+    let state = unsafe { &*state };
+    // ADR-0023 slice C5b: MOV CR8 has no template at CPL3 (class `Privileged`).
+    debug_assert!(env.cpl == 0, "a turbo MOV CR8 at CPL{}", env.cpl);
+    debug_assert!(ctx.cr8 != 0 && value < 16);
+    // SAFETY: the set's CR8 cell, alive for the run (see `run`).
+    unsafe { (*(ctx.cr8 as *const std::cell::Cell<u8>)).set(value as u8) };
+    // The instructions of the segment before this write and the boundaries between them and up
+    // to it (the segment of `rdtsc_helper` without its last instruction).
+    let before = (ctx.seg_start - remaining) as u64;
+    if ctx.masked != 0 && before > 0 {
+        if let Some(irq) = env.irq {
+            // SAFETY: the hook of the set loop.
+            unsafe { (*irq).counters.irq_refused_masked += before };
+        }
+    }
+    ctx.run_retired += before;
+    // The write is the first instruction of the next segment.
+    ctx.seg_start = remaining;
+    if remaining <= 1 {
+        return 0;
+    }
+    let Some(irq) = env.irq else {
+        return 0;
+    };
+    // SAFETY: the hook of the set loop, alive for the run; the loop does nothing with it while
+    // the run lasts.
+    let hook = unsafe { &mut *irq };
+    let refused = hook.counters.irq_refused_masked;
+    let deliverable = crate::paged_memory_adapter::poll_pending_irq(hook, state).is_some();
+    // Counted with the next segment, or by the loop (see above); a run of several instructions
+    // is not in the STI shadow (`admits`), so the poll counted no shadow refusal.
+    hook.counters.irq_refused_masked = refused;
+    debug_assert_eq!(state.sti_shadow, Some(od_isa::StiShadow::Clear));
+    if deliverable {
+        // Deliverable: the loop delivers it at this boundary (its poll answers the same).
+        hook.polled = None;
+        ctx.masked = 0;
+        return 1;
+    }
+    ctx.masked = (hook.polled.is_some_and(|polled| polled.vector.is_some())
+        && state.rflags & (1 << 9) == 0) as u64;
+    0
 }
 
 /// DIV/IDIV of generated code: RDX:RAX (EDX:EAX) by `divisor`; params: size | 0x100 signed.

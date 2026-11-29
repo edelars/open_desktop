@@ -276,6 +276,29 @@ struct Machine {
     /// ADR-0023 slice C5b: the set has the SYSCALL member and these MSR cells, see
     /// [`Machine::syscall`].
     msrs: Option<Msrs>,
+    /// S7-32 J1c: the set has the CR8 member bound to the TPR of this local APIC, which is the
+    /// interrupt source of the hook, see [`Machine::cr8`].
+    lapic: Option<CaseLapic>,
+    /// S7-32 J1-B: the turbo run has the board's fast transition between RDTSC quanta (an RDTSC
+    /// ends the quantum, the next one gets the rest of the call's budget; the reference runs the
+    /// call as one quantum), see [`run_turbo`].
+    fast_quantum: bool,
+}
+
+/// S7-32 J1c: the local APIC of a machine whose set has the CR8 member (the board's Windows set):
+/// the hook asks it (`LapicIrqSource`) and links the member's cell to its TPR (`Cr8TprLink`, made
+/// for every call from the TPR, and flushed after the call), as the board does.
+struct CaseLapic {
+    apic: crate::LocalApic,
+    source: crate::lapic_irq_source::LapicIrqSource,
+    counters: crate::irq_source::IrqCounters,
+}
+
+impl CaseLapic {
+    /// The guest-visible state of the APIC (TPR, IRR, ISR and the rest).
+    fn local(&self) -> crate::local_apic::State {
+        self.apic.handle().0.lock().unwrap().cpus[0].local.clone()
+    }
 }
 
 /// ADR-0023 slice C5b: the guest MSR cells of the SYSCALL member (EFER, STAR, LSTAR, FMASK) and
@@ -559,7 +582,32 @@ impl Machine {
             fp: None,
             user: false,
             msrs: None,
+            lapic: None,
+            fast_quantum: false,
         }
+    }
+
+    /// S7-32 J1c: the set gets the CR8 member bound to the TPR of a software-enabled local APIC
+    /// (SVR = 0x1FF) with TPR `tpr`, which is the interrupt source of the hook (instead of the
+    /// test source); `request` vectors wait in its IRR.
+    fn cr8(&mut self, tpr: u8, request: &[u8]) {
+        let apic = crate::LocalApic::new();
+        let handle = apic.handle();
+        handle.set_global_enabled(true).unwrap();
+        {
+            let mut pair = handle.0.lock().unwrap();
+            pair.cpus[0].local.svr = 0x1ff;
+            pair.cpus[0].local.tpr = tpr;
+        }
+        for &vector in request {
+            handle.request_fixed_edge(vector).unwrap();
+        }
+        self.irq = None;
+        self.lapic = Some(CaseLapic {
+            source: crate::lapic_irq_source::LapicIrqSource::new(handle),
+            apic,
+            counters: Default::default(),
+        });
     }
 
     /// ADR-0023 slice C5b: the set gets the SYSCALL member with its cells: EFER.SCE (also in the
@@ -707,6 +755,7 @@ fn with_set<R>(
     fp: Option<&RefCell<GuestFpState>>,
     user: bool,
     msrs: Option<&MsrCells>,
+    cr8: Option<&std::cell::Cell<u8>>,
     f: impl FnOnce(&Cpl0ProfileSet<'_>) -> R,
 ) -> R {
     let (cli, sti, halt) = (
@@ -736,17 +785,35 @@ fn with_set<R>(
             .with_msr_kernel_gs_base_write(&cells.kernel_gs_base),
         None => set,
     };
+    let set = match cr8 {
+        Some(cell) => set.with_cr8_tpr(cell),
+        None => set,
+    };
     f(&set)
 }
 
 // ---- the two loop entries (keep every call of them here) ---------------------------------------
 
 /// The interrupt hook of a machine with a source, in the board's form (the device-access count of
-/// the bus, nothing polled yet).
+/// the bus, nothing polled yet); with the local APIC of [`Machine::cr8`] its source and the CR8
+/// link `cr8`.
 fn irq_hook<'a>(
     irq: &'a mut Option<TestIrq>,
+    lapic: &'a mut Option<CaseLapic>,
+    cr8: Option<&'a crate::irq_source::Cr8TprLink<'a>>,
     device_accesses: &'a std::sync::atomic::AtomicU64,
 ) -> Option<crate::irq_source::IrqBoundaryHook<'a>> {
+    if let Some(lapic) = lapic.as_mut() {
+        return Some(crate::irq_source::IrqBoundaryHook {
+            source: &mut lapic.source,
+            counters: &mut lapic.counters,
+            delivered_mirror: None,
+            boundary_flags: crate::irq_source::boundary_flags(false, cr8),
+            device_accesses: Some(device_accesses),
+            polled: None,
+            cr8,
+        });
+    }
     irq.as_mut().map(|irq| crate::irq_source::IrqBoundaryHook {
         source: &mut irq.source,
         counters: &mut irq.counters,
@@ -758,12 +825,27 @@ fn irq_hook<'a>(
     })
 }
 
+/// S7-32 J1c: the CR8 cell of one call and its link to the TPR of the machine's local APIC (the
+/// cell starts at TPR[7:4], as the board's link makes it for each call).
+fn cr8_link<'c>(
+    machine: &Machine,
+    cell: &'c std::cell::Cell<u8>,
+) -> Option<crate::irq_source::Cr8TprLink<'c>> {
+    machine
+        .lapic
+        .as_ref()
+        .map(|lapic| crate::irq_source::Cr8TprLink::new(cell, lapic.apic.handle()))
+}
+
 /// One call of the set loop without a turbo hook: the general step only (the reference).
 fn run_reference(machine: &mut Machine, budget: u64) -> PagedCpl0SetReport {
     let mut tsc = machine.rdtsc;
     let fp = machine.fp.take().map(RefCell::new);
     let msrs = machine.msrs.map(MsrCells::new);
-    let report = with_set(fp.as_ref(), machine.user, msrs.as_ref(), |set| {
+    let cell = std::cell::Cell::new(0);
+    let link = cr8_link(machine, &cell);
+    let cr8 = link.as_ref().map(|_| &cell);
+    let report = with_set(fp.as_ref(), machine.user, msrs.as_ref(), cr8, |set| {
         let mut source = || {
             tsc += 1000;
             tsc
@@ -782,22 +864,54 @@ fn run_reference(machine: &mut Machine, budget: u64) -> PagedCpl0SetReport {
             |_| {},
             false,
             false,
-            irq_hook(&mut machine.irq, &machine.device_accesses),
+            irq_hook(
+                &mut machine.irq,
+                &mut machine.lapic,
+                link.as_ref(),
+                &machine.device_accesses,
+            ),
         )
     });
+    // A CR8 write retired as the last instruction reaches the TPR after the call (the board).
+    if let Some(link) = &link {
+        link.flush();
+    }
     machine.rdtsc = tsc;
     machine.fp = fp.map(RefCell::into_inner);
     machine.msrs = msrs.as_ref().map(MsrCells::values);
     report
 }
 
-/// One call of the set loop with a turbo hook (the board's turbo quantum without the fast
-/// transition between RDTSC quanta).
+/// One call of the set loop with a turbo hook (the board's turbo quantum; with
+/// [`Machine::fast_quantum`] the fast transition between RDTSC quanta: every RDTSC of generated code
+/// ends a quantum and the next one gets the rest of the call's budget, so the call retires what the
+/// reference's one quantum retires; the report counts every quantum of the call).
 fn run_turbo(machine: &mut Machine, engine: &mut TurboEngine, budget: u64) -> PagedCpl0SetReport {
     let mut tsc = machine.rdtsc;
     let fp = machine.fp.take().map(RefCell::new);
     let msrs = machine.msrs.map(MsrCells::new);
-    let report = with_set(fp.as_ref(), machine.user, msrs.as_ref(), |set| {
+    let cell = std::cell::Cell::new(0);
+    let link = cr8_link(machine, &cell);
+    let cr8 = link.as_ref().map(|_| &cell);
+    // The instructions of the quanta before the current one.
+    let mut used = 0u64;
+    let mut fast = |end: super::FastQuantumEnd,
+                    _: Option<&dyn crate::irq_source::BoardIrqSource>|
+     -> Option<super::FastQuantumStart> {
+        let total = used + end.retired;
+        if total >= budget {
+            return None;
+        }
+        used = total;
+        Some(super::FastQuantumStart {
+            budget: budget - used,
+            cut_by_deadline: false,
+            fresh_source: false,
+            tsc: 0,
+        })
+    };
+    let fast_quantum = machine.fast_quantum;
+    let mut report = with_set(fp.as_ref(), machine.user, msrs.as_ref(), cr8, |set| {
         let mut source = || {
             tsc += 1000;
             tsc
@@ -814,15 +928,26 @@ fn run_turbo(machine: &mut Machine, engine: &mut TurboEngine, budget: u64) -> Pa
             Some(&mut source),
             || false,
             |_| {},
-            irq_hook(&mut machine.irq, &machine.device_accesses),
+            irq_hook(
+                &mut machine.irq,
+                &mut machine.lapic,
+                link.as_ref(),
+                &machine.device_accesses,
+            ),
             super::TurboHook {
                 engine,
                 tick: None,
-                fast_quantum: None,
+                fast_quantum: if fast_quantum { Some(&mut fast) } else { None },
             },
             None,
         )
     });
+    // The report counts the instructions of the last quantum.
+    report.instructions_executed += used;
+    // A CR8 write retired as the last instruction reaches the TPR after the call (the board).
+    if let Some(link) = &link {
+        link.flush();
+    }
     machine.rdtsc = tsc;
     machine.fp = fp.map(RefCell::into_inner);
     machine.msrs = msrs.as_ref().map(MsrCells::values);
@@ -1031,17 +1156,18 @@ fn difference(
             }
         ));
     }
-    // The source's acknowledgements and the delivered count (the other hook counters are
-    // accounting of the path, not guest-visible).
+    // The source's acknowledgements and every counter of the hook (S7-32 J1-B, plan contract 4.1:
+    // deliveries and the refusals at IF = 0 and in the STI shadow; they are fields of the runner's
+    // report).
     let irq = |machine: &Machine| {
         machine
             .irq
             .as_ref()
-            .map(|irq| (irq.source.acknowledged.clone(), irq.counters.irqs_delivered))
+            .map(|irq| (irq.source.acknowledged.clone(), irq.counters))
     };
     if irq(reference) != irq(turbo) {
         return Some(format!(
-            "interrupts (acknowledged, delivered): reference {:?} turbo {:?}",
+            "interrupts (acknowledged, counters): reference {:?} turbo {:?}",
             irq(reference),
             irq(turbo)
         ));
@@ -1057,6 +1183,21 @@ fn difference(
         return Some(format!(
             "msr cells: reference {:x?} turbo {:x?}",
             reference.msrs, turbo.msrs
+        ));
+    }
+    // S7-32 J1c: with the CR8 member, every counter of the hook (refusals at IF = 0 and in the
+    // STI shadow included) and the guest-visible state of the local APIC (TPR, IRR, ISR).
+    let lapic = |machine: &Machine| {
+        machine
+            .lapic
+            .as_ref()
+            .map(|lapic| (lapic.counters, lapic.local()))
+    };
+    if lapic(reference) != lapic(turbo) {
+        return Some(format!(
+            "local APIC (hook counters, state):\n  reference {:x?}\n  turbo     {:x?}",
+            lapic(reference),
+            lapic(turbo)
         ));
     }
     None
@@ -1847,17 +1988,43 @@ fn shift_imm(asm: &mut Asm, rng: &mut Rng, v: u64) {
 /// SHL/SHR/SAR/ROL/ROR/RCL by CL (CL set first).
 const CL_KINDS: [u8; 6] = [4, 5, 7, 0, 1, 2];
 
+/// The counts of [`shift_cl`] (the categories of [`shift_count`]: 0, 1, width - 1, width,
+/// width + 1, 31, random).
+const CL_COUNTS: [u64; 7] = [0, 1, 2, 3, 4, 5, 7];
+
+/// SHL/SHR/SAR at every width and (S7-32 J1d) ROL/ROR at 32 and 64 bits are templates; RCL and
+/// the 8/16-bit rotates are the general step's. An 8/16-bit shift whose masked count is the width
+/// or more leaves for the general step at run time ([`shift_cl_slow`]).
 fn shift_cl_jit(v: u64) -> bool {
     let kind = CL_KINDS[(v % 6) as usize];
     let size = SIZES[(v / 6 % 4) as usize];
-    size >= 4 && matches!(kind, 4 | 5 | 7)
+    matches!(kind, 4 | 5 | 7) || (size >= 4 && matches!(kind, 0 | 1))
+}
+
+/// S7-32 J1d: the variants of [`shift_cl`] that the plan admits but that run on the general step:
+/// 8/16-bit SHL/SHR/SAR by the width, the width + 1 and 31 (a masked count of the width or more).
+fn shift_cl_slow() -> Vec<String> {
+    (0..6 * 4 * CL_COUNTS.len() as u64)
+        .filter(|v| {
+            let kind = CL_KINDS[(v % 6) as usize];
+            let size = SIZES[(v / 6 % 4) as usize];
+            let index = CL_COUNTS[(v / 24 % 7) as usize];
+            size <= 2 && matches!(kind, 4 | 5 | 7) && matches!(index, 3 | 4 | 5)
+        })
+        .map(|v| format!("shift_cl {v}"))
+        .collect()
 }
 
 fn shift_cl(asm: &mut Asm, rng: &mut Rng, v: u64) {
     let kind = CL_KINDS[(v % 6) as usize];
     let size = SIZES[(v / 6 % 4) as usize];
     let width = u64::from(size) * 8;
-    let count = shift_count(rng, width, [0, 1, 2, 3, 4, 7][(v / 24 % 6) as usize]);
+    let index = CL_COUNTS[(v / 24 % 7) as usize];
+    let mut count = shift_count(rng, width, index);
+    if index == 7 && width < 32 && matches!(kind, 4 | 5 | 7) {
+        // S7-32 J1d: a random 8/16-bit shift count below the width (bits 7:5 random: masked off).
+        count = (count & 0xE0) | rng.below(width) as u8;
+    }
     // MOV ECX, count with random upper garbage in the low byte's neighbours.
     let garbage = (rng.next() as u32) & 0xFFFF_FF00;
     asm.mov_imm32(RCX, garbage | u32::from(count));
@@ -3316,7 +3483,7 @@ const TEMPLATES: &[Template] = &[
     },
     Template {
         name: "shift_cl",
-        variants: 144,
+        variants: 168,
         jit: shift_cl_jit,
         emit: shift_cl,
     },
@@ -3976,7 +4143,167 @@ fn alu_memory_forms_match_the_general_step() {
 
 #[test]
 fn shifts_and_rotates_match_the_general_step() {
-    check_templates(&["shift_imm", "shift_cl", "shld"], 4);
+    let slow = shift_cl_slow();
+    let slow: Vec<&str> = slow.iter().map(String::as_str).collect();
+    check_templates_except(&["shift_imm", "shift_cl", "shld"], 4, &slow);
+}
+
+/// S7-32 J1d: SHL/SHR/SAR by CL of AH, CH, DH and BH (no REX: the high bytes; `shl ch, cl` shifts
+/// the count register's other byte) with counts 0, 1, 3, 7, the width and more, and with bits 7:5
+/// set (masked off): below the width in generated code, from the width on the general step's;
+/// the flags they define read by SETcc, ADC and PUSHF (CF of SHL/SHR by the width or more is
+/// undefined, as `flag_effects_for_count` says, and not read). At CPL0, or with `user` on the CPL3
+/// machine (the final `HLT` is `#GP(0)`, its handler's `HLT` the second general step).
+fn high_byte_shift_by_cl_cases(user: bool) {
+    let mut failures = Vec::new();
+    for kind in [4u8, 5, 7] {
+        for reg in 4..8u8 {
+            for (index, count) in [0u8, 1, 3, 7, 8, 9, 31, 0x25, 0xE7].iter().enumerate() {
+                let seed = u64::from(kind) << 16 | u64::from(reg) << 8 | index as u64;
+                let mut rng = Rng::new(seed);
+                let mut asm = Asm::new(CODE);
+                let garbage = (rng.next() as u32) & 0xFFFF_FF00;
+                asm.mov_imm32(RCX, garbage | u32::from(*count));
+                asm.raw(&[0xD2, 0xC0 | kind << 3 | reg]);
+                let masked = count & 31;
+                let mut defined = match masked {
+                    0 => ARITHMETIC_FLAGS,
+                    1 => ARITHMETIC_FLAGS & !AF,
+                    _ => ARITHMETIC_FLAGS & !(AF | OF),
+                };
+                if kind != 7 && masked >= 8 {
+                    defined &= !CF;
+                }
+                consumers(&mut asm, &mut rng, defined);
+                asm.hlt();
+                let name = format!("shift {kind} r8 high {reg} by {count:#x}, user {user}");
+                let result = if user {
+                    run_program_user(&name, seed, CODE, &asm.bytes, 1_000)
+                } else {
+                    run_program(&name, seed, CODE, &asm.bytes, 1_000)
+                };
+                match result {
+                    Ok(outcome) => {
+                        assert_eq!(outcome.report.exit, "Run(Halted)", "{name}");
+                        let in_code = outcome.stats.general_steps <= if user { 2 } else { 1 };
+                        assert_eq!(in_code, masked < 8, "{name}: {:?}", outcome.stats);
+                    }
+                    Err(message) => failures.push(message),
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "turbo mismatch in {} cases:\n{}",
+        failures.len(),
+        failures.join("\n\n")
+    );
+}
+
+#[test]
+fn narrow_shifts_by_cl_of_the_high_byte_registers_match_the_general_step() {
+    high_byte_shift_by_cl_cases(false);
+}
+
+/// S7-32 J1d: every budget inside a block with ROL/ROR r32/r64 by CL and 8/16-bit shifts by CL
+/// (their definedness is applied at run time, so a budget exit after them must not apply the
+/// composition before them again); at CPL0 or (`user`) on the CPL3 machine.
+fn every_budget_with_shifts_by_cl(user: bool) {
+    let pool: Vec<&Template> = ["alu_rr", "mov", "shift_cl", "shift_imm", "setcc"]
+        .iter()
+        .map(|name| template(name))
+        .collect();
+    let run = |name: &str, seed: u64, program: &[u8], budget: u64| {
+        if user {
+            run_program_user(name, seed, CODE, program, budget)
+        } else {
+            run_program(name, seed, CODE, program, budget)
+        }
+    };
+    let mut failures = Vec::new();
+    for seed in [0x5C1u64, 0x5C2] {
+        let program = sequence(CODE, seed, &pool);
+        let total = run("shift cl budget probe", seed, &program, 100_000)
+            .unwrap()
+            .retired;
+        for budget in 1..=total {
+            if let Err(message) = run(&format!("shift cl budget {budget}"), seed, &program, budget)
+            {
+                failures.push(message);
+                break;
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "turbo mismatch:\n{}",
+        failures.join("\n\n")
+    );
+}
+
+#[test]
+fn every_budget_inside_a_block_with_shifts_by_cl_matches_the_general_step() {
+    every_budget_with_shifts_by_cl(false);
+}
+
+/// S7-32 J1d (review B): an instruction that changes the definedness of the flags (XOR: AF
+/// undefined) right before a shift by CL of each new form (ROL/ROR r32/r64, SHL/SHR/SAR r8/r16,
+/// AH included) with counts 0, 1 and 5: the composition before the form is applied before the
+/// definedness the form decides at run time; in generated code. At CPL0 or (`user`) at CPL3.
+fn definedness_before_a_shift_by_cl_cases(user: bool) {
+    let forms: [(&str, &[u8]); 6] = [
+        ("rol edx, cl", &[0xD3, 0xC2]),
+        ("ror rax, cl", &[0x48, 0xD3, 0xC8]),
+        ("rol r9, cl", &[0x49, 0xD3, 0xC1]),
+        ("shl ah, cl", &[0xD2, 0xE4]),
+        ("sar dx, cl", &[0x66, 0xD3, 0xFA]),
+        ("shr r9b, cl", &[0x41, 0xD2, 0xE9]),
+    ];
+    let mut failures = Vec::new();
+    for (index, (form, bytes)) in forms.iter().enumerate() {
+        for count in [0u32, 1, 5] {
+            let mut asm = Asm::new(CODE);
+            asm.raw(&[0x31, 0xD8]); // xor eax, ebx
+            asm.mov_imm32(RCX, count);
+            asm.raw(bytes);
+            asm.hlt();
+            let name = format!("xor; {form} by {count}, user {user}");
+            let seed = index as u64 * 8 + u64::from(count);
+            let result = if user {
+                run_program_user(&name, seed, CODE, &asm.bytes, 1_000)
+            } else {
+                run_program(&name, seed, CODE, &asm.bytes, 1_000)
+            };
+            match result {
+                Ok(outcome) => {
+                    let steps = outcome.stats.general_steps;
+                    assert!(
+                        steps <= if user { 2 } else { 1 },
+                        "{name}: {:?}",
+                        outcome.stats
+                    );
+                    assert_eq!(
+                        outcome.report.rflags_defined & AF,
+                        0,
+                        "{name}: AF undefined after XOR"
+                    );
+                }
+                Err(message) => failures.push(message),
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "turbo mismatch in {} cases:\n{}",
+        failures.len(),
+        failures.join("\n\n")
+    );
+}
+
+#[test]
+fn the_definedness_before_a_shift_by_cl_is_applied_first() {
+    definedness_before_a_shift_by_cl_cases(false);
 }
 
 #[test]
@@ -5781,6 +6108,64 @@ fn an_external_interrupt_is_delivered_at_the_same_boundary() {
     }
 }
 
+/// S7-32 J1-B (ISSUE-741): RDTSC of generated code with the fast transition between RDTSC quanta
+/// at IF = 0 with vector 0x30 pending: the helper polls the first boundary of the new quantum;
+/// when the next instruction leaves before it (`mov rax, cr0`, no template), the run ends at that
+/// boundary and the loop polls it too — counted once, as the general step counts it (6 refusals:
+/// the boundaries before the six instructions); when templates follow, the run goes on. With and
+/// without the transition, every budget, every counter of the hook compared.
+#[test]
+fn rdtsc_with_the_fast_transition_counts_the_refusals_like_the_general_step() {
+    for (name, after_rdtsc) in [
+        ("a general step", &[0x0F, 0x20, 0xC0][..]),
+        ("templates", &[0x48, 0xFF, 0xC6][..]),
+    ] {
+        let mut asm = Asm::new(CODE);
+        asm.op(&[], 8, &[0xFF], 0, Rm::R(RDX), &[]);
+        asm.op(&[], 8, &[0xFF], 0, Rm::R(RSI), &[]);
+        asm.raw(&[0x0F, 0x31]);
+        asm.raw(after_rdtsc);
+        asm.op(&[], 8, &[0xFF], 0, Rm::R(RSI), &[]);
+        asm.hlt();
+        let program = asm.bytes;
+        for fast in [false, true] {
+            let prepare = |machine: &mut Machine| {
+                machine.code(CODE, &program);
+                randomize(machine, &mut Rng::new(1));
+                machine.idt();
+                machine.state.rflags &= !IF;
+                machine.fast_quantum = fast;
+                machine.irq = Some(TestIrq {
+                    source: TestSource {
+                        pending: Some(0x30),
+                        acknowledged: Vec::new(),
+                        line: DeviceLine::default(),
+                    },
+                    counters: Default::default(),
+                });
+            };
+            let label = format!("rdtsc then {name}, fast {fast}");
+            let whole = Case::new(label.clone(), 1, &prepare)
+                .program(&program)
+                .check();
+            let counters = whole.turbo.irq.as_ref().unwrap().counters;
+            assert_eq!(counters.irq_refused_masked, 6, "{label}: {counters:?}");
+            assert_eq!(
+                whole.stats.fast_transitions,
+                u64::from(fast),
+                "{label}: {:?}",
+                whole.stats
+            );
+            for budget in 1..=whole.retired {
+                Case::new(format!("{label}, budget {budget}"), 1, &prepare)
+                    .program(&program)
+                    .budget(budget)
+                    .check();
+            }
+        }
+    }
+}
+
 /// A random sequence on a new engine and on one reset from the pool: both agree with the general
 /// step, and the engine did the same work (a gap in `TurboEngine::reset` would show).
 #[test]
@@ -6917,3 +7302,7 @@ fn resume_user(machine: &mut Machine, rip: u64) {
 // cases and the templates above as they are.
 #[path = "tests_cpl3.rs"]
 mod cpl3;
+
+// The CR8 tests (S7-32 J1c): a child module, as the CPL3 tests.
+#[path = "tests_cr8.rs"]
+mod cr8;

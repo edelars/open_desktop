@@ -3437,6 +3437,9 @@ fn run_cpl0_set_loop_impl<
                     tsc_next: None,
                     fp: set.fp_state().map(std::cell::RefCell::as_ptr),
                     mmio: Some(mmio_ptr),
+                    // S7-32 J1c: the CR8 member's cell (the set loop always has a control policy,
+                    // so the general step admits `MOV CR8` exactly when the cell is there).
+                    cr8: set.cr8_tpr().map(|cell| cell as *const std::cell::Cell<u8>),
                 };
                 // In the STI shadow: one instruction, then the shadow clears (as after any
                 // retired instruction of the set loop).

@@ -744,6 +744,8 @@ fn a_cpl3_state_the_entry_refuses_leaves_the_engine_out() {
 /// rule (`CLI`, `STI`, `INVLPG`, `RDTSC`) and the REP strings of
 /// `od_isa::execute::cpl3_rep_string_form` (only those: `rep movsq` keeps its template); the variants
 /// are [`CPL3_EXCLUDED`]. No CPL3 template without a CPL0 one, none with CR0.AM and RFLAGS.AC.
+/// S7-32 J1c: `MOV r64, CR8` and `MOV CR8, r64` (class `Privileged`, no template family: their
+/// tests need the CR8 machine) are such operations too.
 #[test]
 fn cpl3_template_exclusions_are_the_forms_with_cpl0_rules() {
     use std::collections::BTreeSet;
@@ -777,10 +779,35 @@ fn cpl3_template_exclusions_are_the_forms_with_cpl0_rules() {
             }
         }
     }
-    let expected: BTreeSet<String> = ["Cli", "Invlpg", "Rdtsc", "RepMovs", "RepStos", "Sti"]
-        .into_iter()
-        .map(String::from)
-        .collect();
+    // S7-32 J1c: the CR8 forms (REX.R, with REX.B and REX.W too).
+    for bytes in [
+        &[0x44, 0x0F, 0x22, 0xC0][..],
+        &[0x4D, 0x0F, 0x22, 0xC6],
+        &[0x44, 0x0F, 0x20, 0xC1],
+        &[0x4D, 0x0F, 0x20, 0xC7],
+    ] {
+        let instruction = decode_all(CODE, bytes).unwrap()[0];
+        let at = hex(bytes);
+        assert!(jit::admitted(&instruction, CodeMode::Supervisor), "{at}");
+        assert!(!jit::admitted(&instruction, CodeMode::User), "{at}");
+        assert!(!jit::admitted(&instruction, CodeMode::UserNoCode), "{at}");
+        let name = format!("{:?}", instruction.operation);
+        let name = name.split(|c: char| !c.is_ascii_alphanumeric()).next();
+        operations.insert(name.unwrap().to_owned());
+    }
+    let expected: BTreeSet<String> = [
+        "Cli",
+        "Invlpg",
+        "ReadControl",
+        "Rdtsc",
+        "RepMovs",
+        "RepStos",
+        "Sti",
+        "WriteControl",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
     assert_eq!(operations, expected);
     let expected: BTreeSet<String> = CPL3_EXCLUDED.iter().map(|v| v.to_string()).collect();
     assert_eq!(variants, expected);
@@ -858,7 +885,26 @@ fn alu_memory_forms_match_the_general_step_at_cpl3() {
 
 #[test]
 fn shifts_and_rotates_match_the_general_step_at_cpl3() {
-    check_templates_user(&["shift_imm", "shift_cl", "shld"], 4, &[]);
+    let slow = shift_cl_slow();
+    let slow: Vec<&str> = slow.iter().map(String::as_str).collect();
+    check_templates_user(&["shift_imm", "shift_cl", "shld"], 4, &slow);
+}
+
+/// S7-32 J1d (review B): the high-byte shifts by CL, every budget with shifts by CL and the
+/// definedness before a shift by CL, at CPL3 (`ror rax, cl` and `rol edx, cl` are forms of ntdll).
+#[test]
+fn narrow_shifts_by_cl_of_the_high_byte_registers_match_the_general_step_at_cpl3() {
+    high_byte_shift_by_cl_cases(true);
+}
+
+#[test]
+fn every_budget_inside_a_block_with_shifts_by_cl_matches_the_general_step_at_cpl3() {
+    every_budget_with_shifts_by_cl(true);
+}
+
+#[test]
+fn the_definedness_before_a_shift_by_cl_is_applied_first_at_cpl3() {
+    definedness_before_a_shift_by_cl_cases(true);
 }
 
 #[test]

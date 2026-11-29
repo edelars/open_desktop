@@ -11673,3 +11673,93 @@ M3 Max (macOS 26.7.1, rustc 1.99.0), release без PGO; база — runner HEA
 - Чекбокс S7-32 «Принято после ревью» — координатор при коммите; коммит и Graphify — координатор.
 - Трасса Runtime Services после окна до EBS — срез J2 линии turbo ([ISSUE-739](../KNOWN_ISSUES.md#issue-739)); locality между командами прошивки — [ISSUE-740](../KNOWN_ISSUES.md#issue-740).
 - GUEST_REQUIREMENTS/SUPPORT_MATRIX не менялись: состав поддерживаемых гостей не изменился.
+
+### Срез J1-B S7-32: шаблоны turbo по профилю Windows — MOV CR8 и сдвиги по CL (2026-11-29)
+
+По плану `work/s7-32/jit/plan-jit.md` (не в Git; подсрезы J1c и J1d; поправки координатора §15 — один коммит J1-B после J1-A; вопросы раздела 14 — по рекомендациям) и [ADR-0022, «Дополнение S7-32, срез J1»](../decisions/ADR-0022-turbo-jit.md#дополнение-s7-32-срез-j1-2026-11-28-шаблоны-по-профилю-windows). **Отступление от `AGENTS.md`** («Правила для Claude»: код — Claude Sonnet `high`): код писал Claude Opus `high` по указанию пользователя от 2026-11-23. Фаза 1 (код, узкие тесты, инъекции) — в копии дерева `2de6d2d` (в main шла приёмка среза W), перенос в main — `git apply` diff копии после коммита W `f6db4c4`. Ревью — два независимых ревьюера (Claude Opus `high`, только чтение: A — J1c, B — J1d): оба «принять с правками», дефектов корректности нет; правки A (тесты сценариев CR8 рядом с RDTSC, записи с выходом следующей инструкции, подряд, после STI, вокруг записей в устройство; сравнение всех счётчиков хука; исправление `rdtsc_helper` — [ISSUE-741](../KNOWN_ISSUES.md#issue-741); комментарий о CR0/CR4 в `run`) и B (детерминированный тест определённости перед формой по CL, CF неопределён у SHL/SHR со счётом ≥ 8 в тесте старших байтов, `debug_assert` вида и ширины, зеркала тестов на CPL3, лишний бит `0x8` в маске определённости) внесены до проверок. Записи — [ISSUE-737](../KNOWN_ISSUES.md#issue-737) (закрыта), [ISSUE-741](../KNOWN_ISSUES.md#issue-741) (решена).
+
+**Что сделано.**
+- **J1c — MOV CR8** (ADR-0022, J1c): ячейка CR8 набора в прогоне (`RunEnv::cr8`, `TurboCtx::cr8`, `CTX_CR8` = 200, `CTX_CR8_HELPER` = 208), чтение из ячейки в коде, запись — сравнение в коде, при изменении `cr8_helper` с границей цикла внутри прогона; учёт отказов: запись — первая инструкция следующего сегмента, отказ опроса помощника отменяется. План требовал учёт «как у `rdtsc_helper`»; он считал отказ IF = 0 дважды, когда следующая инструкция выходит перед собой (нашёл случайный тест фазы 1: 8 против 7) — отступление от D7 записано. Тот же дефект `rdtsc_helper` на слитом переходе квантов (с `faeb449`, подтверждён тестом ревьюера: 7 против 6) исправлен тем же приёмом — ISSUE-741. `poll_pending_irq`, `deliver_pending_irq` и `Cr8TprLink` не менялись (в `irq_source.rs` — только комментарий), в цикле набора — одно поле `RunEnv`.
+- **J1d — сдвиги по CL** (ADR-0022, J1d): ROL/ROR r32/r64 (`rotate_by_cl`) и SHL/SHR/SAR r8/r16 с AH…BH (`narrow_shift_by_cl`, счёт ≥ ширины — общий шаг).
+- Изменены `crates/od-machine/src/turbo/{mod,jit,tests,tests_cpl3}.rs`, новый `turbo/tests_cr8.rs`, `paged_memory_adapter.rs` (поле `RunEnv`), `irq_source.rs` (комментарий), тесты `firmware_board.rs`; `od-isa` не тронут.
+
+**Тесты** (`turbo::` — 151 тест против 130 у J1-A; `od-machine --lib` — 2 857 за 131 с):
+
+| Тест | Что утверждает |
+|---|---|
+| `cr8::cr8_reads_and_writes_run_in_generated_code` | значения 0…15 и повтор, все свободные регистры с REX.B/REX.W и без: в коде (общий шаг — только `HLT`), TPR = последнее << 4 |
+| `cr8::lowering_cr8_releases_a_pending_vector_at_the_boundary_after` | 0x30 ожидает, CR8 = 15, IF = 1; понижение до 0, 2, 3 → 2, 15 → 9 → 3 → 2: доставка перед следующей инструкцией, каждый бюджет |
+| `cr8::cr8_writes_with_if_clear_count_the_refusals_like_the_general_step` | IF = 0, повышения и понижения: `irq_refused_masked` как у общего шага, каждый бюджет |
+| `cr8::a_cr8_write_after_a_tpr_write_through_the_device_clears_its_low_bits` | TPR 0x2B (ячейка 0x82) читается как 2; `mov cr8, 2` → TPR 0x20 |
+| `cr8::a_cr8_write_in_the_sti_shadow_and_at_the_end_of_the_budget` | повышение и понижение в тени STI (отказ тени 1, доставка), запись последней инструкцией бюджета (TPR после вызова) |
+| `cr8::an_invalid_cr8_value_and_a_set_without_the_member_go_to_the_general_step` | 16, 2⁶³, 0x1_0000_0003, 0xFF — `#GP(0)`; без члена — `Unsupported` |
+| `cr8::cr8_at_cpl3_is_a_general_protection_fault` | `#GP(0)` через RSP0, на CPL3 форм в плане нет |
+| `cr8::a_cr8_write_followed_by_an_instruction_that_leaves_before_it` | понижение при IF = 0, затем `mov cr8, 16` (`#GP`) или `mov rax, cr0`: 4 отказа, как у общего шага, каждый бюджет (ревью A, S2) |
+| `cr8::cr8_writes_back_to_back`, `cr8_writes_after_sti`, `cr8_writes_around_device_stores` | записи подряд (IF = 0/1, векторы классов 2 и 3), после STI, вокруг записей в устройство; каждый бюджет (ревью A, S3, S5, S6) |
+| `cr8::cr8_writes_next_to_rdtsc_with_and_without_the_fast_transition` | CR8 до и после трёх RDTSC, IF = 0/1, со слитым переходом квантов и без; каждый бюджет (ревью A, S4) |
+| `cr8::random_sequences_with_cr8_writes_match_the_general_step`, `cr8::every_budget_inside_a_block_with_cr8_writes_matches_the_general_step` | 32 последовательности шаблонов с записями и чтениями CR8 (любой TPR, векторы, IF), каждый бюджет трёх |
+| `rdtsc_with_the_fast_transition_counts_the_refusals_like_the_general_step` | ISSUE-741: `inc; inc; rdtsc; mov rax, cr0; inc; hlt` и вариант с шаблонами, IF = 0, 0x30: 6 отказов, со слитым переходом и без, каждый бюджет |
+| `cpl3::cpl3_template_exclusions_are_the_forms_with_cpl0_rules`, расширен | `ReadControl`/`WriteControl` — шаблоны CPL0 без CPL3 |
+| `shifts_and_rotates_match_the_general_step` (+ `_at_cpl3`) | семья `shift_cl` — 168 вариантов (категория 31), узкие со счётом ≥ ширины — общий шаг |
+| `narrow_shifts_by_cl_of_the_high_byte_registers_match_the_general_step` (+ `_at_cpl3`) | AH, CH, DH, BH × SHL/SHR/SAR × 9 счетов: в коде ⇔ счёт & 31 < 8 |
+| `every_budget_inside_a_block_with_shifts_by_cl_matches_the_general_step` (+ `_at_cpl3`) | каждый бюджет двух последовательностей |
+| `the_definedness_before_a_shift_by_cl_is_applied_first` (+ `_at_cpl3`) | XOR (AF неопределён) перед шестью формами по CL × счёты 0, 1, 5: в коде, AF неопределён (ревью B) |
+| `firmware_board::s7_32_cr8_holds_a_lapic_timer_vector_back_with_turbo_as_without`, `…_at_the_end_of_the_budget_and_after_a_tpr_write_with_turbo_as_without`, `…_raise_lower_loop_with_a_lapic_timer_matches_without_turbo` | плата Windows: turbo равен прогону без turbo; TPR 0x2B через MMIO; 2000 × (`mov cr8, 5; lock inc [m]; mov cr8, 0`) под периодическим таймером LAPIC — 10 доставок, 14 068 инструкций в коде, 1 общий шаг |
+
+Стенд: машина с членом CR8 (`Machine::cr8`), режим слитого перехода квантов (`Machine::fast_quantum`), сравнение **всех** счётчиков хука для всех дифференциальных тестов (прежние 141 тест с ним проходили до правки ревью A).
+
+**Инъекции** (`work/s7-32/jit/j1b/inj/` — фаза 1 в копии, `inj-main/` — после ревью в main; патч до, правка, тест, откат, сверка `git diff`):
+
+| Шаг | Инъекция | Поймал |
+|---|---|---|
+| J1c-1 | `ctx.cr8 = 0` | `cr8_reads_and_writes…` и ещё 4, в том числе плата |
+| J1c-2 | чтение без `and #0xf` | TPR 0x2B, плата с MMIO |
+| J1c-2 | без снятия определённости | 6 тестов |
+| J1c-3 (4) | запись ячейки без помощника | 8 тестов, 3 платы |
+| J1c-3 (5) | помощник без опроса | 8 тестов |
+| J1c-3 (6) | `hook.polled` не сбрасывается | **не поймана: эквивалентна исходному коду** (на той же границе ничего не меняется; ожидание плана неверно) |
+| J1c-3 (7) | `before + 1`; `seg_start = remaining − 1`; отказ опроса не отменяется | 10, 10 и 3 теста (последний — случайные последовательности и отказы) |
+| J1c-3 (8), (9) | `remaining <= 0`; без `lsr`/`cbnz` | крах на `debug_assert` помощника; повтор без assert — тест тени STI и `an_invalid_cr8_value…` |
+| исполнитель | неверный бюджет на выходе после записи; обращённая проверка «то же значение» | 6 и 10 тестов |
+| J1d-1…6 | CF ROL из старшего бита; OF определён при счёте > 1; маска 5 битов у 64-битного ROR; счёт ≥ ширины в коде; счёт 0 меняет флаги; SAR r8 без знака | `shifts_and_rotates…` (+ CPL3), старшие байты, каждый бюджет |
+| ревью A | прежний учёт `rdtsc_helper` | `rdtsc_with_the_fast_transition…` (7 отказов против 6) |
+| ревью B (B10, B11) | без применения накопленной определённости в узкой и вращающей формах | `the_definedness_before_a_shift_by_cl…` (+ CPL3) |
+
+**Проверки** (один раз на итоговом коде, `work/s7-32/jit/j1b/checks/`; runner `work/s7-32/jit/j1b/bin/od-runner-j1b`, SHA-256 `1a90f4cd…`):
+| # | Проверка | Результат |
+|---|---|---|
+| 1 | `cargo fmt --all -- --check`; `cargo check --workspace --all-targets --offline` | код 0 (7 с; 31 с; предупреждения — прежние, вне изменённых файлов) |
+| 2 | полные наборы (`run_checks.sh`): `od-isa` 7 205, `od-machine --lib` 2 857 (18 ignored), `od-runner` 1 133, `od-testkit`+`od-host`+`od-jit` 2 046, `od-x86-runner` 27 | все код 0; 185, 131, 791, 283, 13 с |
+| 3 | smoke прошивки (`tests/system/firmware_boot_smoke.py`) | код 0, 174 с |
+| 4 | golden G100 и G3200: turbo против `--no-turbo` runner J1-B | оба `GOLDEN: MATCH` |
+| 5 | S6-21 (`work/s7-32/r/lrun.sh`, эталон C2a) | семантических 0, статистических 0; `verify.txt` побайтно равен C2a |
+| 6 | K3200 | в замерах ниже |
+| 7 | W48-det, равенство с базой `f6db4c4` | все прогоны тайминга обеих сторон равны первому прогону базы: COM1, кадр, снимок останова, все 316 полей JSON (кроме путей вывода) |
+| 8 | W120-det, равенство с базой | то же, все 267 полей JSON; `irq_refused_masked` не изменился (на пути Windows нет слитого перехода квантов, ISSUE-741 его не касался); профиль J1-B равен базе |
+| 10 | `python3 tools/check_layout.py` | OK |
+| 11 | инъекции | таблица выше |
+
+**Профиль после** (W120-det, `--turbo-profile`, `work/s7-32/jit/j1b/prof/`): медленных выходов 298,9 → 136,9 млн (у базы J1 — 638,8 млн), прогонов 482,4 → 320,4 млн; время хоста после медленных выходов 182,5 с из 811,9 с у J1-A → 68,3 с из 491,7 с (13,9 %; доли, не замер). Формы J1-B из топа ушли (осталась `Shift mem 4 [d3]`, 0,5 %). Вверху: HLT 11,8 %, REP STOSB на CPL3 8,2 %, MOV r8, gs:[…] 5,5 %, LDMXCSR 5,4 %, `MovGsLoad` CPL3 5,0 %, IRETQ 5,0 %, STMXCSR 4,3 %, CETNOP 3,8 %, BT/CMP с GS, SWAPGS — вход J2 (J2c, J2d) и C2b ADR-0023 (`work/s7-32/jit/j1b/prof-top.txt`).
+
+**Замеры** (12.2): M3 Max (macOS 26.7.1), release без PGO; база — runner HEAD `f6db4c4` (J1-A + срез W; `od-runner-base`, SHA-256 `880f5a3a…`), новая — J1-B (`od-runner-j1b`, `1a90f4cd…`); `sudo nice -n -5 sudo -u "$USER" sh work/s7-32/jit/r/timing.sh` (итоговое nice −5), защита перед каждым прогоном (load за 1 мин 2,00–2,84, нет `od-runner`, `rustc`/`cargo` и процессов > 20 % CPU, кроме `node`), стороны чередуются; Windows — без `--tpm`, с `--turbo-stats` и `/usr/bin/time -l` (`work/s7-32/jit/j1b/timing/`, сводка `work/s7-32/jit/j1b/timing-summary.txt`).
+
+| | База: медиана (мин–макс) | J1-B: медиана (мин–макс) | Итог |
+|---|---|---|---|
+| W120-det (1,2·10¹¹), с | 550 (548–552) | **469 (468–474)** | ×1,17 (−14,7 %), интервалы не пересекаются |
+| W48-det (4,8·10¹⁰), с | 77 (76–78) | **67 (66–68)** | ×1,15 (−13,0 %), интервалы не пересекаются |
+| K3200, млн инстр./с (2 раунда × 3) | 904,0 (896,5–912,0) | 912,8 (906,0–932,1) | интервалы пересекаются — регрессии нет |
+| K3200, инстр. хоста на гостевую | 18,23 (18,22–18,23) | 18,15 (18,14–18,16) | −0,4 % |
+| пиковый след памяти W120-det, МБ | 4 869,7–4 871,2 | 4 870,5–4 871,3 | без изменения |
+
+`TurboStats` равны между повторами каждой стороны; у базы они совпадают с J1-A побайтно (срез W путь turbo W120-det не изменил). W120-det: медленных выходов 298,9 → 136,9 млн, общих шагов 299,0 → 137,0 млн, `cpl3_runs` 73,1 → 58,0 млн; W48-det: прогонов 53,6 → 33,1 млн, медленных выходов 33,5 → 13,0 млн. Пик RSS K3200 — 382,5–383,0 МБ у обеих сторон.
+
+**Отступления от плана.**
+- Учёт отказов `cr8_helper` — не «дословно как `rdtsc_helper`» (D7): прежний учёт давал двойной отказ; запасной вариант (а′) не понадобился.
+- Тесты CR8 — в отдельном `tests_cr8.rs`; окна MMIO LAPIC в машине тестов нет: TPR через устройство в тестах turbo задаётся до вызова, через настоящий MMIO — в тесте платы. В тесте платы с циклом CR8 = 5, а не 2 (вектор 0x40 класса 4 при CR8 = 2 не задерживается); обработчик возвращается без IRETQ.
+- Формы CR8 закреплены в тесте исключений CPL3 байтами, а не семьёй `TEMPLATES` (семье нужна машина с членом CR8).
+- Сверх плана: исправление `rdtsc_helper` (ISSUE-741, решение координатора), сравнение всех счётчиков хука и режим слитого перехода квантов в стенде.
+- Фаза 1 — в копии дерева, перенос в main — `git apply` после коммита среза W.
+
+**Ограничения и что осталось.** Формы по профилю после J1 — у каждой свой механизм (база FS/GS в адресе, MXCSR, CETNOP, HLT, REP STOSB на CPL3, IRETQ/SWAPGS) — J2 и C2b ADR-0023; не-шаблонные издержки J1-0-5 — J2. Атомарность LOCK-шаблонов — один vCPU turbo (J1b, D4).
+
+**Не сделано.** Коммит и Graphify — координатор.
