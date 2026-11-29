@@ -11857,6 +11857,21 @@ mod tests {
             0x00, 0x00, 0x08, 0xf5, 0xca, 0x92, 0xf9, 0x10, 0xbd, 0x21, 0x02, 0x00, 0x00, 0x00,
             0x00, 0x00, 0x00, 0x00, 0x80, 0x4d, 0x19, 0xf1, 0xff, 0xff, 0xff, 0xff,
         ];
+        const SHUTDOWN_REQUEST: &[u8] = &[
+            0x4f, 0x44, 0x41, 0x47, 0x01, 0x00, 0x20, 0x00, 0x02, 0x00, 0x00, 0x00, 0x08, 0x00,
+            0x00, 0x00, 0x63, 0x21, 0x63, 0x54, 0x9e, 0xc0, 0xc1, 0xa4, 0x90, 0x5f, 0x01, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        const SHUTDOWN_ACK: &[u8] = &[
+            0x4f, 0x44, 0x41, 0x47, 0x01, 0x00, 0x21, 0x00, 0x02, 0x00, 0x00, 0x00, 0x08, 0x00,
+            0x00, 0x00, 0x69, 0xdf, 0x22, 0x65, 0x28, 0xe1, 0x95, 0x51, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        const SHUTDOWN_DONE: &[u8] = &[
+            0x4f, 0x44, 0x41, 0x47, 0x01, 0x00, 0x22, 0x00, 0x02, 0x00, 0x00, 0x00, 0x08, 0x00,
+            0x00, 0x00, 0xf7, 0xdf, 0x88, 0xa9, 0x9c, 0x88, 0x51, 0xb6, 0x01, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
 
         let config = FirmwareBoardConfig {
             agent_channel: true,
@@ -11896,8 +11911,35 @@ mod tests {
             }
         }
 
-        let mut halted = false;
         let mut guest_output = Vec::new();
+        let mut shutdown_injected = false;
+        for _ in 0..512 {
+            let report = board.run_boot(64).unwrap();
+            assert!(report.com1.is_empty(), "probe must not write COM1");
+            retired += report.retired;
+            assert_eq!(report.exit, PagedProbeExit::BudgetExhausted);
+            let mut bytes = [0; 64];
+            let count = channel.read_from_guest(&mut bytes);
+            guest_output.extend_from_slice(&bytes[..count]);
+            if guest_output.ends_with(TIME_SYNC_ACK) {
+                assert_eq!(
+                    guest_output, TIME_SYNC_ACK,
+                    "no unexpected guest frame before shutdown"
+                );
+                assert_eq!(
+                    channel.write_to_guest(SHUTDOWN_REQUEST),
+                    SHUTDOWN_REQUEST.len()
+                );
+                shutdown_injected = true;
+                break;
+            }
+        }
+        assert!(
+            shutdown_injected,
+            "guest did not emit TIME_SYNC_ACK before host shutdown request"
+        );
+
+        let mut halted = false;
         for _ in 0..512 {
             let report = board.run_boot(64).unwrap();
             assert!(report.com1.is_empty(), "probe must not write COM1");
@@ -11916,12 +11958,15 @@ mod tests {
         }
         assert!(halted, "probe did not reach HLT within bounded quanta");
         assert!(retired > 0, "the CPU must retire guest instructions");
+        let mut expected_output = TIME_SYNC_ACK.to_vec();
+        expected_output.extend_from_slice(SHUTDOWN_ACK);
+        expected_output.extend_from_slice(SHUTDOWN_DONE);
         assert_eq!(
-            guest_output, TIME_SYNC_ACK,
-            "guest must ACK seq 1 through COM2"
+            guest_output, expected_output,
+            "guest must emit exact ACK then DONE frames"
         );
 
-        let mut stored = [0; 0x60];
+        let mut stored = [0; 0x68];
         board
             .bus_mut()
             .read_flat_bytes(GuestPhysicalAddress::new(GUEST_DATA + 0x80), &mut stored)
@@ -11934,14 +11979,19 @@ mod tests {
         assert_eq!(&stored[0x10..0x28], &CAPABILITIES[24..48]);
         assert_eq!(&stored[0x30..0x48], &TIME_SYNC[24..48]);
         assert_eq!(&stored[0x50..0x60], &TIME_SYNC_ACK[24..40]);
+        assert_eq!(
+            &stored[0x60..0x68],
+            &SHUTDOWN_REQUEST[24..32],
+            "guest stores validated shutdown timeout and reserved fields"
+        );
 
         assert_eq!(
             channel.stats().rx_bytes_delivered,
-            (CAPABILITIES.len() + TIME_SYNC.len()) as u64
+            (CAPABILITIES.len() + TIME_SYNC.len() + SHUTDOWN_REQUEST.len()) as u64
         );
         assert_eq!(
             channel.stats().tx_bytes_accepted,
-            (HELLO.len() + TIME_SYNC_ACK.len()) as u64
+            (HELLO.len() + TIME_SYNC_ACK.len() + SHUTDOWN_ACK.len() + SHUTDOWN_DONE.len()) as u64
         );
         assert!(board.uart().received_byte().is_none());
 
@@ -11952,7 +12002,7 @@ mod tests {
         assert_eq!(channel.read_from_guest(&mut stale), 0);
         assert_eq!(
             channel.stats().tx_bytes_accepted,
-            (HELLO.len() + TIME_SYNC_ACK.len()) as u64
+            (HELLO.len() + TIME_SYNC_ACK.len() + SHUTDOWN_ACK.len() + SHUTDOWN_DONE.len()) as u64
         );
     }
 

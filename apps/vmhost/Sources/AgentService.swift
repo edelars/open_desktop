@@ -153,6 +153,9 @@ struct AgentServiceCounters: Equatable {
     var lastTimeSyncStatus: UInt32?
     var lastTimeSyncOffsetNs: Int64 = 0
     var shutdownRequestsSent: UInt64 = 0
+    var shutdownAcksAccepted: UInt64 = 0
+    var shutdownDoneAccepted: UInt64 = 0
+    var lastShutdownSeq: UInt32?
     var unmatchedReplies: UInt64 = 0
 }
 
@@ -259,6 +262,7 @@ final class AgentService: GuestAgentLink {
         let seq = takeSeq()
         shutdown = ShutdownWait(seq: seq, ackDeadlineNs: now + Self.replyTimeoutNs,
                                 doneDeadlineNs: now + UInt64(configuration.shutdownTimeoutMs) * 1_000_000)
+        counters.lastShutdownSeq = seq
         deferring { try sendShutdownRequest(seq: seq) }
     }
 
@@ -498,6 +502,7 @@ final class AgentService: GuestAgentLink {
         case 0, 3: // accepted, or a shutdown is already going on: wait for DONE
             wait.acked = true
             shutdown = wait
+            counters.shutdownAcksAccepted += 1
         default: // 1 no privilege, 2 OS error, 4 disabled
             shutdown = nil
             outcomes.append(.refused(ackStatus: status, osError: frame.payload.readLE(UInt32.self, at: 4)))
@@ -515,6 +520,7 @@ final class AgentService: GuestAgentLink {
         }
         // DONE ends the wait even when its ACK was lost.
         shutdown = nil
+        counters.shutdownDoneAccepted += 1
         outcomes.append(.done)
     }
 

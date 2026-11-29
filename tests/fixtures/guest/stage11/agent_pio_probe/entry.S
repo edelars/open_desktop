@@ -203,10 +203,105 @@ caps_accepted:
     movl $0, 4(%rdi)
     movabsq $-250000000, %rax
     movq %rax, 8(%rdi)
+
+    /* Wait for normative SHUTDOWN_REQUEST(seq=2), validate its complete frame and payload. */
+    movabsq $0x00800000, %r14
+    movq %r14, %rdi
+    movl $32, %ecx
+    call read_uart_bytes
+    movq %r14, %rdi
+    movl $0x20, %r9d
+    movl $2, %r10d
+    movl $8, %r11d
+    call validate_frame
+    testl %eax, %eax
+    jz invalid_shutdown
+    cmpl $1000, 24(%r14)
+    jb invalid_shutdown
+    cmpl $3600000, 24(%r14)
+    ja invalid_shutdown
+    cmpl $0, 28(%r14)
+    jne invalid_shutdown
+
+    /* Retain validated request fields; the host timeout is advisory in this OS-free probe. */
+    movabsq $0x008000e0, %rdi
+    movq 24(%r14), %rax
+    movq %rax, (%rdi)
+
+    /* Normative SHUTDOWN_ACK(status=accepted) and SHUTDOWN_DONE(phase=1), both echo seq 2. */
+    movw $0x2f8, %dx
+    SEND_BYTE 0x4f
+    SEND_BYTE 0x44
+    SEND_BYTE 0x41
+    SEND_BYTE 0x47
+    SEND_BYTE 0x01
+    SEND_BYTE 0x00
+    SEND_BYTE 0x21
+    SEND_BYTE 0x00
+    SEND_BYTE 0x02
+    SEND_BYTE 0x00
+    SEND_BYTE 0x00
+    SEND_BYTE 0x00
+    SEND_BYTE 0x08
+    SEND_BYTE 0x00
+    SEND_BYTE 0x00
+    SEND_BYTE 0x00
+    SEND_BYTE 0x69
+    SEND_BYTE 0xdf
+    SEND_BYTE 0x22
+    SEND_BYTE 0x65
+    SEND_BYTE 0x28
+    SEND_BYTE 0xe1
+    SEND_BYTE 0x95
+    SEND_BYTE 0x51
+    SEND_BYTE 0x00
+    SEND_BYTE 0x00
+    SEND_BYTE 0x00
+    SEND_BYTE 0x00
+    SEND_BYTE 0x00
+    SEND_BYTE 0x00
+    SEND_BYTE 0x00
+    SEND_BYTE 0x00
+    SEND_BYTE 0x4f
+    SEND_BYTE 0x44
+    SEND_BYTE 0x41
+    SEND_BYTE 0x47
+    SEND_BYTE 0x01
+    SEND_BYTE 0x00
+    SEND_BYTE 0x22
+    SEND_BYTE 0x00
+    SEND_BYTE 0x02
+    SEND_BYTE 0x00
+    SEND_BYTE 0x00
+    SEND_BYTE 0x00
+    SEND_BYTE 0x08
+    SEND_BYTE 0x00
+    SEND_BYTE 0x00
+    SEND_BYTE 0x00
+    SEND_BYTE 0xf7
+    SEND_BYTE 0xdf
+    SEND_BYTE 0x88
+    SEND_BYTE 0xa9
+    SEND_BYTE 0x9c
+    SEND_BYTE 0x88
+    SEND_BYTE 0x51
+    SEND_BYTE 0xb6
+    SEND_BYTE 0x01
+    SEND_BYTE 0x00
+    SEND_BYTE 0x00
+    SEND_BYTE 0x00
+    SEND_BYTE 0x00
+    SEND_BYTE 0x00
+    SEND_BYTE 0x00
+    SEND_BYTE 0x00
     hlt
 
 invalid_time_sync:
     /* Invalid input is terminal in this exact test fixture; no success ACK is emitted. */
+    hlt
+
+invalid_shutdown:
+    /* Invalid request is terminal; no success ACK/DONE is emitted. */
     hlt
 
 /* Receive exactly ECX bytes by polling the UART line status register. */

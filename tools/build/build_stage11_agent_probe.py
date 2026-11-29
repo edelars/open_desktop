@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the freestanding Stage 11 COM2 HELLO/CAPABILITIES PIO fixture."""
+"""Build the freestanding Stage 11 COM2 HELLO/CAPABILITIES/TIME_SYNC/SHUTDOWN PIO fixture."""
 
 from __future__ import annotations
 
@@ -150,11 +150,11 @@ def main() -> int:
     image_path.write_bytes(image)
 
     manifest = {
-        "schema": "stage11-agent-caps-timesync-ack-pio-v1",
+        "schema": "stage11-agent-caps-timesync-shutdown-pio-v1",
         "source_revision": run(["git", "rev-parse", "HEAD"], env).strip(),
         "generator": "tools/build/build_stage11_agent_probe.py",
         "generation_command": "python3 tools/build/build_stage11_agent_probe.py --install-fixture",
-        "profile": "COM2 PIO HELLO; reject bad-CRC and invalid CAPABILITIES; validate/store CAPABILITIES and TIME_SYNC; send TIME_SYNC_ACK seq 1; HLT",
+        "profile": "COM2 PIO HELLO; reject bad-CRC and invalid CAPABILITIES; validate/store CAPABILITIES and TIME_SYNC; send TIME_SYNC_ACK seq 1; validate SHUTDOWN_REQUEST seq 2 and host_timeout_ms; send SHUTDOWN_ACK then SHUTDOWN_DONE seq 2; HLT",
         "target": "x86_64-unknown-none-elf, Long64 CPL0 firmware-board entry",
         "generation_parameters": {
             "assembly_source": "tests/fixtures/guest/stage11/agent_pio_probe/entry.S",
@@ -225,13 +225,36 @@ def main() -> int:
                 "reason": 1,
                 "reserved": 0,
             },
+            "shutdown_request": {
+                "type": "SHUTDOWN_REQUEST",
+                "seq": 2,
+                "host_timeout_ms": 90000,
+                "reserved": 0,
+            },
+            "shutdown_ack": {
+                "type": "SHUTDOWN_ACK",
+                "seq": 2,
+                "status": 0,
+                "reserved": 0,
+                "os_error": 0,
+                "claims_os_shutdown": False,
+            },
+            "shutdown_done": {
+                "type": "SHUTDOWN_DONE",
+                "seq": 2,
+                "phase": 1,
+                "reserved": 0,
+                "claims_os_shutdown": False,
+            },
+            "shutdown_request_ram_record": "0x008000e0 (validated host_timeout_ms and reserved)",
             "rust_board_host_injection_order": [
                 "CAPABILITIES bad payload CRC",
                 "CAPABILITIES enabled_bits outside HELLO mask, valid CRCs",
                 "valid CAPABILITIES",
                 "TIME_SYNC",
+                "SHUTDOWN_REQUEST",
             ],
-            "rust_board_host_injection_bytes": 192,
+            "rust_board_host_injection_bytes": 224,
             "swift_host_path": "production AgentService through session-owned COM2 in one engine display session",
             "uart": "COM2 0x2f8..0x2ff, polling LSR at 0x2fd, 8N1 divisor 1",
         },

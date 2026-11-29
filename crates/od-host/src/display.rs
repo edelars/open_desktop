@@ -1439,7 +1439,7 @@ mod tests {
     }
 
     #[test]
-    fn stage11_agent_probe_profile_validates_caps_and_acknowledges_time_sync_over_com2() {
+    fn stage11_agent_probe_profile_completes_caps_time_sync_and_shutdown_over_com2() {
         const HELLO: &[u8] = &[
             0x4f, 0x44, 0x41, 0x47, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x17, 0x00,
             0x00, 0x00, 0x84, 0xa3, 0xa0, 0x7f, 0xe5, 0x63, 0xdd, 0xc3, 0x01, 0x00, 0x01, 0x00,
@@ -1469,6 +1469,21 @@ mod tests {
             0x00, 0x00, 0x08, 0xf5, 0xca, 0x92, 0xf9, 0x10, 0xbd, 0x21, 0x02, 0x00, 0x00, 0x00,
             0x00, 0x00, 0x00, 0x00, 0x80, 0x4d, 0x19, 0xf1, 0xff, 0xff, 0xff, 0xff,
         ];
+        const SHUTDOWN_REQUEST: &[u8] = &[
+            0x4f, 0x44, 0x41, 0x47, 0x01, 0x00, 0x20, 0x00, 0x02, 0x00, 0x00, 0x00, 0x08, 0x00,
+            0x00, 0x00, 0x63, 0x21, 0x63, 0x54, 0x9e, 0xc0, 0xc1, 0xa4, 0x90, 0x5f, 0x01, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        const SHUTDOWN_ACK: &[u8] = &[
+            0x4f, 0x44, 0x41, 0x47, 0x01, 0x00, 0x21, 0x00, 0x02, 0x00, 0x00, 0x00, 0x08, 0x00,
+            0x00, 0x00, 0x69, 0xdf, 0x22, 0x65, 0x28, 0xe1, 0x95, 0x51, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        const SHUTDOWN_DONE: &[u8] = &[
+            0x4f, 0x44, 0x41, 0x47, 0x01, 0x00, 0x22, 0x00, 0x02, 0x00, 0x00, 0x00, 0x08, 0x00,
+            0x00, 0x00, 0xf7, 0xdf, 0x88, 0xa9, 0x9c, 0x88, 0x51, 0xb6, 0x01, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
 
         let mut bad_crc_capabilities = CAPABILITIES.to_vec();
         bad_crc_capabilities[28] ^= 1;
@@ -1477,6 +1492,7 @@ mod tests {
         incoming.extend_from_slice(INVALID_CAPABILITIES);
         incoming.extend_from_slice(CAPABILITIES);
         incoming.extend_from_slice(TIME_SYNC);
+        incoming.extend_from_slice(SHUTDOWN_REQUEST);
 
         let mut session = null_mut();
         assert_eq!(
@@ -1567,11 +1583,14 @@ mod tests {
         }
         assert!(
             halted,
-            "guest did not validate CAPS, process TIME_SYNC, and halt"
+            "guest did not complete CAPS, TIME_SYNC, and SHUTDOWN dialogue"
         );
+        let mut expected_guest_output = TIME_SYNC_ACK.to_vec();
+        expected_guest_output.extend_from_slice(SHUTDOWN_ACK);
+        expected_guest_output.extend_from_slice(SHUTDOWN_DONE);
         assert_eq!(
-            guest_output, TIME_SYNC_ACK,
-            "guest must emit normative ACK seq 1"
+            guest_output, expected_guest_output,
+            "guest must emit normative ACK, then DONE"
         );
         assert_eq!(
             unsafe { od_display_session_step(session, 64, &mut report) },
@@ -1593,7 +1612,7 @@ mod tests {
         );
         assert_eq!(trailing_len, 0, "halted guest must not emit stale bytes");
 
-        let mut ram = [0u8; 0x60];
+        let mut ram = [0u8; 0x68];
         assert_eq!(
             with_session(session, |session| {
                 for (index, byte) in ram.iter_mut().enumerate() {
@@ -1626,6 +1645,11 @@ mod tests {
             "host clock data is stored at GPA 0x008000b0 without setting OS time"
         );
         assert_eq!(&ram[0x50..0x60], &TIME_SYNC_ACK[24..40]);
+        assert_eq!(
+            &ram[0x60..0x68],
+            &SHUTDOWN_REQUEST[24..32],
+            "validated SHUTDOWN_REQUEST timeout and reserved fields are retained"
+        );
 
         assert_eq!(
             unsafe { crate::agent_abi_v1::od_agent_channel_release_v1(channel) },
