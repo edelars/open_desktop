@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the tiny freestanding Stage 11 COM2 PIO guest-code fixture."""
+"""Build the freestanding Stage 11 COM2 HELLO/CAPABILITIES PIO fixture."""
 
 from __future__ import annotations
 
@@ -121,15 +121,15 @@ def main() -> int:
     )
     run([str(objcopy), "-O", "binary", str(elf_path), str(binary_path)], env)
     binary = binary_path.read_bytes()
-    if not binary or binary[-1] != 0xF4 or b"\xec" not in binary or b"\xee" not in binary:
-        raise BuildError("generated code must contain IN AL,DX, OUT DX,AL, and end in HLT")
+    if not binary or 0xF4 not in binary or b"\xec" not in binary or b"\xee" not in binary:
+        raise BuildError("generated code must contain IN AL,DX, OUT DX,AL, and HLT")
 
     manifest = {
-        "schema": "stage11-agent-pio-probe-v1",
+        "schema": "stage11-agent-hello-caps-pio-v1",
         "source_revision": run(["git", "rev-parse", "HEAD"], env).strip(),
         "generator": "tools/build/build_stage11_agent_probe.py",
         "generation_command": "python3 tools/build/build_stage11_agent_probe.py --install-fixture",
-        "profile": "COM2 polling PIO exchange: receive two bytes, store, transmit OK, HLT",
+        "profile": "COM2 polling PIO protocol exchange: transmit HELLO seq 1, receive CAPABILITIES seq 1, store, HLT",
         "target": "x86_64-unknown-none-elf, Long64 CPL0 firmware-board entry",
         "generation_parameters": {
             "assembly_source": "tests/fixtures/guest/stage11/agent_pio_probe/entry.S",
@@ -143,9 +143,27 @@ def main() -> int:
             ],
             "linker_flags": ["-m elf_x86_64", "--build-id=none"],
             "objcopy_format": "binary",
-            "host_to_guest_ascii": "hi",
-            "guest_to_host_ascii": "OK",
+            "hello_frame": {
+                "type": "HELLO",
+                "seq": 1,
+                "proto_min": 1,
+                "proto_max": 1,
+                "capability_bits": 15,
+                "max_payload": 61440,
+                "os_kind": 2,
+                "build": "probe-1",
+            },
+            "host_response_frame": {
+                "type": "CAPABILITIES",
+                "seq": 1,
+                "selected_version": 1,
+                "enabled_bits": 12,
+                "max_payload": 61440,
+                "time_sync_period_s": 60,
+                "host_session_id": "0x1122334455667788",
+            },
             "guest_store_gpa": "0x00800000",
+            "host_response_delivery_chunk_bytes": 5,
             "uart": "COM2 0x2f8..0x2ff, polling LSR at 0x2fd, 8N1 divisor 1",
         },
         "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),

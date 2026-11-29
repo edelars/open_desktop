@@ -11827,13 +11827,25 @@ mod tests {
         assert!(board.uart().received_byte().is_none());
     }
 
-    /// S11-23: real guest CPU IN/OUT instructions exchange bytes through the opt-in COM2 channel.
+    /// S11-23: the guest CPU sends HELLO and receives CAPABILITIES as v1 frames through COM2.
     #[test]
-    fn guest_cpu_pio_exchanges_bytes_through_the_com2_agent_channel() {
+    fn guest_cpu_pio_exchanges_hello_and_capabilities_frames_through_com2() {
         const GUEST_DATA: u64 = 0x0080_0000;
         const CODE: &[u8] = include_bytes!(
             "../../../tests/fixtures/guest/stage11/agent_pio_probe/agent_pio_probe.bin"
         );
+        const HELLO: &[u8] = &[
+            0x4f, 0x44, 0x41, 0x47, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x17, 0x00,
+            0x00, 0x00, 0x84, 0xa3, 0xa0, 0x7f, 0xe5, 0x63, 0xdd, 0xc3, 0x01, 0x00, 0x01, 0x00,
+            0x0f, 0x00, 0x00, 0x00, 0x00, 0xf0, 0x00, 0x00, 0x02, 0x00, 0x07, 0x00, 0x70, 0x72,
+            0x6f, 0x62, 0x65, 0x2d, 0x31,
+        ];
+        const CAPABILITIES: &[u8] = &[
+            0x4f, 0x44, 0x41, 0x47, 0x01, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x00, 0x18, 0x00,
+            0x00, 0x00, 0x39, 0xed, 0x3c, 0xd0, 0x70, 0x19, 0x1d, 0x68, 0x01, 0x00, 0x00, 0x00,
+            0x0c, 0x00, 0x00, 0x00, 0x00, 0xf0, 0x00, 0x00, 0x3c, 0x00, 0x00, 0x00, 0x88, 0x77,
+            0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
+        ];
 
         let config = FirmwareBoardConfig {
             agent_channel: true,
@@ -11841,45 +11853,76 @@ mod tests {
         };
         let mut board = load_firmware_image(&minor17_image(CODE), &config).unwrap();
         let channel = board.agent_channel().expect("the opt-in COM2 channel");
-        assert_eq!(channel.write_to_guest(b"hi"), 2);
 
         let mut retired = 0;
+        let mut guest_hello = Vec::new();
+        for _ in 0..128 {
+            let report = board.run_boot(8).unwrap();
+            assert!(report.com1.is_empty(), "probe must not write COM1");
+            retired += report.retired;
+            assert_eq!(report.exit, PagedProbeExit::BudgetExhausted);
+            let mut bytes = [0; 64];
+            let count = channel.read_from_guest(&mut bytes);
+            guest_hello.extend_from_slice(&bytes[..count]);
+            if guest_hello.len() >= HELLO.len() {
+                break;
+            }
+        }
+        assert_eq!(
+            guest_hello, HELLO,
+            "guest CPU must emit the exact HELLO frame"
+        );
+        assert!(retired > 0, "the CPU must retire guest instructions");
+
+        // The guest waits for a host response after HELLO. Split the CAPS frame across writes and
+        // CPU quanta to exercise the UART byte stream rather than a message-oriented shortcut.
+        let waiting = board.run_boot(8).unwrap();
+        assert_eq!(waiting.exit, PagedProbeExit::BudgetExhausted);
+        for chunk in CAPABILITIES.chunks(5) {
+            assert_eq!(channel.write_to_guest(chunk), chunk.len());
+            let report = board.run_boot(16).unwrap();
+            assert!(report.com1.is_empty(), "probe must not write COM1");
+            assert_eq!(report.exit, PagedProbeExit::BudgetExhausted);
+            retired += report.retired;
+        }
+
         let mut halted = false;
-        for _ in 0..64 {
+        for _ in 0..128 {
             let report = board.run_boot(16).unwrap();
             assert!(report.com1.is_empty(), "probe must not write COM1");
             retired += report.retired;
-            match report.exit {
-                PagedProbeExit::Halted => {
-                    halted = true;
-                    break;
-                }
-                PagedProbeExit::BudgetExhausted => {}
-                other => panic!("unexpected probe exit: {other:?}"),
+            if report.exit == PagedProbeExit::Halted {
+                halted = true;
+                break;
             }
+            assert_eq!(report.exit, PagedProbeExit::BudgetExhausted);
         }
         assert!(halted, "probe did not reach HLT within bounded quanta");
         assert!(retired > 0, "the CPU must retire guest instructions");
 
-        let mut stored = [0; 2];
+        let mut stored = [0; 48];
         board
             .bus_mut()
             .read_flat_bytes(GuestPhysicalAddress::new(GUEST_DATA), &mut stored)
             .unwrap();
-        assert_eq!(&stored, b"hi");
+        assert_eq!(
+            &stored, CAPABILITIES,
+            "guest CPU must receive the exact CAPS frame"
+        );
 
-        let mut response = [0; 4];
-        assert_eq!(channel.read_from_guest(&mut response), 2);
-        assert_eq!(&response[..2], b"OK");
-        assert_eq!(channel.stats().rx_bytes_delivered, 2);
-        assert_eq!(channel.stats().tx_bytes_accepted, 2);
+        assert_eq!(
+            channel.stats().rx_bytes_delivered,
+            CAPABILITIES.len() as u64
+        );
+        assert_eq!(channel.stats().tx_bytes_accepted, HELLO.len() as u64);
         assert!(board.uart().received_byte().is_none());
 
         let after_halt = board.run_boot(16).unwrap();
         assert_eq!(after_halt.exit, PagedProbeExit::Halted);
         assert!(after_halt.com1.is_empty());
-        assert_eq!(channel.read_from_guest(&mut response), 0);
-        assert_eq!(channel.stats().tx_bytes_accepted, 2);
+        let mut stale = [0; 64];
+        assert_eq!(channel.read_from_guest(&mut stale), 0);
+        assert_eq!(channel.stats().tx_bytes_accepted, HELLO.len() as u64);
     }
 
     /// S11-21: the board's loop cycle (`pump_uart_transmit`) pumps the agent channel and samples
