@@ -82,6 +82,14 @@ package final class MetalPresenter {
     /// Counters for tests and reports: frame texture uploads and cursor texture uploads.
     package private(set) var frameUploadCount = 0
     package private(set) var cursorUploadCount = 0
+#if DEBUG
+    /// DEBUG-only assertion seam for native AppKit resize tests; this is not part of presentation behavior.
+    package var testShownGeneration: UInt64? {
+        lock.lock()
+        defer { lock.unlock() }
+        return shownGeneration
+    }
+#endif
     /// Test-only S10-10 observation; installed only by the opt-in benchmark viewer.
     package var benchmarkPresented: ((UInt64, UInt64, UInt64, UInt64) -> Void)?
     private var shownGeneration: UInt64?

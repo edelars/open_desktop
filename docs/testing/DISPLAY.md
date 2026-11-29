@@ -59,6 +59,12 @@ python3 tests/system/display_failure_smoke.py apps/.build/debug/open-desktop-dis
 
 ## 5. Ограничения методики
 
+### S10-11: дополнительная opt-in проверка изменения размера в AppKit
+
+`OD_S10_11_NATIVE_RESIZE=1 swift test --package-path apps --filter DisplayWindowResizeXCTests` явно включает тест, который использует реальные `DisplayWindow`, `CAMetalLayer` и `MetalPresenter` в основном цикле AppKit. Без этой переменной он пропускается, не открывая окно. Тест программно меняет размер содержимого окна между нечётными и чётными размерами в точках, сверяет фактические логические границы и физический drawable с `bounds × backingScaleFactor`, проверяет поля `.fit`, байты обрезки `.pixelExact`, сохранение generation/hash кадра и перерисовку после смены режима. Пиксели читаются через `MetalPresenter.renderOffscreen`: это offscreen-доказательство, не скриншот и не захват onscreen drawable. Если Metal недоступен, включённый тест также пропускается.
+
+Тест не выполняет изменение размера мышью (`inLiveResize`), перенос окна между экранами с разными backing scale и смену гостевого режима в живом окне. Имеющийся `python3 tests/system/display_failure_smoke.py --only 3b` проверяет настоящий writer debug VMHost и последовательность состояний `FrameReader` через headless-путь `--watch-ms`, но не подключает этот reader к окну AppKit. В текущем host окружении доступен один физический дисплей с одним scale. Эти случаи остаются открытыми; дополнительная проверка не меняет checkbox приёмки S10-11.
+
 - Генератор/reference formulas unit-tested на существующих эталонах 64×48. S10-10 запускает реальный guest code на 1920×1080 и 2560×1600 и измеряет transport/presentation, но не byte-compares каждый полноразмерный guest frame с reference image. Полный размер здесь означает guest mode и Metal drawable, а не физический размер основного экрана (в текущем fingerprint экран 5120×2880).
 - Проверка уровня 2 доказывает, что VMHost передал байты корректно, но не доказывает, что гостевой код записал правильный узор; это задача S10-08 (probe) с манифестом ожидаемого хеша.
 - Масштабированный показ проверяется `tests/system/display_viewer_scaled_smoke.py` на кадре 64×48 (размеры окна 128×96, 100×100, 99×99, 200×50, 50×200, 32×24, pixel-exact с обрезкой 10×10, 63×47, 40×100, 200×30 и Retina: логический размер и `--backing-scale 2`, физический размер drawable в отчёте). Отчёт показывает **оба** размера: логический (точки) и физический (пиксели) = округление(логический × scale). Реальный экран Retina смотрелся только как число (`window geometry`), не глазами.
