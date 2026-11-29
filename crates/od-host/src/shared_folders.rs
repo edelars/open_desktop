@@ -304,6 +304,59 @@ pub struct DirPage {
     pub skipped: u32,
 }
 
+/// Selects a byte-sorted range without sorting entries outside the page.
+fn select_readdir_page(
+    mut entries: Vec<DirEntry>,
+    start: usize,
+    page_size: usize,
+    skipped: u32,
+) -> DirPage {
+    let total = entries.len();
+    let begin = start.min(total);
+    let end = begin.saturating_add(page_size).min(total);
+    let compare = |a: &DirEntry, b: &DirEntry| a.name.as_bytes().cmp(b.name.as_bytes());
+    if begin < total {
+        entries.select_nth_unstable_by(begin, compare);
+        let remaining = &mut entries[begin..];
+        let page_len = end - begin;
+        if page_len < remaining.len() {
+            remaining.select_nth_unstable_by(page_len, compare);
+        }
+        remaining[..page_len].sort_unstable_by(compare);
+    }
+    let entries = if begin == total {
+        Vec::new()
+    } else {
+        entries[begin..end].to_vec()
+    };
+    DirPage {
+        entries,
+        next: (end < total).then_some(end as u32),
+        skipped,
+    }
+}
+
+#[cfg(test)]
+fn full_sort_readdir_page(
+    mut entries: Vec<DirEntry>,
+    start: usize,
+    page_size: usize,
+    skipped: u32,
+) -> DirPage {
+    entries.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+    let end = start.saturating_add(page_size).min(entries.len());
+    let page = if start >= entries.len() {
+        Vec::new()
+    } else {
+        entries[start..end].to_vec()
+    };
+    DirPage {
+        entries: page,
+        next: (end < entries.len()).then_some(end as u32),
+        skipped,
+    }
+}
+
 /// How `open` treats the file.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OpenMode {
@@ -734,9 +787,16 @@ impl SharedFolder {
         start: u32,
         max_entries: usize,
     ) -> Result<DirPage> {
-        self.readdir_with_type(path, start, max_entries, |d_type| d_type)
+        self.readdir_using(
+            path,
+            start,
+            max_entries,
+            |d_type| d_type,
+            select_readdir_page,
+        )
     }
 
+    #[cfg(test)]
     fn readdir_with_type(
         &self,
         path: impl AsRef<[u8]>,
@@ -744,26 +804,57 @@ impl SharedFolder {
         max_entries: usize,
         override_type: impl FnMut(u8) -> u8,
     ) -> Result<DirPage> {
+        self.readdir_using(path, start, max_entries, override_type, select_readdir_page)
+    }
+
+    #[cfg(test)]
+    fn readdir_full_sort_for_test(
+        &self,
+        path: impl AsRef<[u8]>,
+        start: u32,
+        max_entries: usize,
+    ) -> Result<DirPage> {
+        self.readdir_using(
+            path,
+            start,
+            max_entries,
+            |d_type| d_type,
+            full_sort_readdir_page,
+        )
+    }
+
+    #[cfg(test)]
+    fn readdir_with_type_full_sort_for_test(
+        &self,
+        path: impl AsRef<[u8]>,
+        start: u32,
+        max_entries: usize,
+        override_type: impl FnMut(u8) -> u8,
+    ) -> Result<DirPage> {
+        self.readdir_using(
+            path,
+            start,
+            max_entries,
+            override_type,
+            full_sort_readdir_page,
+        )
+    }
+
+    fn readdir_using(
+        &self,
+        path: impl AsRef<[u8]>,
+        start: u32,
+        max_entries: usize,
+        override_type: impl FnMut(u8) -> u8,
+        page_selector: impl FnOnce(Vec<DirEntry>, usize, usize, u32) -> DirPage,
+    ) -> Result<DirPage> {
         if max_entries == 0 || max_entries > MAX_READDIR_PAGE {
             return Err(SharedFolderError::TooLarge);
         }
         let components = parse_path(path.as_ref())?;
         let dir = self.open_directory(&components)?;
-        let (mut all, skipped) = list_directory(dir, override_type)?;
-        all.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
-        let start = start as usize;
-        let end = start.saturating_add(max_entries).min(all.len());
-        let entries = if start >= all.len() {
-            Vec::new()
-        } else {
-            all[start..end].to_vec()
-        };
-        let next = (end < all.len()).then_some(end as u32);
-        Ok(DirPage {
-            entries,
-            next,
-            skipped,
-        })
+        let (entries, skipped) = list_directory(dir, override_type)?;
+        Ok(page_selector(entries, start as usize, max_entries, skipped))
     }
 
     /// Renames `from` to `to`; never replaces an existing entry

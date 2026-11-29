@@ -3,7 +3,6 @@
 //! is attached to `root` and `outside/secret.txt` is the object no operation may reach.
 
 use super::*;
-use std::fmt::Write as FmtWrite;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
@@ -779,62 +778,23 @@ fn readdir_is_sorted_paged_and_skips_unrepresentable_names() {
     );
 }
 
-fn select_sorted_page(
-    mut entries: Vec<DirEntry>,
-    start: usize,
-    page_size: usize,
-    skipped: u32,
-) -> DirPage {
-    let total = entries.len();
-    let begin = start.min(total);
-    let end = begin.saturating_add(page_size).min(total);
-    let compare = |a: &DirEntry, b: &DirEntry| a.name.as_bytes().cmp(b.name.as_bytes());
-    if begin < total {
-        entries.select_nth_unstable_by(begin, compare);
-        let remaining = &mut entries[begin..];
-        let page_len = end - begin;
-        if page_len < remaining.len() {
-            remaining.select_nth_unstable_by(page_len, compare);
-        }
-        remaining[..page_len].sort_unstable_by(compare);
-    }
-    let entries = if begin == total {
-        Vec::new()
-    } else {
-        entries[begin..end].to_vec()
-    };
-    DirPage {
-        entries,
-        next: (end < total).then_some(end as u32),
-        skipped,
-    }
-}
-
-fn select_page_for_test(
-    folder: &SharedFolder,
-    path: impl AsRef<[u8]>,
-    start: u32,
-    page_size: usize,
-    override_type: impl FnMut(u8) -> u8,
-) -> Result<DirPage> {
-    if page_size == 0 || page_size > MAX_READDIR_PAGE {
-        return Err(SharedFolderError::TooLarge);
-    }
-    let components = parse_path(path.as_ref())?;
-    let dir = folder.open_directory(&components)?;
-    let (entries, skipped) = list_directory(dir, override_type)?;
-    Ok(select_sorted_page(
-        entries,
-        start as usize,
-        page_size,
-        skipped,
-    ))
-}
-
 #[test]
 fn readdir_page_selection_matches_sorting_for_edge_cases_and_mutations() {
     let tree = Tree::new();
     let folder = tree.folder(false);
+
+    for page_size in [1, MAX_READDIR_PAGE] {
+        for start in [0, 1] {
+            assert_eq!(
+                folder.readdir("", start, page_size).unwrap(),
+                folder
+                    .readdir_full_sort_for_test("", start, page_size)
+                    .unwrap(),
+                "empty directory: cursor={start}, page={page_size}"
+            );
+        }
+    }
+
     for name in ["c", "a", "b", "e", "d"] {
         std::fs::write(tree.root().join(name), b"").unwrap();
     }
@@ -845,9 +805,10 @@ fn readdir_page_selection_matches_sorting_for_edge_cases_and_mutations() {
     for page_size in [1, 2, 3, 6, MAX_READDIR_PAGE] {
         let mut cursor = 0;
         loop {
-            let expected = folder.readdir("", cursor, page_size).unwrap();
-            let selected =
-                select_page_for_test(&folder, "", cursor, page_size, |d_type| d_type).unwrap();
+            let expected = folder
+                .readdir_full_sort_for_test("", cursor, page_size)
+                .unwrap();
+            let selected = folder.readdir("", cursor, page_size).unwrap();
             assert_eq!(selected, expected, "cursor={cursor}, page={page_size}");
             match expected.next {
                 Some(next) => cursor = next,
@@ -856,8 +817,10 @@ fn readdir_page_selection_matches_sorting_for_edge_cases_and_mutations() {
         }
     }
     assert_eq!(
-        select_page_for_test(&folder, "", u32::MAX, MAX_READDIR_PAGE, |d_type| d_type).unwrap(),
-        folder.readdir("", u32::MAX, MAX_READDIR_PAGE).unwrap()
+        folder.readdir("", u32::MAX, MAX_READDIR_PAGE).unwrap(),
+        folder
+            .readdir_full_sort_for_test("", u32::MAX, MAX_READDIR_PAGE)
+            .unwrap()
     );
 
     // The cursor is an index into a fresh listing, not a stable directory cookie.
@@ -865,7 +828,7 @@ fn readdir_page_selection_matches_sorting_for_edge_cases_and_mutations() {
     std::fs::write(tree.root().join("0-new"), b"").unwrap();
     let mutated = folder.readdir("", 2, 2).unwrap();
     assert_eq!(
-        select_page_for_test(&folder, "", 2, 2, |d_type| d_type).unwrap(),
+        folder.readdir_full_sort_for_test("", 2, 2).unwrap(),
         mutated
     );
     assert!(mutated.entries.iter().any(|entry| entry.name == "b"));
@@ -881,14 +844,14 @@ fn selection_wrapper_matches_public_validation_and_directory_errors() {
 
     for page_size in [0, MAX_READDIR_PAGE + 1] {
         assert_eq!(
-            select_page_for_test(&folder, "..", 0, page_size, |d_type| d_type),
-            folder.readdir("..", 0, page_size)
+            folder.readdir("..", 0, page_size),
+            folder.readdir_full_sort_for_test("..", 0, page_size)
         );
     }
     for path in ["..", "missing", "file", "directory-link"] {
         assert_eq!(
-            select_page_for_test(&folder, path, 0, 1, |d_type| d_type),
             folder.readdir(path, 0, 1),
+            folder.readdir_full_sort_for_test(path, 0, 1),
             "path={path:?}"
         );
     }
@@ -904,8 +867,8 @@ fn selection_wrapper_matches_forced_unknown_and_metadata_error_fallback() {
     symlink(tree.secret(), tree.root().join("c-symlink"));
     let folder = tree.folder(false);
     assert_eq!(
-        select_page_for_test(&folder, "", 0, MAX_READDIR_PAGE, |_| DT_UNKNOWN),
-        folder.readdir_with_type("", 0, MAX_READDIR_PAGE, |_| DT_UNKNOWN)
+        folder.readdir_with_type("", 0, MAX_READDIR_PAGE, |_| DT_UNKNOWN),
+        folder.readdir_with_type_full_sort_for_test("", 0, MAX_READDIR_PAGE, |_| DT_UNKNOWN)
     );
 
     // A deterministic ENOENT from the shared classifier preserves the name as
@@ -941,7 +904,7 @@ fn selection_wrapper_matches_forced_unknown_and_metadata_error_fallback() {
                 skipped: 0,
             };
             assert_eq!(
-                select_sorted_page(entries.clone(), start, page_size, 0),
+                select_readdir_page(entries.clone(), start, page_size, 0),
                 baseline,
                 "start={start}, page_size={page_size}"
             );
@@ -957,8 +920,8 @@ fn selection_wrapper_matches_directory_entry_limit() {
     }
     let folder = tree.folder(false);
     assert_eq!(
-        select_page_for_test(&folder, "", 0, MAX_READDIR_PAGE, |d_type| d_type),
-        folder.readdir("", 0, MAX_READDIR_PAGE)
+        folder.readdir("", 0, MAX_READDIR_PAGE),
+        folder.readdir_full_sort_for_test("", 0, MAX_READDIR_PAGE)
     );
     assert_eq!(
         folder.readdir("", 0, MAX_READDIR_PAGE).unwrap_err(),
@@ -976,22 +939,106 @@ fn selection_wrapper_matches_directory_entry_limit() {
         (u32::MAX, MAX_READDIR_PAGE),
     ] {
         assert_eq!(
-            select_page_for_test(&folder, "", cursor, page_size, |d_type| d_type).unwrap(),
             folder.readdir("", cursor, page_size).unwrap(),
+            folder
+                .readdir_full_sort_for_test("", cursor, page_size)
+                .unwrap(),
             "cursor={cursor}, page={page_size}"
         );
     }
 }
 
+struct ReaddirBenchFixture {
+    _tree: Tree,
+    folder: SharedFolder,
+    valid_entries: usize,
+    enumerated_entries: usize,
+    skipped: u32,
+}
+
+fn make_readdir_bench_fixture(scenario: &str) -> ReaddirBenchFixture {
+    let tree = Tree::new();
+    let valid_entries = match scenario {
+        "small_mixed" => {
+            let names: Vec<String> = (0..64)
+                .map(|index| match index % 4 {
+                    0 => format!("a-{index:03}"),
+                    1 => format!("m-{index:03}-λ"),
+                    2 => format!("z-{index:03}"),
+                    _ => format!("p-{index:03}"),
+                })
+                .collect();
+            for (index, name) in names.iter().enumerate() {
+                if index % 8 != 0 && index % 8 != 1 {
+                    File::create(tree.root().join(name)).unwrap();
+                }
+            }
+            for (index, name) in names.iter().enumerate() {
+                if index % 8 == 0 {
+                    std::fs::create_dir(tree.root().join(name)).unwrap();
+                }
+            }
+            for (index, name) in names.iter().enumerate() {
+                if index % 8 == 1 {
+                    symlink(&names[2], tree.root().join(name));
+                }
+            }
+            File::create(tree.root().join("bad:name")).unwrap();
+            64
+        }
+        "large_4096" => {
+            for index in 0..4_096 {
+                File::create(tree.root().join(format!("entry-{index:05}"))).unwrap();
+            }
+            4_096
+        }
+        "cap_65536" => {
+            for index in 0..MAX_DIR_ENTRIES {
+                File::create(tree.root().join(format!("entry-{index:05}"))).unwrap();
+            }
+            MAX_DIR_ENTRIES
+        }
+        other => panic!("unknown S11-26 benchmark scenario: {other}"),
+    };
+    let skipped = u32::from(scenario == "small_mixed");
+    let enumerated_entries = valid_entries + skipped as usize;
+    ReaddirBenchFixture {
+        folder: tree.folder(false),
+        _tree: tree,
+        valid_entries,
+        enumerated_entries,
+        skipped,
+    }
+}
+
+fn fingerprint_page(hash: &mut u64, cursor: u32, page: &DirPage) {
+    fn push(hash: &mut u64, bytes: &[u8]) {
+        for byte in bytes {
+            *hash ^= u64::from(*byte);
+            *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    push(hash, &cursor.to_be_bytes());
+    push(hash, &page.next.unwrap_or(u32::MAX).to_be_bytes());
+    push(hash, &page.skipped.to_be_bytes());
+    for entry in &page.entries {
+        push(hash, &(entry.name.len() as u64).to_be_bytes());
+        push(hash, entry.name.as_bytes());
+        push(
+            hash,
+            &[match entry.kind {
+                EntryKind::File => 1,
+                EntryKind::Directory => 2,
+                EntryKind::Symlink => 3,
+                EntryKind::Other => 4,
+            }],
+        );
+    }
+}
+
 #[test]
-#[ignore = "opt-in S11-26 timing run; requires a dedicated low-load host at nice -5"]
-fn s11_26_readdir_benchmark() {
-    let output = std::env::var_os("OD_S11_26_READDIR_OUTPUT")
-        .map(PathBuf::from)
-        .expect("set OD_S11_26_READDIR_OUTPUT to a raw TSV path");
-    let mut rows = String::from(
-        "scenario\tentries\tpage_size\tmode\tsample\tvariant\telapsed_ns\toperations\tentries_examined\tuid\tnice\n",
-    );
+#[ignore = "opt-in S11-26 A/B timing run; requires a dedicated low-load host at nice -5"]
+fn s11_26_readdir_ab_sample() {
     // SAFETY: getuid has no preconditions; getpriority inspects this process.
     let (uid, process_nice) = unsafe { (libc::getuid(), libc::getpriority(libc::PRIO_PROCESS, 0)) };
     assert_ne!(uid, 0, "timed benchmark must run as the ordinary user");
@@ -999,84 +1046,88 @@ fn s11_26_readdir_benchmark() {
         process_nice, -5,
         "timed benchmark process must run at nice -5"
     );
-    let repeats = 5;
-    let cases = [
-        ("small", 64usize),
-        ("large", 4_096),
-        ("cap", MAX_DIR_ENTRIES),
-    ];
+    let variant = std::env::var("OD_S11_26_VARIANT").expect("set benchmark variant");
+    assert!(matches!(variant.as_str(), "full_sort" | "page_select"));
 
-    for (scenario, count) in cases {
-        let tree = Tree::new();
-        for index in 0..count {
-            let path = tree.root().join(format!("entry-{index:05}"));
-            File::create(path).unwrap();
-        }
-        let folder = tree.folder(false);
-        for page_size in [1, 16, MAX_READDIR_PAGE] {
+    let scenarios = std::env::var("OD_S11_26_SCENARIOS")
+        .unwrap_or_else(|_| "small_mixed,large_4096,cap_65536".to_owned());
+    let mut fixtures = Vec::new();
+    for scenario in scenarios.split(',') {
+        assert!(matches!(
+            scenario,
+            "small_mixed" | "large_4096" | "cap_65536"
+        ));
+        fixtures.push((scenario, make_readdir_bench_fixture(scenario)));
+    }
+
+    let ready = std::env::var_os("OD_S11_26_READY_FILE")
+        .map(PathBuf::from)
+        .expect("set ready marker path");
+    let go = std::env::var_os("OD_S11_26_GO_FILE")
+        .map(PathBuf::from)
+        .expect("set start marker path");
+    File::create(&ready).unwrap();
+    let wait_deadline = Instant::now() + std::time::Duration::from_secs(120);
+    while !go.exists() {
+        assert!(
+            Instant::now() < wait_deadline,
+            "benchmark runner did not release ready process"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    for (scenario, fixture) in fixtures {
+        let page_sizes: &[usize] = if scenario == "cap_65536" {
+            &[MAX_READDIR_PAGE]
+        } else {
+            &[1, 16, MAX_READDIR_PAGE]
+        };
+        for page_size in page_sizes {
             for mode in ["one_page", "full"] {
-                if mode == "full" && scenario == "cap" && page_size != MAX_READDIR_PAGE {
-                    continue;
-                }
-                let operations = if mode == "one_page" {
+                let cursors: Vec<u32> = if mode == "one_page" {
                     vec![0]
                 } else {
-                    (0..count.div_ceil(page_size))
+                    (0..fixture.valid_entries.div_ceil(*page_size))
                         .map(|page| (page * page_size) as u32)
                         .collect()
                 };
-                let parity_cursors: Vec<u32> = if scenario == "cap" && mode == "full" {
-                    [
-                        0,
-                        (count / 2 / page_size * page_size),
-                        count - page_size,
-                        count,
-                    ]
-                    .into_iter()
-                    .map(|cursor| cursor as u32)
-                    .collect()
-                } else {
-                    operations.clone()
-                };
-                for cursor in parity_cursors {
+                let mut returned = Vec::with_capacity(cursors.len());
+                let started = Instant::now();
+                for cursor in &cursors {
+                    let page = if variant == "page_select" {
+                        fixture.folder.readdir("", *cursor, *page_size).unwrap()
+                    } else {
+                        fixture
+                            .folder
+                            .readdir_full_sort_for_test("", *cursor, *page_size)
+                            .unwrap()
+                    };
                     assert_eq!(
-                        select_page_for_test(&folder, "", cursor, page_size, |d_type| d_type,)
-                            .unwrap(),
-                        folder.readdir("", cursor, page_size).unwrap(),
-                        "parity {scenario} cursor={cursor} page={page_size}"
+                        page.entries.len(),
+                        (*page_size).min(fixture.valid_entries.saturating_sub(*cursor as usize))
                     );
+                    assert_eq!(page.skipped, fixture.skipped);
+                    let expected_end =
+                        (*cursor as usize + page.entries.len()).min(fixture.valid_entries);
+                    assert_eq!(
+                        page.next,
+                        (expected_end < fixture.valid_entries).then_some(expected_end as u32)
+                    );
+                    returned.push((*cursor, page));
                 }
-                for sample in 0..repeats {
-                    for variant in ["service_sort", "test_select"] {
-                        let start = Instant::now();
-                        for cursor in &operations {
-                            let page = if variant == "service_sort" {
-                                folder.readdir("", *cursor, page_size).unwrap()
-                            } else {
-                                select_page_for_test(&folder, "", *cursor, page_size, |d_type| {
-                                    d_type
-                                })
-                                .unwrap()
-                            };
-                            assert_eq!(
-                                page.entries.len(),
-                                page_size.min(count.saturating_sub(*cursor as usize))
-                            );
-                        }
-                        let elapsed = start.elapsed().as_nanos();
-                        writeln!(
-                            rows,
-                            "{scenario}\t{count}\t{page_size}\t{mode}\t{sample}\t{variant}\t{elapsed}\t{}\t{}\t{uid}\t{process_nice}",
-                            operations.len(),
-                            operations.len() * count
-                        )
-                        .unwrap();
-                    }
+                let elapsed_ns = started.elapsed().as_nanos();
+                let mut fingerprint = 0xcbf2_9ce4_8422_2325;
+                for (cursor, page) in &returned {
+                    fingerprint_page(&mut fingerprint, *cursor, page);
                 }
+                println!(
+                    "S11_26_ROW\t{scenario}\t{variant}\t{page_size}\t{mode}\t{elapsed_ns}\t{}\t{}\t{fingerprint:016x}\t{uid}\t{process_nice}",
+                    cursors.len(),
+                    cursors.len() * fixture.enumerated_entries
+                );
             }
         }
     }
-    std::fs::write(output, rows).unwrap();
 }
 
 #[test]
