@@ -21,6 +21,16 @@ private final class AgentSessionRecordingChannel: AgentByteChannel {
 
 /// Runs the real profile-32 guest CPU and production AgentService together through the session COM2 ABI.
 final class AgentSessionIntegrationXCTests: XCTestCase {
+    func testStage11AgentProbeSnapshotRefusesBeforeTerminalHalt() throws {
+        let runner = try DisplayProfileRunner(displayFD: nil, stage11AgentProbeTest: true)
+        defer { runner.teardown() }
+        try runner.start(profile: OD_DISPLAY_PROFILE_STAGE11_AGENT_PROBE_TEST.rawValue, screens: 1)
+
+        XCTAssertThrowsError(try runner.stage11AgentProbeSnapshot()) {
+            XCTAssertTrue(String(describing: $0).contains("did not reach HLT"), "unexpected error: \($0)")
+        }
+    }
+
     func testStage11AgentProbeCompletesHelloTimeSyncAndShutdownOverSessionCOM2() throws {
         var config = od_display_session_config()
         config.abi_version = vmhost_display_abi_version_v1()

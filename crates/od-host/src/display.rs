@@ -203,6 +203,34 @@ pub struct OdDisplayStepReport {
     pub instructions_executed: u64,
 }
 
+/// Test-only evidence captured by the S11-23 freestanding COM2 fixture.
+///
+/// This is deliberately not part of `display_abi_v1.h`: only the VMHost test
+/// fixture imports the private declaration in `VMHostABI.h`. The data is a
+/// read-only snapshot of bytes the profile-32 guest already wrote to its own
+/// RAM; it does not expose arbitrary guest memory or exist for another profile.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct OdStage11AgentProbeSnapshot {
+    pub evidence_flags: u32,
+    pub capabilities_selected_version: u16,
+    pub capabilities_reserved: u16,
+    pub capabilities_enabled_bits: u32,
+    pub capabilities_max_payload: u32,
+    pub capabilities_time_sync_period_s: u32,
+    pub time_sync_reason: u32,
+    pub time_sync_reserved: u32,
+    pub time_sync_ack_status: u32,
+    pub time_sync_ack_reserved: u32,
+    pub shutdown_timeout_ms: u32,
+    pub capabilities_host_session_id: u64,
+    pub time_sync_utc_ns: i64,
+    pub time_sync_mono_ns: u64,
+    pub time_sync_ack_offset_ns: i64,
+}
+
+const _: () = assert!(size_of::<OdStage11AgentProbeSnapshot>() == 72);
+
 /// Cursor state (ABI v2, DISPLAY_DEVICE.md 15.10): one read of the device's
 /// cursor view. Without a published shape, `shape_seq`, `width`, `height`,
 /// `format`, `hot_x` and `hot_y` are zero and `HAS_SHAPE` is clear.
@@ -314,12 +342,18 @@ impl Machine {
         }
     }
 
-    #[cfg(test)]
-    fn bus_mut_for_test(&mut self) -> &mut MachineBus {
+    /// Mutable access is needed because the bus models device reads as mutable.
+    /// It remains private to the bounded profile-32 fixture snapshot below.
+    fn stage11_probe_bus_mut(&mut self) -> &mut MachineBus {
         match self {
             Machine::Bare(bus) => bus,
             Machine::Probe(probe) => probe.bus_mut(),
         }
+    }
+
+    #[cfg(test)]
+    fn bus_mut_for_test(&mut self) -> &mut MachineBus {
+        self.stage11_probe_bus_mut()
     }
 
     fn agent_channel(&self) -> Option<AgentChannel> {
@@ -423,6 +457,40 @@ fn lookup(handle: *mut OdDisplaySession) -> Option<Arc<Entry>> {
 
 fn range(start: u64, len: u64) -> Option<GuestPhysicalRange> {
     GuestPhysicalRange::new(GuestPhysicalAddress::new(start), len).ok()
+}
+
+/// Read the fixed S11-23 fixture evidence area without opening a general RAM
+/// inspection API. The caller has already checked the profile before using it.
+fn stage11_probe_read_u32(session: &mut Session, address: u64) -> Option<u32> {
+    let mut value = 0u32;
+    for index in 0..4 {
+        let byte = session
+            .machine
+            .stage11_probe_bus_mut()
+            .read_physical(
+                GuestPhysicalAddress::new(address + index),
+                AccessWidth::Byte,
+            )
+            .ok()? as u8;
+        value |= u32::from(byte) << (index * 8);
+    }
+    Some(value)
+}
+
+fn stage11_probe_read_u64(session: &mut Session, address: u64) -> Option<u64> {
+    let mut value = 0u64;
+    for index in 0..8 {
+        let byte = session
+            .machine
+            .stage11_probe_bus_mut()
+            .read_physical(
+                GuestPhysicalAddress::new(address + index),
+                AccessWidth::Byte,
+            )
+            .ok()? as u8;
+        value |= u64::from(byte) << (index * 8);
+    }
+    Some(value)
 }
 
 /// Profile 1: a small RAM region, the display registers and the framebuffer
@@ -791,6 +859,85 @@ pub unsafe extern "C" fn od_display_session_agent_channel_v1(
             }
             // SAFETY: pointer shape checked above; success transfers the owned host reference.
             unsafe { out_channel.write(channel_handle) };
+            STATUS_OK
+        })
+    })
+}
+
+/// Test-only S11-23 fixture evidence. This deliberately accepts only profile
+/// 32 and returns the seven fixed records written by that guest at known RAM
+/// offsets after it validated host frames. It is private to the VMHost target;
+/// production consumers have no declaration for this symbol.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn od_display_session_stage11_agent_probe_snapshot_for_test(
+    handle: *mut OdDisplaySession,
+    out_snapshot: *mut OdStage11AgentProbeSnapshot,
+) -> u32 {
+    guarded(|| {
+        if !valid_ptr(out_snapshot) {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        with_session(handle, |session| {
+            if session.profile != PROFILE_STAGE11_AGENT_PROBE_TEST {
+                return STATUS_UNSUPPORTED_PROFILE;
+            }
+            let Some(evidence_flags) = stage11_probe_read_u32(session, 0x0080_0080) else {
+                return STATUS_MEMORY_ERROR;
+            };
+            let Some(capabilities_word0) = stage11_probe_read_u64(session, 0x0080_0090) else {
+                return STATUS_MEMORY_ERROR;
+            };
+            let Some(capabilities_word1) = stage11_probe_read_u64(session, 0x0080_0098) else {
+                return STATUS_MEMORY_ERROR;
+            };
+            let Some(capabilities_host_session_id) = stage11_probe_read_u64(session, 0x0080_00a0)
+            else {
+                return STATUS_MEMORY_ERROR;
+            };
+            let Some(time_sync_utc_ns) = stage11_probe_read_u64(session, 0x0080_00b0) else {
+                return STATUS_MEMORY_ERROR;
+            };
+            let Some(time_sync_mono_ns) = stage11_probe_read_u64(session, 0x0080_00b8) else {
+                return STATUS_MEMORY_ERROR;
+            };
+            let Some(time_sync_reason) = stage11_probe_read_u32(session, 0x0080_00c0) else {
+                return STATUS_MEMORY_ERROR;
+            };
+            let Some(time_sync_reserved) = stage11_probe_read_u32(session, 0x0080_00c4) else {
+                return STATUS_MEMORY_ERROR;
+            };
+            let Some(time_sync_ack_status) = stage11_probe_read_u32(session, 0x0080_00d0) else {
+                return STATUS_MEMORY_ERROR;
+            };
+            let Some(time_sync_ack_reserved) = stage11_probe_read_u32(session, 0x0080_00d4) else {
+                return STATUS_MEMORY_ERROR;
+            };
+            let Some(time_sync_ack_offset_ns) = stage11_probe_read_u64(session, 0x0080_00d8) else {
+                return STATUS_MEMORY_ERROR;
+            };
+            let Some(shutdown_timeout_ms) = stage11_probe_read_u32(session, 0x0080_00e0) else {
+                return STATUS_MEMORY_ERROR;
+            };
+            let snapshot = OdStage11AgentProbeSnapshot {
+                evidence_flags,
+                capabilities_selected_version: capabilities_word0 as u16,
+                capabilities_reserved: (capabilities_word0 >> 16) as u16,
+                capabilities_enabled_bits: (capabilities_word0 >> 32) as u32,
+                capabilities_max_payload: capabilities_word1 as u32,
+                capabilities_time_sync_period_s: (capabilities_word1 >> 32) as u32,
+                time_sync_reason,
+                time_sync_reserved,
+                time_sync_ack_status,
+                time_sync_ack_reserved,
+                shutdown_timeout_ms,
+                capabilities_host_session_id,
+                time_sync_utc_ns: time_sync_utc_ns as i64,
+                time_sync_mono_ns,
+                time_sync_ack_offset_ns: time_sync_ack_offset_ns as i64,
+            };
+            // SAFETY: shape was checked and all fields were collected before
+            // the write, so errors leave the caller's output untouched.
+            unsafe { out_snapshot.write(snapshot) };
             STATUS_OK
         })
     })
@@ -1651,9 +1798,57 @@ mod tests {
             "validated SHUTDOWN_REQUEST timeout and reserved fields are retained"
         );
 
+        let mut snapshot = OdStage11AgentProbeSnapshot::default();
+        assert_eq!(
+            unsafe {
+                od_display_session_stage11_agent_probe_snapshot_for_test(session, &mut snapshot)
+            },
+            STATUS_OK
+        );
+        assert_eq!(snapshot.evidence_flags, 7);
+        assert_eq!(snapshot.capabilities_selected_version, 1);
+        assert_eq!(snapshot.capabilities_reserved, 0);
+        assert_eq!(snapshot.capabilities_enabled_bits, 12);
+        assert_eq!(snapshot.capabilities_max_payload, 0xf000);
+        assert_eq!(snapshot.capabilities_time_sync_period_s, 60);
+        assert_eq!(snapshot.capabilities_host_session_id, 0x1122_3344_5566_7788);
+        assert_eq!(
+            snapshot.time_sync_utc_ns,
+            i64::from_le_bytes(TIME_SYNC[24..32].try_into().unwrap())
+        );
+        assert_eq!(
+            snapshot.time_sync_mono_ns,
+            u64::from_le_bytes(TIME_SYNC[32..40].try_into().unwrap())
+        );
+        assert_eq!(snapshot.time_sync_reason, 1);
+        assert_eq!(snapshot.time_sync_reserved, 0);
+        assert_eq!(snapshot.time_sync_ack_status, 2);
+        assert_eq!(snapshot.time_sync_ack_reserved, 0);
+        assert_eq!(snapshot.time_sync_ack_offset_ns, -250_000_000);
+        assert_eq!(snapshot.shutdown_timeout_ms, 90_000);
+
         assert_eq!(
             unsafe { crate::agent_abi_v1::od_agent_channel_release_v1(channel) },
             0
+        );
+        assert_eq!(unsafe { od_display_session_destroy(session) }, STATUS_OK);
+    }
+
+    #[test]
+    fn stage11_agent_probe_snapshot_is_rejected_outside_profile_32() {
+        let session = create();
+        let mut snapshot = OdStage11AgentProbeSnapshot::default();
+        assert_eq!(
+            unsafe {
+                od_display_session_stage11_agent_probe_snapshot_for_test(session, &mut snapshot)
+            },
+            STATUS_UNSUPPORTED_PROFILE
+        );
+        assert_eq!(
+            unsafe {
+                od_display_session_stage11_agent_probe_snapshot_for_test(null_mut(), &mut snapshot)
+            },
+            STATUS_INVALID_ARGUMENT
         );
         assert_eq!(unsafe { od_display_session_destroy(session) }, STATUS_OK);
     }

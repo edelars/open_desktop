@@ -159,6 +159,23 @@ struct AgentServiceCounters: Equatable {
     var unmatchedReplies: UInt64 = 0
 }
 
+/// Exact host fields accepted by the narrow S11-23 profile-32 guest fixture.
+/// This is retained only by the in-process service so Lifecycle can compare
+/// the same session's fixed guest-RAM record before it destroys that session.
+struct Stage11AgentProbeCapabilities: Equatable {
+    let selectedVersion: UInt16
+    let enabledBits: UInt32
+    let maxPayload: UInt32
+    let timeSyncPeriodS: UInt32
+    let hostSessionID: UInt64
+}
+
+struct Stage11AgentProbeTimeSync: Equatable {
+    let hostUTCNs: Int64
+    let hostMonoNs: UInt64
+    let reason: UInt32
+}
+
 final class AgentService: GuestAgentLink {
     struct Configuration {
         /// Capability bits the host may enable (section 5.1): `SHUTDOWN` and `TIME_SET` in S11-22.
@@ -195,6 +212,8 @@ final class AgentService: GuestAgentLink {
     private let timeSource: AgentClock
     private var parser = AgentStreamParser()
     private(set) var counters = AgentServiceCounters()
+    private(set) var stage11ProbeCapabilitiesSent: Stage11AgentProbeCapabilities?
+    private(set) var stage11ProbeTimeSyncSent: Stage11AgentProbeTimeSync?
 
     private var active = false
     private var pausedAtNs: UInt64?
@@ -223,6 +242,7 @@ final class AgentService: GuestAgentLink {
     var streamCounters: AgentStreamCounters { parser.counters }
     var shutdownInFlight: Bool { shutdown != nil }
     var hostSessionID: UInt64 { configuration.hostSessionID }
+    var stage11ProbeShutdownTimeoutMs: UInt32 { configuration.shutdownTimeoutMs }
 
     // MARK: GuestAgentLink
 
@@ -467,9 +487,15 @@ final class AgentService: GuestAgentLink {
         parser.receiveLimit = Int(Self.hostMaxPayload)
         lastValidFrameNs = now
         nextPingNs = now + Self.pingPeriodNs
+        let capabilities = Stage11AgentProbeCapabilities(selectedVersion: AgentProtocol.version, enabledBits: enabledBits,
+                                                         maxPayload: Self.hostMaxPayload,
+                                                         timeSyncPeriodS: configuration.timeSyncPeriodS,
+                                                         hostSessionID: configuration.hostSessionID)
         try send(AgentFrame(type: .capabilities, seq: frame.seq, payload: AgentPayload.capabilities(
-            selectedVersion: AgentProtocol.version, enabledBits: enabledBits, maxPayload: Self.hostMaxPayload,
-            timeSyncPeriodS: configuration.timeSyncPeriodS, hostSessionID: configuration.hostSessionID)))
+            selectedVersion: capabilities.selectedVersion, enabledBits: capabilities.enabledBits,
+            maxPayload: capabilities.maxPayload, timeSyncPeriodS: capabilities.timeSyncPeriodS,
+            hostSessionID: capabilities.hostSessionID)))
+        stage11ProbeCapabilitiesSent = capabilities
         if enabledBits & AgentCapability.timeSet != 0 { try sendTimeSync(reason: 1, now: now) }
     }
 
@@ -614,8 +640,12 @@ final class AgentService: GuestAgentLink {
         let seq = takeSeq()
         pendingTimeSync = PendingTimeSync(seq: seq, deadlineNs: now + Self.replyTimeoutNs)
         counters.timeSyncsSent += 1
+        let timeSync = Stage11AgentProbeTimeSync(hostUTCNs: utc, hostMonoNs: timeSource.monotonicNs, reason: reason)
         try send(AgentFrame(type: .timeSync, seq: seq,
-                             payload: AgentPayload.timeSync(hostUTCNs: utc, hostMonoNs: timeSource.monotonicNs, reason: reason)))
+                             payload: AgentPayload.timeSync(hostUTCNs: timeSync.hostUTCNs,
+                                                            hostMonoNs: timeSync.hostMonoNs,
+                                                            reason: timeSync.reason)))
+        stage11ProbeTimeSyncSent = timeSync
     }
 
     private func sendShutdownRequest(seq: UInt32) throws {

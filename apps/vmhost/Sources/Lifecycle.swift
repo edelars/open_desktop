@@ -51,6 +51,53 @@ protocol SessionAgentChannelProvider: AnyObject {
     func makeSessionAgentChannel() throws -> AgentByteChannel
 }
 
+/// Fixed profile-32 fixture evidence, read from the still-live engine session.
+/// This is deliberately narrower than a guest memory diagnostic interface.
+struct Stage11AgentProbeSnapshot {
+    /// The engine reached its terminal HLT in this session before the snapshot.
+    let engineHalted: Bool
+    let evidenceFlags: UInt32
+    let capabilitiesSelectedVersion: UInt16
+    let capabilitiesReserved: UInt16
+    let capabilitiesEnabledBits: UInt32
+    let capabilitiesMaxPayload: UInt32
+    let capabilitiesTimeSyncPeriodS: UInt32
+    let capabilitiesHostSessionID: UInt64
+    let timeSyncUTCNs: Int64
+    let timeSyncMonoNs: UInt64
+    let timeSyncReason: UInt32
+    let timeSyncReserved: UInt32
+    let timeSyncAckStatus: UInt32
+    let timeSyncAckReserved: UInt32
+    let timeSyncAckOffsetNs: Int64
+    let shutdownTimeoutMs: UInt32
+
+    init(_ raw: od_stage11_agent_probe_snapshot, engineHalted: Bool) {
+        self.engineHalted = engineHalted
+        evidenceFlags = raw.evidence_flags
+        capabilitiesSelectedVersion = raw.capabilities_selected_version
+        capabilitiesReserved = raw.capabilities_reserved
+        capabilitiesEnabledBits = raw.capabilities_enabled_bits
+        capabilitiesMaxPayload = raw.capabilities_max_payload
+        capabilitiesTimeSyncPeriodS = raw.capabilities_time_sync_period_s
+        capabilitiesHostSessionID = raw.capabilities_host_session_id
+        timeSyncUTCNs = raw.time_sync_utc_ns
+        timeSyncMonoNs = raw.time_sync_mono_ns
+        timeSyncReason = raw.time_sync_reason
+        timeSyncReserved = raw.time_sync_reserved
+        timeSyncAckStatus = raw.time_sync_ack_status
+        timeSyncAckReserved = raw.time_sync_ack_reserved
+        timeSyncAckOffsetNs = raw.time_sync_ack_offset_ns
+        shutdownTimeoutMs = raw.shutdown_timeout_ms
+    }
+}
+
+/// Implemented only by the profile runner that owns the CLI-gated probe session.
+protocol Stage11AgentProbeSnapshotProvider: AnyObject {
+    /// Returns only after boundedly advancing the profile-32 engine to HLT.
+    func stage11AgentProbeSnapshot() throws -> Stage11AgentProbeSnapshot
+}
+
 /// What the I/O loop does after one request.
 struct LifecycleOutput {
     /// Frames in the order they must be sent: events first, the terminal frame last (section 5).
@@ -190,6 +237,43 @@ final class Lifecycle {
               service.counters.hellosAccepted == 1, service.counters.timeSyncAcks == 1 else { return }
         stage11AgentProbeReadinessLogged = true
         fputs("S11_23_AGENT_READY host_session_id=\(service.hostSessionID) hello=1 time_sync_ack=1 status=\(service.counters.lastTimeSyncStatus ?? UInt32.max) offset_ns=\(service.counters.lastTimeSyncOffsetNs)\n", stderr)
+    }
+
+    private func verifyStage11AgentProbeSnapshot(_ service: AgentService) throws -> Stage11AgentProbeSnapshot {
+        guard allowStage11AgentProbe, let provider = runner as? Stage11AgentProbeSnapshotProvider,
+              service.counters.hellosAccepted == 1, service.counters.timeSyncsSent == 1,
+              service.counters.timeSyncAcks == 1, service.counters.shutdownAcksAccepted == 1,
+              service.counters.shutdownDoneAccepted == 1,
+              let capabilities = service.stage11ProbeCapabilitiesSent,
+              let timeSync = service.stage11ProbeTimeSyncSent else {
+            throw FrameTransportError.hostRefusal("S11-23 probe snapshot preconditions are not satisfied")
+        }
+        let snapshot = try provider.stage11AgentProbeSnapshot()
+        // The real process sends only the one valid CAPS frame, unlike the
+        // Rust fixture test which first injects bad-CRC and invalid CAPS.
+        guard snapshot.engineHalted,
+              snapshot.evidenceFlags == 4,
+              snapshot.capabilitiesSelectedVersion == capabilities.selectedVersion,
+              snapshot.capabilitiesReserved == 0,
+              snapshot.capabilitiesEnabledBits == capabilities.enabledBits,
+              snapshot.capabilitiesMaxPayload == capabilities.maxPayload,
+              snapshot.capabilitiesTimeSyncPeriodS == capabilities.timeSyncPeriodS,
+              snapshot.capabilitiesHostSessionID == capabilities.hostSessionID,
+              snapshot.timeSyncUTCNs == timeSync.hostUTCNs,
+              snapshot.timeSyncMonoNs == timeSync.hostMonoNs,
+              snapshot.timeSyncReason == timeSync.reason,
+              snapshot.timeSyncReserved == 0,
+              snapshot.timeSyncAckStatus == service.counters.lastTimeSyncStatus,
+              snapshot.timeSyncAckReserved == 0,
+              snapshot.timeSyncAckOffsetNs == service.counters.lastTimeSyncOffsetNs,
+              snapshot.shutdownTimeoutMs == service.stage11ProbeShutdownTimeoutMs else {
+            throw FrameTransportError.hostRefusal("S11-23 probe RAM snapshot differs from this AgentService session (flags=\(snapshot.evidenceFlags), caps_session=\(snapshot.capabilitiesHostSessionID), time_reason=\(snapshot.timeSyncReason), ack_status=\(snapshot.timeSyncAckStatus), ack_offset=\(snapshot.timeSyncAckOffsetNs))")
+        }
+        return snapshot
+    }
+
+    private func logStage11AgentProbeSnapshot(_ snapshot: Stage11AgentProbeSnapshot) {
+        fputs("S11_23_AGENT_RAM_SNAPSHOT engine_halted=\(snapshot.engineHalted ? 1 : 0) flags=\(snapshot.evidenceFlags) host_session_id=\(snapshot.capabilitiesHostSessionID) caps_enabled=\(snapshot.capabilitiesEnabledBits) caps_max_payload=\(snapshot.capabilitiesMaxPayload) caps_period_s=\(snapshot.capabilitiesTimeSyncPeriodS) time_utc_ns=\(snapshot.timeSyncUTCNs) time_mono_ns=\(snapshot.timeSyncMonoNs) time_reason=\(snapshot.timeSyncReason) time_status=\(snapshot.timeSyncAckStatus) time_offset_ns=\(snapshot.timeSyncAckOffsetNs) shutdown_timeout_ms=\(snapshot.shutdownTimeoutMs)\n", stderr)
     }
 
     /// Called by the connection teardown before the session owner is destroyed.
@@ -575,6 +659,21 @@ final class Lifecycle {
         switch outcome {
         case .done:
             let probeService = agent as? AgentService
+            if allowStage11AgentProbe {
+                guard let probeService else {
+                    try? runner.stop()
+                    return failure(kind: .shutdown, requestID: requestID, detail: "S11-23 probe AgentService disappeared before RAM snapshot").result
+                }
+                do {
+                    let snapshot = try verifyStage11AgentProbeSnapshot(probeService)
+                    logStage11AgentProbeSnapshot(snapshot)
+                } catch {
+                    fputs("S11_23_AGENT_RAM_SNAPSHOT_FAILED \(error)\n", stderr)
+                    try? closeAgent()
+                    try? runner.stop()
+                    return failure(kind: .shutdown, requestID: requestID, detail: "S11-23 probe RAM snapshot failed: \(error)").result
+                }
+            }
             do { try closeAgent() } catch {
                 try? runner.stop()
                 return failure(kind: .shutdown, requestID: requestID, detail: "agent channel could not be released: \(error)").result

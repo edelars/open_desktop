@@ -46,7 +46,7 @@ def run_once(binary: Path, run_number: int) -> int:
         v2.check(time_status == 2, f"probe TIME_SYNC_ACK status must be 2, got {time_status}")
 
         events, (kind, payload) = conn.rpc(v2.SHUTDOWN, v2.struct.pack("<Q", 0))
-        v2.check(kind == v2.ACK, f"SHUTDOWN terminal ACK expected, got {kind}")
+        v2.check(kind == v2.ACK, f"SHUTDOWN terminal ACK expected, got {kind}; stderr: {host.stderr_text().strip()}")
         ack = v2.parse_ack(payload)
         v2.check(ack["code"] == 0 and ack["kind"] == v2.SHUTDOWN and ack["state"] == v2.STOPPED,
                  f"SHUTDOWN ACK fields {ack}")
@@ -56,11 +56,28 @@ def run_once(binary: Path, run_number: int) -> int:
         v2.expect_exit(host, 0)
 
         stderr = host.stderr_text()
+        snapshot = re.search(
+            r"S11_23_AGENT_RAM_SNAPSHOT engine_halted=(\d+) flags=(\d+) host_session_id=(\d+) caps_enabled=(\d+) caps_max_payload=(\d+) "
+            r"caps_period_s=(\d+) time_utc_ns=(-?\d+) time_mono_ns=(\d+) time_reason=(\d+) "
+            r"time_status=(\d+) time_offset_ns=(-?\d+) shutdown_timeout_ms=(\d+)",
+            stderr,
+        )
+        v2.check(snapshot is not None, f"same-session guest-RAM snapshot missing: {stderr}")
+        (engine_halted, flags, snapshot_session_id, enabled_bits, max_payload, period_s, utc_ns, mono_ns,
+         reason, snapshot_status, offset_ns, shutdown_timeout_ms) = map(int, snapshot.groups())
+        v2.check(engine_halted == 1, f"profile32 must reach terminal HLT before snapshot: {snapshot.groups()}")
+        # The process sends one valid CAPS (bit 4); the Rust fixture unit test separately exercises bad-CRC/invalid CAPS too.
+        v2.check((flags, snapshot_session_id, enabled_bits, max_payload, period_s) == (4, host_session_id, 12, 61_440, 60),
+                 f"CAPS snapshot fields invalid: {snapshot.groups()}")
+        v2.check(utc_ns >= 0 and mono_ns > 0 and reason == 1,
+                 f"dynamic TIME_SYNC snapshot fields invalid: {snapshot.groups()}")
+        v2.check(snapshot_status == time_status == 2 and offset_ns == -250_000_000 and shutdown_timeout_ms == 90_000,
+                 f"TIME_SYNC_ACK/SHUTDOWN snapshot fields invalid: {snapshot.groups()}")
         released = re.search(r"S11_23_SESSION_RELEASED_BEFORE_DESTROY host_session_id=(\d+) hello=1 time_sync_ack=1 shutdown_ack=1 shutdown_done=1", stderr)
         v2.check(released is not None, f"channel release/counter evidence missing: {stderr}")
         v2.check(int(released.group(1)) == host_session_id, "session ID differs between readiness and shutdown teardown")
-        v2.check(stderr.index("S11_23_SESSION_RELEASED_BEFORE_DESTROY") < stderr.index("S11_23_SESSION_DESTROYED"),
-                 "COM2 service/channel release must precede engine-session destroy")
+        v2.check(stderr.index("S11_23_AGENT_RAM_SNAPSHOT engine_halted=1") < stderr.index("S11_23_SESSION_RELEASED_BEFORE_DESTROY") < stderr.index("S11_23_SESSION_DESTROYED"),
+                 "terminal-HLT snapshot and COM2 release must precede engine-session destroy")
         v2.check("--agent-test-inject" not in stderr, "detached channel injection must not be used")
         print(f"ok run {run_number}: host_session_id={host_session_id}, HELLO/TIME_SYNC_ACK/SHUTDOWN_ACK/DONE, exit=0")
         return host_session_id

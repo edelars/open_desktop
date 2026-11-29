@@ -227,8 +227,11 @@ func queueChangedProfileModes(_ modes: [DisplayProfileModeSnapshot], writers: [F
 
 /// A test-only display session (profiles 1/4/8/32) or an explicitly selected firmware-owner fixture (profile 16), published through
 /// the frame transport writer (FrameTransport.swift as it is). Without `--display-fd` a session is stepped and counted, no frame is published.
-final class DisplayProfileRunner: ProfileRunner, SessionAgentChannelProvider {
+final class DisplayProfileRunner: ProfileRunner, SessionAgentChannelProvider, Stage11AgentProbeSnapshotProvider {
     private enum Link { case none, awaitingHello, streaming, closed }
+    /// The largest post-DONE advance of the fixed freestanding probe. This is
+    /// a fixture bound, not a general guest shutdown timeout.
+    private static let stage11AgentProbeHaltMaxQuanta = 128
 
     private let displayFD: Int32?
     private let firmwareOwnerTestImagePath: String?
@@ -238,6 +241,7 @@ final class DisplayProfileRunner: ProfileRunner, SessionAgentChannelProvider {
     private var helloBuffer: [UInt8] = []
     private var session: OpaquePointer?
     private var sessionProfile: UInt32?
+    private var stage11AgentProbeHalted = false
     private var inputOwner: FirmwareInputOwner?
     private var writers: [FrameTransportWriter] = []
     private var lastOwnerFrameGeneration: UInt64 = 0
@@ -336,6 +340,7 @@ final class DisplayProfileRunner: ProfileRunner, SessionAgentChannelProvider {
         }
         session = created
         sessionProfile = profile
+        stage11AgentProbeHalted = false
         writers = built
 #if DEBUG
         if displayFD != nil, profile == OD_DISPLAY_PROFILE_TWO_SCREENS_TEST.rawValue,
@@ -357,6 +362,21 @@ final class DisplayProfileRunner: ProfileRunner, SessionAgentChannelProvider {
             throw AgentChannelABIError(function: "session-owned COM2 profile is unavailable", status: UInt32(OD_AGENT_STATUS_INVALID_HANDLE.rawValue))
         }
         return try SessionAgentChannel.acquire(session: session)
+    }
+
+    func stage11AgentProbeSnapshot() throws -> Stage11AgentProbeSnapshot {
+        guard stage11AgentProbeTest,
+              sessionProfile == OD_DISPLAY_PROFILE_STAGE11_AGENT_PROBE_TEST.rawValue,
+              let session else {
+            throw FrameTransportError.hostRefusal("S11-23 probe RAM snapshot is unavailable outside profile 32")
+        }
+        try advanceStage11AgentProbeUntilHalted(session: session)
+        var raw = od_stage11_agent_probe_snapshot()
+        let status = od_display_session_stage11_agent_probe_snapshot_for_test(session, &raw)
+        guard status == OD_DISPLAY_STATUS_OK.rawValue else {
+            throw FrameTransportError.displayABI("od_display_session_stage11_agent_probe_snapshot_for_test", status)
+        }
+        return Stage11AgentProbeSnapshot(raw, engineHalted: stage11AgentProbeHalted)
     }
 
     func resume(reason: ControlV2Reason) {
@@ -384,6 +404,7 @@ final class DisplayProfileRunner: ProfileRunner, SessionAgentChannelProvider {
         guard let session else { return }
         self.session = nil
         sessionProfile = nil
+        stage11AgentProbeHalted = false
         let status = od_display_session_destroy(session)
         guard status == OD_DISPLAY_STATUS_OK.rawValue else { throw FrameTransportError.displayABI("od_display_session_destroy", status) }
     }
@@ -402,6 +423,7 @@ final class DisplayProfileRunner: ProfileRunner, SessionAgentChannelProvider {
         if let session {
             self.session = nil
             sessionProfile = nil
+            stage11AgentProbeHalted = false
             _ = od_display_session_destroy(session)
         }
     }
@@ -454,14 +476,10 @@ final class DisplayProfileRunner: ProfileRunner, SessionAgentChannelProvider {
             return
         }
         guard let session else { return }
-        var report = od_display_step_report()
-        report.abi_version = vmhost_display_abi_version_v1()
-        report.struct_size = UInt32(OD_DISPLAY_STEP_REPORT_SIZE_V1)
         // The profile-32 firmware intentionally spins while waiting for COM2 bytes. Keep its PIO quantum small so the control
         // socket is serviced between polls; the long default quantum can monopolize the event loop in that guest wait loop.
         let instructionBudget: UInt64 = sessionProfile == OD_DISPLAY_PROFILE_STAGE11_AGENT_PROBE_TEST.rawValue ? 64 : 1_000_000
-        let status = od_display_session_step(session, instructionBudget, &report)
-        guard status == OD_DISPLAY_STATUS_OK.rawValue else { throw FrameTransportError.displayABI("od_display_session_step", status) }
+        _ = try stepDisplaySession(session, instructionBudget: instructionBudget)
         pollCount += 1
         guard link == .streaming, let displayFD else { return }
         do {
@@ -514,6 +532,36 @@ final class DisplayProfileRunner: ProfileRunner, SessionAgentChannelProvider {
                 closeLink()
             }
         }
+    }
+
+    private func stepDisplaySession(_ session: OpaquePointer, instructionBudget: UInt64) throws -> od_display_step_report {
+        var report = od_display_step_report()
+        report.abi_version = vmhost_display_abi_version_v1()
+        report.struct_size = UInt32(OD_DISPLAY_STEP_REPORT_SIZE_V1)
+        let status = od_display_session_step(session, instructionBudget, &report)
+        guard status == OD_DISPLAY_STATUS_OK.rawValue else {
+            throw FrameTransportError.displayABI("od_display_session_step", status)
+        }
+        if sessionProfile == OD_DISPLAY_PROFILE_STAGE11_AGENT_PROBE_TEST.rawValue {
+            switch report.outcome {
+            case UInt32(OD_DISPLAY_STEP_HALTED.rawValue):
+                stage11AgentProbeHalted = true
+            case UInt32(OD_DISPLAY_STEP_BUDGET_EXHAUSTED.rawValue):
+                break
+            default:
+                throw FrameTransportError.hostRefusal("S11-23 probe engine returned non-terminal outcome \(report.outcome)")
+            }
+        }
+        return report
+    }
+
+    private func advanceStage11AgentProbeUntilHalted(session: OpaquePointer) throws {
+        guard !stage11AgentProbeHalted else { return }
+        for _ in 0..<Self.stage11AgentProbeHaltMaxQuanta {
+            _ = try stepDisplaySession(session, instructionBudget: 64)
+            if stage11AgentProbeHalted { return }
+        }
+        throw FrameTransportError.hostRefusal("S11-23 probe did not reach HLT within \(Self.stage11AgentProbeHaltMaxQuanta) post-DONE quanta")
     }
 
 #if DEBUG
