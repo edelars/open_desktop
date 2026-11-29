@@ -316,7 +316,8 @@ extension DisplayWindow {
         guard let input else { return }
         view.onMouseEvent = { [weak self] event in self?.handleMouse(event) }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { [weak self] event in
-            self?.handleKey(event) ?? event
+            guard let self else { return event }
+            return self.handleKey(event)
         }
         input.onChange = { [weak self] in self?.updateInputText() }
         // Section 6.4: GAINED on windowDidBecomeKey; LOST on resign key, resign active, minimise and close.

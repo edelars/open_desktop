@@ -8216,6 +8216,8 @@ LinuxDirect с двумя vCPU, принятым RAW и seed `24301` запус�
 <a id="issue-721"></a>
 ### ISSUE-721 — S10-16 VMHost input binding and guest delivery remain open
 
+- **Проверка AppKit monitor (2026-11-29):** исправлено возвращение captured `NSEvent` в downstream AppKit, если `handleKey` поглотил событие. Opt-in `DisplayWindowInputXCTests` через локальные synthetic events прошли 6/6: exact keyboard HID Usage DOWN/UP, repeat/release-chord consumption, handshake capture, uncaptured/closed/no-channel dispatch и monitor removal. Это не закрывает production app/control/display lifecycle binding, физический ввод или guest OS delivery; `GUEST_DELIVERY = 0`. Попытка маршрутизировать synthetic event во второе `NSWindow` вызвала SIGSEGV в `xctest` во время AppKit teardown, поэтому cross-window routing не включён в доказательства и не заявляется.
+
 - **Дата обнаружения:** 2026-11-28, при составлении host input ABI contract.
 - **Компонент:** граница `od-host` C ABI → existing `od-machine` firmware-board/XHCI instance.
 - **Суть и основание:** [INPUT_HOST_ABI_V1](specs/INPUT_HOST_ABI_V1.md) определяет distinct owner-registry token для entry, владеющей exact `LoadedFirmwareBoard` из `load_firmware_image(image, &config)`. Внутренний Rust owner/adapter и public C wrapper реализованы в `od-host`; `include/open_desktop/input_abi_v1.h` предоставляет exact version/layout/status contract и exported create/run/display/frame-copy/destroy/bind/info/submit/unbind symbols. Test-only `--input-owner-frame-smoke` прогоняет bounded probe, frame-copy C operation, existing FRAME_TRANSPORT writer и v2 socket consumer через один firmware-loaded owner. Обычный production control/display profile и app window к этому owner не подключены.
