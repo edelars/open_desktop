@@ -99,6 +99,9 @@ struct ControlV2Options {
             }
         }
         try validateBundlePath(bundle)
+        try validateEndpoint(socketFD, role: "--socket-fd")
+        if let displayFD { try validateEndpoint(displayFD, role: "--display-fd") }
+        if let inputFD { try validateEndpoint(inputFD, role: "--input-fd") }
         return ControlV2Options(socketFD: socketFD, bundlePath: bundle, displayFD: displayFD, inputFD: inputFD, inputVersion: inputVersion,
                                 agentTestFD: agentTestFD, agentTestShutdownTimeoutMs: agentTestShutdownTimeoutMs)
     }
@@ -111,6 +114,34 @@ struct ControlV2Options {
               length == socklen_t(MemoryLayout<Int32>.size), socketType == SOCK_STREAM else {
             throw ControlV2UsageError(message: "--agent-test-inject requires an open stream socket")
         }
+    }
+
+    /// The control, display, and input transports are inherited connected AF_UNIX stream sockets.
+    /// This preflight is deliberately read-only: all endpoint mutation happens after parse succeeds.
+    private static func validateEndpoint(_ fd: Int32, role: String) throws {
+        guard fcntl(fd, F_GETFD) >= 0, fcntl(fd, F_GETFL) >= 0 else {
+            throw ControlV2UsageError(message: "\(role) requires an open connected AF_UNIX stream socket")
+        }
+        var socketType: Int32 = 0
+        var typeLength = socklen_t(MemoryLayout<Int32>.size)
+        guard getsockopt(fd, SOL_SOCKET, SO_TYPE, &socketType, &typeLength) == 0,
+              typeLength == socklen_t(MemoryLayout<Int32>.size), socketType == SOCK_STREAM,
+              let localFamily = socketFamily(fd, peer: false), localFamily == AF_UNIX,
+              let peerFamily = socketFamily(fd, peer: true), peerFamily == AF_UNIX else {
+            throw ControlV2UsageError(message: "\(role) requires an open connected AF_UNIX stream socket")
+        }
+    }
+
+    private static func socketFamily(_ fd: Int32, peer: Bool) -> sa_family_t? {
+        var address = sockaddr_storage()
+        var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
+        let result = withUnsafeMutablePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                peer ? getpeername(fd, $0, &length) : getsockname(fd, $0, &length)
+            }
+        }
+        guard result == 0 else { return nil }
+        return address.ss_family
     }
 
     private static func descriptor(_ text: String) throws -> Int32 {

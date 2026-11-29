@@ -5,6 +5,63 @@ import ODHostABI
 @testable import od_vmhost
 
 final class ControlV2ConnectionFailureXCTests: XCTestCase {
+    func testControlDisplayAndInputFDsRejectNonSocketEndpointsWithoutMutation() throws {
+        let filePath = FileManager.default.temporaryDirectory.appendingPathComponent("control-v2-fd-\(UUID().uuidString)")
+        XCTAssertTrue(FileManager.default.createFile(atPath: filePath.path, contents: Data()))
+        let fileFD = open(filePath.path, O_RDONLY)
+        XCTAssertGreaterThanOrEqual(fileFD, 0)
+        defer { Darwin.close(fileFD); try? FileManager.default.removeItem(at: filePath) }
+
+        var pipeFDs: [Int32] = [-1, -1]
+        XCTAssertEqual(Darwin.pipe(&pipeFDs), 0)
+        defer { Darwin.close(pipeFDs[0]); Darwin.close(pipeFDs[1]) }
+
+        let datagramFD = Darwin.socket(AF_UNIX, SOCK_DGRAM, 0)
+        XCTAssertGreaterThanOrEqual(datagramFD, 0)
+        defer { Darwin.close(datagramFD) }
+
+        let unconnectedStreamFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(unconnectedStreamFD, 0)
+        defer { Darwin.close(unconnectedStreamFD) }
+
+        let internet = try internetSocketPair()
+        defer { Darwin.close(internet.0); Darwin.close(internet.1) }
+
+        for role in ["control", "display", "input"] {
+            for invalidFD in [fileFD, pipeFDs[0], datagramFD, unconnectedStreamFD, internet.0] {
+                let control = try socketPair()
+                defer { Darwin.close(control.0); Darwin.close(control.1) }
+                var args = ["--control-v2", "--socket-fd", String(role == "control" ? invalidFD : control.0),
+                            "--bundle", FileManager.default.temporaryDirectory.path]
+                if role == "display" { args += ["--display-fd", String(invalidFD)] }
+                if role == "input" { args += ["--input-fd", String(invalidFD)] }
+                let statusFlags = fcntl(invalidFD, F_GETFL)
+                let descriptorFlags = fcntl(invalidFD, F_GETFD)
+                XCTAssertGreaterThanOrEqual(statusFlags, 0)
+                XCTAssertGreaterThanOrEqual(descriptorFlags, 0)
+                XCTAssertThrowsError(try ControlV2Options.parse(args)) { XCTAssertTrue($0 is ControlV2UsageError) }
+                XCTAssertEqual(fcntl(invalidFD, F_GETFL), statusFlags, "\(role) validation mutated status flags")
+                XCTAssertEqual(fcntl(invalidFD, F_GETFD), descriptorFlags, "\(role) validation mutated descriptor flags")
+            }
+
+            let control = try socketPair()
+            defer { Darwin.close(control.0); Darwin.close(control.1) }
+            let closedFD = Int32.max
+            var args = ["--control-v2", "--socket-fd", String(role == "control" ? closedFD : control.0),
+                        "--bundle", FileManager.default.temporaryDirectory.path]
+            if role == "display" { args += ["--display-fd", String(closedFD)] }
+            if role == "input" { args += ["--input-fd", String(closedFD)] }
+            XCTAssertThrowsError(try ControlV2Options.parse(args)) { XCTAssertTrue($0 is ControlV2UsageError) }
+        }
+
+        let endpoints = [try socketPair(), try socketPair(), try socketPair()]
+        defer { endpoints.forEach { Darwin.close($0.0); Darwin.close($0.1) } }
+        let validArgs = ["--control-v2", "--socket-fd", String(endpoints[0].0), "--bundle",
+                         FileManager.default.temporaryDirectory.path, "--display-fd", String(endpoints[1].0),
+                         "--input-fd", String(endpoints[2].0)]
+        XCTAssertNotNil(try ControlV2Options.parse(validArgs), "all three connected AF_UNIX stream endpoints are valid")
+    }
+
     func testAgentTestFDValidationRequiresStreamSocket() throws {
         let control = try socketPair()
         defer { Darwin.close(control.0); Darwin.close(control.1) }
@@ -348,6 +405,52 @@ final class ControlV2ConnectionFailureXCTests: XCTestCase {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
         return (fds[0], fds[1])
+    }
+
+    private func internetSocketPair() throws -> (Int32, Int32) {
+        let listener = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard listener >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        defer { Darwin.close(listener) }
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        address.sin_port = 0
+        let bound = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(listener, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0, Darwin.listen(listener, 1) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        var actual = sockaddr_in()
+        var actualLength = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let named = withUnsafeMutablePointer(to: &actual) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(listener, $0, &actualLength)
+            }
+        }
+        guard named == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        let client = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard client >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        let connected = withUnsafePointer(to: &actual) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(client, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard connected == 0 else {
+            let code = errno
+            Darwin.close(client)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(code))
+        }
+        let accepted = Darwin.accept(listener, nil, nil)
+        guard accepted >= 0 else {
+            let code = errno
+            Darwin.close(client)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(code))
+        }
+        return (client, accepted)
     }
 
     private func send(_ frame: ControlV2Frame, to fd: Int32) {
