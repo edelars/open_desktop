@@ -779,7 +779,12 @@ fn readdir_is_sorted_paged_and_skips_unrepresentable_names() {
     );
 }
 
-fn select_sorted_page(mut entries: Vec<DirEntry>, start: usize, page_size: usize) -> DirPage {
+fn select_sorted_page(
+    mut entries: Vec<DirEntry>,
+    start: usize,
+    page_size: usize,
+    skipped: u32,
+) -> DirPage {
     let total = entries.len();
     let begin = start.min(total);
     let end = begin.saturating_add(page_size).min(total);
@@ -793,19 +798,37 @@ fn select_sorted_page(mut entries: Vec<DirEntry>, start: usize, page_size: usize
         }
         remaining[..page_len].sort_unstable_by(compare);
     }
+    let entries = if begin == total {
+        Vec::new()
+    } else {
+        entries[begin..end].to_vec()
+    };
     DirPage {
-        entries: entries.into_iter().skip(begin).take(end - begin).collect(),
+        entries,
         next: (end < total).then_some(end as u32),
-        skipped: 0,
+        skipped,
     }
 }
 
-fn select_page_for_test(folder: &SharedFolder, start: u32, page_size: usize) -> DirPage {
-    let dir = folder.open_directory(&[]).unwrap();
-    let (entries, skipped) = list_directory(dir, |d_type| d_type).unwrap();
-    let mut page = select_sorted_page(entries, start as usize, page_size);
-    page.skipped = skipped;
-    page
+fn select_page_for_test(
+    folder: &SharedFolder,
+    path: impl AsRef<[u8]>,
+    start: u32,
+    page_size: usize,
+    override_type: impl FnMut(u8) -> u8,
+) -> Result<DirPage> {
+    if page_size == 0 || page_size > MAX_READDIR_PAGE {
+        return Err(SharedFolderError::TooLarge);
+    }
+    let components = parse_path(path.as_ref())?;
+    let dir = folder.open_directory(&components)?;
+    let (entries, skipped) = list_directory(dir, override_type)?;
+    Ok(select_sorted_page(
+        entries,
+        start as usize,
+        page_size,
+        skipped,
+    ))
 }
 
 #[test]
@@ -823,7 +846,8 @@ fn readdir_page_selection_matches_sorting_for_edge_cases_and_mutations() {
         let mut cursor = 0;
         loop {
             let expected = folder.readdir("", cursor, page_size).unwrap();
-            let selected = select_page_for_test(&folder, cursor, page_size);
+            let selected =
+                select_page_for_test(&folder, "", cursor, page_size, |d_type| d_type).unwrap();
             assert_eq!(selected, expected, "cursor={cursor}, page={page_size}");
             match expected.next {
                 Some(next) => cursor = next,
@@ -832,7 +856,7 @@ fn readdir_page_selection_matches_sorting_for_edge_cases_and_mutations() {
         }
     }
     assert_eq!(
-        select_page_for_test(&folder, u32::MAX, MAX_READDIR_PAGE),
+        select_page_for_test(&folder, "", u32::MAX, MAX_READDIR_PAGE, |d_type| d_type).unwrap(),
         folder.readdir("", u32::MAX, MAX_READDIR_PAGE).unwrap()
     );
 
@@ -840,8 +864,123 @@ fn readdir_page_selection_matches_sorting_for_edge_cases_and_mutations() {
     assert_eq!(folder.readdir("", 0, 2).unwrap().next, Some(2));
     std::fs::write(tree.root().join("0-new"), b"").unwrap();
     let mutated = folder.readdir("", 2, 2).unwrap();
-    assert_eq!(select_page_for_test(&folder, 2, 2), mutated);
+    assert_eq!(
+        select_page_for_test(&folder, "", 2, 2, |d_type| d_type).unwrap(),
+        mutated
+    );
     assert!(mutated.entries.iter().any(|entry| entry.name == "b"));
+}
+
+#[test]
+fn selection_wrapper_matches_public_validation_and_directory_errors() {
+    let tree = Tree::new();
+    std::fs::write(tree.root().join("file"), b"x").unwrap();
+    std::fs::create_dir(tree.root().join("directory")).unwrap();
+    symlink("directory", tree.root().join("directory-link"));
+    let folder = tree.folder(false);
+
+    for page_size in [0, MAX_READDIR_PAGE + 1] {
+        assert_eq!(
+            select_page_for_test(&folder, "..", 0, page_size, |d_type| d_type),
+            folder.readdir("..", 0, page_size)
+        );
+    }
+    for path in ["..", "missing", "file", "directory-link"] {
+        assert_eq!(
+            select_page_for_test(&folder, path, 0, 1, |d_type| d_type),
+            folder.readdir(path, 0, 1),
+            "path={path:?}"
+        );
+    }
+}
+
+#[test]
+fn selection_wrapper_matches_forced_unknown_and_metadata_error_fallback() {
+    let tree = Tree::new();
+    let file = tree.root().join("a-file");
+    std::fs::write(&file, b"mode zero").unwrap();
+    std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0)).unwrap();
+    std::fs::create_dir(tree.root().join("b-directory")).unwrap();
+    symlink(tree.secret(), tree.root().join("c-symlink"));
+    let folder = tree.folder(false);
+    assert_eq!(
+        select_page_for_test(&folder, "", 0, MAX_READDIR_PAGE, |_| DT_UNKNOWN),
+        folder.readdir_with_type("", 0, MAX_READDIR_PAGE, |_| DT_UNKNOWN)
+    );
+
+    // A deterministic ENOENT from the shared classifier preserves the name as
+    // `Other`; compare page selection against the full-sort contract using
+    // that classified fixture. We do not inject a concurrent disappearance
+    // into the live readdir stream because its iteration order is unspecified.
+    let entries = vec![
+        DirEntry {
+            name: "z-file".to_owned(),
+            kind: EntryKind::File,
+        },
+        DirEntry {
+            name: "a-vanished".to_owned(),
+            kind: dir_entry_kind(DT_UNKNOWN, || {
+                Err(io::Error::from_raw_os_error(libc::ENOENT))
+            }),
+        },
+        DirEntry {
+            name: "m-directory".to_owned(),
+            kind: EntryKind::Directory,
+        },
+    ];
+    assert_eq!(entries[1].kind, EntryKind::Other);
+    let mut sorted = entries.clone();
+    sorted.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+    for page_size in [1, 2, 8] {
+        for start in 0..=entries.len() {
+            let begin = start.min(sorted.len());
+            let end = begin.saturating_add(page_size).min(sorted.len());
+            let baseline = DirPage {
+                entries: sorted[begin..end].to_vec(),
+                next: (end < sorted.len()).then_some(end as u32),
+                skipped: 0,
+            };
+            assert_eq!(
+                select_sorted_page(entries.clone(), start, page_size, 0),
+                baseline,
+                "start={start}, page_size={page_size}"
+            );
+        }
+    }
+}
+
+#[test]
+fn selection_wrapper_matches_directory_entry_limit() {
+    let tree = Tree::new();
+    for index in 0..=MAX_DIR_ENTRIES {
+        File::create(tree.root().join(format!("entry-{index:05}"))).unwrap();
+    }
+    let folder = tree.folder(false);
+    assert_eq!(
+        select_page_for_test(&folder, "", 0, MAX_READDIR_PAGE, |d_type| d_type),
+        folder.readdir("", 0, MAX_READDIR_PAGE)
+    );
+    assert_eq!(
+        folder.readdir("", 0, MAX_READDIR_PAGE).unwrap_err(),
+        SharedFolderError::TooManyEntries
+    );
+
+    std::fs::remove_file(tree.root().join(format!("entry-{:05}", MAX_DIR_ENTRIES))).unwrap();
+    let last_page = (MAX_DIR_ENTRIES - 1) as u32;
+    for (cursor, page_size) in [
+        (0, 1),
+        (1, 16),
+        ((MAX_DIR_ENTRIES / 2) as u32, MAX_READDIR_PAGE),
+        (last_page, MAX_READDIR_PAGE),
+        (MAX_DIR_ENTRIES as u32, MAX_READDIR_PAGE),
+        (u32::MAX, MAX_READDIR_PAGE),
+    ] {
+        assert_eq!(
+            select_page_for_test(&folder, "", cursor, page_size, |d_type| d_type).unwrap(),
+            folder.readdir("", cursor, page_size).unwrap(),
+            "cursor={cursor}, page={page_size}"
+        );
+    }
 }
 
 #[test]
@@ -901,7 +1040,8 @@ fn s11_26_readdir_benchmark() {
                 };
                 for cursor in parity_cursors {
                     assert_eq!(
-                        select_page_for_test(&folder, cursor, page_size),
+                        select_page_for_test(&folder, "", cursor, page_size, |d_type| d_type,)
+                            .unwrap(),
                         folder.readdir("", cursor, page_size).unwrap(),
                         "parity {scenario} cursor={cursor} page={page_size}"
                     );
@@ -913,7 +1053,10 @@ fn s11_26_readdir_benchmark() {
                             let page = if variant == "service_sort" {
                                 folder.readdir("", *cursor, page_size).unwrap()
                             } else {
-                                select_page_for_test(&folder, *cursor, page_size)
+                                select_page_for_test(&folder, "", *cursor, page_size, |d_type| {
+                                    d_type
+                                })
+                                .unwrap()
                             };
                             assert_eq!(
                                 page.entries.len(),
