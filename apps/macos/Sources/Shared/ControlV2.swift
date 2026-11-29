@@ -391,6 +391,9 @@ public enum ControlV2Names {
 // MARK: CONFIGURE (section 6.1)
 
 public struct ControlV2Configure: Equatable {
+    /// Explicit S10-16 test-only VMHost fixture profile. Never offered by the app picker.
+    public static let stage10FirmwareOwnerTestProfile: UInt32 = 16
+
     public struct Disk: Equatable {
         /// `1` image inside the bundle (by name), `2` image outside the bundle (descriptor, role `disk`).
         public var source: UInt8
@@ -565,7 +568,8 @@ public struct ControlV2Configure: Equatable {
         func config(_ offset: Int, _ what: String) -> ControlV2ValueError {
             ControlV2ValueError(.invalidConfig, aux0: UInt64(offset), detail: what)
         }
-        guard machineProfile == 1 || machineProfile == 4 || machineProfile == 8 else { return config(0, "machine_profile") }
+        guard machineProfile == 1 || machineProfile == 4 || machineProfile == 8 ||
+                machineProfile == Self.stage10FirmwareOwnerTestProfile else { return config(0, "machine_profile") }
         guard (256...65_536).contains(memoryMiB) else { return config(4, "memory_mib") }
         guard (1...32).contains(vcpuCount), vcpuCount == 1 else { return config(8, "vcpu_count") }
         let expectedScreens: UInt16 = machineProfile == 4 ? 2 : 1

@@ -94,6 +94,30 @@ final class ControlV2ConnectionFailureXCTests: XCTestCase {
         XCTAssertThrowsError(try ControlV2Options.parse(args(Int32.max))) { XCTAssertTrue($0 is ControlV2UsageError) }
     }
 
+    func testFirmwareOwnerFixtureOptionRequiresDisplayAndV2Input() throws {
+        let control = try socketPair()
+        let display = try socketPair()
+        let input = try socketPair()
+        defer {
+            for fd in [control.0, control.1, display.0, display.1, input.0, input.1] { Darwin.close(fd) }
+        }
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let image = root.appendingPathComponent("tests/fixtures/guest/stage10/display_probe_bars_64x48_seed0.img").path
+        let base = ["--control-v2", "--socket-fd", String(control.0), "--bundle", FileManager.default.temporaryDirectory.path,
+                    "--display-fd", String(display.0), "--input-fd", String(input.0), "--input-version", "2",
+                    "--firmware-owner-test-image", image]
+        XCTAssertNotNil(try ControlV2Options.parse(base))
+        var noDisplay = base
+        let displayOption = try XCTUnwrap(noDisplay.firstIndex(of: "--display-fd"))
+        noDisplay.removeSubrange(displayOption..<(displayOption + 2))
+        XCTAssertThrowsError(try ControlV2Options.parse(noDisplay)) { XCTAssertTrue($0 is ControlV2UsageError) }
+        var v1 = base
+        let versionOption = try XCTUnwrap(v1.firstIndex(of: "--input-version"))
+        v1[versionOption + 1] = "1"
+        XCTAssertThrowsError(try ControlV2Options.parse(v1)) { XCTAssertTrue($0 is ControlV2UsageError) }
+    }
+
     func testRuntimeAgentReadABIErrorEmitsFailedThenFatalErrorAndStatus6() throws {
         try assertRuntimeAgentABIFailure(.read)
     }

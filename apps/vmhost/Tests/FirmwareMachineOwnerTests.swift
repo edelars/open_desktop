@@ -65,4 +65,16 @@ final class FirmwareMachineOwnerXCTests: XCTestCase {
         XCTAssertFalse(owner.isCreated)
         XCTAssertFalse(owner.isBound)
     }
+
+    func testControlLifecycleCleanupPropagatesDestroyFailure() throws {
+        let machineOwner = FirmwareMachineOwner(destroyOperation: { _ in 6 })
+        let inputOwner = FirmwareInputOwner(machineOwner: machineOwner)
+        try inputOwner.start(imagePath: imagePath, withXHCI: true, primeQueueFull: false)
+        let machine = machineOwner.machine
+
+        XCTAssertThrowsError(try inputOwner.closeChecked(), "ControlV2 STOP must observe C ABI destroy failure")
+        XCTAssertTrue(machineOwner.isCreated, "failed destroy retains the handle for teardown/recovery")
+        XCTAssertFalse(machineOwner.isBound, "cleanup unbinds before attempting destroy")
+        XCTAssertEqual(od_input_machine_destroy_v1(machine), UInt32(OD_INPUT_STATUS_OK_V1), "release injected-failure fixture")
+    }
 }

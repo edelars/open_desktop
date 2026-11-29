@@ -35,9 +35,10 @@ struct ControlV2Options {
     let inputVersion: UInt16
     let agentTestFD: Int32?
     let agentTestShutdownTimeoutMs: UInt32?
+    let firmwareOwnerTestImagePath: String?
 
     static let usage = "usage: od-vmhost --control-v2 --socket-fd FD --bundle PATH [--display-fd FD] [--input-fd FD] "
-        + "[--input-version 1|2] [--agent-test-inject FD [--agent-test-shutdown-timeout-ms MS]]"
+        + "[--input-version 1|2] [--firmware-owner-test-image PATH] [--agent-test-inject FD [--agent-test-shutdown-timeout-ms MS]]"
 
     /// Returns nil when `--control-v2` is absent. Any other problem is a usage error (exit status 2, no frames).
     static func parse(_ args: [String]) throws -> ControlV2Options? {
@@ -49,6 +50,7 @@ struct ControlV2Options {
         var inputVersion: UInt16 = 1
         var agentTestFD: Int32?
         var agentTestShutdownTimeoutMs: UInt32?
+        var firmwareOwnerTestImagePath: String?
         var sawFlag = false
         var index = 0
         while index < args.count {
@@ -76,6 +78,8 @@ struct ControlV2Options {
                     throw ControlV2UsageError(message: "--agent-test-shutdown-timeout-ms must be 1000..3600000")
                 }
                 agentTestShutdownTimeoutMs = milliseconds
+            case "--firmware-owner-test-image":
+                firmwareOwnerTestImagePath = value
             default: throw ControlV2UsageError(message: usage)
             }
             index += 2
@@ -84,6 +88,16 @@ struct ControlV2Options {
         guard inputFD != nil || inputVersion == 1 else { throw ControlV2UsageError(message: usage) }
         guard agentTestShutdownTimeoutMs == nil || agentTestFD != nil else {
             throw ControlV2UsageError(message: "--agent-test-shutdown-timeout-ms needs --agent-test-inject")
+        }
+        if let imagePath = firmwareOwnerTestImagePath {
+            guard displayFD != nil, inputFD != nil, inputVersion == 2 else {
+                throw ControlV2UsageError(message: "--firmware-owner-test-image requires --display-fd, --input-fd and --input-version 2")
+            }
+            var info = stat()
+            guard stat(imagePath, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+                  info.st_size > 0, info.st_size <= 4 * 1024 * 1024 else {
+                throw ControlV2UsageError(message: "--firmware-owner-test-image must be a non-empty file no larger than 4 MiB")
+            }
         }
         let descriptors = [socketFD] + [displayFD, inputFD, agentTestFD].compactMap { $0 }
         guard Set(descriptors).count == descriptors.count else {
@@ -102,8 +116,10 @@ struct ControlV2Options {
         try validateEndpoint(socketFD, role: "--socket-fd")
         if let displayFD { try validateEndpoint(displayFD, role: "--display-fd") }
         if let inputFD { try validateEndpoint(inputFD, role: "--input-fd") }
-        return ControlV2Options(socketFD: socketFD, bundlePath: bundle, displayFD: displayFD, inputFD: inputFD, inputVersion: inputVersion,
-                                agentTestFD: agentTestFD, agentTestShutdownTimeoutMs: agentTestShutdownTimeoutMs)
+        return ControlV2Options(socketFD: socketFD, bundlePath: bundle, displayFD: displayFD, inputFD: inputFD,
+                                inputVersion: inputVersion, agentTestFD: agentTestFD,
+                                agentTestShutdownTimeoutMs: agentTestShutdownTimeoutMs,
+                                firmwareOwnerTestImagePath: firmwareOwnerTestImagePath)
     }
 
     /// The test-only injected guest endpoint is a stream socket. Validate it before ControlV2Host mutates descriptor flags.
@@ -184,16 +200,19 @@ func queueChangedProfileModes(_ modes: [DisplayProfileModeSnapshot], writers: [F
     }
 }
 
-/// A display session of a test-only profile (1, 4 or opt-in 8), stepped by `pollOnce` and published through the frame transport writer
-/// (FrameTransport.swift as it is). Without `--display-fd` the session is stepped and counted, and nothing is published.
+/// A test-only display session (profiles 1/4/8) or an explicitly selected firmware-owner fixture (profile 16), published through
+/// the frame transport writer (FrameTransport.swift as it is). Without `--display-fd` a session is stepped and counted, no frame is published.
 final class DisplayProfileRunner: ProfileRunner, SessionAgentChannelProvider {
     private enum Link { case none, awaitingHello, streaming, closed }
 
     private let displayFD: Int32?
+    private let firmwareOwnerTestImagePath: String?
     private var link: Link
     private var helloBuffer: [UInt8] = []
     private var session: OpaquePointer?
+    private var inputOwner: FirmwareInputOwner?
     private var writers: [FrameTransportWriter] = []
+    private var lastOwnerFrameGeneration: UInt64 = 0
 #if DEBUG
     /// Opt-in only for the inherited S10-15 product lifecycle socket and profile 4.
     private var windowLifecycleTriggerFD: Int32?
@@ -203,8 +222,9 @@ final class DisplayProfileRunner: ProfileRunner, SessionAgentChannelProvider {
     private(set) var pollCount: UInt64 = 0
     private(set) var framesPublished: UInt64 = 0
 
-    init(displayFD: Int32?) throws {
+    init(displayFD: Int32?, firmwareOwnerTestImagePath: String? = nil) throws {
         self.displayFD = displayFD
+        self.firmwareOwnerTestImagePath = firmwareOwnerTestImagePath
         link = displayFD == nil ? .none : .awaitingHello
         if let displayFD {
             // The frame socket is serviced without blocking, like the control socket.
@@ -221,6 +241,34 @@ final class DisplayProfileRunner: ProfileRunner, SessionAgentChannelProvider {
     // MARK: ProfileRunner
 
     func start(profile: UInt32, screens: Int) throws {
+        if profile == ControlV2Configure.stage10FirmwareOwnerTestProfile {
+            guard screens == 1, let imagePath = firmwareOwnerTestImagePath else {
+                throw FrameTransportError.hostRefusal("firmware-owner test profile requires one screen and --firmware-owner-test-image")
+            }
+            let owner = FirmwareInputOwner()
+            do {
+                try owner.start(imagePath: imagePath, withXHCI: true, primeQueueFull: false)
+                guard let mode = owner.currentModeSnapshot() else {
+                    throw FrameTransportError.hostRefusal("firmware-owner test profile has no active display mode")
+                }
+                let ownerWriters: [FrameTransportWriter]
+                if displayFD != nil {
+                    ownerWriters = [try FrameTransportWriter(maxWidth: mode.width, maxHeight: mode.height)]
+                } else {
+                    ownerWriters = []
+                }
+                writers = ownerWriters
+                inputOwner = owner
+            } catch {
+                owner.close()
+                throw error
+            }
+            lastOwnerFrameGeneration = 0
+            pollCount = 0
+            framesPublished = 0
+            isPolling = true
+            return
+        }
         let expectedScreens = profile == OD_DISPLAY_PROFILE_TWO_SCREENS_TEST.rawValue ? 2 : 1
         guard profile == OD_DISPLAY_PROFILE_TEST_PATTERN.rawValue ||
                 profile == OD_DISPLAY_PROFILE_TWO_SCREENS_TEST.rawValue ||
@@ -282,6 +330,12 @@ final class DisplayProfileRunner: ProfileRunner, SessionAgentChannelProvider {
         isPolling = false
         writers = []
         closeLink()
+        if let inputOwner {
+            fputs("od-vmhost: control-v2: firmware-owner test stopped acceptedInput=\(inputOwner.accepted)\n", stderr)
+            try inputOwner.closeChecked()
+        }
+        inputOwner = nil
+        lastOwnerFrameGeneration = 0
 #if DEBUG
         closeWindowLifecycleSocket()
 #endif
@@ -296,6 +350,9 @@ final class DisplayProfileRunner: ProfileRunner, SessionAgentChannelProvider {
         isPolling = false
         writers = []
         closeLink()
+        inputOwner?.close()
+        inputOwner = nil
+        lastOwnerFrameGeneration = 0
 #if DEBUG
         closeWindowLifecycleSocket()
 #endif
@@ -310,7 +367,37 @@ final class DisplayProfileRunner: ProfileRunner, SessionAgentChannelProvider {
     /// One quantum of the profile and, when a reader is connected, the publication of what changed (the body of the loop of
     /// `--display-smoke`). A throw is a failure of the host ABI; a failure of the frame socket only closes the frame link.
     func pollOnce() throws {
-        guard isPolling, let session else { return }
+        guard isPolling else { return }
+        if let inputOwner {
+            guard inputOwner.serviceSafePoint() else {
+                throw FrameTransportError.hostRefusal("firmware-owner safe-point run failed")
+            }
+            try inputOwner.refreshMode()
+            guard link == .streaming, let displayFD, let writer = writers.first,
+                  let mode = inputOwner.currentModeSnapshot(), mode.modeChangeCount > 0 else { return }
+            let frameInfo = try inputOwner.displayInfoForHost()
+            guard frameInfo.frame_generation > 0 else { return }
+            if frameInfo.frame_generation != lastOwnerFrameGeneration {
+                var odMode = od_display_mode()
+                odMode.abi_version = vmhost_display_abi_version_v1()
+                odMode.struct_size = UInt32(OD_DISPLAY_MODE_SIZE_V1)
+                odMode.width = frameInfo.width
+                odMode.height = frameInfo.height
+                odMode.stride = frameInfo.stride
+                odMode.format = frameInfo.format
+                odMode.flags = vmhost_display_mode_flag_active()
+                odMode.generation = frameInfo.frame_generation
+                odMode.mode_change_count = frameInfo.mode_epoch
+                let published = try writer.publishFrame(mode: odMode) { destination, length, info in
+                    inputOwner.readFrameInto(destination, length, &info)
+                }
+                if published { lastOwnerFrameGeneration = frameInfo.frame_generation; framesPublished += 1 }
+            }
+            try writer.flush(fd: displayFD)
+            pollCount += 1
+            return
+        }
+        guard let session else { return }
         var report = od_display_step_report()
         report.abi_version = vmhost_display_abi_version_v1()
         report.struct_size = UInt32(OD_DISPLAY_STEP_REPORT_SIZE_V1)
@@ -417,7 +504,7 @@ final class DisplayProfileRunner: ProfileRunner, SessionAgentChannelProvider {
 
     /// `poll` events for the frame socket. Before START nothing is read: a `HELLO` that arrives early waits in the socket.
     var displayPollEvents: Int16 {
-        guard let _ = displayFD, session != nil else { return 0 }
+        guard let _ = displayFD, session != nil || inputOwner != nil else { return 0 }
         switch link {
         case .none, .closed: return 0
         case .awaitingHello: return Int16(POLLIN)
@@ -476,14 +563,21 @@ final class DisplayProfileRunner: ProfileRunner, SessionAgentChannelProvider {
             return closeLink()
         }
         guard hello.readLE(UInt16.self, at: 6) == 1, hello.readLE(UInt32.self, at: 8) == 0,
-              hello.readLE(UInt32.self, at: 12) == 0, let session else { return closeLink() }
+              hello.readLE(UInt32.self, at: 12) == 0 else { return closeLink() }
         do {
             for announced in writers { try announced.sendAnnounce(on: fd, screenCount: writers.count) }
-            for (screen, writer) in writers.enumerated() {
-                let mode = try DisplaySmoke.screenMode(session, screen: screen)
-                try writer.queueMode(count: mode.mode_change_count, active: mode.flags & 1 != 0,
-                                     disabled: mode.flags & 4 != 0, width: mode.width, height: mode.height,
-                                     stride: mode.stride, format: mode.format)
+            if let session {
+                for (screen, writer) in writers.enumerated() {
+                    let mode = try DisplaySmoke.screenMode(session, screen: screen)
+                    try writer.queueMode(count: mode.mode_change_count, active: mode.flags & 1 != 0,
+                                         disabled: mode.flags & 4 != 0, width: mode.width, height: mode.height,
+                                         stride: mode.stride, format: mode.format)
+                }
+            } else if let inputOwner, let mode = inputOwner.currentModeSnapshot() {
+                try writers.first?.queueMode(count: mode.modeChangeCount, active: true, width: mode.width,
+                                             height: mode.height, stride: mode.width * 4, format: 1)
+            } else {
+                return closeLink()
             }
             link = .streaming
             try writers.first?.flush(fd: fd)
@@ -502,9 +596,19 @@ final class DisplayProfileRunner: ProfileRunner, SessionAgentChannelProvider {
 
     /// The mode of screen 0 for the input channel (INPUT_TRANSPORT_V1.md section 8); nil without a session or a signal.
     func currentInputMode() -> InputDisplayMode? {
+        if let inputOwner { return inputOwner.currentModeSnapshot() }
         guard let session, let mode = try? DisplaySmoke.screenMode(session, screen: 0), mode.flags & 1 != 0 else { return nil }
         return InputDisplayMode(modeChangeCount: mode.mode_change_count, width: mode.width, height: mode.height)
     }
+
+    var hasInputOwner: Bool { inputOwner != nil }
+
+    func submitOwnerInput(_ record: InputRecord, mode: InputDisplayMode?) -> InputHostChannel.OwnerDisposition {
+        guard let inputOwner else { return .discard }
+        return inputOwner.submit(record, currentMode: mode)
+    }
+
+    func serviceOwnerSafePoint() -> Bool { inputOwner?.serviceSafePoint() ?? false }
 }
 
 // MARK: connection
@@ -552,7 +656,8 @@ enum ControlV2Host {
             agentFactory = nil
         }
         do {
-            runner = try DisplayProfileRunner(displayFD: options.displayFD)
+            runner = try DisplayProfileRunner(displayFD: options.displayFD,
+                                              firmwareOwnerTestImagePath: options.firmwareOwnerTestImagePath)
             input = try options.inputFD.map { try InputHostChannel(fd: $0, trace: false, protocolVersion: options.inputVersion) }
         } catch {
             fputs("od-vmhost: control-v2: \(error)\n", stderr)
@@ -671,6 +776,11 @@ final class ControlV2Connection {
             if let input {
                 let events = inputIndex.map { descriptors[$0].revents } ?? 0
                 input.service(revents: events, nowNs: monotonicNs()) { runner.currentInputMode() }
+                if runner.hasInputOwner {
+                    input.drainToOwner(enabled: lifecycle.state == .running, mode: { runner.currentInputMode() },
+                                       submit: { runner.submitOwnerInput($0, mode: $1) },
+                                       serviceOwner: { runner.serviceOwnerSafePoint() })
+                }
             }
             if let displayIndex { runner.serviceDisplay(revents: descriptors[displayIndex].revents) }
             if let agentIndex, let status = pumpAgentGuestSide(revents: descriptors[agentIndex].revents) { return finish(status) }

@@ -229,6 +229,24 @@ final class LifecycleXCTests: XCTestCase {
         XCTAssertEqual(lifecycle.state, .failed)
     }
 
+    func testStopDestroyFailureTransitionsToFatalHostFailure() throws {
+        let (lifecycle, runner) = make()
+        let id = try ready(lifecycle)
+        _ = try send(lifecycle, .start(operationID: 0), id: id)
+        runner.failStop = true
+
+        let output = try send(lifecycle, .stop(operationID: 0), id: id + 1)
+        XCTAssertEqual(output.exitStatus, VMHostExitStatus.failed)
+        let all = try responses(output)
+        XCTAssertEqual(all.count, 2)
+        XCTAssertEqual(all[0], .stateChanged(from: 2, to: 5, reason: 5))
+        guard case .error(let report) = all[1] else { return XCTFail("fatal STOP ERROR expected") }
+        XCTAssertEqual(report.failedKind, ControlV2Kind.stop.rawValue)
+        XCTAssertEqual(report.code, ControlV2ErrorCode.hostFailure.rawValue)
+        XCTAssertTrue(report.fatal)
+        XCTAssertEqual(lifecycle.state, .failed)
+    }
+
     func testProfile8AcquiresOwnedAgentChannelOnStartAndReleasesBeforeDestroy() throws {
         let runner = FakeRunner()
         let lifecycle = Lifecycle(runner: runner, lockFailure: nil, hostMemoryBytes: 64 << 30)

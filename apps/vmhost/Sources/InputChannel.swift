@@ -6,8 +6,9 @@ import ODShared
 
 // VMHost end of the input channel (protocols/control/INPUT_TRANSPORT_V1.md, task S10-16).
 //
-// Enabled ONLY by `--input-fd N` (together with the test-only `--display-smoke`); without it there is no input channel and
-// the normal path is unchanged. The channel reads ODIT messages from the inherited socketpair end, checks every header before
+// Enabled ONLY by `--input-fd N`; the test-only `--display-smoke` path keeps its queue trace consumer, while ControlV2 profile 16
+// can drain v2 records into its same firmware owner. Without it there is no input channel and the normal path is unchanged. The
+// channel reads ODIT messages from the inherited socketpair end, checks every header before
 // its payload, runs the bounded queue of section 7 (InputQueue.swift, shared with the UI), answers HELLO with ACCEPT and
 // reports counters with STATUS (at most every 100 ms).
 //
@@ -132,8 +133,10 @@ final class InputHostChannel {
     enum OwnerDisposition { case accepted, discard, retry, fatal(UInt32) }
 
     /// Drains only after the caller has submitted the current head. QUEUE_FULL preserves the exact head for a later retry.
-    func drainToOwner(mode: () -> InputDisplayMode?, submit: (InputRecord, InputDisplayMode?) -> OwnerDisposition,
+    func drainToOwner(enabled: Bool = true, mode: () -> InputDisplayMode?,
+                      submit: (InputRecord, InputDisplayMode?) -> OwnerDisposition,
                       serviceOwner: () -> Bool, pauseWhen: () -> Bool = { false }) {
+        guard enabled else { return }
         while let head = queue.records.first {
             switch submit(head, mode()) {
             case .accepted, .discard:

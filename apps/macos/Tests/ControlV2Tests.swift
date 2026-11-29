@@ -73,6 +73,8 @@ final class ControlV2XCTests: XCTestCase {
         XCTAssertNil(ControlV2Configure().validate())
         XCTAssertNil(ControlV2Configure(machineProfile: 4, displayScreens: 2).validate())
         XCTAssertNil(ControlV2Configure(machineProfile: 8, displayScreens: 1).validate())
+        XCTAssertNil(ControlV2Configure(machineProfile: ControlV2Configure.stage10FirmwareOwnerTestProfile,
+                                        displayScreens: 1).validate())
         XCTAssertTrue(code(ControlV2Configure(machineProfile: 2))! == (.invalidConfig, 0))
         XCTAssertTrue(code(ControlV2Configure(memoryMiB: 255))! == (.invalidConfig, 4))
         XCTAssertTrue(code(ControlV2Configure(memoryMiB: 65_537))! == (.invalidConfig, 4))

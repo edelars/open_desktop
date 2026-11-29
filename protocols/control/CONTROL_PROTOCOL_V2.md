@@ -128,10 +128,10 @@ Kind — значение из таблицы; остальные значени
 
 | Смещение | Байт | Поле | Значения |
 |---:|---:|---|---|
-| 0 | 4 | `machine_profile` | `1` — `display-test-pattern`, `4` — `display-two-screens-test`, `8` — `display-agent-session-test` (профили [display ABI](../../include/open_desktop/display_abi_v1.h); test-only). Профиль 8 включает session-owned COM2, но его probe не подтверждает guest PIO или agent HELLO. Профиль 2 (probe) не используется через CONFIGURE |
+| 0 | 4 | `machine_profile` | `1` — `display-test-pattern`, `4` — `display-two-screens-test`, `8` — `display-agent-session-test` (профили [display ABI](../../include/open_desktop/display_abi_v1.h); test-only); `16` — `firmware-owner-test` (ControlV2/VMHost CLI-only test fixture; не является выбором приложения и доступен только при opt-in `--firmware-owner-test-image PATH`). Profile 16 требует один экран, `--display-fd`, `--input-fd` и `--input-version 2`; он соединяет один firmware owner с ODFT кадрами и ODIT v2 host input, но не доказывает guest HID delivery. Профиль 8 включает session-owned COM2, но его probe не подтверждает guest PIO или agent HELLO. Профиль 2 (probe) не используется через CONFIGURE |
 | 4 | 4 | `memory_mib` | 256–65536 |
-| 8 | 2 | `vcpu_count` | 1–32; для профилей `1`, `4` и `8` ровно `1` |
-| 10 | 2 | `display_screens` | 1–2; для профилей `1` и `8` — `1`, для профиля `4` — `2` |
+| 8 | 2 | `vcpu_count` | 1–32; для профилей `1`, `4`, `8` и `16` ровно `1` |
+| 10 | 2 | `display_screens` | 1–2; для профилей `1`, `8` и `16` — `1`, для профиля `4` — `2` |
 | 12 | 1 | `network` | `0` — `none`, `1` — `nat` |
 | 13 | 1 | `audio` | `0` или `1` |
 | 14 | 1 | `clipboard_sync` | `0` или `1` |

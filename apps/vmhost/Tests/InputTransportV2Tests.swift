@@ -75,6 +75,42 @@ final class InputTransportV2XCTests: XCTestCase {
         Darwin.close(uiFD)
     }
 
+    func testPausedOwnerDrainPreservesFullQueueHeadWithoutRunningSafePoint() throws {
+        let (hostFD, uiFD) = inputV2SocketPair()
+        let host = try InputHostChannel(fd: hostFD, protocolVersion: 2)
+        inputV2Send(uiFD, try InputTransportV2.Message.hello.encoded())
+        host.service(revents: Int16(POLLIN), nowNs: 0, mode: { nil })
+        _ = inputV2Receive(uiFD)
+        inputV2Send(uiFD, try InputTransportV2.Message.focus(gained: true).encoded())
+        host.service(revents: Int16(POLLIN), nowNs: 1, mode: { nil })
+        let queuedBeforePause = host.queue.records
+
+        var submitCalls = 0
+        var safePointCalls = 0
+        host.drainToOwner(enabled: false, mode: { nil }, submit: { _, _ in
+            submitCalls += 1
+            return .retry // Models a full C ABI endpoint queue.
+        }, serviceOwner: {
+            safePointCalls += 1
+            return true
+        })
+        XCTAssertEqual(submitCalls, 0, "paused input remains queued without touching the full owner queue")
+        XCTAssertEqual(safePointCalls, 0, "paused input cannot run the machine while retrying QUEUE_FULL")
+        XCTAssertEqual(host.queue.records, queuedBeforePause, "the same queue head is retained until resume")
+
+        host.drainToOwner(enabled: true, mode: { nil }, submit: { _, _ in
+            submitCalls += 1
+            return .retry
+        }, serviceOwner: {
+            safePointCalls += 1
+            return true
+        })
+        XCTAssertEqual(submitCalls, 9, "running drain performs one submit and its bounded eight retries")
+        XCTAssertEqual(safePointCalls, 8)
+        XCTAssertEqual(host.queue.records, queuedBeforePause, "QUEUE_FULL retains the unchanged head after bounded retries")
+        Darwin.close(uiFD)
+    }
+
     func testVMHostSelectsV2AndRejectsV1BeforePayload() throws {
         let (hostFD, uiFD) = inputV2SocketPair()
         let host = try InputHostChannel(fd: hostFD, protocolVersion: 2)

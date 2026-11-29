@@ -68,7 +68,7 @@ enum OwnerConInRunOutcome {
     }
 }
 
-private final class FirmwareInputOwner {
+final class FirmwareInputOwner {
     private enum ConInStage: Equatable {
         case ready
         case down
@@ -87,7 +87,7 @@ private final class FirmwareInputOwner {
     private static let conInChunk: UInt64 = 1_000_000
     private static let conInMaxChunks = 96
 
-    private let machineOwner = FirmwareMachineOwner()
+    private let machineOwner: FirmwareMachineOwner
     private var machine: od_input_machine_handle_v1 { machineOwner.machine }
     private var endpoint: od_input_endpoint_handle_v1 { machineOwner.endpoint }
     private(set) var mode: InputDisplayMode?
@@ -105,6 +105,10 @@ private final class FirmwareInputOwner {
     private(set) var pendingConInDown: Bool?
     private(set) var conInInputViolation: String?
     private(set) var lastConInGeneration: UInt64 = 0
+
+    init(machineOwner: FirmwareMachineOwner = FirmwareMachineOwner()) {
+        self.machineOwner = machineOwner
+    }
 
     func publishFrame(on fd: Int32) throws {
         guard machine != 0 else { throw InputChannelHostError.setup("frame publication without machine owner") }
@@ -291,8 +295,8 @@ private final class FirmwareInputOwner {
         fputs("od-vmhost: input-owner ConIn \(label) generation=\(next.info.frame_generation) epoch=\(next.info.mode_epoch) sha256=\(next.sha256)\n", stderr)
     }
 
-    fileprivate func readFrameInto(_ destination: UnsafeMutablePointer<UInt8>, _ length: Int,
-                                   _ displayInfo: inout od_display_frame_info) -> UInt32 {
+    func readFrameInto(_ destination: UnsafeMutablePointer<UInt8>, _ length: Int,
+                       _ displayInfo: inout od_display_frame_info) -> UInt32 {
         var frameInfo = od_input_display_info_v1()
         let status = machineOwner.readFrame(into: destination, length: length, info: &frameInfo)
         switch status {
@@ -326,6 +330,10 @@ private final class FirmwareInputOwner {
             mode = nil
             return nil
         }
+    }
+
+    func displayInfoForHost() throws -> od_input_display_info_v1 {
+        try machineOwner.displaySnapshot()
     }
 
     private func readProbeFrame() throws {
@@ -456,7 +464,16 @@ private final class FirmwareInputOwner {
     }
 
     func close() {
+        do { try closeChecked() }
+        catch { fputs("od-vmhost: input-owner destroy error=\(error)\n", stderr) }
+    }
+
+    /// ControlV2 STOP must report host failure if the C ABI cannot destroy the owner; smoke callers keep best-effort cleanup.
+    func closeChecked() throws {
         guard machine != 0 else { return }
+        defer {
+            fputs("od-vmhost: input-owner summary accepted=\(accepted) focus_lost=\(focusLostAccepted) queue_full_retry=\(queueFullRetries) stale_abs=\(staleAbsolute) wheel_accepted=\(wheelAcceptedSum) unsupported=\(unsupported) absent=\(absent)\n", stderr)
+        }
         if endpoint != 0 {
             var attempts = 0
             var unbound = false
@@ -470,9 +487,7 @@ private final class FirmwareInputOwner {
             }
             fputs("od-vmhost: input-owner endpoint_unbound=\(unbound)\n", stderr)
         }
-        do { try machineOwner.destroy() }
-        catch { fputs("od-vmhost: input-owner destroy error=\(error)\n", stderr) }
-        fputs("od-vmhost: input-owner summary accepted=\(accepted) focus_lost=\(focusLostAccepted) queue_full_retry=\(queueFullRetries) stale_abs=\(staleAbsolute) wheel_accepted=\(wheelAcceptedSum) unsupported=\(unsupported) absent=\(absent)\n", stderr)
+        try machineOwner.destroy()
     }
 
     private func primeBoundedQueue() throws {

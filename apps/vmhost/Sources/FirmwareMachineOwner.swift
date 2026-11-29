@@ -4,8 +4,13 @@ import ODHostABI
 /// Owns the lifetime and direct C ABI operations of one firmware-backed input machine.
 /// Probe-specific expectations and protocol policy stay with the smoke that uses this owner.
 final class FirmwareMachineOwner {
+    private let destroyOperation: (od_input_machine_handle_v1) -> UInt32
     private(set) var machine: od_input_machine_handle_v1 = 0
     private(set) var endpoint: od_input_endpoint_handle_v1 = 0
+
+    init(destroyOperation: @escaping (od_input_machine_handle_v1) -> UInt32 = { od_input_machine_destroy_v1($0) }) {
+        self.destroyOperation = destroyOperation
+    }
 
     var isCreated: Bool { machine != 0 }
     var isBound: Bool { endpoint != 0 }
@@ -100,7 +105,7 @@ final class FirmwareMachineOwner {
 
     func destroy() throws {
         guard machine != 0 else { return }
-        try check(od_input_machine_destroy_v1(machine), "machine_destroy")
+        try check(destroyOperation(machine), "machine_destroy")
         machine = 0
         endpoint = 0
     }
