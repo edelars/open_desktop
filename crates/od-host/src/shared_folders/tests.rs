@@ -906,11 +906,13 @@ fn case_behaviour_matches_the_probed_volume() {
 fn fifo_in_the_folder_does_not_block_and_is_not_openable() {
     let tree = Tree::new();
     let mut folder = tree.folder(false);
+    let fifo = tree.root().join("pipe");
     let status = std::process::Command::new("mkfifo")
-        .arg(tree.root().join("pipe"))
+        .arg(&fifo)
         .status()
         .unwrap();
     assert!(status.success());
+    std::fs::set_permissions(&fifo, std::os::unix::fs::PermissionsExt::from_mode(0)).unwrap();
     assert_eq!(folder.stat("pipe").unwrap().kind, EntryKind::Other);
     for mode in [OpenMode::Read, OpenMode::Write, OpenMode::Truncate] {
         assert_eq!(
@@ -919,6 +921,82 @@ fn fifo_in_the_folder_does_not_block_and_is_not_openable() {
             "{mode:?}"
         );
     }
+    assert_eq!(
+        folder.open("pipe", OpenMode::CreateNew).unwrap_err(),
+        SharedFolderError::AlreadyExists
+    );
+}
+
+fn stat_with_type(file_type: libc::mode_t) -> libc::stat {
+    // SAFETY: `libc::stat` is composed of integer fields and byte arrays on
+    // this target. Zero is a valid test value; only `st_mode` is inspected.
+    let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
+    stat.st_mode = file_type;
+    stat
+}
+
+#[test]
+fn special_entry_preflight_does_not_call_the_leaf_opener() {
+    for (file_type, expected) in [
+        (libc::S_IFLNK, SharedFolderError::SymlinkRefused),
+        (libc::S_IFDIR, SharedFolderError::IsADirectory),
+        (libc::S_IFIFO, SharedFolderError::UnsupportedKind),
+        (libc::S_IFCHR, SharedFolderError::UnsupportedKind),
+        (libc::S_IFBLK, SharedFolderError::UnsupportedKind),
+        (libc::S_IFSOCK, SharedFolderError::UnsupportedKind),
+    ] {
+        let mut open_called = false;
+        let result = open_existing_regular_file(
+            OpenMode::Truncate,
+            || Ok(stat_with_type(file_type)),
+            || {
+                open_called = true;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "special entry reached leaf opener",
+                ))
+            },
+        );
+        assert_eq!(result.unwrap_err(), expected, "mode {file_type:o}");
+        assert!(!open_called, "mode {file_type:o} reached leaf opener");
+    }
+}
+
+#[test]
+fn raced_special_replacement_is_rejected_by_opened_fd_before_truncate() {
+    let tree = Tree::new();
+    let target = tree.root().join("replace-me");
+    let original = tree.root().join("original");
+    std::fs::write(&target, b"must remain intact").unwrap();
+    let root_fd = tree.root_fd();
+    let name = cstring("replace-me").unwrap();
+
+    let result = open_existing_regular_file(
+        OpenMode::Truncate,
+        || metadata_at(root_fd.as_fd(), &name),
+        || {
+            // Replace the regular file after fstatat but before openat.
+            std::fs::rename(&target, &original)?;
+            let status = std::process::Command::new("mkfifo").arg(&target).status()?;
+            if !status.success() {
+                return Err(std::io::Error::other("mkfifo failed"));
+            }
+            openat_fd(
+                root_fd.as_fd(),
+                &name,
+                O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+                CREATE_MODE,
+            )
+        },
+    );
+
+    assert_eq!(result.unwrap_err(), SharedFolderError::UnsupportedKind);
+    assert_eq!(std::fs::read(original).unwrap(), b"must remain intact");
+    let replacement = metadata_at(root_fd.as_fd(), &name).unwrap();
+    assert_eq!(
+        replacement.st_mode as u32 & libc::S_IFMT as u32,
+        libc::S_IFIFO as u32
+    );
 }
 
 #[test]

@@ -401,6 +401,42 @@ fn metadata_at(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<libc::stat> {
     }
 }
 
+/// Open an existing regular file only after a no-follow name lookup rejects
+/// objects that must not be opened. The descriptor metadata remains
+/// authoritative after `open`: a concurrent replacement can change the leaf
+/// between the preflight and `openat`.
+fn open_existing_regular_file(
+    mode: OpenMode,
+    metadata: impl FnOnce() -> io::Result<libc::stat>,
+    open: impl FnOnce() -> io::Result<OwnedFd>,
+) -> Result<File> {
+    let stat = metadata().map_err(from_io)?;
+    match EntryKind::from_mode(stat.st_mode as u32) {
+        EntryKind::File => {}
+        EntryKind::Directory => return Err(SharedFolderError::IsADirectory),
+        EntryKind::Symlink => return Err(SharedFolderError::SymlinkRefused),
+        EntryKind::Other => return Err(SharedFolderError::UnsupportedKind),
+    }
+
+    let file = File::from(open().map_err(from_io)?);
+    validate_opened_regular_file(file, mode)
+}
+
+/// Validate the object actually opened and defer truncation until after that
+/// check. This protects against a leaf replaced after the preflight lookup.
+fn validate_opened_regular_file(file: File, mode: OpenMode) -> Result<File> {
+    let metadata = file.metadata().map_err(from_io)?;
+    match EntryKind::of(&metadata) {
+        EntryKind::File => {}
+        EntryKind::Directory => return Err(SharedFolderError::IsADirectory),
+        _ => return Err(SharedFolderError::UnsupportedKind),
+    }
+    if mode == OpenMode::Truncate {
+        file.set_len(0).map_err(from_io)?;
+    }
+    Ok(file)
+}
+
 /// Opens a sub-directory without following links. A symlink is reported as
 /// [`SharedFolderError::SymlinkRefused`], any other non-directory as
 /// [`SharedFolderError::NotADirectory`].
@@ -588,26 +624,21 @@ impl SharedFolder {
             OpenMode::Write | OpenMode::Truncate => O_RDWR,
             OpenMode::CreateNew => O_RDWR | O_CREAT | O_EXCL,
         };
-        let fd = openat_fd(
-            dir_fd(&parent, &self.root),
-            &cstring(last)?,
-            access | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
-            CREATE_MODE,
-        )
-        .map_err(from_io)?;
-        let file = File::from(fd);
-        // The kind is checked on the descriptor that was opened, not on a
-        // name that may have changed since. Truncation waits for this check
-        // so that `O_TRUNC` never touches a non-regular object.
-        let metadata = file.metadata().map_err(from_io)?;
-        match EntryKind::of(&metadata) {
-            EntryKind::File => {}
-            EntryKind::Directory => return Err(SharedFolderError::IsADirectory),
-            _ => return Err(SharedFolderError::UnsupportedKind),
-        }
-        if mode == OpenMode::Truncate {
-            file.set_len(0).map_err(from_io)?;
-        }
+        let parent_fd = dir_fd(&parent, &self.root);
+        let name = cstring(last)?;
+        let flags = access | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
+        let file = if mode == OpenMode::CreateNew {
+            // Preserve atomic O_EXCL semantics, including EEXIST for any
+            // existing name (such as a dangling symlink or special file).
+            let fd = openat_fd(parent_fd, &name, flags, CREATE_MODE).map_err(from_io)?;
+            validate_opened_regular_file(File::from(fd), mode)?
+        } else {
+            open_existing_regular_file(
+                mode,
+                || metadata_at(parent_fd, &name),
+                || openat_fd(parent_fd, &name, flags, CREATE_MODE),
+            )?
+        };
         let id = self.allocate_handle();
         self.files.insert(
             id,
