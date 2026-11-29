@@ -613,6 +613,8 @@ public final class ScreenReader {
 /// The connection (section 7.1 and 11.4.1): owns the socket, reads the ANNOUNCE of every screen with its descriptor,
 /// and routes every message to the screen it names.
 public final class FrameReader {
+    /// Called immediately after the owned transport descriptor is closed. Used by product lifecycle smoke observers.
+    package var descriptorClosedObserverForTesting: (() -> Void)?
     private static let messageVersion = ScreenReader.messageVersion
     private static let kindVersion: UInt16 = 0
     private static let kindHello: UInt16 = 1
@@ -722,6 +724,7 @@ public final class FrameReader {
         if fd >= 0 {
             Darwin.close(fd)
             fd = -1
+            descriptorClosedObserverForTesting?()
         }
     }
 

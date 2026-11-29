@@ -128,6 +128,26 @@ struct ControlV2Options {
 
 // MARK: profile runner
 
+struct DisplayProfileModeSnapshot {
+    let modeChangeCount: UInt64
+    let active: Bool
+    let disabled: Bool
+    let width: UInt32
+    let height: UInt32
+    let stride: UInt32
+    let format: UInt32
+}
+
+/// Publish mode changes before frames on every profile poll, independently of DEBUG-only frame fault triggers.
+func queueChangedProfileModes(_ modes: [DisplayProfileModeSnapshot], writers: [FrameTransportWriter]) throws {
+    for (screen, writer) in writers.enumerated() where screen < modes.count {
+        let mode = modes[screen]
+        guard mode.modeChangeCount != writer.queuedMode else { continue }
+        try writer.queueMode(count: mode.modeChangeCount, active: mode.active, disabled: mode.disabled,
+                             width: mode.width, height: mode.height, stride: mode.stride, format: mode.format)
+    }
+}
+
 /// A display session of a test-only profile (1 or 4), stepped by `pollOnce` and published through the frame transport writer
 /// (FrameTransport.swift as it is). Without `--display-fd` the session is stepped and counted, and nothing is published.
 final class DisplayProfileRunner: ProfileRunner {
@@ -138,6 +158,11 @@ final class DisplayProfileRunner: ProfileRunner {
     private var helloBuffer: [UInt8] = []
     private var session: OpaquePointer?
     private var writers: [FrameTransportWriter] = []
+#if DEBUG
+    /// Opt-in only for the inherited S10-15 product lifecycle socket and profile 4.
+    private var windowLifecycleTriggerFD: Int32?
+    private var windowLifecycleFault: DisplayFaultDriver?
+#endif
     private(set) var isPolling = false
     private(set) var pollCount: UInt64 = 0
     private(set) var framesPublished: UInt64 = 0
@@ -187,6 +212,14 @@ final class DisplayProfileRunner: ProfileRunner {
         }
         session = created
         writers = built
+#if DEBUG
+        if displayFD != nil, profile == OD_DISPLAY_PROFILE_TWO_SCREENS_TEST.rawValue,
+           let triggerPath = ProcessInfo.processInfo.environment["OD_TEST_WINDOW_LIFECYCLE_SOCKET"] {
+            let triggerFD = try Self.connectWindowLifecycleSocket(path: triggerPath)
+            windowLifecycleTriggerFD = triggerFD
+            windowLifecycleFault = DisplayFaultDriver(fault: .windowLifecycle, windowLifecycleTriggerFD: triggerFD)
+        }
+#endif
         pollCount = 0
         framesPublished = 0
         isPolling = true
@@ -203,6 +236,9 @@ final class DisplayProfileRunner: ProfileRunner {
         isPolling = false
         writers = []
         closeLink()
+#if DEBUG
+        closeWindowLifecycleSocket()
+#endif
         guard let session else { return }
         self.session = nil
         let status = od_display_session_destroy(session)
@@ -214,6 +250,9 @@ final class DisplayProfileRunner: ProfileRunner {
         isPolling = false
         writers = []
         closeLink()
+#if DEBUG
+        closeWindowLifecycleSocket()
+#endif
         if let session {
             self.session = nil
             _ = od_display_session_destroy(session)
@@ -234,24 +273,41 @@ final class DisplayProfileRunner: ProfileRunner {
         pollCount += 1
         guard link == .streaming, let displayFD else { return }
         do {
-            for (screen, current) in writers.enumerated() {
+            let modeSnapshots = try writers.indices.map { screen in
                 let mode = try DisplaySmoke.screenMode(session, screen: screen)
-                if mode.mode_change_count != current.queuedMode {
-                    try current.queueMode(count: mode.mode_change_count, active: mode.flags & 1 != 0,
-                                          disabled: mode.flags & 4 != 0, width: mode.width, height: mode.height,
-                                          stride: mode.stride, format: mode.format)
+                return DisplayProfileModeSnapshot(
+                    modeChangeCount: mode.mode_change_count,
+                    active: mode.flags & 1 != 0,
+                    disabled: mode.flags & 4 != 0,
+                    width: mode.width,
+                    height: mode.height,
+                    stride: mode.stride,
+                    format: mode.format)
+            }
+            try queueChangedProfileModes(modeSnapshots, writers: writers)
+
+            let publishFromDevice = {
+                for (screen, current) in self.writers.enumerated() {
+                    let mode = try DisplaySmoke.screenMode(session, screen: screen)
+                    guard mode.flags & 1 != 0, mode.flags & 2 != 0,
+                          mode.generation > current.lastPublishedGeneration else { continue }
+                    let plain = od_display_mode(abi_version: vmhost_display_abi_version_v1(),
+                                                struct_size: UInt32(OD_DISPLAY_MODE_SIZE_V1), width: mode.width,
+                                                height: mode.height, stride: mode.stride, format: mode.format,
+                                                flags: mode.flags, reserved: 0, generation: mode.generation,
+                                                mode_change_count: mode.mode_change_count)
+                    if try current.publishFrame(session: session, mode: plain) { self.framesPublished += 1 }
                 }
             }
-            for (screen, current) in writers.enumerated() {
-                let mode = try DisplaySmoke.screenMode(session, screen: screen)
-                guard mode.flags & 1 != 0, mode.flags & 2 != 0, mode.generation > current.lastPublishedGeneration else { continue }
-                let plain = od_display_mode(abi_version: vmhost_display_abi_version_v1(),
-                                            struct_size: UInt32(OD_DISPLAY_MODE_SIZE_V1), width: mode.width,
-                                            height: mode.height, stride: mode.stride, format: mode.format,
-                                            flags: mode.flags, reserved: 0, generation: mode.generation,
-                                            mode_change_count: mode.mode_change_count)
-                if try current.publishFrame(session: session, mode: plain) { framesPublished += 1 }
+#if DEBUG
+            if let windowLifecycleFault, let writer = writers.first {
+                try windowLifecycleFault.tick(writer: writer, session: session, fd: displayFD, publishFromDevice: publishFromDevice)
+            } else {
+                try publishFromDevice()
             }
+#else
+            try publishFromDevice()
+#endif
             if let cursor = try DisplaySmoke.cursorSnapshot(session) {
                 _ = try writers[0].publishCursor(cursor, readImage: { destination, length in
                     try DisplaySmoke.readCursorImage(session, into: destination, length: length)
@@ -267,6 +323,49 @@ final class DisplayProfileRunner: ProfileRunner {
             }
         }
     }
+
+#if DEBUG
+    private static func connectWindowLifecycleSocket(path: String) throws -> Int32 {
+        let encodedPath = path.utf8CString
+        var address = sockaddr_un()
+        guard path.hasPrefix("/"), !path.utf8.contains(0), encodedPath.count < MemoryLayout.size(ofValue: address.sun_path) else {
+            throw FrameTransportError.hostRefusal("invalid OD_TEST_WINDOW_LIFECYCLE_SOCKET path")
+        }
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw FrameTransportError.channel("window-lifecycle socket errno \(errno)") }
+        address.sun_family = sa_family_t(AF_UNIX)
+        address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        withUnsafeMutableBytes(of: &address.sun_path) { bytes in
+            bytes.copyBytes(from: encodedPath.map { UInt8(bitPattern: $0) })
+        }
+        let connected = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard connected == 0 else {
+            let code = errno
+            Darwin.close(fd)
+            throw FrameTransportError.channel("window-lifecycle socket connect errno \(code)")
+        }
+        var noSigpipe: Int32 = 1
+        let flags = fcntl(fd, F_GETFL)
+        guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigpipe, socklen_t(MemoryLayout<Int32>.size)) == 0,
+              flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0,
+              fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 else {
+            let code = errno
+            Darwin.close(fd)
+            throw FrameTransportError.channel("window-lifecycle socket flags errno \(code)")
+        }
+        return fd
+    }
+
+    private func closeWindowLifecycleSocket() {
+        if let fd = windowLifecycleTriggerFD { Darwin.close(fd) }
+        windowLifecycleTriggerFD = nil
+        windowLifecycleFault = nil
+    }
+#endif
 
     // MARK: frame link
 

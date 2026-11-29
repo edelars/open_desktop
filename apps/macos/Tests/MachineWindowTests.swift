@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 @testable import ODDisplay
 @testable import ODShared
@@ -376,5 +377,424 @@ final class MachineWindowRealHostXCTests: XCTestCase {
         XCTAssertNil(presenter.shownSize, "no frame stays in the presenter after the end")
         channel.shutdown()
         frames.stop()
+    }
+}
+
+// MARK: S10-15 product window lifecycle smoke
+
+/// Opt-in native smoke for the real MachineController → ControlClientV2 → VMHost → MachineWindowCenter path. It deliberately uses
+/// NSWindow.performClose so the product delegate and confirmation/STOP policy run. Run with
+/// `OD_RUN_PRODUCT_WINDOW_LIFECYCLE=1 swift test --package-path apps --filter MachineWindowProductLifecycleXCTests` on macOS.
+final class MachineWindowProductLifecycleXCTests: XCTestCase {
+    private struct SeenFrame {
+        let runID: UUID
+        let frame: AcceptedFrame
+        let acceptedCount: Int
+        let fingerprint: UInt64
+    }
+
+    private final class LifecycleEventLog {
+        private let lock = NSLock()
+        private var events: [(UUID, MachineWindowLifecycleTestEvent)] = []
+
+        func append(runID: UUID, event: MachineWindowLifecycleTestEvent) {
+            lock.lock()
+            events.append((runID, event))
+            lock.unlock()
+        }
+
+        func contains(where predicate: ((UUID, MachineWindowLifecycleTestEvent)) -> Bool) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return events.contains(where: predicate)
+        }
+
+        func events(for runID: UUID) -> [MachineWindowLifecycleTestEvent] {
+            lock.lock()
+            defer { lock.unlock() }
+            return events.filter { $0.0 == runID }.map(\.1)
+        }
+    }
+
+    private final class TriggerSocket {
+        private final class ListenerState {
+            private let listener: Int32
+            private let queue = DispatchQueue(label: "od.product-window-lifecycle-socket")
+            private let connected = DispatchSemaphore(value: 0)
+            private let listenerCancelled = DispatchSemaphore(value: 0)
+            private var clients: [Int32] = []
+            private var sent = Set<Int32>()
+            private var stopped = false
+            private var cleanupFinished = false
+            private var source: DispatchSourceRead?
+            let path: String
+
+            init(path: String) throws {
+                self.path = path
+                listener = socket(AF_UNIX, SOCK_STREAM, 0)
+                guard listener >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+                var address = sockaddr_un()
+                address.sun_family = sa_family_t(AF_UNIX)
+                address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+                let encodedPath = path.utf8CString
+                guard encodedPath.count < MemoryLayout.size(ofValue: address.sun_path) else {
+                    Darwin.close(listener)
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENAMETOOLONG))
+                }
+                withUnsafeMutableBytes(of: &address.sun_path) { bytes in
+                    bytes.copyBytes(from: encodedPath.map { UInt8(bitPattern: $0) })
+                }
+                let bound = withUnsafePointer(to: &address) { pointer in
+                    pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.bind(listener, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                    }
+                }
+                guard bound == 0, listen(listener, 4) == 0 else {
+                    let code = errno
+                    Darwin.close(listener)
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(code))
+                }
+                let flags = fcntl(listener, F_GETFL)
+                guard flags >= 0, fcntl(listener, F_SETFL, flags | O_NONBLOCK) == 0 else {
+                    let code = errno
+                    Darwin.close(listener)
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(code))
+                }
+                let source = DispatchSource.makeReadSource(fileDescriptor: listener, queue: queue)
+                source.setEventHandler { [state = self] in state.acceptAvailable() }
+                let listenerDescriptor = listener
+                let cancellationSignal = listenerCancelled
+                source.setCancelHandler { [state = self, cancellationSignal, listenerDescriptor] in
+                    // This runs on the same serial queue as acceptAvailable, after no more accepts can race cleanup.
+                    Darwin.close(listenerDescriptor)
+                    for client in state.clients { Darwin.close(client) }
+                    state.clients.removeAll()
+                    state.sent.removeAll()
+                    unlink(state.path)
+                    state.cleanupFinished = true
+                    state.source = nil // break the ListenerState -> source -> handler -> ListenerState cycle
+                    cancellationSignal.signal()
+                }
+                self.source = source
+                source.resume()
+            }
+
+            /// The dispatch source serializes accept and shutdown; no blocking accept can race listener close.
+            private func acceptAvailable() {
+                while !stopped {
+                    let client = Darwin.accept(listener, nil, nil)
+                    if client < 0 {
+                        if errno == EAGAIN || errno == EWOULDBLOCK { return }
+                        return
+                    }
+                    var noSigpipe: Int32 = 1
+                    guard setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &noSigpipe, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
+                        Darwin.close(client)
+                        continue
+                    }
+                    clients.append(client)
+                    connected.signal()
+                }
+            }
+
+            /// Called only after the product auxiliary window's native `willClose` callback has returned.
+            func triggerNextFrame() throws {
+                let deadline = Date().addingTimeInterval(10)
+                while Date() < deadline {
+                    let didSend = try queue.sync { () throws -> Bool in
+                        guard !stopped, let client = clients.first(where: { !sent.contains($0) }) else { return false }
+                        sent.insert(client)
+                        var byte: UInt8 = 1
+                        let written = Darwin.send(client, &byte, 1, MSG_DONTWAIT)
+                        guard written == 1 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+                        return true
+                    }
+                    if didSend { return }
+                    _ = connected.wait(timeout: .now() + 0.1)
+                }
+                throw NSError(domain: "ProductWindowLifecycle", code: 1, userInfo: [NSLocalizedDescriptionKey: "VMHost did not connect to the inherited lifecycle test socket"])
+            }
+
+            @discardableResult
+            func close() -> Bool {
+                let alreadyFinished = queue.sync { () -> Bool in
+                    guard !cleanupFinished else { return true }
+                    guard !stopped else { return false }
+                    stopped = true
+                    source?.cancel()
+                    return false
+                }
+                if alreadyFinished { return true }
+                guard listenerCancelled.wait(timeout: .now() + 5) == .success else {
+                    // The cancel handler retains this state and its descriptors; it will finish cleanup if the queue resumes.
+                    return false
+                }
+                return true
+            }
+        }
+
+        private let state: ListenerState
+        let path: String
+
+        init(path: String) throws {
+            self.path = path
+            state = try ListenerState(path: path)
+        }
+
+        deinit { _ = state.close() }
+
+        func triggerNextFrame() throws { try state.triggerNextFrame() }
+        @discardableResult
+        func close() -> Bool { state.close() }
+    }
+
+    private final class RetainedAnnouncementCallbacks {
+        private let lock = NSLock()
+        private var callbacks: [UUID: () -> Void] = [:]
+
+        func retain(_ callback: @escaping () -> Void, for runID: UUID) {
+            lock.lock()
+            callbacks[runID] = callback
+            lock.unlock()
+        }
+
+        func take(for runID: UUID) -> (() -> Void)? {
+            lock.lock()
+            defer { lock.unlock() }
+            return callbacks.removeValue(forKey: runID)
+        }
+    }
+
+    private func vmhostPath() -> String? {
+        let candidates = [
+            Bundle(for: Self.self).bundleURL.deletingLastPathComponent().appendingPathComponent("od-vmhost").path,
+            URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+                .appendingPathComponent(".build/debug/od-vmhost").path,
+        ]
+        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    private func spin(until condition: () -> Bool, seconds: TimeInterval = 20) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while !condition() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        return condition()
+    }
+
+    private func processIsAlive(_ pid: pid_t?) -> Bool {
+        guard let pid else { return false }
+        return Darwin.kill(pid, 0) == 0 || errno == EPERM
+    }
+
+    private func isReaderDescriptorClosed(_ event: MachineWindowLifecycleTestEvent) -> Bool {
+        if case .frameReaderDescriptorClosed = event { return true }
+        return false
+    }
+
+    private func isReaderThreadFinished(_ event: MachineWindowLifecycleTestEvent) -> Bool {
+        if case .frameReaderThreadFinished = event { return true }
+        return false
+    }
+
+    private func isInputDescriptorClosed(_ event: MachineWindowLifecycleTestEvent) -> Bool {
+        if case .inputDescriptorClosed = event { return true }
+        return false
+    }
+
+    private func isInputShutdown(_ event: MachineWindowLifecycleTestEvent) -> Bool {
+        if case .inputShutdown = event { return true }
+        return false
+    }
+
+    private func isInputShutdownClosed(_ event: MachineWindowLifecycleTestEvent) -> Bool {
+        if case .inputShutdown(phase: .closed(_)) = event { return true }
+        return false
+    }
+
+    private func makeMachine(profile: MachineProfile, vmhost: String, root: URL, name: String) throws -> MachineController {
+        let bundle = root.appendingPathComponent("\(name).odvm", isDirectory: true)
+        try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
+        let config = BundleConfig(name: name, machineProfile: profile)
+        try BundleConfigStore.write(config, bundle: bundle, mode: .create)
+        let location = VMHostLocation(url: URL(fileURLWithPath: vmhost), source: .argument, isExecutable: true)
+        return MachineController(
+            entry: CatalogEntry(bundleURL: bundle), status: .config(BundleConfigCodec.read(bundle: bundle)), vmhost: location)
+    }
+
+    private func auxiliaryWindow(name: String) -> NSWindow? {
+        NSApp.windows.first { $0.title == "\(name) — Экран 1" && $0.isVisible }
+    }
+
+    func testProductWindowsFollowRealVMHostLifecycle() throws {
+        guard ProcessInfo.processInfo.environment["OD_RUN_PRODUCT_WINDOW_LIFECYCLE"] == "1" else {
+            throw XCTSkip("opt-in native product lifecycle smoke")
+        }
+        guard let vmhost = vmhostPath() else { throw XCTSkip("od-vmhost is not built next to the tests (run `swift build --package-path apps` first)") }
+        do { _ = try MetalPresenter() } catch { throw XCTSkip("no Metal device: \(error)") }
+        _ = NSApplication.shared
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("od-product-window-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // sockaddr_un has a short path limit; keep the listener name in /private/tmp while bundles stay under the system temporary root.
+        let socketPath = "/private/tmp/od-lifecycle-\(UUID().uuidString).sock"
+        let trigger = try TriggerSocket(path: socketPath)
+        defer { XCTAssertTrue(trigger.close(), "lifecycle socket cleanup completed within its bounded wait") }
+        let priorSocket = ProcessInfo.processInfo.environment["OD_TEST_WINDOW_LIFECYCLE_SOCKET"]
+        setenv("OD_TEST_WINDOW_LIFECYCLE_SOCKET", socketPath, 1)
+        defer {
+            if let priorSocket { setenv("OD_TEST_WINDOW_LIFECYCLE_SOCKET", priorSocket, 1) }
+            else { unsetenv("OD_TEST_WINDOW_LIFECYCLE_SOCKET") }
+        }
+
+        // One-screen profile through the same product host path: no auxiliary NSWindow is created.
+        let single = try makeMachine(profile: .displayTestPattern, vmhost: vmhost, root: root, name: "Single")
+        let singleCenter = MachineWindowCenter()
+        defer {
+            if single.hasSession { single.stop(); _ = spin { !single.hasSession } }
+            singleCenter.window(for: single)?.display.window.close()
+        }
+        single.windowHost = singleCenter
+        var singleFrames: [SeenFrame] = []
+        singleCenter.acceptedFrameObserverForTesting = { _, runID, screen, frame, count, fingerprint in
+            singleFrames.append(SeenFrame(runID: runID, frame: frame, acceptedCount: count, fingerprint: fingerprint))
+        }
+        single.start()
+        XCTAssertTrue(spin { single.runState == .running && singleCenter.window(for: single) != nil })
+        guard let singleWindow = singleCenter.window(for: single) else { return XCTFail("product center did not open screen 0") }
+        XCTAssertTrue(spin { singleFrames.contains { $0.runID == singleWindow.runIDForTesting && $0.frame.generation == 1 } })
+        XCTAssertTrue(singleWindow.display.window.isVisible)
+        XCTAssertNil(auxiliaryWindow(name: "Single"), "single-screen profile has only the primary NSWindow")
+        let singleInitial = singleFrames.first { $0.runID == singleWindow.runIDForTesting && $0.frame.generation == 1 }
+        XCTAssertEqual(singleInitial?.acceptedCount, 1)
+        XCTAssertEqual(singleInitial?.frame, AcceptedFrame(generation: 1, modeChangeCount: 1, width: 64, height: 48, stride: 256))
+        XCTAssertEqual(singleInitial?.fingerprint, 0xa7e57409c99a3b25)
+        single.stop()
+        XCTAssertTrue(spin { !single.hasSession && single.runState == .stopped })
+        singleWindow.display.window.performClose(nil)
+
+        // Two-screen profile: ANNOUNCE creates a real auxiliary NSWindow. Its native close leaves the reader and VMHost alive;
+        // only after the native delegate returns does the test socket ask the existing VMHost writer for the causal next frame.
+        let machine = try makeMachine(profile: .displayTwoScreensTest, vmhost: vmhost, root: root, name: "Product lifecycle")
+        let center = MachineWindowCenter()
+        defer {
+            if machine.hasSession { machine.stop(); _ = spin { !machine.hasSession } }
+            center.window(for: machine)?.display.window.close()
+            for window in NSApp.windows where window.title == "Product lifecycle — Экран 1" { window.close() }
+        }
+        machine.windowHost = center
+        var frames: [SeenFrame] = []
+        let lifecycleEvents = LifecycleEventLog()
+        let retainedAnnouncementCallbacks = RetainedAnnouncementCallbacks()
+        center.acceptedFrameObserverForTesting = { _, runID, screen, frame, count, fingerprint in
+            frames.append(SeenFrame(runID: runID, frame: frame, acceptedCount: count, fingerprint: fingerprint))
+        }
+        center.lifecycleEventObserverForTesting = { _, runID, event in lifecycleEvents.append(runID: runID, event: event) }
+        center.announcementCallbackQueuedObserverForTesting = { _, runID, callback in
+            retainedAnnouncementCallbacks.retain(callback, for: runID)
+        }
+        var alertResponse: NSApplication.ModalResponse = .alertSecondButtonReturn
+        var alertMessages: [String] = []
+        center.closeAlertResponderForTesting = { alert in
+            alertMessages.append(alert.messageText)
+            if alert.messageText == "Машина занята другой операцией" { return .alertFirstButtonReturn }
+            return alertResponse
+        }
+
+        machine.start()
+        XCTAssertTrue(spin { machine.runState == .running && center.window(for: machine) != nil })
+        guard let firstWindow = center.window(for: machine) else { return XCTFail("product center did not open screen 0") }
+        XCTAssertTrue(spin {
+            frames.contains { $0.runID == firstWindow.runIDForTesting && $0.frame.generation == 1 && $0.fingerprint == 0xa7e57409c99a3b25 }
+                && frames.contains { $0.runID == firstWindow.runIDForTesting && $0.frame.generation == 1 && $0.fingerprint == 0x9c1b4fa5897f2025 }
+                && auxiliaryWindow(name: "Product lifecycle") != nil
+        }, "both accepted initial frames and the ANNOUNCE-gated window must arrive")
+        let firstPrimaryFrame = frames.first { $0.runID == firstWindow.runIDForTesting && $0.frame.generation == 1 && $0.fingerprint == 0xa7e57409c99a3b25 }
+        let firstAuxiliaryFrame = frames.first { $0.runID == firstWindow.runIDForTesting && $0.frame.generation == 1 && $0.fingerprint == 0x9c1b4fa5897f2025 }
+        XCTAssertEqual(firstPrimaryFrame?.acceptedCount, 1)
+        XCTAssertEqual(firstPrimaryFrame?.frame, AcceptedFrame(generation: 1, modeChangeCount: 1, width: 64, height: 48, stride: 256))
+        XCTAssertEqual(firstAuxiliaryFrame?.acceptedCount, 1)
+        XCTAssertEqual(firstAuxiliaryFrame?.frame, AcceptedFrame(generation: 1, modeChangeCount: 1, width: 80, height: 60, stride: 320))
+        XCTAssertTrue(firstWindow.display.window.isVisible)
+        guard let firstAuxiliary = auxiliaryWindow(name: "Product lifecycle") else { return XCTFail("ANNOUNCE did not open screen 1") }
+        XCTAssertNotEqual(firstWindow.display.window.windowNumber, firstAuxiliary.windowNumber)
+        let firstPID = machine.processID
+        XCTAssertTrue(processIsAlive(firstPID), "the real VMHost process is alive before auxiliary close")
+
+        firstAuxiliary.performClose(nil)
+        XCTAssertTrue(spin { !firstAuxiliary.isVisible })
+        XCTAssertEqual(machine.runState, .running)
+        XCTAssertTrue(machine.hasSession)
+        XCTAssertEqual(machine.processID, firstPID)
+        XCTAssertTrue(processIsAlive(machine.processID), "closing screen 1 does not terminate VMHost")
+        XCTAssertNil(auxiliaryWindow(name: "Product lifecycle"), "screen 1 must not reopen in the same run")
+        try trigger.triggerNextFrame()
+        XCTAssertTrue(spin {
+            frames.contains { $0.runID == firstWindow.runIDForTesting && $0.frame.generation == 2 && $0.fingerprint == 0xbcb18a7dde24a325 }
+        }, "the normal product reader must accept screen-0 generation 2 after auxiliary willClose")
+        XCTAssertNil(auxiliaryWindow(name: "Product lifecycle"), "a later screen-1 frame must not reopen the closed window")
+
+        // If another operation owns the request slot, the production close policy refuses the close without sending STOP.
+        machine.pause()
+        XCTAssertTrue(machine.requestInFlight)
+        firstWindow.display.window.performClose(nil)
+        XCTAssertTrue(firstWindow.display.window.isVisible)
+        XCTAssertTrue(machine.hasSession)
+        XCTAssertEqual(machine.processID, firstPID)
+        XCTAssertTrue(alertMessages.contains("Машина занята другой операцией"))
+        XCTAssertTrue(spin { machine.runState == .paused && !machine.requestInFlight })
+        machine.resume()
+        XCTAssertTrue(spin { machine.runState == .running && !machine.requestInFlight })
+
+        // Cancel runs through the same confirmation path and keeps the process, window and frame session alive.
+        firstWindow.display.window.performClose(nil)
+        XCTAssertTrue(firstWindow.display.window.isVisible)
+        XCTAssertEqual(machine.runState, .running)
+        XCTAssertTrue(machine.hasSession)
+        XCTAssertEqual(machine.processID, firstPID)
+        XCTAssertTrue(alertMessages.contains { $0.contains("Product lifecycle") })
+
+        // A normal STOP ends the reader while preserving the stopped product window. Restart must replace it with a fresh run/window.
+        machine.stop()
+        XCTAssertTrue(spin { !machine.hasSession && machine.runState == .stopped })
+        XCTAssertTrue(firstWindow.display.window.isVisible)
+        XCTAssertTrue(firstWindow.isEnded)
+        XCTAssertTrue(spin { lifecycleEvents.contains { $0.0 == firstWindow.runIDForTesting && isReaderDescriptorClosed($0.1) } }, "reader close callback must follow its owned close syscall")
+        XCTAssertTrue(spin { lifecycleEvents.contains { $0.0 == firstWindow.runIDForTesting && isReaderThreadFinished($0.1) } }, "reader thread must finish")
+        XCTAssertTrue(lifecycleEvents.contains { $0.0 == firstWindow.runIDForTesting && isInputDescriptorClosed($0.1) }, "input close callback must follow its owned close syscall")
+        XCTAssertTrue(lifecycleEvents.contains { $0.0 == firstWindow.runIDForTesting && isInputShutdown($0.1) }, "controller must invoke input shutdown")
+        XCTAssertTrue(lifecycleEvents.contains { $0.0 == firstWindow.runIDForTesting && isInputShutdownClosed($0.1) }, "input channel must be closed by the time shutdown returns")
+        print("lifecycle STOP events: \(lifecycleEvents.events(for: firstWindow.runIDForTesting).map { String(describing: $0) })")
+        guard let staleAnnouncement = retainedAnnouncementCallbacks.take(for: firstWindow.runIDForTesting) else {
+            return XCTFail("the first run's actual queued ANNOUNCE callback was not retained")
+        }
+        staleAnnouncement()
+        XCTAssertNil(auxiliaryWindow(name: "Product lifecycle"), "a retained ANNOUNCE callback from the ended run cannot reopen screen 1")
+        machine.start()
+        XCTAssertTrue(spin { machine.runState == .running && center.window(for: machine) !== firstWindow })
+        guard let secondWindow = center.window(for: machine) else { return XCTFail("restart did not open a fresh product window") }
+        XCTAssertTrue(spin {
+            frames.contains { $0.runID == secondWindow.runIDForTesting && $0.frame.generation == 1 && $0.fingerprint == 0xa7e57409c99a3b25 }
+                && auxiliaryWindow(name: "Product lifecycle") != nil
+        })
+        XCTAssertNotEqual(secondWindow.runIDForTesting, firstWindow.runIDForTesting, "each run has a fresh frame session identity")
+        XCTAssertNotEqual(machine.processID, firstPID, "restart creates a new VMHost process")
+        XCTAssertFalse(firstWindow.display.window.isVisible, "the ended window from the previous run is not revived")
+
+        // Primary-first native close while screen 1 is visible: accepted response executes the existing STOP and window teardown path.
+        guard let secondAuxiliary = auxiliaryWindow(name: "Product lifecycle") else { return XCTFail("second run did not announce screen 1") }
+        alertResponse = .alertFirstButtonReturn
+        secondWindow.display.window.performClose(nil)
+        XCTAssertTrue(spin { !secondWindow.display.window.isVisible && !secondAuxiliary.isVisible })
+        XCTAssertTrue(spin { !machine.hasSession && machine.runState == .stopped })
+        XCTAssertEqual(machine.lastExit?.termination, .exited(0))
+        XCTAssertTrue(spin { lifecycleEvents.contains { $0.0 == secondWindow.runIDForTesting && isReaderDescriptorClosed($0.1) } }, "primary close must close reader fd")
+        XCTAssertTrue(spin { lifecycleEvents.contains { $0.0 == secondWindow.runIDForTesting && isReaderThreadFinished($0.1) } }, "primary close must join reader thread")
+        XCTAssertTrue(lifecycleEvents.contains { $0.0 == secondWindow.runIDForTesting && isInputDescriptorClosed($0.1) }, "primary close must close input fd")
+        XCTAssertTrue(lifecycleEvents.contains { $0.0 == secondWindow.runIDForTesting && isInputShutdown($0.1) }, "primary close must invoke input shutdown")
+        XCTAssertTrue(lifecycleEvents.contains { $0.0 == secondWindow.runIDForTesting && isInputShutdownClosed($0.1) }, "primary close must leave input channel closed")
+        print("lifecycle primary-close events: \(lifecycleEvents.events(for: secondWindow.runIDForTesting).map { String(describing: $0) })")
+        XCTAssertNil(center.window(for: machine), "closed primary controller is removed from the product center")
+        XCTAssertNil(auxiliaryWindow(name: "Product lifecycle"))
+        XCTAssertTrue(alertMessages.filter { $0.contains("Product lifecycle") }.count >= 2, "cancel and confirm used the production alert decision point")
     }
 }

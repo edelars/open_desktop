@@ -49,6 +49,7 @@ package final class InputChannelUI {
 
     private let fd: Int32
     private let protocolVersion: UInt16
+    private let descriptorClosedObserverForTesting: (() -> Void)?
     private(set) var state = State.handshake
     private(set) var queue = InputQueue()
     private var decoder = InputDecoder(direction: .hostToUI)
@@ -66,9 +67,10 @@ package final class InputChannelUI {
     /// Called on every change of what the window shows about input.
     var onChange: (() -> Void)?
 
-    package init(fd: Int32, protocolVersion: UInt16 = 1) throws {
+    package init(fd: Int32, protocolVersion: UInt16 = 1, descriptorClosedObserverForTesting: (() -> Void)? = nil) throws {
         self.fd = fd
         self.protocolVersion = protocolVersion
+        self.descriptorClosedObserverForTesting = descriptorClosedObserverForTesting
         guard protocolVersion == 1 || protocolVersion == 2 else {
             Darwin.close(fd)
             throw InputProtocolError.incompatibleVersion(protocolVersion)
@@ -151,6 +153,7 @@ package final class InputChannelUI {
         hostStatus = nil
         Darwin.close(fd)
         state = final
+        descriptorClosedObserverForTesting?()
         onChange?()
     }
 

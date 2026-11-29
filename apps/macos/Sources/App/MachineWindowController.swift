@@ -3,6 +3,18 @@ import Foundation
 import ODDisplay
 import ODShared
 
+enum MachineWindowLifecycleTestEvent {
+    case frameReaderThreadFinished
+    case frameReaderDescriptorClosed
+    case inputShutdown(phase: InputPhase?)
+    case inputDescriptorClosed
+}
+
+struct MachineWindowTestObservers {
+    var lifecycleEvent: ((UUID, MachineWindowLifecycleTestEvent) -> Void)?
+    var announcementCallbackQueued: ((UUID, @escaping () -> Void) -> Void)?
+}
+
 // The machine window inside the application (S11-10). On `running` the application opens a window for the machine: a reader of
 // frame transport v3 on `--display-fd 5` (ODShared `FrameReader`, own thread), the input channel on `--input-fd 4` (`InputChannelUI`),
 // and `DisplayWindow` with `MetalPresenter` from the target ODDisplay (the same code as the smoke viewer, which is not copied).
@@ -27,17 +39,40 @@ final class MachineFrameSession {
     private var replayRequested = Set<Int>()
     private var stopFlag = false
     let runID: UUID
+    /// Optional test observation of a frame accepted by this reader. The digest is computed inside the valid copy callback, but only when
+    /// an observer is installed; regular app runs pay no hashing cost.
+    private let acceptedFrameObserver: ((UUID, Int, AcceptedFrame, Int, UInt64) -> Void)?
+    private let readerStoppedObserver: ((UUID) -> Void)?
+    private var observedReaderThread: Thread?
     /// Per-screen callbacks are delivered on the main thread and carry the immutable run identity.
     var onScreenAnnounced: ((UUID, Int) -> Void)?
     var onUpdate: ((UUID, Int, FrameReaderState, ShownFrame?) -> Void)?
+    var onAnnouncementCallbackQueued: ((UUID, @escaping () -> Void) -> Void)?
 
     static let announceTimeoutMs: UInt64 = 10_000
 
     /// Takes ownership of `fd`.
-    init(fd: Int32, presenter: MetalPresenter, runID: UUID = UUID()) {
+    init(
+        fd: Int32, presenter: MetalPresenter, runID: UUID = UUID(),
+        acceptedFrameObserver: ((UUID, Int, AcceptedFrame, Int, UInt64) -> Void)? = nil,
+        readerStoppedObserver: ((UUID) -> Void)? = nil,
+        readerDescriptorClosedObserver: (() -> Void)? = nil
+    ) {
         reader = FrameReader(fd: fd)
+        reader.descriptorClosedObserverForTesting = readerDescriptorClosedObserver
         presenters = [0: presenter]
         self.runID = runID
+        self.acceptedFrameObserver = acceptedFrameObserver
+        self.readerStoppedObserver = readerStoppedObserver
+    }
+
+    private static func fingerprint(_ bytes: UnsafeRawBufferPointer) -> UInt64 {
+        var value: UInt64 = 14_695_981_039_346_656_037
+        for byte in bytes {
+            value ^= UInt64(byte)
+            value = value &* 1_099_511_628_211
+        }
+        return value
     }
 
     /// Called on the main thread after screen 1's ANNOUNCE creates its auxiliary window.
@@ -78,7 +113,27 @@ final class MachineFrameSession {
 
     func start() {
         reader.start(announceTimeoutMs: MachineFrameSession.announceTimeoutMs)
-        Thread.detachNewThread { [self] in loop() }
+        let thread = Thread { [self] in
+            loop()
+            guard let readerStoppedObserver else { return }
+            DispatchQueue.main.async { [weak self] in
+                self?.notifyReaderThreadStopped(observer: readerStoppedObserver)
+            }
+        }
+        if readerStoppedObserver != nil { observedReaderThread = thread }
+        thread.start()
+    }
+
+    private func notifyReaderThreadStopped(observer: @escaping (UUID) -> Void) {
+        guard let thread = observedReaderThread else { return }
+        guard thread.isFinished else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.001) { [weak self] in
+                self?.notifyReaderThreadStopped(observer: observer)
+            }
+            return
+        }
+        observedReaderThread = nil
+        observer(runID)
     }
 
     /// The thread ends within one pump (100 ms) and closes the socket: VMHost sees EOF on the frame link.
@@ -105,11 +160,20 @@ final class MachineFrameSession {
             let beforeCursorCount = reader.primary?.cursorAcceptedCount ?? 0
             var uploaded = Set<Int>()
             var cursorUploaded = false
+            var copiedFrames: [Int: (frame: AcceptedFrame, fingerprint: UInt64)] = [:]
+            func upload(screen: Int, pixels: UnsafeRawPointer, frame: AcceptedFrame, presenter: MetalPresenter) -> Bool {
+                let staged = presenter.upload(pixels: pixels, frame: frame)
+                if staged, acceptedFrameObserver != nil {
+                    let bytes = UnsafeRawBufferPointer(start: pixels, count: frame.stride * frame.height)
+                    copiedFrames[screen] = (frame, Self.fingerprint(bytes))
+                }
+                return staged
+            }
             _ = reader.pump(
                 timeoutMs: 100,
                 copy: { screen, pixels, frame in
                     guard let presenter = currentPresenter(screen) else { return false }
-                    let staged = presenter.upload(pixels: pixels, frame: frame)
+                    let staged = upload(screen: screen, pixels: pixels, frame: frame, presenter: presenter)
                     if staged { uploaded.insert(screen) }
                     return staged
                 },
@@ -122,7 +186,7 @@ final class MachineFrameSession {
             for screen in replayScreens {
                 _ = reader.replayLatestFrame(screen: screen) { screen, pixels, frame in
                     guard let presenter = currentPresenter(screen) else { return false }
-                    let staged = presenter.upload(pixels: pixels, frame: frame)
+                    let staged = upload(screen: screen, pixels: pixels, frame: frame, presenter: presenter)
                     if staged { uploaded.insert(screen) }
                     return staged
                 }
@@ -140,6 +204,16 @@ final class MachineFrameSession {
                 guard let presenter = currentPresenter(screen) else { continue }
                 if reader.screens[screen].acceptedCount != (beforeCounts.indices.contains(screen) ? beforeCounts[screen] : 0) {
                     presenter.commit()
+                    if let observer = acceptedFrameObserver,
+                       let accepted = reader.screens[screen].lastFrame,
+                       let copied = copiedFrames[screen], copied.frame.generation == accepted.generation {
+                        let acceptedCount = reader.screens[screen].acceptedCount
+                        let runID = runID
+                        let fingerprint = copied.fingerprint
+                        DispatchQueue.main.async {
+                            observer(runID, screen, accepted, acceptedCount, fingerprint)
+                        }
+                    }
                 } else if uploaded.contains(screen) {
                     presenter.discard()
                 }
@@ -154,7 +228,12 @@ final class MachineFrameSession {
             if !announcedScreen1, reader.screens.indices.contains(1), reader.screens[1].announced {
                 announcedScreen1 = true
                 let runID = runID
-                DispatchQueue.main.async { [weak self] in self?.onScreenAnnounced?(runID, 1) }
+                let callback: () -> Void = { [weak self] in
+                    guard let self else { return }
+                    self.onScreenAnnounced?(runID, 1)
+                }
+                onAnnouncementCallbackQueued?(runID, callback)
+                DispatchQueue.main.async(execute: callback)
             }
 
             for screen in 0...1 {
@@ -192,6 +271,8 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
     private weak var center: MachineWindowCenter?
     private let frames: MachineFrameSession
     private let runID: UUID
+    private let closeAlertResponder: ((NSAlert) -> NSApplication.ModalResponse)?
+    private let testObservers: MachineWindowTestObservers
     private let input: InputChannelUI?
     private let profileText: String?
     private var screenCoordinator: MachineScreenCoordinator!
@@ -205,14 +286,20 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
     private(set) var isEnded = false
 
     var scaling: WindowScaling { WindowScaling(display.mode) }
+    var runIDForTesting: UUID { runID }
     var isCaptured: Bool { capture.isCaptured }
 
     /// Takes ownership of both descriptors (also when it throws). `frame` is the frame of the window of an earlier run, if any.
     init(
-        machine: MachineController, displayFD: Int32, inputFD: Int32?, center: MachineWindowCenter, frame: NSRect?
+        machine: MachineController, displayFD: Int32, inputFD: Int32?, center: MachineWindowCenter, frame: NSRect?,
+        acceptedFrameObserver: ((UUID, Int, AcceptedFrame, Int, UInt64) -> Void)? = nil,
+        closeAlertResponder: ((NSAlert) -> NSApplication.ModalResponse)? = nil,
+        testObservers: MachineWindowTestObservers = MachineWindowTestObservers()
     ) throws {
         self.machine = machine
         self.center = center
+        self.closeAlertResponder = closeAlertResponder
+        self.testObservers = testObservers
         runState = machine.runState
         runID = UUID()
         profileText = machine.config.map { MachinePresentation.profileText($0.machineProfile) }
@@ -225,11 +312,26 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
             throw error
         }
         // The channel closes the descriptor itself when it cannot be configured; the window then has no input.
-        let channel = inputFD.flatMap { try? InputChannelUI(fd: $0, protocolVersion: 2) }
+        let lifecycleRunID = runID
+        let channel = inputFD.flatMap { descriptor in
+            try? InputChannelUI(fd: descriptor, protocolVersion: 2, descriptorClosedObserverForTesting: testObservers.lifecycleEvent.map { observer in
+                { observer(lifecycleRunID, .inputDescriptorClosed) }
+            })
+        }
         input = channel
         display = DisplayWindow(
             presenter: presenter, title: machine.displayName, contentSize: NSSize(width: 800, height: 600), mode: .fit, input: channel)
-        frames = MachineFrameSession(fd: displayFD, presenter: presenter, runID: runID)
+        frames = MachineFrameSession(
+            fd: displayFD, presenter: presenter, runID: runID, acceptedFrameObserver: acceptedFrameObserver,
+            readerStoppedObserver: testObservers.lifecycleEvent.map { observer in
+                { callbackRunID in
+                    observer(callbackRunID, .frameReaderThreadFinished)
+                }
+            },
+            readerDescriptorClosedObserver: testObservers.lifecycleEvent.map { observer in
+                { observer(lifecycleRunID, .frameReaderDescriptorClosed) }
+                }
+            )
         super.init()
         let sessionRunID = self.runID
         screenCoordinator = MachineScreenCoordinator(runID: runID, sinks: .init(
@@ -241,8 +343,7 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
             stopMachine: { [weak self] in self?.machine.stop() },
             teardownPrimarySession: { [weak self] in
                 guard let self else { return }
-                self.frames.stop()
-                self.display.tearDownInput()
+                self.tearDownChannels()
             }))
         let window = display.window
         window.delegate = self
@@ -264,6 +365,7 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
         frames.onScreenAnnounced = { [weak self] callbackRunID, screen in
             self?.screenCoordinator.announced(screen: screen, runID: callbackRunID)
         }
+        frames.onAnnouncementCallbackQueued = testObservers.announcementCallbackQueued
         frames.onUpdate = { [weak self] callbackRunID, screen, state, shown in
             guard let self else { return }
             self.screenCoordinator.update(screen: screen, state: state, shown: shown, runID: callbackRunID)
@@ -353,9 +455,14 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
         isEnded = true
         capture.release()
         screenCoordinator.endSession(runID: runID)
+        tearDownChannels()
+        auxiliaryWindow?.machineStateChanged(runState)
+    }
+
+    private func tearDownChannels() {
         frames.stop()
         display.tearDownInput()
-        auxiliaryWindow?.machineStateChanged(runState)
+        testObservers.lifecycleEvent?(runID, .inputShutdown(phase: display.inputPhase))
     }
 
     // MARK: menu actions
@@ -409,7 +516,8 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
             alert.alertStyle = .warning
             alert.addButton(withTitle: "Остановить и закрыть")
             alert.addButton(withTitle: "Отмена")
-            guard alert.runModal() == .alertFirstButtonReturn else { return false }
+            let response = closeAlertResponder?(alert) ?? alert.runModal()
+            guard response == .alertFirstButtonReturn else { return false }
             // The state may have changed while the question was open: the stop is repeated only if it is still allowed.
             guard machine.allows(.stop) else { return false }
             screenCoordinator.confirmedPrimaryClose(runID: runID)
@@ -420,7 +528,7 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
             alert.informativeText = "Остановить её сейчас нельзя. Повторите закрытие через секунду."
             alert.alertStyle = .informational
             alert.addButton(withTitle: "OK")
-            alert.runModal()
+            _ = closeAlertResponder?(alert) ?? alert.runModal()
             return false
         }
     }
@@ -530,6 +638,12 @@ final class MachineWindowCenter: NSObject, ObservableObject, MachineWindowHost {
     @Published private(set) var active: MachineWindowController?
     private var windows: [String: MachineWindowController] = [:]
 
+    /// Test-only seams for the real product controller path; nil in the application.
+    var acceptedFrameObserverForTesting: ((MachineController, UUID, Int, AcceptedFrame, Int, UInt64) -> Void)?
+    var closeAlertResponderForTesting: ((NSAlert) -> NSApplication.ModalResponse)?
+    var lifecycleEventObserverForTesting: ((MachineController, UUID, MachineWindowLifecycleTestEvent) -> Void)?
+    var announcementCallbackQueuedObserverForTesting: ((MachineController, UUID, @escaping () -> Void) -> Void)?
+
     /// A machine window is a window that exists and has not ended its run.
     func window(for machine: MachineController) -> MachineWindowController? { windows[machine.id] }
 
@@ -553,8 +667,31 @@ final class MachineWindowCenter: NSObject, ObservableObject, MachineWindowHost {
             return
         }
         do {
+            let observer: ((UUID, Int, AcceptedFrame, Int, UInt64) -> Void)?
+            if acceptedFrameObserverForTesting != nil {
+                observer = { [weak self, weak machine] runID, screen, frame, count, fingerprint in
+                    guard let self, let machine else { return }
+                    self.acceptedFrameObserverForTesting?(machine, runID, screen, frame, count, fingerprint)
+                }
+            } else {
+                observer = nil
+            }
+            var testObservers = MachineWindowTestObservers()
+            if lifecycleEventObserverForTesting != nil {
+                testObservers.lifecycleEvent = { [weak self, weak machine] runID, event in
+                    guard let self, let machine else { return }
+                    self.lifecycleEventObserverForTesting?(machine, runID, event)
+                }
+            }
+            if announcementCallbackQueuedObserverForTesting != nil {
+                testObservers.announcementCallbackQueued = { [weak self, weak machine] runID, callback in
+                    guard let self, let machine else { return }
+                    self.announcementCallbackQueuedObserverForTesting?(machine, runID, callback)
+                }
+            }
             let created = try MachineWindowController(
-                machine: machine, displayFD: displayFD, inputFD: channels.input, center: self, frame: old?.display.window.frame)
+                machine: machine, displayFD: displayFD, inputFD: channels.input, center: self, frame: old?.display.window.frame,
+                acceptedFrameObserver: observer, closeAlertResponder: closeAlertResponderForTesting, testObservers: testObservers)
             windows[machine.id] = created
             old?.closeWithoutQuestion()
             created.machineStateChanged(machine.runState)

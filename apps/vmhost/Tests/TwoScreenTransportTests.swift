@@ -649,6 +649,34 @@ final class TwoScreenTransportXCTests: XCTestCase {
         XCTAssertEqual(rig.reader.screens[0].acceptedCount, accepted0)
     }
 
+    func testProfileModePublisherSendsActiveAndDisabledTransitions() throws {
+        let rig = try TwoScreenRig()
+        try rig.publish(screen: 0, generation: 1, modeCount: 1, width: 64, height: 48)
+        try rig.publish(screen: 1, generation: 1, modeCount: 1, width: 80, height: 60)
+        rig.drain()
+        XCTAssertEqual(rig.reader.windowState(screen: 0), .showing)
+        XCTAssertEqual(rig.reader.windowState(screen: 1), .showing)
+
+        try queueChangedProfileModes([
+            DisplayProfileModeSnapshot(modeChangeCount: 2, active: true, disabled: false,
+                                       width: 32, height: 24, stride: 128, format: 1),
+            DisplayProfileModeSnapshot(modeChangeCount: 2, active: false, disabled: true,
+                                       width: 0, height: 0, stride: 0, format: 0),
+        ], writers: rig.writers)
+        rig.drain()
+        XCTAssertEqual(rig.reader.windowState(screen: 0), .modeChanging, "active MODE is published before its replacement FRAME")
+        XCTAssertEqual(rig.reader.windowState(screen: 1), .disabled, "inactive screen publishes MODE(DISABLED)")
+
+        XCTAssertTrue(try rig.publish(screen: 0, generation: 2, modeCount: 2, width: 32, height: 24))
+        rig.drain()
+        XCTAssertEqual(rig.reader.windowState(screen: 0), .showing)
+        XCTAssertEqual(rig.reader.screens[0].lastFrame?.width, 32)
+        XCTAssertEqual(rig.reader.screens[0].lastFrame?.modeChangeCount, 2)
+        XCTAssertEqual(rig.reader.windowState(screen: 1), .disabled)
+        XCTAssertFalse(try rig.publish(screen: 1, generation: 2, modeCount: 2, width: 80, height: 60),
+                       "an inactive screen must not publish a frame")
+    }
+
     func testAFrameWithAnOldModeChangeCountIsAProtocolErrorOfTheReader() throws {
         // After MODE(DISABLED), a FRAME breaks the connection: this case is caught by "FRAME while the mode is inactive"
         // (the stale count is not what triggers it) ...
