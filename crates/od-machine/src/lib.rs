@@ -540,7 +540,7 @@ pub use stage4_uart_irq_probe::{
 pub use stage10_display_probe::{
     LoadedStage10DisplayProbe, Stage10DisplayProbeError, Stage10DisplayProbeReport,
     Stage10DisplayScreenReport, Stage10ProbeOutcome, Stage10ProbeStep, load_stage10_display_probe,
-    load_stage10_display_probe_with_second_screen,
+    load_stage10_display_probe_with_agent_channel, load_stage10_display_probe_with_second_screen,
 };
 
 pub use litmus::{

@@ -11,9 +11,9 @@
 
 use crate::acpi_blob::sha256;
 use crate::{
-    DisplayHandle, DisplayMode, DisplayReadError, FIRMWARE_IMAGE_BYTES, FirmwareBoardConfig,
-    FirmwareBoardError, FrameInfo, LoadedFirmwareBoard, MachineBus, PagedProbeExit,
-    load_firmware_image,
+    AgentChannel, DisplayHandle, DisplayMode, DisplayReadError, FIRMWARE_IMAGE_BYTES,
+    FirmwareBoardConfig, FirmwareBoardError, FrameInfo, LoadedFirmwareBoard, MachineBus,
+    PagedProbeExit, load_firmware_image,
 };
 use od_isa::Register;
 use std::fmt;
@@ -116,6 +116,22 @@ pub fn load_stage10_display_probe_with_second_screen(
     image: &[u8],
     second_screen: bool,
 ) -> Result<LoadedStage10DisplayProbe, Stage10DisplayProbeError> {
+    load_stage10_display_probe_with_options(image, second_screen, false)
+}
+
+/// Loads the Stage 10 display probe with an opt-in COM2 agent channel on the same firmware board.
+/// This is a bounded S11-22 host integration profile; the existing S10-09 profile stays unchanged.
+pub fn load_stage10_display_probe_with_agent_channel(
+    image: &[u8],
+) -> Result<LoadedStage10DisplayProbe, Stage10DisplayProbeError> {
+    load_stage10_display_probe_with_options(image, false, true)
+}
+
+fn load_stage10_display_probe_with_options(
+    image: &[u8],
+    second_screen: bool,
+    agent_channel: bool,
+) -> Result<LoadedStage10DisplayProbe, Stage10DisplayProbeError> {
     if image.len() > FIRMWARE_IMAGE_BYTES {
         return Err(Stage10DisplayProbeError::ImageTooLarge {
             actual: image.len(),
@@ -125,6 +141,7 @@ pub fn load_stage10_display_probe_with_second_screen(
     padded[..image.len()].copy_from_slice(image);
     let mut config = FirmwareBoardConfig::default();
     config.second_screen = second_screen;
+    config.agent_channel = agent_channel;
     let board = load_firmware_image(&padded, &config).map_err(Stage10DisplayProbeError::Board)?;
     Ok(LoadedStage10DisplayProbe {
         board,
@@ -135,6 +152,11 @@ pub fn load_stage10_display_probe_with_second_screen(
 }
 
 impl LoadedStage10DisplayProbe {
+    /// Returns the COM2 host channel when it was enabled in the board configuration.
+    pub fn agent_channel(&self) -> Option<AgentChannel> {
+        self.board.agent_channel()
+    }
+
     /// Executes at most `budget` guest instructions. After a final outcome (HLT or a
     /// failure) it executes nothing and repeats that outcome with `retired = 0`.
     pub fn step(&mut self, budget: u64) -> Result<Stage10ProbeStep, FirmwareBoardError> {

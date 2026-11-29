@@ -55,8 +55,8 @@ S11-00 принят после архитектурного ревью 2026-11-2
 | S11-14 | not_started | — | — | Сквозной срез оболочки и измерения | S11-05c, S11-08, S11-10, S11-11, S11-13 |
 | S11-20 | accepted | — | Независимое ADR/protocol review прошло 2026-11-28; owner choice COM2 подтверждён 2026-11-28 | ADR-0007 и протокол гостевого агента | S11-00 |
 | S11-21 | accepted | stage11 | Независимые code и final regression reviews PASS; system gate 21/21 | Устройство канала агента в `od-machine` и ABI | S11-20; граница с открытой S4-24 зафиксирована |
-| S11-22 | implemented, review passed (not accepted) | stage11 | Opus high: 7 minor исправлены |  Сервис агента в VMHost: handshake, время, shutdown | S11-04, S11-21 |
-| S11-23 | not_started | — | — | Freestanding probe агента — сквозной срез без ОС | S11-21, S11-22; blocked до S10-09 (сессия «CPU + устройства») |
+| S11-22 | implemented, review passed (not accepted) | stage11 | Opus high: 7 minor исправлены; session→COM2 bounded bridge added 2026-11-29, independent review pending | Сервис агента в VMHost: handshake, время, shutdown | S11-04, S11-21 |
+| S11-23 | not_started | — | — | Freestanding probe агента — сквозной срез без ОС | S11-21, S11-22; blocked до S11-22 acceptance and guest COM2 PIO proof |
 | S11-24 | not_started | — | — | Буфер обмена (текст): host-часть | S11-22, S11-10 |
 | S11-25 | not_started | — | — | Drag-and-drop файлов: контракт и host-часть | S11-22, S11-10 |
 | S11-26 | implemented, review passed (not accepted) | stage11 | ISSUE-656(2),(4),(6): bounded code reviews passed; full shared-folder contract remains open | Общие папки: контракт и host-сервис с защитой корня | S11-00, S11-03, S11-20 |
@@ -478,9 +478,15 @@ Reset-only measurement gate, повторённый при требуемом п
 - `ACK in_progress` остаётся намеренно неподдержанным: протокол разрешает его как ответ повторного запроса, но ControlClientV2 не повторяет запросы; отдельный ACK такого типа нарушает текущий контракт клиента. Гостевая сторона, COM2, реальные тайминги и визуальное отображение в приложении/CLI в этой регрессии не проверялись.
 - Проверки на macOS arm64, SDK 27.0: `swift test --filter ControlClientV2XCTests` — 33/33 клиентских тестов passed; отдельно `swift test --filter 'LifecycleXCTests|AgentServiceXCTests'` — 41/41 VMHost lifecycle/agent-service тест passed. Фильтр также встретил один отдельный opt-in AppKit product smoke, который был пропущен по умолчанию. `swift build --product od-vmhost` passed. В sandbox запуск блокировался доступом к Xcode module cache; повторные запуски с разрешённым системным доступом прошли. Ошибок реализации клиента не обнаружено; устранён пробел в регрессионном покрытии.
 
+**Дополнительный bounded-срез session→COM2 (2026-11-29; приёмка S11-22 не заявляется).** Добавлен opt-in профиль 8 display-session ABI, который загружает Stage 10 probe с `handoff_minor_max=17`, включает COM2 на той же firmware board и предоставляет additive getter `od_display_session_agent_channel_v1`. Референсы учитывают owner session: каждый getter создаёт самостоятельный handle общей `AgentChannel`, release снимает одну ссылку, а destroy инвалидирует все оставшиеся до освобождения платы. Default/profile 2 S10-09 не менялся; профили без COM2 возвращают `NO_AGENT_CHANNEL` без записи в output slot. Для проверяемости сохранён отдельный probe image fixture с соответствующим handoff minor.
+
+Расширенные ABI boundary tests покрывают NULL/unaligned output, непустой output slot, NULL/forged/destroyed session, BUSY, failed state, destroy while acquire is busy и повторный acquire после освобождения. Owner-isolation test создаёт две сессии и подтверждает, что destroy одной инвалидирует только её channel handle. Отдельный profile-8 public path квантует `step` до HLT (25 983 retired), `read_frame` побайтно совпадает с bars golden; полученный COM2 handle остаётся валиден после HLT и инвалидируется на destroy.
+
+Проверки: `cargo test -p od-host --offline --lib display::tests::` — 31 passed; `cargo test -p od-host --offline --lib agent_abi_v1::` — 11 passed; `cargo check -p od-host --all-targets --offline` — passed; `cargo fmt --all -- --check` — passed; `cargo test -p od-machine --offline stage10_display_probe::` — 8 passed; `python3 -m unittest tools.build.test_build_stage10_display_probe` — 14 passed; C11/C++17 syntax checks обоих ABI headers — passed. Сборки показывали прежние warnings в `od-machine`/`od-host`, новый warning не появился. `python3 tools/check_layout.py` остановился на unmapped root `.build`; текущий bounded-срез не добавляет новых каталогов. Независимое review bridge ещё не проведено; поэтому этот slice не считается завершённым и S11-22 остаётся открытой.
+
 ### S11-23. Freestanding probe агента — сквозной срез без ОС
 
-_Не начата. Раздел заполняется вместе с задачей._
+_Не начата. S10-09 display-session доступен; осталось завершить S11-22 VMHost session integration/acceptance и отдельно доказать guest CPU PIO COM2._
 
 ### S11-24. Буфер обмена (текст): host-часть
 

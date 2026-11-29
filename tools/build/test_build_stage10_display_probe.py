@@ -57,6 +57,20 @@ class Stage10DisplayProbeBuilderTest(unittest.TestCase):
                          b"".join(BUILDER.u32(value) for value in BUILDER.bars_table_dwords()))
         self.assertEqual(manifest["expected_retired"], 73_294)
 
+    def test_opt_in_handoff_minor_fixture_declares_com2_minor_and_matches_generator(self) -> None:
+        stem = f"{STEM}_handoff_minor_17"
+        image, manifest = BUILDER.build("bars", 64, 48, 0, handoff_minor_max=17)
+        self.assertEqual((FIXTURES / f"{stem}.img").read_bytes(), image)
+        self.assertEqual(
+            json.loads((FIXTURES / f"{stem}.json").read_text(encoding="utf-8")), manifest
+        )
+        self.assertEqual(struct.unpack_from("<H", image, 0x2A)[0], 17)
+        self.assertTrue(BUILDER.image_crc_is_valid(image))
+        self.assertEqual(manifest["expected_frame_sha256"],
+                         json.loads((FIXTURES / f"{STEM}.json").read_text(encoding="utf-8"))[
+                             "expected_frame_sha256"
+                         ])
+
     def test_opt_in_benchmark_loop_keeps_pixels_guest_owned_and_generation_loop_bounded(self) -> None:
         for width, height in [(1920, 1080), (2560, 1600)]:
             with self.subTest(width=width, height=height):

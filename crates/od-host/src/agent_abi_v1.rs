@@ -10,11 +10,12 @@
 //! another thread keeps its own reference and finishes. The channel serializes calls with its own
 //! lock, so any thread may use a handle and no `BUSY` status exists.
 //!
-//! The session that runs guest code with bus and devices (S10-09) does not exist yet. Until it
-//! does, the ABI is exercised by [`od_agent_channel_test_create_v1`] (a detached device whose
-//! guest side is `test_inject` and `test_drain`, used by the VMHost agent service of S11-22) and
-//! by the unit tests below, which bind the device on a bus without a CPU and drive the guest side
-//! through port accesses.
+//! S10-09 provides the display guest session; a separate S11-22 opt-in profile exposes that
+//! session's board-owned channel through `od_display_session_agent_channel_v1`. The ABI is also
+//! exercised by [`od_agent_channel_test_create_v1`] (a detached device whose guest side is
+//! `test_inject` and `test_drain`, used by the VMHost agent service of S11-22) and by the unit
+//! tests below, which bind the device on a bus without a CPU and drive the guest side through
+//! port accesses. CPU PIO and guest dialogue remain S11-23.
 
 use od_machine::{
     AccessWidth, AgentChannel, AgentChannelStats, BusDevice, DeviceAccess, IoSpace,
@@ -64,10 +65,16 @@ const _: () = assert!(align_of::<OdAgentChannelStats>() == 8);
 struct Registry {
     /// Identifiers are never reused; zero is never issued (NULL).
     next_id: usize,
-    entries: BTreeMap<usize, AgentChannel>,
+    entries: BTreeMap<usize, AgentEntry>,
     /// TEST-ONLY: the detached COM2 device of a channel made by `test_create`, through which
     /// `test_drain` reads like the guest. Channels of a session have no entry here.
     test_devices: BTreeMap<usize, Arc<Mutex<Uart16550PollingTx>>>,
+}
+
+struct AgentEntry {
+    channel: AgentChannel,
+    /// The display session that owns this reference; `None` is reserved for detached test handles.
+    owner_session: Option<usize>,
 }
 
 static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
@@ -86,21 +93,50 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
 /// exists only the tests call it.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn register_agent_channel(channel: AgentChannel) -> *mut OdAgentChannel {
-    register_locked(&mut registry(), channel)
+    register_locked(&mut registry(), channel, None)
 }
 
-fn register_locked(registry: &mut Registry, channel: AgentChannel) -> *mut OdAgentChannel {
+/// Adds a host reference to the channel owned by a display session.
+pub(crate) fn register_session_agent_channel(
+    channel: AgentChannel,
+    owner_session: usize,
+) -> *mut OdAgentChannel {
+    register_locked(&mut registry(), channel, Some(owner_session))
+}
+
+/// Invalidates all references issued by a session. Calls which already cloned the channel finish;
+/// later calls see `INVALID_HANDLE`.
+pub(crate) fn invalidate_session_agent_channels(owner_session: usize) {
+    registry()
+        .entries
+        .retain(|_, entry| entry.owner_session != Some(owner_session));
+}
+
+fn register_locked(
+    registry: &mut Registry,
+    channel: AgentChannel,
+    owner_session: Option<usize>,
+) -> *mut OdAgentChannel {
     let id = registry.next_id;
     let Some(next) = id.checked_add(1) else {
         return std::ptr::null_mut();
     };
     registry.next_id = next;
-    registry.entries.insert(id, channel);
+    registry.entries.insert(
+        id,
+        AgentEntry {
+            channel,
+            owner_session,
+        },
+    );
     std::ptr::without_provenance_mut(id)
 }
 
 fn lookup(handle: *mut OdAgentChannel) -> Option<AgentChannel> {
-    registry().entries.get(&handle.addr()).cloned()
+    registry()
+        .entries
+        .get(&handle.addr())
+        .map(|entry| entry.channel.clone())
 }
 
 /// Runs `body` so that a Rust panic never crosses the C boundary.
@@ -265,7 +301,7 @@ pub unsafe extern "C" fn od_agent_channel_test_create_v1(
         // One hold of the registry: a `release` of a guessed handle cannot run between the two inserts.
         let handle = {
             let mut registry = registry();
-            let handle = register_locked(&mut registry, channel);
+            let handle = register_locked(&mut registry, channel, None);
             if !handle.is_null() {
                 registry
                     .test_devices
@@ -332,7 +368,10 @@ pub unsafe extern "C" fn od_agent_channel_test_drain_v1(
         let (found, device) = {
             let registry = registry();
             (
-                registry.entries.get(&channel.addr()).cloned(),
+                registry
+                    .entries
+                    .get(&channel.addr())
+                    .map(|entry| entry.channel.clone()),
                 registry.test_devices.get(&channel.addr()).cloned(),
             )
         };

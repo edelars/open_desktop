@@ -11,13 +11,16 @@
 //! single-caller protocol: overlapping calls on one handle are detected and
 //! answered with `BUSY`.
 
+use crate::agent_abi_v1::{
+    OdAgentChannel, invalidate_session_agent_channels, register_session_agent_channel,
+};
 use od_machine::{
-    AccessWidth, CursorReadError, DISPLAY_FORMAT_BGRX8888, DISPLAY_FRAMEBUFFER_BASE,
+    AccessWidth, AgentChannel, CursorReadError, DISPLAY_FORMAT_BGRX8888, DISPLAY_FRAMEBUFFER_BASE,
     DISPLAY_FRAMEBUFFER_BYTES, DISPLAY_REGISTERS_BASE, DISPLAY_REGISTERS_BYTES,
     DISPLAY_SECOND_FRAMEBUFFER_BASE, DisplayDevice, DisplayHandle, DisplayReadError,
     GuestPhysicalAddress, GuestPhysicalRange, LoadedStage10DisplayProbe, MachineBus,
     MachineMemoryMap, MemoryRegionKind, MemoryRegionSpec, MmioBinding, RamLimits,
-    Stage10ProbeOutcome, load_stage10_display_probe,
+    Stage10ProbeOutcome, load_stage10_display_probe, load_stage10_display_probe_with_agent_channel,
 };
 use std::cell::UnsafeCell;
 use std::collections::BTreeMap;
@@ -46,6 +49,7 @@ const STATUS_INTERNAL_ERROR: u32 = 11;
 const STATUS_NO_CURSOR_SHAPE: u32 = 12;
 const STATUS_CURSOR_BUFFER_LENGTH: u32 = 13;
 const STATUS_NO_SUCH_SCREEN: u32 = 14;
+const STATUS_NO_AGENT_CHANNEL: u32 = 15;
 
 const CURSOR_FLAG_ENABLED: u32 = 1;
 const CURSOR_FLAG_HAS_SHAPE: u32 = 2;
@@ -57,6 +61,8 @@ const PROFILE_STAGE10_PROBE: u32 = 2;
 /// Test-only: two screens, screen 0 bars and screen 1 checker (DISPLAY_DEVICE.md 16.2,
 /// DISPLAY_HOST_ABI_V1.md rule 0 and section 10).
 const PROFILE_TWO_SCREENS_TEST: u32 = 4;
+/// Test-only S11-22 session with the Stage 10 probe image and an attached COM2 channel.
+const PROFILE_STAGE11_AGENT_SESSION_TEST: u32 = 8;
 const MODE_FLAG_DISABLED: u32 = 4;
 /// Screen 1 of profile 4: `checker`, seed 0x204080, as in `tools/build/display_pattern.py` and
 /// `tests/fixtures/guest/stage10/checker_80x60_seed0x204080.raw` (stride 320, 19 200 bytes).
@@ -104,6 +110,10 @@ const STEP_FAILED: u32 = 4;
 /// manifest next to it. The reference frame is `bars_64x48_seed0.raw`.
 const STAGE10_PROBE_IMAGE: &[u8] =
     include_bytes!("../../../tests/fixtures/guest/stage10/display_probe_bars_64x48_seed0.img");
+/// Same display probe, declaring the S11-21 COM2 handoff minor for the opt-in channel session.
+const STAGE11_AGENT_PROBE_IMAGE: &[u8] = include_bytes!(
+    "../../../tests/fixtures/guest/stage10/display_probe_bars_64x48_seed0_handoff_minor_17.img"
+);
 
 const MODE_FLAG_ACTIVE: u32 = 1;
 const MODE_FLAG_HAS_FRAME: u32 = 2;
@@ -290,6 +300,13 @@ impl Machine {
         match self {
             Machine::Bare(bus) => Some(bus),
             Machine::Probe(_) => None,
+        }
+    }
+
+    fn agent_channel(&self) -> Option<AgentChannel> {
+        match self {
+            Machine::Bare(_) => None,
+            Machine::Probe(probe) => probe.agent_channel(),
         }
     }
 }
@@ -483,6 +500,18 @@ fn build_stage10_probe_session() -> Option<Session> {
     })
 }
 
+/// Test-only session to prove that an agent handle references COM2 on the same live firmware
+/// board as the display probe. The ordinary S10-09 profile remains unchanged.
+fn build_stage11_agent_session() -> Option<Session> {
+    let probe = load_stage10_display_probe_with_agent_channel(STAGE11_AGENT_PROBE_IMAGE).ok()?;
+    let display = probe.display();
+    Some(Session {
+        profile: PROFILE_STAGE11_AGENT_SESSION_TEST,
+        machine: Machine::Probe(Box::new(probe)),
+        display,
+    })
+}
+
 /// Profile 4 (test-only): two screens. Screen 0 is the profile-1 bars frame;
 /// screen 1 gets the checker pattern programmed through its mirror registers
 /// (DISPLAY_DEVICE.md 16.4) and stored into its own framebuffer region.
@@ -651,6 +680,10 @@ pub unsafe extern "C" fn od_display_session_create(
                 Some(session) => session,
                 None => return STATUS_INTERNAL_ERROR,
             },
+            PROFILE_STAGE11_AGENT_SESSION_TEST => match build_stage11_agent_session() {
+                Some(session) => session,
+                None => return STATUS_INTERNAL_ERROR,
+            },
             PROFILE_TWO_SCREENS_TEST => match build_two_screen_session() {
                 Some(session) => session,
                 None => return STATUS_INTERNAL_ERROR,
@@ -677,15 +710,48 @@ pub unsafe extern "C" fn od_display_session_create(
     })
 }
 
+/// Returns an owned host reference to COM2 on this session, if the profile enabled it.
+///
+/// The getter is additive to the display-session ABI. Repeated successful calls return independent
+/// handles to the same channel. Destroying the session invalidates every handle returned by this
+/// function; in-flight channel calls may finish.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn od_display_session_agent_channel_v1(
+    handle: *mut OdDisplaySession,
+    out_channel: *mut *mut OdAgentChannel,
+) -> u32 {
+    guarded(|| {
+        if !valid_ptr(out_channel) {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        // SAFETY: shape checked; as with create, the slot is not written until success.
+        if unsafe { !(*out_channel).is_null() } {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        with_session(handle, |session| {
+            let Some(channel) = session.machine.agent_channel() else {
+                return STATUS_NO_AGENT_CHANNEL;
+            };
+            let channel_handle = register_session_agent_channel(channel, handle_to_id(handle));
+            if channel_handle.is_null() {
+                return STATUS_INTERNAL_ERROR;
+            }
+            // SAFETY: pointer shape checked above; success transfers the owned host reference.
+            unsafe { out_channel.write(channel_handle) };
+            STATUS_OK
+        })
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn od_display_session_destroy(handle: *mut OdDisplaySession) -> u32 {
     guarded(|| {
         if handle.is_null() {
             return STATUS_INVALID_ARGUMENT;
         }
+        let id = handle_to_id(handle);
         let removed = {
             let mut registry = registry();
-            let id = handle_to_id(handle);
             let Some(entry) = registry.entries.get(&id) else {
                 return STATUS_INVALID_HANDLE;
             };
@@ -697,6 +763,10 @@ pub unsafe extern "C" fn od_display_session_destroy(handle: *mut OdDisplaySessio
             drop(guard);
             registry.entries.remove(&id)
         };
+        // Invalidate host channel handles before dropping the board that owns COM2. This takes the
+        // agent registry lock only after releasing the display registry; no agent operation takes
+        // the display registry lock in the reverse order.
+        invalidate_session_agent_channels(id);
         // The machine (36 MiB framebuffer) is released outside the registry
         // lock, when the last reference is dropped.
         drop(removed);
@@ -1046,7 +1116,10 @@ pub unsafe extern "C" fn od_display_session_step(
                 (PROFILE_TEST_PATTERN | PROFILE_TWO_SCREENS_TEST, _) => {
                     (STEP_NOTHING_TO_EXECUTE, 0)
                 }
-                (PROFILE_STAGE10_PROBE, Machine::Probe(probe)) => match probe.step(budget) {
+                (
+                    PROFILE_STAGE10_PROBE | PROFILE_STAGE11_AGENT_SESSION_TEST,
+                    Machine::Probe(probe),
+                ) => match probe.step(budget) {
                     Ok(step) => {
                         let outcome = match step.outcome {
                             Stage10ProbeOutcome::BudgetExhausted => STEP_BUDGET_EXHAUSTED,
@@ -1297,6 +1370,290 @@ mod tests {
         assert_eq!(status, STATUS_OK);
         assert!(!handle.is_null());
         handle
+    }
+
+    fn create_agent_probe() -> *mut OdDisplaySession {
+        let mut handle = null_mut();
+        let status = unsafe {
+            od_display_session_create(&config(PROFILE_STAGE11_AGENT_SESSION_TEST), &mut handle)
+        };
+        assert_eq!(status, STATUS_OK);
+        assert!(!handle.is_null());
+        handle
+    }
+
+    #[test]
+    fn opt_in_agent_profile_returns_session_owned_references_and_invalidates_them_on_destroy() {
+        let mut session = null_mut();
+        assert_eq!(
+            unsafe {
+                od_display_session_create(&config(PROFILE_STAGE11_AGENT_SESSION_TEST), &mut session)
+            },
+            STATUS_OK
+        );
+        assert!(!session.is_null());
+
+        let mut first = null_mut();
+        let mut second = null_mut();
+        assert_eq!(
+            unsafe { od_display_session_agent_channel_v1(session, &mut first) },
+            STATUS_OK
+        );
+        assert_eq!(
+            unsafe { od_display_session_agent_channel_v1(session, &mut second) },
+            STATUS_OK
+        );
+        assert!(!first.is_null());
+        assert!(!second.is_null());
+        assert_ne!(
+            first, second,
+            "each successful getter yields its own host ref"
+        );
+
+        let payload = [0x48, 0x49];
+        let mut written = usize::MAX;
+        assert_eq!(
+            unsafe {
+                crate::agent_abi_v1::od_agent_channel_write_v1(
+                    first,
+                    payload.as_ptr(),
+                    payload.len(),
+                    &mut written,
+                )
+            },
+            0
+        );
+        assert_eq!(written, payload.len());
+        let mut stats = crate::agent_abi_v1::OdAgentChannelStats {
+            abi_version: 0x0001_0000,
+            struct_size: 88,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { crate::agent_abi_v1::od_agent_channel_stats_v1(second, &mut stats) },
+            0
+        );
+        assert_eq!(stats.rx_bytes_accepted, payload.len() as u64);
+
+        assert_eq!(
+            unsafe { crate::agent_abi_v1::od_agent_channel_release_v1(first) },
+            0
+        );
+        assert_eq!(
+            unsafe { crate::agent_abi_v1::od_agent_channel_stats_v1(first, &mut stats) },
+            3
+        );
+        assert_eq!(
+            unsafe { crate::agent_abi_v1::od_agent_channel_stats_v1(second, &mut stats) },
+            0,
+            "releasing one host reference does not invalidate another"
+        );
+
+        assert_eq!(unsafe { od_display_session_destroy(session) }, STATUS_OK);
+        assert_eq!(
+            unsafe { crate::agent_abi_v1::od_agent_channel_stats_v1(second, &mut stats) },
+            3,
+            "destroying the board invalidates session-owned handles"
+        );
+    }
+
+    #[test]
+    fn sessions_without_com2_return_an_explicit_status_and_leave_the_slot_untouched() {
+        let mut session = null_mut();
+        assert_eq!(
+            unsafe { od_display_session_create(&config(PROFILE_STAGE10_PROBE), &mut session) },
+            STATUS_OK
+        );
+        let mut channel = null_mut();
+        assert_eq!(
+            unsafe { od_display_session_agent_channel_v1(session, &mut channel) },
+            STATUS_NO_AGENT_CHANNEL
+        );
+        assert!(channel.is_null());
+        assert_eq!(unsafe { od_display_session_destroy(session) }, STATUS_OK);
+    }
+
+    #[test]
+    fn agent_channel_getter_checks_pointer_and_session_boundaries() {
+        let session = create_agent_probe();
+        let mut channel = null_mut();
+        assert_eq!(
+            unsafe { od_display_session_agent_channel_v1(session, null_mut()) },
+            STATUS_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            unsafe { od_display_session_agent_channel_v1(null_mut(), &mut channel) },
+            STATUS_INVALID_ARGUMENT
+        );
+        assert!(channel.is_null());
+
+        let mut unaligned_storage = [0usize; 2];
+        let storage_bytes = unaligned_storage.as_mut_ptr().cast::<u8>();
+        let unaligned = unsafe { storage_bytes.add(1) }.cast::<*mut OdAgentChannel>();
+        assert_eq!(
+            (storage_bytes as usize) % align_of::<*mut OdAgentChannel>(),
+            0,
+            "usize backing provides an aligned base"
+        );
+        assert_ne!(
+            (unaligned as usize) % align_of::<*mut OdAgentChannel>(),
+            0,
+            "base + 1 is explicitly misaligned"
+        );
+        assert_eq!(
+            unsafe { od_display_session_agent_channel_v1(session, unaligned) },
+            STATUS_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            unaligned_storage, [0; 2],
+            "the rejected slot stays untouched"
+        );
+
+        let sentinel = 0x7777usize as *mut OdAgentChannel;
+        channel = sentinel;
+        assert_eq!(
+            unsafe { od_display_session_agent_channel_v1(session, &mut channel) },
+            STATUS_INVALID_ARGUMENT
+        );
+        assert_eq!(channel, sentinel, "a nonempty output slot stays untouched");
+
+        let mut forged_out = null_mut();
+        assert_eq!(
+            unsafe { od_display_session_agent_channel_v1(id_to_handle(0x7777), &mut forged_out) },
+            STATUS_INVALID_HANDLE
+        );
+        assert!(forged_out.is_null());
+
+        assert_eq!(unsafe { od_display_session_destroy(session) }, STATUS_OK);
+        let mut after_destroy = null_mut();
+        assert_eq!(
+            unsafe { od_display_session_agent_channel_v1(session, &mut after_destroy) },
+            STATUS_INVALID_HANDLE
+        );
+        assert!(after_destroy.is_null());
+    }
+
+    #[test]
+    fn agent_channel_getter_obeys_busy_failed_and_destroy_serialization() {
+        let session = create_agent_probe();
+        let entry = lookup(session).unwrap();
+        let guard = entry.enter().unwrap();
+        let mut channel = null_mut();
+        assert_eq!(
+            unsafe { od_display_session_agent_channel_v1(session, &mut channel) },
+            STATUS_BUSY
+        );
+        assert!(channel.is_null());
+        assert_eq!(unsafe { od_display_session_destroy(session) }, STATUS_BUSY);
+        drop(guard);
+
+        assert_eq!(
+            unsafe { od_display_session_agent_channel_v1(session, &mut channel) },
+            STATUS_OK
+        );
+        let channel = channel;
+        assert_eq!(unsafe { od_display_session_destroy(session) }, STATUS_OK);
+        let mut stats = crate::agent_abi_v1::OdAgentChannelStats {
+            abi_version: 0x0001_0000,
+            struct_size: 88,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { crate::agent_abi_v1::od_agent_channel_stats_v1(channel, &mut stats) },
+            3
+        );
+
+        let failed = create_agent_probe();
+        assert_eq!(
+            with_session(failed, |_| panic!("fault the session")),
+            STATUS_INTERNAL_ERROR
+        );
+        let mut failed_output = null_mut();
+        assert_eq!(
+            unsafe { od_display_session_agent_channel_v1(failed, &mut failed_output) },
+            STATUS_INTERNAL_ERROR
+        );
+        assert!(failed_output.is_null());
+        assert_eq!(unsafe { od_display_session_destroy(failed) }, STATUS_OK);
+    }
+
+    #[test]
+    fn agent_channel_references_are_isolated_between_sessions() {
+        let first_session = create_agent_probe();
+        let second_session = create_agent_probe();
+        let mut first_channel = null_mut();
+        let mut second_channel = null_mut();
+        assert_eq!(
+            unsafe { od_display_session_agent_channel_v1(first_session, &mut first_channel) },
+            STATUS_OK
+        );
+        assert_eq!(
+            unsafe { od_display_session_agent_channel_v1(second_session, &mut second_channel) },
+            STATUS_OK
+        );
+        assert_ne!(first_channel, second_channel);
+
+        let payload = [0x41, 0x42, 0x43];
+        let mut written = usize::MAX;
+        assert_eq!(
+            unsafe {
+                crate::agent_abi_v1::od_agent_channel_write_v1(
+                    first_channel,
+                    payload.as_ptr(),
+                    payload.len(),
+                    &mut written,
+                )
+            },
+            0
+        );
+        assert_eq!(written, payload.len());
+        let mut first_stats = crate::agent_abi_v1::OdAgentChannelStats {
+            abi_version: 0x0001_0000,
+            struct_size: 88,
+            ..Default::default()
+        };
+        let mut second_stats = first_stats;
+        assert_eq!(
+            unsafe {
+                crate::agent_abi_v1::od_agent_channel_stats_v1(first_channel, &mut first_stats)
+            },
+            0
+        );
+        assert_eq!(
+            unsafe {
+                crate::agent_abi_v1::od_agent_channel_stats_v1(second_channel, &mut second_stats)
+            },
+            0
+        );
+        assert_eq!(first_stats.rx_bytes_accepted, payload.len() as u64);
+        assert_eq!(second_stats.rx_bytes_accepted, 0);
+
+        assert_eq!(
+            unsafe { od_display_session_destroy(first_session) },
+            STATUS_OK
+        );
+        assert_eq!(
+            unsafe {
+                crate::agent_abi_v1::od_agent_channel_stats_v1(first_channel, &mut first_stats)
+            },
+            3
+        );
+        assert_eq!(
+            unsafe {
+                crate::agent_abi_v1::od_agent_channel_write_v1(
+                    second_channel,
+                    payload.as_ptr(),
+                    payload.len(),
+                    &mut written,
+                )
+            },
+            0,
+            "destroying one session does not invalidate another session's channel"
+        );
+        assert_eq!(
+            unsafe { od_display_session_destroy(second_session) },
+            STATUS_OK
+        );
     }
 
     fn put(bus: &mut MachineBus, address: u64, width: AccessWidth, value: u64) {
@@ -1628,6 +1985,64 @@ mod tests {
         assert_eq!(frame, REFERENCE);
         assert_eq!(info.generation, 1);
         assert_eq!(unsafe { od_display_session_destroy(handle) }, STATUS_OK);
+    }
+
+    #[test]
+    fn agent_profile_steps_guest_to_golden_frame_and_keeps_channel_valid_at_hlt() {
+        let handle = create_agent_probe();
+        let mut channel = null_mut();
+        assert_eq!(
+            unsafe { od_display_session_agent_channel_v1(handle, &mut channel) },
+            STATUS_OK
+        );
+        assert_ne!(channel, null_mut());
+        const REFERENCE: &[u8] =
+            include_bytes!("../../../tests/fixtures/guest/stage10/bars_64x48_seed0.raw");
+
+        let mut total = 0;
+        let mut quanta = 0;
+        loop {
+            let report = step(handle, 5000);
+            total += report.instructions_executed;
+            quanta += 1;
+            assert!(quanta < 100, "the profile-8 probe must reach HLT");
+            if report.outcome == STEP_HALTED {
+                break;
+            }
+            assert_eq!(report.outcome, STEP_BUDGET_EXHAUSTED);
+            assert_eq!(report.instructions_executed, 5000);
+        }
+        assert_eq!(total, 25_983);
+        assert_eq!(
+            (
+                step(handle, 5000).outcome,
+                step(handle, 0).instructions_executed
+            ),
+            (STEP_HALTED, 0)
+        );
+
+        let mut frame = vec![0u8; REFERENCE.len()];
+        let mut info = info_out();
+        assert_eq!(read_frame(handle, &mut frame, &mut info), STATUS_OK);
+        assert_eq!(frame.as_slice(), REFERENCE);
+        assert_eq!((info.width, info.height, info.stride), (64, 48, 256));
+        assert_eq!(info.generation, 1);
+
+        let mut stats = crate::agent_abi_v1::OdAgentChannelStats {
+            abi_version: 0x0001_0000,
+            struct_size: 88,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { crate::agent_abi_v1::od_agent_channel_stats_v1(channel, &mut stats) },
+            0,
+            "the same board channel reference stays valid while the display guest runs"
+        );
+        assert_eq!(unsafe { od_display_session_destroy(handle) }, STATUS_OK);
+        assert_eq!(
+            unsafe { crate::agent_abi_v1::od_agent_channel_stats_v1(channel, &mut stats) },
+            3
+        );
     }
 
     #[test]

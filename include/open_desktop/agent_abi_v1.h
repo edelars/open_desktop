@@ -8,8 +8,9 @@
 extern "C" {
 #endif
 
-/* Opt-in agent channel ABI, version 1 (S11-21, ADR-0007). Independent of
- * host_abi.h, session_abi_v1.h and display_abi_v1.h, which it does not extend.
+/* Opt-in agent channel ABI, version 1 (S11-21, ADR-0007). Its declarations do
+ * not extend host_abi.h, session_abi_v1.h or display_abi_v1.h; the display
+ * session ABI has an additive getter returning this header's opaque handle.
  * The contract (ownership, threads, queue and overflow rules, extension rules)
  * is docs/specs/AGENT_HOST_ABI_V1.md; the device behind it is
  * docs/specs/AGENT_CHANNEL_DEVICE.md. This header holds the C declarations and

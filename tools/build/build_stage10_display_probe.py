@@ -254,7 +254,8 @@ def assemble_checker_second_screen() -> tuple[bytes, int]:
 
 
 def build_image(
-    code: bytes, *, table_offset: int = TABLE_OFFSET, allow_code_table_gap: bool = False
+    code: bytes, *, table_offset: int = TABLE_OFFSET, allow_code_table_gap: bool = False,
+    handoff_minor_max: int = 0,
 ) -> bytes:
     """ODFWIMG1 container, trailing zero bytes trimmed; CRC32 over the padded image."""
     if CODE_OFFSET + len(code) > table_offset and not allow_code_table_gap:
@@ -268,7 +269,9 @@ def build_image(
     full[0x18:0x20] = struct.pack("<Q", LINK_BASE)
     full[0x20:0x28] = struct.pack("<Q", CODE_OFFSET)  # entry_offset
     full[0x28:0x2A] = struct.pack("<H", 1)  # handoff_major
-    full[0x2A:0x2C] = struct.pack("<H", 0)  # handoff_minor_max (0: every minor passes)
+    if not 0 <= handoff_minor_max <= 0xFFFF:
+        raise BuildError("handoff_minor_max must be in 0..65535")
+    full[0x2A:0x2C] = struct.pack("<H", handoff_minor_max)
     full[CODE_OFFSET : CODE_OFFSET + len(code)] = code
     full[table_offset : table_offset + len(table)] = table
     full[CRC_OFFSET : CRC_OFFSET + 4] = u32(zlib.crc32(bytes(full)))
@@ -306,7 +309,7 @@ def simulate_guest_bars(width: int, height: int, seed: int) -> bytes:
 
 def build(
     pattern: str, width: int, height: int, seed: int, second_screen: bool = False,
-    benchmark_loop: bool = False,
+    benchmark_loop: bool = False, handoff_minor_max: int = 0,
 ) -> tuple[bytes, dict]:
     validate_parameters(pattern, width, height, seed)
     if second_screen and benchmark_loop:
@@ -325,7 +328,8 @@ def build(
         code += bytes(checker_offset - len(code))
         code += checker_code + b"\xF4"
         retired += checker_retired
-    image = build_image(code, table_offset=table_offset, allow_code_table_gap=second_screen)
+    image = build_image(code, table_offset=table_offset, allow_code_table_gap=second_screen,
+                        handoff_minor_max=handoff_minor_max)
     reference = DISPLAY_PATTERN.render(pattern, width, height, seed)
     if simulate_guest_bars(width, height, seed) != reference:
         raise BuildError("guest algorithm disagrees with the reference pattern")
@@ -337,6 +341,8 @@ def build(
     )
     if second_screen:
         stem = f"{stem}_two_screen"
+    if handoff_minor_max:
+        stem = f"{stem}_handoff_minor_{handoff_minor_max}"
     manifest = {
         "schema_version": 1,
         "name": "Stage10DisplayFrameBenchmarkProbeV1" if benchmark_loop else (
@@ -347,6 +353,7 @@ def build(
             f"python3 tools/build/build_stage10_display_probe.py --pattern {pattern} "
             f"--width {width} --height {height} --seed {seed:#x} "
             f"{'--second-screen ' if second_screen else ''}{'--benchmark-loop ' if benchmark_loop else ''}"
+            f"{'--handoff-minor-max ' + str(handoff_minor_max) + ' ' if handoff_minor_max else ''}"
             f"--output-dir tests/fixtures/guest/stage10"
         ),
         "image": f"{stem}.img",
@@ -385,6 +392,8 @@ def build(
             "reference_frame": "checker_80x60_seed0x204080.raw",
             "expected_generation": 1,
         }
+    if handoff_minor_max:
+        manifest["handoff_minor_max"] = handoff_minor_max
     if benchmark_loop:
         manifest["benchmark"] = {
             "pixel_writes_per_frame": "guest draws the frame once before generation 1; later generations reuse those guest bytes",
@@ -408,6 +417,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--seed", type=lambda text: int(text, 0), default=0)
     parser.add_argument("--second-screen", action="store_true", help="also configure and draw screen 1")
     parser.add_argument("--benchmark-loop", action="store_true", help="draw once, then emit paced guest generations for S10-10")
+    parser.add_argument("--handoff-minor-max", type=int, default=0,
+                        help="maximum firmware handoff minor this test image accepts")
     parser.add_argument("--output-dir", type=Path, required=True)
     return parser.parse_args(argv)
 
@@ -415,7 +426,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
-        image, manifest = build(args.pattern, args.width, args.height, args.seed, args.second_screen, args.benchmark_loop)
+        image, manifest = build(args.pattern, args.width, args.height, args.seed, args.second_screen,
+                                args.benchmark_loop, args.handoff_minor_max)
     except (BuildError, DISPLAY_PATTERN.PatternError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
