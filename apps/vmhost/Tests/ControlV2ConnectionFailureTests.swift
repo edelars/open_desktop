@@ -45,6 +45,77 @@ final class ControlV2ConnectionFailureXCTests: XCTestCase {
         try assertRuntimeAgentABIFailure(.write)
     }
 
+    func testStartupAgentOSFailureEmitsFatalIOErrorBeforeReadyAndStatus3() throws {
+        try assertStartupAgentFailure(.io(errno: EIO), expectedStatus: VMHostExitStatus.lockRejected, expectedCode: .ioError,
+                                      expectedErrno: EIO)
+    }
+
+    func testStartupAgentABIFailuresEmitFailedThenFatalErrorBeforeReadyAndStatus6() throws {
+        try assertStartupAgentFailure(.abi(status: UInt32(OD_AGENT_STATUS_INTERNAL_ERROR.rawValue)),
+                                      expectedStatus: VMHostExitStatus.failed, expectedCode: .hostFailure)
+        try assertStartupAgentFailure(.abi(status: 0xFFFF), expectedStatus: VMHostExitStatus.failed,
+                                      expectedCode: .hostFailure)
+        try assertStartupAgentFailure(.okNull, expectedStatus: VMHostExitStatus.failed, expectedCode: .hostFailure)
+    }
+
+    func testMalformedInitialControlFrameDoesNotCreateAgentChannel() throws {
+        let control = try socketPair()
+        let agentSocket = try socketPair()
+        defer { Darwin.close(control.1); Darwin.close(agentSocket.1) }
+        var controlHostFD = control.0
+        defer { if controlHostFD >= 0 { Darwin.close(controlHostFD) } }
+
+        let runner = try DisplayProfileRunner(displayFD: nil)
+        defer { runner.teardown() }
+        let lifecycle = Lifecycle(runner: runner, lockFailure: nil, hostMemoryBytes: 64 << 30)
+        var factoryCalls = 0
+        let connection = ControlV2Connection(fd: controlHostFD, lifecycle: lifecycle, runner: runner, input: nil, agent: nil,
+                                             agentChannel: nil, startupAgentFactory: { fd in
+            factoryCalls += 1
+            return try TestAgentChannel(fd: fd)
+        }, startupAgentFD: agentSocket.0)
+        let reader = ControlV2FrameReader(fd: control.1)
+        send(ControlV2Frame(request: .configure(ControlV2Configure()), requestID: 1), to: control.1)
+        XCTAssertEqual(connection.run(), VMHostExitStatus.protocolError)
+        XCTAssertEqual(factoryCalls, 0)
+        Darwin.close(controlHostFD)
+        controlHostFD = -1
+        XCTAssertNil(try reader.nextFrame(deadlineNs: DispatchTime.now().uptimeNanoseconds + 1_000_000_000))
+    }
+
+    func testBundleLockFailurePrecedesAgentChannelCreation() throws {
+        let control = try socketPair()
+        let agentSocket = try socketPair()
+        defer { Darwin.close(control.1); Darwin.close(agentSocket.1) }
+        var controlHostFD = control.0
+        defer { if controlHostFD >= 0 { Darwin.close(controlHostFD) } }
+
+        let runner = try DisplayProfileRunner(displayFD: nil)
+        defer { runner.teardown() }
+        let lifecycle = Lifecycle(runner: runner, lockFailure: .busy, hostMemoryBytes: 64 << 30)
+        var factoryCalls = 0
+        let connection = ControlV2Connection(fd: controlHostFD, lifecycle: lifecycle, runner: runner, input: nil, agent: nil,
+                                             agentChannel: nil, startupAgentFactory: { fd in
+            factoryCalls += 1
+            return try TestAgentChannel(fd: fd)
+        }, startupAgentFD: agentSocket.0)
+        let reader = ControlV2FrameReader(fd: control.1)
+        send(ControlV2Frame(request: .hello, requestID: 0), to: control.1)
+
+        XCTAssertEqual(connection.run(), VMHostExitStatus.lockRejected)
+        XCTAssertEqual(factoryCalls, 0)
+        guard case .error(let report) = try responses(1, from: reader).first else {
+            return XCTFail("bundle lock error must take precedence")
+        }
+        XCTAssertEqual(report.code, ControlV2ErrorCode.busy.rawValue)
+        XCTAssertEqual(report.state, 1)
+        XCTAssertTrue(report.fatal)
+        Darwin.close(controlHostFD)
+        controlHostFD = -1
+        XCTAssertNil(try reader.nextFrame(deadlineNs: DispatchTime.now().uptimeNanoseconds + 1_000_000_000))
+        XCTAssertLessThan(fcntl(agentSocket.0, F_GETFD), 0, "the untransferred startup descriptor closes once")
+    }
+
     func testRunReturnsOnControlEOFWithoutInjectedAgentFailure() throws {
         let control = try socketPair()
         let agentSocket = try socketPair()
@@ -170,6 +241,53 @@ final class ControlV2ConnectionFailureXCTests: XCTestCase {
         controlHostFD = -1
         XCTAssertNil(try reader.nextFrame(deadlineNs: DispatchTime.now().uptimeNanoseconds + 1_000_000_000),
                      "no frame may follow the fatal ERROR")
+    }
+
+    private func assertStartupAgentFailure(_ fault: AgentChannelStartupFault, expectedStatus: Int32,
+                                          expectedCode: ControlV2ErrorCode, expectedErrno: Int32? = nil) throws {
+        let control = try socketPair()
+        let agentSocket = try socketPair()
+        defer { Darwin.close(control.1); Darwin.close(agentSocket.1) }
+        var controlHostFD = control.0
+        var agentHostFD = agentSocket.0
+        let runner = try DisplayProfileRunner(displayFD: nil)
+        defer {
+            runner.teardown()
+            if agentHostFD >= 0 { Darwin.close(agentHostFD) }
+            if controlHostFD >= 0 { Darwin.close(controlHostFD) }
+        }
+
+        let lifecycle = Lifecycle(runner: runner, lockFailure: nil, hostMemoryBytes: 64 << 30)
+        let connection = ControlV2Connection(fd: controlHostFD, lifecycle: lifecycle, runner: runner, input: nil, agent: nil,
+                                             agentChannel: nil, startupAgentFactory: { ownedFD in
+            agentHostFD = -1
+            return try TestAgentChannel(fd: ownedFD, startupFaultForTesting: fault)
+        }, startupAgentFD: agentHostFD)
+        let reader = ControlV2FrameReader(fd: control.1)
+        send(ControlV2Frame(request: .hello, requestID: 0), to: control.1)
+        // Send a later request in the same stream. Startup failure must stop frame processing before CONFIGURE.
+        send(ControlV2Frame(request: .configure(ControlV2Configure()), requestID: 1), to: control.1)
+
+        XCTAssertEqual(connection.run(), expectedStatus)
+        XCTAssertNil(lifecycle.configuration)
+        XCTAssertEqual(lifecycle.highestRequestID, 0)
+        let responseCount = expectedCode == .ioError ? 1 : 2
+        let failureFrames = try responses(responseCount, from: reader)
+        if expectedCode == .hostFailure {
+            XCTAssertEqual(failureFrames[0], .stateChanged(from: 1, to: 5, reason: 5))
+        }
+        guard case .error(let report) = failureFrames.last else { return XCTFail("startup failure ERROR expected") }
+        XCTAssertEqual(report.code, expectedCode.rawValue)
+        XCTAssertEqual(report.failedKind, 0)
+        XCTAssertTrue(report.fatal)
+        if let expectedErrno { XCTAssertEqual(report.aux0, UInt64(UInt32(bitPattern: expectedErrno))) }
+        XCTAssertNotEqual(failureFrames.first, .ready(profile: 2))
+
+        Darwin.close(controlHostFD)
+        controlHostFD = -1
+        XCTAssertNil(try reader.nextFrame(deadlineNs: DispatchTime.now().uptimeNanoseconds + 1_000_000_000),
+                     "no READY or CONFIGURE response may follow startup failure")
+        XCTAssertLessThan(fcntl(agentSocket.0, F_GETFD), 0, "failed initialization closes the transferred descriptor once")
     }
 
     private func helloPayload() -> [UInt8] {

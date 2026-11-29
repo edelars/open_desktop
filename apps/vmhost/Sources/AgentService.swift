@@ -598,6 +598,21 @@ struct AgentChannelABIError: Error, CustomStringConvertible {
     var description: String { "\(function) failed with status \(status)" }
 }
 
+/// Startup failures are split by their source. Only an identified OS call failure has an errno for CONTROL_PROTOCOL_V2 `io_error`;
+/// ABI statuses remain in the ABI namespace and are fatal host failures.
+enum AgentChannelStartupFailure: Error {
+    case io(function: String, errno: Int32)
+    case abi(function: String, status: UInt32)
+    case invalidOutput(function: String, status: UInt32)
+}
+
+/// Deterministic fault seam for exercising the real VMHost startup path.
+enum AgentChannelStartupFault {
+    case io(errno: Int32)
+    case abi(status: UInt32)
+    case okNull
+}
+
 enum AgentChannelABIOperation: Equatable {
     case read
     case write
@@ -621,21 +636,49 @@ final class TestAgentChannel: AgentByteChannel {
     /// Socket bytes that did not fit into the TX queue of the channel (the ABI counts them too, as `tx_overflow_bytes`).
     private(set) var bytesLostToChannel: UInt64 = 0
 
-    init(fd: Int32) throws {
-        try ControlV2Options.validateAgentTestSocket(fd)
+    init(fd: Int32, startupFaultForTesting: AgentChannelStartupFault? = nil) throws {
         self.fd = fd
-        var one: Int32 = 1
-        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-        let flags = fcntl(fd, F_GETFL)
-        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0, fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 else {
-            throw AgentChannelABIError(function: "fcntl(agent test socket)", status: UInt32(errno))
+        do {
+            if case .io(let error)? = startupFaultForTesting {
+                throw AgentChannelStartupFailure.io(function: "test agent socket preparation", errno: error)
+            }
+            var one: Int32 = 1
+            guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
+                throw AgentChannelStartupFailure.io(function: "setsockopt(agent test socket)", errno: errno)
+            }
+            let flags = fcntl(fd, F_GETFL)
+            guard flags >= 0 else {
+                throw AgentChannelStartupFailure.io(function: "fcntl(F_GETFL agent test socket)", errno: errno)
+            }
+            guard fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else {
+                throw AgentChannelStartupFailure.io(function: "fcntl(F_SETFL agent test socket)", errno: errno)
+            }
+            guard fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 else {
+                throw AgentChannelStartupFailure.io(function: "fcntl(F_SETFD agent test socket)", errno: errno)
+            }
+            var created: OpaquePointer?
+            let status: UInt32
+            switch startupFaultForTesting {
+            case .abi(let injectedStatus)?: status = injectedStatus
+            case .okNull?: status = UInt32(OD_AGENT_STATUS_OK.rawValue)
+            case .io, nil: status = od_agent_channel_test_create_v1(&created)
+            }
+            guard status == UInt32(OD_AGENT_STATUS_OK.rawValue) else {
+                throw AgentChannelStartupFailure.abi(function: "od_agent_channel_test_create_v1", status: status)
+            }
+            guard case .okNull? = startupFaultForTesting else {
+                guard let created else {
+                    throw AgentChannelStartupFailure.invalidOutput(function: "od_agent_channel_test_create_v1", status: status)
+                }
+                handle = created
+                return
+            }
+            throw AgentChannelStartupFailure.invalidOutput(function: "od_agent_channel_test_create_v1", status: status)
+        } catch {
+            // This initializer takes ownership at entry; on failure no object exists to close the descriptor later.
+            Darwin.close(fd)
+            throw error
         }
-        var created: OpaquePointer?
-        let status = od_agent_channel_test_create_v1(&created)
-        guard status == UInt32(OD_AGENT_STATUS_OK.rawValue), let created else {
-            throw AgentChannelABIError(function: "od_agent_channel_test_create_v1", status: status)
-        }
-        handle = created
     }
 
     deinit { close() }

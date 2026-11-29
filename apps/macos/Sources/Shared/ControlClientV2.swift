@@ -180,6 +180,8 @@ struct ControlV2ClientCore {
     private var idsExhausted = false
     private var decoder = ControlV2Decoder(direction: .towardController)
     private var broken = false
+    private var startupFailureTransitionSeen = false
+    private var startRejectionSeen = false
 
     /// Registers a request and returns its Request ID. The rules of the protocol that bind the sender: strictly increasing IDs without
     /// gaps, one request besides `QUERY`, and `ATTACH_RESOURCE` only when nothing else is in flight and with nothing sent after it
@@ -218,6 +220,10 @@ struct ControlV2ClientCore {
     /// EOF between reads. A frame in progress is a truncated frame (section 11).
     mutating func endOfStream() -> [Action] {
         guard !broken else { return [] }
+        if startupFailureTransitionSeen && !startRejectionSeen {
+            broken = true
+            return [.violation("EOF after startup STATE_CHANGED without fatal ERROR")]
+        }
         do {
             try decoder.endOfStream()
         } catch {
@@ -272,18 +278,43 @@ struct ControlV2ClientCore {
     /// Returns a text when the frame breaks the order of the protocol.
     private mutating func handle(_ response: ControlV2Response, requestID: UInt32, into actions: inout [Action]) -> String? {
         if phase == .awaitingReady {
+            guard !startRejectionSeen else { return "a frame after startup rejection" }
             switch response {
             case .ready:
                 guard requestID == 0 else { return "READY with a request id" }
+                guard !startupFailureTransitionSeen else { return "READY after startup failure STATE_CHANGED" }
                 phase = .ready
                 state = .stopped
                 actions.append(.event(.ready))
                 return nil
+            case .stateChanged(let from, let to, let reason):
+                guard requestID == 0, from == ControlV2State.stopped.rawValue,
+                      to == ControlV2State.failed.rawValue, reason == ControlV2Reason.hostFailure.rawValue,
+                      !startupFailureTransitionSeen else {
+                    return "invalid STATE_CHANGED before READY"
+                }
+                startupFailureTransitionSeen = true
+                state = .failed
+                actions.append(.event(.stateChanged(from: .stopped, to: .failed, reason: reason, requestID: 0)))
+                return nil
             case .error(let report):
                 // Section 4 item 2: instead of READY, request id 0, failed_kind 0, fatal.
                 guard requestID == 0, report.failedKind == 0, report.fatal else { return "ERROR instead of READY is not fatal or not unsolicited" }
+                if report.code == ControlV2ErrorCode.hostFailure.rawValue {
+                    guard startupFailureTransitionSeen, report.state == ControlV2State.failed.rawValue else {
+                        return "host_failure before READY needs STATE_CHANGED stopped -> failed"
+                    }
+                } else {
+                    let startupRefusals: Set<UInt32> = [ControlV2ErrorCode.busy.rawValue, ControlV2ErrorCode.lockChanged.rawValue,
+                                                        ControlV2ErrorCode.lockInvalid.rawValue, ControlV2ErrorCode.ioError.rawValue]
+                    guard !startupFailureTransitionSeen, startupRefusals.contains(report.code),
+                          report.state == ControlV2State.stopped.rawValue else {
+                        return "ERROR code or state is not a startup refusal"
+                    }
+                }
                 let rejection = StartRejection(report: report)
                 startRejection = rejection
+                startRejectionSeen = true
                 actions.append(.event(.startRejected(rejection)))
                 return nil
             default:

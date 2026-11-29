@@ -457,15 +457,21 @@ Reset-only measurement gate, повторённый при требуемом п
 
 **Не сделано и не проверено:**
 - канал сессии S10-09 (настоящий COM2) и гость;
-- `od_agent_channel_test_create_v1` failure возникает до HELLO и всё ещё классифицируется как status 2; его поведение требует отдельного решения о startup failure до lifecycle/HELLO и не менялось в этом срезе;
 - все таймауты — гипотезы.
 
 См. [ISSUE-701](../KNOWN_ISSUES.md).
 
 **Дополнительный узкий follow-up S11-22 (2026-11-28, не закрывает задачу):**
-- Статические поля `CLIPBOARD_ACK`, `FILE_OFFER_REPLY` и `FILE_RESULT` проверяются до обновления liveness/unmatched counters, даже при отсутствии ожидающего запроса. Для `FILE_RESULT` проверяются UTF-8 и синтаксис имени §5.6; Unicode-нормализация и сравнение без учёта регистра не реализованы. Ошибки startup `od_agent_channel_test_create_v1`, clipboard/file transfer и guest integration остаются открыты.
+- Статические поля `CLIPBOARD_ACK`, `FILE_OFFER_REPLY` и `FILE_RESULT` проверяются до обновления liveness/unmatched counters, даже при отсутствии ожидающего запроса. Для `FILE_RESULT` проверяются UTF-8 и синтаксис имени §5.6; Unicode-нормализация и сравнение без учёта регистра не реализованы. Clipboard/file transfer и guest integration остаются открыты.
 - Oversized `ERROR` любого version молча отбрасывается, parser продолжает искать следующий кадр; для обычного oversized кадра сохраняется `ERROR payload_too_large` и дальнейшая ресинхронизация.
 - `swift test --disable-sandbox --scratch-path /private/tmp/stage11-swiftpm-cache --filter AgentServiceXCTests` — 24/24 passed; `swift build --disable-sandbox --scratch-path /private/tmp/stage11-swiftpm-cache --product od-vmhost` — passed. `vmhost_agent_service_smoke.py ... --repeat 5` — 5 rounds × 6 scenarios = 30 total; `vmhost_control_v2_lifecycle_smoke.py` — passed. `py_compile` smoke scripts, `git diff --check` и проверка 1 654 локальных markdown-ссылок в затронутой документации — passed. `python3 tools/check_layout.py` остановился на существующем `Unmapped root directory: .build`; независимое review ещё ожидается. Приёмка S11-22 остаётся открытой.
+
+**Дополнительный follow-up startup failure S11-22 (2026-11-29; независимое review ожидается):**
+- Создание test-only канала перенесено после preflight корректного первого `HELLO` и до `READY`. Read-only проверка аргументов/FD остаётся до HELLO; bundle lock failure имеет приоритет и не вызывает channel factory.
+- Подтверждённая OS-ошибка подготовки сокета с известным `errno` и cleanup даёт fatal `ERROR io_error` (ID 0, failed_kind 0, stopped, `aux0 = errno`), EOF/status 3, без READY/STATE_CHANGED. Неожиданный ABI status, `INTERNAL_ERROR` либо `OK` + NULL дают `STATE_CHANGED(stopped → failed)` и fatal `ERROR host_failure` (ID 0), EOF/status 6. Malformed initial control frame даёт EOF/status 4 без вызова factory. ABI status не переводится в errno.
+- Тесты выполнялись на macOS arm64, macOS SDK 27.0, командой `swift test --cache-path /private/tmp/open-desktop-swiftpm-cache --config-path /private/tmp/open-desktop-swiftpm-config --scratch-path /private/tmp/open-desktop-swiftpm-build --filter ControlV2ConnectionFailureXCTests`: 8/8 passed. Они исполняют реальный `ControlV2Connection.run()` и проверяют точные фреймы, порядок, EOF/status, отсутствие READY/обработки CONFIGURE, malformed HELLO без channel create, lock precedence и однократное закрытие transferred/untransferred FD. Сборка целевого Swift package прошла; были только две прежние warning-строки в несвязанных тестах.
+- Клиентский процессный regression (`ControlClientV2XCTests`) прошёл 32/32: клиент принимает только `STATE_CHANGED(stopped → failed, host_failure, ID 0)` перед fatal `ERROR host_failure`; произвольные события, READY или EOF вместо ERROR отвергаются. Процессный сценарий подтверждает порядок событий, `other(code:25)`, EOF и status 6; disposition остаётся `hostFailed`.
+- Предел: тестовый fault seam подтверждает recoverable ошибки до ABI и классификацию ABI статусов. Он не обещает recovery после Rust OOM/panic при возможном частичном изменении registry. Настоящий COM2 и гостевая интеграция не проверялись. S11-22 остаётся **не принятой**.
 
 ### S11-23. Freestanding probe агента — сквозной срез без ОС
 

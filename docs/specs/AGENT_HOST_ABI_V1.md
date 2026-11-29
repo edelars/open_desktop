@@ -51,6 +51,8 @@ ABI не расширяет `host_abi.h`, `session_abi_v1.h` и `display_abi_v1.
 
 Порядок проверки: форма аргументов (`INVALID_ARGUMENT`, `ABI_MISMATCH`), затем handle (`INVALID_HANDLE`).
 
+ABI-статусы не являются кодами ОС и не содержат `errno`. В частности, `INTERNAL_ERROR` (`4`) от `test_create` означает сбой host ABI и не должен переводиться в control `io_error`; VMHost классифицирует его как `host_failure`. `OK` без ненулевого возвращённого handle также является нарушением результата ABI. Только отдельно обнаруженная ошибка системной подготовки сокета до вызова ABI может передать настоящий `errno` в control `io_error`. `test_create` не гарантирует восстановление после OOM/panic, если registry мог измениться частично.
+
 ## 6. Очереди и потери
 
 Ёмкости RX и TX — 65 536 байт каждая (гипотеза до замера, [AGENT_CHANNEL_DEVICE.md](AGENT_CHANNEL_DEVICE.md), раздел 4). Переполнение — потеря с учётом: `rx_overflow_bytes` (host → гость, вызывающий видит принятое число) и `tx_overflow_bytes` (гость → host). Протокол агента переносит потерю байтов. Счётчики только растут.

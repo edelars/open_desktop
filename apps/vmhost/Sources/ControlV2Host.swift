@@ -92,7 +92,12 @@ struct ControlV2Options {
         for descriptor in descriptors where fcntl(descriptor, F_GETFD) < 0 {
             throw ControlV2UsageError(message: "descriptor \(descriptor) is not open")
         }
-        if let agentTestFD { try validateAgentTestSocket(agentTestFD) }
+        if let agentTestFD {
+            try validateAgentTestSocket(agentTestFD)
+            guard fcntl(agentTestFD, F_GETFL) >= 0 else {
+                throw ControlV2UsageError(message: "--agent-test-inject descriptor flags are unavailable")
+            }
+        }
         try validateBundlePath(bundle)
         return ControlV2Options(socketFD: socketFD, bundlePath: bundle, displayFD: displayFD, inputFD: inputFD, inputVersion: inputVersion,
                                 agentTestFD: agentTestFD, agentTestShutdownTimeoutMs: agentTestShutdownTimeoutMs)
@@ -499,21 +504,21 @@ enum ControlV2Host {
         }
         let runner: DisplayProfileRunner
         let input: InputHostChannel?
-        var agentChannel: TestAgentChannel?
+        let agentFactory: ((Int32) throws -> TestAgentChannel)?
+        if options.agentTestFD != nil {
+            agentFactory = { fd in try TestAgentChannel(fd: fd) }
+        } else {
+            agentFactory = nil
+        }
         do {
             runner = try DisplayProfileRunner(displayFD: options.displayFD)
             input = try options.inputFD.map { try InputHostChannel(fd: $0, trace: false, protocolVersion: options.inputVersion) }
-            // TEST-ONLY (S11-22): without the flag the process has no agent channel and `SHUTDOWN` is `unsupported_no_agent`.
-            agentChannel = try options.agentTestFD.map { try TestAgentChannel(fd: $0) }
         } catch {
             fputs("od-vmhost: control-v2: \(error)\n", stderr)
             return VMHostExitStatus.usage
         }
         var agentConfiguration = AgentService.Configuration()
         if let timeout = options.agentTestShutdownTimeoutMs { agentConfiguration.shutdownTimeoutMs = timeout }
-        let agent = agentChannel.map { AgentService(channel: $0, configuration: agentConfiguration) }
-        defer { agentChannel?.close() }
-
         // VM_BUNDLE 2.1: the lock is taken at process start, before HELLO; the outcome is reported instead of READY.
         var lock: BundleLock?
         var lockFailure: BundleLockFailure?
@@ -525,9 +530,10 @@ enum ControlV2Host {
             lockFailure = .io(EIO)
         }
         let lifecycle = Lifecycle(runner: runner, lockFailure: lockFailure, hostMemoryBytes: physicalMemoryBytes(),
-                              bundlePath: options.bundlePath, agent: agent)
+                                  bundlePath: options.bundlePath)
         let connection = ControlV2Connection(fd: socketFD, lifecycle: lifecycle, runner: runner, input: input,
-                                             agent: agent, agentChannel: agentChannel)
+                                             agent: nil, agentChannel: nil, startupAgentFactory: agentFactory,
+                                             startupAgentFD: options.agentTestFD, agentConfiguration: agentConfiguration)
         let status = connection.run()
         runner.teardown()
         lifecycle.closeAttachedDescriptors()
@@ -549,8 +555,11 @@ final class ControlV2Connection {
     private let lifecycle: Lifecycle
     private let runner: DisplayProfileRunner
     private let input: InputHostChannel?
-    private let agent: AgentService?
-    private let agentChannel: TestAgentChannel?
+    private var agent: AgentService?
+    private var agentChannel: TestAgentChannel?
+    private let startupAgentFactory: ((Int32) throws -> TestAgentChannel)?
+    private var startupAgentFD: Int32?
+    private let agentConfiguration: AgentService.Configuration
     private var decoder = ControlV2Decoder(direction: .towardHost)
     private var outgoing: [UInt8] = []
     /// The 1000 ms of STATS has run out; the frame itself is built when it is put in the output queue (`flushOutput`).
@@ -562,13 +571,17 @@ final class ControlV2Connection {
     private var drainStalledSinceNs: UInt64?
 
     init(fd: Int32, lifecycle: Lifecycle, runner: DisplayProfileRunner, input: InputHostChannel?, agent: AgentService?,
-         agentChannel: TestAgentChannel?) {
+         agentChannel: TestAgentChannel?, startupAgentFactory: ((Int32) throws -> TestAgentChannel)? = nil,
+         startupAgentFD: Int32? = nil, agentConfiguration: AgentService.Configuration = AgentService.Configuration()) {
         self.fd = fd
         self.lifecycle = lifecycle
         self.runner = runner
         self.input = input
         self.agent = agent
         self.agentChannel = agentChannel
+        self.startupAgentFactory = startupAgentFactory
+        self.startupAgentFD = startupAgentFD
+        self.agentConfiguration = agentConfiguration
     }
 
     func run() -> Int32 {
@@ -632,6 +645,12 @@ final class ControlV2Connection {
     private func finish(_ status: Int32) -> Int32 {
         _ = flushOutput(now: monotonicNs(), final: true)
         decoder.discard()
+        agentChannel?.close()
+        agentChannel = nil
+        if let startupAgentFD {
+            Darwin.close(startupAgentFD)
+            self.startupAgentFD = nil
+        }
         return status
     }
 
@@ -653,6 +672,30 @@ final class ControlV2Connection {
         while exitStatus == nil, outgoing.count + Self.responseReserve <= ControlV2.outputQueueLimit {
             do {
                 guard let received = try decoder.nextFrame() else { return nil }
+                if !lifecycle.helloSeen {
+                    try lifecycle.validateInitialHello(received)
+                    if !lifecycle.hasLockFailure, let startupAgentFactory, let startupAgentFD {
+                        self.startupAgentFD = nil // Ownership transfers to the factory, which closes the fd on init failure.
+                        do {
+                            let channel = try startupAgentFactory(startupAgentFD)
+                            let service = AgentService(channel: channel, configuration: agentConfiguration)
+                            agentChannel = channel
+                            agent = service
+                            lifecycle.installAgent(service)
+                        } catch let failure as AgentChannelStartupFailure {
+                            let output: LifecycleOutput
+                            switch failure {
+                            case .io(let function, let errno):
+                                output = lifecycle.startupIOFailure(function: function, errno: errno)
+                            case .abi(let function, let status), .invalidOutput(let function, let status):
+                                output = lifecycle.hostFailure(detail: "\(function) failed during startup (status \(status))")
+                            }
+                            for frame in output.frames { outgoing.append(contentsOf: frame.encoded()) }
+                            exitStatus = output.exitStatus
+                            return nil
+                        }
+                    }
+                }
                 let output = try lifecycle.handle(received)
                 for frame in output.frames { outgoing.append(contentsOf: frame.encoded()) }
                 if let status = output.exitStatus { exitStatus = status }

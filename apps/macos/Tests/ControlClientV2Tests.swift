@@ -307,13 +307,44 @@ final class ControlClientV2XCTests: XCTestCase {
         XCTAssertEqual(rejection(.lockChanged), .lockChanged)
         XCTAssertEqual(rejection(.lockInvalid), .lockInvalid)
         XCTAssertEqual(rejection(.ioError, aux0: 13), .ioError(errno: 13))
-        XCTAssertEqual(rejection(.hostFailure), .other(code: 25))
+        var hostFailureWithoutStateChange = ControlV2ClientCore()
+        XCTAssertEqual(hostFailureWithoutStateChange.ingest(errorFrame(.hostFailure, kind: nil, id: 0, fatal: true,
+                                                                         state: .failed).encoded()).violations.count, 1)
         var core = ControlV2ClientCore()
         XCTAssertEqual(core.ingest(errorFrame(.busy, kind: .hello, id: 0, fatal: true).encoded()).violations.count, 1, "failed_kind is 0 at the start")
         var notFatal = ControlV2ClientCore()
         XCTAssertEqual(notFatal.ingest(errorFrame(.busy, kind: nil, id: 0, fatal: false).encoded()).violations.count, 1)
         var withID = ControlV2ClientCore()
         XCTAssertEqual(withID.ingest(errorFrame(.busy, kind: nil, id: 4, fatal: true).encoded()).violations.count, 1)
+    }
+
+    func testStartupHostFailureRequiresExactStateChangedThenFatalError() throws {
+        let stateChanged = changed(.stopped, .failed, .hostFailure)
+        let failure = errorFrame(.hostFailure, kind: nil, id: 0, fatal: true, state: .failed)
+        var valid = ControlV2ClientCore()
+        let transition = valid.ingest(stateChanged.encoded())
+        XCTAssertEqual(transition.violations, [])
+        XCTAssertEqual(transition.events, [.stateChanged(from: .stopped, to: .failed,
+                                                         reason: ControlV2Reason.hostFailure.rawValue, requestID: 0)])
+        let terminal = valid.ingest(failure.encoded())
+        XCTAssertEqual(terminal.violations, [])
+        XCTAssertEqual(terminal.events, [.startRejected(.other(code: ControlV2ErrorCode.hostFailure.rawValue))])
+        XCTAssertEqual(valid.state, .failed)
+        XCTAssertTrue(valid.endOfStream().violations.isEmpty)
+
+        var arbitrary = ControlV2ClientCore()
+        XCTAssertEqual(arbitrary.ingest(changed(.stopped, .running).encoded()).violations.count, 1)
+
+        var wrongReason = ControlV2ClientCore()
+        XCTAssertEqual(wrongReason.ingest(changed(.stopped, .failed, .user).encoded()).violations.count, 1)
+
+        var missingError = ControlV2ClientCore()
+        XCTAssertTrue(missingError.ingest(stateChanged.encoded()).violations.isEmpty)
+        XCTAssertEqual(missingError.endOfStream().violations.count, 1)
+
+        var wrongNextFrame = ControlV2ClientCore()
+        _ = wrongNextFrame.ingest(stateChanged.encoded())
+        XCTAssertEqual(wrongNextFrame.ingest(readyFrame.encoded()).violations.count, 1)
     }
 
     func testRequestIDsAndTheRulesOfTheSender() throws {
@@ -728,6 +759,26 @@ final class ControlClientV2XCTests: XCTestCase {
         XCTAssertEqual(exit?.disposition, .startRejected)
         XCTAssertEqual(log.events, [.startRejected(.busy), .exited(ControlClientExit(termination: .exited(3), startRejection: .busy))],
                        "no `ready`, no violation: busy is a result of its own")
+        XCTAssertEqual(reply { client.start(completion: $0) }, .failure(.connectionClosed))
+    }
+
+    func testFatalHostFailureBeforeReadyIsReportedWithExitStatus6() throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let startupTransition = changed(.stopped, .failed, .hostFailure).encoded()
+        let startupFailure = errorFrame(.hostFailure, kind: nil, id: 0, fatal: true, state: .failed).encoded()
+        let script = try writeScript("\(printfToControl(startupTransition))\n\(printfToControl(startupFailure))\nexit 6", in: directory)
+        let log = EventLog()
+        let client = try launch(script: script, bundle: directory.path, log: log)
+        let rejection = StartRejection.other(code: ControlV2ErrorCode.hostFailure.rawValue)
+        let exit = log.waitForExit()
+        XCTAssertEqual(exit, ControlClientExit(termination: .exited(6), startRejection: rejection))
+        XCTAssertEqual(exit?.disposition, .hostFailed)
+        XCTAssertEqual(log.events, [
+            .stateChanged(from: .stopped, to: .failed, reason: ControlV2Reason.hostFailure.rawValue, requestID: 0),
+            .startRejected(rejection),
+            .exited(ControlClientExit(termination: .exited(6), startRejection: rejection)),
+        ], "the client observes the startup failure event before its fatal ERROR and exit status")
         XCTAssertEqual(reply { client.start(completion: $0) }, .failure(.connectionClosed))
     }
 

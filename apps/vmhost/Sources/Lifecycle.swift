@@ -118,7 +118,7 @@ enum DiskImageStorage {
 final class Lifecycle {
     private let runner: ProfileRunner
     /// The guest agent (S11-22); nil when the process has no agent channel. Without it `SHUTDOWN` is `unsupported_no_agent`.
-    private let agent: GuestAgentLink?
+    private var agent: GuestAgentLink?
     private let lockFailure: BundleLockFailure?
     private let hostMemoryBytes: UInt64
     /// `--bundle` of the process. `PREPARE_DISK` opens `<bundle>/disks` itself (section 9); nil only in unit tests.
@@ -127,7 +127,7 @@ final class Lifecycle {
     private(set) var state: ControlV2State = .stopped
     private(set) var configuration: ControlV2Configure?
     private(set) var lastReason: UInt32 = 0
-    private var helloSeen = false
+    private(set) var helloSeen = false
     /// `H` of section 5: the largest accepted request ID.
     private(set) var highestRequestID: UInt32 = 0
     private var ring: [CompletedRequest] = []
@@ -146,6 +146,38 @@ final class Lifecycle {
     }
 
     var attachedDescriptorCount: Int { attached.values.reduce(0) { $0 + $1.count } }
+    var hasLockFailure: Bool { lockFailure != nil }
+
+    /// Validate the first frame before startup resources are created. The normal `handle` path repeats this validation while
+    /// applying the handshake state change, so no malformed HELLO can cause side effects.
+    func validateInitialHello(_ received: ControlV2Received) throws {
+        let request: ControlV2Request
+        do {
+            request = try ControlV2Request.parse(received.frame)
+        } catch {
+            closeDescriptor(received.descriptor)
+            throw error
+        }
+        guard case .hello = request else {
+            closeDescriptor(received.descriptor)
+            throw ControlV2FatalError.helloExpected
+        }
+        guard received.frame.requestID == 0 else {
+            closeDescriptor(received.descriptor)
+            throw ControlV2FatalError.structure("HELLO has request id \(received.frame.requestID)")
+        }
+    }
+
+    func installAgent(_ agent: GuestAgentLink) { self.agent = agent }
+
+    /// A proven operating-system resource preparation failure before READY. The state remains stopped and no state event is sent.
+    func startupIOFailure(function: String, errno: Int32) -> LifecycleOutput {
+        let report = ControlV2ErrorReport(code: .ioError, failedKind: 0, flags: ControlV2ErrorReport.flagFatal,
+                                          state: state.rawValue, aux0: UInt64(UInt32(bitPattern: errno)),
+                                          detail: "\(function) failed during startup, errno \(errno)")
+        return LifecycleOutput(frames: [ControlV2Frame(response: .error(report), requestID: 0)],
+                               exitStatus: VMHostExitStatus.lockRejected)
+    }
 
     /// Exit status when the peer closes the connection between frames (section 11): `stopped` is a normal end, the others are a lost transport.
     /// With a failed `lock` an EOF before `HELLO` is status 4, as garbage instead of `HELLO` is (section 4 item 2): the controller
