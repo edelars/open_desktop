@@ -835,6 +835,132 @@ fn readdir_page_selection_matches_sorting_for_edge_cases_and_mutations() {
 }
 
 #[test]
+fn readdir_enumeration_error_returns_no_partial_page_and_closes_stream() {
+    let tree = Tree::new();
+    for index in 0..12 {
+        std::fs::write(tree.root().join(format!("entry-{index:02}")), b"").unwrap();
+    }
+    let folder = tree.folder(false);
+    let dir = folder.open_directory(&[]).unwrap();
+    let mut override_type = |d_type| d_type;
+    let mut successful_real_entries = 0;
+    let mut injected_error = false;
+    let mut close_calls = 0;
+
+    let listing = list_directory_with(
+        dir,
+        &mut override_type,
+        |stream| {
+            if successful_real_entries == 4 {
+                injected_error = true;
+                // SAFETY: this runs on the same thread immediately before the
+                // synthetic NULL return, which is how readdir reports errors.
+                unsafe { *__error() = libc::EIO };
+                return std::ptr::null_mut();
+            }
+            // SAFETY: the shared enumerator passes its live DIR stream.
+            let entry = unsafe { readdir(stream) };
+            if !entry.is_null() {
+                // SAFETY: the entry is live until the next readdir call.
+                let name = unsafe { copy_dirent_name(entry) };
+                if name != b"." && name != b".." {
+                    successful_real_entries += 1;
+                }
+            }
+            entry
+        },
+        metadata_at,
+        |stream| {
+            close_calls += 1;
+            // SAFETY: this callback is invoked once by the shared enumerator
+            // for the live stream after the injected read failure.
+            unsafe { closedir(stream) }
+        },
+    );
+
+    assert_eq!(listing.unwrap_err(), SharedFolderError::Io(libc::EIO));
+    assert_eq!(successful_real_entries, 4);
+    assert!(injected_error);
+    // Ownership moved from OwnedFd to DIR after fdopendir. The shared loop
+    // calls closedir exactly once before propagating an enumeration error.
+    // Do not assert the raw descriptor number: the OS may already have reused it.
+    assert_eq!(close_calls, 1);
+
+    // A new call opens a fresh directory description and receives the complete
+    // listing; the failed enumeration returned no partial page.
+    let fresh = folder.readdir("", 0, MAX_READDIR_PAGE).unwrap();
+    assert_eq!(fresh.entries.len(), 12);
+    assert_eq!(
+        fresh,
+        folder
+            .readdir_full_sort_for_test("", 0, MAX_READDIR_PAGE)
+            .unwrap()
+    );
+}
+
+#[test]
+fn readdir_removed_unknown_entry_is_other_and_matches_both_page_algorithms() {
+    fn list_after_removal(
+        page_selector: fn(Vec<DirEntry>, usize, usize, u32) -> DirPage,
+    ) -> DirPage {
+        let tree = Tree::new();
+        std::fs::write(tree.root().join("kept-file"), b"").unwrap();
+        symlink(tree.secret(), tree.root().join("race-link"));
+        let folder = tree.folder(false);
+        let dir = folder.open_directory(&[]).unwrap();
+        let mut override_type = |_| DT_UNKNOWN;
+        let mut removed_exact_name = false;
+
+        let (entries, skipped) = list_directory_with(
+            dir,
+            &mut override_type,
+            |stream| {
+                // SAFETY: the shared enumerator passes its live DIR stream.
+                unsafe { readdir(stream) }
+            },
+            |dir, name| {
+                if name.to_bytes() == b"race-link" {
+                    assert!(
+                        !removed_exact_name,
+                        "the exact acquired name is visited once"
+                    );
+                    // unlinkat removes this symlink itself (flag 0); it never
+                    // opens or follows its target. This happens after the name
+                    // was copied from readdir and before the real fstatat call.
+                    assert_eq!(unsafe { unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) }, 0);
+                    removed_exact_name = true;
+                }
+                metadata_at(dir, name)
+            },
+            |stream| {
+                // SAFETY: this callback closes the live DIR stream once.
+                unsafe { closedir(stream) }
+            },
+        )
+        .unwrap();
+
+        assert!(removed_exact_name, "the named race entry was enumerated");
+        let page = page_selector(entries, 0, MAX_READDIR_PAGE, skipped);
+        assert!(
+            page.entries
+                .iter()
+                .any(|entry| { entry.name == "race-link" && entry.kind == EntryKind::Other })
+        );
+        assert!(
+            page.entries
+                .iter()
+                .any(|entry| { entry.name == "kept-file" && entry.kind == EntryKind::File })
+        );
+        tree.assert_secret_intact();
+        page
+    }
+
+    let full_sort = list_after_removal(full_sort_readdir_page);
+    let page_selection = list_after_removal(select_readdir_page);
+    assert_eq!(page_selection, full_sort);
+}
+
+#[test]
 fn selection_wrapper_matches_public_validation_and_directory_errors() {
     let tree = Tree::new();
     std::fs::write(tree.root().join("file"), b"x").unwrap();

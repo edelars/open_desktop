@@ -123,6 +123,27 @@ struct Dir {
     _private: [u8; 0],
 }
 
+/// Copies a `d_name` field from a live `readdir` entry, respecting its
+/// variable record length rather than constructing a full `Dirent` reference.
+///
+/// # Safety
+/// `entry` must be a non-null pointer returned by `readdir` for a live stream,
+/// and it must remain valid for this call.
+unsafe fn copy_dirent_name(entry: *mut Dirent) -> Vec<u8> {
+    // SAFETY: guaranteed by the caller; the fixed header fields are within the
+    // first 21 bytes of the variable-length record.
+    unsafe {
+        let reclen = std::ptr::addr_of!((*entry).d_reclen).read_unaligned() as usize;
+        let namlen = std::ptr::addr_of!((*entry).d_namlen).read_unaligned() as usize;
+        let len = namlen
+            .min(reclen.saturating_sub(D_NAME_OFFSET))
+            .min(DIRENT_NAME_CAPACITY);
+        let name =
+            std::slice::from_raw_parts(std::ptr::addr_of!((*entry).d_name).cast::<u8>(), len);
+        name.to_vec()
+    }
+}
+
 unsafe extern "C" {
     // Variadic in C (`int openat(int, const char *, int, ...)`); the optional
     // mode is passed as `c_uint`. SAFETY contract: `fd` is an open directory
@@ -930,7 +951,26 @@ impl SharedFolder {
 /// `override_type` is identity in production and forces `DT_UNKNOWN` in tests.
 fn list_directory(
     dir: OwnedFd,
+    override_type: impl FnMut(u8) -> u8,
+) -> Result<(Vec<DirEntry>, u32)> {
+    list_directory_with(
+        dir,
+        override_type,
+        |stream| unsafe { readdir(stream) },
+        metadata_at,
+        |stream| unsafe { closedir(stream) },
+    )
+}
+
+/// Shared enumeration implementation with module-private syscall seams.
+/// Production supplies the real reader, metadata lookup, and closer; tests can
+/// inject deterministic errors/races while retaining ownership and cleanup.
+fn list_directory_with(
+    dir: OwnedFd,
     mut override_type: impl FnMut(u8) -> u8,
+    mut read_entry: impl FnMut(*mut Dir) -> *mut Dirent,
+    mut lookup_metadata: impl FnMut(BorrowedFd<'_>, &CStr) -> io::Result<libc::stat>,
+    mut close_stream: impl FnMut(*mut Dir) -> i32,
 ) -> Result<(Vec<DirEntry>, u32)> {
     let raw = dir.as_raw_fd();
     // SAFETY: `raw` is an open directory descriptor. On success the stream
@@ -948,8 +988,9 @@ fn list_directory(
         // SAFETY: `__error` returns this thread's `errno` location; clearing
         // it tells the end of the directory from a failure after a null return.
         unsafe { *__error() = 0 };
-        // SAFETY: `stream` is live until `closedir` below.
-        let entry = unsafe { readdir(stream) };
+        // SAFETY: the production reader calls `readdir` only with this live
+        // stream; the test reader delegates to `readdir` and may inject NULL.
+        let entry = read_entry(stream);
         if entry.is_null() {
             // SAFETY: as above.
             let errno = unsafe { *__error() };
@@ -968,15 +1009,9 @@ fn list_directory(
         // `min(d_namlen, d_reclen - D_NAME_OFFSET, size of d_name)` bytes, copied
         // out before the next call.
         let (name_bytes, mut d_type) = unsafe {
-            let reclen = std::ptr::addr_of!((*entry).d_reclen).read_unaligned() as usize;
-            let namlen = std::ptr::addr_of!((*entry).d_namlen).read_unaligned() as usize;
+            let name_bytes = copy_dirent_name(entry);
             let d_type = std::ptr::addr_of!((*entry).d_type).read();
-            let len = namlen
-                .min(reclen.saturating_sub(D_NAME_OFFSET))
-                .min(DIRENT_NAME_CAPACITY);
-            let name =
-                std::slice::from_raw_parts(std::ptr::addr_of!((*entry).d_name).cast::<u8>(), len);
-            (name.to_vec(), d_type)
+            (name_bytes, d_type)
         };
         d_type = override_type(d_type);
         if name_bytes == b"." || name_bytes == b".." {
@@ -1000,12 +1035,14 @@ fn list_directory(
             // SAFETY: `fdopendir` owns `raw` until `closedir` below. This
             // temporary borrowed descriptor is used only during fstatat here.
             let dir = unsafe { BorrowedFd::borrow_raw(raw) };
-            metadata_at(dir, &name)
+            lookup_metadata(dir, &name)
         });
         entries.push(DirEntry { name, kind });
     };
-    // SAFETY: `stream` is live; this closes it and its descriptor.
-    unsafe { closedir(stream) };
+    // `fdopendir` owns the descriptor after the successful ownership transfer
+    // above. Close the stream exactly once after either successful enumeration
+    // or an error, before propagating that error.
+    close_stream(stream);
     result?;
     Ok((entries, skipped))
 }
