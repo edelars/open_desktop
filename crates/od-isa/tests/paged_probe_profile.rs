@@ -58650,7 +58650,7 @@ fn firmware_boot_mode_rejects_prefixed_and_neighboring_forms() {
         (&[0x48, 0x0f, 0xb7, 0x44, 0x24, 0x4b][..], 0xb7), // MOVZX qword destination
         (&[0x67, 0x0f, 0xb7, 0x44, 0x24, 0x4b][..], 0xb7), // address32 MOVZX word source
         (&[0x48, 0x0f, 0xbe, 0x03][..], 0xbe),             // MOVSX RAX,byte ptr [RBX]
-        (&[0x0f, 0xbe, 0xc0][..], 0xbe),                   // MOVSX EAX,AL
+        // `0F BE C0` (MOVSX EAX,AL) was here until S7-32 slice V admitted MOVSX/MOVZX r32/r64, r8.
         (&[0x67, 0x0f, 0xb6, 0x44, 0x24, 0x10][..], 0xb6), // address32 MOVZX
         (&[0x48, 0x09, 0x07][..], 0x09),                   // OR qword [RDI],RAX
         // `66 09 F8` (OR AX,DI) was here until S7-32 slice L admitted every OR r16, r16 pair.
@@ -58698,9 +58698,9 @@ fn firmware_boot_mode_rejects_prefixed_and_neighboring_forms() {
         (&[0x66, 0xc1, 0xe9, 0x15][..], 0xc1), // SHR CX,21
         (&[0x66, 0xc1, 0xc1, 1][..], 0xc1),    // ROL CX,1
         (&[0x67, 0x48, 0xc1, 0xe9, 0x15][..], 0xc1), // address override on SHR
-        (&[0x41, 0xd3, 0xee][..], 0xd3),       // SHR R14D,CL
-        (&[0x49, 0xd3, 0x2e][..], 0xd3),       // SHR qword [R14],CL
-        (&[0x49, 0xd3, 0xe6][..], 0xd3),       // SHL R14,CL
+        // `41 D3 EE` (SHR R14D,CL) and `49 D3 E6` (SHL R14,CL) were here until S7-32 slice V
+        // admitted `D3 /4, /5, /7` of every r32/r64 register.
+        (&[0x49, 0xd3, 0x2e][..], 0xd3), // SHR qword [R14],CL
         (&[0x67, 0x80, 0x7c, 0x2c, 8, 1][..], 0x80), // address32 CMP
         (&[0x67, 0xc6, 0x44, 0x2c, 8, 0x80][..], 0xc6), // address32 store
         (&[0x48, 0x83, 0x1a, 0x28][..], 0x83), // SBB qword [RDX],0x28

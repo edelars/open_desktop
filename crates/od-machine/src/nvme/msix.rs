@@ -11,6 +11,8 @@ const ENTRY_MASKED: u128 = 1 << 96;
 const ENTRY_WRITABLE: u128 = ((ENTRY_MASKED << 1) - 1) & !3;
 const ENABLE: u32 = 1 << 31;
 const FUNCTION_MASK: u32 = 1 << 30;
+/// Trigger mode of the message data (SDM Vol. 3A 11.11.2, bit 15): 1 is level, outside the profile.
+const DATA_TRIGGER_LEVEL: u32 = 1 << 15;
 
 #[derive(Debug)]
 pub(super) struct Msix {
@@ -115,11 +117,17 @@ impl Msix {
         let address = entry as u64;
         let data = (entry >> 64) as u32;
         // xAPIC message address (SDM Vol. 3A 11.11.1): destination ID in bits 19:12, RH (bit 3)
-        // and DM (bit 2, logical) accepted since S7-32; data: the vector, delivery mode fixed
-        // (000) or lowest priority (001, one target), edge trigger. Bit 14 of data is the level
-        // field and is ignored for edge-triggered messages. Anything else stays pending.
+        // and DM (bit 2, logical) accepted since S7-32. Message data (11.11.2): the vector in bits
+        // 7:0, delivery mode fixed (000) or lowest priority (001, one target) in bits 10:8, edge
+        // trigger (bit 15 = 0); bit 14 is the level field, ignored for edge-triggered messages.
+        // Bits 13:11 and 31:16 are reserved and not interpreted (S7-32 slice V): Windows writes
+        // bit 11, the destination-mode position of an I/O APIC redirection entry, into the data
+        // (0x4990 for vector 0x90). Anything else stays pending.
         let delivery_mode = (data >> 8) & 7;
-        if address & !0x000F_F00C != 0xFEE0_0000 || data & !0x47FF != 0 || delivery_mode > 1 {
+        if address & !0x000F_F00C != 0xFEE0_0000
+            || data & DATA_TRIGGER_LEVEL != 0
+            || delivery_mode > 1
+        {
             return;
         }
         let destination = (address >> 12) as u8;
@@ -205,5 +213,39 @@ mod tests {
         msix.post(0);
         assert_eq!(msix.pending & 1, 1);
         assert!(!handle.vector_state(0x63).0);
+    }
+
+    /// S7-32 slice V (SDM Vol. 3A 11.11.2): the reserved data bits 13:11 and 31:16 do not stop
+    /// delivery. Windows programs the admin vector of `stornvme` as address `0xFEE0_100C`, data
+    /// `0x4990` (bit 11 set, level field set, lowest priority, vector 0x90); before the slice the
+    /// message stayed pending and the driver shut the controller down. A level-triggered message
+    /// (bit 15) stays pending.
+    #[test]
+    fn s7_32_v_reserved_message_data_bits_are_not_interpreted() {
+        let apic = LocalApic::new();
+        let handle = apic.handle();
+        handle.set_global_enabled(true).unwrap();
+        {
+            let mut pair = handle.0.lock().unwrap();
+            pair.cpus[0].local.svr = 0x1ff;
+            pair.cpus[0].local.ldr = 0x01 << 24;
+        }
+        let mut msix = Msix::new(handle.clone());
+        msix.write_control(u16::from(CAPABILITY_OFFSET) + 2, AccessWidth::Word, 0x8000);
+        // The entry Windows writes.
+        entry(&mut msix, 0xFEE0_100C, 0x4990);
+        msix.post(0);
+        assert_eq!(msix.pending & 1, 0);
+        assert!(handle.vector_state(0x90).0);
+        // Bits 13:11 all set and the upper half set, fixed delivery mode, vector 0x91.
+        entry(&mut msix, 0xFEE0_100C, 0xABCD_3891);
+        msix.post(0);
+        assert_eq!(msix.pending & 1, 0);
+        assert!(handle.vector_state(0x91).0);
+        // Level trigger (bit 15) stays pending, also with the reserved bits clear.
+        entry(&mut msix, 0xFEE0_100C, 0xC192);
+        msix.post(0);
+        assert_eq!(msix.pending & 1, 1);
+        assert!(!handle.vector_state(0x92).0);
     }
 }

@@ -21264,7 +21264,7 @@ fn step_paged_probe_mode<P: crate::PortIo>(
             dst: destination @ (Operand::Register(_) | Operand::Memory(_)),
             source: None,
             count: count_source @ (Operand::Immediate(_) | Operand::Register(_)),
-            ..
+            raw_modrm,
         } if firmware_boot_profile
             && instruction.opcode.map == OpcodeMap::Primary
             && matches!(
@@ -21303,13 +21303,17 @@ fn step_paged_probe_mode<P: crate::PortIo>(
                             _ => false,
                         }
                 }
-                (Operand::Register(register), ShiftKind::Shl | ShiftKind::Shr, 0xd3) => {
-                    (matches!(
-                        (kind, instruction.operand_size),
-                        (ShiftKind::Shl, OperandSize::Dword) | (ShiftKind::Shr, OperandSize::Qword)
-                    ) || (kind == ShiftKind::Shr
-                        && register == RegisterView::low(Register::R9, OperandSize::Dword)
-                        && instruction.prefixes.rex == Some(0x41)))
+                (Operand::Register(_), ShiftKind::Shl | ShiftKind::Shr | ShiftKind::Sar, 0xd3) => {
+                    // S7-32 slice V: shifts by CL of any r32 or r64 register, with or without
+                    // REX (`D3 /4` SHL, `/5` SHR, `/7` SAR, mod = 11; not the `/6` alias). The
+                    // compiler picks any register for them (the FAT BPB parser inlined into
+                    // `simple_fs::install` uses `shr r13d, cl`). Count masking, the count-0 rule
+                    // and the flags are those of the shared `shift_result`. `/6` is refused only
+                    // here; the C1/D1, C0 and D2 branches keep their previous behaviour with it.
+                    matches!(
+                        instruction.operand_size,
+                        OperandSize::Dword | OperandSize::Qword
+                    ) && matches!((raw_modrm >> 3) & 7, 4 | 5 | 7)
                         && count_source
                             == Operand::Register(RegisterView::low(
                                 Register::Rcx,
@@ -21883,16 +21887,18 @@ fn step_paged_probe_mode<P: crate::PortIo>(
                     (
                         OpcodeMap::Escape0f,
                         Operation::Extend {
-                            dst,
-                            src: Operand::Register(src),
+                            src: Operand::Register(_),
                             signed: true,
+                            ..
                         },
                     ) => {
+                        // S7-32 slice V: `[REX] 0F BE /r` (MOVSX r32/r64, r8) with any register,
+                        // AH-BH without REX and SPL-DIL, R8B-R15B with it (the decoder's view).
                         instruction.opcode.byte == 0xbe
-                            && (instruction.operand_size == OperandSize::Qword
-                                || (instruction.prefixes == Prefixes::default()
-                                    && dst == RegisterView::low(Register::Rax, OperandSize::Dword)
-                                    && src == RegisterView::low(Register::Rcx, OperandSize::Byte)))
+                            && matches!(
+                                instruction.operand_size,
+                                OperandSize::Dword | OperandSize::Qword
+                            )
                     }
                     (
                         OpcodeMap::Escape0f,
@@ -21916,11 +21922,15 @@ fn step_paged_probe_mode<P: crate::PortIo>(
                             src, signed: false, ..
                         },
                     ) => {
-                        instruction.operand_size == OperandSize::Dword
-                            && matches!(
-                                (instruction.opcode.byte, src),
-                                (0xb6 | 0xb7, Operand::Register(_) | Operand::Memory(_))
-                            )
+                        // S7-32 slice V: also `REX.W 0F B6 /r` (MOVZX r64, r8) with a register.
+                        matches!(
+                            (instruction.opcode.byte, instruction.operand_size, src),
+                            (
+                                0xb6 | 0xb7,
+                                OperandSize::Dword,
+                                Operand::Register(_) | Operand::Memory(_)
+                            ) | (0xb6, OperandSize::Qword, Operand::Register(_))
+                        )
                     }
                     _ => false,
                 }

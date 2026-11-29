@@ -1,4 +1,5 @@
-//! Host-side conversion of an installer image into a GPT disk with a FAT32 ESP.
+//! Host-side conversion of an installer image into a GPT disk with one FAT32
+//! partition of the Microsoft Basic Data type (an ESP before S7-32 slice V).
 //! The ISO-9660 and UDF input subsets are defined by ADR-0012.
 //!
 //! The same GPT and FAT32 writer also builds a payload disk (a Microsoft Basic
@@ -52,27 +53,30 @@ impl InstallMedia {
             iso9660::read(source)?
         };
         wim::split_install_wim(source, &mut tree)?;
-        Self::plan(tree, source.size()?, INSTALL_LABEL, 0, gpt::ESP)
+        Self::plan(tree, source.size()?, INSTALL_LABEL, 0, gpt::INSTALL)
     }
 
     /// Plans a copy of a disk made by this module with extra files. The first
     /// `disk_len` bytes of `source` are that disk; the added files' bytes are
     /// elsewhere in `source`. The parent directory of each file must already
-    /// exist and no file may exist at its path.
+    /// exist and no file may exist at its path. The copy keeps the partition
+    /// type of the disk: Microsoft Basic Data, or ESP for a medium converted
+    /// before S7-32 slice V.
     pub fn from_converted_disk<B: StorageBackend>(
         source: &CheckedStorage<B>,
         disk_len: u64,
         additions: &[AddedFile<'_>],
     ) -> Result<Self, ImportError> {
         let disk = reader::read(source, disk_len)?;
-        if disk.partition_type != gpt::ESP.type_guid() {
-            return Err(ImportError::Unsupported("media_partition_type"));
-        }
+        let partition = [gpt::INSTALL, gpt::ESP]
+            .into_iter()
+            .find(|partition| partition.type_guid() == disk.partition_type)
+            .ok_or(ImportError::Unsupported("media_partition_type"))?;
         let mut entries = disk.entries;
         for added in additions {
             tree::insert_file(&mut entries, added.path, added_file(source, added)?, false)?;
         }
-        Self::plan(entries, source.size()?, disk.label, 0, gpt::ESP)
+        Self::plan(entries, source.size()?, disk.label, 0, partition)
     }
 
     /// Plans a payload disk: one Microsoft Basic Data partition with a FAT32

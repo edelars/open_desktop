@@ -302,7 +302,11 @@ Overview, доступ 2026-11-20. Setup для windowsPE ищет `Autounattend
 Не подтверждено источником, проверять на S8-24 по `setupact.log`: порядок `RunSynchronous` и
 `DiskConfiguration` в windowsPE (если разметка идёт раньше проверки, защита диска не работает);
 нумерация PartitionID (EFI=1, MSR=2, Windows=3); нужен ли ключ продукта для Pro по индексу;
-маскирование пароля в `Windows\Panther\unattend.xml`; находит ли Setup `\sources` на разделе ESP.
+маскирование пароля в `Windows\Panther\unattend.xml`. Вопрос, найдёт ли Setup `\sources` на разделе
+ESP, снят срезом V S7-32: Windows не назначает ESP букву диска, Setup на таком носителе сообщает
+«A media driver your computer needs is missing», поэтому `import-install-media` с этого среза пишет
+раздел Microsoft Basic Data
+([ADR-0012](../decisions/ADR-0012-install-media-transport.md#дополнение-s7-32-срез-v-2026-11-28-раздел-носителя--microsoft-basic-data)).
 
 ## 9. Журналы с диска (S8-12)
 
@@ -343,6 +347,9 @@ macOS НЕ проверен — проверить на реальном обр�
 `od-image-tool add-install-file media.raw media-unattended.raw sources\Autounattend.xml Autounattend.xml`.
 Исходный `media.raw` не меняется; выход — новый файл, заново разложенный тем же писателем
 GPT/FAT32. В выводе: `input_sha256`, `added_file_sha256`, `output_sha256`, `input_unchanged=true`.
+Выход сохраняет тип раздела входа: Microsoft Basic Data у носителя, сконвертированного с S7-32
+(срез V), ESP — у прежнего носителя S7-35 (на нём Setup не находит источники, носитель нужно
+сгенерировать заново).
 
 ## 12. Файловый диск в `boot-firmware` (S8-21)
 

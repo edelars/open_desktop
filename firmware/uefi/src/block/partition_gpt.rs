@@ -19,6 +19,15 @@ pub(crate) const SYSTEM_PARTITION: Guid = Guid {
     data4: [0xba, 0x4b, 0, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b],
 };
 
+/// Microsoft Basic Data partition, EBD0A0A2-B9E5-4433-87C0-68B6B72699C7 (`PARTITION_BASIC_DATA_GUID`
+/// of `PARTITION_INFORMATION_GPT`). Its attribute bits 60–63 belong to Windows.
+pub(crate) const BASIC_DATA_PARTITION: Guid = Guid {
+    data1: 0xebd0_a0a2,
+    data2: 0xb9e5,
+    data3: 0x4433,
+    data4: [0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99, 0xc7],
+};
+
 const NO_BLOCK_IO: u64 = 1 << 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -252,6 +261,27 @@ mod tests {
     fn seal(block: &mut [u8; BLOCK_BYTES]) {
         let crc = crc32::with_zeroed_word(&block[..HEADER_BYTES], 16);
         block[16..20].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    /// S7-32 slice V (UEFI 2.11 §5.3.3): only the No Block I/O attribute (bit 1) keeps a partition
+    /// without a handle, as `OD Hidden` of `make_test_disk.py`. Required Partition (bit 0), Legacy
+    /// BIOS Bootable (bit 2) and the type-specific bits 48–63, among them the Basic Data bits 60–63
+    /// of Windows, do not.
+    #[test]
+    fn s7_32_v_only_the_no_block_io_attribute_hides_a_partition() {
+        let partition = |attributes| Partition {
+            partition_type: BASIC_DATA_PARTITION,
+            unique_id: NULL_GUID,
+            start: 96,
+            end: 111,
+            attributes,
+            name: [0; 36],
+        };
+        assert!(!partition(1 << 1).exposes_block_io());
+        assert!(!partition(1 << 1 | 0xf << 60).exposes_block_io());
+        assert!(partition(0).exposes_block_io());
+        assert!(partition(0xf << 60).exposes_block_io());
+        assert!(partition(1 | 1 << 2 | 0xffff << 48).exposes_block_io());
     }
 
     #[test]

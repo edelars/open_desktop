@@ -1,0 +1,21 @@
+step                          exit  seconds  key line
+build-runner                  0     282      Finished `release` profile [optimized] target(s) in 4m 42s
+build-rom-stock               0     11       sha256: 49b3c488126e723c974836d504e1f42f7c140f5af2f444942b6478e403de1597
+build-rom-test-apps           0     16       sha256: c034903ddeaa5331bab8e3bb0e11c1792d4406a6db4dec839f83fbeb15dc75e5
+firmware_boot_smoke           0     292      sha256: 3c1a323131c814909f7dfcfe5a9633f8b96dee6800de1b0081f11d3ba740a862
+firmware_esp_boot_smoke       0     28       sha256: 49b3c488126e723c974836d504e1f42f7c140f5af2f444942b6478e403de1597
+firmware_nvram_smoke          0     29       sha256: c034903ddeaa5331bab8e3bb0e11c1792d4406a6db4dec839f83fbeb15dc75e5
+firmware_failure_smoke        0     390      cargo test: 3 passed; 0 failed; 0 ignored (3 result lines)
+firmware_install_media_smoke  0     184      sha256: 49b3c488126e723c974836d504e1f42f7c140f5af2f444942b6478e403de1597
+firmware_pkcs7_smoke          0     11       pkcs7: 5183315 instructions, 3328 quanta
+firmware_secure_boot_smoke    0     129      sha256: 49b3c488126e723c974836d504e1f42f7c140f5af2f444942b6478e403de1597
+firmware_tpm_smoke            0     304      tpm-esp: 368206813 instructions, 4453 quanta
+firmware_xhci_smoke           0     116      firmware xhci smoke passed (image sha256 c034903ddeaa5331bab8e3bb0e11c1792d4406a6db4dec839f83fbeb15dc75e5)
+firmware_reset_smoke          0     772      sha256: 4f5c2e1ea5f8b96f5bac64975e71886e5368df942973af784f4a804e7294f9f0
+host-tests-firmware-uefi      0     1        cargo test: 413 passed; 0 failed; 0 ignored (2 result lines)
+ignored-tpm-startup-failure   0     8        cargo test: 1 passed; 0 failed; 0 ignored (1 result lines)
+ignored-secure-boot-pcr7      0     190      cargo test: 1 passed; 0 failed; 0 ignored (1 result lines)
+python-selftests              0     62       OK
+
+total 2827 s; 17 of 17 steps passed
+logs: /Users/senya/projects/open_desktop/work/s7-32/v/phase2/fwcheck2/logs

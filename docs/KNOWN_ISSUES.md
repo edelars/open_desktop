@@ -7780,6 +7780,7 @@ LinuxDirect с двумя vCPU, принятым RAW и seed `24301` запус�
 - **Основание.** Чтение кода в ревью; прогон до драйвера ОС не доходил.
 - **Статус.** Открыта.
 - **Следующий шаг.** Срез прерываний S7-32: в ветке Windows единого цикла источник PIT → IOAPIC с цепочкой UART/NVMe/xHCI/NIC, владелец часов (таймер LAPIC), окна LAPIC/IOAPIC, CR8 ↔ TPR.
+- **Уточнение (2026-11-28, срез V S7-32).** В ветке Windows единого цикла (`UnifiedGuest::Windows`, платформа прерываний среза C) MSI-X NVMe доставляется: после исправления формата данных ([ISSUE-733](#issue-733)) в опытах `work/s7-32/u-exp/w3` и `w4` `stornvme` создаёт очереди ввода-вывода и читает носитель. Открытым остаётся вариант Linux (8259, без окон LAPIC/IOAPIC), как записано выше. [Отчёт](reports/STAGE_7_REPORT.md#срез-v-s7-32-setup-видит-носитель-2026-11-28).
 
 <a id="issue-689"></a>
 ### ISSUE-689 — Пакет ISA W1 (S7-32): известные отклонения от SDM
@@ -8269,3 +8270,43 @@ LinuxDirect с двумя vCPU, принятым RAW и seed `24301` запус�
 - **Что нужно по спецификации.** Доставлять исключение из CPL3 в тени STI/MOV SS, как на CPL0, и снимать тень при успешном входе.
 - **Статус.** Открыта (низкий приоритет; к C5 не относится).
 - **Следующий шаг.** Расширить `fault_shadow_admitted` на CPL3 (тест доставки `#GP`/`#PF` в тени `STI` при IOPL 3 и в тени `MOV SS` на CPL3, CPL3 → CPL0 через RSP0) отдельным срезом ветки CPL3 (ADR-0023, C3/C4).
+
+<a id="issue-733"></a>
+### ISSUE-733 — MSI-X NVMe: сообщение с зарезервированными битами данных оставалось в PBA
+
+- **Дата обнаружения:** 2026-11-28, трассировка NVMe прогона Windows (опыт `work/s7-32/u-exp/w2`, координатор S7-32).
+- **Компонент:** `od-machine` (`crates/od-machine/src/nvme/msix.rs`, `Msix::try_deliver`).
+- **Суть и последствия.** Проверка данных сообщения `data & !0x47FF != 0` отказывала в доставке при любом зарезервированном бите 13:11 или 31:16. `stornvme` программирует вектор Admin как адрес `0xFEE0_100C`, данные `0x4990`: вектор `0x90`, Lowest Priority, бит 14 и бит 11. Сообщение оставалось в PBA, прерывание не доставлялось. После Get Log Page `0xD0` драйвер ждал ≈ 190 с до Set Features `0x07` и ещё ≈ 180 с, затем писал `CC.SHN = 01` и выключал MSI-X. Диск Setup не видел: прогоны W-120 (`work/s7-32/c2a/w-120`) и w1 кончаются экраном «A media driver your computer needs is missing».
+- **Основание.** Трасса `work/s7-32/u-exp/w2/stderr.txt.gz`: 8 927 707 событий `msix-bad-format vector=0 address=0xfee0100c data=0x4990`; выборка — `w2/nvt-filtered.txt` (Set Features `0x07` на 217,9 с трассы, `CC.SHN = 01` на 401,6 с). Intel SDM Vol. 3A 11.11.2: биты данных 13:11 и 31:16 зарезервированы.
+- **Статус.** **Решена** (2026-11-28, срез V S7-32). Зарезервированные биты данных не интерпретируются; level trigger (бит 15) остаётся отказом, флаг PBA удерживается. Тест `s7_32_v_reserved_message_data_bits_are_not_interpreted`, инъекции «прежняя маска» и «принятие level trigger» пойманы. В опытах w3 и w4 `stornvme` создаёт очереди ввода-вывода, читает носитель и журнал SMART. [NVME_DEVICE.md, раздел 3.1](specs/NVME_DEVICE.md#31-прерывания-pci), [отчёт](reports/STAGE_7_REPORT.md#срез-v-s7-32-setup-видит-носитель-2026-11-28).
+- **Следующий шаг.** Нет (решена).
+
+<a id="issue-734"></a>
+### ISSUE-734 — Установочный носитель с разделом ESP: Windows не назначает тому букву, Setup не находит источники
+
+- **Дата обнаружения:** 2026-11-28, опыт `work/s7-32/u-exp/w4` (координатор S7-32).
+- **Компонент:** `od-storage` (`install_media`, `InstallMedia::from_iso`), `od-image-tool` (`import-install-media`); прошивка (`firmware/uefi/src/fs/simple_fs.rs`: FAT монтировался только на ESP).
+- **Суть и последствия.** Носитель S7-35 — единственный раздел FAT32 типа ESP. Windows назначает буквы только разделам Microsoft Basic Data, поэтому Setup не находит `sources\install.swm` и сообщает «A media driver your computer needs is missing», хотя `stornvme` работает. Смена типа раздела без правки прошивки не загружается: прошивка монтировала FAT только на ESP и не находила `\EFI\BOOT\BOOTX64.EFI`. Риск был записан в S8-22 п. 5 ([STAGE_8.md](plans/STAGE_8.md)).
+- **Основание.** w4 (штатная прошивка `work/s7-32/fw-l.bin`, носитель `work/s7-32/media.raw` с ESP) — «media driver missing»; w3 (прошивка `work/s7-32/u-exp/fw-u.bin`, монтирующая FAT на Basic Data, и носитель `media-bd.raw` с переписанным типом раздела) — экран «Select language settings» за 768 с (1,2·10¹¹ инструкций). Microsoft Learn, [Windows and GPT FAQ](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/windows-and-gpt-faq) (доступ 2026-11-28): «Only basic data partitions are assigned drive letters or mount points».
+- **Статус.** **Решена** (2026-11-28, срез V S7-32): `import-install-media` пишет раздел Basic Data; `add-install-file` принимает Basic Data и ESP и сохраняет тип входа; прошивка монтирует FAT и на Basic Data, после всех ESP. Тесты `od-storage`, `od-image-tool` и прошивки на хосте, инъекции пойманы; smoke `firmware_install_media_smoke.py` загружает EFI-приложение с раздела Basic Data. Носитель сгенерирован заново (`work/s7-32/v/media-v.raw`, SHA-256 `5685466b…`, `wimlib-imagex verify` — успешно); приёмочный прогон Windows (`work/s7-32/v/w6`, 1,2·10¹¹ инструкций, `--tpm`) — экран Setup «Select language settings», кадр побайтно равен опыту w3, `device_errors` 0. [ADR-0012, дополнение «срез V»](decisions/ADR-0012-install-media-transport.md#дополнение-s7-32-срез-v-2026-11-28-раздел-носителя--microsoft-basic-data), [профиль UEFI](specs/UEFI_PROFILE.md#файловая-система), [отчёт](reports/STAGE_7_REPORT.md#срез-v-s7-32-setup-видит-носитель-2026-11-28).
+- **Следующий шаг.** Нет (решена).
+
+<a id="issue-735"></a>
+### ISSUE-735 — MSI-X с логическим назначением в режиме Fixed доставляется одному vCPU
+
+- **Дата обнаружения:** 2026-11-28, срез V S7-32 (чтение кода при документировании MSI-X; ревью координатора).
+- **Компонент:** `od-machine` (`crates/od-machine/src/nvme/msix.rs`, `Msix::try_deliver` → `LocalApicHandle::request_msi_edge` → `apic_pair.rs`, `resolve_destination`).
+- **Суть и последствия.** При DM = 1 сообщение MSI-X получает первый vCPU, чей LDR при его DFR совпадает с ID назначения, и в режиме Fixed тоже. По Intel SDM Vol. 3A 11.11.2 Fixed — «Deliver the signal to all the agents listed in the destination»: при нескольких названных процессорах остальные прерывание не получают. Lowest Priority (одна цель) и физическое назначение не затронуты. На прогонах не проявлялось: машина Windows — один vCPU, `stornvme` пишет Lowest Priority, Linux — физическое назначение.
+- **Основание.** Чтение кода: `resolve_destination` (`crates/od-machine/src/apic_pair.rs`, строки 758–766) возвращает первую цель; список всех целей даёт `logical_targets` (строки 768–780), путь MSI-X его не использует.
+- **Статус.** Открыта (низкий приоритет).
+- **Следующий шаг.** В режиме Fixed доставлять всем целям `logical_targets`, с тестом на двух vCPU. [NVME_DEVICE.md, раздел 3.1](specs/NVME_DEVICE.md#31-прерывания-pci).
+
+<a id="issue-736"></a>
+### ISSUE-736 — Запасной путь boot manager добавляет `Boot####` при каждом заходе для FAT-тома без загрузчика
+
+- **Дата обнаружения:** 2026-11-28, срез V S7-32 (чтение кода; ревью координатора).
+- **Компонент:** прошивка (`firmware/uefi/src/bootmgr/policy.rs`, `run`, строки 98–137).
+- **Суть и последствия.** Для каждого тома Simple File System, который не запущен опцией, запасной путь создаёт NV-запись `Boot####` с путём `\EFI\BOOT\BOOTX64.EFI` и добавляет её в `BootOrder` до попытки загрузки. Неудачная попытка не помечает том опробованным. При следующем заходе запись указывает на отсутствующий файл, и для того же тома появляется новая запись. Так было и для ESP без загрузчика. С S7-32 (срез V) тома Basic Data с FAT тоже получают Simple File System, поэтому это станет заметно с S8-20: диск полезной нагрузки — Basic Data с FAT. Косметика: описание записи — `NVMe ESP` и у тома Basic Data.
+- **Основание.** Чтение кода `run` и `launch_configured`: том помечается в `attempted` только при `Started::Default` настроенной опции.
+- **Статус.** Открыта (низкий приоритет).
+- **Следующий шаг.** Создавать запись только после успешной проверки или загрузки файла либо не создавать повторную запись для тома с той же опцией; тест на томе без `BOOTX64.EFI` через два захода. Описание выбирать по типу раздела. [UEFI_PROFILE.md, boot manager](specs/UEFI_PROFILE.md#boot-manager).

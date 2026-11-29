@@ -22,21 +22,34 @@ impl Partition {
     }
 }
 
-/// EFI System Partition, C12A7328-F81F-11D2-BA4B-00A0C93EC93B.
+const ESP_TYPE: [u8; 16] = [
+    0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b,
+];
+
+const BASIC_DATA_TYPE: [u8; 16] = [
+    0xa2, 0xa0, 0xd0, 0xeb, 0xe5, 0xb9, 0x33, 0x44, 0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99, 0xc7,
+];
+
+/// EFI System Partition, C12A7328-F81F-11D2-BA4B-00A0C93EC93B: the installation
+/// medium from S7-35 up to S7-32 slice V. Windows assigns no drive letter to it,
+/// so Windows Setup does not find its sources there (ADR-0012).
 pub(super) const ESP: Partition = Partition {
-    type_guid: [
-        0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b,
-    ],
+    type_guid: ESP_TYPE,
     name: "OD Install Media",
 };
 
-/// Microsoft Basic Data, EBD0A0A2-B9E5-4433-87C0-68B6B72699C7; Windows assigns
-/// a drive letter to such a volume, unlike to an ESP.
+/// The installation medium since S7-32 slice V: a Microsoft Basic Data
+/// partition, EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, so that Windows assigns it a
+/// drive letter.
+pub(super) const INSTALL: Partition = Partition {
+    type_guid: BASIC_DATA_TYPE,
+    name: "OD Install Media",
+};
+
+/// The payload disk (S8-27): also Microsoft Basic Data, so that Windows assigns
+/// it a drive letter.
 pub(super) const BASIC_DATA: Partition = Partition {
-    type_guid: [
-        0xa2, 0xa0, 0xd0, 0xeb, 0xe5, 0xb9, 0x33, 0x44, 0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99,
-        0xc7,
-    ],
+    type_guid: BASIC_DATA_TYPE,
     name: "OD8 Payload",
 };
 

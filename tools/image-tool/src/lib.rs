@@ -6,7 +6,9 @@
 //! is only what the library cannot know: taking a read lease on a host file,
 //! turning an outcome into a process exit status, and parsing arguments.
 //! `import-install-media` converts the supported ISO subset to a new raw disk
-//! after storage verifies the generated GPT, FAT32 and copied file bytes.
+//! with one Microsoft Basic Data partition (an ESP before S7-32 slice V; Windows
+//! gives no drive letter to an ESP, so Setup did not find its sources) after
+//! storage verifies the generated GPT, FAT32 and copied file bytes.
 //!
 //! # `make-data-disk` and `add-install-file` (S8-27, S8-22)
 //!
@@ -45,8 +47,11 @@
 //!   that is the converted installation disk `<in.raw>` plus `<file>` at
 //!   `<path>` (for example `sources\Autounattend.xml`; the directory must
 //!   exist, the file must not). `<in.raw>` is never changed; the output is
-//!   laid out again by the writer, not patched in place. The output reports
-//!   `input_sha256`, `added_file_sha256` and `output_sha256`, and fails
+//!   laid out again by the writer, not patched in place, and keeps the
+//!   partition type of `<in.raw>` (Basic Data, or ESP for a medium converted
+//!   before S7-32 slice V; another type is `media_partition_type`, exit 3).
+//!   The output reports `input_sha256`, `added_file_sha256` and
+//!   `output_sha256`, and fails
 //!   (`input_changed`, exit 2) when an input changed during the run; as with
 //!   the hash check above, a change found only before publication leaves
 //!   `<out>.partial` (`partial_left=true`).

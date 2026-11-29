@@ -18,6 +18,8 @@ from firmware_esp_boot_smoke import APPS, BUILDER, DISK, HELLO, ROOT, STOP, TARG
 
 SECTOR = 512
 ISO_SECTOR = 2048
+# Microsoft Basic Data (EBD0A0A2-B9E5-4433-87C0-68B6B72699C7), the converted medium since S7-32 slice V.
+BASIC_DATA = bytes.fromhex("a2a0d0ebe5b9334487c068b6b72699c7")
 README = b"OD-UEFI FAT32 ESP README\r\n"
 
 
@@ -56,6 +58,7 @@ def verify_disk(path, app, udf=False):
             table = current
         first, end = struct.unpack_from("<QQ", table, 32)
         require((first, end) == (2048, last - 33), "partition bounds")
+        require(table[:16] == BASIC_DATA, "partition type is not Microsoft Basic Data")
         bpb = sectors(first)
         bps, spc, reserved, fat_count = struct.unpack_from("<HBHB", bpb, 11)
         total, fat_size = struct.unpack_from("<II", bpb, 32)
@@ -273,7 +276,7 @@ def main():
         with with_time.open("r+b") as file:
             file.seek(app_row + 13)
             file.write(struct.pack("<BHH", 27, 0, 0x0021))  # 1980-01-01, 270 ms.
-        for name, image in (("converted-esp", output), ("fat-creation-time", with_time), ("converted-udf", udf_output)):
+        for name, image in (("converted-iso", output), ("fat-creation-time", with_time), ("converted-udf", udf_output)):
             trace, _, report = boot(target / "od-runner", rom, image, scratch, name, None)
             transcript = trace.read_bytes()
             require(transcript.count(HELLO) == 1 and transcript.endswith(HELLO + STOP),

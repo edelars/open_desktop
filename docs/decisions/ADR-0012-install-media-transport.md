@@ -7,7 +7,9 @@
 **Статус:** S7-35 принята после архитектурного ревью, независимого ревью кода и проверки официального носителя.
 
 Готовим установочный диск на host, с обычным GPT, FAT32 ESP и существующим
-NVMe namespace с логическими секторами 512 байт. Разбор источника и запись
+NVMe namespace с логическими секторами 512 байт. С S7-32 (срез V) раздел
+носителя имеет тип Microsoft Basic Data, а не ESP
+([дополнение](#дополнение-s7-32-срез-v-2026-11-28-раздел-носителя--microsoft-basic-data)). Разбор источника и запись
 формата принадлежат `od-storage`. `od-image-tool` принимает пути, удерживает
 lease источника и публикует новый raw-файл без замены существующего. Первый
 срез принимает ограниченный ISO-9660 и проверяется собственным EFI-приложением
@@ -74,6 +76,54 @@ od-image-tool import-install-media Windows.iso windows-install.raw
 диском. Импорт должен явно сообщать о неподдерживаемом источнике до
 изменения конфигурации VM. Проверка установки Windows относится к
 гостевому сценарию S7-32.
+
+## Дополнение S7-32, срез V (2026-11-28): раздел носителя — Microsoft Basic Data
+
+*Статус: решение D3 координатора среза V S7-32 (архитектор среза); код и
+проверки — срез V, ревью и приёмка — координатор.*
+
+**Наблюдение.** Прогон W-120 (`work/s7-32/c2a/w-120`, 1,2·10¹¹ инструкций)
+кончается экраном Setup «A media driver your computer needs is missing».
+После исправления MSI-X ([NVME_DEVICE.md](../specs/NVME_DEVICE.md#31-прерывания-pci),
+[отчёт](../reports/STAGE_7_REPORT.md#срез-v-s7-32-setup-видит-носитель-2026-11-28))
+опыт w4 (`work/s7-32/u-exp/w4`) с носителем S7-35 показал работу
+`stornvme`: очереди ввода-вывода, чтения, журнал SMART. Setup снова сообщает
+об отсутствии драйвера: Windows не назначает букву разделу ESP, и Setup не
+находит `sources\install.swm`. Опыт w3 (`work/s7-32/u-exp/w3`) с тем же
+носителем, у которого тип раздела переписан на Basic Data, и прошивкой,
+монтирующей FAT на таком разделе, дошёл до экрана Setup «Select language
+settings» за 768 с (1,2·10¹¹ инструкций).
+
+**Первоисточник.** Microsoft Learn, [Windows and GPT FAQ](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/windows-and-gpt-faq)
+(обновлено 2022-03-18, доступ 2026-11-28): «Windows exposes only basic data
+partitions… Only basic data partitions are assigned drive letters or mount
+points»; «The ESP partition isn't hidden, but also doesn't have an assigned
+drive letter». [PARTITION_INFORMATION_GPT](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ns-winioctl-partition_information_gpt)
+(обновлено 2024-02-22, доступ 2026-11-28): только разделы
+`PARTITION_BASIC_DATA_GUID` получают буквы дисков и пути томов; биты атрибутов
+60–63 (read-only, shadow copy, hidden, no drive letter) относятся к этому типу.
+
+**Решение.** `import-install-media` пишет единственный раздел типа
+Microsoft Basic Data (`EBD0A0A2-B9E5-4433-87C0-68B6B72699C7`, имя раздела
+`OD Install Media`, атрибуты 0) с FAT32 и меткой `OD INSTALL`. Разбор ISO и
+UDF, разбиение `install.wim` на `.swm` и раскладка FAT32 не меняются.
+`add-install-file` принимает носитель с разделом Basic Data или ESP и
+сохраняет тип входа, поэтому носители S7-35 остаются пригодны. Раздел
+другого типа отклоняется с причиной `media_partition_type`. Прошивка монтирует
+FAT и на разделах Basic Data, после всех ESP: на диске с ESP и Basic Data
+загрузчик по-прежнему берётся с ESP ([профиль UEFI](../specs/UEFI_PROFILE.md#файловая-система)).
+На носителе без ESP `\EFI\BOOT\BOOTX64.EFI` находит запасной путь boot
+manager ([профиль UEFI](../specs/UEFI_PROFILE.md#boot-manager)).
+
+**Последствия.** Новый носитель нужно сгенерировать заново той же командой
+`od-image-tool import-install-media`. Тип раздела проверяют тесты
+`od-storage` и `od-image-tool` и smoke `tests/system/firmware_install_media_smoke.py`:
+EFI-приложение загружается с раздела Basic Data через NVMe (firmware-цикл).
+Носитель из того же ISO сгенерирован
+заново, `wimlib-imagex verify` набора SWM успешен; прогон Windows на нём
+дошёл до экрана Setup «Select language settings»
+([отчёт](../reports/STAGE_7_REPORT.md#срез-v-s7-32-setup-видит-носитель-2026-11-28)). Риск S8-22 п. 5
+(буква диска у носителя) снят этим решением ([STAGE_8.md](../plans/STAGE_8.md)).
 
 ## Описание форматов
 

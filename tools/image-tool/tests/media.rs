@@ -22,6 +22,9 @@ const BASIC_DATA: [u8; 16] = [
 const ESP: [u8; 16] = [
     0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b,
 ];
+const MICROSOFT_RESERVED: [u8; 16] = [
+    0x16, 0xe3, 0xc9, 0xe3, 0x5c, 0x0b, 0xb8, 0x4d, 0x81, 0x7d, 0xf9, 0x2d, 0xf0, 0x02, 0x15, 0xae,
+];
 
 struct Dir(PathBuf);
 
@@ -441,15 +444,18 @@ fn answer_file_is_added_to_a_copy_of_the_converted_media() {
     assert_eq!(std::fs::read(&converted).expect("converted"), original);
     assert!(!dir.path("with-answer.raw.partial").exists());
 
+    // S7-32 slice V: the converted medium is Microsoft Basic Data, and the copy
+    // keeps that type.
     let (listing, source) = listing(&out);
     assert_eq!(listing.label, "OD INSTALL");
-    assert_eq!(listing.partition_type, ESP);
+    assert_eq!(listing.partition_type, BASIC_DATA);
     assert_eq!(
         content(&listing, &source, "SOURCES/Autounattend.xml"),
         answer
     );
     assert_eq!(content(&listing, &source, "SOURCES/SETUP.EXE"), setup);
     let (before, _) = listing_of(&converted);
+    assert_eq!(before.partition_type, BASIC_DATA, "Basic Data, not ESP");
     assert_eq!(before.files.len() + 1, listing.files.len());
 
     // Adding again to the same name, or over an existing file, or into a
@@ -480,23 +486,70 @@ fn answer_file_is_added_to_a_copy_of_the_converted_media() {
         assert_eq!(field(&run, "reason"), reason);
         no_output(&dir, &name);
     }
-    // A disk that is not a converted medium (the payload disk is Basic Data) is refused.
-    let (manifest, _) = manifest(&dir, 1);
-    let payload = dir.path("payload.raw");
-    assert_eq!(
-        tool(&[&"make-data-disk", &manifest, &payload]).exit,
-        Exit::Ok
-    );
+    // A medium converted before S7-32 slice V has an ESP: it is still extended,
+    // and the copy keeps the ESP.
+    let mut esp_media = original.clone();
+    retype(&mut esp_media, ESP);
+    let esp_media = dir.put("esp-media.raw", &esp_media);
+    let esp_out = dir.path("esp-with-answer.raw");
     let run = tool(&[
         &"add-install-file",
-        &payload,
+        &esp_media,
+        &esp_out,
+        &"sources\\Autounattend.xml",
+        &answer_path,
+    ]);
+    assert_eq!(run.exit, Exit::Ok, "{}{}", run.stdout, run.stderr);
+    let (listing, source) = listing_of(&esp_out);
+    assert_eq!(listing.partition_type, ESP);
+    assert_eq!(
+        content(&listing, &source, "SOURCES/Autounattend.xml"),
+        answer
+    );
+    // A disk with another partition type (Microsoft Reserved) is refused.
+    let mut foreign = original.clone();
+    retype(&mut foreign, MICROSOFT_RESERVED);
+    let foreign = dir.put("foreign.raw", &foreign);
+    let run = tool(&[
+        &"add-install-file",
+        &foreign,
         &dir.path("x.raw"),
-        &"OD8/a.xml",
+        &"sources/a.xml",
         &answer_path,
     ]);
     assert_eq!(run.exit, Exit::Unsupported, "{}", run.stdout);
     assert_eq!(field(&run, "reason"), "media_partition_type");
     no_output(&dir, "x.raw");
+}
+
+/// Rewrites the type of the only partition in both GPT copies and their CRCs
+/// (UEFI 2.11 §5.3).
+fn retype(disk: &mut [u8], kind: [u8; 16]) {
+    let le32 = |bytes: &[u8], at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let last = disk.len() / 512 - 1;
+    for header in [512, last * 512] {
+        let table = u64::from_le_bytes(disk[header + 72..header + 80].try_into().unwrap());
+        let table = table as usize * 512;
+        let table_bytes = le32(disk, header + 80) as usize * le32(disk, header + 84) as usize;
+        disk[table..table + 16].copy_from_slice(&kind);
+        let table_crc = crc32(&disk[table..table + table_bytes]);
+        disk[header + 88..header + 92].copy_from_slice(&table_crc.to_le_bytes());
+        disk[header + 16..header + 20].fill(0);
+        let header_crc = crc32(&disk[header..header + le32(disk, header + 12) as usize]);
+        disk[header + 16..header + 20].copy_from_slice(&header_crc.to_le_bytes());
+    }
+}
+
+/// CRC-32 of GPT (reflected polynomial 0xEDB88320).
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
+        }
+    }
+    !crc
 }
 
 fn listing_of(path: &Path) -> (DiskListing, CheckedStorage<ReadLease>) {

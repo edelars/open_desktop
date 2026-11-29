@@ -377,12 +377,17 @@ mod tests {
             length: 5,
         }];
         let media = InstallMedia::payload_disk(&source, "DATA", 1 << 20, &files).unwrap();
+        write(&media, &source)
+    }
+
+    /// Writes a planned disk to memory and returns its bytes.
+    fn write(media: &InstallMedia, source: &CheckedStorage<MemoryStorage>) -> Vec<u8> {
         let mut capabilities = StorageCapabilities::read_write(64 << 20);
         capabilities.file_durability = true;
         let mut backend = MemoryStorage::with_capabilities(&[], capabilities);
         backend.set_flush_file_ok();
         let mut target = CheckedStorage::new(backend).unwrap();
-        media.write_and_verify(&source, &mut target, 7).unwrap();
+        media.write_and_verify(source, &mut target, 7).unwrap();
         target.into_backend().ok().unwrap().bytes().to_vec()
     }
 
@@ -438,6 +443,48 @@ mod tests {
         assert_eq!(listing.directories, ["sub"]);
         assert_eq!(listing.files.len(), 1);
         assert_eq!(listing.files[0].path, "sub/a.txt");
+    }
+
+    /// S7-32 slice V: a copy with an added file keeps the partition type of its
+    /// disk, Microsoft Basic Data as `from_iso` writes since the slice or ESP as
+    /// on media converted before it. A disk of another type (here Microsoft
+    /// Reserved) is refused.
+    #[test]
+    fn s7_32_v_an_extended_disk_keeps_its_partition_type() {
+        const RESERVED: [u8; 16] = [
+            0x16, 0xe3, 0xc9, 0xe3, 0x5c, 0x0b, 0xb8, 0x4d, 0x81, 0x7d, 0xf9, 0x2d, 0xf0, 0x02,
+            0x15, 0xae,
+        ];
+        for kind in [gpt::INSTALL.type_guid(), gpt::ESP.type_guid(), RESERVED] {
+            let mut bytes = sample_disk();
+            bytes[1024..1040].copy_from_slice(&kind);
+            fix_crcs(&mut bytes);
+            let disk_len = bytes.len() as u64;
+            bytes.extend_from_slice(b"added");
+            let source = CheckedStorage::new(MemoryStorage::new_read_only(&bytes)).unwrap();
+            let added = [AddedFile {
+                path: "sub/b.txt",
+                source_offset: disk_len,
+                length: 5,
+            }];
+            let planned = InstallMedia::from_converted_disk(&source, disk_len, &added);
+            if kind == RESERVED {
+                assert!(matches!(
+                    planned,
+                    Err(ImportError::Unsupported("media_partition_type"))
+                ));
+                continue;
+            }
+            let listing = list(&write(&planned.unwrap(), &source)).unwrap();
+            assert_eq!(listing.partition_type, kind);
+            assert_eq!(listing.label, "DATA");
+            let paths: Vec<&str> = listing
+                .files
+                .iter()
+                .map(|file| file.path.as_str())
+                .collect();
+            assert_eq!(paths, ["sub/a.txt", "sub/b.txt"]);
+        }
     }
 
     #[test]
