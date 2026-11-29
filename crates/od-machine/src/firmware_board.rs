@@ -11827,6 +11827,61 @@ mod tests {
         assert!(board.uart().received_byte().is_none());
     }
 
+    /// S11-23: real guest CPU IN/OUT instructions exchange bytes through the opt-in COM2 channel.
+    #[test]
+    fn guest_cpu_pio_exchanges_bytes_through_the_com2_agent_channel() {
+        const GUEST_DATA: u64 = 0x0080_0000;
+        const CODE: &[u8] = include_bytes!(
+            "../../../tests/fixtures/guest/stage11/agent_pio_probe/agent_pio_probe.bin"
+        );
+
+        let config = FirmwareBoardConfig {
+            agent_channel: true,
+            ..tables_config()
+        };
+        let mut board = load_firmware_image(&minor17_image(CODE), &config).unwrap();
+        let channel = board.agent_channel().expect("the opt-in COM2 channel");
+        assert_eq!(channel.write_to_guest(b"hi"), 2);
+
+        let mut retired = 0;
+        let mut halted = false;
+        for _ in 0..64 {
+            let report = board.run_boot(16).unwrap();
+            assert!(report.com1.is_empty(), "probe must not write COM1");
+            retired += report.retired;
+            match report.exit {
+                PagedProbeExit::Halted => {
+                    halted = true;
+                    break;
+                }
+                PagedProbeExit::BudgetExhausted => {}
+                other => panic!("unexpected probe exit: {other:?}"),
+            }
+        }
+        assert!(halted, "probe did not reach HLT within bounded quanta");
+        assert!(retired > 0, "the CPU must retire guest instructions");
+
+        let mut stored = [0; 2];
+        board
+            .bus_mut()
+            .read_flat_bytes(GuestPhysicalAddress::new(GUEST_DATA), &mut stored)
+            .unwrap();
+        assert_eq!(&stored, b"hi");
+
+        let mut response = [0; 4];
+        assert_eq!(channel.read_from_guest(&mut response), 2);
+        assert_eq!(&response[..2], b"OK");
+        assert_eq!(channel.stats().rx_bytes_delivered, 2);
+        assert_eq!(channel.stats().tx_bytes_accepted, 2);
+        assert!(board.uart().received_byte().is_none());
+
+        let after_halt = board.run_boot(16).unwrap();
+        assert_eq!(after_halt.exit, PagedProbeExit::Halted);
+        assert!(after_halt.com1.is_empty());
+        assert_eq!(channel.read_from_guest(&mut response), 0);
+        assert_eq!(channel.stats().tx_bytes_accepted, 2);
+    }
+
     /// S11-21: the board's loop cycle (`pump_uart_transmit`) pumps the agent channel and samples
     /// the COM2 line into INTIN3, with COM1 untouched. A byte the host queues reaches the guest's
     /// COM2 registers and raises the line; the guest's THR write reaches the host queue.

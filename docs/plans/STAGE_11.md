@@ -232,7 +232,7 @@
 | S11-20 | S11-00; подтверждение владельца получено 2026-11-28 | ADR-0007 и протокол агента |
 | S11-21 | S11-20; граница ответственности с открытой S4-24 зафиксирована в ADR-0007 | Устройство канала агента в `od-machine` и ABI |
 | S11-22 | S11-04, S11-21 | Сервис агента в VMHost: handshake, время, shutdown |
-| S11-23 | S11-21, S11-22; требуется отдельный guest COM2 PIO proof | Freestanding probe агента — сквозной срез без ОС |
+| S11-23 | S11-21, S11-22; COM2 CPU PIO slice passed; protocol dialogue remains | Freestanding probe агента — сквозной срез без ОС |
 | S11-24 | S11-22, S11-10 | Буфер обмена (текст): host-часть |
 | S11-25 | S11-22, S11-10 | Drag-and-drop файлов: контракт и host-часть |
 | S11-26 | S11-00, S11-03, S11-20 | Общие папки: контракт и host-сервис с защитой корня |
@@ -561,11 +561,12 @@
 
 ### S11-23. Freestanding probe агента — сквозной срез без ОС
 
-- [ ] Принято после ревью. **Разблокирована:** S11-22 принята в host-only объёме; базовый S10-09 display-session работает, test-only профиль 8 экспортирует настоящий COM2 `AgentChannel`, а VMHost lifecycle/session-getter binding реализован и прошёл review. Для S11-23 всё ещё нужны отдельная guest fixture и proof, что гостевые `IN AL,DX`/`OUT DX,AL` проходят через COM2 ([VIRTUAL_BOARD.md](../specs/VIRTUAL_BOARD.md)), затем HELLO/CAPABILITIES, TIME_SYNC и SHUTDOWN dialogue. Если PIO proof требует работ этапа 4 — записать точный blocker.
-- **Где:** `tools/build/build_stage11_agent_probe.py` (новый, по образцу [build_stage4_flat_probe.py](../../tools/build/build_stage4_flat_probe.py)), `tests/fixtures/guest/stage11/` (создать каталог, образ probe и манифест с происхождением; добавить в машиночитаемый перечень `PROJECT_LAYOUT.md`), загрузчик probe в `od-machine` по образцу [stage4_flat_probe.rs](../../crates/od-machine/src/stage4_flat_probe.rs), test-only профиль `od-host`/VMHost `agent-probe-stage11`, `tests/system/agent_probe_smoke.py`.
+- [ ] Принято после ревью. **Частично реализирована и разблокирована:** S11-22 принята в host-only объёме; базовый S10-09 display-session работает, test-only профиль 8 экспортирует настоящий COM2 `AgentChannel`, а VMHost lifecycle/session-getter binding реализован и прошёл review. Первый срез 2026-11-29 добавил guest fixture и доказал через firmware-board CPU loop, что настоящие `IN AL,DX`/`OUT DX,AL` проходят через COM2 ([VIRTUAL_BOARD.md](../specs/VIRTUAL_BOARD.md)); это не принимает S11-23. Остаются полный гостевой HELLO/CAPABILITIES, TIME_SYNC и SHUTDOWN dialogue, а также end-to-end VMHost/control-v2 smoke.
+- **Где:** `tools/build/build_stage11_agent_probe.py`; `tests/fixtures/guest/stage11/agent_pio_probe/` (`entry.S`, `layout.ld`, сгенерированный `agent_pio_probe.bin`, `manifest.json`); CPU-connected тест в `crates/od-machine/src/firmware_board.rs` использует существующую firmware-board загрузку/`run_boot` и opt-in `AgentChannel`. Следующий полный срез потребует отдельного test-only profile `od-host`/VMHost `agent-probe-stage11` и `tests/system/agent_probe_smoke.py`.
 - **Сделать:**
-  1. Probe: читает байты из COM2 опросом LSR, собирает кадр, отвечает `HELLO`→`CAPABILITIES`, принимает `TIME_SYNC` и записывает значение в известный адрес RAM, на `SHUTDOWN_REQUEST` отвечает `ACK`, затем `DONE`, затем `HLT`.
-  2. Профиль VMHost запускает probe квантами в сессии S10-09, сервис S11-22 ведёт диалог; smoke проверяет события `shutting_down` → `stopped` и содержимое RAM по ABI диагностики или итоговому отчёту probe.
+  1. **Выполнено только COM2 PIO proof:** guest fixture конфигурирует COM2, опрашивает LSR, получает два host bytes CPU `IN AL,DX`, записывает их в известный адрес RAM, отправляет `OK` CPU `OUT DX,AL`, затем `HLT`. Источник/генератор/manifest и exact evidence внесены в отчёт; это не полный протокол.
+  2. **Остаётся:** расширить probe до framing, `HELLO`→`CAPABILITIES`, приёма `TIME_SYNC` с записью значения в RAM и `SHUTDOWN_REQUEST`→`ACK`→`DONE`→`HLT`.
+  3. **Остаётся:** профиль VMHost запускает probe квантами в сессии S10-09, сервис S11-22 ведёт dialogue; smoke проверяет события `shutting_down`→`stopped` и содержимое RAM по ABI диагностики или итоговому отчёту probe.
 - **Проверить:** smoke 5 раз; `cargo test -p od-machine --offline`; манифест фикстуры указывает генератор и параметры; `python3 tools/check_layout.py` без новых ошибок.
 - **Готово:** цепочка «гостевой код → устройство → ABI → VMHost → control v2 → событие» работает без ОС.
 - **Не делать:** не заявлять «агент работает»: это probe, а не агент в ОС; не подменять сессию S10-09 инъекцией байтов.

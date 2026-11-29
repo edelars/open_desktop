@@ -1,0 +1,37 @@
+{
+  "schema": "stage11-agent-pio-probe-v1",
+  "source_revision": "c015d712f9bfd39f0f79268f8b17928bf3f9a12b",
+  "generator": "tools/build/build_stage11_agent_probe.py",
+  "generation_command": "python3 tools/build/build_stage11_agent_probe.py --install-fixture",
+  "profile": "COM2 polling PIO exchange: receive two bytes, store, transmit OK, HLT",
+  "target": "x86_64-unknown-none-elf, Long64 CPL0 firmware-board entry",
+  "generation_parameters": {
+    "assembly_source": "tests/fixtures/guest/stage11/agent_pio_probe/entry.S",
+    "linker_script": "tests/fixtures/guest/stage11/agent_pio_probe/layout.ld",
+    "assembler_flags": [
+      "-x assembler",
+      "-ffreestanding",
+      "-fno-pic",
+      "-fno-pie",
+      "-mno-red-zone"
+    ],
+    "linker_flags": [
+      "-m elf_x86_64",
+      "--build-id=none"
+    ],
+    "objcopy_format": "binary",
+    "host_to_guest_ascii": "hi",
+    "guest_to_host_ascii": "OK",
+    "guest_store_gpa": "0x00800000",
+    "uart": "COM2 0x2f8..0x2ff, polling LSR at 0x2fd, 8N1 divisor 1"
+  },
+  "source_sha256": "710ceea509bc77d88979bdf2e9c62832980c7ef2485b8ad9aabb516124c6c130",
+  "linker_sha256": "118dbe9b130dbf4a1d2863fa6e9c6951d420434ea1b3eb2d8cea28ed0e8fc0ff",
+  "binary_sha256": "ef74b9bae9d766984fe993c2d0a0a912ed84dc25d0ac677f031b2d5768b30088",
+  "binary_bytes": 84,
+  "toolchain": {
+    "clang": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
+    "ld_lld": "LLD 23.1.1 (https://github.com/rust-lang/llvm-project.git 1b9c0d5ff9bbe7634aead059efe6b11a7eeba145) (compatible with GNU linkers)",
+    "platform": "macOS-26.7.1-arm64-arm-64bit-Mach-O"
+  }
+}

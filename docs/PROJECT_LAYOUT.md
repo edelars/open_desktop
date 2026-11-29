@@ -217,6 +217,7 @@ tests/system
 tests/compat
 tests/fixtures/x86
 tests/fixtures/guest
+tests/fixtures/guest/stage11
 docs/plans
 docs/specs
 docs/policies

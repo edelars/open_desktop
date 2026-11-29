@@ -56,7 +56,7 @@ S11-00 принят после архитектурного ревью 2026-11-2
 | S11-20 | accepted | — | Независимое ADR/protocol review прошло 2026-11-28; owner choice COM2 подтверждён 2026-11-28 | ADR-0007 и протокол гостевого агента | S11-00 |
 | S11-21 | accepted | stage11 | Независимые code и final regression reviews PASS; system gate 21/21 | Устройство канала агента в `od-machine` и ABI | S11-20; граница с открытой S4-24 зафиксирована |
 | S11-22 | accepted (host v1, test-only/no guest) | stage11 | Agent service and lifecycle reviews PASS; bridge `7ef33f7` and binding `eb9e64d` reviewed; guest PIO/OS/timing/DONE semantics remain open | Сервис агента в VMHost: handshake, время, shutdown | S11-04, S11-21 |
-| S11-23 | not_started (unblocked) | — | — | Freestanding probe агента — сквозной срез без ОС | S11-21, S11-22; guest COM2 PIO proof still required |
+| S11-23 | in_progress (bounded guest CPU COM2 PIO proof passed; protocol dialogue and VMHost smoke pending) | stage11 | `guest_cpu_pio_exchanges_bytes_through_the_com2_agent_channel` passed 2026-11-29 | Freestanding probe агента — сквозной срез без ОС | S11-21, S11-22 accepted; full S11-23 remains open |
 | S11-24 | not_started | — | — | Буфер обмена (текст): host-часть | S11-22, S11-10 |
 | S11-25 | not_started | — | — | Drag-and-drop файлов: контракт и host-часть | S11-22, S11-10 |
 | S11-26 | implemented, review passed (not accepted) | stage11 | ISSUE-656(2),(4),(6): bounded code reviews passed; full shared-folder contract remains open | Общие папки: контракт и host-сервис с защитой корня | S11-00, S11-03, S11-20 |
@@ -504,9 +504,11 @@ Socketpair runtime regression `testControlV2Profile8UsesSessionCOM2AndKeepsShutd
 
 ### S11-23. Freestanding probe агента — сквозной срез без ОС
 
-S11-22 принята в ограниченном host v1 объёме. Эта задача теперь разблокирована; требуются гостевые COM2 PIO и HELLO/CAPABILITIES/TIME_SYNC/SHUTDOWN proof.
+S11-22 принята в ограниченном host v1 объёме, поэтому S11-23 разблокирована. Первый ограниченный срез 2026-11-29 добавил собственную сборочную fixture `tests/fixtures/guest/stage11/agent_pio_probe/agent_pio_probe.bin` (84 байта; SHA-256 `ef74b9bae9d766984fe993c2d0a0a912ed84dc25d0ac677f031b2d5768b30088`) и исполняет её через обычный CPU firmware-board loop с opt-in `AgentChannel`. Гость конфигурирует COM2, опрашивает LSR, получает `hi` настоящими `IN AL,DX`, сохраняет эти байты по GPA `0x00800000`, отправляет `OK` настоящими `OUT DX,AL` и выполняет `HLT`. Тест подаёт бюджет по 16 инструкций, проверяет RAM, обе очереди, COM1 без вывода, HLT и отсутствие дополнительных TX байтов после остановки. `cargo test -p od-machine --offline guest_cpu_pio_exchanges_bytes_through_the_com2_agent_channel -- --nocapture` — 1 passed. Генератор/источник и манифест: `tools/build/build_stage11_agent_probe.py`, `entry.S`, `layout.ld`, `manifest.json`.
 
-_Не начата, но разблокирована после принятия S11-22 в host v1 объёме. S10-09 display-session и VMHost session binding доступны; требуется отдельно доказать guest CPU PIO COM2 и протокольный диалог._
+Это только доказательство CPU PIO COM2 на firmware board; оно не проверяет HELLO/CAPABILITIES, TIME_SYNC, SHUTDOWN, VMHost/control-v2 гостевой диалог или совместимость ОС. S11-23 и её acceptance checkbox остаются открытыми.
+
+_Частично реализована, не принята. S10-09 display-session, VMHost session binding и реальный guest CPU COM2 PIO доступны; следующий шаг — связать fixture через S10-09/VMHost с host AgentService и проверить полный HELLO/CAPABILITIES/TIME_SYNC/SHUTDOWN dialogue без инъекции байтов._
 
 ### S11-24. Буфер обмена (текст): host-часть
 
