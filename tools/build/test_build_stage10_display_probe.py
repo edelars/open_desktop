@@ -67,6 +67,15 @@ class Stage10DisplayProbeBuilderTest(unittest.TestCase):
         with self.assertRaises(BUILDER.BuildError):
             BUILDER.build("bars", 64, 48, 0, screen1_lifecycle=True)
 
+    def test_reset_disabled_fixture_is_reproducible(self) -> None:
+        stem = f"{STEM}_two_screen_reset_reinit_disabled"
+        image, manifest = BUILDER.build("bars", 64, 48, 0, second_screen=True, reset_reinit=True, reset_disabled=True)
+        self.assertEqual(image, (FIXTURES / f"{stem}.img").read_bytes())
+        self.assertEqual(manifest, json.loads((FIXTURES / f"{stem}.json").read_text()))
+        self.assertEqual(manifest["second_screen"]["expected_generation"], 1)
+        with self.assertRaises(BUILDER.BuildError):
+            BUILDER.build("bars", 64, 48, 0, second_screen=True, reset_disabled=True)
+
     def test_reset_reinit_fixture_is_reproducible(self) -> None:
         stem = f"{STEM}_two_screen_reset_reinit"
         image, manifest = BUILDER.build("bars", 64, 48, 0, second_screen=True, reset_reinit=True)

@@ -310,9 +310,11 @@ def simulate_guest_bars(width: int, height: int, seed: int) -> bytes:
 def build(
     pattern: str, width: int, height: int, seed: int, second_screen: bool = False,
     benchmark_loop: bool = False, handoff_minor_max: int = 0, screen1_lifecycle: bool = False,
-    reset_reinit: bool = False,
+    reset_reinit: bool = False, reset_disabled: bool = False,
 ) -> tuple[bytes, dict]:
     validate_parameters(pattern, width, height, seed)
+    if reset_disabled and not reset_reinit:
+        raise BuildError("reset disabled requires --reset-reinit")
     if screen1_lifecycle and not second_screen:
         raise BuildError("screen1 lifecycle requires --second-screen")
     if reset_reinit and (not second_screen or screen1_lifecycle):
@@ -346,21 +348,37 @@ def build(
             code += b"\x44\x8B\x76\x70"  # mov r14d, [rsi+STATUS]
             retired += 8
         code += checker_code
+        if reset_disabled:
+            # The host reset checkpoint follows the guest's explicit screen-1 disable.
+            code += b"\xB9" + u32(2) + b"\x89\x8E" + u32(0x4C) + b"\x44\x8B\x7E\x70"
+            retired += 3
         if reset_reinit:
             # Host resets at this instruction boundary. Read reset protocol and renegotiate.
             code += (b"\xBE" + u32(DISPLAY_REGISTERS_BASE)
                      + b"\x8B\x5E\x40" + b"\x44\x8B\x66\x70"  # ebx/r12d: S0 width/status
                      + b"\xBE" + u32(DISPLAY_REGISTERS_BASE + 0x300)
-                     + b"\x44\x8B\x56\x40" + b"\x44\x8B\x5E\x70"  # r10d/r11d: S1 width/status
-                     + b"\xBE" + u32(DISPLAY_REGISTERS_BASE)
+                     + b"\x44\x8B\x56\x40" + b"\x44\x8B\x5E\x70")  # r10d/r11d: S1 width/status
+            if reset_disabled:
+                code += b"\x44\x8B\x46\x44\x44\x8B\x4E\x48"  # r8d/r9d: S1 height/format
+                retired += 2
+            code += (b"\xBE" + u32(DISPLAY_REGISTERS_BASE)
                      + b"\x44\x8B\xB6" + u32(0x104)
                      + b"\xB9" + u32(1) + b"\x89\x8E" + u32(0x104)
                      + b"\x44\x8B\xBE" + u32(0x104))
             second_primary, primary_retired = assemble_probe(width, height, seed, table_gva=table_gva,
                                                             halt=False, save_frame_status=True)
-            code += second_primary + checker_code
-            # Both helpers count a terminal HLT that is shared by the combined image.
-            retired += 11 + primary_retired + checker_retired - 2
+            code += second_primary
+            if reset_disabled:
+                # Keep screen 1 disabled after reset; capture the rejected doorbell status.
+                code += (b"\xBE" + u32(DISPLAY_REGISTERS_BASE + 0x300)
+                         + b"\xB9" + u32(2) + b"\x89\x8E" + u32(0x4C)
+                         + b"\x44\x8B\x46\x70" + b"\xB9" + u32(1)
+                         + b"\x89\x8E" + u32(0x80) + b"\x44\x8B\x4E\x70")
+                retired += 11 + primary_retired - 1 + 7
+            else:
+                code += checker_code
+                # Both helpers count a terminal HLT shared by the combined image.
+                retired += 11 + primary_retired + checker_retired - 2
         if screen1_lifecycle:
             # Snapshot each result in a register before proceeding to the next guest operation.
             code += b"\xB9" + u32(2) + b"\x89\x8E" + u32(0x4C)
@@ -389,6 +407,8 @@ def build(
         stem = f"{stem}_lifecycle"
     if reset_reinit:
         stem = f"{stem}_reset_reinit"
+    if reset_disabled:
+        stem = f"{stem}_disabled"
     if handoff_minor_max:
         stem = f"{stem}_handoff_minor_{handoff_minor_max}"
     manifest = {
@@ -403,6 +423,7 @@ def build(
             f"{'--second-screen ' if second_screen else ''}{'--benchmark-loop ' if benchmark_loop else ''}"
             f"{'--screen1-lifecycle ' if screen1_lifecycle else ''}"
             f"{'--reset-reinit ' if reset_reinit else ''}"
+            f"{'--reset-disabled ' if reset_disabled else ''}"
             f"{'--handoff-minor-max ' + str(handoff_minor_max) + ' ' if handoff_minor_max else ''}"
             f"--output-dir tests/fixtures/guest/stage10"
         ),
@@ -440,7 +461,7 @@ def build(
             "frame_bytes": len(checker_reference),
             "expected_frame_sha256": sha256(checker_reference),
             "reference_frame": "checker_80x60_seed0x204080.raw",
-            "expected_generation": 2 if (screen1_lifecycle or reset_reinit) else 1,
+            "expected_generation": 2 if (screen1_lifecycle or (reset_reinit and not reset_disabled)) else 1,
         }
     if screen1_lifecycle:
         manifest["screen1_lifecycle"] = {"caps_register": "r13d", "invalid_status_register": "r14d",
@@ -472,6 +493,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--second-screen", action="store_true", help="also configure and draw screen 1")
     parser.add_argument("--screen1-lifecycle", action="store_true", help="exercise screen 1 errors, disable and re-enable")
     parser.add_argument("--reset-reinit", action="store_true", help="resume after host reset and reinitialize both screens")
+    parser.add_argument("--reset-disabled", action="store_true", help="keep screen 1 disabled across reset via guest reinitialization")
     parser.add_argument("--benchmark-loop", action="store_true", help="draw once, then emit paced guest generations for S10-10")
     parser.add_argument("--handoff-minor-max", type=int, default=0,
                         help="maximum firmware handoff minor this test image accepts")
@@ -483,7 +505,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
         image, manifest = build(args.pattern, args.width, args.height, args.seed, args.second_screen,
-                                args.benchmark_loop, args.handoff_minor_max, args.screen1_lifecycle, args.reset_reinit)
+                                args.benchmark_loop, args.handoff_minor_max, args.screen1_lifecycle, args.reset_reinit,
+                                args.reset_disabled)
     except (BuildError, DISPLAY_PATTERN.PatternError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2

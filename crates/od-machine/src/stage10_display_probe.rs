@@ -308,6 +308,12 @@ mod tests {
     const RESET_MANIFEST: &str = include_str!(
         "../../../tests/fixtures/guest/stage10/display_probe_bars_64x48_seed0_two_screen_reset_reinit.json"
     );
+    const RESET_DISABLED_IMAGE: &[u8] = include_bytes!(
+        "../../../tests/fixtures/guest/stage10/display_probe_bars_64x48_seed0_two_screen_reset_reinit_disabled.img"
+    );
+    const RESET_DISABLED_MANIFEST: &str = include_str!(
+        "../../../tests/fixtures/guest/stage10/display_probe_bars_64x48_seed0_two_screen_reset_reinit_disabled.json"
+    );
 
     fn manifest() -> Value {
         serde_json::from_str(MANIFEST).unwrap()
@@ -566,6 +572,93 @@ mod tests {
         assert_eq!((state1.mode_change_count, state1.frame_mode_epoch), (3, 3));
         assert_eq!(pixels0_after, pixels0);
         assert_eq!(pixels1_after, pixels1);
+        assert_eq!(
+            probe.report().retired,
+            number(&manifest, "expected_retired")
+        );
+    }
+
+    #[test]
+    fn guest_preserves_disabled_second_screen_after_host_reset() {
+        use crate::physical_memory::GuestPhysicalAddress;
+        let manifest: Value = serde_json::from_str(RESET_DISABLED_MANIFEST).unwrap();
+        assert_eq!(manifest["image_sha256"], hex(&sha256(RESET_DISABLED_IMAGE)));
+        let mut probe =
+            load_stage10_display_probe_with_second_screen(RESET_DISABLED_IMAGE, true).unwrap();
+        assert_eq!(
+            probe.step(73_297).unwrap().outcome,
+            Stage10ProbeOutcome::BudgetExhausted
+        );
+        let (first0, pixels0) = probe.read_frame().unwrap();
+        let (first1, pixels1) = probe.read_second_frame().unwrap();
+        assert_eq!((first0.generation, first1.generation), (1, 1));
+        assert_eq!(pixels0, REFERENCE);
+        assert_eq!(pixels1, SECOND_REFERENCE);
+        probe.step(3).unwrap();
+        assert_eq!(probe.board.state().gpr[Register::R15 as usize], 4);
+        assert!(probe.display().second_screen_state().unwrap().disabled);
+        assert_eq!(
+            probe.read_second_frame().unwrap_err(),
+            DisplayReadError::NoActiveMode
+        );
+        let handle = probe.display();
+        handle.reset();
+        assert_eq!(
+            probe.read_frame().unwrap_err(),
+            DisplayReadError::NoActiveMode
+        );
+        assert_eq!(handle.frame_generation(), 1);
+        let state = handle.second_screen_state().unwrap();
+        assert!(!state.disabled);
+        assert_eq!(state.generation, 1);
+        assert_eq!(
+            probe.read_second_frame().unwrap_err(),
+            DisplayReadError::NoActiveMode
+        );
+        let mut backing = vec![0; pixels1.len()];
+        probe
+            .bus()
+            .read_framebuffer_bytes(GuestPhysicalAddress::new(0xF400_0000), &mut backing)
+            .unwrap();
+        assert_eq!(backing, pixels1);
+        probe.step(13).unwrap();
+        for reg in [
+            Register::Rbx,
+            Register::R12,
+            Register::R10,
+            Register::R11,
+            Register::R14,
+            Register::R8,
+            Register::R9,
+        ] {
+            assert_eq!(
+                probe.board.state().gpr[reg as usize],
+                0,
+                "guest reset read: {reg:?}"
+            );
+        }
+        assert_eq!(probe.board.state().gpr[Register::R15 as usize], 1);
+        assert_eq!(
+            probe.step(200_000).unwrap().outcome,
+            Stage10ProbeOutcome::Halted
+        );
+        assert_eq!(probe.board.state().gpr[Register::R8 as usize], 4);
+        assert_eq!(probe.board.state().gpr[Register::R9 as usize], 0x50004);
+        let state = handle.second_screen_state().unwrap();
+        assert!(state.disabled);
+        assert_eq!(state.generation, 1);
+        assert_eq!(
+            probe.read_second_frame().unwrap_err(),
+            DisplayReadError::NoActiveMode
+        );
+        probe
+            .bus()
+            .read_framebuffer_bytes(GuestPhysicalAddress::new(0xF400_0000), &mut backing)
+            .unwrap();
+        assert_eq!(backing, pixels1);
+        let (second0, pixels0_after) = probe.read_frame().unwrap();
+        assert_eq!(second0.generation, 2);
+        assert_eq!(pixels0_after, pixels0);
         assert_eq!(
             probe.report().retired,
             number(&manifest, "expected_retired")
