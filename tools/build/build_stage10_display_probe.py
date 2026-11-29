@@ -309,9 +309,11 @@ def simulate_guest_bars(width: int, height: int, seed: int) -> bytes:
 
 def build(
     pattern: str, width: int, height: int, seed: int, second_screen: bool = False,
-    benchmark_loop: bool = False, handoff_minor_max: int = 0,
+    benchmark_loop: bool = False, handoff_minor_max: int = 0, screen1_lifecycle: bool = False,
 ) -> tuple[bytes, dict]:
     validate_parameters(pattern, width, height, seed)
+    if screen1_lifecycle and not second_screen:
+        raise BuildError("screen1 lifecycle requires --second-screen")
     if second_screen and benchmark_loop:
         raise BuildError("the benchmark loop is single-screen only")
     table_offset = 0x200 if benchmark_loop else TABLE_OFFSET
@@ -326,7 +328,26 @@ def build(
         displacement = checker_offset - (len(code) + 5)
         code += b"\xE9" + struct.pack("<i", displacement)
         code += bytes(checker_offset - len(code))
-        code += checker_code + b"\xF4"
+        if screen1_lifecycle:
+            # Capture CAPS and the failed commit of the initial zero-sized mode in guest registers.
+            code += b"\xBE" + u32(DISPLAY_REGISTERS_BASE)
+            code += b"\x44\x8B\x6E\x08"  # mov r13d, [rsi+CAPS]
+            code += b"\x41\xF7\xC5" + u32(8) + b"\x75\x01\xF4"  # test bit 3; absent -> HLT
+            code += b"\xBE" + u32(DISPLAY_REGISTERS_BASE + 0x300)
+            code += b"\xB9" + u32(1) + b"\x89\x8E" + u32(0x4C)
+            code += b"\x44\x8B\x76\x70"  # mov r14d, [rsi+STATUS]
+            retired += 8
+        code += checker_code
+        if screen1_lifecycle:
+            # Snapshot each result in a register before proceeding to the next guest operation.
+            code += b"\xB9" + u32(2) + b"\x89\x8E" + u32(0x4C)
+            code += b"\x44\x8B\x7E\x70"  # r15d = disabled status
+            code += b"\xB9" + u32(1) + b"\x89\x8E" + u32(0x80)
+            code += b"\x8B\x5E\x70"  # ebx = rejected doorbell status
+            code += b"\x89\x8E" + u32(0x4C) + b"\x44\x8B\x5E\x70"  # r11d = re-enabled
+            code += b"\x89\x8E" + u32(0x80) + b"\x44\x8B\x56\x70"  # r10d = frame status
+            retired += 10
+        code += b"\xF4"
         retired += checker_retired
     image = build_image(code, table_offset=table_offset, allow_code_table_gap=second_screen,
                         handoff_minor_max=handoff_minor_max)
@@ -341,6 +362,8 @@ def build(
     )
     if second_screen:
         stem = f"{stem}_two_screen"
+    if screen1_lifecycle:
+        stem = f"{stem}_lifecycle"
     if handoff_minor_max:
         stem = f"{stem}_handoff_minor_{handoff_minor_max}"
     manifest = {
@@ -353,6 +376,7 @@ def build(
             f"python3 tools/build/build_stage10_display_probe.py --pattern {pattern} "
             f"--width {width} --height {height} --seed {seed:#x} "
             f"{'--second-screen ' if second_screen else ''}{'--benchmark-loop ' if benchmark_loop else ''}"
+            f"{'--screen1-lifecycle ' if screen1_lifecycle else ''}"
             f"{'--handoff-minor-max ' + str(handoff_minor_max) + ' ' if handoff_minor_max else ''}"
             f"--output-dir tests/fixtures/guest/stage10"
         ),
@@ -390,8 +414,12 @@ def build(
             "frame_bytes": len(checker_reference),
             "expected_frame_sha256": sha256(checker_reference),
             "reference_frame": "checker_80x60_seed0x204080.raw",
-            "expected_generation": 1,
+            "expected_generation": 2 if screen1_lifecycle else 1,
         }
+    if screen1_lifecycle:
+        manifest["screen1_lifecycle"] = {"caps_register": "r13d", "invalid_status_register": "r14d",
+            "disabled_status_register": "r15d", "rejected_status_register": "ebx",
+            "enabled_status_register": "r11d", "frame_status_register": "r10d"}
     if handoff_minor_max:
         manifest["handoff_minor_max"] = handoff_minor_max
     if benchmark_loop:
@@ -416,6 +444,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--height", type=int, required=True, help=f"1..{MAX_HEIGHT}")
     parser.add_argument("--seed", type=lambda text: int(text, 0), default=0)
     parser.add_argument("--second-screen", action="store_true", help="also configure and draw screen 1")
+    parser.add_argument("--screen1-lifecycle", action="store_true", help="exercise screen 1 errors, disable and re-enable")
     parser.add_argument("--benchmark-loop", action="store_true", help="draw once, then emit paced guest generations for S10-10")
     parser.add_argument("--handoff-minor-max", type=int, default=0,
                         help="maximum firmware handoff minor this test image accepts")
@@ -427,7 +456,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
         image, manifest = build(args.pattern, args.width, args.height, args.seed, args.second_screen,
-                                args.benchmark_loop, args.handoff_minor_max)
+                                args.benchmark_loop, args.handoff_minor_max, args.screen1_lifecycle)
     except (BuildError, DISPLAY_PATTERN.PatternError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2

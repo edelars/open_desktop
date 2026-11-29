@@ -111,3 +111,7 @@ python3 tests/system/display_failure_smoke.py apps/.build/debug/open-desktop-dis
 - «Читатель подключился позже writer-а» понимается как «читатель принял память и читает уведомления позже»: VMHost публикует кадры только после `HELLO` и `ANNOUNCE` (раздел 6.1), поэтому кадра до подключения не бывает (2a). Окно, которое вообще не открывалось, проверяет только состояние `CONNECTING`/`NO_SIGNAL`.
 - Перезапуск VMHost после отказа не проверяется (ISSUE-673). Исключение `SIGBUS` (8.3) снято наблюдением на macOS 26.7.1, не гарантией и не на минимальной поддерживаемой версии (ISSUE-672).
 - Сценарии проверены на debug-сборке; хук в релизной сборке отсутствует, поэтому сценарии 1–3 и 5 релизным бинарником не воспроизводятся.
+
+### Гостевой probe жизненного цикла экрана 1
+
+`cargo test -p od-machine --offline --lib stage10_display_probe::tests` запускает отдельный fixture `display_probe_bars_64x48_seed0_two_screen_lifecycle.img`. Он проверяет guest-read CAPS и отсутствие обращения к экрану 1 при выключенной capability, ошибочный commit, два поколения кадра с эталонным hash, отключение, отказ doorbell и повторное включение. Результаты и ограничения записаны в [отчёте S10-15](../reports/STAGE_10_REPORT.md#s10-15-screen-1-lifecycle-guest-probe--2026-11-29). Воспроизводимость fixture: `python3 -m unittest tools.build.test_build_stage10_display_probe`.

@@ -57,6 +57,16 @@ class Stage10DisplayProbeBuilderTest(unittest.TestCase):
                          b"".join(BUILDER.u32(value) for value in BUILDER.bars_table_dwords()))
         self.assertEqual(manifest["expected_retired"], 73_294)
 
+    def test_screen1_lifecycle_fixture_is_reproducible(self) -> None:
+        stem = f"{STEM}_two_screen_lifecycle"
+        image, manifest = BUILDER.build("bars", 64, 48, 0, second_screen=True, screen1_lifecycle=True)
+        self.assertEqual((FIXTURES / f"{stem}.img").read_bytes(), image)
+        self.assertEqual(json.loads((FIXTURES / f"{stem}.json").read_text()), manifest)
+        self.assertTrue(BUILDER.image_crc_is_valid(image))
+        self.assertEqual(manifest["second_screen"]["expected_generation"], 2)
+        with self.assertRaises(BUILDER.BuildError):
+            BUILDER.build("bars", 64, 48, 0, screen1_lifecycle=True)
+
     def test_opt_in_handoff_minor_fixture_declares_com2_minor_and_matches_generator(self) -> None:
         stem = f"{STEM}_handoff_minor_17"
         image, manifest = BUILDER.build("bars", 64, 48, 0, handoff_minor_max=17)

@@ -296,6 +296,12 @@ mod tests {
     );
     const SECOND_REFERENCE: &[u8] =
         include_bytes!("../../../tests/fixtures/guest/stage10/checker_80x60_seed0x204080.raw");
+    const LIFECYCLE_IMAGE: &[u8] = include_bytes!(
+        "../../../tests/fixtures/guest/stage10/display_probe_bars_64x48_seed0_two_screen_lifecycle.img"
+    );
+    const LIFECYCLE_MANIFEST: &str = include_str!(
+        "../../../tests/fixtures/guest/stage10/display_probe_bars_64x48_seed0_two_screen_lifecycle.json"
+    );
 
     fn manifest() -> Value {
         serde_json::from_str(MANIFEST).unwrap()
@@ -343,6 +349,121 @@ mod tests {
         assert_eq!(second_info.mode.height, 60);
         assert_eq!(second.frame_sha256.unwrap(), sha256(SECOND_REFERENCE));
         assert_eq!(actual_second, SECOND_REFERENCE);
+    }
+
+    #[test]
+    fn guest_screen1_lifecycle_checks_errors_and_two_frames() {
+        let manifest: Value = serde_json::from_str(LIFECYCLE_MANIFEST).unwrap();
+        assert_eq!(manifest["image_sha256"], hex(&sha256(LIFECYCLE_IMAGE)));
+        let mut probe =
+            load_stage10_display_probe_with_second_screen(LIFECYCLE_IMAGE, true).unwrap();
+        let step = probe.step(25_993).unwrap();
+        assert_eq!(
+            step.outcome,
+            Stage10ProbeOutcome::BudgetExhausted,
+            "{step:?}"
+        );
+        let gpr = &probe.board.state().gpr;
+        assert_ne!(gpr[Register::R13 as usize] & 8, 0, "guest-read CAPS");
+        assert_eq!(
+            gpr[Register::R14 as usize] as u32,
+            0x100,
+            "guest-read SIZE_NOT_SET"
+        );
+        assert_eq!(
+            probe
+                .display()
+                .second_screen_state()
+                .unwrap()
+                .mode_change_count,
+            0
+        );
+        let step = probe.step(47_308).unwrap();
+        assert_eq!(
+            step.outcome,
+            Stage10ProbeOutcome::BudgetExhausted,
+            "{step:?}"
+        );
+        let (first, pixels) = probe.read_second_frame().unwrap_or_else(|error| {
+            panic!("{error:?}: {:?}", probe.display().second_screen_state())
+        });
+        assert_eq!(first.generation, 1);
+        assert_eq!(
+            probe
+                .display()
+                .second_screen_state()
+                .unwrap()
+                .frame_mode_epoch,
+            1
+        );
+        assert_eq!(sha256(&pixels), sha256(SECOND_REFERENCE));
+        let (primary, primary_pixels) = probe.read_frame().unwrap();
+        assert_eq!(primary.generation, 1);
+        assert_eq!(sha256(&primary_pixels), sha256(REFERENCE));
+        probe.step(3).unwrap();
+        assert_eq!(probe.board.state().gpr[Register::R15 as usize] as u32, 4);
+        assert_eq!(
+            probe.read_second_frame().unwrap_err(),
+            DisplayReadError::NoActiveMode
+        );
+        probe.step(3).unwrap();
+        assert_eq!(
+            probe.board.state().gpr[Register::Rbx as usize] as u32,
+            0x50004
+        );
+        assert_eq!(probe.display().second_screen_state().unwrap().generation, 1);
+        probe.step(2).unwrap();
+        assert_eq!(
+            probe.board.state().gpr[Register::R11 as usize] as u32,
+            0x50001
+        );
+        assert_eq!(
+            probe.read_second_frame().unwrap_err(),
+            DisplayReadError::NoFrame
+        );
+        probe.step(2).unwrap();
+        assert_eq!(probe.board.state().gpr[Register::R10 as usize] as u32, 3);
+        let (second, pixels) = probe.read_second_frame().unwrap();
+        assert_eq!(second.generation, 2);
+        assert_eq!(
+            probe
+                .display()
+                .second_screen_state()
+                .unwrap()
+                .frame_mode_epoch,
+            3
+        );
+        assert_eq!(sha256(&pixels), sha256(SECOND_REFERENCE));
+        assert_eq!(
+            probe
+                .display()
+                .second_screen_state()
+                .unwrap()
+                .mode_change_count,
+            3
+        );
+        let (primary_after, primary_pixels_after) = probe.read_frame().unwrap();
+        assert_eq!(primary_after.generation, primary.generation);
+        assert_eq!(primary_pixels_after, primary_pixels);
+        let final_step = probe.step(1).unwrap();
+        assert_eq!(
+            final_step.outcome,
+            Stage10ProbeOutcome::Halted,
+            "{final_step:?}"
+        );
+        assert_eq!(
+            probe.report().retired,
+            number(&manifest, "expected_retired")
+        );
+    }
+
+    #[test]
+    fn guest_screen1_lifecycle_stops_when_capability_is_absent() {
+        let mut probe = load_stage10_display_probe(LIFECYCLE_IMAGE).unwrap();
+        let step = probe.step(30_000).unwrap();
+        assert_eq!(step.outcome, Stage10ProbeOutcome::Halted, "{step:?}");
+        assert_eq!(probe.board.state().gpr[Register::R13 as usize] & 8, 0);
+        assert!(probe.display().second_screen_state().is_none());
     }
 
     fn number(manifest: &Value, key: &str) -> u64 {
