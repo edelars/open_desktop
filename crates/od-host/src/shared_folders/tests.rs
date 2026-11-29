@@ -725,6 +725,86 @@ fn open_file_limit_and_close_all() {
 }
 
 #[test]
+fn open_limit_refusals_do_not_create_or_truncate_and_recover_after_close() {
+    let tree = Tree::new();
+    let mut folder = tree.folder(false);
+    let open_file_bytes = b"handle-payload";
+    let sentinel_bytes = b"do-not-truncate-me";
+    std::fs::write(tree.root().join("open-file"), open_file_bytes).unwrap();
+    std::fs::write(tree.root().join("sentinel"), sentinel_bytes).unwrap();
+
+    let handles: Vec<_> = (0..MAX_OPEN_FILES)
+        .map(|_| folder.open("open-file", OpenMode::Read).unwrap())
+        .collect();
+    assert_eq!(folder.open_file_count(), MAX_OPEN_FILES);
+
+    let new_path = tree.root().join("must-not-be-created");
+    assert_eq!(
+        folder
+            .open("must-not-be-created", OpenMode::CreateNew)
+            .unwrap_err(),
+        SharedFolderError::TooManyOpenFiles
+    );
+    assert!(!new_path.exists());
+
+    assert_eq!(
+        folder.open("sentinel", OpenMode::Truncate).unwrap_err(),
+        SharedFolderError::TooManyOpenFiles
+    );
+    assert_eq!(
+        std::fs::read(tree.root().join("sentinel")).unwrap(),
+        sentinel_bytes
+    );
+    assert_eq!(
+        std::fs::metadata(tree.root().join("sentinel"))
+            .unwrap()
+            .len(),
+        sentinel_bytes.len() as u64
+    );
+
+    assert_eq!(folder.open_file_count(), MAX_OPEN_FILES);
+    for handle in &handles {
+        assert_eq!(
+            folder.read(*handle, 0, open_file_bytes.len()).unwrap(),
+            open_file_bytes
+        );
+    }
+    assert_eq!(folder.open_file_count(), MAX_OPEN_FILES);
+
+    folder.close(handles[0]).unwrap();
+    assert_eq!(folder.open_file_count(), MAX_OPEN_FILES - 1);
+    let created = folder
+        .open("must-not-be-created", OpenMode::CreateNew)
+        .unwrap();
+    assert!(new_path.exists());
+    assert_eq!(std::fs::read(&new_path).unwrap(), b"");
+    assert_eq!(folder.open_file_count(), MAX_OPEN_FILES);
+
+    folder.close(handles[1]).unwrap();
+    assert_eq!(folder.open_file_count(), MAX_OPEN_FILES - 1);
+    let truncated = folder.open("sentinel", OpenMode::Truncate).unwrap();
+    assert_eq!(std::fs::read(tree.root().join("sentinel")).unwrap(), b"");
+    assert_eq!(folder.open_file_count(), MAX_OPEN_FILES);
+
+    folder.close_all();
+    assert_eq!(folder.open_file_count(), 0);
+    assert_eq!(
+        folder
+            .read(handles[2], 0, open_file_bytes.len())
+            .unwrap_err(),
+        SharedFolderError::BadHandle
+    );
+    assert_eq!(
+        folder.read(created, 0, 1).unwrap_err(),
+        SharedFolderError::BadHandle
+    );
+    assert_eq!(
+        folder.read(truncated, 0, 1).unwrap_err(),
+        SharedFolderError::BadHandle
+    );
+}
+
+#[test]
 fn readdir_is_sorted_paged_and_skips_unrepresentable_names() {
     let tree = Tree::new();
     let mut folder = tree.folder(false);
