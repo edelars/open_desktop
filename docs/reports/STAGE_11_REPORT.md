@@ -1,6 +1,6 @@
 # Этап 11. Отчёт: интеграция с macOS и качество настольного продукта
 
-Статус отчёта: **промежуточный. Этап 11 НЕ принят.** Документ фиксирует результаты коммитов и проверок на ветке `feat/s9-stage` (исходная точка — коммит `5e9e4e9`, добавление плана этапа 11). S11-00…S11-04, S11-05a и S11-07 приняты после соответствующих ревью 2026-11-27; S11-20 принято после независимого ADR/protocol review 2026-11-28. Остальные 39 из 47 задач не приняты. Это не закрывает gates G1–G3. Создание документов, каталогов или пустых модулей само по себе не закрывает задачи. Любой результат на профилях без гостевой ОС помечается «test-only, без гостя».
+Статус отчёта: **промежуточный. Этап 11 НЕ принят.** Документ фиксирует результаты коммитов и проверок на ветке `feat/s9-stage` (исходная точка — коммит `5e9e4e9`, добавление плана этапа 11). S11-00…S11-04, S11-05a и S11-07 приняты после соответствующих ревью 2026-11-27; S11-20 принято после независимого ADR/protocol review 2026-11-28; S11-21 принято 2026-11-29 после независимого code и final regression review. Остальные 38 из 47 задач не приняты. Это не закрывает gates G1–G3. Создание документов, каталогов или пустых модулей само по себе не закрывает задачи. Любой результат на профилях без гостевой ОС помечается «test-only, без гостя».
 
 Связанные документы: [план этапа 11](../plans/STAGE_11.md), [этап 11 дорожной карты](../ROADMAP.md#этап-11-интеграция-с-macos-и-качество-настольного-продукта), [ADR-0006](../decisions/ADR-0006-desktop-app-shell.md), [архитектура](../ARCHITECTURE.md), [карта проекта](../PROJECT_LAYOUT.md), [состояние VM](../specs/VM_STATE.md), [реестр проблем](../KNOWN_ISSUES.md), [отчёт этапа 10](STAGE_10_REPORT.md).
 
@@ -15,7 +15,7 @@
 - **Подтверждено владельцем 2026-11-28:** S11-20 — канал агента UART/COM2 (`0x2F8`, IRQ3), профиль 16450 без FIFO. Это решение о целевом канале, не подтверждение реализации или guest OS compatibility.
 - **Открытые решения владельца:** расхождения план ↔ спецификация (`SHUTDOWN` без агента, `busy`); доступ гостя к CUPS на host; подтверждение scope USB (только HID) и пути C; метрика RSS для длительного прогона (`phys_footprint`) и порог.
 - **Не проверено на железе:** сон Mac и пробуждение, смена дисплеев, давление памяти и нехватка места, окна и диалоги глазами, гость.
-- **Приёмка задач:** 8 приняты (S11-00, S11-01, S11-02, S11-03, S11-04, S11-05a, S11-07, S11-20); остальные 39 из 47 задач не приняты. S11-02 принята только по нормативному bundle v1 контракту; S11-03 — по нормативному control v2 контракту; S11-04 — по test-only lifecycle process slice без гостя; S11-05a — по SwiftPM package/build/test boundary и release smoke parity; S11-07 — только по RAW create/inspect C ABI и его проверкам; S11-20 — только по owner-approved выбору транспорта и нормативному wire protocol, без приёмки устройства или guest OS. Эти приёмки не закрывают S11-05b, S11-08, функциональную приёмку CLI, runtime follow-ups или gates G1–G3.
+- **Приёмка задач:** 9 приняты (S11-00, S11-01, S11-02, S11-03, S11-04, S11-05a, S11-07, S11-20, S11-21); остальные 38 из 47 задач не приняты. S11-02 принята только по нормативному bundle v1 контракту; S11-03 — по нормативному control v2 контракту; S11-04 — по test-only lifecycle process slice без гостя; S11-05a — по SwiftPM package/build/test boundary и release smoke parity; S11-07 — только по RAW create/inspect C ABI и его проверкам; S11-20 — только по owner-approved выбору транспорта и нормативному wire protocol; S11-21 — по реализации COM2 device/binding, firmware publication и evidence в §S11-21, без заявления о guest OS compatibility. Эти приёмки не закрывают S11-05b, S11-08, функциональную приёмку CLI, runtime follow-ups или gates G1–G3.
 
 ## 1. Сводка
 
@@ -23,10 +23,10 @@
 
 | Статус | Количество | Задачи |
 |---|---|---|
-| Принято | 8 | S11-00, S11-01, S11-02, S11-03, S11-04, S11-05a, S11-07, S11-20 |
-| Не приняты | 39 | Остальные задачи; частичные статусы и детали — в таблице ниже |
+| Принято | 9 | S11-00, S11-01, S11-02, S11-03, S11-04, S11-05a, S11-07, S11-20, S11-21 |
+| Не приняты | 38 | Остальные задачи; частичные статусы и детали — в таблице ниже |
 
-S11-00…S11-04, S11-05a и S11-07 приняты после соответствующих ревью 2026-11-27; S11-20 — после независимого ADR/protocol review 2026-11-28. Таблица задач ниже отражает эти статусы.
+S11-00…S11-04, S11-05a и S11-07 приняты после соответствующих ревью 2026-11-27; S11-20 — после независимого ADR/protocol review 2026-11-28; S11-21 — после независимых implementation и final regression reviews 2026-11-29. Таблица задач ниже отражает эти статусы.
 
 В плане отмечены принятыми S11-00…S11-04, S11-05a и S11-07 после ревью 2026-11-27, а также S11-20 после независимого ADR/protocol review 2026-11-28; остальные задачи и gates G1–G7 не приняты.
 
@@ -54,7 +54,7 @@ S11-00 принят после архитектурного ревью 2026-11-2
 | S11-13 | not_started | — | — | CLI `odctl` на том же контракте | S11-06, S11-08, S11-09 |
 | S11-14 | not_started | — | — | Сквозной срез оболочки и измерения | S11-05c, S11-08, S11-10, S11-11, S11-13 |
 | S11-20 | accepted | — | Независимое ADR/protocol review прошло 2026-11-28; owner choice COM2 подтверждён 2026-11-28 | ADR-0007 и протокол гостевого агента | S11-00 |
-| S11-21 | implemented, review passed (not accepted) | stage11 | Независимое code review PASS; целевые firmware regressions пройдены | Устройство канала агента в `od-machine` и ABI | S11-20; граница с открытой S4-24 зафиксирована |
+| S11-21 | accepted | stage11 | Независимые code и final regression reviews PASS; system gate 21/21 | Устройство канала агента в `od-machine` и ABI | S11-20; граница с открытой S4-24 зафиксирована |
 | S11-22 | implemented, review passed (not accepted) | stage11 | Opus high: 7 minor исправлены |  Сервис агента в VMHost: handshake, время, shutdown | S11-04, S11-21 |
 | S11-23 | not_started | — | — | Freestanding probe агента — сквозной срез без ОС | S11-21, S11-22; blocked до S10-09 (сессия «CPU + устройства») |
 | S11-24 | not_started | — | — | Буфер обмена (текст): host-часть | S11-22, S11-10 |
@@ -352,17 +352,54 @@ swift test -c release --cache-path "$PWD/.build/swiftpm-cache" --disable-depende
 
 **Результат:** [ADR-0007](../decisions/ADR-0007-agent-channel-transport.md) задаёт COM2 (`0x2F8–0x2FF`, IRQ3), профиль 16450 без FIFO и границу с открытой S4-24: общая UART-регистровая модель и IRQ semantics принадлежат этапу 4; COM2 instance/binding — S11-21. [AGENT_PROTOCOL_V1](../../protocols/guest/AGENT_PROTOCOL_V1.md) принят как нормативный wire contract; реализации host decoder, сервис, устройство и guest agent имеют отдельные открытые follow-ups.
 
-**Граница приёмки:** принято решение и нормативный protocol v1; S11-20 не принимает реализацию host decoder/service/device или гостевую совместимость. Код второго UART, host-очереди, pump и IRQ3 → IOAPIC INTIN3 присутствует, но S11-21 не принято. COM2 не публикуется в handoff/DSDT (ISSUE-659); CPU PIO end-to-end, guest enumeration и Windows/Linux compatibility не подтверждены (S11-23, S11-27/28). В protocol документе отдельно записаны implementation follow-ups S11-22.
+**Граница приёмки:** S11-20 приняло решение и нормативный protocol v1, но само по себе не принимало реализацию host decoder/service/device или гостевую совместимость. Последующая S11-21 теперь принята: реализованы второй UART, host-очереди, pump, IRQ3 → IOAPIC INTIN3 и opt-in публикация COM2 в handoff/DSDT (ISSUE-659 закрыта). CPU PIO end-to-end, guest enumeration и Windows/Linux compatibility остаются неподтверждёнными отдельными follow-ups S11-23 и S11-27/28. В protocol документе отдельно записаны implementation follow-ups S11-22.
 
 ### S11-21. Устройство канала агента в `od-machine` и ABI
 
-**Дата:** 2026-11-28. **Статус:** реализация и целевые regressions пройдены; независимое code review PASS. S11-21 пока не принято.
+**Дата:** 2026-11-29. **Статус:** принято после независимых implementation и final regression reviews (`gpt-6.1-sol/high`). Полный 21-step gate и отдельный NI −5 reset measurement прошли; compatibility limits ниже остаются открытыми follow-ups.
 
 **Результат среза:** opt-in `agent_channel` публикует COM2 как type 11 в handoff v1.17 (`PRESENT|PIO`, `0x2F8`, длина 8, GSI 3, UID 2). Семь базовых устройств остаются прежними; COM2 добавляется рядом с включёнными optional entries. Handoff v1.17 расширен append-only заголовком `0xB8`: PE и PKCS#7 capabilities вынесены в поле `0xB0`, `0xB4` остаётся нулевым; minor ≤16 сохраняют прежние version-dependent размеры и байты (v1.9–v1.16 используют `0xB0`) и историческую Secure Boot семантику. Защищённый v1.17 требует ROM с `handoff_minor_max ≥ 17`; COM2-only profile допустим с нулевыми security bits без NVRAM. При channel opt-in ACPI manifest/blob и DSDT получают второй сериал resource `PNP0501`, UID 2, с COM2 I/O и IRQ3; без opt-in сохраняются COM1-only ресурсы. Все COM2 значения берутся из `UartPortSpec::COM2`.
 
 **Проверки:** UEFI library — 423 passed; `od-machine::firmware_board::tests` — 226 passed, 2 ignored (ROM-required); Python firmware builder — 36 passed; rustfmt изменённых Rust файлов — passed; firmware image builder/checker — passed, включая проверку всего linked ELF на запрещённый REP MOVSD. `firmware_boot_smoke.py`, `firmware_esp_boot_smoke.py` и `firmware_nvram_smoke.py` после обновления 17 затронутых COM1 golden-файлов прошли полностью. Во всех 46 захваченных транскриптах единственными изменениями после существующей маски BS/RT CRC были три строки карты памяти: область BootServicesCode увеличилась на страницу (`0x5B` → `0x5C`), соседний Data сдвинулся на страницу, а следующий Data уменьшился на страницу; типы, атрибуты и остальные строки совпали. Golden и SHA-256 манифестов обновлены только для этих трёх suites.
 
-**Полный system check:** первый `firmware_check_all.py --reset-cycles 2` завершился **12/17**. Три golden-сбоя (boot, ESP, NVRAM) устранены и подтверждены повторными проходами этих трёх suites. `firmware_reset_smoke.py` остался непроверенным: в этом sandbox `ps -o rss= -p <pid>` и `footprint -p <pid> --format bytes --noCategories` возвращают `Operation not permitted`, поэтому runner получает `None` для обоих показателей. Python selftest упал на двух уже присутствующих в baseline, но не зарегистрированных smoke scripts: `firmware_xhci_conin_v2_owner_smoke.py` и `firmware_xhci_input_owner_smoke.py`; checker и оба файла не изменены в этом срезе. Полный suite после golden-обновлений не повторялся.
+**Полный system check, 2026-11-29:** `python3 tools/build/firmware_check_all.py --reset-cycles 2 --work /private/tmp/od-s11-21-full-regression-20261129 --table-out /private/tmp/od-s11-21-full-regression-20261129/table.txt` завершился exit 0: **21/21 шаг**, всего 1 885 с (31 мин 25 с). Полный suite выполнен unsandboxed от обычного UID 501 с NI 0; приёмочное reset memory measurement при NI −5 выполнено отдельным запуском ниже. Этот запуск собирал `od-host` Release в стандартный `<repo>/target` командой `cargo build --release -p od-host --offline` до Swift VMHost build. Это необходимо, поскольку `apps/Package.swift` линкует точный `target/release/libod_host.a`, которого не создаёт сборка только `od-runner`. После полного прогона harness дополнительно закрепил `--target-dir <repo>/target`, чтобы сохранять ожидаемый Swift путь даже при внешнем `CARGO_TARGET_DIR`. Эта последующая правка проверена отдельно: checker self-tests 5/5, custom-`CARGO_TARGET_DIR` closure `build-od-host-release` → `build-vmhost-release` → ConIn owner smoke 3/3, и input owner smoke 1/1; полный 21-step прогон после этой path-only правки не повторялся. `build-vmhost-release` зависит от `build-od-host-release`; ConIn owner smoke зависит от VMHost Release. Оба ранее незарегистрированных xHCI owner-smokes входят в полный gate. Исторический прогон 20/20 от 2026-11-28 не считается подтверждением: в нём Swift мог использовать устаревший `libod_host.a`; его результаты superseded этим свежим 21-step запуском. Полный запуск включал checker self-tests; расширенная проверка target path выполнена отдельно после него.
+
+ROM и fixture fingerprints полного прогона:
+- stock ROM `stock.bin`: 4 194 304 bytes, SHA-256 `7fd99e185ca8c8c1905879c91c8c5638214e90bcdb858a9a8f06213819fa232d`; Secure Boot `firmware.bin` идентичен.
+- test-app ROM `apps.bin`: 4 194 304 bytes, SHA-256 `bd274fee11a38c5d83127a309650a6dbf604a019888e1e96b296ed7c6ecfbb90`.
+- Secure Boot ESL fixtures from this run: PK `701ec5b540f2ce3981ac888aded76c1ec0f5c667f4570df43cdb83d85c7a0626` (814 bytes); KEK `d5dec8b5940e5ec2a53d805b1b5c129babb1a7d18cadac4049536e23efb972b1` (814 bytes); db `951a6a43925098122003f5b3ba650064ab9f220782ff01daaab12d1c6139aaa8` (814 bytes); dbx `29ff7d2e2f02c9d1a7e4fe3764ab1f184ae283169f4b035764f4fe69af14b1d4` (76 bytes).
+- TPM startup-failure ESP image: 41 943 040 bytes, SHA-256 `a0d231b610938c2b5b075520a0fbccf202e88653346d84f01f226c34ae9feac7`.
+- both xHCI owner scripts independently generated the same probe ROM twice: 4 194 304 bytes, SHA-256 `9c995f17c017b24d2e30efc380311c36c239cb3c909ecaa14831d374120aaefb`. ConIn READY/DOWN/UP frame hashes: `5fb54a52d1ff462760e082c3affd1c70184d14b36c32b805cf531bba28347279`, `c496aeb060e1332889e16df0e7374e97ec40b98cb9231342dd96f01b3c3b2e27`, `ce8d0b31eed3a2a78cc828b265788551a28734e80fc823f96a0ade93d42438a1`.
+
+Per-step result table (exit code and wall seconds):
+
+| Шаг | Exit | с |
+|---|---:|---:|
+| build-runner | 0 | 0 |
+| build-od-host-release | 0 | 0 |
+| build-vmhost-release | 0 | 14 |
+| build-rom-stock | 0 | 12 |
+| build-rom-test-apps | 0 | 17 |
+| firmware_boot_smoke | 0 | 184 |
+| firmware_esp_boot_smoke | 0 | 30 |
+| firmware_nvram_smoke | 0 | 31 |
+| firmware_failure_smoke (3 passes) | 0 | 133 |
+| firmware_install_media_smoke | 0 | 25 |
+| firmware_pkcs7_smoke | 0 | 11 |
+| firmware_secure_boot_smoke (5 repetitions) | 0 | 143 |
+| firmware_tpm_smoke | 0 | 354 |
+| firmware_xhci_smoke | 0 | 131 |
+| firmware_xhci_conin_v2_owner_smoke | 0 | 82 |
+| firmware_xhci_input_owner_smoke | 0 | 82 |
+| firmware_reset_smoke (2 cycles, NI 0) | 0 | 368 |
+| host-tests-firmware-uefi | 0 | 1 |
+| ignored-tpm-startup-failure | 0 | 8 |
+| ignored-secure-boot-pcr7 | 0 | 195 |
+| python-selftests | 0 | 63 |
+
+Reset-only measurement gate, повторённый при требуемом приоритете: `sudo -n /usr/bin/nice -n -5 /usr/bin/sudo -u senya /bin/sh -c 'id -u; ps -o pid=,ni= -p $$; exec python3 tools/build/firmware_check_all.py --only firmware_reset_smoke --reset-cycles 2 --work /private/tmp/od-s11-21-reset-nice5-20261128 --table-out /private/tmp/od-s11-21-reset-nice5-20261128/table.txt'`. Shell показал UID 501 / NI −5; во время замера checker, reset script и `od-runner` также имели UID 501 / NI −5 (сохранённый [process snapshot](data/stage11/s11-21-reset-nice5-process-2026-11-29.txt)). Два цикла завершились exit 0: BootCount 1..2, PCR0 `3003002e2026f37911cc89c722cc4d0054b09b944c34d25c63e1116a0e1f6a7d`, retired 365 748 001..365 781 029 на цикл, RSS 188 032→156 528 KiB, footprint 182 992→185 584 KiB (рост 2 592 KiB, предел 4 096), 343 110 ms. ROM — 4 194 304 bytes, SHA-256 `11228012a69fea2ca2649f22cd1a85e24f28cfe67aae4b552e8ca438e8d38e8f`. В новом полном run reset smoke с NI 0: BootCount 1..2, тот же PCR0 и диапазон retired; RSS 188 336→159 344 KiB, footprint 183 312→185 648 KiB (рост 2 336 KiB, предел 4 096), 350 502 ms. Reset runner не изменялся между измерением NI −5 и полным прогоном; полный прогон добавил только prerequisite сборку host staticlib и VMHost до других smoke suites.
+
+Логи и таблицы авторитетного прогона: `/private/tmp/od-s11-21-full-regression-20261129/logs` и `/private/tmp/od-s11-21-full-regression-20261129/table.txt`; reset-only при NI −5: `/private/tmp/od-s11-21-reset-nice5-20261128/logs` и `table.txt`. `python-selftests` — exit 0; оба owner-smoke включены в checker и прошли против собранного в этом прогоне VMHost/staticlib. Полный прогон не проверяет CPU PIO end-to-end, гостевую ОС, Windows/Linux serial compatibility или влияние кода на main.
 
 **Ограничения:** COM2 остаётся профилем 16450 без FIFO. Общая регистровая семантика/IRQ остаётся границей открытой S4-24; IRQ3 через 8259 на плате не подключён. Полная guest OS serial compatibility и CPU PIO end-to-end остаются последующими проверками S11-23/S11-27/28 и здесь не заявляются.
 

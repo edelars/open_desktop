@@ -3,8 +3,11 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
 import firmware_check_all as check_all
 
@@ -21,6 +24,20 @@ class FirmwareCheckAllTest(unittest.TestCase):
             self.assertTrue(set(step.needs) <= seen, step.name)
             seen.add(step.name)
         self.assertEqual(len(seen), len(check_all.steps()))
+
+    def test_od_host_release_uses_swift_link_target_with_custom_cargo_target_dir(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            context = check_all.Context(Path(temporary), reset_cycles=2)
+            with patch.dict(os.environ, {"CARGO_TARGET_DIR": str(Path(temporary) / "other-target")}), \
+                    patch.object(check_all, "call") as call:
+                with open(os.devnull, "w", encoding="utf-8") as log:
+                    check_all.build_od_host_release(context, log)
+
+        command = call.call_args.args[0]
+        self.assertIn("--target-dir", command)
+        target_index = command.index("--target-dir") + 1
+        self.assertEqual(Path(command[target_index]), check_all.ROOT / "target")
+        self.assertEqual(context.vmhost, check_all.ROOT / "apps" / ".build" / "release" / "od-vmhost")
 
     def test_key_line_prefers_cargo_summary_and_failure_marker(self):
         log = ("test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured\n"

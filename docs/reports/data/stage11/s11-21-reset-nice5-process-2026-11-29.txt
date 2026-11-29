@@ -1,0 +1,16 @@
+S11-21 reset measurement process-priority evidence
+Date: 2026-11-29 America/Argentina/Buenos_Aires
+
+Command wrapper:
+sudo -n /usr/bin/nice -n -5 /usr/bin/sudo -u senya /bin/sh -c 'id -u; ps -o pid=,ni= -p $$; exec python3 tools/build/firmware_check_all.py --only firmware_reset_smoke --reset-cycles 2 --work /private/tmp/od-s11-21-reset-nice5-20261128 --table-out /private/tmp/od-s11-21-reset-nice5-20261128/table.txt'
+
+Wrapper output before exec:
+uid=501
+pid=44437 nice=-5
+
+Process snapshot during reset measurement (ps columns: PID PPID UID NI elapsed COMMAND):
+44437 44436 501 -5 00:42 python3 tools/build/firmware_check_all.py --only firmware_reset_smoke --reset-cycles 2 --work /private/tmp/od-s11-21-reset-nice5-20261128 --table-out /private/tmp/od-s11-21-reset-nice5-20261128/table.txt
+44441 44437 501 -5 00:42 python3 tests/system/firmware_reset_smoke.py --cycles 2
+44829 44441 501 -5 00:25 target/release/od-runner boot-firmware --image /tmp/od-firmware-reset-b_af8v3m/firmware-with-apps.bin --fv-app reboot --reboot-cycles 2 --reboot-kind cold --budget 700000000 --com1-out /tmp/od-firmware-reset-b_af8v3m/reboot.com1
+
+Final reset output: exit 0; BootCount 1..2; RSS 188032 -> 156528 KiB; footprint 182992 -> 185584 KiB (delta 2592 KiB, limit 4096); wall 343110 ms.
