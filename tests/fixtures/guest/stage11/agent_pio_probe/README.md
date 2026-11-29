@@ -14,10 +14,13 @@ This is a Long64 CPL0 firmware-board probe, not an OS agent. It configures the
 opt-in COM2 UART and sends a fixed, normative v1 `HELLO` frame (seq 1, Linux,
 build `probe-1`) byte-by-byte with CPU `OUT DX,AL`. It polls LSR.DR and receives
 fixed-size frames through CPU `IN AL,DX`. It validates the CAPS header, type,
-sequence, length, IEEE CRC32 values and payload fields; rejects a bad-payload-CRC
-frame and a CRC-valid frame with an unsupported capability bit; then accepts and
-stores the validated CAPS payload at GPA `0x00800090`. It validates the TIME_SYNC
-frame and stores its 24-byte payload at `0x008000b0`. It sends a normative
+sequence, length, IEEE CRC32 values and payload fields, requiring a nonzero host
+session ID but accepting the production service's per-process random value;
+rejects a bad-payload-CRC frame and a CRC-valid frame with an unsupported
+capability bit; then accepts and stores the validated CAPS payload at GPA
+`0x00800090`. It validates a positive monotonic value, nonnegative UTC value,
+reason 1, and reserved zero in the dynamic production `SystemAgentClock`
+TIME_SYNC frame and stores its 24-byte payload at GPA `0x008000b0`. It sends a normative
 TIME_SYNC_ACK with the request sequence through CPU `OUT DX,AL`, status 2 (no OS
 time-setting privilege) and a fixture-only synthetic offset of -250,000,000 ns.
 The ACK payload is recorded at GPA `0x008000d0`, validation outcomes at
@@ -35,7 +38,12 @@ the guest CPU in that engine session; `swift test --package-path apps --filter
 OpenDesktopVMHostTests.AgentSessionIntegrationXCTests` passed 1/1. It confirms
 production `AgentService` accepts HELLO, TIME_SYNC_ACK, SHUTDOWN_ACK and
 SHUTDOWN_DONE in one session; shutdown request/reply seq 2 is checked; outcome
-is `.done`, then the guest halts. TIME_SYNC values are probe data only; OS time
+is `.done`, then the guest halts. That unit test injects a deterministic clock;
+the ControlV2 process smoke uses `SystemAgentClock` and a random nonzero host
+session ID. TIME_SYNC values are probe data only; OS time
 is unchanged. The synthetic status-0 shutdown response does not invoke an OS
-API. This does not exercise the VMHost control-v2 process/lifecycle or OS
-compatibility.
+API. The deterministic XCTest does not exercise the VMHost control-v2 process
+lifecycle. That is covered separately by
+`python3 -u tests/system/vmhost_stage11_agent_lifecycle_smoke.py`, which passed all
+five process runs through HELLO, TIME_SYNC_ACK, SHUTDOWN_ACK, DONE, and clean
+exit. OS compatibility remains untested.

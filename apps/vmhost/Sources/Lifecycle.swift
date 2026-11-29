@@ -12,7 +12,7 @@ import ODHostABI
 // This file is the state machine of section 7: states, the table "state x operation" (7.2), the order of checks, request IDs
 // and the replay ring (section 5), ATTACH_RESOURCE checks (section 8). It reads no sockets and runs no profile itself: frames
 // come in through `handle`, frames to send and the exit status come out, and the profile session is behind `ProfileRunner`.
-// Only test-only profiles 1, 4 and the opt-in profile 8 exist; nothing here is a statement about a supported guest OS.
+// Only test-only profiles exist; profile 32 is gated by the VMHost CLI fixture opt-in and is not a supported guest OS.
 
 /// Exit statuses of the VMHost process in the v2 mode (section 12.3).
 enum VMHostExitStatus {
@@ -125,6 +125,8 @@ final class Lifecycle {
     /// The guest agent (S11-22); nil when the process has no agent channel. Without it `SHUTDOWN` is `unsupported_no_agent`.
     private var agent: GuestAgentLink?
     private let hasDetachedAgentInjection: Bool
+    private let allowStage11AgentProbe: Bool
+    private var stage11AgentProbeReadinessLogged = false
     private let agentConfiguration: AgentService.Configuration
     private let lockFailure: BundleLockFailure?
     private let hostMemoryBytes: UInt64
@@ -144,11 +146,12 @@ final class Lifecycle {
     private(set) var attached: [UInt16: [UInt16: Int32]] = [:]
 
     init(runner: ProfileRunner, lockFailure: BundleLockFailure?, hostMemoryBytes: UInt64, bundlePath: String? = nil,
-         agent: GuestAgentLink? = nil, hasDetachedAgentInjection: Bool = false,
+         agent: GuestAgentLink? = nil, hasDetachedAgentInjection: Bool = false, allowStage11AgentProbe: Bool = false,
          agentConfiguration: AgentService.Configuration = AgentService.Configuration()) {
         self.runner = runner
         self.agent = agent
         self.hasDetachedAgentInjection = hasDetachedAgentInjection
+        self.allowStage11AgentProbe = allowStage11AgentProbe
         self.agentConfiguration = agentConfiguration
         self.lockFailure = lockFailure
         self.hostMemoryBytes = hostMemoryBytes
@@ -180,6 +183,14 @@ final class Lifecycle {
     }
 
     func installAgent(_ agent: GuestAgentLink) { self.agent = agent }
+
+    func stage11AgentProbeReadinessIfNeeded() {
+        guard allowStage11AgentProbe, !stage11AgentProbeReadinessLogged,
+              let service = agent as? AgentService,
+              service.counters.hellosAccepted == 1, service.counters.timeSyncAcks == 1 else { return }
+        stage11AgentProbeReadinessLogged = true
+        fputs("S11_23_AGENT_READY host_session_id=\(service.hostSessionID) hello=1 time_sync_ack=1 status=\(service.counters.lastTimeSyncStatus ?? UInt32.max) offset_ns=\(service.counters.lastTimeSyncOffsetNs)\n", stderr)
+    }
 
     /// Called by the connection teardown before the session owner is destroyed.
     func closeAgent() throws {
@@ -386,7 +397,9 @@ final class Lifecycle {
         guard state == .stopped, configuration == nil else {
             return reject(ControlV2ValueError(.invalidState), kind: .configure, requestID: requestID)
         }
-        if let violation = value.validate() { return reject(violation, kind: .configure, requestID: requestID) }
+        if let violation = value.validate(allowStage11AgentProbe: allowStage11AgentProbe) {
+            return reject(violation, kind: .configure, requestID: requestID)
+        }
         configuration = value
         return accept(.configure, requestID: requestID)
     }
@@ -416,9 +429,9 @@ final class Lifecycle {
         if configuration.hasDisks {
             return ControlV2ValueError(.unsupportedDurability, detail: "a machine with a disk (VM_BUNDLE 3.4 item 4)")
         }
-        if configuration.machineProfile == 8, hasDetachedAgentInjection {
-            return ControlV2ValueError(.unsupported, aux0: 8,
-                                       detail: "profile 8 owns its COM2 channel through the display session; detached test injection cannot be combined")
+        if (configuration.machineProfile == 8 || configuration.machineProfile == ControlV2Configure.stage11AgentProbeTestProfile), hasDetachedAgentInjection {
+            return ControlV2ValueError(.unsupported, aux0: UInt64(configuration.machineProfile),
+                                       detail: "the selected profile owns its COM2 channel through the display session; detached test injection cannot be combined")
         }
         let unsupported: [(Bool, UInt64, String)] = [
             (configuration.network != 0, 12, "network"), (configuration.audio != 0, 13, "audio"),
@@ -443,9 +456,9 @@ final class Lifecycle {
         if let violation = startChecks(configuration) { return reject(violation, kind: .start, requestID: requestID) }
         do {
             try runner.start(profile: configuration.machineProfile, screens: Int(configuration.displayScreens))
-            if configuration.machineProfile == 8 {
+            if configuration.machineProfile == 8 || configuration.machineProfile == ControlV2Configure.stage11AgentProbeTestProfile {
                 guard let provider = runner as? SessionAgentChannelProvider else {
-                    throw AgentChannelABIError(function: "profile 8 session channel provider is unavailable", status: UInt32(OD_AGENT_STATUS_INTERNAL_ERROR.rawValue))
+                    throw AgentChannelABIError(function: "session-owned COM2 provider is unavailable", status: UInt32(OD_AGENT_STATUS_INTERNAL_ERROR.rawValue))
                 }
                 let channel = try provider.makeSessionAgentChannel()
                 let service = AgentService(channel: channel, configuration: agentConfiguration)
@@ -561,6 +574,7 @@ final class Lifecycle {
         let dispatched: Dispatched
         switch outcome {
         case .done:
+            let probeService = agent as? AgentService
             do { try closeAgent() } catch {
                 try? runner.stop()
                 return failure(kind: .shutdown, requestID: requestID, detail: "agent channel could not be released: \(error)").result
@@ -569,6 +583,10 @@ final class Lifecycle {
                 try runner.stop()
             } catch {
                 return failure(kind: .shutdown, requestID: requestID, detail: "profile session could not be destroyed: \(error)").result
+            }
+            if allowStage11AgentProbe, let probeService {
+                fputs("S11_23_SESSION_RELEASED_BEFORE_DESTROY host_session_id=\(probeService.hostSessionID) hello=\(probeService.counters.hellosAccepted) time_sync_ack=\(probeService.counters.timeSyncAcks) shutdown_ack=\(probeService.counters.shutdownAcksAccepted) shutdown_done=\(probeService.counters.shutdownDoneAccepted)\n", stderr)
+                fputs("S11_23_SESSION_DESTROYED\n", stderr)
             }
             var accepted = accept(.shutdown, requestID: requestID,
                                   after: transition(to: .stopped, reason: .guestShutdown, requestID: requestID))

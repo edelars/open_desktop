@@ -118,6 +118,24 @@ final class ControlV2ConnectionFailureXCTests: XCTestCase {
         XCTAssertThrowsError(try ControlV2Options.parse(v1)) { XCTAssertTrue($0 is ControlV2UsageError) }
     }
 
+    func testStage11AgentProbeFixtureIsExplicitAndCannotUseDetachedInjection() throws {
+        let control = try socketPair()
+        let agent = try socketPair()
+        defer { for fd in [control.0, control.1, agent.0, agent.1] { Darwin.close(fd) } }
+        let base = ["--control-v2", "--socket-fd", String(control.0), "--bundle",
+                    FileManager.default.temporaryDirectory.path, "--stage11-agent-probe-test"]
+        let options = try XCTUnwrap(ControlV2Options.parse(base))
+        XCTAssertTrue(options.stage11AgentProbeTest)
+        XCTAssertNil(options.displayFD)
+        XCTAssertNil(options.inputFD)
+        var detached = base
+        detached += ["--agent-test-inject", String(agent.0)]
+        XCTAssertThrowsError(try ControlV2Options.parse(detached)) { error in
+            XCTAssertTrue(error is ControlV2UsageError)
+            XCTAssertTrue(String(describing: error).contains("cannot be combined"))
+        }
+    }
+
     func testRuntimeAgentReadABIErrorEmitsFailedThenFatalErrorAndStatus6() throws {
         try assertRuntimeAgentABIFailure(.read)
     }

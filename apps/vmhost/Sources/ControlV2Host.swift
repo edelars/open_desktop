@@ -27,6 +27,7 @@ struct ControlV2UsageError: Error, CustomStringConvertible {
 /// Command line of the v2 mode: `--control-v2 --socket-fd N --bundle PATH [--display-fd N] [--input-fd N]`, plus the TEST-ONLY
 /// agent flags of S11-22: `--agent-test-inject FD` (the guest side of a detached agent channel is this stream socket) and
 /// `--agent-test-shutdown-timeout-ms N` (shorter wait for `SHUTDOWN_DONE`; only together with `--agent-test-inject`).
+/// S11-23 profile 32 is available only with `--stage11-agent-probe-test`; it owns COM2 in the real display session.
 struct ControlV2Options {
     let socketFD: Int32
     let bundlePath: String
@@ -36,9 +37,11 @@ struct ControlV2Options {
     let agentTestFD: Int32?
     let agentTestShutdownTimeoutMs: UInt32?
     let firmwareOwnerTestImagePath: String?
+    let stage11AgentProbeTest: Bool
 
     static let usage = "usage: od-vmhost --control-v2 --socket-fd FD --bundle PATH [--display-fd FD] [--input-fd FD] "
-        + "[--input-version 1|2] [--firmware-owner-test-image PATH] [--agent-test-inject FD [--agent-test-shutdown-timeout-ms MS]]"
+        + "[--input-version 1|2] [--firmware-owner-test-image PATH] [--stage11-agent-probe-test] "
+        + "[--agent-test-inject FD [--agent-test-shutdown-timeout-ms MS]]"
 
     /// Returns nil when `--control-v2` is absent. Any other problem is a usage error (exit status 2, no frames).
     static func parse(_ args: [String]) throws -> ControlV2Options? {
@@ -51,6 +54,7 @@ struct ControlV2Options {
         var agentTestFD: Int32?
         var agentTestShutdownTimeoutMs: UInt32?
         var firmwareOwnerTestImagePath: String?
+        var stage11AgentProbeTest = false
         var sawFlag = false
         var index = 0
         while index < args.count {
@@ -58,6 +62,12 @@ struct ControlV2Options {
             if name == "--control-v2" {
                 guard !sawFlag else { throw ControlV2UsageError(message: usage) }
                 sawFlag = true
+                index += 1
+                continue
+            }
+            if name == "--stage11-agent-probe-test" {
+                guard !stage11AgentProbeTest else { throw ControlV2UsageError(message: usage) }
+                stage11AgentProbeTest = true
                 index += 1
                 continue
             }
@@ -89,6 +99,9 @@ struct ControlV2Options {
         guard agentTestShutdownTimeoutMs == nil || agentTestFD != nil else {
             throw ControlV2UsageError(message: "--agent-test-shutdown-timeout-ms needs --agent-test-inject")
         }
+        guard !stage11AgentProbeTest || agentTestFD == nil else {
+            throw ControlV2UsageError(message: "--stage11-agent-probe-test cannot be combined with --agent-test-inject")
+        }
         if let imagePath = firmwareOwnerTestImagePath {
             guard displayFD != nil, inputFD != nil, inputVersion == 2 else {
                 throw ControlV2UsageError(message: "--firmware-owner-test-image requires --display-fd, --input-fd and --input-version 2")
@@ -119,7 +132,8 @@ struct ControlV2Options {
         return ControlV2Options(socketFD: socketFD, bundlePath: bundle, displayFD: displayFD, inputFD: inputFD,
                                 inputVersion: inputVersion, agentTestFD: agentTestFD,
                                 agentTestShutdownTimeoutMs: agentTestShutdownTimeoutMs,
-                                firmwareOwnerTestImagePath: firmwareOwnerTestImagePath)
+                                firmwareOwnerTestImagePath: firmwareOwnerTestImagePath,
+                                stage11AgentProbeTest: stage11AgentProbeTest)
     }
 
     /// The test-only injected guest endpoint is a stream socket. Validate it before ControlV2Host mutates descriptor flags.
@@ -200,16 +214,18 @@ func queueChangedProfileModes(_ modes: [DisplayProfileModeSnapshot], writers: [F
     }
 }
 
-/// A test-only display session (profiles 1/4/8) or an explicitly selected firmware-owner fixture (profile 16), published through
+/// A test-only display session (profiles 1/4/8/32) or an explicitly selected firmware-owner fixture (profile 16), published through
 /// the frame transport writer (FrameTransport.swift as it is). Without `--display-fd` a session is stepped and counted, no frame is published.
 final class DisplayProfileRunner: ProfileRunner, SessionAgentChannelProvider {
     private enum Link { case none, awaitingHello, streaming, closed }
 
     private let displayFD: Int32?
     private let firmwareOwnerTestImagePath: String?
+    private let stage11AgentProbeTest: Bool
     private var link: Link
     private var helloBuffer: [UInt8] = []
     private var session: OpaquePointer?
+    private var sessionProfile: UInt32?
     private var inputOwner: FirmwareInputOwner?
     private var writers: [FrameTransportWriter] = []
     private var lastOwnerFrameGeneration: UInt64 = 0
@@ -222,9 +238,10 @@ final class DisplayProfileRunner: ProfileRunner, SessionAgentChannelProvider {
     private(set) var pollCount: UInt64 = 0
     private(set) var framesPublished: UInt64 = 0
 
-    init(displayFD: Int32?, firmwareOwnerTestImagePath: String? = nil) throws {
+    init(displayFD: Int32?, firmwareOwnerTestImagePath: String? = nil, stage11AgentProbeTest: Bool = false) throws {
         self.displayFD = displayFD
         self.firmwareOwnerTestImagePath = firmwareOwnerTestImagePath
+        self.stage11AgentProbeTest = stage11AgentProbeTest
         link = displayFD == nil ? .none : .awaitingHello
         if let displayFD {
             // The frame socket is serviced without blocking, like the control socket.
@@ -270,9 +287,11 @@ final class DisplayProfileRunner: ProfileRunner, SessionAgentChannelProvider {
             return
         }
         let expectedScreens = profile == OD_DISPLAY_PROFILE_TWO_SCREENS_TEST.rawValue ? 2 : 1
-        guard profile == OD_DISPLAY_PROFILE_TEST_PATTERN.rawValue ||
-                profile == OD_DISPLAY_PROFILE_TWO_SCREENS_TEST.rawValue ||
-                profile == OD_DISPLAY_PROFILE_STAGE11_AGENT_SESSION_TEST.rawValue,
+        guard (profile == OD_DISPLAY_PROFILE_TEST_PATTERN.rawValue ||
+               profile == OD_DISPLAY_PROFILE_TWO_SCREENS_TEST.rawValue ||
+               profile == OD_DISPLAY_PROFILE_STAGE11_AGENT_SESSION_TEST.rawValue ||
+               profile == OD_DISPLAY_PROFILE_STAGE11_AGENT_PROBE_TEST.rawValue),
+              (profile != OD_DISPLAY_PROFILE_STAGE11_AGENT_PROBE_TEST.rawValue || stage11AgentProbeTest),
               screens == expectedScreens else {
             throw FrameTransportError.hostRefusal("unsupported test-only display profile/screens")
         }
@@ -298,6 +317,7 @@ final class DisplayProfileRunner: ProfileRunner, SessionAgentChannelProvider {
             }
         }
         session = created
+        sessionProfile = profile
         writers = built
 #if DEBUG
         if displayFD != nil, profile == OD_DISPLAY_PROFILE_TWO_SCREENS_TEST.rawValue,
@@ -316,7 +336,7 @@ final class DisplayProfileRunner: ProfileRunner, SessionAgentChannelProvider {
 
     func makeSessionAgentChannel() throws -> AgentByteChannel {
         guard let session else {
-            throw AgentChannelABIError(function: "profile 8 session is unavailable", status: UInt32(OD_AGENT_STATUS_INVALID_HANDLE.rawValue))
+            throw AgentChannelABIError(function: "session-owned COM2 profile is unavailable", status: UInt32(OD_AGENT_STATUS_INVALID_HANDLE.rawValue))
         }
         return try SessionAgentChannel.acquire(session: session)
     }
@@ -341,6 +361,7 @@ final class DisplayProfileRunner: ProfileRunner, SessionAgentChannelProvider {
 #endif
         guard let session else { return }
         self.session = nil
+        sessionProfile = nil
         let status = od_display_session_destroy(session)
         guard status == OD_DISPLAY_STATUS_OK.rawValue else { throw FrameTransportError.displayABI("od_display_session_destroy", status) }
     }
@@ -358,6 +379,7 @@ final class DisplayProfileRunner: ProfileRunner, SessionAgentChannelProvider {
 #endif
         if let session {
             self.session = nil
+            sessionProfile = nil
             _ = od_display_session_destroy(session)
         }
     }
@@ -401,7 +423,10 @@ final class DisplayProfileRunner: ProfileRunner, SessionAgentChannelProvider {
         var report = od_display_step_report()
         report.abi_version = vmhost_display_abi_version_v1()
         report.struct_size = UInt32(OD_DISPLAY_STEP_REPORT_SIZE_V1)
-        let status = od_display_session_step(session, 1_000_000, &report)
+        // The profile-32 firmware intentionally spins while waiting for COM2 bytes. Keep its PIO quantum small so the control
+        // socket is serviced between polls; the long default quantum can monopolize the event loop in that guest wait loop.
+        let instructionBudget: UInt64 = sessionProfile == OD_DISPLAY_PROFILE_STAGE11_AGENT_PROBE_TEST.rawValue ? 64 : 1_000_000
+        let status = od_display_session_step(session, instructionBudget, &report)
         guard status == OD_DISPLAY_STATUS_OK.rawValue else { throw FrameTransportError.displayABI("od_display_session_step", status) }
         pollCount += 1
         guard link == .streaming, let displayFD else { return }
@@ -657,7 +682,8 @@ enum ControlV2Host {
         }
         do {
             runner = try DisplayProfileRunner(displayFD: options.displayFD,
-                                              firmwareOwnerTestImagePath: options.firmwareOwnerTestImagePath)
+                                              firmwareOwnerTestImagePath: options.firmwareOwnerTestImagePath,
+                                              stage11AgentProbeTest: options.stage11AgentProbeTest)
             input = try options.inputFD.map { try InputHostChannel(fd: $0, trace: false, protocolVersion: options.inputVersion) }
         } catch {
             fputs("od-vmhost: control-v2: \(error)\n", stderr)
@@ -677,6 +703,7 @@ enum ControlV2Host {
         }
         let lifecycle = Lifecycle(runner: runner, lockFailure: lockFailure, hostMemoryBytes: physicalMemoryBytes(),
                                   bundlePath: options.bundlePath, hasDetachedAgentInjection: options.agentTestFD != nil,
+                                  allowStage11AgentProbe: options.stage11AgentProbeTest,
                                   agentConfiguration: agentConfiguration)
         let connection = ControlV2Connection(fd: socketFD, lifecycle: lifecycle, runner: runner, input: input,
                                              agent: nil, agentChannel: nil, startupAgentFactory: agentFactory,
@@ -989,7 +1016,9 @@ final class ControlV2Connection {
     private func serviceAgent() {
         guard exitStatus == nil, let agent = lifecycle.activeAgentService ?? agent else { return }
         do {
-            for outcome in try agent.service() {
+            let outcomes = try agent.service()
+            lifecycle.stage11AgentProbeReadinessIfNeeded()
+            for outcome in outcomes {
                 let output = lifecycle.agentShutdownFinished(outcome)
                 for frame in output.frames { outgoing.append(contentsOf: frame.encoded()) }
                 if let status = output.exitStatus { exitStatus = status }

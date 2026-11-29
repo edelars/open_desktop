@@ -200,7 +200,7 @@ def main() -> int:
                 "enabled_bits": 12,
                 "max_payload": 61440,
                 "time_sync_period_s": 60,
-                "host_session_id": "0x1122334455667788",
+                "host_session_id": "nonzero random value from AgentService.Configuration; recorded from actual CAPS",
             },
             "guest_store_gpa": "0x00800000",
             "guest_ram_records": {
@@ -220,8 +220,8 @@ def main() -> int:
             "time_sync_frame": {
                 "type": "TIME_SYNC",
                 "seq": 1,
-                "host_utc_ns": 1700000000000000000,
-                "host_mono_ns": 1000000000,
+                "host_utc_ns": "dynamic nonnegative SystemAgentClock CLOCK_REALTIME nanoseconds",
+                "host_mono_ns": "dynamic positive SystemAgentClock CLOCK_MONOTONIC nanoseconds",
                 "reason": 1,
                 "reserved": 0,
             },

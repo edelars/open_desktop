@@ -1,6 +1,6 @@
 {
   "schema": "stage11-agent-caps-timesync-shutdown-pio-v1",
-  "source_revision": "ce39e51118205f91625af842f30f407bc1d21e9d",
+  "source_revision": "834d5849086868ea330400046be8bdabbb9a4d94",
   "generator": "tools/build/build_stage11_agent_probe.py",
   "generation_command": "python3 tools/build/build_stage11_agent_probe.py --install-fixture",
   "profile": "COM2 PIO HELLO; reject bad-CRC and invalid CAPABILITIES; validate/store CAPABILITIES and TIME_SYNC; send TIME_SYNC_ACK seq 1; validate SHUTDOWN_REQUEST seq 2 and host_timeout_ms; send SHUTDOWN_ACK then SHUTDOWN_DONE seq 2; HLT",
@@ -52,7 +52,7 @@
       "enabled_bits": 12,
       "max_payload": 61440,
       "time_sync_period_s": 60,
-      "host_session_id": "0x1122334455667788"
+      "host_session_id": "nonzero random value from AgentService.Configuration; recorded from actual CAPS"
     },
     "guest_store_gpa": "0x00800000",
     "guest_ram_records": {
@@ -72,8 +72,8 @@
     "time_sync_frame": {
       "type": "TIME_SYNC",
       "seq": 1,
-      "host_utc_ns": 1700000000000000000,
-      "host_mono_ns": 1000000000,
+      "host_utc_ns": "dynamic nonnegative SystemAgentClock CLOCK_REALTIME nanoseconds",
+      "host_mono_ns": "dynamic positive SystemAgentClock CLOCK_MONOTONIC nanoseconds",
       "reason": 1,
       "reserved": 0
     },
@@ -110,12 +110,12 @@
     "swift_host_path": "production AgentService through session-owned COM2 in one engine display session",
     "uart": "COM2 0x2f8..0x2ff, polling LSR at 0x2fd, 8N1 divisor 1"
   },
-  "source_sha256": "e9cecead0ff8dd73d47e016175994383c58fb4b41511fbfb5b2becf7ac2d3a40",
+  "source_sha256": "851cf5dd8157f8eee89a937ace794ff6eb05266fd5ce590b167680331ed18ebe",
   "linker_sha256": "118dbe9b130dbf4a1d2863fa6e9c6951d420434ea1b3eb2d8cea28ed0e8fc0ff",
-  "binary_sha256": "46183796093b615d51d8fb8f127d86be905f1ab6ffb969e542fbed602e1033fd",
-  "binary_bytes": 1144,
-  "firmware_image_sha256": "d8f521fc05175d1a703766438530b2e713dd44395e3a6202fd7b318dad2dc0a0",
-  "firmware_image_bytes": 1208,
+  "binary_sha256": "f5dee2bd5a0fd663819ce86c911c757e77e472c1dfee6423ba68f1b28ae6f58d",
+  "binary_bytes": 1116,
+  "firmware_image_sha256": "dc8566b49f18ce03be50dc71e455f803b4dd8f7fae9078eb3c107a6a8ad25396",
+  "firmware_image_bytes": 1180,
   "toolchain": {
     "clang": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
     "ld_lld": "LLD 23.1.1 (https://github.com/rust-lang/llvm-project.git 1b9c0d5ff9bbe7634aead059efe6b11a7eeba145) (compatible with GNU linkers)",

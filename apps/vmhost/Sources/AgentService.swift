@@ -222,6 +222,7 @@ final class AgentService: GuestAgentLink {
 
     var streamCounters: AgentStreamCounters { parser.counters }
     var shutdownInFlight: Bool { shutdown != nil }
+    var hostSessionID: UInt64 { configuration.hostSessionID }
 
     // MARK: GuestAgentLink
 

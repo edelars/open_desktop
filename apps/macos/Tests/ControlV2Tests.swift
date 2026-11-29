@@ -75,6 +75,10 @@ final class ControlV2XCTests: XCTestCase {
         XCTAssertNil(ControlV2Configure(machineProfile: 8, displayScreens: 1).validate())
         XCTAssertNil(ControlV2Configure(machineProfile: ControlV2Configure.stage10FirmwareOwnerTestProfile,
                                         displayScreens: 1).validate())
+        let stage11Probe = ControlV2Configure(machineProfile: ControlV2Configure.stage11AgentProbeTestProfile,
+                                              displayScreens: 1)
+        XCTAssertTrue(code(stage11Probe)! == (.invalidConfig, 0), "profile 32 is closed by default")
+        XCTAssertNil(stage11Probe.validate(allowStage11AgentProbe: true), "profile 32 is allowed only by explicit VMHost opt-in")
         XCTAssertTrue(code(ControlV2Configure(machineProfile: 2))! == (.invalidConfig, 0))
         XCTAssertTrue(code(ControlV2Configure(memoryMiB: 255))! == (.invalidConfig, 4))
         XCTAssertTrue(code(ControlV2Configure(memoryMiB: 65_537))! == (.invalidConfig, 4))

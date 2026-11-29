@@ -393,6 +393,8 @@ public enum ControlV2Names {
 public struct ControlV2Configure: Equatable {
     /// Explicit S10-16 test-only VMHost fixture profile. Never offered by the app picker.
     public static let stage10FirmwareOwnerTestProfile: UInt32 = 16
+    /// Explicit S11-23 VMHost CLI fixture profile. Never offered by the app picker or accepted by default.
+    public static let stage11AgentProbeTestProfile: UInt32 = 32
 
     public struct Disk: Equatable {
         /// `1` image inside the bundle (by name), `2` image outside the bundle (descriptor, role `disk`).
@@ -564,12 +566,15 @@ public struct ControlV2Configure: Equatable {
 
     /// Values of section 6.1 in order of ascending payload offset; the first violation answers. nil = valid.
     /// `invalid_name` for a disk name, `invalid_config` for everything else; `aux0` is the payload offset of the field.
-    public func validate() -> ControlV2ValueError? {
+    public func validate(allowStage11AgentProbe: Bool = false) -> ControlV2ValueError? {
         func config(_ offset: Int, _ what: String) -> ControlV2ValueError {
             ControlV2ValueError(.invalidConfig, aux0: UInt64(offset), detail: what)
         }
         guard machineProfile == 1 || machineProfile == 4 || machineProfile == 8 ||
-                machineProfile == Self.stage10FirmwareOwnerTestProfile else { return config(0, "machine_profile") }
+                machineProfile == Self.stage10FirmwareOwnerTestProfile ||
+                (allowStage11AgentProbe && machineProfile == Self.stage11AgentProbeTestProfile) else {
+            return config(0, "machine_profile")
+        }
         guard (256...65_536).contains(memoryMiB) else { return config(4, "memory_mib") }
         guard (1...32).contains(vcpuCount), vcpuCount == 1 else { return config(8, "vcpu_count") }
         let expectedScreens: UInt16 = machineProfile == 4 ? 2 : 1

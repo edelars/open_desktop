@@ -97,10 +97,8 @@ caps_next:
     jne caps_fields_rejected
     cmpl $60, 36(%r14)
     jne caps_fields_rejected
-    cmpl $0x11223344, 44(%r14)
-    jne caps_fields_rejected
-    cmpl $0x55667788, 40(%r14)
-    jne caps_fields_rejected
+    cmpq $0, 40(%r14)
+    je caps_fields_rejected
     orl $4, %r15d
     jmp caps_accepted
 caps_crc_rejected:
@@ -134,12 +132,10 @@ caps_accepted:
     call validate_frame
     testl %eax, %eax
     jz invalid_time_sync
-    cmpl $0, 28(%r14)
+    cmpq $0, 24(%r14)
     js invalid_time_sync
-    cmpl $0x3b9aca00, 32(%r14)
-    jne invalid_time_sync
-    cmpl $0, 36(%r14)
-    jne invalid_time_sync
+    cmpq $0, 32(%r14)
+    je invalid_time_sync
     cmpl $1, 40(%r14)
     jne invalid_time_sync
     cmpl $0, 44(%r14)
