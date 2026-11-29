@@ -87,8 +87,9 @@ private final class FirmwareInputOwner {
     private static let conInChunk: UInt64 = 1_000_000
     private static let conInMaxChunks = 96
 
-    private(set) var machine: od_input_machine_handle_v1 = 0
-    private(set) var endpoint: od_input_endpoint_handle_v1 = 0
+    private let machineOwner = FirmwareMachineOwner()
+    private var machine: od_input_machine_handle_v1 { machineOwner.machine }
+    private var endpoint: od_input_endpoint_handle_v1 { machineOwner.endpoint }
     private(set) var mode: InputDisplayMode?
     private var lastSubmittedAbsoluteEpoch: UInt64?
     private(set) var queueFullRetries = 0
@@ -107,10 +108,7 @@ private final class FirmwareInputOwner {
 
     func publishFrame(on fd: Int32) throws {
         guard machine != 0 else { throw InputChannelHostError.setup("frame publication without machine owner") }
-        var inputMode = od_input_display_info_v1()
-        inputMode.abi_version = vmhost_input_abi_version_v1()
-        inputMode.struct_size = vmhost_input_display_info_size_v1()
-        try check(od_input_machine_display_v1(machine, &inputMode), "display_snapshot_for_frame_transport")
+        let inputMode = try machineOwner.displaySnapshot()
         guard inputMode.flags & 1 != 0, inputMode.width == 64, inputMode.height == 48,
               inputMode.stride == 256, inputMode.format == 1, inputMode.mode_epoch == 1,
               inputMode.frame_generation == 1 else {
@@ -135,7 +133,7 @@ private final class FirmwareInputOwner {
                 var frameInfo = od_input_display_info_v1()
                 frameInfo.abi_version = vmhost_input_abi_version_v1()
                 frameInfo.struct_size = vmhost_input_display_info_size_v1()
-                let inputStatus = od_input_machine_read_frame_v1(self.machine, destination, length, &frameInfo)
+                let inputStatus = self.machineOwner.readFrame(into: destination, length: length, info: &frameInfo)
                 switch inputStatus {
                 case UInt32(OD_INPUT_STATUS_OK_V1):
                     displayInfo.width = frameInfo.width
@@ -171,25 +169,7 @@ private final class FirmwareInputOwner {
     }
 
     func start(imagePath: String, withXHCI: Bool, primeQueueFull: Bool, conInProbe: Bool = false) throws {
-        let requiredCapabilities = vmhost_input_required_capabilities_v1()
-        guard od_input_abi_version() == vmhost_input_abi_version_v1(),
-              od_input_abi_capabilities() & requiredCapabilities == requiredCapabilities else {
-            throw InputChannelHostError.setup("input ABI version/capability mismatch")
-        }
-        var image = try Data(contentsOf: URL(fileURLWithPath: imagePath), options: [.mappedIfSafe])
-        guard image.count <= 4 * 1024 * 1024 else { throw InputChannelHostError.setup("firmware image exceeds input ABI fixed size") }
-        if image.count < 4 * 1024 * 1024 { image.append(contentsOf: repeatElement(0, count: 4 * 1024 * 1024 - image.count)) }
-        var config = od_input_machine_config_v1()
-        config.abi_version = vmhost_input_abi_version_v1()
-        config.struct_size = vmhost_input_machine_config_size_v1()
-        config.flags = withXHCI ? vmhost_input_flag_xhci_v1() : 0
-        config.reserved = 0
-        var created: od_input_machine_handle_v1 = 0
-        let createStatus = image.withUnsafeBytes { bytes in
-            od_input_machine_create_v1(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count, &config, &created)
-        }
-        try check(createStatus, "machine_create")
-        machine = created
+        try machineOwner.create(imagePath: imagePath, withXHCI: withXHCI)
         if conInProbe {
             guard withXHCI, !primeQueueFull else {
                 throw InputChannelHostError.setup("ConIn probe requires xHCI and an unprimed keyboard queue")
@@ -210,11 +190,7 @@ private final class FirmwareInputOwner {
             fputs("od-vmhost: input-owner ConIn READY generation=\(ready.info.frame_generation) epoch=\(ready.info.mode_epoch) sha256=\(ready.sha256) GUEST_DELIVERY=0\n", stderr)
             return
         }
-        var runResult = od_input_run_result_v1()
-        runResult.abi_version = vmhost_input_abi_version_v1()
-        runResult.struct_size = vmhost_input_run_result_size_v1()
-        let runStatus = od_input_machine_run_v1(machine, 1_000_000, &runResult)
-        try check(runStatus, "machine_run")
+        let runResult = try machineOwner.run(instructions: 1_000_000)
         guard runResult.outcome == 3 else { throw InputChannelHostError.setup("probe did not halt (outcome \(runResult.outcome))") }
         try refreshMode()
         try readProbeFrame()
@@ -228,28 +204,18 @@ private final class FirmwareInputOwner {
     }
 
     private func bindInputEndpoint() throws {
-        var bound: od_input_endpoint_handle_v1 = 0
-        try check(od_input_bind_v1(machine, &bound), "bind")
-        endpoint = bound
+        try machineOwner.bind()
     }
 
     private func readConInFrame() throws -> OwnedFrame {
-        var info = od_input_display_info_v1()
-        info.abi_version = vmhost_input_abi_version_v1()
-        info.struct_size = vmhost_input_display_info_size_v1()
-        try check(od_input_machine_display_v1(machine, &info), "ConIn display_snapshot")
+        let info = try machineOwner.displaySnapshot()
         guard info.flags & 1 != 0, info.width == 640, info.height == 480, info.stride == 2560,
               info.format == 1, info.mode_epoch == 1 else {
             throw InputChannelHostError.setup("ConIn probe display mode/epoch mismatch")
         }
-        var bytes = [UInt8](repeating: 0, count: Int(info.stride) * Int(info.height))
-        var copied = od_input_display_info_v1()
-        copied.abi_version = vmhost_input_abi_version_v1()
-        copied.struct_size = vmhost_input_display_info_size_v1()
-        let status = bytes.withUnsafeMutableBufferPointer { buffer in
-            od_input_machine_read_frame_v1(machine, buffer.baseAddress, buffer.count, &copied)
-        }
-        try check(status, "ConIn frame_copy")
+        let frame = try machineOwner.copyFrame()
+        let bytes = frame.bytes
+        let copied = frame.info
         guard copied.flags == info.flags, copied.width == info.width, copied.height == info.height,
               copied.stride == info.stride, copied.format == info.format, copied.mode_epoch == info.mode_epoch,
               copied.frame_generation == info.frame_generation else {
@@ -263,10 +229,7 @@ private final class FirmwareInputOwner {
                                allowHaltedAfterExpectedFrame: Bool = false) throws -> OwnedFrame {
         var lastObservedGeneration = lastConInGeneration
         for attempt in 0..<Self.conInMaxChunks {
-            var result = od_input_run_result_v1()
-            result.abi_version = vmhost_input_abi_version_v1()
-            result.struct_size = vmhost_input_run_result_size_v1()
-            try check(od_input_machine_run_v1(machine, Self.conInChunk, &result), "ConIn run")
+            let result = try machineOwner.run(instructions: Self.conInChunk)
             let display = try displaySnapshot()
             if display.frame_generation != lastObservedGeneration {
                 let frame = try readConInFrame()
@@ -296,11 +259,7 @@ private final class FirmwareInputOwner {
     }
 
     private func displaySnapshot() throws -> od_input_display_info_v1 {
-        var info = od_input_display_info_v1()
-        info.abi_version = vmhost_input_abi_version_v1()
-        info.struct_size = vmhost_input_display_info_size_v1()
-        try check(od_input_machine_display_v1(machine, &info), "ConIn display_snapshot")
-        return info
+        try machineOwner.displaySnapshot()
     }
 
     func publishPendingConInStage(on stream: OwnerFrameStream) throws {
@@ -335,9 +294,7 @@ private final class FirmwareInputOwner {
     fileprivate func readFrameInto(_ destination: UnsafeMutablePointer<UInt8>, _ length: Int,
                                    _ displayInfo: inout od_display_frame_info) -> UInt32 {
         var frameInfo = od_input_display_info_v1()
-        frameInfo.abi_version = vmhost_input_abi_version_v1()
-        frameInfo.struct_size = vmhost_input_display_info_size_v1()
-        let status = od_input_machine_read_frame_v1(machine, destination, length, &frameInfo)
+        let status = machineOwner.readFrame(into: destination, length: length, info: &frameInfo)
         switch status {
         case UInt32(OD_INPUT_STATUS_OK_V1):
             displayInfo.width = frameInfo.width
@@ -355,10 +312,7 @@ private final class FirmwareInputOwner {
 
     func refreshMode() throws {
         guard machine != 0 else { mode = nil; return }
-        var info = od_input_display_info_v1()
-        info.abi_version = vmhost_input_abi_version_v1()
-        info.struct_size = vmhost_input_display_info_size_v1()
-        try check(od_input_machine_display_v1(machine, &info), "display_snapshot")
+        let info = try machineOwner.displaySnapshot()
         guard info.flags & 1 != 0 else { mode = nil; return }
         mode = InputDisplayMode(modeChangeCount: info.mode_epoch, width: info.width, height: info.height)
     }
@@ -378,10 +332,7 @@ private final class FirmwareInputOwner {
         guard let mode, mode.width == 64, mode.height == 48 else {
             throw InputChannelHostError.setup("headless frame probe expected active 64x48 mode")
         }
-        var before = od_input_display_info_v1()
-        before.abi_version = vmhost_input_abi_version_v1()
-        before.struct_size = vmhost_input_display_info_size_v1()
-        try check(od_input_machine_display_v1(machine, &before), "display_snapshot_before_frame")
+        let before = try machineOwner.displaySnapshot()
         guard before.flags & 1 != 0, before.mode_epoch == mode.modeChangeCount,
               before.width == 64, before.height == 48, before.format == 1 else {
             throw InputChannelHostError.setup("headless frame probe display snapshot mismatch")
@@ -390,14 +341,9 @@ private final class FirmwareInputOwner {
         guard !strideOverflow, frameBytes == 12_288 else {
             throw InputChannelHostError.setup("headless frame probe has unexpected size \(frameBytes)")
         }
-        var bytes = [UInt8](repeating: 0, count: frameBytes)
-        var info = od_input_display_info_v1()
-        info.abi_version = vmhost_input_abi_version_v1()
-        info.struct_size = vmhost_input_display_info_size_v1()
-        let status = bytes.withUnsafeMutableBufferPointer { buffer in
-            od_input_machine_read_frame_v1(machine, buffer.baseAddress, buffer.count, &info)
-        }
-        try check(status, "read_display_frame")
+        let copied = try machineOwner.copyFrame()
+        let bytes = copied.bytes
+        let info = copied.info
         guard info.flags & 1 != 0, info.width == 64, info.height == 48, info.stride == 256,
               info.format == 1, info.frame_generation == 1, info.mode_epoch == mode.modeChangeCount else {
             throw InputChannelHostError.setup("headless frame metadata mismatch")
@@ -469,7 +415,9 @@ private final class FirmwareInputOwner {
                 event.abs_y = UInt16(motion.absY)
             }
         }
-        let status = od_input_submit_v1(endpoint, &event)
+        let status: UInt32
+        do { status = try machineOwner.submit(&event) }
+        catch { return .fatal(3) }
         if status == 0 {
             accepted += 1
             if conInProbe, case .usage(let usage) = record { pendingConInDown = usage.down }
@@ -499,12 +447,8 @@ private final class FirmwareInputOwner {
 
     func serviceSafePoint() -> Bool {
         guard machine != 0 else { return false }
-        var result = od_input_run_result_v1()
-        result.abi_version = vmhost_input_abi_version_v1()
-        result.struct_size = vmhost_input_run_result_size_v1()
-        let status = od_input_machine_run_v1(machine, 1024, &result)
-        if status != 0 { fputs("od-vmhost: input-owner safe-point status=\(status)\n", stderr); return false }
-        return true
+        do { _ = try machineOwner.run(instructions: 1024); return true }
+        catch { fputs("od-vmhost: input-owner safe-point error=\(error)\n", stderr); return false }
     }
 
     var conInComplete: Bool {
@@ -517,19 +461,17 @@ private final class FirmwareInputOwner {
             var attempts = 0
             var unbound = false
             while attempts < 256 {
-                let status = od_input_unbind_v1(endpoint)
-                if status == 0 { endpoint = 0; unbound = true; break }
-                if status == 3 { endpoint = 0; break }
+                let status = machineOwner.unbindStatus()
+                if status == UInt32(OD_INPUT_STATUS_OK_V1) { unbound = true; break }
+                if status == 3 { break }
                 if status != 5 { fputs("od-vmhost: input-owner unbind status=\(status)\n", stderr); break }
                 attempts += 1
                 guard serviceSafePoint() else { break }
             }
-            endpoint = 0
             fputs("od-vmhost: input-owner endpoint_unbound=\(unbound)\n", stderr)
         }
-        let status = od_input_machine_destroy_v1(machine)
-        if status != 0 { fputs("od-vmhost: input-owner destroy status=\(status)\n", stderr) }
-        machine = 0
+        do { try machineOwner.destroy() }
+        catch { fputs("od-vmhost: input-owner destroy error=\(error)\n", stderr) }
         fputs("od-vmhost: input-owner summary accepted=\(accepted) focus_lost=\(focusLostAccepted) queue_full_retry=\(queueFullRetries) stale_abs=\(staleAbsolute) wheel_accepted=\(wheelAcceptedSum) unsupported=\(unsupported) absent=\(absent)\n", stderr)
     }
 
@@ -541,7 +483,7 @@ private final class FirmwareInputOwner {
                 var event = od_input_event_v1()
                 event.abi_version = vmhost_input_abi_version_v1(); event.struct_size = 64
                 event.kind = 1; event.usage_page = 7; event.usage = usage; event.value = down ? 1 : 0
-                try check(od_input_submit_v1(endpoint, &event), "prime queue")
+                try check(try machineOwner.submit(&event), "prime queue")
             }
         }
         fputs("od-vmhost: input-owner test queue primed to capacity\n", stderr)
