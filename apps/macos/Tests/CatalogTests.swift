@@ -193,6 +193,95 @@ final class CatalogXCTests: XCTestCase {
         XCTAssertEqual(names(two), ["A.odvm", "B.odvm"])
     }
 
+    func testExplicitRemovalOfUniqueOpaqueBookmarkPreservesOtherData() throws {
+        let bundle = try makeBundle("Gone")
+        let catalog = makeCatalog()
+        catalog.load()
+        let selected = try XCTUnwrap(catalog.entries.first) // copy made before save
+        XCTAssertTrue(try catalog.save())
+        let stored = try indexDictionary()
+        let token = try XCTUnwrap((stored["machines"] as? [[String: Any]])?.first?["bookmark"] as? Data)
+        let unrelated: [String: Any] = ["bookmark": Data([1, 2, 3]), "future": "keep"]
+        try writeRawIndex(["schema_version": 1, "machines": [["bookmark": token, "unknown": 42], unrelated], "futureRoot": "keep"])
+        try FileManager.default.removeItem(at: bundle)
+        var called = false
+        XCTAssertThrowsError(try catalog.remove(selected, deleteFiles: true) { called = true }) {
+            XCTAssertEqual($0 as? CatalogError, .unresolvedBookmarkFiles)
+        }
+        XCTAssertFalse(called)
+        XCTAssertTrue(try catalog.remove(selected))
+        let after = try indexDictionary()
+        XCTAssertEqual(after["futureRoot"] as? String, "keep")
+        let machines = try XCTUnwrap(after["machines"] as? [[String: Any]])
+        XCTAssertEqual(machines.count, 1)
+        XCTAssertEqual(machines.first?["future"] as? String, "keep")
+        XCTAssertEqual(machines.first?["bookmark"] as? Data, Data([1, 2, 3]))
+    }
+
+    func testRenewedBookmarkUpdatesOriginalSelectionAfterSuccessfulWrite() throws {
+        let bundle = try makeBundle("Renew")
+        let catalog = makeCatalog()
+        catalog.load()
+        XCTAssertTrue(try catalog.save())
+        let selected = try XCTUnwrap(catalog.entries.first)
+        let original = try XCTUnwrap(selected.bookmarkOrigin.bytes)
+        // Model the result of resolving a stale bookmark: preserve the source token and replace the bytes to write.
+        var renewed = selected
+        let renewedBytes = try bundle.bookmarkData(options: [.minimalBookmark], includingResourceValuesForKeys: nil, relativeTo: nil)
+        XCTAssertNotEqual(original, renewedBytes)
+        renewed.bookmark = renewedBytes
+        catalog.slots = [.entry(renewed)]
+        try FileManager.default.removeItem(at: indexURL)
+        XCTAssertTrue(try catalog.save())
+        XCTAssertEqual(selected.bookmarkOrigin.bytes, renewedBytes)
+        XCTAssertFalse(original.isEmpty)
+        try FileManager.default.removeItem(at: bundle)
+        XCTAssertTrue(try catalog.remove(selected))
+        XCTAssertEqual((try indexDictionary()["machines"] as? [Any])?.count, 0)
+    }
+
+    func testOriginStaysUnchangedWhenAtomicReplacementFails() throws {
+        let bundle = try makeBundle("Fault")
+        let catalog = makeCatalog()
+        catalog.load()
+        XCTAssertTrue(try catalog.save())
+        let selected = try XCTUnwrap(catalog.entries.first)
+        let original = try XCTUnwrap(selected.bookmarkOrigin.bytes)
+        let renewedBytes = try bundle.bookmarkData(options: [.minimalBookmark], includingResourceValuesForKeys: nil, relativeTo: nil)
+        XCTAssertNotEqual(original, renewedBytes)
+        var renewed = selected
+        renewed.bookmark = renewedBytes
+        catalog.slots = [.entry(renewed)]
+        try FileManager.default.removeItem(at: indexURL)
+        AtomicReplace.fault = .beforeRename
+        XCTAssertThrowsError(try catalog.save()) { XCTAssertEqual($0 as? CatalogError, .io(EIO)) }
+        AtomicReplace.fault = nil
+        XCTAssertEqual(selected.bookmarkOrigin.bytes, original)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: indexURL.path))
+        XCTAssertTrue(try catalog.save())
+        XCTAssertEqual(selected.bookmarkOrigin.bytes, renewedBytes)
+    }
+
+    func testOpaqueRemovalRejectsDuplicateOrChangedBookmark() throws {
+        let bundle = try makeBundle("Gone")
+        let catalog = makeCatalog()
+        catalog.load()
+        let selected = try XCTUnwrap(catalog.entries.first)
+        XCTAssertTrue(try catalog.save())
+        let token = try XCTUnwrap((try indexDictionary()["machines"] as? [[String: Any]])?.first?["bookmark"] as? Data)
+        try FileManager.default.removeItem(at: bundle)
+        for records in [[["bookmark": token], ["bookmark": token]], [["bookmark": Data([9, 8, 7])]]] {
+            try writeRawIndex(["schema_version": 1, "machines": records])
+            let before = try Data(contentsOf: indexURL)
+            XCTAssertThrowsError(try catalog.remove(selected)) { XCTAssertEqual($0 as? CatalogError, .notFound(selected.id)) }
+            XCTAssertEqual(try Data(contentsOf: indexURL), before)
+            XCTAssertEqual(catalog.entries.count, 1)
+        }
+        try FileManager.default.removeItem(at: indexURL)
+        XCTAssertThrowsError(try catalog.remove(selected)) { XCTAssertEqual($0 as? CatalogError, .notFound(selected.id)) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: indexURL.path))
+    }
+
     // MARK: atomic write (8 item 2, 5.2)
 
     func testIndexWriteIsAtomicAndLeavesNoTemporaryFile() throws {

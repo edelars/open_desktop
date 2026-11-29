@@ -849,7 +849,7 @@ final class LibraryModelXCTests: XCTestCase {
         XCTAssertNoThrow(try LibraryModel.removeBundleFiles(at: root.appendingPathComponent("Nowhere.odvm")))
     }
 
-    func testDeleteAfterBundleDisappearsKeepsUnresolvableBookmark() throws {
+    func testDeleteAfterBundleDisappearsRequiresListOnly() throws {
         let bundle = try makeBundle("Disappeared")
         let model = makeModel()
         model.load()
@@ -858,11 +858,40 @@ final class LibraryModelXCTests: XCTestCase {
         try FileManager.default.removeItem(at: bundle)
 
         XCTAssertThrowsError(try model.delete(machine, deleteFiles: true)) {
-            XCTAssertEqual($0 as? CatalogError, .notFound(machine.id))
+            XCTAssertEqual($0 as? CatalogError, .unresolvedBookmarkFiles)
         }
         XCTAssertEqual(model.machines.map(\.id), [machine.id])
         let persisted = try PropertyListSerialization.propertyList(from: Data(contentsOf: indexURL), options: [], format: nil) as! [String: Any]
         XCTAssertEqual((persisted["machines"] as? [Any])?.count, 1)
+        try model.delete(machine, deleteFiles: false)
+        XCTAssertTrue(model.machines.isEmpty)
+        let after = try PropertyListSerialization.propertyList(from: Data(contentsOf: indexURL), options: [], format: nil) as! [String: Any]
+        XCTAssertEqual((after["machines"] as? [Any])?.count, 0)
+    }
+
+    func testRefreshKeepsDisplayedOriginConnectedAcrossBookmarkRenewal() throws {
+        let bundle = try makeBundle("RenewAfterRefresh")
+        let model = makeModel()
+        model.load()
+        XCTAssertTrue(try model.catalog.save())
+        let machine = try XCTUnwrap(model.machines.first)
+        let original = try XCTUnwrap(machine.entry.bookmarkOrigin.bytes)
+        model.refresh()
+        XCTAssertTrue(try XCTUnwrap(model.machines.first) === machine, "refresh reuses the displayed controller")
+        var renewed = try XCTUnwrap(model.catalog.entries.first)
+        let renewedBytes = try bundle.bookmarkData(options: [.minimalBookmark], includingResourceValuesForKeys: nil, relativeTo: nil)
+        XCTAssertNotEqual(original, renewedBytes)
+        // Model a successful stale-bookmark renewal with distinct valid bytes.
+        renewed.bookmark = renewedBytes
+        model.catalog.slots = [.entry(renewed)]
+        try FileManager.default.removeItem(at: indexURL)
+        XCTAssertTrue(try model.catalog.save())
+        XCTAssertEqual(machine.entry.bookmarkOrigin.bytes, renewedBytes)
+        try FileManager.default.removeItem(at: bundle)
+        try model.delete(machine, deleteFiles: false)
+        XCTAssertTrue(model.machines.isEmpty)
+        let root = try PropertyListSerialization.propertyList(from: Data(contentsOf: indexURL), options: [], format: nil) as! [String: Any]
+        XCTAssertEqual((root["machines"] as? [Any])?.count, 0)
     }
 
     func testFileSystemErrorsAreInRussianWithTheCodeOnlyInTheDetails() {

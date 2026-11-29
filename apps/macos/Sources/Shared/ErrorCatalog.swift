@@ -86,6 +86,7 @@ public enum LibraryIssue: CaseIterable, Equatable {
     case entryLimitReached
     case indexTooLarge
     case entryNotFound
+    case unresolvedBookmarkFiles
     case indexWriteFailed
     case indexNotSaved
     case indexCorrupt
@@ -116,6 +117,7 @@ public enum LibraryIssue: CaseIterable, Equatable {
         case .limitReached: self = .entryLimitReached
         case .indexTooLarge: self = .indexTooLarge
         case .notFound: self = .entryNotFound
+        case .unresolvedBookmarkFiles: self = .unresolvedBookmarkFiles
         case .io: self = .indexWriteFailed
         }
     }
@@ -492,6 +494,10 @@ public enum ErrorCatalog {
             return make("entry_not_found", "Записи нет в списке",
                         "Этой машины уже нет в списке; менять ничего не нужно.",
                         "Обновите список.", .info)
+        case .unresolvedBookmarkFiles:
+            return make("unresolved_bookmark_files", "Не удалось подтвердить каталог машины",
+                        "Файлы не удалены: сохранённая ссылка на каталог больше не разрешается.",
+                        "Чтобы убрать запись из списка, отключите удаление файлов с диска.", .warning, details: false)
         case .indexWriteFailed:
             return make("index_write_failed", "Не удалось записать список машин",
                         "Файл списка машин не записан. Каталоги машин не затронуты.",

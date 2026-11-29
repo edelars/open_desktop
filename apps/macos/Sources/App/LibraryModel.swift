@@ -87,7 +87,7 @@ struct LibraryFailure: Equatable {
             switch error {
             case .notADirectory(let path), .notFound(let path):
                 presentation = .library(LibraryIssue(error), technical: "Путь: \(path)")
-            case .limitReached, .indexTooLarge:
+            case .limitReached, .indexTooLarge, .unresolvedBookmarkFiles:
                 presentation = .library(LibraryIssue(error))
             case .io(let code):
                 presentation = .library(LibraryIssue(error), technical: BundleRemovalError.io(code).details)
@@ -310,7 +310,7 @@ final class LibraryModel: ObservableObject {
         var filesDeleted = false
         var indexFailure: Error?
         do {
-            persisted = try catalog.remove(machine.entry) {
+            persisted = try catalog.remove(machine.entry, deleteFiles: deleteFiles) {
                 if deleteFiles {
                     try Self.removeBundleFiles(at: machine.entry.bundleURL)
                     filesDeleted = true
