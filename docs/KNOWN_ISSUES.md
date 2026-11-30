@@ -8290,6 +8290,8 @@ LinuxDirect с двумя vCPU, принятым RAW и seed `24301` запус�
 <a id="issue-727"></a>
 ### ISSUE-727 — Stage3 vmhost-process harness не собирает текущий VMHost
 
+**Повторный аудит 2026-11-30:** реальный suite снова собрал изолированный release `od-host` и остановился на тех же 10 definitions до линковки. Добавление владельцев этих definitions и их ближайших VMHost зависимостей к сгенерированной команде упёрлось в `no such module ODHostABI`; текущие исходники также требуют ODShared/ODAtomics. Обычная SwiftPM-сборка использует другой путь Rust staticlib и не воспроизводит специальный admission-failure bridge; module-aware решение должно сохранить и проверить обе гарантии. [Воспроизведение и границы](reports/data/stage11/issue-727-closure-audit-2026-11-30.txt). ISSUE-727 остаётся открытым.
+
 - **Дата и компонент:** 2026-11-30, `tests/cpu/stage3_harness.py`, `process_compile_vmhost`.
 - **Основание:** настоящий `--suite vmhost-process` собрал свежую release `od-host`, но Swift compilation остановилась на отсутствующих definitions `IOSurfaceBrokerMode`, `IOSurfaceBrokerClient`, `IOSurfaceRevocationFixture`, `IOSurfaceTransferFixture`, `IOSurfaceFrameFixture`, `IOSurfaceGPUFixture`, `DisplayFrameBenchmark`, `DisplayFrameBenchmarkOptions`, `InputOwnerSmoke` и `InputOwnerSmokeOptions`. Повтор актуальной команды после добавления AudioToolbox дал те же ошибки до линковки. [Audit](reports/data/stage11/issue-651-harness-audit-2026-11-30.txt).
 - **Последствия и статус:** полный vmhost-process suite не проверен. Старый прямой `swiftc` source list не отражает текущие исходники и SwiftPM/C modules (`ODShared`, `ODHostABI`, `ODAtomics`); одного framework-флага недостаточно. Это отдельная открытая проблема от исправленного linker failure fault helper.
