@@ -9,6 +9,8 @@
 
 Permit a private, explicitly opt-in IOSurface transfer proof over the authenticated app → bundled VMHost XPC connection established by B1–B3. This is a bounded experiment, not selection of the IOSurface B path; the ODFT production path remains unchanged. The isolated system harness proved per-user launchd broker bootstrap, anonymous XPC endpoint relay, XPC Mach-send transfer, receiver IOSurface lookup, matching cross-process pixels over two generations, and reference/right lifetime. It did not exercise the existing app → VMHost process model, renderer or PRESENT/RELEASE path. It produced no valid B measurement, so no A/B conclusion is recorded.
 
+The proposed next C2 experiment is limited to one fixed-mode screen, one guest owner, two CPU-accessed surfaces, and bounded token-matched PRESENT/RELEASE; its [normative contract](../../protocols/control/IOSURFACE_FRAME_TRANSPORT_V1.md) is not evidence of an implementation. This does not authorize a Metal renderer, actual window presentation, resize, multi-screen support or A/B before their separate requirements are met.
+
 Selection remains deferred, not a finding that cross-process IOSurface is impossible. Revisit selection after the app/VMHost frame protocol and presentation lifecycle are implemented and measured against ODFT.
 
 ## Evidence and constraints
