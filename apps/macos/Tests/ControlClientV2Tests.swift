@@ -457,8 +457,10 @@ final class ControlClientV2XCTests: XCTestCase {
         guard case .error(let report, let id)? = actions.events.first else { return XCTFail("expected an error event") }
         XCTAssertEqual(id, start)
         XCTAssertEqual(report.code, ControlV2ErrorCode.notConfigured.rawValue)
-        guard case .failure(.refused(let refused)) = actions.completions[0].1 else { return XCTFail("expected refused") }
+        XCTAssertEqual(actions.completions.count, 1)
+        guard case .failure(.refused(let refused, let requestID)) = actions.completions[0].1 else { return XCTFail("expected refused") }
         XCTAssertEqual(refused, report)
+        XCTAssertEqual(requestID, start)
         XCTAssertTrue(core.pending.isEmpty)
         // An error that no request caused (id 0) is only an event; a fatal one says that the VMHost is going away.
         let unsolicited = core.ingest(errorFrame(.hostFailure, kind: nil, id: 0, fatal: true, state: .failed).encoded())
@@ -614,7 +616,7 @@ final class ControlClientV2XCTests: XCTestCase {
                     callback(result)
                 }
             }
-            guard case .failure(.refused(let report))? = shutdownResult else {
+            guard case .failure(.refused(let report, _))? = shutdownResult else {
                 return XCTFail("expected SHUTDOWN refusal for code \(code.rawValue), got \(String(describing: shutdownResult))")
             }
             XCTAssertEqual(report.code, code.rawValue)
@@ -672,7 +674,8 @@ final class ControlClientV2XCTests: XCTestCase {
         }
         XCTAssertTrue(rig.log.wait { $0.contains(.ready) })
         let result = reply { rig.client.start(completion: $0) }
-        guard case .failure(.refused(let report))? = result else { return XCTFail("expected refused, got \(String(describing: result))") }
+        guard case .failure(.refused(let report, let requestID))? = result else { return XCTFail("expected refused, got \(String(describing: result))") }
+        XCTAssertEqual(requestID, 1)
         XCTAssertEqual(report.code, ControlV2ErrorCode.notConfigured.rawValue)
         XCTAssertEqual(report.failedKind, ControlV2Kind.start.rawValue)
         XCTAssertTrue(rig.log.wait { $0.contains { if case .error(_, 1) = $0 { return true } else { return false } } })
@@ -680,6 +683,41 @@ final class ControlClientV2XCTests: XCTestCase {
         _ = reply { rig.client.query(completion: $0) }
         XCTAssertEqual(rig.host.received.last?.frame.requestID, 2)
         rig.client.terminate()
+    }
+
+    func testTwoRefusalsKeepTheirOwnIDsDespiteUnmatchedErrors() throws {
+        let rig = try makeRig { host, request in
+            host.send(errorFrame(.notConfigured, kind: request.frame.kind, id: 0))
+            host.send(errorFrame(.notConfigured, kind: request.frame.kind, id: 999))
+            host.send(errorFrame(.notConfigured, kind: request.frame.kind, id: request.frame.requestID))
+        }
+        XCTAssertTrue(rig.log.wait { $0.contains(.ready) })
+        for expected: UInt32 in [1, 2] {
+            let result = reply { rig.client.start(completion: $0) }
+            guard case .failure(.refused(let report, let requestID))? = result else { return XCTFail("expected matched refusal") }
+            XCTAssertEqual(report.code, ControlV2ErrorCode.notConfigured.rawValue)
+            XCTAssertEqual(requestID, expected)
+        }
+        XCTAssertEqual(rig.host.received.map(\.frame.requestID), [0, 1, 2])
+        XCTAssertTrue(rig.log.wait { events in
+            [UInt32(0), 999, 1, 2].allSatisfy { wanted in
+                events.contains { if case .error(_, let id) = $0 { return id == wanted } else { return false } }
+            }
+        })
+        rig.client.terminate()
+    }
+
+    func testTruncatedErrorCannotAttachAnIDToARefusal() throws {
+        let rig = try makeRig { host, request in
+            let encoded = errorFrame(.notConfigured, kind: request.frame.kind, id: request.frame.requestID).encoded()
+            host.sendRaw(Array(encoded.dropLast(4)))
+            host.close()
+        }
+        XCTAssertTrue(rig.log.wait { $0.contains(.ready) })
+        let result = reply { rig.client.start(completion: $0) }
+        XCTAssertEqual(result, .failure(.connectionClosed))
+        XCTAssertTrue(rig.log.wait { $0.contains { if case .protocolViolation = $0 { return true } else { return false } } })
+        XCTAssertFalse(rig.log.events.contains { if case .error = $0 { return true } else { return false } })
     }
 
     func testASecondRequestWhileOneIsInFlightIsRefusedLocally() throws {
@@ -1038,7 +1076,7 @@ final class ControlClientV2XCTests: XCTestCase {
 private extension Optional where Wrapped == Result<ControlV2Reply, ControlClientError> {
     /// The `ERROR` code of a refusal, nil for anything else.
     var flatMapError: UInt32? {
-        if case .failure(.refused(let report))? = self { return report.code }
+        if case .failure(.refused(let report, _))? = self { return report.code }
         return nil
     }
 }

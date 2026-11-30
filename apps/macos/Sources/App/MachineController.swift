@@ -369,7 +369,7 @@ final class MachineController: ObservableObject, Identifiable {
 
     /// What the details of an error of this machine need besides the error: the bundle (the log is in it) and the request, when known.
     private func errorContext(requestID: UInt32? = nil) -> ErrorContext {
-        ErrorContext(requestID: requestID, bundleURL: entry.bundleURL)
+        ErrorContext(requestID: requestID == 0 ? nil : requestID, bundleURL: entry.bundleURL)
     }
 
     // MARK: actions
@@ -619,8 +619,8 @@ final class MachineController: ObservableObject, Identifiable {
                 self.lastQueryText = "VMHost по запросу: \(name)"
             case .success(.ack):
                 self.lastQueryText = nil
-            case .failure(.refused(let report)):
-                self.notice = .refused(report, operation: "Обновление", context: self.errorContext())
+            case .failure(.refused(let report, let requestID)):
+                self.notice = .refused(report, operation: "Обновление", context: self.errorContext(requestID: requestID))
             case .failure:
                 break // the connection ended: `exited` follows and says why
             }
@@ -639,10 +639,10 @@ final class MachineController: ObservableObject, Identifiable {
         body { [weak self] result in
             guard let self, self.generation == current else { return }
             self.requestInFlight = false
-            if case .failure(.refused(let report)) = result {
+            if case .failure(.refused(let report, let requestID)) = result {
                 if isStop { self.endRequested = false } // the process was not asked to end after all
                 // The state does not change by a refusal (7.2): the row stays what the last event made it.
-                let line = MachineNotice.refused(report, operation: operation, context: self.errorContext())
+                let line = MachineNotice.refused(report, operation: operation, context: self.errorContext(requestID: requestID))
                 if let onRefusal { onRefusal(line, report) } else { self.notice = line }
             }
             // `connectionClosed` and the like: the process is going away, `exited` follows with the real reason.
@@ -790,8 +790,8 @@ final class MachineController: ObservableObject, Identifiable {
 
     private func startSequenceFailed(_ error: ControlClientError, session: MachineSession) {
         switch error {
-        case .refused(let report):
-            notice = .startFailed(ErrorPresentation.control(report, context: errorContext()), explainsExit: true)
+        case .refused(let report, let requestID):
+            notice = .startFailed(ErrorPresentation.control(report, context: errorContext(requestID: requestID)), explainsExit: true)
             guard !report.fatal else { return } // the VMHost closes the connection itself
             let current = generation
             requestInFlight = true

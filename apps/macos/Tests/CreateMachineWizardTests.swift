@@ -243,13 +243,15 @@ final class CreateMachineWizardXCTests: XCTestCase {
         let plan = try makePlan(name: "Dup", disk: true)
         let session = FakeCreationSession()
         let report = ControlV2ErrorReport(code: .diskExists, failedKind: UInt16(ControlV2Kind.prepareDisk.rawValue), state: ControlV2State.stopped.rawValue)
-        session.onPrepare = { _ in .failure(.refused(report)) }
+        session.onPrepare = { _ in .failure(.refused(report, requestID: 42)) }
         let executor = fakeExecutor(plan: plan, session: session)
         executor.start()
         waitUntil("the end of the creation") { isFinished(executor) }
         guard case .failed(let failure) = executor.phase else { return XCTFail("\(executor.phase)") }
         XCTAssertEqual(failure.step, .prepareDisk)
         XCTAssertEqual(failure.headline, "Не удалось создать машину: диск с таким именем уже есть.")
+        XCTAssertTrue(failure.details?.contains("Запрос: 42") ?? false)
+        XCTAssertFalse(failure.headline.contains("42"))
         XCTAssertEqual(session.calls, ["configure", "prepare", "stop"], "the session is closed with STOP after a refusal")
         XCTAssertTrue(failure.canRollback)
         XCTAssertEqual(executor.createdDirectories.count, 1 + CreateMachineExecutor.subdirectories.count)

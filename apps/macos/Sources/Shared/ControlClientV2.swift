@@ -50,7 +50,7 @@ public enum ControlClientError: Error, Equatable, CustomStringConvertible {
     case requestInFlight
     case connectionClosed
     /// The VMHost answered with `ERROR` (not fatal for the connection unless `report.fatal`).
-    case refused(ControlV2ErrorReport)
+    case refused(ControlV2ErrorReport, requestID: UInt32? = nil)
     case protocolViolation(String)
     case io(Int32)
     case invalidArgument(String)
@@ -62,7 +62,7 @@ public enum ControlClientError: Error, Equatable, CustomStringConvertible {
         case .notReady: return "control v2: not ready"
         case .requestInFlight: return "control v2: another request is in flight"
         case .connectionClosed: return "control v2: connection closed"
-        case .refused(let report): return "control v2: refused with code \(report.code)"
+        case .refused(let report, _): return "control v2: refused with code \(report.code)"
         case .protocolViolation(let text): return "control v2: protocol violation (\(text))"
         case .io(let code): return "control v2: I/O error \(code)"
         case .invalidArgument(let text): return "control v2: invalid argument (\(text))"
@@ -354,7 +354,7 @@ struct ControlV2ClientCore {
             actions.append(.event(.error(report, requestID: requestID)))
             if pending[requestID] != nil {
                 pending[requestID] = nil
-                actions.append(.complete(requestID: requestID, .failure(.refused(report))))
+                actions.append(.complete(requestID: requestID, .failure(.refused(report, requestID: requestID))))
             }
         }
         return nil

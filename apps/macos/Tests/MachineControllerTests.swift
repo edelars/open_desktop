@@ -280,11 +280,22 @@ final class MachineControllerXCTests: XCTestCase {
         machine.pause()
         let report = ControlV2ErrorReport(code: ControlV2ErrorCode.pauseTimeout.rawValue, failedKind: ControlV2Kind.pause.rawValue, state: ControlV2State.running.rawValue)
         launcher.emit(.error(report, requestID: 3)) // the same ERROR reaches the event stream: the completion handles it
-        launcher.session.complete(.pause, .failure(.refused(report)))
+        launcher.session.complete(.pause, .failure(.refused(report, requestID: 3)))
         XCTAssertEqual(machine.runState, .running, "7.2: `pause_timeout` leaves `running`")
         XCTAssertEqual(machine.allowedActions, [.pause, .stop])
         XCTAssertEqual(machine.notice?.text, "Пауза: машина не успела приостановиться.")
         XCTAssertEqual(machine.notice?.details?.contains("pause_timeout (10)"), true)
+        XCTAssertEqual(machine.notice?.details?.contains("Запрос: 3"), true)
+        XCTAssertFalse(machine.notice?.text.contains("3") ?? true, "request ID belongs in details only")
+        machine.pause()
+        launcher.session.complete(.pause, .failure(.refused(report, requestID: 9)))
+        XCTAssertEqual(machine.notice?.details?.contains("Запрос: 9"), true)
+        XCTAssertFalse(machine.notice?.details?.contains("Запрос: 3") ?? true)
+        machine.pause()
+        launcher.session.complete(.pause, .failure(.refused(report, requestID: 0)))
+        XCTAssertTrue(machine.notice?.details?.contains("Запрос: не определён") ?? false)
+        launcher.emit(.error(report, requestID: 0))
+        XCTAssertTrue(machine.notice?.details?.contains("Запрос: не определён") ?? false)
     }
 
     func testUnexpectedExitMakesItsReasonTheHeadlineNotTheEarlierRefusal() {
@@ -464,15 +475,27 @@ final class MachineControllerXCTests: XCTestCase {
         machine.start()
         launcher.emit(.ready)
         let report = ControlV2ErrorReport(code: ControlV2ErrorCode.invalidConfig.rawValue, failedKind: ControlV2Kind.configure.rawValue, state: ControlV2State.stopped.rawValue)
-        launcher.session.complete(.configure, .failure(.refused(report)))
+        launcher.session.complete(.configure, .failure(.refused(report, requestID: 12)))
         XCTAssertEqual(launcher.session.calls, [.configure, .stop], "STOP is valid in `stopped` and ends the process")
         XCTAssertEqual(machine.runState, .starting)
         XCTAssertEqual(machine.notice?.text.hasPrefix("Не удалось запустить:"), true)
+        XCTAssertTrue(machine.notice?.details?.contains("Запрос: 12") ?? false)
         launcher.session.ack(.stop, kind: .stop, state: .stopped)
         launcher.emit(exitEvent(.exited(0)))
         XCTAssertEqual(machine.runState, .stopped)
         XCTAssertNotNil(machine.notice, "a normal end does not erase the reason")
         XCTAssertEqual(machine.allowedActions, [.start, .delete])
+    }
+
+    func testRefusedRefreshIncludesItsRequestID() {
+        let launcher = FakeLauncher()
+        let machine = makeController(launcher)
+        runToRunning(machine, launcher)
+        machine.refresh()
+        let report = ControlV2ErrorReport(code: .invalidArgument, failedKind: ControlV2Kind.query.rawValue,
+                                          state: ControlV2State.running.rawValue)
+        launcher.session.complete(.query, .failure(.refused(report, requestID: 41)))
+        XCTAssertTrue(machine.notice?.details?.contains("Запрос: 41") ?? false)
     }
 
     func testRefusedStartClosesTheSessionToo() {

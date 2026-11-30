@@ -81,7 +81,7 @@ struct RunReporter {
 /// The failure for an answer that was not `ok`.
 func failure(of error: ControlClientError, session: HostSession) -> CLIFailure {
     switch error {
-    case .refused(let report):
+    case .refused(let report, _):
         return CLIFailure.control(report)
     case .connectionClosed:
         if let text = session.protocolViolationText {

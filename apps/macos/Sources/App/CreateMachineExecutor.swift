@@ -158,7 +158,7 @@ final class CreateMachineExecutor: ObservableObject {
     }
 
     private func errorContext(requestID: UInt32? = nil) -> ErrorContext {
-        ErrorContext(requestID: requestID, bundleURL: plan.bundleURL)
+        ErrorContext(requestID: requestID == 0 ? nil : requestID, bundleURL: plan.bundleURL)
     }
 
     // MARK: steps 1 and 2
@@ -311,8 +311,8 @@ final class CreateMachineExecutor: ObservableObject {
         switch error {
         case .connectionClosed:
             return // `exited` follows and says why
-        case .refused(let report):
-            pendingFailure = pendingFailure ?? failure(step, ErrorPresentation.control(report, context: errorContext()))
+        case .refused(let report, let requestID):
+            pendingFailure = pendingFailure ?? failure(step, ErrorPresentation.control(report, context: errorContext(requestID: requestID)))
             if report.fatal { return } // the VMHost closes the connection itself
             if step == .stop {
                 session.terminateSession()
