@@ -532,7 +532,7 @@ _Не начата. Раздел заполняется вместе с зада
 
 ### S11-26. Общие папки: контракт и host-сервис с защитой корня
 
-**Проект квоты/роста, 2026-11-30.** [ADR-0025](../decisions/ADR-0025-shared-folder-growth-quota.md) предлагает варианты для будущей версии и перечисляет решения владельца, без изменения v1 и runtime-подтверждения квот. HFS+ evidence ниже относится только к существующим host-тестам; S11-26 и ISSUE-656 остаются открытыми.
+**Проект квоты/роста, 2026-11-30.** [ADR-0025](../decisions/ADR-0025-shared-folder-growth-quota.md) фиксирует выбранную владельцем per-share область бюджета будущей версии и перечисляет остальные решения владельца, без изменения v1 и runtime-подтверждения квот. HFS+ evidence ниже относится только к существующим host-тестам; S11-26 и ISSUE-656 остаются открытыми.
 
 **HFS+ evidence, 2026-11-29.** На временном Journaled HFS+ с `fpathconf` case-sensitive=0 и case-preserving=1 существующие `shared_folders::tests` прошли: 38 passed, 0 failed, 1 ignored (opt-in benchmark). Внешний sentinel сохранил SHA-256, том успешно снят. `cargo fmt -p od-host -- --check` и `cargo check -p od-host --all-targets --offline` прошли. [Команды, конфигурация и raw output](data/stage11/s11-26-hfs-case-insensitive-2026-11-29.txt). AF_UNIX subcase условен при EPERM и не подтверждён захваченным выводом. Нативный `DT_UNKNOWN`, другие не-APFS и сетевые тома, guest integration и выбор владельца для case-sensitive тома остаются открытыми; это не приёмка S11-26.
 
