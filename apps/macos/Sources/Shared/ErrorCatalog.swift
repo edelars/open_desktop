@@ -62,6 +62,8 @@ public enum ClientIssue: CaseIterable, Equatable {
     case protocolViolation
     /// Request IDs are used up (section 5): a new process is needed.
     case requestIDsExhausted
+    /// The creation helper did not answer or exit within the local wizard deadline.
+    case creationTimeout
     /// An error of the client itself (`io`, `invalidArgument`): a defect of the application, not of the machine.
     case internalFailure
 
@@ -460,6 +462,10 @@ public enum ErrorCatalog {
             return make("request_ids_exhausted", "Исчерпан счётчик запросов",
                         "К этому процессу машины отправлено максимально возможное число запросов.",
                         "Остановите машину и запустите её заново.", .warning)
+        case .creationTimeout:
+            return make("creation_timeout", "Процесс создания машины не ответил вовремя",
+                        "Приложение прекратило ожидание; состояние файлов машины может быть неизвестно.",
+                        "Проверьте состояние процесса и файлов машины перед следующими действиями.", .error)
         case .internalFailure:
             return make("internal", "Внутренняя ошибка приложения",
                         "Приложение не смогло выполнить обмен с процессом машины. Это не ошибка гостевой системы.",

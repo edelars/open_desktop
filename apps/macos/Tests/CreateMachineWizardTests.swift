@@ -48,6 +48,36 @@ private final class FakeCreationSession: CreationSession {
     }
 }
 
+private final class CreationTestClock {
+    var time: UInt64 = 0
+    var scheduled: [(UInt64, () -> Void)] = []
+    func schedule(_ delay: TimeInterval, _ action: @escaping () -> Void) {
+        scheduled.append((time + UInt64(delay * 1_000_000_000), action))
+    }
+    func advance(_ seconds: TimeInterval) {
+        time += UInt64(seconds * 1_000_000_000)
+        while let index = scheduled.indices.filter({ scheduled[$0].0 <= time }).min(by: { scheduled[$0].0 < scheduled[$1].0 }) {
+            let action = scheduled.remove(at: index).1; action()
+        }
+    }
+}
+
+private final class DeferredCreationSession: CreationSession {
+    var handler: ControlClientV2.EventHandler = { _ in }
+    var configure: ControlClientV2.Completion?
+    var prepare: ControlClientV2.Completion?
+    var stop: ControlClientV2.Completion?
+    var calls: [String] = []
+    func requestConfigure(_ value: ControlV2Configure, completion: @escaping ControlClientV2.Completion) { calls.append("configure"); configure = completion }
+    func requestPrepareDisk(_ value: ControlV2PrepareDisk, completion: @escaping ControlClientV2.Completion) { calls.append("prepare"); prepare = completion }
+    func requestStop(completion: @escaping ControlClientV2.Completion) { calls.append("stop"); stop = completion }
+    func terminateSession() { calls.append("terminate") }
+    func success(_ kind: ControlV2Kind) -> Result<ControlV2Reply, ControlClientError> {
+        .success(.ack(ControlV2Ack(ackedKind: kind.rawValue, state: ControlV2State.stopped.rawValue)))
+    }
+    func exited() { handler(.exited(ControlClientExit(termination: .signaled(SIGKILL), startRejection: nil))) }
+}
+
 final class CreateMachineWizardXCTests: XCTestCase {
     private var root: URL!
     private var library: URL!
@@ -99,6 +129,143 @@ final class CreateMachineWizardXCTests: XCTestCase {
             DispatchQueue.main.async { handler(.ready) }
             return session
         }
+    }
+
+    private func deferredExecutor(name: String) throws -> (CreateMachineExecutor, DeferredCreationSession, CreationTestClock, URL) {
+        let plan = try makePlan(name: name, disk: true)
+        let session = DeferredCreationSession(); let clock = CreationTestClock()
+        let location = VMHostLocation(url: URL(fileURLWithPath: "/fake/od-vmhost"), source: .argument, isExecutable: true)
+        let policy = CreationDeadlinePolicy(ready: 1, configure: 1, prepareDisk: 1, stop: 1, exit: 1, reap: 1)
+        let executor = CreateMachineExecutor(plan: plan, vmhost: location, launcher: { _, handler in
+            session.handler = handler; return session
+        }, availableSpace: { _ in 100 << 30 }, deadlinePolicy: policy, now: { clock.time }, schedule: clock.schedule)
+        executor.start()
+        return (executor, session, clock, plan.bundleURL)
+    }
+
+    func testDefaultCreationDeadlinePolicy() {
+        let policy = CreationDeadlinePolicy()
+        XCTAssertEqual(policy.ready, 15); XCTAssertEqual(policy.configure, 10); XCTAssertEqual(policy.prepareDisk, 120)
+        XCTAssertEqual(policy.stop, 5); XCTAssertEqual(policy.exit, 5); XCTAssertEqual(policy.reap, 5)
+    }
+
+    func testEachHelperDeadlineRejectsLateRepliesAndWaitsForExit() throws {
+        for step in 0...4 {
+            let (executor, session, clock, bundle) = try deferredExecutor(name: "Timeout\(step)")
+            if step >= 1 { session.handler(.ready) }
+            if step >= 2 { session.configure?(session.success(.configure)) }
+            if step >= 3 { session.prepare?(session.success(.prepareDisk)) }
+            if step >= 4 { session.stop?(session.success(.stop)) }
+            let before = session.calls
+            clock.advance(1)
+            XCTAssertEqual(session.calls, before + ["terminate"], "step \(step)")
+            XCTAssertTrue(executor.isRunning, "wait for actual exit before offering rollback")
+            session.handler(.ready)
+            session.configure?(session.success(.configure)); session.prepare?(session.success(.prepareDisk)); session.stop?(session.success(.stop))
+            session.handler(.progress(requestKind: UInt32(ControlV2Kind.prepareDisk.rawValue), completed: 1, total: 1))
+            XCTAssertEqual(session.calls, before + ["terminate"], "late events cannot advance")
+            XCTAssertNil(executor.progress)
+            XCTAssertFalse(exists(bundle.appendingPathComponent("config.plist")))
+            session.exited()
+            guard case .failed(let failure) = executor.phase else { return XCTFail("timeout should be preserved") }
+            XCTAssertTrue(failure.headline.contains("не ответил вовремя"))
+            XCTAssertTrue(failure.canRollback)
+            clock.advance(10)
+            XCTAssertEqual(session.calls, before + ["terminate"], "stale timers cannot terminate twice")
+        }
+    }
+
+    func testReapDeadlineDisablesRollbackAndLateExitCannotChangeFailure() throws {
+        let (executor, session, clock, bundle) = try deferredExecutor(name: "NoReap")
+        clock.advance(1); clock.advance(1)
+        guard case .failed(let failure) = executor.phase else { return XCTFail("bounded cleanup failure") }
+        XCTAssertFalse(failure.canRollback)
+        XCTAssertTrue(failure.details?.contains("Завершение процесса ещё не подтверждено") ?? false)
+        XCTAssertEqual(executor.rollback(), .notAllowed)
+        XCTAssertFalse(exists(bundle.appendingPathComponent("config.plist")))
+        session.exited(); XCTAssertEqual(executor.phase, .failed(failure))
+        XCTAssertEqual(session.calls, ["terminate"])
+    }
+
+    func testUnavailableExitDoesNotAuthorizeRollback() throws {
+        let (executor, session, clock, _) = try deferredExecutor(name: "UnavailableExit")
+        clock.advance(1)
+        session.handler(.exited(ControlClientExit(termination: .unavailable, startRejection: nil)))
+        guard case .failed(let failure) = executor.phase else { return XCTFail("expected timeout failure") }
+        XCTAssertFalse(failure.canRollback)
+        XCTAssertEqual(executor.rollback(), .notAllowed)
+    }
+
+    func testRepeatedFatalEventDoesNotExtendExitDeadline() throws {
+        let (executor, session, clock, _) = try deferredExecutor(name: "RepeatedFatal")
+        session.handler(.ready)
+        let report = ControlV2ErrorReport(code: .hostFailure, failedKind: 0,
+                                          flags: ControlV2ErrorReport.flagFatal, state: ControlV2State.failed.rawValue)
+        session.handler(.error(report, requestID: 0))
+        clock.advance(0.5)
+        session.handler(.error(report, requestID: 0))
+        clock.advance(0.5)
+        XCTAssertEqual(session.calls, ["configure", "terminate"])
+        session.exited()
+        guard case .failed = executor.phase else { return XCTFail("expected fatal failure") }
+    }
+
+    func testReplyJustBeforeDeadlineCancelsOldTimerAndProgressDoesNotExtendPrepare() throws {
+        let (executor, session, clock, _) = try deferredExecutor(name: "Boundary")
+        clock.advance(0.9); session.handler(.ready)
+        clock.advance(0.2) // READY timer has fired, but CONFIGURE still has time
+        XCTAssertEqual(session.calls, ["configure"])
+        session.configure?(session.success(.configure))
+        clock.advance(0.9)
+        session.handler(.progress(requestKind: UInt32(ControlV2Kind.prepareDisk.rawValue), completed: 1, total: 2))
+        XCTAssertEqual(executor.progress?.completed, 1)
+        clock.advance(0.1)
+        XCTAssertEqual(session.calls, ["configure", "prepare", "terminate"], "PROGRESS must not extend the absolute deadline")
+        session.exited()
+        guard case .failed = executor.phase else { return XCTFail("deadline failure") }
+    }
+
+    func testReplyAtDeadlineLosesEvenWhenTimerHasNotRun() throws {
+        let (executor, session, clock, bundle) = try deferredExecutor(name: "ExactDeadline")
+        clock.time = 1_000_000_000 // callback wins queue ordering, but not the absolute deadline
+        session.handler(.ready)
+        XCTAssertEqual(session.calls, ["terminate"])
+        XCTAssertTrue(executor.isRunning)
+        session.handler(.ready)
+        XCTAssertFalse(exists(bundle.appendingPathComponent("config.plist")))
+        session.exited()
+        guard case .failed(let failure) = executor.phase else { return XCTFail("deadline failure") }
+        XCTAssertTrue(failure.headline.contains("не ответил вовремя"))
+    }
+
+    func testTimeoutTerminatesAndReapsUnresponsiveHelper() throws {
+        let plan = try makePlan(name: "Unresponsive", disk: true)
+        let script = root.appendingPathComponent("stuck-helper.sh")
+        let marker = root.appendingPathComponent("helper-started")
+        try "#!/bin/sh\ntrap '' TERM\nprintf ready > '\(marker.path)'\nexec sleep 30\n".write(to: script, atomically: true, encoding: .utf8)
+        XCTAssertEqual(chmod(script.path, 0o700), 0)
+        let location = VMHostLocation(url: script, source: .argument, isExecutable: true)
+        let clock = CreationTestClock(); var client: ControlClientV2?; var observedExit: ControlClientExit?
+        let policy = CreationDeadlinePolicy(ready: 1, configure: 1, prepareDisk: 1, stop: 1, exit: 1, reap: 5)
+        let executor = CreateMachineExecutor(plan: plan, vmhost: location, launcher: { launch, handler in
+            let value = try ControlClientV2.launch(launch, deliveryQueue: .main) { event in
+                if case .exited(let exit) = event { observedExit = exit }
+                handler(event)
+            }
+            client = value; return value
+        }, availableSpace: { _ in 100 << 30 }, deadlinePolicy: policy, now: { clock.time }, schedule: clock.schedule)
+        executor.start()
+        waitUntil("helper ready for termination") { self.exists(marker) }
+        let pid = try XCTUnwrap(client?.processID)
+        clock.advance(1)
+        XCTAssertTrue(executor.isRunning, "timeout itself is not evidence of reaping")
+        waitUntil("helper reaped", timeout: 5) { if case .failed = executor.phase { return true }; return false }
+        guard case .failed(let failure) = executor.phase else { return XCTFail("timeout failure") }
+        XCTAssertEqual(observedExit?.termination, .signaled(SIGKILL))
+        XCTAssertTrue(failure.canRollback, "rollback becomes available only after reaped exit")
+        XCTAssertEqual(kill(pid, 0), -1)
+        XCTAssertEqual(errno, ESRCH)
+        XCTAssertFalse(exists(plan.bundleURL.appendingPathComponent("config.plist")))
     }
 
     private func waitUntil(_ what: String, timeout: TimeInterval = 20, _ condition: () -> Bool) {

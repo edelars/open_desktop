@@ -77,6 +77,18 @@ enum CreateMachineRollbackOutcome: Equatable {
     case done(removed: [String], remaining: [String])
 }
 
+/// Local wizard policy, not a wire timeout or a storage performance promise.
+struct CreationDeadlinePolicy {
+    var ready: TimeInterval = 15
+    var configure: TimeInterval = 10
+    var prepareDisk: TimeInterval = 120
+    var stop: TimeInterval = 5
+    var exit: TimeInterval = 5
+    var reap: TimeInterval = 5
+}
+
+typealias CreationDeadlineSchedule = (TimeInterval, @escaping () -> Void) -> Void
+
 final class CreateMachineExecutor: ObservableObject {
     enum Stage: Equatable { case directories, startingHost, configuring, preparingDisk, stopping, writingConfig }
 
@@ -114,17 +126,76 @@ final class CreateMachineExecutor: ObservableObject {
     private var pendingFailure: CreateMachineFailure?
     private var stopAcknowledged = false
     private var started = false
+    private enum Wait: Equatable { case ready, configure, prepareDisk, stop, exit, reap }
+    private struct Deadline { let wait: Wait; let expires: UInt64; let generation: UInt64 }
+    private let deadlinePolicy: CreationDeadlinePolicy
+    private let now: () -> UInt64
+    private let schedule: CreationDeadlineSchedule
+    private var deadline: Deadline?
+    private var deadlineGeneration: UInt64 = 0
+    private var terminating = false
 
     init(
         plan: CreateMachinePlan, vmhost: VMHostLocation, launcher: @escaping CreationLauncher = defaultCreationLauncher,
         availableSpace: @escaping (URL) -> UInt64? = CreateMachineModel.volumeAvailableBytes(at:),
-        thresholds: DiskSpaceThresholds = .hypothesis
+        thresholds: DiskSpaceThresholds = .hypothesis,
+        deadlinePolicy: CreationDeadlinePolicy = CreationDeadlinePolicy(),
+        now: @escaping () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
+        schedule: @escaping CreationDeadlineSchedule = { delay, action in DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: action) }
     ) {
         self.plan = plan
         self.vmhost = vmhost
         self.launcher = launcher
         self.availableSpace = availableSpace
         self.thresholds = thresholds
+        self.deadlinePolicy = deadlinePolicy; self.now = now; self.schedule = schedule
+    }
+
+    private func arm(_ wait: Wait, seconds: TimeInterval) {
+        deadlineGeneration &+= 1
+        let generation = deadlineGeneration
+        let duration = UInt64(max(0, seconds) * 1_000_000_000)
+        let current = now()
+        let expires = current.addingReportingOverflow(duration).overflow ? UInt64.max : current + duration
+        deadline = Deadline(wait: wait, expires: expires, generation: generation)
+        schedule(seconds) { [weak self] in self?.deadlineFired(generation) }
+    }
+    private func clearDeadline() { deadlineGeneration &+= 1; deadline = nil }
+    private func deadlineFired(_ generation: UInt64) {
+        guard let d = deadline, d.generation == generation else { return }
+        let current = now()
+        if current < d.expires {
+            schedule(Double(d.expires - current) / 1_000_000_000) { [weak self] in self?.deadlineFired(generation) }
+            return
+        }
+        expire(d.wait)
+    }
+    private func claim(_ wait: Wait) -> Bool {
+        guard let d = deadline, d.wait == wait else { return false }
+        if now() >= d.expires { expire(wait); return false }
+        clearDeadline(); return true
+    }
+    private func expire(_ wait: Wait) {
+        guard deadline?.wait == wait, isRunning else { return }
+        clearDeadline()
+        if wait == .reap {
+            var result = pendingFailure ?? failure(currentStep, timeoutPresentation(wait))
+            result.canRollback = false
+            result.details = ([result.details, "Завершение процесса ещё не подтверждено; удаление отключено."].compactMap { $0 }).joined(separator: "\n")
+            fail(result, keepSession: true)
+            return
+        }
+        pendingFailure = pendingFailure ?? failure(currentStep, timeoutPresentation(wait))
+        beginTermination()
+    }
+    private func timeoutPresentation(_ wait: Wait) -> ErrorPresentation {
+        ErrorPresentation.client(.creationTimeout, technical: "Этап ожидания: \(wait)", context: errorContext())
+    }
+    private func beginTermination() {
+        guard !terminating, let session else { return }
+        terminating = true
+        arm(.reap, seconds: deadlinePolicy.reap)
+        session.terminateSession()
     }
 
     var isRunning: Bool {
@@ -213,34 +284,60 @@ final class CreateMachineExecutor: ObservableObject {
 
     private func startHost() {
         phase = .running(.startingHost)
+        arm(.ready, seconds: deadlinePolicy.ready)
         let launch = ControlClientLaunch(vmhostPath: vmhost.url.path, bundlePath: plan.bundleURL.path, displayChannel: false)
         do {
             session = try launcher(launch) { [weak self] event in self?.handle(event) }
         } catch {
+            clearDeadline()
             fail(.hostStart, ErrorPresentation.client(.spawnFailed, technical: "\(error)", context: errorContext()))
         }
     }
 
     private func handle(_ event: ControlClientEvent) {
+        guard isRunning else { return }
+        if terminating {
+            if case .exited(let exit) = event, claim(.reap) { sessionEnded(exit) }
+            return
+        }
+        if let d = deadline, now() >= d.expires {
+            expire(d.wait)
+            if case .exited(let exit) = event, terminating && isRunning { clearDeadline(); sessionEnded(exit) }
+            return
+        }
         switch event {
         case .ready:
+            guard claim(.ready) else { return }
             sendConfigure()
         case .progress(let kind, let completed, let total):
-            if kind == Self.prepareDiskKind { progress = (completed, total) }
+            if kind == Self.prepareDiskKind, deadline?.wait == .prepareDisk {
+                if let d = deadline, now() >= d.expires { expire(.prepareDisk); return }
+                progress = (completed, total)
+            }
         case .startRejected(let rejection):
+            guard claim(.ready) else { return }
             // The connection ends and `exited` follows: the failure is told there, together with the end of the process.
             pendingFailure = pendingFailure ?? failure(.hostStart, ErrorPresentation.rejection(rejection, context: errorContext()))
+            arm(.exit, seconds: deadlinePolicy.exit)
         case .error(let report, let requestID):
             // An `ERROR` that answers a request is handled by the completion of that request; one that is not caused by a request is the cause.
             if requestID == 0 {
                 pendingFailure = pendingFailure ?? failure(currentStep, ErrorPresentation.control(report, context: errorContext(requestID: requestID)))
+                if report.fatal, deadline?.wait != .exit { arm(.exit, seconds: deadlinePolicy.exit) }
             }
         case .protocolViolation(let text):
             pendingFailure = pendingFailure
                 ?? failure(currentStep, ErrorPresentation.client(.protocolViolation, technical: text, context: errorContext()))
+            beginTermination()
         case .stateChanged, .stats:
             break
         case .exited(let exit):
+            if let d = deadline, now() >= d.expires {
+                expire(d.wait)
+                if terminating && isRunning { clearDeadline(); sessionEnded(exit) }
+                return
+            }
+            clearDeadline()
             sessionEnded(exit)
         }
     }
@@ -258,9 +355,10 @@ final class CreateMachineExecutor: ObservableObject {
     private func sendConfigure() {
         guard let session else { return }
         phase = .running(.configuring)
+        arm(.configure, seconds: deadlinePolicy.configure)
         // `CONFIGURE` of the creation session has no `disks`: the image does not exist yet (VM_BUNDLE 5.1 step 3).
         session.requestConfigure(plan.creationConfigure) { [weak self] result in
-            guard let self else { return }
+            guard let self, self.claim(.configure) else { return }
             switch result {
             case .success: self.sendPrepareDisk()
             case .failure(let error): self.requestFailed(error, step: .configure)
@@ -277,14 +375,13 @@ final class CreateMachineExecutor: ObservableObject {
             let technical = "Свободно на томе: \(CreateMachineModel.format(available)); жёсткий порог: \(CreateMachineModel.format(thresholds.hardBytes))"
             pendingFailure = pendingFailure
                 ?? failure(.prepareDisk, ErrorPresentation.host(.diskSpacePrepareRefused, technical: technical, context: errorContext()))
-            session.requestStop { result in
-                if case .failure = result { session.terminateSession() }
-            }
+            sendStop()
             return
         }
+        arm(.prepareDisk, seconds: deadlinePolicy.prepareDisk)
         let request = ControlV2PrepareDisk(capacityBytes: disk.capacityBytes, name: Array(disk.name.utf8))
         session.requestPrepareDisk(request) { [weak self] result in
-            guard let self else { return }
+            guard let self, self.claim(.prepareDisk) else { return }
             switch result {
             case .success: self.sendStop()
             case .failure(let error): self.requestFailed(error, step: .prepareDisk)
@@ -295,10 +392,13 @@ final class CreateMachineExecutor: ObservableObject {
     private func sendStop() {
         guard let session else { return }
         phase = .running(.stopping)
+        arm(.stop, seconds: deadlinePolicy.stop)
         session.requestStop { [weak self] result in
-            guard let self else { return }
+            guard let self, self.claim(.stop) else { return }
             switch result {
-            case .success: self.stopAcknowledged = true // the process exits by itself; the exit is what ends the step
+            case .success:
+                self.stopAcknowledged = true
+                self.arm(.exit, seconds: self.deadlinePolicy.exit) // only a reaped exit completes creation
             case .failure(let error): self.requestFailed(error, step: .stop)
             }
         }
@@ -307,31 +407,40 @@ final class CreateMachineExecutor: ObservableObject {
     /// A refused or failed request of the session. The first cause is kept. The session is closed with `STOP` (valid in `stopped`) when
     /// the connection is alive; the failure is told when the process has exited, so the state of the files is settled by then.
     private func requestFailed(_ error: ControlClientError, step: CreateMachineFailure.Step) {
-        guard let session else { return }
+        guard session != nil else { return }
         switch error {
         case .connectionClosed:
-            return // `exited` follows and says why
+            beginTermination() // the client still reports the reaped exit
         case .refused(let report, let requestID):
             pendingFailure = pendingFailure ?? failure(step, ErrorPresentation.control(report, context: errorContext(requestID: requestID)))
-            if report.fatal { return } // the VMHost closes the connection itself
+            if report.fatal { arm(.exit, seconds: deadlinePolicy.exit); return }
             if step == .stop {
-                session.terminateSession()
+                beginTermination()
             } else {
-                session.requestStop { result in
-                    if case .failure = result { session.terminateSession() }
-                }
+                sendStop()
             }
         default:
             pendingFailure = pendingFailure
                 ?? failure(step, ErrorPresentation.client(ClientIssue(error), technical: "\(error)", context: errorContext()))
-            session.terminateSession()
+            beginTermination()
         }
     }
 
     private func sessionEnded(_ exit: ControlClientExit) {
+        guard isRunning else { return }
+        clearDeadline()
         session = nil
         if let pendingFailure {
-            fail(pendingFailure)
+            var result = pendingFailure
+            if case .unavailable = exit.termination {
+                result.canRollback = false
+                result.details = ([result.details, "Завершение процесса не подтверждено; удаление отключено."].compactMap { $0 }).joined(separator: "\n")
+            }
+            fail(result)
+            return
+        }
+        if case .unavailable = exit.termination {
+            fail(.hostStart, ErrorPresentation.client(.connectionClosed, technical: "Завершение процесса не подтверждено; удаление отключено.", context: errorContext()), canRollback: false)
             return
         }
         if exit.startRejection == nil, stopAcknowledged, exit.termination == .exited(0) {
@@ -390,10 +499,11 @@ final class CreateMachineExecutor: ObservableObject {
         fail(failure(step, presentation, canRetry: canRetry, canRollback: canRollback))
     }
 
-    private func fail(_ failure: CreateMachineFailure) {
+    private func fail(_ failure: CreateMachineFailure, keepSession: Bool = false) {
+        clearDeadline()
         lock?.release()
         lock = nil
-        session = nil
+        if !keepSession { session = nil }
         phase = .failed(failure)
     }
 
