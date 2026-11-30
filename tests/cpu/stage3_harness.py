@@ -2470,6 +2470,7 @@ def vmhost_process_commands(
         "-framework", "CoreFoundation",
         "-framework", "CoreServices",
         "-framework", "Foundation",
+        "-framework", "AudioToolbox",
     ]
     swift_compile = [
         "xcrun", "swiftc", "-module-cache-path", str(paths["swift_modules"]),

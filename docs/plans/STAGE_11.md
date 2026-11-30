@@ -731,6 +731,7 @@
 ### S11-41. Host backend звука с offline-проверкой
 
 - [ ] Принято после ревью.
+- **Build audit (2026-11-30):** `AudioToolbox` добавлен в framework list stage3 harness; реальная цель fault helper до изменения не линковалась, после изменения собирается; release `od-vmhost` также собран. Основной VMHost target harness всё ещё блокирован устаревшим source/module closure ([ISSUE-727](../KNOWN_ISSUES.md#issue-727)); это не приёмка harness или S11-41.
 - **Где:** по решению S11-40 (подтверждение владельца получено 2026-11-26; [AUDIO_DEVICE.md](../specs/AUDIO_DEVICE.md) §6): `crates/od-host/src/audio_output.rs`; test-only профиль `od-host` `audio-test-tone` (синусоида заданной частоты в кольцо), `tests/system/audio_offline_smoke.py`. ABI Rust ↔ Swift для данных звука не создаётся (ring-буфер и потребитель в одном crate).
 - **Сделать:**
   1. Вывод через системный API блоками ~10 мс из кольца; underrun → тишина, счётчик в `STATS`.
