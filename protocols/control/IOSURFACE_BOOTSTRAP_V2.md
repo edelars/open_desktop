@@ -12,7 +12,7 @@ Each run uses a distinct launchd service. App REGISTER sends its anonymous liste
 
 The helper sends a fresh 32-byte nonce. App sends a fresh 32-byte nonce and HMAC-SHA256 with the capability over the UTF-8 string `OpenDesktop/S10-17/auth/v1/app/<lowercase UUID>/`, followed by big-endian 64-bit epoch, helper nonce, app nonce. Helper verifies it, and sends the corresponding HMAC with role `helper`; app verifies before enabling direct PING. One challenge and one successful authentication are allowed per accepted connection. Wrong proof, role, run, epoch, nonce, or capability fails authentication; replay of the challenge/authentication is refused. PING before authentication fails.
 
-The proposed opt-in C2 guest-frame experiment uses this authenticated connection and is specified separately in [IOSurface frame transport v1](IOSURFACE_FRAME_TRANSPORT_V1.md). Bootstrap success does not imply that C2 is implemented or accepted.
+The opt-in C2 CPU guest-frame experiment uses this authenticated connection and is specified separately in [IOSurface frame transport v1](IOSURFACE_FRAME_TRANSPORT_V1.md). A distinct, proposed [C3 GPU v2 contract](IOSURFACE_FRAME_GPU_V2.md) requires explicit selection and further runtime validation; bootstrap success does not establish GPU support or production acceptance.
 
 ## C1 synthetic capability specimen
 

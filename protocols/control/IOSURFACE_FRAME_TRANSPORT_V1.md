@@ -1,6 +1,6 @@
 # Experimental IOSurface frame transport v1
 
-**Status:** normative contract for the proposed S10-17 C2 opt-in experiment; no C2 implementation or acceptance is implied. This protocol is separate from [ODFT v1–v3](FRAME_TRANSPORT_V1.md) and [bootstrap v2](IOSURFACE_BOOTSTRAP_V2.md). It does not replace them or negotiate a production transport. `MUST`, `MUST NOT`, and `MAY` are requirements.
+**Status:** normative contract for the S10-17 C2 opt-in CPU experiment; bounded fixture evidence is in the [report](../../docs/reports/STAGE_10_REPORT.md#s10-17-c2-guest-frame-pool). The proposed [GPU v2](IOSURFACE_FRAME_GPU_V2.md) is a separately selected, incompatible profile and is not implemented. This protocol is separate from [ODFT v1–v3](FRAME_TRANSPORT_V1.md) and [bootstrap v2](IOSURFACE_BOOTSTRAP_V2.md). It does not replace them or negotiate a production transport. `MUST`, `MUST NOT`, and `MAY` are requirements.
 
 ## 1. Scope and peers
 
