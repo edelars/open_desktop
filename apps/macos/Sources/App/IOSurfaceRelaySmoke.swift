@@ -25,9 +25,11 @@ enum IOSurfaceRelaySmoke {
                 client = try ControlClientV2.launch(
                     ControlClientLaunch(vmhostPath: helper, bundlePath: bundle, displayChannel: false,
                                         iosurfaceBrokerRelayTest: true, iosurfaceBrokerAdversaryTest: mode == "adversary",
-                                        iosurfaceBrokerCrossService: crossService), deliveryQueue: delivery) { event in
+                                        iosurfaceBrokerCrossService: crossService,
+                                        iosurfaceTimeoutTest: mode == "broker-timeout" ? "broker" : mode == "direct-timeout" ? "direct" : nil), deliveryQueue: delivery) { event in
                     switch event {
                     case .ready:
+                        if mode == "broker-timeout" || mode == "direct-timeout" { fail("unexpected READY"); return }
                         fputs("S10-17 RELAY READY\n", stderr)
                         if mode == "fail" { fail("injected failure"); return }
                         if mode == "timeout" { return }
@@ -58,6 +60,10 @@ enum IOSurfaceRelaySmoke {
                         let cleaned = client?.relayCleanupSucceeded == true
                         fputs("S10-17 RELAY SERVICE \(service) BOOTOUT_AND_ABSENCE \(cleaned ? "PASS" : "FAIL")\n", stderr)
                         guard cleaned else { fputs("S10-17 RELAY FAIL: cleanup\n", stderr); exit(2) }
+                        if mode == "broker-timeout" || mode == "direct-timeout" {
+                            guard status.termination == .exited(2) else { fputs("S10-17 RELAY FAIL expected handshake timeout\n", stderr); exit(1) }
+                            fputs("S10-17 RELAY \(mode) CLOSED AND REAPED PASS\n", stderr); exit(0)
+                        }
                         if let failure { fputs("S10-17 RELAY CLEANED AFTER \(failure) REAP PASS\n", stderr); exit(1) }
                         if mode == "interrupt" {
                             guard status.termination != .unavailable else { fputs("S10-17 RELAY FAIL: missing reap\n", stderr); exit(1) }

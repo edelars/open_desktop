@@ -9,8 +9,11 @@ public final class IOSurfaceBrokerLease: NSObject, NSXPCListenerDelegate {
     public let epoch: UInt64 = 1
     private let appIdentity: IOSurfacePeerIdentity
     private let helperHash: Data
+    private let testTimeout: String?
     private var capability: Data
     private var brokerIdentity: IOSurfacePeerIdentity?
+    private var brokerConnection: NSXPCConnection?
+    private var brokerLost = false
     private var directClaimed = false
     private let deadline: UInt64
     private let directory: URL
@@ -24,7 +27,7 @@ public final class IOSurfaceBrokerLease: NSObject, NSXPCListenerDelegate {
     private let cleanupDone = DispatchGroup()
     private var cleanupStarted = false
 
-    public init(vmhost: String) throws {
+    public init(vmhost: String, testTimeout: String? = nil) throws {
         let id = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
         guard let executable = Bundle.main.executableURL?.path,
               let appHash = IOSurfaceIdentity.cdhash(path: executable),
@@ -33,6 +36,7 @@ public final class IOSurfaceBrokerLease: NSObject, NSXPCListenerDelegate {
               let secret = IOSurfaceIdentity.random(32) else { throw POSIXError(.EACCES) }
         appIdentity = IOSurfacePeerIdentity(pid: getpid(), euid: geteuid(), asid: asid, cdhash: appHash)
         helperHash = vmhostHash
+        self.testTimeout = testTimeout
         capability = secret
         deadline = DispatchTime.now().uptimeNanoseconds + 20_000_000_000
         run = UUID().uuidString
@@ -45,13 +49,18 @@ public final class IOSurfaceBrokerLease: NSObject, NSXPCListenerDelegate {
         do {
         var audit = auditinfo_addr()
         guard getaudit_addr(&audit, Int32(MemoryLayout<auditinfo_addr>.size)) == 0 else { throw POSIXError(.EIO) }
-        let job: [String: Any] = ["Label": service, "MachServices": [service: true], "RunAtLoad": true,
+        var job: [String: Any] = ["Label": service, "MachServices": [service: true], "RunAtLoad": true,
                                   "KeepAlive": false, "LimitLoadToSessionType": "Aqua",
                                   "ProgramArguments": [vmhost, "--iosurface-broker", "--service", service,
                                                        "--app-pid", "\(getpid())", "--app-euid", "\(geteuid())",
                                                        "--app-asid", "\(audit.ai_asid)",
                                                        "--app-cdhash", appHash.map { String(format: "%02x", $0) }.joined(),
                                                        "--helper-cdhash", vmhostHash.map { String(format: "%02x", $0) }.joined()]]
+        if testTimeout == "broker" {
+            var arguments = job["ProgramArguments"] as! [String]
+            arguments += ["--smoke-timeout", "broker"]
+            job["ProgramArguments"] = arguments
+        }
         let data = try PropertyListSerialization.data(fromPropertyList: job, format: .xml, options: 0)
         try data.write(to: plist, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: plist.path)
@@ -68,21 +77,33 @@ public final class IOSurfaceBrokerLease: NSObject, NSXPCListenerDelegate {
         }
     }
     deinit { close() }
-    public func register(vmhostPID: pid_t, timeout: TimeInterval = 5) -> Bool {
+    public func register(vmhostPID: pid_t, timeout: TimeInterval = 5, testEndpoint: NSXPCListenerEndpoint? = nil) -> Bool {
         lock.lock(); expectedVMHostPID = vmhostPID; lock.unlock()
         let connection = NSXPCConnection(machServiceName: service, options: [])
         guard IOSurfaceIdentity.pin(connection, cdhash: helperHash) else { return false }
+        let lost: () -> Void = { [weak self] in
+            guard let self else { return }
+            self.lock.lock(); self.brokerLost = true; let shouldClose = !self.closed && self.brokerConnection != nil; self.lock.unlock()
+            if shouldClose { DispatchQueue.global().async { _ = self.close() } }
+        }
+        connection.interruptionHandler = lost
+        connection.invalidationHandler = lost
         connection.remoteObjectInterface = IOSurfaceBrokerInterfaces.broker(); connection.resume()
         let result = IOSurfaceOneShot<Bool>()
         let proxy = connection.remoteObjectProxyWithErrorHandler { _ in result.resolve(false) } as? IOSurfaceBrokerRPC
-        proxy?.register(listener.endpoint, vmhostPID: vmhostPID) { result.resolve($0) }
+        proxy?.register(testEndpoint ?? listener.endpoint, vmhostPID: vmhostPID) { result.resolve($0) }
         let accepted = result.wait(seconds: timeout) ?? false
         let brokerPID = connection.processIdentifier
         let identity = IOSurfacePeerIdentity(pid: brokerPID, euid: appIdentity.euid, asid: appIdentity.asid, cdhash: helperHash)
-        let valid = accepted && brokerPID > 0 && brokerPID != vmhostPID && identity.matches(connection)
-        if valid { lock.lock(); brokerIdentity = identity; lock.unlock() }
-        connection.invalidate(); return valid
+        lock.lock()
+        let valid = accepted && brokerPID > 0 && brokerPID != vmhostPID && identity.matches(connection) && !brokerLost && !closed
+        if valid { brokerIdentity = identity; brokerConnection = connection }
+        lock.unlock()
+        if !valid { connection.invalidate() }
+        return valid
     }
+    /// Only the private process smoke retains this object beyond listener closure.
+    public func endpointForStaleSmoke() -> NSXPCListenerEndpoint { listener.endpoint }
     /// A second copy of the signed helper is the wrong PID and must not GET the endpoint.
     public func probeWrongHelperPID(executable: String) -> Bool {
         let process = Process()
@@ -117,6 +138,8 @@ public final class IOSurfaceBrokerLease: NSObject, NSXPCListenerDelegate {
         IOSurfaceIdentity.erase(&capability)
         let connections = accepted
         accepted.removeAll()
+        let broker = brokerConnection
+        brokerConnection = nil
         lock.unlock()
         connections.forEach {
             ($0.exportedObject as? IOSurfaceDirectService)?.close()
@@ -128,6 +151,7 @@ public final class IOSurfaceBrokerLease: NSObject, NSXPCListenerDelegate {
             try launchctl(["bootout", "gui/\(getuid())/\(service)"])
             ok = try launchctlExit(["print", "gui/\(getuid())/\(service)"]) == 113
         } catch { fputs("S10-17 broker cleanup failed: \(error)\n", stderr) }
+        broker?.invalidate()
         if ok { try? FileManager.default.removeItem(at: directory) }
         lock.lock(); cleanupResult = ok; lock.unlock()
         cleanupDone.leave()
@@ -141,7 +165,8 @@ public final class IOSurfaceBrokerLease: NSObject, NSXPCListenerDelegate {
               DispatchTime.now().uptimeNanoseconds < deadline,
               IOSurfaceIdentity.pin(connection, cdhash: helperHash) else { lock.unlock(); return false }
         directClaimed = true
-        let service = IOSurfaceDirectService(capability: capability, run: run, epoch: epoch, deadline: deadline)
+        let service = IOSurfaceDirectService(capability: capability, run: run, epoch: epoch, deadline: deadline,
+                                             testTimeout: testTimeout == "direct")
         connection.exportedInterface = IOSurfaceDirectInterface.make()
         connection.exportedObject = service
         connection.invalidationHandler = { [weak self, weak connection, weak service] in
@@ -166,8 +191,9 @@ final class IOSurfaceDirectService: NSObject, IOSurfaceDirectRPC {
     private var appNonce: Data?
     private var authenticated = false
     private var attempted = false
-    init(capability: Data, run: String, epoch: UInt64, deadline: UInt64) {
-        self.capability = capability; self.run = run; self.epoch = epoch; self.deadline = deadline
+    private let testTimeout: Bool
+    init(capability: Data, run: String, epoch: UInt64, deadline: UInt64, testTimeout: Bool = false) {
+        self.capability = capability; self.run = run; self.epoch = epoch; self.deadline = deadline; self.testTimeout = testTimeout
     }
     deinit { close() }
     func close() {
@@ -176,6 +202,7 @@ final class IOSurfaceDirectService: NSObject, IOSurfaceDirectRPC {
         authenticated = false; attempted = true; helperNonce = nil; appNonce = nil
     }
     func challenge(_ nonce: Data, reply: @escaping (Data?, Data?) -> Void) {
+        if testTimeout { return }
         lock.lock(); defer { lock.unlock() }
         guard !attempted, DispatchTime.now().uptimeNanoseconds < deadline, nonce.count == 32,
               let fresh = IOSurfaceIdentity.random(32),

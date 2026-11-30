@@ -17,6 +17,7 @@ struct OpenDesktopApp: App {
         let arguments = Array(CommandLine.arguments.dropFirst())
         if (arguments.count == 2 || arguments.count == 3) && arguments[0].hasPrefix("--iosurface-relay-smoke") {
             let mode = arguments[0].replacingOccurrences(of: "--iosurface-relay-smoke", with: "")
+            if mode == "-stale" { IOSurfaceStaleSmoke.run(bundle: arguments[1]) }
             IOSurfaceRelaySmoke.run(bundle: arguments[1], mode: mode.isEmpty ? "normal" : String(mode.dropFirst()),
                                     crossService: arguments.count == 3 ? arguments[2] : nil)
         }

@@ -762,7 +762,7 @@ enum ControlV2Host {
     /// Runs the mode to its end and returns the exit status of the process (section 12.3).
     static func run(_ options: ControlV2Options) -> Int32 {
         signal(SIGPIPE, SIG_IGN)
-        var authenticatedConnection: NSXPCConnection?
+        var authenticatedConnection: (direct: NSXPCConnection, broker: NSXPCConnection)?
         let directMonitor = IOSurfaceDirectMonitor(controlFD: options.socketFD)
         if let fd = options.iosurfaceBootstrapFD {
             var receivedRecord = IOSurfaceRelayRecord.receive(from: fd)
@@ -775,7 +775,11 @@ enum ControlV2Host {
             guard let connection, directMonitor.isAlive() else { return VMHostExitStatus.usage }
             authenticatedConnection = connection
         }
-        defer { directMonitor.disarm(); authenticatedConnection?.invalidate() }
+        defer {
+            directMonitor.disarm()
+            authenticatedConnection?.direct.invalidate()
+            authenticatedConnection?.broker.invalidate()
+        }
         let socketFD = options.socketFD
         var one: Int32 = 1
         _ = setsockopt(socketFD, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))

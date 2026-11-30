@@ -12,15 +12,18 @@ final class IOSurfaceBroker: NSObject, NSXPCListenerDelegate, IOSurfaceBrokerRPC
     private let expectedASID: au_asid_t
     private let appHash: Data
     private let helperHash: Data
+    private let service: String
+    private let testTimeout: Bool
+    private var appLease: NSXPCConnection?
     private var endpoint: NSXPCListenerEndpoint?
     private var helperPID: pid_t?
     private var accepted: [NSXPCConnection] = []
     private let lock = NSLock()
     private var registered = false
 
-    init(appPID: pid_t, euid: uid_t, asid: au_asid_t, appHash: Data, helperHash: Data) {
+    init(appPID: pid_t, euid: uid_t, asid: au_asid_t, appHash: Data, helperHash: Data, service: String, testTimeout: Bool) {
         expectedAppPID = appPID; expectedEUID = euid; expectedASID = asid
-        self.appHash = appHash; self.helperHash = helperHash
+        self.appHash = appHash; self.helperHash = helperHash; self.service = service; self.testTimeout = testTimeout
     }
 
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
@@ -35,20 +38,44 @@ final class IOSurfaceBroker: NSObject, NSXPCListenerDelegate, IOSurfaceBrokerRPC
         connection.exportedObject = self
         connection.invalidationHandler = { [weak self, weak connection] in
             guard let self, let connection else { return }
-            self.lock.lock(); self.accepted.removeAll { $0 === connection }; self.lock.unlock()
+            self.lock.lock()
+            self.accepted.removeAll { $0 === connection }
+            let lostApp = self.appLease === connection
+            if lostApp { self.appLease = nil; self.endpoint = nil; self.helperPID = nil }
+            self.lock.unlock()
+            if lostApp { self.removeJobAfterAppDeath() }
         }
         lock.lock(); accepted.append(connection); lock.unlock()
         connection.resume(); return true
     }
 
     func register(_ endpoint: NSXPCListenerEndpoint, vmhostPID: Int32, reply: @escaping (Bool) -> Void) {
-        guard let peerPID = NSXPCConnection.current()?.processIdentifier, peerPID == expectedAppPID, vmhostPID > 0 else {
+        guard let peer = NSXPCConnection.current(), peer.processIdentifier == expectedAppPID, vmhostPID > 0 else {
             reply(false); return
         }
         lock.lock()
         guard !registered else { lock.unlock(); reply(false); return }
-        registered = true; self.endpoint = endpoint; helperPID = vmhostPID
+        registered = true; appLease = peer; self.endpoint = endpoint; helperPID = vmhostPID
         lock.unlock(); reply(true)
+    }
+
+    private func removeJobAfterAppDeath() {
+        DispatchQueue.global().async { [service] in
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+            process.arguments = ["bootout", "gui/\(getuid())/\(service)"]
+            process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice
+            let done = DispatchSemaphore(value: 0)
+            process.terminationHandler = { _ in done.signal() }
+            do {
+                try process.run()
+                if done.wait(timeout: .now() + 3) != .success {
+                    _ = kill(process.processIdentifier, SIGKILL)
+                    _ = done.wait(timeout: .now() + 1)
+                }
+            } catch { fputs("od-vmhost: broker self bootout failed: \(error)\n", stderr) }
+            exit(EXIT_SUCCESS)
+        }
     }
 
     func get(_ reply: @escaping (NSXPCListenerEndpoint?) -> Void) {
@@ -56,14 +83,16 @@ final class IOSurfaceBroker: NSObject, NSXPCListenerDelegate, IOSurfaceBrokerRPC
         lock.lock()
         guard peerPID == helperPID else { lock.unlock(); reply(nil); return }
         let value = endpoint; endpoint = nil; helperPID = nil
-        lock.unlock(); reply(value)
+        lock.unlock()
+        if testTimeout { return }
+        reply(value)
     }
 }
 
 enum IOSurfaceBrokerMode {
     static func run(_ args: [String]) -> Int32? {
         guard args.first == "--iosurface-broker" else { return nil }
-        guard args.count == 13, args[1] == "--service", args[3] == "--app-pid", args[5] == "--app-euid", args[7] == "--app-asid", args[9] == "--app-cdhash", args[11] == "--helper-cdhash" else { return VMHostExitStatus.usage }
+        guard (args.count == 13 || (args.count == 15 && args[13] == "--smoke-timeout" && args[14] == "broker")), args[1] == "--service", args[3] == "--app-pid", args[5] == "--app-euid", args[7] == "--app-asid", args[9] == "--app-cdhash", args[11] == "--helper-cdhash" else { return VMHostExitStatus.usage }
         // The service name is declared by the private LaunchAgent plist; serviceListener obtains it from launchd.
         guard let pid = pid_t(args[4]), pid > 0, let euid = uid_t(args[6]), let asid = au_asid_t(args[8]) else { return VMHostExitStatus.usage }
         func parseHash(_ hex: String) -> Data? {
@@ -78,7 +107,7 @@ enum IOSurfaceBrokerMode {
         }
         guard let appHash = parseHash(args[10]), let helperHash = parseHash(args[12]) else { return VMHostExitStatus.usage }
         let listener = NSXPCListener(machServiceName: args[2])
-        let broker = IOSurfaceBroker(appPID: pid, euid: euid, asid: asid, appHash: appHash, helperHash: helperHash)
+        let broker = IOSurfaceBroker(appPID: pid, euid: euid, asid: asid, appHash: appHash, helperHash: helperHash, service: args[2], testTimeout: args.count == 15)
         listener.delegate = broker
         listener.resume()
         dispatchMain()
@@ -119,7 +148,7 @@ enum IOSurfaceBrokerClient {
         return rejected ? EXIT_SUCCESS : EXIT_FAILURE
     }
     /// Keep the authenticated direct connection for the full ControlV2 lifetime.
-    static func connect(record: IOSurfaceRelayRecord, monitor: IOSurfaceDirectMonitor) -> NSXPCConnection? {
+    static func connect(record: IOSurfaceRelayRecord, monitor: IOSurfaceDirectMonitor) -> (direct: NSXPCConnection, broker: NSXPCConnection)? {
         if let crossService = record.testCrossService {
             guard crossService != record.service,
                   adversary(args: ["--iosurface-broker-adversary", crossService]) == EXIT_SUCCESS else { return nil }
@@ -127,13 +156,17 @@ enum IOSurfaceBrokerClient {
         }
         let broker = NSXPCConnection(machServiceName: record.service, options: [])
         guard IOSurfaceIdentity.pin(broker, cdhash: record.broker.cdhash) else { return nil }
-        broker.remoteObjectInterface = IOSurfaceBrokerInterfaces.broker(); broker.resume()
+        broker.remoteObjectInterface = IOSurfaceBrokerInterfaces.broker()
+        broker.invalidationHandler = { monitor.lost() }
+        broker.interruptionHandler = { monitor.lost() }
+        broker.resume()
         let getResult = IOSurfaceOneShot<NSXPCListenerEndpoint?>()
         let proxy = broker.remoteObjectProxyWithErrorHandler { _ in getResult.resolve(nil) } as? IOSurfaceBrokerRPC
         proxy?.get { getResult.resolve($0) }
-        guard let response = getResult.wait(seconds: 5), let endpoint = response,
-              record.broker.matches(broker) else { broker.invalidate(); return nil }
-        broker.invalidate()
+        guard let response = getResult.wait(seconds: 5) else {
+            fputs("S10-17 BROKER GET TIMEOUT\n", stderr); broker.invalidate(); return nil
+        }
+        guard let endpoint = response, record.broker.matches(broker) else { broker.invalidate(); return nil }
         let direct = NSXPCConnection(listenerEndpoint: endpoint)
         guard IOSurfaceIdentity.pin(direct, cdhash: record.app.cdhash),
               let helperNonce = IOSurfaceIdentity.random(32) else { direct.invalidate(); return nil }
@@ -144,8 +177,11 @@ enum IOSurfaceBrokerClient {
         let challenge = IOSurfaceOneShot<(Data?, Data?)>()
         let object = direct.remoteObjectProxyWithErrorHandler { _ in challenge.resolve((nil, nil)) } as? IOSurfaceDirectRPC
         object?.challenge(helperNonce) { challenge.resolve(($0, $1)) }
-        guard let (appNonce, appMAC) = challenge.wait(seconds: 5),
-              let appNonce, let appMAC, record.app.matches(direct),
+        guard let challengeReply = challenge.wait(seconds: 5) else {
+            fputs("S10-17 DIRECT CHALLENGE TIMEOUT\n", stderr); direct.invalidate(); return nil
+        }
+        let (appNonce, appMAC) = challengeReply
+        guard let appNonce, let appMAC, record.app.matches(direct),
               DispatchTime.now().uptimeNanoseconds < record.deadline,
               IOSurfaceAuth.verify(appMAC, capability: record.capability, role: "app", run: record.run,
                                    epoch: record.epoch, helperNonce: helperNonce, appNonce: appNonce),
@@ -159,6 +195,6 @@ enum IOSurfaceBrokerClient {
         let ping = IOSurfaceOneShot<Bool>()
         object?.ping { ping.resolve($0) }
         guard ping.wait(seconds: 5) == true, monitor.isAlive() else { direct.invalidate(); return nil }
-        return direct
+        return (direct, broker)
     }
 }

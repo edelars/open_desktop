@@ -375,10 +375,12 @@ public struct ControlClientLaunch {
     public var iosurfaceBrokerRelayTest: Bool
     public var iosurfaceBrokerAdversaryTest: Bool
     public var iosurfaceBrokerCrossService: String?
+    public var iosurfaceStaleEndpointTest: NSXPCListenerEndpoint?
+    public var iosurfaceTimeoutTest: String?
 
     public init(vmhostPath: String, bundlePath: String, displayChannel: Bool = true, inputChannel: Bool = false,
                 iosurfaceBrokerRelayTest: Bool = false, iosurfaceBrokerAdversaryTest: Bool = false,
-                iosurfaceBrokerCrossService: String? = nil) {
+                iosurfaceBrokerCrossService: String? = nil, iosurfaceStaleEndpointTest: NSXPCListenerEndpoint? = nil, iosurfaceTimeoutTest: String? = nil) {
         self.vmhostPath = vmhostPath
         self.bundlePath = bundlePath
         self.displayChannel = displayChannel
@@ -386,6 +388,8 @@ public struct ControlClientLaunch {
         self.iosurfaceBrokerRelayTest = iosurfaceBrokerRelayTest
         self.iosurfaceBrokerAdversaryTest = iosurfaceBrokerAdversaryTest
         self.iosurfaceBrokerCrossService = iosurfaceBrokerCrossService
+        self.iosurfaceStaleEndpointTest = iosurfaceStaleEndpointTest
+        self.iosurfaceTimeoutTest = iosurfaceTimeoutTest
     }
 }
 
@@ -459,7 +463,7 @@ public final class ControlClientV2 {
             if launch.iosurfaceBrokerRelayTest {
                 bootstrap = try VMHostLaunch.makeIOSurfaceBootstrapSocketPair()
                 opened += [bootstrap!.parent, bootstrap!.child]
-                brokerLease = try IOSurfaceBrokerLease(vmhost: launch.vmhostPath)
+                brokerLease = try IOSurfaceBrokerLease(vmhost: launch.vmhostPath, testTimeout: launch.iosurfaceTimeoutTest)
             }
         } catch {
             closeAll()
@@ -486,7 +490,7 @@ public final class ControlClientV2 {
         if let input { Darwin.close(input.child) }
         if let bootstrap { Darwin.close(bootstrap.child) }
         if let brokerLease, let bootstrap {
-            let registered = brokerLease.register(vmhostPID: child)
+            let registered = brokerLease.register(vmhostPID: child, testEndpoint: launch.iosurfaceStaleEndpointTest)
             let adversaryRejected = !launch.iosurfaceBrokerAdversaryTest || (registered && brokerLease.probeWrongHelperPID(executable: launch.vmhostPath))
             if launch.iosurfaceBrokerAdversaryTest && adversaryRejected { fputs("S10-17 RELAY WRONG HELPER PID REJECTED\n", stderr) }
             let ok = registered && adversaryRejected && (brokerLease.bootstrapRecord(testCrossService: launch.iosurfaceBrokerCrossService)?.send(to: bootstrap.parent) ?? false)
@@ -635,6 +639,11 @@ public final class ControlClientV2 {
     /// (7.2, explanation 5). A process that does not exit within `exitGrace` after the EOF is ended by the teardown policy (as in `terminate`).
     public func closeConnection() {
         socket.shutdown()
+    }
+
+    /// Private smoke hook: retain the actual endpoint of a successfully authenticated run.
+    public func relayEndpointForStaleSmoke() -> NSXPCListenerEndpoint? {
+        queue.sync { iosurfaceBrokerLease?.endpointForStaleSmoke() }
     }
 
     /// Private smoke hook: simulate loss of the app side of the authenticated XPC connection.
