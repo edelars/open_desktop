@@ -78,6 +78,8 @@ def main(argv: list[str]) -> int:
         check("WINDOW_LIFECYCLE|WILL_CLOSE|screen=0|id=org.opendesk.s10-15.window-lifecycle.screen0|" in text,
               f"single-screen primary did not close natively; log: {log}")
     elif mode == "probe":
+        check("WINDOW_LIFECYCLE|WILL_CLOSE|screen=1|id=org.opendesk.s10-15.window-lifecycle.screen1|" in text,
+              f"auxiliary native willClose was not observed: {log}")
         showing = next((line for line in text.splitlines() if line.startswith("WINDOW_LIFECYCLE|SHOWING|")), "")
         check(showing and "screen0_generation=1" in showing and "screen1_generation=1" in showing
               and "screen0_fnv64=a7e57409c99a3b25" in showing
@@ -87,7 +89,11 @@ def main(argv: list[str]) -> int:
             check(any(line.startswith(f"WINDOW_LIFECYCLE|READER_ACCEPTED|screen={screen}|generation=1|")
                       and f"fnv64={fingerprint}" in line for line in text.splitlines()),
                   f"reader did not accept guest-produced screen {screen} generation 1: {log}")
-        check("WINDOW_LIFECYCLE|PROBE_AUX_CLOSED_READER_LIVE|aux_listed=false|aux_released=true|primary_visible=true|vmhost_alive=true|reader_started=true" in text,
+        auxiliary_closed = next((line for line in text.splitlines()
+                                 if line.startswith("WINDOW_LIFECYCLE|PROBE_AUX_CLOSED_READER_LIVE|")), "")
+        check(auxiliary_closed and "|aux_visible=false|" in auxiliary_closed
+              and "|aux_wrapper_released=true|" in auxiliary_closed
+              and "|primary_visible=true|vmhost_alive=true|reader_started=true" in auxiliary_closed,
               f"reader/VMHost did not survive auxiliary window teardown: {log}")
     else:
         showing = next((line for line in text.splitlines() if line.startswith("WINDOW_LIFECYCLE|SHOWING|")), "")
@@ -125,7 +131,9 @@ def main(argv: list[str]) -> int:
                             times[field] = int(match.group(1))
             check(continued and "|screen0_generation=2|" in continued
                   and "|screen0_fnv64=bcb18a7dde24a325|" in continued
-                  and "|vmhost_alive=true|primary_visible=true|aux_listed=false|aux_released=true" in continued,
+                  and "|vmhost_alive=true|primary_visible=true|" in continued
+                  and "|aux_visible=false|" in continued
+                  and "|aux_wrapper_released=true" in continued,
                   f"reader/VMHost did not continue after auxiliary destruction; log: {log}")
             check(all(key in times for key in ("close_event_ns", "trigger_send_started_ns", "received_ns", "published_ns", "accepted_ns"))
                   and times["close_event_ns"] <= times["trigger_send_started_ns"] < times["received_ns"]

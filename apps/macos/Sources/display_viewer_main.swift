@@ -1189,11 +1189,17 @@ private final class ViewerDelegate: NSObject, NSApplicationDelegate {
                 return
             }
             let auxiliaryID = "org.opendesk.s10-15.window-lifecycle.screen1"
-            let auxiliaryStillListed = NSApp.windows.contains { $0.identifier?.rawValue == auxiliaryID }
-            if auxiliaryStillListed || lifecycleAuxiliaryDisplay != nil || lifecycleAuxiliaryWindow != nil {
+            let auxiliaryWindows = NSApp.windows.filter { $0.identifier?.rawValue == auxiliaryID }
+            let auxiliaryStillListed = !auxiliaryWindows.isEmpty
+            let auxiliaryVisible = auxiliaryWindows.contains { $0.isVisible }
+            let auxiliaryWrapperReleased = lifecycleAuxiliaryDisplay == nil
+            // Under ARC, DisplayWindow intentionally uses `isReleasedWhenClosed = false`: AppKit may therefore
+            // list a closed, hidden NSWindow. The product-owned wrapper must still be gone, and the auxiliary
+            // window must be invisible before the shared reader continues.
+            if auxiliaryVisible || !auxiliaryWrapperReleased {
                 let elapsed = DispatchTime.now().uptimeNanoseconds &- lifecycleAuxiliaryClosedAtNs
                 if elapsed > 2_000_000_000 {
-                    failWindowLifecycle("closed auxiliary NSWindow remained listed or retained")
+                    failWindowLifecycle("closed auxiliary window remained visible or its wrapper stayed retained")
                 } else {
                     // Profile 4 has no further frames after the one lifecycle stimulus, so recheck AppKit release on a
                     // bounded main-queue timer instead of waiting for another reader callback that may never arrive.
@@ -1205,7 +1211,7 @@ private final class ViewerDelegate: NSObject, NSApplicationDelegate {
                 }
                 return
             }
-            print("WINDOW_LIFECYCLE|AUX_DESTROYED_AND_READER_CONTINUED|accepted_ns=\(acceptedAtNs)|close_event_ns=\(lifecycleAuxiliaryCloseEventNs)|screen0_generation=\(generations[0])|screen0_initial_fnv64=\(String(format: "%016llx", lifecycleInitialFingerprints[0]))|screen0_fnv64=\(String(format: "%016llx", fingerprints[0]))|screen1_accepted=\(acceptedCounts[1])|vmhost_alive=true|primary_visible=true|aux_listed=false|aux_released=true")
+            print("WINDOW_LIFECYCLE|AUX_DESTROYED_AND_READER_CONTINUED|accepted_ns=\(acceptedAtNs)|close_event_ns=\(lifecycleAuxiliaryCloseEventNs)|screen0_generation=\(generations[0])|screen0_initial_fnv64=\(String(format: "%016llx", lifecycleInitialFingerprints[0]))|screen0_fnv64=\(String(format: "%016llx", fingerprints[0]))|screen1_accepted=\(acceptedCounts[1])|vmhost_alive=true|primary_visible=true|aux_listed=\(auxiliaryStillListed)|aux_visible=\(auxiliaryVisible)|aux_wrapper_released=\(auxiliaryWrapperReleased)")
             lifecycleStage = .closingPrimary
             primary.window.close()
         case .closingPrimary, .finished:
@@ -1217,14 +1223,26 @@ private final class ViewerDelegate: NSObject, NSApplicationDelegate {
     private func closeProbePrimaryAfterAuxiliaryClose() {
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) { [weak self] in
             guard let self, self.lifecycleStage == .closingPrimary, let primary = self.windows.first else { return }
-            let auxiliaryID = "org.opendesk.s10-15.window-lifecycle.screen1"
-            let auxiliaryListed = NSApp.windows.contains { $0.identifier?.rawValue == auxiliaryID }
-            if auxiliaryListed || self.lifecycleAuxiliaryDisplay != nil || self.lifecycleAuxiliaryWindow != nil {
+            guard self.lifecycleAuxiliaryWillClose else {
                 let elapsed = DispatchTime.now().uptimeNanoseconds &- self.lifecycleAuxiliaryClosedAtNs
                 if elapsed < 2_000_000_000 {
                     self.closeProbePrimaryAfterAuxiliaryClose()
                 } else {
-                    self.failWindowLifecycle("guest-probe auxiliary NSWindow was not released")
+                    self.failWindowLifecycle("guest-probe auxiliary window closed without WILL_CLOSE")
+                }
+                return
+            }
+            let auxiliaryID = "org.opendesk.s10-15.window-lifecycle.screen1"
+            let auxiliaryWindows = NSApp.windows.filter { $0.identifier?.rawValue == auxiliaryID }
+            let auxiliaryListed = !auxiliaryWindows.isEmpty
+            let auxiliaryVisible = auxiliaryWindows.contains { $0.isVisible }
+            let auxiliaryWrapperReleased = self.lifecycleAuxiliaryDisplay == nil
+            if auxiliaryVisible || !auxiliaryWrapperReleased {
+                let elapsed = DispatchTime.now().uptimeNanoseconds &- self.lifecycleAuxiliaryClosedAtNs
+                if elapsed < 2_000_000_000 {
+                    self.closeProbePrimaryAfterAuxiliaryClose()
+                } else {
+                    self.failWindowLifecycle("guest-probe auxiliary window remained visible or its wrapper stayed retained")
                 }
                 return
             }
@@ -1233,7 +1251,7 @@ private final class ViewerDelegate: NSObject, NSApplicationDelegate {
                 self.failWindowLifecycle("reader, VMHost, or primary window did not remain live after auxiliary close")
                 return
             }
-            print("WINDOW_LIFECYCLE|PROBE_AUX_CLOSED_READER_LIVE|aux_listed=false|aux_released=true|primary_visible=true|vmhost_alive=true|reader_started=true")
+            print("WINDOW_LIFECYCLE|PROBE_AUX_CLOSED_READER_LIVE|aux_listed=\(auxiliaryListed)|aux_visible=\(auxiliaryVisible)|aux_wrapper_released=\(auxiliaryWrapperReleased)|primary_visible=true|vmhost_alive=true|reader_started=true")
             primary.window.close()
         }
     }

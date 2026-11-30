@@ -7605,10 +7605,10 @@ LinuxDirect с двумя vCPU, принятым RAW и seed `24301` запус�
 
 - **Компонент:** тесты (`tests/system/`), UI (`apps/macos/Sources/display_viewer_main.swift`).
 - **Суть:** до 2026-11-29 двухэкранные кадры проверялись через profile-4 host pattern paired dump и отдельный headless guest probe; общего guest-produced путь до shared-viewer `FrameReader` и двух native окон не было. Product `MachineWindowController` lifecycle уже проверен отдельно в XCTest от 2026-11-28 через `MachineController → ControlClientV2 → VMHost → MachineWindowCenter → MachineWindowController`; старое утверждение, что этот product lifecycle не проверен, устарело.
-- **Последствия:** устранено bounded test-only profile-16 smoke: [`display_viewer_two_screen_window_smoke.py`](../tests/system/display_viewer_two_screen_window_smoke.py) запускает guest probe, reader принимает generation 1 обоих экранов, два native окна получают точные fingerprints, закрытие auxiliary оставляет primary/reader/VMHost живыми, затем primary close останавливает reader и VMHost. Это не проверяет полную гостевую последовательность display driver.
-- **Условие воспроизведения:** `python3 tests/system/display_viewer_two_screen_window_smoke.py apps/.build/debug/open-desktop-display-viewer apps/.build/debug/od-vmhost probe` — PASS 2026-11-29; paired profile4/profile16 SHA smoke — PASS. Подробный native log: [`window_lifecycle_probe.log`](../work/stage10/s10-15-2026-11-28/window_lifecycle_probe.log), fingerprints screen 0 `a7e57409c99a3b25`, screen 1 `9c1b4fa5897f2025`.
-- **Статус:** решена 2026-11-29 после native profile-16 viewer smoke. Это решает shared-viewer guest-to-two-window проверку, не S10-15 в целом.
-- **Следующий шаг:** остаются guest OS/driver sequence, CAPS/error и disable/re-enable/reset/re-init gates S10-15; этот issue для viewer path закрыт.
+- **Последствия:** устранено bounded test-only profile-16 smoke: [`display_viewer_two_screen_window_smoke.py`](../tests/system/display_viewer_two_screen_window_smoke.py) запускает guest probe, reader принимает generation 1 обоих экранов, два native окна получают точные fingerprints, закрытие auxiliary оставляет primary/reader/VMHost живыми, затем primary close останавливает reader и VMHost. Native close принимает только `WILL_CLOSE`, `aux_visible=false` и освобождённый `DisplayWindow` wrapper; `aux_listed` остаётся диагностикой, поскольку при ARC закрытый невидимый `NSWindow` может оставаться в `NSApplication.windows`.
+- **Условие воспроизведения:** `python3 tests/system/display_viewer_two_screen_window_smoke.py apps/.build/debug/open-desktop-display-viewer apps/.build/debug/od-vmhost probe` — PASS 2026-11-29; paired profile4/profile16 SHA smoke — PASS. Отсутствие `WILL_CLOSE` screen 1 и удержанный wrapper — отдельные отрицательные oracle regressions. Подробный native log: [`window_lifecycle_probe.log`](../work/stage10/s10-15-2026-11-28/window_lifecycle_probe.log), fingerprints screen 0 `a7e57409c99a3b25`, screen 1 `9c1b4fa5897f2025`.
+- **Статус:** решена 2026-11-29 после native profile-16 viewer smoke и independent re-review. Это решает shared-viewer guest-to-two-window проверку в исходном S10-15 scope; поддержка гостевой ОС/production driver сюда не входит.
+- **Следующий шаг:** follow-up для гостевой ОС/driver sequence, CAPS+error и product reset/re-init/disable — [ISSUE-724](#issue-724); этот issue для viewer path закрыт.
 
 ### ISSUE-655. S10-15: `--dump-frame` просмотрщика пишет один экран за запуск, FRAME_TRANSPORT_V1.md 11.8 описывает два файла за один
 
@@ -8249,3 +8249,12 @@ LinuxDirect с двумя vCPU, принятым RAW и seed `24301` запус�
 - **Последствия:** у S10-10 остаётся baseline действующего guest-memory → ODFT slot → Metal пути. Вариант B не построен, A/B не запускался, вывод о производительности не сделан; действующий ODFT/production lifecycle не менялся.
 - **Статус:** открыта; isolated capability/lifetime proof passed, product app→VMHost integration and IOSurface B/A-B remain unverified.
 - **Следующий шаг:** определить поддерживаемый app→VMHost XPC rendezvous и identity policy; связать generation ownership с product PRESENT/RELEASE и доказать crash/timeout teardown. Только после этого запускать описанный в ADR парный A/B эксперимент с matched presentation ACKs, гостевой нагрузкой и ресурсным учётом.
+
+<a id="issue-724"></a>
+### ISSUE-724 — Guest OS driver и product reset-flow вне исходной приёмки S10-15
+
+- **Дата и основание:** 2026-11-29, при сверке исходного `c015d71` scope S10-15 с принятым freestanding evidence. Исходный DoD требует до двух независимых экранов/mode/generation, auxiliary window, явный disabled и два разных exact dumps; он не требует гостевую ОС или production display driver.
+- **Компонент:** будущие guest display drivers S10-21…S10-23 и product граница app/control/VMHost для reset/re-init/disable.
+- **Суть и последствия:** S10-15 не заявляет production guest driver `CAPS`/error path, реальную guest OS, полную driver sequence либо их поведение после reset/re-init/disable/re-enable через product UI и transport. Существующие freestanding MMIO fixtures и native viewer/product-window smokes не заменяют эти условия; их нельзя трактовать как совместимость ОС.
+- **Статус:** открыта, не блокирует принятую исходную S10-15.
+- **Следующий шаг:** реализовать и независимо проверить Linux/Windows driver work в S10-21…S10-23; затем выполнить reset/re-init/disable failure flows через фактические product UI и transport с установленным guest driver, сохранив существующие frame/session ABI и wire contracts.
