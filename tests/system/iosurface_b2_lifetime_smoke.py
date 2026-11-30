@@ -111,6 +111,10 @@ def main():
                     assert marker in content and elapsed >= 4.5, f"{mode}: phase/deadline absent ({elapsed:.2f}s)\n{content}"
                 if mode == "stale":
                     assert "STALE OLD AUTHENTICATED PING PASS" in content and "STALE FORMERLY AUTHENTICATED ENDPOINT REJECTED" in content, content
+                    before = re.search(r"PRE_CLOSE PID=(\d+) AUTHENTICATED_PING PASS", content)
+                    after = re.search(r"POST_CLOSE PID=(\d+) OLD_PING REJECTED OLD_ENDPOINT AUTH REJECTED", content)
+                    assert before and after and before.group(1) == after.group(1), content
+                    assert "SAME_PID CLOSE BOOTOUT REAP PASS" in content, content
                 add(f"MODE {mode} exit={rc} elapsed={elapsed:.2f}s\n{content.rstrip()}")
 
             app, log, label = start_hold("broker-death")

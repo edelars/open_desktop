@@ -148,7 +148,8 @@ enum IOSurfaceBrokerClient {
         return rejected ? EXIT_SUCCESS : EXIT_FAILURE
     }
     /// Keep the authenticated direct connection for the full ControlV2 lifetime.
-    static func connect(record: IOSurfaceRelayRecord, monitor: IOSurfaceDirectMonitor) -> (direct: NSXPCConnection, broker: NSXPCConnection)? {
+    static func connect(record: IOSurfaceRelayRecord, monitor: IOSurfaceDirectMonitor,
+                        endpointObserver: ((NSXPCListenerEndpoint) -> Void)? = nil) -> (direct: NSXPCConnection, broker: NSXPCConnection)? {
         if let crossService = record.testCrossService {
             guard crossService != record.service,
                   adversary(args: ["--iosurface-broker-adversary", crossService]) == EXIT_SUCCESS else { return nil }
@@ -167,6 +168,7 @@ enum IOSurfaceBrokerClient {
             fputs("S10-17 BROKER GET TIMEOUT\n", stderr); broker.invalidate(); return nil
         }
         guard let endpoint = response, record.broker.matches(broker) else { broker.invalidate(); return nil }
+        endpointObserver?(endpoint)
         let direct = NSXPCConnection(listenerEndpoint: endpoint)
         guard IOSurfaceIdentity.pin(direct, cdhash: record.app.cdhash),
               let helperNonce = IOSurfaceIdentity.random(32) else { direct.invalidate(); return nil }

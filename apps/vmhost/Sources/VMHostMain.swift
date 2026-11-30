@@ -22,6 +22,7 @@ struct VmHostSmoke {
             let args = Array(CommandLine.arguments.dropFirst())
             if let status = IOSurfaceBrokerMode.run(args) { exit(status) }
             if let status = IOSurfaceBrokerClient.adversary(args: args) { exit(status) }
+            if args == ["--iosurface-revocation-fixture"] { exit(IOSurfaceRevocationFixture.run()) }
             #if DEBUG
             if args.count == 5, args[0] == "--socket-fd", args[1] == "3",
                args[2] == "--iosurface-bootstrap-leak-check",
