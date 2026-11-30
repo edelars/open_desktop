@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Foundation
 import ODDisplay
 import ODShared
@@ -42,6 +43,7 @@ final class MachineFrameSession {
     /// Optional test observation of a frame accepted by this reader. The digest is computed inside the valid copy callback, but only when
     /// an observer is installed; regular app runs pay no hashing cost.
     private let acceptedFrameObserver: ((UUID, Int, AcceptedFrame, Int, UInt64) -> Void)?
+    private let acceptedSHAObserver: ((UUID, Int, AcceptedFrame, String) -> Void)?
     private let readerStoppedObserver: ((UUID) -> Void)?
     private var observedReaderThread: Thread?
     /// Per-screen callbacks are delivered on the main thread and carry the immutable run identity.
@@ -55,6 +57,7 @@ final class MachineFrameSession {
     init(
         fd: Int32, presenter: MetalPresenter, runID: UUID = UUID(),
         acceptedFrameObserver: ((UUID, Int, AcceptedFrame, Int, UInt64) -> Void)? = nil,
+        acceptedSHAObserver: ((UUID, Int, AcceptedFrame, String) -> Void)? = nil,
         readerStoppedObserver: ((UUID) -> Void)? = nil,
         readerDescriptorClosedObserver: (() -> Void)? = nil
     ) {
@@ -63,6 +66,7 @@ final class MachineFrameSession {
         presenters = [0: presenter]
         self.runID = runID
         self.acceptedFrameObserver = acceptedFrameObserver
+        self.acceptedSHAObserver = acceptedSHAObserver
         self.readerStoppedObserver = readerStoppedObserver
     }
 
@@ -160,12 +164,14 @@ final class MachineFrameSession {
             let beforeCursorCount = reader.primary?.cursorAcceptedCount ?? 0
             var uploaded = Set<Int>()
             var cursorUploaded = false
-            var copiedFrames: [Int: (frame: AcceptedFrame, fingerprint: UInt64)] = [:]
+            var copiedFrames: [Int: (frame: AcceptedFrame, fingerprint: UInt64, sha256: String?)] = [:]
             func upload(screen: Int, pixels: UnsafeRawPointer, frame: AcceptedFrame, presenter: MetalPresenter) -> Bool {
                 let staged = presenter.upload(pixels: pixels, frame: frame)
-                if staged, acceptedFrameObserver != nil {
+                if staged, acceptedFrameObserver != nil || acceptedSHAObserver != nil {
                     let bytes = UnsafeRawBufferPointer(start: pixels, count: frame.stride * frame.height)
-                    copiedFrames[screen] = (frame, Self.fingerprint(bytes))
+                    let fingerprint = acceptedFrameObserver == nil ? 0 : Self.fingerprint(bytes)
+                    let digest = acceptedSHAObserver.map { _ in SHA256.hash(data: Data(bytes)).map { String(format: "%02x", $0) }.joined() }
+                    copiedFrames[screen] = (frame, fingerprint, digest)
                 }
                 return staged
             }
@@ -213,6 +219,13 @@ final class MachineFrameSession {
                         DispatchQueue.main.async {
                             observer(runID, screen, accepted, acceptedCount, fingerprint)
                         }
+                    }
+                    if let observer = acceptedSHAObserver,
+                       let accepted = reader.screens[screen].lastFrame,
+                       let copied = copiedFrames[screen], copied.frame.generation == accepted.generation,
+                       let digest = copied.sha256 {
+                        let runID = runID
+                        DispatchQueue.main.async { observer(runID, screen, accepted, digest) }
                     }
                 } else if uploaded.contains(screen) {
                     presenter.discard()
@@ -293,6 +306,7 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
     init(
         machine: MachineController, displayFD: Int32, inputFD: Int32?, center: MachineWindowCenter, frame: NSRect?,
         acceptedFrameObserver: ((UUID, Int, AcceptedFrame, Int, UInt64) -> Void)? = nil,
+        acceptedSHAObserver: ((UUID, Int, AcceptedFrame, String) -> Void)? = nil,
         closeAlertResponder: ((NSAlert) -> NSApplication.ModalResponse)? = nil,
         testObservers: MachineWindowTestObservers = MachineWindowTestObservers()
     ) throws {
@@ -323,7 +337,7 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
             presenter: presenter, title: machine.displayName, contentSize: NSSize(width: 800, height: 600), mode: .fit, input: channel)
         frames = MachineFrameSession(
             fd: displayFD, presenter: presenter, runID: runID, acceptedFrameObserver: acceptedFrameObserver,
-            readerStoppedObserver: testObservers.lifecycleEvent.map { observer in
+            acceptedSHAObserver: acceptedSHAObserver, readerStoppedObserver: testObservers.lifecycleEvent.map { observer in
                 { callbackRunID in
                     observer(callbackRunID, .frameReaderThreadFinished)
                 }
@@ -640,6 +654,7 @@ final class MachineWindowCenter: NSObject, ObservableObject, MachineWindowHost {
 
     /// Test-only seams for the real product controller path; nil in the application.
     var acceptedFrameObserverForTesting: ((MachineController, UUID, Int, AcceptedFrame, Int, UInt64) -> Void)?
+    var acceptedFrameSHAObserverForTesting: ((MachineController, UUID, Int, AcceptedFrame, String) -> Void)?
     var closeAlertResponderForTesting: ((NSAlert) -> NSApplication.ModalResponse)?
     var lifecycleEventObserverForTesting: ((MachineController, UUID, MachineWindowLifecycleTestEvent) -> Void)?
     var announcementCallbackQueuedObserverForTesting: ((MachineController, UUID, @escaping () -> Void) -> Void)?
@@ -676,6 +691,12 @@ final class MachineWindowCenter: NSObject, ObservableObject, MachineWindowHost {
             } else {
                 observer = nil
             }
+            let shaObserver: ((UUID, Int, AcceptedFrame, String) -> Void)? = acceptedFrameSHAObserverForTesting.map { _ in
+                { [weak self, weak machine] runID, screen, frame, digest in
+                    guard let self, let machine else { return }
+                    self.acceptedFrameSHAObserverForTesting?(machine, runID, screen, frame, digest)
+                }
+            }
             var testObservers = MachineWindowTestObservers()
             if lifecycleEventObserverForTesting != nil {
                 testObservers.lifecycleEvent = { [weak self, weak machine] runID, event in
@@ -691,7 +712,8 @@ final class MachineWindowCenter: NSObject, ObservableObject, MachineWindowHost {
             }
             let created = try MachineWindowController(
                 machine: machine, displayFD: displayFD, inputFD: channels.input, center: self, frame: old?.display.window.frame,
-                acceptedFrameObserver: observer, closeAlertResponder: closeAlertResponderForTesting, testObservers: testObservers)
+                acceptedFrameObserver: observer, acceptedSHAObserver: shaObserver,
+                closeAlertResponder: closeAlertResponderForTesting, testObservers: testObservers)
             windows[machine.id] = created
             old?.closeWithoutQuestion()
             created.machineStateChanged(machine.runState)

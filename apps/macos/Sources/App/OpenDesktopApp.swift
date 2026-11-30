@@ -21,6 +21,11 @@ struct OpenDesktopApp: App {
             IOSurfaceRelaySmoke.run(bundle: arguments[1], mode: mode.isEmpty ? "normal" : String(mode.dropFirst()),
                                     crossService: arguments.count == 3 ? arguments[2] : nil)
         }
+        if arguments.count == 4 && arguments[0] == "--native-conin-smoke" {
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 1) {
+                NativeConInSmoke.run(bundlePath: arguments[1], wrapperPath: arguments[2], logPath: arguments[3])
+            }
+        }
         let options: AppOptions
         do {
             options = try AppOptions(arguments: Array(CommandLine.arguments.dropFirst()))

@@ -383,6 +383,8 @@
 
 ### S10-16. Ввод мыши и клавиатуры из окна — v1 host transport исторически проверен; v2 host slice на независимом ревью
 
+**Native AppKit diagnostic (2026-11-30):** opt-in product-window smoke reached ConIn READY generation 2, SHA-256 `5fb54a52d1ff462760e082c3affd1c70184d14b36c32b805cf531bba28347279` (`GUEST_DELIVERY=0`). During the live 180-second activation wait, app PID 56053 reported window 179544 `visible=true`, `activeSpace=true`, `key=false`, foreground PID 397; the desktop bridge returned `cgWindowNotFound` for the running bundle. The probe failed on activation timeout: no DOWN/UP was sent, and VMHost reported `endpoint_unbound=true`, `accepted=0`. `/usr/bin/open -W` returned 0 despite the failure marker; it is not the smoke result. Use `python3 tests/system/native_conin_app_smoke.py --app <signed-app> --machine <new-odvm-dir> --firmware-image <conin-odfw> --host-log <new-host-log> --result-log <new-result-log>` to propagate the application result marker. Exact launch and raw output: [native activation evidence](data/stage10/s10-16-native-activation-2026-11-30.txt). S10-16 remains open pending foreground activation and the gen3/gen4, pause/resume and teardown assertions.
+
 #### Host v2 slice (2026-11-27)
 
 - Новая нормативная спецификация [INPUT_TRANSPORT_V2.md](../../protocols/control/INPUT_TRANSPORT_V2.md) выделяет v2 отдельной версией ODIT. Текущие UI launchers выбирают v2 явно через `--input-version 2`; VMHost отклоняет чужую версию до чтения kind/payload, отвечает `VERSION` собственной версией и закрывает только input channel. UI initiator отмечает несовпадение и закрывает соединение. Вызовы без версии сохраняют v1; [INPUT_TRANSPORT_V1.md](../../protocols/control/INPUT_TRANSPORT_V1.md) и его payload semantics не менялись.
