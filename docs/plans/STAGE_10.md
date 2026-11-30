@@ -428,6 +428,8 @@
 
 **C3 API prerequisite:** локальный [synthetic CPU→GPU probe](../../tests/system/iosurface_gpu_prerequisite.swift) с `.shared` IOSurface прошёл три проверки всех байтов на Apple M3 Max; [отчёт](../reports/STAGE_10_REPORT.md#s10-17-c3-gpu-prototype--preliminary-not-accepted) фиксирует также предварительный WIP и отсутствие фактического показа. Межпроцессная GPU-приёмка и S10-17 остаются открыты.
 
+**C3 offscreen diagnostic:** подписанный app/helper прошёл test-only путь с тремя firmware guest frames, двумя leases и DRAIN; [evidence](../reports/data/stage10/s10-17-c3-offscreen-2026-11-30.txt). Это не фактический показ и не полная GPU-приёмка: PRESENTED, window redraw и смерть при активном GPU reader не подтверждены.
+
 - [ ] Критерий задачи не принят; bounded test harness PASS (2026-11-29), product integration/A-B remain open.
 - **B2 lifetime proof:** штатно собранный подписанный debug bundle прошёл process matrix: раздельный SIGKILL app/helper/broker после READY, broker/direct timeout, сохранённый stale endpoint и параллельные cross-run. [Raw evidence](../reports/data/stage10/s10-17-b2-lifetime-2026-11-29.txt); на момент B2 отзыв тем же ранее авторизованным PID оставался открытым, проверен в B3 ниже. Регистрация/совместная авария, отказ самоуничтожения job, release и реальный `/Applications` остаются открыты.
 - **B3, 2026-11-30:** fixture подтвердил PING до close и отказ старого PING и endpoint у того же PID после фактического закрытия lease и bootout; fresh run прошёл. [Evidence](../reports/data/stage10/s10-17-b3-revoke-2026-11-30.txt). Отказ reconnect дополнительно может объясняться one-connection gate; прежнее соединение проверено непосредственно. Прочие условия B2 и frame/A-B остаются открыты.

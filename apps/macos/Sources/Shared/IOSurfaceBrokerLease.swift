@@ -2,6 +2,14 @@ import Darwin
 import Foundation
 import IOSurface
 
+public protocol IOSurfaceGPUReceiver: AnyObject {
+    func install(_ descriptor: Data, surfaces: [IOSurface], reply: @escaping (Data) -> Void)
+    func present(_ token: Data, reply: @escaping (Data) -> Void)
+    func drain(_ snapshot: Data, reply: @escaping (Data) -> Void)
+    func closePool(_ identity: Data, reply: @escaping (Data) -> Void)
+    func close()
+}
+
 /// Transient per-run LaunchAgent lease for S10-17 Stage A.  No capability is
 /// placed in its plist or arguments; this object is only the typed endpoint relay.
 public final class IOSurfaceBrokerLease: NSObject, NSXPCListenerDelegate {
@@ -13,6 +21,7 @@ public final class IOSurfaceBrokerLease: NSObject, NSXPCListenerDelegate {
     private let testTimeout: String?
     private let testSurface: Bool
     private let testFramePool: Bool
+    private let gpuFactory: ((UUID, UInt64, IOSurfaceGPUHelperRPC, @escaping () -> Void) -> IOSurfaceGPUReceiver)?
     private var capability: Data
     private var brokerIdentity: IOSurfacePeerIdentity?
     private var brokerConnection: NSXPCConnection?
@@ -30,7 +39,8 @@ public final class IOSurfaceBrokerLease: NSObject, NSXPCListenerDelegate {
     private let cleanupDone = DispatchGroup()
     private var cleanupStarted = false
 
-    public init(vmhost: String, testTimeout: String? = nil, testSurface: Bool = false, testFramePool: Bool = false) throws {
+    public init(vmhost: String, testTimeout: String? = nil, testSurface: Bool = false, testFramePool: Bool = false,
+                gpuFactory: ((UUID, UInt64, IOSurfaceGPUHelperRPC, @escaping () -> Void) -> IOSurfaceGPUReceiver)? = nil) throws {
         let id = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
         guard let executable = Bundle.main.executableURL?.path,
               let appHash = IOSurfaceIdentity.cdhash(path: executable),
@@ -42,6 +52,7 @@ public final class IOSurfaceBrokerLease: NSObject, NSXPCListenerDelegate {
         self.testTimeout = testTimeout
         self.testSurface = testSurface
         self.testFramePool = testFramePool
+        self.gpuFactory = gpuFactory
         capability = secret
         deadline = DispatchTime.now().uptimeNanoseconds + 20_000_000_000
         run = UUID().uuidString
@@ -179,12 +190,19 @@ public final class IOSurfaceBrokerLease: NSObject, NSXPCListenerDelegate {
               DispatchTime.now().uptimeNanoseconds < deadline,
               IOSurfaceIdentity.pin(connection, cdhash: helperHash) else { lock.unlock(); return false }
         directClaimed = true
+        if gpuFactory != nil { connection.remoteObjectInterface = IOSurfaceGPUInterfaces.helper() }
         let service = IOSurfaceDirectService(capability: capability, run: run, epoch: epoch, deadline: deadline,
                                              testTimeout: testTimeout == "direct", testSurface: testSurface,
                                              testFramePool: testFramePool, onPoolFailure: { [weak self] in
             DispatchQueue.global().async { _ = self?.close() }
         })
-        connection.exportedInterface = IOSurfaceDirectInterface.make()
+        if let factory = gpuFactory, let uuid = UUID(uuidString: run),
+           let helper = connection.remoteObjectProxyWithErrorHandler({ [weak service] _ in service?.close() }) as? IOSurfaceGPUHelperRPC {
+            service.gpuReceiver = factory(uuid, epoch, helper, { [weak service, weak self] in
+                service?.close(); DispatchQueue.global().async { _ = self?.close() }
+            })
+        }
+        connection.exportedInterface = gpuFactory == nil ? IOSurfaceDirectInterface.make() : IOSurfaceGPUInterfaces.app()
         connection.exportedObject = service
         let lost: () -> Void = { [weak self, weak connection, weak service] in
             service?.close()
@@ -201,7 +219,7 @@ public final class IOSurfaceBrokerLease: NSObject, NSXPCListenerDelegate {
         return true
     }
 }
-final class IOSurfaceDirectService: NSObject, IOSurfaceDirectRPC {
+final class IOSurfaceDirectService: NSObject, IOSurfaceGPUAppRPC {
     private let lock = NSLock()
     private var capability: Data
     private let run: String
@@ -220,6 +238,7 @@ final class IOSurfaceDirectService: NSObject, IOSurfaceDirectRPC {
     private var surfaceImports = 0
     private var surfaceDrops = 0
     private var frameReceiver: IOSurfaceFrameReceiver?
+    var gpuReceiver: IOSurfaceGPUReceiver?
     private let onPoolFailure: () -> Void
     init(capability: Data, run: String, epoch: UInt64, deadline: UInt64, testTimeout: Bool = false, testSurface: Bool = false,
          testFramePool: Bool = false, onPoolFailure: @escaping () -> Void = {}) {
@@ -235,14 +254,16 @@ final class IOSurfaceDirectService: NSObject, IOSurfaceDirectRPC {
     }
     deinit { close() }
     func close() {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
         IOSurfaceIdentity.erase(&capability)
         frameReceiver?.close(); frameReceiver = nil
+        let gpu = gpuReceiver; gpuReceiver = nil
         if heldSurface != nil { heldSurface = nil; surfaceDrops += 1 }
         if testSurface && surfaceImports > 0 && surfaceStage != 3 {
             fputs("SURFACE APP_CLOSE IMPORTS=\(surfaceImports) DROPS=\(surfaceDrops) TEXTURES=0\n", stderr)
         }
         authenticated = false; attempted = true; helperNonce = nil; appNonce = nil
+        lock.unlock(); gpu?.close()
     }
     func challenge(_ nonce: Data, reply: @escaping (Data?, Data?) -> Void) {
         if testTimeout { return }
@@ -293,17 +314,27 @@ final class IOSurfaceDirectService: NSObject, IOSurfaceDirectRPC {
     private func authorizedFrameReceiver() -> IOSurfaceFrameReceiver? {
         lock.lock(); defer { lock.unlock() }; return authenticated ? frameReceiver : nil
     }
+    private func authorizedGPUReceiver() -> IOSurfaceGPUReceiver? {
+        lock.lock(); defer { lock.unlock() }; return authenticated ? gpuReceiver : nil
+    }
     func installPool(_ descriptor: Data, surfaces: [IOSurface], reply: @escaping (Data) -> Void) {
+        if let gpu = authorizedGPUReceiver() { gpu.install(descriptor, surfaces: surfaces, reply: reply); return }
         guard let receiver = authorizedFrameReceiver() else { close(); reply(Data()); onPoolFailure(); return }
         receiver.install(descriptor, surfaces: surfaces, reply: reply)
     }
     func present(_ token: Data, reply: @escaping (Data) -> Void) {
+        if let gpu = authorizedGPUReceiver() { gpu.present(token, reply: reply); return }
         guard let receiver = authorizedFrameReceiver() else { close(); reply(Data()); onPoolFailure(); return }
         receiver.present(token, reply: reply)
     }
     func closePool(_ identity: Data, reply: @escaping (Data) -> Void) {
+        if let gpu = authorizedGPUReceiver() { gpu.closePool(identity, reply: reply); return }
         guard let receiver = authorizedFrameReceiver() else { close(); reply(Data()); onPoolFailure(); return }
         receiver.closePool(identity, reply: reply)
+    }
+    func drainPool(_ snapshot: Data, reply: @escaping (Data) -> Void) {
+        guard let gpu = authorizedGPUReceiver() else { close(); reply(Data()); onPoolFailure(); return }
+        gpu.drain(snapshot, reply: reply)
     }
     func releaseFrameForTesting(slot: Int) -> Bool { authorizedFrameReceiver()?.release(slot: slot) ?? false }
     func pendingFramesForTesting() -> Int { authorizedFrameReceiver()?.pendingMask() ?? 0 }

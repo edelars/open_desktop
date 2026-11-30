@@ -37,6 +37,24 @@ public enum IOSurfaceDirectInterface {
     }
 }
 
+/// Private C3-only interfaces. They are installed only by the explicit GPU
+/// fixture; production and CPU-only direct connections retain the v1 API.
+@objc public protocol IOSurfaceGPUAppRPC: IOSurfaceDirectRPC {
+    func drainPool(_ snapshot: Data, reply: @escaping (Data) -> Void)
+}
+@objc public protocol IOSurfaceGPUHelperRPC {
+    func presented(_ evidence: Data, reply: @escaping (Data) -> Void)
+    func requestDrain(_ identity: Data, reply: @escaping (Data) -> Void)
+}
+public enum IOSurfaceGPUInterfaces {
+    public static func app() -> NSXPCInterface {
+        let interface = NSXPCInterface(with: IOSurfaceGPUAppRPC.self)
+        od_xpc_allow_surface_arrays(Unmanaged.passUnretained(interface).toOpaque())
+        return interface
+    }
+    public static func helper() -> NSXPCInterface { NSXPCInterface(with: IOSurfaceGPUHelperRPC.self) }
+}
+
 /// Versioned private bootstrap; capability is sent only through inherited fd 8.
 public struct IOSurfaceRelayRecord: Codable {
     public let version: Int

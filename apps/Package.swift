@@ -48,7 +48,7 @@ let package = Package(
             path: "vmhost/Sources",
             exclude: ["ODHostABI", ".gitkeep"],
             sources: [
-                "InputChannel.swift", "InputOwnerSmoke.swift", "FirmwareMachineOwner.swift", "FrameTransport.swift", "DisplayFrameBenchmark.swift", "DisplayFaultHook.swift", "BundleLock.swift", "Lifecycle.swift", "LinuxDirectRunner.swift", "AgentProtocol.swift", "AgentService.swift", "IOSurfaceBroker.swift", "IOSurfaceRevocationFixture.swift", "IOSurfaceTransferFixture.swift", "IOSurfaceFrameProducer.swift", "IOSurfaceFrameFixture.swift", "ControlV2Host.swift", "VMHostMain.swift",
+                "InputChannel.swift", "InputOwnerSmoke.swift", "FirmwareMachineOwner.swift", "FrameTransport.swift", "DisplayFrameBenchmark.swift", "DisplayFaultHook.swift", "BundleLock.swift", "Lifecycle.swift", "LinuxDirectRunner.swift", "AgentProtocol.swift", "AgentService.swift", "IOSurfaceBroker.swift", "IOSurfaceRevocationFixture.swift", "IOSurfaceTransferFixture.swift", "IOSurfaceFrameProducer.swift", "IOSurfaceFrameFixture.swift", "IOSurfaceGPUFixture.swift", "ControlV2Host.swift", "VMHostMain.swift",
             ],
             linkerSettings: [
                 .unsafeFlags([hostLibrary("debug")], .when(configuration: .debug)),
@@ -80,7 +80,7 @@ let package = Package(
             dependencies: ["ODShared"],
             path: "macos/Sources",
             exclude: ["Shared", "App", "ODAtomics", "ODHostConstants", "ODUtf8proc", "launcher.swift", "display_viewer_main.swift", ".gitkeep"],
-            sources: ["DisplayWindow.swift", "MetalPresenter.swift", "InputChannel.swift"],
+            sources: ["DisplayWindow.swift", "MetalPresenter.swift", "InputChannel.swift", "GPUFrameProbe.swift"],
             linkerSettings: [.linkedFramework("AppKit"), .linkedFramework("Metal"), .linkedFramework("QuartzCore")]
         ),
         // Smoke programs of stage 10 (windows with Metal; spawn of VMHost). They link no Rust code.
@@ -88,7 +88,7 @@ let package = Package(
             name: "open-desktop-display-viewer",
             dependencies: ["ODShared", "ODDisplay"],
             path: "macos/Sources",
-            exclude: ["Shared", "App", "ODAtomics", "ODHostConstants", "ODUtf8proc", "launcher.swift", "DisplayWindow.swift", "MetalPresenter.swift", "InputChannel.swift", ".gitkeep"],
+            exclude: ["Shared", "App", "ODAtomics", "ODHostConstants", "ODUtf8proc", "launcher.swift", "DisplayWindow.swift", "MetalPresenter.swift", "InputChannel.swift", "GPUFrameProbe.swift", ".gitkeep"],
             sources: ["display_viewer_main.swift"],
             linkerSettings: [.linkedFramework("AppKit"), .linkedFramework("Metal"), .linkedFramework("QuartzCore")]
         ),
@@ -97,7 +97,7 @@ let package = Package(
             dependencies: ["ODShared", "ODHostConstants"],
             path: "macos/Sources",
             exclude: [
-                "Shared", "App", "ODAtomics", "ODHostConstants", "ODUtf8proc", "DisplayWindow.swift", "MetalPresenter.swift", "InputChannel.swift",
+                "Shared", "App", "ODAtomics", "ODHostConstants", "ODUtf8proc", "DisplayWindow.swift", "MetalPresenter.swift", "InputChannel.swift", "GPUFrameProbe.swift",
                 "display_viewer_main.swift", ".gitkeep",
             ],
             sources: ["launcher.swift"]
