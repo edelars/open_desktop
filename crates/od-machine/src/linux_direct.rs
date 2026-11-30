@@ -59,7 +59,7 @@ use std::cell::Cell;
 
 mod interleaved;
 mod observed;
-mod profile;
+pub(crate) mod profile;
 mod threaded;
 pub use interleaved::{
     LinuxInterleavedRunReport, LinuxInterleavedVcpu,
@@ -1714,6 +1714,7 @@ fn run_linux_direct_board_set_with_post_iret_index(
             selected_elf_stack_copy,
             selected_delay_tsc_call_summary,
             schedule_standalone,
+            None,
         )
     } else {
         boot.board.run_linux_boot_cpl0_set(
@@ -1768,6 +1769,8 @@ const MARKER_CHECKPOINT_ID: u8 = 1;
 /// What [`run_firmware_unified`] reports besides the usual run report.
 #[derive(Debug, Eq, PartialEq)]
 pub struct FirmwareUnifiedRun {
+    /// Counters for the interleaved Windows vCPUs, absent for the single-vCPU loop.
+    pub vcpus: Option<Vec<FirmwareVcpuCounters>>,
     /// The run report; `exit` is the set's exit in `PagedProbeExit` terms.
     pub run: FirmwareRunReport,
     /// The `Debug` text of the set's own final exit.
@@ -1821,6 +1824,23 @@ pub struct FirmwareUnifiedRun {
     /// and whether it was a write, read from the unprefixed `0F 30`/`0F 32` at RIP. `None` for
     /// every other end of the run (a prefixed form stops on its prefix and is not reported).
     pub unsupported_msr: Option<UnsupportedMsr>,
+}
+
+/// Scheduler accounting for one vCPU in an interleaved run.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FirmwareVcpuCounters {
+    pub retired: u64,
+    pub cpl3_retired: u64,
+    pub turns: u64,
+    pub steps: u64,
+    pub wakes: u64,
+    pub halts: u64,
+    pub halted_ns: u64,
+    pub init_applied: u64,
+    pub started: u64,
+    pub first_sipi_ns: Option<u64>,
+    pub first_long_mode_ns: Option<u64>,
+    pub nmi_delivered: u64,
 }
 
 /// S7-32 slice F: an `RDMSR`/`WRMSR` a unified run stopped on.
@@ -2061,7 +2081,7 @@ impl UnifiedGuest {
     /// kernel's `LDMXCSR` in `kernel_fpu_begin_mask`, ISSUE-636). Windows: `OdX8664V2Windows`
     /// (ADR-0013). S7-32: the Windows guest also reads IA32_APIC_BASE (the BSP and xAPIC enable
     /// bits) and runs with the clock owner (the LAPIC timer); the Linux guest keeps its members.
-    const fn cpl0_set_members(self) -> LinuxCpl0SetMembers {
+    pub(crate) const fn cpl0_set_members(self) -> LinuxCpl0SetMembers {
         let windows = matches!(self, Self::Windows);
         LinuxCpl0SetMembers {
             cpuid_profile: self.cpuid_profile(),
@@ -2160,17 +2180,63 @@ pub fn run_firmware_unified_guest(
     op_histogram: bool,
     guest: UnifiedGuest,
 ) -> Result<FirmwareUnifiedRun, crate::FirmwareBoardError> {
+    run_firmware_unified_guest_inner(
+        board,
+        instruction_budget,
+        marker_rip,
+        trace,
+        system_table,
+        op_histogram,
+        guest,
+        None,
+    )
+}
+
+/// Run a unified firmware guest and observe continuing quantum boundaries after clock accounting.
+pub fn run_firmware_unified_guest_with_quantum_hook(
+    board: &mut LoadedFirmwareBoard,
+    instruction_budget: u64,
+    marker_rip: Option<u64>,
+    trace: Vec<CallTraceTarget>,
+    system_table: Option<u64>,
+    op_histogram: bool,
+    guest: UnifiedGuest,
+    mut hook: impl FnMut(&LoadedFirmwareBoard, crate::QuantumProgress),
+) -> Result<FirmwareUnifiedRun, crate::FirmwareBoardError> {
+    run_firmware_unified_guest_inner(
+        board,
+        instruction_budget,
+        marker_rip,
+        trace,
+        system_table,
+        op_histogram,
+        guest,
+        Some(&mut hook),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_firmware_unified_guest_inner(
+    board: &mut LoadedFirmwareBoard,
+    instruction_budget: u64,
+    marker_rip: Option<u64>,
+    trace: Vec<CallTraceTarget>,
+    system_table: Option<u64>,
+    op_histogram: bool,
+    guest: UnifiedGuest,
+    hook: Option<&mut dyn FnMut(&LoadedFirmwareBoard, crate::QuantumProgress)>,
+) -> Result<FirmwareUnifiedRun, crate::FirmwareBoardError> {
     if !board.has_firmware_entry() || !board.has_linux_profile() {
         return Err(crate::FirmwareBoardError::Config(
             "run_firmware_unified needs a firmware board with the Linux profile",
         ));
     }
-    if board.vcpu_count() != 1 {
+    let windows = guest == UnifiedGuest::Windows;
+    if board.vcpu_count() == 0 || (board.vcpu_count() != 1 && !windows) {
         return Err(crate::FirmwareBoardError::Config(
             "run_firmware_unified runs one vCPU",
         ));
     }
-    let windows = guest == UnifiedGuest::Windows;
     if !windows && !board.pit_pic_irq_available() {
         return Err(crate::FirmwareBoardError::Config(
             "run_firmware_unified needs the Linux-profile PIT and 8259",
@@ -2181,6 +2247,18 @@ pub fn run_firmware_unified_guest(
             "run_firmware_unified (Windows) needs the Linux-profile PIT and no 8259 source",
         ));
     }
+    if windows
+        && board.vcpu_count() > 1
+        && (marker_rip.is_some() || !trace.is_empty() || system_table.is_some() || op_histogram)
+    {
+        return Err(crate::FirmwareBoardError::Config(
+            "run_firmware_unified Windows SMP does not support marker, trace, or histogram diagnostics",
+        ));
+    }
+    board.set_unified_progress(hook.as_ref().map(|_| crate::QuantumProgress {
+        retired: 0,
+        quanta: 0,
+    }));
     // The entry state of a ROM models no descriptors; see `model_unified_entry_descriptors`.
     crate::firmware_board::model_unified_entry_descriptors(board.state_mut());
 
@@ -2256,16 +2334,114 @@ pub fn run_firmware_unified_guest(
     if op_histogram {
         board.enable_op_histogram();
     }
-    let result =
-        board.run_linux_boot_cpl0_set(instruction_budget, &set, false, members.fetch_cache, true);
-    let call_trace = board.take_call_trace();
-    let op_histogram = board.take_op_histogram();
-    cpu_cells.commit(
+    let result = if windows && board.vcpu_count() > 1 {
+        // The legacy AP dispatcher runs before the AP reaches long mode, so its CPUID source must
+        // already match the Windows profile that the per-vCPU quantum will expose later.
+        board.set_cpuid_profile(guest.cpuid_profile());
+        let boot_cr3 = board.cr3();
         board
             .vcpu_mut(BOOT_VCPU_INDEX)
-            .expect("a firmware board has a boot vCPU"),
-    );
-    board.set_pci_config_address(pci_cell.get());
+            .expect("a firmware board has a boot vCPU")
+            .state
+            .cr3
+            .get_or_insert(boot_cr3);
+        let smp_result = crate::firmware_board::windows_quantum::run_windows_interleaved_with_hook(
+            board,
+            instruction_budget,
+            hook,
+        );
+        // Derived board diagnostics (CR3 and the PCI CF8 latch) reflect the BSP's final vCPU and
+        // shared bus state, including a guest prefix that ran before a scheduler error.
+        let views_result = board.sync_linux_boot_views();
+        let (finished, counters, retired, cpl3_retired, long_mode_ns, observations) = smp_result?;
+        views_result?;
+        let cpl3_total = cpl3_retired.iter().sum();
+        let exit = match finished {
+            crate::smp_scheduler::Finished::AllIdle
+                if board
+                    .vcpu(BOOT_VCPU_INDEX)
+                    .is_some_and(|vcpu| vcpu.activity() == od_isa::CpuActivity::Halted) =>
+            {
+                PagedProbeExit::Halted
+            }
+            crate::smp_scheduler::Finished::AllIdle => PagedProbeExit::Shutdown,
+            crate::smp_scheduler::Finished::Stopped => PagedProbeExit::Stopped,
+            crate::smp_scheduler::Finished::BudgetExhausted
+            | crate::smp_scheduler::Finished::ScheduleEnd => PagedProbeExit::BudgetExhausted,
+        };
+        Ok(crate::firmware_board::LinuxSetRunReport {
+            smp_counters: Some(
+                counters
+                    .iter()
+                    .zip(cpl3_retired)
+                    .zip(long_mode_ns)
+                    .map(
+                        |((c, cpl3_retired), first_long_mode_ns)| FirmwareVcpuCounters {
+                            retired: c.retired,
+                            cpl3_retired,
+                            turns: c.turns,
+                            steps: c.steps,
+                            wakes: c.wakes,
+                            halts: c.halts,
+                            halted_ns: c.halted_ns,
+                            init_applied: c.init_applied,
+                            started: c.started,
+                            first_sipi_ns: c.first_sipi_ns,
+                            first_long_mode_ns,
+                            nmi_delivered: c.nmi_delivered,
+                        },
+                    )
+                    .collect(),
+            ),
+            run: crate::FirmwareRunReport {
+                exit,
+                page_fault: None,
+                memory_error: None,
+                retired,
+                quanta: counters.iter().map(|counter| counter.turns).sum(),
+                com1: board.com1_transcript().to_vec(),
+                virtual_ns: board.clock().now_ns(),
+                tsc_hz: board.clock().tsc_hz(),
+                rdtsc_reads: None,
+                rdtsc_reads_by_cpl: None,
+                pit_port_b_reads: None,
+                pit_counter_port_reads: None,
+                stop_reason: board.acpi_pm().and_then(|pm| pm.stop_request()),
+            },
+            translation_context_changes: observations.cr3_changes,
+            set_exit_detail: format!("WindowsSmp({finished:?})"),
+            cpuid_divergence_leaf: None,
+            user_entry: None,
+            cpl3_retired: cpl3_total,
+            syscall_journal: SyscallJournal::default(),
+            exceptions_delivered: observations.exceptions,
+            page_faults_delivered: observations.page_faults,
+            general_protection_faults_delivered: observations.general_protection_faults,
+            execution_observations: None,
+            irq: observations.irq,
+        })
+    } else {
+        board.run_linux_boot_cpl0_set_with_quantum_hook(
+            instruction_budget,
+            &set,
+            false,
+            members.fetch_cache,
+            true,
+            hook,
+        )
+    };
+    let call_trace = board.take_call_trace();
+    let op_histogram = board.take_op_histogram();
+    if board.vcpu_count() == 1 {
+        cpu_cells.commit(
+            board
+                .vcpu_mut(BOOT_VCPU_INDEX)
+                .expect("a firmware board has a boot vCPU"),
+        );
+    }
+    if board.vcpu_count() == 1 {
+        board.set_pci_config_address(pci_cell.get());
+    }
     let first_page_fault = board.first_delivered_page_fault().map(|(cr2, error_code)| {
         let walk = board
             .raw_page_walk(cr2)
@@ -2343,6 +2519,8 @@ pub fn run_firmware_unified_guest(
                 .map(|activity| format!("{activity:?}")),
             source: if board.pit_pic_source().is_some() {
                 "pit_pic"
+            } else if board.vcpu_count() > 1 && board.pit_ioapic_source().is_some() {
+                "pit_ioapic"
             } else {
                 "none"
             },
@@ -2386,6 +2564,7 @@ pub fn run_firmware_unified_guest(
         })
         .collect();
     Ok(FirmwareUnifiedRun {
+        vcpus: report.smp_counters,
         run: report.run,
         set_exit_detail: report.set_exit_detail,
         members: names,
@@ -12525,6 +12704,7 @@ mod tests {
                 false,
                 false,
                 false,
+                None,
             )
             .expect("board run");
 

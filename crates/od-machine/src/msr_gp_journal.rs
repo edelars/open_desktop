@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// One journaled `RDMSR`/`WRMSR`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MsrGpEntry {
+    pub vcpu: usize,
     /// ECX of the instruction.
     pub index: u32,
     /// `WRMSR` (true) or `RDMSR`.
@@ -88,6 +89,7 @@ mod tests {
         let journal = MsrGpJournal::new(2);
         for index in 0..5u32 {
             journal.record(MsrGpEntry {
+                vcpu: 0,
                 index,
                 write: false,
                 rip: u64::from(index),

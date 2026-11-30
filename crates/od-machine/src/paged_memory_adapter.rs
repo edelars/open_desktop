@@ -3024,6 +3024,58 @@ pub(crate) fn run_cpl0_set_loop(
     }
 }
 
+/// The shared-bus CPL0 set loop with the per-vCPU turbo engine enabled.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_cpl0_set_loop_turbo(
+    state: &mut LongModeState,
+    bus: LoopBus<'_>,
+    split_gate: Option<&dyn crate::bus::SplitLockGate>,
+    vcpu: usize,
+    cr3: u64,
+    efer: u64,
+    context: AccessContext,
+    instruction_budget: u64,
+    rflags_defined: u64,
+    set: &Cpl0ProfileSet<'_>,
+    rdtsc: Option<&mut dyn FnMut() -> u64>,
+    stop: impl FnMut() -> bool,
+    committed_write: impl FnMut(GuestPhysicalRange),
+    cpuid_boundary: bool,
+    cache: Option<&FetchTranslationCache>,
+    irq: Option<IrqBoundaryHook<'_>>,
+    turbo: crate::turbo::TurboHook<'_>,
+    exception_delivery: ExceptionDeliveryMode<'_>,
+    stop_after_mmio: bool,
+    on_syscall: Option<&mut dyn FnMut(SyscallEvent)>,
+    cr0_journal: Option<&crate::cr0_journal::Cr0Journal>,
+) -> PagedCpl0SetReport {
+    run_cpl0_set_loop_impl::<false, false, false>(
+        state,
+        bus,
+        split_gate,
+        vcpu,
+        cr3,
+        efer,
+        context,
+        instruction_budget,
+        rflags_defined,
+        set,
+        rdtsc,
+        stop,
+        committed_write,
+        cpuid_boundary,
+        cache,
+        irq,
+        None,
+        None,
+        exception_delivery,
+        stop_after_mmio,
+        on_syscall,
+        Some(turbo),
+        cr0_journal,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_cpl0_set_loop_impl<
     const TRACE_ENABLED: bool,
@@ -3647,6 +3699,7 @@ fn run_cpl0_set_loop_impl<
         // S7-32 diagnostic: the instruction a refused access of this step belongs to; the bus
         // reads it only on the error path, and only with a log installed (`--device-errors log`).
         let io = io.with_device_error_context(crate::bus::DeviceErrorContext {
+            vcpu,
             rip: instruction_rip,
             cpl: if cpl3 { 3 } else { 0 },
             retired_in_call: instructions_executed - quantum_base,
@@ -3745,6 +3798,7 @@ fn run_cpl0_set_loop_impl<
                 )
             {
                 journal.record(cr0_journal_entry(
+                    vcpu,
                     journal,
                     state,
                     instruction_rip,
@@ -3777,6 +3831,7 @@ fn run_cpl0_set_loop_impl<
                     })
             {
                 journal.record(crate::msr_gp_journal::MsrGpEntry {
+                    vcpu,
                     index,
                     write,
                     rip: instruction_rip,
@@ -4151,6 +4206,7 @@ fn run_cpl0_set_loop_impl<
             };
             if let Some(journal) = cr0_journal {
                 journal.record(cr0_journal_entry(
+                    vcpu,
                     journal,
                     state,
                     instruction_rip,
@@ -4979,6 +5035,7 @@ pub(crate) fn deliver_nmi_at_boundary(
 /// the journaled one).
 #[allow(clippy::too_many_arguments)]
 fn cr0_journal_entry(
+    vcpu: usize,
     journal: &crate::cr0_journal::Cr0Journal,
     state: &LongModeState,
     rip: u64,
@@ -4990,6 +5047,7 @@ fn cr0_journal_entry(
     interrupts_delivered: u64,
 ) -> crate::cr0_journal::Cr0JournalEntry {
     crate::cr0_journal::Cr0JournalEntry {
+        vcpu,
         rip,
         cpl: if cpl3 { 3 } else { 0 },
         old,
@@ -4999,7 +5057,7 @@ fn cr0_journal_entry(
         rdi: state.gpr[od_isa::Register::Rdi as usize],
         retired: journal.retired_base() + retired_in_quantum,
         exceptions_delivered: journal.exceptions_base() + delivered_exceptions,
-        interrupts_delivered,
+        interrupts_delivered: journal.interrupts_base() + interrupts_delivered,
     }
 }
 
@@ -5708,6 +5766,16 @@ fn post_iret_context_matches(pending: &PendingPostIretObservation, state: &LongM
 }
 
 impl<'a> PagedMovMemoryAdapter<'a> {
+    fn turbo_watch_pending(&self) -> bool {
+        let Some(view) = self.turbo_tlb else {
+            return false;
+        };
+        // SAFETY: `turbo_tlb` is installed from `TurboEngine::tlbs()` for this synchronous set-loop
+        // call, and its engine remains mutably borrowed until the adapter is dropped.
+        let engine_index = unsafe { (*view).engine_index };
+        self.bus.physical_memory().watch_pending_for(engine_index)
+    }
+
     fn capture_post_iret_page_walk(
         &mut self,
         pending: PendingPostIretObservation,
@@ -6659,7 +6727,7 @@ impl<'a> GuestMemory for PagedMovMemoryAdapter<'a> {
         // a write may have changed a translation the TLB holds. Everything else below is
         // untouched.
         if let Some(view) = self.turbo_tlb
-            && !self.bus.physical_memory().watch_pending()
+            && !self.turbo_watch_pending()
             && self
                 .direct_read_width(address, context, destination.len())
                 .is_some()
@@ -6815,7 +6883,7 @@ impl<'a> GuestMemory for PagedMovMemoryAdapter<'a> {
         // (no `write_crossing_page`, no `CrossesPage`), the large-RAM profile, the capture modes
         // off.
         if let Some(view) = self.turbo_tlb
-            && !self.bus.physical_memory().watch_pending()
+            && !self.turbo_watch_pending()
             && context.origin == AccessOrigin::Explicit
             && (address & 0xfff) + expected as u64 <= 0x1000
             && self.large_ram_profile

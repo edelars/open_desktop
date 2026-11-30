@@ -112,6 +112,32 @@ pub(crate) const WATCH_TABLE: u8 = 2;
 /// The most writes to watched pages logged between two takes; beyond it only an overflow flag
 /// is kept.
 const WATCH_LOG_LIMIT: usize = 1 << 16;
+/// Firmware boards support at most four vCPUs, and each owns one turbo-engine watch bit pair.
+const WATCH_ENGINE_COUNT: usize = 4;
+
+fn watch_bit(engine: usize, kind: u8) -> u8 {
+    assert!(
+        engine < WATCH_ENGINE_COUNT,
+        "turbo engine index out of range"
+    );
+    kind << (engine * 2)
+}
+
+struct CodeWatchJournal {
+    hits: std::sync::Mutex<Vec<(u64, u64)>>,
+    pending: std::sync::atomic::AtomicBool,
+    overflow: std::sync::atomic::AtomicBool,
+}
+
+impl CodeWatchJournal {
+    fn new() -> Self {
+        Self {
+            hits: std::sync::Mutex::new(Vec::new()),
+            pending: std::sync::atomic::AtomicBool::new(false),
+            overflow: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MemoryRegionKind {
@@ -395,11 +421,16 @@ pub struct PhysicalMemory {
     /// accesses and of bulk copies, and the host fence of the guest fences. Set once, before the memory is shared (`&mut self`), so
     /// no access reads it through an atomic. The default is [`ExecutionMode::Interleaved`].
     mode: ExecutionMode,
-    /// The turbo engine: pages of `code_watch` written since the last take.
-    code_watch_hits: std::sync::Mutex<Vec<(u64, u64)>>,
-    code_watch_pending: std::sync::atomic::AtomicBool,
-    /// More writes were logged than [`WATCH_LOG_LIMIT`] since the last take (the log was dropped).
-    code_watch_overflow: std::sync::atomic::AtomicBool,
+    /// Each turbo engine owns its committed-write journal; a write is copied to every engine whose
+    /// bit is set on any touched page.
+    code_watch_journals: [CodeWatchJournal; WATCH_ENGINE_COUNT],
+    /// Whether a peer made any page newly watched since each engine's last boundary. A boolean is
+    /// enough because draining it flushes that engine's complete write TLB; this also coalesces
+    /// repeated revocations for an engine that is asleep or not present on this board.
+    code_watch_revocations: [std::sync::atomic::AtomicBool; WATCH_ENGINE_COUNT],
+    code_watch_revoke_seq: AtomicU64,
+    code_watch_revocations_sent: [AtomicU64; WATCH_ENGINE_COUNT],
+    code_watch_revoke_ack: [AtomicU64; WATCH_ENGINE_COUNT],
     /// The counters that are written while vCPU threads run, on cache lines of their own (S6-34
     /// step 12): a write to one never invalidates the line that every access reads (`regions`,
     /// `mode`).
@@ -523,9 +554,13 @@ impl PhysicalMemory {
         Ok(Self {
             regions,
             mode: ExecutionMode::default(),
-            code_watch_hits: std::sync::Mutex::new(Vec::new()),
-            code_watch_pending: std::sync::atomic::AtomicBool::new(false),
-            code_watch_overflow: std::sync::atomic::AtomicBool::new(false),
+            code_watch_journals: std::array::from_fn(|_| CodeWatchJournal::new()),
+            code_watch_revocations: std::array::from_fn(|_| {
+                std::sync::atomic::AtomicBool::new(false)
+            }),
+            code_watch_revoke_seq: AtomicU64::new(0),
+            code_watch_revocations_sent: std::array::from_fn(|_| AtomicU64::new(0)),
+            code_watch_revoke_ack: std::array::from_fn(|_| AtomicU64::new(0)),
             counters: ColdCounters {
                 #[cfg(test)]
                 host_fences: AtomicU64::new(0),
@@ -697,22 +732,16 @@ impl PhysicalMemory {
             let previous = generation.fetch_add(1, publish);
             debug_assert_ne!(previous, u64::MAX, "page generation wrapped to 0");
         }
-        if let Some(watch) = region.code_watch.get(first_generation..end_generation)
-            && watch.iter().any(|flag| flag.load(Ordering::Relaxed) != 0)
-        {
-            let mut hits = self
-                .code_watch_hits
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            if hits.len() >= WATCH_LOG_LIMIT {
-                // Nobody took the log for long (the engine did not run): keep only the fact.
-                hits.clear();
-                self.code_watch_overflow.store(true, Ordering::Relaxed);
-            } else {
-                hits.push((address.get(), len));
+        if let Some(watch) = region.code_watch.get(first_generation..end_generation) {
+            let watched = watch
+                .iter()
+                .fold(0u8, |mask, flag| mask | flag.load(Ordering::Relaxed));
+            for engine in 0..WATCH_ENGINE_COUNT {
+                let engine_mask = 0b11u8 << (engine * 2);
+                if watched & engine_mask != 0 {
+                    self.log_code_watch_hit(engine, address.get(), len);
+                }
             }
-            drop(hits);
-            self.code_watch_pending.store(true, Ordering::Release);
         }
         let committed = GuestPhysicalRange {
             start: address,
@@ -1135,7 +1164,28 @@ impl PhysicalMemory {
 
     /// The turbo engine: whether a logged write to a watched page is waiting to be taken.
     pub(crate) fn watch_pending(&self) -> bool {
-        self.code_watch_pending.load(Ordering::Acquire)
+        self.watch_pending_for(0)
+    }
+
+    /// Whether engine `engine` has a committed write or a page-watch revocation to drain.
+    pub(crate) fn watch_pending_for(&self, engine: usize) -> bool {
+        assert!(
+            engine < WATCH_ENGINE_COUNT,
+            "turbo engine index out of range"
+        );
+        let journal = &self.code_watch_journals[engine];
+        journal.pending.load(Ordering::Acquire)
+            || self.code_watch_revoke_seq.load(Ordering::SeqCst)
+                != self.code_watch_revoke_ack[engine].load(Ordering::SeqCst)
+    }
+
+    /// The pending bit read by generated code immediately after INVLPG retires.
+    pub(crate) fn watch_pending_cell(&self, engine: usize) -> *const std::sync::atomic::AtomicBool {
+        assert!(
+            engine < WATCH_ENGINE_COUNT,
+            "turbo engine index out of range"
+        );
+        &self.code_watch_journals[engine].pending
     }
 
     fn code_watch_cell(
@@ -1153,26 +1203,117 @@ impl PhysicalMemory {
         region.code_watch.get(usize::try_from(page).ok()?)
     }
 
+    fn log_code_watch_hit(&self, engine: usize, address: u64, len: u64) {
+        let journal = &self.code_watch_journals[engine];
+        let mut hits = journal
+            .hits
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if hits.len() >= WATCH_LOG_LIMIT {
+            // Nobody took this engine's log for long: keep only its overflow marker.
+            hits.clear();
+            journal.overflow.store(true, Ordering::Relaxed);
+        } else {
+            hits.push((address, len));
+        }
+        drop(hits);
+        journal.pending.store(true, Ordering::Release);
+    }
+
     /// The turbo engine: whether the page of `address` is watched as a page with code.
     pub(crate) fn code_watch(&self, address: GuestPhysicalAddress) -> bool {
+        self.code_watch_for(0, address)
+    }
+
+    pub(crate) fn code_watch_for(&self, engine: usize, address: GuestPhysicalAddress) -> bool {
         self.code_watch_cell(address)
-            .is_some_and(|cell| cell.load(Ordering::Relaxed) & WATCH_CODE != 0)
+            .is_some_and(|cell| cell.load(Ordering::Relaxed) & watch_bit(engine, WATCH_CODE) != 0)
+    }
+
+    /// Whether any engine watches the page for translated code or a page-table frame.
+    pub(crate) fn code_watch_any(&self, address: GuestPhysicalAddress) -> bool {
+        self.code_watch_cell(address)
+            .is_some_and(|cell| cell.load(Ordering::Relaxed) != 0)
+    }
+
+    /// Record a write that generated code performed directly through a checked host page. The
+    /// write itself has already happened; this publishes it to every engine whose page bit is on.
+    pub(crate) fn note_turbo_write(&self, address: GuestPhysicalAddress, len: u64) {
+        if self.mode != ExecutionMode::Parallel || len == 0 {
+            return;
+        }
+        let Ok((index, _)) = self.locate_index(address, len) else {
+            return;
+        };
+        let region = &self.regions[index];
+        if region.spec.kind != MemoryRegionKind::Ram {
+            return;
+        }
+        let first = usize::try_from((address.0 >> 12) - (region.spec.range.start.0 >> 12));
+        let page_count = usize::try_from(
+            (((u128::from(address.0) + u128::from(len) - 1) >> 12) - (address.0 >> 12) as u128) + 1,
+        );
+        let (Ok(first), Ok(page_count)) = (first, page_count) else {
+            return;
+        };
+        let Some(watch) = region
+            .code_watch
+            .get(first..first.saturating_add(page_count))
+        else {
+            return;
+        };
+        let watched = watch
+            .iter()
+            .fold(0u8, |mask, flag| mask | flag.load(Ordering::Relaxed));
+        for engine in 0..WATCH_ENGINE_COUNT {
+            if watched & (0b11u8 << (engine * 2)) != 0 {
+                self.log_code_watch_hit(engine, address.0, len);
+            }
+        }
     }
 
     /// The turbo engine: watch (or stop watching) the page of `address` as a page with code.
     pub(crate) fn set_code_watch(&self, address: GuestPhysicalAddress, on: bool) {
-        self.set_watch_bit(address, WATCH_CODE, on);
+        self.set_code_watch_for(0, address, on);
+    }
+
+    pub(crate) fn set_code_watch_for(
+        &self,
+        engine: usize,
+        address: GuestPhysicalAddress,
+        on: bool,
+    ) {
+        self.set_watch_bit(engine, address, WATCH_CODE, on);
     }
 
     /// The turbo engine: watch (or stop watching) the page of `address` as a page-table frame.
     pub(crate) fn set_table_watch(&self, address: GuestPhysicalAddress, on: bool) {
-        self.set_watch_bit(address, WATCH_TABLE, on);
+        self.set_table_watch_for(0, address, on);
     }
 
-    fn set_watch_bit(&self, address: GuestPhysicalAddress, bit: u8, on: bool) {
+    pub(crate) fn set_table_watch_for(
+        &self,
+        engine: usize,
+        address: GuestPhysicalAddress,
+        on: bool,
+    ) {
+        self.set_watch_bit(engine, address, WATCH_TABLE, on);
+    }
+
+    fn set_watch_bit(&self, engine: usize, address: GuestPhysicalAddress, bit: u8, on: bool) {
+        let bit = watch_bit(engine, bit);
         if let Some(cell) = self.code_watch_cell(address) {
             if on {
-                cell.fetch_or(bit, Ordering::Relaxed);
+                let previous = cell.fetch_or(bit, Ordering::Relaxed);
+                if previous == 0 {
+                    self.code_watch_revocations_sent[engine].fetch_add(1, Ordering::Relaxed);
+                    for target in 0..WATCH_ENGINE_COUNT {
+                        if target != engine {
+                            self.code_watch_revocations[target].store(true, Ordering::Release);
+                        }
+                    }
+                    self.code_watch_revoke_seq.fetch_add(1, Ordering::SeqCst);
+                }
             } else {
                 cell.fetch_and(!bit, Ordering::Relaxed);
             }
@@ -1182,16 +1323,48 @@ impl PhysicalMemory {
     /// The turbo engine: the watched pages written since the last call, if any, and whether the
     /// log overflowed (then the ranges are incomplete and the engine must forget everything).
     pub(crate) fn take_code_watch_hits(&self) -> Option<(Vec<(u64, u64)>, bool)> {
-        if !self.code_watch_pending.load(Ordering::Acquire) {
+        self.take_code_watch_hits_for(0)
+    }
+
+    pub(crate) fn take_code_watch_hits_for(
+        &self,
+        engine: usize,
+    ) -> Option<(Vec<(u64, u64)>, bool)> {
+        assert!(
+            engine < WATCH_ENGINE_COUNT,
+            "turbo engine index out of range"
+        );
+        let journal = &self.code_watch_journals[engine];
+        if !journal.pending.load(Ordering::Acquire) {
             return None;
         }
-        self.code_watch_pending.store(false, Ordering::Relaxed);
-        let mut hits = self
-            .code_watch_hits
+        journal.pending.store(false, Ordering::Relaxed);
+        let mut hits = journal
+            .hits
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let overflowed = self.code_watch_overflow.swap(false, Ordering::Relaxed);
+        let overflowed = journal.overflow.swap(false, Ordering::Relaxed);
         Some((std::mem::take(&mut *hits), overflowed))
+    }
+
+    /// Whether a peer made a page newly watched since this engine last checked at a boundary.
+    /// A full write-TLB flush makes page identities unnecessary, so repeated transitions coalesce.
+    pub(crate) fn take_code_watch_revocations(&self, engine: usize) -> bool {
+        assert!(
+            engine < WATCH_ENGINE_COUNT,
+            "turbo engine index out of range"
+        );
+        let sequence = self.code_watch_revoke_seq.load(Ordering::SeqCst);
+        let pending = self.code_watch_revocations[engine].swap(false, Ordering::AcqRel);
+        self.code_watch_revoke_ack[engine].store(sequence, Ordering::SeqCst);
+        pending
+    }
+
+    pub(crate) fn code_watch_revoke_diagnostics(&self, engine: usize) -> (u64, u64) {
+        (
+            self.code_watch_revocations_sent[engine].load(Ordering::Relaxed),
+            self.code_watch_revoke_ack[engine].load(Ordering::SeqCst),
+        )
     }
 
     /// S4-13d: a handle to the plain-RAM 2 MiB span at `base` (2 MiB aligned), or `None` unless
@@ -1454,6 +1627,41 @@ mod tests {
             RamLimits::new(1 << 20),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn code_watch_revocations_coalesce_for_absent_and_sleeping_engines() {
+        let memory = memory(&[(0x1000, 0x1000, MemoryRegionKind::Ram)]);
+        let page = GuestPhysicalAddress::new(0x1000);
+
+        // N=1 leaves engines 1..3 absent; N=2 leaves engine 1 potentially asleep and 2..3
+        // absent. Repeated code drop/recompile cycles must not append one inbox entry per cycle.
+        for vcpu_count in [1, 2] {
+            for _ in 0..20_000 {
+                memory.set_code_watch_for(0, page, true);
+                memory.set_code_watch_for(0, page, false);
+            }
+
+            for engine in 1..WATCH_ENGINE_COUNT {
+                assert!(
+                    memory.watch_pending_for(engine),
+                    "N={vcpu_count}: engine {engine} should observe a peer revocation"
+                );
+                assert!(memory.take_code_watch_revocations(engine));
+                assert!(
+                    !memory.take_code_watch_revocations(engine),
+                    "N={vcpu_count}: repeated transitions coalesce to one signal"
+                );
+                assert!(!memory.watch_pending_for(engine));
+                let (sent, ack) = memory.code_watch_revoke_diagnostics(engine);
+                assert_eq!(sent, 0);
+                assert_eq!(ack, vcpu_count as u64 * 20_000);
+            }
+            assert_eq!(
+                memory.code_watch_revoke_diagnostics(0).0,
+                vcpu_count as u64 * 20_000
+            );
+        }
     }
 
     /// S6-34 step 12: the counters that vCPU threads write sit on cache lines of their own, away

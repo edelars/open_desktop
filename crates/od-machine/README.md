@@ -121,3 +121,24 @@ An end-to-end system case uses guest-loaded IDT and GDT state for page-fault
 delivery and handler entry. This bounded profile does not provide TSS/IST,
 descriptor Accessed writes, `#DF`, shutdown, or retry/recovery; see the
 [machine contract](../../docs/specs/MACHINE_CONTRACT.md#paged-lgdt-adapter-s4-18b).
+
+S7-32 M1a adds one turbo engine per board vCPU over a shared physical memory.
+Each engine owns a disjoint part of the runner's single `MAP_JIT` mapping.
+Code and page-table watch bits, write journals, and TLB revocations are
+engine-indexed. Revocations use one coalesced atomic signal per engine because
+draining it flushes that engine's full write TLB; idle or absent vCPUs cannot
+accumulate duplicate page entries. An addressed INIT resets only its engine.
+Generated INVLPG checks that engine's pending journal after retirement and
+returns to the set loop boundary when the loop must drain it. Focused same-RAM tests cover sibling
+code writes, PTE remapping across INVLPG, write-TLB revocation, independent
+watch bits, and journal overflow. Parallel-mode raw stores still log watched
+writes; Interleaved mode avoids the extra direct-store journal operation.
+
+## Проверка handoff с прошивкой
+
+Межкомпонентный тест `tests/system/firmware_handoff_roundtrip.rs` передаёт
+байты `firmware_handoff_block` из `od-machine` настоящему
+`od-firmware::handoff::Handoff::parse_for_boot` для CPU/NVRAM-профилей.
+`od-firmware` подключён к `od-machine` только как dev-dependency; production
+граф зависимостей не меняется. Запуск из корня репозитория:
+`cargo test -p od-machine --offline --test firmware_handoff_roundtrip`.

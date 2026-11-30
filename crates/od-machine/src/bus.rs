@@ -3374,6 +3374,7 @@ mod tests {
     }
 
     const STEP: DeviceErrorContext = DeviceErrorContext {
+        vcpu: 0,
         rip: 0x7000,
         cpl: 0,
         retired_in_call: 9,

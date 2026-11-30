@@ -585,6 +585,90 @@ mod tests {
     }
 
     #[test]
+    fn unified_frame_journal_uses_charged_virtual_cadence_for_one_and_two_vcpus() {
+        let mut code = vec![0x0f, 0x31, 0x48, 0xbb]; // rdtsc; movabs rbx, doorbell
+        code.extend_from_slice(&(DISPLAY_REGISTERS_BASE + 0x80).to_le_bytes());
+        code.extend_from_slice(&[0x89, 0x13, 0x0f, 0x31, 0x89, 0x13, 0x0f, 0x31, 0xf4]);
+        let max_minor = u16::MAX.to_le_bytes();
+        for count in [1, 2] {
+            let dir = TempDir::new("od-unified-frames");
+            let config = FirmwareBoardConfig {
+                vcpu_count: count,
+                linux_profile: true,
+                pci_ecam: true,
+                acpi_pm: true,
+                acpi_tables: true,
+                ..FirmwareBoardConfig::default()
+            };
+            let mut board =
+                load_firmware_image(&rom(0x40, &[(0x2a, &max_minor), (0x40, &code)]), &config)
+                    .unwrap();
+            commit_4x4(&mut board);
+            write_dword(&mut board, DISPLAY_FRAMEBUFFER_BASE, 0x0102_0304);
+            doorbell(&mut board);
+            let mut journal = RunJournal::new(JournalConfig {
+                phase_log: None,
+                frames: Some(FrameDumpConfig {
+                    dir: dir.0.clone(),
+                    every_ns: 1000,
+                    max_files: 4,
+                    max_bytes: 1 << 20,
+                }),
+            })
+            .unwrap();
+            let run = od_machine::run_firmware_unified_guest_with_quantum_hook(
+                &mut board,
+                10,
+                None,
+                Vec::new(),
+                None,
+                false,
+                od_machine::UnifiedGuest::Windows,
+                |board, progress| journal.at_boundary(board, progress),
+            )
+            .unwrap();
+            let summary = journal.finish(
+                &board,
+                StopInfo {
+                    exit: "halted".to_owned(),
+                    stop_reason: Value::Null,
+                    progress: Some(QuantumProgress {
+                        retired: run.run.retired,
+                        quanta: run.run.quanta,
+                    }),
+                },
+            );
+            let files = dumps(&dir.0);
+            assert_eq!(files.len(), 3, "N={count}");
+            for (file, (time, retired)) in files.iter().zip([(1001, 1), (2004, 4), (3006, 6)]) {
+                let header = &file.1[..DUMP_HEADER_BYTES];
+                assert_eq!(&header[..8], b"ODFBRAW1");
+                assert_eq!(u64::from_le_bytes(header[48..56].try_into().unwrap()), time);
+                assert_eq!(
+                    u64::from_le_bytes(header[56..64].try_into().unwrap()),
+                    retired
+                );
+            }
+            let mut pixels = vec![0u8; 64];
+            let info = board.read_display_frame_into(&mut pixels).unwrap();
+            assert_eq!(
+                &files[2].1[..DUMP_HEADER_BYTES],
+                dump_header(&info, 3006, 6)
+            );
+            assert!(
+                files
+                    .iter()
+                    .all(|file| &file.1[DUMP_HEADER_BYTES..] == pixels)
+            );
+            assert_eq!(
+                &files[0].1[DUMP_HEADER_BYTES..DUMP_HEADER_BYTES + 4],
+                &[4, 3, 2, 1]
+            );
+            assert_eq!(summary["framebuffer_dumps"]["skipped_unchanged"], 1);
+        }
+    }
+
+    #[test]
     fn frames_are_dumped_only_when_the_generation_changes_and_within_the_limits() {
         let dir = TempDir::new("od-frame-dumps");
         let mut board =

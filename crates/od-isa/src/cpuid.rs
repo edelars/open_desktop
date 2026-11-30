@@ -148,15 +148,16 @@ const WINDOWS_LEAF1_ECX: u32 = (1 << 0) | (1 << 9) | (1 << 13) | (1 << 19) | (1 
 /// are modelled (`crate::msr::MtrrState`, `crate::msr::McaState`; memory types have no effect: the
 /// model has no caches), `CLFLUSH` is the byte-read access check of the set and leaf 1 EBX[15:8]
 /// gives its line size.
-/// Not declared: VME [1], SEP [11], PSE-36 [17], HTT [28] and the rest.
+/// The one-vCPU base answer keeps HTT [28] clear; `query_for_vcpu` sets it for N > 1 on the
+/// Windows profile. Not declared: VME [1], SEP [11], PSE-36 [17] and the rest.
 const WINDOWS_LEAF1_EDX: u32 = 0x0789_F3FD;
 /// CPUID.01H:EBX of the Windows profile for one vCPU (S7-32 slice I): bits 15:8 = 8, the CLFLUSH
 /// line size in 8-byte units (64 bytes, the line size of the N5105 and of every x86-64 core the
 /// identity could stand for; SDM Vol. 2A CPUID, Table 3-8 "EBX bits 15-08"), which is valid because
 /// CLFSH is declared. Bits 7:0 (brand index) are 0: the brand string of leaves 0x80000002..4 is
-/// used. Bits 23:16 (addressable logical processor IDs, valid only with HTT, which is not declared)
-/// and bits 31:24 (initial APIC ID) are 0 here and set per vCPU by [`CpuidProfile::query_for_vcpu`]
-/// (S6-18a) when the board has more than one vCPU. Until slice I the profile kept the Linux
+/// used. Bits 23:16 (addressable logical processor IDs, valid only with HTT) and bits 31:24
+/// (initial APIC ID) are 0 here and set per vCPU by [`CpuidProfile::query_for_vcpu`] (S6-18a) when
+/// the board has more than one vCPU; for N > 1 that method also sets HTT. Until slice I the profile kept the Linux
 /// target's `0x100` (a line size field of 1, meaningless while CLFSH was clear).
 const WINDOWS_LEAF1_EBX: u32 = 8 << 8;
 /// CPUID.80000001H:ECX of the Windows profile: LAHF/SAHF in 64-bit mode [0] (S2-52) and PREFETCHW
@@ -356,8 +357,9 @@ impl CpuidProfile {
     /// processor count) become `cpu_count` and bits 31:24 (initial APIC ID) become `apic_id`
     /// (APIC ID = vCPU index). With `cpu_count <= 1` the result is `query`'s, byte for byte. The
     /// topology leaves `0xB`, `0x1F` and `0x80000026` stay absent (four zeros) at every count, as
-    /// the contract says; CPUID.01H:EDX (HTT, bit 28) is not changed. Only the low 8 bits of
-    /// `apic_id` and `cpu_count` are used (the fields are 8 bits wide).
+    /// the contract says. The Windows profile sets CPUID.01H:EDX.HTT (bit 28) when the board has
+    /// more than one vCPU; the Linux profiles keep their existing EDX values. Only the low 8 bits
+    /// of `apic_id` and `cpu_count` are used (the fields are 8 bits wide).
     ///
     /// S7-32 slice O: the Windows profile's CPUID.04H (the only profile with that leaf) counts
     /// every vCPU as a core of one package without SMT (the identity has four cores and four
@@ -368,10 +370,9 @@ impl CpuidProfile {
     /// fields; a board has at most 4 vCPUs (`SMP_CONTRACT.md` 2), so the cap is not reached, and the
     /// SDM's saturated value belongs to processors that enumerate leaf 0xB or 0x1F, which this
     /// profile does not. Sub-leaves past the last cache stay four zeros. With N > 1 this declares
-    /// N cores while HTT (CPUID.01H:EDX[28]) is 0, which by SDM Vol. 1 Table 21-10 means a single
-    /// logical processor in the package: a deliberate extension of the open S6-18a topology (the
-    /// Windows kernel, `ntkrnlmp` + `0x5c9714`, takes the core count from leaf 4 whatever HTT
-    /// says); a guest that follows the SDM sees the contradiction. Not checked with a guest.
+    /// N cores of one package. For N > 1 the Windows profile also sets HTT (CPUID.01H:EDX[28]),
+    /// while leaf 4 reports N cores and one thread per core; the topology leaves remain absent.
+    /// This is the accepted M1a-3 topology. Not checked with a guest.
     pub const fn query_for_vcpu(
         self,
         leaf: u32,
@@ -383,6 +384,9 @@ impl CpuidProfile {
         if leaf == 1 && cpu_count > 1 {
             result.ebx =
                 (result.ebx & 0x0000_FFFF) | ((cpu_count & 0xFF) << 16) | ((apic_id & 0xFF) << 24);
+            if matches!(self, Self::OdX8664V2Windows) {
+                result.edx |= 1 << 28;
+            }
         }
         let others = (cpu_count & 0xFF).saturating_sub(1);
         if matches!(self, Self::OdX8664V2Windows) && leaf == 4 && result.eax & 0x1F != 0 {
@@ -882,6 +886,34 @@ mod tests {
         CpuidProfile::OdX8664V2Windows,
     ];
 
+    const M1A3_TEST_LEAVES: &[u32] = &[
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        0xB,
+        0xD,
+        0x15,
+        0x16,
+        0x1F,
+        0x4000_0000,
+        0x8000_0000,
+        0x8000_0001,
+        0x8000_0002,
+        0x8000_0003,
+        0x8000_0004,
+        0x8000_0005,
+        0x8000_0006,
+        0x8000_0007,
+        0x8000_0008,
+        0x8000_0026,
+        u32::MAX,
+    ];
+
     /// S6-18a: for one vCPU the per-vCPU query is `query`, byte for byte, on every leaf (the
     /// contract's leaf 1 EBX `0x100`: one logical CPU, APIC ID 0), for every profile.
     #[test]
@@ -922,11 +954,12 @@ mod tests {
         }
     }
 
-    /// S6-18a: with N > 1, CPUID.1 EBX[23:16] is N and EBX[31:24] is the vCPU's APIC ID (oracle
-    /// written by hand from the SDM field positions); everything else, including EAX, ECX, EDX
-    /// and the topology leaves 0xB/0x1F/0x80000026 (absent), is as for one vCPU.
+    /// S6-18a / M1a-3: with N > 1, CPUID.1 EBX[23:16] is N and EBX[31:24] is the vCPU's APIC ID
+    /// (oracle written by hand from the SDM field positions). Windows also sets HTT, matching its
+    /// N-core/one-thread-per-core leaf 4; Linux profiles keep their prior EDX values. The topology
+    /// leaves 0xB/0x1F/0x80000026 remain absent.
     #[test]
-    fn s6_18a_two_and_four_vcpus_differ_in_leaf_1_ebx_only() {
+    fn s6_18a_two_and_four_vcpus_report_profile_topology() {
         for p in ALL_PROFILES {
             for (count, apic_id) in [(2u32, 0u32), (2, 1), (4, 0), (4, 1), (4, 2), (4, 3)] {
                 let one = p.query(1, 0);
@@ -940,8 +973,13 @@ mod tests {
                 assert_eq!(got.ebx >> 24, apic_id, "initial APIC ID");
                 assert_eq!((got.ebx >> 16) & 0xFF, count, "logical processor count");
                 assert_eq!(got.ebx & 0xFFFF, one.ebx, "brand index and CLFLUSH size");
-                assert_eq!((got.eax, got.ecx, got.edx), (one.eax, one.ecx, one.edx));
-                assert_eq!(got.edx & (1 << 28), 0, "HTT is not declared");
+                assert_eq!((got.eax, got.ecx), (one.eax, one.ecx));
+                let expected_edx = if p == CpuidProfile::OdX8664V2Windows {
+                    one.edx | (1 << 28)
+                } else {
+                    one.edx
+                };
+                assert_eq!(got.edx, expected_edx);
                 for leaf in [
                     0,
                     2,
@@ -966,6 +1004,45 @@ mod tests {
                         p.query_for_vcpu(leaf, 0, apic_id, count),
                         CpuidResult::default()
                     );
+                }
+            }
+        }
+    }
+
+    /// M1a-3: N = 1 preserves every enumerated CPUID answer byte for byte for all profiles.
+    #[test]
+    fn m1a_3_one_vcpu_cpuid_is_byte_for_byte_unchanged() {
+        for profile in ALL_PROFILES {
+            for &leaf in M1A3_TEST_LEAVES {
+                for subleaf in [0, 1, 2, 4, u32::MAX] {
+                    assert_eq!(
+                        profile.query_for_vcpu(leaf, subleaf, 0, 1),
+                        profile.query(leaf, subleaf),
+                        "{profile:?} leaf {leaf:#x} subleaf {subleaf:#x}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// M1a-3: with two vCPUs, the BSP and AP answers differ only in EBX's initial APIC ID byte.
+    #[test]
+    fn m1a_3_bsp_and_ap_cpuid_differ_only_in_initial_apic_id() {
+        for profile in ALL_PROFILES {
+            for &leaf in M1A3_TEST_LEAVES {
+                for subleaf in [0, 1, 2, 4, u32::MAX] {
+                    let bsp = profile.query_for_vcpu(leaf, subleaf, 0, 2);
+                    let ap = profile.query_for_vcpu(leaf, subleaf, 1, 2);
+                    assert_eq!(bsp.eax, ap.eax, "{profile:?} leaf {leaf:#x}");
+                    assert_eq!(bsp.ebx & 0x00FF_FFFF, ap.ebx & 0x00FF_FFFF);
+                    let ebx_difference = if leaf == 1 { 1 << 24 } else { 0 };
+                    assert_eq!(
+                        bsp.ebx ^ ap.ebx,
+                        ebx_difference,
+                        "{profile:?} leaf {leaf:#x}"
+                    );
+                    assert_eq!(bsp.ecx, ap.ecx, "{profile:?} leaf {leaf:#x}");
+                    assert_eq!(bsp.edx, ap.edx, "{profile:?} leaf {leaf:#x}");
                 }
             }
         }
@@ -1053,7 +1130,7 @@ mod tests {
         assert_eq!(bytes, expected);
     }
 
-    /// S2-57 negative: the bits that ADR-0013 forbids stay clear. Since the S7-32 decision of
+    /// S2-57 negative: in the one-vCPU base answer, bits ADR-0013 forbids stay clear. Since the S7-32 decision of
     /// 2026-11-25 leaf 1 EDX and leaf 0x80000001 EDX contain the Linux target table; since slice I
     /// leaf 1 EDX adds DE, MCE, MTRR, MCA and CLFSH (the kernel's 0x0789F3FD); the other bits stay
     /// clear.

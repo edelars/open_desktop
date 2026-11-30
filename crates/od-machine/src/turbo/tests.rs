@@ -7306,3 +7306,6 @@ mod cpl3;
 // The CR8 tests (S7-32 J1c): a child module, as the CPL3 tests.
 #[path = "tests_cr8.rs"]
 mod cr8;
+
+#[path = "tests_smp.rs"]
+mod smp;

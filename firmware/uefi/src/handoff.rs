@@ -31,7 +31,11 @@ const HANDOFF_MINOR_TPM: u16 = 13;
 const HANDOFF_MINOR_PROTECTED_NVRAM: u16 = 14;
 const HANDOFF_MINOR_SECURE_BOOT: u16 = 15;
 const HANDOFF_MINOR_PKCS7: u16 = od_uefi_security::pkcs7::transport::HANDOFF_MINOR;
-pub const HANDOFF_MINOR_MAX: u16 = HANDOFF_MINOR_PKCS7;
+const HANDOFF_MINOR_SMP: u16 = 17;
+const HANDOFF_NVRAM_FLAG_SECURE_BOOT: u64 = 1 << 0;
+const HANDOFF_NVRAM_FLAG_PKCS7_VERIFY: u64 = 1 << 1;
+const HANDOFF_NVRAM_FLAGS: u64 = HANDOFF_NVRAM_FLAG_SECURE_BOOT | HANDOFF_NVRAM_FLAG_PKCS7_VERIFY;
+pub const HANDOFF_MINOR_MAX: u16 = HANDOFF_MINOR_SMP;
 const DEVICE_NVRAM: u32 = 5;
 const NVRAM_BASE: u64 = 0xff00_0000;
 const NVRAM_BYTES: u64 = 0x0004_1000;
@@ -485,16 +489,29 @@ const fn validate_devices(
                 return Err(HandoffError::InvalidRtcBaseTime { index });
             }
         }
-        if kind == DEVICE_NVRAM
-            && present
-            && (base != NVRAM_BASE
-                || length != NVRAM_BYTES
-                || u32_at(bytes, at + 0x18) != NO_OWNER
-                || irq_flags != 0
-                || !matches!(param0, 0 | 2)
-                || u64_at(bytes, at + 0x28) != 0)
-        {
-            return Err(HandoffError::InvalidDeviceRange { index });
+        if kind == DEVICE_NVRAM {
+            let param1 = u64_at(bytes, at + 0x28);
+            let valid_capabilities = if version_minor == HANDOFF_MINOR_SMP {
+                param1 & !HANDOFF_NVRAM_FLAGS == 0
+                    && (param0 == 2 || param1 == 0)
+                    && (param1 & HANDOFF_NVRAM_FLAG_PKCS7_VERIFY == 0
+                        || param1 & HANDOFF_NVRAM_FLAG_SECURE_BOOT != 0)
+            } else {
+                param1 == 0
+            };
+            if !valid_capabilities
+                || if present {
+                    base != NVRAM_BASE
+                        || length != NVRAM_BYTES
+                        || u32_at(bytes, at + 0x18) != NO_OWNER
+                        || irq_flags != 0
+                        || !(param0 <= 2 && param0 != 1)
+                } else {
+                    param0 != 0 || param1 != 0
+                }
+            {
+                return Err(HandoffError::InvalidDeviceRange { index });
+            }
         }
         if kind == device_type::TPM_CRB && present {
             tpm_present = true;
@@ -561,9 +578,14 @@ const fn validate_devices(
     Ok(())
 }
 
-fn validate_header_fields(bytes: &[u8]) -> Result<(), HandoffError> {
+fn validate_header_fields(bytes: &[u8], version_minor: u16) -> Result<(), HandoffError> {
     let cpu_count = u32_at(bytes, 0x1C);
-    if cpu_count != 1 {
+    let valid_cpu_count = if version_minor < HANDOFF_MINOR_SMP {
+        cpu_count == 1
+    } else {
+        (1..=4).contains(&cpu_count)
+    };
+    if !valid_cpu_count {
         return Err(HandoffError::InvalidCpuCount(cpu_count));
     }
     let tsc_hz = u64_at(bytes, 0x20);
@@ -694,7 +716,8 @@ impl<'a> Handoff<'a> {
             | HANDOFF_MINOR_FV_APP_GOP
             | HANDOFF_MINOR_PROTECTED_NVRAM
             | HANDOFF_MINOR_SECURE_BOOT
-            | HANDOFF_MINOR_PKCS7 => device_count >= 7 && device_count <= 10,
+            | HANDOFF_MINOR_PKCS7
+            | HANDOFF_MINOR_SMP => device_count >= 7 && device_count <= 10,
             HANDOFF_MINOR_FV_APP_BLK | HANDOFF_MINOR_FV_APP_FS | HANDOFF_MINOR_TPM => {
                 device_count >= 8 && device_count <= 10
             }
@@ -769,7 +792,7 @@ impl<'a> Handoff<'a> {
             handoff.device_count,
             minor,
         )?;
-        validate_header_fields(bytes)?;
+        validate_header_fields(bytes, minor)?;
         let fv_app = if minor >= HANDOFF_MINOR_FV_APP {
             if u32_at(bytes, 0xA4) != 0 {
                 return Err(HandoffError::NonZeroHeaderReserved { offset: 0xA4 });
@@ -819,7 +842,9 @@ impl<'a> Handoff<'a> {
         if minor >= HANDOFF_MINOR_NVRAM {
             handoff.validate_nvram_region()?;
         }
-        if minor >= HANDOFF_MINOR_PROTECTED_NVRAM && !handoff.protected_nvram() {
+        if (HANDOFF_MINOR_PROTECTED_NVRAM..HANDOFF_MINOR_SMP).contains(&minor)
+            && !handoff.protected_nvram()
+        {
             return Err(HandoffError::InvalidBootReservation {
                 kind: region_kind::NVRAM,
             });
@@ -860,12 +885,27 @@ impl<'a> Handoff<'a> {
         })
     }
 
+    fn nvram_capabilities(&self) -> u64 {
+        self.nvram_owner().map_or(0, |index| {
+            let at = self.device_table_offset + index as usize * self.device_entry_size;
+            u64_at(self.bytes, at + 0x28)
+        })
+    }
+
     pub fn enforces_secure_boot(&self) -> bool {
-        self.version_minor >= HANDOFF_MINOR_SECURE_BOOT
+        if self.version_minor == HANDOFF_MINOR_SMP {
+            self.nvram_capabilities() & HANDOFF_NVRAM_FLAG_SECURE_BOOT != 0
+        } else {
+            self.protected_nvram() && self.version_minor >= HANDOFF_MINOR_SECURE_BOOT
+        }
     }
 
     pub fn supports_pkcs7_verify(&self) -> bool {
-        self.version_minor >= HANDOFF_MINOR_PKCS7
+        if self.version_minor == HANDOFF_MINOR_SMP {
+            self.nvram_capabilities() & HANDOFF_NVRAM_FLAG_PKCS7_VERIFY != 0
+        } else {
+            self.protected_nvram() && self.version_minor >= HANDOFF_MINOR_PKCS7
+        }
     }
 
     fn nvram_owner(&self) -> Option<u32> {
@@ -1281,6 +1321,26 @@ mod tests {
         b
     }
 
+    fn sample_smp_minor(minor: u16, cpu_count: u32) -> Vec<u8> {
+        let mut b = sample();
+        b.splice(
+            HEADER_SIZE..HEADER_SIZE,
+            [0; ACPI_HEADER_SIZE - HEADER_SIZE],
+        );
+        let region_offset = ACPI_HEADER_SIZE;
+        let device_offset = region_offset + 0x20;
+        let total_size = b.len() as u32;
+        b[0x0A..0x0C].copy_from_slice(&minor.to_le_bytes());
+        b[0x0C..0x10].copy_from_slice(&(ACPI_HEADER_SIZE as u32).to_le_bytes());
+        b[0x10..0x14].copy_from_slice(&total_size.to_le_bytes());
+        b[0x1C..0x20].copy_from_slice(&cpu_count.to_le_bytes());
+        b[0xA8..0xAC].copy_from_slice(&1000u32.to_le_bytes());
+        b[0x30..0x34].copy_from_slice(&(region_offset as u32).to_le_bytes());
+        b[0x3C..0x40].copy_from_slice(&(device_offset as u32).to_le_bytes());
+        seal(&mut b);
+        b
+    }
+
     fn sample_board_map(acpi: bool) -> Vec<u8> {
         let mut regions: Vec<(u32, u64, u64)> = Vec::new();
         if acpi {
@@ -1342,6 +1402,94 @@ mod tests {
         }
         seal(&mut b);
         b
+    }
+
+    fn sample_producer_handoff(minor: u16, cpu_count: u32, nvram: Option<(u64, u64)>) -> Vec<u8> {
+        let source = sample_board_map(false);
+        let source_region_offset = u32_at(&source, 0x30) as usize;
+        let source_region_count = u32_at(&source, 0x34) as usize;
+        let source_device_offset = u32_at(&source, 0x3C) as usize;
+        let header_size = if minor >= HANDOFF_MINOR_FV_APP_ACPI {
+            ACPI_HEADER_SIZE
+        } else if minor >= HANDOFF_MINOR_FV_APP {
+            FV_APP_HEADER_SIZE
+        } else {
+            HEADER_SIZE
+        };
+        let mut regions: Vec<(u64, [u8; 0x20])> = (0..source_region_count)
+            .map(|index| {
+                let at = source_region_offset + index * 0x20;
+                let mut entry = [0; 0x20];
+                entry.copy_from_slice(&source[at..at + 0x20]);
+                (u64_at(&entry, 8), entry)
+            })
+            .collect();
+        if nvram.is_some() {
+            let mut entry = [0; 0x20];
+            entry[0..4].copy_from_slice(&region_kind::NVRAM.to_le_bytes());
+            entry[8..16].copy_from_slice(&NVRAM_BASE.to_le_bytes());
+            entry[16..24].copy_from_slice(&NVRAM_BYTES.to_le_bytes());
+            entry[24..28].copy_from_slice(&4u32.to_le_bytes());
+            regions.push((NVRAM_BASE, entry));
+            regions.sort_by_key(|(base, _)| *base);
+        }
+
+        let region_offset = header_size;
+        let device_offset = region_offset + regions.len() * 0x20;
+        let device_count = u32_at(&source, 0x40) as usize;
+        let total_size = device_offset + device_count * 0x30;
+        let mut block = vec![0; total_size];
+        block[..HEADER_SIZE].copy_from_slice(&source[..HEADER_SIZE]);
+        block[0x0A..0x0C].copy_from_slice(&minor.to_le_bytes());
+        block[0x0C..0x10].copy_from_slice(&(header_size as u32).to_le_bytes());
+        block[0x10..0x14].copy_from_slice(&(total_size as u32).to_le_bytes());
+        block[0x1C..0x20].copy_from_slice(&cpu_count.to_le_bytes());
+        block[0x30..0x34].copy_from_slice(&(region_offset as u32).to_le_bytes());
+        block[0x34..0x38].copy_from_slice(&(regions.len() as u32).to_le_bytes());
+        block[0x3C..0x40].copy_from_slice(&(device_offset as u32).to_le_bytes());
+        if minor >= HANDOFF_MINOR_FV_APP {
+            block[0xA0..0xA8].fill(0);
+        }
+        if minor >= HANDOFF_MINOR_FV_APP_ACPI {
+            block[0xA8..0xAC].copy_from_slice(&1000u32.to_le_bytes());
+        }
+        for (index, (_, entry)) in regions.iter().enumerate() {
+            let at = region_offset + index * 0x20;
+            block[at..at + 0x20].copy_from_slice(entry);
+        }
+        block[device_offset..device_offset + device_count * 0x30]
+            .copy_from_slice(&source[source_device_offset..]);
+        if let Some((param0, param1)) = nvram {
+            let at = device_offset + 4 * 0x30;
+            block[at + 4..at + 8].copy_from_slice(&1u32.to_le_bytes());
+            block[at + 8..at + 16].copy_from_slice(&NVRAM_BASE.to_le_bytes());
+            block[at + 16..at + 24].copy_from_slice(&NVRAM_BYTES.to_le_bytes());
+            block[at + 0x18..at + 0x1C].copy_from_slice(&NO_OWNER.to_le_bytes());
+            block[at + 0x20..at + 0x28].copy_from_slice(&param0.to_le_bytes());
+            block[at + 0x28..at + 0x30].copy_from_slice(&param1.to_le_bytes());
+        }
+        let page_table_bytes = (mapped_block_count(&block, region_offset, regions.len(), 21)
+            + mapped_block_count(&block, region_offset, regions.len(), 30)
+            + mapped_block_count(&block, region_offset, regions.len(), 39)
+            + 1)
+            * 0x1000;
+        let page_tables = (0..regions.len())
+            .map(|index| region_offset + index * 0x20)
+            .find(|&at| u32_at(&block, at) == region_kind::BOOT_PAGE_TABLES)
+            .unwrap();
+        let old_page_table_bytes = u64_at(&block, page_tables + 16);
+        block[page_tables + 16..page_tables + 24].copy_from_slice(&page_table_bytes.to_le_bytes());
+        let following_ram = page_tables + 0x20;
+        if u32_at(&block, following_ram) == region_kind::RAM {
+            let base = u64_at(&block, following_ram + 8);
+            let end = base + u64_at(&block, following_ram + 16);
+            let new_base = base + page_table_bytes - old_page_table_bytes;
+            block[following_ram + 8..following_ram + 16].copy_from_slice(&new_base.to_le_bytes());
+            block[following_ram + 16..following_ram + 24]
+                .copy_from_slice(&(end - new_base).to_le_bytes());
+        }
+        seal(&mut block);
+        block
     }
 
     fn sample_sparse_board_map() -> Vec<u8> {
@@ -2125,6 +2273,107 @@ mod tests {
         b[0x61] = b'X';
         seal(&mut b);
         assert_eq!(Handoff::parse(&b, 2), Err(HandoffError::InvalidSerial));
+    }
+
+    #[test]
+    fn cpu_count_is_one_before_smp_minor_and_bounded_by_four_in_v1_17() {
+        for (minor, cpu_count, accepted) in [
+            (16, 0, false),
+            (16, 1, true),
+            (16, 2, false),
+            (16, 4, false),
+            (16, 5, false),
+            (17, 0, false),
+            (17, 1, true),
+            (17, 2, true),
+            (17, 4, true),
+            (17, 5, false),
+        ] {
+            let block = sample_smp_minor(minor, cpu_count);
+            let result = validate_header_fields(&block, minor);
+            if accepted {
+                assert!(
+                    result.is_ok(),
+                    "minor={minor} cpu_count={cpu_count}: {result:?}"
+                );
+            } else {
+                assert_eq!(result, Err(HandoffError::InvalidCpuCount(cpu_count)));
+            }
+        }
+    }
+
+    #[test]
+    fn producer_handoff_roundtrips_cpu_count_and_nvram_capabilities() {
+        let profiles = [
+            ("no NVRAM", None, 0, false, false),
+            ("ordinary NVRAM", Some((0, 0)), 7, false, false),
+            (
+                "protected NVRAM with Secure Boot disabled",
+                Some((2, 0)),
+                HANDOFF_MINOR_PROTECTED_NVRAM,
+                false,
+                false,
+            ),
+            (
+                "protected NVRAM with Secure Boot and PKCS#7",
+                Some((2, HANDOFF_NVRAM_FLAGS)),
+                HANDOFF_MINOR_PKCS7,
+                true,
+                true,
+            ),
+        ];
+
+        for cpu_count in [1, 2] {
+            for (name, nvram, single_cpu_minor, secure_boot, pkcs7) in profiles {
+                let minor = if cpu_count == 1 {
+                    single_cpu_minor
+                } else {
+                    HANDOFF_MINOR_SMP
+                };
+                let capabilities = if cpu_count == 2 && secure_boot {
+                    nvram.map_or(0, |(_, flags)| flags)
+                } else {
+                    0
+                };
+                let nvram = nvram.map(|(param0, _)| (param0, capabilities));
+                let bytes = sample_producer_handoff(minor, cpu_count, nvram);
+                let handoff = Handoff::parse_for_boot(&bytes, HANDOFF_MINOR_MAX)
+                    .unwrap_or_else(|error| panic!("{name}, cpu_count={cpu_count}: {error:?}"));
+                assert_eq!(
+                    handoff.version_minor(),
+                    minor,
+                    "{name}, cpu_count={cpu_count}"
+                );
+                assert_eq!(handoff.cpu_count(), cpu_count as u16, "{name}");
+                assert_eq!(
+                    handoff.protected_nvram(),
+                    nvram.is_some_and(|(param0, _)| param0 == 2)
+                );
+                assert_eq!(handoff.enforces_secure_boot(), secure_boot, "{name}");
+                assert_eq!(handoff.supports_pkcs7_verify(), pkcs7, "{name}");
+            }
+        }
+
+        let secure_boot_only = sample_producer_handoff(
+            HANDOFF_MINOR_SMP,
+            2,
+            Some((2, HANDOFF_NVRAM_FLAG_SECURE_BOOT)),
+        );
+        let handoff = Handoff::parse_for_boot(&secure_boot_only, HANDOFF_MINOR_MAX).unwrap();
+        assert!(handoff.enforces_secure_boot());
+        assert!(!handoff.supports_pkcs7_verify());
+
+        for (param0, param1) in [
+            (0, HANDOFF_NVRAM_FLAG_SECURE_BOOT),
+            (2, 4),
+            (2, HANDOFF_NVRAM_FLAG_PKCS7_VERIFY),
+        ] {
+            let invalid = sample_producer_handoff(HANDOFF_MINOR_SMP, 2, Some((param0, param1)));
+            assert!(matches!(
+                Handoff::parse_for_boot(&invalid, HANDOFF_MINOR_MAX),
+                Err(HandoffError::InvalidDeviceRange { .. })
+            ));
+        }
     }
 
     #[test]

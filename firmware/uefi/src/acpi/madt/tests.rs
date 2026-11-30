@@ -134,6 +134,42 @@ fn madt_fields_equal_the_board_decisions() {
 }
 
 #[test]
+fn two_cpu_madt_has_matching_lapics_ioapic_id_length_and_checksum() {
+    let mut out = [0xA5; 128];
+    let len = build_madt_for_cpu_count(&board_manifest(), &board_pm(), 2, &mut out).unwrap();
+    let table = &out[..len];
+    assert_eq!(len, 92);
+    assert_eq!(le32(table, 4), 92);
+    assert_eq!(
+        table.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte)),
+        0
+    );
+    assert_eq!(
+        &table[44..60],
+        &[0, 8, 0, 0, 1, 0, 0, 0, 0, 8, 1, 1, 1, 0, 0, 0]
+    );
+    assert_eq!(&table[60..64], &[1, 12, 2, 0]);
+    validate_madt_for_cpu_count(table, 2).unwrap();
+    assert!(validate_madt(table).is_err());
+
+    let mut wrong_id = table.to_vec();
+    wrong_id[62] = 1;
+    fix_checksum(&mut wrong_id);
+    assert!(validate_madt_for_cpu_count(&wrong_id, 2).is_err());
+}
+
+#[test]
+fn madt_rejects_cpu_counts_outside_the_supported_range() {
+    let mut out = [0u8; 128];
+    for count in [0, 5] {
+        assert_eq!(
+            build_madt_for_cpu_count(&board_manifest(), &board_pm(), count, &mut out),
+            Err(MadtError::BadCpuCount(count))
+        );
+    }
+}
+
+#[test]
 fn only_the_four_wanted_structures_exist() {
     // No NMI source (types 3, 4), no x2APIC (9), no address override (5): the structure list is
     // exactly Local APIC, I/O APIC, two overrides.
@@ -395,7 +431,7 @@ fn validation_rejects_a_bad_structure_list() {
     for at in [46, 47] {
         assert_eq!(
             validate_madt(&patched(at, 1)),
-            Err(MadtError::BadField("Local APIC: UID and APIC ID must be 0")),
+            Err(MadtError::BadField("Local APIC: UID/APIC ID sequence")),
             "at {at}"
         );
     }
@@ -430,12 +466,12 @@ fn validation_rejects_a_bad_structure_list() {
     let second_cpu = appended(&[0, 8, 0, 0, 1, 0, 0, 0]);
     assert_eq!(
         validate_madt(&second_cpu),
-        Err(MadtError::BadField("exactly one Local APIC is required"))
+        Err(MadtError::BadField("Local APIC: UID/APIC ID sequence"))
     );
     let second_ioapic = appended(&[1, 12, 2, 0, 0x00, 0x10, 0xC0, 0xFE, 0, 0, 0, 0]);
     assert_eq!(
         validate_madt(&second_ioapic),
-        Err(MadtError::BadField("exactly one I/O APIC is required"))
+        Err(MadtError::BadField("I/O APIC: reserved byte or address"))
     );
     // No I/O APIC / no Local APIC: the structure is cut out of the table.
     let mut no_ioapic = board_madt();
@@ -450,7 +486,9 @@ fn validation_rejects_a_bad_structure_list() {
     resize(&mut no_cpu);
     assert_eq!(
         validate_madt(&no_cpu),
-        Err(MadtError::BadField("exactly one Local APIC is required"))
+        Err(MadtError::BadField(
+            "Local APIC count does not match CPU count"
+        ))
     );
     // A structure cut off in the middle.
     let mut cut = board_madt();

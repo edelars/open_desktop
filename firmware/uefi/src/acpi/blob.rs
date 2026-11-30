@@ -44,9 +44,9 @@
 //! MADT, MCFG (not DSDT and not FACS); the RSDP gives the XSDT address.
 
 use super::bytes::{copy_at, fill_range, head_mut, sub, tail_mut, tri};
-use super::dsdt::{DsdtError, build_dsdt_with_s5};
+use super::dsdt::{DsdtError, build_dsdt_with_s5_for_cpu_count};
 use super::fadt::{FACS_LEN, FacsError, FadtAddresses, FadtError, build_facs, build_fadt_with_rtc};
-use super::madt::{MadtError, build_madt};
+use super::madt::{MadtError, build_madt_for_cpu_count};
 use super::manifest::{
     AcpiPmEntry, BoardManifest, DEVICE_ENTRY_SIZE, DeviceEntry, FLAG_PIO, FLAG_PRESENT, GSI_NONE,
     IRQ_ACTIVE_LOW, IRQ_LEVEL, ManifestError, device_type,
@@ -232,6 +232,15 @@ pub(super) const fn build_segments<const PACKAGE: bool>(
     devices: &[DeviceEntry],
     out: &mut [u8],
 ) -> Result<AcpiSegments, BlobError> {
+    build_segments_for_cpu_count::<PACKAGE>(devices, 1, out)
+}
+
+/// Runtime form of the shared ACPI builder, parameterized by the handoff CPU count.
+pub(super) const fn build_segments_for_cpu_count<const PACKAGE: bool>(
+    devices: &[DeviceEntry],
+    cpu_count: u16,
+    out: &mut [u8],
+) -> Result<AcpiSegments, BlobError> {
     let hash = if PACKAGE {
         tri!(manifest_hash(devices), BlobError::Manifest)
     } else {
@@ -259,9 +268,10 @@ pub(super) const fn build_segments<const PACKAGE: bool>(
     tri!(room(out, payload_offset + cursor));
     let dsdt_at = cursor;
     let dsdt_len = tri!(
-        build_dsdt_with_s5(
+        build_dsdt_with_s5_for_cpu_count(
             &manifest,
             pm.slp_typ_s5,
+            cpu_count,
             tail_mut(out, payload_offset + cursor)
         ),
         BlobError::Dsdt
@@ -275,7 +285,12 @@ pub(super) const fn build_segments<const PACKAGE: bool>(
     tri!(room(out, payload_offset + cursor));
     let madt_at = cursor;
     let madt_len = tri!(
-        build_madt(&manifest, &pm, tail_mut(out, payload_offset + cursor)),
+        build_madt_for_cpu_count(
+            &manifest,
+            &pm,
+            cpu_count,
+            tail_mut(out, payload_offset + cursor)
+        ),
         BlobError::Madt
     );
     signatures[index] = *b"APIC";

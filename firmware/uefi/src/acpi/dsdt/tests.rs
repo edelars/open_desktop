@@ -249,6 +249,38 @@ fn cpu0_device_uid_matches_the_madt_local_apic_record() {
 }
 
 #[test]
+fn two_cpu_dsdt_emits_cpu1_with_matching_hid_and_uid() {
+    let m = manifest(absent(device_type::COM1), absent(device_type::PCIE_ECAM));
+    let mut out = [0u8; 512];
+    let len = build_dsdt_for_cpu_count(&m, 2, &mut out).unwrap();
+    let table = &out[..len];
+    validate_dsdt(table).unwrap();
+    let cpu0 = hex(
+        "5B 82 1A 43 50 55 30 08 5F 48 49 44 0D 41 43 50 49 30 30 30 37 00 \
+         08 5F 55 49 44 00",
+    );
+    let cpu1 = hex(
+        "5B 82 1A 43 50 55 31 08 5F 48 49 44 0D 41 43 50 49 30 30 30 37 00 \
+         08 5F 55 49 44 01",
+    );
+    assert!(contains(table, &cpu0));
+    assert!(contains(table, &cpu1));
+    assert_eq!(table.windows(4).filter(|name| *name == b"CPU1").count(), 1);
+}
+
+#[test]
+fn dsdt_rejects_cpu_counts_outside_the_supported_range() {
+    let m = manifest(absent(device_type::COM1), absent(device_type::PCIE_ECAM));
+    let mut out = [0u8; 128];
+    for count in [0, 5] {
+        assert_eq!(
+            build_dsdt_for_cpu_count(&m, count, &mut out),
+            Err(DsdtError::BadCpuCount(count))
+        );
+    }
+}
+
+#[test]
 fn dsdt_without_devices_is_an_empty_system_bus_scope() {
     let m = manifest(absent(device_type::COM1), absent(device_type::PCIE_ECAM));
     assert_eq!(build(&m), reference_empty());

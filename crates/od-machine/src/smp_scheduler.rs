@@ -269,6 +269,17 @@ pub(crate) trait SmpHost {
     fn apic(&self, cpu: usize) -> LocalApicHandle;
     /// The board's clock policy, borrowed only while the scheduler operates on it.
     fn scheduler_clock(&mut self) -> SchedulerClock<'_>;
+    /// Observe a completed quantum after virtual time has been charged.
+    fn after_quantum(&mut self, _progress: crate::QuantumProgress) {}
+    /// Publish accounting even when the quantum ends in an error or final stop.
+    fn after_accounted(&mut self, _progress: crate::QuantumProgress) {}
+    fn wants_quantum_hook(&self) -> bool {
+        false
+    }
+    /// A non-maskable event can make this halted vCPU runnable at its next boundary.
+    fn boundary_can_resume(&self, _cpu: usize) -> bool {
+        false
+    }
     fn lapic_can_wake(&self, cpu: usize) -> bool {
         self.apic(cpu).eligible().is_some()
     }
@@ -391,8 +402,12 @@ pub(crate) struct VcpuCounters {
     pub(crate) steps: u64,
     pub(crate) retired: u64,
     pub(crate) wakes: u64,
+    pub(crate) halts: u64,
+    pub(crate) halted_ns: u64,
     pub(crate) init_applied: u64,
     pub(crate) started: u64,
+    /// First SIPI application boundary, in virtual nanoseconds.
+    pub(crate) first_sipi_ns: Option<u64>,
     pub(crate) nmi_delivered: u64,
 }
 
@@ -759,9 +774,13 @@ impl SmpScheduler {
     fn boundaries<H: SmpHost>(&mut self, host: &mut H) -> Result<(), SmpError<H::Error>> {
         for cpu in 0..self.counters.len() {
             let report = host.boundary(cpu).map_err(SmpError::Host)?;
+            let now = host.scheduler_clock().now_ns();
             let counters = &mut self.counters[cpu];
             counters.init_applied += u64::from(report.init);
             counters.started += u64::from(report.started);
+            if report.started {
+                counters.first_sipi_ns.get_or_insert(now);
+            }
             counters.nmi_delivered += u64::from(report.nmi_delivered);
         }
         Ok(())
@@ -783,6 +802,34 @@ impl SmpScheduler {
         Ok(())
     }
 
+    /// Read the same idle decision the scheduler will use, without advancing the clock.
+    fn can_continue_after_quantum<H: SmpHost>(&self, host: &H, now: u64) -> bool {
+        let views: Vec<_> = (0..self.counters.len())
+            .map(|cpu| WakeView {
+                activity: host.activity(cpu),
+                if_set: host.if_set(cpu),
+                apic: host.apic(cpu),
+            })
+            .collect();
+        if views.iter().enumerate().any(|(cpu, view)| {
+            let pending = view.apic.pending_startup();
+            view.activity == SchedActivity::Running
+                || (view.activity == SchedActivity::WaitForSipi && pending.sipi.is_some())
+                || (pending.init && pending.sipi.is_some())
+                || host.boundary_can_resume(cpu)
+                || (view.activity == SchedActivity::Halted && view.if_set && host.board_wakes(cpu))
+        }) {
+            return true;
+        }
+        let deadlines: Vec<_> = host.idle_deadline().into_iter().collect();
+        matches!(
+            crate::idle_arbiter::decide(now, false, &views, &deadlines),
+            crate::idle_arbiter::IdleDecision::Runnable(_)
+                | crate::idle_arbiter::IdleDecision::WakeNow(_)
+                | crate::idle_arbiter::IdleDecision::AdvanceTo(_)
+        )
+    }
+
     /// Nobody runs: one idle decision with at most one clock jump. `None` means "go round again".
     fn idle_step<H: SmpHost>(
         &mut self,
@@ -801,6 +848,11 @@ impl SmpScheduler {
             .idle_step(self.stop.requested(), &views, &deadlines)
             .map_err(SmpError::Clock)?;
         self.idle_ns += step.idle_ns;
+        for (cpu, view) in views.iter().enumerate() {
+            if view.activity == SchedActivity::Halted {
+                self.counters[cpu].halted_ns += step.idle_ns;
+            }
+        }
         self.idle_jumps += u64::from(step.idle_ns > 0);
         match step.outcome {
             IdleOutcome::Stopped => Ok(Some(Finished::Stopped)),
@@ -910,7 +962,32 @@ impl SmpScheduler {
             quantum_left = quantum_left.saturating_sub(done);
             *remaining = remaining.saturating_sub(executed.retired);
             // The guest has already retired this prefix even if advancing virtual time fails.
-            clock.account(executed).map_err(SmpError::Clock)?;
+            let accounting = clock.account(executed);
+            let now_after = clock.now_ns();
+            if host.wants_quantum_hook() {
+                host.after_accounted(crate::QuantumProgress {
+                    retired: self.retired_total(),
+                    quanta: self.counters.iter().map(|c| c.turns).sum(),
+                });
+            }
+            accounting.map_err(SmpError::Clock)?;
+            let elapsed = now_after.saturating_sub(now_before);
+            for sibling in 0..self.counters.len() {
+                if sibling != cpu && host.activity(sibling) == SchedActivity::Halted {
+                    self.counters[sibling].halted_ns += elapsed;
+                }
+            }
+            if host.wants_quantum_hook()
+                && failure.is_none()
+                && *remaining > 0
+                && !stop.requested()
+                && self.can_continue_after_quantum(host, now_after)
+            {
+                host.after_quantum(crate::QuantumProgress {
+                    retired: self.retired_total(),
+                    quanta: self.counters.iter().map(|c| c.turns).sum(),
+                });
+            }
             if let Some(error) = failure {
                 if let Some(turns) = self.turns.as_mut() {
                     turns.push(TurnRecord {
@@ -923,6 +1000,9 @@ impl SmpScheduler {
                 return Err(SmpError::Host(error));
             }
             let running = host.activity(cpu) == SchedActivity::Running;
+            if host.activity(cpu) == SchedActivity::Halted {
+                self.counters[cpu].halts += 1;
+            }
             if done == 0 && executed.device_ns == 0 && running && !stop.requested() {
                 return Err(SmpError::NoProgress { cpu });
             }
@@ -978,13 +1058,16 @@ impl SmpScheduler {
 /// The `run` closure must not call `charge_retired`, `charge_ns`, `idle_to` or any other
 /// [`ClockOwner`] method: only the scheduler moves the clock. This is a condition of wiring the
 /// closure in (S6-16/S6-17).
-pub(crate) struct BoardSmpHost<'a, R> {
+pub(crate) struct BoardSmpHost<'a, 'h, R> {
     board: &'a mut LoadedFirmwareBoard,
     run: R,
     standalone_linux: bool,
+    long_mode_ns: Vec<Option<u64>>,
+    diagnostic_retired: u64,
+    quantum_hook: Option<&'h mut (dyn FnMut(&LoadedFirmwareBoard, crate::QuantumProgress) + 'h)>,
 }
 
-impl<'a, R> BoardSmpHost<'a, R>
+impl<'a, 'h, R> BoardSmpHost<'a, 'h, R>
 where
     R: FnMut(
         &mut LoadedFirmwareBoard,
@@ -1002,10 +1085,14 @@ where
                 "smp scheduler: the board has no clock owner (enable_clock_owner)",
             ));
         }
+        let count = board.vcpu_count();
         Ok(Self {
             board,
             run,
             standalone_linux: false,
+            long_mode_ns: vec![None; count],
+            diagnostic_retired: 0,
+            quantum_hook: None,
         })
     }
 
@@ -1022,15 +1109,41 @@ where
             board,
             run,
             standalone_linux: true,
+            long_mode_ns: vec![None; 1],
+            diagnostic_retired: 0,
+            quantum_hook: None,
         })
     }
 
     pub(crate) fn board(&self) -> &LoadedFirmwareBoard {
         self.board
     }
+
+    pub(crate) fn set_quantum_hook(
+        &mut self,
+        hook: Option<&'h mut (dyn FnMut(&LoadedFirmwareBoard, crate::QuantumProgress) + 'h)>,
+    ) {
+        self.quantum_hook = hook;
+    }
+
+    pub(crate) fn long_mode_ns(&self) -> &[Option<u64>] {
+        &self.long_mode_ns
+    }
+
+    fn set_journal_retired_base(&self, retired: u64) {
+        if let Some(log) = self.board.bus().device_error_log() {
+            log.set_retired_base(retired);
+        }
+        if let Some(log) = self.board.bus().msr_gp_journal() {
+            log.set_retired_base(retired);
+        }
+        if let Some(log) = self.board.cr0_journal() {
+            log.set_retired_base(retired);
+        }
+    }
 }
 
-impl<R> SmpHost for BoardSmpHost<'_, R>
+impl<R> SmpHost for BoardSmpHost<'_, '_, R>
 where
     R: FnMut(
         &mut LoadedFirmwareBoard,
@@ -1040,6 +1153,31 @@ where
     ) -> Result<Executed, RunFailure<FirmwareBoardError>>,
 {
     type Error = FirmwareBoardError;
+
+    fn after_quantum(&mut self, progress: crate::QuantumProgress) {
+        if let Some(hook) = self.quantum_hook.as_deref_mut() {
+            hook(self.board, progress);
+        }
+    }
+
+    fn after_accounted(&mut self, progress: crate::QuantumProgress) {
+        self.board.set_unified_progress(Some(progress));
+    }
+
+    fn wants_quantum_hook(&self) -> bool {
+        self.quantum_hook.is_some()
+    }
+
+    fn boundary_can_resume(&self, cpu: usize) -> bool {
+        let Some(vcpu) = self.board.vcpu(cpu) else {
+            return false;
+        };
+        vcpu.activity() == od_isa::CpuActivity::Halted
+            && !vcpu.state.nmi_blocked
+            && vcpu.legacy.is_none()
+            && vcpu.state.sti_shadow == Some(od_isa::StiShadow::Clear)
+            && self.apic(cpu).pending_nmi()
+    }
 
     fn vcpu_count(&self) -> usize {
         self.board.vcpu_count()
@@ -1177,16 +1315,38 @@ where
             .vcpu(cpu)
             .ok_or(FirmwareBoardError::Config("smp scheduler: no such vCPU"))?;
         if vcpu.legacy.is_none() {
-            return (self.run)(self.board, cpu, budget, stop);
+            self.set_journal_retired_base(self.diagnostic_retired);
+            let result = (self.run)(self.board, cpu, budget, stop);
+            let retired = match &result {
+                Ok(executed) => executed.retired,
+                Err(failure) => failure.0.0.retired,
+            };
+            self.diagnostic_retired = self.diagnostic_retired.saturating_add(retired);
+            return result;
         }
         let legacy = crate::ap_legacy_exec::run_legacy(self.board, cpu, budget, stop)?;
         let mut executed = legacy.executed;
+        self.diagnostic_retired = self.diagnostic_retired.saturating_add(executed.retired);
+        if legacy.entered_long_mode {
+            let elapsed = executed
+                .retired
+                .saturating_mul(crate::FIRMWARE_EXECUTION_CYCLE_NS)
+                .saturating_add(executed.device_ns);
+            self.long_mode_ns[cpu]
+                .get_or_insert(self.board.clock().now_ns().saturating_add(elapsed));
+        }
         // The trampoline reached long mode: the rest of the budget is the long-mode quantum, in this
         // call, because the scheduler takes a call without a step for lack of progress.
         let left = budget.saturating_sub(executed.retired);
         if legacy.entered_long_mode && left > 0 {
-            let rest = (self.run)(self.board, cpu, left, stop)
-                .map_err(|failure| failure.with_prefix(executed))?;
+            self.set_journal_retired_base(self.diagnostic_retired);
+            let result = (self.run)(self.board, cpu, left, stop);
+            let retired = match &result {
+                Ok(rest) => rest.retired,
+                Err(failure) => failure.0.0.retired,
+            };
+            self.diagnostic_retired = self.diagnostic_retired.saturating_add(retired);
+            let rest = result.map_err(|failure| failure.with_prefix(executed))?;
             executed = executed.followed_by(rest);
         }
         Ok(executed)
@@ -1254,6 +1414,8 @@ mod tests {
         settle_arrives: bool,
         /// The vCPU of every `settle` call.
         settles: Vec<usize>,
+        hook_seen: Option<Vec<(u64, u64)>>,
+        nmi_on_halt: bool,
     }
 
     impl Rig {
@@ -1283,6 +1445,8 @@ mod tests {
                 stuck: Vec::new(),
                 settle_arrives: false,
                 settles: Vec::new(),
+                hook_seen: None,
+                nmi_on_halt: false,
             };
             for cpu in 0..rig.cpus.len() {
                 rig.write(cpu, 0xf0, 0x1ff);
@@ -1369,6 +1533,19 @@ mod tests {
 
         fn scheduler_clock(&mut self) -> SchedulerClock<'_> {
             SchedulerClock::Owned(&mut self.owner)
+        }
+
+        fn wants_quantum_hook(&self) -> bool {
+            self.hook_seen.is_some()
+        }
+        fn after_quantum(&mut self, progress: crate::QuantumProgress) {
+            let now = self.now();
+            if let Some(seen) = &mut self.hook_seen {
+                seen.push((progress.retired, now));
+            }
+        }
+        fn boundary_can_resume(&self, cpu: usize) -> bool {
+            self.activity(cpu) == SchedActivity::Halted && self.nmi_waiting.contains(&cpu)
         }
 
         fn board_deadline(&self) -> Option<u64> {
@@ -1463,6 +1640,8 @@ mod tests {
                 stop_hook,
                 stop: request,
                 device_ns,
+                nmi_waiting,
+                nmi_on_halt,
                 ..
             } = self;
             let hook = *stop_hook;
@@ -1524,6 +1703,10 @@ mod tests {
                 result.exit
             );
             vcpu.retired += retired;
+            if *nmi_on_halt && vcpu.state.activity == Some(CpuActivity::Halted) {
+                *nmi_on_halt = false;
+                nmi_waiting.push(cpu);
+            }
             Ok(Executed {
                 retired,
                 partial_rep: result.exit == RunExit::RepIterationBudgetExhausted,
@@ -1742,6 +1925,127 @@ mod tests {
         assert!(rig.ram.0 == ram, "RAM differs after the replay");
         let states: Vec<LongModeState> = rig.cpus.iter().map(|cpu| cpu.state.clone()).collect();
         assert_eq!(states, cpu_states);
+    }
+
+    #[test]
+    fn quantum_hook_observes_halt_before_future_timer_wake() {
+        let mut rig = Rig::spinning(1);
+        rig.cpus[0].hlt_rip = CODE[0];
+        rig.cpus[0].state.rflags |= IF_BIT;
+        rig.ram.load(CODE[0], &[0xf4, 0xeb, 0xfe]);
+        rig.arm(0, 10);
+        rig.hook_seen = Some(Vec::new());
+        let (scheduler, result) = finished(&mut rig, QuantumPolicy::Fixed(4), 2);
+        assert_eq!(result, Finished::BudgetExhausted);
+        assert_eq!(scheduler.counters()[0].wakes, 1);
+        assert_eq!(rig.hook_seen.unwrap(), [(1, 1)]);
+    }
+
+    #[test]
+    fn quantum_hook_observes_halt_before_unblocked_nmi_with_if_clear() {
+        let mut rig = Rig::spinning(1);
+        rig.cpus[0].hlt_rip = CODE[0];
+        rig.cpus[0].state.rflags &= !IF_BIT;
+        rig.ram.load(CODE[0], &[0xf4, 0xeb, 0xfe]);
+        rig.nmi_on_halt = true;
+        rig.hook_seen = Some(Vec::new());
+        let (_, result) = finished(&mut rig, QuantumPolicy::Fixed(4), 2);
+        assert_eq!(result, Finished::BudgetExhausted);
+        assert_eq!(rig.nmi_taken, [0]);
+        assert_eq!(rig.hook_seen.unwrap(), [(1, 1)]);
+    }
+
+    #[test]
+    fn quantum_hook_observes_halt_when_sipi_waits_for_the_ap_boundary() {
+        struct Probe {
+            rig: Rig,
+            seen: Vec<(u64, u64)>,
+        }
+        impl SmpHost for Probe {
+            type Error = Infallible;
+            fn vcpu_count(&self) -> usize {
+                self.rig.vcpu_count()
+            }
+            fn activity(&self, cpu: usize) -> SchedActivity {
+                self.rig.activity(cpu)
+            }
+            fn if_set(&self, cpu: usize) -> bool {
+                self.rig.if_set(cpu)
+            }
+            fn apic(&self, cpu: usize) -> LocalApicHandle {
+                self.rig.apic(cpu)
+            }
+            fn scheduler_clock(&mut self) -> SchedulerClock<'_> {
+                self.rig.scheduler_clock()
+            }
+            fn boundary(&mut self, cpu: usize) -> Result<BoundaryReport, Infallible> {
+                self.rig.boundary(cpu)
+            }
+            fn wake(&mut self, cpu: usize) -> Result<(), Infallible> {
+                self.rig.wake(cpu)
+            }
+            fn wants_quantum_hook(&self) -> bool {
+                true
+            }
+            fn after_quantum(&mut self, progress: crate::QuantumProgress) {
+                self.seen.push((progress.retired, self.rig.now()));
+            }
+            fn run(
+                &mut self,
+                cpu: usize,
+                budget: u64,
+                stop: &mut dyn FnMut() -> bool,
+            ) -> Result<Executed, RunFailure<Infallible>> {
+                let result = self.rig.run(cpu, budget, stop);
+                self.rig.apic(0).write_icr(0, 1, sipi(8)).unwrap();
+                result
+            }
+        }
+        let mut rig = Rig::spinning(2);
+        rig.cpus[0].hlt_rip = CODE[0];
+        rig.ram.load(CODE[0], &[0xf4]);
+        rig.cpus[1].state.activity = Some(CpuActivity::WaitForSipi);
+        let mut scheduler = rig.scheduler(QuantumPolicy::Fixed(4));
+        let mut probe = Probe {
+            rig,
+            seen: Vec::new(),
+        };
+        // This minimal rig leaves SIPI pending; that is enough to test the observation before
+        // the target's next boundary (the real host applies it there).
+        assert_eq!(scheduler.run(&mut probe, 10).unwrap(), Finished::AllIdle);
+        assert_eq!(probe.seen, [(1, 1)]);
+    }
+
+    #[test]
+    fn halted_vcpu_accumulates_time_while_its_sibling_runs_before_wake() {
+        let mut rig = Rig::spinning(2);
+        rig.cpus[0].state.activity = Some(od_isa::CpuActivity::Halted);
+        rig.cpus[1].hlt_rip = CODE[1];
+        rig.ram.load(CODE[1], &[0xf4]);
+        rig.cpus[1].state.rflags |= IF_BIT;
+        let mut scheduler = rig.scheduler(QuantumPolicy::Fixed(4));
+        assert_eq!(
+            scheduler.run(&mut rig, 1).unwrap(),
+            Finished::BudgetExhausted
+        );
+        assert_eq!(rig.activity(1), SchedActivity::Halted);
+        rig.cpus[0].state.activity = Some(od_isa::CpuActivity::Running);
+        assert_eq!(
+            scheduler.run(&mut rig, 4).unwrap(),
+            Finished::BudgetExhausted
+        );
+        assert_eq!(scheduler.counters()[1].halted_ns, 4);
+        rig.device
+            .handle_for(1)
+            .unwrap()
+            .request_fixed_edge(VECTOR)
+            .unwrap();
+        assert_eq!(
+            scheduler.run(&mut rig, 1).unwrap(),
+            Finished::BudgetExhausted
+        );
+        assert_eq!(scheduler.counters()[1].wakes, 1);
+        assert_eq!(scheduler.counters()[1].halted_ns, 4);
     }
 
     #[test]
@@ -2410,6 +2714,21 @@ mod tests {
             .unwrap();
         board.enable_clock_owner().unwrap();
         board
+    }
+
+    #[test]
+    fn board_hook_continuation_recognizes_only_unblocked_pending_nmi() {
+        let mut board = board(2);
+        let bsp = board.vcpu_mut(0).unwrap();
+        bsp.state.activity = Some(CpuActivity::Halted);
+        bsp.state.rflags &= !IF_BIT;
+        bsp.state.sti_shadow = Some(od_isa::StiShadow::Clear);
+        let mut host = BoardSmpHost::new(&mut board, |_, _, _, _| Ok(Executed::default())).unwrap();
+        host.apic(1).write_icr(1, 0, 4 << 8).unwrap();
+        let scheduler = SmpScheduler::new(2, QuantumPolicy::Fixed(4), StopRequest::new()).unwrap();
+        assert!(scheduler.can_continue_after_quantum(&host, 0));
+        host.board.vcpu_mut(0).unwrap().state.nmi_blocked = true;
+        assert!(!scheduler.can_continue_after_quantum(&host, 0));
     }
 
     type Runner = fn(

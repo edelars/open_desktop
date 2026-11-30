@@ -9,7 +9,7 @@ use crate::{
 
 use super::blob::{
     ACPI_RECLAIM_END, ACPI_REGION_BASE, ACPI_REGION_END, BUILD_CAPACITY, FACS_ADDRESS, absent,
-    build_segments,
+    build_segments_for_cpu_count,
 };
 use super::manifest::device_type;
 
@@ -44,7 +44,9 @@ pub unsafe fn install(
         }
     }
     let mut blob = [0; BUILD_CAPACITY];
-    let Ok(segments) = build_segments::<false>(&entries[..count], &mut blob) else {
+    let Ok(segments) =
+        build_segments_for_cpu_count::<false>(&entries[..count], handoff.cpu_count(), &mut blob)
+    else {
         return Status::LOAD_ERROR;
     };
     let payload = &blob[segments.payload..segments.facs];

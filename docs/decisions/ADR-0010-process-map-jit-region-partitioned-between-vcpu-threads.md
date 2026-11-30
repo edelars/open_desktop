@@ -1,5 +1,7 @@
 # ADR-0010: Process MAP_JIT region partitioned between vCPU threads
 
+**Реализация M1a (2026-11-29).** Раннер создаёт одно отображение размером N × 96 МиБ и `JitArena::split(N)` отдаёт N непересекающихся page-aligned частей по 96 МиБ; у каждой свой движок и заглушки, общая аренда остаётся до уничтожения последней части. N = 1 сохраняет 96 МиБ. Тест `turbo_arena_has_full_capacity_for_each_vcpu` проверяет размеры и адреса через путь раннера; host-тесты проверяют изоляцию, машину — отдельные движки и INIT. Это исполнение чередованием в одном потоке, не подтверждение параллельной публикации или signed VMHost.
+
 - **Date:** 2026-11-18.
 - **Status:** accepted after independent S6-42 review for the one-instruction production profile. The decision records the S6-40 ownership and publication contract. [Acceptance evidence](../reports/STAGE_6_S6-42_2026-11-18.md#приёмка-одноинструкционного-профиля).
 - **Related documents:** [JIT contract, S6-40 section](../specs/JIT_CONTRACT.md#s6-40-кэш-кода-при-нескольких-vcpu-контракт) (rules A1 to A7, M1 to M6, S1 to S6), [JIT contract, S6-42 section](../specs/JIT_CONTRACT.md#s6-42-межпроцессорная-инвалидация-и-безопасное-освобождение-блоков), [ADR-0004](ADR-0004-capacity-one-memory-cache.md), [ADR-0005](ADR-0005-persistent-same-code-session.md), [ISSUE-038](../KNOWN_ISSUES.md), [Stage 6 plan](../plans/STAGE_6.md).

@@ -1,5 +1,4 @@
-//! MADT (Multiple APIC Description Table, signature `APIC`) revision 5 for the one-CPU stage-4
-//! board (S4-31f).
+//! MADT (Multiple APIC Description Table, signature `APIC`) revision 5 for the firmware board.
 //!
 //! A `const fn` serializer (method A of S4-31): the bytes depend only on the Local APIC and
 //! IOAPIC entries of the board manifest (device codes 2 and 3) and on the ACPI PM entry (code 9,
@@ -19,14 +18,14 @@
 //!
 //! Contents (MACHINE_CONTRACT.md, "Fixed-edge Local APIC register core (S4-25a)", "Fixed-edge
 //! IOAPIC route (S4-26a)", "Расширение manifest ... (S4-31c)"; FIRMWARE_BOOT.md 6.3):
-//! one Processor Local APIC (UID 0, APIC ID 0, enabled), one I/O APIC (address and GSI base from
-//! the manifest, ID [`IOAPIC_ID`]), an override of ISA IRQ 0 to GSI 2 (the PIT stays, S4-29) and an
-//! override of the SCI (source IRQ = SCI GSI, same GSI, flags from the PM entry). No NMI
-//! sources, no x2APIC, no Local APIC address override.
+//! N Processor Local APIC records (UID = APIC ID = 0..N-1, enabled), one I/O APIC (address and
+//! GSI base from the manifest, ID N), an override of ISA IRQ 0 to GSI 2 (the PIT stays, S4-29) and
+//! an override of the SCI (source IRQ = SCI GSI, same GSI, flags from the PM entry). N is 1..=4.
+//! No NMI sources, no x2APIC, no Local APIC address override.
 
 use super::bytes::{copy_at, fill_range, head_mut, sub, tri};
 use super::manifest::{AcpiPmEntry, BoardManifest, DeviceEntry, device_type};
-use super::table::{SDT_HEADER_LEN, TableError, finish_checksum, validate_table, write_header};
+use super::table::{SDT_HEADER_LEN, TableError, finish_checksum, write_header};
 
 /// MADT signature (Table 5.19).
 pub const MADT_SIGNATURE: [u8; 4] = *b"APIC";
@@ -47,20 +46,18 @@ pub const TYPE_INT_SRC_OVERRIDE: u8 = 2;
 pub const LOCAL_APIC_ENTRY_LEN: usize = 8;
 pub const IO_APIC_ENTRY_LEN: usize = 12;
 pub const INT_SRC_OVERRIDE_LEN: usize = 10;
-/// Length of the MADT of this board: header, three fixed-size groups and two overrides.
+/// Length of the one-CPU MADT of this board: header, one LAPIC, IOAPIC and two overrides.
 pub const MADT_LEN: usize =
     MADT_FIXED_LEN + LOCAL_APIC_ENTRY_LEN + IO_APIC_ENTRY_LEN + 2 * INT_SRC_OVERRIDE_LEN;
+pub const MAX_CPU_COUNT: u16 = 4;
 
 /// Processor Local APIC `Flags`: `Enabled` (bit 0).
 pub const LOCAL_APIC_ENABLED: u32 = 1;
-/// The one CPU of the stage-4 board: ACPI processor UID 0 and APIC ID 0 (S4-25a: "one-CPU
-/// ... xAPIC ... with APIC ID 0").
+/// The first CPU retains ACPI processor UID 0 and APIC ID 0 (S4-25a).
 pub const CPU_UID: u8 = 0;
 pub const CPU_APIC_ID: u8 = 0;
-/// I/O APIC ID in the MADT. The manifest carries no ID (the handoff entry holds address, length
-/// and GSI base only), so the firmware picks one: 1, distinct from the Local APIC ID 0 so that
-/// the two never collide in an OS that keeps one table of APIC IDs. The `IoApic` model resets
-/// its ID register to the same 1 (S4-26c; `od-machine` test `model_agrees_with_the_firmware_madt`).
+/// I/O APIC ID for the one-CPU compatibility profile. Runtime MADTs use the CPU count as ID, so
+/// it remains 1 for N=1 and is distinct from Local APIC IDs 0..N-1.
 pub const IOAPIC_ID: u8 = 1;
 /// Number of inputs of the I/O APIC: 24, the size of an Intel 82093AA-compatible IOAPIC. The
 /// manifest does not carry it; the `IoApic` model reports the same 24 in its Version register
@@ -136,6 +133,8 @@ pub enum MadtError {
     TimerOverrideMissing,
     /// The override of IRQ 0 names a GSI other than 2.
     TimerOverrideWrongGsi(u32),
+    /// The supported firmware CPU count is 1..=4.
+    BadCpuCount(u16),
 }
 
 impl From<TableError> for MadtError {
@@ -204,6 +203,19 @@ pub const fn build_madt(
     pm: &AcpiPmEntry,
     out: &mut [u8],
 ) -> Result<usize, MadtError> {
+    build_madt_for_cpu_count(manifest, pm, 1, out)
+}
+
+/// Builds a MADT for `cpu_count` enabled xAPIC processors, preserving the one-CPU encoding.
+pub const fn build_madt_for_cpu_count(
+    manifest: &BoardManifest,
+    pm: &AcpiPmEntry,
+    cpu_count: u16,
+    out: &mut [u8],
+) -> Result<usize, MadtError> {
+    if cpu_count == 0 || cpu_count > MAX_CPU_COUNT {
+        return Err(MadtError::BadCpuCount(cpu_count));
+    }
     let lapic = match manifest.device(device_type::LOCAL_APIC) {
         Some(entry) => tri!(apic_window(entry, MadtError::MissingLocalApic)),
         None => return Err(MadtError::MissingLocalApic),
@@ -231,35 +243,43 @@ pub const fn build_madt(
     if !in_ioapic_range(gsi_base, pm.sci_gsi) {
         return Err(MadtError::GsiOutsideIoApic { gsi: pm.sci_gsi });
     }
-    if out.len() < MADT_LEN {
+    let madt_len = MADT_FIXED_LEN
+        + cpu_count as usize * LOCAL_APIC_ENTRY_LEN
+        + IO_APIC_ENTRY_LEN
+        + 2 * INT_SRC_OVERRIDE_LEN;
+    if out.len() < madt_len {
         return Err(MadtError::Table(TableError::TooShort));
     }
-    let table = head_mut(out, MADT_LEN);
+    let table = head_mut(out, madt_len);
     tri!(
         write_header(
             table,
             MADT_SIGNATURE,
             MADT_REVISION,
             MADT_OEM_TABLE_ID,
-            MADT_LEN as u32,
+            madt_len as u32,
         ),
         MadtError::Table
     );
-    fill_range(table, SDT_HEADER_LEN, MADT_LEN, 0);
+    fill_range(table, SDT_HEADER_LEN, madt_len, 0);
     copy_at(table, 36, &lapic.to_le_bytes());
     copy_at(table, 40, &MADT_FLAG_PCAT_COMPAT.to_le_bytes());
 
     let mut at = MADT_FIXED_LEN;
-    table[at] = TYPE_LOCAL_APIC;
-    table[at + 1] = LOCAL_APIC_ENTRY_LEN as u8;
-    table[at + 2] = CPU_UID;
-    table[at + 3] = CPU_APIC_ID;
-    copy_at(table, at + 4, &LOCAL_APIC_ENABLED.to_le_bytes());
-    at += LOCAL_APIC_ENTRY_LEN;
+    let mut cpu = 0;
+    while cpu < cpu_count {
+        table[at] = TYPE_LOCAL_APIC;
+        table[at + 1] = LOCAL_APIC_ENTRY_LEN as u8;
+        table[at + 2] = cpu as u8;
+        table[at + 3] = cpu as u8;
+        copy_at(table, at + 4, &LOCAL_APIC_ENABLED.to_le_bytes());
+        at += LOCAL_APIC_ENTRY_LEN;
+        cpu += 1;
+    }
 
     table[at] = TYPE_IO_APIC;
     table[at + 1] = IO_APIC_ENTRY_LEN as u8;
-    table[at + 2] = IOAPIC_ID;
+    table[at + 2] = cpu_count as u8;
     // at + 3: reserved, zero.
     copy_at(table, at + 4, &ioapic.to_le_bytes());
     copy_at(table, at + 8, &gsi_base.to_le_bytes());
@@ -282,8 +302,8 @@ pub const fn build_madt(
     );
 
     tri!(finish_checksum(table), MadtError::Table);
-    tri!(validate_madt(table));
-    Ok(MADT_LEN)
+    tri!(validate_madt_for_cpu_count(table, cpu_count));
+    Ok(madt_len)
 }
 
 const fn le16(table: &[u8], at: usize) -> u16 {
@@ -299,7 +319,15 @@ const fn le32(table: &[u8], at: usize) -> u32 {
 /// APIC; overrides on bus 0, source IRQ 0..=15, one per source, valid INTI flags, GSI inside the
 /// IOAPIC range; IRQ 0 overridden to GSI 2). Unknown structure types are refused.
 pub const fn validate_madt(table: &[u8]) -> Result<(), MadtError> {
-    tri!(validate_table(table, &MADT_SIGNATURE), MadtError::Table);
+    validate_madt_for_cpu_count(table, 1)
+}
+
+/// Validates a MADT against the declared number of enabled xAPIC processors.
+pub const fn validate_madt_for_cpu_count(table: &[u8], cpu_count: u16) -> Result<(), MadtError> {
+    if cpu_count == 0 || cpu_count > MAX_CPU_COUNT {
+        return Err(MadtError::BadCpuCount(cpu_count));
+    }
+    tri!(validate_madt_table(table), MadtError::Table);
     if table[8] != MADT_REVISION {
         return Err(MadtError::BadField("revision"));
     }
@@ -316,8 +344,11 @@ pub const fn validate_madt(table: &[u8]) -> Result<(), MadtError> {
         ));
     }
 
-    let mut lapics = 0u32;
-    let mut ioapics = 0u32;
+    // A low-bit prefix records the expected UID/APIC ID sequence. Keeping this finite state
+    // avoids a spilled counter increment in the freestanding validator.
+    let mut lapic_prefix = 0u32;
+    let mut ioapic_seen = false;
+    let mut ioapic_duplicate = false;
     let mut gsi_base = 0u32;
     // Source IRQ -> GSI of each override, checked against the IOAPIC range after the walk (an
     // override may precede the I/O APIC structure).
@@ -339,10 +370,18 @@ pub const fn validate_madt(table: &[u8]) -> Result<(), MadtError> {
                 if len != LOCAL_APIC_ENTRY_LEN {
                     return Err(MadtError::BadEntryArea);
                 }
-                lapics += 1;
-                if entry[2] != CPU_UID || entry[3] != CPU_APIC_ID {
-                    return Err(MadtError::BadField("Local APIC: UID and APIC ID must be 0"));
+                let (expected_uid, next_prefix) = match lapic_prefix {
+                    0 => (0, 1),
+                    1 => (1, 3),
+                    3 => (2, 7),
+                    7 => (3, 15),
+                    15 => (4, 31),
+                    _ => return Err(MadtError::BadField("Local APIC: UID/APIC ID sequence")),
+                };
+                if entry[2] as u32 != expected_uid || entry[3] as u32 != expected_uid {
+                    return Err(MadtError::BadField("Local APIC: UID/APIC ID sequence"));
                 }
+                lapic_prefix = next_prefix;
                 // This one-CPU profile requires Enabled=1 and Online Capable=0 (ACPI 6.4
                 // Table 5.23); the validator therefore accepts exactly the Enabled bit.
                 let flags = le32(entry, 4);
@@ -354,9 +393,14 @@ pub const fn validate_madt(table: &[u8]) -> Result<(), MadtError> {
                 if len != IO_APIC_ENTRY_LEN {
                     return Err(MadtError::BadEntryArea);
                 }
-                ioapics += 1;
+                if ioapic_seen {
+                    ioapic_duplicate = true;
+                } else {
+                    ioapic_seen = true;
+                }
                 let address = le32(entry, 4);
-                if entry[3] != 0
+                if entry[2] != cpu_count as u8
+                    || entry[3] != 0
                     || address == 0
                     || address as u64 % APIC_WINDOW_LEN != 0
                     || address == lapic_address
@@ -394,10 +438,19 @@ pub const fn validate_madt(table: &[u8]) -> Result<(), MadtError> {
         }
         at += len;
     }
-    if lapics != 1 {
-        return Err(MadtError::BadField("exactly one Local APIC is required"));
+    let expected_lapic_prefix = match cpu_count {
+        1 => 1,
+        2 => 3,
+        3 => 7,
+        4 => 15,
+        _ => return Err(MadtError::BadCpuCount(cpu_count)),
+    };
+    if lapic_prefix != expected_lapic_prefix {
+        return Err(MadtError::BadField(
+            "Local APIC count does not match CPU count",
+        ));
     }
-    if ioapics != 1 {
+    if !ioapic_seen || ioapic_duplicate {
         return Err(MadtError::BadField("exactly one I/O APIC is required"));
     }
     if iso_seen & 1 == 0 {
@@ -418,6 +471,91 @@ pub const fn validate_madt(table: &[u8]) -> Result<(), MadtError> {
         source += 1;
     }
     Ok(())
+}
+
+/// Checks the MADT SDT header and checksum. The checksum is accumulated in eight-byte blocks
+/// with an explicit short tail so the freestanding validator does not need byte-wise INC.
+const fn validate_madt_table(table: &[u8]) -> Result<(), TableError> {
+    if table.len() < SDT_HEADER_LEN {
+        return Err(TableError::TooShort);
+    }
+    if table[0] != MADT_SIGNATURE[0]
+        || table[1] != MADT_SIGNATURE[1]
+        || table[2] != MADT_SIGNATURE[2]
+        || table[3] != MADT_SIGNATURE[3]
+    {
+        return Err(TableError::SignatureMismatch);
+    }
+    let declared = u32::from_le_bytes([table[4], table[5], table[6], table[7]]);
+    if declared as u64 != table.len() as u64 {
+        return Err(TableError::LengthMismatch {
+            declared,
+            actual: table.len(),
+        });
+    }
+
+    let mut sum = 0u8;
+    let mut offset = 0usize;
+    while offset + 8 <= table.len() {
+        sum = sum.wrapping_add(table[offset]);
+        sum = sum.wrapping_add(table[offset + 1]);
+        sum = sum.wrapping_add(table[offset + 2]);
+        sum = sum.wrapping_add(table[offset + 3]);
+        sum = sum.wrapping_add(table[offset + 4]);
+        sum = sum.wrapping_add(table[offset + 5]);
+        sum = sum.wrapping_add(table[offset + 6]);
+        sum = sum.wrapping_add(table[offset + 7]);
+        offset += 8;
+    }
+    match table.len() - offset {
+        0 => {}
+        1 => sum = sum.wrapping_add(table[offset]),
+        2 => {
+            sum = sum.wrapping_add(table[offset]);
+            sum = sum.wrapping_add(table[offset + 1]);
+        }
+        3 => {
+            sum = sum.wrapping_add(table[offset]);
+            sum = sum.wrapping_add(table[offset + 1]);
+            sum = sum.wrapping_add(table[offset + 2]);
+        }
+        4 => {
+            sum = sum.wrapping_add(table[offset]);
+            sum = sum.wrapping_add(table[offset + 1]);
+            sum = sum.wrapping_add(table[offset + 2]);
+            sum = sum.wrapping_add(table[offset + 3]);
+        }
+        5 => {
+            sum = sum.wrapping_add(table[offset]);
+            sum = sum.wrapping_add(table[offset + 1]);
+            sum = sum.wrapping_add(table[offset + 2]);
+            sum = sum.wrapping_add(table[offset + 3]);
+            sum = sum.wrapping_add(table[offset + 4]);
+        }
+        6 => {
+            sum = sum.wrapping_add(table[offset]);
+            sum = sum.wrapping_add(table[offset + 1]);
+            sum = sum.wrapping_add(table[offset + 2]);
+            sum = sum.wrapping_add(table[offset + 3]);
+            sum = sum.wrapping_add(table[offset + 4]);
+            sum = sum.wrapping_add(table[offset + 5]);
+        }
+        7 => {
+            sum = sum.wrapping_add(table[offset]);
+            sum = sum.wrapping_add(table[offset + 1]);
+            sum = sum.wrapping_add(table[offset + 2]);
+            sum = sum.wrapping_add(table[offset + 3]);
+            sum = sum.wrapping_add(table[offset + 4]);
+            sum = sum.wrapping_add(table[offset + 5]);
+            sum = sum.wrapping_add(table[offset + 6]);
+        }
+        _ => return Err(TableError::BadChecksum { sum }),
+    }
+    if sum == 0 {
+        Ok(())
+    } else {
+        Err(TableError::BadChecksum { sum })
+    }
 }
 
 #[cfg(test)]

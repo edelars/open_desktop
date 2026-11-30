@@ -541,7 +541,9 @@ mod tests {
         let mut scheduler = scheduler(2);
         let point = stop(&mut board, &mut scheduler).unwrap();
         let snapshot = VmSnapshot::take(&board, &scheduler, &point).unwrap();
-        if !crate::turbo::test_arena().is_some_and(|arena| board.enable_turbo(arena)) {
+        if !crate::turbo::test_arena_parts_sized(2, crate::TURBO_ARENA_BYTES)
+            .is_some_and(|arenas| board.enable_turbo_parts(arenas))
+        {
             // A host without the engine: nothing to reset (on macOS/aarch64 it must exist).
             assert!(
                 !cfg!(all(target_os = "macos", target_arch = "aarch64")),

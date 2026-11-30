@@ -366,6 +366,7 @@ impl Cell {
 pub(crate) struct QuantumCall<'a, 'b> {
     pub(crate) env: &'a ThreadQuantumEnv<'b>,
     pub(crate) vcpu: &'a mut Vcpu,
+    pub(crate) engine: Option<&'a mut crate::turbo::TurboEngine>,
     pub(crate) cpu: usize,
     pub(crate) lapic: &'a LocalApicHandle,
     /// The interrupt source of the board for the boot processor; an inert source for every other
@@ -462,7 +463,7 @@ struct SharedState<'a> {
     started: AtomicUsize,
     exited: AtomicUsize,
     lapics: Vec<LocalApicHandle>,
-    vcpus: Vec<Mutex<&'a mut Vcpu>>,
+    vcpus: Vec<Mutex<(&'a mut Vcpu, &'a mut Option<Box<crate::turbo::TurboEngine>>)>>,
 }
 
 fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -990,13 +991,14 @@ impl Worker<'_, '_, '_, '_> {
                 continue;
             }
             let mut slot = lock(&sh.vcpus[cpu]);
-            let vcpu: &mut Vcpu = &mut slot;
+            let (vcpu, engine) = &mut *slot;
 
             // A stopped NVMe drain belongs to this worker even if the guest retired HLT.
             // Finish it before another guest boundary or an idle transition.
             if SERVICE_NVME && nvme_pending {
                 let result = self.call::<SERVICE_NVME>(
                     vcpu,
+                    engine,
                     &apic,
                     &mut consecutive_faults,
                     &mut nvme_pending,
@@ -1026,6 +1028,9 @@ impl Worker<'_, '_, '_, '_> {
             let applied = vcpu.apply_startup(pending);
             if applied.init {
                 consecutive_faults = 0;
+                if let Some(engine) = engine.as_deref_mut() {
+                    engine.reset(self.memory());
+                }
             }
             cell.init_applied.fetch_add(u64::from(applied.init), SEQ);
             cell.started.fetch_add(u64::from(applied.started), SEQ);
@@ -1056,6 +1061,7 @@ impl Worker<'_, '_, '_, '_> {
                 SchedActivity::Running => {
                     let called = match self.call::<SERVICE_NVME>(
                         vcpu,
+                        engine,
                         &apic,
                         &mut consecutive_faults,
                         &mut nvme_pending,
@@ -1123,6 +1129,7 @@ impl Worker<'_, '_, '_, '_> {
     fn call<const SERVICE_NVME: bool>(
         &self,
         vcpu: &mut Vcpu,
+        engine: &mut Option<Box<crate::turbo::TurboEngine>>,
         apic: &LocalApicHandle,
         consecutive_faults: &mut u64,
         nvme_pending: &mut bool,
@@ -1150,6 +1157,7 @@ impl Worker<'_, '_, '_, '_> {
         let dispatched = if device_only {
             self.dispatch(
                 vcpu,
+                engine,
                 apic,
                 &mut inert,
                 &gate,
@@ -1172,6 +1180,7 @@ impl Worker<'_, '_, '_, '_> {
             let mut source = ScopedBoardSource(&sh.irq);
             self.dispatch(
                 vcpu,
+                engine,
                 apic,
                 &mut source,
                 &gate,
@@ -1191,6 +1200,7 @@ impl Worker<'_, '_, '_, '_> {
             };
             self.dispatch(
                 vcpu,
+                engine,
                 apic,
                 &mut **source,
                 &gate,
@@ -1211,6 +1221,7 @@ impl Worker<'_, '_, '_, '_> {
             };
             self.dispatch(
                 vcpu,
+                engine,
                 apic,
                 &mut inert,
                 &gate,
@@ -1303,6 +1314,7 @@ impl Worker<'_, '_, '_, '_> {
     fn dispatch(
         &self,
         vcpu: &mut Vcpu,
+        engine: &mut Option<Box<crate::turbo::TurboEngine>>,
         apic: &LocalApicHandle,
         source: &mut dyn BoardIrqSource,
         gate: &WorkerGate<'_, '_>,
@@ -1324,6 +1336,7 @@ impl Worker<'_, '_, '_, '_> {
             (self.run)(QuantumCall {
                 env: self.env,
                 vcpu,
+                engine: engine.as_deref_mut(),
                 cpu,
                 lapic: apic,
                 source,
@@ -1567,8 +1580,9 @@ impl ParallelControl<'_, '_> {
         if !self.stopped() {
             return None;
         }
-        let result = f(&mut guard);
-        sh.publish(cpu, &guard);
+        let (vcpu, _) = &mut *guard;
+        let result = f(vcpu);
+        sh.publish(cpu, vcpu);
         Some(result)
     }
 
@@ -1682,6 +1696,7 @@ fn run_threads_inner<R>(
     let ThreadParts {
         bus,
         vcpus,
+        turbo,
         lapic,
         uart,
         acpi_pm,
@@ -1696,6 +1711,7 @@ fn run_threads_inner<R>(
         rdtsc_clock,
         com1,
         page_table_root,
+        cr0_journal: _,
     } = parts;
     let count = vcpus.len();
     let lapics: Vec<LocalApicHandle> = (0..count)
@@ -1712,6 +1728,7 @@ fn run_threads_inner<R>(
         uart,
         acpi_pm,
         pit,
+        pit_ioapic_source: pit_ioapic_source.clone(),
         stop_on_pit_write: pit_ioapic_source.is_some(),
         nvme,
         uart_irq_source,
@@ -1747,7 +1764,11 @@ fn run_threads_inner<R>(
         started: AtomicUsize::new(0),
         exited: AtomicUsize::new(0),
         lapics: lapics.clone(),
-        vcpus: vcpus.iter_mut().map(Mutex::new).collect(),
+        vcpus: vcpus
+            .iter_mut()
+            .zip(turbo.iter_mut())
+            .map(|(vcpu, engine)| Mutex::new((vcpu, engine)))
+            .collect(),
     };
     // A terminal request on the assembled board takes precedence over the initial scheduler
     // activity, budget, and work queued by the storage controller.

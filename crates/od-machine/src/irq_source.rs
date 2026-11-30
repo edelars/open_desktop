@@ -145,8 +145,8 @@ pub(crate) struct IrqBoundaryHook<'a> {
     /// PERF-05: the last answer of the source in this call; `None` before the first question and
     /// after a delivery.
     pub(crate) polled: Option<PolledVector>,
-    /// S7-32: the CR8 cell of the CPL0 set bound to the TPR of the boot vCPU's local APIC, synced
-    /// at every boundary before the source is asked. `None`: the set has no CR8 member.
+    /// S7-32: the CR8 cell of the CPL0 set bound to this vCPU's local APIC TPR, synced at every
+    /// boundary before the source is asked. `None`: the set has no CR8 member.
     pub(crate) cr8: Option<&'a Cr8TprLink<'a>>,
 }
 
@@ -165,8 +165,8 @@ pub(crate) fn boundary_flags(skip_first_boundary: bool, cr8: Option<&Cr8TprLink<
         }
 }
 
-/// S7-32: CR8 of the CPL0 set (`Cpl0ProfileSet::with_cr8_tpr`) bound to the local APIC TPR, which
-/// stays the only state (MACHINE_CONTRACT: "TPR remains the sole state source in `LocalApic`").
+/// S7-32: CR8 of the CPL0 set (`Cpl0ProfileSet::with_cr8_tpr`) bound to its vCPU's local APIC TPR,
+/// which stays the only state (MACHINE_CONTRACT: "TPR remains the sole state source in `LocalApic`").
 /// `MOV CR8, r64` writes the cell (0..=15); at the next instruction boundary [`Self::sync`] makes
 /// it TPR = value << 4 (TPR[3:0] cleared, SDM Vol. 3A 11.8.6.5) before any interrupt is selected,
 /// so the processor priority of that boundary already sees the new value. A guest write of the

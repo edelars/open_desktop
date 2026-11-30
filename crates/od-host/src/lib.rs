@@ -138,7 +138,7 @@ struct ActiveCodeMetadataV3 {
     pc_map: od_jit::statepoints::PcMap,
 }
 
-pub use jit_arena::JitArena;
+pub use jit_arena::{JitArena, JitArenaPart};
 
 /// Compatibility name for the published executable mapping API.
 pub type ExecutableMemory = PublishedCode;

@@ -77,7 +77,7 @@ pub(super) fn build(
     processor[0x1a..0x20].fill(0xff); // No cache structures
     let cores = handoff.cpu_count();
     processor[0x23..0x26].fill(cores as u8);
-    processor[0x26] = 1 << 2; // 64-bit capable.
+    processor[0x26] = (1 << 2) | if cores > 1 { 1 << 3 } else { 0 }; // 64-bit, multi-core.
     processor[0x28] = processor[6]; // Family 2 agrees with the one-byte Family.
     for offset in [0x2a, 0x2c, 0x2e, 0x30] {
         processor[offset..offset + 2].copy_from_slice(&cores.to_le_bytes());
@@ -261,6 +261,63 @@ mod tests {
                     assert!(strings[..end].ends_with(b"\0OD-S7-13"));
                 }
                 4 => {
+                    assert_eq!(
+                        &record[..],
+                        &[
+                            4,
+                            0x33,
+                            0,
+                            4,
+                            1,
+                            3,
+                            1,
+                            2,
+                            0,
+                            6,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            3,
+                            0,
+                            0,
+                            0,
+                            0xE8,
+                            0x03,
+                            0xE8,
+                            0x03,
+                            0x41,
+                            0x06,
+                            0xFF,
+                            0xFF,
+                            0xFF,
+                            0xFF,
+                            0xFF,
+                            0xFF,
+                            0,
+                            0,
+                            0,
+                            1,
+                            1,
+                            1,
+                            1 << 2,
+                            0,
+                            1,
+                            0,
+                            1,
+                            0,
+                            1,
+                            0,
+                            1,
+                            0,
+                            1,
+                            0,
+                            0,
+                        ],
+                        "N=1 Type 4 bytes stay at the pre-SMP encoding"
+                    );
                     assert_eq!(&record[8..16], b"\0\x06\0\0\0\0\0\0");
                     assert_eq!(&record[0x14..0x18], b"\xe8\x03\xe8\x03");
                     assert_eq!(&record[0x1a..0x20], &[0xff; 6]);
@@ -278,6 +335,54 @@ mod tests {
         }
         assert!(table.is_empty());
         assert_eq!(build(&board, [0x600, 0], &mut bytes[..size - 1]), None);
+    }
+
+    #[test]
+    fn type4_multi_core_bit_tracks_handoff_cpu_count() {
+        let mut block = BLOCK.to_vec();
+        let region_count = u32::from_le_bytes(block[0x34..0x38].try_into().unwrap());
+        let old_device_offset = u32::from_le_bytes(block[0x3C..0x40].try_into().unwrap()) as usize;
+        let nvram_region = old_device_offset - 0x20;
+        block.splice(nvram_region..nvram_region, [0; 0x20]);
+        let device_offset = old_device_offset + 0x20;
+        let total_size = block.len() as u32;
+        block[0x0A..0x0C].copy_from_slice(&17u16.to_le_bytes());
+        block[0x10..0x14].copy_from_slice(&total_size.to_le_bytes());
+        block[0x1C..0x20].copy_from_slice(&2u32.to_le_bytes());
+        block[0x34..0x38].copy_from_slice(&(region_count + 1).to_le_bytes());
+        block[0x3C..0x40].copy_from_slice(&(device_offset as u32).to_le_bytes());
+        block[nvram_region..nvram_region + 4].copy_from_slice(&5u32.to_le_bytes());
+        block[nvram_region + 8..nvram_region + 16].copy_from_slice(&0xFF00_0000u64.to_le_bytes());
+        block[nvram_region + 16..nvram_region + 24].copy_from_slice(&0x41000u64.to_le_bytes());
+        block[nvram_region + 24..nvram_region + 28].copy_from_slice(&4u32.to_le_bytes());
+        let nvram_device = device_offset + 4 * 0x30;
+        block[nvram_device + 4..nvram_device + 8].copy_from_slice(&1u32.to_le_bytes());
+        block[nvram_device + 8..nvram_device + 16].copy_from_slice(&0xFF00_0000u64.to_le_bytes());
+        block[nvram_device + 16..nvram_device + 24].copy_from_slice(&0x41000u64.to_le_bytes());
+        block[nvram_device + 24..nvram_device + 28].copy_from_slice(&u32::MAX.to_le_bytes());
+        block[nvram_device + 0x20..nvram_device + 0x28].copy_from_slice(&2u64.to_le_bytes());
+        let crc = crate::crc32::with_zeroed_word(&block, 0x14);
+        block[0x14..0x18].copy_from_slice(&crc.to_le_bytes());
+        let board = Handoff::parse(&block, HANDOFF_MINOR_MAX).unwrap();
+        let mut bytes = [0; super::super::TABLE_CAPACITY];
+        let size = build(&board, [0x600, 0], &mut bytes).unwrap();
+        let type4 = find_record(&bytes[..size], 4);
+        assert_eq!(&type4[0x23..0x26], &[2, 2, 2]);
+        assert_eq!(type4[0x26], (1 << 2) | (1 << 3));
+    }
+
+    fn find_record(mut table: &[u8], expected_kind: u8) -> &[u8] {
+        while !table.is_empty() {
+            let length = table[1] as usize;
+            let record = &table[..length];
+            let strings = &table[length..];
+            let end = strings.windows(2).position(|pair| pair == [0, 0]).unwrap();
+            table = &strings[end + 2..];
+            if record[0] == expected_kind {
+                return record;
+            }
+        }
+        panic!("SMBIOS type {expected_kind} not found");
     }
 
     #[test]

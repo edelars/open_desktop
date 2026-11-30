@@ -516,7 +516,11 @@ mod tests {
         keyboard.process_report(&report(MOD_LEFT_SHIFT | MOD_RIGHT_CTRL, &[0x04]));
         let mut seen = Vec::new();
         while let Some(data) = keyboard.pop() {
-            seen.push((data.key.unicode_char, data.key.scan_code, data.state.shift_state));
+            seen.push((
+                data.key.unicode_char,
+                data.key.scan_code,
+                data.state.shift_state,
+            ));
         }
         let shifted = shift_state::VALID | shift_state::LEFT_SHIFT;
         assert_eq!(

@@ -177,6 +177,9 @@ fn run_threaded(
             call.nvme_pending,
             call.fetch_cache,
             smp.then_some(&mut publish_syscall as &mut dyn FnMut(SyscallEvent)),
+            None,
+            None,
+            None,
             |report, cpu| {
                 let mut observed = observed.lock().expect("Linux report accumulator");
                 let progress = observed.record(report, cpu, call.deadline_cut)?;

@@ -123,6 +123,9 @@ pub(crate) struct CpuApic {
     /// reads it back into the registers. The host of a vCPU quantum ends its call when it moves
     /// (S6-16d, SMP_CONTRACT.md 8), because a new deadline may be nearer than the quantum.
     pub timer_writes: u64,
+    /// Accepted ICR commands sent and newly queued, by Fixed, NMI, INIT and SIPI.
+    pub ipi_sent: [u64; 4],
+    pub ipi_received: [u64; 4],
 }
 
 /// INIT and SIPI waiting in the LAPIC of one processor (S6-13). The processor applies them on

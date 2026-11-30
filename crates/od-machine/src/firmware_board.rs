@@ -95,6 +95,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) mod vcpu_quantum;
+pub(crate) mod windows_quantum;
 
 /// Image size, fixed by the contract (FIRMWARE_BOOT.md 3.2).
 pub const FIRMWARE_IMAGE_BYTES: usize = 0x0040_0000;
@@ -250,6 +251,9 @@ const HANDOFF_MINOR_TPM: u16 = 13;
 const HANDOFF_MINOR_PROTECTED_NVRAM: u16 = 14;
 const HANDOFF_MINOR_SECURE_BOOT: u16 = 15;
 const HANDOFF_MINOR_PKCS7: u16 = od_uefi_security::pkcs7::transport::HANDOFF_MINOR;
+const HANDOFF_MINOR_SMP: u16 = 17;
+const HANDOFF_NVRAM_FLAG_SECURE_BOOT: u64 = 1 << 0;
+const HANDOFF_NVRAM_FLAG_PKCS7_VERIFY: u64 = 1 << 1;
 const MAX_RTC_BASE_UNIX_SECONDS: u64 = 253_402_300_799;
 /// Handoff minor version emitted when the NVMe entry is present.
 const HANDOFF_MINOR_NVME: u16 = 1;
@@ -357,8 +361,8 @@ pub struct FirmwareBoardConfig {
     pub agent_channel: bool,
     /// Number of vCPUs `N` (S6-11), `1..=4`; `1` is the board as it was. Each has its own Local
     /// APIC with APIC ID equal to its index, and the IOAPIC accepts those IDs as destinations.
-    /// Only the boot processor runs; the handoff block, the ACPI blob and CPUID still describe
-    /// one processor (their `N` is S6-15/S7-02), so they do not depend on this field.
+    /// Only the boot processor runs; the v1.17 handoff reports this count, while the ACPI blob
+    /// and CPUID still describe one processor (their `N` is S6-15/S7-02).
     pub vcpu_count: usize,
 }
 
@@ -848,7 +852,7 @@ fn configured_board_devices(config: &FirmwareBoardConfig) -> Vec<DeviceEntry> {
 
 /// `version_minor` of the handoff block, per FIRMWARE_BOOT.md 6.4.
 fn handoff_minor(config: &FirmwareBoardConfig, devices: &[DeviceEntry]) -> u16 {
-    if config.nvram.as_ref().is_some_and(NvramConfig::is_protected) {
+    let minor = if config.nvram.as_ref().is_some_and(NvramConfig::is_protected) {
         HANDOFF_MINOR_PROTECTED_NVRAM
     } else if config.tpm.is_some() {
         HANDOFF_MINOR_TPM
@@ -881,6 +885,11 @@ fn handoff_minor(config: &FirmwareBoardConfig, devices: &[DeviceEntry]) -> u16 {
         HANDOFF_MINOR_NVME
     } else {
         0
+    };
+    if config.vcpu_count > 1 {
+        minor.max(HANDOFF_MINOR_SMP)
+    } else {
+        minor
     }
 }
 
@@ -1165,7 +1174,7 @@ fn build_handoff(
     put32(&mut block, 0x0C, header_size as u32);
     put32(&mut block, 0x10, total_size as u32);
     // 0x14 crc32 is filled last.
-    put32(&mut block, 0x1C, 1);
+    put32(&mut block, 0x1C, config.vcpu_count as u32);
     put64(&mut block, 0x20, config.tsc_hz);
     put32(&mut block, 0x28, BOARD_PROFILE);
     put32(&mut block, 0x30, region_table_offset as u32);
@@ -1231,6 +1240,7 @@ const UNROUTED_LAPIC_WAKE: FirmwareBoardError = FirmwareBoardError::Config(
 /// Result of [`LoadedFirmwareBoard::run_linux_boot_cpl0_set`] (S4-38L3).
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct LinuxSetRunReport {
+    pub(crate) smp_counters: Option<Vec<crate::linux_direct::FirmwareVcpuCounters>>,
     /// The usual run report; `exit` is the set's exit in `PagedProbeExit` terms.
     pub(crate) run: FirmwareRunReport,
     /// Every retired `MOV CR3`, in retirement order; a `MOV CR3` that ended the run in an
@@ -1494,6 +1504,26 @@ impl Com1Log {
     }
 }
 
+/// Move every completed byte from the UART holding/shift registers to the caller's log sink.
+/// IRQ sampling and context capture stay with the surrounding run loop.
+pub(crate) fn pump_uart_bytes(uart: &Uart16550Handle, mut completed: impl FnMut(u8)) {
+    while uart.transfer_holding_to_shift() {
+        if let Some(byte) = uart.complete_transmission() {
+            completed(byte);
+        }
+    }
+}
+
+/// Drain the device-time requests raised by one PM timer access.
+pub(crate) fn take_pm_timer_tick_ns(pm: &AcpiPmHandle) -> u64 {
+    pm.take_timer_tick_ns()
+}
+
+/// Drain the device-time requests raised by one PIT port access.
+pub(crate) fn take_pit_port_tick_ns(pit: &Pit8254Handle) -> u64 {
+    pit.take_port_tick_ns()
+}
+
 /// What a platform reset does to RAM (S7-26, FIRMWARE_BOOT.md section 12.1).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PlatformResetKind {
@@ -1577,6 +1607,8 @@ pub struct LoadedFirmwareBoard {
     host_stop: Option<Arc<AtomicBool>>,
     /// The latest run was ended by `host_stop` (cleared at the start of each run).
     host_stop_honoured: bool,
+    /// Most recently accounted unified prefix for diagnostic error finalization.
+    unified_progress: Option<QuantumProgress>,
     /// The source of maskable external interrupts (S4-38L8b). [`NoIrqSource`] (never a vector,
     /// never a deadline) until [`Self::enable_pit_pic_irq`] (S4-39g, user-mode run) installs the
     /// PIT -> 8259 source; consulted only by the CPL0-set loop and only when the run asks for the hook (`irq` member).
@@ -1618,11 +1650,10 @@ pub struct LoadedFirmwareBoard {
     /// long as the board and keeps adding the runs of the board; `None` unless
     /// [`Self::enable_cr0_journal`] was called.
     cr0_journal: Option<std::sync::Arc<crate::cr0_journal::Cr0Journal>>,
-    /// The turbo engine (template JIT) of the unified loop, created by [`Self::enable_turbo`] (the
-    /// unified run calls it) on a host that supports it. It lives between quanta and is reset by
-    /// `platform_reset`, `restart_vcpus` and a snapshot restore. `None`: every instruction runs
-    /// through the general step.
-    turbo: Option<Box<crate::turbo::TurboEngine>>,
+    /// One turbo engine (template JIT) per vCPU, created by [`Self::enable_turbo_parts`] on a host
+    /// that supports it. Each engine lives between quanta and owns its watch journal and arena
+    /// part. An empty slot runs through the general step.
+    turbo: Vec<Option<Box<crate::turbo::TurboEngine>>>,
     /// [`Self::disable_turbo`] was called: the unified loop runs the general step only (the
     /// reference mode).
     turbo_disabled: bool,
@@ -1734,14 +1765,13 @@ pub(crate) fn deliver_pending_nmi_of(
     }
 }
 
-/// What the vCPU threads of the parallel mode need of a board (S6-34), split off its fields by
-/// [`LoadedFirmwareBoard::thread_parts`]: the bus by shared reference (RAM and the one device lock),
-/// every vCPU by exclusive reference (each thread owns one), the Local APICs, the devices the
-/// quantum polls, the interrupt source of the board (the boot processor's), the clock owner and the
-/// COM1 log.
+/// The board fields used by one vCPU quantum, split off by [`LoadedFirmwareBoard::quantum_parts`].
+/// Parallel workers own disjoint vCPUs; interleaved mode calls the same quantum synchronously.
 pub(crate) struct ThreadParts<'a> {
     pub(crate) bus: &'a MachineBus,
+    pub(crate) cr0_journal: Option<&'a crate::cr0_journal::Cr0Journal>,
     pub(crate) vcpus: &'a mut [Vcpu],
+    pub(crate) turbo: &'a mut [Option<Box<crate::turbo::TurboEngine>>],
     pub(crate) lapic: LocalApicHandle,
     pub(crate) uart: Uart16550Handle,
     pub(crate) acpi_pm: Option<AcpiPmHandle>,
@@ -1803,29 +1833,48 @@ impl LoadedFirmwareBoard {
                 "thread_parts: the board is not in the parallel execution mode",
             ));
         }
+        self.quantum_parts()
+    }
+
+    /// The shared vCPU quantum in the single-stream scheduler uses the same service view as the
+    /// parallel workers while retaining interleaved memory ordering.
+    pub(crate) fn interleaved_quantum_parts(
+        &mut self,
+    ) -> Result<ThreadParts<'_>, FirmwareBoardError> {
+        if self.bus.execution_mode() != crate::ExecutionMode::Interleaved {
+            return Err(FirmwareBoardError::Config(
+                "interleaved quantum parts: the board is not in interleaved execution mode",
+            ));
+        }
+        self.quantum_parts()
+    }
+
+    fn quantum_parts(&mut self) -> Result<ThreadParts<'_>, FirmwareBoardError> {
         if self.console_context_parser.is_some() || self.uart_output_context.is_some() {
             return Err(FirmwareBoardError::Config(
-                "thread_parts: the console context hooks are single-thread diagnostics",
+                "quantum parts: the console context hooks are not supported by shared quanta",
             ));
         }
         // The vCPU threads of `host_parallel` neither pump the agent channel nor end a quantum on
         // its THR (S11-21): a board with the channel is refused rather than run with a dead COM2.
         if self.agent_channel.is_some() {
             return Err(FirmwareBoardError::Config(
-                "thread_parts: the agent channel (COM2) is not pumped by the parallel loops",
+                "quantum parts: the agent channel (COM2) is not pumped by shared quanta",
             ));
         }
         let owner = match &mut self.clock_driver {
             BoardClock::Owned(owner) => owner,
             BoardClock::Standalone => {
                 return Err(FirmwareBoardError::Config(
-                    "thread_parts: the board has no clock owner (enable_clock_owner)",
+                    "quantum parts: the board has no clock owner (enable_clock_owner)",
                 ));
             }
         };
         Ok(ThreadParts {
             bus: &self.bus,
+            cr0_journal: self.cr0_journal.as_deref(),
             vcpus: &mut self.vcpus,
+            turbo: &mut self.turbo,
             lapic: self.lapic.clone(),
             uart: self.uart.clone(),
             acpi_pm: self.acpi_pm.clone(),
@@ -1847,6 +1896,15 @@ impl LoadedFirmwareBoard {
         &self.vcpus[BOOT_VCPU_INDEX].state
     }
 
+    /// Accounted progress of an observed unified run, including a prefix ending in error.
+    pub fn unified_progress(&self) -> Option<QuantumProgress> {
+        self.unified_progress
+    }
+
+    pub(crate) fn set_unified_progress(&mut self, progress: Option<QuantumProgress>) {
+        self.unified_progress = progress;
+    }
+
     pub fn state_mut(&mut self) -> &mut LongModeState {
         &mut self.vcpus[BOOT_VCPU_INDEX].state
     }
@@ -1860,7 +1918,7 @@ impl LoadedFirmwareBoard {
         let cr3 = state
             .cr3
             .or((vcpu == BOOT_VCPU_INDEX).then_some(self.page_table_root));
-        Some(VcpuDiagnosticState {
+        let mut diagnostic = VcpuDiagnosticState {
             vcpu,
             rip: state.rip,
             rflags: state.rflags,
@@ -1872,9 +1930,47 @@ impl LoadedFirmwareBoard {
             efer: cpu.guest_efer,
             cs_selector: state.cs_selector,
             cpl: state.cs_selector.map(|selector| (selector & 3) as u8),
-            long_mode_model: cpu.legacy.is_none(),
+            long_mode_model: cpu.legacy.is_none()
+                && cpu.activity() != od_isa::CpuActivity::WaitForSipi,
             activity: state.activity,
-        })
+        };
+        if let Some(legacy) = cpu.legacy {
+            let (gpr, rip, flags, cr0, cr3, cr4, efer, cs) = match legacy {
+                crate::vcpu::LegacyCpu::Real(real) => (
+                    real.gpr,
+                    u64::from(real.mode.eip),
+                    real.mode.eflags,
+                    real.mode.cr0,
+                    None,
+                    None,
+                    0,
+                    real.mode.cs.selector,
+                ),
+                crate::vcpu::LegacyCpu::Protected(protected) => (
+                    protected.gpr,
+                    (u64::from(protected.rip_high) << 32) | u64::from(protected.eip),
+                    protected.eflags,
+                    protected.cr0,
+                    Some(u64::from(protected.cr3)),
+                    Some(u64::from(protected.cr4)),
+                    protected.efer,
+                    protected.cs.selector,
+                ),
+            };
+            diagnostic.gpr = [0; 16];
+            for (dst, src) in diagnostic.gpr.iter_mut().zip(gpr) {
+                *dst = u64::from(src);
+            }
+            diagnostic.rip = rip;
+            diagnostic.rflags = u64::from(flags);
+            diagnostic.cr0 = Some(u64::from(cr0));
+            diagnostic.cr3 = cr3;
+            diagnostic.cr4 = cr4;
+            diagnostic.efer = efer;
+            diagnostic.cs_selector = Some(cs);
+            diagnostic.cpl = Some((cs & 3) as u8);
+        }
+        Some(diagnostic)
     }
 
     /// Reads `output.len()` bytes of the guest-virtual space of vCPU `vcpu` (S8-10). The 4-level
@@ -2146,7 +2242,14 @@ impl LoadedFirmwareBoard {
     /// passing through the engine. A platform reset, `restart_vcpus` and a snapshot restore call
     /// this. Nothing to do without an engine.
     pub(crate) fn reset_turbo_engine(&mut self) {
-        if let Some(engine) = self.turbo.as_deref_mut() {
+        for engine in self.turbo.iter_mut().flatten() {
+            engine.reset(self.bus.physical_memory());
+        }
+    }
+
+    /// Forget only what vCPU `index` derived from guest memory and paging.
+    pub(crate) fn reset_turbo_engine_for(&mut self, index: usize) {
+        if let Some(Some(engine)) = self.turbo.get_mut(index) {
             engine.reset(self.bus.physical_memory());
         }
     }
@@ -2154,7 +2257,12 @@ impl LoadedFirmwareBoard {
     /// The turbo engine of this board, if it has one (tests).
     #[cfg(test)]
     pub(crate) fn turbo_engine(&self) -> Option<&crate::turbo::TurboEngine> {
-        self.turbo.as_deref()
+        self.turbo.first().and_then(Option::as_deref)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn turbo_engine_for(&self, index: usize) -> Option<&crate::turbo::TurboEngine> {
+        self.turbo.get(index).and_then(Option::as_deref)
     }
 
     /// Zero every RAM region of the memory map, 1 MiB at a time, through the committed-write
@@ -2197,11 +2305,18 @@ impl LoadedFirmwareBoard {
         const NO_VCPU: FirmwareBoardError =
             FirmwareBoardError::Config("apply_pending_startup: no such vCPU");
         let apic = self.lapic.for_cpu(index).ok_or(NO_VCPU)?;
-        let vcpu = self.vcpus.get_mut(index).ok_or(NO_VCPU)?;
         let pending = apic
             .take_startup()
             .map_err(|_| FirmwareBoardError::Config("apply_pending_startup: INIT reset failed"))?;
-        Ok(vcpu.apply_startup(pending))
+        let applied = self
+            .vcpus
+            .get_mut(index)
+            .ok_or(NO_VCPU)?
+            .apply_startup(pending);
+        if applied.init {
+            self.reset_turbo_engine_for(index);
+        }
+        Ok(applied)
     }
 
     /// The vCPU `index` delivers the NMI waiting in its own Local APIC through vector 2 on its own
@@ -2831,10 +2946,34 @@ impl LoadedFirmwareBoard {
     /// board has no engine: the engine cannot run on this host or with this arena, or
     /// [`Self::disable_turbo`] was called; the loop then runs the general step only.
     pub fn enable_turbo(&mut self, arena: Box<dyn od_jit::exec_arena::ExecutableArena>) -> bool {
-        if self.turbo.is_none() && !self.turbo_disabled {
-            self.turbo = crate::turbo::TurboEngine::new(arena);
+        self.enable_turbo_parts(vec![arena])
+    }
+
+    /// Give each vCPU the executable arena part assigned to it. Engines are constructed before
+    /// the board is changed, so one unavailable part cannot leave the board partially enabled.
+    pub fn enable_turbo_parts(
+        &mut self,
+        arenas: Vec<Box<dyn od_jit::exec_arena::ExecutableArena>>,
+    ) -> bool {
+        if self.turbo_disabled {
+            return false;
         }
-        self.turbo.is_some()
+        if !self.turbo.is_empty() && self.turbo.iter().all(Option::is_some) {
+            return true;
+        }
+        if arenas.len() != self.vcpus.len() || self.turbo.iter().any(Option::is_some) {
+            return false;
+        }
+        let engines: Option<Vec<_>> = arenas
+            .into_iter()
+            .enumerate()
+            .map(|(index, arena)| crate::turbo::TurboEngine::new_for_vcpu(index, arena))
+            .collect();
+        let Some(engines) = engines else {
+            return false;
+        };
+        self.turbo = engines.into_iter().map(Some).collect();
+        true
     }
 
     /// The unified loop of this board runs the general step only (the reference mode, the
@@ -2842,15 +2981,53 @@ impl LoadedFirmwareBoard {
     /// memory) and never created again.
     pub fn disable_turbo(&mut self) {
         self.turbo_disabled = true;
-        if let Some(engine) = self.turbo.as_mut() {
+        for engine in self.turbo.iter_mut().flatten() {
             engine.reset(self.bus.physical_memory());
         }
-        self.turbo = None;
+        self.turbo.iter_mut().for_each(|engine| *engine = None);
     }
 
     /// The statistics of the turbo engine as text (`None` without an engine).
     pub fn turbo_report(&self) -> Option<String> {
-        self.turbo.as_ref().map(|engine| engine.report())
+        self.turbo
+            .first()
+            .and_then(Option::as_ref)
+            .map(|engine| engine.report())
+    }
+
+    /// Per-vCPU turbo reports and a sum of their counters for an SMP run.
+    pub fn turbo_smp_report(&self) -> Option<String> {
+        let mut sum = crate::turbo::TurboStats::default();
+        let mut lines = Vec::new();
+        for (cpu, engine) in self.turbo.iter().enumerate() {
+            if let Some(engine) = engine {
+                sum.add_assign(&engine.stats);
+                lines.push(format!("vcpu {cpu}: {}", engine.report()));
+            }
+        }
+        if lines.is_empty() {
+            return None;
+        }
+        lines.push(format!("sum: {sum:?}"));
+        Some(lines.join("\n"))
+    }
+
+    /// Coalesced watch revocations drained by a vCPU's turbo engine.
+    pub fn turbo_revocations_drained(&self, cpu: usize) -> Option<u64> {
+        self.turbo
+            .get(cpu)?
+            .as_ref()
+            .map(|engine| engine.stats.revocations_drained)
+    }
+
+    /// Watch transitions published by this engine and its last observed revoke sequence.
+    pub fn turbo_revoke_diagnostics(&self, cpu: usize) -> Option<(u64, u64)> {
+        self.turbo.get(cpu)?.as_ref()?;
+        Some(
+            self.bus
+                .physical_memory()
+                .code_watch_revoke_diagnostics(cpu),
+        )
     }
 
     /// S7-32 slice R: the unified loop journals the instructions that changed CR0 and the failed
@@ -2871,13 +3048,12 @@ impl LoadedFirmwareBoard {
     /// them; two clock reads per run); [`Self::turbo_report`] then carries the profile. A
     /// diagnostic: it changes no guest-visible result. `false` without an engine.
     pub fn enable_turbo_profile(&mut self) -> bool {
-        match self.turbo.as_mut() {
-            Some(engine) => {
-                engine.enable_profile();
-                true
-            }
-            None => false,
+        let mut enabled = false;
+        for engine in self.turbo.iter_mut().flatten() {
+            engine.enable_profile();
+            enabled = true;
         }
+        enabled
     }
 
     /// S4-13b: the report the last run left (also after a failed run, with what was counted up to
@@ -3106,21 +3282,19 @@ impl LoadedFirmwareBoard {
         if let Some(channel) = &self.agent_channel {
             channel.pump();
         }
-        while uart.transfer_holding_to_shift() {
-            if let Some(byte) = uart.complete_transmission() {
-                self.com1_log.push(byte);
-                if self.console_context_parser.is_some() {
-                    self.sample_console_output_context(byte);
-                }
-                if self.uart_output_context.is_some() {
-                    self.sample_uart_output_context(
-                        byte,
-                        self.com1_log.bytes.len() as u64 - 1,
-                        retired,
-                    );
-                }
+        pump_uart_bytes(&uart, |byte| {
+            self.com1_log.push(byte);
+            if self.console_context_parser.is_some() {
+                self.sample_console_output_context(byte);
             }
-        }
+            if self.uart_output_context.is_some() {
+                self.sample_uart_output_context(
+                    byte,
+                    self.com1_log.bytes.len() as u64 - 1,
+                    retired,
+                );
+            }
+        });
         if let Some(source) = &self.uart_irq_source {
             source.sample();
         }
@@ -3816,6 +3990,37 @@ impl LoadedFirmwareBoard {
             false,
             false,
             false,
+            None,
+        )
+    }
+
+    pub(crate) fn run_linux_boot_cpl0_set_with_quantum_hook(
+        &mut self,
+        instruction_budget: u64,
+        set: &Cpl0ProfileSet<'_>,
+        cpuid_boundary: bool,
+        fetch_cache: bool,
+        irq_hook: bool,
+        hook: Option<&mut dyn FnMut(&Self, QuantumProgress)>,
+    ) -> Result<LinuxSetRunReport, LinuxRunFailure> {
+        self.run_linux_boot_cpl0_set_with_post_iret_index(
+            instruction_budget,
+            set,
+            cpuid_boundary,
+            fetch_cache,
+            irq_hook,
+            false,
+            None,
+            None,
+            1,
+            None,
+            None,
+            None,
+            false,
+            false,
+            false,
+            false,
+            hook,
         )
     }
 
@@ -3837,7 +4042,9 @@ impl LoadedFirmwareBoard {
         selected_elf_stack_copy: bool,
         selected_delay_tsc_call_summary: bool,
         schedule_standalone: bool,
+        mut between_quanta: Option<&mut dyn FnMut(&Self, QuantumProgress)>,
     ) -> Result<LinuxSetRunReport, LinuxRunFailure> {
+        let observe_quantum = between_quanta.is_some();
         let context = AccessContext {
             mode: InstructionMode::Long64,
             privilege: PrivilegeLevel::Ring0,
@@ -3885,10 +4092,10 @@ impl LoadedFirmwareBoard {
         let mut rdtsc_reads = 0u64;
         let mut rdtsc_reads_by_cpl = [0u64; 4];
         if let Some(pm) = &acpi_pm {
-            pm.take_timer_tick_ns();
+            take_pm_timer_tick_ns(pm);
         }
         if let Some(pit) = &pit {
-            pit.take_port_tick_ns();
+            take_pit_port_tick_ns(pit);
         }
         if let Some(flag) = &rdtsc_tick {
             flag.store(false, Ordering::Relaxed);
@@ -3948,6 +4155,10 @@ impl LoadedFirmwareBoard {
                 .for_cpu(BOOT_VCPU_INDEX)
                 .expect("every board has a local APIC for the boot vCPU");
             crate::irq_source::Cr8TprLink::new(cell, lapic)
+        });
+        let latest_progress = std::cell::Cell::new(QuantumProgress {
+            retired: 0,
+            quanta: 0,
         });
         let mut run_quantum = |board: &mut Self,
                                scheduler_budget: Option<u64>,
@@ -4152,7 +4363,10 @@ impl LoadedFirmwareBoard {
             // scheduler budget or CPUID boundary and with the interrupt hook, with the board's
             // transition between RDTSC quanta done inside the loop. Every other quantum runs the
             // general step only.
-            let turbo_quantum = board.turbo.is_some()
+            let turbo_quantum = board
+                .turbo
+                .get(BOOT_VCPU_INDEX)
+                .is_some_and(Option::is_some)
                 && ordinary_run
                 && board.checkpoints.is_none()
                 && scheduler_budget.is_none()
@@ -4181,6 +4395,7 @@ impl LoadedFirmwareBoard {
                 // whose devices have no work of their own in virtual time (xHCI port resets, NIC
                 // timers) — the others act only after a guest access, which ends the merging.
                 let fast_allowed = matches!(board.clock_driver, BoardClock::Standalone)
+                    && !observe_quantum
                     && !schedule_standalone
                     && agent.is_none()
                     && xhci.is_none()
@@ -4309,7 +4524,9 @@ impl LoadedFirmwareBoard {
                             cr8: cr8_link.as_ref(),
                         }),
                         crate::turbo::TurboHook {
-                            engine: board.turbo.as_deref_mut().expect("turbo engine"),
+                            engine: board.turbo[BOOT_VCPU_INDEX]
+                                .as_deref_mut()
+                                .expect("turbo engine"),
                             tick: rdtsc_tick.as_deref(),
                             fast_quantum: Some(&mut fast),
                         },
@@ -4382,6 +4599,9 @@ impl LoadedFirmwareBoard {
             }
             retired += report.instructions_executed;
             remaining = remaining.saturating_sub(report.instructions_executed);
+            if observe_quantum && scheduler_budget.is_none() {
+                board.set_unified_progress(Some(QuantumProgress { retired, quanta }));
+            }
             if let Some(accumulator) = fetch_report.as_mut() {
                 accumulator.add_call(&CallObservation {
                     retired: report.instructions_executed,
@@ -4429,7 +4649,7 @@ impl LoadedFirmwareBoard {
                 }
             };
             if let Some(pm) = &acpi_pm {
-                let tick_ns = pm.take_timer_tick_ns();
+                let tick_ns = take_pm_timer_tick_ns(pm);
                 #[cfg(test)]
                 let tick_ns = if board.suppress_pm_tick { 0 } else { tick_ns };
                 if let Err(error) = charge_device(board, tick_ns) {
@@ -4440,7 +4660,7 @@ impl LoadedFirmwareBoard {
                 }
             }
             if let Some(pit) = &pit {
-                let tick_ns = pit.take_port_tick_ns();
+                let tick_ns = take_pit_port_tick_ns(pit);
                 if let Err(error) = charge_device(board, tick_ns) {
                     return ControlFlow::Break(Err(failure(error)));
                 }
@@ -4529,6 +4749,7 @@ impl LoadedFirmwareBoard {
                 observations
                     .complete_instruction_path_quantum(quanta, report.instructions_executed);
             }
+            latest_progress.set(QuantumProgress { retired, quanta });
             let stop_reason = acpi_pm.as_ref().and_then(AcpiPmHandle::stop_request);
             // S4-39g: a halted CPU (`HLT`) with IF = 1 and a source that can wake it: the clock
             // skips to the wake time (the board has nothing else to run), the CPU is `Running`
@@ -4687,7 +4908,10 @@ impl LoadedFirmwareBoard {
                 BoardSmpHost::new(self, run)
             };
             let schedule = match host {
-                Ok(mut host) => scheduler.run(&mut host, instruction_budget),
+                Ok(mut host) => {
+                    host.set_quantum_hook(between_quanta.take());
+                    scheduler.run(&mut host, instruction_budget)
+                }
                 Err(error) => Err(SmpError::Host(error)),
             };
             let failure = |error| LinuxRunFailure { error, retired };
@@ -4717,6 +4941,9 @@ impl LoadedFirmwareBoard {
                     &mut false,
                 ) {
                     break result;
+                }
+                if let Some(hook) = between_quanta.as_deref_mut() {
+                    hook(self, latest_progress.get());
                 }
             }
         };
@@ -4754,6 +4981,7 @@ impl LoadedFirmwareBoard {
         let (run, set_exit_detail, cpuid_divergence_leaf, user_entry) = result?;
         irq_counters.irq0_edges = self.irq_source.irq0_edges();
         Ok(LinuxSetRunReport {
+            smp_counters: None,
             run,
             translation_context_changes: changes,
             set_exit_detail,
@@ -4794,10 +5022,10 @@ impl LoadedFirmwareBoard {
         let mut rdtsc_reads_by_cpl = [0u64; 4];
         // Ticks queued before this run came from the host, not from the guest.
         if let Some(pm) = &acpi_pm {
-            pm.take_timer_tick_ns();
+            take_pm_timer_tick_ns(pm);
         }
         if let Some(pit) = &pit {
-            pit.take_port_tick_ns();
+            take_pit_port_tick_ns(pit);
         }
         if let Some(flag) = &rdtsc_tick {
             flag.store(false, Ordering::Relaxed);
@@ -4868,14 +5096,14 @@ impl LoadedFirmwareBoard {
             self.advance_time_ns(report.instructions_executed * FIRMWARE_EXECUTION_CYCLE_NS)
                 .map_err(|error| LinuxRunFailure { error, retired })?;
             if let Some(pm) = &acpi_pm {
-                let tick_ns = pm.take_timer_tick_ns();
+                let tick_ns = take_pm_timer_tick_ns(pm);
                 #[cfg(test)]
                 let tick_ns = if self.suppress_pm_tick { 0 } else { tick_ns };
                 self.advance_time_ns(tick_ns)
                     .map_err(|error| LinuxRunFailure { error, retired })?;
             }
             if let Some(pit) = &pit {
-                self.advance_time_ns(pit.take_port_tick_ns())
+                self.advance_time_ns(take_pit_port_tick_ns(pit))
                     .map_err(|error| LinuxRunFailure { error, retired })?;
             }
             if let Some(flag) = &rdtsc_tick
@@ -5000,7 +5228,7 @@ impl FirmwareLayout {
         secure_boot_minor: u16,
     ) -> Result<Self, FirmwareBoardError> {
         validate_config(config)?;
-        let devices = configured_board_devices(config);
+        let mut devices = configured_board_devices(config);
         let map = board_map(config, &devices)?;
         let table_pages = boot_page_table_count(&map);
         let page_table_bytes = table_pages * PAGE;
@@ -5024,14 +5252,33 @@ impl FirmwareLayout {
                 Some(NvramDevice::for_firmware_boot(bytes).map_err(FirmwareBoardError::Nvram)?)
             }
         };
-        let minor = if nvram
-            .as_ref()
-            .is_some_and(|device| device.has_protected_store() && !device.secure_boot_disabled())
-        {
+        let protected_store = nvram.as_ref().is_some_and(NvramDevice::has_protected_store);
+        let secure_boot_enabled = protected_store
+            && !nvram
+                .as_ref()
+                .is_some_and(NvramDevice::secure_boot_disabled);
+        let selected_minor = if secure_boot_enabled {
             secure_boot_minor
         } else {
             handoff_minor(config, &devices)
         };
+        let minor = if config.vcpu_count > 1 {
+            selected_minor.max(HANDOFF_MINOR_SMP)
+        } else {
+            selected_minor
+        };
+        if minor == HANDOFF_MINOR_SMP && protected_store {
+            devices[DEV_NVRAM].param1 = if secure_boot_enabled {
+                HANDOFF_NVRAM_FLAG_SECURE_BOOT
+                    | if secure_boot_minor >= HANDOFF_MINOR_PKCS7 {
+                        HANDOFF_NVRAM_FLAG_PKCS7_VERIFY
+                    } else {
+                        0
+                    }
+            } else {
+                0
+            };
+        }
         let handoff = build_handoff(config, &devices, &regions, minor);
         Ok(Self {
             devices,
@@ -5065,7 +5312,11 @@ pub(crate) fn assemble_board(
     apic_timer_clock: Option<VirtualClockHandle>,
 ) -> Result<AssembledBoard, FirmwareBoardError> {
     let layout = FirmwareLayout::for_config(config, HANDOFF_MINOR_SECURE_BOOT)?;
-    if layout.minor == HANDOFF_MINOR_SECURE_BOOT {
+    if layout
+        .nvram
+        .as_ref()
+        .is_some_and(|device| device.has_protected_store() && !device.secure_boot_disabled())
+    {
         return Err(FirmwareBoardError::Nvram(
             NvramContentsError::ProtectionRequiresFirmware,
         ));
@@ -5499,10 +5750,12 @@ impl AssembledBoard {
             root: page_table_root,
             entry: state.clone(),
         };
+        let vcpus = vcpu_set(state.clone(), lapic.cpu_count());
+        let turbo = (0..vcpus.len()).map(|_| None).collect();
         Ok(LoadedFirmwareBoard {
             bus,
             entry_state: Some(state.clone()),
-            vcpus: vcpu_set(state, lapic.cpu_count()),
+            vcpus,
             uart,
             agent_channel,
             display,
@@ -5534,6 +5787,7 @@ impl AssembledBoard {
             rdtsc_tick,
             host_stop: None,
             host_stop_honoured: false,
+            unified_progress: None,
             irq_source: Box::new(NoIrqSource),
             pic_master,
             pit_pic_source: None,
@@ -5548,7 +5802,7 @@ impl AssembledBoard {
             fetch_cache_sweep_configs: None,
             fetch_cache_tag: FetchCacheTag::Page4K,
             cr0_journal: None,
-            turbo: None,
+            turbo,
             turbo_disabled: false,
             fetch_cache_sweep_report: None,
             foreign_timer_clock,
@@ -5597,10 +5851,12 @@ impl AssembledBoard {
             ..
         } = self;
         configure_com1(&mut bus)?;
+        let vcpus = vcpu_set(LongModeState::default(), lapic.cpu_count());
+        let turbo = (0..vcpus.len()).map(|_| None).collect();
         let mut board = LoadedFirmwareBoard {
             bus,
             entry_state: None,
-            vcpus: vcpu_set(LongModeState::default(), lapic.cpu_count()),
+            vcpus,
             uart,
             agent_channel,
             display,
@@ -5632,6 +5888,7 @@ impl AssembledBoard {
             rdtsc_tick,
             host_stop: None,
             host_stop_honoured: false,
+            unified_progress: None,
             irq_source: Box::new(NoIrqSource),
             pic_master,
             pit_pic_source: None,
@@ -5646,7 +5903,7 @@ impl AssembledBoard {
             fetch_cache_sweep_configs: None,
             fetch_cache_tag: FetchCacheTag::Page4K,
             cr0_journal: None,
-            turbo: None,
+            turbo,
             turbo_disabled: false,
             fetch_cache_sweep_report: None,
             foreign_timer_clock,
@@ -5846,6 +6103,12 @@ mod tests {
         test_image(&[0xf4], &[])
     }
 
+    fn smp_image(mut image: Vec<u8>) -> Vec<u8> {
+        image[0x2A..0x2C].copy_from_slice(&HANDOFF_MINOR_SMP.to_le_bytes());
+        seal(&mut image);
+        image
+    }
+
     fn load(image: &[u8]) -> LoadedFirmwareBoard {
         load_firmware_image(image, &reference_config()).unwrap()
     }
@@ -5860,6 +6123,7 @@ mod tests {
     fn handoff_block_is_byte_identical_to_the_reference() {
         let mut board = load(&hlt_image());
         assert_eq!(hex(board.handoff_block()), REFERENCE_HANDOFF_HEX);
+        assert_eq!(le_u32(board.handoff_block(), 0x1C).unwrap(), 1);
         assert_eq!(board.boot_page_table_bytes(), 91 * 4096);
         // The guest sees exactly these bytes at GPA 0x0010_0000.
         let mut ram = vec![0u8; board.handoff_block().len()];
@@ -5868,6 +6132,115 @@ mod tests {
             .read_flat_bytes(GuestPhysicalAddress::new(FIRMWARE_HANDOFF_GPA), &mut ram)
             .unwrap();
         assert_eq!(ram, board.handoff_block());
+    }
+
+    #[test]
+    fn smp_handoff_v1_17_records_the_configured_cpu_count() {
+        let max_minor = HANDOFF_MINOR_SMP;
+        let image = test_image(&[0xf4], &[(0x2A, &max_minor.to_le_bytes())]);
+        let config = FirmwareBoardConfig {
+            vcpu_count: 2,
+            ..reference_config()
+        };
+        let board = load_firmware_image(&image, &config).unwrap();
+        let handoff = board.handoff_block();
+        assert_eq!(le_u16(handoff, 0x0A).unwrap(), HANDOFF_MINOR_SMP);
+        assert_eq!(le_u32(handoff, 0x1C).unwrap(), 2);
+        assert!(crc_is_valid(handoff));
+    }
+
+    #[test]
+    fn smp_handoff_keeps_nvram_capabilities_independent_of_cpu_count() {
+        use od_uefi_security::protected::{Flags, HEADER_BYTES, Image};
+
+        let protected_snapshot = |secure_boot_disabled| {
+            let mut store = [0; HEADER_BYTES];
+            Image::write_header(
+                &mut store,
+                Flags {
+                    secure_boot_disabled,
+                    vendor_keys_modified: false,
+                },
+            )
+            .unwrap();
+            NvramDevice::with_protected_store(&store)
+                .unwrap()
+                .nvram_snapshot()
+        };
+        let protected_enabled = protected_snapshot(false);
+        let protected_disabled = protected_snapshot(true);
+
+        for vcpu_count in [1, 2] {
+            let max_minor = if vcpu_count == 1 {
+                HANDOFF_MINOR_PKCS7
+            } else {
+                HANDOFF_MINOR_SMP
+            };
+            let image = test_image(&[0xf4], &[(0x2A, &max_minor.to_le_bytes())]);
+            for profile in 0..4 {
+                let nvram = match profile {
+                    0 => None,
+                    1 => Some(NvramConfig::Empty),
+                    2 => Some(NvramConfig::Snapshot(protected_enabled.clone())),
+                    3 => Some(NvramConfig::Snapshot(protected_disabled.clone())),
+                    _ => unreachable!(),
+                };
+                let config = FirmwareBoardConfig {
+                    vcpu_count,
+                    nvram,
+                    ..reference_config()
+                };
+                let board = load_firmware_image(&image, &config).unwrap();
+                let handoff = board.handoff_block();
+                let expected_minor = if vcpu_count == 2 {
+                    HANDOFF_MINOR_SMP
+                } else {
+                    [
+                        0,
+                        HANDOFF_MINOR_NVRAM,
+                        HANDOFF_MINOR_PKCS7,
+                        HANDOFF_MINOR_PROTECTED_NVRAM,
+                    ][profile]
+                };
+                assert_eq!(le_u16(handoff, 0x0A).unwrap(), expected_minor);
+                assert_eq!(le_u32(handoff, 0x1C).unwrap(), vcpu_count as u32);
+                let nvram_at =
+                    le_u32(handoff, 0x3C).unwrap() as usize + DEV_NVRAM * DEVICE_ENTRY_BYTES;
+                let expected_param0 = if profile >= 2 { 2 } else { 0 };
+                let expected_param1 = if vcpu_count == 2 && profile == 2 {
+                    HANDOFF_NVRAM_FLAG_SECURE_BOOT | HANDOFF_NVRAM_FLAG_PKCS7_VERIFY
+                } else {
+                    0
+                };
+                if profile == 0 {
+                    assert_eq!(le_u32(handoff, nvram_at).unwrap(), DEVICE_CODE_NVRAM);
+                    assert_eq!(le_u32(handoff, nvram_at + 4).unwrap(), 0);
+                } else {
+                    assert_eq!(le_u32(handoff, nvram_at + 4).unwrap(), DEVICE_PRESENT);
+                    assert_eq!(le_u64(handoff, nvram_at + 0x20).unwrap(), expected_param0);
+                    assert_eq!(le_u64(handoff, nvram_at + 0x28).unwrap(), expected_param1);
+                }
+                if vcpu_count == 2 && profile == 2 {
+                    let parsed =
+                        od_firmware::handoff::Handoff::parse_for_boot(handoff, HANDOFF_MINOR_SMP)
+                            .unwrap();
+                    assert!(parsed.enforces_secure_boot());
+                    assert!(parsed.supports_pkcs7_verify());
+                }
+                assert!(crc_is_valid(handoff));
+            }
+        }
+        let protected_board = FirmwareBoardConfig {
+            vcpu_count: 2,
+            nvram: Some(NvramConfig::Snapshot(protected_enabled)),
+            ..reference_config()
+        };
+        assert!(matches!(
+            assemble_board(&protected_board, PciEcam::new(), None, None),
+            Err(FirmwareBoardError::Nvram(
+                NvramContentsError::ProtectionRequiresFirmware
+            ))
+        ));
     }
 
     #[test]
@@ -7750,7 +8123,7 @@ mod tests {
 
     #[test]
     fn restart_after_a_guest_reset_returns_the_processors_to_the_entry_state() {
-        let image = out_byte_image(ACPI_RESET_REG, ACPI_RESET_VALUE);
+        let image = smp_image(out_byte_image(ACPI_RESET_REG, ACPI_RESET_VALUE));
         let mut board = load_firmware_image(&image, &two_vcpu_pm_config()).unwrap();
         let entry = board.state().clone();
         let report = board.run_boot(100).unwrap();
@@ -7952,6 +8325,81 @@ mod tests {
                 "{kind:?}: the logged writes were dropped by the reset"
             );
         }
+    }
+
+    #[test]
+    fn enable_turbo_parts_uses_distinct_arenas_and_init_resets_only_its_engine() {
+        let config = FirmwareBoardConfig {
+            vcpu_count: 2,
+            ..pm_config()
+        };
+        let image = test_image(&[0xf4], &[(0x2A, &HANDOFF_MINOR_SMP.to_le_bytes())]);
+        let mut board = load_firmware_image(&image, &config).unwrap();
+        let Some(arenas) = crate::turbo::test_arena_parts(2) else {
+            assert!(
+                !cfg!(all(target_os = "macos", target_arch = "aarch64")),
+                "the test host must provide MAP_JIT"
+            );
+            return;
+        };
+        let bases: Vec<_> = arenas.iter().map(|arena| arena.base()).collect();
+        assert_eq!(bases.len(), 2);
+        assert_ne!(bases[0], bases[1]);
+        if !board.enable_turbo_parts(arenas) {
+            assert!(
+                !cfg!(all(target_os = "macos", target_arch = "aarch64")),
+                "the two turbo engines must be available on macOS/aarch64"
+            );
+            return;
+        }
+
+        assert_eq!(board.vcpu_count(), 2);
+        assert_eq!(
+            board.turbo_engine_for(0).unwrap().arena_base_for_test(),
+            bases[0]
+        );
+        assert_eq!(
+            board.turbo_engine_for(1).unwrap().arena_base_for_test(),
+            bases[1]
+        );
+
+        // Seed both per-engine write journals, then apply an architectural INIT to vCPU 1. Its
+        // engine must discard its journal while vCPU 0's journal remains untouched.
+        let page = GuestPhysicalAddress::new(0x20_0000);
+        board
+            .bus()
+            .physical_memory()
+            .set_code_watch_for(0, page, true);
+        board
+            .bus()
+            .physical_memory()
+            .set_code_watch_for(1, page, true);
+        board
+            .bus_mut()
+            .write_flat_bytes(page, &[0x90], |_| {})
+            .unwrap();
+
+        board
+            .local_apic_of(0)
+            .unwrap()
+            .write_icr(0, 1, (5 << 8) | (3 << 14))
+            .unwrap();
+        assert!(board.apply_pending_startup(1).unwrap().init);
+        assert!(
+            board
+                .bus()
+                .physical_memory()
+                .take_code_watch_hits_for(1)
+                .is_none()
+        );
+        assert!(
+            board
+                .bus()
+                .physical_memory()
+                .take_code_watch_hits_for(0)
+                .is_some(),
+            "INIT for vCPU 1 must not reset vCPU 0's engine"
+        );
     }
 
     #[test]
@@ -8488,7 +8936,20 @@ mod tests {
                 })
             );
         }
-        assert!(load_firmware_image(&minor2_image(&[0xf4]), &tables_config()).is_ok());
+        let image = minor2_image(&[0xf4]);
+        let board = load_firmware_image(&image, &tables_config()).unwrap();
+        assert_eq!(le_u16(board.handoff_block(), 0x0A).unwrap(), 2);
+        let smp_config = FirmwareBoardConfig {
+            vcpu_count: 2,
+            ..tables_config()
+        };
+        assert!(matches!(
+            load_firmware_image(&image, &smp_config),
+            Err(FirmwareBoardError::ImageHeader {
+                field: "handoff_minor_max",
+                value: 2
+            })
+        ));
     }
 
     #[test]
@@ -9563,6 +10024,330 @@ mod tests {
         assert_eq!(run.run.retired, 1);
         assert_eq!(linux.state().rip, linux_entry + 5);
         assert!(linux.pit_pic_source.is_some() && linux.pit_ioapic_source.is_none());
+    }
+
+    #[test]
+    fn unified_quantum_hook_observes_charged_time_for_one_and_two_vcpus() {
+        // Every RDTSC ends the quantum and charges 1000 ns in addition to its retirement.
+        for count in [1, 2] {
+            for turbo in [false, true] {
+                let config = FirmwareBoardConfig {
+                    vcpu_count: count,
+                    ..linux_config()
+                };
+                let image = test_image(
+                    &[0x0f, 0x31, 0x0f, 0x31, 0x0f, 0x31, 0xf4],
+                    &[(0x2a, &u16::MAX.to_le_bytes())],
+                );
+                let mut board = load_firmware_image(&image, &config).unwrap();
+                if turbo {
+                    let Some(arenas) = crate::turbo::test_arena_parts(count) else {
+                        assert!(
+                            !cfg!(all(target_os = "macos", target_arch = "aarch64")),
+                            "test host must provide MAP_JIT"
+                        );
+                        continue;
+                    };
+                    assert!(board.enable_turbo_parts(arenas));
+                }
+                let mut boundaries = Vec::new();
+                let report = crate::run_firmware_unified_guest_with_quantum_hook(
+                    &mut board,
+                    10,
+                    None,
+                    Vec::new(),
+                    None,
+                    false,
+                    crate::UnifiedGuest::Windows,
+                    |board, progress| boundaries.push((progress.retired, board.clock().now_ns())),
+                )
+                .unwrap();
+                assert_eq!(report.run.exit, PagedProbeExit::Halted);
+                assert_eq!(
+                    boundaries,
+                    [(1, 1001), (2, 2002), (3, 3003)],
+                    "N={count}, turbo={turbo}"
+                );
+                if turbo {
+                    assert!(board.turbo_engine_for(0).unwrap().stats.runs > 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn windows_smp_unified_cpl3_total_matches_vcpu_counters() {
+        let config = FirmwareBoardConfig {
+            vcpu_count: 2,
+            ..linux_config()
+        };
+        let image = test_image(
+            &[0xb8, 1, 0, 0, 0, 0xeb, 0xfe],
+            &[(0x2a, &u16::MAX.to_le_bytes())],
+        );
+        let mut board = load_firmware_image(&image, &config).unwrap();
+        let rip = board.state().rip;
+        let mut table = board.cr3() & !0xfff;
+        for shift in [39, 30, 21, 12] {
+            let address = GuestPhysicalAddress::new(table + ((rip >> shift) & 0x1ff) * 8);
+            let value = board
+                .bus_mut()
+                .read_physical(address, AccessWidth::Qword)
+                .unwrap();
+            board
+                .bus_mut()
+                .write_physical(address, AccessWidth::Qword, value | 4, |_| {})
+                .unwrap();
+            if shift == 12 || value & 0x80 != 0 {
+                break;
+            }
+            table = value & 0x000f_ffff_ffff_f000;
+        }
+        let state = board.state_mut();
+        state.cs_selector = Some(0x33);
+        state.cs_cache = Some(od_isa::CodeSegmentDescriptorCache {
+            base: 0,
+            limit: u32::MAX,
+            access: 0xfb,
+            flags: 2,
+        });
+        state.ss_selector = Some(0x2b);
+        state.ss_cache = Some(od_isa::DataSegmentDescriptorCache {
+            base: 0,
+            limit: u32::MAX,
+            access: 0xf3,
+            flags: 0xc,
+        });
+        let run = crate::run_firmware_unified_guest(
+            &mut board,
+            8,
+            None,
+            Vec::new(),
+            None,
+            false,
+            crate::UnifiedGuest::Windows,
+        )
+        .unwrap();
+        let vcpus = run.vcpus.unwrap();
+        assert!(vcpus[0].cpl3_retired > 0);
+        assert_eq!(
+            run.cpl3_retired,
+            vcpus.iter().map(|cpu| cpu.cpl3_retired).sum::<u64>()
+        );
+    }
+
+    #[test]
+    fn windows_unified_two_vcpu_dispatch_uses_the_interleaved_runner() {
+        let config = FirmwareBoardConfig {
+            vcpu_count: 2,
+            ..linux_config()
+        };
+        let image = test_image(&[0xF4], &[(0x2A, &u16::MAX.to_le_bytes())]);
+        let mut board = load_firmware_image(&image, &config).unwrap();
+        let run = crate::run_firmware_unified_guest(
+            &mut board,
+            100,
+            None,
+            Vec::new(),
+            None,
+            false,
+            crate::UnifiedGuest::Windows,
+        )
+        .unwrap();
+
+        assert_eq!(run.run.exit, PagedProbeExit::Halted, "{run:?}");
+        assert_eq!(run.run.retired, 1);
+        assert_eq!(run.run.quanta, 1);
+        assert_eq!(run.set_exit_detail, "WindowsSmp(AllIdle)");
+        assert_eq!(
+            board.vcpu(0).unwrap().activity(),
+            od_isa::CpuActivity::Halted
+        );
+        assert_eq!(
+            board.vcpu(1).unwrap().activity(),
+            od_isa::CpuActivity::WaitForSipi
+        );
+        assert_eq!(
+            board.vcpu(1).unwrap().cpuid,
+            VcpuCpuid::new(od_isa::cpuid::CpuidProfile::OdX8664V2Windows, 1, 2)
+        );
+        assert_eq!(board.vcpu(0).unwrap().state.cr3, Some(board.cr3()));
+        assert_eq!(board.execution_mode(), crate::ExecutionMode::Interleaved);
+    }
+
+    #[test]
+    fn windows_interleaved_pm_shutdown_and_reset_stop_after_charging_the_out() {
+        let sleep_value = (((u16::from(ACPI_SLP_TYP_S5) << 10) | ACPI_PM1_CNT_SLP_EN) >> 8) as u8;
+        for (port, value, reason) in [
+            (
+                ACPI_PM1A_CNT_BLK + 1,
+                sleep_value,
+                MachineStopReason::Shutdown,
+            ),
+            (ACPI_RESET_REG, ACPI_RESET_VALUE, MachineStopReason::Reset),
+        ] {
+            let mut code = vec![0xBA];
+            code.extend(u32::from(port).to_le_bytes());
+            code.extend([0xB0, value, 0xEE, 0xF4]); // mov edx; mov al; out; must not HLT
+            let config = FirmwareBoardConfig {
+                vcpu_count: 2,
+                ..linux_config()
+            };
+            let image = test_image(&code, &[(0x2A, &u16::MAX.to_le_bytes())]);
+            let mut board = load_firmware_image(&image, &config).unwrap();
+            let entry = board.state().rip;
+            let run = crate::run_firmware_unified_guest(
+                &mut board,
+                100,
+                None,
+                Vec::new(),
+                None,
+                false,
+                crate::UnifiedGuest::Windows,
+            )
+            .unwrap();
+
+            assert_eq!(run.run.exit, PagedProbeExit::Stopped, "{reason:?}: {run:?}");
+            assert_eq!(run.set_exit_detail, "WindowsSmp(Stopped)");
+            assert_eq!((run.run.retired, run.run.virtual_ns), (3, 3));
+            assert_eq!(run.run.stop_reason, Some(reason));
+            assert_eq!(board.acpi_pm().unwrap().stop_request(), Some(reason));
+            assert_eq!(board.vcpu(0).unwrap().state.rip, entry + 8);
+        }
+    }
+
+    #[test]
+    fn windows_interleaved_honors_a_preexisting_pm_stop_without_running_guest_code() {
+        let config = FirmwareBoardConfig {
+            vcpu_count: 2,
+            ..linux_config()
+        };
+        let image = test_image(&[0xF4], &[(0x2A, &u16::MAX.to_le_bytes())]);
+        let mut board = load_firmware_image(&image, &config).unwrap();
+        let entry = board.state().rip;
+        board
+            .bus_mut()
+            .write_port(
+                io_port(ACPI_RESET_REG),
+                AccessWidth::Byte,
+                u32::from(ACPI_RESET_VALUE),
+            )
+            .unwrap();
+
+        let run = crate::run_firmware_unified_guest(
+            &mut board,
+            100,
+            None,
+            Vec::new(),
+            None,
+            false,
+            crate::UnifiedGuest::Windows,
+        )
+        .unwrap();
+
+        assert_eq!(run.run.exit, PagedProbeExit::Stopped, "{run:?}");
+        assert_eq!(run.set_exit_detail, "WindowsSmp(Stopped)");
+        assert_eq!((run.run.retired, run.run.virtual_ns), (0, 0));
+        assert_eq!(run.run.stop_reason, Some(MachineStopReason::Reset));
+        assert_eq!(board.vcpu(0).unwrap().state.rip, entry);
+    }
+
+    #[test]
+    fn windows_interleaved_syncs_cr3_and_pci_latch_from_the_vcpu_and_shared_bus() {
+        let new_root = 0x01F0_0000;
+        let mut code = vec![0xB8]; // mov eax, cloned root
+        code.extend((new_root as u32).to_le_bytes());
+        code.extend([0x0F, 0x22, 0xD8]); // mov cr3, rax
+        code.push(0xB8); // mov eax, PCI CONFIG_ADDRESS
+        code.extend(0x8000_1000u32.to_le_bytes());
+        code.push(0xBA); // mov edx, 0xcf8
+        code.extend(u32::from(PCI_CONF1_BASE_PORT).to_le_bytes());
+        code.extend([0xEF, 0xF4]); // out dx,eax; hlt
+        let config = FirmwareBoardConfig {
+            vcpu_count: 2,
+            ..linux_config()
+        };
+        let image = test_image(&code, &[(0x2A, &u16::MAX.to_le_bytes())]);
+        let mut board = load_firmware_image(&image, &config).unwrap();
+        let entry = board.state().rip;
+        let old_root = board.cr3();
+        let (_, old_entry_gpa, old_entry) = board
+            .raw_page_walk(entry)
+            .into_iter()
+            .next()
+            .expect("the entry has a PML4E");
+        let entry_offset = old_entry_gpa - old_root;
+        let mut root_page = vec![0u8; 4096];
+        let pml4_index = entry_offset as usize;
+        root_page[pml4_index..pml4_index + 8].copy_from_slice(&old_entry.to_le_bytes());
+        board
+            .bus_mut()
+            .patch_physical_ram(GuestPhysicalAddress::new(new_root), &root_page)
+            .unwrap();
+
+        let run = crate::run_firmware_unified_guest(
+            &mut board,
+            100,
+            None,
+            Vec::new(),
+            None,
+            false,
+            crate::UnifiedGuest::Windows,
+        )
+        .unwrap();
+
+        assert_eq!(run.run.exit, PagedProbeExit::Halted, "{run:?}");
+        assert_eq!(run.run.retired, 6);
+        assert_eq!(run.cr3_changes, 1);
+        assert_eq!(board.vcpu(0).unwrap().state.cr3, Some(new_root));
+        assert_eq!(board.cr3(), new_root);
+        assert_eq!(board.pci_config_address(), 0x8000_1000);
+        assert_eq!(run.rip_walk[0].entry_gpa, new_root + entry_offset);
+        assert_eq!(run.rip_walk[0].raw, old_entry | (1 << 5));
+    }
+
+    #[test]
+    fn windows_interleaved_rejects_diagnostics_it_does_not_collect() {
+        let trace = crate::linux_checkpoints::CallTraceTarget {
+            name: "unused".to_owned(),
+            physical: 0,
+            guid_arg: None,
+            name_arg: None,
+            rt_slot: None,
+        };
+        let options = [
+            (Some(0xE000), Vec::new(), None, false),
+            (None, vec![trace], None, false),
+            (None, Vec::new(), Some(0x1000), false),
+            (None, Vec::new(), None, true),
+        ];
+        for (marker, trace, system_table, histogram) in options {
+            let config = FirmwareBoardConfig {
+                vcpu_count: 2,
+                ..linux_config()
+            };
+            let image = test_image(&[0xF4], &[(0x2A, &u16::MAX.to_le_bytes())]);
+            let mut board = load_firmware_image(&image, &config).unwrap();
+            let before = board.state().clone();
+            let error = crate::run_firmware_unified_guest(
+                &mut board,
+                100,
+                marker,
+                trace,
+                system_table,
+                histogram,
+                crate::UnifiedGuest::Windows,
+            )
+            .unwrap_err();
+            assert!(matches!(
+                error,
+                FirmwareBoardError::Config(
+                    "run_firmware_unified Windows SMP does not support marker, trace, or histogram diagnostics"
+                )
+            ));
+            assert_eq!(board.state(), &before, "rejection leaves vCPU state intact");
+            assert!(!board.clock_owner_enabled(), "rejection precedes setup");
+        }
     }
 
     /// S7-32 slice F: one Windows unified run of `code` from a ROM (budget 100).
@@ -10928,7 +11713,7 @@ mod tests {
             .unwrap();
         // A firmware board with the Linux profile and two vCPUs.
         let mut two_cpus = load_firmware_image(
-            &minor2_image(&[0xf4]),
+            &smp_image(minor2_image(&[0xf4])),
             &FirmwareBoardConfig {
                 vcpu_count: 2,
                 ..linux_config()
@@ -11816,7 +12601,7 @@ mod tests {
         assert_eq!(
             board.thread_parts().err(),
             Some(FirmwareBoardError::Config(
-                "thread_parts: the agent channel (COM2) is not pumped by the parallel loops"
+                "quantum parts: the agent channel (COM2) is not pumped by shared quanta"
             ))
         );
     }
@@ -12396,7 +13181,7 @@ mod tests {
             vcpu_count: 2,
             ..linux_config()
         };
-        let mut board = load_firmware_image(&minor2_image(&[0xf4]), &config).unwrap();
+        let mut board = load_firmware_image(&smp_image(minor2_image(&[0xf4])), &config).unwrap();
         board.enable_clock_owner().unwrap();
         // The boot CPU halted with IF = 1, the application processor waits for SIPI: the clock
         // skips to the wake time.
@@ -13159,7 +13944,7 @@ mod tests {
                 vcpu_count: 2,
                 ..linux_config()
             };
-            let mut board = load_firmware_image(&minor2_image(code), &config).unwrap();
+            let mut board = load_firmware_image(&smp_image(minor2_image(code)), &config).unwrap();
             board.bus_mut().enable_apic_mmio_windows();
             let mut handler = mov_eax(0);
             handler.extend(store_eax(0xB0));

@@ -181,6 +181,17 @@ def main() -> None:
             sys.executable, BUILDER, "--with-test-apps", "--out", apps,
             "--target-dir", scratch / "app-target",
         ])
+        for image in (stock, apps):
+            if int.from_bytes(image.read_bytes()[0x2A:0x2C], "little") != 17:
+                raise RuntimeError(f"{image} does not advertise handoff minor 17")
+        smp = subprocess.run(
+            [runner, "boot-firmware", "--image", stock, "--com1-out", scratch / "smp-com1.txt",
+             "--budget", "1", "--cpu-loop", "unified", "--guest", "windows", "--vcpus", "2"],
+            cwd=ROOT, capture_output=True, text=True, check=False,
+        )
+        smp_report = json.loads(smp.stdout)
+        if smp.returncode != 5 or smp_report.get("exit") != "budget_exhausted" or len(smp_report.get("vcpus", [])) != 2:
+            raise RuntimeError(f"two-vCPU firmware failed to start: {smp.stdout} {smp.stderr}")
         image_hashes = {image: hashlib.sha256(image.read_bytes()).hexdigest() for image in (stock, apps)}
         for case in manifest["cases"]:
             image = apps if case["fv_app"] else stock

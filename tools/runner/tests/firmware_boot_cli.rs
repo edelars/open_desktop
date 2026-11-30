@@ -46,6 +46,81 @@ struct Run {
     com1: PathBuf,
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn unified_frame_journal_cli_accepts_one_and_two_vcpus_and_rejects_incomplete_options() {
+    let mut rom = image(&[0xf4]);
+    rom[0x2a..0x2c].copy_from_slice(&u16::MAX.to_le_bytes());
+    rom[0x30..0x34].fill(0);
+    let crc = crc32(&rom);
+    rom[0x30..0x34].copy_from_slice(&crc.to_le_bytes());
+    for count in ["1", "2"] {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("od-unified-frame-{}-{id}", std::process::id()));
+        let dir_text = dir.to_str().unwrap();
+        let args = [
+            "--cpu-loop",
+            "unified",
+            "--guest",
+            "windows",
+            "--no-turbo",
+            "--vcpus",
+            count,
+            "--framebuffer-dir",
+            dir_text,
+            "--framebuffer-every",
+            "1",
+        ];
+        let run = invoke_with_args(&rom, "100", &args);
+        assert_eq!(run.output.status.code(), Some(0));
+        assert!(report(&run)["journal"]["framebuffer_dumps"].is_object());
+        assert!(dir.is_dir());
+        fs::remove_file(run.com1).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+    let run = invoke_with_args(
+        &rom,
+        "100",
+        &["--cpu-loop", "unified", "--framebuffer-every", "1"],
+    );
+    assert_eq!(run.output.status.code(), Some(3));
+    assert!(!run.com1.exists());
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn windows_smp_cli_reports_two_cpus_and_refuses_parallel() {
+    let mut rom = image(&[0xf4]);
+    rom[0x2a..0x2c].copy_from_slice(&u16::MAX.to_le_bytes());
+    rom[0x30..0x34].fill(0);
+    let crc = crc32(&rom);
+    rom[0x30..0x34].copy_from_slice(&crc.to_le_bytes());
+    let base = ["--cpu-loop", "unified", "--guest", "windows", "--no-turbo"];
+    for count in ["1", "2"] {
+        let mut extra = base.to_vec();
+        extra.extend(["--vcpus", count]);
+        let run = invoke_with_args(&rom, "100", &extra);
+        assert_eq!(run.output.status.code(), Some(0));
+        let value = report(&run);
+        if count == "1" {
+            assert!(value.get("vcpus").is_none());
+        } else {
+            assert_eq!(value["vcpus"].as_array().unwrap().len(), 2);
+        }
+        fs::remove_file(run.com1).unwrap();
+    }
+    let run = invoke_with_args(&rom, "100", &["--parallel"]);
+    assert_eq!(run.output.status.code(), Some(3));
+    assert!(
+        report(&run)["error"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("not supported")
+    );
+    assert!(!run.com1.exists());
+}
+
 fn invoke(image: &[u8], budget: &str) -> Run {
     invoke_with_args(image, budget, &[])
 }

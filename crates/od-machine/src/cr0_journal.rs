@@ -28,6 +28,7 @@ pub enum Cr0WriteOutcome {
 /// One journaled instruction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Cr0JournalEntry {
+    pub vcpu: usize,
     pub rip: u64,
     pub cpl: u8,
     /// CR0 before the instruction.
@@ -57,6 +58,7 @@ pub struct Cr0Journal {
     retired_base: AtomicU64,
     /// The run's delivered exceptions before the current call of the loop.
     exceptions_base: AtomicU64,
+    interrupts_base: AtomicU64,
 }
 
 impl Cr0Journal {
@@ -67,6 +69,7 @@ impl Cr0Journal {
             entries: Mutex::new(Vec::new()),
             retired_base: AtomicU64::new(0),
             exceptions_base: AtomicU64::new(0),
+            interrupts_base: AtomicU64::new(0),
         }
     }
 
@@ -99,6 +102,12 @@ impl Cr0Journal {
     pub(crate) fn exceptions_base(&self) -> u64 {
         self.exceptions_base.load(Ordering::Relaxed)
     }
+    pub(crate) fn set_interrupts_base(&self, interrupts: u64) {
+        self.interrupts_base.store(interrupts, Ordering::Relaxed);
+    }
+    pub(crate) fn interrupts_base(&self) -> u64 {
+        self.interrupts_base.load(Ordering::Relaxed)
+    }
 
     pub(crate) fn record(&self, entry: Cr0JournalEntry) {
         self.count.fetch_add(1, Ordering::Relaxed);
@@ -124,6 +133,7 @@ mod tests {
 
     fn entry(rip: u64) -> Cr0JournalEntry {
         Cr0JournalEntry {
+            vcpu: 0,
             rip,
             cpl: 0,
             old: 0x8001_0033,

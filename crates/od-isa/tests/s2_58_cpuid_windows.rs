@@ -136,9 +136,9 @@ fn apic_id_of_leaf1_ebx_is_the_vcpu_index() {
     assert_eq!(WINDOWS.query_for_vcpu(1, 0, 0, 1).ebx, 0x0000_0800);
     assert_eq!(WINDOWS.query_for_vcpu(1, 0, 0, 2).ebx, 0x0002_0800);
     assert_eq!(WINDOWS.query_for_vcpu(1, 0, 1, 2).ebx, 0x0102_0800);
-    // EDX does not change with the vCPU (S7-32 decision of 2026-11-25 and slice I), HTT (bit 28)
-    // stays clear.
-    assert_eq!(WINDOWS.query_for_vcpu(1, 0, 1, 2).edx, 0x0789_F3FD);
+    // The base profile is the one-vCPU answer; the Windows topology sets HTT for N > 1 so the
+    // logical-processor count in EBX is valid (M1a-3, SDM Vol. 1 Table 21-10).
+    assert_eq!(WINDOWS.query_for_vcpu(1, 0, 1, 2).edx, 0x1789_F3FD);
 }
 
 // ---- executing guest code on the Windows member ----

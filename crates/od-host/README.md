@@ -98,3 +98,9 @@ S11-41 добавил `audio_output` — host-вывод звука для бу�
 (`DeviceOutput`) и offline-запись WAV через ExtAudioFile (`WavFileOutput`). Модели
 устройства и подключения к VMHost ещё нет, поэтому звук гостя не воспроизводится;
 проверено offline на синтетическом тоне, вывод на динамики не проверялся.
+
+The S7-32 M1a turbo path adds `JitArena::split`: page-aligned, disjoint
+`JitArenaPart`s of at most 128 MiB share one owning `MAP_JIT` mapping and its
+lease. Parts can move to their vCPU threads and write only within their
+assigned ranges. This is the turbo runner arena and does not change the
+fixed-slot `PublishedArenaBackend` fixture contract.

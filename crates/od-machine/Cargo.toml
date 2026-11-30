@@ -14,7 +14,12 @@ serde_json = "=1.0.151"
 zeroize = { version = "=1.9.1", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
+od-firmware = { path = "../../firmware/uefi" }
 sha2 = { version = "=0.11.1", default-features = false }
+
+[[test]]
+name = "firmware_handoff_roundtrip"
+path = "../../tests/system/firmware_handoff_roundtrip.rs"
 
 [features]
 # S6-38 diagnostic builds only. Time acquisitions of the two shared device locks.

@@ -1,7 +1,7 @@
 //! DSDT built from the board manifest (S7-12).
 //!
-//! The namespace is `\_SB` with the fixed one-CPU profile device `CPU0` (`_HID` `ACPI0007`,
-//! integer `_UID` 0) followed by devices that the manifest marks `PRESENT`: `PCI0` (PCIe root,
+//! The namespace is `\_SB` with processor devices `CPU0` through `CPU{N-1}` (`_HID` `ACPI0007`,
+//! integer `_UID` matching the processor index) followed by devices that the manifest marks `PRESENT`: `PCI0` (PCIe root,
 //! from the PCIe ECAM entry, type 7), `ECAM` (`PNP0C02`, the same entry), `COM1` (type 1) and
 //! `RTC0` (`PNP0B00`, type 10). `CPU0` matches the UID 0 Local APIC record emitted by MADT.
 //! HPET and TPM CRB belong to S7-14 and S7-22; `_S5` is added only by
@@ -23,6 +23,7 @@ use super::aml::resource::{
 };
 use super::aml::validate::validate_definition_block;
 use super::bytes::{head_mut, sub, tail_mut, tri};
+use super::madt::MAX_CPU_COUNT;
 use super::manifest::{
     BoardManifest, DeviceEntry, GSI_NONE, IRQ_ACTIVE_LOW, IRQ_LEVEL, PciNvmeRoute, device_type,
 };
@@ -49,6 +50,8 @@ pub enum DsdtError {
     Ecam(McfgError),
     /// `_S5` was asked for with a `SLP_TYP` above 7 (the field has 3 bits).
     SlpTypOutOfRange(u8),
+    /// The supported firmware CPU count is 1..=4.
+    BadCpuCount(u16),
 }
 
 /// Conf1 address/data ports of `PCI0`: `0xCF8..=0xCFF` (MACHINE_CONTRACT.md, S4-30c).
@@ -71,8 +74,8 @@ impl From<TableError> for DsdtError {
 /// Builds the DSDT into `out` and returns its length. The manifest entries are checked first;
 /// the result is checked by [`validate_dsdt`] before it is returned.
 ///
-/// The fixed one-CPU profile always emits `\_SB.CPU0` (`_HID` `ACPI0007`, integer `_UID` 0),
-/// matching the UID 0 Local APIC record in MADT. With a `PRESENT` PCIe ECAM entry the table then
+/// Emits `\_SB.CPU0` through `\_SB.CPU{N-1}` (`_HID` `ACPI0007`, integer `_UID` matching
+/// the index), matching Local APIC records in MADT. The legacy wrappers use N=1. With a `PRESENT` PCIe ECAM entry the table then
 /// has `\_SB.PCI0` (`_CRS`: bus number range and
 /// `IO(Decode16, 0xCF8, 0xCF8, 1, 8)`), then `\_SB.ECAM` (`_HID` `PNP0C02`, `_UID` 0, `_CRS` =
 /// `Memory32Fixed(ReadWrite, base, 0x10_0000)`). The table also emits `COM<n>` and `RTC0` when
@@ -81,7 +84,16 @@ impl From<TableError> for DsdtError {
 /// A `const fn` (S4-31b0): evaluated at compile time it gives the table as static bytes, called
 /// at run time it gives the same bytes.
 pub const fn build_dsdt(manifest: &BoardManifest, out: &mut [u8]) -> Result<usize, DsdtError> {
-    build_dsdt_inner(manifest, None, out)
+    build_dsdt_inner(manifest, None, 1, out)
+}
+
+/// Builds a DSDT with `CPU0` through `CPU{cpu_count-1}` in the system bus scope.
+pub const fn build_dsdt_for_cpu_count(
+    manifest: &BoardManifest,
+    cpu_count: u16,
+    out: &mut [u8],
+) -> Result<usize, DsdtError> {
+    build_dsdt_inner(manifest, None, cpu_count, out)
 }
 
 /// [`build_dsdt`] plus the soft-off object `Name(\_S5, Package() { SLP_TYPa, SLP_TYPb, 0, 0 })`
@@ -98,14 +110,31 @@ pub const fn build_dsdt_with_s5(
     if slp_typ_s5 > 7 {
         return Err(DsdtError::SlpTypOutOfRange(slp_typ_s5));
     }
-    build_dsdt_inner(manifest, Some(slp_typ_s5), out)
+    build_dsdt_inner(manifest, Some(slp_typ_s5), 1, out)
+}
+
+/// [`build_dsdt_for_cpu_count`] plus the soft-off object `_S5`.
+pub const fn build_dsdt_with_s5_for_cpu_count(
+    manifest: &BoardManifest,
+    slp_typ_s5: u8,
+    cpu_count: u16,
+    out: &mut [u8],
+) -> Result<usize, DsdtError> {
+    if slp_typ_s5 > 7 {
+        return Err(DsdtError::SlpTypOutOfRange(slp_typ_s5));
+    }
+    build_dsdt_inner(manifest, Some(slp_typ_s5), cpu_count, out)
 }
 
 const fn build_dsdt_inner(
     manifest: &BoardManifest,
     s5: Option<u8>,
+    cpu_count: u16,
     out: &mut [u8],
 ) -> Result<usize, DsdtError> {
+    if cpu_count == 0 || cpu_count > MAX_CPU_COUNT {
+        return Err(DsdtError::BadCpuCount(cpu_count));
+    }
     if out.len() < SDT_HEADER_LEN {
         return Err(DsdtError::Table(TableError::TooShort));
     }
@@ -126,7 +155,11 @@ const fn build_dsdt_inner(
     let aml_len = {
         let mut builder = AmlBuilder::new(tail_mut(out, SDT_HEADER_LEN));
         let scope = tri!(builder.begin_scope("\\_SB"), DsdtError::Aml);
-        tri!(emit_cpu0(&mut builder), DsdtError::Aml);
+        let mut cpu = 0;
+        while cpu < cpu_count {
+            tri!(emit_cpu(&mut builder, cpu), DsdtError::Aml);
+            cpu += 1;
+        }
         // Order is fixed so the output is deterministic.
         if let Some(pci) = &pci {
             tri!(pci.emit(&mut builder), DsdtError::Aml);
@@ -188,10 +221,17 @@ const fn emit_tpm(builder: &mut AmlBuilder<'_>, tpm: &DeviceEntry) -> Result<(),
 }
 
 /// The stage-4 profile has one processor: Device(CPU0) with ACPI processor HID and integer UID 0.
-const fn emit_cpu0(builder: &mut AmlBuilder<'_>) -> Result<(), AmlError> {
-    let device = tri!(builder.begin_device("CPU0"));
+const fn emit_cpu(builder: &mut AmlBuilder<'_>, index: u16) -> Result<(), AmlError> {
+    let name = match index {
+        0 => "CPU0",
+        1 => "CPU1",
+        2 => "CPU2",
+        3 => "CPU3",
+        _ => return Err(AmlError::BadNameSeg),
+    };
+    let device = tri!(builder.begin_device(name));
     tri!(builder.name_string("_HID", "ACPI0007"));
-    tri!(builder.name_integer("_UID", 0));
+    tri!(builder.name_integer("_UID", index as u64));
     builder.end(device)
 }
 

@@ -253,6 +253,11 @@ impl LocalApicHandle {
             sipi: s.pending_sipi,
         })
     }
+    /// Accepted ICR commands and newly queued requests (not interrupt acknowledgements).
+    pub fn ipi_counts(&self) -> ([u64; 4], [u64; 4]) {
+        let pair = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        (pair.cpus[self.1].ipi_sent, pair.cpus[self.1].ipi_received)
+    }
     /// Take the pending INIT and SIPI of this LAPIC for the owning vCPU to apply on its own
     /// boundary (S6-13). A pending INIT also puts this LAPIC into its INIT-reset state (see
     /// [`PairState::take_startup`]). On an error nothing is taken.
@@ -987,14 +992,45 @@ impl BusDevice for LocalApic {
                 // device-owned, always Idle, and dropped from the stored command. A refused
                 // command changes nothing.
                 0x300 => {
-                    match decode_icr(&pair, cpu, value)? {
-                        IpiCommand::Fixed { targets, vector } => pair.edge_all(&targets, vector)?,
-                        IpiCommand::InitAssert { target } => pair.queue_init(target)?,
-                        IpiCommand::InitDeassert => {}
-                        IpiCommand::Startup { target, vector } => {
-                            pair.queue_sipi(target, vector)?
+                    let command = decode_icr(&pair, cpu, value)?;
+                    let (kind, targets) = match &command {
+                        IpiCommand::Fixed { targets, vector } => {
+                            let word = usize::from(*vector / 32);
+                            let bit = 1u32 << (*vector % 32);
+                            let accepted = targets
+                                .iter()
+                                .copied()
+                                .filter(|&target| pair.cpus[target].local.irr[word] & bit == 0)
+                                .collect();
+                            pair.edge_all(targets, *vector)?;
+                            (Some(0), accepted)
                         }
-                        IpiCommand::Nmi { targets } => pair.queue_nmi(&targets)?,
+                        IpiCommand::Nmi { targets } => {
+                            let accepted = targets
+                                .iter()
+                                .copied()
+                                .filter(|&target| !pair.cpus[target].local.pending_nmi)
+                                .collect();
+                            pair.queue_nmi(targets)?;
+                            (Some(1), accepted)
+                        }
+                        IpiCommand::InitAssert { target } => {
+                            let accepted = !pair.cpus[*target].local.pending_init;
+                            pair.queue_init(*target)?;
+                            (Some(2), if accepted { vec![*target] } else { Vec::new() })
+                        }
+                        IpiCommand::Startup { target, vector } => {
+                            let accepted = pair.cpus[*target].local.pending_sipi.is_none();
+                            pair.queue_sipi(*target, *vector)?;
+                            (Some(3), if accepted { vec![*target] } else { Vec::new() })
+                        }
+                        IpiCommand::InitDeassert => (None, Vec::new()),
+                    };
+                    if let Some(kind) = kind {
+                        pair.cpus[cpu].ipi_sent[kind] += 1;
+                        for target in targets {
+                            pair.cpus[target].ipi_received[kind] += 1;
+                        }
                     }
                     pair.cpus[cpu].local.icr_low = value as u32 & !ICR_DELIVERY_STATUS;
                     Ok(())
@@ -3272,6 +3308,19 @@ mod tests {
     }
 
     #[test]
+    fn ipi_counts_distinguish_sent_commands_from_coalesced_requests() {
+        let apics = LocalApic::with_cpus(2).unwrap().handle();
+        apics.write_icr(0, 1, 0x40).unwrap();
+        apics.write_icr(0, 1, 0x40).unwrap();
+        assert_eq!(apics.for_cpu(0).unwrap().ipi_counts().0[0], 2);
+        assert_eq!(apics.for_cpu(1).unwrap().ipi_counts().1[0], 1);
+        apics.write_icr(0, 1, 0x600 | 0x8).unwrap();
+        apics.write_icr(0, 1, 0x600 | 0x8).unwrap();
+        assert_eq!(apics.for_cpu(0).unwrap().ipi_counts().0[3], 2);
+        assert_eq!(apics.for_cpu(1).unwrap().ipi_counts().1[3], 1);
+    }
+
+    #[test]
     fn a_targeted_ipi_of_vcpu_0_is_pending_on_vcpu_1_and_not_on_vcpu_0() {
         let mut device = LocalApic::with_cpus(2).unwrap();
         device.write_from_cpu(0, dword(0x310), 1 << 24).unwrap();
@@ -4043,6 +4092,9 @@ mod tests {
         // Only the IRR of vCPU 1 and the ICR of vCPU 0 differ.
         after.cpus[1].local.irr = before.cpus[1].local.irr;
         after.cpus[0].local.icr_low = before.cpus[0].local.icr_low;
+        // The diagnostic counters are not guest-visible LAPIC registers.
+        after.cpus[0].ipi_sent = before.cpus[0].ipi_sent;
+        after.cpus[1].ipi_received = before.cpus[1].ipi_received;
         assert_eq!(after, before);
     }
 

@@ -3,10 +3,12 @@
 //! is shown to depend on the device table only.
 
 use super::*;
+use crate::acpi::dsdt::build_dsdt_with_s5;
 use crate::acpi::dsdt::{build_dsdt, validate_dsdt};
 use crate::acpi::fadt::build_fadt;
 use crate::acpi::fadt::{build_facs, validate_facs, validate_fadt};
-use crate::acpi::madt::validate_madt;
+use crate::acpi::madt::build_madt;
+use crate::acpi::madt::{validate_madt, validate_madt_for_cpu_count};
 use crate::acpi::manifest::{AcpiPmEntry, BoardManifest, DeviceEntry};
 use crate::acpi::mcfg::validate_mcfg;
 use crate::acpi::rsdp::{validate_rsdp, validate_xsdt};
@@ -31,6 +33,14 @@ fn build(devices: &[DeviceEntry], fill: u8) -> Vec<u8> {
     out
 }
 
+fn build_cpu_count(cpu_count: u16) -> Vec<u8> {
+    let mut out = vec![0xA5; STAGE4_BLOB_CAPACITY];
+    let segments =
+        build_segments_for_cpu_count::<true>(&STAGE4_DEVICES, cpu_count, &mut out).unwrap();
+    out.truncate(segments.end);
+    out
+}
+
 fn board_manifest() -> BoardManifest {
     let entries: [DeviceEntry; 7] = STAGE4_DEVICES[..7].try_into().unwrap();
     BoardManifest::from_entries(entries).unwrap()
@@ -40,6 +50,33 @@ fn board_manifest() -> BoardManifest {
 fn const_blob_equals_the_runtime_blob_byte_for_byte() {
     const CONST_BLOB: [u8; STAGE4_BLOB_LEN] = stage4_blob_bytes::<STAGE4_BLOB_LEN>();
     assert_eq!(&CONST_BLOB[..], build(&STAGE4_DEVICES, 0).as_slice());
+}
+
+#[test]
+fn runtime_cpu_count_one_preserves_blob_and_two_matches_madt_and_dsdt() {
+    let old = build(&STAGE4_DEVICES, 0);
+    assert_eq!(build_cpu_count(1), old);
+
+    let two = build_cpu_count(2);
+    let madt = table(&two, b"APIC");
+    assert_eq!(le32(madt, 4), 92);
+    assert_eq!(
+        &madt[44..60],
+        &[0, 8, 0, 0, 1, 0, 0, 0, 0, 8, 1, 1, 1, 0, 0, 0]
+    );
+    assert_eq!(&madt[60..64], &[1, 12, 2, 0]);
+    validate_madt_for_cpu_count(madt, 2).unwrap();
+    assert_eq!(byte_sum(madt), 0);
+
+    let dsdt = table(&two, b"DSDT");
+    assert!(contains(
+        dsdt,
+        &[
+            0x5B, 0x82, 0x1A, b'C', b'P', b'U', b'1', 0x08, b'_', b'H', b'I', b'D', 0x0D, b'A',
+            b'C', b'P', b'I', b'0', b'0', b'0', b'7', 0, 0x08, b'_', b'U', b'I', b'D', 1,
+        ]
+    ));
+    validate_dsdt(dsdt).unwrap();
 }
 
 /// Directory entry `i` as (signature, payload offset, length).
@@ -62,6 +99,10 @@ fn table<'a>(blob: &'a [u8], signature: &[u8; 4]) -> &'a [u8] {
         }
     }
     panic!("no table {signature:?}");
+}
+
+fn contains(bytes: &[u8], needle: &[u8]) -> bool {
+    bytes.windows(needle.len()).any(|window| window == needle)
 }
 
 #[test]

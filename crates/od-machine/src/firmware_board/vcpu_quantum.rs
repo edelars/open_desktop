@@ -111,12 +111,60 @@ impl BoardIrqSource for BootProcessorSource<'_> {
     }
 }
 
+/// AP-local interrupt source with the IOAPIC-routed PIT deadline folded in. The PIT edge itself
+/// is delivered to the AP's Local APIC; this source only makes the next edge visible to scheduling.
+struct ApplicationProcessorSource<'a> {
+    lapic: &'a mut LapicIrqSource,
+    pit: Option<&'a crate::pit_ioapic_irq_source::PitIoapicIrqSource>,
+    cpu: usize,
+}
+
+impl BoardIrqSource for ApplicationProcessorSource<'_> {
+    fn pending_vector(&self) -> Option<u8> {
+        self.lapic.pending_vector()
+    }
+
+    fn acknowledge(&mut self, vector: u8) {
+        self.lapic.acknowledge(vector);
+    }
+
+    fn next_deadline_ns(&self) -> Option<u64> {
+        min_deadline(
+            self.lapic.next_deadline_ns(),
+            self.pit.and_then(|pit| pit.wake_ns_for(self.cpu)),
+        )
+    }
+
+    fn pit_write_ends_quantum(&self) -> bool {
+        self.lapic.pit_write_ends_quantum()
+    }
+
+    fn irq0_edges(&self) -> u64 {
+        self.lapic.irq0_edges()
+    }
+
+    fn wake_ns(&self) -> Option<u64> {
+        min_deadline(
+            self.lapic.wake_ns(),
+            self.pit.and_then(|pit| pit.wake_ns_for(self.cpu)),
+        )
+    }
+}
+
+fn min_deadline(left: Option<u64>, right: Option<u64>) -> Option<u64> {
+    match (left, right) {
+        (Some(left), Some(right)) => Some(left.min(right)),
+        (left, right) => left.or(right),
+    }
+}
+
 /// What the quantum of one vCPU needs besides the vCPU and the machine it runs on (S6-34).
 struct QuantumEnv<'a> {
     lapic: LocalApicHandle,
     uart: Uart16550Handle,
     acpi_pm: Option<AcpiPmHandle>,
     pit: Option<Pit8254Handle>,
+    pit_ioapic_source: Option<crate::pit_ioapic_irq_source::PitIoapicIrqSource>,
     /// The interrupt source of the board, offered to the boot processor only.
     board_source: &'a mut dyn BoardIrqSource,
     /// The gate of the split `LOCK` of a vCPU thread of the parallel mode.
@@ -157,12 +205,16 @@ fn quantum_loop(
     exception_delivery: ExceptionDeliveryMode<'_>,
     fetch_cache: Option<&crate::fetch_translation_cache::FetchTranslationCache>,
     on_syscall: Option<&mut dyn FnMut(SyscallEvent)>,
+    cr8: Option<&crate::irq_source::Cr8TprLink<'_>>,
+    mut turbo: Option<crate::turbo::TurboHook<'_>>,
+    cr0_journal: Option<&crate::cr0_journal::Cr0Journal>,
 ) -> (PagedCpl0SetReport, u64, IrqCounters) {
     let QuantumEnv {
         lapic,
         uart,
         acpi_pm,
         pit,
+        pit_ioapic_source,
         board_source,
         gate,
         rdtsc_clock,
@@ -178,66 +230,119 @@ fn quantum_loop(
     let timer_writes = lapic.timer_register_writes();
     let mut own = LapicIrqSource::new(lapic.clone()).with_pit_write_boundary(stop_on_pit_write);
     let mut boot_source;
+    let mut ap_source;
     let source: &mut dyn BoardIrqSource = if cpu == BOOT_VCPU_INDEX {
         boot_source = BootProcessorSource::new(board_source, own.clone());
         &mut boot_source
+    } else if let Some(pit) = pit_ioapic_source.as_ref() {
+        ap_source = ApplicationProcessorSource {
+            lapic: &mut own,
+            pit: Some(pit),
+            cpu,
+        };
+        &mut ap_source
     } else {
         &mut own
     };
     let mut counters = IrqCounters::default();
     let rdtsc_read = Cell::new(false);
+    let turbo_rdtsc_tick = std::sync::atomic::AtomicBool::new(false);
+    let turbo_enabled = turbo.is_some();
     let mut rdtsc = rdtsc_clock.map(|clock| {
         let rdtsc_read = &rdtsc_read;
+        let turbo_rdtsc_tick = &turbo_rdtsc_tick;
+        let turbo_enabled = turbo_enabled;
         move || {
             rdtsc_read.set(true);
+            if turbo_enabled {
+                turbo_rdtsc_tick.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             clock.snapshot().tsc()
         }
     });
-    let report = run_cpl0_set_loop(
-        &mut vcpu.state,
-        bus,
-        gate,
-        cpu,
-        cr3,
-        efer,
-        AccessContext {
-            mode: InstructionMode::Long64,
-            privilege: PrivilegeLevel::Ring0,
-            origin: AccessOrigin::Explicit,
-        },
-        budget,
-        INTEGER_FLAGS,
-        &set,
-        rdtsc.as_mut().map(|read| read as &mut dyn FnMut() -> u64),
-        || {
-            stop()
-                || rdtsc_read.get()
-                || uart.holding_occupied()
-                || lapic.timer_register_writes() != timer_writes
-                || acpi_pm
-                    .as_ref()
-                    .is_some_and(|pm| pm.quantum_boundary_pending(check_acpi_stop))
-                || pit.as_ref().is_some_and(|pit| pit.port_tick_pending())
-        },
-        |_| {},
-        false,
-        fetch_cache,
-        Some(IrqBoundaryHook {
-            source,
-            delivered_mirror: None,
-            counters: &mut counters,
-            boundary_flags: crate::irq_source::boundary_flags(skip_first_boundary, None),
-            device_accesses: None,
-            polled: None,
-            cr8: None,
-        }),
-        None,
-        None,
-        exception_delivery,
-        stop_after_mmio,
-        on_syscall,
-        None,
-    );
+    let mut stop_without_turbo = || {
+        stop()
+            || rdtsc_read.get()
+            || uart.holding_occupied()
+            || lapic.timer_register_writes() != timer_writes
+            || acpi_pm
+                .as_ref()
+                .is_some_and(|pm| pm.quantum_boundary_pending(check_acpi_stop))
+            || pit.as_ref().is_some_and(|pit| pit.port_tick_pending())
+    };
+    let irq_hook = Some(IrqBoundaryHook {
+        source,
+        delivered_mirror: None,
+        counters: &mut counters,
+        boundary_flags: crate::irq_source::boundary_flags(skip_first_boundary, cr8),
+        device_accesses: None,
+        polled: None,
+        cr8,
+    });
+    let report = if let Some(hook) = turbo.as_mut() {
+        let stop_with_turbo =
+            || stop_without_turbo() || turbo_rdtsc_tick.load(std::sync::atomic::Ordering::Relaxed);
+        crate::paged_memory_adapter::run_cpl0_set_loop_turbo(
+            &mut vcpu.state,
+            bus,
+            gate,
+            cpu,
+            cr3,
+            efer,
+            AccessContext {
+                mode: InstructionMode::Long64,
+                privilege: PrivilegeLevel::Ring0,
+                origin: AccessOrigin::Explicit,
+            },
+            budget,
+            INTEGER_FLAGS,
+            &set,
+            rdtsc.as_mut().map(|read| read as &mut dyn FnMut() -> u64),
+            stop_with_turbo,
+            |_| {},
+            false,
+            fetch_cache,
+            irq_hook,
+            crate::turbo::TurboHook {
+                engine: hook.engine,
+                tick: Some(&turbo_rdtsc_tick),
+                fast_quantum: None,
+            },
+            exception_delivery,
+            stop_after_mmio,
+            on_syscall,
+            cr0_journal,
+        )
+    } else {
+        run_cpl0_set_loop(
+            &mut vcpu.state,
+            bus,
+            gate,
+            cpu,
+            cr3,
+            efer,
+            AccessContext {
+                mode: InstructionMode::Long64,
+                privilege: PrivilegeLevel::Ring0,
+                origin: AccessOrigin::Explicit,
+            },
+            budget,
+            INTEGER_FLAGS,
+            &set,
+            rdtsc.as_mut().map(|read| read as &mut dyn FnMut() -> u64),
+            stop_without_turbo,
+            |_| {},
+            false,
+            fetch_cache,
+            irq_hook,
+            None,
+            None,
+            exception_delivery,
+            stop_after_mmio,
+            on_syscall,
+            cr0_journal,
+        )
+    };
 
     vcpu.guest_cr2 = vcpu.state.cr2;
     vcpu.state.cr2 = prior_cr2;
@@ -247,7 +352,9 @@ fn quantum_loop(
         report.exit,
         PagedCpl0SetExit::Run(RunExit::RepIterationBudgetExhausted)
     );
-    let rdtsc_ns = u64::from(rdtsc_read.get()) * RDTSC_TICK_NS;
+    let rdtsc_ns =
+        u64::from(rdtsc_read.get() || turbo_rdtsc_tick.load(std::sync::atomic::Ordering::Relaxed))
+            * RDTSC_TICK_NS;
     (report, rdtsc_ns, counters)
 }
 
@@ -276,7 +383,7 @@ pub(crate) fn quantum_progress(report: &PagedCpl0SetReport, device_ns: u64) -> E
     }
 }
 
-fn quantum_result(
+pub(crate) fn quantum_result(
     report: PagedCpl0SetReport,
     cpu: usize,
     vcpu: &Vcpu,
@@ -376,6 +483,7 @@ impl LoadedFirmwareBoard {
                 uart,
                 acpi_pm,
                 pit,
+                pit_ioapic_source: self.pit_ioapic_source.clone(),
                 board_source: &mut *self.irq_source,
                 gate: None,
                 rdtsc_clock: linux.then_some(&self.clock),
@@ -392,6 +500,9 @@ impl LoadedFirmwareBoard {
                 ExceptionDeliveryMode::Persistent,
             ),
             fetch_cache,
+            None,
+            None,
+            None,
             None,
         );
 
@@ -441,6 +552,7 @@ pub(crate) struct ThreadQuantumEnv<'a> {
     pub(crate) uart: Uart16550Handle,
     pub(crate) acpi_pm: Option<AcpiPmHandle>,
     pub(crate) pit: Option<Pit8254Handle>,
+    pub(crate) pit_ioapic_source: Option<crate::pit_ioapic_irq_source::PitIoapicIrqSource>,
     pub(crate) stop_on_pit_write: bool,
     pub(crate) nvme: Option<crate::NvmeHandle>,
     pub(crate) uart_irq_source: Option<&'a UartPicIrqSource>,
@@ -499,11 +611,8 @@ impl ThreadQuantumEnv<'_> {
         let pm_ns = self
             .acpi_pm
             .as_ref()
-            .map_or(0, AcpiPmHandle::take_timer_tick_ns);
-        let pit_ns = self
-            .pit
-            .as_ref()
-            .map_or(0, Pit8254Handle::take_port_tick_ns);
+            .map_or(0, super::take_pm_timer_tick_ns);
+        let pit_ns = self.pit.as_ref().map_or(0, super::take_pit_port_tick_ns);
         pm_ns.saturating_add(pit_ns)
     }
 
@@ -518,11 +627,7 @@ impl ThreadQuantumEnv<'_> {
         if let Some(source) = self.uart_ioapic_source {
             source.sample();
         }
-        while self.uart.transfer_holding_to_shift() {
-            if let Some(byte) = self.uart.complete_transmission() {
-                log.push(byte);
-            }
-        }
+        super::pump_uart_bytes(&self.uart, |byte| log.push(byte));
         if let Some(source) = self.uart_irq_source {
             source.sample();
         }
@@ -570,6 +675,9 @@ pub(crate) fn run_vcpu_set_quantum_shared(
         nvme_pending,
         None,
         None,
+        None,
+        None,
+        None,
         |report, vcpu| quantum_result(report.cpu, cpu, vcpu, report.device_ns),
     )
 }
@@ -596,6 +704,9 @@ pub(crate) fn run_shared_set_quantum(
     mut nvme_pending: Option<&mut bool>,
     fetch_cache: Option<&crate::fetch_translation_cache::FetchTranslationCache>,
     on_syscall: Option<&mut dyn FnMut(SyscallEvent)>,
+    cr8: Option<&crate::irq_source::Cr8TprLink<'_>>,
+    turbo: Option<crate::turbo::TurboHook<'_>>,
+    cr0_journal: Option<&crate::cr0_journal::Cr0Journal>,
     report_result: impl FnOnce(
         SetQuantumReport,
         &Vcpu,
@@ -633,6 +744,7 @@ pub(crate) fn run_shared_set_quantum(
             uart: env.uart.clone(),
             acpi_pm: env.acpi_pm.clone(),
             pit: env.pit.clone(),
+            pit_ioapic_source: env.pit_ioapic_source.clone(),
             board_source,
             gate,
             rdtsc_clock: env.rdtsc_clock,
@@ -647,6 +759,9 @@ pub(crate) fn run_shared_set_quantum(
         ExceptionDeliveryMode::Persistent(consecutive_faults),
         fetch_cache,
         on_syscall,
+        cr8,
+        turbo,
+        cr0_journal,
     );
 
     env.pump_uart_transmit();

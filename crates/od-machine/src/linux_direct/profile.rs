@@ -10,7 +10,7 @@ use std::fmt::Arguments;
 
 /// Backs the ISA profile for one vCPU. The caller commits these cells when execution stops,
 /// including on an error after a retired prefix.
-pub(super) struct LinuxVcpuCells {
+pub(crate) struct LinuxVcpuCells {
     is_bsp: bool,
     efer: Cell<u64>,
     star: Cell<u64>,
@@ -30,7 +30,7 @@ pub(super) struct LinuxVcpuCells {
 }
 
 impl LinuxVcpuCells {
-    pub(super) fn from_vcpu(vcpu: &Vcpu) -> Self {
+    pub(crate) fn from_vcpu(vcpu: &Vcpu) -> Self {
         Self {
             is_bsp: vcpu.index == BOOT_VCPU_INDEX,
             efer: Cell::new(vcpu.guest_efer),
@@ -90,7 +90,7 @@ impl LinuxVcpuCells {
         self.syscall_mask.set(syscall_mask);
     }
 
-    pub(super) fn commit(self, vcpu: &mut Vcpu) {
+    pub(crate) fn commit(self, vcpu: &mut Vcpu) {
         vcpu.guest_efer = self.efer.into_inner();
         vcpu.guest_star = self.star.into_inner();
         vcpu.guest_lstar = self.lstar.into_inner();
@@ -109,14 +109,14 @@ impl LinuxVcpuCells {
     }
 }
 
-pub(super) struct LinuxCpl0Profile {
+pub(crate) struct LinuxCpl0Profile {
     members: LinuxCpl0SetMembers,
     user_mode: bool,
     msr: MsrProfile,
 }
 
 impl LinuxCpl0Profile {
-    pub(super) fn new(members: LinuxCpl0SetMembers, user_mode: bool, board_efer: u64) -> Self {
+    pub(crate) fn new(members: LinuxCpl0SetMembers, user_mode: bool, board_efer: u64) -> Self {
         Self {
             members,
             user_mode,
@@ -127,7 +127,7 @@ impl LinuxCpl0Profile {
 
     /// Bind the instruction set to one vCPU and, when enabled, the board's PCI address latch.
     /// The member callback records the selections for the LinuxDirect report.
-    pub(super) fn bind<'a>(
+    pub(crate) fn bind<'a>(
         &'a self,
         cpu: &'a LinuxVcpuCells,
         pci_config: &'a Cell<u32>,

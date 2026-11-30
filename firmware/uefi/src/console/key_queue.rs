@@ -217,7 +217,10 @@ mod tests {
     #[test]
     fn set_state_accepts_only_valid_requests_without_exposed_state() {
         use toggle_state::{CAPS_LOCK, KEY_STATE_EXPOSED, NUM_LOCK, SCROLL_LOCK, VALID};
-        assert_eq!(locks_of_set_state(VALID | CAPS_LOCK | NUM_LOCK), Ok(CAPS_LOCK | NUM_LOCK));
+        assert_eq!(
+            locks_of_set_state(VALID | CAPS_LOCK | NUM_LOCK),
+            Ok(CAPS_LOCK | NUM_LOCK)
+        );
         assert_eq!(locks_of_set_state(VALID), Ok(0));
         assert_eq!(locks_of_set_state(CAPS_LOCK), Err(SetStateError::NotValid));
         assert_eq!(locks_of_set_state(0), Err(SetStateError::NotValid));

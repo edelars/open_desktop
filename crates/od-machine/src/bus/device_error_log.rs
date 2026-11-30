@@ -62,6 +62,7 @@ pub struct DeviceErrorKey {
 /// One group of absorbed accesses.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeviceErrorGroup {
+    pub vcpu: usize,
     pub key: DeviceErrorKey,
     /// The first port or the guest-physical start of the binding the access hit; `None` when no
     /// device was reached.
@@ -103,6 +104,7 @@ pub struct DeviceErrorLogReport {
 /// The instruction a refused access belongs to, given by the general step of the set loop.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct DeviceErrorContext {
+    pub(crate) vcpu: usize,
     pub(crate) rip: u64,
     pub(crate) cpl: u8,
     /// Instructions retired in this set-loop call before the instruction (the board adds the
@@ -131,7 +133,7 @@ struct LogState {
     group_limit: usize,
     events: u64,
     groups: Vec<DeviceErrorGroup>,
-    index: HashMap<DeviceErrorKey, usize>,
+    index: HashMap<(usize, DeviceErrorKey), usize>,
     stopped: Option<DeviceErrorLogStop>,
 }
 
@@ -173,7 +175,11 @@ impl DeviceErrorLog {
             state.stopped = Some(DeviceErrorLogStop::EventLimit);
             return false;
         }
-        match state.index.get(&access.key).copied() {
+        match state
+            .index
+            .get(&(context.vcpu, access.key.clone()))
+            .copied()
+        {
             Some(position) => {
                 let group = &mut state.groups[position];
                 group.count += 1;
@@ -185,8 +191,11 @@ impl DeviceErrorLog {
                     return false;
                 }
                 let position = state.groups.len();
-                state.index.insert(access.key.clone(), position);
+                state
+                    .index
+                    .insert((context.vcpu, access.key.clone()), position);
                 state.groups.push(DeviceErrorGroup {
+                    vcpu: context.vcpu,
                     key: access.key,
                     region_base: access.region_base,
                     count: 1,
@@ -254,10 +263,30 @@ mod tests {
 
     fn at(rip: u64, retired_in_call: u64) -> DeviceErrorContext {
         DeviceErrorContext {
+            vcpu: 0,
             rip,
             cpl: 0,
             retired_in_call,
         }
+    }
+
+    #[test]
+    fn groups_are_separate_for_each_vcpu() {
+        let log = DeviceErrorLog::new(10, 4);
+        let access = access(0x21, DeviceErrorDirection::Read, None);
+        let mut context = at(0x10, 0);
+        assert!(log.absorb(access.clone(), context));
+        context.vcpu = 1;
+        assert!(log.absorb(access, context));
+        let report = log.report();
+        assert_eq!(
+            report
+                .groups
+                .iter()
+                .map(|group| group.vcpu)
+                .collect::<Vec<_>>(),
+            [0, 1]
+        );
     }
 
     #[test]

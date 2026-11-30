@@ -1,6 +1,6 @@
 # Контракт нескольких процессоров (SMP)
 
-**Статус:** документный контракт S6-03 принят после независимого архитектурного ревью `gpt-6.1-sol/high`. Плата с N LAPIC (S6-11), IPI/NMI/INIT/SIPI (S6-12a–S6-13) и планировщик чередования (S6-15, к Linux-циклу не подключён) реализованы; AP исполняется в legacy-режиме от SIPI до long mode (S6-16c, планировщик в цикл Linux не подключён; probe — S6-16e). Контракт описывает первый SMP target; отмеченные ниже границы остаются открытыми до зависимых задач.
+**Исторический статус S6-03/S6-16:** документный контракт S6-03 принят после независимого архитектурного ревью `gpt-6.1-sol/high`. Плата с N LAPIC (S6-11), IPI/NMI/INIT/SIPI (S6-12a–S6-13) и планировщик чередования (S6-15, к Linux-циклу не подключён) реализованы; AP исполняется в legacy-режиме от SIPI до long mode (S6-16c, планировщик в цикл Linux не подключён; probe — S6-16e). Контракт описывает первый SMP target; отмеченные ниже границы остаются открытыми до зависимых задач.
 
 Связанные документы: [план этапа 6](../plans/STAGE_6.md#s6-03-описать-контракт-нескольких-процессоров), [отчёт этапа 6](../reports/STAGE_6_REPORT.md), [CPU contract](CPU_CONTRACT.md), [контракт машины](MACHINE_CONTRACT.md), [профиль виртуальной платы](VIRTUAL_BOARD.md), [модель памяти](MEMORY_MODEL.md), [вход в прошивку](FIRMWARE_BOOT.md).
 
@@ -19,7 +19,9 @@ ACPI — Specification 6.6: §5.2.12.2 (Processor Local APIC structures), §5.2.
 - Для `N > 1` CPUID.1 EBX сообщает `N` в поле logical processor count и ID текущего vCPU в поле initial APIC ID. CPUID topology leaves `0x0b`, `0x1f`, `0x80000026` в reference CPU profile отсутствуют.
 - **Ограничение topology:** guest vendor `OpenDesktop ` не распознаётся vendor switch Linux 7.0.0-38.38 `topology_common.c`. Linux читает из CPUID.1 EBX начальный APIC ID и count shift, но не запускает известный legacy или extended topology parser; topology domains остаются defaults для одного logical CPU с нулевыми shifts. Поэтому CPUID/MADT/`cpu_count` должны согласовываться, но package/core classification Linux для N=2/4 этим source path не доказана. Решение по topology domains принадлежит S6-18.
 - MADT содержит ровно `N` enabled Processor Local APIC entries, по одной на UID/APIC ID `0…N−1`. DSDT содержит matching processor device objects (`_HID=ACPI0007`, `_UID` равен MADT UID). Публикация MP Wakeup type `0x10` противоречит выбранному INIT/SIPI handoff.
-- Платы и firmware передают одно и то же `N`. Firmware handoff block v1.0 сейчас нормативно требует `cpu_count=1`; переход к `N>1` — отдельное согласованное изменение S7-02, здесь он отмечен как зависимость, но не изменяется.
+- Платы и firmware передают одно и то же `N`. На пути Windows при N > 1 handoff v1.17 передаёт `cpu_count = N`; для N = 1 сохраняется прежний minor. Firmware валидирует N и публикует соответствующие MADT/DSDT и SMBIOS; AP остаются в `WaitForSipi`. См. [FIRMWARE_BOOT](FIRMWARE_BOOT.md) и [ACPI_SMBIOS_TABLES](ACPI_SMBIOS_TABLES.md).
+
+**Путь Windows M1a (локально реализован).** Профиль CPUID Windows для N > 1 задаёт HTT, число логических CPU и APIC ID в leaf 1, в leaf 4 — N ядер; листья 0xB/0x1F не вводятся. Один пакет, N ядер, один поток на ядро; профиль установлен до legacy AP и одинаков по семантике в long mode. Чередование двух vCPU с отдельными turbo-движками проверено синтетической фикстурой INIT/SIPI, LOCK ADD и двусторонними Fixed IPI. Прогоны Windows с двумя vCPU и параллельный turbo не подтверждены; N > 2 — только диагностика. [ADR-0024](../decisions/ADR-0024-windows-smp-turbo.md); [ISSUE-742](../KNOWN_ISSUES.md#issue-742).
 
 ## 3. Состояния vCPU и переходы
 

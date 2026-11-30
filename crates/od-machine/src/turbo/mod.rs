@@ -123,6 +123,8 @@ const EMPTY_TLB: TlbEntry = TlbEntry {
 pub(crate) struct TlbView {
     pub rtlb: *const TlbEntry,
     pub wtlb: *const TlbEntry,
+    /// The vCPU whose pending watch journal gates direct accesses through this view.
+    pub engine_index: usize,
     /// The paging of the active context (the TLBs hold translations of it alone).
     pub paging: Option<Long64ProbeConfig>,
     /// The page privilege of the accesses that filled the TLBs of the active context: `Ring3`
@@ -312,6 +314,8 @@ pub(crate) struct TurboCtx {
     /// has the member, 0 otherwise; set by each run.
     pub cr8: usize, // 200
     pub cr8_helper: usize, // 208
+    /// The current engine's journal bit, checked after INVLPG retires.
+    pub watch_pending: usize, // 216
 }
 
 pub(crate) const CTX_BUDGET: u32 = 0;
@@ -335,6 +339,7 @@ pub(crate) const CTX_CMP_A: u32 = 184;
 pub(crate) const CTX_CMP_B: u32 = 192;
 pub(crate) const CTX_CR8: u32 = 200;
 pub(crate) const CTX_CR8_HELPER: u32 = 208;
+pub(crate) const CTX_WATCH_PENDING: u32 = 216;
 // S7-32: the fields generated code reaches by these offsets are where the offsets say.
 const _: () = assert!(std::mem::offset_of!(TurboCtx, xmm) == CTX_XMM as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, cmps_helper) == CTX_CMPS_HELPER as usize);
@@ -342,6 +347,7 @@ const _: () = assert!(std::mem::offset_of!(TurboCtx, cmp_a) == CTX_CMP_A as usiz
 const _: () = assert!(std::mem::offset_of!(TurboCtx, cmp_b) == CTX_CMP_B as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, cr8) == CTX_CR8 as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, cr8_helper) == CTX_CR8_HELPER as usize);
+const _: () = assert!(std::mem::offset_of!(TurboCtx, watch_pending) == CTX_WATCH_PENDING as usize);
 
 /// The code mode of a run: which generated code the engine may run (ADR-0023 decision 7). It is a
 /// key of the code cache (`blocks`, `singles`, `crossings`), computed once per run by the set loop
@@ -586,6 +592,102 @@ pub(crate) fn test_arena() -> Option<Box<dyn ExecutableArena>> {
     }
 }
 
+/// Test-only sibling arenas backed by disjoint slices of one executable mapping. Production
+/// arenas come from `od_host::JitArena::split`; this fixture lets board wiring tests exercise the
+/// same distinct-base contract without making `od-machine` depend on its host owner crate.
+#[cfg(test)]
+pub(crate) fn test_arena_parts(parts: usize) -> Option<Vec<Box<dyn ExecutableArena>>> {
+    test_arena_parts_sized(parts, 16 << 20)
+}
+
+#[cfg(test)]
+pub(crate) fn test_arena_parts_sized(
+    parts: usize,
+    part_len: usize,
+) -> Option<Vec<Box<dyn ExecutableArena>>> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        use std::ffi::c_void;
+        unsafe extern "C" {
+            fn mmap(
+                addr: *mut c_void,
+                len: usize,
+                prot: i32,
+                flags: i32,
+                fd: i32,
+                off: i64,
+            ) -> *mut c_void;
+            fn pthread_jit_write_protect_np(enabled: i32);
+            fn sys_icache_invalidate(start: *mut c_void, len: usize);
+        }
+        struct TestArenaPart {
+            base: usize,
+            len: usize,
+        }
+        // SAFETY: each value owns a disjoint slice of one mapping; slices never move or overlap.
+        unsafe impl Send for TestArenaPart {}
+        impl ExecutableArena for TestArenaPart {
+            fn base(&self) -> usize {
+                self.base
+            }
+            fn len(&self) -> usize {
+                self.len
+            }
+            fn write(&mut self, at: usize, words: &[u32]) {
+                let bytes = words.len() * 4;
+                assert!(at >= self.base && at + bytes <= self.base + self.len);
+                // SAFETY: inside this part's private test MAP_JIT slice; write protection is
+                // lifted only on the current thread while copying the supplied instruction words.
+                unsafe {
+                    pthread_jit_write_protect_np(0);
+                    std::ptr::copy_nonoverlapping(
+                        words.as_ptr().cast::<u8>(),
+                        at as *mut u8,
+                        bytes,
+                    );
+                    pthread_jit_write_protect_np(1);
+                    sys_icache_invalidate(at as *mut c_void, bytes);
+                }
+            }
+        }
+
+        assert!(parts > 0);
+        let Some(mapping_len) = part_len.checked_mul(parts) else {
+            return None;
+        };
+        // SAFETY: one private test MAP_JIT mapping, divided into non-overlapping fixed slices.
+        let raw = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                mapping_len,
+                7,
+                0x0002 | 0x1000 | 0x0800,
+                -1,
+                0,
+            )
+        };
+        if raw as isize == -1 || raw.is_null() {
+            return None;
+        }
+        let base = raw as usize;
+        Some(
+            (0..parts)
+                .map(|index| {
+                    Box::new(TestArenaPart {
+                        base: base + index * part_len,
+                        len: part_len,
+                    }) as Box<dyn ExecutableArena>
+                })
+                .collect(),
+        )
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    {
+        let _ = (parts, part_len);
+        None
+    }
+}
+
 /// Offsets inside `LongModeState`.
 #[derive(Clone, Copy)]
 pub(crate) struct StateOffsets {
@@ -627,6 +729,8 @@ pub(crate) struct TurboOutcome {
 
 /// The engine: code cache, lookup table, TLBs and watches.
 pub(crate) struct TurboEngine {
+    /// The vCPU whose page-watch bits and write journal this engine owns.
+    engine_index: usize,
     arena: CodeArena,
     entry: usize,
     exit_common: usize,
@@ -699,6 +803,8 @@ unsafe impl Send for TurboEngine {}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TurboStats {
+    /// Coalesced peer watch revocations drained by this engine.
+    pub revocations_drained: u64,
     pub runs: u64,
     pub retired: u64,
     pub compiled_blocks: u64,
@@ -754,6 +860,58 @@ pub struct TurboStats {
     pub block_reinstalls: u64,
 }
 
+impl TurboStats {
+    pub(crate) fn add_assign(&mut self, other: &Self) {
+        self.revocations_drained = self
+            .revocations_drained
+            .saturating_add(other.revocations_drained);
+        self.runs = self.runs.saturating_add(other.runs);
+        self.retired = self.retired.saturating_add(other.retired);
+        self.compiled_blocks = self.compiled_blocks.saturating_add(other.compiled_blocks);
+        self.compiled_instructions = self
+            .compiled_instructions
+            .saturating_add(other.compiled_instructions);
+        self.slow_exits = self.slow_exits.saturating_add(other.slow_exits);
+        self.lookups = self.lookups.saturating_add(other.lookups);
+        self.tlb_fills = self.tlb_fills.saturating_add(other.tlb_fills);
+        self.tlb_fallbacks = self.tlb_fallbacks.saturating_add(other.tlb_fallbacks);
+        self.flushes = self.flushes.saturating_add(other.flushes);
+        self.code_invalidations = self
+            .code_invalidations
+            .saturating_add(other.code_invalidations);
+        self.general_steps = self.general_steps.saturating_add(other.general_steps);
+        self.code_writes = self.code_writes.saturating_add(other.code_writes);
+        self.leaf_drops = self.leaf_drops.saturating_add(other.leaf_drops);
+        self.slot_switches = self.slot_switches.saturating_add(other.slot_switches);
+        self.slot_misses = self.slot_misses.saturating_add(other.slot_misses);
+        self.singles = self.singles.saturating_add(other.singles);
+        self.rep_calls = self.rep_calls.saturating_add(other.rep_calls);
+        self.rep_pages = self.rep_pages.saturating_add(other.rep_pages);
+        self.rdtsc_calls = self.rdtsc_calls.saturating_add(other.rdtsc_calls);
+        self.fast_transitions = self.fast_transitions.saturating_add(other.fast_transitions);
+        self.helper_reads = self.helper_reads.saturating_add(other.helper_reads);
+        self.helper_writes = self.helper_writes.saturating_add(other.helper_writes);
+        self.mmio_accesses = self.mmio_accesses.saturating_add(other.mmio_accesses);
+        self.rom_reads = self.rom_reads.saturating_add(other.rom_reads);
+        self.cmps_calls = self.cmps_calls.saturating_add(other.cmps_calls);
+        self.cpl3_runs = self.cpl3_runs.saturating_add(other.cpl3_runs);
+        self.cpl3_retired = self.cpl3_retired.saturating_add(other.cpl3_retired);
+        self.wtlb_flushes_tables = self
+            .wtlb_flushes_tables
+            .saturating_add(other.wtlb_flushes_tables);
+        self.wtlb_flushes_code = self
+            .wtlb_flushes_code
+            .saturating_add(other.wtlb_flushes_code);
+        self.flushes_upper = self.flushes_upper.saturating_add(other.flushes_upper);
+        self.flushes_overflow = self.flushes_overflow.saturating_add(other.flushes_overflow);
+        self.code_drops = self.code_drops.saturating_add(other.code_drops);
+        self.code_drops_nospace = self
+            .code_drops_nospace
+            .saturating_add(other.code_drops_nospace);
+        self.block_reinstalls = self.block_reinstalls.saturating_add(other.block_reinstalls);
+    }
+}
+
 /// S7-32 J1-0: why the write TLBs of every context are emptied (the counters of [`TurboStats`]).
 #[derive(Clone, Copy)]
 enum WtlbFlush {
@@ -764,9 +922,22 @@ enum WtlbFlush {
 }
 
 impl TurboEngine {
+    #[cfg(test)]
+    pub(crate) fn arena_base_for_test(&self) -> usize {
+        self.arena.base
+    }
+
     /// An engine generating code into `arena`; `None` on a host whose code the engine does not
     /// emit (it emits AArch64 only) or for an arena it cannot use.
     pub(crate) fn new(arena: Box<dyn ExecutableArena>) -> Option<Box<Self>> {
+        Self::new_for_vcpu(0, arena)
+    }
+
+    /// An engine generating code into the part assigned to vCPU `engine_index`.
+    pub(crate) fn new_for_vcpu(
+        engine_index: usize,
+        arena: Box<dyn ExecutableArena>,
+    ) -> Option<Box<Self>> {
         if !cfg!(target_arch = "aarch64") {
             return None;
         }
@@ -823,8 +994,10 @@ impl TurboEngine {
             cmp_b: 0,
             cr8: 0,
             cr8_helper: cr8_helper as *const () as usize,
+            watch_pending: 0,
         });
         let mut engine = Box::new(Self {
+            engine_index,
             arena,
             entry: 0,
             exit_common: 0,
@@ -842,6 +1015,7 @@ impl TurboEngine {
             view: Box::new(TlbView {
                 rtlb: std::ptr::null(),
                 wtlb: std::ptr::null(),
+                engine_index,
                 paging: None,
                 privilege: PrivilegeLevel::Ring0,
             }),
@@ -973,7 +1147,11 @@ impl TurboEngine {
     pub(crate) fn flush_translations(&mut self, ram: &PhysicalMemory) {
         self.stats.flushes += 1;
         for &frame in self.pt_frames.keys() {
-            ram.set_table_watch(GuestPhysicalAddress::new(frame << 12), false);
+            ram.set_table_watch_for(
+                self.engine_index,
+                GuestPhysicalAddress::new(frame << 12),
+                false,
+            );
         }
         self.rtlb.fill(EMPTY_TLB);
         self.wtlb.fill(EMPTY_TLB);
@@ -1006,7 +1184,11 @@ impl TurboEngine {
                     }
                 }
                 self.pt_frames.remove(&frame);
-                ram.set_table_watch(GuestPhysicalAddress::new(frame << 12), false);
+                ram.set_table_watch_for(
+                    self.engine_index,
+                    GuestPhysicalAddress::new(frame << 12),
+                    false,
+                );
             }
         }
     }
@@ -1079,7 +1261,11 @@ impl TurboEngine {
             let levels = self.pt_frames.entry(frame).or_insert(0);
             if *levels == 0 {
                 new = true;
-                ram.set_table_watch(GuestPhysicalAddress::new(frame << 12), true);
+                ram.set_table_watch_for(
+                    self.engine_index,
+                    GuestPhysicalAddress::new(frame << 12),
+                    true,
+                );
             }
             *levels |= bit;
             leaf = frame;
@@ -1185,14 +1371,25 @@ impl TurboEngine {
                 self.drop_lookup_of(rip, page);
             }
         }
-        ram.set_code_watch(GuestPhysicalAddress::new(page << 12), false);
+        ram.set_code_watch_for(
+            self.engine_index,
+            GuestPhysicalAddress::new(page << 12),
+            false,
+        );
     }
 
     /// Writes `PhysicalMemory` logged to watched pages since the last call (by the general step,
     /// devices, DMA, any run without the engine): drop the translations through written table
     /// frames and the blocks of written code.
     pub(crate) fn drain_code_watch(&mut self, ram: &PhysicalMemory) {
-        if let Some((ranges, overflowed)) = ram.take_code_watch_hits() {
+        if ram.take_code_watch_revocations(self.engine_index) {
+            self.stats.revocations_drained += 1;
+            // A peer began watching a page after this engine may have installed a stale write
+            // translation. Interleaved turns drain this coalesced signal without waiting at the
+            // next run; flushing all write translations makes page identities unnecessary.
+            self.flush_write_tlb(WtlbFlush::Code);
+        }
+        if let Some((ranges, overflowed)) = ram.take_code_watch_hits_for(self.engine_index) {
             if overflowed {
                 // More writes than the log keeps: what they changed is unknown, start over.
                 self.stats.flushes_overflow += 1;
@@ -1283,7 +1480,11 @@ impl TurboEngine {
         self.slow_insns.clear();
         self.page_extras.clear();
         for page in self.code_pages.keys() {
-            ram.set_code_watch(GuestPhysicalAddress::new(page << 12), false);
+            ram.set_code_watch_for(
+                self.engine_index,
+                GuestPhysicalAddress::new(page << 12),
+                false,
+            );
         }
         self.code_pages.clear();
         self.slow_decode = None;
@@ -1294,7 +1495,7 @@ impl TurboEngine {
     /// without passing through the engine (a platform reset, a restored snapshot).
     pub(crate) fn reset(&mut self, ram: &PhysicalMemory) {
         // Writes logged before the reset concern code that is dropped below.
-        let _ = ram.take_code_watch_hits();
+        let _ = ram.take_code_watch_hits_for(self.engine_index);
         self.drop_code(ram);
         self.flush_translations(ram);
         for slot in &mut self.slots {
@@ -1381,8 +1582,11 @@ impl TurboEngine {
         self.pending_decodes.clear();
         let compiled = jit::compile(self, rip, page, host_page as *const u8, env.context, mode);
         self.keep_decodes(page);
-        if !matches!(compiled, jit::Compiled::NoSpace) && !env.ram.code_watch(physical) {
-            env.ram.set_code_watch(physical, true);
+        if !matches!(compiled, jit::Compiled::NoSpace)
+            && !env.ram.code_watch_for(self.engine_index, physical)
+        {
+            env.ram
+                .set_code_watch_for(self.engine_index, physical, true);
             // No write entry may point at a page with code.
             self.flush_write_tlb(WtlbFlush::Code);
         }
@@ -1397,8 +1601,9 @@ impl TurboEngine {
                     .entry(page)
                     .or_default()
                     .push((rip, page, mode));
-                if !env.ram.code_watch(physical) {
-                    env.ram.set_code_watch(physical, true);
+                if !env.ram.code_watch_for(self.engine_index, physical) {
+                    env.ram
+                        .set_code_watch_for(self.engine_index, physical, true);
                     // No write entry may point at a code page.
                     self.flush_write_tlb(WtlbFlush::Code);
                 }
@@ -1469,8 +1674,9 @@ impl TurboEngine {
             None,
         );
         self.keep_decodes(page);
-        if !env.ram.code_watch(physical) {
-            env.ram.set_code_watch(physical, true);
+        if !env.ram.code_watch_for(self.engine_index, physical) {
+            env.ram
+                .set_code_watch_for(self.engine_index, physical, true);
             self.flush_write_tlb(WtlbFlush::Code);
         }
         match compiled {
@@ -1480,8 +1686,9 @@ impl TurboEngine {
                     .insert((rip, page, mode), BlockInfo { code, page });
                 self.page_extras.entry(page).or_default().push(rip);
                 self.code_pages.entry(page).or_default();
-                if !env.ram.code_watch(physical) {
-                    env.ram.set_code_watch(physical, true);
+                if !env.ram.code_watch_for(self.engine_index, physical) {
+                    env.ram
+                        .set_code_watch_for(self.engine_index, physical, true);
                     self.flush_write_tlb(WtlbFlush::Code);
                 }
                 Some(code)
@@ -1572,8 +1779,8 @@ impl TurboEngine {
             if !keys.contains(&(rip, page, mode)) {
                 keys.push((rip, page, mode));
             }
-            if !env.ram.code_watch(phys) {
-                env.ram.set_code_watch(phys, true);
+            if !env.ram.code_watch_for(self.engine_index, phys) {
+                env.ram.set_code_watch_for(self.engine_index, phys, true);
             }
         }
         self.flush_write_tlb(WtlbFlush::Code);
@@ -1595,6 +1802,7 @@ impl TurboEngine {
     fn sync_view(&mut self) {
         self.view.rtlb = self.rtlb.as_ptr();
         self.view.wtlb = self.wtlb.as_ptr();
+        self.view.engine_index = self.engine_index;
         self.view.paging = self.paging_key.map(|key| key.paging);
         // Without a key the view has no paging and answers nothing.
         self.view.privilege = match self.paging_key {
@@ -1636,7 +1844,11 @@ impl TurboEngine {
 
     /// The statistics of the engine as text, then the profile of the slow exits when it is on.
     pub(crate) fn report(&self) -> String {
-        let mut text = format!("{:?}", self.stats);
+        let mut text = format!("{:?}", self.stats).replacen(
+            &format!("revocations_drained: {}, ", self.stats.revocations_drained),
+            "",
+            1,
+        );
         if let Some(profile) = self.profile.as_deref() {
             text.push('\n');
             text.push_str(&profile.report(40));
@@ -1732,6 +1944,7 @@ impl TurboEngine {
         self.ctx.defined = *rflags_defined & ARITH;
         self.ctx.budget = budget.min(i64::MAX as u64) as i64;
         self.ctx.env = (env as *mut RunEnv<'_>).cast();
+        self.ctx.watch_pending = env.ram.watch_pending_cell(self.engine_index) as usize;
         let known = |selector: Option<u16>| selector.map_or(0, |value| u32::from(value) | 1 << 16);
         self.ctx.selectors = [
             known(Some(state.es_selector)),
@@ -1950,7 +2163,11 @@ impl TurboEngine {
         if new_tables {
             self.flush_write_tlb(WtlbFlush::Tables);
         }
-        if write && (self.pt_frames.contains_key(&page) || self.code_bytes.contains_key(&page)) {
+        if write
+            && (self.pt_frames.contains_key(&page)
+                || self.code_bytes.contains_key(&page)
+                || ram.code_watch_any(GuestPhysicalAddress::new(page << 12)))
+        {
             return;
         }
         let linear_page = address >> 12;
@@ -2004,7 +2221,7 @@ impl TurboEngine {
         }
         if write
             && (self.pt_frames.contains_key(&page)
-                || ram.code_watch(physical)
+                || ram.code_watch_any(physical)
                 || self.code_bytes.contains_key(&page))
         {
             return;
@@ -2086,6 +2303,9 @@ unsafe extern "C" fn mem_helper(
         if op & OP_ATOMIC != 0 {
             if engine.pt_frames.contains_key(&page)
                 || engine.code_bytes.contains_key(&page)
+                || env
+                    .ram
+                    .code_watch_any(GuestPhysicalAddress::new(page << 12))
                 || walk
                     .tables
                     .iter()
@@ -2112,6 +2332,9 @@ unsafe extern "C" fn mem_helper(
         if write {
             if engine.pt_frames.contains_key(&page)
                 || engine.overlaps_code(page, walk.physical & 0xfff, size)
+                || env
+                    .ram
+                    .code_watch_any(GuestPhysicalAddress::new(page << 12))
                 || walk
                     .tables
                     .iter()
@@ -2132,6 +2355,8 @@ unsafe extern "C" fn mem_helper(
                     _ => host.cast::<u64>().write_unaligned(value),
                 }
             }
+            env.ram
+                .note_turbo_write(GuestPhysicalAddress::new(walk.physical), size);
             engine.fill_fast(env.ram, address, &walk, true);
             return HelperResult {
                 value: 0,
@@ -2656,6 +2881,12 @@ unsafe fn rep_run(
     let mut code_writes: Vec<(u64, u64, u64)> = Vec::new(); // (frame, start, end) in the page
     for chunk in &chunks {
         let frame = walks[chunk.dst].1.physical >> 12;
+        if env
+            .ram
+            .code_watch_any(GuestPhysicalAddress::new(frame << 12))
+        {
+            return 1;
+        }
         if tables.contains(&frame) {
             return 1;
         }
@@ -2681,7 +2912,9 @@ unsafe fn rep_run(
         let bytes = (chunk.count * size) as usize;
         let frame = dst_walk.physical >> 12;
         if engine.code_bytes.contains_key(&frame)
-            || env.ram.code_watch(GuestPhysicalAddress::new(frame << 12))
+            || env
+                .ram
+                .code_watch_any(GuestPhysicalAddress::new(frame << 12))
         {
             code_writes.push((frame, d & 0xfff, (d & 0xfff) + bytes as u64));
         }
@@ -2734,6 +2967,10 @@ unsafe fn rep_run(
                 }
             }
         }
+        env.ram.note_turbo_write(
+            GuestPhysicalAddress::new((frame << 12) | (d & 0xfff)),
+            bytes as u64,
+        );
         i += chunk.count;
     }
     state.gpr[Register::Rsi as usize] = if movs {

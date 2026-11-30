@@ -764,6 +764,206 @@ mod tests {
         code
     }
 
+    fn lock_add_loop(cell: u64, count: u32) -> Vec<u8> {
+        let mut code = fixture::mov_ebx(cell as u32);
+        code.extend(fixture::imm(&[0xB9], count)); // mov ecx, count
+        code.extend([0xF0, 0x83, 0x03, 0x01]); // lock add dword ptr [rbx], 1
+        code.extend([0xFF, 0xC9, 0x75, 0xF8]); // dec ecx; jnz lock add
+        code
+    }
+
+    fn windows_smp_bsp_program() -> Vec<u8> {
+        let mut code = fixture::enable_lapic();
+        code.extend(fixture::mov_eax(1 << 24)); // ICR_HIGH: APIC ID 1
+        code.extend(fixture::imm(&[0x89, 0x83], 0x310));
+        code.extend(fixture::mov_eax(INIT_ASSERT));
+        code.extend(fixture::store_eax(0x300));
+        code.extend(fixture::mov_eax(sipi(SIPI_VECTOR)));
+        code.extend(fixture::store_eax(0x300));
+        code.extend(fixture::store_eax(0x300)); // second SIPI is harmless after start
+        code.extend(fixture::imm(&[0xB9], fixture::FLAG as u32));
+        code.extend([0x8B, 0x01, 0x85, 0xC0, 0x74, 0xFA]); // wait for AP long mode
+        code.extend(lock_add_loop(fixture::DATA, 100));
+        code.extend(fixture::mov_ebx(LOCAL_APIC_MMIO_BASE as u32));
+        code.extend(fixture::send_ipi_from_ebx(fixture::TO_AP, 1));
+        code.extend(fixture::HLT_LOOP);
+        code
+    }
+
+    fn windows_smp_ap_program() -> Vec<u8> {
+        let mut code = fixture::enable_lapic();
+        code.extend(lock_add_loop(fixture::DATA, 100));
+        code.extend(fixture::imm(&[0xB9], fixture::FLAG as u32));
+        code.extend(fixture::mov_eax(1));
+        code.extend([0x89, 0x01]); // publish AP long-mode readiness
+        code.push(0xFB); // sti
+        code.extend(fixture::HLT_LOOP);
+        code
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct WindowsSmpOutcome {
+        finished: Finished,
+        counters: Vec<crate::smp_scheduler::VcpuCounters>,
+        retired: u64,
+        vcpus: Vec<crate::vcpu::Vcpu>,
+        shared_counter: u32,
+        ipis_to_bsp: u32,
+        ipis_to_ap: u32,
+        now_ns: u64,
+        vectors_clear: bool,
+    }
+
+    fn run_windows_smp_probe(turbo: bool) -> Option<WindowsSmpOutcome> {
+        const IDT_AP: u64 = 0xE000;
+        const PD_L: u64 = 0xC000;
+        const PT_L: u64 = 0xD000;
+        let mut board = board();
+        board.set_cpuid_profile(CpuidProfile::OdX8664V2Windows);
+        board.bus_mut().enable_apic_mmio_windows();
+        fixture::system(&mut board, true);
+        let cr3_bsp = fixture::tables(&mut board, fixture::TABLES_0, 0x60_0000, 0);
+        fixture::patch(&mut board, fixture::CODE_0, &windows_smp_bsp_program());
+        fixture::install(
+            &mut board,
+            0,
+            fixture::long_state(fixture::CODE_0, fixture::STACK_0, cr3_bsp, true),
+            0xD01,
+        );
+        let mut idtr = vec![0xFF, 0x0F];
+        idtr.extend(le32(IDT_AP as u32));
+        fixture::patch(&mut board, IDTR_AT, &idtr);
+        fixture::idt(&mut board, IDT_AP, 0x10);
+        fixture::patch(&mut board, LONG_AT, &windows_smp_ap_program());
+        fixture::patch(&mut board, PDPT + 3 * 8, &(PD_L | 3).to_le_bytes());
+        fixture::patch(&mut board, PD_L + 0x1F7 * 8, &(PT_L | 3).to_le_bytes());
+        fixture::patch(
+            &mut board,
+            PT_L,
+            &(LOCAL_APIC_MMIO_BASE | 0x13).to_le_bytes(),
+        );
+        if turbo {
+            let Some(arenas) = crate::turbo::test_arena_parts(2) else {
+                assert!(
+                    !cfg!(all(target_os = "macos", target_arch = "aarch64")),
+                    "the test host must provide two MAP_JIT parts"
+                );
+                return None;
+            };
+            if !board.enable_turbo_parts(arenas) {
+                assert!(
+                    !cfg!(all(target_os = "macos", target_arch = "aarch64")),
+                    "the test host must construct one turbo engine per vCPU"
+                );
+                return None;
+            }
+        } else {
+            board.disable_turbo();
+        }
+        let (finished, counters, retired, _, long_mode_ns, observations) =
+            crate::firmware_board::windows_quantum::run_windows_interleaved(&mut board, 100_000)
+                .unwrap();
+        assert_eq!(finished, Finished::AllIdle);
+        let sipi = counters[1].first_sipi_ns.expect("AP accepted SIPI");
+        let long_mode = long_mode_ns[1].expect("AP entered long mode");
+        assert!(sipi <= long_mode && long_mode <= board.clock().now_ns());
+        assert!(counters[0].halts >= 1);
+        assert!(counters[1].halts >= 1);
+        let bsp_ipi = board.local_apic_of(0).unwrap().ipi_counts();
+        let ap_ipi = board.local_apic_of(1).unwrap().ipi_counts();
+        assert_eq!((bsp_ipi.0[0], ap_ipi.1[0]), (3, 3));
+        assert_eq!((ap_ipi.0[0], bsp_ipi.1[0]), (3, 3));
+        assert!(observations.irq.irqs_delivered >= 6);
+        let vectors_clear = (0..2).all(|cpu| {
+            [fixture::TO_AP, fixture::TO_BSP].into_iter().all(|vector| {
+                board.local_apic_of(cpu).unwrap().vector_state(vector) == (false, false)
+            })
+        });
+        if turbo {
+            for cpu in 0..2 {
+                let stats = board.turbo_engine_for(cpu).unwrap().stats;
+                assert!(stats.runs > 0, "vCPU {cpu} turbo engine did not run");
+                assert!(stats.compiled_blocks > 0, "vCPU {cpu} did not compile code");
+            }
+        }
+        Some(WindowsSmpOutcome {
+            finished,
+            counters,
+            retired,
+            vcpus: (0..2).map(|cpu| board.vcpu(cpu).unwrap().clone()).collect(),
+            shared_counter: fixture::dword(&mut board, fixture::DATA),
+            ipis_to_bsp: fixture::dword(&mut board, fixture::COUNTER_0),
+            ipis_to_ap: fixture::dword(&mut board, fixture::COUNTER_1),
+            now_ns: board.clock().now_ns(),
+            vectors_clear,
+        })
+    }
+
+    #[test]
+    fn windows_interleaved_turbo_starts_ap_and_shares_lock_add_with_fixed_ipis() {
+        let Some(turbo_first) = run_windows_smp_probe(true) else {
+            return;
+        };
+        let Some(turbo_second) = run_windows_smp_probe(true) else {
+            return;
+        };
+        let Some(interpreter) = run_windows_smp_probe(false) else {
+            unreachable!();
+        };
+        assert_eq!(turbo_first, turbo_second, "two turbo runs must match");
+        assert_eq!(turbo_first, interpreter, "turbo and interpreter must match");
+        assert_eq!(turbo_first.shared_counter, 200);
+        assert!(
+            turbo_first.vectors_clear,
+            "Fixed IPI vectors must be consumed"
+        );
+        assert_eq!(turbo_first.vcpus[0].activity(), CpuActivity::Halted);
+        assert_eq!(turbo_first.vcpus[1].activity(), CpuActivity::Halted);
+        assert_eq!(
+            turbo_first.vcpus[1].cpuid,
+            VcpuCpuid::new(CpuidProfile::OdX8664V2Windows, 1, 2),
+            "the AP legacy trampoline uses the Windows CPUID topology"
+        );
+        assert_eq!(
+            turbo_first.vcpus[0].state.cr3,
+            Some(fixture::TABLES_0),
+            "the BSP must retain its own page-table root"
+        );
+        assert_eq!(
+            turbo_first.vcpus[1].state.cr3,
+            Some(PML4),
+            "the AP must retain the root installed by its trampoline"
+        );
+        assert_ne!(
+            turbo_first.vcpus[0].state.rip, turbo_first.vcpus[1].state.rip,
+            "the halted vCPUs must retain separate instruction positions"
+        );
+        assert!(
+            turbo_first.vcpus[1].legacy.is_none(),
+            "AP reached long mode"
+        );
+        assert_eq!(
+            (
+                turbo_first.counters[1].init_applied,
+                turbo_first.counters[1].started
+            ),
+            (1, 1),
+            "INIT/SIPI/SIPI must start the AP exactly once on its boundary"
+        );
+        assert!(turbo_first.counters[1].retired > LEGACY_STEPS);
+        assert_eq!(
+            turbo_first.retired,
+            turbo_first
+                .counters
+                .iter()
+                .map(|cpu| cpu.retired)
+                .sum::<u64>()
+        );
+        assert_eq!(turbo_first.now_ns, turbo_first.retired);
+        assert_eq!(turbo_first.ipis_to_bsp, fixture::ROUNDS);
+        assert_eq!(turbo_first.ipis_to_ap, fixture::ROUNDS);
+    }
+
     #[test]
     fn two_vcpus_exchange_fixed_ipis_after_the_ap_was_started_by_sipi_from_guest_code() {
         const IDT_AP: u64 = 0xE000;
@@ -877,6 +1077,35 @@ mod tests {
             Some(LegacyCpu::Real(init_cpu_for(POWER_ON_CR0, ap.cpuid)))
         );
         assert_eq!(ram(&mut board, LOCK, 4), le32(0));
+    }
+
+    #[test]
+    fn sipi_is_applied_only_at_the_target_ap_boundary() {
+        let mut board = board();
+        let mut host = BoardSmpHost::new(
+            &mut board,
+            |board: &mut LoadedFirmwareBoard, cpu, budget, stop: &mut dyn FnMut() -> bool| {
+                long_quantum(board, cpu, budget, stop)
+            },
+        )
+        .unwrap();
+        host.apic(0).write_icr(0, 1, INIT_ASSERT).unwrap();
+        host.apic(0).write_icr(0, 1, sipi(SIPI_VECTOR)).unwrap();
+        host.apic(0).write_icr(0, 1, sipi(SIPI_VECTOR)).unwrap();
+
+        host.boundary(0).unwrap();
+        assert_eq!(
+            host.activity(1),
+            crate::idle_arbiter::SchedActivity::WaitForSipi
+        );
+        host.boundary(1).unwrap();
+        assert_eq!(
+            host.activity(1),
+            crate::idle_arbiter::SchedActivity::Running
+        );
+        let ap = host.board().vcpu(1).unwrap();
+        assert!(ap.legacy.is_some(), "the AP starts in the SIPI legacy mode");
+        assert!(!ap.interrupts_enabled());
     }
 
     #[test]
@@ -1133,6 +1362,38 @@ mod tests {
                 assert_eq!(cpu.gpr[2], 0x0781_A379, "EDX, count {count} AP {ap}");
             }
         }
+    }
+
+    #[test]
+    fn m1a_7_windows_ap_real_mode_cpuid_uses_the_windows_profile_and_topology() {
+        let profile = CpuidProfile::OdX8664V2Windows;
+        let code = vec![0x66, 0xb8, 1, 0, 0, 0, 0x0f, 0xa2];
+        let mut board = board_with(2, &[(REAL_AT, code)]);
+        board.set_cpuid_profile(profile);
+        board
+            .local_apic_of(0)
+            .unwrap()
+            .write_icr(0, 1, sipi(SIPI_VECTOR))
+            .unwrap();
+        board.apply_pending_startup(1).unwrap();
+        assert_eq!(
+            run_legacy(&mut board, 1, 2, &mut || false)
+                .unwrap()
+                .executed
+                .retired,
+            2
+        );
+
+        let ap = board.vcpu(1).unwrap();
+        assert_eq!(ap.cpuid, VcpuCpuid::new(profile, 1, 2));
+        let Some(LegacyCpu::Real(cpu)) = ap.legacy else {
+            panic!("AP remains in the real-mode trampoline after CPUID");
+        };
+        let leaf = profile.query_for_vcpu(1, 0, 1, 2);
+        assert_eq!(cpu.gpr[0], leaf.eax, "EAX");
+        assert_eq!(cpu.gpr[3], leaf.ebx, "EBX topology");
+        assert_eq!(cpu.gpr[1], leaf.ecx, "ECX");
+        assert_eq!(cpu.gpr[2], leaf.edx, "EDX");
     }
 
     #[test]

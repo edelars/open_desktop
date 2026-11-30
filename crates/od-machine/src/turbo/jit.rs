@@ -3808,7 +3808,23 @@ impl<'e> Ctx<'e> {
                 self.store_reg(T0, dst, true);
                 true
             }
-            Operation::Invlpg | Operation::Lfence => true,
+            Operation::Invlpg => {
+                // A sibling may have committed a watched write while this engine was running.
+                // Retire INVLPG first, then leave at its architectural boundary so the set loop
+                // can drain this engine's journal before executing the next instruction.
+                let boundary = self.asm.label();
+                let after = self.defined.then(effects_of(insn));
+                self.boundaries_after
+                    .push((boundary, self.next_rip, self.k, after));
+                let exit = self.exit_before();
+                let asm = &mut self.asm;
+                asm.emit(a64::ldr_imm(8, T0, 21, super::CTX_WATCH_PENDING));
+                asm.cbz_to(true, T0, exit);
+                asm.emit(a64::ldr_imm(1, T1, T0, 0));
+                asm.cbnz_to(true, T1, boundary);
+                true
+            }
+            Operation::Lfence => true,
             Operation::ClearDirectionFlag | Operation::SetDirectionFlag => {
                 let rflags = self.engine.offsets.rflags;
                 let asm = &mut self.asm;

@@ -28,7 +28,7 @@ const USAGE: &str = "boot-firmware --image <bin> --com1-out <file> --budget <ste
                     [--reboot-cycles <n> [--reboot-kind cold|warm]] \
                     [--nvram-in <file>] [--nvram-out <file>] \
                     [--acpi-out <file>] [--framebuffer-out <file>] [(--nvme-image <raw> | --disk <path>[,ro]) [--nvme-pci]] \
-                    [--cpu-loop firmware|unified [--guest linux|windows]] [--ram-mib <n>] [--mark-rip <hex>] [--sample-rip <hex> ...] [--op-histogram-out <file>] [--no-turbo] [--turbo-stats] [--turbo-profile] \
+                    [--cpu-loop firmware|unified [--guest linux|windows]] [--vcpus <1..4>] [--ram-mib <n>] [--mark-rip <hex>] [--sample-rip <hex> ...] [--op-histogram-out <file>] [--no-turbo] [--turbo-stats] [--turbo-profile] \
                     [--device-errors stop|log[:<n>]] [--cr0-log <n>] \
                     [--stop-snapshot <file> [--peek (<hex>|rip_module+<hex>)[:<bytes>] ...]] [--phase-log <file>] \
                     [--framebuffer-every <virtual seconds> --framebuffer-dir <dir> \
@@ -82,6 +82,16 @@ const EXIT_COMPLETED_WITH_ABSORBED_DEVICE_ERRORS: u8 = 7;
 // visits, and later milestones remain pending until the next expected RIP.
 const MAX_RIP_SAMPLES: usize = 64;
 const MAX_TRACE_CALLS: usize = 64;
+
+/// One process mapping with a full turbo arena for each vCPU.
+fn turbo_arenas(
+    vcpus: usize,
+) -> Result<Vec<od_host::JitArenaPart>, od_host::ExecutableMemoryError> {
+    let bytes = od_machine::TURBO_ARENA_BYTES
+        .checked_mul(vcpus)
+        .ok_or(od_host::ExecutableMemoryError::AllocationFailed)?;
+    Ok(od_host::JitArena::new(bytes)?.split(vcpus))
+}
 const DUMP_USAGE: &str =
     "dump-handoff-block --out <file> [--fv-app hello|ebs|vars|rt|acpi|gop|blk|fs|tpm|reboot]";
 const PREPARE_NVRAM_USAGE: &str =
@@ -89,6 +99,7 @@ const PREPARE_NVRAM_USAGE: &str =
 
 struct Options {
     image: String,
+    vcpus: usize,
     /// S7-32: `--guest linux|windows` (unified loop only): the CPUID profile of the run.
     guest: od_machine::UnifiedGuest,
     /// S7-32: `--ram-mib <n>`: the guest RAM (a multiple of 2 MiB, 128 MiB by default).
@@ -362,6 +373,9 @@ pub fn run(args: &[String]) -> ExitCode {
         Ok(options) => options,
         Err(detail) => return emit(failure("invalid_input", "arguments", detail), 3),
     };
+    if options.vcpus > 2 {
+        eprintln!("--vcpus > 2: diagnostic only, not supported");
+    }
     if let Some(reboot_out) = &options.nvram_reboot_out
         && let Err(error) = validate_reboot_paths(&options.image, &options.com1_out, reboot_out)
     {
@@ -411,6 +425,7 @@ pub fn run(args: &[String]) -> ExitCode {
         None
     };
     let mut config = board_config(options.fv_app, options.nvram_reboot_out.is_some(), tpm);
+    config.vcpu_count = options.vcpus;
     if options.unified {
         apply_unified(&mut config);
     }
@@ -1141,7 +1156,34 @@ fn write_stop_snapshot(
         board,
         vcpu: BOOT_VCPU,
     };
-    let snapshot = stop_snapshot::snapshot(&state, &memory, reason, counters, inputs, peeks);
+    let mut snapshot = stop_snapshot::snapshot(
+        &state,
+        &memory,
+        reason.clone(),
+        counters.clone(),
+        inputs.clone(),
+        peeks,
+    );
+    if board.vcpu_count() > 1 {
+        snapshot["vcpus"] = json!(
+            (0..board.vcpu_count())
+                .map(|vcpu| {
+                    let state = board
+                        .diagnostic_vcpu_state(vcpu)
+                        .expect("board vCPU exists");
+                    let memory = BoardMemory { board, vcpu };
+                    stop_snapshot::snapshot(
+                        &state,
+                        &memory,
+                        reason.clone(),
+                        counters.clone(),
+                        inputs.clone(),
+                        peeks,
+                    )
+                })
+                .collect::<Vec<_>>()
+        );
+    }
     let mut text = serde_json::to_string_pretty(&snapshot).expect("a JSON value serializes");
     text.push('\n');
     match fs::write(path, text) {
@@ -1572,6 +1614,7 @@ fn boot(
     let xhci = board.xhci();
     let mut watch = XhciWatch::new(xhci_keys);
     let mut unified_run = None;
+    let mut smp_counters = None;
     let mut op_histogram_result: Option<Result<Value, String>> = None;
     let op_histogram_path = diagnostics.op_histogram_out.clone();
     let run = if let Some(guest) = unified {
@@ -1582,9 +1625,13 @@ fn boot(
         if diagnostics.no_turbo {
             board.disable_turbo();
         } else {
-            match od_host::JitArena::new(od_machine::TURBO_ARENA_BYTES) {
-                Ok(arena) => {
-                    if !board.enable_turbo(Box::new(arena)) {
+            match turbo_arenas(board.vcpu_count()) {
+                Ok(parts) => {
+                    let arenas = parts
+                        .into_iter()
+                        .map(|part| Box::new(part) as Box<dyn od_jit::exec_arena::ExecutableArena>)
+                        .collect();
+                    if !board.enable_turbo_parts(arenas) {
                         eprintln!("turbo: not available on this host; the general step runs alone");
                     } else if diagnostics.turbo_profile {
                         board.enable_turbo_profile();
@@ -1606,15 +1653,30 @@ fn boot(
                 .enable_device_error_log(limit, od_machine::DEVICE_ERROR_LOG_GROUP_LIMIT);
         }
         // S7-31c: the ROM and the guest in the CPL0 profile set loop (ADR-0013 variant (b)).
-        let unified_run = od_machine::run_firmware_unified_guest(
-            &mut board,
-            budget,
-            mark_rip,
-            trace_calls.to_vec(),
-            trace_system_table,
-            op_histogram_path.is_some(),
-            guest,
-        ).map(|run| {
+        let run = if let Some(journal) = diagnostics.journal.as_mut() {
+            od_machine::run_firmware_unified_guest_with_quantum_hook(
+                &mut board,
+                budget,
+                mark_rip,
+                trace_calls.to_vec(),
+                trace_system_table,
+                op_histogram_path.is_some(),
+                guest,
+                |board, progress| journal.at_boundary(board, progress),
+            )
+        } else {
+            od_machine::run_firmware_unified_guest(
+                &mut board,
+                budget,
+                mark_rip,
+                trace_calls.to_vec(),
+                trace_system_table,
+                op_histogram_path.is_some(),
+                guest,
+            )
+        };
+        let unified_run = run.map(|run| {
+            smp_counters = run.vcpus.clone();
             let report = run.run;
             if let (Some(histogram), Some(path)) = (&run.op_histogram, &op_histogram_path) {
                 op_histogram_result = Some(write_op_histogram(path, histogram, report.retired));
@@ -1715,7 +1777,12 @@ fn boot(
             report
         });
         if diagnostics.turbo_stats {
-            match board.turbo_report() {
+            let turbo_report = if board.vcpu_count() > 1 {
+                board.turbo_smp_report()
+            } else {
+                board.turbo_report()
+            };
+            match turbo_report {
                 Some(report) => eprintln!("turbo: {report}"),
                 None => eprintln!("turbo: no engine (--no-turbo, or a host without one)"),
             }
@@ -1777,7 +1844,11 @@ fn boot(
                     StopInfo {
                         exit: "run_error".to_owned(),
                         stop_reason: Value::Null,
-                        progress: None,
+                        progress: if unified.is_some() {
+                            board.unified_progress()
+                        } else {
+                            None
+                        },
                     },
                 );
             }
@@ -1802,6 +1873,19 @@ fn boot(
     if let Err(error) = std::fs::write(com1_out, &report.com1) {
         let mut value = failure("invalid_input", "com1_out", error.to_string());
         mark_device_error_diagnostic(&mut value, &board, device_error_limit, tpm_log);
+        if let Some(journal) = &mut diagnostics.journal {
+            value["journal"] = journal.finish(
+                &board,
+                StopInfo {
+                    exit: "com1_out_error".to_owned(),
+                    stop_reason: Value::Null,
+                    progress: Some(QuantumProgress {
+                        retired: report.retired,
+                        quanta: report.quanta,
+                    }),
+                },
+            );
+        }
         return Err((value, 3));
     }
     let fw_stop = parse_fw_stop(&report.com1);
@@ -1862,6 +1946,39 @@ fn boot(
         "page_fault": report.page_fault.map(|fault| format!("{fault:?}")),
         "memory_error": report.memory_error.map(|error| format!("{error:?}")),
     });
+    if let Some(counters) = smp_counters {
+        result["quantum_instructions"] = json!(4096);
+        result["vcpus"] = json!(
+            counters
+                .iter()
+                .enumerate()
+                .map(|(vcpu, counters)| {
+                    let state = board
+                        .diagnostic_vcpu_state(vcpu)
+                        .expect("board vCPU exists");
+                    let (sent, targeted) = board.local_apic_of(vcpu).expect("board LAPIC exists").ipi_counts();
+                    let revoke = board.turbo_revoke_diagnostics(vcpu);
+            json!({"vcpu": vcpu, "retired": counters.retired, "cpl3_retired": counters.cpl3_retired, "quanta": counters.turns,
+                "steps": counters.steps, "wakes": counters.wakes,
+                "halts": counters.halts, "halted_ns": counters.halted_ns,
+                "ipi_sent": {"fixed": sent[0], "nmi": sent[1], "init": sent[2], "sipi": sent[3]},
+                "ipi_received": {"fixed": targeted[0], "nmi": targeted[1], "init": targeted[2], "sipi": targeted[3]},
+                "revocations_drained": board.turbo_revocations_drained(vcpu),
+                "revocations_sent": revoke.map(|v| v.0),
+                "revocation_wait_ns": {"value": null, "status": "not_applicable", "reason": "interleaved mode does not wait for revocations"},
+                "revoke_ack_sequence": revoke.map(|v| v.1),
+                "kick": {"value": null, "status": "not_applicable", "reason": "interleaved mode has no vCPU thread kicks"},
+                "spin": {"value": null, "status": "not_measured", "reason": "scheduler has no spin observation event"},
+                "init_applied": counters.init_applied, "sipi_applied": counters.started,
+                "first_sipi_ns": counters.first_sipi_ns,
+                "first_long_mode_ns": counters.first_long_mode_ns,
+                "nmi_delivered": counters.nmi_delivered,
+                "activity": state.activity.map(|activity| format!("{activity:?}")),
+                "mode": if state.long_mode_model { "long64" } else { "legacy_model" }})
+                })
+                .collect::<Vec<_>>()
+        );
+    }
     if rt || report.stop_reason.is_some() {
         result["stop_reason"] = json!(report.stop_reason.map(|reason| match reason {
             MachineStopReason::Reset => "Reset",
@@ -1890,6 +2007,19 @@ fn boot(
         Some(Err(error)) => {
             let mut value = failure("run_error", "op_histogram", error);
             mark_device_error_diagnostic(&mut value, &board, device_error_limit, tpm_log);
+            if let Some(journal) = &mut diagnostics.journal {
+                value["journal"] = journal.finish(
+                    &board,
+                    StopInfo {
+                        exit: "op_histogram_error".to_owned(),
+                        stop_reason: Value::Null,
+                        progress: Some(QuantumProgress {
+                            retired: report.retired,
+                            quanta: report.quanta,
+                        }),
+                    },
+                );
+            }
             return Err((value, 5));
         }
         None => {}
@@ -1957,6 +2087,7 @@ fn boot(
 
 fn parse(args: &[String]) -> Result<Options, String> {
     let (mut image, mut com1_out, mut budget) = (None, None, None);
+    let mut vcpus = None;
     let mut fv_app = None;
     let mut nvram_reboot_out = None;
     let mut nvram_in = None;
@@ -1995,6 +2126,9 @@ fn parse(args: &[String]) -> Result<Options, String> {
     let mut index = 0;
     while index < args.len() {
         let name = args[index].as_str();
+        if name == "--parallel" {
+            return Err("--parallel is not supported until M1d".to_owned());
+        }
         if name == "--tpm" && !tpm {
             tpm = true;
             index += 1;
@@ -2034,6 +2168,15 @@ fn parse(args: &[String]) -> Result<Options, String> {
             .get(index + 1)
             .ok_or_else(|| format!("missing value for {name}; usage: {USAGE}"))?;
         match name {
+            "--vcpus" if vcpus.is_none() => {
+                vcpus = Some(
+                    value
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|n| (1..=4).contains(n))
+                        .ok_or_else(|| format!("invalid --vcpus '{value}'; expected 1..=4"))?,
+                );
+            }
             "--image" if image.is_none() => image = Some(value.clone()),
             "--com1-out" if com1_out.is_none() => com1_out = Some(value.clone()),
             "--acpi-out" if acpi_out.is_none() => acpi_out = Some(value.clone()),
@@ -2295,18 +2438,9 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 .to_owned(),
         );
     }
-    // The run journal (`--phase-log`, `--framebuffer-dir`/`-every`) is driven only by the firmware profile loop with
-    // the quantum hook. The unified loop and the xHCI key watch (both served before the journal branch in `boot`) and
-    // the reboot cycles (which return before the diagnostics are built) never feed it: refuse rather than
-    // silently write nothing. `--stop-snapshot` is written after any single boot, so only the reboot cycles lose it.
+    // Both loops feed the journal at quantum boundaries. xHCI key playback and reboot cycles
+    // still cannot be combined with it because those paths do not feed the journal.
     let journal_requested = phase_log.is_some() || framebuffer.is_some();
-    if unified && journal_requested {
-        return Err(
-            "--cpu-loop unified does not support --phase-log or --framebuffer-dir/--framebuffer-every \
-             (the unified loop has no run journal); use --cpu-loop firmware"
-                .to_owned(),
-        );
-    }
     if xhci_keys.is_some() && journal_requested {
         return Err(
             "--xhci-keys cannot be combined with --phase-log or --framebuffer-* (the journal loop \
@@ -2347,8 +2481,13 @@ fn parse(args: &[String]) -> Result<Options, String> {
     if guest.is_some() && !unified {
         return Err("--guest requires --cpu-loop unified".to_owned());
     }
+    let vcpus = vcpus.unwrap_or(1);
+    if vcpus > 1 && (!unified || guest != Some(od_machine::UnifiedGuest::Windows)) {
+        return Err("--vcpus > 1 requires --cpu-loop unified --guest windows".to_owned());
+    }
     Ok(Options {
         image,
+        vcpus,
         guest: guest.unwrap_or_default(),
         ram_mib,
         nvme_pci,
@@ -2480,19 +2619,26 @@ fn tpm_log_report(log: &od_machine::TpmCommandLog) -> Value {
 /// The `msr_gp` field of a Windows unified run: the `RDMSR`/`WRMSR` the set answered with #GP(0)
 /// because the virtual CPU lacks the MSR (ADR-0013, addendum «срез T»), each RIP with its image.
 fn msr_gp_journal_report(board: &LoadedFirmwareBoard, journal: &od_machine::MsrGpJournal) -> Value {
-    let memory = BoardMemory { board, vcpu: 0 };
     let entries: Vec<Value> = journal
         .entries()
         .iter()
         .map(|entry| {
-            json!({
+            let memory = BoardMemory {
+                board,
+                vcpu: entry.vcpu,
+            };
+            let mut value = json!({
                 "index": format!("{:#x}", entry.index),
                 "op": if entry.write { "wrmsr" } else { "rdmsr" },
                 "rip": format!("0x{:016x}", entry.rip),
                 "module": stop_snapshot::module_json(&memory, entry.rip),
                 "cpl": entry.cpl,
                 "retired": entry.retired,
-            })
+            });
+            if board.vcpu_count() > 1 {
+                value["vcpu"] = json!(entry.vcpu);
+            }
+            value
         })
         .collect();
     json!({"limit": journal.limit(), "count": journal.count(), "entries": entries})
@@ -2503,11 +2649,14 @@ fn msr_gp_journal_report(board: &LoadedFirmwareBoard, journal: &od_machine::MsrG
 /// guest freed since may not translate any more: then `module` holds the reason).
 fn cr0_journal_report(board: &LoadedFirmwareBoard, journal: &od_machine::Cr0Journal) -> Value {
     let hex = |value: u64| format!("0x{value:016x}");
-    let memory = BoardMemory { board, vcpu: 0 };
     let entries: Vec<Value> = journal
         .entries()
         .iter()
         .map(|entry| {
+            let memory = BoardMemory {
+                board,
+                vcpu: entry.vcpu,
+            };
             let mut value = json!({
                 "rip": hex(entry.rip),
                 "module": stop_snapshot::module_json(&memory, entry.rip),
@@ -2520,6 +2669,9 @@ fn cr0_journal_report(board: &LoadedFirmwareBoard, journal: &od_machine::Cr0Jour
                 "exceptions_delivered": entry.exceptions_delivered,
                 "interrupts_delivered": entry.interrupts_delivered,
             });
+            if board.vcpu_count() > 1 {
+                value["vcpu"] = json!(entry.vcpu);
+            }
             match entry.outcome {
                 od_machine::Cr0WriteOutcome::Changed { new } => {
                     value["outcome"] = json!("changed");
@@ -2567,7 +2719,7 @@ fn device_errors_report(board: &LoadedFirmwareBoard) -> Value {
             od_machine::DeviceErrorLogStop::EventLimit => "event_limit",
             od_machine::DeviceErrorLogStop::GroupLimit => "group_limit",
         }),
-        "groups": report.groups.iter().map(|group| json!({
+        "groups": report.groups.iter().map(|group| { let mut value = json!({
             "space": match group.key.space {
                 od_machine::IoSpace::Pio => "pio",
                 od_machine::IoSpace::Mmio => "mmio",
@@ -2594,7 +2746,7 @@ fn device_errors_report(board: &LoadedFirmwareBoard) -> Value {
             "first_rip": hex(group.first_rip),
             "first_cpl": group.first_cpl,
             "first_value": group.first_value.map(hex),
-        })).collect::<Vec<_>>(),
+        }); if board.vcpu_count() > 1 { value["vcpu"] = json!(group.vcpu); } value }).collect::<Vec<_>>(),
     })
 }
 
@@ -2952,6 +3104,281 @@ mod tests {
         ]);
         given.extend(args(extra));
         given
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn turbo_arena_has_full_capacity_for_each_vcpu() {
+        use od_jit::exec_arena::ExecutableArena;
+
+        // MAP_JIT has a process-wide lease; isolate this test from unrelated parallel tests.
+        const CHILD: &str = "OD_M1A4_ARENA_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "firmware_boot::tests::turbo_arena_has_full_capacity_for_each_vcpu",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "isolated arena test failed: {status}");
+            return;
+        }
+        for count in [1, 2] {
+            let parts = turbo_arenas(count).expect("MAP_JIT arena");
+            assert_eq!(parts.len(), count);
+            assert!(
+                parts
+                    .iter()
+                    .all(|part| part.len() == od_machine::TURBO_ARENA_BYTES)
+            );
+            if count == 2 {
+                assert_eq!(parts[0].base() + parts[0].len(), parts[1].base());
+                assert_ne!(parts[0].base(), parts[1].base());
+            }
+        }
+    }
+
+    #[test]
+    fn smp_arguments_are_strict_and_parallel_is_refused() {
+        assert_eq!(parse(&unified_with(&[])).unwrap().vcpus, 1);
+        for n in ["1", "2", "3", "4"] {
+            assert_eq!(
+                parse(&unified_with(&["--guest", "windows", "--vcpus", n]))
+                    .unwrap()
+                    .vcpus,
+                n.parse::<usize>().unwrap()
+            );
+        }
+        for n in ["0", "5", "x"] {
+            assert!(parse(&unified_with(&["--guest", "windows", "--vcpus", n])).is_err());
+        }
+        assert!(parse(&unified_with(&["--vcpus", "2"])).is_err());
+        assert!(
+            parse(&unified_with(&["--parallel"]))
+                .err()
+                .unwrap()
+                .contains("not supported")
+        );
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn unified_output_errors_finish_journal_with_completed_progress() {
+        let dir = TempDir::new("unified-output-error");
+        let rom = rom_with_code_and_minor(&[0xf4], u16::MAX);
+        let mut config = board_config(None, false, None);
+        apply_unified(&mut config);
+        for histogram in [false, true] {
+            let log = dir.join(if histogram { "hist.jsonl" } else { "com.jsonl" });
+            let mut diagnostics = Diagnostics {
+                no_turbo: true,
+                op_histogram_out: histogram.then(|| dir.to_string_lossy().into_owned()),
+                journal_config: Some(JournalConfig {
+                    phase_log: Some(log.clone()),
+                    frames: None,
+                }),
+                ..Diagnostics::default()
+            };
+            let com = if histogram {
+                dir.join("com1")
+            } else {
+                dir.0.clone()
+            };
+            let result = boot(
+                &rom,
+                &config,
+                100,
+                com.to_str().unwrap(),
+                None,
+                &[],
+                &mut diagnostics,
+                Some(od_machine::UnifiedGuest::Windows),
+                None,
+                &[],
+                None,
+                &[],
+            );
+            let Err((value, _)) = result else {
+                panic!("output to a directory must fail")
+            };
+            assert!(value["journal"].is_object());
+            let lines: Vec<Value> = fs::read_to_string(log)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let stop = lines.last().unwrap();
+            assert_eq!(stop["event"], "stop");
+            assert_eq!(stop["instructions"], 1);
+            assert_eq!(
+                stop["exit"],
+                if histogram {
+                    "op_histogram_error"
+                } else {
+                    "com1_out_error"
+                }
+            );
+        }
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn unified_error_final_frame_uses_accounted_retired_prefix() {
+        let dir = TempDir::new("unified-error-frame");
+        let frames = dir.join("frames");
+        let mut code = vec![0x48, 0xbb]; // movabs rbx, display registers
+        code.extend_from_slice(&od_machine::DISPLAY_REGISTERS_BASE.to_le_bytes());
+        for (offset, value) in [(0x40, 4u32), (0x44, 4), (0x48, 1), (0x4c, 1)] {
+            code.extend_from_slice(&[0xc7, 0x43, offset]);
+            code.extend_from_slice(&value.to_le_bytes());
+        }
+        code.extend_from_slice(&[0x31, 0xc0, 0x89, 0x83, 0x80, 0, 0, 0]); // xor eax; doorbell
+        code.extend_from_slice(&[0x0f, 0x31, 0x89, 0x83, 0x80, 0, 0, 0]); // rdtsc; new frame
+        code.extend_from_slice(&[0xba, 0x34, 0x12, 0, 0, 0xec]); // unmapped IN -> error
+        let rom = rom_with_code_and_minor(&code, u16::MAX);
+        let mut config = board_config(None, false, None);
+        apply_unified(&mut config);
+        config.vcpu_count = 2;
+        let mut diagnostics = Diagnostics {
+            no_turbo: true,
+            journal_config: Some(JournalConfig {
+                phase_log: None,
+                frames: Some(FrameDumpConfig {
+                    dir: frames.clone(),
+                    every_ns: 1000,
+                    max_files: 4,
+                    max_bytes: 1 << 20,
+                }),
+            }),
+            ..Diagnostics::default()
+        };
+        let result = boot(
+            &rom,
+            &config,
+            100,
+            dir.join("com1").to_str().unwrap(),
+            None,
+            &[],
+            &mut diagnostics,
+            Some(od_machine::UnifiedGuest::Windows),
+            None,
+            &[],
+            None,
+            &[],
+        );
+        let Err((value, _)) = result else {
+            panic!("unmapped port must stop the SMP run")
+        };
+        assert!(value["journal"]["framebuffer_dumps"].is_object());
+        let mut files: Vec<_> = fs::read_dir(&frames)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        files.sort();
+        assert_eq!(files.len(), 2);
+        let first = fs::read(&files[0]).unwrap();
+        let last = fs::read(&files[1]).unwrap();
+        assert_eq!(u64::from_le_bytes(first[56..64].try_into().unwrap()), 8);
+        assert_eq!(u64::from_le_bytes(last[56..64].try_into().unwrap()), 10);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn smp_report_and_snapshot_preserve_single_cpu_keys() {
+        let dir = TempDir::new("smp-report");
+        let rom = rom_with_code_and_minor(&[0xf4], u16::MAX);
+        let mut reports = Vec::new();
+        for count in [1, 2] {
+            let mut config = board_config(None, false, None);
+            apply_unified(&mut config);
+            config.vcpu_count = count;
+            let snapshot = dir.join(&format!("snapshot-{count}.json"));
+            let mut diagnostics = Diagnostics {
+                no_turbo: true,
+                stop_snapshot: Some(snapshot.to_string_lossy().into_owned()),
+                ..Diagnostics::default()
+            };
+            let run = boot(
+                &rom,
+                &config,
+                100,
+                dir.join(&format!("com-{count}")).to_str().unwrap(),
+                None,
+                &[],
+                &mut diagnostics,
+                Some(od_machine::UnifiedGuest::Windows),
+                None,
+                &[],
+                None,
+                &[],
+            )
+            .unwrap_or_else(|(value, _)| panic!("{value}"));
+            let snap: Value = serde_json::from_slice(&fs::read(snapshot).unwrap()).unwrap();
+            if count == 1 {
+                assert!(run.report.get("vcpus").is_none());
+                assert!(run.report.get("quantum_instructions").is_none());
+                assert!(snap.get("vcpus").is_none());
+            } else {
+                assert_eq!(run.report["vcpus"].as_array().unwrap().len(), 2);
+                assert_eq!(snap["vcpus"].as_array().unwrap().len(), 2);
+                assert_eq!(run.report["vcpus"][0]["retired"], 1);
+                assert_eq!(run.report["vcpus"][1]["retired"], 0);
+                let sum: u64 = run.report["vcpus"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|cpu| cpu["cpl3_retired"].as_u64().unwrap())
+                    .sum();
+                assert_eq!(run.report["unified"]["cpl3_retired"], sum);
+            }
+            reports.push(run.report);
+        }
+        let one: std::collections::BTreeSet<_> = reports[0].as_object().unwrap().keys().collect();
+        let expected: std::collections::BTreeSet<_> = [
+            "activity",
+            "budget",
+            "com1_bytes",
+            "com1_out",
+            "command",
+            "cpu_loop",
+            "exit",
+            "exit_detail",
+            "fw_stop",
+            "guest",
+            "handoff_bytes",
+            "handoff_sha256",
+            "image_sha256",
+            "memory_error",
+            "msr_gp",
+            "page_fault",
+            "quanta",
+            "ram_bytes",
+            "retired",
+            "rip",
+            "schema_version",
+            "status",
+            "stop_snapshot",
+            "time_step_ns_per_instruction",
+            "tsc_hz",
+            "unified",
+            "virtual_ns",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            one.iter()
+                .map(|s| s.as_str())
+                .collect::<std::collections::BTreeSet<_>>(),
+            expected
+        );
+        let two: std::collections::BTreeSet<_> = reports[1].as_object().unwrap().keys().collect();
+        assert_eq!(
+            two.difference(&one).map(|s| s.as_str()).collect::<Vec<_>>(),
+            vec!["quantum_instructions", "vcpus"]
+        );
+        assert!(one.difference(&two).next().is_none());
     }
 
     /// S7-32 slice W: `--tpm-log` is off by default, needs `--tpm` (also next to `--fv-app tpm`,
@@ -3326,8 +3753,7 @@ mod tests {
 
     #[test]
     fn diagnostics_that_the_chosen_loop_would_silently_drop_are_refused() {
-        // S8 merge review D2: the journal belongs to the firmware loop, the xHCI key watch and the reboot cycles
-        // never feed it, and the cycles run no diagnostics at all.
+        // Both CPU loops feed the journal; xHCI key playback and reboot cycles do not.
         let base = |extra: &[&str]| {
             let mut values = args(&[
                 "--image",
@@ -3347,13 +3773,7 @@ mod tests {
         for extra in journal {
             let mut unified = base(&["--cpu-loop", "unified"]);
             unified.extend(args(extra));
-            assert!(
-                parse(&unified)
-                    .err()
-                    .unwrap()
-                    .contains("--cpu-loop unified does not support --phase-log"),
-                "{extra:?}"
-            );
+            assert!(parse(&unified).is_ok(), "{extra:?}");
             let mut keys = base(&["--xhci", "--xhci-keys", "04"]);
             keys.extend(args(extra));
             assert!(

@@ -1,0 +1,667 @@
+//! Per-vCPU Windows CPL0 quantum on the shared firmware-board services.
+#![cfg_attr(not(test), allow(dead_code))]
+
+use super::vcpu_quantum::run_shared_set_quantum;
+use crate::FirmwareBoardError;
+use crate::irq_source::Cr8TprLink;
+use crate::linux_direct::UnifiedGuest;
+use crate::linux_direct::profile::{LinuxCpl0Profile, LinuxVcpuCells};
+use crate::parallel_run::QuantumCall;
+use crate::smp_scheduler::{
+    BoardSmpHost, Executed, Finished, QuantumPolicy, RunFailure, SmpScheduler, StopRequest,
+    VcpuCounters,
+};
+use std::cell::Cell;
+use std::sync::Mutex;
+
+#[derive(Default)]
+pub(crate) struct WindowsSmpObservations {
+    pub exceptions: u64,
+    pub page_faults: u64,
+    pub general_protection_faults: u64,
+    pub irq: crate::irq_source::IrqCounters,
+    pub cr3_changes: Vec<od_isa::execute::TranslationContextChange>,
+}
+
+/// The immutable Windows CPL0 profile shared by Windows vCPU quantum calls.
+pub(crate) struct WindowsShared {
+    profile: LinuxCpl0Profile,
+}
+
+impl WindowsShared {
+    pub(crate) fn new(board_efer: u64) -> Self {
+        Self {
+            profile: LinuxCpl0Profile::new(
+                UnifiedGuest::Windows.cpl0_set_members(),
+                true,
+                board_efer,
+            ),
+        }
+    }
+}
+
+/// Run one Windows CPL0 quantum for the addressed vCPU, using its own APIC, CR8 link, CPUID
+/// topology, and turbo engine. Clock/device services remain the shared-board implementation used
+/// by Linux threads, so each report carries only this quantum's retired and device time.
+pub(crate) fn run_windows_vcpu_quantum(
+    call: QuantumCall<'_, '_>,
+    shared: &WindowsShared,
+    cpl3_retired: &mut u64,
+    cr0_journal: Option<&crate::cr0_journal::Cr0Journal>,
+    observations: &mut WindowsSmpObservations,
+) -> Result<Executed, RunFailure<FirmwareBoardError>> {
+    let QuantumCall {
+        env,
+        vcpu,
+        engine,
+        cpu,
+        lapic,
+        source,
+        gate,
+        budget,
+        consecutive_faults,
+        stop,
+        machine_stop,
+        nvme_pending,
+        fetch_cache,
+        ..
+    } = call;
+    let cells = LinuxVcpuCells::from_vcpu(vcpu);
+    let pci_config = Cell::new(0);
+    let cr8 = Cell::new(0);
+    let cr8_link = Cr8TprLink::new(&cr8, lapic.clone());
+    let set = shared
+        .profile
+        .bind(&cells, &pci_config, |_| {})
+        .with_cr8_tpr(&cr8);
+    let turbo = engine.map(|engine| crate::turbo::TurboHook {
+        engine,
+        tick: None,
+        fast_quantum: None,
+    });
+    if let Some(journal) = cr0_journal {
+        journal.set_exceptions_base(observations.exceptions);
+        journal.set_interrupts_base(observations.irq.irqs_delivered);
+    }
+    let outcome = run_shared_set_quantum(
+        env,
+        vcpu,
+        cpu,
+        lapic,
+        source,
+        Some(gate),
+        budget,
+        stop,
+        &set,
+        consecutive_faults,
+        machine_stop,
+        nvme_pending,
+        fetch_cache,
+        None,
+        Some(&cr8_link),
+        turbo,
+        cr0_journal,
+        |mut report, vcpu| {
+            *cpl3_retired += report.cpu.cpl3_retired;
+            observations.exceptions += report.cpu.delivered_exceptions;
+            observations.page_faults += report.cpu.delivered_page_faults;
+            observations.general_protection_faults +=
+                report.cpu.delivered_general_protection_faults;
+            observations.irq.irqs_delivered += report.irq.irqs_delivered;
+            observations.irq.irq_refused_masked += report.irq.irq_refused_masked;
+            observations.irq.irq_refused_shadow += report.irq.irq_refused_shadow;
+            observations
+                .cr3_changes
+                .append(&mut report.cpu.translation_context_changes);
+            super::vcpu_quantum::quantum_result(report.cpu, cpu, vcpu, report.device_ns)
+        },
+    );
+    cr8_link.flush();
+    cells.commit(vcpu);
+    outcome
+}
+
+/// Run the Windows vCPU quantum on the deterministic, single-stream SMP scheduler. The board's
+/// memory ordering remains Interleaved; the no-op split gate is correct because only one guest
+/// instruction stream can hold the gate at a time.
+pub(crate) fn run_windows_interleaved(
+    board: &mut crate::LoadedFirmwareBoard,
+    budget: u64,
+) -> Result<
+    (
+        Finished,
+        Vec<VcpuCounters>,
+        u64,
+        Vec<u64>,
+        Vec<Option<u64>>,
+        WindowsSmpObservations,
+    ),
+    FirmwareBoardError,
+> {
+    run_windows_interleaved_with_hook(board, budget, None)
+}
+
+pub(crate) fn run_windows_interleaved_with_hook(
+    board: &mut crate::LoadedFirmwareBoard,
+    budget: u64,
+    hook: Option<&mut dyn FnMut(&crate::LoadedFirmwareBoard, crate::QuantumProgress)>,
+) -> Result<
+    (
+        Finished,
+        Vec<VcpuCounters>,
+        u64,
+        Vec<u64>,
+        Vec<Option<u64>>,
+        WindowsSmpObservations,
+    ),
+    FirmwareBoardError,
+> {
+    const Q_INT: u64 = 4096;
+    struct InterleavedGate;
+    impl crate::bus::SplitLockGate for InterleavedGate {
+        fn acquire(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn release(&self) {}
+    }
+
+    let count = board.vcpu_count();
+    let shared = WindowsShared::new(board.efer());
+    let stop_request = StopRequest::new();
+    if board.acpi_pm().and_then(|pm| pm.stop_request()).is_some() {
+        stop_request.request();
+    }
+    let quantum_stop_request = stop_request.clone();
+    let mut nvme_pending = vec![false; count];
+    let mut consecutive_faults = vec![0; count];
+    let mut cpl3_retired = vec![0; count];
+    let mut observations = WindowsSmpObservations::default();
+    let mut host = BoardSmpHost::new(
+        board,
+        |board: &mut crate::LoadedFirmwareBoard,
+         cpu: usize,
+         budget: u64,
+         stop: &mut dyn FnMut() -> bool| {
+            let parts = board
+                .interleaved_quantum_parts()
+                .map_err(|error| RunFailure::after(Executed::default(), error))?;
+            let com1 = Mutex::new(parts.com1);
+            let env = super::vcpu_quantum::ThreadQuantumEnv {
+                bus: parts.bus,
+                uart: parts.uart.clone(),
+                acpi_pm: parts.acpi_pm.clone(),
+                pit: parts.pit.clone(),
+                pit_ioapic_source: parts.pit_ioapic_source.clone(),
+                stop_on_pit_write: parts.pit_ioapic_source.is_some(),
+                nvme: parts.nvme.clone(),
+                uart_irq_source: parts.uart_irq_source,
+                uart_ioapic_source: parts.uart_ioapic_source,
+                rdtsc_clock: parts.rdtsc_clock,
+                com1: &com1,
+            };
+            let lapic = parts.lapic.for_cpu(cpu).ok_or_else(|| {
+                RunFailure::after(
+                    Executed::default(),
+                    FirmwareBoardError::Config("Windows quantum: no Local APIC"),
+                )
+            })?;
+            let engine = parts.turbo.get_mut(cpu).and_then(Option::as_deref_mut);
+            let mut machine_stop = None;
+            let mut guest_exit = false;
+            let nvme_pending = parts.nvme.as_ref().map(|_| &mut nvme_pending[cpu]);
+            let executed = run_windows_vcpu_quantum(
+                QuantumCall {
+                    env: &env,
+                    vcpu: &mut parts.vcpus[cpu],
+                    engine,
+                    cpu,
+                    lapic: &lapic,
+                    source: parts.irq_source,
+                    gate: &InterleavedGate,
+                    budget,
+                    deadline_cut: false,
+                    consecutive_faults: &mut consecutive_faults[cpu],
+                    stop,
+                    native_stop: None,
+                    machine_stop: &mut machine_stop,
+                    guest_exit: &mut guest_exit,
+                    fetch_cache: None,
+                    nvme_pending,
+                },
+                &shared,
+                &mut cpl3_retired[cpu],
+                parts.cr0_journal,
+                &mut observations,
+            )?;
+            if machine_stop.is_some() {
+                quantum_stop_request.request();
+            }
+            Ok(executed)
+        },
+    )?;
+    host.set_quantum_hook(hook);
+    let mut scheduler = SmpScheduler::new(count, QuantumPolicy::Fixed(Q_INT), stop_request)
+        .map_err(|_| FirmwareBoardError::Config("Windows SMP scheduler: invalid policy"))?;
+    let finished = scheduler
+        .run(&mut host, budget)
+        .map_err(|error| match error {
+            crate::smp_scheduler::SmpError::Host(error) => error,
+            crate::smp_scheduler::SmpError::Clock(_) => {
+                FirmwareBoardError::Config("Windows SMP scheduler: clock accounting failed")
+            }
+            _ => FirmwareBoardError::Config("Windows SMP scheduler: invalid scheduler state"),
+        })?;
+    let long_mode_ns = host.long_mode_ns().to_vec();
+    let irq0_edges = host.board().irq_source.irq0_edges();
+    drop(host);
+    observations.irq.irq0_edges = irq0_edges;
+    observations.irq.halt_wakes = scheduler.counters().iter().map(|c| c.wakes).sum();
+    observations.irq.halt_idle_ns = scheduler.idle().0;
+    Ok((
+        finished,
+        scheduler.counters().to_vec(),
+        scheduler.retired_total(),
+        cpl3_retired,
+        long_mode_ns,
+        observations,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::SplitLockGate;
+    use crate::firmware_board::vcpu_quantum::ThreadQuantumEnv;
+    use crate::firmware_board::vcpu_quantum::fixture;
+    use crate::firmware_board::vcpu_quantum::fixture::{
+        CODE_1, STACK_1, TABLES_1, board, install, long_state, patch, tables,
+    };
+    use crate::firmware_board::{FIRMWARE_EFER, ThreadParts};
+    use crate::parallel_run::QuantumCall;
+    use crate::smp_scheduler::Executed;
+    use crate::{ExecutionMode, MachineStopReason};
+    use od_isa::{CpuActivity, Register};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TestGate;
+
+    impl SplitLockGate for TestGate {
+        fn acquire(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn release(&self) {}
+    }
+
+    fn run_ap(board: &mut crate::LoadedFirmwareBoard, budget: u64, expect_turbo: bool) -> Executed {
+        board.set_execution_mode(ExecutionMode::Parallel);
+        let parts = board.thread_parts().unwrap();
+        let ThreadParts {
+            bus,
+            vcpus,
+            turbo,
+            lapic,
+            uart,
+            acpi_pm,
+            pit,
+            pit_ioapic_source,
+            nvme,
+            uart_irq_source,
+            uart_ioapic_source,
+            rdtsc_clock,
+            com1,
+            ..
+        } = parts;
+        let com1 = Mutex::new(com1);
+        let env = ThreadQuantumEnv {
+            bus,
+            uart,
+            acpi_pm,
+            pit,
+            pit_ioapic_source,
+            stop_on_pit_write: false,
+            nvme,
+            uart_irq_source,
+            uart_ioapic_source,
+            rdtsc_clock,
+            com1: &com1,
+        };
+        let apic = lapic.for_cpu(1).unwrap();
+        let engine = turbo[1].as_deref_mut();
+        assert_eq!(engine.is_some(), expect_turbo);
+        let mut source = crate::irq_source::NoIrqSource;
+        let gate = TestGate;
+        let mut faults = 0;
+        let mut stop = || false;
+        let mut machine_stop: Option<MachineStopReason> = None;
+        let mut guest_exit = false;
+        let executed = run_windows_vcpu_quantum(
+            QuantumCall {
+                env: &env,
+                vcpu: &mut vcpus[1],
+                engine,
+                cpu: 1,
+                lapic: &apic,
+                source: &mut source,
+                gate: &gate,
+                budget,
+                deadline_cut: false,
+                consecutive_faults: &mut faults,
+                stop: &mut stop,
+                native_stop: None,
+                machine_stop: &mut machine_stop,
+                guest_exit: &mut guest_exit,
+                fetch_cache: None,
+                nvme_pending: None,
+            },
+            &WindowsShared::new(FIRMWARE_EFER),
+            &mut 0,
+            None,
+            &mut WindowsSmpObservations::default(),
+        )
+        .unwrap();
+        if expect_turbo {
+            let stats = board.turbo_engine_for(1).unwrap().stats;
+            assert!(stats.runs > 0, "the AP turbo engine must execute");
+            assert!(stats.compiled_blocks > 0, "the AP engine must compile code");
+        }
+        executed
+    }
+
+    fn ap_board(code: &[u8], enable_turbo: bool) -> Option<crate::LoadedFirmwareBoard> {
+        let mut board = board(2);
+        if enable_turbo {
+            let Some(arenas) = crate::turbo::test_arena_parts(2) else {
+                assert!(
+                    !cfg!(all(target_os = "macos", target_arch = "aarch64")),
+                    "the test host must provide two MAP_JIT parts"
+                );
+                return None;
+            };
+            if !board.enable_turbo_parts(arenas) {
+                assert!(
+                    !cfg!(all(target_os = "macos", target_arch = "aarch64")),
+                    "the test host must construct one turbo engine per vCPU"
+                );
+                return None;
+            }
+        }
+        let cr3 = tables(&mut board, TABLES_1, 0x80_0000, 0);
+        patch(&mut board, CODE_1, code);
+        install(
+            &mut board,
+            1,
+            long_state(CODE_1, STACK_1, cr3, false),
+            FIRMWARE_EFER,
+        );
+        board.vcpu_mut(1).unwrap().state.activity = Some(CpuActivity::Running);
+        Some(board)
+    }
+
+    #[test]
+    fn windows_ap_cr8_updates_its_own_lapic_tpr() {
+        let code = [
+            0x48, 0xc7, 0xc0, 5, 0, 0, 0, // mov rax, 5
+            0x44, 0x0f, 0x22, 0xc0, // mov cr8, rax
+            0xf4,
+        ];
+        let Some(mut turbo_board) = ap_board(&code, true) else {
+            return;
+        };
+        let turbo_lapics = turbo_board.lapic.clone();
+        turbo_lapics
+            .for_cpu(1)
+            .unwrap()
+            .request_fixed_edge(0x40)
+            .unwrap();
+        let turbo = run_ap(&mut turbo_board, 8, true);
+        let Some(mut interpreter_board) = ap_board(&code, false) else {
+            unreachable!();
+        };
+        let interpreter_lapics = interpreter_board.lapic.clone();
+        interpreter_lapics
+            .for_cpu(1)
+            .unwrap()
+            .request_fixed_edge(0x40)
+            .unwrap();
+        let interpreter = run_ap(&mut interpreter_board, 8, false);
+        assert_eq!(turbo, interpreter);
+        for lapics in [turbo_lapics, interpreter_lapics] {
+            assert_eq!(lapics.for_cpu(1).unwrap().tpr(), 0x50);
+            assert_eq!(lapics.for_cpu(0).unwrap().tpr(), 0);
+        }
+    }
+
+    #[test]
+    fn windows_interleaved_tags_ap_diagnostic_journals() {
+        let cases: &[(&[u8], usize)] = &[
+            (&[0xba, 0x34, 0x12, 0, 0, 0xec, 0xf4], 0), // mov edx,0x1234; in al,dx
+            (&[0xb9, 0xfa, 0x03, 0, 0, 0x0f, 0x32], 1), // absent MSR -> #GP
+            (
+                &[0x0f, 0x20, 0xc0, 0x35, 0, 0, 1, 0, 0x0f, 0x22, 0xc0, 0xf4],
+                2,
+            ), // toggle CR0.WP
+        ];
+        for (code, kind) in cases {
+            for turbo in [false, true] {
+                let Some(mut board) = ap_board(code, turbo) else {
+                    continue;
+                };
+                let bsp_cr3 = tables(&mut board, fixture::TABLES_0, 0x60_0000, 0);
+                patch(&mut board, fixture::CODE_0, &[0xf4]);
+                install(
+                    &mut board,
+                    0,
+                    long_state(fixture::CODE_0, fixture::STACK_0, bsp_cr3, false),
+                    FIRMWARE_EFER,
+                );
+                board.bus_mut().enable_device_error_log(10, 10);
+                board.bus_mut().enable_msr_gp_journal(10);
+                board.enable_cr0_journal(10);
+                let _ = run_windows_interleaved(&mut board, 20);
+                match kind {
+                    0 => {
+                        let report = board.bus().device_error_log().unwrap().report();
+                        assert_eq!(
+                            (report.groups[0].vcpu, report.groups[0].first_retired),
+                            (1, 2)
+                        );
+                    }
+                    1 => {
+                        let entries = board.bus().msr_gp_journal().unwrap().entries();
+                        assert_eq!((entries[0].vcpu, entries[0].retired), (1, 2));
+                    }
+                    2 => {
+                        let entries = board.cr0_journal().unwrap().entries();
+                        assert_eq!((entries[0].vcpu, entries[0].retired), (1, 3));
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn windows_ap_cpuid_reports_its_apic_id() {
+        let code = [
+            0xb8, 1, 0, 0, 0, // mov eax, 1
+            0x0f, 0xa2, // cpuid
+            0xf4,
+        ];
+        let Some(mut turbo_board) = ap_board(&code, true) else {
+            return;
+        };
+        run_ap(&mut turbo_board, 8, true);
+        let Some(mut interpreter_board) = ap_board(&code, false) else {
+            unreachable!();
+        };
+        run_ap(&mut interpreter_board, 8, false);
+        for board in [&turbo_board, &interpreter_board] {
+            let vcpu = board.vcpu(1).unwrap();
+            assert_eq!(vcpu.state.gpr[Register::Rbx as usize] >> 24, 1);
+            assert_eq!(vcpu.state.rip, CODE_1 + 8);
+        }
+    }
+
+    #[test]
+    fn windows_ap_rdtsc_charges_its_own_quantum_device_time() {
+        let Some(mut turbo_board) = ap_board(&[0x0f, 0x31, 0xf4], true) else {
+            return;
+        };
+        let turbo_executed = run_ap(&mut turbo_board, 4, true);
+        let Some(mut interpreter_board) = ap_board(&[0x0f, 0x31, 0xf4], false) else {
+            unreachable!();
+        };
+        let interpreter_executed = run_ap(&mut interpreter_board, 4, false);
+        let expected = Executed {
+            retired: 1,
+            partial_rep: false,
+            device_ns: 1_000,
+        };
+        assert_eq!(turbo_executed, expected);
+        assert_eq!(interpreter_executed, expected);
+        assert_eq!(turbo_board.vcpu(1).unwrap().state.rip, CODE_1 + 2);
+        assert_eq!(interpreter_board.vcpu(1).unwrap().state.rip, CODE_1 + 2);
+        assert_eq!(
+            turbo_board.vcpu(1).unwrap().state.gpr,
+            interpreter_board.vcpu(1).unwrap().state.gpr
+        );
+        assert_eq!(
+            turbo_board.vcpu(1).unwrap().state,
+            interpreter_board.vcpu(1).unwrap().state
+        );
+    }
+
+    #[test]
+    fn windows_ap_timer_write_ends_its_quantum() {
+        let mut code = vec![0x48, 0xb8]; // movabs rax, LOCAL_APIC_MMIO_BASE + 0x380
+        code.extend_from_slice(&(crate::LOCAL_APIC_MMIO_BASE + 0x380).to_le_bytes());
+        code.extend_from_slice(&[0xba, 0x78, 0x56, 0x34, 0x12]); // mov edx, 0x12345678
+        code.extend_from_slice(&[0x89, 0x10, 0xf4]); // mov [rax], edx; hlt
+        let Some(mut turbo_board) = ap_board(&code, true) else {
+            return;
+        };
+        let turbo = run_ap(&mut turbo_board, 20, true);
+        let Some(mut interpreter_board) = ap_board(&code, false) else {
+            unreachable!();
+        };
+        let interpreter = run_ap(&mut interpreter_board, 20, false);
+        assert_eq!(turbo, interpreter);
+        assert_eq!(turbo.retired, 3);
+        assert_eq!(turbo_board.vcpu(1).unwrap().state.rip, CODE_1 + 17);
+        assert_eq!(interpreter_board.vcpu(1).unwrap().state.rip, CODE_1 + 17);
+    }
+
+    struct LateBoardIrq {
+        polls: std::sync::Arc<AtomicUsize>,
+        acknowledged: std::sync::Arc<AtomicUsize>,
+        pending_after: usize,
+    }
+
+    impl crate::irq_source::BoardIrqSource for LateBoardIrq {
+        fn pending_vector(&self) -> Option<u8> {
+            let polls = self.polls.fetch_add(1, Ordering::SeqCst) + 1;
+            (polls >= self.pending_after && self.acknowledged.load(Ordering::SeqCst) == 0)
+                .then_some(0x30)
+        }
+
+        fn acknowledge(&mut self, _vector: u8) {
+            self.acknowledged.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn next_deadline_ns(&self) -> Option<u64> {
+            None
+        }
+    }
+
+    fn run_ap_source_probe() -> (usize, usize, u32) {
+        use crate::firmware_board::vcpu_quantum::fixture;
+
+        let mut board = board(2);
+        fixture::system(&mut board, false);
+        let code = [fixture::enable_lapic(), fixture::HLT_LOOP.to_vec()].concat();
+        let cr3 = tables(&mut board, fixture::TABLES_1, 0x80_0000, 0);
+        patch(&mut board, fixture::CODE_1, &code);
+        install(
+            &mut board,
+            1,
+            long_state(fixture::CODE_1, fixture::STACK_1, cr3, true),
+            FIRMWARE_EFER,
+        );
+        let polls = std::sync::Arc::new(AtomicUsize::new(0));
+        let acknowledged = std::sync::Arc::new(AtomicUsize::new(0));
+        board.irq_source = Box::new(LateBoardIrq {
+            polls: polls.clone(),
+            acknowledged: acknowledged.clone(),
+            pending_after: 1,
+        });
+        {
+            let parts = board.interleaved_quantum_parts().unwrap();
+            let com1 = Mutex::new(parts.com1);
+            let env = crate::firmware_board::vcpu_quantum::ThreadQuantumEnv {
+                bus: parts.bus,
+                uart: parts.uart.clone(),
+                acpi_pm: parts.acpi_pm.clone(),
+                pit: parts.pit.clone(),
+                pit_ioapic_source: parts.pit_ioapic_source.clone(),
+                stop_on_pit_write: false,
+                nvme: parts.nvme.clone(),
+                uart_irq_source: parts.uart_irq_source,
+                uart_ioapic_source: parts.uart_ioapic_source,
+                rdtsc_clock: parts.rdtsc_clock,
+                com1: &com1,
+            };
+            let lapic = parts.lapic.for_cpu(1).unwrap();
+            let mut consecutive_faults = 0;
+            let mut stop = || false;
+            let mut machine_stop = None;
+            let mut guest_exit = false;
+            let source = parts.irq_source;
+            run_windows_vcpu_quantum(
+                QuantumCall {
+                    env: &env,
+                    vcpu: &mut parts.vcpus[1],
+                    engine: None,
+                    cpu: 1,
+                    lapic: &lapic,
+                    source: &mut *source,
+                    gate: &TestGate,
+                    budget: 16,
+                    deadline_cut: false,
+                    consecutive_faults: &mut consecutive_faults,
+                    stop: &mut stop,
+                    native_stop: None,
+                    machine_stop: &mut machine_stop,
+                    guest_exit: &mut guest_exit,
+                    fetch_cache: None,
+                    nvme_pending: None,
+                },
+                &WindowsShared::new(FIRMWARE_EFER),
+                &mut 0,
+                None,
+                &mut WindowsSmpObservations::default(),
+            )
+            .unwrap();
+        }
+        (
+            polls.load(Ordering::SeqCst),
+            acknowledged.load(Ordering::SeqCst),
+            fixture::dword(&mut board, fixture::COUNTER_1),
+        )
+    }
+
+    #[test]
+    fn windows_interleaved_does_not_offer_bsp_irq_source_to_ap() {
+        // The AP has a board source with a vector ready at entry. Its own Local APIC is the only
+        // source it may poll; the BSP source must remain untouched.
+        let (polls, acknowledged, vectors) = run_ap_source_probe();
+        assert_eq!(polls, 0, "AP must not poll the BSP source");
+        assert_eq!(acknowledged, 0, "AP must not acknowledge the BSP vector");
+        assert_eq!(
+            vectors, 0,
+            "AP's IDT handler must not receive the BSP source"
+        );
+    }
+}
