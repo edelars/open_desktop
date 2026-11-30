@@ -16,21 +16,38 @@ public enum IOSurfaceBrokerInterfaces {
     }
 }
 
-@objc public protocol IOSurfaceDirectRPC { func ping(_ reply: @escaping (Bool) -> Void) }
+@objc public protocol IOSurfaceDirectRPC {
+    func challenge(_ helperNonce: Data, reply: @escaping (Data?, Data?) -> Void)
+    func authenticate(_ helperMAC: Data, reply: @escaping (Bool) -> Void)
+    func ping(_ reply: @escaping (Bool) -> Void)
+}
 public enum IOSurfaceDirectInterface { public static func make() -> NSXPCInterface { NSXPCInterface(with: IOSurfaceDirectRPC.self) } }
 
-/// Private, bounded Stage A bootstrap record. No endpoint or capability crosses this stream.
+/// Versioned private bootstrap; capability is sent only through inherited fd 8.
 public struct IOSurfaceRelayRecord: Codable {
     public let version: Int
     public let service: String
     public let run: String
     public let epoch: UInt64
-    public init(service: String, run: String, epoch: UInt64) {
-        self.version = 1; self.service = service; self.run = run; self.epoch = epoch
+    public private(set) var capability: Data
+    public let app: IOSurfacePeerIdentity
+    public let broker: IOSurfacePeerIdentity
+    public let deadline: UInt64
+    public let testCrossService: String?
+    public init(service: String, run: String, epoch: UInt64, capability: Data,
+                app: IOSurfacePeerIdentity, broker: IOSurfacePeerIdentity, deadline: UInt64, testCrossService: String? = nil) {
+        self.version = 2; self.service = service; self.run = run; self.epoch = epoch
+        self.capability = capability; self.app = app; self.broker = broker; self.deadline = deadline; self.testCrossService = testCrossService
+    }
+    public mutating func clearCapability() {
+        IOSurfaceIdentity.erase(&capability)
     }
     public func send(to fd: Int32) -> Bool {
-        guard let data = try? JSONEncoder().encode(self), data.count > 0, data.count <= 512 else { return false }
-        let bytes = [UInt8(UInt16(data.count) >> 8), UInt8(UInt16(data.count) & 255)] + data
+        guard var data = try? JSONEncoder().encode(self) else { return false }
+        defer { IOSurfaceIdentity.erase(&data) }
+        guard data.count > 0, data.count <= 2048 else { return false }
+        var bytes = [UInt8(UInt16(data.count) >> 8), UInt8(UInt16(data.count) & 255)] + data
+        defer { bytes.withUnsafeMutableBytes { if let base = $0.baseAddress { _ = memset_s(base, $0.count, 0, $0.count) } } }
         var offset = 0
         while offset < bytes.count {
             let n = bytes.withUnsafeBytes { Darwin.write(fd, $0.baseAddress!.advanced(by: offset), $0.count - offset) }
@@ -43,6 +60,10 @@ public struct IOSurfaceRelayRecord: Codable {
         let deadline = DispatchTime.now().uptimeNanoseconds + 5_000_000_000
         func readExactly(_ count: Int) -> [UInt8]? {
             var bytes = [UInt8](repeating: 0, count: count); var offset = 0
+            var complete = false
+            defer {
+                if !complete { bytes.withUnsafeMutableBytes { if let base = $0.baseAddress { _ = memset_s(base, $0.count, 0, $0.count) } } }
+            }
             while offset < count {
                 var poller = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
                 let now = DispatchTime.now().uptimeNanoseconds
@@ -55,14 +76,24 @@ public struct IOSurfaceRelayRecord: Codable {
                 if n < 0 && errno == EINTR { continue }
                 guard n > 0 else { return nil }; offset += n
             }
+            complete = true
             return bytes
         }
         guard let header = readExactly(2) else { return nil }
         let length = Int(header[0]) * 256 + Int(header[1])
-        guard (1...512).contains(length), let body = readExactly(length),
-              let value = try? JSONDecoder().decode(Self.self, from: Data(body)), value.version == 1,
+        guard (1...2048).contains(length), var body = readExactly(length) else { return nil }
+        defer { body.withUnsafeMutableBytes { if let base = $0.baseAddress { _ = memset_s(base, $0.count, 0, $0.count) } } }
+        var encoded = Data(body)
+        defer { IOSurfaceIdentity.erase(&encoded) }
+        guard var value = try? JSONDecoder().decode(Self.self, from: encoded) else { return nil }
+        guard value.version == 2, value.capability.count == 32,
+              value.app.cdhash.count == 20, value.broker.cdhash.count == 20,
+              value.app.pid > 0, value.broker.pid > 0, value.deadline > DispatchTime.now().uptimeNanoseconds,
               UUID(uuidString: value.run) != nil, value.epoch > 0,
-              value.service.hasPrefix("dev.opendesk.s10-17."), value.service.utf8.count <= 128 else { return nil }
+              value.service.hasPrefix("dev.opendesk.s10-17."), value.service.utf8.count <= 128,
+              value.testCrossService == nil || (value.testCrossService!.hasPrefix("dev.opendesk.s10-17.") &&
+                                                value.testCrossService!.utf8.count <= 128 && value.testCrossService! != value.service)
+              else { value.clearCapability(); return nil }
         return value
     }
 }

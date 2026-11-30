@@ -20,7 +20,10 @@ final class IOSurfaceRelayRecordTests: XCTestCase {
         defer { close(sockets[0]); close(sockets[1]) }
         var one: Int32 = 1
         _ = setsockopt(sockets[0], SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-        let record = IOSurfaceRelayRecord(service: "dev.opendesk.s10-17.501.test", run: UUID().uuidString, epoch: 1)
+        let peer = IOSurfacePeerIdentity(pid: 1, euid: 1, asid: 1, cdhash: Data(repeating: 1, count: 20))
+        let record = IOSurfaceRelayRecord(service: "dev.opendesk.s10-17.501.test", run: UUID().uuidString, epoch: 1,
+                                           capability: Data(repeating: 2, count: 32), app: peer, broker: peer,
+                                           deadline: DispatchTime.now().uptimeNanoseconds + 30_000_000_000)
         let data = try JSONEncoder().encode(record)
         let packet = [UInt8(data.count >> 8), UInt8(data.count & 255)] + data
         let split = packet.count - 7

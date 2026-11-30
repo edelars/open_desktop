@@ -373,14 +373,19 @@ public struct ControlClientLaunch {
     public var inputChannel: Bool
     /// S10-17 Stage A private relay fixture; normal UI never enables it.
     public var iosurfaceBrokerRelayTest: Bool
+    public var iosurfaceBrokerAdversaryTest: Bool
+    public var iosurfaceBrokerCrossService: String?
 
     public init(vmhostPath: String, bundlePath: String, displayChannel: Bool = true, inputChannel: Bool = false,
-                iosurfaceBrokerRelayTest: Bool = false) {
+                iosurfaceBrokerRelayTest: Bool = false, iosurfaceBrokerAdversaryTest: Bool = false,
+                iosurfaceBrokerCrossService: String? = nil) {
         self.vmhostPath = vmhostPath
         self.bundlePath = bundlePath
         self.displayChannel = displayChannel
         self.inputChannel = inputChannel
         self.iosurfaceBrokerRelayTest = iosurfaceBrokerRelayTest
+        self.iosurfaceBrokerAdversaryTest = iosurfaceBrokerAdversaryTest
+        self.iosurfaceBrokerCrossService = iosurfaceBrokerCrossService
     }
 }
 
@@ -481,8 +486,10 @@ public final class ControlClientV2 {
         if let input { Darwin.close(input.child) }
         if let bootstrap { Darwin.close(bootstrap.child) }
         if let brokerLease, let bootstrap {
-            let ok = brokerLease.register(vmhostPID: child) && IOSurfaceRelayRecord(
-                service: brokerLease.service, run: brokerLease.run, epoch: brokerLease.epoch).send(to: bootstrap.parent)
+            let registered = brokerLease.register(vmhostPID: child)
+            let adversaryRejected = !launch.iosurfaceBrokerAdversaryTest || (registered && brokerLease.probeWrongHelperPID(executable: launch.vmhostPath))
+            if launch.iosurfaceBrokerAdversaryTest && adversaryRejected { fputs("S10-17 RELAY WRONG HELPER PID REJECTED\n", stderr) }
+            let ok = registered && adversaryRejected && (brokerLease.bootstrapRecord(testCrossService: launch.iosurfaceBrokerCrossService)?.send(to: bootstrap.parent) ?? false)
             Darwin.close(bootstrap.parent)
             if !ok {
                 brokerLease.close(); VMHostLaunch.terminateChild(child)
@@ -630,6 +637,11 @@ public final class ControlClientV2 {
         socket.shutdown()
     }
 
+    /// Private smoke hook: simulate loss of the app side of the authenticated XPC connection.
+    public func interruptIOSurfaceRelayForSmoke() {
+        queue.async { [weak self] in _ = self?.iosurfaceBrokerLease?.close() }
+    }
+
     /// Ends the connection and stops the process by the policy of the protocol (section 11): the socket is shut down, SIGTERM, up to
     /// 500 ms, SIGKILL; the status is collected. Not a normal stop: use `stop()` for that.
     public func terminate() {
@@ -646,6 +658,8 @@ public final class ControlClientV2 {
                 let handler = eventHandler
                 deliveryQueue.async { handler(event) }
             case .complete(let id, let result):
+                if case .success(.ack(let ack)) = result, ack.ackedKind == ControlV2Kind.stop.rawValue,
+                   let lease = iosurfaceBrokerLease { relayCleanupSucceeded = lease.close() }
                 if let completion = completions.removeValue(forKey: id) { deliveryQueue.async { completion(result) } }
             case .violation(let text):
                 guard !violationReported else { continue }

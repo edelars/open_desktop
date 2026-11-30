@@ -15,9 +15,10 @@ struct OpenDesktopApp: App {
 
     init() {
         let arguments = Array(CommandLine.arguments.dropFirst())
-        if arguments.count == 2 && ["--iosurface-relay-smoke", "--iosurface-relay-smoke-fail", "--iosurface-relay-smoke-timeout"].contains(arguments[0]) {
-            let mode = arguments[0].hasSuffix("-fail") ? "fail" : arguments[0].hasSuffix("-timeout") ? "timeout" : "normal"
-            IOSurfaceRelaySmoke.run(bundle: arguments[1], mode: mode)
+        if (arguments.count == 2 || arguments.count == 3) && arguments[0].hasPrefix("--iosurface-relay-smoke") {
+            let mode = arguments[0].replacingOccurrences(of: "--iosurface-relay-smoke", with: "")
+            IOSurfaceRelaySmoke.run(bundle: arguments[1], mode: mode.isEmpty ? "normal" : String(mode.dropFirst()),
+                                    crossService: arguments.count == 3 ? arguments[2] : nil)
         }
         let options: AppOptions
         do {
