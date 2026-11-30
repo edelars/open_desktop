@@ -48,6 +48,44 @@ enum IOSurfaceStaleSmoke {
         fputs("\(pre)\n\(post)\nSAME_PID CLOSE BOOTOUT REAP PASS\n", stderr)
     }
 
+    static func surfaceTransfer(hold: Bool = false) -> Never {
+        DispatchQueue.global().async {
+            let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/od-vmhost").path
+            do {
+                let lease = try IOSurfaceBrokerLease(vmhost: helper, testSurface: true)
+                let process = Process(); let input = Pipe(); let output = Pipe()
+                process.executableURL = URL(fileURLWithPath: helper)
+                process.arguments = [hold ? "--iosurface-transfer-fixture-hold" : "--iosurface-transfer-fixture"]
+                process.standardInput = input; process.standardOutput = output
+                let done = DispatchSemaphore(value: 0)
+                process.terminationHandler = { _ in done.signal() }
+                try process.run()
+                defer {
+                    _ = lease.close(); try? input.fileHandleForWriting.close(); try? output.fileHandleForReading.close()
+                    if process.isRunning { _ = kill(process.processIdentifier, SIGKILL); _ = done.wait(timeout: .now() + 2) }
+                }
+                let pid = process.processIdentifier
+                guard lease.register(vmhostPID: pid), var record = lease.bootstrapRecord() else { throw POSIXError(.EIO) }
+                let sent = record.send(to: input.fileHandleForWriting.fileDescriptor); record.clearCapability()
+                if hold {
+                    guard sent, let held = readLine(output.fileHandleForReading.fileDescriptor),
+                          held == "SURFACE HELD PID=\(pid)" else { throw POSIXError(.EIO) }
+                    fputs("\(held) SERVICE=\(lease.service)\n", stderr); fflush(stderr)
+                    guard done.wait(timeout: .now() + 8) == .success else { throw POSIXError(.ETIMEDOUT) }
+                    guard lease.close() else { throw POSIXError(.EIO) }
+                    fputs("SURFACE HOLD CLEANUP HELPER=\(pid) BOOTOUT REAP PASS\n", stderr)
+                    exit(1)
+                }
+                guard sent, let result = readLine(output.fileHandleForReading.fileDescriptor), result.contains("RELEASE PASS"),
+                      done.wait(timeout: .now() + 5) == .success, process.terminationStatus == 0,
+                      lease.close() else { throw POSIXError(.EIO) }
+                fputs("\(result)\nSURFACE HELPER=\(pid) EXIT0 REAP BOOTOUT PASS\n", stderr)
+                exit(0)
+            } catch { fputs("SURFACE FAIL: \(error)\n", stderr); exit(1) }
+        }
+        dispatchMain()
+    }
+
     static func run(bundle: String) -> Never {
         DispatchQueue.global().async {
             let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/od-vmhost").path

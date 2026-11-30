@@ -23,6 +23,8 @@ struct VmHostSmoke {
             if let status = IOSurfaceBrokerMode.run(args) { exit(status) }
             if let status = IOSurfaceBrokerClient.adversary(args: args) { exit(status) }
             if args == ["--iosurface-revocation-fixture"] { exit(IOSurfaceRevocationFixture.run()) }
+            if args == ["--iosurface-transfer-fixture"] { exit(IOSurfaceTransferFixture.run()) }
+            if args == ["--iosurface-transfer-fixture-hold"] { exit(IOSurfaceTransferFixture.run(hold: true)) }
             #if DEBUG
             if args.count == 5, args[0] == "--socket-fd", args[1] == "3",
                args[2] == "--iosurface-bootstrap-leak-check",

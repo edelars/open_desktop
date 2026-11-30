@@ -1,5 +1,7 @@
 import Foundation
 import Darwin
+import IOSurface
+import ODAtomics
 
 // S10-17 Stage A: typed endpoint relay.  The endpoint intentionally travels
 // only as an NSXPC value on REGISTER/GET, never through fd 8 or a plist.
@@ -20,8 +22,17 @@ public enum IOSurfaceBrokerInterfaces {
     func challenge(_ helperNonce: Data, reply: @escaping (Data?, Data?) -> Void)
     func authenticate(_ helperMAC: Data, reply: @escaping (Bool) -> Void)
     func ping(_ reply: @escaping (Bool) -> Void)
+    func offerSurface(_ surfaces: [IOSurface], generation: Int, reply: @escaping (Bool) -> Void)
+    func releaseSurface(reply: @escaping ([IOSurface]) -> Void)
+    func finishSurface(reply: @escaping (Bool) -> Void)
 }
-public enum IOSurfaceDirectInterface { public static func make() -> NSXPCInterface { NSXPCInterface(with: IOSurfaceDirectRPC.self) } }
+public enum IOSurfaceDirectInterface {
+    public static func make() -> NSXPCInterface {
+        let interface = NSXPCInterface(with: IOSurfaceDirectRPC.self)
+        od_xpc_allow_surface_arrays(Unmanaged.passUnretained(interface).toOpaque())
+        return interface
+    }
+}
 
 /// Versioned private bootstrap; capability is sent only through inherited fd 8.
 public struct IOSurfaceRelayRecord: Codable {

@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import IOSurface
 
 /// Transient per-run LaunchAgent lease for S10-17 Stage A.  No capability is
 /// placed in its plist or arguments; this object is only the typed endpoint relay.
@@ -10,6 +11,7 @@ public final class IOSurfaceBrokerLease: NSObject, NSXPCListenerDelegate {
     private let appIdentity: IOSurfacePeerIdentity
     private let helperHash: Data
     private let testTimeout: String?
+    private let testSurface: Bool
     private var capability: Data
     private var brokerIdentity: IOSurfacePeerIdentity?
     private var brokerConnection: NSXPCConnection?
@@ -27,7 +29,7 @@ public final class IOSurfaceBrokerLease: NSObject, NSXPCListenerDelegate {
     private let cleanupDone = DispatchGroup()
     private var cleanupStarted = false
 
-    public init(vmhost: String, testTimeout: String? = nil) throws {
+    public init(vmhost: String, testTimeout: String? = nil, testSurface: Bool = false) throws {
         let id = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
         guard let executable = Bundle.main.executableURL?.path,
               let appHash = IOSurfaceIdentity.cdhash(path: executable),
@@ -37,6 +39,7 @@ public final class IOSurfaceBrokerLease: NSObject, NSXPCListenerDelegate {
         appIdentity = IOSurfacePeerIdentity(pid: getpid(), euid: geteuid(), asid: asid, cdhash: appHash)
         helperHash = vmhostHash
         self.testTimeout = testTimeout
+        self.testSurface = testSurface
         capability = secret
         deadline = DispatchTime.now().uptimeNanoseconds + 20_000_000_000
         run = UUID().uuidString
@@ -166,7 +169,7 @@ public final class IOSurfaceBrokerLease: NSObject, NSXPCListenerDelegate {
               IOSurfaceIdentity.pin(connection, cdhash: helperHash) else { lock.unlock(); return false }
         directClaimed = true
         let service = IOSurfaceDirectService(capability: capability, run: run, epoch: epoch, deadline: deadline,
-                                             testTimeout: testTimeout == "direct")
+                                             testTimeout: testTimeout == "direct", testSurface: testSurface)
         connection.exportedInterface = IOSurfaceDirectInterface.make()
         connection.exportedObject = service
         connection.invalidationHandler = { [weak self, weak connection, weak service] in
@@ -192,13 +195,25 @@ final class IOSurfaceDirectService: NSObject, IOSurfaceDirectRPC {
     private var authenticated = false
     private var attempted = false
     private let testTimeout: Bool
-    init(capability: Data, run: String, epoch: UInt64, deadline: UInt64, testTimeout: Bool = false) {
+    private let testSurface: Bool
+    private var heldSurface: IOSurface?
+    private var surfaceStage = 0
+    private var surfaceReleased = false
+    private var surfaceID: UInt32?
+    private var surfaceImports = 0
+    private var surfaceDrops = 0
+    init(capability: Data, run: String, epoch: UInt64, deadline: UInt64, testTimeout: Bool = false, testSurface: Bool = false) {
         self.capability = capability; self.run = run; self.epoch = epoch; self.deadline = deadline; self.testTimeout = testTimeout
+        self.testSurface = testSurface
     }
     deinit { close() }
     func close() {
         lock.lock(); defer { lock.unlock() }
         IOSurfaceIdentity.erase(&capability)
+        if heldSurface != nil { heldSurface = nil; surfaceDrops += 1 }
+        if testSurface && surfaceImports > 0 && surfaceStage != 3 {
+            fputs("SURFACE APP_CLOSE IMPORTS=\(surfaceImports) DROPS=\(surfaceDrops) TEXTURES=0\n", stderr)
+        }
         authenticated = false; attempted = true; helperNonce = nil; appNonce = nil
     }
     func challenge(_ nonce: Data, reply: @escaping (Data?, Data?) -> Void) {
@@ -221,6 +236,31 @@ final class IOSurfaceDirectService: NSObject, IOSurfaceDirectRPC {
     }
     func ping(_ reply: @escaping (Bool) -> Void) {
         lock.lock(); let ok = authenticated; lock.unlock(); reply(ok)
+    }
+    func offerSurface(_ surfaces: [IOSurface], generation: Int, reply: @escaping (Bool) -> Void) {
+        lock.lock(); defer { lock.unlock() }
+        guard authenticated, testSurface, surfaces.count == 1, generation == surfaceStage + 1,
+              generation != 2 || surfaceReleased,
+              generation <= 2, let surface = surfaces.first,
+              generation == 1 || surfaceID == IOSurfaceGetID(surface as IOSurfaceRef),
+              IOSurfaceTransferProof.digest(surface) == IOSurfaceTransferProof.hashes[generation - 1] else { reply(false); return }
+        if heldSurface != nil { heldSurface = nil; surfaceDrops += 1 }
+        heldSurface = surface; surfaceImports += 1; surfaceID = IOSurfaceGetID(surface as IOSurfaceRef); surfaceStage = generation
+        reply(true)
+    }
+    func releaseSurface(reply: @escaping ([IOSurface]) -> Void) {
+        lock.lock(); defer { lock.unlock() }
+        guard authenticated, testSurface, surfaceStage == 1, !surfaceReleased, let surface = heldSurface,
+              IOSurfaceTransferProof.digest(surface) == IOSurfaceTransferProof.hashes[0] else { reply([]); return }
+        surfaceReleased = true; reply([surface])
+    }
+    func finishSurface(reply: @escaping (Bool) -> Void) {
+        lock.lock(); defer { lock.unlock() }
+        guard authenticated, testSurface, surfaceStage == 2, let surface = heldSurface,
+              IOSurfaceTransferProof.digest(surface) == IOSurfaceTransferProof.hashes[1] else { reply(false); return }
+        heldSurface = nil; surfaceDrops += 1; surfaceStage = 3
+        fputs("SURFACE APP_IMPORTS=\(surfaceImports) APP_DROPS=\(surfaceDrops) TEXTURES=0\n", stderr)
+        reply(surfaceImports == 2 && surfaceDrops == 2)
     }
 }
 

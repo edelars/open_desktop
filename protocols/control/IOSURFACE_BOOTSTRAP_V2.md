@@ -1,6 +1,6 @@
 # Test-only IOSurface bootstrap v2
 
-This private opt-in protocol is a bounded proof for S10-17. It does not carry frames or implement the product IOSurface transport. Version 1 is not accepted by this version.
+This private opt-in protocol is a bounded proof for S10-17. Its C1 specimen carries one synthetic IOSurface, not guest frames or the product IOSurface transport. Version 1 is not accepted by this version.
 
 ## fd 8
 
@@ -11,6 +11,10 @@ App sends a big-endian unsigned 16-bit JSON length followed by exactly that many
 Each run uses a distinct launchd service. App REGISTER sends its anonymous listener endpoint and exact spawned helper PID over XPC. Broker allows REGISTER only from the expected app PID and GET only from the registered helper PID; effective UID, audit session and pinned active 20-byte CDHash constrain both. App and helper pin the broker's CDHash before resuming their connections; app records broker PID from the trusted XPC metadata after REGISTER and conveys it on fd 8. The helper verifies broker PID/EUID/ASID on GET. The direct app listener accepts only the spawned helper PID/EUID/ASID and pins its CDHash. The helper pins app CDHash and verifies its trusted PID/EUID/ASID.
 
 The helper sends a fresh 32-byte nonce. App sends a fresh 32-byte nonce and HMAC-SHA256 with the capability over the UTF-8 string `OpenDesktop/S10-17/auth/v1/app/<lowercase UUID>/`, followed by big-endian 64-bit epoch, helper nonce, app nonce. Helper verifies it, and sends the corresponding HMAC with role `helper`; app verifies before enabling direct PING. One challenge and one successful authentication are allowed per accepted connection. Wrong proof, role, run, epoch, nonce, or capability fails authentication; replay of the challenge/authentication is refused. PING before authentication fails.
+
+## C1 synthetic capability specimen
+
+Only an explicitly enabled test lease accepts these methods, after direct authentication. `offerSurface:generation:reply:` carries an array containing exactly one `IOSurface`; the XPC interface explicitly permits only `NSArray` and `IOSurface` for that array. The receiver checks non-planar 64×64 BGRA, four bytes per element, stride 256, allocation 16384, and SHA-256 of all 16384 bytes. Generation 1 must be byte `0x11`; generation 2 must be `0xa5` and identify the same IOSurface. `releaseSurfaceWithReply:` is accepted once after generation 1 and returns the retained surface for rewriting; generation 2 is rejected until RELEASE. The receiver keeps a reference and reads each pattern after the helper's scoped reference has been dropped. `finishSurfaceWithReply:` verifies generation 2 and drops the receiver's retained reference. Duplicate, out-of-order, unauthenticated and non-test requests fail. This is a two-pattern CPU-access probe, not a GPU ownership protocol or a definition of product frame PRESENT/RELEASE.
 
 ## Lifetime and limitations
 
