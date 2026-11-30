@@ -39,6 +39,7 @@ struct ControlV2Options {
     let firmwareOwnerTestImagePath: String?
     let firmwareOwnerConInTest: Bool
     let stage11AgentProbeTest: Bool
+    let iosurfaceBootstrapFD: Int32?
 
     static let usage = "usage: od-vmhost --control-v2 --socket-fd FD --bundle PATH [--display-fd FD] [--input-fd FD] "
         + "[--input-version 1|2] [--firmware-owner-test-image PATH [--firmware-owner-conin-test]] [--stage11-agent-probe-test] "
@@ -57,6 +58,7 @@ struct ControlV2Options {
         var firmwareOwnerTestImagePath: String?
         var firmwareOwnerConInTest = false
         var stage11AgentProbeTest = false
+        var iosurfaceBootstrapFD: Int32?
         var sawFlag = false
         var index = 0
         while index < args.count {
@@ -98,6 +100,7 @@ struct ControlV2Options {
                 agentTestShutdownTimeoutMs = milliseconds
             case "--firmware-owner-test-image":
                 firmwareOwnerTestImagePath = value
+            case "--iosurface-bootstrap-fd": iosurfaceBootstrapFD = try descriptor(value)
             default: throw ControlV2UsageError(message: usage)
             }
             index += 2
@@ -122,7 +125,7 @@ struct ControlV2Options {
         } else if firmwareOwnerConInTest {
             throw ControlV2UsageError(message: "--firmware-owner-conin-test requires --firmware-owner-test-image")
         }
-        let descriptors = [socketFD] + [displayFD, inputFD, agentTestFD].compactMap { $0 }
+        let descriptors = [socketFD] + [displayFD, inputFD, agentTestFD, iosurfaceBootstrapFD].compactMap { $0 }
         guard Set(descriptors).count == descriptors.count else {
             throw ControlV2UsageError(message: "descriptors of control, display, input and agent test must differ")
         }
@@ -139,12 +142,16 @@ struct ControlV2Options {
         try validateEndpoint(socketFD, role: "--socket-fd")
         if let displayFD { try validateEndpoint(displayFD, role: "--display-fd") }
         if let inputFD { try validateEndpoint(inputFD, role: "--input-fd") }
+        if let iosurfaceBootstrapFD {
+            guard iosurfaceBootstrapFD == 8 else { throw ControlV2UsageError(message: "bootstrap descriptor must be 8") }
+            try validateEndpoint(iosurfaceBootstrapFD, role: "--iosurface-bootstrap-fd")
+        }
         return ControlV2Options(socketFD: socketFD, bundlePath: bundle, displayFD: displayFD, inputFD: inputFD,
                                 inputVersion: inputVersion, agentTestFD: agentTestFD,
                                 agentTestShutdownTimeoutMs: agentTestShutdownTimeoutMs,
                                 firmwareOwnerTestImagePath: firmwareOwnerTestImagePath,
                                 firmwareOwnerConInTest: firmwareOwnerConInTest,
-                                stage11AgentProbeTest: stage11AgentProbeTest)
+                                stage11AgentProbeTest: stage11AgentProbeTest, iosurfaceBootstrapFD: iosurfaceBootstrapFD)
     }
 
     /// The test-only injected guest endpoint is a stream socket. Validate it before ControlV2Host mutates descriptor flags.
@@ -755,6 +762,12 @@ enum ControlV2Host {
     /// Runs the mode to its end and returns the exit status of the process (section 12.3).
     static func run(_ options: ControlV2Options) -> Int32 {
         signal(SIGPIPE, SIG_IGN)
+        if let fd = options.iosurfaceBootstrapFD {
+            let record = IOSurfaceRelayRecord.receive(from: fd)
+            close(fd)
+            guard let record else { return VMHostExitStatus.usage }
+            guard IOSurfaceBrokerClient.ping(service: record.service) else { return VMHostExitStatus.usage }
+        }
         let socketFD = options.socketFD
         var one: Int32 = 1
         _ = setsockopt(socketFD, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))

@@ -20,6 +20,7 @@ struct VmHostSmoke {
         var socketFD: Int32 = -1
         do {
             let args = Array(CommandLine.arguments.dropFirst())
+            if let status = IOSurfaceBrokerMode.run(args) { exit(status) }
             #if DEBUG
             if args.count == 5, args[0] == "--socket-fd", args[1] == "3",
                args[2] == "--iosurface-bootstrap-leak-check",

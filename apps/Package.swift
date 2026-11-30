@@ -48,7 +48,7 @@ let package = Package(
             path: "vmhost/Sources",
             exclude: ["ODHostABI", ".gitkeep"],
             sources: [
-                "InputChannel.swift", "InputOwnerSmoke.swift", "FirmwareMachineOwner.swift", "FrameTransport.swift", "DisplayFrameBenchmark.swift", "DisplayFaultHook.swift", "BundleLock.swift", "Lifecycle.swift", "LinuxDirectRunner.swift", "AgentProtocol.swift", "AgentService.swift", "ControlV2Host.swift", "VMHostMain.swift",
+                "InputChannel.swift", "InputOwnerSmoke.swift", "FirmwareMachineOwner.swift", "FrameTransport.swift", "DisplayFrameBenchmark.swift", "DisplayFaultHook.swift", "BundleLock.swift", "Lifecycle.swift", "LinuxDirectRunner.swift", "AgentProtocol.swift", "AgentService.swift", "IOSurfaceBroker.swift", "ControlV2Host.swift", "VMHostMain.swift",
             ],
             linkerSettings: [
                 .unsafeFlags([hostLibrary("debug")], .when(configuration: .debug)),

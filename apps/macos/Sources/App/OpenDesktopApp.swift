@@ -14,6 +14,11 @@ struct OpenDesktopApp: App {
     @NSApplicationDelegateAdaptor(AppLifecycle.self) private var lifecycle
 
     init() {
+        let arguments = Array(CommandLine.arguments.dropFirst())
+        if arguments.count == 2 && ["--iosurface-relay-smoke", "--iosurface-relay-smoke-fail", "--iosurface-relay-smoke-timeout"].contains(arguments[0]) {
+            let mode = arguments[0].hasSuffix("-fail") ? "fail" : arguments[0].hasSuffix("-timeout") ? "timeout" : "normal"
+            IOSurfaceRelaySmoke.run(bundle: arguments[1], mode: mode)
+        }
         let options: AppOptions
         do {
             options = try AppOptions(arguments: Array(CommandLine.arguments.dropFirst()))

@@ -371,12 +371,16 @@ public struct ControlClientLaunch {
     public var displayChannel: Bool
     /// Create the input socketpair (`--input-fd 4`); the parent end is taken with `takeInputSocket()`.
     public var inputChannel: Bool
+    /// S10-17 Stage A private relay fixture; normal UI never enables it.
+    public var iosurfaceBrokerRelayTest: Bool
 
-    public init(vmhostPath: String, bundlePath: String, displayChannel: Bool = true, inputChannel: Bool = false) {
+    public init(vmhostPath: String, bundlePath: String, displayChannel: Bool = true, inputChannel: Bool = false,
+                iosurfaceBrokerRelayTest: Bool = false) {
         self.vmhostPath = vmhostPath
         self.bundlePath = bundlePath
         self.displayChannel = displayChannel
         self.inputChannel = inputChannel
+        self.iosurfaceBrokerRelayTest = iosurfaceBrokerRelayTest
     }
 }
 
@@ -395,6 +399,10 @@ public final class ControlClientV2 {
     private let pid: pid_t?
     private var displayFD: Int32?
     private var inputFD: Int32?
+    private var iosurfaceBrokerLease: IOSurfaceBrokerLease?
+    /// Private relay smoke evidence, read only after the exited event.
+    public private(set) var relayService: String?
+    public private(set) var relayCleanupSucceeded: Bool?
     private var core = ControlV2ClientCore()
     private var completions: [UInt32: Completion] = [:]
     private var finished = false
@@ -430,6 +438,8 @@ public final class ControlClientV2 {
         let control: (parent: Int32, child: Int32)
         var display: (parent: Int32, child: Int32)?
         var input: (parent: Int32, child: Int32)?
+        var brokerLease: IOSurfaceBrokerLease?
+        var bootstrap: (parent: Int32, child: Int32)?
         do {
             control = try VMHostLaunch.makeSocketPair()
             opened += [control.parent, control.child]
@@ -441,6 +451,11 @@ public final class ControlClientV2 {
                 input = try VMHostLaunch.makeSocketPair()
                 opened += [input!.parent, input!.child]
             }
+            if launch.iosurfaceBrokerRelayTest {
+                bootstrap = try VMHostLaunch.makeIOSurfaceBootstrapSocketPair()
+                opened += [bootstrap!.parent, bootstrap!.child]
+                brokerLease = try IOSurfaceBrokerLease(vmhost: launch.vmhostPath)
+            }
         } catch {
             closeAll()
             throw error
@@ -451,10 +466,11 @@ public final class ControlClientV2 {
         }
         let child: pid_t
         do {
+            let arguments = ["--control-v2", "--bundle", launch.bundlePath]
             child = try VMHostLaunch.spawnHelper(
-                path: launch.vmhostPath, extraArguments: ["--control-v2", "--bundle", launch.bundlePath],
+                path: launch.vmhostPath, extraArguments: arguments,
                 parentFD: control.parent, childFD: control.child, input: input, inputVersion: 2, display: display,
-                closeOtherDescriptors: true)
+                iosurfaceBootstrap: bootstrap, closeOtherDescriptors: true)
         } catch {
             closeAll()
             throw error
@@ -463,10 +479,24 @@ public final class ControlClientV2 {
         Darwin.close(control.child)
         if let display { Darwin.close(display.child) }
         if let input { Darwin.close(input.child) }
+        if let bootstrap { Darwin.close(bootstrap.child) }
+        if let brokerLease, let bootstrap {
+            let ok = brokerLease.register(vmhostPID: child) && IOSurfaceRelayRecord(
+                service: brokerLease.service, run: brokerLease.run, epoch: brokerLease.epoch).send(to: bootstrap.parent)
+            Darwin.close(bootstrap.parent)
+            if !ok {
+                brokerLease.close(); VMHostLaunch.terminateChild(child)
+                Darwin.close(control.parent)
+                if let display { Darwin.close(display.parent) }; if let input { Darwin.close(input.parent) }
+                throw VMHostLaunchError.spawnFailed
+            }
+        }
         let client = ControlClientV2(
             socketFD: control.parent, pid: child, displayFD: display?.parent, inputFD: input?.parent,
             deliveryQueue: deliveryQueue, eventHandler: eventHandler)
         client.exitGrace = exitGrace
+        client.iosurfaceBrokerLease = brokerLease
+        client.relayService = brokerLease?.service
         client.begin()
         return client
     }
@@ -751,6 +781,8 @@ public final class ControlClientV2 {
     private func finish(status: Int32?) {
         guard !finished else { return }
         finished = true
+        if let lease = iosurfaceBrokerLease { relayCleanupSucceeded = lease.close() }
+        iosurfaceBrokerLease = nil
         process(core.close())
         let termination: ControlClientExit.Termination
         if let status {
