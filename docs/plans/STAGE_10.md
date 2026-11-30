@@ -424,7 +424,9 @@
 
 **C2, 2026-11-30:** экспериментальный opt-in CPU-only fixture подключает два IOSurface к одному firmware owner через authenticated direct XPC. Нормативные границы — [контракт](../../protocols/control/IOSURFACE_FRAME_TRANSPORT_V1.md); результаты и ограничения — [отчёт](../reports/STAGE_10_REPORT.md#s10-17-c2-guest-frame-pool). Это не product presentation и не выбор транспорта по производительности; S10-17 остаётся открытой.
 
-**C3 contract:** отдельный [GPU v2](../../protocols/control/IOSURFACE_FRAME_GPU_V2.md) задаёт lifetime и drain для будущего ограниченного эксперимента. Runtime prototype, фактический показ и измерения ещё не выполнены; статус задачи не изменился.
+**C3 contract:** отдельный [GPU v2](../../protocols/control/IOSURFACE_FRAME_GPU_V2.md) задаёт lifetime и drain для будущего ограниченного эксперимента. Полный межпроцессный runtime prototype, фактический показ и измерения ещё не подтверждены; статус задачи не изменился.
+
+**C3 API prerequisite:** локальный [synthetic CPU→GPU probe](../../tests/system/iosurface_gpu_prerequisite.swift) с `.shared` IOSurface прошёл три проверки всех байтов на Apple M3 Max; [отчёт](../reports/STAGE_10_REPORT.md#s10-17-c3-gpu-prototype--preliminary-not-accepted) фиксирует также предварительный WIP и отсутствие фактического показа. Межпроцессная GPU-приёмка и S10-17 остаются открыты.
 
 - [ ] Критерий задачи не принят; bounded test harness PASS (2026-11-29), product integration/A-B remain open.
 - **B2 lifetime proof:** штатно собранный подписанный debug bundle прошёл process matrix: раздельный SIGKILL app/helper/broker после READY, broker/direct timeout, сохранённый stale endpoint и параллельные cross-run. [Raw evidence](../reports/data/stage10/s10-17-b2-lifetime-2026-11-29.txt); на момент B2 отзыв тем же ранее авторизованным PID оставался открытым, проверен в B3 ниже. Регистрация/совместная авария, отказ самоуничтожения job, release и реальный `/Applications` остаются открыты.
