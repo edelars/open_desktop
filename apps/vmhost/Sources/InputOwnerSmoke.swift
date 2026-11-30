@@ -88,6 +88,7 @@ final class FirmwareInputOwner {
     private static let conInMaxChunks = 96
 
     private let machineOwner: FirmwareMachineOwner
+    private let shouldContinue: () -> Bool
     private var machine: od_input_machine_handle_v1 { machineOwner.machine }
     private var endpoint: od_input_endpoint_handle_v1 { machineOwner.endpoint }
     private(set) var mode: InputDisplayMode?
@@ -106,8 +107,9 @@ final class FirmwareInputOwner {
     private(set) var conInInputViolation: String?
     private(set) var lastConInGeneration: UInt64 = 0
 
-    init(machineOwner: FirmwareMachineOwner = FirmwareMachineOwner()) {
+    init(machineOwner: FirmwareMachineOwner = FirmwareMachineOwner(), shouldContinue: @escaping () -> Bool = { true }) {
         self.machineOwner = machineOwner
+        self.shouldContinue = shouldContinue
     }
 
     func publishFrame(on fd: Int32) throws {
@@ -233,7 +235,9 @@ final class FirmwareInputOwner {
                                allowHaltedAfterExpectedFrame: Bool = false) throws -> OwnedFrame {
         var lastObservedGeneration = lastConInGeneration
         for attempt in 0..<Self.conInMaxChunks {
+            guard shouldContinue() else { throw InputChannelHostError.setup("ConIn owner cancelled after transport loss") }
             let result = try machineOwner.run(instructions: Self.conInChunk)
+            guard shouldContinue() else { throw InputChannelHostError.setup("ConIn owner cancelled after transport loss") }
             let display = try displaySnapshot()
             if display.frame_generation != lastObservedGeneration {
                 let frame = try readConInFrame()

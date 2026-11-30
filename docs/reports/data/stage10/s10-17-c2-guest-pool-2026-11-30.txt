@@ -1,0 +1,168 @@
+S10-17 C2 test-only guest pool, 2026-11-30
+macOS 26.7.1 (25G241), arm64, Xcode 27.1 (27A9275)
+Base commit: 6996238; debug app and release VMHost, ad-hoc signed hardened runtime; codesign --verify --strict --deep PASS.
+Fixture /private/tmp/od-s1016-conin.odfw SHA256 9c995f17c017b24d2e30efc380311c36c239cb3c909ecaa14831d374120aaefb
+Command: python3 tests/system/iosurface_c2_guest_frames_smoke.py /private/tmp/od-s1017-c2-app/OpenDesktop.app /private/tmp/od-s1016-conin.odfw --output /private/tmp/od-s1017-c2-final3-matrix.log
+Additional: protocol XCTest 7/7, producer XCTest 3/3, receiver XCTest 4/4; release VMHost build and signature verification PASS.
+Only explicit fixture references are counted; kernel/framework deallocation is not established. No product window/Metal/resize/multiscreen or A-B.
+
+Build, packaging and targeted verification (run from repository root):
+CLANG_MODULE_CACHE_PATH=/private/tmp/od-s1017-c2-clang SWIFTPM_MODULECACHE_OVERRIDE=/private/tmp/od-s1017-c2-swift swift test --package-path apps --disable-sandbox --filter IOSurfaceFrameProtocolTests
+CLANG_MODULE_CACHE_PATH=/private/tmp/od-s1017-c2-clang SWIFTPM_MODULECACHE_OVERRIDE=/private/tmp/od-s1017-c2-swift swift build --package-path apps --disable-sandbox --build-system native --scratch-path /private/tmp/od-s1017-c2-release -c release --product od-vmhost
+python3 tools/build/build_app_bundle.py --configuration debug --skip-build --output /private/tmp/od-s1017-c2-app
+cp /private/tmp/od-s1017-c2-release/release/od-vmhost /private/tmp/od-s1017-c2-app/OpenDesktop.app/Contents/Helpers/od-vmhost
+codesign --force --sign - --options runtime --entitlements apps/vmhost/Configuration/vmhost.entitlements /private/tmp/od-s1017-c2-app/OpenDesktop.app/Contents/Helpers/od-vmhost
+codesign --force --sign - --options runtime --entitlements apps/macos/Configuration/OpenDesktop.entitlements /private/tmp/od-s1017-c2-app/OpenDesktop.app
+codesign --verify --strict --deep /private/tmp/od-s1017-c2-app/OpenDesktop.app
+/usr/bin/xcrun xctest -XCTest OpenDesktopVMHostTests.IOSurfaceFrameProducerTests apps/.build/out/Products/Debug/OpenDesktopVMHostTests.xctest
+/usr/bin/xcrun xctest -XCTest OpenDesktopMacTests.IOSurfaceFrameReceiverTests apps/.build/out/Products/Debug/OpenDesktopMacTests.xctest
+App executable SHA256 ed1866db35b6a2366300179fe59f92f7a2bbf260492297994033e7dc6ce031b0; app CDHash 1af81313468c0a2997c7c81470f9c6832c6e6a92.
+VMHost SHA256 9dc60fa46361809ef23d42a5c988f248e4c58ad503a4f8baf133a5cf4ba0808b; helper CDHash 91dd6268a3927ea96d22b1aacaeff5f508e9fa3f.
+
+MODE invalid-image exit=1
+C2 SERVICE dev.opendesk.s10-17.501.1dd4f503420f4b9fbe0e6808ee1b7571 HELPER=32012
+C2 PRODUCER CREATES=2 SLOT0=277 SLOT1=342
+C2 OWNER ERROR: Error Domain=NSCocoaErrorDomain Code=260 "The file “missing.odfw” couldn’t be opened because there is no such file." UserInfo={NSFilePath=/private/tmp/od-c2-5005rk4z/missing.odfw, NSURL=file:///private/tmp/od-c2-5005rk4z/missing.odfw, NSUnderlyingError=0xcb0c840c0 {Error Domain=NSPOSIXErrorDomain Code=2 "No such file or directory"}}
+C2 PRODUCER DROPS=2 TEXTURES=0
+C2 FAIL: Error Domain=NSPOSIXErrorDomain Code=5 "Input/output error"
+
+JOB_ABSENT HELPER_GONE elapsed=0.59s
+MODE during-guest exit=1
+C2 SERVICE dev.opendesk.s10-17.501.7697f756455e4fd68e21d42d1c41a887 HELPER=32045
+C2 PRODUCER CREATES=2 SLOT0=277 SLOT1=342
+od-vmhost: input-owner ConIn waiting_for=READY chunks=8
+C2 OWNER ERROR: input channel: ConIn owner cancelled after transport loss
+od-vmhost: input-owner endpoint_unbound=true
+od-vmhost: input-owner summary accepted=0 focus_lost=0 queue_full_retry=0 stale_abs=0 wheel_accepted=0 unsupported=0 absent=0
+C2 PRODUCER DROPS=2 TEXTURES=0
+C2 FAIL: Error Domain=NSPOSIXErrorDomain Code=5 "Input/output error"
+
+JOB_ABSENT HELPER_GONE mode=during-guest exit=1
+MODE normal exit=0
+C2 SERVICE dev.opendesk.s10-17.501.667dea88c9854ae591c48040b9e7625b HELPER=32123
+C2 PRODUCER CREATES=2 SLOT0=277 SLOT1=342
+od-vmhost: input-owner ConIn waiting_for=READY chunks=8
+od-vmhost: input-owner ConIn waiting_for=READY chunks=16
+od-vmhost: input-owner ConIn waiting_for=READY chunks=24
+od-vmhost: input-owner ConIn waiting_for=READY chunks=32
+od-vmhost: input-owner ConIn waiting_for=READY chunks=40
+od-vmhost: input-owner ConIn waiting_for=READY chunks=48
+od-vmhost: input-owner ConIn READY generation=2 epoch=1 sha256=5fb54a52d1ff462760e082c3affd1c70184d14b36c32b805cf531bba28347279 GUEST_DELIVERY=0
+C2 CONSUMER IMPORTS=2 SLOT0=277 SLOT1=342
+C2 PRODUCER slot=0 generation=2 lease=1 sha256=5fb54a52d1ff462760e082c3affd1c70184d14b36c32b805cf531bba28347279 surface=277 token=4f444953000102009b87e7ee244b43bb90b7501fa5cad1310000000000000001b4a92c21fc754f84b84e61ca4d14b4850000000000000001000000000000000000000000000000020000000000000001
+C2 CONSUMER slot=0 generation=2 lease=1 sha256=5fb54a52d1ff462760e082c3affd1c70184d14b36c32b805cf531bba28347279 surface=277 token=4f444953000102009b87e7ee244b43bb90b7501fa5cad1310000000000000001b4a92c21fc754f84b84e61ca4d14b4850000000000000001000000000000000000000000000000020000000000000001
+C2 PRODUCER slot=1 generation=3 lease=2 sha256=c496aeb060e1332889e16df0e7374e97ec40b98cb9231342dd96f01b3c3b2e27 surface=342 token=4f444953000102009b87e7ee244b43bb90b7501fa5cad1310000000000000001b4a92c21fc754f84b84e61ca4d14b4850000000000000001000000000000000100000000000000030000000000000002
+od-vmhost: input-owner ConIn DOWN generation=3 epoch=1 sha256=c496aeb060e1332889e16df0e7374e97ec40b98cb9231342dd96f01b3c3b2e27
+C2 CONSUMER slot=1 generation=3 lease=2 sha256=c496aeb060e1332889e16df0e7374e97ec40b98cb9231342dd96f01b3c3b2e27 surface=342 token=4f444953000102009b87e7ee244b43bb90b7501fa5cad1310000000000000001b4a92c21fc754f84b84e61ca4d14b4850000000000000001000000000000000100000000000000030000000000000002
+C2 PRODUCER slot=0 generation=4 lease=3 sha256=ce8d0b31eed3a2a78cc828b265788551a28734e80fc823f96a0ade93d42438a1 surface=277 token=4f444953000102009b87e7ee244b43bb90b7501fa5cad1310000000000000001b4a92c21fc754f84b84e61ca4d14b4850000000000000001000000000000000000000000000000040000000000000003
+od-vmhost: input-owner ConIn UP generation=4 epoch=1 sha256=ce8d0b31eed3a2a78cc828b265788551a28734e80fc823f96a0ade93d42438a1
+C2 CONSUMER slot=0 generation=4 lease=3 sha256=ce8d0b31eed3a2a78cc828b265788551a28734e80fc823f96a0ade93d42438a1 surface=277 token=4f444953000102009b87e7ee244b43bb90b7501fa5cad1310000000000000001b4a92c21fc754f84b84e61ca4d14b4850000000000000001000000000000000000000000000000040000000000000003
+C2 CONSUMER DROPS=2 RELEASES=3 TEXTURES=0
+od-vmhost: input-owner endpoint_unbound=true
+od-vmhost: input-owner summary accepted=2 focus_lost=0 queue_full_retry=0 stale_abs=0 wheel_accepted=0 unsupported=0 absent=0
+C2 PRODUCER DROPS=2 TEXTURES=0
+C2 BOTH_HELD NO_READ=2
+C2 REUSED_SLOT=0 GENERATION=4 READS=3
+C2 OWNER COMPLETE RELEASES=3 CLOSE PASS
+C2 HELPER=32123 EXIT0 REAP BOOTOUT PASS
+MODE helper exit=1
+C2 SERVICE dev.opendesk.s10-17.501.c00381de52cb4b078e96742273c86b9d HELPER=32666
+C2 PRODUCER CREATES=2 SLOT0=277 SLOT1=342
+od-vmhost: input-owner ConIn waiting_for=READY chunks=8
+od-vmhost: input-owner ConIn waiting_for=READY chunks=16
+od-vmhost: input-owner ConIn waiting_for=READY chunks=24
+od-vmhost: input-owner ConIn waiting_for=READY chunks=32
+od-vmhost: input-owner ConIn waiting_for=READY chunks=40
+od-vmhost: input-owner ConIn waiting_for=READY chunks=48
+od-vmhost: input-owner ConIn READY generation=2 epoch=1 sha256=5fb54a52d1ff462760e082c3affd1c70184d14b36c32b805cf531bba28347279 GUEST_DELIVERY=0
+C2 CONSUMER IMPORTS=2 SLOT0=277 SLOT1=342
+C2 PRODUCER slot=0 generation=2 lease=1 sha256=5fb54a52d1ff462760e082c3affd1c70184d14b36c32b805cf531bba28347279 surface=277 token=4f444953000102003f1b391532a7443f89d92926911f356b00000000000000014c36b37fa8e84b5199dac0921a8b7dc10000000000000001000000000000000000000000000000020000000000000001
+C2 CONSUMER slot=0 generation=2 lease=1 sha256=5fb54a52d1ff462760e082c3affd1c70184d14b36c32b805cf531bba28347279 surface=277 token=4f444953000102003f1b391532a7443f89d92926911f356b00000000000000014c36b37fa8e84b5199dac0921a8b7dc10000000000000001000000000000000000000000000000020000000000000001
+C2 PRODUCER slot=1 generation=3 lease=2 sha256=c496aeb060e1332889e16df0e7374e97ec40b98cb9231342dd96f01b3c3b2e27 surface=342 token=4f444953000102003f1b391532a7443f89d92926911f356b00000000000000014c36b37fa8e84b5199dac0921a8b7dc10000000000000001000000000000000100000000000000030000000000000002
+od-vmhost: input-owner ConIn DOWN generation=3 epoch=1 sha256=c496aeb060e1332889e16df0e7374e97ec40b98cb9231342dd96f01b3c3b2e27
+C2 CONSUMER slot=1 generation=3 lease=2 sha256=c496aeb060e1332889e16df0e7374e97ec40b98cb9231342dd96f01b3c3b2e27 surface=342 token=4f444953000102003f1b391532a7443f89d92926911f356b00000000000000014c36b37fa8e84b5199dac0921a8b7dc10000000000000001000000000000000100000000000000030000000000000002
+C2 HELD SERVICE=dev.opendesk.s10-17.501.c00381de52cb4b078e96742273c86b9d HELPER=32666 PENDING=3
+C2 CONSUMER TERMINAL_DROPS=2 TEXTURES=0
+C2 HELD CLEANUP REAP BOOTOUT PASS
+
+JOB_ABSENT HELPER_GONE mode=helper exit=1
+MODE broker exit=1
+C2 SERVICE dev.opendesk.s10-17.501.c2be4841a77849bbb17246abe62a6ee0 HELPER=32942
+C2 PRODUCER CREATES=2 SLOT0=277 SLOT1=342
+od-vmhost: input-owner ConIn waiting_for=READY chunks=8
+od-vmhost: input-owner ConIn waiting_for=READY chunks=16
+od-vmhost: input-owner ConIn waiting_for=READY chunks=24
+od-vmhost: input-owner ConIn waiting_for=READY chunks=32
+od-vmhost: input-owner ConIn waiting_for=READY chunks=40
+od-vmhost: input-owner ConIn waiting_for=READY chunks=48
+od-vmhost: input-owner ConIn READY generation=2 epoch=1 sha256=5fb54a52d1ff462760e082c3affd1c70184d14b36c32b805cf531bba28347279 GUEST_DELIVERY=0
+C2 CONSUMER IMPORTS=2 SLOT0=277 SLOT1=342
+C2 PRODUCER slot=0 generation=2 lease=1 sha256=5fb54a52d1ff462760e082c3affd1c70184d14b36c32b805cf531bba28347279 surface=277 token=4f44495300010200707ee39edbd646af987540952d9848a90000000000000001878f2b6756bc48a9b8699367b894884d0000000000000001000000000000000000000000000000020000000000000001
+C2 CONSUMER slot=0 generation=2 lease=1 sha256=5fb54a52d1ff462760e082c3affd1c70184d14b36c32b805cf531bba28347279 surface=277 token=4f44495300010200707ee39edbd646af987540952d9848a90000000000000001878f2b6756bc48a9b8699367b894884d0000000000000001000000000000000000000000000000020000000000000001
+C2 PRODUCER slot=1 generation=3 lease=2 sha256=c496aeb060e1332889e16df0e7374e97ec40b98cb9231342dd96f01b3c3b2e27 surface=342 token=4f44495300010200707ee39edbd646af987540952d9848a90000000000000001878f2b6756bc48a9b8699367b894884d0000000000000001000000000000000100000000000000030000000000000002
+od-vmhost: input-owner ConIn DOWN generation=3 epoch=1 sha256=c496aeb060e1332889e16df0e7374e97ec40b98cb9231342dd96f01b3c3b2e27
+C2 CONSUMER slot=1 generation=3 lease=2 sha256=c496aeb060e1332889e16df0e7374e97ec40b98cb9231342dd96f01b3c3b2e27 surface=342 token=4f44495300010200707ee39edbd646af987540952d9848a90000000000000001878f2b6756bc48a9b8699367b894884d0000000000000001000000000000000100000000000000030000000000000002
+C2 HELD SERVICE=dev.opendesk.s10-17.501.c2be4841a77849bbb17246abe62a6ee0 HELPER=32942 PENDING=3
+C2 CONSUMER TERMINAL_DROPS=2 TEXTURES=0
+C2 XPC ERROR: Error Domain=NSCocoaErrorDomain Code=4097 "connection to service with pid 32939 created from an endpoint" UserInfo={NSDebugDescription=connection to service with pid 32939 created from an endpoint}
+C2 XPC ERROR: Error Domain=NSCocoaErrorDomain Code=4097 "connection to service with pid 32939 created from an endpoint" UserInfo={NSDebugDescription=connection to service with pid 32939 created from an endpoint}
+od-vmhost: input-owner endpoint_unbound=true
+od-vmhost: input-owner summary accepted=1 focus_lost=0 queue_full_retry=0 stale_abs=0 wheel_accepted=0 unsupported=0 absent=0
+C2 PRODUCER DROPS=2 TEXTURES=0
+C2 HELD CLEANUP REAP BOOTOUT PASS
+
+JOB_ABSENT HELPER_GONE mode=broker exit=1
+MODE app exit=-9
+C2 SERVICE dev.opendesk.s10-17.501.093dfbae8dce481b93d9ed613f8ce27b HELPER=33490
+C2 PRODUCER CREATES=2 SLOT0=277 SLOT1=342
+od-vmhost: input-owner ConIn waiting_for=READY chunks=8
+od-vmhost: input-owner ConIn waiting_for=READY chunks=16
+od-vmhost: input-owner ConIn waiting_for=READY chunks=24
+od-vmhost: input-owner ConIn waiting_for=READY chunks=32
+od-vmhost: input-owner ConIn waiting_for=READY chunks=40
+od-vmhost: input-owner ConIn waiting_for=READY chunks=48
+od-vmhost: input-owner ConIn READY generation=2 epoch=1 sha256=5fb54a52d1ff462760e082c3affd1c70184d14b36c32b805cf531bba28347279 GUEST_DELIVERY=0
+C2 CONSUMER IMPORTS=2 SLOT0=277 SLOT1=342
+C2 PRODUCER slot=0 generation=2 lease=1 sha256=5fb54a52d1ff462760e082c3affd1c70184d14b36c32b805cf531bba28347279 surface=277 token=4f4449530001020058e000b74fab47a0aec5d9b4eedaacae0000000000000001009e840272c94e3eb7b930006edaf4af0000000000000001000000000000000000000000000000020000000000000001
+C2 CONSUMER slot=0 generation=2 lease=1 sha256=5fb54a52d1ff462760e082c3affd1c70184d14b36c32b805cf531bba28347279 surface=277 token=4f4449530001020058e000b74fab47a0aec5d9b4eedaacae0000000000000001009e840272c94e3eb7b930006edaf4af0000000000000001000000000000000000000000000000020000000000000001
+C2 PRODUCER slot=1 generation=3 lease=2 sha256=c496aeb060e1332889e16df0e7374e97ec40b98cb9231342dd96f01b3c3b2e27 surface=342 token=4f4449530001020058e000b74fab47a0aec5d9b4eedaacae0000000000000001009e840272c94e3eb7b930006edaf4af0000000000000001000000000000000100000000000000030000000000000002
+od-vmhost: input-owner ConIn DOWN generation=3 epoch=1 sha256=c496aeb060e1332889e16df0e7374e97ec40b98cb9231342dd96f01b3c3b2e27
+C2 CONSUMER slot=1 generation=3 lease=2 sha256=c496aeb060e1332889e16df0e7374e97ec40b98cb9231342dd96f01b3c3b2e27 surface=342 token=4f4449530001020058e000b74fab47a0aec5d9b4eedaacae0000000000000001009e840272c94e3eb7b930006edaf4af0000000000000001000000000000000100000000000000030000000000000002
+C2 HELD SERVICE=dev.opendesk.s10-17.501.093dfbae8dce481b93d9ed613f8ce27b HELPER=33490 PENDING=3
+C2 XPC ERROR: Error Domain=NSCocoaErrorDomain Code=4097 "connection to service with pid 33487 created from an endpoint" UserInfo={NSDebugDescription=connection to service with pid 33487 created from an endpoint}
+C2 XPC ERROR: Error Domain=NSCocoaErrorDomain Code=4097 "connection to service created from an endpoint" UserInfo={NSDebugDescription=connection to service created from an endpoint}
+od-vmhost: input-owner endpoint_unbound=true
+od-vmhost: input-owner summary accepted=1 focus_lost=0 queue_full_retry=0 stale_abs=0 wheel_accepted=0 unsupported=0 absent=0
+C2 PRODUCER DROPS=2 TEXTURES=0
+
+JOB_ABSENT HELPER_GONE mode=app exit=-9
+MODE fresh exit=0
+C2 SERVICE dev.opendesk.s10-17.501.7602d00cd0714dd899552f91b01c0b61 HELPER=34395
+C2 PRODUCER CREATES=2 SLOT0=277 SLOT1=342
+od-vmhost: input-owner ConIn waiting_for=READY chunks=8
+od-vmhost: input-owner ConIn waiting_for=READY chunks=16
+od-vmhost: input-owner ConIn waiting_for=READY chunks=24
+od-vmhost: input-owner ConIn waiting_for=READY chunks=32
+od-vmhost: input-owner ConIn waiting_for=READY chunks=40
+od-vmhost: input-owner ConIn waiting_for=READY chunks=48
+od-vmhost: input-owner ConIn READY generation=2 epoch=1 sha256=5fb54a52d1ff462760e082c3affd1c70184d14b36c32b805cf531bba28347279 GUEST_DELIVERY=0
+C2 CONSUMER IMPORTS=2 SLOT0=277 SLOT1=342
+C2 PRODUCER slot=0 generation=2 lease=1 sha256=5fb54a52d1ff462760e082c3affd1c70184d14b36c32b805cf531bba28347279 surface=277 token=4f44495300010200b76fb54172d34b0a8b2cd179fd334812000000000000000169b24c44bce2442686450ec9ba443f8a0000000000000001000000000000000000000000000000020000000000000001
+C2 CONSUMER slot=0 generation=2 lease=1 sha256=5fb54a52d1ff462760e082c3affd1c70184d14b36c32b805cf531bba28347279 surface=277 token=4f44495300010200b76fb54172d34b0a8b2cd179fd334812000000000000000169b24c44bce2442686450ec9ba443f8a0000000000000001000000000000000000000000000000020000000000000001
+C2 PRODUCER slot=1 generation=3 lease=2 sha256=c496aeb060e1332889e16df0e7374e97ec40b98cb9231342dd96f01b3c3b2e27 surface=342 token=4f44495300010200b76fb54172d34b0a8b2cd179fd334812000000000000000169b24c44bce2442686450ec9ba443f8a0000000000000001000000000000000100000000000000030000000000000002
+od-vmhost: input-owner ConIn DOWN generation=3 epoch=1 sha256=c496aeb060e1332889e16df0e7374e97ec40b98cb9231342dd96f01b3c3b2e27
+C2 CONSUMER slot=1 generation=3 lease=2 sha256=c496aeb060e1332889e16df0e7374e97ec40b98cb9231342dd96f01b3c3b2e27 surface=342 token=4f44495300010200b76fb54172d34b0a8b2cd179fd334812000000000000000169b24c44bce2442686450ec9ba443f8a0000000000000001000000000000000100000000000000030000000000000002
+C2 PRODUCER slot=0 generation=4 lease=3 sha256=ce8d0b31eed3a2a78cc828b265788551a28734e80fc823f96a0ade93d42438a1 surface=277 token=4f44495300010200b76fb54172d34b0a8b2cd179fd334812000000000000000169b24c44bce2442686450ec9ba443f8a0000000000000001000000000000000000000000000000040000000000000003
+od-vmhost: input-owner ConIn UP generation=4 epoch=1 sha256=ce8d0b31eed3a2a78cc828b265788551a28734e80fc823f96a0ade93d42438a1
+C2 CONSUMER slot=0 generation=4 lease=3 sha256=ce8d0b31eed3a2a78cc828b265788551a28734e80fc823f96a0ade93d42438a1 surface=277 token=4f44495300010200b76fb54172d34b0a8b2cd179fd334812000000000000000169b24c44bce2442686450ec9ba443f8a0000000000000001000000000000000000000000000000040000000000000003
+C2 CONSUMER DROPS=2 RELEASES=3 TEXTURES=0
+od-vmhost: input-owner endpoint_unbound=true
+od-vmhost: input-owner summary accepted=2 focus_lost=0 queue_full_retry=0 stale_abs=0 wheel_accepted=0 unsupported=0 absent=0
+C2 PRODUCER DROPS=2 TEXTURES=0
+C2 BOTH_HELD NO_READ=2
+C2 REUSED_SLOT=0 GENERATION=4 READS=3
+C2 OWNER COMPLETE RELEASES=3 CLOSE PASS
+C2 HELPER=34395 EXIT0 REAP BOOTOUT PASS
+C2 PROCESS MATRIX PASS
+
+C2 PROCESS MATRIX PASS (runner exit 0)

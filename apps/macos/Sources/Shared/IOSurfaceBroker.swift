@@ -25,6 +25,9 @@ public enum IOSurfaceBrokerInterfaces {
     func offerSurface(_ surfaces: [IOSurface], generation: Int, reply: @escaping (Bool) -> Void)
     func releaseSurface(reply: @escaping ([IOSurface]) -> Void)
     func finishSurface(reply: @escaping (Bool) -> Void)
+    func installPool(_ descriptor: Data, surfaces: [IOSurface], reply: @escaping (Data) -> Void)
+    func present(_ token: Data, reply: @escaping (Data) -> Void)
+    func closePool(_ identity: Data, reply: @escaping (Data) -> Void)
 }
 public enum IOSurfaceDirectInterface {
     public static func make() -> NSXPCInterface {

@@ -12,6 +12,7 @@ public final class IOSurfaceBrokerLease: NSObject, NSXPCListenerDelegate {
     private let helperHash: Data
     private let testTimeout: String?
     private let testSurface: Bool
+    private let testFramePool: Bool
     private var capability: Data
     private var brokerIdentity: IOSurfacePeerIdentity?
     private var brokerConnection: NSXPCConnection?
@@ -29,7 +30,7 @@ public final class IOSurfaceBrokerLease: NSObject, NSXPCListenerDelegate {
     private let cleanupDone = DispatchGroup()
     private var cleanupStarted = false
 
-    public init(vmhost: String, testTimeout: String? = nil, testSurface: Bool = false) throws {
+    public init(vmhost: String, testTimeout: String? = nil, testSurface: Bool = false, testFramePool: Bool = false) throws {
         let id = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
         guard let executable = Bundle.main.executableURL?.path,
               let appHash = IOSurfaceIdentity.cdhash(path: executable),
@@ -40,6 +41,7 @@ public final class IOSurfaceBrokerLease: NSObject, NSXPCListenerDelegate {
         helperHash = vmhostHash
         self.testTimeout = testTimeout
         self.testSurface = testSurface
+        self.testFramePool = testFramePool
         capability = secret
         deadline = DispatchTime.now().uptimeNanoseconds + 20_000_000_000
         run = UUID().uuidString
@@ -107,6 +109,15 @@ public final class IOSurfaceBrokerLease: NSObject, NSXPCListenerDelegate {
     }
     /// Only the private process smoke retains this object beyond listener closure.
     public func endpointForStaleSmoke() -> NSXPCListenerEndpoint { listener.endpoint }
+    /// Explicitly controlled only by the private C2 process fixture.
+    public func releaseFrameForTesting(slot: Int) -> Bool {
+        lock.lock(); let service = accepted.first?.exportedObject as? IOSurfaceDirectService; lock.unlock()
+        return service?.releaseFrameForTesting(slot: slot) ?? false
+    }
+    public func pendingFramesForTesting() -> Int {
+        lock.lock(); let service = accepted.first?.exportedObject as? IOSurfaceDirectService; lock.unlock()
+        return service?.pendingFramesForTesting() ?? 0
+    }
     /// A second copy of the signed helper is the wrong PID and must not GET the endpoint.
     public func probeWrongHelperPID(executable: String) -> Bool {
         let process = Process()
@@ -169,15 +180,21 @@ public final class IOSurfaceBrokerLease: NSObject, NSXPCListenerDelegate {
               IOSurfaceIdentity.pin(connection, cdhash: helperHash) else { lock.unlock(); return false }
         directClaimed = true
         let service = IOSurfaceDirectService(capability: capability, run: run, epoch: epoch, deadline: deadline,
-                                             testTimeout: testTimeout == "direct", testSurface: testSurface)
+                                             testTimeout: testTimeout == "direct", testSurface: testSurface,
+                                             testFramePool: testFramePool, onPoolFailure: { [weak self] in
+            DispatchQueue.global().async { _ = self?.close() }
+        })
         connection.exportedInterface = IOSurfaceDirectInterface.make()
         connection.exportedObject = service
-        connection.invalidationHandler = { [weak self, weak connection, weak service] in
+        let lost: () -> Void = { [weak self, weak connection, weak service] in
             service?.close()
             guard let self, let connection else { return }
             self.lock.lock(); self.accepted.removeAll { $0 === connection }; let wasClosed = self.closed; self.lock.unlock()
+            connection.invalidate()
             if !wasClosed { DispatchQueue.global().async { _ = self.close() } }
         }
+        connection.invalidationHandler = lost
+        connection.interruptionHandler = lost
         accepted.append(connection)
         connection.resume()
         lock.unlock()
@@ -202,14 +219,25 @@ final class IOSurfaceDirectService: NSObject, IOSurfaceDirectRPC {
     private var surfaceID: UInt32?
     private var surfaceImports = 0
     private var surfaceDrops = 0
-    init(capability: Data, run: String, epoch: UInt64, deadline: UInt64, testTimeout: Bool = false, testSurface: Bool = false) {
+    private var frameReceiver: IOSurfaceFrameReceiver?
+    private let onPoolFailure: () -> Void
+    init(capability: Data, run: String, epoch: UInt64, deadline: UInt64, testTimeout: Bool = false, testSurface: Bool = false,
+         testFramePool: Bool = false, onPoolFailure: @escaping () -> Void = {}) {
         self.capability = capability; self.run = run; self.epoch = epoch; self.deadline = deadline; self.testTimeout = testTimeout
         self.testSurface = testSurface
+        self.onPoolFailure = onPoolFailure
+        super.init()
+        if testFramePool, let uuid = UUID(uuidString: run) {
+            frameReceiver = IOSurfaceFrameReceiver(run: uuid, epoch: epoch, onFailure: { [weak self] in
+                self?.close(); onPoolFailure()
+            })
+        }
     }
     deinit { close() }
     func close() {
         lock.lock(); defer { lock.unlock() }
         IOSurfaceIdentity.erase(&capability)
+        frameReceiver?.close(); frameReceiver = nil
         if heldSurface != nil { heldSurface = nil; surfaceDrops += 1 }
         if testSurface && surfaceImports > 0 && surfaceStage != 3 {
             fputs("SURFACE APP_CLOSE IMPORTS=\(surfaceImports) DROPS=\(surfaceDrops) TEXTURES=0\n", stderr)
@@ -262,6 +290,23 @@ final class IOSurfaceDirectService: NSObject, IOSurfaceDirectRPC {
         fputs("SURFACE APP_IMPORTS=\(surfaceImports) APP_DROPS=\(surfaceDrops) TEXTURES=0\n", stderr)
         reply(surfaceImports == 2 && surfaceDrops == 2)
     }
+    private func authorizedFrameReceiver() -> IOSurfaceFrameReceiver? {
+        lock.lock(); defer { lock.unlock() }; return authenticated ? frameReceiver : nil
+    }
+    func installPool(_ descriptor: Data, surfaces: [IOSurface], reply: @escaping (Data) -> Void) {
+        guard let receiver = authorizedFrameReceiver() else { close(); reply(Data()); onPoolFailure(); return }
+        receiver.install(descriptor, surfaces: surfaces, reply: reply)
+    }
+    func present(_ token: Data, reply: @escaping (Data) -> Void) {
+        guard let receiver = authorizedFrameReceiver() else { close(); reply(Data()); onPoolFailure(); return }
+        receiver.present(token, reply: reply)
+    }
+    func closePool(_ identity: Data, reply: @escaping (Data) -> Void) {
+        guard let receiver = authorizedFrameReceiver() else { close(); reply(Data()); onPoolFailure(); return }
+        receiver.closePool(identity, reply: reply)
+    }
+    func releaseFrameForTesting(slot: Int) -> Bool { authorizedFrameReceiver()?.release(slot: slot) ?? false }
+    func pendingFramesForTesting() -> Int { authorizedFrameReceiver()?.pendingMask() ?? 0 }
 }
 
 private func launchctl(_ arguments: [String]) throws {

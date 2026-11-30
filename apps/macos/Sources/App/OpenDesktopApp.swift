@@ -20,6 +20,8 @@ struct OpenDesktopApp: App {
             if mode == "-stale" { IOSurfaceStaleSmoke.run(bundle: arguments[1]) }
             if mode == "-surface" { IOSurfaceStaleSmoke.surfaceTransfer() }
             if mode == "-surface-hold" { IOSurfaceStaleSmoke.surfaceTransfer(hold: true) }
+            if mode == "-frame" { IOSurfaceStaleSmoke.guestFramePool(imagePath: arguments[1]) }
+            if mode == "-frame-hold" { IOSurfaceStaleSmoke.guestFramePool(imagePath: arguments[1], hold: true) }
             IOSurfaceRelaySmoke.run(bundle: arguments[1], mode: mode.isEmpty ? "normal" : String(mode.dropFirst()),
                                     crossService: arguments.count == 3 ? arguments[2] : nil)
         }

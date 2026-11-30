@@ -422,6 +422,8 @@
 <a id="s10-17-plan"></a>
 ### S10-17. Решение по IOSurface
 
+**C2, 2026-11-30:** экспериментальный opt-in CPU-only fixture подключает два IOSurface к одному firmware owner через authenticated direct XPC. Нормативные границы — [контракт](../../protocols/control/IOSURFACE_FRAME_TRANSPORT_V1.md); результаты и ограничения — [отчёт](../reports/STAGE_10_REPORT.md#s10-17-c2-guest-frame-pool). Это не product presentation и не выбор транспорта по производительности; S10-17 остаётся открытой.
+
 - [ ] Критерий задачи не принят; bounded test harness PASS (2026-11-29), product integration/A-B remain open.
 - **B2 lifetime proof:** штатно собранный подписанный debug bundle прошёл process matrix: раздельный SIGKILL app/helper/broker после READY, broker/direct timeout, сохранённый stale endpoint и параллельные cross-run. [Raw evidence](../reports/data/stage10/s10-17-b2-lifetime-2026-11-29.txt); на момент B2 отзыв тем же ранее авторизованным PID оставался открытым, проверен в B3 ниже. Регистрация/совместная авария, отказ самоуничтожения job, release и реальный `/Applications` остаются открыты.
 - **B3, 2026-11-30:** fixture подтвердил PING до close и отказ старого PING и endpoint у того же PID после фактического закрытия lease и bootout; fresh run прошёл. [Evidence](../reports/data/stage10/s10-17-b3-revoke-2026-11-30.txt). Отказ reconnect дополнительно может объясняться one-connection gate; прежнее соединение проверено непосредственно. Прочие условия B2 и frame/A-B остаются открыты.

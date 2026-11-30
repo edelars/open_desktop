@@ -4,9 +4,9 @@ import ODShared
 
 /// Retains an actual endpoint object across listener close and a new run.
 enum IOSurfaceStaleSmoke {
-    private static func readLine(_ fd: Int32) -> String? {
+    private static func readLine(_ fd: Int32, seconds: UInt64 = 15) -> String? {
         var result = [UInt8]()
-        let deadline = DispatchTime.now().uptimeNanoseconds + 15_000_000_000
+        let deadline = DispatchTime.now().uptimeNanoseconds + seconds * 1_000_000_000
         while result.count < 512 {
             let now = DispatchTime.now().uptimeNanoseconds
             guard now < deadline else { return nil }
@@ -18,6 +18,62 @@ enum IOSurfaceStaleSmoke {
             result.append(byte)
         }
         return nil
+    }
+
+    static func guestFramePool(imagePath: String, hold: Bool = false) -> Never {
+        DispatchQueue.global().async {
+            let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/od-vmhost").path
+            do {
+                let lease = try IOSurfaceBrokerLease(vmhost: helper, testFramePool: true)
+                let process = Process(); let output = Pipe()
+                let sockets = try VMHostLaunch.makeIOSurfaceBootstrapSocketPair()
+                let parent = FileHandle(fileDescriptor: sockets.parent, closeOnDealloc: true)
+                let child = FileHandle(fileDescriptor: sockets.child, closeOnDealloc: true)
+                defer { try? parent.close(); try? child.close() }
+                process.executableURL = URL(fileURLWithPath: helper)
+                process.arguments = ["--iosurface-frame-fixture", imagePath]
+                process.standardInput = child; process.standardOutput = output
+                let done = DispatchSemaphore(value: 0)
+                process.terminationHandler = { _ in done.signal() }
+                try process.run()
+                defer {
+                    _ = lease.close(); try? output.fileHandleForReading.close()
+                    if process.isRunning { _ = kill(process.processIdentifier, SIGKILL); _ = done.wait(timeout: .now() + 2) }
+                }
+                try child.close(); try output.fileHandleForWriting.close()
+                let pid = process.processIdentifier
+                guard lease.register(vmhostPID: pid), var record = lease.bootstrapRecord() else { throw POSIXError(.EIO) }
+                fputs("C2 SERVICE \(lease.service) HELPER=\(pid)\n", stderr)
+                let sent = record.send(to: parent.fileDescriptor); record.clearCapability()
+                guard sent, let held = readLine(output.fileHandleForReading.fileDescriptor, seconds: 180),
+                      held == "C2 BOTH_HELD NO_READ=2" else { throw POSIXError(.EIO) }
+                let pendingDeadline = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+                while lease.pendingFramesForTesting() != 3 && DispatchTime.now().uptimeNanoseconds < pendingDeadline {
+                    Thread.sleep(forTimeInterval: 0.005)
+                }
+                guard lease.pendingFramesForTesting() == 3 else { throw POSIXError(.EIO) }
+                if hold {
+                    fputs("C2 HELD SERVICE=\(lease.service) HELPER=\(pid) PENDING=3\n", stderr); fflush(stderr)
+                    guard done.wait(timeout: .now() + 8) == .success, lease.close() else { throw POSIXError(.EIO) }
+                    fputs("C2 HELD CLEANUP REAP BOOTOUT PASS\n", stderr)
+                    exit(1)
+                }
+                guard lease.releaseFrameForTesting(slot: 0),
+                      let reused = readLine(output.fileHandleForReading.fileDescriptor, seconds: 180),
+                      reused == "C2 REUSED_SLOT=0 GENERATION=4 READS=3" else { throw POSIXError(.EIO) }
+                let reusedDeadline = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+                while lease.pendingFramesForTesting() != 3 && DispatchTime.now().uptimeNanoseconds < reusedDeadline {
+                    Thread.sleep(forTimeInterval: 0.005)
+                }
+                guard lease.pendingFramesForTesting() == 3, lease.releaseFrameForTesting(slot: 1), lease.releaseFrameForTesting(slot: 0),
+                      let complete = readLine(output.fileHandleForReading.fileDescriptor), complete == "C2 OWNER COMPLETE RELEASES=3 CLOSE PASS",
+                      done.wait(timeout: .now() + 5) == .success, process.terminationStatus == 0,
+                      lease.close() else { throw POSIXError(.EIO) }
+                fputs("\(held)\n\(reused)\n\(complete)\nC2 HELPER=\(pid) EXIT0 REAP BOOTOUT PASS\n", stderr)
+                exit(0)
+            } catch { fputs("C2 FAIL: \(error)\n", stderr); exit(1) }
+        }
+        dispatchMain()
     }
 
     private static func samePIDRevocation(helper: String) throws {
