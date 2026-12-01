@@ -75,6 +75,7 @@ MEMORY_MIB = 256
 COMMAND_TIMEOUT = 10.0
 RSS_GROWTH_LIMIT_PERCENT = 10.0
 EVENT_KINDS = ["sleep", "wake", "screens", "low-space", "memory"]
+AGENT_CAPABILITIES = 70
 STATE_NAMES = {1: "stopped", 2: "running", 3: "paused", 5: "failed"}
 # The table of transitions that a STATE_CHANGED may carry (control v2; start/pause/resume/stop of the test-only profile).
 TRANSITIONS = {(v2.STOPPED, v2.RUNNING), (v2.RUNNING, v2.PAUSED), (v2.PAUSED, v2.RUNNING), (v2.RUNNING, v2.STOPPED), (v2.PAUSED, v2.STOPPED)}
@@ -152,6 +153,7 @@ class Soak:
         self.app_samples: list[tuple[float, int]] = []
         self.counts = {"commands_sent": 0, "commands_answered": 0, "hangs": 0, "query_checks": 0, "state_mismatches": 0, "invalid_transitions": 0,
                        "unsolicited_state_changes": 0, "unrecognized_messages": 0, "stats_frames": 0, "vmhost_stderr_lines": 0,
+                       "agent_capability_snapshots": 0,
                        "app_stderr_lines": 0, "vmhost_exit_status_not_zero": 0, "vmhost_forced_kill": 0, "shutdown_failures": 0,
                        "app_exit_unexpected": 0,
                        "pause_resume_cycles": {"scheduled": 0, "probe": 0}, "stop_start_cycles": {"scheduled": 0, "probe": 0},
@@ -208,6 +210,20 @@ class Soak:
             raise v2.Failure(f"machine {machine.name}: STATS payload that cannot be decoded ({len(body)} bytes)")
         self.counts["stats_frames"] += 1
 
+    def account_agent_capabilities(self, machine: Machine, rid: int, body: bytes) -> int:
+        """Validate the known unsolicited capabilities snapshot (control v2, §6.10)."""
+        if rid != 0 or len(body) != 8:
+            self.counts["unrecognized_messages"] += 1
+            raise v2.Failure(f"machine {machine.name}: malformed AGENT_CAPABILITIES frame (request id {rid}, {len(body)} bytes)")
+        enabled_bits, reserved = struct.unpack("<II", body)
+        if reserved != 0:
+            self.counts["unrecognized_messages"] += 1
+            raise v2.Failure(f"machine {machine.name}: AGENT_CAPABILITIES reserved field is nonzero")
+        # The protocol permits compatible future capability bits, so this runner only validates
+        # the fixed layout and reserved field instead of rejecting bits unknown to this revision.
+        self.counts["agent_capability_snapshots"] += 1
+        return enabled_bits
+
     def request(self, machine: Machine, kind: int, payload: bytes, target: int | None = None) -> dict:
         """One request with the next ID; returns the terminal frame and the milliseconds to the STATE_CHANGED to `target` and to the answer."""
         conn = machine.conn
@@ -238,6 +254,9 @@ class Soak:
             got_kind, got_rid, body = item
             if got_kind == v2.STATS:
                 self.account_stats(machine, body)
+                continue
+            if got_kind == AGENT_CAPABILITIES:
+                self.account_agent_capabilities(machine, got_rid, body)
                 continue
             if got_rid != rid:
                 self.counts["unrecognized_messages"] += 1
@@ -287,6 +306,8 @@ class Soak:
             kind, rid, body = item
             if kind == v2.STATS:
                 self.account_stats(machine, body)
+            elif kind == AGENT_CAPABILITIES:
+                self.account_agent_capabilities(machine, rid, body)
             elif kind == v2.STATE_CHANGED:
                 self.account_change(machine, body, solicited=False)
             else:

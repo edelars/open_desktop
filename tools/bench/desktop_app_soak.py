@@ -53,6 +53,7 @@ EVENT_CODES = {"launch": 1, "state_changed": 2, "frame_accepted": 3, "ready": 4,
                "activation_policy": 13, "activation_snapshot": 14}
 STATE_CODES = {"stopped": 0, "starting": 1, "running": 2, "paused": 3, "shuttingDown": 4, "failed": 5}
 KIND_CODES = {"sleep": 1, "wake": 2, "screens": 3, "memory": 4, "low-space": 5}
+STATE_AFFECTING_HOST_KINDS = {"sleep", "wake", "low-space"}
 
 
 class Failure(RuntimeError):
@@ -181,13 +182,17 @@ def state_at(events: list[dict], when: float) -> tuple[str, float]:
             if at <= when:
                 state = event.get("to", event.get("state", state))
                 last_change = float(at)
+        elif (event.get("event") == "host_event" and event.get("kind") in STATE_AFFECTING_HOST_KINDS
+              and at <= when):
+            last_change = float(at)
     return state, last_change
 
 
 def eligible_running_sample(events: list[dict], sample_start: float, sample_end: float) -> bool:
     state, changed_at = state_at(events, sample_end)
-    crossed = any(item.get("event") == "state_changed" and sample_start < item.get("elapsed_s", -1) <= sample_end
-                  for item in events)
+    crossed = any((item.get("event") == "state_changed" or
+                   (item.get("event") == "host_event" and item.get("kind") in STATE_AFFECTING_HOST_KINDS))
+                  and sample_start < item.get("elapsed_s", -1) <= sample_end for item in events)
     return state == "running" and sample_end - changed_at >= 30 and not crossed
 
 
