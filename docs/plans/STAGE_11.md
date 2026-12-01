@@ -586,6 +586,8 @@
 - **Готово:** host-часть буфера обмена готова к появлению агента; без агента — ничего не делать и показывать «агент не подключён».
 - **Не делать:** не синхронизировать файлы/картинки в v1; не включать по умолчанию.
 
+**Bounded host/UI code slice reviewed PASS 2026-12-01 (gpt-6.1-sol/high).** Реализован host-side Control v2 ↔ AgentService queue и UI bridge для opt-in UTF-8 текста с лимитом 60 000 байт. Test-only VMHost принимает `clipboard_sync=1` только с injected agent на профиле 1/4; это не доказывает guest/NIC или установленный продуктовый агент. Targeted Swift suites: AgentService 32/32, ClipboardSync 7/7, ControlClientV2 36/36, ControlV2 11/11 и Lifecycle 22/22 (108 passed, 0 failed). `vmhost_agent_service_smoke.py`: 9 сценариев passed, включая control queue ACK отдельно от guest ACK, CLIPBOARD_CHANGED только после принятого гостевого SET, capability loss и подавление эха. AgentService regression проверяет §3 replay последнего `CLIPBOARD_SET` seq и exact ACK/ERROR без повторного действия, включая retry после нового host текста. Предварительный XCTest CPU proxy измерен в 3 парах 30-секундных no-timer/active-timer прогонов; артефакт не сохраняет PID/NI snapshot, а nested-sudo launch не доказывает nice измеренного процесса. Результаты считаются предварительными до повторения через проверенный UID-drop wrapper. Замер использует `isActive=true` без настоящего product key window, поэтому точный foreground app overhead остаётся неподтверждён. Full S11-24 остаётся открытой pending signed foreground CPU/key-window gate (см. [ISSUE-728](../KNOWN_ISSUES.md#issue-728) и [CPU evidence](../reports/data/stage11/s11-24-clipboard-polling-cpu-2026-12-01.txt)).
+
 ### S11-25. Drag-and-drop файлов: контракт и host-часть
 
 - [ ] Принято после ревью.

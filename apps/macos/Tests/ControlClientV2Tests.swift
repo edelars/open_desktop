@@ -481,6 +481,9 @@ final class ControlClientV2XCTests: XCTestCase {
         XCTAssertEqual(actions.events, [.stats(ControlV2Stats(state: 2, pollCount: 5, framesPublished: 1, rssBytes: 99))])
         actions = core.ingest(frame(.progress(requestKind: 5, completed: 1, total: 2), id: 7).encoded())
         XCTAssertEqual(actions.events, [.progress(requestKind: 5, completed: 1, total: 2)])
+        let clipboard = ControlV2Clipboard(generation: 3, text: Array("guest text".utf8))
+        actions = core.ingest(frame(.clipboardChanged(clipboard.encoded()), id: 0).encoded())
+        XCTAssertEqual(actions.events, [.clipboardChanged(clipboard)])
         // The connection ends: every request in flight fails, in the order of the IDs.
         let closed = core.close()
         XCTAssertEqual(closed.completions.map { $0.0 }, [first, second])
@@ -837,6 +840,15 @@ final class ControlClientV2XCTests: XCTestCase {
             .progress(requestKind: 5, completed: 1, total: 2),
         ])
         XCTAssertNil(rig.client.takeDisplaySocket(), "no display channel without a process")
+        rig.client.terminate()
+    }
+
+    func testAgentCapabilitiesIsARequestIDZeroEvent() throws {
+        let rig = try makeRig()
+        XCTAssertTrue(rig.log.wait { $0.contains(.ready) })
+        rig.host.send(frame(.agentCapabilities(1), id: 0))
+        XCTAssertTrue(rig.log.wait { $0.contains(.agentCapabilities(enabledBits: 1)) })
+        XCTAssertEqual(rig.log.events.last, .agentCapabilities(enabledBits: 1))
         rig.client.terminate()
     }
 

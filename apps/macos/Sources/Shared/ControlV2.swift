@@ -53,12 +53,13 @@ public enum ControlV2Kind: UInt16 {
     case progress = 67
     case stats = 68
     case clipboardChanged = 69
+    case agentCapabilities = 70
     case error = 255
 
     /// True for kinds sent by the controlling process (to the VMHost).
     public var isRequest: Bool {
         switch self {
-        case .ready, .ack, .state, .stateChanged, .progress, .stats, .clipboardChanged, .error: return false
+        case .ready, .ack, .state, .stateChanged, .progress, .stats, .clipboardChanged, .agentCapabilities, .error: return false
         default: return true
         }
     }
@@ -71,7 +72,9 @@ public enum ControlV2Kind: UInt16 {
         case .ready, .attachResource, .start, .pause, .resume, .stop, .shutdown: return length == 8
         case .configure: return length == ControlV2.configurePayloadLength
         case .prepareDisk: return length >= 16 && length <= 16 + ControlV2.maxDiskNameLength
-        case .setClipboard, .clipboardChanged: return length <= ControlV2.maxPayloadLength
+        case .setClipboard: return length >= 8 && length <= ControlV2.maxPayloadLength
+        case .clipboardChanged: return length >= 8 && length <= 60_008
+        case .agentCapabilities: return length == 8
         case .ack, .state, .stateChanged: return length == 12
         case .progress: return length == 24
         case .stats: return length == 32
@@ -185,6 +188,49 @@ public struct ControlV2ValueError: Error, Equatable {
         self.aux0 = aux0
         self.aux1 = aux1
         self.detail = detail
+    }
+}
+
+/// Payload of SET_CLIPBOARD and CLIPBOARD_CHANGED (CONTROL_PROTOCOL_V2 §6.9), matching guest agent v1 §5.5.
+public struct ControlV2Clipboard: Equatable {
+    public static let maxTextBytes = 60_000
+    public var generation: UInt32
+    public var text: [UInt8]
+
+    public init(generation: UInt32, text: [UInt8]) {
+        self.generation = generation
+        self.text = text
+    }
+
+    public func encoded() -> [UInt8] {
+        var bytes: [UInt8] = []
+        bytes.putLE(generation)
+        bytes.putLE(UInt32(text.count))
+        bytes.append(contentsOf: text)
+        return bytes
+    }
+
+    /// A short/inconsistent payload is a structural frame violation; bounded text and scalar validity are request value checks.
+    public static func parse(_ payload: [UInt8]) throws -> ControlV2Clipboard {
+        guard payload.count >= 8 else {
+            throw ControlV2FatalError.badPayloadLength(kind: ControlV2Kind.setClipboard.rawValue, length: UInt32(payload.count))
+        }
+        let length = Int(payload.readLE(UInt32.self, at: 4))
+        guard payload.count == 8 + length else {
+            throw ControlV2FatalError.structure("clipboard text_len does not match payload length")
+        }
+        return ControlV2Clipboard(generation: payload.readLE(UInt32.self, at: 0), text: Array(payload[8...]))
+    }
+
+    public func validate() -> ControlV2ValueError? {
+        guard generation != 0 else { return ControlV2ValueError(.invalidArgument, aux0: 0, detail: "clipboard generation") }
+        guard text.count <= Self.maxTextBytes else {
+            return ControlV2ValueError(.invalidArgument, aux0: 4, detail: "clipboard text exceeds 60000 bytes")
+        }
+        guard !text.contains(0), String(bytes: text, encoding: .utf8) != nil else {
+            return ControlV2ValueError(.invalidArgument, aux0: 8, detail: "clipboard text must be UTF-8 without NUL")
+        }
+        return nil
     }
 }
 
@@ -702,7 +748,7 @@ public enum ControlV2Request: Equatable {
     case stop(operationID: UInt64)
     case shutdown(operationID: UInt64)
     case query
-    case setClipboard([UInt8])
+    case setClipboard(ControlV2Clipboard)
     /// `SUSPEND`, `SAVE`, `CHECKPOINT`, `RESTORE`: only the kind (40...43).
     case reservedStage9(ControlV2Kind)
 
@@ -734,7 +780,7 @@ public enum ControlV2Request: Equatable {
         case .pause(let reason), .resume(let reason):
             bytes.putLE(reason)
             bytes.putZeros(4)
-        case .setClipboard(let value): bytes = value
+        case .setClipboard(let value): bytes = value.encoded()
         }
         return bytes
     }
@@ -759,7 +805,7 @@ public enum ControlV2Request: Equatable {
             let reason = payload.readLE(UInt32.self, at: 0)
             return frame.kind == .pause ? .pause(reason: reason) : .resume(reason: reason)
         case .query: return .query
-        case .setClipboard: return .setClipboard(payload)
+        case .setClipboard: return .setClipboard(try ControlV2Clipboard.parse(payload))
         case .suspend, .save, .checkpoint, .restore: return .reservedStage9(frame.kind)
         default: throw ControlV2FatalError.wrongDirection(frame.kind.rawValue)
         }
@@ -874,8 +920,8 @@ public enum ControlV2Response: Equatable {
     case stateChanged(from: UInt32, to: UInt32, reason: UInt32)
     case progress(requestKind: UInt32, completed: UInt64, total: UInt64)
     case stats(ControlV2Stats)
-    /// Reserved until S11-24: the VMHost does not send it.
     case clipboardChanged([UInt8])
+    case agentCapabilities(UInt32)
     case error(ControlV2ErrorReport)
 
     public var kind: ControlV2Kind {
@@ -887,6 +933,7 @@ public enum ControlV2Response: Equatable {
         case .progress: return .progress
         case .stats: return .stats
         case .clipboardChanged: return .clipboardChanged
+        case .agentCapabilities: return .agentCapabilities
         case .error: return .error
         }
     }
@@ -923,6 +970,9 @@ public enum ControlV2Response: Equatable {
             bytes.putLE(value.rssBytes)
         case .clipboardChanged(let value):
             bytes = value
+        case .agentCapabilities(let enabledBits):
+            bytes.putLE(enabledBits)
+            bytes.putZeros(4)
         case .error(let value):
             let detail = Array(value.detail.prefix(ControlV2.maxErrorDetailLength))
             bytes.putLE(value.code)
@@ -979,7 +1029,12 @@ public enum ControlV2Response: Equatable {
                                          framesPublished: payload.readLE(UInt64.self, at: 16),
                                          rssBytes: payload.readLE(UInt64.self, at: 24)))
         case .clipboardChanged:
-            throw ControlV2FatalError.structure("CLIPBOARD_CHANGED before S11-24")
+            let clipboard = try ControlV2Clipboard.parse(payload)
+            guard clipboard.validate() == nil else { throw ControlV2FatalError.structure("invalid CLIPBOARD_CHANGED value") }
+            return .clipboardChanged(payload)
+        case .agentCapabilities:
+            guard payload.isZero(4..<8) else { throw ControlV2FatalError.nonZeroReserved("AGENT_CAPABILITIES") }
+            return .agentCapabilities(payload.readLE(UInt32.self, at: 0))
         case .error:
             let flags = payload.readLE(UInt16.self, at: 6)
             guard flags & ~(ControlV2ErrorReport.flagReplayed | ControlV2ErrorReport.flagFatal) == 0 else {

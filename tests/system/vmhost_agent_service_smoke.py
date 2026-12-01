@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import vmhost_control_v2_lifecycle_smoke as v2  # noqa: E402  (helpers of the control v2 smoke)
 from vmhost_control_v2_lifecycle_smoke import (  # noqa: E402
     ACK, CONFIGURE, ERROR, PAUSE, QUERY, RESUME, RUNNING, SHUTDOWN, START, STATE, STATE_CHANGED, STOP, STOPPED, USER,
-    UNSUPPORTED_NO_AGENT, Conn, Failure, check, configure_payload, expect_exit, parse_ack, parse_error,
+    UNSUPPORTED_NO_AGENT, SET_CLIPBOARD, Conn, Failure, check, configure_payload, expect_exit, parse_ack, parse_error,
 )
 
 SHUTTING_DOWN = 4
@@ -43,7 +43,9 @@ OPERATION_IN_PROGRESS = 21
 A_HELLO, A_CAPABILITIES, A_PING, A_PONG, A_ERROR = 0x01, 0x02, 0x03, 0x04, 0x05
 A_TIME_SYNC, A_TIME_SYNC_ACK = 0x10, 0x11
 A_SHUTDOWN_REQUEST, A_SHUTDOWN_ACK, A_SHUTDOWN_DONE = 0x20, 0x21, 0x22
-CAP_SHUTDOWN, CAP_TIME_SET = 1 << 2, 1 << 3
+CAP_CLIPBOARD, CAP_SHUTDOWN, CAP_TIME_SET = 1 << 0, 1 << 2, 1 << 3
+A_CLIPBOARD_SET, A_CLIPBOARD_ACK = 0x30, 0x31
+CLIPBOARD_CHANGED = 69
 
 
 def agent_frame(ftype: int, seq: int, payload: bytes = b"", version: int = 1) -> bytes:
@@ -175,7 +177,7 @@ def agent_hello(guest: Guest, seq: int = 1, bits: int = CAP_SHUTDOWN | CAP_TIME_
     check(got_seq == seq, "CAPABILITIES repeats the seq of HELLO")
     version, reserved, enabled, max_payload, period, session = struct.unpack("<HHIIIQ", caps)
     check((version, reserved) == (1, 0), f"CAPABILITIES version {version}, reserved {reserved}")
-    check(enabled == bits & (CAP_SHUTDOWN | CAP_TIME_SET), f"enabled_bits {enabled:#x} for {bits:#x}")
+    check(enabled == bits & (CAP_CLIPBOARD | CAP_SHUTDOWN | CAP_TIME_SET), f"enabled_bits {enabled:#x} for {bits:#x}")
     check(max_payload == 61440 and period == 60 and session != 0, f"CAPABILITIES fields {max_payload}, {period}, {session}")
     if not bits & CAP_TIME_SET:
         return 0
@@ -346,6 +348,107 @@ def scenario_usage(binary: Path, bundle: str) -> None:
         host.cleanup()
 
 
+def scenario_clipboard_roundtrip_and_echo(binary: Path, bundle: str) -> None:
+    """Control SET is queue-accepted; guest SET is surfaced only after its successful ACK."""
+    host = spawn(binary, bundle)
+    try:
+        conn, guest = host.conn, host.guest
+        conn.handshake()
+        conn.expect_ok(CONFIGURE, configure_payload(clipboard=1))
+        events, _ = conn.expect_ok(START)
+        check(events == [(STOPPED, RUNNING, USER)], f"START events {events}")
+        agent_hello(guest, bits=CAP_CLIPBOARD | CAP_SHUTDOWN | CAP_TIME_SET)
+
+        # Host -> guest: successful control ACK means bounded queue acceptance; then guest receives and ACKs it.
+        host_value = struct.pack("<II", 1, len(b"host text")) + b"host text"
+        conn.expect_ok(SET_CLIPBOARD, host_value)
+        seq, payload = guest.expect(A_CLIPBOARD_SET)
+        check(payload == host_value, f"host clipboard payload {payload!r}")
+        guest.send(agent_frame(A_CLIPBOARD_ACK, seq, struct.pack("<IHH", 1, 0, 0)))
+        check(conn.agent_capabilities[-2:] == [0, CAP_CLIPBOARD | CAP_SHUTDOWN | CAP_TIME_SET],
+              f"capability snapshots {conn.agent_capabilities}")
+
+        # An echo of the current host value is suppressed before any newer clipboard text arrives.
+        guest.send(agent_frame(A_CLIPBOARD_SET, 39, host_value))
+        seq, ack = guest.expect(A_CLIPBOARD_ACK)
+        check(seq == 39 and ack == struct.pack("<IHH", 1, 0, 0), "host-origin echo ACK")
+
+        # Guest -> host: VMHost ACKs the agent, then publishes kind 69 with request ID zero.
+        guest_value = struct.pack("<II", 1, len(b"guest text")) + b"guest text"
+        guest.send(agent_frame(A_CLIPBOARD_SET, 40, guest_value))
+        seq, ack = guest.expect(A_CLIPBOARD_ACK)
+        check(seq == 40 and ack == struct.pack("<IHH", 1, 0, 0), f"guest clipboard ACK {seq}, {ack.hex()}")
+        kind, request_id, payload = conn.recv_event()
+        check(kind == CLIPBOARD_CHANGED and request_id == 0 and payload == guest_value,
+              f"CLIPBOARD_CHANGED kind={kind}, request_id={request_id}, payload={payload!r}")
+
+        # Repeating the accepted guest value produces no new host event.
+        guest.send(agent_frame(A_CLIPBOARD_SET, 42, guest_value))
+        seq, ack = guest.expect(A_CLIPBOARD_ACK)
+        check(seq == 42 and ack == struct.pack("<IHH", 1, 0, 0), "duplicate guest text ACK")
+        try:
+            unexpected = conn.recv_event(timeout=0.25)
+        except TimeoutError:
+            unexpected = None
+        check(unexpected is None, "clipboard echoes must not produce another CLIPBOARD_CHANGED")
+
+        capability_count = len(conn.agent_capabilities)
+        conn.expect_ok(STOP)
+        check(len(conn.agent_capabilities) == capability_count,
+              "STOP must use STATE_CHANGED -> ACK -> EOF without an extra capability event")
+        conn.expect_closed()
+        expect_exit(host, 0)
+    finally:
+        host.cleanup()
+
+
+def scenario_clipboard_unavailable_capability(binary: Path, bundle: str) -> None:
+    """No HELLO or no CLIPBOARD capability leaves the UI informed and SET refused without polling loops."""
+    for hello_bits, expected_bits in ((None, 0), (CAP_SHUTDOWN | CAP_TIME_SET, CAP_SHUTDOWN | CAP_TIME_SET)):
+        host = spawn(binary, bundle)
+        try:
+            conn, guest = host.conn, host.guest
+            conn.handshake()
+            conn.expect_ok(CONFIGURE, configure_payload(clipboard=1))
+            events, _ = conn.expect_ok(START)
+            check(events == [(STOPPED, RUNNING, USER)], f"START events {events}")
+            if hello_bits is not None:
+                agent_hello(guest, bits=hello_bits)
+            payload = struct.pack("<II", 1, 8) + b"no agent"
+            conn.expect_error(SET_CLIPBOARD, UNSUPPORTED_NO_AGENT, payload)
+            check(conn.agent_capabilities[-1:] == [expected_bits],
+                  f"expected capability status {expected_bits:#x}, got {conn.agent_capabilities}")
+            conn.expect_ok(STOP)
+            conn.expect_closed()
+            expect_exit(host, 0)
+        finally:
+            host.cleanup()
+
+
+def scenario_clipboard_capability_loss(binary: Path, bundle: str) -> None:
+    """The live session publishes zero after the agent's liveness window expires."""
+    host = spawn(binary, bundle)
+    try:
+        conn, guest = host.conn, host.guest
+        conn.handshake()
+        conn.expect_ok(CONFIGURE, configure_payload(clipboard=1))
+        conn.expect_ok(START)
+        agent_hello(guest, bits=CAP_CLIPBOARD | CAP_SHUTDOWN | CAP_TIME_SET)
+        conn.expect_state(RUNNING, flags=1)
+        check(conn.agent_capabilities[-2:] == [0, CAP_CLIPBOARD | CAP_SHUTDOWN | CAP_TIME_SET],
+              f"capability snapshots before loss {conn.agent_capabilities}")
+
+        # Agent v1 liveness is 30 seconds without a valid frame. Leave the guest peer silent; PINGs do not count as replies.
+        time.sleep(31)
+        conn.expect_error(SET_CLIPBOARD, UNSUPPORTED_NO_AGENT, struct.pack("<II", 1, 0))
+        check(conn.agent_capabilities[-1:] == [0], f"loss capability snapshot {conn.agent_capabilities}")
+        conn.expect_ok(STOP)
+        conn.expect_closed()
+        expect_exit(host, 0)
+    finally:
+        host.cleanup()
+
+
 def scenario_agent_fd_types(binary: Path, bundle: str) -> None:
     """The test-only injected descriptor must be an open SOCK_STREAM and invalid fds produce no control frames."""
 
@@ -402,6 +505,9 @@ def main() -> int:
         ("shutdown done", scenario_shutdown_done),
         ("shutdown timeout, refusal, stop", scenario_shutdown_timeout_and_refusal),
         ("no agent", scenario_no_agent),
+        ("clipboard roundtrip and echo", scenario_clipboard_roundtrip_and_echo),
+        ("clipboard unavailable capability", scenario_clipboard_unavailable_capability),
+        ("clipboard capability loss", scenario_clipboard_capability_loss),
         ("usage", scenario_usage),
         ("agent fd types", scenario_agent_fd_types),
     ]

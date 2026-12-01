@@ -57,7 +57,7 @@ S11-00 принят после архитектурного ревью 2026-11-2
 | S11-21 | accepted | stage11 | Независимые code и final regression reviews PASS; system gate 21/21 | Устройство канала агента в `od-machine` и ABI | S11-20; граница с открытой S4-24 зафиксирована |
 | S11-22 | accepted (host v1, test-only/no guest) | stage11 | Agent service and lifecycle reviews PASS; bridge `7ef33f7` and binding `eb9e64d` reviewed; guest PIO/OS/timing/DONE semantics remain open | Сервис агента в VMHost: handshake, время, shutdown | S11-04, S11-21 |
 | S11-23 | accepted (freestanding, no OS) | stage11 | Независимый Sol/high re-review PASS; `stage11_agent_probe_profile_completes_caps_time_sync_and_shutdown_over_com2`, `testStage11AgentProbeCompletesHelloTimeSyncAndShutdownOverSessionCOM2`, `vmhost_stage11_agent_lifecycle_smoke.py` | Freestanding probe агента — сквозной срез без ОС | S11-21, S11-22 accepted; OS agent/shutdown/time-setting/compatibility are S11-27/S11-28 and ISSUE-701 follow-ups |
-| S11-24 | not_started | — | — | Буфер обмена (текст): host-часть | S11-22, S11-10 |
+| S11-24 | bounded host/UI code slice reviewed PASS (not accepted) | stage11 | gpt-6.1-sol/high review PASS 2026-12-01; targeted suites: 108 passed; host smoke 9/9; signed foreground CPU/key-window gate remains open as ISSUE-728 | Буфер обмена (текст): host-часть | S11-22, S11-10 |
 | S11-25 | not_started | — | — | Drag-and-drop файлов: контракт и host-часть | S11-22, S11-10 |
 | S11-26 | implemented, review passed (not accepted) | stage11 | ISSUE-656(2),(4),(6): bounded code reviews passed; full shared-folder contract remains open | Общие папки: контракт и host-сервис с защитой корня | S11-00, S11-03, S11-20 |
 | S11-27 | not_started | — | — | Гостевой агент Windows | S11-22; blocked до этапа 8 |
@@ -524,7 +524,9 @@ S11-23 принята после независимого Sol/high re-review в 
 
 ### S11-24. Буфер обмена (текст): host-часть
 
-_Не начата. Раздел заполняется вместе с задачей._
+**Bounded host/UI code slice reviewed PASS 2026-12-01 (gpt-6.1-sol/high).** Добавлен Control v2 wire contract для `SET_CLIPBOARD` kind 12 и события `CLIPBOARD_CHANGED` kind 69; нормативный формат guest agent v1 §5.5 не менялся. Host ↔ VMHost bridge отправляет только opt-in UTF-8 текст до 60 000 байт, VMHost ограничивает очередь одним in-flight значением плюс одним coalescing latest, а успешный ACK control kind 12 означает только приём в очередь. VMHost публикует guest-origin событие request_id 0 после валидного `CLIPBOARD_SET` и успешного `CLIPBOARD_ACK status=0`; гостевая запись и доставка ОС не подтверждаются. Повтор текста/generation и echo последнего host-origin значения подавляются; повтор последнего guest `CLIPBOARD_SET` seq replay-ит точный ACK/ERROR без повторного действия. UI опрашивает NSPasteboard каждые 500 мс только при opt-in, running машине и активном окне; превышение лимита вызывает одно bounded warning. `clipboard_sync=1` допускается только для профиля с test-only injected agent 1/4; глобальная launch refusal policy сохранена для обычных профилей.
+
+**Проверки:** `swift test` targeted suites прошли: AgentService 32/32, ClipboardSync 7/7, ControlClientV2 36/36, ControlV2 11/11 и Lifecycle 22/22 (всего 108 passed, 0 failed). `python3 tests/system/vmhost_agent_service_smoke.py` прошёл 9 сценариев, включая clipboard roundtrip, разделение control queue ACK и guest ACK, capability loss и подавление echo. AgentService cache regression проверяет §3 retry того же `CLIPBOARD_SET` seq: точный ACK replay без повторного события или перезаписи нового host текста; неверный payload и nonzero status также replay-ятся. Все host smoke сценарии используют test injection без гостевой ОС. Предварительный XCTest benchmark того же `ClipboardSync` 500 ms Timer + NSPasteboard пути дал 0,00565–0,00592% одного ядра сверх no-timer baseline в трёх 30-секундных парах; measurement artifact не сохраняет PID/NI snapshot, а nested-sudo launch не является достаточным доказательством nice самого измеренного process. Значения считаются предварительными до повторения через проверенный UID-drop wrapper. Это proxy с `isActive=true`, не product window: реальная `NSApp.keyWindow`/MachineWindowCenter связь и guest delivery не измерены. Full S11-24 remains open pending signed foreground CPU/key-window gate; см. [ISSUE-728](../KNOWN_ISSUES.md#issue-728) и [CPU evidence](data/stage11/s11-24-clipboard-polling-cpu-2026-12-01.txt).
 
 ### S11-25. Drag-and-drop файлов: контракт и host-часть
 
@@ -614,10 +616,6 @@ _Не начата. Раздел заполняется вместе с зада
 
 ### S11-32. Модель NIC, совместимая с Intel 82540EM
 
-_Не начата. Раздел заполняется вместе с задачей._
-
-### S11-33. Сквозной сетевой срез с Linux
-
 **Статус: partial S11-32 slice; bounded BAR2 code/spec review PASS 2026-12-01 (gpt-6.1-sol/high). Full S11-32 remains open.** The default board remains unchanged; BAR2 is present only with the opt-in NIC profile. This review does not imply guest-driver recognition or network delivery: those belong to S11-33, and no Linux or Windows guest run was performed.
 
 **BAR2 slice.** PCI BAR2 at config offset `0x18` is an 8-byte I/O resource (`0xFFFF_FFF9` probe mask), assigned at port `0xC000` by the opt-in profile. Command.IO bit 0, a nonzero valid base, and no active BAR probe gate the dynamic exact `[base, base+7]` binding. BAR relocation removes the old alias; an overlap disables NIC decode while preserving the existing port owner. IOADDR at `+0` and IODATA at `+4` share BAR0 register state, preserving CTRL.RST and read-to-clear ICR semantics. IOADDR writes are DWORD-only; reads permit byte/word/dword and return the low subset; IODATA internal-register writes are DWORD-only and partial writes are ignored. Unsupported flash/undefined IOADDR ranges return an explicit device error. The board refreshes the NIC PIO binding at instruction boundaries; normal port access uses the bus's sorted binding list.
@@ -627,6 +625,10 @@ _Не начата. Раздел заполняется вместе с зада
 **Проверки** (macOS arm64): `cargo test -p od-machine --lib nic_e1000::tests --offline` — 59 passed; `cargo test -p od-machine --lib firmware_board::tests::nic_board --offline` — 18 passed; `cargo check -p od-machine --all-targets --offline` — passed.
 
 **Оставшееся:** full S11-32 NIC behavior, including interrupt/NAT path, TX context/checksum/TSO, IFCS=0, snapshot integration and full I/O aperture reconciliation; Linux/Windows guest evidence remains in S11-33. См. [NIC_DEVICE.md](../specs/NIC_DEVICE.md) и [ISSUE-674](../KNOWN_ISSUES.md).
+
+### S11-33. Сквозной сетевой срез с Linux
+
+_Не начата. Раздел заполняется вместе с задачей._
 
 ### S11-34. Измерения сети с гостем
 

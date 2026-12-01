@@ -847,6 +847,8 @@ final class ControlV2Connection {
     private let runner: DisplayProfileRunner
     private let input: InputHostChannel?
     private var agent: AgentService?
+    private var lastAgentCapabilities: UInt32?
+    private var lastAgentCapabilityRevision: UInt64?
     private var agentChannel: TestAgentChannel?
     private let startupAgentFactory: ((Int32) throws -> TestAgentChannel)?
     private var startupAgentFD: Int32?
@@ -881,6 +883,7 @@ final class ControlV2Connection {
             if let status = processFrames() { return finish(status) }
             if let status = tickProfile(now: now) { return finish(status) }
             serviceAgent()
+            publishAgentCapabilitiesIfChanged()
             scheduleStats(now: now)
             if let status = flushOutput(now: now) { return finish(status) }
             if endOfStream, !decoder.hasPendingFrames, exitStatus == nil {
@@ -1141,6 +1144,16 @@ final class ControlV2Connection {
                 for frame in output.frames { outgoing.append(contentsOf: frame.encoded()) }
                 if let status = output.exitStatus { exitStatus = status }
             }
+            publishAgentCapabilitiesIfChanged()
+            if exitStatus == nil, (lifecycle.state == .running || lifecycle.state == .paused),
+               let clipboard = agent.pendingClipboardChange {
+                let frame = ControlV2Frame(response: .clipboardChanged(clipboard.encoded()), requestID: 0)
+                let encoded = frame.encoded()
+                if outgoing.count + encoded.count <= ControlV2.outputQueueLimit {
+                    outgoing.append(contentsOf: encoded)
+                    _ = agent.takeClipboardChange()
+                }
+            }
             try agentChannel?.drainToSocket()
         } catch {
             fputs("od-vmhost: control-v2: agent channel: \(error)\n", stderr)
@@ -1148,6 +1161,21 @@ final class ControlV2Connection {
             for frame in output.frames { outgoing.append(contentsOf: frame.encoded()) }
             exitStatus = output.exitStatus
         }
+    }
+
+    /// Advertises a fresh snapshot only while a machine session is live. STOP/EOF use the existing terminal ordering and
+    /// the client resets its local capability state when it observes the stopped transition or process exit.
+    private func publishAgentCapabilitiesIfChanged() {
+        guard lifecycle.state == .running || lifecycle.state == .paused else { return }
+        let service = lifecycle.activeAgentService ?? agent
+        let bits = service?.advertisedControlBits ?? 0
+        let revision = service?.capabilityEventRevision ?? 0
+        guard bits != lastAgentCapabilities || revision != lastAgentCapabilityRevision else { return }
+        let frame = ControlV2Frame(response: .agentCapabilities(bits), requestID: 0).encoded()
+        guard outgoing.count + frame.count <= ControlV2.outputQueueLimit else { return }
+        outgoing.append(contentsOf: frame)
+        lastAgentCapabilities = bits
+        lastAgentCapabilityRevision = revision
     }
 
     /// TEST-ONLY guest side of `--agent-test-inject`: bytes of the smoke socket into the channel, host bytes back.

@@ -34,6 +34,7 @@ HELLO, READY, CONFIGURE, ATTACH, PREPARE_DISK, START, PAUSE, RESUME, STOP, SHUTD
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
 SUSPEND = 40
 ACK, STATE, STATE_CHANGED, PROGRESS, STATS, ERROR = 64, 65, 66, 67, 68, 255
+AGENT_CAPABILITIES = 70
 # States and reasons
 STOPPED, RUNNING, PAUSED, FAILED = 1, 2, 3, 5
 USER, SYSTEM_SLEEP, SYSTEM_WAKE, HOST_FAILURE = 1, 2, 3, 5
@@ -196,6 +197,7 @@ class Conn:
         self.buffer = b""
         self.next_id = 1
         self.stats: list[tuple[float, dict]] = []
+        self.agent_capabilities: list[int] = []
 
     def send(self, data: bytes, fds: list[int] | None = None) -> None:
         if fds:
@@ -234,11 +236,20 @@ class Conn:
         return kind, rid, payload
 
     def recv_event(self, timeout: float = TIMEOUT):
-        """Next frame that is not STATS (STATS go to `self.stats`)."""
+        """Next solicited frame; STATS and AGENT_CAPABILITIES are collected as unsolicited snapshots."""
         while True:
             item = self.recv(timeout)
-            if item is None or item[0] != STATS:
+            if item is None:
                 return item
+            if item[0] == STATS:
+                continue
+            if item[0] == AGENT_CAPABILITIES:
+                check(item[1] == 0 and len(item[2]) == 8, "AGENT_CAPABILITIES request ID and length")
+                enabled_bits, reserved = struct.unpack("<II", item[2])
+                check(reserved == 0, "AGENT_CAPABILITIES reserved field")
+                self.agent_capabilities.append(enabled_bits)
+                continue
+            return item
 
     def rpc(self, kind: int, payload: bytes = b"", fds: list[int] | None = None, rid: int | None = None):
         """Sends one request with the next ID; returns (events, terminal) where terminal is (kind, payload)."""
@@ -386,7 +397,8 @@ def scenario_lifecycle(binary: Path, bundle: str) -> None:
         conn.expect_error(PAUSE, INVALID_ARGUMENT, struct.pack("<II", SYSTEM_WAKE, 0), aux0=0)
         conn.expect_error(PREPARE_DISK, INVALID_STATE, struct.pack("<HHIQ", 1, 3, 0, 1 << 20) + b"d.i")
         conn.expect_error(ATTACH, INVALID_STATE, attach_payload(BOOT_MEDIA, 0), fds=[os.open("/dev/null", os.O_RDONLY)])
-        conn.expect_error(SET_CLIPBOARD, UNSUPPORTED)
+        # S11-24 structurally validates the v1 clipboard payload before reporting that opt-in is disabled.
+        conn.expect_error(SET_CLIPBOARD, UNSUPPORTED, struct.pack("<II", 1, 0))
         conn.expect_error(SUSPEND, UNSUPPORTED)
         # S9-06 closed (narrowed v1): without a disk and without an agent channel (S11-22) the answer is no agent.
         conn.expect_error(SHUTDOWN, UNSUPPORTED_NO_AGENT, struct.pack("<Q", 0))

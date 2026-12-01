@@ -72,7 +72,7 @@ struct RunReporter {
             case .unavailable: break
             }
             self.event("exited", fields, text: "Процесс машины завершился")
-        case .startRejected, .stats, .progress, .protocolViolation:
+        case .startRejected, .stats, .progress, .clipboardChanged, .agentCapabilities, .protocolViolation:
             break
         }
     }

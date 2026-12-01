@@ -149,6 +149,8 @@ public enum ControlClientEvent: Equatable {
     case stateChanged(from: ControlV2State, to: ControlV2State, reason: UInt32, requestID: UInt32)
     case stats(ControlV2Stats)
     case progress(requestKind: UInt32, completed: UInt64, total: UInt64)
+    case clipboardChanged(ControlV2Clipboard)
+    case agentCapabilities(enabledBits: UInt32)
     /// Every `ERROR` frame of the VMHost after the handshake (also the one that answers a request; that request's completion gets it too).
     case error(ControlV2ErrorReport, requestID: UInt32)
     /// The client closed the connection: the VMHost broke the protocol. The client terminates the process.
@@ -348,8 +350,14 @@ struct ControlV2ClientCore {
             actions.append(.event(.progress(requestKind: requestKind, completed: completed, total: total)))
         case .stats(let stats):
             actions.append(.event(.stats(stats)))
-        case .clipboardChanged:
-            return "CLIPBOARD_CHANGED before S11-24"
+        case .clipboardChanged(let payload):
+            guard requestID == 0, let clipboard = try? ControlV2Clipboard.parse(payload), clipboard.validate() == nil else {
+                return "invalid CLIPBOARD_CHANGED event"
+            }
+            actions.append(.event(.clipboardChanged(clipboard)))
+        case .agentCapabilities(let enabledBits):
+            guard requestID == 0 else { return "AGENT_CAPABILITIES request ID must be zero" }
+            actions.append(.event(.agentCapabilities(enabledBits: enabledBits)))
         case .error(let report):
             actions.append(.event(.error(report, requestID: requestID)))
             if pending[requestID] != nil {

@@ -8,6 +8,10 @@ import XCTest
 
 final class ControlV2XCTests: XCTestCase {
     private func hex(_ bytes: [UInt8]) -> String { bytes.map { String(format: "%02x", $0) }.joined(separator: " ") }
+    private func le<T: FixedWidthInteger>(_ value: T) -> [UInt8] {
+        var value = value.littleEndian
+        return Swift.withUnsafeBytes(of: &value) { Array($0) }
+    }
 
     private func decodeAll(_ bytes: [UInt8], direction: ControlV2Direction = .towardHost) throws -> [ControlV2Frame] {
         var decoder = ControlV2Decoder(direction: direction)
@@ -126,8 +130,12 @@ final class ControlV2XCTests: XCTestCase {
     }
 
     func testDecoderHandlesPartialReadsByteByByte() throws {
+        var oversizedClipboard: [UInt8] = []
+        oversizedClipboard.append(contentsOf: le(UInt32(1)))
+        oversizedClipboard.append(contentsOf: le(UInt32(65_512)))
+        oversizedClipboard.append(contentsOf: [UInt8](repeating: 7, count: 65_512))
         let frames = [ControlV2Frame(kind: .hello, requestID: 0), ControlV2Frame(request: .pause(reason: 1), requestID: 1),
-                      ControlV2Frame(request: .setClipboard(Array(repeating: 7, count: 65_520)), requestID: 2)]
+                      ControlV2Frame(kind: .setClipboard, requestID: 2, payload: oversizedClipboard)]
         var decoder = ControlV2Decoder()
         var seen: [ControlV2Frame] = []
         for byte in frames.flatMap({ $0.encoded() }) {
@@ -217,7 +225,7 @@ final class ControlV2XCTests: XCTestCase {
             .hello, .configure(ControlV2Configure()), .attachResource(ControlV2Attach(role: .disk, index: 3)),
             .prepareDisk(ControlV2PrepareDisk(capacityBytes: 1 << 30, name: Array("d.img".utf8))),
             .start(operationID: 0), .pause(reason: 2), .resume(reason: 3), .stop(operationID: 9), .shutdown(operationID: 0),
-            .query, .setClipboard([1, 2, 3]), .reservedStage9(.checkpoint),
+            .query, .setClipboard(ControlV2Clipboard(generation: 1, text: [1, 2, 3])), .reservedStage9(.checkpoint),
         ]
         for (index, request) in requests.enumerated() {
             let frame = ControlV2Frame(request: request, requestID: UInt32(index))
@@ -268,6 +276,11 @@ final class ControlV2XCTests: XCTestCase {
         // READY with another profile and a non-zero reserved are violations.
         XCTAssertThrowsError(try ControlV2Response.parse(ControlV2Frame(kind: .ready, requestID: 0, payload: [3, 0, 0, 0, 0, 0, 0, 0])))
         XCTAssertThrowsError(try ControlV2Response.parse(ControlV2Frame(kind: .ready, requestID: 0, payload: [2, 0, 0, 0, 1, 0, 0, 0])))
+
+        let capabilities = ControlV2Frame(response: .agentCapabilities(0x09), requestID: 0)
+        XCTAssertEqual(try ControlV2Response.parse(capabilities), .agentCapabilities(0x09))
+        XCTAssertThrowsError(try ControlV2Response.parse(
+            ControlV2Frame(kind: .agentCapabilities, requestID: 0, payload: [1, 0, 0, 0, 1, 0, 0, 0])))
     }
 
     /// A frame made by hand with a payload of the wrong length is an error of `parse`, not a trap; an unknown ACK code is an error.

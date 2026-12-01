@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import OSLog
 import ODShared
@@ -216,6 +217,7 @@ protocol MachineSession: AnyObject {
     func requestResume(reason: ControlV2Reason, completion: @escaping ControlClientV2.Completion)
     func requestStop(completion: @escaping ControlClientV2.Completion)
     func requestQuery(completion: @escaping ControlClientV2.Completion)
+    func requestSetClipboard(_ clipboard: ControlV2Clipboard, completion: @escaping ControlClientV2.Completion)
     func terminateSession()
     /// S11-10: the parent end of the frame socket (VMHost descriptor 5) and of the input socket (descriptor 4), once per session.
     func takeDisplaySocket() -> Int32?
@@ -229,6 +231,9 @@ extension MachineSession {
     /// A session that has no frame or input socket (the tests' fakes).
     func takeDisplaySocket() -> Int32? { nil }
     func takeInputSocket() -> Int32? { nil }
+    func requestSetClipboard(_ clipboard: ControlV2Clipboard, completion: @escaping ControlClientV2.Completion) {
+        completion(.failure(.connectionClosed))
+    }
 }
 
 /// S11-10: whoever opens the machine window. The controller tells it every change of the row state; the host takes the sockets with
@@ -244,6 +249,9 @@ extension ControlClientV2: MachineSession {
     func requestResume(reason: ControlV2Reason, completion: @escaping Completion) { resume(reason: reason, completion: completion) }
     func requestStop(completion: @escaping Completion) { stop(completion: completion) }
     func requestQuery(completion: @escaping Completion) { query(completion: completion) }
+    func requestSetClipboard(_ clipboard: ControlV2Clipboard, completion: @escaping Completion) {
+        send(.setClipboard(clipboard), completion: completion)
+    }
     func terminateSession() { terminate() }
 }
 
@@ -284,6 +292,7 @@ final class MachineController: ObservableObject, Identifiable {
     private let launcher: MachineLauncher
     private let hostMemoryBytes: UInt64
     private let sleepPauseAudit: (UInt32) -> Void
+    private let allowsClipboardTestAgentInjection: Bool
     private var session: MachineSession?
     /// Opens the window of the machine (S11-10). Weak: the application owns the host.
     weak var windowHost: MachineWindowHost?
@@ -296,6 +305,20 @@ final class MachineController: ObservableObject, Identifiable {
     private var endHandlers: [() -> Void] = []
     /// Shows `logs/vmhost.log` (Finder); set by the application. `nil` in the tests and wherever there is nothing to show with.
     var logRevealer: ((URL) -> Void)?
+    private lazy var clipboardSync = ClipboardSync(
+        enabled: { [weak self] in self?.config?.clipboardSync == true },
+        isActive: { [weak self] in
+            guard let self, let center = self.windowHost as? MachineWindowCenter,
+                  let window = center.window(for: self) else { return false }
+            return NSApp.isActive && NSApp.keyWindow === window.display.window
+        },
+        send: { [weak self] value, completion in
+            guard let self else { completion(.failure(.connectionClosed)); return }
+            self.setClipboard(value, completion: completion)
+        },
+        warn: { [weak self] in self?.showClipboardSizeWarning() },
+        warnAgentUnavailable: { [weak self] in self?.showClipboardAgentUnavailableWarning() }
+    )
     /// Whether a file exists; the tests replace it.
     var fileExists: (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) }
 
@@ -322,13 +345,15 @@ final class MachineController: ObservableObject, Identifiable {
         entry: CatalogEntry, status: CatalogBundleStatus, vmhost: VMHostLocation,
         launcher: @escaping MachineLauncher = defaultMachineLauncher,
         hostMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory,
-        sleepPauseAudit: ((UInt32) -> Void)? = nil
+        sleepPauseAudit: ((UInt32) -> Void)? = nil,
+        allowsClipboardTestAgentInjection: Bool = false
     ) {
         self.entry = entry
         self.bundleStatus = status
         self.vmhost = vmhost
         self.launcher = launcher
         self.hostMemoryBytes = hostMemoryBytes
+        self.allowsClipboardTestAgentInjection = allowsClipboardTestAgentInjection
         self.sleepPauseAudit = sleepPauseAudit ?? { code in
             Self.sleepPauseLogger.error("system_sleep_pause_refused code=\(code, privacy: .public)")
         }
@@ -367,6 +392,32 @@ final class MachineController: ObservableObject, Identifiable {
 
     func dismissNotice() { notice = nil }
 
+    func setClipboard(_ clipboard: ControlV2Clipboard, completion: @escaping ControlClientV2.Completion = { _ in }) {
+        guard runState == .running, config?.clipboardSync == true, let session else {
+            completion(.failure(.connectionClosed))
+            return
+        }
+        session.requestSetClipboard(clipboard, completion: completion)
+    }
+
+    private func showClipboardSizeWarning() {
+        guard let window = NSApp.keyWindow else { return }
+        let alert = NSAlert()
+        alert.messageText = "Текст не скопирован в виртуальную машину"
+        alert.informativeText = "Размер текста превышает лимит синхронизации буфера обмена (60 000 байт)."
+        alert.alertStyle = .warning
+        alert.beginSheetModal(for: window)
+    }
+
+    private func showClipboardAgentUnavailableWarning() {
+        guard let window = NSApp.keyWindow else { return }
+        let alert = NSAlert()
+        alert.messageText = "Синхронизация буфера обмена недоступна"
+        alert.informativeText = "Агент виртуальной машины не подключён. Текст не будет отправлен, пока агент не станет доступен."
+        alert.alertStyle = .warning
+        alert.beginSheetModal(for: window)
+    }
+
     /// What the details of an error of this machine need besides the error: the bundle (the log is in it) and the request, when known.
     private func errorContext(requestID: UInt32? = nil) -> ErrorContext {
         ErrorContext(requestID: requestID == 0 ? nil : requestID, bundleURL: entry.bundleURL)
@@ -387,7 +438,10 @@ final class MachineController: ObservableObject, Identifiable {
         crashText = nil
         logNote = nil
         endRequested = false
-        if let refusal = config.launchRefusal(hostMemoryBytes: hostMemoryBytes) {
+        let testClipboardAgent = allowsClipboardTestAgentInjection &&
+            (config.machineProfile.controlValue == 1 || config.machineProfile.controlValue == 4)
+        if let refusal = config.launchRefusal(hostMemoryBytes: hostMemoryBytes,
+                                             allowClipboardSyncWithTestAgent: testClipboardAgent) {
             // Section 7.3 and VM_BUNDLE 3.5: the controlling process applies the same order locally and does not spawn a VMHost.
             notice = .startFailed(ErrorPresentation.refusal(refusal, context: errorContext()))
             return
@@ -418,6 +472,7 @@ final class MachineController: ObservableObject, Identifiable {
         do {
             // The row is `starting` before the process exists: a launcher may deliver an event only on the main queue, after this returns.
             runState = .starting
+            clipboardSync.machineStateChanged(.starting)
             session = try launcher(launch) { [weak self] event in self?.handle(event, generation: current) }
         } catch {
             runState = .stopped
@@ -667,6 +722,7 @@ final class MachineController: ObservableObject, Identifiable {
             notice = .startFailed(ErrorPresentation.rejection(rejection, context: errorContext()))
         case .stateChanged(_, let to, let reason, _):
             runState = MachineRunState(to)
+            clipboardSync.machineStateChanged(runState)
             pauseReason = to == .paused ? ControlV2Reason(rawValue: reason) : nil
             if asleep, to == .running, !sleepPauseInFlight { sleepPausePending = true }
             if to != .running { sleepPausePending = false }
@@ -696,6 +752,10 @@ final class MachineController: ObservableObject, Identifiable {
             notice = .plain(ErrorPresentation.client(.protocolViolation, technical: text, context: errorContext()), explainsExit: true)
         case .stats, .progress:
             break
+        case .clipboardChanged(let clipboard):
+            clipboardSync.receive(clipboard)
+        case .agentCapabilities(let enabledBits):
+            clipboardSync.agentCapabilitiesChanged(enabledBits: enabledBits)
         case .exited(let exit):
             finish(with: exit)
         }
@@ -720,6 +780,7 @@ final class MachineController: ObservableObject, Identifiable {
             notice = offered.explainsExit ? offered : nil
         }
         session = nil
+        clipboardSync.machineStateChanged(.stopped)
         requestInFlight = false
         sleepPauseInFlight = false
         sleepPausePending = false

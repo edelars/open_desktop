@@ -70,8 +70,8 @@ final class AgentServiceXCTests: XCTestCase {
         return try service.service()
     }
 
-    private func hello(bits: UInt32 = 0xF) throws {
-        _ = try guestSends(.hello, seq: 1, helloPayload(bits: bits))
+    private func hello(bits: UInt32 = 0xF, maxPayload: UInt32 = 61_440) throws {
+        _ = try guestSends(.hello, seq: 1, helloPayload(bits: bits, maxPayload: maxPayload))
     }
 
     // MARK: codec
@@ -288,17 +288,238 @@ final class AgentServiceXCTests: XCTestCase {
         XCTAssertEqual(sent().filter { $0.type == AgentFrameType.ping.rawValue }.count, 1)
     }
 
-    func testClipboardFromTheAgentIsRefusedAsDisabled() throws {
+    func testClipboardFromTheAgentIsRefusedWhenOptInIsDisabled() throws {
         try hello()
         _ = sent()
-        _ = try guestSends(.clipboardSet, seq: 3, le(UInt32(1)) + le(UInt32(2)) + Array("hi".utf8))
+        let disabledRequest = le(UInt32(1)) + le(UInt32(2)) + Array("hi".utf8)
+        _ = try guestSends(.clipboardSet, seq: 3, disabledRequest)
         let reply = sent()
         XCTAssertEqual(reply, [AgentFrame(type: .clipboardAck, seq: 3, payload: le(UInt32(1)) + le(UInt16(1)) + le(UInt16(0)))])
+        service.configureClipboardSync(true)
+        _ = try guestSends(.clipboardSet, seq: 3, disabledRequest)
+        XCTAssertEqual(sent(), reply, "a cached nonzero status is replayed exactly after configuration changes")
+        XCTAssertNil(service.takeClipboardChange(), "replaying a refused request does not accept its old payload")
+        _ = try guestSends(.clipboardSet, seq: 0, ControlV2Clipboard(generation: 2, text: Array("zero".utf8)).encoded())
+        XCTAssertEqual(sent().first?.payload, le(UInt16(3)) + le(UInt16(0x30)) + le(UInt32(0)))
+        XCTAssertNil(service.takeClipboardChange(), "seq zero is rejected before clipboard action")
         _ = try guestSends(.clipboardSet, seq: 4, le(UInt32(2)) + le(UInt32(2)) + [0xC3, 0x28])
         XCTAssertEqual(sent().first?.payload.readLE(UInt16.self, at: 4), 3)
         // text_len and the length of the payload disagree: ERROR invalid_payload at offset 4.
-        _ = try guestSends(.clipboardSet, seq: 5, le(UInt32(3)) + le(UInt32(9)) + Array("hi".utf8))
-        XCTAssertEqual(sent().first?.payload, le(UInt16(3)) + le(UInt16(0x30)) + le(UInt32(4)))
+        let malformed = le(UInt32(3)) + le(UInt32(9)) + Array("hi".utf8)
+        _ = try guestSends(.clipboardSet, seq: 5, malformed)
+        let firstError = try XCTUnwrap(sent().first)
+        XCTAssertEqual(firstError.payload, le(UInt16(3)) + le(UInt16(0x30)) + le(UInt32(4)))
+        _ = try guestSends(.clipboardSet, seq: 5, malformed)
+        XCTAssertEqual(sent(), [firstError], "invalid payload retries replay the same ERROR without reparsing side effects")
+    }
+
+    func testOptedInClipboardAcceptsValidGuestTextAndSuppressesEcho() throws {
+        service.configureClipboardSync(true)
+        try hello()
+        let capabilities = sent().first { $0.type == AgentFrameType.capabilities.rawValue }
+        XCTAssertNotNil(capabilities)
+        XCTAssertNotEqual(capabilities!.payload.readLE(UInt32.self, at: 4) & AgentCapability.clipboard, 0)
+
+        let value = ControlV2Clipboard(generation: 7, text: Array("guest text".utf8))
+        _ = try guestSends(.clipboardSet, seq: 40, value.encoded())
+        XCTAssertEqual(sent(), [AgentFrame(type: .clipboardAck, seq: 40,
+                                            payload: le(UInt32(7)) + le(UInt16(0)) + le(UInt16(0)))])
+        XCTAssertEqual(service.takeClipboardChange(), value)
+
+        _ = try guestSends(.clipboardSet, seq: 41, value.encoded())
+        XCTAssertEqual(sent().first?.payload, le(UInt32(7)) + le(UInt16(0)) + le(UInt16(0)))
+        XCTAssertNil(service.takeClipboardChange(), "duplicate guest generation/text is not re-published")
+        XCTAssertEqual(service.counters.clipboardEchoesSuppressed, 1)
+
+        let retriedText = ControlV2Clipboard(generation: 8, text: value.text)
+        _ = try guestSends(.clipboardSet, seq: 42, retriedText.encoded())
+        XCTAssertEqual(sent().first?.payload, le(UInt32(8)) + le(UInt16(0)) + le(UInt16(0)))
+        XCTAssertNil(service.takeClipboardChange(), "guest echo with a new sender generation is suppressed by text")
+        XCTAssertEqual(service.counters.clipboardEchoesSuppressed, 2)
+
+        XCTAssertTrue(service.enqueueClipboard(ControlV2Clipboard(generation: 99, text: value.text)),
+                       "mirroring accepted guest text with the host's independent generation is coalesced away")
+        _ = try service.service()
+        XCTAssertTrue(sent().isEmpty, "host must not send accepted guest text back to the guest")
+
+        let hostB = ControlV2Clipboard(generation: 10, text: Array("host B".utf8))
+        XCTAssertTrue(service.enqueueClipboard(hostB))
+        _ = try service.service()
+        let hostBFrame = try XCTUnwrap(sent().first { $0.type == AgentFrameType.clipboardSet.rawValue })
+        XCTAssertEqual(try ControlV2Clipboard.parse(hostBFrame.payload), hostB)
+        let guestAAfterHostB = ControlV2Clipboard(generation: 12, text: value.text)
+        _ = try guestSends(.clipboardSet, seq: 43, guestAAfterHostB.encoded())
+        XCTAssertEqual(sent().first?.payload, le(UInt32(12)) + le(UInt16(0)) + le(UInt16(0)))
+        XCTAssertEqual(service.takeClipboardChange(), guestAAfterHostB,
+                       "old guest echo marker is cleared by new host text")
+
+        XCTAssertNotEqual(service.advertisedControlBits & AgentCapability.clipboard, 0)
+        clock.advance(seconds: 31)
+        _ = try service.service()
+        XCTAssertEqual(service.advertisedControlBits, 0, "loss of the live agent clears the published capability snapshot")
+    }
+
+    func testHostClipboardQueueHasOneOutstandingAndCoalescesLatest() throws {
+        service.configureClipboardSync(true)
+        try hello()
+        _ = sent()
+        let first = ControlV2Clipboard(generation: 1, text: Array("one".utf8))
+        let second = ControlV2Clipboard(generation: 2, text: Array("two".utf8))
+        let latest = ControlV2Clipboard(generation: 3, text: Array("three".utf8))
+        XCTAssertTrue(service.enqueueClipboard(first))
+        channel.room = 5
+        _ = try service.service()
+        XCTAssertEqual(channel.toGuest.count, 5, "the writer may expose only a prefix of the clipboard frame")
+        _ = try guestSends(.ping, seq: 38, le(UInt64(38)))
+        XCTAssertEqual(channel.toGuest.count, 5, "a PONG cannot be interleaved into the partial frame")
+        channel.room = nil
+        _ = try service.service()
+        let queuedFrames = sent()
+        XCTAssertEqual(queuedFrames.map(\.type), [AgentFrameType.clipboardSet.rawValue, AgentFrameType.pong.rawValue])
+        let firstFrame = try XCTUnwrap(queuedFrames.first { $0.type == AgentFrameType.clipboardSet.rawValue })
+        XCTAssertEqual(try ControlV2Clipboard.parse(firstFrame.payload), first)
+
+        let hostEcho = ControlV2Clipboard(generation: 77, text: first.text)
+        _ = try guestSends(.clipboardSet, seq: 39, hostEcho.encoded())
+        XCTAssertEqual(sent().first?.payload, le(UInt32(77)) + le(UInt16(0)) + le(UInt16(0)))
+        XCTAssertNil(service.takeClipboardChange(), "host-origin echo is suppressed even with a different guest generation")
+
+        XCTAssertTrue(service.enqueueClipboard(second))
+        XCTAssertTrue(service.enqueueClipboard(latest))
+
+        _ = try guestSends(.clipboardAck, seq: firstFrame.seq, le(UInt32(1)) + le(UInt16(0)) + le(UInt16(0)))
+        let latestFrame = try XCTUnwrap(sent().first { $0.type == AgentFrameType.clipboardSet.rawValue })
+        XCTAssertEqual(try ControlV2Clipboard.parse(latestFrame.payload), latest)
+        XCTAssertEqual(service.counters.clipboardSetsSent, 2)
+        XCTAssertEqual(service.counters.clipboardAcks, 1)
+        XCTAssertEqual(service.counters.lastClipboardAckStatus, 0)
+    }
+
+    func testClipboardSetRetryReplaysAckAfterInterveningHostText() throws {
+        service.configureClipboardSync(true)
+        try hello()
+        _ = sent()
+        let guestA = ControlV2Clipboard(generation: 1, text: Array("guest A".utf8))
+        _ = try guestSends(.clipboardSet, seq: 40, guestA.encoded())
+        let originalAck = try XCTUnwrap(sent().first)
+        XCTAssertEqual(originalAck.type, AgentFrameType.clipboardAck.rawValue)
+        XCTAssertEqual(service.takeClipboardChange(), guestA)
+
+        let hostB = ControlV2Clipboard(generation: 2, text: Array("host B".utf8))
+        XCTAssertTrue(service.enqueueClipboard(hostB))
+        _ = try service.service()
+        XCTAssertEqual(try ControlV2Clipboard.parse(XCTUnwrap(sent().first { $0.type == AgentFrameType.clipboardSet.rawValue }).payload), hostB)
+
+        _ = try guestSends(.clipboardSet, seq: 40, guestA.encoded())
+        XCTAssertEqual(sent(), [originalAck], "same-seq retry replays the exact ACK after host text supersedes guest A")
+        XCTAssertNil(service.takeClipboardChange(), "retry must not republish guest A or overwrite host B")
+
+        let newSequenceA = ControlV2Clipboard(generation: 3, text: guestA.text)
+        _ = try guestSends(.clipboardSet, seq: 41, newSequenceA.encoded())
+        XCTAssertEqual(sent().first?.payload, le(UInt32(3)) + le(UInt16(0)) + le(UInt16(0)))
+        XCTAssertEqual(service.takeClipboardChange(), newSequenceA,
+                       "new-sequence A after B remains a distinct clipboard update")
+    }
+
+    func testClipboardAckFailureAndTimeoutAreAggregateOnly() throws {
+        service.configureClipboardSync(true)
+        try hello()
+        _ = sent()
+        let value = ControlV2Clipboard(generation: 1, text: Array("private".utf8))
+        XCTAssertTrue(service.enqueueClipboard(value))
+        _ = try service.service()
+        let sentClipboard = try XCTUnwrap(sent().first { $0.type == AgentFrameType.clipboardSet.rawValue })
+        _ = try guestSends(.clipboardAck, seq: sentClipboard.seq, le(UInt32(1)) + le(UInt16(4)) + le(UInt16(0)))
+        _ = sent()
+        XCTAssertEqual(service.counters.clipboardAckFailures, 1)
+        XCTAssertEqual(service.counters.lastClipboardAckStatus, 4)
+        XCTAssertFalse(String(describing: service.counters).contains("private"))
+
+        let next = ControlV2Clipboard(generation: 2, text: Array("next".utf8))
+        XCTAssertTrue(service.enqueueClipboard(next))
+        _ = try service.service()
+        _ = sent()
+        clock.advance(seconds: 5.1)
+        _ = try service.service()
+        XCTAssertEqual(service.counters.clipboardTimeouts, 1)
+    }
+
+    func testClipboardRespectsNegotiatedGuestPayloadLimit() throws {
+        service.configureClipboardSync(true)
+        try hello(maxPayload: 1_024)
+        _ = sent()
+        XCTAssertEqual(service.maxClipboardTextBytes, 1_016)
+        XCTAssertFalse(service.enqueueClipboard(ControlV2Clipboard(generation: 1, text: [UInt8](repeating: 0x41, count: 1_017))))
+        let maximum = ControlV2Clipboard(generation: 2, text: [UInt8](repeating: 0x42, count: 1_016))
+        XCTAssertTrue(service.enqueueClipboard(maximum))
+        _ = try service.service()
+        let frame = try XCTUnwrap(sent().first { $0.type == AgentFrameType.clipboardSet.rawValue })
+        XCTAssertEqual(frame.payload.count, 1_024)
+        XCTAssertEqual(try ControlV2Clipboard.parse(frame.payload), maximum)
+    }
+
+    func testNewHelloClearsClipboardSessionStateAndEchoMarkers() throws {
+        service.configureClipboardSync(true)
+        try hello()
+        _ = sent()
+        let guestValue = ControlV2Clipboard(generation: 1, text: Array("old guest".utf8))
+        _ = try guestSends(.clipboardSet, seq: 40, guestValue.encoded())
+        _ = sent()
+        XCTAssertEqual(service.pendingClipboardChange, guestValue)
+
+        let oldHost = ControlV2Clipboard(generation: 1, text: Array("old host".utf8))
+        let queuedHost = ControlV2Clipboard(generation: 2, text: Array("queued host".utf8))
+        XCTAssertTrue(service.enqueueClipboard(oldHost))
+        _ = try service.service()
+        _ = sent()
+        XCTAssertTrue(service.enqueueClipboard(queuedHost))
+
+        _ = try guestSends(.hello, seq: 2, helloPayload())
+        let restartFrames = sent()
+        XCTAssertFalse(restartFrames.contains { $0.type == AgentFrameType.clipboardSet.rawValue },
+                       "unsent coalesced text from the old agent session is discarded")
+        XCTAssertNil(service.pendingClipboardChange)
+        _ = try guestSends(.clipboardSet, seq: 40, guestValue.encoded())
+        XCTAssertEqual(service.takeClipboardChange(), guestValue,
+                       "the new HELLO clears the prior request replay cache and echo marker")
+    }
+
+    func testClipboardReplyDeadlineFreezesWhilePaused() throws {
+        service.configureClipboardSync(true)
+        try hello()
+        _ = sent()
+        let value = ControlV2Clipboard(generation: 1, text: Array("pause deadline".utf8))
+        XCTAssertTrue(service.enqueueClipboard(value))
+        _ = try service.service()
+        let frame = try XCTUnwrap(sent().first { $0.type == AgentFrameType.clipboardSet.rawValue })
+
+        service.machinePaused()
+        clock.advance(seconds: 10)
+        _ = try service.service()
+        XCTAssertEqual(service.counters.clipboardTimeouts, 0)
+        service.machineResumed()
+        _ = try service.service()
+        _ = sent() // TIME_SYNC reason 2 is queued on resume.
+        XCTAssertEqual(service.counters.clipboardTimeouts, 0)
+        _ = try guestSends(.clipboardAck, seq: frame.seq, le(UInt32(1)) + le(UInt16(0)) + le(UInt16(0)))
+        XCTAssertEqual(service.counters.clipboardTimeouts, 0)
+        XCTAssertEqual(service.counters.clipboardAcks, 1)
+    }
+
+    func testMatchingAgentErrorEndsClipboardWaitImmediately() throws {
+        service.configureClipboardSync(true)
+        try hello()
+        _ = sent()
+        XCTAssertTrue(service.enqueueClipboard(ControlV2Clipboard(generation: 1, text: Array("error".utf8))))
+        _ = try service.service()
+        let frame = try XCTUnwrap(sent().first { $0.type == AgentFrameType.clipboardSet.rawValue })
+        _ = try guestSends(.error, seq: frame.seq,
+                           le(UInt16(3)) + le(AgentFrameType.clipboardSet.rawValue) + le(UInt32(4)))
+        _ = sent()
+        XCTAssertEqual(service.counters.clipboardAckFailures, 1)
+        clock.advance(seconds: 6)
+        _ = try service.service()
+        XCTAssertEqual(service.counters.clipboardTimeouts, 0, "ERROR offending_type ends the matching clipboard wait")
     }
 
     func testClipboardAckStatusBoundsAndUnmatchedReplyLiveness() throws {

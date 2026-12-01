@@ -208,13 +208,16 @@ public enum LaunchRefusal: Equatable {
 extension BundleConfig {
     /// Checks of 3.5 in their order: `unsupported_durability`, `unsupported`, memory. The lock, bookmark and image checks need the
     /// file system and belong to the caller. `nil` means that none of these three refuses.
-    public func launchRefusal(hostMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory) -> LaunchRefusal? {
+    public func launchRefusal(
+        hostMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory,
+        allowClipboardSyncWithTestAgent: Bool = false
+    ) -> LaunchRefusal? {
         if !disks.isEmpty { return .unsupportedDurability }
         if network == .nat { return .unsupported(field: "network") }
         if audio { return .unsupported(field: "audio") }
         if bootMedia != nil { return .unsupported(field: "boot_media") }
         if !sharedFolders.isEmpty { return .unsupported(field: "shared_folders") }
-        if clipboardSync { return .unsupported(field: "clipboard_sync") }
+        if clipboardSync && !allowClipboardSyncWithTestAgent { return .unsupported(field: "clipboard_sync") }
         let limitMiB = Int(hostMemoryBytes / UInt64(1 << 20) / 2)
         if memoryMiB > limitMiB { return .hostMemoryExceeded(requestedMiB: memoryMiB, limitMiB: limitMiB) }
         return nil

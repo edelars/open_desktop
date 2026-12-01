@@ -146,7 +146,8 @@ final class LifecycleXCTests: XCTestCase {
         // A non-zero operation ID answers before the state is looked at.
         XCTAssertEqual(try error(try send(lifecycle, .start(operationID: 1), id: 7)).code, ControlV2ErrorCode.unsupportedDurability.rawValue)
         XCTAssertEqual(try error(try send(lifecycle, .shutdown(operationID: 0), id: 8)).code, ControlV2ErrorCode.invalidState.rawValue)
-        XCTAssertEqual(try error(try send(lifecycle, .setClipboard([]), id: 9)).code, ControlV2ErrorCode.unsupported.rawValue)
+        XCTAssertEqual(try error(try send(lifecycle, .setClipboard(ControlV2Clipboard(generation: 1, text: [])), id: 9)).code,
+                       ControlV2ErrorCode.invalidState.rawValue)
         for (offset, kind) in [ControlV2Kind.suspend, .save, .checkpoint, .restore].enumerated() {
             XCTAssertEqual(try error(try send(lifecycle, .reservedStage9(kind), id: UInt32(10 + offset))).code,
                            ControlV2ErrorCode.unsupported.rawValue, "reserved kind \(kind.rawValue)")
@@ -431,7 +432,8 @@ final class LifecycleXCTests: XCTestCase {
         // QUERY is answered; any other new request is `operation_in_progress`, the in-flight request is untouched.
         XCTAssertEqual(try responses(try send(lifecycle, .query, id: id + 1)), [.state(ControlV2StateReport(state: 4, flags: 1, lastReason: 1))])
         XCTAssertEqual(try error(try send(lifecycle, .pause(reason: 1), id: id + 2)).code, ControlV2ErrorCode.operationInProgress.rawValue)
-        XCTAssertEqual(try error(try send(lifecycle, .setClipboard([]), id: id + 3)).code, ControlV2ErrorCode.operationInProgress.rawValue)
+        XCTAssertEqual(try error(try send(lifecycle, .setClipboard(ControlV2Clipboard(generation: 1, text: [])), id: id + 3)).code,
+                       ControlV2ErrorCode.operationInProgress.rawValue)
         XCTAssertEqual(try error(try send(lifecycle, .shutdown(operationID: 0), id: id + 4)).code, ControlV2ErrorCode.operationInProgress.rawValue)
         // A replay of a request refused in flight is its stored answer.
         XCTAssertTrue(try error(try send(lifecycle, .pause(reason: 1), id: id + 2)).replayed)
@@ -444,6 +446,39 @@ final class LifecycleXCTests: XCTestCase {
         XCTAssertEqual(runner.calls, ["start(1,1)", "stop"])
         // After the answer the ID is a completed request.
         XCTAssertTrue(try responses(try send(lifecycle, .shutdown(operationID: 0), id: id)).contains { if case .ack(let ack) = $0 { return ack.replayed }; return false })
+    }
+
+    func testSetClipboardRequiresOptInAndLiveAgent() throws {
+        let disabled = make().0
+        var id = try running(disabled)
+        let text = ControlV2Clipboard(generation: 1, text: Array("text".utf8))
+        var report = try error(try send(disabled, .setClipboard(text), id: id))
+        XCTAssertEqual(report.code, ControlV2ErrorCode.unsupported.rawValue)
+
+        // The test injection permits this profile/configuration, but SET still refuses without a live agent service.
+        let runner = FakeRunner()
+        let injected = Lifecycle(runner: runner, lockFailure: nil, hostMemoryBytes: 64 << 30,
+                                 hasDetachedAgentInjection: true)
+        id = try ready(injected, configuration: ControlV2Configure(machineProfile: 1, clipboardSync: 1))
+        _ = try send(injected, .start(operationID: 0), id: id)
+        report = try error(try send(injected, .setClipboard(text), id: id + 1))
+        XCTAssertEqual(report.code, ControlV2ErrorCode.unsupportedNoAgent.rawValue)
+    }
+
+    func testSetClipboardRejectsMalformedValuesWithFieldOffsets() throws {
+        let lifecycle = make().0
+        let id = try running(lifecycle)
+        let invalid: [(ControlV2Clipboard, UInt64)] = [
+            (ControlV2Clipboard(generation: 0, text: []), 0),
+            (ControlV2Clipboard(generation: 1, text: [0xC3, 0x28]), 8),
+            (ControlV2Clipboard(generation: 1, text: [0]), 8),
+            (ControlV2Clipboard(generation: 1, text: [UInt8](repeating: 0x41, count: 60_001)), 4),
+        ]
+        for (offset, entry) in invalid.enumerated() {
+            let report = try error(try send(lifecycle, .setClipboard(entry.0), id: id + UInt32(offset)))
+            XCTAssertEqual(report.code, ControlV2ErrorCode.invalidArgument.rawValue)
+            XCTAssertEqual(report.aux0, entry.1)
+        }
     }
 
     func testShutdownTimeoutAndRefusalReturnToRunning() throws {

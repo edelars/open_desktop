@@ -434,10 +434,8 @@ final class Lifecycle {
             closeDescriptor(descriptor)
             return reject(error, kind: kind, requestID: requestID)
         }
-        // Step 4: SET_CLIPBOARD and SUSPEND/SAVE/CHECKPOINT/RESTORE answer `unsupported` in every state.
+        // Step 4: SUSPEND/SAVE/CHECKPOINT/RESTORE answer `unsupported` in every state.
         switch request {
-        case .setClipboard:
-            return fail(ControlV2ValueError(.unsupported, detail: "SET_CLIPBOARD arrives with S11-24"))
         case .reservedStage9:
             return fail(ControlV2ValueError(.unsupported, detail: "suspend, save, checkpoint and restore belong to stage 9"))
         default: break
@@ -452,8 +450,25 @@ final class Lifecycle {
         }
         // Steps 6 and 7: admissibility in the state, then the checks of the operation.
         switch request {
-        case .hello, .setClipboard, .reservedStage9:
+        case .hello, .reservedStage9:
             return fail(ControlV2ValueError(.invalidState)) // unreachable: handled above
+        case .setClipboard(let clipboard):
+            if state == .shuttingDown { return fail(ControlV2ValueError(.operationInProgress)) }
+            guard state == .running else { return fail(ControlV2ValueError(.invalidState)) }
+            if let violation = clipboard.validate() { return fail(violation) }
+            guard configuration?.clipboardSync == 1 else {
+                return fail(ControlV2ValueError(.unsupported, aux0: 14, detail: "clipboard_sync is disabled"))
+            }
+            guard let service = agent as? AgentService, service.canClipboard else {
+                return fail(ControlV2ValueError(.unsupportedNoAgent, detail: "no live CLIPBOARD-enabled agent"))
+            }
+            guard clipboard.text.count <= service.maxClipboardTextBytes else {
+                return fail(ControlV2ValueError(.unsupported, detail: "agent max_payload cannot carry this clipboard value"))
+            }
+            guard service.enqueueClipboard(clipboard) else {
+                return fail(ControlV2ValueError(.busy, detail: "clipboard queue is full"))
+            }
+            return accept(.setClipboard, requestID: requestID)
         case .query:
             var dispatched = Dispatched()
             dispatched.result.frames = [ControlV2Frame(response: .state(stateReport()), requestID: requestID)]
@@ -485,6 +500,7 @@ final class Lifecycle {
             return reject(violation, kind: .configure, requestID: requestID)
         }
         configuration = value
+        (agent as? AgentService)?.configureClipboardSync(value.clipboardSync == 1)
         return accept(.configure, requestID: requestID)
     }
 
@@ -517,9 +533,11 @@ final class Lifecycle {
             return ControlV2ValueError(.unsupported, aux0: UInt64(configuration.machineProfile),
                                        detail: "the selected profile owns its COM2 channel through the display session; detached test injection cannot be combined")
         }
+        let clipboardAvailable = configuration.clipboardSync == 0 ||
+            (hasDetachedAgentInjection && (configuration.machineProfile == 1 || configuration.machineProfile == 4))
         let unsupported: [(Bool, UInt64, String)] = [
             (configuration.network != 0, 12, "network"), (configuration.audio != 0, 13, "audio"),
-            (configuration.clipboardSync != 0, 14, "clipboard_sync"), (configuration.bootMedia != 0, 15, "boot_media"),
+            (!clipboardAvailable, 14, "clipboard_sync"), (configuration.bootMedia != 0, 15, "boot_media"),
             (!configuration.sharedFolders.isEmpty, 17, "shared folders"),
         ]
         if let first = unsupported.first(where: { $0.0 }) {

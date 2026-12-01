@@ -329,7 +329,7 @@ final class CreateMachineExecutor: ObservableObject {
             pendingFailure = pendingFailure
                 ?? failure(currentStep, ErrorPresentation.client(.protocolViolation, technical: text, context: errorContext()))
             beginTermination()
-        case .stateChanged, .stats:
+        case .stateChanged, .stats, .clipboardChanged, .agentCapabilities:
             break
         case .exited(let exit):
             if let d = deadline, now() >= d.expires {

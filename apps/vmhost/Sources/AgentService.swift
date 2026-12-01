@@ -9,8 +9,7 @@ import ODHostABI
 
 // Host side of the guest agent protocol v1 in VMHost (S11-22, protocols/guest/AGENT_PROTOCOL_V1.md): HELLO and CAPABILITIES,
 // PING/PONG presence, TIME_SYNC after HELLO, after RESUME and every 60 s, and the guest shutdown behind control v2 `SHUTDOWN`.
-// Clipboard (S11-24) and file transfer (S11-25) are not enabled: their bits never appear in `CAPABILITIES`, and frames of
-// those operations from the agent get the refusal of the operation, not an action.
+// Clipboard (S11-24) is opt-in and bounded to one outstanding write plus one coalescing latest value. File transfer remains disabled.
 //
 // The service owns no thread and no socket. `service()` is called by the I/O loop of the control v2 mode: it reads what the
 // guest wrote into the channel, answers, and runs the timers. Time comes from `AgentClock`, so the unit tests drive it.
@@ -157,6 +156,13 @@ struct AgentServiceCounters: Equatable {
     var shutdownDoneAccepted: UInt64 = 0
     var lastShutdownSeq: UInt32?
     var unmatchedReplies: UInt64 = 0
+    var clipboardSetsSent: UInt64 = 0
+    var clipboardAcks: UInt64 = 0
+    var clipboardAckFailures: UInt64 = 0
+    var clipboardTimeouts: UInt64 = 0
+    var clipboardChangesAccepted: UInt64 = 0
+    var clipboardEchoesSuppressed: UInt64 = 0
+    var lastClipboardAckStatus: UInt16?
 }
 
 /// Exact host fields accepted by the narrow S11-23 profile-32 guest fixture.
@@ -178,8 +184,9 @@ struct Stage11AgentProbeTimeSync: Equatable {
 
 final class AgentService: GuestAgentLink {
     struct Configuration {
-        /// Capability bits the host may enable (section 5.1): `SHUTDOWN` and `TIME_SET` in S11-22.
+        /// Capability bits the host may enable (section 5.1): `SHUTDOWN`, `TIME_SET`, and opt-in `CLIPBOARD`.
         var allowedBits: UInt32 = AgentCapability.shutdown | AgentCapability.timeSet
+        var clipboardSyncEnabled = false
         /// `host_timeout_ms` of `SHUTDOWN_REQUEST` and the wait for `SHUTDOWN_DONE`: 90 000 (hypothesis of S11-22).
         var shutdownTimeoutMs: UInt32 = 90_000
         /// `time_sync_period_s` of `CAPABILITIES` (60 in v1).
@@ -196,6 +203,7 @@ final class AgentService: GuestAgentLink {
     /// Host receive limit declared in `CAPABILITIES`.
     static let hostMaxPayload = UInt32(AgentProtocol.maxPayload)
     private static let readChunk = 4_096
+    private static let outboundQueueLimit = 262_144
 
     private struct PendingTimeSync { let seq: UInt32; var deadlineNs: UInt64 }
 
@@ -207,8 +215,18 @@ final class AgentService: GuestAgentLink {
         var doneDeadlineNs: UInt64
     }
 
+    private struct PendingClipboard { let seq: UInt32; let value: ControlV2Clipboard; var deadlineNs: UInt64 }
+    private struct CachedClipboardSetReply { let seq: UInt32; let frame: AgentFrame }
+    private struct OutboundFrame {
+        let bytes: [UInt8]
+        var offset: Int
+        var clipboardValueSent: ControlV2Clipboard?
+        var clipboardSequence: UInt32?
+        var clipboardChangeAfterWrite: ControlV2Clipboard?
+    }
+
     private let channel: AgentByteChannel
-    private let configuration: Configuration
+    private var configuration: Configuration
     private let timeSource: AgentClock
     private var parser = AgentStreamParser()
     private(set) var counters = AgentServiceCounters()
@@ -219,6 +237,7 @@ final class AgentService: GuestAgentLink {
     private var pausedAtNs: UInt64?
     private(set) var present = false
     private(set) var enabledBits: UInt32 = 0
+    private(set) var capabilityEventRevision: UInt64 = 0
     private(set) var agentMaxPayload = UInt32(AgentProtocol.preHelloMaxPayload)
     private(set) var agentBuild = ""
     private var nextSeq: UInt32 = 1
@@ -229,6 +248,15 @@ final class AgentService: GuestAgentLink {
     private var pendingTimeSync: PendingTimeSync?
     private var shutdown: ShutdownWait?
     private var outcomes: [AgentShutdownOutcome] = []
+    private var queuedClipboard: ControlV2Clipboard?
+    private var clipboardQueuedSeq: UInt32?
+    private var pendingClipboard: PendingClipboard?
+    private var lastClipboardSetReply: CachedClipboardSetReply?
+    private var clipboardChanges: [ControlV2Clipboard] = []
+    private var lastHostClipboard: ControlV2Clipboard?
+    private var lastGuestClipboard: ControlV2Clipboard?
+    private var outboundFrames: [OutboundFrame] = []
+    private var outboundBytes = 0
     /// A failure of the channel ABI during a send started by `Lifecycle` (`beginShutdown`, `machineResumed`), which cannot
     /// throw: it is thrown by the next `service()`, as every other channel failure (a host failure, not a guest error).
     private var deferredChannelError: Error?
@@ -251,6 +279,55 @@ final class AgentService: GuestAgentLink {
         present && enabledBits & AgentCapability.shutdown != 0 && timeSource.monotonicNs < lastValidFrameNs + Self.absentAfterNs
     }
 
+    var canClipboard: Bool {
+        active && pausedAtNs == nil && present && configuration.clipboardSyncEnabled &&
+            enabledBits & AgentCapability.clipboard != 0 && timeSource.monotonicNs < lastValidFrameNs + Self.absentAfterNs
+    }
+
+    var maxClipboardTextBytes: Int { max(0, min(60_000, Int(agentMaxPayload) - 8)) }
+
+    /// Control-v2 status only exposes capabilities while this service owns a live machine/agent connection.
+    var advertisedControlBits: UInt32 { active && present ? enabledBits : 0 }
+
+    /// Accepts a bounded latest-value queue. Success means VMHost accepted the value, not that the guest wrote it.
+    func enqueueClipboard(_ value: ControlV2Clipboard) -> Bool {
+        let encodedFrameBytes = value.text.count + 8 + AgentProtocol.headerLength
+        guard canClipboard, value.validate() == nil, value.text.count <= maxClipboardTextBytes,
+              outboundBytes + encodedFrameBytes <= Self.outboundQueueLimit else { return false }
+        if value.text == lastGuestClipboard?.text {
+            counters.clipboardEchoesSuppressed += 1
+            return true
+        }
+        queuedClipboard = value
+        return true
+    }
+
+    func takeClipboardChanges() -> [ControlV2Clipboard] {
+        defer { clipboardChanges.removeAll(keepingCapacity: true) }
+        return clipboardChanges
+    }
+
+    var pendingClipboardChange: ControlV2Clipboard? { clipboardChanges.first }
+    func takeClipboardChange() -> ControlV2Clipboard? {
+        guard !clipboardChanges.isEmpty else { return nil }
+        return clipboardChanges.removeFirst()
+    }
+
+    func configureClipboardSync(_ enabled: Bool) {
+        configuration.clipboardSyncEnabled = enabled
+        if enabled { configuration.allowedBits |= AgentCapability.clipboard }
+        else {
+            configuration.allowedBits &= ~AgentCapability.clipboard
+            queuedClipboard = nil
+            pendingClipboard = nil
+            clipboardQueuedSeq = nil
+            clipboardChanges.removeAll(keepingCapacity: true)
+            lastHostClipboard = nil
+            lastGuestClipboard = nil
+            removeUnstartedHostClipboardWrites()
+        }
+    }
+
     func machineStarted() {
         active = true
         pausedAtNs = nil
@@ -271,6 +348,7 @@ final class AgentService: GuestAgentLink {
         nextPingNs += delta
         nextTimeSyncNs += delta
         pendingTimeSync?.deadlineNs += delta
+        pendingClipboard?.deadlineNs += delta
         shutdown?.ackDeadlineNs += delta
         shutdown?.doneDeadlineNs += delta
         parser.shiftClock(by: delta)
@@ -322,10 +400,16 @@ final class AgentService: GuestAgentLink {
             switch parsed {
             case .frame(let frame): try handle(frame)
             case .tooLarge(let seq, let type, let limit):
-                try sendError(.payloadTooLarge, seq: seq, offendingType: type, detail: limit)
+                if type == AgentFrameType.clipboardSet.rawValue {
+                    try sendClipboardSetError(.payloadTooLarge, seq: seq, detail: limit)
+                } else {
+                    try sendError(.payloadTooLarge, seq: seq, offendingType: type, detail: limit)
+                }
             }
         }
+        try flushClipboardWrite(now: timeSource.monotonicNs)
         try runTimers(now: timeSource.monotonicNs)
+        try flushOutbound(now: timeSource.monotonicNs)
         defer { outcomes.removeAll() }
         return outcomes
     }
@@ -341,6 +425,9 @@ final class AgentService: GuestAgentLink {
             if enabledBits & AgentCapability.timeSet != 0 { deadlines.append(nextTimeSyncNs) }
         }
         if let pendingTimeSync { deadlines.append(pendingTimeSync.deadlineNs) }
+        if let pendingClipboard { deadlines.append(pendingClipboard.deadlineNs) }
+        if !outboundFrames.isEmpty { deadlines.append(timeSource.monotonicNs + 1_000_000) }
+        if queuedClipboard != nil, pendingClipboard == nil, clipboardQueuedSeq == nil { deadlines.append(timeSource.monotonicNs) }
         if let shutdown {
             deadlines.append(shutdown.doneDeadlineNs)
             if !shutdown.acked { deadlines.append(shutdown.ackDeadlineNs) }
@@ -378,6 +465,10 @@ final class AgentService: GuestAgentLink {
             if let pending = pendingTimeSync, pending.seq == frame.seq, offending == AgentFrameType.timeSync.rawValue {
                 pendingTimeSync = nil
             }
+            if let pending = pendingClipboard, pending.seq == frame.seq, offending == AgentFrameType.clipboardSet.rawValue {
+                pendingClipboard = nil
+                counters.clipboardAckFailures += 1
+            }
             if let wait = shutdown, wait.seq == frame.seq, offending == AgentFrameType.shutdownRequest.rawValue {
                 shutdown = nil
                 outcomes.append(.refused(ackStatus: 0, osError: UInt32(code)))
@@ -400,13 +491,21 @@ final class AgentService: GuestAgentLink {
         case .timeSyncAck: try acceptTimeSyncAck(frame, now: now)
         case .shutdownAck: try acceptShutdownAck(frame, now: now)
         case .shutdownDone: try acceptShutdownDone(frame, now: now)
-        case .clipboardSet: try refuseClipboard(frame, now: now)
+        case .clipboardSet: try acceptClipboard(frame, now: now)
         case .clipboardAck:
             guard try expectLength(frame, 8), try reservedZero(frame, 6..<8) else { return }
             let status = frame.payload.readLE(UInt16.self, at: 4)
             guard status <= 4 else { return try invalid(frame, offset: 4) }
             lastValidFrameNs = now
-            counters.unmatchedReplies += 1 // the host has sent no CLIPBOARD_SET (S11-24)
+            guard let pending = pendingClipboard, pending.seq == frame.seq,
+                  pending.value.generation == frame.payload.readLE(UInt32.self, at: 0) else {
+                counters.unmatchedReplies += 1
+                return
+            }
+            pendingClipboard = nil
+            counters.clipboardAcks += 1
+            counters.lastClipboardAckStatus = status
+            if status != 0 { counters.clipboardAckFailures += 1 }
         case .fileOfferReply:
             guard try expectLength(frame, 16) else { return }
             let transferID = frame.payload.readLE(UInt64.self, at: 0)
@@ -472,6 +571,7 @@ final class AgentService: GuestAgentLink {
         // A new HELLO is a restart of the agent or the guest (section 5.1), also after the agent was found absent: what was in
         // flight is interrupted, and a pending SHUTDOWN is not confirmed: its request is sent again to the new agent (with the
         // full host_timeout_ms; the wait still ends at the deadline counted from the first send).
+        resetClipboardSession()
         pendingTimeSync = nil
         if var wait = shutdown {
             wait.acked = false
@@ -483,6 +583,7 @@ final class AgentService: GuestAgentLink {
         counters.hellosAccepted += 1
         enabledBits = hello.capabilityBits & configuration.allowedBits
         agentMaxPayload = hello.maxPayload
+        capabilityEventRevision &+= 1
         agentBuild = hello.build
         parser.receiveLimit = Int(Self.hostMaxPayload)
         lastValidFrameNs = now
@@ -551,31 +652,73 @@ final class AgentService: GuestAgentLink {
         outcomes.append(.done)
     }
 
-    /// `CLIPBOARD_SET` from the agent: the operation is not enabled before S11-24 (`CLIPBOARD_ACK status 1`), after the checks
-    /// of section 5.5 (structure → `ERROR invalid_payload`; size and text → the status of the operation).
-    private func refuseClipboard(_ frame: AgentFrame, now: UInt64) throws {
+    /// `CLIPBOARD_SET` from the agent; accepted text is surfaced only after it passes validation and is acknowledged.
+    private func acceptClipboard(_ frame: AgentFrame, now: UInt64) throws {
+        if frame.seq == 0 {
+            // Section 3 reserves zero for replies to a rejected zero-sequence frame; it can never start an operation.
+            return try rejectClipboardSet(frame, offset: 0)
+        }
+        if let cached = lastClipboardSetReply, cached.seq == frame.seq {
+            // Section 3: only the most recent request of each type is retained. Replaying the reply must not
+            // repeat clipboard state changes or publish another CLIPBOARD_CHANGED event.
+            lastValidFrameNs = now
+            if cached.frame.type == AgentFrameType.error.rawValue { counters.errorsSent += 1 }
+            try send(cached.frame)
+            return
+        }
+
         let payload = frame.payload
-        guard payload.count >= 8 else { return try invalid(frame, offset: 0) }
+        guard payload.count >= 8 else { return try rejectClipboardSet(frame, offset: 0) }
         let generation = payload.readLE(UInt32.self, at: 0)
-        guard generation >= 1 else { return try invalid(frame, offset: 0) }
+        guard generation >= 1 else { return try rejectClipboardSet(frame, offset: 0) }
         let textLength = Int(payload.readLE(UInt32.self, at: 4))
-        guard payload.count == 8 + textLength else { return try invalid(frame, offset: 4) }
+        guard payload.count == 8 + textLength else { return try rejectClipboardSet(frame, offset: 4) }
         lastValidFrameNs = now
         let text = Array(payload[8...])
-        let status: UInt16
+        var status: UInt16
+        var change: ControlV2Clipboard?
         if textLength > 60_000 {
             status = 2
         } else if text.contains(0) || String(bytes: text, encoding: .utf8) == nil {
             status = 3
-        } else {
+        } else if !canClipboard {
             status = 1
+        } else {
+            let value = ControlV2Clipboard(generation: generation, text: text)
+            // Generations belong to independent sender sequences. Echo detection is by text bytes; the received
+            // generation still belongs to this guest request and is repeated unchanged in CLIPBOARD_ACK.
+            if text == lastHostClipboard?.text || text == lastGuestClipboard?.text {
+                counters.clipboardEchoesSuppressed += 1
+                status = 0
+            } else {
+                change = value
+                status = 0
+                lastHostClipboard = nil
+                lastGuestClipboard = value
+            }
         }
         var reply: [UInt8] = []
         reply.append(contentsOf: payload[0..<4])
         reply.append(UInt8(status & 0xFF))
         reply.append(UInt8(status >> 8))
         reply.append(contentsOf: [0, 0])
-        try send(AgentFrame(type: .clipboardAck, seq: frame.seq, payload: reply))
+        let response = AgentFrame(type: .clipboardAck, seq: frame.seq, payload: reply)
+        lastClipboardSetReply = CachedClipboardSetReply(seq: frame.seq, frame: response)
+        try send(response, clipboardChangeAfterWrite: change)
+    }
+
+    private func rejectClipboardSet(_ request: AgentFrame, offset: UInt32) throws {
+        try sendClipboardSetError(.invalidPayload, seq: request.seq, detail: offset)
+    }
+
+    private func sendClipboardSetError(_ code: AgentErrorCode, seq: UInt32, detail: UInt32) throws {
+        let response = AgentFrame(type: .error, seq: seq,
+                                  payload: AgentPayload.error(code: code,
+                                                              offendingType: AgentFrameType.clipboardSet.rawValue,
+                                                              detail: detail))
+        lastClipboardSetReply = CachedClipboardSetReply(seq: seq, frame: response)
+        counters.errorsSent += 1
+        try send(response)
     }
 
     // MARK: timers
@@ -585,13 +728,20 @@ final class AgentService: GuestAgentLink {
             // Section 5.2: 30 s without a valid frame. The receive limit falls back to that of the time before HELLO.
             present = false
             enabledBits = 0
+            capabilityEventRevision &+= 1
             pendingTimeSync = nil
+            resetClipboardSession()
+            agentMaxPayload = UInt32(AgentProtocol.preHelloMaxPayload)
             parser.receiveLimit = AgentProtocol.preHelloMaxPayload
             counters.agentLost += 1
         }
         if let pending = pendingTimeSync, now >= pending.deadlineNs {
             pendingTimeSync = nil
             counters.timeSyncUnanswered += 1
+        }
+        if let pending = pendingClipboard, now >= pending.deadlineNs {
+            pendingClipboard = nil
+            counters.clipboardTimeouts += 1
         }
         if present, now >= nextPingNs {
             nextPingNs = now + Self.pingPeriodNs
@@ -601,6 +751,7 @@ final class AgentService: GuestAgentLink {
             try send(AgentFrame(type: .ping, seq: takeSeq(), payload: AgentPayload.nonce(nonce)))
         }
         if present, enabledBits & AgentCapability.timeSet != 0, now >= nextTimeSyncNs { try sendTimeSync(reason: 3, now: now) }
+        try flushClipboardWrite(now: now)
         if var wait = shutdown {
             if now >= wait.doneDeadlineNs {
                 shutdown = nil
@@ -632,6 +783,123 @@ final class AgentService: GuestAgentLink {
         return seq
     }
 
+    /// Adds the latest host text behind every previously queued frame in the shared agent FIFO.
+    private func flushClipboardWrite(now: UInt64) throws {
+        guard canClipboard, pendingClipboard == nil, clipboardQueuedSeq == nil, let value = queuedClipboard else { return }
+        guard value.text.count <= maxClipboardTextBytes else {
+            queuedClipboard = nil
+            counters.clipboardAckFailures += 1
+            return
+        }
+        queuedClipboard = nil
+        let seq = takeSeq()
+        clipboardQueuedSeq = seq
+        try send(AgentFrame(type: .clipboardSet, seq: seq, payload: value.encoded()),
+                 clipboardValueSent: value, clipboardSequence: seq)
+    }
+
+    /// Flushes all frames through one FIFO. Partial COM2 writes retain their frame suffix before any later frame can be emitted.
+    private func flushOutbound(now: UInt64) throws {
+        while !outboundFrames.isEmpty {
+            var frame = outboundFrames[0]
+            let remaining = frame.bytes.count - frame.offset
+            let count: Int
+            do {
+                count = try channel.writeToGuest(Array(frame.bytes[frame.offset...]))
+            } catch {
+                // A channel ABI failure makes this stream unusable. Do not retry an unknown partial write on a later tick.
+                outboundFrames.removeAll(keepingCapacity: true)
+                outboundBytes = 0
+                throw error
+            }
+            guard count <= remaining else {
+                outboundFrames.removeAll(keepingCapacity: true)
+                outboundBytes = 0
+                throw AgentChannelABIError(function: "od_agent_channel_write_v1 returned an invalid byte count",
+                                           status: UInt32(OD_AGENT_STATUS_INTERNAL_ERROR.rawValue))
+            }
+            frame.offset += count
+            if frame.offset < frame.bytes.count {
+                outboundFrames[0] = frame
+                if count > 0 { counters.bytesRefusedByChannel += UInt64(frame.bytes.count - frame.offset) }
+                return
+            }
+
+            outboundFrames.removeFirst()
+            outboundBytes -= frame.bytes.count
+            if let seq = frame.clipboardSequence, clipboardQueuedSeq == seq {
+                clipboardQueuedSeq = nil
+            }
+            if let value = frame.clipboardValueSent, let seq = frame.clipboardSequence {
+                lastHostClipboard = value
+                lastGuestClipboard = nil
+                pendingClipboard = PendingClipboard(seq: seq, value: value, deadlineNs: now + Self.replyTimeoutNs)
+                counters.clipboardSetsSent += 1
+            }
+            if let change = frame.clipboardChangeAfterWrite {
+                counters.clipboardChangesAccepted += 1
+                if clipboardChanges.isEmpty { clipboardChanges.append(change) }
+                else { clipboardChanges[clipboardChanges.count - 1] = change }
+            }
+        }
+    }
+
+    /// A new HELLO interrupts the old clipboard session. Started partial frames finish to preserve stream framing, but their
+    /// clipboard completion effects are discarded; wholly unsent clipboard frames are removed from the FIFO.
+    private func resetClipboardSession() {
+        queuedClipboard = nil
+        clipboardQueuedSeq = nil
+        pendingClipboard = nil
+        lastClipboardSetReply = nil
+        clipboardChanges.removeAll(keepingCapacity: true)
+        lastHostClipboard = nil
+        lastGuestClipboard = nil
+        var retained: [OutboundFrame] = []
+        for var frame in outboundFrames {
+            let isClipboardFrame = frame.clipboardSequence != nil || frame.clipboardChangeAfterWrite != nil
+            if isClipboardFrame, frame.offset == 0 {
+                outboundBytes -= frame.bytes.count
+                continue
+            }
+            if isClipboardFrame {
+                frame.clipboardValueSent = nil
+                frame.clipboardSequence = nil
+                frame.clipboardChangeAfterWrite = nil
+            }
+            retained.append(frame)
+        }
+        outboundFrames = retained
+    }
+
+    private func removeUnstartedHostClipboardWrites() {
+        var retained: [OutboundFrame] = []
+        for var frame in outboundFrames {
+            guard frame.clipboardSequence != nil else { retained.append(frame); continue }
+            if frame.offset == 0 { outboundBytes -= frame.bytes.count }
+            else {
+                frame.clipboardValueSent = nil
+                frame.clipboardSequence = nil
+                retained.append(frame)
+            }
+        }
+        outboundFrames = retained
+    }
+
+    private func enqueue(_ frame: AgentFrame, clipboardValueSent: ControlV2Clipboard? = nil,
+                         clipboardSequence: UInt32? = nil,
+                         clipboardChangeAfterWrite: ControlV2Clipboard? = nil) throws {
+        let bytes = frame.encoded()
+        guard outboundBytes + bytes.count <= Self.outboundQueueLimit else {
+            throw AgentChannelABIError(function: "agent outbound frame queue is full",
+                                       status: UInt32(OD_AGENT_STATUS_INTERNAL_ERROR.rawValue))
+        }
+        outboundFrames.append(OutboundFrame(bytes: bytes, offset: 0, clipboardValueSent: clipboardValueSent,
+                                            clipboardSequence: clipboardSequence,
+                                            clipboardChangeAfterWrite: clipboardChangeAfterWrite))
+        outboundBytes += bytes.count
+        counters.framesSent += 1
+    }
+
     /// `TIME_SYNC` is not repeated: a new one replaces a lost one (section 5.3). Without a UTC clock nothing is sent.
     private func sendTimeSync(reason: UInt32, now: UInt64) throws {
         nextTimeSyncNs = now + UInt64(configuration.timeSyncPeriodS) * 1_000_000_000
@@ -654,11 +922,14 @@ final class AgentService: GuestAgentLink {
                              payload: AgentPayload.shutdownRequest(hostTimeoutMs: configuration.shutdownTimeoutMs)))
     }
 
-    private func send(_ frame: AgentFrame) throws {
-        let bytes = frame.encoded()
-        let accepted = try channel.writeToGuest(bytes)
-        counters.framesSent += 1
-        if accepted < bytes.count { counters.bytesRefusedByChannel += UInt64(bytes.count - accepted) }
+    private func send(_ frame: AgentFrame, clipboardValueSent: ControlV2Clipboard? = nil,
+                      clipboardSequence: UInt32? = nil,
+                      clipboardChangeAfterWrite: ControlV2Clipboard? = nil) throws {
+        try enqueue(frame, clipboardValueSent: clipboardValueSent, clipboardSequence: clipboardSequence,
+                    clipboardChangeAfterWrite: clipboardChangeAfterWrite)
+        // Flush through the shared FIFO immediately when possible. A partial frame stays at the head, so this
+        // preserves existing send timing without allowing later control or agent frames to split it.
+        try flushOutbound(now: timeSource.monotonicNs)
     }
 
     /// The basename syntax shared by FILE_OFFER and FILE_RESULT in protocol v1 §5.6.
