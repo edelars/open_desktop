@@ -65,7 +65,7 @@ S11-00 принят после архитектурного ревью 2026-11-2
 | S11-29 | not_started | — | — | Гостевые драйверы общих папок и сквозной срез | S11-26, S11-27/S11-28; blocked до этапов 5/8 |
 | S11-30 | accepted (architecture/contract only) | `06d5f23`, `964b9d3` | исходное ревью Opus high 2026-11-22; делегированный выбор варианта А и повторное независимое ревью `gpt-6.1-sol/high` 2026-12-01 — PASS после двух minor | ADR-0008 и контракт сети | S11-00 |
 | S11-31a | accepted (bounded host foundation only) | stage11 | `gpt-6.1-sol/high` review PASS 2026-12-01; focused `nat::tests`: 53/53; elevated `od-host` lib suite: 805 passed, 0 failed, 6 ignored; workspace check PASS; full package gate remains failed at ISSUE-720 | Trait backend, queues, L2/L3 parse and malformed-input handling; no product I/O loop (ISSUE-665) | S11-30 |
-| S11-31b | not_started | — | — | DHCP и DNS-пересылка | S11-31a |
+| S11-31b | partial, not accepted | stage11 | Sol high: два DNS fix и тесты reviewed; ISSUE-671 открыта | DHCP и DNS-пересылка | S11-31a |
 | S11-31c | not_started | — | — | UDP и ICMP echo | S11-31a |
 | S11-31d | not_started | — | — | TCP | S11-31a |
 | S11-31e | measured (preliminary, not accepted) | stage11 | Opus high: оформление исправлено, повторное ревью чистое; ISSUE-706 |  Измерение NAT на loopback | S11-31b, S11-31c, S11-31d |
@@ -585,7 +585,9 @@ _Не начата. Раздел заполняется вместе с зада
 
 ### S11-31b. DHCP и DNS-пересылка
 
-_Не начата. Раздел заполняется вместе с задачей._
+**Статус (2026-12-01):** частичная реализация, S11-31b не принята. В ограниченном NAT backend уже есть DHCP и DNS с системным резолвером; после независимого code review устранены два подтверждённых дефекта DNS. При первом опросе позже пятисекундного deadline запрос теперь возвращает SERVFAIL даже тогда, когда результат резолвера успел попасть в очередь. OPT в Answer/Authority отвергается FORMERR; отдельные тесты сохраняют проверку двух OPT в Additional и неверного расположения OPT.
+
+**Проверено:** `cargo fmt --all -- --check`, 37/37 целевых `nat::dns_tests`, `cargo check -p od-host --all-targets --offline`, `git diff --check`. Тест позднего результата удерживает resolver, освобождает его до первого опроса после deadline и проверяет единственный SERVFAIL и освобождение слота. Полный `cargo test -p od-host --offline` не использован как доказательство этой задачи: известный несвязанный сбой Stage 9 и sandbox socket EPERM описаны отдельно. Продуктовый NIC/цикл доставки, VPN/scoped resolver и отсутствие сети здесь не проверялись; [ISSUE-671](../KNOWN_ISSUES.md#issue-671) остаётся открытой.
 
 ### S11-31c. UDP и ICMP echo
 

@@ -329,6 +329,19 @@ fn two_opt_records_get_formerr_without_opt() {
     assert_eq!((c.dns_formerr, c.dns_queries), (1, 0));
 }
 
+#[test]
+fn an_opt_record_in_the_answer_section_gets_formerr_without_opt() {
+    let mut b = backend();
+    let query = DnsMsg::query(14, "example.test", TYPE_A).opt(0, &[]);
+    let mut wire = query.build();
+    wire[6..8].copy_from_slice(&1_u16.to_be_bytes());
+    wire[10..12].copy_from_slice(&0_u16.to_be_bytes());
+    let reply = ask(&mut b, &wire);
+    assert_formerr(&reply, 14);
+    let c = b.counters();
+    assert_eq!((c.dns_formerr, c.dns_queries), (1, 0));
+}
+
 fn assert_formerr(reply: &DnsReply, id: u16) {
     assert_eq!(reply.id, id);
     assert_eq!(reply.rcode(), 1);
@@ -696,6 +709,32 @@ fn a_query_that_gets_no_answer_in_five_seconds_gets_servfail_and_the_late_result
     // The lookup finally returns: its result is dropped, the guest hears nothing more.
     gate.release();
     wait_idle(&gate, &b);
+    b.process_pending_at(t0 + QUERY_TIMEOUT + Duration::from_secs(1));
+    assert!(drain(&mut b).is_empty());
+    assert_eq!(b.counters().dns_servfail, 1);
+}
+
+#[test]
+fn a_result_queued_after_the_deadline_still_gets_servfail_on_the_first_poll() {
+    let gate = Gate::new();
+    let mut b = backend_with(gate.clone());
+    let t0 = Instant::now();
+    send_slow(&mut b, t0, 0);
+    gate.wait_until("the lookup to start", || {
+        gate.active.load(Ordering::SeqCst) == 1
+    });
+
+    gate.release();
+    wait_idle(&gate, &b);
+    b.process_pending_at(t0 + QUERY_TIMEOUT + Duration::from_nanos(1));
+    let frames = drain(&mut b);
+    assert_eq!(frames.len(), 1);
+    let udp = udp_reply(&frames[0]);
+    let reply = dns_reply(&udp.data);
+    assert_eq!((udp.dst_port, reply.id, reply.rcode()), (PORT, 100, 2));
+    assert_eq!(b.dns.occupied(), 0);
+    assert_eq!(b.counters().dns_servfail, 1);
+
     b.process_pending_at(t0 + QUERY_TIMEOUT + Duration::from_secs(1));
     assert!(drain(&mut b).is_empty());
     assert_eq!(b.counters().dns_servfail, 1);
