@@ -64,7 +64,7 @@ S11-00 принят после архитектурного ревью 2026-11-2
 | S11-28 | not_started | — | — | Гостевой агент Linux | S11-22; blocked до этапа 5 |
 | S11-29 | not_started | — | — | Гостевые драйверы общих папок и сквозной срез | S11-26, S11-27/S11-28; blocked до этапов 5/8 |
 | S11-30 | accepted (architecture/contract only) | `06d5f23`, `964b9d3` | исходное ревью Opus high 2026-11-22; делегированный выбор варианта А и повторное независимое ревью `gpt-6.1-sol/high` 2026-12-01 — PASS после двух minor | ADR-0008 и контракт сети | S11-00 |
-| S11-31a | not_started | — | — | Trait backend, очереди, разбор L2/L3 и устойчивость к мусору | S11-30 |
+| S11-31a | accepted (bounded host foundation only) | stage11 | `gpt-6.1-sol/high` review PASS 2026-12-01; focused `nat::tests`: 53/53; elevated `od-host` lib suite: 805 passed, 0 failed, 6 ignored; workspace check PASS; full package gate remains failed at ISSUE-720 | Trait backend, queues, L2/L3 parse and malformed-input handling; no product I/O loop (ISSUE-665) | S11-30 |
 | S11-31b | not_started | — | — | DHCP и DNS-пересылка | S11-31a |
 | S11-31c | not_started | — | — | UDP и ICMP echo | S11-31a |
 | S11-31d | not_started | — | — | TCP | S11-31a |
@@ -579,7 +579,9 @@ _Не начата. Раздел заполняется вместе с зада
 
 ### S11-31a. Trait backend, очереди, разбор L2/L3 и устойчивость к мусору
 
-_Не начата. Раздел заполняется вместе с задачей._
+**Статус:** принята 2026-12-01 после независимого ревью `gpt-6.1-sol/high` — только bounded host foundation. Этот срез подтверждает trait, ограниченные очереди, ARP/IPv4 classification и устойчивость парсера к мусору только на host-side тестах. Он не подтверждает NIC integration, живой цикл backend в VMHost или сеть гостя: цикл остаётся открытым по [ISSUE-665](../KNOWN_ISSUES.md#issue-665-nat-io-loop-not-wired). S11-31b (DHCP/DNS), S11-31c (UDP/ICMP) и S11-31d (TCP) сохраняют отдельные критерии приёмки; S11-32/33 остаются отдельной границей NIC и гостевого пути.
+
+**Проверки:** `cargo test -p od-host --offline nat::tests::` — 53 passed, 0 failed; покрыты пределы L2/L3 очередей, ARP/IPv4 правила и контрольные суммы, все префиксы базовых кадров, все одиночные значения байта только для первых `min(frame.len(), 80)` позиций, 60 000 seeded mutation rounds и 20 000 кадров в garbage-stream accounting. Длины 0–1600 проверяются шестью вариантами на длину, включая пустой, `0xFF`, seeded garbage и иногда исправленные интересующие Ethernet поля. `cargo check --workspace --all-targets --offline` завершился успешно (warnings only). Первый обычный `cargo test -p od-host --offline` завершился 787 passed, 18 failed, 6 ignored: все 18 падений были socket/ICMP loopback сценариями с `Operation not permitted` в sandbox. Повторный запуск вне sandbox прошёл `od-host` lib suite (805 passed, 0 failed, 6 ignored, включая NAT), но полный package command завершился ошибкой позже в `tests/system/stage9_storage_kill.rs::killing_the_writer_process_at_every_mutating_call_leaves_old_or_new`: при import 30 ожидался SIGKILL (9), получен SIGABRT (6), см. [ISSUE-720](../KNOWN_ISSUES.md#issue-720). Поэтому полный `cargo test -p od-host --offline` пока не считается пройденным; это не дефект S11-31a и не меняет открытый product-loop статус.
 
 ### S11-31b. DHCP и DNS-пересылка
 

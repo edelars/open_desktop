@@ -655,10 +655,10 @@
 
 ### S11-31a. Trait backend, очереди, разбор L2/L3 и устойчивость к мусору
 
-- [ ] Принято после ревью.
+- [x] Принята 2026-12-01 после независимого ревью `gpt-6.1-sol/high` — только bounded host foundation. Не означает приёмку продуктового сетевого пути.
 - **Где:** `crates/od-machine/src/net_backend.rs` (новый: trait и типы кадров, очереди), `crates/od-host/src/nat/mod.rs`, `nat/frame.rs` (новые: Ethernet/ARP/IPv4 разбор и сборка, таблица потоков без обработчиков), генераторы кадров для тестов в `crates/od-testkit/src/` (если общие), тесты рядом.
 - **Сделать:** trait `transmit(frame) -> Result<(), Dropped>`, `poll_receive(&mut buf) -> Option<len>`, счётчики; очереди ограничены числами из S11-30; ARP для шлюза; классификация IPv4 по протоколу в заглушки-отказы (до 31b–d — отбрасывание со счётчиком, не panic); перебор длин и мусора (fuzz-подобный).
-- **Проверить:** `cargo test -p od-host --offline`; `cargo check --workspace --all-targets --offline`; ни одного panic на мусоре.
+- **Проверить:** `cargo test -p od-host --offline`; `cargo check --workspace --all-targets --offline`; ни одного panic на мусоре. Текущие результаты и ограничения — в [отчёте S11](../reports/STAGE_11_REPORT.md#s11-31a-trait-backend-очереди-разбор-l2l3-и-устойчивость-к-мусору); product I/O loop остаётся открытым по [ISSUE-665](../KNOWN_ISSUES.md#issue-665-nat-io-loop-not-wired), а нестабильный полный package gate — по [ISSUE-720](../KNOWN_ISSUES.md#issue-720).
 - **Готово:** основа для 31b–d; переполнение и мусор безопасны.
 - **Не делать:** не открывать сокеты в этой задаче.
 
