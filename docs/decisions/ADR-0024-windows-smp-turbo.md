@@ -2,6 +2,31 @@
 
 **Фактический срез M1a (2026-11-29, локальные изменения).** Реализованы платформа N vCPU, отдельные turbo-движки и однопоточное чередование; раннер создаёт одно отображение N × 96 МиБ и делит его на N частей по 96 МиБ. D6 для этого режима: свои watch-биты и журналы, coalesced отзыв без ожидания. D12/D13 согласуют handoff v1.17, ACPI/SMBIOS и CPUID, AP стартует через существующий bounded trampoline. D18 даёт по vCPU состояние, счётчики и снимки; spin не измеряется, kick и ожидание отзыва не применимы к чередованию. Локальные тесты — в [WINDOWS](../testing/WINDOWS.md#s7-32-m1a--диагностика-чередования). Отсутствуют доказательства Windows с двумя CPU и параллельного turbo; D3–D5, D8–D11 и полное D14 остаются будущими. Реальный/protected legacy dispatcher не пишет журналы общего CPL0-кванта — [ISSUE-743](../KNOWN_ISSUES.md#issue-743); отдельные циклы N=1/N>1 — [ISSUE-744](../KNOWN_ISSUES.md#issue-744). Статус ADR остаётся предложенным до M1d.
 
+**Промежуточный статус M1c (2026-12-01).** Производственные кодировки,
+порядок `Tso`, доступы/fences, LOCK-шаблоны, kick-byte и протокол межмоторных
+отзывов прошли независимое ревью. Принятые проверки: 64/64 CPL3 differential
+(108,74 с против 52,87 с базы, +55,87 с), MP/SB по 10 000 раундов, оба XMC
+сценария по 100 000 публикаций, directed kick, remote PTE, split LOCK и локальные
+проверки отзыва/RAM. После исправления split-lock/revocation epoch пять focused
+exact-sum прогонов прошли за 1,23–1,31 с, `od-machine --lib` — 2953/2953 за
+124,01 с против 112 с базы; `od-runner` и `od-x86-runner` прошли. `od-host`
+прошёл вне sandbox после sandbox NAT setup с 17 `PermissionDenied`. Expanded ordinary litmus (15 fixtures × 10 000 rounds) прошёл в полном
+`od-machine --lib` наборе; release long litmus прошёл в трёх процессах.
+Stage 6 long stress `parallel_probe_many_runs` (2 000 runs),
+`stop_in_the_middle_many_runs` (1 000 runs) и `wake_up_many_rounds` (50 000
+rounds) прошли. W48-only retry до candidate 7 при `nice = -5` дал Relaxed 104,114 с и TSO 105,856 с (отношение 1,0167), при совпавших reports. Финальная retained-c7 W48 пара при `nice = -5` дала Relaxed 74,848890125 с и TSO 80,339291875 с (TSO/Relaxed 1,073353, +7,335%); оба прогона завершили 48 млрд retired и функционально совпали (316 paths / 0 differences). Это сравнение стоимости Relaxed и TSO на c7, не candidate-versus-M1b. Два функционально совпавших K3200 раунда M1b/candidate 7 дали +2,63%/+2,57% с непересекающимися диапазонами; критерий `<2%` не пройден. Пользователь явно разрешил закрытие M1c с этой регрессией и переход к J2; ISSUE-687 остаётся открытой, J2 должен адресовать регрессию. Ускорение не заявляется. Подробности — [SMP testing](../testing/SMP.md#m1c--focused-turbo-litmus-gates). Release long litmus прошёл
+в трёх процессах. S6-21 Linux probe, G100/G3200
+golden и W48 N=1 TSO функциональное равенство прошли. W48 wrapper times
+закончились ошибкой sandbox `sysctl` после сохранения runner artifacts;
+118/116 с под concurrent workload не дают performance ratio. Optimized release REP differential прошёл
+CPL0+CPL3 (2/2). ACPI firmware smoke прошёл
+после исправления preexisting firmware-profile XCHG admission gap. Пять exact-sum
+повторов относятся только к split LOCK; общий LOCK-counter test прошёл focused
+и в полном `od-machine --lib` прогоне. Итоговые замеры
+параллельного цикла относятся к M1d. К M1d также относятся D9–D11 и
+нереализованные части D14/D15; D12/D13 уже реализованы в M1a.
+ADR сохраняет статус «предложено» до приёмки M1d.
+
 **Дата:** 2026-11-29
 
 **Задача:** S7-32 → [S8-24](../plans/STAGE_8.md) (Windows 11 Setup требует ≥ 2 ядер, [WINDOWS_PLATFORM_REQUIREMENTS.md](../specs/WINDOWS_PLATFORM_REQUIREMENTS.md), CPU-01), срез M1 по рабочему плану `work/s7-32/smp/plan-smp.md` (не в Git; поправки координатора 1–15 в его конце), запись [ISSUE-742](../KNOWN_ISSUES.md#issue-742). По ходу M1 закрываются [ISSUE-735](../KNOWN_ISSUES.md#issue-735) (M1b), [ISSUE-687](../KNOWN_ISSUES.md#issue-687) (M1c) и доработка 4 «SMP» [ADR-0022](ADR-0022-turbo-jit.md) ([ISSUE-682](../KNOWN_ISSUES.md#issue-682), M1a).

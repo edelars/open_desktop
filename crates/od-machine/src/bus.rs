@@ -1209,7 +1209,8 @@ impl SetStepMmio for MachineBusSetStepIo<'_> {
             }
             // S6-31: a locked operand is never served by a device; the walker refuses an MMIO
             // operand before it reaches this dispatch.
-            RamAccessOperation::AtomicTarget { .. } => {
+            RamAccessOperation::AtomicTarget { .. }
+            | RamAccessOperation::AtomicTargetWriteFirst { .. } => {
                 Err(Backend("locked operations are RAM-only".to_owned()))
             }
         }
@@ -2305,7 +2306,8 @@ fn dispatch_tracked_mmio(
             ))
         }
         // S6-31: refused by the walker before the dispatch.
-        RamAccessOperation::AtomicTarget { .. } => {
+        RamAccessOperation::AtomicTarget { .. }
+        | RamAccessOperation::AtomicTargetWriteFirst { .. } => {
             Err(crate::page_walk::MmioDispatchError::Backend(
                 "locked operations are RAM-only".to_owned(),
             ))

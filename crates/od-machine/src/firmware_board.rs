@@ -481,6 +481,11 @@ pub enum FirmwareBoardError {
         cpu: usize,
         detail: String,
     },
+    /// A peer did not acknowledge a generated-code revocation before the bounded wait expired.
+    CodeWatchRevocationTimeout {
+        cpu: usize,
+        detail: String,
+    },
 }
 
 impl fmt::Display for FirmwareBoardError {
@@ -1822,15 +1827,25 @@ impl LoadedFirmwareBoard {
     }
 
     /// S6-34: split the board for the vCPU threads of the parallel mode. Refused (`Config`) when
-    /// the board is not in [`crate::ExecutionMode::Parallel`], has no clock owner, or has one of the
-    /// diagnostic hooks that read the COM1 stream inside the pump (`console_context_parser`,
-    /// `uart_output_context`: they sample per byte on one thread), or the agent channel (COM2,
-    /// which the parallel loops do not pump). Everything but the vCPUs, the
+    /// the board is not in [`crate::ExecutionMode::Parallel`], has a non-TSO turbo engine, has no
+    /// clock owner, or has one of the diagnostic hooks that read the COM1 stream inside the pump
+    /// (`console_context_parser`, `uart_output_context`: they sample per byte on one thread), or
+    /// the agent channel (COM2, which the parallel loops do not pump). Everything but the vCPUs, the
     /// clock owner, the interrupt source and the log is shared.
     pub(crate) fn thread_parts(&mut self) -> Result<ThreadParts<'_>, FirmwareBoardError> {
         if self.bus.execution_mode() != crate::ExecutionMode::Parallel {
             return Err(FirmwareBoardError::Config(
                 "thread_parts: the board is not in the parallel execution mode",
+            ));
+        }
+        if self
+            .turbo
+            .iter()
+            .flatten()
+            .any(|engine| engine.memory_order() != crate::turbo::MemoryOrder::Tso)
+        {
+            return Err(FirmwareBoardError::Config(
+                "thread_parts: parallel execution requires TSO turbo engines",
             ));
         }
         self.quantum_parts(false)
@@ -1844,6 +1859,17 @@ impl LoadedFirmwareBoard {
         if self.bus.execution_mode() != crate::ExecutionMode::Interleaved {
             return Err(FirmwareBoardError::Config(
                 "interleaved quantum parts: the board is not in interleaved execution mode",
+            ));
+        }
+        if self.vcpus.len() > 1
+            && self
+                .turbo
+                .iter()
+                .flatten()
+                .any(|engine| engine.memory_order() == crate::turbo::MemoryOrder::Tso)
+        {
+            return Err(FirmwareBoardError::Config(
+                "interleaved quantum parts: TSO turbo engines require parallel execution",
             ));
         }
         self.quantum_parts(self.vcpus.len() > 1)
@@ -3008,11 +3034,30 @@ impl LoadedFirmwareBoard {
         &mut self,
         arenas: Vec<Box<dyn od_jit::exec_arena::ExecutableArena>>,
     ) -> bool {
+        self.enable_turbo_parts_with_order(arenas, crate::turbo::MemoryOrder::Relaxed)
+    }
+
+    /// Give each vCPU an executable arena part and fix its generated-code memory order.
+    pub fn enable_turbo_parts_with_order(
+        &mut self,
+        arenas: Vec<Box<dyn od_jit::exec_arena::ExecutableArena>>,
+        memory_order: crate::turbo::MemoryOrder,
+    ) -> bool {
         if self.turbo_disabled {
             return false;
         }
+        if memory_order == crate::turbo::MemoryOrder::Tso
+            && self.vcpus.len() > 1
+            && self.execution_mode() != crate::ExecutionMode::Parallel
+        {
+            return false;
+        }
         if !self.turbo.is_empty() && self.turbo.iter().all(Option::is_some) {
-            return true;
+            return self
+                .turbo
+                .iter()
+                .flatten()
+                .all(|engine| engine.memory_order() == memory_order);
         }
         if arenas.len() != self.vcpus.len() || self.turbo.iter().any(Option::is_some) {
             return false;
@@ -3020,7 +3065,9 @@ impl LoadedFirmwareBoard {
         let engines: Option<Vec<_>> = arenas
             .into_iter()
             .enumerate()
-            .map(|(index, arena)| crate::turbo::TurboEngine::new_for_vcpu(index, arena))
+            .map(|(index, arena)| {
+                crate::turbo::TurboEngine::new_for_vcpu_order(index, memory_order, arena)
+            })
             .collect();
         let Some(engines) = engines else {
             return false;
@@ -4580,6 +4627,8 @@ impl LoadedFirmwareBoard {
                             engine: board.turbo[BOOT_VCPU_INDEX]
                                 .as_deref_mut()
                                 .expect("turbo engine"),
+                            native_stop: None,
+                            kick_peer: None,
                             tick: rdtsc_tick.as_deref(),
                             fast_quantum: Some(&mut fast),
                         },
@@ -8405,6 +8454,25 @@ mod tests {
             );
             return;
         }
+        board.set_execution_mode(crate::ExecutionMode::Parallel);
+        assert_eq!(
+            board.thread_parts().err(),
+            Some(FirmwareBoardError::Config(
+                "thread_parts: parallel execution requires TSO turbo engines"
+            ))
+        );
+        for vcpu in 0..2 {
+            assert_eq!(
+                board.turbo_engine_for(vcpu).unwrap().memory_order(),
+                crate::turbo::MemoryOrder::Relaxed,
+                "refused thread parts must preserve the Relaxed engine"
+            );
+        }
+        assert!(
+            !board.enable_turbo_parts_with_order(Vec::new(), crate::turbo::MemoryOrder::Tso),
+            "a Parallel board's existing Relaxed engines cannot be reused as Tso"
+        );
+        board.set_execution_mode(crate::ExecutionMode::Interleaved);
 
         assert_eq!(board.vcpu_count(), 2);
         assert_eq!(
@@ -8452,6 +8520,81 @@ mod tests {
                 .take_code_watch_hits_for(0)
                 .is_some(),
             "INIT for vCPU 1 must not reset vCPU 0's engine"
+        );
+    }
+
+    #[test]
+    fn tso_turbo_parts_require_parallel_mode_for_multiple_vcpus() {
+        let config = FirmwareBoardConfig {
+            vcpu_count: 2,
+            ..pm_config()
+        };
+        let image = test_image(&[0xf4], &[(0x2A, &HANDOFF_MINOR_SMP.to_le_bytes())]);
+        let mut interleaved = load_firmware_image(&image, &config).unwrap();
+        let Some(arenas) = crate::turbo::test_arena_parts(2) else {
+            assert!(!cfg!(all(target_os = "macos", target_arch = "aarch64")));
+            return;
+        };
+
+        assert!(!interleaved.enable_turbo_parts_with_order(arenas, crate::turbo::MemoryOrder::Tso));
+        assert!(interleaved.turbo_engine_for(0).is_none());
+        assert!(interleaved.turbo_engine_for(1).is_none());
+
+        let mut parallel = load_firmware_image(&image, &config).unwrap();
+        parallel.set_execution_mode(crate::ExecutionMode::Parallel);
+        let Some(arenas) = crate::turbo::test_arena_parts(2) else {
+            assert!(!cfg!(all(target_os = "macos", target_arch = "aarch64")));
+            return;
+        };
+        assert!(parallel.enable_turbo_parts_with_order(arenas, crate::turbo::MemoryOrder::Tso));
+        parallel.enable_clock_owner().unwrap();
+        drop(
+            parallel
+                .thread_parts()
+                .expect("Parallel mode admits TSO turbo engines"),
+        );
+        for vcpu in 0..2 {
+            assert_eq!(
+                parallel.turbo_engine_for(vcpu).unwrap().memory_order(),
+                crate::turbo::MemoryOrder::Tso
+            );
+        }
+
+        // The public mode switch can change a board after engine creation. Admission must reject
+        // another TSO request before the existing-engine fast path, and the interleaved quantum
+        // must refuse the now-incompatible engines before exposing thread parts.
+        parallel.set_execution_mode(crate::ExecutionMode::Interleaved);
+        assert!(
+            !parallel.enable_turbo_parts_with_order(Vec::new(), crate::turbo::MemoryOrder::Tso)
+        );
+        for vcpu in 0..2 {
+            assert_eq!(
+                parallel.turbo_engine_for(vcpu).unwrap().memory_order(),
+                crate::turbo::MemoryOrder::Tso,
+                "the rejected re-admission must not replace an engine"
+            );
+        }
+        assert_eq!(
+            parallel.windows_interleaved_quantum_parts().err(),
+            Some(FirmwareBoardError::Config(
+                "interleaved quantum parts: TSO turbo engines require parallel execution"
+            ))
+        );
+
+        let single_config = FirmwareBoardConfig {
+            vcpu_count: 1,
+            ..pm_config()
+        };
+        let mut single = load_firmware_image(&image, &single_config).unwrap();
+        let Some(arena) = crate::turbo::test_arena() else {
+            assert!(!cfg!(all(target_os = "macos", target_arch = "aarch64")));
+            return;
+        };
+        assert!(single.enable_turbo_parts_with_order(vec![arena], crate::turbo::MemoryOrder::Tso));
+        assert_eq!(
+            single.turbo_engine().unwrap().memory_order(),
+            crate::turbo::MemoryOrder::Tso,
+            "single-vCPU TSO remains available for diagnostics"
         );
     }
 

@@ -2,6 +2,32 @@
 
 **Дополнение M1a (2026-11-29).** На Windows пути N > 1 каждый vCPU владеет своим движком и частью общей процессной MAP_JIT области; исполнение пока чередуется в одном потоке, квант 4096. Маски наблюдения и write journals разделены по движкам, coalesced отзыв TLB разбирается перед следующим прогоном; подтверждение с ожиданием и x86-TSO для потоков остаются M1c/M1d. Старые формулировки ниже об «одном vCPU» описывают исходную реализацию и её однопоточную гарантию; M1a расширяет её только чередованием. См. [ADR-0024](ADR-0024-windows-smp-turbo.md), [ISSUE-742](../KNOWN_ISSUES.md#issue-742).
 
+**Дополнение M1c (2026-12-01, промежуточное).** В параллельном turbo добавлены
+задаваемый при создании `MemoryOrder` в ключе кода, отображение `Tso` для
+обычных доступов/fences, LSE `AL`-шаблоны LOCK, 16-байтный LL/SC путь
+`CMPXCHG16B`, kick-byte и подтверждённые отзывы страниц с эпохой кванта. Эти
+производственные части прошли независимое ревью. CPL3 дифференциальный модуль
+прошёл 64/64 за 108,74 с (прирост к базе 52,87 с: 55,87 с); MP и SB на
+генерируемом turbo-коде прошли 10 000 раундов каждый. Directed kick, оба
+сценария XMC по 100 000 публикаций, remote PTE, split LOCK и CPL3 differential
+(64/64) также прошли. Исправление границы split-lock/revocation epoch прошло
+независимое ревью; пять focused exact-sum повторов прошли за 1,23–1,31 с, а
+`od-machine --lib` — 2953/2953 за 124,01 с (база 112 с). Пять повторов были
+только для split-LOCK exact-sum; общий LOCK-counter test прошёл focused и в
+одном полном `od-machine --lib` прогоне. `od-runner` и `od-x86-runner` прошли;
+`od-host` прошёл вне sandbox после ошибки NAT setup в sandbox. Expanded ordinary litmus (15 fixtures × 10 000 rounds) прошёл в полном
+`od-machine --lib` наборе; release long litmus прошёл в трёх процессах.
+Stage 6 long stress `parallel_probe_many_runs` (2 000 runs),
+`stop_in_the_middle_many_runs` (1 000 runs) и `wake_up_many_rounds` (50 000
+rounds) прошли. Pre-candidate W48-only retry при `nice = -5` дал Relaxed 104,114 с и TSO 105,856 с (отношение 1,0167), при совпавших reports. Финальная retained-c7 W48 пара при `nice = -5` дала Relaxed 74,848890125 с и TSO 80,339291875 с (TSO/Relaxed 1,073353, +7,335%); 48 млрд retired в обоих прогонах, функциональное сравнение — 316 paths / 0 differences. Это Relaxed/TSO order-cost comparison, не candidate-versus-M1b. K3200 candidate 7 против M1b дал +2,63%/+2,57% с непересекающимися диапазонами, поэтому `<2%` gate не пройден. Пользователь явно разрешил закрытие M1c с этой регрессией и переход к J2; ISSUE-687 остаётся открытой, J2 должен адресовать регрессию. Ускорение не заявляется. Подробности — [SMP testing](../testing/SMP.md#m1c--focused-turbo-litmus-gates). S6-21 Linux probe,
+G100/G3200 golden и W48 N=1 TSO функциональное равенство прошли. W48 wrapper
+times завершились ошибкой sandbox `sysctl` после сохранения runner artifacts;
+118/116 с под concurrent workload не дают performance ratio. Optimized release REP differential прошёл
+CPL0+CPL3 (2/2). ACPI firmware smoke прошёл
+после исправления preexisting XCHG admission gap; подробности — в SMP testing.
+Итоговый замер параллельного цикла относится к M1d; ADR-0024 не принят. См.
+[MEMORY_MODEL](../specs/MEMORY_MODEL.md#s7-32-m1c--порядок-turbo-на-нескольких-потоках), [JIT_CONTRACT](../specs/JIT_CONTRACT.md#s7-32-m1c-turbo-в-параллельном-режиме), [SMP testing](../testing/SMP.md#m1c--focused-turbo-litmus-gates).
+
 **Дата:** 2026-11-25
 
 **Задача:** поручение пользователя: сначала эксперимент «основной цикл машины быстрее 20 хост-инструкций на гостевую инструкцию на K3200, с PGO», затем «довести до продакшена, сделать по умолчанию, старый движок удалить». Решение отвечает на вопрос E15 плана [ступени E, часть 2](../plans/CPU_CORE_PERF_BLOCKS_PART2.md) («решение о JIT») и заменяет вариант (а) [ADR-0018](ADR-0018-block-execution-strategy.md) (блоки интерпретатора). Вместе с ним в unified-цикле больше не действуют [ADR-0016](ADR-0016-data-translation-cache.md) (кеш трансляции данных), [ADR-0017](ADR-0017-interpreter-fast-path.md) (быстрый путь интерпретатора как исполнитель), [ADR-0019](ADR-0019-block-run-boundary.md) (граница прохода блока), [ADR-0020](ADR-0020-lazy-flags.md) и [ADR-0021](ADR-0021-block-links.md) (не приняты).

@@ -113,7 +113,7 @@ pub(crate) const WATCH_TABLE: u8 = 2;
 /// is kept.
 const WATCH_LOG_LIMIT: usize = 1 << 16;
 /// Firmware boards support at most four vCPUs, and each owns one turbo-engine watch bit pair.
-const WATCH_ENGINE_COUNT: usize = 4;
+pub(crate) const WATCH_ENGINE_COUNT: usize = 4;
 
 fn watch_bit(engine: usize, kind: u8) -> u8 {
     assert!(
@@ -428,9 +428,18 @@ pub struct PhysicalMemory {
     /// enough because draining it flushes that engine's complete write TLB; this also coalesces
     /// repeated revocations for an engine that is asleep or not present on this board.
     code_watch_revocations: [std::sync::atomic::AtomicBool; WATCH_ENGINE_COUNT],
+    /// Serializes every watch-on operation through mask publication and sequence capture, so a
+    /// registration cannot miss an earlier in-flight revocation.
+    code_watch_registration_lock: std::sync::Mutex<()>,
     code_watch_revoke_seq: AtomicU64,
+    /// The latest global sequence each engine must flush; the registering engine is excluded.
+    code_watch_revoke_target: [AtomicU64; WATCH_ENGINE_COUNT],
     code_watch_revocations_sent: [AtomicU64; WATCH_ENGINE_COUNT],
     code_watch_revoke_ack: [AtomicU64; WATCH_ENGINE_COUNT],
+    code_watch_epoch: [AtomicU64; WATCH_ENGINE_COUNT],
+    /// Per-engine stop bytes shared with the scheduler and the generated lookup stubs. Any
+    /// committed write to a watched page raises the byte before the engine can take another block.
+    code_watch_stops: [std::sync::Arc<std::sync::atomic::AtomicU8>; WATCH_ENGINE_COUNT],
     /// The counters that are written while vCPU threads run, on cache lines of their own (S6-34
     /// step 12): a write to one never invalidates the line that every access reads (`regions`,
     /// `mode`).
@@ -501,9 +510,9 @@ impl PhysicalMemory {
                         bytes: spec.range.len,
                     }
                 })?;
-                // S6-30a: the store keeps `start % 8` spare bytes in front, so an aligned guest
-                // address is an aligned host address (see `ram_storage`).
-                let lead = (spec.range.start.get() & 7) as usize;
+                // S6-30a / ISSUE-687: keep `start % 16` spare bytes in front so aligned
+                // CMPXCHG16B addresses are 16-byte aligned in the AtomicU64-backed host store.
+                let lead = (spec.range.start.get() & 15) as usize;
                 let bytes = RamStorage::new_zeroed(len, lead).map_err(|()| {
                     MemoryAccessError::AllocationFailed {
                         bytes: spec.range.len,
@@ -558,9 +567,15 @@ impl PhysicalMemory {
             code_watch_revocations: std::array::from_fn(|_| {
                 std::sync::atomic::AtomicBool::new(false)
             }),
+            code_watch_registration_lock: std::sync::Mutex::new(()),
             code_watch_revoke_seq: AtomicU64::new(0),
+            code_watch_revoke_target: std::array::from_fn(|_| AtomicU64::new(0)),
             code_watch_revocations_sent: std::array::from_fn(|_| AtomicU64::new(0)),
             code_watch_revoke_ack: std::array::from_fn(|_| AtomicU64::new(0)),
+            code_watch_epoch: std::array::from_fn(|_| AtomicU64::new(0)),
+            code_watch_stops: std::array::from_fn(|_| {
+                std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0))
+            }),
             counters: ColdCounters {
                 #[cfg(test)]
                 host_fences: AtomicU64::new(0),
@@ -982,6 +997,58 @@ impl PhysicalMemory {
         )
     }
 
+    /// S6-31 / ISSUE-687: atomic compare-exchange of a naturally aligned 16-byte RAM operand.
+    /// The implementation uses the host's double-word exclusive pair and writes the observed
+    /// value back on a failed comparison, so both outcomes count as a guest write for page
+    /// generations and committed-write observers.
+    pub fn atomic_compare_exchange_u128(
+        &self,
+        address: GuestPhysicalAddress,
+        expected: u128,
+        replacement: u128,
+        committed_write: impl FnMut(GuestPhysicalRange),
+    ) -> Result<Result<u128, u128>, MemoryAccessError> {
+        if address.get() % 16 != 0 {
+            self.counters
+                .split_lock_refusals
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(MemoryAccessError::MisalignedAtomic { address, width: 16 });
+        }
+        self.commit_write_with(
+            address,
+            16,
+            |storage, offset| {
+                (
+                    storage.compare_exchange_u128(offset, expected, replacement),
+                    true,
+                )
+            },
+            committed_write,
+        )
+    }
+
+    /// S6-31: atomic 16-byte RAM read-modify-write. The update closure can be retried by LL/SC
+    /// and therefore must be pure. Like CMPXCHG16B, even an unchanged result is written back.
+    pub fn atomic_rmw_u128(
+        &self,
+        address: GuestPhysicalAddress,
+        update: impl FnMut(u128) -> u128,
+        committed_write: impl FnMut(GuestPhysicalRange),
+    ) -> Result<u128, MemoryAccessError> {
+        if address.get() % 16 != 0 {
+            self.counters
+                .split_lock_refusals
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(MemoryAccessError::MisalignedAtomic { address, width: 16 });
+        }
+        self.commit_write_with(
+            address,
+            16,
+            |storage, offset| (storage.atomic_rmw_u128(offset, update), true),
+            committed_write,
+        )
+    }
+
     /// S6-31: atomic exchange (`SWPAL*`): stores `value` (truncated to the width) and returns the
     /// old value. Alignment, notification and errors as in [`Self::atomic_compare_exchange`].
     pub fn atomic_swap(
@@ -1175,8 +1242,8 @@ impl PhysicalMemory {
         );
         let journal = &self.code_watch_journals[engine];
         journal.pending.load(Ordering::Acquire)
-            || self.code_watch_revoke_seq.load(Ordering::SeqCst)
-                != self.code_watch_revoke_ack[engine].load(Ordering::SeqCst)
+            || self.code_watch_revoke_target[engine].load(Ordering::SeqCst)
+                > self.code_watch_revoke_ack[engine].load(Ordering::SeqCst)
     }
 
     /// The pending bit read by generated code immediately after INVLPG retires.
@@ -1218,6 +1285,21 @@ impl PhysicalMemory {
         }
         drop(hits);
         journal.pending.store(true, Ordering::Release);
+        if self.mode == ExecutionMode::Parallel {
+            self.code_watch_stops[engine].store(1, Ordering::SeqCst);
+        }
+    }
+
+    /// The per-engine generated-code stop byte shared with the parallel scheduler.
+    pub(crate) fn code_watch_stop_cell(
+        &self,
+        engine: usize,
+    ) -> std::sync::Arc<std::sync::atomic::AtomicU8> {
+        assert!(
+            engine < WATCH_ENGINE_COUNT,
+            "turbo engine index out of range"
+        );
+        std::sync::Arc::clone(&self.code_watch_stops[engine])
     }
 
     /// The turbo engine: whether the page of `address` is watched as a page with code.
@@ -1273,8 +1355,8 @@ impl PhysicalMemory {
     }
 
     /// The turbo engine: watch (or stop watching) the page of `address` as a page with code.
-    pub(crate) fn set_code_watch(&self, address: GuestPhysicalAddress, on: bool) {
-        self.set_code_watch_for(0, address, on);
+    pub(crate) fn set_code_watch(&self, address: GuestPhysicalAddress, on: bool) -> u64 {
+        self.set_code_watch_for(0, address, on)
     }
 
     pub(crate) fn set_code_watch_for(
@@ -1282,13 +1364,13 @@ impl PhysicalMemory {
         engine: usize,
         address: GuestPhysicalAddress,
         on: bool,
-    ) {
-        self.set_watch_bit(engine, address, WATCH_CODE, on);
+    ) -> u64 {
+        self.set_watch_bit(engine, address, WATCH_CODE, on)
     }
 
     /// The turbo engine: watch (or stop watching) the page of `address` as a page-table frame.
-    pub(crate) fn set_table_watch(&self, address: GuestPhysicalAddress, on: bool) {
-        self.set_table_watch_for(0, address, on);
+    pub(crate) fn set_table_watch(&self, address: GuestPhysicalAddress, on: bool) -> u64 {
+        self.set_table_watch_for(0, address, on)
     }
 
     pub(crate) fn set_table_watch_for(
@@ -1296,28 +1378,51 @@ impl PhysicalMemory {
         engine: usize,
         address: GuestPhysicalAddress,
         on: bool,
-    ) {
-        self.set_watch_bit(engine, address, WATCH_TABLE, on);
+    ) -> u64 {
+        self.set_watch_bit(engine, address, WATCH_TABLE, on)
     }
 
-    fn set_watch_bit(&self, engine: usize, address: GuestPhysicalAddress, bit: u8, on: bool) {
+    fn set_watch_bit(
+        &self,
+        engine: usize,
+        address: GuestPhysicalAddress,
+        bit: u8,
+        on: bool,
+    ) -> u64 {
         let bit = watch_bit(engine, bit);
+        // Every watch-on participates, including when another bit already makes the page
+        // watched. Its captured sequence therefore includes any earlier registration's revoke.
+        let _registration = on.then(|| {
+            self.code_watch_registration_lock
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+        });
         if let Some(cell) = self.code_watch_cell(address) {
             if on {
                 let previous = cell.fetch_or(bit, Ordering::Relaxed);
                 if previous == 0 {
                     self.code_watch_revocations_sent[engine].fetch_add(1, Ordering::Relaxed);
+                    let sequence = self.code_watch_revoke_seq.fetch_add(1, Ordering::SeqCst) + 1;
                     for target in 0..WATCH_ENGINE_COUNT {
                         if target != engine {
+                            self.code_watch_revoke_target[target].store(sequence, Ordering::SeqCst);
                             self.code_watch_revocations[target].store(true, Ordering::Release);
+                            // The engine may be in a cached lookup/self-loop and therefore not
+                            // inspecting its Rust-side journal. Its generated block boundary
+                            // observes this shared byte and returns to the scheduler to flush.
+                            if self.mode == ExecutionMode::Parallel {
+                                self.code_watch_stops[target].store(1, Ordering::SeqCst);
+                            }
                         }
                     }
-                    self.code_watch_revoke_seq.fetch_add(1, Ordering::SeqCst);
                 }
             } else {
                 cell.fetch_and(!bit, Ordering::Relaxed);
             }
         }
+        // Keep the load under registration_lock: callers use this snapshot when waiting for
+        // peers, and no concurrent watch-on can publish between its mask and revoke updates.
+        self.code_watch_revoke_seq.load(Ordering::SeqCst)
     }
 
     /// The turbo engine: the watched pages written since the last call, if any, and whether the
@@ -1347,17 +1452,83 @@ impl PhysicalMemory {
         Some((std::mem::take(&mut *hits), overflowed))
     }
 
-    /// Whether a peer made a page newly watched since this engine last checked at a boundary.
-    /// A full write-TLB flush makes page identities unnecessary, so repeated transitions coalesce.
+    /// Whether the coalesced peer signal is set. This compatibility accessor does not acknowledge
+    /// a revocation; the engine must snapshot the sequence, flush its write TLB, then acknowledge.
     pub(crate) fn take_code_watch_revocations(&self, engine: usize) -> bool {
         assert!(
             engine < WATCH_ENGINE_COUNT,
             "turbo engine index out of range"
         );
-        let sequence = self.code_watch_revoke_seq.load(Ordering::SeqCst);
-        let pending = self.code_watch_revocations[engine].swap(false, Ordering::AcqRel);
-        self.code_watch_revoke_ack[engine].store(sequence, Ordering::SeqCst);
-        pending
+        self.code_watch_revocations[engine].swap(false, Ordering::AcqRel)
+    }
+
+    /// The current revocation sequence if this engine has not acknowledged it yet.
+    /// Capturing a sequence does not acknowledge it: the engine must first invalidate all of its
+    /// write-TLB state, then call [`Self::acknowledge_code_watch_revocation`].
+    pub(crate) fn code_watch_revocation_snapshot(&self, engine: usize) -> Option<u64> {
+        assert!(
+            engine < WATCH_ENGINE_COUNT,
+            "turbo engine index out of range"
+        );
+        let sequence = self.code_watch_revoke_target[engine].load(Ordering::SeqCst);
+        (sequence > self.code_watch_revoke_ack[engine].load(Ordering::SeqCst)).then_some(sequence)
+    }
+
+    /// Acknowledge a captured sequence after the engine has flushed its complete write TLB.
+    pub(crate) fn acknowledge_code_watch_revocation(&self, engine: usize, sequence: u64) {
+        assert!(
+            engine < WATCH_ENGINE_COUNT,
+            "turbo engine index out of range"
+        );
+        assert!(
+            sequence <= self.code_watch_revoke_seq.load(Ordering::SeqCst),
+            "cannot acknowledge a revocation sequence that has not been published"
+        );
+        self.code_watch_revoke_ack[engine].fetch_max(sequence, Ordering::SeqCst);
+    }
+
+    /// Enter an engine quantum. Odd epochs mean its write translations may be in use; dropping
+    /// the guard publishes an even epoch so revocation waiters can skip an idle or sleeping peer.
+    pub(crate) fn begin_code_watch_quantum(&self, engine: usize) -> CodeWatchQuantum<'_> {
+        assert!(
+            engine < WATCH_ENGINE_COUNT,
+            "turbo engine index out of range"
+        );
+        let previous = self.code_watch_epoch[engine].fetch_add(1, Ordering::SeqCst);
+        assert_eq!(
+            previous & 1,
+            0,
+            "a turbo engine cannot enter overlapping quanta"
+        );
+        CodeWatchQuantum {
+            memory: self,
+            engine,
+        }
+    }
+
+    /// A target is safe for sequence `sequence` when it has acknowledged the post-flush snapshot,
+    /// or when it was already outside a quantum after that sequence was published.
+    pub(crate) fn code_watch_revocation_satisfied(&self, engine: usize, sequence: u64) -> bool {
+        assert!(
+            engine < WATCH_ENGINE_COUNT,
+            "turbo engine index out of range"
+        );
+        let target = self.code_watch_revoke_target[engine].load(Ordering::SeqCst);
+        if self.code_watch_revoke_ack[engine].load(Ordering::SeqCst) >= sequence.min(target) {
+            return true;
+        }
+        self.code_watch_epoch[engine].load(Ordering::SeqCst) & 1 == 0
+    }
+
+    pub(crate) fn code_watch_revocation_peer_state(&self, engine: usize) -> (u64, u64) {
+        assert!(
+            engine < WATCH_ENGINE_COUNT,
+            "turbo engine index out of range"
+        );
+        (
+            self.code_watch_revoke_ack[engine].load(Ordering::SeqCst),
+            self.code_watch_epoch[engine].load(Ordering::SeqCst),
+        )
     }
 
     pub(crate) fn code_watch_revoke_diagnostics(&self, engine: usize) -> (u64, u64) {
@@ -1443,6 +1614,18 @@ impl PhysicalMemory {
         let offset = usize::try_from(address.0 - region.spec.range.start.0)
             .map_err(|_| MemoryAccessError::AddressOverflow)?;
         Ok((index, offset))
+    }
+}
+
+pub(crate) struct CodeWatchQuantum<'a> {
+    memory: &'a PhysicalMemory,
+    engine: usize,
+}
+
+impl Drop for CodeWatchQuantum<'_> {
+    fn drop(&mut self) {
+        let previous = self.memory.code_watch_epoch[self.engine].fetch_add(1, Ordering::SeqCst);
+        debug_assert_eq!(previous & 1, 1, "a turbo quantum exits from an odd epoch");
     }
 }
 
@@ -1630,7 +1813,7 @@ mod tests {
     }
 
     #[test]
-    fn code_watch_revocations_coalesce_for_absent_and_sleeping_engines() {
+    fn code_watch_revocation_signals_coalesce_without_acknowledging_early() {
         let memory = memory(&[(0x1000, 0x1000, MemoryRegionKind::Ram)]);
         let page = GuestPhysicalAddress::new(0x1000);
 
@@ -1648,6 +1831,16 @@ mod tests {
                     "N={vcpu_count}: engine {engine} should observe a peer revocation"
                 );
                 assert!(memory.take_code_watch_revocations(engine));
+                let sequence = memory
+                    .code_watch_revocation_snapshot(engine)
+                    .expect("signal has an unacknowledged sequence");
+                assert_eq!(
+                    memory.code_watch_revoke_diagnostics(engine).1,
+                    (vcpu_count as u64 - 1) * 20_000,
+                    "taking the signal must not acknowledge before the external TLB flush"
+                );
+                // The test stands in for the turbo engine flushing its complete write TLB.
+                memory.acknowledge_code_watch_revocation(engine, sequence);
                 assert!(
                     !memory.take_code_watch_revocations(engine),
                     "N={vcpu_count}: repeated transitions coalesce to one signal"
@@ -1662,6 +1855,156 @@ mod tests {
                 vcpu_count as u64 * 20_000
             );
         }
+    }
+
+    #[test]
+    fn active_engines_cross_register_without_holding_the_publication_lock_while_waiting() {
+        use std::sync::{Arc, Barrier, mpsc};
+        use std::time::{Duration, Instant};
+
+        const ROUNDS: u64 = 10_000;
+        let mut memory = memory(&[(0x1000, 0x1000, MemoryRegionKind::Ram)]);
+        memory.set_execution_mode(ExecutionMode::Parallel);
+        let memory = Arc::new(memory);
+        let barrier = Arc::new(Barrier::new(2));
+        let (done_tx, done_rx) = mpsc::channel();
+        let page = GuestPhysicalAddress::new(0x1000);
+        let mut workers = Vec::new();
+
+        for engine in 0..2 {
+            let memory = Arc::clone(&memory);
+            let barrier = Arc::clone(&barrier);
+            let done_tx = done_tx.clone();
+            workers.push(std::thread::spawn(move || {
+                for round in 1..=ROUNDS {
+                    let _quantum = memory.begin_code_watch_quantum(engine);
+                    // Both engines are active before either publishes its watch. They race to
+                    // publish the first bit; the later registration sees prev != 0 but must
+                    // still capture the sequence created by the first registration.
+                    let sequence = memory.set_code_watch_for(engine, page, true);
+                    barrier.wait();
+                    assert_eq!(sequence, round, "both registrations capture this round");
+                    assert!(memory.code_watch_for(0, page));
+                    assert!(memory.code_watch_for(1, page));
+                    // Stand in for complete write-TLB flushes by both active owners.
+                    memory.acknowledge_code_watch_revocation(engine, sequence);
+                    barrier.wait();
+                    assert!(memory.code_watch_revocation_satisfied(engine, sequence));
+                    memory.set_code_watch_for(engine, page, false);
+                    barrier.wait();
+                }
+                done_tx.send(()).unwrap();
+            }));
+        }
+        drop(done_tx);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for _ in 0..2 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            done_rx
+                .recv_timeout(remaining)
+                .expect("10,000 concurrent cross-registrations finish within 10 seconds");
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn watch_registration_publishes_mask_and_sequence_together() {
+        let memory = memory(&[(0x1000, 0x2000, MemoryRegionKind::Ram)]);
+        let page = GuestPhysicalAddress::new(0x1000);
+
+        let captured = memory.set_code_watch_for(0, page, true);
+
+        assert_eq!(captured, 1);
+        assert!(memory.code_watch_for(0, page));
+        assert_eq!(memory.code_watch_revocation_snapshot(1), Some(captured));
+        assert_eq!(memory.code_watch_revoke_diagnostics(1).1, 0);
+        assert!(memory.take_code_watch_revocations(1));
+        assert_eq!(memory.code_watch_revocation_snapshot(1), Some(captured));
+
+        // Every watch-on captures the sequence while serialized, including an already watched
+        // page. It does not publish another revoke when the aggregate mask was already nonzero.
+        let peer_captured = memory.set_table_watch_for(2, page, true);
+        assert_eq!(peer_captured, captured);
+        assert_eq!(memory.code_watch_revoke_diagnostics(0).0, 1);
+        assert_eq!(memory.code_watch_revocation_snapshot(3), Some(captured));
+    }
+
+    #[test]
+    fn acknowledging_an_old_snapshot_leaves_a_new_revocation_pending() {
+        let memory = memory(&[(0x1000, 0x1000, MemoryRegionKind::Ram)]);
+        let page = GuestPhysicalAddress::new(0x1000);
+
+        let first = memory.set_code_watch_for(0, page, true);
+        assert_eq!(memory.code_watch_revocation_snapshot(1), Some(first));
+        memory.set_code_watch_for(0, page, false);
+        let second = memory.set_code_watch_for(0, page, true);
+        assert!(second > first);
+
+        // Completing the flush for the captured sequence cannot consume a concurrently published
+        // later revoke; that sequence must be handled in a subsequent engine boundary.
+        memory.acknowledge_code_watch_revocation(1, first);
+        assert_eq!(memory.code_watch_revocation_snapshot(1), Some(second));
+        assert!(memory.watch_pending_for(1));
+
+        memory.acknowledge_code_watch_revocation(1, second);
+        assert_eq!(memory.code_watch_revocation_snapshot(1), None);
+        assert!(!memory.watch_pending_for(1));
+    }
+
+    #[test]
+    fn a_committed_watched_write_sets_the_shared_native_stop_byte() {
+        let mut memory = memory(&[(0x1000, 0x1000, MemoryRegionKind::Ram)]);
+        memory.set_execution_mode(ExecutionMode::Parallel);
+        let stop = memory.code_watch_stop_cell(1);
+        memory.set_code_watch_for(1, GuestPhysicalAddress::new(0x1000), true);
+
+        memory
+            .store_u8(GuestPhysicalAddress::new(0x1000), 0x90, |_| {})
+            .unwrap();
+
+        assert_eq!(stop.load(Ordering::SeqCst), 1);
+        assert!(memory.watch_pending_for(1));
+    }
+
+    #[test]
+    fn a_quiescent_epoch_satisfies_a_revocation_until_the_next_quantum() {
+        let memory = memory(&[(0x1000, 0x1000, MemoryRegionKind::Ram)]);
+        let sequence = memory.set_code_watch_for(0, GuestPhysicalAddress::new(0x1000), true);
+        assert_eq!(sequence, 1);
+
+        assert!(memory.code_watch_revocation_satisfied(1, sequence));
+        {
+            let _quantum = memory.begin_code_watch_quantum(1);
+            assert!(!memory.code_watch_revocation_satisfied(1, sequence));
+        }
+        assert!(memory.code_watch_revocation_satisfied(1, sequence));
+
+        let _quantum = memory.begin_code_watch_quantum(1);
+        assert!(!memory.code_watch_revocation_satisfied(1, sequence));
+        memory.acknowledge_code_watch_revocation(1, sequence);
+        assert!(memory.code_watch_revocation_satisfied(1, sequence));
+    }
+
+    #[test]
+    fn a_registration_on_an_already_watched_page_does_not_wait_for_unrelated_peers() {
+        let memory = memory(&[(0x1000, 0x1000, MemoryRegionKind::Ram)]);
+        let address = GuestPhysicalAddress::new(0x1000);
+        let _engine_a_quantum = memory.begin_code_watch_quantum(0);
+        let _engine_b_quantum = memory.begin_code_watch_quantum(1);
+
+        let first_sequence = memory.set_code_watch_for(0, address, true);
+        let b_sequence = memory.set_code_watch_for(1, address, true);
+
+        assert_eq!(b_sequence, first_sequence);
+        assert_eq!(memory.code_watch_revocation_snapshot(0), None);
+        assert!(memory.code_watch_revocation_satisfied(0, b_sequence));
+        assert_eq!(
+            memory.code_watch_revocation_snapshot(1),
+            Some(first_sequence)
+        );
     }
 
     /// S6-34 step 12: the counters that vCPU threads write sit on cache lines of their own, away
@@ -2587,6 +2930,89 @@ mod tests {
         assert_eq!(
             (generation(0x1010), generation(0x2000)),
             (Ok(g1 + 2), Ok(g2 + 1))
+        );
+    }
+
+    /// S6-31 / ISSUE-687: the 16-byte primitive writes back failed comparisons, notifies exactly
+    /// once, and serializes contending increments without losing updates.
+    #[test]
+    fn cmpxchg16b_is_atomic_and_failed_comparisons_write_back() {
+        use std::sync::atomic::AtomicU64;
+
+        let memory = storage_test_memory();
+        let address = GuestPhysicalAddress::new(0x1010);
+        let range = range(0x1010, 16);
+        let generation = memory.code_page_generation(address).unwrap();
+        let mut notifications = Vec::new();
+        assert_eq!(
+            memory
+                .atomic_compare_exchange_u128(address, 1, 2, |written| notifications.push(written)),
+            Ok(Err(0))
+        );
+        assert_eq!(notifications, vec![range]);
+        assert_eq!(memory.code_page_generation(address), Ok(generation + 1));
+
+        const THREADS: u64 = 4;
+        const ROUNDS: u64 = 1_000;
+        let notifications = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(|| {
+                    for _ in 0..ROUNDS {
+                        memory
+                            .atomic_rmw_u128(
+                                address,
+                                |old| old.wrapping_add(1),
+                                |_| {
+                                    notifications.fetch_add(1, Ordering::Relaxed);
+                                },
+                            )
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(memory.load_u64(address), Ok(THREADS * ROUNDS));
+        assert_eq!(notifications.load(Ordering::Relaxed), THREADS * ROUNDS);
+
+        const HIGH: u64 = 0xfedc_ba98_7654_3210;
+        memory
+            .atomic_rmw_u128(address, |_| u128::from(HIGH) << 64, |_| {})
+            .unwrap();
+        let current = u128::from(HIGH) << 64;
+        assert_eq!(
+            memory.atomic_compare_exchange_u128(address, u128::from(HIGH ^ 1) << 64, 7, |_| {},),
+            Ok(Err(current)),
+            "a compare that differs only in the high half must fail and write back"
+        );
+        let increment_both = 1 | (1u128 << 64);
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(|| {
+                    let mut expected = current;
+                    for _ in 0..ROUNDS {
+                        loop {
+                            match memory.atomic_compare_exchange_u128(
+                                address,
+                                expected,
+                                expected + increment_both,
+                                |_| {},
+                            ) {
+                                Ok(Ok(_)) => break,
+                                Ok(Err(observed)) => expected = observed,
+                                Err(error) => {
+                                    panic!("aligned RAM compare-exchange failed: {error:?}")
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(memory.load_u64(address), Ok(THREADS * ROUNDS));
+        assert_eq!(
+            memory.load_u64(GuestPhysicalAddress::new(address.get() + 8)),
+            Ok(HIGH + THREADS * ROUNDS)
         );
     }
 

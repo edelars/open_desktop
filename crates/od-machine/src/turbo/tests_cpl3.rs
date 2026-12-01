@@ -5,8 +5,115 @@
 //! uses their machine, cases and templates as they are.
 
 use super::*;
+use crate::turbo::MemoryOrder;
 use crate::turbo::{CodeMode, jit};
 use od_isa::long_decode::Operation;
+
+const CPL3_MEMORY_ORDERS: [MemoryOrder; 2] = [MemoryOrder::Relaxed, MemoryOrder::Tso];
+
+/// Run a CPL3 differential program with the same inputs under both turbo memory orders.
+fn run_program_user_both_orders(
+    name: &str,
+    seed: u64,
+    rip: u64,
+    program: &[u8],
+    budget: u64,
+) -> Result<(Outcome, Outcome), String> {
+    run_program_user_iopl_both_orders(name, seed, rip, program, budget, 0)
+}
+
+fn run_program_user_iopl_both_orders(
+    name: &str,
+    seed: u64,
+    rip: u64,
+    program: &[u8],
+    budget: u64,
+    iopl: u64,
+) -> Result<(Outcome, Outcome), String> {
+    let relaxed = super::run_program_user_iopl_at_order(
+        name,
+        seed,
+        rip,
+        program,
+        budget,
+        iopl,
+        MemoryOrder::Relaxed,
+    )?;
+    let tso = super::run_program_user_iopl_at_order(
+        name,
+        seed,
+        rip,
+        program,
+        budget,
+        iopl,
+        MemoryOrder::Tso,
+    )?;
+    assert_order_parity(&relaxed, &tso);
+    Ok((relaxed, tso))
+}
+
+fn assert_order_parity(relaxed: &Outcome, tso: &Outcome) {
+    assert_eq!(relaxed.report, tso.report, "Relaxed/TSO report parity");
+    assert_eq!(relaxed.state, tso.state, "Relaxed/TSO guest state parity");
+    assert_eq!(
+        relaxed.retired, tso.retired,
+        "Relaxed/TSO retirement parity"
+    );
+}
+
+fn assert_both_outcomes(pair: &(Outcome, Outcome), assert_outcome: impl Fn(&Outcome)) {
+    assert_outcome(&pair.0);
+    assert_outcome(&pair.1);
+}
+
+trait Cpl3BothOrderCheck {
+    fn check_cpl3_both_orders(&self) -> Outcome;
+
+    fn check_cpl3_both_orders_with(&self, assert_outcome: impl Fn(&Outcome)) -> Outcome;
+}
+
+/// Check each order against the general step separately, then compare the visible outcome and
+/// generated-code coverage summaries before returning the TSO outcome to existing assertions.
+fn run_case_order(case: &Case<'_>, order: MemoryOrder) -> Outcome {
+    case.with_order(order)
+        .run()
+        .unwrap_or_else(|message| panic!("turbo mismatch: {message}"))
+}
+
+impl Cpl3BothOrderCheck for Case<'_> {
+    fn check_cpl3_both_orders(&self) -> Outcome {
+        self.check_cpl3_both_orders_with(|_| {})
+    }
+
+    fn check_cpl3_both_orders_with(&self, assert_outcome: impl Fn(&Outcome)) -> Outcome {
+        let relaxed = run_case_order(self, MemoryOrder::Relaxed);
+        assert_outcome(&relaxed);
+        let relaxed_summary = outcome_order_summary(&relaxed);
+        drop(relaxed);
+        let tso = run_case_order(self, MemoryOrder::Tso);
+        assert_outcome(&tso);
+        assert_eq!(
+            relaxed_summary,
+            outcome_order_summary(&tso),
+            "Relaxed/TSO CPL3 outcome parity"
+        );
+        tso
+    }
+}
+
+fn outcome_order_summary(outcome: &Outcome) -> (String, LongModeState, u64) {
+    (
+        format!("{:?}", outcome.report),
+        outcome.state.clone(),
+        outcome.retired,
+    )
+}
+
+fn check_templates_user_both_orders(names: &[&str], seeds: u64, slow: &[&str]) {
+    for order in CPL3_MEMORY_ORDERS {
+        super::check_templates_user_at(names, seeds, slow, order);
+    }
+}
 
 // ---- slice C5a: the engine at CPL3 without templates (C5a-0, C5a-1, C5a-2, C5a-5; reviews F1-F3) ----
 
@@ -234,24 +341,29 @@ fn a_cpl3_loop_under_turbo_fetches_each_instruction_once() {
     let rel = top.wrapping_sub(asm.pc() + 2) as u8;
     asm.raw(&[0x75, rel]); // jnz top
     asm.hlt();
-    let mut reference = Machine::user(11);
-    let mut turbo = Machine::user(11);
-    reference.code(CODE, &asm.bytes);
-    turbo.code(CODE, &asm.bytes);
-    let mut engine = Engine::take(&turbo);
-    let left = run_reference(&mut reference, 100_000);
-    let right = run_turbo(&mut turbo, engine.get(), 100_000);
-    if let Some(difference) = difference(&reference, &turbo, &view(&left), &view(&right)) {
-        panic!("turbo mismatch: {difference}");
+    for order in CPL3_MEMORY_ORDERS {
+        let mut reference = Machine::user(11);
+        let mut turbo = Machine::user(11);
+        reference.code(CODE, &asm.bytes);
+        turbo.code(CODE, &asm.bytes);
+        let mut engine = Engine::take_order(&turbo, order);
+        assert_eq!(engine.get().memory_order(), order);
+        let left = run_reference(&mut reference, 100_000);
+        let right = run_turbo(&mut turbo, engine.get(), 100_000);
+        if let Some(difference) = difference(&reference, &turbo, &view(&left), &view(&right)) {
+            panic!("turbo mismatch ({order:?}): {difference}");
+        }
+        assert_eq!(left.cpl3_retired, 1 + 4 * 1_000);
+        println!(
+            "{order:?} fetch walks: general step {}, turbo {}",
+            left.walk_counts.fetch, right.walk_counts.fetch
+        );
+        assert!(left.walk_counts.fetch >= 4_000, "{:?}", left.walk_counts);
+        // Measured: 0 (every CPL3 instruction runs with the engine's decode; 11 007 without turbo).
+        assert_eq!(right.walk_counts.fetch, 0, "{:?}", right.walk_counts);
+        assert!(engine.get().stats.compiled_instructions > 0);
+        assert!(engine.get().stats.cpl3_retired > 0);
     }
-    assert_eq!(left.cpl3_retired, 1 + 4 * 1_000);
-    println!(
-        "fetch walks: general step {}, turbo {}",
-        left.walk_counts.fetch, right.walk_counts.fetch
-    );
-    assert!(left.walk_counts.fetch >= 4_000, "{:?}", left.walk_counts);
-    // Measured: 0 (every CPL3 instruction runs with the engine's decode; 11 007 without turbo).
-    assert_eq!(right.walk_counts.fetch, 0, "{:?}", right.walk_counts);
 }
 
 /// C5a-5 (b): a CPL3 store into its own (user, writable) code page changes the immediate of the
@@ -278,7 +390,7 @@ fn a_cpl3_store_into_its_own_code_is_seen() {
     let outcome = Case::new("cpl3 self-modifying code", 17, &prepare)
         .user()
         .program(&program)
-        .check();
+        .check_cpl3_both_orders();
     // 0x102 in the first pass, 0x101 in the second.
     assert_eq!(outcome.state.gpr[Register::Rdx as usize], 0x203);
     assert_eq!(outcome.report.cpl3_retired, 1 + 2 * 4);
@@ -300,23 +412,24 @@ fn the_same_code_at_cpl0_and_cpl3_runs_by_the_rules_of_each() {
         machine.state.rflags = 2 | IF;
     };
     let between = |machine: &mut Machine, _call: usize| resume_user(machine, CODE);
-    let outcome = Case::new("cpl0 then cpl3", 19, &prepare)
+    Case::new("cpl0 then cpl3", 19, &prepare)
         .user()
         .program(&program)
         .between(&between)
         .calls(2)
-        .check();
-    assert!(
-        outcome.stats.compiled_blocks >= 1 && outcome.stats.retired >= 2,
-        "the CPL0 call ran the block: {:?}",
-        outcome.stats
-    );
-    assert_eq!(outcome.report.delivered.2, 1, "#GP at CPL3");
-    let rsp = outcome.state.gpr[Register::Rsp as usize];
-    let bus = &outcome.turbo.bus;
-    assert_eq!(get_qword(bus, rsp), 0, "#GP(0)");
-    assert_eq!(get_qword(bus, rsp + 8), CODE, "at the cli");
-    assert_ne!(get_qword(bus, rsp + 24) & IF, 0, "IF unchanged");
+        .check_cpl3_both_orders_with(|outcome| {
+            assert!(
+                outcome.stats.compiled_blocks >= 1 && outcome.stats.retired >= 2,
+                "the CPL0 call ran the block: {:?}",
+                outcome.stats
+            );
+            assert_eq!(outcome.report.delivered.2, 1, "#GP at CPL3");
+            let rsp = outcome.state.gpr[Register::Rsp as usize];
+            let bus = &outcome.turbo.bus;
+            assert_eq!(get_qword(bus, rsp), 0, "#GP(0)");
+            assert_eq!(get_qword(bus, rsp + 8), CODE, "at the cli");
+            assert_ne!(get_qword(bus, rsp + 24) & IF, 0, "IF unchanged");
+        });
 }
 
 /// C5a-5 (d): after a CPL0 run read `SUPERVISOR` (an entry of the read TLB of the CPL0 context),
@@ -389,7 +502,7 @@ fn a_remapped_user_code_page_is_fetched_from_the_new_frame() {
         .user()
         .between(&between)
         .calls(2)
-        .check();
+        .check_cpl3_both_orders();
     let frame_rip = get_qword(
         &outcome.turbo.bus,
         outcome.state.gpr[Register::Rsp as usize] + 8,
@@ -414,20 +527,22 @@ fn cpl3_runs_generated_code_except_the_forms_with_cpl0_rules() {
     let cli = asm.pc();
     asm.raw(&[0xFA]); // cli
     asm.hlt();
-    let outcome = run_program_user("cpl3 templates", 31, CODE, &asm.bytes, 100_000)
+    let outcomes = run_program_user_both_orders("cpl3 templates", 31, CODE, &asm.bytes, 100_000)
         .unwrap_or_else(|message| panic!("turbo mismatch: {message}"));
-    assert_eq!(outcome.report.exit, "Run(Halted)");
-    assert_eq!(outcome.report.cpl3_retired, 1 + 5 * 4);
-    assert_eq!(
-        outcome.stats.cpl3_retired,
-        1 + 5 * 4,
-        "every instruction before the cli in code: {:?}",
-        outcome.stats
-    );
-    assert!(outcome.stats.compiled_blocks >= 2, "{:?}", outcome.stats);
-    assert_eq!(outcome.report.delivered.2, 1);
-    let (error, rip, _) = delivered_page_fault(&outcome);
-    assert_eq!((error, rip), (0, cli), "#GP(0) at the cli");
+    assert_both_outcomes(&outcomes, |outcome| {
+        assert_eq!(outcome.report.exit, "Run(Halted)");
+        assert_eq!(outcome.report.cpl3_retired, 1 + 5 * 4);
+        assert_eq!(
+            outcome.stats.cpl3_retired,
+            1 + 5 * 4,
+            "every instruction before the cli in code: {:?}",
+            outcome.stats
+        );
+        assert!(outcome.stats.compiled_blocks >= 2, "{:?}", outcome.stats);
+        assert_eq!(outcome.report.delivered.2, 1);
+        let (error, rip, _) = delivered_page_fault(outcome);
+        assert_eq!((error, rip), (0, cli), "#GP(0) at the cli");
+    });
 }
 
 /// C5a-5 (h): the fetch rights of CPL3. After slice C5a the general step with the engine's decode
@@ -543,7 +658,7 @@ fn cpl3_fetch_rights_match_the_general_step() {
         if case.cpl0_first {
             run = run.between(&between).calls(2);
         }
-        let outcome = run.check();
+        let outcome = run.check_cpl3_both_orders();
         assert_eq!(outcome.report.exit, "Run(Halted)", "{}", case.name);
         assert_eq!(outcome.report.delivered.1, 1, "{}: one #PF", case.name);
         assert_eq!(
@@ -633,20 +748,21 @@ fn a_cpl3_write_with_rf_set_never_uses_a_cpl0_write_translation() {
         resume_user(machine, user_rip);
         machine.state.rflags |= RF;
     };
-    let outcome = Case::new("cpl3 write with RF", 41, &prepare)
+    Case::new("cpl3 write with RF", 41, &prepare)
         .user()
         .between(&between)
         .calls(2)
-        .check();
-    assert!(
-        outcome.stats.retired >= 1,
-        "the CPL0 call wrote in generated code"
-    );
-    assert_eq!(outcome.report.delivered.1, 1, "#PF at CPL3");
-    assert_eq!(
-        delivered_page_fault(&outcome),
-        (P | RW | US, user_rip, Some(SUPERVISOR + 8))
-    );
+        .check_cpl3_both_orders_with(|outcome| {
+            assert!(
+                outcome.stats.retired >= 1,
+                "the CPL0 call wrote in generated code"
+            );
+            assert_eq!(outcome.report.delivered.1, 1, "#PF at CPL3");
+            assert_eq!(
+                delivered_page_fault(outcome),
+                (P | RW | US, user_rip, Some(SUPERVISOR + 8))
+            );
+        });
 }
 
 /// Review F3: one instruction across a page boundary (`mov rax, imm64` from 4 bytes before the end
@@ -669,27 +785,28 @@ fn a_page_crossing_instruction_at_cpl0_and_cpl3_runs_by_the_rules_of_each() {
         resume_user(machine, rip);
         machine.state.gpr[Register::Rax as usize] = 0;
     };
-    let outcome = Case::new("crossing cpl0 then cpl3", 43, &prepare)
+    Case::new("crossing cpl0 then cpl3", 43, &prepare)
         .user()
         .program(&program)
         .between(&between)
         .calls(2)
-        .check();
-    assert!(
-        outcome.stats.compiled_blocks >= 1 && outcome.stats.retired >= 1,
-        "the CPL0 call ran the crossing block: {:?}",
-        outcome.stats
-    );
-    assert_eq!(outcome.report.cpl3_retired, 1);
-    assert_eq!(
-        outcome.stats.cpl3_retired, 1,
-        "the CPL3 crossing block: {:?}",
-        outcome.stats
-    );
-    assert_eq!(
-        outcome.state.gpr[Register::Rax as usize],
-        0x1122_3344_5566_7788
-    );
+        .check_cpl3_both_orders_with(|outcome| {
+            assert!(
+                outcome.stats.compiled_blocks >= 1 && outcome.stats.retired >= 1,
+                "the CPL0 call ran the crossing block: {:?}",
+                outcome.stats
+            );
+            assert_eq!(outcome.report.cpl3_retired, 1);
+            assert_eq!(
+                outcome.stats.cpl3_retired, 1,
+                "the CPL3 crossing block: {:?}",
+                outcome.stats
+            );
+            assert_eq!(
+                outcome.state.gpr[Register::Rax as usize],
+                0x1122_3344_5566_7788
+            );
+        });
 }
 
 /// Review F3: a CPL3 instruction across a page boundary whose second page is a supervisor page
@@ -711,7 +828,7 @@ fn a_page_crossing_cpl3_fetch_into_a_supervisor_page_faults_like_the_general_ste
     let outcome = Case::new("crossing into a supervisor page", 47, &prepare)
         .user()
         .program(&program)
-        .check();
+        .check_cpl3_both_orders();
     assert_eq!(outcome.report.delivered.1, 1, "one #PF");
     assert_eq!(
         delivered_page_fault(&outcome),
@@ -731,9 +848,12 @@ fn a_cpl3_state_the_entry_refuses_leaves_the_engine_out() {
             cache.flags = flags;
             cache.access = access;
         };
-        let outcome = Case::new(name, 53, &prepare).user().check();
-        assert_eq!(outcome.report.exit, "Rejected(WrongPrivilege)", "{name}");
-        assert_eq!(outcome.stats.runs, 0, "{name}: {:?}", outcome.stats);
+        Case::new(name, 53, &prepare)
+            .user()
+            .check_cpl3_both_orders_with(|outcome| {
+                assert_eq!(outcome.report.exit, "Rejected(WrongPrivilege)", "{name}");
+                assert_eq!(outcome.stats.runs, 0, "{name}: {:?}", outcome.stats);
+            });
     }
 }
 
@@ -875,62 +995,68 @@ fn no_template_exists_for_forms_whose_cpl3_rule_differs() {
 
 #[test]
 fn alu_register_and_immediate_forms_match_the_general_step_at_cpl3() {
-    check_templates_user(&["alu_rr", "alu_ri", "unary", "test"], 4, &[]);
+    check_templates_user_both_orders(&["alu_rr", "alu_ri", "unary", "test"], 4, &[]);
 }
 
 #[test]
 fn alu_memory_forms_match_the_general_step_at_cpl3() {
-    check_templates_user(&["alu_rm", "alu_mr", "alu_mi"], 4, &[]);
+    check_templates_user_both_orders(&["alu_rm", "alu_mr", "alu_mi"], 4, &[]);
 }
 
 #[test]
 fn shifts_and_rotates_match_the_general_step_at_cpl3() {
     let slow = shift_cl_slow();
     let slow: Vec<&str> = slow.iter().map(String::as_str).collect();
-    check_templates_user(&["shift_imm", "shift_cl", "shld"], 4, &slow);
+    check_templates_user_both_orders(&["shift_imm", "shift_cl", "shld"], 4, &slow);
 }
 
 /// S7-32 J1d (review B): the high-byte shifts by CL, every budget with shifts by CL and the
 /// definedness before a shift by CL, at CPL3 (`ror rax, cl` and `rol edx, cl` are forms of ntdll).
 #[test]
 fn narrow_shifts_by_cl_of_the_high_byte_registers_match_the_general_step_at_cpl3() {
-    high_byte_shift_by_cl_cases(true);
+    for order in CPL3_MEMORY_ORDERS {
+        super::high_byte_shift_by_cl_cases_at_order(true, order);
+    }
 }
 
 #[test]
 fn every_budget_inside_a_block_with_shifts_by_cl_matches_the_general_step_at_cpl3() {
-    every_budget_with_shifts_by_cl(true);
+    for order in CPL3_MEMORY_ORDERS {
+        super::every_budget_with_shifts_by_cl_at_order(true, order);
+    }
 }
 
 #[test]
 fn the_definedness_before_a_shift_by_cl_is_applied_first_at_cpl3() {
-    definedness_before_a_shift_by_cl_cases(true);
+    for order in CPL3_MEMORY_ORDERS {
+        super::definedness_before_a_shift_by_cl_cases_at_order(true, order);
+    }
 }
 
 #[test]
 fn bit_tests_scans_multiplies_and_divides_match_the_general_step_at_cpl3() {
-    check_templates_user(&["bit", "bitscan", "mul", "divide"], 4, &[]);
+    check_templates_user_both_orders(&["bit", "bitscan", "mul", "divide"], 4, &[]);
 }
 
 #[test]
 fn condition_consumers_match_the_general_step_at_cpl3() {
-    check_templates_user(&["cmov", "setcc", "jcc", "jmp"], 4, &[]);
+    check_templates_user_both_orders(&["cmov", "setcc", "jcc", "jmp"], 4, &[]);
 }
 
 #[test]
 fn stack_and_control_transfers_match_the_general_step_at_cpl3() {
-    check_templates_user(&["stack", "lea"], 6, &[]);
+    check_templates_user_both_orders(&["stack", "lea"], 6, &[]);
 }
 
 #[test]
 fn moves_and_extensions_match_the_general_step_at_cpl3() {
-    check_templates_user(&["mov", "movx", "signext", "bswap", "sreg"], 4, &[]);
+    check_templates_user_both_orders(&["mov", "movx", "signext", "bswap", "sreg"], 4, &[]);
 }
 
 #[test]
 fn atomic_forms_match_the_general_step_at_cpl3() {
     // S7-32 J1b: with the LOCK family of slice J1b (class `Neutral`).
-    check_templates_user(
+    check_templates_user_both_orders(
         &[
             "cmpxchg",
             "xadd",
@@ -953,25 +1079,26 @@ fn check_supervisor_access(name: &str, program: &[u8], error: u64, address: u64)
         machine.code(CODE, program);
         machine.sse(3);
     };
-    let outcome = Case::new(name, 61, &prepare)
+    Case::new(name, 61, &prepare)
         .user()
         .program(program)
-        .check();
-    assert_eq!(outcome.report.delivered.1, 1, "{name}: one #PF");
-    let (code, _, cr2) = delivered_page_fault(&outcome);
-    assert_eq!((code, cr2), (error, Some(address)), "{name}");
-    assert!(
-        outcome.stats.cpl3_retired > 0,
-        "{name}: generated code before the access ({:?})",
-        outcome.stats
-    );
+        .check_cpl3_both_orders_with(|outcome| {
+            assert_eq!(outcome.report.delivered.1, 1, "{name}: one #PF");
+            let (code, _, cr2) = delivered_page_fault(outcome);
+            assert_eq!((code, cr2), (error, Some(address)), "{name}");
+            assert!(
+                outcome.stats.cpl3_retired > 0,
+                "{name}: generated code before the access ({:?})",
+                outcome.stats
+            );
+        });
 }
 
 /// The REP MOVS/STOS template family at CPL3 (DF = 1 of case 5 of STOS on the general path, as at
 /// CPL0), and REP MOVSQ/STOSW from and into the supervisor page.
 #[test]
 fn rep_string_forms_match_the_general_step_at_cpl3() {
-    check_templates_user(&["rep"], 6, &["rep 41", "rep 43", "rep 45", "rep 47"]);
+    check_templates_user_both_orders(&["rep"], 6, &["rep 41", "rep 43", "rep 45", "rep 47"]);
     let at = SUPERVISOR + 0x40;
     for (name, rsi, rdi, bytes, error) in [
         (
@@ -1008,19 +1135,19 @@ fn rep_string_forms_match_the_general_step_at_cpl3() {
 
 #[test]
 fn gs_relative_forms_match_the_general_step_at_cpl3() {
-    check_templates_user(&["gs"], 6, &[]);
+    check_templates_user_both_orders(&["gs"], 6, &[]);
 }
 
 /// `misc` and `rdtsc`: `INVLPG` is `#GP(0)` at CPL3, `CLI`/`STI` `#GP(0)` with IOPL 0 and run with
 /// IOPL 3, `RDTSC` runs: all of them general steps ([`CPL3_EXCLUDED`]).
 #[test]
 fn flag_and_system_forms_match_the_general_step_at_cpl3() {
-    check_templates_user(&["misc", "rdtsc"], 6, &[]);
+    check_templates_user_both_orders(&["misc", "rdtsc"], 6, &[]);
 }
 
 #[test]
 fn general_path_forms_match_inside_generated_code_at_cpl3() {
-    check_templates_user(
+    check_templates_user_both_orders(
         &["shift_mem", "shld_slow", "mul_narrow", "stack_slow", "xchg"],
         4,
         &[],
@@ -1036,7 +1163,7 @@ fn repe_cmps_matches_the_general_step_at_cpl3() {
         .map(|v| format!("cmps {v}"))
         .collect();
     let slow: Vec<&str> = slow.iter().map(String::as_str).collect();
-    check_templates_user(&["cmps"], 6, &slow);
+    check_templates_user_both_orders(&["cmps"], 6, &slow);
     let at = SUPERVISOR + 0x40;
     for (name, rsi, rdi) in [
         ("repe cmpsq at rsi", at, DATA + 0x100),
@@ -1058,39 +1185,41 @@ fn runs_to_the_final_hlt_at_cpl3(name: &str) {
     let template = template(name);
     for variant in 0..template.variants {
         let program = template_program(template, variant, 7);
-        let outcome = run_program_user(name, 7, CODE, &program, 100_000).unwrap();
-        assert_eq!(outcome.report.exit, "Run(Halted)", "{name} {variant}");
-        let (error, rip, _) = delivered_page_fault(&outcome);
-        assert_eq!(
-            (outcome.report.delivered, error, rip),
-            ((1, 0, 1), 0, CODE + program.len() as u64 - 1),
-            "{name} {variant}: the #GP(0) of the final HLT"
-        );
+        let outcomes = run_program_user_both_orders(name, 7, CODE, &program, 100_000).unwrap();
+        assert_both_outcomes(&outcomes, |outcome| {
+            assert_eq!(outcome.report.exit, "Run(Halted)", "{name} {variant}");
+            let (error, rip, _) = delivered_page_fault(outcome);
+            assert_eq!(
+                (outcome.report.delivered, error, rip),
+                ((1, 0, 1), 0, CODE + program.len() as u64 - 1),
+                "{name} {variant}: the #GP(0) of the final HLT"
+            );
+        });
     }
 }
 
 #[test]
 fn repne_scas_matches_the_general_step_at_cpl3() {
-    check_templates_user(&["repne_scas"], 6, &[]);
+    check_templates_user_both_orders(&["repne_scas"], 6, &[]);
     runs_to_the_final_hlt_at_cpl3("repne_scas");
 }
 
 #[test]
 fn loop_family_matches_the_general_step_at_cpl3() {
-    check_templates_user(&["loop_family"], 6, &[]);
+    check_templates_user_both_orders(&["loop_family"], 6, &[]);
     runs_to_the_final_hlt_at_cpl3("loop_family");
 }
 
 #[test]
 fn sse_forms_match_the_general_step_at_cpl3() {
-    check_templates_user(&["sse_mem", "sse_reg"], 6, &[]);
+    check_templates_user_both_orders(&["sse_mem", "sse_reg"], 6, &[]);
 }
 
 /// S7-32 J1a: the moves of halves, scalars and general registers, MOVNTDQA and PREFETCHW at CPL3
 /// (class `Neutral`: every variant in generated code).
 #[test]
 fn sse_part_moves_and_prefetchw_match_the_general_step_at_cpl3() {
-    check_templates_user(
+    check_templates_user_both_orders(
         &["sse_half", "sse_scalar", "sse_gpr", "movntdqa", "prefetchw"],
         6,
         &[],
@@ -1100,23 +1229,29 @@ fn sse_part_moves_and_prefetchw_match_the_general_step_at_cpl3() {
 /// S7-32 J1a: the shifts of an XMM register by an immediate at CPL3.
 #[test]
 fn sse_shifts_by_an_immediate_match_the_general_step_at_cpl3() {
-    check_templates_user(&["sse_shift_imm"], 3, &[]);
+    check_templates_user_both_orders(&["sse_shift_imm"], 3, &[]);
 }
 
 #[test]
 fn sse_forms_with_the_gate_closed_match_the_general_step_at_cpl3() {
-    sse_gate_closed_cases(true);
+    for order in CPL3_MEMORY_ORDERS {
+        super::sse_gate_closed_cases_at_order(true, order);
+    }
 }
 
 #[test]
 fn sse_access_edges_match_the_general_step_at_cpl3() {
-    sse_access_edge_cases(true);
+    for order in CPL3_MEMORY_ORDERS {
+        super::sse_access_edge_cases_at_order(true, order);
+    }
 }
 
 /// S7-32 J1b: [`lock_family_edge_cases`] on the CPL3 machine (with the supervisor page).
 #[test]
 fn lock_family_edges_match_the_general_step_at_cpl3() {
-    lock_family_edge_cases(true);
+    for order in CPL3_MEMORY_ORDERS {
+        super::lock_family_edge_cases_at_order(true, order);
+    }
 }
 
 #[test]
@@ -1125,7 +1260,9 @@ fn random_sequences_of_translated_templates_match_the_general_step_at_cpl3() {
         .iter()
         .filter(|t| t.name != "rep" && !KNOWN_MISMATCHES.contains(&t.name))
         .collect();
-    check_sequences_at(&pool, 0..300, true);
+    for order in CPL3_MEMORY_ORDERS {
+        super::check_sequences_at_order(&pool, 0..300, true, order);
+    }
 }
 
 #[test]
@@ -1134,7 +1271,9 @@ fn random_sequences_with_strings_and_general_path_forms_match_the_general_step_a
         .iter()
         .filter(|t| !KNOWN_MISMATCHES.contains(&t.name))
         .collect();
-    check_sequences_at(&pool, 1000..1200, true);
+    for order in CPL3_MEMORY_ORDERS {
+        super::check_sequences_at_order(&pool, 1000..1200, true, order);
+    }
 }
 
 /// A budget that ends inside a translated CPL3 block, at every instruction of a block of ALU,
@@ -1146,12 +1285,14 @@ fn every_budget_inside_a_block_matches_the_general_step_at_cpl3() {
         .map(|name| template(name))
         .collect();
     let program = sequence(CODE, 77, &pool);
-    let probe = run_program_user("budget probe", 77, CODE, &program, 100_000).unwrap();
-    assert!(probe.stats.cpl3_retired > 0, "{:?}", probe.stats);
+    let probes = run_program_user_both_orders("budget probe", 77, CODE, &program, 100_000).unwrap();
+    assert_both_outcomes(&probes, |probe| {
+        assert!(probe.stats.cpl3_retired > 0, "{:?}", probe.stats);
+    });
     let mut failures = Vec::new();
-    for budget in 1..=probe.retired {
+    for budget in 1..=probes.0.retired {
         if let Err(message) =
-            run_program_user(&format!("budget {budget}"), 77, CODE, &program, budget)
+            run_program_user_both_orders(&format!("budget {budget}"), 77, CODE, &program, budget)
         {
             failures.push(message);
             break;
@@ -1202,16 +1343,17 @@ fn an_external_interrupt_is_delivered_at_the_same_boundary_at_cpl3() {
                 counters: Default::default(),
             });
         };
-        let outcome = Case::new(format!("cpl3 irq {seed} early {early}"), seed, &prepare)
+        Case::new(format!("cpl3 irq {seed} early {early}"), seed, &prepare)
             .user()
             .program(&program)
-            .check();
-        assert_eq!(outcome.report.exit, "Run(Halted)");
-        assert_eq!(outcome.acknowledged, [0x30], "the interrupt was delivered");
-        assert_eq!(outcome.state.cs_selector, Some(0x08), "in the handler");
-        if !early {
-            assert!(outcome.stats.cpl3_retired > 0, "{:?}", outcome.stats);
-        }
+            .check_cpl3_both_orders_with(|outcome| {
+                assert_eq!(outcome.report.exit, "Run(Halted)");
+                assert_eq!(outcome.acknowledged, [0x30], "the interrupt was delivered");
+                assert_eq!(outcome.state.cs_selector, Some(0x08), "in the handler");
+                if !early {
+                    assert!(outcome.stats.cpl3_retired > 0, "{:?}", outcome.stats);
+                }
+            });
     }
 }
 
@@ -1352,36 +1494,50 @@ fn user_and_write_rights_at_every_level_match_the_general_step_at_cpl3() {
                     machine.code(CODE, &asm.bytes);
                 };
                 let name = format!("{path} {rights} {form}");
-                let outcome = match Case::new(&name, 67, &prepare).user().run_once() {
-                    Ok(outcome) => outcome,
-                    Err(message) => {
-                        if failures.is_empty() {
-                            failures.push(message);
+                let case = Case::new(&name, 67, &prepare).user();
+                let mut outcomes = Vec::with_capacity(2);
+                let mut failed = false;
+                for order in CPL3_MEMORY_ORDERS {
+                    match case.with_order(order).run() {
+                        Ok(outcome) => outcomes.push(outcome),
+                        Err(message) => {
+                            if failures.is_empty() {
+                                failures.push(message);
+                            }
+                            failures.push(format!("{name} ({order:?})"));
+                            failed = true;
+                            break;
                         }
-                        failures.push(name);
-                        continue;
                     }
+                }
+                if failed {
+                    continue;
+                }
+                let [relaxed, tso] = outcomes.as_slice() else {
+                    unreachable!("both memory orders ran")
                 };
-                assert!(
-                    outcome.stats.cpl3_retired > 0,
-                    "{name}: {:?}",
-                    outcome.stats
-                );
+                assert_order_parity(relaxed, tso);
                 let faults = clear == US || (clear == RW && rw0_faults);
-                if faults {
-                    assert_eq!(outcome.report.delivered.1, 1, "{name}: one #PF");
-                    let (error, _, cr2) = delivered_page_fault(&outcome);
-                    let write = if clear == RW { RW } else { u0_write };
-                    let expected = P | US | if fetch { ID } else { write };
-                    // `lock xadd` and `cmpxchg16b` with U = 0: the W bit is whatever both sides
-                    // give (the general step reads these destinations first, W = 0: for
-                    // `cmpxchg16b` the read of the pair of `atomic_rmw_u128`, ISSUE-687).
-                    if !matches!(form, "lock xadd" | "cmpxchg16b") || clear == RW {
-                        assert_eq!(error, expected, "{name}");
+                for (order, outcome) in [(MemoryOrder::Relaxed, relaxed), (MemoryOrder::Tso, tso)] {
+                    assert!(
+                        outcome.stats.cpl3_retired > 0,
+                        "{name} ({order:?}): {:?}",
+                        outcome.stats
+                    );
+                    if faults {
+                        assert_eq!(outcome.report.delivered.1, 1, "{name}: one #PF");
+                        let (error, _, cr2) = delivered_page_fault(outcome);
+                        let write = if clear == RW { RW } else { u0_write };
+                        let expected = P | US | if fetch { ID } else { write };
+                        // `lock xadd` with U = 0 retains the general step's read-first W bit.
+                        // CMPXCHG16B must probe with write intent first (ISSUE-687), so W = 1.
+                        if form != "lock xadd" || clear == RW {
+                            assert_eq!(error, expected, "{name}");
+                        }
+                        assert_eq!(cr2.map(|cr2| cr2 >> 12), Some(target >> 12), "{name}");
+                    } else {
+                        assert_eq!(outcome.report.delivered, (1, 0, 1), "{name}: the final #GP");
                     }
-                    assert_eq!(cr2.map(|cr2| cr2 >> 12), Some(target >> 12), "{name}");
-                } else {
-                    assert_eq!(outcome.report.delivered, (1, 0, 1), "{name}: the final #GP");
                 }
                 checked += 1;
             }
@@ -1418,28 +1574,29 @@ fn wp_clear_does_not_let_cpl3_write_a_read_only_page() {
         machine.state.cr0 = Some(CR0 & !CR0_WP);
     };
     let between = |machine: &mut Machine, _call: usize| resume_user(machine, user_rip);
-    let outcome = Case::new("wp 0: cpl0 then cpl3 store", 73, &prepare)
+    Case::new("wp 0: cpl0 then cpl3 store", 73, &prepare)
         .user()
         .between(&between)
         .calls(2)
-        .check();
-    assert!(
-        outcome.stats.retired >= 2,
-        "the CPL0 store ran in generated code: {:?}",
-        outcome.stats
-    );
-    assert_eq!(
-        get_qword(&outcome.turbo.bus, ALT + 0x9020),
-        0x5555,
-        "the CPL0 store"
-    );
-    // The CPL3 call ran its `mov rax, imm64` in generated code before the store's refusal.
-    assert!(outcome.stats.cpl3_retired >= 1, "{:?}", outcome.stats);
-    assert_eq!(outcome.report.delivered.1, 1, "#PF at CPL3");
-    assert_eq!(
-        delivered_page_fault(&outcome),
-        (P | RW | US, user_rip + 10, Some(READ_ONLY + 0x20))
-    );
+        .check_cpl3_both_orders_with(|outcome| {
+            assert!(
+                outcome.stats.retired >= 2,
+                "the CPL0 store ran in generated code: {:?}",
+                outcome.stats
+            );
+            assert_eq!(
+                get_qword(&outcome.turbo.bus, ALT + 0x9020),
+                0x5555,
+                "the CPL0 store"
+            );
+            // The CPL3 call ran its `mov rax, imm64` in generated code before the store's refusal.
+            assert!(outcome.stats.cpl3_retired >= 1, "{:?}", outcome.stats);
+            assert_eq!(outcome.report.delivered.1, 1, "#PF at CPL3");
+            assert_eq!(
+                delivered_page_fault(outcome),
+                (P | RW | US, user_rip + 10, Some(READ_ONLY + 0x20))
+            );
+        });
 }
 
 /// The kernel entry of the SYSCALL machines (LSTAR): a code page with U = 0 in both spaces.
@@ -1505,6 +1662,7 @@ fn kva_shadow_three_keys_match_the_general_step() {
     };
     let run = |rounds: u32, read_kentry: bool| {
         let program = user(rounds, read_kentry);
+        let slot_misses = std::cell::RefCell::new(Vec::with_capacity(2));
         let prepare = |machine: &mut Machine| {
             syscall_machine(machine, &program, &entry);
             machine.code(KBODY, &body);
@@ -1515,20 +1673,27 @@ fn kva_shadow_three_keys_match_the_general_step() {
         let outcome = Case::new(format!("kva {rounds} {read_kentry}"), 79, &prepare)
             .user()
             .program(&program)
-            .check();
-        assert_eq!(outcome.report.exit, "Run(Halted)");
-        assert!(outcome.stats.cpl3_retired > 0, "{:?}", outcome.stats);
-        outcome
+            .check_cpl3_both_orders_with(|outcome| {
+                assert_eq!(outcome.report.exit, "Run(Halted)");
+                assert!(outcome.stats.cpl3_retired > 0, "{:?}", outcome.stats);
+                slot_misses.borrow_mut().push(outcome.stats.slot_misses);
+            });
+        let slot_misses = slot_misses.into_inner();
+        assert_eq!(slot_misses.len(), 2, "one slot-miss count per memory order");
+        (outcome, (slot_misses[0], slot_misses[1]))
     };
-    let one = run(1, false);
-    let fifty = run(50, false);
+    let (_, one_slot_misses) = run(1, false);
+    let (fifty, fifty_slot_misses) = run(50, false);
     assert_eq!(fifty.report.cpl3_retired, 1 + 50 * 5);
     assert_eq!(
-        fifty.stats.slot_misses, one.stats.slot_misses,
-        "no slot miss after the first round trip: {:?}",
-        fifty.stats
+        fifty_slot_misses.0, one_slot_misses.0,
+        "no Relaxed slot miss after the first round trip"
     );
-    let read = run(1, true);
+    assert_eq!(
+        fifty_slot_misses.1, one_slot_misses.1,
+        "no TSO slot miss after the first round trip"
+    );
+    let (read, _) = run(1, true);
     assert_eq!(read.report.delivered.1, 1);
     let (error, _, cr2) = delivered_page_fault(&read);
     assert_eq!((error, cr2), (P | US, Some(KENTRY)));
@@ -1607,12 +1772,13 @@ fn a_pte_change_after_caching_at_cpl3_is_seen() {
                 if way == "device" {
                     case = case.between(&between).calls(2);
                 }
-                let outcome = case.check();
-                assert!(
-                    outcome.stats.cpl3_retired > 0,
-                    "{name}: {:?}",
-                    outcome.stats
-                );
+                let outcome = case.check_cpl3_both_orders_with(|outcome| {
+                    assert!(
+                        outcome.stats.cpl3_retired > 0,
+                        "{name}: {:?}",
+                        outcome.stats
+                    );
+                });
                 if remap {
                     assert_eq!(outcome.report.delivered, (1, 0, 1), "{name}");
                     assert_eq!(
@@ -1641,10 +1807,6 @@ fn a_pte_change_after_caching_at_cpl3_is_seen() {
 /// writable: no WP window).
 #[test]
 fn cpl3_self_modifying_code_matches_the_general_step() {
-    let user_scenario = |name: &str, program: &[u8]| {
-        let setup = |machine: &mut Machine| machine.code(CODE, program);
-        Case::new(name, 1, &setup).user().program(program).check()
-    };
     for through_alias in [false, true] {
         for next_block in [false, true] {
             let mut asm = Asm::new(CODE);
@@ -1665,17 +1827,20 @@ fn cpl3_self_modifying_code_matches_the_general_step() {
             asm.raw(&[0x0F, 0x85]);
             asm.raw(&back.to_le_bytes());
             asm.hlt();
-            let outcome = user_scenario(
-                &format!("cpl3 smc alias {through_alias} next block {next_block}"),
-                &asm.bytes,
-            );
+            let name = format!("cpl3 smc alias {through_alias} next block {next_block}");
+            let setup = |machine: &mut Machine| machine.code(CODE, &asm.bytes);
+            let outcome = Case::new(&name, 1, &setup)
+                .user()
+                .program(&asm.bytes)
+                .check_cpl3_both_orders_with(|outcome| {
+                    assert!(outcome.stats.cpl3_retired > 0, "{:?}", outcome.stats);
+                    assert!(outcome.stats.code_invalidations > 0, "{:?}", outcome.stats);
+                });
             assert_eq!(
                 outcome.state.gpr[R14 as usize],
                 0x1111_1111_1111_1111u64.wrapping_add(0x1111_1111_1111_1102),
                 "the second pass ran the patched immediate"
             );
-            assert!(outcome.stats.cpl3_retired > 0, "{:?}", outcome.stats);
-            assert!(outcome.stats.code_invalidations > 0, "{:?}", outcome.stats);
         }
     }
     // rep stosb (the budgeted CPL3 path) and rep stosw (a template) over translated CPL3 code.
@@ -1711,24 +1876,29 @@ fn cpl3_self_modifying_code_matches_the_general_step() {
         asm.bytes[lea_at + 3..lea_at + 7]
             .copy_from_slice(&((region.wrapping_sub(lea_end)) as i32).to_le_bytes());
         let name = format!("cpl3 rep stos over code, template {template}");
-        let outcome = user_scenario(&name, &asm.bytes);
+        let setup = |machine: &mut Machine| machine.code(CODE, &asm.bytes);
+        let outcome = Case::new(&name, 1, &setup)
+            .user()
+            .program(&asm.bytes)
+            .check_cpl3_both_orders_with(|outcome| {
+                assert!(
+                    outcome.stats.cpl3_retired > 0,
+                    "{name}: {:?}",
+                    outcome.stats
+                );
+                assert_eq!(
+                    outcome.stats.rep_calls > 0,
+                    template,
+                    "{name}: {:?}",
+                    outcome.stats
+                );
+                assert!(
+                    outcome.stats.code_invalidations > 0,
+                    "{name}: {:?}",
+                    outcome.stats
+                );
+            });
         assert_eq!(outcome.state.gpr[RSI as usize], 8, "{name}: the first pass");
-        assert!(
-            outcome.stats.cpl3_retired > 0,
-            "{name}: {:?}",
-            outcome.stats
-        );
-        assert_eq!(
-            outcome.stats.rep_calls > 0,
-            template,
-            "{name}: {:?}",
-            outcome.stats
-        );
-        assert!(
-            outcome.stats.code_invalidations > 0,
-            "{name}: {:?}",
-            outcome.stats
-        );
     }
     // A slow decode patched at CPL3: `mov eax, gs:[disp32]; ret` (no template: the engine keeps
     // its decode for the general step) is called, its displacement moved by 8 by a CPL3 store,
@@ -1757,7 +1927,9 @@ fn cpl3_self_modifying_code_matches_the_general_step() {
     let outcome = Case::new("cpl3 patched slow decode", 59, &prepare)
         .user()
         .program(&program)
-        .check();
+        .check_cpl3_both_orders_with(|outcome| {
+            assert!(outcome.stats.cpl3_retired > 0, "{:?}", outcome.stats);
+        });
     let qword = |address: u64| get_qword(&outcome.turbo.bus, address) as u32 as u64;
     assert_eq!(
         outcome.state.gpr[R12 as usize],
@@ -1768,7 +1940,6 @@ fn cpl3_self_modifying_code_matches_the_general_step() {
         qword(GS_BASE + u64::from(DISP) + 8),
         "the patched displacement"
     );
-    assert!(outcome.stats.cpl3_retired > 0, "{:?}", outcome.stats);
 }
 
 const CR0_AM: u64 = 1 << 18;
@@ -1798,31 +1969,32 @@ fn alignment_check_at_cpl3_runs_no_generated_code() {
             machine.state.rflags |= RFLAGS_AC;
         };
         let name = format!("ac 1, am {am}");
-        let outcome = Case::new(&name, 71, &prepare)
+        Case::new(&name, 71, &prepare)
             .user()
             .program(&program)
-            .check();
-        if am {
-            assert_eq!(outcome.report.delivered, (1, 0, 0), "{name}: #AC");
-            let (error, rip, _) = delivered_page_fault(&outcome);
-            assert_eq!((error, rip), (0, load), "{name}: #AC(0) at the load");
-            assert_eq!(
-                outcome.stats.compiled_blocks, 0,
-                "{name}: {:?}",
-                outcome.stats
-            );
-            assert_eq!(outcome.stats.cpl3_retired, 0, "{name}: {:?}", outcome.stats);
-            assert_eq!(outcome.report.cpl3_retired, 1, "{name}");
-            // The engine ran there (`UserNoCode`: decode only), it was not left out.
-            assert!(outcome.stats.cpl3_runs > 0, "{name}: {:?}", outcome.stats);
-        } else {
-            assert_eq!(outcome.report.delivered, (1, 0, 1), "{name}: the final #GP");
-            assert!(
-                outcome.stats.cpl3_retired >= 3,
-                "{name}: {:?}",
-                outcome.stats
-            );
-        }
+            .check_cpl3_both_orders_with(|outcome| {
+                if am {
+                    assert_eq!(outcome.report.delivered, (1, 0, 0), "{name}: #AC");
+                    let (error, rip, _) = delivered_page_fault(outcome);
+                    assert_eq!((error, rip), (0, load), "{name}: #AC(0) at the load");
+                    assert_eq!(
+                        outcome.stats.compiled_blocks, 0,
+                        "{name}: {:?}",
+                        outcome.stats
+                    );
+                    assert_eq!(outcome.stats.cpl3_retired, 0, "{name}: {:?}", outcome.stats);
+                    assert_eq!(outcome.report.cpl3_retired, 1, "{name}");
+                    // The engine ran there (`UserNoCode`: decode only), it was not left out.
+                    assert!(outcome.stats.cpl3_runs > 0, "{name}: {:?}", outcome.stats);
+                } else {
+                    assert_eq!(outcome.report.delivered, (1, 0, 1), "{name}: the final #GP");
+                    assert!(
+                        outcome.stats.cpl3_retired >= 3,
+                        "{name}: {:?}",
+                        outcome.stats
+                    );
+                }
+            });
     }
     // AM = 1, AC = 1: POPF clears AC, `call x` runs in code; POPF sets AC, `call x` is #AC at the
     // load of x.
@@ -1850,22 +2022,23 @@ fn alignment_check_at_cpl3_runs_no_generated_code() {
         machine.state.cr0 = Some(CR0 | CR0_AM);
         machine.state.rflags |= RFLAGS_AC;
     };
-    let outcome = Case::new("ac 1 -> 0 -> 1, am", 71, &prepare)
+    Case::new("ac 1 -> 0 -> 1, am", 71, &prepare)
         .user()
         .program(&program)
-        .check();
-    assert_eq!(outcome.report.delivered, (1, 0, 0), "#AC");
-    let (error, rip, _) = delivered_page_fault(&outcome);
-    assert_eq!(
-        (error, rip),
-        (0, x),
-        "#AC(0) at the load of the second call"
-    );
-    assert!(
-        outcome.stats.cpl3_retired >= 3,
-        "the first call ran in code: {:?}",
-        outcome.stats
-    );
+        .check_cpl3_both_orders_with(|outcome| {
+            assert_eq!(outcome.report.delivered, (1, 0, 0), "#AC");
+            let (error, rip, _) = delivered_page_fault(outcome);
+            assert_eq!(
+                (error, rip),
+                (0, x),
+                "#AC(0) at the load of the second call"
+            );
+            assert!(
+                outcome.stats.cpl3_retired >= 3,
+                "the first call ran in code: {:?}",
+                outcome.stats
+            );
+        });
 }
 
 /// S7-32 J1a: an SSE part under CR0.AM = 1 at CPL3: with RFLAGS.AC = 1 a misaligned MOVSD load is
@@ -1890,34 +2063,36 @@ fn alignment_check_of_an_sse_part_at_cpl3_runs_no_generated_code() {
             }
         };
         let name = format!("movsd, am 1, ac {ac}");
-        let outcome = Case::new(&name, 73, &prepare)
+        Case::new(&name, 73, &prepare)
             .user()
             .program(&program)
-            .check();
-        if ac {
-            assert_eq!(outcome.report.delivered, (1, 0, 0), "{name}: #AC");
-            let (error, rip, _) = delivered_page_fault(&outcome);
-            assert_eq!((error, rip), (0, load), "{name}: #AC(0) at the load");
-            assert_eq!(
-                outcome.stats.compiled_blocks, 0,
-                "{name}: {:?}",
-                outcome.stats
-            );
-            assert_eq!(outcome.stats.cpl3_retired, 0, "{name}: {:?}", outcome.stats);
-        } else {
-            assert_eq!(outcome.report.delivered, (1, 0, 1), "{name}: the final #GP");
-            assert!(
-                outcome.stats.cpl3_retired >= 3,
-                "{name}: {:?}",
-                outcome.stats
-            );
-        }
+            .check_cpl3_both_orders_with(|outcome| {
+                if ac {
+                    assert_eq!(outcome.report.delivered, (1, 0, 0), "{name}: #AC");
+                    let (error, rip, _) = delivered_page_fault(outcome);
+                    assert_eq!((error, rip), (0, load), "{name}: #AC(0) at the load");
+                    assert_eq!(
+                        outcome.stats.compiled_blocks, 0,
+                        "{name}: {:?}",
+                        outcome.stats
+                    );
+                    assert_eq!(outcome.stats.cpl3_retired, 0, "{name}: {:?}", outcome.stats);
+                } else {
+                    assert_eq!(outcome.report.delivered, (1, 0, 1), "{name}: the final #GP");
+                    assert!(
+                        outcome.stats.cpl3_retired >= 3,
+                        "{name}: {:?}",
+                        outcome.stats
+                    );
+                }
+            });
     }
 }
 
 /// S7-32 J1b: a misaligned LOCK BTR under CR0.AM = 1 and RFLAGS.AC = 1 at CPL3 is `#AC(0)` at both;
-/// the engine runs no generated code (`UserNoCode`). With AC = 0 (review) the same misaligned
-/// LOCK BTR runs in generated code, no `#AC` (the final `HLT` is the one `#GP`).
+/// the engine runs no generated code (`UserNoCode`). With AC = 0, Relaxed runs the same misaligned
+/// LOCK BTR in generated code, while TSO exits before the unaligned atomic operation to the general
+/// step; both raise no `#AC` (the final `HLT` is the one `#GP`).
 #[test]
 fn alignment_check_of_a_lock_form_at_cpl3_runs_no_generated_code() {
     let mut asm = Asm::new(CODE);
@@ -1935,24 +2110,45 @@ fn alignment_check_of_a_lock_form_at_cpl3_runs_no_generated_code() {
             }
         };
         let name = format!("lock btr, am 1, ac {ac}");
-        let outcome = Case::new(&name, 75, &prepare)
+        let order_index = std::cell::Cell::new(0);
+        Case::new(&name, 75, &prepare)
             .user()
             .program(&program)
-            .check();
-        if ac {
-            assert_eq!(outcome.report.delivered, (1, 0, 0), "{name}: #AC");
-            let (error, rip, _) = delivered_page_fault(&outcome);
-            assert_eq!((error, rip), (0, access), "{name}: #AC(0) at the lock btr");
-            assert_eq!(outcome.stats.compiled_blocks, 0, "{:?}", outcome.stats);
-            assert_eq!(outcome.stats.cpl3_retired, 0, "{:?}", outcome.stats);
-        } else {
-            assert_eq!(outcome.report.delivered, (1, 0, 1), "{name}: the final #GP");
-            assert!(
-                outcome.stats.cpl3_retired >= 2 && outcome.stats.general_steps <= 2,
-                "{name}: {:?}",
-                outcome.stats
-            );
-        }
+            .check_cpl3_both_orders_with(|outcome| {
+                let order = if order_index.replace(order_index.get() + 1) == 0 {
+                    MemoryOrder::Relaxed
+                } else {
+                    MemoryOrder::Tso
+                };
+                if ac {
+                    assert_eq!(outcome.report.delivered, (1, 0, 0), "{name}: #AC");
+                    let (error, rip, _) = delivered_page_fault(outcome);
+                    assert_eq!((error, rip), (0, access), "{name}: #AC(0) at the lock btr");
+                    assert_eq!(outcome.stats.compiled_blocks, 0, "{:?}", outcome.stats);
+                    assert_eq!(outcome.stats.cpl3_retired, 0, "{:?}", outcome.stats);
+                } else {
+                    assert_eq!(outcome.report.delivered, (1, 0, 1), "{name}: the final #GP");
+                    match order {
+                        MemoryOrder::Relaxed => assert!(
+                            outcome.stats.cpl3_retired >= 2 && outcome.stats.general_steps <= 2,
+                            "{name} {order:?}: {:?}",
+                            outcome.stats
+                        ),
+                        MemoryOrder::Tso => {
+                            assert_eq!(
+                                outcome.stats.cpl3_retired, 1,
+                                "{name}: {:?}",
+                                outcome.stats
+                            );
+                            assert_eq!(
+                                outcome.stats.general_steps, 3,
+                                "{name}: {:?}",
+                                outcome.stats
+                            );
+                        }
+                    }
+                }
+            });
     }
 }
 
@@ -1975,16 +2171,17 @@ fn prefetchw_at_cpl3_of_a_supervisor_page_does_nothing() {
         let prepare = |machine: &mut Machine| {
             machine.code(CODE, &program);
         };
-        let outcome = Case::new(format!("prefetchw {name}"), 74, &prepare)
+        Case::new(format!("prefetchw {name}"), 74, &prepare)
             .user()
             .program(&program)
-            .check();
-        assert_eq!(outcome.report.delivered, (1, 0, 1), "{name}: the final #GP");
-        assert!(
-            outcome.stats.cpl3_retired >= 3,
-            "{name}: {:?}",
-            outcome.stats
-        );
+            .check_cpl3_both_orders_with(|outcome| {
+                assert_eq!(outcome.report.delivered, (1, 0, 1), "{name}: the final #GP");
+                assert!(
+                    outcome.stats.cpl3_retired >= 3,
+                    "{name}: {:?}",
+                    outcome.stats
+                );
+            });
     }
 }
 
@@ -2018,7 +2215,18 @@ fn pushf_and_popf_at_cpl3_match_the_general_step() {
                 let outcome = Case::new(&name, 89, &prepare)
                     .user()
                     .program(&program)
-                    .check();
+                    .check_cpl3_both_orders_with(|outcome| {
+                        assert_eq!(
+                            outcome.stats.general_steps, 3,
+                            "{name}: {:?}",
+                            outcome.stats
+                        );
+                        assert!(
+                            outcome.stats.cpl3_retired >= 5,
+                            "{name}: {:?}",
+                            outcome.stats
+                        );
+                    });
                 let gpr = |reg: u8| outcome.state.gpr[usize::from(reg)];
                 let (image, after) = (gpr(RAX), gpr(R8));
                 assert_eq!(image & (3 << 16), 0, "{name}: VM and RF clear in the image");
@@ -2028,16 +2236,6 @@ fn pushf_and_popf_at_cpl3_match_the_general_step() {
                 assert_eq!(flag(after, 9), if iopl == 3 { 0 } else { 1 }, "{name}: IF");
                 assert_eq!(flag(after, 18), 1 - ac, "{name}: AC");
                 assert_eq!(flag(after, 10), 1 - df, "{name}: DF");
-                assert_eq!(
-                    outcome.stats.general_steps, 3,
-                    "{name}: {:?}",
-                    outcome.stats
-                );
-                assert!(
-                    outcome.stats.cpl3_retired >= 5,
-                    "{name}: {:?}",
-                    outcome.stats
-                );
             }
         }
     }
@@ -2071,25 +2269,26 @@ fn gs_and_fs_operands_at_cpl3_match_the_general_step() {
         syscall_machine(machine, &user, &kernel);
         machine.state.fs_base = ALT;
     };
-    let outcome = Case::new("gs fs swapgs", 97, &prepare)
+    Case::new("gs fs swapgs", 97, &prepare)
         .user()
         .program(&user)
-        .check();
-    let qword = |address: u64| get_qword(&outcome.turbo.bus, address);
-    let gpr = |reg: u8| outcome.state.gpr[usize::from(reg)];
-    assert_eq!(gpr(9), qword(KGS + 0x10), "the kernel's GS");
-    assert_eq!(
-        gpr(8),
-        qword(GS_BASE + 0x30),
-        "the user's GS after the return"
-    );
-    assert_eq!(gpr(RDX), qword(ALT + 0x20), "FS");
-    assert_eq!(outcome.state.gs_base, GS_BASE);
-    assert_eq!(
-        outcome.turbo.msrs.map(|msrs| msrs.kernel_gs_base),
-        Some(KGS)
-    );
-    assert!(outcome.stats.cpl3_retired > 0, "{:?}", outcome.stats);
+        .check_cpl3_both_orders_with(|outcome| {
+            let qword = |address: u64| get_qword(&outcome.turbo.bus, address);
+            let gpr = |reg: u8| outcome.state.gpr[usize::from(reg)];
+            assert_eq!(gpr(9), qword(KGS + 0x10), "the kernel's GS");
+            assert_eq!(
+                gpr(8),
+                qword(GS_BASE + 0x30),
+                "the user's GS after the return"
+            );
+            assert_eq!(gpr(RDX), qword(ALT + 0x20), "FS");
+            assert_eq!(outcome.state.gs_base, GS_BASE);
+            assert_eq!(
+                outcome.turbo.msrs.map(|msrs| msrs.kernel_gs_base),
+                Some(KGS)
+            );
+            assert!(outcome.stats.cpl3_retired > 0, "{:?}", outcome.stats);
+        });
 }
 
 /// C5b-4 (i): the forms with a CPL0 rule at CPL3 — `CLI` and `STI` at IOPL 0 (`#GP(0)`) and 3 (they
@@ -2120,28 +2319,29 @@ fn forms_with_cpl0_rules_at_cpl3_run_through_the_general_step() {
             machine.code(CODE, &program);
             machine.state.rflags |= iopl << 12;
         };
-        let outcome = Case::new(name, 101, &prepare)
+        Case::new(name, 101, &prepare)
             .user()
             .program(&program)
-            .check();
-        match gp {
-            Some(at) => {
-                assert_eq!(outcome.report.delivered, (1, 0, 1), "{name}: one #GP");
-                let (error, rip, _) = delivered_page_fault(&outcome);
-                assert_eq!((error, rip), (0, at), "{name}");
-            }
-            None => assert!(
-                outcome.report.exit.contains("StiShadowActive"),
-                "{name}: {}",
-                outcome.report.exit
-            ),
-        }
-        assert_eq!(
-            outcome.stats.cpl3_retired, 1,
-            "{name}: only the lea in code: {:?}",
-            outcome.stats
-        );
-        assert_eq!(outcome.stats.rdtsc_calls, 0, "{name}");
+            .check_cpl3_both_orders_with(|outcome| {
+                match gp {
+                    Some(at) => {
+                        assert_eq!(outcome.report.delivered, (1, 0, 1), "{name}: one #GP");
+                        let (error, rip, _) = delivered_page_fault(outcome);
+                        assert_eq!((error, rip), (0, at), "{name}");
+                    }
+                    None => assert!(
+                        outcome.report.exit.contains("StiShadowActive"),
+                        "{name}: {}",
+                        outcome.report.exit
+                    ),
+                }
+                assert_eq!(
+                    outcome.stats.cpl3_retired, 1,
+                    "{name}: only the lea in code: {:?}",
+                    outcome.stats
+                );
+                assert_eq!(outcome.stats.rdtsc_calls, 0, "{name}");
+            });
     }
 }
 
@@ -2173,19 +2373,20 @@ fn cpl3_rep_string_forms_keep_their_budget_rule() {
                 .budget(budget)
                 .calls(2)
                 .between(&|_, _| {})
-                .check();
+                .check_cpl3_both_orders();
             assert!(outcome.report.cpl3_retired > 0, "{name} {budget}");
         }
-        let outcome = Case::new(format!("{name} to the end"), 103, &prepare)
+        Case::new(format!("{name} to the end"), 103, &prepare)
             .user()
             .program(&program)
-            .check();
-        assert_eq!(outcome.report.cpl3_retired, 4 + 3_000 + 1, "{name}");
-        assert!(
-            outcome.stats.cpl3_retired >= 4,
-            "{name}: {:?}",
-            outcome.stats
-        );
+            .check_cpl3_both_orders_with(|outcome| {
+                assert_eq!(outcome.report.cpl3_retired, 4 + 3_000 + 1, "{name}");
+                assert!(
+                    outcome.stats.cpl3_retired >= 4,
+                    "{name}: {:?}",
+                    outcome.stats
+                );
+            });
     }
 }
 
@@ -2252,37 +2453,38 @@ fn faults_inside_a_cpl3_block_are_delivered_like_the_general_step() {
             machine.code(CODE, &program);
             machine.state.gpr[Register::Rdx as usize] = 0;
         };
-        let outcome = Case::new(name, 107, &prepare)
+        Case::new(name, 107, &prepare)
             .user()
             .program(&program)
-            .check();
-        assert_eq!(outcome.report.delivered, delivered, "{name}");
-        assert_eq!(outcome.report.cpl3_retired, 2, "{name}");
-        assert_eq!(outcome.state.cs_selector, Some(0x08), "{name}: the handler");
-        let rsp = outcome.state.gpr[Register::Rsp as usize];
-        let frame: Vec<u64> = (0..6)
-            .map(|index| get_qword(&outcome.turbo.bus, rsp + 8 * index))
-            .collect();
-        let frame = match error {
-            Some(error) => {
-                assert_eq!(rsp, KSTACK_TOP - 48, "{name}");
-                assert_eq!(frame[0], error, "{name}: the error code");
-                &frame[1..]
-            }
-            None => {
-                assert_eq!(rsp, KSTACK_TOP - 40, "{name}");
-                &frame[..5]
-            }
-        };
-        assert_eq!((frame[0], frame[1], frame[4]), (at, 0x33, 0x2b), "{name}");
-        if cr2.is_some() {
-            assert_eq!(outcome.state.cr2, cr2, "{name}");
-        }
-        assert!(
-            outcome.stats.cpl3_retired > 0,
-            "{name}: {:?}",
-            outcome.stats
-        );
+            .check_cpl3_both_orders_with(|outcome| {
+                assert_eq!(outcome.report.delivered, delivered, "{name}");
+                assert_eq!(outcome.report.cpl3_retired, 2, "{name}");
+                assert_eq!(outcome.state.cs_selector, Some(0x08), "{name}: the handler");
+                let rsp = outcome.state.gpr[Register::Rsp as usize];
+                let frame: Vec<u64> = (0..6)
+                    .map(|index| get_qword(&outcome.turbo.bus, rsp + 8 * index))
+                    .collect();
+                let frame = match error {
+                    Some(error) => {
+                        assert_eq!(rsp, KSTACK_TOP - 48, "{name}");
+                        assert_eq!(frame[0], error, "{name}: the error code");
+                        &frame[1..]
+                    }
+                    None => {
+                        assert_eq!(rsp, KSTACK_TOP - 40, "{name}");
+                        &frame[..5]
+                    }
+                };
+                assert_eq!((frame[0], frame[1], frame[4]), (at, 0x33, 0x2b), "{name}");
+                if cr2.is_some() {
+                    assert_eq!(outcome.state.cr2, cr2, "{name}");
+                }
+                assert!(
+                    outcome.stats.cpl3_retired > 0,
+                    "{name}: {:?}",
+                    outcome.stats
+                );
+            });
     }
 }
 
@@ -2324,20 +2526,21 @@ fn cpl0_and_cpl3_phases_alternate_without_state_leaking() {
         // non-null data selector without a DPL 3 cache.
         (machine.state.ds_selector, machine.state.es_selector) = (0, 0);
     };
-    let outcome = Case::new("cpl0 cpl3 alternation", 109, &prepare)
+    Case::new("cpl0 cpl3 alternation", 109, &prepare)
         .user()
         .program(&user)
-        .check();
-    assert_eq!(outcome.report.exit, "Run(Halted)");
-    assert_eq!(outcome.state.cs_selector, Some(0x08), "the kernel's HLT");
-    assert_eq!(outcome.state.gpr[R14 as usize], 0);
-    assert_eq!(outcome.report.cpl3_retired, 1 + 200 * 4 + 199);
-    assert!(outcome.stats.cpl3_retired > 0, "{:?}", outcome.stats);
-    assert!(
-        outcome.stats.retired > outcome.stats.cpl3_retired,
-        "both sides in code: {:?}",
-        outcome.stats
-    );
+        .check_cpl3_both_orders_with(|outcome| {
+            assert_eq!(outcome.report.exit, "Run(Halted)");
+            assert_eq!(outcome.state.cs_selector, Some(0x08), "the kernel's HLT");
+            assert_eq!(outcome.state.gpr[R14 as usize], 0);
+            assert_eq!(outcome.report.cpl3_retired, 1 + 200 * 4 + 199);
+            assert!(outcome.stats.cpl3_retired > 0, "{:?}", outcome.stats);
+            assert!(
+                outcome.stats.retired > outcome.stats.cpl3_retired,
+                "both sides in code: {:?}",
+                outcome.stats
+            );
+        });
 }
 
 /// Coordinator item (c) of slice C5b (input of review P of C5a): a `User` block whose last
@@ -2372,12 +2575,20 @@ fn a_page_crossing_cpl3_block_into_a_supervisor_page_faults_like_the_general_ste
         let outcome = Case::new(format!("crossing block, {name}"), 113, &prepare)
             .user()
             .program(&program)
-            .check();
-        assert!(
-            outcome.stats.cpl3_retired >= 4,
-            "{name}: {:?}",
-            outcome.stats
-        );
+            .check_cpl3_both_orders_with(|outcome| {
+                assert!(
+                    outcome.stats.cpl3_retired >= 4,
+                    "{name}: {:?}",
+                    outcome.stats
+                );
+                if pte.is_none() {
+                    assert_eq!(
+                        outcome.stats.general_steps, 2,
+                        "{name}: {:?}",
+                        outcome.stats
+                    );
+                }
+            });
         match pte {
             Some(pte) => {
                 assert_eq!(outcome.report.cpl3_retired, 4, "{name}");
@@ -2391,11 +2602,6 @@ fn a_page_crossing_cpl3_block_into_a_supervisor_page_faults_like_the_general_ste
             None => {
                 assert_eq!(outcome.report.cpl3_retired, 5, "{name}");
                 assert_eq!(outcome.state.gpr[RAX as usize], 0x1122_3344_5566_7788);
-                assert_eq!(
-                    outcome.stats.general_steps, 2,
-                    "{name}: {:?}",
-                    outcome.stats
-                );
             }
         }
     }
@@ -2417,20 +2623,21 @@ fn a_crossing_form_with_a_cpl0_rule_is_not_reused_at_cpl3() {
         machine.state.rip = rip;
     };
     let between = |machine: &mut Machine, _call: usize| resume_user(machine, rip);
-    let outcome = Case::new("crossing invlpg cpl0 then cpl3", 43, &prepare)
+    Case::new("crossing invlpg cpl0 then cpl3", 43, &prepare)
         .user()
         .program(&program)
         .between(&between)
         .calls(2)
-        .check();
-    assert!(
-        outcome.stats.compiled_blocks >= 1 && outcome.stats.retired >= 1,
-        "the CPL0 call ran the crossing block: {:?}",
-        outcome.stats
-    );
-    assert_eq!(outcome.report.delivered.2, 1);
-    let (error, at, _) = delivered_page_fault(&outcome);
-    assert_eq!((error, at), (0, rip), "#GP(0) at the invlpg");
+        .check_cpl3_both_orders_with(|outcome| {
+            assert!(
+                outcome.stats.compiled_blocks >= 1 && outcome.stats.retired >= 1,
+                "the CPL0 call ran the crossing block: {:?}",
+                outcome.stats
+            );
+            assert_eq!(outcome.report.delivered.2, 1);
+            let (error, at, _) = delivered_page_fault(outcome);
+            assert_eq!((error, at), (0, rip), "#GP(0) at the invlpg");
+        });
 }
 
 /// Round F (review B, gap 2): CPL3 code that patches the immediate of its next instruction
@@ -2454,16 +2661,17 @@ fn a_cpl3_store_into_its_own_code_is_seen_with_a_budget_of_one() {
         machine.code(CODE, &program);
         machine.state.gpr[Register::Rdx as usize] = 0;
     };
-    let outcome = Case::new("cpl3 smc budget 1", 17, &prepare)
+    let case = Case::new("cpl3 smc budget 1", 17, &prepare)
         .user()
         .program(&program)
         .budget(1)
         .calls(16)
-        .between(&|_, _| {})
-        .check();
+        .between(&|_, _| {});
+    let outcome = case.check_cpl3_both_orders_with(|outcome| {
+        assert!(outcome.stats.singles > 0, "{:?}", outcome.stats);
+        assert!(outcome.stats.cpl3_retired > 0, "{:?}", outcome.stats);
+    });
     assert_eq!(outcome.state.gpr[Register::Rdx as usize], 0x203);
-    assert!(outcome.stats.singles > 0, "{:?}", outcome.stats);
-    assert!(outcome.stats.cpl3_retired > 0, "{:?}", outcome.stats);
 }
 
 /// Round F (review B5, diagnostics): a CPL3 loop of templates without an interrupt hook (the
@@ -2490,12 +2698,15 @@ fn the_engine_counts_cpl3_runs_and_retirements_exactly() {
         .user()
         .program(&program)
         .budget(1_000)
-        .check();
+        .check_cpl3_both_orders_with(|outcome| {
+            assert_eq!(outcome.report.exit, "Run(InstructionBudgetExhausted)");
+            assert_eq!(outcome.report.cpl3_retired, 1_000);
+            assert_eq!(outcome.stats.cpl3_retired, 1_000, "{:?}", outcome.stats);
+            assert_eq!(outcome.stats.retired, 1_000, "{:?}", outcome.stats);
+            assert_eq!(outcome.stats.cpl3_runs, 1, "{:?}", outcome.stats);
+            assert_eq!(outcome.stats.runs, 1, "{:?}", outcome.stats);
+            assert_eq!(outcome.stats.general_steps, 0, "{:?}", outcome.stats);
+        });
     assert_eq!(outcome.report.exit, "Run(InstructionBudgetExhausted)");
     assert_eq!(outcome.report.cpl3_retired, 1_000);
-    assert_eq!(outcome.stats.cpl3_retired, 1_000, "{:?}", outcome.stats);
-    assert_eq!(outcome.stats.retired, 1_000, "{:?}", outcome.stats);
-    assert_eq!(outcome.stats.cpl3_runs, 1, "{:?}", outcome.stats);
-    assert_eq!(outcome.stats.runs, 1, "{:?}", outcome.stats);
-    assert_eq!(outcome.stats.general_steps, 0, "{:?}", outcome.stats);
 }

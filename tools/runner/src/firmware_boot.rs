@@ -28,7 +28,7 @@ const USAGE: &str = "boot-firmware --image <bin> --com1-out <file> --budget <ste
                     [--reboot-cycles <n> [--reboot-kind cold|warm]] \
                     [--nvram-in <file>] [--nvram-out <file>] \
                     [--acpi-out <file>] [--framebuffer-out <file>] [(--nvme-image <raw> | --disk <path>[,ro]) [--nvme-pci]] \
-                    [--cpu-loop firmware|unified [--guest linux|windows]] [--vcpus <1..4>] [--ram-mib <n>] [--mark-rip <hex>] [--sample-rip <hex> ...] [--op-histogram-out <file>] [--no-turbo] [--turbo-stats] [--turbo-profile] \
+                    [--cpu-loop firmware|unified [--guest linux|windows]] [--vcpus <1..4>] [--turbo-order tso] [--ram-mib <n>] [--mark-rip <hex>] [--sample-rip <hex> ...] [--op-histogram-out <file>] [--no-turbo] [--turbo-stats] [--turbo-profile] \
                     [--device-errors stop|log[:<n>]] [--cr0-log <n>] \
                     [--stop-snapshot <file> [--peek (<hex>|rip_module+<hex>)[:<bytes>] ...]] [--phase-log <file>] \
                     [--framebuffer-every <virtual seconds> --framebuffer-dir <dir> \
@@ -100,6 +100,7 @@ const PREPARE_NVRAM_USAGE: &str =
 struct Options {
     image: String,
     vcpus: usize,
+    turbo_order: od_machine::MemoryOrder,
     /// S7-32: `--guest linux|windows` (unified loop only): the CPUID profile of the run.
     guest: od_machine::UnifiedGuest,
     /// S7-32: `--ram-mib <n>`: the guest RAM (a multiple of 2 MiB, 128 MiB by default).
@@ -475,6 +476,7 @@ pub fn run(args: &[String]) -> ExitCode {
         peeks: options.peeks.clone(),
         op_histogram_out: options.op_histogram_out.clone(),
         no_turbo: options.no_turbo,
+        turbo_order: options.turbo_order,
         turbo_stats: options.turbo_stats || options.turbo_profile,
         turbo_profile: options.turbo_profile,
         journal_config: journal_config(&options),
@@ -1120,6 +1122,8 @@ struct Diagnostics {
     op_histogram_out: Option<String>,
     /// The unified loop runs the general interpreter step only (`--no-turbo`).
     no_turbo: bool,
+    /// M1c-2 diagnostic: generated-code order, fixed when turbo engines are created.
+    turbo_order: od_machine::MemoryOrder,
     /// The statistics of the turbo engine go to stderr after the unified run (`--turbo-stats`,
     /// also `--turbo-profile`).
     turbo_stats: bool,
@@ -1645,7 +1649,7 @@ fn boot(
                         .into_iter()
                         .map(|part| Box::new(part) as Box<dyn od_jit::exec_arena::ExecutableArena>)
                         .collect();
-                    if !board.enable_turbo_parts(arenas) {
+                    if !board.enable_turbo_parts_with_order(arenas, diagnostics.turbo_order) {
                         eprintln!("turbo: not available on this host; the general step runs alone");
                     } else if diagnostics.turbo_profile {
                         board.enable_turbo_profile();
@@ -2113,6 +2117,7 @@ fn boot(
 fn parse(args: &[String]) -> Result<Options, String> {
     let (mut image, mut com1_out, mut budget) = (None, None, None);
     let mut vcpus = None;
+    let mut turbo_order = None;
     let mut fv_app = None;
     let mut nvram_reboot_out = None;
     let mut nvram_in = None;
@@ -2201,6 +2206,12 @@ fn parse(args: &[String]) -> Result<Options, String> {
                         .filter(|n| (1..=4).contains(n))
                         .ok_or_else(|| format!("invalid --vcpus '{value}'; expected 1..=4"))?,
                 );
+            }
+            "--turbo-order" if turbo_order.is_none() => {
+                if value != "tso" {
+                    return Err(format!("invalid --turbo-order '{value}'; expected tso"));
+                }
+                turbo_order = Some(od_machine::MemoryOrder::Tso);
             }
             "--image" if image.is_none() => image = Some(value.clone()),
             "--com1-out" if com1_out.is_none() => com1_out = Some(value.clone()),
@@ -2507,12 +2518,20 @@ fn parse(args: &[String]) -> Result<Options, String> {
         return Err("--guest requires --cpu-loop unified".to_owned());
     }
     let vcpus = vcpus.unwrap_or(1);
+    let turbo_order = turbo_order.unwrap_or_default();
+    if turbo_order == od_machine::MemoryOrder::Tso && vcpus != 1 {
+        return Err("--turbo-order tso requires --vcpus 1".to_owned());
+    }
+    if turbo_order == od_machine::MemoryOrder::Tso && !unified {
+        return Err("--turbo-order tso requires --cpu-loop unified".to_owned());
+    }
     if vcpus > 1 && (!unified || guest != Some(od_machine::UnifiedGuest::Windows)) {
         return Err("--vcpus > 1 requires --cpu-loop unified --guest windows".to_owned());
     }
     Ok(Options {
         image,
         vcpus,
+        turbo_order,
         guest: guest.unwrap_or_default(),
         ram_mib,
         nvme_pci,
@@ -3168,6 +3187,29 @@ mod tests {
     #[test]
     fn smp_arguments_are_strict_and_parallel_is_refused() {
         assert_eq!(parse(&unified_with(&[])).unwrap().vcpus, 1);
+        assert_eq!(
+            parse(&unified_with(&[])).unwrap().turbo_order,
+            od_machine::MemoryOrder::Relaxed
+        );
+        assert_eq!(
+            parse(&unified_with(&["--turbo-order", "tso"]))
+                .unwrap()
+                .turbo_order,
+            od_machine::MemoryOrder::Tso
+        );
+        assert!(parse(&unified_with(&["--turbo-order", "relaxed"])).is_err());
+        assert!(parse(&unified_with(&["--turbo-order", "tso", "--vcpus", "2"])).is_err());
+        let firmware_loop = args(&[
+            "--image",
+            "rom.bin",
+            "--com1-out",
+            "out.com1",
+            "--budget",
+            "10",
+            "--turbo-order",
+            "tso",
+        ]);
+        assert!(parse(&firmware_loop).is_err());
         for n in ["1", "2", "3", "4"] {
             assert_eq!(
                 parse(&unified_with(&["--guest", "windows", "--vcpus", n]))

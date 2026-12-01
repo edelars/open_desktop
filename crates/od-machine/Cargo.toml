@@ -34,6 +34,17 @@ weak-host-ordering = []
 # FOR TESTS AND MEASUREMENTS ONLY; never in `default`, never in a product profile. A different
 # feature from the one above.
 nonatomic-lock-test = []
+# M1c turbo litmus sensitivity only: generated Tso ordinary scalar RAM accesses use relaxed
+# host loads/stores, while guest LFENCE/MFENCE/SFENCE instructions remain effective. Do not use
+# this profile for production or normal correctness evidence.
+turbo-weak-order = []
+# M1c turbo litmus sensitivity only: generated Tso scalar LOCK read-modify-write operations use
+# separate loads and stores instead of host atomic RMW instructions. Do not use for production or
+# normal correctness evidence.
+turbo-nonatomic-lock = []
+# M1c REP litmus sensitivity only: TSO REP MOVS/STOS elements use relaxed host atomics and the
+# helper omits its surrounding SeqCst fences. Never use for production or normal correctness runs.
+turbo-no-rep-fence = []
 
 [lints]
 workspace = true

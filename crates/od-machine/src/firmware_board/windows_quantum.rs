@@ -65,7 +65,7 @@ pub(crate) fn run_windows_vcpu_quantum(
     let QuantumCall {
         env,
         vcpu,
-        engine,
+        mut engine,
         cpu,
         lapic,
         source,
@@ -76,6 +76,8 @@ pub(crate) fn run_windows_vcpu_quantum(
         machine_stop,
         nvme_pending,
         fetch_cache,
+        native_stop,
+        kick_peer,
         ..
     } = call;
     let cells = LinuxVcpuCells::from_vcpu(vcpu);
@@ -87,8 +89,10 @@ pub(crate) fn run_windows_vcpu_quantum(
         .bind(&cells, &pci_config, |_| {})
         .with_cr8_tpr(&cr8);
     let mut stop_at_tsc_write = || stop() || cells.tsc_write_pending();
-    let turbo = engine.map(|engine| crate::turbo::TurboHook {
+    let turbo = engine.as_deref_mut().map(|engine| crate::turbo::TurboHook {
         engine,
+        native_stop,
+        kick_peer,
         tick: None,
         fast_quantum: None,
     });
@@ -96,7 +100,7 @@ pub(crate) fn run_windows_vcpu_quantum(
         journal.set_exceptions_base(observations.exceptions);
         journal.set_interrupts_base(observations.irq.irqs_delivered);
     }
-    let outcome = run_shared_set_quantum(
+    let mut outcome = run_shared_set_quantum(
         env,
         vcpu,
         cpu,
@@ -129,6 +133,16 @@ pub(crate) fn run_windows_vcpu_quantum(
             super::vcpu_quantum::quantum_result(report.cpu, cpu, vcpu, report.device_ns)
         },
     );
+    if let Some(detail) = engine
+        .as_deref_mut()
+        .and_then(crate::turbo::TurboEngine::take_revocation_wait_error)
+    {
+        let error = FirmwareBoardError::CodeWatchRevocationTimeout { cpu, detail };
+        outcome = match outcome {
+            Ok(executed) => Err(RunFailure::after(executed, error)),
+            Err(failure) => Err(failure),
+        };
+    }
     cr8_link.flush();
     cells.commit(vcpu);
     outcome
@@ -237,6 +251,7 @@ pub(crate) fn run_windows_interleaved_with_hook(
                     consecutive_faults: &mut consecutive_faults[cpu],
                     stop,
                     native_stop: None,
+                    kick_peer: None,
                     machine_stop: &mut machine_stop,
                     guest_exit: &mut guest_exit,
                     fetch_cache: None,
@@ -372,7 +387,13 @@ mod tests {
             com1: &com1,
         };
         let apic = lapic.for_cpu(1).unwrap();
-        let engine = turbo[1].as_deref_mut();
+        // Parallel thread parts require TSO engines for every vCPU, even when this
+        // comparison intentionally exercises the interpreter path.
+        let engine = if expect_turbo {
+            turbo[1].as_deref_mut()
+        } else {
+            None
+        };
         assert_eq!(engine.is_some(), expect_turbo);
         let mut source = crate::irq_source::NoIrqSource;
         let gate = TestGate;
@@ -394,6 +415,7 @@ mod tests {
                 consecutive_faults: &mut faults,
                 stop: &mut stop,
                 native_stop: None,
+                kick_peer: None,
                 machine_stop: &mut machine_stop,
                 guest_exit: &mut guest_exit,
                 fetch_cache: None,
@@ -443,6 +465,28 @@ mod tests {
         Some(board)
     }
 
+    fn parallel_ap_board(code: &[u8]) -> Option<crate::LoadedFirmwareBoard> {
+        // The parallel fixture needs TSO engines to acquire thread parts. The test
+        // may still pass `None` to the quantum runner to exercise the interpreter.
+        let mut board = ap_board(code, false)?;
+        board.set_execution_mode(ExecutionMode::Parallel);
+        let Some(arenas) = crate::turbo::test_arena_parts(2) else {
+            assert!(
+                !cfg!(all(target_os = "macos", target_arch = "aarch64")),
+                "the test host must provide two MAP_JIT parts"
+            );
+            return None;
+        };
+        if !board.enable_turbo_parts_with_order(arenas, crate::turbo::MemoryOrder::Tso) {
+            assert!(
+                !cfg!(all(target_os = "macos", target_arch = "aarch64")),
+                "the test host must construct two TSO turbo engines"
+            );
+            return None;
+        }
+        Some(board)
+    }
+
     #[test]
     fn windows_ap_cr8_updates_its_own_lapic_tpr() {
         let code = [
@@ -450,7 +494,7 @@ mod tests {
             0x44, 0x0f, 0x22, 0xc0, // mov cr8, rax
             0xf4,
         ];
-        let Some(mut turbo_board) = ap_board(&code, true) else {
+        let Some(mut turbo_board) = parallel_ap_board(&code) else {
             return;
         };
         let turbo_lapics = turbo_board.lapic.clone();
@@ -460,7 +504,7 @@ mod tests {
             .request_fixed_edge(0x40)
             .unwrap();
         let turbo = run_ap(&mut turbo_board, 8, true);
-        let Some(mut interpreter_board) = ap_board(&code, false) else {
+        let Some(mut interpreter_board) = parallel_ap_board(&code) else {
             unreachable!();
         };
         let interpreter_lapics = interpreter_board.lapic.clone();
@@ -533,11 +577,11 @@ mod tests {
             0x0f, 0xa2, // cpuid
             0xf4,
         ];
-        let Some(mut turbo_board) = ap_board(&code, true) else {
+        let Some(mut turbo_board) = parallel_ap_board(&code) else {
             return;
         };
         run_ap(&mut turbo_board, 8, true);
-        let Some(mut interpreter_board) = ap_board(&code, false) else {
+        let Some(mut interpreter_board) = parallel_ap_board(&code) else {
             unreachable!();
         };
         run_ap(&mut interpreter_board, 8, false);
@@ -550,11 +594,11 @@ mod tests {
 
     #[test]
     fn windows_ap_rdtsc_charges_its_own_quantum_device_time() {
-        let Some(mut turbo_board) = ap_board(&[0x0f, 0x31, 0xf4], true) else {
+        let Some(mut turbo_board) = parallel_ap_board(&[0x0f, 0x31, 0xf4]) else {
             return;
         };
         let turbo_executed = run_ap(&mut turbo_board, 4, true);
-        let Some(mut interpreter_board) = ap_board(&[0x0f, 0x31, 0xf4], false) else {
+        let Some(mut interpreter_board) = parallel_ap_board(&[0x0f, 0x31, 0xf4]) else {
             unreachable!();
         };
         let interpreter_executed = run_ap(&mut interpreter_board, 4, false);
@@ -583,11 +627,11 @@ mod tests {
         code.extend_from_slice(&(crate::LOCAL_APIC_MMIO_BASE + 0x380).to_le_bytes());
         code.extend_from_slice(&[0xba, 0x78, 0x56, 0x34, 0x12]); // mov edx, 0x12345678
         code.extend_from_slice(&[0x89, 0x10, 0xf4]); // mov [rax], edx; hlt
-        let Some(mut turbo_board) = ap_board(&code, true) else {
+        let Some(mut turbo_board) = parallel_ap_board(&code) else {
             return;
         };
         let turbo = run_ap(&mut turbo_board, 20, true);
-        let Some(mut interpreter_board) = ap_board(&code, false) else {
+        let Some(mut interpreter_board) = parallel_ap_board(&code) else {
             unreachable!();
         };
         let interpreter = run_ap(&mut interpreter_board, 20, false);
@@ -676,6 +720,7 @@ mod tests {
                     consecutive_faults: &mut consecutive_faults,
                     stop: &mut stop,
                     native_stop: None,
+                    kick_peer: None,
                     machine_stop: &mut machine_stop,
                     guest_exit: &mut guest_exit,
                     fetch_cache: None,

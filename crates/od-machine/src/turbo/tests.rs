@@ -938,6 +938,8 @@ fn run_turbo(machine: &mut Machine, engine: &mut TurboEngine, budget: u64) -> Pa
                 engine,
                 tick: None,
                 fast_quantum: if fast_quantum { Some(&mut fast) } else { None },
+                native_stop: None,
+                kick_peer: None,
             },
             None,
         )
@@ -954,44 +956,849 @@ fn run_turbo(machine: &mut Machine, engine: &mut TurboEngine, budget: u64) -> Pa
     report
 }
 
+fn scalar_helper_env<'a>(
+    machine: &'a Machine,
+    quantum_base: &mut u64,
+    instruction_budget: &mut u64,
+) -> super::RunEnv<'a> {
+    let paging = crate::page_walk::Long64ProbeConfig::new(CR0, machine.cr3, CR4, machine.efer)
+        .expect("test paging configuration");
+    super::RunEnv {
+        ram: machine.bus.physical_memory(),
+        paging,
+        context: context(),
+        engine: std::ptr::null_mut(),
+        rdtsc: None,
+        fast: None,
+        irq: None,
+        executed_at_start: 0,
+        quantum_base,
+        instruction_budget,
+        cpl: 0,
+        mode: super::CodeMode::Supervisor,
+        tick: None,
+        tsc_next: None,
+        fp: None,
+        mmio: None,
+        cr8: None,
+        native_stop: None,
+        kick_peer: None,
+    }
+}
+
+/// Call the production scalar memory helper with a reusable `RunEnv`, keeping only helper and
+/// table-watch/TLB-fill work in repeated measurement batches.
+fn call_scalar_mem_helper(
+    engine: &mut TurboEngine,
+    env: &mut super::RunEnv<'_>,
+    address: u64,
+    write: bool,
+    value: u64,
+) -> (u64, u64) {
+    env.engine = engine as *mut _;
+    engine.ctx.env = (env as *mut super::RunEnv<'_>).cast();
+    let op = 8 | if write { super::OP_WRITE } else { 0 };
+    // SAFETY: the context and RunEnv pointers remain valid for this synchronous helper call;
+    // the helper's engine pointer is set to the same uniquely borrowed engine.
+    let result = unsafe { super::mem_helper(&mut *engine.ctx, address, op, value, CODE) };
+    (result.value, result.status)
+}
+
+/// One-shot convenience wrapper for focused scalar memory behavior tests.
+fn run_scalar_mem_helper(
+    machine: &Machine,
+    engine: &mut TurboEngine,
+    address: u64,
+    write: bool,
+    value: u64,
+) -> (u64, u64) {
+    let mut quantum_base = 0;
+    let mut instruction_budget = 1;
+    let mut env = scalar_helper_env(machine, &mut quantum_base, &mut instruction_budget);
+    call_scalar_mem_helper(engine, &mut env, address, write, value)
+}
+
 // ---- engines -------------------------------------------------------------------------------------
 
 /// Engines are reused (one code arena each, never unmapped): a test takes one, resets it for its
 /// memory and gives it back.
 static POOL: Mutex<Vec<Box<TurboEngine>>> = Mutex::new(Vec::new());
 
-struct Engine(Option<Box<TurboEngine>>);
+struct Engine {
+    engine: Option<Box<TurboEngine>>,
+    reusable: bool,
+}
 
 impl Engine {
     fn take(machine: &Machine) -> Self {
-        let engine = POOL.lock().unwrap().pop();
-        let mut engine = engine.unwrap_or_else(|| {
-            TurboEngine::new(super::test_arena().expect("test arena")).expect("turbo engine")
+        Self::take_order(machine, super::MemoryOrder::Relaxed)
+    }
+
+    fn take_order(machine: &Machine, order: super::MemoryOrder) -> Self {
+        let reusable = order == super::MemoryOrder::Relaxed;
+        let pooled = reusable.then(|| POOL.lock().unwrap().pop()).flatten();
+        let mut engine = pooled.unwrap_or_else(|| {
+            let arena = super::test_arena().expect("test arena");
+            if reusable {
+                TurboEngine::new(arena).expect("turbo engine")
+            } else {
+                TurboEngine::new_for_vcpu_order(0, order, arena).expect("turbo engine")
+            }
         });
         engine.reset(machine.bus.physical_memory());
         engine.stats = super::TurboStats::default();
-        Self(Some(engine))
+        Self {
+            engine: Some(engine),
+            reusable,
+        }
     }
 
     /// A new engine (it goes to the pool afterwards).
-    fn fresh() -> Self {
-        Self(Some(
-            TurboEngine::new(super::test_arena().expect("test arena")).expect("turbo engine"),
-        ))
+    fn fresh(machine: &Machine, order: super::MemoryOrder) -> Self {
+        let arena = super::test_arena().expect("test arena");
+        let mut engine = if order == super::MemoryOrder::Relaxed {
+            TurboEngine::new(arena).expect("turbo engine")
+        } else {
+            TurboEngine::new_for_vcpu_order(0, order, arena).expect("turbo engine")
+        };
+        engine.reset(machine.bus.physical_memory());
+        // Match `take_order`: report the work of the case, not engine initialization.
+        engine.stats = super::TurboStats::default();
+        Self {
+            engine: Some(engine),
+            reusable: order == super::MemoryOrder::Relaxed,
+        }
     }
 
     fn get(&mut self) -> &mut TurboEngine {
-        self.0.as_deref_mut().unwrap()
+        self.engine.as_deref_mut().unwrap()
     }
 }
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        if let Some(engine) = self.0.take() {
-            if let Ok(mut pool) = POOL.lock() {
-                pool.push(engine);
+        if let Some(engine) = self.engine.take() {
+            if self.reusable {
+                if let Ok(mut pool) = POOL.lock() {
+                    pool.push(engine);
+                }
             }
         }
+    }
+}
+
+#[test]
+fn case_check_runs_against_both_memory_orders() {
+    let program = [0x48, 0xB8, 7, 0, 0, 0, 0, 0, 0, 0, 0xF4]; // mov rax, 7; hlt
+    let prepare = |machine: &mut Machine| machine.code(CODE, &program);
+    let (relaxed, tso) = Case::new("both memory orders", 0x2c, &prepare)
+        .program(&program)
+        .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        assert_eq!(outcome.state.activity, Some(CpuActivity::Halted));
+        assert_eq!(outcome.state.gpr[usize::from(RAX)], 7);
+        assert!(outcome.stats.compiled_instructions > 0);
+    }
+}
+
+#[test]
+fn relaxed_turbo_words_match_m1b_baselines() {
+    fn signature(program: &[u8], sse: bool, explicit_relaxed: bool) -> (usize, u64) {
+        let mut machine = Machine::new(0x2c);
+        machine.code(CODE, program);
+        if sse {
+            machine.sse(0x33);
+        }
+        let mut engine = if explicit_relaxed {
+            TurboEngine::new_for_vcpu_order(
+                0,
+                super::MemoryOrder::Relaxed,
+                super::test_arena().expect("test arena"),
+            )
+        } else {
+            TurboEngine::new(super::test_arena().expect("test arena"))
+        }
+        .expect("turbo engine");
+        let report = run_turbo(&mut machine, &mut engine, 64);
+        assert!(report.instructions_executed > 0);
+        assert!(engine.stats.compiled_instructions > 0);
+        assert_eq!(engine.memory_order(), super::MemoryOrder::Relaxed);
+        let words = engine.arena.used / std::mem::size_of::<u32>();
+        // SAFETY: the engine owns this executable mapping and `used` covers initialized words.
+        let words_ref =
+            unsafe { std::slice::from_raw_parts(engine.arena.base as *const u32, words) };
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for word in words_ref {
+            for byte in word.to_le_bytes() {
+                hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        (words, hash)
+    }
+
+    // FNV-1a over initialized AArch64 words, captured from pre-M1c HEAD 63ee40f. The blocks
+    // cover scalar memory, SSE memory, LOCK memory/CMPXCHG16B fallback, and a backward branch.
+    let cases: [(&str, &[u8], bool, usize, u64); 4] = [
+        (
+            "scalar",
+            &[
+                0x48, 0xbe, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, // mov rsi, DATA
+                0x48, 0x8b, 0x06, // mov rax, [rsi]
+                0x48, 0x83, 0xc0, 0x01, // add rax, 1
+                0x48, 0x89, 0x06, // mov [rsi], rax
+                0xf4,
+            ],
+            false,
+            148,
+            0xe24f_a0e7_fc8f_9a5d,
+        ),
+        (
+            "sse",
+            &[
+                0x48, 0xbe, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, // mov rsi, DATA
+                0xf3, 0x0f, 0x6f, 0x06, // movdqu xmm0, [rsi]
+                0xf3, 0x0f, 0x7f, 0x06, // movdqu [rsi], xmm0
+                0xf4,
+            ],
+            true,
+            128,
+            0x1907_2fcf_d302_2e46,
+        ),
+        (
+            "locked",
+            &[
+                0x48, 0xbe, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, // mov rsi, DATA
+                0x48, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // mov rax, 1
+                0xf0, 0x48, 0x01, 0x06, // lock add [rsi], rax
+                0xf0, 0x48, 0x0f, 0xc7, 0x0e, // lock cmpxchg16b [rsi]
+                0xf4,
+            ],
+            false,
+            148,
+            0xe907_32fe_e0c0_48e9,
+        ),
+        (
+            "branch",
+            &[0xb9, 0x02, 0x00, 0x00, 0x00, 0xff, 0xc9, 0x75, 0xfc, 0xf4],
+            false,
+            104,
+            0x2c28_bb89_7cfd_68c7,
+        ),
+    ];
+    for (name, program, sse, expected_words, expected_hash) in cases {
+        let default = signature(program, sse, false);
+        let explicit = signature(program, sse, true);
+        assert_eq!(default, explicit, "default order differs for {name}");
+        assert_eq!(default.0, expected_words, "word count changed for {name}");
+        assert_eq!(default.1, expected_hash, "pre-M1c words changed for {name}");
+    }
+}
+
+#[test]
+fn tso_scalar_sse_and_fence_templates_emit_expected_barriers() {
+    let program = [
+        0x48, 0xbe, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, // mov rsi, DATA
+        0x48, 0x8b, 0x06, // mov rax, [rsi]
+        0x48, 0x89, 0x06, // mov [rsi], rax
+        0xf3, 0x0f, 0x6f, 0x06, // movdqu xmm0, [rsi]
+        0xf3, 0x0f, 0x7f, 0x06, // movdqu [rsi], xmm0
+        0x0f, 0xae, 0xf0, // mfence
+        0x0f, 0xae, 0xf8, // sfence
+        0x0f, 0xae, 0xe8, // lfence
+        0xf4, // hlt
+    ];
+    let mut machine = Machine::new(0x2c);
+    machine.code(CODE, &program);
+    machine.sse(0x33);
+    let mut engine = TurboEngine::new_for_vcpu_order(
+        0,
+        super::MemoryOrder::Tso,
+        super::test_arena().expect("test arena"),
+    )
+    .expect("turbo engine");
+
+    let report = run_turbo(&mut machine, &mut engine, 64);
+    assert!(report.instructions_executed > 0);
+    assert!(engine.stats.compiled_instructions > 0);
+    let words_count = engine.arena.used / std::mem::size_of::<u32>();
+    // SAFETY: the engine owns this executable mapping and `used` covers initialized words.
+    let words = unsafe { std::slice::from_raw_parts(engine.arena.base as *const u32, words_count) };
+
+    let ldapr_x9_x13 = 0xF8BF_C000 | (13 << 5) | 9;
+    let stlr_x9_x13 = 0xC89F_FC00 | (13 << 5) | 9;
+    let ordinary_load = od_jit::arm64::a64::ldr_reg(8, 9, 12, 14);
+    let ordinary_store = od_jit::arm64::a64::str_reg(8, 9, 12, 14);
+    assert!(words.contains(&ldapr_x9_x13), "missing LDAPR X9, [X13]");
+    assert!(words.contains(&stlr_x9_x13), "missing STLR X9, [X13]");
+    assert!(
+        words
+            .windows(2)
+            .any(|pair| pair == [ordinary_load, 0xD503_39BF]),
+        "unaligned load fallback lacks ISHLD"
+    );
+    assert!(
+        words
+            .windows(2)
+            .any(|pair| pair == [0xD503_3ABF, ordinary_store]),
+        "unaligned store fallback lacks ISHST"
+    );
+    assert!(
+        words
+            .windows(2)
+            .any(|pair| { pair == [od_jit::arm64::a64::ldp(9, 10, 13, 0), 0xD503_39BF] }),
+        "SSE load lacks ISHLD"
+    );
+    assert!(
+        words
+            .windows(2)
+            .any(|pair| { pair == [0xD503_3ABF, od_jit::arm64::a64::stp(9, 10, 13, 0)] }),
+        "SSE store lacks ISHST"
+    );
+    assert_eq!(words.iter().filter(|&&word| word == 0xD503_3BBF).count(), 2);
+    assert!(words.contains(&0xD503_39BF), "LFENCE lacks ISHLD");
+    assert!(words.contains(&od_jit::arm64::a64::and_imm(true, 15, 13, 7).unwrap()));
+    assert!(words.iter().any(|word| word & 0xFF00_001F == 0xB500_000F));
+}
+
+#[test]
+fn tso_lfence_alone_emits_exactly_one_ishld_barrier() {
+    let program = [0x0f, 0xae, 0xe8, 0xf4]; // lfence; hlt
+    let mut machine = Machine::new(0x2c);
+    machine.code(CODE, &program);
+    let mut engine = TurboEngine::new_for_vcpu_order(
+        0,
+        super::MemoryOrder::Tso,
+        super::test_arena().expect("test arena"),
+    )
+    .expect("turbo engine");
+
+    let report = run_turbo(&mut machine, &mut engine, 8);
+    assert!(report.instructions_executed > 0);
+    assert_eq!(engine.stats.compiled_instructions, 1);
+    let words_count = engine.arena.used / std::mem::size_of::<u32>();
+    // SAFETY: the engine owns this executable mapping and `used` covers initialized words.
+    let words = unsafe { std::slice::from_raw_parts(engine.arena.base as *const u32, words_count) };
+    assert_eq!(words.iter().filter(|&&word| word == 0xD503_39BF).count(), 1);
+    assert!(!words.contains(&0xD503_3ABF));
+    assert!(!words.contains(&0xD503_3BBF));
+}
+
+#[test]
+fn tso_locked_templates_match_general_step_and_emit_ordered_lse() {
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RSI, DATA + 16);
+    // Cover narrow and wide locked ALU operations with negative displacements. The byte form is
+    // deliberately unaligned and must exit before the instruction to the general LOCK gate.
+    for (size, displacement, value) in [(1, -1, 1), (2, -2, 3), (4, -4, 5), (8, -8, 7)] {
+        asm.op(
+            &[0xF0],
+            size,
+            &[if size == 1 { 0x80 } else { 0x81 }],
+            0,
+            Rm::M(RSI, displacement),
+            &imm(if size == 8 { 4 } else { size }, value),
+        );
+    }
+    // Every wider width also takes the pre-instruction split-lock fallback when unaligned.
+    for size in [2, 4, 8] {
+        asm.op(
+            &[0xF0],
+            size,
+            &[0x81],
+            0,
+            Rm::M(RSI, -1),
+            &imm(if size == 8 { 4 } else { size }, 1),
+        );
+    }
+    // A cross-page locked operand also exits before execution and uses the general split-lock
+    // path. Both pages are mapped RAM in this fixture.
+    asm.mov_imm(RSI, DATA + 0xFFF);
+    asm.op(&[0xF0], 8, &[0x81], 0, Rm::M(RSI, 0), &imm(4, 1));
+    asm.mov_imm(RSI, DATA + 16);
+    asm.mov_imm(RCX, 5);
+    asm.op(&[0xF0], 8, &[0x0F, 0xAB], RCX, Rm::M(RSI, -8), &[]); // lock bts => LDSETAL
+    asm.op(&[], 1, &[0x0F, 0x92], 0, Rm::R(R12), &[]); // setc immediately
+    asm.op(&[0xF0], 8, &[0x0F, 0xBA], 6, Rm::M(RSI, -8), &[5]); // lock btr => LDCLRAL
+    asm.mov_imm(RCX, u64::MAX);
+    asm.op(&[0xF0], 8, &[0x0F, 0xAB], RCX, Rm::M(RSI, -8), &[]); // negative bit offset
+    asm.op(&[0xF0], 8, &[0x0F, 0xBB], RCX, Rm::M(RSI, -8), &[]); // lock btc => LDEORAL
+    asm.mov_imm(RBX, 0x1122_3344_5566_7788);
+    asm.op(&[0xF0], 8, &[0x0F, 0xC1], RBX, Rm::M(RSI, -8), &[]); // lock xadd
+    asm.op(&[], 8, &[0x8B], RAX, Rm::M(RSI, -8), &[]);
+    asm.mov_imm(RBX, 0x8877_6655_4433_2211);
+    asm.op(&[0xF0], 8, &[0x0F, 0xB1], RBX, Rm::M(RSI, -8), &[]); // cmpxchg success
+    asm.op(&[], 2, &[0x31], RAX, Rm::R(RAX), &[]); // force cmpxchg failure
+    asm.op(&[0xF0], 8, &[0x0F, 0xB1], RBX, Rm::M(RSI, -8), &[]);
+    asm.op(&[], 8, &[0x89], RAX, Rm::R(R13), &[]); // save observed old value before RAX reuse
+    asm.op(&[], 1, &[0x0F, 0x95], 0, Rm::R(RDI), &[]); // setnz immediately
+    asm.op(&[], 8, &[0x87], RBX, Rm::M(RSI, -8), &[]); // xchg (implicitly locked)
+    // Narrow CMPXCHG failure cases save returned AL/AX/EAX before later instructions reuse RAX.
+    asm.mov_imm(RSI, DATA + 0x90);
+    for (size, disp, initial, saved) in [
+        (1, -1, 0x55, R8),
+        (2, -2, 0x1234, R9),
+        (4, -4, 0x1234_5678, R10),
+    ] {
+        asm.mov_imm(RBX, initial);
+        asm.op(
+            &[],
+            size,
+            &[if size == 1 { 0x88 } else { 0x89 }],
+            RBX,
+            Rm::M(RSI, disp),
+            &[],
+        );
+        asm.mov_imm(RAX, 0);
+        asm.op(
+            &[0xF0],
+            size,
+            &[0x0F, if size == 1 { 0xB0 } else { 0xB1 }],
+            RBX,
+            Rm::M(RSI, disp),
+            &[],
+        );
+        asm.op(&[], 1, &[0x0F, 0x95], 0, Rm::R(R14), &[]);
+        asm.op(&[], 8, &[0x89], RAX, Rm::R(saved), &[]);
+    }
+    asm.mov_imm(RSI, DATA + 16);
+    // Aligned CMPXCHG16B, with an unequal expected pair.
+    asm.mov_imm(RAX, 0xdead_beef);
+    asm.mov_imm(RDX, 0x0123_4567);
+    asm.mov_imm(RBX, 0xaaaa_bbbb_cccc_dddd);
+    asm.mov_imm(RCX, 0xeeee_ffff_0000_1111);
+    asm.op(&[0xF0], 8, &[0x0F, 0xC7], 1, Rm::M(RSI, 0), &[]);
+    // Successful CMPXCHG16B at a second aligned pair.
+    asm.mov_imm(RSI, DATA + 0x200);
+    asm.op(&[], 8, &[0x8B], RAX, Rm::M(RSI, 0), &[]);
+    asm.op(&[], 8, &[0x8B], RDX, Rm::M(RSI, 8), &[]);
+    asm.mov_imm(RBX, 0x0102_0304_0506_0708);
+    asm.mov_imm(RCX, 0x1112_1314_1516_1718);
+    asm.op(&[0xF0], 8, &[0x0F, 0xC7], 1, Rm::M(RSI, 0), &[]);
+    asm.op(&[], 1, &[0x0F, 0x94], 0, Rm::R(R11), &[]); // setz immediately
+    // Make PF and ZF both one, then ensure LOCK NOT preserves both for immediate SETcc readers.
+    asm.mov_imm(RAX, 0);
+    asm.op(&[], 8, &[0x39], RAX, Rm::R(RAX), &[]);
+    asm.op(&[0xF0], 8, &[0xF7], 2, Rm::M(RSI, -8), &[]);
+    asm.op(&[], 1, &[0x0F, 0x94], 0, Rm::R(R14), &[]); // setz
+    asm.op(&[], 1, &[0x0F, 0x9A], 0, Rm::R(R15), &[]); // setp
+    asm.hlt();
+    let program = asm.bytes;
+
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        let mut reference = Machine::new(0x2c);
+        let mut turbo = Machine::new(0x2c);
+        reference.code(CODE, &program);
+        turbo.code(CODE, &program);
+        let mut engine =
+            TurboEngine::new_for_vcpu_order(0, order, super::test_arena().expect("test arena"))
+                .expect("turbo engine");
+        let left = run_reference(&mut reference, 256);
+        let right = run_turbo(&mut turbo, &mut engine, 256);
+        assert_eq!(
+            difference(&reference, &turbo, &view(&left), &view(&right)),
+            None,
+            "order {order:?}"
+        );
+        assert_eq!(left.instructions_executed, right.instructions_executed);
+        assert_eq!(
+            reference.state.activity,
+            Some(CpuActivity::Halted),
+            "order {order:?}, reference rip {:#x}, rsi {:#x}, report {left:?} / {right:?}",
+            reference.state.rip,
+            reference.state.gpr[usize::from(RSI)]
+        );
+        if order == super::MemoryOrder::Tso {
+            let words_count = engine.arena.used / std::mem::size_of::<u32>();
+            // SAFETY: the engine owns this mapping and `used` spans initialized words.
+            let words =
+                unsafe { std::slice::from_raw_parts(engine.arena.base as *const u32, words_count) };
+            let swpal_x9_x10_x12 =
+                0x3820_8000 | (3 << 30) | (1 << 23) | (1 << 22) | (10 << 16) | (12 << 5) | 9;
+            assert!(words.contains(&swpal_x9_x10_x12), "missing ordered SWPAL");
+            let ldaddal_x9_x10_x12 =
+                0x3820_0000 | (3 << 30) | (1 << 23) | (1 << 22) | (10 << 16) | (12 << 5) | 9;
+            assert!(
+                words.contains(&ldaddal_x9_x10_x12),
+                "missing ordered LDADDAL"
+            );
+            assert!(
+                words.iter().any(|word| {
+                    (*word & 0x3F00_F000) == (0x3820_3000 & 0x3F00_F000)
+                        && word & (3 << 22) == 3 << 22
+                }),
+                "missing ordered LDSETAL"
+            );
+            assert!(
+                words.iter().any(|word| {
+                    (*word & 0x3F00_F000) == (0x3820_1000 & 0x3F00_F000)
+                        && word & (3 << 22) == 3 << 22
+                }),
+                "missing ordered LDCLRAL"
+            );
+            assert!(
+                words.iter().any(|word| {
+                    (*word & 0x3F00_F000) == (0x3820_2000 & 0x3F00_F000)
+                        && word & (3 << 22) == 3 << 22
+                }),
+                "missing ordered LDEORAL"
+            );
+            let casal_x14_x10_x12 =
+                0x08A0_7C00 | (3 << 30) | (1 << 22) | (1 << 15) | (14 << 16) | (12 << 5) | 10;
+            assert!(words.contains(&casal_x14_x10_x12), "missing ordered CASAL");
+            assert!(words.contains(&0xD503_3BBF), "CMPXCHG16B lacks DMB ISH");
+            assert_eq!(
+                turbo.state.gpr[usize::from(R14)] & 0xff,
+                1,
+                "LOCK NOT clobbered ZF"
+            );
+            assert_eq!(
+                turbo.state.gpr[usize::from(R15)] & 0xff,
+                1,
+                "LOCK NOT clobbered PF"
+            );
+            assert_eq!(
+                turbo.state.gpr[usize::from(R13)],
+                0x8877_6655_4433_2211,
+                "failed CMPXCHG did not load the observed value into RAX"
+            );
+            assert_eq!(
+                turbo.state.gpr[usize::from(R12)] & 0xff,
+                reference.state.gpr[usize::from(R12)] & 0xff
+            );
+            assert_eq!(
+                turbo.state.gpr[usize::from(RDI)] & 0xff,
+                1,
+                "failed CMPXCHG ZF"
+            );
+            assert_eq!(
+                turbo.state.gpr[usize::from(R8)],
+                0x55,
+                "byte CMPXCHG old value"
+            );
+            assert_eq!(
+                turbo.state.gpr[usize::from(R9)],
+                0x1234,
+                "word CMPXCHG old value"
+            );
+            assert_eq!(
+                turbo.state.gpr[usize::from(R10)],
+                0x1234_5678,
+                "dword CMPXCHG old value"
+            );
+            assert_eq!(
+                turbo.state.gpr[usize::from(R11)] & 0xff,
+                1,
+                "CMPXCHG16B success ZF"
+            );
+        }
+    }
+
+    // CMPXCHG must request write permission even when its comparison will fail.
+    let mut fault_program = Asm::new(CODE);
+    fault_program.mov_imm(RSI, READ_ONLY + 0x10);
+    fault_program.mov_imm(RAX, 0);
+    fault_program.mov_imm(RBX, 1);
+    fault_program.op(&[0xF0], 8, &[0x0F, 0xB1], RBX, Rm::M(RSI, 0), &[]);
+    fault_program.hlt();
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        let mut reference = Machine::new(0x2c);
+        let mut turbo = Machine::new(0x2c);
+        reference.code(CODE, &fault_program.bytes);
+        turbo.code(CODE, &fault_program.bytes);
+        let mut engine =
+            TurboEngine::new_for_vcpu_order(0, order, super::test_arena().expect("test arena"))
+                .expect("turbo engine");
+        let left = run_reference(&mut reference, 64);
+        let right = run_turbo(&mut turbo, &mut engine, 64);
+        assert_eq!(
+            difference(&reference, &turbo, &view(&left), &view(&right)),
+            None,
+            "read-only CMPXCHG order {order:?}"
+        );
+        assert!(
+            left.page_fault.is_some(),
+            "CMPXCHG did not fault on write rights"
+        );
+    }
+}
+
+#[test]
+fn tso_locked_casal_fallback_matrix_matches_general_step() {
+    let operations: [(&str, u8, Option<u8>, bool); 9] = [
+        ("OR", 0x09, None, false),
+        ("AND", 0x21, None, false),
+        ("XOR", 0x31, None, false),
+        ("SUB", 0x29, None, false),
+        ("INC", 0xFF, Some(0), true),
+        ("DEC", 0xFF, Some(1), true),
+        ("NEG", 0xF7, Some(3), false),
+        ("ADC", 0x11, None, true),
+        ("SBB", 0x19, None, true),
+    ];
+    for (name, opcode, group, carry) in operations {
+        let mut asm = Asm::new(CODE);
+        asm.mov_imm(RSI, DATA + 0x48);
+        asm.mov_imm(RBX, 0x1234_5678_9abc_def0);
+        if carry {
+            asm.raw(&[0xF9]); // stc; INC/DEC must preserve CF, ADC/SBB must consume it.
+        }
+        if let Some(group) = group {
+            asm.op(&[0xF0], 8, &[opcode], group, Rm::M(RSI, -8), &[]);
+        } else {
+            asm.op(&[0xF0], 8, &[opcode], RBX, Rm::M(RSI, -8), &[]);
+        }
+        // This per-operation program retains separate parity, carry and zero observations, so no
+        // later LOCK instruction can hide one of the operation's flags.
+        for (condition, destination) in [(0x9A, R8), (0x92, R9), (0x94, R10)] {
+            asm.op(&[], 1, &[0x0F, condition], 0, Rm::R(destination), &[]);
+        }
+        asm.hlt();
+        let program = asm.bytes;
+
+        for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+            let mut reference = Machine::new(0x2c);
+            let mut turbo = Machine::new(0x2c);
+            reference.code(CODE, &program);
+            turbo.code(CODE, &program);
+            let mut engine =
+                TurboEngine::new_for_vcpu_order(0, order, super::test_arena().expect("test arena"))
+                    .expect("turbo engine");
+            let left = run_reference(&mut reference, 64);
+            let right = run_turbo(&mut turbo, &mut engine, 64);
+            assert_eq!(
+                difference(&reference, &turbo, &view(&left), &view(&right)),
+                None,
+                "{name}, order {order:?}"
+            );
+            assert_eq!(left.instructions_executed, right.instructions_executed);
+            assert_eq!(reference.state.activity, Some(CpuActivity::Halted));
+            if order == super::MemoryOrder::Tso {
+                assert!(
+                    engine.stats.compiled_instructions > 0,
+                    "{name} was not compiled"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn tso_narrow_locked_atomic_results_survive_and_match_general_step() {
+    let compare = |program: &[u8], order: super::MemoryOrder, case: &str, address: u64| {
+        let mut reference = Machine::new(0x2c);
+        let mut turbo = Machine::new(0x2c);
+        let initial = get_qword(&reference.bus, address);
+        reference.code(CODE, program);
+        turbo.code(CODE, program);
+        let mut engine =
+            TurboEngine::new_for_vcpu_order(0, order, super::test_arena().expect("test arena"))
+                .expect("turbo engine");
+        let left = run_reference(&mut reference, 64);
+        let right = run_turbo(&mut turbo, &mut engine, 64);
+        assert_eq!(
+            difference(&reference, &turbo, &view(&left), &view(&right)),
+            None,
+            "{case}, order {order:?}"
+        );
+        assert_eq!(left.instructions_executed, right.instructions_executed);
+        assert_eq!(reference.state.activity, Some(CpuActivity::Halted));
+        (reference.state.gpr, turbo.state.gpr, initial)
+    };
+
+    for (size, displacement) in [(1, -1), (2, -2), (4, -4)] {
+        for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+            let address = DATA + 0x90 - u64::from(size);
+            let mut xadd = Asm::new(CODE);
+            xadd.mov_imm(RSI, DATA + 0x90);
+            xadd.mov_imm(RBX, 0x1020_3040_5060_7080);
+            xadd.op(
+                &[0xF0],
+                size,
+                &[0x0F, if size == 1 { 0xC0 } else { 0xC1 }],
+                RBX,
+                Rm::M(RSI, displacement),
+                &[],
+            );
+            xadd.op(&[], 8, &[0x89], RBX, Rm::R(R8), &[]);
+            xadd.hlt();
+            let (gpr, _, old) = compare(&xadd.bytes, order, &format!("XADD {size} bytes"), address);
+            let mask = (1u64 << (size * 8)) - 1;
+            let source = 0x1020_3040_5060_7080u64;
+            let expected = if size == 4 {
+                old & mask
+            } else {
+                (source & !mask) | (old & mask)
+            };
+            assert_eq!(
+                gpr[usize::from(R8)],
+                expected,
+                "XADD source result for {size}"
+            );
+
+            let mut xchg = Asm::new(CODE);
+            xchg.mov_imm(RSI, DATA + 0x90);
+            xchg.mov_imm(RBX, 0x8877_6655_4433_2211);
+            xchg.op(
+                &[],
+                size,
+                &[if size == 1 { 0x86 } else { 0x87 }],
+                RBX,
+                Rm::M(RSI, displacement),
+                &[],
+            );
+            xchg.op(&[], 8, &[0x89], RBX, Rm::R(R8), &[]);
+            xchg.hlt();
+            let (gpr, _, old) = compare(&xchg.bytes, order, &format!("XCHG {size} bytes"), address);
+            let source = 0x8877_6655_4433_2211u64;
+            let expected = if size == 4 {
+                old & mask
+            } else {
+                (source & !mask) | (old & mask)
+            };
+            assert_eq!(
+                gpr[usize::from(R8)],
+                expected,
+                "XCHG register result for {size}"
+            );
+
+            let mut cmpxchg = Asm::new(CODE);
+            cmpxchg.mov_imm(RSI, DATA + 0x90);
+            cmpxchg.mov_imm(RBX, 0x55aa_1234);
+            cmpxchg.op(
+                &[],
+                size,
+                &[if size == 1 { 0x88 } else { 0x89 }],
+                RBX,
+                Rm::M(RSI, displacement),
+                &[],
+            );
+            cmpxchg.mov_imm(RAX, 0);
+            cmpxchg.mov_imm(RBX, 0x1122_3344);
+            cmpxchg.op(
+                &[0xF0],
+                size,
+                &[0x0F, if size == 1 { 0xB0 } else { 0xB1 }],
+                RBX,
+                Rm::M(RSI, displacement),
+                &[],
+            );
+            cmpxchg.op(&[], 1, &[0x0F, 0x95], 0, Rm::R(R9), &[]);
+            cmpxchg.op(&[], 8, &[0x89], RAX, Rm::R(R8), &[]);
+            cmpxchg.hlt();
+            let (expected, _, _) = compare(
+                &cmpxchg.bytes,
+                order,
+                &format!("CMPXCHG {size} bytes"),
+                address,
+            );
+            let old = match size {
+                1 => 0x34,
+                2 => 0x1234,
+                _ => 0x55aa_1234,
+            };
+            assert_eq!(
+                expected[usize::from(R8)],
+                old,
+                "CMPXCHG old value for {size}"
+            );
+            // `R9` is a guest register and the comparison failed, so SETNZ is one.
+            assert_eq!(
+                expected[usize::from(R9)] & 0xff,
+                1,
+                "CMPXCHG failure for {size}"
+            );
+        }
+    }
+}
+
+#[test]
+fn warmed_tso_unaligned_scalar_accesses_preserve_flags_and_match_general_step() {
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RSI, DATA + 15); // 16-byte boundary; every 2/4/8-byte access is unaligned.
+    asm.mov_imm(RAX, 0x1234_5678_9abc_def0);
+    let cmp = |asm: &mut Asm| {
+        asm.op(&[], 8, &[0x39], RAX, Rm::R(RAX), &[]); // cmp rax, rax: ZF=1
+    };
+    let setcc = |cc: u8, dst: u8, asm: &mut Asm| {
+        asm.op(&[], 1, &[0x0f, cc], 0, Rm::R(dst), &[]);
+    };
+    // Each memory operation is followed immediately by SETcc to consume the live guest ZF.
+    cmp(&mut asm);
+    asm.op(&[], 2, &[0x8b], RCX, Rm::M(RSI, 0), &[]); // mov cx, word [rsi]
+    setcc(0x95, 8, &mut asm); // setnz r8b => 0
+    cmp(&mut asm);
+    asm.op(&[], 2, &[0x89], RAX, Rm::M(RSI, 0), &[]); // mov word [rsi], ax
+    setcc(0x94, 9, &mut asm); // setz r9b => 1
+    cmp(&mut asm);
+    asm.op(&[], 4, &[0x8b], RCX, Rm::M(RSI, 0), &[]); // mov ecx, [rsi]
+    setcc(0x95, R10, &mut asm); // setnz r10b => 0
+    cmp(&mut asm);
+    asm.op(&[], 4, &[0x89], RCX, Rm::M(RSI, 0), &[]); // mov [rsi], ecx
+    setcc(0x94, R11, &mut asm); // setz r11b => 1
+    cmp(&mut asm);
+    asm.op(&[], 8, &[0x8b], RCX, Rm::M(RSI, 0), &[]); // mov rcx, [rsi]
+    setcc(0x95, R12, &mut asm); // setnz r12b => 0
+    cmp(&mut asm);
+    asm.op(&[], 8, &[0x89], RCX, Rm::M(RSI, 0), &[]); // mov [rsi], rcx
+    setcc(0x94, R13, &mut asm); // setz r13b => 1
+    asm.hlt();
+    let program = asm.bytes;
+
+    let mut reference = Machine::new(0x2c);
+    let mut turbo = Machine::new(0x2c);
+    reference.code(CODE, &program);
+    turbo.code(CODE, &program);
+    let mut engine = TurboEngine::new_for_vcpu_order(
+        0,
+        super::MemoryOrder::Tso,
+        super::test_arena().expect("test arena"),
+    )
+    .expect("turbo engine");
+
+    // The first pass populates code and data translations; the second executes the same TSO
+    // block with warmed code and TLB entries.
+    let mut warm_counts = None;
+    for pass in 0..2 {
+        let left = run_reference(&mut reference, 128);
+        let right = run_turbo(&mut turbo, &mut engine, 128);
+        assert_eq!(
+            reference.state.activity,
+            Some(CpuActivity::Halted),
+            "reference pass {pass} retired {} and stopped at {:#x}",
+            left.instructions_executed,
+            reference.state.rip
+        );
+        assert_eq!(
+            difference(&reference, &turbo, &view(&left), &view(&right)),
+            None,
+            "pass {pass}"
+        );
+        assert_eq!(left.instructions_executed, right.instructions_executed);
+        carry(&mut reference, &left);
+        carry(&mut turbo, &right);
+        if pass == 0 {
+            assert!(engine.stats.compiled_instructions > 0);
+            assert!(engine.stats.tlb_fills > 0);
+            warm_counts = Some((engine.stats.compiled_instructions, engine.stats.tlb_fills));
+            reference.state.rip = CODE;
+            turbo.state.rip = CODE;
+            reference.state.activity = Some(CpuActivity::Running);
+            turbo.state.activity = Some(CpuActivity::Running);
+        } else {
+            assert_eq!(
+                (engine.stats.compiled_instructions, engine.stats.tlb_fills),
+                warm_counts.unwrap(),
+                "second pass should reuse the compiled TSO block and warmed translations"
+            );
+        }
+    }
+    for (register, expected) in [(8, 0), (9, 1), (10, 0), (11, 1), (12, 0), (13, 1)] {
+        assert_eq!(
+            turbo.state.gpr[register] & 0xff,
+            expected,
+            "r{register}b; all gprs {:x?}",
+            &turbo.state.gpr
+        );
     }
 }
 
@@ -1235,6 +2042,8 @@ struct Case<'a> {
     fresh: bool,
     /// ADR-0023 slice C5a: the machines are [`Machine::user`] ones.
     user: bool,
+    /// The code-generation memory order under test.
+    memory_order: super::MemoryOrder,
 }
 
 impl<'a> Case<'a> {
@@ -1249,6 +2058,7 @@ impl<'a> Case<'a> {
             between: None,
             fresh: false,
             user: false,
+            memory_order: super::MemoryOrder::Relaxed,
         }
     }
 
@@ -1261,6 +2071,26 @@ impl<'a> Case<'a> {
     fn user(mut self) -> Self {
         self.user = true;
         self
+    }
+
+    fn memory_order(mut self, order: super::MemoryOrder) -> Self {
+        self.memory_order = order;
+        self
+    }
+
+    fn with_order(&self, order: super::MemoryOrder) -> Self {
+        Self {
+            name: format!("{} ({order:?})", self.name),
+            seed: self.seed,
+            prepare: self.prepare,
+            program: self.program.clone(),
+            budget: self.budget,
+            calls: self.calls,
+            between: self.between,
+            fresh: self.fresh,
+            user: self.user,
+            memory_order: order,
+        }
     }
 
     /// A machine of the case before `prepare`.
@@ -1321,6 +2151,7 @@ impl<'a> Case<'a> {
                 between: None,
                 fresh: self.fresh,
                 user: self.user,
+                memory_order: self.memory_order,
             };
             match case.run_once() {
                 Ok(outcome) => {
@@ -1374,9 +2205,9 @@ impl<'a> Case<'a> {
         (self.prepare)(&mut turbo);
         let initial = reference.state.clone();
         let mut engine = if self.fresh {
-            Engine::fresh()
+            Engine::fresh(&turbo, self.memory_order)
         } else {
-            Engine::take(&turbo)
+            Engine::take_order(&turbo, self.memory_order)
         };
         let mut last = None;
         let mut retired = 0;
@@ -1429,6 +2260,13 @@ impl<'a> Case<'a> {
             Err(message) => panic!("turbo mismatch: {message}"),
         }
     }
+
+    fn check_both_orders(&self) -> (Outcome, Outcome) {
+        (
+            self.with_order(super::MemoryOrder::Relaxed).check(),
+            self.with_order(super::MemoryOrder::Tso).check(),
+        )
+    }
 }
 
 // ---- the encoder ---------------------------------------------------------------------------------
@@ -1442,6 +2280,7 @@ const RBP: u8 = 5;
 const RSI: u8 = 6;
 const RDI: u8 = 7;
 const R8: u8 = 8;
+const R9: u8 = 9;
 const R10: u8 = 10;
 const R11: u8 = 11;
 const R12: u8 = 12;
@@ -3927,6 +4766,24 @@ fn run_program(
     program: &[u8],
     budget: u64,
 ) -> Result<Outcome, String> {
+    run_program_at_order(
+        name,
+        seed,
+        rip,
+        program,
+        budget,
+        super::MemoryOrder::Relaxed,
+    )
+}
+
+fn run_program_at_order(
+    name: &str,
+    seed: u64,
+    rip: u64,
+    program: &[u8],
+    budget: u64,
+    order: super::MemoryOrder,
+) -> Result<Outcome, String> {
     let prepare = |machine: &mut Machine| {
         machine.code(CODE + (rip & 0x7FFF), program);
         machine.state.rip = rip;
@@ -3937,6 +4794,7 @@ fn run_program(
     Case::new(name, seed, &prepare)
         .program(program)
         .budget(budget)
+        .memory_order(order)
         .run()
 }
 
@@ -3950,7 +4808,25 @@ fn run_program_user(
     program: &[u8],
     budget: u64,
 ) -> Result<Outcome, String> {
-    run_program_user_iopl(name, seed, rip, program, budget, 0)
+    run_program_user_at_order(
+        name,
+        seed,
+        rip,
+        program,
+        budget,
+        super::MemoryOrder::Relaxed,
+    )
+}
+
+fn run_program_user_at_order(
+    name: &str,
+    seed: u64,
+    rip: u64,
+    program: &[u8],
+    budget: u64,
+    order: super::MemoryOrder,
+) -> Result<Outcome, String> {
+    run_program_user_iopl_at_order(name, seed, rip, program, budget, 0, order)
 }
 
 /// ADR-0023 slice C5b: [`run_program_user`] with RFLAGS.IOPL = `iopl`.
@@ -3961,6 +4837,26 @@ fn run_program_user_iopl(
     program: &[u8],
     budget: u64,
     iopl: u64,
+) -> Result<Outcome, String> {
+    run_program_user_iopl_at_order(
+        name,
+        seed,
+        rip,
+        program,
+        budget,
+        iopl,
+        super::MemoryOrder::Relaxed,
+    )
+}
+
+fn run_program_user_iopl_at_order(
+    name: &str,
+    seed: u64,
+    rip: u64,
+    program: &[u8],
+    budget: u64,
+    iopl: u64,
+    order: super::MemoryOrder,
 ) -> Result<Outcome, String> {
     let prepare = |machine: &mut Machine| {
         machine.code(CODE + (rip & 0x7FFF), program);
@@ -3973,6 +4869,7 @@ fn run_program_user_iopl(
         .user()
         .program(program)
         .budget(budget)
+        .memory_order(order)
         .run()
 }
 
@@ -4050,6 +4947,15 @@ fn check_templates_user(names: &[&str], seeds: u64, slow: &[&str]) {
     check_templates_at(names, seeds, slow, true);
 }
 
+pub(super) fn check_templates_user_at(
+    names: &[&str],
+    seeds: u64,
+    slow: &[&str],
+    order: super::MemoryOrder,
+) {
+    check_templates_at_order(names, seeds, slow, true, order);
+}
+
 /// The template variants with a CPL0 template and none at CPL3 (slice C5b-1, item 4: the forms of
 /// class other than `Neutral` — `CLI`, `STI`, `INVLPG` of `misc`, `rdtsc` — and the REP forms of
 /// `od_isa::execute::cpl3_rep_string_form`: `F3 A4`, `F3 A5`, `F3 AA`, `F3 AB`, `F3 48 AB` of `rep`,
@@ -4063,6 +4969,16 @@ const CPL3_EXCLUDED: &[&str] = &[
 ];
 
 fn check_templates_at(names: &[&str], seeds: u64, slow: &[&str], user: bool) {
+    check_templates_at_order(names, seeds, slow, user, super::MemoryOrder::Relaxed);
+}
+
+fn check_templates_at_order(
+    names: &[&str],
+    seeds: u64,
+    slow: &[&str],
+    user: bool,
+    order: super::MemoryOrder,
+) {
     let mut failures = Vec::new();
     let mut never_generated = Vec::new();
     // At CPL3: whether any run of the families retired a CPL3 instruction in generated code (also
@@ -4078,9 +4994,11 @@ fn check_templates_at(names: &[&str], seeds: u64, slow: &[&str], user: bool) {
                 let case = format!("{name} {variant}");
                 let result = if user {
                     let iopl = if index % 2 == 1 { 3 } else { 0 };
-                    run_program_user_iopl(&case, seed, CODE, &program, 100_000, iopl)
+                    run_program_user_iopl_at_order(
+                        &case, seed, CODE, &program, 100_000, iopl, order,
+                    )
                 } else {
-                    run_program(&case, seed, CODE, &program, 100_000)
+                    run_program_at_order(&case, seed, CODE, &program, 100_000, order)
                 };
                 match result {
                     // At CPL3: to the `#GP(0)` of the final HLT, whose handler HLT ends the call,
@@ -4155,6 +5073,10 @@ fn shifts_and_rotates_match_the_general_step() {
 /// undefined, as `flag_effects_for_count` says, and not read). At CPL0, or with `user` on the CPL3
 /// machine (the final `HLT` is `#GP(0)`, its handler's `HLT` the second general step).
 fn high_byte_shift_by_cl_cases(user: bool) {
+    high_byte_shift_by_cl_cases_at_order(user, super::MemoryOrder::Relaxed);
+}
+
+pub(super) fn high_byte_shift_by_cl_cases_at_order(user: bool, order: super::MemoryOrder) {
     let mut failures = Vec::new();
     for kind in [4u8, 5, 7] {
         for reg in 4..8u8 {
@@ -4178,9 +5100,9 @@ fn high_byte_shift_by_cl_cases(user: bool) {
                 asm.hlt();
                 let name = format!("shift {kind} r8 high {reg} by {count:#x}, user {user}");
                 let result = if user {
-                    run_program_user(&name, seed, CODE, &asm.bytes, 1_000)
+                    run_program_user_at_order(&name, seed, CODE, &asm.bytes, 1_000, order)
                 } else {
-                    run_program(&name, seed, CODE, &asm.bytes, 1_000)
+                    run_program_at_order(&name, seed, CODE, &asm.bytes, 1_000, order)
                 };
                 match result {
                     Ok(outcome) => {
@@ -4210,15 +5132,19 @@ fn narrow_shifts_by_cl_of_the_high_byte_registers_match_the_general_step() {
 /// (their definedness is applied at run time, so a budget exit after them must not apply the
 /// composition before them again); at CPL0 or (`user`) on the CPL3 machine.
 fn every_budget_with_shifts_by_cl(user: bool) {
+    every_budget_with_shifts_by_cl_at_order(user, super::MemoryOrder::Relaxed);
+}
+
+pub(super) fn every_budget_with_shifts_by_cl_at_order(user: bool, order: super::MemoryOrder) {
     let pool: Vec<&Template> = ["alu_rr", "mov", "shift_cl", "shift_imm", "setcc"]
         .iter()
         .map(|name| template(name))
         .collect();
     let run = |name: &str, seed: u64, program: &[u8], budget: u64| {
         if user {
-            run_program_user(name, seed, CODE, program, budget)
+            run_program_user_at_order(name, seed, CODE, program, budget, order)
         } else {
-            run_program(name, seed, CODE, program, budget)
+            run_program_at_order(name, seed, CODE, program, budget, order)
         }
     };
     let mut failures = Vec::new();
@@ -4252,6 +5178,13 @@ fn every_budget_inside_a_block_with_shifts_by_cl_matches_the_general_step() {
 /// AH included) with counts 0, 1 and 5: the composition before the form is applied before the
 /// definedness the form decides at run time; in generated code. At CPL0 or (`user`) at CPL3.
 fn definedness_before_a_shift_by_cl_cases(user: bool) {
+    definedness_before_a_shift_by_cl_cases_at_order(user, super::MemoryOrder::Relaxed);
+}
+
+pub(super) fn definedness_before_a_shift_by_cl_cases_at_order(
+    user: bool,
+    order: super::MemoryOrder,
+) {
     let forms: [(&str, &[u8]); 6] = [
         ("rol edx, cl", &[0xD3, 0xC2]),
         ("ror rax, cl", &[0x48, 0xD3, 0xC8]),
@@ -4271,9 +5204,9 @@ fn definedness_before_a_shift_by_cl_cases(user: bool) {
             let name = format!("xor; {form} by {count}, user {user}");
             let seed = index as u64 * 8 + u64::from(count);
             let result = if user {
-                run_program_user(&name, seed, CODE, &asm.bytes, 1_000)
+                run_program_user_at_order(&name, seed, CODE, &asm.bytes, 1_000, order)
             } else {
-                run_program(&name, seed, CODE, &asm.bytes, 1_000)
+                run_program_at_order(&name, seed, CODE, &asm.bytes, 1_000, order)
             };
             match result {
                 Ok(outcome) => {
@@ -4477,6 +5410,10 @@ fn sse_forms_with_the_gate_closed_match_the_general_step() {
 /// The cases of [`sse_forms_with_the_gate_closed_match_the_general_step`], with `user` on the CPL3
 /// machine (ADR-0023 slice C5b; "without an IDT" clears its IDTR).
 fn sse_gate_closed_cases(user: bool) {
+    sse_gate_closed_cases_at_order(user, super::MemoryOrder::Relaxed);
+}
+
+pub(super) fn sse_gate_closed_cases_at_order(user: bool, order: super::MemoryOrder) {
     // S7-32 J1a (review A1): the families of the gate, every variant (of the immediate shifts each
     // kind once, count 1) as a program of its own, "variant; HLT": with the gate closed the run
     // ends at its first SSE instruction, so in one program of all variants only the first one
@@ -4553,6 +5490,7 @@ fn sse_gate_closed_cases(user: bool) {
                     &prepare,
                 );
                 if user { case.user() } else { case }
+                    .memory_order(order)
                     .program(program)
                     .check();
             }
@@ -4572,6 +5510,10 @@ fn sse_access_edges_match_the_general_step() {
 /// The cases of [`sse_access_edges_match_the_general_step`], with `user` on the CPL3 machine and
 /// the supervisor page too (ADR-0023 slice C5b: `fill128` takes the rights of the CPL3 context).
 fn sse_access_edge_cases(user: bool) {
+    sse_access_edge_cases_at_order(user, super::MemoryOrder::Relaxed);
+}
+
+pub(super) fn sse_access_edge_cases_at_order(user: bool, order: super::MemoryOrder) {
     let mut cases: Vec<(String, Vec<u8>)> = Vec::new();
     let mut add = |name: &str, build: &dyn Fn(&mut Asm)| {
         let mut asm = Asm::new(CODE);
@@ -4759,6 +5701,7 @@ fn sse_access_edge_cases(user: bool) {
             };
             let case = Case::new(format!("sse edge: {name}, idt {with_idt}"), 1, &prepare);
             let outcome = if user { case.user() } else { case }
+                .memory_order(order)
                 .program(program)
                 .check();
             in_code += outcome.stats.cpl3_retired;
@@ -4873,6 +5816,10 @@ fn lock_family_edges_match_the_general_step() {
 /// The cases of [`lock_family_edges_match_the_general_step`]; with `user` on the CPL3 machine
 /// (and the supervisor page).
 pub(super) fn lock_family_edge_cases(user: bool) {
+    lock_family_edge_cases_at_order(user, super::MemoryOrder::Relaxed);
+}
+
+pub(super) fn lock_family_edge_cases_at_order(user: bool, order: super::MemoryOrder) {
     type Build = fn(&mut Asm);
     let forms: [(&str, Build); 9] = [
         ("lock bts dword, 7", |asm| {
@@ -4934,6 +5881,10 @@ pub(super) fn lock_family_edge_cases(user: bool) {
             // aligned operand).
             let generated = matches!(place, "misaligned" | "aligned to 8" | "aligned to 16")
                 && (!form.starts_with("cmpxchg16b") || place == "aligned to 16");
+            let tso_split_lock = order == super::MemoryOrder::Tso
+                && place == "misaligned"
+                && !form.contains("byte")
+                && !form.starts_with("cmpxchg16b");
             let mut asm = Asm::new(CODE);
             asm.mov_imm(RDI, address);
             asm.raw(&filler(R10));
@@ -4957,13 +5908,25 @@ pub(super) fn lock_family_edge_cases(user: bool) {
                     &prepare,
                 );
                 let outcome = if user { case.user() } else { case }
+                    .memory_order(order)
                     .program(&program)
                     .check();
-                if generated {
+                if generated && !tso_split_lock {
                     let steps = if with_idt { in_code_steps } else { 1 };
                     assert!(
                         outcome.stats.general_steps <= steps,
                         "{form} at {place}, idt {with_idt}: not in generated code ({:?})",
+                        outcome.stats
+                    );
+                }
+                if tso_split_lock {
+                    // The TSO emitter exits before an unaligned locked operation, then the
+                    // general split-LOCK gate executes it. Differential state/report parity above
+                    // still verifies the fallback's architectural result.
+                    let generated_only_steps = if with_idt { in_code_steps } else { 1 };
+                    assert!(
+                        outcome.stats.general_steps > generated_only_steps,
+                        "{form} at {place}, idt {with_idt}: TSO did not take the split-LOCK fallback ({:?})",
                         outcome.stats
                     );
                 }
@@ -5020,6 +5983,7 @@ pub(super) fn lock_family_edge_cases(user: bool) {
                     &prepare,
                 );
                 let outcome = if user { case.user() } else { case }
+                    .memory_order(order)
                     .program(&program)
                     .check();
                 if offset > 0 {
@@ -5040,27 +6004,35 @@ pub(super) fn lock_family_edge_cases(user: bool) {
 /// code and match the general step.
 #[test]
 fn lock_bit_strings_with_negative_offsets_run_in_generated_code() {
-    for size in [2u8, 4, 8] {
-        for (opcode, kind) in [(0xAB, "bts"), (0xB3, "btr"), (0xBB, "btc")] {
-            for offset in [-1i64, -9, -17, -33, -65, -129, -1000] {
-                let mut asm = Asm::new(CODE);
-                asm.mov_imm(RCX, offset as u64);
-                asm.op(&[0xF0], size, &[0x0F, opcode], RCX, Rm::M(RBX, 0x200), &[]);
-                asm.raw(&filler(RAX));
-                asm.hlt();
-                let program = asm.bytes;
-                let prepare = |machine: &mut Machine| {
-                    machine.code(CODE, &program);
-                    randomize(machine, &mut Rng::new(16));
-                };
-                let name = format!("lock {kind} m{}, offset {offset}", 8 * u32::from(size));
-                let outcome = Case::new(&name, 1, &prepare).program(&program).check();
-                assert_eq!(outcome.report.exit, "Run(Halted)", "{name}");
-                assert!(
-                    outcome.stats.general_steps <= 1,
-                    "{name}: not in generated code ({:?})",
-                    outcome.stats
-                );
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        for size in [2u8, 4, 8] {
+            for (opcode, kind) in [(0xAB, "bts"), (0xB3, "btr"), (0xBB, "btc")] {
+                for offset in [-1i64, -9, -17, -33, -65, -129, -1000] {
+                    let mut asm = Asm::new(CODE);
+                    asm.mov_imm(RCX, offset as u64);
+                    asm.op(&[0xF0], size, &[0x0F, opcode], RCX, Rm::M(RBX, 0x200), &[]);
+                    asm.raw(&filler(RAX));
+                    asm.hlt();
+                    let program = asm.bytes;
+                    let prepare = |machine: &mut Machine| {
+                        machine.code(CODE, &program);
+                        randomize(machine, &mut Rng::new(16));
+                    };
+                    let name = format!(
+                        "lock {kind} m{}, offset {offset}, {order:?}",
+                        8 * u32::from(size)
+                    );
+                    let outcome = Case::new(&name, 1, &prepare)
+                        .memory_order(order)
+                        .program(&program)
+                        .check();
+                    assert_eq!(outcome.report.exit, "Run(Halted)", "{name}");
+                    assert!(
+                        outcome.stats.general_steps <= 1,
+                        "{name}: not in generated code ({:?})",
+                        outcome.stats
+                    );
+                }
             }
         }
     }
@@ -5207,17 +6179,26 @@ fn exceptions_after_generated_code_match_the_general_step() {
 /// (they cross into the next pages), every fourth through the high alias; run to the end and with
 /// a budget that ends in the middle.
 fn check_sequences(pool: &[&Template], seeds: std::ops::Range<u64>) {
-    check_sequences_at(pool, seeds, false);
+    check_sequences_at_order(pool, seeds, false, super::MemoryOrder::Relaxed);
 }
 
 /// ADR-0023 slice C5b: [`check_sequences`] with `user` on the CPL3 machine (IOPL 3 for odd seeds,
 /// 0 for even ones, as [`check_templates_user`]).
 fn check_sequences_at(pool: &[&Template], seeds: std::ops::Range<u64>, user: bool) {
+    check_sequences_at_order(pool, seeds, user, super::MemoryOrder::Relaxed);
+}
+
+pub(super) fn check_sequences_at_order(
+    pool: &[&Template],
+    seeds: std::ops::Range<u64>,
+    user: bool,
+    order: super::MemoryOrder,
+) {
     let run = |name: &str, seed: u64, rip: u64, program: &[u8], budget: u64| {
         if user {
-            run_program_user_iopl(name, seed, rip, program, budget, (seed % 2) * 3)
+            run_program_user_iopl_at_order(name, seed, rip, program, budget, (seed % 2) * 3, order)
         } else {
-            run_program(name, seed, rip, program, budget)
+            run_program_at_order(name, seed, rip, program, budget, order)
         }
     };
     let mut failures = Vec::new();
@@ -6166,6 +7147,104 @@ fn rdtsc_with_the_fast_transition_counts_the_refusals_like_the_general_step() {
     }
 }
 
+/// M1c-6: a scheduler stop at the RDTSC boundary leaves the run for the loop to exit. The helper
+/// must not read the clock or extend the current quantum after the peer has requested a stop.
+#[test]
+fn rdtsc_helper_does_not_extend_a_stopped_run() {
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+    let machine = Machine::new(1);
+    let mut engine = Engine::take(&machine);
+    let stop = AtomicU8::new(1);
+    let rdtsc_calls = Arc::new(AtomicUsize::new(0));
+    let rdtsc_calls_for_source = Arc::clone(&rdtsc_calls);
+    let mut source: Box<dyn FnMut() -> u64> = Box::new(move || {
+        rdtsc_calls_for_source.fetch_add(1, Ordering::Relaxed);
+        0x1234_5678_9ABC_DEF0
+    });
+    let fast_calls = Arc::new(AtomicUsize::new(0));
+    let fast_calls_for_hook = Arc::clone(&fast_calls);
+    let mut fast: Box<
+        dyn FnMut(
+            super::FastQuantumEnd,
+            Option<&dyn crate::irq_source::BoardIrqSource>,
+        ) -> Option<super::FastQuantumStart>,
+    > = Box::new(move |_, _| {
+        fast_calls_for_hook.fetch_add(1, Ordering::Relaxed);
+        Some(super::FastQuantumStart {
+            budget: 23,
+            cut_by_deadline: false,
+            fresh_source: false,
+            tsc: 0xCAFE,
+        })
+    });
+    let mut quantum_base = 0;
+    let mut instruction_budget = 10;
+    let mut env = super::RunEnv {
+        ram: machine.bus.physical_memory(),
+        paging: crate::page_walk::Long64ProbeConfig::new(
+            0x8000_0033,
+            machine.cr3,
+            1 << 5,
+            (1 << 8) | (1 << 10) | (1 << 11),
+        )
+        .unwrap(),
+        context: context(),
+        engine: engine.get(),
+        rdtsc: Some(&mut *source),
+        fast: Some(&mut *fast),
+        irq: None,
+        executed_at_start: 0,
+        quantum_base: &mut quantum_base,
+        instruction_budget: &mut instruction_budget,
+        cpl: 0,
+        mode: super::CodeMode::Supervisor,
+        tick: None,
+        tsc_next: None,
+        fp: None,
+        mmio: None,
+        cr8: None,
+        native_stop: Some(&stop),
+        kick_peer: None,
+    };
+    // The helper only uses the live RunEnv pointer and these context fields before honoring stop.
+    // SAFETY: all-zero is valid for the integer and nullable raw-pointer fields of TurboCtx.
+    let mut ctx: super::TurboCtx = unsafe { std::mem::zeroed() };
+    ctx.env = (&mut env as *mut super::RunEnv<'_>).cast();
+    ctx.seg_start = 1;
+    ctx.run_retired = 0;
+    let mut state = LongModeState::default();
+    state.rip = CODE + 0x40;
+    state.gpr[Register::Rax as usize] = 0x1111;
+    state.gpr[Register::Rdx as usize] = 0x2222;
+    let before_state = state.clone();
+    let before_ctx = (ctx.seg_start, ctx.run_retired, ctx.masked, env.tsc_next);
+    let before_stats = (
+        engine.get().stats.rdtsc_calls,
+        engine.get().stats.fast_transitions,
+    );
+
+    // SAFETY: ctx points to the live RunEnv; state, callbacks, and engine all outlive the call.
+    let result = unsafe { super::rdtsc_helper(&mut ctx, &mut state, CODE + 0x40, 1) };
+
+    assert_eq!(result, -1, "the set loop must handle the stopped boundary");
+    assert_eq!(rdtsc_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(fast_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(state, before_state);
+    assert_eq!((quantum_base, instruction_budget), (0, 10));
+    assert_eq!(
+        (ctx.seg_start, ctx.run_retired, ctx.masked, env.tsc_next),
+        before_ctx
+    );
+    assert_eq!(
+        (
+            engine.get().stats.rdtsc_calls,
+            engine.get().stats.fast_transitions
+        ),
+        before_stats
+    );
+}
+
 /// A random sequence on a new engine and on one reset from the pool: both agree with the general
 /// step, and the engine did the same work (a gap in `TurboEngine::reset` would show).
 #[test]
@@ -6411,6 +7490,94 @@ fn rep_movs_inside_one_2m_page_keeps_the_dirty_bit_of_its_pde() {
     assert!(outcome.stats.rep_calls > 0, "{:?}", outcome.stats);
 }
 
+/// REP's temporary walks use a leaf table outside the code lookup's watched path. After one
+/// interleaved MOVSB call, rewriting its destination PTE must be observed by the next REP call
+/// without retaining a leaf watch for the temporary table.
+#[test]
+fn rep_interleaved_temporary_walk_observes_a_rewritten_destination_pte() {
+    const TEMP_LINEAR: u64 = 0x0040_0000;
+    const TEMP_PT: u64 = 0xA000;
+    const SOURCE_PHYS: u64 = 0x50000;
+    const FIRST_DEST_PHYS: u64 = 0x51000;
+    const SECOND_DEST_PHYS: u64 = 0x52000;
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RSI, TEMP_LINEAR);
+    asm.mov_imm(RDI, TEMP_LINEAR + 0x1000);
+    asm.mov_imm(RCX, 4);
+    asm.raw(&[0xF3, 0xA4]); // rep movsb
+    asm.hlt();
+    let program = asm.bytes.clone();
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &program);
+        put_qword(&machine.bus, PD_A + 2 * 8, TEMP_PT | P | RW);
+        put_qword(&machine.bus, TEMP_PT, SOURCE_PHYS | P | RW | NX);
+        put_qword(&machine.bus, TEMP_PT + 8, FIRST_DEST_PHYS | P | RW | NX);
+        put(&machine.bus, SOURCE_PHYS, &[0x21, 0x43, 0x65, 0x87]);
+        put(&machine.bus, FIRST_DEST_PHYS, &[0; 4]);
+        put(&machine.bus, SECOND_DEST_PHYS, &[0; 4]);
+    };
+    let between = |machine: &mut Machine, call: usize| {
+        if call == 1 {
+            put_qword(&machine.bus, TEMP_PT + 8, SECOND_DEST_PHYS | P | RW | NX);
+        }
+        machine.state.rip = CODE;
+        machine.state.activity = Some(CpuActivity::Running);
+    };
+    let (relaxed, tso) = Case::new("REP temporary PTE rewrite", 29, &prepare)
+        .program(&program)
+        .between(&between)
+        .calls(2)
+        .check_both_orders();
+    let prepare_parallel = |machine: &mut Machine| {
+        prepare(machine);
+        machine
+            .bus
+            .set_execution_mode(crate::ExecutionMode::Parallel);
+    };
+    let parallel = Case::new("parallel REP temporary PTE rewrite", 29, &prepare_parallel)
+        .program(&program)
+        .between(&between)
+        .calls(2)
+        .check();
+    let bytes_at = |outcome: &Outcome, address| {
+        let mut bytes = [0; 4];
+        outcome
+            .turbo
+            .bus
+            .physical_memory()
+            .load_bytes(at(address), &mut bytes)
+            .unwrap();
+        bytes
+    };
+    for outcome in [&relaxed, &tso] {
+        assert_eq!(outcome.report.exit, "Run(Halted)");
+        assert!(outcome.stats.rep_calls > 0, "{:?}", outcome.stats);
+        // Only the persistent code fetch discovers/watches a table in this scenario.
+        assert_eq!(outcome.stats.wtlb_flushes_tables, 1, "{:?}", outcome.stats);
+        assert_eq!(outcome.stats.leaf_drops, 0, "{:?}", outcome.stats);
+        assert_eq!(bytes_at(outcome, FIRST_DEST_PHYS), [0x21, 0x43, 0x65, 0x87]);
+        assert_eq!(
+            bytes_at(outcome, SECOND_DEST_PHYS),
+            [0x21, 0x43, 0x65, 0x87]
+        );
+        assert_ne!(get_qword(&outcome.turbo.bus, TEMP_PT) & (1 << 5), 0);
+        assert_eq!(
+            get_qword(&outcome.turbo.bus, TEMP_PT + 8) & ((1 << 5) | (1 << 6)),
+            (1 << 5) | (1 << 6)
+        );
+    }
+    assert!(parallel.stats.leaf_drops > 0, "{:?}", parallel.stats);
+    assert!(
+        parallel.stats.wtlb_flushes_tables >= 2,
+        "{:?}",
+        parallel.stats
+    );
+    assert_eq!(
+        bytes_at(&parallel, SECOND_DEST_PHYS),
+        [0x21, 0x43, 0x65, 0x87]
+    );
+}
+
 /// A page-table entry written by the general step as the last instruction of a call of the loop,
 /// then a read through it in the next call: the write must reach the engine although the call
 /// ended right after it (every budget, so that every instruction is once the last of a call).
@@ -6485,6 +7652,588 @@ fn a_device_write_into_a_page_table_between_two_calls_is_seen() {
     assert_eq!(outcome.report.exit, "Run(Halted)");
     assert_generated(&outcome, "dma pte");
     assert_eq!(outcome.state.gpr[RAX as usize], 0xD3A_D3A);
+}
+
+/// A leaf-table write clears the lookup entry while keeping the decoded block. Interleaved mode
+/// must reinstall that block from a fresh stable fetch walk, then still observe a later DMA code
+/// write and replace the cached bytes.
+#[test]
+fn interleaved_cached_reinstall_keeps_table_and_code_watches_live() {
+    let program = {
+        let mut asm = Asm::new(CODE);
+        asm.mov_imm(RAX, 1);
+        asm.hlt();
+        asm.bytes
+    };
+    let replacement = {
+        let mut asm = Asm::new(CODE);
+        asm.mov_imm(RAX, 2);
+        asm.hlt();
+        asm.bytes
+    };
+    assert_eq!(program.len(), replacement.len());
+    let prepare = |machine: &mut Machine| machine.code(CODE, &program);
+    let between = |machine: &mut Machine, call: usize| {
+        if call == 1 {
+            // An unrelated PTE in the code walk's leaf table drops its lookup entry, but leaves
+            // the compiled block available for a checked reinstall on the next call.
+            put_qword(&machine.bus, PT_A + (UNMAPPED >> 12) * 8, 0);
+        } else if call == 2 {
+            put(&machine.bus, CODE, &replacement);
+        }
+        machine.state.rip = CODE;
+        machine.state.activity = Some(CpuActivity::Running);
+    };
+    let (relaxed, tso) = Case::new("interleaved cached reinstall watches", 23, &prepare)
+        .program(&program)
+        .between(&between)
+        .calls(3)
+        .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        assert_eq!(outcome.report.exit, "Run(Halted)");
+        assert_eq!(outcome.state.gpr[RAX as usize], 2);
+        assert!(outcome.stats.leaf_drops > 0, "{:?}", outcome.stats);
+        assert!(outcome.stats.block_reinstalls > 0, "{:?}", outcome.stats);
+        assert!(outcome.stats.code_invalidations > 0, "{:?}", outcome.stats);
+    }
+}
+
+#[test]
+fn interleaved_cached_reinstall_observes_code_physical_remap() {
+    let program = {
+        let mut asm = Asm::new(CODE);
+        asm.mov_imm(RAX, 1);
+        asm.hlt();
+        asm.bytes
+    };
+    let replacement = {
+        let mut asm = Asm::new(CODE);
+        asm.mov_imm(RAX, 2);
+        asm.hlt();
+        asm.bytes
+    };
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &program);
+        machine.code(ALT, &replacement);
+    };
+    let between = |machine: &mut Machine, call: usize| {
+        if call == 1 {
+            put_qword(&machine.bus, PT_A + (CODE >> 12) * 8, ALT | P | RW);
+        }
+        machine.state.rip = CODE;
+        machine.state.activity = Some(CpuActivity::Running);
+    };
+    let outcome = Case::new("cached code remap", 0x6e, &prepare)
+        .program(&program)
+        .between(&between)
+        .calls(2)
+        .check();
+    assert_eq!(outcome.report.exit, "Run(Halted)");
+    assert_eq!(outcome.state.gpr[RAX as usize], 2);
+    assert!(
+        outcome
+            .turbo
+            .bus
+            .physical_memory()
+            .code_watch_for(0, at(ALT))
+    );
+}
+
+#[test]
+fn interleaved_code_table_alias_keeps_watch_until_cache_reset() {
+    let program = {
+        let mut asm = Asm::new(CODE);
+        asm.mov_imm(RAX, 1);
+        asm.hlt();
+        asm.bytes
+    };
+    let replacement = {
+        let mut asm = Asm::new(CODE);
+        asm.mov_imm(RAX, 2);
+        asm.hlt();
+        asm.bytes
+    };
+    assert_eq!(program.len(), replacement.len());
+
+    let mut machine = Machine::new(0x6f);
+    machine
+        .bus
+        .set_execution_mode(crate::ExecutionMode::Interleaved);
+    machine.code(CODE, &program);
+    // Map the code virtual page through the code's own physical page as a leaf table. Keep the
+    // PTE (offset 0x80) and unrelated test PTE away from the instruction bytes at offset zero.
+    put_qword(&machine.bus, CODE + (CODE >> 12) * 8, CODE | P | RW);
+    put_qword(&machine.bus, PD_A, CODE | P | RW);
+    let mut engine = Engine::fresh(&machine, super::MemoryOrder::Relaxed);
+
+    let first = run_turbo(&mut machine, engine.get(), 2);
+    assert_eq!(first.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+    assert!(machine.bus.physical_memory().code_watch_for(0, at(CODE)));
+    assert!(machine.bus.physical_memory().code_watch_any(at(CODE)));
+
+    // A table write away from code bytes drops the lookup leaf reference but leaves the cached
+    // block and its code-watch bit owned. Reinstall must keep that watch live.
+    put_qword(&machine.bus, CODE + (UNMAPPED >> 12) * 8, 0);
+    machine.state.rip = CODE;
+    machine.state.activity = Some(CpuActivity::Running);
+    let reinstalled = run_turbo(&mut machine, engine.get(), 2);
+    assert_eq!(reinstalled.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+    assert!(engine.get().stats.block_reinstalls > 0);
+    assert!(machine.bus.physical_memory().code_watch_for(0, at(CODE)));
+
+    // A real watched-code write still invalidates the block and causes replacement bytes to run.
+    put(&machine.bus, CODE, &replacement);
+    machine.state.rip = CODE;
+    machine.state.activity = Some(CpuActivity::Running);
+    let replaced = run_turbo(&mut machine, engine.get(), 2);
+    assert_eq!(replaced.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+    assert_eq!(machine.state.gpr[RAX as usize], 2);
+    assert!(engine.get().stats.code_invalidations > 0);
+
+    // Reset drops cached blocks before clearing their code watches and flushes table watches too.
+    engine.get().reset(machine.bus.physical_memory());
+    assert!(!machine.bus.physical_memory().code_watch_for(0, at(CODE)));
+    assert!(!machine.bus.physical_memory().code_watch_any(at(CODE)));
+}
+
+#[test]
+fn parallel_code_write_after_cached_compilation_is_seen() {
+    let program = {
+        let mut asm = Asm::new(CODE);
+        asm.mov_imm(RAX, 1);
+        asm.hlt();
+        asm.bytes
+    };
+    let replacement = {
+        let mut asm = Asm::new(CODE);
+        asm.mov_imm(RAX, 2);
+        asm.hlt();
+        asm.bytes
+    };
+    let prepare = |machine: &mut Machine| {
+        machine
+            .bus
+            .set_execution_mode(crate::ExecutionMode::Parallel);
+        machine.code(CODE, &program);
+    };
+    let between = |machine: &mut Machine, call: usize| {
+        if call == 1 {
+            put(&machine.bus, CODE, &replacement);
+        }
+        machine.state.rip = CODE;
+        machine.state.activity = Some(CpuActivity::Running);
+    };
+    let outcome = Case::new("parallel code write after reinstall", 0x70, &prepare)
+        .program(&program)
+        .between(&between)
+        .calls(2)
+        .check();
+    assert_eq!(outcome.report.exit, "Run(Halted)");
+    assert_eq!(outcome.state.gpr[RAX as usize], 2);
+    assert!(outcome.stats.code_invalidations > 0, "{:?}", outcome.stats);
+}
+
+#[test]
+fn interleaved_scalar_fill_drains_pending_watch_and_registers_remapped_table() {
+    const NEW_PT: u64 = 0xA000;
+    let mut machine = Machine::new(0x61);
+    machine
+        .bus
+        .set_execution_mode(crate::ExecutionMode::Interleaved);
+    let mut engine = Engine::fresh(&machine, super::MemoryOrder::Relaxed);
+    let ram = machine.bus.physical_memory();
+
+    let (initial_value, initial_status) =
+        run_scalar_mem_helper(&machine, engine.get(), DATA, false, 0);
+    assert_eq!(initial_status, 0);
+    assert_ne!(initial_value, 0);
+    assert!(ram.code_watch_any(at(PT_A)));
+
+    // A watched table write becomes pending between the stable walk and fill_fast.
+    ram.store_u64(at(PT_A + 511 * 8), 0, |_| {}).unwrap();
+    assert!(ram.watch_pending_for(0));
+    let (value, status) = run_scalar_mem_helper(&machine, engine.get(), DATA, false, 0);
+    assert_eq!(status, 0);
+    assert_eq!(value, initial_value);
+    assert!(!ram.watch_pending_for(0));
+
+    // Remap the PDE to a new leaf table, preserving the data translation. Stabilization must
+    // register the new frame before fill_fast takes its Interleaved shortcut.
+    let leaf_index = DATA >> 12;
+    let old_leaf = ram
+        .load_u64(at(PT_A + leaf_index * 8))
+        .expect("old leaf PTE");
+    ram.store_u64(at(NEW_PT + leaf_index * 8), old_leaf, |_| {})
+        .unwrap();
+    ram.store_u64(at(PD_A), NEW_PT | P | RW, |_| {}).unwrap();
+    assert!(ram.watch_pending_for(0));
+    let (remapped_value, remapped_status) =
+        run_scalar_mem_helper(&machine, engine.get(), DATA, false, 0);
+    assert_eq!(remapped_status, 0);
+    assert_eq!(remapped_value, initial_value);
+    assert!(ram.code_watch_any(at(NEW_PT)));
+    assert!(!ram.watch_pending_for(0));
+
+    // A write whose translation aliases the newly watched page table must still refuse before
+    // changing the table bytes or publishing a write-TLB entry.
+    ram.store_u64(at(NEW_PT + leaf_index * 8), NEW_PT | P | RW, |_| {})
+        .unwrap();
+    let pte_before = ram.load_u64(at(NEW_PT + leaf_index * 8)).unwrap();
+    let (_, alias_status) = run_scalar_mem_helper(&machine, engine.get(), DATA, true, 0xBAD0);
+    assert_eq!(alias_status, 1);
+    assert_eq!(
+        ram.load_u64(at(NEW_PT + leaf_index * 8)).unwrap(),
+        pte_before
+    );
+}
+
+#[test]
+fn interleaved_scalar_fill_from_a_2m_leaf_sets_pde_dirty() {
+    let mut machine = Machine::new(0x62);
+    machine
+        .bus
+        .set_execution_mode(crate::ExecutionMode::Interleaved);
+    let mut engine = Engine::fresh(&machine, super::MemoryOrder::Relaxed);
+
+    let (_, status) = run_scalar_mem_helper(&machine, engine.get(), BIG_PTR, true, 0x1234);
+    assert_eq!(status, 0);
+    assert_eq!(
+        machine
+            .bus
+            .physical_memory()
+            .load_u64(at(PD_A + 8))
+            .unwrap()
+            & 0x60,
+        0x60,
+        "the 2 MiB leaf PDE must retain both A and D"
+    );
+}
+
+/// Compare candidate 2's duplicate watch-table pass with candidate 5 through actual scalar
+/// `mem_helper` read and write calls. Run in release mode at `nice = -5`; mappings, A/D bits and
+/// table watches are warmed before each timed batch.
+#[test]
+#[ignore = "focused M1c scalar helper table-watch microbenchmark"]
+fn m1c_interleaved_scalar_fill_microbenchmark() {
+    const ITERATIONS: u32 = 262_144;
+    const REPETITIONS: usize = 9;
+    const WARMUP: u32 = 512;
+
+    fn fixture() -> (Machine, Engine, u64, u64) {
+        let mut machine = Machine::new(0x63);
+        machine
+            .bus
+            .set_execution_mode(crate::ExecutionMode::Interleaved);
+        let engine = Engine::fresh(&machine, super::MemoryOrder::Relaxed);
+        (machine, engine, 0, 1)
+    }
+
+    fn batch(
+        machine: &Machine,
+        engine: &mut Engine,
+        env: &mut super::RunEnv<'_>,
+        force_duplicate_watch_pass: bool,
+        write: bool,
+    ) -> std::time::Duration {
+        engine.get().test_force_duplicate_fast_fill_watch_pass = force_duplicate_watch_pass;
+        let before_helpers = if write {
+            engine.get().stats.helper_writes
+        } else {
+            engine.get().stats.helper_reads
+        };
+        let before_fills = engine.get().stats.tlb_fills;
+        for _ in 0..WARMUP {
+            let (_, status) = call_scalar_mem_helper(
+                engine.get(),
+                env,
+                std::hint::black_box(DATA),
+                write,
+                std::hint::black_box(0xA55A),
+            );
+            assert_eq!(std::hint::black_box(status), 0);
+        }
+        let started = std::time::Instant::now();
+        for iteration in 0..ITERATIONS {
+            let (value, status) = call_scalar_mem_helper(
+                engine.get(),
+                env,
+                std::hint::black_box(DATA),
+                write,
+                std::hint::black_box(u64::from(iteration).wrapping_add(0x1234)),
+            );
+            assert_eq!(std::hint::black_box(status), 0);
+            std::hint::black_box(value);
+        }
+        let elapsed = started.elapsed();
+        let expected = WARMUP + ITERATIONS;
+        let after_helpers = if write {
+            engine.get().stats.helper_writes
+        } else {
+            engine.get().stats.helper_reads
+        };
+        assert_eq!(after_helpers - before_helpers, u64::from(expected));
+        assert_eq!(
+            engine.get().stats.tlb_fills - before_fills,
+            u64::from(expected)
+        );
+        assert!(machine.bus.physical_memory().code_watch_any(at(PT_A)));
+        elapsed
+    }
+
+    fn run_direction(write: bool) {
+        let (machine, mut engine, mut quantum_base, mut instruction_budget) = fixture();
+        let mut env = scalar_helper_env(&machine, &mut quantum_base, &mut instruction_budget);
+        let mut previous = Vec::with_capacity(REPETITIONS);
+        let mut candidate = Vec::with_capacity(REPETITIONS);
+        for repetition in 0..REPETITIONS {
+            if repetition % 2 == 0 {
+                previous.push(batch(&machine, &mut engine, &mut env, true, write));
+                candidate.push(batch(&machine, &mut engine, &mut env, false, write));
+            } else {
+                candidate.push(batch(&machine, &mut engine, &mut env, false, write));
+                previous.push(batch(&machine, &mut engine, &mut env, true, write));
+            }
+        }
+        previous.sort_unstable();
+        candidate.sort_unstable();
+        let ns = |elapsed: std::time::Duration| {
+            elapsed.as_secs_f64() * 1_000_000_000.0 / f64::from(ITERATIONS)
+        };
+        eprintln!(
+            "M1c scalar mem_helper {} median ns/call: candidate2={:.3} ({} ns/{ITERATIONS}) candidate5={:.3} ({} ns/{ITERATIONS}); ranges {:.3}..{:.3} / {:.3}..{:.3}",
+            if write { "write" } else { "read" },
+            ns(previous[REPETITIONS / 2]),
+            previous[REPETITIONS / 2].as_nanos(),
+            ns(candidate[REPETITIONS / 2]),
+            candidate[REPETITIONS / 2].as_nanos(),
+            ns(previous[0]),
+            ns(previous[REPETITIONS - 1]),
+            ns(candidate[0]),
+            ns(candidate[REPETITIONS - 1]),
+        );
+    }
+
+    run_direction(false);
+    run_direction(true);
+}
+
+/// Compare the Interleaved reinstall candidate with its original full revalidation path under the
+/// same host memory ordering. Run explicitly in release mode under the project's `nice = -5`
+/// benchmark wrapper; this is a focused decision aid, not a test gate.
+#[test]
+#[ignore = "focused M1c warm-reinstall microbenchmark"]
+fn m1c_interleaved_warm_reinstall_microbench() {
+    const ITERATIONS: u32 = 2_048;
+    const REPETITIONS: usize = 9;
+
+    fn batch(force_full_revalidation: bool) -> std::time::Duration {
+        let program = {
+            let mut asm = Asm::new(CODE);
+            asm.mov_imm(RAX, 1);
+            asm.hlt();
+            asm.bytes
+        };
+        let mut machine = Machine::new(0x2c);
+        machine
+            .bus
+            .set_execution_mode(crate::ExecutionMode::Interleaved);
+        machine.code(CODE, &program);
+        let mut engine = Engine::fresh(&machine, super::MemoryOrder::Relaxed);
+        engine.get().test_force_full_revalidation = force_full_revalidation;
+        let report = run_turbo(&mut machine, engine.get(), 2);
+        assert_eq!(report.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+
+        let started = std::time::Instant::now();
+        for _ in 0..ITERATIONS {
+            // Clear only this dispatch entry: the physical translation, page-table watches and
+            // compiled block stay warm, isolating the cached reinstall/revalidation work.
+            engine.get().drop_lookup_of(CODE, CODE >> 12);
+            machine.state.rip = CODE;
+            machine.state.activity = Some(CpuActivity::Running);
+            let report = run_turbo(&mut machine, engine.get(), 2);
+            assert_eq!(report.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+            std::hint::black_box(report.instructions_executed);
+        }
+        started.elapsed() / ITERATIONS
+    }
+
+    let mut interleaved = Vec::with_capacity(REPETITIONS);
+    let mut baseline = Vec::with_capacity(REPETITIONS);
+    for _ in 0..REPETITIONS {
+        baseline.push(batch(true));
+        interleaved.push(batch(false));
+    }
+    interleaved.sort_unstable();
+    baseline.sort_unstable();
+    eprintln!(
+        "M1c warm reinstall median ns/call: Interleaved baseline={} candidate={} ({} iterations x {} repetitions)",
+        baseline[REPETITIONS / 2].as_nanos(),
+        interleaved[REPETITIONS / 2].as_nanos(),
+        ITERATIONS,
+        REPETITIONS,
+    );
+}
+
+/// Compare the pre-candidate registration call with the cached-hit fast path on long batches of
+/// actual warm reinstalls. Run five separate release-test processes at ordinary-user `nice = -5`.
+#[test]
+#[ignore = "focused M1c cached-code-watch ownership microbenchmark"]
+fn m1c_interleaved_cached_code_watch_ownership_microbench() {
+    const ITERATIONS: u32 = 262_144;
+    const PAIRS: usize = 9;
+
+    fn batch(register_on_hit: bool) -> std::time::Duration {
+        let program = {
+            let mut asm = Asm::new(CODE);
+            asm.mov_imm(RAX, 1);
+            asm.hlt();
+            asm.bytes
+        };
+        let mut machine = Machine::new(0x71);
+        machine
+            .bus
+            .set_execution_mode(crate::ExecutionMode::Interleaved);
+        machine.code(CODE, &program);
+        let mut engine = Engine::fresh(&machine, super::MemoryOrder::Relaxed);
+        engine
+            .get()
+            .test_force_code_watch_registration_on_cached_hit = register_on_hit;
+
+        let initial = run_turbo(&mut machine, engine.get(), 2);
+        assert_eq!(initial.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+        assert!(machine.bus.physical_memory().code_watch_for(0, at(CODE)));
+        let before_reinstalls = engine.get().stats.block_reinstalls;
+
+        let started = std::time::Instant::now();
+        for _ in 0..ITERATIONS {
+            engine.get().drop_lookup_of(CODE, CODE >> 12);
+            machine.state.rip = CODE;
+            machine.state.activity = Some(CpuActivity::Running);
+            let report = run_turbo(&mut machine, engine.get(), 2);
+            assert_eq!(report.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+            std::hint::black_box(report.instructions_executed);
+        }
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            engine.get().stats.block_reinstalls - before_reinstalls,
+            u64::from(ITERATIONS)
+        );
+        assert_eq!(machine.state.gpr[RAX as usize], 1);
+        assert!(machine.bus.physical_memory().code_watch_for(0, at(CODE)));
+        elapsed
+    }
+
+    let mut old_registration = Vec::with_capacity(PAIRS);
+    let mut cached_owner = Vec::with_capacity(PAIRS);
+    for pair in 0..PAIRS {
+        let (baseline, candidate) = if pair % 2 == 0 {
+            (batch(true), batch(false))
+        } else {
+            let candidate = batch(false);
+            let baseline = batch(true);
+            (baseline, candidate)
+        };
+        old_registration.push(baseline);
+        cached_owner.push(candidate);
+    }
+    old_registration.sort_unstable();
+    cached_owner.sort_unstable();
+    let median = |samples: &[std::time::Duration]| samples[PAIRS / 2];
+    let ns_per_reinstall =
+        |elapsed: std::time::Duration| elapsed.as_secs_f64() * 1e9 / f64::from(ITERATIONS);
+    let range = |samples: &[std::time::Duration]| {
+        (
+            ns_per_reinstall(samples[0]),
+            ns_per_reinstall(samples[PAIRS - 1]),
+        )
+    };
+    let old_range = range(&old_registration);
+    let candidate_range = range(&cached_owner);
+    eprintln!(
+        "M1c cached code-watch ownership median ns/reinstall: old_registration={:.3} ({} ns/{ITERATIONS}) cached_owner={:.3} ({} ns/{ITERATIONS}); ranges {:.3}..{:.3} / {:.3}..{:.3}; {} pairs",
+        ns_per_reinstall(median(&old_registration)),
+        median(&old_registration).as_nanos(),
+        ns_per_reinstall(median(&cached_owner)),
+        median(&cached_owner).as_nanos(),
+        old_range.0,
+        old_range.1,
+        candidate_range.0,
+        candidate_range.1,
+        PAIRS,
+    );
+}
+
+/// Compare candidate 1's stabilized REP page walks with candidate 2's temporary fast walks under
+/// the same Interleaved/Relaxed configuration. Run explicitly in release mode at `nice = -5`.
+#[test]
+#[ignore = "focused M1c warm REP-walk microbenchmark"]
+fn m1c_interleaved_warm_rep_walk_microbench() {
+    const ITERATIONS: u32 = 2_048;
+    const REPETITIONS: usize = 9;
+
+    fn batch(force_stabilized_rep_walks: bool) -> (std::time::Duration, super::TurboStats) {
+        const TEMP_LINEAR: u64 = 0x0040_0000;
+        const TEMP_PT: u64 = 0xA000;
+        const SOURCE_PHYS: u64 = 0x50000;
+        const DEST_PHYS: u64 = 0x51000;
+        let mut asm = Asm::new(CODE);
+        asm.mov_imm(RSI, TEMP_LINEAR);
+        asm.mov_imm(RDI, TEMP_LINEAR + 0x1000);
+        asm.mov_imm(RCX, 1);
+        asm.raw(&[0xF3, 0xA4]); // rep movsb
+        asm.hlt();
+        let program = asm.bytes;
+        let mut machine = Machine::new(0x2c);
+        machine
+            .bus
+            .set_execution_mode(crate::ExecutionMode::Interleaved);
+        machine.code(CODE, &program);
+        put_qword(&machine.bus, PD_A + 2 * 8, TEMP_PT | P | RW);
+        put_qword(&machine.bus, TEMP_PT, SOURCE_PHYS | P | RW | NX);
+        put_qword(&machine.bus, TEMP_PT + 8, DEST_PHYS | P | RW | NX);
+        let mut engine = Engine::fresh(&machine, super::MemoryOrder::Relaxed);
+        engine.get().test_force_full_revalidation = false;
+        engine.get().test_force_stabilized_rep_walks = force_stabilized_rep_walks;
+        let report = run_turbo(&mut machine, engine.get(), 16);
+        assert_eq!(report.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+
+        let started = std::time::Instant::now();
+        for _ in 0..ITERATIONS {
+            machine.state.rip = CODE;
+            machine.state.activity = Some(CpuActivity::Running);
+            let report = run_turbo(&mut machine, engine.get(), 16);
+            assert_eq!(report.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+            std::hint::black_box(report.instructions_executed);
+        }
+        (started.elapsed() / ITERATIONS, engine.get().stats)
+    }
+
+    let mut candidate1 = Vec::with_capacity(REPETITIONS);
+    let mut candidate2 = Vec::with_capacity(REPETITIONS);
+    for _ in 0..REPETITIONS {
+        candidate1.push(batch(true));
+        candidate2.push(batch(false));
+    }
+    candidate1.sort_unstable_by_key(|sample| sample.0);
+    candidate2.sort_unstable_by_key(|sample| sample.0);
+    let (baseline_time, baseline_stats) = candidate1[REPETITIONS / 2];
+    let (candidate_time, candidate_stats) = candidate2[REPETITIONS / 2];
+    eprintln!(
+        "M1c warm REP walk median ns/call: candidate1={} candidate2={} ({} iterations x {} repetitions); candidate1 rep_pages={} table_wtlb_flushes={} leaf_drops={} helper_writes={}; candidate2 rep_pages={} table_wtlb_flushes={} leaf_drops={} helper_writes={}",
+        baseline_time.as_nanos(),
+        candidate_time.as_nanos(),
+        ITERATIONS,
+        REPETITIONS,
+        baseline_stats.rep_pages,
+        baseline_stats.wtlb_flushes_tables,
+        baseline_stats.leaf_drops,
+        baseline_stats.helper_writes,
+        candidate_stats.rep_pages,
+        candidate_stats.wtlb_flushes_tables,
+        candidate_stats.leaf_drops,
+        candidate_stats.helper_writes,
+    );
 }
 
 /// S7-32 J1-0: the diagnostic counters of `TurboStats` count their events. The program reads and

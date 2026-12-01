@@ -740,6 +740,11 @@ pub enum RamAccessOperation {
     AtomicTarget {
         width: AccessWidth,
     },
+    /// M1c-5: validate a locked 16-byte operand using a write-first page walk, including Ring 0.
+    /// The whole operand's physical region is checked before committing the leaf dirty bit.
+    AtomicTargetWriteFirst {
+        width: u8,
+    },
 }
 
 impl RamAccessOperation {
@@ -747,9 +752,10 @@ impl RamAccessOperation {
         match self {
             Self::Fetch => AccessKind::Fetch,
             Self::Read { .. } | Self::ReadPseudoDescriptor => AccessKind::Read,
-            Self::Write { .. } | Self::ReadForWrite { .. } | Self::AtomicTarget { .. } => {
-                AccessKind::Write
-            }
+            Self::Write { .. }
+            | Self::ReadForWrite { .. }
+            | Self::AtomicTarget { .. }
+            | Self::AtomicTargetWriteFirst { .. } => AccessKind::Write,
         }
     }
 
@@ -760,6 +766,7 @@ impl RamAccessOperation {
             | Self::ReadForWrite { width }
             | Self::Write { width, .. }
             | Self::AtomicTarget { width } => width.bytes(),
+            Self::AtomicTargetWriteFirst { width } => width,
             Self::ReadPseudoDescriptor => 10,
         }
     }
@@ -1803,10 +1810,11 @@ fn locate_atomic_target(
     memory: &PhysicalMemory,
     paging: &Long64ProbeConfig,
     request: TrackedAccessRequest,
-    width: AccessWidth,
+    width: u8,
     committed_write: &mut dyn FnMut(GuestPhysicalRange),
     table_writer: &mut TrackedTableWriter<'_>,
     allow_2m: bool,
+    write_first: bool,
 ) -> TrackedAccessReport {
     let mut ad_updates = [None; 5];
     let mut ad_update_count = 0;
@@ -1815,11 +1823,12 @@ fn locate_atomic_target(
     // S6-22: a CPL3 atomic read-modify-write reports write-protection faults as writes. In the
     // supported paging profile, a Write walk subsumes the Read checks (P/U and reserved bits;
     // Write adds RW). Preserve the legacy serial Read-then-Write walk for Ring0 callers.
-    let accesses: &[AccessKind] = if request.context.privilege == PrivilegeLevel::Ring3 {
-        &[AccessKind::Write]
-    } else {
-        &[AccessKind::Read, AccessKind::Write]
-    };
+    let accesses: &[AccessKind] =
+        if write_first || request.context.privilege == PrivilegeLevel::Ring3 {
+            &[AccessKind::Write]
+        } else {
+            &[AccessKind::Read, AccessKind::Write]
+        };
     for &access in accesses {
         let walk = walk_long64_4k_with_writer(
             memory,
@@ -1862,7 +1871,7 @@ fn locate_atomic_target(
         ad_updates,
         ad_update_count,
     };
-    match memory.locate_region_kind(physical, u64::from(width.bytes())) {
+    match memory.locate_region_kind(physical, u64::from(width)) {
         Ok(MemoryRegionKind::Ram | MemoryRegionKind::Framebuffer) => {}
         Ok(MemoryRegionKind::Mmio) => {
             return fail(
@@ -1978,10 +1987,23 @@ fn access_long64_4k_internal_windowed(
             memory,
             paging,
             request,
+            width.bytes(),
+            committed_write,
+            table_writer,
+            allow_2m,
+            false,
+        );
+    }
+    if let RamAccessOperation::AtomicTargetWriteFirst { width } = request.operation {
+        return locate_atomic_target(
+            memory,
+            paging,
+            request,
             width,
             committed_write,
             table_writer,
             allow_2m,
+            true,
         );
     }
     let walk = walk_long64_4k_with_writer(

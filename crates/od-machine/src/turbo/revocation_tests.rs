@@ -1,0 +1,399 @@
+use super::*;
+
+fn mapped_memory() -> (PhysicalMemory, Long64ProbeConfig) {
+    let range = crate::GuestPhysicalRange::new(GuestPhysicalAddress::new(0), 0x1_0000).unwrap();
+    let map = crate::MachineMemoryMap::new(
+        36,
+        vec![crate::MemoryRegionSpec::new(
+            range,
+            crate::MemoryRegionKind::Ram,
+        )],
+    )
+    .unwrap();
+    let mut memory = PhysicalMemory::new(&map, crate::RamLimits::new(0x1_0000)).unwrap();
+    memory.set_execution_mode(crate::ExecutionMode::Parallel);
+    for (address, value) in [
+        (0x1000, 0x2007),
+        (0x2000, 0x3007),
+        (0x3000, 0x4007),
+        (0x4028, 0x8007),
+    ] {
+        memory
+            .store_u64(GuestPhysicalAddress::new(address), value, |_| {})
+            .unwrap();
+    }
+    let paging = mapped_paging();
+    (memory, paging)
+}
+
+fn mapped_paging() -> Long64ProbeConfig {
+    Long64ProbeConfig::new(
+        0x8000_0033,
+        0x1000,
+        1 << 5,
+        (1 << 8) | (1 << 10) | (1 << 11),
+    )
+    .unwrap()
+}
+
+fn read_trace(memory: &PhysicalMemory, paging: &Long64ProbeConfig) -> crate::page_walk::WalkTrace {
+    let report = crate::page_walk::access_long64_2m_ram(
+        memory,
+        paging,
+        TrackedAccessRequest {
+            instruction_rip: 0x5000,
+            address: GuestLinearAddress::new(0x5000),
+            context: AccessContext {
+                mode: od_isa::memory::InstructionMode::Long64,
+                privilege: PrivilegeLevel::Ring0,
+                origin: od_isa::memory::AccessOrigin::Explicit,
+            },
+            operation: RamAccessOperation::Read {
+                width: crate::AccessWidth::Byte,
+            },
+        },
+        |_| {},
+    );
+    report.outcome.unwrap();
+    report.trace
+}
+
+fn run_env(memory: &PhysicalMemory, paging: Long64ProbeConfig) -> RunEnv<'_> {
+    RunEnv {
+        ram: memory,
+        paging,
+        context: AccessContext {
+            mode: od_isa::memory::InstructionMode::Long64,
+            privilege: PrivilegeLevel::Ring0,
+            origin: od_isa::memory::AccessOrigin::Explicit,
+        },
+        engine: std::ptr::null_mut(),
+        rdtsc: None,
+        fast: None,
+        irq: None,
+        executed_at_start: 0,
+        quantum_base: std::ptr::null_mut(),
+        instruction_budget: std::ptr::null_mut(),
+        cpl: 0,
+        mode: CodeMode::Supervisor,
+        tick: None,
+        tsc_next: None,
+        fp: None,
+        mmio: None,
+        cr8: None,
+        native_stop: None,
+        kick_peer: None,
+    }
+}
+
+#[test]
+fn new_table_watch_never_caches_its_pre_registration_walk() {
+    let Some(arena) = test_arena() else {
+        return;
+    };
+    let (memory, paging) = mapped_memory();
+    let mut engine = TurboEngine::new_for_vcpu_order(0, MemoryOrder::Tso, arena).unwrap();
+    let index = ((0x5000 >> 12) as usize) & (TLB_SIZE - 1);
+
+    // Keep the original PTE trace, then let `fill` publish the first watches. It must refuse to
+    // install that pre-publication translation even after peers reach their safe point.
+    let stale_trace = read_trace(&memory, &paging);
+    assert!(!engine.fill_atomic_pair(&memory, 0x5000, &stale_trace));
+    assert_ne!(engine.wtlb[index].tag, 0x5000 >> 12);
+    assert_ne!(engine.rtlb[index].tag, 0x5000 >> 12);
+
+    // Change the PTE after the refused fill. Once the watch exists, a new walk sees and caches
+    // the new frame; the old trace can never resurrect its former mapping.
+    memory
+        .store_u64(GuestPhysicalAddress::new(0x4028), 0x9007, |_| {})
+        .unwrap();
+    engine.drain_code_watch(&memory);
+    let remap_trace = read_trace(&memory, &paging);
+    assert!(engine.fill(&memory, 0x5000, &remap_trace, true));
+    let fresh_trace = read_trace(&memory, &paging);
+    assert!(!engine.fill(&memory, 0x5000, &fresh_trace, true));
+    assert_eq!(engine.wtlb[index].tag, 0x5000 >> 12);
+    let host = engine.wtlb[index].addend.wrapping_add(0x5000);
+    assert_eq!(
+        host,
+        memory
+            .ram_page_host_ptr(GuestPhysicalAddress::new(0x9000))
+            .unwrap() as u64
+    );
+}
+
+#[test]
+fn budget_one_translation_accepts_a_nonzero_physical_page_offset() {
+    let Some(arena) = test_arena() else {
+        return;
+    };
+    let (memory, paging) = mapped_memory();
+    memory
+        .store_u8(GuestPhysicalAddress::new(0x8008), 0x90, |_| {})
+        .unwrap();
+    let mut engine = TurboEngine::new_for_vcpu_order(0, MemoryOrder::Tso, arena).unwrap();
+    let mut env = run_env(&memory, paging);
+
+    assert!(engine.single_for(&mut env, 0x5008).is_some());
+    assert!(engine.singles.contains_key(&engine.code_key(
+        0x5008,
+        GuestPhysicalAddress::new(0x8000).get() >> 12,
+        CodeMode::Supervisor,
+    )));
+}
+
+#[test]
+fn own_code_hit_during_the_wait_reasserts_the_registration() {
+    let Some(arena) = test_arena() else {
+        return;
+    };
+    let (memory, paging) = mapped_memory();
+    let mut engine = TurboEngine::new_for_vcpu_order(0, MemoryOrder::Tso, arena).unwrap();
+    let physical = GuestPhysicalAddress::new(0x8000);
+    engine.mark_code(8, &[(0, 1)]);
+    engine.code_pages.entry(8).or_default();
+    memory.set_code_watch_for(0, physical, true);
+    memory.store_u8(physical, 0x90, |_| {}).unwrap();
+    // Force the registration path while retaining the local hit. Its drain clears the old
+    // watch as it invalidates the code; registration must then publish and retain a fresh watch.
+    memory.set_code_watch_for(0, physical, false);
+
+    let mut env = run_env(&memory, paging);
+
+    assert!(engine.register_code_page(&mut env, physical));
+    assert!(memory.code_watch_for(0, physical));
+}
+
+#[test]
+fn stalled_peer_times_out_with_diagnostics_and_the_owner_epoch_closes() {
+    let Some(arena) = test_arena() else {
+        return;
+    };
+    let (memory, paging) = mapped_memory();
+    let mut engine = TurboEngine::new_for_vcpu_order(1, MemoryOrder::Tso, arena).unwrap();
+    let peer_epoch = memory.begin_code_watch_quantum(0);
+    let owner_epoch = memory.begin_code_watch_quantum(1);
+    let sequence = memory.set_code_watch_for(1, GuestPhysicalAddress::new(0x9000), true);
+    let env = run_env(&memory, paging);
+
+    assert!(!engine.wait_for_revocation(&memory, sequence, env.kick_peer));
+    let diagnostics = engine
+        .revocation_wait_error
+        .as_deref()
+        .expect("timed-out waits preserve peer diagnostics");
+    assert!(diagnostics.contains("engine 1 waiting for sequence"));
+    assert!(diagnostics.contains("(0, 0, 1)"), "{diagnostics}");
+
+    drop(owner_epoch);
+    assert_eq!(memory.code_watch_revocation_peer_state(1).1 & 1, 0);
+    drop(peer_epoch);
+}
+
+#[test]
+fn code_snapshot_is_taken_after_peer_revocation_acknowledgement() {
+    let Some(arena) = test_arena() else {
+        return;
+    };
+    let (memory, paging) = mapped_memory();
+    let physical = GuestPhysicalAddress::new(0x8000);
+    // mov eax, 1; hlt. The kick callback changes the immediate to 2 while the code-page
+    // registration is waiting for the peer's acknowledgement.
+    for (offset, byte) in [0xb8, 1, 0, 0, 0, 0xf4].into_iter().enumerate() {
+        memory
+            .store_u8(
+                GuestPhysicalAddress::new(physical.get() + offset as u64),
+                byte,
+                |_| {},
+            )
+            .unwrap();
+    }
+
+    let peer_epoch = memory.begin_code_watch_quantum(0);
+    let mutated = std::sync::atomic::AtomicBool::new(false);
+    let code_watch_acknowledged_while_odd = std::sync::atomic::AtomicBool::new(false);
+    let kick_peer = |peer: usize| {
+        if peer != 0 {
+            return;
+        }
+
+        let code_page_is_watched = memory.code_watch_for(1, physical);
+        if code_page_is_watched && !mutated.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            memory
+                .store_u8(GuestPhysicalAddress::new(physical.get() + 1), 2, |_| {})
+                .unwrap();
+        }
+
+        if memory.take_code_watch_revocations(0) {
+            let sequence = memory
+                .code_watch_revocation_snapshot(0)
+                .expect("a pending peer signal has a revocation sequence");
+            let (_, epoch) = memory.code_watch_revocation_peer_state(0);
+            assert_eq!(epoch & 1, 1, "peer stays in its quantum until ack");
+            // Peer 0 owns no engine or write-TLB entries in this fixture, so its test callback
+            // can acknowledge the drained snapshot directly while preserving the odd epoch.
+            memory.acknowledge_code_watch_revocation(0, sequence);
+            let (ack, after_epoch) = memory.code_watch_revocation_peer_state(0);
+            assert!(ack >= sequence);
+            assert_eq!(after_epoch & 1, 1);
+            if code_page_is_watched {
+                code_watch_acknowledged_while_odd.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+    };
+
+    let mut engine = TurboEngine::new_for_vcpu_order(1, MemoryOrder::Tso, arena).unwrap();
+    let mut env = run_env(&memory, paging);
+    env.kick_peer = Some(&kick_peer);
+    let mut state = od_isa::LongModeState {
+        rip: 0x5000,
+        rflags: 2,
+        activity: Some(od_isa::CpuActivity::Running),
+        ..od_isa::LongModeState::default()
+    };
+    let mut defined = od_isa::ARITHMETIC_FLAGS;
+    let mut quantum_base = 0;
+    let mut instruction_budget = 16;
+    env.quantum_base = &mut quantum_base;
+    env.instruction_budget = &mut instruction_budget;
+
+    let outcome = engine.run(&mut env, &mut state, &mut defined, 16, false);
+
+    assert!(mutated.load(std::sync::atomic::Ordering::Acquire));
+    assert!(code_watch_acknowledged_while_odd.load(std::sync::atomic::Ordering::Acquire));
+    assert!(
+        engine.stats.compiled_blocks > 0,
+        "code must be compiled natively"
+    );
+    assert!(outcome.retired > 0, "the compiled code must retire");
+    assert_eq!(state.gpr[od_isa::Register::Rax as usize], 2);
+    drop(peer_epoch);
+}
+
+#[test]
+fn active_engines_service_mutual_revocations_while_both_wait() {
+    use std::sync::{
+        Arc, Barrier,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+    use std::time::{Duration, Instant};
+
+    const ROUNDS: u64 = 10_000;
+    if test_arena().is_none() {
+        return;
+    }
+    let (memory, _) = mapped_memory();
+    let memory = Arc::new(memory);
+    let failed = Arc::new(AtomicBool::new(false));
+    let rendezvous = Arc::new(Barrier::new(2));
+    let (done_tx, done_rx) = mpsc::channel();
+    let mut workers = Vec::new();
+
+    for engine_index in 0..2 {
+        let memory = Arc::clone(&memory);
+        let failed = Arc::clone(&failed);
+        let rendezvous = Arc::clone(&rendezvous);
+        let done_tx = done_tx.clone();
+        workers.push(std::thread::spawn(move || {
+            let Some(arena) = test_arena() else {
+                let _ = done_tx.send((engine_index, 0, false, "no test arena".to_owned()));
+                return;
+            };
+            let Some(engine) =
+                TurboEngine::new_for_vcpu_order(engine_index, MemoryOrder::Tso, arena)
+            else {
+                let _ = done_tx.send((engine_index, 0, false, "engine creation failed".to_owned()));
+                return;
+            };
+            let mut engine = *engine;
+            let code_page = GuestPhysicalAddress::new(0x8000 + engine_index as u64 * 0x1000);
+            let table_page = GuestPhysicalAddress::new(0xa000 + engine_index as u64 * 0x1000);
+            let paging = mapped_paging();
+            let env = run_env(&memory, paging);
+            let mut completed = 0;
+            let mut diagnostic = String::new();
+
+            for _ in 0..ROUNDS {
+                let _quantum = memory.begin_code_watch_quantum(engine_index);
+                rendezvous.wait(); // Both engines have odd epochs before publication.
+                let _code_sequence = memory.set_code_watch_for(engine_index, code_page, true);
+                let sequence = memory.set_table_watch_for(engine_index, table_page, true);
+                rendezvous.wait(); // Both engines published; each must service its incoming inbox.
+
+                let satisfied = engine.wait_for_revocation(&memory, sequence, env.kick_peer);
+                if !satisfied {
+                    failed.store(true, Ordering::Release);
+                    diagnostic = engine.revocation_wait_error.clone().unwrap_or_default();
+                }
+                rendezvous.wait();
+                memory.set_code_watch_for(engine_index, code_page, false);
+                memory.set_table_watch_for(engine_index, table_page, false);
+                rendezvous.wait();
+                if !satisfied || failed.load(Ordering::Acquire) {
+                    break;
+                }
+
+                let peer = 1 - engine_index;
+                let (ack, _) = memory.code_watch_revocation_peer_state(peer);
+                if ack < sequence {
+                    failed.store(true, Ordering::Release);
+                    diagnostic = format!("peer {peer} did not flush: ack={ack}, S={sequence}");
+                    break;
+                }
+                completed += 1;
+            }
+            let _ = done_tx.send((
+                engine_index,
+                completed,
+                !failed.load(Ordering::Acquire),
+                diagnostic,
+            ));
+        }));
+    }
+    drop(done_tx);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut outcomes = Vec::new();
+    for _ in 0..2 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        outcomes.push(
+            done_rx
+                .recv_timeout(remaining)
+                .expect("actual mutual revocation waits finish within 10 seconds"),
+        );
+    }
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    for (engine, completed, success, diagnostic) in outcomes {
+        assert!(success, "engine {engine}: {diagnostic}");
+        assert_eq!(completed, ROUNDS, "engine {engine}");
+    }
+}
+
+#[test]
+fn registering_second_crossing_page_rechecks_the_first_page_watch() {
+    let Some(arena) = test_arena() else {
+        return;
+    };
+    let (memory, paging) = mapped_memory();
+    let mut engine = TurboEngine::new_for_vcpu_order(0, MemoryOrder::Tso, arena).unwrap();
+    let first = GuestPhysicalAddress::new(0x8000);
+    let second = GuestPhysicalAddress::new(0x9000);
+    engine.mark_code(8, &[(0, 1)]);
+    engine.code_pages.entry(8).or_default();
+    memory.set_code_watch_for(0, first, true);
+    let mut env = run_env(&memory, paging);
+
+    assert!(engine.register_code_page(&mut env, first));
+    memory.store_u8(first, 0x90, |_| {}).unwrap();
+    assert!(engine.register_code_page(&mut env, second));
+    assert!(
+        !memory.code_watch_for(0, first),
+        "servicing the local code-write journal invalidates the first page"
+    );
+
+    assert!(engine.register_code_pages(&mut env, &[first, second]));
+    assert!(memory.code_watch_for(0, first));
+    assert!(memory.code_watch_for(0, second));
+}

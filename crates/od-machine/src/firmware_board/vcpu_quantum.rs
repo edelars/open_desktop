@@ -206,7 +206,7 @@ fn quantum_loop(
     fetch_cache: Option<&crate::fetch_translation_cache::FetchTranslationCache>,
     on_syscall: Option<&mut dyn FnMut(SyscallEvent)>,
     cr8: Option<&crate::irq_source::Cr8TprLink<'_>>,
-    mut turbo: Option<crate::turbo::TurboHook<'_>>,
+    turbo: &mut Option<crate::turbo::TurboHook<'_>>,
     cr0_journal: Option<&crate::cr0_journal::Cr0Journal>,
 ) -> (PagedCpl0SetReport, u64, IrqCounters) {
     let QuantumEnv {
@@ -306,6 +306,8 @@ fn quantum_loop(
             irq_hook,
             crate::turbo::TurboHook {
                 engine: hook.engine,
+                native_stop: hook.native_stop,
+                kick_peer: hook.kick_peer,
                 tick: Some(&turbo_rdtsc_tick),
                 fast_quantum: None,
             },
@@ -475,6 +477,7 @@ impl LoadedFirmwareBoard {
         } else {
             *set
         };
+        let mut turbo = None;
         let (report, rdtsc_ns, irq) = quantum_loop(
             &mut self.vcpus[cpu],
             cpu,
@@ -503,7 +506,7 @@ impl LoadedFirmwareBoard {
             fetch_cache,
             None,
             None,
-            None,
+            &mut turbo,
             None,
         );
 
@@ -706,13 +709,22 @@ pub(crate) fn run_shared_set_quantum(
     fetch_cache: Option<&crate::fetch_translation_cache::FetchTranslationCache>,
     on_syscall: Option<&mut dyn FnMut(SyscallEvent)>,
     cr8: Option<&crate::irq_source::Cr8TprLink<'_>>,
-    turbo: Option<crate::turbo::TurboHook<'_>>,
+    mut turbo: Option<crate::turbo::TurboHook<'_>>,
     cr0_journal: Option<&crate::cr0_journal::Cr0Journal>,
     report_result: impl FnOnce(
         SetQuantumReport,
         &Vcpu,
     ) -> Result<Executed, RunFailure<FirmwareBoardError>>,
 ) -> Result<Executed, RunFailure<FirmwareBoardError>> {
+    if let Some(hook) = turbo.as_mut() {
+        hook.engine.drain_code_watch(env.bus.physical_memory());
+        if let Some(detail) = hook.engine.take_revocation_wait_error() {
+            return Err(RunFailure::after(
+                Executed::default(),
+                FirmwareBoardError::CodeWatchRevocationTimeout { cpu, detail },
+            ));
+        }
+    }
     if let Some(pending) = nvme_pending.as_deref_mut() {
         let continuation = *pending;
         if continuation
@@ -761,7 +773,7 @@ pub(crate) fn run_shared_set_quantum(
         fetch_cache,
         on_syscall,
         cr8,
-        turbo,
+        &mut turbo,
         cr0_journal,
     );
 
@@ -771,6 +783,9 @@ pub(crate) fn run_shared_set_quantum(
     let device_ns = env.take_device_ticks().saturating_add(rdtsc_ns);
     let mmio_written = report.mmio_written;
     let rdtsc_cpl = (rdtsc_ns != 0).then(|| usize::from(vcpu.state.cs_selector.unwrap_or(0) & 3));
+    let revocation_error = turbo
+        .as_mut()
+        .and_then(|hook| hook.engine.take_revocation_wait_error());
     let executed = report_result(
         SetQuantumReport {
             cpu: report,
@@ -779,7 +794,16 @@ pub(crate) fn run_shared_set_quantum(
             rdtsc_cpl,
         },
         vcpu,
-    )?;
+    );
+    let executed = if let Some(detail) = revocation_error {
+        let error = FirmwareBoardError::CodeWatchRevocationTimeout { cpu, detail };
+        match executed {
+            Ok(executed) => Err(RunFailure::after(executed, error)),
+            Err(failure) => Err(failure),
+        }
+    } else {
+        executed
+    }?;
     // The instruction and its device-table access have ended. Drain before the next instruction
     // or before the worker publishes budget exhaustion for an exact-budget doorbell write.
     if mmio_written && let Some(pending) = nvme_pending {

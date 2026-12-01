@@ -147,7 +147,7 @@ pub(crate) struct SlowProfile {
     in_runs: u64,
     after_slow: u64,
     after_other: u64,
-    runs_by_exit: [u64; 5],
+    runs_by_exit: [u64; 7],
     /// Refusals of the memory helper, by `Refusal`.
     mem_refusals: [u64; REFUSALS],
     /// The linear addresses of the not-RAM refusals (the device registers generated code reaches).
@@ -175,7 +175,7 @@ impl SlowProfile {
             in_runs: 0,
             after_slow: 0,
             after_other: 0,
-            runs_by_exit: [0; 5],
+            runs_by_exit: [0; 7],
             mem_refusals: [0; REFUSALS],
             not_ram: HashMap::default(),
             rdtsc: HashMap::default(),
@@ -223,6 +223,8 @@ impl SlowProfile {
             TurboExit::Rdtsc => 2,
             TurboExit::RepPartial => 3,
             TurboExit::DeviceError => 4,
+            TurboExit::Kick => 5,
+            TurboExit::RevocationTimeout => 6,
         }] += 1;
         match slow {
             Some((rip, cpl, reason, instruction)) => {
@@ -330,7 +332,7 @@ impl SlowProfile {
             out,
             "turbo profile: host {:.2} s = in runs {:.2} s ({:.1} %) + after slow exits {:.2} s \
              ({:.1} %) + after other exits {:.2} s ({:.1} %); runs by exit: budget {} slow {} \
-             rdtsc {} rep-partial {} device-error {}; general steps {}",
+             rdtsc {} rep-partial {} device-error {} kick {} revocation-timeout {}; general steps {}",
             seconds(measured),
             seconds(self.in_runs),
             share(self.in_runs, measured),
@@ -343,6 +345,8 @@ impl SlowProfile {
             self.runs_by_exit[2],
             self.runs_by_exit[3],
             self.runs_by_exit[4],
+            self.runs_by_exit[5],
+            self.runs_by_exit[6],
             total,
         );
         let _ = write!(out, "turbo profile: memory helper refusals:");

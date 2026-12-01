@@ -225,7 +225,7 @@ pub(crate) enum ParallelStopError {
 /// One kick cell: the flag the sleeping thread watches and the thread to unpark.
 struct KickCell {
     flag: AtomicBool,
-    native_stop: Option<AtomicU8>,
+    native_stop: Option<Arc<AtomicU8>>,
     thread: OnceLock<Thread>,
 }
 
@@ -236,12 +236,12 @@ struct Kicks {
 }
 
 impl Kicks {
-    fn new(count: usize, native_stop: bool) -> Self {
+    fn new(native_stops: Option<Vec<Arc<AtomicU8>>>, count: usize) -> Self {
         Self {
             cells: (0..count)
-                .map(|_| KickCell {
+                .map(|cpu| KickCell {
                     flag: AtomicBool::new(false),
-                    native_stop: native_stop.then(|| AtomicU8::new(0)),
+                    native_stop: native_stops.as_ref().map(|stops| Arc::clone(&stops[cpu])),
                     thread: OnceLock::new(),
                 })
                 .collect(),
@@ -378,6 +378,7 @@ pub(crate) struct QuantumCall<'a, 'b> {
     pub(crate) consecutive_faults: &'a mut u64,
     pub(crate) stop: &'a mut dyn FnMut() -> bool,
     pub(crate) native_stop: Option<&'a AtomicU8>,
+    pub(crate) kick_peer: Option<&'a (dyn Fn(usize) + Sync)>,
     /// A guest machine stop requested by the host quantum, published after its charge.
     pub(crate) machine_stop: &'a mut Option<MachineStopReason>,
     /// The host quantum reached a terminal guest outcome. Published after its charge.
@@ -981,6 +982,9 @@ impl Worker<'_, '_, '_, '_> {
                 break;
             }
             // Clear the kick BEFORE looking at the APIC (see the module documentation).
+            if let Some(byte) = &sh.kicks.cells[cpu].native_stop {
+                byte.store(0, SEQ);
+            }
             sh.kicks.cells[cpu].flag.store(false, SEQ);
             if SERVICE_NVME && !nvme_pending && sh.remaining.load(SEQ) == 0 {
                 if !sh.finish_budget::<SERVICE_NVME>() {
@@ -1325,6 +1329,13 @@ impl Worker<'_, '_, '_, '_> {
         mut nvme_pending: Option<&mut bool>,
     ) -> Result<(Executed, Option<MachineStopReason>, bool), RunFailure<FirmwareBoardError>> {
         let cpu = self.cpu;
+        let kicks = &self.shared.kicks;
+        let count = self.shared.count;
+        let kick_peer = |peer| {
+            if peer < count {
+                kicks.kick(peer);
+            }
+        };
         let mut machine_stop = None;
         let mut guest_exit = false;
         let device_only = nvme_pending.as_deref().copied() == Some(true);
@@ -1345,7 +1356,8 @@ impl Worker<'_, '_, '_, '_> {
                 deadline_cut,
                 consecutive_faults,
                 stop,
-                native_stop: self.shared.kicks.cells[cpu].native_stop.as_ref(),
+                native_stop: self.shared.kicks.cells[cpu].native_stop.as_deref(),
+                kick_peer: Some(&kick_peer),
                 machine_stop: &mut machine_stop,
                 guest_exit: &mut guest_exit,
                 fetch_cache: self.fetch_cache.as_ref(),
@@ -1721,7 +1733,12 @@ fn run_threads_inner<R>(
             ))
         })
         .collect::<Result<_, _>>()?;
-    let kicks = Arc::new(Kicks::new(count, source_free));
+    let native_stops = (source_free || turbo.iter().any(Option::is_some)).then(|| {
+        (0..count)
+            .map(|cpu| bus.physical_memory().code_watch_stop_cell(cpu))
+            .collect()
+    });
+    let kicks = Arc::new(Kicks::new(native_stops, count));
     let com1 = Mutex::new(com1);
     let env = ThreadQuantumEnv {
         bus,

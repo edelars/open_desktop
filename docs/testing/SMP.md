@@ -623,6 +623,508 @@ cargo test --release -p od-host --offline --lib -- --ignored s6_43a_long_paralle
 
 Цепочка G-XMC использует правила порядка S6-40. В предыдущей пробе с CLD контроль `weak-host-ordering` дал 0 устаревших исходов, а мутация сверки поколения и байтов обнаруживалась host-wait протоколом. Эти исторические результаты приведены в отчёте.
 
+### M1c — focused turbo litmus gates
+
+The accepted narrow generated-code evidence is MP and SB on `Tso` turbo: 10,000
+rounds per litmus (20,000 total), independently reviewed. The command used for
+that focused slice was:
+
+```text
+cargo test -p od-machine --offline --lib generated_tso_message_passing_and_store_buffering_litmus -- --nocapture
+```
+
+The independently reviewed run used the earlier focused version of that test,
+containing MP and SB only. The current expanded body, with 15 ordinary fixtures
+at 10,000 rounds each, passed in the full `od-machine --lib` rerun. The post-injection rerun passed 2,958/2,958 in 118.54 seconds; its log is
+`work/s7-32/smp/m1c-checks/test-machine-post-injections.txt`. The earlier full
+rerun passed 2,953/2,953 in 124.01 seconds (`test-machine-rerun.txt`). Final
+retained-c7 verification passed `cargo test -p od-machine --lib --offline`:
+2,969 passed, 0 failed, 24 ignored in 117.43 seconds ([log](../../work/s7-32/smp/m1c-checks/final-test-machine.txt)).
+`cargo check --workspace --all-targets --offline` also exited 0
+([log](../../work/s7-32/smp/m1c-checks/final-cargo-check.txt)); format, layout,
+and diff checks exited 0. This is the latest full-library result. The earlier 20,000-round
+MP/SB review remains the independently reviewed narrow slice; it does not imply
+that the expanded body received that same test-specific review. These host tests
+exercise generated turbo code on shared RAM and check outcomes against the
+fixture's x86-TSO set. They do not prove all x86 ordering behaviors or a Windows
+guest run.
+
+Reviewed focused runtime checks also passed for a generated self-loop kick,
+both XMC publication protocols (100,000 publications each), remote PTE
+invalidation, split LOCK across a 16-byte boundary and a page boundary, and the
+CPL3 differential module (64/64). A/D coverage consists of guest-level
+concurrency stress plus a separate deterministic stale-walk test; neither
+guarantees that a particular CAS-conflict interleaving occurred. Focused
+commands:
+
+```text
+cargo test -p od-machine --offline --lib remote_code_write_kicks_a_peer_out_of_a_generated_self_loop -- --nocapture
+cargo test -p od-machine --offline --lib xmc_guest_flag_cpuid_shared_step_and_call_observe_100k_publications -- --nocapture
+cargo test -p od-machine --offline --lib xmc_guest_flag_peer_kick_without_cpuid_observes_100k_publications -- --nocapture
+cargo test -p od-machine --offline --lib remote_pte_publish_flag_and_guest_invlpg_load_the_new_frame -- --nocapture
+cargo test -p od-machine --offline --lib split_lock_across_sixteen_byte_and_page_boundaries_has_exact_sums -- --nocapture
+cargo test -p od-machine --offline --lib ad_bits_guest_walk_races_peer_clear_and_dirty_set -- --nocapture
+cargo test -p od-machine --offline --lib ad_helper_rejects_a_stale_pte_and_preserves_peer_dirty -- --nocapture
+cargo test -p od-machine --offline --lib tso_turbo_parts_require_parallel_mode_for_multiple_vcpus -- --nocapture
+```
+
+The split-lock/code-watch interaction previously reproduced a stochastic
+revocation timeout with odd epochs 7, sequence 16, and a five-second deadline.
+The reviewed fix scopes the active epoch to the whole `TurboEngine::run`,
+including its initial, internal, and final drains. The drain after `run`
+returns is outside the epoch, as is the interpreter split-lock gate. The engine
+reports `TurboExit::RevocationTimeout`, converted to host
+`FirmwareBoardError::CodeWatchRevocationTimeout`; an already retired quantum
+prefix is retained. Five focused exact-sum **split-lock** runs passed in
+1.23–1.31 seconds. The general LOCK-counter test also passed its focused run
+and the single full `od-machine --lib` run; its exact-sum result was not repeated
+five times. The focused general LOCK-counter command was:
+
+```text
+cargo test -p od-machine --offline --lib generated_tso_locked_counters_have_exact_sums_on_two_and_four_threads -- --nocapture
+```
+
+The complete `od-machine --lib` rerun passed
+2,953/2,953 in 124.01 seconds (baseline: 112 seconds); full `od-runner` passed
+in 740 seconds and `od-x86-runner` passed. `od-host` first hit 17
+`PermissionDenied` errors in sandbox NAT setup, then passed when rerun outside
+the sandbox. These are test-duration and functional results, not a performance
+improvement claim.
+
+The ACPI application in `firmware_boot_smoke.py` also exercises CPUID's
+`__cpuid(1)` wrapper, which contains valid `4c 87 c3` (`XCHG R8, RBX`). Before
+the fix, this application failed identically on the M1b baseline and M1c:
+their bounded firmware execution profiles did not admit this existing qword
+register form. A narrow firmware-only qword register-XCHG admission fix in
+`od-isa` was independently reviewed; its focused test passed 1/1. The final
+release-runner ACPI case returned exit 6 with reason `EFI_STOP 0x21` after
+6,580,429 retired instructions, and the full smoke command passed:
+
+```text
+python3 tests/system/firmware_boot_smoke.py
+```
+
+The script exited 0.
+
+Because M1b baseline and M1c failed at the same existing instruction before
+the narrowly scoped profile repair, this was a preexisting firmware-profile
+gap, not a turbo regression. Smoke is passed; the final golden and Linux
+functional results are recorded below.
+
+The optimized REP differential gate also passed in release mode: CPL0 and CPL3
+forms both matched the general step (2/2 tests; test time 0.31 seconds after a
+4 minute 34 second build). Command:
+
+```text
+cargo test -p od-machine --release --lib rep_string_forms_match_the_general_step --offline
+```
+
+The retained log is `work/s7-32/smp/m1c-checks/rep-release.txt`.
+
+#### Linux, golden, and W48 functional evidence
+
+The final release-runner S6-21 Linux check passed its N=1 control (exit 0,
+verified one online CPU) and all three N=2 runs: seed 24301 twice and seed
+24302 once. Each N=2 report retired exactly 2.5 billion instructions; strict
+`--require-smp-evidence` verification passed for all three. The repeated 24301
+JSON/verification outputs were byte-identical (report SHA-256 prefix
+`cb4bc3a9…`); the 24302 report SHA-256 prefix is `e71c607a…`. The in-process
+parallel `stage6_smp_probe` tests passed 3/3, and the serial `parallel_run`
+tests passed 44/44.
+
+The final-runner golden comparisons both returned `GOLDEN: MATCH`: G100
+(100 million instructions) and G3200 (3.2 billion instructions). The final W48
+N=1 Relaxed and TSO runs each retired 48 billion instructions across 972,754
+quanta and ended with `budget_exhausted`. `compare_windows.py` exited 0: COM1,
+framebuffer, and stop snapshot matched, and the report had 316 paths with zero
+differences. Artifacts are under
+`work/s7-32/smp/m1c-checks/w48-{relaxed,tso}/`; comparison output is
+`work/s7-32/smp/m1c-checks/w48-compare.txt`.
+
+The `wrun-det.sh` wrappers exited 1 after the runner produced complete
+artifacts because sandboxed `/usr/bin/time -l` could not read
+`sysctl kern.clockrate` (`Operation not permitted`). The reported 118/116-second
+elapsed times were collected under concurrent workload and do not form a valid
+performance ratio. No speed claim follows from them.
+
+The release long-litmus gate passed in three independent processes. Each ran
+`generated_tso_litmus_long_stress` over 15 fixtures with 1,000,000 rounds per
+fixture: all three processes exited 0, each reported 1/1 tests and zero
+forbidden outcomes. Durations were 412.20, 411.99, and 410.76 seconds. Command:
+`cargo test --release -p od-machine --offline --lib generated_tso_litmus_long_stress -- --ignored --nocapture`.
+Logs:
+
+```text
+work/s7-32/smp/m1c-checks/litmus-long-a.txt
+work/s7-32/smp/m1c-checks/litmus-long-b.txt
+work/s7-32/smp/m1c-checks/litmus-long-c.txt
+```
+
+M1c sensitivity is mutation-only; its results do not describe production
+behavior. Run the feature-gated tests with:
+
+```text
+cargo test -p od-machine --offline --lib --features turbo-weak-order turbo_weak_order_sensitivity_reports_forbidden_outcomes_and_checks_barriers -- --nocapture
+cargo test -p od-machine --offline --lib --features turbo-nonatomic-lock turbo_nonatomic_lock_sensitivity_reports_lost_counter_updates -- --nocapture
+```
+
+The final feature-enabled rerun observed 0 forbidden MP outcomes in 100,000
+rounds. The measured MP iterations were warmed generated TLB hits, with zero
+helper reads/writes, slow exits, or TLB fallbacks. This is **inconclusive
+sensitivity evidence** on that host, not proof that the weakened mapping is
+correct or a required positive witness. The non-atomic LOCK mutation lost 33
+of 40,000 expected updates with two vCPUs and 6,549 of 80,000 with four vCPUs.
+These counts are nondeterministic mutation results, not production behavior;
+they confirm that the lost-update mutation remains detectable. Final logs are
+`work/s7-32/smp/m1c-checks/sensitivity-weak-final.txt` and
+`work/s7-32/smp/m1c-checks/sensitivity-nonatomic-final.txt`.
+
+This command identifies the expanded ordinary-litmus test body that passed in
+the full `od-machine --lib` rerun above. Its result is evidence for the runtime
+gate; the separate MP/SB run remains the independently reviewed narrow slice:
+
+```text
+cargo test -p od-machine --offline --lib generated_tso_message_passing_and_store_buffering_litmus -- --nocapture
+```
+
+The Stage 6 long stress gates also passed: `parallel_probe_many_runs` with
+2,000 runs (1/1, 14.17 seconds), `stop_in_the_middle_many_runs` with 1,000 runs
+(1/1, 12.95 seconds), and `wake_up_many_rounds` with 50,000 rounds (1/1,
+2.73 seconds). All three processes exited 0; logs are
+`work/s7-32/smp/m1c-checks/stage6-{par,stop,wake}.txt`.
+
+**M1c timing update (2026-12-01).** The valid W48-only retry ran at `nice = -5`
+with the preserved M1c runner: Relaxed 104.114 s and TSO 105.856 s (TSO/Relaxed
+1.0167). Their reports matched: 48 billion retired, `budget_exhausted`, 316
+report paths and 0 differences. The earlier 118/116 s wrappers remain invalid
+as a ratio because they exited on the sandbox `sysctl kern.clockrate` check.
+W48 did not run the performance candidate described below, so its elapsed times
+are not a candidate-versus-baseline comparison.
+
+The final retained-c7 W48 pair also ran at `nice = -5`: Relaxed 74.848890125 s,
+TSO 80.339291875 s, ratio 1.073353 (+7.335%). Both runs retired 48 billion
+and stopped with `rc=5` at the budget. After absolute-path normalization,
+`compare_windows.py` exited 0: COM1, framebuffer, and stop matched; 316 report
+paths had zero differences. This is the final-c7 Relaxed/TSO order-cost result,
+not a candidate-versus-M1b result and not a speed claim. Measurements are in
+`work/s7-32/smp/m1c-checks/w48/m1c-w48-{relaxed,tso}-c7final/measurement.json`;
+comparison: `work/s7-32/smp/m1c-checks/w48/compare-c7final.txt`.
+
+The first Interleaved warm-reinstall candidate was compared on K3200 against
+the preserved M1c runner in two alternating rounds at `nice = -5`. Old M1c
+medians were 3.923/3.892 s; candidate medians were 3.554/3.538 s. Both rounds
+passed the functional comparison. The candidate recovers about 9% versus old
+M1c, but remains about 4–5% slower than the fresh M1b reference at 3.391 s, so
+ISSUE-687 stays open. Against M1b, the candidate still has elevated counters:
+`helper_writes` 277,980 → 424,434, `leaf_drops` 15,603 → 28,917,
+`wtlb_flushes_tables` 17,511 → 30,836, and `general_steps` 825,638 → 838,944.
+The matching deltas in general steps, leaf drops and table write-TLB flushes
+indicate that another source of table-watch churn remains; it is tracked for a
+separate candidate and is not fixed by this reinstall optimization.
+
+The focused warm-reinstall microbenchmark and its exact scope are recorded in
+[ISSUE-687](../KNOWN_ISSUES.md#issue-687). Its improvement is limited to that
+synthetic cached-block path. The S6-21 Linux probe, G100/G3200 goldens, W48
+functional equality, expanded ordinary litmus, release long litmus, and listed
+Stage 6 long stress gates passed as described above. The final parallel-cycle
+performance measurement belongs to M1d. Functional M1c verification is accepted.
+The K3200 `<2%` regression gate failed: retained c7 is +2.63%/+2.57% slower than
+M1b in two rounds with disjoint ranges. The user explicitly waived this gate for
+M1c closeout and authorized recording the regression and proceeding with the M1c
+commit/J2 transition. ISSUE-687 remains open, and J2 must target this K3200
+regression; no speed claim is made.
+
+**M1c REP temporary-walk candidate (2026-12-01).** In `Interleaved`, the
+temporary source and destination walks used by REP now use `fast_translate`;
+`Parallel` retains stabilized walks and full revocation behavior. The walks are
+kept local to the REP operation rather than installed in the persistent lookup
+cache. The focused regression rewrites the destination PTE between REP calls
+and checks `Relaxed`, `Tso`, and `Parallel`; additional checks cover a
+destination alias of the page table, REP table-alias rejection, translated-code
+stores, PDE dirty-bit behavior, TSO element fences, general-step parity, and
+partial progress. Sol review accepted the production delta and the added alias
+test.
+
+The same-mode release microbenchmark used five separate ordinary-user
+`nice = -5` processes, each with 2,048 iterations × 9 repetitions. Across
+processes, the median was 594 ns/call for candidate 1 and 565 ns/call for
+candidate 2 (about 4.9% lower); per-process ranges were 572–607 and 545–575
+ns/call. The diagnostic samples showed one fewer table write-TLB flush per
+sample (2 to 1); leaf drops and helper writes were zero in both. This synthetic
+warm REP result does not establish an end-to-end improvement. The separate
+candidate 2 runner is staged at
+`work/s7-32/smp/m1c-checks/perf-candidate2/od-runner-m1c-perf-candidate2`,
+SHA-256 `33cf4a2f598b0e4d1edf337dbf7826f2224ec8fd52c8f8506741cbbe7498780b`.
+Two alternating K3200 rounds measured candidate 1 at 3.554236/3.562905 s and
+candidate 2 at 3.502992/3.528186 s. Functional reports, COM1 and NVRAM
+matched in both comparisons. Candidate 2 improves about 1.0–1.4% against
+candidate 1, but remains roughly 3–4% slower than the fresh M1b reference at
+3.391 s; ISSUE-687 remains open.
+Candidate 2’s first-round counters moved near the M1b baseline relative to
+candidate 1: `helper_writes` 424,434→277,967, `leaf_drops` 28,917→15,603,
+`wtlb_flushes_tables` 30,836→17,513, `general_steps` 838,944→825,638,
+`code_writes` 108,664→95,350, and `tlb_fills` 1,638,345→1,491,259. This is
+consistent with reduced REP-related walk churn, though aggregate counters do
+not attribute every individual event to REP.
+
+**Rejected M1c active-epoch candidate (2026-12-01).** A reviewed prototype
+entered `CodeWatchQuantum` only for `Parallel`; focused checks covered exact
+0/2/4 epoch counts across Interleaved→Parallel→Interleaved runs, watched-code
+replacement, revocation coalescing/acknowledgement, concurrent registration,
+and split-lock boundaries. The release short-quantum comparison used five
+ordinary-user `nice = -5` processes, each 4,096 calls × 9 repetitions. The
+across-process medians were 306 ns/run for candidate 2 and 305 ns/run for the
+prototype; within-process ranges overlapped substantially. This 1 ns (about
+0.3%) difference did not confirm a speedup, so the production and test-only
+prototype changes were reverted before a runner or K3200 comparison. Raw
+process results and the reproduction command are in
+`work/s7-32/smp/m1c-checks/perf-candidate3/active-epoch-microbenchmark.md`.
+
+**M1c candidate 4: Interleaved A/D snapshot fast path (2026-12-01).** For
+`Interleaved`, `apply_ad` skips a live PTE check only when that walk snapshot
+already has the required A/D bits. Missing bits still use the existing live
+Acquire load, compatibility check and bounded AcqRel CAS merge; `Parallel`
+always revalidates, including saturated snapshots. Focused checks passed for
+Interleaved preset and cold A/D snapshots, a Parallel saturated-A/D snapshot
+followed by peer PTE remap, the existing stale-PTE/peer-dirty test, and REP
+dirty-bit preservation for a shared 2 MiB PDE. Sol review accepted the
+production change and benchmark harness.
+
+The same-mode helper microbenchmark ran five ordinary-user `nice = -5`
+processes, each with 262,144 four-entry walks × 9 repetitions. Preset-A/D
+process medians were 5.503/5.735/5.519/5.481/5.523 ns/walk for candidate 2
+and 4.437/4.650/4.430/4.491/4.577 for candidate 4. Across-process medians
+were 5.519 and 4.491 ns/walk (18.6% lower); process-median ranges did not
+overlap. The cold-A/D control medians were 6.618/6.713/6.486/6.539/6.489 and
+6.494/6.757/6.494/6.608/6.497 ns/walk; those ranges overlap and show no
+meaningful cold-path change. Raw elapsed values and batch ranges are in
+`work/s7-32/smp/m1c-checks/perf-candidate4/ad-helper-microbenchmark.md`.
+
+Two alternating K3200 rounds functionally matched reports, COM1 and NVRAM.
+Candidate 2 measured 3.553474/3.483866 s; candidate 4 measured
+3.476326/3.466065 s, about 0.5–2.2% faster than candidate 2. The fresh M1b
+reference median was 3.389380 s (range 3.383–3.427 s); candidate 4 ranges were
+3.436–3.501 s and 3.443–3.501 s, disjoint from that baseline range. Candidate
+4 remains about 2.3–2.6% slower than the M1b median, so ISSUE-687 remains open.
+Runner:
+`work/s7-32/smp/m1c-checks/perf-candidate4/od-runner-m1c-perf-candidate4`,
+SHA-256 `3f0176c06eff72c6f4d27aba5ed8af69cf23cf42a0a13acb198f74de2a03ec3b`;
+built with `cargo build -p od-runner --release --offline` using workspace
+release settings (fat LTO, one codegen unit).
+
+#### M1c candidate 5: skip duplicate table-watch registration
+
+`fill_fast` now uses the caller's stabilized walk to get the leaf table in
+Interleaved mode and skips its repeated `watch_tables` pass. The pending-journal
+drain, rewalk and comparison remain in place; Parallel retains the original
+watch-registration path. Sol review accepted the production change and test
+harness. Focused checks passed for pending watched-write draining and remapped
+table registration, table-alias refusal, 2 MiB PDE dirty-bit preservation,
+Parallel sibling write-TLB revocation and the generated TSO litmus.
+
+Five release benchmark processes ran as the ordinary user at `nice = -5`, each
+with 262,144 scalar `mem_helper` calls × 9 alternating batches. Across-process
+medians for candidate 2/candidate 5 were 47.403/40.258 ns per read and
+56.349/48.743 ns per write. The per-process batch ranges were disjoint in all
+ten comparisons. Full raw measurements and reproduction command:
+`work/s7-32/smp/m1c-checks/perf-candidate5/scalar-helper-microbenchmark.md`.
+
+Two alternating K3200 rounds functionally matched reports, COM1 and NVRAM.
+Candidate 4 measured 3.511017/3.520103 s; candidate 5 measured
+3.498664/3.491149 s. The fresh M1b reference median was 3.398810 s (range
+3.379–3.434 s); candidate 5 ranges were 3.480–3.520 s and 3.460–3.538 s,
+disjoint from the baseline range. Candidate 5 remains 2.72–2.94% slower than
+the M1b median, so the `<2%` gate is still unmet and ISSUE-687 remains open.
+Runner: `work/s7-32/smp/m1c-checks/perf-candidate5/od-runner-m1c-perf-candidate5`,
+SHA-256 `836b8d4413dae2dd052bf3ef000f622bf04cfd62ad8739828b4a888e76f35ad0`;
+built with `cargo build -p od-runner --release --offline` using workspace
+release settings (fat LTO, one codegen unit).
+
+#### M1c scoped profile and candidate 6
+
+Six alternating K3200 pairs plus two pilots were sampled with `/usr/bin/sample
+PID 3 1 -mayDie` immediately after process launch. Each exact 3.2-billion-step
+run used ordinary UID at `nice = -5`; each 3-second early sample covers roughly
+85–88% of the 3.4–3.5-second run. `register_code_pages` accounted for 1.24% of
+self and 2.02% inclusive samples (275 inclusive samples, 218 under `code_for`);
+`code_watch_for` added 0.794 percentage points. Candidate 5 recorded 3.825
+million cached reinstalls. Native Rust symbols are visible, while generated
+JIT PCs appear as `???`; absent M1b frames may be due to inlining/LTO. Treat this
+as directional hotspot evidence, not causal attribution or an end-to-end speed
+claim. Raw profile: `work/s7-32/smp/m1c-checks/profiling/session.json` and its
+`.sample` files.
+
+Candidate 6 attempted a direct single-page `register_code_page` call in the
+Interleaved cached-reinstall branch, keeping Parallel and multipage callers on
+their existing paths. Sol accepted the production change, a mode-transition
+watch-invalidation test, and the benchmark. Five ordinary-user release
+processes at `nice = -5` measured 2,048 warm reinstalls × 9 alternating pairs.
+Across-process medians were 387.594 ns/reinstall for the wrapper and 384.989 ns
+for the direct call (2.605 ns difference); per-process ranges overlapped in all
+five pairs. At 3.825 million reinstalls this projects to about 10 ms, below the
+~24 ms remaining gate gap and ~6.5 ns/reinstall threshold. Candidate 6 was
+reverted; no runner or K3200 comparison was produced. This result does not
+confirm a speedup. Raw benchmark: `work/s7-32/smp/m1c-checks/perf-candidate6/single-page-code-watch-microbenchmark.md`.
+
+#### M1c candidate 7: reuse cached code-watch ownership
+
+On an Interleaved cached block hit, candidate 7 removes the repeated
+`register_code_pages` call. The existing block already owns its code watch;
+invalidation and cache drop remove blocks before clearing that bit. Initial
+compilation/registration, Parallel, singles, crossings, multipage paths and
+`note_leaf_ref` behavior remain unchanged. Sol accepted the production change,
+test-only baseline override and benchmark. Focused tests cover leaf-table write
+followed by cached reinstall and a pending code/DMA write, remapping the fetch
+to another physical code page, code-page/leaf-table alias with reinstall and
+cache-reset watch clearing, and Parallel code-write invalidation.
+
+Five ordinary-user release processes at `nice = -5` measured 262,144 warm
+reinstalls × 9 alternating pairs. Across-process medians were 378.701 ns for
+the old registration path and 371.647 ns for cached ownership, saving 7.054 ns
+per reinstall. Process medians all favored the candidate by 6.339–7.652 ns;
+batch ranges were disjoint in four of five processes and narrowly overlapped
+in one. At 3.825 million cached reinstalls, this projects about 27.0 ms; this
+is a focused projection rather than an end-to-end timing result. Raw protocol:
+`work/s7-32/smp/m1c-checks/perf-candidate7/cached-code-watch-ownership-microbenchmark.md`.
+
+Two alternating K3200 rounds functionally matched. M1b measured
+3.298171/3.292683 s; candidate 7 measured 3.384804/3.377179 s, +2.63%/+2.57%
+with disjoint ranges, so the `<2%` gate remains unmet. An adjacent candidate
+5/7 comparison measured 3.401130/3.402347 s with overlapping ranges, giving no
+robust end-to-end advantage. Candidate 7 is retained as a narrow safe
+simplification supported by the focused microbenchmark; no K3200 speedup is
+claimed and ISSUE-687 remains open. Runner:
+`work/s7-32/smp/m1c-checks/perf-candidate7/od-runner-m1c-perf-candidate7`,
+SHA-256 `622efc0b61844964830cf3bcce999123f82aa6deb3e9fd0fcf1c167991eedeea`;
+built with `cargo build -p od-runner --release --offline` using workspace
+release settings (fat LTO, one codegen unit).
+
+#### Rejected M1c candidate 8: aligned RAM word pairs
+
+Candidate 8 replaced the dynamic base adjustment with a 16-byte-aligned pair
+of `AtomicU64` cells. `lead`, guest extent, and access semantics were intended
+to remain unchanged. Sol reviewed the production delta and benchmark. Focused
+checks passed across all 16 leads, the final qword in the extent, and an
+in-range 16-byte compare-exchange. The paired release microbenchmark called
+non-inlined width-8 `RamStorage::operand_ptr` directly, with five ordinary-UID
+processes at `nice = -5`, nine alternating pairs per process, and 262,144
+lookups per pair. Candidate 8 was slightly slower: process medians were
+1.090206–1.091957 ns versus 1.078922–1.079082 ns for a 4 KiB backing, and
+1.094978–1.102131 ns versus 1.079559–1.081146 ns for a 2 MiB backing. This
+pointer-only benchmark excludes region lookup and `fast_translate`.
+
+Production release disassembly confirmed four base-alignment instructions were
+removed from `ram_only_page_host_ptr`, with region lookup, range, and guest
+alignment checks retained. Despite that structural reduction, one alternating
+K3200 c7/c8 pair at `nice = -5` matched reports, COM1, and NVRAM but was slower
+for c8: c7 median 3.350427 s (range 3.343715–3.387650 s); c8 median 3.430197 s
+(range 3.428285–3.539273 s). Candidate 8 was reverted; candidate 7 remains.
+There was no reverse-order pair or W120 run. Raw samples, exact assembly, and
+runner hashes: `work/s7-32/smp/m1c-checks/perf-candidate8/candidate8-rejected.md`.
+
+#### Rejected M1c candidate 9: reuse the stabilized cold-fetch walk
+
+The prototype reused the already stabilized initial walk on a successful
+Interleaved fast-fetch miss, retaining table/code-watch registration, A/D and
+leaf-reference work while skipping two repeated translations. Parallel and
+fallback/crossing paths were unchanged. Sol accepted the production delta and
+test-only benchmark fixture. The fixture returned an uncached RDTSC stub after
+translation, watch and A/D preparation, before compile/cache insertion, so each
+timed call remained a cold `code_for` miss without growing the code arena.
+
+Five ordinary-user release processes at `nice = -5` ran 262,144 calls × 9
+alternating pairs. The pre-compilation fetch-preparation medians (old/candidate)
+were 115.371–115.987/45.503–46.502 ns per call for 4 KiB pages and
+102.311–103.110/41.306–41.634 ns per call for 2 MiB pages. An untimed
+diagnostic entry per path confirmed fast translations 3→1, page-pointer
+resolutions 15→5 and 12→4 respectively, no stabilization retries, equal A/D
+and code-watch state, and no block-cache growth. This isolates translation and
+watch preparation; it excludes JIT compilation and is not a full-workload
+performance result. The initial invalid fixture attempt is retained separately
+under `invalid-initial-run/` and is not timing evidence. Protocol and logs:
+`work/s7-32/smp/m1c-checks/perf-candidate9/protocol.md`.
+
+Two alternating K3200 rounds functionally matched. Round 1 measured c7/c9
+medians 3.392780/3.353430 s. Round 2 measured c9/c7 medians 3.391390/3.389610 s;
+the c9 range was 3.351–3.523 s and the full-run ranges overlapped. The second
+round showed no advantage, so candidate 9 was reverted and no end-to-end
+speedup is claimed. The separate runner is retained for evidence at
+`work/s7-32/smp/m1c-checks/perf-candidate9/od-runner-m1c-perf-candidate9`,
+SHA-256 `3ef01fd5c7ccac77afb35a0871f88a6aa37f90e8b6464629f9064efb2654df57`.
+ISSUE-687 remains open.
+
+#### Rejected M1c candidate 10: fold allocation bias into the prefix
+
+Candidate 10 retained the `Vec<AtomicU64>` allocation and folded its 0/8-byte
+alignment bias into `lead`; allocation sizing still used the original guest
+lead and kept the spare cell. Scalar accesses and page-pointer resolution
+therefore addressed the same bytes as candidate 7. Both 16-byte primitives
+checked the computed host pointer alignment. Sol accepted the production
+change. Focused `ram_storage::tests` passed 14/14, including all 16 guest leads,
+old/new pointer equivalence, allocation extent, byte-image equivalence, qword,
+CAS/RMW/failed CAS and final byte; the existing 16-byte CAS test passed 1/1.
+
+Production release disassembly removed the four dynamic alignment instructions
+from `ram_only_page_host_ptr` while retaining region lookup, bounds, and guest
+alignment checks. Two alternating K3200 rounds at ordinary UID and `nice = -5`
+matched reports, COM1, and NVRAM. Candidate 7/c10 medians were 3.382596/3.422349
+s in round 1, and 3.381097/3.423364 s in round 2. Candidate 10 was 39.753 and
+42.267 ms slower respectively; round 1 sample ranges were disjoint, with a
+narrow overlap in round 2. Candidate 10 was reverted; no W120 run was made.
+Raw timing reports, per-run logs, exact assembly, and runner hashes:
+`work/s7-32/smp/m1c-checks/perf-candidate10/candidate10-rejected.md`.
+
+#### M1c injection ledger
+
+A passing normal-path test and a mutation test are separate evidence. This ledger
+records 14 planned cases: five caught memory mutations, seven caught JIT/STOP
+mutations, one passing TSO-interleaved negative API gate, and one caught REP
+structural mutant. The structural emitter checks and the runtime weak-order
+witness are reported separately. Results are recorded in
+`work/s7-32/smp/m1c-checks/injections/memory/REPORT.md`,
+`work/s7-32/smp/m1c-checks/injections/memory/results.md`,
+`work/s7-32/smp/m1c-checks/injections/jit/results.md`, and the REP trace logs
+listed below.
+
+| # / plan | Injected defect | Focused normal-path check and status | Mutation execution and observation | Next step |
+|---|---|---|---|---|
+| 1 / M1c-1 | Flip the `A`/`R` opcode bit in `LDADDAL`. | A64 local assembler fixture passed. | **Caught structurally:** exact emitted words differed; exit 101. JIT result 01. | No additional mutation work; retain assembler fixture and result log. |
+| 2 / M1c-2 | Permit `Tso` on an interleaved engine. | `tso_turbo_parts_require_parallel_mode_for_multiple_vcpus` passed the negative API check. | **Passed negative API gate; N/A as a source mutant.** | Keep this API invariant covered; do not count it as a source-mutant catch. |
+| 3 / M1c-3 | Emit `STR` instead of `STLR` for a TSO store. | `tso_scalar_sse_and_fence_templates_emit_expected_barriers` passed. | **Caught structurally** in the actual JIT emitter; expected `STLR X9, [X13]` was missing (JIT result 03a). Separately, the broader weak-order runtime feature observed 0 forbidden MP outcomes in 100,000 rounds: **inconclusive**, not a hardware witness. The run used warmed generated TLB hits with no helper, slow exit, or fallback (`sensitivity-weak-final.txt`). | Keep structural-byte and runtime evidence distinct; retain source mapping rationale. Do not claim a weak-order witness or correctness from 0/100k. |
+| 4 / M1c-3 | Remove REP outer fences and weaken REP element atomicity (`turbo-no-rep-fence`). | Production concurrent generated REP MOVSD MP had forbidden=0/10,000 (`rep-mp-default.txt`). Deterministic actual-path test `tso_rep_movsd_keeps_outer_fences_around_atomic_elements` passed and checks before-fence → atomic elements → after-fence. | **Caught structurally; Sol trace review accepted.** Normal and mutant logs: `rep-trace-normal.txt`, `rep-trace-mutant.txt`; the mutant fails the ordering assertion. Separately, `turbo-no-rep-fence` MP had forbidden=0/100,000 and reported the sensitivity fallback (`rep-mp-no-rep-fence.txt`): **inconclusive**, not a hardware witness. It is compound, scoped to isolated unwatched RAM, relaxes element atomicity, and omits generation/Release metadata; it does not test generation-based snapshots. | Keep the test assertion scoped to actual REP ordering; do not attribute generation/snapshot validation to the diagnostic mutant. |
+| 5 / M1c-3 | Replace A/D update CAS behavior with `fetch_or`. | `ad_helper_rejects_a_stale_pte_and_preserves_peer_dirty` passed. | **Caught:** assertion failure, memory mutation 3c. | No additional mutation work; retain the deterministic stale-PTE test and log. |
+| 6 / M1c-4 | Use `LDADDL` without acquire (`A`) for LOCK ADD. | `tso_locked_templates_match_general_step_and_emit_ordered_lse` passed. | **Caught structurally** in actual JIT emitter; ordered `LDADDAL` was missing (JIT mutation 04a). | Retain exact LSE emission check and result log. |
+| 7 / M1c-4 | Implement TSO LOCK CMPXCHG with `ldr`/`str` instead of an atomic. | `generated_tso_locked_counters_have_exact_sums_on_two_and_four_threads` passed. | **Caught:** mutant count 1,985 vs 2,000; JIT mutation 04b. This is CMPXCHG evidence, separate from the `INC` sensitivity run. | Retain the exact counter check and result log. |
+| 8 / M1c-4 | Execute a misaligned LOCK in an LSE template rather than exiting before it. | `split_lock_across_sixteen_byte_and_page_boundaries_has_exact_sums` passed. | **Caught:** mutant process received SIGBUS (signal 10); JIT mutation 04c. | Retain both boundary cases and result log. |
+| 9 / M1c-5 | Replace parallel `CMPXCHG16B` with a separate read/write pair. | `cmpxchg16b_is_atomic_and_failed_comparisons_write_back` passed. | **Caught:** assertion failure, memory mutation 5a. | Retain atomic primitive check and result log. |
+| 10 / M1c-5 | Check write permission after the `CMPXCHG16B` read-first walk. | `cmpxchg16b_is_atomic_in_parallel_and_interleaved_modes` passed. | **Caught:** assertion failure, memory mutation 5b. | Retain W-bit checks and result log. |
+| 11 / M1c-6 | Omit the kick-byte check in the generated lookup stub. | `generated_native_stop_kick_is_bounded_and_budget_control_is_finite` passed. | **Caught:** mutant took 25,326,916 ns, exceeding 1,000,000 ns; JIT mutation 06a. | Retain the bounded STOP test and result log. |
+| 12 / M1c-6 | Let `rdtsc_helper` extend a run while the kick byte is set. | `rdtsc_helper_does_not_extend_a_stopped_run` passed. | **Caught:** mutant helper returned 23, expected -1; JIT mutation 06b. | Retain the STOP guard test and result log. |
+| 13 / M1c-7 | Read code bytes before peer revocation acknowledgement. | `code_snapshot_is_taken_after_peer_revocation_acknowledgement` passed. | **Caught:** assertion failure, memory mutation 7a. | Retain the pre-ack snapshot test and result log. |
+| 14 / M1c-7 | Stop servicing the local revocation inbox while waiting for peer acknowledgement. | `active_engines_service_mutual_revocations_while_both_wait` passed, including 10,000 mutual waits. | **Caught:** assertion failure, memory mutation 7b. | Retain the bounded mutual-wait test and result log. |
+
+The non-atomic LOCK mutation separately lost 33 of 40,000 updates with two
+vCPUs and 6,549 of 80,000 with four vCPUs. These nondeterministic results cover
+the `INC` path only; they do not stand in for the CMPXCHG or CMPXCHG16B catches.
+The REP hardware feature run's 0/100,000 is also inconclusive: structural
+before-fence/elements/after-fence evidence is the accepted fallback, not a
+positive hardware observation. These mutation checks make no performance claim.
+
+The non-atomic LOCK mutation was separately observed to lose 33 of 40,000
+updates with two vCPUs and 6,549 of 80,000 with four vCPUs. This is a
+nondeterministic lost-update sensitivity result for the tested `INC` path only;
+it does not establish sensitivity for CMPXCHG or CMPXCHG16B. No positive
+sensitivity result is claimed for unrun injections.
+
+The weak-order run produced no forbidden MP witness on this host, so it is not a
+positive observation of the mutation. Per the M1c sensitivity rule, the
+0/100,000 result is recorded with its warmed-hit-path limitation and the
+source-based D3 mapping rationale ([ADR-0024, D3](../decisions/ADR-0024-windows-smp-turbo.md#решение-d3-порядок-памяти-в-коде-turbo--c1-с-проверкой-выравнивания)); the separate non-atomic LOCK mutation supplies the required lost-update sensitivity control. This satisfies the planned fallback for a host that does not observe a weak-order witness, without claiming that the weakened mapping is correct.
+Revocation protocol tests (6/6, including 10,000 mutual waits and the
+five-second timeout) and `PhysicalMemory` tests (39/39) remain accepted unit
+evidence, not substitutes for those gates. No acceleration claim follows from
+these functional checks.
+
 ## 6. Evidence and failure handling
 
 Every run records: fixture and corpus SHA-256; test ID; source revision; runner commit; compiler/toolchain and flags; mode; CPU model, OS and thread count; iteration count; seed or explicit schedule; elapsed time; histogram; and exit/result status. Physical-x86 evidence goes in `docs/reports/data/stage6/`; temporary logs and binaries stay under ignored `work/stage6/`.

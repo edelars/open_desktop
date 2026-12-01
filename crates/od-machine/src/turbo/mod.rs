@@ -21,6 +21,8 @@
 mod jit;
 mod profile;
 #[cfg(test)]
+mod revocation_tests;
+#[cfg(test)]
 mod tests;
 
 use crate::page_walk::{Long64ProbeConfig, RamAccessOperation, TrackedAccessRequest};
@@ -31,6 +33,7 @@ use od_jit::exec_arena::ExecutableArena;
 use profile::{Refusal, SlowProfile, SlowReason};
 use std::collections::HashMap as StdHashMap;
 use std::collections::HashSet as StdHashSet;
+use std::sync::atomic::Ordering;
 
 /// A multiply-rotate hasher for integer keys (the maps here are keyed by RIPs and pages).
 #[derive(Default, Clone, Copy)]
@@ -77,6 +80,8 @@ pub(crate) const EXIT_REP_PARTIAL: u64 = 6;
 /// An RDTSC retired and its boundary belongs to the set loop (no fast transition, or an
 /// interrupt to deliver there).
 pub(crate) const EXIT_BOUNDARY: u64 = 7;
+/// A scheduler kick stopped generated code at a lookup boundary.
+pub(crate) const EXIT_KICK: u64 = 8;
 
 /// Memory helper op bits.
 pub(crate) const OP_WRITE: u64 = 0x10;
@@ -316,6 +321,8 @@ pub(crate) struct TurboCtx {
     pub cr8_helper: usize, // 208
     /// The current engine's journal bit, checked after INVLPG retires.
     pub watch_pending: usize, // 216
+    /// The owning vCPU's scheduler stop byte, checked at generated lookup boundaries.
+    pub stop: usize, // 224
 }
 
 pub(crate) const CTX_BUDGET: u32 = 0;
@@ -340,6 +347,7 @@ pub(crate) const CTX_CMP_B: u32 = 192;
 pub(crate) const CTX_CR8: u32 = 200;
 pub(crate) const CTX_CR8_HELPER: u32 = 208;
 pub(crate) const CTX_WATCH_PENDING: u32 = 216;
+pub(crate) const CTX_STOP: u32 = 224;
 // S7-32: the fields generated code reaches by these offsets are where the offsets say.
 const _: () = assert!(std::mem::offset_of!(TurboCtx, xmm) == CTX_XMM as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, cmps_helper) == CTX_CMPS_HELPER as usize);
@@ -348,6 +356,7 @@ const _: () = assert!(std::mem::offset_of!(TurboCtx, cmp_b) == CTX_CMP_B as usiz
 const _: () = assert!(std::mem::offset_of!(TurboCtx, cr8) == CTX_CR8 as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, cr8_helper) == CTX_CR8_HELPER as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, watch_pending) == CTX_WATCH_PENDING as usize);
+const _: () = assert!(std::mem::offset_of!(TurboCtx, stop) == CTX_STOP as usize);
 
 /// The code mode of a run: which generated code the engine may run (ADR-0023 decision 7). It is a
 /// key of the code cache (`blocks`, `singles`, `crossings`), computed once per run by the set loop
@@ -366,6 +375,37 @@ pub(crate) enum CodeMode {
     /// not check alignment): no generated code; the engine decodes, keeps the code pages and the
     /// tables watched and hands the general step its decode (slice C5a).
     UserNoCode,
+}
+
+/// Memory ordering selected when a turbo engine is created. The order is part of every generated
+/// code key so cached blocks can never be reused across compilation modes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MemoryOrder {
+    #[default]
+    Relaxed,
+    Tso,
+}
+
+type CodeKey = (u64, u64, CodeMode, MemoryOrder);
+
+fn code_key(rip: u64, page: u64, mode: CodeMode, memory_order: MemoryOrder) -> CodeKey {
+    (rip, page, mode, memory_order)
+}
+
+#[cfg(test)]
+mod memory_order_key_tests {
+    use super::{CodeMode, MemoryOrder, code_key};
+
+    #[test]
+    fn generated_code_cache_key_includes_memory_order() {
+        let relaxed = code_key(0x1000, 0x20, CodeMode::Supervisor, MemoryOrder::Relaxed);
+        let tso = code_key(0x1000, 0x20, CodeMode::Supervisor, MemoryOrder::Tso);
+        assert_ne!(relaxed, tso);
+        assert_eq!(
+            relaxed,
+            (0x1000, 0x20, CodeMode::Supervisor, MemoryOrder::Relaxed)
+        );
+    }
 }
 
 impl CodeMode {
@@ -441,6 +481,10 @@ pub(crate) struct RunEnv<'a> {
     /// S7-32 J1c: the CR8 cell of the set (`Cpl0ProfileSet::cr8_tpr`), bound to the TPR by the
     /// loop's `Cr8TprLink`; `MOV CR8` of generated code reads and writes it (`cr8_helper`).
     pub cr8: Option<*const std::cell::Cell<u8>>,
+    /// Shared scheduler stop byte for generated lookup boundaries and out-of-line helpers.
+    pub native_stop: Option<&'a std::sync::atomic::AtomicU8>,
+    /// Wakes peers when a watch journal or revocation becomes pending.
+    pub kick_peer: Option<&'a (dyn Fn(usize) + Sync)>,
 }
 
 impl RunEnv<'_> {
@@ -719,6 +763,10 @@ pub(crate) enum TurboExit {
     /// [`TurboEngine::take_device_error`] gives the error the general step's access would have
     /// returned (the device was reached once).
     DeviceError,
+    /// The scheduler stop byte was observed at a generated lookup boundary.
+    Kick,
+    /// A watch registration could not obtain peer revocation acknowledgements in time.
+    RevocationTimeout,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -731,6 +779,23 @@ pub(crate) struct TurboOutcome {
 pub(crate) struct TurboEngine {
     /// The vCPU whose page-watch bits and write journal this engine owns.
     engine_index: usize,
+    /// Benchmark-only switch that preserves the pre-candidate revalidation path while keeping
+    /// `ExecutionMode::Interleaved` and its host memory ordering identical to the candidate.
+    #[cfg(test)]
+    test_force_full_revalidation: bool,
+    /// Benchmark-only switch that preserves REP's pre-candidate temporary-walk behavior.
+    #[cfg(test)]
+    test_force_stabilized_rep_walks: bool,
+    /// Benchmark-only switch that preserves `fill_fast`'s duplicate stable-table registration.
+    #[cfg(test)]
+    test_force_duplicate_fast_fill_watch_pass: bool,
+    /// Benchmark-only switch that preserves code-watch registration on an Interleaved cached hit.
+    #[cfg(test)]
+    test_force_code_watch_registration_on_cached_hit: bool,
+    /// Benchmark-only switch that preserves the full cold-fetch revalidation path.
+    #[cfg(test)]
+    test_force_full_cold_fetch_revalidation: bool,
+    memory_order: MemoryOrder,
     arena: CodeArena,
     entry: usize,
     exit_common: usize,
@@ -751,9 +816,9 @@ pub(crate) struct TurboEngine {
     view: Box<TlbView>,
     stamp: u64,
     /// Blocks by (RIP, physical page, code mode).
-    blocks: HashMap<(u64, u64, CodeMode), BlockInfo>,
+    blocks: HashMap<CodeKey, BlockInfo>,
     /// Physical page -> keys of the blocks on it.
-    code_pages: HashMap<u64, Vec<(u64, u64, CodeMode)>>,
+    code_pages: HashMap<u64, Vec<CodeKey>>,
     /// Physical page -> bitmap of its bytes that compiled instructions came from.
     code_bytes: HashMap<u64, Box<[u64; 64]>>,
     /// Physical pages known to be page-table frames of cached translations: bit 0 a leaf
@@ -761,11 +826,11 @@ pub(crate) struct TurboEngine {
     pt_frames: HashMap<u64, u8>,
     offsets: StateOffsets,
     paging_key: Option<SlotKey>,
-    singles: HashMap<(u64, u64, CodeMode), BlockInfo>,
+    singles: HashMap<CodeKey, BlockInfo>,
     /// Blocks of one instruction crossing a page, by (RIP, first physical page): the physical
     /// page of the rest and the code. Kept out of `blocks`: every install walks the second page
     /// again.
-    crossings: HashMap<(u64, u64, CodeMode), (u64, usize)>,
+    crossings: HashMap<CodeKey, (u64, usize)>,
     /// Per physical page: the RIPs of its singles, slow decodes and stub lookups.
     page_extras: HashMap<u64, Vec<u64>>,
     /// Per leaf table frame: the index of the list of TLB and lookup entries filled through it.
@@ -794,6 +859,8 @@ pub(crate) struct TurboEngine {
     refusal: Option<Refusal>,
     /// S7-32: the error of a device access of generated code (`OP_MMIO`), for the loop.
     device_error: Option<crate::page_walk::TrackedAccessError>,
+    /// A watch registration exceeded its bounded peer-wait interval.
+    revocation_wait_error: Option<String>,
 }
 
 // SAFETY: the raw pointers of the engine point at allocations it owns (its TLB and lookup arrays,
@@ -922,6 +989,14 @@ enum WtlbFlush {
 }
 
 impl TurboEngine {
+    pub(crate) fn memory_order(&self) -> MemoryOrder {
+        self.memory_order
+    }
+
+    fn code_key(&self, rip: u64, page: u64, mode: CodeMode) -> CodeKey {
+        code_key(rip, page, mode, self.memory_order)
+    }
+
     #[cfg(test)]
     pub(crate) fn arena_base_for_test(&self) -> usize {
         self.arena.base
@@ -930,12 +1005,20 @@ impl TurboEngine {
     /// An engine generating code into `arena`; `None` on a host whose code the engine does not
     /// emit (it emits AArch64 only) or for an arena it cannot use.
     pub(crate) fn new(arena: Box<dyn ExecutableArena>) -> Option<Box<Self>> {
-        Self::new_for_vcpu(0, arena)
+        Self::new_for_vcpu_order(0, MemoryOrder::Relaxed, arena)
     }
 
     /// An engine generating code into the part assigned to vCPU `engine_index`.
     pub(crate) fn new_for_vcpu(
         engine_index: usize,
+        arena: Box<dyn ExecutableArena>,
+    ) -> Option<Box<Self>> {
+        Self::new_for_vcpu_order(engine_index, MemoryOrder::Relaxed, arena)
+    }
+
+    pub(crate) fn new_for_vcpu_order(
+        engine_index: usize,
+        memory_order: MemoryOrder,
         arena: Box<dyn ExecutableArena>,
     ) -> Option<Box<Self>> {
         if !cfg!(target_arch = "aarch64") {
@@ -995,9 +1078,21 @@ impl TurboEngine {
             cr8: 0,
             cr8_helper: cr8_helper as *const () as usize,
             watch_pending: 0,
+            stop: 0,
         });
         let mut engine = Box::new(Self {
             engine_index,
+            #[cfg(test)]
+            test_force_full_revalidation: false,
+            #[cfg(test)]
+            test_force_stabilized_rep_walks: false,
+            #[cfg(test)]
+            test_force_duplicate_fast_fill_watch_pass: false,
+            #[cfg(test)]
+            test_force_code_watch_registration_on_cached_hit: false,
+            #[cfg(test)]
+            test_force_full_cold_fetch_revalidation: false,
+            memory_order,
             arena,
             entry: 0,
             exit_common: 0,
@@ -1043,6 +1138,7 @@ impl TurboEngine {
             profile: None,
             refusal: None,
             device_error: None,
+            revocation_wait_error: None,
         });
         engine.emit_stubs();
         Some(engine)
@@ -1088,19 +1184,48 @@ impl TurboEngine {
         asm.emit(ret());
         // lookup (x0 rip)
         let lookup_at = asm.words.len();
-        let miss = asm.label();
-        asm.emit(eor_reg_shift(true, 9, 0, 0, LSR, 12));
-        asm.emit(and_imm(true, 9, 9, (LOOKUP_SIZE - 1) as u64).unwrap());
-        asm.emit(add_reg(true, 9, 28, 9, LSL, 4));
-        asm.emit(ldp(10, 11, 9, 0));
-        asm.emit(eor_reg(true, 10, 10, 0));
-        asm.cbnz_to(true, 10, miss);
-        asm.emit(br(11));
-        asm.bind(miss);
-        asm.emit(mov_reg(true, 1, 0));
-        asm.emit(movz(true, 0, EXIT_LOOKUP as u32, 0));
-        let exit_rel = exit_at as i32 - asm.words.len() as i32;
-        asm.emit(b(exit_rel));
+        if self.memory_order == MemoryOrder::Tso {
+            let no_stop = asm.label();
+            let stop = asm.label();
+            asm.emit(ldr_imm(8, 10, 21, CTX_STOP));
+            asm.cbz_to(true, 10, no_stop);
+            // LDRB W11, [X10]: the scheduler publishes the atomic byte with a SeqCst store.
+            asm.emit(0x3940_0000 | (10 << 5) | 11);
+            asm.cbnz_to(false, 11, stop);
+            asm.bind(no_stop);
+            let miss = asm.label();
+            asm.emit(eor_reg_shift(true, 9, 0, 0, LSR, 12));
+            asm.emit(and_imm(true, 9, 9, (LOOKUP_SIZE - 1) as u64).unwrap());
+            asm.emit(add_reg(true, 9, 28, 9, LSL, 4));
+            asm.emit(ldp(10, 11, 9, 0));
+            asm.emit(eor_reg(true, 10, 10, 0));
+            asm.cbnz_to(true, 10, miss);
+            asm.emit(br(11));
+            asm.bind(miss);
+            asm.emit(mov_reg(true, 1, 0));
+            asm.emit(movz(true, 0, EXIT_LOOKUP as u32, 0));
+            let exit_rel = exit_at as i32 - asm.words.len() as i32;
+            asm.emit(b(exit_rel));
+            asm.bind(stop);
+            asm.emit(mov_reg(true, 1, 0));
+            asm.emit(movz(true, 0, EXIT_KICK as u32, 0));
+            let exit_rel = exit_at as i32 - asm.words.len() as i32;
+            asm.emit(b(exit_rel));
+        } else {
+            let miss = asm.label();
+            asm.emit(eor_reg_shift(true, 9, 0, 0, LSR, 12));
+            asm.emit(and_imm(true, 9, 9, (LOOKUP_SIZE - 1) as u64).unwrap());
+            asm.emit(add_reg(true, 9, 28, 9, LSL, 4));
+            asm.emit(ldp(10, 11, 9, 0));
+            asm.emit(eor_reg(true, 10, 10, 0));
+            asm.cbnz_to(true, 10, miss);
+            asm.emit(br(11));
+            asm.bind(miss);
+            asm.emit(mov_reg(true, 1, 0));
+            asm.emit(movz(true, 0, EXIT_LOOKUP as u32, 0));
+            let exit_rel = exit_at as i32 - asm.words.len() as i32;
+            asm.emit(b(exit_rel));
+        }
         // slow stub: the lookup table entry of an untranslatable RIP (x0 rip)
         let slow_at = asm.words.len();
         asm.emit(mov_reg(true, 1, 0));
@@ -1251,26 +1376,172 @@ impl TurboEngine {
         &mut self,
         ram: &PhysicalMemory,
         tables: &[Option<GuestPhysicalAddress>; 4],
-    ) -> (bool, u64) {
+    ) -> (bool, u64, u64) {
         let count = tables.iter().flatten().count();
         let mut new = false;
         let mut leaf = u64::MAX;
+        let mut sequence = 0;
         for (index, table) in tables.iter().flatten().enumerate() {
             let frame = table.get() >> 12;
             let bit = if index + 1 == count { 1 } else { 2 };
             let levels = self.pt_frames.entry(frame).or_insert(0);
             if *levels == 0 {
                 new = true;
-                ram.set_table_watch_for(
+                sequence = sequence.max(ram.set_table_watch_for(
                     self.engine_index,
                     GuestPhysicalAddress::new(frame << 12),
                     true,
-                );
+                ));
             }
             *levels |= bit;
             leaf = frame;
         }
-        (new, leaf)
+        (new, leaf, sequence)
+    }
+
+    fn kick_pending_peers(&self, ram: &PhysicalMemory, kick_peer: Option<&(dyn Fn(usize) + Sync)>) {
+        let Some(kick_peer) = kick_peer else {
+            return;
+        };
+        for peer in 0..crate::physical_memory::WATCH_ENGINE_COUNT {
+            if peer != self.engine_index && ram.watch_pending_for(peer) {
+                kick_peer(peer);
+            }
+        }
+    }
+
+    /// Wait for all peers that were inside a quantum at registration to flush and acknowledge
+    /// this snapshot. A waiting engine drains its own inbox while it waits, preventing mutual
+    /// registrations from deadlocking.
+    fn wait_for_revocation(
+        &mut self,
+        ram: &PhysicalMemory,
+        sequence: u64,
+        kick_peer: Option<&(dyn Fn(usize) + Sync)>,
+    ) -> bool {
+        if ram.execution_mode() != crate::ExecutionMode::Parallel || sequence == 0 {
+            return true;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            self.drain_code_watch(ram);
+            self.kick_pending_peers(ram, kick_peer);
+            let waiting = (0..crate::physical_memory::WATCH_ENGINE_COUNT)
+                .filter(|&peer| peer != self.engine_index)
+                .any(|peer| !ram.code_watch_revocation_satisfied(peer, sequence));
+            if !waiting {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                let waiting: Vec<_> = (0..crate::physical_memory::WATCH_ENGINE_COUNT)
+                    .filter(|&peer| {
+                        peer != self.engine_index
+                            && !ram.code_watch_revocation_satisfied(peer, sequence)
+                    })
+                    .map(|peer| {
+                        let (ack, epoch) = ram.code_watch_revocation_peer_state(peer);
+                        (peer, ack, epoch)
+                    })
+                    .collect();
+                self.revocation_wait_error = Some(format!(
+                    "engine {} waiting for sequence {sequence}; peers (engine, ack, epoch): {waiting:?}",
+                    self.engine_index
+                ));
+                return false;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    /// Stabilize a fast translation against newly discovered page-table watches. If registration
+    /// forces a peer flush, rewalk before the caller can use this translation or its PTE reads.
+    fn stabilize_walk(
+        &mut self,
+        env: &mut RunEnv<'_>,
+        address: u64,
+        kind: WalkKind,
+    ) -> Option<FastWalk> {
+        loop {
+            let walk = fast_translate(env.ram, &env.paging, address, kind, env.user())?;
+            let (new, _, sequence) = self.watch_tables(env.ram, &walk.tables);
+            if !new {
+                return Some(walk);
+            }
+            self.flush_write_tlb(WtlbFlush::Tables);
+            self.kick_pending_peers(env.ram, env.kick_peer);
+            if !self.wait_for_revocation(env.ram, sequence, env.kick_peer) {
+                return None;
+            }
+        }
+    }
+
+    /// REP preflights translations into a local vector and does not publish them in the engine's
+    /// TLB or lookup cache. In Interleaved mode its subsequent table/A-D/destination checks run on
+    /// the same host thread, so a temporary walk needs no persistent table watch. Parallel mode
+    /// retains stabilization and peer revocation before REP uses the walk.
+    fn rep_walk(&mut self, env: &mut RunEnv<'_>, address: u64, kind: WalkKind) -> Option<FastWalk> {
+        #[cfg(test)]
+        let interleaved_temporary_walk = env.ram.execution_mode()
+            == crate::ExecutionMode::Interleaved
+            && !self.test_force_stabilized_rep_walks;
+        #[cfg(not(test))]
+        let interleaved_temporary_walk =
+            env.ram.execution_mode() == crate::ExecutionMode::Interleaved;
+        if interleaved_temporary_walk {
+            fast_translate(env.ram, &env.paging, address, kind, env.user())
+        } else {
+            self.stabilize_walk(env, address, kind)
+        }
+    }
+
+    fn register_code_page(&mut self, env: &mut RunEnv<'_>, physical: GuestPhysicalAddress) -> bool {
+        loop {
+            // Re-visiting code on a page this engine already owns must not flush writes that
+            // were filled after the original registration completed. The watch prevents new
+            // write entries from being installed; the original registration did the revoke.
+            if env.ram.code_watch_for(self.engine_index, physical) {
+                return true;
+            }
+            let sequence = env
+                .ram
+                .set_code_watch_for(self.engine_index, physical, true);
+            // No write entry may point at a page with translated code. This also covers `prev !=
+            // 0`: the returned snapshot may include another registration still awaiting peers.
+            self.flush_write_tlb(WtlbFlush::Code);
+            self.kick_pending_peers(env.ram, env.kick_peer);
+            if !self.wait_for_revocation(env.ram, sequence, env.kick_peer) {
+                return false;
+            }
+            // The wait services this engine's journal too. A code hit during that drain can
+            // invalidate the just-registered page and clear its watch bit; reassert and wait
+            // again before reading bytes or compiling from the page.
+            if env.ram.code_watch_for(self.engine_index, physical) {
+                return true;
+            }
+        }
+    }
+
+    /// Register a set of code pages as one stable set. Draining the journal while registering a
+    /// later page may invalidate an earlier page, so ownership is checked after the last wait and
+    /// the set is retried if any bit was cleared.
+    fn register_code_pages(
+        &mut self,
+        env: &mut RunEnv<'_>,
+        pages: &[GuestPhysicalAddress],
+    ) -> bool {
+        loop {
+            for &page in pages {
+                if !self.register_code_page(env, page) {
+                    return false;
+                }
+            }
+            if pages
+                .iter()
+                .all(|&page| env.ram.code_watch_for(self.engine_index, page))
+            {
+                return true;
+            }
+        }
     }
 
     /// Keep the decodes of the last translation (their bytes count as code of the page).
@@ -1365,7 +1636,7 @@ impl TurboEngine {
         if let Some(rips) = self.page_extras.remove(&page) {
             for rip in rips {
                 for mode in CodeMode::ALL {
-                    self.singles.remove(&(rip, page, mode));
+                    self.singles.remove(&self.code_key(rip, page, mode));
                 }
                 self.slow_insns.remove(&(rip, page));
                 self.drop_lookup_of(rip, page);
@@ -1382,12 +1653,14 @@ impl TurboEngine {
     /// devices, DMA, any run without the engine): drop the translations through written table
     /// frames and the blocks of written code.
     pub(crate) fn drain_code_watch(&mut self, ram: &PhysicalMemory) {
-        if ram.take_code_watch_revocations(self.engine_index) {
+        if let Some(sequence) = ram.code_watch_revocation_snapshot(self.engine_index) {
+            let _ = ram.take_code_watch_revocations(self.engine_index);
             self.stats.revocations_drained += 1;
             // A peer began watching a page after this engine may have installed a stale write
-            // translation. Interleaved turns drain this coalesced signal without waiting at the
-            // next run; flushing all write translations makes page identities unnecessary.
+            // translation. A full write-TLB flush covers the active and every inactive slot;
+            // acknowledge only after those arrays are empty.
             self.flush_write_tlb(WtlbFlush::Code);
+            ram.acknowledge_code_watch_revocation(self.engine_index, sequence);
         }
         if let Some((ranges, overflowed)) = ram.take_code_watch_hits_for(self.engine_index) {
             if overflowed {
@@ -1506,6 +1779,7 @@ impl TurboEngine {
         self.last_leaf = u64::MAX;
         self.device_error = None;
         self.refusal = None;
+        self.revocation_wait_error = None;
         self.sync_view();
     }
 
@@ -1526,8 +1800,45 @@ impl TurboEngine {
     /// the fetch itself needs the general path (a fault, not RAM).
     fn code_for(&mut self, env: &mut RunEnv<'_>, rip: u64) -> Option<usize> {
         self.stats.lookups += 1;
-        if let Some(walk) = fast_translate(env.ram, &env.paging, rip, WalkKind::Fetch, env.user()) {
-            apply_ad(&walk, false);
+        if let Some(walk) = self.stabilize_walk(env, rip, WalkKind::Fetch)
+            && apply_ad(&walk, false)
+        {
+            // In interleaved mode one host thread owns all memory writers, so this stabilized
+            // walk cannot race a page-table or code write before the reinstall. `stabilize_walk`
+            // has already registered every table frame (and revoked any stale write-TLB entries).
+            // A cached block was inserted only after registering its code page; invalidation and
+            // cache drop remove the block before clearing that watch. Keep `last_leaf` current so
+            // reinstall still records the lookup's page-table dependency.
+            #[cfg(test)]
+            let interleaved_fast_reinstall = env.ram.execution_mode()
+                == crate::ExecutionMode::Interleaved
+                && !self.test_force_full_revalidation;
+            #[cfg(not(test))]
+            let interleaved_fast_reinstall =
+                env.ram.execution_mode() == crate::ExecutionMode::Interleaved;
+            if interleaved_fast_reinstall {
+                #[cfg(test)]
+                let physical = GuestPhysicalAddress::new(walk.physical);
+                let page = walk.physical >> 12;
+                let key = self.code_key(rip, page, env.mode);
+                if let Some(code) = self.blocks.get(&key).map(|info| info.code) {
+                    self.last_leaf = walk
+                        .tables
+                        .iter()
+                        .flatten()
+                        .last()
+                        .map_or(u64::MAX, |table| table.get() >> 12);
+                    #[cfg(test)]
+                    if self.test_force_code_watch_registration_on_cached_hit
+                        && !self.register_code_pages(env, &[physical])
+                    {
+                        return None;
+                    }
+                    self.stats.block_reinstalls += 1;
+                    self.install(rip, code, page);
+                    return Some(code);
+                }
+            }
             return self.code_for_physical(
                 env,
                 rip,
@@ -1566,14 +1877,44 @@ impl TurboEngine {
         tables: [Option<GuestPhysicalAddress>; 4],
         host_page: *mut u8,
     ) -> Option<usize> {
-        let page = physical.get() >> 12;
-        let (new, leaf) = self.watch_tables(env.ram, &tables);
-        if new {
-            self.flush_write_tlb(WtlbFlush::Tables);
-        }
+        let (_, leaf, sequence) = self.watch_tables(env.ram, &tables);
         self.last_leaf = leaf;
+        if sequence != 0 {
+            self.flush_write_tlb(WtlbFlush::Tables);
+            self.kick_pending_peers(env.ram, env.kick_peer);
+            if !self.wait_for_revocation(env.ram, sequence, env.kick_peer) {
+                return None;
+            }
+            // The translation and page-table reads that produced it predate the peer flush.
+            return self.code_for(env, rip);
+        }
+        let stable = self.stabilize_walk(env, rip, WalkKind::Fetch)?;
+        if stable.physical >> 12 != physical.get() >> 12 || stable.tables != tables {
+            return self.code_for(env, rip);
+        }
+        if !self.register_code_pages(env, &[physical]) {
+            return None;
+        }
+        let final_walk = fast_translate(env.ram, &env.paging, rip, WalkKind::Fetch, env.user())?;
+        let (_, _, sequence) = self.watch_tables(env.ram, &final_walk.tables);
+        if sequence != 0 {
+            self.flush_write_tlb(WtlbFlush::Tables);
+            self.kick_pending_peers(env.ram, env.kick_peer);
+            if !self.wait_for_revocation(env.ram, sequence, env.kick_peer) {
+                return None;
+            }
+            return self.code_for(env, rip);
+        }
+        if final_walk.physical >> 12 != physical.get() >> 12
+            || final_walk.tables != tables
+            || !env.ram.code_watch_for(self.engine_index, physical)
+        {
+            return self.code_for(env, rip);
+        }
+        let page = physical.get() >> 12;
         let mode = env.mode;
-        if let Some(info) = self.blocks.get(&(rip, page, mode)) {
+        let key = self.code_key(rip, page, mode);
+        if let Some(info) = self.blocks.get(&key) {
             let code = info.code;
             self.stats.block_reinstalls += 1;
             self.install(rip, code, page);
@@ -1582,47 +1923,26 @@ impl TurboEngine {
         self.pending_decodes.clear();
         let compiled = jit::compile(self, rip, page, host_page as *const u8, env.context, mode);
         self.keep_decodes(page);
-        if !matches!(compiled, jit::Compiled::NoSpace)
-            && !env.ram.code_watch_for(self.engine_index, physical)
-        {
-            env.ram
-                .set_code_watch_for(self.engine_index, physical, true);
-            // No write entry may point at a page with code.
-            self.flush_write_tlb(WtlbFlush::Code);
-        }
         let code = match compiled {
             jit::Compiled::Block(code, instructions, ranges) => {
                 self.mark_code(page, &ranges);
                 self.stats.compiled_blocks += 1;
                 self.stats.compiled_instructions += instructions as u64;
-                self.blocks
-                    .insert((rip, page, mode), BlockInfo { code, page });
-                self.code_pages
-                    .entry(page)
-                    .or_default()
-                    .push((rip, page, mode));
-                if !env.ram.code_watch_for(self.engine_index, physical) {
-                    env.ram
-                        .set_code_watch_for(self.engine_index, physical, true);
-                    // No write entry may point at a code page.
-                    self.flush_write_tlb(WtlbFlush::Code);
-                }
+                self.blocks.insert(key, BlockInfo { code, page });
+                self.code_pages.entry(page).or_default().push(key);
                 code
             }
             jit::Compiled::Slow => {
                 // Remembered like a block, so that a flush of the lookup table does not
                 // translate it again.
                 self.blocks.insert(
-                    (rip, page, mode),
+                    key,
                     BlockInfo {
                         code: self.slow_stub,
                         page,
                     },
                 );
-                self.code_pages
-                    .entry(page)
-                    .or_default()
-                    .push((rip, page, mode));
+                self.code_pages.entry(page).or_default().push(key);
                 self.slow_stub
             }
             jit::Compiled::Rdtsc => self.rdtsc_stub,
@@ -1644,6 +1964,7 @@ impl TurboEngine {
     /// A block of the one instruction at `rip` (for a budget smaller than the block there).
     fn single_for(&mut self, env: &mut RunEnv<'_>, rip: u64) -> Option<usize> {
         self.stats.singles += 1;
+        self.stabilize_walk(env, rip, WalkKind::Fetch)?;
         let request = TrackedAccessRequest {
             instruction_rip: rip,
             address: GuestLinearAddress::new(rip),
@@ -1652,13 +1973,47 @@ impl TurboEngine {
         };
         let report = crate::page_walk::access_long64_2m_ram(env.ram, &env.paging, request, |_| {});
         report.outcome.ok()?;
-        let (physical, _) = crate::page_walk::data_translation_of_walk_trace(
+        let (physical, tables) = crate::page_walk::data_translation_of_walk_trace(
             &report.trace,
             GuestLinearAddress::new(rip),
         )?;
+        let (_, _, sequence) = self.watch_tables(env.ram, &tables);
+        if sequence != 0 {
+            self.flush_write_tlb(WtlbFlush::Tables);
+            self.kick_pending_peers(env.ram, env.kick_peer);
+            if !self.wait_for_revocation(env.ram, sequence, env.kick_peer) {
+                return None;
+            }
+            // A different walk may have selected a different code page after the wait.
+            return self.single_for(env, rip);
+        }
+        let stable = self.stabilize_walk(env, rip, WalkKind::Fetch)?;
+        if stable.physical >> 12 != physical.get() >> 12 || stable.tables != tables {
+            return self.single_for(env, rip);
+        }
+        if !self.register_code_pages(env, &[physical]) {
+            return None;
+        }
+        let final_walk = fast_translate(env.ram, &env.paging, rip, WalkKind::Fetch, env.user())?;
+        let (_, _, sequence) = self.watch_tables(env.ram, &final_walk.tables);
+        if sequence != 0 {
+            self.flush_write_tlb(WtlbFlush::Tables);
+            self.kick_pending_peers(env.ram, env.kick_peer);
+            if !self.wait_for_revocation(env.ram, sequence, env.kick_peer) {
+                return None;
+            }
+            return self.single_for(env, rip);
+        }
+        if final_walk.physical >> 12 != physical.get() >> 12
+            || final_walk.tables != tables
+            || !env.ram.code_watch_for(self.engine_index, physical)
+        {
+            return self.single_for(env, rip);
+        }
         let page = physical.get() >> 12;
         let mode = env.mode;
-        if let Some(info) = self.singles.get(&(rip, page, mode)) {
+        let key = self.code_key(rip, page, mode);
+        if let Some(info) = self.singles.get(&key) {
             return Some(info.code);
         }
         let host_page = env.ram.ram_page_host_ptr(physical)?;
@@ -1674,23 +2029,12 @@ impl TurboEngine {
             None,
         );
         self.keep_decodes(page);
-        if !env.ram.code_watch_for(self.engine_index, physical) {
-            env.ram
-                .set_code_watch_for(self.engine_index, physical, true);
-            self.flush_write_tlb(WtlbFlush::Code);
-        }
         match compiled {
             jit::Compiled::Block(code, _, ranges) => {
                 self.mark_code(page, &ranges);
-                self.singles
-                    .insert((rip, page, mode), BlockInfo { code, page });
+                self.singles.insert(key, BlockInfo { code, page });
                 self.page_extras.entry(page).or_default().push(rip);
                 self.code_pages.entry(page).or_default();
-                if !env.ram.code_watch_for(self.engine_index, physical) {
-                    env.ram
-                        .set_code_watch_for(self.engine_index, physical, true);
-                    self.flush_write_tlb(WtlbFlush::Code);
-                }
                 Some(code)
             }
             jit::Compiled::Slow => None,
@@ -1726,9 +2070,14 @@ impl TurboEngine {
             &report.trace,
             GuestLinearAddress::new(next_linear),
         )?;
-        let (new, _) = self.watch_tables(env.ram, &tables);
-        if new {
+        let (_, _, sequence) = self.watch_tables(env.ram, &tables);
+        if sequence != 0 {
             self.flush_write_tlb(WtlbFlush::Tables);
+            self.kick_pending_peers(env.ram, env.kick_peer);
+            if !self.wait_for_revocation(env.ram, sequence, env.kick_peer) {
+                return None;
+            }
+            return self.code_for(env, rip);
         }
         // A crossing block depends on two translations; its lookup entry names the leaf of the
         // first, so any write to the second's leaf table drops all translations (as a write to an
@@ -1738,10 +2087,50 @@ impl TurboEngine {
         }
         let page = physical.get() >> 12;
         let next_page = next_physical.get() >> 12;
+        let first_stable = self.stabilize_walk(env, rip, WalkKind::Fetch)?;
+        let next_stable = self.stabilize_walk(env, next_linear, WalkKind::Fetch)?;
+        if first_stable.physical >> 12 != physical.get() >> 12
+            || next_stable.physical >> 12 != next_physical.get() >> 12
+            || next_stable.tables != tables
+        {
+            return self.code_for(env, rip);
+        }
+        if !self.register_code_pages(env, &[physical, next_physical]) {
+            return None;
+        }
+        let final_first = fast_translate(env.ram, &env.paging, rip, WalkKind::Fetch, env.user())?;
+        let final_next = fast_translate(
+            env.ram,
+            &env.paging,
+            next_linear,
+            WalkKind::Fetch,
+            env.user(),
+        )?;
+        let (new_first, _, first_sequence) = self.watch_tables(env.ram, &final_first.tables);
+        let (new_next, _, next_sequence) = self.watch_tables(env.ram, &final_next.tables);
+        let sequence = first_sequence.max(next_sequence);
+        if new_first || new_next {
+            self.flush_write_tlb(WtlbFlush::Tables);
+            self.kick_pending_peers(env.ram, env.kick_peer);
+            if !self.wait_for_revocation(env.ram, sequence, env.kick_peer) {
+                return None;
+            }
+            return self.code_for(env, rip);
+        }
+        if final_first.physical >> 12 != physical.get() >> 12
+            || final_next.physical >> 12 != next_physical.get() >> 12
+            || final_first.tables != first_stable.tables
+            || final_next.tables != tables
+            || !env.ram.code_watch_for(self.engine_index, physical)
+            || !env.ram.code_watch_for(self.engine_index, next_physical)
+        {
+            return self.code_for(env, rip);
+        }
         let mode = env.mode;
         // A block translated before for the same two physical pages (the walk above is made on
         // every install, so a changed second translation is never missed).
-        if let Some(&(known_next, code)) = self.crossings.get(&(rip, page, mode))
+        let key = self.code_key(rip, page, mode);
+        if let Some(&(known_next, code)) = self.crossings.get(&key)
             && known_next == next_page
         {
             return Some(code);
@@ -1776,15 +2165,13 @@ impl TurboEngine {
         self.mark_code(next_page, &[(0, 16)]);
         for (p, phys) in [(page, physical), (next_page, next_physical)] {
             let keys = self.code_pages.entry(p).or_default();
-            if !keys.contains(&(rip, page, mode)) {
-                keys.push((rip, page, mode));
+            if !keys.contains(&key) {
+                keys.push(key);
             }
-            if !env.ram.code_watch_for(self.engine_index, phys) {
-                env.ram.set_code_watch_for(self.engine_index, phys, true);
-            }
+            let _ = (p, phys);
         }
         self.flush_write_tlb(WtlbFlush::Code);
-        self.crossings.insert((rip, page, mode), (next_page, code));
+        self.crossings.insert(key, (next_page, code));
         self.stats.compiled_blocks += 1;
         Some(code)
     }
@@ -1833,6 +2220,10 @@ impl TurboEngine {
     /// S7-32: the error of the device access the last run ended with ([`TurboExit::DeviceError`]).
     pub(crate) fn take_device_error(&mut self) -> Option<crate::page_walk::TrackedAccessError> {
         self.device_error.take()
+    }
+
+    pub(crate) fn take_revocation_wait_error(&mut self) -> Option<String> {
+        self.revocation_wait_error.take()
     }
 
     /// S7-32: profile the slow exits from now on (reported by [`Self::report`]).
@@ -1926,6 +2317,11 @@ impl TurboEngine {
         budget: u64,
         masked: bool,
     ) -> TurboOutcome {
+        // Keep revocation's active epoch scoped to generated execution. The paged set loop can
+        // fall back to the interpreter for a split LOCK, whose gate waits for peers to become
+        // quiet. Holding the epoch across that wait would prevent a peer from acknowledging a
+        // code-watch revocation, creating a gate/revocation deadlock.
+        let _code_watch_epoch = env.ram.begin_code_watch_quantum(self.engine_index);
         self.stats.runs += 1;
         if let Some(profile) = self.profile.as_deref_mut() {
             profile.enter();
@@ -1945,6 +2341,9 @@ impl TurboEngine {
         self.ctx.budget = budget.min(i64::MAX as u64) as i64;
         self.ctx.env = (env as *mut RunEnv<'_>).cast();
         self.ctx.watch_pending = env.ram.watch_pending_cell(self.engine_index) as usize;
+        self.ctx.stop = env.native_stop.map_or(0, |stop| {
+            stop as *const std::sync::atomic::AtomicU8 as usize
+        });
         let known = |selector: Option<u16>| selector.map_or(0, |value| u32::from(value) | 1 << 16);
         self.ctx.selectors = [
             known(Some(state.es_selector)),
@@ -1976,6 +2375,14 @@ impl TurboEngine {
         // The engine had no code for the RIP (profile only).
         let mut no_code = false;
         loop {
+            self.drain_code_watch(env.ram);
+            if env
+                .native_stop
+                .is_some_and(|stop| stop.load(Ordering::Acquire) != 0)
+            {
+                exit = TurboExit::Kick;
+                break;
+            }
             if self.ctx.budget <= 0 {
                 exit = TurboExit::Budget;
                 break;
@@ -1990,7 +2397,11 @@ impl TurboEngine {
                     Some(code) => code,
                     None => {
                         no_code = true;
-                        exit = TurboExit::Slow;
+                        exit = if self.revocation_wait_error.is_some() {
+                            TurboExit::RevocationTimeout
+                        } else {
+                            TurboExit::Slow
+                        };
                         break;
                     }
                 }
@@ -2048,12 +2459,20 @@ impl TurboEngine {
                                     exit = TurboExit::Budget;
                                     break;
                                 }
+                                EXIT_KICK => {
+                                    exit = TurboExit::Kick;
+                                    break;
+                                }
                                 other => panic!("turbo: unknown exit {other}"),
                             }
                         }
                         None => {
                             no_code = true;
-                            exit = TurboExit::Slow;
+                            exit = if self.revocation_wait_error.is_some() {
+                                TurboExit::RevocationTimeout
+                            } else {
+                                TurboExit::Slow
+                            };
                             break;
                         }
                     }
@@ -2074,8 +2493,26 @@ impl TurboEngine {
                     exit = TurboExit::Budget;
                     break;
                 }
+                EXIT_KICK => {
+                    exit = TurboExit::Kick;
+                    break;
+                }
                 other => panic!("turbo: unknown exit {other}"),
             }
+        }
+        if self.revocation_wait_error.is_some() {
+            exit = TurboExit::RevocationTimeout;
+        } else if env
+            .native_stop
+            .is_some_and(|stop| stop.load(Ordering::Acquire) != 0)
+            && exit != TurboExit::DeviceError
+        {
+            exit = TurboExit::Kick;
+        }
+        if exit == TurboExit::Kick
+            && let Some(stop) = env.native_stop
+        {
+            stop.store(0, Ordering::SeqCst);
         }
         self.drain_code_watch(env.ram);
         // Host flags back into RFLAGS.
@@ -2156,19 +2593,77 @@ impl TurboEngine {
         TurboOutcome { retired, exit }
     }
 
-    /// Fill a TLB entry from a fast walk of `address`.
-    fn fill_fast(&mut self, ram: &PhysicalMemory, address: u64, walk: &FastWalk, write: bool) {
+    /// Fill a TLB entry from the caller's stabilized fast walk of `address`.
+    fn fill_fast(
+        &mut self,
+        env: &mut RunEnv<'_>,
+        address: u64,
+        walk: &FastWalk,
+        write: bool,
+    ) -> bool {
+        let ram = env.ram;
+        if ram.watch_pending_for(self.engine_index) {
+            self.drain_code_watch(ram);
+            let kind = if write {
+                WalkKind::Write
+            } else {
+                WalkKind::Read
+            };
+            let Some(fresh) = self.stabilize_walk(env, address, kind) else {
+                return true;
+            };
+            if fresh.physical != walk.physical || fresh.tables != walk.tables {
+                return true;
+            }
+            return self.fill_fast(env, address, &fresh, write);
+        }
         let page = walk.physical >> 12;
-        let (new_tables, leaf) = self.watch_tables(ram, &walk.tables);
-        if new_tables {
+        #[cfg(test)]
+        let stable_tables_already_registered = ram.execution_mode()
+            == crate::ExecutionMode::Interleaved
+            && !self.test_force_duplicate_fast_fill_watch_pass;
+        #[cfg(not(test))]
+        let stable_tables_already_registered =
+            ram.execution_mode() == crate::ExecutionMode::Interleaved;
+        let (leaf, sequence) = if stable_tables_already_registered {
+            let leaf = walk
+                .tables
+                .iter()
+                .flatten()
+                .last()
+                .expect("successful fast walk includes its leaf table")
+                .get()
+                >> 12;
+            (leaf, 0)
+        } else {
+            let (_, leaf, sequence) = self.watch_tables(ram, &walk.tables);
+            (leaf, sequence)
+        };
+        if sequence != 0 {
             self.flush_write_tlb(WtlbFlush::Tables);
+            self.kick_pending_peers(ram, env.kick_peer);
+            if !self.wait_for_revocation(ram, sequence, env.kick_peer) {
+                return true;
+            }
+            let kind = if write {
+                WalkKind::Write
+            } else {
+                WalkKind::Read
+            };
+            let Some(fresh) = self.stabilize_walk(env, address, kind) else {
+                return true;
+            };
+            if fresh.physical != walk.physical || fresh.tables != walk.tables {
+                return true;
+            }
+            return self.fill_fast(env, address, &fresh, write);
         }
         if write
             && (self.pt_frames.contains_key(&page)
                 || self.code_bytes.contains_key(&page)
                 || ram.code_watch_any(GuestPhysicalAddress::new(page << 12)))
         {
-            return;
+            return false;
         }
         let linear_page = address >> 12;
         let index = (linear_page as usize) & (TLB_SIZE - 1);
@@ -2187,6 +2682,7 @@ impl TurboEngine {
             LeafRef::Tlb(&mut self.rtlb[index])
         };
         self.note_leaf_ref(entry.leaf, reference);
+        false
     }
 
     /// Fill a TLB entry from a successful walk.
@@ -2196,35 +2692,38 @@ impl TurboEngine {
         address: u64,
         trace: &crate::page_walk::WalkTrace,
         write: bool,
-    ) {
+    ) -> bool {
         let Some((physical, tables)) = crate::page_walk::data_translation_of_walk_trace(
             trace,
             GuestLinearAddress::new(address),
         ) else {
-            return;
+            return false;
         };
         let Some(host) = ram.ram_page_host_ptr(physical) else {
-            return;
+            return false;
         };
         for table in tables.iter().flatten() {
             if !matches!(
                 ram.locate_region_kind(*table, 0x1000),
                 Ok(crate::MemoryRegionKind::Ram)
             ) {
-                return;
+                return false;
             }
         }
         let page = physical.get() >> 12;
-        let (new_tables, leaf) = self.watch_tables(ram, &tables);
-        if new_tables {
+        let (_, leaf, sequence) = self.watch_tables(ram, &tables);
+        if sequence != 0 {
             self.flush_write_tlb(WtlbFlush::Tables);
+            let _ = self.wait_for_revocation(ram, sequence, None);
+            // `trace` contains PTE values read before the revocation completed.
+            return true;
         }
         if write
             && (self.pt_frames.contains_key(&page)
                 || ram.code_watch_any(physical)
                 || self.code_bytes.contains_key(&page))
         {
-            return;
+            return false;
         }
         let linear_page = address >> 12;
         let index = (linear_page as usize) & (TLB_SIZE - 1);
@@ -2243,6 +2742,51 @@ impl TurboEngine {
             LeafRef::Tlb(&mut self.rtlb[index])
         };
         self.note_leaf_ref(entry.leaf, reference);
+        false
+    }
+
+    /// Fill both entries needed by the general-path atomic helper. If the writable fill discovers
+    /// new table watches, the second half must not reuse that same pre-registration trace.
+    fn fill_atomic_pair(
+        &mut self,
+        ram: &PhysicalMemory,
+        address: u64,
+        trace: &crate::page_walk::WalkTrace,
+    ) -> bool {
+        if self.fill(ram, address, trace, true) {
+            return false;
+        }
+        let _ = self.fill(ram, address, trace, false);
+        true
+    }
+
+    /// Fast-walk counterpart of [`Self::fill_atomic_pair`].
+    fn fill_atomic_pair_fast(
+        &mut self,
+        env: &mut RunEnv<'_>,
+        address: u64,
+        walk: &FastWalk,
+    ) -> bool {
+        if self.fill_fast(env, address, walk, true) {
+            return false;
+        }
+        let Some(fresh) = self.stabilize_walk(env, address, WalkKind::Read) else {
+            return false;
+        };
+        if fresh.physical != walk.physical || fresh.tables != walk.tables {
+            return false;
+        }
+        let (_, _, sequence) = self.watch_tables(env.ram, &fresh.tables);
+        if sequence != 0 {
+            self.flush_write_tlb(WtlbFlush::Tables);
+            self.kick_pending_peers(env.ram, env.kick_peer);
+            let _ = self.wait_for_revocation(env.ram, sequence, env.kick_peer);
+            return false;
+        }
+        if self.fill_fast(env, address, &fresh, false) {
+            return false;
+        }
+        true
     }
 }
 
@@ -2252,6 +2796,173 @@ fn width_of(size: u64) -> crate::AccessWidth {
         2 => crate::AccessWidth::Word,
         4 => crate::AccessWidth::Dword,
         _ => crate::AccessWidth::Qword,
+    }
+}
+
+/// One scalar RAM access with the same width/alignment atomics as the general memory API.
+/// `PhysicalMemory::load_u*`/`store_u*` use one host atomic cell when aligned and ascending byte
+/// accesses when misaligned; keep TSO helper misses out of optimizer-visible raw pointer accesses.
+fn load_ram_scalar(
+    ram: &PhysicalMemory,
+    physical: u64,
+    size: u64,
+) -> Result<u64, crate::MemoryAccessError> {
+    let address = GuestPhysicalAddress::new(physical);
+    Ok(match size {
+        1 => u64::from(ram.load_u8(address)?),
+        2 => u64::from(ram.load_u16(address)?),
+        4 => u64::from(ram.load_u32(address)?),
+        _ => ram.load_u64(address)?,
+    })
+}
+
+fn store_ram_scalar(
+    ram: &PhysicalMemory,
+    physical: u64,
+    size: u64,
+    value: u64,
+) -> Result<(), crate::MemoryAccessError> {
+    let address = GuestPhysicalAddress::new(physical);
+    match size {
+        1 => ram.store_u8(address, value as u8, |_| {}),
+        2 => ram.store_u16(address, value as u16, |_| {}),
+        4 => ram.store_u32(address, value as u32, |_| {}),
+        _ => ram.store_u64(address, value, |_| {}),
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RepExecutionEvent {
+    BeforeFence,
+    ElementRead,
+    ElementWrite,
+    AfterFence,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    // A Cell keeps this optional test trace thread-local without adding any synchronization to
+    // litmus tests when tracing is disabled. The pointer is installed only by the focused test.
+    static REP_EXECUTION_TRACE: std::cell::Cell<*mut Vec<RepExecutionEvent>> = const {
+        std::cell::Cell::new(std::ptr::null_mut())
+    };
+}
+
+#[cfg(test)]
+fn record_rep_execution_event(event: RepExecutionEvent) {
+    REP_EXECUTION_TRACE.with(|trace| {
+        let events = trace.get();
+        if !events.is_null() {
+            // SAFETY: `capture_rep_execution_trace` keeps the pointed-to vector alive and
+            // exclusively borrowed for the duration of the synchronous TurboEngine run.
+            unsafe { (*events).push(event) };
+        }
+    });
+}
+
+#[inline(always)]
+fn rep_before_elements_fence(memory_order: MemoryOrder) {
+    if memory_order == MemoryOrder::Tso {
+        #[cfg(not(feature = "turbo-no-rep-fence"))]
+        {
+            #[cfg(test)]
+            record_rep_execution_event(RepExecutionEvent::BeforeFence);
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+#[inline(always)]
+fn rep_after_elements_fence(memory_order: MemoryOrder) {
+    if memory_order == MemoryOrder::Tso {
+        #[cfg(not(feature = "turbo-no-rep-fence"))]
+        {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            #[cfg(test)]
+            record_rep_execution_event(RepExecutionEvent::AfterFence);
+        }
+    }
+}
+
+#[cfg(test)]
+fn capture_rep_execution_trace<R>(action: impl FnOnce() -> R) -> (R, Vec<RepExecutionEvent>) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            REP_EXECUTION_TRACE.with(|trace| trace.set(std::ptr::null_mut()));
+        }
+    }
+
+    let mut events = Vec::new();
+    REP_EXECUTION_TRACE.with(|trace| {
+        assert!(trace.get().is_null(), "REP trace capture cannot be nested");
+        trace.set(&mut events);
+    });
+    let reset = Reset;
+    let result = action();
+    drop(reset);
+    (result, events)
+}
+
+/// `turbo-no-rep-fence` sensitivity mutant: one REP element access with the same atomic width and
+/// alignment behavior as `RamStorage`, but Relaxed ordering. Keeping the access atomic avoids a
+/// Rust data race with the parallel vCPU's accesses to this backing store.
+///
+/// # Safety
+/// `host` must point to the requested 1/2/4/8-byte range within a live RAM page, and naturally
+/// aligned for a width-sized access when its address is aligned to that width. `RamStorage`'s
+/// backing allocation and page mapping uphold those conditions for the `FastWalk` pointer.
+#[cfg(feature = "turbo-no-rep-fence")]
+unsafe fn rep_relaxed_load(host: *mut u8, size: u64) -> u64 {
+    use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64};
+
+    let ordering = Ordering::Relaxed;
+    if (host as usize) % size as usize == 0 {
+        // SAFETY: the caller guarantees a live, naturally aligned RAM cell of this width.
+        unsafe {
+            match size {
+                1 => u64::from(AtomicU8::from_ptr(host).load(ordering)),
+                2 => u64::from(AtomicU16::from_ptr(host.cast()).load(ordering)),
+                4 => u64::from(AtomicU32::from_ptr(host.cast()).load(ordering)),
+                _ => AtomicU64::from_ptr(host.cast()).load(ordering),
+            }
+        }
+    } else {
+        // Match RamStorage's ascending-byte accesses for a misaligned scalar.
+        let mut value = 0u64;
+        for byte in 0..size as usize {
+            // SAFETY: the caller guarantees the complete scalar range remains in the live page.
+            let part = unsafe { AtomicU8::from_ptr(host.add(byte)).load(ordering) };
+            value |= u64::from(part) << (byte * 8);
+        }
+        value
+    }
+}
+
+/// See [`rep_relaxed_load`].
+#[cfg(feature = "turbo-no-rep-fence")]
+unsafe fn rep_relaxed_store(host: *mut u8, size: u64, value: u64) {
+    use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64};
+
+    let ordering = Ordering::Relaxed;
+    if (host as usize) % size as usize == 0 {
+        // SAFETY: the caller guarantees a live, naturally aligned RAM cell of this width.
+        unsafe {
+            match size {
+                1 => AtomicU8::from_ptr(host).store(value as u8, ordering),
+                2 => AtomicU16::from_ptr(host.cast()).store(value as u16, ordering),
+                4 => AtomicU32::from_ptr(host.cast()).store(value as u32, ordering),
+                _ => AtomicU64::from_ptr(host.cast()).store(value, ordering),
+            }
+        }
+    } else {
+        // Match RamStorage's ascending-byte accesses for a misaligned scalar.
+        for byte in 0..size as usize {
+            // SAFETY: the caller guarantees the complete scalar range remains in the live page.
+            unsafe { AtomicU8::from_ptr(host.add(byte)) }
+                .store((value >> (byte * 8)) as u8, ordering);
+        }
     }
 }
 
@@ -2281,6 +2992,12 @@ unsafe extern "C" fn mem_helper(
         value: 0,
         status: 1,
     };
+    if env
+        .native_stop
+        .is_some_and(|stop| stop.load(Ordering::Acquire) != 0)
+    {
+        return fallback;
+    }
     if op & OP_FILL128 != 0 {
         return fill128(engine, env, address, write, rip);
     }
@@ -2296,7 +3013,7 @@ unsafe extern "C" fn mem_helper(
     } else {
         WalkKind::Read
     };
-    if let Some(walk) = fast_translate(env.ram, &env.paging, address, kind, env.user()) {
+    if let Some(walk) = engine.stabilize_walk(env, address, kind) {
         let page = walk.physical >> 12;
         // SAFETY: the host page of the walk holds the whole access (no page crossing).
         let host = unsafe { walk.host_page.add((address & 0xfff) as usize) };
@@ -2316,9 +3033,16 @@ unsafe extern "C" fn mem_helper(
                 engine.refuse(Refusal::Watched, address);
                 return fallback;
             }
-            apply_ad(&walk, true);
-            engine.fill_fast(env.ram, address, &walk, true);
-            engine.fill_fast(env.ram, address, &walk, false);
+            if !apply_ad(&walk, true) {
+                engine.stats.tlb_fallbacks += 1;
+                engine.refuse(Refusal::Walk, address);
+                return fallback;
+            }
+            if !engine.fill_atomic_pair_fast(env, address, &walk) {
+                engine.stats.tlb_fallbacks += 1;
+                engine.refuse(Refusal::Watched, address);
+                return fallback;
+            }
             let linear_page = address >> 12;
             if engine.wtlb[(linear_page as usize) & (TLB_SIZE - 1)].tag == linear_page {
                 return HelperResult {
@@ -2345,36 +3069,74 @@ unsafe extern "C" fn mem_helper(
                 engine.refuse(Refusal::Watched, address);
                 return fallback;
             }
-            apply_ad(&walk, true);
-            // SAFETY: as above.
-            unsafe {
-                match size {
-                    1 => *host = value as u8,
-                    2 => host.cast::<u16>().write_unaligned(value as u16),
-                    4 => host.cast::<u32>().write_unaligned(value as u32),
-                    _ => host.cast::<u64>().write_unaligned(value),
+            if !apply_ad(&walk, true) {
+                engine.stats.tlb_fallbacks += 1;
+                engine.refuse(Refusal::Walk, address);
+                return fallback;
+            }
+            #[cfg(not(feature = "turbo-weak-order"))]
+            if engine.memory_order == MemoryOrder::Tso {
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            }
+            if engine.memory_order == MemoryOrder::Tso {
+                if store_ram_scalar(env.ram, walk.physical, size, value).is_err() {
+                    engine.stats.tlb_fallbacks += 1;
+                    engine.refuse(Refusal::Walk, address);
+                    return fallback;
+                }
+            } else {
+                // SAFETY: as above.
+                unsafe {
+                    match size {
+                        1 => *host = value as u8,
+                        2 => host.cast::<u16>().write_unaligned(value as u16),
+                        4 => host.cast::<u32>().write_unaligned(value as u32),
+                        _ => host.cast::<u64>().write_unaligned(value),
+                    }
                 }
             }
             env.ram
                 .note_turbo_write(GuestPhysicalAddress::new(walk.physical), size);
-            engine.fill_fast(env.ram, address, &walk, true);
+            engine.fill_fast(env, address, &walk, true);
             return HelperResult {
                 value: 0,
                 status: 0,
             };
         }
-        apply_ad(&walk, false);
-        // SAFETY: as above.
-        let value = unsafe {
-            match size {
-                1 => u64::from(*host),
-                2 => u64::from(host.cast::<u16>().read_unaligned()),
-                4 => u64::from(host.cast::<u32>().read_unaligned()),
-                _ => host.cast::<u64>().read_unaligned(),
+        if !apply_ad(&walk, false) {
+            engine.stats.tlb_fallbacks += 1;
+            engine.refuse(Refusal::Walk, address);
+            return fallback;
+        }
+        let value = if engine.memory_order == MemoryOrder::Tso {
+            match load_ram_scalar(env.ram, walk.physical, size) {
+                Ok(value) => value,
+                Err(_) => {
+                    engine.stats.tlb_fallbacks += 1;
+                    engine.refuse(Refusal::Walk, address);
+                    return fallback;
+                }
+            }
+        } else {
+            // SAFETY: as above.
+            unsafe {
+                match size {
+                    1 => u64::from(*host),
+                    2 => u64::from(host.cast::<u16>().read_unaligned()),
+                    4 => u64::from(host.cast::<u32>().read_unaligned()),
+                    _ => host.cast::<u64>().read_unaligned(),
+                }
             }
         };
-        engine.fill_fast(env.ram, address, &walk, false);
+        #[cfg(not(feature = "turbo-weak-order"))]
+        if engine.memory_order == MemoryOrder::Tso {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        }
+        engine.fill_fast(env, address, &walk, false);
         return HelperResult { value, status: 0 };
+    }
+    if engine.revocation_wait_error.is_some() {
+        return fallback;
     }
     if write {
         // Classify first, without effects: a watched page goes to the general path.
@@ -2427,8 +3189,10 @@ unsafe extern "C" fn mem_helper(
         let report = crate::page_walk::access_long64_2m_ram(env.ram, &env.paging, request, |_| {});
         return match report.outcome {
             Ok(crate::page_walk::TrackedAccessOutcome::Located(_)) => {
-                engine.fill(env.ram, address, &report.trace, true);
-                engine.fill(env.ram, address, &report.trace, false);
+                if !engine.fill_atomic_pair(env.ram, address, &report.trace) {
+                    engine.refuse(Refusal::Watched, address);
+                    return fallback;
+                }
                 // Filled: run the instruction again (status 0); not filled: the general path.
                 let page = address >> 12;
                 let index = (page as usize) & (TLB_SIZE - 1);
@@ -2598,7 +3362,10 @@ fn fill128(
     } else {
         WalkKind::Read
     };
-    let Some(walk) = fast_translate(env.ram, &env.paging, address, kind, env.user()) else {
+    let Some(walk) = engine.stabilize_walk(env, address, kind) else {
+        if engine.revocation_wait_error.is_some() {
+            return fallback;
+        }
         engine.stats.tlb_fallbacks += 1;
         let refusal = if engine.profile.is_some() {
             // Why, for the profile only: the read-only walk of the general path.
@@ -2640,8 +3407,12 @@ fn fill128(
         engine.refuse(Refusal::Watched, address);
         return fallback;
     }
-    apply_ad(&walk, write);
-    engine.fill_fast(env.ram, address, &walk, write);
+    if !apply_ad(&walk, write) {
+        engine.stats.tlb_fallbacks += 1;
+        engine.refuse(Refusal::Walk, address);
+        return fallback;
+    }
+    engine.fill_fast(env, address, &walk, write);
     let linear_page = address >> 12;
     let tlb = if write { &engine.wtlb } else { &engine.rtlb };
     if tlb[(linear_page as usize) & (TLB_SIZE - 1)].tag == linear_page {
@@ -2678,6 +3449,10 @@ pub(crate) struct FastQuantumStart {
 /// What the board hands the set loop in turbo mode.
 pub(crate) struct TurboHook<'a> {
     pub engine: &'a mut TurboEngine,
+    /// The kick byte shared with the parallel scheduler and this engine's generated code.
+    pub native_stop: Option<&'a std::sync::atomic::AtomicU8>,
+    /// The scheduler wake operation used to kick a peer engine.
+    pub kick_peer: Option<&'a (dyn Fn(usize) + Sync)>,
     /// The RDTSC tick of the board (raised by every RDTSC).
     pub tick: Option<&'a std::sync::atomic::AtomicBool>,
     /// The board's transition between two quanta ended by an RDTSC tick alone, done without
@@ -2772,6 +3547,12 @@ unsafe fn rep_run(
     let env = unsafe { &mut *ctx.env };
     let engine = unsafe { &mut *env.engine };
     let state = unsafe { &mut *state };
+    if env
+        .native_stop
+        .is_some_and(|stop| stop.load(Ordering::Acquire) != 0)
+    {
+        return 1;
+    }
     let size = params & 0xf;
     let movs = params & 0x10 != 0;
     engine.stats.rep_calls += 1;
@@ -2828,9 +3609,7 @@ unsafe fn rep_run(
             let a = rsi.wrapping_add(i * size);
             if a >> 12 != src_page {
                 src_page = a >> 12;
-                let Some(walk) =
-                    fast_translate(env.ram, &env.paging, a & !0xfff, WalkKind::Read, env.user())
-                else {
+                let Some(walk) = engine.rep_walk(env, a & !0xfff, WalkKind::Read) else {
                     return 1;
                 };
                 walks.push((src_page, walk));
@@ -2840,13 +3619,7 @@ unsafe fn rep_run(
         }
         if d >> 12 != dst_page {
             dst_page = d >> 12;
-            let Some(walk) = fast_translate(
-                env.ram,
-                &env.paging,
-                d & !0xfff,
-                WalkKind::Write,
-                env.user(),
-            ) else {
+            let Some(walk) = engine.rep_walk(env, d & !0xfff, WalkKind::Write) else {
                 return 1;
             };
             walks.push((dst_page, walk));
@@ -2897,14 +3670,38 @@ unsafe fn rep_run(
             table_writes.push(frame);
         }
     }
+    if env
+        .native_stop
+        .is_some_and(|stop| stop.load(Ordering::Acquire) != 0)
+    {
+        return 1;
+    }
     for (index, (_, walk)) in walks.iter().enumerate() {
         let write = chunks.iter().any(|chunk| chunk.dst == index);
-        walk.apply(write);
+        if !walk.apply(write) {
+            engine.refusal = Some(Refusal::Rep);
+            return 1;
+        }
     }
+    if env
+        .native_stop
+        .is_some_and(|stop| stop.load(Ordering::Acquire) != 0)
+    {
+        return 1;
+    }
+    rep_before_elements_fence(engine.memory_order);
     // The elements.
     let accumulator = state.gpr[Register::Rax as usize] & width_mask(size);
     let mut i = 0u64;
+    let mut interrupted = false;
     for chunk in &chunks {
+        if env
+            .native_stop
+            .is_some_and(|stop| stop.load(Ordering::Acquire) != 0)
+        {
+            interrupted = true;
+            break;
+        }
         let d = rdi.wrapping_add(i * size);
         let dst_walk = &walks[chunk.dst].1;
         // SAFETY: the chunk stays inside the destination's host page.
@@ -2921,47 +3718,107 @@ unsafe fn rep_run(
         if movs {
             let a = rsi.wrapping_add(i * size);
             // SAFETY: as above for the source page.
-            let src = unsafe { walks[chunk.src].1.host_page.add((a & 0xfff) as usize) };
-            let (s0, d0) = (src as usize, dst as usize);
-            if d0 >= s0 + bytes || s0 >= d0 + bytes || d0 <= s0 {
-                // Disjoint, or the destination below the source: a forward copy is exact.
-                // SAFETY: both ranges inside their host pages.
-                unsafe { std::ptr::copy(src, dst, bytes) };
-            } else {
-                // The destination overlaps ahead of the source: element by element.
-                for e in 0..chunk.count as usize {
-                    // SAFETY: as above.
+            let source_walk = &walks[chunk.src].1;
+            let source_offset = a & 0xfff;
+            if engine.memory_order == MemoryOrder::Tso {
+                // The RAM scalar API is backed by audited AtomicU{8,16,32,64} accesses (or
+                // bytewise split accesses when misaligned), so optimization cannot widen REP
+                // elements into a Q-width vector access.
+                for e in 0..chunk.count {
+                    let offset = source_offset + e * size;
+                    #[cfg(not(feature = "turbo-no-rep-fence"))]
+                    let source = source_walk.physical + offset;
+                    #[cfg(not(feature = "turbo-no-rep-fence"))]
+                    let destination = dst_walk.physical + (d & 0xfff) + e * size;
+                    #[cfg(feature = "turbo-no-rep-fence")]
+                    // SAFETY: the chunk walk bounds this element to the live source page.
+                    let element = unsafe {
+                        rep_relaxed_load(source_walk.host_page.add(offset as usize), size)
+                    };
+                    #[cfg(not(feature = "turbo-no-rep-fence"))]
+                    let element = load_ram_scalar(env.ram, source, size)
+                        .expect("REP MOVS source remains in the prevalidated RAM page");
+                    #[cfg(test)]
+                    record_rep_execution_event(RepExecutionEvent::ElementRead);
+                    #[cfg(feature = "turbo-no-rep-fence")]
+                    // SAFETY: the chunk walk bounds this element to the live destination page.
                     unsafe {
-                        std::ptr::copy(
-                            src.add(e * size as usize),
-                            dst.add(e * size as usize),
-                            size as usize,
+                        rep_relaxed_store(
+                            dst_walk.host_page.add(((d & 0xfff) + e * size) as usize),
+                            size,
+                            element,
                         )
                     };
+                    #[cfg(not(feature = "turbo-no-rep-fence"))]
+                    store_ram_scalar(env.ram, destination, size, element)
+                        .expect("REP MOVS destination remains in the prevalidated RAM page");
+                    #[cfg(test)]
+                    record_rep_execution_event(RepExecutionEvent::ElementWrite);
+                }
+            } else {
+                // Preserve the Relaxed bulk-copy path. For forward-overlapping ranges, copy each
+                // element in order so a previous store can feed the next element's load.
+                let src = unsafe { source_walk.host_page.add(source_offset as usize) };
+                let (s0, d0) = (src as usize, dst as usize);
+                if d0 >= s0 + bytes || s0 >= d0 + bytes || d0 <= s0 {
+                    // SAFETY: both ranges stay inside their host pages.
+                    unsafe { std::ptr::copy(src, dst, bytes) };
+                } else {
+                    for e in 0..chunk.count as usize {
+                        // SAFETY: the chunk stays inside both host pages.
+                        unsafe {
+                            std::ptr::copy(
+                                src.add(e * size as usize),
+                                dst.add(e * size as usize),
+                                size as usize,
+                            )
+                        };
+                    }
                 }
             }
         } else {
-            // SAFETY: inside the destination's host page.
-            unsafe {
-                match size {
-                    1 => std::ptr::write_bytes(dst, accumulator as u8, bytes),
-                    2 => {
-                        for e in 0..chunk.count as usize {
-                            dst.add(e * 2)
-                                .cast::<u16>()
-                                .write_unaligned(accumulator as u16);
+            if engine.memory_order == MemoryOrder::Tso {
+                for e in 0..chunk.count {
+                    #[cfg(not(feature = "turbo-no-rep-fence"))]
+                    let destination = dst_walk.physical + (d & 0xfff) + e * size;
+                    #[cfg(feature = "turbo-no-rep-fence")]
+                    // SAFETY: the chunk walk bounds this element to the live destination page.
+                    unsafe {
+                        rep_relaxed_store(
+                            dst_walk.host_page.add(((d & 0xfff) + e * size) as usize),
+                            size,
+                            accumulator,
+                        )
+                    };
+                    #[cfg(not(feature = "turbo-no-rep-fence"))]
+                    store_ram_scalar(env.ram, destination, size, accumulator)
+                        .expect("REP STOS destination remains in the prevalidated RAM page");
+                    #[cfg(test)]
+                    record_rep_execution_event(RepExecutionEvent::ElementWrite);
+                }
+            } else {
+                // SAFETY: inside the destination's host page.
+                unsafe {
+                    match size {
+                        1 => std::ptr::write_bytes(dst, accumulator as u8, bytes),
+                        2 => {
+                            for e in 0..chunk.count as usize {
+                                dst.add(e * 2)
+                                    .cast::<u16>()
+                                    .write_unaligned(accumulator as u16);
+                            }
                         }
-                    }
-                    4 => {
-                        for e in 0..chunk.count as usize {
-                            dst.add(e * 4)
-                                .cast::<u32>()
-                                .write_unaligned(accumulator as u32);
+                        4 => {
+                            for e in 0..chunk.count as usize {
+                                dst.add(e * 4)
+                                    .cast::<u32>()
+                                    .write_unaligned(accumulator as u32);
+                            }
                         }
-                    }
-                    _ => {
-                        for e in 0..chunk.count as usize {
-                            dst.add(e * 8).cast::<u64>().write_unaligned(accumulator);
+                        _ => {
+                            for e in 0..chunk.count as usize {
+                                dst.add(e * 8).cast::<u64>().write_unaligned(accumulator);
+                            }
                         }
                     }
                 }
@@ -2973,13 +3830,14 @@ unsafe fn rep_run(
         );
         i += chunk.count;
     }
+    rep_after_elements_fence(engine.memory_order);
     state.gpr[Register::Rsi as usize] = if movs {
-        rsi.wrapping_add(n * size)
+        rsi.wrapping_add(i * size)
     } else {
         rsi
     };
-    state.gpr[Register::Rdi as usize] = rdi.wrapping_add(n * size);
-    state.gpr[Register::Rcx as usize] = count - n;
+    state.gpr[Register::Rdi as usize] = rdi.wrapping_add(i * size);
+    state.gpr[Register::Rcx as usize] = count - i;
     let changed = !table_writes.is_empty() || !code_writes.is_empty();
     for frame in table_writes {
         engine.table_written(env.ram, frame);
@@ -2988,7 +3846,7 @@ unsafe fn rep_run(
         engine.note_code_write(env.ram, (frame << 12) + start, end - start);
         // A page the engine holds no code of any more stays watched by memory otherwise.
     }
-    if count > limit {
+    if interrupted || count > limit {
         return 2;
     }
     state.rip = rip.wrapping_add(length);
@@ -3018,6 +3876,12 @@ unsafe extern "C" fn cmps_helper(
     let env = unsafe { &mut *ctx.env };
     let engine = unsafe { &mut *env.engine };
     let state = unsafe { &mut *state };
+    if env
+        .native_stop
+        .is_some_and(|stop| stop.load(Ordering::Acquire) != 0)
+    {
+        return 1;
+    }
     engine.stats.cmps_calls += 1;
     const DF: u64 = 1 << 10;
     if state.rflags & DF != 0 {
@@ -3032,41 +3896,81 @@ unsafe extern "C" fn cmps_helper(
     }
     let mut rsi = state.gpr[Register::Rsi as usize];
     let mut rdi = state.gpr[Register::Rdi as usize];
-    // The host pages of the last source and destination pages (linear page, host page).
-    let mut pages = [(u64::MAX, std::ptr::null::<u8>()); 2];
-    let host = |pages: &mut [(u64, *const u8); 2], slot: usize, address: u64| {
+    // The host pages of the last source and destination pages (linear page, host page, physical
+    // page). The physical identity supplies the audited scalar atomic path in TSO mode.
+    let mut pages = [(u64::MAX, std::ptr::null::<u8>(), 0u64); 2];
+    let ram = env.ram;
+    let memory_order = engine.memory_order;
+    fn host(
+        engine: &mut TurboEngine,
+        env: &mut RunEnv<'_>,
+        pages: &mut [(u64, *const u8, u64); 2],
+        slot: usize,
+        address: u64,
+        size: u64,
+    ) -> Option<(*const u8, u64)> {
         if (address & 0xfff) + size > 0x1000 {
             return None;
         }
         if pages[slot].0 != address >> 12 {
-            let walk = fast_translate(env.ram, &env.paging, address, WalkKind::Read, env.user())?;
-            apply_ad(&walk, false);
-            pages[slot] = (address >> 12, walk.host_page);
+            let walk = engine.stabilize_walk(env, address, WalkKind::Read)?;
+            if !apply_ad(&walk, false) {
+                return None;
+            }
+            pages[slot] = (address >> 12, walk.host_page, walk.physical & !0xfff);
         }
         // SAFETY: inside the host page of the element's page (no crossing, checked above).
-        Some(unsafe { pages[slot].1.add((address & 0xfff) as usize) })
-    };
-    let read = |at: *const u8| -> u64 {
-        // SAFETY: `size` bytes inside one host RAM page.
-        unsafe {
-            match size {
-                1 => u64::from(*at),
-                2 => u64::from(at.cast::<u16>().read_unaligned()),
-                4 => u64::from(at.cast::<u32>().read_unaligned()),
-                _ => at.cast::<u64>().read_unaligned(),
+        Some((
+            unsafe { pages[slot].1.add((address & 0xfff) as usize) },
+            pages[slot].2 + (address & 0xfff),
+        ))
+    }
+    let read = |(at, physical): (*const u8, u64)| -> u64 {
+        if memory_order == MemoryOrder::Tso {
+            load_ram_scalar(ram, physical, size)
+                .expect("REPE CMPS source remains in the prevalidated RAM page")
+        } else {
+            // SAFETY: `size` bytes inside one host RAM page.
+            unsafe {
+                match size {
+                    1 => u64::from(*at),
+                    2 => u64::from(at.cast::<u16>().read_unaligned()),
+                    4 => u64::from(at.cast::<u32>().read_unaligned()),
+                    _ => at.cast::<u64>().read_unaligned(),
+                }
             }
         }
     };
     let limit = od_isa::execute::REP_ITERATION_WORK_LIMIT;
     let mut completed = 0;
-    let (mut a, mut b);
+    let mut ordered = false;
+    let (mut a, mut b) = (0, 0);
     loop {
-        let Some(source) = host(&mut pages, 0, rsi) else {
+        if env
+            .native_stop
+            .is_some_and(|stop| stop.load(Ordering::Acquire) != 0)
+        {
+            if completed == 0 {
+                return 1;
+            }
+            break;
+        }
+        let Some(source) = host(engine, env, &mut pages, 0, rsi, size) else {
+            if ordered && memory_order == MemoryOrder::Tso {
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            }
             engine.refusal = Some(Refusal::Rep);
             return 1;
         };
+        if !ordered && memory_order == MemoryOrder::Tso {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            ordered = true;
+        }
         a = read(source);
-        let Some(destination) = host(&mut pages, 1, rdi) else {
+        let Some(destination) = host(engine, env, &mut pages, 1, rdi, size) else {
+            if ordered && memory_order == MemoryOrder::Tso {
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            }
             engine.refusal = Some(Refusal::Rep);
             return 1;
         };
@@ -3081,6 +3985,9 @@ unsafe extern "C" fn cmps_helper(
         if completed == limit {
             break;
         }
+    }
+    if ordered && memory_order == MemoryOrder::Tso {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
     }
     state.gpr[Register::Rsi as usize] = rsi;
     state.gpr[Register::Rdi as usize] = rdi;
@@ -3161,6 +4068,12 @@ unsafe extern "C" fn rdtsc_helper(
     let ctx = unsafe { &mut *ctx };
     let env = unsafe { &mut *ctx.env };
     let state = unsafe { &mut *state };
+    if env
+        .native_stop
+        .is_some_and(|stop| stop.load(Ordering::Acquire) != 0)
+    {
+        return -1;
+    }
     // ADR-0023 slice C5b: RDTSC has no template at CPL3 (class `Cr4Gated`).
     debug_assert!(env.cpl == 0, "a turbo RDTSC at CPL{}", env.cpl);
     let Some(source) = env.rdtsc else {
@@ -3456,6 +4369,11 @@ pub(crate) struct FastWalk {
     entries: [*mut u64; 4],
     values: [u64; 4],
     count: usize,
+    /// The physical-memory execution mode selected before this temporary walk began.
+    execution_mode: crate::ExecutionMode,
+    /// Benchmark-only switch for comparing the pre-candidate live PTE check.
+    #[cfg(test)]
+    test_force_ad_revalidation: bool,
     /// The host address of the 4 KiB page of `physical`.
     pub host_page: *mut u8,
 }
@@ -3495,6 +4413,9 @@ pub(crate) fn fast_translate(
         entries: [std::ptr::null_mut(); 4],
         values: [0; 4],
         count: 0,
+        execution_mode: ram.execution_mode(),
+        #[cfg(test)]
+        test_force_ad_revalidation: false,
         host_page: std::ptr::null_mut(),
     };
     let nxe = paging.nxe();
@@ -3574,14 +4495,26 @@ impl FastWalk {
             self.values[level] & wanted != wanted
         })
     }
-    fn apply(&self, write: bool) {
-        apply_ad(self, write);
+    fn apply(&self, write: bool) -> bool {
+        apply_ad(self, write)
     }
 }
 
 /// The accessed bits of every level (and with `write` the dirty bit of the leaf) that the general
-/// path's walker sets on the successful walk `walk`.
-pub(crate) fn apply_ad(walk: &FastWalk, write: bool) {
+/// path's walker sets on the successful walk `walk`. `false` means a translation bit changed since
+/// the read-only walk; callers must abandon all pending guest effects and retry the instruction
+/// through a fresh walk.
+pub(crate) fn apply_ad(walk: &FastWalk, write: bool) -> bool {
+    const AD_BITS: u64 = PTE_ACCESSED | PTE_DIRTY;
+    // Keep this in sync with `page_walk::commit_leaf_dirty`: the profile ignores software bits
+    // 9..=11 and 52..=62. Bits 59..=62 remain ignored because Long64ProbeConfig rejects CR4.PKE.
+    const IGNORED_BITS: u64 = (0b111 << 9) | (0x7ff << 52);
+    const COMPATIBLE_BITS: u64 = AD_BITS | IGNORED_BITS;
+    #[cfg(test)]
+    let may_skip_saturated = walk.execution_mode == crate::ExecutionMode::Interleaved
+        && !walk.test_force_ad_revalidation;
+    #[cfg(not(test))]
+    let may_skip_saturated = walk.execution_mode == crate::ExecutionMode::Interleaved;
     for level in 0..walk.count {
         let value = walk.values[level];
         let leaf = level + 1 == walk.count;
@@ -3590,16 +4523,668 @@ pub(crate) fn apply_ad(walk: &FastWalk, write: bool) {
         } else {
             PTE_ACCESSED
         };
-        if value & wanted != wanted {
-            // OR into the current value, not the walk's snapshot: another walk of the same
-            // helper may have set bits of the same entry since (a 2 MiB leaf shared by the
-            // source and the destination of a REP MOVS), as the general walker's
-            // compare-and-replace keeps them.
-            // SAFETY: the entry pointer of the walk, an aligned u64 in host RAM.
-            unsafe {
-                std::sync::atomic::AtomicU64::from_ptr(walk.entries[level])
-                    .fetch_or(wanted, std::sync::atomic::Ordering::AcqRel);
+        if may_skip_saturated && value & wanted == wanted {
+            continue;
+        }
+        // The walk's address, permissions, and page-size bits must still describe the same
+        // translation. A/D and ignored software-bit changes are compatible and are merged by CAS;
+        // any other changed bit means the caller must repeat translation before a guest access or
+        // TLB publication.
+        // SAFETY: the entry pointer of the walk, an aligned u64 in host RAM.
+        let entry = unsafe { std::sync::atomic::AtomicU64::from_ptr(walk.entries[level]) };
+        if !apply_ad_entry_with(
+            value,
+            wanted,
+            || entry.load(std::sync::atomic::Ordering::Acquire),
+            |current, updated| {
+                entry
+                    .compare_exchange_weak(
+                        current,
+                        updated,
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Acquire,
+                    )
+                    .map(|_| ())
+            },
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+fn apply_ad_entry_with(
+    snapshot: u64,
+    wanted: u64,
+    mut load: impl FnMut() -> u64,
+    mut compare_exchange: impl FnMut(u64, u64) -> Result<(), u64>,
+) -> bool {
+    const AD_BITS: u64 = PTE_ACCESSED | PTE_DIRTY;
+    const IGNORED_BITS: u64 = (0b111 << 9) | (0x7ff << 52);
+    const COMPATIBLE_BITS: u64 = AD_BITS | IGNORED_BITS;
+    const RETRY_LIMIT: u32 = crate::page_walk::TABLE_REPLACE_RETRY_LIMIT;
+
+    let mut current = load();
+    let mut failed_compares = 0;
+    loop {
+        if (current ^ snapshot) & !COMPATIBLE_BITS != 0 {
+            return false;
+        }
+        let updated = current | wanted;
+        if updated == current {
+            return true;
+        }
+        match compare_exchange(current, updated) {
+            Ok(()) => return true,
+            Err(observed) => {
+                failed_compares += 1;
+                if failed_compares > RETRY_LIMIT {
+                    return false;
+                }
+                current = observed;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod apply_ad_tests {
+    use super::{FastWalk, PTE_ACCESSED, PTE_DIRTY, PTE_PRESENT, PTE_WRITABLE, apply_ad};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn walk(entry: &AtomicU64, snapshot: u64, execution_mode: crate::ExecutionMode) -> FastWalk {
+        FastWalk {
+            physical: 0x4000,
+            tables: [None; 4],
+            entries: [
+                entry.as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ],
+            values: [snapshot; 4],
+            count: 1,
+            execution_mode,
+            test_force_ad_revalidation: false,
+            host_page: std::ptr::null_mut(),
+        }
+    }
+
+    #[test]
+    fn changed_translation_bits_refuse_before_setting_ad() {
+        let snapshot = PTE_PRESENT | PTE_WRITABLE | 0x1000;
+        let entry = AtomicU64::new(snapshot | PTE_ACCESSED);
+        let stale = walk(&entry, snapshot, crate::ExecutionMode::Parallel);
+        entry.store(snapshot & !PTE_WRITABLE, Ordering::Relaxed);
+
+        assert!(!apply_ad(&stale, true));
+        assert_eq!(entry.load(Ordering::Relaxed), snapshot & !PTE_WRITABLE);
+    }
+
+    #[test]
+    fn concurrent_accessed_bit_is_preserved_while_dirty_is_added() {
+        let snapshot = PTE_PRESENT | PTE_WRITABLE | 0x1000;
+        let entry = AtomicU64::new(snapshot | PTE_ACCESSED);
+        let stale_ad = walk(&entry, snapshot, crate::ExecutionMode::Parallel);
+
+        assert!(apply_ad(&stale_ad, true));
+        assert_eq!(
+            entry.load(Ordering::Relaxed),
+            snapshot | PTE_ACCESSED | PTE_DIRTY
+        );
+    }
+
+    #[test]
+    fn ignored_page_table_bits_are_preserved_while_ad_is_merged() {
+        let snapshot = PTE_PRESENT | PTE_WRITABLE | 0x1000;
+        let ignored = (1 << 9) | (1 << 54);
+        let entry = AtomicU64::new(snapshot | ignored | PTE_ACCESSED);
+        let stale = walk(&entry, snapshot, crate::ExecutionMode::Parallel);
+
+        assert!(apply_ad(&stale, true));
+        assert_eq!(
+            entry.load(Ordering::Relaxed),
+            snapshot | ignored | PTE_ACCESSED | PTE_DIRTY
+        );
+        assert!(
+            crate::page_walk::Long64ProbeConfig::new(
+                0x8000_0033,
+                0x1000,
+                (1 << 5) | (1 << 22),
+                (1 << 8) | (1 << 10) | (1 << 11),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn interleaved_preset_accessed_and_dirty_snapshot_is_accepted() {
+        let snapshot = PTE_PRESENT | PTE_WRITABLE | 0x1000 | PTE_ACCESSED | PTE_DIRTY;
+        let entry = AtomicU64::new(snapshot);
+        let saturated = walk(&entry, snapshot, crate::ExecutionMode::Interleaved);
+
+        assert!(apply_ad(&saturated, true));
+        assert_eq!(entry.load(Ordering::Relaxed), snapshot);
+    }
+
+    #[test]
+    fn interleaved_cold_snapshot_sets_accessed_and_dirty() {
+        let snapshot = PTE_PRESENT | PTE_WRITABLE | 0x1000;
+        let entry = AtomicU64::new(snapshot);
+        let cold = walk(&entry, snapshot, crate::ExecutionMode::Interleaved);
+
+        assert!(apply_ad(&cold, true));
+        assert_eq!(
+            entry.load(Ordering::Relaxed),
+            snapshot | PTE_ACCESSED | PTE_DIRTY
+        );
+    }
+
+    #[test]
+    fn parallel_saturated_ad_snapshot_rejects_peer_pte_remap() {
+        use std::sync::Barrier;
+
+        let original = PTE_PRESENT | PTE_WRITABLE | 0x1000 | PTE_ACCESSED | PTE_DIRTY;
+        let peer_remap = PTE_PRESENT | PTE_WRITABLE | 0x2000 | PTE_ACCESSED | PTE_DIRTY;
+        let entry = AtomicU64::new(original);
+        let stale = walk(&entry, original, crate::ExecutionMode::Parallel);
+        let publish = Barrier::new(2);
+        let published = Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                publish.wait();
+                entry.store(peer_remap, Ordering::Release);
+                published.wait();
+            });
+            publish.wait();
+            published.wait();
+        });
+
+        assert!(!apply_ad(&stale, true));
+        assert_eq!(entry.load(Ordering::Acquire), peer_remap);
+    }
+
+    /// Same-mode A/D-helper comparison for saturated snapshots and a cold A/D control. Run in
+    /// release mode under the project's `nice = -5` wrapper; this is a focused decision aid.
+    #[test]
+    #[ignore = "focused M1c A/D helper microbenchmark"]
+    fn m1c_interleaved_ad_helper_microbenchmark() {
+        const ITERATIONS: u32 = 262_144;
+        const REPETITIONS: usize = 9;
+
+        fn batch(force_revalidation: bool, cold: bool) -> std::time::Duration {
+            let snapshot = PTE_PRESENT | PTE_WRITABLE | 0x1000;
+            let preset_snapshot = snapshot | PTE_ACCESSED | PTE_DIRTY;
+            let entries: [AtomicU64; 4] = std::array::from_fn(|_| AtomicU64::new(preset_snapshot));
+            let mut walk = walk(
+                &entries[0],
+                if cold { snapshot } else { preset_snapshot },
+                crate::ExecutionMode::Interleaved,
+            );
+            walk.entries = std::array::from_fn(|index| entries[index].as_ptr());
+            walk.values = [if cold { snapshot } else { preset_snapshot }; 4];
+            walk.count = 4;
+            walk.test_force_ad_revalidation = force_revalidation;
+
+            for _ in 0..128 {
+                if cold {
+                    for entry in &entries {
+                        entry.store(snapshot, Ordering::Relaxed);
+                    }
+                }
+                let applied = apply_ad(std::hint::black_box(&walk), true);
+                assert!(std::hint::black_box(applied));
+            }
+            let started = std::time::Instant::now();
+            for _ in 0..ITERATIONS {
+                if cold {
+                    for entry in &entries {
+                        entry.store(snapshot, Ordering::Relaxed);
+                    }
+                }
+                let applied = apply_ad(std::hint::black_box(&walk), true);
+                assert!(std::hint::black_box(applied));
+            }
+            started.elapsed()
+        }
+
+        fn measure(
+            cold: bool,
+        ) -> (
+            [std::time::Duration; REPETITIONS],
+            [std::time::Duration; REPETITIONS],
+        ) {
+            let mut previous = [std::time::Duration::ZERO; REPETITIONS];
+            let mut candidate = [std::time::Duration::ZERO; REPETITIONS];
+            for repetition in 0..REPETITIONS {
+                if repetition % 2 == 0 {
+                    previous[repetition] = batch(true, cold);
+                    candidate[repetition] = batch(false, cold);
+                } else {
+                    candidate[repetition] = batch(false, cold);
+                    previous[repetition] = batch(true, cold);
+                }
+            }
+            previous.sort_unstable();
+            candidate.sort_unstable();
+            (previous, candidate)
+        }
+
+        let (preset_previous, preset_candidate) = measure(false);
+        let (cold_previous, cold_candidate) = measure(true);
+        let ns = |sample: std::time::Duration| {
+            sample.as_secs_f64() * 1_000_000_000.0 / f64::from(ITERATIONS)
+        };
+        eprintln!(
+            "M1c Interleaved apply_ad median ns/walk: preset candidate2={:.3} ({} ns/{ITERATIONS}) candidate4={:.3} ({} ns/{ITERATIONS}), cold candidate2={:.3} ({} ns/{ITERATIONS}) candidate4={:.3} ({} ns/{ITERATIONS}) ({ITERATIONS} walks x {REPETITIONS} repetitions)",
+            ns(preset_previous[REPETITIONS / 2]),
+            preset_previous[REPETITIONS / 2].as_nanos(),
+            ns(preset_candidate[REPETITIONS / 2]),
+            preset_candidate[REPETITIONS / 2].as_nanos(),
+            ns(cold_previous[REPETITIONS / 2]),
+            cold_previous[REPETITIONS / 2].as_nanos(),
+            ns(cold_candidate[REPETITIONS / 2]),
+            cold_candidate[REPETITIONS / 2].as_nanos(),
+        );
+        eprintln!(
+            "M1c Interleaved apply_ad ranges ns/walk: preset {:.3}..{:.3} / {:.3}..{:.3}, cold {:.3}..{:.3} / {:.3}..{:.3}",
+            ns(preset_previous[0]),
+            ns(preset_previous[REPETITIONS - 1]),
+            ns(preset_candidate[0]),
+            ns(preset_candidate[REPETITIONS - 1]),
+            ns(cold_previous[0]),
+            ns(cold_previous[REPETITIONS - 1]),
+            ns(cold_candidate[0]),
+            ns(cold_candidate[REPETITIONS - 1]),
+        );
+    }
+
+    #[test]
+    fn weak_cas_retry_limit_abandons_the_update() {
+        let snapshot = PTE_PRESENT | PTE_WRITABLE | 0x1000;
+        let mut attempts = 0;
+
+        let updated = super::apply_ad_entry_with(
+            snapshot,
+            PTE_ACCESSED | PTE_DIRTY,
+            || snapshot,
+            |current, _| {
+                attempts += 1;
+                Err(current)
+            },
+        );
+
+        assert!(!updated);
+        assert_eq!(attempts, crate::page_walk::TABLE_REPLACE_RETRY_LIMIT + 1);
+    }
+}
+
+#[cfg(test)]
+mod rep_helper_tests {
+    use super::{
+        CodeMode, MemoryOrder, RepExecutionEvent, RunEnv, TurboCtx, TurboEngine,
+        capture_rep_execution_trace, rep_run, test_arena,
+    };
+    use crate::{
+        ExecutionMode, GuestPhysicalAddress, GuestPhysicalRange, MachineMemoryMap,
+        MemoryRegionKind, MemoryRegionSpec, PhysicalMemory, RamLimits,
+    };
+    use od_isa::LongModeState;
+    use od_isa::memory::{AccessContext, AccessOrigin, InstructionMode, PrivilegeLevel};
+
+    const SOURCE: u64 = 0x10_0000;
+    const DESTINATION: u64 = 0x10_3000;
+    const PAGE_TABLES: [(u64, u64); 3] = [(0x1000, 0x2007), (0x2000, 0x3007), (0x3000, 0x4007)];
+
+    fn memory_and_paging() -> (PhysicalMemory, crate::page_walk::Long64ProbeConfig) {
+        let range = GuestPhysicalRange::new(GuestPhysicalAddress::new(0), 0x1_0000).unwrap();
+        let map = MachineMemoryMap::new(
+            36,
+            vec![MemoryRegionSpec::new(range, MemoryRegionKind::Ram)],
+        )
+        .unwrap();
+        let mut memory = PhysicalMemory::new(&map, RamLimits::new(0x1_0000)).unwrap();
+        memory.set_execution_mode(ExecutionMode::Parallel);
+        for (address, value) in PAGE_TABLES
+            .into_iter()
+            .chain((0..6).map(|index| (0x4800 + index * 8, 0x5000 + index * 0x1000 + 7)))
+        {
+            memory
+                .store_u64(GuestPhysicalAddress::new(address), value, |_| {})
+                .unwrap();
+        }
+        let paging = crate::page_walk::Long64ProbeConfig::new(
+            0x8000_0033,
+            0x1000,
+            1 << 5,
+            (1 << 8) | (1 << 10) | (1 << 11),
+        )
+        .unwrap();
+        (memory, paging)
+    }
+
+    fn run_rep(
+        memory: &PhysicalMemory,
+        paging: crate::page_walk::Long64ProbeConfig,
+        size: u64,
+        movs: bool,
+        count: u64,
+        rsi: u64,
+        rdi: u64,
+        rax: u64,
+    ) -> Option<(u64, LongModeState)> {
+        let arena = test_arena()?;
+        let mut engine = TurboEngine::new_for_vcpu_order(0, MemoryOrder::Tso, arena)?;
+        let mut env = RunEnv {
+            ram: memory,
+            paging,
+            context: AccessContext {
+                mode: InstructionMode::Long64,
+                privilege: PrivilegeLevel::Ring0,
+                origin: AccessOrigin::Explicit,
+            },
+            engine: &mut *engine,
+            rdtsc: None,
+            fast: None,
+            irq: None,
+            executed_at_start: 0,
+            quantum_base: std::ptr::null_mut(),
+            instruction_budget: std::ptr::null_mut(),
+            cpl: 0,
+            mode: CodeMode::Supervisor,
+            tick: None,
+            tsc_next: None,
+            fp: None,
+            mmio: None,
+            cr8: None,
+            native_stop: None,
+            kick_peer: None,
+        };
+        // `rep_run` reads only `env`; the rest of this C-layout context is unused by the helper.
+        // SAFETY: all-zero is valid for its integer and nullable raw-pointer fields.
+        let mut ctx: TurboCtx = unsafe { std::mem::zeroed() };
+        ctx.env = (&mut env as *mut RunEnv<'_>).cast();
+        let mut state = LongModeState::default();
+        state.gpr[od_isa::Register::Rcx as usize] = count;
+        state.gpr[od_isa::Register::Rsi as usize] = rsi;
+        state.gpr[od_isa::Register::Rdi as usize] = rdi;
+        state.gpr[od_isa::Register::Rax as usize] = rax;
+        state.rip = 0x1234;
+        let params = size | if movs { 0x10 } else { 0 };
+        // SAFETY: the context points at a live RunEnv and both state and engine outlive the call.
+        let status = unsafe { rep_run(&mut ctx, &mut state, params, 2, 0x1234) };
+        Some((status, state))
+    }
+
+    #[test]
+    fn interleaved_rep_refuses_a_destination_alias_of_its_page_table() {
+        let Some(arena) = test_arena() else {
+            return;
+        };
+        drop(arena);
+        let (mut memory, paging) = memory_and_paging();
+        memory.set_execution_mode(ExecutionMode::Interleaved);
+        // The destination's PTE maps it onto the physical frame holding the walk's leaf table.
+        memory
+            .store_u64(
+                GuestPhysicalAddress::new(0x4800 + 3 * 8),
+                0x4000 | 0x7,
+                |_| {},
+            )
+            .unwrap();
+        let mut page_table_before = vec![0; 0x1000];
+        memory
+            .load_bytes(GuestPhysicalAddress::new(0x4000), &mut page_table_before)
+            .unwrap();
+
+        let (status, state) =
+            run_rep(&memory, paging, 1, true, 1, SOURCE, DESTINATION, 0).expect("test arena");
+
+        assert_eq!(
+            status, 1,
+            "REP must refuse a destination that aliases its walker table"
+        );
+        assert_eq!(state.gpr[od_isa::Register::Rcx as usize], 1);
+        assert_eq!(state.gpr[od_isa::Register::Rsi as usize], SOURCE);
+        assert_eq!(state.gpr[od_isa::Register::Rdi as usize], DESTINATION);
+        assert_eq!(state.rip, 0x1234, "the refused REP does not retire");
+        let mut page_table_after = vec![0; 0x1000];
+        memory
+            .load_bytes(GuestPhysicalAddress::new(0x4000), &mut page_table_after)
+            .unwrap();
+        assert_eq!(page_table_after, page_table_before);
+    }
+
+    #[test]
+    fn tso_rep_movsd_keeps_outer_fences_around_atomic_elements() {
+        let Some(arena) = test_arena() else {
+            return;
+        };
+        let (memory, paging) = memory_and_paging();
+        let source = SOURCE + 0x1000;
+        let destination = SOURCE + 0x2000;
+        let code = SOURCE + 0x5000;
+        let source_bytes = (0..12u8).collect::<Vec<_>>();
+        memory
+            .store_bytes(GuestPhysicalAddress::new(0x6000), &source_bytes, |_| {})
+            .unwrap();
+        memory
+            .store_bytes(GuestPhysicalAddress::new(0x7000), &[0; 12], |_| {})
+            .unwrap();
+        // Virtual page 5 in the 1 MiB test window maps to physical page 10.
+        memory
+            .store_bytes(
+                GuestPhysicalAddress::new(0xa000),
+                &[0xf3, 0xa5, 0xf4],
+                |_| {},
+            )
+            .unwrap();
+        for address in [0x6000, 0x7000] {
+            assert!(
+                !memory.code_watch_any(GuestPhysicalAddress::new(address)),
+                "REP data page {address:#x} must be unwatched RAM"
+            );
+        }
+
+        let mut engine =
+            TurboEngine::new_for_vcpu_order(0, MemoryOrder::Tso, arena).expect("test arena");
+        let mut env = RunEnv {
+            ram: &memory,
+            paging,
+            context: AccessContext {
+                mode: InstructionMode::Long64,
+                privilege: PrivilegeLevel::Ring0,
+                origin: AccessOrigin::Explicit,
+            },
+            engine: &mut *engine,
+            rdtsc: None,
+            fast: None,
+            irq: None,
+            executed_at_start: 0,
+            quantum_base: std::ptr::null_mut(),
+            instruction_budget: std::ptr::null_mut(),
+            cpl: 0,
+            mode: CodeMode::Supervisor,
+            tick: None,
+            tsc_next: None,
+            fp: None,
+            mmio: None,
+            cr8: None,
+            native_stop: None,
+            kick_peer: None,
+        };
+        let mut state = LongModeState::default();
+        state.cr0 = Some(paging.cr0());
+        state.cr3 = Some(paging.cr3());
+        state.cr4 = Some(paging.cr4());
+        state.rip = code;
+        state.gpr[od_isa::Register::Rcx as usize] = 3;
+        state.gpr[od_isa::Register::Rsi as usize] = source;
+        state.gpr[od_isa::Register::Rdi as usize] = destination;
+        state.rflags &= !(1 << 10); // CLD: forward MOVSD.
+        state.sti_shadow = Some(od_isa::StiShadow::Clear);
+        let mut defined = u64::MAX;
+
+        let (outcome, events) = capture_rep_execution_trace(|| {
+            engine.run(&mut env, &mut state, &mut defined, 1, false)
+        });
+
+        assert_eq!(
+            outcome.retired, 1,
+            "REP MOVSD retired as one instruction; outcome={outcome:?}, rep_calls={}",
+            engine.stats.rep_calls
+        );
+        assert_eq!(engine.stats.rep_calls, 1, "REP took the TurboEngine helper");
+        assert_eq!(state.gpr[od_isa::Register::Rcx as usize], 0);
+        assert_eq!(state.gpr[od_isa::Register::Rsi as usize], source + 12);
+        assert_eq!(state.gpr[od_isa::Register::Rdi as usize], destination + 12);
+        let mut copied = [0; 12];
+        memory
+            .load_bytes(GuestPhysicalAddress::new(0x7000), &mut copied)
+            .unwrap();
+        assert_eq!(copied.as_slice(), source_bytes.as_slice());
+
+        assert_eq!(
+            events,
+            [
+                RepExecutionEvent::BeforeFence,
+                RepExecutionEvent::ElementRead,
+                RepExecutionEvent::ElementWrite,
+                RepExecutionEvent::ElementRead,
+                RepExecutionEvent::ElementWrite,
+                RepExecutionEvent::ElementRead,
+                RepExecutionEvent::ElementWrite,
+                RepExecutionEvent::AfterFence,
+            ],
+            "TSO REP MOVSD must place its outer fences around all scalar element accesses"
+        );
+    }
+
+    #[test]
+    fn tso_movs_preserves_forward_overlap_at_each_element_width() {
+        let Some(arena) = test_arena() else {
+            return;
+        };
+        drop(arena);
+        for size in [1u64, 2, 4, 8] {
+            let (memory, paging) = memory_and_paging();
+            let source = SOURCE;
+            let overlap = if size == 1 { 1 } else { size / 2 };
+            let destination = source + overlap;
+            let physical = 0x5000;
+            let mut initial = (0..96).map(|byte| byte as u8).collect::<Vec<_>>();
+            memory
+                .store_bytes(GuestPhysicalAddress::new(physical), &initial, |_| {})
+                .unwrap();
+            let source_offset = (source & 0xfff) as usize;
+            let destination_offset = (destination & 0xfff) as usize;
+            for index in 0..4usize {
+                let from = source_offset + index * size as usize;
+                let to = destination_offset + index * size as usize;
+                let element = initial[from..from + size as usize].to_vec();
+                initial[to..to + size as usize].copy_from_slice(&element);
+            }
+
+            let (status, state) = run_rep(&memory, paging, size, true, 4, source, destination, 0)
+                .expect("test arena");
+            assert_eq!(status, 0, "MOVS width={size}");
+            assert_eq!(state.gpr[od_isa::Register::Rsi as usize], source + 4 * size);
+            assert_eq!(
+                state.gpr[od_isa::Register::Rdi as usize],
+                destination + 4 * size
+            );
+            let mut actual = vec![0; initial.len()];
+            memory
+                .load_bytes(GuestPhysicalAddress::new(physical), &mut actual)
+                .unwrap();
+            assert_eq!(actual, initial, "MOVS width={size}");
+        }
+    }
+
+    #[test]
+    fn tso_movsq_work_limit_commits_only_the_element_prefix() {
+        let Some(arena) = test_arena() else {
+            return;
+        };
+        drop(arena);
+        let (memory, paging) = memory_and_paging();
+        let count = od_isa::execute::REP_ITERATION_WORK_LIMIT + 1;
+        let mut source = vec![0; (count * 8) as usize];
+        for (index, byte) in source.iter_mut().enumerate() {
+            *byte = (index as u8).wrapping_mul(37).wrapping_add(11);
+        }
+        memory
+            .store_bytes(GuestPhysicalAddress::new(0x5000), &source, |_| {})
+            .unwrap();
+        let destination = vec![0xa5; source.len()];
+        memory
+            .store_bytes(GuestPhysicalAddress::new(0x8000), &destination, |_| {})
+            .unwrap();
+
+        let (status, state) =
+            run_rep(&memory, paging, 8, true, count, SOURCE, DESTINATION, 0).expect("test arena");
+        let completed_bytes = (od_isa::execute::REP_ITERATION_WORK_LIMIT * 8) as usize;
+        assert_eq!(status, 2);
+        assert_eq!(state.gpr[od_isa::Register::Rcx as usize], 1);
+        assert_eq!(
+            state.gpr[od_isa::Register::Rsi as usize],
+            SOURCE + completed_bytes as u64
+        );
+        assert_eq!(
+            state.gpr[od_isa::Register::Rdi as usize],
+            DESTINATION + completed_bytes as u64
+        );
+        assert_eq!(state.rip, 0x1234, "a partial helper does not retire REP");
+        let mut actual = vec![0; destination.len()];
+        memory
+            .load_bytes(GuestPhysicalAddress::new(0x8000), &mut actual)
+            .unwrap();
+        assert_eq!(&actual[..completed_bytes], &source[..completed_bytes]);
+        assert_eq!(&actual[completed_bytes..], &destination[completed_bytes..]);
+    }
+
+    #[test]
+    fn tso_stosq_elements_are_atomic_between_helper_threads() {
+        if test_arena().is_none() {
+            return;
+        }
+        let (memory, paging) = memory_and_paging();
+        let memory = std::sync::Arc::new(memory);
+        let address = GuestPhysicalAddress::new(0x8000);
+        let values = [0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210];
+        memory.store_u64(address, 0, |_| {}).unwrap();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader_memory = std::sync::Arc::clone(&memory);
+        let reader_done = std::sync::Arc::clone(&done);
+        let reader = std::thread::spawn(move || {
+            while !reader_done.load(std::sync::atomic::Ordering::Acquire) {
+                let observed = reader_memory.load_u64(address).unwrap();
+                assert!(
+                    observed == 0 || values.contains(&observed),
+                    "torn qword {observed:#x}"
+                );
+            }
+        });
+        let writers: Vec<_> = values
+            .into_iter()
+            .map(|value| {
+                let memory = std::sync::Arc::clone(&memory);
+                std::thread::spawn(move || {
+                    for _ in 0..32 {
+                        let Some((status, _)) =
+                            run_rep(&memory, paging, 8, false, 1, 0, DESTINATION, value)
+                        else {
+                            panic!("test arena disappeared while running STOSQ");
+                        };
+                        assert_eq!(status, 0);
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        done.store(true, std::sync::atomic::Ordering::Release);
+        reader.join().unwrap();
     }
 }

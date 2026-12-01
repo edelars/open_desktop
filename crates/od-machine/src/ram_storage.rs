@@ -6,8 +6,8 @@
 //!   through a shared reference is defined (a `Vec<u8>` has host alignment 1 and no interior
 //!   mutability; the model forbids deriving host alignment from the guest address alone);
 //! - `lead` unused bytes at the front make the host address of region offset `o` congruent to
-//!   the guest address modulo 8, so a naturally aligned guest access of 1, 2, 4 or 8 bytes is
-//!   always a naturally aligned host access;
+//!   the guest address modulo 16, so naturally aligned guest accesses through 16 bytes are
+//!   aligned on the host as well;
 //! - a naturally aligned scalar access is exactly one host atomic access of its own width
 //!   (`AtomicU8/16/32/64::from_ptr`); a misaligned scalar access is split into ascending
 //!   one-byte accesses (the model's split rule: byte-level visibility, no tearing guarantee);
@@ -39,8 +39,8 @@
 //! Variant B (`AtomicU64` cells only, narrow stores as a CAS loop, narrow locked RMW through CAS
 //! instead of `LDADD*`) was rejected by its cost, not by the text of the plan. The accounting of
 //! `RamLimits` counts the guest bytes of a region; the allocation also holds `lead` bytes in front
-//! and a tail up to the 8-byte word, at most 14 bytes per region (negligible, the limit is not
-//! changed).
+//! plus 16-byte alignment padding and a tail up to the 8-byte word, at most 30 bytes per region
+//! (negligible, the limit is not changed).
 
 use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
@@ -55,7 +55,7 @@ compile_error!("RamStorage is reviewed for aarch64 and x86_64 hosts only (S6-30a
 
 pub(crate) struct RamStorage {
     words: Vec<AtomicU64>,
-    /// Unused bytes before offset 0 (`region start % 8`).
+    /// Unused bytes before offset 0 (`region start % 16`).
     lead: usize,
     /// Usable bytes.
     len: usize,
@@ -213,18 +213,29 @@ macro_rules! cell_rmw {
     };
 }
 
+// Keep the unsafe blocks for the 16-byte host primitive inside this macro, alongside the other
+// pointer/atomic implementation macros in this file (S6-30a / M1c-5).
+macro_rules! ram_unsafe {
+    ($($body:tt)*) => {{
+        unsafe { $($body)* }
+    }};
+}
+
 // `nonatomic-lock-test` (S6-36) leaves the host read-modify-write cells unused.
 #[cfg_attr(feature = "nonatomic-lock-test", allow(dead_code))]
 impl RamStorage {
     /// A zeroed store of `len` bytes for a region whose guest start address is congruent to
-    /// `lead` modulo 8. `Err` on size overflow or allocation failure.
+    /// `lead` modulo 16. `Err` on size overflow or allocation failure.
     pub(crate) fn new_zeroed(len: usize, lead: usize) -> Result<Self, ()> {
-        debug_assert!(lead < 8);
+        debug_assert!(lead < 16);
         let words_needed = lead
             .checked_add(len)
             .and_then(|total| total.checked_add(7))
             .ok_or(())?
             / 8;
+        // AtomicU64 promises only 8-byte alignment. Reserve one extra cell so `base()` can
+        // advance by eight bytes when needed and guarantee LDAXP/STLXP's 16-byte alignment.
+        let words_needed = words_needed.checked_add(1).ok_or(())?;
         let mut words = Vec::new();
         words.try_reserve_exact(words_needed).map_err(|_| ())?;
         words.resize_with(words_needed, || AtomicU64::new(0));
@@ -232,7 +243,14 @@ impl RamStorage {
     }
 
     fn base(&self) -> *mut u8 {
-        self.words.as_ptr().cast::<u8>().cast_mut()
+        let ptr = self.words.as_ptr().cast::<u8>().cast_mut();
+        if (ptr as usize) & 15 == 0 {
+            ptr
+        } else {
+            // SAFETY: the allocation reserves one extra AtomicU64 cell, and the base is
+            // guaranteed at least 8-byte aligned.
+            ram_unsafe!(ptr.add(8))
+        }
     }
 
     fn check(&self, offset: usize, width: usize) {
@@ -267,6 +285,234 @@ impl RamStorage {
             "locked operation of {width} bytes at a misaligned host index {at}"
         );
         at
+    }
+
+    /// S6-31 / ISSUE-687: one atomic 16-byte compare-exchange. On mismatch the observed value is
+    /// written back before returning, matching x86 CMPXCHG16B's write access and ordering.
+    pub(crate) fn compare_exchange_u128(
+        &self,
+        offset: usize,
+        expected: u128,
+        replacement: u128,
+    ) -> Result<u128, u128> {
+        self.check(offset, 16);
+        let at = self.lead + offset;
+        assert_eq!(
+            at % 16,
+            0,
+            "CMPXCHG16B host address must be 16-byte aligned"
+        );
+        trace(at, self.lead, 16);
+        let address = ram_unsafe!(self.base().add(at));
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::arch::asm;
+            let expected = expected.to_le_bytes();
+            let replacement = replacement.to_le_bytes();
+            let expected_low = u64::from_le_bytes(expected[..8].try_into().unwrap());
+            let expected_high = u64::from_le_bytes(expected[8..].try_into().unwrap());
+            let replacement_low = u64::from_le_bytes(replacement[..8].try_into().unwrap());
+            let replacement_high = u64::from_le_bytes(replacement[8..].try_into().unwrap());
+            let (old_low, old_high) = loop {
+                let old_low: u64;
+                let old_high: u64;
+                // SAFETY: `address` is valid for 16 bytes and 16-byte aligned. `LDAXP` and
+                // `STLXP` access the AtomicU64-backed storage as the sole 16-byte atomic form;
+                // this is the documented S6-30a exception. The allocation has interior
+                // mutability and is never accessed non-atomically.
+                ram_unsafe!({
+                    asm!(
+                        "ldaxp {lo}, {hi}, [{address}]",
+                        lo = out(reg) old_low,
+                        hi = out(reg) old_high,
+                        address = in(reg) address,
+                        options(nostack)
+                    );
+                });
+                let matches = old_low == expected_low && old_high == expected_high;
+                // The pair must be written back even on mismatch. If another writer invalidates
+                // the reservation, restart and compare its newer value before deciding.
+                let new_low = if matches { replacement_low } else { old_low };
+                let new_high = if matches { replacement_high } else { old_high };
+                let status: u32;
+                // SAFETY: same aligned, valid AtomicU64-backed pair as the exclusive load above.
+                ram_unsafe!({
+                    asm!(
+                        "stlxp {status:w}, {lo}, {hi}, [{address}]",
+                        status = out(reg) status,
+                        lo = in(reg) new_low,
+                        hi = in(reg) new_high,
+                        address = in(reg) address,
+                        options(nostack)
+                    );
+                });
+                if status == 0 {
+                    break (old_low, old_high);
+                }
+            };
+            // `STLXP` is release-ordered; this completes the full x86 LOCK ordering contract.
+            // SAFETY: a DMB does not access memory and needs no additional preconditions.
+            ram_unsafe!(asm!("dmb ish", options(nostack, preserves_flags)));
+            let observed = u128::from(old_low) | (u128::from(old_high) << 64);
+            if old_low == expected_low && old_high == expected_high {
+                Ok(observed)
+            } else {
+                Err(observed)
+            }
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::asm;
+            let replacement_low = replacement as u64;
+            let replacement_high = (replacement >> 64) as u64;
+            loop {
+                let mut expected_low = expected as u64;
+                let mut expected_high = (expected >> 64) as u64;
+                let observed_low: u64;
+                let observed_high: u64;
+                // SAFETY: the aligned pointer is valid for 16 bytes. `cmpxchg16b` is the x86
+                // host's native atomic pair operation; the x86-64 target CPU contract includes
+                // CX16. RBX is temporarily swapped with a general register and restored without
+                // touching the stack/red zone. CMPXCHG16B modifies ZF, so flags are clobbered.
+                let rbx_temp = replacement_low;
+                ram_unsafe!({
+                    asm!(
+                        "xchg {rbx_temp}, rbx",
+                        "lock cmpxchg16b [{address}]",
+                        "xchg {rbx_temp}, rbx",
+                        address = in(reg) address,
+                        rbx_temp = inout(reg) rbx_temp => _,
+                        in("rcx") replacement_high,
+                        inout("rax") expected_low,
+                        inout("rdx") expected_high
+                    );
+                });
+                observed_low = expected_low;
+                observed_high = expected_high;
+                let matches =
+                    observed_low == expected as u64 && observed_high == (expected >> 64) as u64;
+                if matches {
+                    return Ok(expected);
+                }
+                // x86 CMPXCHG16B does not write on failure. Repeat with observed as both the
+                // compare and replacement to provide CMPXCHG16B's required write-back event.
+                let before_low = expected_low;
+                let before_high = expected_high;
+                let rbx_temp = before_low;
+                ram_unsafe!({
+                    asm!(
+                        "xchg {rbx_temp}, rbx",
+                        "lock cmpxchg16b [{address}]",
+                        "xchg {rbx_temp}, rbx",
+                        address = in(reg) address,
+                        rbx_temp = inout(reg) rbx_temp => _,
+                        in("rcx") before_high,
+                        inout("rax") expected_low,
+                        inout("rdx") expected_high
+                    );
+                });
+                if expected_low == before_low && expected_high == before_high {
+                    return Err(u128::from(before_low) | (u128::from(before_high) << 64));
+                }
+            }
+        }
+    }
+
+    /// Atomic 16-byte read-modify-write used by the generic guest-memory interface. `update`
+    /// must be pure because the exclusive store can fail and cause a retry.
+    pub(crate) fn atomic_rmw_u128(
+        &self,
+        offset: usize,
+        mut update: impl FnMut(u128) -> u128,
+    ) -> u128 {
+        self.check(offset, 16);
+        let at = self.lead + offset;
+        assert_eq!(
+            at % 16,
+            0,
+            "CMPXCHG16B host address must be 16-byte aligned"
+        );
+        trace(at, self.lead, 16);
+        let address = ram_unsafe!(self.base().add(at));
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::arch::asm;
+            loop {
+                let old_low: u64;
+                let old_high: u64;
+                // SAFETY: the pointer is valid, 16-byte aligned, and refers only to atomic-backed
+                // RAM. This is the documented 16-byte exception to S6-30a's scalar access rule.
+                ram_unsafe!({
+                    asm!(
+                        "ldaxp {lo}, {hi}, [{address}]",
+                        lo = out(reg) old_low,
+                        hi = out(reg) old_high,
+                        address = in(reg) address,
+                        options(nostack)
+                    );
+                });
+                let old = u128::from(old_low) | (u128::from(old_high) << 64);
+                let new = update(old);
+                let new_low = new as u64;
+                let new_high = (new >> 64) as u64;
+                let status: u32;
+                // SAFETY: same pointer and alignment as the exclusive load.
+                ram_unsafe!({
+                    asm!(
+                        "stlxp {status:w}, {lo}, {hi}, [{address}]",
+                        status = out(reg) status,
+                        lo = in(reg) new_low,
+                        hi = in(reg) new_high,
+                        address = in(reg) address,
+                        options(nostack)
+                    );
+                });
+                if status == 0 {
+                    // SAFETY: completes the full x86 LOCK ordering after the release store.
+                    ram_unsafe!(asm!("dmb ish", options(nostack, preserves_flags)));
+                    return old;
+                }
+            }
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::asm;
+            let mut compare_low = 0u64;
+            let mut compare_high = 0u64;
+            // Seed with zero: if RAM also contains zero, this first operation succeeds; otherwise
+            // CMPXCHG16B returns the observed pair and the next iteration retries with it.
+            loop {
+                let old = u128::from(compare_low) | (u128::from(compare_high) << 64);
+                let new = update(old);
+                let mut observed_low = compare_low;
+                let mut observed_high = compare_high;
+                // SAFETY: `address` is valid and 16-byte aligned. RBX is temporarily swapped with
+                // a general register and restored without touching the stack/red zone. ZF is
+                // clobbered by CMPXCHG16B and is not promised to the compiler.
+                let rbx_temp = new as u64;
+                ram_unsafe!({
+                    asm!(
+                        "xchg {rbx_temp}, rbx",
+                        "lock cmpxchg16b [{address}]",
+                        "xchg {rbx_temp}, rbx",
+                        address = in(reg) address,
+                        rbx_temp = inout(reg) rbx_temp => _,
+                        in("rcx") (new >> 64) as u64,
+                        inout("rax") observed_low,
+                        inout("rdx") observed_high
+                    );
+                });
+                if observed_low == compare_low && observed_high == compare_high {
+                    return old;
+                }
+                compare_low = observed_low;
+                compare_high = observed_high;
+            }
+        }
     }
 
     /// S6-31: one host compare-exchange of `width` bytes at region offset `offset`, `SeqCst`.

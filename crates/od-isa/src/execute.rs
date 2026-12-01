@@ -21837,9 +21837,16 @@ fn step_paged_probe_mode<P: crate::PortIo>(
             signed: true,
             ..
         }
-        | Operation::Lea { .. })
+        | Operation::Lea { .. }
+        | Operation::Xchg { .. })
             if firmware_boot_profile
                 && match (instruction.opcode.map, operation) {
+                    (OpcodeMap::Primary, Operation::Xchg { left, right }) => {
+                        instruction.opcode.byte == 0x87
+                            && instruction.operand_size == OperandSize::Qword
+                            && left.size() == OperandSize::Qword
+                            && right.size() == OperandSize::Qword
+                    }
                     (
                         OpcodeMap::Primary,
                         Operation::Mov {
@@ -176681,6 +176688,104 @@ mod tests {
         state.activity = Some(crate::CpuActivity::Running);
         state.sti_shadow = Some(crate::StiShadow::Clear);
         state
+    }
+
+    #[test]
+    fn firmware_qword_register_xchg_is_bounded_and_preserves_flags() {
+        struct NoPortIo;
+        impl crate::PortIo for NoPortIo {
+            type Error = ();
+            fn read_u8(&mut self, _: u16) -> Result<u8, Self::Error> {
+                Err(())
+            }
+            fn write_u8(&mut self, _: u16, _: u8) -> Result<(), Self::Error> {
+                Err(())
+            }
+        }
+
+        const DEFINED: u64 = crate::INTEGER_FLAGS & !crate::ZF;
+        let mut state = paged_lgdt_state(0);
+        state.cr3 = None;
+        state.gpr[Register::Rbx as usize] = 0x1122_3344_5566_7788;
+        state.gpr[Register::R8 as usize] = 0x8877_6655_4433_2211;
+        state.rflags = 0x0cd7;
+        let before = state.clone();
+        let mut expected = before.clone();
+        expected.gpr[Register::Rbx as usize] = before.gpr[Register::R8 as usize];
+        expected.gpr[Register::R8 as usize] = before.gpr[Register::Rbx as usize];
+        expected.rip += 3;
+        let mut memory = Memory::at(&[0x4c, 0x87, 0xc3], state.rip);
+
+        let result = step_paged_firmware_probe(
+            PagedCpl0FirmwareBootV1,
+            &mut state,
+            &mut memory,
+            &mut NoPortIo,
+            lgdt_ring0(),
+            DEFINED,
+        );
+
+        assert_eq!(result.exit, PagedProbeExit::Retired);
+        assert_eq!(result.instructions_executed, 1);
+        assert_eq!(result.rflags_defined, DEFINED);
+        assert_eq!(state, expected);
+        assert_eq!(memory.fetches, [0x400, 0x401, 0x402]);
+        assert!(memory.accesses.is_empty());
+
+        for code in [
+            &[0x41, 0x87, 0xc3][..],       // dword XCHG
+            &[0x66, 0x48, 0x87, 0xc3][..], // extra operand-size prefix
+            &[0x48, 0x87, 0x03][..],       // memory XCHG
+        ] {
+            let mut state = before.clone();
+            let mut memory = Memory::at(code, state.rip);
+            let result = step_paged_firmware_probe(
+                PagedCpl0FirmwareBootV1,
+                &mut state,
+                &mut memory,
+                &mut NoPortIo,
+                lgdt_ring0(),
+                DEFINED,
+            );
+            assert_eq!(result.exit, PagedProbeExit::Unsupported { opcode: 0x87 });
+            assert_eq!(state, before);
+            assert!(memory.accesses.is_empty());
+        }
+
+        let mut state = before.clone();
+        let mut memory = Memory::at(&[0xf0, 0x48, 0x87, 0xc3], state.rip);
+        let result = step_paged_firmware_probe(
+            PagedCpl0FirmwareBootV1,
+            &mut state,
+            &mut memory,
+            &mut NoPortIo,
+            lgdt_ring0(),
+            DEFINED,
+        );
+        assert_eq!(
+            result.exit,
+            PagedProbeExit::Fault(ArchitecturalFault {
+                vector: 6,
+                error_code: None,
+                linear_address: None,
+            })
+        );
+        assert_eq!(state, before);
+        assert!(memory.accesses.is_empty());
+
+        let mut state = before.clone();
+        let mut memory = Memory::at(&[0x4c, 0x87, 0xc3], state.rip);
+        let result = step_paged_probe(
+            PagedCpl0ProbeV1,
+            &mut state,
+            &mut memory,
+            &mut NoPortIo,
+            lgdt_ring0(),
+            DEFINED,
+        );
+        assert_eq!(result.exit, PagedProbeExit::Unsupported { opcode: 0x87 });
+        assert_eq!(state, before);
+        assert!(memory.accesses.is_empty());
     }
 
     #[test]

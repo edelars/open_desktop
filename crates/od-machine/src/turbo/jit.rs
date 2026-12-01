@@ -653,7 +653,9 @@ fn plan(insn: &Instruction) -> Option<Plan> {
         {
             p(Role::Straight, 0, 0, false)
         }
-        Operation::Invlpg | Operation::Lfence => p(Role::Straight, 0, 0, false),
+        Operation::Invlpg | Operation::Lfence | Operation::Mfence | Operation::Sfence => {
+            p(Role::Straight, 0, 0, false)
+        }
         Operation::ClearDirectionFlag | Operation::SetDirectionFlag
             if insn.opcode.map == OpcodeMap::Primary
                 && insn.length == 1
@@ -1378,22 +1380,26 @@ fn sse2_int_form(kind: Sse2IntKind, xmm: u8, operand: Sse41Operand) -> Option<Ss
 /// — and none of the REP strings the CPL3 entry runs one iteration per budget unit until slice
 /// C2b (`od_isa::execute::cpl3_rep_string_form`, decision 3); none with CR0.AM and RFLAGS.AC
 /// (`UserNoCode`: the templates do not check alignment).
-fn plan_for(insn: &Instruction, mode: CodeMode) -> Option<Plan> {
-    match mode {
+fn plan_for(insn: &Instruction, mode: CodeMode, memory_order: super::MemoryOrder) -> Option<Plan> {
+    let plan = match mode {
         CodeMode::Supervisor => plan(insn),
         CodeMode::User => plan(insn).filter(|_| {
             od_isa::cpl3_class(&insn.operation) == od_isa::Cpl3Class::Neutral
                 && !od_isa::execute::cpl3_rep_string_form(insn)
         }),
         CodeMode::UserNoCode => None,
-    }
+    };
+    plan.filter(|_| {
+        memory_order == super::MemoryOrder::Tso
+            || !matches!(insn.operation, Operation::Mfence | Operation::Sfence)
+    })
 }
 
 /// Whether the translator admits `insn` in code of `mode` (its `plan_for`): the differential tests
 /// check that their templates exercise generated code, not only the general path; the slow-exit
 /// profile tells a missing template from a refusal at run time.
 pub(super) fn admitted(insn: &Instruction, mode: CodeMode) -> bool {
-    plan_for(insn, mode).is_some()
+    plan_for(insn, mode, super::MemoryOrder::Relaxed).is_some()
 }
 
 /// The REP MOVS/STOS forms the general path admits with 64-bit addresses.
@@ -1558,6 +1564,7 @@ struct MmioTail {
 struct Ctx<'e> {
     asm: Asm,
     engine: &'e TurboEngine,
+    memory_order: super::MemoryOrder,
     gpr: u32,
     gs_base: u32,
     slow: Vec<SlowStub>,
@@ -1588,6 +1595,30 @@ const T0: u32 = 9;
 const T1: u32 = 10;
 const T2: u32 = 11;
 const ADDR: u32 = 12;
+
+fn access_size_bits(size: u32) -> u32 {
+    match size {
+        1 => 0,
+        2 => 1,
+        4 => 2,
+        8 => 3,
+        _ => unreachable!("unsupported scalar memory width: {size}"),
+    }
+}
+
+fn lse_al_word(opcode: u32, size: u32, rs: u32, rt: u32, rn: u32) -> u32 {
+    opcode | (access_size_bits(size) << 30) | (1 << 23) | (1 << 22) | (rs << 16) | (rn << 5) | rt
+}
+
+fn casal_word(size: u32, expected: u32, replacement: u32, address: u32) -> u32 {
+    0x08A0_7C00
+        | (access_size_bits(size) << 30)
+        | (1 << 22)
+        | (1 << 15)
+        | (expected << 16)
+        | (address << 5)
+        | replacement
+}
 
 impl<'e> Ctx<'e> {
     fn exit_before(&mut self) -> Label {
@@ -1729,7 +1760,7 @@ impl<'e> Ctx<'e> {
         let slow = self.asm.label();
         let resume = self.asm.label();
         self.tlb_check(size, false, slow);
-        self.asm.emit(a64::ldr_reg(size, dst, ADDR, 14));
+        self.load_mem_hit(size, dst);
         self.asm.bind(resume);
         let exit = self.exit_before();
         let tail = mmio.map(|rest| self.mmio_tail(rest));
@@ -1757,7 +1788,7 @@ impl<'e> Ctx<'e> {
         let slow = self.asm.label();
         let resume = self.asm.label();
         self.tlb_check(size, true, slow);
-        self.asm.emit(a64::str_reg(size, value, ADDR, 14));
+        self.store_mem_hit(size, value);
         self.asm.bind(resume);
         let exit = self.exit_before();
         let tail = mmio.then(|| self.mmio_tail(MmioRest::Store));
@@ -1772,6 +1803,86 @@ impl<'e> Ctx<'e> {
             rip: self.rip,
             mmio: tail,
         });
+    }
+
+    /// Emit the TLB-hit load. The RCpc load requires a single base register, so TSO materializes
+    /// the host address in x13; unaligned 2/4/8-byte loads use an ordinary host LDR followed by
+    /// ISHLD, preserving x86's permitted split-access behavior. x15 is a non-flag-setting
+    /// alignment scratch because NZCV contains guest flags.
+    fn load_mem_hit(&mut self, size: u32, dst: u32) {
+        #[cfg(feature = "turbo-weak-order")]
+        {
+            // Sensitivity profile only: make ordinary TSO loads Relaxed on the host. Explicit
+            // guest fence instructions are emitted by their own instruction handlers.
+            self.asm.emit(a64::ldr_reg(size, dst, ADDR, 14));
+            return;
+        }
+        #[cfg(not(feature = "turbo-weak-order"))]
+        {
+            if self.memory_order == super::MemoryOrder::Relaxed {
+                self.asm.emit(a64::ldr_reg(size, dst, ADDR, 14));
+                return;
+            }
+
+            self.asm.emit(a64::add_reg(true, 13, ADDR, 14, LSL, 0));
+            let size_bits = access_size_bits(size);
+            if size == 1 {
+                self.asm
+                    .emit(0x38BF_C000 | (size_bits << 30) | (13 << 5) | dst);
+                return;
+            }
+            let unaligned = self.asm.label();
+            let done = self.asm.label();
+            self.asm
+                .emit(a64::and_imm(true, 15, 13, u64::from(size - 1)).unwrap());
+            self.asm.cbnz_to(true, 15, unaligned);
+            self.asm
+                .emit(0x38BF_C000 | (size_bits << 30) | (13 << 5) | dst);
+            self.asm.b_to(done);
+            self.asm.bind(unaligned);
+            self.asm.emit(a64::ldr_reg(size, dst, ADDR, 14));
+            self.asm.emit(0xD503_39BF); // DMB ISHLD
+            self.asm.bind(done);
+        }
+    }
+
+    /// Emit the TLB-hit store. Aligned stores use STLR; unaligned stores use ISHST then the
+    /// ordinary register-offset STR. Byte accesses cannot cross a 16-byte boundary.
+    fn store_mem_hit(&mut self, size: u32, value: u32) {
+        #[cfg(feature = "turbo-weak-order")]
+        {
+            // Sensitivity profile only: make ordinary TSO stores Relaxed on the host. Explicit
+            // guest fence instructions are emitted by their own instruction handlers.
+            self.asm.emit(a64::str_reg(size, value, ADDR, 14));
+            return;
+        }
+        #[cfg(not(feature = "turbo-weak-order"))]
+        {
+            if self.memory_order == super::MemoryOrder::Relaxed {
+                self.asm.emit(a64::str_reg(size, value, ADDR, 14));
+                return;
+            }
+
+            self.asm.emit(a64::add_reg(true, 13, ADDR, 14, LSL, 0));
+            let size_bits = access_size_bits(size);
+            if size == 1 {
+                self.asm
+                    .emit(0x089F_FC00 | (size_bits << 30) | (13 << 5) | value);
+                return;
+            }
+            let unaligned = self.asm.label();
+            let done = self.asm.label();
+            self.asm
+                .emit(a64::and_imm(true, 15, 13, u64::from(size - 1)).unwrap());
+            self.asm.cbnz_to(true, 15, unaligned);
+            self.asm
+                .emit(0x089F_FC00 | (size_bits << 30) | (13 << 5) | value);
+            self.asm.b_to(done);
+            self.asm.bind(unaligned);
+            self.asm.emit(0xD503_3ABF); // DMB ISHST
+            self.asm.emit(a64::str_reg(size, value, ADDR, 14));
+            self.asm.bind(done);
+        }
     }
 
     /// The write of the value of a plain load in T0 into its register (nothing for a store): the
@@ -2080,6 +2191,27 @@ impl<'e> Ctx<'e> {
             // ADDR becomes the host address (no slow path after this point).
             let asm = &mut self.asm;
             asm.emit(a64::add_reg(true, ADDR, ADDR, 14, LSL, 0));
+            #[cfg(not(feature = "turbo-nonatomic-lock"))]
+            if self.memory_order == super::MemoryOrder::Tso {
+                if let BitOffset::Immediate(value) = offset {
+                    asm.emit(a64::movz(false, 17, u32::from(value) & (width - 1), 0));
+                }
+                asm.emit(a64::movz(true, 16, 1, 0));
+                asm.emit(a64::lslv(true, 16, 16, 17));
+                let opcode = match kind {
+                    BitKind::Set => 0x3820_3000,   // LDSETAL
+                    BitKind::Reset => 0x3820_1000, // LDCLRAL
+                    _ => 0x3820_2000,              // LDEORAL
+                };
+                asm.emit(lse_al_word(opcode, bytes, 16, T0, ADDR));
+                asm.emit(a64::lsrv(true, T1, T0, 17));
+                asm.emit(a64::and_imm(false, T1, T1, 1).unwrap());
+                if live_after & F_CF != 0 {
+                    asm.emit(a64::eor_imm(false, T1, T1, 1).unwrap());
+                    asm.emit(a64::rmif(T1, 63, 2));
+                }
+                return true;
+            }
             asm.emit(a64::ldr_imm(bytes, T0, ADDR, 0));
             if let BitOffset::Immediate(value) = offset {
                 asm.emit(a64::movz(false, 17, u32::from(value) & (width - 1), 0));
@@ -2230,6 +2362,14 @@ impl<'e> Ctx<'e> {
     fn rmw_check(&mut self, bytes: u32, restart: Label) {
         let slow = self.asm.label();
         self.tlb_check(bytes, true, slow);
+        if self.memory_order == super::MemoryOrder::Tso && bytes > 1 {
+            // Locked operations are routed to the general split-lock path when their guest
+            // address is unaligned. The TLB hit offset preserves page alignment.
+            let exit = self.exit_before();
+            self.asm
+                .emit(a64::and_imm(true, 15, ADDR, u64::from(bytes - 1)).unwrap());
+            self.asm.cbnz_to(true, 15, exit);
+        }
         let exit = self.exit_before();
         self.slow.push(SlowStub {
             entry: slow,
@@ -2299,6 +2439,18 @@ impl<'e> Ctx<'e> {
                     self.rmw_check(bytes, start);
                     // ADDR becomes the host address (no slow path after this point).
                     self.asm.emit(a64::add_reg(true, ADDR, ADDR, 14, LSL, 0));
+                    #[cfg(not(feature = "turbo-nonatomic-lock"))]
+                    if self.memory_order == super::MemoryOrder::Tso {
+                        if !not {
+                            match src {
+                                Operand::Register(view) => self.load_reg(T1, view),
+                                Operand::Immediate(value) => self.mov_imm(T1, value & size.mask()),
+                                Operand::Memory(_) => return false,
+                            }
+                        }
+                        self.tso_alu_rmw(kind, size, live, bytes);
+                        return true;
+                    }
                     self.asm.emit(a64::ldr_imm(bytes, T0, ADDR, 0));
                 } else {
                     self.address(&mem, gs);
@@ -2334,6 +2486,54 @@ impl<'e> Ctx<'e> {
         match kind {
             AluKind::Arith(kind) => self.arith_flags(kind, size, T0, T1, live),
             AluKind::Logic(kind) => self.logic(kind, size, T0, T1, live),
+        }
+    }
+
+    /// TSO atomic ALU update. LSE read-modify-write instructions cover the simple arithmetic and
+    /// logical operations; carry-dependent and unary forms use a CASAL retry loop. Branches use
+    /// only non-flag-setting operations, keeping NZCV available for the guest result.
+    #[cfg(not(feature = "turbo-nonatomic-lock"))]
+    fn tso_alu_rmw(&mut self, kind: AluKind, size: OperandSize, live: bool, bytes: u32) {
+        let direct = match kind {
+            AluKind::Arith(ArithmeticKind::Add) => Some((0x3820_0000, T1)), // LDADDAL
+            AluKind::Arith(ArithmeticKind::Sub) => {
+                self.asm.emit(a64::sub_reg(true, 14, XZR, T1, LSL, 0));
+                Some((0x3820_0000, 14))
+            }
+            AluKind::Arith(ArithmeticKind::Inc) => {
+                self.asm.emit(a64::movz(true, T1, 1, 0));
+                Some((0x3820_0000, T1))
+            }
+            AluKind::Arith(ArithmeticKind::Dec) => {
+                self.asm.emit(a64::movz(true, T1, 1, 0));
+                self.asm.emit(a64::sub_reg(true, 14, XZR, T1, LSL, 0));
+                Some((0x3820_0000, 14))
+            }
+            AluKind::Logic(LogicKind::Or) => Some((0x3820_3000, T1)), // LDSETAL
+            AluKind::Logic(LogicKind::And) => {
+                self.asm.emit(a64::orn_reg(true, 14, XZR, T1));
+                Some((0x3820_1000, 14)) // LDCLRAL
+            }
+            AluKind::Logic(LogicKind::Xor) => Some((0x3820_2000, T1)), // LDEORAL
+            _ => None,
+        };
+        if let Some((opcode, operand)) = direct {
+            self.asm.emit(lse_al_word(opcode, bytes, operand, T0, ADDR));
+            if live {
+                self.compute(kind, size, true);
+            }
+            return;
+        }
+        let retry = self.asm.label();
+        self.asm.bind(retry);
+        self.asm.emit(a64::ldr_imm(bytes, T0, ADDR, 0));
+        self.compute(kind, size, false);
+        self.asm.emit(a64::mov_reg(true, 14, T0));
+        self.asm.emit(casal_word(bytes, 14, T2, ADDR));
+        self.asm.emit(a64::eor_reg(true, 15, 14, T0));
+        self.asm.cbnz_to(true, 15, retry);
+        if live && kind != AluKind::Logic(LogicKind::Not) {
+            self.compute(kind, size, true);
         }
     }
 
@@ -2439,9 +2639,15 @@ impl<'e> Ctx<'e> {
                 self.xmm_reload();
                 if store {
                     self.asm.emit(a64::ldp(T0, T1, 16, at(xmm)));
+                    if self.memory_order == super::MemoryOrder::Tso {
+                        self.asm.emit(0xD503_3ABF); // DMB ISHST
+                    }
                     self.asm.emit(a64::stp(T0, T1, 13, 0));
                 } else {
                     self.asm.emit(a64::ldp(T0, T1, 13, 0));
+                    if self.memory_order == super::MemoryOrder::Tso {
+                        self.asm.emit(0xD503_39BF); // DMB ISHLD
+                    }
                     self.asm.emit(a64::stp(T0, T1, 16, at(xmm)));
                 }
             }
@@ -2471,6 +2677,9 @@ impl<'e> Ctx<'e> {
                         self.host128(false);
                         self.xmm_reload();
                         self.asm.emit(a64::ldp(14, 15, 13, 0));
+                        if self.memory_order == super::MemoryOrder::Tso {
+                            self.asm.emit(0xD503_39BF); // DMB ISHLD
+                        }
                     }
                 }
                 self.asm.emit(a64::ldp(T0, T1, 16, at(dst)));
@@ -3824,7 +4033,18 @@ impl<'e> Ctx<'e> {
                 asm.cbnz_to(true, T1, boundary);
                 true
             }
-            Operation::Lfence => true,
+            Operation::Lfence => {
+                if self.memory_order == super::MemoryOrder::Tso {
+                    self.asm.emit(0xD503_39BF); // DMB ISHLD
+                }
+                true
+            }
+            Operation::Mfence | Operation::Sfence => {
+                if self.memory_order == super::MemoryOrder::Tso {
+                    self.asm.emit(0xD503_3BBF); // DMB ISH
+                }
+                true
+            }
             Operation::ClearDirectionFlag | Operation::SetDirectionFlag => {
                 let rflags = self.engine.offsets.rflags;
                 let asm = &mut self.asm;
@@ -4146,6 +4366,19 @@ impl<'e> Ctx<'e> {
         let accumulator = RegisterView::low(Register::Rax, destination.size);
         self.load_reg(T0, accumulator);
         self.load_reg(T1, source);
+        #[cfg(not(feature = "turbo-nonatomic-lock"))]
+        if self.memory_order == super::MemoryOrder::Tso {
+            self.asm.emit(a64::add_reg(true, ADDR, ADDR, 14, LSL, 0));
+            self.asm.emit(a64::mov_reg(true, 14, T0));
+            self.asm.emit(casal_word(bytes, 14, T1, ADDR));
+            self.asm.emit(a64::mov_reg(true, T1, 14));
+            self.arith_flags(ArithmeticKind::Cmp, destination.size, T0, T1, true);
+            let equal = self.asm.label();
+            self.asm.b_cond_to(Cond::Eq, equal);
+            self.store_reg(T1, accumulator, true);
+            self.asm.bind(equal);
+            return true;
+        }
         let asm = &mut self.asm;
         asm.emit(a64::add_reg(true, ADDR, ADDR, 14, LSL, 0));
         asm.emit(a64::ldr_imm(bytes, T2, ADDR, 0));
@@ -4179,6 +4412,14 @@ impl<'e> Ctx<'e> {
         self.address(&destination, false);
         self.rmw_check(bytes, start);
         self.load_reg(T1, source);
+        #[cfg(not(feature = "turbo-nonatomic-lock"))]
+        if self.memory_order == super::MemoryOrder::Tso {
+            self.asm.emit(a64::add_reg(true, ADDR, ADDR, 14, LSL, 0));
+            self.asm.emit(lse_al_word(0x3820_0000, bytes, T1, T0, ADDR)); // LDADDAL
+            self.store_reg(T0, source, true);
+            self.arith_flags(ArithmeticKind::Add, destination.size, T0, T1, true);
+            return true;
+        }
         self.asm.emit(a64::add_reg(true, ADDR, ADDR, 14, LSL, 0));
         self.asm.emit(a64::ldr_imm(bytes, T0, ADDR, 0));
         self.arith_flags(ArithmeticKind::Add, destination.size, T0, T1, true);
@@ -4200,6 +4441,13 @@ impl<'e> Ctx<'e> {
         self.address(&memory, false);
         self.rmw_check(bytes, start);
         self.load_reg(T1, register);
+        #[cfg(not(feature = "turbo-nonatomic-lock"))]
+        if self.memory_order == super::MemoryOrder::Tso {
+            self.asm.emit(a64::add_reg(true, ADDR, ADDR, 14, LSL, 0));
+            self.asm.emit(lse_al_word(0x3820_8000, bytes, T1, T0, ADDR)); // SWPAL
+            self.store_reg(T0, register, true);
+            return true;
+        }
         let asm = &mut self.asm;
         asm.emit(a64::add_reg(true, ADDR, ADDR, 14, LSL, 0));
         asm.emit(a64::ldr_imm(bytes, T0, ADDR, 0));
@@ -4263,6 +4511,38 @@ impl<'e> Ctx<'e> {
         self.address(&destination, false);
         self.aligned128();
         self.host128(true);
+        if self.memory_order == super::MemoryOrder::Tso {
+            let retry = self.asm.label();
+            let unequal = self.asm.label();
+            let done = self.asm.label();
+            self.load_gpr64(14, Register::Rax);
+            self.load_gpr64(15, Register::Rdx);
+            self.asm.bind(retry);
+            self.asm.emit(0xC87F_8000 | (T1 << 10) | (13 << 5) | T0); // LDAXP X9, X10, [X13]
+            self.asm.emit(a64::eor_reg(true, 12, 14, T0));
+            self.asm.emit(a64::eor_reg(true, 17, 15, T1));
+            self.asm.emit(a64::orr_reg(true, 12, 12, 17));
+            self.asm.cbnz_to(true, 12, unequal);
+            self.load_gpr64(11, Register::Rbx);
+            self.load_gpr64(17, Register::Rcx);
+            self.asm
+                .emit(0xC820_8000 | (16 << 16) | (17 << 10) | (13 << 5) | 11); // STLXP W16, X11, X17, [X13]
+            self.asm.cbnz_to(false, 16, retry);
+            self.asm.emit(0xD503_3BBF); // DMB ISH
+            self.asm.emit(a64::movz(false, 14, 1, 0));
+            self.asm.b_to(done);
+            self.asm.bind(unequal);
+            self.asm
+                .emit(0xC820_8000 | (16 << 16) | (T1 << 10) | (13 << 5) | T0); // write back old pair
+            self.asm.cbnz_to(false, 16, retry);
+            self.asm.emit(0xD503_3BBF); // DMB ISH
+            self.store_gpr64(T0, Register::Rax);
+            self.store_gpr64(T1, Register::Rdx);
+            self.asm.emit(a64::movz(false, 14, 0, 0));
+            self.asm.bind(done);
+            self.asm.emit(a64::rmif(14, 62, 4));
+            return true;
+        }
         self.load_gpr64(14, Register::Rax);
         self.load_gpr64(15, Register::Rdx);
         let unequal = self.asm.label();
@@ -4481,7 +4761,7 @@ pub(crate) fn compile_limited(
         if fetch.crossed && !insns.is_empty() {
             break;
         }
-        let Some(plan) = plan_for(&insn, mode) else {
+        let Some(plan) = plan_for(&insn, mode, engine.memory_order) else {
             engine.pending_decodes.push((at, insn));
             break;
         };
@@ -4515,6 +4795,7 @@ pub(crate) fn compile_limited(
     let mut ctx = Ctx {
         asm: Asm::new(),
         engine: &*engine,
+        memory_order: engine.memory_order,
         gpr: offsets.gpr,
         gs_base: offsets.gs_base,
         slow: Vec::new(),

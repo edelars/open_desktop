@@ -3492,6 +3492,8 @@ fn run_cpl0_set_loop_impl<
                     // S7-32 J1c: the CR8 member's cell (the set loop always has a control policy,
                     // so the general step admits `MOV CR8` exactly when the cell is there).
                     cr8: set.cr8_tpr().map(|cell| cell as *const std::cell::Cell<u8>),
+                    native_stop: hook.native_stop,
+                    kick_peer: hook.kick_peer,
                 };
                 // In the STI shadow: one instruction, then the shadow clears (as after any
                 // retired instruction of the set loop).
@@ -3527,6 +3529,12 @@ fn run_cpl0_set_loop_impl<
                 }
                 match outcome.exit {
                     crate::turbo::TurboExit::Budget => continue,
+                    crate::turbo::TurboExit::Kick => {
+                        break (PagedCpl0SetExit::Run(RunExit::StopRequested), None, None);
+                    }
+                    crate::turbo::TurboExit::RevocationTimeout => {
+                        break (PagedCpl0SetExit::Run(RunExit::StopRequested), None, None);
+                    }
                     crate::turbo::TurboExit::Rdtsc => {
                         // This path retires the RDTSC itself without counting `cpl3_retired`: the
                         // engine stops at an RDTSC only at CPL0 (no template at CPL3, class
@@ -3591,6 +3599,9 @@ fn run_cpl0_set_loop_impl<
             }
             turbo_force_slow = None;
             hook.engine.note_general_step(state);
+        }
+        if let Some(hook) = turbo.as_mut() {
+            hook.engine.drain_code_watch(bus.ram());
         }
         let instruction_rip = state.rip;
         // PERF-20: the instruction about to run, decoded read-only (no accessed/dirty bit, no cache
@@ -6002,6 +6013,7 @@ impl<'a> PagedMovMemoryAdapter<'a> {
                     walks.note_read();
                     walks.note_write();
                 }
+                RamAccessOperation::AtomicTargetWriteFirst { .. } => walks.note_write(),
             }
         }
         let vcpu = self.bus.vcpu();
@@ -6727,6 +6739,9 @@ impl<'a> GuestMemory for PagedMovMemoryAdapter<'a> {
         // a write may have changed a translation the TLB holds. Everything else below is
         // untouched.
         if let Some(view) = self.turbo_tlb
+            // In Parallel, a raw TLB hit would bypass PhysicalMemory's SeqCst scalar access.
+            // Use the general checked path there so ordinary reads retain the selected order.
+            && self.physical_memory().execution_mode() == crate::ExecutionMode::Interleaved
             && !self.turbo_watch_pending()
             && self
                 .direct_read_width(address, context, destination.len())
@@ -6883,6 +6898,8 @@ impl<'a> GuestMemory for PagedMovMemoryAdapter<'a> {
         // (no `write_crossing_page`, no `CrossesPage`), the large-RAM profile, the capture modes
         // off.
         if let Some(view) = self.turbo_tlb
+            // Preserve the same SeqCst scalar-write contract as `PhysicalMemory::store_*`.
+            && self.physical_memory().execution_mode() == crate::ExecutionMode::Interleaved
             && !self.turbo_watch_pending()
             && context.origin == AccessOrigin::Explicit
             && (address & 0xfff) + expected as u64 <= 0x1000
@@ -7015,32 +7032,32 @@ impl<'a> GuestMemory for PagedMovMemoryAdapter<'a> {
         })
     }
 
-    /// S2-51: `CMPXCHG16B`. There is no host 128-bit compare-exchange behind this adapter, so the
-    /// parallel mode refuses the operation before any walk (nothing is written, no accessed or
-    /// dirty bit, no notification), as it refuses a split `LOCK` without the stop-all gate
-    /// (S6-34): the serial read and write pair of the trait default is not atomic across host
-    /// threads. The interleaving mode keeps the serial pair of the trait default (the scheduler
-    /// switches vCPUs only on instruction boundaries); since S7-32 this adapter serves the 16-byte
-    /// read and write of that pair (`supports_vector`, any CPL).
+    /// S6-31 / ISSUE-687: `CMPXCHG16B`. Walk as an atomic target before touching RAM so a page
+    /// fault is classified as a write (W=1), then perform one host 16-byte RMW. Using the same
+    /// primitive in interleaved mode preserves the serial scheduler's result while making the
+    /// operation's write-back and notification behavior explicit.
     fn atomic_rmw_u128(
         &mut self,
         address: u64,
         context: AccessContext,
         update: &mut dyn FnMut(u128) -> u128,
     ) -> Result<u128, MemoryError> {
-        if self.bus.locked_memory().execution_mode() == crate::ExecutionMode::Parallel {
+        if address & 15 != 0 {
             return Err(MemoryError::Backend(format!(
-                "CMPXCHG16B at {address:#x} is refused in the parallel mode: there is no host \
-                 128-bit compare-exchange, and the serial read and write pair is not atomic \
-                 across vCPU threads (S2-51; CX16 is declared by the Windows profile, ISSUE-687)"
+                "CMPXCHG16B at {address:#x} is not 16-byte aligned"
             )));
         }
-        let mut bytes = [0u8; 16];
-        self.read(address, context, &mut bytes)?;
-        let old = u128::from_le_bytes(bytes);
-        let new = update(old);
-        self.write(address, context, &new.to_le_bytes())?;
-        Ok(old)
+        let physical = match self.access(
+            address,
+            context,
+            RamAccessOperation::AtomicTargetWriteFirst { width: 16 },
+        )? {
+            TrackedAccessOutcome::Located(physical) => physical,
+            _ => return Err(Self::unsupported("non-locate CMPXCHG16B target")),
+        };
+        self.locked_finish(physical, |memory, committed| {
+            memory.atomic_rmw_u128(physical, update, committed)
+        })
     }
 
     fn mfence(&mut self, _context: AccessContext) -> Result<(), MemoryError> {
@@ -11003,51 +11020,86 @@ mod tests {
         assert_eq!(memory.split_lock_refusals(), 3);
     }
 
-    /// S2-51: `atomic_rmw_u128` (CMPXCHG16B) has no host 128-bit primitive, so the parallel mode
-    /// refuses it before any walk: memory, tables and notifications stay untouched and the
-    /// update closure is never called. The interleaving mode keeps the trait's serial pair, which
-    /// this adapter serves since S7-32 (16-byte operands at any CPL).
+    /// ISSUE-687: `CMPXCHG16B` uses the atomic 16-byte RAM primitive in both execution modes.
     #[test]
-    fn a_locked_u128_operation_is_refused_in_the_parallel_mode_and_changes_nothing() {
+    fn cmpxchg16b_is_atomic_in_parallel_and_interleaved_modes() {
         let memory = split_memory(0, 0x7007, 0x8007, crate::ExecutionMode::Parallel);
-        let before = split_state(&memory);
+        let initial = u128::from(memory.load_u64(GuestPhysicalAddress::new(0x7040)).unwrap())
+            | (u128::from(memory.load_u64(GuestPhysicalAddress::new(0x7048)).unwrap()) << 64);
         let mut log = Vec::new();
         {
             let mut note = |r| log.push(r);
             let mut adapter = lock_adapter(&memory, &mut note);
-            let mut called = false;
             let result = adapter.atomic_rmw_u128(DATA_LINEAR + 0x40, context(), &mut |old| {
-                called = true;
-                old
+                if old == initial { initial + 1 } else { old }
             });
-            assert!(
-                matches!(&result, Err(MemoryError::Backend(m)) if m.contains("parallel mode")),
-                "{result:?}"
-            );
-            assert!(!called);
+            assert_eq!(result, Ok(initial));
+        }
+        assert!(
+            log.contains(&GuestPhysicalRange::new(GuestPhysicalAddress::new(0x7040), 16).unwrap())
+        );
+
+        // A failed compare still performs the architectural write-back and notification.
+        let before = split_state(&memory);
+        log.clear();
+        {
+            let mut note = |r| log.push(r);
+            let mut adapter = lock_adapter(&memory, &mut note);
+            let old = adapter
+                .atomic_rmw_u128(DATA_LINEAR + 0x40, context(), &mut |observed| {
+                    if observed == initial {
+                        initial + 2
+                    } else {
+                        observed
+                    }
+                })
+                .unwrap();
+            assert_eq!(old, initial + 1);
         }
         assert_eq!(split_state(&memory), before);
-        assert!(log.is_empty());
+        assert!(
+            log.contains(&GuestPhysicalRange::new(GuestPhysicalAddress::new(0x7040), 16).unwrap())
+        );
 
-        // S7-32: the adapter serves 16-byte explicit operands at any CPL, so the interleaving
-        // mode runs the trait's serial pair (one 16-byte read, one 16-byte write; the scheduler
-        // switches vCPUs only on instruction boundaries).
         let memory = split_memory(0, 0x7007, 0x8007, crate::ExecutionMode::Interleaved);
         let mut note = |_| {};
         let mut adapter = lock_adapter(&memory, &mut note);
-        let mut first = [0u8; 16];
-        adapter
-            .read(DATA_LINEAR + 0x40, context(), &mut first)
-            .unwrap();
+        let initial = u128::from(memory.load_u64(GuestPhysicalAddress::new(0x7040)).unwrap())
+            | (u128::from(memory.load_u64(GuestPhysicalAddress::new(0x7048)).unwrap()) << 64);
         let old = adapter
-            .atomic_rmw_u128(DATA_LINEAR + 0x40, context(), &mut |old| !old)
-            .expect("the interleaving mode runs the serial pair");
-        assert_eq!(old, u128::from_le_bytes(first));
+            .atomic_rmw_u128(DATA_LINEAR + 0x40, context(), &mut |old| old + 1)
+            .expect("the interleaving mode uses the same atomic primitive");
+        assert_eq!(old, initial);
         let mut after = [0u8; 16];
         adapter
             .read(DATA_LINEAR + 0x40, context(), &mut after)
             .unwrap();
-        assert_eq!(u128::from_le_bytes(after), !old);
+        assert_eq!(u128::from_le_bytes(after), initial + 1);
+
+        // The target walk is write-first, including for Ring 0, and validates all 16 bytes
+        // before committing the dirty bit or touching the operand.
+        for (pte, expected_error) in [(0x7006, 0x02), (0x7005, 0x03)] {
+            let memory = split_memory(0, pte, 0x8005, crate::ExecutionMode::Parallel);
+            let before = split_state(&memory);
+            let mut log = Vec::new();
+            let result = {
+                let mut note = |written| log.push(written);
+                let mut adapter = lock_adapter(&memory, &mut note);
+                adapter.atomic_rmw_u128(DATA_LINEAR + 0x40, context(), &mut |old| old + 1)
+            };
+            let Err(MemoryError::Architectural(fault)) = result else {
+                panic!("expected write page fault, got {result:?}");
+            };
+            assert_eq!(fault.vector, 14);
+            assert_eq!(fault.error_code, Some(expected_error));
+            assert_eq!(fault.linear_address, Some(DATA_LINEAR + 0x40));
+            assert_eq!(
+                split_state(&memory).2,
+                before.2,
+                "operand data is unchanged"
+            );
+            assert!(log.iter().all(|range| range.start().get() < 0x7000));
+        }
     }
 
     /// S2-21: `CMPXCHG8B` reaches this adapter as an eight-byte `atomic_compare_exchange_integer`,

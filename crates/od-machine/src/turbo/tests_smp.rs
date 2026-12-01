@@ -3,6 +3,2577 @@
 use super::*;
 use crate::ExecutionMode;
 
+// M1c-9 runs the generated code itself: each worker owns an independent engine and register
+// state, while both engines access the same physical RAM. The small 2 MiB identity map keeps the
+// fixture independent of the larger differential-test machine below.
+#[cfg(target_arch = "aarch64")]
+mod turbo_litmus {
+    use super::*;
+    use crate::page_walk::Long64ProbeConfig;
+    use crate::turbo::{CodeMode, MemoryOrder, RunEnv, TurboEngine};
+    use crate::{
+        GuestPhysicalAddress, GuestPhysicalRange, MachineMemoryMap, MemoryRegionKind,
+        MemoryRegionSpec, PhysicalMemory, RamLimits,
+    };
+    use od_isa::memory::{AccessContext, AccessOrigin, InstructionMode, PrivilegeLevel};
+    use od_isa::{ARITHMETIC_FLAGS, CpuActivity, LongModeState, Register};
+    use std::collections::HashSet;
+    use std::sync::Barrier;
+    use std::sync::atomic::AtomicU8;
+    use std::time::Duration;
+
+    use crate::firmware_board::vcpu_quantum::fixture as board_fixture;
+    use crate::firmware_board::vcpu_quantum::{quantum_result, run_shared_set_quantum};
+    use crate::parallel_run::{ParallelConfig, ParallelFinish, QuantumCall, run_threads};
+    use crate::turbo::TurboHook;
+    use od_isa::cpuid::CpuidProfile;
+    use od_isa::execute::{ControlRegisterPolicy, Cpl0ProfileSet, MovCr3Long64V1};
+    use od_isa::hlt::HaltProfile;
+
+    const RAM_BYTES: u64 = 2 << 20;
+    const PML4: u64 = 0x1000;
+    const PDPT: u64 = 0x2000;
+    const PD: u64 = 0x3000;
+    const CODE_BASE: u64 = 0x10_000;
+    const X: u64 = 0x20_000;
+    const Y: u64 = X + 4;
+    const XMC_DATA: u64 = 0x50_000;
+    const STACK_A: u64 = RAM_BYTES - 0x1000;
+    const STACK_B: u64 = RAM_BYTES - 0x2000;
+    const CR0: u64 = (1 << 0) | (1 << 4) | (1 << 5) | (1 << 31);
+    const CR4: u64 = 1 << 5;
+    const EFER: u64 = (1 << 8) | (1 << 10) | (1 << 11);
+
+    #[derive(Clone, Copy, Debug)]
+    enum Litmus {
+        MessagePassing,
+        StoreBuffering,
+        LoadBuffering,
+        TwoPlusTwoWrites,
+        StoreForwarding,
+        StoreBufferingFence,
+        StoreBufferingLock,
+        StoreBufferingLockLocal,
+        StoreBufferingLockXadd,
+        StoreBufferingXchg,
+        LockXadd,
+        LockCmpxchgMutex,
+        XchgMutex,
+        UnlockedIncrement,
+        IndependentReadsIndependentWrites,
+    }
+
+    impl Litmus {
+        fn fixture(self) -> &'static str {
+            match self {
+                Self::MessagePassing => "mp",
+                Self::StoreBuffering => "sb",
+                Self::LoadBuffering => "lb",
+                Self::TwoPlusTwoWrites => "2+2w",
+                Self::StoreForwarding => "store-forwarding",
+                Self::StoreBufferingFence => "sb-mfence",
+                Self::StoreBufferingLock => "sb-lock",
+                Self::StoreBufferingLockLocal => "sb-lock-local",
+                Self::StoreBufferingLockXadd => "sb-lock-xadd",
+                Self::StoreBufferingXchg => "sb-xchg",
+                Self::LockXadd => "lock-xadd",
+                Self::LockCmpxchgMutex => "lock-cmpxchg-mutex",
+                Self::XchgMutex => "xchg-mutex",
+                Self::UnlockedIncrement => "unlocked-inc",
+                Self::IndependentReadsIndependentWrites => "iriw",
+            }
+        }
+
+        fn cpu_count(self) -> usize {
+            match self {
+                Self::IndependentReadsIndependentWrites => 4,
+                _ => 2,
+            }
+        }
+    }
+
+    fn address(value: u64) -> GuestPhysicalAddress {
+        GuestPhysicalAddress::new(value)
+    }
+
+    fn memory() -> PhysicalMemory {
+        let map = MachineMemoryMap::new(
+            36,
+            vec![MemoryRegionSpec::new(
+                GuestPhysicalRange::new(address(0), RAM_BYTES).unwrap(),
+                MemoryRegionKind::Ram,
+            )],
+        )
+        .unwrap();
+        let memory = PhysicalMemory::new(&map, RamLimits::new(RAM_BYTES)).unwrap();
+        // PML4[0] -> PDPT[0] -> 2 MiB identity mapped page.
+        memory.store_u64(address(PML4), PDPT | 3, |_| {}).unwrap();
+        memory.store_u64(address(PDPT), PD | 3, |_| {}).unwrap();
+        memory.store_u64(address(PD), 0x83, |_| {}).unwrap();
+        memory
+    }
+
+    fn store_program(memory: &PhysicalMemory, address: u64, bytes: &[u8]) {
+        memory
+            .store_bytes(self::address(address), bytes, |_| {})
+            .unwrap();
+    }
+
+    fn store(address: u64, value: u32) -> [u8; 11] {
+        // mov dword ptr [disp32], imm32 (absolute SIB address form used by the fixtures).
+        let mut bytes = [0u8; 11];
+        bytes[..3].copy_from_slice(&[0xC7, 0x04, 0x25]);
+        bytes[3..7].copy_from_slice(&(address as u32).to_le_bytes());
+        bytes[7..].copy_from_slice(&value.to_le_bytes());
+        bytes
+    }
+
+    fn load(register: u8, address: u64) -> [u8; 7] {
+        // mov r32, dword ptr [disp32] (absolute SIB address form).
+        let mut bytes = [0u8; 7];
+        bytes[..3].copy_from_slice(&[0x8B, 0x04 | (register << 3), 0x25]);
+        bytes[3..].copy_from_slice(&(address as u32).to_le_bytes());
+        bytes
+    }
+
+    fn inc(address: u64) -> [u8; 7] {
+        // inc dword ptr [disp32]
+        let mut bytes = [0u8; 7];
+        bytes[..3].copy_from_slice(&[0xFF, 0x04, 0x25]);
+        bytes[3..].copy_from_slice(&(address as u32).to_le_bytes());
+        bytes
+    }
+
+    fn lock_inc(address: u64) -> Vec<u8> {
+        let mut bytes = vec![0xF0, 0xFF, 0x04, 0x25];
+        bytes.extend_from_slice(&(address as u32).to_le_bytes());
+        bytes
+    }
+
+    fn store_eax(address: u64) -> Vec<u8> {
+        let mut bytes = vec![0x89, 0x04, 0x25];
+        bytes.extend_from_slice(&(address as u32).to_le_bytes());
+        bytes
+    }
+
+    fn lock_xadd(address: u64, register: u8) -> Vec<u8> {
+        let mut bytes = vec![0xF0, 0x0F, 0xC1, 0x04 | (register << 3), 0x25];
+        bytes.extend_from_slice(&(address as u32).to_le_bytes());
+        bytes
+    }
+
+    fn lock_cmpxchg(address: u64, register: u8) -> Vec<u8> {
+        let mut bytes = vec![0xF0, 0x0F, 0xB1, 0x04 | (register << 3), 0x25];
+        bytes.extend_from_slice(&(address as u32).to_le_bytes());
+        bytes
+    }
+
+    fn xchg(address: u64, register: u8) -> Vec<u8> {
+        let mut bytes = vec![0x87, 0x04 | (register << 3), 0x25];
+        bytes.extend_from_slice(&(address as u32).to_le_bytes());
+        bytes
+    }
+
+    fn programs(litmus: Litmus) -> Vec<Vec<u8>> {
+        let mut programs = vec![Vec::new(); litmus.cpu_count()];
+        match litmus {
+            Litmus::MessagePassing => {
+                programs[0].extend_from_slice(&store(X, 1));
+                programs[0].extend_from_slice(&store(Y, 1));
+                programs[1].extend_from_slice(&load(0, Y));
+                programs[1].extend_from_slice(&load(3, X));
+            }
+            Litmus::StoreBuffering => {
+                programs[0].extend_from_slice(&store(X, 1));
+                programs[0].extend_from_slice(&load(0, Y));
+                programs[1].extend_from_slice(&store(Y, 1));
+                programs[1].extend_from_slice(&load(3, X));
+            }
+            Litmus::LoadBuffering => {
+                programs[0].extend_from_slice(&load(0, Y));
+                programs[0].extend_from_slice(&store(X, 1));
+                programs[1].extend_from_slice(&load(3, X));
+                programs[1].extend_from_slice(&store(Y, 1));
+            }
+            Litmus::TwoPlusTwoWrites => {
+                programs[0].extend_from_slice(&store(X, 1));
+                programs[0].extend_from_slice(&store(Y, 1));
+                programs[1].extend_from_slice(&store(Y, 2));
+                programs[1].extend_from_slice(&store(X, 2));
+            }
+            Litmus::StoreForwarding => {
+                programs[0].extend_from_slice(&store(X, 1));
+                programs[0].extend_from_slice(&load(0, X));
+                programs[1].extend_from_slice(&load(3, X));
+            }
+            Litmus::StoreBufferingFence => {
+                programs[0].extend_from_slice(&store(X, 1));
+                programs[0].extend_from_slice(&[0x0F, 0xAE, 0xF0]); // mfence
+                programs[0].extend_from_slice(&load(0, Y));
+                programs[1].extend_from_slice(&store(Y, 1));
+                programs[1].extend_from_slice(&[0x0F, 0xAE, 0xF0]); // mfence
+                programs[1].extend_from_slice(&load(3, X));
+            }
+            Litmus::StoreBufferingLock | Litmus::StoreBufferingLockLocal => {
+                programs[0].extend_from_slice(&store(X, 1));
+                programs[0].extend_from_slice(&lock_inc(X + 0x10));
+                programs[0].extend_from_slice(&load(0, Y));
+                programs[1].extend_from_slice(&store(Y, 1));
+                if matches!(litmus, Litmus::StoreBufferingLock) {
+                    programs[1].extend_from_slice(&lock_inc(X + 0x10));
+                }
+                programs[1].extend_from_slice(&load(3, X));
+            }
+            Litmus::StoreBufferingLockXadd => {
+                programs[0].extend_from_slice(&store(X, 1));
+                programs[0].extend_from_slice(&lock_xadd(X + 0x10, 1));
+                programs[0].extend_from_slice(&load(0, Y));
+                programs[1].extend_from_slice(&store(Y, 1));
+                programs[1].extend_from_slice(&lock_xadd(X + 0x10, 2));
+                programs[1].extend_from_slice(&load(3, X));
+            }
+            Litmus::StoreBufferingXchg => {
+                programs[0].extend_from_slice(&store(X, 1));
+                programs[0].extend_from_slice(&xchg(X + 0x10, 0));
+                programs[0].extend_from_slice(&load(0, Y));
+                programs[1].extend_from_slice(&store(Y, 1));
+                programs[1].extend_from_slice(&xchg(X + 0x10, 0));
+                programs[1].extend_from_slice(&load(3, X));
+            }
+            Litmus::LockXadd => {
+                programs[0].extend_from_slice(&lock_xadd(X, 0));
+                programs[1].extend_from_slice(&lock_xadd(X, 3));
+            }
+            Litmus::LockCmpxchgMutex => {
+                programs[0].extend_from_slice(&lock_cmpxchg(X, 3));
+                programs[1].extend_from_slice(&lock_cmpxchg(X, 3));
+            }
+            Litmus::XchgMutex => {
+                programs[0].extend_from_slice(&xchg(X, 3));
+                programs[1].extend_from_slice(&xchg(X, 3));
+            }
+            Litmus::UnlockedIncrement => {
+                programs[0].extend_from_slice(&inc(X));
+                programs[1].extend_from_slice(&inc(X));
+            }
+            Litmus::IndependentReadsIndependentWrites => {
+                programs[0].extend_from_slice(&store(X, 1));
+                programs[1].extend_from_slice(&store(Y, 1));
+                programs[2].extend_from_slice(&load(0, X));
+                programs[2].extend_from_slice(&load(3, Y));
+                programs[3].extend_from_slice(&load(1, Y));
+                programs[3].extend_from_slice(&load(2, X));
+            }
+        }
+        programs
+    }
+
+    fn instruction_count(litmus: Litmus, cpu: usize) -> u64 {
+        match litmus {
+            Litmus::MessagePassing
+            | Litmus::StoreBuffering
+            | Litmus::LoadBuffering
+            | Litmus::TwoPlusTwoWrites => 2,
+            Litmus::StoreBufferingLock
+            | Litmus::StoreBufferingLockLocal
+            | Litmus::StoreBufferingLockXadd
+            | Litmus::StoreBufferingXchg => {
+                if matches!(litmus, Litmus::StoreBufferingLockLocal) && cpu == 1 {
+                    2
+                } else {
+                    3
+                }
+            }
+            Litmus::LockXadd | Litmus::LockCmpxchgMutex | Litmus::XchgMutex => 1,
+            Litmus::StoreForwarding => {
+                if cpu == 0 {
+                    2
+                } else {
+                    1
+                }
+            }
+            Litmus::StoreBufferingFence => 3,
+            Litmus::UnlockedIncrement => 1,
+            Litmus::IndependentReadsIndependentWrites => {
+                if cpu < 2 {
+                    1
+                } else {
+                    2
+                }
+            }
+        }
+    }
+
+    fn run_generated(
+        engine: &mut TurboEngine,
+        memory: &PhysicalMemory,
+        state: &mut LongModeState,
+        budget: u64,
+        native_stop: Option<&AtomicU8>,
+    ) -> crate::turbo::TurboOutcome {
+        let paging = Long64ProbeConfig::new(CR0, PML4, CR4, EFER).unwrap();
+        let context = AccessContext {
+            mode: InstructionMode::Long64,
+            privilege: PrivilegeLevel::Ring0,
+            origin: AccessOrigin::Explicit,
+        };
+        let mut defined = ARITHMETIC_FLAGS;
+        let mut quantum_base = 0;
+        let mut instruction_budget = budget;
+        let mut env = RunEnv {
+            ram: memory,
+            paging,
+            context,
+            engine: std::ptr::null_mut(),
+            rdtsc: None,
+            fast: None,
+            irq: None,
+            executed_at_start: 0,
+            quantum_base: &mut quantum_base,
+            instruction_budget: &mut instruction_budget,
+            cpl: 0,
+            mode: CodeMode::Supervisor,
+            tick: None,
+            tsc_next: None,
+            fp: None,
+            mmio: None,
+            cr8: None,
+            native_stop,
+            kick_peer: None,
+        };
+        engine.run(&mut env, state, &mut defined, budget, false)
+    }
+
+    fn long_state(rip: u64) -> LongModeState {
+        long_state_on_stack(rip, STACK_A)
+    }
+
+    fn long_state_on_stack(rip: u64, rsp: u64) -> LongModeState {
+        let mut state = LongModeState {
+            rip,
+            rflags: 2,
+            cr0: Some(CR0),
+            cr3: Some(PML4),
+            cr4: Some(CR4),
+            cs_selector: Some(0x08),
+            ..LongModeState::default()
+        };
+        state.gpr[Register::Rsp as usize] = rsp;
+        state.activity = Some(CpuActivity::Running);
+        state
+    }
+
+    fn store_eax_abs(address: u64) -> Vec<u8> {
+        let mut code = vec![0x89, 0x04, 0x25];
+        code.extend_from_slice(&(address as u32).to_le_bytes());
+        code
+    }
+
+    fn store_imm(address: u64, value: u32) -> Vec<u8> {
+        let mut code = vec![0xC7, 0x04, 0x25];
+        code.extend_from_slice(&(address as u32).to_le_bytes());
+        code.extend_from_slice(&value.to_le_bytes());
+        code
+    }
+
+    fn store_word_imm(address: u64, value: u16) -> Vec<u8> {
+        let mut code = vec![0x66, 0xC7, 0x04, 0x25];
+        code.extend_from_slice(&(address as u32).to_le_bytes());
+        code.extend_from_slice(&value.to_le_bytes());
+        code
+    }
+
+    fn load_eax_abs(address: u64) -> Vec<u8> {
+        let mut code = vec![0x8B, 0x04, 0x25];
+        code.extend_from_slice(&(address as u32).to_le_bytes());
+        code
+    }
+
+    fn emit_jcc32(code: &mut Vec<u8>, condition: u8) -> usize {
+        code.extend_from_slice(&[0x0F, 0x80 | condition]);
+        let displacement = code.len();
+        code.extend_from_slice(&[0; 4]);
+        displacement
+    }
+
+    fn emit_jmp32(code: &mut Vec<u8>) -> usize {
+        code.push(0xE9);
+        let displacement = code.len();
+        code.extend_from_slice(&[0; 4]);
+        displacement
+    }
+
+    fn patch_rel32(code: &mut [u8], displacement: usize, target: usize) {
+        let next = displacement + 4;
+        let relative = (target as isize - next as isize) as i32;
+        code[displacement..next].copy_from_slice(&relative.to_le_bytes());
+    }
+
+    fn patch_rip_rel32(code: &mut [u8], displacement: usize, rip: u64, target: u64) {
+        let next = rip + displacement as u64 + 4;
+        let relative = (target as i64 - next as i64) as i32;
+        code[displacement..displacement + 4].copy_from_slice(&relative.to_le_bytes());
+    }
+
+    fn run_shared_turbo(
+        call: QuantumCall<'_, '_>,
+        cpuid: &CpuidProfile,
+        halt: &HaltProfile,
+    ) -> Result<
+        crate::smp_scheduler::Executed,
+        crate::smp_scheduler::RunFailure<crate::FirmwareBoardError>,
+    > {
+        let QuantumCall {
+            env,
+            vcpu,
+            engine,
+            cpu,
+            lapic,
+            source,
+            gate,
+            budget,
+            consecutive_faults,
+            stop,
+            native_stop,
+            kick_peer,
+            machine_stop,
+            fetch_cache,
+            mut nvme_pending,
+            ..
+        } = call;
+        let set = Cpl0ProfileSet::new(ControlRegisterPolicy::Cpl0BaseLong64V1)
+            .with_cpu_owned_cr3(MovCr3Long64V1)
+            .with_halt(halt)
+            .with_cpuid(cpuid);
+        let turbo = engine.map(|engine| TurboHook {
+            engine,
+            native_stop,
+            kick_peer,
+            tick: None,
+            fast_quantum: None,
+        });
+        run_shared_set_quantum(
+            env,
+            vcpu,
+            cpu,
+            lapic,
+            source,
+            Some(gate),
+            budget,
+            stop,
+            &set,
+            consecutive_faults,
+            machine_stop,
+            nvme_pending.as_deref_mut(),
+            fetch_cache,
+            None,
+            None,
+            turbo,
+            None,
+            |report, vcpu| quantum_result(report.cpu, cpu, vcpu, report.device_ns),
+        )
+    }
+
+    fn shared_parallel_quantum(
+        call: QuantumCall<'_, '_>,
+    ) -> Result<
+        crate::smp_scheduler::Executed,
+        crate::smp_scheduler::RunFailure<crate::FirmwareBoardError>,
+    > {
+        const CPUID: CpuidProfile = CpuidProfile::X8664V1Stage4A;
+        const HALT: HaltProfile = HaltProfile::Long64V1;
+        run_shared_turbo(call, &CPUID, &HALT)
+    }
+
+    fn shared_kick_quantum(
+        mut call: QuantumCall<'_, '_>,
+    ) -> Result<
+        crate::smp_scheduler::Executed,
+        crate::smp_scheduler::RunFailure<crate::FirmwareBoardError>,
+    > {
+        // Let the guest writer poll in bounded turns so the peer gets scheduled. The peer's
+        // generated backedge retains the unbounded quantum that makes the remote STOP necessary.
+        if call.cpu == 0 {
+            call.budget = call.budget.min(65_536);
+        }
+        shared_parallel_quantum(call)
+    }
+
+    fn finish_parallel_turbo(
+        board: &mut crate::LoadedFirmwareBoard,
+    ) -> crate::parallel_run::ParallelReport {
+        let finished_in_time = std::sync::atomic::AtomicBool::new(false);
+        let (report, ()) = run_threads(
+            board,
+            ParallelConfig {
+                quantum: 65_536,
+                budget: u64::MAX,
+                ..ParallelConfig::default()
+            },
+            &shared_parallel_quantum,
+            |control| {
+                let finished = control.wait_finished(Duration::from_secs(60));
+                finished_in_time.store(finished, std::sync::atomic::Ordering::SeqCst);
+                if !finished {
+                    let _ = control.stop_all(Duration::from_secs(5));
+                    control.finish();
+                }
+            },
+        )
+        .expect("parallel turbo board run");
+        assert!(
+            finished_in_time.load(std::sync::atomic::Ordering::SeqCst),
+            "parallel turbo guest exceeded the 60 second deadline: {report:?}"
+        );
+        report
+    }
+
+    fn xmc_writer(
+        function: u64,
+        ready: u64,
+        flag: u64,
+        ack: u64,
+        clear_ack: u64,
+        done: u64,
+        rounds: u32,
+    ) -> Vec<u8> {
+        let mut code = Vec::new();
+        let ready_loop = code.len();
+        code.extend(load_eax_abs(ready));
+        code.extend_from_slice(&[0x85, 0xC0]);
+        let ready_branch = emit_jcc32(&mut code, 4);
+        code.extend_from_slice(&[0x41, 0xB8, 1, 0, 0, 0]); // mov r8d, 1
+        let loop_at = code.len();
+        code.extend_from_slice(&[0x44, 0x89, 0xC0]); // mov eax, r8d
+        code.extend(store_eax_abs(function + 1));
+        code.extend(store_imm(flag, 1));
+        let ack_wait = code.len();
+        code.extend(load_eax_abs(ack));
+        code.extend_from_slice(&[0x85, 0xC0]);
+        let ack_branch = emit_jcc32(&mut code, 4);
+        code.extend(store_imm(ack, 0));
+        code.extend(store_imm(flag, 0));
+        let clear_wait = code.len();
+        code.extend(load_eax_abs(clear_ack));
+        code.extend_from_slice(&[0x85, 0xC0]);
+        let clear_branch = emit_jcc32(&mut code, 4);
+        code.extend(store_imm(clear_ack, 0));
+        code.extend_from_slice(&[0x41, 0xFF, 0xC0]); // inc r8d
+        code.extend_from_slice(&[0x41, 0x81, 0xF8]); // cmp r8d, rounds + 1
+        code.extend_from_slice(&rounds.saturating_add(1).to_le_bytes());
+        let loop_branch = emit_jcc32(&mut code, 2); // jb loop
+        code.extend(store_imm(done, 1));
+        code.push(0xF4);
+        let hlt_at = code.len() - 1;
+        patch_rel32(&mut code, ready_branch, ready_loop);
+        patch_rel32(&mut code, ack_branch, ack_wait);
+        patch_rel32(&mut code, clear_branch, clear_wait);
+        patch_rel32(&mut code, loop_branch, loop_at);
+        let _ = hlt_at;
+        code
+    }
+
+    #[test]
+    fn remote_code_write_kicks_a_peer_out_of_a_generated_self_loop() {
+        const READY: u64 = XMC_DATA + 0x80;
+        const RESULT: u64 = XMC_DATA + 0x84;
+        const ITERATIONS: u64 = XMC_DATA + 0x88;
+        const PEER_CODE: u64 = CODE_BASE + 0x1000;
+        let mut board = board_fixture::board(2);
+        board_fixture::system(&mut board, false);
+        board.set_execution_mode(ExecutionMode::Parallel);
+        // Keep both table sets away from code at 0x10000 and 0x11000.
+        let cr3_0 = board_fixture::tables(&mut board, 0x80_000, 0x60_0000, 0);
+        let cr3_1 = board_fixture::tables(&mut board, 0x88_000, 0x60_0000, 0);
+
+        let mut writer = Vec::new();
+        let wait_ready = writer.len();
+        writer.extend(load_eax_abs(READY));
+        writer.extend_from_slice(&[0x85, 0xC0]);
+        let ready_branch = emit_jcc32(&mut writer, 4);
+        let wait_iterations = writer.len();
+        writer.extend(load_eax_abs(ITERATIONS));
+        writer.extend_from_slice(&[0x3D, 2, 0, 0, 0]); // cmp eax, 2
+        let iteration_branch = emit_jcc32(&mut writer, 2); // jb wait
+        writer.extend(store_word_imm(PEER_CODE + 19, 0x9090));
+        writer.push(0xF4);
+        patch_rel32(&mut writer, ready_branch, wait_ready);
+        patch_rel32(&mut writer, iteration_branch, wait_iterations);
+
+        let mut peer = store_imm(READY, 1);
+        let loop_at = peer.len();
+        peer.extend_from_slice(&[0xF0, 0xFF, 0x04, 0x25]); // lock inc dword ptr [iterations]
+        peer.extend_from_slice(&(ITERATIONS as u32).to_le_bytes());
+        peer.extend_from_slice(&[0xEB, 0xF6]); // backedge to inc; patch only after >=2 iterations
+        peer.extend(store_imm(RESULT, 1));
+        peer.push(0xF4);
+        assert_eq!(loop_at, 11);
+        assert_eq!(&peer[19..21], &[0xEB, 0xF6]);
+        board_fixture::patch(&mut board, CODE_BASE, &writer);
+        board_fixture::patch(&mut board, PEER_CODE, &peer);
+        board_fixture::install(
+            &mut board,
+            0,
+            board_fixture::long_state(CODE_BASE, 0x70_000, cr3_0, false),
+            EFER,
+        );
+        board_fixture::install(
+            &mut board,
+            1,
+            board_fixture::long_state(PEER_CODE, 0x71_000, cr3_1, false),
+            EFER,
+        );
+        let arenas = crate::turbo::test_arena_parts(2).expect("AArch64 test arenas");
+        assert!(board.enable_turbo_parts_with_order(arenas, MemoryOrder::Tso));
+
+        let finished_in_time = std::sync::atomic::AtomicBool::new(false);
+        let (report, ()) = run_threads(
+            &mut board,
+            ParallelConfig {
+                // Reserve only half the global credit at once: the peer can retain an
+                // effectively unbounded native quantum while the guest writer still has credits.
+                quantum: u64::MAX / 2,
+                budget: u64::MAX,
+                ..ParallelConfig::default()
+            },
+            &shared_kick_quantum,
+            |control| {
+                let completed = control.wait_finished(Duration::from_secs(5));
+                finished_in_time.store(completed, std::sync::atomic::Ordering::SeqCst);
+                if !completed {
+                    // Cleanup itself kicks native execution so a broken test cannot strand a
+                    // scoped worker in the guest's infinite loop.
+                    let _ = control.stop_all(Duration::from_secs(2));
+                    control.finish();
+                }
+            },
+        )
+        .expect("parallel turbo board run");
+        let completed = finished_in_time.load(std::sync::atomic::Ordering::SeqCst);
+        let ready_value = board
+            .bus()
+            .physical_memory()
+            .load_u32(address(READY))
+            .unwrap();
+        let iteration_value = board
+            .bus()
+            .physical_memory()
+            .load_u32(address(ITERATIONS))
+            .unwrap();
+        assert!(
+            completed,
+            "peer did not leave its generated self-loop (ready={ready_value}, iterations={iteration_value}): {report:?}"
+        );
+        assert_eq!(report.finished, ParallelFinish::AllIdle, "{report:?}");
+        assert_eq!(
+            board
+                .bus()
+                .physical_memory()
+                .load_u32(address(RESULT))
+                .unwrap(),
+            1,
+            "peer must resume after remote code-write kick"
+        );
+        assert!(
+            board
+                .bus()
+                .physical_memory()
+                .load_u32(address(ITERATIONS))
+                .unwrap()
+                >= 2,
+            "the writer must wait until the peer has taken the generated backedge"
+        );
+        assert!(
+            board.turbo_engine_for(1).unwrap().stats.code_invalidations >= 1,
+            "peer's generated self-loop page must be invalidated"
+        );
+    }
+
+    fn xmc_peer(
+        function: u64,
+        flag: u64,
+        ack: u64,
+        clear_ack: u64,
+        ready: u64,
+        done: u64,
+        peer_rip: u64,
+        cpuid: bool,
+    ) -> Vec<u8> {
+        let mut code = Vec::new();
+        code.push(0xE8); // prime this engine's cache with the original function
+        let initial_call = code.len();
+        code.extend_from_slice(&[0; 4]);
+        patch_rip_rel32(&mut code, initial_call, peer_rip, function);
+        code.extend(store_imm(ready, 1));
+        let wait = code.len();
+        code.extend(load_eax_abs(flag));
+        code.extend_from_slice(&[0x85, 0xC0]);
+        let active_branch = emit_jcc32(&mut code, 5); // jnz active
+        code.extend(load_eax_abs(done));
+        code.extend_from_slice(&[0x85, 0xC0]);
+        let done_branch = emit_jcc32(&mut code, 5); // jnz hlt
+        let wait_branch = emit_jmp32(&mut code);
+        let halt = code.len();
+        code.push(0xF4);
+        let active = code.len();
+        if cpuid {
+            code.extend_from_slice(&[0x0F, 0xA2]);
+        }
+        code.push(0xE8);
+        let call_disp = code.len();
+        code.extend_from_slice(&[0; 4]);
+        patch_rip_rel32(&mut code, call_disp, peer_rip, function);
+        code.extend_from_slice(&[0x01, 0x04, 0x25]); // add dword ptr [sum], eax
+        code.extend_from_slice(&((XMC_DATA + 0x40) as u32).to_le_bytes());
+        code.extend(store_imm(ack, 1));
+        let wait_clear = code.len();
+        code.extend(load_eax_abs(flag));
+        code.extend_from_slice(&[0x85, 0xC0]);
+        let clear_branch = emit_jcc32(&mut code, 5); // jnz wait_clear
+        code.extend(store_imm(clear_ack, 1));
+        let back_to_wait = emit_jmp32(&mut code);
+        patch_rel32(&mut code, active_branch, active);
+        patch_rel32(&mut code, done_branch, halt);
+        patch_rel32(&mut code, wait_branch, wait);
+        patch_rel32(&mut code, clear_branch, wait_clear);
+        patch_rel32(&mut code, back_to_wait, wait);
+        code
+    }
+
+    fn run_xmc_guest(cpuid: bool, rounds: u32) {
+        const FUNCTION: u64 = 0x24_000;
+        const WRITER_CODE: u64 = 0x20_000;
+        const PEER_CODE: u64 = 0x21_000;
+        const READY: u64 = XMC_DATA + 0x20;
+        const FLAG: u64 = XMC_DATA + 0x24;
+        const ACK: u64 = XMC_DATA + 0x28;
+        const CLEAR_ACK: u64 = XMC_DATA + 0x2C;
+        const DONE: u64 = XMC_DATA + 0x30;
+        let rounds = u64::from(rounds);
+        let mut board = board_fixture::board(2);
+        board_fixture::system(&mut board, false);
+        board.set_execution_mode(ExecutionMode::Parallel);
+        let cr3_0 = board_fixture::tables(&mut board, 0x1_0000, 0x60_0000, 0);
+        let cr3_1 = board_fixture::tables(&mut board, 0x1_8000, 0x60_0000, 0);
+        board_fixture::patch(&mut board, FUNCTION, &[0xB8, 0, 0, 0, 0, 0xC3]);
+        let writer_code = xmc_writer(FUNCTION, READY, FLAG, ACK, CLEAR_ACK, DONE, rounds as u32);
+        let peer_code = xmc_peer(
+            FUNCTION, FLAG, ACK, CLEAR_ACK, READY, DONE, PEER_CODE, cpuid,
+        );
+        board_fixture::patch(&mut board, WRITER_CODE, &writer_code);
+        board_fixture::patch(&mut board, PEER_CODE, &peer_code);
+        let mut observed_writer = vec![0; writer_code.len()];
+        let mut observed_peer = vec![0; peer_code.len()];
+        board
+            .bus()
+            .physical_memory()
+            .load_bytes(address(WRITER_CODE), &mut observed_writer)
+            .unwrap();
+        board
+            .bus()
+            .physical_memory()
+            .load_bytes(address(PEER_CODE), &mut observed_peer)
+            .unwrap();
+        assert_eq!(
+            observed_writer, writer_code,
+            "writer code must not alias page tables"
+        );
+        assert_eq!(
+            observed_peer, peer_code,
+            "peer code must not alias page tables"
+        );
+        board_fixture::install(
+            &mut board,
+            0,
+            board_fixture::long_state(WRITER_CODE, 0x70_000, cr3_0, false),
+            EFER,
+        );
+        board_fixture::install(
+            &mut board,
+            1,
+            board_fixture::long_state(PEER_CODE, 0x71_000, cr3_1, false),
+            EFER,
+        );
+        let arenas = crate::turbo::test_arena_parts(2).expect("AArch64 test arenas");
+        assert!(board.enable_turbo_parts_with_order(arenas, MemoryOrder::Tso));
+        let report = finish_parallel_turbo(&mut board);
+        assert_eq!(report.finished, ParallelFinish::AllIdle, "{report:?}");
+        assert_eq!(report.cpus.len(), 2);
+        assert!(
+            board.turbo_engine_for(1).unwrap().stats.code_invalidations > 0,
+            "the peer must record code invalidation; the exact accumulated generations below are the per-round oracle"
+        );
+        assert_eq!(
+            board
+                .bus()
+                .physical_memory()
+                .load_u32(address(XMC_DATA + 0x40))
+                .unwrap(),
+            (rounds * (rounds + 1) / 2) as u32,
+            "the peer must call every published code version"
+        );
+        assert_eq!(
+            board
+                .bus()
+                .physical_memory()
+                .load_u32(address(DONE))
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn xmc_guest_flag_cpuid_shared_step_and_call_observe_100k_publications() {
+        run_xmc_guest(true, 100_000);
+    }
+
+    #[test]
+    fn xmc_guest_flag_peer_kick_without_cpuid_observes_100k_publications() {
+        run_xmc_guest(false, 100_000);
+    }
+
+    #[test]
+    fn xmc_guest_cpuid_smoke_checks_the_shared_publication_path() {
+        run_xmc_guest(true, 32);
+    }
+
+    #[test]
+    fn remote_pte_publish_flag_and_guest_invlpg_load_the_new_frame() {
+        const LINEAR: u64 = 0x40_0040;
+        const OLD_FRAME: u64 = 0x10_0000;
+        const NEW_FRAME: u64 = 0x30_0000;
+        const PT: u64 = 0x1D000;
+        const PTE: u64 = PT;
+        const READY: u64 = X + 0x60;
+        const FLAG: u64 = X + 0x64;
+        const ACK: u64 = X + 0x68;
+        const RESULT: u64 = X + 0x6C;
+        const VALUE_OLD: u32 = 0x1234_5678;
+        const VALUE_NEW: u32 = 0x8765_4321;
+
+        let mut board = board_fixture::board(2);
+        board_fixture::system(&mut board, false);
+        board.set_execution_mode(ExecutionMode::Parallel);
+        let cr3_0 = board_fixture::tables(&mut board, 0x80_000, 0x60_0000, 0);
+        let cr3_1 = board_fixture::tables(&mut board, 0x88_000, 0x60_0000, 0);
+        // Replace vCPU 1's 2 MiB leaf for linear 4 MiB with one shared page table.
+        board_fixture::patch(&mut board, cr3_1 + 0x2000 + 2 * 8, &(PT | 3).to_le_bytes());
+        board_fixture::patch(&mut board, PTE, &(OLD_FRAME as u64 | 3).to_le_bytes());
+        board_fixture::patch(
+            &mut board,
+            OLD_FRAME + (LINEAR & 0xFFF),
+            &VALUE_OLD.to_le_bytes(),
+        );
+        board_fixture::patch(
+            &mut board,
+            NEW_FRAME + (LINEAR & 0xFFF),
+            &VALUE_NEW.to_le_bytes(),
+        );
+
+        let mut writer = Vec::new();
+        let ready_loop = writer.len();
+        writer.extend(load_eax_abs(READY));
+        writer.extend_from_slice(&[0x85, 0xC0]);
+        let ready_branch = emit_jcc32(&mut writer, 4);
+        writer.extend_from_slice(&[0xB8]);
+        writer.extend_from_slice(&((NEW_FRAME as u32) | 3).to_le_bytes());
+        writer.extend(store_eax_abs(PTE));
+        writer.extend(store_imm(FLAG, 1));
+        let ack_loop = writer.len();
+        writer.extend(load_eax_abs(ACK));
+        writer.extend_from_slice(&[0x85, 0xC0]);
+        let ack_branch = emit_jcc32(&mut writer, 4);
+        writer.push(0xF4);
+        patch_rel32(&mut writer, ready_branch, ready_loop);
+        patch_rel32(&mut writer, ack_branch, ack_loop);
+
+        let mut reader = vec![0x48, 0xBF]; // mov rdi, LINEAR
+        reader.extend_from_slice(&LINEAR.to_le_bytes());
+        reader.extend_from_slice(&[0x8B, 0x07]); // prime vCPU 1's old read translation
+        reader.extend(store_imm(READY, 1));
+        let wait_flag = reader.len();
+        reader.extend(load_eax_abs(FLAG));
+        reader.extend_from_slice(&[0x85, 0xC0]);
+        let flag_branch = emit_jcc32(&mut reader, 4);
+        reader.extend_from_slice(&[0x0F, 0x01, 0x3F]); // INVLPG [RDI], handled by shared step
+        reader.extend_from_slice(&[0x8B, 0x07]);
+        reader.extend(store_eax_abs(RESULT));
+        reader.extend(store_imm(ACK, 1));
+        reader.push(0xF4);
+        patch_rel32(&mut reader, flag_branch, wait_flag);
+
+        board_fixture::patch(&mut board, CODE_BASE, &writer);
+        board_fixture::patch(&mut board, CODE_BASE + 0x1000, &reader);
+        board_fixture::install(
+            &mut board,
+            0,
+            board_fixture::long_state(CODE_BASE, 0x70_000, cr3_0, false),
+            EFER,
+        );
+        board_fixture::install(
+            &mut board,
+            1,
+            board_fixture::long_state(CODE_BASE + 0x1000, 0x71_000, cr3_1, false),
+            EFER,
+        );
+        let arenas = crate::turbo::test_arena_parts(2).expect("AArch64 test arenas");
+        assert!(board.enable_turbo_parts_with_order(arenas, MemoryOrder::Tso));
+        let report = finish_parallel_turbo(&mut board);
+        assert_eq!(report.finished, ParallelFinish::AllIdle, "{report:?}");
+        assert_eq!(
+            board
+                .bus()
+                .physical_memory()
+                .load_u32(address(RESULT))
+                .unwrap(),
+            VALUE_NEW,
+            "the peer must retire INVLPG after seeing the new PTE"
+        );
+        assert_eq!(
+            board
+                .bus()
+                .physical_memory()
+                .load_u64(address(PTE))
+                .unwrap()
+                & !0xFFF,
+            NEW_FRAME
+        );
+        assert_ne!(VALUE_OLD, VALUE_NEW);
+    }
+
+    fn run_split_lock_counter(cpu_count: usize, operand_offset: u64, rounds: u32) {
+        const DATA_PHYSICAL: u64 = 0x60_0000;
+        const DATA_LINEAR: u64 = 0x40_0000;
+        let operand = DATA_LINEAR + operand_offset;
+        let mut board = board_fixture::board(cpu_count);
+        board_fixture::system(&mut board, false);
+        board.set_execution_mode(ExecutionMode::Parallel);
+        let mut roots = Vec::with_capacity(cpu_count);
+        for cpu in 0..cpu_count {
+            let root = 0x80_0000 + cpu as u64 * 0x8000;
+            roots.push(board_fixture::tables(&mut board, root, DATA_PHYSICAL, 0));
+        }
+        for cpu in 0..cpu_count {
+            let code_at = CODE_BASE + cpu as u64 * 0x1000;
+            let mut code = vec![0xB9]; // mov ecx, rounds
+            code.extend_from_slice(&rounds.to_le_bytes());
+            let loop_at = code.len();
+            code.extend(lock_inc(operand));
+            code.extend_from_slice(&[0xFF, 0xC9]); // dec ecx
+            let repeat = emit_jcc32(&mut code, 5); // jnz lock inc
+            code.push(0xF4);
+            patch_rel32(&mut code, repeat, loop_at);
+            board_fixture::patch(&mut board, code_at, &code);
+            board_fixture::install(
+                &mut board,
+                cpu,
+                board_fixture::long_state(
+                    code_at,
+                    0x70_000 - cpu as u64 * 0x1000,
+                    roots[cpu],
+                    false,
+                ),
+                EFER,
+            );
+        }
+        let arenas = crate::turbo::test_arena_parts(cpu_count).expect("AArch64 test arenas");
+        assert!(board.enable_turbo_parts_with_order(arenas, MemoryOrder::Tso));
+        let report = finish_parallel_turbo(&mut board);
+        assert_eq!(report.finished, ParallelFinish::AllIdle, "{report:?}");
+        let physical_operand = DATA_PHYSICAL + operand_offset;
+        let mut final_bytes = [0; 4];
+        board
+            .bus()
+            .physical_memory()
+            .load_bytes(address(physical_operand), &mut final_bytes)
+            .unwrap();
+        assert_eq!(
+            u32::from_le_bytes(final_bytes),
+            cpu_count as u32 * rounds,
+            "{cpu_count} vCPUs x {rounds} split LOCKs at {operand:#x}"
+        );
+        assert!(
+            report.cpus.iter().map(|cpu| cpu.split_locks).sum::<u64>()
+                >= cpu_count as u64 * rounds as u64,
+            "every split LOCK must pass through the shared gate: {report:?}"
+        );
+    }
+
+    #[test]
+    fn split_lock_across_sixteen_byte_and_page_boundaries_has_exact_sums() {
+        for cpu_count in [2, 4] {
+            run_split_lock_counter(cpu_count, 0x0F, 400);
+            run_split_lock_counter(cpu_count, 0x0FFF, 400);
+        }
+    }
+
+    #[test]
+    fn code_watch_registration_racing_a_write_keeps_the_final_code_generation() {
+        const WRITER: u64 = CODE_BASE;
+        const COMPILER: u64 = CODE_BASE + 0x1000;
+        const FUNCTION: u64 = CODE_BASE + 0x2000;
+        const READY: u64 = XMC_DATA + 0xA0;
+        const COMPILED: u64 = XMC_DATA + 0xA4;
+        const DONE: u64 = XMC_DATA + 0xA8;
+        const RESULT: u64 = XMC_DATA + 0xAC;
+        let mut board = board_fixture::board(2);
+        board_fixture::system(&mut board, false);
+        board.set_execution_mode(ExecutionMode::Parallel);
+        let cr3_0 = board_fixture::tables(&mut board, 0x80_000, 0x60_0000, 0);
+        let cr3_1 = board_fixture::tables(&mut board, 0x88_000, 0x60_0000, 0);
+        board_fixture::patch(&mut board, FUNCTION, &[0xB8, 0, 0, 0, 0, 0xC3]);
+
+        // The writer fills its own write TLB before the peer compiles FUNCTION. It then waits
+        // for the peer's post-CALL acknowledgement before issuing the generated code update.
+        let mut writer = vec![0xB8];
+        writer.extend_from_slice(&1u32.to_le_bytes());
+        writer.extend(store_eax_abs(FUNCTION + 1));
+        writer.extend(store_imm(READY, 1));
+        let writer_wait = writer.len();
+        writer.extend(load_eax_abs(COMPILED));
+        writer.extend_from_slice(&[0x85, 0xC0]);
+        let compiled_branch = emit_jcc32(&mut writer, 5); // jne: update only after COMPILED
+        let wait_again = emit_jmp32(&mut writer);
+        let writer_update = writer.len();
+        writer.push(0xB8);
+        writer.extend_from_slice(&0xCAFEu32.to_le_bytes());
+        writer.extend(store_eax_abs(FUNCTION + 1));
+        writer.extend(store_imm(DONE, 1));
+        writer.push(0xF4);
+        patch_rel32(&mut writer, compiled_branch, writer_update);
+        patch_rel32(&mut writer, wait_again, writer_wait);
+
+        let mut compiler = Vec::new();
+        let ready_wait = compiler.len();
+        compiler.extend(load_eax_abs(READY));
+        compiler.extend_from_slice(&[0x85, 0xC0]);
+        let ready_branch = emit_jcc32(&mut compiler, 4); // je back to poll until writer primes WTLB
+        patch_rel32(&mut compiler, ready_branch, ready_wait);
+        compiler.push(0xE8);
+        let initial_call = compiler.len();
+        compiler.extend_from_slice(&[0; 4]);
+        patch_rip_rel32(&mut compiler, initial_call, COMPILER, FUNCTION);
+        compiler.extend(store_imm(COMPILED, 1));
+        let done_wait = compiler.len();
+        compiler.extend(load_eax_abs(DONE));
+        compiler.extend_from_slice(&[0x85, 0xC0]);
+        let done_branch = emit_jcc32(&mut compiler, 5); // jne: call the new generation only after DONE
+        let done_again = emit_jmp32(&mut compiler);
+        let compiler_update = compiler.len();
+        compiler.push(0xE8);
+        let final_call = compiler.len();
+        compiler.extend_from_slice(&[0; 4]);
+        patch_rip_rel32(&mut compiler, final_call, COMPILER, FUNCTION);
+        compiler.extend(store_eax_abs(RESULT));
+        compiler.push(0xF4);
+        patch_rel32(&mut compiler, done_branch, compiler_update);
+        patch_rel32(&mut compiler, done_again, done_wait);
+
+        board_fixture::patch(&mut board, WRITER, &writer);
+        board_fixture::patch(&mut board, COMPILER, &compiler);
+        board_fixture::install(
+            &mut board,
+            0,
+            board_fixture::long_state(WRITER, 0x70_000, cr3_0, false),
+            EFER,
+        );
+        board_fixture::install(
+            &mut board,
+            1,
+            board_fixture::long_state(COMPILER, 0x71_000, cr3_1, false),
+            EFER,
+        );
+        let arenas = crate::turbo::test_arena_parts(2).expect("AArch64 test arenas");
+        assert!(board.enable_turbo_parts_with_order(arenas, MemoryOrder::Tso));
+        let report = finish_parallel_turbo(&mut board);
+        assert_eq!(report.finished, ParallelFinish::AllIdle, "{report:?}");
+        assert_eq!(
+            board
+                .bus()
+                .physical_memory()
+                .load_u32(address(READY))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            board
+                .bus()
+                .physical_memory()
+                .load_u32(address(COMPILED))
+                .unwrap(),
+            1,
+            "the writer must wait until the compiler has called the original function"
+        );
+        assert_eq!(
+            board
+                .bus()
+                .physical_memory()
+                .load_u32(address(DONE))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            board
+                .bus()
+                .physical_memory()
+                .load_u32(address(FUNCTION + 1))
+                .unwrap(),
+            0xCAFE
+        );
+        assert_eq!(
+            board
+                .bus()
+                .physical_memory()
+                .load_u32(address(RESULT))
+                .unwrap(),
+            0xCAFE,
+            "the compiler engine must observe the writer's later code generation"
+        );
+        assert!(
+            board.turbo_engine_for(1).unwrap().stats.code_invalidations > 0,
+            "the remote generated store must invalidate the compiler's function block"
+        );
+    }
+
+    #[test]
+    fn ad_bits_guest_walk_races_peer_clear_and_dirty_set() {
+        const LINEAR: u64 = 0x40_0040;
+        const DATA_PHYSICAL: u64 = 0x60_0000;
+        const PT: u64 = 0x90_000;
+        const PTE: u64 = PT;
+        const READY: u64 = XMC_DATA + 0xB0;
+        const START: u64 = XMC_DATA + 0xB4;
+        const DONE: u64 = XMC_DATA + 0xB8;
+        const RESULT: u64 = XMC_DATA + 0xBC;
+        const RESULT_DIRTY: u64 = XMC_DATA + 0xC4;
+        const WRITER_DONE: u64 = XMC_DATA + 0xC0;
+        const ROUNDS: u32 = 4096;
+
+        let mut board = board_fixture::board(2);
+        board_fixture::system(&mut board, false);
+        board.set_execution_mode(ExecutionMode::Parallel);
+        let cr3 = board_fixture::tables(&mut board, 0x80_000, DATA_PHYSICAL, 0);
+        // Give the accessed mapping a 4 KiB leaf so peer updates target the exact A/D word.
+        board_fixture::patch(&mut board, cr3 + 0x2000 + 2 * 8, &(PT | 3).to_le_bytes());
+        board_fixture::patch(&mut board, PTE, &(DATA_PHYSICAL | 3).to_le_bytes());
+        board_fixture::patch(
+            &mut board,
+            DATA_PHYSICAL + (LINEAR & 0xFFF),
+            &0x1234_5678u32.to_le_bytes(),
+        );
+
+        // CPU A invalidates and reloads the same linear address so each iteration performs a
+        // turbo page walk whose A-bit CAS overlaps CPU B's updates to the same leaf entry.
+        let mut reader = vec![0x48, 0xBF]; // mov rdi, LINEAR
+        reader.extend_from_slice(&LINEAR.to_le_bytes());
+        reader.extend(store_imm(READY, 1));
+        let wait_start = reader.len();
+        reader.extend(load_eax_abs(START));
+        reader.extend_from_slice(&[0x85, 0xC0]);
+        let start_branch = emit_jcc32(&mut reader, 4);
+        patch_rel32(&mut reader, start_branch, wait_start);
+        reader.push(0xB9); // mov ecx, ROUNDS
+        reader.extend_from_slice(&ROUNDS.to_le_bytes());
+        let read_loop = reader.len();
+        reader.extend_from_slice(&[0x0F, 0x01, 0x3F]); // INVLPG [RDI]
+        reader.extend_from_slice(&[0x8B, 0x07]); // mov eax, [rdi]
+        reader.extend_from_slice(&[0xFF, 0xC9]); // dec ecx
+        let read_branch = emit_jcc32(&mut reader, 5);
+        patch_rel32(&mut reader, read_branch, read_loop);
+        let wait_writer_done = reader.len();
+        reader.extend(load_eax_abs(WRITER_DONE));
+        reader.extend_from_slice(&[0x85, 0xC0]);
+        let writer_done_branch = emit_jcc32(&mut reader, 4);
+        patch_rel32(&mut reader, writer_done_branch, wait_writer_done);
+        reader.extend_from_slice(&[0x0F, 0x01, 0x3F]);
+        reader.extend_from_slice(&[0x8B, 0x07]); // final A-bit walk after peer A/D clears stop
+        reader.extend(store_eax_abs(RESULT));
+        reader.extend(load_eax_abs(PTE));
+        reader.extend_from_slice(&[0x25, 0x40, 0, 0, 0]); // and eax, PTE_DIRTY
+        reader.extend(store_eax_abs(RESULT_DIRTY));
+        reader.extend(store_imm(DONE, 1));
+        reader.push(0xF4);
+
+        // CPU B repeatedly clears A/D and sets D with locked guest operations. It keeps the PTE
+        // present and stable otherwise, so CPU A can retry the same translation throughout.
+        let mut writer = Vec::new();
+        let wait_ready = writer.len();
+        writer.extend(load_eax_abs(READY));
+        writer.extend_from_slice(&[0x85, 0xC0]);
+        let ready_branch = emit_jcc32(&mut writer, 4);
+        patch_rel32(&mut writer, ready_branch, wait_ready);
+        writer.push(0xB9); // mov ecx, ROUNDS
+        writer.extend_from_slice(&ROUNDS.to_le_bytes());
+        writer.extend(store_imm(START, 1));
+        let write_loop = writer.len();
+        writer.extend_from_slice(&[0xF0, 0x48, 0x81, 0x24, 0x25]); // lock and qword [PTE], imm32
+        writer.extend_from_slice(&(PTE as u32).to_le_bytes());
+        writer.extend_from_slice(&(!(0x60u32)).to_le_bytes()); // clear A and D only
+        writer.extend_from_slice(&[0xF0, 0x48, 0x83, 0x0C, 0x25]); // lock or qword [PTE], 0x40
+        writer.extend_from_slice(&(PTE as u32).to_le_bytes());
+        writer.push(0x40);
+        writer.extend_from_slice(&[0xFF, 0xC9]);
+        let write_branch = emit_jcc32(&mut writer, 5);
+        patch_rel32(&mut writer, write_branch, write_loop);
+        writer.extend(store_imm(WRITER_DONE, 1));
+        let wait_done = writer.len();
+        writer.extend(load_eax_abs(DONE));
+        writer.extend_from_slice(&[0x85, 0xC0]);
+        let done_branch = emit_jcc32(&mut writer, 5); // jne: halt only after CPU A is done
+        let done_again = emit_jmp32(&mut writer);
+        let writer_halt = writer.len();
+        writer.push(0xF4);
+        patch_rel32(&mut writer, done_branch, writer_halt);
+        patch_rel32(&mut writer, done_again, wait_done);
+
+        board_fixture::patch(&mut board, CODE_BASE, &reader);
+        board_fixture::patch(&mut board, CODE_BASE + 0x1000, &writer);
+        for cpu in 0..2 {
+            board_fixture::install(
+                &mut board,
+                cpu,
+                board_fixture::long_state(
+                    CODE_BASE + cpu as u64 * 0x1000,
+                    0x70_000 - cpu as u64 * 0x1000,
+                    cr3,
+                    false,
+                ),
+                EFER,
+            );
+        }
+        let arenas = crate::turbo::test_arena_parts(2).expect("AArch64 test arenas");
+        assert!(board.enable_turbo_parts_with_order(arenas, MemoryOrder::Tso));
+        let report = finish_parallel_turbo(&mut board);
+        assert_eq!(report.finished, ParallelFinish::AllIdle, "{report:?}");
+        assert_eq!(
+            board
+                .bus()
+                .physical_memory()
+                .load_u32(address(RESULT))
+                .unwrap(),
+            0x1234_5678
+        );
+        assert_eq!(
+            board
+                .bus()
+                .physical_memory()
+                .load_u32(address(DONE))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            board
+                .bus()
+                .physical_memory()
+                .load_u32(address(WRITER_DONE))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            board
+                .bus()
+                .physical_memory()
+                .load_u32(address(RESULT_DIRTY))
+                .unwrap(),
+            0x40,
+            "CPU A's final turbo A-bit walk must preserve the peer's D bit"
+        );
+        assert_eq!(
+            board
+                .bus()
+                .physical_memory()
+                .load_u64(address(PTE))
+                .unwrap()
+                & 0x60,
+            0x60,
+            "the concurrent turbo A-bit update and guest D-bit set must both survive"
+        );
+    }
+
+    #[test]
+    fn ad_helper_rejects_a_stale_pte_and_preserves_peer_dirty() {
+        use crate::turbo::{WalkKind, apply_ad, fast_translate};
+
+        let mut memory = memory();
+        memory.set_execution_mode(ExecutionMode::Parallel);
+        let paging = Long64ProbeConfig::new(CR0, PML4, CR4, EFER).unwrap();
+        let clear_barrier = Barrier::new(2);
+        let cleared = Barrier::new(2);
+        let stale = fast_translate(&memory, &paging, CODE_BASE, WalkKind::Write, false)
+            .expect("large-page walk");
+        std::thread::scope(|scope| {
+            let clear_barrier_b = &clear_barrier;
+            let cleared_b = &cleared;
+            scope.spawn(|| {
+                clear_barrier_b.wait();
+                memory.store_u64(address(PD), 0, |_| {}).unwrap();
+                cleared_b.wait();
+            });
+            clear_barrier.wait();
+            cleared.wait();
+        });
+        assert!(
+            !apply_ad(&stale, true),
+            "the stale translation must be retried"
+        );
+        assert_eq!(memory.load_u64(address(PD)).unwrap(), 0);
+
+        memory.store_u64(address(PD), 0x83, |_| {}).unwrap();
+        let dirty_walk = fast_translate(&memory, &paging, CODE_BASE, WalkKind::Write, false)
+            .expect("restored large-page walk");
+        let set_dirty = Barrier::new(2);
+        let dirty_set = Barrier::new(2);
+        std::thread::scope(|scope| {
+            let set_dirty_b = &set_dirty;
+            let dirty_set_b = &dirty_set;
+            scope.spawn(|| {
+                set_dirty_b.wait();
+                memory
+                    .store_u64(address(PD), 0x83 | (1 << 6), |_| {})
+                    .unwrap();
+                dirty_set_b.wait();
+            });
+            set_dirty.wait();
+            dirty_set.wait();
+        });
+        assert!(apply_ad(&dirty_walk, false));
+        assert_eq!(memory.load_u64(address(PD)).unwrap() & 0x60, 0x60);
+    }
+
+    fn iriw_outcome(registers: &[[u32; 4]; 4], x: u32, y: u32) -> [u32; 6] {
+        // The register slots are ordered RAX, RBX, RCX, RDX.
+        [
+            registers[2][0],
+            registers[2][1],
+            registers[3][2],
+            registers[3][3],
+            x,
+            y,
+        ]
+    }
+
+    fn collect_rounds(litmus: Litmus, rounds: usize) -> (usize, Option<Vec<u32>>, [u64; 5]) {
+        let mut memory = memory();
+        let programs = programs(litmus);
+        for (cpu, program) in programs.iter().enumerate() {
+            store_program(&memory, CODE_BASE + cpu as u64 * 0x1000, program);
+        }
+        memory.set_execution_mode(ExecutionMode::Parallel);
+        let fixture = match litmus.fixture() {
+            "mp" => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/fixtures/guest/stage6/litmus/mp.json"
+            )),
+            "sb" => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/fixtures/guest/stage6/litmus/sb.json"
+            )),
+            "lb" => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/fixtures/guest/stage6/litmus/lb.json"
+            )),
+            "2+2w" => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/fixtures/guest/stage6/litmus/2+2w.json"
+            )),
+            "store-forwarding" => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/fixtures/guest/stage6/litmus/store-forwarding.json"
+            )),
+            "sb-mfence" => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/fixtures/guest/stage6/litmus/sb-mfence.json"
+            )),
+            "sb-lock" => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/fixtures/guest/stage6/litmus/sb-lock.json"
+            )),
+            "sb-lock-local" => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/fixtures/guest/stage6/litmus/sb-lock-local.json"
+            )),
+            "sb-lock-xadd" => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/fixtures/guest/stage6/litmus/sb-lock-xadd.json"
+            )),
+            "sb-xchg" => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/fixtures/guest/stage6/litmus/sb-xchg.json"
+            )),
+            "lock-xadd" => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/fixtures/guest/stage6/litmus/lock-xadd.json"
+            )),
+            "lock-cmpxchg-mutex" => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/fixtures/guest/stage6/litmus/lock-cmpxchg-mutex.json"
+            )),
+            "xchg-mutex" => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/fixtures/guest/stage6/litmus/xchg-mutex.json"
+            )),
+            "unlocked-inc" => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/fixtures/guest/stage6/litmus/unlocked-inc.json"
+            )),
+            "iriw" => include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/fixtures/guest/stage6/litmus/iriw.json"
+            )),
+            _ => unreachable!(),
+        };
+        let fixture: serde_json::Value = serde_json::from_str(fixture).unwrap();
+        let allowed: HashSet<Vec<u32>> = fixture["outcomes"]["x86_tso"]["values"]
+            .as_array()
+            .expect("fixture x86_tso outcomes")
+            .iter()
+            .map(|row| {
+                let values = row
+                    .as_array()
+                    .expect("fixture outcome row")
+                    .iter()
+                    .map(|value| value.as_u64().expect("fixture outcome value") as u32)
+                    .collect::<Vec<_>>();
+                values
+            })
+            .collect();
+        let arenas =
+            crate::turbo::test_arena_parts(litmus.cpu_count()).expect("AArch64 test arenas");
+        let paging = Long64ProbeConfig::new(CR0, PML4, CR4, EFER).unwrap();
+        let context = AccessContext {
+            mode: InstructionMode::Long64,
+            privilege: PrivilegeLevel::Ring0,
+            origin: AccessOrigin::Explicit,
+        };
+        let start = Barrier::new(litmus.cpu_count() + 1);
+        let finished = Barrier::new(litmus.cpu_count() + 1);
+        let observed: Vec<[std::sync::atomic::AtomicU32; 4]> = (0..litmus.cpu_count())
+            .map(|_| std::array::from_fn(|_| std::sync::atomic::AtomicU32::new(0)))
+            .collect();
+        let retired: Vec<std::sync::atomic::AtomicU64> = (0..litmus.cpu_count())
+            .map(|_| std::sync::atomic::AtomicU64::new(0))
+            .collect();
+        let hot_stats: Vec<[std::sync::atomic::AtomicU64; 5]> = (0..litmus.cpu_count())
+            .map(|_| std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)))
+            .collect();
+        let expected_retired: Vec<u64> = (0..litmus.cpu_count())
+            .map(|cpu| instruction_count(litmus, cpu))
+            .collect();
+        let mut first_bad_outcome = None;
+        let mut forbidden_outcomes = 0usize;
+        let mut first_bad_retired = None;
+
+        std::thread::scope(|scope| {
+            for (index, arena) in arenas.into_iter().enumerate() {
+                let start = &start;
+                let finished = &finished;
+                let observed = &observed;
+                let retired = &retired;
+                let hot_stats = &hot_stats;
+                let memory = &memory;
+                scope.spawn(move || {
+                    let mut engine =
+                        TurboEngine::new_for_vcpu_order(index, MemoryOrder::Tso, arena)
+                            .expect("turbo engine on AArch64");
+                    engine.reset(memory);
+                    let code = CODE_BASE + index as u64 * 0x1000;
+                    let mut state = LongModeState {
+                        rip: code,
+                        rflags: 2,
+                        cr0: Some(CR0),
+                        cr3: Some(PML4),
+                        cr4: Some(CR4),
+                        cs_selector: Some(0x08),
+                        ..LongModeState::default()
+                    };
+                    state.activity = Some(CpuActivity::Running);
+                    let mut defined = ARITHMETIC_FLAGS;
+                    let mut quantum_base = 0;
+                    let mut instruction_budget = 2;
+                    let mut warm_stats = [0; 4];
+                    for round in 0..rounds {
+                        start.wait();
+                        state.rip = code;
+                        state.gpr[Register::Rax as usize] = 0;
+                        state.gpr[Register::Rbx as usize] = 0;
+                        state.gpr[Register::Rcx as usize] = 0;
+                        state.gpr[Register::Rdx as usize] = 0;
+                        match litmus {
+                            Litmus::LockXadd => {
+                                state.gpr
+                                    [[Register::Rax as usize, Register::Rbx as usize][index]] = 1;
+                            }
+                            Litmus::LockCmpxchgMutex => {
+                                state.gpr[Register::Rax as usize] = 0;
+                                state.gpr[Register::Rbx as usize] = (index + 1) as u64;
+                            }
+                            Litmus::XchgMutex => {
+                                state.gpr[Register::Rbx as usize] = (index + 1) as u64;
+                            }
+                            _ => {}
+                        }
+                        let mut env = RunEnv {
+                            ram: memory,
+                            paging,
+                            context,
+                            engine: std::ptr::null_mut(),
+                            rdtsc: None,
+                            fast: None,
+                            irq: None,
+                            executed_at_start: 0,
+                            quantum_base: &mut quantum_base,
+                            instruction_budget: &mut instruction_budget,
+                            cpl: 0,
+                            mode: CodeMode::Supervisor,
+                            tick: None,
+                            tsc_next: None,
+                            fp: None,
+                            mmio: None,
+                            cr8: None,
+                            native_stop: None,
+                            kick_peer: None,
+                        };
+                        let instruction_count = instruction_count(litmus, index);
+                        let outcome = engine.run(
+                            &mut env,
+                            &mut state,
+                            &mut defined,
+                            instruction_count,
+                            false,
+                        );
+                        retired[index].store(outcome.retired, std::sync::atomic::Ordering::Relaxed);
+                        for (slot, register) in
+                            [Register::Rax, Register::Rbx, Register::Rcx, Register::Rdx]
+                                .into_iter()
+                                .enumerate()
+                        {
+                            observed[index][slot].store(
+                                state.gpr[register as usize] as u32,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                        }
+                        if round == 0 {
+                            warm_stats = [
+                                engine.stats.helper_reads,
+                                engine.stats.helper_writes,
+                                engine.stats.slow_exits,
+                                engine.stats.tlb_fallbacks,
+                            ];
+                            if cfg!(feature = "turbo-weak-order")
+                                && matches!(litmus, Litmus::MessagePassing)
+                            {
+                                let write = index == 0;
+                                for address in [X, Y] {
+                                    assert!(
+                                        crate::turbo::view_host(
+                                            engine.tlbs(),
+                                            &paging,
+                                            PrivilegeLevel::Ring0,
+                                            write,
+                                            address,
+                                            4,
+                                        )
+                                        .is_some(),
+                                        "MP warmup must fill the {read_write} TLB at {address:#x}",
+                                        read_write = if write { "write" } else { "read" }
+                                    );
+                                }
+                            }
+                        }
+                        finished.wait();
+                    }
+                    for (slot, value) in [
+                        engine.stats.helper_reads.saturating_sub(warm_stats[0]),
+                        engine.stats.helper_writes.saturating_sub(warm_stats[1]),
+                        engine.stats.slow_exits.saturating_sub(warm_stats[2]),
+                        engine.stats.tlb_fallbacks.saturating_sub(warm_stats[3]),
+                        engine.stats.tlb_fills,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        hot_stats[index][slot].store(value, std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
+            }
+
+            for _ in 0..rounds {
+                memory.store_u32(address(X), 0, |_| {}).unwrap();
+                memory.store_u32(address(Y), 0, |_| {}).unwrap();
+                memory.store_u32(address(X + 0x10), 0, |_| {}).unwrap();
+                for cpu in &observed {
+                    for register in cpu {
+                        register.store(0, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                start.wait();
+                finished.wait();
+                let x = memory.load_u32(address(X)).unwrap();
+                let y = memory.load_u32(address(Y)).unwrap();
+                let reg = |cpu: usize, register: usize| {
+                    observed[cpu][register].load(std::sync::atomic::Ordering::Relaxed)
+                };
+                let outcome = match litmus {
+                    Litmus::MessagePassing => vec![reg(1, 0), reg(1, 1), x, y],
+                    Litmus::StoreBuffering => vec![reg(0, 0), reg(1, 1), x, y],
+                    Litmus::LoadBuffering => vec![reg(0, 0), reg(1, 1), x, y],
+                    Litmus::TwoPlusTwoWrites => vec![x, y],
+                    Litmus::StoreForwarding => vec![reg(0, 0), reg(1, 1), x],
+                    Litmus::StoreBufferingFence => vec![reg(0, 0), reg(1, 1), x, y],
+                    Litmus::StoreBufferingLock
+                    | Litmus::StoreBufferingLockLocal
+                    | Litmus::StoreBufferingLockXadd
+                    | Litmus::StoreBufferingXchg => vec![
+                        reg(0, 0),
+                        reg(1, 1),
+                        x,
+                        y,
+                        memory.load_u32(address(X + 0x10)).unwrap(),
+                    ],
+                    Litmus::LockXadd => vec![x, reg(0, 0), reg(1, 1)],
+                    Litmus::LockCmpxchgMutex => vec![x, reg(0, 0), reg(1, 0)],
+                    Litmus::XchgMutex => vec![x, reg(0, 1), reg(1, 1)],
+                    Litmus::UnlockedIncrement => vec![x],
+                    Litmus::IndependentReadsIndependentWrites => {
+                        let registers: [[u32; 4]; 4] =
+                            std::array::from_fn(|cpu| std::array::from_fn(|slot| reg(cpu, slot)));
+                        iriw_outcome(&registers, x, y).to_vec()
+                    }
+                };
+                if !allowed.contains(&outcome) {
+                    forbidden_outcomes += 1;
+                    if first_bad_outcome.is_none() {
+                        first_bad_outcome = Some(outcome);
+                    }
+                }
+                let retired_counts: Vec<u64> = retired
+                    .iter()
+                    .map(|r| r.load(std::sync::atomic::Ordering::Relaxed))
+                    .collect();
+                if retired_counts != expected_retired && first_bad_retired.is_none() {
+                    first_bad_retired = Some(retired_counts);
+                }
+            }
+        });
+
+        assert_eq!(
+            first_bad_retired, None,
+            "fixture must execute generated code for every round"
+        );
+        let hot_stats = std::array::from_fn(|slot| {
+            hot_stats
+                .iter()
+                .map(|cpu| cpu[slot].load(std::sync::atomic::Ordering::Relaxed))
+                .sum()
+        });
+        (forbidden_outcomes, first_bad_outcome, hot_stats)
+    }
+
+    fn run_rounds(litmus: Litmus, rounds: usize) {
+        let (forbidden, first, _) = collect_rounds(litmus, rounds);
+        assert_eq!(
+            forbidden, 0,
+            "{litmus:?} produced {forbidden} outcomes outside fixture x86-TSO set; first={first:?}"
+        );
+    }
+
+    #[cfg(feature = "turbo-weak-order")]
+    #[test]
+    fn turbo_weak_order_sensitivity_reports_forbidden_outcomes_and_checks_barriers() {
+        const MP_ROUNDS: usize = 100_000;
+        const BARRIER_ROUNDS: usize = 10_000;
+
+        let (mp_forbidden, mp_first, mp_hot_stats) =
+            collect_rounds(Litmus::MessagePassing, MP_ROUNDS);
+        eprintln!(
+            "turbo-weak-order MP sensitivity: forbidden={mp_forbidden}/{MP_ROUNDS}, first={mp_first:?}, post-warm helper_reads/writes/slow_exits/tlb_fallbacks={:?}, total_tlb_fills={} (generated hit-path only; helper misses remain SeqCst)",
+            &mp_hot_stats[..4],
+            mp_hot_stats[4]
+        );
+        assert_eq!(
+            &mp_hot_stats[..4],
+            &[0, 0, 0, 0],
+            "measured MP iterations must stay on the warmed generated TLB-hit path"
+        );
+        assert!(mp_hot_stats[4] > 0, "warmup must have filled guest TLBs");
+        if mp_forbidden > 0 {
+            assert!(
+                mp_first.is_some(),
+                "an outside-x86-TSO MP result must be recorded as the sensitivity witness"
+            );
+        }
+
+        let (fenced_forbidden, fenced_first, _) =
+            collect_rounds(Litmus::StoreBufferingFence, BARRIER_ROUNDS);
+        assert_eq!(
+            fenced_forbidden, 0,
+            "MFENCE must remain effective under turbo-weak-order; first={fenced_first:?}"
+        );
+        let (locked_forbidden, locked_first, _) =
+            collect_rounds(Litmus::StoreBufferingLock, BARRIER_ROUNDS);
+        assert_eq!(
+            locked_forbidden, 0,
+            "LOCK must remain effective under turbo-weak-order; first={locked_first:?}"
+        );
+    }
+
+    #[test]
+    fn generated_tso_message_passing_and_store_buffering_litmus() {
+        run_rounds(Litmus::MessagePassing, 10_000);
+        run_rounds(Litmus::StoreBuffering, 10_000);
+        run_rounds(Litmus::LoadBuffering, 10_000);
+        run_rounds(Litmus::TwoPlusTwoWrites, 10_000);
+        run_rounds(Litmus::StoreForwarding, 10_000);
+        run_rounds(Litmus::StoreBufferingFence, 10_000);
+        run_rounds(Litmus::StoreBufferingLock, 10_000);
+        run_rounds(Litmus::StoreBufferingLockLocal, 10_000);
+        run_rounds(Litmus::StoreBufferingLockXadd, 10_000);
+        run_rounds(Litmus::StoreBufferingXchg, 10_000);
+        run_rounds(Litmus::LockXadd, 10_000);
+        run_rounds(Litmus::LockCmpxchgMutex, 10_000);
+        run_rounds(Litmus::XchgMutex, 10_000);
+        run_rounds(Litmus::UnlockedIncrement, 10_000);
+        run_rounds(Litmus::IndependentReadsIndependentWrites, 10_000);
+    }
+
+    #[test]
+    #[ignore = "long M1c-9 stress: run in release mode for one million rounds per fixture"]
+    fn generated_tso_litmus_long_stress() {
+        for litmus in [
+            Litmus::MessagePassing,
+            Litmus::StoreBuffering,
+            Litmus::LoadBuffering,
+            Litmus::TwoPlusTwoWrites,
+            Litmus::StoreForwarding,
+            Litmus::StoreBufferingFence,
+            Litmus::StoreBufferingLock,
+            Litmus::StoreBufferingLockLocal,
+            Litmus::StoreBufferingLockXadd,
+            Litmus::StoreBufferingXchg,
+            Litmus::LockXadd,
+            Litmus::LockCmpxchgMutex,
+            Litmus::XchgMutex,
+            Litmus::UnlockedIncrement,
+            Litmus::IndependentReadsIndependentWrites,
+        ] {
+            run_rounds(litmus, 1_000_000);
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum CounterOp {
+        Add,
+        Inc,
+        Xadd,
+        Cmpxchg,
+        Xchg,
+        Bts,
+        Btr,
+        Cmpxchg16b,
+    }
+
+    impl CounterOp {
+        fn code(self) -> Vec<u8> {
+            match self {
+                Self::Add => {
+                    let mut code = vec![0xF0, 0x83, 0x04, 0x25];
+                    code.extend_from_slice(&(X as u32).to_le_bytes());
+                    code.push(1);
+                    code
+                }
+                Self::Inc => lock_inc(X),
+                Self::Xadd => lock_xadd(X, 0),
+                Self::Cmpxchg => lock_cmpxchg(X, 3),
+                Self::Xchg => {
+                    // A generated XCHG spinlock protects an ordinary INC. Each successful
+                    // acquisition contributes one exact counter increment.
+                    let mut code = vec![0xB8, 1, 0, 0, 0];
+                    code.extend_from_slice(&xchg(X + 4, 0));
+                    code.extend_from_slice(&[0x85, 0xC0, 0x75, 0xF5]); // test eax; retry XCHG
+                    code.extend_from_slice(&inc(X));
+                    code.extend_from_slice(&[0xB8, 0, 0, 0, 0]);
+                    code.extend_from_slice(&xchg(X + 4, 0)); // release
+                    code.push(0xF4); // expected slow boundary after the generated critical section
+                    code
+                }
+                Self::Bts => {
+                    let mut code = vec![0xF0, 0x0F, 0xAB, 0x04, 0x25];
+                    code.extend_from_slice(&(X as u32).to_le_bytes());
+                    code
+                }
+                Self::Btr => {
+                    let mut code = vec![0xF0, 0x0F, 0xB3, 0x04, 0x25];
+                    code.extend_from_slice(&(X as u32).to_le_bytes());
+                    code
+                }
+                Self::Cmpxchg16b => {
+                    // R8D counts successful increments. On CAS failure CMPXCHG16B refreshes
+                    // RDX:RAX, so retry recomputes the incremented replacement pair.
+                    let mut code = vec![0x41, 0xB8]; // mov r8d, K (patched by caller)
+                    code.extend_from_slice(&0u32.to_le_bytes());
+                    code.extend_from_slice(&[0x48, 0x89, 0xC3]); // mov rbx, rax
+                    code.extend_from_slice(&[0x48, 0x83, 0xC3, 0x01]); // add rbx, 1
+                    code.extend_from_slice(&[0x48, 0x89, 0xD1]); // mov rcx, rdx
+                    code.extend_from_slice(&[0x48, 0x83, 0xD1, 0x00]); // adc rcx, 0
+                    code.extend_from_slice(&[0xF0, 0x48, 0x0F, 0xC7, 0x0C, 0x25]);
+                    code.extend_from_slice(&(X as u32).to_le_bytes());
+                    code.extend_from_slice(&[0x75, 0xE6]); // jnz retry at offset 6
+                    code.extend_from_slice(&[0x48, 0x89, 0xD8]); // mov rax, rbx
+                    code.extend_from_slice(&[0x48, 0x89, 0xCA]); // mov rdx, rcx
+                    code.extend_from_slice(&[0x41, 0xFF, 0xC8]); // dec r8d
+                    code.extend_from_slice(&[0x75, 0xDB]); // jnz retry at offset 6
+                    code.push(0xF4); // expected slow boundary after the generated loop
+                    code
+                }
+            }
+        }
+    }
+
+    fn run_counter(
+        op: CounterOp,
+        cpu_count: usize,
+        operations_per_cpu: u32,
+        require_exact: bool,
+    ) -> u32 {
+        assert!(cpu_count == 2 || cpu_count == 4);
+        let mut memory = memory();
+        memory.set_execution_mode(ExecutionMode::Parallel);
+        let mut code = op.code();
+        if matches!(op, CounterOp::Cmpxchg16b) {
+            code[2..6].copy_from_slice(&operations_per_cpu.to_le_bytes());
+        }
+        for cpu in 0..cpu_count {
+            store_program(&memory, CODE_BASE + cpu as u64 * 0x1000, &code);
+        }
+
+        let bit_count = cpu_count as u32 * operations_per_cpu;
+        if matches!(op, CounterOp::Bts | CounterOp::Btr) {
+            // With interleaved ownership, each iteration's workers share bitmap words; a
+            // load/modify/store implementation can therefore lose another CPU's bit update.
+            let first_iteration_words: HashSet<u32> =
+                (0..cpu_count).map(|cpu| cpu as u32 / 32).collect();
+            assert!(cpu_count >= 2);
+            assert_eq!(first_iteration_words.len(), 1);
+        }
+        if matches!(op, CounterOp::Btr) {
+            let words = bit_count.div_ceil(32);
+            for index in 0..words {
+                memory
+                    .store_u32(address(X + (index * 4) as u64), u32::MAX, |_| {})
+                    .unwrap();
+            }
+        }
+
+        let arenas = crate::turbo::test_arena_parts(cpu_count).expect("AArch64 test arenas");
+        let paging = Long64ProbeConfig::new(CR0, PML4, CR4, EFER).unwrap();
+        let context = AccessContext {
+            mode: InstructionMode::Long64,
+            privilege: PrivilegeLevel::Ring0,
+            origin: AccessOrigin::Explicit,
+        };
+        let start = Barrier::new(cpu_count + 1);
+        let outcomes: Vec<std::sync::atomic::AtomicU64> = (0..cpu_count)
+            .map(|_| std::sync::atomic::AtomicU64::new(0))
+            .collect();
+
+        std::thread::scope(|scope| {
+            for (index, arena) in arenas.into_iter().enumerate() {
+                let start = &start;
+                let outcomes = &outcomes;
+                let memory = &memory;
+                scope.spawn(move || {
+                    let mut engine =
+                        TurboEngine::new_for_vcpu_order(index, MemoryOrder::Tso, arena)
+                            .expect("turbo engine on AArch64");
+                    engine.reset(memory);
+                    let code_address = CODE_BASE + index as u64 * 0x1000;
+                    let mut state = LongModeState {
+                        rip: code_address,
+                        rflags: 2,
+                        cr0: Some(CR0),
+                        cr3: Some(PML4),
+                        cr4: Some(CR4),
+                        cs_selector: Some(0x08),
+                        ..LongModeState::default()
+                    };
+                    state.activity = Some(CpuActivity::Running);
+                    let mut defined = ARITHMETIC_FLAGS;
+                    let mut quantum_base = 0;
+                    let mut instruction_budget = 1_000_000;
+                    let start_once = &start;
+                    start_once.wait();
+
+                    match op {
+                        CounterOp::Cmpxchg16b => {
+                            state.gpr[Register::Rax as usize] = 0;
+                            state.gpr[Register::Rdx as usize] = 0;
+                            let mut env = RunEnv {
+                                ram: memory,
+                                paging,
+                                context,
+                                engine: std::ptr::null_mut(),
+                                rdtsc: None,
+                                fast: None,
+                                irq: None,
+                                executed_at_start: 0,
+                                quantum_base: &mut quantum_base,
+                                instruction_budget: &mut instruction_budget,
+                                cpl: 0,
+                                mode: CodeMode::Supervisor,
+                                tick: None,
+                                tsc_next: None,
+                                fp: None,
+                                mmio: None,
+                                cr8: None,
+                                native_stop: None,
+                                kick_peer: None,
+                            };
+                            let outcome =
+                                engine.run(&mut env, &mut state, &mut defined, 1_000_000, false);
+                            assert_eq!(
+                                outcome.exit,
+                                crate::turbo::TurboExit::Slow,
+                                "CMPXCHG16B loop must reach its HLT boundary"
+                            );
+                            assert_eq!(
+                                state.rip,
+                                code_address + 43,
+                                "CMPXCHG16B must remain generated through all retries"
+                            );
+                            assert!(outcome.retired >= 1 + 10 * operations_per_cpu as u64);
+                            outcomes[index]
+                                .store(outcome.retired, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        CounterOp::Xchg => {
+                            for _ in 0..operations_per_cpu {
+                                state.rip = code_address;
+                                state.gpr[Register::Rax as usize] = 0;
+                                let mut env = RunEnv {
+                                    ram: memory,
+                                    paging,
+                                    context,
+                                    engine: std::ptr::null_mut(),
+                                    rdtsc: None,
+                                    fast: None,
+                                    irq: None,
+                                    executed_at_start: 0,
+                                    quantum_base: &mut quantum_base,
+                                    instruction_budget: &mut instruction_budget,
+                                    cpl: 0,
+                                    mode: CodeMode::Supervisor,
+                                    tick: None,
+                                    tsc_next: None,
+                                    fp: None,
+                                    mmio: None,
+                                    cr8: None,
+                                    native_stop: None,
+                                    kick_peer: None,
+                                };
+                                let outcome =
+                                    engine.run(&mut env, &mut state, &mut defined, 100_000, false);
+                                assert_eq!(
+                                    outcome.exit,
+                                    crate::turbo::TurboExit::Slow,
+                                    "XCHG lock body must reach its HLT boundary"
+                                );
+                                assert_eq!(
+                                    state.rip,
+                                    code_address + 35,
+                                    "XCHG and the critical section must stay generated"
+                                );
+                                assert!(
+                                    outcome.retired >= 7,
+                                    "each XCHG critical section must retire its full body"
+                                );
+                                outcomes[index].fetch_add(
+                                    outcome.retired,
+                                    std::sync::atomic::Ordering::Relaxed,
+                                );
+                            }
+                        }
+                        _ => {
+                            for iteration in 0..operations_per_cpu {
+                                state.rip = code_address;
+                                state.gpr[Register::Rax as usize] = 0;
+                                state.gpr[Register::Rbx as usize] = 0;
+                                match op {
+                                    CounterOp::Xadd => state.gpr[Register::Rax as usize] = 1,
+                                    CounterOp::Cmpxchg => {
+                                        let mut attempts = 0;
+                                        loop {
+                                            let expected = memory.load_u32(address(X)).unwrap();
+                                            state.gpr[Register::Rax as usize] = expected as u64;
+                                            state.gpr[Register::Rbx as usize] =
+                                                expected.wrapping_add(1) as u64;
+                                            state.rip = code_address;
+                                            let mut env = RunEnv {
+                                                ram: memory,
+                                                paging,
+                                                context,
+                                                engine: std::ptr::null_mut(),
+                                                rdtsc: None,
+                                                fast: None,
+                                                irq: None,
+                                                executed_at_start: 0,
+                                                quantum_base: &mut quantum_base,
+                                                instruction_budget: &mut instruction_budget,
+                                                cpl: 0,
+                                                mode: CodeMode::Supervisor,
+                                                tick: None,
+                                                tsc_next: None,
+                                                fp: None,
+                                                mmio: None,
+                                                cr8: None,
+                                                native_stop: None,
+                                                kick_peer: None,
+                                            };
+                                            let outcome = engine.run(
+                                                &mut env,
+                                                &mut state,
+                                                &mut defined,
+                                                1,
+                                                false,
+                                            );
+                                            assert_eq!(
+                                                outcome.retired, 1,
+                                                "CMPXCHG attempt must retire generated code"
+                                            );
+                                            assert_eq!(
+                                                outcome.exit,
+                                                crate::turbo::TurboExit::Budget
+                                            );
+                                            attempts += 1;
+                                            assert!(
+                                                attempts <= 10_000,
+                                                "CMPXCHG counter retry limit exceeded"
+                                            );
+                                            if state.gpr[Register::Rax as usize] == expected as u64
+                                            {
+                                                break;
+                                            }
+                                        }
+                                        outcomes[index].fetch_add(
+                                            attempts,
+                                            std::sync::atomic::Ordering::Relaxed,
+                                        );
+                                        continue;
+                                    }
+                                    CounterOp::Bts | CounterOp::Btr => {
+                                        state.gpr[Register::Rax as usize] =
+                                            (iteration * cpu_count as u32 + index as u32) as u64;
+                                    }
+                                    _ => {}
+                                }
+                                let mut env = RunEnv {
+                                    ram: memory,
+                                    paging,
+                                    context,
+                                    engine: std::ptr::null_mut(),
+                                    rdtsc: None,
+                                    fast: None,
+                                    irq: None,
+                                    executed_at_start: 0,
+                                    quantum_base: &mut quantum_base,
+                                    instruction_budget: &mut instruction_budget,
+                                    cpl: 0,
+                                    mode: CodeMode::Supervisor,
+                                    tick: None,
+                                    tsc_next: None,
+                                    fp: None,
+                                    mmio: None,
+                                    cr8: None,
+                                    native_stop: None,
+                                    kick_peer: None,
+                                };
+                                let outcome =
+                                    engine.run(&mut env, &mut state, &mut defined, 1, false);
+                                assert_eq!(
+                                    outcome.retired, 1,
+                                    "{op:?} must retire one generated instruction"
+                                );
+                                assert_eq!(outcome.exit, crate::turbo::TurboExit::Budget);
+                                outcomes[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                    }
+                });
+            }
+            start.wait();
+        });
+
+        match op {
+            CounterOp::Bts => {
+                for bit in 0..bit_count {
+                    let word = memory.load_u32(address(X + (bit / 32 * 4) as u64)).unwrap();
+                    assert_ne!(word & (1 << (bit % 32)), 0, "BTS lost bit {bit}");
+                }
+            }
+            CounterOp::Btr => {
+                for bit in 0..bit_count {
+                    let word = memory.load_u32(address(X + (bit / 32 * 4) as u64)).unwrap();
+                    assert_eq!(word & (1 << (bit % 32)), 0, "BTR retained bit {bit}");
+                }
+                for bit in bit_count..bit_count.div_ceil(32) * 32 {
+                    let word = memory.load_u32(address(X + (bit / 32 * 4) as u64)).unwrap();
+                    assert_ne!(
+                        word & (1 << (bit % 32)),
+                        0,
+                        "BTR touched an unrelated bit {bit}"
+                    );
+                }
+            }
+            CounterOp::Cmpxchg16b => {
+                if require_exact {
+                    assert_eq!(memory.load_u64(address(X)).unwrap(), bit_count as u64);
+                    assert_eq!(memory.load_u64(address(X + 8)).unwrap(), 0);
+                }
+            }
+            _ => {
+                if require_exact && !matches!(op, CounterOp::Bts | CounterOp::Btr) {
+                    assert_eq!(memory.load_u32(address(X)).unwrap(), bit_count);
+                }
+            }
+        }
+        assert!(
+            outcomes
+                .iter()
+                .all(|count| count.load(std::sync::atomic::Ordering::Relaxed) > 0)
+        );
+        memory.load_u32(address(X)).unwrap()
+    }
+
+    #[test]
+    fn generated_tso_locked_counters_have_exact_sums_on_two_and_four_threads() {
+        for cpu_count in [2, 4] {
+            for op in [
+                CounterOp::Add,
+                CounterOp::Inc,
+                CounterOp::Xadd,
+                CounterOp::Cmpxchg,
+            ] {
+                run_counter(op, cpu_count, 1_000, true);
+            }
+            for op in [
+                CounterOp::Xchg,
+                CounterOp::Bts,
+                CounterOp::Btr,
+                CounterOp::Cmpxchg16b,
+            ] {
+                run_counter(op, cpu_count, 128, true);
+            }
+        }
+    }
+
+    #[cfg(feature = "turbo-nonatomic-lock")]
+    #[test]
+    fn turbo_nonatomic_lock_sensitivity_reports_lost_counter_updates() {
+        const OPERATIONS_PER_CPU: u32 = 20_000;
+        for cpu_count in [2, 4] {
+            let expected = cpu_count as u32 * OPERATIONS_PER_CPU;
+            let actual = run_counter(CounterOp::Inc, cpu_count, OPERATIONS_PER_CPU, false);
+            eprintln!(
+                "turbo-nonatomic-lock sensitivity: cpus={cpu_count}, expected={expected}, actual={actual}, lost={}",
+                expected.saturating_sub(actual)
+            );
+            assert!(
+                actual < expected,
+                "non-atomic generated LOCK INC should lose updates with {cpu_count} vCPUs: expected {expected}, actual {actual}"
+            );
+        }
+    }
+
+    #[test]
+    fn iriw_mapping_rejects_the_forbidden_fixture_outcome() {
+        let mut registers = [[0; 4]; 4];
+        registers[2][0] = 1; // cpu2.eax reads x = 1
+        registers[2][1] = 0; // cpu2.ebx reads y = 0
+        registers[3][2] = 1; // cpu3.ecx reads y = 1
+        registers[3][3] = 0; // cpu3.edx reads x = 0
+        let outcome = iriw_outcome(&registers, 1, 1);
+        assert_eq!(outcome, [1, 0, 1, 0, 1, 1]);
+
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/guest/stage6/litmus/iriw.json"
+        )))
+        .unwrap();
+        let allowed = fixture["outcomes"]["x86_tso"]["values"].as_array().unwrap();
+        assert!(!allowed.iter().any(|row| row == &serde_json::json!(outcome)));
+    }
+
+    #[test]
+    fn generated_rep_movs_message_passing_obeys_tso() {
+        const SOURCE: u64 = XMC_DATA + 0x100;
+        const DATA: u64 = XMC_DATA + 0x200;
+        // Keep the independently published flag on another page/cache line. Otherwise host cache
+        // coalescing can hide the weak store-store edge even when the injected REP element is relaxed.
+        const FLAG: u64 = XMC_DATA + 0x2000;
+        const READY: u64 = XMC_DATA + 0x3000;
+        const RESULT: u64 = DATA + 8;
+        const PAYLOAD: u32 = 0x1234_abcd;
+        const NOT_RUN: u32 = u32::MAX;
+        let rounds = if cfg!(feature = "turbo-no-rep-fence") {
+            100_000
+        } else {
+            10_000
+        };
+
+        let mut memory = memory();
+        memory.set_execution_mode(ExecutionMode::Parallel);
+        memory.store_u32(address(SOURCE), 1, |_| {}).unwrap();
+
+        // The generated scalar store publishes DATA before one REP MOVSD publishes FLAG from
+        // SOURCE. This is store-store message passing under x86 TSO. Keeping the flag store inside
+        // REP ensures the diagnostic mutation's relaxed REP element has no release/acquire pair
+        // to mask removal of the helper's pre-REP fence.
+        let mut writer = Vec::new();
+        let wait_for_reader = writer.len();
+        writer.extend(load_eax_abs(READY));
+        writer.extend_from_slice(&[0x85, 0xC0]); // test eax, eax
+        let writer_retry = emit_jcc32(&mut writer, 4); // jz until the reader is polling FLAG
+        writer.extend(store_imm(DATA, PAYLOAD));
+        writer.extend_from_slice(&[0xF3, 0xA5, 0xF4]); // rep movsd; hlt
+        patch_rel32(&mut writer, writer_retry, wait_for_reader);
+        store_program(&memory, CODE_BASE, &writer);
+        let reader_code = CODE_BASE + 0x1000;
+        let mut reader = store_imm(READY, 1);
+        let wait_for_flag = reader.len();
+        reader.extend(load_eax_abs(FLAG));
+        reader.extend_from_slice(&[0x85, 0xC0]); // test eax, eax
+        let retry = emit_jcc32(&mut reader, 4); // jz wait_for_flag
+        reader.extend(load_eax_abs(DATA));
+        reader.extend(store_eax_abs(RESULT));
+        reader.push(0xF4); // hlt
+        patch_rel32(&mut reader, retry, wait_for_flag);
+        store_program(&memory, reader_code, &reader);
+
+        let arenas = crate::turbo::test_arena_parts(2).expect("AArch64 test arenas");
+        let start = Barrier::new(3);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let mut start_txs = Vec::with_capacity(2);
+        let mut start_rxs = Vec::with_capacity(2);
+        for _ in 0..2 {
+            let (tx, rx) = std::sync::mpsc::channel();
+            start_txs.push(tx);
+            start_rxs.push(rx);
+        }
+        let stops = [
+            std::sync::Arc::new(AtomicU8::new(0)),
+            std::sync::Arc::new(AtomicU8::new(0)),
+        ];
+
+        let (forbidden, first_forbidden, warmup_result, rep_calls) = std::thread::scope(|scope| {
+            let mut workers = Vec::with_capacity(2);
+            for (cpu, (arena, start_rx)) in arenas.into_iter().zip(start_rxs).enumerate() {
+                let memory = &memory;
+                let start = &start;
+                let done_tx = done_tx.clone();
+                let stop = stops[cpu].clone();
+                workers.push(scope.spawn(move || {
+                    let mut engine = TurboEngine::new_for_vcpu_order(cpu, MemoryOrder::Tso, arena)
+                        .expect("turbo engine on AArch64");
+                    engine.reset(memory);
+                    let code = if cpu == 0 { CODE_BASE } else { reader_code };
+                    let mut state = long_state(code);
+                    if cpu == 0 {
+                        state.gpr[Register::Rsi as usize] = SOURCE;
+                        state.gpr[Register::Rdi as usize] = FLAG;
+                        state.gpr[Register::Rcx as usize] = 1;
+                    }
+                    while let Ok(round) = start_rx.recv() {
+                        start.wait();
+                        state.rip = code;
+                        state.activity = Some(CpuActivity::Running);
+                        if cpu == 0 {
+                            state.gpr[Register::Rsi as usize] = SOURCE;
+                            state.gpr[Register::Rdi as usize] = FLAG;
+                            state.gpr[Register::Rcx as usize] = 1;
+                        }
+                        let outcome =
+                            run_generated(&mut engine, memory, &mut state, u64::MAX, Some(&stop));
+                        done_tx
+                            .send((cpu, round, outcome.retired))
+                            .expect("MP test coordinator remains connected");
+                    }
+                    (
+                        cpu,
+                        engine.stats.rep_calls,
+                        engine.stats.rep_pages,
+                        engine.stats.compiled_blocks,
+                    )
+                }));
+            }
+
+            let mut forbidden = 0usize;
+            let mut first_forbidden = None;
+            let mut warmup_result = None;
+            for pass in 0..=rounds {
+                // These harness resets happen before the start rendezvous. No host synchronization
+                // occurs between guest REP stores, the reader's flag/data loads, or its result
+                // store, so the harness cannot impose the outcome being tested.
+                memory.store_u32(address(DATA), 0, |_| {}).unwrap();
+                memory.store_u32(address(FLAG), 0, |_| {}).unwrap();
+                memory.store_u32(address(READY), 0, |_| {}).unwrap();
+                memory.store_u32(address(RESULT), NOT_RUN, |_| {}).unwrap();
+                for tx in &start_txs {
+                    tx.send(pass).expect("REP worker remains connected");
+                }
+                start.wait();
+
+                let mut seen = [false; 2];
+                for _ in 0..2 {
+                    let (cpu, completed_pass, retired) =
+                        match done_rx.recv_timeout(Duration::from_secs(5)) {
+                            Ok(done) => done,
+                            Err(error) => {
+                                for stop in &stops {
+                                    stop.store(1, std::sync::atomic::Ordering::Release);
+                                }
+                                drop(start_txs);
+                                panic!("generated REP MP run timed out at pass {pass}: {error}");
+                            }
+                        };
+                    assert!(!seen[cpu], "worker {cpu} reported pass {pass} twice");
+                    assert_eq!(completed_pass, pass);
+                    assert!(retired > 0, "worker {cpu} made no generated progress");
+                    seen[cpu] = true;
+                }
+
+                let result = memory.load_u32(address(RESULT)).unwrap();
+                assert_ne!(result, NOT_RUN, "reader did not observe the published flag");
+                if pass == 0 {
+                    // This concurrent first pass compiles and fills both generated paths. Its
+                    // outcome is diagnostic only and excluded from the measured rounds below.
+                    warmup_result = Some(result);
+                } else if result == 0 {
+                    forbidden += 1;
+                    first_forbidden.get_or_insert(pass - 1);
+                } else {
+                    assert_eq!(result, PAYLOAD, "unexpected REP message-passing value");
+                }
+            }
+            drop(start_txs);
+            let stats: Vec<_> = workers
+                .into_iter()
+                .map(|worker| worker.join().expect("REP worker did not panic"))
+                .collect();
+            let writer_stats = stats.iter().find(|(cpu, _, _, _)| *cpu == 0).unwrap();
+            let reader_stats = stats.iter().find(|(cpu, _, _, _)| *cpu == 1).unwrap();
+            assert_eq!(
+                writer_stats.1,
+                (rounds + 1) as u64,
+                "REP must use generated helper on every pass"
+            );
+            assert_eq!(
+                writer_stats.2,
+                2 * (rounds + 1) as u64,
+                "REP helper must prevalidate its source and destination walks on every pass"
+            );
+            assert!(writer_stats.3 > 0, "writer generated path must be compiled");
+            assert!(reader_stats.3 > 0, "reader generated path must be compiled");
+            (forbidden, first_forbidden, warmup_result, writer_stats.1)
+        });
+
+        eprintln!(
+            "generated REP MOVSD MP{}: forbidden={forbidden}/{rounds}, first={first_forbidden:?}, warmup={warmup_result:?}, rep_helper_calls={rep_calls}; reader was guest-ready before publication, and no host synchronization occurred between publication and data observation",
+            if cfg!(feature = "turbo-no-rep-fence") {
+                " turbo-no-rep-fence sensitivity"
+            } else {
+                ""
+            }
+        );
+        if cfg!(feature = "turbo-no-rep-fence") {
+            if forbidden == 0 {
+                eprintln!("sensitivity fallback: no forbidden outcome observed in {rounds} rounds");
+            }
+        } else {
+            assert_eq!(
+                forbidden, 0,
+                "REP message passing produced forbidden flag=1/data=0 at pass {first_forbidden:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn generated_native_stop_kick_is_bounded_and_budget_control_is_finite() {
+        const READY: u64 = XMC_DATA + 0x180;
+        const ITERATIONS: u64 = XMC_DATA + 0x184;
+        const LOOP_RIP: u64 = CODE_BASE + 0x100;
+        const KICK_LIMIT_NS: u64 = 1_000_000;
+        const CONTROL_BUDGET: u64 = 64;
+        const CALIBRATION_BUDGET_CEILING: u64 = 64_000_000;
+        const CALIBRATION_MIN: Duration = Duration::from_millis(20);
+
+        let mut memory = memory();
+        memory.set_execution_mode(ExecutionMode::Parallel);
+        let mut entry_code = store_imm(READY, 1);
+        let branch_to_loop = emit_jmp32(&mut entry_code);
+        patch_rel32(
+            &mut entry_code,
+            branch_to_loop,
+            (LOOP_RIP - CODE_BASE) as usize,
+        );
+        store_program(&memory, CODE_BASE, &entry_code);
+        let mut loop_code = inc(ITERATIONS).to_vec();
+        let backedge = emit_jmp32(&mut loop_code);
+        patch_rel32(&mut loop_code, backedge, 0);
+        store_program(&memory, LOOP_RIP, &loop_code);
+
+        let arena = crate::turbo::test_arena_parts(1)
+            .expect("AArch64 test arena")
+            .pop()
+            .unwrap();
+        let mut engine =
+            TurboEngine::new_for_vcpu_order(0, MemoryOrder::Tso, arena).expect("turbo engine");
+        engine.reset(&memory);
+        let stop = std::sync::Arc::new(AtomicU8::new(0));
+        let exit_ns = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let clock = std::time::Instant::now();
+
+        // A three-instruction warm run compiles the branch target as well as the READY/JMP entry
+        // block. The loop counter confirms that the timed kick begins after generated progress in
+        // the warmed target block.
+        memory.store_u32(address(READY), 0, |_| {}).unwrap();
+        memory.store_u32(address(ITERATIONS), 0, |_| {}).unwrap();
+        let mut warm_state = long_state(CODE_BASE);
+        let warm = run_generated(&mut engine, &memory, &mut warm_state, 3, None);
+        assert_eq!(warm.exit, crate::turbo::TurboExit::Budget);
+        assert_eq!(warm.retired, 3);
+        assert!(
+            engine.stats.compiled_blocks >= 2,
+            "entry and loop target must be compiled"
+        );
+
+        // Calibrate a finite no-stop run to last at least 20 ms. If STOP is missed, this budget
+        // still guarantees that the scoped worker exits instead of holding the test indefinitely.
+        let mut calibration_budget = 100_000;
+        let calibration_elapsed = loop {
+            let mut state = long_state(CODE_BASE);
+            let started = std::time::Instant::now();
+            let outcome = run_generated(&mut engine, &memory, &mut state, calibration_budget, None);
+            let elapsed = started.elapsed();
+            assert_eq!(outcome.exit, crate::turbo::TurboExit::Budget);
+            assert_eq!(outcome.retired, calibration_budget);
+            if elapsed >= CALIBRATION_MIN {
+                break elapsed;
+            }
+            calibration_budget = calibration_budget
+                .checked_mul(2)
+                .filter(|next| *next <= CALIBRATION_BUDGET_CEILING)
+                .expect("generated loop calibration must exceed 20 ms below its finite cap");
+        };
+        let compiled_before_kick = engine.stats.compiled_blocks;
+        assert_eq!(
+            compiled_before_kick, 2,
+            "calibration must reuse warmed blocks"
+        );
+        memory.store_u32(address(READY), 0, |_| {}).unwrap();
+        memory.store_u32(address(ITERATIONS), 0, |_| {}).unwrap();
+        memory.store_u32(address(READY), 0, |_| {}).unwrap();
+
+        let (control, kicked) = std::thread::scope(|scope| {
+            let memory_ref = &memory;
+            let worker_stop = stop.clone();
+            let worker_exit_ns = exit_ns.clone();
+            let worker_finished = finished.clone();
+            let worker = scope.spawn(move || {
+                let mut state = long_state(CODE_BASE);
+                let kicked = run_generated(
+                    &mut engine,
+                    memory_ref,
+                    &mut state,
+                    calibration_budget,
+                    Some(&worker_stop),
+                );
+                let exit_timestamp_ns = clock.elapsed().as_nanos() as u64;
+                let iterations_at_kick_exit = memory_ref.load_u32(address(ITERATIONS)).unwrap();
+                worker_exit_ns.store(exit_timestamp_ns, std::sync::atomic::Ordering::Relaxed);
+                worker_finished.store(true, std::sync::atomic::Ordering::Release);
+
+                // A finite-budget run with no native-stop pointer is the control: it must exit by
+                // budget even though the separate kick byte remains set.
+                state.rip = CODE_BASE;
+                state.activity = Some(CpuActivity::Running);
+                let control =
+                    run_generated(&mut engine, memory_ref, &mut state, CONTROL_BUDGET, None);
+                (
+                    control,
+                    kicked,
+                    engine.stats.compiled_blocks,
+                    iterations_at_kick_exit,
+                )
+            });
+
+            let ready_deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while memory.load_u32(address(READY)).unwrap() == 0 {
+                assert!(
+                    std::time::Instant::now() < ready_deadline,
+                    "generated peer did not enter its prewarmed loop"
+                );
+                std::hint::spin_loop();
+            }
+            let progress_deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while memory.load_u32(address(ITERATIONS)).unwrap() < 100 {
+                assert!(
+                    !finished.load(std::sync::atomic::Ordering::Acquire)
+                        && std::time::Instant::now() < progress_deadline,
+                    "finite generated run stopped before reaching target-loop progress"
+                );
+                std::hint::spin_loop();
+            }
+            assert!(
+                !finished.load(std::sync::atomic::Ordering::Acquire),
+                "finite generated run exhausted before STOP was requested"
+            );
+
+            let measured_start_ns = clock.elapsed().as_nanos() as u64;
+            stop.store(1, std::sync::atomic::Ordering::Release);
+            while !finished.load(std::sync::atomic::Ordering::Acquire) {
+                assert!(
+                    clock
+                        .elapsed()
+                        .as_nanos()
+                        .saturating_sub(u128::from(measured_start_ns))
+                        < Duration::from_secs(2).as_nanos(),
+                    "generated self-loop did not observe the remote STOP byte"
+                );
+                std::hint::spin_loop();
+            }
+            let elapsed_ns = exit_ns
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .saturating_sub(measured_start_ns);
+            let (control, kicked, compiled_blocks, iterations_at_kick_exit) =
+                worker.join().expect("kick worker did not panic");
+            assert_eq!(
+                compiled_blocks, compiled_before_kick,
+                "kick and no-byte control must not compile cold blocks"
+            );
+            assert_eq!(kicked.exit, crate::turbo::TurboExit::Kick);
+            assert!(
+                kicked.retired > 2,
+                "kick must interrupt after target-loop progress"
+            );
+            assert_eq!(control.exit, crate::turbo::TurboExit::Budget);
+            assert_eq!(control.retired, CONTROL_BUDGET);
+            assert!(
+                elapsed_ns <= KICK_LIMIT_NS,
+                "generated remote kick took {elapsed_ns} ns, over the {KICK_LIMIT_NS} ns gate"
+            );
+            eprintln!(
+                "generated native STOP kick: {elapsed_ns} ns after {} loop increments; finite no-byte calibration={} budget/{} ns, control retired {}",
+                iterations_at_kick_exit,
+                calibration_budget,
+                calibration_elapsed.as_nanos(),
+                control.retired,
+            );
+            (control, kicked)
+        });
+        assert_eq!(control.exit, crate::turbo::TurboExit::Budget);
+        assert_eq!(kicked.exit, crate::turbo::TurboExit::Kick);
+    }
+}
+
 fn engine(machine: &Machine, index: usize) -> Box<TurboEngine> {
     let mut engine =
         TurboEngine::new_for_vcpu(index, super::super::test_arena().expect("test arena"))
@@ -186,6 +2757,8 @@ fn sibling_pte_write_is_observed_at_the_owners_invlpg_boundary() {
         fp: None,
         mmio: None,
         cr8: None,
+        native_stop: None,
+        kick_peer: None,
     };
     let _outcome = engine_a.run(&mut env, &mut state, &mut defined, 20, false);
     assert_eq!(
@@ -234,7 +2807,30 @@ fn new_watch_revokes_a_sibling_write_tlb_before_its_next_store() {
         false,
     )
     .expect("write translation");
-    engine_b.fill_fast(machine.bus.physical_memory(), DATA_PTR, &walk, true);
+    let mut quantum_base = 0;
+    let mut instruction_budget = 1;
+    let mut fill_env = super::super::RunEnv {
+        ram: machine.bus.physical_memory(),
+        paging,
+        context: context(),
+        engine: std::ptr::null_mut(),
+        rdtsc: None,
+        fast: None,
+        irq: None,
+        executed_at_start: 0,
+        quantum_base: &mut quantum_base,
+        instruction_budget: &mut instruction_budget,
+        cpl: 0,
+        mode: super::super::CodeMode::Supervisor,
+        tick: None,
+        tsc_next: None,
+        fp: None,
+        mmio: None,
+        cr8: None,
+        native_stop: None,
+        kick_peer: None,
+    };
+    engine_b.fill_fast(&mut fill_env, DATA_PTR, &walk, true);
     assert!(
         super::super::view_host(
             engine_b.tlbs(),

@@ -111,6 +111,7 @@ impl AtomicOrder {
 pub enum BarrierOption {
     Ish,
     IshLd,
+    IshSt,
 }
 
 impl BarrierOption {
@@ -118,6 +119,7 @@ impl BarrierOption {
         match self {
             Self::Ish => 0b1011,
             Self::IshLd => 0b1001,
+            Self::IshSt => 0b1010,
         }
     }
 }
@@ -175,6 +177,14 @@ pub enum EncodeError {
     },
     DuplicateLoadPairRegister {
         register: u8,
+    },
+    ExclusiveStoreStatusOverlapsOperand {
+        status: u8,
+        operand: u8,
+    },
+    ExclusiveStoreStatusOverlapsBase {
+        status: u8,
+        base: u8,
     },
     InvalidLabel(Label),
     ForeignLabel(Label),
@@ -609,6 +619,18 @@ impl Encoder {
         );
     }
 
+    /// `LDAPR{B,H,W,X}` (FEAT_LRCPC): RCpc load-acquire used by the TSO
+    /// lowering. The register class is `Wt` for byte/half/word and `Xt` for
+    /// dword, matching [`Encoder::ldar`].
+    pub fn ldapr(&mut self, width: AccessWidth, rt: XRegOrZero, base: AddressBase) {
+        self.emit(
+            0x38BF_C000
+                | (width.size_bits() << 30)
+                | (u32::from(base.number()) << 5)
+                | u32::from(rt.number()),
+        );
+    }
+
     /// `LDADD{,A}{,L}{B,H,}` (FEAT_LSE, S6-41): `rt = [base]; [base] += rs`
     /// as one atomic operation. `rt` is never the zero register: with
     /// `Relaxed` or release-only forms that encoding is the `STADD` alias,
@@ -684,6 +706,69 @@ impl Encoder {
         base: AddressBase,
     ) {
         self.emit_lse_rmw(0x3820_1000, width, order, rs.number(), rt.0, base);
+    }
+
+    /// `LDEOR{,A}{,L}{B,H,}` (FEAT_LSE): `rt = [base]; [base] ^= rs` as one
+    /// atomic operation (`LOCK XOR` and `LOCK BTC`).
+    pub fn ldeor(
+        &mut self,
+        width: AccessWidth,
+        order: AtomicOrder,
+        rs: XRegOrZero,
+        rt: XReg,
+        base: AddressBase,
+    ) {
+        self.emit_lse_rmw(0x3820_2000, width, order, rs.number(), rt.0, base);
+    }
+
+    /// `LDAXP Xt, Xt2, [Xn]`, the acquire-exclusive pair load used by the
+    /// LL/SC implementation of CMPXCHG16B.
+    pub fn ldaxp(&mut self, rt: XReg, rt2: XReg, base: AddressBase) -> Result<(), EncodeError> {
+        if rt == rt2 {
+            return Err(EncodeError::DuplicateLoadPairRegister { register: rt.0 });
+        }
+        self.emit(
+            0xC87F_8000
+                | (u32::from(rt2.0) << 10)
+                | (u32::from(base.number()) << 5)
+                | u32::from(rt.0),
+        );
+        Ok(())
+    }
+
+    /// `STLXP Ws, Xt, Xt2, [Xn]`, the release-exclusive pair store used by
+    /// the LL/SC implementation of CMPXCHG16B.
+    pub fn stlxp(
+        &mut self,
+        status: WReg,
+        rt: XReg,
+        rt2: XReg,
+        base: AddressBase,
+    ) -> Result<(), EncodeError> {
+        for operand in [rt.0, rt2.0] {
+            if status.0 == operand {
+                return Err(EncodeError::ExclusiveStoreStatusOverlapsOperand {
+                    status: status.0,
+                    operand,
+                });
+            }
+        }
+        if let AddressBase::Reg(base) = base {
+            if status.0 == base.0 {
+                return Err(EncodeError::ExclusiveStoreStatusOverlapsBase {
+                    status: status.0,
+                    base: base.0,
+                });
+            }
+        }
+        self.emit(
+            0xC820_8000
+                | (u32::from(status.0) << 16)
+                | (u32::from(rt2.0) << 10)
+                | (u32::from(base.number()) << 5)
+                | u32::from(rt.0),
+        );
+        Ok(())
     }
 
     /// `DMB <option>` (S6-41), the inner-shareable barriers of the fence norm.
@@ -1334,6 +1419,78 @@ mod tests {
                 0xd503_39bf, // DMB ISH, DMB ISHLD
             ]
         );
+    }
+
+    #[test]
+    fn m1c_a64_memory_order_and_llsc_forms_match_local_apple_clang_fixture() {
+        // Fixture assembled with Apple clang 21.0.0:
+        // clang -target arm64-apple-macosx15.0 -march=armv8.4-a -c
+        // LDAPR, LDEORAL, LDAXP, STLXP and DMB ISHST encodings are compared
+        // with the words read from the resulting Mach-O object.
+        use AccessWidth::{Byte, Dword, Half, Word};
+        use AtomicOrder::AcquireRelease as Al;
+        let mut e = Encoder::new();
+        let base = AddressBase::Reg(x(22));
+        let r = |n: u8| XRegOrZero::Reg(x(n));
+        for width in [Byte, Half, Word, Dword] {
+            e.ldapr(width, r(9), base);
+        }
+        for width in [Byte, Half, Word, Dword] {
+            e.ldeor(width, Al, r(11), x(10), AddressBase::Reg(x(12)));
+        }
+        e.ldaxp(x(9), x(10), AddressBase::Reg(x(12))).unwrap();
+        e.stlxp(WReg::new(13).unwrap(), x(9), x(10), AddressBase::Reg(x(12)))
+            .unwrap();
+        e.dmb(BarrierOption::IshSt);
+        assert_eq!(
+            e.finish().unwrap().words(),
+            &[
+                0x38bf_c2c9,
+                0x78bf_c2c9,
+                0xb8bf_c2c9,
+                0xf8bf_c2c9, // LDAPR{B,H,W,X}
+                0x38eb_218a,
+                0x78eb_218a,
+                0xb8eb_218a,
+                0xf8eb_218a, // LDEORAL*
+                0xc87f_a989, // LDAXP
+                0xc82d_a989, // STLXP
+                0xd503_3abf, // DMB ISHST
+            ]
+        );
+    }
+
+    #[test]
+    fn exclusive_pair_forms_reject_invalid_register_overlap_before_emitting() {
+        let mut e = Encoder::new();
+        assert_eq!(
+            e.ldaxp(x(9), x(9), AddressBase::Reg(x(12))),
+            Err(EncodeError::DuplicateLoadPairRegister { register: 9 })
+        );
+        assert_eq!(e.position(), 0);
+
+        let status = WReg::new(9).unwrap();
+        assert_eq!(
+            e.stlxp(status, x(9), x(10), AddressBase::Reg(x(12))),
+            Err(EncodeError::ExclusiveStoreStatusOverlapsOperand {
+                status: 9,
+                operand: 9,
+            })
+        );
+        assert_eq!(e.position(), 0);
+        assert_eq!(
+            e.stlxp(status, x(10), x(9), AddressBase::Reg(x(12))),
+            Err(EncodeError::ExclusiveStoreStatusOverlapsOperand {
+                status: 9,
+                operand: 9,
+            })
+        );
+        assert_eq!(e.position(), 0);
+        assert_eq!(
+            e.stlxp(status, x(10), x(11), AddressBase::Reg(x(9))),
+            Err(EncodeError::ExclusiveStoreStatusOverlapsBase { status: 9, base: 9 })
+        );
+        assert_eq!(e.position(), 0);
     }
 
     #[test]
