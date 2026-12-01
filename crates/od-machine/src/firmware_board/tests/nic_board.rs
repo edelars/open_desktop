@@ -2,8 +2,9 @@
 //! function, registers, the run loop that services the rings, board reset.
 
 use super::*;
-use crate::nic_e1000::{NIC_PCI_BAR_BASE, NIC_PCI_BAR_BYTES, NIC_PCI_SLOT};
-use crate::{BusAccessError, Dropped, NetBackend, NetCounters, NicConfig};
+use crate::bus::NicPioMappingStatus;
+use crate::nic_e1000::{NIC_PCI_BAR_BASE, NIC_PCI_BAR_BYTES, NIC_PCI_IO_BAR_BASE, NIC_PCI_SLOT};
+use crate::{BusAccessError, Dropped, NetBackend, NetCounters, NicConfig, PortAddress};
 use std::sync::{Arc, Mutex};
 
 const GUEST_MAC: [u8; 6] = [0x02, 0x4F, 0x44, 0x00, 0x00, 0x10];
@@ -156,6 +157,59 @@ fn queue_frame(board: &mut LoadedFirmwareBoard, frame: &[u8]) {
 #[test]
 fn the_default_board_has_no_nic() {
     assert_eq!(FirmwareBoardConfig::default().nic, None);
+}
+
+#[test]
+fn nic_io_bar_is_opt_in_and_relocation_collision_preserves_com1() {
+    let mut board = loaded(&nic_config());
+    let nic_port = PortAddress::new(NIC_PCI_IO_BAR_BASE as u16);
+    assert_eq!(
+        board.bus_mut().read_port(nic_port, AccessWidth::Dword),
+        Err(BusAccessError::UnmappedPort(nic_port)),
+        "Command.IO starts clear"
+    );
+
+    write(&mut board, cfg(4), 1);
+    board.apply_pending_nic_pci_update();
+    assert_eq!(
+        board.bus_mut().read_port(nic_port, AccessWidth::Dword),
+        Ok(0)
+    );
+    assert_eq!(
+        board.bus_mut().nic_pio_mapping_status(),
+        NicPioMappingStatus::Enabled
+    );
+
+    write(
+        &mut board,
+        cfg(0x18),
+        u64::from(UartPortSpec::COM1.base_port),
+    );
+    board.apply_pending_nic_pci_update();
+    assert_eq!(
+        board.bus_mut().nic_pio_mapping_status(),
+        NicPioMappingStatus::Conflict
+    );
+    assert_eq!(
+        board.bus_mut().read_port(
+            PortAddress::new(UartPortSpec::COM1.base_port),
+            AccessWidth::Byte
+        ),
+        Ok(0),
+        "the existing COM1 device continues to own its ports"
+    );
+    assert_eq!(
+        board.bus_mut().read_port(nic_port, AccessWidth::Dword),
+        Err(BusAccessError::UnmappedPort(nic_port)),
+        "the old NIC alias is removed after BAR relocation"
+    );
+
+    let mut no_nic = loaded(&board_without_nic_config());
+    assert_eq!(
+        no_nic.bus_mut().read_port(nic_port, AccessWidth::Dword),
+        Err(BusAccessError::UnmappedPort(nic_port)),
+        "the default board has no NIC PIO binding"
+    );
 }
 
 #[test]
@@ -467,10 +521,26 @@ fn board_reset_returns_the_nic_and_its_pci_function_to_the_power_on_state() {
         .attach_backend(Box::new(wire.clone()))
         .unwrap();
     program_rings(&mut board);
+    write(&mut board, cfg(4), 0x7);
+    board.apply_pending_nic_pci_update();
+    let nic_port = PortAddress::new(NIC_PCI_IO_BAR_BASE as u16);
+    assert_eq!(
+        board.bus_mut().read_port(nic_port, AccessWidth::Dword),
+        Ok(0)
+    );
     write(&mut board, bar(0xD0), 1);
     board.platform_reset(PlatformResetKind::Warm).unwrap();
     assert_eq!(read(&mut board, cfg(4)) & 0xFFFF, 0);
     assert_eq!(read(&mut board, cfg(0x10)), NIC_PCI_BAR_BASE);
+    assert_eq!(
+        read(&mut board, cfg(0x18)),
+        u64::from(NIC_PCI_IO_BAR_BASE | 1)
+    );
+    assert_eq!(
+        board.bus_mut().read_port(nic_port, AccessWidth::Dword),
+        Err(BusAccessError::UnmappedPort(nic_port)),
+        "platform reset removes the active I/O decode"
+    );
     assert_eq!(read(&mut board, bar(0)), 0xFFFF_FFFF);
     write(&mut board, cfg(4), 0x6);
     for (register, name) in [
@@ -513,6 +583,32 @@ fn firmware_code_enumerates_the_function_through_the_ecam_window() {
         get(&mut board, 0x0300_0004, 4),
         0x0200_0002u32.to_le_bytes(),
         "class 020000, revision 2"
+    );
+}
+
+#[test]
+fn guest_io_enable_is_applied_before_the_next_pio_instruction() {
+    // The guest enables Command.IO through ECAM and reads IOADDR in the next instruction. The
+    // config write ends the quantum so the board can publish BAR2 before the guest's IN instruction.
+    let function = (PCI_ECAM_DESCRIPTOR.base + (u64::from(NIC_PCI_SLOT) << 15)) as u32;
+    let mut code = vec![0xBF];
+    code.extend(function.to_le_bytes());
+    code.extend([0x66, 0xC7, 0x47, 0x04, 0x01, 0x00]); // mov word [rdi + 4], Command.IO
+    code.push(0xBA); // mov edx, BAR2 base
+    code.extend(NIC_PCI_IO_BAR_BASE.to_le_bytes());
+    code.extend([0xEC, 0x88, 0x04, 0x25, 0, 0, 0, 0x03, 0xF4]); // in al,dx; store; hlt
+    let mut board = load_firmware_image(&test_image(&code, &[]), &nic_config()).unwrap();
+    let report = board.run_boot(1000).unwrap();
+    assert!(matches!(report.exit, PagedProbeExit::Halted), "{report:?}");
+    assert_eq!(read(&mut board, cfg(4)) & 1, 1);
+    assert_eq!(
+        get(&mut board, 0x0300_0000, 1),
+        [0],
+        "the guest's immediate PIO read reached BAR2 after Command.IO changed"
+    );
+    assert_eq!(
+        board.bus_mut().nic_pio_mapping_status(),
+        NicPioMappingStatus::Enabled
     );
 }
 

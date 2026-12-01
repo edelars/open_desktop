@@ -249,10 +249,21 @@ pub struct PortRegionBinding {
     pub device_index: usize,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum NicPioMappingStatus {
+    Unconfigured,
+    Disabled,
+    Enabled,
+    InvalidBase,
+    Conflict,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BusBuildError {
     InvalidPortRange,
     OverlappingPortRanges(PortRange, PortRange),
+    PortAllocationFailed,
+    NicPioSlotAlreadyRegistered,
     InvalidDeviceIndex(usize),
     InvalidMmioBinding(GuestPhysicalAddress),
     MissingMmioBinding(GuestPhysicalAddress),
@@ -311,6 +322,11 @@ pub struct MachineBus {
     /// `set_step_windows` and the firmware device apertures. `None` for every other board.
     firmware_set_windows: Option<Vec<crate::page_walk::MmioWindow>>,
     ports: Vec<PortRegionBinding>,
+    /// The opt-in NIC's one relocatable I/O BAR binding. Its active range also lives in `ports`
+    /// so normal PIO dispatch does not perform a separate PCI decode lookup per access.
+    nic_pio_device: Option<usize>,
+    nic_pio_binding: Option<PortRegionBinding>,
+    nic_pio_status: NicPioMappingStatus,
     /// PERF-04: how many times a guest instruction reached a device through the set-step
     /// dispatch (a port in or out, an MMIO read or write). It lives in a shared cell, like
     /// `rdtsc_tick`, so the `stop` predicate of a run loop reads it without borrowing the bus. A
@@ -391,6 +407,83 @@ pub enum TrackedCodePatchError {
 }
 
 impl MachineBus {
+    pub(crate) fn register_nic_pio_slot(
+        &mut self,
+        device_index: usize,
+    ) -> Result<(), BusBuildError> {
+        if device_index >= exclusive_devices(&mut self.devices).len() {
+            return Err(BusBuildError::InvalidDeviceIndex(device_index));
+        }
+        if self.nic_pio_device.is_some() {
+            return Err(BusBuildError::NicPioSlotAlreadyRegistered);
+        }
+        self.ports
+            .try_reserve(1)
+            .map_err(|_| BusBuildError::PortAllocationFailed)?;
+        self.nic_pio_device = Some(device_index);
+        self.nic_pio_status = NicPioMappingStatus::Disabled;
+        Ok(())
+    }
+
+    pub(crate) fn update_nic_pio_binding(
+        &mut self,
+        io_bar2_base: u32,
+        decode_enabled: bool,
+    ) -> NicPioMappingStatus {
+        let Some(device_index) = self.nic_pio_device else {
+            return NicPioMappingStatus::Unconfigured;
+        };
+        if let Some(previous) = self.nic_pio_binding.take() {
+            if let Some(index) = self.ports.iter().position(|binding| *binding == previous) {
+                self.ports.remove(index);
+            }
+        }
+        if !decode_enabled || io_bar2_base == 0 {
+            self.nic_pio_status = NicPioMappingStatus::Disabled;
+            return self.nic_pio_status;
+        }
+        if io_bar2_base > u32::from(u16::MAX) - 7 || io_bar2_base & 7 != 0 {
+            self.nic_pio_status = NicPioMappingStatus::InvalidBase;
+            return self.nic_pio_status;
+        }
+        let range = match PortRange::new(
+            PortAddress::new(io_bar2_base as u16),
+            crate::nic_e1000::NIC_PCI_IO_BAR_BYTES,
+        ) {
+            Ok(range) => range,
+            Err(_) => {
+                self.nic_pio_status = NicPioMappingStatus::InvalidBase;
+                return self.nic_pio_status;
+            }
+        };
+        let overlaps_existing = self.ports.iter().any(|binding| {
+            u32::from(range.start.0) < binding.range.end()
+                && u32::from(binding.range.start.0) < range.end()
+        });
+        if overlaps_existing {
+            self.nic_pio_status = NicPioMappingStatus::Conflict;
+            return self.nic_pio_status;
+        }
+        let binding = PortRegionBinding {
+            range,
+            device_index,
+        };
+        let index = self
+            .ports
+            .iter()
+            .position(|existing| existing.range.start > range.start)
+            .unwrap_or(self.ports.len());
+        self.ports.insert(index, binding);
+        self.nic_pio_binding = Some(binding);
+        self.nic_pio_status = NicPioMappingStatus::Enabled;
+        self.nic_pio_status
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn nic_pio_mapping_status(&self) -> NicPioMappingStatus {
+        self.nic_pio_status
+    }
+
     /// PERF-04: the shared cell of the guest device-access count (see the field).
     pub(crate) fn device_access_counter(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.device_accesses)
@@ -2045,6 +2138,9 @@ impl MachineBus {
             set_step_windows: SET_STEP_WINDOWS.to_vec(),
             firmware_set_windows: None,
             ports,
+            nic_pio_device: None,
+            nic_pio_binding: None,
+            nic_pio_status: NicPioMappingStatus::Unconfigured,
             device_accesses: Arc::new(AtomicU64::new(0)),
             device_errors: None,
             msr_gp_journal: None,

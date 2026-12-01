@@ -58,6 +58,7 @@ const _: () = assert!(
 );
 
 const COMMAND_RW_MASK: u32 = 0x0007;
+pub(crate) const COMMAND_IO_ENABLE: u16 = 1 << 0;
 pub(crate) const COMMAND_MEMORY_ENABLE: u16 = 1 << 1;
 pub(crate) const COMMAND_BUS_MASTER: u16 = 1 << 2;
 pub(crate) const COMMAND_INTX_DISABLE: u16 = 1 << 10;

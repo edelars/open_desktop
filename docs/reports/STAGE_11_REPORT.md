@@ -69,7 +69,7 @@ S11-00 принят после архитектурного ревью 2026-11-2
 | S11-31c | not_started | — | — | UDP и ICMP echo | S11-31a |
 | S11-31d | not_started | — | — | TCP | S11-31a |
 | S11-31e | measured (preliminary, not accepted) | stage11 | Opus high: оформление исправлено, повторное ревью чистое; ISSUE-706 |  Измерение NAT на loopback | S11-31b, S11-31c, S11-31d |
-| S11-32 | not_started | — | — | Модель NIC, совместимая с Intel 82540EM | S11-30, S11-31a; blocked до S4-30 (PCI/ECAM) |
+| S11-32 | partial (bounded BAR2 slice reviewed PASS) | — | gpt-6.1-sol/high: code/spec review PASS 2026-12-01; full task remains open | Модель NIC, совместимая с Intel 82540EM | S11-30, S11-31a; guest-driver evidence belongs to S11-33 |
 | S11-33 | not_started | — | — | Сквозной сетевой срез с Linux | S11-31e, S11-32; blocked до этапа 5 |
 | S11-34 | not_started | — | — | Измерения сети с гостем | S11-33 |
 | S11-40 | open, partial static evidence; not accepted | `1fde12f`, `cdf637b` | Owner decision 2026-11-26; publisher reference and pinned upstream controller audit recorded earlier; local content-hash evidence reverified, but authenticated source-to-binary provenance, ISO bytes and module inclusion remain open | Класс аудиоустройства, правка платы и контракт | S11-00; решение владельца |
@@ -618,7 +618,15 @@ _Не начата. Раздел заполняется вместе с зада
 
 ### S11-33. Сквозной сетевой срез с Linux
 
-_Не начата. Раздел заполняется вместе с задачей._
+**Статус: partial S11-32 slice; bounded BAR2 code/spec review PASS 2026-12-01 (gpt-6.1-sol/high). Full S11-32 remains open.** The default board remains unchanged; BAR2 is present only with the opt-in NIC profile. This review does not imply guest-driver recognition or network delivery: those belong to S11-33, and no Linux or Windows guest run was performed.
+
+**BAR2 slice.** PCI BAR2 at config offset `0x18` is an 8-byte I/O resource (`0xFFFF_FFF9` probe mask), assigned at port `0xC000` by the opt-in profile. Command.IO bit 0, a nonzero valid base, and no active BAR probe gate the dynamic exact `[base, base+7]` binding. BAR relocation removes the old alias; an overlap disables NIC decode while preserving the existing port owner. IOADDR at `+0` and IODATA at `+4` share BAR0 register state, preserving CTRL.RST and read-to-clear ICR semantics. IOADDR writes are DWORD-only; reads permit byte/word/dword and return the low subset; IODATA internal-register writes are DWORD-only and partial writes are ignored. Unsupported flash/undefined IOADDR ranges return an explicit device error. The board refreshes the NIC PIO binding at instruction boundaries; normal port access uses the bus's sorted binding list.
+
+**Intel source and limit.** Intel *PCI/PCI-X Family of Gigabit Ethernet Controllers Software Developer's Manual*, document 317453-006, revision 4.0, March 2009: §4.1/Table 4-2 pp.73–74 describe the 8-byte BAR resource; §4.1/Table 4-3 p.77 defines Command.IO bit 0 (Table 4-4 p.78 is PCI Status); §13.2.2 pp.217–219 describes IOADDR/IODATA and also says an allocated I/O BAR opens a 32-byte window. The implementation follows the BAR resource size and decodes only `[base,base+7]`; offsets 8–31 remain unmapped. This is a bounded reset-path slice, not full chip-aperture equivalence.
+
+**Проверки** (macOS arm64): `cargo test -p od-machine --lib nic_e1000::tests --offline` — 59 passed; `cargo test -p od-machine --lib firmware_board::tests::nic_board --offline` — 18 passed; `cargo check -p od-machine --all-targets --offline` — passed.
+
+**Оставшееся:** full S11-32 NIC behavior, including interrupt/NAT path, TX context/checksum/TSO, IFCS=0, snapshot integration and full I/O aperture reconciliation; Linux/Windows guest evidence remains in S11-33. См. [NIC_DEVICE.md](../specs/NIC_DEVICE.md) и [ISSUE-674](../KNOWN_ISSUES.md).
 
 ### S11-34. Измерения сети с гостем
 

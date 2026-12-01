@@ -21,6 +21,7 @@ const UNMAPPED: u64 = 0x8000_0000;
 const GUEST_MAC: [u8; 6] = [0x02, 0x4F, 0x44, 0x00, 0x00, 0x10];
 const COMMAND_MSE: u32 = 1 << 1;
 const COMMAND_BME: u32 = 1 << 2;
+const COMMAND_IO: u32 = 1;
 
 /// What the scripted backend saw and what it will hand to the guest.
 #[derive(Default)]
@@ -103,7 +104,7 @@ fn build_rig(attach_backend: bool) -> Rig {
         ],
     )
     .unwrap();
-    let bus = MachineBus::new(
+    let mut bus = MachineBus::new(
         map,
         RamLimits::new(RAM_BYTES),
         vec![Box::new(device)],
@@ -114,6 +115,7 @@ fn build_rig(attach_backend: bool) -> Rig {
         vec![],
     )
     .unwrap();
+    bus.register_nic_pio_slot(0).unwrap();
     let script = ScriptedBackend::default();
     if attach_backend {
         nic.attach_backend(Box::new(script.clone())).unwrap();
@@ -169,6 +171,10 @@ impl Rig {
 
     fn cfg_write(&mut self, register: u16, width: AccessWidth, value: u32) {
         self.pci.config_write(register, width, value);
+        if let Some(snapshot) = self.nic.take_pci_snapshot() {
+            self.bus
+                .update_nic_pio_binding(snapshot.io_bar2_base, snapshot.io_enabled);
+        }
     }
 
     fn mem_write(&mut self, address: u64, bytes: &[u8]) {
@@ -264,35 +270,176 @@ const RCTL_ACCEPT: u32 = RCTL_EN | RCTL_BAM | RCTL_SECRC;
 // ---- PCI identity ---------------------------------------------------------------------------
 
 #[test]
-fn pci_function_is_an_82540em_ethernet_controller_with_one_memory_bar() {
+fn pci_function_exposes_82540em_identity_memory_bar_and_eight_byte_io_bar() {
     let mut rig = bare_rig();
     assert_eq!(rig.cfg_read(0x00, AccessWidth::Dword), 0x100E_8086);
     // Class 02:00:00 (Ethernet), revision 2.
     assert_eq!(rig.cfg_read(0x08, AccessWidth::Dword), 0x0200_0002);
-    // BAR0: 32-bit non-prefetchable memory at the board address; BAR1 is not implemented.
+    // BAR0: 32-bit non-prefetchable memory at the board address; BAR1 is reserved.
     assert_eq!(
         rig.cfg_read(0x10, AccessWidth::Dword),
         NIC_PCI_BAR_BASE as u32
     );
     assert_eq!(rig.cfg_read(0x14, AccessWidth::Dword), 0);
+    assert_eq!(
+        rig.cfg_read(0x18, AccessWidth::Dword),
+        NIC_PCI_IO_BAR_BASE | 1
+    );
     // INTA.
     assert_eq!(rig.cfg_read(0x3D, AccessWidth::Byte), 1);
     // Sizing: all ones read back the 128 KiB mask.
     rig.cfg_write(0x10, AccessWidth::Dword, 0xFFFF_FFFF);
     assert_eq!(rig.cfg_read(0x10, AccessWidth::Dword), 0xFFFE_0000);
+    rig.cfg_write(0x18, AccessWidth::Dword, 0xFFFF_FFFF);
+    assert_eq!(rig.cfg_read(0x18, AccessWidth::Dword), 0xFFFF_FFF9);
 }
 
 #[test]
-fn command_io_space_is_not_implemented_and_intx_disable_is() {
+fn command_io_space_and_intx_disable_are_writable() {
     let mut rig = bare_rig();
     rig.cfg_write(0x04, AccessWidth::Word, 0b111 | (1 << 10));
     let command = rig.cfg_read(0x04, AccessWidth::Word);
-    assert_eq!(command & 1, 0, "no I/O BAR");
+    assert_ne!(command & 1, 0, "I/O decoding can be enabled");
     assert_eq!(
         command & (COMMAND_MSE | COMMAND_BME),
         COMMAND_MSE | COMMAND_BME
     );
     assert_ne!(command & (1 << 10), 0);
+}
+
+#[test]
+fn io_bar_aliases_bar0_registers_and_tracks_command_bar_probe_and_relocation() {
+    let mut rig = bare_rig();
+    let port = |offset| crate::PortAddress::new((NIC_PCI_IO_BAR_BASE as u16) + offset);
+    assert_eq!(
+        rig.bus.read_port(port(0), AccessWidth::Dword),
+        Err(BusAccessError::UnmappedPort(port(0))),
+        "Command.IO is initially clear"
+    );
+
+    rig.cfg_write(0x04, AccessWidth::Word, COMMAND_IO | COMMAND_MSE);
+    rig.bus
+        .write_port(port(0), AccessWidth::Dword, CTRL as u32)
+        .unwrap();
+    assert_eq!(
+        rig.bus.read_port(port(0), AccessWidth::Byte).unwrap(),
+        CTRL as u32 & 0xff
+    );
+    assert_eq!(
+        rig.bus.read_port(port(4), AccessWidth::Dword).unwrap(),
+        rig.reg(CTRL),
+        "IODATA reads the same register as BAR0"
+    );
+    assert_eq!(
+        rig.bus.read_port(port(4), AccessWidth::Word).unwrap(),
+        rig.reg(CTRL) & 0xffff,
+        "IODATA sub-dword reads return the low subset"
+    );
+
+    rig.bus
+        .write_port(port(0), AccessWidth::Dword, ICR as u32)
+        .unwrap();
+    rig.set_reg(ICS, INT_LSC);
+    assert_eq!(
+        rig.bus.read_port(port(4), AccessWidth::Dword).unwrap(),
+        INT_LSC
+    );
+    assert_eq!(rig.reg(ICR), 0, "IODATA has ICR's read-to-clear semantics");
+
+    rig.bus
+        .write_port(port(0), AccessWidth::Dword, 0x80000)
+        .unwrap();
+    assert_eq!(
+        Rig::device_error(rig.bus.write_port(port(4), AccessWidth::Byte, 0xFF)),
+        DeviceError::UnknownOffset,
+        "partial IODATA writes still reject flash and undefined IOADDR ranges"
+    );
+
+    rig.bus
+        .write_port(port(0), AccessWidth::Dword, CTRL as u32)
+        .unwrap();
+    rig.bus
+        .write_port(port(4), AccessWidth::Byte, CTRL_RST)
+        .unwrap();
+    assert_eq!(
+        rig.reg(CTRL),
+        CTRL_RESET_VALUE,
+        "sub-dword IODATA writes are ignored"
+    );
+    rig.bus
+        .write_port(port(0), AccessWidth::Byte, (STATUS & 0xff) as u32)
+        .unwrap();
+    assert_eq!(
+        rig.bus.read_port(port(0), AccessWidth::Dword).unwrap(),
+        CTRL as u32
+    );
+    rig.bus
+        .write_port(port(4), AccessWidth::Dword, CTRL_RST)
+        .unwrap();
+    assert_eq!(rig.bus.read_port(port(0), AccessWidth::Dword).unwrap(), 0);
+    assert_eq!(
+        rig.reg(CTRL),
+        CTRL_RESET_VALUE,
+        "PIO reset aliases CTRL.RST"
+    );
+
+    rig.cfg_write(0x18, AccessWidth::Dword, u32::MAX);
+    assert_eq!(rig.cfg_read(0x18, AccessWidth::Dword), 0xFFFF_FFF9);
+    assert_eq!(
+        rig.bus.read_port(port(0), AccessWidth::Dword),
+        Err(BusAccessError::UnmappedPort(port(0))),
+        "probing removes decode"
+    );
+    rig.cfg_write(0x18, AccessWidth::Dword, 0xC100);
+    let relocated = |offset: u16| crate::PortAddress::new(0xC100 + offset);
+    rig.bus
+        .write_port(relocated(0), AccessWidth::Dword, CTRL as u32)
+        .unwrap();
+    assert_eq!(
+        rig.bus.read_port(relocated(4), AccessWidth::Dword).unwrap(),
+        CTRL_RESET_VALUE
+    );
+    assert_eq!(
+        rig.bus.read_port(port(0), AccessWidth::Dword),
+        Err(BusAccessError::UnmappedPort(port(0))),
+        "the previous port range is removed"
+    );
+    for offset in 8u16..32 {
+        let unused = crate::PortAddress::new(0xC100 + offset);
+        assert_eq!(
+            rig.bus.read_port(unused, AccessWidth::Byte),
+            Err(BusAccessError::UnmappedPort(unused))
+        );
+    }
+    rig.cfg_write(0x04, AccessWidth::Word, 0);
+    assert_eq!(
+        rig.bus.read_port(relocated(4), AccessWidth::Dword),
+        Err(BusAccessError::UnmappedPort(relocated(4))),
+        "Command.IO disable removes decode"
+    );
+    rig.cfg_write(0x18, AccessWidth::Dword, 0);
+    rig.cfg_write(0x04, AccessWidth::Word, COMMAND_IO);
+    assert_eq!(
+        rig.bus
+            .read_port(crate::PortAddress::new(4), AccessWidth::Dword),
+        Err(BusAccessError::UnmappedPort(crate::PortAddress::new(4))),
+        "a zero BAR remains undecoded even when Command.IO is set"
+    );
+    rig.cfg_write(0x18, AccessWidth::Dword, 0x1_0000);
+    assert_eq!(
+        rig.bus.nic_pio_mapping_status(),
+        crate::bus::NicPioMappingStatus::InvalidBase
+    );
+    assert_eq!(
+        rig.bus.read_port(
+            crate::PortAddress::new(NIC_PCI_IO_BAR_BASE as u16),
+            AccessWidth::Dword
+        ),
+        Err(BusAccessError::UnmappedPort(crate::PortAddress::new(
+            NIC_PCI_IO_BAR_BASE as u16
+        ))),
+        "a base outside the host's 16-bit PIO space leaves no NIC decode"
+    );
 }
 
 #[test]

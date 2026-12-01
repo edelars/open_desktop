@@ -1849,6 +1849,17 @@ impl LoadedFirmwareBoard {
         Ok(())
     }
 
+    fn apply_pending_nic_pci_update(&mut self) {
+        let Some(nic) = self.nic.as_ref() else {
+            return;
+        };
+        let Some(snapshot) = nic.take_pci_snapshot() else {
+            return;
+        };
+        self.bus
+            .update_nic_pio_binding(snapshot.io_bar2_base, snapshot.io_enabled);
+    }
+
     fn can_use_turbo_quantum(&self) -> bool {
         self.turbo.is_some() && self.display_pci.is_none()
     }
@@ -2206,9 +2217,10 @@ impl LoadedFirmwareBoard {
         if let Some(xhci) = &self.xhci {
             xhci.platform_reset();
         }
-        if let Some(nic) = &self.nic {
+        if let Some(nic) = self.nic.clone() {
             nic.platform_reset();
         }
+        self.apply_pending_nic_pci_update();
         if let Some(audio) = &self.audio {
             audio.platform_reset();
         }
@@ -3969,12 +3981,14 @@ impl LoadedFirmwareBoard {
         if self.console_context_parser.is_some() {
             self.console_context_parser = Some(ConsoleLineTrigger::default());
         }
+        self.apply_pending_nic_pci_update();
         if self.uart_output_context.is_some() {
             self.uart_output_context = Some(UartOutputContextCapture::default());
         }
         let nvme = self.nvme.clone();
         let xhci = self.xhci.clone();
         let nic = self.nic.clone();
+        let nic_pci_pending = nic.as_ref().map(NicHandle::pci_pending_flag);
         let audio = self.audio.clone();
         let display_pci_pending = self
             .display_pci
@@ -4208,6 +4222,9 @@ impl LoadedFirmwareBoard {
                     // A guest write to an audio register (CORBWP, RUN) is a device access too.
                     || audio.as_ref().is_some_and(HdaHandle::wakeup_pending)
                     || display_pci_pending
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::Acquire))
+                    || nic_pci_pending
                         .as_ref()
                         .is_some_and(|flag| flag.load(Ordering::Acquire))
                     || lapic_timer.as_ref().is_some_and(|lapic| {
@@ -4479,6 +4496,7 @@ impl LoadedFirmwareBoard {
                     retired: retired.saturating_add(report.instructions_executed),
                 }));
             }
+            board.apply_pending_nic_pci_update();
             quanta += 1;
             partial_rep = matches!(
                 report.exit,
@@ -4914,9 +4932,11 @@ impl LoadedFirmwareBoard {
         let mut retired = 0u64;
         let mut quanta = 0u64;
         self.com1_log.bytes.clear();
+        self.apply_pending_nic_pci_update();
         let nvme = self.nvme.clone();
         let xhci = self.xhci.clone();
         let nic = self.nic.clone();
+        let nic_pci_pending = nic.as_ref().map(NicHandle::pci_pending_flag);
         let audio = self.audio.clone();
         let display_pci_pending = self
             .display_pci
@@ -4984,6 +5004,9 @@ impl LoadedFirmwareBoard {
                         || display_pci_pending
                             .as_ref()
                             .is_some_and(|flag| flag.load(Ordering::Acquire))
+                        || nic_pci_pending
+                            .as_ref()
+                            .is_some_and(|flag| flag.load(Ordering::Acquire))
                 },
                 |_| {},
                 |rip, retired_in_quantum| observe(rip, retired + retired_in_quantum, quanta),
@@ -4991,6 +5014,7 @@ impl LoadedFirmwareBoard {
             quanta += 1;
             self.apply_pending_display_pci_update()
                 .map_err(|error| LinuxRunFailure { error, retired })?;
+            self.apply_pending_nic_pci_update();
             // Doorbell writes only record queue pointers: execute the submitted
             // commands and post completions between quanta (NVME_DEVICE.md).
             if let Some(nvme) = &nvme {
@@ -5401,6 +5425,7 @@ fn assemble_board_with_layout(
     // host afterwards.
     let mut nic = None;
     let mut nic_mmio = None;
+    let mut nic_pio_device_index = None;
     if let Some(nic_config) = config.nic {
         let (device, handle, function) = NicDevice::new_pci(nic_config).map_err(|_| {
             FirmwareBoardError::Config("nic mac must be unicast, non-zero and not the gateway")
@@ -5408,6 +5433,7 @@ fn assemble_board_with_layout(
         pci.add_function(0, NIC_PCI_SLOT, 0, Box::new(function))
             .map_err(|_| FirmwareBoardError::Config("NIC PCI slot is occupied"))?;
         nic_mmio = Some(device.mmio_endpoint());
+        nic_pio_device_index = Some(bus_devices.len());
         mmio.push(MmioBinding {
             region_start: GuestPhysicalAddress::new(NIC_PCI_BAR_BASE),
             device_index: bus_devices.len(),
@@ -5577,6 +5603,10 @@ fn assemble_board_with_layout(
         ports,
     )
     .map_err(FirmwareBoardError::BusBuild)?;
+    if let Some(device_index) = nic_pio_device_index {
+        bus.register_nic_pio_slot(device_index)
+            .map_err(FirmwareBoardError::BusBuild)?;
+    }
     if display_pci_test_profile {
         let enabled = bus
             .update_display_bar_decode(0xFC00_0000, 0xF800_0000, false)

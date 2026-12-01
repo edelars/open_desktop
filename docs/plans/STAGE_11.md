@@ -71,7 +71,7 @@
 | Дисплей и ввод | Устройство, ABI, транспорт кадров v3, окно, масштабирование, курсор, два экрана — написаны, часть без ревью ([STAGE_10_REPORT.md](../reports/STAGE_10_REPORT.md)). Профили ABI: только 1 (`TEST_PATTERN`, статичный кадр, `step` ничего не исполняет) и 4 (`TWO_SCREENS_TEST`); профиль 2 зарезервирован за probe S10-08, а S10-08/S10-09 — `not_started` (блокер dword MMIO). Доставка ввода в гостя blocked (нет xHCI/HID). | Окно внутри приложения (S11-10) использует этот код как есть. Профиль probe в конфигурации появится только после S10-08/09. На профилях 1/4 «пауза» наблюдается по отсутствию новых публикаций и счётчику опросов, не по остановке гостя. |
 | Сессия «CPU + устройства» | В `od-host` есть fragment/session v1 (same-code, без устройств) и display-сессия без гостя; сессии, которая исполняет гостевой код с шиной и устройствами в одном ABI-сеансе, нет — она появляется в S10-09. | Устройство канала агента (S11-21) привязывается к этой будущей сессии; probe агента (S11-23) blocked до S10-09. |
 | Гостевой агент | `guest/windows/agent/src/`, `guest/linux/agent/src/` — только `.gitkeep`; протокола агента нет. Плата имеет один UART COM1; модель [uart16550.rs](../../crates/od-machine/src/uart16550.rs) — bounded polling TX плюс однобайтная RX-инъекция (`inject_received_byte`), без FIFO и IRQ; родительская задача S4-24 (регистры, FIFO, IRQ) открыта. | Транспорт агента выбирается в S11-20 с подтверждением владельца; второй UART согласуется с S4-24; host-сторона проверяется probe по образцу этапа 10 после S10-09; агенты blocked до ОС. |
-| Сеть | [VIRTUAL_BOARD.md](../specs/VIRTUAL_BOARD.md): NIC — модель, совместимая с Intel 82540EM (`8086:100E`), «host NAT/backend остаётся в host-компоненте»; ни устройства, ни backend, ни PCI (S4-30 не выполнен). [ROADMAP](../ROADMAP.md): «общая сетевая инфраструктура допустима по политике зависимостей». | NAT backend можно сделать и проверить без устройства (S11-30…31e); выбор между собственным стеком и библиотекой общего назначения — ADR-0008; модель NIC blocked до S4-30. |
+| Сеть | [VIRTUAL_BOARD.md](../specs/VIRTUAL_BOARD.md): NIC — модель, совместимая с Intel 82540EM (`8086:100E`), «host NAT/backend остаётся в host-компоненте». Есть opt-in NIC с частичным BAR2 reset-path срезом; полный device/guest path не подтверждён. [ROADMAP](../ROADMAP.md): «общая сетевая инфраструктура допустима по политике зависимостей». | NAT backend проверяется отдельно (S11-30…31e); bounded BAR2 code/spec slice reviewed PASS в S11-32; Linux guest evidence остаётся отдельным gate S11-33. |
 | Звук | VIRTUAL_BOARD: «Audio — не включено» в v0.1. | Включение звука требует явного решения владельца и правки платы (S11-40). До этого — никакого аудиокода. |
 | Общие папки, drag-and-drop | Ничего нет; roadmap требует явной семантики прав, ссылок, регистра имён, блокировок и конкурентного доступа. | Контракт и host-часть с проверкой защиты от выхода за корень — S11-26; гостевой драйвер blocked. |
 | Сон, дисплеи, ресурсы | Приложения нет, значит нет обработчиков `NSWorkspace`/экранов/давления памяти. | S11-12 после lifecycle (пауза должна существовать). |
@@ -245,8 +245,8 @@
 | S11-31c | S11-31a | UDP и ICMP echo |
 | S11-31d | S11-31a | TCP |
 | S11-31e | S11-31b, S11-31c, S11-31d | Измерение NAT на loopback |
-| S11-32 | S11-30, S11-31a; blocked до S4-30 (PCI/ECAM) | Модель NIC, совместимая с 82540EM |
-| S11-33 | S11-31e, S11-32; blocked до принятого Linux guest evidence этапа 5; S11-32 отдельно blocked до S4-30 | Сквозной сетевой срез с Linux |
+| S11-32 | S11-30, S11-31a; reviewed PASS for bounded BAR2 slice; full task remains open | Модель NIC, совместимая с 82540EM |
+| S11-33 | S11-31e, S11-32; blocked до принятого Linux guest evidence этапа 5 | Сквозной сетевой срез с Linux |
 | S11-34 | S11-33 | Измерения сети с гостем |
 | S11-40 | S11-00; решение владельца | Класс аудиоустройства, правка платы, контракт |
 | S11-41 | S11-40, S11-04 | Host backend звука с offline-проверкой |
@@ -698,16 +698,16 @@
 
 ### S11-32. Модель NIC, совместимая с Intel 82540EM
 
-- [ ] blocked до S4-30 (PCI/ECAM) и до прерываний этапа 4; без них регистры тестируются только изолированно.
-- **Где:** `docs/specs/NIC_DEVICE.md` (новый), `crates/od-machine/src/nic_e1000.rs` (новый), раздел в `MACHINE_CONTRACT.md`.
-- **Сделать:** контракт по публичному Intel «PCI/PCI-X Family of Gigabit Ethernet Controllers Software Developer's Manual» (указать редакцию и дату): регистры CTRL/STATUS/EEPROM (MAC из identity bundle), ICR/IMS/IMC, RCTL/TCTL, кольца RX/TX с legacy-дескрипторами, запись статуса в дескрипторы, подключение к trait S11-31a; прерывания — только после APIC/MSI этапа 4; unit-тесты регистров и колец с синтетическими кадрами.
-- **Проверить:** `cargo test -p od-machine --offline`; таблица регистров контракта совпадает с реализацией; классы ошибок как в DISPLAY_DEVICE.
-- **Готово:** inbox-драйвер Windows/Linux имеет шанс распознать устройство; подтверждение — S11-33.
-- **Не делать:** не копировать таблицы или код чужих эмуляторов; не реализовывать функции, которых не требуют выбранные драйверы.
+- [x] Bounded BAR2 implementation and contract reviewed PASS 2026-12-01 (gpt-6.1-sol/high); full S11-32 remains open.
+- **Текущий статус:** opt-in BAR2 reset-path slice implemented and tested; no Linux or Windows guest was run. Driver recognition and network delivery remain unverified and are S11-33 evidence, not a prerequisite for this code/spec review. Details: [NIC_DEVICE.md](../specs/NIC_DEVICE.md), [STAGE_11_REPORT.md](../reports/STAGE_11_REPORT.md#s11-32-модель-nic-совместимая-с-intel-82540em), [ISSUE-674](../KNOWN_ISSUES.md).
+- **Contract/source:** Intel SDM doc 317453-006 rev. 4.0 (March 2009), §4.1/Table 4-2 pp.73–74 (BAR size), §4.1/Table 4-3 p.77 (Command.IO bit 0; Table 4-4 p.78 is PCI Status), and §13.2.2. Implemented BAR2 at config offset `0x18`, 8-byte sizing mask `0xFFFF_FFF9`, Command.IO gating, relocation/probe, and IOADDR/IODATA at offsets `+0/+4` aliasing BAR0 state. Decode is only `[base, base+7]`; the manual's separate 32-byte window statement is recorded as unresolved, and offsets 8–31 are not claimed compatible.
+- **Проверки:** `cargo test -p od-machine --lib nic_e1000::tests --offline` (59 passed); `cargo test -p od-machine --lib firmware_board::tests::nic_board --offline` (18 passed); `cargo check -p od-machine --all-targets --offline` (passed).
+- **Ограничения:** default board remains without NIC; no catch-all PIO mapping; collision preserves the existing owner and disables NIC decode. Full interrupt/NAT behavior, TX offloads, IFCS=0, snapshot integration, full I/O aperture reconciliation, and guest recognition/network delivery remain open. Guest driver evidence belongs to S11-33.
+- **Не делать:** не копировать таблицы или код чужих эмуляторов; не расширять PIO decode на невыделенные offsets 8–31 без разрешения и источника.
 
 ### S11-33. Сквозной сетевой срез с Linux
 
-- [ ] blocked до принятого Linux guest evidence этапа 5, S11-31e и S11-32. S11-31e — отдельный host loopback NAT gate, не доказательство сетевого guest path; S11-32 остаётся blocked до S4-30 (PCI/ECAM) и прерываний. S5-02/03/04/17 и build-only S5-05 не доказывают guest Linux; S5-06/07 не приняты, последний C7 probe failed до /init. Гостевые DHCP/DNS/ICMP/HTTP и NAT counters должны быть подтверждены только сквозным S11-33 run на реально загруженной ОС.
+- [ ] blocked до ревью/приёмки S11-32, S11-31e и принятого Linux guest evidence этапа 5. S11-31e — отдельный host loopback NAT gate, не доказательство сетевого guest path. S5-02/03/04/17 и build-only S5-05 не доказывают guest Linux; S5-06/07 не приняты, последний C7 probe failed до /init. Гостевые DHCP/DNS/ICMP/HTTP и NAT counters должны быть подтверждены только сквозным S11-33 run на реально загруженной ОС.
 - **Где:** `tests/system/network_linux_smoke.py`, `docs/testing/NETWORK.md`.
 - **Сделать:** гость получает адрес по DHCP, `ping` шлюза, DNS-запрос, HTTP GET к локальному серверу host через NAT; счётчики backend совпадают с ожиданием.
 - **Готово:** NAT подтверждён на реальной ОС.
