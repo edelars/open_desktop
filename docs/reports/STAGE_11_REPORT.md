@@ -66,7 +66,7 @@ S11-00 принят после архитектурного ревью 2026-11-2
 | S11-30 | accepted (architecture/contract only) | `06d5f23`, `964b9d3` | исходное ревью Opus high 2026-11-22; делегированный выбор варианта А и повторное независимое ревью `gpt-6.1-sol/high` 2026-12-01 — PASS после двух minor | ADR-0008 и контракт сети | S11-00 |
 | S11-31a | accepted (bounded host foundation only) | stage11 | `gpt-6.1-sol/high` review PASS 2026-12-01; focused `nat::tests`: 53/53; elevated `od-host` lib suite: 805 passed, 0 failed, 6 ignored; workspace check PASS; full package gate remains failed at ISSUE-720 | Trait backend, queues, L2/L3 parse and malformed-input handling; no product I/O loop (ISSUE-665) | S11-30 |
 | S11-31b | partial, not accepted | stage11 | Sol high: два DNS fix и тесты reviewed; ISSUE-671 открыта | DHCP и DNS-пересылка | S11-31a |
-| S11-31c | not_started | — | — | UDP и ICMP echo | S11-31a |
+| S11-31c | partial, not accepted | stage11 | Sol high read-only audit: synthetic/loopback code exists; ISSUE-665/669/670 open | UDP и ICMP echo | S11-31a |
 | S11-31d | partial, not accepted | stage11 | Sol high: sequence-order fix reviewed; ISSUE-666 открыта | TCP | S11-31a |
 | S11-31e | measured (preliminary, not accepted) | stage11 | Opus high: оформление исправлено, повторное ревью чистое; ISSUE-706 |  Измерение NAT на loopback | S11-31b, S11-31c, S11-31d |
 | S11-32 | partial (bounded BAR2 slice reviewed PASS) | — | gpt-6.1-sol/high: code/spec review PASS 2026-12-01; full task remains open | Модель NIC, совместимая с Intel 82540EM | S11-30, S11-31a; guest-driver evidence belongs to S11-33 |
@@ -593,7 +593,7 @@ _Не начата. Раздел заполняется вместе с зада
 
 ### S11-31c. UDP и ICMP echo
 
-_Не начата. Раздел заполняется вместе с задачей._
+**Статус (2026-12-01):** частичная реализация, S11-31c не принята. `nat/udp.rs` содержит неблокирующий сокет на flow, лимит 64 flow, 120-секундный таймаут бездействия, пересылку ответов и ICMP-ошибок. `nat/icmp.rs` содержит синтетический echo шлюза/DNS и ограниченные внешние echo-запросы. Есть тесты синтетических кадров и loopback. Отчёт S11-31a фиксирует 805 passed, 0 failed, 6 ignored при запуске `od-host` lib suite вне sandbox, включая NAT; это прежний общий результат, не отдельная проверка S11-31c. В sandbox 18 socket/ICMP loopback тестов получили `Operation not permitted`, а полный package gate позже упал на несвязанном Stage 9 writer-kill test ([ISSUE-720](../KNOWN_ISSUES.md#issue-720)). В рамках этого аудита тесты не запускались. Продуктовый NIC/NAT путь, итоговые VMHost entitlements и внешняя сеть не подтверждены ([ISSUE-665](../KNOWN_ISSUES.md#issue-665-nat-io-loop-not-wired), [ISSUE-669](../KNOWN_ISSUES.md#issue-669), [ISSUE-670](../KNOWN_ISSUES.md#issue-670)).
 
 ### S11-31d. TCP
 

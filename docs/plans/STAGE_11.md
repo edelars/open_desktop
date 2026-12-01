@@ -676,6 +676,7 @@
 ### S11-31c. UDP и ICMP echo
 
 - [ ] Принято после ревью.
+- **Текущий статус (2026-12-01):** частичная реализация UDP/ICMP и тесты синтетических кадров/loopback существуют; S11-31c не принята. Продуктовый NIC/NAT путь, итоговые VMHost entitlements и внешняя сеть не подтверждены ([ISSUE-665](../KNOWN_ISSUES.md#issue-665-nat-io-loop-not-wired), [ISSUE-669](../KNOWN_ISSUES.md#issue-669), [ISSUE-670](../KNOWN_ISSUES.md#issue-670)). Нового полного package gate в этом аудите не было.
 - **Где:** `crates/od-host/src/nat/udp.rs`, `nat/icmp.rs`, тесты.
 - **Сделать:** UDP — сокет на поток, таймаут бездействия, лимит потоков; ICMP echo по решению S11-30; тесты: UDP-эхо через тестовый сервер на `127.0.0.1`, таймаут, переполнение, echo шлюза.
 - **Проверить:** `cargo test -p od-host --offline`.
