@@ -63,6 +63,18 @@ struct OpenDesktopApp: App {
             // TEST-ONLY (`--simulate-host-event`): one handler, once, after the library is up. No real sleep and no real memory pressure.
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { host.simulate(kind) }
         }
+        if let soakIndex = arguments.firstIndex(of: "--desktop-soak-test"),
+           arguments.indices.contains(soakIndex + 2),
+           let minutes = Double(arguments[soakIndex + 2]), minutes > 0,
+           let machine = library.selected {
+            // TEST-ONLY: keep a real app-owned machine/window alive for the S11-61 soak.
+            let eventLogURL = URL(fileURLWithPath: arguments[soakIndex + 1])
+            DispatchQueue.main.async {
+                DesktopSoakTestMode.start(
+                    machine: machine, host: host, windows: center,
+                    logURL: eventLogURL, scoredMinutes: minutes)
+            }
+        }
         _model = StateObject(wrappedValue: library)
         _windows = StateObject(wrappedValue: center)
         _conditions = StateObject(wrappedValue: host)
