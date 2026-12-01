@@ -43,6 +43,7 @@ final class ClipboardSync {
     private let pasteboard: Pasteboard
     private let warn: () -> Void
     private let warnAgentUnavailable: () -> Void
+    private let timerDidFire: () -> Void
     private var timer: Timer?
     private var currentState: MachineRunState = .stopped
     private var running = false
@@ -65,7 +66,8 @@ final class ClipboardSync {
         isActive: @escaping () -> Bool,
         send: @escaping Send,
         warn: @escaping () -> Void,
-        warnAgentUnavailable: @escaping () -> Void = {}
+        warnAgentUnavailable: @escaping () -> Void = {},
+        timerDidFire: @escaping () -> Void = {}
     ) {
         self.pasteboard = pasteboard
         self.enabled = enabled
@@ -73,6 +75,7 @@ final class ClipboardSync {
         self.send = send
         self.warn = warn
         self.warnAgentUnavailable = warnAgentUnavailable
+        self.timerDidFire = timerDidFire
         lastChangeCount = pasteboard.changeCount
     }
 
@@ -99,7 +102,11 @@ final class ClipboardSync {
         }
         guard timer == nil else { return }
         lastChangeCount = pasteboard.changeCount
-        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in self?.pollOnce() }
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            self.timerDidFire()
+            self.pollOnce()
+        }
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
         retryOnNextPoll = false

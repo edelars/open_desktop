@@ -72,7 +72,8 @@ struct OpenDesktopApp: App {
             DispatchQueue.main.async {
                 DesktopSoakTestMode.start(
                     machine: machine, host: host, windows: center,
-                    logURL: eventLogURL, scoredMinutes: minutes)
+                    logURL: eventLogURL, scoredMinutes: minutes,
+                    clipboardPollCPUGate: arguments.contains("--clipboard-poll-cpu-gate"))
             }
         }
         _model = StateObject(wrappedValue: library)

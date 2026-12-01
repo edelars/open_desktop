@@ -1,4 +1,5 @@
 import XCTest
+import Combine
 import ODShared
 @testable import OpenDesktop
 
@@ -6,8 +7,10 @@ private final class FakePasteboard: ClipboardSync.Pasteboard {
     private(set) var changeCount = 1
     private(set) var text: String?
     private(set) var readCount = 0
+    private(set) var writeCount = 0
     func readText() -> String? { readCount += 1; return text }
     func writeText(_ text: String) -> Bool {
+        writeCount += 1
         self.text = text
         changeCount += 1
         return true
@@ -18,7 +21,79 @@ private final class FakePasteboard: ClipboardSync.Pasteboard {
     }
 }
 
+private final class MeasurementMachineState: ObservableObject {
+    @Published var state: MachineRunState = .running
+}
+
 final class ClipboardSyncTests: XCTestCase {
+    func testMeasurementInvalidationRemainsLatchedAfterConditionWouldRecover() {
+        let machineState = MeasurementMachineState()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 100, height: 100),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        let latch = ClipboardMeasurementInvalidationLatch()
+        var invalidations: [String] = []
+        latch.observe(application: NSApp, window: window, state: machineState.$state) {
+            invalidations.append($0)
+        }
+        defer { latch.cancelObservers() }
+
+        machineState.state = .paused
+        machineState.state = .running
+        NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: window)
+        XCTAssertEqual(latch.reason, "machine_state_transition_paused")
+        XCTAssertEqual(invalidations, ["machine_state_transition_paused"],
+                       "a transient pause remains invalid after the machine resumes and the window loses key status")
+
+        let appLatch = ClipboardMeasurementInvalidationLatch()
+        appLatch.observe(application: NSApp, window: window, state: machineState.$state) {
+            invalidations.append($0)
+        }
+        NotificationCenter.default.post(name: NSApplication.didResignActiveNotification, object: NSApp)
+        XCTAssertEqual(appLatch.reason, "application_resigned_active")
+        appLatch.cancelObservers()
+    }
+
+    func testTimerObserverCountsTimerFiringsSeparatelyFromActiveChecks() {
+        let board = FakePasteboard()
+        let twoTimerFirings = expectation(description: "two timer firings")
+        twoTimerFirings.expectedFulfillmentCount = 2
+        var timerFirings = 0
+        var activeChecks = 0
+        let sync = ClipboardSync(
+            pasteboard: board, enabled: { true }, isActive: { activeChecks += 1; return true },
+            send: { _, _ in }, warn: {}, timerDidFire: {
+                timerFirings += 1
+                twoTimerFirings.fulfill()
+            })
+        sync.machineStateChanged(.running)
+        sync.agentCapabilitiesChanged(enabledBits: 1)
+        defer { sync.machineStateChanged(.stopped) }
+
+        wait(for: [twoTimerFirings], timeout: 2)
+        XCTAssertEqual(timerFirings, 2)
+        XCTAssertGreaterThanOrEqual(activeChecks, timerFirings * 2,
+                                    "pollOnce's foreground checks are distinct from actual timer firings")
+    }
+
+    func testMeasurementPasteboardForwardsOnlyChangeCountAndBlocksTextAccess() {
+        let source = FakePasteboard()
+        let adapter = ClipboardPollingMeasurementPasteboard(source: source)
+
+        XCTAssertEqual(adapter.changeCount, 1)
+        source.externalWrite("private clipboard value")
+        XCTAssertEqual(adapter.changeCount, 2)
+        XCTAssertNil(adapter.readText())
+        XCTAssertFalse(adapter.writeText("must not be written"))
+
+        XCTAssertEqual(adapter.changeCountReads, 2)
+        XCTAssertTrue(adapter.changeCountChanged)
+        XCTAssertEqual(adapter.textReadAttempts, 1)
+        XCTAssertEqual(adapter.textWriteAttempts, 1)
+        XCTAssertEqual(source.readCount, 0)
+        XCTAssertEqual(source.writeCount, 0)
+        XCTAssertEqual(source.text, "private clipboard value")
+    }
+
     func testOptInAndActiveWindowGateAndOutgoingGeneration() {
         let board = FakePasteboard()
         var enabled = false

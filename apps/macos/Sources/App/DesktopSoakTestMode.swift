@@ -12,6 +12,7 @@ final class DesktopSoakTestMode {
     private let restoreAvailableSpace: (URL) -> UInt64?
     private let logURL: URL
     private let scoredSeconds: TimeInterval
+    private let clipboardPollCPUGate: Bool
     private let warmupSeconds: TimeInterval = 5 * 60
     private let startedAt = ProcessInfo.processInfo.systemUptime
     private var acceptedFrames = 0
@@ -30,21 +31,24 @@ final class DesktopSoakTestMode {
     private var lastNoticeKey: String?
     private var lastState: MachineRunState = .stopped
     private var poll: DispatchSourceTimer?
+    private var clipboardCPUMeasurement: ClipboardPollingCPUMeasurement?
 
     private init(machine: MachineController, host: HostConditions, windows: MachineWindowCenter,
-                 logURL: URL, scoredMinutes: Double) {
+                 logURL: URL, scoredMinutes: Double, clipboardPollCPUGate: Bool) {
         self.machine = machine
         self.host = host
         self.windows = windows
         restoreAvailableSpace = machine.availableSpace
         self.logURL = logURL
         scoredSeconds = scoredMinutes * 60
+        self.clipboardPollCPUGate = clipboardPollCPUGate
     }
 
     static func start(machine: MachineController, host: HostConditions, windows: MachineWindowCenter,
-                      logURL: URL, scoredMinutes: Double) {
+                      logURL: URL, scoredMinutes: Double, clipboardPollCPUGate: Bool = false) {
         let mode = DesktopSoakTestMode(machine: machine, host: host, windows: windows,
-                                       logURL: logURL, scoredMinutes: scoredMinutes)
+                                       logURL: logURL, scoredMinutes: scoredMinutes,
+                                       clipboardPollCPUGate: clipboardPollCPUGate)
         active = mode
         do {
             try FileManager.default.createDirectory(at: logURL.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -94,8 +98,11 @@ final class DesktopSoakTestMode {
         } else {
             lastNoticeKey = nil
         }
-        if FileManager.default.fileExists(atPath: logURL.appendingPathExtension("stop").path) { stopMachine() }
-        if stopping { stopMachine() }
+        if FileManager.default.fileExists(atPath: logURL.appendingPathExtension("stop").path) {
+            clipboardCPUMeasurement?.cancel()
+            stopMachine()
+        }
+        if stopping { clipboardCPUMeasurement?.cancel(); stopMachine() }
         processLowSpace()
         guard let readyAt else {
             if machine.runState == .running, acceptedFrames > 0, let window = windows.window(for: machine) {
@@ -134,10 +141,21 @@ final class DesktopSoakTestMode {
                 }
                 if application.isActive && keyWindow === nativeWindow {
                     self.readyAt = elapsed
-                    write("ready", ["score_clock_started": true, "window_visible": window.display.window.isVisible])
-                    scheduleHostEvents()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + warmupSeconds + scoredSeconds + 30) { [weak self] in
-                        self?.stopMachine()
+                    write("ready", ["score_clock_started": !clipboardPollCPUGate,
+                                     "window_visible": window.display.window.isVisible,
+                                     "clipboard_poll_cpu_gate": clipboardPollCPUGate])
+                    if clipboardPollCPUGate {
+                        let measurement = ClipboardPollingCPUMeasurement(
+                            machine: machine, windows: windows,
+                            write: { [weak self] event, fields in self?.write(event, fields) },
+                            onFinished: { [weak self] in self?.stopMachine() })
+                        clipboardCPUMeasurement = measurement
+                        measurement.start()
+                    } else {
+                        scheduleHostEvents()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + warmupSeconds + scoredSeconds + 30) { [weak self] in
+                            self?.stopMachine()
+                        }
                     }
                 }
             }
@@ -162,6 +180,7 @@ final class DesktopSoakTestMode {
             NSApp.terminate(nil)
             return
         }
+        clipboardCPUMeasurement?.monitor()
         if stopping, elapsed - readyAt > warmupSeconds + scoredSeconds + 60, !failedStopReported {
             failedStopReported = true
             write("failed", ["reason": "STOP did not reap the app-owned VMHost within 30 seconds"])
