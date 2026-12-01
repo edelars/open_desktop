@@ -1,0 +1,20 @@
+S10-16 AppKit early-policy probe, corrected interpretation (2026-12-01)
+Host: macOS 26.7.1, Apple Silicon, Xcode 27.0 SDK.
+
+SDK enum source:
+  /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/System/Library/Frameworks/AppKit.framework/Headers/NSRunningApplication.h:34-42
+  `NSApplicationActivationPolicyRegular=0`, `Accessory=1`, `Prohibited=2`; Regular is the default for bundled apps unless Info.plist overrides it.
+
+An exploratory change temporarily requested `.regular` in `OpenDesktopApp.init()` only for `--native-conin-smoke` and logged the API result. A first version also aborted if the setter returned false. The resulting direct-harness marker was:
+  S10-16 EARLY ACTIVATION POLICY set=false current=0 active=false bundle=/private/tmp/od-s1016-early/OpenDesktop.app LSBackgroundOnly=unset
+  S10-16 NATIVE CONIN FAIL: NSApplication.setActivationPolicy(.regular) failed before SwiftUI run loop
+
+The same early markers appeared when the signed app was opened through LaunchServices:
+  /usr/bin/open -n -W --stdout /private/tmp/od-s1016-open-out.log --stderr /private/tmp/od-s1016-open-err.log /private/tmp/od-s1016-early/OpenDesktop.app --args --native-conin-smoke /private/tmp/od-s1016-open-machine.odvm /private/tmp/od-s1016-wrapper2 /private/tmp/od-s1016-open-host.log
+  App marker: S10-16 EARLY ACTIVATION POLICY set=false current=0 active=false bundle=/private/tmp/od-s1016-early/OpenDesktop.app LSBackgroundOnly=unset
+  App marker: S10-16 NATIVE CONIN FAIL: NSApplication.setActivationPolicy(.regular) failed before SwiftUI run loop
+  Host log: empty; VMHost did not start.
+
+Correct interpretation: raw `0` is `.regular`. The false setter return does not show an activation-policy failure, and the first temporary probe's guard was incorrect; it stopped before READY or window creation, so it provided no foreground/key-window evidence. The temporary code was removed. The signed app Info.plist is `APPL` and has no `LSBackgroundOnly` or `LSUIElement` key.
+
+A no-guard diagnostic run and, after reverting all temporary Swift changes, the baseline signed app both completed the native READY/DOWN/UP smoke. Exact baseline markers and helper/build details are in [the native app smoke evidence](s10-16-native-app-smoke-2026-12-01.txt). That evidence shows `isActive` and key-window waits passing after `NSApp.activate`; guest OS delivery remains untested (`GUEST_DELIVERY=0`).
