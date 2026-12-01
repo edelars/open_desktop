@@ -442,6 +442,33 @@ impl TcpFlow {
         seg.seq.wrapping_sub(self.rcv_nxt) < self.open_window().max(1)
     }
 
+    /// Whether the segment's sequence-space falls within the window we announced (RFC 9293,
+    /// section 3.10.7.4). The existing FIN handling also accepts a bare FIN at RCV.NXT in a
+    /// zero window and a FIN immediately after data that fills the window.
+    fn seq_acceptable(&self, seg: &TcpSegment<'_>) -> bool {
+        let window = self.open_window();
+        let data_len = seg.data.len() as u32;
+        if window == 0 {
+            return data_len == 0 && seg.seq == self.rcv_nxt;
+        }
+        if data_len == 0 {
+            if seg.flags & FIN != 0 {
+                return seg.seq == self.rcv_nxt;
+            }
+            return !seq_lt(seg.seq, self.rcv_nxt) && seq_lt(seg.seq, self.rcv_edge);
+        }
+
+        let last = seg
+            .seq
+            .wrapping_add(data_len + u32::from(seg.flags & FIN != 0) - 1);
+        let first_in = !seq_lt(seg.seq, self.rcv_nxt) && seq_lt(seg.seq, self.rcv_edge);
+        let last_in = !seq_lt(last, self.rcv_nxt) && seq_lt(last, self.rcv_edge);
+        let covers_window = seq_lt(seg.seq, self.rcv_nxt) && !seq_lt(last, self.rcv_edge);
+        let data_last = seg.seq.wrapping_add(data_len - 1);
+        let data_last_in = !seq_lt(data_last, self.rcv_nxt) && seq_lt(data_last, self.rcv_edge);
+        first_in || last_in || covers_window || (seg.flags & FIN != 0 && data_last_in)
+    }
+
     /// New data acknowledged by the guest: frees the buffer and restarts the timer with RTO 1 s.
     fn on_new_ack(&mut self, ack: u32, now: Instant) {
         let acked = ack.wrapping_sub(self.snd_una) as usize;
@@ -527,6 +554,9 @@ impl TcpFlow {
                     }
                     return Outcome::Keep;
                 }
+                if !self.seq_acceptable(seg) {
+                    return Outcome::Keep;
+                }
                 if seg.flags & ACK == 0 {
                     return Outcome::Keep;
                 }
@@ -554,6 +584,10 @@ impl TcpFlow {
         }
         if syn {
             // A SYN inside a connection: only a challenge ACK (RFC 9293, section 3.10.7.4).
+            self.send_ack(ctx, key);
+            return Outcome::Keep;
+        }
+        if !self.seq_acceptable(seg) {
             self.send_ack(ctx, key);
             return Outcome::Keep;
         }

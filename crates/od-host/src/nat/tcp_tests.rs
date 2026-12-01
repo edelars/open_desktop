@@ -560,6 +560,36 @@ fn the_synack_is_retransmitted_by_the_l10_policy_and_given_up_after_39_seconds()
 }
 
 #[test]
+fn an_old_sequence_ack_does_not_complete_the_syn_received_handshake() {
+    let mut rig = Rig::new();
+    rig.send_syn(SERVER, 40000, 80, 1000, &MSS_1460);
+    let synack = rig.tcp_replies().remove(0);
+
+    // The ACK acknowledges our SYN, but its sequence number is older than RCV.NXT.
+    let invalid_ack = tcp_frame(
+        SERVER,
+        &Seg {
+            seq: 1000,
+            ack: synack.seq.wrapping_add(1),
+            flags: ACK,
+            ..Seg::default()
+        },
+    );
+    rig.push(&invalid_ack);
+    assert!(rig.tcp_replies().is_empty());
+
+    // The flow stayed in SynReceived, so the unacknowledged SYN-ACK still times out.
+    rig.tick(Duration::from_secs(1));
+    let retransmission = rig.tcp_replies();
+    assert_eq!(retransmission.len(), 1);
+    assert_eq!(
+        (retransmission[0].seq, retransmission[0].flags),
+        (synack.seq, SYN | ACK)
+    );
+    assert_eq!(rig.counters().tcp_retransmits, 1);
+}
+
+#[test]
 fn a_repeated_syn_answers_at_once_and_does_not_extend_the_synack_timer() {
     let mut rig = Rig::new();
     rig.send_syn(SERVER, 40000, 80, 1000, &MSS_1460);
@@ -742,6 +772,46 @@ fn data_flows_both_ways_and_the_flow_is_freed_after_the_fin_linger() {
     let rst = rig.tcp_replies();
     assert_eq!((rst.len(), rst[0].flags, rst[0].seq), (1, RST, c.h_next));
     assert_eq!(rig.counters().tcp_orphan_rst, 1);
+}
+
+#[test]
+fn an_old_sequence_ack_does_not_free_host_data_or_cancel_its_rto() {
+    let mut rig = Rig::new();
+    let c = rig.open();
+    rig.stream(0)
+        .lock()
+        .unwrap()
+        .inbound
+        .extend(b"still pending");
+    rig.tick(Duration::from_millis(1));
+    let sent = rig.tcp_replies();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].data, b"still pending");
+
+    // ACK the host payload from a segment one byte before the announced receive window.
+    // It must not change SND.UNA or release the retransmission buffer.
+    let invalid_ack = tcp_frame(
+        SERVER,
+        &Seg {
+            seq: c.g_seq.wrapping_sub(1),
+            ack: sent[0].seq.wrapping_add(sent[0].data.len() as u32),
+            flags: ACK,
+            ..Seg::default()
+        },
+    );
+    rig.push(&invalid_ack);
+    assert_eq!(
+        rig.tcp_replies().len(),
+        1,
+        "the invalid segment gets an ACK"
+    );
+
+    rig.tick(Duration::from_secs(1));
+    let retransmission = rig.tcp_replies();
+    assert_eq!(retransmission.len(), 1);
+    assert_eq!(retransmission[0].seq, sent[0].seq);
+    assert_eq!(retransmission[0].data, b"still pending");
+    assert_eq!(rig.counters().tcp_retransmits, 1);
 }
 
 #[test]

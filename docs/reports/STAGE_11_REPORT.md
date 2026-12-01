@@ -67,7 +67,7 @@ S11-00 принят после архитектурного ревью 2026-11-2
 | S11-31a | accepted (bounded host foundation only) | stage11 | `gpt-6.1-sol/high` review PASS 2026-12-01; focused `nat::tests`: 53/53; elevated `od-host` lib suite: 805 passed, 0 failed, 6 ignored; workspace check PASS; full package gate remains failed at ISSUE-720 | Trait backend, queues, L2/L3 parse and malformed-input handling; no product I/O loop (ISSUE-665) | S11-30 |
 | S11-31b | partial, not accepted | stage11 | Sol high: два DNS fix и тесты reviewed; ISSUE-671 открыта | DHCP и DNS-пересылка | S11-31a |
 | S11-31c | not_started | — | — | UDP и ICMP echo | S11-31a |
-| S11-31d | not_started | — | — | TCP | S11-31a |
+| S11-31d | partial, not accepted | stage11 | Sol high: sequence-order fix reviewed; ISSUE-666 открыта | TCP | S11-31a |
 | S11-31e | measured (preliminary, not accepted) | stage11 | Opus high: оформление исправлено, повторное ревью чистое; ISSUE-706 |  Измерение NAT на loopback | S11-31b, S11-31c, S11-31d |
 | S11-32 | partial (bounded BAR2 slice reviewed PASS) | — | gpt-6.1-sol/high: code/spec review PASS 2026-12-01; full task remains open | Модель NIC, совместимая с Intel 82540EM | S11-30, S11-31a; guest-driver evidence belongs to S11-33 |
 | S11-33 | not_started | — | — | Сквозной сетевой срез с Linux | S11-31e, S11-32; blocked до этапа 5 |
@@ -595,7 +595,9 @@ _Не начата. Раздел заполняется вместе с зада
 
 ### S11-31d. TCP
 
-_Не начата. Раздел заполняется вместе с задачей._
+**Статус (2026-12-01):** частичная реализация, S11-31d не принята. В TCP backend исправлен порядок приёма: неприемлемый номер последовательности пустого ACK теперь проверяется до изменения состояния ACK/окна. Ранее старый SEG.SEQ мог подтвердить и удалить ожидающие host bytes, после чего RTO не повторял их; в SynReceived такой ACK мог завершить handshake. Два детерминированных regression test проверяют сохранение байтов/повторной передачи и отказ перехода SynReceived. Независимый Sol high review не нашёл P1/P2.
+
+**Проверено:** `cargo fmt --all -- --check`, `cargo check -p od-host --offline`, оба новых regression test и FIN exception test; `git diff --check`. Широкий `nat::tcp_tests` запуск дал 42 pass и два отказа loopback socket с sandbox `Operation not permitted`; третий сбой FIN exception после правки проверен отдельным успешным повтором, вся группа заново не запускалась. Продуктовый цикл ввода-вывода, внешний TCP и гостевой путь не проверены ([ISSUE-665](../KNOWN_ISSUES.md#issue-665-nat-io-loop-not-wired), [ISSUE-666](../KNOWN_ISSUES.md#issue-666)).
 
 ### S11-31e. Измерение NAT на loopback
 
