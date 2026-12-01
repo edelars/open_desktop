@@ -26,6 +26,7 @@ pub(crate) struct LinuxVcpuCells {
     bios_sign_id: Cell<u64>,
     mtrr: Cell<MtrrState>,
     mca: Cell<McaState>,
+    tsc_write: Cell<Option<u64>>,
     fp: RefCell<GuestFpState>,
 }
 
@@ -47,8 +48,13 @@ impl LinuxVcpuCells {
             bios_sign_id: Cell::new(vcpu.guest_bios_sign_id),
             mtrr: Cell::new(vcpu.guest_mtrr),
             mca: Cell::new(vcpu.guest_mca),
+            tsc_write: Cell::new(vcpu.pending_tsc_write),
             fp: RefCell::new(vcpu.guest_fp.clone()),
         }
+    }
+
+    pub(crate) fn tsc_write_pending(&self) -> bool {
+        self.tsc_write.get().is_some()
     }
 
     /// Give every cell the value of the same cell of `other` (S7-32 slice S: the static coverage of
@@ -68,6 +74,7 @@ impl LinuxVcpuCells {
         self.bios_sign_id.set(other.bios_sign_id.get());
         self.mtrr.set(other.mtrr.get());
         self.mca.set(other.mca.get());
+        self.tsc_write.set(other.tsc_write.get());
         self.fp.borrow_mut().clone_from(&other.fp.borrow());
     }
 
@@ -105,6 +112,7 @@ impl LinuxVcpuCells {
         vcpu.guest_bios_sign_id = self.bios_sign_id.into_inner();
         vcpu.guest_mtrr = self.mtrr.into_inner();
         vcpu.guest_mca = self.mca.into_inner();
+        vcpu.pending_tsc_write = self.tsc_write.into_inner();
         vcpu.guest_fp = self.fp.into_inner();
     }
 }
@@ -112,6 +120,7 @@ impl LinuxVcpuCells {
 pub(crate) struct LinuxCpl0Profile {
     members: LinuxCpl0SetMembers,
     user_mode: bool,
+    windows_tsc_write: bool,
     msr: MsrProfile,
 }
 
@@ -120,9 +129,16 @@ impl LinuxCpl0Profile {
         Self {
             members,
             user_mode,
+            windows_tsc_write: false,
             // The profile names the MSR member; the current guest EFER comes from the vCPU.
             msr: MsrProfile::EferReadOnlyV1(board_efer),
         }
+    }
+
+    /// Enable the pending IA32_TSC write only for a multi-vCPU Windows interleaved profile.
+    pub(crate) fn with_windows_interleaved_tsc_write(mut self) -> Self {
+        self.windows_tsc_write = true;
+        self
     }
 
     /// Bind the instruction set to one vCPU and, when enabled, the board's PCI address latch.
@@ -206,6 +222,10 @@ impl LinuxCpl0Profile {
                 .with_msr_mtrr(&cpu.mtrr)
                 .with_msr_mca(&cpu.mca);
             record_member(format_args!("msr:windows"));
+            if self.windows_tsc_write {
+                set = set.with_msr_windows_tsc_write(&cpu.tsc_write);
+                record_member(format_args!("msr:windows_tsc_write"));
+            }
         }
         if members.fp_state {
             set = set.with_fp_state(&cpu.fp);

@@ -128,7 +128,10 @@ impl Inner {
             return Some(self.clock.snapshot().now_ns());
         }
         let (destination, vector) = self.io_apic.intin2_route()?;
-        if cpu != destination || !lapic.would_accept(vector) || self.stats.queue_faults != 0 {
+        if destination & (1 << cpu) == 0
+            || !lapic.would_accept(vector)
+            || self.stats.queue_faults != 0
+        {
             return None;
         }
         let now = self.clock.snapshot().now_ns();
@@ -359,9 +362,13 @@ mod tests {
     impl Rig {
         /// Entry 2 holds `VECTOR` (unmasked, edge, fixed) and the Local APIC is enabled by SVR.
         fn new() -> Self {
+            Self::with_cpus(1)
+        }
+
+        fn with_cpus(count: usize) -> Self {
             let clock = VirtualClockHandle::new(NS).unwrap();
             let devices = Pit8254Devices::new(clock.clone());
-            let lapic_device = LocalApic::new();
+            let lapic_device = LocalApic::with_cpus(count).unwrap();
             let lapic = lapic_device.handle();
             let io_device = IoApic::new(lapic.clone());
             let source = PitIoapicIrqSource::new(
@@ -572,6 +579,24 @@ mod tests {
         // The EOI gives the next edge back.
         rig.eoi();
         assert_eq!(rig.source.wake_ns(), Some(16762));
+    }
+
+    #[test]
+    fn m1b1_pit_deadline_is_visible_to_both_logical_targets() {
+        let mut rig = Rig::with_cpus(2);
+        {
+            let mut pair = rig.lapic.0.lock().unwrap();
+            pair.cpus[0].local.ldr = 1 << 24;
+            pair.cpus[1].local.ldr = 2 << 24;
+            pair.cpus[1].local.svr = 0x1ff;
+        }
+        rig.entry2(MASKED | u64::from(VECTOR));
+        rig.io_write(0, 0x15);
+        rig.io_write(0x10, 3 << 24);
+        rig.entry2((1 << 11) | u64::from(VECTOR));
+        rig.program(0x34, 10);
+        assert_eq!(rig.source.wake_ns_for(0), Some(8381));
+        assert_eq!(rig.source.wake_ns_for(1), Some(8381));
     }
 
     /// S4-38L8f: a masked entry 2 gives no wake time (the edge would be lost), and unmasking

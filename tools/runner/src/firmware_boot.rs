@@ -1148,6 +1148,7 @@ fn write_stop_snapshot(
     counters: Value,
     inputs: Value,
     peeks: &[stop_snapshot::Peek],
+    failure: Option<&od_machine::FirmwareBoardError>,
 ) -> Value {
     let Some(state) = board.diagnostic_vcpu_state(BOOT_VCPU) else {
         return json!({"path": path, "written": false, "error": "the board has no boot vCPU"});
@@ -1184,12 +1185,25 @@ fn write_stop_snapshot(
                 .collect::<Vec<_>>()
         );
     }
+    if let Some(trace) = failure.and_then(|error| board.diagnostic_ap_page_fault_walk(error)) {
+        snapshot["vcpus"][trace.vcpu]["ap_page_walk"] = stop_snapshot::ap_page_walk_json(&trace);
+    }
     let mut text = serde_json::to_string_pretty(&snapshot).expect("a JSON value serializes");
     text.push('\n');
     match fs::write(path, text) {
         Ok(()) => json!({"path": path, "written": true}),
         Err(error) => json!({"path": path, "written": false, "error": error.to_string()}),
     }
+}
+
+/// Read-only LAPIC timer state sampled while assembling the stopped run's vCPU report.
+fn lapic_timer_diagnostic(lapic: &od_machine::LocalApicHandle) -> Value {
+    let next_deadline_ns = lapic.next_timer_deadline();
+    json!({
+        "armed": next_deadline_ns.is_some(),
+        "next_deadline_ns": next_deadline_ns,
+        "vector": lapic.timer_vector(),
+    })
 }
 
 struct BootRun {
@@ -1860,6 +1874,7 @@ fn boot(
                     Value::Null,
                     inputs(),
                     &diagnostics.peeks,
+                    Some(&error),
                 );
             }
             if let Err(write_error) = std::fs::write(com1_out, board.com1_transcript()) {
@@ -1956,11 +1971,13 @@ fn boot(
                     let state = board
                         .diagnostic_vcpu_state(vcpu)
                         .expect("board vCPU exists");
-                    let (sent, targeted) = board.local_apic_of(vcpu).expect("board LAPIC exists").ipi_counts();
+                    let lapic = board.local_apic_of(vcpu).expect("board LAPIC exists");
+                    let (sent, targeted) = lapic.ipi_counts();
                     let revoke = board.turbo_revoke_diagnostics(vcpu);
             json!({"vcpu": vcpu, "retired": counters.retired, "cpl3_retired": counters.cpl3_retired, "quanta": counters.turns,
                 "steps": counters.steps, "wakes": counters.wakes,
                 "halts": counters.halts, "halted_ns": counters.halted_ns,
+                "lapic_timer": lapic_timer_diagnostic(&lapic),
                 "ipi_sent": {"fixed": sent[0], "nmi": sent[1], "init": sent[2], "sipi": sent[3]},
                 "ipi_received": {"fixed": targeted[0], "nmi": targeted[1], "init": targeted[2], "sipi": targeted[3]},
                 "revocations_drained": board.turbo_revocations_drained(vcpu),
@@ -2074,7 +2091,15 @@ fn boot(
                 "tsc_hz": report.tsc_hz,
                 "budget": budget,
             });
-            write_stop_snapshot(path, &board, reason, counters, inputs(), &diagnostics.peeks)
+            write_stop_snapshot(
+                path,
+                &board,
+                reason,
+                counters,
+                inputs(),
+                &diagnostics.peeks,
+                None,
+            )
         };
     }
     Ok(BootRun {
@@ -3325,6 +3350,11 @@ mod tests {
                 assert_eq!(snap["vcpus"].as_array().unwrap().len(), 2);
                 assert_eq!(run.report["vcpus"][0]["retired"], 1);
                 assert_eq!(run.report["vcpus"][1]["retired"], 0);
+                for vcpu in run.report["vcpus"].as_array().unwrap() {
+                    assert_eq!(vcpu["lapic_timer"]["armed"], false);
+                    assert_eq!(vcpu["lapic_timer"]["next_deadline_ns"], Value::Null);
+                    assert_eq!(vcpu["lapic_timer"]["vector"], Value::Null);
+                }
                 let sum: u64 = run.report["vcpus"]
                     .as_array()
                     .unwrap()
@@ -3379,6 +3409,36 @@ mod tests {
             vec!["quantum_instructions", "vcpus"]
         );
         assert!(one.difference(&two).next().is_none());
+    }
+
+    #[test]
+    fn lapic_timer_report_distinguishes_armed_and_unarmed_vcpus() {
+        use od_machine::{
+            AccessWidth, BusDevice, DeviceAccess, IoSpace, LocalApic, VirtualClockHandle,
+        };
+
+        let clock = VirtualClockHandle::new(1_000_000_000).unwrap();
+        let mut device = LocalApic::with_shared_timers(clock, 1_000_000_000, 2).unwrap();
+        let dword = |offset| DeviceAccess {
+            space: IoSpace::Mmio,
+            offset,
+            width: AccessWidth::Dword,
+        };
+        for vcpu in 0..2 {
+            device.write_from_cpu(vcpu, dword(0xf0), 0x1ff).unwrap();
+        }
+        device.write_from_cpu(1, dword(0x320), 0x40).unwrap();
+        device.write_from_cpu(1, dword(0x380), 1).unwrap();
+
+        let unarmed = lapic_timer_diagnostic(&device.handle_for(0).unwrap());
+        assert_eq!(unarmed["armed"], false);
+        assert_eq!(unarmed["next_deadline_ns"], Value::Null);
+        assert_eq!(unarmed["vector"], Value::Null);
+
+        let armed = lapic_timer_diagnostic(&device.handle_for(1).unwrap());
+        assert_eq!(armed["armed"], true);
+        assert!(armed["next_deadline_ns"].as_u64().is_some());
+        assert_eq!(armed["vector"], 0x40);
     }
 
     /// S7-32 slice W: `--tpm-log` is off by default, needs `--tpm` (also next to `--fv-app tpm`,

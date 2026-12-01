@@ -167,8 +167,8 @@ pub use rtc_cmos::{
     RtcCmosError,
 };
 pub use stop_diagnostic::{
-    DiagnosticReadError, DiagnosticReadFailure, DiagnosticTranslateError, DiagnosticTranslation,
-    VcpuDiagnosticState,
+    DiagnosticApPageWalk, DiagnosticPageWalkEntry, DiagnosticReadError, DiagnosticReadFailure,
+    DiagnosticTranslateError, DiagnosticTranslation, VcpuDiagnosticState,
 };
 pub use tpm_crb::{
     TPM_COMMAND_LOG_ENTRIES, TPM_CRB_BASE, TPM_CRB_LEN, TpmCommandLog, TpmCommandLogEntry,

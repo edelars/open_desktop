@@ -7,7 +7,9 @@
 //! only (see `guest_module`).
 
 use crate::guest_module::{GuestMemory, Lookup, ReadFault, find_module};
-use od_machine::{DiagnosticReadError, LoadedFirmwareBoard, VcpuDiagnosticState};
+use od_machine::{
+    DiagnosticApPageWalk, DiagnosticReadError, LoadedFirmwareBoard, VcpuDiagnosticState,
+};
 use serde_json::{Value, json};
 
 /// Bytes read at RIP.
@@ -22,6 +24,29 @@ const GPR_NAMES: [&str; 16] = [
 pub const MAX_PEEKS: usize = 16;
 pub const MAX_PEEK_BYTES: usize = 4096;
 const DEFAULT_PEEK_BYTES: usize = 64;
+
+/// Serializes a read-only physical chain for the stopped AP's page refusal.
+pub fn ap_page_walk_json(trace: &DiagnosticApPageWalk) -> Value {
+    let entries: Vec<_> = trace
+        .entries
+        .iter()
+        .map(|entry| {
+            json!({
+                "level": entry.level,
+                "physical": format!("0x{:x}", entry.physical),
+                "raw": entry.raw.map(|value| format!("0x{value:016x}")),
+                "status": entry.status,
+                "error": entry.error,
+            })
+        })
+        .collect();
+    json!({
+        "linear": format!("0x{:x}", trace.linear),
+        "cr3": format!("0x{:x}", trace.cr3),
+        "status": trace.status,
+        "entries": entries,
+    })
+}
 
 /// Where a `--peek` read starts (S7-32): an absolute guest-virtual address, or an offset from the
 /// base of the image that covers RIP at the stop (a kernel base moves with KASLR).
@@ -268,6 +293,29 @@ pub(crate) mod tests {
     use super::*;
     use crate::guest_module::tests::{FakeMemory, test_pe};
     use od_machine::{FirmwareBoardConfig, PagedProbeExit, load_firmware_image};
+
+    #[test]
+    fn ap_page_walk_json_preserves_high_addresses_and_failed_reads() {
+        let trace = DiagnosticApPageWalk {
+            vcpu: 1,
+            cr3: 0xf3ff_b000,
+            linear: 0x16fe,
+            status: "unreadable",
+            entries: vec![od_machine::DiagnosticPageWalkEntry {
+                level: 3,
+                physical: 0x1_06ef_0000,
+                raw: None,
+                status: "unreadable",
+                error: Some("unmapped".to_owned()),
+            }],
+        };
+        let value = ap_page_walk_json(&trace);
+        assert_eq!(value["linear"], "0x16fe");
+        assert_eq!(value["cr3"], "0xf3ffb000");
+        assert_eq!(value["entries"][0]["physical"], "0x106ef0000");
+        assert!(value["entries"][0]["raw"].is_null());
+        assert_eq!(value["entries"][0]["error"], "unmapped");
+    }
 
     const IMAGE_BYTES: usize = 0x40_0000;
     const LOAD_BASE: u64 = 0x20_0000;

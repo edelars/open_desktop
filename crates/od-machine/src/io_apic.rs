@@ -89,13 +89,11 @@ impl IoApicHandle {
             .set_nic_line(asserted)
     }
 
-    /// S4-38L8f: the route of INTIN2 as a question that changes nothing: `Some((cpu, vector))`
-    /// when the entry is unmasked (an edge would request `vector` on the Local APIC of vCPU
-    /// `cpu`), `None` when it is masked (an edge is lost).
-    pub(crate) fn intin2_route(&self) -> Option<(usize, u8)> {
+    /// S4-38L8f: the unmasked INTIN2 route as a vCPU bit mask and vector, or `None` when masked.
+    pub(crate) fn intin2_route(&self) -> Option<(u8, u8)> {
         let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let low = state.route.pins[2];
-        (low & MASK == 0).then(|| (usize::from(state.route.dest[2]), low as u8))
+        (low & MASK == 0).then(|| (state.route.dest_mask[2], low as u8))
     }
     /// INTIN2 (GSI 2), edge only (S4-29e). Caller serializes complete device operations.
     pub fn set_intin2(&self, high: bool) -> Result<(), DeviceError> {
@@ -2216,6 +2214,59 @@ mod tests {
         io.0.lock().unwrap().set_line2(false).unwrap();
         io.0.lock().unwrap().set_line2(true).unwrap();
         assert_eq!(apic.vector_state(0x53).0, true);
+    }
+
+    #[test]
+    fn m1b1_logical_fixed_reaches_both_and_lowest_only_one() {
+        let (mut bus, io, cpu0, cpu1) = smp_setup();
+        {
+            let mut pair = cpu0.0.lock().unwrap();
+            pair.cpus[0].local.ldr = 1 << 24;
+            pair.cpus[1].local.ldr = 2 << 24;
+        }
+        window_write(&mut bus, 0x15, 3 << 24).unwrap();
+        window_write(&mut bus, 0x14, u64::from(DEST_LOGICAL) | 0x52).unwrap();
+        io.set_intin2(true).unwrap();
+        assert!(cpu0.vector_state(0x52).0);
+        assert!(cpu1.vector_state(0x52).0);
+        io.set_intin2(false).unwrap();
+        window_write(
+            &mut bus,
+            0x14,
+            u64::from(DEST_LOGICAL | DELIVERY_LOWEST_PRIORITY) | 0x53,
+        )
+        .unwrap();
+        io.set_intin2(true).unwrap();
+        assert!(cpu0.vector_state(0x53).0);
+        assert!(!cpu1.vector_state(0x53).0);
+    }
+
+    #[test]
+    fn m1b1_logical_level_waits_for_both_eois_before_redelivery() {
+        let (mut bus, io, cpu0, cpu1) = smp_setup();
+        {
+            let mut pair = cpu0.0.lock().unwrap();
+            pair.cpus[0].local.ldr = 1 << 24;
+            pair.cpus[1].local.ldr = 2 << 24;
+        }
+        window_write(&mut bus, 0x19, 3 << 24).unwrap();
+        window_write(&mut bus, 0x18, u64::from(DEST_LOGICAL | LEVEL) | 0x51).unwrap();
+        io.set_intin4(true).unwrap();
+        assert_eq!(cpu0.acknowledge(), Some(0x51));
+        assert_eq!(cpu1.acknowledge(), Some(0x51));
+        cpu0.0.lock().unwrap().eoi(0).unwrap();
+        assert!(snapshot(&io).route.remote_irr);
+        assert!(!cpu0.vector_state(0x51).0);
+        cpu1.0.lock().unwrap().eoi(1).unwrap();
+        assert!(snapshot(&io).route.remote_irr);
+        assert!(cpu0.vector_state(0x51).0);
+        assert!(cpu1.vector_state(0x51).0);
+        io.set_intin4(false).unwrap();
+        assert_eq!(cpu0.acknowledge(), Some(0x51));
+        assert_eq!(cpu1.acknowledge(), Some(0x51));
+        cpu0.0.lock().unwrap().eoi(0).unwrap();
+        cpu1.0.lock().unwrap().eoi(1).unwrap();
+        assert!(!snapshot(&io).route.remote_irr);
     }
 
     /// S7-32: the HAL order "destination first, then the low dword with the logical mode": while

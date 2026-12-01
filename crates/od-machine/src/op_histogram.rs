@@ -217,6 +217,7 @@ fn classify_by_shape(operation: &Operation, name: &str) -> Option<&'static str> 
     if matches!(
         operation,
         Operation::LoadTr { .. }
+            | Operation::LoadTrMemory { .. }
             | Operation::LoadLdt { .. }
             | Operation::WriteDebugRegister { .. }
             | Operation::LoadFsSelectorReg { .. }

@@ -273,6 +273,11 @@ pub(crate) trait SmpHost {
     fn after_quantum(&mut self, _progress: crate::QuantumProgress) {}
     /// Publish accounting even when the quantum ends in an error or final stop.
     fn after_accounted(&mut self, _progress: crate::QuantumProgress) {}
+    /// Consume an architectural request whose effect is relative to successfully accounted time.
+    /// Return true to end this vCPU's current scheduler quantum after committing it.
+    fn after_clock_accounted(&mut self, _cpu: usize) -> bool {
+        false
+    }
     fn wants_quantum_hook(&self) -> bool {
         false
     }
@@ -971,6 +976,9 @@ impl SmpScheduler {
                 });
             }
             accounting.map_err(SmpError::Clock)?;
+            if host.after_clock_accounted(cpu) {
+                quantum_left = 0;
+            }
             let elapsed = now_after.saturating_sub(now_before);
             for sibling in 0..self.counters.len() {
                 if sibling != cpu && host.activity(sibling) == SchedActivity::Halted {
@@ -1162,6 +1170,25 @@ where
 
     fn after_accounted(&mut self, progress: crate::QuantumProgress) {
         self.board.set_unified_progress(Some(progress));
+    }
+
+    fn after_clock_accounted(&mut self, cpu: usize) -> bool {
+        if !self
+            .board
+            .vcpu(cpu)
+            .is_some_and(|vcpu| vcpu.pending_tsc_write.is_some())
+        {
+            return false;
+        }
+        let now_tsc = self.board.clock().tsc();
+        let Some(vcpu) = self.board.vcpu_mut(cpu) else {
+            return false;
+        };
+        let Some(requested) = vcpu.pending_tsc_write.take() else {
+            return false;
+        };
+        vcpu.guest_tsc_offset = requested.wrapping_sub(now_tsc);
+        true
     }
 
     fn wants_quantum_hook(&self) -> bool {

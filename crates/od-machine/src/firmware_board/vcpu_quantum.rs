@@ -248,6 +248,7 @@ fn quantum_loop(
     let rdtsc_read = Cell::new(false);
     let turbo_rdtsc_tick = std::sync::atomic::AtomicBool::new(false);
     let turbo_enabled = turbo.is_some();
+    let guest_tsc_offset = vcpu.guest_tsc_offset;
     let mut rdtsc = rdtsc_clock.map(|clock| {
         let rdtsc_read = &rdtsc_read;
         let turbo_rdtsc_tick = &turbo_rdtsc_tick;
@@ -257,7 +258,7 @@ fn quantum_loop(
             if turbo_enabled {
                 turbo_rdtsc_tick.store(true, std::sync::atomic::Ordering::Relaxed);
             }
-            clock.snapshot().tsc()
+            clock.snapshot().tsc().wrapping_add(guest_tsc_offset)
         }
     });
     let mut stop_without_turbo = || {

@@ -1,6 +1,6 @@
-//! The step from [`ProtectedCpu`] (the AP trampoline model, stopped at
-//! [`crate::protected_exec::ProtectedRefusal::Mode64TargetEntered`]) to a [`LongModeState`] that
-//! the ordinary long-mode interpreter runs (S6-16b, CPU_CONTRACT.md "S6-16b").
+//! The conversion from the AP trampoline's [`ProtectedCpu`] to the [`LongModeState`] used by
+//! the ordinary long-mode interpreter. The original S6-16b entry requires the fixture's completed
+//! target jump; M1b-2 also admits the architectural boundary after a far jump into long code.
 //!
 //! This is a pure conversion: it reads the [`ProtectedCpu`] and the state the processor kept over
 //! INIT and builds a new state; nothing is executed and no memory is touched. It lives in its own
@@ -9,7 +9,8 @@
 //! Sources: Intel SDM Vol. 3A (long mode, segment registers in 64-bit mode, Table 12-1 INIT
 //! state), Vol. 1 section 3.4.1.1, all from memory: the text is not in the repository.
 
-use crate::protected_exec::{EFER_LMA, ProtectedCpu};
+use crate::protected_exec::{CR0_PG, CR4_PAE, EFER_LMA, ProtectedCpu};
+use crate::real_mode_exec::CR0_PE;
 use crate::state::{
     CodeSegmentDescriptorCache, CpuActivity, DataSegmentDescriptorCache, FsDescriptorCache, Gdtr,
     Idtr, LongModeState, StiShadow,
@@ -35,6 +36,8 @@ pub enum LongEntryRefusal {
     CodeSegmentNotLong { cs_flags: u8 },
     /// `CS.D` is set together with `L`: the reserved combination (`#GP` on a far transfer).
     CodeSegmentDefaultSizeSet { cs_flags: u8 },
+    /// Protected mode, paging, and PAE are required for an active long-mode code segment.
+    ControlRegistersNotReady { cr0: u32, cr4: u32 },
 }
 
 impl ProtectedCpu {
@@ -55,6 +58,27 @@ impl ProtectedCpu {
         if !self.target_entered {
             return Err(LongEntryRefusal::TargetNotEntered);
         }
+        self.convert_long_mode(preserved)
+    }
+
+    /// Convert at an architectural long-code boundary, without requiring the fixture's target jump.
+    pub fn into_long_code_mode(
+        &self,
+        preserved: &LongModeState,
+    ) -> Result<LongModeState, LongEntryRefusal> {
+        if self.cr0 & (CR0_PE | CR0_PG) != CR0_PE | CR0_PG || self.cr4 & CR4_PAE == 0 {
+            return Err(LongEntryRefusal::ControlRegistersNotReady {
+                cr0: self.cr0,
+                cr4: self.cr4,
+            });
+        }
+        self.convert_long_mode(preserved)
+    }
+
+    fn convert_long_mode(
+        &self,
+        preserved: &LongModeState,
+    ) -> Result<LongModeState, LongEntryRefusal> {
         if self.efer & EFER_LMA == 0 {
             return Err(LongEntryRefusal::LongModeNotActive { efer: self.efer });
         }
@@ -153,6 +177,23 @@ mod tests {
 
     const TARGET: u64 = 0xFFFF_FFFF_8139_C090;
 
+    #[test]
+    fn architectural_long_code_entry_does_not_require_fixture_target() {
+        let mut cpu = at_target();
+        let expected = cpu.into_long_mode(&preserved()).unwrap();
+        cpu.target_entered = false;
+        assert_eq!(
+            cpu.into_long_mode(&preserved()),
+            Err(LongEntryRefusal::TargetNotEntered)
+        );
+        assert_eq!(cpu.into_long_code_mode(&preserved()), Ok(expected));
+        cpu.cr4 &= !CR4_PAE;
+        assert!(matches!(
+            cpu.into_long_code_mode(&preserved()),
+            Err(LongEntryRefusal::ControlRegistersNotReady { .. })
+        ));
+    }
+
     fn seg(selector: u16, base: u32, limit: u32, access: u8, flags: u8) -> ProtectedSegment {
         ProtectedSegment {
             selector,
@@ -186,6 +227,7 @@ mod tests {
             cr3: 0x0000_4000,
             cr4: 0x0000_00A0,
             efer: 0x0000_0D01,
+            windows_msrs: None,
             pdptes: [0; 4],
             pse36: false,
             cs: seg(0x10, 0, 0xFFFF_FFFF, 0x9B, 0xA),

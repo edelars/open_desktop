@@ -85,6 +85,7 @@ pub const fn cpl3_class(operation: &Operation) -> Cpl3Class {
         | Operation::WriteControl { .. }
         | Operation::ReadDebugRegister { .. }
         | Operation::LoadTr { .. }
+        | Operation::LoadTrMemory { .. }
         | Operation::LoadLdt { .. }
         | Operation::WriteDebugRegister { .. }
         | Operation::ReadCr0

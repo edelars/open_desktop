@@ -438,6 +438,7 @@ fn model_of_state(
     }
     let data = |selector| flat_segment(selector, 0x93);
     let model = ProtectedCpu {
+        windows_msrs: None,
         gpr,
         eip: narrow("RIP", state.rip)?,
         rip_high: 0,

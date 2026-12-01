@@ -209,6 +209,10 @@ pub(crate) struct Vcpu {
     /// The guest `IA32_KERNEL_GS_BASE` (S4-38L7au): `0` until a guest `WRMSR` (no canonical
     /// check; `SWAPGS` is not modelled). Only stored.
     pub(crate) guest_kernel_gs_base: u64,
+    /// Per-vCPU IA32_TSC offset: the guest reads `board.clock().tsc() + offset` modulo 2^64.
+    pub(crate) guest_tsc_offset: u64,
+    /// Transient IA32_TSC WRMSR request, committed by the scheduler after accounting its quantum.
+    pub(crate) pending_tsc_write: Option<u64>,
     /// The guest `IA32_PAT` of the Windows MSR member (S7-32 slice F): the power-up value
     /// [`od_isa::msr::IA32_PAT_RESET`] until a guest `WRMSR`. Carried between runs like the other
     /// MSR cells; memory types are not modelled.
@@ -266,6 +270,8 @@ impl Vcpu {
             guest_sysenter_eip: 0,
             guest_syscall_mask: 0,
             guest_kernel_gs_base: 0,
+            guest_tsc_offset: 0,
+            pending_tsc_write: None,
             guest_pat: od_isa::msr::IA32_PAT_RESET,
             guest_misc_enable: od_isa::msr::IA32_MISC_ENABLE_RESET,
             guest_bios_sign_id: 0,
@@ -365,6 +371,7 @@ impl Vcpu {
             self.legacy = Some(LegacyCpu::Real(init_cpu_for(old_cr0, self.cpuid)));
             self.guest_efer = 0;
             self.guest_cr2 = Some(0);
+            self.pending_tsc_write = None;
             self.skip_first_boundary = false;
             // INIT-reset also ends the NMI-blocked state (the LAPIC latch goes with it, owner's
             // decision S6-12b (a)): the processor restarts in real mode with no handler running.
@@ -817,6 +824,20 @@ mod tests {
         ap.state.activity = Some(CpuActivity::Shutdown);
         ap.apply_startup(INIT_ONLY);
         assert_eq!(ap.activity(), CpuActivity::WaitForSipi);
+    }
+
+    #[test]
+    fn tsc_offset_survives_init_and_sipi_but_pending_write_does_not_survive_init() {
+        let mut ap = Vcpu::new_ap(1);
+        ap.guest_tsc_offset = 0xfedc_ba98_7654_3210;
+        ap.pending_tsc_write = Some(0x1234);
+        ap.apply_startup(INIT_ONLY);
+        assert_eq!(ap.guest_tsc_offset, 0xfedc_ba98_7654_3210);
+        assert_eq!(ap.pending_tsc_write, None);
+
+        ap.apply_startup(sipi_only(0x10));
+        assert_eq!(ap.guest_tsc_offset, 0xfedc_ba98_7654_3210);
+        assert_eq!(ap.activity(), CpuActivity::Running);
     }
 
     #[test]

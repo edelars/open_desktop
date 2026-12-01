@@ -203,6 +203,7 @@ fn the_configuration_checks_the_32_bit_paging_register_state() {
 #[test]
 fn a_protected_mode_model_on_32_bit_paging_is_a_32_bit_snapshot() {
     let mut cpu = od_isa::protected_exec::ProtectedCpu {
+        windows_msrs: None,
         gpr: [0; 8],
         eip: 0,
         rip_high: 0,

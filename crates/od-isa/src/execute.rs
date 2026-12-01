@@ -2062,6 +2062,8 @@ pub struct Cpl0ProfileSet<'a> {
     /// S2-26h: the Windows-boot MSR file; `(IA32_PAT cell, IA32_MISC_ENABLE cell)`.
     msr_windows: Option<(&'a Cell<u64>, &'a Cell<u64>)>,
     msr_windows_unknown_stop: bool,
+    /// Pending WRMSR IA32_TSC request for a caller that accounts before committing it.
+    msr_windows_tsc_write: Option<&'a Cell<Option<u64>>>,
     /// S7-32 slices F and I: IA32_BIOS_SIGN_ID and the MTRR and MCA files of the Windows member.
     msr_files: WindowsMsrFiles<'a>,
     halt: Option<&'a crate::HaltProfile>,
@@ -2098,6 +2100,7 @@ impl<'a> Cpl0ProfileSet<'a> {
             msr_apic_base: None,
             msr_windows: None,
             msr_windows_unknown_stop: false,
+            msr_windows_tsc_write: None,
             msr_files: WindowsMsrFiles {
                 bios_sign_id: None,
                 mtrr: None,
@@ -2369,7 +2372,8 @@ impl<'a> Cpl0ProfileSet<'a> {
     /// [`crate::msr::windows_msr_write_decision`] (reserved bits and non-canonical addresses are
     /// `#GP(0)`, a MISC_ENABLE bit the model lacks is `Unsupported`, both without a state change;
     /// SYSENTER_CS bits 63:32 are ignored on write and read as zero);
-    /// `RDMSR` of IA32_TSC (`0x10`) returns the set's RDTSC source (`WRMSR 0x10` is a stop, S7-32);
+    /// `RDMSR` of IA32_TSC (`0x10`) returns the set's RDTSC source (`WRMSR 0x10` stays a stop unless
+    /// the caller adds [`Self::with_msr_windows_tsc_write`] and commits the pending request after accounting);
     /// since S7-32 slice T the read-only MSRs of [`crate::msr::windows_msr_read_only_value`] read
     /// their value (`WRMSR` is `#GP(0)`) and the MSRs the virtual CPU does not have
     /// ([`crate::msr::windows_msr_absent`]) are `#GP(0)` for both directions, also with
@@ -2396,6 +2400,15 @@ impl<'a> Cpl0ProfileSet<'a> {
     /// the direction from the opcode at RIP (`0F 32` read, `0F 30` write).
     pub const fn with_msr_windows_unknown_as_stop(mut self) -> Self {
         self.msr_windows_unknown_stop = true;
+        self
+    }
+
+    /// Admit CPL0 `WRMSR IA32_TSC` as a pending request. The caller stops this vCPU at the next
+    /// instruction boundary, accounts the retired prefix, and only then consumes the request.
+    /// Reads continue to use the RDTSC source. Without this member `WRMSR IA32_TSC` remains an
+    /// explicit stop; this is intended only for the Windows interleaved SMP profile.
+    pub const fn with_msr_windows_tsc_write(mut self, pending: &'a Cell<Option<u64>>) -> Self {
+        self.msr_windows_tsc_write = Some(pending);
         self
     }
 
@@ -2437,18 +2450,19 @@ impl<'a> Cpl0ProfileSet<'a> {
 
     /// S2-26h: the Windows member needs the other MSR members and valid cells.
     const fn windows_msr_members_present(&self) -> bool {
-        self.msr_windows.is_none()
-            || (matches!(self.msr, Some(MsrProfile::EferReadOnlyV1(_)))
-                && self.msr_efer.is_some()
-                && self.msr_bases
-                && self.msr_apic_base.is_some()
-                && self.msr_star.is_some()
-                && self.msr_lstar.is_some()
-                && self.msr_cstar.is_some()
-                && self.msr_syscall_mask.is_some()
-                && self.msr_sysenter_cs.is_some()
-                && self.msr_sysenter_stack.is_some()
-                && self.msr_kernel_gs_base.is_some())
+        (self.msr_windows_tsc_write.is_none() || (self.msr_windows.is_some() && self.rdtsc))
+            && (self.msr_windows.is_none()
+                || (matches!(self.msr, Some(MsrProfile::EferReadOnlyV1(_)))
+                    && self.msr_efer.is_some()
+                    && self.msr_bases
+                    && self.msr_apic_base.is_some()
+                    && self.msr_star.is_some()
+                    && self.msr_lstar.is_some()
+                    && self.msr_cstar.is_some()
+                    && self.msr_syscall_mask.is_some()
+                    && self.msr_sysenter_cs.is_some()
+                    && self.msr_sysenter_stack.is_some()
+                    && self.msr_kernel_gs_base.is_some()))
     }
 
     /// S2-26h: every Windows-list cell holds a value its MSR can hold.
@@ -2928,6 +2942,8 @@ struct GuestMsrCells<'a> {
     windows: Option<(&'a Cell<u64>, &'a Cell<u64>)>,
     /// S7-32 slice F: an index outside the Windows list is a stop instead of `#GP(0)`.
     windows_unknown_stop: bool,
+    /// Optional IA32_TSC write request, consumed only after the caller accounts the instruction.
+    windows_tsc_write: Option<&'a Cell<Option<u64>>>,
     /// S7-32 slices F and I: the IA32_BIOS_SIGN_ID cell and the MTRR and MCA files of the Windows
     /// member, behind one reference: the profiles are passed to every step by value, so a new
     /// file does not grow them.
@@ -18889,7 +18905,7 @@ pub fn prepare_paged_ltr_ax(
     if context.privilege != PrivilegeLevel::Ring0 {
         return fault(13, Some(0));
     }
-    let selector = state.gpr[0] as u16;
+    let selector = state.gpr[Register::Rax as usize] as u16;
     if selector & !3 == 0 {
         return fault(13, Some(0));
     }
@@ -31458,6 +31474,7 @@ fn run_cpl0_profile_set_inner<M: GuestMemory>(
                 || set.msr_tdx_keyid_partitioning_read
                 || set.msr_apic_base.is_some()
                 || set.msr_windows.is_some()
+                || set.msr_windows_tsc_write.is_some()
                 || set.syscall
             {
                 Some(GuestMsrCells {
@@ -31473,6 +31490,7 @@ fn run_cpl0_profile_set_inner<M: GuestMemory>(
                     apic_base: set.msr_apic_base,
                     windows: set.msr_windows,
                     windows_unknown_stop: set.msr_windows_unknown_stop,
+                    windows_tsc_write: set.msr_windows_tsc_write,
                     files: &set.msr_files,
                     syscall: set.syscall,
                 })
@@ -46112,11 +46130,23 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             // and `RDTSC` agree at every instruction. Like `RDTSC` it needs the RDTSC member and a
             // source (otherwise a stop); each read is one more call of the source, so the RDTSC
             // diagnostics of the caller (counts, quantum cuts on a TSC read) count it as a read of
-            // the TSC. The model keeps no TSC offset, so `WRMSR 0x10` is an explicit stop (see
-            // `windows_msr_is_known`); the source is not called then.
+            // the TSC. `WRMSR 0x10` is an explicit stop unless the Windows interleaved SMP owner
+            // binds a pending-write cell; that owner commits it only after accounting this step.
             if msr_index == crate::msr::IA32_TIME_STAMP_COUNTER {
-                let source = match (instruction.operation, rdtsc_controls, rdtsc_source) {
-                    (Operation::ReadMsr, Some(_), Some(source)) => source,
+                if instruction.operation == Operation::WriteMsr {
+                    let Some(pending) = cells.windows_tsc_write else {
+                        return Ok(StepOutcome::Unsupported {
+                            opcode: instruction.opcode.byte,
+                        });
+                    };
+                    let value = (u64::from(state.gpr[Register::Rdx as usize] as u32) << 32)
+                        | u64::from(state.gpr[Register::Rax as usize] as u32);
+                    pending.set(Some(value));
+                    state.rip = next_rip;
+                    return Ok(StepOutcome::Advanced);
+                }
+                let source = match (rdtsc_controls, rdtsc_source) {
+                    (Some(_), Some(source)) => source,
                     _ => {
                         return Ok(StepOutcome::Unsupported {
                             opcode: instruction.opcode.byte,
@@ -49898,6 +49928,14 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         // admitted only inside the CPL0 profile set at CPL0 in Long64 and only when a GDTR is
         // modeled (no TR value is invented).
         Operation::LoadTr { .. } => {
+            control_policy.is_some()
+                && context.privilege == PrivilegeLevel::Ring0
+                && context.mode == crate::memory::InstructionMode::Long64
+                && state.gdtr.is_some()
+        }
+        // S7-32 M1b: LTR m16 has the same CPL0/GDTR gate as LTR r/m16; its source is read only
+        // after the privilege layer has had a chance to raise #GP(0).
+        Operation::LoadTrMemory { .. } => {
             control_policy.is_some()
                 && context.privilege == PrivilegeLevel::Ring0
                 && context.mode == crate::memory::InstructionMode::Long64
@@ -63707,6 +63745,21 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                 Err(error) => return report_memory_error(error),
             }
         }
+        Operation::LoadTrMemory { source } => {
+            let selector = match read_memory_operand(state, memory, context, next_rip, source) {
+                Ok(selector) => selector as u16,
+                Err(error) => return report_memory_error(error),
+            };
+            match load_tr_cpl0(state, memory, context, selector) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Ok(StepOutcome::Unsupported {
+                        opcode: instruction.opcode.byte,
+                    });
+                }
+                Err(error) => return report_memory_error(error),
+            }
+        }
         Operation::LoadLdt { source } => {
             // S4-38L7aw: only the null selector (0..=3) is executed: LDTR becomes unusable, no
             // descriptor is read and nothing but RIP changes. A non-null selector (GDT read and
@@ -68785,7 +68838,7 @@ fn io_permitted_by_tss(
     Ok(Some(bits & mask == 0))
 }
 
-/// `LTR r/m16` register form (`0F 00 /3`, mod = 11) inside the CPL0 profile set (S4-38L7am), at
+/// `LTR r/m16` (`0F 00 /3`) inside the CPL0 profile set, at
 /// CPL0 in 64-bit mode with a modeled GDTR. The selector and descriptor rules are those of the
 /// bounded paged `LTR AX` (`prepare_paged_ltr_ax`, `validate_tss_descriptor`):
 ///
@@ -69251,7 +69304,7 @@ fn logic_result(
     (result, flags)
 }
 
-fn shift_count(kind: ShiftKind, size: OperandSize, raw: u8) -> u8 {
+pub(crate) fn shift_count(kind: ShiftKind, size: OperandSize, raw: u8) -> u8 {
     let width = (size.bytes() * 8) as u8;
     let masked = raw & if width == 64 { 0x3f } else { 0x1f };
     match kind {
@@ -69262,7 +69315,7 @@ fn shift_count(kind: ShiftKind, size: OperandSize, raw: u8) -> u8 {
     }
 }
 
-fn shift_result(
+pub(crate) fn shift_result(
     size: OperandSize,
     kind: ShiftKind,
     lhs: u64,
@@ -176536,6 +176589,87 @@ mod tests {
             privilege: PrivilegeLevel::Ring0,
             ..AccessContext::default()
         }
+    }
+
+    #[test]
+    fn ltr_m16_reads_selector_then_commits_busy_tr_and_rip() {
+        let code = [0x0f, 0x00, 0x18]; // LTR word ptr [RAX]
+        let mut state = LongModeState {
+            cr0: Some(Cr0Profile::BASE),
+            cr4: Some(Cr4Profile::BASE),
+            activity: Some(crate::CpuActivity::Running),
+            sti_shadow: Some(crate::StiShadow::Clear),
+            gdtr: Some(Gdtr {
+                base: 0x1010,
+                limit: 0x1f,
+            }),
+            ..LongModeState::default()
+        };
+        state.gpr[Register::Rax as usize] = 0x1000;
+        let mut memory = Memory::new(&code);
+        memory.bytes.resize(64, 0);
+        memory.bytes[..2].copy_from_slice(&8u16.to_le_bytes());
+        memory.bytes[0x18..0x28].copy_from_slice(&[
+            0x67, 0x45, 0x78, 0x56, 0x34, 0x89, 0x91, 0x12, 0x00, 0x80, 0xff, 0xff, 0, 0, 0, 0,
+        ]);
+        let set = Cpl0ProfileSet::new(ControlRegisterPolicy::Cpl0BaseLong64V1);
+        let result = run_with_cpl0_profile_set(
+            &mut state,
+            &mut memory,
+            RunConfig {
+                instruction_budget: 1,
+                stop_rip: None,
+                context: lgdt_ring0(),
+            },
+            crate::INTEGER_FLAGS,
+            &set,
+            None,
+            || false,
+        )
+        .unwrap();
+
+        assert_eq!(result.instructions_executed, 1);
+        assert_eq!(state.rip, 3);
+        let tr = state.tr.expect("LTR loads the modeled task register");
+        assert_eq!(tr.selector, 8);
+        assert_eq!(tr.access, 0x8b);
+        assert_eq!(memory.accesses[0], (AccessKind::Read, 0x1000, 2));
+        assert_eq!(memory.bytes[0x1d], 0x8b);
+        assert_eq!(state.gpr[Register::Rax as usize], 0x1000);
+    }
+
+    #[test]
+    fn paged_ltr_ax_preparation_refuses_memory_source_without_reading_it() {
+        let code = [0x0f, 0x00, 0x9f, 0, 1, 0, 0];
+        let mut state = LongModeState {
+            cr0: Some(Cr0Profile::BASE),
+            cr3: Some(0x1000),
+            cr4: Some(Cr4Profile::BASE),
+            activity: Some(crate::CpuActivity::Running),
+            sti_shadow: Some(crate::StiShadow::Clear),
+            gdtr: Some(Gdtr {
+                base: 0x1010,
+                limit: 0x1f,
+            }),
+            ..LongModeState::default()
+        };
+        state.gpr[Register::Rdi as usize] = 0xf00;
+        let mut memory = Memory::new(&code);
+        assert!(matches!(
+            prepare_paged_ltr_ax(
+                &state,
+                &mut memory,
+                lgdt_ring0(),
+                0xd00,
+                crate::INTEGER_FLAGS
+            ),
+            PagedLtrPreparation::Exit(PagedProbeResult {
+                exit: PagedProbeExit::Unsupported { opcode: 0x9f },
+                ..
+            })
+        ));
+        assert!(memory.accesses.is_empty());
+        assert_eq!(memory.fetches, [0, 1, 2]);
     }
 
     fn paged_lgdt_state(rbp: u64) -> LongModeState {

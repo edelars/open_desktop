@@ -1833,12 +1833,12 @@ impl LoadedFirmwareBoard {
                 "thread_parts: the board is not in the parallel execution mode",
             ));
         }
-        self.quantum_parts()
+        self.quantum_parts(false)
     }
 
     /// The shared vCPU quantum in the single-stream scheduler uses the same service view as the
     /// parallel workers while retaining interleaved memory ordering.
-    pub(crate) fn interleaved_quantum_parts(
+    pub(crate) fn windows_interleaved_quantum_parts(
         &mut self,
     ) -> Result<ThreadParts<'_>, FirmwareBoardError> {
         if self.bus.execution_mode() != crate::ExecutionMode::Interleaved {
@@ -1846,10 +1846,13 @@ impl LoadedFirmwareBoard {
                 "interleaved quantum parts: the board is not in interleaved execution mode",
             ));
         }
-        self.quantum_parts()
+        self.quantum_parts(self.vcpus.len() > 1)
     }
 
-    fn quantum_parts(&mut self) -> Result<ThreadParts<'_>, FirmwareBoardError> {
+    fn quantum_parts(
+        &mut self,
+        force_rdtsc_source: bool,
+    ) -> Result<ThreadParts<'_>, FirmwareBoardError> {
         if self.console_context_parser.is_some() || self.uart_output_context.is_some() {
             return Err(FirmwareBoardError::Config(
                 "quantum parts: the console context hooks are not supported by shared quanta",
@@ -1886,7 +1889,7 @@ impl LoadedFirmwareBoard {
             irq_source: &mut *self.irq_source,
             owner,
             clock: &self.clock,
-            rdtsc_clock: self.rdtsc_tick.as_ref().map(|_| &self.clock),
+            rdtsc_clock: (force_rdtsc_source || self.rdtsc_tick.is_some()).then_some(&self.clock),
             com1: &mut self.com1_log,
             page_table_root: self.page_table_root,
         })
@@ -1971,6 +1974,56 @@ impl LoadedFirmwareBoard {
             diagnostic.cpl = Some((cs & 3) as u8);
         }
         Some(diagnostic)
+    }
+
+    /// Captures the page-table chain of a stopped AP's protected-mode page refusal without writes.
+    pub fn diagnostic_ap_page_fault_walk(
+        &self,
+        error: &FirmwareBoardError,
+    ) -> Option<crate::DiagnosticApPageWalk> {
+        let FirmwareBoardError::ApLegacyRefused {
+            cpu,
+            refusal:
+                crate::ApLegacyRefusal::Protected(od_isa::protected_exec::ProtectedRefusal::PageFault {
+                    linear,
+                    ..
+                }),
+        } = error
+        else {
+            return None;
+        };
+        if *cpu == BOOT_VCPU_INDEX {
+            return None;
+        }
+        let state = self.diagnostic_vcpu_state(*cpu)?;
+        let cr3 = state.cr3?;
+        if state.cr0.unwrap_or(0) & (1 << 31) == 0
+            || state.cr4.unwrap_or(0) & (1 << 5) == 0
+            || state.cr4.unwrap_or(0) & (1 << 12) != 0
+            || state.efer & (1 << 10) == 0
+        {
+            return Some(crate::DiagnosticApPageWalk {
+                vcpu: *cpu,
+                linear: u64::from(*linear),
+                cr3,
+                status: "unsupported_paging_mode",
+                entries: Vec::new(),
+            });
+        }
+        Some(stop_diagnostic::trace_ap_page_walk(
+            |physical| {
+                let mut bytes = [0u8; 8];
+                self.bus.read_physical_bytes_readonly(
+                    GuestPhysicalAddress::new(physical),
+                    &mut bytes,
+                )?;
+                Ok(u64::from_le_bytes(bytes))
+            },
+            *cpu,
+            cr3,
+            u64::from(*linear),
+            state.efer & (1 << 11) != 0,
+        ))
     }
 
     /// Reads `output.len()` bytes of the guest-virtual space of vCPU `vcpu` (S8-10). The 4-level

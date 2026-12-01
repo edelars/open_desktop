@@ -117,12 +117,26 @@ unsafe fn inspect_smbios(system: *mut SystemTable) -> Option<()> {
         {
             return None;
         }
-        if kind == 4
-            && (formatted.get(8..16)? != [0x00, 0x06, 0, 0, 0, 0, 0, 0]
+        if kind == 4 {
+            let cpuid = core::arch::x86_64::__cpuid(1);
+            let processor_signature = u32::from_le_bytes(formatted.get(8..12)?.try_into().ok()?);
+            let processor_features = u32::from_le_bytes(formatted.get(12..16)?.try_into().ok()?);
+            let processor_counts = formatted.get(0x23..0x26)?;
+            let characteristics = formatted.get(0x26..0x28)?;
+            let processor_id_matches_cpuid =
+                processor_signature == cpuid.eax && processor_features == cpuid.edx;
+            let one_vcpu = processor_counts == [1, 1, 1]
+                && cpuid.edx & (1 << 28) == 0
+                && characteristics == [0x04, 0];
+            let two_vcpus = processor_counts == [2, 2, 2]
+                && cpuid.edx & (1 << 28) != 0
+                && characteristics == [0x0c, 0];
+            if !processor_id_matches_cpuid
+                || (!one_vcpu && !two_vcpus)
                 || formatted.get(0x14..0x18)? != [0xe8, 0x03, 0xe8, 0x03]
-                || formatted.get(0x23..0x26)? != [1, 1, 1])
-        {
-            return None;
+            {
+                return None;
+            }
         }
         if kind == 16 && (formatted.get(7..11)? != [0, 0, 2, 0] || formatted.get(0x0d) != Some(&1))
         {

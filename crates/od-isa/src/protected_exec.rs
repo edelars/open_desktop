@@ -16,15 +16,16 @@
 //! | `3b 05 disp32` / `3b 15 disp32` | `CMP EAX, m32` / `CMP EDX, m32` (DS:disp32) |
 //! | `0f 22 e0` / `d8`             | `MOV CR4, EAX` / `MOV CR3, EAX`          |
 //! | `b8 imm32` / `b9 imm32`       | `MOV EAX, imm32` / `MOV ECX, imm32`      |
-//! | `0f 32` / `0f 30`             | `RDMSR` / `WRMSR`, only with `ECX = 0xC0000080` (EFER) |
+//! | `0f 32` / `0f 30`             | `RDMSR` / `WRMSR`: EFER, and opt-in PAT/MISC_ENABLE |
 //! | `0f 22 c0`                    | `MOV CR0, EAX` (S6-14m: enables paging, below) |
 //! | `ea off32 sel16`              | `JMP FAR ptr16:32` (S6-14m, block 7 at `0x2065`) |
 //! | `ff 25 disp32`                | `JMP QWORD PTR [rip+disp32]` (S6-14n, block 8 at `0x20f0`, 64-bit mode only) |
 //!
 //! Everything else is [`ProtectedRefusal::Unsupported`] with the address and bytes and no state
-//! change: in particular `RDMSR`/`WRMSR` with any other `ECX` (the model has one MSR, EFER; the
-//! optional SME branch reads `0xC0010010` at `0x201f`, where a run stops), other `CMP`/`MOV`
-//! operand forms and every prefix byte (a `66` would select the 16-bit operand size).
+//! change, except for the additional M1b-2 Windows startup forms documented in CPU_CONTRACT.
+//! With [`ProtectedCpu::windows_msrs`] unset, only EFER is admitted; with it set, PAT and
+//! MISC_ENABLE additionally use the shared Windows MSR write policy. The SME MSR `0xC0010010`
+//! remains unsupported. Other unlisted operand forms and prefixes are refused.
 //!
 //! EFER (S6-14l): [`ProtectedCpu::efer`] is 0 at entry (after INIT). `RDMSR` returns it in
 //! `EDX:EAX`. `WRMSR` takes `EDX:EAX`: a bit outside `SCE` (0), `LME` (8), `LMA` (10) and `NXE`
@@ -32,7 +33,7 @@
 //! oracle as a shutdown without an IDT); `SCE`, `LME` and `NXE` are stored; the `LMA` bit of the
 //! written value is ignored and `LMA` keeps its value (observed in the oracle: KVM drops it without
 //! a fault). `WRMSR` never changes `LMA`; it becomes 1 only through `MOV CR0` with `PG = 1` while
-//! `LME` and `PAE` are set (S6-14m, below). No other MSR exists.
+//! `LME` and `PAE` are set (S6-14m, below).
 //!
 //! Paging and IA-32e (S6-14m, CPU_CONTRACT.md "S6-14m"). `MOV CR0, EAX` with `PG = 1` and `PE = 1`
 //! in `EAX`, `CR0.PG = 0`, `EFER.LME = 1`, `CR4.PAE = 1` and a CS that is not a 64-bit segment
@@ -157,8 +158,8 @@ use crate::paging::{
     WalkFeatures,
 };
 use crate::real_mode_exec::{
-    CR0_PE, EAX, ECX, EDX, ESP, RealModeCpu, RealModeMemory, TableRegister, UNSUPPORTED_BYTES_MAX,
-    logic_flags, sub_flags,
+    CR0_PE, EAX, ECX, EDI, EDX, ESP, RealModeCpu, RealModeMemory, TableRegister,
+    UNSUPPORTED_BYTES_MAX, logic_flags, sub_flags,
 };
 
 /// CR0.PG.
@@ -221,12 +222,33 @@ pub enum ProtectedSegReg {
 /// paging, S6-14m) and the compatibility-mode far jump `JMP ptr16:32`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProtectedInstruction {
+    /// Windows startup operations on DS:[EDI + displacement].
+    TestEdiImm {
+        disp: i8,
+        imm: u32,
+    },
+    MovFromEdi {
+        dst: usize,
+        disp: i32,
+    },
+    OrFromEdi {
+        dst: usize,
+        disp: i32,
+    },
+    AndEaxImm(u32),
+    AndEdxImm(i8),
+    OrEaxImm(u32),
+    MovEaxCr4,
+    JmpFarEdi(i8),
     /// `8e /r` with `mod = 3`, `rm = EDX`: `MOV Sreg, EDX`.
     MovSegFromEdx(ProtectedSegReg),
     /// `81 c4 imm32`.
     AddEspImm32(u32),
     /// `0f ba 25 disp32 imm8`: `BT DWORD PTR ds:disp32, imm8`.
-    BtDsImm8 { disp: u32, bit: u8 },
+    BtDsImm8 {
+        disp: u32,
+        bit: u8,
+    },
     /// `73 cb`: `JAE rel8`.
     JaeRel8(i8),
     /// `75 cb`: `JNE rel8`.
@@ -257,9 +279,14 @@ pub enum ProtectedInstruction {
     /// `0f 22 c0`: enables paging and IA-32e mode (see the module documentation).
     MovCr0Eax,
     /// `ea off32 sel16`: `JMP FAR ptr16:32` (32-bit operand size, no prefix).
-    JmpFarPtr { selector: u16, offset: u32 },
+    JmpFarPtr {
+        selector: u16,
+        offset: u32,
+    },
     /// `ff 25 disp32`: `JMP QWORD PTR [rip+disp32]` in 64-bit mode (block 8, S6-14n).
-    JmpIndirectRipRel { disp: i32 },
+    JmpIndirectRipRel {
+        disp: i32,
+    },
     /// `b8 imm32`.
     MovEaxImm32(u32),
     /// `b9 imm32`.
@@ -362,6 +389,8 @@ pub enum ProtectedRefusal {
     /// `WRMSR` of EFER with a bit outside [`EFER_WRITABLE_MASK`] in `EDX:EAX` (`value`): the
     /// hardware raises `#GP(0)`.
     EferWriteReservedBits { eip: u32, value: u64 },
+    /// An invalid value for a modelled Windows MSR was rejected.
+    WindowsMsrWriteRefused { eip: u32, index: u32, value: u64 },
     /// `MOV CR4, EAX` with a bit above bit 10 set (a model refusal: the profile enables none of
     /// those features); `value` is EAX.
     Cr4WriteUnmodelled { eip: u32, value: u32 },
@@ -477,9 +506,11 @@ pub struct ProtectedCpu {
     pub cr3: u32,
     /// Stored by `MOV CR4, EAX` (bits 0..10 and `SMEP`, bit 20, only).
     pub cr4: u32,
-    /// `IA32_EFER`, the only MSR: 0 at entry; `WRMSR` stores `SCE`, `LME`, `NXE`. `LMA` is never
+    /// `IA32_EFER`: 0 at entry; `WRMSR` stores `SCE`, `LME`, `NXE`. `LMA` is never
     /// changed by `WRMSR`; it becomes 1 at `MOV CR0` with `PG = 1` while `LME` and `PAE` are set.
     pub efer: u64,
+    /// Optional Windows MSR cells, initialized from the owning vCPU.
+    pub windows_msrs: Option<(u64, u64)>,
     /// The PDPTE registers of PAE paging (S2-25): loaded at `MOV CR0` (enabling paging), `MOV CR3`
     /// and `MOV CR4` (changing PAE, PGE or PSE) while `CR0.PG = 1`, `CR4.PAE = 1` and `LMA = 0`;
     /// 0 and unused otherwise.
@@ -555,10 +586,13 @@ impl ProtectedCpu {
             cr3: 0,
             cr4: 0,
             efer: 0,
+            windows_msrs: None,
             pdptes: [0; 4],
             pse36: false,
             cs,
-            ds: real_data_segment(real.mode.ds),
+            ds: real
+                .ds_protected
+                .unwrap_or_else(|| real_data_segment(real.mode.ds)),
             es: real_data_segment(real.mode.es),
             ss: real_data_segment(real.mode.ss),
             fs: real_data_segment(real.mode.fs),
@@ -595,6 +629,7 @@ impl ProtectedCpu {
         real.gdtr = self.gdtr;
         real.idtr = self.idtr;
         real.cs_protected = None;
+        real.ds_protected = None;
         real.mode = RealModeState {
             cs: seg(self.cs),
             ds: seg(self.ds),
@@ -873,6 +908,37 @@ impl ProtectedCpu {
             });
         }
         match self.fetch(mem, 0)? {
+            0xF7 if self.fetch(mem, 1)? == 0x47 => Ok((
+                ProtectedInstruction::TestEdiImm {
+                    disp: self.fetch(mem, 2)? as i8,
+                    imm: self.fetch_u32(mem, 3)?,
+                },
+                7,
+            )),
+            0x25 => Ok((ProtectedInstruction::AndEaxImm(self.fetch_u32(mem, 1)?), 5)),
+            0x0D => Ok((ProtectedInstruction::OrEaxImm(self.fetch_u32(mem, 1)?), 5)),
+            0x83 if self.fetch(mem, 1)? == 0xE2 => Ok((
+                ProtectedInstruction::AndEdxImm(self.fetch(mem, 2)? as i8),
+                3,
+            )),
+            0x0B => {
+                let dst = match self.fetch(mem, 1)? {
+                    0x87 => EAX,
+                    0x97 => EDX,
+                    _ => return Err(self.unsupported(mem)),
+                };
+                Ok((
+                    ProtectedInstruction::OrFromEdi {
+                        dst,
+                        disp: self.fetch_u32(mem, 2)? as i32,
+                    },
+                    6,
+                ))
+            }
+            0xFF if self.fetch(mem, 1)? == 0x6F => Ok((
+                ProtectedInstruction::JmpFarEdi(self.fetch(mem, 2)? as i8),
+                3,
+            )),
             0x8E => {
                 let modrm = self.fetch(mem, 1)?;
                 let reg = match (modrm >> 3) & 7 {
@@ -898,6 +964,7 @@ impl ProtectedCpu {
                 ))
             }
             0x0F => match self.fetch(mem, 1)? {
+                0x20 if self.fetch(mem, 2)? == 0xE0 => Ok((ProtectedInstruction::MovEaxCr4, 3)),
                 0xBA => {
                     if self.fetch(mem, 2)? != 0x25 {
                         return Err(self.unsupported(mem));
@@ -934,6 +1001,32 @@ impl ProtectedCpu {
                 Ok((insn, 6))
             }
             0x8B => {
+                match self.fetch(mem, 1)? {
+                    0x47 => {
+                        return Ok((
+                            ProtectedInstruction::MovFromEdi {
+                                dst: EAX,
+                                disp: i32::from(self.fetch(mem, 2)? as i8),
+                            },
+                            3,
+                        ));
+                    }
+                    0x87 | 0x97 => {
+                        let dst = if self.fetch(mem, 1)? == 0x87 {
+                            EAX
+                        } else {
+                            EDX
+                        };
+                        return Ok((
+                            ProtectedInstruction::MovFromEdi {
+                                dst,
+                                disp: self.fetch_u32(mem, 2)? as i32,
+                            },
+                            6,
+                        ));
+                    }
+                    _ => {}
+                }
                 if self.fetch(mem, 1)? != 0x15 {
                     return Err(self.unsupported(mem));
                 }
@@ -1108,6 +1201,22 @@ impl ProtectedCpu {
     /// Checks a `MOV Sreg` load of `selector` and returns the new cache and, if the descriptor's
     /// accessed bit is clear, the *physical* address of the access byte to write. The descriptor
     /// is read (and written) through the paging walk when paging is on. Nothing is changed.
+    pub(crate) fn load_ds_before_protected_entry<M: RealModeMemory>(
+        real: &RealModeCpu,
+        mem: &mut M,
+        selector: u16,
+    ) -> Result<ProtectedSegment, ProtectedRefusal> {
+        let mut entered = *real;
+        entered.cs_protected = Some(real_data_segment(real.mode.cs));
+        let cpu = Self::from_real_entry(&entered).expect("PE checked by caller");
+        let (segment, write_at) =
+            cpu.check_segment_load(mem, ProtectedSegReg::Ds, selector, &mut Vec::new())?;
+        if let Some(at) = write_at {
+            assert!(mem.write_u8(at, segment.access), "can_write was true");
+        }
+        Ok(segment)
+    }
+
     fn check_segment_load<M: RealModeMemory>(
         &self,
         mem: &M,
@@ -1376,6 +1485,62 @@ impl ProtectedCpu {
         let shadow_before = self.mov_ss_shadow;
         let mut eip = next_eip;
         match insn {
+            ProtectedInstruction::TestEdiImm { disp, imm } => {
+                let addr = self.gpr[EDI].wrapping_add_signed(i32::from(disp));
+                let value = self.read_ds_u32(mem, addr, touches)?;
+                self.eflags = (self.eflags & !EFLAGS_ARITH) | logic_flags(value & imm);
+            }
+            ProtectedInstruction::MovFromEdi { dst, disp } => {
+                self.gpr[dst] =
+                    self.read_ds_u32(mem, self.gpr[EDI].wrapping_add_signed(disp), touches)?;
+            }
+            ProtectedInstruction::OrFromEdi { dst, disp } => {
+                let rhs =
+                    self.read_ds_u32(mem, self.gpr[EDI].wrapping_add_signed(disp), touches)?;
+                let result = self.gpr[dst] | rhs;
+                self.gpr[dst] = result;
+                self.eflags = (self.eflags & !EFLAGS_ARITH) | logic_flags(result);
+            }
+            ProtectedInstruction::AndEaxImm(imm) => {
+                self.gpr[EAX] &= imm;
+                self.eflags = (self.eflags & !EFLAGS_ARITH) | logic_flags(self.gpr[EAX]);
+            }
+            ProtectedInstruction::AndEdxImm(imm) => {
+                self.gpr[EDX] &= (imm as i32) as u32;
+                self.eflags = (self.eflags & !EFLAGS_ARITH) | logic_flags(self.gpr[EDX]);
+            }
+            ProtectedInstruction::OrEaxImm(imm) => {
+                self.gpr[EAX] |= imm;
+                self.eflags = (self.eflags & !EFLAGS_ARITH) | logic_flags(self.gpr[EAX]);
+            }
+            ProtectedInstruction::MovEaxCr4 => self.gpr[EAX] = self.cr4,
+            ProtectedInstruction::JmpFarEdi(disp) => {
+                let addr = self.gpr[EDI].wrapping_add_signed(i32::from(disp));
+                if u64::from(addr) + 5 > u64::from(self.ds.limit) {
+                    return Err(ProtectedRefusal::DataBeyondLimit {
+                        eip: self.eip,
+                        disp: addr,
+                        limit: self.ds.limit,
+                    });
+                }
+                let offset = self.read_ds_u32(mem, addr, touches)?;
+                let mut sel = [0u8; 2];
+                for (i, byte) in sel.iter_mut().enumerate() {
+                    let linear = self.ds.base.wrapping_add(addr).wrapping_add(4 + i as u32);
+                    let phys = self.physical(mem, linear, AccessKind::Read, touches)?;
+                    *byte = mem.read_u8(phys).ok_or(ProtectedRefusal::DataUnreadable {
+                        eip: self.eip,
+                        linear,
+                    })?;
+                }
+                let selector = u16::from_le_bytes(sel);
+                let (segment, write_at) = self.check_far_jump(mem, selector, offset, touches)?;
+                if let Some(at) = write_at {
+                    assert!(mem.write_u8(at, segment.access), "can_write was true");
+                }
+                self.cs = segment;
+                eip = offset;
+            }
             ProtectedInstruction::MovSegFromEdx(reg) => {
                 let selector = self.gpr[EDX] as u16;
                 let (segment, write_at) = self.check_segment_load(mem, reg, selector, touches)?;
@@ -1441,18 +1606,52 @@ impl ProtectedCpu {
                 self.eflags = (self.eflags & !EFLAGS_ARITH) | sub_flags(self.gpr[EDX], rhs);
             }
             ProtectedInstruction::Rdmsr => {
-                if self.gpr[ECX] != MSR_EFER {
-                    return Err(self.unsupported(mem));
-                }
-                self.gpr[EAX] = self.efer as u32;
-                self.gpr[EDX] = (self.efer >> 32) as u32;
+                let value = match (self.gpr[ECX], self.windows_msrs) {
+                    (MSR_EFER, _) => self.efer,
+                    (0x277, Some((pat, _))) => pat,
+                    (0x1a0, Some((_, misc))) => misc,
+                    _ => return Err(self.unsupported(mem)),
+                };
+                self.gpr[EAX] = value as u32;
+                self.gpr[EDX] = (value >> 32) as u32;
             }
             ProtectedInstruction::Wbinvd => {}
             ProtectedInstruction::Wrmsr => {
-                if self.gpr[ECX] != MSR_EFER {
-                    return Err(self.unsupported(mem));
-                }
                 let value = (u64::from(self.gpr[EDX]) << 32) | u64::from(self.gpr[EAX]);
+                if self.gpr[ECX] != MSR_EFER {
+                    let index = self.gpr[ECX];
+                    let Some((pat, misc)) = self.windows_msrs else {
+                        return Err(self.unsupported(mem));
+                    };
+                    let current = match index {
+                        0x277 => pat,
+                        0x1a0 => misc,
+                        _ => return Err(self.unsupported(mem)),
+                    };
+                    match crate::msr::windows_msr_write_decision(index, current, value) {
+                        crate::msr::WindowsMsrWrite::Accept => {}
+                        crate::msr::WindowsMsrWrite::GeneralProtection => {
+                            return Err(ProtectedRefusal::WindowsMsrWriteRefused {
+                                eip: self.eip,
+                                index,
+                                value,
+                            });
+                        }
+                        crate::msr::WindowsMsrWrite::Unsupported => {
+                            return Err(self.unsupported(mem));
+                        }
+                    }
+                    self.windows_msrs = Some(if index == 0x277 {
+                        (value, misc)
+                    } else {
+                        (pat, value)
+                    });
+                    self.eip = next_eip;
+                    if shadow_before {
+                        self.mov_ss_shadow = false;
+                    }
+                    return Ok(insn);
+                }
                 if value & !EFER_WRITABLE_MASK != 0 {
                     return Err(ProtectedRefusal::EferWriteReservedBits {
                         eip: self.eip,
@@ -1668,6 +1867,7 @@ mod tests {
             cr3: 0,
             cr4: 0,
             efer: 0,
+            windows_msrs: None,
             pdptes: [0; 4],
             pse36: false,
             cs: flat(0x08, 0x9B),
@@ -1691,6 +1891,43 @@ mod tests {
         ram[0x48..0x50].copy_from_slice(&FLAT_DATA_A_CLEAR);
         ram[0x50..0x58].copy_from_slice(&FLAT_DATA_A_SET);
         ram
+    }
+
+    #[test]
+    fn m1b2_windows_pm_edi_operands_and_msr_cells() {
+        let mut cpu = entry_cpu();
+        let mut ram = new_ram();
+        cpu.ds = flat(0x10, 0x93);
+        cpu.gpr[EDI] = 0x3000;
+        put(&mut ram, 0x3008, &8u32.to_le_bytes());
+        put(&mut ram, 0x3080, &0x1234_5678u32.to_le_bytes());
+        put(&mut ram, 0x3084, &0x8765_4321u32.to_le_bytes());
+        assert!(step_one(&mut cpu, &mut ram, &[0xf7, 0x47, 8, 8, 0, 0, 0]).is_ok());
+        assert_eq!(cpu.eflags & EFLAGS_ZF, 0);
+        cpu.eip = 0x2000;
+        assert!(step_one(&mut cpu, &mut ram, &[0x8b, 0x87, 0x80, 0, 0, 0]).is_ok());
+        assert_eq!(cpu.gpr[EAX], 0x1234_5678);
+        cpu.eip = 0x2000;
+        assert!(step_one(&mut cpu, &mut ram, &[0x0b, 0x97, 0x84, 0, 0, 0]).is_ok());
+        assert_eq!(cpu.gpr[EDX], 0x8767_4339);
+        cpu.windows_msrs = Some((
+            crate::msr::IA32_PAT_RESET,
+            crate::msr::IA32_MISC_ENABLE_RESET,
+        ));
+        cpu.gpr[ECX] = 0x277;
+        cpu.eip = 0x2000;
+        assert!(step_one(&mut cpu, &mut ram, &[0x0f, 0x32]).is_ok());
+        assert_eq!(
+            (u64::from(cpu.gpr[EDX]) << 32) | u64::from(cpu.gpr[EAX]),
+            crate::msr::IA32_PAT_RESET
+        );
+        cpu.gpr[EAX] = 0x0202_0202;
+        cpu.gpr[EDX] = 0x0202_0202;
+        cpu.eip = 0x2000;
+        assert!(matches!(
+            step_one(&mut cpu, &mut ram, &[0x0f, 0x30]),
+            Err(ProtectedRefusal::WindowsMsrWriteRefused { .. })
+        ));
     }
 
     /// The linked rows of `32bit-objdump.txt` (blob offsets 0x2000..) placed in `ram`.
@@ -3319,6 +3556,135 @@ mod tests {
         cpu.cr0 = 0x8005_0033;
         cpu.efer = 0xD01;
         cpu
+    }
+
+    #[test]
+    fn m1b2_windows_pm_indirect_far_pointer_enters_long_cs() {
+        let mut ram = paged_ram(CODE64_A_SET);
+        let mut cpu = active_cpu();
+        cpu.ds = flat(0x18, 0x93);
+        cpu.gpr[EDI] = 0x3000;
+        put(&mut ram, 0x3066, &[0x34, 0x12, 0, 0, 0x10, 0]);
+        assert_eq!(
+            step_one(&mut cpu, &mut ram, &[0xff, 0x6f, 0x66]),
+            Ok(ProtectedInstruction::JmpFarEdi(0x66))
+        );
+        assert_eq!(cpu.eip, 0x1234);
+        assert_eq!(cpu.cs.selector, 0x10);
+        assert_eq!(cpu.cs.flags & 6, 2);
+        assert!(!cpu.target_entered);
+        let state = cpu.into_long_code_mode(&Default::default()).unwrap();
+        assert_eq!(state.rip, 0x1234);
+        assert_eq!(state.cr3, Some(u64::from(cpu.cr3)));
+    }
+
+    #[test]
+    fn m1b2_windows_pm_far_pointer_tail_fault_and_bad_descriptor_are_atomic() {
+        let mut ram = paged_ram(CODE64_A_SET);
+        tables_4k(&mut ram);
+        preset_accessed_dirty(&mut ram, true);
+        put_q(&mut ram, PT + 4 * 8, 0); // selector lies on non-present page 4
+        let mut cpu = active_cpu();
+        cpu.ds = flat(0x18, 0x93);
+        cpu.gpr[EDI] = 0x3f96; // [EDI+0x66] = 0x3ffc
+        put(&mut ram, 0x3ffc, &0x1234u32.to_le_bytes());
+        put(&mut ram, 0x2000, &[0xff, 0x6f, 0x66]);
+        let before = cpu;
+        let before_ram = ram.clone();
+        assert!(matches!(
+            cpu.step(&mut mem(&mut ram)),
+            Err(ProtectedRefusal::PageFault { linear: 0x4000, .. })
+        ));
+        assert_eq!(cpu, before);
+        assert_eq!(ram, before_ram);
+
+        tables_2m(&mut ram);
+        preset_accessed_dirty(&mut ram, false);
+        cpu.gpr[EDI] = 0x3000;
+        put(&mut ram, 0x3066, &[0x34, 0x12, 0, 0, 0x18, 0]); // selector 0x18 is data
+        let before = cpu;
+        let before_ram = ram.clone();
+        assert!(matches!(
+            cpu.step(&mut mem(&mut ram)),
+            Err(ProtectedRefusal::FarJumpRefused {
+                selector: 0x18,
+                reason: FarJumpReason::NotCodeSegment { .. },
+                ..
+            })
+        ));
+        assert_eq!(cpu, before);
+        assert_eq!(ram, before_ram);
+    }
+
+    #[test]
+    fn m1b2_windows_pm_la57_branch_refuses_unmodelled_cr4() {
+        let mut cpu = entry_cpu();
+        let mut ram = new_ram();
+        cpu.cr4 = 0xa0;
+        assert_eq!(
+            step_one(&mut cpu, &mut ram, &[0x0f, 0x20, 0xe0]),
+            Ok(ProtectedInstruction::MovEaxCr4)
+        );
+        cpu.eip = 0x2000;
+        assert_eq!(
+            step_one(&mut cpu, &mut ram, &[0x0d, 0, 0x10, 0, 0]),
+            Ok(ProtectedInstruction::OrEaxImm(0x1000))
+        );
+        cpu.eip = 0x2000;
+        assert!(matches!(
+            step_one(&mut cpu, &mut ram, &[0x0f, 0x22, 0xe0]),
+            Err(ProtectedRefusal::Cr4WriteUnmodelled { value: 0x10a0, .. })
+        ));
+    }
+
+    #[test]
+    fn m1b2_windows_pm_stub_conditional_paths_reach_long_code() {
+        const STUB: &[u8] = &[
+            0xf7, 0x47, 8, 8, 0, 0, 0, 0x74, 0x1e, 0x8b, 0x87, 0x80, 0, 0, 0, 0x8b, 0x97, 0x84, 0,
+            0, 0, 0xb9, 0x77, 2, 0, 0, 0xf7, 0x47, 8, 0x10, 0, 0, 0, 0x75, 2, 0x0f, 9, 0x0f, 0x30,
+            0x8b, 0x87, 0xa8, 0, 0, 0, 0x25, 0xff, 0xff, 0xfd, 0xf7, 0x0f, 0x22, 0xe0, 0x8b, 0x47,
+            0x58, 0x0f, 0x22, 0xd8, 0xf7, 0x47, 8, 1, 0, 0, 0, 0x74, 0x0c, 0xb9, 0xa0, 1, 0, 0,
+            0x0f, 0x32, 0x83, 0xe2, 0xfb, 0x0f, 0x30, 0xf7, 0x47, 8, 2, 0, 0, 0, 0x74, 0x0b, 0x0f,
+            0x20, 0xe0, 0x0d, 0, 0x10, 0, 0, 0x0f, 0x22, 0xe0, 0xb9, 0x80, 0, 0, 0xc0, 0x0f, 0x32,
+            0x0b, 0x87, 0x88, 0, 0, 0, 0x0b, 0x97, 0x8c, 0, 0, 0, 0x0f, 0x30, 0x8b, 0x87, 0x90, 0,
+            0, 0, 0x0f, 0x22, 0xc0, 0xff, 0x6f, 0x66,
+        ];
+        assert_eq!(STUB.len(), 0x85);
+        for flags in [0u32, 1, 8, 9, 0x18] {
+            let mut ram = paged_ram(CODE64_A_SET);
+            put(&mut ram, 0x2000, STUB);
+            put(&mut ram, 0x3008, &flags.to_le_bytes());
+            put(&mut ram, 0x3058, &(PML4 as u32).to_le_bytes());
+            put(&mut ram, 0x3066, &[0xf0, 0x20, 0, 0, 0x10, 0]);
+            put(&mut ram, 0x3080, &crate::msr::IA32_PAT_RESET.to_le_bytes());
+            put(&mut ram, 0x3088, &0x901u64.to_le_bytes());
+            put(&mut ram, 0x3090, &0x8005_0033u32.to_le_bytes());
+            put(&mut ram, 0x30a8, &0xa0u32.to_le_bytes());
+            let mut cpu = entry_cpu();
+            cpu.gpr[EDI] = 0x3000;
+            cpu.ds = flat(0x18, 0x93);
+            cpu.windows_msrs = Some((
+                crate::msr::IA32_PAT_RESET,
+                crate::msr::IA32_MISC_ENABLE_RESET,
+            ));
+            let mut steps = 0;
+            while cpu.cs.flags & 2 == 0 {
+                assert!(steps < 40, "flags {flags:#x}");
+                cpu.step(&mut mem(&mut ram))
+                    .unwrap_or_else(|e| panic!("flags {flags:#x}, step {steps}: {e:?}"));
+                steps += 1;
+            }
+            assert_eq!(cpu.eip, 0x20f0, "flags {flags:#x}");
+            assert_eq!(cpu.efer, 0xd01, "flags {flags:#x}");
+            assert_eq!(cpu.cr3, PML4 as u32, "flags {flags:#x}");
+            assert_eq!(
+                cpu.windows_msrs,
+                Some((
+                    crate::msr::IA32_PAT_RESET,
+                    crate::msr::IA32_MISC_ENABLE_RESET
+                ))
+            );
+        }
     }
 
     #[test]

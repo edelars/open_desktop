@@ -218,6 +218,7 @@ pub(crate) fn segment(selector: u16, access: u8) -> ProtectedSegment {
 /// the code page.
 pub(crate) fn cpu(wp: bool) -> ProtectedCpu {
     ProtectedCpu {
+        windows_msrs: None,
         gpr: [0; 8],
         eip: CODE,
         rip_high: 0,

@@ -102,6 +102,90 @@ pub struct DiagnosticReadFailure {
     pub error: DiagnosticReadError,
 }
 
+/// One read-only physical paging-structure read made for an AP stop diagnostic.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DiagnosticPageWalkEntry {
+    pub level: u8,
+    pub physical: u64,
+    pub raw: Option<u64>,
+    pub status: &'static str,
+    pub error: Option<String>,
+}
+
+/// A diagnostic chain, not an architectural translation or guest exception.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DiagnosticApPageWalk {
+    pub vcpu: usize,
+    pub linear: u64,
+    pub cr3: u64,
+    pub status: &'static str,
+    pub entries: Vec<DiagnosticPageWalkEntry>,
+}
+
+pub(crate) fn trace_ap_page_walk(
+    mut read_entry: impl FnMut(u64) -> Result<u64, MemoryAccessError>,
+    vcpu: usize,
+    cr3: u64,
+    linear: u64,
+    nxe: bool,
+) -> DiagnosticApPageWalk {
+    let mut trace = DiagnosticApPageWalk {
+        vcpu,
+        linear,
+        cr3,
+        status: "incomplete",
+        entries: Vec::new(),
+    };
+    let mut table = cr3 & ENTRY_ADDRESS_MASK;
+    let reserved = ENTRY_ADDRESS_MASK & !((1u64 << od_isa::paging::MAXPHYADDR_BITS) - 1);
+    for level in (1..=4u8).rev() {
+        let index = (linear >> (12 + 9 * (u32::from(level) - 1))) & 0x1ff;
+        let physical = table + index * 8;
+        let raw = match read_entry(physical) {
+            Ok(raw) => raw,
+            Err(error) => {
+                trace.entries.push(DiagnosticPageWalkEntry {
+                    level,
+                    physical,
+                    raw: None,
+                    status: "unreadable",
+                    error: Some(format!("{error:?}")),
+                });
+                trace.status = "unreadable";
+                return trace;
+            }
+        };
+        let status = if raw & PRESENT == 0 {
+            "not_present"
+        } else if raw & reserved != 0
+            || (!nxe && raw & NO_EXECUTE != 0)
+            || (level == 4 && raw & PAGE_SIZE_BIT != 0)
+            || (level == 2 && raw & PAGE_SIZE_BIT != 0 && raw & 0x1f_e000 != 0)
+        {
+            "reserved"
+        } else if level == 3 && raw & PAGE_SIZE_BIT != 0 {
+            "unsupported_1g_page"
+        } else if level == 1 || (level == 2 && raw & PAGE_SIZE_BIT != 0) {
+            "leaf"
+        } else {
+            "next"
+        };
+        trace.entries.push(DiagnosticPageWalkEntry {
+            level,
+            physical,
+            raw: Some(raw),
+            status,
+            error: None,
+        });
+        if status != "next" {
+            trace.status = status;
+            return trace;
+        }
+        table = raw & ENTRY_ADDRESS_MASK;
+    }
+    trace
+}
+
 /// Walks the 4-level tables from `cr3` for `linear`. `read_entry` loads the 8 bytes at a physical
 /// address. Nothing is written, so accessed and dirty bits stay as the guest left them.
 pub(crate) fn translate_long64(
@@ -226,6 +310,49 @@ mod tests {
 
     const CR3: u64 = 0x1000;
     const RW_US: u64 = PRESENT | WRITABLE | USER;
+
+    #[test]
+    fn ap_fault_trace_reads_high_physical_entries_without_writes() {
+        let root = 0xf3ff_b000;
+        let high = 0x1_06ef_0000;
+        let mut entries = HashMap::new();
+        entries.insert(root, high | 3);
+        entries.insert(high, 0x3000 | 3);
+        entries.insert(0x3000, 0x4000 | 3);
+        entries.insert(0x4008, 0x9000 | 3);
+        let tables = Tables(entries);
+        let before = tables.0.clone();
+        let trace = trace_ap_page_walk(tables.reader(), 1, root, 0x16fe, true);
+        assert_eq!(trace.status, "leaf");
+        assert_eq!(
+            trace.entries.iter().map(|e| e.physical).collect::<Vec<_>>(),
+            [root, high, 0x3000, 0x4008]
+        );
+        assert_eq!(trace.entries[1].raw, Some(0x3003));
+        assert_eq!(trace.entries[3].status, "leaf");
+        assert_eq!(tables.0, before);
+    }
+
+    #[test]
+    fn ap_fault_trace_stops_at_absent_unreadable_and_unsupported_entries() {
+        let (mut tables, linear) = four_level(0x9003);
+        tables.0.insert(0x2008, 0);
+        let trace = trace_ap_page_walk(tables.reader(), 1, CR3, linear, true);
+        assert_eq!(trace.status, "not_present");
+        assert_eq!((trace.entries.len(), trace.entries[1].raw), (2, Some(0)));
+        tables.0.remove(&0x2008);
+        let trace = trace_ap_page_walk(tables.reader(), 1, CR3, linear, true);
+        assert_eq!(trace.status, "unreadable");
+        assert_eq!(
+            (trace.entries[1].physical, trace.entries[1].raw),
+            (0x2008, None)
+        );
+        assert!(trace.entries[1].error.is_some());
+        tables.0.insert(0x2008, 0x83);
+        let trace = trace_ap_page_walk(tables.reader(), 1, CR3, linear, true);
+        assert_eq!(trace.status, "unsupported_1g_page");
+        assert_eq!(trace.entries.len(), 2);
+    }
 
     /// PML4 -> 0x2000 (PDPT) -> 0x3000 (PD) -> 0x4000 (PT) for linear 0x0000_0080_4020_1000.
     fn four_level(pte: u64) -> (Tables, u64) {

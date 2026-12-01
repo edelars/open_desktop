@@ -27,12 +27,13 @@ use std::path::PathBuf;
 
 const VARIANTS: [(u8, u64); 4] = [(0, CR4), (0, CR4 & !CR4_DE), (3, CR4), (3, CR4 & !CR4_DE)];
 
-/// The encodings this baseline excludes on purpose (C1-5c): new decodes and the bare `VERW AX`,
-/// which G0 refused at CPL0.
+/// The encodings this baseline excludes on purpose: C1-5c new decodes and bare `VERW AX`, plus
+/// S7-32 M1b-i8's newly admitted `LTR m16` memory forms, which G0 refused at CPL0.
 fn intentional(bytes: &[u8]) -> bool {
     let name = decode(bytes).map(|instruction| format!("{:?}", instruction.operation));
-    name.as_deref()
-        .is_ok_and(|name| name.starts_with("DescriptorQuery") || name == "VerwGdt")
+    name.as_deref().is_ok_and(|name| {
+        name.starts_with("DescriptorQuery") || name == "VerwGdt" || name.starts_with("LoadTrMemory")
+    })
 }
 
 /// The FS/GS qword encodings: maps `Primary` and `0F` × `64 48`, `65 48` × the ModRM parts.

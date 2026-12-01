@@ -172,6 +172,80 @@ fn ltr_ax_with_dirty_leaf_writes_only_the_descriptor() {
 }
 
 #[test]
+fn ltr_ax_profile_refuses_m16_without_reading_selector() {
+    let mut bus = make_bus();
+    put_bytes(
+        &mut bus,
+        CODE_PHYSICAL,
+        &[0x0f, 0x00, 0x9f, 0x00, 0x01, 0, 0],
+    );
+    put_bytes(&mut bus, GDT_PHYSICAL + 0x100, &SELECTOR.to_le_bytes());
+    let mut cpu = state();
+    cpu.gpr[7] = GDT_LINEAR;
+    let before = cpu.clone();
+    let (report, log) = run(&mut cpu, &mut bus, PrivilegeLevel::Ring0);
+
+    assert_eq!(
+        report.cpu.exit,
+        PagedProbeExit::Unsupported { opcode: 0x9f }
+    );
+    assert_eq!(report.cpu.instructions_executed, 0);
+    assert!(report.page_fault.is_none() && report.rejection.is_none());
+    assert_eq!(cpu, before);
+    assert_eq!(get(&mut bus, GDT_PHYSICAL + 8, 16), tss_descriptor());
+    assert!(
+        !log.contains(&(GDT_PTE, 8)),
+        "the selector page is not read"
+    );
+}
+
+#[test]
+fn ltr_ax_profile_refuses_m16_before_an_unmapped_source() {
+    let mut bus = make_bus();
+    put_bytes(
+        &mut bus,
+        CODE_PHYSICAL,
+        &[0x0f, 0x00, 0x9f, 0x00, 0x01, 0, 0],
+    );
+    let mut cpu = state();
+    cpu.gpr[7] = 0x0090_0000; // unmapped selector source
+    let before = cpu.clone();
+    let descriptor = get(&mut bus, GDT_PHYSICAL + 8, 16);
+    let (report, _) = run(&mut cpu, &mut bus, PrivilegeLevel::Ring0);
+
+    assert_eq!(
+        report.cpu.exit,
+        PagedProbeExit::Unsupported { opcode: 0x9f }
+    );
+    assert_eq!(report.cpu.instructions_executed, 0);
+    assert!(report.page_fault.is_none());
+    assert_eq!(cpu, before);
+    assert_eq!(get(&mut bus, GDT_PHYSICAL + 8, 16), descriptor);
+}
+
+#[test]
+fn ltr_ax_profile_does_not_admit_m16_at_cpl3() {
+    let mut bus = make_bus();
+    put_bytes(
+        &mut bus,
+        CODE_PHYSICAL,
+        &[0x0f, 0x00, 0x9f, 0x00, 0x01, 0, 0],
+    );
+    let mut cpu = state();
+    cpu.gpr[7] = 0x0090_0000; // would page fault if the operand were read
+    let before = cpu.clone();
+    let (report, _) = run(&mut cpu, &mut bus, PrivilegeLevel::Ring3);
+
+    assert_eq!(
+        report.cpu.exit,
+        PagedProbeExit::Unsupported { opcode: 0x9f }
+    );
+    assert!(report.page_fault.is_none());
+    assert_eq!(report.cpu.instructions_executed, 0);
+    assert_eq!(cpu, before);
+}
+
+#[test]
 fn ltr_ax_descriptor_faults_preserve_cpu_and_memory() {
     let cases: [(
         &str,

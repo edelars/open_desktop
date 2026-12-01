@@ -437,6 +437,12 @@ Permission denied), satisfied=false. Не сделано: чтение гост�
 
 **Чтение гостя.** Только чтение через API `od-machine` (`LoadedFirmwareBoard::diagnostic_vcpu_state`, `diagnostic_read_virtual`; обе принимают `&self`): таблицы страниц (4 уровня, страницы 4 КиБ, 2 МиБ, 1 ГиБ) проходятся с CR3 vCPU без установки битов accessed/dirty; байты читаются только из RAM, ROM и framebuffer — MMIO не затрагивается, состояние устройств не меняется; права доступа не проверяются. Причина невозможности (не отображено — уровень и запись; не-canonical адрес; CR0.PG сброшен; CR4.LA57 — пятиуровневая трансляция не поддержана; нечитаемая таблица) пишется в `rip_bytes.error`, `module.reason` или `peeks[].error`, снимок при этом создаётся. Снимок не продолжает исполнение и не пишет в гостевую память; после ошибки backend'а состояние остаётся таким, каким его оставил прогон.
 
+При `ApLegacyRefused::Protected(PageFault)` снимок N > 1 дополнительно содержит
+`vcpus[AP].ap_page_walk`: fault linear и CR3, уровни, физические адреса записей,
+их raw значения или причины отказа чтения. Обход диагностический и ничего не пишет;
+на отсутствующей, нечитаемой или неподдерживаемой записи он останавливается. Это
+не доставка гостевого #PF и не подтверждение корректности последующей трансляции.
+
 **Как пользоваться.** Адрес инструкции в образе = `base` + `rva`; с `pdb.path`, `guid` и `age` (или `symbol_key`) находится нужный PDB без запуска отладчика. Одинаковый вход даёт одинаковый снимок (одна vCPU детерминирована); различия записывают в разбор (§7).
 
 **Проверено (macOS, не Windows).** Тесты: `cargo test -p od-machine --offline --lib -- stop_diagnostic firmware_board::tests::diagnostic_reads firmware_board::tests::quantum_hook` (трансляция 4 КиБ/2 МиБ/1 ГиБ, ошибки по уровням, неотображённые и MMIO-адреса, чтение через границу страниц); `cargo test -p od-runner --offline --bin od-runner -- stop_snapshot guest_module run_journal` (поиск образа с RVA и RSDS, пропуск неподходящих заголовков, пределы поиска, остановка на странице без отображения — снимок пишет причину и не падает) и `--test firmware_boot_cli` (флаг через CLI). Тестовый PE собран в тесте (RSDS, GUID, age, имя PDB), помещён в образ ODFWIMG1, остановка — намеренный `UD2`. Вручную на реальных PE, собранных rustc/lld-link для `x86_64-unknown-uefi` (образ ODFWIMG1 с PE, остановка по бюджету внутри образа): для `hello.efi` тестовых приложений прошивки (в debug directory только запись Repro, CodeView нет — `pdb_error`) и для отдельного PE, собранного с `-C debuginfo=2` (CodeView есть): `rva` совпал с адресом `llvm-objdump -d` минус `ImageBase`, байты по RIP — с кодировкой инструкции в дизассемблере, GUID, `age`, имя PDB и `TimeDateStamp` — с `llvm-readobj --coff-debug-directory`, `SizeOfImage` — с заголовком. Тестовые приложения прошивки в сборке без CodeView; добавлять отладочную информацию в сборку этих приложений должен владелец прошивки (этап 7), этот этап её не меняет.
@@ -481,7 +487,121 @@ Permission denied), satisfied=false. Не сделано: чтение гост�
 
 Локальный synthetic fixture `windows_interleaved_turbo_starts_ap_and_shares_lock_add_with_fixed_ipis` запускает BSP и AP, INIT/SIPI, общий LOCK ADD до 200 и по три Fixed IPI в каждую сторону; оба доходят до HLT. Два turbo запуска совпадают с interpreter. Отдельно проверены PM stop, CR3/PCI latch, CPUID AP, счётчики CPL3/IRQ/HLT и идентификаторы vCPU в журналах. Это host-side evidence, не прогон Windows Setup и не подтверждение видимости двух процессоров гостем. Для Windows W48-2i ×2 и W120-2i остаются будущими проверками M1a-9/M1b, а итоговая матрица и golden N=1 пока не выполнены. Историческое утверждение в начале документа об отсутствии Windows-прогонов относится к моменту S8-02; факты последующих прогонов S7-32 — в [отчёте этапа 7](../reports/STAGE_7_REPORT.md).
 
-CLI: `--cpu-loop unified --guest windows --vcpus N`, N = 1..4, по умолчанию 1; N > 2 — диагностический режим с предупреждением, `--parallel` отвергается до M1d. При N > 1 `vcpus[]` содержит retired/CPL3, активность, HLT и его виртуальное время (включая исполнение соседей), INIT/SIPI и первое время SIPI/long mode, число IPI. `ipi_sent` считает принятые ICR-команды, `ipi_received` — новые постановки в IRR/latch без слитых повторов, не входы в обработчик. `revocations_sent` — публикации при переходе страницы к наблюдению, `revocations_drained` — снятые coalesced сигналы, `revoke_ack_sequence` — последняя увиденная глобальная последовательность, не число подтверждений. Kick и время ожидания отзыва обозначены `not_applicable`, spin — `not_measured`; если движка нет, его счётчики `null`. Глобальные CPL3, исключения, CR3 и IRQ собираются из фактических квантов. Снимок содержит каждый vCPU, а peek выполняется через его CR3. Marker, trace, system-table и histogram для N > 1 отклоняются до запуска. Журналы общего CPL0 пути отмечают vCPU; legacy-пробел — [ISSUE-743](../KNOWN_ISSUES.md#issue-743). Режим N = 1 не добавляет ключи в прежние отчёт и снимок.
+CLI: `--cpu-loop unified --guest windows --vcpus N`, N = 1..4, по умолчанию 1; N > 2 — диагностический режим с предупреждением, `--parallel` отвергается до M1d. При N > 1 `vcpus[]` содержит retired/CPL3, активность, HLT и его виртуальное время (включая исполнение соседей), INIT/SIPI и первое время SIPI/long mode, число IPI и `lapic_timer`: `armed` показывает наличие следующего unmasked expiry, `next_deadline_ns` — его срок виртуального времени (`null`, если такого expiry нет), `vector` — доступный вектор LVT Timer (`null`, если timer отсутствует или замаскирован). Эти поля считываются при сборе финального отчёта. `ipi_sent` считает принятые ICR-команды, `ipi_received` — новые постановки в IRR/latch без слитых повторов, не входы в обработчик. `revocations_sent` — публикации при переходе страницы к наблюдению, `revocations_drained` — снятые coalesced сигналы, `revoke_ack_sequence` — последняя увиденная глобальная последовательность, не число подтверждений. Kick и время ожидания отзыва обозначены `not_applicable`, spin — `not_measured`; если движка нет, его счётчики `null`. Глобальные CPL3, исключения, CR3 и IRQ собираются из фактических квантов. Снимок содержит каждый vCPU, а peek выполняется через его CR3. Marker, trace, system-table и histogram для N > 1 отклоняются до запуска. Журналы общего CPL0 пути отмечают vCPU; legacy-пробел — [ISSUE-743](../KNOWN_ISSUES.md#issue-743). Режим N = 1 не добавляет ключи в прежние отчёт и снимок.
 
 
-**Журнал кадров unified (M1a).** `--framebuffer-dir` вместе с `--framebuffer-every` и опциональный `--phase-log` работают в unified при N = 1 и N > 1: проверка периода выполняется на продолжающихся границах квантов после учёта retired и виртуального времени, в конце снимается изменившийся кадр. Формат `ODFBRAW1`, имена файлов, лимиты и дедупликация совпадают с журналом firmware. Период — порог в виртуальном времени; фактическое снятие происходит на первой доступной границе после порога. При включённом журнале объединение квантов turbo не используется; без журнала прежний путь N=1 не меняется. Опции `--xhci-keys` и reboot-пути с журналом не сочетаются. Время Setup и равенство с Windows baseline ещё не измерялись.
+## S7-32 M1b-2 — W120-2i, попытка i6
+
+`work/s7-32/smp/m1b/i6/` завершилась через 3373 с, exit 5. AP остановился на
+protected fetch `EIP=0x16fe`, причина отказа модели — `PhysicalBeyond4GiB`
+`0x106ef0000`; `device_errors.groups=0`, `msr_gp.count=0`. Это ограничение модели
+физической адресации, не подтверждённый гостевой #PF. Snapshot не содержит
+`ap_page_walk`, потому что команда по ошибке запустила старый runner SHA-256
+`c7bd04d09a07a685a7d4ed52ed5fac43fd3ca4b9ffefbf9a43ae1085c4edd55c`, собранный до
+добавления трассы. После i6 `od-runner` пересобрали и установили в каталог запуска;
+тогдашний бинарник имел
+SHA-256 `c5e04062ef92ef431d7c6f4409bac9a12cc2895b519b54162b9f307136632f93`; сборка
+содержит строку JSON `ap_page_walk`. i6 не проверяет новую диагностику и не доказывает
+старт AP; на тот момент дальнейший W120 требовал разрешения координатора после
+исчерпания лимита итераций. См. [ISSUE-742](../KNOWN_ISSUES.md#issue-742) и журнал M1b-2 в
+`work/s7-32/smp/plan-smp.md`.
+
+**M1b post-i9 контроль (2026-11-30).** На final_tsc `fmt`, workspace
+`check`, полные Rust-наборы ISA/machine/runner/JIT+testkit/x86runner, отдельный
+`od-host` вне sandbox (752 library tests passed, 4 ignored), firmware smoke и
+проверка структуры завершились с exit 0; `od-machine --lib` занял 146 с против
+baseline 112 с (+34 с, ниже порога +90 с). Независимое ревью всего diff не
+нашло замечаний. Логи — `work/s7-32/smp/m1b/checks/final_tsc/`.
+На i10 Golden G100 compare дал exit 0 и `GOLDEN: MATCH`; G3200 turbo и
+no-turbo `r2` records дали exit 0, их compare — exit 0 и `GOLDEN: MATCH`.
+Пять S6-34 controls (`parallel_run_lib`, `parallel_probe`,
+`parallel_probe_2000`, `stop_1000`, `wake_50000`) завершились с exit 0;
+результаты лежат в `final_tsc/s6_34/`.
+
+Для N = 1 на новой ROM W48 и W120 дали побайтное равенство COM1, `fb.raw` и
+`stop.json` с M1a на той же ROM; нормализованный report: 316 paths,
+0 differences. Этот W120 одинаково остановился до бюджета на неподдержанной
+инструкции (`opcode: 157`, 92 593 760 869 retired). На старой ROM W120 N = 1
+достиг полного бюджета (119 996 596 710 retired) и совпал с base M1-0 и M1a:
+три файла побайтно, report 313 paths / 0 differences в каждом сравнении.
+Исторический SHA-256 диска отсутствует; входной носитель по хешу не сверен.
+Исправленный `compare_windows.py` проверяет отсутствие файла с любой стороны
+и симметрично сравнивает наборы JSON paths; исправление прошло отдельное ревью.
+Предыдущая пара W48-2i на pre-WRMSR i9 совпала по COM1 и stop, 68 report
+paths / 0 differences, но оба прогона завершились exit 5 на `WRMSR`, а
+`fb.raw` отсутствовал с обеих сторон. Контролируемый Linux A/B M1a/M1b
+для seed `24301` и `24302` прошёл; историческое расхождение S6-21 остаётся
+открытой [ISSUE-745](../KNOWN_ISSUES.md#issue-745).
+
+**Итоговая W48-2i пара на i10 (2026-11-30).** Runner SHA-256
+`f2ae114208149a48576297248b92414a5cf2a3e258db80131447f06d55137c51`,
+ROM SHA-256 `bad57870fc9dc94e76dc2dc8419b4ab593a49f5a945dc07bb78c105c3a82e985`;
+артефакты — `work/s7-32/smp/m1b/checks/final_tsc/w48_2i_c` и `w48_2i_d`.
+Оба runner завершились exit 5 с гостевым `budget_exhausted` на
+48 000 000 000 retired (10 746 и 10 788 с). `compare-w48-2i-cd.exit` = 0:
+COM1, `fb.raw` и `stop.json` побайтно равны, нормализованный report —
+397 paths / 0 differences. В обоих прогонах vCPU1 получил SIPI
+(`sipi_applied=1`), достиг Long64 при `first_long_mode_ns=15124407212` и
+исполнил 11 226 908 522 инструкций, включая 146 834 258 в CPL3; BSP
+исполнил 267 075 810 в CPL3. Fixed IPI отправлялись и принимались в обе
+стороны. Peek `KUSER_SHARED_DATA.ActiveProcessorCount` по смещению `0x3c0`
+дал 2 из обеих vCPU. Кадр 1024×768 BGRA (`w48_2i_c/fb.png`) чёрный.
+Это подтверждает детерминизм пары W48-2i и наблюдаемый счёт двух CPU,
+но не экран Setup на бюджете W48.
+
+**W120-2i на i10 (2026-11-30).** Тот же pinned runner и ROM;
+артефакты — `work/s7-32/smp/m1b/i10/`. Runner завершился exit 5 с
+`budget_exhausted` после 120 000 000 000 retired за 29 517 с. vCPU1
+получил SIPI (`sipi_applied=1`), достиг Long64, исполнил 43 772 051 253
+инструкции (9 657 968 931 в CPL3); BSP исполнил 10 744 310 345 в CPL3.
+Fixed IPI отправлялись и принимались в обе стороны. Peek
+`KUSER_SHARED_DATA.ActiveProcessorCount` по `0x3c0` дал 2 из обеих vCPU.
+Кадр 1024×768 BGRA визуально показывает Windows 11 Setup «Select language
+settings»; `work/s7-32/smp/m1b/checks/final_tsc/compare-setup-frame.txt`
+подтверждает побайтное равенство `fb.raw` с M1-0 `base/w120det/fb.raw`:
+SHA-256 обоих `f59ca4965df44cf9b7abf393188b71b78eea09d3a54c3baffbca25db31a49029`,
+BGR совпали у всех 786 432 пикселей, включая диалог. Функциональная веха
+Setup на 2i достигнута.
+
+**Короткий N = 2 ACPI probe (2026-11-30).** Отдельную тестовую ROM собрали из
+текущего кода с `--with-test-apps` после исправления ACPI test app; это не
+production ROM прогона W120. Pinned i10 runner с `--fv-app acpi --acpi-out`,
+`--vcpus 2 --ram-mib 128 --guest windows` и бюджетом 100 млн завершился
+ожидаемой остановкой приложения: COM1 `OD-FW image acpi: EFI_SUCCESS`,
+firmware stop `0x21`, runner exit 6; `memory_error` и `page_fault` в отчёте
+равны `null`, поле `error` отсутствует. Вывод
+`work/s7-32/smp/m1b/checks/final_tsc/acpi_probe_n2_cpuid/acpi.bin` имеет
+65 536 байт. Его `parsed.txt` подтверждает checksums RSDP/XSDT/FACP/DSDT/APIC/MCFG,
+LAPIC UID/ID 0 и 1 с `enabled=true`, IOAPIC ID 2, DSDT CPU0/CPU1 и
+ACPI0007. Исправление `firmware/uefi/tests/apps/acpi/main.rs` прошло
+независимое ревью без замечаний. Более ранние неуспешные пробы оставлены
+как диагностика тестового приложения, а не свидетельство дефекта
+production ACPI. Прямое наблюдение таймера выполнено позднее отдельным
+прогоном, приведённым ниже.
+
+**Прямая проверка таймера AP1 (2026-12-01).** В исходном W120 i10 поле
+состояния LAPIC-таймера отсутствовало. Отдельный короткий 20B прогон с
+диагностическим runner SHA-256
+`ce425d2c533ebec9473c20ec0c160a5c5cc6df47716d21f50fae2960133d1506`
+и той же production ROM завершился runner exit 5 (`budget_exhausted`)
+после 20 000 000 000 retired за 4 332 с. AP1 применил SIPI, достиг Long64
+и исполнил 827 631 398 инструкций. В момент `virtual_ns=20216301522`
+`vcpus[1].lapic_timer` содержит `armed=true`, vector 209 и будущий
+`next_deadline_ns=20218003135`; таймер BSP тоже взведён (vector 209,
+deadline `20218080721`). Доказательство —
+`work/s7-32/smp/m1b/checks/final_tsc/timer-proof.txt`, полный
+`timer_probe_20b/report.json`. Это подтверждает состояние таймера AP1,
+но не его последующее срабатывание и не служит новым W120-прогоном.
+
+**Итог M1b-3.** Критерии [§13.3 плана](../../work/s7-32/smp/plan-smp.md)
+подтверждены: AP1 исполняет Long64 и CPL3 после SIPI, Fixed IPI идут
+в обе стороны, `ActiveProcessorCount=2` у обоих vCPU, тестовая ROM выводит
+MADT/DSDT с двумя CPU, CPUID-проверки выполнены в M1a-3, таймер AP1
+взведён. Пара W48-2i на i10 детерминирована, W120-2i достиг экрана Setup.
+Самостоятельную проверку числа ядер внутри Setup оставляет S8-24.
+Функциональная часть M1b завершена; документы, заключительное ревью и
+коммит M1b-4 ещё оформляются. ISSUE-742 остаётся открытой до
+параллельного режима Windows M1d, [ISSUE-745](../KNOWN_ISSUES.md#issue-745)
+— для исторического расхождения Linux S6-21.
+
+**Журнал кадров unified (M1a).** `--framebuffer-dir` вместе с `--framebuffer-every` и опциональный `--phase-log` работают в unified при N = 1 и N > 1: проверка периода выполняется на продолжающихся границах квантов после учёта retired и виртуального времени, в конце снимается изменившийся кадр. Формат `ODFBRAW1`, имена файлов, лимиты и дедупликация совпадают с журналом firmware. Период — порог в виртуальном времени; фактическое снятие происходит на первой доступной границе после порога. При включённом журнале объединение квантов turbo не используется; без журнала прежний путь N=1 не меняется. Опции `--xhci-keys` и reboot-пути с журналом не сочетаются. На момент M1a время Setup и равенство с Windows baseline ещё не измерялись; последующие N = 1 сравнения и достигнутая на i10 веха Setup описаны выше.

@@ -228,6 +228,7 @@ fn pdptes_are_loaded_from_cr3_without_its_low_five_bits_and_checked_for_reserved
 fn a_protected_mode_model_on_pae_paging_is_a_pae_snapshot() {
     let image = tables();
     let mut cpu = od_isa::protected_exec::ProtectedCpu {
+        windows_msrs: None,
         gpr: [0; 8],
         eip: 0,
         rip_high: 0,

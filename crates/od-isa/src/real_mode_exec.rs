@@ -19,6 +19,13 @@
 //! | `73 cb`                  | `JAE rel8`                   | S6-14e |
 //! | `f3 90`                  | `PAUSE`                      | S6-14e |
 //! | `eb cb`                  | `JMP rel8`                   | S6-14e |
+//! | `e9 lo hi`               | `JMP rel16` (near)           | M1b-2  |
+//! | `66 2b /r`               | `SUB r32, r32` (register)    | M1b-2  |
+//! | `66 c1 /4 ib`            | `SHL r32, imm8` (register)   | M1b-2  |
+//! | `66 8b /r`               | `MOV r32, r32` (register)    | M1b-2  |
+//! | `0f 20 c0`               | `MOV EAX, CR0`               | M1b-2  |
+//! | `66 83 c8 ib`            | `OR EAX, sign-extended imm8` | M1b-2  |
+//! | `66 67 0f 01 15 d32`    | `LGDT m16&32` (DS:disp32)    | M1b-2  |
 //! | `66 bc i i i i`          | `MOV ESP, imm32`             | S6-14f |
 //! | `66 b8 i i i i`          | `MOV EAX, imm32`             | S6-14f |
 //! | `e8 lo hi`               | `CALL rel16` (near)          | S6-14f |
@@ -201,6 +208,8 @@ pub enum Alu32Op {
     Xor,
     /// `AND`: logical flags, writes the destination.
     And,
+    /// `OR`: logical flags, writes the destination.
+    Or,
     /// `CMP`: subtraction flags, no destination write.
     Cmp,
 }
@@ -282,6 +291,8 @@ pub enum RealInstruction {
     Pause,
     /// `EB cb` (S6-14e): `JMP rel8`.
     JmpShort { rel: i8 },
+    /// `E9 lo hi`: near `JMP rel16` (M1b-2).
+    JmpNear { rel: i16 },
     /// `66 B8 imm32` / `66 BC imm32` (S6-14f): `MOV EAX|ESP, imm32` (`reg` is [`EAX`] or
     /// [`ESP`]). No flags change.
     MovR32Imm32 { reg: usize, imm: u32 },
@@ -315,6 +326,12 @@ pub enum RealInstruction {
     MovEbxEax,
     /// `66 39 C3` (S6-14g): `CMP EBX, EAX` (flags of `EBX - EAX`).
     CmpEbxEax,
+    /// `66 2B /r` with register ModRM: `SUB r32, r32`.
+    SubR32R32 { dst: usize, src: usize },
+    /// `66 C1 /4 ib` with register ModRM: `SHL r32, imm8`.
+    ShlR32Imm { dst: usize, count: u8 },
+    /// `66 8B /r` with register ModRM: `MOV r32, r32`.
+    MovR32R32 { dst: usize, src: usize },
     /// `66 35`, `66 3D`, `66 81 /4 /6 /7`, `66 83 /7` (S6-14g): `XOR`/`AND`/`CMP reg32, imm`
     /// for the listed (operation, register) pairs only. `imm` is the sign-extended immediate.
     Alu32Imm { op: Alu32Op, reg: usize, imm: u32 },
@@ -324,12 +341,18 @@ pub enum RealInstruction {
     Cpuid,
     /// `66 0F 01 16 d_lo d_hi` (S6-14i): `LGDT m16&32` at `DS:disp16`.
     Lgdt { disp: u16 },
+    /// `66 67 0F 01 15 d32`: `LGDT m16&32` at `DS:disp32`.
+    LgdtAddr32 { disp: u32 },
     /// `66 0F 01 1E d_lo d_hi` (S6-14i): `LIDT m16&32` at `DS:disp16`.
     Lidt { disp: u16 },
     /// `BA lo hi` (S6-14i): `MOV DX, imm16` (only DX is written).
     MovDxImm16 { imm: u16 },
     /// `0F 22 C0` (S6-14i): `MOV CR0, EAX`.
     MovCr0Eax,
+    /// `0F 20 C0`: `MOV EAX, CR0`.
+    MovEaxCr0,
+    /// `B8 iw` while PE is set and CS still has 16-bit defaults.
+    MovAxImm16 { imm: u16 },
     /// `66 EA o32 s16` (S6-14j): `JMP ptr16:32` with `CR0.PE = 1`. Returned only by
     /// [`RealModeCpu::step`], never by [`RealModeCpu::decode`] (a real-mode `66 EA` is
     /// `Unsupported`).
@@ -364,8 +387,10 @@ pub enum ProtectedJumpReason {
     DescriptorUnwritable { linear: u32 },
 }
 
-/// Memory for instruction fetch and the data operands (the `LOCK BTS` operand and the stack
-/// word of `CALL`/`RET`/`PUSH`/`POP`/`PUSHF`/`POPF`): physical (= linear, no paging) address.
+/// Memory for legacy instruction fetch and data operands (the `LOCK BTS` operand and the stack
+/// word of `CALL`/`RET`/`PUSH`/`POP`/`PUSHF`/`POPF`), addressed with 32-bit physical addresses.
+/// IA-32e paging structures can use the opt-in wide-address methods below; translated operand
+/// addresses remain 32-bit in this model.
 pub trait RealModeMemory {
     /// One byte at `linear`, or `None` if the address is not readable.
     fn read_u8(&self, linear: u32) -> Option<u8>;
@@ -396,6 +421,19 @@ pub trait RealModeMemory {
             *slot = u32::checked_add(linear, i as u32).and_then(|a| self.read_u8(a))?;
         }
         Some(u64::from_le_bytes(bytes))
+    }
+    /// Physical-address-width variant used by IA-32e page-table walks. The default keeps
+    /// legacy memory adapters bounded to their existing 32-bit address space.
+    fn read_u64_phys(&self, physical: u64) -> Option<u64> {
+        self.read_u64(u32::try_from(physical).ok()?)
+    }
+    /// Whether this adapter can address physical locations above 4 GiB.
+    fn supports_wide_physical_addresses(&self) -> bool {
+        false
+    }
+    /// Whether a byte at a physical address wider than the legacy 32-bit image can be written.
+    fn can_write_phys(&self, physical: u64) -> bool {
+        u32::try_from(physical).is_ok_and(|address| self.can_write(address))
     }
     /// S6-31b: compare-and-replace of the 8-byte entry at `linear` (the single place where this
     /// path updates the accessed/dirty bits of a page-table entry, see `paging::commit_touches`;
@@ -435,6 +473,15 @@ pub trait RealModeMemory {
             }
         }
         Some(Ok(()))
+    }
+    /// Physical-address-width variant of the page-table compare-and-replace operation.
+    fn compare_replace_entry_phys(
+        &mut self,
+        physical: u64,
+        expected: u64,
+        replacement: u64,
+    ) -> Option<Result<(), u64>> {
+        self.compare_replace_entry(u32::try_from(physical).ok()?, expected, replacement)
     }
 
     /// S2-25o: the memory translates the linear addresses of the protected-mode model itself (a
@@ -588,6 +635,8 @@ pub enum RealModeRefusal {
         selector: u16,
         reason: ProtectedJumpReason,
     },
+    /// A protected DS load before the first protected far jump was refused.
+    ProtectedDataLoad(Box<crate::protected_exec::ProtectedRefusal>),
 }
 
 /// Result of [`RealModeCpu::run`].
@@ -659,6 +708,8 @@ pub struct RealModeCpu {
     /// writer, [`RealModeCpu::step`]); `access` and `flags` exist only here. Real-mode segments
     /// carry no attributes in this model.
     pub cs_protected: Option<ProtectedSegment>,
+    /// Protected DS cache loaded before the protected CS transition.
+    pub ds_protected: Option<ProtectedSegment>,
 }
 
 impl RealModeCpu {
@@ -675,6 +726,7 @@ impl RealModeCpu {
             gdtr: TableRegister::after_init(),
             idtr: TableRegister::after_init(),
             cs_protected: None,
+            ds_protected: None,
         }
     }
 
@@ -778,6 +830,10 @@ impl RealModeCpu {
             0x0F => match self.fetch(mem, 1)? {
                 0x09 => Ok((RealInstruction::Wbinvd, 2)),
                 0xA2 => Ok((RealInstruction::Cpuid, 2)),
+                0x20 => match self.fetch(mem, 2)? {
+                    0xC0 => Ok((RealInstruction::MovEaxCr0, 3)),
+                    _ => Err(self.unsupported(mem)),
+                },
                 // `0F 22 C0`: MOV CR0, EAX (ModRM C0 = mod 11, reg CR0, rm EAX); no prefix.
                 0x22 => match self.fetch(mem, 2)? {
                     0xC0 => Ok((RealInstruction::MovCr0Eax, 3)),
@@ -826,6 +882,16 @@ impl RealModeCpu {
                     3,
                 ))
             }
+            0xE9 => {
+                let lo = self.fetch(mem, 1)?;
+                let hi = self.fetch(mem, 2)?;
+                Ok((
+                    RealInstruction::JmpNear {
+                        rel: i16::from_le_bytes([lo, hi]),
+                    },
+                    3,
+                ))
+            }
             0xC3 => Ok((RealInstruction::RetNear, 1)),
             0x9C => Ok((RealInstruction::Pushf, 1)),
             0x9D => Ok((RealInstruction::Popf, 1)),
@@ -838,6 +904,59 @@ impl RealModeCpu {
             // Prefixed forms: `66 F0 0F BA /5 ib` (S6-14e) and the S6-14f `66`-prefixed
             // register forms. Any other byte after `66` is refused.
             0x66 => match self.fetch(mem, 1)? {
+                0x67 => {
+                    if self.fetch(mem, 2)? != 0x0f
+                        || self.fetch(mem, 3)? != 0x01
+                        || self.fetch(mem, 4)? != 0x15
+                    {
+                        return Err(self.unsupported(mem));
+                    }
+                    Ok((
+                        RealInstruction::LgdtAddr32 {
+                            disp: self.fetch_u32(mem, 5)?,
+                        },
+                        9,
+                    ))
+                }
+                0xC1 => {
+                    let modrm = self.fetch(mem, 2)?;
+                    if modrm >> 6 != 0b11 || (modrm >> 3) & 7 != 4 {
+                        return Err(self.unsupported(mem));
+                    }
+                    Ok((
+                        RealInstruction::ShlR32Imm {
+                            dst: usize::from(modrm & 7),
+                            count: self.fetch(mem, 3)?,
+                        },
+                        4,
+                    ))
+                }
+                0x8B => {
+                    let modrm = self.fetch(mem, 2)?;
+                    if modrm >> 6 != 0b11 {
+                        return Err(self.unsupported(mem));
+                    }
+                    Ok((
+                        RealInstruction::MovR32R32 {
+                            dst: usize::from((modrm >> 3) & 7),
+                            src: usize::from(modrm & 7),
+                        },
+                        3,
+                    ))
+                }
+                0x2B => {
+                    let modrm = self.fetch(mem, 2)?;
+                    if modrm >> 6 != 0b11 {
+                        return Err(self.unsupported(mem));
+                    }
+                    Ok((
+                        RealInstruction::SubR32R32 {
+                            dst: usize::from((modrm >> 3) & 7),
+                            src: usize::from(modrm & 7),
+                        },
+                        3,
+                    ))
+                }
                 // `66 F0 0F BA /5 ib` with ModRM `2E` (mod 00, rm 110: disp16 only, reg 5 =
                 // BTS), in exactly this prefix order. Operand bytes are free.
                 0xF0 => {
@@ -906,6 +1025,14 @@ impl RealModeCpu {
                 }
                 // `66 83 F8 ib`: CMP EAX, imm8 (83 /7, sign-extended).
                 0x83 => match self.fetch(mem, 2)? {
+                    0xC8 => Ok((
+                        RealInstruction::Alu32Imm {
+                            op: Alu32Op::Or,
+                            reg: EAX,
+                            imm: (self.fetch(mem, 3)? as i8 as i32) as u32,
+                        },
+                        4,
+                    )),
                     0xF8 => {
                         let imm = self.fetch(mem, 3)? as i8;
                         Ok((
@@ -1013,6 +1140,7 @@ impl RealModeCpu {
         let branch_target = match insn {
             RealInstruction::JmpFar { offset, .. } => Some(u32::from(offset)),
             RealInstruction::JmpShort { rel } => Some(Self::short_target(next_eip, rel)),
+            RealInstruction::JmpNear { rel } => Some(Self::near_target(next_eip, i32::from(rel))),
             RealInstruction::CallNear { rel } => Some(Self::near_target(next_eip, i32::from(rel))),
             RealInstruction::Jae { rel } if self.mode.eflags & EFLAGS_CF == 0 => {
                 Some(Self::short_target(next_eip, rel))
@@ -1097,8 +1225,9 @@ impl RealModeCpu {
         }
         let table_operand = match insn {
             RealInstruction::Lgdt { disp } | RealInstruction::Lidt { disp } => {
-                Some(self.read_table_operand(mem, disp)?)
+                Some(self.read_table_operand(mem, u32::from(disp))?)
             }
+            RealInstruction::LgdtAddr32 { disp } => Some(self.read_table_operand(mem, disp)?),
             _ => None,
         };
         let bts_operand = match insn {
@@ -1141,7 +1270,9 @@ impl RealModeCpu {
                 self.mode.eflags = (self.mode.eflags & !EFLAGS_CF) | cf;
                 self.mode.eip = next_eip;
             }
-            RealInstruction::Jae { .. } | RealInstruction::JmpShort { .. } => {
+            RealInstruction::Jae { .. }
+            | RealInstruction::JmpShort { .. }
+            | RealInstruction::JmpNear { .. } => {
                 // Taken (`branch_target` set) or falling through: JAE jumps when CF = 0.
                 self.mode.eip = branch_target.unwrap_or(next_eip);
             }
@@ -1232,14 +1363,43 @@ impl RealModeCpu {
                 self.set_arith_flags(sub_flags(self.gpr[EBX], self.gpr[EAX]));
                 self.mode.eip = next_eip;
             }
+            RealInstruction::SubR32R32 { dst, src } => {
+                let lhs = self.gpr[dst];
+                let rhs = self.gpr[src];
+                self.gpr[dst] = lhs.wrapping_sub(rhs);
+                self.set_arith_flags(sub_flags(lhs, rhs));
+                self.mode.eip = next_eip;
+            }
+            RealInstruction::ShlR32Imm { dst, count } => {
+                let kind = crate::long_decode::ShiftKind::Shl;
+                let size = crate::OperandSize::Dword;
+                let effective = crate::execute::shift_count(kind, size, count);
+                let (result, flags) = crate::execute::shift_result(
+                    size,
+                    kind,
+                    u64::from(self.gpr[dst]),
+                    0,
+                    effective,
+                    count & 0x1f,
+                    u64::from(self.mode.eflags),
+                );
+                self.gpr[dst] = result as u32;
+                self.mode.eflags = flags as u32;
+                self.mode.eip = next_eip;
+            }
+            RealInstruction::MovR32R32 { dst, src } => {
+                self.gpr[dst] = self.gpr[src];
+                self.mode.eip = next_eip;
+            }
             RealInstruction::Alu32Imm { op, reg, imm } => {
                 let lhs = self.gpr[reg];
                 match op {
-                    Alu32Op::Xor | Alu32Op::And => {
-                        let result = if op == Alu32Op::Xor {
-                            lhs ^ imm
-                        } else {
-                            lhs & imm
+                    Alu32Op::Xor | Alu32Op::And | Alu32Op::Or => {
+                        let result = match op {
+                            Alu32Op::Xor => lhs ^ imm,
+                            Alu32Op::And => lhs & imm,
+                            Alu32Op::Or => lhs | imm,
+                            Alu32Op::Cmp => unreachable!(),
                         };
                         self.gpr[reg] = result;
                         self.set_arith_flags(logic_flags(result));
@@ -1262,7 +1422,7 @@ impl RealModeCpu {
                 self.gpr[EDX] = r.edx;
                 self.mode.eip = next_eip;
             }
-            RealInstruction::Lgdt { .. } => {
+            RealInstruction::Lgdt { .. } | RealInstruction::LgdtAddr32 { .. } => {
                 self.gdtr = table_operand.expect("operand read for LGDT");
                 self.mode.eip = next_eip;
             }
@@ -1281,6 +1441,11 @@ impl RealModeCpu {
                 // the model keeps them. The oracle (image a) saw ZF/PF kept after TEST, which
                 // is only partial evidence (CF, OF, SF, AF were 0 on input).
                 self.mode.cr0 = self.gpr[EAX] | CR0_ET;
+                self.mode.eip = next_eip;
+            }
+            RealInstruction::MovAxImm16 { .. } => unreachable!("only decoded after PE"),
+            RealInstruction::MovEaxCr0 => {
+                self.gpr[EAX] = self.mode.cr0;
                 self.mode.eip = next_eip;
             }
             RealInstruction::JmpFarProtected { .. } => {
@@ -1339,6 +1504,65 @@ impl RealModeCpu {
         if self.cs_protected.is_some() {
             return Err(not_real_mode);
         }
+        if self.fetch(mem, 0) == Ok(0xB8) {
+            let imm = u16::from_le_bytes([self.fetch(mem, 1)?, self.fetch(mem, 2)?]);
+            self.gpr[EAX] = (self.gpr[EAX] & !0xffff) | u32::from(imm);
+            self.mode.eip = self.mode.eip.wrapping_add(3);
+            self.mov_ss_shadow = false;
+            return Ok(RealInstruction::MovAxImm16 { imm });
+        }
+        if self.fetch(mem, 0) == Ok(0x8E) && self.fetch(mem, 1) == Ok(0xD8) {
+            let segment = crate::protected_exec::ProtectedCpu::load_ds_before_protected_entry(
+                self,
+                mem,
+                self.gpr[EAX] as u16,
+            )
+            .map_err(|error| RealModeRefusal::ProtectedDataLoad(Box::new(error)))?;
+            self.mode.ds = RealSegment {
+                selector: segment.selector,
+                base: segment.base,
+                limit: segment.limit,
+            };
+            self.ds_protected = Some(segment);
+            self.mode.eip = self.mode.eip.wrapping_add(2);
+            self.mov_ss_shadow = false;
+            return Ok(RealInstruction::MovSegFromAx(SegReg::Ds));
+        }
+        if self.fetch(mem, 0) == Ok(0x66)
+            && self.fetch(mem, 1) == Ok(0x67)
+            && self.fetch(mem, 2) == Ok(0xFF)
+            && self.fetch(mem, 3) == Ok(0x6F)
+        {
+            let disp = self.fetch(mem, 4)? as i8;
+            let address = self.gpr[EDI].wrapping_add_signed(i32::from(disp));
+            let mut pointer = [0u8; 6];
+            for (i, byte) in pointer.iter_mut().enumerate() {
+                let offset =
+                    address
+                        .checked_add(i as u32)
+                        .ok_or(RealModeRefusal::DataBeyondLimit {
+                            cs: self.mode.cs.selector,
+                            ip: self.mode.eip,
+                            offset: u32::MAX,
+                        })?;
+                if offset > self.mode.ds.limit {
+                    return Err(RealModeRefusal::DataBeyondLimit {
+                        cs: self.mode.cs.selector,
+                        ip: self.mode.eip,
+                        offset,
+                    });
+                }
+                let linear = self.mode.ds.base.wrapping_add(offset);
+                *byte = mem.read_u8(linear).ok_or(RealModeRefusal::DataUnreadable {
+                    cs: self.mode.cs.selector,
+                    ip: self.mode.eip,
+                    linear,
+                })?;
+            }
+            let offset = u32::from_le_bytes(pointer[..4].try_into().unwrap());
+            let selector = u16::from_le_bytes(pointer[4..].try_into().unwrap());
+            return self.enter_protected_far(mem, selector, offset);
+        }
         let mut b = [0u8; 8];
         for (i, byte) in b.iter_mut().enumerate() {
             match self.fetch(mem, i as u32) {
@@ -1351,6 +1575,15 @@ impl RealModeCpu {
         }
         let offset = u32::from_le_bytes([b[2], b[3], b[4], b[5]]);
         let selector = u16::from_le_bytes([b[6], b[7]]);
+        self.enter_protected_far(mem, selector, offset)
+    }
+
+    fn enter_protected_far<M: RealModeMemory>(
+        &mut self,
+        mem: &mut M,
+        selector: u16,
+        offset: u32,
+    ) -> Result<RealInstruction, RealModeRefusal> {
         let (cs, ip) = (self.mode.cs.selector, self.mode.eip);
         let refuse = |reason| RealModeRefusal::ProtectedJumpRefused {
             cs,
@@ -1480,15 +1713,15 @@ impl RealModeCpu {
     fn read_table_operand<M: RealModeMemory>(
         &self,
         mem: &M,
-        disp: u16,
+        disp: u32,
     ) -> Result<TableRegister, RealModeRefusal> {
         let (cs, ip) = (self.mode.cs.selector, self.mode.eip);
-        let offset = u32::from(disp);
-        if offset + 5 > self.mode.ds.limit {
+        let offset = disp;
+        if u64::from(offset) + 5 > u64::from(self.mode.ds.limit) {
             return Err(RealModeRefusal::DataBeyondLimit {
                 cs,
                 ip,
-                offset: offset.max(self.mode.ds.limit + 1),
+                offset: offset.max(self.mode.ds.limit.saturating_add(1)),
             });
         }
         let linear = self.mode.ds.base.wrapping_add(offset);
@@ -1890,7 +2123,6 @@ mod tests {
             (&[0x0F, 0x08], "INVD"),
             (&[0x0F, 0x83, 0x04, 0x00], "JAE rel16"),
             // `JB rel8` and `JE rel8` became S6-14g forms; `JB`/`JE` rel16 are `0f 82`/`0f 84`.
-            (&[0xE9, 0x00, 0x00], "JMP rel16"),
         ];
         for (bytes, name) in cases {
             let mut cpu = RealModeCpu::at_cs_ip(0x0123, 0x0040, 0, 0x1234);
@@ -2377,6 +2609,68 @@ mod tests {
         };
         cpu.step(&mut m).unwrap();
         assert_eq!(cpu.mode.eip, 0x0010);
+    }
+
+    #[test]
+    fn m1b2_jmp_rel16_uses_next_ip_signed_and_wraps_without_other_changes() {
+        let mut cpu = RealModeCpu::at_cs_ip(0x0100, 0, 0, 0x1234);
+        cpu.mode.eflags = 0x0a97;
+        cpu.gpr[EAX] = 0x1234_5678;
+        let before = cpu;
+        let image = [0xe9, 0x4d, 0x06];
+        assert_eq!(
+            cpu.step(&mut mem(0x1000, &image)),
+            Ok(RealInstruction::JmpNear { rel: 0x064d })
+        );
+        assert_eq!(cpu.mode.eip, 0x0650);
+        assert_eq!(cpu.mode.fetch_linear_address(), 0x1650);
+        let mut expected = before;
+        expected.mode.eip = 0x0650;
+        assert_eq!(cpu, expected);
+
+        let mut cpu = RealModeCpu::at_cs_ip(0, 0x1100, 0, 0);
+        assert_eq!(
+            cpu.step(&mut mem(0x1100, &[0xe9, 0xfd, 0xff])),
+            Ok(RealInstruction::JmpNear { rel: -3 })
+        );
+        assert_eq!(cpu.mode.eip, 0x1100);
+        let mut cpu = RealModeCpu::at_cs_ip(0, 0xfffd, 0, 0);
+        assert_eq!(
+            cpu.step(&mut mem(0xfffd, &[0xe9, 0x00, 0x00])),
+            Ok(RealInstruction::JmpNear { rel: 0 })
+        );
+        assert_eq!(cpu.mode.eip, 0);
+    }
+
+    #[test]
+    fn m1b2_jmp_rel16_refuses_fetch_and_target_faults_without_state_changes() {
+        let mut cpu = RealModeCpu::at_cs_ip(0, 0x0ff0, 0, 0);
+        cpu.mode.cs.limit = 0x0fff;
+        let before = cpu;
+        assert_eq!(
+            cpu.step(&mut mem(0x0ff0, &[0xe9, 0x20, 0x00])),
+            Err(RealModeRefusal::TargetBeyondLimit {
+                offset: 0x1013,
+                limit: 0x0fff
+            })
+        );
+        assert_eq!(cpu, before);
+        assert!(matches!(
+            cpu.step(&mut mem(0x0ff0, &[0xe9, 0x20])),
+            Err(RealModeRefusal::FetchUnreadable { .. })
+        ));
+        assert_eq!(cpu, before);
+        cpu.mode.eip = 0x0ffe;
+        let before = cpu;
+        assert!(matches!(
+            cpu.step(&mut mem(0x0ffe, &[0xe9, 0, 0])),
+            Err(RealModeRefusal::FetchBeyondLimit { .. })
+        ));
+        assert_eq!(cpu, before);
+        assert!(matches!(
+            cpu.decode(&mem(0x0ffe, &[0x66, 0xe9])),
+            Err(RealModeRefusal::Unsupported { .. })
+        ));
     }
 
     #[test]
@@ -4062,6 +4356,156 @@ mod tests {
     }
 
     #[test]
+    fn m1b2_sub_r32_r32_selects_modrm_registers_and_sets_flags() {
+        for dst in 0..8usize {
+            for src in 0..8usize {
+                let modrm = 0xc0 | (dst << 3) as u8 | src as u8;
+                let (before, cpu, _, result) = g_step(&[0x66, 0x2b, modrm], |c, _| {
+                    c.gpr = [0x8000_0000, 1, 2, 3, 4, 5, 6, 7];
+                    c.mode.eflags = 0x0020_0402 | ALL_ARITH;
+                });
+                let lhs = before.gpr[dst];
+                let rhs = before.gpr[src];
+                let mut expected = before.gpr;
+                expected[dst] = lhs.wrapping_sub(rhs);
+                assert_eq!(result, Ok(RealInstruction::SubR32R32 { dst, src }));
+                assert_eq!(cpu.gpr, expected, "dst={dst} src={src}");
+                assert_eq!(
+                    cpu.mode.eflags,
+                    (before.mode.eflags & !EFLAGS_ARITH) | sub_flags(lhs, rhs)
+                );
+                assert_eq!(cpu.mode.eip, 0x1003);
+            }
+        }
+        for (lhs, rhs, flags) in [
+            (5, 5, 0x46),
+            (1, 2, 0x97),
+            (0x8000_0000, 1, 0x816),
+            (0, 0x8000_0000, 0x887),
+        ] {
+            let (_, cpu, _, _) = g_step(&[0x66, 0x2b, 0xc3], |c, _| {
+                c.gpr[EAX] = lhs;
+                c.gpr[EBX] = rhs;
+                c.mode.eflags = ALL_ARITH;
+            });
+            assert_eq!(cpu.gpr[EAX], lhs.wrapping_sub(rhs));
+            assert_eq!(cpu.mode.eflags, flags);
+        }
+    }
+
+    #[test]
+    fn m1b2_sub_r32_memory_forms_and_truncated_modrm_refuse_atomically() {
+        for modrm in [0x00, 0x40, 0x80, 0x06] {
+            let (before, after, memory, result) = g_step(&[0x66, 0x2b, modrm], |c, _| {
+                c.gpr[EAX] = 0x1234_5678;
+                c.mode.eflags = ALL_ARITH;
+            });
+            assert!(matches!(result, Err(RealModeRefusal::Unsupported { .. })));
+            assert_eq!(after, before);
+            assert_eq!(&memory[0x1000..0x1003], &[0x66, 0x2b, modrm]);
+        }
+        let mut cpu = RealModeCpu::at_cs_ip(0, 0x1000, 0, 0);
+        let before = cpu;
+        assert!(matches!(
+            cpu.step(&mut mem(0x1000, &[0x66, 0x2b])),
+            Err(RealModeRefusal::FetchUnreadable { .. })
+        ));
+        assert_eq!(cpu, before);
+    }
+
+    #[test]
+    fn m1b2_shl_r32_imm_uses_masked_count_and_preserves_undefined_flags() {
+        for dst in 0..8usize {
+            for raw in [0u8, 1, 4, 31, 32, 33, 255] {
+                let modrm = 0xe0 | dst as u8;
+                let (before, cpu, _, result) = g_step(&[0x66, 0xc1, modrm, raw], |c, _| {
+                    c.gpr = [0x8123_4567; 8];
+                    c.mode.eflags = 0x0020_0c13;
+                });
+                let count = raw & 31;
+                let value = before.gpr[dst];
+                let shifted = value.wrapping_shl(u32::from(count));
+                let mut expected_gpr = before.gpr;
+                expected_gpr[dst] = shifted;
+                assert_eq!(result, Ok(RealInstruction::ShlR32Imm { dst, count: raw }));
+                assert_eq!(cpu.gpr, expected_gpr);
+                let mut flags = before.mode.eflags;
+                if count != 0 {
+                    flags &= !(EFLAGS_CF | EFLAGS_SF | EFLAGS_ZF | EFLAGS_PF);
+                    if (value >> (32 - count)) & 1 != 0 {
+                        flags |= EFLAGS_CF;
+                    }
+                    if shifted >> 31 != 0 {
+                        flags |= EFLAGS_SF;
+                    }
+                    if shifted == 0 {
+                        flags |= EFLAGS_ZF;
+                    }
+                    if (shifted as u8).count_ones() % 2 == 0 {
+                        flags |= EFLAGS_PF;
+                    }
+                    if count == 1 {
+                        flags &= !EFLAGS_OF;
+                        if ((shifted >> 31) ^ (value >> 31)) & 1 != 0 {
+                            flags |= EFLAGS_OF;
+                        }
+                    }
+                }
+                assert_eq!(cpu.mode.eflags, flags, "dst={dst} raw={raw}");
+                assert_eq!(cpu.mode.eip, 0x1004);
+            }
+        }
+    }
+
+    #[test]
+    fn m1b2_mov_r32_r32_decodes_all_register_pairs_and_preserves_flags() {
+        for dst in 0..8usize {
+            for src in 0..8usize {
+                let modrm = 0xc0 | (dst << 3) as u8 | src as u8;
+                let (before, cpu, _, result) = g_step(&[0x66, 0x8b, modrm], |c, _| {
+                    c.gpr = [0x8123_4567, 1, 2, 3, 4, 5, 6, 7];
+                    c.mode.eflags = 0x0020_0cd7;
+                });
+                let mut expected = before.gpr;
+                expected[dst] = before.gpr[src];
+                assert_eq!(result, Ok(RealInstruction::MovR32R32 { dst, src }));
+                assert_eq!(cpu.gpr, expected);
+                assert_eq!(cpu.mode.eflags, before.mode.eflags);
+                assert_eq!(cpu.mode.eip, 0x1003);
+            }
+        }
+    }
+
+    #[test]
+    fn m1b2_shl_and_mov_refuse_unhandled_forms_without_state_changes() {
+        for code in [
+            &[0x66, 0xc1, 0x20, 4][..],
+            &[0x66, 0xc1, 0xe8, 4],
+            &[0x66, 0xc1, 0xf0, 4],
+            &[0x66, 0x8b, 0x00],
+        ] {
+            let (before, after, _, result) = g_step(code, |c, _| {
+                c.gpr[EAX] = 0x1234;
+                c.mode.eflags = ALL_ARITH;
+            });
+            assert!(
+                matches!(result, Err(RealModeRefusal::Unsupported { .. })),
+                "{code:02x?}"
+            );
+            assert_eq!(after, before);
+        }
+        for code in [&[0x66, 0xc1, 0xe0][..], &[0x66, 0x8b]] {
+            let mut cpu = RealModeCpu::at_cs_ip(0, 0x1000, 0, 0);
+            let before = cpu;
+            assert!(matches!(
+                cpu.step(&mut mem(0x1000, code)),
+                Err(RealModeRefusal::FetchUnreadable { .. })
+            ));
+            assert_eq!(cpu, before);
+        }
+    }
+
+    #[test]
     fn s6_14g_cmp_eax_imm8_sign_extends_the_immediate() {
         // 66 83 f8 ib. EAX = 1, imm 1: equal -> 0x46. EAX = 0, imm8 0xff = -1 = 0xffffffff:
         // 0 - 0xffffffff = 1: CF, AF, no SF (a zero-extended 0xff would give 0xffffff01, SF = 1).
@@ -4953,6 +5397,104 @@ mod tests {
     }
 
     #[test]
+    fn m1b2_lgdt_disp32_reads_ds_operand_without_truncation() {
+        let observed = [0x66, 0x67, 0x0f, 0x01, 0x15, 0x0c, 0, 0, 0];
+        let (before, cpu, _, result) = g_step(&observed, |_, ram| {
+            ram[0x0c..0x12].copy_from_slice(&[0x34, 0x12, 0x78, 0x56, 0x34, 0x12]);
+        });
+        assert_eq!(result, Ok(RealInstruction::LgdtAddr32 { disp: 0x0c }));
+        let mut expected = before;
+        expected.mode.eip += 9;
+        expected.gdtr = TableRegister {
+            limit: 0x1234,
+            base: 0x1234_5678,
+        };
+        assert_eq!(cpu, expected);
+        let code = [0x66, 0x67, 0x0f, 0x01, 0x15, 0x0c, 0x00, 0x01, 0x00];
+        let mut ram = vec![0u8; 0x20020];
+        ram[0x1000..0x1009].copy_from_slice(&code);
+        ram[0x1001c..0x10022].copy_from_slice(&[0x34, 0x12, 0x78, 0x56, 0x34, 0x12]);
+        let mut cpu = RealModeCpu::at_cs_ip(0, 0x1000, 0, 0);
+        cpu.mode.ds.base = 0x10;
+        cpu.mode.ds.limit = 0x1ffff;
+        let before = cpu;
+        let mut mem = ImageMemoryMut {
+            base: 0,
+            bytes: &mut ram,
+        };
+        assert_eq!(
+            cpu.decode(&mem),
+            Ok((RealInstruction::LgdtAddr32 { disp: 0x1000c }, 9))
+        );
+        assert_eq!(
+            cpu.step(&mut mem),
+            Ok(RealInstruction::LgdtAddr32 { disp: 0x1000c })
+        );
+        let mut expected = before;
+        expected.mode.eip += 9;
+        expected.gdtr = TableRegister {
+            limit: 0x1234,
+            base: 0x1234_5678,
+        };
+        assert_eq!(cpu, expected);
+    }
+
+    #[test]
+    fn m1b2_lgdt_disp32_refusals_leave_all_state_unchanged() {
+        let code = [0x66, 0x67, 0x0f, 0x01, 0x15, 0x0c, 0, 0, 0];
+        let mut cpu = RealModeCpu::at_cs_ip(0, 0x1000, 0, 0);
+        cpu.mode.ds.limit = 0x10;
+        let before = cpu;
+        assert_eq!(
+            cpu.step(&mut mem(0x1000, &code)),
+            Err(RealModeRefusal::DataBeyondLimit {
+                cs: 0,
+                ip: 0x1000,
+                offset: 0x11
+            })
+        );
+        assert_eq!(cpu, before);
+        cpu.mode.ds.limit = 0xffff;
+        let before = cpu;
+        assert!(matches!(
+            cpu.step(&mut mem(0x1000, &code)),
+            Err(RealModeRefusal::DataUnreadable { linear: 0x0c, .. })
+        ));
+        assert_eq!(cpu, before);
+        for len in 5..9 {
+            assert!(matches!(
+                cpu.step(&mut mem(0x1000, &code[..len])),
+                Err(RealModeRefusal::FetchUnreadable { .. })
+            ));
+            assert_eq!(cpu, before);
+        }
+        cpu.mode.cs.limit = 0x1007;
+        let before = cpu;
+        assert!(matches!(
+            cpu.step(&mut mem(0x1000, &code)),
+            Err(RealModeRefusal::FetchBeyondLimit { offset: 0x1008, .. })
+        ));
+        assert_eq!(cpu, before);
+        cpu.mode.cs.limit = 0xffff;
+        cpu.mode.ds.limit = u32::MAX;
+        let before = cpu;
+        let overflow = [0x66, 0x67, 0x0f, 0x01, 0x15, 0xfc, 0xff, 0xff, 0xff];
+        assert!(matches!(
+            cpu.step(&mut mem(0x1000, &overflow)),
+            Err(RealModeRefusal::DataBeyondLimit { .. })
+        ));
+        assert_eq!(cpu, before);
+        for modrm in [0x16, 0x1d, 0x55, 0xd5] {
+            let bad = [0x66, 0x67, 0x0f, 0x01, modrm, 0, 0, 0, 0];
+            assert!(matches!(
+                cpu.step(&mut mem(0x1000, &bad)),
+                Err(RealModeRefusal::Unsupported { .. })
+            ));
+            assert_eq!(cpu, before);
+        }
+    }
+
+    #[test]
     fn s6_14i_unreadable_table_operand_is_refused_unchanged() {
         // RAM ends at 0x1008: the operand at 0x1004 reads 0x1004..=0x1009; 0x1008 is missing.
         let mut ram = vec![0u8; 0x1008];
@@ -5168,7 +5710,6 @@ mod tests {
             (&[0x0F, 0x22, 0xC1], "MOV CR0,ECX"),
             (&[0x0F, 0x22, 0xC3], "MOV CR0,EBX"),
             (&[0x66, 0x0F, 0x22, 0xC0], "66 MOV CR0,EAX"),
-            (&[0x0F, 0x20, 0xC0], "MOV EAX,CR0"),
             (&[0x0F, 0x23, 0xC0], "MOV DR0,EAX"),
             (&[0x0F, 0x21, 0xC0], "MOV EAX,DR0"),
             (&[0xB9, 0x18, 0x00], "MOV CX,imm16"),
@@ -5407,6 +5948,119 @@ mod tests {
     // match by accident.
 
     const FLAT_CODE_A_CLEAR: [u8; 8] = [0xFF, 0xFF, 0, 0, 0, 0x9A, 0xCF, 0];
+
+    #[test]
+    fn m1b2_post_pe_data_load_and_indirect_far_jump_keep_the_validated_cache() {
+        let (mut cpu, mut ram) = pm_entry(8, FLAT_CODE_A_CLEAR);
+        ram[0x1044..0x104e]
+            .copy_from_slice(&[0xb8, 0x10, 0, 0x8e, 0xd8, 0x66, 0x67, 0xff, 0x6f, 0x60]);
+        cpu.gpr[EDI] = 0x200;
+        ram[0x260..0x266].copy_from_slice(&[0x34, 0x12, 0, 0, 8, 0]);
+        let mut memory = ImageMemoryMut {
+            base: 0,
+            bytes: &mut ram,
+        };
+        assert_eq!(
+            cpu.step(&mut memory),
+            Ok(RealInstruction::MovAxImm16 { imm: 0x10 })
+        );
+        assert_eq!(
+            cpu.step(&mut memory),
+            Ok(RealInstruction::MovSegFromAx(SegReg::Ds))
+        );
+        assert_eq!(cpu.mode.ds.base, 0);
+        assert_eq!(cpu.mode.ds.limit, u32::MAX);
+        assert_eq!(cpu.ds_protected.unwrap().access, 0x93);
+        assert_eq!(
+            cpu.step(&mut memory),
+            Ok(RealInstruction::JmpFarProtected {
+                selector: 8,
+                offset: 0x1234
+            })
+        );
+        let protected = crate::protected_exec::ProtectedCpu::from_real_entry(&cpu).unwrap();
+        assert_eq!(protected.ds, cpu.ds_protected.unwrap());
+        assert_eq!(protected.eip, 0x1234);
+    }
+
+    #[test]
+    fn m1b2_real_mov_cr0_and_or_imm_prepare_protected_entry() {
+        let mut cpu = RealModeCpu::at_cs_ip(0, 0x1000, 0, 0);
+        cpu.mode.cr0 = 0x10;
+        cpu.gpr[EAX] = 0xffff_ffff;
+        let mut ram = vec![0u8; 0x1100];
+        ram[0x1000..0x1007].copy_from_slice(&[0x0f, 0x20, 0xc0, 0x66, 0x83, 0xc8, 0x11]);
+        let mut memory = ImageMemoryMut {
+            base: 0,
+            bytes: &mut ram,
+        };
+        assert_eq!(cpu.step(&mut memory), Ok(RealInstruction::MovEaxCr0));
+        assert_eq!(cpu.gpr[EAX], 0x10);
+        assert!(cpu.step(&mut memory).is_ok());
+        assert_eq!(cpu.gpr[EAX], 0x11);
+        assert_eq!(cpu.mode.eip, 0x1007);
+    }
+
+    #[test]
+    fn m1b2_post_pe_descriptor_and_pointer_refusals_are_atomic() {
+        let (mut cpu, mut ram) = pm_entry(8, FLAT_CODE_A_CLEAR);
+        ram[0x1044..0x1046].copy_from_slice(&[0x8e, 0xd8]);
+        cpu.gpr[EAX] = 0x20; // outside the GDT
+        let before = cpu;
+        let original = ram.clone();
+        assert!(matches!(
+            cpu.step(&mut ImageMemoryMut {
+                base: 0,
+                bytes: &mut ram
+            }),
+            Err(RealModeRefusal::ProtectedDataLoad(_))
+        ));
+        assert_eq!(cpu, before);
+        assert_eq!(ram, original);
+
+        ram[0x1044..0x1049].copy_from_slice(&[0x66, 0x67, 0xff, 0x6f, 0x60]);
+        cpu.gpr[EDI] = 0xff9d; // last byte of the six-byte operand is beyond DS.limit
+        let before = cpu;
+        let original = ram.clone();
+        assert!(matches!(
+            cpu.step(&mut ImageMemoryMut {
+                base: 0,
+                bytes: &mut ram
+            }),
+            Err(RealModeRefusal::DataBeyondLimit { .. })
+        ));
+        assert_eq!(cpu, before);
+        assert_eq!(ram, original);
+    }
+
+    #[test]
+    fn m1b2_post_pe_straight_line_eip_crosses_ffff_without_wrapping() {
+        let (mut cpu, mut ram) = pm_entry(8, FLAT_CODE_A_CLEAR);
+        cpu.mode.eip = 0xfffd;
+        ram[0xfffd..].copy_from_slice(&[0xb8, 0x10, 0]);
+        let mut memory = ImageMemoryMut {
+            base: 0,
+            bytes: &mut ram,
+        };
+        assert_eq!(
+            cpu.step(&mut memory),
+            Ok(RealInstruction::MovAxImm16 { imm: 0x10 })
+        );
+        assert_eq!(cpu.mode.eip, 0x1_0000);
+        assert!(matches!(
+            cpu.step(&mut memory),
+            Err(RealModeRefusal::NotRealMode { .. })
+        ));
+
+        cpu.mode.eip = 0xfffe;
+        memory.bytes[0xfffe..].copy_from_slice(&[0x8e, 0xd8]);
+        assert_eq!(
+            cpu.step(&mut memory),
+            Ok(RealInstruction::MovSegFromAx(SegReg::Ds))
+        );
+        assert_eq!(cpu.mode.eip, 0x1_0000);
+        assert_eq!(cpu.mode.ds.selector, 0x10);
+    }
 
     fn pm_entry(selector: u16, descriptor: [u8; 8]) -> (RealModeCpu, Vec<u8>) {
         let mut cpu = RealModeCpu::at_cs_ip(0, 0x1044, 0x6000_0010, 0x306A9);

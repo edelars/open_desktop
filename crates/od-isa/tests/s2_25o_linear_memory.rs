@@ -77,6 +77,7 @@ fn segment(selector: u16, access: u8) -> ProtectedSegment {
 /// PAE paging on, with PDPTEs that would refuse every walk: a model that walked would fault.
 fn cpu() -> ProtectedCpu {
     ProtectedCpu {
+        windows_msrs: None,
         gpr: [0; 8],
         eip: CODE,
         rip_high: 0,

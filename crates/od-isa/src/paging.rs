@@ -12,8 +12,10 @@
 //! trampoline), `CR3` -> PML4 -> PDPT -> PD -> PT (4 KiB pages) or PD (2 MiB pages, `PS = 1`).
 //! 1 GiB pages are not declared by the `OdX8664V1Neutral` CPUID profile (`0x80000001:EDX` bit 26
 //! is clear) and refused ([`PageRefusal::GigabytePage`]). Memory is the [`RealModeMemory`] of the
-//! other slices, addressed with a 32-bit physical address: an entry or a page above 4 GiB is
-//! refused ([`PageRefusal::PhysicalBeyond4GiB`]). There is no TLB and no `INVLPG`: every access
+//! other slices. IA-32e and PAE page-table entries may reside above 4 GiB when the memory adapter
+//! opts into wide physical addresses; the final translated byte remains limited to 32-bit physical
+//! addressing and is refused above 4 GiB ([`PageRefusal::PhysicalBeyond4GiB`]). There is no TLB and
+//! no `INVLPG`: every access
 //! walks the tables, so a `MOV CR3` and any table write take effect at once.
 //!
 //! A `#PF` is not delivered: a walk that would fault is an explicit refusal with the reason and
@@ -129,10 +131,11 @@ pub enum PageRefusal {
     /// `P = 1`, `I/D = 1` (§5.7). `entry` is the leaf entry.
     SmepFetch { entry: u64 },
     /// The 8 bytes of the entry at `phys` are not all readable in memory.
-    EntryUnreadable { phys: u32 },
+    EntryUnreadable { phys: u64 },
     /// The accessed/dirty update needs the entry byte at `phys` writable, and it is not.
-    EntryUnwritable { phys: u32 },
-    /// The entry or the page lies at `phys` >= 4 GiB (memory is addressed with 32 bits).
+    EntryUnwritable { phys: u64 },
+    /// An entry above 4 GiB needs a wide memory adapter, or the final translated byte is above
+    /// the legacy model's 32-bit physical-address boundary.
     PhysicalBeyond4GiB { phys: u64 },
 }
 
@@ -216,7 +219,7 @@ pub enum EntryCell {
 pub struct Touch {
     /// Address of the 8-byte cell (8-aligned): the entry itself, or the cell that holds a 4-byte
     /// entry of 32-bit paging (see [`EntryCell`]).
-    pub at: u32,
+    pub at: u64,
     /// The 8 bytes of the cell as the walk read them.
     pub read: u64,
     /// Bits to OR into the low byte of the entry (`A` and, for the final entry of a write, `D`).
@@ -226,8 +229,8 @@ pub struct Touch {
 }
 
 /// S6-31b: one 8-byte read of the entry (it was eight `read_u8` before).
-fn read_entry<M: RealModeMemory>(mem: &M, phys: u32) -> Result<u64, PageRefusal> {
-    mem.read_u64(phys)
+fn read_entry<M: RealModeMemory>(mem: &M, phys: u64) -> Result<u64, PageRefusal> {
+    mem.read_u64_phys(phys)
         .ok_or(PageRefusal::EntryUnreadable { phys })
 }
 
@@ -250,7 +253,7 @@ pub fn translate_with<M: RealModeMemory>(
     kind: AccessKind,
 ) -> Result<Translation, PageRefusal> {
     // (level, address of the entry, entry)
-    let mut used: Vec<(u8, u32, u64)> = Vec::with_capacity(4);
+    let mut used: Vec<(u8, u64, u64)> = Vec::with_capacity(4);
     let mut table = u64::from(params.cr3 & 0xFFFF_F000);
     let mut rw_all = true;
     let mut us_all = true;
@@ -266,9 +269,10 @@ pub fn translate_with<M: RealModeMemory>(
     let mut leaf: Option<(PageSize, u64)> = None;
     for (level, index) in indexes {
         let entry_at = table + index * 8;
-        let Ok(entry_phys) = u32::try_from(entry_at) else {
-            return Err(PageRefusal::PhysicalBeyond4GiB { phys: entry_at });
-        };
+        let entry_phys = entry_at;
+        if entry_phys > u64::from(u32::MAX) && !mem.supports_wide_physical_addresses() {
+            return Err(PageRefusal::PhysicalBeyond4GiB { phys: entry_phys });
+        }
         let entry = read_entry(mem, entry_phys)?;
         if entry & P == 0 {
             return Err(PageRefusal::NotPresent { level, entry });
@@ -324,7 +328,7 @@ struct WalkEnd<'a> {
     kind: AccessKind,
     linear: u64,
     /// (level, address of the entry, entry) of every entry that takes an accessed bit.
-    used: &'a [(u8, u32, u64)],
+    used: &'a [(u8, u64, u64)],
     rw_all: bool,
     /// `U/S = 1` in every entry that controls the translation (a user-mode address).
     us_all: bool,
@@ -376,7 +380,7 @@ fn finish_walk<M: RealModeMemory>(mem: &M, end: WalkEnd<'_>) -> Result<Translati
             want |= DIRTY;
         }
         if want != 0 {
-            if !mem.can_write(entry_phys) {
+            if !mem.can_write_phys(entry_phys) {
                 return Err(PageRefusal::EntryUnwritable { phys: entry_phys });
             }
             touches.push(Touch {
@@ -476,16 +480,16 @@ pub fn translate_pae_with<M: RealModeMemory>(
         });
     }
     let mut table = pdpte & ADDR_4K;
-    let mut used: Vec<(u8, u32, u64)> = Vec::with_capacity(2);
+    let mut used: Vec<(u8, u64, u64)> = Vec::with_capacity(2);
     let mut rw_all = true;
     let mut us_all = true;
     let mut xd_any = false;
     let mut leaf: Option<(PageSize, u64)> = None;
     for (level, index) in [(2u8, (l >> 21) & 0x1FF), (1, (l >> 12) & 0x1FF)] {
-        let entry_at = table + index * 8;
-        let Ok(entry_phys) = u32::try_from(entry_at) else {
-            return Err(PageRefusal::PhysicalBeyond4GiB { phys: entry_at });
-        };
+        let entry_phys = table + index * 8;
+        if entry_phys > u64::from(u32::MAX) && !mem.supports_wide_physical_addresses() {
+            return Err(PageRefusal::PhysicalBeyond4GiB { phys: entry_phys });
+        }
         let entry = read_entry(mem, entry_phys)?;
         if entry & P == 0 {
             return Err(PageRefusal::NotPresent { level, entry });
@@ -546,7 +550,9 @@ pub struct Paging32Params {
 fn read_entry32<M: RealModeMemory>(mem: &M, phys: u32) -> Result<(u64, u32), PageRefusal> {
     let cell = mem
         .read_u64(phys & !7)
-        .ok_or(PageRefusal::EntryUnreadable { phys })?;
+        .ok_or(PageRefusal::EntryUnreadable {
+            phys: u64::from(phys),
+        })?;
     let entry = if phys & 4 != 0 {
         (cell >> 32) as u32
     } else {
@@ -673,10 +679,12 @@ pub fn translate32_with<M: RealModeMemory>(
         }
         if want != 0 {
             if !mem.can_write(entry_at) {
-                return Err(PageRefusal::EntryUnwritable { phys: entry_at });
+                return Err(PageRefusal::EntryUnwritable {
+                    phys: u64::from(entry_at),
+                });
             }
             touches.push(Touch {
-                at: entry_at & !7,
+                at: u64::from(entry_at & !7),
                 read: cell,
                 mask: want as u8,
                 cell: if entry_at & 4 != 0 {
@@ -753,7 +761,7 @@ pub fn commit_touches<M: RealModeMemory>(mem: &mut M, touches: &[Touch]) -> usiz
                 break;
             }
             let outcome = mem
-                .compare_replace_entry(touch.at, expected, replacement)
+                .compare_replace_entry_phys(touch.at, expected, replacement)
                 .expect("the entry was read and can_write was true");
             match outcome {
                 Ok(()) => break,
@@ -777,6 +785,218 @@ pub fn commit_touches<M: RealModeMemory>(mem: &mut M, touches: &[Touch]) -> usiz
 mod tests {
     use super::*;
     use crate::real_mode_exec::{ImageMemory, ImageMemoryMut};
+    use std::collections::HashMap;
+
+    const HIGH_PDPT: u64 = 0x1_0000_2000;
+    const HIGH_PD: u64 = 0x1_0000_3000;
+    const HIGH_PT: u64 = 0x1_0000_4000;
+
+    #[derive(Clone)]
+    struct WideTables {
+        cells: HashMap<u64, u64>,
+        calls: Vec<u64>,
+        churn: bool,
+    }
+
+    impl RealModeMemory for WideTables {
+        fn read_u8(&self, _: u32) -> Option<u8> {
+            None
+        }
+        fn can_write(&self, _: u32) -> bool {
+            false
+        }
+        fn write_u8(&mut self, _: u32, _: u8) -> bool {
+            false
+        }
+        fn supports_wide_physical_addresses(&self) -> bool {
+            true
+        }
+        fn read_u64_phys(&self, at: u64) -> Option<u64> {
+            self.cells.get(&at).copied()
+        }
+        fn can_write_phys(&self, at: u64) -> bool {
+            self.cells.contains_key(&at)
+        }
+        fn compare_replace_entry_phys(
+            &mut self,
+            at: u64,
+            expected: u64,
+            replacement: u64,
+        ) -> Option<Result<(), u64>> {
+            self.calls.push(at);
+            let cell = self.cells.get_mut(&at)?;
+            if self.churn {
+                *cell ^= 1 << 9;
+                return Some(Err(*cell));
+            }
+            if *cell != expected {
+                return Some(Err(*cell));
+            }
+            *cell = replacement;
+            Some(Ok(()))
+        }
+    }
+
+    fn high_tables(two_mib: bool) -> WideTables {
+        let mut cells = HashMap::new();
+        cells.insert(0x1000, HIGH_PDPT | 3);
+        cells.insert(HIGH_PDPT, HIGH_PD | 3);
+        cells.insert(
+            HIGH_PD,
+            if two_mib {
+                0x20_0000 | 0x83
+            } else {
+                HIGH_PT | 3
+            },
+        );
+        if !two_mib {
+            cells.insert(HIGH_PT + 8, 0x9000 | 3);
+        }
+        // A low cell with the same low 32 bits must never be mistaken for HIGH_PDPT.
+        cells.insert(0x2000, 0xdead_beef);
+        WideTables {
+            cells,
+            calls: Vec::new(),
+            churn: false,
+        }
+    }
+
+    #[test]
+    fn ia32e_high_tables_walk_low_4k_and_2m_leaves_and_commit_full_width_touches() {
+        for two_mib in [false, true] {
+            for access in [AccessKind::Read, AccessKind::Fetch, AccessKind::Write] {
+                let mut mem = high_tables(two_mib);
+                let walked = translate(&mem, PARAMS, 0x16fe, access).unwrap();
+                assert_eq!(walked.phys, if two_mib { 0x20_16fe } else { 0x96fe });
+                let expected = if two_mib {
+                    vec![0x1000, HIGH_PDPT, HIGH_PD]
+                } else {
+                    vec![0x1000, HIGH_PDPT, HIGH_PD, HIGH_PT + 8]
+                };
+                assert_eq!(
+                    walked.touches.iter().map(|t| t.at).collect::<Vec<_>>(),
+                    expected
+                );
+                assert_eq!(commit_touches(&mut mem, &walked.touches), 0);
+                assert_eq!(mem.calls, expected);
+                for (i, at) in expected.iter().enumerate() {
+                    let bits = if access == AccessKind::Write && i + 1 == expected.len() {
+                        0x60
+                    } else {
+                        0x20
+                    };
+                    assert_eq!(mem.cells[at] & bits, bits);
+                }
+                assert_eq!(mem.cells[&0x2000], 0xdead_beef);
+            }
+        }
+    }
+
+    #[test]
+    fn ia32e_high_touch_conflicts_and_retries_are_bounded() {
+        let mut mem = high_tables(false);
+        let walked = translate(&mem, PARAMS, 0x16fe, AccessKind::Write).unwrap();
+        let leaf = *walked.touches.last().unwrap();
+        mem.cells.insert(leaf.at, 0);
+        assert_eq!(commit_touches(&mut mem, &[leaf]), 1);
+        assert_eq!(mem.cells[&leaf.at], 0);
+        assert_eq!(mem.calls, [HIGH_PT + 8]);
+        assert_eq!(mem.cells[&0x2000], 0xdead_beef);
+
+        let mut mem = high_tables(false);
+        mem.cells.insert(leaf.at, leaf.read | (1 << 9));
+        assert_eq!(commit_touches(&mut mem, &[leaf]), 0);
+        assert_eq!(mem.calls, [HIGH_PT + 8, HIGH_PT + 8]);
+        assert_eq!(mem.cells[&leaf.at], leaf.read | (1 << 9) | 0x60);
+
+        let mut mem = high_tables(false);
+        mem.churn = true;
+        assert_eq!(commit_touches(&mut mem, &[leaf]), 1);
+        assert_eq!(mem.calls.len(), (TOUCH_RETRY_LIMIT + 1) as usize);
+        assert!(mem.calls.iter().all(|&address| address == HIGH_PT + 8));
+    }
+
+    #[test]
+    fn ia32e_high_tables_preserve_faults_and_high_leaf_boundary() {
+        let mut mem = high_tables(false);
+        let last_table = (1u64 << MAXPHYADDR_BITS) - 0x1000;
+        mem.cells.insert(0x1000, last_table | 3);
+        mem.cells.insert(last_table, HIGH_PD | 3);
+        assert_eq!(
+            translate(&mem, PARAMS, 0x16fe, AccessKind::Read)
+                .unwrap()
+                .phys,
+            0x96fe
+        );
+        let mut mem = high_tables(false);
+        mem.cells.remove(&HIGH_PDPT);
+        assert_eq!(
+            translate(&mem, PARAMS, 0x16fe, AccessKind::Fetch),
+            Err(PageRefusal::EntryUnreadable { phys: HIGH_PDPT })
+        );
+        let mut mem = high_tables(false);
+        mem.cells.insert(HIGH_PDPT, HIGH_PD | 3 | XD);
+        assert!(matches!(
+            translate(&mem, PARAMS, 0x16fe, AccessKind::Fetch),
+            Err(PageRefusal::NoExecute { .. })
+        ));
+        assert!(matches!(
+            translate(
+                &mem,
+                PagingParams {
+                    nxe: false,
+                    ..PARAMS
+                },
+                0x16fe,
+                AccessKind::Read
+            ),
+            Err(PageRefusal::ReservedBits { level: 3, .. })
+        ));
+        let mut mem = high_tables(false);
+        mem.cells.insert(HIGH_PT + 8, 0x9001);
+        assert!(matches!(
+            translate(&mem, PARAMS, 0x16fe, AccessKind::Write),
+            Err(PageRefusal::WriteProtected { .. })
+        ));
+        let mut mem = high_tables(false);
+        mem.cells.insert(0x1000, (1u64 << MAXPHYADDR_BITS) | 3);
+        assert!(matches!(
+            translate(&mem, PARAMS, 0x16fe, AccessKind::Read),
+            Err(PageRefusal::ReservedBits { level: 4, .. })
+        ));
+        let mut mem = high_tables(false);
+        mem.cells.insert(HIGH_PDPT, 0x83);
+        assert!(matches!(
+            translate(&mem, PARAMS, 0x16fe, AccessKind::Fetch),
+            Err(PageRefusal::GigabytePage { .. })
+        ));
+        let mut mem = high_tables(false);
+        mem.cells.insert(HIGH_PT + 8, HIGH_PT | 3);
+        assert_eq!(
+            translate(&mem, PARAMS, 0x16fe, AccessKind::Read),
+            Err(PageRefusal::PhysicalBeyond4GiB {
+                phys: HIGH_PT + 0x6fe
+            })
+        );
+    }
+
+    #[test]
+    fn pae_high_tables_keep_existing_root_and_full_width_touches() {
+        let mut mem = high_tables(false);
+        let params = PaeParams {
+            pdptes: [HIGH_PD | 1, 0, 0, 0],
+            wp: true,
+            nxe: true,
+        };
+        let walked = translate_pae(&mem, params, 0x16fe, AccessKind::Write).unwrap();
+        assert_eq!(walked.phys, 0x96fe);
+        assert_eq!(
+            walked.touches.iter().map(|t| t.at).collect::<Vec<_>>(),
+            [HIGH_PD, HIGH_PT + 8]
+        );
+        assert_eq!(commit_touches(&mut mem, &walked.touches), 0);
+        assert_eq!(mem.calls, [HIGH_PD, HIGH_PT + 8]);
+    }
 
     const PML4: usize = 0x1000;
     const PDPT: usize = 0x2000;
@@ -812,7 +1032,7 @@ mod tests {
     /// The touch of the entry at `at` as the walk reports it (the value read from `ram`).
     fn touch(ram: &[u8], at: usize, mask: u8) -> Touch {
         Touch {
-            at: at as u32,
+            at: at as u64,
             read: entry(ram, at),
             mask,
             cell: EntryCell::Quad,
@@ -1309,12 +1529,12 @@ mod tests {
         assert_eq!(
             walk_ro(&ram2, 0x2000, AccessKind::Write),
             Err(PageRefusal::EntryUnwritable {
-                phys: (PT + 16) as u32
+                phys: (PT + 16) as u64
             })
         );
         assert_eq!(
             walk_ro(&ram, 0x2000, AccessKind::Read),
-            Err(PageRefusal::EntryUnwritable { phys: PML4 as u32 })
+            Err(PageRefusal::EntryUnwritable { phys: PML4 as u64 })
         );
     }
 
@@ -1339,6 +1559,16 @@ mod tests {
         );
         let mut ram = tables_4k();
         set(&mut ram, PT + 16, (1u64 << 32) | 3);
+        assert_eq!(
+            walk(&ram, 0x2000, AccessKind::Read),
+            Err(PageRefusal::PhysicalBeyond4GiB { phys: 1 << 32 })
+        );
+    }
+
+    #[test]
+    fn the_bounded_adapter_refuses_high_table_addresses_without_truncating_them() {
+        let mut ram = tables_4k();
+        set(&mut ram, PML4, (1u64 << 32) | 3);
         assert_eq!(
             walk(&ram, 0x2000, AccessKind::Read),
             Err(PageRefusal::PhysicalBeyond4GiB { phys: 1 << 32 })
@@ -1406,7 +1636,7 @@ mod tests {
         let expected: Vec<(u32, u64, u64)> = walked
             .touches
             .iter()
-            .map(|t| (t.at, t.read, t.read | u64::from(t.mask)))
+            .map(|t| (t.at as u32, t.read, t.read | u64::from(t.mask)))
             .collect();
         assert_eq!(mem.cas, expected);
         assert_eq!(entry(&mem.bytes, PT + 16), 0x2000 | 0x63);
@@ -1568,7 +1798,7 @@ mod tests {
             calls: 0,
         };
         let touch = Touch {
-            at: PT as u32,
+            at: PT as u64,
             read: entry(&churn.bytes, PT),
             mask: 0x20,
             cell: EntryCell::Quad,
@@ -1717,7 +1947,7 @@ mod tests {
     /// The touch of the 4-byte entry at `at`: the 8-aligned cell as read from `ram`.
     fn touch32(ram: &[u8], at: usize, mask: u8) -> Touch {
         Touch {
-            at: (at & !7) as u32,
+            at: (at & !7) as u64,
             read: entry(ram, at & !7),
             mask,
             cell: if at & 4 != 0 {
@@ -1926,7 +2156,7 @@ mod tests {
         };
         assert_eq!(
             translate32(&ro, PARAMS32, 0x2000, AccessKind::Read),
-            Err(PageRefusal::EntryUnwritable { phys: PD32 as u32 })
+            Err(PageRefusal::EntryUnwritable { phys: PD32 as u64 })
         );
         // An unreadable directory or table.
         let params = Paging32Params {
@@ -1935,7 +2165,7 @@ mod tests {
         };
         assert_eq!(
             walk32(&ram, params, 0x2000, AccessKind::Read),
-            Err(PageRefusal::EntryUnreadable { phys: RAM as u32 })
+            Err(PageRefusal::EntryUnreadable { phys: RAM as u64 })
         );
         let mut far = tables32();
         set32(&mut far, PD32, 0x8000 | 3);

@@ -694,6 +694,82 @@ fn tsc_reads_the_rdtsc_source_and_a_write_is_a_stop() {
     assert_eq!(calls, 0);
 }
 
+#[test]
+fn windows_tsc_write_is_pending_and_retires_after_its_prefix() {
+    let cells = Cells::new();
+    for requested in [0, 0x1234_5678_9abc_def0] {
+        let pending = Cell::new(None);
+        let set = cells
+            .windows()
+            .with_rdtsc()
+            .with_msr_windows_tsc_write(&pending);
+        let mut state = board_state();
+        state.gpr[Register::Rcx as usize] = 0xfeed_face_0000_0010;
+        state.gpr[Register::Rax as usize] = 0xaaaa_bbbb_0000_0000 | (requested as u32 as u64);
+        state.gpr[Register::Rdx as usize] = 0xcccc_dddd_0000_0000 | (requested >> 32);
+        let before = state.clone();
+        let mut memory = Memory::code(&[0x90, 0x0f, 0x30, 0x90]);
+        let mut source_calls = 0;
+        let mut source = || {
+            source_calls += 1;
+            7u64
+        };
+        let result = run_with_cpl0_profile_set(
+            &mut state,
+            &mut memory,
+            config(PrivilegeLevel::Ring0, 8),
+            od_isa::INTEGER_FLAGS,
+            &set,
+            Some(&mut source),
+            || pending.get().is_some(),
+        )
+        .unwrap();
+        assert_eq!(result.instructions_executed, 2, "prefix then WRMSR");
+        assert_eq!(pending.get(), Some(requested));
+        assert_eq!(state.rip, before.rip + 3);
+        assert_eq!(
+            state.gpr[Register::Rcx as usize],
+            before.gpr[Register::Rcx as usize]
+        );
+        assert_eq!(
+            state.gpr[Register::Rax as usize],
+            before.gpr[Register::Rax as usize]
+        );
+        assert_eq!(
+            state.gpr[Register::Rdx as usize],
+            before.gpr[Register::Rdx as usize]
+        );
+        assert_eq!(state.rflags, before.rflags);
+        assert_eq!(source_calls, 0, "WRMSR does not sample/tick the TSC source");
+        assert_eq!(
+            memory.fetches, 3,
+            "the following instruction is not fetched"
+        );
+    }
+
+    let pending = Cell::new(None);
+    let set = cells
+        .windows()
+        .with_rdtsc()
+        .with_msr_windows_tsc_write(&pending);
+    let mut user = user_state();
+    user.gpr[Register::Rcx as usize] = 0x10;
+    let before = user.clone();
+    let mut memory = Memory::code(&WRMSR);
+    let result = run_with_cpl3_profile_set(
+        &mut user,
+        &mut memory,
+        config(PrivilegeLevel::Ring3, 1),
+        od_isa::INTEGER_FLAGS,
+        &set,
+        None,
+        || false,
+    )
+    .unwrap();
+    assert_gp0_unchanged(&result, &before, &user, "wrmsr IA32_TSC at cpl3");
+    assert_eq!(pending.get(), None, "CPL3 cannot queue a TSC write");
+}
+
 /// S7-32 slice F: IA32_PLATFORM_ID (SDM Vol. 4 Table 2-2, 17H) is read-only: `RDMSR` gives 0
 /// (platform ID 0), `WRMSR` is #GP(0) without a state change.
 #[test]

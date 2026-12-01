@@ -484,19 +484,27 @@ impl LocalApicHandle {
     }
 
     /// Accept an edge MSI for a physical xAPIC ID in this machine or, with `logical` (S7-32, the
-    /// DM bit of the message address), a logical destination address resolved through the
-    /// LDR/DFR of the vCPUs (the first match: one target, as for lowest priority).
+    /// DM bit of the message address), a logical destination resolved through the LDR/DFR.
+    /// Fixed delivery selects every match; lowest priority selects the first.
     pub(crate) fn request_msi_edge(
         &self,
         destination: u8,
         logical: bool,
         vector: u8,
+        lowest: bool,
     ) -> Result<(), DeviceError> {
         let mut pair = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let cpu = pair
-            .resolve_destination(destination, logical)
-            .ok_or(DeviceError::UnsupportedConfiguration)?;
-        pair.edge(cpu, vector)
+        let targets = if logical && !lowest {
+            pair.logical_targets(destination)
+        } else {
+            pair.resolve_destination(destination, logical)
+                .into_iter()
+                .collect()
+        };
+        if targets.is_empty() {
+            return Err(DeviceError::UnsupportedConfiguration);
+        }
+        pair.edge_all(&targets, vector)
     }
     /// Observe the highest pending vector without consuming it.
     pub fn pending(&self) -> Option<u8> {
@@ -709,7 +717,7 @@ fn decode_icr(pair: &PairState, sender: usize, value: u64) -> Result<IpiCommand,
                 return Err(refused);
             }
             let targets = match shorthand {
-                ICR_SHORTHAND_NONE if !logical && level_trigger == 0b00 => {
+                ICR_SHORTHAND_NONE if !logical && matches!(level_trigger, 0b00 | 0b01) => {
                     vec![physical_target()?]
                 }
                 // S7-32: a logical destination reaches every vCPU it names (SDM Vol. 3A 13.6.2.2);
@@ -724,8 +732,8 @@ fn decode_icr(pair: &PairState, sender: usize, value: u64) -> Result<IpiCommand,
                     targets
                 }
                 ICR_SHORTHAND_SELF if matches!(level_trigger, 0b00 | 0b01) => vec![sender],
-                ICR_SHORTHAND_ALL if level_trigger == 0b00 => (0..count).collect(),
-                ICR_SHORTHAND_OTHERS if level_trigger == 0b00 => {
+                ICR_SHORTHAND_ALL if matches!(level_trigger, 0b00 | 0b01) => (0..count).collect(),
+                ICR_SHORTHAND_OTHERS if matches!(level_trigger, 0b00 | 0b01) => {
                     (0..count).filter(|&cpu| cpu != sender).collect()
                 }
                 _ => return Err(refused),
@@ -751,17 +759,20 @@ fn decode_icr(pair: &PairState, sender: usize, value: u64) -> Result<IpiCommand,
         // ignored. Self and All are refused (SMP_CONTRACT.md 5).
         4 => {
             let targets = match shorthand {
-                ICR_SHORTHAND_NONE if value & (1 << 11) == 0 && level_trigger == 0b00 => {
+                ICR_SHORTHAND_NONE
+                    if value & (1 << 11) == 0 && matches!(level_trigger, 0b00 | 0b01) =>
+                {
                     vec![physical_target()?]
                 }
-                ICR_SHORTHAND_OTHERS if level_trigger == 0b00 => {
+                ICR_SHORTHAND_OTHERS if matches!(level_trigger, 0b00 | 0b01) => {
                     (0..count).filter(|&cpu| cpu != sender).collect()
                 }
                 _ => return Err(refused),
             };
             Ok(IpiCommand::Nmi { targets })
         }
-        // INIT (101) and Start-up (110): physical destination, no shorthand.
+        // INIT (101) and Start-up (110): physical destination, no shorthand. Trigger is ignored
+        // for SIPI; this model accepts both Level values for compatibility with existing AP callers.
         5 | 6 => {
             if shorthand != ICR_SHORTHAND_NONE || value & (1 << 11) != 0 {
                 return Err(refused);
@@ -781,7 +792,7 @@ fn decode_icr(pair: &PairState, sender: usize, value: u64) -> Result<IpiCommand,
                     physical_target()?;
                     Ok(IpiCommand::InitDeassert)
                 }
-                (6, 0b00, _) => Ok(IpiCommand::Startup {
+                (6, _, _) => Ok(IpiCommand::Startup {
                     target: physical_target()?,
                     vector,
                 }),
@@ -1892,7 +1903,6 @@ mod tests {
             SELF_ASSERT | 15,                        // illegal vector
             SELF_ASSERT | 0x100 | 0x60,              // delivery mode
             0x4000 | 0x60,                           // physical 0x7f: Level=1 and no such APIC ID
-            0x8_4000 | 0x60,                         // All including self: Level=1 only
             SELF_ASSERT | 0x8000 | 0x60,             // level-triggered
             SELF_ASSERT | 0x20_0000 | 0x60,          // reserved
             SELF_ASSERT | 0x1000 | 0x20_0000 | 0x60, // status does not legalize reserved bits
@@ -3438,10 +3448,10 @@ mod tests {
         let mut device = LocalApic::with_cpus(2).unwrap();
         device.write_from_cpu(0, dword(0x310), 1 << 24).unwrap();
         for (shorthand, allowed) in [
-            (NO_SHORTHAND, vec![LT_00]),
+            (NO_SHORTHAND, vec![LT_00, LT_10]),
             (SELF_SH, vec![LT_00, LT_10]),
-            (ALL_SH, vec![LT_00]),
-            (OTHERS_SH, vec![LT_00]),
+            (ALL_SH, vec![LT_00, LT_10]),
+            (OTHERS_SH, vec![LT_00, LT_10]),
         ] {
             for level_trigger in [LT_00, LT_10, LT_01, LT_11] {
                 let command = icr(FIXED, PHYSICAL, shorthand, level_trigger, 0x80);
@@ -3600,7 +3610,7 @@ mod tests {
         }
         // Pairs the row does not name, for both rows.
         for shorthand in [NO_SHORTHAND, OTHERS_SH] {
-            for level_trigger in [LT_10, LT_01, LT_11] {
+            for level_trigger in [LT_01, LT_11] {
                 assert_ipi_refused(
                     &mut device,
                     0,
@@ -3836,13 +3846,9 @@ mod tests {
                 } else {
                     assert_ipi_refused(&mut device, 0, init);
                 }
-                // SIPI: only (0,0), any vector.
+                // SIPI: every Level/Trigger encoding is accepted, for every vector.
                 let sipi = icr(SIPI, PHYSICAL, NO_SHORTHAND, level_trigger, vector);
-                if level_trigger == LT_00 {
-                    device.write_from_cpu(0, dword(0x300), sipi).unwrap();
-                } else {
-                    assert_ipi_refused(&mut device, 0, sipi);
-                }
+                device.write_from_cpu(0, dword(0x300), sipi).unwrap();
             }
         }
         // Logical destination mode and every shorthand, for both modes.
@@ -4027,7 +4033,9 @@ mod tests {
             let mut pair = cpu1.0.lock().unwrap();
             pair.route.low = LEVEL | 0x50;
             pair.route.dest[4] = 1;
+            pair.route.dest_mask[4] = 2;
             pair.route.remote_irr = true;
+            pair.route.remote_targets[4] = 2;
             pair.route.sci_remote_irr = false;
         }
         device.write_from_cpu(0, dword(0x310), 1 << 24).unwrap();
@@ -4164,6 +4172,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn m1b1_level_and_trigger_encodings_follow_the_delivery_mode_rules() {
+        for level in [LT_00, LT_10] {
+            let mut apic = LocalApic::with_cpus(2).unwrap();
+            apic.write_from_cpu(0, dword(0x310), 1 << 24).unwrap();
+            apic.write_from_cpu(
+                0,
+                dword(0x300),
+                icr(FIXED, PHYSICAL, NO_SHORTHAND, level, 0x61),
+            )
+            .unwrap();
+            assert_eq!(holders(&apic, 0x61), [1]);
+            apic.write_from_cpu(0, dword(0x300), icr(NMI, PHYSICAL, NO_SHORTHAND, level, 0))
+                .unwrap();
+            assert!(apic.handle_for(1).unwrap().pending_nmi());
+        }
+        for level in [LT_00, LT_10, LT_01, LT_11] {
+            let mut apic = LocalApic::with_cpus(2).unwrap();
+            apic.write_from_cpu(0, dword(0x310), 1 << 24).unwrap();
+            apic.write_from_cpu(
+                0,
+                dword(0x300),
+                icr(SIPI, PHYSICAL, NO_SHORTHAND, level, 0x10),
+            )
+            .unwrap();
+            assert_eq!(
+                apic.handle_for(1).unwrap().take_startup().unwrap().sipi,
+                Some(0x10)
+            );
+        }
+        let mut apic = LocalApic::with_cpus(2).unwrap();
+        apic.write_from_cpu(0, dword(0x310), 1 << 24).unwrap();
+        apic.write_from_cpu(0, dword(0x300), icr(INIT, PHYSICAL, NO_SHORTHAND, LT_01, 0))
+            .unwrap();
+        assert_eq!(
+            apic.handle_for(1).unwrap().take_startup().unwrap(),
+            PendingStartup::default()
+        );
+    }
+
     /// S7-32: MSI requests resolve a logical destination through the LDR/DFR of the vCPUs; a
     /// physical one names the APIC ID; one that names no vCPU is refused.
     #[test]
@@ -4171,16 +4219,16 @@ mod tests {
         let mut device = LocalApic::with_cpus(2).unwrap();
         device.write_from_cpu(1, dword(0xd0), 0x04 << 24).unwrap();
         let cpu0 = device.handle();
-        cpu0.request_msi_edge(0x04, true, 0x71).unwrap();
+        cpu0.request_msi_edge(0x04, true, 0x71, false).unwrap();
         assert_eq!(holders(&device, 0x71), [1]);
-        cpu0.request_msi_edge(0, false, 0x72).unwrap();
+        cpu0.request_msi_edge(0, false, 0x72, false).unwrap();
         assert_eq!(holders(&device, 0x72), [0]);
         assert_eq!(
-            cpu0.request_msi_edge(0x08, true, 0x73),
+            cpu0.request_msi_edge(0x08, true, 0x73, false),
             Err(DeviceError::UnsupportedConfiguration)
         );
         assert_eq!(
-            cpu0.request_msi_edge(2, false, 0x73),
+            cpu0.request_msi_edge(2, false, 0x73, false),
             Err(DeviceError::UnsupportedConfiguration)
         );
     }

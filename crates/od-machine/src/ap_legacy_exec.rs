@@ -2,9 +2,9 @@
 //!
 //! After a SIPI the processor is a [`LegacyCpu`](crate::vcpu::LegacyCpu): the real-mode model of
 //! the trampoline ([`RealModeCpu`]), then, after its far jump into a protected code segment, the
-//! protected-mode model ([`ProtectedCpu`]) up to the 64-bit jump of the trampoline's last block.
-//! [`run_legacy`] executes it step by step in the shared RAM of the board; at the jump
-//! (`ProtectedCpu::target_entered`) the state becomes a `LongModeState`
+//! protected-mode model ([`ProtectedCpu`]) up to the far jump into 64-bit code.
+//! [`run_legacy`] executes it step by step in the shared RAM of the board; at that boundary
+//! the state becomes a `LongModeState`
 //! ([`ProtectedCpu::into_long_mode`], S6-16b), `legacy` is `None`, and the caller continues with the
 //! ordinary long-mode quantum in the same call (`BoardSmpHost::run`).
 //!
@@ -64,7 +64,7 @@ pub(crate) struct LegacyRun {
 /// region of kind RAM, so MMIO, ROM, the framebuffer and holes are refused.
 pub(crate) struct BoardRam<'a> {
     memory: &'a PhysicalMemory,
-    page_table_reads: Option<RefCell<Vec<u32>>>,
+    page_table_reads: Option<RefCell<Vec<u64>>>,
 }
 
 impl<'a> BoardRam<'a> {
@@ -84,6 +84,13 @@ impl<'a> BoardRam<'a> {
     fn entry_address(&self, linear: u32) -> Option<GuestPhysicalAddress> {
         let address = GuestPhysicalAddress::new(u64::from(linear));
         (linear.is_multiple_of(8)
+            && self.memory.locate_region_kind(address, 8) == Ok(MemoryRegionKind::Ram))
+        .then_some(address)
+    }
+
+    fn entry_address_phys(&self, physical: u64) -> Option<GuestPhysicalAddress> {
+        let address = GuestPhysicalAddress::new(physical);
+        (physical.is_multiple_of(8)
             && self.memory.locate_region_kind(address, 8) == Ok(MemoryRegionKind::Ram))
         .then_some(address)
     }
@@ -119,7 +126,9 @@ impl RealModeMemory for BoardRam<'_> {
         // Even an already-Accessed descriptor may be changed by the deferred paging A/D.
         accessed_write.is_none_or(|address| address == physical[5])
             && physical.iter().zip(image).all(|(&address, &byte)| {
-                !entries.iter().any(|&entry| address.wrapping_sub(entry) < 8)
+                !entries
+                    .iter()
+                    .any(|&entry| u64::from(address).wrapping_sub(entry) < 8)
                     && self.read_u8(address) == Some(byte)
             })
     }
@@ -140,11 +149,33 @@ impl RealModeMemory for BoardRam<'_> {
         };
         if let Some(entries) = &self.page_table_reads {
             let mut entries = entries.borrow_mut();
-            if !entries.contains(&linear) {
-                entries.push(linear);
+            if !entries.contains(&u64::from(linear)) {
+                entries.push(u64::from(linear));
             }
         }
         Some(value)
+    }
+
+    fn read_u64_phys(&self, physical: u64) -> Option<u64> {
+        let address = self.entry_address_phys(physical)?;
+        let value = self.memory.load_u64(address).ok()?;
+        if let Some(entries) = &self.page_table_reads {
+            let mut entries = entries.borrow_mut();
+            if !entries.contains(&physical) {
+                entries.push(physical);
+            }
+        }
+        Some(value)
+    }
+
+    fn supports_wide_physical_addresses(&self) -> bool {
+        true
+    }
+
+    fn can_write_phys(&self, physical: u64) -> bool {
+        self.memory
+            .locate_region_kind(GuestPhysicalAddress::new(physical), 1)
+            == Ok(MemoryRegionKind::Ram)
     }
 
     /// S6-31b: one host compare-exchange of the entry (`PhysicalMemory::compare_replace_u64`,
@@ -158,6 +189,18 @@ impl RealModeMemory for BoardRam<'_> {
         replacement: u64,
     ) -> Option<Result<(), u64>> {
         let address = self.entry_address(linear)?;
+        self.memory
+            .compare_replace_u64(address, expected, replacement, |_| {})
+            .ok()
+    }
+
+    fn compare_replace_entry_phys(
+        &mut self,
+        physical: u64,
+        expected: u64,
+        replacement: u64,
+    ) -> Option<Result<(), u64>> {
+        let address = self.entry_address_phys(physical)?;
         self.memory
             .compare_replace_u64(address, expected, replacement, |_| {})
             .ok()
@@ -223,7 +266,10 @@ pub(crate) fn run_legacy_on(
                 && real.mode.cr0 & CR0_PE != 0
             {
                 match ProtectedCpu::from_real_entry(real) {
-                    Ok(protected) => model = LegacyCpu::Protected(protected),
+                    Ok(mut protected) => {
+                        protected.windows_msrs = Some((vcpu.guest_pat, vcpu.guest_misc_enable));
+                        model = LegacyCpu::Protected(protected);
+                    }
                     Err(error) => {
                         refusal = Some(ApLegacyRefusal::ProtectedEntry(error));
                         break;
@@ -231,9 +277,14 @@ pub(crate) fn run_legacy_on(
                 }
             }
             if let LegacyCpu::Protected(protected) = &model
-                && protected.target_entered
+                && (protected.target_entered
+                    || (protected.efer & od_isa::protected_exec::EFER_LMA != 0
+                        && protected.cs.flags & 0x6 == 0x2
+                        && protected.cr0 & (CR0_PE | od_isa::protected_exec::CR0_PG)
+                            == (CR0_PE | od_isa::protected_exec::CR0_PG)
+                        && protected.cr4 & od_isa::protected_exec::CR4_PAE != 0))
             {
-                match protected.into_long_mode(&preserved) {
+                match protected.into_long_code_mode(&preserved) {
                     Ok(state) => handed_over = Some((state, protected.efer)),
                     Err(error) => refusal = Some(ApLegacyRefusal::LongEntry(error)),
                 }
@@ -277,6 +328,12 @@ pub(crate) fn run_legacy_on(
         retired,
         ..Executed::default()
     };
+    if let LegacyCpu::Protected(protected) = &model
+        && let Some((pat, misc)) = protected.windows_msrs
+    {
+        vcpu.guest_pat = pat;
+        vcpu.guest_misc_enable = misc;
+    }
     if let Some(refusal) = refusal {
         vcpu.legacy = Some(model);
         return Err(RunFailure::after(
@@ -613,6 +670,47 @@ mod tests {
         assert_eq!(outcome.now_ns, 2 + LEGACY_STEPS + LONG_STEPS);
     }
 
+    #[test]
+    fn m1b_ap_ltr_m16_retires_through_the_long_mode_quantum() {
+        let mut patches = trampoline(CELLS_AT as u32);
+        patches.iter_mut().find(|(at, _)| *at == LONG_AT).unwrap().1 =
+            vec![0x0f, 0x00, 0x9f, 0x00, 0x01, 0, 0];
+        patches.iter_mut().find(|(at, _)| *at == GDTR_AT).unwrap().1[..2]
+            .copy_from_slice(&0x2fu16.to_le_bytes());
+        let tss = vec![
+            0x67, 0x45, 0x78, 0x56, 0x34, 0x89, 0x91, 0x12, 0x00, 0x80, 0xff, 0xff, 0, 0, 0, 0,
+        ];
+        patches.push((GDT_AT + 0x20, tss));
+        patches.push((0xA100, 0x20u16.to_le_bytes().to_vec()));
+        let mut board = board_with(2, &patches);
+        board
+            .local_apic_of(0)
+            .unwrap()
+            .write_icr(0, 1, sipi(SIPI_VECTOR))
+            .unwrap();
+        board.apply_pending_startup(1).unwrap();
+        let legacy = run_legacy(&mut board, 1, LEGACY_STEPS, &mut || false).unwrap();
+        assert!(legacy.entered_long_mode);
+        assert_eq!(board.vcpu(1).unwrap().state.rip, COMPAT_AT);
+        board.vcpu_mut(1).unwrap().state.gpr[Register::Rdi as usize] = 0xA000;
+
+        let jump =
+            fixture::with_set(|set| board.run_vcpu_set_quantum(1, 1, &mut || false, set)).unwrap();
+        assert_eq!(jump.retired, 1);
+        assert_eq!(board.vcpu(1).unwrap().state.rip, LONG_AT);
+
+        let executed =
+            fixture::with_set(|set| board.run_vcpu_set_quantum(1, 1, &mut || false, set)).unwrap();
+        assert_eq!(executed.retired, 1);
+        let ap = board.vcpu(1).unwrap();
+        assert_eq!(ap.state.rip, LONG_AT + 7);
+        let tr = ap.state.tr.expect("LTR m16 loads the AP task register");
+        assert_eq!(tr.selector, 0x20);
+        assert_eq!(tr.base, 0xffff_8000_1234_5678);
+        assert_eq!(tr.access, 0x8b);
+        assert_eq!(ram(&mut board, GDT_AT + 0x25, 1), [0x8b]);
+    }
+
     /// The trampoline's bytes run by the models alone on an image (no board): the RAM image and the
     /// protected-mode model at the 64-bit jump, after 14 + 15 steps (the last of them is the
     /// refusal `Mode64TargetEntered`, which retires nothing).
@@ -897,6 +995,105 @@ mod tests {
             now_ns: board.clock().now_ns(),
             vectors_clear,
         })
+    }
+
+    fn run_windows_tsc_write_probe(
+        requested: u64,
+        turbo: bool,
+        rdtsc_after: bool,
+    ) -> Option<(crate::vcpu::Vcpu, crate::vcpu::Vcpu, u64, u64)> {
+        let mut board = board();
+        board.set_cpuid_profile(CpuidProfile::OdX8664V2Windows);
+        board.bus_mut().enable_apic_mmio_windows();
+        fixture::system(&mut board, true);
+        let cr3_bsp = fixture::tables(&mut board, fixture::TABLES_0, 0x60_0000, 0);
+        let mut bsp = fixture::enable_lapic();
+        bsp.extend(fixture::mov_eax(1 << 24));
+        bsp.extend(fixture::imm(&[0x89, 0x83], 0x310));
+        bsp.extend(fixture::mov_eax(INIT_ASSERT));
+        bsp.extend(fixture::store_eax(0x300));
+        bsp.extend(fixture::mov_eax(sipi(SIPI_VECTOR)));
+        bsp.extend(fixture::store_eax(0x300));
+        bsp.extend(fixture::HLT_LOOP);
+        fixture::patch(&mut board, fixture::CODE_0, &bsp);
+        fixture::install(
+            &mut board,
+            0,
+            fixture::long_state(fixture::CODE_0, fixture::STACK_0, cr3_bsp, true),
+            0xD01,
+        );
+
+        let mut ap = vec![0x90]; // the retired prefix must be accounted before the write is committed
+        ap.extend(fixture::imm(&[0xB9], 0x10)); // mov ecx, IA32_TSC
+        ap.extend(fixture::mov_eax(requested as u32));
+        ap.extend(fixture::imm(&[0xBA], (requested >> 32) as u32));
+        ap.extend([0x0f, 0x30]); // wrmsr
+        if rdtsc_after {
+            ap.extend([0x0f, 0x31]); // rdtsc
+        } else {
+            ap.extend(fixture::imm(&[0xB9], 0x10));
+            ap.extend([0x0f, 0x32]); // rdmsr
+        }
+        ap.push(0xf4); // hlt
+        fixture::patch(&mut board, LONG_AT, &ap);
+        if turbo {
+            let Some(arenas) = crate::turbo::test_arena_parts(2) else {
+                assert!(!cfg!(all(target_os = "macos", target_arch = "aarch64")));
+                return None;
+            };
+            if !board.enable_turbo_parts(arenas) {
+                assert!(!cfg!(all(target_os = "macos", target_arch = "aarch64")));
+                return None;
+            }
+        } else {
+            board.disable_turbo();
+        }
+        let (finished, _, retired, _, _, _) =
+            crate::firmware_board::windows_quantum::run_windows_interleaved(&mut board, 100_000)
+                .unwrap();
+        assert_eq!(finished, Finished::AllIdle);
+        Some((
+            board.vcpu(0).unwrap().clone(),
+            board.vcpu(1).unwrap().clone(),
+            retired,
+            board.clock().now_ns(),
+        ))
+    }
+
+    #[test]
+    fn windows_interleaved_ap_wrmsr_tsc_commits_after_account_and_reads_back() {
+        for requested in [0, 0x1234_5678_9abc_def0] {
+            for turbo in [false, true] {
+                for rdtsc_after in [false, true] {
+                    let Some((bsp, ap, retired, now_ns)) =
+                        run_windows_tsc_write_probe(requested, turbo, rdtsc_after)
+                    else {
+                        return;
+                    };
+                    assert_eq!(bsp.guest_tsc_offset, 0, "the BSP's TSC is independent");
+                    assert_eq!(
+                        ap.state.gpr[od_isa::Register::Rax as usize],
+                        requested as u32 as u64
+                    );
+                    assert_eq!(
+                        ap.state.gpr[od_isa::Register::Rdx as usize],
+                        requested >> 32
+                    );
+                    let read_len = if rdtsc_after { 2 } else { 5 + 2 };
+                    assert_eq!(ap.state.rip, LONG_AT + 1 + 5 + 5 + 5 + 2 + read_len + 1);
+                    assert!(ap.state.activity == Some(CpuActivity::Halted));
+                    assert_ne!(
+                        ap.guest_tsc_offset, 0,
+                        "the per-AP offset is installed after WRMSR"
+                    );
+                    assert_eq!(
+                        now_ns,
+                        retired + 1_000,
+                        "the post-write TSC read charges one tick; WRMSR none"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1365,6 +1562,236 @@ mod tests {
     }
 
     #[test]
+    fn m1b2_ap_near_jump_retires_once_at_the_sipi_boundary() {
+        let mut board = board_with(2, &[(REAL_AT, vec![0xe9, 0x4d, 0x06])]);
+        board
+            .local_apic_of(0)
+            .unwrap()
+            .write_icr(0, 1, sipi(SIPI_VECTOR))
+            .unwrap();
+        board.apply_pending_startup(1).unwrap();
+        let run = run_legacy(&mut board, 1, 1, &mut || false).unwrap();
+        assert_eq!(run.executed.retired, 1);
+        let Some(LegacyCpu::Real(cpu)) = board.vcpu(1).unwrap().legacy else {
+            panic!("AP must remain in real mode")
+        };
+        assert_eq!(cpu.mode.cs.selector, u16::from(SIPI_VECTOR) << 8);
+        assert_eq!(cpu.mode.eip, 0x0650);
+        assert_eq!(cpu.mode.fetch_linear_address(), (REAL_AT + 0x0650) as u32);
+    }
+
+    #[test]
+    fn m1b2_ap_sub_eax_eax_retires_once_after_sipi() {
+        let mut board = board_with(2, &[(REAL_AT, vec![0x66, 0x2b, 0xc0])]);
+        board
+            .local_apic_of(0)
+            .unwrap()
+            .write_icr(0, 1, sipi(SIPI_VECTOR))
+            .unwrap();
+        board.apply_pending_startup(1).unwrap();
+        let run = run_legacy(&mut board, 1, 1, &mut || false).unwrap();
+        assert_eq!(run.executed.retired, 1);
+        let Some(LegacyCpu::Real(cpu)) = board.vcpu(1).unwrap().legacy else {
+            panic!("AP must remain in real mode")
+        };
+        assert_eq!(cpu.mode.eip, 3);
+        assert_eq!(cpu.gpr[0], 0);
+        assert_eq!(cpu.mode.eflags & 0x8d5, 0x44);
+    }
+
+    #[test]
+    fn m1b2_ap_shl_then_mov_each_retire_once_after_sipi() {
+        let mut board = board_with(2, &[(REAL_AT, vec![0x66, 0xc1, 0xe0, 4, 0x66, 0x8b, 0xf8])]);
+        board
+            .local_apic_of(0)
+            .unwrap()
+            .write_icr(0, 1, sipi(SIPI_VECTOR))
+            .unwrap();
+        board.apply_pending_startup(1).unwrap();
+        let Some(LegacyCpu::Real(cpu)) = board.vcpu_mut(1).unwrap().legacy.as_mut() else {
+            panic!("AP must begin in real mode")
+        };
+        cpu.gpr[0] = 0x1234_5678;
+        assert_eq!(
+            run_legacy(&mut board, 1, 1, &mut || false)
+                .unwrap()
+                .executed
+                .retired,
+            1
+        );
+        let Some(LegacyCpu::Real(cpu)) = board.vcpu(1).unwrap().legacy else {
+            panic!("real mode")
+        };
+        assert_eq!((cpu.mode.eip, cpu.gpr[0]), (4, 0x2345_6780));
+        let flags = cpu.mode.eflags;
+        assert_eq!(
+            run_legacy(&mut board, 1, 1, &mut || false)
+                .unwrap()
+                .executed
+                .retired,
+            1
+        );
+        let Some(LegacyCpu::Real(cpu)) = board.vcpu(1).unwrap().legacy else {
+            panic!("real mode")
+        };
+        assert_eq!((cpu.mode.eip, cpu.gpr[7]), (7, 0x2345_6780));
+        assert_eq!(cpu.mode.eflags, flags);
+    }
+
+    #[test]
+    fn m1b2_ap_lgdt_disp32_retires_once_after_sipi() {
+        let code = vec![0x66, 0x67, 0x0f, 0x01, 0x15, 0x0c, 0, 0, 0];
+        let table = vec![0x34, 0x12, 0x78, 0x56, 0x34, 0x12];
+        let mut board = board_with(2, &[(REAL_AT, code), (0x0c, table)]);
+        board
+            .local_apic_of(0)
+            .unwrap()
+            .write_icr(0, 1, sipi(SIPI_VECTOR))
+            .unwrap();
+        board.apply_pending_startup(1).unwrap();
+        assert_eq!(
+            run_legacy(&mut board, 1, 1, &mut || false)
+                .unwrap()
+                .executed
+                .retired,
+            1
+        );
+        let Some(LegacyCpu::Real(cpu)) = board.vcpu(1).unwrap().legacy else {
+            panic!("real mode")
+        };
+        assert_eq!(cpu.mode.eip, 9);
+        assert_eq!((cpu.gdtr.limit, cpu.gdtr.base), (0x1234, 0x1234_5678));
+    }
+
+    #[test]
+    fn m1b2_ap_post_pe_data_and_far_jump_retire_at_the_sipi_boundary() {
+        let code = vec![0xb8, 0x10, 0, 0x8e, 0xd8, 0x66, 0x67, 0xff, 0x6f, 0x60];
+        let mut gdt = vec![0; 24];
+        gdt[8..16].copy_from_slice(&[0xff, 0xff, 0, 0, 0, 0x9a, 0xcf, 0]);
+        gdt[16..24].copy_from_slice(&[0xff, 0xff, 0, 0, 0, 0x92, 0xcf, 0]);
+        let mut board = board_with(
+            2,
+            &[
+                (REAL_AT, code),
+                (0x9100, gdt),
+                (0x9200, vec![0, 0x82, 0, 0, 8, 0]),
+            ],
+        );
+        board
+            .local_apic_of(0)
+            .unwrap()
+            .write_icr(0, 1, sipi(SIPI_VECTOR))
+            .unwrap();
+        board.apply_pending_startup(1).unwrap();
+        let Some(LegacyCpu::Real(cpu)) = board.vcpu_mut(1).unwrap().legacy.as_mut() else {
+            panic!("real mode")
+        };
+        cpu.mode.cr0 |= CR0_PE;
+        cpu.gdtr = od_isa::real_mode_exec::TableRegister {
+            base: 0x9100,
+            limit: 0x17,
+        };
+        cpu.gpr[7] = 0x91a0;
+        let run = run_legacy(&mut board, 1, 3, &mut || false).unwrap();
+        assert_eq!(run.executed.retired, 3);
+        let Some(LegacyCpu::Protected(cpu)) = board.vcpu(1).unwrap().legacy else {
+            panic!("protected mode")
+        };
+        assert_eq!(cpu.eip, 0x8200);
+        assert_eq!(
+            (cpu.ds.selector, cpu.ds.base, cpu.ds.limit, cpu.ds.access),
+            (0x10, 0, u32::MAX, 0x93)
+        );
+    }
+
+    #[test]
+    fn m1b2_ap_observed_real_and_pm_forms_handoff_to_long_mode() {
+        let mut image = vec![0u8; 0x800];
+        image[..3].copy_from_slice(&[0xe9, 0x4d, 0x06]);
+        image[0x0c..0x12].copy_from_slice(&[0x3f, 0, 0x18, 0x80, 0, 0]);
+        image[0x28..0x30].copy_from_slice(&CODE64);
+        image[0x38..0x40].copy_from_slice(&DATA_A_CLEAR);
+        image[0x48..0x50].copy_from_slice(&FLAT_CODE);
+        image[0x58..0x5c].copy_from_slice(&(PML4 as u32).to_le_bytes());
+        image[0x60..0x66].copy_from_slice(&[0x7c, 0x86, 0, 0, 0x30, 0]);
+        image[0x66..0x6c].copy_from_slice(&[0, 0x83, 0, 0, 0x10, 0]);
+        image[0x88..0x90].copy_from_slice(&0x901u64.to_le_bytes());
+        image[0x90..0x94].copy_from_slice(&0x8005_0033u32.to_le_bytes());
+        image[0xa8..0xac].copy_from_slice(&0xa0u32.to_le_bytes());
+        let real = [
+            0xfa, 0x66, 0x2b, 0xc0, 0x8c, 0xc8, 0x8e, 0xd8, 0x66, 0xc1, 0xe0, 4, 0x66, 0x8b, 0xf8,
+            0x66, 0x67, 0x0f, 1, 0x15, 0x0c, 0, 0, 0, 0x0f, 0x20, 0xc0, 0x66, 0x83, 0xc8, 0x11,
+            0x0f, 0x22, 0xc0, 0xb8, 0x20, 0, 0x8e, 0xd8, 0x66, 0x67, 0xff, 0x6f, 0x60,
+        ];
+        image[0x650..0x650 + real.len()].copy_from_slice(&real);
+        // Reachable flag-zero PM path, retaining the observed encodings, with conditional
+        // tests omitted here; the complete 0x85-byte PM stub is exercised by od-isa.
+        let pm = [
+            0x8b, 0x87, 0xa8, 0, 0, 0, 0x25, 0xff, 0xff, 0xfd, 0xf7, 0x0f, 0x22, 0xe0, 0x8b, 0x47,
+            0x58, 0x0f, 0x22, 0xd8, 0xb9, 0x80, 0, 0, 0xc0, 0x0f, 0x32, 0x0b, 0x87, 0x88, 0, 0, 0,
+            0x0b, 0x97, 0x8c, 0, 0, 0, 0x0f, 0x30, 0x8b, 0x87, 0x90, 0, 0, 0, 0x0f, 0x22, 0xc0,
+            0xff, 0x6f, 0x66,
+        ];
+        image[0x67c..0x67c + pm.len()].copy_from_slice(&pm);
+        let mut board = board();
+        fixture::patch(&mut board, REAL_AT, &image);
+        board
+            .local_apic_of(0)
+            .unwrap()
+            .write_icr(0, 1, sipi(SIPI_VECTOR))
+            .unwrap();
+        board.apply_pending_startup(1).unwrap();
+        let run = run_legacy(&mut board, 1, 100, &mut || false).unwrap();
+        assert!(run.entered_long_mode);
+        assert_eq!(run.executed.retired, 27);
+        let ap = board.vcpu(1).unwrap();
+        assert!(ap.legacy.is_none());
+        assert_eq!(ap.state.rip, 0x8300);
+        assert_eq!(ap.state.cr3, Some(PML4));
+        assert_eq!(ap.state.ds_selector, 0x20);
+        assert_eq!(ap.state.ds_cache.unwrap().access, 0x93);
+        assert_eq!(ap.guest_efer, 0xd01);
+    }
+
+    #[test]
+    fn m1b_ap_long64_handoff_executes_observed_ltr_m16() {
+        let mut board = board();
+        let mut gdtr = vec![0x2f, 0];
+        gdtr.extend(le32(GDT_AT as u32));
+        fixture::patch(&mut board, GDTR_AT, &gdtr);
+        fixture::patch(&mut board, COMPAT_AT, &[0x0f, 0x00, 0x9f, 0x00, 0x01, 0, 0]);
+        fixture::patch(
+            &mut board,
+            GDT_AT + 0x20,
+            &[
+                0x67, 0, 0, 0x50, 0x34, 0x89, 0, 0x12, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        );
+        fixture::patch(&mut board, 0xa100, &0x20u16.to_le_bytes());
+        board
+            .local_apic_of(0)
+            .unwrap()
+            .write_icr(0, 1, sipi(SIPI_VECTOR))
+            .unwrap();
+        board.apply_pending_startup(1).unwrap();
+        let Some(LegacyCpu::Real(cpu)) = board.vcpu_mut(1).unwrap().legacy.as_mut() else {
+            panic!("real mode")
+        };
+        cpu.gpr[7] = 0xa000;
+        let legacy = run_legacy(&mut board, 1, 100, &mut || false).unwrap();
+        assert!(legacy.entered_long_mode);
+        assert_eq!(legacy.executed.retired, LEGACY_STEPS - 1);
+        assert_eq!(board.vcpu(1).unwrap().state.rip, COMPAT_AT);
+        let executed = long_quantum(&mut board, 1, 1, &mut || false).unwrap();
+        assert_eq!(executed.retired, 1);
+        let ap = board.vcpu(1).unwrap();
+        assert_eq!(ap.state.rip, COMPAT_AT + 7);
+        assert_eq!(ap.state.tr.unwrap().selector, 0x20);
+        assert_eq!(ap.state.tr.unwrap().access, 0x8b);
+        assert_eq!(ram(&mut board, GDT_AT + 0x25, 1), [0x8b]);
+    }
+
+    #[test]
     fn m1a_7_windows_ap_real_mode_cpuid_uses_the_windows_profile_and_topology() {
         let profile = CpuidProfile::OdX8664V2Windows;
         let code = vec![0x66, 0xb8, 1, 0, 0, 0, 0x0f, 0xa2];
@@ -1421,7 +1848,7 @@ mod tests {
                         .unwrap()
                         .entered_long_mode
                 );
-                assert_eq!(board.vcpu(ap).unwrap().state.rip, LONG_AT);
+                assert_eq!(board.vcpu(ap).unwrap().state.rip, COMPAT_AT);
                 assert_eq!(
                     board.vcpu(ap).unwrap().cpuid.profile,
                     LINUX_AP_CPUID_PROFILE
@@ -1604,7 +2031,9 @@ mod tests {
         const REFUSED_IP: u32 = 17; // CLI, four MOVs, then LOCK BTS.
         const LONG_MODE_ERROR: FirmwareBoardError =
             FirmwareBoardError::Config("test: long-mode callback failed");
-        let expected_retired = if handover { LEGACY_STEPS } else { 6 };
+        // The far jump is the last legacy instruction; the following indirect jump belongs to
+        // the long-mode interpreter and has not run when the callback itself fails.
+        let expected_retired = if handover { LEGACY_STEPS - 1 } else { 6 };
         let check_error = |error| {
             if handover {
                 assert_eq!(error, LONG_MODE_ERROR);
@@ -1702,7 +2131,7 @@ mod tests {
                 assert_eq!(ap.activity(), CpuActivity::Running);
                 if handover {
                     assert!(ap.legacy.is_none());
-                    assert_eq!(ap.state.rip, LONG_AT);
+                    assert_eq!(ap.state.rip, COMPAT_AT);
                 } else {
                     let Some(LegacyCpu::Real(cpu)) = ap.legacy else {
                         panic!("expected the real-mode AP");
@@ -1793,6 +2222,80 @@ mod tests {
             steps
         );
         std::mem::replace(board.vcpu_mut(1).unwrap(), crate::vcpu::Vcpu::new_ap(1))
+    }
+
+    #[test]
+    fn ap_page_fault_stop_diagnostic_reads_physical_chain_without_guest_changes() {
+        let mut board = board();
+        let mut ap = take_ap_after_steps(&mut board, 15);
+        let Some(LegacyCpu::Protected(cpu)) = &mut ap.legacy else {
+            panic!("protected mode")
+        };
+        cpu.cr0 = 0x8005_0033;
+        cpu.cr3 = PML4 as u32;
+        cpu.cr4 = 0x6b8;
+        cpu.efer = 0xd01;
+        cpu.eip = 0x16fe;
+        *board.vcpu_mut(1).unwrap() = ap;
+        let high = 0x1_06ef_0000u64;
+        fixture::patch(&mut board, PML4, &(high | 3).to_le_bytes());
+        let before = board.vcpu(1).unwrap().legacy;
+        let bytes_before = ram(&mut board, PML4, 8);
+        let generation_before = generation(&mut board, PML4);
+        let error = FirmwareBoardError::ApLegacyRefused {
+            cpu: 1,
+            refusal: ApLegacyRefusal::Protected(ProtectedRefusal::PageFault {
+                eip: 0x16fe,
+                linear: 0x16fe,
+                access: od_isa::paging::AccessKind::Fetch,
+                reason: od_isa::paging::PageRefusal::PhysicalBeyond4GiB { phys: high },
+            }),
+        };
+        let trace = board.diagnostic_ap_page_fault_walk(&error).unwrap();
+        assert_eq!((trace.vcpu, trace.linear, trace.cr3), (1, 0x16fe, PML4));
+        assert_eq!(
+            (trace.entries[0].physical, trace.entries[0].raw),
+            (PML4, Some(high | 3))
+        );
+        assert_eq!(
+            (trace.entries[1].physical, trace.entries[1].status),
+            (high, "unreadable")
+        );
+        assert_eq!(board.vcpu(1).unwrap().legacy, before);
+        assert_eq!(ram(&mut board, PML4, 8), bytes_before);
+        assert_eq!(generation(&mut board, PML4), generation_before);
+        assert!(
+            board
+                .diagnostic_ap_page_fault_walk(&FirmwareBoardError::Config("other"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn m1b2_ap_pm_msr_writes_follow_the_vcpu_across_quantum_and_refusal() {
+        let mut board = board();
+        let mut ap = take_ap_after_steps(&mut board, 15);
+        let Some(LegacyCpu::Protected(cpu)) = &mut ap.legacy else {
+            panic!("expected protected mode");
+        };
+        cpu.eip = 0x8200;
+        cpu.gpr[1] = 0x277;
+        cpu.gpr[0] = 0x0606_0606;
+        cpu.gpr[2] = 0x0606_0606;
+        fixture::patch(&mut board, 0x8200, &[0x0f, 0x30]);
+        let (memory, _) = board.bus_mut().split_for_pio_step();
+        let run = run_legacy_on(&mut ap, memory, 1, 1, &mut || false, None).unwrap();
+        assert_eq!(run.executed.retired, 1);
+        assert_eq!(ap.guest_pat, 0x0606_0606_0606_0606);
+        let Some(LegacyCpu::Protected(cpu)) = &mut ap.legacy else {
+            panic!("expected protected mode");
+        };
+        cpu.eip = 0x8200;
+        cpu.gpr[0] = 0x0202_0202;
+        cpu.gpr[2] = 0x0202_0202;
+        let err = run_legacy_on(&mut ap, memory, 1, 1, &mut || false, None).unwrap_err();
+        assert_eq!(err.into_parts().0.retired, 0);
+        assert_eq!(ap.guest_pat, 0x0606_0606_0606_0606);
     }
 
     /// S2-25: the trampoline's `MOV CR0` with PG = 1, PAE = 1 and EFER.LME = 0 (no `WRMSR`) is PAE
@@ -2635,11 +3138,9 @@ mod tests {
         };
         let run = run_legacy_on(&mut ap, memory, 1, 1, &mut || false, Some(&gate)).unwrap();
         assert_eq!(run.executed.retired, 1);
-        let Some(LegacyCpu::Protected(cpu)) = ap.legacy else {
-            panic!("expected the 64-bit CS");
-        };
-        assert_eq!(cpu.cs.access, 0x9b);
-        assert_eq!(cpu.eip, COMPAT_AT as u32);
+        assert!(ap.legacy.is_none());
+        assert_eq!(ap.state.cs_cache.unwrap().access, 0x9b);
+        assert_eq!(ap.state.rip, COMPAT_AT);
         assert!(!gate.held.get());
     }
 
@@ -2811,6 +3312,156 @@ mod tests {
             .unwrap()
         }
 
+        #[test]
+        fn ia32e_walk_reads_and_commits_touches_in_high_ram_without_aliasing_low_addresses() {
+            use od_isa::paging::{AccessKind, commit_touches, translate_with};
+
+            const ROOT: u64 = 0xF3FF_B000;
+            const HIGH_PDPT: u64 = 0x1_06EF_0000;
+            const LOW_TABLES: u64 = 0x3000;
+            const PD: u64 = LOW_TABLES;
+            const PT: u64 = LOW_TABLES + 0x1000;
+            const PARAMS: PagingParams = PagingParams {
+                cr3: ROOT as u32,
+                wp: true,
+                nxe: true,
+            };
+            let range = |start: u64, len: u64| {
+                GuestPhysicalRange::new(GuestPhysicalAddress::new(start), len).unwrap()
+            };
+            let memory = PhysicalMemory::new(
+                &MachineMemoryMap::new(
+                    36,
+                    vec![
+                        MemoryRegionSpec::new(range(ROOT, 0x1000), MemoryRegionKind::Ram),
+                        MemoryRegionSpec::new(range(HIGH_PDPT, 0x1000), MemoryRegionKind::Ram),
+                        MemoryRegionSpec::new(range(LOW_TABLES, 0x3000), MemoryRegionKind::Ram),
+                    ],
+                )
+                .unwrap(),
+                RamLimits::new(1 << 20),
+            )
+            .unwrap();
+            memory.store_u64(at(ROOT), HIGH_PDPT | 3, |_| {}).unwrap();
+            memory.store_u64(at(HIGH_PDPT), PD | 3, |_| {}).unwrap();
+            memory.store_u64(at(PD), PT | 3, |_| {}).unwrap();
+            memory.store_u64(at(PT + 8), 0x5000 | 3, |_| {}).unwrap();
+
+            let mut ram = BoardRam::new(&memory);
+            ram.page_table_reads = Some(RefCell::default());
+            let translation =
+                translate_with(&ram, PARAMS, Default::default(), 0x16FE, AccessKind::Fetch)
+                    .unwrap();
+            assert_eq!(translation.phys, 0x56FE);
+            assert_eq!(
+                ram.page_table_reads.as_ref().unwrap().borrow().as_slice(),
+                &[ROOT, HIGH_PDPT, PD, PT + 8]
+            );
+            assert_eq!(commit_touches(&mut ram, &translation.touches), 0);
+            for entry in [ROOT, HIGH_PDPT, PD, PT + 8] {
+                assert_eq!(
+                    memory.load_u64(at(entry)).unwrap() & 0x20,
+                    0x20,
+                    "{entry:#x}"
+                );
+            }
+            assert!(memory.load_u64(at(HIGH_PDPT as u32 as u64)).is_err());
+
+            // A high leaf remains explicitly unsupported by the protected-mode 32-bit operand API.
+            memory
+                .store_u64(at(PT + 8), 0x1_0000_5000 | 3, |_| {})
+                .unwrap();
+            assert_eq!(
+                translate_with(&ram, PARAMS, Default::default(), 0x16FE, AccessKind::Fetch,),
+                Err(od_isa::paging::PageRefusal::PhysicalBeyond4GiB {
+                    phys: 0x1_0000_56FE
+                })
+            );
+        }
+
+        #[test]
+        fn high_table_ram_is_distinct_from_low_descriptor_and_mmio_or_hole() {
+            let range = |start: u64, len: u64| {
+                GuestPhysicalRange::new(GuestPhysicalAddress::new(start), len).unwrap()
+            };
+            let high = 0x1_0000_2000u64;
+            let mmio = 0x1_0000_3000u64;
+            let hole = 0x1_0000_4000u64;
+            let memory = PhysicalMemory::new(
+                &MachineMemoryMap::new(
+                    36,
+                    vec![
+                        MemoryRegionSpec::new(range(0, 0x10000), MemoryRegionKind::Ram),
+                        MemoryRegionSpec::new(range(high, 0x1000), MemoryRegionKind::Ram),
+                        MemoryRegionSpec::new(range(mmio, 0x1000), MemoryRegionKind::Mmio),
+                    ],
+                )
+                .unwrap(),
+                RamLimits::new(1 << 20),
+            )
+            .unwrap();
+            memory.store_bytes(at(0x2000), &[0xaa; 8], |_| {}).unwrap();
+            memory.store_u64(at(high), 0x1234, |_| {}).unwrap();
+            let mut ram = BoardRam::new(&memory);
+            ram.page_table_reads = Some(RefCell::default());
+            assert_eq!(ram.read_u64_phys(high), Some(0x1234));
+            let descriptor = [
+                0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007,
+            ];
+            assert!(ram.validate_protected_descriptor(&descriptor, &[0xaa; 8], None));
+            assert_eq!(
+                ram.read_u64_phys(0x2000),
+                Some(u64::from_le_bytes([0xaa; 8]))
+            );
+            assert!(!ram.validate_protected_descriptor(&descriptor, &[0xaa; 8], None));
+            for address in [mmio, hole] {
+                assert_eq!(ram.read_u64_phys(address), None);
+                assert!(!ram.can_write_phys(address));
+                assert_eq!(ram.compare_replace_entry_phys(address, 0, 1), None);
+            }
+        }
+
+        #[test]
+        fn ap_far_jump_through_high_page_table_retires_and_hands_off() {
+            const HIGH_PDPT: u64 = 0x1_06ef_0000;
+            let mut board = board();
+            let mut ap = take_ap_after_steps(&mut board, LEGACY_STEPS - 2);
+            let low_image = ram(&mut board, 0, RAM_IMAGE);
+            let range = |start: u64, len: u64| {
+                GuestPhysicalRange::new(GuestPhysicalAddress::new(start), len).unwrap()
+            };
+            let memory = PhysicalMemory::new(
+                &MachineMemoryMap::new(
+                    36,
+                    vec![
+                        MemoryRegionSpec::new(range(0, 0x10000), MemoryRegionKind::Ram),
+                        MemoryRegionSpec::new(range(HIGH_PDPT, 0x1000), MemoryRegionKind::Ram),
+                    ],
+                )
+                .unwrap(),
+                RamLimits::new(1 << 20),
+            )
+            .unwrap();
+            memory.store_bytes(at(0), &low_image, |_| {}).unwrap();
+            memory.store_u64(at(PML4), HIGH_PDPT | 3, |_| {}).unwrap();
+            memory.store_u64(at(HIGH_PDPT), PD | 3, |_| {}).unwrap();
+            let generation_before = memory.code_page_generation(at(HIGH_PDPT)).unwrap();
+            let gate = TestDescriptorGate {
+                allow: true,
+                held: std::cell::Cell::new(false),
+                on_release: &|| assert_eq!(memory.load_u64(at(HIGH_PDPT)).unwrap() & 0x20, 0x20),
+            };
+            let run = run_legacy_on(&mut ap, &memory, 1, 1, &mut || false, Some(&gate)).unwrap();
+            assert_eq!(run.executed.retired, 1);
+            assert!(run.entered_long_mode);
+            assert!(ap.legacy.is_none());
+            assert_eq!(ap.state.rip, COMPAT_AT);
+            assert_eq!(ap.state.cr3, Some(PML4));
+            assert_eq!(memory.load_u64(at(HIGH_PDPT)).unwrap() & 0x20, 0x20);
+            assert!(memory.code_page_generation(at(HIGH_PDPT)).unwrap() > generation_before);
+            assert!(!gate.held.get());
+        }
+
         /// PML4[0] -> PDPT -> PD; PD[0] -> PT (PT[i] = page i, i < 5); PD[1] = 2 MiB page at
         /// 2 MiB. Every entry gets `ad` (0 or 0x60) on top of P and RW.
         fn tables(ad: u64) -> Vec<u8> {
@@ -2943,7 +3594,7 @@ mod tests {
                 // Only the leaf lacks D: the one touch of the walk.
                 let walked = paging::translate(&ram, PARAMS, 0x2000, AccessKind::Write).unwrap();
                 assert_eq!(walked.touches.len(), 1, "A is preset, D is not");
-                assert_eq!(walked.touches[0].at, LEAF as u32);
+                assert_eq!(walked.touches[0].at, LEAF);
                 memory.store_u64(at(LEAF), raced, |_| {}).unwrap();
                 assert_eq!(
                     paging::commit_touches(&mut ram, &walked.touches),

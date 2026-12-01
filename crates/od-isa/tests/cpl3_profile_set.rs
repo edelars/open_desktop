@@ -424,6 +424,7 @@ fn system_forms_at_cpl3_follow_their_class() {
         ("lgdt [rax]", &[0x0f, 0x01, 0x10], gp0.clone()),
         ("lidt [rax]", &[0x0f, 0x01, 0x18], gp0.clone()),
         ("ltr ax", &[0x0f, 0x00, 0xd8], gp0.clone()),
+        ("ltr [rax]", &[0x0f, 0x00, 0x18], gp0.clone()),
         ("lldt ax", &[0x0f, 0x00, 0xd0], gp0.clone()),
         ("invlpg [rax]", &[0x0f, 0x01, 0x38], gp0.clone()),
         ("int3", &[0xcc], RunExit::Unsupported { opcode: 0xcc }),

@@ -28813,6 +28813,65 @@ fn ltr_boundary_form_loads_tr_marks_the_descriptor_busy_and_changes_only_rip() {
     );
 }
 
+/// Exact M1b Windows AP boundary: `LTR word ptr [RDI+0x100]`.
+const LTR_AP_M16: [u8; 7] = [0x0f, 0x00, 0x9f, 0x00, 0x01, 0, 0];
+
+fn ltr_ap_m16_fixture(descriptor: [u8; 16]) -> (LongModeState, BitsMemory) {
+    let mut state = ltr_state();
+    state.gpr[Register::Rdi as usize] = 0x5000;
+    state.gpr[Register::Rax as usize] = 0xdead_beef; // selector must come from memory
+    let mut memory = ltr_memory(&LTR_AP_M16, descriptor);
+    for (i, byte) in LTR_SELECTOR.to_le_bytes().into_iter().enumerate() {
+        memory.data.insert(0x5100 + i as u64, byte);
+    }
+    (state, memory)
+}
+
+#[test]
+fn ltr_ap_m16_production_path_reads_word_then_loads_tr() {
+    let (mut state, mut memory) = ltr_ap_m16_fixture(ltr_tss_descriptor());
+    let mut expected = state.clone();
+    let result = run_movb_set(&mut state, &mut memory).unwrap();
+    assert_eq!(exit(&result), &RunExit::InstructionBudgetExhausted);
+    assert_eq!(result.instructions_executed, 1);
+    assert_eq!(memory.reads, [(0x5100, 2), (0x4040, 8), (0x4048, 8)]);
+    let mut busy = ltr_tss_descriptor();
+    busy[5] = 0x8b;
+    assert_eq!(memory.writes, [(0x4040, busy[..8].to_vec())]);
+    expected.rip += 7;
+    expected.tr = Some(ltr_expected_tr(0x8b));
+    assert_eq!(state, expected);
+}
+
+#[test]
+fn ltr_ap_m16_production_source_and_descriptor_faults_preserve_state() {
+    let (state, mut memory) = ltr_ap_m16_fixture(ltr_tss_descriptor());
+    let source_fault = ArchitecturalFault {
+        vector: 14,
+        error_code: Some(0),
+        linear_address: Some(0x5100),
+    };
+    memory.read_fault = Some(source_fault.clone());
+    let memory = ltr_expect_exit(state, memory, RunExit::Fault(source_fault), "source #PF");
+    assert_eq!(memory.reads, [(0x5100, 2)]);
+
+    let mut bad = ltr_tss_descriptor();
+    bad[5] = 0x8b; // already busy
+    let (state, memory) = ltr_ap_m16_fixture(bad);
+    let memory = ltr_expect_exit(
+        state,
+        memory,
+        ltr_fault(13, u32::from(LTR_SELECTOR)),
+        "busy descriptor",
+    );
+    assert_eq!(memory.reads, [(0x5100, 2), (0x4040, 8), (0x4048, 8)]);
+
+    let (mut state, memory) = ltr_ap_m16_fixture(ltr_tss_descriptor());
+    state.gpr[Register::Rdi as usize] = 0x0000_8000_0000_0000;
+    let memory = ltr_expect_exit(state, memory, ltr_fault(13, 0), "non-canonical source");
+    assert!(memory.reads.is_empty());
+}
+
 #[test]
 fn ltr_matches_the_paged_ltr_commit_for_every_accepted_descriptor_shape() {
     use od_isa::execute::{PagedLtrPreparation, prepare_paged_ltr_commit};
@@ -29120,11 +29179,6 @@ fn ltr_forms_outside_the_slice_are_refused_with_0x00_without_mutation() {
         // (`c1_descriptor_queries.rs`), so they left this list.
         &[0x0f, 0x00, 0xf0], // /6
         &[0x0f, 0x00, 0xf8], // /7
-        &[0x0f, 0x00, 0x18], // /3 memory forms
-        &[0x0f, 0x00, 0x1b],
-        &[0x0f, 0x00, 0x5d, 0xf0],
-        &[0x0f, 0x00, 0x1d, 0x00, 0x10, 0x00, 0x00],
-        &[0x41, 0x0f, 0x00, 0x18],
         &[0x65, 0x0f, 0x00, 0x18],
     ];
     for &code in cases {

@@ -1761,6 +1761,12 @@ pub enum Operation {
     LoadTr {
         source: Register,
     },
+    /// S7-32 M1b: `LTR m16` (`0F 00 /3`, memory form, optional REX without W). The selector is
+    /// read from the 16-bit memory operand before the GDT descriptor is validated. Executed only
+    /// in the CPL0 profile set.
+    LoadTrMemory {
+        source: MemoryOperand,
+    },
     /// S4-38L7aw: `LLDT r/m16` (`0F 00 /2`, register form only, optional REX without W). The
     /// selector is the low 16 bits of `source`. Executed only in the CPL0 profile set, and only
     /// for a null selector (0..=3).
@@ -10173,9 +10179,9 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 }
             }
             (OpcodeMap::Escape0f, 0x00) => {
-                // S4-38L7am: `LTR r/m16` (`0F 00 /3`, register form only) takes no prefix or a
+                // `LTR r/m16` (`0F 00 /3`, register and memory forms) takes no prefix or a
                 // lone REX (no REX.W) directly before the opcode; every other prefix and every
-                // other `0F 00 /n` (SLDT, STR, VERR, VERW, memory forms) stays unsupported.
+                // unrelated encodings follow the cases below.
                 // S4-38L7aw: `LLDT r/m16` (`/2`, register form only) uses the same prefix rule.
                 let stale_rex = prefix_bytes[..prefix_count]
                     .iter()
@@ -10246,11 +10252,20 @@ impl<M: GuestMemory> Fetch<'_, M> {
                         unreachable!("VERW m16 requires the memory form")
                     };
                     Operation::VerwMem { source }
-                } else if ltr_prefixes && modrm >> 6 == 3 && (modrm >> 3) & 7 == 3 {
-                    let rex = prefixes.rex.unwrap_or(0);
-                    Operation::LoadTr {
-                        source: Register::from_encoding((modrm & 7) | ((rex & 1) << 3))
-                            .expect("a four-bit register encoding"),
+                } else if ltr_prefixes && (modrm >> 3) & 7 == 3 {
+                    if modrm >> 6 == 3 {
+                        let rex = prefixes.rex.unwrap_or(0);
+                        Operation::LoadTr {
+                            source: Register::from_encoding((modrm & 7) | ((rex & 1) << 3))
+                                .expect("a four-bit register encoding"),
+                        }
+                    } else {
+                        let Operand::Memory(source) =
+                            self.rm_operand(modrm, prefixes, OperandSize::Word)?
+                        else {
+                            unreachable!("LTR m16 requires a memory operand")
+                        };
+                        Operation::LoadTrMemory { source }
                     }
                 } else if ltr_prefixes && modrm >> 6 == 3 && (modrm >> 3) & 7 == 2 {
                     let rex = prefixes.rex.unwrap_or(0);
@@ -34845,7 +34860,6 @@ mod tests {
             &[0x0f, 0x00, 0x00][..], // SLDT m16
             &[0x0f, 0x00, 0x08][..], // STR m16
             &[0x0f, 0x00, 0x10][..], // LLDT m16
-            &[0x0f, 0x00, 0x18][..], // LTR m16
             &[0x0f, 0x00, 0x30][..], // reg = 6
             &[0x0f, 0x00, 0x38][..], // reg = 7
         ] {
@@ -37126,6 +37140,25 @@ mod tests {
             .decode()
             .unwrap();
         assert_eq!(decoded.length, 3);
+        for (bytes, length, base, displacement) in [
+            (&[0x0fu8, 0x00, 0x18][..], 3u8, Register::Rax, 0i64),
+            (&[0x41, 0x0f, 0x00, 0x18], 4, Register::R8, 0),
+            (
+                &[0x0f, 0x00, 0x9f, 0x00, 0x01, 0x00, 0x00],
+                7,
+                Register::Rdi,
+                0x100,
+            ),
+        ] {
+            let decoded = Memory::new(bytes).decode().unwrap();
+            assert_eq!(decoded.length, length, "{bytes:02x?}");
+            let Operation::LoadTrMemory { source } = decoded.operation else {
+                panic!("{bytes:02x?}: {:?}", decoded.operation)
+            };
+            assert_eq!(source.size, OperandSize::Word, "{bytes:02x?}");
+            assert_eq!(source.base, AddressBase::Register(base), "{bytes:02x?}");
+            assert_eq!(source.displacement, displacement, "{bytes:02x?}");
+        }
         for bytes in [
             &[0xf0u8, 0x0f, 0x00, 0xd8][..],
             &[0x66, 0x0f, 0x00, 0xd8],
@@ -37137,8 +37170,11 @@ mod tests {
             &[0x0f, 0x00, 0xc8],             // STR
             // ADR-0023 C1: VERR (`0F 00 E0`) and VERW with REX (`41 0F 00 E8`) decode as
             // `DescriptorQuery` (`c1_descriptor_query_forms_decode_with_their_lengths_and_operands`).
-            &[0x0f, 0x00, 0x18], // LTR m16
-            &[0x41, 0x0f, 0x00, 0x18],
+            &[0x66, 0x0f, 0x00, 0x18], // operand-size override
+            &[0x67, 0x0f, 0x00, 0x18], // address-size override
+            &[0x65, 0x0f, 0x00, 0x18], // segment override
+            &[0x48, 0x0f, 0x00, 0x18], // REX.W
+            &[0xf0, 0x0f, 0x00, 0x18], // LOCK
         ] {
             assert!(
                 matches!(

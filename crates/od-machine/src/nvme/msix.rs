@@ -134,7 +134,7 @@ impl Msix {
         let logical = address & (1 << 2) != 0;
         if self
             .lapic
-            .request_msi_edge(destination, logical, data as u8)
+            .request_msi_edge(destination, logical, data as u8, delivery_mode == 1)
             .is_ok()
         {
             self.pending &= !(1 << vector);
@@ -176,6 +176,36 @@ mod tests {
             .unwrap();
         msix.write_bar(TABLE_OFFSET + 12, AccessWidth::Dword, 0)
             .unwrap();
+    }
+
+    #[test]
+    fn m1b1_logical_fixed_reaches_both_and_lowest_only_one() {
+        let apic = LocalApic::with_cpus(2).unwrap();
+        let cpu0 = apic.handle();
+        let cpu1 = apic.handle_for(1).unwrap();
+        {
+            let mut pair = cpu0.0.lock().unwrap();
+            for (cpu, id) in [(0, 1), (1, 2)] {
+                pair.cpus[cpu].local.svr = 0x1ff;
+                pair.cpus[cpu].local.ldr = id << 24;
+            }
+        }
+        let mut msix = Msix::new(cpu0.clone());
+        msix.write_control(u16::from(CAPABILITY_OFFSET) + 2, AccessWidth::Word, 0x8000);
+        entry(&mut msix, 0xFEE0_3004, 0x61);
+        msix.post(0);
+        assert!(cpu0.vector_state(0x61).0);
+        assert!(cpu1.vector_state(0x61).0);
+        entry(&mut msix, 0xFEE0_3004, 0x0162);
+        msix.post(0);
+        assert!(cpu0.vector_state(0x62).0);
+        assert!(!cpu1.vector_state(0x62).0);
+        // Preserve the programmed LDR while modeling a target that refuses delivery.
+        cpu1.0.lock().unwrap().cpus[1].local.global_enabled = false;
+        entry(&mut msix, 0xFEE0_3004, 0x63);
+        msix.post(0);
+        assert!(!cpu0.vector_state(0x63).0);
+        assert_ne!(msix.pending & 1, 0);
     }
 
     /// S7-32 (SDM Vol. 3A 11.11.1, 11.11.2): an MSI-X message with RH and DM set (logical) and

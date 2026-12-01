@@ -30,6 +30,18 @@ const VARIANTS: [(u8, u64); 4] = [(0, CR4), (0, CR4 & !CR4_DE), (3, CR4), (3, CR
 /// printed). A group that gains or loses an encoding outside these predicates differs.
 const INTENTIONAL_ENCODINGS: &[(&str, &str, fn(&[u8]) -> bool)] = &[
     (
+        "0F 00 /3 memory (LTR m16)",
+        "S7-32 M1b-i8: `LTR m16` memory forms were not decoded on G0; these newly admitted forms are excluded from the historical baseline",
+        |bytes| {
+            cpl3_sweep::decode(bytes).is_ok_and(|instruction| {
+                matches!(
+                    instruction.operation,
+                    od_isa::long_decode::Operation::LoadTrMemory { .. }
+                )
+            })
+        },
+    ),
+    (
         "0F 00 /4, /5 refused on G0 or new",
         "C1-5c: VERR (0F 00 /4) and the VERW forms (0F 00 /5) without VerwGdt/VerwMem decode as \
          DescriptorQuery (not decoded on G0); of the narrow forms only the two G0 refused change: \

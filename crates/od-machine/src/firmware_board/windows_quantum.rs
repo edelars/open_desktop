@@ -38,6 +38,18 @@ impl WindowsShared {
             ),
         }
     }
+
+    pub(crate) fn interleaved(board_efer: u64, vcpu_count: usize) -> Self {
+        let profile =
+            LinuxCpl0Profile::new(UnifiedGuest::Windows.cpl0_set_members(), true, board_efer);
+        Self {
+            profile: if vcpu_count > 1 {
+                profile.with_windows_interleaved_tsc_write()
+            } else {
+                profile
+            },
+        }
+    }
 }
 
 /// Run one Windows CPL0 quantum for the addressed vCPU, using its own APIC, CR8 link, CPUID
@@ -74,6 +86,7 @@ pub(crate) fn run_windows_vcpu_quantum(
         .profile
         .bind(&cells, &pci_config, |_| {})
         .with_cr8_tpr(&cr8);
+    let mut stop_at_tsc_write = || stop() || cells.tsc_write_pending();
     let turbo = engine.map(|engine| crate::turbo::TurboHook {
         engine,
         tick: None,
@@ -91,7 +104,7 @@ pub(crate) fn run_windows_vcpu_quantum(
         source,
         Some(gate),
         budget,
-        stop,
+        &mut stop_at_tsc_write,
         &set,
         consecutive_faults,
         machine_stop,
@@ -167,7 +180,7 @@ pub(crate) fn run_windows_interleaved_with_hook(
     }
 
     let count = board.vcpu_count();
-    let shared = WindowsShared::new(board.efer());
+    let shared = WindowsShared::interleaved(board.efer(), count);
     let stop_request = StopRequest::new();
     if board.acpi_pm().and_then(|pm| pm.stop_request()).is_some() {
         stop_request.request();
@@ -184,7 +197,7 @@ pub(crate) fn run_windows_interleaved_with_hook(
          budget: u64,
          stop: &mut dyn FnMut() -> bool| {
             let parts = board
-                .interleaved_quantum_parts()
+                .windows_interleaved_quantum_parts()
                 .map_err(|error| RunFailure::after(Executed::default(), error))?;
             let com1 = Mutex::new(parts.com1);
             let env = super::vcpu_quantum::ThreadQuantumEnv {
@@ -286,6 +299,36 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct TestGate;
+
+    #[test]
+    fn only_multi_vcpu_windows_interleaving_forces_the_tsc_source() {
+        let board_without_linux_profile = |count| {
+            let config = crate::FirmwareBoardConfig {
+                vcpu_count: count,
+                ..crate::FirmwareBoardConfig::default()
+            };
+            let mut board =
+                crate::firmware_board::assemble_board(&config, crate::PciEcam::new(), None, None)
+                    .unwrap()
+                    .into_linux_board(0x1000, 0x1000)
+                    .unwrap();
+            board.enable_clock_owner().unwrap();
+            board
+        };
+        let mut single = board_without_linux_profile(1);
+        let parts = single.windows_interleaved_quantum_parts().unwrap();
+        assert!(
+            parts.rdtsc_clock.is_none(),
+            "N=1 keeps the old source policy"
+        );
+
+        let mut multi = board_without_linux_profile(2);
+        let parts = multi.windows_interleaved_quantum_parts().unwrap();
+        assert!(
+            parts.rdtsc_clock.is_some(),
+            "N>1 Windows has a shared TSC source"
+        );
+    }
 
     impl SplitLockGate for TestGate {
         fn acquire(&self) -> Result<(), String> {
@@ -598,7 +641,7 @@ mod tests {
             pending_after: 1,
         });
         {
-            let parts = board.interleaved_quantum_parts().unwrap();
+            let parts = board.windows_interleaved_quantum_parts().unwrap();
             let com1 = Mutex::new(parts.com1);
             let env = crate::firmware_board::vcpu_quantum::ThreadQuantumEnv {
                 bus: parts.bus,

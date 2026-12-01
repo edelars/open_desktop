@@ -71,9 +71,12 @@ pub(crate) struct Route {
     /// Stored low dwords of entries other than INTIN4. INTIN2 is an edge input; the
     /// SCI and the NVMe INTA route are level, active low.
     pub pins: [u32; IO_APIC_PINS],
-    /// The vCPU every entry delivers to: the destination field resolved under the entry's
-    /// destination mode. Always an existing vCPU index (SMP_CONTRACT.md 6).
+    /// First resolved vCPU, retained for single-destination interfaces.
     pub dest: [u8; IO_APIC_PINS],
+    /// Resolved set of destination vCPUs for each entry.
+    pub dest_mask: [u8; IO_APIC_PINS],
+    /// vCPUs still owing EOI for each level delivery.
+    pub remote_targets: [u8; IO_APIC_PINS],
     /// S7-32: the destination field (high dword bits 31:24) as the guest wrote it: a physical APIC
     /// ID or, with the logical destination mode, a message destination address.
     pub dest_raw: [u8; IO_APIC_PINS],
@@ -99,6 +102,8 @@ impl Default for Route {
             id: IO_APIC_RESET_ID,
             pins: [MASK; IO_APIC_PINS],
             dest: [0; IO_APIC_PINS],
+            dest_mask: [1; IO_APIC_PINS],
+            remote_targets: [0; IO_APIC_PINS],
             dest_raw: [0; IO_APIC_PINS],
         }
     }
@@ -388,14 +393,14 @@ impl PairState {
     /// Whether a level route (INTIN4 or the SCI) awaits an EOI from this very LAPIC.
     pub fn awaits_eoi(&self, cpu: usize) -> bool {
         self.level_pins()
-            .any(|pin| self.level_remote_irr(pin) && usize::from(self.route.dest[pin]) == cpu)
+            .any(|pin| self.route.remote_targets[pin] & (1 << cpu) != 0)
     }
 
     /// Whether the level entry `pin` reserves `vector` in the LAPIC `cpu`.
     fn pin_level_reserves(&self, pin: usize, cpu: usize, vector: u8) -> bool {
         self.is_level(pin)
             && self.level_low(pin) as u8 == vector
-            && usize::from(self.route.dest[pin]) == cpu
+            && self.route.dest_mask[pin] & (1 << cpu) != 0
     }
 
     /// Whether a level entry other than `pin` reserves `vector` in the LAPIC `cpu`.
@@ -581,18 +586,35 @@ impl PairState {
     /// vector is already in IRR/ISR.
     fn level_pin(&mut self, pin: usize) -> Result<(), DeviceError> {
         let vector = self.level_low(pin) as u8;
-        let cpu = usize::from(self.route.dest[pin]);
-        let local = &self.cpus[cpu].local;
-        if !local.global_enabled || local.svr & 0x100 == 0 || self.busy(cpu, vector) {
+        let targets = self.route.dest_mask[pin];
+        if (0..self.cpus.len())
+            .filter(|&cpu| targets & (1 << cpu) != 0)
+            .any(|cpu| {
+                let local = &self.cpus[cpu].local;
+                !local.global_enabled || local.svr & 0x100 == 0 || self.busy(cpu, vector)
+            })
+        {
             return Err(DeviceError::UnsupportedConfiguration);
         }
         let (i, bit) = Self::bit(vector);
-        let local = &mut self.cpus[cpu].local;
-        local.irr[i] |= bit;
-        local.tmr[i] |= bit;
+        for cpu in 0..self.cpus.len() {
+            if targets & (1 << cpu) != 0 {
+                let local = &mut self.cpus[cpu].local;
+                local.irr[i] |= bit;
+                local.tmr[i] |= bit;
+                self.wake.notify(cpu);
+            }
+        }
+        self.route.remote_targets[pin] = targets;
         self.set_level_remote_irr(pin, true);
-        self.wake.notify(cpu);
         Ok(())
+    }
+
+    fn route_edge(&mut self, pin: usize, vector: u8) -> Result<(), DeviceError> {
+        let targets: Vec<_> = (0..self.cpus.len())
+            .filter(|&cpu| self.route.dest_mask[pin] & (1 << cpu) != 0)
+            .collect();
+        self.edge_all(&targets, vector)
     }
     /// INTIN3 (S11-21): the COM2 UART line, with the INTIN4 rules (edge or level entry, active
     /// high). A refused delivery does not consume the transition.
@@ -643,7 +665,7 @@ impl PairState {
                     self.level_pin(pin)?;
                 }
             } else if !self.level_asserted(pin) {
-                self.edge(usize::from(self.route.dest[pin]), low as u8)?;
+                self.route_edge(pin, low as u8)?;
             }
         }
         match pin {
@@ -663,7 +685,7 @@ impl PairState {
     pub fn set_line2(&mut self, high: bool) -> Result<(), DeviceError> {
         let low = self.route.pins[2];
         if high && !self.route.intin2_high && low & MASK == 0 {
-            self.edge(usize::from(self.route.dest[2]), low as u8)?;
+            self.route_edge(2, low as u8)?;
         }
         self.route.intin2_high = high;
         Ok(())
@@ -674,7 +696,10 @@ impl PairState {
     pub fn set_low2(&mut self, value: u32) -> Result<(), DeviceError> {
         if value & MASK == 0
             && (value & LEVEL != 0
-                || self.level_vector_reserved(usize::from(self.route.dest[2]), value as u8))
+                || (0..self.cpus.len()).any(|cpu| {
+                    self.route.dest_mask[2] & (1 << cpu) != 0
+                        && self.level_vector_reserved(cpu, value as u8)
+                }))
         {
             return Err(DeviceError::UnsupportedConfiguration);
         }
@@ -690,16 +715,20 @@ impl PairState {
         self.set_level_low(SCI_PIN, value)
     }
     pub(crate) fn set_level_low(&mut self, pin: usize, value: u32) -> Result<(), DeviceError> {
-        let cpu = usize::from(self.route.dest[pin]);
         let old = self.level_low(pin);
         let (was, now) = (
             Self::is_level_form(pin, old),
             Self::is_level_form(pin, value),
         );
+        let targets = self.route.dest_mask[pin];
         if now
-            && (self.entry2_uses_vector_on(cpu, value as u8)
-                || self.timer_uses_vector(cpu, value as u8)
-                || self.other_level_reserves(pin, cpu, value as u8))
+            && (0..self.cpus.len())
+                .filter(|&cpu| targets & (1 << cpu) != 0)
+                .any(|cpu| {
+                    self.entry2_uses_vector_on(cpu, value as u8)
+                        || self.timer_uses_vector(cpu, value as u8)
+                        || self.other_level_reserves(pin, cpu, value as u8)
+                })
         {
             return Err(DeviceError::UnsupportedConfiguration);
         }
@@ -707,8 +736,9 @@ impl PairState {
         if changed
             && (self.level_asserted(pin)
                 || self.level_remote_irr(pin)
-                || self.busy(cpu, old as u8)
-                || self.busy(cpu, value as u8))
+                || (0..self.cpus.len())
+                    .filter(|&cpu| targets & (1 << cpu) != 0)
+                    .any(|cpu| self.busy(cpu, old as u8) || self.busy(cpu, value as u8)))
         {
             return Err(DeviceError::UnsupportedConfiguration);
         }
@@ -716,8 +746,13 @@ impl PairState {
         let needs_delivery =
             now && value & MASK == 0 && self.level_asserted(pin) && !self.level_remote_irr(pin);
         if needs_delivery {
-            let local = &self.cpus[cpu].local;
-            if !local.global_enabled || local.svr & 0x100 == 0 || self.busy(cpu, value as u8) {
+            if (0..self.cpus.len())
+                .filter(|&cpu| targets & (1 << cpu) != 0)
+                .any(|cpu| {
+                    let local = &self.cpus[cpu].local;
+                    !local.global_enabled || local.svr & 0x100 == 0 || self.busy(cpu, value as u8)
+                })
+            {
                 return Err(DeviceError::UnsupportedConfiguration);
             }
         }
@@ -736,7 +771,7 @@ impl PairState {
     fn entry2_uses_vector_on(&self, cpu: usize, vector: u8) -> bool {
         self.route.pins[2] & MASK == 0
             && self.route.pins[2] as u8 == vector
-            && usize::from(self.route.dest[2]) == cpu
+            && self.route.dest_mask[2] & (1 << cpu) != 0
     }
 
     /// Whether the unmasked LVT Timer of the LAPIC `cpu` uses `vector`.
@@ -807,11 +842,20 @@ impl PairState {
         raw: u8,
         low: u32,
     ) -> Result<(), DeviceError> {
-        match self.resolve_destination(raw, low & DEST_LOGICAL != 0) {
-            Some(cpu) => self.set_dest(pin, cpu as u8),
-            None if low & MASK != 0 => Ok(()),
-            None => Err(DeviceError::UnsupportedConfiguration),
+        let logical = low & DEST_LOGICAL != 0;
+        let targets = if logical && low & DELIVERY_LOWEST_PRIORITY == 0 {
+            self.logical_targets(raw)
+        } else {
+            self.resolve_destination(raw, logical).into_iter().collect()
+        };
+        if targets.is_empty() {
+            return if low & MASK != 0 {
+                Ok(())
+            } else {
+                Err(DeviceError::UnsupportedConfiguration)
+            };
         }
+        self.set_dest_mask(pin, targets.iter().fold(0, |mask, &cpu| mask | (1 << cpu)))
     }
 
     pub fn set_dest(&mut self, pin: usize, apic_id: u8) -> Result<(), DeviceError> {
@@ -819,8 +863,12 @@ impl PairState {
         if new >= self.cpus.len() {
             return Err(DeviceError::UnsupportedConfiguration);
         }
-        let old = usize::from(self.route.dest[pin]);
-        if new != old {
+        self.set_dest_mask(pin, 1 << new)
+    }
+
+    fn set_dest_mask(&mut self, pin: usize, targets: u8) -> Result<(), DeviceError> {
+        let old_mask = self.route.dest_mask[pin];
+        if targets != old_mask {
             match pin {
                 4 | COM2_PIN | SCI_PIN | NVME_PIN | XHCI_PIN | NIC_PIN
                     if (pin != COM2_PIN || self.com2_wired) && self.is_level(pin) =>
@@ -828,24 +876,30 @@ impl PairState {
                     let vector = self.level_low(pin) as u8;
                     if self.level_asserted(pin)
                         || self.level_remote_irr(pin)
-                        || self.busy(old, vector)
-                        || self.busy(new, vector)
-                        || self.timer_uses_vector(new, vector)
-                        || self.entry2_uses_vector_on(new, vector)
-                        || self.other_level_reserves(pin, new, vector)
+                        || (0..self.cpus.len()).any(|cpu| {
+                            ((old_mask | targets) & (1 << cpu) != 0 && self.busy(cpu, vector))
+                                || (targets & (1 << cpu) != 0
+                                    && (self.timer_uses_vector(cpu, vector)
+                                        || self.entry2_uses_vector_on(cpu, vector)
+                                        || self.other_level_reserves(pin, cpu, vector)))
+                        })
                     {
                         return Err(DeviceError::UnsupportedConfiguration);
                     }
                 }
                 2 if self.route.pins[2] & MASK == 0
-                    && self.level_vector_reserved(new, self.route.pins[2] as u8) =>
+                    && (0..self.cpus.len()).any(|cpu| {
+                        targets & (1 << cpu) != 0
+                            && self.level_vector_reserved(cpu, self.route.pins[2] as u8)
+                    }) =>
                 {
                     return Err(DeviceError::UnsupportedConfiguration);
                 }
                 _ => {}
             }
         }
-        self.route.dest[pin] = apic_id;
+        self.route.dest[pin] = targets.trailing_zeros() as u8;
+        self.route.dest_mask[pin] = targets;
         Ok(())
     }
 
@@ -859,21 +913,38 @@ impl PairState {
         let matching = self.level_pins().find(|&pin| {
             local.tmr[i] & bit != 0
                 && self.level_remote_irr(pin)
-                && usize::from(self.route.dest[pin]) == cpu
+                && self.route.remote_targets[pin] & (1 << cpu) != 0
                 && self.level_low(pin) as u8 == v
         });
-        let retry =
-            matching.filter(|&pin| self.level_asserted(pin) && self.level_low(pin) & MASK == 0);
-        if retry.is_some()
-            && (!local.global_enabled || local.svr & 0x100 == 0 || local.irr[i] & bit != 0)
-        {
-            return Err(DeviceError::UnsupportedConfiguration);
+        let retry = matching.filter(|&pin| {
+            self.route.remote_targets[pin] == 1 << cpu
+                && self.level_asserted(pin)
+                && self.level_low(pin) & MASK == 0
+        });
+        if let Some(pin) = retry {
+            for target in 0..self.cpus.len() {
+                if self.route.dest_mask[pin] & (1 << target) == 0 {
+                    continue;
+                }
+                let state = &self.cpus[target].local;
+                let busy = if target == cpu {
+                    state.irr[i] & bit != 0
+                } else {
+                    self.busy(target, v)
+                };
+                if !state.global_enabled || state.svr & 0x100 == 0 || busy {
+                    return Err(DeviceError::UnsupportedConfiguration);
+                }
+            }
         }
         self.cpus[cpu].local.isr[i] &= !bit;
         if let Some(pin) = matching {
-            self.set_level_remote_irr(pin, false);
-            if retry.is_some() {
-                self.level_pin(pin)?;
+            self.route.remote_targets[pin] &= !(1 << cpu);
+            if self.route.remote_targets[pin] == 0 {
+                self.set_level_remote_irr(pin, false);
+                if retry.is_some() {
+                    self.level_pin(pin)?;
+                }
             }
         }
         Ok(())
