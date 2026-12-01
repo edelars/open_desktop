@@ -590,6 +590,8 @@
 
 **Подготовка signed CPU gate (2026-12-01):** отдельный test-only `ClipboardSync` fixture в app-owned режиме сравнивает три пары 30-секундных baseline/active интервалов при реальном активном key window; читает настоящий `NSPasteboard.changeCount`, запрещает текстовый доступ и защёлкивает потерю фокуса/состояния. Два P2 измерительной обвязки исправлены, `ClipboardSyncTests` 10/10 и debug-сборка OpenDesktop прошли, повторное Sol high review PASS. Подписанный замер с UID/NI и внешним VMHost CPU evidence ещё не выполнен; S11-24 остаётся открытой.
 
+**Внешний CPU runner (2026-12-01):** `tools/bench/clipboard_cpu_gate.py` проверяет шесть BAABBA интервалов, три пары, подпись/хеши и UID/NI/идентичность app/VMHost на границах, своевременность наблюдений и отсутствие дочерних процессов после STOP. VMHost CPU по `ps` — отдельная грубая диагностика; app `getrusage` остаётся основным замером. Три P2 обвязки исправлены и независимо re-reviewed PASS, 13 parser/lifecycle тестов прошли. Signed измерение ещё не выполнено.
+
 ### S11-25. Drag-and-drop файлов: контракт и host-часть
 
 - [ ] Принято после ревью.
