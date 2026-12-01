@@ -59,6 +59,30 @@ class CPUTimeParserTests(unittest.TestCase):
                 gate.parse_cputime(value)
 
 
+class CodeSignatureMetadataTests(unittest.TestCase):
+    def test_accepts_explicitly_identified_ad_hoc_signature_without_trusted_team_claim(self) -> None:
+        metadata = gate.parse_codesign_metadata(
+            "Identifier=dev.opendesk.OpenDesktop\nTeamIdentifier=not set\n"
+            f"CDHash={'a' * 40}\nSignature=adhoc\n", "OpenDesktop.app")
+        self.assertEqual(metadata["signing_class"], "ad_hoc")
+        self.assertEqual(metadata["Signature"], "adhoc")
+        self.assertEqual(metadata["TeamIdentifier"], "not set")
+        self.assertIn("no Developer ID", metadata["trust_statement"])
+
+    def test_team_identifier_is_not_reported_as_developer_id_trust(self) -> None:
+        metadata = gate.parse_codesign_metadata(
+            "Identifier=dev.opendesk.OpenDesktop\nTeamIdentifier=TEAM123\n"
+            f"CDHash={'b' * 40}\nAuthority=Example Team\n", "OpenDesktop.app")
+        self.assertEqual(metadata["signing_class"], "team_identified")
+        self.assertIn("not asserted", metadata["trust_statement"])
+
+    def test_rejects_missing_or_malformed_cdhash_and_ambiguous_adhoc_metadata(self) -> None:
+        base = "Identifier=dev.opendesk.OpenDesktop\nTeamIdentifier=not set\nSignature=adhoc\n"
+        for raw in (base, base + "CDHash=xyz\n", base.replace("Signature=adhoc", "") + f"CDHash={'c' * 40}\n"):
+            with self.subTest(raw=raw), self.assertRaises(soak.Failure):
+                gate.parse_codesign_metadata(raw, "OpenDesktop.app")
+
+
 def boundary_pair(*, lag: float = 0.0, observed_wall: float = 30.0,
                   cpu_start: float = 4.0, cpu_end: float = 5.0) -> list[dict]:
     common = {"pair": 1, "condition": "baseline", "runner_observation_lag_s": lag}

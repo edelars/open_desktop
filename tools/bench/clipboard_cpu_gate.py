@@ -201,6 +201,36 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def parse_codesign_metadata(raw: str, path: str = "code object") -> dict:
+    metadata = {}
+    for line in raw.splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            if key in {"Identifier", "TeamIdentifier", "CDHash", "Authority", "Format", "Signature"}:
+                metadata.setdefault(key, []).append(value.strip())
+    for key in ("Identifier", "TeamIdentifier", "CDHash"):
+        if not metadata.get(key):
+            raise soak.Failure(f"codesign metadata for {path} lacks {key}")
+    cdhash = metadata["CDHash"][0]
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", cdhash):
+        raise soak.Failure(f"codesign metadata for {path} has malformed CDHash")
+    team_identifier = metadata["TeamIdentifier"][0]
+    signature_kind = metadata.get("Signature", [""])[0].casefold()
+    if team_identifier == "not set":
+        if signature_kind != "adhoc":
+            raise soak.Failure(f"{path} has no TeamIdentifier and lacks explicit Signature=adhoc evidence")
+        signing_class = "ad_hoc"
+    else:
+        if signature_kind == "adhoc":
+            raise soak.Failure(f"{path} has contradictory ad-hoc signature and TeamIdentifier metadata")
+        signing_class = "team_identified"
+    result = {key: values[0] for key, values in metadata.items()}
+    result["signing_class"] = signing_class
+    result["trust_statement"] = ("ad-hoc code signature; no Developer ID or trusted team identity" if signing_class == "ad_hoc"
+                                 else "team identifier present; Developer ID/notarization trust is not asserted")
+    return result
+
+
 def signature(path: Path, verify_deep: bool = False) -> dict:
     command(["/usr/bin/codesign", "--verify", "--strict", "--verbose=2",
              *( ["--deep"] if verify_deep else [] ), str(path)])
@@ -211,19 +241,7 @@ def signature(path: Path, verify_deep: bool = False) -> dict:
         raise soak.Failure(f"codesign detail query failed for {path}: {error}") from error
     if details.returncode != 0:
         raise soak.Failure(f"codesign detail query failed for {path}: {(details.stderr or details.stdout).strip()[:500]}")
-    raw = details.stdout + "\n" + details.stderr
-    metadata = {}
-    for line in raw.splitlines():
-        if "=" in line:
-            key, value = line.split("=", 1)
-            if key in {"Identifier", "TeamIdentifier", "CDHash", "Authority", "Format"}:
-                metadata.setdefault(key, []).append(value.strip())
-    for key in ("Identifier", "TeamIdentifier", "CDHash"):
-        if not metadata.get(key):
-            raise soak.Failure(f"codesign metadata for {path} lacks {key}")
-    if metadata["TeamIdentifier"][0] == "not set":
-        raise soak.Failure(f"{path} is ad hoc signed")
-    return {key: values[0] for key, values in metadata.items()}
+    return parse_codesign_metadata(details.stdout + "\n" + details.stderr, str(path))
 
 
 def capture_identity(pid: int, expected_executable: Path, uid: int, nice: int,
@@ -378,6 +396,8 @@ def main() -> int:
 
     app_signature = signature(args.bundle, verify_deep=True)
     helper_signature = signature(helper)
+    if app_signature["signing_class"] != helper_signature["signing_class"]:
+        raise soak.Failure("signed app and od-vmhost helper have different signing classes")
     if app_signature["TeamIdentifier"] != helper_signature["TeamIdentifier"]:
         raise soak.Failure("signed app and od-vmhost helper have different TeamIdentifier values")
     signed_files = {"app_bundle": {"path": str(args.bundle), "codesign": app_signature},
