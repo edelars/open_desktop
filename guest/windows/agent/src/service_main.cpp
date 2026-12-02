@@ -6,6 +6,8 @@
 #include "agent_session.hpp"
 #include "odag_v1.hpp"
 #include "win32_event_log.h"
+#include "win32_file_sink.h"
+#include "win32_inbox.h"
 #include "win32_platform.h"
 
 #include <array>
@@ -14,6 +16,7 @@
 #include <cstdint>
 #include <cwchar>
 #include <iterator>
+#include <optional>
 #include <span>
 #include <thread>
 #include <vector>
@@ -298,9 +301,19 @@ void run_serial_worker(ServiceState& state) {
                  capabilities.shutdown.os_error);
   }
 
+  // Keep the validated namespace handles alive until after the session and
+  // sink are destroyed, including on early worker exit.
+  auto inbox = Win32Inbox::discover();
+  std::optional<Win32FileSink> file_sink;
+  if (inbox.ready()) file_sink.emplace(inbox.path());
+  FileSink* ready_sink = file_sink && file_sink->ready() ? &*file_sink : nullptr;
+  log_event(logger, ready_sink ? L"ODAG service: file drop ready"
+                              : L"ODAG service: file drop unavailable");
+
   Win32AgentPlatform platform(capabilities);
   AgentSession session(platform, AgentSessionConfig{odag_v1::kMaxPayload,
-                                                    "open-desktop-agent/1"});
+                                                    "open-desktop-agent/1",
+                                                    ready_sink});
   odag_v1::StreamParser parser;
   parser.set_max_payload(1'024);
 

@@ -34,6 +34,7 @@ def main() -> int:
         "win32_event_log.cpp",
         "file_receiver.cpp",
         "win32_file_sink.cpp",
+        "win32_inbox.cpp",
     ]
     args.output.parent.mkdir(parents=True, exist_ok=True)
     command = [
@@ -50,6 +51,9 @@ def main() -> int:
         "-o",
         str(args.output),
         "-ladvapi32",
+        "-lshell32",
+        "-lole32",
+        "-luuid",
         "-luser32",
     ]
     print(shlex.join(command), flush=True)
