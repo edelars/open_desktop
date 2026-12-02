@@ -1,0 +1,11 @@
+MODE invalid-image exit=1
+C3 WINDOW READY id=189371 pid=85868 visible=false key=false guest=NOT_STARTED
+C3 SERVICE dev.opendesk.s10-17.501.543abf2e83aa4aaba2951ab5ddaaa67f HELPER=85872
+C3 OWNER ERROR: Error Domain=NSCocoaErrorDomain Code=260 "The file “missing.odfw” couldn’t be opened because there is no such file." UserInfo={NSFilePath=/Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage10/s10-17-c3-offscreen-2026-12-02-run3-signed.modes/missing.odfw, NSURL=file:///Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage10/s10-17-c3-offscreen-2026-12-02-run3-signed.modes/missing.odfw, NSUnderlyingError=0x72343c3c0 {Error Domain=NSPOSIXErrorDomain Code=2 "No such file or directory"}}
+C3 SMOKE FAIL Error Domain=NSPOSIXErrorDomain Code=5 "Input/output error"
+JOB_NATURAL_ABSENT=True JOB_FINAL_ABSENT=True HELPER_GONE=True
+MODE normal exit=harness-error
+C3 WINDOW READY id=189372 pid=85880 visible=false key=false guest=NOT_STARTED
+C3 SERVICE dev.opendesk.s10-17.501.38c790c1bd1b4a72b4d3601e3807d0e9 HELPER=85884
+JOB_NATURAL_ABSENT=True JOB_FINAL_ABSENT=True HELPER_GONE=True
+C3 OFFSCREEN PROCESS MATRIX FAIL
