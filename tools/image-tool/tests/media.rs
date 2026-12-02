@@ -142,6 +142,12 @@ fn data_disk_reads_back_with_the_expected_layout() {
     let bytes = std::fs::read(&out).expect("output");
     assert_eq!(field(&run, "output_sha256"), sha256(&bytes));
     assert_eq!(field(&run, "logical_size"), bytes.len().to_string());
+    let name: Vec<u16> = bytes[2 * 512 + 56..2 * 512 + 128]
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .take_while(|unit| *unit != 0)
+        .collect();
+    assert_eq!(String::from_utf16(&name).unwrap(), "OD8 Payload");
     assert!(!dir.path("payload.raw.partial").exists());
 
     let (listing, source) = listing(&out);
@@ -739,4 +745,103 @@ fn macos_attaches_the_data_disk_read_only() {
         std::fs::write(mount.join("OD8/new.txt"), b"x").is_err(),
         "mounted read-only"
     );
+}
+
+const TOOLS_PATHS: [&str; 3] = [
+    "ODTOOLS/WINDOWS/X64/OpenDesktopClipboardBridge.exe",
+    "ODTOOLS/WINDOWS/X64/OpenDesktopGuestAgent.exe",
+    "ODTOOLS/WINDOWS/X64/install.ps1",
+];
+
+fn tools_manifest(dir: &Dir) -> serde_json::Value {
+    let rows: Vec<_> = TOOLS_PATHS
+        .iter()
+        .enumerate()
+        .map(|(i, path)| {
+            let name = format!("tool{i}");
+            let bytes = format!("synthetic tool {i}");
+            dir.put(&name, bytes.as_bytes());
+            serde_json::json!({"path": path, "source": name, "sha256": sha256(bytes.as_bytes())})
+        })
+        .collect();
+    serde_json::json!({"version": 1, "release": "test-1", "target": "windows-x64", "files": rows})
+}
+
+#[test]
+fn tools_disk_is_reproducible_and_inventory_is_verified() {
+    let dir = Dir::new();
+    let manifest = tools_manifest(&dir);
+    let path = dir.put("tools.json", &serde_json::to_vec(&manifest).unwrap());
+    let a = dir.path("a.raw");
+    let b = dir.path("b.raw");
+    let result = tool(&[&"make-tools-disk", &path, &a]);
+    assert_eq!(result.exit, Exit::Ok, "{}{}", result.stdout, result.stderr);
+    let mut reordered = manifest.clone();
+    let rows = reordered["files"].as_array_mut().unwrap();
+    for (i, row) in rows.iter_mut().enumerate() {
+        let alternate = format!("alternate{i}");
+        dir.put(&alternate, format!("synthetic tool {i}").as_bytes());
+        row["source"] = alternate.into();
+    }
+    rows.reverse();
+    let other = dir.put("other.json", &serde_json::to_vec(&reordered).unwrap());
+    let result = tool(&[&"make-tools-disk", &other, &b]);
+    assert_eq!(result.exit, Exit::Ok, "{}{}", result.stdout, result.stderr);
+    let image = std::fs::read(&a).unwrap();
+    assert_eq!(image, std::fs::read(&b).unwrap());
+    let name: Vec<u16> = image[2 * 512 + 56..2 * 512 + 128]
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .take_while(|unit| *unit != 0)
+        .collect();
+    assert_eq!(String::from_utf16(&name).unwrap(), "OpenDesktop Tools");
+    let (listing, source) = listing(&a);
+    assert_eq!(listing.label, "ODTOOLS");
+    assert_eq!(listing.partition_type, BASIC_DATA);
+    assert_eq!(listing.files.len(), 4);
+    for (i, path) in TOOLS_PATHS.iter().enumerate() {
+        assert_eq!(
+            content(&listing, &source, path),
+            format!("synthetic tool {i}").as_bytes()
+        );
+    }
+    let data = content(&listing, &source, "ODTOOLS/manifest.json");
+    let guest: serde_json::Value = serde_json::from_slice(&data).unwrap();
+    assert_eq!(guest["release"], "test-1");
+    assert_eq!(guest["files"].as_array().unwrap().len(), 3);
+    assert!(!String::from_utf8(data).unwrap().contains("source"));
+    let original = std::fs::read(&a).unwrap();
+    assert_ne!(tool(&[&"make-tools-disk", &path, &a]).exit, Exit::Ok);
+    assert_eq!(std::fs::read(&a).unwrap(), original);
+}
+
+#[test]
+fn tools_manifest_rejects_mismatch_missing_and_collisions() {
+    let dir = Dir::new();
+    let original = tools_manifest(&dir);
+    let mut variants = Vec::new();
+    let mut mismatch = original.clone();
+    mismatch["files"][0]["sha256"] = "00".repeat(32).into();
+    variants.push(mismatch);
+    let mut missing = original.clone();
+    missing["files"].as_array_mut().unwrap().pop();
+    variants.push(missing);
+    let mut collision = original.clone();
+    collision["files"][1]["path"] = TOOLS_PATHS[0].to_ascii_lowercase().into();
+    variants.push(collision);
+    let mut reserved = original.clone();
+    reserved["files"][0]["path"] = "ODTOOLS/manifest.json".into();
+    variants.push(reserved);
+    let mut empty = original.clone();
+    dir.put("empty", b"");
+    empty["files"][0]["source"] = "empty".into();
+    empty["files"][0]["sha256"] = sha256(b"").into();
+    variants.push(empty);
+    for (i, value) in variants.iter().enumerate() {
+        let manifest = dir.put(&format!("bad{i}.json"), &serde_json::to_vec(value).unwrap());
+        let name = format!("bad{i}.raw");
+        let out = dir.path(&name);
+        assert_ne!(tool(&[&"make-tools-disk", &manifest, &out]).exit, Exit::Ok);
+        no_output(&dir, &name);
+    }
 }

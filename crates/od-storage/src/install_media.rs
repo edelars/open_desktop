@@ -84,6 +84,26 @@ impl InstallMedia {
         spare_bytes: u64,
         files: &[AddedFile<'_>],
     ) -> Result<Self, ImportError> {
+        Self::payload_disk_with_partition(source, label, spare_bytes, files, gpt::BASIC_DATA)
+    }
+
+    /// Plans a Windows guest-tools disk with its own GPT partition name.
+    pub fn tools_disk<B: StorageBackend>(
+        source: &CheckedStorage<B>,
+        label: &str,
+        spare_bytes: u64,
+        files: &[AddedFile<'_>],
+    ) -> Result<Self, ImportError> {
+        Self::payload_disk_with_partition(source, label, spare_bytes, files, gpt::TOOLS_DATA)
+    }
+
+    fn payload_disk_with_partition<B: StorageBackend>(
+        source: &CheckedStorage<B>,
+        label: &str,
+        spare_bytes: u64,
+        files: &[AddedFile<'_>],
+        partition: gpt::Partition,
+    ) -> Result<Self, ImportError> {
         let label = volume_label(label)?;
         let mut entries = Vec::new();
         for added in files {
@@ -93,7 +113,7 @@ impl InstallMedia {
             .size()?
             .checked_add(spare_bytes)
             .ok_or(ImportError::Unsupported("fat_capacity"))?;
-        Self::plan(entries, size_hint, label, spare_bytes, gpt::BASIC_DATA)
+        Self::plan(entries, size_hint, label, spare_bytes, partition)
     }
 
     fn plan(

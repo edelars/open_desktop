@@ -147,7 +147,7 @@ pub(super) fn write_and_publish<S: StorageBackend>(
     target: &Path,
     identity: u64,
     hash_output: bool,
-    before_publish: impl FnOnce() -> Result<(), Refusal>,
+    before_publish: impl FnOnce(&CheckedStorage<HostFileStorage>) -> Result<(), Refusal>,
 ) -> Result<Written, Refusal> {
     let partial = with_suffix(target, ".partial");
     let writer = match HostFileStorage::create_new_exclusive(&partial, 0) {
@@ -176,10 +176,10 @@ pub(super) fn write_and_publish<S: StorageBackend>(
         };
         return Err(Refusal::new(Outcome::Io, reason).partial());
     }
+    before_publish(&destination).map_err(Refusal::partial)?;
     let Ok(writer) = destination.into_backend() else {
         return Err(Refusal::io().partial());
     };
-    before_publish().map_err(Refusal::partial)?;
     let output_sha256 = if hash_output {
         match hash_backend(&writer) {
             Ok(digest) => Some(digest),
@@ -489,7 +489,7 @@ fn build_data_disk(
         .collect();
     let plan = InstallMedia::payload_disk(&source, PAYLOAD_LABEL, manifest.spare_bytes, &files)
         .map_err(|error| plan_refusal(&error))?;
-    let written = write_and_publish(&plan, &source, target, super::fresh_uid(), true, || {
+    let written = write_and_publish(&plan, &source, target, super::fresh_uid(), true, |_| {
         verify_inputs(&source, &expected)
     })?;
 
@@ -588,7 +588,7 @@ fn build_extended_media(
         }],
     )
     .map_err(|error| plan_refusal(&error))?;
-    let unchanged = || {
+    let unchanged = |_: &CheckedStorage<HostFileStorage>| {
         let input_now = hash_range(&source, 0, media_length).map_err(|_| Refusal::io())?;
         let file_now =
             hash_range(&source, added_offset, added_length).map_err(|_| Refusal::io())?;
@@ -614,6 +614,190 @@ fn build_extended_media(
             hex(&written.output_sha256.unwrap_or_default()),
         )
         .put("input_unchanged", true)
+        .put("verified", true)
+        .put("file_durable", true)
+        .put("published", true)
+        .put("namespace_durable", false)
+        .put("partial_removed", written.partial_removed);
+    Ok(lines)
+}
+
+// ----------------------------------------------------------- make-tools-disk
+const TOOLS_PATHS: [&str; 3] = [
+    "ODTOOLS/WINDOWS/X64/OpenDesktopClipboardBridge.exe",
+    "ODTOOLS/WINDOWS/X64/OpenDesktopGuestAgent.exe",
+    "ODTOOLS/WINDOWS/X64/install.ps1",
+];
+const TOOLS_MANIFEST: &str = "ODTOOLS/manifest.json";
+const BASIC_DATA_GUID: [u8; 16] = [
+    0xa2, 0xa0, 0xd0, 0xeb, 0xe5, 0xb9, 0x33, 0x44, 0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99, 0xc7,
+];
+
+pub(super) fn make_tools_disk(manifest: &Path, target: &Path) -> Run {
+    match build_tools_disk(manifest, target) {
+        Ok(lines) => run_of(lines, Outcome::Ok),
+        Err(refusal) => refusal.run("make-tools-disk"),
+    }
+}
+
+fn build_tools_disk(manifest_path: &Path, target: &Path) -> Result<Lines, Refusal> {
+    use serde_json::{Value, json};
+    refuse_existing(target, &with_suffix(target, ".partial"))?;
+    let bytes = read_manifest(manifest_path)?;
+    let value: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| Refusal::new(Outcome::Unsupported, "manifest_json"))?;
+    let top = value
+        .as_object()
+        .ok_or_else(|| Refusal::new(Outcome::Unsupported, "manifest_field"))?;
+    let invalid = || Refusal::new(Outcome::Unsupported, "manifest_field");
+    if top
+        .keys()
+        .any(|key| !["version", "target", "release", "files"].contains(&key.as_str()))
+        || top.get("version").and_then(Value::as_u64) != Some(1)
+        || top.get("target").and_then(Value::as_str) != Some("windows-x64")
+    {
+        return Err(invalid());
+    }
+    let release = top
+        .get("release")
+        .and_then(Value::as_str)
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 128
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+        .ok_or_else(invalid)?;
+    let rows = top
+        .get("files")
+        .and_then(Value::as_array)
+        .filter(|r| r.len() == 3)
+        .ok_or_else(invalid)?;
+    let base = manifest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut entries = Vec::new();
+    for row in rows {
+        let row = row.as_object().ok_or_else(invalid)?;
+        if row
+            .keys()
+            .any(|key| !["path", "source", "sha256", "origin"].contains(&key.as_str()))
+            || row.get("origin").is_some_and(|v| !v.is_string())
+        {
+            return Err(invalid());
+        }
+        let path = row
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(invalid)?;
+        let canonical = TOOLS_PATHS
+            .iter()
+            .find(|p| p.eq_ignore_ascii_case(path))
+            .ok_or_else(invalid)?;
+        if entries
+            .iter()
+            .any(|(p, _, _): &(&str, PathBuf, Digest32)| p == canonical)
+        {
+            return Err(invalid());
+        }
+        let source = row
+            .get("source")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(invalid)?;
+        let digest = row
+            .get("sha256")
+            .and_then(Value::as_str)
+            .and_then(parse_hex)
+            .ok_or_else(invalid)?;
+        entries.push((*canonical, base.join(source), digest));
+    }
+    entries.sort_by_key(|entry| entry.0);
+    let mut source = ConcatSource::new();
+    let mut added = Vec::new();
+    let mut expected = Vec::new();
+    let mut metadata = Vec::new();
+    for (path, input, digest) in &entries {
+        let (lease, length) = open_input(input)?;
+        // ListedFile's read-back API has this bound; refuse before creating output.
+        if length == 0 || length > 256 * 1024 * 1024 {
+            return Err(Refusal::new(Outcome::Unsupported, "tools_file_size"));
+        }
+        let offset = source.push(length, Segment::File(lease));
+        added.push((path.to_string(), offset, length));
+        expected.push((offset, length, *digest));
+        metadata.push(json!({"path": path, "size": length, "sha256": hex(digest)}));
+    }
+    let guest = serde_json::to_vec(
+        &json!({"version": 1, "release": release, "target": "windows-x64", "files": metadata}),
+    )
+    .map_err(|_| invalid())?;
+    let guest_offset = source.push(guest.len() as u64, Segment::Bytes(guest.clone()));
+    added.push((TOOLS_MANIFEST.to_string(), guest_offset, guest.len() as u64));
+    let source = CheckedStorage::new(source).map_err(|_| Refusal::io())?;
+    verify_inputs(&source, &expected)?;
+    let files: Vec<_> = added
+        .iter()
+        .map(|(path, source_offset, length)| AddedFile {
+            path,
+            source_offset: *source_offset,
+            length: *length,
+        })
+        .collect();
+    let plan =
+        InstallMedia::tools_disk(&source, "ODTOOLS", 0, &files).map_err(|e| plan_refusal(&e))?;
+    let mut identity_hash = Sha256::new();
+    identity_hash.update(b"OpenDesktop tools disk identity v1\0");
+    identity_hash.update(&guest);
+    let digest = identity_hash.finalize();
+    let identity = u64::from_le_bytes(digest[..8].try_into().expect("digest length"));
+    let identity = if identity == 0 { 1 } else { identity };
+    let written = write_and_publish(&plan, &source, target, identity, true, |destination| {
+        verify_inputs(&source, &expected)?;
+        let listing = od_storage::install_media::list_disk(destination, plan.disk_bytes())
+            .map_err(|e| plan_refusal(&e))?;
+        if listing.label != "ODTOOLS"
+            || listing.partition_type != BASIC_DATA_GUID
+            || listing.files.len() != 4
+            || listing.directories.len() != 3
+            || !["ODTOOLS", "ODTOOLS/WINDOWS", "ODTOOLS/WINDOWS/X64"]
+                .iter()
+                .all(|p| listing.directories.iter().any(|d| d == p))
+        {
+            return Err(Refusal::new(Outcome::Corrupt, "tools_inventory"));
+        }
+        for file in &listing.files {
+            let content = file
+                .read_to_vec(destination)
+                .map_err(|e| plan_refusal(&e))?;
+            if file.path == TOOLS_MANIFEST {
+                if content != guest {
+                    return Err(Refusal::new(Outcome::Corrupt, "tools_manifest_mismatch"));
+                }
+            } else if let Some((_, _, digest)) =
+                entries.iter().find(|(path, _, _)| *path == file.path)
+            {
+                if Digest32::from(Sha256::digest(&content)) != *digest {
+                    return Err(Refusal::new(Outcome::Corrupt, "tools_hash_mismatch"));
+                }
+            } else {
+                return Err(Refusal::new(Outcome::Corrupt, "tools_inventory"));
+            }
+        }
+        Ok(())
+    })?;
+    let mut lines = Lines::new("make-tools-disk");
+    lines
+        .put("outcome", "ok")
+        .put("reason", "ok")
+        .put("logical_size", plan.disk_bytes())
+        .put("files", plan.file_count())
+        .put("volume_label", "ODTOOLS")
+        .put(
+            "output_sha256",
+            hex(&written.output_sha256.unwrap_or_default()),
+        )
         .put("verified", true)
         .put("file_durable", true)
         .put("published", true)

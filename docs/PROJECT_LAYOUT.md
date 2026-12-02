@@ -69,7 +69,7 @@ memory forms. S2-37be добавил CVTSD2SS: обновляется тольк
 | Host headless runner | `tools/runner/src/` |
 | Физический x86 oracle runner | `tools/x86-runner/src/` |
 | Host-side KVM-раннер (S4-34a, Linux, C) | `tools/kvm-runner/` |
-| Работа с дисковыми образами как инструмент | `tools/image-tool/src/` |
+| Работа с дисковыми образами как инструмент | `tools/image-tool/src/`; offline-команда доставки гостевых инструментов — [`tools/image-tool/README.md`](../tools/image-tool/README.md) |
 | Сборочная orchestration и генерация | `tools/build/` |
 | Запуск и обработка benchmarks | `tools/bench/` |
 | Межкомпонентные CPU/system/compat сценарии | `tests/cpu/`, `tests/system/`, `tests/compat/` |
