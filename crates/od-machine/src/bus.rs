@@ -1198,7 +1198,7 @@ const NVME_PCI_WINDOW: crate::page_walk::MmioWindow = (
     crate::nvme::NVME_PCI_BAR_BASE,
     crate::nvme::NVME_PCI_BAR_BYTES,
 );
-const SET_STEP_NVME_WINDOWS: [crate::page_walk::MmioWindow; 2] = [ECAM_WINDOW, NVME_PCI_WINDOW];
+#[cfg(test)]
 const SET_STEP_APIC_NVME_WINDOWS: [crate::page_walk::MmioWindow; 4] = [
     SET_STEP_APIC_WINDOWS[0],
     SET_STEP_APIC_WINDOWS[1],
@@ -1515,11 +1515,11 @@ impl MachineBus {
     /// S4-38L8d: let the set loop reach the Local APIC and IOAPIC windows (off by default). Only the
     /// APIC profile of the Linux board turns it on.
     pub(crate) fn enable_apic_mmio_windows(&mut self) {
-        self.set_step_windows = if self.set_step_windows.contains(&NVME_PCI_WINDOW) {
-            SET_STEP_APIC_NVME_WINDOWS.to_vec()
-        } else {
-            SET_STEP_APIC_WINDOWS.to_vec()
-        };
+        for (index, window) in SET_STEP_APIC_WINDOWS.iter().enumerate().skip(1) {
+            if !self.set_step_windows.contains(window) {
+                self.set_step_windows.insert(index, *window);
+            }
+        }
     }
 
     /// S7-31c (ADR-0013 variant (b)): let the set loop reach the firmware device apertures (NVRAM,
@@ -1593,11 +1593,13 @@ impl MachineBus {
     }
 
     pub(crate) fn enable_nvme_pci_mmio_window(&mut self) {
-        self.set_step_windows = if self.set_step_windows.contains(&SET_STEP_APIC_WINDOWS[1]) {
-            SET_STEP_APIC_NVME_WINDOWS.to_vec()
-        } else {
-            SET_STEP_NVME_WINDOWS.to_vec()
-        };
+        self.enable_nvme_pci_mmio_window_at(NVME_PCI_WINDOW);
+    }
+
+    pub(crate) fn enable_nvme_pci_mmio_window_at(&mut self, window: crate::page_walk::MmioWindow) {
+        if !self.set_step_windows.contains(&window) {
+            self.set_step_windows.push(window);
+        }
     }
 
     pub(crate) fn split_for_pio_step(&mut self) -> (&PhysicalMemory, MachineBusPortIo<'_>) {
@@ -3103,6 +3105,43 @@ mod tests {
             let exclusive_windows = bus.split_for_set_step_of_vcpu(0).1.windows().to_vec();
             assert_eq!(shared_windows, SET_STEP_APIC_NVME_WINDOWS);
             assert_eq!(exclusive_windows, shared_windows);
+        }
+    }
+
+    #[test]
+    fn extra_nvme_windows_survive_apic_enable_and_firmware_publication() {
+        for apic_first in [false, true] {
+            let (mut bus, _) = setup(false);
+            let extra = [
+                (0xfc04_0000, 0x4000),
+                (0xfc04_4000, 0x4000),
+                (0xfc04_8000, 0x4000),
+            ];
+            if apic_first {
+                bus.enable_apic_mmio_windows();
+            }
+            bus.enable_nvme_pci_mmio_window();
+            for window in extra {
+                bus.enable_nvme_pci_mmio_window_at(window);
+            }
+            if !apic_first {
+                bus.enable_apic_mmio_windows();
+            }
+            for window in extra {
+                bus.enable_nvme_pci_mmio_window_at(window);
+            }
+            bus.serve_firmware_set_windows(&[(0xff00_0000, 0x41000)]);
+            let windows = bus.split_for_set_step_of_vcpu(0).1.windows().to_vec();
+            assert_eq!(windows, bus.split_for_set_step_shared(0).1.windows());
+            assert!(
+                SET_STEP_APIC_NVME_WINDOWS
+                    .iter()
+                    .all(|window| windows.contains(window))
+            );
+            for window in extra {
+                assert_eq!(windows.iter().filter(|&&w| w == window).count(), 1);
+            }
+            assert!(windows.contains(&(0xff00_0000, 0x41000)));
         }
     }
 
