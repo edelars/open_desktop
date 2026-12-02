@@ -259,6 +259,8 @@ final class ControlV2ConnectionFailureXCTests: XCTestCase {
             .stateChanged(from: 1, to: 2, reason: 1),
             .ack(ControlV2Ack(ackedKind: ControlV2Kind.start.rawValue, state: 2)),
         ])
+        // A live session publishes its initial agent snapshot, even before a guest HELLO (§6.10).
+        XCTAssertEqual(try responses(1, from: reader), [.agentCapabilities(0)])
         Darwin.close(controlHostFD)
         controlHostFD = -1
         XCTAssertNil(try reader.nextFrame(deadlineNs: DispatchTime.now().uptimeNanoseconds + 1_000_000_000),
