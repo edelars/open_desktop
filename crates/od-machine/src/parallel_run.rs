@@ -1893,6 +1893,21 @@ mod tests {
     const NVME_IDENTIFY_BUFFER: u64 = 0x30_2000;
     const NVME_IDENTIFY_CID: u32 = 0x51;
 
+    #[test]
+    fn test_only_two_nvme_board_supplies_both_controllers_to_threads() {
+        let first = crate::NvmeConfig::default();
+        let mut second = first.clone();
+        second.serial[0] = b'X';
+        second.subsystem_uuid[0] ^= 1;
+        second.namespace_uuid[0] ^= 1;
+        let mut board = crate::firmware_board::test_parallel_two_nvme_board([first, second])
+            .expect("test board assembles");
+        board.set_execution_mode(ExecutionMode::Parallel);
+        let parts = board.thread_parts().expect("test board splits");
+        assert_eq!(parts.vcpus.len(), 2);
+        assert_eq!(parts.nvme.len(), 2);
+    }
+
     fn nvme_identify_board() -> (LoadedFirmwareBoard, u64, u64) {
         use crate::{AccessWidth, NvmeConfig, PCI_ECAM_DESCRIPTOR, host_parallel_board_with_nvme};
 

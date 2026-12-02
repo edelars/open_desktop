@@ -5362,6 +5362,31 @@ pub(crate) fn assemble_board(
     )
 }
 
+/// Host-only test board used to exercise the parallel path with two PCI controllers.
+/// It deliberately bypasses only the production assembly guard, never ROM validation.
+#[cfg(test)]
+pub(crate) fn test_parallel_two_nvme_board(
+    nvme: [NvmeConfig; 2],
+) -> Result<LoadedFirmwareBoard, FirmwareBoardError> {
+    let config = FirmwareBoardConfig {
+        vcpu_count: 2,
+        pci_ecam: true,
+        acpi_pm: true,
+        acpi_tables: true,
+        linux_profile: true,
+        nvme_pci: true,
+        nvme: nvme.into_iter().collect(),
+        ..FirmwareBoardConfig::default()
+    };
+    let layout = FirmwareLayout::for_config(&config, HANDOFF_MINOR_SECURE_BOOT)?;
+    let mut board =
+        assemble_board_with_layout(&config, PciEcam::new(), None, None, layout, false, true)?
+            .into_linux_board(0x1000, 0x1000)?;
+    board.bus_mut().enable_apic_mmio_windows();
+    board.enable_clock_owner()?;
+    Ok(board)
+}
+
 /// Build each configured NVMe endpoint independently. The caller still refuses multi-controller
 /// boards until all execution paths can service them; this helper also handles the legacy one.
 fn bind_nvme_devices(
