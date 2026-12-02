@@ -54,6 +54,17 @@ public:
         started_ = false;
         ready_ = false;
     }
+    // Request cancellation and report terminal completion without waiting. The
+    // caller must retain this object and the pipe while this returns false.
+    bool cancel_and_poll(HANDLE pipe) {
+        if (started_ && !ready_) {
+            CancelIoEx(pipe, &operation_);
+            if (GetOverlappedResult(pipe, &operation_, &transferred_, FALSE)) ready_ = true;
+            else if (GetLastError() == ERROR_IO_INCOMPLETE) return false;
+            else started_ = false;
+        }
+        return true;
+    }
     void close(HANDLE pipe) {
         if (started_ && !ready_) {
             CancelIoEx(pipe, &operation_);

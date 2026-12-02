@@ -2,15 +2,16 @@
 
 #include <windows.h>
 
-#include "win32_clipboard_pipe_read_ahead.h"
 
 #include <cstdint>
 #include <span>
 #include <vector>
 
+struct ClipboardServerContext;
 // Single-threaded owner. stop_event is a borrowed manual-reset event which must
-// remain valid for the duration of each call. A non-successful I/O closes the
-// connection; callers must discard their per-connection protocol state.
+// remain valid for the duration of each call. A non-successful I/O logically
+// detaches the connection; outstanding I/O may retain it in quarantine.
+// Callers must discard their per-connection protocol state.
 class Win32ClipboardPipeServer {
 public:
     enum class Result { ok, timeout, stopped, error };
@@ -19,11 +20,7 @@ public:
     Win32ClipboardPipeServer(const Win32ClipboardPipeServer&) = delete;
     Win32ClipboardPipeServer& operator=(const Win32ClipboardPipeServer&) = delete;
 
-    // timeout_ms (capped at 2 seconds) bounds the initial I/O wait only.
-    // Cancellation is asynchronous, so draining the operation safely can make
-    // the total call exceed that bound. This provisional transport does not
-    // yet guarantee the protocol's strict two-second expiry; that needs a
-    // measured and designed cancellation strategy.
+    // timeout_ms is capped at two seconds; cancelled I/O may remain quarantined.
     // Creates the sole pipe instance and waits for a client.
     Result accept(HANDLE stop_event, DWORD timeout_ms);
     Result read(HANDLE stop_event, DWORD timeout_ms, std::vector<std::uint8_t>& record);
@@ -35,7 +32,6 @@ public:
     void close();
 
 private:
-    HANDLE pipe_{INVALID_HANDLE_VALUE};
-    Win32ClipboardPipeReadAhead read_ahead_{};
+    ClipboardServerContext* context_{};
     DWORD client_session_{0xffffffffUL};
 };
