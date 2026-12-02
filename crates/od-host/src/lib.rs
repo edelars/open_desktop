@@ -28,6 +28,9 @@ pub mod paged_host_loop;
 pub mod persistent_nvme;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod process_clock;
+#[cfg(target_os = "macos")]
+#[allow(dead_code)] // Internal preparation for the product session; no C admission yet.
+mod product_session_worker;
 #[cfg(all(unix, test))]
 mod raw_file_tests;
 pub mod session;

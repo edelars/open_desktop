@@ -252,6 +252,13 @@ impl ToolsDiskSnapshot {
     }
 
     #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn registry_test_sized_snapshot(size: usize) -> Self {
+        Self {
+            bytes: vec![0; size].into_boxed_slice(),
+        }
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn registry_test_address(&self) -> *const u8 {
         self.bytes.as_ptr()
     }

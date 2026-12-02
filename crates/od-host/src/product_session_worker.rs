@@ -1,0 +1,231 @@
+//! Private owner-thread preparation for a future product session. No C ABI is exposed here.
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::thread::{self, JoinHandle};
+
+use od_machine::{
+    FirmwareBoardConfig, FirmwareBoardError, FirmwareUnifiedExecutor, FirmwareUnifiedQuantum,
+    FirmwareUnifiedStop, NvmeAttachError, NvmeConfig, load_firmware_image,
+};
+
+use crate::tools_media_abi_v1::MediaTransfer;
+
+#[derive(Debug)]
+pub(crate) enum CreateError {
+    InvalidToolsSize,
+    Board(FirmwareBoardError),
+    Attach(NvmeAttachError),
+    Worker,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum RunError {
+    InvalidBudget,
+    WorkerUnavailable,
+}
+
+enum Command {
+    Run(u64, SyncSender<FirmwareUnifiedQuantum>),
+    Destroy,
+}
+
+type SetupResult = Result<FirmwareUnifiedStop, (CreateError, Option<MediaTransfer>)>;
+
+/// The machine and executor never leave their owner thread. This is not yet a session registry.
+pub(crate) struct Worker {
+    commands: SyncSender<Command>,
+    stop: FirmwareUnifiedStop,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Worker {
+    pub(crate) fn create(
+        firmware: Vec<u8>,
+        ram_bytes: u64,
+        rtc_base_unix_seconds: u64,
+        media: Option<MediaTransfer>,
+    ) -> Result<Self, CreateError> {
+        if let Some(media) = &media {
+            let len = media.byte_len();
+            if !(1024 * 1024..=128 * 1024 * 1024).contains(&len) || len % 512 != 0 {
+                return Err(CreateError::InvalidToolsSize);
+            }
+        }
+        let (commands, command_rx) = mpsc::sync_channel(0);
+        let (ready_tx, ready_rx) = mpsc::sync_channel(0);
+        let thread = thread::Builder::new()
+            .name("od-product-session".into())
+            .spawn(move || {
+                owner(
+                    firmware,
+                    ram_bytes,
+                    rtc_base_unix_seconds,
+                    media,
+                    ready_tx,
+                    command_rx,
+                )
+            })
+            .map_err(|_| CreateError::Worker)?;
+        match ready_rx.recv() {
+            Ok(Ok(stop)) => Ok(Self {
+                commands,
+                stop,
+                thread: Some(thread),
+            }),
+            Ok(Err((error, media))) => {
+                thread.join().expect("product worker panicked during setup");
+                drop(media);
+                Err(error)
+            }
+            Err(_) => {
+                thread.join().expect("product worker panicked during setup");
+                Err(CreateError::Worker)
+            }
+        }
+    }
+
+    pub(crate) fn request_stop(&self) {
+        self.stop.request();
+    }
+
+    pub(crate) fn run(&self, budget: u64) -> Result<FirmwareUnifiedQuantum, RunError> {
+        if !(1..=65_536).contains(&budget) {
+            return Err(RunError::InvalidBudget);
+        }
+        let (tx, rx) = mpsc::sync_channel(0);
+        self.commands
+            .send(Command::Run(budget, tx))
+            .map_err(|_| RunError::WorkerUnavailable)?;
+        rx.recv().map_err(|_| RunError::WorkerUnavailable)
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.commands.send(Command::Destroy);
+        if let Some(thread) = self.thread.take() {
+            thread.join().expect("product worker panicked");
+        }
+    }
+}
+
+fn owner(
+    firmware: Vec<u8>,
+    ram_bytes: u64,
+    rtc: u64,
+    media: Option<MediaTransfer>,
+    ready: SyncSender<SetupResult>,
+    commands: Receiver<Command>,
+) {
+    let tools_nvme_empty = media.as_ref().map(|media| {
+        let mut identity = NvmeConfig::default();
+        identity.namespace_sectors = media.byte_len() / 512;
+        identity.serial[0] = b'T';
+        identity.namespace_uuid[0] ^= 1;
+        identity.subsystem_uuid[0] ^= 1;
+        identity
+    });
+    let config = FirmwareBoardConfig {
+        ram_bytes,
+        rtc_base_unix_seconds: Some(rtc),
+        nvme_pci: tools_nvme_empty.is_some(),
+        tools_nvme_empty,
+        pci_ecam: true,
+        acpi_pm: true,
+        acpi_tables: true,
+        linux_profile: true,
+        ..FirmwareBoardConfig::default()
+    };
+    let board = match load_firmware_image(&firmware, &config) {
+        Ok(board) => board,
+        Err(error) => {
+            let _ = ready.send(Err((CreateError::Board(error), media)));
+            return;
+        }
+    };
+    let executor = FirmwareUnifiedExecutor::new(board);
+    let mut executor = match executor {
+        Ok(executor) => executor,
+        Err(error) => {
+            let _ = ready.send(Err((CreateError::Board(error), media)));
+            return;
+        }
+    };
+    if let Some(media) = media {
+        let handle = executor
+            .board()
+            .tools_nvme()
+            .expect("configured tools endpoint");
+        if let Err((error, media)) = media.try_attach(&handle) {
+            drop(handle);
+            drop(executor);
+            let _ = ready.send(Err((CreateError::Attach(error), Some(media))));
+            return;
+        }
+    }
+    if ready.send(Ok(executor.stop_handle())).is_err() {
+        return;
+    }
+    while let Ok(command) = commands.recv() {
+        match command {
+            Command::Run(budget, reply) => {
+                let _ = reply.send(executor.run_quantum(budget));
+            }
+            Command::Destroy => break,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use od_machine::{FirmwareRunReport, PagedProbeExit};
+
+    pub(crate) fn image() -> Vec<u8> {
+        let mut image = vec![0u8; 4 * 1024 * 1024];
+        image[..8].copy_from_slice(b"ODFWIMG1");
+        image[8..12].copy_from_slice(&1u32.to_le_bytes());
+        image[12..16].copy_from_slice(&64u32.to_le_bytes());
+        image[16..24].copy_from_slice(&(4 * 1024 * 1024u64).to_le_bytes());
+        image[24..32].copy_from_slice(&0x20_0000u64.to_le_bytes());
+        image[32..40].copy_from_slice(&64u64.to_le_bytes());
+        image[40..42].copy_from_slice(&1u16.to_le_bytes());
+        image[42..44].copy_from_slice(&17u16.to_le_bytes());
+        image[64..66].copy_from_slice(&[0x90, 0xf4]);
+        let mut crc = !0u32;
+        for &byte in &image {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(crc & 1));
+            }
+        }
+        image[48..52].copy_from_slice(&(!crc).to_le_bytes());
+        image
+    }
+
+    #[test]
+    fn worker_executes_only_on_command_and_preserves_state() {
+        let worker = Worker::create(image(), 128 * 1024 * 1024, 0, None).unwrap();
+        assert!(matches!(
+            worker.run(1),
+            Ok(FirmwareUnifiedQuantum::Run(FirmwareRunReport {
+                exit: PagedProbeExit::BudgetExhausted,
+                retired: 1,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            worker.run(1),
+            Ok(FirmwareUnifiedQuantum::Run(FirmwareRunReport {
+                exit: PagedProbeExit::Halted,
+                ..
+            }))
+        ));
+        drop(worker);
+        let worker = Worker::create(image(), 128 * 1024 * 1024, 0, None).unwrap();
+        worker.request_stop();
+        assert!(matches!(
+            worker.run(1),
+            Ok(FirmwareUnifiedQuantum::HostStopped { retired: 0 })
+        ));
+    }
+}

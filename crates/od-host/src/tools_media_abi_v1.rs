@@ -98,6 +98,12 @@ pub(crate) struct MediaTransfer {
 
 #[allow(dead_code)]
 impl MediaTransfer {
+    pub(crate) fn byte_len(&self) -> u64 {
+        self.snapshot
+            .as_ref()
+            .expect("transfer snapshot missing")
+            .byte_len()
+    }
     pub(crate) fn reserve(token: u64) -> Result<Self, u32> {
         let mut registry = REGISTRY.lock().expect("tools media registry poisoned");
         match &registry.slot {
@@ -118,9 +124,17 @@ impl MediaTransfer {
 
     /// Attach is the irreversible commit. All remaining fallible setup must precede it.
     pub(crate) fn attach(
-        mut self,
+        self,
         handle: &od_machine::NvmeHandle,
     ) -> Result<(), od_machine::NvmeAttachError> {
+        self.try_attach(handle).map_err(|(error, _transfer)| error)
+    }
+
+    /// Return the reservation on refusal so the worker can drop the temporary board first.
+    pub(crate) fn try_attach(
+        mut self,
+        handle: &od_machine::NvmeHandle,
+    ) -> Result<(), (od_machine::NvmeAttachError, Self)> {
         // Holding the mutex across the ownership move poisons the registry on panic;
         // a lost snapshot must never look like a safely recoverable refusal.
         let mut registry = REGISTRY.lock().expect("tools media registry poisoned");
@@ -134,7 +148,7 @@ impl MediaTransfer {
             Err((error, snapshot)) => {
                 self.snapshot = Some(snapshot);
                 drop(registry);
-                Err(error)
+                Err((error, self))
             }
         }
     }
@@ -299,6 +313,33 @@ mod tests {
             installer_sha256: [0; 32],
             reserved1: [0; 8],
         }
+    }
+
+    #[test]
+    fn worker_restores_original_media_on_bad_firmware_and_consumes_on_success() {
+        use crate::product_session_worker::{Worker, tests::image};
+        let _test_registry = TEST_REGISTRY.lock().unwrap();
+        let snapshot = ToolsDiskSnapshot::registry_test_sized_snapshot(1024 * 1024);
+        let address = snapshot.registry_test_address();
+        let token = Reservation::acquire().unwrap().publish(snapshot).unwrap();
+        let media = MediaTransfer::reserve(token).unwrap();
+        assert!(
+            Worker::create(vec![0; 4 * 1024 * 1024], 128 * 1024 * 1024, 0, Some(media)).is_err()
+        );
+        {
+            let registry = REGISTRY.lock().unwrap();
+            match &registry.slot {
+                Slot::Ready(t, restored) => {
+                    assert_eq!(*t, token);
+                    assert_eq!(restored.registry_test_address(), address);
+                }
+                _ => panic!("snapshot was not restored"),
+            }
+        }
+        let media = MediaTransfer::reserve(token).unwrap();
+        let worker = Worker::create(image(), 128 * 1024 * 1024, 0, Some(media)).unwrap();
+        assert!(matches!(REGISTRY.lock().unwrap().slot, Slot::Empty));
+        drop(worker);
     }
 
     #[test]
