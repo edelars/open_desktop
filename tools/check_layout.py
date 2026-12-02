@@ -73,7 +73,13 @@ def check():
             errors.append(f"Missing root file: {name}")
 
     components = {PurePosixPath(path).parts[0] for path in directories}
-    allowed_directories = components | set(allowed_root_directories) | {".git", "target", "build", "dist"}
+    allowed_directories = components | set(allowed_root_directories) | {
+        ".git",
+        ".build",
+        "target",
+        "build",
+        "dist",
+    }
     for path in sorted(ROOT.iterdir()):
         if path.is_dir() and path.name not in allowed_directories:
             errors.append(f"Unmapped root directory: {path.name}")
