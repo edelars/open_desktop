@@ -270,6 +270,7 @@ struct Machine {
     /// S7-32: the FP member of the set and its state (the board's Windows set has it); `None`:
     /// the set has no FP member.
     fp: Option<GuestFpState>,
+    fp_sse_declared: bool,
     /// ADR-0023 slice C5a: the set has the user-mode member (the CPL3 entry), see
     /// [`Machine::user`].
     user: bool,
@@ -580,6 +581,7 @@ impl Machine {
             }),
             device_accesses,
             fp: None,
+            fp_sse_declared: false,
             user: false,
             msrs: None,
             lapic: None,
@@ -753,6 +755,7 @@ const FP_CPUID: od_isa::cpuid::CpuidProfile = od_isa::cpuid::CpuidProfile::X8664
 /// C5a), with `msrs` the SYSCALL member and its cells (slice C5b).
 fn with_set<R>(
     fp: Option<&RefCell<GuestFpState>>,
+    fp_sse_declared: bool,
     user: bool,
     msrs: Option<&MsrCells>,
     cr8: Option<&std::cell::Cell<u8>>,
@@ -771,7 +774,13 @@ fn with_set<R>(
         .with_rdtsc()
         .with_popf_cpl0();
     let set = match fp {
-        Some(cell) => set.with_cpuid(&FP_CPUID).with_fp_state(cell),
+        Some(cell) => set
+            .with_cpuid(if fp_sse_declared {
+                &od_isa::cpuid::CpuidProfile::X8664V1Stage4AExt2
+            } else {
+                &FP_CPUID
+            })
+            .with_fp_state(cell),
         None => set,
     };
     let set = if user { set.with_user_mode() } else { set };
@@ -845,33 +854,40 @@ fn run_reference(machine: &mut Machine, budget: u64) -> PagedCpl0SetReport {
     let cell = std::cell::Cell::new(0);
     let link = cr8_link(machine, &cell);
     let cr8 = link.as_ref().map(|_| &cell);
-    let report = with_set(fp.as_ref(), machine.user, msrs.as_ref(), cr8, |set| {
-        let mut source = || {
-            tsc += 1000;
-            tsc
-        };
-        crate::paged_memory_adapter::run_cpl0_set_paged_2m_ram_with_cpuid_boundary(
-            &mut machine.state,
-            &mut machine.bus,
-            machine.cr3,
-            machine.efer,
-            context(),
-            budget,
-            machine.defined,
-            set,
-            Some(&mut source),
-            || false,
-            |_| {},
-            false,
-            false,
-            irq_hook(
-                &mut machine.irq,
-                &mut machine.lapic,
-                link.as_ref(),
-                &machine.device_accesses,
-            ),
-        )
-    });
+    let report = with_set(
+        fp.as_ref(),
+        machine.fp_sse_declared,
+        machine.user,
+        msrs.as_ref(),
+        cr8,
+        |set| {
+            let mut source = || {
+                tsc += 1000;
+                tsc
+            };
+            crate::paged_memory_adapter::run_cpl0_set_paged_2m_ram_with_cpuid_boundary(
+                &mut machine.state,
+                &mut machine.bus,
+                machine.cr3,
+                machine.efer,
+                context(),
+                budget,
+                machine.defined,
+                set,
+                Some(&mut source),
+                || false,
+                |_| {},
+                false,
+                false,
+                irq_hook(
+                    &mut machine.irq,
+                    &mut machine.lapic,
+                    link.as_ref(),
+                    &machine.device_accesses,
+                ),
+            )
+        },
+    );
     // A CR8 write retired as the last instruction reaches the TPR after the call (the board).
     if let Some(link) = &link {
         link.flush();
@@ -911,39 +927,46 @@ fn run_turbo(machine: &mut Machine, engine: &mut TurboEngine, budget: u64) -> Pa
         })
     };
     let fast_quantum = machine.fast_quantum;
-    let mut report = with_set(fp.as_ref(), machine.user, msrs.as_ref(), cr8, |set| {
-        let mut source = || {
-            tsc += 1000;
-            tsc
-        };
-        crate::paged_memory_adapter::run_cpl0_set_paged_turbo(
-            &mut machine.state,
-            &mut machine.bus,
-            machine.cr3,
-            machine.efer,
-            context(),
-            budget,
-            machine.defined,
-            set,
-            Some(&mut source),
-            || false,
-            |_| {},
-            irq_hook(
-                &mut machine.irq,
-                &mut machine.lapic,
-                link.as_ref(),
-                &machine.device_accesses,
-            ),
-            super::TurboHook {
-                engine,
-                tick: None,
-                fast_quantum: if fast_quantum { Some(&mut fast) } else { None },
-                native_stop: None,
-                kick_peer: None,
-            },
-            None,
-        )
-    });
+    let mut report = with_set(
+        fp.as_ref(),
+        machine.fp_sse_declared,
+        machine.user,
+        msrs.as_ref(),
+        cr8,
+        |set| {
+            let mut source = || {
+                tsc += 1000;
+                tsc
+            };
+            crate::paged_memory_adapter::run_cpl0_set_paged_turbo(
+                &mut machine.state,
+                &mut machine.bus,
+                machine.cr3,
+                machine.efer,
+                context(),
+                budget,
+                machine.defined,
+                set,
+                Some(&mut source),
+                || false,
+                |_| {},
+                irq_hook(
+                    &mut machine.irq,
+                    &mut machine.lapic,
+                    link.as_ref(),
+                    &machine.device_accesses,
+                ),
+                super::TurboHook {
+                    engine,
+                    tick: None,
+                    fast_quantum: if fast_quantum { Some(&mut fast) } else { None },
+                    native_stop: None,
+                    kick_peer: None,
+                },
+                None,
+            )
+        },
+    );
     // The report counts the instructions of the last quantum.
     report.instructions_executed += used;
     // A CR8 write retired as the last instruction reaches the TPR after the call (the board).
@@ -979,6 +1002,7 @@ fn scalar_helper_env<'a>(
         tick: None,
         tsc_next: None,
         fp: None,
+        fp_sse_declared: false,
         mmio: None,
         cr8: None,
         native_stop: None,
@@ -7264,6 +7288,7 @@ fn rdtsc_helper_does_not_extend_a_stopped_run() {
         tick: None,
         tsc_next: None,
         fp: None,
+        fp_sse_declared: false,
         mmio: None,
         cr8: None,
         native_stop: Some(&stop),
@@ -9624,5 +9649,533 @@ fn j2d_segment_reads_on_watched_pages_preserve_tracking() {
         assert_eq!(out.retired, 1, "{name}");
         assert_eq!(out.stats.retired, 1, "{name}: {:?}", out.stats);
         assert_eq!(out.stats.general_steps, 0, "{name}: {:?}", out.stats);
+    }
+}
+
+#[test]
+fn j2d_d2_mxcsr_load_store_use_live_fp_state() {
+    let cases: &[(&str, &[u8], bool, bool)] = &[
+        ("ld", &[0x0f, 0xae, 0x12], true, false),
+        ("st", &[0x0f, 0xae, 0x1a], false, false),
+        (
+            "gs ld",
+            &[0x65, 0x0f, 0xae, 0x14, 0x25, 0, 0, 0, 0],
+            true,
+            true,
+        ),
+        (
+            "gs st",
+            &[0x65, 0x0f, 0xae, 0x1c, 0x25, 0, 0, 0, 0],
+            false,
+            true,
+        ),
+    ];
+    for &(name, code, load, gs) in cases {
+        for user in [false, true] {
+            let prepare = |machine: &mut Machine| {
+                machine.code(CODE, code);
+                machine.sse(17);
+                machine.fp_sse_declared = true;
+                machine.state.rflags |= CF | PF | AF | ZF | SF | OF;
+                machine.fp.as_mut().unwrap().x87.control_word = 0x027f;
+                machine.state.gpr[Register::Rdx as usize] = DATA_PTR;
+                put_qword(
+                    &machine.bus,
+                    if gs { GS_BASE } else { DATA_PTR },
+                    0xdead_beef_0000_1f80,
+                );
+            };
+            let between = |machine: &mut Machine, call: usize| {
+                machine.state.rip = CODE;
+                let value = if call % 2 == 0 { 0x1f80 } else { 0x3f80 };
+                if load {
+                    put_qword(&machine.bus, if gs { GS_BASE } else { DATA_PTR }, value);
+                } else {
+                    machine.fp.as_mut().unwrap().sse.mxcsr = value as u32;
+                }
+            };
+            let case = Case::new(format!("{name} user={user}"), 17, &prepare)
+                .program(code)
+                .budget(1)
+                .calls(4)
+                .between(&between)
+                .fresh();
+            let out = if user {
+                case.user().check()
+            } else {
+                case.check()
+            };
+            assert_eq!(out.retired, 4, "{name} user={user}");
+            assert_eq!(out.stats.retired, 4, "{name} user={user}: {:?}", out.stats);
+            assert_eq!(
+                out.stats.general_steps, 0,
+                "{name} user={user}: {:?}",
+                out.stats
+            );
+            assert_eq!(
+                out.stats.compiled_blocks, 1,
+                "{name} user={user}: {:?}",
+                out.stats
+            );
+            assert_eq!(out.state.rip, CODE + code.len() as u64);
+            if !load {
+                assert_eq!(
+                    get_qword(&out.turbo.bus, if gs { GS_BASE } else { DATA_PTR }) >> 32,
+                    0xdead_beef,
+                    "{name}: store width"
+                );
+            }
+            if user {
+                assert_eq!(out.stats.cpl3_retired, 4);
+            }
+        }
+    }
+}
+
+#[test]
+fn j2d_d2_cpuid_sse_gate_differs_for_load_and_store() {
+    for (name, code, load) in [
+        ("load", &[0x0f, 0xae, 0x12][..], true),
+        ("store", &[0x0f, 0xae, 0x1a][..], false),
+    ] {
+        let prepare = |machine: &mut Machine| {
+            machine.code(CODE, code);
+            machine.sse(7);
+            machine.fp_sse_declared = false;
+            machine.state.gpr[Register::Rdx as usize] = DATA_PTR;
+            put_qword(&machine.bus, DATA_PTR, 0x1f80);
+        };
+        let out = Case::new(name, 7, &prepare)
+            .program(code)
+            .budget(1)
+            .calls(1)
+            .fresh()
+            .check();
+        if load {
+            assert_eq!(out.retired, 0, "{name}: {:?}", out.report);
+            assert_eq!(out.stats.retired, 0, "{:?}", out.stats);
+            assert!(out.stats.general_steps > 0, "{:?}", out.stats);
+        } else {
+            assert_eq!(out.retired, 1, "{name}: {:?}", out.report);
+            assert_eq!(out.stats.retired, 1, "{:?}", out.stats);
+            assert_eq!(out.stats.general_steps, 0, "{:?}", out.stats);
+        }
+    }
+}
+
+#[test]
+fn j2d_d2_reserved_mxcsr_bits_fault_without_fp_commit() {
+    let code = [0x0f, 0xae, 0x12];
+    for bit in std::iter::once(6).chain(16..32) {
+        let prepare = |machine: &mut Machine| {
+            machine.code(CODE, &code);
+            machine.sse(37);
+            machine.fp_sse_declared = true;
+            machine.state.gpr[Register::Rdx as usize] = DATA_PTR;
+            machine.state.rflags |= CF | PF | AF | ZF | SF | OF;
+            put_qword(&machine.bus, DATA_PTR, u64::from(0x1f80u32 | (1u32 << bit)));
+        };
+        let out = Case::new(format!("reserved MXCSR bit {bit}"), 7, &prepare)
+            .program(&code)
+            .budget(1)
+            .calls(1)
+            .fresh()
+            .check();
+        assert_eq!(out.retired, 0, "bit {bit}: {:?}", out.report);
+        assert_eq!(
+            out.turbo.fp.as_ref().unwrap().sse.mxcsr,
+            0x1f80,
+            "bit {bit}"
+        );
+        assert_eq!(out.state.rip, CODE, "bit {bit}");
+        assert!(
+            out.stats.compiled_instructions > 0,
+            "bit {bit}: {:?}",
+            out.stats
+        );
+    }
+}
+
+#[test]
+fn j2d_d2_mxcsr_faults_and_gates_match_the_general_step() {
+    for (name, code, load) in [
+        ("load", &[0x0f, 0xae, 0x12][..], true),
+        ("store", &[0x0f, 0xae, 0x1a][..], false),
+        (
+            "gs load",
+            &[0x65, 0x0f, 0xae, 0x14, 0x25, 0, 0, 0, 0][..],
+            true,
+        ),
+        (
+            "gs store",
+            &[0x65, 0x0f, 0xae, 0x1c, 0x25, 0, 0, 0, 0][..],
+            false,
+        ),
+    ] {
+        for user in [false, true] {
+            for (label, address) in [
+                ("unmapped", UNMAPPED),
+                ("noncanonical", 0x0000_8000_0000_0000),
+                ("cross-fault", DATA + DATA_PAGES * 0x1000 - 2),
+                ("supervisor", SUPERVISOR),
+            ] {
+                if !user && label == "supervisor" {
+                    continue;
+                }
+                let prepare = |machine: &mut Machine| {
+                    machine.code(CODE, code);
+                    machine.sse(37);
+                    machine.fp_sse_declared = true;
+                    machine.state.idtr = None;
+                    machine.state.gpr[Register::Rdx as usize] = address;
+                    machine.state.gs_base = address;
+                };
+                let case = Case::new(format!("{name} {label} user={user}"), 7, &prepare)
+                    .program(code)
+                    .budget(1)
+                    .calls(1)
+                    .fresh();
+                let out = if user {
+                    case.user().check()
+                } else {
+                    case.check()
+                };
+                assert_eq!(out.retired, 0, "{name} {label}: {:?}", out.report);
+                assert_eq!(out.turbo.fp.as_ref().unwrap().sse.mxcsr, 0x1f80);
+                assert!(
+                    out.stats.compiled_instructions > 0,
+                    "{name}: {:?}",
+                    out.stats
+                );
+                if load {
+                    assert_eq!(out.state.rip, CODE);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn j2d_d2_mxcsr_controls_and_alignment_use_general_faults() {
+    for (name, code) in [
+        ("load", &[0x0f, 0xae, 0x12][..]),
+        ("store", &[0x0f, 0xae, 0x1a][..]),
+    ] {
+        for user in [false, true] {
+            for gate in ["no-fp", "em", "ts", "osfxsr", "alignment"] {
+                if gate == "alignment" && !user {
+                    continue;
+                }
+                let prepare = |machine: &mut Machine| {
+                    machine.code(CODE, code);
+                    machine.sse(37);
+                    machine.fp_sse_declared = true;
+                    machine.state.idtr = None;
+                    // A simultaneous missing page checks that the gate wins before memory.
+                    machine.state.gpr[Register::Rdx as usize] = if gate == "alignment" {
+                        DATA_PTR + 1
+                    } else {
+                        UNMAPPED
+                    };
+                    match gate {
+                        "no-fp" => machine.fp = None,
+                        "em" => machine.state.cr0 = machine.state.cr0.map(|x| x | (1 << 2)),
+                        "ts" => machine.state.cr0 = machine.state.cr0.map(|x| x | (1 << 3)),
+                        "osfxsr" => machine.state.cr4 = machine.state.cr4.map(|x| x & !CR4_OSFXSR),
+                        "alignment" => {
+                            machine.state.cr0 = machine.state.cr0.map(|x| x | (1 << 18));
+                            machine.state.rflags |= 1 << 18;
+                        }
+                        _ => unreachable!(),
+                    }
+                };
+                let case = Case::new(format!("{name} {gate} user={user}"), 7, &prepare)
+                    .program(code)
+                    .budget(1)
+                    .calls(1)
+                    .fresh();
+                let out = if user {
+                    case.user().check()
+                } else {
+                    case.check()
+                };
+                assert_eq!(
+                    out.retired, 0,
+                    "{name} {gate} user={user}: {:?}",
+                    out.report
+                );
+                assert_eq!(out.stats.retired, 0, "{name} {gate}: {:?}", out.stats);
+                assert!(
+                    out.stats.general_steps > 0,
+                    "{name} {gate}: {:?}",
+                    out.stats
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn j2d_d2_mxcsr_mmio_falls_back_before_one_device_effect() {
+    for (name, code, load, value) in [
+        ("load valid", &[0x0f, 0xae, 0x12][..], true, 0x1f80u32),
+        ("load invalid", &[0x0f, 0xae, 0x12][..], true, 0x1fc0u32),
+        ("store", &[0x0f, 0xae, 0x1a][..], false, 0x1f80u32),
+    ] {
+        let prepare = |machine: &mut Machine| {
+            machine.code(CODE, code);
+            machine.sse(7);
+            machine.fp_sse_declared = true;
+            machine.state.gpr[Register::Rdx as usize] = MMIO_LINEAR + 0x40;
+            machine.mmio.lock().unwrap().bytes[0x40..0x44].copy_from_slice(&value.to_le_bytes());
+        };
+        let out = Case::new(name, 7, &prepare)
+            .program(code)
+            .budget(1)
+            .calls(1)
+            .fresh()
+            .check();
+        let device = out.turbo.mmio.lock().unwrap();
+        assert_eq!(device.log.len(), 1, "{name}: {:?}", device.log);
+        assert_eq!(device.log[0].0, !load, "{name}");
+        assert_eq!(out.stats.retired, 0, "{name}: {:?}", out.stats);
+        assert!(out.stats.general_steps > 0, "{name}: {:?}", out.stats);
+    }
+}
+
+#[test]
+fn j2d_d2_mxcsr_cached_block_follows_current_vcpu_fp_cell() {
+    let code = [0x0f, 0xae, 0x1a]; // stmxcsr [rdx]
+    let mut reference = Machine::new(7);
+    let mut turbo = Machine::new(7);
+    for machine in [&mut reference, &mut turbo] {
+        machine.code(CODE, &code);
+        machine.sse(7);
+        machine.fp_sse_declared = true;
+        machine.state.gpr[Register::Rdx as usize] = DATA_PTR;
+    }
+    let mut ref_vcpus = [reference.fp.clone(), reference.fp.clone()];
+    let mut jit_vcpus = [turbo.fp.clone(), turbo.fp.clone()];
+    ref_vcpus[1].as_mut().unwrap().sse.mxcsr = 0x3f80;
+    jit_vcpus[1].as_mut().unwrap().sse.mxcsr = 0x3f80;
+    let mut engine = Engine::fresh(&turbo, super::MemoryOrder::Relaxed);
+    for vcpu in [0, 1, 0] {
+        reference.fp = ref_vcpus[vcpu].clone();
+        turbo.fp = jit_vcpus[vcpu].clone();
+        reference.state.rip = CODE;
+        turbo.state.rip = CODE;
+        let left = run_reference(&mut reference, 1);
+        let right = run_turbo(&mut turbo, engine.get(), 1);
+        assert_eq!(
+            difference(&reference, &turbo, &view(&left), &view(&right)),
+            None
+        );
+        carry(&mut reference, &left);
+        carry(&mut turbo, &right);
+        ref_vcpus[vcpu] = reference.fp.clone();
+        jit_vcpus[vcpu] = turbo.fp.clone();
+    }
+    assert_eq!(engine.get().stats.retired, 3);
+    assert_eq!(engine.get().stats.general_steps, 0);
+    assert_eq!(engine.get().stats.compiled_blocks, 1);
+}
+
+#[test]
+fn j2d_d2_address32_stays_on_the_general_path() {
+    let code = [0x67, 0x0f, 0xae, 0x1a]; // stmxcsr [edx]
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &code);
+        machine.sse(7);
+        machine.fp_sse_declared = true;
+        machine.state.gpr[Register::Rdx as usize] = 0x1_0000_0000 + DATA_PTR;
+    };
+    let out = Case::new("stmxcsr address32", 7, &prepare)
+        .program(&code)
+        .budget(1)
+        .calls(1)
+        .fresh()
+        .check();
+    assert_eq!(out.stats.retired, 0, "{:?}", out.stats);
+    assert!(out.stats.general_steps > 0, "{:?}", out.stats);
+}
+
+#[test]
+fn j2d_d2_mxcsr_store_tracks_code_and_table_writes() {
+    let code = [0x0f, 0xae, 0x1a];
+    for (name, address) in [("code", CODE + 0x100), ("page table", PT_WINDOW + 0xf00)] {
+        let prepare = |machine: &mut Machine| {
+            machine.code(CODE, &code);
+            machine.sse(7);
+            machine.fp_sse_declared = true;
+            machine.state.gpr[Register::Rdx as usize] = address;
+        };
+        let out = Case::new(name, 7, &prepare)
+            .program(&code)
+            .budget(1)
+            .calls(1)
+            .fresh()
+            .check();
+        assert_eq!(out.retired, 1, "{name}: {:?}", out.report);
+        assert!(
+            out.stats.compiled_instructions > 0,
+            "{name}: {:?}",
+            out.stats
+        );
+        assert_eq!(
+            get_qword(
+                &out.turbo.bus,
+                if name == "code" {
+                    address
+                } else {
+                    PT_A + 0xf00
+                }
+            ) as u32,
+            0x1f80
+        );
+    }
+}
+
+#[test]
+fn j2d_d2_cached_load_rechecks_cpuid_capability() {
+    let code = [0x0f, 0xae, 0x12];
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &code);
+        machine.sse(7);
+        machine.fp_sse_declared = true;
+        machine.state.gpr[Register::Rdx as usize] = DATA_PTR;
+        put_qword(&machine.bus, DATA_PTR, 0x3f80);
+    };
+    let between = |machine: &mut Machine, call: usize| {
+        machine.state.rip = CODE;
+        machine.fp_sse_declared = call % 2 == 0;
+        machine.fp.as_mut().unwrap().sse.mxcsr = 0x1f80;
+    };
+    let out = Case::new("cached load CPUID", 7, &prepare)
+        .program(&code)
+        .budget(1)
+        .calls(4)
+        .between(&between)
+        .fresh()
+        .check();
+    assert_eq!(out.retired, 2);
+    assert_eq!(out.stats.retired, 2, "{:?}", out.stats);
+    assert_eq!(out.stats.general_steps, 2, "{:?}", out.stats);
+    assert_eq!(out.stats.compiled_blocks, 1, "{:?}", out.stats);
+    assert_eq!(out.turbo.fp.unwrap().sse.mxcsr, 0x1f80);
+}
+
+#[test]
+fn j2d_d2_cpl3_reserved_bits_deliver_gp_without_retirement() {
+    let code = [0x0f, 0xae, 0x12];
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &code);
+        machine.sse(7);
+        machine.fp_sse_declared = true;
+        machine.state.gpr[Register::Rdx as usize] = DATA_PTR;
+        put_qword(&machine.bus, DATA_PTR, 0x1fc0);
+    };
+    let out = Case::new("user reserved MXCSR", 7, &prepare)
+        .program(&code)
+        .budget(1)
+        .calls(1)
+        .user()
+        .fresh()
+        .check();
+    assert_eq!(out.report.delivered.0, 1);
+    assert_eq!(out.report.delivered.2, 1);
+    assert_eq!(out.report.cpl3_retired, 0);
+    assert_eq!(
+        get_qword(&out.turbo.bus, out.state.gpr[Register::Rsp as usize] + 8),
+        CODE
+    );
+    assert_eq!(out.turbo.fp.unwrap().sse.mxcsr, 0x1f80);
+}
+
+#[test]
+fn j2d_d2_mxcsr_positive_tso() {
+    for code in [
+        &[0x0f, 0xae, 0x12][..],
+        &[0x0f, 0xae, 0x1a][..],
+        &[0x65, 0x0f, 0xae, 0x14, 0x25, 0, 0, 0, 0][..],
+        &[0x65, 0x0f, 0xae, 0x1c, 0x25, 0, 0, 0, 0][..],
+    ] {
+        let prepare = |machine: &mut Machine| {
+            machine.code(CODE, code);
+            machine.sse(7);
+            machine.fp_sse_declared = true;
+            machine.state.gpr[Register::Rdx as usize] = DATA_PTR;
+            put_qword(&machine.bus, DATA_PTR, 0x3f80);
+            put_qword(&machine.bus, GS_BASE, 0x3f80);
+        };
+        let out = Case::new("MXCSR TSO", 7, &prepare)
+            .program(code)
+            .memory_order(super::MemoryOrder::Tso)
+            .budget(1)
+            .calls(1)
+            .fresh()
+            .check();
+        assert_eq!(out.retired, 1);
+        assert_eq!(out.stats.retired, 1, "{:?}", out.stats);
+        assert_eq!(out.stats.general_steps, 0, "{:?}", out.stats);
+    }
+}
+
+#[test]
+fn j2d_d2_mxcsr_store_to_active_code_or_pte_invalidates_before_next_load() {
+    let store = [0x0f, 0xae, 0x1a];
+    for page_table in [false, true] {
+        let mut reference = Machine::new(7);
+        let mut turbo = Machine::new(7);
+        let target = CODE + 0x100;
+        let read = if page_table {
+            &[0x8b, 0x03][..]
+        } else {
+            &[0xb8, 0x11, 0x11, 0x11, 0x11][..]
+        };
+        for machine in [&mut reference, &mut turbo] {
+            machine.code(CODE, &store);
+            machine.code(target, read);
+            machine.sse(7);
+            machine.fp_sse_declared = true;
+            machine.state.rip = target;
+            machine.state.gpr[Register::Rbx as usize] = DATA_PTR + 0x80;
+            machine.state.gpr[Register::Rdx as usize] = if page_table {
+                PT_WINDOW + (DATA_PTR >> 12) * 8
+            } else {
+                target + 1
+            };
+            machine.fp.as_mut().unwrap().sse.mxcsr = if page_table { 0x4003 } else { 0x1f80 };
+        }
+        let mut engine = Engine::fresh(&turbo, super::MemoryOrder::Relaxed);
+        for rip in [target, CODE, target] {
+            reference.state.rip = rip;
+            turbo.state.rip = rip;
+            let left = run_reference(&mut reference, 1);
+            let right = run_turbo(&mut turbo, engine.get(), 1);
+            assert_eq!(
+                difference(&reference, &turbo, &view(&left), &view(&right)),
+                None,
+                "table={page_table} rip={rip:#x}"
+            );
+            carry(&mut reference, &left);
+            carry(&mut turbo, &right);
+        }
+        assert_eq!(
+            turbo.state.gpr[Register::Rax as usize],
+            if page_table { 0x10023 } else { 0x1f80 }
+        );
+        if page_table {
+            assert!(
+                engine.get().stats.leaf_drops + engine.get().stats.flushes > 0,
+                "{:?}",
+                engine.get().stats
+            );
+        } else {
+            assert!(
+                engine.get().stats.code_invalidations > 0,
+                "{:?}",
+                engine.get().stats
+            );
+        }
     }
 }

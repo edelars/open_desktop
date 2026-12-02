@@ -2545,6 +2545,12 @@ impl<'a> Cpl0ProfileSet<'a> {
         self.fp_state
     }
 
+    /// Whether the configured CPUID profile declares SSE, as required by LDMXCSR.
+    pub fn fp_sse_declared(&self) -> bool {
+        self.cpuid
+            .is_some_and(|profile| profile.query(1, 0).edx & FP_FEATURE_SSE != 0)
+    }
+
     /// S4-38L9e: admit the bare `INT3` (`CC`, no prefix, no REX) at CPL0 under Long64: the software
     /// breakpoint `#BP` (vector 3) is delivered through the IDT gate of vector 3 with the frame of
     /// the other IA-32e entries (SS, RSP, RFLAGS, CS and the address of the NEXT instruction, five
@@ -31636,9 +31642,7 @@ fn run_cpl0_profile_set_inner<M: GuestMemory>(
             mov_cr3: None,
             control_policy: Some(set.policy),
             fp_cpl0: set.fp_state,
-            fp_sse_declared: set
-                .cpuid
-                .is_some_and(|profile| profile.query(1, 0).edx & FP_FEATURE_SSE != 0),
+            fp_sse_declared: set.fp_sse_declared(),
             cpu_owned_cr3: set.cpu_owned_cr3.then_some(&cr3_effect),
             pio_u8: pio_cell
                 .as_ref()

@@ -1240,3 +1240,12 @@ tracked watch/A/D и fallback адресации 0x67. Они сравниваю
 результат Windows и не измерение cold JIT. Методика и сохранённые данные —
 [отчёт](../reports/S7-32-J2D-D1-FS-GS.md), открытая граница измерений —
 [ISSUE-748](../KNOWN_ISSUES.md#issue-748).
+
+## J2d-d2: MXCSR
+
+Тринадцать адресных дифференциальных тестов проверяют flat/GS `LDMXCSR` и
+`STMXCSR`, их разные условия CPUID, актуальное FP-состояние при смене vCPU,
+ошибки и приоритеты, CPL3/AM∧AC, reserved bits, TSO, ширину записи, code/PTE
+watch и однократность MMIO. Измерительный corpus отдельно сравнивает полное
+FP/RAM/report состояние с общим путём. Границы и данные — в
+[отчёте](../reports/S7-32-J2D-D2-MXCSR.md).

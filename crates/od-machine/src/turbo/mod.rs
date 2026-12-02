@@ -327,6 +327,10 @@ pub(crate) struct TurboCtx {
     pub watch_pending: usize, // 216
     /// The owning vCPU's scheduler stop byte, checked at generated lookup boundaries.
     pub stop: usize, // 224
+    /// Live MXCSR pointer, gated by the FP member and SSE control registers.
+    pub mxcsr: usize, // 232
+    /// As `mxcsr`, additionally gated by the CPUID SSE declaration required by LDMXCSR.
+    pub mxcsr_sse: usize, // 240
 }
 
 pub(crate) const CTX_BUDGET: u32 = 0;
@@ -352,6 +356,8 @@ pub(crate) const CTX_CR8: u32 = 200;
 pub(crate) const CTX_CR8_HELPER: u32 = 208;
 pub(crate) const CTX_WATCH_PENDING: u32 = 216;
 pub(crate) const CTX_STOP: u32 = 224;
+pub(crate) const CTX_MXCSR: u32 = 232;
+pub(crate) const CTX_MXCSR_SSE: u32 = 240;
 // S7-32: the fields generated code reaches by these offsets are where the offsets say.
 const _: () = assert!(std::mem::offset_of!(TurboCtx, xmm) == CTX_XMM as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, cmps_helper) == CTX_CMPS_HELPER as usize);
@@ -361,6 +367,8 @@ const _: () = assert!(std::mem::offset_of!(TurboCtx, cr8) == CTX_CR8 as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, cr8_helper) == CTX_CR8_HELPER as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, watch_pending) == CTX_WATCH_PENDING as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, stop) == CTX_STOP as usize);
+const _: () = assert!(std::mem::offset_of!(TurboCtx, mxcsr) == CTX_MXCSR as usize);
+const _: () = assert!(std::mem::offset_of!(TurboCtx, mxcsr_sse) == CTX_MXCSR_SSE as usize);
 
 /// The code mode of a run: which generated code the engine may run (ADR-0023 decision 7). It is a
 /// key of the code cache (`blocks`, `singles`, `crossings`), computed once per run by the set loop
@@ -479,6 +487,8 @@ pub(crate) struct RunEnv<'a> {
     /// S7-32: the cell of the set's FP member (`Cpl0ProfileSet::fp_state`), not borrowed while the
     /// run lasts: the SSE templates run on its XMM registers.
     pub fp: Option<*mut od_isa::execute::GuestFpState>,
+    /// LDMXCSR additionally requires the set's CPUID SSE declaration.
+    pub fp_sse_declared: bool,
     /// S7-32: the MMIO dispatch of the set loop's step view (the windows and devices the general
     /// step reaches), for the `OP_MMIO` accesses.
     pub mmio: Option<*const (dyn crate::bus::SetStepMmio + 'static)>,
@@ -1151,6 +1161,8 @@ impl TurboEngine {
             cr8_helper: cr8_helper as *const () as usize,
             watch_pending: 0,
             stop: 0,
+            mxcsr: 0,
+            mxcsr_sse: 0,
         });
         let mut engine = Box::new(Self {
             engine_index,
@@ -2510,6 +2522,18 @@ impl TurboEngine {
             // SAFETY: the cell of the set's FP member, alive and not borrowed for the run.
             Some(fp) if sse_gate_open(state) => unsafe { (*fp).sse.xmm.as_mut_ptr() as usize },
             _ => 0,
+        };
+        // SAFETY: the FP cell is alive and exclusively available to this run, as for XMM above.
+        self.ctx.mxcsr = match env.fp {
+            Some(fp) if sse_gate_open(state) => unsafe {
+                std::ptr::addr_of_mut!((*fp).sse.mxcsr) as usize
+            },
+            _ => 0,
+        };
+        self.ctx.mxcsr_sse = if env.fp_sse_declared {
+            self.ctx.mxcsr
+        } else {
+            0
         };
         // S7-32 J1c: the CR8 templates run where the general step would run the form: the set has
         // the member (`ctx.cr8 != 0`; CPL0, the only mode with the templates). SAFETY of the
@@ -5038,6 +5062,7 @@ mod rep_helper_tests {
             tick: None,
             tsc_next: None,
             fp: None,
+            fp_sse_declared: false,
             mmio: None,
             cr8: None,
             native_stop: None,
@@ -5151,6 +5176,7 @@ mod rep_helper_tests {
             tick: None,
             tsc_next: None,
             fp: None,
+            fp_sse_declared: false,
             mmio: None,
             cr8: None,
             native_stop: None,

@@ -3488,6 +3488,7 @@ fn run_cpl0_set_loop_impl<
                     tick: hook.tick.map(|tick| tick as *const AtomicBool),
                     tsc_next: None,
                     fp: set.fp_state().map(std::cell::RefCell::as_ptr),
+                    fp_sse_declared: set.fp_sse_declared(),
                     mmio: Some(mmio_ptr),
                     // S7-32 J1c: the CR8 member's cell (the set loop always has a control policy,
                     // so the general step admits `MOV CR8` exactly when the cell is there).

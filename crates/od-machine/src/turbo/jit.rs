@@ -147,8 +147,40 @@ fn size_bytes(size: OperandSize) -> u32 {
     size.bytes() as u32
 }
 
+/// The profiled MXCSR memory forms. Other prefixes and 32-bit addressing stay general.
+fn mxcsr_form(insn: &Instruction) -> Option<(bool, MemoryOperand)> {
+    let (load, mem) = match insn.operation {
+        Operation::LdmxcsrMemory { source } => (true, source),
+        Operation::Stmxcsr(destination) => (false, destination),
+        _ => return None,
+    };
+    if insn.prefixes.group1.is_some()
+        || insn.prefixes.operand_override
+        || insn.prefixes.address_override
+        || insn.prefixes.rex.is_some()
+        || !matches!(insn.prefixes.segment, None | Some(0x65))
+        || mem.address_size != OperandSize::Qword
+        || mem.size != OperandSize::Dword
+        || !matches!(
+            mem.segment,
+            od_isa::long_decode::MemorySegment::Flat | od_isa::long_decode::MemorySegment::Gs
+        )
+    {
+        return None;
+    }
+    Some((load, mem))
+}
+
 /// The plan of `insn`, or `None` when the block ends before it.
 fn plan(insn: &Instruction) -> Option<Plan> {
+    if mxcsr_form(insn).is_some() {
+        return Some(Plan {
+            role: Role::Straight,
+            reads: 0,
+            writes: 0,
+            can_exit: true,
+        });
+    }
     // S7-32 W3: an operand stamped with the FS/GS segment needs a base the templates do not add.
     // Only an FS/GS prefix can stamp one, so the walk of the operation runs for those alone.
     if !matches!(insn.operation, Operation::Mov { dst: Operand::Register(_), src: Operand::Memory(m) } if m.size == OperandSize::Byte)
@@ -2608,6 +2640,34 @@ impl<'e> Ctx<'e> {
         true
     }
 
+    /// LDMXCSR/STMXCSR use the active vCPU's FP cell. Helpers handle misses before effects;
+    /// unsupported accesses (including devices) return to the general step before they occur.
+    fn emit_mxcsr(&mut self, load: bool, mem: MemoryOperand) -> bool {
+        let pointer = if load {
+            super::CTX_MXCSR_SSE
+        } else {
+            super::CTX_MXCSR
+        };
+        let exit = self.exit_before();
+        self.asm.emit(a64::ldr_imm(8, 16, 21, pointer));
+        self.asm.cbz_to(true, 16, exit);
+        if !load {
+            self.asm.emit(a64::ldr_imm(4, T0, 16, 0));
+        }
+        self.segmented_address(&mem, mem.segment);
+        if load {
+            self.load_mem(4, T0, &[]);
+            self.asm.mov_imm32(13, !od_isa::TARGET_FXSAVE_MXCSR_MASK);
+            self.asm.emit(a64::and_reg(false, 14, T0, 13));
+            self.asm.cbnz_to(false, 14, exit);
+            self.asm.emit(a64::ldr_imm(8, 16, 21, pointer));
+            self.asm.emit(a64::str_imm(4, T0, 16, 0));
+        } else {
+            self.store_mem(4, T0, &[]);
+        }
+        true
+    }
+
     // ---- SSE (S7-32) ---------------------------------------------------------------------------
 
     /// The XMM registers of the FP member into x16, or the exit before the instruction when the
@@ -2977,6 +3037,9 @@ impl<'e> Ctx<'e> {
     }
 
     fn emit_insn(&mut self, insn: &Instruction, live_after: u8) -> bool {
+        if let Some((load, mem)) = mxcsr_form(insn) {
+            return self.emit_mxcsr(load, mem);
+        }
         if let Some(form) = sse_form(insn) {
             return self.emit_sse(form);
         }
