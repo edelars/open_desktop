@@ -28,12 +28,16 @@ struct Shared {
     HANDLE wake = nullptr;
     DWORD ui_thread = 0;
     bool active = false;
+    std::uint64_t epoch = 0;
+    std::uint64_t change_revision = 0;
     bool snapshot = false;
     bool changed = false;
     std::string latest;
     bool set_pending = false;
+    bool set_inflight = false;
     bool set_done = false;
     std::uint32_t set_seq = 0, set_generation = 0;
+    std::uint32_t done_seq = 0, done_generation = 0;
     std::uint16_t set_status = 0;
     std::string set_text;
 };
@@ -49,49 +53,90 @@ struct Ui {
     Shared& shared;
     open_desktop::Win32Clipboard clipboard;
     bool echo = false;
+    std::uint64_t echo_epoch = 0;
     std::string echo_text;
 
     void change() {
+        std::uint64_t epoch;
+        {
+            Lock lock(shared);
+            if (!shared.active) return;
+            epoch = shared.epoch;
+        }
         std::string text;
         if (clipboard.read(text) != open_desktop::Win32Clipboard::Result::ok) return;
-        if (echo && text == echo_text) return;
+        Lock lock(shared);
+        if (!shared.active || shared.epoch != epoch) return;
+        if (echo && echo_epoch == epoch && text == echo_text) return;
         echo = false;
         echo_text.clear();
-        Lock lock(shared);
-        if (!shared.active) return;
         shared.latest = std::move(text);
         shared.changed = true;
+        ++shared.change_revision;
         SetEvent(shared.wake);
     }
     static void callback(void* context) { static_cast<Ui*>(context)->change(); }
 
     void work() {
-        // Disconnect cleanup and application of an old SET are mutually exclusive.
-        Lock lock(shared);
-        if (!shared.active) return;
-        if (shared.set_pending) {
-            shared.set_pending = false;
-            const auto result = clipboard.write(shared.set_text);
+        std::uint64_t epoch;
+        std::uint32_t seq = 0, generation = 0;
+        std::string set_text;
+        {
+            Lock lock(shared);
+            if (!shared.active) return;
+            epoch = shared.epoch;
+            if (shared.set_pending && !shared.set_inflight && !shared.set_done) {
+                shared.set_pending = false;
+                shared.set_inflight = true;
+                seq = shared.set_seq;
+                generation = shared.set_generation;
+                set_text = std::move(shared.set_text);
+            }
+        }
+        if (seq) {
+            {
+                Lock lock(shared);
+                if (!shared.active || shared.epoch != epoch ||
+                    WaitForSingleObject(shared.stop, 0) != WAIT_TIMEOUT) return;
+            }
+            const auto result = clipboard.write(set_text);
+            Lock lock(shared);
+            if (!shared.active || shared.epoch != epoch) return;
+            shared.set_inflight = false;
             shared.set_status = result == open_desktop::Win32Clipboard::Result::ok ? 0 :
                 result == open_desktop::Win32Clipboard::Result::too_large ? 2 :
                 result == open_desktop::Win32Clipboard::Result::invalid_text ? 3 : 4;
             if (shared.set_status == 0) {
                 shared.changed = false;
                 shared.latest.clear();
+                ++shared.change_revision;
                 echo = true;
-                echo_text = shared.set_text;
+                echo_epoch = epoch;
+                echo_text = std::move(set_text);
             }
-            shared.set_text.clear();
+            shared.done_seq = seq;
+            shared.done_generation = generation;
             shared.set_done = true;
             SetEvent(shared.wake);
         }
-        if (shared.snapshot) {
+        std::uint64_t revision;
+        {
+            Lock lock(shared);
+            if (!shared.active || shared.epoch != epoch || !shared.snapshot) return;
+            revision = shared.change_revision;
+        }
+        {
             std::string text;
             if (clipboard.read(text) == open_desktop::Win32Clipboard::Result::ok) {
+                Lock lock(shared);
+                if (!shared.active || shared.epoch != epoch || !shared.snapshot) return;
                 shared.snapshot = false;
-                shared.latest = std::move(text);
-                shared.changed = true;
-                SetEvent(shared.wake);
+                if (shared.change_revision == revision) {
+                    shared.latest = std::move(text);
+                    shared.changed = true;
+                    ++shared.change_revision;
+                    SetEvent(shared.wake);
+                }
             }
         }
     }
@@ -101,8 +146,10 @@ bool post_ui(Shared& shared) { return PostThreadMessageW(shared.ui_thread, work_
 
 void reset(Shared& shared) {
     Lock lock(shared);
+    ++shared.epoch;
     shared.active = false;
     shared.snapshot = shared.changed = shared.set_pending = shared.set_done = false;
+    shared.set_inflight = false;
     shared.latest.clear();
     shared.set_text.clear();
 }
@@ -141,6 +188,7 @@ bool run_session(Shared& shared, Client& client) {
                 established = true;
                 {
                     Lock lock(shared);
+                    ++shared.epoch;
                     shared.active = true;
                     shared.snapshot = true;
                 }
@@ -175,11 +223,11 @@ bool run_session(Shared& shared, Client& client) {
                 Lock lock(shared);
                 if (shared.set_done) {
                     outgoing.type = Type::set_ack;
-                    outgoing.seq = shared.set_seq;
-                    outgoing.generation = shared.set_generation;
+                    outgoing.seq = shared.done_seq;
+                    outgoing.generation = shared.done_generation;
                     outgoing.status = shared.set_status;
                     shared.set_done = false;
-                } else if (!pending && !shared.set_pending && shared.changed) {
+                } else if (!pending && !shared.set_pending && !shared.set_inflight && shared.changed) {
                     outgoing.type = Type::changed;
                     outgoing.seq = sequence;
                     outgoing.generation = generation;
