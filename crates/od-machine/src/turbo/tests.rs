@@ -8343,7 +8343,7 @@ fn the_profile_counts_the_rdtsc_sites_of_generated_code() {
     let mut machine = Machine::new(17);
     machine.code(CODE, &asm.bytes);
     let mut engine = Engine::take(&machine);
-    engine.get().enable_profile();
+    engine.get().enable_profile(false);
     let report = run_turbo(&mut machine, engine.get(), 1_000);
     let text = engine.get().report();
     engine.get().profile = None;

@@ -1125,6 +1125,40 @@ five-second timeout) and `PhysicalMemory` tests (39/39) remain accepted unit
 evidence, not substitutes for those gates. No acceleration claim follows from
 these functional checks.
 
+## J2-0: M1c diagnostic profile
+
+The diagnostic release runner was built from M1c commit `6c4a674` plus the
+reviewed instrumentation diff; runner SHA-256 is
+`e013b0c5829ee7e576d295629eb300c65c44bb58fa36c42f17727a38303643dd`. Both
+profiles ran as an ordinary user with verified `nice = -5`. The N=1 workload
+used Windows ROM minor 16; N=2 used the distinct M1b i10 ROM minor 17. Their
+wall times are not comparable. Inputs and raw evidence are under
+[`work/s7-32/jit/j2/base/`](../../work/s7-32/jit/j2/base/), summarized in
+[`profile-summary.md`](../../work/s7-32/jit/j2/base/profile-summary.md).
+
+N=1 W120 completed in 525.393 s with profiling and samples enabled, exit
+`budget_exhausted`: 119,996,596,710 retired instructions plus 3,403,290 HLT
+wakes reached the 120-billion budget; device errors were zero. The two valid
+samples contained 49,707 and 47,004 observations. Diagnostic counters recorded
+751,392,318 lookup collisions, 619,106,774 empty slots, zero same-RIP cases,
+and 6,598,022,072 repeated watched-frame visits. `code_for` inclusive samples
+were 25.9% and 34.3% in the two sample windows. These are profile-window
+shares, not full-run averages or causal cost measurements.
+
+N=2 used the Interleaved path and produced two valid 60-second host samples at
+elapsed 600 and 18,000 seconds. `single_for` inclusive share was 63.7% and
+71.2%; `fast_translate` 28.0% and 32.4%; `ram_only_page_host_ptr` self share
+24.0% and 28.2%; `watch_tables` self share 8.8% and 10.0%. The full W120 was
+stopped after these samples under the user's authorization because the
+remaining run was not needed for immediate J2a selection; there is no final
+N=2 TurboStats. An earlier N=2 loader rejection (`handoff_minor_max=16`) ended
+in 0.007 s before guest execution and is not profiling evidence. Interleaved
+SlowProfile wall gaps include peer-vCPU work, so they do not establish
+exclusive per-vCPU costs. Neither profile establishes a J2 speedup or that
+J2-0's full W120 gate passed. The exact evidence and limits are in
+[`profile-summary.md`](../../work/s7-32/jit/j2/base/profile-summary.md) and
+[`diagnostics.md`](../../work/s7-32/jit/j2/base/diagnostics.md).
+
 ## 6. Evidence and failure handling
 
 Every run records: fixture and corpus SHA-256; test ID; source revision; runner commit; compiler/toolchain and flags; mode; CPU model, OS and thread count; iteration count; seed or explicit schedule; elapsed time; histogram; and exit/result status. Physical-x86 evidence goes in `docs/reports/data/stage6/`; temporary logs and binaries stay under ignored `work/stage6/`.

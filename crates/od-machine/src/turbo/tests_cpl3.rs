@@ -687,7 +687,7 @@ fn the_slow_exit_profile_classifies_cpl3_forms_by_their_template() {
             machine.state.rflags |= 1 << 18;
         }
         let mut engine = Engine::take(&machine);
-        engine.get().enable_profile();
+        engine.get().enable_profile(false);
         let report = run_turbo(&mut machine, engine.get(), 1_000);
         let text = engine.get().report();
         engine.get().profile = None;

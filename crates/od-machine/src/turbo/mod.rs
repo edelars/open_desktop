@@ -1392,6 +1392,8 @@ impl TurboEngine {
                     GuestPhysicalAddress::new(frame << 12),
                     true,
                 ));
+            } else if let Some(profile) = self.profile.as_deref_mut() {
+                profile.repeated_table_watch();
             }
             *levels |= bit;
             leaf = frame;
@@ -1742,6 +1744,21 @@ impl TurboEngine {
         }
     }
 
+    /// Record why a known block had to be reinstalled in the active lookup table. These
+    /// diagnostics are profile-only; the production path without `--turbo-profile` does not
+    /// inspect or update the extra counters.
+    fn note_block_reinstall(&mut self, rip: u64, interleaved_fast: bool) {
+        if self.profile.is_none() {
+            return;
+        }
+        let index = ((rip ^ (rip >> 12)) as usize) & (LOOKUP_SIZE - 1);
+        let entry_rip = self.lookup[index].rip;
+        let collision = entry_rip != EMPTY_LOOKUP_RIP && entry_rip != rip;
+        if let Some(profile) = self.profile.as_deref_mut() {
+            profile.block_reinstall(collision, entry_rip == EMPTY_LOOKUP_RIP, interleaved_fast);
+        }
+    }
+
     /// Every translated block, single and remembered decode (the code cache starts empty).
     fn drop_code(&mut self, ram: &PhysicalMemory) {
         self.stats.code_drops += 1;
@@ -1834,6 +1851,7 @@ impl TurboEngine {
                     {
                         return None;
                     }
+                    self.note_block_reinstall(rip, true);
                     self.stats.block_reinstalls += 1;
                     self.install(rip, code, page);
                     return Some(code);
@@ -1916,6 +1934,7 @@ impl TurboEngine {
         let key = self.code_key(rip, page, mode);
         if let Some(info) = self.blocks.get(&key) {
             let code = info.code;
+            self.note_block_reinstall(rip, false);
             self.stats.block_reinstalls += 1;
             self.install(rip, code, page);
             return Some(code);
@@ -2227,9 +2246,9 @@ impl TurboEngine {
     }
 
     /// S7-32: profile the slow exits from now on (reported by [`Self::report`]).
-    pub(crate) fn enable_profile(&mut self) {
+    pub(crate) fn enable_profile(&mut self, has_peer_vcpus: bool) {
         if self.profile.is_none() {
-            self.profile = Some(Box::new(SlowProfile::new()));
+            self.profile = Some(Box::new(SlowProfile::new(has_peer_vcpus)));
         }
     }
 
@@ -2324,6 +2343,8 @@ impl TurboEngine {
         let _code_watch_epoch = env.ram.begin_code_watch_quantum(self.engine_index);
         self.stats.runs += 1;
         if let Some(profile) = self.profile.as_deref_mut() {
+            profile
+                .note_execution_mode(env.ram.execution_mode() == crate::ExecutionMode::Interleaved);
             profile.enter();
         }
         self.drain_code_watch(env.ram);

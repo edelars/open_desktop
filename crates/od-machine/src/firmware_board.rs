@@ -3149,8 +3149,9 @@ impl LoadedFirmwareBoard {
     /// diagnostic: it changes no guest-visible result. `false` without an engine.
     pub fn enable_turbo_profile(&mut self) -> bool {
         let mut enabled = false;
+        let has_peer_vcpus = self.vcpus.len() > 1;
         for engine in self.turbo.iter_mut().flatten() {
-            engine.enable_profile();
+            engine.enable_profile(has_peer_vcpus);
             enabled = true;
         }
         enabled

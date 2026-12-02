@@ -11,9 +11,10 @@
 //!
 //! Without the profile the engine pays two tests of an `Option` per run (at its start and its
 //! end), one per general step (`note_general_step`), one per call of the REP helper and one per
-//! call of the RDTSC helper, and on the refusal paths of its helpers (cold next to the general step
-//! that follows them) the store of the reason and one test. The profile reads the host clock twice
-//! per run: its times are shares, not a speed measurement.
+//! call of the RDTSC helper, one on each cached block reinstall, and one on each repeated page-table
+//! watch frame. On refusal paths of helpers (cold next to the general step that follows them) it
+//! also stores the reason and tests the profile. The profile reads the host clock twice per run:
+//! its times are shares, not a speed measurement.
 //!
 //! S7-32 J1-0: the profile also counts the RDTSC instructions of generated code by RIP (the
 //! `rdtsc_helper` calls; each one ends a quantum of a board whose clock has an owner).
@@ -158,6 +159,16 @@ pub(crate) struct SlowProfile {
     pub(crate) rep_refused: u64,
     pub(crate) rep_partial: u64,
     pub(crate) rep_nanos: u64,
+    /// Reinstalls are split by whether the active lookup slot was occupied by another RIP.
+    reinstall_collision: u64,
+    reinstall_empty: u64,
+    reinstall_same_rip: u64,
+    reinstall_interleaved_fast: u64,
+    reinstall_revalidated: u64,
+    repeated_table_watch_frames: u64,
+    interleaved: bool,
+    /// Whether another vCPU can run between this engine's interleaved quanta.
+    has_peer_vcpus: bool,
 }
 
 fn nanos(from: Instant, to: Instant) -> u64 {
@@ -165,7 +176,7 @@ fn nanos(from: Instant, to: Instant) -> u64 {
 }
 
 impl SlowProfile {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(has_peer_vcpus: bool) -> Self {
         Self {
             sites: HashMap::default(),
             pending: None,
@@ -182,7 +193,38 @@ impl SlowProfile {
             rep_refused: 0,
             rep_partial: 0,
             rep_nanos: 0,
+            reinstall_collision: 0,
+            reinstall_empty: 0,
+            reinstall_same_rip: 0,
+            reinstall_interleaved_fast: 0,
+            reinstall_revalidated: 0,
+            repeated_table_watch_frames: 0,
+            interleaved: false,
+            has_peer_vcpus,
         }
+    }
+
+    pub(crate) fn note_execution_mode(&mut self, interleaved: bool) {
+        self.interleaved |= interleaved;
+    }
+
+    pub(crate) fn block_reinstall(&mut self, collision: bool, empty: bool, interleaved_fast: bool) {
+        if collision {
+            self.reinstall_collision += 1;
+        } else if empty {
+            self.reinstall_empty += 1;
+        } else {
+            self.reinstall_same_rip += 1;
+        }
+        if interleaved_fast {
+            self.reinstall_interleaved_fast += 1;
+        } else {
+            self.reinstall_revalidated += 1;
+        }
+    }
+
+    pub(crate) fn repeated_table_watch(&mut self) {
+        self.repeated_table_watch_frames += 1;
     }
 
     /// A run starts: the time since the last run ended goes to its slow site or to the other
@@ -328,6 +370,12 @@ impl SlowProfile {
         let measured = self.in_runs + self.after_slow + self.after_other;
         let mut out = String::new();
         let order = "by host time after the exit";
+        if self.interleaved && self.has_peer_vcpus {
+            let _ = writeln!(
+                out,
+                "turbo profile: interleaved wall intervals include peer CPU execution; per-site times are not exclusive"
+            );
+        }
         let _ = writeln!(
             out,
             "turbo profile: host {:.2} s = in runs {:.2} s ({:.1} %) + after slow exits {:.2} s \
@@ -348,6 +396,16 @@ impl SlowProfile {
             self.runs_by_exit[5],
             self.runs_by_exit[6],
             total,
+        );
+        let _ = writeln!(
+            out,
+            "turbo profile: cache diagnostics: reinstalls lookup-collision {} lookup-empty {} lookup-same-rip {}; path interleaved-fast {} revalidated {}; repeated page-table watch frames {}",
+            self.reinstall_collision,
+            self.reinstall_empty,
+            self.reinstall_same_rip,
+            self.reinstall_interleaved_fast,
+            self.reinstall_revalidated,
+            self.repeated_table_watch_frames,
         );
         let _ = write!(out, "turbo profile: memory helper refusals:");
         for (index, count) in self.mem_refusals.iter().enumerate() {
@@ -446,4 +504,35 @@ fn form_of(instruction: Option<&Instruction>) -> String {
         format_args!(" [{map}{:02x}]", instruction.opcode.byte),
     );
     form
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostics_split_reinstall_causes_and_warn_only_when_interleaved_peers_exist() {
+        let mut profile = SlowProfile::new(true);
+        profile.note_execution_mode(true);
+        profile.block_reinstall(true, false, true);
+        profile.block_reinstall(false, true, false);
+        profile.block_reinstall(false, false, true);
+        profile.repeated_table_watch();
+        profile.enter();
+        profile.leave(TurboExit::Budget, None);
+
+        let report = profile.report(1);
+        assert!(report.contains(
+            "interleaved wall intervals include peer CPU execution; per-site times are not exclusive"
+        ));
+        assert!(report.contains(
+            "reinstalls lookup-collision 1 lookup-empty 1 lookup-same-rip 1; path interleaved-fast 2 revalidated 1; repeated page-table watch frames 1"
+        ));
+
+        let mut single_vcpu = SlowProfile::new(false);
+        single_vcpu.note_execution_mode(true);
+        assert!(!single_vcpu.report(1).contains(
+            "interleaved wall intervals include peer CPU execution; per-site times are not exclusive"
+        ));
+    }
 }

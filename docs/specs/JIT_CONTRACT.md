@@ -5880,3 +5880,19 @@ ACPI firmware smoke прошёл после
 исправления preexisting firmware-profile admission gap; см.
 [SMP testing](../testing/SMP.md#m1c--focused-turbo-litmus-gates). Итоговые замеры параллельного
 цикла относятся к M1d. Пользователь явно разрешил закрытие M1c с зафиксированной K3200 регрессией и переход к J2; это исключение оставляет ISSUE-687 открытой, J2 должен адресовать регрессию.
+
+### S7-32 J2-0: профиль M1c и диагностические границы
+
+Свежий N=1 W120 с диагностической сборкой и host samples завершился по
+бюджету за 525,393 с; профиль различил lookup collisions, empty slots,
+same-RIP и повторные visits watched frames. N=2 на Interleaved дал два
+60-секундных host samples (elapsed 600 и 18 000 с), затем W120 был остановлен
+с разрешения пользователя. Поэтому финальных N=2 TurboStats нет и полный
+J2-0 W120 gate не пройден. ROM N=1 и N=2 различаются (minor 16/17), их времена
+несопоставимы; `SlowProfile` N=2 включает работу peer-vCPU и не даёт
+эксклюзивной стоимости. Доли host samples являются профилем, не production
+timing и не доказательством ускорения. Счётчики и результаты приведены в
+[SMP testing](../testing/SMP.md#j2-0-m1c-diagnostic-profile), полный контекст
+и ограничения — в [`profile-summary.md`](../../work/s7-32/jit/j2/base/profile-summary.md).
+J2a выбор остаётся предварительным и требует сопоставимых корректных A/B
+измерений; ISSUE-687 открыта.
