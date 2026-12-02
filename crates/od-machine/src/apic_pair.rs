@@ -26,6 +26,7 @@ pub(crate) const SCI_PIN: usize = 9;
 pub(crate) const SCI_LEVEL_LOW: u32 = LEVEL | POLARITY_LOW;
 /// The Linux PCI NVMe INTA route consumes a dedicated level, active-low input outside ISA space.
 pub(crate) const NVME_PIN: usize = 16;
+pub(crate) const EXTRA_NVME_PINS: [usize; 3] = [20, 21, 22];
 /// The xHCI INTA route (XHCI_DEVICE.md section 2): level, active low, GSI 17.
 pub(crate) const XHCI_PIN: usize = 17;
 /// The NIC INTA route (NIC_DEVICE.md section 3): level, active low, GSI 18.
@@ -40,7 +41,9 @@ pub(crate) const AUDIO_PIN: usize = 19;
 /// otherwise INTIN3 is an input without a line, as on a board without the channel.
 pub(crate) const COM2_PIN: usize = 3;
 /// Inputs with Remote IRR and EOI-driven redelivery.
-const LEVEL_PINS: [usize; 7] = [4, COM2_PIN, SCI_PIN, NVME_PIN, XHCI_PIN, NIC_PIN, AUDIO_PIN];
+const LEVEL_PINS: [usize; 10] = [
+    4, COM2_PIN, SCI_PIN, NVME_PIN, XHCI_PIN, NIC_PIN, AUDIO_PIN, 20, 21, 22,
+];
 /// Number of IOAPIC inputs (MRE = 23); MADT (S4-31f) declares the same count.
 pub(crate) const IO_APIC_PINS: usize = 24;
 /// IOAPIC ID loaded at reset on a single-vCPU board.
@@ -62,6 +65,8 @@ pub(crate) struct Route {
     pub sci_remote_irr: bool,
     pub nvme_asserted: bool,
     pub nvme_remote_irr: bool,
+    pub extra_nvme_asserted: [bool; 3],
+    pub extra_nvme_remote_irr: [bool; 3],
     pub xhci_asserted: bool,
     pub xhci_remote_irr: bool,
     pub nic_asserted: bool,
@@ -96,6 +101,8 @@ impl Default for Route {
             sci_remote_irr: false,
             nvme_asserted: false,
             nvme_remote_irr: false,
+            extra_nvme_asserted: [false; 3],
+            extra_nvme_remote_irr: [false; 3],
             xhci_asserted: false,
             xhci_remote_irr: false,
             nic_asserted: false,
@@ -188,6 +195,8 @@ pub(crate) struct PairState {
     /// The audio controller line is connected to INTIN19 (the board has the `audio` option). A
     /// property of the board like `com2_wired`.
     pub audio_wired: bool,
+    /// Additional NVMe lines are board wiring and survive APIC reset.
+    pub extra_nvme_wired: [bool; 3],
     /// The wake sink of the vCPU threads (see [`WakeSink`]).
     pub wake: WakeSink,
 }
@@ -322,6 +331,7 @@ impl PairState {
             route,
             com2_wired: false,
             audio_wired: false,
+            extra_nvme_wired: [false; 3],
             wake: WakeSink::default(),
         }
     }
@@ -341,9 +351,23 @@ impl PairState {
             .into_iter()
             .filter(|&pin| (pin != COM2_PIN || self.com2_wired) && self.wired(pin))
     }
-    /// Whether an input that exists only with its device has it on this board (INTIN19).
-    fn wired(&self, pin: usize) -> bool {
-        pin != AUDIO_PIN || self.audio_wired
+    /// Whether an optional level input is wired on this board.
+    pub(crate) fn wired(&self, pin: usize) -> bool {
+        if let Some(index) = EXTRA_NVME_PINS.iter().position(|&p| p == pin) {
+            self.extra_nvme_wired[index]
+        } else {
+            pin != AUDIO_PIN || self.audio_wired
+        }
+    }
+    pub(crate) fn connect_nvme_line(&mut self, pin: usize) -> Result<(), DeviceError> {
+        if pin == NVME_PIN {
+            return Ok(());
+        }
+        let Some(index) = EXTRA_NVME_PINS.iter().position(|&p| p == pin) else {
+            return Err(DeviceError::UnsupportedConfiguration);
+        };
+        self.extra_nvme_wired[index] = true;
+        Ok(())
     }
     /// Connects the audio controller line to INTIN19 (once; the board has the `audio` option).
     pub fn connect_audio_line(&mut self) {
@@ -379,6 +403,7 @@ impl PairState {
             COM2_PIN => self.route.com2_asserted,
             SCI_PIN => self.route.sci_asserted,
             NVME_PIN => self.route.nvme_asserted,
+            20..=22 => self.route.extra_nvme_asserted[pin - 20],
             XHCI_PIN => self.route.xhci_asserted,
             NIC_PIN => self.route.nic_asserted,
             AUDIO_PIN => self.route.audio_asserted,
@@ -391,6 +416,7 @@ impl PairState {
             COM2_PIN => self.route.com2_remote_irr,
             SCI_PIN => self.route.sci_remote_irr,
             NVME_PIN => self.route.nvme_remote_irr,
+            20..=22 => self.route.extra_nvme_remote_irr[pin - 20],
             XHCI_PIN => self.route.xhci_remote_irr,
             NIC_PIN => self.route.nic_remote_irr,
             AUDIO_PIN => self.route.audio_remote_irr,
@@ -403,6 +429,7 @@ impl PairState {
             COM2_PIN => self.route.com2_remote_irr = value,
             SCI_PIN => self.route.sci_remote_irr = value,
             NVME_PIN => self.route.nvme_remote_irr = value,
+            20..=22 => self.route.extra_nvme_remote_irr[pin - 20] = value,
             XHCI_PIN => self.route.xhci_remote_irr = value,
             NIC_PIN => self.route.nic_remote_irr = value,
             AUDIO_PIN => self.route.audio_remote_irr = value,
@@ -640,8 +667,11 @@ impl PairState {
         self.set_active_low_level_line(SCI_PIN, asserted)
     }
 
-    pub fn set_nvme_line(&mut self, asserted: bool) -> Result<(), DeviceError> {
-        self.set_active_low_level_line(NVME_PIN, asserted)
+    pub fn set_nvme_line(&mut self, pin: usize, asserted: bool) -> Result<(), DeviceError> {
+        if (pin != NVME_PIN && !EXTRA_NVME_PINS.contains(&pin)) || !self.wired(pin) {
+            return Err(DeviceError::UnsupportedConfiguration);
+        }
+        self.set_active_low_level_line(pin, asserted)
     }
 
     /// The xHCI INTA line (GSI 17), level and active low like the NVMe one.
@@ -684,6 +714,7 @@ impl PairState {
             COM2_PIN => self.route.com2_asserted = high,
             SCI_PIN => self.route.sci_asserted = high,
             NVME_PIN => self.route.nvme_asserted = high,
+            20..=22 => self.route.extra_nvme_asserted[pin - 20] = high,
             XHCI_PIN => self.route.xhci_asserted = high,
             NIC_PIN => self.route.nic_asserted = high,
             AUDIO_PIN => self.route.audio_asserted = high,
@@ -856,7 +887,7 @@ impl PairState {
         let old = usize::from(self.route.dest[pin]);
         if new != old {
             match pin {
-                4 | COM2_PIN | SCI_PIN | NVME_PIN | XHCI_PIN | NIC_PIN | AUDIO_PIN
+                4 | COM2_PIN | SCI_PIN | NVME_PIN | XHCI_PIN | NIC_PIN | AUDIO_PIN | 20..=22
                     if (pin != COM2_PIN || self.com2_wired)
                         && self.wired(pin)
                         && self.is_level(pin) =>

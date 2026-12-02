@@ -111,6 +111,8 @@ impl Default for NvmeConfig {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NvmeConfigError {
+    /// Unsupported PCI BAR window for this board.
+    InvalidPciBar,
     /// `namespace_sectors` is zero.
     EmptyNamespace,
     /// The named text field has a byte outside `0x20..=0x7E`.
@@ -209,6 +211,7 @@ pub(crate) struct NvmeState {
 struct NvmePci {
     config: Type0Config,
     msix: Msix,
+    bar_base: u64,
 }
 
 impl NvmePci {
@@ -272,7 +275,7 @@ impl NvmeState {
     fn memory_decode_enabled(&self) -> bool {
         self.pci.as_ref().is_none_or(|pci| {
             pci.config.command() & COMMAND_MEMORY_ENABLE != 0
-                && pci.config.memory_bar0_address() == NVME_PCI_BAR_BASE
+                && pci.config.memory_bar0_address() == pci.bar_base
         })
     }
 
@@ -798,6 +801,17 @@ impl NvmeDevice {
         config: NvmeConfig,
         lapic: crate::LocalApicHandle,
     ) -> Result<(Self, NvmeHandle, NvmePciFunction), NvmeConfigError> {
+        Self::new_pci_at(config, lapic, NVME_PCI_BAR_BASE)
+    }
+
+    pub(crate) fn new_pci_at(
+        config: NvmeConfig,
+        lapic: crate::LocalApicHandle,
+        bar_base: u64,
+    ) -> Result<(Self, NvmeHandle, NvmePciFunction), NvmeConfigError> {
+        if ![NVME_PCI_BAR_BASE, 0xfc04_0000, 0xfc04_4000, 0xfc04_8000].contains(&bar_base) {
+            return Err(NvmeConfigError::InvalidPciBar);
+        }
         let (device, handle) = Self::new_with_handle(config)?;
         // Reserved test endpoint identity; class/prog-if are the standard NVMe values.
         // The driver binds by class, never a specific hardware vendor or quirk.
@@ -809,12 +823,13 @@ impl NvmeDevice {
             Some(NVME_PCI_BAR_BYTES as u32),
         )
         .expect("NVMe has a valid constant class and BAR size");
-        pci.configure_64_bit_memory_bar0(NVME_PCI_BAR_BASE);
+        pci.configure_64_bit_memory_bar0(bar_base);
         pci.configure_inta();
         pci.set_capability_pointer(msix::CAPABILITY_OFFSET);
         lock(&handle.state).pci = Some(NvmePci {
             config: pci,
             msix: Msix::new(lapic),
+            bar_base,
         });
         let function = NvmePciFunction(handle.clone());
         Ok((device, handle, function))

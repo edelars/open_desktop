@@ -2651,3 +2651,48 @@ fn one_command_service_alternates_between_io_queues() {
         "a producer on one queue must not starve the other"
     );
 }
+
+#[test]
+fn independent_pci_endpoints_keep_their_bar_decode_and_msix_tables() {
+    use crate::{BusDevice, DeviceAccess, IoSpace, LocalApic};
+    let apic = LocalApic::new().handle();
+    let (mut first, _, first_fn) = NvmeDevice::new_pci(config(), apic.clone()).unwrap();
+    let (mut second, _, second_fn) = NvmeDevice::new_pci_at(config(), apic, 0xfc04_0000).unwrap();
+    assert!(matches!(
+        NvmeDevice::new_pci_at(config(), LocalApic::new().handle(), 0xfc04_1000),
+        Err(NvmeConfigError::InvalidPciBar)
+    ));
+    let mut ecam = crate::pci_ecam::PciEcam::new();
+    ecam.add_function(0, 4, 0, Box::new(first_fn)).unwrap();
+    ecam.add_function(0, 8, 0, Box::new(second_fn)).unwrap();
+    let cfg = |slot: u64, register: u64| DeviceAccess {
+        space: IoSpace::Mmio,
+        offset: (slot << 15) + register,
+        width: AccessWidth::Dword,
+    };
+    let bar = |offset| DeviceAccess {
+        space: IoSpace::Mmio,
+        offset,
+        width: AccessWidth::Dword,
+    };
+    assert_eq!(ecam.read(cfg(4, 0x08)).unwrap() >> 8, 0x010802);
+    assert_eq!(ecam.read(cfg(8, 0x08)).unwrap() >> 8, 0x010802);
+    assert_eq!(ecam.read(cfg(4, 0x10)).unwrap(), 0xfc00_4004);
+    assert_eq!(ecam.read(cfg(8, 0x10)).unwrap(), 0xfc04_0004);
+    ecam.write(cfg(4, 0x04), 6).unwrap();
+    ecam.write(cfg(8, 0x04), 6).unwrap();
+    assert_ne!(first.read(bar(0)).unwrap(), u32::MAX as u64);
+    assert_ne!(second.read(bar(0)).unwrap(), u32::MAX as u64);
+    ecam.write(cfg(4, 0x50), 0x8000_0000).unwrap();
+    assert_ne!(ecam.read(cfg(4, 0x50)).unwrap() & 0x8000_0000, 0);
+    assert_eq!(ecam.read(cfg(8, 0x50)).unwrap() & 0x8000_0000, 0);
+    first.write(bar(0x2000), 0xfee0_0000).unwrap();
+    second.write(bar(0x2000), 0xfee0_1000).unwrap();
+    assert_eq!(first.read(bar(0x2000)).unwrap(), 0xfee0_0000);
+    assert_eq!(second.read(bar(0x2000)).unwrap(), 0xfee0_1000);
+    ecam.write(cfg(8, 0x10), 0xfc00_4000).unwrap();
+    assert_eq!(second.read(bar(0)).unwrap(), u32::MAX as u64);
+    assert_ne!(first.read(bar(0)).unwrap(), u32::MAX as u64);
+    ecam.write(cfg(8, 0x10), 0xfc04_0000).unwrap();
+    assert_eq!(second.read(bar(0x2000)).unwrap(), 0xfee0_1000);
+}

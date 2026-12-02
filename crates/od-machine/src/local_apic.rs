@@ -313,15 +313,19 @@ impl LocalApicHandle {
         if !same_timers {
             return Err(DeviceError::UnsupportedConfiguration);
         }
-        // The wake sink and the COM2 line are properties of this board, not of the snapshot: a
-        // snapshot taken on a board without the agent channel does not disconnect INTIN3 here, and
-        // one taken with it does not connect INTIN3 on a board that has no COM2.
-        let (wake, com2_wired, audio_wired) =
-            (pair.wake.clone(), pair.com2_wired, pair.audio_wired);
+        // The wake sink and optional device wiring belong to this board, not the snapshot.
+        // Restore register and interrupt state without connecting or disconnecting its lines.
+        let (wake, com2_wired, audio_wired, extra_nvme_wired) = (
+            pair.wake.clone(),
+            pair.com2_wired,
+            pair.audio_wired,
+            pair.extra_nvme_wired,
+        );
         *pair = state.clone();
         pair.wake = wake;
         pair.com2_wired = com2_wired;
         pair.audio_wired = audio_wired;
+        pair.extra_nvme_wired = extra_nvme_wired;
         Ok(())
     }
     /// Install (or with `None` remove) the wake sink of the vCPU threads (S6-34, see
