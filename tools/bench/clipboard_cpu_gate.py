@@ -186,9 +186,11 @@ def process_identity(pid: int, uid: int, nice: int, expected_executable: Path) -
 
 def process_cputime(pid: int) -> dict:
     raw = command(["/bin/ps", "-o", "cputime=", "-p", str(pid)], timeout=5).strip()
-    fractional = raw.partition(":")[-1].partition(":")[-1]
-    decimals = len(fractional.partition(".")[2]) if "." in fractional else 0
-    return {"raw_cputime": raw, "cumulative_cpu_seconds": parse_cputime(raw),
+    cumulative_seconds = parse_cputime(raw)
+    seconds_field = raw.rsplit(":", 1)[-1]
+    fraction = seconds_field.partition(".")[2]
+    decimals = len(fraction) if fraction.isdigit() else 0
+    return {"raw_cputime": raw, "cumulative_cpu_seconds": cumulative_seconds,
             "resolution_seconds": 10 ** -decimals if decimals else 1,
             "source": "/bin/ps -o cputime="}
 
@@ -315,7 +317,8 @@ def require_clean_shutdown(orphans: list[dict], live_owned_generations: list[str
     if orphans or live_owned_generations:
         raise soak.Failure(f"owned child processes remain after cleanup: group_orphans={orphans!r}, "
                            f"live_generations={live_owned_generations!r}")
-    return {"process_group_orphans": 0, "live_owned_generations": []}
+    return {"process_group_orphans": 0, "live_owned_generations": [],
+            "process_group": {"verified": True, "remaining_members": []}}
 
 
 def install_cancellation_handlers() -> None:
@@ -327,7 +330,9 @@ def install_cancellation_handlers() -> None:
 
 def write_success_result(path: Path, result: dict, cleanup: dict) -> None:
     """A passing artifact is only writable after cleanup and PID-generation checks succeed."""
-    if cleanup.get("process_group_orphans") != 0 or cleanup.get("live_owned_generations") != []:
+    process_group = cleanup.get("process_group", {})
+    if cleanup.get("process_group_orphans") != 0 or cleanup.get("live_owned_generations") != [] \
+            or process_group.get("verified") is not True or process_group.get("remaining_members") != []:
         raise soak.Failure("refusing success artifact without clean owned-process shutdown evidence")
     payload = dict(result)
     payload["cleanup"] = cleanup
@@ -357,6 +362,80 @@ def same_process_generation_alive(pid: int, expected: dict) -> bool:
     command_text = fields[6]
     executable = expected["executable"]
     return start == expected["started"] and (command_text == executable or command_text.startswith(executable + " "))
+
+
+def owned_generation_check(role: str, pid: int | None, generation: dict | None) -> dict | None:
+    if pid is None or generation is None:
+        return None
+    row = {"role": role, "pid": pid, "started": generation["started"]}
+    try:
+        alive = same_process_generation_alive(pid, generation)
+    except Exception as error:
+        row.update(status="unverified", error=str(error))
+    else:
+        row["status"] = "alive" if alive else "gone"
+    return row
+
+
+def build_cleanup_outcome(app_returncode: int | None, process_group_id: int | None,
+                          app_generation: dict | None, remaining_members: list[dict] | None,
+                          owned_processes: list[dict], cleanup_errors: list[str], events: list[dict],
+                          process_group_verified: bool = True) -> dict:
+    live = [row["role"] for row in owned_processes if row["status"] == "alive"]
+    unverified = [row["role"] for row in owned_processes if row["status"] == "unverified"]
+    errors = list(cleanup_errors) + [row["error"] for row in owned_processes if row.get("error")]
+    return {"app_returncode": app_returncode,
+            "process_group": {"pgid": process_group_id,
+                              "leader_started": app_generation.get("started") if app_generation else None,
+                              "verified": process_group_verified,
+                              "remaining_members": remaining_members},
+            "owned_process_generations": owned_processes,
+            "live_owned_generations": live,
+            "unverified_owned_generations": unverified,
+            "cleanup_errors": errors,
+            "graceful_stop_event_seen": any(row.get("event") == "stopped" and row.get("graceful") is True
+                                             for row in events)}
+
+
+def append_cleanup_outcome(path: Path, outcome: dict, events: list[dict] | None = None) -> None:
+    if not path.exists():
+        return
+    failed = json.loads(path.read_text(encoding="utf-8"))
+    failed["cleanup_outcome"] = outcome
+    if events is not None:
+        check_no_clipboard_text(events)
+        failed["events"] = events
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(failed, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def write_events_sidecar(path: Path, events: list[dict]) -> None:
+    check_no_clipboard_text(events)
+    path.write_text("\n".join(json.dumps(row, ensure_ascii=False, separators=(",", ":"))
+                              for row in events) + ("\n" if events else ""), encoding="utf-8")
+
+
+def finalize_cleanup_outcome(app: subprocess.Popen | None, app_pgid: int | None, stop_path: Path,
+                             work: Path, preserve: list[bool], app_generation: dict | None,
+                             vmhost_pid: int | None, vmhost_generation: dict | None,
+                             events: list[dict]) -> dict:
+    cleanup_errors = []
+    remaining_members = None
+    process_group_verified = False
+    try:
+        remaining_members = soak.cleanup_process_group(app, app_pgid, stop_path, work, preserve)
+        process_group_verified = True
+    except Exception as error:
+        cleanup_errors.append(str(error))
+    app_returncode = app.poll() if app is not None else None
+    owned_processes = [row for row in (
+        owned_generation_check("OpenDesktop", app.pid if app else None, app_generation),
+        owned_generation_check("od-vmhost", vmhost_pid, vmhost_generation)) if row is not None]
+    outcome = build_cleanup_outcome(app_returncode, app_pgid, app_generation, remaining_members,
+                                    owned_processes, cleanup_errors, events, process_group_verified)
+    outcome["process_group_orphans"] = len(remaining_members) if process_group_verified else None
+    return outcome
 
 
 def main() -> int:
@@ -413,9 +492,12 @@ def main() -> int:
     app: subprocess.Popen | None = None
     caffeinate: subprocess.Popen | None = None
     app_stderr = None
+    app_generation: dict | None = None
+    app_pgid: int | None = None
     vmhost_generation: dict | None = None
     vmhost_pid: int | None = None
     cleanup_done = False
+    cleanup_outcome: dict | None = None
     event_log = work / "app-events.jsonl"
     stop_path = event_log.with_suffix(event_log.suffix + ".stop")
     events: list[dict] = []
@@ -437,8 +519,7 @@ def main() -> int:
                   "events": events, "clipboard_text_logged": False}
         failed_path.write_text(json.dumps(failed, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         if events and not events_path.exists():
-            events_path.write_text("\n".join(json.dumps(row, ensure_ascii=False, separators=(",", ":")) for row in events) + "\n",
-                                   encoding="utf-8")
+            write_events_sidecar(events_path, events)
         if app_stderr is not None:
             app_stderr.close()
             app_stderr = None
@@ -515,8 +596,7 @@ def main() -> int:
         if file_sha256(executable) != signed_files["app_executable"]["sha256"] \
                 or file_sha256(helper) != signed_files["vmhost_helper"]["sha256"]:
             raise soak.Failure("signed app or helper executable changed during measurement")
-        events_path.write_text("\n".join(json.dumps(row, ensure_ascii=False, separators=(",", ":")) for row in events) + "\n",
-                              encoding="utf-8")
+        write_events_sidecar(events_path, events)
         stderr_path.write_text(stderr_text, encoding="utf-8")
         if caffeinate is not None:
             caffeinate.terminate()
@@ -524,18 +604,19 @@ def main() -> int:
             caffeinate = None
         orphans = soak.cleanup_process_group(app, app.pid, stop_path, work, preserve)
         cleanup_done = True
-        live_generations = []
-        if same_process_generation_alive(app.pid, app_generation):
-            live_generations.append(f"OpenDesktop:{app_generation['started']}")
-        if vmhost_pid is not None and vmhost_generation is not None \
-                and same_process_generation_alive(vmhost_pid, vmhost_generation):
-            live_generations.append(f"od-vmhost:{vmhost_generation['started']}")
-        cleanup = require_clean_shutdown(orphans, live_generations)
+        owned_processes = [row for row in (
+            owned_generation_check("OpenDesktop", app.pid, app_generation),
+            owned_generation_check("od-vmhost", vmhost_pid, vmhost_generation)) if row is not None]
+        cleanup_outcome = build_cleanup_outcome(app.returncode, app_pgid, app_generation, orphans,
+                                                owned_processes, [], events)
+        require_clean_shutdown(orphans, cleanup_outcome["live_owned_generations"] +
+                               cleanup_outcome["unverified_owned_generations"])
+        cleanup_outcome["process_group_orphans"] = len(orphans)
         result["task"] = "S11-24 signed foreground clipboard polling CPU gate"
         result["execution"] = {"app": app_generation, "vmhost": vmhost_generation,
                                 "uid": uid, "nice": nice,
                                 "signed_artifacts": signed_files,
-                                "cleanup": cleanup,
+                                "cleanup": cleanup_outcome,
                                 "boundary_process_samples": boundaries,
                                 "application_ps_cpu_intervals": external_cpu_intervals(boundaries, "app"),
                                 "vmhost_cpu_intervals": external_cpu_intervals(boundaries, "vmhost"),
@@ -555,7 +636,7 @@ def main() -> int:
                                     ["git", "status", "--porcelain"]).splitlines() if line.startswith("??")]),
                                 "load_average_before": list(os.getloadavg())}
         result["sidecars"] = {"events": events_path.name, "stderr": stderr_path.name}
-        write_success_result(result_path, result, cleanup)
+        write_success_result(result_path, result, cleanup_outcome)
         print(f"PASS: {result_path}", flush=True)
         return 0
     except soak.Terminated as error:
@@ -578,12 +659,31 @@ def main() -> int:
         if app_stderr is not None:
             app_stderr.close()
         if not cleanup_done:
+            cleanup_outcome = finalize_cleanup_outcome(app, app_pgid, stop_path, work, preserve,
+                                                       app_generation, vmhost_pid, vmhost_generation, events)
+            if cleanup_outcome["process_group"]["remaining_members"]:
+                print(f"FAIL: process group still alive after cleanup: "
+                      f"{cleanup_outcome['process_group']['remaining_members']}", file=sys.stderr, flush=True)
             try:
-                orphans = soak.cleanup_process_group(app, app.pid if app else None, stop_path, work, preserve)
-                if orphans:
-                    print(f"FAIL: process group still alive after cleanup: {orphans}", file=sys.stderr, flush=True)
+                if event_log.exists():
+                    _, final_events = soak.read_events(event_log, 0)
+                    check_no_clipboard_text(final_events)
+                    events = final_events
             except Exception as error:
-                print(f"FAIL: process cleanup failed: {error}", file=sys.stderr, flush=True)
+                cleanup_outcome["cleanup_errors"].append(f"post-cleanup event read failed: {error}")
+            try:
+                if events_path.exists() or events:
+                    write_events_sidecar(events_path, events)
+            except Exception as error:
+                cleanup_outcome["cleanup_errors"].append(f"event sidecar refresh failed: {error}")
+            cleanup_outcome["graceful_stop_event_seen"] = any(
+                row.get("event") == "stopped" and row.get("graceful") is True for row in events)
+        if failed_path.exists() and cleanup_outcome is not None:
+            try:
+                append_cleanup_outcome(failed_path, cleanup_outcome, events)
+            except Exception as error:
+                print(f"FAIL: could not append cleanup outcome to failure artifact: {error}",
+                      file=sys.stderr, flush=True)
         if not preserve[0]:
             shutil.rmtree(work, ignore_errors=True)
 

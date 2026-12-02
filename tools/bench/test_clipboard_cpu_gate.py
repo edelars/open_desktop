@@ -58,6 +58,13 @@ class CPUTimeParserTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(soak.Failure):
                 gate.parse_cputime(value)
 
+    def test_ps_time_resolution_uses_fractional_seconds_field(self) -> None:
+        for raw, expected in (("0:00.36", 0.01), ("01:02:03.123", 0.001), ("00:02", 1)):
+            with self.subTest(raw=raw), mock.patch.object(gate, "command", return_value=raw):
+                sample = gate.process_cputime(321)
+            self.assertEqual(sample["raw_cputime"], raw)
+            self.assertEqual(sample["resolution_seconds"], expected)
+
 
 class CodeSignatureMetadataTests(unittest.TestCase):
     def test_accepts_explicitly_identified_ad_hoc_signature_without_trusted_team_claim(self) -> None:
@@ -172,6 +179,64 @@ class RunnerOutcomeTests(unittest.TestCase):
             cleanup = gate.require_clean_shutdown([], [])
             gate.write_success_result(result, {"task": "gate"}, cleanup)
             self.assertTrue(json.loads(result.read_text(encoding="utf-8"))["passed"])
+
+    def test_failed_artifact_is_augmented_after_mocked_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            failed = Path(directory) / "failed.json"
+            failed.write_text(json.dumps({"passed": False, "failure": "lost foreground"}), encoding="utf-8")
+            app = mock.Mock(pid=101)
+            app.poll.return_value = 0
+            remaining = [{"pid": 303, "pgid": 101, "command": "orphan"}]
+            with mock.patch.object(gate.soak, "cleanup_process_group", return_value=remaining) as cleanup_process, \
+                    mock.patch.object(gate, "owned_generation_check", side_effect=[
+                        {"role": "OpenDesktop", "pid": 101, "started": "app-start", "status": "gone"},
+                        {"role": "od-vmhost", "pid": 202, "started": "vm-start", "status": "gone"}]) as check_generation:
+                cleanup = gate.finalize_cleanup_outcome(
+                    app, 101, Path(directory) / "stop", Path(directory), [False],
+                    {"started": "app-start"}, 202, {"started": "vm-start"},
+                    [{"event": "failed", "reason": "machine_window_resigned_key"}])
+            cleanup_process.assert_called_once()
+            self.assertEqual(check_generation.call_count, 2)
+            gate.append_cleanup_outcome(failed, cleanup)
+
+            result = json.loads(failed.read_text(encoding="utf-8"))
+            self.assertFalse(result["passed"])
+            self.assertEqual(result["cleanup_outcome"]["app_returncode"], 0)
+            self.assertEqual(result["cleanup_outcome"]["process_group"]["remaining_members"][0]["pid"], 303)
+            self.assertFalse(result["cleanup_outcome"]["graceful_stop_event_seen"])
+
+    def test_cleanup_exception_is_recorded_in_failure_outcome(self) -> None:
+        app = mock.Mock(pid=101)
+        app.poll.return_value = 3
+        with mock.patch.object(gate.soak, "cleanup_process_group", side_effect=soak.Failure("killpg denied")), \
+                mock.patch.object(gate, "owned_generation_check", return_value=None):
+            outcome = gate.finalize_cleanup_outcome(
+                app, 101, Path("stop"), Path("."), [False], {"started": "app-start"},
+                None, None, [])
+        self.assertEqual(outcome["app_returncode"], 3)
+        self.assertEqual(outcome["cleanup_errors"], ["killpg denied"])
+        self.assertFalse(outcome["process_group"]["verified"])
+        self.assertIsNone(outcome["process_group"]["remaining_members"])
+        self.assertIsNone(outcome["process_group_orphans"])
+        with tempfile.TemporaryDirectory() as directory:
+            failed = Path(directory) / "failed.json"
+            failed.write_text(json.dumps({"passed": False}), encoding="utf-8")
+            gate.append_cleanup_outcome(failed, outcome)
+            saved = json.loads(failed.read_text(encoding="utf-8"))["cleanup_outcome"]
+        self.assertFalse(saved["process_group"]["verified"])
+        self.assertIsNone(saved["process_group"]["remaining_members"])
+
+    def test_final_event_sidecar_matches_refreshed_failure_events(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            failed, sidecar = root / "failed.json", root / "events.jsonl"
+            failed.write_text(json.dumps({"passed": False, "events": [{"event": "ready"}]}), encoding="utf-8")
+            final_events = [{"event": "ready"}, {"event": "stopped", "graceful": True}]
+            gate.append_cleanup_outcome(failed, {"graceful_stop_event_seen": True}, final_events)
+            gate.write_events_sidecar(sidecar, final_events)
+            self.assertEqual(json.loads(failed.read_text(encoding="utf-8"))["events"], final_events)
+            self.assertEqual([json.loads(line) for line in sidecar.read_text(encoding="utf-8").splitlines()],
+                             final_events)
 
     def test_stale_boundary_and_interval_span_are_rejected(self) -> None:
         with self.assertRaisesRegex(soak.Failure, "stale process CPU boundary"):
