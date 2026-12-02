@@ -579,6 +579,8 @@ Focused `cargo test -p od-host --lib --offline shared_folders::tests` — 35 pas
 
 Отдельный переносимый `odag_v1` codec (`guest/windows/agent/src/odag_v1.hpp/.cpp`) строит собственную таблицу CRC32 из полинома спецификации, кодирует заголовок v1 и разбирает байтовый поток с однобайтовой ресинхронизацией, T_BYTE hook и пределом приёма 1 024 байта до handshake. После первого Sol/high FAIL исправлены два P1: valid oversized header теперь даёт событие с `type/seq/limit` для `ERROR payload_too_large` (кроме самого `ERROR`), и предел приёма можно менять при `CAPABILITIES` без потери порядка событий в том же входном фрагменте. Повторное независимое Sol/high ревью — PASS. Native C++20 тесты, в том числе CRC vector, literal wire PING, max frame, мусор/CRC/обрыв/вложенный кадр, oversize и смена лимита, прошли со строгими warning flags и ASan/UBSan. Это только codec: реализация службы, semantic session и работа на COM2 не подтверждены.
 
+Нормативный локальный [WINDOWS_AGENT_CLIPBOARD_PIPE_V1](../../protocols/guest/WINDOWS_AGENT_CLIPBOARD_PIPE_V1.md) определяет IPC между Session 0 service и per-user bridge: bounded message-mode records, локальный pipe с явной ACL, проверку PID службы через SCM на стороне bridge до отправки текста, проверку active-console session на стороне service, строгие seq/ACK и таймауты, сохранение service-side host echo marker при переподключении. Первое независимое Sol/high ревью выявило четыре дефекта контракта (pipe squatting, echo marker, идентификаторы/валидация, противоречие timeout); после исправлений повторное ревью — PASS. Это контракт: pipe, bridge, установка task и Windows API-поведение ещё не реализованы и не проверены на госте.
+
 ### S11-28. Гостевой агент Linux
 
 _Не начата. Раздел заполняется вместе с задачей._
