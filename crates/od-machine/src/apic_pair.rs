@@ -178,6 +178,29 @@ impl WakeSink {
     }
 }
 
+/// Parallel scheduler notification of a newly armed timer deadline. The callback
+/// runs under the APIC lock and may only publish atomics and unpark threads.
+#[derive(Clone, Default)]
+pub(crate) struct TimerDeadlineSink(pub(crate) Option<std::sync::Arc<dyn Fn(u64) + Send + Sync>>);
+impl std::fmt::Debug for TimerDeadlineSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TimerDeadlineSink")
+    }
+}
+impl PartialEq for TimerDeadlineSink {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for TimerDeadlineSink {}
+impl TimerDeadlineSink {
+    pub(crate) fn notify(&self, deadline: Option<u64>) {
+        if let (Some(sink), Some(deadline)) = (&self.0, deadline) {
+            sink(deadline);
+        }
+    }
+}
+
 /// All APIC state of the board: one [`CpuApic`] per vCPU (index = APIC ID) and the IOAPIC route.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub(crate) struct PairState {
@@ -188,6 +211,7 @@ pub(crate) struct PairState {
     pub com2_wired: bool,
     /// The wake sink of the vCPU threads (see [`WakeSink`]).
     pub wake: WakeSink,
+    pub timer_deadline_sink: TimerDeadlineSink,
 }
 
 impl Default for PairState {
@@ -320,6 +344,7 @@ impl PairState {
             route,
             com2_wired: false,
             wake: WakeSink::default(),
+            timer_deadline_sink: TimerDeadlineSink::default(),
         }
     }
 

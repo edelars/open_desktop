@@ -1662,3 +1662,155 @@ fn slice_t_absent_and_known_are_disjoint() {
         }
     }
 }
+
+#[test]
+fn fallible_tsc_rdmsr_and_cpl3_rdtsc_are_atomic_and_honor_tsd() {
+    use od_isa::execute::{
+        run_with_cpl0_profile_set_and_pio_fallible_tsc, run_with_cpl3_profile_set_fallible_tsc,
+    };
+    struct NoPort;
+    impl od_isa::PortIo for NoPort {
+        type Error = ();
+        fn read_u8(&mut self, _: u16) -> Result<u8, ()> {
+            unreachable!()
+        }
+        fn write_u8(&mut self, _: u16, _: u8) -> Result<(), ()> {
+            unreachable!()
+        }
+    }
+    let cells = Cells::new();
+    let set = cells.windows().with_rdtsc();
+    let mut state = board_state();
+    state.gpr[Register::Rcx as usize] = 0x10;
+    state.gpr[Register::Rax as usize] = 123;
+    state.gpr[Register::Rdx as usize] = 456;
+    let before = state.clone();
+    let mut calls = 0;
+    let result = run_with_cpl0_profile_set_and_pio_fallible_tsc(
+        &mut state,
+        &mut Memory::code(&RDMSR),
+        config(PrivilegeLevel::Ring0, 1),
+        od_isa::INTEGER_FLAGS,
+        &set,
+        &mut || {
+            calls += 1;
+            Err(())
+        },
+        &mut NoPort,
+        || false,
+    )
+    .unwrap();
+    assert_eq!(result.exit, Cpl0ProfileSetExit::Run(RunExit::StopRequested));
+    assert_eq!(result.instructions_executed, 0);
+    assert_eq!(state, before);
+    assert_eq!(calls, 1);
+
+    for tsd in [false, true] {
+        let mut state = user_state();
+        state.cr4 = Some(CR4_BASE | if tsd { 4 } else { 0 });
+        let before = state.clone();
+        let mut calls = 0;
+        let result = run_with_cpl3_profile_set_fallible_tsc(
+            &mut state,
+            &mut Memory::code(&[0x0f, 0x31]),
+            config(PrivilegeLevel::Ring3, 1),
+            od_isa::INTEGER_FLAGS,
+            &set,
+            &mut || {
+                calls += 1;
+                Err(())
+            },
+            || false,
+        )
+        .unwrap();
+        assert_eq!(
+            result.exit,
+            Cpl0ProfileSetExit::Run(if tsd {
+                RunExit::Unsupported { opcode: 0x0f }
+            } else {
+                RunExit::StopRequested
+            })
+        );
+        assert_eq!(result.instructions_executed, 0);
+        assert_eq!(state, before);
+        assert_eq!(calls, usize::from(!tsd));
+    }
+}
+
+#[test]
+fn successful_fallible_tsc_preserves_boundary_stop_polls() {
+    use od_isa::execute::{
+        run_with_cpl0_profile_set_and_pio_fallible_tsc, run_with_cpl3_profile_set_fallible_tsc,
+    };
+    struct NoPort;
+    impl od_isa::PortIo for NoPort {
+        type Error = std::convert::Infallible;
+        fn read_u8(&mut self, _: u16) -> Result<u8, Self::Error> {
+            unreachable!()
+        }
+        fn write_u8(&mut self, _: u16, _: u8) -> Result<(), Self::Error> {
+            unreachable!()
+        }
+    }
+    let cells = Cells::new();
+    let set = cells.windows().with_rdtsc();
+    for privilege in [PrivilegeLevel::Ring0, PrivilegeLevel::Ring3] {
+        let mut state = if privilege == PrivilegeLevel::Ring0 {
+            board_state()
+        } else {
+            user_state()
+        };
+        let mut memory = Memory::code(&[0x0f, 0x31, 0x90]);
+        let mut polls = 0;
+        let mut reads = 0;
+        let mut source = || {
+            reads += 1;
+            Ok(0x1234_5678_9abc_def0)
+        };
+        let mut stop = || {
+            polls += 1;
+            false
+        };
+        let result = if privilege == PrivilegeLevel::Ring0 {
+            run_with_cpl0_profile_set_and_pio_fallible_tsc(
+                &mut state,
+                &mut memory,
+                config(privilege, 2),
+                od_isa::INTEGER_FLAGS,
+                &set,
+                &mut source,
+                &mut NoPort,
+                &mut stop,
+            )
+            .unwrap()
+        } else {
+            run_with_cpl3_profile_set_fallible_tsc(
+                &mut state,
+                &mut memory,
+                config(privilege, 2),
+                od_isa::INTEGER_FLAGS,
+                &set,
+                &mut source,
+                &mut stop,
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            result.exit,
+            Cpl0ProfileSetExit::Run(RunExit::InstructionBudgetExhausted)
+        );
+        assert_eq!(result.instructions_executed, 2);
+        assert_eq!(state.rip, RIP + 3);
+        assert_eq!(state.gpr[Register::Rax as usize], 0x9abc_def0);
+        assert_eq!(state.gpr[Register::Rdx as usize], 0x1234_5678);
+        assert_eq!(reads, 1);
+        assert_eq!(
+            polls,
+            if privilege == PrivilegeLevel::Ring0 {
+                3
+            } else {
+                4
+            }
+        );
+    }
+}

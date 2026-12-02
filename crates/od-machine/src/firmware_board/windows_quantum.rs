@@ -291,6 +291,7 @@ pub(crate) fn run_windows_interleaved_with_hook(
                 uart_irq_source: parts.uart_irq_source,
                 uart_ioapic_source: parts.uart_ioapic_source,
                 rdtsc_clock: parts.rdtsc_clock,
+                parallel_time: None,
                 com1: &com1,
             };
             let lapic = parts.lapic.for_cpu(cpu).ok_or_else(|| {
@@ -370,7 +371,7 @@ mod tests {
     use crate::firmware_board::vcpu_quantum::ThreadQuantumEnv;
     use crate::firmware_board::vcpu_quantum::fixture;
     use crate::firmware_board::vcpu_quantum::fixture::{
-        CODE_1, STACK_1, TABLES_1, board, install, long_state, patch, tables,
+        CODE_0, CODE_1, STACK_0, STACK_1, TABLES_1, board, install, long_state, patch, tables,
     };
     use crate::firmware_board::{FIRMWARE_EFER, ThreadParts};
     use crate::parallel_run::QuantumCall;
@@ -488,6 +489,55 @@ mod tests {
     }
 
     #[test]
+    fn parallel_tsc_write_anchors_to_the_shared_floor() {
+        use crate::parallel_run::{
+            NmiPaging, ParallelConfig, ThreadRunOptions, run_threads_rooted,
+        };
+        use std::time::Duration;
+        let mut board = fixture::board(2);
+        let requested = 123_456u64;
+        let floor = 9_000_000u64;
+        let (report, finished) = run_threads_rooted(
+            &mut board,
+            ParallelConfig {
+                budget: 1,
+                ..ParallelConfig::default()
+            },
+            &|call| {
+                assert_eq!(
+                    call.env.parallel_time.as_ref().unwrap().base_tsc(floor),
+                    Ok(floor)
+                );
+                call.vcpu.pending_tsc_write = Some(requested);
+                Ok(Executed {
+                    retired: 1,
+                    partial_rep: false,
+                    device_ns: 20,
+                })
+            },
+            None,
+            ThreadRunOptions {
+                windows: true,
+                source_free: true,
+                nmi_paging: NmiPaging::Board,
+                discard_startup_port_ticks: true,
+                fetch_cache: false,
+            },
+            |control| control.wait_finished(Duration::from_secs(5)),
+        )
+        .unwrap();
+        assert!(finished);
+        assert_eq!(
+            report.finished,
+            crate::parallel_run::ParallelFinish::BudgetExhausted
+        );
+        assert_eq!(
+            board.vcpu(0).unwrap().guest_tsc_offset.wrapping_add(floor),
+            requested
+        );
+    }
+
+    #[test]
     fn parallel_tsc_write_is_not_committed_when_device_charge_fails() {
         use crate::parallel_run::{
             NmiPaging, ParallelConfig, ThreadRunOptions, run_threads_rooted,
@@ -557,6 +607,49 @@ mod tests {
         epoch: Option<&std::sync::Arc<std::sync::atomic::AtomicU64>>,
         stop: &mut dyn FnMut() -> bool,
     ) -> Executed {
+        try_run_ap_combined(board, budget, expect_turbo, epoch, stop, None, 0, None).unwrap()
+    }
+
+    fn run_ap_with_time(
+        board: &mut crate::LoadedFirmwareBoard,
+        budget: u64,
+        expect_turbo: bool,
+        parallel_deadline: Option<u64>,
+    ) -> Executed {
+        try_run_ap_with_time(board, budget, expect_turbo, parallel_deadline, 0, None).unwrap()
+    }
+
+    fn try_run_ap_with_time(
+        board: &mut crate::LoadedFirmwareBoard,
+        budget: u64,
+        expect_turbo: bool,
+        parallel_deadline: Option<u64>,
+        initial_ns: u64,
+        native_stop: Option<&std::sync::atomic::AtomicU8>,
+    ) -> Result<Executed, RunFailure<FirmwareBoardError>> {
+        try_run_ap_combined(
+            board,
+            budget,
+            expect_turbo,
+            None,
+            &mut || false,
+            parallel_deadline,
+            initial_ns,
+            native_stop,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_run_ap_combined(
+        board: &mut crate::LoadedFirmwareBoard,
+        budget: u64,
+        expect_turbo: bool,
+        epoch: Option<&std::sync::Arc<std::sync::atomic::AtomicU64>>,
+        stop: &mut dyn FnMut() -> bool,
+        parallel_deadline: Option<u64>,
+        initial_ns: u64,
+        native_stop: Option<&std::sync::atomic::AtomicU8>,
+    ) -> Result<Executed, RunFailure<FirmwareBoardError>> {
         board.set_execution_mode(ExecutionMode::Parallel);
         let parts = board.thread_parts().unwrap();
         let ThreadParts {
@@ -572,9 +665,13 @@ mod tests {
             uart_irq_source,
             uart_ioapic_source,
             rdtsc_clock,
+            owner,
             com1,
             ..
         } = parts;
+        if initial_ns != 0 {
+            owner.account_device_ns(initial_ns).unwrap();
+        }
         let com1 = Mutex::new(com1);
         let env = ThreadQuantumEnv {
             bus,
@@ -587,6 +684,11 @@ mod tests {
             uart_irq_source,
             uart_ioapic_source,
             rdtsc_clock,
+            parallel_time: parallel_deadline.map(|deadline| {
+                let domain = owner.enable_parallel_time();
+                domain.publish_deadline(Some(deadline));
+                domain
+            }),
             com1: &com1,
         };
         let apic = lapic.for_cpu(1).unwrap();
@@ -619,7 +721,7 @@ mod tests {
                 consecutive_faults: &mut faults,
                 stop,
                 irq_epoch: epoch,
-                native_stop: None,
+                native_stop,
                 kick_peer: None,
                 machine_stop: &mut machine_stop,
                 guest_exit: &mut guest_exit,
@@ -630,14 +732,13 @@ mod tests {
             &mut 0,
             None,
             &mut WindowsSmpObservations::default(),
-        )
-        .unwrap();
-        if expect_turbo {
+        )?;
+        if expect_turbo && executed.retired > 0 {
             let stats = board.turbo_engine_for(1).unwrap().stats;
             assert!(stats.runs > 0, "the AP turbo engine must execute");
             assert!(stats.compiled_blocks > 0, "the AP engine must compile code");
         }
-        executed
+        Ok(executed)
     }
 
     fn ap_board(code: &[u8], enable_turbo: bool) -> Option<crate::LoadedFirmwareBoard> {
@@ -1112,6 +1213,306 @@ mod tests {
     }
 
     #[test]
+    fn parallel_time_reads_remain_in_one_quantum_and_charge_every_tick() {
+        let code = [0x0f, 0x31, 0x49, 0x89, 0xc0, 0x0f, 0x31, 0xf4];
+        for turbo in [false, true] {
+            let Some(mut board) = parallel_ap_board(&code) else {
+                return;
+            };
+            let result = run_ap_with_time(&mut board, 8, turbo, Some(u64::MAX));
+            assert_eq!(result.retired, 4);
+            assert_eq!(result.device_ns, 2_000);
+            let state = &board.vcpu(1).unwrap().state;
+            assert_eq!(state.gpr[Register::R8 as usize], 0);
+            assert_eq!(state.gpr[Register::Rax as usize], 1_002);
+        }
+    }
+
+    #[test]
+    fn parallel_time_applies_vcpu_offset_after_the_floor() {
+        let code = [0x0f, 0x31, 0x49, 0x89, 0xc0, 0x0f, 0x31, 0xf4];
+        for turbo in [false, true] {
+            let Some(mut board) = parallel_ap_board(&code) else {
+                return;
+            };
+            board.vcpu_mut(1).unwrap().guest_tsc_offset = u64::MAX;
+            let result = run_ap_with_time(&mut board, 8, turbo, Some(u64::MAX));
+            assert_eq!(result.device_ns, 2_000);
+            let state = &board.vcpu(1).unwrap().state;
+            assert_eq!(state.gpr[Register::R8 as usize], u32::MAX as u64);
+            assert_eq!(state.gpr[Register::Rax as usize], 1_001);
+        }
+    }
+
+    #[test]
+    fn parallel_time_read_cuts_after_current_tick_at_deadline() {
+        for turbo in [false, true] {
+            let Some(mut board) = parallel_ap_board(&[0x90, 0x90, 0x0f, 0x31, 0x90, 0xf4]) else {
+                return;
+            };
+            let result = run_ap_with_time(&mut board, 8, turbo, Some(1_003));
+            assert_eq!(result.retired, 3);
+            assert_eq!(result.device_ns, 1_000);
+            assert_eq!(board.vcpu(1).unwrap().state.rip, CODE_1 + 4);
+        }
+    }
+
+    #[test]
+    fn parallel_time_overflow_stops_before_read_and_preserves_prefix() {
+        for turbo in [false, true] {
+            let Some(mut board) = parallel_ap_board(&[0x90, 0x0f, 0x31, 0xf4]) else {
+                return;
+            };
+            let result =
+                try_run_ap_with_time(&mut board, 8, turbo, Some(u64::MAX), u64::MAX - 500, None);
+            let (executed, error) = result.unwrap_err().into_parts();
+            assert_eq!(executed.retired, 1);
+            assert_eq!(executed.device_ns, 0);
+            assert_eq!(
+                error,
+                FirmwareBoardError::Clock(crate::VirtualClockError::TimeOverflow)
+            );
+            let state = &board.vcpu(1).unwrap().state;
+            assert_eq!(state.rip, CODE_1 + 1);
+            assert_eq!(state.gpr[Register::Rax as usize], 0);
+            assert_eq!(state.gpr[Register::Rdx as usize], 0);
+        }
+    }
+
+    #[test]
+    fn parallel_native_stop_before_tsc_resumes_with_one_tick() {
+        use std::sync::atomic::AtomicU8;
+        let Some(mut board) = parallel_ap_board(&[0x0f, 0x31, 0xf4]) else {
+            return;
+        };
+        let stop = AtomicU8::new(1);
+        let before = board.vcpu(1).unwrap().state.clone();
+        let stopped =
+            try_run_ap_with_time(&mut board, 8, true, Some(u64::MAX), 0, Some(&stop)).unwrap();
+        assert_eq!(stopped.retired, 0);
+        assert_eq!(stopped.device_ns, 0);
+        assert_eq!(board.vcpu(1).unwrap().state, before);
+        stop.store(0, Ordering::Release);
+        let resumed =
+            try_run_ap_with_time(&mut board, 8, true, Some(u64::MAX), 0, Some(&stop)).unwrap();
+        assert_eq!(resumed.retired, 2);
+        assert_eq!(resumed.device_ns, 1_000);
+        assert_eq!(board.vcpu(1).unwrap().state.rip, CODE_1 + 3);
+    }
+
+    #[test]
+    fn parallel_guest_tsc_ping_pong_100k() {
+        use crate::parallel_run::{
+            NmiPaging, ParallelConfig, ThreadRunOptions, run_threads_rooted,
+        };
+        use std::time::Duration;
+        const SHARED: u64 = 0x30_000;
+        let producer = [
+            0x0f, 0x31, // rdtsc
+            0x48, 0xc1, 0xe2, 0x20, // shl rdx, 32
+            0x48, 0x09, 0xd0, // or rax, rdx
+            0x48, 0x89, 0x07, // mov [rdi], rax
+            0xc7, 0x47, 8, 1, 0, 0, 0, // mov dword [rdi+8], 1
+            0x83, 0x7f, 8, 0, // wait: cmp dword [rdi+8], 0
+            0x75, 0xfa, // jne wait
+            0xff, 0xc9, // dec ecx
+            0x75, 0xe3, // jne rdtsc
+            0xf4,
+        ];
+        let consumer = [
+            0x83, 0x7f, 8, 1, // wait: cmp dword [rdi+8], 1
+            0x75, 0xfa, // jne wait
+            0x48, 0x8b, 0x1f, // mov rbx, [rdi]
+            0x0f, 0x31, // rdtsc
+            0x48, 0xc1, 0xe2, 0x20, // shl rdx, 32
+            0x48, 0x09, 0xd0, // or rax, rdx
+            0x48, 0x39, 0xd8, // cmp rax, rbx
+            0x72, 0x0c, // jb failure
+            0xc7, 0x47, 8, 0, 0, 0, 0, // mov dword [rdi+8], 0
+            0xff, 0xc9, // dec ecx
+            0x75, 0xde, // jne wait
+            0xf4, 0xc7, 0x47, 12, 1, 0, 0, 0, // failure: mov dword [rdi+12], 1
+            0xf4,
+        ];
+        let Some(mut board) = parallel_ap_board(&consumer) else {
+            return;
+        };
+        let cr3 = board.vcpu(1).unwrap().state.cr3.unwrap();
+        patch(&mut board, CODE_0, &producer);
+        for (cpu, rip, rsp) in [(0, CODE_0, STACK_0), (1, CODE_1, STACK_1)] {
+            let mut state = long_state(rip, rsp, cr3, false);
+            state.gpr[Register::Rdi as usize] = SHARED;
+            state.gpr[Register::Rcx as usize] = 100_000;
+            install(&mut board, cpu, state, FIRMWARE_EFER);
+        }
+        let shared = WindowsShared::interleaved(FIRMWARE_EFER, 2);
+        let observations: Vec<_> = (0..2)
+            .map(|_| Mutex::new(WindowsParallelObservation::default()))
+            .collect();
+        let quantum = |call: QuantumCall<'_, '_>| {
+            let mut local = observations[call.cpu].lock().unwrap();
+            let WindowsParallelObservation { cpl3_retired, smp } = &mut *local;
+            run_windows_vcpu_quantum(call, &shared, cpl3_retired, None, smp)
+        };
+        let (report, finished) = run_threads_rooted(
+            &mut board,
+            ParallelConfig {
+                quantum: 4096,
+                budget: 10_000_000_000,
+                ..ParallelConfig::default()
+            },
+            &quantum,
+            None,
+            ThreadRunOptions {
+                windows: true,
+                source_free: true,
+                nmi_paging: NmiPaging::Board,
+                discard_startup_port_ticks: true,
+                fetch_cache: true,
+            },
+            |control| control.wait_finished(Duration::from_secs(60)),
+        )
+        .unwrap();
+        assert!(finished, "guest exchange timed out: {report:?}");
+        assert_eq!(
+            report.finished,
+            crate::parallel_run::ParallelFinish::AllIdle,
+            "{report:?}; BSP={:?}; AP={:?}",
+            board.vcpu(0).unwrap().state,
+            board.vcpu(1).unwrap().state,
+        );
+        assert_eq!(board.vcpu(0).unwrap().state.gpr[Register::Rcx as usize], 0);
+        assert_eq!(board.vcpu(1).unwrap().state.gpr[Register::Rcx as usize], 0);
+        assert_eq!(
+            board
+                .bus_mut()
+                .read_physical(
+                    crate::GuestPhysicalAddress::new(SHARED + 12),
+                    crate::AccessWidth::Dword
+                )
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn parallel_busy_vcpu_wakes_sleeping_ap_at_timer_deadline() {
+        use crate::firmware_board::vcpu_quantum::fixture::{TO_AP, system};
+        use crate::idle_arbiter::SchedActivity;
+        use crate::parallel_run::{
+            NmiPaging, ParallelConfig, ThreadRunOptions, run_threads_rooted,
+        };
+        use crate::{AccessWidth, GuestPhysicalAddress, LOCAL_APIC_MMIO_BASE, MachineBus};
+        use std::sync::atomic::AtomicU64;
+        use std::time::Duration;
+        let Some(mut board) = parallel_ap_board(&[0xf4]) else {
+            return;
+        };
+        system(&mut board, false);
+        let cr3 = board.vcpu(1).unwrap().state.cr3.unwrap();
+        patch(&mut board, CODE_0, &[0x0f, 0x31, 0xeb, 0xfc]); // RDTSC; JMP back
+        let mut bsp = long_state(CODE_0, STACK_0, cr3, false);
+        bsp.rflags = 2;
+        install(&mut board, 0, bsp, FIRMWARE_EFER);
+        let mut ap = long_state(CODE_1, STACK_1, cr3, true);
+        ap.activity = Some(CpuActivity::Halted);
+        install(&mut board, 1, ap, FIRMWARE_EFER);
+        let write = |bus: &MachineBus, offset, value| {
+            bus.write_mmio_shared(
+                1,
+                GuestPhysicalAddress::new(LOCAL_APIC_MMIO_BASE + offset),
+                AccessWidth::Dword,
+                value,
+            )
+            .unwrap();
+        };
+        write(board.bus(), 0xf0, 0x1ff);
+        write(board.bus(), 0x320, u64::from(TO_AP));
+        write(board.bus(), 0x3e0, 0xb);
+        let armed_time = AtomicU64::new(u64::MAX);
+        let wake_time = AtomicU64::new(u64::MAX);
+        let host_run_time = AtomicU64::new(u64::MAX);
+        let shared = WindowsShared::interleaved(FIRMWARE_EFER, 2);
+        let observations: Vec<_> = (0..2)
+            .map(|_| Mutex::new(WindowsParallelObservation::default()))
+            .collect();
+        let quantum = |call: QuantumCall<'_, '_>| {
+            if call.cpu == 1 {
+                armed_time.store(
+                    call.env.parallel_time.as_ref().unwrap().last_timer_arm_ns(),
+                    Ordering::Release,
+                );
+                host_run_time
+                    .compare_exchange(
+                        u64::MAX,
+                        call.env.parallel_time.as_ref().unwrap().now_ns(),
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .ok();
+                wake_time
+                    .compare_exchange(
+                        u64::MAX,
+                        call.env
+                            .parallel_time
+                            .as_ref()
+                            .unwrap()
+                            .first_timer_post_ns(),
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .ok();
+            }
+            let mut local = observations[call.cpu].lock().unwrap();
+            let WindowsParallelObservation { cpl3_retired, smp } = &mut *local;
+            run_windows_vcpu_quantum(call, &shared, cpl3_retired, None, smp)
+        };
+        let (report, (deadline, observed)) = run_threads_rooted(
+            &mut board,
+            ParallelConfig {
+                quantum: 4096,
+                budget: 100_000_000,
+                ..ParallelConfig::default()
+            },
+            &quantum,
+            None,
+            ThreadRunOptions {
+                windows: true,
+                source_free: true,
+                nmi_paging: NmiPaging::Board,
+                discard_startup_port_ticks: true,
+                fetch_cache: true,
+            },
+            |control| {
+                assert!(
+                    control.wait_until(Duration::from_secs(5), || control.activity(1)
+                        == SchedActivity::Halted
+                        && control.cpu_report(1).sleeps > 0)
+                );
+                write(control.bus(), 0x380, 100_000);
+                assert!(
+                    control
+                        .wait_until(Duration::from_secs(5), || wake_time.load(Ordering::Acquire)
+                            != u64::MAX)
+                );
+                (
+                    armed_time.load(Ordering::Acquire),
+                    wake_time.load(Ordering::Acquire),
+                )
+            },
+        )
+        .unwrap();
+        assert!(report.cpus[1].wakes > 0, "{report:?}");
+        let host_run = host_run_time.load(Ordering::Acquire);
+        assert!(host_run >= observed);
+        eprintln!("timer deadline={deadline} posted={observed} AP host-run={host_run}");
+        assert!(
+            observed >= deadline && observed - deadline <= 4096,
+            "deadline {deadline}, observed {observed}"
+        );
+    }
+
+    #[test]
     fn windows_ap_timer_write_ends_its_quantum() {
         let mut code = vec![0x48, 0xb8]; // movabs rax, LOCAL_APIC_MMIO_BASE + 0x380
         code.extend_from_slice(&(crate::LOCAL_APIC_MMIO_BASE + 0x380).to_le_bytes());
@@ -1188,6 +1589,7 @@ mod tests {
                 uart_irq_source: parts.uart_irq_source,
                 uart_ioapic_source: parts.uart_ioapic_source,
                 rdtsc_clock: parts.rdtsc_clock,
+                parallel_time: None,
                 com1: &com1,
             };
             let lapic = parts.lapic.for_cpu(1).unwrap();

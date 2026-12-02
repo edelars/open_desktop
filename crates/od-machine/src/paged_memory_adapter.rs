@@ -2684,6 +2684,7 @@ pub(crate) fn run_cpl0_set_paged_2m_ram_observed_with_sweep(
         false,
         None,
         cr0_journal,
+        None,
     )
 }
 
@@ -2731,6 +2732,7 @@ pub(crate) fn run_cpl0_set_paged_turbo(
         None,
         Some(turbo),
         cr0_journal,
+        None,
     )
 }
 
@@ -2790,6 +2792,7 @@ pub(crate) fn run_cpl0_set_paged_2m_ram_with_cache(
         execution_observations,
         ExceptionDeliveryMode::Quantum,
         false,
+        None,
         None,
         None,
     )
@@ -2874,6 +2877,7 @@ pub(crate) fn run_cpl0_set_loop(
     stop_after_mmio: bool,
     on_syscall: Option<&mut dyn FnMut(SyscallEvent)>,
     cr0_journal: Option<&crate::cr0_journal::Cr0Journal>,
+    parallel_rdtsc: Option<&mut dyn FnMut(u64) -> Result<(u64, bool), ()>>,
 ) -> PagedCpl0SetReport {
     let trace = execution_observations
         .as_deref()
@@ -2918,6 +2922,7 @@ pub(crate) fn run_cpl0_set_loop(
             on_syscall,
             None,
             cr0_journal,
+            parallel_rdtsc,
         );
     }
     match (trace, elf) {
@@ -2945,6 +2950,7 @@ pub(crate) fn run_cpl0_set_loop(
             on_syscall,
             None,
             cr0_journal,
+            parallel_rdtsc,
         ),
         (true, false) => run_cpl0_set_loop_impl::<true, false, false>(
             state,
@@ -2970,6 +2976,7 @@ pub(crate) fn run_cpl0_set_loop(
             on_syscall,
             None,
             cr0_journal,
+            parallel_rdtsc,
         ),
         (false, true) => run_cpl0_set_loop_impl::<false, true, false>(
             state,
@@ -2995,6 +3002,7 @@ pub(crate) fn run_cpl0_set_loop(
             on_syscall,
             None,
             cr0_journal,
+            parallel_rdtsc,
         ),
         (false, false) => run_cpl0_set_loop_impl::<false, false, false>(
             state,
@@ -3020,6 +3028,7 @@ pub(crate) fn run_cpl0_set_loop(
             on_syscall,
             None,
             cr0_journal,
+            parallel_rdtsc,
         ),
     }
 }
@@ -3048,6 +3057,7 @@ pub(crate) fn run_cpl0_set_loop_turbo(
     stop_after_mmio: bool,
     on_syscall: Option<&mut dyn FnMut(SyscallEvent)>,
     cr0_journal: Option<&crate::cr0_journal::Cr0Journal>,
+    parallel_rdtsc: Option<&mut dyn FnMut(u64) -> Result<(u64, bool), ()>>,
 ) -> PagedCpl0SetReport {
     run_cpl0_set_loop_impl::<false, false, false>(
         state,
@@ -3073,6 +3083,7 @@ pub(crate) fn run_cpl0_set_loop_turbo(
         on_syscall,
         Some(turbo),
         cr0_journal,
+        parallel_rdtsc,
     )
 }
 
@@ -3105,6 +3116,7 @@ fn run_cpl0_set_loop_impl<
     mut on_syscall: Option<&mut dyn FnMut(SyscallEvent)>,
     turbo: Option<crate::turbo::TurboHook<'_>>,
     cr0_journal: Option<&crate::cr0_journal::Cr0Journal>,
+    mut parallel_rdtsc: Option<&mut dyn FnMut(u64) -> Result<(u64, bool), ()>>,
 ) -> PagedCpl0SetReport {
     // S7-32: a set with the CR8 member keeps CR8 in a cell the board binds to the LAPIC TPR at
     // the boundaries of this loop; without the binding the TPR would never see a CR8 write.
@@ -3177,6 +3189,8 @@ fn run_cpl0_set_loop_impl<
     let mut c5_split: Option<C5Split> = None;
     let mut syscall_events = std::collections::VecDeque::new();
     let mut instructions_executed = 0u64;
+    let parallel_boundary = std::cell::Cell::new(false);
+    let parallel_failed = std::cell::Cell::new(false);
     let mut cpl3_retired = 0u64;
     // S4-39c: under `with_user_mode` a committed `IRETQ` to CPL3 does not end the run: the loop
     // continues with the CPL3 entry on the same state. Without the member there is no CPL3 state.
@@ -3219,7 +3233,7 @@ fn run_cpl0_set_loop_impl<
             Some(paging.cr0()),
             "the walker snapshot holds the CR0 of the boundary"
         );
-        let stopped = stop();
+        let stopped = stop() || parallel_boundary.get();
         if stopped || (stop_after_mmio && mmio_written) {
             // The turbo engine: a quantum ended by the RDTSC tick alone goes on here, after
             // the board did what it does between two such quanta.
@@ -3405,7 +3419,19 @@ fn run_cpl0_set_loop_impl<
                 // At CPL3 the engine never stops at an RDTSC: it has no template there.
                 debug_assert!(!cpl3, "a turbo RDTSC exit at CPL3 at {:#x}", state.rip);
                 turbo_rdtsc_next = None;
-                let value = source();
+                let value = if let Some(read) = parallel_rdtsc.as_deref_mut() {
+                    match read(instructions_executed) {
+                        Ok((value, deadline)) => {
+                            parallel_boundary.set(deadline);
+                            value
+                        }
+                        Err(()) => {
+                            break (PagedCpl0SetExit::Run(RunExit::StopRequested), None, None);
+                        }
+                    }
+                } else {
+                    source()
+                };
                 state.gpr[od_isa::Register::Rax as usize] = u64::from(value as u32);
                 state.gpr[od_isa::Register::Rdx as usize] = u64::from((value >> 32) as u32);
                 state.rip = state.rip.wrapping_add(2);
@@ -3472,12 +3498,35 @@ fn run_cpl0_set_loop_impl<
                         *const (dyn crate::bus::SetStepMmio + 'static),
                     >(&io as &dyn crate::bus::SetStepMmio)
                 };
+                let has_parallel_source = parallel_rdtsc.is_some();
+                let mut checked = |prefix| {
+                    let result = parallel_rdtsc
+                        .as_deref_mut()
+                        .expect("parallel source exists")(prefix);
+                    match result {
+                        Ok((_, deadline)) if deadline => parallel_boundary.set(true),
+                        Err(()) => parallel_failed.set(true),
+                        _ => {}
+                    }
+                    result
+                };
+                let parallel_rdtsc_ptr = if has_parallel_source {
+                    Some(unsafe {
+                        std::mem::transmute::<
+                            &mut dyn FnMut(u64) -> Result<(u64, bool), ()>,
+                            *mut (dyn FnMut(u64) -> Result<(u64, bool), ()> + 'static),
+                        >(&mut checked)
+                    })
+                } else {
+                    None
+                };
                 let mut env = crate::turbo::RunEnv {
                     ram,
                     paging,
                     context,
                     engine: std::ptr::null_mut(),
                     rdtsc: rdtsc_ptr,
+                    parallel_rdtsc: parallel_rdtsc_ptr,
                     fast: fast_ptr,
                     irq: irq_ptr,
                     executed_at_start: instructions_executed,
@@ -3528,6 +3577,18 @@ fn run_cpl0_set_loop_impl<
                 if outcome.retired > 0 {
                     *deliveries_without_retirement = 0;
                 }
+                if matches!(
+                    outcome.exit,
+                    crate::turbo::TurboExit::Slow
+                        | crate::turbo::TurboExit::Rdtsc
+                        | crate::turbo::TurboExit::Budget
+                ) && (parallel_failed.get()
+                    || hook
+                        .native_stop
+                        .is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Acquire) != 0))
+                {
+                    break (PagedCpl0SetExit::Run(RunExit::StopRequested), None, None);
+                }
                 match outcome.exit {
                     crate::turbo::TurboExit::Budget => continue,
                     crate::turbo::TurboExit::Kick => {
@@ -3544,7 +3605,23 @@ fn run_cpl0_set_loop_impl<
                         if outcome.retired == 0
                             && let Some(source) = rdtsc.as_mut()
                         {
-                            let value = source();
+                            let value = if let Some(read) = parallel_rdtsc.as_deref_mut() {
+                                match read(instructions_executed) {
+                                    Ok((value, deadline)) => {
+                                        parallel_boundary.set(deadline);
+                                        value
+                                    }
+                                    Err(()) => {
+                                        break (
+                                            PagedCpl0SetExit::Run(RunExit::StopRequested),
+                                            None,
+                                            None,
+                                        );
+                                    }
+                                }
+                            } else {
+                                source()
+                            };
                             state.gpr[od_isa::Register::Rax as usize] = u64::from(value as u32);
                             state.gpr[od_isa::Register::Rdx as usize] =
                                 u64::from((value >> 32) as u32);
@@ -3747,7 +3824,43 @@ fn run_cpl0_set_loop_impl<
             .as_mut()
             .map(|source| &mut **source as &mut dyn FnMut() -> u64);
         let rax_before = state.gpr[od_isa::Register::Rax as usize];
-        let result = if cpl3 {
+        let result = if let Some(source) = parallel_rdtsc.as_deref_mut() {
+            let mut checked = || {
+                let (value, deadline) = source(instructions_executed)?;
+                parallel_boundary.set(deadline);
+                Ok(value)
+            };
+            if cpl3 {
+                od_isa::execute::run_with_cpl3_profile_set_fallible_tsc(
+                    state,
+                    &mut memory,
+                    run_config,
+                    current_rflags_defined,
+                    set,
+                    &mut checked,
+                    || false,
+                )
+                .map(|done| Cpl0ProfileSetResult {
+                    exit: match done.exit {
+                        Cpl0ProfileSetExit::Run(run) => Cpl0ProfileSetExit::Run(run),
+                        _ => Cpl0ProfileSetExit::Run(RunExit::Unsupported { opcode: 0x0f }),
+                    },
+                    instructions_executed: done.instructions_executed,
+                    rflags_defined: done.rflags_defined,
+                })
+            } else {
+                od_isa::execute::run_with_cpl0_profile_set_and_pio_fallible_tsc(
+                    state,
+                    &mut memory,
+                    run_config,
+                    current_rflags_defined,
+                    set,
+                    &mut checked,
+                    &mut port,
+                    || false,
+                )
+            }
+        } else if cpl3 {
             // The CPL3 entry has no port and only ever returns `Run` (S4-39a).
             run_with_cpl3_profile_set(
                 state,

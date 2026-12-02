@@ -3309,6 +3309,7 @@ struct StepRuntime<'source, 'sti, 'stop, 'decoded> {
     rdtsc_source: Option<&'source mut dyn FnMut() -> u64>,
     sti_sequence: Option<&'sti mut StiSequenceProgress>,
     exact_hlt_only: bool,
+    stop_after_tsc_read: bool,
     stop_requested: &'stop mut dyn FnMut() -> bool,
     /// ADR-0023 slice C2a: the instruction the CPL3 entry already decoded at `state.rip`. The step
     /// takes it once in place of its own `long_decode::decode` (between that decode and the step
@@ -3329,6 +3330,7 @@ impl<'source, 'sti, 'stop, 'decoded> StepRuntime<'source, 'sti, 'stop, 'decoded>
             rdtsc_source,
             sti_sequence,
             exact_hlt_only,
+            stop_after_tsc_read: false,
             stop_requested,
             predecoded: None,
         }
@@ -30506,6 +30508,7 @@ pub fn run_with_cpl0_profile_set(
         PrivilegeLevel::Ring0,
         None,
         None,
+        false,
     )?;
     // A pending effect means the run loop stopped right after the retired
     // MOV CR3; its placeholder exit is replaced by the typed one. A pending
@@ -30552,6 +30555,7 @@ pub fn run_with_cpl0_profile_set_and_pio<P: crate::PortIo>(
         pio,
         stop_requested,
         None,
+        false,
     )
 }
 
@@ -30614,6 +30618,7 @@ pub fn run_with_cpl0_profile_set_and_pio_batched<P: crate::PortIo, M: GuestMemor
         pio,
         stop_requested,
         Some(boundary),
+        false,
     )
 }
 
@@ -30628,6 +30633,7 @@ fn run_cpl0_profile_set_with_pio<P: crate::PortIo, M: GuestMemory>(
     pio: &mut P,
     stop_requested: impl FnMut() -> bool,
     boundary: Option<BatchCheck<'_, M>>,
+    stop_after_tsc_read: bool,
 ) -> Result<Cpl0ProfileSetResult<P::Error>, Cpl0ProfileSetInputError> {
     let mut capture = PortErrorCapture {
         port: pio,
@@ -30645,6 +30651,7 @@ fn run_cpl0_profile_set_with_pio<P: crate::PortIo, M: GuestMemory>(
         PrivilegeLevel::Ring0,
         boundary,
         None,
+        stop_after_tsc_read,
     )?;
     // The failed instruction did not retire, so a port error, a user entry and a CR3 effect
     // cannot be pending together.
@@ -30662,6 +30669,93 @@ fn run_cpl0_profile_set_with_pio<P: crate::PortIo, M: GuestMemory>(
         instructions_executed: result.instructions_executed,
         rflags_defined: result.rflags_defined,
     })
+}
+
+/// As [`run_with_cpl0_profile_set_and_pio`], with a fallible TSC source. A failed
+/// read stops before the instruction commits; callers retain the error in their callback.
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_cpl0_profile_set_and_pio_fallible_tsc<P: crate::PortIo>(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    config: RunConfig,
+    initial_rflags_defined: u64,
+    set: &Cpl0ProfileSet<'_>,
+    source: &mut dyn FnMut() -> Result<u64, ()>,
+    pio: &mut P,
+    mut stop_requested: impl FnMut() -> bool,
+) -> Result<Cpl0ProfileSetResult<P::Error>, Cpl0ProfileSetInputError> {
+    let failed = Cell::new(false);
+    let just_read = Cell::new(false);
+    let mut adapted = || {
+        just_read.set(true);
+        match source() {
+            Ok(value) => value,
+            Err(()) => {
+                failed.set(true);
+                0
+            }
+        }
+    };
+    run_cpl0_profile_set_with_pio(
+        state,
+        memory,
+        config,
+        initial_rflags_defined,
+        set,
+        Some(&mut adapted),
+        pio,
+        || {
+            if just_read.replace(false) {
+                failed.get()
+            } else {
+                stop_requested()
+            }
+        },
+        None,
+        true,
+    )
+}
+
+/// As [`run_with_cpl3_profile_set`], with a fallible TSC source. A failed read
+/// stops before the instruction commits; callers retain the error in their callback.
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_cpl3_profile_set_fallible_tsc(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    config: RunConfig,
+    initial_rflags_defined: u64,
+    set: &Cpl0ProfileSet<'_>,
+    source: &mut dyn FnMut() -> Result<u64, ()>,
+    mut stop_requested: impl FnMut() -> bool,
+) -> Result<Cpl0ProfileSetResult, Cpl0ProfileSetInputError> {
+    let failed = Cell::new(false);
+    let just_read = Cell::new(false);
+    let mut adapted = || {
+        just_read.set(true);
+        match source() {
+            Ok(value) => value,
+            Err(()) => {
+                failed.set(true);
+                0
+            }
+        }
+    };
+    run_with_cpl3_profile_set_inner(
+        state,
+        memory,
+        config,
+        initial_rflags_defined,
+        set,
+        Some(&mut adapted),
+        || {
+            if just_read.replace(false) {
+                failed.get()
+            } else {
+                stop_requested()
+            }
+        },
+        true,
+    )
 }
 
 /// S4-39a: the CPL3 entry of the profile set. Executes user code (`config.context.privilege`
@@ -30711,7 +30805,29 @@ pub fn run_with_cpl3_profile_set(
     initial_rflags_defined: u64,
     set: &Cpl0ProfileSet<'_>,
     rdtsc_source: Option<&mut dyn FnMut() -> u64>,
+    stop_requested: impl FnMut() -> bool,
+) -> Result<Cpl0ProfileSetResult, Cpl0ProfileSetInputError> {
+    run_with_cpl3_profile_set_inner(
+        state,
+        memory,
+        config,
+        initial_rflags_defined,
+        set,
+        rdtsc_source,
+        stop_requested,
+        false,
+    )
+}
+
+fn run_with_cpl3_profile_set_inner(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    config: RunConfig,
+    initial_rflags_defined: u64,
+    set: &Cpl0ProfileSet<'_>,
+    rdtsc_source: Option<&mut dyn FnMut() -> u64>,
     mut stop_requested: impl FnMut() -> bool,
+    stop_after_tsc_read: bool,
 ) -> Result<Cpl0ProfileSetResult, Cpl0ProfileSetInputError> {
     if config.context.privilege != PrivilegeLevel::Ring3 || !ring3_state_admitted(state) {
         return Err(Cpl0ProfileSetInputError::WrongPrivilege);
@@ -30760,6 +30876,7 @@ pub fn run_with_cpl3_profile_set(
                     PrivilegeLevel::Ring3,
                     None,
                     None,
+                    false,
                 )
                 .is_ok_and(|(probe, cr3_effect, user_entry)| {
                     probe.exit == RunExit::InstructionBudgetExhausted
@@ -30808,6 +30925,7 @@ pub fn run_with_cpl3_profile_set(
             PrivilegeLevel::Ring3,
             None,
             decoded.as_ref(),
+            stop_after_tsc_read,
         );
         let Ok((result, cr3_effect, user_entry)) = inner else {
             // An admission error of the step: after a retired instruction changed an admitted
@@ -31311,6 +31429,7 @@ fn run_cpl0_profile_set_inner<M: GuestMemory>(
     required_privilege: PrivilegeLevel,
     boundary: Option<BatchCheck<'_, M>>,
     predecoded: Option<&long_decode::Instruction>,
+    stop_after_tsc_read: bool,
 ) -> Result<
     (
         RunResult,
@@ -31661,6 +31780,7 @@ fn run_cpl0_profile_set_inner<M: GuestMemory>(
         },
         StepRuntime {
             predecoded,
+            stop_after_tsc_read,
             ..StepRuntime::new(rdtsc_source, None, false, &mut stop_requested)
         },
         batch,
@@ -32305,6 +32425,7 @@ fn run_configured_with_profile_mode<const NO_PROFILES: bool, M: GuestMemory>(
                     profiles,
                     StepRuntime {
                         predecoded: predecoded.take(),
+                        stop_after_tsc_read: runtime.stop_after_tsc_read,
                         ..StepRuntime::new(
                             Some(&mut *source),
                             sti_sequence.as_mut(),
@@ -39107,6 +39228,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         rdtsc_source,
         sti_sequence,
         exact_hlt_only,
+        stop_after_tsc_read,
         stop_requested,
         predecoded,
     } = runtime;
@@ -45920,6 +46042,9 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             }));
         }
         let value = source();
+        if stop_after_tsc_read && stop_requested() {
+            return Ok(StepOutcome::StopRequested);
+        }
         state.gpr[Register::Rax as usize] = u64::from(value as u32);
         state.gpr[Register::Rdx as usize] = u64::from((value >> 32) as u32);
         state.rip = next_rip;
@@ -46165,6 +46290,9 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                     }
                 };
                 let value = source();
+                if stop_after_tsc_read && stop_requested() {
+                    return Ok(StepOutcome::StopRequested);
+                }
                 state.gpr[Register::Rax as usize] = u64::from(value as u32);
                 state.gpr[Register::Rdx as usize] = value >> 32;
                 state.rip = next_rip;
@@ -88319,6 +88447,62 @@ mod tests {
             );
             assert_eq!(state, before, "{bytes:02x?}");
             assert!(memory.accesses.is_empty(), "{bytes:02x?}");
+        }
+    }
+
+    #[test]
+    fn fallible_tsc_stops_before_rdtsc_commit() {
+        struct NoPort;
+        impl crate::PortIo for NoPort {
+            type Error = ();
+            fn read_u8(&mut self, _: u16) -> Result<u8, ()> {
+                unreachable!()
+            }
+            fn write_u8(&mut self, _: u16, _: u8) -> Result<(), ()> {
+                unreachable!()
+            }
+        }
+        let set = Cpl0ProfileSet::new(ControlRegisterPolicy::Cpl0BaseLong64V1).with_rdtsc();
+        for code in [&[0x0f, 0x31][..]] {
+            let mut state = LongModeState {
+                cr0: Some(Cr0Profile::BASE),
+                cr4: Some(Cr4Profile::BASE),
+                sti_shadow: Some(crate::StiShadow::Clear),
+                activity: Some(crate::CpuActivity::Running),
+                rflags: 2,
+                ..LongModeState::default()
+            };
+            state.gpr[Register::Rcx as usize] = 0x10;
+            state.gpr[Register::Rax as usize] = 123;
+            state.gpr[Register::Rdx as usize] = 456;
+            let before = state.clone();
+            let mut memory = Memory::new(code);
+            let mut calls = 0;
+            let result = run_with_cpl0_profile_set_and_pio_fallible_tsc(
+                &mut state,
+                &mut memory,
+                RunConfig {
+                    instruction_budget: 1,
+                    stop_rip: None,
+                    context: AccessContext {
+                        privilege: PrivilegeLevel::Ring0,
+                        ..AccessContext::default()
+                    },
+                },
+                crate::INTEGER_FLAGS,
+                &set,
+                &mut || {
+                    calls += 1;
+                    Err(())
+                },
+                &mut NoPort,
+                || false,
+            )
+            .unwrap();
+            assert_eq!(result.exit, Cpl0ProfileSetExit::Run(RunExit::StopRequested));
+            assert_eq!(result.instructions_executed, 0);
+            assert_eq!(state, before);
+            assert_eq!(calls, 1);
         }
     }
 
@@ -185172,6 +185356,54 @@ mod fxsave_rip_tests {
                 assert!(memory.data_accesses == 0);
             }
         }
+    }
+
+    #[test]
+    fn fallible_tsc_check_preserves_tsd_fault_priority() {
+        let mut state = LongModeState {
+            cr3: None,
+            cr4: None,
+            sti_shadow: None,
+            rip: 0x1000,
+            rflags: 2,
+            ..LongModeState::default()
+        };
+        let before = state.clone();
+        let mut memory = SepMemory::new(&[0x0f, 0x31], 0x1000);
+        let calls = Cell::new(0);
+        let mut source = || {
+            calls.set(calls.get() + 1);
+            0
+        };
+        let mut stop = || true;
+        let mut flags = crate::INTEGER_FLAGS;
+        let result = step_configured(
+            &mut state,
+            &mut memory,
+            AccessContext {
+                privilege: PrivilegeLevel::Ring3,
+                ..AccessContext::default()
+            },
+            &mut flags,
+            ExecutionProfiles {
+                rdtsc: Some(RdtscControls { cr4_tsd: true }),
+                ..ExecutionProfiles::EMPTY
+            },
+            StepRuntime {
+                stop_after_tsc_read: true,
+                ..StepRuntime::new(Some(&mut source), None, false, &mut stop)
+            },
+        );
+        assert_eq!(
+            result,
+            Ok(StepOutcome::Fault(ArchitecturalFault {
+                vector: 13,
+                error_code: Some(0),
+                linear_address: None
+            }))
+        );
+        assert_eq!(calls.get(), 0);
+        assert_eq!(state, before);
     }
 
     #[test]

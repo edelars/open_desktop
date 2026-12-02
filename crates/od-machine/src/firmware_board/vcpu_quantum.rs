@@ -174,6 +174,7 @@ struct QuantumEnv<'a> {
     /// The gate of the split `LOCK` of a vCPU thread of the parallel mode.
     gate: Option<&'a dyn SplitLockGate>,
     rdtsc_clock: Option<&'a VirtualClockHandle>,
+    parallel_time: Option<&'a crate::clock_owner::ParallelTimeDomain>,
     check_acpi_stop: bool,
     stop_after_mmio: bool,
     stop_on_pit_write: bool,
@@ -213,7 +214,12 @@ fn quantum_loop(
     cr8: Option<&crate::irq_source::Cr8TprLink<'_>>,
     turbo: &mut Option<crate::turbo::TurboHook<'_>>,
     cr0_journal: Option<&crate::cr0_journal::Cr0Journal>,
-) -> (PagedCpl0SetReport, u64, IrqCounters) {
+) -> (
+    PagedCpl0SetReport,
+    u64,
+    IrqCounters,
+    Option<crate::VirtualClockError>,
+) {
     let QuantumEnv {
         lapic,
         uart,
@@ -223,6 +229,7 @@ fn quantum_loop(
         board_source,
         gate,
         rdtsc_clock,
+        parallel_time,
         check_acpi_stop,
         stop_after_mmio,
         stop_on_pit_write,
@@ -272,6 +279,19 @@ fn quantum_loop(
             clock.snapshot().tsc().wrapping_add(guest_tsc_offset)
         }
     });
+    let mut time_run = parallel_time.map(crate::clock_owner::ParallelTimeRun::new);
+    let mut time_error = None;
+    let mut parallel_read = |prefix| match time_run
+        .as_mut()
+        .expect("parallel time exists")
+        .charge_tsc_read(prefix)
+    {
+        Ok((base, deadline)) => Ok((base.wrapping_add(guest_tsc_offset), deadline)),
+        Err(error) => {
+            time_error = Some(error);
+            Err(())
+        }
+    };
     let cache_ap_boundary = cpu != BOOT_VCPU_INDEX && irq_epoch.is_some();
     let device_accesses = cache_ap_boundary.then(|| bus.machine().device_access_counter());
     // Timer register writes by this vCPU go through the bus; the first stop check
@@ -342,6 +362,8 @@ fn quantum_loop(
             stop_after_mmio,
             on_syscall,
             cr0_journal,
+            parallel_time
+                .map(|_| &mut parallel_read as &mut dyn FnMut(u64) -> Result<(u64, bool), ()>),
         )
     } else {
         run_cpl0_set_loop(
@@ -371,6 +393,8 @@ fn quantum_loop(
             stop_after_mmio,
             on_syscall,
             cr0_journal,
+            parallel_time
+                .map(|_| &mut parallel_read as &mut dyn FnMut(u64) -> Result<(u64, bool), ()>),
         )
     };
 
@@ -382,10 +406,14 @@ fn quantum_loop(
         report.exit,
         PagedCpl0SetExit::Run(RunExit::RepIterationBudgetExhausted)
     );
-    let rdtsc_ns =
+    drop(parallel_read);
+    let rdtsc_ns = if let Some(run) = &time_run {
+        run.tsc_ticks() * RDTSC_TICK_NS
+    } else {
         u64::from(rdtsc_read.get() || turbo_rdtsc_tick.load(std::sync::atomic::Ordering::Relaxed))
-            * RDTSC_TICK_NS;
-    (report, rdtsc_ns, counters)
+            * RDTSC_TICK_NS
+    };
+    (report, rdtsc_ns, counters, time_error)
 }
 
 /// The result of a quantum from its report, after the pump and the device ticks: an exit of a
@@ -505,7 +533,7 @@ impl LoadedFirmwareBoard {
             *set
         };
         let mut turbo = None;
-        let (report, rdtsc_ns, irq) = quantum_loop(
+        let (report, rdtsc_ns, irq, time_error) = quantum_loop(
             &mut self.vcpus[cpu],
             cpu,
             LoopBus::Exclusive(&mut self.bus),
@@ -518,6 +546,7 @@ impl LoadedFirmwareBoard {
                 board_source: &mut *self.irq_source,
                 gate: None,
                 rdtsc_clock: linux.then_some(&self.clock),
+                parallel_time: None,
                 check_acpi_stop: linux,
                 stop_after_mmio: service_nvme,
                 stop_on_pit_write: linux,
@@ -538,6 +567,7 @@ impl LoadedFirmwareBoard {
             None,
         );
 
+        debug_assert!(time_error.is_none());
         self.pump_uart_transmit(report.instructions_executed);
         if service_nvme
             && !stop()
@@ -591,6 +621,7 @@ pub(crate) struct ThreadQuantumEnv<'a> {
     pub(crate) uart_ioapic_source: Option<&'a UartIoapicIrqSource>,
     /// Clock read by a shared Linux-profile interpreter; the scheduler owns advancement.
     pub(crate) rdtsc_clock: Option<&'a VirtualClockHandle>,
+    pub(crate) parallel_time: Option<std::sync::Arc<crate::clock_owner::ParallelTimeDomain>>,
     /// The COM1 log. The lock is taken for the whole pump (it is above the UART lock: the pump
     /// takes the UART's lock under it, nothing takes this one under the UART's).
     pub(crate) com1: &'a Mutex<&'a mut super::Com1Log>,
@@ -778,7 +809,7 @@ pub(crate) fn run_shared_set_quantum(
     env.pump_uart_transmit();
     let set = set.route_pci_config_through_port_io();
 
-    let (report, rdtsc_ns, irq) = quantum_loop(
+    let (report, rdtsc_ns, irq, time_error) = quantum_loop(
         vcpu,
         cpu,
         LoopBus::Shared(env.bus),
@@ -791,6 +822,7 @@ pub(crate) fn run_shared_set_quantum(
             board_source,
             gate,
             rdtsc_clock: env.rdtsc_clock,
+            parallel_time: env.parallel_time.as_deref(),
             check_acpi_stop: true,
             stop_after_mmio: nvme_pending.is_some(),
             stop_on_pit_write: env.stop_on_pit_write,
@@ -826,7 +858,15 @@ pub(crate) fn run_shared_set_quantum(
         },
         vcpu,
     );
-    let executed = if let Some(detail) = revocation_error {
+    let executed = if let Some(error) = time_error {
+        match executed {
+            Ok(executed) => Err(RunFailure::after(
+                executed,
+                FirmwareBoardError::Clock(error),
+            )),
+            Err(failure) => Err(failure),
+        }
+    } else if let Some(detail) = revocation_error {
         let error = FirmwareBoardError::CodeWatchRevocationTimeout { cpu, detail };
         match executed {
             Ok(executed) => Err(RunFailure::after(executed, error)),
@@ -880,6 +920,7 @@ pub(crate) fn run_litmus_ram_quantum(
         None,
         ExceptionDeliveryMode::Quantum,
         false,
+        None,
         None,
         None,
     );

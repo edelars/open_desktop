@@ -1,6 +1,6 @@
 //! Memory-mapped TPM 2.0 command/response buffer, using PTP 1.07 register semantics.
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use od_tpm::command::HEADER_SIZE;
 use od_tpm::marshal::limits::{MAX_COMMAND_SIZE, MAX_RESPONSE_SIZE};
@@ -177,6 +177,7 @@ pub(crate) struct TpmCrbHandle {
     state: Arc<Mutex<State>>,
     /// The board clock, read before the state is locked to time the register access counters.
     clock: VirtualClockHandle,
+    parallel_time: Arc<RwLock<Option<Arc<crate::clock_owner::ParallelTimeDomain>>>>,
 }
 
 /// Trusted platform access to the H-CRTM and establishment fields of CRB `TPM_LOC_CTRL`.
@@ -219,6 +220,7 @@ impl TpmCrb {
                     fail_startup: false,
                 })),
                 clock: clock.clone(),
+                parallel_time: Arc::new(RwLock::new(None)),
             },
             clock,
         })
@@ -230,6 +232,28 @@ impl TpmCrb {
 }
 
 impl TpmCrbHandle {
+    /// The runner installs the mirror before spawning workers and removes it after join.
+    pub(crate) fn set_parallel_time(
+        &self,
+        domain: Option<Arc<crate::clock_owner::ParallelTimeDomain>>,
+    ) {
+        *self
+            .parallel_time
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = domain;
+    }
+
+    fn parallel_time(&self) -> Option<Arc<crate::clock_owner::ParallelTimeDomain>> {
+        self.parallel_time
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn now_ns(&self) -> u64 {
+        self.parallel_time()
+            .map_or_else(|| self.clock.snapshot().now_ns(), |domain| domain.now_ns())
+    }
     pub(crate) fn platform_port<'a>(
         &'a self,
         clock: &'a VirtualClockHandle,
@@ -272,7 +296,7 @@ impl TpmCrbHandle {
 
     pub(crate) fn read(&self, access: DeviceAccess) -> Result<u64, DeviceError> {
         let access = Access::checked(access)?;
-        let now_ns = self.clock.snapshot().now_ns();
+        let now_ns = self.now_ns();
         let mut state = lock(&self.state);
         state.log.count_access(&access, false, now_ns);
         Ok(state.read(access))
@@ -285,7 +309,7 @@ impl TpmCrbHandle {
         sample_time: &dyn Fn() -> Result<u64, DeviceError>,
     ) -> Result<(), DeviceError> {
         let access = Access::checked(access)?;
-        let now_ns = self.clock.snapshot().now_ns();
+        let now_ns = self.now_ns();
         let mut state = lock(&self.state);
         state.log.count_access(&access, true, now_ns);
         state.write(access, value, sample_time)
@@ -613,9 +637,12 @@ impl BusDevice for TpmCrb {
     }
 
     fn write(&mut self, access: DeviceAccess, value: u64) -> Result<(), DeviceError> {
-        let clock = &self.clock;
-        self.handle
-            .write(access, value, &|| Ok(clock.snapshot().now_ns()))
+        if let Some(domain) = self.handle.parallel_time() {
+            self.handle.write(access, value, &|| Ok(domain.now_ns()))
+        } else {
+            self.handle
+                .write(access, value, &|| Ok(self.clock.snapshot().now_ns()))
+        }
     }
 
     fn write_at_time(
@@ -624,7 +651,11 @@ impl BusDevice for TpmCrb {
         value: u64,
         sample_time: &dyn Fn() -> Result<u64, DeviceError>,
     ) -> Result<(), DeviceError> {
-        self.handle.write(access, value, sample_time)
+        if let Some(domain) = self.handle.parallel_time() {
+            self.handle.write(access, value, &|| Ok(domain.now_ns()))
+        } else {
+            self.handle.write(access, value, sample_time)
+        }
     }
 }
 
@@ -952,6 +983,84 @@ mod tests {
             write(&mut crb, CTRL_START, RSP_RETRY);
             assert_eq!(read(&mut crb, BUFFER_OFFSET), 0);
         }
+    }
+
+    #[test]
+    fn parallel_crb_command_and_diagnostics_read_the_published_mirror() {
+        const READ_CLOCK: [u8; 10] = [0x80, 1, 0, 0, 0, 10, 0, 0, 1, 0x81];
+        let mut crb = fresh();
+        write(&mut crb, LOC_CTRL, 1);
+        write(&mut crb, CTRL_REQ, 2);
+        write(&mut crb, CTRL_REQ, 1);
+        send(&mut crb, &STARTUP);
+        write(&mut crb, CTRL_START, 1);
+        assert_eq!(response_code(&mut crb), Rc::SUCCESS.0);
+        let mirror_clock = VirtualClockHandle::new(1_000_000_000).unwrap();
+        let mut owner = crate::clock_owner::ClockOwner::new(&mirror_clock, Vec::new()).unwrap();
+        let domain = owner.enable_parallel_time();
+        crb.handle().set_parallel_time(Some(domain));
+        owner.account_device_ns(13_000_000).unwrap();
+        assert_eq!(crb.clock.snapshot().now_ns(), 0);
+        write(&mut crb, CTRL_REQ, 2);
+        write(&mut crb, CTRL_REQ, 1);
+        send(&mut crb, &READ_CLOCK);
+        write(&mut crb, CTRL_START, 1);
+        assert_eq!(response_code(&mut crb), Rc::SUCCESS.0);
+        let mut bytes = [0u8; 8];
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            *byte = crb
+                .read(access(BUFFER_OFFSET + 18 + i as u64, AccessWidth::Byte))
+                .unwrap() as u8;
+        }
+        assert_eq!(u64::from_be_bytes(bytes), 13);
+        assert_eq!(
+            crb.handle()
+                .command_log()
+                .entries()
+                .last()
+                .unwrap()
+                .virtual_ns,
+            13_000_000
+        );
+        let supplied_calls = Cell::new(0);
+        write(&mut crb, CTRL_REQ, 2);
+        write(&mut crb, CTRL_REQ, 1);
+        send(&mut crb, &READ_CLOCK);
+        crb.write_at_time(access(CTRL_START, AccessWidth::Dword), 1, &|| {
+            supplied_calls.set(supplied_calls.get() + 1);
+            Ok(22_000_000)
+        })
+        .unwrap();
+        assert_eq!(supplied_calls.get(), 0);
+        assert_eq!(
+            crb.handle()
+                .command_log()
+                .entries()
+                .last()
+                .unwrap()
+                .virtual_ns,
+            13_000_000
+        );
+        crb.handle().set_parallel_time(None);
+        assert_eq!(crb.handle().now_ns(), 0);
+        write(&mut crb, CTRL_REQ, 2);
+        write(&mut crb, CTRL_REQ, 1);
+        send(&mut crb, &READ_CLOCK);
+        crb.write_at_time(access(CTRL_START, AccessWidth::Dword), 1, &|| {
+            supplied_calls.set(supplied_calls.get() + 1);
+            Ok(22_000_000)
+        })
+        .unwrap();
+        assert_eq!(supplied_calls.get(), 1);
+        assert_eq!(
+            crb.handle()
+                .command_log()
+                .entries()
+                .last()
+                .unwrap()
+                .virtual_ns,
+            22_000_000
+        );
     }
 
     #[test]

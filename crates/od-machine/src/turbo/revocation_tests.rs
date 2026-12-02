@@ -69,6 +69,7 @@ fn run_env(memory: &PhysicalMemory, paging: Long64ProbeConfig) -> RunEnv<'_> {
         },
         engine: std::ptr::null_mut(),
         rdtsc: None,
+        parallel_rdtsc: None,
         fast: None,
         irq: None,
         executed_at_start: 0,

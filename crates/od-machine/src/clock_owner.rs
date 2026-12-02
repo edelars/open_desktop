@@ -58,6 +58,10 @@ pub(crate) struct ParallelTimeDomain {
     now_mirror: AtomicU64,
     tsc_floor: AtomicU64,
     deadline_hint: AtomicU64,
+    #[cfg(test)]
+    first_timer_post_ns: AtomicU64,
+    #[cfg(test)]
+    last_timer_arm_ns: AtomicU64,
     tsc_hz: u64,
 }
 
@@ -67,6 +71,10 @@ impl ParallelTimeDomain {
             now_mirror: AtomicU64::new(now_ns),
             tsc_floor: AtomicU64::new(0),
             deadline_hint: AtomicU64::new(u64::MAX),
+            #[cfg(test)]
+            first_timer_post_ns: AtomicU64::new(u64::MAX),
+            #[cfg(test)]
+            last_timer_arm_ns: AtomicU64::new(u64::MAX),
             tsc_hz,
         }
     }
@@ -86,8 +94,24 @@ impl ParallelTimeDomain {
             .store(deadline.unwrap_or(u64::MAX), Ordering::Release);
     }
 
+    pub(crate) fn publish_earlier_deadline(&self, deadline: u64) {
+        #[cfg(test)]
+        self.last_timer_arm_ns.store(deadline, Ordering::Release);
+        self.deadline_hint.fetch_min(deadline, Ordering::AcqRel);
+    }
+
     pub(crate) fn deadline_hint(&self) -> u64 {
         self.deadline_hint.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_timer_arm_ns(&self) -> u64 {
+        self.last_timer_arm_ns.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn first_timer_post_ns(&self) -> u64 {
+        self.first_timer_post_ns.load(Ordering::Acquire)
     }
 
     /// Return the globally floored base before applying any per-vCPU offset. The caller
@@ -359,6 +383,17 @@ impl ClockOwner {
             } else {
                 false
             };
+            #[cfg(test)]
+            if raised {
+                if let Some(domain) = &self.parallel_time {
+                    let _ = domain.first_timer_post_ns.compare_exchange(
+                        u64::MAX,
+                        self.now_ns(),
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                }
+            }
             fired.push(raised);
         }
         Ok(fired)
@@ -436,6 +471,38 @@ mod tests {
         assert_eq!(run.charge_tsc_read(1), Ok((9_000, true)));
         assert_eq!(run.tsc_ticks(), 2);
         assert_eq!(run.projected_ns(2), Ok(2_012));
+    }
+
+    #[test]
+    fn parallel_floor_preserves_happens_before_for_100k_exchanges() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let domain = ParallelTimeDomain::new(0, 1_000_000_000);
+        let sent = AtomicU64::new(0);
+        let ack = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for round in 1..=100_000 {
+                    while ack.load(Ordering::Acquire) != round - 1 {
+                        std::hint::spin_loop();
+                    }
+                    let value = domain.base_tsc(round).unwrap();
+                    sent.store(value, Ordering::Release);
+                }
+            });
+            scope.spawn(|| {
+                for round in 1..=100_000 {
+                    let value = loop {
+                        let value = sent.load(Ordering::Acquire);
+                        if value >= round {
+                            break value;
+                        }
+                        std::hint::spin_loop();
+                    };
+                    assert!(domain.base_tsc(0).unwrap() >= value);
+                    ack.store(round, Ordering::Release);
+                }
+            });
+        });
     }
 
     #[test]

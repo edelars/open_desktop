@@ -992,6 +992,7 @@ fn scalar_helper_env<'a>(
         context: context(),
         engine: std::ptr::null_mut(),
         rdtsc: None,
+        parallel_rdtsc: None,
         fast: None,
         irq: None,
         executed_at_start: 0,
@@ -7278,6 +7279,7 @@ fn rdtsc_helper_does_not_extend_a_stopped_run() {
         context: context(),
         engine: engine.get(),
         rdtsc: Some(&mut *source),
+        parallel_rdtsc: None,
         fast: Some(&mut *fast),
         irq: None,
         executed_at_start: 0,
@@ -7314,7 +7316,10 @@ fn rdtsc_helper_does_not_extend_a_stopped_run() {
     // SAFETY: ctx points to the live RunEnv; state, callbacks, and engine all outlive the call.
     let result = unsafe { super::rdtsc_helper(&mut ctx, &mut state, CODE + 0x40, 1) };
 
-    assert_eq!(result, -1, "the set loop must handle the stopped boundary");
+    assert_eq!(
+        result, -3,
+        "the set loop must handle the unretired instruction"
+    );
     assert_eq!(rdtsc_calls.load(Ordering::Relaxed), 0);
     assert_eq!(fast_calls.load(Ordering::Relaxed), 0);
     assert_eq!(state, before_state);
@@ -7330,6 +7335,25 @@ fn rdtsc_helper_does_not_extend_a_stopped_run() {
         ),
         before_stats
     );
+
+    let charged_ns = Arc::new(AtomicUsize::new(0));
+    let observed_charge = Arc::clone(&charged_ns);
+    let mut parallel: Box<dyn FnMut(u64) -> Result<(u64, bool), ()>> = Box::new(move |prefix| {
+        assert_eq!(prefix, 0);
+        observed_charge.fetch_add(1_000, Ordering::Relaxed);
+        Ok((0x1234_5678_9ABC_DEF0, false))
+    });
+    env.parallel_rdtsc = Some(&mut *parallel);
+    ctx.env = (&mut env as *mut super::RunEnv<'_>).cast();
+    stop.store(0, Ordering::Release);
+    // SAFETY: the same state and context remain live; the callback lives through the call.
+    let resumed = unsafe { super::rdtsc_helper(&mut ctx, &mut state, CODE + 0x40, 1) };
+    assert_eq!(resumed, 0);
+    assert_eq!(state.rip, CODE + 0x42);
+    assert_eq!(state.gpr[Register::Rax as usize], 0x9ABC_DEF0);
+    assert_eq!(state.gpr[Register::Rdx as usize], 0x1234_5678);
+    assert_eq!(charged_ns.load(Ordering::Relaxed), 1_000);
+    assert_eq!(rdtsc_calls.load(Ordering::Relaxed), 0);
 }
 
 /// A random sequence on a new engine and on one reset from the pool: both agree with the general

@@ -1180,6 +1180,19 @@ impl Worker<'_, '_, '_, '_> {
         wake.is_some_and(|wake| wake <= now)
     }
 
+    fn publish_parallel_deadline(&self) {
+        if let Some(domain) = &self.env.parallel_time {
+            let board_deadline = lock(&self.shared.irq).next_deadline_ns();
+            let pit_deadline = self
+                .shared
+                .pit_ioapic_source
+                .as_ref()
+                .and_then(BoardIrqSource::next_deadline_ns);
+            let deadline = board_deadline.into_iter().chain(pit_deadline).min();
+            self.shared.lapics[0].publish_timer_deadline(domain, deadline);
+        }
+    }
+
     /// Run the quantum and charge the clock. Return false if there was no credit to admit it.
     fn call<const SERVICE_NVME: bool>(
         &self,
@@ -1207,6 +1220,7 @@ impl Worker<'_, '_, '_, '_> {
             sh.finish_budget::<SERVICE_NVME>();
             return Ok(false);
         }
+        self.publish_parallel_deadline();
         let gate = WorkerGate { shared: sh, cpu };
         let mut stop = || sh.call_must_end(cpu);
         let mut inert = NoIrqSource;
@@ -1274,7 +1288,8 @@ impl Worker<'_, '_, '_, '_> {
                 .and_then(BoardIrqSource::next_deadline_ns);
             let budget = {
                 let owner = lock(&sh.owner);
-                owner.step_budget(left, deadline.filter(|deadline| *deadline > owner.now_ns()))
+                let deadline = deadline.filter(|deadline| *deadline > owner.now_ns());
+                owner.step_budget(left, deadline)
             };
             self.dispatch(
                 vcpu,
@@ -1324,7 +1339,14 @@ impl Worker<'_, '_, '_, '_> {
                 let clock = self.env.rdtsc_clock.ok_or(FirmwareBoardError::Config(
                     "parallel: a TSC write requires the board clock",
                 ))?;
-                vcpu.guest_tsc_offset = requested.wrapping_sub(clock.snapshot().tsc());
+                let base = if let Some(domain) = &self.env.parallel_time {
+                    domain
+                        .base_tsc(owner.now_ns())
+                        .map_err(FirmwareBoardError::Clock)?
+                } else {
+                    clock.snapshot().tsc()
+                };
+                vcpu.guest_tsc_offset = requested.wrapping_sub(base);
                 vcpu.pending_tsc_write = None;
             }
             if was_legacy && vcpu.legacy.is_none() {
@@ -1333,6 +1355,9 @@ impl Worker<'_, '_, '_, '_> {
             Ok(())
         })();
         if charge.is_ok() {
+            // Guest timer programming ends this quantum. Publish its new deadline
+            // immediately so a peer already in a run can observe it at RDTSC.
+            self.publish_parallel_deadline();
             if let Some(pit) = &sh.pit_ioapic_source {
                 pit.next_deadline_ns(); // catch up at the charged time
             }
@@ -1797,6 +1822,7 @@ fn run_threads_inner<R>(
         owner,
         clock,
         rdtsc_clock,
+        tpm,
         com1,
         page_table_root,
         cr0_journal: _,
@@ -1816,6 +1842,13 @@ fn run_threads_inner<R>(
     });
     let kicks = Arc::new(Kicks::new(native_stops, count));
     let com1 = Mutex::new(com1);
+    let parallel_time = (windows && count > 1).then(|| owner.enable_parallel_time());
+    if let Some(tpm) = &tpm {
+        tpm.set_parallel_time(parallel_time.clone());
+    }
+    if let Some(domain) = &parallel_time {
+        domain.publish_deadline(owner.nearest_deadline(irq_source.next_deadline_ns()));
+    }
     let env = ThreadQuantumEnv {
         bus,
         uart,
@@ -1827,6 +1860,7 @@ fn run_threads_inner<R>(
         uart_irq_source,
         uart_ioapic_source,
         rdtsc_clock,
+        parallel_time,
         com1: &com1,
     };
     let startup_stop = env.machine_stop_request();
@@ -1880,6 +1914,14 @@ fn run_threads_inner<R>(
     {
         let sink_kicks = Arc::clone(&kicks);
         lapics[0].set_wake_sink(Some(Arc::new(move |cpu| sink_kicks.kick_irq(cpu))));
+    }
+    if let Some(domain) = &env.parallel_time {
+        let domain = Arc::clone(domain);
+        let sink_kicks = Arc::clone(&kicks);
+        lapics[0].set_timer_deadline_sink(Some(Arc::new(move |deadline| {
+            domain.publish_earlier_deadline(deadline);
+            sink_kicks.kick_all();
+        })));
     }
     let _ = shared.controller.set(thread::current());
     let result = thread::scope(|scope| {
@@ -1950,6 +1992,10 @@ fn run_threads_inner<R>(
         shared.finish_with(ParallelFinish::Stopped);
         value
     });
+    if let Some(tpm) = &tpm {
+        tpm.set_parallel_time(None);
+    }
+    lapics[0].set_timer_deadline_sink(None);
     lapics[0].set_wake_sink(None);
     let finished = lock(&shared.reason)
         .take()

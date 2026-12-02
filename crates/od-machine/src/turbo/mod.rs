@@ -461,6 +461,8 @@ pub(crate) struct RunEnv<'a> {
     pub engine: *mut TurboEngine,
     /// The RDTSC source of the set loop.
     pub rdtsc: Option<*mut (dyn FnMut() -> u64 + 'static)>,
+    /// Parallel RDTSC callback receives the retired prefix, returning value and deadline state.
+    pub parallel_rdtsc: Option<*mut (dyn FnMut(u64) -> Result<(u64, bool), ()> + 'static)>,
     /// The board's fast transition between RDTSC quanta.
     pub fast: Option<
         *mut (
@@ -4239,10 +4241,43 @@ unsafe extern "C" fn rdtsc_helper(
         .native_stop
         .is_some_and(|stop| stop.load(Ordering::Acquire) != 0)
     {
-        return -1;
+        // No instruction has retired: generated code must exit before RDTSC.
+        return -3;
     }
     // ADR-0023 slice C5b: RDTSC has no template at CPL3 (class `Cr4Gated`).
     debug_assert!(env.cpl == 0, "a turbo RDTSC at CPL{}", env.cpl);
+    if let Some(source) = env.parallel_rdtsc {
+        let prefix = env.executed_at_start + ctx.run_retired + (ctx.seg_start - remaining) as u64;
+        // SAFETY: the set loop keeps this callback alive until generated code returns.
+        let Ok((value, deadline)) = (unsafe { (*source)(prefix) }) else {
+            return -3;
+        };
+        // SAFETY: the engine is alive for the duration of this run.
+        let engine = unsafe { &mut *env.engine };
+        engine.stats.rdtsc_calls += 1;
+        if let Some(profile) = engine.profile.as_deref_mut() {
+            profile.rdtsc(rip);
+        }
+        use od_isa::Register;
+        state.gpr[Register::Rax as usize] = u64::from(value as u32);
+        state.gpr[Register::Rdx as usize] = u64::from((value >> 32) as u32);
+        state.rip = rip.wrapping_add(2);
+        if deadline {
+            // The generated boundary exit uses seg_start - 1. Preserve all prior
+            // instructions of this segment exactly as for the ordinary RDTSC exit.
+            let segment = (ctx.seg_start - remaining) as u64 + 1;
+            if ctx.masked != 0 && segment > 1 {
+                if let Some(irq) = env.irq {
+                    // SAFETY: the set loop keeps the hook alive during the run.
+                    unsafe { (*irq).counters.irq_refused_masked += segment - 1 };
+                }
+            }
+            ctx.run_retired += segment - 1;
+            ctx.seg_start = remaining;
+            return -1;
+        }
+        return remaining - 1;
+    }
     let Some(source) = env.rdtsc else {
         return -3;
     };
@@ -5052,6 +5087,7 @@ mod rep_helper_tests {
             },
             engine: &mut *engine,
             rdtsc: None,
+            parallel_rdtsc: None,
             fast: None,
             irq: None,
             executed_at_start: 0,
@@ -5166,6 +5202,7 @@ mod rep_helper_tests {
             },
             engine: &mut *engine,
             rdtsc: None,
+            parallel_rdtsc: None,
             fast: None,
             irq: None,
             executed_at_start: 0,

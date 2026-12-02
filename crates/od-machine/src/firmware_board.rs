@@ -1789,6 +1789,7 @@ pub(crate) struct ThreadParts<'a> {
     pub(crate) owner: &'a mut ClockOwner,
     pub(crate) clock: &'a VirtualClockHandle,
     pub(crate) rdtsc_clock: Option<&'a VirtualClockHandle>,
+    pub(crate) tpm: Option<TpmCrbHandle>,
     pub(crate) com1: &'a mut Com1Log,
     /// The board's page-table root (the walk root of a vCPU that has no CR3 of its own).
     pub(crate) page_table_root: u64,
@@ -1938,6 +1939,7 @@ impl LoadedFirmwareBoard {
             owner,
             clock: &self.clock,
             rdtsc_clock: (force_rdtsc_source || self.rdtsc_tick.is_some()).then_some(&self.clock),
+            tpm: self.tpm.clone(),
             com1: &mut self.com1_log,
             page_table_root: self.page_table_root,
         })

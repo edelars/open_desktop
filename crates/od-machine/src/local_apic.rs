@@ -321,9 +321,14 @@ impl LocalApicHandle {
         // The wake sink and the COM2 line are properties of this board, not of the snapshot: a
         // snapshot taken on a board without the agent channel does not disconnect INTIN3 here, and
         // one taken with it does not connect INTIN3 on a board that has no COM2.
-        let (wake, com2_wired) = (pair.wake.clone(), pair.com2_wired);
+        let (wake, timer_deadline_sink, com2_wired) = (
+            pair.wake.clone(),
+            pair.timer_deadline_sink.clone(),
+            pair.com2_wired,
+        );
         *pair = state.clone();
         pair.wake = wake;
+        pair.timer_deadline_sink = timer_deadline_sink;
         pair.com2_wired = com2_wired;
         Ok(())
     }
@@ -333,6 +338,37 @@ impl LocalApicHandle {
     pub(crate) fn set_wake_sink(&self, sink: Option<std::sync::Arc<dyn Fn(usize) + Send + Sync>>) {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).wake = crate::apic_pair::WakeSink(sink);
     }
+    pub(crate) fn set_timer_deadline_sink(
+        &self,
+        sink: Option<std::sync::Arc<dyn Fn(u64) + Send + Sync>>,
+    ) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .timer_deadline_sink = crate::apic_pair::TimerDeadlineSink(sink);
+    }
+
+    /// Publish a fresh minimum while holding the same lock used by timer writes.
+    pub(crate) fn publish_timer_deadline(
+        &self,
+        domain: &crate::clock_owner::ParallelTimeDomain,
+        board_deadline: Option<u64>,
+    ) {
+        let pair = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = pair
+            .cpus
+            .iter()
+            .filter_map(|cpu| {
+                let timer = cpu.timer.as_ref()?;
+                (timer.lvt & MASK == 0)
+                    .then(|| timer.queue.next_deadline())
+                    .flatten()
+            })
+            .chain(board_deadline)
+            .min();
+        domain.publish_deadline(deadline);
+    }
+
     /// The power-on reset of every Local APIC and of the IOAPIC route (S6-24, see
     /// [`PairState::reset_all`]); the board reset uses it. [`Self::reset_checked`] and
     /// [`Self::reset_pair`] stay what they were: the reset of one LAPIC and the route.
@@ -941,6 +977,11 @@ impl BusDevice for LocalApic {
                         }
                         pair.cpus[cpu].timer.as_mut().unwrap().lvt = value as u32;
                         pair.cpus[cpu].timer_writes += 1;
+                        let timer = pair.cpus[cpu].timer.as_ref().unwrap();
+                        let deadline = (timer.lvt & MASK == 0)
+                            .then(|| timer.queue.next_deadline())
+                            .flatten();
+                        pair.timer_deadline_sink.notify(deadline);
                         return Ok(());
                     }
                     0x380 if value <= u64::from(u32::MAX) => {
@@ -951,6 +992,11 @@ impl BusDevice for LocalApic {
                             .arm_at(now_ns, value as u32);
                         if armed.is_ok() {
                             pair.cpus[cpu].timer_writes += 1;
+                            let timer = pair.cpus[cpu].timer.as_ref().unwrap();
+                            let deadline = (timer.lvt & MASK == 0)
+                                .then(|| timer.queue.next_deadline())
+                                .flatten();
+                            pair.timer_deadline_sink.notify(deadline);
                         }
                         return armed;
                     }
@@ -3121,6 +3167,43 @@ mod tests {
     }
 
     // S6-11: one Local APIC per vCPU behind the one window.
+
+    #[test]
+    fn timer_deadline_sink_concurrent_arm_cancel_rearm_is_lock_safe() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        let clock = crate::VirtualClockHandle::new(1_000_000_000).unwrap();
+        let mut device = LocalApic::with_shared_timers(clock, 1_000_000_000, 2).unwrap();
+        for cpu in 0..2 {
+            device.write_from_cpu(cpu, dword(0xf0), 0x1ff).unwrap();
+            device.write_from_cpu(cpu, dword(0x320), 0x40).unwrap();
+            device.write_from_cpu(cpu, dword(0x3e0), 0xb).unwrap();
+        }
+        let posts = Arc::new(AtomicUsize::new(0));
+        let minimum = Arc::new(AtomicU64::new(u64::MAX));
+        let sink_posts = Arc::clone(&posts);
+        let sink_minimum = Arc::clone(&minimum);
+        device
+            .handle()
+            .set_timer_deadline_sink(Some(Arc::new(move |deadline| {
+                sink_minimum.fetch_min(deadline, Ordering::AcqRel);
+                sink_posts.fetch_add(1, Ordering::Relaxed);
+            })));
+        std::thread::scope(|scope| {
+            for cpu in 0..2 {
+                let mut local = device.clone();
+                scope.spawn(move || {
+                    for _ in 0..5_000 {
+                        local.write_from_cpu(cpu, dword(0x380), 5).unwrap();
+                        local.write_from_cpu(cpu, dword(0x380), 0).unwrap();
+                        local.write_from_cpu(cpu, dword(0x380), 3).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(posts.load(Ordering::Relaxed), 20_000);
+        assert_eq!(minimum.load(Ordering::Acquire), 3);
+        device.handle().set_timer_deadline_sink(None);
+    }
 
     fn dword(offset: u64) -> DeviceAccess {
         DeviceAccess {
