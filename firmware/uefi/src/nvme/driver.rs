@@ -215,6 +215,28 @@ impl Drop for Busy<'_> {
 }
 
 impl Controller {
+    /// Inert host fixture. The caller owns the aligned register window for the controller lifetime;
+    /// queues are never submitted and this fixture must not be passed to `release`.
+    #[cfg(test)]
+    pub(crate) fn test_inert(registers: &mut [u32; 16], location: Location, eui: u64) -> Self {
+        registers[CC / 4] = ENABLE;
+        Self {
+            registers: Registers(registers.as_mut_ptr().expose_provenance()),
+            location,
+            pci: None,
+            admin: Queue::new(0, 0, 0),
+            io: Queue::new(1, 0, 0),
+            data: 0,
+            ready_waits: 0,
+            namespace: Namespace {
+                sectors: 8192,
+                eui,
+                read_only: false,
+            },
+            busy: Cell::new(false),
+            online: Cell::new(true),
+        }
+    }
     /// # Safety
     /// Call on the BSP with the live board's identity map and Boot Services allocator.
     pub(crate) unsafe fn discover(
