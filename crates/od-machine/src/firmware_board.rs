@@ -311,6 +311,9 @@ pub struct FirmwareBoardConfig {
     pub nvme: Vec<NvmeConfig>,
     /// Firmware-unmanaged PCI-only read-only tools namespace.
     pub tools_nvme: Option<ToolsNvmeConfig>,
+    /// Empty, permanently read-only tools endpoint reserved for a verified snapshot.
+    /// The identity namespace size must equal the verified snapshot size.
+    pub tools_nvme_empty: Option<NvmeConfig>,
     /// Optional variable device. Its presence uses handoff v1.7 and slot 5.
     pub nvram: Option<NvramConfig>,
     /// Optional TPM 2.0 CRB. Requires ACPI and handoff v1.13.
@@ -400,6 +403,7 @@ impl Default for FirmwareBoardConfig {
             serial: Vec::new(),
             nvme: Vec::new(),
             tools_nvme: None,
+            tools_nvme_empty: None,
             nvram: None,
             tpm: None,
             nvme_pci: false,
@@ -618,11 +622,18 @@ fn validate_config(config: &FirmwareBoardConfig) -> Result<(), FirmwareBoardErro
             }
         }
     }
-    if let Some(tools) = &config.tools_nvme {
-        tools
-            .identity
-            .validate()
-            .map_err(FirmwareBoardError::Nvme)?;
+    if config.tools_nvme.is_some() && config.tools_nvme_empty.is_some() {
+        return Err(FirmwareBoardError::Config(
+            "only one tools NVMe configuration is allowed",
+        ));
+    }
+    if let Some(identity) = config
+        .tools_nvme
+        .as_ref()
+        .map(|tools| &tools.identity)
+        .or(config.tools_nvme_empty.as_ref())
+    {
+        identity.validate().map_err(FirmwareBoardError::Nvme)?;
         if config.nvme.len() > 1
             || !config.nvme_pci
             || !config.linux_profile
@@ -632,15 +643,20 @@ fn validate_config(config: &FirmwareBoardConfig) -> Result<(), FirmwareBoardErro
                 "tools NVMe needs at most one primary PCI NVMe, Linux profile and one vCPU",
             ));
         }
-        if !(1 << 20..=128 << 20).contains(&tools.bytes.len()) || tools.bytes.len() % 512 != 0 {
+        let size = config
+            .tools_nvme
+            .as_ref()
+            .map(|tools| tools.bytes.len() as u64)
+            .unwrap_or_else(|| identity.namespace_sectors.saturating_mul(512));
+        if !(1 << 20..=128 << 20).contains(&size) || size % 512 != 0 {
             return Err(FirmwareBoardError::Config(
                 "tools NVMe size must be 1..=128 MiB and sector aligned",
             ));
         }
         if config.nvme.first().is_some_and(|primary| {
-            tools.identity.serial == primary.serial
-                || tools.identity.subsystem_uuid == primary.subsystem_uuid
-                || tools.identity.namespace_uuid == primary.namespace_uuid
+            identity.serial == primary.serial
+                || identity.subsystem_uuid == primary.subsystem_uuid
+                || identity.namespace_uuid == primary.namespace_uuid
         }) {
             return Err(FirmwareBoardError::Config(
                 "NVMe identities must be distinct",
@@ -736,7 +752,9 @@ fn validate_config(config: &FirmwareBoardConfig) -> Result<(), FirmwareBoardErro
         return Err(FirmwareBoardError::Config("audio needs pci_ecam"));
     }
     if config.nvme_pci
-        && ((config.nvme.is_empty() && config.tools_nvme.is_none()) || !config.linux_profile)
+        && ((config.nvme.is_empty()
+            && (config.tools_nvme.is_none() && config.tools_nvme_empty.is_none()))
+            || !config.linux_profile)
     {
         return Err(FirmwareBoardError::Config(
             "nvme_pci needs nvme and linux_profile",
@@ -1070,7 +1088,7 @@ fn board_map(
             MemoryRegionKind::Mmio,
         ));
     }
-    if config.tools_nvme.is_some() {
+    if config.tools_nvme.is_some() || config.tools_nvme_empty.is_some() {
         regions.push(MemoryRegionSpec::new(
             range(EXTRA_NVME_BASES[0], NVME_PCI_BAR_BYTES)?,
             MemoryRegionKind::Mmio,
@@ -1675,6 +1693,7 @@ pub struct LoadedFirmwareBoard {
     nvme_extra_mmio: Vec<(u64, NvmeDevice)>,
     nvme: Option<NvmeHandle>,
     nvme_extra: Vec<NvmeHandle>,
+    tools_nvme: Option<NvmeHandle>,
     xhci_mmio: Option<XhciDevice>,
     nic_mmio: Option<NicDevice>,
     audio_mmio: Option<HdaDevice>,
@@ -2724,6 +2743,11 @@ impl LoadedFirmwareBoard {
         } else {
             self.nvme_extra.get(ordinal - 1).cloned()
         }
+    }
+
+    /// The dedicated PCI-only tools controller, independent of handoff ordinals.
+    pub fn tools_nvme(&self) -> Option<NvmeHandle> {
+        self.tools_nvme.clone()
     }
 
     /// Handle of the xHCI controller; `None` unless `FirmwareBoardConfig::xhci` was set. The
@@ -5273,6 +5297,7 @@ pub(crate) struct AssembledBoard {
     nvme_extra_mmio: Vec<(u64, NvmeDevice)>,
     nvme: Option<NvmeHandle>,
     nvme_extra: Vec<NvmeHandle>,
+    tools_nvme: Option<NvmeHandle>,
     xhci_mmio: Option<XhciDevice>,
     nic_mmio: Option<NicDevice>,
     audio_mmio: Option<HdaDevice>,
@@ -5626,17 +5651,23 @@ fn assemble_board_with_layout(
     let mut handles = handles.into_iter();
     let nvme = handles.next();
     let mut nvme_extra: Vec<_> = handles.collect();
-    if let Some(tools) = &config.tools_nvme {
-        let (device, handle, function) = NvmeDevice::new_pci_at(
-            tools.identity.clone(),
-            lapic_handle.clone(),
-            EXTRA_NVME_BASES[0],
-        )
-        .map_err(FirmwareBoardError::Nvme)?;
-        handle.enforce_read_only();
-        handle
-            .attach_backend(Box::new(crate::nvme::ReadOnlyBytes(tools.bytes.clone())))
-            .map_err(|_| FirmwareBoardError::Config("invalid tools NVMe backend"))?;
+    let tools_nvme = if let Some(identity) = config
+        .tools_nvme
+        .as_ref()
+        .map(|tools| &tools.identity)
+        .or(config.tools_nvme_empty.as_ref())
+    {
+        let (device, handle, function) =
+            NvmeDevice::new_pci_at(identity.clone(), lapic_handle.clone(), EXTRA_NVME_BASES[0])
+                .map_err(FirmwareBoardError::Nvme)?;
+        if let Some(tools) = &config.tools_nvme {
+            handle.enforce_read_only();
+            handle
+                .attach_backend(Box::new(crate::nvme::ReadOnlyBytes(tools.bytes.clone())))
+                .map_err(|_| FirmwareBoardError::Config("invalid tools NVMe backend"))?;
+        } else {
+            handle.reserve_read_only(identity.namespace_sectors);
+        }
         pci.add_function(0, EXTRA_NVME_PCI_SLOTS[0] as u8, 0, Box::new(function))
             .map_err(|_| FirmwareBoardError::Config("tools NVMe PCI slot is occupied"))?;
         mmio.push(MmioBinding {
@@ -5644,8 +5675,11 @@ fn assemble_board_with_layout(
             device_index: bus_devices.len(),
         });
         bus_devices.push(Box::new(device));
-        nvme_extra.push(handle);
-    }
+        nvme_extra.push(handle.clone());
+        Some(handle)
+    } else {
+        None
+    };
     let mut fixed_endpoints = fixed_endpoints.into_iter();
     let nvme_mmio = fixed_endpoints.next().map(|(_, device)| device);
     let nvme_extra_mmio = fixed_endpoints.collect();
@@ -5863,7 +5897,7 @@ fn assemble_board_with_layout(
     }
     if config.nvme_pci {
         bus.enable_nvme_pci_mmio_window();
-        if config.tools_nvme.is_some() {
+        if config.tools_nvme.is_some() || config.tools_nvme_empty.is_some() {
             bus.enable_nvme_pci_mmio_window_at((EXTRA_NVME_BASES[0], NVME_PCI_BAR_BYTES));
         }
         for entry in devices
@@ -5885,6 +5919,7 @@ fn assemble_board_with_layout(
         nvme_extra_mmio,
         nvme,
         nvme_extra,
+        tools_nvme,
         xhci_mmio,
         nic_mmio,
         audio_mmio,
@@ -5945,6 +5980,7 @@ impl AssembledBoard {
             nvme_extra_mmio,
             nvme,
             nvme_extra,
+            tools_nvme,
             xhci_mmio,
             nic_mmio,
             audio_mmio,
@@ -6021,6 +6057,7 @@ impl AssembledBoard {
             nvme_extra_mmio,
             nvme,
             nvme_extra,
+            tools_nvme,
             xhci_mmio,
             nic_mmio,
             audio_mmio,
@@ -6099,6 +6136,7 @@ impl AssembledBoard {
             display_pci,
             nvme,
             nvme_extra,
+            tools_nvme,
             xhci,
             nic,
             audio,
@@ -6128,6 +6166,7 @@ impl AssembledBoard {
             nvme_extra_mmio: Vec::new(),
             nvme,
             nvme_extra,
+            tools_nvme,
             xhci_mmio: None,
             nic_mmio: None,
             audio_mmio: None,
@@ -7362,6 +7401,56 @@ mod tests {
             acpi_tables: true,
             ..FirmwareBoardConfig::default()
         }
+    }
+
+    #[test]
+    fn empty_tools_controller_reserves_size_and_seals_first_attachment() {
+        let mut config = tools_profile();
+        let mut identity = config.tools_nvme.take().unwrap().identity;
+        identity.namespace_sectors = 2048;
+        config.tools_nvme_empty = Some(identity);
+        let image = test_image(&[0xf4], &[(0x2a, &17u16.to_le_bytes())]);
+        let board = assemble_board(&config, PciEcam::new(), None, None)
+            .unwrap()
+            .load_firmware(&image, 0x40)
+            .unwrap();
+        let tools = board.tools_nvme().unwrap();
+        let wrong = crate::nvme::InMemoryBackend::new(2049).unwrap();
+        let (error, wrong) = tools.try_attach_backend_read_only(wrong).unwrap_err();
+        assert_eq!(error, crate::nvme::NvmeAttachError::UnexpectedReadOnlySize);
+        // The refused backend is still usable on the independent primary controller.
+        board
+            .nvme()
+            .unwrap()
+            .try_attach_backend_read_only(wrong)
+            .unwrap();
+        let disk = crate::nvme::InMemoryBackend::new(2048).unwrap();
+        tools.try_attach_backend_read_only(disk).unwrap();
+        tools.platform_reset();
+        let next = crate::nvme::InMemoryBackend::new(2048).unwrap();
+        let (error, _) = tools.try_attach_backend_read_only(next).unwrap_err();
+        assert_eq!(error, crate::nvme::NvmeAttachError::BackendSealed);
+    }
+
+    #[test]
+    fn empty_tools_controller_without_primary_and_conflicting_configs() {
+        let mut config = tools_profile();
+        let mut identity = config.tools_nvme.as_ref().unwrap().identity.clone();
+        identity.namespace_sectors = 2048;
+        config.tools_nvme_empty = Some(identity);
+        assert!(validate_config(&config).is_err());
+        config.tools_nvme = None;
+        config.nvme.clear();
+        let image = test_image(&[0xf4], &[(0x2a, &17u16.to_le_bytes())]);
+        let board = assemble_board(&config, PciEcam::new(), None, None)
+            .unwrap()
+            .load_firmware(&image, 0x40)
+            .unwrap();
+        assert!(board.nvme().is_none());
+        let tools = board.tools_nvme().unwrap();
+        tools
+            .try_attach_backend_read_only(crate::nvme::InMemoryBackend::new(2048).unwrap())
+            .unwrap();
     }
 
     #[test]

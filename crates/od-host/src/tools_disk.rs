@@ -256,6 +256,11 @@ impl ToolsDiskSnapshot {
         self.bytes.len() as u64
     }
 
+    /// Transfers the snapshot or returns the exact same snapshot on a safe refusal.
+    pub fn try_attach(self, handle: &NvmeHandle) -> Result<(), (NvmeAttachError, Self)> {
+        handle.try_attach_backend_read_only(self)
+    }
+
     /// Transfers the exact verified bytes to a disabled controller.
     pub fn attach(self, handle: &NvmeHandle) -> Result<(), NvmeAttachError> {
         handle.attach_backend_read_only(Box::new(self))
@@ -347,9 +352,11 @@ mod tests {
         let snapshot = ToolsDiskSnapshot {
             bytes: vec![0; 512].into_boxed_slice(),
         };
-        assert_eq!(
-            snapshot.attach(&handle),
-            Err(NvmeAttachError::ControllerEnabled)
-        );
+        let original = snapshot.bytes.as_ptr();
+        let (error, snapshot) = snapshot.try_attach(&handle).unwrap_err();
+        assert_eq!(error, NvmeAttachError::ControllerEnabled);
+        assert_eq!(snapshot.bytes.as_ptr(), original);
+        assert_eq!(snapshot.bytes.len(), 512);
+        assert!(snapshot.bytes.iter().all(|byte| *byte == 0));
     }
 }

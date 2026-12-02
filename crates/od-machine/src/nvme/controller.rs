@@ -165,6 +165,8 @@ pub enum NvmeAttachError {
     InvalidReadOnlySize,
     /// The tools controller already owns its immutable snapshot.
     BackendSealed,
+    /// The backend differs from the size reserved for the tools controller.
+    UnexpectedReadOnlySize,
 }
 
 impl fmt::Display for NvmeAttachError {
@@ -205,6 +207,7 @@ pub(crate) struct NvmeState {
     pub(super) write_protected: bool,
     /// Controller policy that cannot be relaxed by replacing the backend.
     permanently_read_only: bool,
+    expected_read_only_sectors: Option<u64>,
     pub(super) io: IoStats,
     pending: bool,
     /// First submission queue slot of the next one-command arbitration step, so that serving one
@@ -268,6 +271,7 @@ impl NvmeState {
             backend: None,
             write_protected: false,
             permanently_read_only: false,
+            expected_read_only_sectors: None,
             io: IoStats::default(),
             pending: false,
             rr_next: 0,
@@ -879,25 +883,68 @@ impl NvmeHandle {
         state.write_protected = true;
     }
 
-    fn attach(
-        &self,
-        backend: Box<dyn NvmeBackend + Send>,
-        write_protected: bool,
-    ) -> Result<(), NvmeAttachError> {
+    /// Protects an empty tools controller and fixes its expected namespace size.
+    pub(crate) fn reserve_read_only(&self, sectors: u64) {
         let mut state = lock(&self.state);
+        state.permanently_read_only = true;
+        state.write_protected = true;
+        state.expected_read_only_sectors = Some(sectors);
+    }
+
+    /// Returns the original backend on a safe refusal, without cloning or recapturing it.
+    pub fn try_attach_backend_read_only<B: NvmeBackend + Send + 'static>(
+        &self,
+        backend: B,
+    ) -> Result<(), (NvmeAttachError, B)> {
+        let mut state = lock(&self.state);
+        if let Err(error) = Self::validate_attachment_state(&state) {
+            return Err((error, backend));
+        }
+        let sectors = backend.sector_count();
+        if let Err(error) = Self::validate_attachment_size(&state, sectors) {
+            return Err((error, backend));
+        }
+        state.config.namespace_sectors = sectors;
+        state.backend = Some(BackendSlot(Box::new(backend)));
+        state.write_protected = true;
+        Ok(())
+    }
+
+    fn validate_attachment_state(state: &NvmeState) -> Result<(), NvmeAttachError> {
         if state.cc & CC_EN != 0 {
             return Err(NvmeAttachError::ControllerEnabled);
         }
         if state.permanently_read_only && state.backend.is_some() {
             return Err(NvmeAttachError::BackendSealed);
         }
-        let sectors = backend.sector_count();
+        Ok(())
+    }
+
+    fn validate_attachment_size(state: &NvmeState, sectors: u64) -> Result<(), NvmeAttachError> {
         if sectors == 0 {
             return Err(NvmeAttachError::EmptyBackend);
         }
         if state.permanently_read_only && !(2048..=262144).contains(&sectors) {
             return Err(NvmeAttachError::InvalidReadOnlySize);
         }
+        if state
+            .expected_read_only_sectors
+            .is_some_and(|expected| expected != sectors)
+        {
+            return Err(NvmeAttachError::UnexpectedReadOnlySize);
+        }
+        Ok(())
+    }
+
+    fn attach(
+        &self,
+        backend: Box<dyn NvmeBackend + Send>,
+        write_protected: bool,
+    ) -> Result<(), NvmeAttachError> {
+        let mut state = lock(&self.state);
+        Self::validate_attachment_state(&state)?;
+        let sectors = backend.sector_count();
+        Self::validate_attachment_size(&state, sectors)?;
         state.config.namespace_sectors = sectors;
         state.backend = Some(BackendSlot(backend));
         state.write_protected = write_protected || state.permanently_read_only;

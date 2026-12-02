@@ -954,3 +954,5 @@ S11-27 runtime trust: test-only process fixture проверила A→B→A д�
 
 
 **S11-27, подготовительный PCI-only board-срез (2026-12-02):** плата и firmware ACPI scan реализуют отдельный tools endpoint; product session и guest gate остаются открытыми. Контракт и фактические проверки — [ADR-0032](../decisions/ADR-0032-tools-media-session.md#подготовительный-pci-only-board-срез), остаток — [ISSUE-736](../KNOWN_ISSUES.md#issue-736).
+
+**S11-27, внутренний seam передачи (2026-12-02):** подготовлен пустой PCI-only tools controller с заданным размером и передачей владения snapshot с возвратом при безопасном отказе; транзакция реестра и product session остаются незавершёнными. Статус и проверки — [отчёт](../reports/STAGE_11_REPORT.md); остаток — [ISSUE-736](../KNOWN_ISSUES.md#issue-736).
