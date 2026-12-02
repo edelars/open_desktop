@@ -679,10 +679,22 @@ pub(crate) fn test_arena_parts_sized(
             ) -> *mut c_void;
             fn pthread_jit_write_protect_np(enabled: i32);
             fn sys_icache_invalidate(start: *mut c_void, len: usize);
+            fn munmap(addr: *mut c_void, len: usize) -> i32;
+        }
+        struct TestMapping {
+            base: usize,
+            len: usize,
+        }
+        impl Drop for TestMapping {
+            fn drop(&mut self) {
+                // SAFETY: the last arena part owns the original complete mapping.
+                assert_eq!(unsafe { munmap(self.base as *mut c_void, self.len) }, 0);
+            }
         }
         struct TestArenaPart {
             base: usize,
             len: usize,
+            _mapping: std::sync::Arc<TestMapping>,
         }
         // SAFETY: each value owns a disjoint slice of one mapping; slices never move or overlap.
         unsafe impl Send for TestArenaPart {}
@@ -730,12 +742,17 @@ pub(crate) fn test_arena_parts_sized(
             return None;
         }
         let base = raw as usize;
+        let mapping = std::sync::Arc::new(TestMapping {
+            base,
+            len: mapping_len,
+        });
         Some(
             (0..parts)
                 .map(|index| {
                     Box::new(TestArenaPart {
                         base: base + index * part_len,
                         len: part_len,
+                        _mapping: mapping.clone(),
                     }) as Box<dyn ExecutableArena>
                 })
                 .collect(),

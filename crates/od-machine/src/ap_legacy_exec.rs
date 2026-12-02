@@ -1103,6 +1103,22 @@ mod tests {
 
     #[test]
     fn windows_parallel_starts_ap_and_shares_lock_add_with_fixed_ipis() {
+        windows_parallel_exchange_once();
+    }
+
+    #[test]
+    #[ignore = "long: 1000 Windows 2p Turbo exchanges"]
+    fn windows_parallel_exchange_1000_runs() {
+        assert!(
+            cfg!(all(target_os = "macos", target_arch = "aarch64")),
+            "requires native MAP_JIT"
+        );
+        for _ in 0..1000 {
+            windows_parallel_exchange_once();
+        }
+    }
+
+    fn windows_parallel_exchange_once() {
         let mut board = windows_smp_board();
         board.set_execution_mode(crate::ExecutionMode::Parallel);
         let Some(arenas) = crate::turbo::test_arena_parts(2) else {
@@ -1138,7 +1154,305 @@ mod tests {
         for cpu in 0..2 {
             assert_eq!(board.vcpu(cpu).unwrap().activity(), CpuActivity::Halted);
             assert_eq!(board.local_apic_of(cpu).unwrap().ipi_counts().0[0], 3);
+            for vector in [fixture::TO_AP, fixture::TO_BSP] {
+                assert_eq!(
+                    board.local_apic_of(cpu).unwrap().vector_state(vector),
+                    (false, false)
+                );
+            }
+            let stats = board.turbo_engine_for(cpu).unwrap().stats;
+            assert!(stats.runs > 0 && stats.compiled_blocks > 0);
+            assert_eq!(
+                board.turbo_engine_for(cpu).unwrap().memory_order(),
+                crate::turbo::MemoryOrder::Tso
+            );
         }
+        assert_eq!(fixture::dword(&mut board, fixture::COUNTER_0), 3);
+        assert_eq!(fixture::dword(&mut board, fixture::COUNTER_1), 3);
+    }
+
+    #[test]
+    #[ignore = "long: 1000 stops during Windows 2p Turbo IPI exchange"]
+    fn windows_parallel_stop_during_exchange_1000_runs() {
+        use crate::firmware_board::windows_quantum::{
+            WindowsParallelObservation, WindowsShared, run_windows_vcpu_quantum,
+        };
+        use crate::parallel_run::{
+            NmiPaging, ParallelConfig, ParallelFinish, ThreadRunOptions, run_threads_rooted,
+        };
+        use crate::smp_scheduler::{QuantumPolicy, SmpScheduler, StopRequest};
+        use crate::vm_snapshot::{SnapshotError, VmSnapshot};
+        use std::sync::Mutex;
+        use std::time::Duration;
+
+        assert!(
+            cfg!(all(target_os = "macos", target_arch = "aarch64")),
+            "requires native MAP_JIT"
+        );
+        const ROUNDS: u8 = 100;
+        const WAIT: Duration = Duration::from_secs(10);
+        let mut stopped_inside = 0;
+        for attempt in 0..10_000 {
+            let mut board = windows_smp_board();
+            let mut handler = fixture::handler_0();
+            let cmp = handler
+                .windows(4)
+                .position(|bytes| bytes == [0x41, 0x83, 0xf9, fixture::ROUNDS as u8])
+                .unwrap();
+            handler[cmp + 3] = ROUNDS;
+            fixture::patch(&mut board, fixture::HANDLER_0, &handler);
+            board.set_execution_mode(crate::ExecutionMode::Parallel);
+            let arenas = crate::turbo::test_arena_parts(2).expect("two MAP_JIT parts");
+            assert!(board.enable_turbo_parts_with_order(arenas, crate::turbo::MemoryOrder::Tso));
+            let shared = WindowsShared::interleaved(board.efer(), 2);
+            let scheduler =
+                SmpScheduler::new(2, QuantumPolicy::Fixed(4096), StopRequest::new()).unwrap();
+            let observed: Vec<_> = (0..2)
+                .map(|_| Mutex::new(WindowsParallelObservation::default()))
+                .collect();
+            let quantum = |call: crate::parallel_run::QuantumCall<'_, '_>| {
+                let mut local = observed[call.cpu].lock().unwrap();
+                let WindowsParallelObservation { cpl3_retired, smp } = &mut *local;
+                run_windows_vcpu_quantum(call, &shared, cpl3_retired, None, smp)
+            };
+            let (report, inside) = run_threads_rooted(
+                &mut board,
+                ParallelConfig {
+                    quantum: 4096,
+                    budget: 1_000_000,
+                    ..ParallelConfig::default()
+                },
+                &quantum,
+                None,
+                ThreadRunOptions {
+                    source_free: true,
+                    windows: true,
+                    nmi_paging: NmiPaging::Board,
+                    discard_startup_port_ticks: true,
+                    fetch_cache: true,
+                },
+                |control| {
+                    let read = |address| {
+                        control
+                            .bus()
+                            .physical_memory()
+                            .load_u32(crate::GuestPhysicalAddress::new(address))
+                            .unwrap()
+                    };
+                    assert!(
+                        control.wait_until(WAIT, || read(fixture::COUNTER_0) > 0),
+                        "attempt {attempt}: exchange did not start"
+                    );
+                    let proof = match control.stop_all(WAIT) {
+                        Ok(proof) => proof,
+                        Err(crate::parallel_run::ParallelStopError::Finished) => return false,
+                        Err(error) => panic!("attempt {attempt}: STOP failed: {error:?}"),
+                    };
+                    let first = (
+                        read(fixture::COUNTER_0),
+                        read(fixture::COUNTER_1),
+                        control.retired(),
+                        control.now_ns(),
+                    );
+                    let inside = first.0 > 0 && first.0 < u32::from(ROUNDS);
+                    assert_eq!(first.3, proof.now_ns);
+                    assert!(VmSnapshot::take_parallel(control, &proof, &scheduler).is_ok());
+                    std::thread::sleep(Duration::from_millis(1));
+                    assert_eq!(
+                        first,
+                        (
+                            read(fixture::COUNTER_0),
+                            read(fixture::COUNTER_1),
+                            control.retired(),
+                            control.now_ns()
+                        )
+                    );
+                    control.resume();
+                    assert_eq!(
+                        VmSnapshot::take_parallel(control, &proof, &scheduler),
+                        Err(SnapshotError::NotStopped)
+                    );
+                    assert!(
+                        control.wait_finished(WAIT),
+                        "attempt {attempt}: resume did not finish"
+                    );
+                    inside
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                report.finished,
+                ParallelFinish::AllIdle,
+                "attempt {attempt}"
+            );
+            assert_eq!((report.threads_started, report.threads_exited), (2, 2));
+            assert_eq!(
+                fixture::dword(&mut board, fixture::COUNTER_0),
+                u32::from(ROUNDS)
+            );
+            assert_eq!(
+                fixture::dword(&mut board, fixture::COUNTER_1),
+                u32::from(ROUNDS)
+            );
+            for cpu in 0..2 {
+                assert_eq!(board.vcpu(cpu).unwrap().activity(), CpuActivity::Halted);
+                for vector in [fixture::TO_AP, fixture::TO_BSP] {
+                    assert_eq!(
+                        board.local_apic_of(cpu).unwrap().vector_state(vector),
+                        (false, false)
+                    );
+                }
+                let engine = board.turbo_engine_for(cpu).unwrap();
+                assert_eq!(engine.memory_order(), crate::turbo::MemoryOrder::Tso);
+                assert!(engine.stats.runs > 0 && engine.stats.compiled_blocks > 0);
+            }
+            if inside {
+                stopped_inside += 1;
+                if stopped_inside == 1000 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            stopped_inside, 1000,
+            "only {stopped_inside} stops landed inside the exchange"
+        );
+    }
+
+    #[cfg(all(
+        feature = "lock-wait-metrics",
+        target_os = "macos",
+        target_arch = "aarch64"
+    ))]
+    #[test]
+    fn windows_parallel_turbo_warm_irq_cache_delivers_peer_ipi() {
+        use crate::firmware_board::windows_quantum::{
+            WindowsParallelObservation, WindowsShared, run_windows_vcpu_quantum,
+        };
+        use crate::parallel_run::{
+            NmiPaging, ParallelConfig, ParallelFinish, ThreadRunOptions, run_threads_rooted,
+        };
+        use std::sync::Mutex;
+        use std::time::Duration;
+
+        assert!(
+            cfg!(all(target_os = "macos", target_arch = "aarch64")),
+            "requires native MAP_JIT"
+        );
+        const WAIT: Duration = Duration::from_secs(10);
+        let mut board = windows_smp_board();
+        let mut bsp = fixture::enable_lapic();
+        bsp.extend(fixture::mov_eax(1 << 24));
+        bsp.extend(fixture::imm(&[0x89, 0x83], 0x310));
+        bsp.extend(fixture::mov_eax(INIT_ASSERT));
+        bsp.extend(fixture::store_eax(0x300));
+        bsp.extend(fixture::mov_eax(sipi(SIPI_VECTOR)));
+        bsp.extend(fixture::store_eax(0x300));
+        bsp.extend(fixture::HLT_LOOP);
+        fixture::patch(&mut board, fixture::CODE_0, &bsp);
+        let mut ap = fixture::enable_lapic();
+        ap.extend(fixture::mov_ebx(fixture::DATA as u32));
+        ap.extend(fixture::imm(&[0xb9], fixture::COUNTER_1 as u32));
+        ap.push(0xfb); // sti
+        ap.extend([0x83, 0x03, 0x01, 0x83, 0x39, 0x00, 0x74, 0xf8]); // count until handler
+        ap.extend(fixture::HLT_LOOP);
+        fixture::patch(&mut board, LONG_AT, &ap);
+        fixture::patch(&mut board, fixture::HANDLER_1, &fixture::handler_1(false));
+        board.set_execution_mode(crate::ExecutionMode::Parallel);
+        let arenas = crate::turbo::test_arena_parts(2).expect("two MAP_JIT parts");
+        assert!(board.enable_turbo_parts_with_order(arenas, crate::turbo::MemoryOrder::Tso));
+        let shared = WindowsShared::interleaved(board.efer(), 2);
+        let observed: Vec<_> = (0..2)
+            .map(|_| Mutex::new(WindowsParallelObservation::default()))
+            .collect();
+        let quantum = |call: crate::parallel_run::QuantumCall<'_, '_>| {
+            let mut local = observed[call.cpu].lock().unwrap();
+            let WindowsParallelObservation { cpl3_retired, smp } = &mut *local;
+            run_windows_vcpu_quantum(call, &shared, cpl3_retired, None, smp)
+        };
+        let (report, ()) = run_threads_rooted(
+            &mut board,
+            ParallelConfig {
+                quantum: 100_000_000,
+                budget: 1_000_000_000,
+                ..ParallelConfig::default()
+            },
+            &quantum,
+            None,
+            ThreadRunOptions {
+                source_free: true,
+                windows: true,
+                nmi_paging: NmiPaging::Board,
+                discard_startup_port_ticks: true,
+                fetch_cache: true,
+            },
+            |control| {
+                let read = |address| {
+                    control
+                        .bus()
+                        .physical_memory()
+                        .load_u32(crate::GuestPhysicalAddress::new(address))
+                        .unwrap()
+                };
+                assert!(
+                    control.wait_until(WAIT, || control.cpu_report(0).halts > 0
+                        && read(fixture::DATA) > 10_000),
+                    "AP did not warm its IRQ cache"
+                );
+                let apic0 = control.lapic(0).unwrap();
+                let apic1 = control.lapic(1).unwrap();
+                let before = apic1.0.metrics().acquisition_count;
+                let progress = read(fixture::DATA);
+                let calls = control.cpu_report(1).calls;
+                assert!(
+                    control.wait_until(WAIT, || read(fixture::DATA).wrapping_sub(progress)
+                        >= 10_000)
+                );
+                assert_eq!(
+                    control.cpu_report(1).calls,
+                    calls,
+                    "quiet progress crossed a quantum"
+                );
+                assert_eq!(
+                    apic1.0.metrics().acquisition_count,
+                    before,
+                    "quiet native boundaries acquired APIC lock"
+                );
+                std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| apic0.write_icr(0, 1, u32::from(fixture::TO_AP)).unwrap())
+                        .join()
+                        .unwrap()
+                });
+                assert!(
+                    control.wait_finished(WAIT),
+                    "peer IPI was not delivered to AP handler"
+                );
+            },
+        )
+        .unwrap();
+        assert_eq!(report.finished, ParallelFinish::AllIdle);
+        assert_eq!((report.threads_started, report.threads_exited), (2, 2));
+        assert_eq!(
+            fixture::dword(&mut board, fixture::COUNTER_1),
+            1,
+            "IDT handler must execute exactly once"
+        );
+        assert_eq!(
+            board.local_apic_of(1).unwrap().vector_state(fixture::TO_AP),
+            (false, false),
+            "EOI must clear in-service vector"
+        );
+        assert_eq!(board.vcpu(1).unwrap().activity(), CpuActivity::Halted);
+        let engine = board.turbo_engine_for(1).unwrap();
+        assert_eq!(engine.memory_order(), crate::turbo::MemoryOrder::Tso);
+        assert!(
+            engine.stats.runs > 0
+                && engine.stats.compiled_blocks > 0
+                && engine.stats.retired >= 20_000,
+            "AP must execute native Turbo"
+        );
+        assert!(observed[1].lock().unwrap().smp.irq.irqs_delivered >= 1);
     }
 
     #[test]
