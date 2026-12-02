@@ -68,6 +68,18 @@ bool Win32ClipboardPipeServer::active_console_client() {
     return true;
 }
 
+Win32ClipboardPipeServer::Result Win32ClipboardPipeServer::has_message(bool& available) {
+    available = false;
+    if (!active_console_client()) return Result::error;
+    DWORD bytes = 0;
+    if (!PeekNamedPipe(pipe_, nullptr, 0, nullptr, &bytes, nullptr)) {
+        close();
+        return Result::error;
+    }
+    available = bytes != 0;
+    return Result::ok;
+}
+
 Win32ClipboardPipeServer::Result Win32ClipboardPipeServer::accept(HANDLE stop_event, DWORD timeout_ms) {
     close();
     if (!stop_event || stopped(stop_event)) return Result::stopped;

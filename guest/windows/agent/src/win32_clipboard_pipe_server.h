@@ -26,6 +26,8 @@ public:
     Result accept(HANDLE stop_event, DWORD timeout_ms);
     Result read(HANDLE stop_event, DWORD timeout_ms, std::vector<std::uint8_t>& record);
     Result write(HANDLE stop_event, DWORD timeout_ms, std::span<const std::uint8_t> record);
+    // Nonblocking message availability check; errors close the connection.
+    Result has_message(bool& available);
     // Revalidate immediately before delivering previously received work.
     bool active_console_client();
     void close();
