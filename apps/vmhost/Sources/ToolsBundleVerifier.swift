@@ -81,14 +81,14 @@ private enum ToolsBundleVerifier {
 
     // Requirements must eventually be source-pinned Developer ID requirements;
     // this private function is not an injection point for product callers.
-    private static func verify(helperRequirement: String, appRequirement: String) throws -> AuthenticatedToolsCatalog {
+    private static func verify(helperRequirement: String, appRequirement: String?) throws -> AuthenticatedToolsCatalog {
         let helperPolicy = try requirement(helperRequirement)
-        let appPolicy = try requirement(appRequirement)
         var current: SecCode?
         var status = SecCodeCopySelf(SecCSFlags(), &current)
         guard status == errSecSuccess, let current else { throw Failure.security(status) }
         status = SecCodeCheckValidity(current, SecCSFlags(), helperPolicy)
         guard status == errSecSuccess else { throw Failure.security(status) }
+        guard let pin = ToolsCatalog.loadedPin() else { throw ToolsCatalog.Failure.trustUnavailable }
         var staticHelper: SecStaticCode?
         status = SecCodeCopyStaticCode(current, SecCSFlags(), &staticHelper)
         guard status == errSecSuccess, let staticHelper else { throw Failure.security(status) }
@@ -104,20 +104,17 @@ private enum ToolsBundleVerifier {
         defer { close(appFD) }
         let contentsFD = try openDirectory(appFD, "Contents")
         defer { close(contentsFD) }
-        let helpersFD = try openDirectory(contentsFD, "Helpers")
-        defer { close(helpersFD) }
-        let helperFD = openat(helpersFD, "od-vmhost", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
-        guard helperFD >= 0 else { throw Failure.io }
-        defer { close(helperFD) }
-        var helperInfo = stat()
-        guard fstat(helperFD, &helperInfo) == 0, (helperInfo.st_mode & S_IFMT) == S_IFREG else { throw Failure.layout }
-        var app: SecStaticCode?
-        status = SecStaticCodeCreateWithPath(URL(fileURLWithPath: appPath) as CFURL, SecCSFlags(), &app)
-        guard status == errSecSuccess, let app else { throw Failure.security(status) }
-        let strict = SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckAllArchitectures)
-        status = SecStaticCodeCheckValidity(app, strict, appPolicy)
-        guard status == errSecSuccess else { throw Failure.security(status) }
-        guard let pin = ToolsCatalog.loadedPin() else { throw ToolsCatalog.Failure.trustUnavailable }
+        // Path-based static validation is only an optional refusal filter. It
+        // does not authenticate the directory held by appFD under replacement.
+        if let appRequirement {
+            let appPolicy = try requirement(appRequirement)
+            var app: SecStaticCode?
+            status = SecStaticCodeCreateWithPath(URL(fileURLWithPath: appPath) as CFURL, SecCSFlags(), &app)
+            guard status == errSecSuccess, let app else { throw Failure.security(status) }
+            let strict = SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckAllArchitectures)
+            status = SecStaticCodeCheckValidity(app, strict, appPolicy)
+            guard status == errSecSuccess else { throw Failure.security(status) }
+        }
         let resourcesFD = try openDirectory(contentsFD, "Resources")
         defer { close(resourcesFD) }
         let toolsFD = try openDirectory(resourcesFD, "GuestTools")

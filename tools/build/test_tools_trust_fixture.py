@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import select
 import shutil
 import subprocess
 import tempfile
@@ -21,6 +22,53 @@ def run(*args, expect=0, env=None, error=None):
     if expect != 0:
         print(result.stderr.strip())
     return result
+
+
+def aba(helper, app, valid, held, args, expected, replace_helper=False):
+    ready_r, ready_w = os.pipe()
+    resume_r, resume_w = os.pipe()
+    env = dict(os.environ, FIXTURE_READY_FD=str(ready_w), FIXTURE_RESUME_FD=str(resume_r))
+    proc = subprocess.Popen([str(helper), *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, env=env, pass_fds=(ready_w, resume_r))
+    os.close(ready_w)
+    os.close(resume_r)
+    a_inode, b_inode = app.stat().st_ino, valid.stat().st_ino
+    def wait_for(byte):
+        if not select.select([ready_r], [], [], 20)[0] or os.read(ready_r, 1) != byte:
+            raise RuntimeError(f"fixture handshake {byte!r} failed")
+    try:
+        wait_for(b'A')
+        if replace_helper:
+            replacement = held.parent / 'replacement-helper'
+            shutil.copy2(helper, replacement)
+            with replacement.open('ab') as stream:
+                stream.write(b'not the running executable')
+            assert hashlib.sha256(replacement.read_bytes()).digest() != hashlib.sha256(helper.read_bytes()).digest()
+            os.replace(replacement, helper)
+        app.rename(held)
+        valid.rename(app)
+        assert held.stat().st_ino == a_inode and app.stat().st_ino == b_inode
+        os.write(resume_w, b'1')
+        wait_for(b'B')
+        app.rename(valid)
+        held.rename(app)
+        assert app.stat().st_ino == a_inode and valid.stat().st_ino == b_inode
+        os.write(resume_w, b'2')
+        stdout, stderr = proc.communicate(timeout=20)
+        if expected == 'verified':
+            assert proc.returncode == 0 and stdout.strip() == 'verified 1.0', (stdout, stderr)
+        else:
+            assert proc.returncode != 0 and expected in stderr, (stdout, stderr)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.communicate()
+        os.close(ready_r)
+        os.close(resume_w)
+        if held.exists():
+            if app.exists():
+                app.rename(valid)
+            held.rename(app)
 
 
 def main():
@@ -46,6 +94,8 @@ def main():
         resource.mkdir(parents=True)
         catalog_path = resource / "catalog.json"
         catalog_path.write_bytes(data)
+        other_resource = contents / "Resources" / "unrelated.txt"
+        other_resource.write_text("original")
         with (contents / "Info.plist").open("wb") as output:
             plistlib.dump({"CFBundleIdentifier": "org.opendesktop.fixture.app", "CFBundleName": "Fixture",
                            "CFBundleExecutable": "Fixture", "CFBundlePackageType": "APPL"}, output)
@@ -60,6 +110,21 @@ def main():
         assert source.count("private static func verify(helperRequirement:") == 1
         source = source.replace("private enum ToolsBundleVerifier {", "enum ToolsBundleVerifier {")
         source = source.replace("private static func verify(helperRequirement:", "static func verify(helperRequirement:")
+        # Hooks exist only in the temporary test copy, never in product source.
+        source += '''
+private func fixturePause(_ marker: UInt8) {
+    guard let ready = ProcessInfo.processInfo.environment["FIXTURE_READY_FD"].flatMap(Int32.init),
+          let resume = ProcessInfo.processInfo.environment["FIXTURE_RESUME_FD"].flatMap(Int32.init) else { return }
+    var value = marker
+    guard write(ready, &value, 1) == 1, read(resume, &value, 1) == 1 else { exit(90) }
+}
+'''
+        assert source.count('        let contentsFD = try openDirectory(appFD, "Contents")') == 1
+        assert source.count('        let resourcesFD = try openDirectory(contentsFD, "Resources")') == 1
+        source = source.replace('        let contentsFD = try openDirectory(appFD, "Contents")',
+                                '        fixturePause(65)\n        let contentsFD = try openDirectory(appFD, "Contents")')
+        source = source.replace('        let resourcesFD = try openDirectory(contentsFD, "Resources")',
+                                '        fixturePause(66)\n        let resourcesFD = try openDirectory(contentsFD, "Resources")')
         fixture_source = root / "ToolsBundleVerifier.swift"
         fixture_source.write_text(source)
         env = dict(os.environ, CLANG_MODULE_CACHE_PATH=str(root / "cache"))
@@ -76,6 +141,20 @@ def main():
         run(helper, "wrong-helper", expect=1, error="rejected: security(")
         run(helper, "wrong-app", expect=1, error="rejected: security(")
         print("PASS: wrong helper and app requirements rejected")
+        valid = root / "Valid.app"
+        held = root / "Held.app"
+        shutil.copytree(app, valid, symlinks=True)
+        other_resource.write_text("corrupted unrelated sealed resource")
+        run(helper, expect=1, error="rejected: security(")
+        for args in ([], ["no-static"]):
+            aba(helper, app, valid, held, args, 'verified')
+            catalog_path.write_bytes(data + b'corrupt')
+            aba(helper, app, valid, held, args, 'pinMismatch')
+            catalog_path.write_bytes(data)
+        aba(helper, app, valid, held, [], 'verified', replace_helper=True)
+        print("PASS: A/B/A static filter on/off, catalog pin and running helper identity")
+        shutil.copy2(valid / 'Contents/Helpers/od-vmhost', helper)
+        other_resource.write_text("original")
         catalog_path.write_bytes(data + b"corrupt")
         run(helper, expect=1, error="rejected: security(")
         print("PASS: changed sealed catalog rejected")

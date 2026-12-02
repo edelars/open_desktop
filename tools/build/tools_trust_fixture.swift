@@ -10,7 +10,7 @@ struct ToolsTrustFixture {
         do {
             let value = try ToolsBundleVerifier.verify(
                 helperRequirement: "identifier \"\(helperID)\"",
-                appRequirement: "identifier \"\(appID)\"")
+                appRequirement: CommandLine.arguments.contains("no-static") ? nil : "identifier \"\(appID)\"")
             print("verified \(value.catalog.release)")
         } catch {
             fputs("rejected: \(error)\n", stderr)
