@@ -51,7 +51,10 @@ Result authenticate(HANDLE pipe) {
 Win32ClipboardPipeClient::~Win32ClipboardPipeClient() { close(); }
 
 void Win32ClipboardPipeClient::close() {
-    if (pipe_ != INVALID_HANDLE_VALUE) CloseHandle(pipe_);
+    if (pipe_ != INVALID_HANDLE_VALUE) {
+        read_ahead_.close(pipe_);
+        CloseHandle(pipe_);
+    }
     pipe_ = INVALID_HANDLE_VALUE;
     session_ = {};
 }
@@ -133,11 +136,22 @@ Win32ClipboardPipeClient::Result Win32ClipboardPipeClient::transfer(
 Win32ClipboardPipeClient::Result Win32ClipboardPipeClient::read(
     HANDLE stop, DWORD timeout, std::vector<std::uint8_t>& storage, clipboard_pipe_v1::Decoded& decoded) {
     decoded = {};
-    storage.resize(clipboard_pipe_v1::max_record);
-    DWORD size = 0;
-    Result result = transfer(false, stop, timeout, storage.data(), static_cast<DWORD>(storage.size()), size);
+    Result result{Status::ok};
+    if (!valid_wait(stop, timeout)) result = {Status::transport_error, ERROR_INVALID_PARAMETER};
+    else result = stopped_or_error(stop);
+    bool available = false;
+    if (result.status == Status::ok) result = has_message(available);
+    if (result.status == Status::ok && !available) {
+        HANDLE events[] = {stop, read_ahead_.event()};
+        const DWORD waited = WaitForMultipleObjects(2, events, FALSE, timeout);
+        if (waited == WAIT_OBJECT_0) result = {Status::stopped};
+        else if (waited == WAIT_TIMEOUT) result = {Status::timeout, WAIT_TIMEOUT};
+        else if (waited != WAIT_OBJECT_0 + 1) result = {Status::transport_error, GetLastError()};
+        else result = has_message(available);
+    }
+    if (result.status == Status::ok && !available) result = {Status::transport_error, ERROR_IO_INCOMPLETE};
+    if (result.status == Status::ok) read_ahead_.take(storage);
     if (result.status == Status::ok) {
-        storage.resize(size);
         decoded = clipboard_pipe_v1::decode(storage, clipboard_pipe_v1::Side::service);
         if (decoded.outcome == clipboard_pipe_v1::Outcome::disconnect ||
             !session_.observe(decoded.record, clipboard_pipe_v1::Side::service))
@@ -151,17 +165,12 @@ Win32ClipboardPipeClient::Result Win32ClipboardPipeClient::read(
 Win32ClipboardPipeClient::Result Win32ClipboardPipeClient::has_message(bool& available) {
     available = false;
     if (pipe_ == INVALID_HANDLE_VALUE) return {Status::transport_error, ERROR_INVALID_HANDLE};
-    DWORD total = 0, message = 0;
-    if (!PeekNamedPipe(pipe_, nullptr, 0, nullptr, &total, &message)) {
-        const DWORD error = GetLastError();
+    const DWORD error = read_ahead_.poll(pipe_, available);
+    if (error != ERROR_SUCCESS) {
         close();
+        if (error == ERROR_MORE_DATA) return {Status::protocol_error, error};
         return {Status::transport_error, error};
     }
-    if (message > clipboard_pipe_v1::max_record) {
-        close();
-        return {Status::protocol_error, ERROR_MORE_DATA};
-    }
-    available = total != 0;
     return {Status::ok};
 }
 

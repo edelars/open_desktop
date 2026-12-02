@@ -2,6 +2,8 @@
 
 #include <windows.h>
 
+#include "win32_clipboard_pipe_read_ahead.h"
+
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -34,5 +36,6 @@ public:
 
 private:
     HANDLE pipe_{INVALID_HANDLE_VALUE};
+    Win32ClipboardPipeReadAhead read_ahead_{};
     DWORD client_session_{0xffffffffUL};
 };

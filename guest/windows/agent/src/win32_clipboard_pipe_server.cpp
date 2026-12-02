@@ -49,6 +49,7 @@ Win32ClipboardPipeServer::~Win32ClipboardPipeServer() { close(); }
 
 void Win32ClipboardPipeServer::close() {
     if (pipe_ != INVALID_HANDLE_VALUE) {
+        read_ahead_.close(pipe_);
         DisconnectNamedPipe(pipe_);
         CloseHandle(pipe_);
         pipe_ = INVALID_HANDLE_VALUE;
@@ -71,12 +72,10 @@ bool Win32ClipboardPipeServer::active_console_client() {
 Win32ClipboardPipeServer::Result Win32ClipboardPipeServer::has_message(bool& available) {
     available = false;
     if (!active_console_client()) return Result::error;
-    DWORD bytes = 0;
-    if (!PeekNamedPipe(pipe_, nullptr, 0, nullptr, &bytes, nullptr)) {
+    if (read_ahead_.poll(pipe_, available) != ERROR_SUCCESS) {
         close();
         return Result::error;
     }
-    available = bytes != 0;
     return Result::ok;
 }
 
@@ -119,25 +118,24 @@ Win32ClipboardPipeServer::Result Win32ClipboardPipeServer::read(
     record.clear();
     if (!stop_event || stopped(stop_event)) { close(); return Result::stopped; }
     if (!active_console_client()) return Result::error;
-    Event event;
-    if (!event.get()) { close(); return Result::error; }
-    std::vector<std::uint8_t> buffer(clipboard_pipe_v1::max_record);
-    OVERLAPPED op{};
-    op.hEvent = event.get();
-    DWORD transferred = 0;
-    Result result = Result::ok;
-    if (!ReadFile(pipe_, buffer.data(), static_cast<DWORD>(buffer.size()), &transferred, &op)) {
-        if (GetLastError() == ERROR_IO_PENDING) result = finish(pipe_, op, stop_event, timeout_ms, transferred);
-        else result = Result::error;
+    bool available = false;
+    Result result = has_message(available);
+    if (result == Result::ok && !available) {
+        HANDLE events[] = {stop_event, read_ahead_.event()};
+        const DWORD wait = WaitForMultipleObjects(2, events, FALSE, std::min(timeout_ms, max_wait_ms));
+        if (wait == WAIT_OBJECT_0) result = Result::stopped;
+        else if (wait == WAIT_TIMEOUT) result = Result::timeout;
+        else if (wait != WAIT_OBJECT_0 + 1) result = Result::error;
+        else result = has_message(available);
     }
+    if (result == Result::ok && !available) result = Result::error;
     if (result == Result::ok && stopped(stop_event)) result = Result::stopped;
     if (result == Result::ok) {
-        buffer.resize(transferred);
-        if (clipboard_pipe_v1::decode(buffer, clipboard_pipe_v1::Side::bridge).outcome == clipboard_pipe_v1::Outcome::disconnect ||
+        read_ahead_.take(record);
+        if (clipboard_pipe_v1::decode(record, clipboard_pipe_v1::Side::bridge).outcome == clipboard_pipe_v1::Outcome::disconnect ||
             !active_console_client()) result = Result::error;
     }
-    if (result != Result::ok) close();
-    else record = std::move(buffer);
+    if (result != Result::ok) { close(); record.clear(); }
     return result;
 }
 

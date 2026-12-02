@@ -2,6 +2,8 @@
 
 #include <windows.h>
 
+#include "win32_clipboard_pipe_read_ahead.h"
+
 #include "clipboard_pipe_v1.hpp"
 
 #include <cstdint>
@@ -38,5 +40,6 @@ private:
     Result transfer(bool writing, HANDLE stop_event, DWORD timeout_ms,
                     std::uint8_t* bytes, DWORD size, DWORD& transferred);
     HANDLE pipe_{INVALID_HANDLE_VALUE};
+    Win32ClipboardPipeReadAhead read_ahead_{};
     clipboard_pipe_v1::Session session_{};
 };
