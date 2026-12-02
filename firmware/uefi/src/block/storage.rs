@@ -59,18 +59,27 @@ const PARTITION_PATH: usize = PREFIX_MAX + 16 + 42 + 4;
 /// compressed `0x0A0341D0`), UID 0.
 const PCI_ROOT_NODE: [u8; 12] = [2, 1, 12, 0, 0xd0, 0x41, 0x03, 0x0a, 0, 0, 0, 0];
 
-struct Pool(*mut c_void);
+struct Pool(*mut c_void, #[cfg(test)] Option<unsafe fn(*mut c_void)>);
 
 impl Pool {
     fn allocate(bytes: usize) -> Result<Self, Status> {
         let mut pointer = ptr::null_mut();
         check(unsafe { allocate_pool(MemoryType::BOOT_SERVICES_DATA, bytes, &mut pointer) })?;
-        Ok(Self(pointer))
+        Ok(Self(
+            pointer,
+            #[cfg(test)]
+            None,
+        ))
     }
 }
 
 impl Drop for Pool {
     fn drop(&mut self) {
+        #[cfg(test)]
+        if let Some(drop_allocation) = self.1 {
+            unsafe { drop_allocation(self.0) };
+            return;
+        }
         unsafe { free_pool(self.0) };
     }
 }
@@ -572,6 +581,28 @@ unsafe fn publish_storage(
     (publish, unbound)
 }
 
+// Own both pools across publication: retain both if any callback or protocol remains.
+unsafe fn publish_owned(
+    services: &impl StorageServices,
+    pool: Pool,
+    partitions: Option<Partitions>,
+    release_controller: impl FnOnce(*mut Controller),
+) -> Result<(), Status> {
+    let storage = pool.0.cast::<NamespaceStorage>();
+    let controller = unsafe { ptr::addr_of_mut!((*storage).controller) };
+    let (publish, unbound) = unsafe { publish_storage(services, storage, partitions.as_ref()) };
+    if publish.is_err() {
+        if unbound {
+            release_controller(controller);
+            return publish;
+        }
+        unsafe { &*controller }.quiesce();
+    }
+    core::mem::forget(pool);
+    core::mem::forget(partitions);
+    publish
+}
+
 /// # Safety
 /// Called once during BSP startup with live Boot Services and the board's identity map.
 pub unsafe fn install(handoff: &Handoff<'_>, system: *mut SystemTable) -> Status {
@@ -635,19 +666,11 @@ unsafe fn install_one(
             }
         };
         let boot = unsafe { &*(*system).boot_services };
-        let (publish, unbound) =
-            unsafe { publish_storage(&FirmwareServices(boot), storage, partitions.as_ref()) };
-        if publish.is_err() {
-            if unbound {
-                unsafe { controller.read().release() };
-                return publish;
-            }
-            // A callback or protocol may still hold an interface into this allocation.
-            unsafe { &*controller }.quiesce();
+        unsafe {
+            publish_owned(&FirmwareServices(boot), pool, partitions, |controller| {
+                controller.read().release();
+            })
         }
-        core::mem::forget(pool);
-        core::mem::forget(partitions);
-        publish
     })()
 }
 
@@ -842,10 +865,174 @@ mod tests {
         fn publish(&mut self, services: &FakeServices) -> (Result<(), Status>, bool) {
             // Pool is borrowed here, so its firmware allocator destructor must not run.
             let parts = ManuallyDrop::new(Partitions {
-                pool: Pool((&mut *self.partition as *mut PartitionStorage).cast()),
+                pool: Pool((&mut *self.partition as *mut PartitionStorage).cast(), None),
                 count: 1,
             });
             unsafe { publish_storage(services, &mut *self.storage, Some(&parts)) }
+        }
+    }
+
+    std::thread_local! {
+        static FREED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    }
+
+    unsafe fn drop_test_box<T>(pointer: *mut c_void) {
+        FREED.with(|freed| freed.borrow_mut().push(pointer.addr()));
+        unsafe { drop(Box::from_raw(pointer.cast::<T>())) };
+    }
+
+    fn owned_box<T>(value: Box<T>) -> Pool {
+        Pool(Box::into_raw(value).cast(), Some(drop_test_box::<T>))
+    }
+
+    #[test]
+    fn owned_pools_follow_publication_rollback_lifetimes() {
+        // The fourth install fails after the first partition has been published.
+        // Exercise each surviving kind of reference, including a partition endpoint.
+        for failure in [0, 1, 2, 3, 4] {
+            FREED.with(|freed| freed.borrow_mut().clear());
+            let services = FakeServices::default();
+            let mut earlier = Vec::new();
+            for device in [4, 8] {
+                let mut prepared = Prepared::new(device);
+                assert_eq!(prepared.publish(&services).0, Ok(()));
+                earlier.push(prepared);
+            }
+            let Prepared {
+                registers,
+                storage,
+                partition,
+            } = Prepared::new(9);
+            let controller = ptr::addr_of!(storage.controller);
+            let part = partition.info.partition;
+            let second = PartitionStorage {
+                endpoint: MaybeUninit::uninit(),
+                info: PartitionInfo {
+                    revision: 0x10000,
+                    partition_type: 2,
+                    system: 0,
+                    reserved: [0; 7],
+                    partition: part,
+                },
+                path: partition_path(&storage.namespace_path, storage.namespace_nodes, 2, part),
+                handle: ptr::null_mut(),
+            };
+            let pool = owned_box(storage);
+            let parts = Partitions {
+                pool: owned_box(Box::new([*partition, second])),
+                count: 2,
+            };
+            let storage_ptr = pool.0;
+            let parts_ptr = parts.pool.0;
+            let storage_addr = storage_ptr.addr();
+            let parts_addr = parts_ptr.addr();
+            for item in parts.records() {
+                unsafe {
+                    Endpoint::init(
+                        (*item).endpoint.as_mut_ptr(),
+                        controller,
+                        part.start,
+                        part.end - part.start + 1,
+                        true,
+                        false,
+                    )
+                };
+            }
+            let earlier_handles = services.state.borrow().handles.clone();
+            let earlier_events = services.state.borrow().events.clone();
+            {
+                let mut state = services.state.borrow_mut();
+                state.fail_install = Some(10);
+                state.fail_close = failure == 1;
+                state.fail_uninstall = match failure {
+                    2 => Some(1),
+                    3 => Some(2),
+                    4 => Some(3),
+                    _ => None,
+                };
+            }
+            let released = RefCell::new(0);
+            let result = unsafe {
+                publish_owned(&services, pool, Some(parts), |controller| {
+                    *released.borrow_mut() += 1;
+                    (&*controller).quiesce();
+                })
+            };
+            assert_eq!(result, Err(Status::DEVICE_ERROR));
+            assert_eq!(*released.borrow(), usize::from(failure == 0));
+            assert_eq!(registers[0x14 / 4], 0);
+            let state = services.state.borrow();
+            assert_eq!(state.withdrawals, 3);
+            assert_eq!(state.handles.len(), 6 + usize::from(failure >= 2));
+            assert_eq!(state.events.len(), 2 + usize::from(failure == 1));
+            assert_eq!(&state.handles[..6], &earlier_handles);
+            assert_eq!(&state.events[..2], &earlier_events);
+            FREED.with(|freed| {
+                let freed = freed.borrow();
+                assert_eq!(
+                    freed.iter().filter(|&&p| p == storage_addr).count(),
+                    usize::from(failure == 0)
+                );
+                assert_eq!(
+                    freed.iter().filter(|&&p| p == parts_addr).count(),
+                    usize::from(failure == 0)
+                );
+            });
+            if failure != 0 {
+                // Every surviving interface and callback must point into a live owned pool.
+                for (_, pairs) in &state.handles[6..] {
+                    for (guid, pointer) in pairs {
+                        if !pointer.is_null() {
+                            let address = pointer.addr();
+                            assert!(
+                                (storage_addr..storage_addr + size_of::<NamespaceStorage>())
+                                    .contains(&address)
+                                    || (parts_addr
+                                        ..parts_addr + size_of::<[PartitionStorage; 2]>())
+                                        .contains(&address)
+                            );
+                            if *guid == BLOCK_IO_PROTOCOL_GUID {
+                                let block =
+                                    unsafe { &*pointer.cast::<super::super::block_io::BlockIo>() };
+                                let media = block.media.addr();
+                                assert!(
+                                    (storage_addr..storage_addr + size_of::<NamespaceStorage>())
+                                        .contains(&media)
+                                        || (parts_addr
+                                            ..parts_addr + size_of::<[PartitionStorage; 2]>())
+                                            .contains(&media)
+                                );
+                                assert_eq!(
+                                    unsafe { (*block.media).block_size },
+                                    BLOCK_BYTES as u32
+                                );
+                            }
+                        }
+                    }
+                }
+                if failure == 1 {
+                    assert_eq!(state.events[2].1, controller.cast_mut());
+                }
+                drop(state);
+                // Simulate the firmware references disappearing before fixture cleanup.
+                services.state.borrow_mut().handles.truncate(6);
+                services.state.borrow_mut().events.truncate(2);
+                drop(Pool(storage_ptr, Some(drop_test_box::<NamespaceStorage>)));
+                drop(Pool(
+                    parts_ptr,
+                    Some(drop_test_box::<[PartitionStorage; 2]>),
+                ));
+                FREED.with(|freed| {
+                    let freed = freed.borrow();
+                    assert_eq!(freed.iter().filter(|&&p| p == storage_addr).count(), 1);
+                    assert_eq!(freed.iter().filter(|&&p| p == parts_addr).count(), 1);
+                });
+            } else {
+                drop(state);
+            }
+            let mut state = services.state.borrow_mut();
+            state.handles.clear();
+            state.events.clear();
         }
     }
 
