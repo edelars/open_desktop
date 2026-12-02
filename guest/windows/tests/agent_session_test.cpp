@@ -1,0 +1,363 @@
+#include "../agent/src/agent_session.hpp"
+
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <limits>
+#include <vector>
+
+using od::agent::AgentOperationResult;
+using od::agent::AgentOperationStatus;
+using od::agent::AgentPlatform;
+using od::agent::AgentSession;
+using od::agent::AgentSessionConfig;
+using od::agent::odag_v1::Frame;
+
+namespace {
+
+constexpr std::uint16_t kHello = 1;
+constexpr std::uint16_t kCapabilities = 2;
+constexpr std::uint16_t kPing = 3;
+constexpr std::uint16_t kPong = 4;
+constexpr std::uint16_t kError = 5;
+constexpr std::uint16_t kTimeSync = 0x10;
+constexpr std::uint16_t kTimeSyncAck = 0x11;
+constexpr std::uint16_t kShutdownRequest = 0x20;
+constexpr std::uint16_t kShutdownAck = 0x21;
+constexpr std::uint16_t kShutdownDone = 0x22;
+
+void require(bool condition, const char* message) {
+  if (!condition) {
+    std::cerr << "FAIL: " << message << '\n';
+    std::exit(1);
+  }
+}
+
+void put16(std::vector<std::uint8_t>& p, std::size_t at, std::uint16_t value) {
+  p[at] = static_cast<std::uint8_t>(value);
+  p[at + 1] = static_cast<std::uint8_t>(value >> 8);
+}
+
+void put32(std::vector<std::uint8_t>& p, std::size_t at, std::uint32_t value) {
+  for (unsigned i = 0; i < 4; ++i) p[at + i] = static_cast<std::uint8_t>(value >> (8 * i));
+}
+
+void put64(std::vector<std::uint8_t>& p, std::size_t at, std::uint64_t value) {
+  for (unsigned i = 0; i < 8; ++i) p[at + i] = static_cast<std::uint8_t>(value >> (8 * i));
+}
+
+std::uint16_t get16(const std::vector<std::uint8_t>& p, std::size_t at) {
+  return static_cast<std::uint16_t>(p[at]) |
+         (static_cast<std::uint16_t>(p[at + 1]) << 8);
+}
+
+std::uint32_t get32(const std::vector<std::uint8_t>& p, std::size_t at) {
+  return static_cast<std::uint32_t>(p[at]) |
+         (static_cast<std::uint32_t>(p[at + 1]) << 8) |
+         (static_cast<std::uint32_t>(p[at + 2]) << 16) |
+         (static_cast<std::uint32_t>(p[at + 3]) << 24);
+}
+
+std::uint64_t get64(const std::vector<std::uint8_t>& p, std::size_t at) {
+  std::uint64_t value{};
+  for (unsigned i = 0; i < 8; ++i) value |= static_cast<std::uint64_t>(p[at + i]) << (8 * i);
+  return value;
+}
+
+std::int64_t get_i64(const std::vector<std::uint8_t>& p, std::size_t at) {
+  std::uint64_t bits{};
+  for (unsigned i = 0; i < 8; ++i) bits |= static_cast<std::uint64_t>(p[at + i]) << (8 * i);
+  std::int64_t value{};
+  std::memcpy(&value, &bits, sizeof(value));
+  return value;
+}
+
+class FakePlatform final : public AgentPlatform {
+ public:
+  std::uint64_t mono{1'000'000'000};
+  std::int64_t utc{10'000'000'000};
+  bool time_available{true};
+  bool shutdown_available{true};
+  int set_calls{};
+  int shutdown_calls{};
+  AgentOperationResult set_result{};
+  AgentOperationResult shutdown_result{};
+  std::int64_t set_value{};
+
+  std::uint64_t monotonic_ns() noexcept override { return mono; }
+  std::int64_t utc_ns() noexcept override { return utc; }
+  bool can_set_time() const noexcept override { return time_available; }
+  bool can_shutdown() const noexcept override { return shutdown_available; }
+  AgentOperationResult set_utc_ns(std::int64_t value) noexcept override {
+    ++set_calls;
+    set_value = value;
+    utc = value;
+    return set_result;
+  }
+  AgentOperationResult request_nonforced_shutdown() noexcept override {
+    ++shutdown_calls;
+    return shutdown_result;
+  }
+};
+
+Frame host_frame(std::uint16_t type, std::uint32_t seq,
+                 std::vector<std::uint8_t> payload, std::uint16_t version = 1) {
+  return Frame{version, type, seq, std::move(payload)};
+}
+
+Frame capabilities(std::uint32_t hello_seq, std::uint32_t bits = 0x0C,
+                   std::uint32_t max_payload = 8192,
+                   std::uint64_t session_id = 77) {
+  std::vector<std::uint8_t> p(24, 0);
+  put16(p, 0, 1);
+  put32(p, 4, bits);
+  put32(p, 8, max_payload);
+  put32(p, 12, 60);
+  put64(p, 16, session_id);
+  return host_frame(kCapabilities, hello_seq, std::move(p));
+}
+
+void begin(AgentSession& session, std::uint32_t bits = 0x0C,
+           std::uint32_t local_max = 61'440,
+           std::uint32_t peer_max = 8192) {
+  auto sent = session.start();
+  require(sent.size() == 1 && sent[0].type == kHello, "start emits HELLO");
+  require(session.receive_max_payload() == 1024 && session.peer_max_payload() == 0,
+          "receive limit remains 1024 before negotiation");
+  require(sent[0].payload.size() >= 16, "HELLO has fixed fields");
+  require(get32(sent[0].payload, 4) == bits, "HELLO advertises only available operations");
+  require(session.receive(capabilities(sent[0].seq, bits, peer_max)).empty(), "CAPABILITIES accepted");
+  require(session.ready(), "CAPABILITIES establishes session");
+  require(session.receive_max_payload() == local_max, "local receive limit comes from HELLO configuration");
+  require(session.peer_max_payload() == peer_max, "host receive limit is tracked separately");
+}
+
+void hello_retry_validation_and_host_session_reset() {
+  FakePlatform platform;
+  AgentSession session(platform, AgentSessionConfig{4096, "test-1"});
+  auto first = session.start();
+  require(first.size() == 1 && first[0].payload[12] == 1, "Windows os_kind advertised");
+  require(get32(first[0].payload, 4) == 0x0C, "clipboard and file bits stay off");
+  require(session.tick().empty(), "no retry before deadline");
+  platform.mono += 2'000'000'000ull;
+  auto retry = session.tick();
+  require(retry.size() == 1 && retry[0].type == kHello && retry[0].seq != first[0].seq,
+          "HELLO retry uses a new sequence");
+
+  auto invalid = capabilities(retry[0].seq, 0x01);
+  auto rejected = session.receive(invalid);
+  require(rejected.size() == 1 && rejected[0].type == kError &&
+              get16(rejected[0].payload, 0) == 3,
+          "CAPABILITIES cannot enable an unadvertised bit");
+  require(!session.ready(), "invalid CAPABILITIES does not establish session");
+  require(session.receive_max_payload() == 1024,
+          "invalid CAPABILITIES leaves pre-handshake receive limit unchanged");
+
+  require(session.receive(capabilities(retry[0].seq)).empty(), "valid CAPABILITIES accepted");
+  require(session.ready(), "valid CAPABILITIES establishes session");
+  require(session.receive(capabilities(retry[0].seq)).empty(),
+          "duplicate valid CAPABILITIES is accepted");
+  require(session.ready(), "duplicate CAPABILITIES preserves the session");
+  require(session.receive_max_payload() == 4096 && session.peer_max_payload() == 8192,
+          "CAPABILITIES changes peer limit but not local receive limit");
+  platform.mono += 60'000'000'000ull;
+  auto absent = session.tick();
+  require(absent.size() == 1 && absent[0].type == kHello,
+          "60 seconds without a host frame restarts HELLO");
+  require(!session.ready() && session.receive_max_payload() == 1024 &&
+              session.peer_max_payload() == 0,
+          "host loss resets both negotiated limits to protocol defaults");
+}
+
+void protocol_errors_and_ping() {
+  FakePlatform platform;
+  AgentSession session(platform);
+  const auto hello = session.start().front();
+  auto result = session.receive(host_frame(kPing, 5, std::vector<std::uint8_t>(8, 0)));
+  require(result.size() == 1 && get16(result[0].payload, 0) == 5,
+          "pre-handshake PING gets not_ready");
+  result = session.receive(host_frame(0x7777, 6, {}));
+  require(result.size() == 1 && get16(result[0].payload, 0) == 2,
+          "unknown type gets unsupported_type");
+  result = session.receive(host_frame(kPing, 0, std::vector<std::uint8_t>(8, 0)));
+  require(result.size() == 1 && get16(result[0].payload, 0) == 3,
+          "sequence zero is invalid");
+  result = session.receive(host_frame(kPing, 8, {}, 7));
+  require(result.size() == 1 && get16(result[0].payload, 0) == 1 &&
+              get32(result[0].payload, 4) == 1,
+          "unsupported version advertises version one");
+  result = session.receive(host_frame(kHello, 9, {}));
+  require(result.size() == 1 && get16(result[0].payload, 0) == 2,
+          "wrong-direction HELLO gets unsupported_type");
+
+  require(session.receive(capabilities(hello.seq)).empty(), "handshake accepted");
+  auto ping = session.receive(host_frame(kPing, 10, {1,2,3,4,5,6,7,8}));
+  require(ping.size() == 1 && ping[0].type == kPong && ping[0].seq == 10 &&
+              ping[0].payload == std::vector<std::uint8_t>({1,2,3,4,5,6,7,8}),
+          "PING is answered with matching PONG payload and sequence");
+  result = session.receive(host_frame(kPing, 11, {1}));
+  require(result.size() == 1 && get16(result[0].payload, 0) == 3,
+          "malformed PING gets invalid_payload");
+}
+
+Frame time_sync(std::uint32_t seq, std::int64_t utc, std::uint64_t mono,
+                std::uint32_t reason = 1) {
+  std::vector<std::uint8_t> p(24, 0);
+  std::uint64_t bits{};
+  std::memcpy(&bits, &utc, sizeof(bits));
+  put64(p, 0, bits);
+  put64(p, 8, mono);
+  put32(p, 16, reason);
+  return host_frame(kTimeSync, seq, std::move(p));
+}
+
+void time_sync_applied_threshold_stale_and_disabled() {
+  FakePlatform platform;
+  AgentSession session(platform);
+  begin(session);
+  auto near = session.receive(time_sync(20, platform.utc + 500'000'000, 100));
+  require(near.size() == 1 && near[0].type == kTimeSyncAck &&
+              get32(near[0].payload, 0) == 1 && platform.set_calls == 0,
+          "sub-second time offset is acknowledged without setting time");
+  auto applied = session.receive(time_sync(21, platform.utc + 2'000'000'000, 101));
+  require(applied.size() == 1 && get32(applied[0].payload, 0) == 0 &&
+              platform.set_calls == 1 && platform.set_value == platform.utc,
+          "time offset over threshold is applied through injected operation");
+  auto stale = session.receive(time_sync(22, 0, 101));
+  require(stale.size() == 1 && get32(stale[0].payload, 0) == 4 &&
+              get_i64(stale[0].payload, 8) == 0,
+          "non-increasing host monotonic timestamp is stale");
+  auto malformed = session.receive(time_sync(23, -1, 102));
+  require(malformed.size() == 1 && malformed[0].type == kError &&
+              get16(malformed[0].payload, 0) == 3,
+          "negative host UTC is invalid");
+
+  FakePlatform no_time;
+  no_time.time_available = false;
+  AgentSession disabled(no_time);
+  begin(disabled, 0x04);
+  auto ack = disabled.receive(time_sync(24, 10'000'000'000, 100));
+  require(ack.size() == 1 && get32(ack[0].payload, 0) == 5,
+          "TIME_SYNC with disabled capability receives status five");
+}
+
+void shutdown_duplicate_ack_and_explicit_done() {
+  FakePlatform platform;
+  AgentSession session(platform);
+  begin(session, 0x0C);
+  require(session.notify_os_shutdown().empty(), "shutdown notification before request is ignored");
+  std::vector<std::uint8_t> request(8, 0);
+  put32(request, 0, 90'000);
+  auto ack = session.receive(host_frame(kShutdownRequest, 30, request));
+  require(ack.size() == 1 && ack[0].type == kShutdownAck &&
+              get16(ack[0].payload, 0) == 0 && platform.shutdown_calls == 1,
+          "valid shutdown request calls injected non-forced operation");
+  auto duplicate = session.receive(host_frame(kShutdownRequest, 30, request));
+  require(duplicate.size() == 1 && duplicate[0].payload == ack[0].payload &&
+              platform.shutdown_calls == 1,
+          "duplicate request replays ACK without repeating OS action");
+  auto done = session.notify_os_shutdown();
+  require(done.size() == 1 && done[0].type == kShutdownDone && done[0].seq == 30 &&
+              get32(done[0].payload, 0) == 1,
+          "explicit OS notification emits DONE for accepted request");
+  require(session.notify_os_shutdown().empty(), "DONE is emitted once");
+
+  std::vector<std::uint8_t> second(8, 0);
+  put32(second, 0, 90'000);
+  auto busy = session.receive(host_frame(kShutdownRequest, 31, second));
+  require(busy.size() == 1 && get16(busy[0].payload, 0) == 3 &&
+              platform.shutdown_calls == 1,
+          "second distinct request while shutdown is active returns status three");
+}
+
+void disabled_clipboard_and_file_operations_are_declined() {
+  FakePlatform platform;
+  AgentSession session(platform);
+  begin(session);
+
+  std::vector<std::uint8_t> clipboard(11, 0);
+  put32(clipboard, 0, 7);
+  put32(clipboard, 4, 3);
+  clipboard[8] = 'a';
+  clipboard[9] = 'b';
+  clipboard[10] = 'c';
+  auto clip_ack = session.receive(host_frame(0x0030, 40, clipboard));
+  require(clip_ack.size() == 1 && clip_ack[0].type == 0x0031 &&
+              get32(clip_ack[0].payload, 0) == 7 &&
+              get16(clip_ack[0].payload, 4) == 1,
+          "clipboard is explicitly declined while its capability is off");
+
+  std::vector<std::uint8_t> offer(25, 0);
+  put64(offer, 0, 99);
+  put64(offer, 8, 1);
+  put32(offer, 16, 1);
+  put16(offer, 20, 1);
+  offer[24] = 'f';
+  auto offer_reply = session.receive(host_frame(0x0040, 41, offer));
+  require(offer_reply.size() == 1 && offer_reply[0].type == 0x0041 &&
+              get64(offer_reply[0].payload, 0) == 99 &&
+              get16(offer_reply[0].payload, 8) == 1,
+          "file offer is explicitly declined while its capability is off");
+
+  std::vector<std::uint8_t> chunk(21, 0);
+  put64(chunk, 0, 100);
+  put32(chunk, 16, 1);
+  chunk[20] = 0xA5;
+  auto chunk_ack = session.receive(host_frame(0x0042, 43, chunk));
+  require(chunk_ack.size() == 1 && chunk_ack[0].type == 0x0043 &&
+              get16(chunk_ack[0].payload, 16) == 3,
+          "valid FILE_CHUNK without an accepted transfer returns status three");
+
+  std::vector<std::uint8_t> done_payload(24, 0);
+  put64(done_payload, 0, 100);
+  auto file_result = session.receive(host_frame(0x0044, 44, done_payload));
+  require(file_result.size() == 1 && file_result[0].type == 0x0045 &&
+              get16(file_result[0].payload, 8) == 5,
+          "FILE_DONE without an accepted offer returns status five");
+
+  auto wrong = session.receive(host_frame(kShutdownAck, 42, std::vector<std::uint8_t>(8, 0)));
+  require(wrong.size() == 1 && wrong[0].type == kError &&
+              get16(wrong[0].payload, 0) == 2,
+          "host-to-agent SHUTDOWN_ACK is rejected as wrong direction");
+}
+
+void file_offer_chunk_limit_uses_both_receive_limits() {
+  FakePlatform platform;
+  AgentSession session(platform, AgentSessionConfig{1024, "small"});
+  auto hello = session.start().front();
+  require(session.receive(capabilities(hello.seq, 0x0C, 2048)).empty(),
+          "CAPABILITIES with a distinct peer limit is accepted");
+  require(session.receive_max_payload() == 1024 && session.peer_max_payload() == 2048,
+          "local and peer limits remain distinct");
+
+  const auto make_offer = [](std::uint32_t chunk_size) {
+    std::vector<std::uint8_t> offer(25, 0);
+    put64(offer, 0, 501);
+    put64(offer, 8, 1);
+    put32(offer, 16, chunk_size);
+    put16(offer, 20, 1);
+    offer[24] = 'x';
+    return offer;
+  };
+  auto too_large = session.receive(host_frame(0x0040, 50, make_offer(1005)));
+  require(too_large.size() == 1 && too_large[0].type == kError &&
+              get16(too_large[0].payload, 0) == 3 &&
+              get32(too_large[0].payload, 4) == 16,
+          "FILE_OFFER chunk size above min(max_payload)-20 is invalid");
+  auto at_limit = session.receive(host_frame(0x0040, 51, make_offer(1004)));
+  require(at_limit.size() == 1 && at_limit[0].type == 0x0041 &&
+              get16(at_limit[0].payload, 8) == 1,
+          "FILE_OFFER at min(max_payload)-20 reaches the disabled response");
+}
+
+}  // namespace
+
+int main() {
+  hello_retry_validation_and_host_session_reset();
+  protocol_errors_and_ping();
+  time_sync_applied_threshold_stale_and_disabled();
+  shutdown_duplicate_ack_and_explicit_done();
+  disabled_clipboard_and_file_operations_are_declined();
+  file_offer_chunk_limit_uses_both_receive_limits();
+  std::cout << "ODAG agent session tests passed\n";
+}
