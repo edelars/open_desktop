@@ -424,9 +424,11 @@ impl LoadedFirmwareBoard {
         })
     }
     pub(crate) fn service_exclusive_linux_nvme(&mut self) {
-        if let Some(nvme) = &self.nvme {
-            if nvme.doorbell_pending() {
-                nvme.service(&mut self.bus, |_| {});
+        if self.nvme.is_some() {
+            for nvme in self.nvme.iter().chain(&self.nvme_extra) {
+                if nvme.doorbell_pending() {
+                    nvme.service(&mut self.bus, |_| {});
+                }
             }
             self.irq_source.refresh_device_lines();
         }

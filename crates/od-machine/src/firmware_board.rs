@@ -1625,7 +1625,9 @@ pub struct LoadedFirmwareBoard {
     /// Test-profile-only PCI configuration owner for relocatable display BARs.
     display_pci: Option<crate::pci_ecam::DisplayPciHandle>,
     nvme_mmio: Option<NvmeDevice>,
+    nvme_extra_mmio: Vec<(u64, NvmeDevice)>,
     nvme: Option<NvmeHandle>,
+    nvme_extra: Vec<NvmeHandle>,
     xhci_mmio: Option<XhciDevice>,
     nic_mmio: Option<NicDevice>,
     audio_mmio: Option<HdaDevice>,
@@ -1982,7 +1984,7 @@ impl LoadedFirmwareBoard {
             acpi_pm: self.acpi_pm.clone(),
             pit: self.pit.clone(),
             pit_ioapic_source: self.pit_ioapic_source.clone(),
-            nvme: self.nvme.iter().cloned().collect(),
+            nvme: self.nvme.iter().chain(&self.nvme_extra).cloned().collect(),
             uart_irq_source: self.uart_irq_source.as_ref(),
             uart_ioapic_source: self.uart_ioapic_source.as_ref(),
             irq_source: &mut *self.irq_source,
@@ -2266,7 +2268,7 @@ impl LoadedFirmwareBoard {
         }
         configure_com1(&mut self.bus)?;
         self.display.reset();
-        if let Some(nvme) = &self.nvme {
+        for nvme in self.nvme.iter().chain(&self.nvme_extra) {
             nvme.platform_reset();
         }
         if let Some(xhci) = &self.xhci {
@@ -2665,6 +2667,15 @@ impl LoadedFirmwareBoard {
         self.nvme.clone()
     }
 
+    /// Controller handle by handoff ordinal; each handle owns a separate controller.
+    pub fn nvme_at(&self, ordinal: usize) -> Option<NvmeHandle> {
+        if ordinal == 0 {
+            self.nvme.clone()
+        } else {
+            self.nvme_extra.get(ordinal - 1).cloned()
+        }
+    }
+
     /// Handle of the xHCI controller; `None` unless `FirmwareBoardConfig::xhci` was set. The
     /// host queues input with [`XhciHandle::push_input`]; the run loops service the controller.
     pub fn xhci(&self) -> Option<XhciHandle> {
@@ -2855,6 +2866,14 @@ impl LoadedFirmwareBoard {
             )),
             _ => Box::new(source.clone()),
         };
+        for (nvme, gsi) in self.nvme_extra.iter().zip(EXTRA_NVME_GSIS) {
+            if nvme.has_pci_transport() {
+                chain = Box::new(
+                    NvmeIoapicIrqSource::new_at(chain, nvme.clone(), io_apic.clone(), gsi as usize)
+                        .expect("configured NVMe GSI is a supported board pin"),
+                );
+            }
+        }
         // The xHCI INTA line (GSI 17) on top, when the board has the controller.
         if let Some(xhci) = &self.xhci {
             chain = Box::new(XhciIoapicIrqSource::new(
@@ -3373,6 +3392,9 @@ impl LoadedFirmwareBoard {
         {
             apertures.push((crate::nvme::NVME_MMIO_BASE, crate::nvme::NVME_MMIO_BYTES));
         }
+        for (base, _) in &self.nvme_extra_mmio {
+            apertures.push((*base, NVME_MMIO_BYTES));
+        }
         if self.tpm.is_some() {
             apertures.push((crate::tpm_crb::TPM_CRB_BASE, crate::tpm_crb::TPM_CRB_LEN));
         }
@@ -3666,7 +3688,11 @@ impl LoadedFirmwareBoard {
                     nvram: self.nvram.as_ref(),
                     display: self.display_mmio.as_ref(),
                     nvme: self.nvme_mmio.as_ref(),
-                    nvme_extra: [None; 3],
+                    nvme_extra: core::array::from_fn(|i| {
+                        self.nvme_extra_mmio
+                            .get(i)
+                            .map(|(base, device)| (*base, device))
+                    }),
                     tpm: self.tpm.as_ref(),
                     xhci: self.xhci_mmio.as_ref(),
                     nic: self.nic_mmio.as_ref(),
@@ -4042,6 +4068,7 @@ impl LoadedFirmwareBoard {
             self.uart_output_context = Some(UartOutputContextCapture::default());
         }
         let nvme = self.nvme.clone();
+        let nvme_extra = self.nvme_extra.clone();
         let xhci = self.xhci.clone();
         let nic = self.nic.clone();
         let nic_pci_pending = nic.as_ref().map(NicHandle::pci_pending_flag);
@@ -4066,7 +4093,7 @@ impl LoadedFirmwareBoard {
         if let Some(flag) = &rdtsc_tick {
             flag.store(false, Ordering::Relaxed);
         }
-        if let Some(nvme) = &nvme {
+        for nvme in nvme.iter().chain(&nvme_extra) {
             nvme.service(&mut self.bus, |_| {});
         }
         if let Some(xhci) = &xhci {
@@ -4268,6 +4295,7 @@ impl LoadedFirmwareBoard {
                 uart.holding_occupied()
                     || agent.as_ref().is_some_and(AgentChannel::holding_occupied)
                     || nvme.as_ref().is_some_and(NvmeHandle::doorbell_pending)
+                    || nvme_extra.iter().any(NvmeHandle::doorbell_pending)
                     || acpi_pm
                         .as_ref()
                         .is_some_and(|pm| pm.stop_request().is_some())
@@ -4569,7 +4597,7 @@ impl LoadedFirmwareBoard {
             for event in &report.syscall_events {
                 syscall_journal.record(*event);
             }
-            if let Some(nvme) = &nvme {
+            for nvme in nvme.iter().chain(&nvme_extra) {
                 nvme.service(&mut board.bus, |_| {});
             }
             if let Some(xhci) = &xhci {
@@ -4990,6 +5018,7 @@ impl LoadedFirmwareBoard {
         self.com1_log.bytes.clear();
         self.apply_pending_nic_pci_update();
         let nvme = self.nvme.clone();
+        let nvme_extra = self.nvme_extra.clone();
         let xhci = self.xhci.clone();
         let nic = self.nic.clone();
         let nic_pci_pending = nic.as_ref().map(NicHandle::pci_pending_flag);
@@ -5016,7 +5045,7 @@ impl LoadedFirmwareBoard {
             flag.store(false, Ordering::Relaxed);
         }
         // Doorbells the host rang before the run are executed before the guest starts.
-        if let Some(nvme) = &nvme {
+        for nvme in nvme.iter().chain(&nvme_extra) {
             nvme.service(&mut self.bus, |_| {});
         }
         if let Some(xhci) = &xhci {
@@ -5039,6 +5068,7 @@ impl LoadedFirmwareBoard {
                     uart.holding_occupied()
                         || agent.as_ref().is_some_and(AgentChannel::holding_occupied)
                         || nvme.as_ref().is_some_and(NvmeHandle::doorbell_pending)
+                    || nvme_extra.iter().any(NvmeHandle::doorbell_pending)
                         // A guest write to an xHCI register (a doorbell) ends the quantum.
                         || xhci.as_ref().is_some_and(XhciHandle::wakeup_pending)
                         // A guest write to a NIC register (the tail pointers) ends it as well.
@@ -5073,7 +5103,7 @@ impl LoadedFirmwareBoard {
             self.apply_pending_nic_pci_update();
             // Doorbell writes only record queue pointers: execute the submitted
             // commands and post completions between quanta (NVME_DEVICE.md).
-            if let Some(nvme) = &nvme {
+            for nvme in nvme.iter().chain(&nvme_extra) {
                 nvme.service(&mut self.bus, |_| {});
             }
             if let Some(xhci) = &xhci {
@@ -5190,7 +5220,9 @@ pub(crate) struct AssembledBoard {
     display_mmio: Option<DisplayDevice>,
     display_pci: Option<crate::pci_ecam::DisplayPciHandle>,
     nvme_mmio: Option<NvmeDevice>,
+    nvme_extra_mmio: Vec<(u64, NvmeDevice)>,
     nvme: Option<NvmeHandle>,
+    nvme_extra: Vec<NvmeHandle>,
     xhci_mmio: Option<XhciDevice>,
     nic_mmio: Option<NicDevice>,
     audio_mmio: Option<HdaDevice>,
@@ -5318,7 +5350,16 @@ pub(crate) fn assemble_board(
             NvramContentsError::ProtectionRequiresFirmware,
         ));
     }
-    assemble_board_with_layout(config, pci, pit_clock, apic_timer_clock, layout, false)
+    assemble_board_with_layout(
+        config,
+        pci,
+        pit_clock,
+        apic_timer_clock,
+        layout,
+        false,
+        #[cfg(test)]
+        false,
+    )
 }
 
 /// Build each configured NVMe endpoint independently. The caller still refuses multi-controller
@@ -5383,8 +5424,13 @@ fn assemble_board_with_layout(
     apic_timer_clock: Option<VirtualClockHandle>,
     layout: FirmwareLayout,
     display_pci_test_profile: bool,
+    #[cfg(test)] allow_multi_for_test: bool,
 ) -> Result<AssembledBoard, FirmwareBoardError> {
-    if config.nvme.len() > 1 {
+    #[cfg(test)]
+    let allow_multi = allow_multi_for_test;
+    #[cfg(not(test))]
+    let allow_multi = false;
+    if config.nvme.len() > 1 && !allow_multi {
         return Err(FirmwareBoardError::Config(
             "multiple NVMe controllers are not implemented",
         ));
@@ -5501,9 +5547,13 @@ fn assemble_board_with_layout(
         &mut bus_devices,
         &mut mmio,
     )?;
-    // The guard above guarantees at most one controller until runtime integration is complete.
-    let nvme = handles.into_iter().next();
-    let nvme_mmio = fixed_endpoints.into_iter().next().map(|(_, device)| device);
+    // Production callers keep the multi-controller guard; unit tests can exercise the wiring.
+    let mut handles = handles.into_iter();
+    let nvme = handles.next();
+    let nvme_extra = handles.collect();
+    let mut fixed_endpoints = fixed_endpoints.into_iter();
+    let nvme_mmio = fixed_endpoints.next().map(|(_, device)| device);
+    let nvme_extra_mmio = fixed_endpoints.collect();
     // The xHCI function (S8-42): PCI 00:05.0, BAR0 on the bus, the keyboard and the pointer
     // behind its ports; it reads the board clock for the port reset and MFINDEX.
     let mut xhci = None;
@@ -5718,6 +5768,13 @@ fn assemble_board_with_layout(
     }
     if config.nvme_pci {
         bus.enable_nvme_pci_mmio_window();
+        for entry in devices
+            .iter()
+            .filter(|entry| entry.code == DEVICE_CODE_NVME)
+            .skip(1)
+        {
+            bus.enable_nvme_pci_mmio_window_at((entry.base, entry.length));
+        }
     }
     Ok(AssembledBoard {
         bus,
@@ -5727,7 +5784,9 @@ fn assemble_board_with_layout(
         display_mmio,
         display_pci,
         nvme_mmio,
+        nvme_extra_mmio,
         nvme,
+        nvme_extra,
         xhci_mmio,
         nic_mmio,
         audio_mmio,
@@ -5785,7 +5844,9 @@ impl AssembledBoard {
             display_mmio,
             display_pci,
             nvme_mmio,
+            nvme_extra_mmio,
             nvme,
+            nvme_extra,
             xhci_mmio,
             nic_mmio,
             audio_mmio,
@@ -5859,7 +5920,9 @@ impl AssembledBoard {
             display_mmio,
             display_pci,
             nvme_mmio,
+            nvme_extra_mmio,
             nvme,
+            nvme_extra,
             xhci_mmio,
             nic_mmio,
             audio_mmio,
@@ -5937,6 +6000,7 @@ impl AssembledBoard {
             display_mmio,
             display_pci,
             nvme,
+            nvme_extra,
             xhci,
             nic,
             audio,
@@ -5963,7 +6027,9 @@ impl AssembledBoard {
             display_mmio,
             display_pci,
             nvme_mmio: None,
+            nvme_extra_mmio: Vec::new(),
             nvme,
+            nvme_extra,
             xhci_mmio: None,
             nic_mmio: None,
             audio_mmio: None,
@@ -6082,6 +6148,8 @@ fn load_firmware_image_inner_with_display_profile(
         apic_timer_clock,
         layout,
         display_pci_test_profile,
+        #[cfg(test)]
+        false,
     )?
     .load_firmware(image, entry_offset)
 }
@@ -7174,6 +7242,535 @@ mod tests {
                 };
                 assert_eq!(binding.region_start.get(), expected);
                 assert_eq!(binding.device_index, ordinal);
+            }
+        }
+    }
+
+    #[test]
+    fn test_only_pci_board_routes_each_extra_nvme_intx_independently() {
+        use crate::bus::SetStepMmio;
+        let make = |id| {
+            let mut cfg = NvmeConfig::default();
+            cfg.serial[0] = b'A' + id;
+            cfg.subsystem_uuid[0] = id + 1;
+            cfg.namespace_uuid[0] = id + 1;
+            cfg
+        };
+        let config = FirmwareBoardConfig {
+            nvme: (0..4).map(make).collect(),
+            nvme_pci: true,
+            linux_profile: true,
+            pci_ecam: true,
+            acpi_pm: true,
+            acpi_tables: true,
+            ..FirmwareBoardConfig::default()
+        };
+        let image = test_image(&[0xf4], &[(0x2a, &18u16.to_le_bytes())]);
+        let layout = FirmwareLayout::for_config(&config, HANDOFF_MINOR_SECURE_BOOT).unwrap();
+        let mut board =
+            assemble_board_with_layout(&config, PciEcam::new(), None, None, layout, false, true)
+                .unwrap()
+                .load_firmware(&image, 0x40)
+                .unwrap();
+        assert!(board.enable_pit_ioapic_irq());
+        assert!(board.enable_uart_ioapic_irq4());
+        let windows = board.bus.split_for_set_step_of_vcpu(0).1.windows().to_vec();
+        for base in [
+            NVME_PCI_BAR_BASE,
+            EXTRA_NVME_BASES[0],
+            EXTRA_NVME_BASES[1],
+            EXTRA_NVME_BASES[2],
+        ] {
+            assert!(windows.contains(&(base, NVME_PCI_BAR_BYTES)));
+        }
+        let phys = GuestPhysicalAddress::new;
+        board
+            .bus_mut()
+            .write_physical(
+                phys(LOCAL_APIC_MMIO_BASE + 0xf0),
+                AccessWidth::Dword,
+                0x1ff,
+                |_| {},
+            )
+            .unwrap();
+        for (ordinal, (slot, gsi, vector, base)) in [
+            (8u64, 20u64, 0x51u64, EXTRA_NVME_BASES[0]),
+            (9, 21, 0x61, EXTRA_NVME_BASES[1]),
+            (10, 22, 0x71, EXTRA_NVME_BASES[2]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let cfg = PCI_ECAM_DESCRIPTOR.base + (slot << 15);
+            let asq = 0x60_0000 + ordinal as u64 * 0x1_0000;
+            let acq = asq + 0x1000;
+            for (address, width, value) in [
+                (cfg + 4, AccessWidth::Dword, 6),
+                (base + 0x24, AccessWidth::Dword, 0x000f_000f),
+                (base + 0x28, AccessWidth::Qword, asq),
+                (base + 0x30, AccessWidth::Qword, acq),
+                (base + 0x14, AccessWidth::Dword, 0x0046_0001),
+                (IO_APIC_MMIO_BASE, AccessWidth::Dword, 0x10 + 2 * gsi),
+                (
+                    IO_APIC_MMIO_BASE + 0x10,
+                    AccessWidth::Dword,
+                    u64::from(crate::apic_pair::SCI_LEVEL_LOW) | vector,
+                ),
+            ] {
+                board
+                    .bus_mut()
+                    .write_physical(phys(address), width, value, |_| {})
+                    .unwrap();
+            }
+            let mut cmd = [0u8; 64];
+            cmd[0] = 0x0a;
+            cmd[40] = 7;
+            board
+                .bus_mut()
+                .write_flat_bytes(phys(asq), &cmd, |_| {})
+                .unwrap();
+            board
+                .bus_mut()
+                .write_physical(phys(base + 0x1000), AccessWidth::Dword, 1, |_| {})
+                .unwrap();
+            assert_eq!(
+                board
+                    .nvme_at(ordinal + 1)
+                    .unwrap()
+                    .service(board.bus_mut(), |_| {})
+                    .completions,
+                1
+            );
+            board.irq_source.refresh_device_lines();
+            assert_eq!(board.lapic.acknowledge(), Some(vector as u8));
+            let low = board
+                .bus_mut()
+                .read_physical(phys(IO_APIC_MMIO_BASE + 0x10), AccessWidth::Dword)
+                .unwrap();
+            assert_ne!(low & u64::from(crate::apic_pair::REMOTE_IRR), 0);
+            board
+                .bus_mut()
+                .write_physical(phys(base + 0x1004), AccessWidth::Dword, 1, |_| {})
+                .unwrap();
+            board.irq_source.refresh_device_lines();
+            board
+                .bus_mut()
+                .write_physical(
+                    phys(LOCAL_APIC_MMIO_BASE + 0xb0),
+                    AccessWidth::Dword,
+                    0,
+                    |_| {},
+                )
+                .unwrap();
+            assert_eq!(board.lapic.pending(), None);
+            let cleared = board
+                .bus_mut()
+                .read_physical(phys(IO_APIC_MMIO_BASE + 0x10), AccessWidth::Dword)
+                .unwrap();
+            assert_eq!(
+                cleared & u64::from(crate::apic_pair::REMOTE_IRR),
+                0,
+                "EOI clears the selected route"
+            );
+        }
+        // Enable MSI-X only for ordinal 2 and send its next admin completion on vector 0x59.
+        let cfg = PCI_ECAM_DESCRIPTOR.base + (9u64 << 15);
+        let base = EXTRA_NVME_BASES[1];
+        for (address, value) in [
+            (cfg + 0x50, 0x8000_0000u64),
+            (base + 0x2000, 0xfee0_0000),
+            (base + 0x2004, 0),
+            (base + 0x2008, 0x59),
+            (base + 0x200c, 0),
+        ] {
+            board
+                .bus_mut()
+                .write_physical(phys(address), AccessWidth::Dword, value, |_| {})
+                .unwrap();
+        }
+        for slot in [8u64, 10] {
+            let control = board
+                .bus_mut()
+                .read_physical(
+                    phys(PCI_ECAM_DESCRIPTOR.base + (slot << 15) + 0x50),
+                    AccessWidth::Dword,
+                )
+                .unwrap();
+            assert_eq!(
+                control & 0x8000_0000,
+                0,
+                "MSI-X enable belongs to each function"
+            );
+        }
+        let mut cmd = [0u8; 64];
+        cmd[0] = 0x0a;
+        cmd[40] = 7;
+        board
+            .bus_mut()
+            .write_flat_bytes(phys(0x61_0000 + 64), &cmd, |_| {})
+            .unwrap();
+        board
+            .bus_mut()
+            .write_physical(phys(base + 0x1000), AccessWidth::Dword, 2, |_| {})
+            .unwrap();
+        assert_eq!(
+            board
+                .nvme_at(2)
+                .unwrap()
+                .service(board.bus_mut(), |_| {})
+                .completions,
+            1
+        );
+        assert_eq!(board.lapic.acknowledge(), Some(0x59));
+        board
+            .bus_mut()
+            .write_physical(
+                phys(LOCAL_APIC_MMIO_BASE + 0xb0),
+                AccessWidth::Dword,
+                0,
+                |_| {},
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn test_only_four_fixed_controllers_service_guest_doorbells_before_next_load() {
+        let make = |id| {
+            let mut cfg = NvmeConfig::default();
+            cfg.serial[0] = b'A' + id;
+            cfg.subsystem_uuid[0] = id + 1;
+            cfg.namespace_uuid[0] = id + 1;
+            cfg
+        };
+        let config = FirmwareBoardConfig {
+            nvme: (0..4).map(make).collect(),
+            ..FirmwareBoardConfig::default()
+        };
+        let mut code = Vec::new();
+        let bases = [
+            NVME_MMIO_BASE,
+            EXTRA_NVME_BASES[0],
+            EXTRA_NVME_BASES[1],
+            EXTRA_NVME_BASES[2],
+        ];
+        for (i, base) in bases.iter().copied().enumerate() {
+            let acq = 0x30_1000u32 + i as u32 * 0x1_0000;
+            let result = 0x40_0000u32 + i as u32 * 4;
+            code.push(0xb8);
+            code.extend_from_slice(&(base as u32).to_le_bytes()); // mov eax, BAR
+            code.extend_from_slice(&[0xb9, 1, 0, 0, 0]); // mov ecx, 1
+            code.extend_from_slice(&[0x89, 0x88, 0, 0x10, 0, 0]); // mov [rax+doorbell], ecx
+            code.push(0xbe);
+            code.extend_from_slice(&acq.to_le_bytes()); // mov esi, CQ
+            code.extend_from_slice(&[0x8b, 0x56, 0x0c]); // mov edx, [rsi+12]
+            code.push(0xbb);
+            code.extend_from_slice(&result.to_le_bytes()); // mov ebx, result
+            code.extend_from_slice(&[0x89, 0x13]); // mov [rbx], edx
+        }
+        code.push(0xf4);
+        let image = test_image(&code, &[(0x2a, &18u16.to_le_bytes())]);
+        let layout = FirmwareLayout::for_config(&config, HANDOFF_MINOR_SECURE_BOOT).unwrap();
+        let mut board =
+            assemble_board_with_layout(&config, PciEcam::new(), None, None, layout, false, true)
+                .unwrap()
+                .load_firmware(&image, 0x40)
+                .unwrap();
+        let phys = GuestPhysicalAddress::new;
+        for (i, base) in bases.iter().copied().enumerate() {
+            let asq = 0x30_0000 + i as u64 * 0x1_0000;
+            let acq = asq + 0x1000;
+            let data = asq + 0x2000;
+            for (offset, width, value) in [
+                (0x24, AccessWidth::Dword, 0x000f_000f),
+                (0x28, AccessWidth::Qword, asq),
+                (0x30, AccessWidth::Qword, acq),
+                (0x14, AccessWidth::Dword, 0x0046_0001),
+            ] {
+                board
+                    .bus_mut()
+                    .write_physical(phys(base + offset), width, value, |_| {})
+                    .unwrap();
+            }
+            let cid = 0x41u32 + i as u32;
+            let mut command = [0u8; 64];
+            command[..4].copy_from_slice(&(6u32 | cid << 16).to_le_bytes());
+            command[24..32].copy_from_slice(&data.to_le_bytes());
+            command[40..44].copy_from_slice(&1u32.to_le_bytes());
+            board
+                .bus_mut()
+                .write_flat_bytes(phys(asq), &command, |_| {})
+                .unwrap();
+        }
+        let report = board.run_boot(128).unwrap();
+        assert_eq!(report.exit, PagedProbeExit::Halted);
+        for i in 0..4usize {
+            let mut value = [0u8; 4];
+            board
+                .bus_mut()
+                .read_flat_bytes(phys(0x40_0000 + i as u64 * 4), &mut value)
+                .unwrap();
+            assert_eq!(
+                u32::from_le_bytes(value),
+                0x0001_0041 + i as u32,
+                "completion before next guest load for ordinal {i}"
+            );
+            assert!(!board.nvme_at(i).unwrap().doorbell_pending());
+        }
+    }
+
+    #[test]
+    fn test_only_multi_board_keeps_three_backends_and_resets_independent() {
+        use crate::nvme::InMemoryBackend;
+        let make = |id| {
+            let mut cfg = NvmeConfig::default();
+            cfg.serial[0] = b'A' + id;
+            cfg.subsystem_uuid[0] = id + 1;
+            cfg.namespace_uuid[0] = id + 1;
+            cfg
+        };
+        for pci_profile in [false, true] {
+            let config = FirmwareBoardConfig {
+                nvme: (0..3).map(make).collect(),
+                nvme_pci: pci_profile,
+                linux_profile: pci_profile,
+                pci_ecam: pci_profile,
+                acpi_pm: pci_profile,
+                acpi_tables: pci_profile,
+                ..FirmwareBoardConfig::default()
+            };
+            let layout = FirmwareLayout::for_config(&config, HANDOFF_MINOR_SECURE_BOOT).unwrap();
+            let image = test_image(&[0xf4], &[(0x2a, &18u16.to_le_bytes())]);
+            let mut board = assemble_board_with_layout(
+                &config,
+                PciEcam::new(),
+                None,
+                None,
+                layout,
+                false,
+                true,
+            )
+            .unwrap()
+            .load_firmware(&image, 0x40)
+            .unwrap();
+            let phys = |addr| GuestPhysicalAddress::new(addr);
+            let mut bases = Vec::new();
+            for ordinal in 0..3usize {
+                let handle = board.nvme_at(ordinal).unwrap();
+                let disk = InMemoryBackend::from_bytes(vec![0xa0 + ordinal as u8; 4096]).unwrap();
+                if ordinal == 0 {
+                    handle.attach_backend_read_only(Box::new(disk)).unwrap();
+                } else {
+                    handle.attach_backend(Box::new(disk)).unwrap();
+                }
+                let base = if ordinal == 0 {
+                    if pci_profile {
+                        NVME_PCI_BAR_BASE
+                    } else {
+                        NVME_MMIO_BASE
+                    }
+                } else {
+                    EXTRA_NVME_BASES[ordinal - 1]
+                };
+                bases.push(base);
+                if pci_profile {
+                    let cfg = PCI_ECAM_DESCRIPTOR.base + ([4u64, 8, 9][ordinal] << 15);
+                    assert_eq!(
+                        board
+                            .bus_mut()
+                            .read_physical(phys(cfg + 8), AccessWidth::Dword)
+                            .unwrap()
+                            >> 8,
+                        0x010802
+                    );
+                    assert_eq!(
+                        board
+                            .bus_mut()
+                            .read_physical(phys(cfg + 0x10), AccessWidth::Dword)
+                            .unwrap(),
+                        base | 4
+                    );
+                    board
+                        .bus_mut()
+                        .write_physical(phys(cfg + 4), AccessWidth::Dword, 6, |_| {})
+                        .unwrap();
+                }
+                let mem = 0x30_0000 + ordinal as u64 * 0x1_0000;
+                let (asq, acq, iosq, iocq, data) =
+                    (mem, mem + 0x1000, mem + 0x2000, mem + 0x3000, mem + 0x4000);
+                for (offset, width, value) in [
+                    (0x24, AccessWidth::Dword, 0x000f_000f),
+                    (0x28, AccessWidth::Qword, asq),
+                    (0x30, AccessWidth::Qword, acq),
+                    (0x14, AccessWidth::Dword, 0x0046_0001),
+                ] {
+                    board
+                        .bus_mut()
+                        .write_physical(phys(base + offset), width, value, |_| {})
+                        .unwrap();
+                }
+                let mut admin = [0u8; 128];
+                for (at, opcode, cid, prp, cdw11) in
+                    [(0, 5u32, 1u32, iocq, 1u32), (64, 1, 2, iosq, 1 | (1 << 16))]
+                {
+                    admin[at..at + 4].copy_from_slice(&(opcode | (cid << 16)).to_le_bytes());
+                    admin[at + 24..at + 32].copy_from_slice(&prp.to_le_bytes());
+                    admin[at + 40..at + 44].copy_from_slice(&(1u32 | (3 << 16)).to_le_bytes());
+                    admin[at + 44..at + 48].copy_from_slice(&cdw11.to_le_bytes());
+                }
+                board
+                    .bus_mut()
+                    .write_flat_bytes(phys(asq), &admin, |_| {})
+                    .unwrap();
+                board
+                    .bus_mut()
+                    .write_physical(phys(base + 0x1000), AccessWidth::Dword, 2, |_| {})
+                    .unwrap();
+                assert_eq!(handle.service(board.bus_mut(), |_| {}).completions, 2);
+                let payload = vec![0x51 + ordinal as u8; 512];
+                board
+                    .bus_mut()
+                    .write_flat_bytes(phys(data), &payload, |_| {})
+                    .unwrap();
+                let mut write = [0u8; 64];
+                write[..4].copy_from_slice(&(1u32 | (3 << 16)).to_le_bytes());
+                write[4..8].copy_from_slice(&1u32.to_le_bytes());
+                write[24..32].copy_from_slice(&data.to_le_bytes());
+                board
+                    .bus_mut()
+                    .write_flat_bytes(phys(iosq), &write, |_| {})
+                    .unwrap();
+                board
+                    .bus_mut()
+                    .write_physical(phys(base + 0x1008), AccessWidth::Dword, 1, |_| {})
+                    .unwrap();
+            }
+            assert!(board.nvme_at(3).is_none());
+            board.run_boot(1).unwrap();
+            for (ordinal, base) in bases.iter().copied().enumerate() {
+                let mem = 0x30_0000 + ordinal as u64 * 0x1_0000;
+                let mut cqe = [0u8; 16];
+                board
+                    .bus_mut()
+                    .read_flat_bytes(phys(mem + 0x3000), &mut cqe)
+                    .unwrap();
+                let status = u32::from_le_bytes(cqe[12..16].try_into().unwrap());
+                assert_eq!(status & 0xffff, 3, "write completion CID");
+                assert_eq!((status >> 16) & 1, 1, "write completion phase");
+                assert!(
+                    !board.nvme_at(ordinal).unwrap().doorbell_pending(),
+                    "run_boot must drain every doorbell"
+                );
+                assert_eq!((status >> 17) & 0xff, if ordinal == 0 { 0x20 } else { 0 });
+                let mut read = [0u8; 64];
+                read[..4].copy_from_slice(&(2u32 | (4 << 16)).to_le_bytes());
+                read[4..8].copy_from_slice(&1u32.to_le_bytes());
+                read[24..32].copy_from_slice(&(mem + 0x5000).to_le_bytes());
+                board
+                    .bus_mut()
+                    .write_flat_bytes(phys(mem + 0x2000 + 64), &read, |_| {})
+                    .unwrap();
+                board
+                    .bus_mut()
+                    .write_physical(phys(base + 0x1008), AccessWidth::Dword, 2, |_| {})
+                    .unwrap();
+                board
+                    .nvme_at(ordinal)
+                    .unwrap()
+                    .service(board.bus_mut(), |_| {});
+                let mut data = [0u8; 512];
+                board
+                    .bus_mut()
+                    .read_flat_bytes(phys(mem + 0x5000), &mut data)
+                    .unwrap();
+                assert_eq!(
+                    data,
+                    [if ordinal == 0 {
+                        0xa0
+                    } else {
+                        0x51 + ordinal as u8
+                    }; 512]
+                );
+            }
+            board.nvme_at(0).unwrap().platform_reset();
+            assert!(!board.nvme_at(0).unwrap().is_ready());
+            assert!(board.nvme_at(1).unwrap().is_ready());
+            assert!(board.nvme_at(2).unwrap().is_ready());
+            if !pci_profile {
+                board.platform_reset(PlatformResetKind::Warm).unwrap();
+                for (ordinal, base) in bases.iter().copied().enumerate() {
+                    let handle = board.nvme_at(ordinal).unwrap();
+                    assert!(
+                        !handle.is_ready(),
+                        "board reset must reset every controller"
+                    );
+                    let mem = 0x38_0000 + ordinal as u64 * 0x1_0000;
+                    let (asq, acq, iosq, iocq, data) =
+                        (mem, mem + 0x1000, mem + 0x2000, mem + 0x3000, mem + 0x4000);
+                    for (offset, width, value) in [
+                        (0x24, AccessWidth::Dword, 0x000f_000f),
+                        (0x28, AccessWidth::Qword, asq),
+                        (0x30, AccessWidth::Qword, acq),
+                        (0x14, AccessWidth::Dword, 0x0046_0001),
+                    ] {
+                        board
+                            .bus_mut()
+                            .write_physical(phys(base + offset), width, value, |_| {})
+                            .unwrap();
+                    }
+                    let mut admin = [0u8; 128];
+                    for (at, opcode, cid, prp, cdw11) in
+                        [(0, 5u32, 1u32, iocq, 1u32), (64, 1, 2, iosq, 1 | (1 << 16))]
+                    {
+                        admin[at..at + 4].copy_from_slice(&(opcode | (cid << 16)).to_le_bytes());
+                        admin[at + 24..at + 32].copy_from_slice(&prp.to_le_bytes());
+                        admin[at + 40..at + 44].copy_from_slice(&(1u32 | (3 << 16)).to_le_bytes());
+                        admin[at + 44..at + 48].copy_from_slice(&cdw11.to_le_bytes());
+                    }
+                    board
+                        .bus_mut()
+                        .write_flat_bytes(phys(asq), &admin, |_| {})
+                        .unwrap();
+                    board
+                        .bus_mut()
+                        .write_physical(phys(base + 0x1000), AccessWidth::Dword, 2, |_| {})
+                        .unwrap();
+                    assert_eq!(handle.service(board.bus_mut(), |_| {}).completions, 2);
+                    let mut read = [0u8; 64];
+                    read[..4].copy_from_slice(&(2u32 | (5 << 16)).to_le_bytes());
+                    read[4..8].copy_from_slice(&1u32.to_le_bytes());
+                    read[24..32].copy_from_slice(&data.to_le_bytes());
+                    board
+                        .bus_mut()
+                        .write_flat_bytes(phys(iosq), &read, |_| {})
+                        .unwrap();
+                    board
+                        .bus_mut()
+                        .write_physical(phys(base + 0x1008), AccessWidth::Dword, 1, |_| {})
+                        .unwrap();
+                    assert_eq!(handle.service(board.bus_mut(), |_| {}).completions, 1);
+                    let mut result = [0u8; 512];
+                    board
+                        .bus_mut()
+                        .read_flat_bytes(phys(data), &mut result)
+                        .unwrap();
+                    assert_eq!(
+                        result,
+                        [if ordinal == 0 {
+                            0xa0
+                        } else {
+                            0x51 + ordinal as u8
+                        }; 512],
+                        "backend survives board reset"
+                    );
+                }
+            } else {
+                assert!(
+                    board.platform_reset(PlatformResetKind::Warm).is_err(),
+                    "Linux-profile reset is refused"
+                );
+                assert!(
+                    board.nvme_at(1).unwrap().is_ready() && board.nvme_at(2).unwrap().is_ready()
+                );
             }
         }
     }
