@@ -10,14 +10,23 @@
 #include "win32_inbox.h"
 #include "win32_platform.h"
 
+#ifdef OD_CLIPBOARD_TEST_ONLY
+#include "win32_clipboard_service_port.h"
+#include <shlobj.h>
+#endif
+
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cwchar>
+#include <exception>
 #include <iterator>
+#include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -34,6 +43,45 @@ constexpr std::uint16_t kTypeShutdownAck = 0x0021;
 constexpr std::uint16_t kTypeShutdownDone = 0x0022;
 constexpr std::uint16_t kErrorPayloadTooLarge = 4;
 using win32_event_log::EventLogger;
+
+#ifdef OD_CLIPBOARD_TEST_ONLY
+// This gate only checks the deployment expected for test runs. It does not
+// establish the installer, endpoint, or shutdown guarantees needed in production.
+bool clipboard_test_bridge_installed() {
+  PWSTR raw_path = nullptr;
+  const auto result = SHGetKnownFolderPath(FOLDERID_ProgramFiles, 0, nullptr,
+                                            &raw_path);
+  const std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> program_files(
+      raw_path, &CoTaskMemFree);
+  if (FAILED(result) || !program_files) return false;
+
+  const std::wstring path = std::wstring(program_files.get()) +
+      L"\\OpenDesktop\\Agent\\OpenDesktopClipboardBridge.exe";
+  const DWORD attributes = GetFileAttributesW(path.c_str());
+  if (attributes == INVALID_FILE_ATTRIBUTES ||
+      (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT |
+                     FILE_ATTRIBUTE_DEVICE)) != 0) return false;
+
+  const std::wstring expected = L"\"" + path + L"\"";
+  std::vector<wchar_t> value(expected.size() + 1);
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                    L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", 0,
+                    KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS) {
+    return false;
+  }
+  DWORD bytes = static_cast<DWORD>(value.size() * sizeof(wchar_t));
+  DWORD type = 0;
+  const auto status = RegQueryValueExW(key, L"OpenDesktopClipboardBridge",
+                                       nullptr, &type,
+                                       reinterpret_cast<BYTE*>(value.data()),
+                                       &bytes);
+  RegCloseKey(key);
+  return status == ERROR_SUCCESS && type == REG_SZ &&
+         bytes == value.size() * sizeof(wchar_t) &&
+         std::equal(value.begin(), value.end(), expected.c_str());
+}
+#endif
 
 enum class StopReason : LONG { none, stop, shutdown };
 
@@ -311,9 +359,25 @@ void run_serial_worker(ServiceState& state) {
                               : L"ODAG service: file drop unavailable");
 
   Win32AgentPlatform platform(capabilities);
+#ifdef OD_CLIPBOARD_TEST_ONLY
+  std::unique_ptr<Win32ClipboardServicePort> clipboard_port;
+  try {
+    if (clipboard_test_bridge_installed()) {
+      clipboard_port = std::make_unique<Win32ClipboardServicePort>();
+    }
+  } catch (const std::exception&) {
+    // Clipboard setup must not disable serial, file, time, or shutdown support.
+  }
+  log_event(logger, clipboard_port ? L"ODAG service: test clipboard available"
+                                  : L"ODAG service: test clipboard unavailable");
+#endif
   AgentSession session(platform, AgentSessionConfig{odag_v1::kMaxPayload,
                                                     "open-desktop-agent/1",
-                                                    ready_sink});
+                                                    ready_sink
+#ifdef OD_CLIPBOARD_TEST_ONLY
+                                                    , clipboard_port.get()
+#endif
+                                                    });
   odag_v1::StreamParser parser;
   parser.set_max_payload(1'024);
 

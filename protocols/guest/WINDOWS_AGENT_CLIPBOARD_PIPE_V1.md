@@ -1,6 +1,6 @@
 # Windows agent clipboard pipe, version 1
 
-**Status:** S11-27 design for the Windows service and its interactive-session bridge. Portable record codec/session state and isolated Win32 pipe transports/bridge executable are implemented and cross-built; service wiring, installation/runtime validation, strict deadline and guest validation remain open. This local IPC is distinct from [ODAG v1](AGENT_PROTOCOL_V1.md) on COM2. No message on this pipe can request time changes, shutdown, file writes, or a serial operation.
+**Status:** S11-27 design for the Windows service and its interactive-session bridge. Portable record codec/session state and isolated Win32 pipe transports/bridge executable are implemented and cross-built; production service wiring, installation/runtime validation, strict deadline and guest validation remain open; an explicit test-only service build wires the port for later validation. This local IPC is distinct from [ODAG v1](AGENT_PROTOCOL_V1.md) on COM2. No message on this pipe can request time changes, shutdown, file writes, or a serial operation.
 
 ## Endpoints and trust boundary
 

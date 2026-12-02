@@ -11,9 +11,9 @@
 #include <string>
 #include <thread>
 
-// The worker exclusively owns the pipe and its protocol session. Destruction
-// may wait indefinitely for safe cancellation draining (ISSUE-731); this port
-// is not yet suitable for wiring into bounded SCM shutdown.
+// The worker exclusively owns the pipe and its protocol session. Quarantine
+// retains pending I/O without a cancellation drain; strict stop timing and
+// Windows runtime behavior remain unverified (ISSUE-731).
 class Win32ClipboardServicePort final : public od::agent::ClipboardPort {
 public:
     Win32ClipboardServicePort();

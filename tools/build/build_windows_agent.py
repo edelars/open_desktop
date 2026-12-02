@@ -18,8 +18,11 @@ def main() -> int:
     parser.add_argument(
         "--output",
         type=Path,
-        default=root / "work/stage11/windows_agent/open-desktop-agent.exe",
         help="output executable (default: work/stage11/windows_agent/open-desktop-agent.exe)",
+    )
+    parser.add_argument(
+        "--clipboard-test", action="store_true",
+        help="build a TEST-ONLY service with clipboard bridge wiring",
     )
     parser.add_argument(
         "--bridge-output",
@@ -27,10 +30,21 @@ def main() -> int:
         help="clipboard bridge executable (default: alongside the service executable)",
     )
     args = parser.parse_args()
+    default_output = root / "work/stage11/windows_agent/open-desktop-agent.exe"
+    if args.output is None:
+        args.output = (root / "work/stage11/windows_agent/clipboard-test/open-desktop-agent.exe"
+                       if args.clipboard_test else default_output)
     if args.bridge_output is None:
         args.bridge_output = args.output.parent / "open-desktop-clipboard-bridge.exe"
     if args.output.resolve() == args.bridge_output.resolve():
         parser.error("service and clipboard bridge outputs must be different files")
+    default_artifacts = {
+        default_output.resolve(),
+        (default_output.parent / "open-desktop-clipboard-bridge.exe").resolve(),
+    }
+    if args.clipboard_test and ({args.output.resolve(), args.bridge_output.resolve()}
+                                & default_artifacts):
+        parser.error("clipboard test artifacts must not overwrite default artifacts")
     compiler = shutil.which("x86_64-w64-mingw32-g++")
     if compiler is None:
         parser.exit(1, "build_windows_agent: x86_64-w64-mingw32-g++ not found on PATH\n")
@@ -52,6 +66,9 @@ def main() -> int:
         "win32_file_sink.cpp",
         "win32_inbox.cpp",
     ]
+    if args.clipboard_test:
+        sources += ["win32_clipboard_service_port.cpp", "win32_clipboard_pipe_server.cpp",
+                    "clipboard_pipe_v1.cpp"]
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.bridge_output.parent.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
@@ -79,6 +96,7 @@ def main() -> int:
             "-municode",
             "-static",
             "-Wl,--no-insert-timestamp",
+            *(["-DOD_CLIPBOARD_TEST_ONLY"] if args.clipboard_test else []),
             *(str(source_dir / source) for source in sources),
             str(resource_dir / "event_messages.o"),
             "-o",
