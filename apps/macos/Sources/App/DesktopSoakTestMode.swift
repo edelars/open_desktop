@@ -32,6 +32,7 @@ final class DesktopSoakTestMode {
     private var lastState: MachineRunState = .stopped
     private var poll: DispatchSourceTimer?
     private var clipboardCPUMeasurement: ClipboardPollingCPUMeasurement?
+    private var clipboardCPUGateCompletion = ClipboardPollingCPUGateCompletion()
 
     private init(machine: MachineController, host: HostConditions, windows: MachineWindowCenter,
                  logURL: URL, scoredMinutes: Double, clipboardPollCPUGate: Bool) {
@@ -103,6 +104,12 @@ final class DesktopSoakTestMode {
             stopMachine()
         }
         if stopping { clipboardCPUMeasurement?.cancel(); stopMachine() }
+        if !stopping, clipboardCPUGateCompletion.runnerStopTimedOut(at: elapsed) {
+            write("clipboard_cpu_gate_runner_stop_timeout", [
+                "wait_seconds": ClipboardPollingCPUGateCompletion.runnerStopTimeout,
+            ])
+            stopMachine()
+        }
         processLowSpace()
         guard let readyAt else {
             if machine.runState == .running, acceptedFrames > 0, let window = windows.window(for: machine) {
@@ -148,7 +155,13 @@ final class DesktopSoakTestMode {
                         let measurement = ClipboardPollingCPUMeasurement(
                             machine: machine, windows: windows,
                             write: { [weak self] event, fields in self?.write(event, fields) },
-                            onFinished: { [weak self] in self?.stopMachine() })
+                            onFinished: { [weak self] succeeded in
+                                guard let self else { return }
+                                let completionTime = ProcessInfo.processInfo.systemUptime - self.startedAt
+                                if self.clipboardCPUGateCompletion.finish(success: succeeded, at: completionTime) {
+                                    self.stopMachine()
+                                }
+                            })
                         clipboardCPUMeasurement = measurement
                         measurement.start()
                     } else {

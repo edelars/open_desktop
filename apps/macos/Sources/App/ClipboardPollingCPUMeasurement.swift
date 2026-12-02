@@ -4,6 +4,25 @@ import Darwin
 import Foundation
 import ODShared
 
+/// Keeps a successful test measurement alive long enough for its external runner to capture the final process sample.
+struct ClipboardPollingCPUGateCompletion {
+    static let runnerStopTimeout: TimeInterval = 10
+    private(set) var completedAt: TimeInterval?
+
+    /// Returns true when a failed measurement should stop immediately.
+    mutating func finish(success: Bool, at uptime: TimeInterval) -> Bool {
+        guard success else { return true }
+        guard completedAt == nil else { return false }
+        completedAt = uptime
+        return false
+    }
+
+    func runnerStopTimedOut(at uptime: TimeInterval) -> Bool {
+        guard let completedAt else { return false }
+        return uptime - completedAt >= Self.runnerStopTimeout
+    }
+}
+
 /// Test-only pasteboard boundary: forwards ownership change metadata, never fetches or writes clipboard text.
 final class ClipboardPollingMeasurementPasteboard: ClipboardSync.Pasteboard {
     private let source: ClipboardSync.Pasteboard
@@ -161,7 +180,7 @@ final class ClipboardPollingCPUMeasurement {
     private let machine: MachineController
     private let windows: MachineWindowCenter
     private let write: (String, [String: Any]) -> Void
-    private let onFinished: () -> Void
+    private let onFinished: (Bool) -> Void
     private var fixture: ClipboardSync?
     private var pasteboard: ClipboardPollingMeasurementPasteboard?
     private var foreground: ForegroundProbe?
@@ -183,7 +202,7 @@ final class ClipboardPollingCPUMeasurement {
     private var finished = false
 
     init(machine: MachineController, windows: MachineWindowCenter,
-         write: @escaping (String, [String: Any]) -> Void, onFinished: @escaping () -> Void) {
+         write: @escaping (String, [String: Any]) -> Void, onFinished: @escaping (Bool) -> Void) {
         self.machine = machine
         self.windows = windows
         self.write = write
@@ -445,7 +464,7 @@ final class ClipboardPollingCPUMeasurement {
             "vmhost_cpu": "sampled_separately_by_external_process_monitor",
             "clipboard_text_logged": false,
         ])
-        onFinished()
+        onFinished(true)
     }
 
     private func fail(_ reason: String) {
@@ -462,6 +481,6 @@ final class ClipboardPollingCPUMeasurement {
             "completed_intervals": results.count,
             "clipboard_text_logged": false,
         ])
-        onFinished()
+        onFinished(false)
     }
 }

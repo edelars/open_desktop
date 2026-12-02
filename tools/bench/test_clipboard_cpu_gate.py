@@ -121,6 +121,28 @@ class ClipboardGateContractTests(unittest.TestCase):
         with self.assertRaisesRegex(soak.Failure, "failure event"):
             gate.validate_event_trace(events)
 
+    def test_runner_stop_handshake_requires_complete_gate_and_all_boundaries(self) -> None:
+        complete = {"event": "clipboard_cpu_gate_complete", "valid": True, "intervals": 6, "pairs": 3}
+        with tempfile.TemporaryDirectory() as directory:
+            stop_path = Path(directory) / "events.jsonl.stop"
+            with self.assertRaisesRegex(soak.Failure, "all 12 process boundaries"):
+                gate.request_runner_stop_after_complete(complete, 11, stop_path)
+            self.assertFalse(stop_path.exists())
+            with self.assertRaisesRegex(soak.Failure, "incomplete"):
+                gate.request_runner_stop_after_complete({**complete, "valid": False}, 12, stop_path)
+            self.assertFalse(stop_path.exists())
+
+            gate.request_runner_stop_after_complete(complete, 12, stop_path)
+            self.assertTrue(stop_path.exists())
+            with self.assertRaisesRegex(soak.Failure, "already exists"):
+                gate.request_runner_stop_after_complete(complete, 12, stop_path)
+
+    def test_runner_stop_timeout_event_cannot_pass_trace(self) -> None:
+        events = valid_trace()
+        events.insert(-1, {"event": "clipboard_cpu_gate_runner_stop_timeout", "wait_seconds": 10})
+        with self.assertRaisesRegex(soak.Failure, "failure event"):
+            gate.validate_event_trace(events)
+
     def test_generic_failure_is_rejected_even_with_graceful_exit(self) -> None:
         events = valid_trace()
         events.insert(-1, {"event": "failed", "reason": "some unrelated app failure"})

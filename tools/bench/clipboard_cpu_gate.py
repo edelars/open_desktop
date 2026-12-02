@@ -71,7 +71,8 @@ def check_no_clipboard_text(events: list[dict]) -> None:
 def validate_event_trace(events: list[dict]) -> dict:
     """Validate app-side completion and compute paired deltas from raw getrusage interval rows."""
     check_no_clipboard_text(events)
-    failure_events = [item for item in events if item.get("event") in ("failed", "clipboard_cpu_gate_failed")]
+    failure_events = [item for item in events if item.get("event") in (
+        "failed", "clipboard_cpu_gate_failed", "clipboard_cpu_gate_runner_stop_timeout")]
     if failure_events:
         raise soak.Failure(f"app trace contains failure event {failure_events[0].get('event')!r}: "
                            f"{failure_events[0].get('reason', 'generic failure')}")
@@ -416,6 +417,19 @@ def write_events_sidecar(path: Path, events: list[dict]) -> None:
                               for row in events) + ("\n" if events else ""), encoding="utf-8")
 
 
+def request_runner_stop_after_complete(event: dict, captured_boundaries: int, stop_path: Path) -> None:
+    if event.get("event") != "clipboard_cpu_gate_complete":
+        raise soak.Failure("runner stop requested before clipboard CPU gate completion")
+    if event.get("valid") is not True or event.get("intervals") != 6 or event.get("pairs") != 3:
+        raise soak.Failure("runner stop requested for an incomplete clipboard CPU gate")
+    if captured_boundaries != 12:
+        raise soak.Failure(f"runner stop requested before capturing all 12 process boundaries: {captured_boundaries}")
+    try:
+        stop_path.touch(exist_ok=False)
+    except FileExistsError as error:
+        raise soak.Failure("runner stop file already exists before clipboard CPU completion") from error
+
+
 def finalize_cleanup_outcome(app: subprocess.Popen | None, app_pgid: int | None, stop_path: Path,
                              work: Path, preserve: list[bool], app_generation: dict | None,
                              vmhost_pid: int | None, vmhost_generation: dict | None,
@@ -550,6 +564,7 @@ def main() -> int:
         ready_runner_monotonic = None
         ready_app_elapsed = None
         offset = 0
+        runner_stop_requested = False
         deadline = time.monotonic() + 420
         while app.poll() is None:
             offset, new_events = soak.read_events(event_log, offset)
@@ -574,7 +589,13 @@ def main() -> int:
                     expected = {"app": app_generation, "vmhost": vmhost_generation}
                     boundaries.append(boundary_sample(event, ready_runner_monotonic, ready_app_elapsed,
                                                       app.pid, vmhost_pid, executable, helper, expected, uid, nice))
-                if event.get("event") in ("failed", "clipboard_cpu_gate_failed"):
+                if event.get("event") == "clipboard_cpu_gate_complete":
+                    if runner_stop_requested:
+                        raise soak.Failure("duplicate clipboard CPU completion event")
+                    request_runner_stop_after_complete(event, len(boundaries), stop_path)
+                    runner_stop_requested = True
+                if event.get("event") in (
+                    "failed", "clipboard_cpu_gate_failed", "clipboard_cpu_gate_runner_stop_timeout"):
                     raise soak.Failure(f"app measurement failure: {event.get('reason', event.get('event'))}")
             if time.monotonic() >= deadline:
                 raise soak.Failure("signed app did not finish the CPU gate within 420 seconds")

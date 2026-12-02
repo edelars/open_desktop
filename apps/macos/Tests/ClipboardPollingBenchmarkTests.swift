@@ -7,6 +7,19 @@ import ODShared
 /// Manual benchmark for S11-24. Run alone with `OD_CLIPBOARD_POLL_BENCH=1` at process nice -5.
 /// It uses ClipboardSync's actual 500 ms main-runloop Timer and NSPasteboard adapter without changing the pasteboard.
 final class ClipboardPollingBenchmarkTests: XCTestCase {
+    func testSuccessfulCPUCompletionWaitsForRunnerButHasBoundedFallback() {
+        var completion = ClipboardPollingCPUGateCompletion()
+        XCTAssertFalse(completion.finish(success: true, at: 100))
+        XCTAssertFalse(completion.runnerStopTimedOut(at: 109.999))
+        XCTAssertTrue(completion.runnerStopTimedOut(at: 110))
+    }
+
+    func testFailedCPUCompletionRequestsImmediateStop() {
+        var completion = ClipboardPollingCPUGateCompletion()
+        XCTAssertTrue(completion.finish(success: false, at: 100))
+        XCTAssertFalse(completion.runnerStopTimedOut(at: 200))
+    }
+
     private func processCPUSeconds() -> (user: Double, system: Double) {
         var usage = rusage()
         precondition(getrusage(RUSAGE_SELF, &usage) == 0)

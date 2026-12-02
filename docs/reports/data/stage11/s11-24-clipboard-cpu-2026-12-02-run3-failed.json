@@ -1,0 +1,307 @@
+{
+  "task": "S11-24 signed foreground clipboard polling CPU gate",
+  "passed": false,
+  "failure": "app measurement failure: machine did not reach running with an accepted frame within 120 seconds",
+  "uid": 501,
+  "nice": -5,
+  "signed_artifacts": {
+    "app_bundle": {
+      "path": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app",
+      "codesign": {
+        "Identifier": "dev.opendesk.OpenDesktop",
+        "Format": "app bundle with Mach-O thin (arm64)",
+        "CDHash": "e38efffa78f85abc4658f13dbc3f7a15f050154d",
+        "Signature": "adhoc",
+        "TeamIdentifier": "not set",
+        "signing_class": "ad_hoc",
+        "trust_statement": "ad-hoc code signature; no Developer ID or trusted team identity"
+      }
+    },
+    "app_executable": {
+      "path": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/MacOS/OpenDesktop",
+      "sha256": "e20d8076c9db6bcbe5b710ff8e58c06b950ebe633c0ec95a1131f6a1bfe8fe40",
+      "codesign": {
+        "Identifier": "dev.opendesk.OpenDesktop",
+        "Format": "app bundle with Mach-O thin (arm64)",
+        "CDHash": "e38efffa78f85abc4658f13dbc3f7a15f050154d",
+        "Signature": "adhoc",
+        "TeamIdentifier": "not set",
+        "signing_class": "ad_hoc",
+        "trust_statement": "ad-hoc code signature; no Developer ID or trusted team identity"
+      }
+    },
+    "vmhost_helper": {
+      "path": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost",
+      "sha256": "41aaa308925dc3ad16522daef11e16c4a995843648642967604842ac1bc97cec",
+      "codesign": {
+        "Identifier": "od-vmhost-55554944efd841a9411d32c2b7306d0d5970da94",
+        "Format": "Mach-O thin (arm64)",
+        "CDHash": "d29a47d20c1a47b052928336cf285bb66f527480",
+        "Signature": "adhoc",
+        "TeamIdentifier": "not set",
+        "signing_class": "ad_hoc",
+        "trust_statement": "ad-hoc code signature; no Developer ID or trusted team identity"
+      }
+    }
+  },
+  "boundary_process_samples": [],
+  "events": [
+    {
+      "app_is_active": false,
+      "elapsed_s": 0.0004534584004431963,
+      "event": "launch",
+      "frame_count": 0,
+      "frame_state": "no_window",
+      "has_session": false,
+      "key_window_is_machine": false,
+      "pause_reason": "none",
+      "pid": null,
+      "scored_minutes": 1,
+      "state": "stopped",
+      "warmup_seconds": 300,
+      "window_is_active": false,
+      "window_is_key": false,
+      "window_visible": false
+    },
+    {
+      "accepted_frame_count": 1,
+      "app_is_active": false,
+      "elapsed_s": 0.10604587499983609,
+      "event": "frame_accepted",
+      "frame_count": 1,
+      "frame_state": "noSignal",
+      "has_session": true,
+      "key_window_is_machine": false,
+      "pause_reason": "none",
+      "pid": 70700,
+      "state": "running",
+      "window_frame": {
+        "height": 628,
+        "width": 800,
+        "x": 880,
+        "y": 586
+      },
+      "window_is_active": false,
+      "window_is_key": false,
+      "window_visible": true
+    },
+    {
+      "app_is_active": false,
+      "elapsed_s": 0.2772303749807179,
+      "event": "state_changed",
+      "frame_count": 1,
+      "frame_state": "showing",
+      "from": "stopped",
+      "has_session": true,
+      "key_window_is_machine": false,
+      "pause_reason": "none",
+      "pid": 70700,
+      "state": "running",
+      "to": "running",
+      "window_frame": {
+        "height": 628,
+        "width": 800,
+        "x": 880,
+        "y": 586
+      },
+      "window_is_active": false,
+      "window_is_key": false,
+      "window_visible": true
+    },
+    {
+      "activation_policy_raw": 0,
+      "app_is_active": false,
+      "elapsed_s": 0.27764429175294936,
+      "event": "activation_policy",
+      "frame_count": 1,
+      "frame_state": "showing",
+      "has_session": true,
+      "key_window_is_machine": false,
+      "pause_reason": "none",
+      "pid": 70700,
+      "set_succeeded": false,
+      "state": "running",
+      "window_frame": {
+        "height": 628,
+        "width": 800,
+        "x": 880,
+        "y": 586
+      },
+      "window_is_active": false,
+      "window_is_key": false,
+      "window_visible": true
+    },
+    {
+      "activation_policy_raw": 0,
+      "app_is_active": false,
+      "app_window_count": 2,
+      "elapsed_s": 0.28875600011087954,
+      "event": "activation_snapshot",
+      "frame_count": 1,
+      "frame_state": "showing",
+      "frontmost_pid": 70697,
+      "has_session": true,
+      "key_window_is_machine": false,
+      "key_window_number": -1,
+      "machine_window_can_be_key": true,
+      "machine_window_number": 189359,
+      "machine_window_on_active_space": true,
+      "machine_window_visible": true,
+      "pause_reason": "none",
+      "pid": 70700,
+      "running_application_activate_succeeded": false,
+      "state": "running",
+      "window_frame": {
+        "height": 628,
+        "width": 800,
+        "x": 880,
+        "y": 586
+      },
+      "window_is_active": false,
+      "window_is_key": false,
+      "window_visible": true
+    },
+    {
+      "activation_policy_raw": 0,
+      "app_is_active": false,
+      "app_window_count": 2,
+      "elapsed_s": 0.5282910000532866,
+      "event": "activation_snapshot",
+      "frame_count": 1,
+      "frame_state": "showing",
+      "frontmost_pid": 397,
+      "has_session": true,
+      "key_window_is_machine": false,
+      "key_window_number": -1,
+      "machine_window_can_be_key": true,
+      "machine_window_number": 189359,
+      "machine_window_on_active_space": true,
+      "machine_window_visible": true,
+      "pause_reason": "none",
+      "pid": 70700,
+      "running_application_activate_succeeded": false,
+      "state": "running",
+      "window_frame": {
+        "height": 628,
+        "width": 800,
+        "x": 880,
+        "y": 586
+      },
+      "window_is_active": false,
+      "window_is_key": false,
+      "window_visible": true
+    },
+    {
+      "app_is_active": false,
+      "elapsed_s": 120.02893679169938,
+      "event": "failed",
+      "frame_count": 1,
+      "frame_state": "showing",
+      "has_session": true,
+      "key_window_is_machine": false,
+      "pause_reason": "none",
+      "pid": 70700,
+      "reason": "machine did not reach running with an accepted frame within 120 seconds",
+      "state": "running",
+      "window_frame": {
+        "height": 628,
+        "width": 800,
+        "x": 880,
+        "y": 586
+      },
+      "window_is_active": false,
+      "window_is_key": false,
+      "window_visible": true
+    },
+    {
+      "app_is_active": false,
+      "elapsed_s": 120.02950770850293,
+      "event": "stop_requested",
+      "frame_count": 1,
+      "frame_state": "showing",
+      "has_session": true,
+      "key_window_is_machine": false,
+      "pause_reason": "none",
+      "pid": 70700,
+      "state": "running",
+      "window_frame": {
+        "height": 628,
+        "width": 800,
+        "x": 880,
+        "y": 586
+      },
+      "window_is_active": false,
+      "window_is_key": false,
+      "window_visible": true
+    },
+    {
+      "app_is_active": false,
+      "elapsed_s": 121.04871854162775,
+      "event": "state_changed",
+      "frame_count": 1,
+      "frame_state": "disconnected(\"VMHost closed the connection\")",
+      "from": "running",
+      "has_session": false,
+      "key_window_is_machine": false,
+      "pause_reason": "none",
+      "pid": null,
+      "state": "stopped",
+      "to": "stopped",
+      "window_frame": {
+        "height": 628,
+        "width": 800,
+        "x": 880,
+        "y": 586
+      },
+      "window_is_active": false,
+      "window_is_key": false,
+      "window_visible": true
+    },
+    {
+      "app_is_active": false,
+      "elapsed_s": 121.04943908331916,
+      "event": "stopped",
+      "frame_count": 1,
+      "frame_state": "disconnected(\"VMHost closed the connection\")",
+      "graceful": true,
+      "has_session": false,
+      "key_window_is_machine": false,
+      "pause_reason": "none",
+      "pid": null,
+      "state": "stopped",
+      "termination": "exited(0)",
+      "window_frame": {
+        "height": 628,
+        "width": 800,
+        "x": 880,
+        "y": 586
+      },
+      "window_is_active": false,
+      "window_is_key": false,
+      "window_visible": true
+    }
+  ],
+  "clipboard_text_logged": false,
+  "cleanup_outcome": {
+    "app_returncode": 0,
+    "process_group": {
+      "pgid": 70697,
+      "leader_started": "Wed Dec 2 05:47:19 2026",
+      "verified": true,
+      "remaining_members": []
+    },
+    "owned_process_generations": [
+      {
+        "role": "OpenDesktop",
+        "pid": 70697,
+        "started": "Wed Dec 2 05:47:19 2026",
+        "status": "gone"
+      }
+    ],
+    "live_owned_generations": [],
+    "unverified_owned_generations": [],
+    "cleanup_errors": [],
+    "graceful_stop_event_seen": true,
+    "process_group_orphans": 0
+  }
+}
