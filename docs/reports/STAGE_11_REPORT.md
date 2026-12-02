@@ -587,6 +587,8 @@ Windows service shell `guest/windows/agent/src/service_main.cpp` связыва�
 
 Изолированный `win32_event_log.h/.cpp` предоставляет RAII `RegisterEventSourceW`/`ReportEventW`/`DeregisterEventSource`, ограничивает сообщение 384 UTF-16 code units, возвращает Win32 status/error и не принимает бинарный payload. Независимое Sol/high code review — PASS, strict MinGW-w64 compile с conversion warnings как errors — PASS. Сервис пока не вызывает модуль; event source registration и чтение Windows Application log не проверены, поэтому ISSUE-730 остаётся открытой.
 
+Переносимый `file_receiver.hpp/.cpp` реализует гостевую сторону FILE_OFFER/CHUNK/DONE/CANCEL над явным `FileSink`: одна передача, 16 MiB/16 KiB пределы, UTF-8 basename, временное имя, последовательные смещения с проверкой вычитанием, CRC32, replay последнего запроса без повторной записи, 30-секундный idle expiry и очистка незавершённого файла. Реализация удерживает до 16 MiB содержимого в RAM для повторного использования общего `odag_v1::crc32` при `DONE` в дополнение к временному файлу; это ограниченный простой вариант, не заявление об ускорении или минимальном потреблении памяти. Первое Sol/high review нашло дефект idle timer на повторных/отказанных кадрах; второе — копируемое владение временным файлом после добавления destructor cleanup; после исправлений targeted re-review PASS. Native strict C++20 ASan/UBSan тесты с fake sink и MinGW-w64 compile-only прошли. Настоящий Win32 sink, включение FILE_DROP в `AgentSession`, host S11-25 и Windows filesystem/runtime остаются открытыми.
+
 ### S11-28. Гостевой агент Linux
 
 _Не начата. Раздел заполняется вместе с задачей._
