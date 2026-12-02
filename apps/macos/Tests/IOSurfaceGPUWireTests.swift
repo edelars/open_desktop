@@ -82,6 +82,42 @@ final class IOSurfaceGPUWireTests: XCTestCase {
         XCTAssertEqual(IOSurfaceGPUFrameReceiver.retryDecision(closed: false, windowClosing: false, draining: false,
                                                                 currentToken: true, deadline: 20, now: 19), .retry)
     }
+    func testOffscreenSmokeSkipsWindowGateAndWindowDrawsRequireForegroundKeyWindow() {
+        XCTAssertTrue(IOSurfaceGPUSmoke.windowGateSatisfied(offscreen: true, visible: false, key: false,
+                                                            appActive: false, foregroundPID: -1, processID: 42))
+        XCTAssertTrue(IOSurfaceGPUFrameReceiver.activeWindowGate(visible: true, key: true, appActive: true,
+                                                                 foregroundPID: 42, processID: 42))
+        XCTAssertFalse(IOSurfaceGPUFrameReceiver.activeWindowGate(visible: true, key: false, appActive: true,
+                                                                  foregroundPID: 42, processID: 42))
+        XCTAssertFalse(IOSurfaceGPUFrameReceiver.activeWindowGate(visible: true, key: true, appActive: false,
+                                                                  foregroundPID: 42, processID: 42))
+        XCTAssertFalse(IOSurfaceGPUFrameReceiver.activeWindowGate(visible: true, key: true, appActive: true,
+                                                                  foregroundPID: 7, processID: 42))
+    }
+    func testRedrawCallbackAndGpuCompletionGateReleaseInEitherOrder() {
+        let (d, a, _) = setup()
+        for presentationFirst in [true, false] {
+            var s = IOSurfaceGPULeaseState(descriptor: d)
+            XCTAssertTrue(s.admit(a)); XCTAssertTrue(s.show(a))
+            let first = s.reserveGPU(a, expectsPresentation: true)!
+            XCTAssertTrue(s.gpuCompleted(a, reservation: first, success: true))
+            XCTAssertTrue(s.presentationResolved(a, reservation: first, positive: true))
+            XCTAssertTrue(s.presentedAcknowledged(a))
+            let redraw = s.reserveGPU(a, expectsPresentation: true)!
+            XCTAssertTrue(s.retire(a))
+            if presentationFirst {
+                XCTAssertTrue(s.presentationResolved(a, reservation: redraw, positive: true))
+                XCTAssertFalse(s.mayRelease(a))
+                XCTAssertTrue(s.gpuCompleted(a, reservation: redraw, success: true))
+            } else {
+                XCTAssertTrue(s.gpuCompleted(a, reservation: redraw, success: true))
+                XCTAssertFalse(s.mayRelease(a))
+                XCTAssertTrue(s.presentationResolved(a, reservation: redraw, positive: true))
+            }
+            XCTAssertTrue(s.mayRelease(a))
+            XCTAssertTrue(s.release(a))
+        }
+    }
     func testOffscreenStagedGpuHoldsLeaseWithoutPresentation() {
         let (d, a, _) = setup(); var s = IOSurfaceGPULeaseState(descriptor: d)
         XCTAssertTrue(s.admit(a)); let reservation = s.reserveStagedGPU(a)!

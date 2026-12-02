@@ -8,8 +8,10 @@ private final class GPUWindowCloseDelegate: NSObject, NSWindowDelegate {
     private let lock = NSLock()
     private var callback: (() -> Void)?
     let key = DispatchSemaphore(value: 0)
+    let becameKey = DispatchSemaphore(value: 0)
     func set(_ callback: @escaping () -> Void) { lock.lock(); self.callback = callback; lock.unlock() }
     func windowWillClose(_ notification: Notification) { lock.lock(); let call = callback; lock.unlock(); call?() }
+    func windowDidBecomeKey(_ notification: Notification) { becameKey.signal() }
 }
 private final class GPUOffscreenBridge {
     private let lock = NSLock()
@@ -20,6 +22,12 @@ private final class GPUOffscreenBridge {
 
 /// AppKit event-loop fixture, enabled only by the private C3 smoke flag.
 enum IOSurfaceGPUSmoke {
+    static func windowGateSatisfied(offscreen: Bool, visible: Bool, key: Bool, appActive: Bool,
+                                    foregroundPID: Int32, processID: Int32) -> Bool {
+        offscreen || IOSurfaceGPUFrameReceiver.activeWindowGate(visible: visible, key: key, appActive: appActive,
+                                                                  foregroundPID: foregroundPID, processID: processID)
+    }
+
     static func run(imagePath: String, manual: Bool = false, offscreen: Bool = false, hold: Bool = false) -> Never {
         let app = NSApplication.shared
         app.setActivationPolicy(.regular)
@@ -44,6 +52,16 @@ enum IOSurfaceGPUSmoke {
             }
         }
         DispatchQueue.global().async {
+            if !offscreen && closeDelegate.becameKey.wait(timeout: .now() + 5) != .success {
+                fputs("C3 WINDOW ACTIVE KEY GATE FAIL\n", stderr); exit(1)
+            }
+            let activeKeyWindow = DispatchQueue.main.sync {
+                Self.windowGateSatisfied(offscreen: offscreen, visible: window.isVisible, key: window.isKeyWindow,
+                    appActive: app.isActive,
+                    foregroundPID: NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1,
+                    processID: getpid())
+            }
+            guard activeKeyWindow else { fputs("C3 WINDOW ACTIVE KEY GATE FAIL\n", stderr); exit(1) }
             if manual {
                 fputs("C3 WAIT CLICK WINDOW: S10-17 C3 GPU probe\n", stderr); fflush(stderr)
                 guard closeDelegate.key.wait(timeout: .now() + 300) == .success else {

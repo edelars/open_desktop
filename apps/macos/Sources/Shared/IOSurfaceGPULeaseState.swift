@@ -70,7 +70,7 @@ public struct IOSurfaceGPULeaseState {
         guard !terminal, !draining, let slot = slot(token), frames[slot]!.shown,
               nextReservation < UInt64.max else { _ = fail(); return nil }
         let id = nextReservation; nextReservation += 1; frames[slot]!.gpuReaders.insert(id)
-        if expectsPresentation && !frames[slot]!.presented { frames[slot]!.presentationPending.insert(id) }
+        if expectsPresentation { frames[slot]!.presentationPending.insert(id) }
         return id
     }
     /// Offscreen sampling of a staged frame does not make it shown or presented.

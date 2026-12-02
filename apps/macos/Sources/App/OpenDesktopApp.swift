@@ -22,7 +22,9 @@ struct OpenDesktopApp: App {
             if mode == "-surface-hold" { IOSurfaceStaleSmoke.surfaceTransfer(hold: true) }
             if mode == "-frame" { IOSurfaceStaleSmoke.guestFramePool(imagePath: arguments[1]) }
             if mode == "-frame-hold" { IOSurfaceStaleSmoke.guestFramePool(imagePath: arguments[1], hold: true) }
-            if mode == "-gpu" || mode == "-gpu-manual" { exit(2) } // C3 window profile is not admitted yet.
+            if mode == "-gpu" || mode == "-gpu-manual" {
+                IOSurfaceGPUSmoke.run(imagePath: arguments[1], manual: mode == "-gpu-manual")
+            }
             if mode == "-gpu-offscreen" { IOSurfaceGPUSmoke.run(imagePath: arguments[1], offscreen: true) }
             if mode == "-gpu-offscreen-hold" { IOSurfaceGPUSmoke.run(imagePath: arguments[1], offscreen: true, hold: true) }
             IOSurfaceRelaySmoke.run(bundle: arguments[1], mode: mode.isEmpty ? "normal" : String(mode.dropFirst()),

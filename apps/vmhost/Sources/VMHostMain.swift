@@ -26,6 +26,7 @@ struct VmHostSmoke {
             if args == ["--iosurface-transfer-fixture"] { exit(IOSurfaceTransferFixture.run()) }
             if args == ["--iosurface-transfer-fixture-hold"] { exit(IOSurfaceTransferFixture.run(hold: true)) }
             if args.count == 2, args[0] == "--iosurface-frame-fixture" { exit(IOSurfaceFrameFixture.run(imagePath: args[1])) }
+            if args.count == 2, args[0] == "--iosurface-gpu-fixture" { exit(IOSurfaceGPUFixture.run(imagePath: args[1])) }
             if args.count == 2, args[0] == "--iosurface-gpu-offscreen-fixture" { exit(IOSurfaceGPUFixture.run(imagePath: args[1], offscreen: true)) }
             #if DEBUG
             if args.count == 5, args[0] == "--socket-fd", args[1] == "3",

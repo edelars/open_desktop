@@ -19,6 +19,10 @@ final class IOSurfaceGPUFrameReceiver: IOSurfaceGPUReceiver {
         mutating func finishGPU() { gpuComplete = true }
     }
     enum RetryDecision: Equatable { case ignore, fail, retry }
+    static func activeWindowGate(visible: Bool, key: Bool, appActive: Bool,
+                                 foregroundPID: Int32, processID: Int32) -> Bool {
+        visible && key && appActive && foregroundPID == processID
+    }
     static func requestBeforeDeadline(_ now: UInt64, _ deadline: UInt64) -> Bool { now < deadline }
     static func retryDecision(closed: Bool, windowClosing: Bool, draining: Bool, currentToken: Bool,
                               deadline: UInt64, now: UInt64) -> RetryDecision {
@@ -69,6 +73,15 @@ final class IOSurfaceGPUFrameReceiver: IOSurfaceGPUReceiver {
     private func fail(_ line: Int = #line) {
         guard !closed else { return }; closed = true; state?.closeTerminal()
         fputs("C3 RECEIVER TERMINAL line=\(line)\n", stderr); failRun()
+    }
+    /// Call only from the main queue immediately before requesting a drawable.
+    private func activeKeyWindow() -> NSWindow? {
+        let window = NSApplication.shared.windows.first { $0.contentView?.layer === layer }
+        let foreground = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+        guard Self.activeWindowGate(visible: window?.isVisible == true, key: window?.isKeyWindow == true,
+                                    appActive: NSApplication.shared.isActive, foregroundPID: foreground,
+                                    processID: getpid()) else { return nil }
+        return window
     }
     private func scheduleDeadline(_ deadline: UInt64, condition: @escaping () -> Bool) {
         q.asyncAfter(deadline: DispatchTime(uptimeNanoseconds: deadline)) { [weak self] in
@@ -142,6 +155,9 @@ final class IOSurfaceGPUFrameReceiver: IOSurfaceGPUReceiver {
             let window = NSApplication.shared.windows.first { $0.contentView?.layer === self.layer }
             let front = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
             fputs("C3 WINDOW id=\(window?.windowNumber ?? -1) visible=\(window?.isVisible ?? false) activeSpace=\(window?.isOnActiveSpace ?? false) key=\(window?.isKeyWindow ?? false) appActive=\(NSApplication.shared.isActive) pid=\(getpid()) foreground=\(front)\n", stderr)
+            guard Self.activeWindowGate(visible: window?.isVisible == true, key: window?.isKeyWindow == true,
+                                        appActive: NSApplication.shared.isActive, foregroundPID: front,
+                                        processID: getpid()) else { self.q.async { self.fail() }; return }
             guard let drawable = self.layer.nextDrawable() else { self.q.async { self.fail() }; return }
             do {
                 try probe.render(slot: Int(token.slot), token: IOSurfaceGPUWire.token(token), drawable: drawable,
@@ -196,11 +212,13 @@ final class IOSurfaceGPUFrameReceiver: IOSurfaceGPUReceiver {
         guard !closed, let item = pending[token.lease], var s = state,
               case .success(let readback) = result, readback.token == item.request,
               readback.sha256 == item.expected, s.gpuCompleted(token, reservation: reservation, success: true) else { fail(); return }
-        fputs("C3 GPU generation=\(token.generation) canonical_sha256=\(readback.sha256)\n", stderr)
+        let wire = IOSurfaceGPUWire.token(token).map { String(format: "%02x", $0) }.joined()
+        fputs("C3 GPU generation=\(token.generation) slot=\(token.slot) lease=\(token.lease) canonical_sha256=\(readback.sha256) token=\(wire)\n", stderr)
         state = s; if s.draining { _ = releaseIfPossible(token); finishDrain() } else { drive() }
     }
     private func didPresent(_ token: IOSurfaceGPUWire.Token, reservation: UInt64, wire: Data, time: Double) {
-        fputs("C3 PRESENT CALLBACK generation=\(token.generation) time=\(time) tokenMatch=\(wire == IOSurfaceGPUWire.token(token))\n", stderr)
+        let wireHex = wire.map { String(format: "%02x", $0) }.joined()
+        fputs("C3 PRESENT CALLBACK generation=\(token.generation) slot=\(token.slot) lease=\(token.lease) presentedTime=\(time) tokenMatch=\(wire == IOSurfaceGPUWire.token(token)) token=\(wireHex)\n", stderr)
         if !closed, wire == IOSurfaceGPUWire.token(token), time == 0, var current = state,
            current.presentationDropped(token, reservation: reservation), !current.draining,
            let item = pending[token.lease], DispatchTime.now().uptimeNanoseconds < item.deadline,
@@ -217,7 +235,8 @@ final class IOSurfaceGPUFrameReceiver: IOSurfaceGPUReceiver {
         state = s; helper.presented(request) { response in self.q.async {
             guard !self.closed, DispatchTime.now().uptimeNanoseconds < deadline, IOSurfaceGPUWire.isSuccess(response, request: request), var current = self.state,
                   current.presentedAcknowledged(token) else { self.fail(); return }
-            self.state = current; fputs("C3 PRESENTED generation=\(token.generation) time=\(time)\n", stderr)
+            let wire = IOSurfaceGPUWire.token(token).map { String(format: "%02x", $0) }.joined()
+            self.state = current; fputs("C3 PRESENTED generation=\(token.generation) slot=\(token.slot) lease=\(token.lease) presentedTime=\(time) token=\(wire)\n", stderr)
             if token.generation == 2 && !self.redrawn && !current.draining {
                 self.redrawn = true; self.redraw(token); return
             }
@@ -238,6 +257,7 @@ final class IOSurfaceGPUFrameReceiver: IOSurfaceGPUReceiver {
               let probe else { fail(); return }
         state = current
         DispatchQueue.main.async {
+            guard self.activeKeyWindow() != nil else { self.q.async { self.fail() }; return }
             guard let drawable = self.layer.nextDrawable() else { self.q.async { self.fail() }; return }
             do {
                 try probe.render(slot: Int(token.slot), token: IOSurfaceGPUWire.token(token), drawable: drawable,
@@ -248,10 +268,10 @@ final class IOSurfaceGPUFrameReceiver: IOSurfaceGPUReceiver {
     }
     private func redraw(_ token: IOSurfaceGPUWire.Token) {
         guard let item = pending[token.lease], DispatchTime.now().uptimeNanoseconds < item.deadline,
-              var s = state, let reservation = s.reserveGPU(token, expectsPresentation: false), let probe else { fail(); return }
+              var s = state, let reservation = s.reserveGPU(token, expectsPresentation: true), let probe else { fail(); return }
         state = s
         DispatchQueue.main.async {
-            guard let window = NSApplication.shared.windows.first(where: { $0.contentView?.layer === self.layer }) else {
+            guard let window = self.activeKeyWindow() else {
                 self.q.async { self.fail() }; return
             }
             window.setContentSize(NSSize(width: 800, height: 600))
@@ -264,9 +284,19 @@ final class IOSurfaceGPUFrameReceiver: IOSurfaceGPUReceiver {
                               case .success(let readback) = result, readback.token == item.request,
                               readback.sha256 == item.expected,
                               current.gpuCompleted(token, reservation: reservation, success: true) else { self.fail(); return }
-                        self.state = current; fputs("C3 RESIZE REDRAW generation=\(token.generation) GPU PASS\n", stderr)
+                        let wire = IOSurfaceGPUWire.token(token).map { String(format: "%02x", $0) }.joined()
+                        self.state = current; fputs("C3 RESIZE REDRAW generation=\(token.generation) slot=\(token.slot) lease=\(token.lease) canonical_sha256=\(readback.sha256) token=\(wire)\n", stderr)
                         if current.draining { _ = self.releaseIfPossible(token); self.finishDrain() } else { self.drive() }
-                    } }, presented: { _, _ in })
+                    } }, presented: { wire, time in self.q.async {
+                        let expected = IOSurfaceGPUWire.token(token)
+                        guard !self.closed, wire == expected, time.isFinite, time > 0,
+                              var current = self.state,
+                              current.presentationResolved(token, reservation: reservation, positive: true) else { self.fail(); return }
+                        self.state = current
+                        let tokenHex = wire.map { String(format: "%02x", $0) }.joined()
+                        fputs("C3 RESIZE REDRAW PRESENTED generation=\(token.generation) slot=\(token.slot) lease=\(token.lease) presentedTime=\(time) token=\(tokenHex)\n", stderr)
+                        if current.draining { _ = self.releaseIfPossible(token); self.finishDrain() } else { self.drive() }
+                    } })
             } catch { self.q.async { self.fail() } }
         }
     }
