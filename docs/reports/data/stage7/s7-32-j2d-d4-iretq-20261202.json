@@ -1,0 +1,18 @@
+{
+  "source": "J2-0 N=1 instrumented Windows profile",
+  "source_profile": "work/s7-32/jit/j2/base/n1/stderr.txt",
+  "source_run": "work/s7-32/jit/j2/base/n1/run.json",
+  "form": "no-template cpl0 IretQ none 8 [cf]",
+  "exits": 3698417,
+  "rounded_ns_per_exit": 915,
+  "estimated_seconds": 3.384051555,
+  "profile_host_seconds": 524.97,
+  "share_after_slow_exit_percent": 5.0,
+  "approx_share_total_percent": 0.644618083890508,
+  "sample_note": "One sample suggests approximately 0.1% of observations in iretq_cpl0; different measure from post-exit timings.",
+  "caveats": "N=1 profile intervals are not exclusive and include instrumentation overhead; count-times-rounded-mean is approximate, not measured optimization benefit. Peer CPU caveat applies to interleaved N>1, not this N=1 record. No new benchmark, prototype, or W120.",
+  "source_commit": "6c4a674a5b407294bb44046b0b682586c262fe05",
+  "diagnostic_patch_sha256": "8286560ccc5952e72ca9f5eac71f37f3ed8fc3997921125ca758edf4e7030d40",
+  "diagnostic_runner_sha256": "e013b0c5829ee7e576d295629eb300c65c44bb58fa36c42f17727a38303643dd",
+  "stderr_sha256": "1628d14c1d9c81aa488320e5e394fdcc8f03fb0778711d15c3029146df56baf4"
+}
