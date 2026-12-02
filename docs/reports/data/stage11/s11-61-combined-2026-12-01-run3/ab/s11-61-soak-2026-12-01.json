@@ -1,0 +1,1516 @@
+{
+  "task": "S11-61",
+  "metric": "desktop-soak",
+  "title": "Длительный прогон приложения: RSS, задержки команд, зависания, нераспознанные сообщения",
+  "unit": "KiB (rss), ms (latency), s (duration)",
+  "label": "test-only, без гостя",
+  "command": "python3 tools/build/build_app_bundle.py && (cd apps && swift build) && python3 tools/bench/desktop_soak.py --duration-minutes 65 --configuration release",
+  "fingerprint": {
+    "mac_model": "Mac15,11",
+    "macos_build": "25G241",
+    "build_mode": {
+      "bundle (od-vmhost, OpenDesktop)": "release (declared with --configuration; build_app_bundle.py default is release)",
+      "odctl": "debug (/Users/senya/projects/open_desktop/.claude/worktrees/stage11/apps/.build/debug/odctl)"
+    },
+    "git_revision": "46a7cd7",
+    "git_tracked_changes": 12,
+    "git_tree_clean_tracked": false,
+    "git_untracked_entries": 4,
+    "swift_version": "Apple Swift version 6.4 (swiftlang-6.4.0.34.1 clang-2100.3.34.1)",
+    "cargo_version": "cargo 1.99.0 (5f94df478 2026-08-27)",
+    "vmhost_profile": "display-test-pattern (control v2 profile 1, memory 256 MiB, 1 vCPU, 1 screen), test-only, без гостя",
+    "vmhost": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost",
+    "proposed_not_from_plan": {
+      "macos_version": "26.7.1",
+      "chip": "Apple M3 Max",
+      "host_page_size": "16384",
+      "note": "fields of this object are the executor's proposal (DESKTOP_APP.md section 3, rule 2), not required by the plan"
+    }
+  },
+  "conditions": {
+    "power": "Now drawing from 'AC Power'",
+    "load_average_1_5_15_min_before": [
+      4.07,
+      3.96,
+      3.63
+    ],
+    "free_space_gib_before": 65.2,
+    "python": "3.9.6",
+    "other_load": "not controlled: an ordinary interactive session, other processes of the user were running",
+    "load_average_1_5_15_min_after": [
+      2.64,
+      2.97,
+      3.18
+    ],
+    "power_after": "Now drawing from 'AC Power'",
+    "free_space_gib_after": 65.0
+  },
+  "duration_s": 3902.0,
+  "planned_duration_s": 3900.0,
+  "time_scale": 1.0,
+  "intervals_s": {
+    "pause_resume": 300.0,
+    "stop_start": 900.0,
+    "simulated_event_every": 300.0,
+    "rss_and_query": 60.0,
+    "latency_window": 600.0
+  },
+  "setup": {
+    "machines": [
+      "soak-a",
+      "soak-b",
+      "soak-app (machine of the application, never started)"
+    ],
+    "profile": "display-test-pattern",
+    "memory_mib": 256,
+    "odctl_create": "odctl create --name N --profile display-test-pattern --memory-mib 256 --library <tmp>; HOME and CFFIXED_USER_HOME are temporary",
+    "session": "one od-vmhost --control-v2 per machine, held by this script (socketpair on fd 3); a stopped machine gets a new process"
+  },
+  "rss_kib": {
+    "unit": "KiB (`ps -o rss= -p <pid>`)",
+    "application": {
+      "begin": {
+        "pid_note": "one long-lived process",
+        "t_s": 30.0,
+        "kib": 98368
+      },
+      "end": {
+        "t_s": 3900.1,
+        "kib": 27808
+      },
+      "growth_percent": -71.73,
+      "note": "the application got one simulated event (memory) at its launch; the machine of the application is stopped"
+    },
+    "vmhost_a": {
+      "begin": {
+        "pid": 90533,
+        "t_s": 30.0,
+        "kib": 43936
+      },
+      "end": {
+        "pid": 49668,
+        "t_s": 3900.1,
+        "kib": 6176,
+        "note": "the process at the end is not the one at the beginning when the machine was restarted: begin/end are of different processes then"
+      },
+      "generations": [
+        {
+          "generation": 1,
+          "pid": 90533,
+          "running_at_s": 0.0,
+          "ended_at_s": 150.0,
+          "samples": 4,
+          "first_kib": 43936,
+          "last_kib": 6448,
+          "span_s": 120.0,
+          "growth_percent": -85.32,
+          "judged": false
+        },
+        {
+          "generation": 2,
+          "pid": 93424,
+          "running_at_s": 151.1,
+          "ended_at_s": 540.0,
+          "samples": 7,
+          "first_kib": 44000,
+          "last_kib": 44112,
+          "span_s": 300.0,
+          "growth_percent": 0.25,
+          "judged": true
+        },
+        {
+          "generation": 3,
+          "pid": 2909,
+          "running_at_s": 541.0,
+          "ended_at_s": 1802.0,
+          "samples": 22,
+          "first_kib": 44000,
+          "last_kib": 6112,
+          "span_s": 1202.0,
+          "growth_percent": -86.11,
+          "judged": true
+        },
+        {
+          "generation": 4,
+          "pid": 26016,
+          "running_at_s": 1803.0,
+          "ended_at_s": 3440.0,
+          "samples": 28,
+          "first_kib": 6480,
+          "last_kib": 6576,
+          "span_s": 1580.0,
+          "growth_percent": 1.48,
+          "judged": true
+        },
+        {
+          "generation": 5,
+          "pid": 47641,
+          "running_at_s": 3441.0,
+          "ended_at_s": 3650.1,
+          "samples": 4,
+          "first_kib": 44000,
+          "last_kib": 44000,
+          "span_s": 170.1,
+          "growth_percent": 0.0,
+          "judged": false
+        },
+        {
+          "generation": 6,
+          "pid": 49668,
+          "running_at_s": 3651.1,
+          "ended_at_s": 3900.1,
+          "samples": 4,
+          "first_kib": 6176,
+          "last_kib": 6176,
+          "span_s": 180.1,
+          "growth_percent": 0.0,
+          "judged": false
+        }
+      ]
+    },
+    "vmhost_b": {
+      "begin": {
+        "pid": 90534,
+        "t_s": 30.0,
+        "kib": 43936
+      },
+      "end": {
+        "pid": 51411,
+        "t_s": 3900.1,
+        "kib": 44000,
+        "note": "the process at the end is not the one at the beginning when the machine was restarted: begin/end are of different processes then"
+      },
+      "generations": [
+        {
+          "generation": 1,
+          "pid": 90534,
+          "running_at_s": 0.0,
+          "ended_at_s": 360.0,
+          "samples": 8,
+          "first_kib": 43936,
+          "last_kib": 6368,
+          "span_s": 330.0,
+          "growth_percent": -85.51,
+          "judged": true
+        },
+        {
+          "generation": 2,
+          "pid": 99015,
+          "running_at_s": 361.1,
+          "ended_at_s": 902.0,
+          "samples": 10,
+          "first_kib": 44000,
+          "last_kib": 6528,
+          "span_s": 482.0,
+          "growth_percent": -85.16,
+          "judged": true
+        },
+        {
+          "generation": 3,
+          "pid": 9074,
+          "running_at_s": 903.1,
+          "ended_at_s": 2702.0,
+          "samples": 31,
+          "first_kib": 6688,
+          "last_kib": 6256,
+          "span_s": 1742.0,
+          "growth_percent": -6.46,
+          "judged": true
+        },
+        {
+          "generation": 4,
+          "pid": 37956,
+          "running_at_s": 2703.1,
+          "ended_at_s": 3602.1,
+          "samples": 16,
+          "first_kib": 44000,
+          "last_kib": 6544,
+          "span_s": 842.1,
+          "growth_percent": -85.13,
+          "judged": true
+        },
+        {
+          "generation": 5,
+          "pid": 49203,
+          "running_at_s": 3603.1,
+          "ended_at_s": 3830.0,
+          "samples": 4,
+          "first_kib": 43920,
+          "last_kib": 6336,
+          "span_s": 170.0,
+          "growth_percent": -85.57,
+          "judged": false
+        },
+        {
+          "generation": 6,
+          "pid": 51411,
+          "running_at_s": 3831.0,
+          "ended_at_s": 3900.1,
+          "samples": 1,
+          "judged": false
+        }
+      ]
+    },
+    "settle_s_before_first_sample": 30.0,
+    "timeline_columns": [
+      "t_s",
+      "application",
+      "vmhost_a",
+      "vmhost_b"
+    ],
+    "timeline": [
+      [
+        30.0,
+        98368,
+        43936,
+        43936
+      ],
+      [
+        60.0,
+        73472,
+        6432,
+        6304
+      ],
+      [
+        120.0,
+        73488,
+        6448,
+        6352
+      ],
+      [
+        180.0,
+        73344,
+        44000,
+        6352
+      ],
+      [
+        240.0,
+        73344,
+        44000,
+        6368
+      ],
+      [
+        300.0,
+        73344,
+        44000,
+        6368
+      ],
+      [
+        360.0,
+        73312,
+        44016,
+        6368
+      ],
+      [
+        420.0,
+        73312,
+        44016,
+        44000
+      ],
+      [
+        480.0,
+        73312,
+        44112,
+        44000
+      ],
+      [
+        540.0,
+        73312,
+        44112,
+        44000
+      ],
+      [
+        600.0,
+        73312,
+        44000,
+        44112
+      ],
+      [
+        660.0,
+        73312,
+        44000,
+        44112
+      ],
+      [
+        720.0,
+        73344,
+        6624,
+        6560
+      ],
+      [
+        780.0,
+        73296,
+        6624,
+        6560
+      ],
+      [
+        840.0,
+        54768,
+        6640,
+        6560
+      ],
+      [
+        900.0,
+        28544,
+        6624,
+        6528
+      ],
+      [
+        960.0,
+        27648,
+        6640,
+        6688
+      ],
+      [
+        1020.1,
+        27888,
+        6640,
+        6704
+      ],
+      [
+        1080.0,
+        29472,
+        6640,
+        6704
+      ],
+      [
+        1140.1,
+        31808,
+        6576,
+        6640
+      ],
+      [
+        1200.0,
+        32096,
+        6144,
+        6640
+      ],
+      [
+        1260.0,
+        32672,
+        6144,
+        6688
+      ],
+      [
+        1320.0,
+        32672,
+        6144,
+        6688
+      ],
+      [
+        1380.0,
+        32672,
+        6144,
+        6688
+      ],
+      [
+        1440.0,
+        32672,
+        6144,
+        6688
+      ],
+      [
+        1500.1,
+        32672,
+        6144,
+        6688
+      ],
+      [
+        1560.0,
+        32640,
+        6144,
+        6688
+      ],
+      [
+        1620.0,
+        32624,
+        6144,
+        6688
+      ],
+      [
+        1680.0,
+        32880,
+        6144,
+        6688
+      ],
+      [
+        1740.0,
+        32528,
+        6128,
+        6672
+      ],
+      [
+        1800.0,
+        32496,
+        6112,
+        6672
+      ],
+      [
+        1860.0,
+        32240,
+        6480,
+        6160
+      ],
+      [
+        1920.0,
+        31888,
+        6480,
+        6160
+      ],
+      [
+        1980.0,
+        32176,
+        6528,
+        6240
+      ],
+      [
+        2040.0,
+        32144,
+        6528,
+        6240
+      ],
+      [
+        2100.0,
+        32128,
+        6528,
+        6240
+      ],
+      [
+        2160.0,
+        32128,
+        6576,
+        6240
+      ],
+      [
+        2220.0,
+        32288,
+        6576,
+        6240
+      ],
+      [
+        2280.0,
+        32240,
+        6576,
+        6240
+      ],
+      [
+        2340.0,
+        32240,
+        6576,
+        6240
+      ],
+      [
+        2400.0,
+        32240,
+        6576,
+        6240
+      ],
+      [
+        2460.0,
+        32240,
+        6576,
+        6256
+      ],
+      [
+        2520.0,
+        32240,
+        6576,
+        6256
+      ],
+      [
+        2580.0,
+        32240,
+        6576,
+        6256
+      ],
+      [
+        2640.1,
+        32240,
+        6576,
+        6256
+      ],
+      [
+        2700.0,
+        32256,
+        6576,
+        6256
+      ],
+      [
+        2760.0,
+        32256,
+        6576,
+        44000
+      ],
+      [
+        2820.0,
+        32256,
+        6576,
+        6496
+      ],
+      [
+        2880.0,
+        31520,
+        6576,
+        6496
+      ],
+      [
+        2940.0,
+        33040,
+        6576,
+        6496
+      ],
+      [
+        3000.1,
+        32992,
+        6576,
+        6496
+      ],
+      [
+        3060.0,
+        32992,
+        6576,
+        6544
+      ],
+      [
+        3120.0,
+        32992,
+        6576,
+        6544
+      ],
+      [
+        3180.1,
+        32992,
+        6576,
+        6544
+      ],
+      [
+        3240.0,
+        32992,
+        6576,
+        6544
+      ],
+      [
+        3300.0,
+        32992,
+        6576,
+        6544
+      ],
+      [
+        3360.0,
+        32992,
+        6576,
+        6544
+      ],
+      [
+        3420.0,
+        32992,
+        6576,
+        6544
+      ],
+      [
+        3480.0,
+        32992,
+        44000,
+        6544
+      ],
+      [
+        3540.0,
+        32992,
+        44000,
+        6544
+      ],
+      [
+        3600.0,
+        32992,
+        44000,
+        6544
+      ],
+      [
+        3660.0,
+        32976,
+        43920,
+        43920
+      ],
+      [
+        3720.0,
+        31168,
+        6176,
+        6336
+      ],
+      [
+        3780.1,
+        27936,
+        6160,
+        6336
+      ],
+      [
+        3840.1,
+        27936,
+        6160,
+        43984
+      ],
+      [
+        3900.1,
+        27808,
+        6176,
+        44000
+      ]
+    ]
+  },
+  "latency_ms": {
+    "unit": "ms",
+    "window_s": 600.0,
+    "method": "from before the request is written to the arrival of the STATE_CHANGED frame in this script (the role of the application)",
+    "pause": {
+      "command": "PAUSE -> paused",
+      "first_window": {
+        "n": 11,
+        "min": 0.046,
+        "median": 0.06,
+        "max": 0.141
+      },
+      "last_window": {
+        "n": 12,
+        "min": 0.038,
+        "median": 0.056,
+        "max": 0.074
+      },
+      "median_last_over_first": 0.933
+    },
+    "resume": {
+      "command": "RESUME -> running",
+      "first_window": {
+        "n": 11,
+        "min": 0.052,
+        "median": 0.055,
+        "max": 0.064
+      },
+      "last_window": {
+        "n": 12,
+        "min": 0.048,
+        "median": 0.057,
+        "max": 0.059
+      },
+      "median_last_over_first": 1.027
+    },
+    "stop": {
+      "command": "STOP -> stopped",
+      "first_window": {
+        "n": 3,
+        "min": 0.071,
+        "median": 0.072,
+        "max": 0.661
+      },
+      "last_window": {
+        "n": 4,
+        "min": 0.064,
+        "median": 0.072,
+        "max": 0.084
+      },
+      "median_last_over_first": 0.993
+    },
+    "start": {
+      "command": "START -> running (extra)",
+      "first_window": {
+        "n": 5,
+        "min": 2.335,
+        "median": 2.529,
+        "max": 2.654
+      },
+      "last_window": {
+        "n": 4,
+        "min": 2.27,
+        "median": 2.44,
+        "max": 2.474
+      },
+      "median_last_over_first": 0.965
+    },
+    "no_threshold": "для задержек нет порога ни в плане, ни из замера: отношение медиан записано как наблюдение, критерием приёмки не является; число образцов в окне мало (см. n)",
+    "samples": [
+      {
+        "t_s": 1.5,
+        "op": "start",
+        "machine": "A",
+        "ms": 2.654,
+        "source": "setup"
+      },
+      {
+        "t_s": 1.5,
+        "op": "start",
+        "machine": "B",
+        "ms": 2.335,
+        "source": "setup"
+      },
+      {
+        "t_s": 90.0,
+        "op": "pause",
+        "machine": "A",
+        "ms": 0.054,
+        "source": "probe"
+      },
+      {
+        "t_s": 91.1,
+        "op": "resume",
+        "machine": "A",
+        "ms": 0.056,
+        "source": "probe"
+      },
+      {
+        "t_s": 110.0,
+        "op": "pause",
+        "machine": "B",
+        "ms": 0.064,
+        "source": "probe"
+      },
+      {
+        "t_s": 111.0,
+        "op": "resume",
+        "machine": "B",
+        "ms": 0.061,
+        "source": "probe"
+      },
+      {
+        "t_s": 150.0,
+        "op": "stop",
+        "machine": "A",
+        "ms": 0.661,
+        "source": "probe"
+      },
+      {
+        "t_s": 151.1,
+        "op": "start",
+        "machine": "A",
+        "ms": 2.544,
+        "source": "probe"
+      },
+      {
+        "t_s": 210.0,
+        "op": "pause",
+        "machine": "A",
+        "ms": 0.06,
+        "source": "probe"
+      },
+      {
+        "t_s": 211.0,
+        "op": "resume",
+        "machine": "A",
+        "ms": 0.054,
+        "source": "probe"
+      },
+      {
+        "t_s": 230.0,
+        "op": "pause",
+        "machine": "B",
+        "ms": 0.048,
+        "source": "probe"
+      },
+      {
+        "t_s": 231.0,
+        "op": "resume",
+        "machine": "B",
+        "ms": 0.054,
+        "source": "probe"
+      },
+      {
+        "t_s": 300.0,
+        "op": "pause",
+        "machine": "A",
+        "ms": 0.046,
+        "source": "scheduled"
+      },
+      {
+        "t_s": 302.0,
+        "op": "resume",
+        "machine": "A",
+        "ms": 0.052,
+        "source": "scheduled"
+      },
+      {
+        "t_s": 330.0,
+        "op": "pause",
+        "machine": "A",
+        "ms": 0.066,
+        "source": "probe"
+      },
+      {
+        "t_s": 331.0,
+        "op": "resume",
+        "machine": "A",
+        "ms": 0.054,
+        "source": "probe"
+      },
+      {
+        "t_s": 350.1,
+        "op": "pause",
+        "machine": "B",
+        "ms": 0.058,
+        "source": "probe"
+      },
+      {
+        "t_s": 351.1,
+        "op": "resume",
+        "machine": "B",
+        "ms": 0.064,
+        "source": "probe"
+      },
+      {
+        "t_s": 360.0,
+        "op": "stop",
+        "machine": "B",
+        "ms": 0.072,
+        "source": "probe"
+      },
+      {
+        "t_s": 361.1,
+        "op": "start",
+        "machine": "B",
+        "ms": 2.389,
+        "source": "probe"
+      },
+      {
+        "t_s": 450.0,
+        "op": "pause",
+        "machine": "A",
+        "ms": 0.141,
+        "source": "probe"
+      },
+      {
+        "t_s": 451.0,
+        "op": "resume",
+        "machine": "A",
+        "ms": 0.056,
+        "source": "probe"
+      },
+      {
+        "t_s": 470.0,
+        "op": "pause",
+        "machine": "B",
+        "ms": 0.055,
+        "source": "probe"
+      },
+      {
+        "t_s": 471.0,
+        "op": "resume",
+        "machine": "B",
+        "ms": 0.055,
+        "source": "probe"
+      },
+      {
+        "t_s": 540.0,
+        "op": "stop",
+        "machine": "A",
+        "ms": 0.071,
+        "source": "probe"
+      },
+      {
+        "t_s": 541.0,
+        "op": "start",
+        "machine": "A",
+        "ms": 2.529,
+        "source": "probe"
+      },
+      {
+        "t_s": 570.0,
+        "op": "pause",
+        "machine": "A",
+        "ms": 0.081,
+        "source": "probe"
+      },
+      {
+        "t_s": 571.0,
+        "op": "resume",
+        "machine": "A",
+        "ms": 0.055,
+        "source": "probe"
+      },
+      {
+        "t_s": 590.0,
+        "op": "pause",
+        "machine": "B",
+        "ms": 0.076,
+        "source": "probe"
+      },
+      {
+        "t_s": 591.0,
+        "op": "resume",
+        "machine": "B",
+        "ms": 0.056,
+        "source": "probe"
+      },
+      {
+        "t_s": 600.0,
+        "op": "pause",
+        "machine": "B",
+        "ms": 0.043,
+        "source": "scheduled"
+      },
+      {
+        "t_s": 602.0,
+        "op": "resume",
+        "machine": "B",
+        "ms": 0.059,
+        "source": "scheduled"
+      },
+      {
+        "t_s": 900.0,
+        "op": "pause",
+        "machine": "A",
+        "ms": 0.073,
+        "source": "scheduled"
+      },
+      {
+        "t_s": 902.0,
+        "op": "resume",
+        "machine": "A",
+        "ms": 0.057,
+        "source": "scheduled"
+      },
+      {
+        "t_s": 902.0,
+        "op": "stop",
+        "machine": "B",
+        "ms": 0.082,
+        "source": "scheduled"
+      },
+      {
+        "t_s": 903.1,
+        "op": "start",
+        "machine": "B",
+        "ms": 2.956,
+        "source": "scheduled"
+      },
+      {
+        "t_s": 1200.1,
+        "op": "pause",
+        "machine": "B",
+        "ms": 0.056,
+        "source": "scheduled"
+      },
+      {
+        "t_s": 1202.1,
+        "op": "resume",
+        "machine": "B",
+        "ms": 0.057,
+        "source": "scheduled"
+      },
+      {
+        "t_s": 1500.1,
+        "op": "pause",
+        "machine": "A",
+        "ms": 0.045,
+        "source": "scheduled"
+      },
+      {
+        "t_s": 1502.1,
+        "op": "resume",
+        "machine": "A",
+        "ms": 0.098,
+        "source": "scheduled"
+      },
+      {
+        "t_s": 1800.0,
+        "op": "pause",
+        "machine": "B",
+        "ms": 0.047,
+        "source": "scheduled"
+      },
+      {
+        "t_s": 1802.0,
+        "op": "resume",
+        "machine": "B",
+        "ms": 0.144,
+        "source": "scheduled"
+      },
+      {
+        "t_s": 1802.0,
+        "op": "stop",
+        "machine": "A",
+        "ms": 0.47,
+        "source": "scheduled"
+      },
+      {
+        "t_s": 1803.0,
+        "op": "start",
+        "machine": "A",
+        "ms": 2.561,
+        "source": "scheduled"
+      },
+      {
+        "t_s": 2100.0,
+        "op": "pause",
+        "machine": "A",
+        "ms": 0.06,
+        "source": "scheduled"
+      },
+      {
+        "t_s": 2102.0,
+        "op": "resume",
+        "machine": "A",
+        "ms": 0.062,
+        "source": "scheduled"
+      },
+      {
+        "t_s": 2400.0,
+        "op": "pause",
+        "machine": "B",
+        "ms": 0.055,
+        "source": "scheduled"
+      },
+      {
+        "t_s": 2402.0,
+        "op": "resume",
+        "machine": "B",
+        "ms": 0.048,
+        "source": "scheduled"
+      },
+      {
+        "t_s": 2700.0,
+        "op": "pause",
+        "machine": "A",
+        "ms": 0.046,
+        "source": "scheduled"
+      },
+      {
+        "t_s": 2702.0,
+        "op": "resume",
+        "machine": "A",
+        "ms": 0.05,
+        "source": "scheduled"
+      },
+      {
+        "t_s": 2702.0,
+        "op": "stop",
+        "machine": "B",
+        "ms": 2.477,
+        "source": "scheduled"
+      },
+      {
+        "t_s": 2703.1,
+        "op": "start",
+        "machine": "B",
+        "ms": 2.685,
+        "source": "scheduled"
+      },
+      {
+        "t_s": 3000.1,
+        "op": "pause",
+        "machine": "B",
+        "ms": 0.05,
+        "source": "scheduled"
+      },
+      {
+        "t_s": 3002.1,
+        "op": "resume",
+        "machine": "B",
+        "ms": 0.07,
+        "source": "scheduled"
+      },
+      {
+        "t_s": 3300.1,
+        "op": "pause",
+        "machine": "A",
+        "ms": 0.038,
+        "source": "scheduled"
+      },
+      {
+        "t_s": 3302.1,
+        "op": "resume",
+        "machine": "A",
+        "ms": 0.053,
+        "source": "scheduled"
+      },
+      {
+        "t_s": 3380.0,
+        "op": "pause",
+        "machine": "A",
+        "ms": 0.065,
+        "source": "probe"
+      },
+      {
+        "t_s": 3381.0,
+        "op": "resume",
+        "machine": "A",
+        "ms": 0.056,
+        "source": "probe"
+      },
+      {
+        "t_s": 3400.0,
+        "op": "pause",
+        "machine": "B",
+        "ms": 0.055,
+        "source": "probe"
+      },
+      {
+        "t_s": 3401.0,
+        "op": "resume",
+        "machine": "B",
+        "ms": 0.05,
+        "source": "probe"
+      },
+      {
+        "t_s": 3440.0,
+        "op": "stop",
+        "machine": "A",
+        "ms": 0.076,
+        "source": "probe"
+      },
+      {
+        "t_s": 3441.0,
+        "op": "start",
+        "machine": "A",
+        "ms": 2.436,
+        "source": "probe"
+      },
+      {
+        "t_s": 3500.0,
+        "op": "pause",
+        "machine": "A",
+        "ms": 0.067,
+        "source": "probe"
+      },
+      {
+        "t_s": 3501.0,
+        "op": "resume",
+        "machine": "A",
+        "ms": 0.059,
+        "source": "probe"
+      },
+      {
+        "t_s": 3520.0,
+        "op": "pause",
+        "machine": "B",
+        "ms": 0.052,
+        "source": "probe"
+      },
+      {
+        "t_s": 3521.0,
+        "op": "resume",
+        "machine": "B",
+        "ms": 0.056,
+        "source": "probe"
+      },
+      {
+        "t_s": 3600.1,
+        "op": "pause",
+        "machine": "B",
+        "ms": 0.042,
+        "source": "scheduled"
+      },
+      {
+        "t_s": 3602.1,
+        "op": "resume",
+        "machine": "B",
+        "ms": 0.059,
+        "source": "scheduled"
+      },
+      {
+        "t_s": 3602.1,
+        "op": "stop",
+        "machine": "B",
+        "ms": 0.067,
+        "source": "scheduled"
+      },
+      {
+        "t_s": 3603.1,
+        "op": "start",
+        "machine": "B",
+        "ms": 2.27,
+        "source": "scheduled"
+      },
+      {
+        "t_s": 3620.0,
+        "op": "pause",
+        "machine": "A",
+        "ms": 0.056,
+        "source": "probe"
+      },
+      {
+        "t_s": 3621.0,
+        "op": "resume",
+        "machine": "A",
+        "ms": 0.057,
+        "source": "probe"
+      },
+      {
+        "t_s": 3640.0,
+        "op": "pause",
+        "machine": "B",
+        "ms": 0.062,
+        "source": "probe"
+      },
+      {
+        "t_s": 3641.0,
+        "op": "resume",
+        "machine": "B",
+        "ms": 0.049,
+        "source": "probe"
+      },
+      {
+        "t_s": 3650.1,
+        "op": "stop",
+        "machine": "A",
+        "ms": 0.064,
+        "source": "probe"
+      },
+      {
+        "t_s": 3651.1,
+        "op": "start",
+        "machine": "A",
+        "ms": 2.444,
+        "source": "probe"
+      },
+      {
+        "t_s": 3740.0,
+        "op": "pause",
+        "machine": "A",
+        "ms": 0.074,
+        "source": "probe"
+      },
+      {
+        "t_s": 3741.0,
+        "op": "resume",
+        "machine": "A",
+        "ms": 0.058,
+        "source": "probe"
+      },
+      {
+        "t_s": 3760.0,
+        "op": "pause",
+        "machine": "B",
+        "ms": 0.056,
+        "source": "probe"
+      },
+      {
+        "t_s": 3761.0,
+        "op": "resume",
+        "machine": "B",
+        "ms": 0.059,
+        "source": "probe"
+      },
+      {
+        "t_s": 3830.0,
+        "op": "stop",
+        "machine": "B",
+        "ms": 0.084,
+        "source": "probe"
+      },
+      {
+        "t_s": 3831.0,
+        "op": "start",
+        "machine": "B",
+        "ms": 2.474,
+        "source": "probe"
+      },
+      {
+        "t_s": 3860.0,
+        "op": "pause",
+        "machine": "A",
+        "ms": 0.056,
+        "source": "probe"
+      },
+      {
+        "t_s": 3861.1,
+        "op": "resume",
+        "machine": "A",
+        "ms": 0.058,
+        "source": "probe"
+      },
+      {
+        "t_s": 3880.0,
+        "op": "pause",
+        "machine": "B",
+        "ms": 0.052,
+        "source": "probe"
+      },
+      {
+        "t_s": 3881.0,
+        "op": "resume",
+        "machine": "B",
+        "ms": 0.048,
+        "source": "probe"
+      }
+    ]
+  },
+  "counts": {
+    "commands_sent": 218,
+    "commands_answered": 218,
+    "hangs": 0,
+    "query_checks": 130,
+    "state_mismatches": 0,
+    "invalid_transitions": 0,
+    "unsolicited_state_changes": 0,
+    "unrecognized_messages": 0,
+    "stats_frames": 7772,
+    "vmhost_stderr_lines": 0,
+    "agent_capability_snapshots": 12,
+    "app_stderr_lines": 0,
+    "vmhost_exit_status_not_zero": 0,
+    "vmhost_forced_kill": 0,
+    "shutdown_failures": 0,
+    "app_exit_unexpected": 0,
+    "pause_resume_cycles": {
+      "scheduled": 12,
+      "probe": 20
+    },
+    "stop_start_cycles": {
+      "scheduled": 4,
+      "probe": 6
+    },
+    "simulated_host_events": {
+      "sleep": 3,
+      "wake": 3,
+      "screens": 3,
+      "low-space": 2,
+      "memory": 3
+    },
+    "simulated_host_event_launches": 14,
+    "simulated_host_events_note": "симуляция обработчиков через --simulate-host-event, не сон Mac, не настоящие экраны/место/память",
+    "latency_samples": 86
+  },
+  "simulated_host_events": [
+    {
+      "t_s": 0.0,
+      "kind": "memory",
+      "target": "long-lived application (launch)",
+      "simulation": "симуляция, не настоящее давление памяти"
+    },
+    {
+      "t_s": 150.0,
+      "kind": "sleep",
+      "target": "short-lived application",
+      "simulation": "симуляция обработчика, не настоящий сон/экраны/место/память"
+    },
+    {
+      "t_s": 450.0,
+      "kind": "wake",
+      "target": "short-lived application",
+      "simulation": "симуляция обработчика, не настоящий сон/экраны/место/память"
+    },
+    {
+      "t_s": 750.0,
+      "kind": "screens",
+      "target": "short-lived application",
+      "simulation": "симуляция обработчика, не настоящий сон/экраны/место/память"
+    },
+    {
+      "t_s": 1050.0,
+      "kind": "low-space",
+      "target": "short-lived application",
+      "simulation": "симуляция обработчика, не настоящий сон/экраны/место/память"
+    },
+    {
+      "t_s": 1350.0,
+      "kind": "memory",
+      "target": "short-lived application",
+      "simulation": "симуляция обработчика, не настоящий сон/экраны/место/память"
+    },
+    {
+      "t_s": 1650.0,
+      "kind": "sleep",
+      "target": "short-lived application",
+      "simulation": "симуляция обработчика, не настоящий сон/экраны/место/память"
+    },
+    {
+      "t_s": 1950.0,
+      "kind": "wake",
+      "target": "short-lived application",
+      "simulation": "симуляция обработчика, не настоящий сон/экраны/место/память"
+    },
+    {
+      "t_s": 2250.0,
+      "kind": "screens",
+      "target": "short-lived application",
+      "simulation": "симуляция обработчика, не настоящий сон/экраны/место/память"
+    },
+    {
+      "t_s": 2550.0,
+      "kind": "low-space",
+      "target": "short-lived application",
+      "simulation": "симуляция обработчика, не настоящий сон/экраны/место/память"
+    },
+    {
+      "t_s": 2850.0,
+      "kind": "memory",
+      "target": "short-lived application",
+      "simulation": "симуляция обработчика, не настоящий сон/экраны/место/память"
+    },
+    {
+      "t_s": 3150.0,
+      "kind": "sleep",
+      "target": "short-lived application",
+      "simulation": "симуляция обработчика, не настоящий сон/экраны/место/память"
+    },
+    {
+      "t_s": 3450.1,
+      "kind": "wake",
+      "target": "short-lived application",
+      "simulation": "симуляция обработчика, не настоящий сон/экраны/место/память"
+    },
+    {
+      "t_s": 3750.0,
+      "kind": "screens",
+      "target": "short-lived application",
+      "simulation": "симуляция обработчика, не настоящий сон/экраны/место/память"
+    }
+  ],
+  "verdict": {
+    "passed": true,
+    "rss_growth_threshold_percent": 10.0,
+    "threshold_status": "ГИПОТЕЗА: записана до прогона, не из плана и не из замера; рост сверх порога — «не пройдено»",
+    "criteria": [
+      {
+        "name": "рост RSS приложения не больше 10 % (порог — гипотеза)",
+        "result": "выполнено",
+        "detail": "98368 -> 27808 KiB, -71.73 %"
+      },
+      {
+        "name": "рост RSS VMHost за жизнь процесса не больше 10 % (порог — гипотеза)",
+        "result": "выполнено",
+        "detail": "оценено поколений: 7 (каждое не короче 300 с между первым и последним замером); наибольший рост 1.48 % (машина A, процесс 26016, 6480 -> 6576 KiB)"
+      },
+      {
+        "name": "ни одного зависшего состояния",
+        "result": "выполнено",
+        "detail": "команд 218, ответов 218, зависаний 0, расхождений QUERY с событиями 0 из 130 проверок; таймаут ответа 10 с"
+      },
+      {
+        "name": "все состояния из таблицы переходов",
+        "result": "выполнено",
+        "detail": "переходов вне таблицы 0, событий без команды 0"
+      },
+      {
+        "name": "ни одного нераспознанного сообщения",
+        "result": "выполнено",
+        "detail": "нераспознанных кадров 0, строк stderr VMHost 0, строк stderr приложения 0"
+      },
+      {
+        "name": "процессы завершились штатно, сирот нет",
+        "result": "выполнено",
+        "detail": "VMHost с кодом не 0: 0, принудительных завершений VMHost (SIGKILL): 0, ошибок при остановке: 0, неожиданных завершений приложения 0, оставшиеся od-vmhost после очистки: нет"
+      },
+      {
+        "name": "реальные каталоги пользователя не появились",
+        "result": "выполнено",
+        "detail": "~/Library/Application Support/OpenDesktop и ~/Documents/Open Desktop"
+      },
+      {
+        "name": "прогон дошёл до конца без ошибок",
+        "result": "выполнено",
+        "detail": "ошибок нет"
+      }
+    ],
+    "not_checked": [
+      "настоящий сон Mac и пробуждение",
+      "реальная смена дисплеев",
+      "настоящее давление памяти и нехватка места",
+      "окно машины и окно приложения глазами",
+      "обработчики sleep/wake/low-space на работающей машине приложения (приложение без окна не запускает машину; её нет)",
+      "гость (ОС, агент, сеть)"
+    ]
+  },
+  "notes": [
+    "Профиль test-only без гостя и без диска: RSS и задержки не переносятся на продуктовую VM.",
+    "Условия не контролировались: обычная интерактивная сессия, другие процессы пользователя работали; load average до и после записан.",
+    "Образцов задержек в окнах мало: в окна добавлены проверочные раунды (source = probe), они не относятся к расписанию «каждые 5/15 минут» и посчитаны отдельно."
+  ]
+}

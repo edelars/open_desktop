@@ -1,0 +1,14 @@
+[     1.5s] machine A: started, pid 12225, START -> running 2.64 ms (setup)
+[     1.5s] machine B: started, pid 12226, START -> running 2.47 ms (setup)
+[     0.0s] run: 3600 s, time scale 1.0000, settle 30.0 s, windows 600 s
+[     0.0s] schedule: 112 tasks
+[    30.0s] rss (begin): application 98352 KiB, A 44048 KiB, B 44048 KiB
+[    60.0s] rss (timeline): application 72608 KiB, A 6704 KiB, B 6576 KiB
+[    91.0s] machine A: PAUSE -> paused 0.07 ms, RESUME -> running 0.06 ms (probe)
+[   111.0s] machine B: PAUSE -> paused 0.06 ms, RESUME -> running 0.10 ms (probe)
+[   120.0s] rss (timeline): application 71584 KiB, A 6720 KiB, B 6592 KiB
+[   150.0s] application: --simulate-host-event sleep (short-lived, simulation, not a sleep of the Mac)
+[   150.0s] machine A: STOP -> stopped 0.60 ms (probe), process ended with status 0
+[   151.1s] machine A: started, pid 14377, START -> running 3.10 ms (probe)
+FAIL: the run was terminated (signal 15); shutdown ran, no JSON written
+not passed

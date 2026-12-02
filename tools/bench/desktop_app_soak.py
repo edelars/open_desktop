@@ -2,7 +2,7 @@
 """S11-61 product-app phys_footprint companion run (test-only, no guest or disk).
 
 Run beside `desktop_soak.py`: this driver keeps one VMHost owned by the signed OpenDesktop executable for a fixed 5 minute warm-up and
-the requested scored duration (60 minutes by default). It samples the app and that VMHost every 30 seconds, verifies PID generation/UID/NI
+the requested scored duration (60 minutes by default). It samples the app and that VMHost every 12 seconds, verifies PID generation/UID/NI
 before and after each slow `footprint` read, and scores the first/last 10 minutes in matching running phases. No RSS fallback is allowed.
 
 The app test mode exercises HostConditions.simulate for sleep, wake, screens, memory and low-space; low-space is restored before explicit
@@ -38,7 +38,7 @@ DEFAULT_BUNDLE = ROOT / "target" / "app-bundle" / "OpenDesktop.app"
 DEFAULT_ODCTL = ROOT / "apps" / ".build" / "debug" / "odctl"
 DEFAULT_OUT = ROOT / "docs" / "reports" / "data" / "stage11"
 MIB = 1 << 20
-SAMPLE_INTERVAL = 30.0
+SAMPLE_INTERVAL = 12.0
 WARMUP = 300.0
 WINDOW = 600.0
 STOP_GRACE = 30.0
@@ -194,6 +194,24 @@ def eligible_running_sample(events: list[dict], sample_start: float, sample_end:
                    (item.get("event") == "host_event" and item.get("kind") in STATE_AFFECTING_HOST_KINDS))
                   and sample_start < item.get("elapsed_s", -1) <= sample_end for item in events)
     return state == "running" and sample_end - changed_at >= 30 and not crossed
+
+
+def classify_samples(rows: list[dict], events: list[dict], ready_elapsed: float, warmup: float = WARMUP) -> None:
+    """Recompute every sample from the complete event timeline after trace ingestion."""
+    timeline = sorted(events, key=lambda item: item.get("elapsed_s", -1))
+    for row in rows:
+        start = ready_elapsed + row["sample_start_s"] + warmup
+        end = ready_elapsed + row["sample_end_s"] + warmup
+        state, _ = state_at(timeline, end)
+        transition = any(
+            (item.get("event") == "state_changed" or
+             (item.get("event") == "host_event" and item.get("kind") in STATE_AFFECTING_HOST_KINDS))
+            and start < item.get("elapsed_s", -1) <= end
+            for item in timeline
+        )
+        row["state_code"] = STATE_CODES.get(state, 255)
+        row["eligible"] = eligible_running_sample(timeline, start, end)
+        row["transition_bracketed"] = transition
 
 
 def has_sleep_wake_cycle(events: list[dict]) -> bool:
@@ -403,7 +421,6 @@ def main() -> int:
                                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         check(caffeinate.poll() is None, "caffeinate did not stay active for the app-owned soak")
         offset = 0
-        state_events: list[dict] = []
         app_ready_elapsed: float | None = None
         vmhost_generation: dict | None = None
         ready_at = time.monotonic()
@@ -415,7 +432,6 @@ def main() -> int:
         while app.poll() is None:
             offset, new_events = read_events(event_log, offset)
             events.extend(new_events)
-            state_events.extend(item for item in new_events if item.get("event") in ("state_changed", "ready"))
             ready_event = next((item for item in new_events if item.get("event") == "ready"), None)
             if ready_event is not None and app_ready_elapsed is None:
                 app_ready_elapsed = float(ready_event["elapsed_s"])
@@ -446,13 +462,14 @@ def main() -> int:
                     elapsed_end = time.monotonic() - ready_at
                     offset, fresh = read_events(event_log, offset)
                     events.extend(fresh)
-                    state_events.extend(item for item in fresh if item.get("event") in ("state_changed", "ready"))
                     app_elapsed_end = app_ready_elapsed + elapsed_end
-                    state, _ = state_at(state_events, app_elapsed_end)
+                    state, _ = state_at(events, app_elapsed_end)
                     transition_during_sample = any(
-                        item.get("event") == "state_changed" and app_elapsed_start < item.get("elapsed_s", -1) <= app_elapsed_end
-                        for item in state_events)
-                    settled = eligible_running_sample(state_events, app_elapsed_start, app_elapsed_end)
+                        (item.get("event") == "state_changed" or
+                         (item.get("event") == "host_event" and item.get("kind") in STATE_AFFECTING_HOST_KINDS))
+                        and app_elapsed_start < item.get("elapsed_s", -1) <= app_elapsed_end
+                        for item in events)
+                    settled = eligible_running_sample(events, app_elapsed_start, app_elapsed_end)
                     sample_mid = (elapsed_start + elapsed_end) / 2
                     row = {"t_s": sample_mid - WARMUP, "sample_start_s": elapsed_start - WARMUP,
                            "sample_end_s": elapsed_end - WARMUP, "bytes": app_sample["bytes"],
@@ -472,7 +489,6 @@ def main() -> int:
             raise Failure(f"OpenDesktop exited with status {app.returncode}")
         offset, final_events = read_events(event_log, offset)
         events.extend(final_events)
-        state_events.extend(item for item in final_events if item.get("event") in ("state_changed", "ready"))
         app_stderr.close()
         app_stderr = None
         stderr_text = (work / "app.stderr").read_text(encoding="utf-8", errors="replace")
@@ -488,6 +504,9 @@ def main() -> int:
         require_no_user_directories = all(existed or not path.exists() for path, existed in zip(real_dirs, real_dirs_before))
         duration = args.duration_minutes * 60
         check(metrics["application"] and metrics["vmhost"], "no process samples")
+        check(app_ready_elapsed is not None, "cannot classify samples without the READY event timeline origin")
+        for rows in metrics.values():
+            classify_samples(rows, events, app_ready_elapsed)
         for process_name, rows in metrics.items():
             check(rows[0]["sample_start_s"] <= -WARMUP + SAMPLE_INTERVAL, f"{process_name} missing warm-up start samples")
             check(rows[-1]["sample_end_s"] >= duration - SAMPLE_INTERVAL - 2, f"{process_name} did not survive through score end")
@@ -555,7 +574,7 @@ def main() -> int:
                   "checks": checks, "passed": all(item["passed"] for item in checks),
                   "sidecars": {"events": trace_path.name, "app_stderr": stderr_path.name},
                   "notes": ["Scored windows require at least 10 settled running samples each; samples crossing transitions are excluded.",
-                            "Theil-Sen slope and full 30-second phys_footprint sample series are retained.",
+                            "Theil-Sen slope and full 12-second phys_footprint sample series are retained.",
                             "No RSS fallback; parser requires exactly one positive phys_footprint byte field."]}
         for item in events:
             event_code = EVENT_CODES.get(item.get("event"), 0)

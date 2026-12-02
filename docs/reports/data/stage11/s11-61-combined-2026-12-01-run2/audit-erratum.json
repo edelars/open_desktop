@@ -1,0 +1,46 @@
+{
+  "task": "S11-61",
+  "kind": "post_run_audit_erratum",
+  "audit_date": "2026-12-01",
+  "run_id": "s11-61-combined-2026-12-01-run2",
+  "raw_artifacts_rewritten": false,
+  "classifier_defect": {
+    "description": "Three scorer call sites filtered the timeline to state_changed/ready before state and sample eligibility checks, dropping state-affecting host_event sleep/wake/low-space transitions.",
+    "affected_processes": ["application", "permanent_app_owned_vmhost"],
+    "incorrectly_eligible_samples_per_process": 24,
+    "corrected_first_10m_eligible_per_process": 8,
+    "corrected_last_10m_eligible_per_process": 8,
+    "required_samples_per_edge_window": 10
+  },
+  "verdict": {
+    "raw_app_json_pass": true,
+    "raw_composite_pass": true,
+    "app_owned_memory_gate_valid": false,
+    "composite_acceptance_valid": false,
+    "reason": "Corrected eligibility sample counts are below the required minimum; raw PASS fields are superseded by this erratum.",
+    "ab_runner": {
+      "valid": true,
+      "exit_code": 0,
+      "passed_criteria": 8,
+      "total_criteria": 8
+    }
+  },
+  "source_artifacts": [
+    {
+      "path": "app/s11-61-app-footprint-2026-12-01.json",
+      "sha256": "4aff24876ae40ca87d1ac16de50b1bf8aaf214256ec571b8e4cc6585262b8129",
+      "role": "original app scorer result; not modified"
+    },
+    {
+      "path": "app/s11-61-app-footprint-2026-12-01.events.jsonl",
+      "sha256": "8596a9ff1e9d8bf48a50a27337477e1214624d1fb046debf5af059adeb7460fb",
+      "role": "complete raw app event timeline used for the audit"
+    },
+    {
+      "path": "ab/s11-61-soak-2026-12-01.json",
+      "sha256": "385a78df52c0848dfcb35cd18e97a799684306673473decc5c1098a14853c7ff",
+      "role": "A/B runner result; independently valid"
+    }
+  ],
+    "corrective_action": "Reclassify every stored sample after final event ingestion using the full sorted event timeline and READY elapsed offset. The predeclared 12-second cadence simulation over this raw event schedule yields 28/28 eligible samples in first/last windows; the unit regression requires at least 13 per window. Independent review and a new full combined run remain required."
+}

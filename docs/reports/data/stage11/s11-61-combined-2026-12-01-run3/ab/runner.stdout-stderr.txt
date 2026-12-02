@@ -1,0 +1,147 @@
+[     1.5s] machine A: started, pid 90533, START -> running 2.65 ms (setup)
+[     1.5s] machine B: started, pid 90534, START -> running 2.34 ms (setup)
+[     0.0s] run: 3900 s, time scale 1.0000, settle 30.0 s, windows 600 s
+[     0.0s] schedule: 120 tasks
+[    30.1s] rss (begin): application 98368 KiB, A 43936 KiB, B 43936 KiB
+[    60.1s] rss (timeline): application 73472 KiB, A 6432 KiB, B 6304 KiB
+[    91.1s] machine A: PAUSE -> paused 0.05 ms, RESUME -> running 0.06 ms (probe)
+[   111.0s] machine B: PAUSE -> paused 0.06 ms, RESUME -> running 0.06 ms (probe)
+[   120.1s] rss (timeline): application 73488 KiB, A 6448 KiB, B 6352 KiB
+[   150.0s] application: --simulate-host-event sleep (short-lived, simulation, not a sleep of the Mac)
+[   150.0s] machine A: STOP -> stopped 0.66 ms (probe), process ended with status 0
+[   151.1s] machine A: started, pid 93424, START -> running 2.54 ms (probe)
+[   180.0s] rss (timeline): application 73344 KiB, A 44000 KiB, B 6352 KiB
+[   211.0s] machine A: PAUSE -> paused 0.06 ms, RESUME -> running 0.05 ms (probe)
+[   231.0s] machine B: PAUSE -> paused 0.05 ms, RESUME -> running 0.05 ms (probe)
+[   240.0s] rss (timeline): application 73344 KiB, A 44000 KiB, B 6368 KiB
+[   300.0s] rss (timeline): application 73344 KiB, A 44000 KiB, B 6368 KiB
+[   302.0s] machine A: PAUSE -> paused 0.05 ms, RESUME -> running 0.05 ms (scheduled)
+[   331.0s] machine A: PAUSE -> paused 0.07 ms, RESUME -> running 0.05 ms (probe)
+[   351.1s] machine B: PAUSE -> paused 0.06 ms, RESUME -> running 0.06 ms (probe)
+[   360.0s] rss (timeline): application 73312 KiB, A 44016 KiB, B 6368 KiB
+[   360.0s] machine B: STOP -> stopped 0.07 ms (probe), process ended with status 0
+[   361.1s] machine B: started, pid 99015, START -> running 2.39 ms (probe)
+[   420.1s] rss (timeline): application 73312 KiB, A 44016 KiB, B 44000 KiB
+[   450.0s] application: --simulate-host-event wake (short-lived, simulation, not a sleep of the Mac)
+[   451.0s] machine A: PAUSE -> paused 0.14 ms, RESUME -> running 0.06 ms (probe)
+[   471.0s] machine B: PAUSE -> paused 0.06 ms, RESUME -> running 0.06 ms (probe)
+[   480.1s] rss (timeline): application 73312 KiB, A 44112 KiB, B 44000 KiB
+[   540.0s] rss (timeline): application 73312 KiB, A 44112 KiB, B 44000 KiB
+[   540.0s] machine A: STOP -> stopped 0.07 ms (probe), process ended with status 0
+[   541.0s] machine A: started, pid 2909, START -> running 2.53 ms (probe)
+[   571.0s] machine A: PAUSE -> paused 0.08 ms, RESUME -> running 0.06 ms (probe)
+[   591.0s] machine B: PAUSE -> paused 0.08 ms, RESUME -> running 0.06 ms (probe)
+[   600.0s] rss (timeline): application 73312 KiB, A 44000 KiB, B 44112 KiB
+[   602.0s] machine B: PAUSE -> paused 0.04 ms, RESUME -> running 0.06 ms (scheduled)
+[   660.1s] rss (timeline): application 73312 KiB, A 44000 KiB, B 44112 KiB
+[   720.0s] rss (timeline): application 73344 KiB, A 6624 KiB, B 6560 KiB
+[   750.0s] application: --simulate-host-event screens (short-lived, simulation, not a sleep of the Mac)
+[   780.0s] rss (timeline): application 73296 KiB, A 6624 KiB, B 6560 KiB
+[   840.0s] rss (timeline): application 54768 KiB, A 6640 KiB, B 6560 KiB
+[   900.0s] rss (timeline): application 28544 KiB, A 6624 KiB, B 6528 KiB
+[   902.0s] machine A: PAUSE -> paused 0.07 ms, RESUME -> running 0.06 ms (scheduled)
+[   902.0s] machine B: STOP -> stopped 0.08 ms (scheduled), process ended with status 0
+[   903.1s] machine B: started, pid 9074, START -> running 2.96 ms (scheduled)
+[   960.0s] rss (timeline): application 27648 KiB, A 6640 KiB, B 6688 KiB
+[  1020.1s] rss (timeline): application 27888 KiB, A 6640 KiB, B 6704 KiB
+[  1050.0s] application: --simulate-host-event low-space (short-lived, simulation, not a sleep of the Mac)
+[  1080.0s] rss (timeline): application 29472 KiB, A 6640 KiB, B 6704 KiB
+[  1140.1s] rss (timeline): application 31808 KiB, A 6576 KiB, B 6640 KiB
+[  1200.1s] rss (timeline): application 32096 KiB, A 6144 KiB, B 6640 KiB
+[  1202.1s] machine B: PAUSE -> paused 0.06 ms, RESUME -> running 0.06 ms (scheduled)
+[  1260.0s] rss (timeline): application 32672 KiB, A 6144 KiB, B 6688 KiB
+[  1320.0s] rss (timeline): application 32672 KiB, A 6144 KiB, B 6688 KiB
+[  1350.0s] application: --simulate-host-event memory (short-lived, simulation, not a sleep of the Mac)
+[  1380.0s] rss (timeline): application 32672 KiB, A 6144 KiB, B 6688 KiB
+[  1440.0s] rss (timeline): application 32672 KiB, A 6144 KiB, B 6688 KiB
+[  1500.1s] rss (timeline): application 32672 KiB, A 6144 KiB, B 6688 KiB
+[  1502.1s] machine A: PAUSE -> paused 0.05 ms, RESUME -> running 0.10 ms (scheduled)
+[  1560.1s] rss (timeline): application 32640 KiB, A 6144 KiB, B 6688 KiB
+[  1620.0s] rss (timeline): application 32624 KiB, A 6144 KiB, B 6688 KiB
+[  1650.0s] application: --simulate-host-event sleep (short-lived, simulation, not a sleep of the Mac)
+[  1680.0s] rss (timeline): application 32880 KiB, A 6144 KiB, B 6688 KiB
+[  1740.0s] rss (timeline): application 32528 KiB, A 6128 KiB, B 6672 KiB
+[  1800.0s] rss (timeline): application 32496 KiB, A 6112 KiB, B 6672 KiB
+[  1802.0s] machine B: PAUSE -> paused 0.05 ms, RESUME -> running 0.14 ms (scheduled)
+[  1802.0s] machine A: STOP -> stopped 0.47 ms (scheduled), process ended with status 0
+[  1803.0s] machine A: started, pid 26016, START -> running 2.56 ms (scheduled)
+[  1860.0s] rss (timeline): application 32240 KiB, A 6480 KiB, B 6160 KiB
+[  1920.0s] rss (timeline): application 31888 KiB, A 6480 KiB, B 6160 KiB
+[  1950.0s] application: --simulate-host-event wake (short-lived, simulation, not a sleep of the Mac)
+[  1980.0s] rss (timeline): application 32176 KiB, A 6528 KiB, B 6240 KiB
+[  2040.0s] rss (timeline): application 32144 KiB, A 6528 KiB, B 6240 KiB
+[  2100.0s] rss (timeline): application 32128 KiB, A 6528 KiB, B 6240 KiB
+[  2102.0s] machine A: PAUSE -> paused 0.06 ms, RESUME -> running 0.06 ms (scheduled)
+[  2160.0s] rss (timeline): application 32128 KiB, A 6576 KiB, B 6240 KiB
+[  2220.0s] rss (timeline): application 32288 KiB, A 6576 KiB, B 6240 KiB
+[  2250.0s] application: --simulate-host-event screens (short-lived, simulation, not a sleep of the Mac)
+[  2280.0s] rss (timeline): application 32240 KiB, A 6576 KiB, B 6240 KiB
+[  2340.0s] rss (timeline): application 32240 KiB, A 6576 KiB, B 6240 KiB
+[  2400.0s] rss (timeline): application 32240 KiB, A 6576 KiB, B 6240 KiB
+[  2402.0s] machine B: PAUSE -> paused 0.05 ms, RESUME -> running 0.05 ms (scheduled)
+[  2460.1s] rss (timeline): application 32240 KiB, A 6576 KiB, B 6256 KiB
+[  2520.0s] rss (timeline): application 32240 KiB, A 6576 KiB, B 6256 KiB
+[  2550.0s] application: --simulate-host-event low-space (short-lived, simulation, not a sleep of the Mac)
+[  2580.0s] rss (timeline): application 32240 KiB, A 6576 KiB, B 6256 KiB
+[  2640.1s] rss (timeline): application 32240 KiB, A 6576 KiB, B 6256 KiB
+[  2700.0s] rss (timeline): application 32256 KiB, A 6576 KiB, B 6256 KiB
+[  2702.0s] machine A: PAUSE -> paused 0.05 ms, RESUME -> running 0.05 ms (scheduled)
+[  2702.0s] machine B: STOP -> stopped 2.48 ms (scheduled), process ended with status 0
+[  2703.1s] machine B: started, pid 37956, START -> running 2.68 ms (scheduled)
+[  2760.1s] rss (timeline): application 32256 KiB, A 6576 KiB, B 44000 KiB
+[  2820.0s] rss (timeline): application 32256 KiB, A 6576 KiB, B 6496 KiB
+[  2850.0s] application: --simulate-host-event memory (short-lived, simulation, not a sleep of the Mac)
+[  2880.0s] rss (timeline): application 31520 KiB, A 6576 KiB, B 6496 KiB
+[  2940.0s] rss (timeline): application 33040 KiB, A 6576 KiB, B 6496 KiB
+[  3000.1s] rss (timeline): application 32992 KiB, A 6576 KiB, B 6496 KiB
+[  3002.1s] machine B: PAUSE -> paused 0.05 ms, RESUME -> running 0.07 ms (scheduled)
+[  3060.0s] rss (timeline): application 32992 KiB, A 6576 KiB, B 6544 KiB
+[  3120.0s] rss (timeline): application 32992 KiB, A 6576 KiB, B 6544 KiB
+[  3150.0s] application: --simulate-host-event sleep (short-lived, simulation, not a sleep of the Mac)
+[  3180.1s] rss (timeline): application 32992 KiB, A 6576 KiB, B 6544 KiB
+[  3240.0s] rss (timeline): application 32992 KiB, A 6576 KiB, B 6544 KiB
+[  3300.1s] rss (timeline): application 32992 KiB, A 6576 KiB, B 6544 KiB
+[  3302.1s] machine A: PAUSE -> paused 0.04 ms, RESUME -> running 0.05 ms (scheduled)
+[  3360.0s] rss (timeline): application 32992 KiB, A 6576 KiB, B 6544 KiB
+[  3381.0s] machine A: PAUSE -> paused 0.06 ms, RESUME -> running 0.06 ms (probe)
+[  3401.0s] machine B: PAUSE -> paused 0.05 ms, RESUME -> running 0.05 ms (probe)
+[  3420.0s] rss (timeline): application 32992 KiB, A 6576 KiB, B 6544 KiB
+[  3440.0s] machine A: STOP -> stopped 0.08 ms (probe), process ended with status 0
+[  3441.0s] machine A: started, pid 47641, START -> running 2.44 ms (probe)
+[  3450.1s] application: --simulate-host-event wake (short-lived, simulation, not a sleep of the Mac)
+[  3480.0s] rss (timeline): application 32992 KiB, A 44000 KiB, B 6544 KiB
+[  3501.0s] machine A: PAUSE -> paused 0.07 ms, RESUME -> running 0.06 ms (probe)
+[  3521.0s] machine B: PAUSE -> paused 0.05 ms, RESUME -> running 0.06 ms (probe)
+[  3540.0s] rss (timeline): application 32992 KiB, A 44000 KiB, B 6544 KiB
+[  3600.1s] rss (timeline): application 32992 KiB, A 44000 KiB, B 6544 KiB
+[  3602.1s] machine B: PAUSE -> paused 0.04 ms, RESUME -> running 0.06 ms (scheduled)
+[  3602.1s] machine B: STOP -> stopped 0.07 ms (scheduled), process ended with status 0
+[  3603.1s] machine B: started, pid 49203, START -> running 2.27 ms (scheduled)
+[  3621.0s] machine A: PAUSE -> paused 0.06 ms, RESUME -> running 0.06 ms (probe)
+[  3641.0s] machine B: PAUSE -> paused 0.06 ms, RESUME -> running 0.05 ms (probe)
+[  3650.1s] machine A: STOP -> stopped 0.06 ms (probe), process ended with status 0
+[  3651.1s] machine A: started, pid 49668, START -> running 2.44 ms (probe)
+[  3660.0s] rss (timeline): application 32976 KiB, A 43920 KiB, B 43920 KiB
+[  3720.0s] rss (timeline): application 31168 KiB, A 6176 KiB, B 6336 KiB
+[  3741.0s] machine A: PAUSE -> paused 0.07 ms, RESUME -> running 0.06 ms (probe)
+[  3750.0s] application: --simulate-host-event screens (short-lived, simulation, not a sleep of the Mac)
+[  3761.0s] machine B: PAUSE -> paused 0.06 ms, RESUME -> running 0.06 ms (probe)
+[  3780.1s] rss (timeline): application 27936 KiB, A 6160 KiB, B 6336 KiB
+[  3830.0s] machine B: STOP -> stopped 0.08 ms (probe), process ended with status 0
+[  3831.0s] machine B: started, pid 51411, START -> running 2.47 ms (probe)
+[  3840.1s] rss (timeline): application 27936 KiB, A 6160 KiB, B 43984 KiB
+[  3861.1s] machine A: PAUSE -> paused 0.06 ms, RESUME -> running 0.06 ms (probe)
+[  3881.0s] machine B: PAUSE -> paused 0.05 ms, RESUME -> running 0.05 ms (probe)
+[  3900.1s] rss (end): application 27808 KiB, A 6176 KiB, B 44000 KiB
+[  3900.1s] end of the run: stopping the machines and the application
+/Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage11/s11-61-combined-2026-12-01-run3/ab/s11-61-soak-2026-12-01.json (34443 bytes)
+  выполнено   рост RSS приложения не больше 10 % (порог — гипотеза): 98368 -> 27808 KiB, -71.73 %
+  выполнено   рост RSS VMHost за жизнь процесса не больше 10 % (порог — гипотеза): оценено поколений: 7 (каждое не короче 300 с между первым и последним замером); наибольший рост 1.48 % (машина A, процесс 26016, 6480 -> 6576 KiB)
+  выполнено   ни одного зависшего состояния: команд 218, ответов 218, зависаний 0, расхождений QUERY с событиями 0 из 130 проверок; таймаут ответа 10 с
+  выполнено   все состояния из таблицы переходов: переходов вне таблицы 0, событий без команды 0
+  выполнено   ни одного нераспознанного сообщения: нераспознанных кадров 0, строк stderr VMHost 0, строк stderr приложения 0
+  выполнено   процессы завершились штатно, сирот нет: VMHost с кодом не 0: 0, принудительных завершений VMHost (SIGKILL): 0, ошибок при остановке: 0, неожиданных завершений приложения 0, оставшиеся od-vmhost после очистки: нет
+  выполнено   реальные каталоги пользователя не появились: ~/Library/Application Support/OpenDesktop и ~/Documents/Open Desktop
+  выполнено   прогон дошёл до конца без ошибок: ошибок нет
+duration 3902.0 s; verdict passed = True
+ok

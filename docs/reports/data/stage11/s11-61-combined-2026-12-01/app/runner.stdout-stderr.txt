@@ -1,0 +1,7 @@
+sample     0.0s state=running app=273138504 B vmhost=39780784 B
+sample    30.1s state=running app=67355464 B vmhost=39780784 B
+sample    60.1s state=running app=67339080 B vmhost=39764400 B
+sample    90.0s state=running app=67404616 B vmhost=39764400 B
+sample   120.1s state=running app=67404616 B vmhost=39764400 B
+sample   150.1s state=running app=67404616 B vmhost=39764400 B
+FAIL: controlled termination: signal 15

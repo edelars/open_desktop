@@ -1,0 +1,1328 @@
+{
+  "snapshots": [
+    {
+      "elapsed_s": 302.1,
+      "processes": [
+        {
+          "pid": 90486,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 19:59:19 2026",
+          "args": "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python /Users/senya/projects/open_desktop/.claude/worktrees/stage11/tools/bench/desktop_soak.py --duration-minutes 65 --configuration release --bundle /Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app --odctl /Users/senya/projects/open_desktop/.claude/worktrees/stage11/apps/.build/debug/odctl --date 2026-12-01 --out-dir /Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage11/s11-61-combined-2026-12-01-run3/ab"
+        },
+        {
+          "pid": 90504,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 19:59:19 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/MacOS/OpenDesktop --open /tmp/desktop-soak-r0jy7z4e/library/soak-app.odvm --vmhost /Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --simulate-host-event memory"
+        },
+        {
+          "pid": 90534,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 19:59:21 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --control-v2 --socket-fd 3 --bundle /tmp/desktop-soak-r0jy7z4e/library/soak-b.odvm"
+        },
+        {
+          "pid": 90535,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90535,
+          "started": "Tue Dec 1 19:59:21 2026",
+          "args": "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python /Users/senya/projects/open_desktop/.claude/worktrees/stage11/tools/bench/desktop_app_soak.py --duration-minutes 60 --configuration release --bundle /Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app --odctl /Users/senya/projects/open_desktop/.claude/worktrees/stage11/apps/.build/debug/odctl --date 2026-12-01 --out-dir /Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage11/s11-61-combined-2026-12-01-run3/app"
+        },
+        {
+          "pid": 90564,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90564,
+          "started": "Tue Dec 1 19:59:21 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/MacOS/OpenDesktop --open /tmp/desktop-app-soak-j17i5546/library/s11-61-app.odvm --desktop-soak-test /tmp/desktop-app-soak-j17i5546/app-events.jsonl 60.0"
+        },
+        {
+          "pid": 90567,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90564,
+          "started": "Tue Dec 1 19:59:21 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --socket-fd 3 --control-v2 --bundle /tmp/desktop-app-soak-j17i5546/library/s11-61-app.odvm --input-fd 4 --input-version 2 --display-fd 5"
+        },
+        {
+          "pid": 93424,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 20:01:52 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --control-v2 --socket-fd 3 --bundle /tmp/desktop-soak-r0jy7z4e/library/soak-a.odvm"
+        }
+      ],
+      "identity_failures": [],
+      "activation": {
+        "pid": 90564,
+        "pgid": 90564,
+        "started": "Tue Dec 1 19:59:21 2026",
+        "ready": {
+          "app_is_active": true,
+          "elapsed_s": 0.5294180833734572,
+          "event": "ready",
+          "frame_count": 1,
+          "frame_state": "showing",
+          "has_session": true,
+          "key_window_is_machine": true,
+          "pause_reason": "none",
+          "pid": 90567,
+          "score_clock_started": true,
+          "state": "running",
+          "window_frame": {
+            "height": 628,
+            "width": 800,
+            "x": 880,
+            "y": 586
+          },
+          "window_is_active": true,
+          "window_is_key": true,
+          "window_visible": true
+        },
+        "last_activation_snapshot": null,
+        "bad_post_ready_snapshots": [],
+        "event_path": "/tmp/desktop-app-soak-j17i5546/app-events.jsonl"
+      }
+    },
+    {
+      "elapsed_s": 602.2,
+      "processes": [
+        {
+          "pid": 2909,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 20:08:22 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --control-v2 --socket-fd 3 --bundle /tmp/desktop-soak-r0jy7z4e/library/soak-a.odvm"
+        },
+        {
+          "pid": 90486,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 19:59:19 2026",
+          "args": "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python /Users/senya/projects/open_desktop/.claude/worktrees/stage11/tools/bench/desktop_soak.py --duration-minutes 65 --configuration release --bundle /Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app --odctl /Users/senya/projects/open_desktop/.claude/worktrees/stage11/apps/.build/debug/odctl --date 2026-12-01 --out-dir /Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage11/s11-61-combined-2026-12-01-run3/ab"
+        },
+        {
+          "pid": 90504,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 19:59:19 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/MacOS/OpenDesktop --open /tmp/desktop-soak-r0jy7z4e/library/soak-app.odvm --vmhost /Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --simulate-host-event memory"
+        },
+        {
+          "pid": 90535,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90535,
+          "started": "Tue Dec 1 19:59:21 2026",
+          "args": "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python /Users/senya/projects/open_desktop/.claude/worktrees/stage11/tools/bench/desktop_app_soak.py --duration-minutes 60 --configuration release --bundle /Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app --odctl /Users/senya/projects/open_desktop/.claude/worktrees/stage11/apps/.build/debug/odctl --date 2026-12-01 --out-dir /Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage11/s11-61-combined-2026-12-01-run3/app"
+        },
+        {
+          "pid": 90564,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90564,
+          "started": "Tue Dec 1 19:59:21 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/MacOS/OpenDesktop --open /tmp/desktop-app-soak-j17i5546/library/s11-61-app.odvm --desktop-soak-test /tmp/desktop-app-soak-j17i5546/app-events.jsonl 60.0"
+        },
+        {
+          "pid": 90567,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90564,
+          "started": "Tue Dec 1 19:59:21 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --socket-fd 3 --control-v2 --bundle /tmp/desktop-app-soak-j17i5546/library/s11-61-app.odvm --input-fd 4 --input-version 2 --display-fd 5"
+        },
+        {
+          "pid": 99015,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 20:05:22 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --control-v2 --socket-fd 3 --bundle /tmp/desktop-soak-r0jy7z4e/library/soak-b.odvm"
+        }
+      ],
+      "identity_failures": [],
+      "activation": {
+        "pid": 90564,
+        "pgid": 90564,
+        "started": "Tue Dec 1 19:59:21 2026",
+        "ready": {
+          "app_is_active": true,
+          "elapsed_s": 0.5294180833734572,
+          "event": "ready",
+          "frame_count": 1,
+          "frame_state": "showing",
+          "has_session": true,
+          "key_window_is_machine": true,
+          "pause_reason": "none",
+          "pid": 90567,
+          "score_clock_started": true,
+          "state": "running",
+          "window_frame": {
+            "height": 628,
+            "width": 800,
+            "x": 880,
+            "y": 586
+          },
+          "window_is_active": true,
+          "window_is_key": true,
+          "window_visible": true
+        },
+        "last_activation_snapshot": null,
+        "bad_post_ready_snapshots": [],
+        "event_path": "/tmp/desktop-app-soak-j17i5546/app-events.jsonl"
+      }
+    },
+    {
+      "elapsed_s": 904.1,
+      "processes": [
+        {
+          "pid": 2909,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 20:08:22 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --control-v2 --socket-fd 3 --bundle /tmp/desktop-soak-r0jy7z4e/library/soak-a.odvm"
+        },
+        {
+          "pid": 90486,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 19:59:19 2026",
+          "args": "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python /Users/senya/projects/open_desktop/.claude/worktrees/stage11/tools/bench/desktop_soak.py --duration-minutes 65 --configuration release --bundle /Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app --odctl /Users/senya/projects/open_desktop/.claude/worktrees/stage11/apps/.build/debug/odctl --date 2026-12-01 --out-dir /Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage11/s11-61-combined-2026-12-01-run3/ab"
+        },
+        {
+          "pid": 90504,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 19:59:19 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/MacOS/OpenDesktop --open /tmp/desktop-soak-r0jy7z4e/library/soak-app.odvm --vmhost /Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --simulate-host-event memory"
+        },
+        {
+          "pid": 90535,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90535,
+          "started": "Tue Dec 1 19:59:21 2026",
+          "args": "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python /Users/senya/projects/open_desktop/.claude/worktrees/stage11/tools/bench/desktop_app_soak.py --duration-minutes 60 --configuration release --bundle /Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app --odctl /Users/senya/projects/open_desktop/.claude/worktrees/stage11/apps/.build/debug/odctl --date 2026-12-01 --out-dir /Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage11/s11-61-combined-2026-12-01-run3/app"
+        },
+        {
+          "pid": 90564,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90564,
+          "started": "Tue Dec 1 19:59:21 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/MacOS/OpenDesktop --open /tmp/desktop-app-soak-j17i5546/library/s11-61-app.odvm --desktop-soak-test /tmp/desktop-app-soak-j17i5546/app-events.jsonl 60.0"
+        },
+        {
+          "pid": 90567,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90564,
+          "started": "Tue Dec 1 19:59:21 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --socket-fd 3 --control-v2 --bundle /tmp/desktop-app-soak-j17i5546/library/s11-61-app.odvm --input-fd 4 --input-version 2 --display-fd 5"
+        }
+      ],
+      "identity_failures": [],
+      "activation": {
+        "pid": 90564,
+        "pgid": 90564,
+        "started": "Tue Dec 1 19:59:21 2026",
+        "ready": {
+          "app_is_active": true,
+          "elapsed_s": 0.5294180833734572,
+          "event": "ready",
+          "frame_count": 1,
+          "frame_state": "showing",
+          "has_session": true,
+          "key_window_is_machine": true,
+          "pause_reason": "none",
+          "pid": 90567,
+          "score_clock_started": true,
+          "state": "running",
+          "window_frame": {
+            "height": 628,
+            "width": 800,
+            "x": 880,
+            "y": 586
+          },
+          "window_is_active": true,
+          "window_is_key": true,
+          "window_visible": true
+        },
+        "last_activation_snapshot": null,
+        "bad_post_ready_snapshots": [],
+        "event_path": "/tmp/desktop-app-soak-j17i5546/app-events.jsonl"
+      }
+    },
+    {
+      "elapsed_s": 1205.9,
+      "processes": [
+        {
+          "pid": 2909,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 20:08:22 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --control-v2 --socket-fd 3 --bundle /tmp/desktop-soak-r0jy7z4e/library/soak-a.odvm"
+        },
+        {
+          "pid": 9074,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 20:14:24 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --control-v2 --socket-fd 3 --bundle /tmp/desktop-soak-r0jy7z4e/library/soak-b.odvm"
+        },
+        {
+          "pid": 90486,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 19:59:19 2026",
+          "args": "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python /Users/senya/projects/open_desktop/.claude/worktrees/stage11/tools/bench/desktop_soak.py --duration-minutes 65 --configuration release --bundle /Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app --odctl /Users/senya/projects/open_desktop/.claude/worktrees/stage11/apps/.build/debug/odctl --date 2026-12-01 --out-dir /Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage11/s11-61-combined-2026-12-01-run3/ab"
+        },
+        {
+          "pid": 90504,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 19:59:19 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/MacOS/OpenDesktop --open /tmp/desktop-soak-r0jy7z4e/library/soak-app.odvm --vmhost /Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --simulate-host-event memory"
+        },
+        {
+          "pid": 90535,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90535,
+          "started": "Tue Dec 1 19:59:21 2026",
+          "args": "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python /Users/senya/projects/open_desktop/.claude/worktrees/stage11/tools/bench/desktop_app_soak.py --duration-minutes 60 --configuration release --bundle /Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app --odctl /Users/senya/projects/open_desktop/.claude/worktrees/stage11/apps/.build/debug/odctl --date 2026-12-01 --out-dir /Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage11/s11-61-combined-2026-12-01-run3/app"
+        },
+        {
+          "pid": 90564,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90564,
+          "started": "Tue Dec 1 19:59:21 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/MacOS/OpenDesktop --open /tmp/desktop-app-soak-j17i5546/library/s11-61-app.odvm --desktop-soak-test /tmp/desktop-app-soak-j17i5546/app-events.jsonl 60.0"
+        },
+        {
+          "pid": 90567,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90564,
+          "started": "Tue Dec 1 19:59:21 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --socket-fd 3 --control-v2 --bundle /tmp/desktop-app-soak-j17i5546/library/s11-61-app.odvm --input-fd 4 --input-version 2 --display-fd 5"
+        }
+      ],
+      "identity_failures": [],
+      "activation": {
+        "pid": 90564,
+        "pgid": 90564,
+        "started": "Tue Dec 1 19:59:21 2026",
+        "ready": {
+          "app_is_active": true,
+          "elapsed_s": 0.5294180833734572,
+          "event": "ready",
+          "frame_count": 1,
+          "frame_state": "showing",
+          "has_session": true,
+          "key_window_is_machine": true,
+          "pause_reason": "none",
+          "pid": 90567,
+          "score_clock_started": true,
+          "state": "running",
+          "window_frame": {
+            "height": 628,
+            "width": 800,
+            "x": 880,
+            "y": 586
+          },
+          "window_is_active": true,
+          "window_is_key": true,
+          "window_visible": true
+        },
+        "last_activation_snapshot": null,
+        "bad_post_ready_snapshots": [],
+        "event_path": "/tmp/desktop-app-soak-j17i5546/app-events.jsonl"
+      }
+    },
+    {
+      "elapsed_s": 1507.5,
+      "processes": [
+        {
+          "pid": 2909,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 20:08:22 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --control-v2 --socket-fd 3 --bundle /tmp/desktop-soak-r0jy7z4e/library/soak-a.odvm"
+        },
+        {
+          "pid": 9074,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 20:14:24 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --control-v2 --socket-fd 3 --bundle /tmp/desktop-soak-r0jy7z4e/library/soak-b.odvm"
+        },
+        {
+          "pid": 90486,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 19:59:19 2026",
+          "args": "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python /Users/senya/projects/open_desktop/.claude/worktrees/stage11/tools/bench/desktop_soak.py --duration-minutes 65 --configuration release --bundle /Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app --odctl /Users/senya/projects/open_desktop/.claude/worktrees/stage11/apps/.build/debug/odctl --date 2026-12-01 --out-dir /Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage11/s11-61-combined-2026-12-01-run3/ab"
+        },
+        {
+          "pid": 90504,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 19:59:19 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/MacOS/OpenDesktop --open /tmp/desktop-soak-r0jy7z4e/library/soak-app.odvm --vmhost /Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --simulate-host-event memory"
+        },
+        {
+          "pid": 90535,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90535,
+          "started": "Tue Dec 1 19:59:21 2026",
+          "args": "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python /Users/senya/projects/open_desktop/.claude/worktrees/stage11/tools/bench/desktop_app_soak.py --duration-minutes 60 --configuration release --bundle /Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app --odctl /Users/senya/projects/open_desktop/.claude/worktrees/stage11/apps/.build/debug/odctl --date 2026-12-01 --out-dir /Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage11/s11-61-combined-2026-12-01-run3/app"
+        },
+        {
+          "pid": 90564,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90564,
+          "started": "Tue Dec 1 19:59:21 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/MacOS/OpenDesktop --open /tmp/desktop-app-soak-j17i5546/library/s11-61-app.odvm --desktop-soak-test /tmp/desktop-app-soak-j17i5546/app-events.jsonl 60.0"
+        },
+        {
+          "pid": 90567,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90564,
+          "started": "Tue Dec 1 19:59:21 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --socket-fd 3 --control-v2 --bundle /tmp/desktop-app-soak-j17i5546/library/s11-61-app.odvm --input-fd 4 --input-version 2 --display-fd 5"
+        }
+      ],
+      "identity_failures": [],
+      "activation": {
+        "pid": 90564,
+        "pgid": 90564,
+        "started": "Tue Dec 1 19:59:21 2026",
+        "ready": {
+          "app_is_active": true,
+          "elapsed_s": 0.5294180833734572,
+          "event": "ready",
+          "frame_count": 1,
+          "frame_state": "showing",
+          "has_session": true,
+          "key_window_is_machine": true,
+          "pause_reason": "none",
+          "pid": 90567,
+          "score_clock_started": true,
+          "state": "running",
+          "window_frame": {
+            "height": 628,
+            "width": 800,
+            "x": 880,
+            "y": 586
+          },
+          "window_is_active": true,
+          "window_is_key": true,
+          "window_visible": true
+        },
+        "last_activation_snapshot": null,
+        "bad_post_ready_snapshots": [],
+        "event_path": "/tmp/desktop-app-soak-j17i5546/app-events.jsonl"
+      }
+    },
+    {
+      "elapsed_s": 1807.5,
+      "processes": [
+        {
+          "pid": 9074,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 20:14:24 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --control-v2 --socket-fd 3 --bundle /tmp/desktop-soak-r0jy7z4e/library/soak-b.odvm"
+        },
+        {
+          "pid": 26016,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 20:29:24 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --control-v2 --socket-fd 3 --bundle /tmp/desktop-soak-r0jy7z4e/library/soak-a.odvm"
+        },
+        {
+          "pid": 90486,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 19:59:19 2026",
+          "args": "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python /Users/senya/projects/open_desktop/.claude/worktrees/stage11/tools/bench/desktop_soak.py --duration-minutes 65 --configuration release --bundle /Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app --odctl /Users/senya/projects/open_desktop/.claude/worktrees/stage11/apps/.build/debug/odctl --date 2026-12-01 --out-dir /Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage11/s11-61-combined-2026-12-01-run3/ab"
+        },
+        {
+          "pid": 90504,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 19:59:19 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/MacOS/OpenDesktop --open /tmp/desktop-soak-r0jy7z4e/library/soak-app.odvm --vmhost /Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --simulate-host-event memory"
+        },
+        {
+          "pid": 90535,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90535,
+          "started": "Tue Dec 1 19:59:21 2026",
+          "args": "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python /Users/senya/projects/open_desktop/.claude/worktrees/stage11/tools/bench/desktop_app_soak.py --duration-minutes 60 --configuration release --bundle /Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app --odctl /Users/senya/projects/open_desktop/.claude/worktrees/stage11/apps/.build/debug/odctl --date 2026-12-01 --out-dir /Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage11/s11-61-combined-2026-12-01-run3/app"
+        },
+        {
+          "pid": 90564,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90564,
+          "started": "Tue Dec 1 19:59:21 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/MacOS/OpenDesktop --open /tmp/desktop-app-soak-j17i5546/library/s11-61-app.odvm --desktop-soak-test /tmp/desktop-app-soak-j17i5546/app-events.jsonl 60.0"
+        },
+        {
+          "pid": 90567,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90564,
+          "started": "Tue Dec 1 19:59:21 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --socket-fd 3 --control-v2 --bundle /tmp/desktop-app-soak-j17i5546/library/s11-61-app.odvm --input-fd 4 --input-version 2 --display-fd 5"
+        }
+      ],
+      "identity_failures": [],
+      "activation": {
+        "pid": 90564,
+        "pgid": 90564,
+        "started": "Tue Dec 1 19:59:21 2026",
+        "ready": {
+          "app_is_active": true,
+          "elapsed_s": 0.5294180833734572,
+          "event": "ready",
+          "frame_count": 1,
+          "frame_state": "showing",
+          "has_session": true,
+          "key_window_is_machine": true,
+          "pause_reason": "none",
+          "pid": 90567,
+          "score_clock_started": true,
+          "state": "running",
+          "window_frame": {
+            "height": 628,
+            "width": 800,
+            "x": 880,
+            "y": 586
+          },
+          "window_is_active": true,
+          "window_is_key": true,
+          "window_visible": true
+        },
+        "last_activation_snapshot": null,
+        "bad_post_ready_snapshots": [],
+        "event_path": "/tmp/desktop-app-soak-j17i5546/app-events.jsonl"
+      }
+    },
+    {
+      "elapsed_s": 2109.6,
+      "processes": [
+        {
+          "pid": 9074,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 20:14:24 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --control-v2 --socket-fd 3 --bundle /tmp/desktop-soak-r0jy7z4e/library/soak-b.odvm"
+        },
+        {
+          "pid": 26016,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 20:29:24 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --control-v2 --socket-fd 3 --bundle /tmp/desktop-soak-r0jy7z4e/library/soak-a.odvm"
+        },
+        {
+          "pid": 90486,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 19:59:19 2026",
+          "args": "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python /Users/senya/projects/open_desktop/.claude/worktrees/stage11/tools/bench/desktop_soak.py --duration-minutes 65 --configuration release --bundle /Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app --odctl /Users/senya/projects/open_desktop/.claude/worktrees/stage11/apps/.build/debug/odctl --date 2026-12-01 --out-dir /Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage11/s11-61-combined-2026-12-01-run3/ab"
+        },
+        {
+          "pid": 90504,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 19:59:19 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/MacOS/OpenDesktop --open /tmp/desktop-soak-r0jy7z4e/library/soak-app.odvm --vmhost /Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --simulate-host-event memory"
+        },
+        {
+          "pid": 90535,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90535,
+          "started": "Tue Dec 1 19:59:21 2026",
+          "args": "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python /Users/senya/projects/open_desktop/.claude/worktrees/stage11/tools/bench/desktop_app_soak.py --duration-minutes 60 --configuration release --bundle /Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app --odctl /Users/senya/projects/open_desktop/.claude/worktrees/stage11/apps/.build/debug/odctl --date 2026-12-01 --out-dir /Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage11/s11-61-combined-2026-12-01-run3/app"
+        },
+        {
+          "pid": 90564,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90564,
+          "started": "Tue Dec 1 19:59:21 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/MacOS/OpenDesktop --open /tmp/desktop-app-soak-j17i5546/library/s11-61-app.odvm --desktop-soak-test /tmp/desktop-app-soak-j17i5546/app-events.jsonl 60.0"
+        },
+        {
+          "pid": 90567,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90564,
+          "started": "Tue Dec 1 19:59:21 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --socket-fd 3 --control-v2 --bundle /tmp/desktop-app-soak-j17i5546/library/s11-61-app.odvm --input-fd 4 --input-version 2 --display-fd 5"
+        }
+      ],
+      "identity_failures": [],
+      "activation": {
+        "pid": 90564,
+        "pgid": 90564,
+        "started": "Tue Dec 1 19:59:21 2026",
+        "ready": {
+          "app_is_active": true,
+          "elapsed_s": 0.5294180833734572,
+          "event": "ready",
+          "frame_count": 1,
+          "frame_state": "showing",
+          "has_session": true,
+          "key_window_is_machine": true,
+          "pause_reason": "none",
+          "pid": 90567,
+          "score_clock_started": true,
+          "state": "running",
+          "window_frame": {
+            "height": 628,
+            "width": 800,
+            "x": 880,
+            "y": 586
+          },
+          "window_is_active": true,
+          "window_is_key": true,
+          "window_visible": true
+        },
+        "last_activation_snapshot": null,
+        "bad_post_ready_snapshots": [],
+        "event_path": "/tmp/desktop-app-soak-j17i5546/app-events.jsonl"
+      }
+    },
+    {
+      "elapsed_s": 2411.3,
+      "processes": [
+        {
+          "pid": 9074,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 20:14:24 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --control-v2 --socket-fd 3 --bundle /tmp/desktop-soak-r0jy7z4e/library/soak-b.odvm"
+        },
+        {
+          "pid": 26016,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 20:29:24 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --control-v2 --socket-fd 3 --bundle /tmp/desktop-soak-r0jy7z4e/library/soak-a.odvm"
+        },
+        {
+          "pid": 90486,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 19:59:19 2026",
+          "args": "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python /Users/senya/projects/open_desktop/.claude/worktrees/stage11/tools/bench/desktop_soak.py --duration-minutes 65 --configuration release --bundle /Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app --odctl /Users/senya/projects/open_desktop/.claude/worktrees/stage11/apps/.build/debug/odctl --date 2026-12-01 --out-dir /Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage11/s11-61-combined-2026-12-01-run3/ab"
+        },
+        {
+          "pid": 90504,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 19:59:19 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/MacOS/OpenDesktop --open /tmp/desktop-soak-r0jy7z4e/library/soak-app.odvm --vmhost /Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --simulate-host-event memory"
+        },
+        {
+          "pid": 90535,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90535,
+          "started": "Tue Dec 1 19:59:21 2026",
+          "args": "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python /Users/senya/projects/open_desktop/.claude/worktrees/stage11/tools/bench/desktop_app_soak.py --duration-minutes 60 --configuration release --bundle /Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app --odctl /Users/senya/projects/open_desktop/.claude/worktrees/stage11/apps/.build/debug/odctl --date 2026-12-01 --out-dir /Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage11/s11-61-combined-2026-12-01-run3/app"
+        },
+        {
+          "pid": 90564,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90564,
+          "started": "Tue Dec 1 19:59:21 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/MacOS/OpenDesktop --open /tmp/desktop-app-soak-j17i5546/library/s11-61-app.odvm --desktop-soak-test /tmp/desktop-app-soak-j17i5546/app-events.jsonl 60.0"
+        },
+        {
+          "pid": 90567,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90564,
+          "started": "Tue Dec 1 19:59:21 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --socket-fd 3 --control-v2 --bundle /tmp/desktop-app-soak-j17i5546/library/s11-61-app.odvm --input-fd 4 --input-version 2 --display-fd 5"
+        }
+      ],
+      "identity_failures": [],
+      "activation": {
+        "pid": 90564,
+        "pgid": 90564,
+        "started": "Tue Dec 1 19:59:21 2026",
+        "ready": {
+          "app_is_active": true,
+          "elapsed_s": 0.5294180833734572,
+          "event": "ready",
+          "frame_count": 1,
+          "frame_state": "showing",
+          "has_session": true,
+          "key_window_is_machine": true,
+          "pause_reason": "none",
+          "pid": 90567,
+          "score_clock_started": true,
+          "state": "running",
+          "window_frame": {
+            "height": 628,
+            "width": 800,
+            "x": 880,
+            "y": 586
+          },
+          "window_is_active": true,
+          "window_is_key": true,
+          "window_visible": true
+        },
+        "last_activation_snapshot": null,
+        "bad_post_ready_snapshots": [],
+        "event_path": "/tmp/desktop-app-soak-j17i5546/app-events.jsonl"
+      }
+    },
+    {
+      "elapsed_s": 2712.4,
+      "processes": [
+        {
+          "pid": 26016,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 20:29:24 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --control-v2 --socket-fd 3 --bundle /tmp/desktop-soak-r0jy7z4e/library/soak-a.odvm"
+        },
+        {
+          "pid": 37956,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 20:44:24 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --control-v2 --socket-fd 3 --bundle /tmp/desktop-soak-r0jy7z4e/library/soak-b.odvm"
+        },
+        {
+          "pid": 90486,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 19:59:19 2026",
+          "args": "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python /Users/senya/projects/open_desktop/.claude/worktrees/stage11/tools/bench/desktop_soak.py --duration-minutes 65 --configuration release --bundle /Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app --odctl /Users/senya/projects/open_desktop/.claude/worktrees/stage11/apps/.build/debug/odctl --date 2026-12-01 --out-dir /Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage11/s11-61-combined-2026-12-01-run3/ab"
+        },
+        {
+          "pid": 90504,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 19:59:19 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/MacOS/OpenDesktop --open /tmp/desktop-soak-r0jy7z4e/library/soak-app.odvm --vmhost /Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --simulate-host-event memory"
+        },
+        {
+          "pid": 90535,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90535,
+          "started": "Tue Dec 1 19:59:21 2026",
+          "args": "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python /Users/senya/projects/open_desktop/.claude/worktrees/stage11/tools/bench/desktop_app_soak.py --duration-minutes 60 --configuration release --bundle /Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app --odctl /Users/senya/projects/open_desktop/.claude/worktrees/stage11/apps/.build/debug/odctl --date 2026-12-01 --out-dir /Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage11/s11-61-combined-2026-12-01-run3/app"
+        },
+        {
+          "pid": 90564,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90564,
+          "started": "Tue Dec 1 19:59:21 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/MacOS/OpenDesktop --open /tmp/desktop-app-soak-j17i5546/library/s11-61-app.odvm --desktop-soak-test /tmp/desktop-app-soak-j17i5546/app-events.jsonl 60.0"
+        },
+        {
+          "pid": 90567,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90564,
+          "started": "Tue Dec 1 19:59:21 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --socket-fd 3 --control-v2 --bundle /tmp/desktop-app-soak-j17i5546/library/s11-61-app.odvm --input-fd 4 --input-version 2 --display-fd 5"
+        }
+      ],
+      "identity_failures": [],
+      "activation": {
+        "pid": 90564,
+        "pgid": 90564,
+        "started": "Tue Dec 1 19:59:21 2026",
+        "ready": {
+          "app_is_active": true,
+          "elapsed_s": 0.5294180833734572,
+          "event": "ready",
+          "frame_count": 1,
+          "frame_state": "showing",
+          "has_session": true,
+          "key_window_is_machine": true,
+          "pause_reason": "none",
+          "pid": 90567,
+          "score_clock_started": true,
+          "state": "running",
+          "window_frame": {
+            "height": 628,
+            "width": 800,
+            "x": 880,
+            "y": 586
+          },
+          "window_is_active": true,
+          "window_is_key": true,
+          "window_visible": true
+        },
+        "last_activation_snapshot": null,
+        "bad_post_ready_snapshots": [],
+        "event_path": "/tmp/desktop-app-soak-j17i5546/app-events.jsonl"
+      }
+    },
+    {
+      "elapsed_s": 3012.6,
+      "processes": [
+        {
+          "pid": 26016,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 20:29:24 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --control-v2 --socket-fd 3 --bundle /tmp/desktop-soak-r0jy7z4e/library/soak-a.odvm"
+        },
+        {
+          "pid": 37956,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 20:44:24 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --control-v2 --socket-fd 3 --bundle /tmp/desktop-soak-r0jy7z4e/library/soak-b.odvm"
+        },
+        {
+          "pid": 90486,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 19:59:19 2026",
+          "args": "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python /Users/senya/projects/open_desktop/.claude/worktrees/stage11/tools/bench/desktop_soak.py --duration-minutes 65 --configuration release --bundle /Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app --odctl /Users/senya/projects/open_desktop/.claude/worktrees/stage11/apps/.build/debug/odctl --date 2026-12-01 --out-dir /Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage11/s11-61-combined-2026-12-01-run3/ab"
+        },
+        {
+          "pid": 90504,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 19:59:19 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/MacOS/OpenDesktop --open /tmp/desktop-soak-r0jy7z4e/library/soak-app.odvm --vmhost /Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --simulate-host-event memory"
+        },
+        {
+          "pid": 90535,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90535,
+          "started": "Tue Dec 1 19:59:21 2026",
+          "args": "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python /Users/senya/projects/open_desktop/.claude/worktrees/stage11/tools/bench/desktop_app_soak.py --duration-minutes 60 --configuration release --bundle /Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app --odctl /Users/senya/projects/open_desktop/.claude/worktrees/stage11/apps/.build/debug/odctl --date 2026-12-01 --out-dir /Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage11/s11-61-combined-2026-12-01-run3/app"
+        },
+        {
+          "pid": 90564,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90564,
+          "started": "Tue Dec 1 19:59:21 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/MacOS/OpenDesktop --open /tmp/desktop-app-soak-j17i5546/library/s11-61-app.odvm --desktop-soak-test /tmp/desktop-app-soak-j17i5546/app-events.jsonl 60.0"
+        },
+        {
+          "pid": 90567,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90564,
+          "started": "Tue Dec 1 19:59:21 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --socket-fd 3 --control-v2 --bundle /tmp/desktop-app-soak-j17i5546/library/s11-61-app.odvm --input-fd 4 --input-version 2 --display-fd 5"
+        }
+      ],
+      "identity_failures": [],
+      "activation": {
+        "pid": 90564,
+        "pgid": 90564,
+        "started": "Tue Dec 1 19:59:21 2026",
+        "ready": {
+          "app_is_active": true,
+          "elapsed_s": 0.5294180833734572,
+          "event": "ready",
+          "frame_count": 1,
+          "frame_state": "showing",
+          "has_session": true,
+          "key_window_is_machine": true,
+          "pause_reason": "none",
+          "pid": 90567,
+          "score_clock_started": true,
+          "state": "running",
+          "window_frame": {
+            "height": 628,
+            "width": 800,
+            "x": 880,
+            "y": 586
+          },
+          "window_is_active": true,
+          "window_is_key": true,
+          "window_visible": true
+        },
+        "last_activation_snapshot": null,
+        "bad_post_ready_snapshots": [],
+        "event_path": "/tmp/desktop-app-soak-j17i5546/app-events.jsonl"
+      }
+    },
+    {
+      "elapsed_s": 3314.1,
+      "processes": [
+        {
+          "pid": 26016,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 20:29:24 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --control-v2 --socket-fd 3 --bundle /tmp/desktop-soak-r0jy7z4e/library/soak-a.odvm"
+        },
+        {
+          "pid": 37956,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 20:44:24 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --control-v2 --socket-fd 3 --bundle /tmp/desktop-soak-r0jy7z4e/library/soak-b.odvm"
+        },
+        {
+          "pid": 90486,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 19:59:19 2026",
+          "args": "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python /Users/senya/projects/open_desktop/.claude/worktrees/stage11/tools/bench/desktop_soak.py --duration-minutes 65 --configuration release --bundle /Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app --odctl /Users/senya/projects/open_desktop/.claude/worktrees/stage11/apps/.build/debug/odctl --date 2026-12-01 --out-dir /Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage11/s11-61-combined-2026-12-01-run3/ab"
+        },
+        {
+          "pid": 90504,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 19:59:19 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/MacOS/OpenDesktop --open /tmp/desktop-soak-r0jy7z4e/library/soak-app.odvm --vmhost /Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --simulate-host-event memory"
+        },
+        {
+          "pid": 90535,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90535,
+          "started": "Tue Dec 1 19:59:21 2026",
+          "args": "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python /Users/senya/projects/open_desktop/.claude/worktrees/stage11/tools/bench/desktop_app_soak.py --duration-minutes 60 --configuration release --bundle /Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app --odctl /Users/senya/projects/open_desktop/.claude/worktrees/stage11/apps/.build/debug/odctl --date 2026-12-01 --out-dir /Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage11/s11-61-combined-2026-12-01-run3/app"
+        },
+        {
+          "pid": 90564,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90564,
+          "started": "Tue Dec 1 19:59:21 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/MacOS/OpenDesktop --open /tmp/desktop-app-soak-j17i5546/library/s11-61-app.odvm --desktop-soak-test /tmp/desktop-app-soak-j17i5546/app-events.jsonl 60.0"
+        },
+        {
+          "pid": 90567,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90564,
+          "started": "Tue Dec 1 19:59:21 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --socket-fd 3 --control-v2 --bundle /tmp/desktop-app-soak-j17i5546/library/s11-61-app.odvm --input-fd 4 --input-version 2 --display-fd 5"
+        }
+      ],
+      "identity_failures": [],
+      "activation": {
+        "pid": 90564,
+        "pgid": 90564,
+        "started": "Tue Dec 1 19:59:21 2026",
+        "ready": {
+          "app_is_active": true,
+          "elapsed_s": 0.5294180833734572,
+          "event": "ready",
+          "frame_count": 1,
+          "frame_state": "showing",
+          "has_session": true,
+          "key_window_is_machine": true,
+          "pause_reason": "none",
+          "pid": 90567,
+          "score_clock_started": true,
+          "state": "running",
+          "window_frame": {
+            "height": 628,
+            "width": 800,
+            "x": 880,
+            "y": 586
+          },
+          "window_is_active": true,
+          "window_is_key": true,
+          "window_visible": true
+        },
+        "last_activation_snapshot": null,
+        "bad_post_ready_snapshots": [],
+        "event_path": "/tmp/desktop-app-soak-j17i5546/app-events.jsonl"
+      }
+    },
+    {
+      "elapsed_s": 3615.6,
+      "processes": [
+        {
+          "pid": 47641,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 20:56:42 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --control-v2 --socket-fd 3 --bundle /tmp/desktop-soak-r0jy7z4e/library/soak-a.odvm"
+        },
+        {
+          "pid": 49203,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 20:59:24 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --control-v2 --socket-fd 3 --bundle /tmp/desktop-soak-r0jy7z4e/library/soak-b.odvm"
+        },
+        {
+          "pid": 90486,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 19:59:19 2026",
+          "args": "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python /Users/senya/projects/open_desktop/.claude/worktrees/stage11/tools/bench/desktop_soak.py --duration-minutes 65 --configuration release --bundle /Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app --odctl /Users/senya/projects/open_desktop/.claude/worktrees/stage11/apps/.build/debug/odctl --date 2026-12-01 --out-dir /Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage11/s11-61-combined-2026-12-01-run3/ab"
+        },
+        {
+          "pid": 90504,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90486,
+          "started": "Tue Dec 1 19:59:19 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/MacOS/OpenDesktop --open /tmp/desktop-soak-r0jy7z4e/library/soak-app.odvm --vmhost /Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --simulate-host-event memory"
+        },
+        {
+          "pid": 90535,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90535,
+          "started": "Tue Dec 1 19:59:21 2026",
+          "args": "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python /Users/senya/projects/open_desktop/.claude/worktrees/stage11/tools/bench/desktop_app_soak.py --duration-minutes 60 --configuration release --bundle /Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app --odctl /Users/senya/projects/open_desktop/.claude/worktrees/stage11/apps/.build/debug/odctl --date 2026-12-01 --out-dir /Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage11/s11-61-combined-2026-12-01-run3/app"
+        },
+        {
+          "pid": 90564,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90564,
+          "started": "Tue Dec 1 19:59:21 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/MacOS/OpenDesktop --open /tmp/desktop-app-soak-j17i5546/library/s11-61-app.odvm --desktop-soak-test /tmp/desktop-app-soak-j17i5546/app-events.jsonl 60.0"
+        },
+        {
+          "pid": 90567,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90564,
+          "started": "Tue Dec 1 19:59:21 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --socket-fd 3 --control-v2 --bundle /tmp/desktop-app-soak-j17i5546/library/s11-61-app.odvm --input-fd 4 --input-version 2 --display-fd 5"
+        }
+      ],
+      "identity_failures": [],
+      "activation": {
+        "pid": 90564,
+        "pgid": 90564,
+        "started": "Tue Dec 1 19:59:21 2026",
+        "ready": {
+          "app_is_active": true,
+          "elapsed_s": 0.5294180833734572,
+          "event": "ready",
+          "frame_count": 1,
+          "frame_state": "showing",
+          "has_session": true,
+          "key_window_is_machine": true,
+          "pause_reason": "none",
+          "pid": 90567,
+          "score_clock_started": true,
+          "state": "running",
+          "window_frame": {
+            "height": 628,
+            "width": 800,
+            "x": 880,
+            "y": 586
+          },
+          "window_is_active": true,
+          "window_is_key": true,
+          "window_visible": true
+        },
+        "last_activation_snapshot": null,
+        "bad_post_ready_snapshots": [],
+        "event_path": "/tmp/desktop-app-soak-j17i5546/app-events.jsonl"
+      }
+    },
+    {
+      "elapsed_s": 3917.4,
+      "processes": [
+        {
+          "pid": 90535,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90535,
+          "started": "Tue Dec 1 19:59:21 2026",
+          "args": "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python /Users/senya/projects/open_desktop/.claude/worktrees/stage11/tools/bench/desktop_app_soak.py --duration-minutes 60 --configuration release --bundle /Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app --odctl /Users/senya/projects/open_desktop/.claude/worktrees/stage11/apps/.build/debug/odctl --date 2026-12-01 --out-dir /Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage11/s11-61-combined-2026-12-01-run3/app"
+        },
+        {
+          "pid": 90564,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90564,
+          "started": "Tue Dec 1 19:59:21 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/MacOS/OpenDesktop --open /tmp/desktop-app-soak-j17i5546/library/s11-61-app.odvm --desktop-soak-test /tmp/desktop-app-soak-j17i5546/app-events.jsonl 60.0"
+        },
+        {
+          "pid": 90567,
+          "uid": 501,
+          "nice": -5,
+          "pgid": 90564,
+          "started": "Tue Dec 1 19:59:21 2026",
+          "args": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost --socket-fd 3 --control-v2 --bundle /tmp/desktop-app-soak-j17i5546/library/s11-61-app.odvm --input-fd 4 --input-version 2 --display-fd 5"
+        }
+      ],
+      "identity_failures": [],
+      "activation": {
+        "pid": 90564,
+        "pgid": 90564,
+        "started": "Tue Dec 1 19:59:21 2026",
+        "ready": {
+          "app_is_active": true,
+          "elapsed_s": 0.5294180833734572,
+          "event": "ready",
+          "frame_count": 1,
+          "frame_state": "showing",
+          "has_session": true,
+          "key_window_is_machine": true,
+          "pause_reason": "none",
+          "pid": 90567,
+          "score_clock_started": true,
+          "state": "running",
+          "window_frame": {
+            "height": 628,
+            "width": 800,
+            "x": 880,
+            "y": 586
+          },
+          "window_is_active": true,
+          "window_is_key": true,
+          "window_visible": true
+        },
+        "last_activation_snapshot": null,
+        "bad_post_ready_snapshots": [],
+        "event_path": "/tmp/desktop-app-soak-j17i5546/app-events.jsonl"
+      }
+    }
+  ],
+  "owned_group_leaders": {
+    "90486": {
+      "pid": 90486,
+      "started": "Tue Dec 1 19:59:19 2026"
+    },
+    "90535": {
+      "pid": 90535,
+      "started": "Tue Dec 1 19:59:21 2026"
+    },
+    "90564": {
+      "pid": 90564,
+      "started": "Tue Dec 1 19:59:21 2026"
+    }
+  },
+  "owned_process_generations": {
+    "90486": {
+      "pid": 90486,
+      "pgid": 90486,
+      "started": "Tue Dec 1 19:59:19 2026"
+    },
+    "90535": {
+      "pid": 90535,
+      "pgid": 90535,
+      "started": "Tue Dec 1 19:59:21 2026"
+    },
+    "90504": {
+      "pid": 90504,
+      "pgid": 90486,
+      "started": "Tue Dec 1 19:59:19 2026"
+    },
+    "90533": {
+      "pid": 90533,
+      "pgid": 90486,
+      "started": "Tue Dec 1 19:59:21 2026"
+    },
+    "90534": {
+      "pid": 90534,
+      "pgid": 90486,
+      "started": "Tue Dec 1 19:59:21 2026"
+    },
+    "90564": {
+      "pid": 90564,
+      "pgid": 90564,
+      "started": "Tue Dec 1 19:59:21 2026"
+    },
+    "90567": {
+      "pid": 90567,
+      "pgid": 90564,
+      "started": "Tue Dec 1 19:59:21 2026"
+    },
+    "93418": {
+      "pid": 93418,
+      "pgid": 90486,
+      "started": "Tue Dec 1 20:01:51 2026"
+    },
+    "93424": {
+      "pid": 93424,
+      "pgid": 90486,
+      "started": "Tue Dec 1 20:01:52 2026"
+    },
+    "99015": {
+      "pid": 99015,
+      "pgid": 90486,
+      "started": "Tue Dec 1 20:05:22 2026"
+    },
+    "772": {
+      "pid": 772,
+      "pgid": 90486,
+      "started": "Tue Dec 1 20:06:51 2026"
+    },
+    "2909": {
+      "pid": 2909,
+      "pgid": 90486,
+      "started": "Tue Dec 1 20:08:22 2026"
+    },
+    "7062": {
+      "pid": 7062,
+      "pgid": 90486,
+      "started": "Tue Dec 1 20:11:51 2026"
+    },
+    "9074": {
+      "pid": 9074,
+      "pgid": 90486,
+      "started": "Tue Dec 1 20:14:24 2026"
+    },
+    "12513": {
+      "pid": 12513,
+      "pgid": 90486,
+      "started": "Tue Dec 1 20:16:51 2026"
+    },
+    "18888": {
+      "pid": 18888,
+      "pgid": 90486,
+      "started": "Tue Dec 1 20:21:51 2026"
+    },
+    "22935": {
+      "pid": 22935,
+      "pgid": 90486,
+      "started": "Tue Dec 1 20:26:51 2026"
+    },
+    "26016": {
+      "pid": 26016,
+      "pgid": 90486,
+      "started": "Tue Dec 1 20:29:24 2026"
+    },
+    "28153": {
+      "pid": 28153,
+      "pgid": 90486,
+      "started": "Tue Dec 1 20:31:51 2026"
+    },
+    "32602": {
+      "pid": 32602,
+      "pgid": 90486,
+      "started": "Tue Dec 1 20:36:51 2026"
+    },
+    "36526": {
+      "pid": 36526,
+      "pgid": 90486,
+      "started": "Tue Dec 1 20:41:51 2026"
+    },
+    "37956": {
+      "pid": 37956,
+      "pgid": 90486,
+      "started": "Tue Dec 1 20:44:24 2026"
+    },
+    "39819": {
+      "pid": 39819,
+      "pgid": 90486,
+      "started": "Tue Dec 1 20:46:51 2026"
+    },
+    "44300": {
+      "pid": 44300,
+      "pgid": 90486,
+      "started": "Tue Dec 1 20:51:51 2026"
+    },
+    "47641": {
+      "pid": 47641,
+      "pgid": 90486,
+      "started": "Tue Dec 1 20:56:42 2026"
+    },
+    "47735": {
+      "pid": 47735,
+      "pgid": 90486,
+      "started": "Tue Dec 1 20:56:51 2026"
+    },
+    "49203": {
+      "pid": 49203,
+      "pgid": 90486,
+      "started": "Tue Dec 1 20:59:24 2026"
+    },
+    "49668": {
+      "pid": 49668,
+      "pgid": 90486,
+      "started": "Tue Dec 1 21:00:12 2026"
+    },
+    "50668": {
+      "pid": 50668,
+      "pgid": 90486,
+      "started": "Tue Dec 1 21:01:51 2026"
+    },
+    "51411": {
+      "pid": 51411,
+      "pgid": 90486,
+      "started": "Tue Dec 1 21:03:12 2026"
+    }
+  },
+  "remaining_owned_processes": [],
+  "untracked_new_target_processes": []
+}
