@@ -78,6 +78,16 @@ pub(crate) trait BoardIrqSource: Send {
     fn stable_between_device_accesses(&self) -> bool {
         false
     }
+
+    /// Opt-in generation for asynchronous changes to the pending-vector answer.
+    /// `Some` requires that all such changes publish a new generation after the
+    /// change and before waking this vCPU; guest device accesses must be counted
+    /// separately and the source deadline must remain valid for this quantum.
+    /// The token is sampled before polling. `None` keeps asynchronous sources
+    /// uncached unless they satisfy `stable_between_device_accesses`.
+    fn pending_vector_epoch(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// The source of a board without any interrupt controller: never a vector, never a deadline.
@@ -124,6 +134,7 @@ pub(crate) struct IrqCounters {
 pub(crate) struct PolledVector {
     pub(crate) vector: Option<u8>,
     pub(crate) device_accesses: u64,
+    pub(crate) epoch: Option<u64>,
 }
 
 /// The hook the set loop gets for one call: the source, the counters and whether the first
@@ -187,6 +198,7 @@ pub(crate) struct Cr8TprLink<'a> {
     synced: std::cell::Cell<u8>,
     /// The device-access count at the last read of the TPR.
     devices_seen: std::cell::Cell<Option<u64>>,
+    epoch_seen: std::cell::Cell<Option<u64>>,
 }
 
 /// The cell value that stands for a TPR read back from the device (bit 7: TPR[3:0] not zero).
@@ -208,6 +220,7 @@ impl<'a> Cr8TprLink<'a> {
             lapic,
             synced: std::cell::Cell::new(value),
             devices_seen: std::cell::Cell::new(None),
+            epoch_seen: std::cell::Cell::new(None),
         }
     }
 
@@ -226,17 +239,26 @@ impl<'a> Cr8TprLink<'a> {
 
     /// Reconcile the cell and the TPR at a boundary. `true`: a CR8 write moved the TPR (a source
     /// answer kept from before is stale). `device_accesses` is the bus counter of guest device
-    /// accesses (PERF-05); without it the TPR is read at every call.
-    pub(crate) fn sync(&self, device_accesses: Option<&std::sync::atomic::AtomicU64>) -> bool {
+    /// accesses (PERF-05); without it the TPR is read at every call. An epoch change
+    /// also forces a readback, since disabling the APIC can reset the TPR.
+    pub(crate) fn sync(
+        &self,
+        device_accesses: Option<&std::sync::atomic::AtomicU64>,
+        epoch: Option<u64>,
+    ) -> bool {
         if self.flush() {
             return true;
         }
         let accesses =
             device_accesses.map(|counter| counter.load(std::sync::atomic::Ordering::Relaxed));
-        if accesses.is_some() && accesses == self.devices_seen.get() {
+        if accesses.is_some()
+            && accesses == self.devices_seen.get()
+            && epoch == self.epoch_seen.get()
+        {
             return false;
         }
         self.devices_seen.set(accesses);
+        self.epoch_seen.set(epoch);
         let value = cell_for_tpr(self.lapic.tpr());
         if value != self.synced.get() {
             self.cell.set(value);
@@ -292,7 +314,9 @@ mod tests {
         let cell = std::cell::Cell::new(9u8);
         let link = Cr8TprLink::new(&cell, handle.clone());
         assert_eq!(cell.get(), 0, "the cell starts at TPR[7:4]");
-        let mut source = crate::lapic_irq_source::LapicIrqSource::new(handle.clone());
+        let epoch = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut source =
+            crate::lapic_irq_source::LapicIrqSource::new(handle.clone()).with_epoch(epoch);
         let mut counters = IrqCounters::default();
         let accesses = std::sync::atomic::AtomicU64::new(7);
         let mut hook = IrqBoundaryHook {
@@ -339,5 +363,111 @@ mod tests {
         assert!(link.flush());
         assert_eq!(handle.tpr(), 0x90);
         assert!(!link.flush());
+    }
+    #[test]
+    fn epoch_cache_observes_events_during_poll_and_counts_refusals() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        struct Source {
+            epoch: Arc<AtomicU64>,
+            polls: Arc<AtomicU64>,
+            vector: std::cell::Cell<Option<u8>>,
+            race: std::cell::Cell<bool>,
+        }
+        impl BoardIrqSource for Source {
+            fn pending_vector(&self) -> Option<u8> {
+                self.polls.fetch_add(1, Ordering::Relaxed);
+                let result = self.vector.get();
+                if self.race.replace(false) {
+                    self.vector.set(Some(0x51));
+                    self.epoch.fetch_add(1, Ordering::Release);
+                }
+                result
+            }
+            fn pending_vector_epoch(&self) -> Option<u64> {
+                Some(self.epoch.load(Ordering::Acquire))
+            }
+            fn acknowledge(&mut self, _: u8) {}
+            fn next_deadline_ns(&self) -> Option<u64> {
+                None
+            }
+        }
+        let epoch = Arc::new(AtomicU64::new(0));
+        let polls = Arc::new(AtomicU64::new(0));
+        let mut source = Source {
+            epoch: epoch.clone(),
+            polls: polls.clone(),
+            vector: std::cell::Cell::new(None),
+            race: std::cell::Cell::new(true),
+        };
+        let accesses = AtomicU64::new(0);
+        let mut counters = IrqCounters::default();
+        let mut hook = IrqBoundaryHook {
+            source: &mut source,
+            counters: &mut counters,
+            delivered_mirror: None,
+            boundary_flags: 0,
+            device_accesses: Some(&accesses),
+            polled: None,
+            cr8: None,
+        };
+        let mut state = od_isa::LongModeState::default();
+        state.rflags = 0x202;
+        state.sti_shadow = Some(od_isa::StiShadow::Clear);
+        let poll = crate::paged_memory_adapter::poll_pending_irq;
+        assert_eq!(poll(&mut hook, &state), None);
+        assert_eq!(poll(&mut hook, &state), Some(0x51));
+        assert_eq!(poll(&mut hook, &state), Some(0x51));
+        assert_eq!(polls.load(Ordering::Relaxed), 2);
+        state.rflags = 2;
+        assert_eq!(poll(&mut hook, &state), None);
+        assert_eq!(poll(&mut hook, &state), None);
+        assert_eq!(hook.counters.irq_refused_masked, 2);
+        state.rflags = 0x202;
+        state.sti_shadow = None;
+        assert_eq!(poll(&mut hook, &state), None);
+        assert_eq!(hook.counters.irq_refused_shadow, 1);
+        accesses.fetch_add(1, Ordering::Relaxed);
+        poll(&mut hook, &state);
+        assert_eq!(polls.load(Ordering::Relaxed), 3);
+        epoch.fetch_add(1, Ordering::Release);
+        poll(&mut hook, &state);
+        assert_eq!(polls.load(Ordering::Relaxed), 4);
+    }
+    #[test]
+    fn asynchronous_source_without_epoch_is_never_cached() {
+        struct Source(std::sync::Arc<std::sync::atomic::AtomicU64>);
+        impl BoardIrqSource for Source {
+            fn pending_vector(&self) -> Option<u8> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                None
+            }
+            fn acknowledge(&mut self, _: u8) {}
+            fn next_deadline_ns(&self) -> Option<u64> {
+                None
+            }
+        }
+        let polls = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut source = Source(polls.clone());
+        let accesses = std::sync::atomic::AtomicU64::new(0);
+        let mut counters = IrqCounters::default();
+        let mut hook = IrqBoundaryHook {
+            source: &mut source,
+            counters: &mut counters,
+            delivered_mirror: None,
+            boundary_flags: 0,
+            device_accesses: Some(&accesses),
+            polled: None,
+            cr8: None,
+        };
+        let state = od_isa::LongModeState::default();
+        for _ in 0..3 {
+            assert_eq!(
+                crate::paged_memory_adapter::poll_pending_irq(&mut hook, &state),
+                None
+            );
+        }
+        assert_eq!(polls.load(std::sync::atomic::Ordering::Relaxed), 3);
+        assert_eq!(hook.polled, None);
     }
 }

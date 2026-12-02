@@ -142,6 +142,7 @@ pub(crate) fn run_windows_vcpu_quantum(
         fetch_cache,
         native_stop,
         kick_peer,
+        irq_epoch,
         ..
     } = call;
     let cells = LinuxVcpuCells::from_vcpu(vcpu);
@@ -182,6 +183,7 @@ pub(crate) fn run_windows_vcpu_quantum(
         Some(&cr8_link),
         turbo,
         cr0_journal,
+        irq_epoch,
         |mut report, vcpu| {
             *cpl3_retired += report.cpu.cpl3_retired;
             observations.exceptions += report.cpu.delivered_exceptions;
@@ -314,6 +316,7 @@ pub(crate) fn run_windows_interleaved_with_hook(
                     deadline_cut: false,
                     consecutive_faults: &mut consecutive_faults[cpu],
                     stop,
+                    irq_epoch: None,
                     native_stop: None,
                     kick_peer: None,
                     machine_stop: &mut machine_stop,
@@ -535,6 +538,25 @@ mod tests {
     }
 
     fn run_ap(board: &mut crate::LoadedFirmwareBoard, budget: u64, expect_turbo: bool) -> Executed {
+        run_ap_with_epoch(board, budget, expect_turbo, None)
+    }
+
+    fn run_ap_with_epoch(
+        board: &mut crate::LoadedFirmwareBoard,
+        budget: u64,
+        expect_turbo: bool,
+        epoch: Option<&std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    ) -> Executed {
+        run_ap_with_stop(board, budget, expect_turbo, epoch, &mut || false)
+    }
+
+    fn run_ap_with_stop(
+        board: &mut crate::LoadedFirmwareBoard,
+        budget: u64,
+        expect_turbo: bool,
+        epoch: Option<&std::sync::Arc<std::sync::atomic::AtomicU64>>,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Executed {
         board.set_execution_mode(ExecutionMode::Parallel);
         let parts = board.thread_parts().unwrap();
         let ThreadParts {
@@ -579,7 +601,6 @@ mod tests {
         let mut source = crate::irq_source::NoIrqSource;
         let gate = TestGate;
         let mut faults = 0;
-        let mut stop = || false;
         let mut machine_stop: Option<MachineStopReason> = None;
         let mut guest_exit = false;
         let executed = run_windows_vcpu_quantum(
@@ -594,7 +615,8 @@ mod tests {
                 budget,
                 deadline_cut: false,
                 consecutive_faults: &mut faults,
-                stop: &mut stop,
+                stop,
+                irq_epoch: epoch,
                 native_stop: None,
                 kick_peer: None,
                 machine_stop: &mut machine_stop,
@@ -666,6 +688,85 @@ mod tests {
             return None;
         }
         Some(board)
+    }
+
+    #[test]
+    fn warm_ap_quantum_delivers_peer_ipi_through_idt() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let mut code = fixture::enable_lapic();
+        code.extend([0x90; 32]);
+        code.push(0xf4);
+        let Some(mut board) = parallel_ap_board(&code) else {
+            return;
+        };
+        fixture::system(&mut board, false);
+        board.vcpu_mut(1).unwrap().state.idtr = Some(od_isa::state::Idtr {
+            base: fixture::IDT_AT,
+            limit: 0xfff,
+        });
+        let sender = board.local_apic_of(0).unwrap();
+        sender.set_global_enabled(true).unwrap();
+        let epoch = std::sync::Arc::new(AtomicU64::new(0));
+        let published = epoch.clone();
+        sender.set_wake_sink(Some(std::sync::Arc::new(move |cpu| {
+            if cpu == 1 {
+                published.fetch_add(1, Ordering::Release);
+            }
+        })));
+        let mut checks = 0;
+        let mut inject = || {
+            checks += 1;
+            if checks == 12 {
+                sender.write_icr(0, 1, u32::from(fixture::TO_AP)).unwrap();
+            }
+            false
+        };
+        let result = run_ap_with_stop(&mut board, 100, false, Some(&epoch), &mut inject);
+        assert!(checks >= 12);
+        assert!(result.retired > 12);
+        assert_eq!(fixture::dword(&mut board, fixture::COUNTER_1), 1);
+        let target = board.local_apic_of(1).unwrap();
+        assert_eq!(target.vector_state(fixture::TO_AP), (false, false));
+        sender.set_wake_sink(None);
+    }
+
+    #[cfg(feature = "lock-wait-metrics")]
+    #[test]
+    fn ap_quantum_skips_quiet_apic_locks_and_stops_on_timer_mmio() {
+        let epoch = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let code = vec![0x90; 128];
+        let Some(mut short) = parallel_ap_board(&code) else {
+            return;
+        };
+        let Some(mut long) = parallel_ap_board(&code) else {
+            return;
+        };
+        let short_apic = short.local_apic_of(1).unwrap();
+        let long_apic = long.local_apic_of(1).unwrap();
+        let short_before = short_apic.0.metrics().acquisition_count;
+        let short_run = run_ap_with_epoch(&mut short, 10, false, Some(&epoch));
+        let short_locks = short_apic.0.metrics().acquisition_count - short_before;
+        let long_before = long_apic.0.metrics().acquisition_count;
+        let long_run = run_ap_with_epoch(&mut long, 100, false, Some(&epoch));
+        let long_locks = long_apic.0.metrics().acquisition_count - long_before;
+        assert_eq!((short_run.retired, long_run.retired), (10, 100));
+        assert_eq!(
+            long_locks, short_locks,
+            "quiet instructions must not add APIC locks"
+        );
+
+        let mut code = fixture::enable_lapic();
+        code.extend(fixture::mov_eax(0x40));
+        code.extend(fixture::store_eax(0x320));
+        code.push(0xf4);
+        let Some(mut board) = parallel_ap_board(&code) else {
+            unreachable!()
+        };
+        assert_eq!(
+            run_ap_with_epoch(&mut board, 100, false, Some(&epoch)).retired,
+            5
+        );
+        assert_eq!(board.local_apic_of(1).unwrap().timer_vector(), Some(0x40));
     }
 
     #[test]
@@ -900,6 +1001,7 @@ mod tests {
                     deadline_cut: false,
                     consecutive_faults: &mut consecutive_faults,
                     stop: &mut stop,
+                    irq_epoch: None,
                     native_stop: None,
                     kick_peer: None,
                     machine_stop: &mut machine_stop,

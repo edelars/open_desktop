@@ -142,7 +142,8 @@ pub(crate) struct PendingStartup {
 }
 
 /// The wake sink of the vCPU threads (S6-34): called with the index of a Local APIC every time a
-/// request is posted to it (a Fixed or timer vector in IRR, an INIT, a SIPI, an NMI), so that the
+/// request is posted to it (a Fixed or timer vector in IRR, an INIT, a SIPI, an NMI), or its
+/// global-enable state changes, so that the
 /// thread of that vCPU, if it sleeps (`HLT`, waiting for SIPI), looks at its APIC again. It is
 /// called under the APIC lock and must take no lock of its own that is above the APIC (the sink of
 /// the thread runner sets an atomic flag and unparks a thread: nothing else). `None` in the
@@ -548,6 +549,9 @@ impl PairState {
                 apic.local = State::default();
             }
             self.cpus[cpu].local.global_enabled = enabled;
+            // IA32_APIC_BASE writes bypass the bus counter. Publish this eligibility
+            // change through the same wake path as a queued interrupt.
+            self.wake.notify(cpu);
         }
         Ok(())
     }

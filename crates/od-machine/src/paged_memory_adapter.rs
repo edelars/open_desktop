@@ -2805,7 +2805,7 @@ pub(crate) enum LoopBus<'a> {
 }
 
 impl LoopBus<'_> {
-    fn machine(&self) -> &MachineBus {
+    pub(crate) fn machine(&self) -> &MachineBus {
         match self {
             Self::Exclusive(bus) => bus,
             Self::Shared(bus) => bus,
@@ -4841,9 +4841,9 @@ pub(crate) fn deliver_pending_irq(
 /// a call that resumes a partial REP delivers nothing (`true`: hold back).
 #[cold]
 #[inline(never)]
-fn boundary_flags_hold_back(hook: &mut IrqBoundaryHook<'_>) -> bool {
+fn boundary_flags_hold_back(hook: &mut IrqBoundaryHook<'_>, epoch: Option<u64>) -> bool {
     if let Some(link) = hook.cr8
-        && link.sync(hook.device_accesses)
+        && link.sync(hook.device_accesses, epoch)
     {
         hook.polled = None;
     }
@@ -4862,32 +4862,35 @@ pub(crate) fn poll_pending_irq(
 ) -> Option<u8> {
     // One test for the rare flags (a partial REP, the CR8 link of S7-32): a hook with neither
     // runs the same checks per boundary as before S7-32.
-    if hook.boundary_flags != 0 && boundary_flags_hold_back(hook) {
+    // A single token covers both TPR readback and the pending-vector answer.
+    let epoch = hook.source.pending_vector_epoch();
+    if hook.boundary_flags != 0 && boundary_flags_hold_back(hook, epoch) {
         return None;
     }
     // PERF-05: a source that is stable between device accesses is asked again only when a guest
     // access reached a device since the last question or a vector was delivered. The checks below
     // (IF, STI shadow, the refusal counters, the delivery) run at every boundary on the saved answer.
-    let reuse = match (hook.polled, hook.device_accesses) {
-        (Some(polled), Some(counter))
-            if hook.source.stable_between_device_accesses()
-                && counter.load(std::sync::atomic::Ordering::Relaxed) == polled.device_accesses =>
+    // Sample before the APIC question: an event queued while it is being answered
+    // must cause a miss at the next boundary, rather than stamping a stale answer.
+    let accesses = hook
+        .device_accesses
+        .map(|counter| counter.load(std::sync::atomic::Ordering::Relaxed));
+    let cacheable = epoch.is_some() || hook.source.stable_between_device_accesses();
+    let answer = match (hook.polled, accesses) {
+        (Some(polled), Some(accesses))
+            if cacheable && polled.device_accesses == accesses && polled.epoch == epoch =>
         {
-            Some(polled.vector)
+            polled.vector
         }
-        _ => None,
-    };
-    let answer = match reuse {
-        Some(answer) => answer,
-        None => {
-            let device_accesses = hook
-                .device_accesses
-                .map(|counter| counter.load(std::sync::atomic::Ordering::Relaxed));
+        _ => {
             let answer = hook.source.pending_vector();
-            hook.polled = device_accesses.map(|device_accesses| PolledVector {
-                vector: answer,
-                device_accesses,
-            });
+            hook.polled = accesses
+                .filter(|_| cacheable)
+                .map(|device_accesses| PolledVector {
+                    vector: answer,
+                    device_accesses,
+                    epoch,
+                });
             answer
         }
     };

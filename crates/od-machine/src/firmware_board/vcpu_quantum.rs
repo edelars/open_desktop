@@ -128,6 +128,10 @@ impl BoardIrqSource for ApplicationProcessorSource<'_> {
         self.lapic.acknowledge(vector);
     }
 
+    fn pending_vector_epoch(&self) -> Option<u64> {
+        self.lapic.pending_vector_epoch()
+    }
+
     fn next_deadline_ns(&self) -> Option<u64> {
         min_deadline(
             self.lapic.next_deadline_ns(),
@@ -173,6 +177,7 @@ struct QuantumEnv<'a> {
     check_acpi_stop: bool,
     stop_after_mmio: bool,
     stop_on_pit_write: bool,
+    irq_epoch: Option<&'a std::sync::Arc<std::sync::atomic::AtomicU64>>,
 }
 
 /// What a vCPU has to have before a quantum can run (checked before anything changes).
@@ -221,6 +226,7 @@ fn quantum_loop(
         check_acpi_stop,
         stop_after_mmio,
         stop_on_pit_write,
+        irq_epoch,
     } = env;
     // CR2 is a cell of the vCPU between calls and the state's during the call (S4-38L5c).
     let prior_cr2 = vcpu.state.cr2;
@@ -229,6 +235,11 @@ fn quantum_loop(
 
     let timer_writes = lapic.timer_register_writes();
     let mut own = LapicIrqSource::new(lapic.clone()).with_pit_write_boundary(stop_on_pit_write);
+    if cpu != BOOT_VCPU_INDEX
+        && let Some(epoch) = irq_epoch
+    {
+        own = own.with_epoch(epoch.clone());
+    }
     let mut boot_source;
     let mut ap_source;
     let source: &mut dyn BoardIrqSource = if cpu == BOOT_VCPU_INDEX {
@@ -261,11 +272,27 @@ fn quantum_loop(
             clock.snapshot().tsc().wrapping_add(guest_tsc_offset)
         }
     });
+    let cache_ap_boundary = cpu != BOOT_VCPU_INDEX && irq_epoch.is_some();
+    let device_accesses = cache_ap_boundary.then(|| bus.machine().device_access_counter());
+    // Timer register writes by this vCPU go through the bus; the first stop check
+    // still reads the APIC. Later checks can skip it until a device access occurs.
+    let timer_devices_seen = Cell::new(None);
     let mut stop_without_turbo = || {
         stop()
             || rdtsc_read.get()
             || uart.holding_occupied()
-            || lapic.timer_register_writes() != timer_writes
+            || {
+                if let Some(counter) = &device_accesses {
+                    let current = counter.load(std::sync::atomic::Ordering::Relaxed);
+                    if timer_devices_seen.replace(Some(current)) == Some(current) {
+                        false
+                    } else {
+                        lapic.timer_register_writes() != timer_writes
+                    }
+                } else {
+                    lapic.timer_register_writes() != timer_writes
+                }
+            }
             || acpi_pm
                 .as_ref()
                 .is_some_and(|pm| pm.quantum_boundary_pending(check_acpi_stop))
@@ -276,7 +303,7 @@ fn quantum_loop(
         delivered_mirror: None,
         counters: &mut counters,
         boundary_flags: crate::irq_source::boundary_flags(skip_first_boundary, cr8),
-        device_accesses: None,
+        device_accesses: device_accesses.as_deref(),
         polled: None,
         cr8,
     });
@@ -494,6 +521,7 @@ impl LoadedFirmwareBoard {
                 check_acpi_stop: linux,
                 stop_after_mmio: service_nvme,
                 stop_on_pit_write: linux,
+                irq_epoch: None,
             },
             inputs,
             budget,
@@ -682,6 +710,7 @@ pub(crate) fn run_vcpu_set_quantum_shared(
         None,
         None,
         None,
+        None,
         |report, vcpu| quantum_result(report.cpu, cpu, vcpu, report.device_ns),
     )
 }
@@ -711,6 +740,7 @@ pub(crate) fn run_shared_set_quantum(
     cr8: Option<&crate::irq_source::Cr8TprLink<'_>>,
     mut turbo: Option<crate::turbo::TurboHook<'_>>,
     cr0_journal: Option<&crate::cr0_journal::Cr0Journal>,
+    irq_epoch: Option<&std::sync::Arc<std::sync::atomic::AtomicU64>>,
     report_result: impl FnOnce(
         SetQuantumReport,
         &Vcpu,
@@ -764,6 +794,7 @@ pub(crate) fn run_shared_set_quantum(
             check_acpi_stop: true,
             stop_after_mmio: nvme_pending.is_some(),
             stop_on_pit_write: env.stop_on_pit_write,
+            irq_epoch,
         },
         inputs,
         budget,

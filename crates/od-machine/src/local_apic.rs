@@ -329,7 +329,7 @@ impl LocalApicHandle {
     }
     /// Install (or with `None` remove) the wake sink of the vCPU threads (S6-34, see
     /// [`crate::apic_pair::WakeSink`]): called with the index of the Local APIC every time a
-    /// request is posted to it, under the APIC lock.
+    /// request is posted to it or its global-enable state changes, under the APIC lock.
     pub(crate) fn set_wake_sink(&self, sink: Option<std::sync::Arc<dyn Fn(usize) + Send + Sync>>) {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).wake = crate::apic_pair::WakeSink(sink);
     }

@@ -236,6 +236,7 @@ pub(crate) enum ParallelStopError {
 
 /// One kick cell: the flag the sleeping thread watches and the thread to unpark.
 struct KickCell {
+    irq_epoch: Arc<AtomicU64>,
     flag: AtomicBool,
     native_stop: Option<Arc<AtomicU8>>,
     thread: OnceLock<Thread>,
@@ -252,6 +253,7 @@ impl Kicks {
         Self {
             cells: (0..count)
                 .map(|cpu| KickCell {
+                    irq_epoch: Arc::new(AtomicU64::new(0)),
                     flag: AtomicBool::new(false),
                     native_stop: native_stops.as_ref().map(|stops| Arc::clone(&stops[cpu])),
                     thread: OnceLock::new(),
@@ -271,6 +273,14 @@ impl Kicks {
         if let Some(thread) = cell.thread.get() {
             thread.unpark();
         }
+    }
+
+    /// Called only after an APIC request is queued and before the wake.
+    fn kick_irq(&self, cpu: usize) {
+        self.cells[cpu]
+            .irq_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.kick(cpu);
     }
 
     fn kick_all(&self) {
@@ -401,6 +411,7 @@ pub(crate) struct QuantumCall<'a, 'b> {
     pub(crate) deadline_cut: bool,
     pub(crate) consecutive_faults: &'a mut u64,
     pub(crate) stop: &'a mut dyn FnMut() -> bool,
+    pub(crate) irq_epoch: Option<&'a Arc<AtomicU64>>,
     pub(crate) native_stop: Option<&'a AtomicU8>,
     pub(crate) kick_peer: Option<&'a (dyn Fn(usize) + Sync)>,
     /// A guest machine stop requested by the host quantum, published after its charge.
@@ -1413,6 +1424,7 @@ impl Worker<'_, '_, '_, '_> {
                 deadline_cut,
                 consecutive_faults,
                 stop,
+                irq_epoch: Some(&self.shared.kicks.cells[cpu].irq_epoch),
                 native_stop: self.shared.kicks.cells[cpu].native_stop.as_deref(),
                 kick_peer: Some(&kick_peer),
                 machine_stop: &mut machine_stop,
@@ -1867,7 +1879,7 @@ fn run_threads_inner<R>(
     }
     {
         let sink_kicks = Arc::clone(&kicks);
-        lapics[0].set_wake_sink(Some(Arc::new(move |cpu| sink_kicks.kick(cpu))));
+        lapics[0].set_wake_sink(Some(Arc::new(move |cpu| sink_kicks.kick_irq(cpu))));
     }
     let _ = shared.controller.set(thread::current());
     let result = thread::scope(|scope| {
@@ -3493,6 +3505,81 @@ mod tests {
 
     const WAIT: Duration = Duration::from_secs(60);
 
+    #[test]
+    fn irq_epoch_invalidates_warm_ap_cache_after_peer_ipi() {
+        use crate::irq_source::{Cr8TprLink, IrqBoundaryHook, IrqCounters, boundary_flags};
+        use crate::lapic_irq_source::LapicIrqSource;
+        use crate::paged_memory_adapter::poll_pending_irq;
+        let lapic = crate::LocalApic::with_cpus(2).unwrap();
+        let (a0, a1) = (lapic.handle_for(0).unwrap(), lapic.handle_for(1).unwrap());
+        a0.set_global_enabled(true).unwrap();
+        a1.set_global_enabled(true).unwrap();
+        a1.0.lock().unwrap().cpus[1].local.svr = 0x1ff;
+        let native = Arc::new(AtomicU8::new(0));
+        let kicks = Arc::new(Kicks::new(
+            Some(vec![Arc::new(AtomicU8::new(0)), native.clone()]),
+            2,
+        ));
+        let wake = kicks.clone();
+        a0.set_wake_sink(Some(Arc::new(move |cpu| wake.kick_irq(cpu))));
+        let mut source =
+            LapicIrqSource::new(a1.clone()).with_epoch(kicks.cells[1].irq_epoch.clone());
+        let cell = std::cell::Cell::new(0);
+        let link = Cr8TprLink::new(&cell, a1.clone());
+        let accesses = AtomicU64::new(0);
+        let mut counters = IrqCounters::default();
+        let mut hook = IrqBoundaryHook {
+            source: &mut source,
+            counters: &mut counters,
+            delivered_mirror: None,
+            boundary_flags: boundary_flags(false, Some(&link)),
+            device_accesses: Some(&accesses),
+            polled: None,
+            cr8: Some(&link),
+        };
+        let mut state = od_isa::LongModeState::default();
+        state.rflags = 0x202;
+        state.sti_shadow = Some(od_isa::StiShadow::Clear);
+        assert_eq!(poll_pending_irq(&mut hook, &state), None);
+        #[cfg(feature = "lock-wait-metrics")]
+        let before = a1.0.metrics().acquisition_count;
+        for _ in 0..100 {
+            assert_eq!(poll_pending_irq(&mut hook, &state), None);
+        }
+        #[cfg(feature = "lock-wait-metrics")]
+        assert_eq!(
+            a1.0.metrics().acquisition_count,
+            before,
+            "warm boundaries must not lock APIC for TPR or vector"
+        );
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| a0.write_icr(0, 1, 0x51).unwrap())
+                .join()
+                .unwrap();
+        });
+        assert!(kicks.flag(1));
+        assert_eq!(native.load(SEQ), 1);
+        assert_eq!(poll_pending_irq(&mut hook, &state), Some(0x51));
+        cell.set(6);
+        assert_eq!(poll_pending_irq(&mut hook, &state), None);
+        assert_eq!(a1.tpr(), 0x60);
+        // IA32_APIC_BASE changes use this same path and do not touch the bus.
+        let epoch_before = kicks.cells[1]
+            .irq_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        a1.set_global_enabled(false).unwrap();
+        assert!(
+            kicks.cells[1]
+                .irq_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+                > epoch_before
+        );
+        assert_eq!(poll_pending_irq(&mut hook, &state), None);
+        assert_eq!(cell.get(), 0, "APIC disable reset TPR and must refresh CR8");
+        a0.set_wake_sink(None);
+    }
+
     /// The wake sink hears every request posted to a Local APIC (a Fixed vector from a device or
     /// an IPI, INIT, SIPI, NMI), with the index of the target, and nothing the vCPU does to itself
     /// by reading; a snapshot restore keeps it; with no sink nothing is called.
@@ -3731,7 +3818,13 @@ mod tests {
             let reached = control.wait_until(WAIT, || HELD_AT_SLEEP.load(SEQ));
             let posted = reached.then(|| {
                 // Put the vector behind the worker's last LAPIC look without publishing a kick.
-                let wake = lock(&apic.0).wake.0.clone();
+                let wake = apic
+                    .0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .wake
+                    .0
+                    .clone();
                 apic.set_wake_sink(None);
                 let posted = apic.request_fixed_edge(TO_AP);
                 apic.set_wake_sink(wake);

@@ -30,6 +30,7 @@ use crate::irq_source::BoardIrqSource;
 pub(crate) struct LapicIrqSource {
     lapic: LocalApicHandle,
     stop_on_pit_write: bool,
+    epoch: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl LapicIrqSource {
@@ -39,7 +40,18 @@ impl LapicIrqSource {
         Self {
             lapic,
             stop_on_pit_write: false,
+            epoch: None,
         }
+    }
+
+    /// Enable caching only when the scheduler publishes every asynchronous request.
+    #[allow(dead_code)]
+    pub(crate) fn with_epoch(
+        mut self,
+        epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    ) -> Self {
+        self.epoch = Some(epoch);
+        self
     }
 
     pub(crate) fn with_pit_write_boundary(mut self, enabled: bool) -> Self {
@@ -55,6 +67,12 @@ impl BoardIrqSource for LapicIrqSource {
 
     fn acknowledge(&mut self, vector: u8) {
         self.lapic.acknowledge_delivered_vector(vector);
+    }
+
+    fn pending_vector_epoch(&self) -> Option<u64> {
+        self.epoch
+            .as_ref()
+            .map(|epoch| epoch.load(std::sync::atomic::Ordering::Acquire))
     }
 
     fn next_deadline_ns(&self) -> Option<u64> {

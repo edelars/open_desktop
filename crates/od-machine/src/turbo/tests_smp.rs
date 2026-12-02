@@ -471,6 +471,7 @@ mod turbo_litmus {
             None,
             turbo,
             None,
+            None,
             |report, vcpu| quantum_result(report.cpu, cpu, vcpu, report.device_ns),
         )
     }
