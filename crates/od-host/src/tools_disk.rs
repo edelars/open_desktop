@@ -244,6 +244,18 @@ impl ToolsDiskSnapshot {
             .0;
         Ok(Self { bytes })
     }
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn registry_test_snapshot() -> Self {
+        Self {
+            bytes: vec![0; 512].into_boxed_slice(),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn byte_len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
     /// Transfers the exact verified bytes to a disabled controller.
     pub fn attach(self, handle: &NvmeHandle) -> Result<(), NvmeAttachError> {
         handle.attach_backend_read_only(Box::new(self))
