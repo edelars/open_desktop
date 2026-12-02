@@ -1102,7 +1102,7 @@ fn case_check_runs_against_both_memory_orders() {
 }
 
 #[test]
-fn relaxed_turbo_words_match_m1b_baselines() {
+fn relaxed_turbo_words_match_two_way_baselines() {
     fn signature(program: &[u8], sse: bool, explicit_relaxed: bool) -> (usize, u64) {
         let mut machine = Machine::new(0x2c);
         machine.code(CODE, program);
@@ -1136,8 +1136,9 @@ fn relaxed_turbo_words_match_m1b_baselines() {
         (words, hash)
     }
 
-    // FNV-1a over initialized AArch64 words, captured from pre-M1c HEAD 63ee40f. The blocks
-    // cover scalar memory, SSE memory, LOCK memory/CMPXCHG16B fallback, and a backward branch.
+    // FNV-1a over initialized AArch64 words. Compared with pre-M1c HEAD 63ee40f,
+    // the two-way lookup stub adds four words and changes the whole-arena hash.
+    // The blocks cover scalar, SSE, LOCK/CMPXCHG16B fallback, and a backward branch.
     let cases: [(&str, &[u8], bool, usize, u64); 4] = [
         (
             "scalar",
@@ -1149,8 +1150,8 @@ fn relaxed_turbo_words_match_m1b_baselines() {
                 0xf4,
             ],
             false,
-            148,
-            0xe24f_a0e7_fc8f_9a5d,
+            152,
+            0x3485_6e83_7fef_1e56,
         ),
         (
             "sse",
@@ -1161,8 +1162,8 @@ fn relaxed_turbo_words_match_m1b_baselines() {
                 0xf4,
             ],
             true,
-            128,
-            0x1907_2fcf_d302_2e46,
+            132,
+            0xb500_f896_8c52_3905,
         ),
         (
             "locked",
@@ -1174,15 +1175,15 @@ fn relaxed_turbo_words_match_m1b_baselines() {
                 0xf4,
             ],
             false,
-            148,
-            0xe907_32fe_e0c0_48e9,
+            152,
+            0x9e27_ff07_3079_ee1e,
         ),
         (
             "branch",
             &[0xb9, 0x02, 0x00, 0x00, 0x00, 0xff, 0xc9, 0x75, 0xfc, 0xf4],
             false,
-            104,
-            0x2c28_bb89_7cfd_68c7,
+            108,
+            0x596f_6a08_c233_5500,
         ),
     ];
     for (name, program, sse, expected_words, expected_hash) in cases {
@@ -1190,7 +1191,10 @@ fn relaxed_turbo_words_match_m1b_baselines() {
         let explicit = signature(program, sse, true);
         assert_eq!(default, explicit, "default order differs for {name}");
         assert_eq!(default.0, expected_words, "word count changed for {name}");
-        assert_eq!(default.1, expected_hash, "pre-M1c words changed for {name}");
+        assert_eq!(
+            default.1, expected_hash,
+            "two-way lookup words changed for {name}"
+        );
     }
 }
 
@@ -9207,4 +9211,97 @@ fn new_table_revokes_existing_writable_alias() {
     });
     assert_eq!(outcome.state.gpr[RAX as usize], 0x1111);
     assert_eq!(outcome.state.gpr[RCX as usize], 0x2222);
+}
+
+/// Two colliding blocks alternate through the generated dispatch stub. DMA must invalidate
+/// the second way, and a third colliding block must evict and later recompile safely.
+#[test]
+fn two_way_lookup_dispatch_eviction_and_dma() {
+    let addresses = [CODE, CODE + 0x2002, CODE + 0x4004];
+    let hash = |rip: u64| (rip ^ (rip >> 12)) as usize & (super::LOOKUP_SIZE - 1);
+    assert_eq!(hash(addresses[0]), hash(addresses[1]));
+    assert_eq!(hash(addresses[0]), hash(addresses[2]));
+    let block = |address: u64, target: u64, increment: u8| {
+        let mut bytes = vec![0x83, 0xc0, increment, 0xe9]; // add eax, imm8; jmp rel32
+        bytes.extend_from_slice(&((target as i64 - (address + 8) as i64) as i32).to_le_bytes());
+        bytes
+    };
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        let mut machine = Machine::new(73);
+        for (i, &address) in addresses.iter().enumerate() {
+            machine.code(
+                address,
+                &block(address, addresses[1 - (i % 2)], (i + 1) as u8),
+            );
+        }
+        let mut engine = Engine::fresh(&machine, order);
+        machine.state.gpr[RAX as usize] = 0;
+        run_turbo(&mut machine, engine.get(), 40);
+        assert_eq!(machine.state.gpr[RAX as usize], 30);
+        assert_eq!(engine.get().stats.lookups, 2);
+        assert_eq!(engine.get().lookup_index(addresses[1]).unwrap() % 2, 1);
+
+        put(
+            &machine.bus,
+            addresses[1],
+            &block(addresses[1], addresses[0], 5),
+        );
+        machine.state.rip = addresses[1];
+        machine.state.gpr[RAX as usize] = 0;
+        run_turbo(&mut machine, engine.get(), 4);
+        assert_eq!(machine.state.gpr[RAX as usize], 6);
+
+        machine.state.rip = addresses[2];
+        machine.state.gpr[RAX as usize] = 0;
+        run_turbo(&mut machine, engine.get(), 2);
+        assert_eq!(machine.state.gpr[RAX as usize], 3);
+        assert!(engine.get().lookup_index(addresses[2]).is_some());
+        assert!(engine.get().lookup_index(addresses[0]).is_none());
+        assert!(engine.get().lookup_index(addresses[1]).is_some());
+        machine.state.rip = addresses[0];
+        machine.state.gpr[RAX as usize] = 0;
+        run_turbo(&mut machine, engine.get(), 4);
+        assert_eq!(machine.state.gpr[RAX as usize], 6);
+    }
+}
+
+/// A resident second way follows both a leaf remap and a different CR3 context.
+#[test]
+fn two_way_lookup_leaf_remap_and_cr3() {
+    let a = CODE;
+    let b = CODE + 0x2002;
+    let inst = |value: u8| [0xb8, value, 0, 0, 0, 0xf4]; // mov eax, imm32; hlt
+    for order in [super::MemoryOrder::Relaxed, super::MemoryOrder::Tso] {
+        let mut machine = Machine::new(74);
+        machine.code(a, &inst(1));
+        machine.code(b, &inst(2));
+        put(&machine.bus, ALT + (b & 0xfff), &inst(7));
+        put(&machine.bus, ALT + 0x1000 + (b & 0xfff), &inst(9));
+        put_qword(&machine.bus, PT_B + (b >> 12) * 8, (ALT + 0x1000) | P | RW);
+        let mut engine = Engine::fresh(&machine, order);
+        for (rip, expected) in [(a, 1), (b, 2)] {
+            machine.state.rip = rip;
+            machine.state.activity = Some(CpuActivity::Running);
+            run_turbo(&mut machine, engine.get(), 2);
+            assert_eq!(machine.state.gpr[RAX as usize], expected);
+        }
+        assert_eq!(engine.get().lookup_index(b).unwrap() % 2, 1);
+        put_qword(&machine.bus, PT_A + (b >> 12) * 8, ALT | P | RW);
+        machine.state.rip = b;
+        machine.state.activity = Some(CpuActivity::Running);
+        run_turbo(&mut machine, engine.get(), 2);
+        assert_eq!(machine.state.gpr[RAX as usize], 7);
+        machine.cr3 = PML4_B;
+        machine.state.cr3 = Some(PML4_B);
+        machine.state.rip = b;
+        machine.state.activity = Some(CpuActivity::Running);
+        run_turbo(&mut machine, engine.get(), 2);
+        assert_eq!(machine.state.gpr[RAX as usize], 9);
+        machine.cr3 = PML4_A;
+        machine.state.cr3 = Some(PML4_A);
+        machine.state.rip = b;
+        machine.state.activity = Some(CpuActivity::Running);
+        run_turbo(&mut machine, engine.get(), 2);
+        assert_eq!(machine.state.gpr[RAX as usize], 7);
+    }
 }

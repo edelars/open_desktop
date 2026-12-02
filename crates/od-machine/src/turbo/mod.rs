@@ -68,6 +68,8 @@ pub(crate) const TLB_BITS: u32 = 10;
 pub(crate) const TLB_SIZE: usize = 1 << TLB_BITS;
 pub(crate) const LOOKUP_BITS: u32 = 13;
 pub(crate) const LOOKUP_SIZE: usize = 1 << LOOKUP_BITS;
+const LOOKUP_WAYS: usize = 2;
+const LOOKUP_ENTRIES: usize = LOOKUP_SIZE * LOOKUP_WAYS;
 pub(crate) const MAX_BLOCK: usize = 64;
 
 /// Exit reasons of generated code (x0 at `exit_common`).
@@ -159,6 +161,7 @@ struct Slot {
     lookup: Box<[LookupEntry]>,
     lookup_page: Box<[u64]>,
     lookup_leaf: Box<[u64]>,
+    lookup_victim: Box<[u8]>,
     stamp: u64,
 }
 
@@ -168,9 +171,10 @@ impl Slot {
             key: None,
             rtlb: vec![EMPTY_TLB; TLB_SIZE].into_boxed_slice(),
             wtlb: vec![EMPTY_TLB; TLB_SIZE].into_boxed_slice(),
-            lookup: vec![EMPTY_LOOKUP; LOOKUP_SIZE].into_boxed_slice(),
-            lookup_page: vec![u64::MAX; LOOKUP_SIZE].into_boxed_slice(),
-            lookup_leaf: vec![u64::MAX; LOOKUP_SIZE].into_boxed_slice(),
+            lookup: vec![EMPTY_LOOKUP; LOOKUP_ENTRIES].into_boxed_slice(),
+            lookup_page: vec![u64::MAX; LOOKUP_ENTRIES].into_boxed_slice(),
+            lookup_leaf: vec![u64::MAX; LOOKUP_ENTRIES].into_boxed_slice(),
+            lookup_victim: vec![0; LOOKUP_SIZE].into_boxed_slice(),
             stamp: 0,
         }
     }
@@ -876,6 +880,7 @@ pub(crate) struct TurboEngine {
     lookup_page: Box<[u64]>,
     /// The leaf table frame of each lookup entry's code translation.
     lookup_leaf: Box<[u64]>,
+    lookup_victim: Box<[u8]>,
     /// Inactive translation contexts.
     slots: Vec<Slot>,
     view: Box<TlbView>,
@@ -1117,7 +1122,7 @@ impl TurboEngine {
         let arena = CodeArena::new(arena)?;
         let mut rtlb = vec![EMPTY_TLB; TLB_SIZE].into_boxed_slice();
         let mut wtlb = vec![EMPTY_TLB; TLB_SIZE].into_boxed_slice();
-        let mut lookup = vec![EMPTY_LOOKUP; LOOKUP_SIZE].into_boxed_slice();
+        let mut lookup = vec![EMPTY_LOOKUP; LOOKUP_ENTRIES].into_boxed_slice();
         let ctx = Box::new(TurboCtx {
             budget: 0,
             nzcv: 0,
@@ -1171,8 +1176,9 @@ impl TurboEngine {
             rtlb,
             wtlb,
             lookup,
-            lookup_page: vec![u64::MAX; LOOKUP_SIZE].into_boxed_slice(),
-            lookup_leaf: vec![u64::MAX; LOOKUP_SIZE].into_boxed_slice(),
+            lookup_page: vec![u64::MAX; LOOKUP_ENTRIES].into_boxed_slice(),
+            lookup_leaf: vec![u64::MAX; LOOKUP_ENTRIES].into_boxed_slice(),
+            lookup_victim: vec![0; LOOKUP_SIZE].into_boxed_slice(),
             slots: (0..SLOTS).map(|_| Slot::new()).collect(),
             view: Box::new(TlbView {
                 rtlb: std::ptr::null(),
@@ -1264,8 +1270,14 @@ impl TurboEngine {
             let miss = asm.label();
             asm.emit(eor_reg_shift(true, 9, 0, 0, LSR, 12));
             asm.emit(and_imm(true, 9, 9, (LOOKUP_SIZE - 1) as u64).unwrap());
-            asm.emit(add_reg(true, 9, 28, 9, LSL, 4));
+            asm.emit(add_reg(true, 9, 28, 9, LSL, 5));
             asm.emit(ldp(10, 11, 9, 0));
+            asm.emit(eor_reg(true, 10, 10, 0));
+            let second = asm.label();
+            asm.cbnz_to(true, 10, second);
+            asm.emit(br(11));
+            asm.bind(second);
+            asm.emit(ldp(10, 11, 9, 16));
             asm.emit(eor_reg(true, 10, 10, 0));
             asm.cbnz_to(true, 10, miss);
             asm.emit(br(11));
@@ -1283,8 +1295,14 @@ impl TurboEngine {
             let miss = asm.label();
             asm.emit(eor_reg_shift(true, 9, 0, 0, LSR, 12));
             asm.emit(and_imm(true, 9, 9, (LOOKUP_SIZE - 1) as u64).unwrap());
-            asm.emit(add_reg(true, 9, 28, 9, LSL, 4));
+            asm.emit(add_reg(true, 9, 28, 9, LSL, 5));
             asm.emit(ldp(10, 11, 9, 0));
+            asm.emit(eor_reg(true, 10, 10, 0));
+            let second = asm.label();
+            asm.cbnz_to(true, 10, second);
+            asm.emit(br(11));
+            asm.bind(second);
+            asm.emit(ldp(10, 11, 9, 16));
             asm.emit(eor_reg(true, 10, 10, 0));
             asm.cbnz_to(true, 10, miss);
             asm.emit(br(11));
@@ -1799,6 +1817,7 @@ impl TurboEngine {
         std::mem::swap(&mut self.lookup, &mut slot.lookup);
         std::mem::swap(&mut self.lookup_page, &mut slot.lookup_page);
         std::mem::swap(&mut self.lookup_leaf, &mut slot.lookup_leaf);
+        std::mem::swap(&mut self.lookup_victim, &mut slot.lookup_victim);
         let previous = self.paging_key;
         self.paging_key = slot.key;
         slot.key = previous;
@@ -1810,8 +1829,25 @@ impl TurboEngine {
         self.sync_view();
     }
 
+    fn lookup_index(&self, rip: u64) -> Option<usize> {
+        let base = (((rip ^ (rip >> 12)) as usize) & (LOOKUP_SIZE - 1)) * LOOKUP_WAYS;
+        (base..base + LOOKUP_WAYS).find(|&index| self.lookup[index].rip == rip)
+    }
+
     fn install(&mut self, rip: u64, code: usize, page: u64) {
-        let index = ((rip ^ (rip >> 12)) as usize) & (LOOKUP_SIZE - 1);
+        let set = ((rip ^ (rip >> 12)) as usize) & (LOOKUP_SIZE - 1);
+        let base = set * LOOKUP_WAYS;
+        let ways = &self.lookup[base..base + LOOKUP_WAYS];
+        let way = ways
+            .iter()
+            .position(|entry| entry.rip == rip)
+            .or_else(|| ways.iter().position(|entry| entry.rip == EMPTY_LOOKUP_RIP))
+            .unwrap_or_else(|| {
+                let victim = self.lookup_victim[set] as usize;
+                self.lookup_victim[set] ^= 1;
+                victim
+            });
+        let index = base + way;
         self.lookup[index] = LookupEntry {
             rip,
             code: code as u64,
@@ -1833,11 +1869,12 @@ impl TurboEngine {
         if self.profile.is_none() {
             return;
         }
-        let index = ((rip ^ (rip >> 12)) as usize) & (LOOKUP_SIZE - 1);
-        let entry_rip = self.lookup[index].rip;
-        let collision = entry_rip != EMPTY_LOOKUP_RIP && entry_rip != rip;
+        let base = (((rip ^ (rip >> 12)) as usize) & (LOOKUP_SIZE - 1)) * LOOKUP_WAYS;
+        let ways = &self.lookup[base..base + LOOKUP_WAYS];
+        let same = ways.iter().any(|entry| entry.rip == rip);
+        let empty = !same && ways.iter().any(|entry| entry.rip == EMPTY_LOOKUP_RIP);
         if let Some(profile) = self.profile.as_deref_mut() {
-            profile.block_reinstall(collision, entry_rip == EMPTY_LOOKUP_RIP, interleaved_fast);
+            profile.block_reinstall(!same && !empty, empty, interleaved_fast);
         }
     }
 
@@ -1884,13 +1921,15 @@ impl TurboEngine {
 
     /// Drop the lookup entries (of every context) of the block `(rip, page)`.
     fn drop_lookup_of(&mut self, rip: u64, page: u64) {
-        let index = ((rip ^ (rip >> 12)) as usize) & (LOOKUP_SIZE - 1);
-        if self.lookup[index].rip == rip && self.lookup_page[index] == page {
-            self.lookup[index] = EMPTY_LOOKUP;
-        }
-        for slot in &mut self.slots {
-            if slot.lookup[index].rip == rip && slot.lookup_page[index] == page {
-                slot.lookup[index] = EMPTY_LOOKUP;
+        let base = (((rip ^ (rip >> 12)) as usize) & (LOOKUP_SIZE - 1)) * LOOKUP_WAYS;
+        for index in base..base + LOOKUP_WAYS {
+            if self.lookup[index].rip == rip && self.lookup_page[index] == page {
+                self.lookup[index] = EMPTY_LOOKUP;
+            }
+            for slot in &mut self.slots {
+                if slot.lookup[index].rip == rip && slot.lookup_page[index] == page {
+                    slot.lookup[index] = EMPTY_LOOKUP;
+                }
             }
         }
     }
@@ -2397,9 +2436,10 @@ impl TurboEngine {
             Some(_) => match refusal {
                 Some(refusal) => SlowReason::Refused(refusal),
                 None => {
-                    let index = ((rip ^ (rip >> 12)) as usize) & (LOOKUP_SIZE - 1);
-                    let entry = self.lookup[index];
-                    if entry.rip == rip && entry.code as usize == self.slow_stub {
+                    if self
+                        .lookup_index(rip)
+                        .is_some_and(|index| self.lookup[index].code as usize == self.slow_stub)
+                    {
                         // Admitted, yet the RIP has the slow stub: a page-crossing instruction
                         // without a block.
                         SlowReason::NoCode
@@ -2494,10 +2534,8 @@ impl TurboEngine {
                 break;
             }
             let rip = state.rip;
-            let index = ((rip ^ (rip >> 12)) as usize) & (LOOKUP_SIZE - 1);
-            let entry = self.lookup[index];
-            let code = if entry.rip == rip {
-                entry.code as usize
+            let code = if let Some(index) = self.lookup_index(rip) {
+                self.lookup[index].code as usize
             } else {
                 match self.code_for(env, rip) {
                     Some(code) => code,
@@ -2661,8 +2699,7 @@ impl TurboEngine {
         if exit == TurboExit::Slow {
             self.stats.slow_exits += 1;
             let rip = state.rip;
-            let index = ((rip ^ (rip >> 12)) as usize) & (LOOKUP_SIZE - 1);
-            let known_page = (self.lookup[index].rip == rip).then(|| self.lookup_page[index]);
+            let known_page = self.lookup_index(rip).map(|index| self.lookup_page[index]);
             self.slow_decode = if let Some(page) = known_page {
                 self.slow_insns
                     .get(&(rip, page))

@@ -1,0 +1,1559 @@
+{
+  "j2a-2way-k3200-20261202-a": {
+    "adapter_sha256": "b656e7d2b5facea3847e7bfd8117a8146763840f2e5b2088783069643cc28c71",
+    "argv_placeholders": {
+      "<OUT>": "unique per-run output directory",
+      "<ROOT>": "repository root; runner cwd",
+      "<RUNNER>": "base or new binary matching inputs_sha256"
+    },
+    "budget": 3200000000,
+    "fingerprint_normalization": "Recursive report JSON: drop exact key elapsed_seconds, replace occurrences of output directory in strings with <RUN_DIR>, sort keys and compact serialize before SHA256. Hash com1.bin and nvram.out byte-for-byte; include retired and runner exit code.",
+    "functional_fingerprint": {
+      "com1_sha256": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+      "nvram_sha256": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+      "report_sha256": "cef4c6a4f45bcb4ee7dbeabb1ebc64d8da6b126a226a3076b4139ebc35eb4fd2",
+      "retired": 3200000000,
+      "runner_exit_code": 5
+    },
+    "host": {
+      "machine": "arm64",
+      "nice": -5,
+      "platform": "macOS-26.7.1-arm64-arm-64bit-Mach-O",
+      "uid": 501
+    },
+    "host_guard_mode": "relaxed_host",
+    "host_guard_sha256": "abddff292b31828b278b315a49cba3317c01706c3ea2f694e4cdaf7bb51b1030",
+    "inputs_sha256": {
+      "base": "89afb68799599f8dd7abf0621a2f89a06e94eeed89379b818b16b15ab4661b09",
+      "esp": "0ed612b4a46cb2bc0ed406fd84e1a907f59dd826db8d323dc8a608ff842485b6",
+      "new": "c98bfddb953231a83db99ecda101c114d15e94d63ab7ac2d34bb2afa7b75a503",
+      "rom": "2ac8fca0019e31994802de231c5e6dc07fe6c15be920d8a9695351ec766196ee",
+      "seed": "f7b6171c32fd268f2b34b144f097967c1abb8b00e1cc3ae1ac7bc119f5d365fb"
+    },
+    "runner_argv_template": [
+      "/usr/bin/nice",
+      "-n",
+      "0",
+      "<RUNNER>",
+      "boot-firmware",
+      "--image",
+      "<ROOT>/work/cpu-core-perf/inputs/firmware.bin",
+      "--nvme-image",
+      "<ROOT>/work/cpu-core-perf/inputs/esp.raw",
+      "--budget",
+      "3200000000",
+      "--com1-out",
+      "<OUT>/com1.bin",
+      "--nvram-in",
+      "<ROOT>/work/cpu-core-perf/inputs/seed.nv",
+      "--nvram-out",
+      "<OUT>/nvram.out",
+      "--cpu-loop",
+      "unified",
+      "--turbo-stats"
+    ],
+    "runs": [
+      {
+        "adapter_nice": -5,
+        "fingerprint": {
+          "com1_sha256": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+          "nvram_sha256": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+          "report_sha256": "cef4c6a4f45bcb4ee7dbeabb1ebc64d8da6b126a226a3076b4139ebc35eb4fd2",
+          "retired": 3200000000,
+          "runner_exit_code": 5
+        },
+        "host_guard": {
+          "fseventsd": [
+            {
+              "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+              "cpu_percent": 72.9,
+              "pid": 325
+            }
+          ],
+          "load_1m": 4.14,
+          "load_average_raw": "{ 4.14 3.95 4.00 }",
+          "mode": "relaxed_host",
+          "observed_utc": "2026-12-02T14:23:49.870635+00:00"
+        },
+        "index": 1,
+        "raw_sha256": {
+          "com1.bin": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+          "nvram.out": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+          "report.json": "8e3e620866b291bd90a8e9e3eed97980a7624436def5f6b15f36ea7d3c88ce02",
+          "stderr.txt": "0002c8c14eef3f2d30125992a2801c2d52ff50122447475cd903ac972d05d895"
+        },
+        "runner_exit_code": 5,
+        "runner_nice": -5,
+        "side": "base",
+        "started_utc": "2026-12-02T14:23:49.871540+00:00",
+        "uid": 501,
+        "wall_seconds_monotonic": 3.446760667
+      },
+      {
+        "adapter_nice": -5,
+        "fingerprint": {
+          "com1_sha256": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+          "nvram_sha256": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+          "report_sha256": "cef4c6a4f45bcb4ee7dbeabb1ebc64d8da6b126a226a3076b4139ebc35eb4fd2",
+          "retired": 3200000000,
+          "runner_exit_code": 5
+        },
+        "host_guard": {
+          "fseventsd": [
+            {
+              "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+              "cpu_percent": 86.2,
+              "pid": 325
+            }
+          ],
+          "load_1m": 4.21,
+          "load_average_raw": "{ 4.21 3.97 4.01 }",
+          "mode": "relaxed_host",
+          "observed_utc": "2026-12-02T14:23:53.426881+00:00"
+        },
+        "index": 2,
+        "raw_sha256": {
+          "com1.bin": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+          "nvram.out": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+          "report.json": "838c5ee0de95ca0b4b6541e1582bb9f2e94e8e5ae0d78fc6ed25bb4fd3398537",
+          "stderr.txt": "0002c8c14eef3f2d30125992a2801c2d52ff50122447475cd903ac972d05d895"
+        },
+        "runner_exit_code": 5,
+        "runner_nice": -5,
+        "side": "base",
+        "started_utc": "2026-12-02T14:23:53.427384+00:00",
+        "uid": 501,
+        "wall_seconds_monotonic": 3.475944042
+      },
+      {
+        "adapter_nice": -5,
+        "fingerprint": {
+          "com1_sha256": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+          "nvram_sha256": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+          "report_sha256": "cef4c6a4f45bcb4ee7dbeabb1ebc64d8da6b126a226a3076b4139ebc35eb4fd2",
+          "retired": 3200000000,
+          "runner_exit_code": 5
+        },
+        "host_guard": {
+          "fseventsd": [
+            {
+              "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+              "cpu_percent": 87.1,
+              "pid": 325
+            }
+          ],
+          "load_1m": 4.19,
+          "load_average_raw": "{ 4.19 3.97 4.01 }",
+          "mode": "relaxed_host",
+          "observed_utc": "2026-12-02T14:23:57.015035+00:00"
+        },
+        "index": 3,
+        "raw_sha256": {
+          "com1.bin": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+          "nvram.out": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+          "report.json": "1590b45ce2839fb5e83e22f3bc60aaaf017dc8a05fe4c296ee4e895d87b35043",
+          "stderr.txt": "0002c8c14eef3f2d30125992a2801c2d52ff50122447475cd903ac972d05d895"
+        },
+        "runner_exit_code": 5,
+        "runner_nice": -5,
+        "side": "base",
+        "started_utc": "2026-12-02T14:23:57.015582+00:00",
+        "uid": 501,
+        "wall_seconds_monotonic": 3.474903209
+      },
+      {
+        "adapter_nice": -5,
+        "fingerprint": {
+          "com1_sha256": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+          "nvram_sha256": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+          "report_sha256": "cef4c6a4f45bcb4ee7dbeabb1ebc64d8da6b126a226a3076b4139ebc35eb4fd2",
+          "retired": 3200000000,
+          "runner_exit_code": 5
+        },
+        "host_guard": {
+          "fseventsd": [
+            {
+              "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+              "cpu_percent": 100.0,
+              "pid": 325
+            }
+          ],
+          "load_1m": 4.28,
+          "load_average_raw": "{ 4.28 4.11 4.06 }",
+          "mode": "relaxed_host",
+          "observed_utc": "2026-12-02T14:25:00.852584+00:00"
+        },
+        "index": 4,
+        "raw_sha256": {
+          "com1.bin": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+          "nvram.out": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+          "report.json": "c70b4bddb4e00de5f3bbbeb1f136bd078b4b940aa7170a87db7cde7111d80981",
+          "stderr.txt": "6986dee2f8e969518f1ea08ea5d59756addfc51f73c0ca43f1f98b7dbce463e6"
+        },
+        "runner_exit_code": 5,
+        "runner_nice": -5,
+        "side": "new",
+        "started_utc": "2026-12-02T14:25:00.853110+00:00",
+        "uid": 501,
+        "wall_seconds_monotonic": 3.174450833
+      },
+      {
+        "adapter_nice": -5,
+        "fingerprint": {
+          "com1_sha256": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+          "nvram_sha256": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+          "report_sha256": "cef4c6a4f45bcb4ee7dbeabb1ebc64d8da6b126a226a3076b4139ebc35eb4fd2",
+          "retired": 3200000000,
+          "runner_exit_code": 5
+        },
+        "host_guard": {
+          "fseventsd": [
+            {
+              "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+              "cpu_percent": 100.0,
+              "pid": 325
+            }
+          ],
+          "load_1m": 4.28,
+          "load_average_raw": "{ 4.28 4.11 4.06 }",
+          "mode": "relaxed_host",
+          "observed_utc": "2026-12-02T14:25:04.132254+00:00"
+        },
+        "index": 5,
+        "raw_sha256": {
+          "com1.bin": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+          "nvram.out": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+          "report.json": "64c465fa1c22489a7250ee641b20a05fe591568fd21ba370591368f46c20a29d",
+          "stderr.txt": "6986dee2f8e969518f1ea08ea5d59756addfc51f73c0ca43f1f98b7dbce463e6"
+        },
+        "runner_exit_code": 5,
+        "runner_nice": -5,
+        "side": "new",
+        "started_utc": "2026-12-02T14:25:04.132750+00:00",
+        "uid": 501,
+        "wall_seconds_monotonic": 3.204430333
+      },
+      {
+        "adapter_nice": -5,
+        "fingerprint": {
+          "com1_sha256": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+          "nvram_sha256": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+          "report_sha256": "cef4c6a4f45bcb4ee7dbeabb1ebc64d8da6b126a226a3076b4139ebc35eb4fd2",
+          "retired": 3200000000,
+          "runner_exit_code": 5
+        },
+        "host_guard": {
+          "fseventsd": [
+            {
+              "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+              "cpu_percent": 98.8,
+              "pid": 325
+            }
+          ],
+          "load_1m": 4.17,
+          "load_average_raw": "{ 4.17 4.09 4.05 }",
+          "mode": "relaxed_host",
+          "observed_utc": "2026-12-02T14:25:07.440709+00:00"
+        },
+        "index": 6,
+        "raw_sha256": {
+          "com1.bin": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+          "nvram.out": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+          "report.json": "d7701b40b9a662043917351482b2fa2e056e56db984e9d70de84ae3911ad5452",
+          "stderr.txt": "6986dee2f8e969518f1ea08ea5d59756addfc51f73c0ca43f1f98b7dbce463e6"
+        },
+        "runner_exit_code": 5,
+        "runner_nice": -5,
+        "side": "new",
+        "started_utc": "2026-12-02T14:25:07.441311+00:00",
+        "uid": 501,
+        "wall_seconds_monotonic": 3.2133495
+      },
+      {
+        "adapter_nice": -5,
+        "fingerprint": {
+          "com1_sha256": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+          "nvram_sha256": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+          "report_sha256": "cef4c6a4f45bcb4ee7dbeabb1ebc64d8da6b126a226a3076b4139ebc35eb4fd2",
+          "retired": 3200000000,
+          "runner_exit_code": 5
+        },
+        "host_guard": {
+          "fseventsd": [
+            {
+              "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+              "cpu_percent": 99.3,
+              "pid": 325
+            }
+          ],
+          "load_1m": 4.08,
+          "load_average_raw": "{ 4.08 4.07 4.04 }",
+          "mode": "relaxed_host",
+          "observed_utc": "2026-12-02T14:25:10.761092+00:00"
+        },
+        "index": 7,
+        "raw_sha256": {
+          "com1.bin": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+          "nvram.out": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+          "report.json": "8fc5435769cd254d16979231d7586898e202174abcf4830d59b32c8e0b5847b1",
+          "stderr.txt": "6986dee2f8e969518f1ea08ea5d59756addfc51f73c0ca43f1f98b7dbce463e6"
+        },
+        "runner_exit_code": 5,
+        "runner_nice": -5,
+        "side": "new",
+        "started_utc": "2026-12-02T14:25:10.761625+00:00",
+        "uid": 501,
+        "wall_seconds_monotonic": 3.200084125
+      },
+      {
+        "adapter_nice": -5,
+        "fingerprint": {
+          "com1_sha256": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+          "nvram_sha256": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+          "report_sha256": "cef4c6a4f45bcb4ee7dbeabb1ebc64d8da6b126a226a3076b4139ebc35eb4fd2",
+          "retired": 3200000000,
+          "runner_exit_code": 5
+        },
+        "host_guard": {
+          "fseventsd": [
+            {
+              "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+              "cpu_percent": 100.0,
+              "pid": 325
+            }
+          ],
+          "load_1m": 4.08,
+          "load_average_raw": "{ 4.08 4.07 4.04 }",
+          "mode": "relaxed_host",
+          "observed_utc": "2026-12-02T14:25:14.067667+00:00"
+        },
+        "index": 8,
+        "raw_sha256": {
+          "com1.bin": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+          "nvram.out": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+          "report.json": "d9ba2b078d34f65cd416330a2b42c8833713be1841a8ad8048bd6e2c7afc3a9a",
+          "stderr.txt": "6986dee2f8e969518f1ea08ea5d59756addfc51f73c0ca43f1f98b7dbce463e6"
+        },
+        "runner_exit_code": 5,
+        "runner_nice": -5,
+        "side": "new",
+        "started_utc": "2026-12-02T14:25:14.068150+00:00",
+        "uid": 501,
+        "wall_seconds_monotonic": 3.183650042
+      },
+      {
+        "adapter_nice": -5,
+        "fingerprint": {
+          "com1_sha256": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+          "nvram_sha256": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+          "report_sha256": "cef4c6a4f45bcb4ee7dbeabb1ebc64d8da6b126a226a3076b4139ebc35eb4fd2",
+          "retired": 3200000000,
+          "runner_exit_code": 5
+        },
+        "host_guard": {
+          "fseventsd": [
+            {
+              "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+              "cpu_percent": 99.7,
+              "pid": 325
+            }
+          ],
+          "load_1m": 3.99,
+          "load_average_raw": "{ 3.99 4.05 4.04 }",
+          "mode": "relaxed_host",
+          "observed_utc": "2026-12-02T14:25:17.356713+00:00"
+        },
+        "index": 9,
+        "raw_sha256": {
+          "com1.bin": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+          "nvram.out": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+          "report.json": "18e3055f5ae19b40b3d35f54725b52951792047ccb4933543100c021f7bc2442",
+          "stderr.txt": "6986dee2f8e969518f1ea08ea5d59756addfc51f73c0ca43f1f98b7dbce463e6"
+        },
+        "runner_exit_code": 5,
+        "runner_nice": -5,
+        "side": "new",
+        "started_utc": "2026-12-02T14:25:17.357251+00:00",
+        "uid": 501,
+        "wall_seconds_monotonic": 3.197128292
+      },
+      {
+        "adapter_nice": -5,
+        "fingerprint": {
+          "com1_sha256": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+          "nvram_sha256": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+          "report_sha256": "cef4c6a4f45bcb4ee7dbeabb1ebc64d8da6b126a226a3076b4139ebc35eb4fd2",
+          "retired": 3200000000,
+          "runner_exit_code": 5
+        },
+        "host_guard": {
+          "fseventsd": [
+            {
+              "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+              "cpu_percent": 100.0,
+              "pid": 325
+            }
+          ],
+          "load_1m": 3.92,
+          "load_average_raw": "{ 3.92 4.06 4.05 }",
+          "mode": "relaxed_host",
+          "observed_utc": "2026-12-02T14:25:50.781639+00:00"
+        },
+        "index": 10,
+        "raw_sha256": {
+          "com1.bin": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+          "nvram.out": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+          "report.json": "e89f0c9cda124917120c047366b053c93bf136a182541af9c190fe710a261ddd",
+          "stderr.txt": "0002c8c14eef3f2d30125992a2801c2d52ff50122447475cd903ac972d05d895"
+        },
+        "runner_exit_code": 5,
+        "runner_nice": -5,
+        "side": "base",
+        "started_utc": "2026-12-02T14:25:50.782146+00:00",
+        "uid": 501,
+        "wall_seconds_monotonic": 3.466701542
+      },
+      {
+        "adapter_nice": -5,
+        "fingerprint": {
+          "com1_sha256": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+          "nvram_sha256": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+          "report_sha256": "cef4c6a4f45bcb4ee7dbeabb1ebc64d8da6b126a226a3076b4139ebc35eb4fd2",
+          "retired": 3200000000,
+          "runner_exit_code": 5
+        },
+        "host_guard": {
+          "fseventsd": [
+            {
+              "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+              "cpu_percent": 193.6,
+              "pid": 325
+            }
+          ],
+          "load_1m": 3.51,
+          "load_average_raw": "{ 3.51 3.91 3.99 }",
+          "mode": "relaxed_host",
+          "observed_utc": "2026-12-02T14:26:54.607833+00:00"
+        },
+        "index": 11,
+        "raw_sha256": {
+          "com1.bin": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+          "nvram.out": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+          "report.json": "93fbac3132444d4ce54eab6b5d5773cf8f3fb961f020d51d568a1cb2653942a3",
+          "stderr.txt": "0002c8c14eef3f2d30125992a2801c2d52ff50122447475cd903ac972d05d895"
+        },
+        "runner_exit_code": 5,
+        "runner_nice": -5,
+        "side": "base",
+        "started_utc": "2026-12-02T14:26:54.608366+00:00",
+        "uid": 501,
+        "wall_seconds_monotonic": 3.402814583
+      },
+      {
+        "adapter_nice": -5,
+        "fingerprint": {
+          "com1_sha256": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+          "nvram_sha256": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+          "report_sha256": "cef4c6a4f45bcb4ee7dbeabb1ebc64d8da6b126a226a3076b4139ebc35eb4fd2",
+          "retired": 3200000000,
+          "runner_exit_code": 5
+        },
+        "host_guard": {
+          "fseventsd": [
+            {
+              "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+              "cpu_percent": 193.4,
+              "pid": 325
+            }
+          ],
+          "load_1m": 3.47,
+          "load_average_raw": "{ 3.47 3.90 3.98 }",
+          "mode": "relaxed_host",
+          "observed_utc": "2026-12-02T14:26:58.112869+00:00"
+        },
+        "index": 12,
+        "raw_sha256": {
+          "com1.bin": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+          "nvram.out": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+          "report.json": "d4b8c7dddcfb243936006feb2c4b0d23c363d0437c4b15ba55f0adbb7400cb4b",
+          "stderr.txt": "0002c8c14eef3f2d30125992a2801c2d52ff50122447475cd903ac972d05d895"
+        },
+        "runner_exit_code": 5,
+        "runner_nice": -5,
+        "side": "base",
+        "started_utc": "2026-12-02T14:26:58.113398+00:00",
+        "uid": 501,
+        "wall_seconds_monotonic": 3.440576916
+      }
+    ],
+    "series_sha256": "ebff768bf00b59eaaf5fba8c40e04390bd6591c4c65fe6d3c599d38d897b9bd7",
+    "status": "accepted_for_review",
+    "summary": {
+      "base": {
+        "max": 3.475944042,
+        "median": 3.4567311045,
+        "min": 3.402814583
+      },
+      "new": {
+        "max": 3.2133495,
+        "median": 3.1986062085,
+        "min": 3.174450833
+      }
+    }
+  },
+  "j2a-2way-n2-100m-20261202-a": {
+    "adapter_sha256": "6fad454a212fa6c2d4d4acc2bca0ecdf2f755af085770f198e4a4f32641f2e65",
+    "argv_placeholders": {
+      "<OUT>": "unique per-run output directory",
+      "<ROOT>": "repository root; runner cwd",
+      "<RUNNER>": "base or new binary matching inputs_sha256"
+    },
+    "budget": 100000000,
+    "fingerprint_normalization": "Recursive report JSON: replace occurrences of output directory in strings with <RUN_DIR>, retain all keys, sort keys and compact serialize before SHA256. Hash com1.txt, fb.raw, stop.json byte-for-byte; include turbo_singles.",
+    "functional_fingerprint": {
+      "com1_sha256": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+      "framebuffer_sha256": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+      "normalized_report_sha256": "134defd7d9a8d7b7bc5cef1f3e2eba79b416ec1502c2b50574394fcb2b6c3efa",
+      "stop_sha256": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b",
+      "turbo_singles": 83501059
+    },
+    "host": {
+      "machine": "arm64",
+      "nice": -5,
+      "platform": "macOS-26.7.1-arm64-arm-64bit-Mach-O",
+      "python": "3.15.2 (main, Oct 25 2026, 16:57:51) [Clang 21.0.0 (clang-2100.3.34.2)]",
+      "uid": 501,
+      "username": "senya"
+    },
+    "host_guard_mode": "relaxed_host",
+    "host_guard_sha256": "abddff292b31828b278b315a49cba3317c01706c3ea2f694e4cdaf7bb51b1030",
+    "inputs_sha256": {
+      "base_runner": "89afb68799599f8dd7abf0621a2f89a06e94eeed89379b818b16b15ab4661b09",
+      "disk": "5685466bd492f1e95066e6ad592251d1da2d425c4b532628337605dea753c1e3",
+      "new_runner": "c98bfddb953231a83db99ecda101c114d15e94d63ab7ac2d34bb2afa7b75a503",
+      "nvram": "f9da31b26b69d6146c028f4e259ca017be7797f05641efc601e71ad0d3521347",
+      "rom": "bad57870fc9dc94e76dc2dc8419b4ab593a49f5a945dc07bb78c105c3a82e985"
+    },
+    "runner_argv_template": [
+      "/usr/bin/nice",
+      "-n",
+      "0",
+      "<RUNNER>",
+      "boot-firmware",
+      "--image",
+      "<ROOT>/work/s7-32/smp/m1b/fw.bin",
+      "--com1-out",
+      "<OUT>/com1.txt",
+      "--disk",
+      "<ROOT>/work/s7-32/v/media-v.raw,ro",
+      "--cpu-loop",
+      "unified",
+      "--guest",
+      "windows",
+      "--ram-mib",
+      "4096",
+      "--nvme-pci",
+      "--nvram-in",
+      "<ROOT>/work/s7-32/sb-defaults.nv",
+      "--budget",
+      "100000000",
+      "--framebuffer-out",
+      "<OUT>/fb.raw",
+      "--stop-snapshot",
+      "<OUT>/stop.json",
+      "--device-errors",
+      "log",
+      "--cr0-log",
+      "64",
+      "--vcpus",
+      "2",
+      "--turbo-stats"
+    ],
+    "runs": [
+      {
+        "adapter_nice": -5,
+        "functional_fingerprint": {
+          "com1_sha256": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+          "framebuffer_sha256": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+          "normalized_report_sha256": "134defd7d9a8d7b7bc5cef1f3e2eba79b416ec1502c2b50574394fcb2b6c3efa",
+          "stop_sha256": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b",
+          "turbo_singles": 83501059
+        },
+        "host_guard": {
+          "fseventsd": [
+            {
+              "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+              "cpu_percent": 99.1,
+              "pid": 325
+            }
+          ],
+          "load_1m": 2.73,
+          "load_average_raw": "{ 2.73 3.47 3.80 }",
+          "mode": "relaxed_host",
+          "observed_utc": "2026-12-02T14:28:57.050700+00:00"
+        },
+        "ordinal": 1,
+        "raw_sha256": {
+          "com1.txt": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+          "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+          "report.json": "6efb8af2754d332916d8a19dd084799735fb7de8d70d0d39250598dddff9c43a",
+          "stderr.txt": "efc67edb999d4c997170b107614941d3f4eb790068cf74a1dfa9bf4272610477",
+          "stop.json": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b"
+        },
+        "runner_exit_code": 5,
+        "runner_nice": -5,
+        "side": "base",
+        "started_utc": "2026-12-02T14:28:57.052246+00:00",
+        "uid": 501,
+        "wall_seconds_monotonic": 46.367401208
+      },
+      {
+        "adapter_nice": -5,
+        "functional_fingerprint": {
+          "com1_sha256": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+          "framebuffer_sha256": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+          "normalized_report_sha256": "134defd7d9a8d7b7bc5cef1f3e2eba79b416ec1502c2b50574394fcb2b6c3efa",
+          "stop_sha256": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b",
+          "turbo_singles": 83501059
+        },
+        "host_guard": {
+          "fseventsd": [
+            {
+              "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+              "cpu_percent": 83.7,
+              "pid": 325
+            }
+          ],
+          "load_1m": 2.48,
+          "load_average_raw": "{ 2.48 3.23 3.67 }",
+          "mode": "relaxed_host",
+          "observed_utc": "2026-12-02T14:30:43.785876+00:00"
+        },
+        "ordinal": 2,
+        "raw_sha256": {
+          "com1.txt": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+          "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+          "report.json": "c0ef481de23beecffb3de32ec535acff5cce6ff0c4b2fbd7939d86e33a9620c3",
+          "stderr.txt": "f171a773b322d39ad17c0066ed75652d6f8ac3cf2ea003b8dd329c34325f8d70",
+          "stop.json": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b"
+        },
+        "runner_exit_code": 5,
+        "runner_nice": -5,
+        "side": "new",
+        "started_utc": "2026-12-02T14:30:43.786386+00:00",
+        "uid": 501,
+        "wall_seconds_monotonic": 47.419521083
+      },
+      {
+        "adapter_nice": -5,
+        "functional_fingerprint": {
+          "com1_sha256": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+          "framebuffer_sha256": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+          "normalized_report_sha256": "134defd7d9a8d7b7bc5cef1f3e2eba79b416ec1502c2b50574394fcb2b6c3efa",
+          "stop_sha256": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b",
+          "turbo_singles": 83501059
+        },
+        "host_guard": {
+          "fseventsd": [
+            {
+              "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+              "cpu_percent": 85.3,
+              "pid": 325
+            }
+          ],
+          "load_1m": 2.54,
+          "load_average_raw": "{ 2.54 3.09 3.56 }",
+          "mode": "relaxed_host",
+          "observed_utc": "2026-12-02T14:32:31.553943+00:00"
+        },
+        "ordinal": 3,
+        "raw_sha256": {
+          "com1.txt": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+          "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+          "report.json": "e0e41d48ef062238f61d41a685d1e68632ec9bf529a3139b681472242ebcd822",
+          "stderr.txt": "f171a773b322d39ad17c0066ed75652d6f8ac3cf2ea003b8dd329c34325f8d70",
+          "stop.json": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b"
+        },
+        "runner_exit_code": 5,
+        "runner_nice": -5,
+        "side": "new",
+        "started_utc": "2026-12-02T14:32:31.554487+00:00",
+        "uid": 501,
+        "wall_seconds_monotonic": 44.440128834
+      },
+      {
+        "adapter_nice": -5,
+        "functional_fingerprint": {
+          "com1_sha256": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+          "framebuffer_sha256": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+          "normalized_report_sha256": "134defd7d9a8d7b7bc5cef1f3e2eba79b416ec1502c2b50574394fcb2b6c3efa",
+          "stop_sha256": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b",
+          "turbo_singles": 83501059
+        },
+        "host_guard": {
+          "fseventsd": [
+            {
+              "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+              "cpu_percent": 85.6,
+              "pid": 325
+            }
+          ],
+          "load_1m": 2.54,
+          "load_average_raw": "{ 2.54 3.01 3.51 }",
+          "mode": "relaxed_host",
+          "observed_utc": "2026-12-02T14:33:16.100954+00:00"
+        },
+        "ordinal": 4,
+        "raw_sha256": {
+          "com1.txt": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+          "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+          "report.json": "d90e5c3f98701dbb7930832fb7cf331098529a685b0deedb01cbdbfcf7478811",
+          "stderr.txt": "efc67edb999d4c997170b107614941d3f4eb790068cf74a1dfa9bf4272610477",
+          "stop.json": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b"
+        },
+        "runner_exit_code": 5,
+        "runner_nice": -5,
+        "side": "base",
+        "started_utc": "2026-12-02T14:33:16.101423+00:00",
+        "uid": 501,
+        "wall_seconds_monotonic": 45.830032459
+      },
+      {
+        "adapter_nice": -5,
+        "functional_fingerprint": {
+          "com1_sha256": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+          "framebuffer_sha256": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+          "normalized_report_sha256": "134defd7d9a8d7b7bc5cef1f3e2eba79b416ec1502c2b50574394fcb2b6c3efa",
+          "stop_sha256": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b",
+          "turbo_singles": 83501059
+        },
+        "host_guard": {
+          "fseventsd": [
+            {
+              "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+              "cpu_percent": 89.6,
+              "pid": 325
+            }
+          ],
+          "load_1m": 2.82,
+          "load_average_raw": "{ 2.82 3.01 3.48 }",
+          "mode": "relaxed_host",
+          "observed_utc": "2026-12-02T14:34:02.039567+00:00"
+        },
+        "ordinal": 5,
+        "raw_sha256": {
+          "com1.txt": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+          "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+          "report.json": "741f94d20cc00ea786d8ba3f0c4972a4b93f6d6c1e061d5f41dd184fa0e70928",
+          "stderr.txt": "efc67edb999d4c997170b107614941d3f4eb790068cf74a1dfa9bf4272610477",
+          "stop.json": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b"
+        },
+        "runner_exit_code": 5,
+        "runner_nice": -5,
+        "side": "base",
+        "started_utc": "2026-12-02T14:34:02.040241+00:00",
+        "uid": 501,
+        "wall_seconds_monotonic": 46.620869125
+      },
+      {
+        "adapter_nice": -5,
+        "functional_fingerprint": {
+          "com1_sha256": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+          "framebuffer_sha256": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+          "normalized_report_sha256": "134defd7d9a8d7b7bc5cef1f3e2eba79b416ec1502c2b50574394fcb2b6c3efa",
+          "stop_sha256": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b",
+          "turbo_singles": 83501059
+        },
+        "host_guard": {
+          "fseventsd": [
+            {
+              "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+              "cpu_percent": 80.8,
+              "pid": 325
+            }
+          ],
+          "load_1m": 3.46,
+          "load_average_raw": "{ 3.46 3.13 3.50 }",
+          "mode": "relaxed_host",
+          "observed_utc": "2026-12-02T14:34:48.772336+00:00"
+        },
+        "ordinal": 6,
+        "raw_sha256": {
+          "com1.txt": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+          "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+          "report.json": "03c4a9e9182a21849f7471111d251ae9b31189e74601918a79a74bc2f2dda1a9",
+          "stderr.txt": "f171a773b322d39ad17c0066ed75652d6f8ac3cf2ea003b8dd329c34325f8d70",
+          "stop.json": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b"
+        },
+        "runner_exit_code": 5,
+        "runner_nice": -5,
+        "side": "new",
+        "started_utc": "2026-12-02T14:34:48.773261+00:00",
+        "uid": 501,
+        "wall_seconds_monotonic": 47.220057041
+      },
+      {
+        "adapter_nice": -5,
+        "functional_fingerprint": {
+          "com1_sha256": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+          "framebuffer_sha256": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+          "normalized_report_sha256": "134defd7d9a8d7b7bc5cef1f3e2eba79b416ec1502c2b50574394fcb2b6c3efa",
+          "stop_sha256": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b",
+          "turbo_singles": 83501059
+        },
+        "host_guard": {
+          "fseventsd": [
+            {
+              "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+              "cpu_percent": 86.5,
+              "pid": 325
+            }
+          ],
+          "load_1m": 3.27,
+          "load_average_raw": "{ 3.27 3.13 3.48 }",
+          "mode": "relaxed_host",
+          "observed_utc": "2026-12-02T14:35:36.099191+00:00"
+        },
+        "ordinal": 7,
+        "raw_sha256": {
+          "com1.txt": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+          "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+          "report.json": "e96e83d16e9619b718c2cfb220a9544f89d6796321ac974ae76fb837eb4be38f",
+          "stderr.txt": "f171a773b322d39ad17c0066ed75652d6f8ac3cf2ea003b8dd329c34325f8d70",
+          "stop.json": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b"
+        },
+        "runner_exit_code": 5,
+        "runner_nice": -5,
+        "side": "new",
+        "started_utc": "2026-12-02T14:35:36.099683+00:00",
+        "uid": 501,
+        "wall_seconds_monotonic": 44.722759875
+      },
+      {
+        "adapter_nice": -5,
+        "functional_fingerprint": {
+          "com1_sha256": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+          "framebuffer_sha256": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+          "normalized_report_sha256": "134defd7d9a8d7b7bc5cef1f3e2eba79b416ec1502c2b50574394fcb2b6c3efa",
+          "stop_sha256": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b",
+          "turbo_singles": 83501059
+        },
+        "host_guard": {
+          "fseventsd": [
+            {
+              "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+              "cpu_percent": 100.0,
+              "pid": 325
+            }
+          ],
+          "load_1m": 2.55,
+          "load_average_raw": "{ 2.55 2.96 3.38 }",
+          "mode": "relaxed_host",
+          "observed_utc": "2026-12-02T14:36:51.058366+00:00"
+        },
+        "ordinal": 8,
+        "raw_sha256": {
+          "com1.txt": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+          "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+          "report.json": "03cda8db12350c631593a9b28c9b67d45e09bf7baa7d9777d0afed73b09fe5b6",
+          "stderr.txt": "efc67edb999d4c997170b107614941d3f4eb790068cf74a1dfa9bf4272610477",
+          "stop.json": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b"
+        },
+        "runner_exit_code": 5,
+        "runner_nice": -5,
+        "side": "base",
+        "started_utc": "2026-12-02T14:36:51.058889+00:00",
+        "uid": 501,
+        "wall_seconds_monotonic": 44.418334584
+      }
+    ],
+    "series_sha256": "c4512a1138684262f477c3a8de75efebbe4d8e40a5e59beadb7b20074aaf95df",
+    "status": "accepted_for_review",
+    "summary": {
+      "base": {
+        "max": 46.620869125,
+        "median": 46.0987168335,
+        "min": 44.418334584
+      },
+      "new": {
+        "max": 47.419521083,
+        "median": 45.971408458,
+        "min": 44.440128834
+      }
+    }
+  },
+  "j2a-2way-w48-20261202-a": {
+    "adapter_sha256": "fe8f7d1f5af12f16622b07c80b06d6b0b89b2546397c9ce9bd300c743bfdee18",
+    "argv_placeholders": {
+      "<OUT>": "unique per-run output directory",
+      "<ROOT>": "repository root; runner cwd",
+      "<RUNNER>": "base or new binary matching inputs_sha256"
+    },
+    "budget": 48000000000,
+    "fingerprint_normalization": "Recursive report JSON: replace occurrences of output directory in strings with <RUN_DIR>, retain all keys, sort keys and compact serialize before SHA256. Hash com1.txt, fb.raw, stop.json byte-for-byte.",
+    "functional_fingerprint": {
+      "com1.txt_sha256": "372f6329eb7498b3ae16dfc908c9106aeece6fb548c3079023257cc45dc732bd",
+      "fb.raw_sha256": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+      "report_sha256": "931da1c7aefd962bbaaa6165e147369cbdb2835c4f9f5646a00eaec1afca6eaf",
+      "stop.json_sha256": "e1cd771eed532fb618c143f05fd843926f49335a5f2614063065032cccd7978c"
+    },
+    "host": {
+      "machine": "arm64",
+      "nice": -5,
+      "platform": "macOS-26.7.1-arm64-arm-64bit-Mach-O",
+      "uid": 501
+    },
+    "host_guard_mode": "relaxed_host",
+    "host_guard_sha256": "abddff292b31828b278b315a49cba3317c01706c3ea2f694e4cdaf7bb51b1030",
+    "inputs_sha256": {
+      "base": "89afb68799599f8dd7abf0621a2f89a06e94eeed89379b818b16b15ab4661b09",
+      "disk": "5685466bd492f1e95066e6ad592251d1da2d425c4b532628337605dea753c1e3",
+      "new": "c98bfddb953231a83db99ecda101c114d15e94d63ab7ac2d34bb2afa7b75a503",
+      "nvram": "f9da31b26b69d6146c028f4e259ca017be7797f05641efc601e71ad0d3521347",
+      "rom": "2ac8fca0019e31994802de231c5e6dc07fe6c15be920d8a9695351ec766196ee"
+    },
+    "runner_argv_template": [
+      "/usr/bin/nice",
+      "-n",
+      "0",
+      "<RUNNER>",
+      "boot-firmware",
+      "--image",
+      "<ROOT>/work/s7-32/smp/base/fw.bin",
+      "--com1-out",
+      "<OUT>/com1.txt",
+      "--disk",
+      "work/s7-32/v/media-v.raw,ro",
+      "--cpu-loop",
+      "unified",
+      "--guest",
+      "windows",
+      "--ram-mib",
+      "4096",
+      "--nvme-pci",
+      "--nvram-in",
+      "work/s7-32/sb-defaults.nv",
+      "--budget",
+      "48000000000",
+      "--framebuffer-out",
+      "<OUT>/fb.raw",
+      "--stop-snapshot",
+      "<OUT>/stop.json",
+      "--peek",
+      "rip_module+f46be0:40",
+      "--peek",
+      "fffff78000000000:1024",
+      "--device-errors",
+      "log",
+      "--cr0-log",
+      "64",
+      "--turbo-stats"
+    ],
+    "runs": [
+      {
+        "adapter_nice": -5,
+        "functional_fingerprint": {
+          "com1.txt_sha256": "372f6329eb7498b3ae16dfc908c9106aeece6fb548c3079023257cc45dc732bd",
+          "fb.raw_sha256": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+          "report_sha256": "931da1c7aefd962bbaaa6165e147369cbdb2835c4f9f5646a00eaec1afca6eaf",
+          "stop.json_sha256": "e1cd771eed532fb618c143f05fd843926f49335a5f2614063065032cccd7978c"
+        },
+        "host_guard": {
+          "fseventsd": [
+            {
+              "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+              "cpu_percent": 98.0,
+              "pid": 325
+            }
+          ],
+          "load_1m": 2.49,
+          "load_average_raw": "{ 2.49 2.74 3.15 }",
+          "mode": "relaxed_host",
+          "observed_utc": "2026-12-02T14:43:10.169087+00:00"
+        },
+        "index": 1,
+        "raw_sha256": {
+          "com1.txt": "372f6329eb7498b3ae16dfc908c9106aeece6fb548c3079023257cc45dc732bd",
+          "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+          "report.json": "ee90f8f331e1d750589e17fa91de7c92e87df597ba4dfa997db2d3343b53d141",
+          "stderr.txt": "237fef18f8c0079dd7be851c87b7dc067baff240706e7e31db6141350cc97207",
+          "stop.json": "e1cd771eed532fb618c143f05fd843926f49335a5f2614063065032cccd7978c"
+        },
+        "runner_exit_code": 5,
+        "runner_nice": -5,
+        "side": "base",
+        "started_utc": "2026-12-02T14:43:10.169632+00:00",
+        "uid": 501,
+        "wall_seconds_monotonic": 79.432917083
+      },
+      {
+        "adapter_nice": -5,
+        "functional_fingerprint": {
+          "com1.txt_sha256": "372f6329eb7498b3ae16dfc908c9106aeece6fb548c3079023257cc45dc732bd",
+          "fb.raw_sha256": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+          "report_sha256": "931da1c7aefd962bbaaa6165e147369cbdb2835c4f9f5646a00eaec1afca6eaf",
+          "stop.json_sha256": "e1cd771eed532fb618c143f05fd843926f49335a5f2614063065032cccd7978c"
+        },
+        "host_guard": {
+          "fseventsd": [
+            {
+              "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+              "cpu_percent": 85.5,
+              "pid": 325
+            }
+          ],
+          "load_1m": 3.19,
+          "load_average_raw": "{ 3.19 2.91 3.16 }",
+          "mode": "relaxed_host",
+          "observed_utc": "2026-12-02T14:44:59.845348+00:00"
+        },
+        "index": 2,
+        "raw_sha256": {
+          "com1.txt": "372f6329eb7498b3ae16dfc908c9106aeece6fb548c3079023257cc45dc732bd",
+          "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+          "report.json": "13436c0bfc1fe0c8e6582598d1554eee9c1c80748d07691c687f4db0f3feabf2",
+          "stderr.txt": "28c01f4491843cce166cd759d63de7d898ebad76d8220abf4d2d308c78826d93",
+          "stop.json": "e1cd771eed532fb618c143f05fd843926f49335a5f2614063065032cccd7978c"
+        },
+        "runner_exit_code": 5,
+        "runner_nice": -5,
+        "side": "new",
+        "started_utc": "2026-12-02T14:44:59.845871+00:00",
+        "uid": 501,
+        "wall_seconds_monotonic": 78.613262041
+      },
+      {
+        "adapter_nice": -5,
+        "functional_fingerprint": {
+          "com1.txt_sha256": "372f6329eb7498b3ae16dfc908c9106aeece6fb548c3079023257cc45dc732bd",
+          "fb.raw_sha256": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+          "report_sha256": "931da1c7aefd962bbaaa6165e147369cbdb2835c4f9f5646a00eaec1afca6eaf",
+          "stop.json_sha256": "e1cd771eed532fb618c143f05fd843926f49335a5f2614063065032cccd7978c"
+        },
+        "host_guard": {
+          "fseventsd": [
+            {
+              "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+              "cpu_percent": 100.0,
+              "pid": 325
+            }
+          ],
+          "load_1m": 3.22,
+          "load_average_raw": "{ 3.22 3.09 3.18 }",
+          "mode": "relaxed_host",
+          "observed_utc": "2026-12-02T14:48:49.196546+00:00"
+        },
+        "index": 3,
+        "raw_sha256": {
+          "com1.txt": "372f6329eb7498b3ae16dfc908c9106aeece6fb548c3079023257cc45dc732bd",
+          "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+          "report.json": "bcbd897c708dabdd9b76ddeef2fcb9ec3d9359f2fb0820955fcb52a2ac30067a",
+          "stderr.txt": "28c01f4491843cce166cd759d63de7d898ebad76d8220abf4d2d308c78826d93",
+          "stop.json": "e1cd771eed532fb618c143f05fd843926f49335a5f2614063065032cccd7978c"
+        },
+        "runner_exit_code": 5,
+        "runner_nice": -5,
+        "side": "new",
+        "started_utc": "2026-12-02T14:48:49.197101+00:00",
+        "uid": 501,
+        "wall_seconds_monotonic": 74.988782584
+      },
+      {
+        "adapter_nice": -5,
+        "functional_fingerprint": {
+          "com1.txt_sha256": "372f6329eb7498b3ae16dfc908c9106aeece6fb548c3079023257cc45dc732bd",
+          "fb.raw_sha256": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+          "report_sha256": "931da1c7aefd962bbaaa6165e147369cbdb2835c4f9f5646a00eaec1afca6eaf",
+          "stop.json_sha256": "e1cd771eed532fb618c143f05fd843926f49335a5f2614063065032cccd7978c"
+        },
+        "host_guard": {
+          "fseventsd": [
+            {
+              "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+              "cpu_percent": 89.1,
+              "pid": 325
+            }
+          ],
+          "load_1m": 2.75,
+          "load_average_raw": "{ 2.75 2.96 3.12 }",
+          "mode": "relaxed_host",
+          "observed_utc": "2026-12-02T14:50:04.293025+00:00"
+        },
+        "index": 4,
+        "raw_sha256": {
+          "com1.txt": "372f6329eb7498b3ae16dfc908c9106aeece6fb548c3079023257cc45dc732bd",
+          "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+          "report.json": "d01834ac829b7049d3cd1cba239fe450db57d7b294c8ca0913ca41e278f5323c",
+          "stderr.txt": "237fef18f8c0079dd7be851c87b7dc067baff240706e7e31db6141350cc97207",
+          "stop.json": "e1cd771eed532fb618c143f05fd843926f49335a5f2614063065032cccd7978c"
+        },
+        "runner_exit_code": 5,
+        "runner_nice": -5,
+        "side": "base",
+        "started_utc": "2026-12-02T14:50:04.293670+00:00",
+        "uid": 501,
+        "wall_seconds_monotonic": 77.700800708
+      },
+      {
+        "adapter_nice": -5,
+        "functional_fingerprint": {
+          "com1.txt_sha256": "372f6329eb7498b3ae16dfc908c9106aeece6fb548c3079023257cc45dc732bd",
+          "fb.raw_sha256": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+          "report_sha256": "931da1c7aefd962bbaaa6165e147369cbdb2835c4f9f5646a00eaec1afca6eaf",
+          "stop.json_sha256": "e1cd771eed532fb618c143f05fd843926f49335a5f2614063065032cccd7978c"
+        },
+        "host_guard": {
+          "fseventsd": [
+            {
+              "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+              "cpu_percent": 87.6,
+              "pid": 325
+            }
+          ],
+          "load_1m": 3.38,
+          "load_average_raw": "{ 3.38 3.08 3.15 }",
+          "mode": "relaxed_host",
+          "observed_utc": "2026-12-02T14:51:22.096990+00:00"
+        },
+        "index": 5,
+        "raw_sha256": {
+          "com1.txt": "372f6329eb7498b3ae16dfc908c9106aeece6fb548c3079023257cc45dc732bd",
+          "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+          "report.json": "ef8e4bf0433d93a14daa2d560c2ca59077922f89c83a59bc01151316a0d3d0be",
+          "stderr.txt": "237fef18f8c0079dd7be851c87b7dc067baff240706e7e31db6141350cc97207",
+          "stop.json": "e1cd771eed532fb618c143f05fd843926f49335a5f2614063065032cccd7978c"
+        },
+        "runner_exit_code": 5,
+        "runner_nice": -5,
+        "side": "base",
+        "started_utc": "2026-12-02T14:51:22.097661+00:00",
+        "uid": 501,
+        "wall_seconds_monotonic": 78.075900167
+      },
+      {
+        "adapter_nice": -5,
+        "functional_fingerprint": {
+          "com1.txt_sha256": "372f6329eb7498b3ae16dfc908c9106aeece6fb548c3079023257cc45dc732bd",
+          "fb.raw_sha256": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+          "report_sha256": "931da1c7aefd962bbaaa6165e147369cbdb2835c4f9f5646a00eaec1afca6eaf",
+          "stop.json_sha256": "e1cd771eed532fb618c143f05fd843926f49335a5f2614063065032cccd7978c"
+        },
+        "host_guard": {
+          "fseventsd": [
+            {
+              "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+              "cpu_percent": 89.6,
+              "pid": 325
+            }
+          ],
+          "load_1m": 2.72,
+          "load_average_raw": "{ 2.72 2.94 3.09 }",
+          "mode": "relaxed_host",
+          "observed_utc": "2026-12-02T14:52:40.276965+00:00"
+        },
+        "index": 6,
+        "raw_sha256": {
+          "com1.txt": "372f6329eb7498b3ae16dfc908c9106aeece6fb548c3079023257cc45dc732bd",
+          "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+          "report.json": "2a9b4d5f734b77671250075ce95caf3b773ff75cc41668b393fbdfcd8737e627",
+          "stderr.txt": "28c01f4491843cce166cd759d63de7d898ebad76d8220abf4d2d308c78826d93",
+          "stop.json": "e1cd771eed532fb618c143f05fd843926f49335a5f2614063065032cccd7978c"
+        },
+        "runner_exit_code": 5,
+        "runner_nice": -5,
+        "side": "new",
+        "started_utc": "2026-12-02T14:52:40.277576+00:00",
+        "uid": 501,
+        "wall_seconds_monotonic": 75.872028625
+      }
+    ],
+    "series_sha256": "9ea77adf687567b43e2c4db626285b97585d40491907514995a87f92be543c6c",
+    "status": "accepted_for_review",
+    "summary": {
+      "base": {
+        "max": 79.432917083,
+        "median": 78.075900167,
+        "min": 77.700800708
+      },
+      "new": {
+        "max": 78.613262041,
+        "median": 75.872028625,
+        "min": 74.988782584
+      }
+    }
+  },
+  "j2a-wtlb-guard-k3200-20261202-a": {
+    "budget": 3200000000,
+    "functional_fingerprint": {
+      "com1_sha256": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+      "nvram_sha256": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+      "report_sha256": "cef4c6a4f45bcb4ee7dbeabb1ebc64d8da6b126a226a3076b4139ebc35eb4fd2",
+      "retired": 3200000000,
+      "runner_exit_code": 5
+    },
+    "host": {
+      "machine": "arm64",
+      "nice": -5,
+      "platform": "macOS-26.7.1-arm64-arm-64bit-Mach-O",
+      "uid": 501
+    },
+    "host_guard_mode": "relaxed_host",
+    "inputs_sha256": {
+      "base": "89afb68799599f8dd7abf0621a2f89a06e94eeed89379b818b16b15ab4661b09",
+      "esp": "0ed612b4a46cb2bc0ed406fd84e1a907f59dd826db8d323dc8a608ff842485b6",
+      "new": "3b0fa52d0a0fdadc8a4f5a0314dc67325cdb815ea61a4ab539f215812c666aad",
+      "rom": "2ac8fca0019e31994802de231c5e6dc07fe6c15be920d8a9695351ec766196ee",
+      "seed": "f7b6171c32fd268f2b34b144f097967c1abb8b00e1cc3ae1ac7bc119f5d365fb"
+    },
+    "runs": [
+      {
+        "adapter_nice": -5,
+        "fingerprint": {
+          "com1_sha256": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+          "nvram_sha256": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+          "report_sha256": "cef4c6a4f45bcb4ee7dbeabb1ebc64d8da6b126a226a3076b4139ebc35eb4fd2",
+          "retired": 3200000000,
+          "runner_exit_code": 5
+        },
+        "host_guard": {
+          "fseventsd": [
+            {
+              "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+              "cpu_percent": 100.0,
+              "pid": 325
+            }
+          ],
+          "load_1m": 3.21,
+          "load_average_raw": "{ 3.21 4.30 4.15 }",
+          "mode": "relaxed_host",
+          "observed_utc": "2026-12-02T14:19:09.426051+00:00"
+        },
+        "index": 1,
+        "raw_sha256": {
+          "com1.bin": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+          "nvram.out": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+          "report.json": "2bb1be5f68c14fe92de68680b072f200432fcc5bc4cfcc02f6933b43351e34ad",
+          "stderr.txt": "0002c8c14eef3f2d30125992a2801c2d52ff50122447475cd903ac972d05d895"
+        },
+        "runner_exit_code": 5,
+        "runner_nice": -5,
+        "side": "base",
+        "started_utc": "2026-12-02T14:19:09.426595+00:00",
+        "uid": 501,
+        "wall_seconds_monotonic": 3.435813
+      },
+      {
+        "adapter_nice": -5,
+        "fingerprint": {
+          "com1_sha256": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+          "nvram_sha256": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+          "report_sha256": "cef4c6a4f45bcb4ee7dbeabb1ebc64d8da6b126a226a3076b4139ebc35eb4fd2",
+          "retired": 3200000000,
+          "runner_exit_code": 5
+        },
+        "host_guard": {
+          "fseventsd": [
+            {
+              "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+              "cpu_percent": 99.3,
+              "pid": 325
+            }
+          ],
+          "load_1m": 3.19,
+          "load_average_raw": "{ 3.19 4.27 4.15 }",
+          "mode": "relaxed_host",
+          "observed_utc": "2026-12-02T14:19:12.962889+00:00"
+        },
+        "index": 2,
+        "raw_sha256": {
+          "com1.bin": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+          "nvram.out": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+          "report.json": "ca298c96bf3ed3a8ea5c560c2e12af2a68147efbf465bdc79633c4aa152179e5",
+          "stderr.txt": "0002c8c14eef3f2d30125992a2801c2d52ff50122447475cd903ac972d05d895"
+        },
+        "runner_exit_code": 5,
+        "runner_nice": -5,
+        "side": "new",
+        "started_utc": "2026-12-02T14:19:12.963402+00:00",
+        "uid": 501,
+        "wall_seconds_monotonic": 3.423552083
+      },
+      {
+        "adapter_nice": -5,
+        "fingerprint": {
+          "com1_sha256": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+          "nvram_sha256": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+          "report_sha256": "cef4c6a4f45bcb4ee7dbeabb1ebc64d8da6b126a226a3076b4139ebc35eb4fd2",
+          "retired": 3200000000,
+          "runner_exit_code": 5
+        },
+        "host_guard": {
+          "fseventsd": [
+            {
+              "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+              "cpu_percent": 99.7,
+              "pid": 325
+            }
+          ],
+          "load_1m": 3.17,
+          "load_average_raw": "{ 3.17 4.25 4.14 }",
+          "mode": "relaxed_host",
+          "observed_utc": "2026-12-02T14:19:16.485794+00:00"
+        },
+        "index": 3,
+        "raw_sha256": {
+          "com1.bin": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+          "nvram.out": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+          "report.json": "a2e5471e4571aa8dba5c88f1f936e3f2002412b4fd75665d9b6d4c65100780b1",
+          "stderr.txt": "0002c8c14eef3f2d30125992a2801c2d52ff50122447475cd903ac972d05d895"
+        },
+        "runner_exit_code": 5,
+        "runner_nice": -5,
+        "side": "new",
+        "started_utc": "2026-12-02T14:19:16.486272+00:00",
+        "uid": 501,
+        "wall_seconds_monotonic": 3.459783375
+      },
+      {
+        "adapter_nice": -5,
+        "fingerprint": {
+          "com1_sha256": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+          "nvram_sha256": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+          "report_sha256": "cef4c6a4f45bcb4ee7dbeabb1ebc64d8da6b126a226a3076b4139ebc35eb4fd2",
+          "retired": 3200000000,
+          "runner_exit_code": 5
+        },
+        "host_guard": {
+          "fseventsd": [
+            {
+              "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+              "cpu_percent": 99.6,
+              "pid": 325
+            }
+          ],
+          "load_1m": 3.16,
+          "load_average_raw": "{ 3.16 4.23 4.13 }",
+          "mode": "relaxed_host",
+          "observed_utc": "2026-12-02T14:19:20.050885+00:00"
+        },
+        "index": 4,
+        "raw_sha256": {
+          "com1.bin": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+          "nvram.out": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+          "report.json": "3595ef3215c865b66b257db0039a5e3a2c663bcc824a835634425f56e6845307",
+          "stderr.txt": "0002c8c14eef3f2d30125992a2801c2d52ff50122447475cd903ac972d05d895"
+        },
+        "runner_exit_code": 5,
+        "runner_nice": -5,
+        "side": "base",
+        "started_utc": "2026-12-02T14:19:20.051384+00:00",
+        "uid": 501,
+        "wall_seconds_monotonic": 3.403980667
+      }
+    ],
+    "series_sha256": "a48e6bf7bbd075a34c513300cfd122ba35be071f42b92c9d9ced5404f0df6ae2",
+    "status": "accepted_for_review",
+    "summary": {
+      "base": {
+        "max": 3.435813,
+        "median": 3.4198968335,
+        "min": 3.403980667
+      },
+      "new": {
+        "max": 3.459783375,
+        "median": 3.441667729,
+        "min": 3.423552083
+      }
+    }
+  },
+  "j2a-wtlb-guard-n2-100m-20261202-a": {
+    "budget": 100000000,
+    "functional_fingerprint": {
+      "com1_sha256": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+      "framebuffer_sha256": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+      "normalized_report_sha256": "134defd7d9a8d7b7bc5cef1f3e2eba79b416ec1502c2b50574394fcb2b6c3efa",
+      "stop_sha256": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b",
+      "turbo_singles": 83501059
+    },
+    "host": {
+      "machine": "arm64",
+      "nice": -5,
+      "platform": "macOS-26.7.1-arm64-arm-64bit-Mach-O",
+      "python": "3.15.2 (main, Oct 25 2026, 16:57:51) [Clang 21.0.0 (clang-2100.3.34.2)]",
+      "uid": 501,
+      "username": "senya"
+    },
+    "host_guard_mode": "relaxed_host",
+    "inputs_sha256": {
+      "base_runner": "89afb68799599f8dd7abf0621a2f89a06e94eeed89379b818b16b15ab4661b09",
+      "disk": "5685466bd492f1e95066e6ad592251d1da2d425c4b532628337605dea753c1e3",
+      "new_runner": "3b0fa52d0a0fdadc8a4f5a0314dc67325cdb815ea61a4ab539f215812c666aad",
+      "nvram": "f9da31b26b69d6146c028f4e259ca017be7797f05641efc601e71ad0d3521347",
+      "rom": "bad57870fc9dc94e76dc2dc8419b4ab593a49f5a945dc07bb78c105c3a82e985"
+    },
+    "runs": [
+      {
+        "adapter_nice": -5,
+        "functional_fingerprint": {
+          "com1_sha256": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+          "framebuffer_sha256": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+          "normalized_report_sha256": "134defd7d9a8d7b7bc5cef1f3e2eba79b416ec1502c2b50574394fcb2b6c3efa",
+          "stop_sha256": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b",
+          "turbo_singles": 83501059
+        },
+        "host_guard": {
+          "fseventsd": [
+            {
+              "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+              "cpu_percent": 99.8,
+              "pid": 325
+            }
+          ],
+          "load_1m": 2.93,
+          "load_average_raw": "{ 2.93 4.03 4.06 }",
+          "mode": "relaxed_host",
+          "observed_utc": "2026-12-02T14:20:12.070974+00:00"
+        },
+        "ordinal": 1,
+        "raw_sha256": {
+          "com1.txt": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+          "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+          "report.json": "d4918e211d55dd5ce8e3b6da2a2209ae0427067ddb03edea209b1ad5d8f0f77a",
+          "stderr.txt": "efc67edb999d4c997170b107614941d3f4eb790068cf74a1dfa9bf4272610477",
+          "stop.json": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b"
+        },
+        "runner_exit_code": 5,
+        "runner_nice": -5,
+        "side": "base",
+        "started_utc": "2026-12-02T14:20:12.071531+00:00",
+        "uid": 501,
+        "wall_seconds_monotonic": 45.6421065
+      },
+      {
+        "adapter_nice": -5,
+        "functional_fingerprint": {
+          "com1_sha256": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+          "framebuffer_sha256": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+          "normalized_report_sha256": "134defd7d9a8d7b7bc5cef1f3e2eba79b416ec1502c2b50574394fcb2b6c3efa",
+          "stop_sha256": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b",
+          "turbo_singles": 83501059
+        },
+        "host_guard": {
+          "fseventsd": [
+            {
+              "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+              "cpu_percent": 83.7,
+              "pid": 325
+            }
+          ],
+          "load_1m": 3.02,
+          "load_average_raw": "{ 3.02 3.90 4.01 }",
+          "mode": "relaxed_host",
+          "observed_utc": "2026-12-02T14:20:57.822240+00:00"
+        },
+        "ordinal": 2,
+        "raw_sha256": {
+          "com1.txt": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+          "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+          "report.json": "2327fa56d900d5e8b3974abf6bac640e37fb56fc2ab4e31eab57a8daeab7c116",
+          "stderr.txt": "efc67edb999d4c997170b107614941d3f4eb790068cf74a1dfa9bf4272610477",
+          "stop.json": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b"
+        },
+        "runner_exit_code": 5,
+        "runner_nice": -5,
+        "side": "new",
+        "started_utc": "2026-12-02T14:20:57.823077+00:00",
+        "uid": 501,
+        "wall_seconds_monotonic": 45.350571333
+      },
+      {
+        "adapter_nice": -5,
+        "functional_fingerprint": {
+          "com1_sha256": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+          "framebuffer_sha256": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+          "normalized_report_sha256": "134defd7d9a8d7b7bc5cef1f3e2eba79b416ec1502c2b50574394fcb2b6c3efa",
+          "stop_sha256": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b",
+          "turbo_singles": 83501059
+        },
+        "host_guard": {
+          "fseventsd": [
+            {
+              "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+              "cpu_percent": 82.5,
+              "pid": 325
+            }
+          ],
+          "load_1m": 3.54,
+          "load_average_raw": "{ 3.54 3.91 4.01 }",
+          "mode": "relaxed_host",
+          "observed_utc": "2026-12-02T14:21:43.277843+00:00"
+        },
+        "ordinal": 3,
+        "raw_sha256": {
+          "com1.txt": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+          "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+          "report.json": "594571910af1c9ef3a30ff721b67f9dc4d298cc04f6ab8be6c183cb2a8ff8cfd",
+          "stderr.txt": "efc67edb999d4c997170b107614941d3f4eb790068cf74a1dfa9bf4272610477",
+          "stop.json": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b"
+        },
+        "runner_exit_code": 5,
+        "runner_nice": -5,
+        "side": "new",
+        "started_utc": "2026-12-02T14:21:43.278329+00:00",
+        "uid": 501,
+        "wall_seconds_monotonic": 46.044463333
+      },
+      {
+        "adapter_nice": -5,
+        "functional_fingerprint": {
+          "com1_sha256": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+          "framebuffer_sha256": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+          "normalized_report_sha256": "134defd7d9a8d7b7bc5cef1f3e2eba79b416ec1502c2b50574394fcb2b6c3efa",
+          "stop_sha256": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b",
+          "turbo_singles": 83501059
+        },
+        "host_guard": {
+          "fseventsd": [
+            {
+              "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+              "cpu_percent": 86.5,
+              "pid": 325
+            }
+          ],
+          "load_1m": 3.9,
+          "load_average_raw": "{ 3.90 3.95 4.02 }",
+          "mode": "relaxed_host",
+          "observed_utc": "2026-12-02T14:22:29.429030+00:00"
+        },
+        "ordinal": 4,
+        "raw_sha256": {
+          "com1.txt": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+          "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+          "report.json": "67cb35ceb5d411080c6ff19abdfc5f01fe6d68ee802c48895813758de7a2ba33",
+          "stderr.txt": "efc67edb999d4c997170b107614941d3f4eb790068cf74a1dfa9bf4272610477",
+          "stop.json": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b"
+        },
+        "runner_exit_code": 5,
+        "runner_nice": -5,
+        "side": "base",
+        "started_utc": "2026-12-02T14:22:29.434846+00:00",
+        "uid": 501,
+        "wall_seconds_monotonic": 45.672358959
+      }
+    ],
+    "series_sha256": "73bbd6e1e35004f5f2fcab5ce546bebea28ad22710113a22af736526e595bfc0",
+    "status": "accepted_for_review",
+    "summary": {
+      "base": {
+        "max": 45.672358959,
+        "median": 45.657232729499995,
+        "min": 45.6421065
+      },
+      "new": {
+        "max": 46.044463333,
+        "median": 45.697517333,
+        "min": 45.350571333
+      }
+    }
+  }
+}
