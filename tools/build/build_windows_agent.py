@@ -21,7 +21,16 @@ def main() -> int:
         default=root / "work/stage11/windows_agent/open-desktop-agent.exe",
         help="output executable (default: work/stage11/windows_agent/open-desktop-agent.exe)",
     )
+    parser.add_argument(
+        "--bridge-output",
+        type=Path,
+        help="clipboard bridge executable (default: alongside the service executable)",
+    )
     args = parser.parse_args()
+    if args.bridge_output is None:
+        args.bridge_output = args.output.parent / "open-desktop-clipboard-bridge.exe"
+    if args.output.resolve() == args.bridge_output.resolve():
+        parser.error("service and clipboard bridge outputs must be different files")
     compiler = shutil.which("x86_64-w64-mingw32-g++")
     if compiler is None:
         parser.exit(1, "build_windows_agent: x86_64-w64-mingw32-g++ not found on PATH\n")
@@ -44,6 +53,7 @@ def main() -> int:
         "win32_inbox.cpp",
     ]
     args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.bridge_output.parent.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     env.update({"LC_ALL": "C", "SOURCE_DATE_EPOCH": "0"})
     with tempfile.TemporaryDirectory(prefix="od-agent-resource-") as temporary:
@@ -80,7 +90,32 @@ def main() -> int:
             "-luser32",
         ]
         print(shlex.join(command), flush=True)
-        return subprocess.run(command, env=env, check=False).returncode
+        result = subprocess.run(command, env=env, check=False)
+        if result.returncode != 0:
+            return result.returncode
+    command = [
+        compiler,
+        "-std=c++20",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-pedantic",
+        "-municode",
+        "-mwindows",
+        "-static",
+        "-Wl,--no-insert-timestamp",
+        *(str(source_dir / source) for source in [
+            "clipboard_bridge_main.cpp",
+            "clipboard_pipe_v1.cpp",
+            "win32_clipboard.cpp",
+            "win32_clipboard_pipe_client.cpp",
+        ]),
+        "-o",
+        str(args.bridge_output),
+        "-luser32",
+    ]
+    print(shlex.join(command), flush=True)
+    return subprocess.run(command, env=env, check=False).returncode
 
 
 if __name__ == "__main__":
