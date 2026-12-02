@@ -7,9 +7,14 @@
 #include "../../../../../include/open_desktop/storage_abi_v1.h"
 #include "../../../../../include/open_desktop/agent_abi_v1.h"
 #include "../../../../../include/open_desktop/input_abi_v1.h"
+#include "../../../../../include/open_desktop/tools_media_abi_v1.h"
 #include "../../../../macos/Sources/ODAtomics/include/FrameTransportAtomics.h"
 #include <fcntl.h>
 #include <sys/mman.h>
+
+static inline uint32_t vmhost_tools_media_abi_version_v1(void) { return OD_TOOLS_MEDIA_ABI_VERSION_V1; }
+static inline uint32_t vmhost_tools_media_metadata_size_v1(void) { return OD_TOOLS_MEDIA_METADATA_SIZE_V1; }
+static inline uint32_t vmhost_tools_media_ok_v1(void) { return OD_TOOLS_MEDIA_OK_V1; }
 
 /* Copies the catalog pin from the loaded main executable, never from its pathname. */
 int vmhost_copy_catalog_pin(uint8_t out_pin[32]);

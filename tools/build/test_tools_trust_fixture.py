@@ -137,9 +137,9 @@ private func fixturePause(_ marker: UInt8) {
                                 '        fixturePause(65)\n        let contentsFD = try openDirectory(appFD, "Contents")')
         source = source.replace('        let resourcesFD = try openDirectory(contentsFD, "Resources")',
                                 '        fixturePause(66)\n        let resourcesFD = try openDirectory(contentsFD, "Resources")')
-        assert source.count("        return AuthenticatedToolsCatalog(catalog: catalog, bytes: bytes)") == 1
-        source = source.replace("        return AuthenticatedToolsCatalog(catalog: catalog, bytes: bytes)",
-                                "        try fixtureSnapshot(releaseFD, catalog)\n        return AuthenticatedToolsCatalog(catalog: catalog, bytes: bytes)")
+        assert source.count("        return AuthenticatedToolsCatalog(catalog: catalog, bytes: bytes, rawFD: rawFD)") == 1
+        source = source.replace("        return AuthenticatedToolsCatalog(catalog: catalog, bytes: bytes, rawFD: rawFD)",
+                                "        try fixtureSnapshot(releaseFD, catalog)\n        return AuthenticatedToolsCatalog(catalog: catalog, bytes: bytes, rawFD: rawFD)")
         source += (ROOT / "tools/build/tools_trust_snapshot_fixture.swift").read_text()
         fixture_source = root / "ToolsBundleVerifier.swift"
         fixture_source.write_text(source)
@@ -212,6 +212,32 @@ private func fixturePause(_ marker: UInt8) {
         run("codesign", "--force", "--sign", "-", app)
         run(helper, expect=1, error="rejected: io")
         print("PASS: catalog symlink rejected")
+        # Compile the actual owner with a private, temporary trust substitution and
+        # a deterministic post-capture pause. Product sources expose neither hook.
+        catalog_path.unlink()
+        catalog_path.write_bytes(data)
+        raw_path.write_bytes(image_bytes)
+        (module / "pin.h").write_text('#include "' + str(ROOT / "apps/vmhost/Sources/ODHostABI/include/VMHostABI.h") + '"\n')
+        owner_source = (ROOT / "apps/vmhost/Sources/PreparedToolsMediaOwner.swift").read_text()
+        assert owner_source.count("try ToolsCatalogTrust.production()") == 1
+        owner_source = owner_source.replace("try ToolsCatalogTrust.production()", "try fixtureCandidate()")
+        assert owner_source.count("            box.sync {") == 1
+        owner_source = owner_source.replace("            box.sync {", "            fixturePauseOwner()\n            box.sync {")
+        owner_copy = root / "PreparedToolsMediaOwner.swift"
+        owner_copy.write_text(owner_source)
+        verifier = (ROOT / "apps/vmhost/Sources/ToolsBundleVerifier.swift").read_text()
+        verifier = verifier.replace("private enum ToolsBundleVerifier {", "enum ToolsBundleVerifier {")
+        verifier = verifier.replace("private static func verify(helperRequirement:", "static func verify(helperRequirement:")
+        fixture_source.write_text(verifier)
+        run("xcrun", "swiftc", "-num-threads", "1", "-I", module,
+            ROOT / "apps/vmhost/Sources/ToolsCatalog.swift", fixture_source, owner_copy,
+            ROOT / "tools/build/tools_media_owner_fixture.swift", obj, ROOT / "target/debug/libod_host.a",
+            "-Xlinker", "-sectcreate", "-Xlinker", "__TEXT", "-Xlinker", "__od_catalog", "-Xlinker", pin,
+            "-framework", "AudioToolbox", "-framework", "Security", "-framework", "SystemConfiguration", "-o", helper, env=env)
+        shutil.copy2(helper, contents / "MacOS" / "Fixture")
+        run("codesign", "--force", "--sign", "-", "--identifier", "org.opendesktop.fixture.helper", helper)
+        run("codesign", "--force", "--sign", "-", app)
+        print(run(helper).stdout.strip())
 
 
 if __name__ == "__main__":

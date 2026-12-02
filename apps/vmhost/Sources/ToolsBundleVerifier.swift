@@ -4,14 +4,17 @@ import Security
 
 /// The only value returned by the verifier owns the catalog bytes it parsed.
 /// Construction is confined to this file; an IPC client cannot provide a pin.
-struct AuthenticatedToolsCatalog {
+final class AuthenticatedToolsCatalog {
     let catalog: ToolsCatalog
     private let bytes: Data
 
-    fileprivate init(catalog: ToolsCatalog, bytes: Data) {
+    let rawFD: Int32
+    fileprivate init(catalog: ToolsCatalog, bytes: Data, rawFD: Int32) {
         self.catalog = catalog
         self.bytes = bytes
+        self.rawFD = rawFD
     }
+    deinit { close(rawFD) }
 }
 
 /// Production remains closed until the owner's identity and bundle mutation
@@ -133,6 +136,8 @@ private enum ToolsBundleVerifier {
         let bytes = try readCatalog(catalogFD)
         let catalog = try ToolsCatalog.parse(bytes, pinnedDigest: pin)
         guard catalog.release == release else { throw Failure.invalidCatalog }
-        return AuthenticatedToolsCatalog(catalog: catalog, bytes: bytes)
+        let rawFD = openat(releaseFD, catalog.image.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard rawFD >= 0 else { throw Failure.io }
+        return AuthenticatedToolsCatalog(catalog: catalog, bytes: bytes, rawFD: rawFD)
     }
 }
