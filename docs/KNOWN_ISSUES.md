@@ -8390,6 +8390,6 @@ LinuxDirect с двумя vCPU, принятым RAW и seed `24301` запус�
 ### ISSUE-736 — S11-27: PCI-only tools ещё не подключён к product session
 
 - **Компонент:** tools media session, board и firmware verification.
-- **Состояние:** открыто; реализованы host board/ACPI срез и внутренний перенос snapshot с возвратом при безопасном отказе. Product session и реестр ещё не выполняют резервирование, commit и rollback snapshot и не передают его в плату, поэтому пользовательский запуск tools media недоступен; production trust остаётся `trustUnavailable`.
+- **Состояние:** открыто; реализованы host board/ACPI срез и внутренний перенос snapshot с возвратом при безопасном отказе. Реестр теперь содержит внутреннюю транзакцию резервирования, rollback и attach-commit snapshot, прошедшую независимое Sol/high ревью; product session не подключена к ней и не передаёт носитель в плату, поэтому пользовательский запуск tools media недоступен; production trust остаётся `trustUnavailable`.
 - **Основание:** в дереве отсутствует session wiring; firmware storage enumeration использует type-8 handoff, но отдельная host/ROM проверка tools-образа с ESP на отсутствие всех storage handles и boot targets ещё не выполнена. Запуск гостевой ОС отложен.
 - **Следующий шаг:** связать reviewed trusted session со snapshot и board, проверить все неподдержанные execution modes, firmware handles и primary/tools isolation на host, затем выполнить отложенный Windows gate. См. [ADR-0032](decisions/ADR-0032-tools-media-session.md#подготовительный-pci-only-board-срез).

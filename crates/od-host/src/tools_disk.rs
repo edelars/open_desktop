@@ -251,6 +251,11 @@ impl ToolsDiskSnapshot {
         }
     }
 
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn registry_test_address(&self) -> *const u8 {
+        self.bytes.as_ptr()
+    }
+
     #[cfg(target_os = "macos")]
     pub(crate) fn byte_len(&self) -> u64 {
         self.bytes.len() as u64

@@ -44,6 +44,7 @@ enum Slot {
     Empty,
     Preparing,
     Ready(u64, ToolsDiskSnapshot),
+    Transferring(u64),
 }
 struct Registry {
     slot: Slot,
@@ -84,6 +85,68 @@ impl Drop for Reservation {
         let mut registry = REGISTRY.lock().expect("tools media registry poisoned");
         assert!(matches!(registry.slot, Slot::Preparing));
         registry.slot = Slot::Empty;
+    }
+}
+
+/// Holds the original snapshot until attachment succeeds or this guard is dropped.
+/// Only the exact ready token can acquire the transfer reservation.
+#[allow(dead_code)] // Used by the future product session, not exported through C.
+pub(crate) struct MediaTransfer {
+    token: u64,
+    snapshot: Option<ToolsDiskSnapshot>,
+}
+
+#[allow(dead_code)]
+impl MediaTransfer {
+    pub(crate) fn reserve(token: u64) -> Result<Self, u32> {
+        let mut registry = REGISTRY.lock().expect("tools media registry poisoned");
+        match &registry.slot {
+            Slot::Transferring(current) if *current == token => return Err(BUSY),
+            Slot::Ready(current, _) if *current == token => {}
+            _ => return Err(INVALID_HANDLE),
+        }
+        let Slot::Ready(_, snapshot) =
+            std::mem::replace(&mut registry.slot, Slot::Transferring(token))
+        else {
+            unreachable!("checked ready slot")
+        };
+        Ok(Self {
+            token,
+            snapshot: Some(snapshot),
+        })
+    }
+
+    /// Attach is the irreversible commit. All remaining fallible setup must precede it.
+    pub(crate) fn attach(
+        mut self,
+        handle: &od_machine::NvmeHandle,
+    ) -> Result<(), od_machine::NvmeAttachError> {
+        // Holding the mutex across the ownership move poisons the registry on panic;
+        // a lost snapshot must never look like a safely recoverable refusal.
+        let mut registry = REGISTRY.lock().expect("tools media registry poisoned");
+        assert!(matches!(registry.slot, Slot::Transferring(token) if token == self.token));
+        let snapshot = self.snapshot.take().expect("transfer snapshot missing");
+        match snapshot.try_attach(handle) {
+            Ok(()) => {
+                registry.slot = Slot::Empty;
+                Ok(())
+            }
+            Err((error, snapshot)) => {
+                self.snapshot = Some(snapshot);
+                drop(registry);
+                Err(error)
+            }
+        }
+    }
+}
+
+impl Drop for MediaTransfer {
+    fn drop(&mut self) {
+        if let Some(snapshot) = self.snapshot.take() {
+            let mut registry = REGISTRY.lock().expect("tools media registry poisoned");
+            assert!(matches!(registry.slot, Slot::Transferring(token) if token == self.token));
+            registry.slot = Slot::Ready(self.token, snapshot);
+        }
     }
 }
 
@@ -211,7 +274,12 @@ pub extern "C" fn od_tools_media_release_v1(handle: u64) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use od_machine::{
+        AccessWidth, BusDevice, DeviceAccess, IoSpace, NvmeBackend, NvmeConfig, NvmeDevice,
+    };
     use std::mem::{align_of, offset_of, size_of};
+
+    static TEST_REGISTRY: Mutex<()> = Mutex::new(());
 
     fn metadata() -> Metadata {
         Metadata {
@@ -234,7 +302,76 @@ mod tests {
     }
 
     #[test]
+    fn transfer_reserves_rolls_back_and_commits_original_snapshot() {
+        let _test_registry = TEST_REGISTRY.lock().unwrap();
+        let snapshot = ToolsDiskSnapshot::registry_test_snapshot();
+        let address = snapshot.registry_test_address();
+        let token = Reservation::acquire().unwrap().publish(snapshot).unwrap();
+        assert!(matches!(MediaTransfer::reserve(0), Err(INVALID_HANDLE)));
+        let transfer = MediaTransfer::reserve(token).unwrap();
+        assert!(matches!(MediaTransfer::reserve(token), Err(BUSY)));
+        assert!(matches!(
+            MediaTransfer::reserve(token + 1),
+            Err(INVALID_HANDLE)
+        ));
+        let preparing = std::thread::spawn(|| {
+            let mut output = 99;
+            let status = unsafe { od_tools_media_prepare_v1(i32::MAX, &metadata(), &mut output) };
+            (status, output)
+        });
+        let releasing = std::thread::spawn(move || od_tools_media_release_v1(token));
+        assert_eq!(preparing.join().unwrap(), (BUSY, 0));
+        assert_eq!(releasing.join().unwrap(), INVALID_HANDLE);
+        drop(transfer);
+        let transfer = MediaTransfer::reserve(token).unwrap();
+        assert_eq!(
+            transfer.snapshot.as_ref().unwrap().registry_test_address(),
+            address
+        );
+
+        let (mut device, handle) = NvmeDevice::new_with_handle(NvmeConfig::default()).unwrap();
+        for (offset, width, value) in [
+            (0x24, AccessWidth::Dword, 15 | (15 << 16)),
+            (0x28, AccessWidth::Qword, 0x10000),
+            (0x30, AccessWidth::Qword, 0x20000),
+            (0x14, AccessWidth::Dword, 1 | (6 << 16) | (4 << 20)),
+        ] {
+            device
+                .write(
+                    DeviceAccess {
+                        space: IoSpace::Mmio,
+                        offset,
+                        width,
+                    },
+                    value,
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            transfer.attach(&handle),
+            Err(od_machine::NvmeAttachError::ControllerEnabled)
+        );
+        let mut transfer = MediaTransfer::reserve(token).unwrap();
+        let snapshot = transfer.snapshot.as_mut().unwrap();
+        assert_eq!(snapshot.registry_test_address(), address);
+        let mut bytes = [1; 512];
+        snapshot.read_sectors(0, &mut bytes).unwrap();
+        assert_eq!(bytes, [0; 512]);
+        let (_device, handle) = NvmeDevice::new_with_handle(NvmeConfig::default()).unwrap();
+        assert_eq!(transfer.attach(&handle), Ok(()));
+        assert_eq!(od_tools_media_release_v1(token), INVALID_HANDLE);
+        assert!(matches!(MediaTransfer::reserve(token), Err(INVALID_HANDLE)));
+        let next = Reservation::acquire()
+            .unwrap()
+            .publish(ToolsDiskSnapshot::registry_test_snapshot())
+            .unwrap();
+        assert_ne!(next, token);
+        assert_eq!(od_tools_media_release_v1(next), OK);
+    }
+
+    #[test]
     fn layout_validation_and_registry_failure_paths() {
+        let _test_registry = TEST_REGISTRY.lock().unwrap();
         assert_eq!((size_of::<Metadata>(), align_of::<Metadata>()), (288, 8));
         assert_eq!(offset_of!(Metadata, release), 24);
         assert_eq!(offset_of!(Metadata, image_sha256), 152);
