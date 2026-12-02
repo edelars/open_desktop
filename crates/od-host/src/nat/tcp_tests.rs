@@ -815,6 +815,57 @@ fn an_old_sequence_ack_does_not_free_host_data_or_cancel_its_rto() {
 }
 
 #[test]
+fn an_ahead_in_window_fin_ack_does_not_ack_host_data_or_close_the_guest_side() {
+    let mut rig = Rig::new();
+    let mut c = rig.open();
+    let stream = rig.stream(0);
+    stream.lock().unwrap().inbound.extend(b"still pending");
+    rig.tick(Duration::from_millis(1));
+    let sent = rig.tcp_replies();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].data, b"still pending");
+    let host_data_ack = sent[0].seq.wrapping_add(sent[0].data.len() as u32);
+
+    // The sequence is ahead of RCV.NXT but still inside the advertised receive window. Its ACK
+    // would retire the host data and its FIN would shut down the guest side if either were applied.
+    let mut ahead_fin = c.clone();
+    ahead_fin.g_seq = c.g_seq.wrapping_add(1);
+    ahead_fin.h_next = host_data_ack;
+    rig.push(&ahead_fin.frame(FIN | ACK, &[]));
+    let response = rig.tcp_replies();
+    assert_eq!(response.len(), 1, "the ahead FIN gets an ACK response");
+    assert_eq!(
+        (response[0].flags, response[0].seq, response[0].ack),
+        (
+            ACK,
+            sent[0].seq.wrapping_add(sent[0].data.len() as u32),
+            c.g_seq
+        )
+    );
+    assert!(response[0].window > 1, "the ahead sequence is in-window");
+    assert!(!stream.lock().unwrap().shut_wr, "the FIN is not accepted");
+    assert_eq!(rig.flows(), 1);
+
+    // The segment's ACK was not applied: ACK processing waits for a sequence-valid segment, so the
+    // outstanding bytes remain pending and retransmit when their RTO expires.
+    rig.tick(Duration::from_secs(1));
+    let retransmission = rig.tcp_replies();
+    assert_eq!(retransmission.len(), 1);
+    assert_eq!(retransmission[0].seq, sent[0].seq);
+    assert_eq!(retransmission[0].data, b"still pending");
+    assert_eq!(rig.counters().tcp_retransmits, 1);
+    assert!(!stream.lock().unwrap().shut_wr);
+
+    // A valid in-order FIN carrying the same ACK advances the receive state and shuts down writing.
+    c.h_next = host_data_ack;
+    rig.guest(&mut c, FIN | ACK, &[]);
+    let response = rig.tcp_replies();
+    assert_eq!((response.len(), response[0].ack), (1, c.g_seq));
+    assert!(stream.lock().unwrap().shut_wr);
+    assert_eq!(rig.flows(), 1);
+}
+
+#[test]
 fn the_host_closing_first_sends_the_data_and_then_the_fin() {
     let mut rig = Rig::new();
     let mut c = rig.open();

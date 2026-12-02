@@ -609,6 +609,8 @@ _Не начата. Раздел заполняется вместе с зада
 
 **Проверено:** `cargo fmt --all -- --check`, `cargo check -p od-host --offline`, оба новых regression test и FIN exception test; `git diff --check`. Широкий `nat::tcp_tests` запуск дал 42 pass и два отказа loopback socket с sandbox `Operation not permitted`; третий сбой FIN exception после правки проверен отдельным успешным повтором, вся группа заново не запускалась. Продуктовый цикл ввода-вывода, внешний TCP и гостевой путь не проверены ([ISSUE-665](../KNOWN_ISSUES.md#issue-665-nat-io-loop-not-wired), [ISSUE-666](../KNOWN_ISSUES.md#issue-666)).
 
+**Ahead FIN|ACK regression (2026-12-02):** новый детерминированный тест для SEG.SEQ = RCV.NXT+1 внутри объявленного окна подтверждает немедленный pure ACK без преждевременного guest FIN или принятия ACK host data. Через 1 с RTO те же ожидающие host bytes повторно отправляются с исходным SEQ; затем валидный in-order FIN|ACK принимается и закрывает guest write side. Это фиксирует фактическое отложенное ACK-поведение, не доказывает его производительность и не меняет product TCP. Focused test, `cargo fmt --all -- --check`, `cargo check -p od-host --offline`, `git diff --check` PASS; независимый Sol high code re-review без P1/P2. S11-31d/ISSUE-666 остаются открытыми для внешних и guest сценариев.
+
 ### S11-31e. Измерение NAT на loopback
 
 **Дата:** 2026-11-26. **Статус:** замер выполнен как **предварительный** (без NIC и гостя). Ревью Opus high выполнено, замечания по стенду исправлены; повторное ревью — пункты закрыты, три правки текста внесены; **не принято**.
