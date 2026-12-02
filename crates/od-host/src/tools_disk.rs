@@ -2,6 +2,7 @@
 //! the caller and is not publisher authentication.
 use std::fs::File;
 use std::io::{self, Read};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 
@@ -152,6 +153,7 @@ pub enum SnapshotError {
     TooLarge,
     InvalidSize,
     NotRegularFile,
+    NotReadOnly,
     Verify(VerifyError),
 }
 
@@ -188,6 +190,14 @@ impl ToolsDiskSnapshot {
         expected: &[u8; 32],
         manifest: &ReleaseManifest<'_>,
     ) -> Result<Self, SnapshotError> {
+        // F_GETFL describes the actual open file description, not pathname permissions.
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        if flags == -1 {
+            return Err(SnapshotError::Io(io::Error::last_os_error()));
+        }
+        if flags & libc::O_ACCMODE != libc::O_RDONLY {
+            return Err(SnapshotError::NotReadOnly);
+        }
         if !file.metadata().map_err(SnapshotError::Io)?.is_file() {
             return Err(SnapshotError::NotRegularFile);
         }
@@ -269,6 +279,25 @@ impl NvmeBackend for ToolsDiskSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rejects_writable_descriptors_before_capture() {
+        let path = std::env::temp_dir().join(format!("od-tools-fd-{}", std::process::id()));
+        let file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let manifest = ReleaseManifest {
+            release: "test".into(),
+            files: vec![],
+        };
+        assert!(matches!(
+            ToolsDiskSnapshot::capture_file(file, &[0; 32], &manifest),
+            Err(SnapshotError::NotReadOnly)
+        ));
+        std::fs::remove_file(path).unwrap();
+    }
     #[test]
     fn refuses_input_that_grows_past_the_limit_during_capture() {
         // This stream starts below the limit and continues beyond it, so no

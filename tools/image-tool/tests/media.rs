@@ -1332,6 +1332,16 @@ mod tools_nvme {
         let dir = Dir::new();
         let (image, _, _) = fixture(&dir);
         let mut rig = Rig::with_setup(|handle| {
+            let writable = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&image)
+                .unwrap();
+            let failed = ToolsDiskSnapshot::capture_file(writable, &[0; 32], &manifest());
+            assert!(matches!(failed, Err(SnapshotError::NotReadOnly)));
+            if let Ok(snapshot) = failed {
+                snapshot.attach(handle).unwrap();
+            }
             let failed = ToolsDiskSnapshot::capture_file(
                 std::fs::File::open(&image).unwrap(),
                 &[0; 32],

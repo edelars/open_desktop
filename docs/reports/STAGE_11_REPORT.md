@@ -965,3 +965,9 @@ The raw scores are within the `max(8 MiB, 5% × B)` threshold. App series contai
 
 Bundle сначала собирается и подписывается во временном соседнем каталоге, затем атомарно публикуется без замены существующего `OpenDesktop.app`; ошибки сохраняют предыдущий результат. Повторный smoke staged publication и `codesign --verify` прошёл.
 Проверка resource seal: копия успешного bundle с одним изменённым байтом `GuestTools/smoke/catalog.json` отклонена `codesign --verify --strict --deep` (exit 1, `a sealed resource is missing or invalid`); исходный bundle не изменялся.
+
+### S11-27: runtime trust preparation
+
+Host-side подготовка доверия добавила строгий parser канонического каталога `GuestTools`, копирование 32-байтового pin из **загруженного** Mach-O helper с проверкой границ и ровно одной секции, а также отказ `ToolsDiskSnapshot::capture_file` для дескриптора с режимом, отличным от `O_RDONLY`. Production factory остаётся fail-closed: проверка фактически запущенного helper и внешнего app через Apple Security, безопасное открытие ресурсов и product session attachment ещё не реализованы. [ADR-0032](../decisions/ADR-0032-tools-media-session.md) остаётся draft; результат не доказывает доверие к издателю или установку агента в Windows.
+
+Последовательные проверки с одним build job/test thread: `ToolsCatalogTests` — 5/5; `cargo test -p od-image-tool --test media descriptor_capture_failures_leave_controller_unattached --offline -j1 --config profile.dev.codegen-units=1 --config profile.test.codegen-units=1 -- --test-threads=1` — 1/1, включая отказ для `O_RDWR` до подключения namespace. Отдельный `od-host` lib-test был прерван во время длительной однопоточной компиляции и не засчитывается. Независимое Sol/high code/security review после исправления проверки дубликатов и границ Mach-O — PASS, подтверждённых замечаний нет. Graphify обновлён.

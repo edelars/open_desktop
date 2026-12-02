@@ -11,6 +11,11 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 
+/* Copies the catalog pin from the loaded main executable, never from its pathname. */
+int vmhost_copy_catalog_pin(uint8_t out_pin[32]);
+/* Bounded parser over a readable mapping; does not establish trust in input bytes. */
+int vmhost_copy_catalog_pin_from_image(const uint8_t *image, size_t length, uint8_t out_pin[32]);
+
 /*
  * S11-23 profile-32 fixture evidence. This is intentionally declared only in
  * the VMHost-private bridging header: it is not part of any public host ABI
