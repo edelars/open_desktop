@@ -238,17 +238,34 @@ impl ListedFile {
             return Err(ImportError::Unsupported("media_read_size"));
         }
         let mut bytes = vec![0; self.length as usize];
+        self.read_exact_at(source, 0, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// Read a bounded range of this file through its validated FAT extents.
+    pub fn read_exact_at<B: StorageBackend>(
+        &self,
+        source: &CheckedStorage<B>,
+        offset: u64,
+        output: &mut [u8],
+    ) -> Result<(), ImportError> {
+        if offset
+            .checked_add(output.len() as u64)
+            .is_none_or(|end| end > self.length)
+        {
+            return Err(ImportError::Corrupt("media_extent_length"));
+        }
         let mut done = 0;
-        while done < bytes.len() {
+        while done < output.len() {
             let (physical, available) = self
                 .file
-                .locate(done as u64)
+                .locate(offset + done as u64)
                 .ok_or(ImportError::Corrupt("media_extent_length"))?;
-            let count = (bytes.len() - done).min(available.min(1 << 20) as usize);
-            source.read_exact_at(physical, &mut bytes[done..done + count])?;
+            let count = (output.len() - done).min(available.min(1 << 20) as usize);
+            source.read_exact_at(physical, &mut output[done..done + count])?;
             done += count;
         }
-        Ok(bytes)
+        Ok(())
     }
 }
 

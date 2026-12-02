@@ -640,9 +640,10 @@ pub(super) fn make_tools_disk(manifest: &Path, target: &Path) -> Run {
     }
 }
 
-fn build_tools_disk(manifest_path: &Path, target: &Path) -> Result<Lines, Refusal> {
-    use serde_json::{Value, json};
-    refuse_existing(target, &with_suffix(target, ".partial"))?;
+type ToolsEntry = (&'static str, PathBuf, Digest32);
+
+fn parse_tools_manifest(manifest_path: &Path) -> Result<(String, Vec<ToolsEntry>), Refusal> {
+    use serde_json::Value;
     let bytes = read_manifest(manifest_path)?;
     let value: Value = serde_json::from_slice(&bytes)
         .map_err(|_| Refusal::new(Outcome::Unsupported, "manifest_json"))?;
@@ -667,7 +668,8 @@ fn build_tools_disk(manifest_path: &Path, target: &Path) -> Result<Lines, Refusa
                 && s.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         })
-        .ok_or_else(invalid)?;
+        .ok_or_else(invalid)?
+        .to_owned();
     let rows = top
         .get("files")
         .and_then(Value::as_array)
@@ -714,6 +716,17 @@ fn build_tools_disk(manifest_path: &Path, target: &Path) -> Result<Lines, Refusa
         entries.push((*canonical, base.join(source), digest));
     }
     entries.sort_by_key(|entry| entry.0);
+    Ok((release, entries))
+}
+
+fn guest_manifest(release: &str, metadata: Vec<serde_json::Value>) -> Result<Vec<u8>, Refusal> {
+    serde_json::to_vec(&serde_json::json!({"version": 1, "release": release, "target": "windows-x64", "files": metadata}))
+        .map_err(|_| Refusal::new(Outcome::Unsupported, "manifest_field"))
+}
+
+fn build_tools_disk(manifest_path: &Path, target: &Path) -> Result<Lines, Refusal> {
+    refuse_existing(target, &with_suffix(target, ".partial"))?;
+    let (release, entries) = parse_tools_manifest(manifest_path)?;
     let mut source = ConcatSource::new();
     let mut added = Vec::new();
     let mut expected = Vec::new();
@@ -727,12 +740,9 @@ fn build_tools_disk(manifest_path: &Path, target: &Path) -> Result<Lines, Refusa
         let offset = source.push(length, Segment::File(lease));
         added.push((path.to_string(), offset, length));
         expected.push((offset, length, *digest));
-        metadata.push(json!({"path": path, "size": length, "sha256": hex(digest)}));
+        metadata.push(serde_json::json!({"path": path, "size": length, "sha256": hex(digest)}));
     }
-    let guest = serde_json::to_vec(
-        &json!({"version": 1, "release": release, "target": "windows-x64", "files": metadata}),
-    )
-    .map_err(|_| invalid())?;
+    let guest = guest_manifest(&release, metadata)?;
     let guest_offset = source.push(guest.len() as u64, Segment::Bytes(guest.clone()));
     added.push((TOOLS_MANIFEST.to_string(), guest_offset, guest.len() as u64));
     let source = CheckedStorage::new(source).map_err(|_| Refusal::io())?;
@@ -761,6 +771,17 @@ fn build_tools_disk(manifest_path: &Path, target: &Path) -> Result<Lines, Refusa
             || listing.partition_type != BASIC_DATA_GUID
             || listing.files.len() != 4
             || listing.directories.len() != 3
+            || TOOLS_PATHS
+                .iter()
+                .chain(std::iter::once(&TOOLS_MANIFEST))
+                .any(|p| {
+                    listing
+                        .files
+                        .iter()
+                        .filter(|f| f.path.eq_ignore_ascii_case(p))
+                        .count()
+                        != 1
+                })
             || !["ODTOOLS", "ODTOOLS/WINDOWS", "ODTOOLS/WINDOWS/X64"]
                 .iter()
                 .all(|p| listing.directories.iter().any(|d| d == p))
@@ -803,5 +824,93 @@ fn build_tools_disk(manifest_path: &Path, target: &Path) -> Result<Lines, Refusa
         .put("published", true)
         .put("namespace_durable", false)
         .put("partial_removed", written.partial_removed);
+    Ok(lines)
+}
+
+/// Verify an existing tools disk against a caller-supplied release manifest.
+pub(super) fn verify_tools_disk(manifest: &Path, image: &Path, digest: Option<&str>) -> Run {
+    match verify_existing_tools_disk(manifest, image, digest) {
+        Ok(lines) => run_of(lines, Outcome::Ok),
+        Err(refusal) => refusal.run("verify-tools-disk"),
+    }
+}
+
+fn verify_existing_tools_disk(
+    manifest: &Path,
+    image: &Path,
+    digest: Option<&str>,
+) -> Result<Lines, Refusal> {
+    let expected = digest
+        .and_then(parse_hex)
+        .ok_or_else(|| Refusal::new(Outcome::Unsupported, "image_sha256"))?;
+    let (release, entries) = parse_tools_manifest(manifest)?;
+    let (lease, length) = open_input(image)?;
+    let source = CheckedStorage::new(lease).map_err(|_| Refusal::io())?;
+    if hash_range(&source, 0, length).map_err(|_| Refusal::io())? != expected {
+        return Err(Refusal::new(Outcome::Corrupt, "image_hash_mismatch"));
+    }
+    let listing =
+        od_storage::install_media::list_disk(&source, length).map_err(|e| plan_refusal(&e))?;
+    if listing.label != "ODTOOLS"
+        || listing.partition_type != BASIC_DATA_GUID
+        || listing.files.len() != 4
+        || listing.directories.len() != 3
+        || !["ODTOOLS", "ODTOOLS/WINDOWS", "ODTOOLS/WINDOWS/X64"]
+            .iter()
+            .all(|p| listing.directories.iter().filter(|d| *d == p).count() == 1)
+    {
+        return Err(Refusal::new(Outcome::Corrupt, "tools_inventory"));
+    }
+    let mut metadata = Vec::new();
+    for (path, _, digest) in &entries {
+        let mut matches = listing.files.iter().filter(|file| &file.path == path);
+        let file = matches
+            .next()
+            .ok_or_else(|| Refusal::new(Outcome::Corrupt, "tools_inventory"))?;
+        if matches.next().is_some() || file.length == 0 || file.length > 256 * 1024 * 1024 {
+            return Err(Refusal::new(Outcome::Corrupt, "tools_inventory"));
+        }
+        let mut hash = Sha256::new();
+        let mut buffer = vec![0; HASH_CHUNK];
+        let mut offset = 0;
+        while offset < file.length {
+            let count = (file.length - offset).min(buffer.len() as u64) as usize;
+            file.read_exact_at(&source, offset, &mut buffer[..count])
+                .map_err(|e| plan_refusal(&e))?;
+            hash.update(&buffer[..count]);
+            offset += count as u64;
+        }
+        if Digest32::from(hash.finalize()) != *digest {
+            return Err(Refusal::new(Outcome::Corrupt, "tools_hash_mismatch"));
+        }
+        metadata
+            .push(serde_json::json!({"path": path, "size": file.length, "sha256": hex(digest)}));
+    }
+    let guest = guest_manifest(&release, metadata)?;
+    let mut manifests = listing
+        .files
+        .iter()
+        .filter(|file| file.path == TOOLS_MANIFEST);
+    let embedded = manifests
+        .next()
+        .ok_or_else(|| Refusal::new(Outcome::Corrupt, "tools_inventory"))?;
+    if manifests.next().is_some()
+        || embedded.length != guest.len() as u64
+        || embedded
+            .read_to_vec(&source)
+            .map_err(|e| plan_refusal(&e))?
+            != guest
+    {
+        return Err(Refusal::new(Outcome::Corrupt, "tools_manifest_mismatch"));
+    }
+    let mut lines = Lines::new("verify-tools-disk");
+    lines
+        .put("outcome", "ok")
+        .put("reason", "ok")
+        .put("logical_size", length)
+        .put("files", listing.files.len())
+        .put("volume_label", "ODTOOLS")
+        .put("immutable_input_required", true)
+        .put("verified", true);
     Ok(lines)
 }

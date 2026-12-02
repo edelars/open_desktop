@@ -845,3 +845,160 @@ fn tools_manifest_rejects_mismatch_missing_and_collisions() {
         no_output(&dir, &name);
     }
 }
+
+#[test]
+fn verify_tools_disk_checks_trusted_digest_manifest_and_image_content() {
+    let dir = Dir::new();
+    let mut manifest = tools_manifest(&dir);
+    let path = dir.put("tools.json", &serde_json::to_vec(&manifest).unwrap());
+    let image = dir.path("tools.raw");
+    assert_eq!(tool(&[&"make-tools-disk", &path, &image]).exit, Exit::Ok);
+    let original = std::fs::read(&image).unwrap();
+    let digest = sha256(&original);
+    for i in 0..3 {
+        std::fs::remove_file(dir.path(&format!("tool{i}"))).unwrap();
+    }
+    let result = tool(&[&"verify-tools-disk", &path, &image, &digest]);
+    assert_eq!(result.exit, Exit::Ok, "{}{}", result.stdout, result.stderr);
+    let missing = tool(&[&"verify-tools-disk", &path, &image]);
+    assert_eq!(missing.exit, Exit::Usage);
+    let mismatch = tool(&[&"verify-tools-disk", &path, &image, &"00".repeat(32)]);
+    assert_eq!(mismatch.exit, Exit::Corrupt);
+    assert_eq!(field(&mismatch, "reason"), "image_hash_mismatch");
+    let malformed = tool(&[&"verify-tools-disk", &path, &image, &"invalid"]);
+    assert_eq!(malformed.exit, Exit::Unsupported);
+    assert_eq!(field(&malformed, "reason"), "image_sha256");
+    manifest["release"] = "different".into();
+    let wrong_manifest = dir.put("wrong.json", &serde_json::to_vec(&manifest).unwrap());
+    assert_ne!(
+        tool(&[&"verify-tools-disk", &wrong_manifest, &image, &digest]).exit,
+        Exit::Ok
+    );
+    manifest["release"] = "test-1".into();
+    manifest["files"][0]["sha256"] = "00".repeat(32).into();
+    let wrong_hash = dir.put("wrong-hash.json", &serde_json::to_vec(&manifest).unwrap());
+    assert_ne!(
+        tool(&[&"verify-tools-disk", &wrong_hash, &image, &digest]).exit,
+        Exit::Ok
+    );
+    // Primary GPT, backup GPT, second FAT, payload and trailing bytes are all
+    // covered by the trusted whole-image digest, even if the reader ignores them.
+    let fat_sectors = u32::from_le_bytes(
+        original[2048 * 512 + 36..2048 * 512 + 40]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let reserved = u16::from_le_bytes(
+        original[2048 * 512 + 14..2048 * 512 + 16]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let embedded = original
+        .windows(b"test-1".len())
+        .position(|w| w == b"test-1")
+        .unwrap();
+    let payload = original
+        .windows(b"synthetic tool 0".len())
+        .position(|w| w == b"synthetic tool 0")
+        .unwrap();
+    for offset in [
+        512,
+        original.len() - 512,
+        (2048 + reserved + fat_sectors) * 512,
+        payload,
+        embedded,
+    ] {
+        let mut modified = original.clone();
+        modified[offset] ^= 1;
+        std::fs::write(&image, &modified).unwrap();
+        assert_ne!(
+            tool(&[&"verify-tools-disk", &path, &image, &digest]).exit,
+            Exit::Ok
+        );
+        // Even with a trusted digest for the modified image, malformed primary
+        // GPT and modified payload are independently rejected.
+        if offset == 512 || offset == payload || offset == embedded {
+            let modified_digest = sha256(&modified);
+            let result = tool(&[&"verify-tools-disk", &path, &image, &modified_digest]);
+            assert_eq!(result.exit, Exit::Corrupt);
+            if offset == payload {
+                assert_eq!(field(&result, "reason"), "tools_hash_mismatch");
+            }
+        }
+    }
+    std::fs::write(&image, &original).unwrap();
+    // Duplicate a short directory entry with a new name to create an extra file.
+    let install_entry = original
+        .windows(11)
+        .position(|w| w == b"INSTALL PS1")
+        .unwrap();
+    let mut extra_file = original.clone();
+    let entry: [u8; 32] = original[install_entry..install_entry + 32]
+        .try_into()
+        .unwrap();
+    let extra_entry = install_entry + 32;
+    assert_eq!(original[extra_entry], 0);
+    extra_file[extra_entry..extra_entry + 32].copy_from_slice(&entry);
+    extra_file[extra_entry..extra_entry + 11].copy_from_slice(b"EXTRA   TXT");
+    std::fs::write(&image, &extra_file).unwrap();
+    let extra_digest = sha256(&extra_file);
+    assert_ne!(
+        tool(&[&"verify-tools-disk", &path, &image, &extra_digest]).exit,
+        Exit::Ok
+    );
+    let mut missing_file = original.clone();
+    missing_file[install_entry] = 0xe5;
+    std::fs::write(&image, &missing_file).unwrap();
+    let missing_digest = sha256(&missing_file);
+    assert_ne!(
+        tool(&[&"verify-tools-disk", &path, &image, &missing_digest]).exit,
+        Exit::Ok
+    );
+    let mut wrong_label = original.clone();
+    wrong_label[2048 * 512 + 71] ^= 1;
+    std::fs::write(&image, &wrong_label).unwrap();
+    let changed_digest = sha256(&wrong_label);
+    assert_ne!(
+        tool(&[&"verify-tools-disk", &path, &image, &changed_digest]).exit,
+        Exit::Ok
+    );
+    let mut trailing = original.clone();
+    trailing.extend_from_slice(&[0; 512]);
+    std::fs::write(&image, trailing).unwrap();
+    assert_ne!(
+        tool(&[&"verify-tools-disk", &path, &image, &digest]).exit,
+        Exit::Ok
+    );
+}
+
+#[test]
+fn verify_tools_disk_streams_large_files_and_supports_bounded_reads() {
+    let dir = Dir::new();
+    let mut manifest = tools_manifest(&dir);
+    let payload: Vec<u8> = (0..1024 * 1024 + 123)
+        .map(|i| ((i * 37 + i / 251) % 256) as u8)
+        .collect();
+    dir.put("tool0", &payload);
+    manifest["files"][0]["sha256"] = sha256(&payload).into();
+    let path = dir.put("manifest.json", &serde_json::to_vec(&manifest).unwrap());
+    let image = dir.path("image.raw");
+    assert_eq!(tool(&[&"make-tools-disk", &path, &image]).exit, Exit::Ok);
+    let digest = sha256(&std::fs::read(&image).unwrap());
+    assert_eq!(
+        tool(&[&"verify-tools-disk", &path, &image, &digest]).exit,
+        Exit::Ok
+    );
+    let (listing, source) = listing(&image);
+    let file = listing
+        .files
+        .iter()
+        .find(|file| file.path == TOOLS_PATHS[0])
+        .unwrap();
+    let mut bytes = [0; 17];
+    file.read_exact_at(&source, 1024 * 1024 - 8, &mut bytes)
+        .unwrap();
+    assert_eq!(&bytes, &payload[1024 * 1024 - 8..1024 * 1024 + 9]);
+    file.read_exact_at(&source, file.length, &mut []).unwrap();
+    assert!(file.read_exact_at(&source, file.length, &mut [0]).is_err());
+    assert!(file.read_exact_at(&source, u64::MAX, &mut [0]).is_err());
+}
