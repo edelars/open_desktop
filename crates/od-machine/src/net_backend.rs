@@ -5,6 +5,10 @@
 //! holds no sockets, file descriptors, host threads, host clocks or `od-host` types; the
 //! backend implementation (NAT in user space) lives in `od-host`.
 
+use std::array;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+
 /// Largest Ethernet frame without FCS and without a VLAN tag (L1: MTU 1500 plus the 14-byte header).
 pub const NET_MAX_FRAME: usize = 1514;
 /// Smallest Ethernet frame a backend accepts: one Ethernet header (L1).
@@ -224,9 +228,301 @@ impl FrameQueue {
     }
 }
 
+/// Reset authority shared by the NIC's L2 and L3 SPSC rings.
+///
+/// Keep this handle on the single NIC/device owner. `reset` advances one logical endpoint
+/// generation in constant time without locking or modifying either ring cursor; consumers drain
+/// stale queued frames lazily. Capture `generation()` when a NIC frame enters L2 and retain the
+/// token returned by dequeue while processing it, so results cannot be relabeled after reset.
+pub struct SpscFrameEpoch {
+    shared: Arc<SpscEpochInner>,
+}
+
+impl SpscFrameEpoch {
+    pub fn new() -> Self {
+        Self {
+            shared: Arc::new(SpscEpochInner {
+                generation: AtomicU64::new(0),
+                resets: AtomicU64::new(0),
+            }),
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.shared.generation.load(Ordering::Acquire)
+    }
+
+    /// Invalidates work in both rings immediately; no endpoint cursor is touched or awaited.
+    pub fn reset(&mut self) -> u64 {
+        let generation = self
+            .shared
+            .generation
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        self.shared.resets.fetch_add(1, Ordering::Relaxed);
+        generation
+    }
+
+    /// Creates one SPSC ring sharing this NIC epoch. Call twice for the L2 and L3 directions.
+    pub fn ring(&self) -> (SpscFrameProducer, SpscFrameConsumer) {
+        let shared = Arc::new(SpscFrameRingInner::new(Arc::clone(&self.shared)));
+        (
+            SpscFrameProducer {
+                shared: Arc::clone(&shared),
+            },
+            SpscFrameConsumer { shared },
+        )
+    }
+}
+
+impl Default for SpscFrameEpoch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Metadata for a dequeued frame. Preserve `generation` through worker processing and pass it to
+/// the opposite ring's `try_push` call.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SpscReceivedFrame {
+    pub len: usize,
+    pub generation: u64,
+}
+
+/// Result of attempting to enqueue a frame in [`SpscFrameProducer`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SpscPushError {
+    /// The frame is shorter than one Ethernet header.
+    Runt,
+    /// The frame exceeds [`NET_MAX_FRAME`].
+    Oversize,
+    /// The 256 slots are occupied.
+    Full,
+    /// The worker's captured generation is no longer current.
+    StaleGeneration,
+}
+
+/// Monotonic ring counters. A stable snapshot satisfies
+/// `accepted == delivered + stale_drained + queued`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SpscFrameCounters {
+    pub accepted: u64,
+    pub queued: u64,
+    pub full: u64,
+    pub stale_rejected: u64,
+    pub delivered: u64,
+    pub stale_drained: u64,
+    pub short_buffer: u64,
+    pub runts: u64,
+    pub oversize: u64,
+    pub resets: u64,
+}
+
+/// Sole producer endpoint, owned by the one producer thread for its ring.
+pub struct SpscFrameProducer {
+    shared: Arc<SpscFrameRingInner>,
+}
+
+impl SpscFrameProducer {
+    /// Copies one complete frame into the ring without allocating or waiting.
+    pub fn try_push(&self, generation: u64, frame: &[u8]) -> Result<(), SpscPushError> {
+        self.try_push_before_publish(generation, frame, || {})
+    }
+
+    fn try_push_before_publish<F>(
+        &self,
+        generation: u64,
+        frame: &[u8],
+        before_publish: F,
+    ) -> Result<(), SpscPushError>
+    where
+        F: FnOnce(),
+    {
+        if frame.len() < NET_MIN_FRAME {
+            self.shared.runts.fetch_add(1, Ordering::Relaxed);
+            return Err(SpscPushError::Runt);
+        }
+        if frame.len() > NET_MAX_FRAME {
+            self.shared.oversize.fetch_add(1, Ordering::Relaxed);
+            return Err(SpscPushError::Oversize);
+        }
+        if self.shared.epoch.generation.load(Ordering::Acquire) != generation {
+            self.shared.stale_rejected.fetch_add(1, Ordering::Relaxed);
+            return Err(SpscPushError::StaleGeneration);
+        }
+
+        let tail = self.shared.tail.load(Ordering::Relaxed);
+        let head = self.shared.head.load(Ordering::Acquire);
+        if tail.wrapping_sub(head) == NET_RX_QUEUE_LIMIT {
+            self.shared.full.fetch_add(1, Ordering::Relaxed);
+            return Err(SpscPushError::Full);
+        }
+
+        let slot = &self.shared.slots[tail % NET_RX_QUEUE_LIMIT];
+        for (dst, src) in slot.bytes.iter().zip(frame) {
+            dst.store(*src, Ordering::Relaxed);
+        }
+        slot.len.store(frame.len(), Ordering::Relaxed);
+        slot.generation.store(generation, Ordering::Relaxed);
+
+        // Reset may happen during the copy. Do not publish a result whose generation became
+        // stale; a reset after this check is still caught by the consumer before delivery.
+        if self.shared.epoch.generation.load(Ordering::Acquire) != generation {
+            self.shared.stale_rejected.fetch_add(1, Ordering::Relaxed);
+            return Err(SpscPushError::StaleGeneration);
+        }
+
+        before_publish();
+        self.shared
+            .tail
+            .store(tail.wrapping_add(1), Ordering::Release);
+        self.shared.accepted.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+/// Sole consumer endpoint for a ring. Its `poll_into` calls must be serialized on its owner.
+pub struct SpscFrameConsumer {
+    shared: Arc<SpscFrameRingInner>,
+}
+
+impl SpscFrameConsumer {
+    /// Copies the next current-generation frame. Buffers shorter than 1514 bytes leave it queued.
+    /// Stale frames are drained even when the supplied buffer is short.
+    pub fn poll_into(&mut self, output: &mut [u8]) -> Option<SpscReceivedFrame> {
+        // Bound work to what was queued on entry. The producer may publish concurrently, but a
+        // poll must not chase frames that arrive while it is draining stale generations.
+        let initial_head = self.shared.head.load(Ordering::Relaxed);
+        let initial_tail = self.shared.tail.load(Ordering::Acquire);
+        let initial_count = initial_tail
+            .wrapping_sub(initial_head)
+            .min(NET_RX_QUEUE_LIMIT);
+        for _ in 0..initial_count {
+            let head = self.shared.head.load(Ordering::Relaxed);
+            let slot = &self.shared.slots[head % NET_RX_QUEUE_LIMIT];
+            let generation = slot.generation.load(Ordering::Relaxed);
+            if generation != self.shared.epoch.generation.load(Ordering::Acquire) {
+                self.advance_head(head);
+                self.shared.stale_drained.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+
+            if output.len() < NET_MAX_FRAME {
+                self.shared.short_buffer.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            let len = slot.len.load(Ordering::Relaxed);
+            for (dst, src) in output[..len].iter_mut().zip(slot.bytes.iter()) {
+                *dst = src.load(Ordering::Relaxed);
+            }
+
+            // A NIC reset may race the copy even though polling is serialized with other consumer
+            // calls. Suppress a frame if the shared NIC epoch changed while copying it.
+            if generation != self.shared.epoch.generation.load(Ordering::Acquire) {
+                self.advance_head(head);
+                self.shared.stale_drained.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+
+            self.advance_head(head);
+            self.shared.delivered.fetch_add(1, Ordering::Relaxed);
+            return Some(SpscReceivedFrame { len, generation });
+        }
+        None
+    }
+
+    /// Stable only when endpoint operations are quiescent; while running this is an observational
+    /// snapshot of independent monotonic counters.
+    pub fn counters(&self) -> SpscFrameCounters {
+        let s = &self.shared;
+        SpscFrameCounters {
+            accepted: s.accepted.load(Ordering::Relaxed),
+            queued: s
+                .tail
+                .load(Ordering::Acquire)
+                .wrapping_sub(s.head.load(Ordering::Acquire)) as u64,
+            full: s.full.load(Ordering::Relaxed),
+            stale_rejected: s.stale_rejected.load(Ordering::Relaxed),
+            delivered: s.delivered.load(Ordering::Relaxed),
+            stale_drained: s.stale_drained.load(Ordering::Relaxed),
+            short_buffer: s.short_buffer.load(Ordering::Relaxed),
+            runts: s.runts.load(Ordering::Relaxed),
+            oversize: s.oversize.load(Ordering::Relaxed),
+            resets: s.epoch.resets.load(Ordering::Relaxed),
+        }
+    }
+
+    fn advance_head(&self, head: usize) {
+        self.shared
+            .head
+            .store(head.wrapping_add(1), Ordering::Release);
+    }
+}
+
+struct AtomicFrameSlot {
+    generation: AtomicU64,
+    len: AtomicUsize,
+    bytes: [AtomicU8; NET_MAX_FRAME],
+}
+
+impl AtomicFrameSlot {
+    fn new() -> Self {
+        Self {
+            generation: AtomicU64::new(0),
+            len: AtomicUsize::new(0),
+            bytes: array::from_fn(|_| AtomicU8::new(0)),
+        }
+    }
+}
+
+struct SpscFrameRingInner {
+    epoch: Arc<SpscEpochInner>,
+    slots: Box<[AtomicFrameSlot]>,
+    head: AtomicUsize,
+    tail: AtomicUsize,
+    accepted: AtomicU64,
+    full: AtomicU64,
+    stale_rejected: AtomicU64,
+    delivered: AtomicU64,
+    stale_drained: AtomicU64,
+    short_buffer: AtomicU64,
+    runts: AtomicU64,
+    oversize: AtomicU64,
+}
+
+impl SpscFrameRingInner {
+    fn new(epoch: Arc<SpscEpochInner>) -> Self {
+        let mut slots = Vec::with_capacity(NET_RX_QUEUE_LIMIT);
+        for _ in 0..NET_RX_QUEUE_LIMIT {
+            slots.push(AtomicFrameSlot::new());
+        }
+        Self {
+            epoch,
+            slots: slots.into_boxed_slice(),
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+            accepted: AtomicU64::new(0),
+            full: AtomicU64::new(0),
+            stale_rejected: AtomicU64::new(0),
+            delivered: AtomicU64::new(0),
+            stale_drained: AtomicU64::new(0),
+            short_buffer: AtomicU64::new(0),
+            runts: AtomicU64::new(0),
+            oversize: AtomicU64::new(0),
+        }
+    }
+}
+
+struct SpscEpochInner {
+    generation: AtomicU64,
+    resets: AtomicU64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Barrier;
+    use std::thread;
 
     #[test]
     fn counters_start_at_zero() {
@@ -306,5 +602,203 @@ mod tests {
         queue.push(&[]).unwrap();
         let mut buf = [0u8; NET_MAX_FRAME];
         assert_eq!(queue.pop_into(&mut buf), Some(0));
+    }
+
+    #[test]
+    fn spsc_ring_enforces_frame_and_exact_capacity_contract() {
+        let epoch = SpscFrameEpoch::new();
+        let (producer, mut consumer) = epoch.ring();
+        let generation = epoch.generation();
+        assert_eq!(NET_RX_QUEUE_LIMIT, 256);
+        assert_eq!(
+            producer.try_push(generation, &[0; NET_MIN_FRAME - 1]),
+            Err(SpscPushError::Runt)
+        );
+        assert_eq!(
+            producer.try_push(generation, &[0; NET_MAX_FRAME + 1]),
+            Err(SpscPushError::Oversize)
+        );
+        for i in 0..NET_RX_QUEUE_LIMIT {
+            assert_eq!(
+                producer.try_push(generation, &[i as u8; NET_MIN_FRAME]),
+                Ok(())
+            );
+        }
+        assert_eq!(
+            producer.try_push(generation, &[0; NET_MIN_FRAME]),
+            Err(SpscPushError::Full)
+        );
+        let mut output = [0; NET_MAX_FRAME];
+        for i in 0..NET_RX_QUEUE_LIMIT {
+            assert_eq!(
+                consumer.poll_into(&mut output),
+                Some(SpscReceivedFrame {
+                    len: NET_MIN_FRAME,
+                    generation
+                })
+            );
+            assert_eq!(&output[..NET_MIN_FRAME], &[i as u8; NET_MIN_FRAME]);
+        }
+        assert_eq!(consumer.poll_into(&mut output), None);
+        let counts = consumer.counters();
+        assert_eq!(counts.accepted, 256);
+        assert_eq!(counts.delivered, 256);
+        assert_eq!(counts.full, 1);
+        assert_eq!(counts.runts, 1);
+        assert_eq!(counts.oversize, 1);
+        assert_eq!(
+            counts.accepted,
+            counts.delivered + counts.stale_drained + counts.queued
+        );
+    }
+
+    #[test]
+    fn spsc_ring_fifo_wraparound_and_short_buffer_do_not_consume() {
+        let epoch = SpscFrameEpoch::new();
+        let (producer, mut consumer) = epoch.ring();
+        let generation = epoch.generation();
+        let mut output = [0; NET_MAX_FRAME];
+        for round in 0..600u16 {
+            let mut frame = [0; 32];
+            frame[..2].copy_from_slice(&round.to_le_bytes());
+            producer.try_push(generation, &frame).unwrap();
+            let mut short = [0; NET_MAX_FRAME - 1];
+            assert_eq!(consumer.poll_into(&mut short), None);
+            assert_eq!(consumer.counters().queued, 1);
+            assert_eq!(
+                consumer.poll_into(&mut output),
+                Some(SpscReceivedFrame {
+                    len: frame.len(),
+                    generation
+                })
+            );
+            assert_eq!(&output[..frame.len()], &frame);
+        }
+        assert_eq!(consumer.counters().short_buffer, 600);
+    }
+
+    #[test]
+    fn shared_epoch_invalidates_both_directions_and_worker_keeps_tx_generation() {
+        let mut epoch = SpscFrameEpoch::new();
+        let (tx_producer, mut tx_consumer) = epoch.ring();
+        let (rx_producer, mut rx_consumer) = epoch.ring();
+        let old_generation = epoch.generation();
+
+        tx_producer
+            .try_push(old_generation, &[1; NET_MIN_FRAME])
+            .unwrap();
+        let mut output = [0; NET_MAX_FRAME];
+        let source = tx_consumer.poll_into(&mut output).unwrap();
+        assert_eq!(source.generation, old_generation);
+        assert_eq!(source.len, NET_MIN_FRAME);
+
+        assert_eq!(epoch.reset(), old_generation + 1);
+        assert_eq!(
+            rx_producer.try_push(source.generation, &[2; NET_MIN_FRAME]),
+            Err(SpscPushError::StaleGeneration)
+        );
+        assert_eq!(tx_consumer.poll_into(&mut output), None);
+        assert_eq!(rx_consumer.poll_into(&mut output), None);
+
+        let current = epoch.generation();
+        tx_producer.try_push(current, &[3; NET_MIN_FRAME]).unwrap();
+        assert_eq!(
+            tx_consumer.poll_into(&mut output),
+            Some(SpscReceivedFrame {
+                len: NET_MIN_FRAME,
+                generation: current
+            })
+        );
+        assert_eq!(tx_consumer.counters().resets, 1);
+        assert_eq!(rx_consumer.counters().resets, 1);
+    }
+
+    #[test]
+    fn spsc_ring_reset_between_final_check_and_publish_drains_stale_slot() {
+        let mut epoch = SpscFrameEpoch::new();
+        let (producer, mut consumer) = epoch.ring();
+        let generation = epoch.generation();
+        for _ in 0..NET_RX_QUEUE_LIMIT - 1 {
+            producer.try_push(generation, &[6; NET_MIN_FRAME]).unwrap();
+        }
+        let before_publish = Arc::new(Barrier::new(2));
+        let continue_publish = Arc::new(Barrier::new(2));
+        let worker_before_publish = Arc::clone(&before_publish);
+        let worker_continue = Arc::clone(&continue_publish);
+        let worker = thread::spawn(move || {
+            producer.try_push_before_publish(generation, &[7; NET_MIN_FRAME], || {
+                worker_before_publish.wait();
+                worker_continue.wait();
+            })
+        });
+
+        before_publish.wait();
+        assert_eq!(epoch.reset(), generation + 1);
+        let mut output = [0; NET_MAX_FRAME];
+        assert_eq!(consumer.poll_into(&mut output), None);
+        let counts = consumer.counters();
+        assert_eq!(counts.accepted, (NET_RX_QUEUE_LIMIT - 1) as u64);
+        assert_eq!(counts.stale_drained, (NET_RX_QUEUE_LIMIT - 1) as u64);
+        assert_eq!(counts.delivered, 0);
+        assert_eq!(
+            counts.accepted,
+            counts.delivered + counts.stale_drained + counts.queued
+        );
+
+        continue_publish.wait();
+        assert_eq!(worker.join().unwrap(), Ok(()));
+        assert_eq!(consumer.poll_into(&mut output), None);
+        let counts = consumer.counters();
+        assert_eq!(counts.accepted, NET_RX_QUEUE_LIMIT as u64);
+        assert_eq!(counts.stale_drained, NET_RX_QUEUE_LIMIT as u64);
+        assert_eq!(
+            counts.accepted,
+            counts.delivered + counts.stale_drained + counts.queued
+        );
+    }
+
+    #[test]
+    fn spsc_ring_threaded_fifo_conserves_frames() {
+        const FRAMES: u64 = 20_000;
+        let epoch = SpscFrameEpoch::new();
+        let (producer, mut consumer) = epoch.ring();
+        let generation = epoch.generation();
+        let producer_thread = thread::spawn(move || {
+            for sequence in 0..FRAMES {
+                let mut frame = [0; 24];
+                frame[..8].copy_from_slice(&sequence.to_le_bytes());
+                loop {
+                    match producer.try_push(generation, &frame) {
+                        Ok(()) => break,
+                        Err(SpscPushError::Full) => thread::yield_now(),
+                        result => panic!("unexpected producer result: {result:?}"),
+                    }
+                }
+            }
+        });
+        let mut output = [0; NET_MAX_FRAME];
+        for expected in 0..FRAMES {
+            let received = loop {
+                if let Some(received) = consumer.poll_into(&mut output) {
+                    break received;
+                }
+                thread::yield_now();
+            };
+            assert_eq!(received.len, 24);
+            assert_eq!(received.generation, generation);
+            assert_eq!(
+                u64::from_le_bytes(output[..8].try_into().unwrap()),
+                expected
+            );
+        }
+        producer_thread.join().unwrap();
+        let counts = consumer.counters();
+        assert_eq!(counts.accepted, FRAMES);
+        assert_eq!(counts.delivered, FRAMES);
+        assert_eq!(counts.queued, 0);
+        assert_eq!(
+            counts.accepted,
+            counts.delivered + counts.stale_drained + counts.queued
+        );
     }
 }

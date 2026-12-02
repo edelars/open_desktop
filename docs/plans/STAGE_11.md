@@ -672,6 +672,8 @@
 
 **Async worker queue prototype (2026-12-02):** отдельный эксперимент с двумя 256-slot SPSC вариантами прошёл functional gates и независимый Sol high review; повторный оптимизированный benchmark проверил UID 501/NI −5 в measured Rust process и сохранил по пять повторов. Короткие и максимальные кадры дают разных победителей; для следующего вертикального среза предварительно выбран auditable atomic ring по требованию не ждать backend на vCPU. [Числа и методика](../reports/data/stage11/s11-31-queue-prototype-2026-12-02.md). Финальный performance choice и product worker остаются открытыми; принятый bounded статус S11-31a не расширен.
 
+**SPSC prerequisite (2026-12-02):** `od-machine::net_backend` получил не подключённый к NAT/NIC 256-slot ring с двумя направлениями на общем NIC-owned generation epoch, немедленным logical reset, токеном поколения на dequeue и bounded stale drain. Пять focused tests, offline `od-machine` check, formatting и независимый Sol high re-review PASS. [Границы в отчёте](../reports/STAGE_11_REPORT.md#s11-31a-trait-backend-очереди-разбор-l2l3-и-устойчивость-к-мусору): product worker/socket cleanup/guest path и окончательный performance choice не проверены, ISSUE-665 открыта.
+
 ### S11-31b. DHCP и DNS-пересылка
 
 - [ ] Принято после ревью.

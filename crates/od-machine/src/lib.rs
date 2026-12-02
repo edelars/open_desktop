@@ -160,7 +160,8 @@ pub use bus::{
 };
 pub use net_backend::{
     Dropped, FrameQueue, NET_MAX_FRAME, NET_MIN_FRAME, NET_RX_QUEUE_LIMIT, NET_TX_QUEUE_LIMIT,
-    NetBackend, NetCounters, PushError,
+    NetBackend, NetCounters, PushError, SpscFrameConsumer, SpscFrameCounters, SpscFrameEpoch,
+    SpscFrameProducer, SpscPushError, SpscReceivedFrame,
 };
 pub use nic_e1000::{
     NIC_DEVICE_ID, NIC_GATEWAY_MAC, NIC_INTX_GSI, NIC_PCI_BAR_BASE, NIC_PCI_BAR_BYTES,
