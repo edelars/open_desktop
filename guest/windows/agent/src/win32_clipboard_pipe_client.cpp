@@ -148,6 +148,23 @@ Win32ClipboardPipeClient::Result Win32ClipboardPipeClient::read(
     return result;
 }
 
+Win32ClipboardPipeClient::Result Win32ClipboardPipeClient::has_message(bool& available) {
+    available = false;
+    if (pipe_ == INVALID_HANDLE_VALUE) return {Status::transport_error, ERROR_INVALID_HANDLE};
+    DWORD total = 0, message = 0;
+    if (!PeekNamedPipe(pipe_, nullptr, 0, nullptr, &total, &message)) {
+        const DWORD error = GetLastError();
+        close();
+        return {Status::transport_error, error};
+    }
+    if (message > clipboard_pipe_v1::max_record) {
+        close();
+        return {Status::protocol_error, ERROR_MORE_DATA};
+    }
+    available = total != 0;
+    return {Status::ok};
+}
+
 Win32ClipboardPipeClient::Result Win32ClipboardPipeClient::write(
     HANDLE stop, DWORD timeout, const clipboard_pipe_v1::Record& record) {
     auto bytes = clipboard_pipe_v1::encode(record, clipboard_pipe_v1::Side::bridge);

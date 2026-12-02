@@ -74,7 +74,13 @@ LRESULT CALLBACK Win32Clipboard::window_proc(HWND window, UINT message, WPARAM w
     } else if (message == WM_CLIPBOARDUPDATE && self && self->callback_) {
         self->callback_(self->context_);
         return 0;
+    } else if (message == WM_CLOSE || (message == WM_ENDSESSION && wparam)) {
+        PostQuitMessage(0);
+        return 0;
+    } else if (message == WM_DESTROY) {
+        PostQuitMessage(0);
     } else if (message == WM_NCDESTROY) {
+        if (self && self->window_ == window) self->window_ = nullptr;
         SetWindowLongPtrW(window, GWLP_USERDATA, 0);
     }
     return DefWindowProcW(window, message, wparam, lparam);

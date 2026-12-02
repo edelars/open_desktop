@@ -29,6 +29,8 @@ public:
     // decoded.record.text refers into storage and remains valid until it changes.
     Result read(HANDLE stop_event, DWORD timeout_ms, std::vector<std::uint8_t>& storage,
                 clipboard_pipe_v1::Decoded& decoded);
+    // Nonblocking readiness check; an oversized or broken pipe is closed.
+    Result has_message(bool& available);
     Result write(HANDLE stop_event, DWORD timeout_ms, const clipboard_pipe_v1::Record& record);
     void close();
 
