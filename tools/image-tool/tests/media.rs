@@ -1094,3 +1094,216 @@ fn snapshot_rejects_nonregular_sources_without_blocking() {
             .expect("capture must not block on FIFO")
     );
 }
+
+// Host-only integration of the generated tools image with the NVMe MMIO model.
+mod tools_nvme {
+    use super::*;
+    use od_host::tools_disk::{ReleaseManifest, ToolsDiskSnapshot};
+    use od_machine::{
+        AccessWidth, GuestPhysicalAddress as Addr, GuestPhysicalRange as Range, MachineBus,
+        MachineMemoryMap, MemoryRegionKind, MemoryRegionSpec, MmioBinding, NVME_MMIO_BASE,
+        NVME_MMIO_BYTES, NvmeConfig, NvmeDevice, NvmeHandle, RamLimits,
+    };
+
+    const RAM: u64 = 0x100000;
+    const ASQ: u64 = 0x10000;
+    const ACQ: u64 = 0x20000;
+    const DATA: u64 = 0x30000;
+    const IOSQ: u64 = 0x40000;
+    const IOCQ: u64 = 0x50000;
+
+    struct Rig {
+        bus: MachineBus,
+        handle: NvmeHandle,
+        admin: u16,
+        io: u16,
+    }
+    impl Rig {
+        fn new(snapshot: ToolsDiskSnapshot) -> Self {
+            let (device, handle) = NvmeDevice::new_with_handle(NvmeConfig::default()).unwrap();
+            snapshot.attach(&handle).unwrap(); // Controller is disabled until after attach.
+            let range = |start, len| Range::new(Addr::new(start), len).unwrap();
+            let map = MachineMemoryMap::new(
+                36,
+                vec![
+                    MemoryRegionSpec::new(range(0, RAM), MemoryRegionKind::Ram),
+                    MemoryRegionSpec::new(
+                        range(NVME_MMIO_BASE, NVME_MMIO_BYTES),
+                        MemoryRegionKind::Mmio,
+                    ),
+                ],
+            )
+            .unwrap();
+            let bus = MachineBus::new(
+                map,
+                RamLimits::new(RAM),
+                vec![Box::new(device)],
+                vec![MmioBinding {
+                    region_start: Addr::new(NVME_MMIO_BASE),
+                    device_index: 0,
+                }],
+                vec![],
+            )
+            .unwrap();
+            let mut rig = Self {
+                bus,
+                handle,
+                admin: 0,
+                io: 0,
+            };
+            rig.mmio(0x24, AccessWidth::Dword, 15 | (15 << 16));
+            rig.mmio(0x28, AccessWidth::Qword, ASQ);
+            rig.mmio(0x30, AccessWidth::Qword, ACQ);
+            rig.mmio(0x14, AccessWidth::Dword, 1 | (6 << 16) | (4 << 20));
+            assert_eq!(
+                rig.bus
+                    .read_physical(Addr::new(NVME_MMIO_BASE + 0x1c), AccessWidth::Dword)
+                    .unwrap()
+                    & 3,
+                1
+            );
+            assert_eq!(rig.command(false, 5, 0, IOCQ, 1 | (15 << 16), 1), 0);
+            assert_eq!(
+                rig.command(false, 1, 0, IOSQ, 1 | (15 << 16), 1 | (1 << 16)),
+                0
+            );
+            rig
+        }
+        fn mmio(&mut self, off: u64, width: AccessWidth, value: u64) {
+            self.bus
+                .write_physical(Addr::new(NVME_MMIO_BASE + off), width, value, |_| {})
+                .unwrap();
+        }
+        fn write(&mut self, addr: u64, bytes: &[u8]) {
+            for (i, byte) in bytes.iter().enumerate() {
+                self.bus
+                    .write_physical(
+                        Addr::new(addr + i as u64),
+                        AccessWidth::Byte,
+                        u64::from(*byte),
+                        |_| {},
+                    )
+                    .unwrap();
+            }
+        }
+        fn read(&mut self, addr: u64, len: usize) -> Vec<u8> {
+            (0..len)
+                .map(|i| {
+                    self.bus
+                        .read_physical(Addr::new(addr + i as u64), AccessWidth::Byte)
+                        .unwrap() as u8
+                })
+                .collect()
+        }
+        fn command(
+            &mut self,
+            io: bool,
+            opcode: u8,
+            nsid: u32,
+            prp: u64,
+            cdw10: u32,
+            cdw11: u32,
+        ) -> u16 {
+            let index = if io { self.io } else { self.admin };
+            assert!(index < 15); // This focused test does not wrap queues.
+            let cid = index + 1;
+            let mut sqe = [0u8; 64];
+            sqe[0..4].copy_from_slice(&(u32::from(opcode) | (u32::from(cid) << 16)).to_le_bytes());
+            sqe[4..8].copy_from_slice(&nsid.to_le_bytes());
+            sqe[24..32].copy_from_slice(&prp.to_le_bytes());
+            sqe[40..44].copy_from_slice(&cdw10.to_le_bytes());
+            sqe[44..48].copy_from_slice(&cdw11.to_le_bytes());
+            self.write((if io { IOSQ } else { ASQ }) + u64::from(index) * 64, &sqe);
+            self.mmio(
+                if io { 0x1008 } else { 0x1000 },
+                AccessWidth::Dword,
+                u64::from(index + 1),
+            );
+            self.handle.service(&mut self.bus, |_| {});
+            let cqe = self.read((if io { IOCQ } else { ACQ }) + u64::from(index) * 16, 16);
+            assert_eq!(u16::from_le_bytes(cqe[12..14].try_into().unwrap()), cid);
+            assert_eq!(
+                u16::from_le_bytes(cqe[10..12].try_into().unwrap()),
+                u16::from(io)
+            );
+            let status = u16::from_le_bytes(cqe[14..16].try_into().unwrap());
+            assert_eq!(status & 1, 1, "completion phase");
+            if io {
+                self.io += 1;
+            } else {
+                self.admin += 1;
+            }
+            self.mmio(
+                if io { 0x100c } else { 0x1004 },
+                AccessWidth::Dword,
+                u64::from(index + 1),
+            );
+            status & !1
+        }
+        fn read_sector(&mut self, lba: usize) -> Vec<u8> {
+            assert_eq!(self.command(true, 2, 1, DATA, lba as u32, 0), 0);
+            self.read(DATA, 512)
+        }
+    }
+    fn fixture(dir: &Dir) -> (PathBuf, Vec<u8>, ToolsDiskSnapshot) {
+        let json = tools_manifest(dir);
+        let manifest_path = dir.put("tools.json", &serde_json::to_vec(&json).unwrap());
+        let image = dir.path("tools.raw");
+        assert_eq!(
+            tool(&[&"make-tools-disk", &manifest_path, &image]).exit,
+            Exit::Ok
+        );
+        let bytes = std::fs::read(&image).unwrap();
+        let digest = Sha256::digest(&bytes).into();
+        let files = TOOLS_PATHS
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (*p, Sha256::digest(format!("synthetic tool {i}")).into()))
+            .collect();
+        let manifest = ReleaseManifest {
+            release: "test-1".into(),
+            files,
+        };
+        let snapshot = ToolsDiskSnapshot::capture(&image, &digest, &manifest).unwrap();
+        (image, bytes, snapshot)
+    }
+    #[test]
+    fn generated_tools_disk_is_read_only_through_nvme() {
+        let dir = Dir::new();
+        let (image, original, snapshot) = fixture(&dir);
+        let before = Sha256::digest(&original);
+        let mut rig = Rig::new(snapshot);
+        assert_eq!(rig.command(false, 6, 1, DATA, 0, 0), 0);
+        let namespace = rig.read(DATA, 4096);
+        assert_eq!(namespace[99] & 1, 1, "NSATTR write protected");
+        for (offset, name) in [(0, "NSZE"), (8, "NCAP"), (16, "NUSE")] {
+            let sectors = u64::from_le_bytes(namespace[offset..offset + 8].try_into().unwrap());
+            assert_eq!(sectors, (original.len() / 512) as u64, "{name}");
+        }
+        assert_eq!(namespace[130], 9, "LBAF0 LBADS: 512-byte sectors");
+        assert_eq!(rig.read_sector(1), original[512..1024]);
+        assert_eq!(&rig.read_sector(1)[..8], b"EFI PART");
+        let installer = original
+            .windows(b"synthetic tool 2".len())
+            .position(|w| w == b"synthetic tool 2")
+            .unwrap();
+        let lba = installer / 512;
+        assert_eq!(rig.read_sector(lba), original[lba * 512..(lba + 1) * 512]);
+        rig.write(DATA, &[0x5a; 512]);
+        let status = rig.command(true, 1, 1, DATA, lba as u32, 0);
+        assert_eq!((status >> 1) & 0x7ff, 0x20, "SCT 0, SC 0x20");
+        assert_ne!(status & (1 << 15), 0, "DNR");
+        assert_eq!(rig.command(true, 0, 1, 0, 0, 0), 0);
+        assert_eq!(rig.read_sector(lba), original[lba * 512..(lba + 1) * 512]);
+        assert_eq!(Sha256::digest(std::fs::read(image).unwrap()), before);
+    }
+    #[test]
+    fn nvme_reads_captured_bytes_after_source_changes() {
+        let dir = Dir::new();
+        let (image, original, snapshot) = fixture(&dir);
+        std::fs::write(image, vec![0; original.len()]).unwrap();
+        let mut rig = Rig::new(snapshot);
+        assert_eq!(rig.read_sector(1), original[512..1024]);
+        assert_eq!(&rig.read_sector(1)[..8], b"EFI PART");
+    }
+}
