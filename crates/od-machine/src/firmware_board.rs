@@ -4198,7 +4198,7 @@ impl LoadedFirmwareBoard {
             .filter(|_| fetch_cache)
             .map(|configs| std::rc::Rc::new(FetchCacheSweep::new(configs)));
         // The next call resumes a partial REP: its first boundary is inside the REP.
-        let mut partial_rep = false;
+        let mut partial_rep = self.vcpus[BOOT_VCPU_INDEX].skip_first_boundary;
         // S2-25 NXE slice: the walker's EFER is the board's `efer()` (the NXE bit of the guest EFER;
         // a guest `WRMSR IA32_EFER` that cleared NXE in an earlier run keeps it clear); a retired
         // NXE write of a quantum reaches the next one through `report.efer`.
@@ -4648,6 +4648,16 @@ impl LoadedFirmwareBoard {
                     cr0_journal.as_deref(),
                 )
             };
+            // Keep an unfinished REP across external calls, including a zero-budget call.
+            partial_rep = matches!(
+                report.exit,
+                PagedCpl0SetExit::Run(RunExit::RepIterationBudgetExhausted)
+            ) || (partial_rep
+                && report.instructions_executed == 0
+                && matches!(
+                    report.exit,
+                    PagedCpl0SetExit::Run(RunExit::InstructionBudgetExhausted)
+                ));
             if let Err(error) = board.apply_pending_display_pci_update() {
                 return ControlFlow::Break(Err(LinuxRunFailure {
                     error,
@@ -4656,10 +4666,6 @@ impl LoadedFirmwareBoard {
             }
             board.apply_pending_nic_pci_update();
             quanta += 1;
-            partial_rep = matches!(
-                report.exit,
-                PagedCpl0SetExit::Run(RunExit::RepIterationBudgetExhausted)
-            );
             // The walker of the next quantum starts from the CR3 the guest left.
             board.page_table_root = report.cr3;
             walker_efer = report.efer;
@@ -5043,6 +5049,7 @@ impl LoadedFirmwareBoard {
         if let Some(link) = &cr8_link {
             link.flush();
         }
+        self.vcpus[BOOT_VCPU_INDEX].skip_first_boundary = partial_rep;
         // The CPU state carries no CR3 outside this call, whatever way the loop ended.
         self.vcpus[BOOT_VCPU_INDEX].state.cr3 = None;
         // CR2 moves to the vCPU's `guest_cr2` cell (see the entry comment); the CPU state gets
@@ -11299,6 +11306,81 @@ mod tests {
         // Observation only: retired, quanta, exit and the state are those of the run without it.
         assert_eq!(with.run, without.run);
         assert_eq!(traced.state(), plain.state());
+    }
+
+    #[test]
+    fn persistent_windows_executor_keeps_state_and_honours_stop() {
+        // Synthetic host fixture, not a firmware or OS boot.
+        let code = [
+            0xB9, 0x77, 0x02, 0x00, 0x00, // mov ecx, IA32_PAT
+            0xB8, 0x06, 0x06, 0x06, 0x06, // mov eax, 0x06060606
+            0xBA, 0x06, 0x06, 0x06, 0x06, // mov edx, 0x06060606
+            0x0F, 0x30, // wrmsr
+            0x0F, 0x32, // rdmsr
+            0xF4,
+        ];
+        let mut image = minor2_image(&vec![0x90u8; 0x80]);
+        image[0x40..0x40 + code.len()].copy_from_slice(&code);
+        seal(&mut image);
+        let board = load_firmware_image(&image, &linux_config()).unwrap();
+        let entry = board.state().rip;
+        let mut split = crate::FirmwareUnifiedExecutor::new(board).unwrap();
+        assert_eq!(split.board().state().rip, entry);
+        for _ in 0..5 {
+            assert!(matches!(
+                split.run_quantum(1),
+                crate::FirmwareUnifiedQuantum::Run(FirmwareRunReport {
+                    exit: PagedProbeExit::BudgetExhausted,
+                    retired: 1,
+                    ..
+                })
+            ));
+        }
+        assert_eq!(
+            split.board().vcpus[BOOT_VCPU_INDEX].guest_pat,
+            0x0606_0606_0606_0606
+        );
+        assert!(matches!(
+            split.run_quantum(1),
+            crate::FirmwareUnifiedQuantum::Run(FirmwareRunReport {
+                exit: PagedProbeExit::Halted,
+                ..
+            })
+        ));
+        assert!(matches!(
+            split.run_quantum(1),
+            crate::FirmwareUnifiedQuantum::Terminal
+        ));
+        let mut whole = crate::FirmwareUnifiedExecutor::new(
+            load_firmware_image(&image, &linux_config()).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            whole.run_quantum(100),
+            crate::FirmwareUnifiedQuantum::Run(FirmwareRunReport {
+                exit: PagedProbeExit::Halted,
+                ..
+            })
+        ));
+        assert_eq!(split.board().state(), whole.board().state());
+        assert_eq!(
+            split.board().clock().now_ns(),
+            whole.board().clock().now_ns()
+        );
+        let mut stopped = crate::FirmwareUnifiedExecutor::new(
+            load_firmware_image(&image, &linux_config()).unwrap(),
+        )
+        .unwrap();
+        stopped.stop_handle().request();
+        assert!(matches!(
+            stopped.run_quantum(100),
+            crate::FirmwareUnifiedQuantum::HostStopped { retired: 0 }
+        ));
+        assert_eq!(stopped.board().state().rip, entry);
+        assert!(matches!(
+            stopped.run_quantum(1),
+            crate::FirmwareUnifiedQuantum::Terminal
+        ));
     }
 
     /// S7-32: the Windows guest of the unified loop runs on the xAPIC platform: CR8 is the TPR of

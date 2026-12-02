@@ -90,22 +90,26 @@ impl LinuxVcpuCells {
         self.syscall_mask.set(syscall_mask);
     }
 
+    pub(super) fn write_back(&self, vcpu: &mut Vcpu) {
+        vcpu.guest_efer = self.efer.get();
+        vcpu.guest_star = self.star.get();
+        vcpu.guest_lstar = self.lstar.get();
+        vcpu.guest_cstar = self.cstar.get();
+        vcpu.guest_sysenter_cs = self.sysenter_cs.get();
+        vcpu.guest_sysenter_esp = self.sysenter_esp.get();
+        vcpu.guest_sysenter_eip = self.sysenter_eip.get();
+        vcpu.guest_syscall_mask = self.syscall_mask.get();
+        vcpu.guest_kernel_gs_base = self.kernel_gs_base.get();
+        vcpu.guest_pat = self.pat.get();
+        vcpu.guest_misc_enable = self.misc_enable.get();
+        vcpu.guest_bios_sign_id = self.bios_sign_id.get();
+        vcpu.guest_mtrr = self.mtrr.get();
+        vcpu.guest_mca = self.mca.get();
+        vcpu.guest_fp.clone_from(&self.fp.borrow());
+    }
+
     pub(super) fn commit(self, vcpu: &mut Vcpu) {
-        vcpu.guest_efer = self.efer.into_inner();
-        vcpu.guest_star = self.star.into_inner();
-        vcpu.guest_lstar = self.lstar.into_inner();
-        vcpu.guest_cstar = self.cstar.into_inner();
-        vcpu.guest_sysenter_cs = self.sysenter_cs.into_inner();
-        vcpu.guest_sysenter_esp = self.sysenter_esp.into_inner();
-        vcpu.guest_sysenter_eip = self.sysenter_eip.into_inner();
-        vcpu.guest_syscall_mask = self.syscall_mask.into_inner();
-        vcpu.guest_kernel_gs_base = self.kernel_gs_base.into_inner();
-        vcpu.guest_pat = self.pat.into_inner();
-        vcpu.guest_misc_enable = self.misc_enable.into_inner();
-        vcpu.guest_bios_sign_id = self.bios_sign_id.into_inner();
-        vcpu.guest_mtrr = self.mtrr.into_inner();
-        vcpu.guest_mca = self.mca.into_inner();
-        vcpu.guest_fp = self.fp.into_inner();
+        self.write_back(vcpu);
     }
 }
 
