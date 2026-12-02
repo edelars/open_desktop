@@ -1,0 +1,32 @@
+# ADR-0028 — Bounded clipboard pipe cancellation ownership
+
+**Date:** 2026-12-02  
+**Task:** S11-27 / ISSUE-731  
+**Status:** chosen for offline implementation; Windows runtime and strict deadline unverified
+
+## Decision
+
+The Windows service remains the only COM2/ODAG agent. Its clipboard port and the separate interactive bridge each own one local named-pipe endpoint. A pipe timeout or stop must return a logical failure within the local two-second budget without freeing an outstanding `OVERLAPPED`, event, pipe handle, or I/O buffer. `CancelIoEx` requests cancellation but is not a completion signal.
+
+Allocate a stable, heap-owned operation context and a single process-wide quarantine slot before starting any asynchronous pipe I/O. The context holds the pipe handle and every operation that may overlap on it, including read-ahead plus a concurrent write. On timeout/disconnect, invalidate the local protocol generation, request cancellation for all pending operations, and poll their completion without an unbounded wait. If every operation is terminal, close the pipe and free the context. Otherwise move the whole context to quarantine and return timeout/stopped; no further I/O, protocol delivery, or second pipe connection is allowed while that slot is occupied. The existing endpoint worker may poll completion nonblocking while the process runs and resume accepting a new connection only after all operations complete and the old pipe closes.
+
+An unresolved context at service/bridge shutdown is deliberately retained in an immortal raw heap allocation until the own-process executable exits. Static smart pointers or containers whose destructors run during CRT shutdown are unsuitable: Windows still may access the `OVERLAPPED` and buffer. Every clipboard worker must exit and join before `SERVICE_STOPPED`; unresolved contexts are transferred to immortal storage before that status, with no subsequent polling, logging, callbacks, or endpoint/shared-state access. No detached cleanup worker runs after `SERVICE_STOPPED`, and no timeout path allocates a new worker or waits for cancellation. The quarantine capacity is one pipe context per process, with at most the endpoint's read-ahead and current transfer operations. Failure to reserve that capacity before I/O prevents the clipboard endpoint from starting. This is a fail-closed availability tradeoff: one cancellation that never completes disables clipboard until process restart, while time, shutdown, and file handling in the service continue.
+
+The two-second bound is on the caller's logical result and stop path, subject to normal Win32 call entry/return and scheduler delays; it does not promise that a peer observes physical pipe closure within two seconds. A late successful completion of quarantined I/O is discarded. Clipboard UI calls remain synchronous on the bridge's UI thread; a blocked call and an already-started SET side effect after detach are separate open parts of ISSUE-731. The service must not advertise `CLIPBOARD` until the complete endpoint ownership, bridge behavior, installer, and guest checks are verified.
+
+## Reason and rejected alternative
+
+`CancelIoEx` does not wait and does not guarantee immediate cancellation. Freeing or reusing a pending `OVERLAPPED` before completion is unsafe. Waiting with `GetOverlappedResult(..., TRUE)` preserves memory safety but has no strict time bound. A detached cleanup thread would leave service work after `SERVICE_STOPPED`; the service lifecycle requires cleanup before that status. Quarantine preserves memory safety and caps retained resources without enlarging the privileged service process into a second IPC service.
+
+## Verification gates
+
+1. Unit or fault-injection checks demonstrate a pending operation whose cancellation completion is delayed: caller returns by deadline, context remains valid, one-slot admission blocks a new pipe, late completion is discarded, and eventual completion permits reconnect. Exercise read-ahead plus write simultaneously and `ERROR_NOT_FOUND` races.
+2. Strict MinGW-w64 cross-build and independent code/security review cover both server and bridge client. No broad capability claim follows from compile-only evidence.
+3. In Windows guest, test stop, timeout, disconnect, active-console switch, delayed rendering, service restart, and malformed/zero-length pipe records. The owner deferred these guest checks; until they run, ISSUE-731 and S11-27 acceptance remain open.
+
+## Sources
+
+- [CancelIoEx completion and lifetime requirements](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-cancelioex)
+- [Windows I/O cancellation considerations](https://learn.microsoft.com/en-us/windows/win32/fileio/canceling-pending-i-o-operations)
+- [Overlapped named-pipe operations](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-server-using-overlapped-i-o)
+- [Service status lifecycle](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-setservicestatus)
