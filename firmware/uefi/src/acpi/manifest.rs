@@ -166,12 +166,13 @@ impl DeviceEntry {
 
 /// Most opt-in PCI functions a manifest describes besides NVMe (xHCI, NIC, audio).
 pub const MAX_PCI_FUNCTIONS: usize = 3;
+pub const MAX_PCI_NVME: usize = 4;
 
 /// The seven base handoff entries and validated optional devices used by ACPI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BoardManifest {
     devices: [DeviceEntry; DEVICE_COUNT],
-    pci_nvme: Option<PciRoute>,
+    pci_nvme: [Option<PciRoute>; MAX_PCI_NVME],
     rtc: Option<DeviceEntry>,
     /// Presence of the validated fixed COM2 agent channel (handoff v1.17).
     com2: bool,
@@ -225,7 +226,7 @@ impl BoardManifest {
         }
         Self {
             devices,
-            pci_nvme: None,
+            pci_nvme: [None; MAX_PCI_NVME],
             rtc: None,
             com2: false,
             pci_functions: [None; MAX_PCI_FUNCTIONS],
@@ -329,18 +330,34 @@ impl BoardManifest {
         {
             return Err(ManifestError::BadPciNvme);
         }
-        self.pci_nvme = Some(PciRoute {
+        let route = PciRoute {
             min: entry.base as u32,
             max: (end - 1) as u32,
             length: entry.length as u32,
             slot: entry.param0 as u8,
             gsi: entry.gsi,
-        });
+        };
+        let mut i = 0;
+        let mut free = None;
+        while i < MAX_PCI_NVME {
+            match self.pci_nvme[i] {
+                Some(other) if other.slot == route.slot || other.overlaps(&route) => {
+                    return Err(ManifestError::BadPciNvme);
+                }
+                None if free.is_none() => free = Some(i),
+                _ => {}
+            }
+            i += 1;
+        }
+        let Some(index) = free else {
+            return Err(ManifestError::BadPciNvme);
+        };
+        self.pci_nvme[index] = Some(route);
         Ok(())
     }
 
-    pub(super) const fn pci_nvme(&self) -> Option<PciRoute> {
-        self.pci_nvme
+    pub(super) const fn pci_nvme(&self) -> &[Option<PciRoute>; MAX_PCI_NVME] {
+        &self.pci_nvme
     }
 
     /// Adds an opt-in PCI function of bus 0 (found by the firmware's ECAM scan, not a handoff
@@ -367,10 +384,14 @@ impl BoardManifest {
         {
             return Err(ManifestError::BadPciFunction);
         }
-        if let Some(nvme) = self.pci_nvme
-            && (nvme.slot == route.slot || nvme.overlaps(&route))
-        {
-            return Err(ManifestError::BadPciFunction);
+        let mut n = 0;
+        while n < MAX_PCI_NVME {
+            if let Some(nvme) = self.pci_nvme[n]
+                && (nvme.slot == route.slot || nvme.overlaps(&route))
+            {
+                return Err(ManifestError::BadPciFunction);
+            }
+            n += 1;
         }
         let mut free = None;
         let mut i = 0;

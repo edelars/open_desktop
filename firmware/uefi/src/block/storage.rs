@@ -15,9 +15,7 @@ use crate::{
     device_path::{DEVICE_PATH_PROTOCOL_GUID, END_PATH_BYTES, memory_mapped_node},
     handoff::Handoff,
     mem::map::MemoryType,
-    nvme::driver::{
-        BLOCK_BYTES, Controller, Location, NAMESPACE_ID, REGISTERS_BASE, REGISTERS_BYTES,
-    },
+    nvme::driver::{BLOCK_BYTES, Controller, Location, NAMESPACE_ID},
     uefi::{
         guid::Guid,
         status::Status,
@@ -120,11 +118,8 @@ fn check(status: Status) -> Result<(), Status> {
 fn controller_prefix(location: Location) -> ([u8; PREFIX_MAX], usize) {
     let mut prefix = [0; PREFIX_MAX];
     match location {
-        Location::Fixed => {
-            prefix.copy_from_slice(&memory_mapped_node(
-                REGISTERS_BASE,
-                REGISTERS_BASE + REGISTERS_BYTES - 1,
-            ));
+        Location::Fixed { base, length } => {
+            prefix.copy_from_slice(&memory_mapped_node(base, base + length - 1));
             (prefix, PREFIX_MAX)
         }
         Location::Pci { device } => {
@@ -427,8 +422,22 @@ unsafe extern "efiapi" fn exit_boot_services(_: Event, controller: *mut c_void) 
 /// # Safety
 /// Called once during BSP startup with live Boot Services and the board's identity map.
 pub unsafe fn install(handoff: &Handoff<'_>, system: *mut SystemTable) -> Status {
-    let result = (|| {
-        let Some(controller) = (unsafe { Controller::discover(handoff) })? else {
+    let (_, count) = handoff.device_entries();
+    for index in 0..count {
+        if let Err(error) = unsafe { install_one(handoff, system, index) } {
+            return error;
+        }
+    }
+    Status::SUCCESS
+}
+
+unsafe fn install_one(
+    handoff: &Handoff<'_>,
+    system: *mut SystemTable,
+    index: usize,
+) -> Result<(), Status> {
+    (|| {
+        let Some(controller) = (unsafe { Controller::discover(handoff, index) })? else {
             return Ok(());
         };
         let pool = match Pool::allocate(size_of::<NamespaceStorage>()) {
@@ -541,13 +550,39 @@ pub unsafe fn install(handoff: &Handoff<'_>, system: *mut SystemTable) -> Status
         core::mem::forget(pool);
         core::mem::forget(partitions);
         publish
-    })();
-    result.err().unwrap_or(Status::SUCCESS)
+    })()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn three_fixed_and_pci_controllers_have_distinct_paths() {
+        let fixed = [0xfc00_1000, 0xfc04_0000, 0xfc04_4000];
+        let mut paths = Vec::new();
+        for base in fixed {
+            let (controller, namespace, _) = device_paths(
+                Location::Fixed {
+                    base,
+                    length: 0x2000,
+                },
+                0,
+            );
+            assert_eq!(&controller[8..16], &base.to_le_bytes());
+            paths.push((controller, namespace));
+        }
+        for device in [4, 8, 9] {
+            let (controller, namespace, _) = device_paths(Location::Pci { device }, 0);
+            paths.push((controller, namespace));
+        }
+        for i in 0..paths.len() {
+            for j in i + 1..paths.len() {
+                assert_ne!(paths[i].0, paths[j].0);
+                assert_ne!(paths[i].1, paths[j].1);
+            }
+        }
+    }
 
     /// S7-32: the PCI controller's paths, byte by byte from UEFI 2.11 §10.3: ACPI node (type 2,
     /// subtype 1, length 12, HID 0x0A0341D0 = PNP0A03, UID 0), PCI node (type 1, subtype 1, length
@@ -618,7 +653,13 @@ mod tests {
     /// 11, start 0xFC001000, end 0xFC002FFF) and the old layout of the partition path.
     #[test]
     fn the_fixed_controller_paths_keep_the_memory_mapped_node() {
-        let (controller, namespace, nodes) = device_paths(Location::Fixed, 0);
+        let (controller, namespace, nodes) = device_paths(
+            Location::Fixed {
+                base: crate::nvme::driver::REGISTERS_BASE,
+                length: crate::nvme::driver::REGISTERS_BYTES,
+            },
+            0,
+        );
         let mut mmio = vec![0x01, 0x03, 0x18, 0x00, 11, 0, 0, 0];
         mmio.extend_from_slice(&0xfc00_1000u64.to_le_bytes());
         mmio.extend_from_slice(&0xfc00_2fffu64.to_le_bytes());

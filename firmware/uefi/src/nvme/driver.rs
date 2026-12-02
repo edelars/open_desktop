@@ -76,7 +76,7 @@ fn namespace_read_only(nsattr: u8) -> Result<bool, Status> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Location {
     /// The firmware's fixed polled window (handoff v1.1/v1.2 entry).
-    Fixed,
+    Fixed { base: u64, length: u64 },
     /// BAR0 of function 0 of `device` on PCI bus 0 (handoff v1.3 entry with a slot).
     Pci { device: u8 },
 }
@@ -217,15 +217,17 @@ impl Drop for Busy<'_> {
 impl Controller {
     /// # Safety
     /// Call on the BSP with the live board's identity map and Boot Services allocator.
-    pub(crate) unsafe fn discover(handoff: &Handoff<'_>) -> Result<Option<Self>, Status> {
+    pub(crate) unsafe fn discover(
+        handoff: &Handoff<'_>,
+        index: usize,
+    ) -> Result<Option<Self>, Status> {
         let (devices, count) = handoff.device_entries();
-        let Some((index, entry)) = devices[..count]
-            .iter()
-            .enumerate()
-            .find(|(_, entry)| entry.device_type == device_type::NVME && entry.is_present())
-        else {
-            return Ok(None);
+        let Some(entry) = devices[..count].get(index) else {
+            return Err(Status::UNSUPPORTED);
         };
+        if entry.device_type != device_type::NVME || !entry.is_present() {
+            return Ok(None);
+        }
         // Every check that does not touch the controller comes first: the configuration space and
         // the registers are reached only for an entry the handoff fully describes.
         let (location, pci_target) = if entry.is_pci_nvme() {
@@ -244,8 +246,15 @@ impl Controller {
                 return Err(Status::UNSUPPORTED);
             }
             (Location::Pci { device }, Some((ecam, device)))
-        } else if entry.base == REGISTERS_BASE && entry.length == REGISTERS_BYTES {
-            (Location::Fixed, None)
+        } else if entry.length == REGISTERS_BYTES && entry.base.checked_add(entry.length).is_some()
+        {
+            (
+                Location::Fixed {
+                    base: entry.base,
+                    length: entry.length,
+                },
+                None,
+            )
         } else {
             return Err(Status::UNSUPPORTED);
         };

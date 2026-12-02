@@ -157,7 +157,7 @@ const fn split_devices(
     let mut base_entries = [filler; 7];
     let mut count = 0;
     let mut pm: Option<AcpiPmEntry> = None;
-    let mut nvme = None;
+    let mut nvme_count = 0;
     let mut rtc = None;
     let mut com2 = None;
     let mut i = 0;
@@ -167,7 +167,10 @@ const fn split_devices(
         if entry.device_type == device_type::ACPI_PM {
             pm = Some(tri!(AcpiPmEntry::from_entry(&entry), BlobError::Manifest));
         } else if entry.device_type == device_type::NVME {
-            nvme = Some(entry);
+            nvme_count += 1;
+            if nvme_count > super::manifest::MAX_PCI_NVME {
+                return Err(BlobError::Manifest(ManifestError::BadPciNvme));
+            }
         } else if entry.device_type == device_type::RTC_CMOS {
             rtc = Some(entry);
         } else if entry.device_type == device_type::COM2 {
@@ -181,8 +184,12 @@ const fn split_devices(
         }
     }
     tri!(manifest.set_base_entries(base_entries), BlobError::Manifest);
-    if let Some(entry) = nvme {
-        tri!(manifest.add_nvme(&entry), BlobError::Manifest);
+    i = 0;
+    while i < devices.len() {
+        if devices[i].device_type == device_type::NVME {
+            tri!(manifest.add_nvme(&devices[i]), BlobError::Manifest);
+        }
+        i += 1;
     }
     if let Some(entry) = rtc {
         tri!(manifest.add_rtc(entry), BlobError::Manifest);

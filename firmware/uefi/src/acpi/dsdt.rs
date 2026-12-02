@@ -243,7 +243,7 @@ struct PciRoot<'a> {
     segment: u16,
     start_bus: u16,
     crs: ResourceTemplate,
-    nvme: Option<PciRoute>,
+    nvme: &'a [Option<PciRoute>; super::manifest::MAX_PCI_NVME],
     /// Borrowed from the manifest: see `BoardManifest::pci_functions`.
     functions: &'a [Option<PciRoute>; MAX_PCI_FUNCTIONS],
 }
@@ -280,7 +280,7 @@ const fn prt_entry(b: &mut AmlBuilder<'_>, route: &PciRoute) -> Result<(), AmlEr
 impl<'a> PciRoot<'a> {
     const fn from_window(
         window: &EcamWindow,
-        nvme: Option<PciRoute>,
+        nvme: &'a [Option<PciRoute>; super::manifest::MAX_PCI_NVME],
         functions: &'a [Option<PciRoute>; MAX_PCI_FUNCTIONS],
     ) -> Result<Self, DsdtError> {
         let segment = window.segment;
@@ -304,8 +304,12 @@ impl<'a> PciRoot<'a> {
             template.io(true, CONF1_PORT_BASE, CONF1_PORT_BASE, 1, CONF1_PORT_LEN),
             DsdtError::Aml
         );
-        if let Some(route) = &nvme {
-            tri!(bar_window(&mut template, route), DsdtError::Aml);
+        let mut n = 0;
+        while n < super::manifest::MAX_PCI_NVME {
+            if let Some(route) = &nvme[n] {
+                tri!(bar_window(&mut template, route), DsdtError::Aml);
+            }
+            n += 1;
         }
         let mut i = 0;
         while i < MAX_PCI_FUNCTIONS {
@@ -334,8 +338,12 @@ impl<'a> PciRoot<'a> {
         tri!(b.name_resource_template("_CRS", &self.crs));
         tri!(b.begin_name("_PRT"));
         let prt = tri!(b.begin_package());
-        if let Some(route) = &self.nvme {
-            tri!(prt_entry(b, route));
+        let mut n = 0;
+        while n < super::manifest::MAX_PCI_NVME {
+            if let Some(route) = &self.nvme[n] {
+                tri!(prt_entry(b, route));
+            }
+            n += 1;
         }
         let mut i = 0;
         while i < MAX_PCI_FUNCTIONS {

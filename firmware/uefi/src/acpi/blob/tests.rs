@@ -581,3 +581,56 @@ fn fixture_equals_the_runtime_blob() {
         include_bytes!("../../../../../tests/fixtures/guest/stage4/acpi_blob/stage4_acpi_blob.bin");
     assert_eq!(FIXTURE, build(&STAGE4_DEVICES, 0).as_slice());
 }
+
+#[test]
+fn multi_nvme_routes_and_all_opt_in_functions_fit_runtime_tables() {
+    let mut devices = LINUX_NVME_DEVICES.to_vec();
+    for (base, slot, gsi) in [
+        (0xfc04_0000, 8, 20),
+        (0xfc04_4000, 9, 21),
+        (0xfc04_8000, 10, 22),
+    ] {
+        devices.push(DeviceEntry {
+            base,
+            param0: slot,
+            gsi,
+            ..LINUX_NVME_DEVICES[7]
+        });
+    }
+    let functions = [
+        PciRoute::new(5, 0xfc00_8000, 0x4000, 17).unwrap(),
+        PciRoute::new(6, 0xfc02_0000, 0x20000, 18).unwrap(),
+        PciRoute::new(7, 0xfc00_c000, 0x4000, 19).unwrap(),
+    ];
+    let mut out = vec![0; BUILD_CAPACITY];
+    let segments = build_segments::<false>(&devices, &functions, &mut out).unwrap();
+    let dsdt_len = le32(&out, segments.payload + RSDP_SLOT_LEN + 4) as usize;
+    let dsdt = &out[segments.payload + RSDP_SLOT_LEN..][..dsdt_len];
+    assert_eq!(validate_dsdt(dsdt), Ok(()));
+    for (slot, gsi) in [
+        (4, 16),
+        (8, 20),
+        (9, 21),
+        (10, 22),
+        (5, 17),
+        (6, 18),
+        (7, 19),
+    ] {
+        let route = [0x12, 0x0b, 4, 0x0c, 0xff, 0xff, slot, 0, 0, 0, 0x0a, gsi];
+        assert!(dsdt.windows(route.len()).any(|bytes| bytes == route));
+    }
+    for base in [0xfc00_4000u32, 0xfc04_0000, 0xfc04_4000, 0xfc04_8000] {
+        assert!(dsdt.windows(4).any(|bytes| bytes == base.to_le_bytes()));
+    }
+    assert_eq!(
+        dsdt.windows(6)
+            .filter(|w| *w == [0x87, 0x17, 0, 0, 0x0c, 1])
+            .count(),
+        7
+    );
+    devices.push(devices[7]);
+    assert_eq!(
+        build_segments::<false>(&devices, &[], &mut out).err(),
+        Some(BlobError::Manifest(ManifestError::BadPciNvme))
+    );
+}
