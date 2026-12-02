@@ -1,9 +1,9 @@
 #include "win32_clipboard_pipe_client.h"
 #include "win32_clipboard_pipe_read_ahead.h"
+#include "clipboard_quarantine_slot.hpp"
 
 #include <algorithm>
 #include <array>
-#include <new>
 
 struct ClipboardClientContext {
     HANDLE pipe{INVALID_HANDLE_VALUE};
@@ -22,6 +22,7 @@ struct ClipboardClientContext {
         if (event) CloseHandle(event);
     }
     bool cancel_and_poll() {
+        if (pipe == INVALID_HANDLE_VALUE) return true;
         if (pending) {
             CancelIoEx(pipe, &operation);
             if (GetOverlappedResult(pipe, &operation, &transferred, FALSE)) pending = false;
@@ -41,27 +42,8 @@ constexpr DWORD pipe_access = 0x0012019b;
 using Result = Win32ClipboardPipeClient::Result;
 using Status = Win32ClipboardPipeClient::Status;
 
-// Static raw storage is never destroyed at CRT shutdown; a pending kernel I/O
-// may retain the context until process exit. Only one context may be admitted.
-SRWLOCK slot_lock = SRWLOCK_INIT;
-ClipboardClientContext* slot = nullptr;
-bool quarantined = false;
-
-ClipboardClientContext* reserve_context() {
-    AcquireSRWLockExclusive(&slot_lock);
-    if (slot && quarantined && slot->cancel_and_poll()) {
-        delete slot;
-        slot = nullptr;
-        quarantined = false;
-    }
-    ClipboardClientContext* context = nullptr;
-    if (!slot) {
-        context = new (std::nothrow) ClipboardClientContext;
-        if (context) slot = context;
-    }
-    ReleaseSRWLockExclusive(&slot_lock);
-    return context;
-}
+// Retained raw contexts survive CRT destruction of the slot.
+ClipboardQuarantineSlot<ClipboardClientContext> slot;
 
 bool valid_wait(HANDLE stop, DWORD timeout) {
     return stop && stop != INVALID_HANDLE_VALUE && timeout != 0 && timeout != INFINITE;
@@ -104,15 +86,8 @@ Win32ClipboardPipeClient::~Win32ClipboardPipeClient() { close(); }
 
 void Win32ClipboardPipeClient::close() {
     if (context_) {
-        AcquireSRWLockExclusive(&slot_lock);
-        if (context_->pipe == INVALID_HANDLE_VALUE || context_->cancel_and_poll()) {
-            delete context_;
-            slot = nullptr;
-        } else {
-            quarantined = true;
-        }
+        slot.retire(context_);
         context_ = nullptr;
-        ReleaseSRWLockExclusive(&slot_lock);
     }
     session_ = {};
 }
@@ -120,7 +95,7 @@ void Win32ClipboardPipeClient::close() {
 Win32ClipboardPipeClient::Result Win32ClipboardPipeClient::connect(HANDLE stop, DWORD timeout) {
     close();
     if (!valid_wait(stop, timeout)) return {Status::transport_error, ERROR_INVALID_PARAMETER};
-    context_ = reserve_context();
+    context_ = slot.reserve();
     if (!context_) return {Status::transport_error, ERROR_BUSY};
     const ULONGLONG start = GetTickCount64();
     for (;;) {

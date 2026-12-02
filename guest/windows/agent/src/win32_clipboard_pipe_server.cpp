@@ -2,8 +2,8 @@
 
 #include "clipboard_pipe_v1.hpp"
 #include "win32_clipboard_pipe_read_ahead.h"
+#include "clipboard_quarantine_slot.hpp"
 #include <array>
-#include <new>
 
 #include <sddl.h>
 
@@ -27,6 +27,7 @@ struct ClipboardServerContext {
         if (event) CloseHandle(event);
     }
     bool cancel_and_poll() {
+        if (pipe == INVALID_HANDLE_VALUE) return true;
         if (pending) {
             CancelIoEx(pipe, &operation);
             if (GetOverlappedResult(pipe, &operation, &transferred, FALSE)) pending = false;
@@ -45,28 +46,9 @@ constexpr DWORD max_wait_ms = 2000;
 constexpr wchar_t pipe_security[] =
     L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019b;;;BU)";
 
-// The slot and lock have no destructor. A context left here at shutdown is
-// intentionally never freed; Windows may still reference its operation storage.
-SRWLOCK slot_lock = SRWLOCK_INIT;
-ClipboardServerContext* slot = nullptr;
-bool quarantined = false;
+// Retained raw contexts survive CRT destruction of the slot.
+ClipboardQuarantineSlot<ClipboardServerContext> slot;
 using Result = Win32ClipboardPipeServer::Result;
-
-ClipboardServerContext* reserve_context() {
-    AcquireSRWLockExclusive(&slot_lock);
-    if (slot && quarantined && slot->cancel_and_poll()) {
-        delete slot;
-        slot = nullptr;
-        quarantined = false;
-    }
-    ClipboardServerContext* context = nullptr;
-    if (!slot) {
-        context = new (std::nothrow) ClipboardServerContext;
-        if (context) slot = context;
-    }
-    ReleaseSRWLockExclusive(&slot_lock);
-    return context;
-}
 
 Result finish(ClipboardServerContext& context, HANDLE stop_event, DWORD timeout_ms) {
     HANDLE events[] = {stop_event, context.event};
@@ -90,15 +72,8 @@ Win32ClipboardPipeServer::~Win32ClipboardPipeServer() { close(); }
 
 void Win32ClipboardPipeServer::close() {
     if (context_) {
-        AcquireSRWLockExclusive(&slot_lock);
-        if (context_->pipe == INVALID_HANDLE_VALUE || context_->cancel_and_poll()) {
-            delete context_;
-            slot = nullptr;
-        } else {
-            quarantined = true;
-        }
+        slot.retire(context_);
         context_ = nullptr;
-        ReleaseSRWLockExclusive(&slot_lock);
     }
     client_session_ = 0xffffffffUL;
 }
@@ -127,7 +102,7 @@ Win32ClipboardPipeServer::Result Win32ClipboardPipeServer::has_message(bool& ava
 Win32ClipboardPipeServer::Result Win32ClipboardPipeServer::accept(HANDLE stop_event, DWORD timeout_ms) {
     close();
     if (!stop_event || stopped(stop_event)) return Result::stopped;
-    context_ = reserve_context();
+    context_ = slot.reserve();
     if (!context_) return Result::error;
     PSECURITY_DESCRIPTOR descriptor = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(pipe_security, SDDL_REVISION_1,
