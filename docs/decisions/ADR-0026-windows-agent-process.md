@@ -12,6 +12,8 @@ Clipboard access requires a small, separate per-user bridge in the active intera
 
 The service advertises `CLIPBOARD` in `HELLO` only when the bridge component is installed as part of this deployment, regardless of whether a user is currently logged on. That is a static implementation capability, not a claim that a bridge is connected. With no authenticated active bridge, incoming `CLIPBOARD_SET` receives `CLIPBOARD_ACK status 1` and outgoing changes are suppressed. Attach/detach never mutates the negotiated bits or sends a new `HELLO`, so an active file transfer or shutdown is not aborted for a session switch. Installing/removing the bridge requires a service restart and normal new `HELLO` negotiation. The host can still disable clipboard with its `enabled_bits`.
 
+The v1 file inbox is the fixed `OpenDesktop\AgentInbox` directory under `FOLDERID_ProgramData`, resolved by the service with `SHGetKnownFolderPath`. The installer creates it before starting the service and protects the directory and its `OpenDesktop` ancestor against writes by ordinary users; the service must fail closed on a missing or unsafe inbox and must never create directories from a host request. Users may read received files from the inbox but cannot create, replace, rename, or delete entries there. The service's file capability is static for one process lifetime and is advertised only when the inbox is ready at startup. Installation or ACL changes require a service restart and a new `HELLO` negotiation.
+
 At startup the service tests whether its token can enable each required privilege. It advertises `TIME_SET` and `SHUTDOWN` only for privileges actually present; successful `AdjustTokenPrivileges` must be followed by `GetLastError() == ERROR_SUCCESS`. Unexpected privilege loss returns the protocol's refusal status. `InitiateSystemShutdownExW` is called for local shutdown with `bForceAppsClosed = FALSE`. A successful API return sends `SHUTDOWN_ACK`, but it does not justify `SHUTDOWN_DONE`: Windows shutdown is asynchronous and can be cancelled. On `SERVICE_CONTROL_SHUTDOWN`, the control handler signals the serial worker and returns promptly; the worker sends `DONE` with a bounded write before the service reports stopped. If that late notification or write fails, the host times out; it must not infer clean guest storage solely from `DONE`.
 
 ## Reason
@@ -31,6 +33,8 @@ The owner specified a Windows service for S11-27. A service runs in Session 0 an
 
 Independent `gpt-6.1-sol/high` review on 2026-12-02 passed after two corrections: LocalSystem's remaining object authority is explicit, and the `CLIPBOARD` support bit is stable across bridge attachment. The review also confirmed `SERVICE_CONTROL_SHUTDOWN` as a defensible late `DONE` boundary, conditional on a pending host request and ordered `ACK`, while persistent-storage shutdown remains unaccepted without a host lifecycle fix and guest evidence.
 
+The fixed ProgramData inbox addition passed a separate `gpt-6.1-sol/high` architecture review on 2026-12-02. Implementation must check existing inbox and ancestor directories, ownership, write/delete/ACL-changing access, and reparse points before enabling `FILE_DROP`. `Win32FileSink::ready()` alone checks only the final directory's attributes and is not an ACL or ancestor check. Received files must inherit user read access; Windows deployment and runtime validation remain pending.
+
 ## Sources
 
 - [Windows service Session 0](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/nf-wtsapi32-wtsqueryusertoken)
@@ -40,3 +44,4 @@ Independent `gpt-6.1-sol/high` review on 2026-12-02 passed after two corrections
 - [InitiateSystemShutdownExW asynchronous semantics](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-initiatesystemshutdownexw)
 - [Named-pipe client session ID](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getnamedpipeclientsessionid)
 - [OpenClipboard ownership](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-openclipboard)
+- [ProgramData known-folder path](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shgetknownfolderpath)
