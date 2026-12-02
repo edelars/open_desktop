@@ -1,0 +1,488 @@
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <winsvc.h>
+
+#include "agent_session.hpp"
+#include "odag_v1.hpp"
+#include "win32_platform.h"
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cwchar>
+#include <iterator>
+#include <span>
+#include <thread>
+#include <vector>
+
+namespace od::agent {
+namespace {
+
+constexpr wchar_t kServiceName[] = L"OpenDesktopGuestAgent";
+constexpr DWORD kReadTimeoutMs = 100;
+constexpr DWORD kWriteTimeoutMs = 5'000;
+constexpr std::uint64_t kByteTimeoutNs = 2'000'000'000ULL;
+constexpr std::uint64_t kDiagnosticsPeriodNs = 60'000'000'000ULL;
+constexpr std::uint16_t kTypeError = 0x0005;
+constexpr std::uint16_t kTypeShutdownAck = 0x0021;
+constexpr std::uint16_t kTypeShutdownDone = 0x0022;
+constexpr std::uint16_t kErrorPayloadTooLarge = 4;
+
+enum class StopReason : LONG { none, stop, shutdown };
+
+struct ServiceState {
+  SRWLOCK lifecycle_lock = SRWLOCK_INIT;
+  SERVICE_STATUS_HANDLE status_handle{};
+  HANDLE stop_event{};
+  SERVICE_STATUS current_status{};
+  bool finalizing{};
+  std::atomic<StopReason> stop_reason{StopReason::none};
+  std::atomic<bool> shutdown_request_accepted{false};
+  std::atomic<DWORD> failure_error{NO_ERROR};
+};
+
+struct ReceivedErrorSummary {
+  std::uint64_t count{};
+  std::uint16_t last_code{};
+  std::uint32_t last_seq{};
+};
+
+void log_message(const wchar_t* message) noexcept {
+  OutputDebugStringW(message);
+}
+
+void log_os_error(const wchar_t* operation, DWORD error) noexcept {
+  wchar_t message[192]{};
+  std::swprintf(message, std::size(message), L"ODAG service: %ls failed (%lu)\n",
+                operation, static_cast<unsigned long>(error));
+  log_message(message);
+}
+
+void log_diagnostics(const odag_v1::ParserStats& parser_stats,
+                     std::uint64_t rx_frames, std::uint64_t tx_frames,
+                     std::uint64_t oversized_errors,
+                     const ReceivedErrorSummary& errors) noexcept {
+  wchar_t message[384]{};
+  std::swprintf(
+      message, std::size(message),
+      L"ODAG service: rx=%llu tx=%llu oversized_errors=%llu dropped=%llu "
+      L"bad_header_crc=%llu bad_payload_crc=%llu invalid_version=%llu "
+      L"oversized=%llu byte_timeouts=%llu received_errors=%llu "
+      L"last_error_code=%u last_error_seq=%lu\n",
+      static_cast<unsigned long long>(rx_frames),
+      static_cast<unsigned long long>(tx_frames),
+      static_cast<unsigned long long>(oversized_errors),
+      static_cast<unsigned long long>(parser_stats.dropped_bytes),
+      static_cast<unsigned long long>(parser_stats.bad_header_crc),
+      static_cast<unsigned long long>(parser_stats.bad_payload_crc),
+      static_cast<unsigned long long>(parser_stats.invalid_version),
+      static_cast<unsigned long long>(parser_stats.oversized),
+      static_cast<unsigned long long>(parser_stats.byte_timeouts),
+      static_cast<unsigned long long>(errors.count),
+      static_cast<unsigned>(errors.last_code),
+      static_cast<unsigned long>(errors.last_seq));
+  log_message(message);
+}
+
+std::uint64_t monotonic_now_ns() noexcept {
+  const auto elapsed = std::chrono::steady_clock::now().time_since_epoch();
+  return static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+}
+
+class Win32AgentPlatform final : public AgentPlatform {
+ public:
+  explicit Win32AgentPlatform(win32_platform::Capabilities capabilities) noexcept
+      : capabilities_(capabilities) {}
+
+  std::uint64_t monotonic_ns() noexcept override { return monotonic_now_ns(); }
+
+  std::int64_t utc_ns() noexcept override {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+  }
+
+  bool can_set_time() const noexcept override {
+    return capabilities_.time_set.available;
+  }
+
+  bool can_shutdown() const noexcept override {
+    return capabilities_.shutdown.available;
+  }
+
+  AgentOperationResult set_utc_ns(std::int64_t utc_ns) noexcept override {
+    const auto result = win32_platform::set_utc_time_ns(utc_ns);
+    if (result.succeeded()) return {};
+    return {result.code == win32_platform::StatusCode::privilege_unavailable
+                ? AgentOperationStatus::privilege_unavailable
+                : AgentOperationStatus::os_error,
+            result.os_error};
+  }
+
+  AgentOperationResult request_nonforced_shutdown() noexcept override {
+    const auto result = win32_platform::request_nonforced_shutdown();
+    if (result.succeeded()) return {};
+    return {result.code == win32_platform::StatusCode::privilege_unavailable
+                ? AgentOperationStatus::privilege_unavailable
+                : AgentOperationStatus::os_error,
+            result.os_error};
+  }
+
+ private:
+  win32_platform::Capabilities capabilities_;
+};
+
+bool write_frames(win32_platform::SerialPort& serial,
+                  const std::vector<odag_v1::Frame>& frames,
+                  ServiceState& state, std::uint64_t& tx_frames) {
+  const auto frame_allowed = [](StopReason reason, const odag_v1::Frame& frame) {
+    return reason != StopReason::shutdown || frame.type == kTypeShutdownAck ||
+           frame.type == kTypeShutdownDone;
+  };
+  for (const auto& frame : frames) {
+    auto stop_reason = state.stop_reason.load(std::memory_order_acquire);
+    if (stop_reason == StopReason::stop) return false;
+    if (!frame_allowed(stop_reason, frame)) continue;
+
+    const auto bytes = odag_v1::encode(frame);
+    stop_reason = state.stop_reason.load(std::memory_order_acquire);
+    if (stop_reason == StopReason::stop) return false;
+    if (!frame_allowed(stop_reason, frame)) continue;
+    const auto result = serial.write_all(bytes, kWriteTimeoutMs);
+    if (!result.status.succeeded()) {
+      log_os_error(L"serial write", result.status.os_error);
+      state.failure_error.store(result.status.os_error, std::memory_order_release);
+      return false;
+    }
+    ++tx_frames;
+    if (frame.type == kTypeShutdownAck && frame.payload.size() == 8 &&
+        frame.payload[0] == 0 && frame.payload[1] == 0) {
+      state.shutdown_request_accepted.store(true, std::memory_order_release);
+    }
+  }
+  return true;
+}
+
+bool emit_oversize_error(const odag_v1::ParseEvent& event,
+                         od::agent::odag_v1::StreamParser& parser,
+                         win32_platform::SerialPort& serial,
+                         ServiceState& state, std::uint64_t& tx_frames,
+                         std::uint64_t& oversized_errors) {
+  // The parser already suppresses oversized ERROR frames. Keep the guard here
+  // as a protocol boundary in case another parser implementation is substituted.
+  if (event.offending_type == kTypeError) return true;
+
+  odag_v1::Frame error{odag_v1::kVersion, kTypeError, event.seq,
+                       std::vector<std::uint8_t>(8, 0)};
+  const auto put_u16 = [&error](std::size_t offset, std::uint16_t value) {
+    error.payload[offset] = static_cast<std::uint8_t>(value);
+    error.payload[offset + 1] = static_cast<std::uint8_t>(value >> 8);
+  };
+  const auto put_u32 = [&error](std::size_t offset, std::uint32_t value) {
+    for (unsigned i = 0; i < 4; ++i) {
+      error.payload[offset + i] = static_cast<std::uint8_t>(value >> (8 * i));
+    }
+  };
+  put_u16(0, kErrorPayloadTooLarge);
+  put_u16(2, event.offending_type);
+  put_u32(4, parser.max_payload());
+  ++oversized_errors;
+  return write_frames(serial, {error}, state, tx_frames);
+}
+
+bool finish_shutdown_notification(ServiceState& state, AgentSession& session,
+                                  win32_platform::SerialPort& serial,
+                                  std::uint64_t& tx_frames) {
+  if (state.stop_reason.load(std::memory_order_acquire) != StopReason::shutdown) {
+    return false;
+  }
+  if (state.shutdown_request_accepted.load(std::memory_order_acquire)) {
+    const auto done = session.notify_os_shutdown();
+    (void)write_frames(serial, done, state, tx_frames);
+  }
+  return true;
+}
+
+bool handle_parse_event(const odag_v1::ParseEvent& event,
+                        odag_v1::StreamParser& parser, AgentSession& session,
+                        win32_platform::SerialPort& serial, ServiceState& state,
+                        std::uint64_t& rx_frames, std::uint64_t& tx_frames,
+                        std::uint64_t& oversized_errors,
+                        ReceivedErrorSummary& received_errors) {
+  if (state.stop_reason.load(std::memory_order_acquire) != StopReason::none) {
+    return true;
+  }
+  if (event.kind == odag_v1::EventKind::payload_too_large) {
+    return emit_oversize_error(event, parser, serial, state, tx_frames,
+                               oversized_errors);
+  }
+
+  ++rx_frames;
+  if (event.frame.type == kTypeError && event.frame.payload.size() >= 2) {
+    ++received_errors.count;
+    received_errors.last_code = static_cast<std::uint16_t>(event.frame.payload[0]) |
+                                (static_cast<std::uint16_t>(event.frame.payload[1]) << 8);
+    received_errors.last_seq = event.frame.seq;
+  }
+
+  const auto responses = session.receive(event.frame);
+  parser.set_max_payload(session.receive_max_payload());
+  return write_frames(serial, responses, state, tx_frames);
+}
+
+void run_serial_worker(ServiceState& state) {
+  win32_platform::SerialPort serial;
+  // One bounded startup attempt; a failed open stops the service so SCM can
+  // report failure and an operator can restart it after fixing COM2.
+  const auto open_status = serial.open_com2();
+  if (!open_status.succeeded()) {
+    log_os_error(L"single COM2 startup attempt", open_status.os_error);
+    state.failure_error.store(open_status.os_error, std::memory_order_release);
+    return;
+  }
+
+  const auto capabilities = win32_platform::probe_capabilities();
+  if (!capabilities.time_set.available) {
+    log_os_error(L"enable SeSystemtimePrivilege",
+                 capabilities.time_set.os_error);
+  }
+  if (!capabilities.shutdown.available) {
+    log_os_error(L"enable SeShutdownPrivilege",
+                 capabilities.shutdown.os_error);
+  }
+
+  Win32AgentPlatform platform(capabilities);
+  AgentSession session(platform, AgentSessionConfig{odag_v1::kMaxPayload,
+                                                    "open-desktop-agent/1"});
+  odag_v1::StreamParser parser;
+  parser.set_max_payload(1'024);
+
+  std::uint64_t rx_frames = 0;
+  std::uint64_t tx_frames = 0;
+  std::uint64_t oversized_errors = 0;
+  ReceivedErrorSummary received_errors;
+  auto now = monotonic_now_ns();
+  auto last_byte_ns = now;
+  auto next_diagnostics_ns = now + kDiagnosticsPeriodNs;
+
+  if (!write_frames(serial, session.start(), state, tx_frames)) return;
+
+  std::array<std::uint8_t, 1024> input{};
+  bool io_ok = true;
+  while (true) {
+    if (finish_shutdown_notification(state, session, serial, tx_frames)) break;
+    if (WaitForSingleObject(state.stop_event, 0) == WAIT_OBJECT_0 ||
+        state.stop_reason.load(std::memory_order_acquire) == StopReason::stop) {
+      if (finish_shutdown_notification(state, session, serial, tx_frames)) break;
+      break;
+    }
+
+    const auto read = serial.read_some(input, kReadTimeoutMs);
+    if (read.status.succeeded()) {
+      now = monotonic_now_ns();
+      if (now >= last_byte_ns && now - last_byte_ns >= kByteTimeoutNs) {
+        parser.on_byte_timeout([&](const odag_v1::ParseEvent& event) {
+          if (io_ok) {
+            io_ok = handle_parse_event(event, parser, session, serial, state,
+                                       rx_frames, tx_frames, oversized_errors,
+                                       received_errors);
+          }
+        });
+        if (!io_ok) {
+          (void)finish_shutdown_notification(state, session, serial, tx_frames);
+          break;
+        }
+        if (finish_shutdown_notification(state, session, serial, tx_frames)) {
+          break;
+        }
+        if (state.stop_reason.load(std::memory_order_acquire) == StopReason::stop) {
+          break;
+        }
+      }
+      last_byte_ns = now;
+      parser.feed(std::span<const std::uint8_t>(input.data(), read.transferred),
+                  [&](const odag_v1::ParseEvent& event) {
+                    if (io_ok) {
+                      io_ok = handle_parse_event(event, parser, session, serial,
+                                                 state, rx_frames, tx_frames,
+                                                 oversized_errors,
+                                                 received_errors);
+                    }
+                  });
+      if (!io_ok) {
+        if (finish_shutdown_notification(state, session, serial, tx_frames)) break;
+        break;
+      }
+    } else if (read.status.code != win32_platform::StatusCode::timeout) {
+      log_os_error(L"serial read", read.status.os_error);
+      state.failure_error.store(read.status.os_error, std::memory_order_release);
+      (void)finish_shutdown_notification(state, session, serial, tx_frames);
+      break;
+    } else {
+      now = monotonic_now_ns();
+      if (now >= last_byte_ns && now - last_byte_ns >= kByteTimeoutNs) {
+        parser.on_byte_timeout([&](const odag_v1::ParseEvent& event) {
+          if (io_ok) {
+            io_ok = handle_parse_event(event, parser, session, serial, state,
+                                       rx_frames, tx_frames, oversized_errors,
+                                       received_errors);
+          }
+        });
+        last_byte_ns = now;
+        if (!io_ok) {
+          (void)finish_shutdown_notification(state, session, serial, tx_frames);
+          break;
+        }
+      }
+    }
+
+    if (finish_shutdown_notification(state, session, serial, tx_frames)) break;
+
+    if (WaitForSingleObject(state.stop_event, 0) == WAIT_OBJECT_0 ||
+        state.stop_reason.load(std::memory_order_acquire) != StopReason::none) {
+      if (finish_shutdown_notification(state, session, serial, tx_frames)) break;
+      break;
+    }
+
+    const auto tick_frames = session.tick();
+    parser.set_max_payload(session.receive_max_payload());
+    if (!write_frames(serial, tick_frames, state, tx_frames)) {
+      if (finish_shutdown_notification(state, session, serial, tx_frames)) break;
+      break;
+    }
+
+    now = monotonic_now_ns();
+    if (now >= next_diagnostics_ns) {
+      log_diagnostics(parser.stats(), rx_frames, tx_frames, oversized_errors,
+                      received_errors);
+      next_diagnostics_ns = now + kDiagnosticsPeriodNs;
+    }
+  }
+  (void)io_ok;
+}
+
+void set_status_locked(ServiceState& state, DWORD current_state, DWORD controls,
+                       DWORD win32_exit_code = NO_ERROR,
+                       DWORD service_exit_code = 0, DWORD checkpoint = 0,
+                       DWORD wait_hint = 0) noexcept {
+  SERVICE_STATUS status{};
+  status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+  status.dwCurrentState = current_state;
+  status.dwControlsAccepted = controls;
+  status.dwWin32ExitCode = win32_exit_code;
+  status.dwServiceSpecificExitCode = service_exit_code;
+  status.dwCheckPoint = checkpoint;
+  status.dwWaitHint = wait_hint;
+  state.current_status = status;
+  if (!SetServiceStatus(state.status_handle, &status)) {
+    log_os_error(L"SetServiceStatus", GetLastError());
+  }
+}
+
+void set_status(ServiceState& state, DWORD current_state, DWORD controls,
+                DWORD win32_exit_code = NO_ERROR,
+                DWORD service_exit_code = 0, DWORD checkpoint = 0,
+                DWORD wait_hint = 0) noexcept {
+  AcquireSRWLockExclusive(&state.lifecycle_lock);
+  if (!state.finalizing) {
+    set_status_locked(state, current_state, controls, win32_exit_code,
+                      service_exit_code, checkpoint, wait_hint);
+  }
+  ReleaseSRWLockExclusive(&state.lifecycle_lock);
+}
+
+void finish_service(ServiceState& state, DWORD win32_exit_code) noexcept {
+  AcquireSRWLockExclusive(&state.lifecycle_lock);
+  state.finalizing = true;
+  if (state.stop_event != nullptr) {
+    CloseHandle(state.stop_event);
+    state.stop_event = nullptr;
+  }
+  set_status_locked(state, SERVICE_STOPPED, 0, win32_exit_code);
+  ReleaseSRWLockExclusive(&state.lifecycle_lock);
+}
+
+DWORD WINAPI service_control_handler(DWORD control, DWORD, void*,
+                                     void* context) noexcept {
+  auto& state = *static_cast<ServiceState*>(context);
+  AcquireSRWLockExclusive(&state.lifecycle_lock);
+  if (state.finalizing) {
+    ReleaseSRWLockExclusive(&state.lifecycle_lock);
+    return NO_ERROR;
+  }
+
+  DWORD result = NO_ERROR;
+  switch (control) {
+    case SERVICE_CONTROL_STOP: {
+      auto expected = StopReason::none;
+      state.stop_reason.compare_exchange_strong(
+          expected, StopReason::stop, std::memory_order_acq_rel);
+      set_status_locked(state, SERVICE_STOP_PENDING, 0, NO_ERROR, 0, 1, 50'000);
+      SetEvent(state.stop_event);
+      break;
+    }
+    case SERVICE_CONTROL_SHUTDOWN:
+      state.stop_reason.store(StopReason::shutdown, std::memory_order_release);
+      set_status_locked(state, SERVICE_STOP_PENDING, 0, NO_ERROR, 0, 1, 50'000);
+      SetEvent(state.stop_event);
+      break;
+    case SERVICE_CONTROL_INTERROGATE:
+      if (state.current_status.dwCurrentState != 0 &&
+          !SetServiceStatus(state.status_handle, &state.current_status)) {
+        log_os_error(L"SetServiceStatus(interrogate)", GetLastError());
+      }
+      break;
+    default:
+      result = ERROR_CALL_NOT_IMPLEMENTED;
+      break;
+  }
+  ReleaseSRWLockExclusive(&state.lifecycle_lock);
+  return result;
+}
+
+void WINAPI service_main(DWORD, wchar_t**) {
+  static ServiceState state;
+  state.status_handle = RegisterServiceCtrlHandlerExW(
+      kServiceName, service_control_handler, &state);
+  if (state.status_handle == nullptr) {
+    log_os_error(L"RegisterServiceCtrlHandlerExW", GetLastError());
+    return;
+  }
+  set_status(state, SERVICE_START_PENDING, 0, NO_ERROR, 0, 1, 10'000);
+
+  state.stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (state.stop_event == nullptr) {
+    const auto error = GetLastError();
+    log_os_error(L"CreateEvent", error);
+    finish_service(state, error);
+    return;
+  }
+
+  set_status(state, SERVICE_RUNNING,
+             SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN);
+
+  std::thread worker([] { run_serial_worker(state); });
+  worker.join();
+
+  const auto failure = state.failure_error.load(std::memory_order_acquire);
+  finish_service(state, failure);
+}
+
+}  // namespace
+}  // namespace od::agent
+
+int wmain() {
+  SERVICE_TABLE_ENTRYW service_table[] = {
+      {const_cast<LPWSTR>(od::agent::kServiceName), od::agent::service_main},
+      {nullptr, nullptr},
+  };
+  if (!StartServiceCtrlDispatcherW(service_table)) {
+    const auto error = GetLastError();
+    od::agent::log_os_error(L"StartServiceCtrlDispatcherW", error);
+    return static_cast<int>(error);
+  }
+  return 0;
+}
