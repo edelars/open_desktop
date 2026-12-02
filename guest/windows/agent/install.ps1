@@ -8,12 +8,18 @@ A failed installation may leave partial state for an administrator to inspect.
 param(
     [Parameter(Mandatory = $true)]
     [ValidateNotNullOrEmpty()]
-    [string] $AgentExe
+    [string] $AgentExe,
+    [Parameter(Mandatory = $true)]
+    [ValidateNotNullOrEmpty()]
+    [string] $BridgeExe
 )
 
 if ($PSVersionTable.PSEdition -ne 'Desktop' -or $PSVersionTable.PSVersion.Major -ne 5 -or
     $PSVersionTable.PSVersion.Minor -ne 1) {
     throw 'This installer requires Windows PowerShell Desktop 5.1.'
+}
+if (-not [Environment]::Is64BitOperatingSystem -or -not [Environment]::Is64BitProcess) {
+    throw 'This installer requires 64-bit Windows and 64-bit PowerShell.'
 }
 
 Set-StrictMode -Version Latest
@@ -116,6 +122,9 @@ $script:handles = New-Object 'System.Collections.Generic.List[Microsoft.Win32.Sa
 try {
     $source = (Resolve-Path -LiteralPath $AgentExe).ProviderPath
     if (-not [IO.File]::Exists($source) -or [IO.Path]::GetExtension($source) -ine '.exe') { throw 'AgentExe must be an existing EXE file.' }
+    $bridgeSource = (Resolve-Path -LiteralPath $BridgeExe).ProviderPath
+    if (-not [IO.File]::Exists($bridgeSource) -or [IO.Path]::GetExtension($bridgeSource) -ine '.exe') { throw 'BridgeExe must be an existing EXE file.' }
+    if ($source -ieq $bridgeSource) { throw 'AgentExe and BridgeExe must be different files.' }
     $data = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)
     $programs = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)
     Lock-And-CheckAncestors $data $true
@@ -125,8 +134,13 @@ try {
     $binaryRoot = Join-Path $programs 'OpenDesktop'
     $binaryDir = Join-Path $binaryRoot 'Agent'
     $binary = Join-Path $binaryDir 'OpenDesktopGuestAgent.exe'
+    $bridgeBinary = Join-Path $binaryDir 'OpenDesktopClipboardBridge.exe'
+    $bridgeCommand = '"' + $bridgeBinary + '"'
+    if ($bridgeCommand.Length -gt 260) { throw 'Clipboard bridge Run command must be at most 260 characters.' }
     $sourceKey = 'SYSTEM\CurrentControlSet\Services\EventLog\Application\OpenDesktopGuestAgent'
     $servicesKey = 'SYSTEM\CurrentControlSet\Services\OpenDesktopGuestAgent'
+    $runKeyPath = 'Software\Microsoft\Windows\CurrentVersion\Run'
+    $runValueName = 'OpenDesktopClipboardBridge'
     foreach ($name in @($dataRoot, $binaryRoot)) {
         if (Test-Path -LiteralPath $name) { throw "Install-once path already exists: $name" }
     }
@@ -134,6 +148,14 @@ try {
         $existing = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($key)
         if ($null -ne $existing) { $existing.Dispose(); throw "Install-once registry key already exists: $key" }
     }
+    $machine64 = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+    try {
+        $runKey = $machine64.OpenSubKey($runKeyPath, $true)
+        if ($null -eq $runKey) { throw 'Could not open the 64-bit machine Run key.' }
+        try {
+            if ($runKey.GetValueNames() -icontains $runValueName) { throw "Install-once Run value already exists: $runValueName" }
+        } finally { $runKey.Dispose() }
+    } finally { $machine64.Dispose() }
     New-ProtectedDirectory $dataRoot $true
     New-ProtectedDirectory $inbox $true
     New-ProtectedDirectory $binaryRoot $true
@@ -143,6 +165,11 @@ try {
     $inputFile = [IO.File]::Open($source, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
     try {
         $outputFile = [IO.File]::Open($binary, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        try { $inputFile.CopyTo($outputFile) } finally { $outputFile.Dispose() }
+    } finally { $inputFile.Dispose() }
+    $inputFile = [IO.File]::Open($bridgeSource, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        $outputFile = [IO.File]::Open($bridgeBinary, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
         try { $inputFile.CopyTo($outputFile) } finally { $outputFile.Dispose() }
     } finally { $inputFile.Dispose() }
     # Create disabled: no automatic or manual start before configuration completes.
@@ -156,6 +183,15 @@ try {
         $eventKey.SetValue('EventMessageFile', $binary, [Microsoft.Win32.RegistryValueKind]::ExpandString)
         $eventKey.SetValue('TypesSupported', 5, [Microsoft.Win32.RegistryValueKind]::DWord)
     } finally { $eventKey.Dispose() }
+    $machine64 = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+    try {
+        $runKey = $machine64.OpenSubKey($runKeyPath, $true)
+        if ($null -eq $runKey) { throw 'Could not open the 64-bit machine Run key.' }
+        try {
+            if ($runKey.GetValueNames() -icontains $runValueName) { throw "Install-once Run value already exists: $runValueName" }
+            $runKey.SetValue($runValueName, $bridgeCommand, [Microsoft.Win32.RegistryValueKind]::String)
+        } finally { $runKey.Dispose() }
+    } finally { $machine64.Dispose() }
     Invoke-Sc @('config', 'OpenDesktopGuestAgent', 'start=', 'auto')
     Invoke-Sc @('start', 'OpenDesktopGuestAgent')
     Write-Host 'OpenDesktopGuestAgent installed and start requested.'
