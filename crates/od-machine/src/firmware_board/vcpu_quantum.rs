@@ -442,7 +442,7 @@ pub(crate) struct ThreadQuantumEnv<'a> {
     pub(crate) acpi_pm: Option<AcpiPmHandle>,
     pub(crate) pit: Option<Pit8254Handle>,
     pub(crate) stop_on_pit_write: bool,
-    pub(crate) nvme: Option<crate::NvmeHandle>,
+    pub(crate) nvme: Vec<crate::NvmeHandle>,
     pub(crate) uart_irq_source: Option<&'a UartPicIrqSource>,
     pub(crate) uart_ioapic_source: Option<&'a UartIoapicIrqSource>,
     /// Clock read by a shared Linux-profile interpreter; the scheduler owns advancement.
@@ -462,36 +462,34 @@ impl ThreadQuantumEnv<'_> {
         stop: &mut dyn FnMut() -> bool,
         committed_write: &mut dyn FnMut(GuestPhysicalRange),
     ) -> bool {
-        let Some(nvme) = &self.nvme else {
-            return false;
-        };
         let mut written = Vec::new();
-        loop {
-            // The caller may observe a device while polling STOP. Poll only between batches,
-            // after releasing the device lock and publishing the previous batch's observations.
-            if stop() {
-                return true;
-            }
-            if self.machine_stop_request().is_some() {
-                return false;
-            }
-            let Some(report) = nvme
-                .try_service_one_pending_ram(self.bus.physical_memory(), |range| {
-                    written.push(range)
-                })
-            else {
-                // Another worker can be inside a synchronous provider. Do not queue a new
-                // command behind its lock without first polling STOP again.
-                std::thread::park_timeout(std::time::Duration::from_micros(200));
-                continue;
-            };
-            for range in written.drain(..) {
-                committed_write(range);
-            }
-            if report.commands == 0 && report.completions == 0 {
-                return false;
+        for nvme in &self.nvme {
+            loop {
+                // Poll STOP only between batches after publishing committed DMA writes.
+                if stop() {
+                    return true;
+                }
+                if self.machine_stop_request().is_some() {
+                    return false;
+                }
+                let Some(report) = nvme
+                    .try_service_one_pending_ram(self.bus.physical_memory(), |range| {
+                        written.push(range)
+                    })
+                else {
+                    // Do not wait for a contended provider without polling STOP again.
+                    std::thread::park_timeout(std::time::Duration::from_micros(200));
+                    continue;
+                };
+                for range in written.drain(..) {
+                    committed_write(range);
+                }
+                if report.commands == 0 && report.completions == 0 {
+                    break;
+                }
             }
         }
+        false
     }
 
     /// Take the outstanding device-time requests from the shared board.
@@ -606,8 +604,8 @@ pub(crate) fn run_shared_set_quantum(
         if continuation
             || env
                 .nvme
-                .as_ref()
-                .is_some_and(crate::NvmeHandle::doorbell_pending_or_contended)
+                .iter()
+                .any(crate::NvmeHandle::doorbell_pending_or_contended)
         {
             *pending = env.service_nvme_until(stop, &mut |_| {});
             *machine_stop = env.machine_stop_request();

@@ -256,9 +256,7 @@ impl HostDeviceWork for ThreadQuantumEnv<'_> {
     }
 
     fn nvme_pending(&self) -> bool {
-        self.nvme
-            .as_ref()
-            .is_some_and(crate::NvmeHandle::doorbell_pending)
+        self.nvme.iter().any(crate::NvmeHandle::doorbell_pending)
     }
 
     fn service_nvme_until(

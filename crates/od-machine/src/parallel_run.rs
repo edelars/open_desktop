@@ -960,7 +960,7 @@ impl Worker<'_, '_, '_, '_> {
 
     /// The loop of the thread of one vCPU.
     fn run(&self) {
-        if self.shared.source_free && self.env.nvme.is_some() {
+        if self.shared.source_free && !self.env.nvme.is_empty() {
             self.run_loop::<true>();
         } else {
             self.run_loop::<false>();
@@ -1756,8 +1756,8 @@ fn run_threads_inner<R>(
     } else if source_free
         && env
             .nvme
-            .as_ref()
-            .is_some_and(crate::NvmeHandle::doorbell_pending_or_contended)
+            .iter()
+            .any(crate::NvmeHandle::doorbell_pending_or_contended)
     {
         // Reserve the carried-in doorbell for the BSP before any peer can finish the run.
         shared.cells[BOOT_VCPU_INDEX].nvme_work.store(true, SEQ);
@@ -1948,6 +1948,88 @@ mod tests {
         patch(&mut board, ASQ, &identify);
 
         (board, doorbell, cr3)
+    }
+
+    #[test]
+    fn parallel_nvme_drain_services_each_controller_and_preserves_stop() {
+        use crate::{AccessWidth, BusDevice, DeviceAccess, IoSpace, NvmeConfig, NvmeDevice};
+        let (mut board, first_doorbell, _) = nvme_identify_board();
+        let first = board.nvme().unwrap();
+        let (mut device, second) = NvmeDevice::new_with_handle(NvmeConfig::default()).unwrap();
+        let access = |offset, width| DeviceAccess {
+            space: IoSpace::Mmio,
+            offset,
+            width,
+        };
+        const ASQ2: u64 = 0x31_0000;
+        const ACQ2: u64 = 0x31_1000;
+        const BUF2: u64 = 0x31_2000;
+        for (offset, width, value) in [
+            (0x24, AccessWidth::Dword, 0x000f_000f),
+            (0x28, AccessWidth::Qword, ASQ2),
+            (0x30, AccessWidth::Qword, ACQ2),
+            (0x14, AccessWidth::Dword, 0x0046_0001),
+        ] {
+            device.write(access(offset, width), value).unwrap();
+        }
+        let mut identify = [0u8; 64];
+        identify[..4].copy_from_slice(&(0x52u32 << 16 | 0x06).to_le_bytes());
+        identify[24..32].copy_from_slice(&BUF2.to_le_bytes());
+        identify[40..44].copy_from_slice(&1u32.to_le_bytes());
+        patch(&mut board, ASQ2, &identify);
+        board
+            .bus_mut()
+            .write_physical(
+                GuestPhysicalAddress::new(first_doorbell),
+                AccessWidth::Dword,
+                1,
+                |_| {},
+            )
+            .unwrap();
+        device.write(access(0x1000, AccessWidth::Dword), 1).unwrap();
+        assert!(first.doorbell_pending() && second.doorbell_pending());
+        board.enable_clock_owner().unwrap();
+        board.set_execution_mode(ExecutionMode::Parallel);
+        {
+            let parts = board.thread_parts().unwrap();
+            let mut controllers = parts.nvme;
+            controllers.push(second.clone());
+            let com1 = Mutex::new(parts.com1);
+            let env = ThreadQuantumEnv {
+                bus: parts.bus,
+                uart: parts.uart,
+                acpi_pm: parts.acpi_pm,
+                pit: parts.pit,
+                stop_on_pit_write: parts.pit_ioapic_source.is_some(),
+                nvme: controllers,
+                uart_irq_source: parts.uart_irq_source,
+                uart_ioapic_source: parts.uart_ioapic_source,
+                rdtsc_clock: parts.rdtsc_clock,
+                com1: &com1,
+            };
+            assert!(env.service_nvme_until(&mut || true, &mut |_| {}));
+            assert!(first.doorbell_pending() && second.doorbell_pending());
+            let dma_published = std::cell::Cell::new(false);
+            assert!(
+                env.service_nvme_until(&mut || dma_published.get(), &mut |_| {
+                    // Sampling takes the controller lock; the callback must run after releasing it.
+                    let _ = first.doorbell_pending();
+                    dma_published.set(true);
+                })
+            );
+            assert!(dma_published.get());
+            assert!(
+                second.doorbell_pending(),
+                "STOP preserves the second controller's pending work"
+            );
+            assert!(!env.service_nvme_until(&mut || false, &mut |_| {}));
+        }
+        assert!(!first.doorbell_pending() && !second.doorbell_pending());
+        assert_eq!(
+            dword(&mut board, NVME_IDENTIFY_CQ + 12),
+            NVME_IDENTIFY_CID | (1 << 16)
+        );
+        assert_eq!(dword(&mut board, ACQ2 + 12), 0x52 | (1 << 16));
     }
 
     #[test]
