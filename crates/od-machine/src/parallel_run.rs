@@ -1908,6 +1908,185 @@ mod tests {
         assert_eq!(parts.nvme.len(), 2);
     }
 
+    #[test]
+    fn parallel_two_board_controllers_complete_independent_io_before_guest_loads() {
+        parallel_two_board_controllers_io(false);
+        parallel_two_board_controllers_io(true);
+    }
+
+    fn parallel_two_board_controllers_io(stop_before_dma: bool) {
+        use crate::{AccessWidth, NvmeConfig, PCI_ECAM_DESCRIPTOR};
+
+        let first = NvmeConfig::default();
+        let mut second = first.clone();
+        second.serial[0] = b'X';
+        second.subsystem_uuid[0] ^= 1;
+        second.namespace_uuid[0] ^= 1;
+        let mut board =
+            crate::firmware_board::test_parallel_two_nvme_board([first, second]).unwrap();
+        let cr3 = tables(&mut board, TABLES_0, 0x20_0000, 0);
+        patch(&mut board, cr3 + 0x2000 + 8, &0x20_0083u64.to_le_bytes());
+        const PT_NVME: u64 = TABLES_0 + 0x5000;
+        let mut expected = Vec::new();
+        for (i, slot) in [4u64, 8].into_iter().enumerate() {
+            let cfg = PCI_ECAM_DESCRIPTOR.base + (slot << 15);
+            let phys = GuestPhysicalAddress::new;
+            let low = board
+                .bus_mut()
+                .read_physical(phys(cfg + 0x10), AccessWidth::Dword)
+                .unwrap();
+            let high = board
+                .bus_mut()
+                .read_physical(phys(cfg + 0x14), AccessWidth::Dword)
+                .unwrap();
+            let bar = (high << 32) | (low & !0xf);
+            patch(
+                &mut board,
+                TABLES_0 + 0x3000 + ((bar >> 21) & 0x1ff) * 8,
+                &(PT_NVME | 0x63).to_le_bytes(),
+            );
+            patch(
+                &mut board,
+                PT_NVME + (((bar + 0x1000) >> 12) & 0x1ff) * 8,
+                &((bar + 0x1000) | 0x73).to_le_bytes(),
+            );
+            let asq = 0x30_0000 + i as u64 * 0x1_0000;
+            let acq = asq + 0x1000;
+            let io_sq = asq + 0x2000;
+            let io_cq = asq + 0x3000;
+            let data = asq + 0x4000;
+            let sector = vec![0x31 + i as u8; 512];
+            board
+                .nvme_at(i)
+                .unwrap()
+                .attach_backend(Box::new(
+                    crate::nvme::InMemoryBackend::from_bytes(sector.clone()).unwrap(),
+                ))
+                .unwrap();
+            expected.push(sector);
+            for (addr, width, value) in [
+                (cfg + 4, AccessWidth::Word, 6),
+                (bar + 0x24, AccessWidth::Dword, 0x000f_000f),
+                (bar + 0x28, AccessWidth::Qword, asq),
+                (bar + 0x30, AccessWidth::Qword, acq),
+                (bar + 0x14, AccessWidth::Dword, 0x0046_0001),
+            ] {
+                board
+                    .bus_mut()
+                    .write_physical(phys(addr), width, value, |_| {})
+                    .unwrap();
+            }
+            for (at, opcode, cid, nsid, prp, cdw10, cdw11) in [
+                (asq, 0x05, 0x20u16, 0u32, io_cq, 0x0003_0001u32, 1u32),
+                (asq + 64, 0x01, 0x30, 0, io_sq, 0x0003_0001, 0x0001_0001),
+                (io_sq, 0x02, 0x40, 1, data, 0, 0),
+            ] {
+                let mut command = [0u8; 64];
+                command[0] = opcode;
+                command[2..4].copy_from_slice(&cid.to_le_bytes());
+                command[4..8].copy_from_slice(&nsid.to_le_bytes());
+                command[24..32].copy_from_slice(&prp.to_le_bytes());
+                command[40..44].copy_from_slice(&cdw10.to_le_bytes());
+                command[44..48].copy_from_slice(&cdw11.to_le_bytes());
+                patch(&mut board, at, &command);
+            }
+            let code = [
+                mov_eax(2),
+                mov_ebx((bar + 0x1000) as u32),
+                vec![0x89, 0x03],
+                mov_eax(1),
+                mov_ebx((bar + 0x1008) as u32),
+                vec![0x89, 0x03],
+                mov_ebx((io_cq + 12) as u32),
+                vec![0x8b, 0x03],
+                mov_ebx(data as u32),
+                vec![0x8b, 0x13, 0xf4],
+            ]
+            .concat();
+            let (code_at, stack) = if i == 0 {
+                (CODE_0, STACK_0)
+            } else {
+                (CODE_1, STACK_1)
+            };
+            patch(&mut board, code_at, &code);
+            let mut state = long_state(code_at, stack, cr3, false);
+            if stop_before_dma && i == 1 {
+                state.activity = Some(CpuActivity::Halted);
+                state.rflags &= !u64::from(od_isa::real_mode_exec::EFLAGS_IF);
+            }
+            install(&mut board, i, state, 0xd01);
+        }
+        let (report, ()) = if stop_before_dma {
+            let first = board.nvme_at(0).unwrap();
+            let (notify, observed) = std::sync::mpsc::sync_channel(1);
+            let notified = AtomicBool::new(false);
+            let quantum = |call: QuantumCall<'_, '_>| {
+                let stop = call.stop;
+                let mut poll = || {
+                    if first.doorbell_pending() && !notified.swap(true, SEQ) {
+                        notify.send(()).unwrap();
+                        let deadline = Instant::now() + WAIT;
+                        while !stop() {
+                            assert!(Instant::now() < deadline);
+                            thread::yield_now();
+                        }
+                        return true;
+                    }
+                    stop()
+                };
+                with_set(|set| {
+                    run_vcpu_set_quantum_shared(
+                        call.env,
+                        call.vcpu,
+                        call.cpu,
+                        call.lapic,
+                        call.source,
+                        Some(call.gate),
+                        call.budget,
+                        &mut poll,
+                        set,
+                        call.consecutive_faults,
+                        call.machine_stop,
+                        call.nvme_pending,
+                    )
+                })
+            };
+            run_threads(&mut board, config(64, 128), &quantum, |control| {
+                observed.recv_timeout(WAIT).unwrap();
+                control.stop_all(WAIT).unwrap();
+                assert!(first.doorbell_pending());
+                assert_eq!(cell(control, 0x30_1000 + 12), 0);
+                control
+                    .with_vcpu(1, |vcpu| vcpu.state.activity = Some(CpuActivity::Running))
+                    .unwrap();
+                control.resume();
+                assert!(control.wait_finished(WAIT));
+            })
+            .unwrap()
+        } else {
+            run(&mut board, config(64, 128), |control| {
+                assert!(control.wait_finished(WAIT))
+            })
+        };
+        assert_joined(&report, 2);
+        assert_eq!(report.finished, ParallelFinish::AllIdle);
+        for (i, sector) in expected.iter().enumerate() {
+            let asq = 0x30_0000 + i as u64 * 0x1_0000;
+            assert_eq!(dword(&mut board, asq + 0x1000 + 16 + 12), 0x0001_0030);
+            assert_eq!(dword(&mut board, asq + 0x3000 + 12), 0x0001_0040);
+            assert_eq!(read(&mut board, asq + 0x4000, 512), *sector);
+            assert_eq!(
+                board.vcpu(i).unwrap().state.gpr[Register::Rax as usize],
+                0x0001_0040
+            );
+            assert_eq!(
+                board.vcpu(i).unwrap().state.gpr[Register::Rdx as usize],
+                u64::from(u32::from_le_bytes(sector[..4].try_into().unwrap()))
+            );
+            assert!(!board.nvme_at(i).unwrap().doorbell_pending());
+        }
+    }
+
     fn nvme_identify_board() -> (LoadedFirmwareBoard, u64, u64) {
         use crate::{AccessWidth, NvmeConfig, PCI_ECAM_DESCRIPTOR, host_parallel_board_with_nvme};
 
