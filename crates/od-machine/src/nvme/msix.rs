@@ -200,6 +200,12 @@ mod tests {
         msix.post(0);
         assert!(cpu0.vector_state(0x62).0);
         assert!(!cpu1.vector_state(0x62).0);
+        // A destination containing only the AP routes lowest-priority delivery there.
+        entry(&mut msix, 0xFEE0_200C, 0x0164);
+        msix.post(0);
+        assert!(!cpu0.vector_state(0x64).0);
+        assert!(cpu1.vector_state(0x64).0);
+        assert_eq!(msix.pending & 1, 0);
         // Preserve the programmed LDR while modeling a target that refuses delivery.
         cpu1.0.lock().unwrap().cpus[1].local.global_enabled = false;
         entry(&mut msix, 0xFEE0_3004, 0x63);

@@ -603,6 +603,8 @@ mod tests {
         let mut faults = 0;
         let mut machine_stop: Option<MachineStopReason> = None;
         let mut guest_exit = false;
+        let mut pending = false;
+        let nvme_pending = env.nvme.as_ref().map(|_| &mut pending);
         let executed = run_windows_vcpu_quantum(
             QuantumCall {
                 env: &env,
@@ -622,7 +624,7 @@ mod tests {
                 machine_stop: &mut machine_stop,
                 guest_exit: &mut guest_exit,
                 fetch_cache: None,
-                nvme_pending: None,
+                nvme_pending,
             },
             &WindowsShared::new(FIRMWARE_EFER),
             &mut 0,
@@ -688,6 +690,212 @@ mod tests {
             return None;
         }
         Some(board)
+    }
+
+    #[test]
+    fn ap_executes_tpm_crb_startup() {
+        use crate::tpm_crb::TPM_CRB_BASE;
+        use crate::{AccessWidth, GuestPhysicalAddress, TpmConfig};
+        let config = crate::FirmwareBoardConfig {
+            vcpu_count: 2,
+            pci_ecam: true,
+            acpi_pm: true,
+            acpi_tables: true,
+            linux_profile: true,
+            tpm: Some(TpmConfig {
+                entropy: vec![1; 48],
+                snapshot: None,
+            }),
+            ..crate::FirmwareBoardConfig::default()
+        };
+        let mut board =
+            crate::firmware_board::assemble_board(&config, crate::PciEcam::new(), None, None)
+                .unwrap()
+                .into_linux_board(0x1000, 0x1000)
+                .unwrap();
+        board.bus_mut().enable_apic_mmio_windows();
+        board.serve_firmware_set_windows();
+        board.enable_clock_owner().unwrap();
+        let cr3 = tables(&mut board, TABLES_1, 0x80_0000, 0);
+        let pd_entry = TABLES_1 + 0x3000 + ((TPM_CRB_BASE >> 21) & 0x1ff) * 8;
+        patch(
+            &mut board,
+            pd_entry,
+            &((TPM_CRB_BASE & !0x1f_ffff) | 0x83).to_le_bytes(),
+        );
+        let mut code = vec![0x48, 0xb8];
+        code.extend_from_slice(&(TPM_CRB_BASE + 0x4c).to_le_bytes());
+        code.extend_from_slice(&[0xc7, 0x00, 1, 0, 0, 0, 0xf4]);
+        patch(&mut board, CODE_1, &code);
+        install(
+            &mut board,
+            1,
+            long_state(CODE_1, STACK_1, cr3, false),
+            FIRMWARE_EFER,
+        );
+        let bus = board.bus_mut();
+        let addr = |off| GuestPhysicalAddress::new(TPM_CRB_BASE + off);
+        for off in [0x08, 0x40] {
+            bus.write_physical(addr(off), AccessWidth::Dword, 1, |_| {})
+                .unwrap();
+        }
+        let startup: [u8; 12] = [0x80, 1, 0, 0, 0, 12, 0, 0, 1, 0x44, 0, 0];
+        for (i, byte) in startup.into_iter().enumerate() {
+            bus.write_physical(
+                addr(0x80 + i as u64),
+                AccessWidth::Byte,
+                u64::from(byte),
+                |_| {},
+            )
+            .unwrap();
+        }
+        let Some(arenas) = crate::turbo::test_arena_parts(2) else {
+            assert!(
+                !cfg!(all(target_os = "macos", target_arch = "aarch64")),
+                "MAP_JIT parts required on target host"
+            );
+            return;
+        };
+        board.set_execution_mode(ExecutionMode::Parallel);
+        assert!(board.enable_turbo_parts_with_order(arenas, crate::turbo::MemoryOrder::Tso));
+        run_ap(&mut board, 10, false);
+        let log = board.tpm_command_log().unwrap();
+        assert_eq!(log.count(), 1);
+        assert_eq!(log.entries()[0].command_code, Some(0x144));
+        let bus = board.bus_mut();
+        assert_eq!(
+            bus.read_physical(addr(0x4c), AccessWidth::Dword).unwrap(),
+            0
+        );
+        for off in 0x86..0x8a {
+            assert_eq!(bus.read_physical(addr(off), AccessWidth::Byte).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn windows_quanta_pump_uart_bytes_from_both_vcpus() {
+        let mut board = board(2);
+        for (cpu, root, at, stack, byte) in [
+            (
+                0,
+                fixture::TABLES_0,
+                fixture::CODE_0,
+                fixture::STACK_0,
+                b'A',
+            ),
+            (1, TABLES_1, CODE_1, STACK_1, b'B'),
+        ] {
+            let cr3 = tables(&mut board, root, 0x80_0000, 0);
+            // mov dx, 0x3f8; mov al, byte; out dx, al; hlt
+            patch(
+                &mut board,
+                at,
+                &[0x66, 0xba, 0xf8, 0x03, 0xb0, byte, 0xee, 0xf4],
+            );
+            install(
+                &mut board,
+                cpu,
+                long_state(at, stack, cr3, false),
+                FIRMWARE_EFER,
+            );
+        }
+        let Some(arenas) = crate::turbo::test_arena_parts(2) else {
+            assert!(
+                !cfg!(all(target_os = "macos", target_arch = "aarch64")),
+                "MAP_JIT parts required on target host"
+            );
+            return;
+        };
+        board.set_execution_mode(ExecutionMode::Parallel);
+        assert!(board.enable_turbo_parts_with_order(arenas, crate::turbo::MemoryOrder::Tso));
+        run_windows_parallel(&mut board, 100).unwrap();
+        let mut bytes = board.com1_transcript().to_vec();
+        bytes.sort_unstable();
+        assert_eq!(bytes, b"AB");
+    }
+
+    #[test]
+    fn ap_doorbell_services_nvme_on_shared_ram_before_next_quantum() {
+        use crate::{AccessWidth, GuestPhysicalAddress, NVME_MMIO_BASE, NvmeConfig};
+        const ASQ: u64 = 0x100000;
+        const ACQ: u64 = 0x101000;
+        const DATA: u64 = 0x102000;
+        let config = crate::FirmwareBoardConfig {
+            vcpu_count: 2,
+            pci_ecam: true,
+            acpi_pm: true,
+            acpi_tables: true,
+            linux_profile: true,
+            nvme: Some(NvmeConfig::default()),
+            ..crate::FirmwareBoardConfig::default()
+        };
+        let mut board =
+            crate::firmware_board::assemble_board(&config, crate::PciEcam::new(), None, None)
+                .unwrap()
+                .into_linux_board(0x1000, 0x1000)
+                .unwrap();
+        board.bus_mut().enable_apic_mmio_windows();
+        board.serve_firmware_set_windows();
+        board.enable_clock_owner().unwrap();
+        let cr3 = tables(&mut board, TABLES_1, 0x80_0000, 0);
+        let pd_entry = TABLES_1 + 0x3000 + ((NVME_MMIO_BASE >> 21) & 0x1ff) * 8;
+        patch(
+            &mut board,
+            pd_entry,
+            &((NVME_MMIO_BASE & !0x1f_ffff) | 0x83).to_le_bytes(),
+        );
+        let mut code = vec![0x48, 0xb8]; // mov rax, doorbell
+        code.extend_from_slice(&(NVME_MMIO_BASE + 0x1000).to_le_bytes());
+        code.extend_from_slice(&[0xc7, 0x00, 1, 0, 0, 0, 0xf4]);
+        patch(&mut board, CODE_1, &code);
+        install(
+            &mut board,
+            1,
+            long_state(CODE_1, STACK_1, cr3, false),
+            FIRMWARE_EFER,
+        );
+        let bus = board.bus_mut();
+        for (offset, width, value) in [
+            (0x24, AccessWidth::Dword, 0x000f_000f),
+            (0x28, AccessWidth::Qword, ASQ),
+            (0x30, AccessWidth::Qword, ACQ),
+            (0x14, AccessWidth::Dword, 0x0046_0001),
+        ] {
+            bus.write_physical(
+                GuestPhysicalAddress::new(NVME_MMIO_BASE + offset),
+                width,
+                value,
+                |_| {},
+            )
+            .unwrap();
+        }
+        let mut sqe = [0u8; 64];
+        sqe[..4].copy_from_slice(&(0x06u32 | (0x42 << 16)).to_le_bytes());
+        sqe[24..32].copy_from_slice(&DATA.to_le_bytes());
+        sqe[40..44].copy_from_slice(&1u32.to_le_bytes());
+        bus.write_flat_bytes(GuestPhysicalAddress::new(ASQ), &sqe, |_| {})
+            .unwrap();
+        let Some(arenas) = crate::turbo::test_arena_parts(2) else {
+            assert!(
+                !cfg!(all(target_os = "macos", target_arch = "aarch64")),
+                "MAP_JIT parts required on target host"
+            );
+            return;
+        };
+        board.set_execution_mode(ExecutionMode::Parallel);
+        assert!(board.enable_turbo_parts_with_order(arenas, crate::turbo::MemoryOrder::Tso));
+        let executed = run_ap(&mut board, 10, false);
+        assert_eq!(executed.retired, 2, "MMIO write ends the AP quantum");
+        let mut cqe = [0u8; 16];
+        board
+            .bus_mut()
+            .read_flat_bytes(GuestPhysicalAddress::new(ACQ), &mut cqe)
+            .unwrap();
+        assert_eq!(
+            u32::from_le_bytes(cqe[12..16].try_into().unwrap()),
+            0x0001_0042
+        );
+        assert!(!board.nvme().unwrap().doorbell_pending());
     }
 
     #[test]
