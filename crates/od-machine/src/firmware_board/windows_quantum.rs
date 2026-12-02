@@ -12,7 +12,27 @@ use crate::smp_scheduler::{
     VcpuCounters,
 };
 use std::cell::Cell;
+use std::ffi::OsStr;
 use std::sync::Mutex;
+use std::time::Duration;
+
+fn windows_parallel_spin_duration(value: Option<&OsStr>) -> Result<Duration, FirmwareBoardError> {
+    let micros = match value.and_then(OsStr::to_str) {
+        None if value.is_none() => {
+            return Ok(crate::parallel_run::ParallelConfig::default().spin_duration);
+        }
+        Some("0") => 0,
+        Some("20") => 20,
+        Some("50") => 50,
+        Some("200") => 200,
+        _ => {
+            return Err(FirmwareBoardError::Config(
+                "OD_WINDOWS_2P_SPIN_US must be one of 0, 20, 50, 200",
+            ));
+        }
+    };
+    Ok(Duration::from_micros(micros))
+}
 
 /// Thread-local observations are protected separately so a quantum never serializes its peers.
 #[derive(Default)]
@@ -34,13 +54,16 @@ pub(crate) fn run_windows_parallel(
     use crate::parallel_run::{
         NmiPaging, ParallelConfig, QuantumCall, ThreadRunOptions, run_threads_rooted,
     };
-    use std::time::Duration;
-
     if board.cr0_journal().is_some() {
         return Err(FirmwareBoardError::Config(
             "parallel Windows does not support the CR0 journal",
         ));
     }
+    let spin_duration = if board.vcpu_count() == 2 {
+        windows_parallel_spin_duration(std::env::var_os("OD_WINDOWS_2P_SPIN_US").as_deref())?
+    } else {
+        ParallelConfig::default().spin_duration
+    };
     let shared = WindowsShared::interleaved(board.efer(), board.vcpu_count());
     let observed: Vec<_> = (0..board.vcpu_count())
         .map(|_| Mutex::new(WindowsParallelObservation::default()))
@@ -55,6 +78,7 @@ pub(crate) fn run_windows_parallel(
         ParallelConfig {
             quantum: 4096,
             budget,
+            spin_duration,
             ..ParallelConfig::default()
         },
         &quantum,
@@ -382,6 +406,24 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct TestGate;
+
+    #[test]
+    fn windows_parallel_spin_duration_accepts_only_measurement_values() {
+        assert_eq!(
+            windows_parallel_spin_duration(None).unwrap(),
+            Duration::from_micros(50)
+        );
+        for micros in [0, 20, 50, 200] {
+            let value = micros.to_string();
+            assert_eq!(
+                windows_parallel_spin_duration(Some(OsStr::new(&value))).unwrap(),
+                Duration::from_micros(micros)
+            );
+        }
+        for value in ["", "1", "020", " 20", "201", "-1"] {
+            assert!(windows_parallel_spin_duration(Some(OsStr::new(value))).is_err());
+        }
+    }
 
     #[test]
     fn only_multi_vcpu_windows_interleaving_forces_the_tsc_source() {

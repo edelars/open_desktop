@@ -84,6 +84,41 @@ const SEQ: Ordering = Ordering::SeqCst;
 /// `split_owner` while no vCPU holds the split-lock gate.
 const NO_OWNER: usize = usize::MAX;
 
+/// Experimental Windows vCPU scheduling for the M1d-7 A/B comparison.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum VcpuQos {
+    Default,
+    UserInteractive,
+}
+
+fn parse_vcpu_qos(value: Option<&std::ffi::OsStr>) -> Result<VcpuQos, FirmwareBoardError> {
+    match value {
+        None => Ok(VcpuQos::Default),
+        Some(v) if v == "default" => Ok(VcpuQos::Default),
+        Some(v) if v == "user-interactive" && cfg!(target_os = "macos") => {
+            Ok(VcpuQos::UserInteractive)
+        }
+        _ => Err(FirmwareBoardError::Config(
+            "invalid or unsupported OD_WINDOWS_VCPU_QOS",
+        )),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn set_vcpu_qos() -> i32 {
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+    }
+    // SAFETY: the function changes only the calling thread's QoS. The class and priority
+    // are valid values from the macOS SDK <sys/qos.h> and <pthread/qos.h>.
+    unsafe { pthread_set_qos_class_self_np(0x21, 0) }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn set_vcpu_qos() -> i32 {
+    unreachable!("user-interactive QoS is rejected on this platform")
+}
+
 /// The inputs of a parallel run.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ParallelConfig {
@@ -123,6 +158,9 @@ pub(crate) struct ParallelConfig {
     /// is the residual window that `take_parallel` waits out.
     #[cfg(test)]
     pub(crate) standing_window: Option<fn(usize)>,
+    /// Inject a failed QoS system call before a worker starts its guest quantum.
+    #[cfg(test)]
+    pub(crate) qos_error: Option<i32>,
 }
 
 impl Default for ParallelConfig {
@@ -141,6 +179,8 @@ impl Default for ParallelConfig {
             barrier_window: None,
             #[cfg(test)]
             standing_window: None,
+            #[cfg(test)]
+            qos_error: None,
         }
     }
 }
@@ -1801,6 +1841,11 @@ fn run_threads_inner<R>(
         discard_startup_port_ticks,
         fetch_cache,
     } = options;
+    let vcpu_qos = if windows {
+        parse_vcpu_qos(std::env::var_os("OD_WINDOWS_VCPU_QOS").as_deref())?
+    } else {
+        VcpuQos::Default
+    };
     let parts = if windows {
         board.windows_thread_parts()?
     } else {
@@ -1944,7 +1989,23 @@ fn run_threads_inner<R>(
                 .spawn_scoped(scope, move || {
                     let _ = shared.kicks.cells[cpu].thread.set(thread::current());
                     shared.started.fetch_add(1, SEQ);
-                    if catch_unwind(AssertUnwindSafe(|| {
+                    #[cfg(test)]
+                    let injected_qos_error = shared.config.qos_error;
+                    #[cfg(not(test))]
+                    let injected_qos_error: Option<i32> = None;
+                    let qos_error = if let Some(error) = injected_qos_error {
+                        error
+                    } else if vcpu_qos == VcpuQos::UserInteractive {
+                        let error = set_vcpu_qos();
+                        eprintln!("od-vcpu-{cpu}: user-interactive QoS result={error}");
+                        error
+                    } else {
+                        0
+                    };
+                    let failed = if qos_error != 0 {
+                        shared.fail(cpu, FirmwareBoardError::Config("setting vCPU QoS failed"));
+                        true
+                    } else if catch_unwind(AssertUnwindSafe(|| {
                         use crate::fetch_translation_cache::{
                             FetchCacheInvalidation, FetchTranslationCache,
                         };
@@ -1967,6 +2028,11 @@ fn run_threads_inner<R>(
                     .is_err()
                     {
                         shared.finish_with(ParallelFinish::Panicked { cpu });
+                        true
+                    } else {
+                        false
+                    };
+                    if failed {
                         let cell = &shared.cells[cpu];
                         cell.safe.store(true, SEQ);
                         cell.quiet.store(true, SEQ);
@@ -3272,6 +3338,7 @@ mod tests {
             pre_park: None,
             barrier_window: None,
             standing_window: None,
+            qos_error: None,
         }
     }
 
@@ -4747,6 +4814,56 @@ mod tests {
         assert_eq!(board.bus_mut().physical_memory().split_lock_refusals(), 1);
         let _ = LOCAL_APIC_MMIO_BASE;
     }
+    #[test]
+    fn qos_failure_stops_without_guest_execution_and_runs_worker_cleanup() {
+        let mut board = board(1);
+        let ran = AtomicBool::new(false);
+        let exited = AtomicBool::new(false);
+        let quantum = |_: QuantumCall<'_, '_>| {
+            ran.store(true, SEQ);
+            unreachable!("a failed QoS setup must not enter the guest")
+        };
+        let on_exit = |_: usize| {
+            exited.store(true, SEQ);
+        };
+        let config = ParallelConfig {
+            qos_error: Some(22),
+            ..open_config(64)
+        };
+        let (report, state) = run_threads_with(
+            &mut board,
+            config,
+            false,
+            &quantum,
+            Some(&on_exit),
+            |control| {
+                assert!(control.wait_finished(WAIT));
+                let deadline = Instant::now() + WAIT;
+                while control.shared.exited.load(SEQ) != 1 && Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+                let cell = &control.shared.cells[0];
+                (
+                    cell.safe.load(SEQ),
+                    cell.quiet.load(SEQ),
+                    cell.busy.load(SEQ),
+                )
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            report.finished,
+            ParallelFinish::Error {
+                cpu: 0,
+                error: FirmwareBoardError::Config("setting vCPU QoS failed")
+            }
+        );
+        assert_eq!(state, (true, true, false));
+        assert!(!ran.load(SEQ));
+        assert!(exited.load(SEQ));
+        assert_joined(&report, 1);
+    }
+
     /// The JIT host quantum can query the board source while leaving the source and clock locks
     /// available to another thread between operations. The ordinary run is the control.
     #[test]
@@ -4804,6 +4921,52 @@ mod tests {
                 irq_free, source_free,
                 "the source's lock is free across the call exactly when the run is source free"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod qos_option_tests {
+    use super::{VcpuQos, parse_vcpu_qos};
+    use std::ffi::OsStr;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn interactive_qos_is_set_on_the_calling_thread() {
+        std::thread::spawn(|| {
+            use std::ffi::c_void;
+            unsafe extern "C" {
+                fn pthread_self() -> *mut c_void;
+                fn pthread_get_qos_class_np(
+                    thread: *mut c_void,
+                    class: *mut u32,
+                    priority: *mut i32,
+                ) -> i32;
+            }
+            assert_eq!(super::set_vcpu_qos(), 0);
+            let (mut class, mut priority) = (0, 1);
+            // SAFETY: pthread_self is valid for this live thread and both outputs are writable.
+            let result =
+                unsafe { pthread_get_qos_class_np(pthread_self(), &mut class, &mut priority) };
+            assert_eq!((result, class, priority), (0, 0x21, 0));
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn qos_option_is_explicit_and_platform_checked() {
+        assert_eq!(parse_vcpu_qos(None).unwrap(), VcpuQos::Default);
+        assert_eq!(
+            parse_vcpu_qos(Some(OsStr::new("default"))).unwrap(),
+            VcpuQos::Default
+        );
+        assert!(parse_vcpu_qos(Some(OsStr::new("invalid"))).is_err());
+        let interactive = parse_vcpu_qos(Some(OsStr::new("user-interactive")));
+        if cfg!(target_os = "macos") {
+            assert_eq!(interactive.unwrap(), VcpuQos::UserInteractive);
+        } else {
+            assert!(interactive.is_err());
         }
     }
 }
