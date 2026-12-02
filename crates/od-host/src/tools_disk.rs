@@ -1,7 +1,8 @@
 //! Host-only verified, privately owned tools disk. Trust metadata is supplied by
 //! the caller and is not publisher authentication.
+use std::fs::File;
 use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 
 use od_machine::{BackendError as NvmeError, NvmeAttachError, NvmeBackend, NvmeHandle};
@@ -177,10 +178,28 @@ impl ToolsDiskSnapshot {
             .custom_flags(libc::O_NONBLOCK)
             .open(path)
             .map_err(SnapshotError::Io)?;
+        Self::capture_file(file, expected, manifest)
+    }
+
+    /// Consumes an already-open file and verifies a snapshot from offset zero.
+    /// No pathname is reopened; reads do not change the descriptor's offset.
+    pub fn capture_file(
+        file: File,
+        expected: &[u8; 32],
+        manifest: &ReleaseManifest<'_>,
+    ) -> Result<Self, SnapshotError> {
         if !file.metadata().map_err(SnapshotError::Io)?.is_file() {
             return Err(SnapshotError::NotRegularFile);
         }
-        Self::capture_reader(file, expected, manifest)
+        struct PositionedFile(File, u64);
+        impl Read for PositionedFile {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let count = self.0.read_at(buf, self.1)?;
+                self.1 += count as u64;
+                Ok(count)
+            }
+        }
+        Self::capture_reader(PositionedFile(file, 0), expected, manifest)
     }
     fn capture_reader(
         mut source: impl Read,

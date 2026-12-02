@@ -1098,7 +1098,7 @@ fn snapshot_rejects_nonregular_sources_without_blocking() {
 // Host-only integration of the generated tools image with the NVMe MMIO model.
 mod tools_nvme {
     use super::*;
-    use od_host::tools_disk::{ReleaseManifest, ToolsDiskSnapshot};
+    use od_host::tools_disk::{ReleaseManifest, SnapshotError, ToolsDiskSnapshot, VerifyError};
     use od_machine::{
         AccessWidth, GuestPhysicalAddress as Addr, GuestPhysicalRange as Range, MachineBus,
         MachineMemoryMap, MemoryRegionKind, MemoryRegionSpec, MmioBinding, NVME_MMIO_BASE,
@@ -1120,8 +1120,11 @@ mod tools_nvme {
     }
     impl Rig {
         fn new(snapshot: ToolsDiskSnapshot) -> Self {
+            Self::with_setup(|handle| snapshot.attach(handle).unwrap())
+        }
+        fn with_setup(setup: impl FnOnce(&NvmeHandle)) -> Self {
             let (device, handle) = NvmeDevice::new_with_handle(NvmeConfig::default()).unwrap();
-            snapshot.attach(&handle).unwrap(); // Controller is disabled until after attach.
+            setup(&handle); // Controller is disabled until after setup.
             let range = |start, len| Range::new(Addr::new(start), len).unwrap();
             let map = MachineMemoryMap::new(
                 36,
@@ -1245,6 +1248,16 @@ mod tools_nvme {
             self.read(DATA, 512)
         }
     }
+    fn manifest() -> ReleaseManifest<'static> {
+        ReleaseManifest {
+            release: "test-1".into(),
+            files: TOOLS_PATHS
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (*p, Sha256::digest(format!("synthetic tool {i}")).into()))
+                .collect(),
+        }
+    }
     fn fixture(dir: &Dir) -> (PathBuf, Vec<u8>, ToolsDiskSnapshot) {
         let json = tools_manifest(dir);
         let manifest_path = dir.put("tools.json", &serde_json::to_vec(&json).unwrap());
@@ -1255,16 +1268,7 @@ mod tools_nvme {
         );
         let bytes = std::fs::read(&image).unwrap();
         let digest = Sha256::digest(&bytes).into();
-        let files = TOOLS_PATHS
-            .iter()
-            .enumerate()
-            .map(|(i, p)| (*p, Sha256::digest(format!("synthetic tool {i}")).into()))
-            .collect();
-        let manifest = ReleaseManifest {
-            release: "test-1".into(),
-            files,
-        };
-        let snapshot = ToolsDiskSnapshot::capture(&image, &digest, &manifest).unwrap();
+        let snapshot = ToolsDiskSnapshot::capture(&image, &digest, &manifest()).unwrap();
         (image, bytes, snapshot)
     }
     #[test]
@@ -1305,5 +1309,54 @@ mod tools_nvme {
         let mut rig = Rig::new(snapshot);
         assert_eq!(rig.read_sector(1), original[512..1024]);
         assert_eq!(&rig.read_sector(1)[..8], b"EFI PART");
+    }
+    #[test]
+    fn descriptor_capture_survives_path_replacement_and_source_mutation() {
+        use std::io::{Seek, SeekFrom};
+        let dir = Dir::new();
+        let (image, original, _) = fixture(&dir);
+        let digest = Sha256::digest(&original).into();
+        let mut file = std::fs::File::open(&image).unwrap();
+        file.seek(SeekFrom::Start(512)).unwrap();
+        let old_path = dir.path("original.raw");
+        std::fs::rename(&image, &old_path).unwrap();
+        std::fs::write(&image, vec![0; original.len()]).unwrap();
+        let snapshot = ToolsDiskSnapshot::capture_file(file, &digest, &manifest()).unwrap();
+        std::fs::write(old_path, vec![0; original.len()]).unwrap();
+        let mut rig = Rig::new(snapshot);
+        assert_eq!(rig.read_sector(1), original[512..1024]);
+    }
+
+    #[test]
+    fn descriptor_capture_failures_leave_controller_unattached() {
+        let dir = Dir::new();
+        let (image, _, _) = fixture(&dir);
+        let mut rig = Rig::with_setup(|handle| {
+            let failed = ToolsDiskSnapshot::capture_file(
+                std::fs::File::open(&image).unwrap(),
+                &[0; 32],
+                &manifest(),
+            );
+            assert!(matches!(
+                failed,
+                Err(SnapshotError::Verify(VerifyError::Corrupt(
+                    "image_hash_mismatch"
+                )))
+            ));
+            if let Ok(snapshot) = failed {
+                snapshot.attach(handle).unwrap();
+            }
+            let failed = ToolsDiskSnapshot::capture_file(
+                std::fs::File::open(&dir.0).unwrap(),
+                &[0; 32],
+                &manifest(),
+            );
+            assert!(matches!(failed, Err(SnapshotError::NotRegularFile)));
+            if let Ok(snapshot) = failed {
+                snapshot.attach(handle).unwrap();
+            }
+        });
+        let status = rig.command(true, 2, 1, DATA, 1, 0);
+        assert_eq!((status >> 1) & 0x7ff, 0x82, "Namespace Not Ready");
     }
 }
