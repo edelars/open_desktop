@@ -1,0 +1,1128 @@
+{
+  "limitations": [
+    "Relaxed host guard permitted active fseventsd.",
+    "N=2 is Interleaved Relaxed; AP remained in WaitForSipi.",
+    "Graphify ran briefly during N=2 series b run 09.",
+    "Short overlapping and non-overlapping ranges do not establish sustained speedup."
+  ],
+  "schema": "j2a-production-abba-20261202-v1",
+  "scope": "Production binaries with --turbo-stats and without added diagnostic timing instrumentation; no general speed claim.",
+  "series": [
+    {
+      "budget": 3200000000,
+      "functional_fingerprint": {
+        "com1_sha256": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+        "nvram_sha256": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+        "report_sha256": "cef4c6a4f45bcb4ee7dbeabb1ebc64d8da6b126a226a3076b4139ebc35eb4fd2",
+        "retired": 3200000000,
+        "runner_exit_code": 5
+      },
+      "host": {
+        "machine": "arm64",
+        "nice": -5,
+        "platform": "macOS-26.7.1-arm64-arm-64bit-Mach-O",
+        "uid": 501
+      },
+      "host_guard_mode": "relaxed_host",
+      "inputs_sha256": {
+        "base": "99b02332c923fcdd22416b4e740f9a72730e206d136f1bfa3c37c834f8cd99f0",
+        "esp": "0ed612b4a46cb2bc0ed406fd84e1a907f59dd826db8d323dc8a608ff842485b6",
+        "new": "89afb68799599f8dd7abf0621a2f89a06e94eeed89379b818b16b15ab4661b09",
+        "rom": "2ac8fca0019e31994802de231c5e6dc07fe6c15be920d8a9695351ec766196ee",
+        "seed": "f7b6171c32fd268f2b34b144f097967c1abb8b00e1cc3ae1ac7bc119f5d365fb"
+      },
+      "label": "j2a-watch-k3200-20261202-a",
+      "order": [
+        "base",
+        "base",
+        "base",
+        "new",
+        "new",
+        "new",
+        "new",
+        "new",
+        "new",
+        "base",
+        "base",
+        "base"
+      ],
+      "runs": [
+        {
+          "adapter_nice": -5,
+          "host_guard": {
+            "fseventsd": [
+              {
+                "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+                "cpu_percent": 100.0,
+                "pid": 325
+              }
+            ],
+            "load_1m": 3.08,
+            "load_average_raw": "{ 3.08 3.20 3.19 }",
+            "mode": "relaxed_host",
+            "observed_utc": "2026-12-02T11:56:07.349499+00:00"
+          },
+          "ordinal": 1,
+          "raw_sha256": {
+            "com1.bin": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+            "nvram.out": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+            "report.json": "6e8f1000f605b593afb6486699aae31298ede5601618dc39c61f0148f9f4a0b0",
+            "stderr.txt": "0002c8c14eef3f2d30125992a2801c2d52ff50122447475cd903ac972d05d895"
+          },
+          "runner_exit_code": 5,
+          "runner_nice": -5,
+          "side": "base",
+          "started_utc": "2026-12-02T11:56:07.350989+00:00",
+          "uid": 501,
+          "wall_seconds_monotonic": 3.388447125
+        },
+        {
+          "adapter_nice": -5,
+          "host_guard": {
+            "fseventsd": [
+              {
+                "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+                "cpu_percent": 99.4,
+                "pid": 325
+              }
+            ],
+            "load_1m": 2.41,
+            "load_average_raw": "{ 2.41 2.93 3.08 }",
+            "mode": "relaxed_host",
+            "observed_utc": "2026-12-02T11:58:11.353892+00:00"
+          },
+          "ordinal": 2,
+          "raw_sha256": {
+            "com1.bin": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+            "nvram.out": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+            "report.json": "e2acb6d03b980b0f74388f191ea3747aabe05787ec8994ec579c9dbb8d6175a1",
+            "stderr.txt": "0002c8c14eef3f2d30125992a2801c2d52ff50122447475cd903ac972d05d895"
+          },
+          "runner_exit_code": 5,
+          "runner_nice": -5,
+          "side": "base",
+          "started_utc": "2026-12-02T11:58:11.354468+00:00",
+          "uid": 501,
+          "wall_seconds_monotonic": 3.404445417
+        },
+        {
+          "adapter_nice": -5,
+          "host_guard": {
+            "fseventsd": [
+              {
+                "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+                "cpu_percent": 99.9,
+                "pid": 325
+              }
+            ],
+            "load_1m": 2.41,
+            "load_average_raw": "{ 2.41 2.93 3.08 }",
+            "mode": "relaxed_host",
+            "observed_utc": "2026-12-02T11:58:14.868546+00:00"
+          },
+          "ordinal": 3,
+          "raw_sha256": {
+            "com1.bin": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+            "nvram.out": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+            "report.json": "a6e148494e1aab364bbe76a546bf6d8ff96d98e8b038455f9315bcf60764c46a",
+            "stderr.txt": "0002c8c14eef3f2d30125992a2801c2d52ff50122447475cd903ac972d05d895"
+          },
+          "runner_exit_code": 5,
+          "runner_nice": -5,
+          "side": "base",
+          "started_utc": "2026-12-02T11:58:14.869147+00:00",
+          "uid": 501,
+          "wall_seconds_monotonic": 3.499348459
+        },
+        {
+          "adapter_nice": -5,
+          "host_guard": {
+            "fseventsd": [
+              {
+                "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+                "cpu_percent": 99.5,
+                "pid": 325
+              }
+            ],
+            "load_1m": 2.61,
+            "load_average_raw": "{ 2.61 2.96 3.10 }",
+            "mode": "relaxed_host",
+            "observed_utc": "2026-12-02T11:58:18.464078+00:00"
+          },
+          "ordinal": 4,
+          "raw_sha256": {
+            "com1.bin": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+            "nvram.out": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+            "report.json": "b66a235628156c659d4f8ec893cdd184049710b94929fb5a10b2ccd45aad575e",
+            "stderr.txt": "0002c8c14eef3f2d30125992a2801c2d52ff50122447475cd903ac972d05d895"
+          },
+          "runner_exit_code": 5,
+          "runner_nice": -5,
+          "side": "new",
+          "started_utc": "2026-12-02T11:58:18.464635+00:00",
+          "uid": 501,
+          "wall_seconds_monotonic": 3.402433625
+        },
+        {
+          "adapter_nice": -5,
+          "host_guard": {
+            "fseventsd": [
+              {
+                "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+                "cpu_percent": 100.0,
+                "pid": 325
+              }
+            ],
+            "load_1m": 2.64,
+            "load_average_raw": "{ 2.64 2.96 3.09 }",
+            "mode": "relaxed_host",
+            "observed_utc": "2026-12-02T11:58:21.969283+00:00"
+          },
+          "ordinal": 5,
+          "raw_sha256": {
+            "com1.bin": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+            "nvram.out": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+            "report.json": "07f5359135e01671d7c6917d694476b91e12412899272a5eff57643e4f75ae14",
+            "stderr.txt": "0002c8c14eef3f2d30125992a2801c2d52ff50122447475cd903ac972d05d895"
+          },
+          "runner_exit_code": 5,
+          "runner_nice": -5,
+          "side": "new",
+          "started_utc": "2026-12-02T11:58:21.969819+00:00",
+          "uid": 501,
+          "wall_seconds_monotonic": 3.42152675
+        },
+        {
+          "adapter_nice": -5,
+          "host_guard": {
+            "fseventsd": [
+              {
+                "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+                "cpu_percent": 100.0,
+                "pid": 325
+              }
+            ],
+            "load_1m": 2.64,
+            "load_average_raw": "{ 2.64 2.96 3.09 }",
+            "mode": "relaxed_host",
+            "observed_utc": "2026-12-02T11:58:25.487272+00:00"
+          },
+          "ordinal": 6,
+          "raw_sha256": {
+            "com1.bin": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+            "nvram.out": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+            "report.json": "f8f2cab78984a4f15dc67fdde1244623281f7202129259e012e8f9d1a11a2a5c",
+            "stderr.txt": "0002c8c14eef3f2d30125992a2801c2d52ff50122447475cd903ac972d05d895"
+          },
+          "runner_exit_code": 5,
+          "runner_nice": -5,
+          "side": "new",
+          "started_utc": "2026-12-02T11:58:25.487776+00:00",
+          "uid": 501,
+          "wall_seconds_monotonic": 3.439790167
+        },
+        {
+          "adapter_nice": -5,
+          "host_guard": {
+            "fseventsd": [
+              {
+                "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+                "cpu_percent": 99.6,
+                "pid": 325
+              }
+            ],
+            "load_1m": 2.67,
+            "load_average_raw": "{ 2.67 2.96 3.09 }",
+            "mode": "relaxed_host",
+            "observed_utc": "2026-12-02T11:58:29.023540+00:00"
+          },
+          "ordinal": 7,
+          "raw_sha256": {
+            "com1.bin": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+            "nvram.out": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+            "report.json": "7d58936c4563ff293c3660581fa342985ba161a23068c74d75916da8ef845138",
+            "stderr.txt": "0002c8c14eef3f2d30125992a2801c2d52ff50122447475cd903ac972d05d895"
+          },
+          "runner_exit_code": 5,
+          "runner_nice": -5,
+          "side": "new",
+          "started_utc": "2026-12-02T11:58:29.024068+00:00",
+          "uid": 501,
+          "wall_seconds_monotonic": 3.412711917
+        },
+        {
+          "adapter_nice": -5,
+          "host_guard": {
+            "fseventsd": [
+              {
+                "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+                "cpu_percent": 99.1,
+                "pid": 325
+              }
+            ],
+            "load_1m": 2.78,
+            "load_average_raw": "{ 2.78 2.98 3.10 }",
+            "mode": "relaxed_host",
+            "observed_utc": "2026-12-02T11:58:32.535396+00:00"
+          },
+          "ordinal": 8,
+          "raw_sha256": {
+            "com1.bin": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+            "nvram.out": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+            "report.json": "c1d6b4f23d60c6a66edc9a0b65695a9cf69218bbd4c93e4a1fa306a71c413a82",
+            "stderr.txt": "0002c8c14eef3f2d30125992a2801c2d52ff50122447475cd903ac972d05d895"
+          },
+          "runner_exit_code": 5,
+          "runner_nice": -5,
+          "side": "new",
+          "started_utc": "2026-12-02T11:58:32.535943+00:00",
+          "uid": 501,
+          "wall_seconds_monotonic": 3.416289916
+        },
+        {
+          "adapter_nice": -5,
+          "host_guard": {
+            "fseventsd": [
+              {
+                "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+                "cpu_percent": 98.7,
+                "pid": 325
+              }
+            ],
+            "load_1m": 2.88,
+            "load_average_raw": "{ 2.88 3.00 3.10 }",
+            "mode": "relaxed_host",
+            "observed_utc": "2026-12-02T11:58:36.050649+00:00"
+          },
+          "ordinal": 9,
+          "raw_sha256": {
+            "com1.bin": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+            "nvram.out": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+            "report.json": "295d9143eb632e0bc6d723a4f4254b4ddb05ae6b2afb27e488e829b9157453be",
+            "stderr.txt": "0002c8c14eef3f2d30125992a2801c2d52ff50122447475cd903ac972d05d895"
+          },
+          "runner_exit_code": 5,
+          "runner_nice": -5,
+          "side": "new",
+          "started_utc": "2026-12-02T11:58:36.051617+00:00",
+          "uid": 501,
+          "wall_seconds_monotonic": 3.39503875
+        },
+        {
+          "adapter_nice": -5,
+          "host_guard": {
+            "fseventsd": [
+              {
+                "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+                "cpu_percent": 100.0,
+                "pid": 325
+              }
+            ],
+            "load_1m": 2.88,
+            "load_average_raw": "{ 2.88 3.00 3.10 }",
+            "mode": "relaxed_host",
+            "observed_utc": "2026-12-02T11:58:39.546369+00:00"
+          },
+          "ordinal": 10,
+          "raw_sha256": {
+            "com1.bin": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+            "nvram.out": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+            "report.json": "4fb2e7e35d7c0d128671363b341d454956febacd7903dc2bba15656d90fee474",
+            "stderr.txt": "0002c8c14eef3f2d30125992a2801c2d52ff50122447475cd903ac972d05d895"
+          },
+          "runner_exit_code": 5,
+          "runner_nice": -5,
+          "side": "base",
+          "started_utc": "2026-12-02T11:58:39.546913+00:00",
+          "uid": 501,
+          "wall_seconds_monotonic": 3.438649292
+        },
+        {
+          "adapter_nice": -5,
+          "host_guard": {
+            "fseventsd": [
+              {
+                "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+                "cpu_percent": 100.0,
+                "pid": 325
+              }
+            ],
+            "load_1m": 3.05,
+            "load_average_raw": "{ 3.05 3.03 3.11 }",
+            "mode": "relaxed_host",
+            "observed_utc": "2026-12-02T11:58:43.085951+00:00"
+          },
+          "ordinal": 11,
+          "raw_sha256": {
+            "com1.bin": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+            "nvram.out": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+            "report.json": "b51290b259116fb05ddd25a7ef5216546246c54a185b4b3ba871f9e829448605",
+            "stderr.txt": "0002c8c14eef3f2d30125992a2801c2d52ff50122447475cd903ac972d05d895"
+          },
+          "runner_exit_code": 5,
+          "runner_nice": -5,
+          "side": "base",
+          "started_utc": "2026-12-02T11:58:43.086460+00:00",
+          "uid": 501,
+          "wall_seconds_monotonic": 3.389048625
+        },
+        {
+          "adapter_nice": -5,
+          "host_guard": {
+            "fseventsd": [
+              {
+                "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+                "cpu_percent": 100.0,
+                "pid": 325
+              }
+            ],
+            "load_1m": 2.96,
+            "load_average_raw": "{ 2.96 3.01 3.11 }",
+            "mode": "relaxed_host",
+            "observed_utc": "2026-12-02T11:58:46.574026+00:00"
+          },
+          "ordinal": 12,
+          "raw_sha256": {
+            "com1.bin": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+            "nvram.out": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+            "report.json": "3a3f746a0681aefd4451f2a71938faca67234fea7d68cf313504373dfe6d6a94",
+            "stderr.txt": "0002c8c14eef3f2d30125992a2801c2d52ff50122447475cd903ac972d05d895"
+          },
+          "runner_exit_code": 5,
+          "runner_nice": -5,
+          "side": "base",
+          "started_utc": "2026-12-02T11:58:46.574537+00:00",
+          "uid": 501,
+          "wall_seconds_monotonic": 3.4281045
+        }
+      ],
+      "source_manifest_sha256": "8d94dd8960b7804e287b36565b4b98faea9cdae4f12ca09f76cdf16b7880dfe0",
+      "timing_summary_seconds": {
+        "base": {
+          "max": 3.499348459,
+          "median": 3.4162749585,
+          "min": 3.388447125
+        },
+        "new": {
+          "max": 3.439790167,
+          "median": 3.4145009165,
+          "min": 3.39503875
+        }
+      }
+    },
+    {
+      "budget": 100000000,
+      "functional_fingerprint": {
+        "com1_sha256": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+        "framebuffer_sha256": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+        "normalized_report_sha256": "134defd7d9a8d7b7bc5cef1f3e2eba79b416ec1502c2b50574394fcb2b6c3efa",
+        "stop_sha256": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b",
+        "turbo_singles": 83501059
+      },
+      "host": {
+        "machine": "arm64",
+        "nice": -5,
+        "platform": "macOS-26.7.1-arm64-arm-64bit-Mach-O",
+        "python": "3.15.2 (main, Oct 25 2026, 16:57:51) [Clang 21.0.0 (clang-2100.3.34.2)]",
+        "uid": 501,
+        "username": "senya"
+      },
+      "host_guard_mode": "relaxed_host",
+      "inputs_sha256": {
+        "base_runner": "99b02332c923fcdd22416b4e740f9a72730e206d136f1bfa3c37c834f8cd99f0",
+        "disk": "5685466bd492f1e95066e6ad592251d1da2d425c4b532628337605dea753c1e3",
+        "new_runner": "89afb68799599f8dd7abf0621a2f89a06e94eeed89379b818b16b15ab4661b09",
+        "nvram": "f9da31b26b69d6146c028f4e259ca017be7797f05641efc601e71ad0d3521347",
+        "rom": "bad57870fc9dc94e76dc2dc8419b4ab593a49f5a945dc07bb78c105c3a82e985"
+      },
+      "label": "j2a-watch-n2-100m-20261202-b",
+      "memory_order": "Relaxed (runner default; no turbo-order override)",
+      "order": [
+        "base",
+        "new",
+        "new",
+        "base",
+        "base",
+        "new",
+        "new",
+        "base",
+        "base",
+        "new"
+      ],
+      "runs": [
+        {
+          "adapter_nice": -5,
+          "host_guard": {
+            "fseventsd": [
+              {
+                "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+                "cpu_percent": 99.0,
+                "pid": 325
+              }
+            ],
+            "load_1m": 3.05,
+            "load_average_raw": "{ 3.05 3.04 3.11 }",
+            "mode": "relaxed_host",
+            "observed_utc": "2026-12-02T11:59:43.608572+00:00"
+          },
+          "ordinal": 1,
+          "raw_sha256": {
+            "com1.txt": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+            "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+            "report.json": "108890c8963137ddfdca81850c8b40d7642ea4abe83dcfe74248b5676702eaa1",
+            "stderr.txt": "efc67edb999d4c997170b107614941d3f4eb790068cf74a1dfa9bf4272610477",
+            "stop.json": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b"
+          },
+          "runner_exit_code": 5,
+          "runner_nice": -5,
+          "side": "base",
+          "started_utc": "2026-12-02T11:59:43.609923+00:00",
+          "uid": 501,
+          "wall_seconds_monotonic": 47.598537041
+        },
+        {
+          "adapter_nice": -5,
+          "host_guard": {
+            "fseventsd": [
+              {
+                "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+                "cpu_percent": 86.1,
+                "pid": 325
+              }
+            ],
+            "load_1m": 2.9,
+            "load_average_raw": "{ 2.90 3.00 3.09 }",
+            "mode": "relaxed_host",
+            "observed_utc": "2026-12-02T12:00:31.311822+00:00"
+          },
+          "ordinal": 2,
+          "raw_sha256": {
+            "com1.txt": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+            "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+            "report.json": "ca6edd61770e472e53d01b6b9ab3336707b29ffcdf48b01fcc4b2490ac7a6fe2",
+            "stderr.txt": "efc67edb999d4c997170b107614941d3f4eb790068cf74a1dfa9bf4272610477",
+            "stop.json": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b"
+          },
+          "runner_exit_code": 5,
+          "runner_nice": -5,
+          "side": "new",
+          "started_utc": "2026-12-02T12:00:31.312561+00:00",
+          "uid": 501,
+          "wall_seconds_monotonic": 44.831629167
+        },
+        {
+          "adapter_nice": -5,
+          "host_guard": {
+            "fseventsd": [
+              {
+                "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+                "cpu_percent": 87.3,
+                "pid": 325
+              }
+            ],
+            "load_1m": 2.87,
+            "load_average_raw": "{ 2.87 2.98 3.07 }",
+            "mode": "relaxed_host",
+            "observed_utc": "2026-12-02T12:01:46.409486+00:00"
+          },
+          "ordinal": 3,
+          "raw_sha256": {
+            "com1.txt": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+            "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+            "report.json": "46656ba0f338ce1110a3a536bb893335726a2cd2f1b25dd762a35723eef4e332",
+            "stderr.txt": "efc67edb999d4c997170b107614941d3f4eb790068cf74a1dfa9bf4272610477",
+            "stop.json": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b"
+          },
+          "runner_exit_code": 5,
+          "runner_nice": -5,
+          "side": "new",
+          "started_utc": "2026-12-02T12:01:46.410049+00:00",
+          "uid": 501,
+          "wall_seconds_monotonic": 43.430491834
+        },
+        {
+          "adapter_nice": -5,
+          "host_guard": {
+            "fseventsd": [
+              {
+                "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+                "cpu_percent": 87.3,
+                "pid": 325
+              }
+            ],
+            "load_1m": 3.04,
+            "load_average_raw": "{ 3.04 3.00 3.07 }",
+            "mode": "relaxed_host",
+            "observed_utc": "2026-12-02T12:02:29.942424+00:00"
+          },
+          "ordinal": 4,
+          "raw_sha256": {
+            "com1.txt": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+            "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+            "report.json": "4205df3a96b135472015d83ddb54e7fef2db6d3958751316af2eaf1ee3e34af7",
+            "stderr.txt": "efc67edb999d4c997170b107614941d3f4eb790068cf74a1dfa9bf4272610477",
+            "stop.json": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b"
+          },
+          "runner_exit_code": 5,
+          "runner_nice": -5,
+          "side": "base",
+          "started_utc": "2026-12-02T12:02:29.943122+00:00",
+          "uid": 501,
+          "wall_seconds_monotonic": 47.521649584
+        },
+        {
+          "adapter_nice": -5,
+          "host_guard": {
+            "fseventsd": [
+              {
+                "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+                "cpu_percent": 84.2,
+                "pid": 325
+              }
+            ],
+            "load_1m": 3.39,
+            "load_average_raw": "{ 3.39 3.10 3.10 }",
+            "mode": "relaxed_host",
+            "observed_utc": "2026-12-02T12:03:17.570962+00:00"
+          },
+          "ordinal": 5,
+          "raw_sha256": {
+            "com1.txt": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+            "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+            "report.json": "506052af9111608c84352d9e1916ff51e692160ec47415f49dd0c0f15845af65",
+            "stderr.txt": "efc67edb999d4c997170b107614941d3f4eb790068cf74a1dfa9bf4272610477",
+            "stop.json": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b"
+          },
+          "runner_exit_code": 5,
+          "runner_nice": -5,
+          "side": "base",
+          "started_utc": "2026-12-02T12:03:17.571629+00:00",
+          "uid": 501,
+          "wall_seconds_monotonic": 48.041065041
+        },
+        {
+          "adapter_nice": -5,
+          "host_guard": {
+            "fseventsd": [
+              {
+                "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+                "cpu_percent": 99.4,
+                "pid": 325
+              }
+            ],
+            "load_1m": 3.05,
+            "load_average_raw": "{ 3.05 3.16 3.13 }",
+            "mode": "relaxed_host",
+            "observed_utc": "2026-12-02T12:05:36.074026+00:00"
+          },
+          "ordinal": 6,
+          "raw_sha256": {
+            "com1.txt": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+            "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+            "report.json": "0d6cd5c5f61c1d71eacf3a4011f868b10b7c1238b82d54a3eb123f489623bbec",
+            "stderr.txt": "efc67edb999d4c997170b107614941d3f4eb790068cf74a1dfa9bf4272610477",
+            "stop.json": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b"
+          },
+          "runner_exit_code": 5,
+          "runner_nice": -5,
+          "side": "new",
+          "started_utc": "2026-12-02T12:05:36.074619+00:00",
+          "uid": 501,
+          "wall_seconds_monotonic": 45.313882791
+        },
+        {
+          "adapter_nice": -5,
+          "host_guard": {
+            "fseventsd": [
+              {
+                "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+                "cpu_percent": 98.9,
+                "pid": 325
+              }
+            ],
+            "load_1m": 3.03,
+            "load_average_raw": "{ 3.03 3.49 3.30 }",
+            "mode": "relaxed_host",
+            "observed_utc": "2026-12-02T12:08:21.970760+00:00"
+          },
+          "ordinal": 7,
+          "raw_sha256": {
+            "com1.txt": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+            "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+            "report.json": "3ac4043307787c70b205fc43d8ec4e925aaa4c99ebaa563956b7cf2763470b9d",
+            "stderr.txt": "efc67edb999d4c997170b107614941d3f4eb790068cf74a1dfa9bf4272610477",
+            "stop.json": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b"
+          },
+          "runner_exit_code": 5,
+          "runner_nice": -5,
+          "side": "new",
+          "started_utc": "2026-12-02T12:08:21.971847+00:00",
+          "uid": 501,
+          "wall_seconds_monotonic": 46.043763791
+        },
+        {
+          "adapter_nice": -5,
+          "host_guard": {
+            "fseventsd": [
+              {
+                "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+                "cpu_percent": 99.2,
+                "pid": 325
+              }
+            ],
+            "load_1m": 2.98,
+            "load_average_raw": "{ 2.98 3.41 3.28 }",
+            "mode": "relaxed_host",
+            "observed_utc": "2026-12-02T12:09:08.117049+00:00"
+          },
+          "ordinal": 8,
+          "raw_sha256": {
+            "com1.txt": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+            "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+            "report.json": "296ae253395d16f7e0b9a220612accad998a9ba40fac6c424c8fa1728f839e13",
+            "stderr.txt": "efc67edb999d4c997170b107614941d3f4eb790068cf74a1dfa9bf4272610477",
+            "stop.json": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b"
+          },
+          "runner_exit_code": 5,
+          "runner_nice": -5,
+          "side": "base",
+          "started_utc": "2026-12-02T12:09:08.118334+00:00",
+          "uid": 501,
+          "wall_seconds_monotonic": 45.769147666
+        },
+        {
+          "adapter_nice": -5,
+          "host_guard": {
+            "fseventsd": [
+              {
+                "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+                "cpu_percent": 98.8,
+                "pid": 325
+              }
+            ],
+            "load_1m": 3.8,
+            "load_average_raw": "{ 3.80 4.23 3.68 }",
+            "mode": "relaxed_host",
+            "observed_utc": "2026-12-02T12:11:54.444943+00:00"
+          },
+          "ordinal": 9,
+          "raw_sha256": {
+            "com1.txt": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+            "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+            "report.json": "bcf1d54e2a5677e9b4643ab60babb15f5d154f20096d482db1863c60b0e75874",
+            "stderr.txt": "efc67edb999d4c997170b107614941d3f4eb790068cf74a1dfa9bf4272610477",
+            "stop.json": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b"
+          },
+          "runner_exit_code": 5,
+          "runner_nice": -5,
+          "side": "base",
+          "started_utc": "2026-12-02T12:11:54.445475+00:00",
+          "uid": 501,
+          "wall_seconds_monotonic": 48.04533975
+        },
+        {
+          "adapter_nice": -5,
+          "host_guard": {
+            "fseventsd": [
+              {
+                "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+                "cpu_percent": 77.8,
+                "pid": 325
+              }
+            ],
+            "load_1m": 3.11,
+            "load_average_raw": "{ 3.11 3.98 3.65 }",
+            "mode": "relaxed_host",
+            "observed_utc": "2026-12-02T12:13:42.846438+00:00"
+          },
+          "ordinal": 10,
+          "raw_sha256": {
+            "com1.txt": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+            "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+            "report.json": "9dda2b0b934a385f15252ad615a8be36d76a1adff1aa8252e95a746861f1c966",
+            "stderr.txt": "efc67edb999d4c997170b107614941d3f4eb790068cf74a1dfa9bf4272610477",
+            "stop.json": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b"
+          },
+          "runner_exit_code": 5,
+          "runner_nice": -5,
+          "side": "new",
+          "started_utc": "2026-12-02T12:13:42.847009+00:00",
+          "uid": 501,
+          "wall_seconds_monotonic": 45.725864792
+        }
+      ],
+      "smp_mode": "Interleaved (two vCPUs)",
+      "source_manifest_sha256": "2a1f4f883359e9be8d513899077ae9d388a8bab9f9c6bdfb1b75c09721067848",
+      "timing_method": "time.monotonic_ns around direct runner Popen/wait",
+      "timing_summary_seconds": {
+        "base": {
+          "max": 48.04533975,
+          "median": 47.598537041,
+          "min": 45.769147666
+        },
+        "new": {
+          "max": 46.043763791,
+          "median": 45.313882791,
+          "min": 43.430491834
+        }
+      }
+    },
+    {
+      "budget": 100000000,
+      "functional_fingerprint": {
+        "com1_sha256": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+        "framebuffer_sha256": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+        "normalized_report_sha256": "134defd7d9a8d7b7bc5cef1f3e2eba79b416ec1502c2b50574394fcb2b6c3efa",
+        "stop_sha256": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b",
+        "turbo_singles": 83501059
+      },
+      "host": {
+        "machine": "arm64",
+        "nice": -5,
+        "platform": "macOS-26.7.1-arm64-arm-64bit-Mach-O",
+        "python": "3.15.2 (main, Oct 25 2026, 16:57:51) [Clang 21.0.0 (clang-2100.3.34.2)]",
+        "uid": 501,
+        "username": "senya"
+      },
+      "host_guard_mode": "relaxed_host",
+      "inputs_sha256": {
+        "base_runner": "99b02332c923fcdd22416b4e740f9a72730e206d136f1bfa3c37c834f8cd99f0",
+        "disk": "5685466bd492f1e95066e6ad592251d1da2d425c4b532628337605dea753c1e3",
+        "new_runner": "89afb68799599f8dd7abf0621a2f89a06e94eeed89379b818b16b15ab4661b09",
+        "nvram": "f9da31b26b69d6146c028f4e259ca017be7797f05641efc601e71ad0d3521347",
+        "rom": "bad57870fc9dc94e76dc2dc8419b4ab593a49f5a945dc07bb78c105c3a82e985"
+      },
+      "label": "j2a-watch-n2-100m-20261202-c",
+      "memory_order": "Relaxed (runner default; no turbo-order override)",
+      "order": [
+        "base",
+        "new",
+        "new",
+        "base",
+        "base",
+        "new",
+        "new",
+        "base",
+        "base",
+        "new"
+      ],
+      "runs": [
+        {
+          "adapter_nice": -5,
+          "host_guard": {
+            "fseventsd": [
+              {
+                "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+                "cpu_percent": 99.4,
+                "pid": 325
+              }
+            ],
+            "load_1m": 3.22,
+            "load_average_raw": "{ 3.22 3.71 3.59 }",
+            "mode": "relaxed_host",
+            "observed_utc": "2026-12-02T12:16:11.662973+00:00"
+          },
+          "ordinal": 1,
+          "raw_sha256": {
+            "com1.txt": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+            "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+            "report.json": "ad88e91fe8fb59615feccb35ed610842e73a5d4a299eaddeee51c77cda48b7ca",
+            "stderr.txt": "efc67edb999d4c997170b107614941d3f4eb790068cf74a1dfa9bf4272610477",
+            "stop.json": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b"
+          },
+          "runner_exit_code": 5,
+          "runner_nice": -5,
+          "side": "base",
+          "started_utc": "2026-12-02T12:16:11.663617+00:00",
+          "uid": 501,
+          "wall_seconds_monotonic": 46.744097875
+        },
+        {
+          "adapter_nice": -5,
+          "host_guard": {
+            "fseventsd": [
+              {
+                "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+                "cpu_percent": 87.7,
+                "pid": 325
+              }
+            ],
+            "load_1m": 4.38,
+            "load_average_raw": "{ 4.38 3.92 3.67 }",
+            "mode": "relaxed_host",
+            "observed_utc": "2026-12-02T12:16:58.541776+00:00"
+          },
+          "ordinal": 2,
+          "raw_sha256": {
+            "com1.txt": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+            "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+            "report.json": "61df6ce9b4eef596cf2aa94929a6b490676a245c1ab6789315c79e30f1a785a9",
+            "stderr.txt": "efc67edb999d4c997170b107614941d3f4eb790068cf74a1dfa9bf4272610477",
+            "stop.json": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b"
+          },
+          "runner_exit_code": 5,
+          "runner_nice": -5,
+          "side": "new",
+          "started_utc": "2026-12-02T12:16:58.547435+00:00",
+          "uid": 501,
+          "wall_seconds_monotonic": 44.590437667
+        },
+        {
+          "adapter_nice": -5,
+          "host_guard": {
+            "fseventsd": [
+              {
+                "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+                "cpu_percent": 85.2,
+                "pid": 325
+              }
+            ],
+            "load_1m": 3.66,
+            "load_average_raw": "{ 3.66 3.77 3.63 }",
+            "mode": "relaxed_host",
+            "observed_utc": "2026-12-02T12:17:43.244676+00:00"
+          },
+          "ordinal": 3,
+          "raw_sha256": {
+            "com1.txt": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+            "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+            "report.json": "8022a8b262cd0a653f73f758f00f2f70d6da88bb47c8592a6cba6ad70b9b480d",
+            "stderr.txt": "efc67edb999d4c997170b107614941d3f4eb790068cf74a1dfa9bf4272610477",
+            "stop.json": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b"
+          },
+          "runner_exit_code": 5,
+          "runner_nice": -5,
+          "side": "new",
+          "started_utc": "2026-12-02T12:17:43.245408+00:00",
+          "uid": 501,
+          "wall_seconds_monotonic": 45.619742667
+        },
+        {
+          "adapter_nice": -5,
+          "host_guard": {
+            "fseventsd": [
+              {
+                "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+                "cpu_percent": 86.0,
+                "pid": 325
+              }
+            ],
+            "load_1m": 3.5,
+            "load_average_raw": "{ 3.50 3.73 3.62 }",
+            "mode": "relaxed_host",
+            "observed_utc": "2026-12-02T12:18:59.126513+00:00"
+          },
+          "ordinal": 4,
+          "raw_sha256": {
+            "com1.txt": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+            "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+            "report.json": "17baa3562d9c75ce43ac9c2b28120a253f9caedc34c23f04a45def021c57721c",
+            "stderr.txt": "efc67edb999d4c997170b107614941d3f4eb790068cf74a1dfa9bf4272610477",
+            "stop.json": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b"
+          },
+          "runner_exit_code": 5,
+          "runner_nice": -5,
+          "side": "base",
+          "started_utc": "2026-12-02T12:18:59.127088+00:00",
+          "uid": 501,
+          "wall_seconds_monotonic": 49.363717792
+        },
+        {
+          "adapter_nice": -5,
+          "host_guard": {
+            "fseventsd": [
+              {
+                "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+                "cpu_percent": 98.2,
+                "pid": 325
+              }
+            ],
+            "load_1m": 3.87,
+            "load_average_raw": "{ 3.87 4.46 4.00 }",
+            "mode": "relaxed_host",
+            "observed_utc": "2026-12-02T12:22:19.208125+00:00"
+          },
+          "ordinal": 5,
+          "raw_sha256": {
+            "com1.txt": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+            "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+            "report.json": "b7253777c0cded375cecbae5559f892de1965c166729b0df74984b120ef7357f",
+            "stderr.txt": "efc67edb999d4c997170b107614941d3f4eb790068cf74a1dfa9bf4272610477",
+            "stop.json": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b"
+          },
+          "runner_exit_code": 5,
+          "runner_nice": -5,
+          "side": "base",
+          "started_utc": "2026-12-02T12:22:19.208710+00:00",
+          "uid": 501,
+          "wall_seconds_monotonic": 48.986384209
+        },
+        {
+          "adapter_nice": -5,
+          "host_guard": {
+            "fseventsd": [
+              {
+                "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+                "cpu_percent": 87.0,
+                "pid": 325
+              }
+            ],
+            "load_1m": 3.17,
+            "load_average_raw": "{ 3.17 4.07 3.91 }",
+            "mode": "relaxed_host",
+            "observed_utc": "2026-12-02T12:24:08.542808+00:00"
+          },
+          "ordinal": 6,
+          "raw_sha256": {
+            "com1.txt": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+            "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+            "report.json": "9febe545f6cc4ee0cf4cec59a6716b27b5f881095b4f41e274adceae7033a09e",
+            "stderr.txt": "efc67edb999d4c997170b107614941d3f4eb790068cf74a1dfa9bf4272610477",
+            "stop.json": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b"
+          },
+          "runner_exit_code": 5,
+          "runner_nice": -5,
+          "side": "new",
+          "started_utc": "2026-12-02T12:24:08.543488+00:00",
+          "uid": 501,
+          "wall_seconds_monotonic": 46.184627291
+        },
+        {
+          "adapter_nice": -5,
+          "host_guard": {
+            "fseventsd": [
+              {
+                "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+                "cpu_percent": 87.1,
+                "pid": 325
+              }
+            ],
+            "load_1m": 3.97,
+            "load_average_raw": "{ 3.97 4.16 3.94 }",
+            "mode": "relaxed_host",
+            "observed_utc": "2026-12-02T12:24:54.841804+00:00"
+          },
+          "ordinal": 7,
+          "raw_sha256": {
+            "com1.txt": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+            "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+            "report.json": "f11b92572df1fb0f657fc0e24bd76643f4d5893eadd3eb5b3275a12611c413e7",
+            "stderr.txt": "efc67edb999d4c997170b107614941d3f4eb790068cf74a1dfa9bf4272610477",
+            "stop.json": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b"
+          },
+          "runner_exit_code": 5,
+          "runner_nice": -5,
+          "side": "new",
+          "started_utc": "2026-12-02T12:24:54.842556+00:00",
+          "uid": 501,
+          "wall_seconds_monotonic": 45.542266917
+        },
+        {
+          "adapter_nice": -5,
+          "host_guard": {
+            "fseventsd": [
+              {
+                "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+                "cpu_percent": 86.5,
+                "pid": 325
+              }
+            ],
+            "load_1m": 3.21,
+            "load_average_raw": "{ 3.21 3.94 3.88 }",
+            "mode": "relaxed_host",
+            "observed_utc": "2026-12-02T12:25:40.489890+00:00"
+          },
+          "ordinal": 8,
+          "raw_sha256": {
+            "com1.txt": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+            "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+            "report.json": "6f6363b0a96b9c4f4494ade55139cb70d04043a2b72260313636f70b9c545ce0",
+            "stderr.txt": "efc67edb999d4c997170b107614941d3f4eb790068cf74a1dfa9bf4272610477",
+            "stop.json": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b"
+          },
+          "runner_exit_code": 5,
+          "runner_nice": -5,
+          "side": "base",
+          "started_utc": "2026-12-02T12:25:40.490452+00:00",
+          "uid": 501,
+          "wall_seconds_monotonic": 46.933277625
+        },
+        {
+          "adapter_nice": -5,
+          "host_guard": {
+            "fseventsd": [
+              {
+                "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+                "cpu_percent": 100.0,
+                "pid": 325
+              }
+            ],
+            "load_1m": 2.08,
+            "load_average_raw": "{ 2.08 3.33 3.64 }",
+            "mode": "relaxed_host",
+            "observed_utc": "2026-12-02T12:27:27.773755+00:00"
+          },
+          "ordinal": 9,
+          "raw_sha256": {
+            "com1.txt": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+            "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+            "report.json": "bd0bdd365cab3445f1d05dcbf344d4ecd3436c47017c925c14dd116d6a0744e8",
+            "stderr.txt": "efc67edb999d4c997170b107614941d3f4eb790068cf74a1dfa9bf4272610477",
+            "stop.json": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b"
+          },
+          "runner_exit_code": 5,
+          "runner_nice": -5,
+          "side": "base",
+          "started_utc": "2026-12-02T12:27:27.774278+00:00",
+          "uid": 501,
+          "wall_seconds_monotonic": 46.607595666
+        },
+        {
+          "adapter_nice": -5,
+          "host_guard": {
+            "fseventsd": [
+              {
+                "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+                "cpu_percent": 100.0,
+                "pid": 325
+              }
+            ],
+            "load_1m": 2.85,
+            "load_average_raw": "{ 2.85 3.36 3.64 }",
+            "mode": "relaxed_host",
+            "observed_utc": "2026-12-02T12:28:14.482876+00:00"
+          },
+          "ordinal": 10,
+          "raw_sha256": {
+            "com1.txt": "861ed9f4ae14a032e4e86c549bce93253226d6ef441b2ef403ddf7287375e884",
+            "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+            "report.json": "e09757ce70593bfb21c391ae49684d5dfabf6a9867f3dd73432d41bbb01edd3a",
+            "stderr.txt": "efc67edb999d4c997170b107614941d3f4eb790068cf74a1dfa9bf4272610477",
+            "stop.json": "dbdb9028cd995a6a2a8de1ff3a57854d21585709333c2a49252f0629ff8ae18b"
+          },
+          "runner_exit_code": 5,
+          "runner_nice": -5,
+          "side": "new",
+          "started_utc": "2026-12-02T12:28:14.483347+00:00",
+          "uid": 501,
+          "wall_seconds_monotonic": 44.533771333
+        }
+      ],
+      "smp_mode": "Interleaved (two vCPUs)",
+      "source_manifest_sha256": "5b89853c72d84c4a22c5c8704d31aed5eadb6ad4bf8d1a5aa5aab81c49e74e20",
+      "timing_method": "time.monotonic_ns around direct runner Popen/wait",
+      "timing_summary_seconds": {
+        "base": {
+          "max": 49.363717792,
+          "median": 46.933277625,
+          "min": 46.607595666
+        },
+        "new": {
+          "max": 46.184627291,
+          "median": 45.542266917,
+          "min": 44.533771333
+        }
+      }
+    }
+  ]
+}

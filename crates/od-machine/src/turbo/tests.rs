@@ -7654,6 +7654,129 @@ fn a_device_write_into_a_page_table_between_two_calls_is_seen() {
     assert_eq!(outcome.state.gpr[RAX as usize], 0xD3A_D3A);
 }
 
+/// A four-entry watch memo must serve repeated walks, then forget a leaf frame as soon as a DMA
+/// PTE write removes its authoritative `pt_frames` membership. The next guest access must walk
+/// cold and observe the remapped physical page.
+#[test]
+fn table_watch_memo_warm_hit_and_dma_remap_use_current_membership() {
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RDI, DATA);
+    asm.op(&[], 8, &[0x8B], RAX, Rm::M(RDI, 0), &[]);
+    asm.hlt();
+    let program = asm.bytes;
+
+    let mut machine = Machine::new(0x7A);
+    machine.code(CODE, &program);
+    put_qword(&machine.bus, ALT, 0xD0A_D0A);
+    let mut engine = Engine::fresh(&machine, super::MemoryOrder::Relaxed);
+    let table_frame = PT_A >> 12;
+
+    let cold = run_turbo(&mut machine, engine.get(), 8);
+    assert_eq!(cold.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+    assert_eq!(
+        machine.state.gpr[RAX as usize],
+        get_qword(&machine.bus, DATA)
+    );
+    assert_eq!(engine.get().pt_frames.get(&table_frame), Some(&1));
+    assert_eq!(
+        engine.get().table_watch_memo.levels_for(table_frame),
+        Some(1)
+    );
+
+    let hits = engine.get().table_watch_memo.hits;
+    let tables = [Some(GuestPhysicalAddress::new(PT_A)), None, None, None];
+    engine
+        .get()
+        .watch_tables(machine.bus.physical_memory(), &tables);
+    assert!(engine.get().table_watch_memo.hits > hits);
+
+    machine.state.rip = CODE;
+    machine.state.activity = Some(CpuActivity::Running);
+    let warm = run_turbo(&mut machine, engine.get(), 8);
+    assert_eq!(warm.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+    assert_eq!(
+        engine.get().table_watch_memo.levels_for(table_frame),
+        Some(1)
+    );
+
+    put_qword(&machine.bus, PT_A + (DATA >> 12) * 8, ALT | P | RW | NX);
+    engine.get().drain_code_watch(machine.bus.physical_memory());
+    assert!(!engine.get().pt_frames.contains_key(&table_frame));
+    assert_eq!(engine.get().table_watch_memo.levels_for(table_frame), None);
+
+    machine.state.rip = CODE;
+    machine.state.activity = Some(CpuActivity::Running);
+    let remapped = run_turbo(&mut machine, engine.get(), 8);
+    assert_eq!(remapped.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+    assert_eq!(machine.state.gpr[RAX as usize], 0xD0A_D0A);
+    assert_eq!(
+        engine.get().table_watch_memo.levels_for(table_frame),
+        Some(1)
+    );
+
+    // A second write tests that the watch was re-registered after the first removal.
+    put_qword(&machine.bus, PT_A + (DATA >> 12) * 8, DATA | P | RW | NX);
+    machine.state.rip = CODE;
+    machine.state.activity = Some(CpuActivity::Running);
+    let restored = run_turbo(&mut machine, engine.get(), 8);
+    assert_eq!(restored.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+    assert_eq!(
+        machine.state.gpr[RAX as usize],
+        get_qword(&machine.bus, DATA)
+    );
+}
+
+#[test]
+fn table_watch_memo_leaf_to_upper_upgrade_keeps_pde_remaps_visible() {
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RDI, DATA);
+    asm.op(&[], 8, &[0x8B], RAX, Rm::M(RDI, 0), &[]);
+    asm.hlt();
+    let mut machine = Machine::new(0x7B);
+    machine.code(CODE, &asm.bytes);
+    put_qword(&machine.bus, ALT, 0xB17_B17);
+    put_qword(&machine.bus, PT_B + (DATA >> 12) * 8, ALT | P | RW | NX);
+    let mut engine = Engine::fresh(&machine, super::MemoryOrder::Relaxed);
+    // BIG_PTR walks the 2 MiB mapping, making PD_A a leaf before any 4 KiB walk.
+    let (_, status) = run_scalar_mem_helper(&machine, engine.get(), BIG_PTR, false, 0);
+    assert_eq!(status, 0);
+    assert_eq!(engine.get().pt_frames.get(&(PD_A >> 12)), Some(&1));
+    let initial = run_turbo(&mut machine, engine.get(), 8);
+    assert_eq!(initial.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+    let original = machine.state.gpr[RAX as usize];
+
+    // CODE and DATA use PD_A as an upper table. Switching its PDE must invalidate
+    // their translations even though it was already watched as a leaf.
+    // The code mapping is identical in both tables.
+    for (table, expected) in [(PT_B, 0xB17_B17), (PT_A, original)] {
+        put_qword(&machine.bus, PD_A, table | P | RW);
+        machine.state.rip = CODE;
+        machine.state.activity = Some(CpuActivity::Running);
+        let outcome = run_turbo(&mut machine, engine.get(), 8);
+        assert_eq!(outcome.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+        assert_eq!(machine.state.gpr[RAX as usize], expected);
+    }
+}
+
+#[test]
+fn table_watch_memo_requires_the_cached_role_and_supports_role_upgrade() {
+    let frame = PT_A >> 12;
+    let mut memo = super::TableWatchMemo::new();
+    memo.remember(frame, 1);
+    assert_eq!(memo.levels_for(frame), Some(1));
+    assert!(!memo.has_role(frame, 2));
+
+    memo.remember(frame, 3);
+    assert_eq!(memo.levels_for(frame), Some(3));
+    assert!(memo.has_role(frame, 2));
+    memo.forget(frame);
+    assert_eq!(memo.levels_for(frame), None);
+
+    memo.remember(frame, 3);
+    memo.clear();
+    assert_eq!(memo.levels_for(frame), None);
+}
+
 /// A leaf-table write clears the lookup entry while keeping the decoded block. Interleaved mode
 /// must reinstall that block from a fresh stable fetch walk, then still observe a later DMA code
 /// write and replace the cached bytes.
@@ -9058,3 +9181,30 @@ mod cr8;
 
 #[path = "tests_smp.rs"]
 mod smp;
+
+/// An existing writable alias must be revoked when its physical frame becomes a page table.
+#[test]
+fn new_table_revokes_existing_writable_alias() {
+    let alias_pte = DATA + (DATA >> 12) * 8;
+    let old = ALT + 0x1000;
+    let new = ALT + 0x2000;
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RSI, alias_pte);
+    asm.mov_imm(RDX, old | P | RW);
+    asm.op(&[], 8, &[0x89], RDX, Rm::M(RSI, 0), &[]);
+    asm.mov_imm(RDI, BIG + DATA);
+    asm.op(&[], 8, &[0x8B], RAX, Rm::M(RDI, 0), &[]);
+    asm.mov_imm(RDX, new | P | RW);
+    asm.op(&[], 8, &[0x89], RDX, Rm::M(RSI, 0), &[]);
+    asm.op(&[], 8, &[0x8B], RCX, Rm::M(RDI, 0), &[]);
+    asm.hlt();
+    let outcome = scenario("new table revokes writable alias", &asm.bytes, &|machine| {
+        put_qword(&machine.bus, PT_A + (DATA >> 12) * 8, PT_B | P | RW);
+        put_qword(&machine.bus, PD_A + 8, PT_B | P | RW);
+        put_qword(&machine.bus, PT_B + (DATA >> 12) * 8, old | P | RW);
+        put_qword(&machine.bus, old, 0x1111);
+        put_qword(&machine.bus, new, 0x2222);
+    });
+    assert_eq!(outcome.state.gpr[RAX as usize], 0x1111);
+    assert_eq!(outcome.state.gpr[RCX as usize], 0x2222);
+}

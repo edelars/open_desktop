@@ -1166,3 +1166,23 @@ Every run records: fixture and corpus SHA-256; test ID; source revision; runner 
 On a forbidden outcome, set/status mismatch, crash, or timeout: stop the gate, retain the raw output and exact input, and report the smallest reproducible fixture. Do not turn a forbidden result into noise, average it away, update expected outcomes from the run, or claim a pass after a later clean retry. A retry is additional evidence and must keep the first result.
 
 The expected litmus corpus and its own TSO/SC enumerator are S6-05. S6-08's runner implementation, Linux regression tests, and full-corpus calibration are complete. The calibrated full physical run is S6-09; parallel-mode sensitivity is S6-36 (implemented, awaiting review; see "S6-36" above).
+
+
+## J2a: table-watch memo
+
+Ограниченный срез J2a table-watch memo завершён после независимого ревью.
+Сопоставимые K3200 серии не выявили разрешимого изменения времени; короткая
+серия N=2 c даёт ограниченное локальное свидетельство без общего вывода об
+ускорении. Часть причин пустых слотов остаётся неизвестной, ISSUE-687 открыта;
+итоговая матрица всего J2 ожидает выполнения. Длинный N=2 W120 с ожидаемой
+длительностью свыше восьми часов пропущен по разрешению пользователя, не пройден;
+более короткий N=1 W120 при необходимости допустим для финальной приёмки J2.
+`graphify update .` завершился с кодом 0 после изменений кода.
+
+`cargo test -p od-machine --offline table_watch_memo` проверяет реальные
+попадания, DMA remap после смены наблюдаемой таблицы и переход роли leaf →
+upper с последующими PDE remap, а также операции самого memo. Результаты
+коротких K3200 и Windows N=2 серий, отпечатки и ограничения приведены в
+[отчёте J2a](../reports/S7-32-J2A-TABLE-WATCH.md). AP в измерительной серии N=2 оставался в `WaitForSipi`; эта серия не
+подтверждает работу двух активных vCPU. Отдельные адресные Parallel проверки
+двух активных vCPU и их границы описаны в отчёте. W120 прототипа не запускался.

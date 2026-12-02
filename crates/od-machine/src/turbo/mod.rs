@@ -775,6 +775,71 @@ pub(crate) struct TurboOutcome {
     pub exit: TurboExit,
 }
 
+const TABLE_WATCH_MEMO_SIZE: usize = 4;
+
+#[derive(Clone, Copy)]
+struct TableWatchMemoEntry {
+    frame: u64,
+    levels: u8,
+}
+
+const EMPTY_TABLE_WATCH_MEMO: TableWatchMemoEntry = TableWatchMemoEntry {
+    frame: u64::MAX,
+    levels: 0,
+};
+
+/// A tiny per-engine memo for the hottest already-registered page-table frames. Membership is
+/// authoritative in `pt_frames`; callers must forget entries whenever that membership changes.
+struct TableWatchMemo {
+    entries: [TableWatchMemoEntry; TABLE_WATCH_MEMO_SIZE],
+    next: usize,
+    #[cfg(test)]
+    hits: usize,
+}
+
+impl TableWatchMemo {
+    fn new() -> Self {
+        Self {
+            entries: [EMPTY_TABLE_WATCH_MEMO; TABLE_WATCH_MEMO_SIZE],
+            next: 0,
+            #[cfg(test)]
+            hits: 0,
+        }
+    }
+
+    fn levels_for(&self, frame: u64) -> Option<u8> {
+        self.entries
+            .iter()
+            .find(|entry| entry.frame == frame)
+            .map(|entry| entry.levels)
+    }
+
+    fn has_role(&self, frame: u64, role: u8) -> bool {
+        self.levels_for(frame)
+            .is_some_and(|levels| levels & role != 0)
+    }
+
+    fn remember(&mut self, frame: u64, levels: u8) {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.frame == frame) {
+            entry.levels = levels;
+            return;
+        }
+        self.entries[self.next] = TableWatchMemoEntry { frame, levels };
+        self.next = (self.next + 1) % TABLE_WATCH_MEMO_SIZE;
+    }
+
+    fn forget(&mut self, frame: u64) {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.frame == frame) {
+            *entry = EMPTY_TABLE_WATCH_MEMO;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.fill(EMPTY_TABLE_WATCH_MEMO);
+        self.next = 0;
+    }
+}
+
 /// The engine: code cache, lookup table, TLBs and watches.
 pub(crate) struct TurboEngine {
     /// The vCPU whose page-watch bits and write journal this engine owns.
@@ -824,6 +889,8 @@ pub(crate) struct TurboEngine {
     /// Physical pages known to be page-table frames of cached translations: bit 0 a leaf
     /// table, bit 1 an upper level.
     pt_frames: HashMap<u64, u8>,
+    /// Four-entry memo of already-watched frames, kept coherent with `pt_frames` membership.
+    table_watch_memo: TableWatchMemo,
     offsets: StateOffsets,
     paging_key: Option<SlotKey>,
     singles: HashMap<CodeKey, BlockInfo>,
@@ -1119,6 +1186,7 @@ impl TurboEngine {
             code_pages: HashMap::default(),
             code_bytes: HashMap::default(),
             pt_frames: HashMap::default(),
+            table_watch_memo: TableWatchMemo::new(),
             offsets,
             paging_key: None,
             singles: HashMap::default(),
@@ -1285,6 +1353,7 @@ impl TurboEngine {
             slot.flush();
         }
         self.pt_frames.clear();
+        self.table_watch_memo.clear();
         self.leaf_refs.clear();
         self.ref_lists.clear();
         self.ref_compact_at.clear();
@@ -1309,6 +1378,7 @@ impl TurboEngine {
                     }
                 }
                 self.pt_frames.remove(&frame);
+                self.table_watch_memo.forget(frame);
                 ram.set_table_watch_for(
                     self.engine_index,
                     GuestPhysicalAddress::new(frame << 12),
@@ -1384,6 +1454,17 @@ impl TurboEngine {
         for (index, table) in tables.iter().flatten().enumerate() {
             let frame = table.get() >> 12;
             let bit = if index + 1 == count { 1 } else { 2 };
+            if self.table_watch_memo.has_role(frame, bit) {
+                #[cfg(test)]
+                {
+                    self.table_watch_memo.hits += 1;
+                }
+                if let Some(profile) = self.profile.as_deref_mut() {
+                    profile.repeated_table_watch();
+                }
+                leaf = frame;
+                continue;
+            }
             let levels = self.pt_frames.entry(frame).or_insert(0);
             if *levels == 0 {
                 new = true;
@@ -1396,6 +1477,7 @@ impl TurboEngine {
                 profile.repeated_table_watch();
             }
             *levels |= bit;
+            self.table_watch_memo.remember(frame, *levels);
             leaf = frame;
         }
         (new, leaf, sequence)
@@ -2102,7 +2184,10 @@ impl TurboEngine {
         // first, so any write to the second's leaf table drops all translations (as a write to an
         // upper level does).
         if let Some(frame) = tables.iter().flatten().last() {
-            *self.pt_frames.entry(frame.get() >> 12).or_insert(0) |= 2;
+            let frame = frame.get() >> 12;
+            let levels = self.pt_frames.entry(frame).or_insert(0);
+            *levels |= 2;
+            self.table_watch_memo.remember(frame, *levels);
         }
         let page = physical.get() >> 12;
         let next_page = next_physical.get() >> 12;

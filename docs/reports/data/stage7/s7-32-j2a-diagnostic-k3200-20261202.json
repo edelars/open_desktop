@@ -1,0 +1,914 @@
+{
+  "budget": 3200000000,
+  "diagnostic_provenance_sha256": {
+    "/Users/senya/projects/open_desktop/work/s7-32/jit/j2/j2a-watch-proto/measure-k3200-watch.py": "9c854c2451118d95a926e096d7d855f7710336e360fdf6f55d080ee8b95fcf91",
+    "/Users/senya/projects/open_desktop/work/s7-32/jit/j2/j2a-watch-proto/watch_host_guard.py": "ff6878531a6897a9ebd48652b625dfe7bbd3c521706b303b676e6139d65d6446",
+    "/Users/senya/projects/open_desktop/work/s7-32/jit/j2/metrics-proto/diagnostic-pins.json": "48db7325d713caf4e29cb2ab667755f55508eb2f7a295c1278119a62ec78923d",
+    "/Users/senya/projects/open_desktop/work/s7-32/jit/j2/metrics-proto/run-k3200.py": "8ee3d4c8e0aa8c81be6c81a2c6ef6ca9d6bf76c8c05b2a058a5158a7060dece8",
+    "/Users/senya/projects/open_desktop/work/s7-32/smp/m1c-checks/quiet_guard.py": "66c27956c9444006c8672ecd74f4ea91c6f80abe34d8775fc10d35d68dc29955"
+  },
+  "host": {
+    "machine": "arm64",
+    "nice": -5,
+    "platform": "macOS-26.7.1-arm64-arm-64bit-Mach-O",
+    "uid": 501
+  },
+  "host_guard_mode": "relaxed_host",
+  "inputs_sha256": {
+    "base": "97a46324c7b7ea5e9b9a21ca965427e29058b977617d902a99f8b693938fd0ba",
+    "esp": "0ed612b4a46cb2bc0ed406fd84e1a907f59dd826db8d323dc8a608ff842485b6",
+    "new": "1820f8dff7b22bda5233403837c36c8f5776e9a7e3d8b57a3b197aa697576ab6",
+    "rom": "2ac8fca0019e31994802de231c5e6dc07fe6c15be920d8a9695351ec766196ee",
+    "seed": "f7b6171c32fd268f2b34b144f097967c1abb8b00e1cc3ae1ac7bc119f5d365fb"
+  },
+  "limitations": [
+    "instrumented timing overhead; no production speed claim",
+    "compiler calls do not measure end-to-end cold phase",
+    "warm reinstall measures nested install only",
+    "flush metrics cover flush_write_tlb only",
+    "index metric is sampled partial allocation payload, not process peak",
+    "revocations are omitted in single-engine text report"
+  ],
+  "order": [
+    "base",
+    "base",
+    "base",
+    "new",
+    "new",
+    "new",
+    "new",
+    "new",
+    "new",
+    "base",
+    "base",
+    "base"
+  ],
+  "runs": [
+    {
+      "cache_diagnostics_per_vcpu": [
+        {
+          "collision": 3655626,
+          "empty": 169466,
+          "interleaved_fast": 3825092,
+          "repeated_table_frames": 19911626,
+          "revalidated": 0,
+          "same_rip": 0
+        }
+      ],
+      "fingerprint": {
+        "com1_sha256": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+        "nvram_sha256": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+        "report_sha256": "cef4c6a4f45bcb4ee7dbeabb1ebc64d8da6b126a226a3076b4139ebc35eb4fd2",
+        "retired": 3200000000,
+        "runner_exit_code": 5
+      },
+      "host_guard": {
+        "fseventsd": [
+          {
+            "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+            "cpu_percent": 99.2,
+            "pid": 325
+          }
+        ],
+        "load_1m": 3.19,
+        "load_average_raw": "{ 3.19 3.95 4.53 }",
+        "mode": "relaxed_host",
+        "observed_utc": "2026-12-02T13:15:42.236565+00:00"
+      },
+      "index": 1,
+      "raw_sha256": {
+        "com1.bin": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+        "nvram.out": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+        "report.json": "411d06622e0bc4552a6c008336c1643685b94863c3830668d2f622eea4e370bf",
+        "stderr.txt": "f3eabb3e5a6e266d34d93f94e7d1ae367ad64b044c7a17b04ad56dab0b60be18"
+      },
+      "runner_nice": -5,
+      "side": "base",
+      "stats": {
+        "block_reinstalls": 3825092,
+        "code_drops": 0,
+        "code_drops_nospace": 0,
+        "code_invalidations": 1076,
+        "compiled_blocks": 97369,
+        "diag_compile_calls": 105048,
+        "diag_compile_ns": 160741783,
+        "diag_index_sample_bytes_max": 2042208,
+        "diag_install_calls": 3927014,
+        "diag_install_ns": 79896203,
+        "diag_parallel_ack_wait_completed": 0,
+        "diag_reinstall_calls": 3825092,
+        "diag_reinstall_ns": 232505161,
+        "diag_wtlb_bytes_cleared": 2743730176,
+        "diag_wtlb_flush_calls": 20933,
+        "diag_wtlb_flush_ns": 26798588,
+        "flushes": 213,
+        "flushes_overflow": 0,
+        "flushes_upper": 213,
+        "leaf_drops": 15603,
+        "lookups": 3927015,
+        "retired": 3199174380,
+        "slot_misses": 20,
+        "slot_switches": 26884,
+        "tlb_fills": 1491259,
+        "wtlb_flushes_code": 3420,
+        "wtlb_flushes_tables": 17513
+      },
+      "uid": 501,
+      "wall_seconds_monotonic": 3.738666292
+    },
+    {
+      "cache_diagnostics_per_vcpu": [
+        {
+          "collision": 3655626,
+          "empty": 169466,
+          "interleaved_fast": 3825092,
+          "repeated_table_frames": 19911626,
+          "revalidated": 0,
+          "same_rip": 0
+        }
+      ],
+      "fingerprint": {
+        "com1_sha256": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+        "nvram_sha256": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+        "report_sha256": "cef4c6a4f45bcb4ee7dbeabb1ebc64d8da6b126a226a3076b4139ebc35eb4fd2",
+        "retired": 3200000000,
+        "runner_exit_code": 5
+      },
+      "host_guard": {
+        "fseventsd": [
+          {
+            "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+            "cpu_percent": 100.0,
+            "pid": 325
+          }
+        ],
+        "load_1m": 3.17,
+        "load_average_raw": "{ 3.17 3.93 4.52 }",
+        "mode": "relaxed_host",
+        "observed_utc": "2026-12-02T13:15:46.077647+00:00"
+      },
+      "index": 2,
+      "raw_sha256": {
+        "com1.bin": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+        "nvram.out": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+        "report.json": "aab5e019a3235fb00a469f9585253cce5ed3c79f62b6c6625ce2084589832d14",
+        "stderr.txt": "557ae68ed3f4385956cb41a4848e26fe898dce159c53cc33ed9f1d5c95496cec"
+      },
+      "runner_nice": -5,
+      "side": "base",
+      "stats": {
+        "block_reinstalls": 3825092,
+        "code_drops": 0,
+        "code_drops_nospace": 0,
+        "code_invalidations": 1076,
+        "compiled_blocks": 97369,
+        "diag_compile_calls": 105048,
+        "diag_compile_ns": 163396078,
+        "diag_index_sample_bytes_max": 2042208,
+        "diag_install_calls": 3927014,
+        "diag_install_ns": 79992113,
+        "diag_parallel_ack_wait_completed": 0,
+        "diag_reinstall_calls": 3825092,
+        "diag_reinstall_ns": 232545505,
+        "diag_wtlb_bytes_cleared": 2743730176,
+        "diag_wtlb_flush_calls": 20933,
+        "diag_wtlb_flush_ns": 26884979,
+        "flushes": 213,
+        "flushes_overflow": 0,
+        "flushes_upper": 213,
+        "leaf_drops": 15603,
+        "lookups": 3927015,
+        "retired": 3199174380,
+        "slot_misses": 20,
+        "slot_switches": 26884,
+        "tlb_fills": 1491259,
+        "wtlb_flushes_code": 3420,
+        "wtlb_flushes_tables": 17513
+      },
+      "uid": 501,
+      "wall_seconds_monotonic": 3.764294333
+    },
+    {
+      "cache_diagnostics_per_vcpu": [
+        {
+          "collision": 3655626,
+          "empty": 169466,
+          "interleaved_fast": 3825092,
+          "repeated_table_frames": 19911626,
+          "revalidated": 0,
+          "same_rip": 0
+        }
+      ],
+      "fingerprint": {
+        "com1_sha256": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+        "nvram_sha256": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+        "report_sha256": "cef4c6a4f45bcb4ee7dbeabb1ebc64d8da6b126a226a3076b4139ebc35eb4fd2",
+        "retired": 3200000000,
+        "runner_exit_code": 5
+      },
+      "host_guard": {
+        "fseventsd": [
+          {
+            "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+            "cpu_percent": 99.7,
+            "pid": 325
+          }
+        ],
+        "load_1m": 3.16,
+        "load_average_raw": "{ 3.16 3.92 4.51 }",
+        "mode": "relaxed_host",
+        "observed_utc": "2026-12-02T13:15:49.943636+00:00"
+      },
+      "index": 3,
+      "raw_sha256": {
+        "com1.bin": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+        "nvram.out": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+        "report.json": "9737ab5f44370c0c9c20bec55569880b4e49e0a012c1e9c87465ef36889344cc",
+        "stderr.txt": "1fbbd32d9b8ccb1b18d731c9dec383a6179f9586538e70912472b0dada01ba6a"
+      },
+      "runner_nice": -5,
+      "side": "base",
+      "stats": {
+        "block_reinstalls": 3825092,
+        "code_drops": 0,
+        "code_drops_nospace": 0,
+        "code_invalidations": 1076,
+        "compiled_blocks": 97369,
+        "diag_compile_calls": 105048,
+        "diag_compile_ns": 165730516,
+        "diag_index_sample_bytes_max": 2042208,
+        "diag_install_calls": 3927014,
+        "diag_install_ns": 81789658,
+        "diag_parallel_ack_wait_completed": 0,
+        "diag_reinstall_calls": 3825092,
+        "diag_reinstall_ns": 237486910,
+        "diag_wtlb_bytes_cleared": 2743730176,
+        "diag_wtlb_flush_calls": 20933,
+        "diag_wtlb_flush_ns": 27668077,
+        "flushes": 213,
+        "flushes_overflow": 0,
+        "flushes_upper": 213,
+        "leaf_drops": 15603,
+        "lookups": 3927015,
+        "retired": 3199174380,
+        "slot_misses": 20,
+        "slot_switches": 26884,
+        "tlb_fills": 1491259,
+        "wtlb_flushes_code": 3420,
+        "wtlb_flushes_tables": 17513
+      },
+      "uid": 501,
+      "wall_seconds_monotonic": 3.83181075
+    },
+    {
+      "cache_diagnostics_per_vcpu": [
+        {
+          "collision": 3655626,
+          "empty": 169466,
+          "interleaved_fast": 3825092,
+          "repeated_table_frames": 19911626,
+          "revalidated": 0,
+          "same_rip": 0
+        }
+      ],
+      "fingerprint": {
+        "com1_sha256": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+        "nvram_sha256": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+        "report_sha256": "cef4c6a4f45bcb4ee7dbeabb1ebc64d8da6b126a226a3076b4139ebc35eb4fd2",
+        "retired": 3200000000,
+        "runner_exit_code": 5
+      },
+      "host_guard": {
+        "fseventsd": [
+          {
+            "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+            "cpu_percent": 100.0,
+            "pid": 325
+          }
+        ],
+        "load_1m": 3.05,
+        "load_average_raw": "{ 3.05 3.75 4.41 }",
+        "mode": "relaxed_host",
+        "observed_utc": "2026-12-02T13:16:54.138571+00:00"
+      },
+      "index": 4,
+      "raw_sha256": {
+        "com1.bin": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+        "nvram.out": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+        "report.json": "52ffd229a48bd3faffc6ee13c98ca81db9e34dc6acde3a1bd687ddab30b81cdf",
+        "stderr.txt": "05bf4ecf0c6b88a162702b760cafc07296d13dc9f3f832f513a9e3f23c11c6d0"
+      },
+      "runner_nice": -5,
+      "side": "new",
+      "stats": {
+        "block_reinstalls": 3825092,
+        "code_drops": 0,
+        "code_drops_nospace": 0,
+        "code_invalidations": 1076,
+        "compiled_blocks": 97369,
+        "diag_compile_calls": 105048,
+        "diag_compile_ns": 161942564,
+        "diag_index_sample_bytes_max": 2042208,
+        "diag_install_calls": 3927014,
+        "diag_install_ns": 79936496,
+        "diag_parallel_ack_wait_completed": 0,
+        "diag_reinstall_calls": 3825092,
+        "diag_reinstall_ns": 233156717,
+        "diag_wtlb_bytes_cleared": 2743730176,
+        "diag_wtlb_flush_calls": 20933,
+        "diag_wtlb_flush_ns": 27472476,
+        "flushes": 213,
+        "flushes_overflow": 0,
+        "flushes_upper": 213,
+        "leaf_drops": 15603,
+        "lookups": 3927015,
+        "retired": 3199174380,
+        "slot_misses": 20,
+        "slot_switches": 26884,
+        "tlb_fills": 1491259,
+        "wtlb_flushes_code": 3420,
+        "wtlb_flushes_tables": 17513
+      },
+      "uid": 501,
+      "wall_seconds_monotonic": 3.767921041
+    },
+    {
+      "cache_diagnostics_per_vcpu": [
+        {
+          "collision": 3655626,
+          "empty": 169466,
+          "interleaved_fast": 3825092,
+          "repeated_table_frames": 19911626,
+          "revalidated": 0,
+          "same_rip": 0
+        }
+      ],
+      "fingerprint": {
+        "com1_sha256": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+        "nvram_sha256": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+        "report_sha256": "cef4c6a4f45bcb4ee7dbeabb1ebc64d8da6b126a226a3076b4139ebc35eb4fd2",
+        "retired": 3200000000,
+        "runner_exit_code": 5
+      },
+      "host_guard": {
+        "fseventsd": [
+          {
+            "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+            "cpu_percent": 99.5,
+            "pid": 325
+          }
+        ],
+        "load_1m": 3.05,
+        "load_average_raw": "{ 3.05 3.75 4.41 }",
+        "mode": "relaxed_host",
+        "observed_utc": "2026-12-02T13:16:58.006266+00:00"
+      },
+      "index": 5,
+      "raw_sha256": {
+        "com1.bin": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+        "nvram.out": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+        "report.json": "db61157dea60e5c0482a852bf4e4ea191b22a845fcce63481361be226e7b20d3",
+        "stderr.txt": "24106221816e76beef6fc2ccd3587eda376cc2c8c8ee9fc98da872a2505df5be"
+      },
+      "runner_nice": -5,
+      "side": "new",
+      "stats": {
+        "block_reinstalls": 3825092,
+        "code_drops": 0,
+        "code_drops_nospace": 0,
+        "code_invalidations": 1076,
+        "compiled_blocks": 97369,
+        "diag_compile_calls": 105048,
+        "diag_compile_ns": 162772876,
+        "diag_index_sample_bytes_max": 2042208,
+        "diag_install_calls": 3927014,
+        "diag_install_ns": 81351078,
+        "diag_parallel_ack_wait_completed": 0,
+        "diag_reinstall_calls": 3825092,
+        "diag_reinstall_ns": 236278806,
+        "diag_wtlb_bytes_cleared": 2743730176,
+        "diag_wtlb_flush_calls": 20933,
+        "diag_wtlb_flush_ns": 27152008,
+        "flushes": 213,
+        "flushes_overflow": 0,
+        "flushes_upper": 213,
+        "leaf_drops": 15603,
+        "lookups": 3927015,
+        "retired": 3199174380,
+        "slot_misses": 20,
+        "slot_switches": 26884,
+        "tlb_fills": 1491259,
+        "wtlb_flushes_code": 3420,
+        "wtlb_flushes_tables": 17513
+      },
+      "uid": 501,
+      "wall_seconds_monotonic": 3.830666792
+    },
+    {
+      "cache_diagnostics_per_vcpu": [
+        {
+          "collision": 3655626,
+          "empty": 169466,
+          "interleaved_fast": 3825092,
+          "repeated_table_frames": 19911626,
+          "revalidated": 0,
+          "same_rip": 0
+        }
+      ],
+      "fingerprint": {
+        "com1_sha256": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+        "nvram_sha256": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+        "report_sha256": "cef4c6a4f45bcb4ee7dbeabb1ebc64d8da6b126a226a3076b4139ebc35eb4fd2",
+        "retired": 3200000000,
+        "runner_exit_code": 5
+      },
+      "host_guard": {
+        "fseventsd": [
+          {
+            "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+            "cpu_percent": 100.0,
+            "pid": 325
+          }
+        ],
+        "load_1m": 3.05,
+        "load_average_raw": "{ 3.05 3.74 4.40 }",
+        "mode": "relaxed_host",
+        "observed_utc": "2026-12-02T13:17:01.944269+00:00"
+      },
+      "index": 6,
+      "raw_sha256": {
+        "com1.bin": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+        "nvram.out": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+        "report.json": "bfc8b1327a7598d3840808279e081c8a6d21b0ec43c249fd7025541f31fc000a",
+        "stderr.txt": "6329f707326f957e3a10f3f1d5b508d22d9a00cc51447065df95cb8f8b78fea5"
+      },
+      "runner_nice": -5,
+      "side": "new",
+      "stats": {
+        "block_reinstalls": 3825092,
+        "code_drops": 0,
+        "code_drops_nospace": 0,
+        "code_invalidations": 1076,
+        "compiled_blocks": 97369,
+        "diag_compile_calls": 105048,
+        "diag_compile_ns": 161825401,
+        "diag_index_sample_bytes_max": 2042208,
+        "diag_install_calls": 3927014,
+        "diag_install_ns": 80156865,
+        "diag_parallel_ack_wait_completed": 0,
+        "diag_reinstall_calls": 3825092,
+        "diag_reinstall_ns": 233220563,
+        "diag_wtlb_bytes_cleared": 2743730176,
+        "diag_wtlb_flush_calls": 20933,
+        "diag_wtlb_flush_ns": 26824248,
+        "flushes": 213,
+        "flushes_overflow": 0,
+        "flushes_upper": 213,
+        "leaf_drops": 15603,
+        "lookups": 3927015,
+        "retired": 3199174380,
+        "slot_misses": 20,
+        "slot_switches": 26884,
+        "tlb_fills": 1491259,
+        "wtlb_flushes_code": 3420,
+        "wtlb_flushes_tables": 17513
+      },
+      "uid": 501,
+      "wall_seconds_monotonic": 3.782101875
+    },
+    {
+      "cache_diagnostics_per_vcpu": [
+        {
+          "collision": 3655626,
+          "empty": 169466,
+          "interleaved_fast": 3825092,
+          "repeated_table_frames": 19911626,
+          "revalidated": 0,
+          "same_rip": 0
+        }
+      ],
+      "fingerprint": {
+        "com1_sha256": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+        "nvram_sha256": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+        "report_sha256": "cef4c6a4f45bcb4ee7dbeabb1ebc64d8da6b126a226a3076b4139ebc35eb4fd2",
+        "retired": 3200000000,
+        "runner_exit_code": 5
+      },
+      "host_guard": {
+        "fseventsd": [
+          {
+            "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+            "cpu_percent": 100.0,
+            "pid": 325
+          }
+        ],
+        "load_1m": 3.04,
+        "load_average_raw": "{ 3.04 3.72 4.39 }",
+        "mode": "relaxed_host",
+        "observed_utc": "2026-12-02T13:17:05.827594+00:00"
+      },
+      "index": 7,
+      "raw_sha256": {
+        "com1.bin": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+        "nvram.out": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+        "report.json": "51a94cef862ec2c00678daf298765c2f995a8d5e3d7986415d60ba05aa51b171",
+        "stderr.txt": "97f63dc0f72483419cdf1b8ab7d22620ff3022b7a736bb40acebf478c6598856"
+      },
+      "runner_nice": -5,
+      "side": "new",
+      "stats": {
+        "block_reinstalls": 3825092,
+        "code_drops": 0,
+        "code_drops_nospace": 0,
+        "code_invalidations": 1076,
+        "compiled_blocks": 97369,
+        "diag_compile_calls": 105048,
+        "diag_compile_ns": 163416511,
+        "diag_index_sample_bytes_max": 2042208,
+        "diag_install_calls": 3927014,
+        "diag_install_ns": 80420295,
+        "diag_parallel_ack_wait_completed": 0,
+        "diag_reinstall_calls": 3825092,
+        "diag_reinstall_ns": 233828220,
+        "diag_wtlb_bytes_cleared": 2743730176,
+        "diag_wtlb_flush_calls": 20933,
+        "diag_wtlb_flush_ns": 27200198,
+        "flushes": 213,
+        "flushes_overflow": 0,
+        "flushes_upper": 213,
+        "leaf_drops": 15603,
+        "lookups": 3927015,
+        "retired": 3199174380,
+        "slot_misses": 20,
+        "slot_switches": 26884,
+        "tlb_fills": 1491259,
+        "wtlb_flushes_code": 3420,
+        "wtlb_flushes_tables": 17513
+      },
+      "uid": 501,
+      "wall_seconds_monotonic": 3.789038167
+    },
+    {
+      "cache_diagnostics_per_vcpu": [
+        {
+          "collision": 3655626,
+          "empty": 169466,
+          "interleaved_fast": 3825092,
+          "repeated_table_frames": 19911626,
+          "revalidated": 0,
+          "same_rip": 0
+        }
+      ],
+      "fingerprint": {
+        "com1_sha256": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+        "nvram_sha256": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+        "report_sha256": "cef4c6a4f45bcb4ee7dbeabb1ebc64d8da6b126a226a3076b4139ebc35eb4fd2",
+        "retired": 3200000000,
+        "runner_exit_code": 5
+      },
+      "host_guard": {
+        "fseventsd": [
+          {
+            "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+            "cpu_percent": 99.4,
+            "pid": 325
+          }
+        ],
+        "load_1m": 3.04,
+        "load_average_raw": "{ 3.04 3.71 4.38 }",
+        "mode": "relaxed_host",
+        "observed_utc": "2026-12-02T13:17:09.721395+00:00"
+      },
+      "index": 8,
+      "raw_sha256": {
+        "com1.bin": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+        "nvram.out": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+        "report.json": "8593848d51bb89f05c1bc725cc6803301f3dc92565d959e0b1f07ba405ba7ea6",
+        "stderr.txt": "95851bb20bbd0307e7754c3982a40fdce43558f4948c1bb0ca83c9ff8513f885"
+      },
+      "runner_nice": -5,
+      "side": "new",
+      "stats": {
+        "block_reinstalls": 3825092,
+        "code_drops": 0,
+        "code_drops_nospace": 0,
+        "code_invalidations": 1076,
+        "compiled_blocks": 97369,
+        "diag_compile_calls": 105048,
+        "diag_compile_ns": 166158920,
+        "diag_index_sample_bytes_max": 2042208,
+        "diag_install_calls": 3927014,
+        "diag_install_ns": 80866742,
+        "diag_parallel_ack_wait_completed": 0,
+        "diag_reinstall_calls": 3825092,
+        "diag_reinstall_ns": 234685410,
+        "diag_wtlb_bytes_cleared": 2743730176,
+        "diag_wtlb_flush_calls": 20933,
+        "diag_wtlb_flush_ns": 26988640,
+        "flushes": 213,
+        "flushes_overflow": 0,
+        "flushes_upper": 213,
+        "leaf_drops": 15603,
+        "lookups": 3927015,
+        "retired": 3199174380,
+        "slot_misses": 20,
+        "slot_switches": 26884,
+        "tlb_fills": 1491259,
+        "wtlb_flushes_code": 3420,
+        "wtlb_flushes_tables": 17513
+      },
+      "uid": 501,
+      "wall_seconds_monotonic": 3.815616916
+    },
+    {
+      "cache_diagnostics_per_vcpu": [
+        {
+          "collision": 3655626,
+          "empty": 169466,
+          "interleaved_fast": 3825092,
+          "repeated_table_frames": 19911626,
+          "revalidated": 0,
+          "same_rip": 0
+        }
+      ],
+      "fingerprint": {
+        "com1_sha256": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+        "nvram_sha256": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+        "report_sha256": "cef4c6a4f45bcb4ee7dbeabb1ebc64d8da6b126a226a3076b4139ebc35eb4fd2",
+        "retired": 3200000000,
+        "runner_exit_code": 5
+      },
+      "host_guard": {
+        "fseventsd": [
+          {
+            "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+            "cpu_percent": 98.1,
+            "pid": 325
+          }
+        ],
+        "load_1m": 3.2,
+        "load_average_raw": "{ 3.20 3.73 4.38 }",
+        "mode": "relaxed_host",
+        "observed_utc": "2026-12-02T13:17:13.641566+00:00"
+      },
+      "index": 9,
+      "raw_sha256": {
+        "com1.bin": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+        "nvram.out": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+        "report.json": "a5ce874f25c8b2c55fa8aafdc76e5c3beeaf021f23a85988dd58f4f7dbd604df",
+        "stderr.txt": "327340fa3712475248f526a4fedd52a6545cbc61d1bfb5a977af5c06f99ca547"
+      },
+      "runner_nice": -5,
+      "side": "new",
+      "stats": {
+        "block_reinstalls": 3825092,
+        "code_drops": 0,
+        "code_drops_nospace": 0,
+        "code_invalidations": 1076,
+        "compiled_blocks": 97369,
+        "diag_compile_calls": 105048,
+        "diag_compile_ns": 160785239,
+        "diag_index_sample_bytes_max": 2042208,
+        "diag_install_calls": 3927014,
+        "diag_install_ns": 79987819,
+        "diag_parallel_ack_wait_completed": 0,
+        "diag_reinstall_calls": 3825092,
+        "diag_reinstall_ns": 233033563,
+        "diag_wtlb_bytes_cleared": 2743730176,
+        "diag_wtlb_flush_calls": 20933,
+        "diag_wtlb_flush_ns": 26897571,
+        "flushes": 213,
+        "flushes_overflow": 0,
+        "flushes_upper": 213,
+        "leaf_drops": 15603,
+        "lookups": 3927015,
+        "retired": 3199174380,
+        "slot_misses": 20,
+        "slot_switches": 26884,
+        "tlb_fills": 1491259,
+        "wtlb_flushes_code": 3420,
+        "wtlb_flushes_tables": 17513
+      },
+      "uid": 501,
+      "wall_seconds_monotonic": 3.7854855
+    },
+    {
+      "cache_diagnostics_per_vcpu": [
+        {
+          "collision": 3655626,
+          "empty": 169466,
+          "interleaved_fast": 3825092,
+          "repeated_table_frames": 19911626,
+          "revalidated": 0,
+          "same_rip": 0
+        }
+      ],
+      "fingerprint": {
+        "com1_sha256": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+        "nvram_sha256": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+        "report_sha256": "cef4c6a4f45bcb4ee7dbeabb1ebc64d8da6b126a226a3076b4139ebc35eb4fd2",
+        "retired": 3200000000,
+        "runner_exit_code": 5
+      },
+      "host_guard": {
+        "fseventsd": [
+          {
+            "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+            "cpu_percent": 99.7,
+            "pid": 325
+          }
+        ],
+        "load_1m": 3.2,
+        "load_average_raw": "{ 3.20 3.73 4.38 }",
+        "mode": "relaxed_host",
+        "observed_utc": "2026-12-02T13:17:17.532366+00:00"
+      },
+      "index": 10,
+      "raw_sha256": {
+        "com1.bin": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+        "nvram.out": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+        "report.json": "ec90ce6632b3d89ae657f409dab28e7c929c3c5ee57f9f76f07facf7f5574c3b",
+        "stderr.txt": "85108a7f4cfeec84ad0a0370502a811a5f1df131717c2cd5c8f8e62176fb014a"
+      },
+      "runner_nice": -5,
+      "side": "base",
+      "stats": {
+        "block_reinstalls": 3825092,
+        "code_drops": 0,
+        "code_drops_nospace": 0,
+        "code_invalidations": 1076,
+        "compiled_blocks": 97369,
+        "diag_compile_calls": 105048,
+        "diag_compile_ns": 165767650,
+        "diag_index_sample_bytes_max": 2042208,
+        "diag_install_calls": 3927014,
+        "diag_install_ns": 80141377,
+        "diag_parallel_ack_wait_completed": 0,
+        "diag_reinstall_calls": 3825092,
+        "diag_reinstall_ns": 233209473,
+        "diag_wtlb_bytes_cleared": 2743730176,
+        "diag_wtlb_flush_calls": 20933,
+        "diag_wtlb_flush_ns": 26921034,
+        "flushes": 213,
+        "flushes_overflow": 0,
+        "flushes_upper": 213,
+        "leaf_drops": 15603,
+        "lookups": 3927015,
+        "retired": 3199174380,
+        "slot_misses": 20,
+        "slot_switches": 26884,
+        "tlb_fills": 1491259,
+        "wtlb_flushes_code": 3420,
+        "wtlb_flushes_tables": 17513
+      },
+      "uid": 501,
+      "wall_seconds_monotonic": 3.761335375
+    },
+    {
+      "cache_diagnostics_per_vcpu": [
+        {
+          "collision": 3655626,
+          "empty": 169466,
+          "interleaved_fast": 3825092,
+          "repeated_table_frames": 19911626,
+          "revalidated": 0,
+          "same_rip": 0
+        }
+      ],
+      "fingerprint": {
+        "com1_sha256": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+        "nvram_sha256": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+        "report_sha256": "cef4c6a4f45bcb4ee7dbeabb1ebc64d8da6b126a226a3076b4139ebc35eb4fd2",
+        "retired": 3200000000,
+        "runner_exit_code": 5
+      },
+      "host_guard": {
+        "fseventsd": [
+          {
+            "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+            "cpu_percent": 99.4,
+            "pid": 325
+          }
+        ],
+        "load_1m": 3.1,
+        "load_average_raw": "{ 3.10 3.70 4.37 }",
+        "mode": "relaxed_host",
+        "observed_utc": "2026-12-02T13:17:21.393773+00:00"
+      },
+      "index": 11,
+      "raw_sha256": {
+        "com1.bin": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+        "nvram.out": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+        "report.json": "e5e99c9578a82fbef2fefc4bec1c40236f57348ea2d7c3ed1b67bb704b920f0f",
+        "stderr.txt": "69c493afe4ff9fc1ff50bb6eb228e69b45e90c167e75cdef1ed1a4865b70de6c"
+      },
+      "runner_nice": -5,
+      "side": "base",
+      "stats": {
+        "block_reinstalls": 3825092,
+        "code_drops": 0,
+        "code_drops_nospace": 0,
+        "code_invalidations": 1076,
+        "compiled_blocks": 97369,
+        "diag_compile_calls": 105048,
+        "diag_compile_ns": 160489866,
+        "diag_index_sample_bytes_max": 2042208,
+        "diag_install_calls": 3927014,
+        "diag_install_ns": 80215014,
+        "diag_parallel_ack_wait_completed": 0,
+        "diag_reinstall_calls": 3825092,
+        "diag_reinstall_ns": 233699805,
+        "diag_wtlb_bytes_cleared": 2743730176,
+        "diag_wtlb_flush_calls": 20933,
+        "diag_wtlb_flush_ns": 26721253,
+        "flushes": 213,
+        "flushes_overflow": 0,
+        "flushes_upper": 213,
+        "leaf_drops": 15603,
+        "lookups": 3927015,
+        "retired": 3199174380,
+        "slot_misses": 20,
+        "slot_switches": 26884,
+        "tlb_fills": 1491259,
+        "wtlb_flushes_code": 3420,
+        "wtlb_flushes_tables": 17513
+      },
+      "uid": 501,
+      "wall_seconds_monotonic": 3.714988459
+    },
+    {
+      "cache_diagnostics_per_vcpu": [
+        {
+          "collision": 3655626,
+          "empty": 169466,
+          "interleaved_fast": 3825092,
+          "repeated_table_frames": 19911626,
+          "revalidated": 0,
+          "same_rip": 0
+        }
+      ],
+      "fingerprint": {
+        "com1_sha256": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+        "nvram_sha256": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+        "report_sha256": "cef4c6a4f45bcb4ee7dbeabb1ebc64d8da6b126a226a3076b4139ebc35eb4fd2",
+        "retired": 3200000000,
+        "runner_exit_code": 5
+      },
+      "host_guard": {
+        "fseventsd": [
+          {
+            "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+            "cpu_percent": 98.5,
+            "pid": 325
+          }
+        ],
+        "load_1m": 3.01,
+        "load_average_raw": "{ 3.01 3.67 4.36 }",
+        "mode": "relaxed_host",
+        "observed_utc": "2026-12-02T13:17:25.209105+00:00"
+      },
+      "index": 12,
+      "raw_sha256": {
+        "com1.bin": "61d6f24e77b230f3ef69fda2bea69e7d46fba32517af732376ae0369020d3837",
+        "nvram.out": "74e0ae4a182cad0492e0501f594df4c3f27ec01384728c1ed66f90537afc6e4c",
+        "report.json": "132ef2b08568ec031729712d835ed4079749d5ec17828359aed2cd7f5101838a",
+        "stderr.txt": "5607d076568b23b321fb88c703caf97ca29cc4dad517c9633d15f346f8ac3868"
+      },
+      "runner_nice": -5,
+      "side": "base",
+      "stats": {
+        "block_reinstalls": 3825092,
+        "code_drops": 0,
+        "code_drops_nospace": 0,
+        "code_invalidations": 1076,
+        "compiled_blocks": 97369,
+        "diag_compile_calls": 105048,
+        "diag_compile_ns": 159425547,
+        "diag_index_sample_bytes_max": 2042208,
+        "diag_install_calls": 3927014,
+        "diag_install_ns": 80096514,
+        "diag_parallel_ack_wait_completed": 0,
+        "diag_reinstall_calls": 3825092,
+        "diag_reinstall_ns": 233467188,
+        "diag_wtlb_bytes_cleared": 2743730176,
+        "diag_wtlb_flush_calls": 20933,
+        "diag_wtlb_flush_ns": 26825848,
+        "flushes": 213,
+        "flushes_overflow": 0,
+        "flushes_upper": 213,
+        "leaf_drops": 15603,
+        "lookups": 3927015,
+        "retired": 3199174380,
+        "slot_misses": 20,
+        "slot_switches": 26884,
+        "tlb_fills": 1491259,
+        "wtlb_flushes_code": 3420,
+        "wtlb_flushes_tables": 17513
+      },
+      "uid": 501,
+      "wall_seconds_monotonic": 3.73634525
+    }
+  ],
+  "schema": "j2a-diagnostic-k3200-v1",
+  "series_sha256": "a9b07b6e48a9df155c6247d442d9e0035c45725bdb7646276b5d6b94797355b6"
+}

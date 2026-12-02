@@ -1016,6 +1016,7 @@ mod turbo_litmus {
         const COMPILED: u64 = XMC_DATA + 0xA4;
         const DONE: u64 = XMC_DATA + 0xA8;
         const RESULT: u64 = XMC_DATA + 0xAC;
+        const PROBE_DONE: u64 = XMC_DATA + 0xB0;
         let mut board = board_fixture::board(2);
         board_fixture::system(&mut board, false);
         board.set_execution_mode(ExecutionMode::Parallel);
@@ -1023,16 +1024,16 @@ mod turbo_litmus {
         let cr3_1 = board_fixture::tables(&mut board, 0x88_000, 0x60_0000, 0);
         board_fixture::patch(&mut board, FUNCTION, &[0xB8, 0, 0, 0, 0, 0xC3]);
 
-        // The writer fills its own write TLB before the peer compiles FUNCTION. It then waits
-        // for the peer's post-CALL acknowledgement before issuing the generated code update.
+        // The writer fills its own write TLB before the peer compiles FUNCTION. A test-only
+        // quantum probe releases it only after the peer's first call and an actual memo hit.
         let mut writer = vec![0xB8];
         writer.extend_from_slice(&1u32.to_le_bytes());
         writer.extend(store_eax_abs(FUNCTION + 1));
         writer.extend(store_imm(READY, 1));
         let writer_wait = writer.len();
-        writer.extend(load_eax_abs(COMPILED));
+        writer.extend(load_eax_abs(PROBE_DONE));
         writer.extend_from_slice(&[0x85, 0xC0]);
-        let compiled_branch = emit_jcc32(&mut writer, 5); // jne: update only after COMPILED
+        let compiled_branch = emit_jcc32(&mut writer, 5); // jne: update after the memo probe
         let wait_again = emit_jmp32(&mut writer);
         let writer_update = writer.len();
         writer.push(0xB8);
@@ -1085,7 +1086,40 @@ mod turbo_litmus {
         );
         let arenas = crate::turbo::test_arena_parts(2).expect("AArch64 test arenas");
         assert!(board.enable_turbo_parts_with_order(arenas, MemoryOrder::Tso));
-        let report = finish_parallel_turbo(&mut board);
+        let observed_hit = std::sync::atomic::AtomicBool::new(false);
+        let finished_in_time = std::sync::atomic::AtomicBool::new(false);
+        let (report, ()) = run_threads(
+            &mut board,
+            ParallelConfig {
+                quantum: 65_536,
+                budget: u64::MAX,
+                ..ParallelConfig::default()
+            },
+            &|call: QuantumCall<'_, '_>| {
+                let ram = call.env.bus.physical_memory();
+                // The guest writer cannot update FUNCTION until this probe observes the hit.
+                if call.cpu == 1
+                    && ram.load_u32(address(COMPILED)).unwrap() == 1
+                    && !observed_hit.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    assert!(call.engine.as_ref().unwrap().table_watch_memo.hits > 0);
+                    observed_hit.store(true, std::sync::atomic::Ordering::Release);
+                    ram.store_u32(address(PROBE_DONE), 1, |_| {}).unwrap();
+                }
+                shared_parallel_quantum(call)
+            },
+            |control| {
+                let finished = control.wait_finished(Duration::from_secs(60));
+                finished_in_time.store(finished, std::sync::atomic::Ordering::SeqCst);
+                if !finished {
+                    let _ = control.stop_all(Duration::from_secs(5));
+                    control.finish();
+                }
+            },
+        )
+        .expect("parallel turbo board run");
+        assert!(finished_in_time.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(observed_hit.load(std::sync::atomic::Ordering::Acquire));
         assert_eq!(report.finished, ParallelFinish::AllIdle, "{report:?}");
         assert_eq!(
             board
@@ -1128,6 +1162,10 @@ mod turbo_litmus {
                 .unwrap(),
             0xCAFE,
             "the compiler engine must observe the writer's later code generation"
+        );
+        assert!(
+            board.turbo_engine_for(1).unwrap().table_watch_memo.hits > 0,
+            "the compiler must reuse a table-watch memo entry while executing guest code"
         );
         assert!(
             board.turbo_engine_for(1).unwrap().stats.code_invalidations > 0,
