@@ -5320,6 +5320,61 @@ pub(crate) fn assemble_board(
     assemble_board_with_layout(config, pci, pit_clock, apic_timer_clock, layout, false)
 }
 
+/// Build each configured NVMe endpoint independently. The caller still refuses multi-controller
+/// boards until all execution paths can service them; this helper also handles the legacy one.
+fn bind_nvme_devices(
+    config: &FirmwareBoardConfig,
+    devices: &[DeviceEntry],
+    lapic: &LocalApicHandle,
+    pci: &mut PciEcam,
+    bus_devices: &mut Vec<Box<dyn crate::BusDevice>>,
+    mmio: &mut Vec<MmioBinding>,
+) -> Result<(Vec<NvmeHandle>, Vec<(u64, NvmeDevice)>), FirmwareBoardError> {
+    if devices
+        .iter()
+        .filter(|entry| entry.code == DEVICE_CODE_NVME)
+        .count()
+        != config.nvme.len()
+    {
+        return Err(FirmwareBoardError::Config(
+            "NVMe device table does not match configuration",
+        ));
+    }
+    let mut handles = Vec::with_capacity(config.nvme.len());
+    let mut fixed_endpoints = Vec::new();
+    for (nvme_config, entry) in config
+        .nvme
+        .iter()
+        .zip(devices.iter().filter(|d| d.code == DEVICE_CODE_NVME))
+    {
+        let (device, handle) = if config.nvme_pci {
+            let (device, handle, function) = if entry.base == NVME_PCI_BAR_BASE {
+                NvmeDevice::new_pci(nvme_config.clone(), lapic.clone())
+            } else {
+                NvmeDevice::new_pci_at(nvme_config.clone(), lapic.clone(), entry.base)
+            }
+            .map_err(FirmwareBoardError::Nvme)?;
+            pci.add_function(0, entry.param0 as u8, 0, Box::new(function))
+                .map_err(|_| FirmwareBoardError::Config("NVMe PCI slot is occupied"))?;
+            (device, handle)
+        } else {
+            let (device, handle) = NvmeDevice::new_with_handle(nvme_config.clone())
+                .map_err(FirmwareBoardError::Nvme)?;
+            if !config.linux_profile {
+                fixed_endpoints.push((entry.base, device.mmio_endpoint()));
+            }
+            (device, handle)
+        };
+        mmio.push(MmioBinding {
+            region_start: GuestPhysicalAddress::new(entry.base),
+            device_index: bus_devices.len(),
+        });
+        bus_devices.push(Box::new(device));
+        handles.push(handle);
+    }
+    Ok((handles, fixed_endpoints))
+}
+
 fn assemble_board_with_layout(
     config: &FirmwareBoardConfig,
     mut pci: PciEcam,
@@ -5437,35 +5492,17 @@ fn assemble_board_with_layout(
     } else {
         None
     };
-    // The device exists on the bus only when the manifest entry is PRESENT.
-    let mut nvme = None;
-    let mut nvme_mmio = None;
-    if let Some(nvme_config) = config.nvme.first()
-        && devices[DEV_NVME_TABLE].present()
-    {
-        let (device, handle) = if config.nvme_pci {
-            let (device, handle, function) =
-                NvmeDevice::new_pci(nvme_config.clone(), lapic_handle.clone())
-                    .map_err(FirmwareBoardError::Nvme)?;
-            pci.add_function(0, NVME_PCI_SLOT, 0, Box::new(function))
-                .map_err(|_| FirmwareBoardError::Config("NVMe PCI slot is occupied"))?;
-            (device, handle)
-        } else {
-            let (device, handle) = NvmeDevice::new_with_handle(nvme_config.clone())
-                .map_err(FirmwareBoardError::Nvme)?;
-            if !config.linux_profile {
-                nvme_mmio = Some(device.mmio_endpoint());
-            }
-            (device, handle)
-        };
-        let device_index = bus_devices.len();
-        bus_devices.push(Box::new(device));
-        mmio.push(MmioBinding {
-            region_start: GuestPhysicalAddress::new(devices[DEV_NVME_TABLE].base),
-            device_index,
-        });
-        nvme = Some(handle);
-    }
+    let (handles, fixed_endpoints) = bind_nvme_devices(
+        config,
+        &devices,
+        &lapic_handle,
+        &mut pci,
+        &mut bus_devices,
+        &mut mmio,
+    )?;
+    // The guard above guarantees at most one controller until runtime integration is complete.
+    let nvme = handles.into_iter().next();
+    let nvme_mmio = fixed_endpoints.into_iter().next().map(|(_, device)| device);
     // The xHCI function (S8-42): PCI 00:05.0, BAR0 on the bus, the keyboard and the pointer
     // behind its ports; it reads the board clock for the port reset and MFINDEX.
     let mut xhci = None;
@@ -7058,6 +7095,86 @@ mod tests {
             validate_config(&config),
             Err(FirmwareBoardError::Config("at most four NVMe controllers"))
         ));
+    }
+
+    #[test]
+    fn nvme_binding_creates_independent_devices_for_fixed_and_pci_profiles() {
+        use crate::{BusDevice, DeviceAccess, IoSpace};
+        let make = |id| {
+            let mut config = NvmeConfig::default();
+            config.serial[0] = b'A' + id;
+            config.subsystem_uuid[0] = id + 1;
+            config.namespace_uuid[0] = id + 1;
+            config
+        };
+        for pci_profile in [false, true] {
+            let config = FirmwareBoardConfig {
+                nvme: (0..3).map(make).collect(),
+                nvme_pci: pci_profile,
+                linux_profile: pci_profile,
+                pci_ecam: pci_profile,
+                acpi_pm: pci_profile,
+                acpi_tables: pci_profile,
+                ..FirmwareBoardConfig::default()
+            };
+            validate_config(&config).unwrap();
+            let entries = configured_board_devices(&config);
+            let lapic = LocalApic::new().handle();
+            let mut pci = PciEcam::new();
+            let mut devices = Vec::new();
+            let mut bindings = Vec::new();
+            let (handles, endpoints) = bind_nvme_devices(
+                &config,
+                &entries,
+                &lapic,
+                &mut pci,
+                &mut devices,
+                &mut bindings,
+            )
+            .unwrap();
+            assert_eq!(handles.len(), 3);
+            assert_eq!(endpoints.len(), if pci_profile { 0 } else { 3 });
+            assert_eq!(bindings.len(), 3);
+            let access = |offset| DeviceAccess {
+                space: IoSpace::Mmio,
+                offset,
+                width: AccessWidth::Dword,
+            };
+            if pci_profile {
+                for (ordinal, slot) in [4u64, 8, 9].into_iter().enumerate() {
+                    let address = |reg| access((slot << 15) + reg);
+                    assert_eq!(pci.read(address(8)).unwrap() >> 8, 0x010802);
+                    let base = if ordinal == 0 {
+                        NVME_PCI_BAR_BASE
+                    } else {
+                        EXTRA_NVME_BASES[ordinal - 1]
+                    };
+                    assert_eq!(pci.read(address(0x10)).unwrap(), base | 4);
+                    pci.write(address(4), 6).unwrap();
+                }
+            }
+            devices[0].write(access(0xc), 3).unwrap();
+            devices[1].write(access(0xc), 4).unwrap();
+            assert_eq!(devices[0].read(access(0xc)).unwrap(), 3);
+            assert_eq!(devices[1].read(access(0xc)).unwrap(), 4);
+            assert_eq!(devices[2].read(access(0xc)).unwrap(), 0);
+            handles[0].platform_reset();
+            assert_eq!(devices[0].read(access(0xc)).unwrap(), 0);
+            assert_eq!(devices[1].read(access(0xc)).unwrap(), 4);
+            for (ordinal, binding) in bindings.iter().enumerate() {
+                let expected = if ordinal == 0 {
+                    if pci_profile {
+                        NVME_PCI_BAR_BASE
+                    } else {
+                        NVME_MMIO_BASE
+                    }
+                } else {
+                    EXTRA_NVME_BASES[ordinal - 1]
+                };
+                assert_eq!(binding.region_start.get(), expected);
+                assert_eq!(binding.device_index, ordinal);
+            }
+        }
     }
 
     #[test]
