@@ -39,7 +39,11 @@ final class ToolsCatalogTests: XCTestCase {
         }
     }
     func testProductionPolicyFailsClosed() {
-        XCTAssertThrowsError(try ToolsCatalogTrust.production())
+        XCTAssertThrowsError(try ToolsCatalogTrust.production()) { error in
+            guard case ToolsCatalog.Failure.trustUnavailable = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+        }
     }
     func testUnpinnedTestExecutableHasNoLoadedPin() {
         XCTAssertNil(ToolsCatalog.loadedPin())

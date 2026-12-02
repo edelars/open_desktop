@@ -57,9 +57,3 @@ struct ToolsCatalog: Codable, Equatable {
         return vmhost_copy_catalog_pin(&bytes) == 1 ? bytes : nil
     }
 }
-
-/// No production identity has been assigned. This factory deliberately cannot
-/// accept a caller-supplied identity or return a trusted catalog.
-enum ToolsCatalogTrust {
-    static func production() throws -> Never { throw ToolsCatalog.Failure.trustUnavailable }
-}

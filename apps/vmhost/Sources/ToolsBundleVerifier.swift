@@ -1,0 +1,141 @@
+import Darwin
+import Foundation
+import Security
+
+/// The only value returned by the verifier owns the catalog bytes it parsed.
+/// Construction is confined to this file; an IPC client cannot provide a pin.
+struct AuthenticatedToolsCatalog {
+    let catalog: ToolsCatalog
+    private let bytes: Data
+
+    fileprivate init(catalog: ToolsCatalog, bytes: Data) {
+        self.catalog = catalog
+        self.bytes = bytes
+    }
+}
+
+/// Production remains closed until the owner's identity and bundle mutation
+/// policy are reviewed and pinned in this source. No input can configure them.
+enum ToolsCatalogTrust {
+    static func production() throws -> AuthenticatedToolsCatalog {
+        throw ToolsCatalog.Failure.trustUnavailable
+    }
+}
+
+// This implementation is intentionally unreachable from production until a
+// fixed owner identity and the concurrent bundle mutation policy are resolved.
+// In particular, callers cannot provide code requirements or a catalog digest.
+private enum ToolsBundleVerifier {
+    enum Failure: Error { case security(OSStatus), layout, io, invalidCatalog }
+
+    private static func requirement(_ source: String) throws -> SecRequirement {
+        var value: SecRequirement?
+        let status = SecRequirementCreateWithString(source as CFString, SecCSFlags(), &value)
+        guard status == errSecSuccess, let value else { throw Failure.security(status) }
+        return value
+    }
+
+    private static func openDirectory(_ parent: Int32, _ name: String) throws -> Int32 {
+        let fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw Failure.io }
+        return fd
+    }
+
+    /// Open each absolute-path component without following symlinks.
+    private static func openAbsoluteDirectory(_ path: String) throws -> Int32 {
+        guard path.hasPrefix("/") else { throw Failure.layout }
+        var fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard fd >= 0 else { throw Failure.io }
+        do {
+            for component in path.split(separator: "/") {
+                guard component != ".", component != ".." else { throw Failure.layout }
+                let next = try openDirectory(fd, String(component))
+                close(fd)
+                fd = next
+            }
+            return fd
+        } catch {
+            close(fd)
+            throw error
+        }
+    }
+
+    private static func readCatalog(_ fd: Int32) throws -> Data {
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_size > 0, info.st_size <= ToolsCatalog.maximumBytes else { throw Failure.io }
+        var bytes = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let count = read(fd, &buffer, buffer.count)
+            if count < 0 {
+                if errno == EINTR { continue }
+                throw Failure.io
+            }
+            if count == 0 { break }
+            guard bytes.count + count <= ToolsCatalog.maximumBytes else { throw Failure.io }
+            bytes.append(contentsOf: buffer.prefix(count))
+        }
+        return bytes
+    }
+
+    // Requirements must eventually be source-pinned Developer ID requirements;
+    // this private function is not an injection point for product callers.
+    private static func verify(helperRequirement: String, appRequirement: String) throws -> AuthenticatedToolsCatalog {
+        let helperPolicy = try requirement(helperRequirement)
+        let appPolicy = try requirement(appRequirement)
+        var current: SecCode?
+        var status = SecCodeCopySelf(SecCSFlags(), &current)
+        guard status == errSecSuccess, let current else { throw Failure.security(status) }
+        status = SecCodeCheckValidity(current, SecCSFlags(), helperPolicy)
+        guard status == errSecSuccess else { throw Failure.security(status) }
+        var staticHelper: SecStaticCode?
+        status = SecCodeCopyStaticCode(current, SecCSFlags(), &staticHelper)
+        guard status == errSecSuccess, let staticHelper else { throw Failure.security(status) }
+        var codeURL: CFURL?
+        status = SecCodeCopyPath(staticHelper, SecCSFlags(), &codeURL)
+        guard status == errSecSuccess, let codeURL else { throw Failure.security(status) }
+        let path = (codeURL as URL).path
+        let suffix = "/Contents/Helpers/od-vmhost"
+        guard path.hasSuffix(suffix) else { throw Failure.layout }
+        let appPath = String(path.dropLast(suffix.count))
+        guard !appPath.isEmpty else { throw Failure.layout }
+        let appFD = try openAbsoluteDirectory(appPath)
+        defer { close(appFD) }
+        let contentsFD = try openDirectory(appFD, "Contents")
+        defer { close(contentsFD) }
+        let helpersFD = try openDirectory(contentsFD, "Helpers")
+        defer { close(helpersFD) }
+        let helperFD = openat(helpersFD, "od-vmhost", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard helperFD >= 0 else { throw Failure.io }
+        defer { close(helperFD) }
+        var helperInfo = stat()
+        guard fstat(helperFD, &helperInfo) == 0, (helperInfo.st_mode & S_IFMT) == S_IFREG else { throw Failure.layout }
+        var app: SecStaticCode?
+        status = SecStaticCodeCreateWithPath(URL(fileURLWithPath: appPath) as CFURL, SecCSFlags(), &app)
+        guard status == errSecSuccess, let app else { throw Failure.security(status) }
+        let strict = SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckAllArchitectures)
+        status = SecStaticCodeCheckValidity(app, strict, appPolicy)
+        guard status == errSecSuccess else { throw Failure.security(status) }
+        guard let pin = ToolsCatalog.loadedPin() else { throw ToolsCatalog.Failure.trustUnavailable }
+        let resourcesFD = try openDirectory(contentsFD, "Resources")
+        defer { close(resourcesFD) }
+        let toolsFD = try openDirectory(resourcesFD, "GuestTools")
+        defer { close(toolsFD) }
+        // Enumeration supplies candidate names only. Every actual read is made
+        // through the anchored directory descriptors and authenticated by pin.
+        let toolsPath = appPath + "/Contents/Resources/GuestTools"
+        let names = try FileManager.default.contentsOfDirectory(atPath: toolsPath)
+        guard names.count == 1, let release = names.first,
+              release != ".", release != "..", !release.contains("/") else { throw Failure.layout }
+        let releaseFD = try openDirectory(toolsFD, release)
+        defer { close(releaseFD) }
+        let catalogFD = openat(releaseFD, "catalog.json", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard catalogFD >= 0 else { throw Failure.io }
+        defer { close(catalogFD) }
+        let bytes = try readCatalog(catalogFD)
+        let catalog = try ToolsCatalog.parse(bytes, pinnedDigest: pin)
+        guard catalog.release == release else { throw Failure.invalidCatalog }
+        return AuthenticatedToolsCatalog(catalog: catalog, bytes: bytes)
+    }
+}
