@@ -127,7 +127,7 @@ impl fmt::Display for NvmeConfigError {
 impl std::error::Error for NvmeConfigError {}
 
 impl NvmeConfig {
-    fn validate(&self) -> Result<(), NvmeConfigError> {
+    pub(crate) fn validate(&self) -> Result<(), NvmeConfigError> {
         if self.namespace_sectors == 0 {
             return Err(NvmeConfigError::EmptyNamespace);
         }

@@ -417,7 +417,7 @@ fn load_linux_direct_board_inner(
         vcpu_count,
         ram_bytes: input.ram_bytes,
         nvme_pci: nvme.is_some(),
-        nvme,
+        nvme: nvme.into_iter().collect(),
         acpi_pm: true,
         acpi_tables: true,
         pci_ecam: true,
@@ -2752,7 +2752,7 @@ mod tests {
         let file = bzimage();
         // The hash of a board with an NVMe controller: other devices, other manifest.
         let foreign = FirmwareBoardConfig {
-            nvme: Some(crate::NvmeConfig::default()),
+            nvme: vec![crate::NvmeConfig::default()],
             pci_ecam: true,
             acpi_pm: true,
             acpi_tables: true,
@@ -2980,7 +2980,7 @@ mod tests {
         let file = bzimage_with_entry(&[0xf4]); // HLT
         let hash = FirmwareBoardConfig {
             nvme_pci: true,
-            nvme: Some(NvmeConfig::default()),
+            nvme: vec![NvmeConfig::default()],
             acpi_pm: true,
             acpi_tables: true,
             pci_ecam: true,

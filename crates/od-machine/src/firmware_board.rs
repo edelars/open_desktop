@@ -295,9 +295,9 @@ pub struct FirmwareBoardConfig {
     pub system_uuid: [u8; 16],
     /// ASCII `0x20..=0x7E`, at most 64 bytes; empty means no serial number.
     pub serial: Vec<u8>,
-    /// NVMe controller (S7-16). `None` keeps handoff v1.0 byte for byte; `Some`
-    /// adds device code 8 and raises `version_minor` to 1 (FIRMWARE_BOOT.md 6.3).
-    pub nvme: Option<NvmeConfig>,
+    /// Ordered NVMe configurations. Empty and single-entry profiles retain legacy bytes.
+    /// Multiple entries are validated but construction is not yet supported.
+    pub nvme: Vec<NvmeConfig>,
     /// Optional variable device. Its presence uses handoff v1.7 and slot 5.
     pub nvram: Option<NvramConfig>,
     /// Optional TPM 2.0 CRB. Requires ACPI and handoff v1.13.
@@ -385,7 +385,7 @@ impl Default for FirmwareBoardConfig {
             tsc_hz: 1_000_000_000,
             system_uuid: [0; 16],
             serial: Vec::new(),
-            nvme: None,
+            nvme: Vec::new(),
             nvram: None,
             tpm: None,
             nvme_pci: false,
@@ -410,7 +410,7 @@ impl FirmwareBoardConfig {
     pub fn s5_nvme_stand() -> Self {
         Self {
             display_enabled: false,
-            nvme: Some(NvmeConfig::default()),
+            nvme: vec![NvmeConfig::default()],
             acpi_pm: true,
             ..Self::default()
         }
@@ -423,6 +423,11 @@ impl FirmwareBoardConfig {
     /// therefore requires rebuilding the blob.
     pub fn acpi_manifest_hash(&self) -> Result<crate::AcpiManifestHash, FirmwareBoardError> {
         validate_config(self)?;
+        if self.nvme.len() > 1 {
+            return Err(FirmwareBoardError::Config(
+                "multiple NVMe controllers are not implemented",
+            ));
+        }
         let devices = configured_board_devices(self);
         let encoded: Vec<[u8; DEVICE_ENTRY_BYTES]> =
             devices.iter().copied().map(DeviceEntry::to_bytes).collect();
@@ -583,6 +588,22 @@ fn validate_image(image: &[u8], required_minor: u16) -> Result<u64, FirmwareBoar
 }
 
 fn validate_config(config: &FirmwareBoardConfig) -> Result<(), FirmwareBoardError> {
+    if config.nvme.len() > 4 {
+        return Err(FirmwareBoardError::Config("at most four NVMe controllers"));
+    }
+    for (index, nvme) in config.nvme.iter().enumerate() {
+        nvme.validate().map_err(FirmwareBoardError::Nvme)?;
+        for previous in &config.nvme[..index] {
+            if nvme.serial == previous.serial
+                || nvme.subsystem_uuid == previous.subsystem_uuid
+                || nvme.namespace_uuid == previous.namespace_uuid
+            {
+                return Err(FirmwareBoardError::Config(
+                    "NVMe identities must be distinct",
+                ));
+            }
+        }
+    }
     if config.ram_bytes % (2 << 20) != 0
         || !(FIRMWARE_MIN_RAM_BYTES..=FIRMWARE_MAX_RAM_BYTES).contains(&config.ram_bytes)
     {
@@ -626,7 +647,7 @@ fn validate_config(config: &FirmwareBoardConfig) -> Result<(), FirmwareBoardErro
         ));
     }
     if matches!(config.fv_app, Some(FirmwareFvApp::Blk | FirmwareFvApp::Fs))
-        && (config.nvme.is_none() || config.nvme_pci || config.linux_profile)
+        && (config.nvme.is_empty() || config.nvme_pci || config.linux_profile)
     {
         return Err(FirmwareBoardError::Config(
             "storage FV application needs fixed NVMe MMIO",
@@ -671,7 +692,7 @@ fn validate_config(config: &FirmwareBoardConfig) -> Result<(), FirmwareBoardErro
     if config.audio && !config.pci_ecam {
         return Err(FirmwareBoardError::Config("audio needs pci_ecam"));
     }
-    if config.nvme_pci && !(config.nvme.is_some() && config.linux_profile) {
+    if config.nvme_pci && (config.nvme.is_empty() || !config.linux_profile) {
         return Err(FirmwareBoardError::Config(
             "nvme_pci needs nvme and linux_profile",
         ));
@@ -809,7 +830,7 @@ fn board_devices(nvme: bool, pci_ecam: bool, acpi_tables: bool, display: bool) -
 
 fn configured_board_devices(config: &FirmwareBoardConfig) -> Vec<DeviceEntry> {
     let mut devices = board_devices(
-        config.nvme.is_some(),
+        !config.nvme.is_empty(),
         config.pci_ecam,
         config.acpi_tables,
         config.display_enabled,
@@ -5177,6 +5198,11 @@ impl FirmwareLayout {
         secure_boot_minor: u16,
     ) -> Result<Self, FirmwareBoardError> {
         validate_config(config)?;
+        if config.nvme.len() > 1 {
+            return Err(FirmwareBoardError::Config(
+                "multiple NVMe controllers are not implemented",
+            ));
+        }
         let devices = configured_board_devices(config);
         let map = board_map(config, &devices)?;
         let table_pages = boot_page_table_count(&map);
@@ -5377,7 +5403,7 @@ fn assemble_board_with_layout(
     // The device exists on the bus only when the manifest entry is PRESENT.
     let mut nvme = None;
     let mut nvme_mmio = None;
-    if let Some(nvme_config) = &config.nvme
+    if let Some(nvme_config) = config.nvme.first()
         && devices[DEV_NVME_TABLE].present()
     {
         let (device, handle) = if config.nvme_pci {
@@ -6023,7 +6049,7 @@ mod tests {
         let config = FirmwareBoardConfig {
             acpi_pm: true,
             acpi_tables: true,
-            nvme: Some(NvmeConfig::default()),
+            nvme: vec![NvmeConfig::default()],
             nvram: Some(NvramConfig::Snapshot(setup)),
             tpm: Some(TpmConfig {
                 entropy: vec![0x55; 48],
@@ -6795,7 +6821,7 @@ mod tests {
 
     fn nvme_config() -> FirmwareBoardConfig {
         FirmwareBoardConfig {
-            nvme: Some(NvmeConfig::default()),
+            nvme: vec![NvmeConfig::default()],
             ..reference_config()
         }
     }
@@ -6809,7 +6835,7 @@ mod tests {
     fn s5_nvme_stand_omits_display_and_keeps_fixed_nvme_slot_and_window() {
         let config = FirmwareBoardConfig::s5_nvme_stand();
         assert_eq!(config.ram_bytes, 128 << 20);
-        assert!(config.nvme.is_some());
+        assert!(!config.nvme.is_empty());
         assert!(config.acpi_pm);
         assert!(!config.pci_ecam && !config.acpi_tables && !config.linux_profile);
         assert!(!config.display_enabled && !config.second_screen);
@@ -6877,7 +6903,7 @@ mod tests {
     fn s5_stand_without_nvme_keeps_seven_base_entries_and_default_display_is_compatible() {
         let image = nvme_image(&[0xf4]);
         let mut no_nvme = FirmwareBoardConfig::s5_nvme_stand();
-        no_nvme.nvme = None;
+        no_nvme.nvme.clear();
         let board = load_firmware_image(&image, &no_nvme).unwrap();
         assert_eq!(le_u32(board.handoff_block(), 0x40).unwrap(), 7);
         assert!(board.nvme().is_none());
@@ -6958,6 +6984,46 @@ mod tests {
     }
 
     #[test]
+    fn ordered_nvme_config_validates_identity_and_refuses_unimplemented_multi_board() {
+        let first = NvmeConfig::default();
+        let mut second = first.clone();
+        second.serial[0] = b'X';
+        second.subsystem_uuid[0] ^= 1;
+        second.namespace_uuid[0] ^= 1;
+        let mut config = FirmwareBoardConfig {
+            nvme: vec![first.clone(), second.clone()],
+            ..FirmwareBoardConfig::default()
+        };
+        assert!(validate_config(&config).is_ok());
+        assert!(matches!(
+            FirmwareLayout::for_config(&config, 0),
+            Err(FirmwareBoardError::Config(
+                "multiple NVMe controllers are not implemented"
+            ))
+        ));
+        for duplicate in 0..3 {
+            let mut other = second.clone();
+            match duplicate {
+                0 => other.serial = first.serial,
+                1 => other.subsystem_uuid = first.subsystem_uuid,
+                _ => other.namespace_uuid = first.namespace_uuid,
+            }
+            config.nvme[1] = other;
+            assert!(matches!(
+                validate_config(&config),
+                Err(FirmwareBoardError::Config(
+                    "NVMe identities must be distinct"
+                ))
+            ));
+        }
+        config.nvme = vec![first; 5];
+        assert!(matches!(
+            validate_config(&config),
+            Err(FirmwareBoardError::Config("at most four NVMe controllers"))
+        ));
+    }
+
+    #[test]
     fn nvme_needs_an_image_that_understands_handoff_minor_1_and_a_valid_config() {
         assert_eq!(
             load_firmware_image(&hlt_image(), &nvme_config()).err(),
@@ -6967,10 +7033,10 @@ mod tests {
             })
         );
         let config = FirmwareBoardConfig {
-            nvme: Some(NvmeConfig {
+            nvme: vec![NvmeConfig {
                 namespace_sectors: 0,
                 ..NvmeConfig::default()
-            }),
+            }],
             ..reference_config()
         };
         assert_eq!(
@@ -7133,7 +7199,7 @@ mod tests {
             pci_ecam: true,
             acpi_pm: true,
             acpi_tables: true,
-            nvme: Some(NvmeConfig::default()),
+            nvme: vec![NvmeConfig::default()],
             nvme_pci: true,
             vcpu_count: 2,
             ..FirmwareBoardConfig::default()
@@ -7298,7 +7364,7 @@ mod tests {
             pci_ecam: true,
             acpi_pm: true,
             acpi_tables: true,
-            nvme: Some(NvmeConfig::default()),
+            nvme: vec![NvmeConfig::default()],
             nvme_pci: true,
             ..FirmwareBoardConfig::default()
         };
@@ -7474,7 +7540,7 @@ mod tests {
     fn ecam_window_is_non_ram_mmio_and_disjoint_from_every_other_region() {
         let config = FirmwareBoardConfig {
             second_screen: true,
-            nvme: Some(NvmeConfig::default()),
+            nvme: vec![NvmeConfig::default()],
             ram_bytes: FIRMWARE_MAX_RAM_BYTES,
             pci_ecam: true,
             ..FirmwareBoardConfig::default()
@@ -7937,7 +8003,7 @@ mod tests {
         // every optional device proves the map; behaviour is checked below.
         let config = FirmwareBoardConfig {
             second_screen: true,
-            nvme: Some(NvmeConfig::default()),
+            nvme: vec![NvmeConfig::default()],
             pci_ecam: true,
             acpi_pm: true,
             ..reference_config()
@@ -7987,7 +8053,7 @@ mod tests {
         let devices = board_devices(true, true, false, true);
         let plain = FirmwareBoardConfig {
             ram_bytes: FIRMWARE_MAX_RAM_BYTES,
-            nvme: Some(NvmeConfig::default()),
+            nvme: vec![NvmeConfig::default()],
             pci_ecam: true,
             ..FirmwareBoardConfig::default()
         };
@@ -8317,7 +8383,7 @@ mod tests {
             acpi_pm: true,
             acpi_tables: true,
             nvram: Some(NvramConfig::Empty),
-            nvme: Some(NvmeConfig::default()),
+            nvme: vec![NvmeConfig::default()],
             tpm: Some(TpmConfig {
                 entropy: vec![0x55; 48],
                 snapshot: None,
@@ -9565,7 +9631,7 @@ mod tests {
             let base = FirmwareBoardConfig {
                 ram_bytes,
                 second_screen: true,
-                nvme: Some(NvmeConfig::default()),
+                nvme: vec![NvmeConfig::default()],
                 pci_ecam: true,
                 acpi_pm: true,
                 ..FirmwareBoardConfig::default()
@@ -9644,7 +9710,7 @@ mod tests {
     fn acpi_tables_with_every_other_flag_keep_indices_and_owners() {
         let config = FirmwareBoardConfig {
             second_screen: true,
-            nvme: Some(NvmeConfig::default()),
+            nvme: vec![NvmeConfig::default()],
             pci_ecam: true,
             ..tables_config()
         };
@@ -9684,7 +9750,7 @@ mod tests {
         let no_nvme = load_firmware_image(
             &image,
             &FirmwareBoardConfig {
-                nvme: None,
+                nvme: Vec::new(),
                 ..config
             },
         )
@@ -9734,7 +9800,7 @@ mod tests {
         let fixed = (crate::nvme::NVME_MMIO_BASE, crate::nvme::NVME_MMIO_BYTES);
         for (nvme_pci, served, not_served) in [(true, bar, fixed), (false, fixed, bar)] {
             let config = FirmwareBoardConfig {
-                nvme: Some(NvmeConfig::default()),
+                nvme: vec![NvmeConfig::default()],
                 nvme_pci,
                 ..linux_config()
             };
@@ -9745,7 +9811,7 @@ mod tests {
             assert!(!io.windows().contains(&not_served), "nvme_pci {nvme_pci}");
         }
         let refused = FirmwareBoardConfig {
-            nvme: Some(NvmeConfig::default()),
+            nvme: vec![NvmeConfig::default()],
             nvme_pci: true,
             ..tables_config()
         };
@@ -12746,7 +12812,7 @@ mod tests {
         FirmwareBoardConfig {
             ram_bytes: 512 << 20,
             second_screen: true,
-            nvme: Some(NvmeConfig::default()),
+            nvme: vec![NvmeConfig::default()],
             pci_ecam: true,
             acpi_pm: true,
             acpi_tables: true,
@@ -12885,7 +12951,7 @@ mod tests {
             0xf4,
         ];
         let config = FirmwareBoardConfig {
-            nvme: Some(NvmeConfig::default()),
+            nvme: vec![NvmeConfig::default()],
             ..FirmwareBoardConfig::default()
         };
         let image = test_image(&code, &[(0x2a, &1u16.to_le_bytes())]);

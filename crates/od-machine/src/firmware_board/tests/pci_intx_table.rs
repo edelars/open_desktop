@@ -227,7 +227,7 @@ fn the_rom_routes_the_opt_in_functions_in_its_dsdt() {
         acpi_pm: true,
         acpi_tables: true,
         linux_profile: true,
-        nvme: Some(NvmeConfig::default()),
+        nvme: vec![NvmeConfig::default()],
         nvme_pci: true,
         ..FirmwareBoardConfig::default()
     });

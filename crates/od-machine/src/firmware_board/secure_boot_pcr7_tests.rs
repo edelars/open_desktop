@@ -158,7 +158,7 @@ fn run(rom: &[u8], fixtures: &Path, snapshot: &str, disk: &str, marker: &[u8]) -
     let config = FirmwareBoardConfig {
         acpi_pm: true,
         acpi_tables: true,
-        nvme: Some(NvmeConfig::default()),
+        nvme: vec![NvmeConfig::default()],
         nvram: Some(NvramConfig::Snapshot(
             std::fs::read(fixtures.join(snapshot)).unwrap(),
         )),

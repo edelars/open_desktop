@@ -297,6 +297,8 @@ Gates G1–G8 плана (раздел 8) не приняты.
 
 - Статус: контракт v1.18 для двух–четырёх независимых контроллеров записан в [FIRMWARE_BOOT.md](../specs/FIRMWARE_BOOT.md#63-таблица-устройств-запись-48-байт), [NVME_DEVICE.md](../specs/NVME_DEVICE.md#21-несколько-контроллеров-s8-20-проект-контракта) и [VIRTUAL_BOARD.md](../specs/VIRTUAL_BOARD.md); независимое Sol/high архитектурное ревью 2026-12-02 — PASS после исправления header v1.18 и повторяемого NO_GSI. Реализован отдельный парсер v1.18: 2–4 записи NVMe, fixed/PCI ordinal, MMIO owner, порядок и security bits; `HANDOFF_MINOR_MAX` live ROM остаётся 17. Тесты `cargo test --manifest-path firmware/uefi/Cargo.toml --lib handoff::tests --offline` прошли (24). Плата, драйвер для нескольких контроллеров, EFI-проба и гостевые проверки не реализованы.
 
+- Cold-path подготовка: `FirmwareBoardConfig::nvme` хранит упорядоченный список с пределом четыре и попарно различными serial/subsystem UUID/namespace UUID. Сборка платы и ACPI manifest намеренно отклоняют список длиннее одного до реализации независимых устройств. Единственный NVMe сохраняет прежний handoff; host runtime пока одиночный. Горячие циклы, PCI BAR, INTx GSI 20–22 и EOI остаются предстоящей работой. Проверка приоритета вне sandbox: процесс UID 501, `sudo -n renice -n -5` отказал (нужен пароль), `ps` показал NI 5; обязательное сравнительное измерение nice -5 ещё не выполнено.
+
 ### S8-21. Подключить файловые диски к firmware runner
 
 - Статус: частично. Подключение файлового диска `boot-firmware --disk <путь>` через постоянный backend реализовано ([WINDOWS.md §12](../testing/WINDOWS.md#12-файловый-диск-в-boot-firmware-s8-21)).

@@ -697,7 +697,7 @@ fn make_host_parallel_board(
         acpi_tables: true,
         linux_profile: true,
         nvme_pci: nvme.is_some(),
-        nvme,
+        nvme: nvme.into_iter().collect(),
         ..FirmwareBoardConfig::default()
     };
     let mut board = crate::firmware_board::assemble_board(&config, PciEcam::new(), None, None)?

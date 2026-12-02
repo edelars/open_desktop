@@ -293,7 +293,10 @@ fn board_config(
         },
         nvram: (rt || reboot || fv_app == Some(FirmwareFvApp::Reboot))
             .then_some(NvramConfig::Empty),
-        nvme: matches!(fv_app, Some(FirmwareFvApp::Blk | FirmwareFvApp::Fs)).then(Default::default),
+        nvme: matches!(fv_app, Some(FirmwareFvApp::Blk | FirmwareFvApp::Fs))
+            .then(Default::default)
+            .into_iter()
+            .collect(),
         ..FirmwareBoardConfig::default()
     }
 }
@@ -422,7 +425,7 @@ pub fn run(args: &[String]) -> ExitCode {
         config.ram_bytes = bytes;
     }
     if options.nvme_path().is_some() {
-        config.nvme = Some(Default::default());
+        config.nvme = vec![Default::default()];
         config.nvme_pci = options.nvme_pci;
     }
     if options.xhci {
@@ -3646,7 +3649,7 @@ mod tests {
         read_only: bool,
     ) -> Result<BootRun, (Value, u8)> {
         let config = FirmwareBoardConfig {
-            nvme: Some(Default::default()),
+            nvme: vec![Default::default()],
             ..board_config(None, false, None)
         };
         boot(
