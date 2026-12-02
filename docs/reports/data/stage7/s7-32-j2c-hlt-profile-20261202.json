@@ -1,0 +1,116 @@
+{
+  "thread": "Thread_143713213: firmware_board::tests::benchmark_owned_pit_hlt_loop",
+  "thread_samples": 5911,
+  "parser_validation": "0 negative exclusive weights; nonoverlapping outer matching frames within category; categories may overlap",
+  "categories": {
+    "idle_to_including_views": {
+      "inclusive": 152,
+      "self": 8,
+      "nodes": 11,
+      "percent": 2.5714769074606667
+    },
+    "idle_step": {
+      "inclusive": 104,
+      "self": 4,
+      "nodes": 12,
+      "percent": 1.7594315682625612
+    },
+    "idle_arbiter_apply": {
+      "inclusive": 0,
+      "self": 0,
+      "nodes": 0,
+      "percent": 0.0
+    },
+    "idle_arbiter_decide": {
+      "inclusive": 48,
+      "self": 12,
+      "nodes": 10,
+      "percent": 0.8120453391981052
+    },
+    "views_iterator": {
+      "inclusive": 12,
+      "self": 6,
+      "nodes": 5,
+      "percent": 0.2030113347995263
+    },
+    "source_wake": {
+      "inclusive": 60,
+      "self": 6,
+      "nodes": 9,
+      "percent": 1.0150566739976317
+    },
+    "source_deadline": {
+      "inclusive": 40,
+      "self": 2,
+      "nodes": 4,
+      "percent": 0.6767044493317543
+    },
+    "deliver_pending_irq": {
+      "inclusive": 1283,
+      "self": 24,
+      "nodes": 6,
+      "percent": 21.70529521231602
+    },
+    "dispatch_all": {
+      "inclusive": 78,
+      "self": 2,
+      "nodes": 10,
+      "percent": 1.319573676196921
+    },
+    "dispatch_timer": {
+      "inclusive": 56,
+      "self": 22,
+      "nodes": 21,
+      "percent": 0.9473862290644561
+    },
+    "generic_cpu_step": {
+      "inclusive": 3140,
+      "self": 1089,
+      "nodes": 31,
+      "percent": 53.12129927254272
+    },
+    "generic_cpu_decode": {
+      "inclusive": 1083,
+      "self": 22,
+      "nodes": 4,
+      "percent": 18.32177296565725
+    },
+    "advance_time": {
+      "inclusive": 39,
+      "self": 13,
+      "nodes": 13,
+      "percent": 0.6597868380984605
+    },
+    "allocator_all_contexts": {
+      "inclusive": 83,
+      "self": 77,
+      "nodes": 30,
+      "percent": 1.4041617323633904
+    },
+    "scheduler": {
+      "inclusive": 0,
+      "self": 0,
+      "nodes": 0,
+      "percent": 0.0
+    },
+    "turbo": {
+      "inclusive": 0,
+      "self": 0,
+      "nodes": 0,
+      "percent": 0.0
+    }
+  },
+  "idle_to_exclusive_partition": {
+    "remaining idle_to work": 19,
+    "owner idle_step subtree": 102,
+    "allocator outside owner": 19,
+    "view iterator outside owner": 12
+  },
+  "allocator_exclusive_under_idle_to": 21,
+  "mutex_exclusive_under_idle_to": 64,
+  "limitations": [
+    "apply has no distinct visible symbol; its work may be inlined into idle_step; zero named samples do not imply zero cost.",
+    "Counts are fixture running-thread snapshots, excluding test-harness waiting thread. Nested inclusive categories overlap.",
+    "This is a PIC/PIT interpreter fixture, not a Windows IOAPIC/LAPIC or turbo workload. Windows whole-scenario evidence is separate."
+  ]
+}

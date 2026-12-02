@@ -1,0 +1,163 @@
+{
+  "argv": [
+    "/usr/bin/nice",
+    "-n",
+    "0",
+    "/private/tmp/j2a-2way-artifacts/od-runner-j2a-2way",
+    "boot-firmware",
+    "--image",
+    "work/s7-32/fw-l.bin",
+    "--com1-out",
+    "/private/tmp/open-desktop-j2c-oldwin-profile-20261202/com1.txt",
+    "--disk",
+    "work/s7-32/media.raw,ro",
+    "--cpu-loop",
+    "unified",
+    "--guest",
+    "windows",
+    "--ram-mib",
+    "4096",
+    "--nvme-pci",
+    "--nvram-in",
+    "work/s7-32/sb-defaults.nv",
+    "--budget",
+    "48000000000",
+    "--framebuffer-out",
+    "/private/tmp/open-desktop-j2c-oldwin-profile-20261202/fb.raw",
+    "--stop-snapshot",
+    "/private/tmp/open-desktop-j2c-oldwin-profile-20261202/stop.json",
+    "--peek",
+    "rip_module+f46be0:40",
+    "--device-errors",
+    "log",
+    "--cr0-log",
+    "64",
+    "--turbo-stats"
+  ],
+  "budget": 48000000000,
+  "claim": "Hot-path discovery only. Launch guard clear but stage11 runner11179 appeared by end; treat as contaminated exploratory. No absolute-time or speedup conclusion.",
+  "competing_busy_processes": [],
+  "contaminated_exploratory": true,
+  "ended_utc": "2026-12-02T16:09:21.654550+00:00",
+  "hard_cap_seconds": 180,
+  "hash_preflight": "All four inputs SHA-256 verified 2026-12-02 after canceled current-fw W48; size/mtime/inode revalidated before and after this run; 9GB disk hash not repeated.",
+  "host": {
+    "cpu": "Apple M3 Max",
+    "nice": -5,
+    "platform": "macOS-26.7.1-arm64-arm-64bit-Mach-O",
+    "uid": 501
+  },
+  "host_blockers": [],
+  "host_guard": {
+    "fseventsd": [
+      {
+        "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+        "cpu_percent": 89.5,
+        "pid": 325
+      }
+    ],
+    "load_1m": 2.69,
+    "load_average_raw": "{ 2.69 3.69 4.29 }",
+    "mode": "relaxed_host",
+    "observed_utc": "2026-12-02T16:08:07.680033+00:00"
+  },
+  "inputs": {
+    "disk": [
+      "work/s7-32/media.raw",
+      "e41552099b3c4897d2a55b94bdc87ff8a8bcea19b1e5e8173c4862f8da0a1d05",
+      [
+        9013129728,
+        1795162163957562017,
+        388286489
+      ]
+    ],
+    "nvram": [
+      "work/s7-32/sb-defaults.nv",
+      "f9da31b26b69d6146c028f4e259ca017be7797f05641efc601e71ad0d3521347",
+      [
+        524336,
+        1795654024014686955,
+        425755228
+      ]
+    ],
+    "rom": [
+      "work/s7-32/fw-l.bin",
+      "5e47acc1dad4aed19eb571528754ee6ccd278c19e65b921b1b586138749d2665",
+      [
+        4194304,
+        1795719459134549721,
+        431868125
+      ]
+    ],
+    "runner": [
+      "/private/tmp/j2a-2way-artifacts/od-runner-j2a-2way",
+      "c98bfddb953231a83db99ecda101c114d15e94d63ab7ac2d34bb2afa7b75a503",
+      [
+        16527472,
+        1796221168819611118,
+        460735707
+      ]
+    ]
+  },
+  "interrupts": {
+    "activity": "Running",
+    "apic_declared": true,
+    "halt_idle_ns": 35129249628,
+    "halt_stop": null,
+    "halt_wakes": 18023,
+    "interrupt_flag": true,
+    "irq0_edges": 0,
+    "irq_refused_masked": 4083,
+    "irq_refused_shadow": 87,
+    "irqs_delivered": 36086,
+    "pic": "Pic8259Snapshot { phase: Initialized, imr: 255, icw2: Some(216), icw3: Some(4), read_isr: false, aeoi: false, irr: 0, isr: 0 }",
+    "pic_icw2": "0xd8",
+    "pic_imr": "0xff",
+    "pic_irr": "0x00",
+    "pic_isr": "0x00",
+    "pit_channel0": "PitChannelSnapshot { mode: None, access: None, pending_lsb: None, run: None, latch: None, status_latch: None, read_hi: false, loaded_by_reset: true }",
+    "pit_channel0_programmed": false,
+    "source": "none"
+  },
+  "pid": 9423,
+  "post_run_competitor": {
+    "command": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-baseline/runner-target/release/od-runner",
+    "cpu_percent_at_end": 99.1,
+    "pid": 11179,
+    "timing": "absent launch guard, present host-after; may overlap profile; PID STARTED                      ELAPSED  %CPU COMM"
+  },
+  "raw_sha256": {
+    "com1.txt": "bd87ed4f8a7f353d8f4f98dd5d62fe3d83561693a3bc62593a48bfc85fbfd2ac",
+    "fb.raw": "3630e065eb7b4540fbab11dbfd2619e8500f211b9c404380a1867fdc44b77c0c",
+    "host-after.txt": "d7385e30cf595a14437e2887bd89d175d278ca9f0f4350b12ab95782cb069356",
+    "host-before.txt": "84847b5f0f64a7c8dfb9fd52f96a067ac3410209d67c8c4a889545f031715316",
+    "report.json": "3589ea0d329c7641c790aba48b52d0d24d4bb5f596df8d6dc8ca5a2d018b83dc",
+    "sample-45s.txt": "fdc364886edeba8bafecbafa0cf1497ebf8f8f3dc8c929a257a5971fa1857e87",
+    "sample-command.txt": "5f4a3b7ae55d8fdcb31f60af239a673f2bf9c5983b13ad172d0a616afb0e83ba",
+    "stderr.txt": "995e68811f5804f6df87c2b2368680ac88c4c3f47939010a2998dfa363f1cd4a",
+    "stop.json": "e021a126935cce198349323e8162d2d09d9b3369b6f9e6a1e0b3fcd8fa4a2a9a"
+  },
+  "retired": 47999981977,
+  "runner_exit_code": 5,
+  "runner_nice": -5,
+  "sample_argv": [
+    "/usr/bin/sample",
+    "9423",
+    "45",
+    "1",
+    "-mayDie",
+    "-file",
+    "/private/tmp/open-desktop-j2c-oldwin-profile-20261202/sample-45s.txt"
+  ],
+  "sample_delay_seconds": 20,
+  "sample_duration_seconds": 45,
+  "sample_ended_utc": "2026-12-02T16:09:13.567078+00:00",
+  "sample_exit_code": 0,
+  "sample_interval_ms": 1,
+  "sample_started_utc": "2026-12-02T16:08:27.687964+00:00",
+  "schema": "j2c-oldwin-hlt-profile-v1",
+  "started_utc": "2026-12-02T16:08:07.680834+00:00",
+  "status": "usable-hlt-exploratory",
+  "virtual_ns": 83894462605,
+  "wall_seconds_monotonic": 73.97160087502562
+}

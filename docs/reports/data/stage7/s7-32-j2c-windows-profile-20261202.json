@@ -1,0 +1,89 @@
+{
+  "root_samples": 35712,
+  "categories": {
+    "hlt_named": {
+      "inclusive": 0,
+      "self": 0,
+      "nodes": 0,
+      "percent": 0.0
+    },
+    "idle_named": {
+      "inclusive": 1,
+      "self": 0,
+      "nodes": 1,
+      "percent": 0.002800179211469534
+    },
+    "view_build": {
+      "inclusive": 1,
+      "self": 0,
+      "nodes": 1,
+      "percent": 0.002800179211469534
+    },
+    "source_wake": {
+      "inclusive": 1,
+      "self": 0,
+      "nodes": 1,
+      "percent": 0.002800179211469534
+    },
+    "source_deadline": {
+      "inclusive": 10,
+      "self": 2,
+      "nodes": 5,
+      "percent": 0.028001792114695338
+    },
+    "clock_dispatch": {
+      "inclusive": 84,
+      "self": 4,
+      "nodes": 15,
+      "percent": 0.23521505376344087
+    },
+    "wake_delivery_broad": {
+      "inclusive": 793,
+      "self": 65,
+      "nodes": 6,
+      "percent": 2.2205421146953404
+    },
+    "queue_timer": {
+      "inclusive": 53,
+      "self": 9,
+      "nodes": 22,
+      "percent": 0.1484094982078853
+    },
+    "turbo": {
+      "inclusive": 31313,
+      "self": 582,
+      "nodes": 10,
+      "percent": 87.68201164874552
+    },
+    "common_step_broad": {
+      "inclusive": 2058,
+      "self": 1280,
+      "nodes": 53,
+      "percent": 5.762768817204301
+    },
+    "scheduler": {
+      "inclusive": 0,
+      "self": 0,
+      "nodes": 0,
+      "percent": 0.0
+    },
+    "alloc": {
+      "inclusive": 547,
+      "self": 250,
+      "nodes": 266,
+      "percent": 1.531698028673835
+    },
+    "clock_advance": {
+      "inclusive": 22,
+      "self": 10,
+      "nodes": 11,
+      "percent": 0.06160394265232975
+    },
+    "rdtsc": {
+      "inclusive": 6,
+      "self": 3,
+      "nodes": 4,
+      "percent": 0.016801075268817207
+    }
+  }
+}

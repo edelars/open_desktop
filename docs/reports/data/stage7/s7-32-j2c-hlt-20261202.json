@@ -1,0 +1,207 @@
+{
+  "base_head": "195617e050ba75e66d21c5cf17e6f3b804b3fefa",
+  "firmware_board_source_sha256": {
+    "base": "bdbe3782c9787aa5833d2f71e664b60761d9842e41b362648bae40733bc5c779",
+    "fixture_only": "7d28e22051ce81980ee2639a69ddea0dc908eec74ea7bfc2c1bba4bc22691a75",
+    "fixture_and_candidate": "c5d34bb7ac4384b0f33cef85ac5b8401ce2eba99c615293fc8f8e939cd7bc013"
+  },
+  "fixture_only_patch_sha256": "8a6d0064d29026ff8d28a164a720f7d671443dde8cc01795eeafba6a8bf968a9",
+  "binaries": {
+    "A": "5fa519379d2d42764cb5b451a8f813e48386df2e34821174b1a13b7f7896f7ca",
+    "B": "0ea2a2292707c5d8e80421730e6962b1abe2e7541ff5d1102f3983980fa116b8"
+  },
+  "harness_sha256": "f8d75d01bf4415818a3e1bcd2a0af105b67add0898a5169e8ff61b4694bc8566",
+  "series": [
+    {
+      "label": "j2c-abbaab-01",
+      "path": "/private/tmp/j2c-measurements/j2c-abbaab-01/summary.json",
+      "trials": [
+        {
+          "side": "A",
+          "status": "ok",
+          "elapsed_ns": 8531047042,
+          "fingerprint": {
+            "rsp": "1376216",
+            "idle_ns": "1999682933682",
+            "retired": "10000004",
+            "pic_isr": "Some(1)",
+            "irq": "1999998",
+            "pic_irr": "Some(0)",
+            "wakes": "1999998",
+            "rip": "2097346",
+            "rflags": "2",
+            "virtual_ns": "1999692933686"
+          },
+          "error": null
+        },
+        {
+          "side": "B",
+          "status": "ok",
+          "elapsed_ns": 8595675542,
+          "fingerprint": {
+            "rsp": "1376216",
+            "idle_ns": "1999682933682",
+            "retired": "10000004",
+            "pic_isr": "Some(1)",
+            "irq": "1999998",
+            "pic_irr": "Some(0)",
+            "wakes": "1999998",
+            "rip": "2097346",
+            "rflags": "2",
+            "virtual_ns": "1999692933686"
+          },
+          "error": null
+        },
+        {
+          "side": "B",
+          "status": "ok",
+          "elapsed_ns": 8483863750,
+          "fingerprint": {
+            "rsp": "1376216",
+            "idle_ns": "1999682933682",
+            "retired": "10000004",
+            "pic_isr": "Some(1)",
+            "irq": "1999998",
+            "pic_irr": "Some(0)",
+            "wakes": "1999998",
+            "rip": "2097346",
+            "rflags": "2",
+            "virtual_ns": "1999692933686"
+          },
+          "error": null
+        },
+        {
+          "side": "A",
+          "status": "ok",
+          "elapsed_ns": 8603824708,
+          "fingerprint": {
+            "rsp": "1376216",
+            "idle_ns": "1999682933682",
+            "retired": "10000004",
+            "pic_isr": "Some(1)",
+            "irq": "1999998",
+            "pic_irr": "Some(0)",
+            "wakes": "1999998",
+            "rip": "2097346",
+            "rflags": "2",
+            "virtual_ns": "1999692933686"
+          },
+          "error": null
+        },
+        {
+          "side": "A",
+          "status": "failed",
+          "elapsed_ns": null,
+          "fingerprint": null,
+          "error": "RuntimeError(\"test, runner, build or active sampler: ['61990   0.0 /Users/senya/.rustup/toolchains/stable-aarch64-apple-darwin/bin/cargo test -p od-machine --lib test_only_four_fixed_controllers --offline --target-dir /tmp/s8_20_bind_target']\")"
+        }
+      ]
+    },
+    {
+      "label": "j2c-abbaab-02",
+      "path": "/private/tmp/j2c-measurements/j2c-abbaab-02/summary.json",
+      "trials": [
+        {
+          "side": "A",
+          "status": "ok",
+          "elapsed_ns": 8645289625,
+          "fingerprint": {
+            "virtual_ns": "1999692933686",
+            "idle_ns": "1999682933682",
+            "pic_isr": "Some(1)",
+            "retired": "10000004",
+            "rflags": "2",
+            "pic_irr": "Some(0)",
+            "rip": "2097346",
+            "wakes": "1999998",
+            "rsp": "1376216",
+            "irq": "1999998"
+          },
+          "error": null
+        },
+        {
+          "side": "B",
+          "status": "ok",
+          "elapsed_ns": 8607483666,
+          "fingerprint": {
+            "virtual_ns": "1999692933686",
+            "idle_ns": "1999682933682",
+            "pic_isr": "Some(1)",
+            "retired": "10000004",
+            "rflags": "2",
+            "pic_irr": "Some(0)",
+            "rip": "2097346",
+            "wakes": "1999998",
+            "rsp": "1376216",
+            "irq": "1999998"
+          },
+          "error": null
+        },
+        {
+          "side": "B",
+          "status": "ok",
+          "elapsed_ns": 8451784709,
+          "fingerprint": {
+            "virtual_ns": "1999692933686",
+            "idle_ns": "1999682933682",
+            "pic_isr": "Some(1)",
+            "retired": "10000004",
+            "rflags": "2",
+            "pic_irr": "Some(0)",
+            "rip": "2097346",
+            "wakes": "1999998",
+            "rsp": "1376216",
+            "irq": "1999998"
+          },
+          "error": null
+        },
+        {
+          "side": "A",
+          "status": "ok",
+          "elapsed_ns": 8755493250,
+          "fingerprint": {
+            "virtual_ns": "1999692933686",
+            "idle_ns": "1999682933682",
+            "pic_isr": "Some(1)",
+            "retired": "10000004",
+            "rflags": "2",
+            "pic_irr": "Some(0)",
+            "rip": "2097346",
+            "wakes": "1999998",
+            "rsp": "1376216",
+            "irq": "1999998"
+          },
+          "error": null
+        },
+        {
+          "side": "A",
+          "status": "failed",
+          "elapsed_ns": null,
+          "fingerprint": null,
+          "error": "KeyboardInterrupt()"
+        }
+      ]
+    }
+  ],
+  "functional_tests": {
+    "idle_to": 1,
+    "unified_pit_hlt": 1,
+    "idle_arbiter": 15,
+    "clock_owner": 13,
+    "smp_scheduler": 36,
+    "vcpu_quantum": 21,
+    "total": 87
+  },
+  "mutation_tests": "not performed",
+  "limitations": "Synthetic N1 owned PIT/PIC interpreter loop; partial series, full CPU snapshot unavailable; no W48 candidate; timings do not isolate HLT cost.",
+  "guard": "UID 501, nice -5; load1<5, fseventsd allowed, other host processes <=50%; no cargo/rustc/runner/test; sampler blocked >20% or attached to child; process polling, before/after CPU snapshots; absolute fingerprint and binary SHA checks.",
+  "raw_series_sha256": {
+    "j2c-abbaab-01": "f547e9637b8004ec919353d9f6b08c0f2638a69e90ecfa06dd07b718d14e03a8",
+    "j2c-abbaab-02": "72fd48c899d636806c3bf56a9146190eca65782da5fa1e69b607d660845111d3"
+  },
+  "profile_raw_sha256": {
+    "windows_sample": "fdc364886edeba8bafecbafa0cf1497ebf8f8f3dc8c929a257a5971fa1857e87",
+    "fixture_sample": "8b768613a6608d59908a1c630ed83440ad914adccb7b788b6a4e8d4bd76f663e"
+  },
+  "fixture_and_candidate_patch_sha256": "f64539fab4fe2dfe031f6d5c1db0fc5b9ac97cab6bf13c284925813e3acc500c"
+}
