@@ -50,6 +50,7 @@ final class AgentServiceXCTests: XCTestCase {
         clock = FakeClock()
         var configuration = AgentService.Configuration()
         configuration.hostSessionID = 0x1122_3344_5566_7788
+        configuration.allowedBits |= AgentCapability.fileDrop
         service = AgentService(channel: channel, configuration: configuration, clock: clock)
         service.machineStarted()
     }
@@ -72,6 +73,122 @@ final class AgentServiceXCTests: XCTestCase {
 
     private func hello(bits: UInt32 = 0xF, maxPayload: UInt32 = 61_440) throws {
         _ = try guestSends(.hello, seq: 1, helloPayload(bits: bits, maxPayload: maxPayload))
+    }
+
+    func testFileTransferOneMiBAndEmpty() throws {
+        try hello(bits: AgentCapability.fileDrop)
+        _ = sent()
+        let patterned = (0..<1_048_576).map { UInt8((($0 / 4096) + ($0 % 251)) % 256) }
+        for bytes in [patterned, []] {
+            XCTAssertTrue(try service.beginFileTransfer(XCTUnwrap(AgentService.PreparedFileTransfer.prepare(name: "test.bin", bytes: bytes))))
+            let offer = try XCTUnwrap(sent().first)
+            let id = offer.payload.readLE(UInt64.self, at: 0)
+            XCTAssertNotEqual(id, 0)
+            XCTAssertEqual(offer.payload.readLE(UInt64.self, at: 8), UInt64(bytes.count))
+            XCTAssertEqual(Array(offer.payload[24...]), Array("test.bin".utf8))
+            _ = try guestSends(.fileOfferReply, seq: offer.seq, le(id) + le(UInt16(0)) + le(UInt16(0)) + le(UInt32(4096)))
+            var offset = 0
+            var received: [UInt8] = []
+            while offset < bytes.count {
+                let chunk = try XCTUnwrap(sent().first)
+                XCTAssertEqual(chunk.type, AgentFrameType.fileChunk.rawValue)
+                XCTAssertEqual(chunk.payload.readLE(UInt64.self, at: 8), UInt64(offset))
+                let count = Int(chunk.payload.readLE(UInt32.self, at: 16))
+                XCTAssertEqual(Array(chunk.payload[20...]), Array(bytes[offset..<(offset + count)]))
+                received += chunk.payload[20...]
+                offset += count
+                _ = try guestSends(.fileChunkAck, seq: chunk.seq, le(id) + le(UInt64(offset)) + le(UInt16(0)) + [UInt8](repeating: 0, count: 6))
+            }
+            XCTAssertEqual(received, bytes)
+            let done = try XCTUnwrap(sent().first)
+            XCTAssertEqual(done.type, AgentFrameType.fileDone.rawValue)
+            XCTAssertEqual(done.payload.readLE(UInt64.self, at: 8), UInt64(bytes.count))
+            XCTAssertEqual(done.payload.readLE(UInt32.self, at: 16), AgentCRC32.checksum(bytes))
+            let name = Array("test.bin".utf8)
+            _ = try guestSends(.fileResult, seq: done.seq, le(id) + le(UInt16(0)) + le(UInt16(name.count)) + le(UInt32(0)) + name)
+            XCTAssertEqual(service.fileTransferOutcome, .saved("test.bin"))
+        }
+    }
+
+    func testFileTransferRejectionRetriesCancelAndReset() throws {
+        try hello(bits: AgentCapability.fileDrop)
+        _ = sent()
+        XCTAssertNil(AgentService.PreparedFileTransfer.prepare(name: "../bad", bytes: []))
+        XCTAssertTrue(try service.beginFileTransfer(XCTUnwrap(AgentService.PreparedFileTransfer.prepare(name: "a", bytes: [1]))))
+        var offer = try XCTUnwrap(sent().first)
+        var id = offer.payload.readLE(UInt64.self, at: 0)
+        _ = try guestSends(.fileOfferReply, seq: offer.seq, le(id) + le(UInt16(4)) + le(UInt16(0)) + le(UInt32(0)))
+        XCTAssertEqual(service.fileTransferOutcome, .rejected(4))
+        XCTAssertTrue(try service.beginFileTransfer(XCTUnwrap(AgentService.PreparedFileTransfer.prepare(name: "a", bytes: [1]))))
+        offer = try XCTUnwrap(sent().first)
+        id = offer.payload.readLE(UInt64.self, at: 0)
+        _ = try guestSends(.fileOfferReply, seq: offer.seq + 1, le(id) + le(UInt16(0)) + le(UInt16(0)) + le(UInt32(4096)))
+        XCTAssertNotNil(service.fileTransferProgress)
+        for _ in 0..<2 {
+            clock.advance(seconds: 5)
+            _ = try service.service()
+            XCTAssertTrue(sent().contains { $0.encoded() == offer.encoded() })
+        }
+        clock.advance(seconds: 5)
+        _ = try service.service()
+        XCTAssertEqual(service.fileTransferOutcome, .timedOut)
+        XCTAssertTrue(sent().contains { $0.type == AgentFrameType.fileCancel.rawValue })
+        XCTAssertTrue(try service.beginFileTransfer(XCTUnwrap(AgentService.PreparedFileTransfer.prepare(name: "a", bytes: []))))
+        _ = sent()
+        try service.cancelFileTransfer()
+        XCTAssertEqual(service.fileTransferOutcome, .cancelled)
+        XCTAssertEqual(sent().first?.type, AgentFrameType.fileCancel.rawValue)
+        XCTAssertTrue(try service.beginFileTransfer(XCTUnwrap(AgentService.PreparedFileTransfer.prepare(name: "a", bytes: []))))
+        _ = sent()
+        try hello(bits: AgentCapability.fileDrop)
+        XCTAssertEqual(service.fileTransferOutcome, .interrupted)
+    }
+
+    func testFileTransferPausedDeadlineAndMismatchedID() throws {
+        try hello(bits: AgentCapability.fileDrop)
+        _ = sent()
+        XCTAssertTrue(try service.beginFileTransfer(XCTUnwrap(AgentService.PreparedFileTransfer.prepare(name: "a", bytes: [1]))))
+        let offer = try XCTUnwrap(sent().first)
+        let id = offer.payload.readLE(UInt64.self, at: 0)
+        _ = try guestSends(.fileOfferReply, seq: offer.seq, le(id ^ UInt64(1)) + le(UInt16(0)) + le(UInt16(0)) + le(UInt32(4096)))
+        service.machinePaused()
+        clock.advance(seconds: 100)
+        _ = try service.service()
+        service.machineResumed()
+        _ = try service.service()
+        XCTAssertTrue(sent().isEmpty)
+        clock.advance(seconds: 5)
+        _ = try service.service()
+        XCTAssertEqual(sent().first?.encoded(), offer.encoded())
+    }
+
+    func testFileWriteErrorCancelsBeforeNextOffer() throws {
+        try hello(bits: AgentCapability.fileDrop)
+        _ = sent()
+        let prepared = try XCTUnwrap(AgentService.PreparedFileTransfer.prepare(name: "a", bytes: [1]))
+        XCTAssertTrue(try service.beginFileTransfer(prepared))
+        let offer = try XCTUnwrap(sent().first)
+        let id = offer.payload.readLE(UInt64.self, at: 0)
+        _ = try guestSends(.fileOfferReply, seq: offer.seq, le(id) + le(UInt16(0)) + le(UInt16(0)) + le(UInt32(4096)))
+        let chunk = try XCTUnwrap(sent().first)
+        _ = try guestSends(.fileChunkAck, seq: chunk.seq, le(id) + le(UInt64(0)) + le(UInt16(2)) + [UInt8](repeating: 0, count: 6))
+        XCTAssertEqual(service.fileTransferOutcome, .failed(2))
+        XCTAssertTrue(try service.beginFileTransfer(prepared))
+        let frames = sent()
+        XCTAssertEqual(frames.map(\.type), [AgentFrameType.fileCancel.rawValue, AgentFrameType.fileOffer.rawValue])
+        XCTAssertEqual(frames[0].payload, le(id) + le(UInt16(3)) + [UInt8](repeating: 0, count: 6))
+    }
+
+    func testFileRequestErrorSendsCancel() throws {
+        try hello(bits: AgentCapability.fileDrop)
+        _ = sent()
+        let prepared = try XCTUnwrap(AgentService.PreparedFileTransfer.prepare(name: "a", bytes: [1]))
+        XCTAssertTrue(try service.beginFileTransfer(prepared))
+        let offer = try XCTUnwrap(sent().first)
+        let id = offer.payload.readLE(UInt64.self, at: 0)
+        _ = try guestSends(.error, seq: offer.seq, AgentPayload.error(code: .invalidPayload, offendingType: offer.type, detail: 0))
+        XCTAssertEqual(sent().first?.payload, le(id) + le(UInt16(3)) + [UInt8](repeating: 0, count: 6))
+        XCTAssertNotNil(service.fileTransferOutcome)
     }
 
     // MARK: codec
@@ -174,8 +291,8 @@ final class AgentServiceXCTests: XCTestCase {
         ]
         let capabilitiesGolden: [UInt8] = [
             0x4f, 0x44, 0x41, 0x47, 0x01, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x00, 0x18, 0x00,
-            0x00, 0x00, 0x39, 0xed, 0x3c, 0xd0, 0x70, 0x19, 0x1d, 0x68, 0x01, 0x00, 0x00, 0x00,
-            0x0c, 0x00, 0x00, 0x00, 0x00, 0xf0, 0x00, 0x00, 0x3c, 0x00, 0x00, 0x00, 0x88, 0x77,
+            0x00, 0x00, 0xb5, 0x9b, 0xf2, 0x1a, 0x7f, 0xd5, 0x26, 0xb1, 0x01, 0x00, 0x00, 0x00,
+            0x0e, 0x00, 0x00, 0x00, 0x00, 0xf0, 0x00, 0x00, 0x3c, 0x00, 0x00, 0x00, 0x88, 0x77,
             0x66, 0x55, 0x44, 0x33, 0x22, 0x11,
         ]
         XCTAssertEqual(AgentFrame(type: .hello, seq: 1, payload: helloPayload()).encoded(), helloGolden)
@@ -185,8 +302,8 @@ final class AgentServiceXCTests: XCTestCase {
         let capabilities = frames[0]
         XCTAssertEqual(capabilities.seq, 1)
         XCTAssertEqual(capabilities.payload.readLE(UInt16.self, at: 0), 1)
-        // Only SHUTDOWN and TIME_SET are enabled (no clipboard before S11-24, no file drop before S11-25).
-        XCTAssertEqual(capabilities.payload.readLE(UInt32.self, at: 4), AgentCapability.shutdown | AgentCapability.timeSet)
+        // This test configuration opts into file drop; clipboard remains opt-in.
+        XCTAssertEqual(capabilities.payload.readLE(UInt32.self, at: 4), AgentCapability.shutdown | AgentCapability.timeSet | AgentCapability.fileDrop)
         XCTAssertEqual(capabilities.payload.readLE(UInt32.self, at: 8), 61_440)
         XCTAssertEqual(capabilities.payload.readLE(UInt32.self, at: 12), 60)
         XCTAssertEqual(capabilities.payload.readLE(UInt64.self, at: 16), 0x1122_3344_5566_7788)

@@ -9,7 +9,8 @@ import ODHostABI
 
 // Host side of the guest agent protocol v1 in VMHost (S11-22, protocols/guest/AGENT_PROTOCOL_V1.md): HELLO and CAPABILITIES,
 // PING/PONG presence, TIME_SYNC after HELLO, after RESUME and every 60 s, and the guest shutdown behind control v2 `SHUTDOWN`.
-// Clipboard (S11-24) is opt-in and bounded to one outstanding write plus one coalescing latest value. File transfer remains disabled.
+// Clipboard (S11-24) is opt-in and bounded to one outstanding write plus one coalescing latest value.
+// File transfer accepts prepared snapshots; control and UI integration are not yet wired.
 //
 // The service owns no thread and no socket. `service()` is called by the I/O loop of the control v2 mode: it reads what the
 // guest wrote into the channel, answers, and runs the timers. Time comes from `AgentClock`, so the unit tests drive it.
@@ -184,7 +185,7 @@ struct Stage11AgentProbeTimeSync: Equatable {
 
 final class AgentService: GuestAgentLink {
     struct Configuration {
-        /// Capability bits the host may enable (section 5.1): `SHUTDOWN`, `TIME_SET`, and opt-in `CLIPBOARD`.
+        /// Capability bits the host may enable (section 5.1); `CLIPBOARD` remains opt-in.
         var allowedBits: UInt32 = AgentCapability.shutdown | AgentCapability.timeSet
         var clipboardSyncEnabled = false
         /// `host_timeout_ms` of `SHUTDOWN_REQUEST` and the wait for `SHUTDOWN_DONE`: 90 000 (hypothesis of S11-22).
@@ -215,6 +216,21 @@ final class AgentService: GuestAgentLink {
         var doneDeadlineNs: UInt64
     }
 
+    enum FileTransferOutcome: Equatable {
+        case saved(String), rejected(UInt16), failed(UInt16), cancelled, timedOut, interrupted
+    }
+
+    private struct FileTransfer {
+        let id: UInt64
+        let bytes: [UInt8]
+        let crc: UInt32
+        var offset = 0
+        var chunkSize: Int
+        var frame: AgentFrame
+        var sends = 1
+        var deadlineNs: UInt64?
+    }
+
     private struct PendingClipboard { let seq: UInt32; let value: ControlV2Clipboard; var deadlineNs: UInt64 }
     private struct CachedClipboardSetReply { let seq: UInt32; let frame: AgentFrame }
     private struct OutboundFrame {
@@ -223,6 +239,7 @@ final class AgentService: GuestAgentLink {
         var clipboardValueSent: ControlV2Clipboard?
         var clipboardSequence: UInt32?
         var clipboardChangeAfterWrite: ControlV2Clipboard?
+        var fileSequence: UInt32? = nil
     }
 
     private let channel: AgentByteChannel
@@ -256,6 +273,11 @@ final class AgentService: GuestAgentLink {
     private var lastHostClipboard: ControlV2Clipboard?
     private var lastGuestClipboard: ControlV2Clipboard?
     private var outboundFrames: [OutboundFrame] = []
+    private var fileTransfer: FileTransfer?
+    private(set) var fileTransferOutcome: FileTransferOutcome?
+    var fileTransferProgress: (completed: Int, total: Int)? {
+        fileTransfer.map { ($0.offset, $0.bytes.count) }
+    }
     private var outboundBytes = 0
     /// A failure of the channel ABI during a send started by `Lifecycle` (`beginShutdown`, `machineResumed`), which cannot
     /// throw: it is thrown by the next `service()`, as every other channel failure (a host failure, not a guest error).
@@ -328,6 +350,42 @@ final class AgentService: GuestAgentLink {
         }
     }
 
+    /// Prepare on a worker, before entering the service/control loop: CRC runs over the entire snapshot.
+    struct PreparedFileTransfer {
+        fileprivate let nameBytes: [UInt8]
+        fileprivate let bytes: [UInt8]
+        fileprivate let crc: UInt32
+
+        static func prepare(name: String, bytes: [UInt8]) -> PreparedFileTransfer? {
+            let nameBytes = Array(name.utf8)
+            guard (1...255).contains(nameBytes.count), AgentService.validFileName(name),
+                  bytes.count <= 16_777_216 else { return nil }
+            return PreparedFileTransfer(nameBytes: nameBytes, bytes: bytes, crc: AgentCRC32.checksum(bytes))
+        }
+    }
+
+    /// Adopts an immutable prepared snapshot; no host path enters the wire protocol.
+    func beginFileTransfer(_ prepared: PreparedFileTransfer) throws -> Bool {
+        guard active, pausedAtNs == nil, present, enabledBits & AgentCapability.fileDrop != 0,
+              timeSource.monotonicNs < lastValidFrameNs + Self.absentAfterNs, fileTransfer == nil else { return false }
+        let id = UInt64.random(in: 1...UInt64.max)
+        let chunkSize = min(4096, Int(min(agentMaxPayload, Self.hostMaxPayload)) - 20)
+        var payload: [UInt8] = []
+        payload.appendLE(id); payload.appendLE(UInt64(prepared.bytes.count)); payload.appendLE(UInt32(chunkSize))
+        payload.appendLE(UInt16(prepared.nameBytes.count)); payload.appendLE(UInt16(0)); payload += prepared.nameBytes
+        let frame = AgentFrame(type: .fileOffer, seq: takeSeq(), payload: payload)
+        fileTransferOutcome = nil
+        fileTransfer = FileTransfer(id: id, bytes: prepared.bytes, crc: prepared.crc, chunkSize: chunkSize, frame: frame)
+        try sendFileFrame(frame)
+        return true
+    }
+
+    func cancelFileTransfer() throws {
+        guard let transfer = fileTransfer else { return }
+        finishFileTransfer(.cancelled)
+        if present { try sendFileCancel(id: transfer.id, reason: 1) }
+    }
+
     func machineStarted() {
         active = true
         pausedAtNs = nil
@@ -349,6 +407,7 @@ final class AgentService: GuestAgentLink {
         nextTimeSyncNs += delta
         pendingTimeSync?.deadlineNs += delta
         pendingClipboard?.deadlineNs += delta
+        if let deadline = fileTransfer?.deadlineNs { fileTransfer?.deadlineNs = deadline + delta }
         shutdown?.ackDeadlineNs += delta
         shutdown?.doneDeadlineNs += delta
         parser.shiftClock(by: delta)
@@ -372,6 +431,7 @@ final class AgentService: GuestAgentLink {
         active = false
         pausedAtNs = nil
         shutdown = nil
+        finishFileTransfer(.interrupted)
         if let reference = channel as? AgentChannelReference { try reference.close() }
     }
 
@@ -426,6 +486,7 @@ final class AgentService: GuestAgentLink {
         }
         if let pendingTimeSync { deadlines.append(pendingTimeSync.deadlineNs) }
         if let pendingClipboard { deadlines.append(pendingClipboard.deadlineNs) }
+        if let deadline = fileTransfer?.deadlineNs { deadlines.append(deadline) }
         if !outboundFrames.isEmpty { deadlines.append(timeSource.monotonicNs + 1_000_000) }
         if queuedClipboard != nil, pendingClipboard == nil, clipboardQueuedSeq == nil { deadlines.append(timeSource.monotonicNs) }
         if let shutdown {
@@ -472,6 +533,10 @@ final class AgentService: GuestAgentLink {
             if let wait = shutdown, wait.seq == frame.seq, offending == AgentFrameType.shutdownRequest.rawValue {
                 shutdown = nil
                 outcomes.append(.refused(ackStatus: 0, osError: UInt32(code)))
+            }
+            if let transfer = fileTransfer, transfer.frame.seq == frame.seq, transfer.frame.type == offending {
+                finishFileTransfer(.failed(code))
+                try sendFileCancel(id: transfer.id, reason: 3)
             }
             return
         }
@@ -521,13 +586,34 @@ final class AgentService: GuestAgentLink {
                 guard chunkSize == 0 else { return try invalid(frame, offset: 12) }
             }
             lastValidFrameNs = now
-            counters.unmatchedReplies += 1 // no FILE_OFFER (S11-25)
+            guard let transfer = fileTransfer, transfer.id == transferID, transfer.frame.seq == frame.seq,
+                  transfer.frame.type == AgentFrameType.fileOffer.rawValue else { counters.unmatchedReplies += 1; return }
+            if status != 0 { finishFileTransfer(.rejected(status)); return }
+            guard Int(chunkSize) <= transfer.chunkSize else { return try invalid(frame, offset: 12) }
+            fileTransfer?.chunkSize = Int(chunkSize)
+            try sendNextFileFrame()
         case .fileChunkAck:
             guard try expectLength(frame, 24) else { return }
             guard frame.payload.readLE(UInt16.self, at: 16) <= 3 else { return try invalid(frame, offset: 16) }
             guard try reservedZero(frame, 18..<24) else { return }
             lastValidFrameNs = now
-            counters.unmatchedReplies += 1
+            let id = frame.payload.readLE(UInt64.self, at: 0)
+            let offset = frame.payload.readLE(UInt64.self, at: 8)
+            let status = frame.payload.readLE(UInt16.self, at: 16)
+            guard let transfer = fileTransfer, transfer.id == id, transfer.frame.seq == frame.seq,
+                  transfer.frame.type == AgentFrameType.fileChunk.rawValue else { counters.unmatchedReplies += 1; return }
+            guard offset <= UInt64(transfer.bytes.count) else { return try invalid(frame, offset: 8) }
+            if status >= 2 {
+                finishFileTransfer(.failed(status))
+                if status == 2 { try sendFileCancel(id: transfer.id, reason: 3) }
+                return
+            }
+            if status == 0 {
+                let sent = Int(transfer.frame.payload.readLE(UInt32.self, at: 16))
+                guard offset == UInt64(transfer.offset + sent) else { return try invalid(frame, offset: 8) }
+            }
+            fileTransfer?.offset = Int(offset)
+            try sendNextFileFrame()
         case .fileResult:
             guard frame.payload.count >= 16 else { return try invalid(frame, offset: 0) }
             let transferID = frame.payload.readLE(UInt64.self, at: 0)
@@ -546,7 +632,10 @@ final class AgentService: GuestAgentLink {
                 }
             }
             lastValidFrameNs = now
-            counters.unmatchedReplies += 1
+            guard let transfer = fileTransfer, transfer.id == transferID, transfer.frame.seq == frame.seq,
+                  transfer.frame.type == AgentFrameType.fileDone.rawValue else { counters.unmatchedReplies += 1; return }
+            if status == 0 { finishFileTransfer(.saved(String(decoding: frame.payload[16...], as: UTF8.self))) }
+            else { finishFileTransfer(.failed(status)) }
         case .fileCancel:
             // A FILE_CANCEL with an unknown transfer_id is ignored (section 5.6); no transfer exists before S11-25.
             guard try expectLength(frame, 16) else { return }
@@ -554,6 +643,7 @@ final class AgentService: GuestAgentLink {
             guard (1...3).contains(reason) else { return try invalid(frame, offset: 8) }
             guard try reservedZero(frame, 10..<16) else { return }
             lastValidFrameNs = now
+            if fileTransfer?.id == frame.payload.readLE(UInt64.self, at: 0) { finishFileTransfer(.cancelled) }
         case .error, .capabilities, .timeSync, .shutdownRequest, .fileOffer, .fileChunk, .fileDone:
             break // handled above (ERROR) or refused by direction
         }
@@ -572,6 +662,7 @@ final class AgentService: GuestAgentLink {
         // flight is interrupted, and a pending SHUTDOWN is not confirmed: its request is sent again to the new agent (with the
         // full host_timeout_ms; the wait still ends at the deadline counted from the first send).
         resetClipboardSession()
+        finishFileTransfer(.interrupted)
         pendingTimeSync = nil
         if var wait = shutdown {
             wait.acked = false
@@ -721,6 +812,54 @@ final class AgentService: GuestAgentLink {
         try send(response)
     }
 
+    private func sendFileFrame(_ frame: AgentFrame) throws {
+        try enqueue(frame)
+        outboundFrames[outboundFrames.count - 1].fileSequence = frame.seq
+        try flushOutbound(now: timeSource.monotonicNs)
+    }
+
+    private func sendNextFileFrame() throws {
+        guard var transfer = fileTransfer else { return }
+        var payload: [UInt8] = []
+        payload.appendLE(transfer.id)
+        let type: AgentFrameType
+        if transfer.offset == transfer.bytes.count {
+            type = .fileDone
+            payload.appendLE(UInt64(transfer.bytes.count)); payload.appendLE(transfer.crc); payload.appendLE(UInt32(0))
+        } else {
+            type = .fileChunk
+            let end = min(transfer.offset + transfer.chunkSize, transfer.bytes.count)
+            payload.appendLE(UInt64(transfer.offset)); payload.appendLE(UInt32(end - transfer.offset))
+            payload += transfer.bytes[transfer.offset..<end]
+        }
+        let frame = AgentFrame(type: type, seq: takeSeq(), payload: payload)
+        transfer.frame = frame; transfer.sends = 1; transfer.deadlineNs = nil
+        fileTransfer = transfer
+        try sendFileFrame(frame)
+    }
+
+    private func sendFileCancel(id: UInt64, reason: UInt16) throws {
+        var payload: [UInt8] = []
+        payload.appendLE(id); payload.appendLE(reason); payload += [UInt8](repeating: 0, count: 6)
+        let frame = AgentFrame(type: .fileCancel, seq: takeSeq(), payload: payload)
+        if pausedAtNs != nil { try enqueue(frame) } else { try send(frame) }
+    }
+
+    private func finishFileTransfer(_ outcome: FileTransferOutcome) {
+        guard fileTransfer != nil else { return }
+        fileTransfer = nil
+        fileTransferOutcome = outcome
+        var retained: [OutboundFrame] = []
+        for var frame in outboundFrames {
+            if frame.fileSequence != nil {
+                if frame.offset == 0 { outboundBytes -= frame.bytes.count; continue }
+                frame.fileSequence = nil
+            }
+            retained.append(frame)
+        }
+        outboundFrames = retained
+    }
+
     // MARK: timers
 
     private func runTimers(now: UInt64) throws {
@@ -731,9 +870,20 @@ final class AgentService: GuestAgentLink {
             capabilityEventRevision &+= 1
             pendingTimeSync = nil
             resetClipboardSession()
+            finishFileTransfer(.interrupted)
             agentMaxPayload = UInt32(AgentProtocol.preHelloMaxPayload)
             parser.receiveLimit = AgentProtocol.preHelloMaxPayload
             counters.agentLost += 1
+        }
+        if let transfer = fileTransfer, let deadline = transfer.deadlineNs, now >= deadline {
+            if transfer.sends < 3 {
+                fileTransfer?.sends += 1
+                fileTransfer?.deadlineNs = nil
+                try sendFileFrame(transfer.frame)
+            } else {
+                finishFileTransfer(.timedOut)
+                if present { try sendFileCancel(id: transfer.id, reason: 2) }
+            }
         }
         if let pending = pendingTimeSync, now >= pending.deadlineNs {
             pendingTimeSync = nil
@@ -835,6 +985,9 @@ final class AgentService: GuestAgentLink {
                 lastGuestClipboard = nil
                 pendingClipboard = PendingClipboard(seq: seq, value: value, deadlineNs: now + Self.replyTimeoutNs)
                 counters.clipboardSetsSent += 1
+            }
+            if let seq = frame.fileSequence, fileTransfer?.frame.seq == seq {
+                fileTransfer?.deadlineNs = now + Self.replyTimeoutNs
             }
             if let change = frame.clipboardChangeAfterWrite {
                 counters.clipboardChangesAccepted += 1
@@ -1174,5 +1327,11 @@ final class TestAgentChannel: AgentByteChannel {
         Darwin.close(fd)
         guestSideOpen = false
         pendingToSocket.removeAll()
+    }
+}
+
+private extension Array where Element == UInt8 {
+    mutating func appendLE<T: FixedWidthInteger>(_ value: T) {
+        Swift.withUnsafeBytes(of: value.littleEndian) { append(contentsOf: $0) }
     }
 }
