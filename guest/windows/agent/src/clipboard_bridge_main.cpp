@@ -1,4 +1,5 @@
 #include "clipboard_pipe_v1.hpp"
+#include "clipboard_bridge_state.hpp"
 #include "win32_clipboard.h"
 #include "win32_clipboard_pipe_client.h"
 
@@ -33,13 +34,7 @@ struct Shared {
     bool snapshot = false;
     bool changed = false;
     std::string latest;
-    bool set_pending = false;
-    bool set_inflight = false;
-    bool set_done = false;
-    std::uint32_t set_seq = 0, set_generation = 0;
-    std::uint32_t done_seq = 0, done_generation = 0;
-    std::uint16_t set_status = 0;
-    std::string set_text;
+    clipboard_bridge::SetState set;
 };
 
 struct Lock {
@@ -79,34 +74,29 @@ struct Ui {
 
     void work() {
         std::uint64_t epoch;
-        std::uint32_t seq = 0, generation = 0;
+        clipboard_bridge::Token token{};
         std::string set_text;
         {
             Lock lock(shared);
             if (!shared.active) return;
             epoch = shared.epoch;
-            if (shared.set_pending && !shared.set_inflight && !shared.set_done) {
-                shared.set_pending = false;
-                shared.set_inflight = true;
-                seq = shared.set_seq;
-                generation = shared.set_generation;
-                set_text = std::move(shared.set_text);
-            }
+            shared.set.begin(GetTickCount64(), token, set_text);
         }
-        if (seq) {
+        if (token.seq) {
             {
                 Lock lock(shared);
                 if (!shared.active || shared.epoch != epoch ||
+                    !shared.set.can_write(GetTickCount64(), token) ||
                     WaitForSingleObject(shared.stop, 0) != WAIT_TIMEOUT) return;
             }
             const auto result = clipboard.write(set_text);
             Lock lock(shared);
             if (!shared.active || shared.epoch != epoch) return;
-            shared.set_inflight = false;
-            shared.set_status = result == open_desktop::Win32Clipboard::Result::ok ? 0 :
+            const std::uint16_t status = result == open_desktop::Win32Clipboard::Result::ok ? 0 :
                 result == open_desktop::Win32Clipboard::Result::too_large ? 2 :
                 result == open_desktop::Win32Clipboard::Result::invalid_text ? 3 : 4;
-            if (shared.set_status == 0) {
+            if (!shared.set.finish(GetTickCount64(), token, status)) return;
+            if (status == 0) {
                 shared.changed = false;
                 shared.latest.clear();
                 ++shared.change_revision;
@@ -114,9 +104,6 @@ struct Ui {
                 echo_epoch = epoch;
                 echo_text = std::move(set_text);
             }
-            shared.done_seq = seq;
-            shared.done_generation = generation;
-            shared.set_done = true;
             SetEvent(shared.wake);
         }
         std::uint64_t revision;
@@ -148,10 +135,9 @@ void reset(Shared& shared) {
     Lock lock(shared);
     ++shared.epoch;
     shared.active = false;
-    shared.snapshot = shared.changed = shared.set_pending = shared.set_done = false;
-    shared.set_inflight = false;
+    shared.snapshot = shared.changed = false;
+    shared.set.reset();
     shared.latest.clear();
-    shared.set_text.clear();
 }
 
 bool run_session(Shared& shared, Client& client) {
@@ -167,11 +153,18 @@ bool run_session(Shared& shared, Client& client) {
     std::uint32_t sequence = 2, generation = 1;
     const auto budget = [&]() -> DWORD {
         const ULONGLONG now = GetTickCount64();
-        const ULONGLONG deadline = !established ? ready_deadline : (pending ? changed_deadline : 0);
-        if (!deadline) return io_timeout;
-        if (now >= deadline) return 0;
-        const ULONGLONG remaining = deadline - now;
-        return remaining < io_timeout ? static_cast<DWORD>(remaining) : io_timeout;
+        Lock lock(shared);
+        const auto remaining = clipboard_bridge::budget(now, io_timeout,
+            !established ? ready_deadline : 0, pending ? changed_deadline : 0,
+            shared.set.phase != clipboard_bridge::SetState::Phase::idle ? shared.set.deadline : 0);
+        if (!remaining && established) {
+            ++shared.epoch;
+            shared.active = false;
+            shared.snapshot = shared.changed = false;
+            shared.latest.clear();
+            shared.set.reset();
+        }
+        return static_cast<DWORD>(remaining);
     };
     while (WaitForSingleObject(shared.stop, 0) == WAIT_TIMEOUT) {
         if (!budget()) return false;
@@ -196,24 +189,21 @@ bool run_session(Shared& shared, Client& client) {
             } else if (record.type == Type::changed_ack) {
                 pending = false;
             } else if (record.type == Type::set) {
-                if (result.outcome != clipboard_pipe_v1::Outcome::valid) {
-                    Record ack{};
-                    ack.type = Type::set_ack;
-                    ack.seq = record.seq;
-                    ack.generation = record.generation;
-                    ack.status = result.outcome == clipboard_pipe_v1::Outcome::too_large ? 2 : 3;
-                    const DWORD timeout = budget();
-                    if (!timeout || client.write(shared.stop, timeout, ack).status != Client::Status::ok) return false;
-                } else {
-                    {
-                        Lock lock(shared);
-                        shared.set_seq = record.seq;
-                        shared.set_generation = record.generation;
-                        shared.set_text.assign(reinterpret_cast<const char*>(record.text.data()), record.text.size());
-                        shared.set_pending = true;
+                {
+                    Lock lock(shared);
+                    std::string text;
+                    if (result.outcome == clipboard_pipe_v1::Outcome::valid)
+                        text.assign(reinterpret_cast<const char*>(record.text.data()), record.text.size());
+                    if (!shared.set.accept(GetTickCount64(), record.seq, record.generation, std::move(text))) return false;
+                    if (result.outcome != clipboard_pipe_v1::Outcome::valid) {
+                        clipboard_bridge::Token token{};
+                        std::string unused;
+                        if (!shared.set.begin(GetTickCount64(), token, unused) ||
+                            !shared.set.finish(GetTickCount64(), token,
+                                result.outcome == clipboard_pipe_v1::Outcome::too_large ? 2 : 3)) return false;
                     }
-                    if (!post_ui(shared)) return false;
                 }
+                if (!post_ui(shared)) return false;
             } else return false;
         }
         if (established) {
@@ -221,13 +211,12 @@ bool run_session(Shared& shared, Client& client) {
             std::string text;
             {
                 Lock lock(shared);
-                if (shared.set_done) {
+                if (shared.set.phase == clipboard_bridge::SetState::Phase::done) {
                     outgoing.type = Type::set_ack;
-                    outgoing.seq = shared.done_seq;
-                    outgoing.generation = shared.done_generation;
-                    outgoing.status = shared.set_status;
-                    shared.set_done = false;
-                } else if (!pending && !shared.set_pending && !shared.set_inflight && shared.changed) {
+                    outgoing.seq = shared.set.seq;
+                    outgoing.generation = shared.set.generation;
+                    outgoing.status = shared.set.status;
+                } else if (!pending && shared.set.phase == clipboard_bridge::SetState::Phase::idle && shared.changed) {
                     outgoing.type = Type::changed;
                     outgoing.seq = sequence;
                     outgoing.generation = generation;
@@ -245,6 +234,11 @@ bool run_session(Shared& shared, Client& client) {
                 }
                 const DWORD timeout = budget();
                 if (!timeout || client.write(shared.stop, timeout, outgoing).status != Client::Status::ok) return false;
+                if (outgoing.type == Type::set_ack) {
+                    Lock lock(shared);
+                    const clipboard_bridge::Token token{shared.set.epoch, outgoing.seq, outgoing.generation};
+                    if (!shared.set.acknowledge(GetTickCount64(), token)) return false;
+                }
             }
         }
         HANDLE events[] = {shared.stop, shared.wake};
@@ -262,8 +256,8 @@ DWORD WINAPI pipe_worker(void* context) {
     while (WaitForSingleObject(shared.stop, 0) == WAIT_TIMEOUT) {
         if (client.connect(shared.stop, io_timeout).status == Client::Status::ok)
             run_session(shared, client);
-        client.close();
         reset(shared);
+        client.close();
         if (WaitForSingleObject(shared.stop, 500) != WAIT_TIMEOUT) break;
     }
     return 0;

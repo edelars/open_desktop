@@ -28,10 +28,12 @@ public:
 
     // timeout_ms must be finite and nonzero. It bounds requested waits, not SCM calls.
     Result connect(HANDLE stop_event, DWORD timeout_ms);
+    // On read, readiness, or write error the caller must invalidate its session
+    // before close(); no further operation is valid until a new connection.
     // decoded.record.text refers into storage and remains valid until it changes.
     Result read(HANDLE stop_event, DWORD timeout_ms, std::vector<std::uint8_t>& storage,
                 clipboard_pipe_v1::Decoded& decoded);
-    // Nonblocking readiness check; an oversized or broken pipe is closed.
+    // Nonblocking readiness check; reports oversized or broken pipes as errors.
     Result has_message(bool& available);
     Result write(HANDLE stop_event, DWORD timeout_ms, const clipboard_pipe_v1::Record& record);
     void close();

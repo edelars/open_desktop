@@ -196,7 +196,7 @@ Win32ClipboardPipeClient::Result Win32ClipboardPipeClient::read(
             result = {Status::protocol_error, ERROR_INVALID_DATA, decoded.outcome};
         else result.outcome = decoded.outcome;
     }
-    if (result.status != Status::ok) { close(); storage.clear(); decoded = {}; }
+    if (result.status != Status::ok) { storage.clear(); decoded = {}; }
     return result;
 }
 
@@ -205,7 +205,6 @@ Win32ClipboardPipeClient::Result Win32ClipboardPipeClient::has_message(bool& ava
     if (!context_ || context_->pipe == INVALID_HANDLE_VALUE) return {Status::transport_error, ERROR_INVALID_HANDLE};
     const DWORD error = context_->read_ahead.poll(context_->pipe, available);
     if (error != ERROR_SUCCESS) {
-        close();
         if (error == ERROR_MORE_DATA) return {Status::protocol_error, error};
         return {Status::transport_error, error};
     }
@@ -216,10 +215,7 @@ Win32ClipboardPipeClient::Result Win32ClipboardPipeClient::write(
     HANDLE stop, DWORD timeout, const clipboard_pipe_v1::Record& record) {
     auto bytes = clipboard_pipe_v1::encode(record, clipboard_pipe_v1::Side::bridge);
     if (bytes.empty() || !session_.observe(record, clipboard_pipe_v1::Side::bridge)) {
-        close();
         return {Status::protocol_error, ERROR_INVALID_DATA};
     }
-    Result result = transfer(stop, timeout, bytes.data(), static_cast<DWORD>(bytes.size()));
-    if (result.status != Status::ok) close();
-    return result;
+    return transfer(stop, timeout, bytes.data(), static_cast<DWORD>(bytes.size()));
 }
