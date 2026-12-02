@@ -585,6 +585,8 @@ Focused `cargo test -p od-host --lib --offline shared_folders::tests` — 35 pas
 
 Windows service shell `guest/windows/agent/src/service_main.cpp` связывает SCM own-process службу с COM2, parser и `AgentSession`: bounded serial read/write, `HELLO`, лимит 1 024 до CAPS, T_BYTE, periodic tick, диагностические счётчики, `SHUTDOWN_DONE` после `SERVICE_CONTROL_SHUTDOWN` при принятом host-запросе. Первое независимое Sol/high review нашло восемь дефектов/пропусков (включая compile capture, гонку STOP/SHUTDOWN, T_BYTE и порядок cleanup); после исправлений второе review нашло один guard для ошибки записи в timeout callback; targeted re-review — PASS. Strict MinGW-w64 C++20 `-Wall -Wextra -Werror -pedantic -municode` собрал и слинковал `service_main.cpp`, `agent_session.cpp`, `odag_v1.cpp`, `win32_platform.cpp` в x86-64 PE32+ без ошибок (линковка `-ladvapi32 -luser32`). Это cross-build, не запуск службы. Сейчас COM2 открывается одной попыткой при старте; поведение при позднем обнаружении порта не проверено. `OutputDebugStringW` не даёт сохраняемого журнала агента ([ISSUE-730](../KNOWN_ISSUES.md#issue-730-s11-27-agent-log)); Windows Event Log integration остаётся следующим срезом.
 
+Изолированный `win32_event_log.h/.cpp` предоставляет RAII `RegisterEventSourceW`/`ReportEventW`/`DeregisterEventSource`, ограничивает сообщение 384 UTF-16 code units, возвращает Win32 status/error и не принимает бинарный payload. Независимое Sol/high code review — PASS, strict MinGW-w64 compile с conversion warnings как errors — PASS. Сервис пока не вызывает модуль; event source registration и чтение Windows Application log не проверены, поэтому ISSUE-730 остаётся открытой.
+
 ### S11-28. Гостевой агент Linux
 
 _Не начата. Раздел заполняется вместе с задачей._

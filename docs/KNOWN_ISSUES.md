@@ -17,7 +17,7 @@
 
 - **Дата обнаружения:** 2026-12-02, independent review Windows service shell.
 - **Компонент:** `guest/windows/agent/src/service_main.cpp`; проверка S11-27.
-- **Статус:** открыта, в работе.
+- **Статус:** открыта, в работе. Изолированный `win32_event_log` прошёл Sol/high code review и strict MinGW-w64 cross-compile, но ещё не подключён к службе.
 - **Основание и последствия:** текущий service shell отправляет агрегатные счётчики и коды ошибок через `OutputDebugStringW`. Этот канал требует подключённого отладчика/сборщика и не даёт сохраняемого журнала службы, необходимого для проверки S11-27 в гостевой Windows. Payload буфера обмена и содержимое файлов не выводятся. Strict MinGW-w64 cross-link службы прошёл, но запуск в Windows и чтение журнала отложены владельцем.
 - **Следующий шаг:** подключить reviewed `win32_event_log` к service shell, писать ограниченные metadata-only события в Windows Application Event Log, затем проверить запись/чтение журнала в госте. Отсутствие event source registration должно иметь явный fallback/диагностику; при решении обновить запись и отчёт S11-27.
 
