@@ -13,13 +13,13 @@
 ## Записи
 
 <a id="issue-730-s11-27-agent-log"></a>
-### ISSUE-730 — S11-27: служба Windows пока не пишет сохраняемый журнал агента
+### ISSUE-730 — S11-27: запись журнала службы Windows не проверена в госте
 
 - **Дата обнаружения:** 2026-12-02, independent review Windows service shell.
 - **Компонент:** `guest/windows/agent/src/service_main.cpp`; проверка S11-27.
-- **Статус:** открыта, в работе. Изолированный `win32_event_log` прошёл Sol/high code review и strict MinGW-w64 cross-compile, но ещё не подключён к службе.
-- **Основание и последствия:** текущий service shell отправляет агрегатные счётчики и коды ошибок через `OutputDebugStringW`. Этот канал требует подключённого отладчика/сборщика и не даёт сохраняемого журнала службы, необходимого для проверки S11-27 в гостевой Windows. Payload буфера обмена и содержимое файлов не выводятся. Strict MinGW-w64 cross-link службы прошёл, но запуск в Windows и чтение журнала отложены владельцем.
-- **Следующий шаг:** подключить reviewed `win32_event_log` к service shell, писать ограниченные metadata-only события в Windows Application Event Log, затем проверить запись/чтение журнала в госте. Отсутствие event source registration должно иметь явный fallback/диагностику; при решении обновить запись и отчёт S11-27.
+- **Статус:** открыта. `win32_event_log` подключён к службе после Sol/high re-review и strict MinGW-w64 cross-link; Windows runtime ещё не проверен.
+- **Основание и последствия:** служба теперь пишет metadata-only события в Windows Application Event Log и использует `OutputDebugStringW` при отказе записи. Порядок final log до `SERVICE_STOPPED` подтверждён ревью, но cross-build не доказывает сохраняемую запись или её чтение на гостевой Windows. Payload буфера обмена и содержимое файлов не выводятся.
+- **Следующий шаг:** зарегистрировать event source при установке службы и проверить запись/чтение журнала в госте, включая fallback при недоступном Event Log. Гостевая проверка отложена владельцем; после неё обновить [отчёт S11-27](reports/STAGE_11_REPORT.md#s11-27-гостевой-агент-windows) и статус проблемы.
 
 <a id="issue-723-s11-06-missing-bundle-delete"></a>
 ### ISSUE-723 — S11-06: выбранная строка не удаляется после внешнего исчезновения bundle
