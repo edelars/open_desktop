@@ -144,12 +144,37 @@ private func fixturePause(_ marker: UInt8) {
         fixture_source = root / "ToolsBundleVerifier.swift"
         fixture_source.write_text(source)
         env = dict(os.environ, CLANG_MODULE_CACHE_PATH=str(root / "cache"))
-        run("xcrun", "swiftc", "-num-threads", "1", "-I", module,
-            ROOT / "apps/vmhost/Sources/ToolsCatalog.swift", fixture_source,
-            ROOT / "tools/build/tools_trust_fixture.swift", obj, ROOT / "target/debug/examples/libtools_trust_snapshot_fixture.a", "-Xlinker", "-sectcreate", "-Xlinker", "__TEXT",
-            "-Xlinker", "__od_catalog", "-Xlinker", pin, "-framework", "AudioToolbox", "-o", helper, env=env)
-        shutil.copy2(helper, contents / "MacOS" / "Fixture")
-        run("codesign", "--force", "--sign", "-", "--identifier", "org.opendesktop.fixture.helper", helper)
+        def build_signed(catalog_bytes):
+            catalog_path.write_bytes(catalog_bytes)
+            pin.write_bytes(hashlib.sha256(catalog_bytes).digest())
+            run("xcrun", "swiftc", "-num-threads", "1", "-I", module,
+                ROOT / "apps/vmhost/Sources/ToolsCatalog.swift", fixture_source,
+                ROOT / "tools/build/tools_trust_fixture.swift", obj, ROOT / "target/debug/examples/libtools_trust_snapshot_fixture.a", "-Xlinker", "-sectcreate", "-Xlinker", "__TEXT",
+                "-Xlinker", "__od_catalog", "-Xlinker", pin, "-framework", "AudioToolbox", "-o", helper, env=env)
+            shutil.copy2(helper, contents / "MacOS" / "Fixture")
+            run("codesign", "--force", "--sign", "-", "--identifier", "org.opendesktop.fixture.helper", helper)
+            run("codesign", "--force", "--sign", "-", app)
+
+        def encode(value):
+            return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
+
+        wrong_size = json.loads(data)
+        wrong_size["image"]["size"] += 512
+        build_signed(encode(wrong_size))
+        run(helper, expect=1, error="capture(6)")
+        wrong_file = json.loads(data)
+        wrong_file["files"][0]["sha256"] = "00" * 32
+        build_signed(encode(wrong_file))
+        run(helper, expect=1, error="capture(5)")
+        print("PASS: authenticated wrong image size and file hash rejected before attach")
+        build_signed(data)
+        run(helper, env=dict(env, FIXTURE_SNAPSHOT_MODE="descriptors"))
+        print("PASS: writable and directory descriptors rejected; sought read-only descriptor captured from zero")
+        run(helper, env=dict(env, FIXTURE_SNAPSHOT_MODE="mutation"))
+        print("PASS: owned snapshot survives pathname replacement and inode mutation; write denied and flush succeeds")
+        (resource / "tools.raw").unlink()
+        (resource / "old.raw").unlink()
+        shutil.copyfile(image, resource / "tools.raw")
         run("codesign", "--force", "--sign", "-", app)
         result = run(helper)
         assert result.stdout.strip() == "verified 1.0", result.stdout

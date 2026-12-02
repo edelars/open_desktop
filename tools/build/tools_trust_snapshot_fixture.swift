@@ -20,10 +20,23 @@ private func fixtureSnapshot(_ releaseFD: Int32, _ catalog: ToolsCatalog) throws
         }
     }
     let hashes = decode(catalog.image.sha256) + catalog.files.flatMap { decode($0.sha256) }
-    var snapshot: OpaquePointer?
-    let result = catalog.release.withCString { release in
-        hashes.withUnsafeBufferPointer { snapshotCapture(fd, catalog.image.size, release, $0.baseAddress!, &snapshot) }
+    let mode = ProcessInfo.processInfo.environment["FIXTURE_SNAPSHOT_MODE"]
+    func capture(_ input: Int32, _ output: inout OpaquePointer?) -> Int32 {
+        catalog.release.withCString { release in
+            hashes.withUnsafeBufferPointer { snapshotCapture(input, catalog.image.size, release, $0.baseAddress!, &output) }
+        }
     }
+    if mode == "descriptors" {
+        let writable = openat(releaseFD, "tools.raw", O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+        guard writable >= 0 else { throw FixtureSnapshotFailure.io }
+        defer { close(writable) }
+        var denied: OpaquePointer?
+        guard capture(writable, &denied) == 2, denied == nil,
+              capture(releaseFD, &denied) == 3, denied == nil,
+              lseek(fd, 512, SEEK_SET) == 512 else { throw FixtureSnapshotFailure.probe }
+    }
+    var snapshot: OpaquePointer?
+    let result = capture(fd, &snapshot)
     if result == 4 { throw FixtureSnapshotFailure.image_hash_mismatch }
     guard result == 0, let snapshot else { throw FixtureSnapshotFailure.capture(result) }
     var owned = true
@@ -31,6 +44,18 @@ private func fixtureSnapshot(_ releaseFD: Int32, _ catalog: ToolsCatalog) throws
     var bytes = [UInt8](repeating: 0, count: Int(catalog.image.size))
     let n = bytes.withUnsafeMutableBytes { pread(fd, $0.baseAddress!, $0.count, 0) }
     guard n == bytes.count else { throw FixtureSnapshotFailure.io }
+    if mode == "mutation" {
+        let writable = openat(releaseFD, "tools.raw", O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+        guard writable >= 0 else { throw FixtureSnapshotFailure.io }
+        defer { close(writable) }
+        guard renameat(releaseFD, "tools.raw", releaseFD, "old.raw") == 0 else { throw FixtureSnapshotFailure.io }
+        let replacement = openat(releaseFD, "tools.raw", O_WRONLY | O_CREAT | O_EXCL, 0o600)
+        guard replacement >= 0 else { throw FixtureSnapshotFailure.io }
+        var changed: UInt8 = bytes[0] ^ 0xff
+        let wroteReplacement = write(replacement, &changed, 1)
+        close(replacement)
+        guard wroteReplacement == 1, pwrite(writable, &changed, 1, 0) == 1 else { throw FixtureSnapshotFailure.io }
+    }
     guard bytes.withUnsafeBufferPointer({ snapshotProbe(snapshot, $0.baseAddress!, $0.count) }) == 0 else { throw FixtureSnapshotFailure.probe }
     owned = false
     guard snapshotAttach(snapshot) == 0 else { throw FixtureSnapshotFailure.attach }
