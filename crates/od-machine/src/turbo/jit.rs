@@ -151,7 +151,8 @@ fn size_bytes(size: OperandSize) -> u32 {
 fn plan(insn: &Instruction) -> Option<Plan> {
     // S7-32 W3: an operand stamped with the FS/GS segment needs a base the templates do not add.
     // Only an FS/GS prefix can stamp one, so the walk of the operation runs for those alone.
-    if matches!(insn.prefixes.segment, Some(0x64 | 0x65))
+    if !matches!(insn.operation, Operation::Mov { dst: Operand::Register(_), src: Operand::Memory(m) } if m.size == OperandSize::Byte)
+        && matches!(insn.prefixes.segment, Some(0x64 | 0x65))
         && matches!(
             insn.operation.memory_segment(),
             od_isa::long_decode::MemorySegment::Fs | od_isa::long_decode::MemorySegment::Gs
@@ -329,10 +330,20 @@ fn plan(insn: &Instruction) -> Option<Plan> {
                 _ => None,
             }
         }
-        Operation::Mov { dst, src } if fast => {
+        Operation::Mov { dst, src }
+            if fast
+                || (insn.prefixes.group1.is_none()
+                    && matches!(insn.prefixes.segment, Some(0x64 | 0x65))
+                    && matches!((dst, src), (Operand::Register(_), Operand::Memory(m)) if m.size == OperandSize::Byte)) =>
+        {
             for operand in [dst, src] {
                 if let Operand::Memory(m) = operand {
-                    if !mem_ok(&m) {
+                    if !mem_ok(&m)
+                        && !(matches!(dst, Operand::Register(_))
+                            && matches!(src, Operand::Memory(_))
+                            && m.size == OperandSize::Byte
+                            && m.address_size == OperandSize::Qword)
+                    {
                         return None;
                     }
                 }
@@ -821,7 +832,12 @@ fn plan(insn: &Instruction) -> Option<Plan> {
         {
             p(Role::Straight, F_CF, F_ALL & !F_CF, true)
         }
-        Operation::MovGsLoadD { src, .. } | Operation::MovGsLoadQ { src, .. }
+        Operation::MovFsLoad { src, .. }
+        | Operation::MovGsLoad { src, .. }
+        | Operation::MovFsLoadD { src, .. }
+        | Operation::MovFsLoadQ { src, .. }
+        | Operation::MovGsLoadD { src, .. }
+        | Operation::MovGsLoadQ { src, .. }
             if insn.prefixes.group1.is_none() && mem_ok(&src) =>
         {
             p(Role::Straight, 0, 0, true)
@@ -1566,6 +1582,7 @@ struct Ctx<'e> {
     engine: &'e TurboEngine,
     memory_order: super::MemoryOrder,
     gpr: u32,
+    fs_base: u32,
     gs_base: u32,
     slow: Vec<SlowStub>,
     exits: Vec<(Label, u64, usize, Defined)>,
@@ -1727,6 +1744,20 @@ impl<'e> Ctx<'e> {
         }
     }
 
+    fn segmented_address(
+        &mut self,
+        mem: &MemoryOperand,
+        segment: od_isa::long_decode::MemorySegment,
+    ) {
+        self.address(mem, false);
+        let base = match segment {
+            od_isa::long_decode::MemorySegment::Fs => self.fs_base,
+            od_isa::long_decode::MemorySegment::Gs => self.gs_base,
+            _ => return,
+        };
+        self.asm.emit(a64::ldr_imm(8, 13, 19, base));
+        self.asm.emit(a64::add_reg(true, ADDR, ADDR, 13, LSL, 0));
+    }
     /// TLB lookup of an access of `size` bytes at ADDR; on a hit x14 holds the addend. Branches to
     /// a slow stub on a miss.
     fn tlb_check(&mut self, size: u32, write: bool, slow: Label) {
@@ -3465,7 +3496,7 @@ impl<'e> Ctx<'e> {
                         self.store_reg(T0, d, true);
                     }
                     (Operand::Register(d), Operand::Memory(mem)) => {
-                        self.address(&mem, false);
+                        self.segmented_address(&mem, mem.segment);
                         let end = MmioRest::Load(d);
                         self.load_mem_with(size_bytes(mem.size), T0, &[], Some(end));
                         self.load_end(end);
@@ -4341,8 +4372,23 @@ impl<'e> Ctx<'e> {
                 }
                 true
             }
-            Operation::MovGsLoadD { dst, src } | Operation::MovGsLoadQ { dst, src } => {
-                self.address(&src, true);
+            Operation::MovFsLoad { dst, src }
+            | Operation::MovFsLoadD { dst, src }
+            | Operation::MovFsLoadQ { dst, src }
+            | Operation::MovGsLoad { dst, src }
+            | Operation::MovGsLoadD { dst, src }
+            | Operation::MovGsLoadQ { dst, src } => {
+                let segment = if matches!(
+                    insn.operation,
+                    Operation::MovFsLoad { .. }
+                        | Operation::MovFsLoadD { .. }
+                        | Operation::MovFsLoadQ { .. }
+                ) {
+                    od_isa::long_decode::MemorySegment::Fs
+                } else {
+                    od_isa::long_decode::MemorySegment::Gs
+                };
+                self.segmented_address(&src, segment);
                 self.load_mem(size_bytes(src.size), T0, &[]);
                 self.store_reg(T0, dst, true);
                 true
@@ -4797,6 +4843,7 @@ pub(crate) fn compile_limited(
         engine: &*engine,
         memory_order: engine.memory_order,
         gpr: offsets.gpr,
+        fs_base: offsets.fs_base,
         gs_base: offsets.gs_base,
         slow: Vec::new(),
         exits: Vec::new(),

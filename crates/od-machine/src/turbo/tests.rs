@@ -9305,3 +9305,266 @@ fn two_way_lookup_leaf_remap_and_cr3() {
         assert_eq!(machine.state.gpr[RAX as usize], 7);
     }
 }
+
+#[test]
+fn j2d_segment_loads_use_live_base_in_generated_code() {
+    let cases: &[(&str, &[u8], bool)] = &[
+        ("gs byte", &[0x65, 0x8a, 0x1c, 0x25, 0, 0, 0, 0], true),
+        ("fs byte", &[0x64, 0x8a, 0x1c, 0x25, 0, 0, 0, 0], true),
+        ("gs exact", &[0x65, 0x48, 0x8b, 0x00], true),
+        ("fs exact", &[0x64, 0x48, 0x8b, 0x00], true),
+        ("gs qword", &[0x65, 0x48, 0x8b, 0x02], false),
+        ("fs qword", &[0x64, 0x48, 0x8b, 0x02], false),
+        ("gs dword", &[0x65, 0x8b, 0x02], false),
+        ("fs dword", &[0x64, 0x8b, 0x02], false),
+    ];
+    for &(name, code, user_allowed) in cases {
+        for user in [false, true] {
+            if user && !user_allowed {
+                continue;
+            }
+            let prepare = |machine: &mut Machine| {
+                machine.code(CODE, code);
+                machine.state.fs_base = GS_BASE;
+                machine.state.gs_base = GS_BASE;
+                machine.state.gpr[Register::Rax as usize] = 0;
+                machine.state.gpr[Register::Rdx as usize] = 0;
+            };
+            let between = |machine: &mut Machine, call: usize| {
+                machine.state.rip = CODE;
+                machine.state.fs_base = GS_BASE + (call as u64 % 2) * 0x1000;
+                machine.state.gs_base = GS_BASE + (call as u64 % 2) * 0x1000;
+                machine.state.gpr[Register::Rax as usize] = 0;
+            };
+            let case = Case::new(format!("{name}, user={user}"), 7, &prepare)
+                .program(code)
+                .budget(1)
+                .calls(4)
+                .between(&between)
+                .fresh();
+            let out = if user {
+                case.user().check()
+            } else {
+                case.check()
+            };
+            assert_eq!(out.retired, 4, "{name} {user}");
+            assert_eq!(out.state.rip, CODE + code.len() as u64, "{name} {user}");
+            for base in [GS_BASE, GS_BASE + 0x1000] {
+                let entry = get_qword(&out.turbo.bus, PT_A + (base >> 12) * 8);
+                assert_eq!(entry & 0x60, 0x20, "{name} {user}: A/D at {base:#x}");
+            }
+            assert_eq!(out.stats.retired, 4, "{name} {user}: {:?}", out.stats);
+            assert_eq!(out.stats.general_steps, 0, "{name} {user}: {:?}", out.stats);
+            assert_eq!(
+                out.stats.compiled_blocks, 1,
+                "{name} {user}: {:?}",
+                out.stats
+            );
+            if user {
+                assert_eq!(out.stats.cpl3_retired, 4, "{name}: {:?}", out.stats);
+            }
+        }
+    }
+}
+
+#[test]
+fn j2d_segment_load_faults_match_the_general_step() {
+    let code = [0x65, 0x48, 0x8b, 0x00]; // mov rax, gs:[rax]
+    for user in [false, true] {
+        for (name, base) in [
+            ("noncanonical", 0x0000_8000_0000_0000),
+            ("unmapped", UNMAPPED),
+            ("cross-page", READ_ONLY + 0xffc),
+            ("cross-page-fault", DATA + DATA_PAGES * 0x1000 - 4),
+            ("supervisor", SUPERVISOR),
+        ] {
+            let prepare = |machine: &mut Machine| {
+                machine.code(CODE, &code);
+                machine.state.gs_base = base;
+                machine.state.gpr[Register::Rax as usize] = 0;
+            };
+            let case = Case::new(format!("{name}, user={user}"), 1, &prepare)
+                .program(&code)
+                .budget(1)
+                .calls(1)
+                .fresh();
+            let out = if user {
+                case.user().check()
+            } else {
+                case.check()
+            };
+            assert!(
+                out.stats.compiled_instructions > 0,
+                "{name}: {:?}",
+                out.stats
+            );
+            if name == "noncanonical"
+                || name == "unmapped"
+                || name == "cross-page-fault"
+                || (name == "supervisor" && user)
+            {
+                assert_eq!(
+                    out.state.gpr[Register::Rax as usize],
+                    0,
+                    "{name}, user={user}"
+                );
+                if user {
+                    assert_eq!(out.report.delivered.0, 1, "{name}");
+                    assert_eq!(
+                        out.report.delivered.1,
+                        u64::from(name != "noncanonical"),
+                        "{name}"
+                    );
+                    assert_eq!(
+                        out.report.delivered.2,
+                        u64::from(name == "noncanonical"),
+                        "{name}"
+                    );
+                    assert_eq!(out.report.cpl3_retired, 0, "{name}");
+                    assert_eq!(
+                        get_qword(&out.turbo.bus, out.state.gpr[Register::Rsp as usize] + 8),
+                        CODE,
+                        "{name}: saved RIP"
+                    );
+                } else {
+                    assert_eq!(out.retired, 0, "{name}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn j2d_alignment_check_keeps_user_load_on_general_path() {
+    let code = [0x65, 0x48, 0x8b, 0x00];
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &code);
+        machine.state.gs_base = GS_BASE + 1;
+        machine.state.gpr[Register::Rax as usize] = 0;
+        machine.state.cr0 = machine.state.cr0.map(|cr0| cr0 | (1 << 18));
+        machine.state.rflags |= 1 << 18;
+    };
+    let out = Case::new("user alignment check", 1, &prepare)
+        .program(&code)
+        .budget(1)
+        .calls(1)
+        .user()
+        .fresh()
+        .check();
+    assert_eq!(out.report.delivered.0, 1);
+    assert_eq!(out.report.cpl3_retired, 0);
+    assert_eq!(out.state.gpr[Register::Rax as usize], 0);
+    assert_eq!(
+        get_qword(&out.turbo.bus, out.state.gpr[Register::Rsp as usize] + 8),
+        CODE
+    );
+    assert_eq!(out.stats.cpl3_retired, 0);
+    assert!(out.stats.general_steps > 0, "{:?}", out.stats);
+}
+
+#[test]
+fn j2d_one_cached_block_reads_the_current_vcpu_base() {
+    let code = [0x65, 0x48, 0x8b, 0x00];
+    let mut reference = Machine::new(7);
+    let mut turbo = Machine::new(7);
+    reference.code(CODE, &code);
+    turbo.code(CODE, &code);
+    let mut engine = Engine::fresh(&turbo, super::MemoryOrder::Relaxed);
+    let mut reference_vcpus = [reference.state.clone(), reference.state.clone()];
+    let mut turbo_vcpus = [turbo.state.clone(), turbo.state.clone()];
+    for (vcpu, base) in [(0, GS_BASE), (1, GS_BASE + 0x1000), (0, GS_BASE)] {
+        reference.state = reference_vcpus[vcpu].clone();
+        turbo.state = turbo_vcpus[vcpu].clone();
+        for machine in [&mut reference, &mut turbo] {
+            machine.state.rip = CODE;
+            machine.state.gs_base = base;
+            machine.state.gpr[Register::Rax as usize] = 0;
+        }
+        let left = run_reference(&mut reference, 1);
+        let right = run_turbo(&mut turbo, engine.get(), 1);
+        assert_eq!(
+            difference(&reference, &turbo, &view(&left), &view(&right)),
+            None
+        );
+        carry(&mut reference, &left);
+        carry(&mut turbo, &right);
+        reference_vcpus[vcpu] = reference.state.clone();
+        turbo_vcpus[vcpu] = turbo.state.clone();
+    }
+    assert_eq!(engine.get().stats.retired, 3);
+    assert_eq!(engine.get().stats.general_steps, 0);
+    assert_eq!(engine.get().stats.compiled_blocks, 1);
+}
+
+#[test]
+fn j2d_swapgs_changes_the_base_seen_by_the_cached_load() {
+    let code = [
+        0x65, 0x48, 0x8b, 0x00, // mov rax, gs:[rax]
+        0x49, 0x89, 0xc0, // mov r8, rax
+        0x0f, 0x01, 0xf8, // swapgs
+        0x31, 0xc0, // xor eax, eax
+        0x65, 0x48, 0x8b, 0x00, // mov rax, gs:[rax]
+        0xf4,
+    ];
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &code);
+        machine.state.gs_base = GS_BASE;
+        machine.state.gpr[Register::Rax as usize] = 0;
+        machine.syscall(CODE, GS_BASE + 0x1000);
+    };
+    let out = Case::new("swapgs between gs loads", 7, &prepare)
+        .program(&code)
+        .fresh()
+        .check();
+    assert!(out.stats.retired >= 4, "{:?}", out.stats);
+    assert_ne!(
+        out.state.gpr[Register::Rax as usize],
+        out.state.gpr[Register::R8 as usize]
+    );
+}
+
+#[test]
+fn j2d_address32_stays_on_the_general_path() {
+    let code = [0x65, 0x67, 0x8a, 0x03]; // mov al, gs:[ebx], truncate before adding gs_base
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &code);
+        machine.state.gs_base = GS_BASE;
+        machine.state.gpr[Register::Rbx as usize] = 0x1_0000_0020;
+    };
+    for user in [false, true] {
+        let case = Case::new(format!("address32 user={user}"), 7, &prepare)
+            .program(&code)
+            .budget(1)
+            .calls(1)
+            .fresh();
+        let out = if user {
+            case.user().check()
+        } else {
+            case.check()
+        };
+        assert_eq!(out.retired, 1);
+        assert_eq!(out.stats.retired, 0, "{:?}", out.stats);
+        assert_eq!(out.stats.general_steps, 1, "{:?}", out.stats);
+    }
+}
+
+#[test]
+fn j2d_segment_reads_on_watched_pages_preserve_tracking() {
+    let code = [0x65, 0x48, 0x8b, 0x00];
+    for (name, base) in [("code", CODE), ("page-table", PT_WINDOW)] {
+        let prepare = |machine: &mut Machine| {
+            machine.code(CODE, &code);
+            machine.state.gs_base = base;
+            machine.state.gpr[Register::Rax as usize] = 0;
+        };
+        let out = Case::new(name, 7, &prepare)
+            .program(&code)
+            .budget(1)
+            .calls(1)
+            .fresh()
+            .check();
+        assert_eq!(out.retired, 1, "{name}");
+        assert_eq!(out.stats.retired, 1, "{name}: {:?}", out.stats);
+        assert_eq!(out.stats.general_steps, 0, "{name}: {:?}", out.stats);
+    }
+}
