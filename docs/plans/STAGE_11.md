@@ -943,4 +943,4 @@
 
 Добавлен ограниченный путь сборщика с проверкой staged raw существующим `od-image-tool`, детерминированным catalog и hash каталога в секции VMHost; подробности и границы — в [ADR-0032](../decisions/ADR-0032-tools-media-session.md#offline-packaging-slice). Это не production trust, не session attach и не гостевая проверка; S11-27 остаётся открытой.
 
-S11-27 runtime trust: process fixture проверила A→B→A для pinned catalog и необязательного static filter; raw snapshot через этот сценарий не проверен. Независимое Sol/high ревью текущего изменения — PASS после исправления двух замечаний к документации; production остаётся fail-closed; подробности — [ADR-0032](../decisions/ADR-0032-tools-media-session.md#runtime-verifier-незавершённый-подготовительный-срез).
+S11-27 runtime trust: test-only process fixture проверила A→B→A для pinned catalog и raw snapshot при включённом и выключенном static filter. Независимое Sol/high ревью нового raw boundary — PASS без P1/P2 замечаний; production остаётся fail-closed; подробности — [ADR-0032](../decisions/ADR-0032-tools-media-session.md#runtime-verifier-незавершённый-подготовительный-срез).

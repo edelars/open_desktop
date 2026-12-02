@@ -62,3 +62,8 @@ workspace = true
 name = "s8_20_nvme_file_ab"
 path = "tests/s8_20_nvme_file_ab.rs"
 required-features = ["s8-20-nvme-fixture"]
+
+[[example]]
+name = "tools_trust_snapshot_fixture"
+path = "../../tools/build/tools_trust_snapshot_fixture.rs"
+crate-type = ["staticlib"]

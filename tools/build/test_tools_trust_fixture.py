@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def run(*args, expect=0, env=None, error=None):
-    result = subprocess.run([str(a) for a in args], text=True, capture_output=True, env=env)
+    result = subprocess.run([str(a) for a in args], text=True, capture_output=True, env=env, timeout=20)
     if (result.returncode == 0) != (expect == 0):
         raise RuntimeError(f"{args}: exit {result.returncode}\n{result.stdout}\n{result.stderr}")
     if error is not None and error not in result.stderr:
@@ -78,10 +78,21 @@ def main():
         module.mkdir()
         (module / "pin.h").write_text("int vmhost_copy_catalog_pin(unsigned char out_pin[32]);\n")
         (module / "module.modulemap").write_text('module ODHostABI { header "pin.h" export * }\n')
+        names = ("OpenDesktopClipboardBridge.exe", "OpenDesktopGuestAgent.exe", "install.ps1")
+        rows = []
+        for i, name in enumerate(names):
+            payload = f"synthetic tool {i}".encode()
+            (root / f"tool{i}").write_bytes(payload)
+            rows.append({"path": "ODTOOLS/WINDOWS/X64/" + name,
+                         "source": f"tool{i}", "sha256": hashlib.sha256(payload).hexdigest()})
+        manifest = root / "manifest.json"
+        manifest.write_text(json.dumps({"version": 1, "release": "1.0", "target": "windows-x64", "files": rows}))
+        image = root / "tools.raw"
+        run(ROOT / "target/debug/od-image-tool", "make-tools-disk", manifest, image)
+        image_bytes = image.read_bytes()
         catalog = {"version": 1, "release": "1.0", "target": "windows-x64",
-                   "image": {"path": "tools.raw", "size": 512, "sha256": "a" * 64},
-                   "files": [{"path": "ODTOOLS/WINDOWS/X64/" + path, "sha256": "a" * 64}
-                             for path in ("OpenDesktopClipboardBridge.exe", "OpenDesktopGuestAgent.exe", "install.ps1")]}
+                   "image": {"path": "tools.raw", "size": len(image_bytes), "sha256": hashlib.sha256(image_bytes).hexdigest()},
+                   "files": [{"path": row["path"], "sha256": row["sha256"]} for row in rows]}
         data = (json.dumps(catalog, sort_keys=True, separators=(",", ":")) + "\n").encode()
         pin = root / "pin"
         pin.write_bytes(hashlib.sha256(data).digest())
@@ -94,6 +105,7 @@ def main():
         resource.mkdir(parents=True)
         catalog_path = resource / "catalog.json"
         catalog_path.write_bytes(data)
+        shutil.copyfile(image, resource / "tools.raw")
         other_resource = contents / "Resources" / "unrelated.txt"
         other_resource.write_text("original")
         with (contents / "Info.plist").open("wb") as output:
@@ -125,13 +137,17 @@ private func fixturePause(_ marker: UInt8) {
                                 '        fixturePause(65)\n        let contentsFD = try openDirectory(appFD, "Contents")')
         source = source.replace('        let resourcesFD = try openDirectory(contentsFD, "Resources")',
                                 '        fixturePause(66)\n        let resourcesFD = try openDirectory(contentsFD, "Resources")')
+        assert source.count("        return AuthenticatedToolsCatalog(catalog: catalog, bytes: bytes)") == 1
+        source = source.replace("        return AuthenticatedToolsCatalog(catalog: catalog, bytes: bytes)",
+                                "        try fixtureSnapshot(releaseFD, catalog)\n        return AuthenticatedToolsCatalog(catalog: catalog, bytes: bytes)")
+        source += (ROOT / "tools/build/tools_trust_snapshot_fixture.swift").read_text()
         fixture_source = root / "ToolsBundleVerifier.swift"
         fixture_source.write_text(source)
         env = dict(os.environ, CLANG_MODULE_CACHE_PATH=str(root / "cache"))
         run("xcrun", "swiftc", "-num-threads", "1", "-I", module,
             ROOT / "apps/vmhost/Sources/ToolsCatalog.swift", fixture_source,
-            ROOT / "tools/build/tools_trust_fixture.swift", obj, "-Xlinker", "-sectcreate", "-Xlinker", "__TEXT",
-            "-Xlinker", "__od_catalog", "-Xlinker", pin, "-o", helper, env=env)
+            ROOT / "tools/build/tools_trust_fixture.swift", obj, ROOT / "target/debug/examples/libtools_trust_snapshot_fixture.a", "-Xlinker", "-sectcreate", "-Xlinker", "__TEXT",
+            "-Xlinker", "__od_catalog", "-Xlinker", pin, "-framework", "AudioToolbox", "-o", helper, env=env)
         shutil.copy2(helper, contents / "MacOS" / "Fixture")
         run("codesign", "--force", "--sign", "-", "--identifier", "org.opendesktop.fixture.helper", helper)
         run("codesign", "--force", "--sign", "-", app)
@@ -151,6 +167,10 @@ private func fixturePause(_ marker: UInt8) {
             catalog_path.write_bytes(data + b'corrupt')
             aba(helper, app, valid, held, args, 'pinMismatch')
             catalog_path.write_bytes(data)
+            raw_path = resource / 'tools.raw'
+            raw_path.write_bytes(bytes([image_bytes[0] ^ 1]) + image_bytes[1:])
+            aba(helper, app, valid, held, args, 'image_hash_mismatch')
+            raw_path.write_bytes(image_bytes)
         aba(helper, app, valid, held, [], 'verified', replace_helper=True)
         print("PASS: A/B/A static filter on/off, catalog pin and running helper identity")
         shutil.copy2(valid / 'Contents/Helpers/od-vmhost', helper)
