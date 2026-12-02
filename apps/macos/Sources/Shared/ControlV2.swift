@@ -43,6 +43,7 @@ public enum ControlV2Kind: UInt16 {
     case shutdown = 10
     case query = 11
     case setClipboard = 12
+    case cancelFileTransfer = 13
     case suspend = 40
     case save = 41
     case checkpoint = 42
@@ -54,12 +55,13 @@ public enum ControlV2Kind: UInt16 {
     case stats = 68
     case clipboardChanged = 69
     case agentCapabilities = 70
+    case fileTransferStatus = 71
     case error = 255
 
     /// True for kinds sent by the controlling process (to the VMHost).
     public var isRequest: Bool {
         switch self {
-        case .ready, .ack, .state, .stateChanged, .progress, .stats, .clipboardChanged, .agentCapabilities, .error: return false
+        case .ready, .ack, .state, .stateChanged, .progress, .stats, .clipboardChanged, .agentCapabilities, .fileTransferStatus, .error: return false
         default: return true
         }
     }
@@ -69,12 +71,13 @@ public enum ControlV2Kind: UInt16 {
     func acceptsPayloadLength(_ length: Int) -> Bool {
         switch self {
         case .hello, .query, .suspend, .save, .checkpoint, .restore: return length == 0
-        case .ready, .attachResource, .start, .pause, .resume, .stop, .shutdown: return length == 8
+        case .ready, .attachResource, .start, .pause, .resume, .stop, .shutdown, .cancelFileTransfer: return length == 8
         case .configure: return length == ControlV2.configurePayloadLength
         case .prepareDisk: return length >= 16 && length <= 16 + ControlV2.maxDiskNameLength
         case .setClipboard: return length >= 8 && length <= ControlV2.maxPayloadLength
         case .clipboardChanged: return length >= 8 && length <= 60_008
         case .agentCapabilities: return length == 8
+        case .fileTransferStatus: return (28...283).contains(length)
         case .ack, .state, .stateChanged: return length == 12
         case .progress: return length == 24
         case .stats: return length == 32
@@ -664,6 +667,7 @@ public struct ControlV2Attach: Equatable {
     /// Raw role: values outside `ControlV2Role` are answered `invalid_resource`.
     public var role: UInt16
     public var index: UInt16
+    public var fileStatusEvents: Bool = false
 
     public init(role: UInt16, index: UInt16) {
         self.role = role
@@ -678,7 +682,7 @@ public struct ControlV2Attach: Equatable {
         var bytes: [UInt8] = []
         bytes.putLE(role)
         bytes.putLE(index)
-        bytes.putZeros(4)
+        bytes.putLE(UInt32(fileStatusEvents ? 1 : 0))
         return bytes
     }
 
@@ -686,8 +690,14 @@ public struct ControlV2Attach: Equatable {
         guard payload.count == 8 else {
             throw ControlV2FatalError.badPayloadLength(kind: ControlV2Kind.attachResource.rawValue, length: UInt32(payload.count))
         }
-        guard payload.isZero(4..<8) else { throw ControlV2FatalError.nonZeroReserved("ATTACH_RESOURCE") }
-        return ControlV2Attach(role: payload.readLE(UInt16.self, at: 0), index: payload.readLE(UInt16.self, at: 2))
+        let flags = payload.readLE(UInt32.self, at: 4)
+        let role = payload.readLE(UInt16.self, at: 0)
+        guard flags == 0 || (flags == 1 && role == ControlV2Role.dropFile.rawValue) else {
+            throw ControlV2FatalError.nonZeroReserved("ATTACH_RESOURCE")
+        }
+        var attach = ControlV2Attach(role: role, index: payload.readLE(UInt16.self, at: 2))
+        attach.fileStatusEvents = flags == 1
+        return attach
     }
 }
 
@@ -749,6 +759,7 @@ public enum ControlV2Request: Equatable {
     case shutdown(operationID: UInt64)
     case query
     case setClipboard(ControlV2Clipboard)
+    case cancelFileTransfer(attachID: UInt32)
     /// `SUSPEND`, `SAVE`, `CHECKPOINT`, `RESTORE`: only the kind (40...43).
     case reservedStage9(ControlV2Kind)
 
@@ -765,6 +776,7 @@ public enum ControlV2Request: Equatable {
         case .shutdown: return .shutdown
         case .query: return .query
         case .setClipboard: return .setClipboard
+        case .cancelFileTransfer: return .cancelFileTransfer
         case .reservedStage9(let kind): return kind
         }
     }
@@ -781,6 +793,7 @@ public enum ControlV2Request: Equatable {
             bytes.putLE(reason)
             bytes.putZeros(4)
         case .setClipboard(let value): bytes = value.encoded()
+        case .cancelFileTransfer(let id): bytes.putLE(id); bytes.putZeros(4)
         }
         return bytes
     }
@@ -806,6 +819,9 @@ public enum ControlV2Request: Equatable {
             return frame.kind == .pause ? .pause(reason: reason) : .resume(reason: reason)
         case .query: return .query
         case .setClipboard: return .setClipboard(try ControlV2Clipboard.parse(payload))
+        case .cancelFileTransfer:
+            guard payload.isZero(4..<8) else { throw ControlV2FatalError.nonZeroReserved("CANCEL_FILE_TRANSFER") }
+            return .cancelFileTransfer(attachID: payload.readLE(UInt32.self, at: 0))
         case .suspend, .save, .checkpoint, .restore: return .reservedStage9(frame.kind)
         default: throw ControlV2FatalError.wrongDirection(frame.kind.rawValue)
         }
@@ -913,6 +929,42 @@ public struct ControlV2ErrorReport: Equatable {
     }
 }
 
+public struct ControlV2FileTransferStatus: Equatable {
+    public var attachID: UInt32
+    public var status: UInt16
+    public var guestStatus: UInt16
+    public var completed: UInt64
+    public var total: UInt64
+    public var name: String
+
+    public init(attachID: UInt32, status: UInt16, guestStatus: UInt16 = 0,
+                completed: UInt64 = 0, total: UInt64 = 0, name: String = "") {
+        self.attachID = attachID; self.status = status; self.guestStatus = guestStatus
+        self.completed = completed; self.total = total; self.name = name
+    }
+
+    public var isTerminal: Bool { status >= 16 }
+    public var isValid: Bool {
+        guard attachID != 0, [1, 2, 3, 16, 17, 18, 19, 20, 21, 22].contains(status), completed <= total,
+              total <= 16 * 1024 * 1024 else { return false }
+        if status == 18 || status == 19 {
+            guard guestStatus != 0 else { return false }
+        } else if guestStatus != 0 { return false }
+        if status == 1 || status == 17 {
+            guard completed == 0 && total == 0 else { return false }
+        }
+        if status == 3 || status == 16 {
+            guard completed == total else { return false }
+        }
+        if status == 16 {
+            let bytes = Array(name.utf8)
+            guard (1...255).contains(bytes.count), name != ".", name != "..", name.last != ".", name.last != " " else { return false }
+            return name.unicodeScalars.allSatisfy { $0.value > 31 && $0.value != 127 && $0.value != 47 && $0.value != 92 && $0.value != 58 }
+        }
+        return name.isEmpty
+    }
+}
+
 public enum ControlV2Response: Equatable {
     case ready(profile: UInt32)
     case ack(ControlV2Ack)
@@ -922,6 +974,7 @@ public enum ControlV2Response: Equatable {
     case stats(ControlV2Stats)
     case clipboardChanged([UInt8])
     case agentCapabilities(UInt32)
+    case fileTransferStatus(ControlV2FileTransferStatus)
     case error(ControlV2ErrorReport)
 
     public var kind: ControlV2Kind {
@@ -934,6 +987,7 @@ public enum ControlV2Response: Equatable {
         case .stats: return .stats
         case .clipboardChanged: return .clipboardChanged
         case .agentCapabilities: return .agentCapabilities
+        case .fileTransferStatus: return .fileTransferStatus
         case .error: return .error
         }
     }
@@ -973,6 +1027,10 @@ public enum ControlV2Response: Equatable {
         case .agentCapabilities(let enabledBits):
             bytes.putLE(enabledBits)
             bytes.putZeros(4)
+        case .fileTransferStatus(let value):
+            bytes.putLE(value.attachID); bytes.putLE(value.status); bytes.putLE(value.guestStatus)
+            bytes.putLE(value.completed); bytes.putLE(value.total)
+            bytes.putLE(UInt16(value.name.utf8.count)); bytes.putZeros(2); bytes += value.name.utf8
         case .error(let value):
             let detail = Array(value.detail.prefix(ControlV2.maxErrorDetailLength))
             bytes.putLE(value.code)
@@ -1035,6 +1093,15 @@ public enum ControlV2Response: Equatable {
         case .agentCapabilities:
             guard payload.isZero(4..<8) else { throw ControlV2FatalError.nonZeroReserved("AGENT_CAPABILITIES") }
             return .agentCapabilities(payload.readLE(UInt32.self, at: 0))
+        case .fileTransferStatus:
+            guard frame.requestID == 0, payload.isZero(26..<28) else { throw ControlV2FatalError.structure("FILE_TRANSFER_STATUS header") }
+            let length = Int(payload.readLE(UInt16.self, at: 24))
+            guard payload.count == 28 + length, let name = String(bytes: payload[28...], encoding: .utf8) else {
+                throw ControlV2FatalError.structure("FILE_TRANSFER_STATUS name")
+            }
+            let value = ControlV2FileTransferStatus(attachID: payload.readLE(UInt32.self, at: 0), status: payload.readLE(UInt16.self, at: 4), guestStatus: payload.readLE(UInt16.self, at: 6), completed: payload.readLE(UInt64.self, at: 8), total: payload.readLE(UInt64.self, at: 16), name: name)
+            guard value.isValid else { throw ControlV2FatalError.structure("FILE_TRANSFER_STATUS value") }
+            return .fileTransferStatus(value)
         case .error:
             let flags = payload.readLE(UInt16.self, at: 6)
             guard flags & ~(ControlV2ErrorReport.flagReplayed | ControlV2ErrorReport.flagFatal) == 0 else {

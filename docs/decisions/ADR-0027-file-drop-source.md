@@ -2,6 +2,8 @@
 
 **Status:** accepted for the S11-25 host implementation boundary on 2026-12-02; transfer behavior and performance remain unaccepted until the host path and Windows guest are tested.
 
+**Follow-up:** [ADR-0029](ADR-0029-file-transfer-control-events.md) extends the former reserved-zero field with opt-in host status/cancellation while retaining the eight-byte request, descriptor source and preparation rules below. References below to the original reserved-zero wire boundary describe this decision's initial scope; current encoding is normative in Control v2 §8.
+
 ## Context
 
 Control v2 `ATTACH_RESOURCE` already carries one read-only `drop_file` descriptor in an eight-byte request. Its reserved bytes must be zero, and the accepted wire format has no filename. ODAG v1 requires the host to supply a safe basename with `FILE_OFFER`, while the guest chooses the destination directory and reports its final collision-resolved name. The app has the drop URL; VMHost receives the open descriptor, not that URL.

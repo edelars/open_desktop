@@ -158,7 +158,7 @@ final class ControlV2XCTests: XCTestCase {
             (header(magic: Array("ODFT".utf8), kind: 11, length: 0), .badMagic),
             (header(version: 1, kind: 11, length: 0), .badVersion(1)),
             (header(version: 3, kind: 11, length: 0), .badVersion(3)),
-            (header(kind: 13, length: 0), .unknownKind(13)),
+            (header(kind: 14, length: 0), .unknownKind(14)),
             (header(kind: 64, length: 12), .wrongDirection(64)),
             (header(kind: 11, length: 1), .badPayloadLength(kind: 11, length: 1)),
             (header(kind: 3, length: 1587), .badPayloadLength(kind: 3, length: 1587)),
@@ -181,6 +181,40 @@ final class ControlV2XCTests: XCTestCase {
         truncated.append(Array(ControlV2Frame(kind: .query, requestID: 1).encoded().prefix(10)))
         XCTAssertNil(try truncated.nextFrame())
         XCTAssertThrowsError(try truncated.endOfStream()) { XCTAssertEqual($0 as? ControlV2FatalError, .truncated) }
+    }
+
+    func testFileTransferExtensionWireValidation() throws {
+        var attach = ControlV2Attach(role: .dropFile)
+        XCTAssertEqual(try ControlV2Attach.parse(attach.encoded()), attach)
+        attach.fileStatusEvents = true
+        XCTAssertEqual(try ControlV2Attach.parse(attach.encoded()), attach)
+        var bad = attach.encoded(); bad[4] = 2
+        XCTAssertThrowsError(try ControlV2Attach.parse(bad))
+        bad = ControlV2Attach(role: .bootMedia).encoded(); bad[4] = 1
+        XCTAssertThrowsError(try ControlV2Attach.parse(bad))
+        let cancel = ControlV2Frame(request: .cancelFileTransfer(attachID: 9), requestID: 10)
+        XCTAssertEqual(try ControlV2Request.parse(cancel), .cancelFileTransfer(attachID: 9))
+        let status = ControlV2FileTransferStatus(attachID: 9, status: 16, completed: 5, total: 5, name: "a.txt")
+        let frame = ControlV2Frame(response: .fileTransferStatus(status), requestID: 0)
+        XCTAssertEqual(frame.payload.count, 33)
+        XCTAssertEqual(try ControlV2Response.parse(frame), .fileTransferStatus(status))
+        XCTAssertThrowsError(try ControlV2Response.parse(ControlV2Frame(response: .fileTransferStatus(status), requestID: 1)))
+        var badStatus = status; badStatus.name = "../unsafe"
+        XCTAssertThrowsError(try ControlV2Response.parse(ControlV2Frame(response: .fileTransferStatus(badStatus), requestID: 0)))
+        badStatus = status; badStatus.guestStatus = 1
+        XCTAssertThrowsError(try ControlV2Response.parse(ControlV2Frame(response: .fileTransferStatus(badStatus), requestID: 0)))
+        let malformed = [
+            ControlV2FileTransferStatus(attachID: 9, status: 2, total: 16 * 1024 * 1024 + 1),
+            ControlV2FileTransferStatus(attachID: 9, status: 1, total: 1),
+            ControlV2FileTransferStatus(attachID: 9, status: 17, total: 1),
+            ControlV2FileTransferStatus(attachID: 9, status: 3, completed: 1, total: 2),
+            ControlV2FileTransferStatus(attachID: 9, status: 16, completed: 1, total: 2, name: "x"),
+            ControlV2FileTransferStatus(attachID: 9, status: 18),
+            ControlV2FileTransferStatus(attachID: 9, status: 19),
+        ]
+        for value in malformed {
+            XCTAssertThrowsError(try ControlV2Response.parse(ControlV2Frame(response: .fileTransferStatus(value), requestID: 0)))
+        }
     }
 
     private func openDevNull() -> Int32 { Darwin.open("/dev/null", O_RDONLY) }

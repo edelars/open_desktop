@@ -454,6 +454,209 @@ final class LifecycleXCTests: XCTestCase {
         XCTAssertFalse(channel.frames().contains { $0.type == AgentFrameType.fileOffer.rawValue })
     }
 
+    func testOptedDropsCancellationAndCredits() throws {
+        let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let channel = DropTestChannel()
+        var config = AgentService.Configuration(); config.allowedBits |= AgentCapability.fileDrop
+        let agent = AgentService(channel: channel, configuration: config)
+        let lifecycle = Lifecycle(runner: FakeRunner(), lockFailure: nil, hostMemoryBytes: 64 << 30, agent: agent,
+                                  prepareDrop: { fd, request in
+            entered.signal(); release.wait()
+            return try FileDropSource.prepare(adopting: fd, requestID: request)
+        })
+        var id = try ready(lifecycle)
+        _ = try send(lifecycle, .start(operationID: 0), id: id); id += 1
+        channel.hello(); _ = try agent.service(); _ = channel.frames()
+        let file = (NSTemporaryDirectory() as NSString).appendingPathComponent("lifecycle-opted-\(getpid()).bin")
+        FileManager.default.createFile(atPath: file, contents: Data(count: 32))
+        defer { release.signal(); try? FileManager.default.removeItem(atPath: file); lifecycle.closeAttachedDescriptors() }
+        var attach = ControlV2Attach(role: .dropFile); attach.fileStatusEvents = true
+        let first = id
+        for _ in 0..<8 {
+            _ = try send(lifecycle, .attachResource(attach), id: id, descriptor: Darwin.open(file, O_RDONLY)); id += 1
+        }
+        try lifecycle.serviceFileDrops()
+        XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(try error(try send(lifecycle, .attachResource(attach), id: id, descriptor: Darwin.open(file, O_RDONLY))).code,
+                       ControlV2ErrorCode.resourceLimit.rawValue); id += 1
+        _ = try send(lifecycle, .cancelFileTransfer(attachID: first), id: id); id += 1
+        XCTAssertNil(lifecycle.takeDropStatus(fitting: 1)) // terminal retains its credit under backpressure
+        XCTAssertEqual(try error(try send(lifecycle, .attachResource(attach), id: id, descriptor: Darwin.open(file, O_RDONLY))).code,
+                       ControlV2ErrorCode.resourceLimit.rawValue); id += 1
+        let bytes = try XCTUnwrap(lifecycle.takeDropStatus(fitting: 1024))
+        var decoder = ControlV2Decoder(direction: .towardController); decoder.append(bytes)
+        guard case .fileTransferStatus(let status) = try ControlV2Response.parse(try XCTUnwrap(decoder.nextFrame()).frame) else { return XCTFail() }
+        XCTAssertEqual(status.attachID, first); XCTAssertEqual(status.status, 20)
+        _ = try send(lifecycle, .cancelFileTransfer(attachID: first + 1), id: id); id += 1
+        _ = try send(lifecycle, .attachResource(attach), id: id, descriptor: Darwin.open(file, O_RDONLY)); id += 1
+        _ = try send(lifecycle, .cancelFileTransfer(attachID: first + 1), id: id); id += 1
+        _ = try send(lifecycle, .pause(reason: ControlV2Reason.user.rawValue), id: id)
+        release.signal()
+        let deadline = Date().addingTimeInterval(2)
+        while lifecycle.hasDropWorker && Date() < deadline { usleep(1_000); try lifecycle.serviceFileDrops() }
+        XCTAssertFalse(channel.frames().contains { $0.type == AgentFrameType.fileOffer.rawValue })
+    }
+
+    func testOptedPreparationFailureProducesTerminal() throws {
+        struct Failure: Error {}
+        let channel = DropTestChannel()
+        var config = AgentService.Configuration(); config.allowedBits |= AgentCapability.fileDrop
+        let agent = AgentService(channel: channel, configuration: config)
+        let lifecycle = Lifecycle(runner: FakeRunner(), lockFailure: nil, hostMemoryBytes: 64 << 30, agent: agent,
+                                  prepareDrop: { fd, _ in Darwin.close(fd); throw Failure() })
+        var id = try ready(lifecycle)
+        _ = try send(lifecycle, .start(operationID: 0), id: id); id += 1
+        channel.hello(); _ = try agent.service(); _ = channel.frames()
+        let file = (NSTemporaryDirectory() as NSString).appendingPathComponent("lifecycle-failure-\(getpid()).bin")
+        FileManager.default.createFile(atPath: file, contents: Data(count: 2))
+        defer { try? FileManager.default.removeItem(atPath: file); lifecycle.closeAttachedDescriptors() }
+        var attach = ControlV2Attach(role: .dropFile); attach.fileStatusEvents = true
+        _ = try send(lifecycle, .attachResource(attach), id: id, descriptor: Darwin.open(file, O_RDONLY))
+        try lifecycle.serviceFileDrops()
+        let deadline = Date().addingTimeInterval(2)
+        while lifecycle.hasDropWorker && Date() < deadline { usleep(1_000); try lifecycle.serviceFileDrops() }
+        let bytes = try XCTUnwrap(lifecycle.takeDropStatus(fitting: 1024))
+        var decoder = ControlV2Decoder(direction: .towardController); decoder.append(bytes)
+        guard case .fileTransferStatus(let status) = try ControlV2Response.parse(try XCTUnwrap(decoder.nextFrame()).frame) else { return XCTFail() }
+        XCTAssertEqual(status.attachID, id); XCTAssertEqual(status.status, 17)
+        XCTAssertNil(lifecycle.takeDropStatus(fitting: 1024))
+    }
+
+    func testOutcomeRetainedBeforeNextDropAndAgentReset() throws {
+        func le<T: FixedWidthInteger>(_ value: T) -> [UInt8] { withUnsafeBytes(of: value.littleEndian) { Array($0) } }
+        let channel = DropTestChannel()
+        var config = AgentService.Configuration(); config.allowedBits |= AgentCapability.fileDrop
+        let agent = AgentService(channel: channel, configuration: config)
+        let lifecycle = Lifecycle(runner: FakeRunner(), lockFailure: nil, hostMemoryBytes: 64 << 30, agent: agent)
+        var id = try ready(lifecycle)
+        _ = try send(lifecycle, .start(operationID: 0), id: id); id += 1
+        channel.hello(); _ = try agent.service(); _ = channel.frames()
+        let file = (NSTemporaryDirectory() as NSString).appendingPathComponent("lifecycle-outcome-\(getpid()).bin")
+        FileManager.default.createFile(atPath: file, contents: Data())
+        defer { try? FileManager.default.removeItem(atPath: file); lifecycle.closeAttachedDescriptors() }
+        var attach = ControlV2Attach(role: .dropFile); attach.fileStatusEvents = true
+        let first = id
+        for _ in 0..<2 {
+            _ = try send(lifecycle, .attachResource(attach), id: id, descriptor: Darwin.open(file, O_RDONLY)); id += 1
+        }
+        try lifecycle.serviceFileDrops()
+        let deadline = Date().addingTimeInterval(2)
+        while lifecycle.hasDropWorker && Date() < deadline { usleep(1_000); try lifecycle.serviceFileDrops() }
+        let offer = try XCTUnwrap(channel.frames().first { $0.type == AgentFrameType.fileOffer.rawValue })
+        let transfer = offer.payload.readLE(UInt64.self, at: 0)
+        channel.incoming += AgentFrame(type: .fileOfferReply, seq: offer.seq,
+            payload: le(transfer) + le(UInt16(4)) + le(UInt16(0)) + le(UInt32(0))).encoded()
+        _ = try agent.service(); try lifecycle.serviceFileDrops()
+        while lifecycle.hasDropWorker && Date() < deadline { usleep(1_000); try lifecycle.serviceFileDrops() }
+        XCTAssertTrue(channel.frames().contains { $0.type == AgentFrameType.fileOffer.rawValue })
+        channel.hello(); _ = try agent.service(); try lifecycle.serviceFileDrops()
+        var statuses: [ControlV2FileTransferStatus] = []
+        while let bytes = lifecycle.takeDropStatus(fitting: 1024) {
+            var decoder = ControlV2Decoder(direction: .towardController); decoder.append(bytes)
+            if case .fileTransferStatus(let status) = try ControlV2Response.parse(try XCTUnwrap(decoder.nextFrame()).frame) {
+                statuses.append(status)
+            }
+        }
+        XCTAssertEqual(statuses.first { $0.attachID == first }?.status, 18)
+        XCTAssertEqual(statuses.first { $0.attachID == first }?.guestStatus, 4)
+        XCTAssertEqual(statuses.first { $0.attachID == first + 1 }?.status, 22)
+    }
+
+    func testCancelPreparedAndActiveDrops() throws {
+        let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let channel = DropTestChannel()
+        var config = AgentService.Configuration(); config.allowedBits |= AgentCapability.fileDrop
+        let agent = AgentService(channel: channel, configuration: config)
+        let lifecycle = Lifecycle(runner: FakeRunner(), lockFailure: nil, hostMemoryBytes: 64 << 30, agent: agent,
+                                  prepareDrop: { fd, request in
+            entered.signal(); release.wait()
+            return try FileDropSource.prepare(adopting: fd, requestID: request)
+        })
+        var id = try ready(lifecycle)
+        _ = try send(lifecycle, .start(operationID: 0), id: id); id += 1
+        channel.hello(); _ = try agent.service(); _ = channel.frames()
+        let file = (NSTemporaryDirectory() as NSString).appendingPathComponent("lifecycle-cancel-\(getpid()).bin")
+        FileManager.default.createFile(atPath: file, contents: Data(count: 16))
+        defer { release.signal(); try? FileManager.default.removeItem(atPath: file); lifecycle.closeAttachedDescriptors() }
+        var attach = ControlV2Attach(role: .dropFile); attach.fileStatusEvents = true
+        let first = id
+        _ = try send(lifecycle, .attachResource(attach), id: id, descriptor: Darwin.open(file, O_RDONLY)); id += 1
+        try lifecycle.serviceFileDrops(); XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+        _ = try send(lifecycle, .pause(reason: ControlV2Reason.user.rawValue), id: id); id += 1
+        release.signal()
+        let deadline = Date().addingTimeInterval(2)
+        while lifecycle.hasDropWorker && Date() < deadline { usleep(1_000); try lifecycle.serviceFileDrops() }
+        _ = try send(lifecycle, .cancelFileTransfer(attachID: first), id: id); id += 1
+        _ = try send(lifecycle, .resume(reason: ControlV2Reason.user.rawValue), id: id); id += 1
+        let second = id
+        _ = try send(lifecycle, .attachResource(attach), id: id, descriptor: Darwin.open(file, O_RDONLY)); id += 1
+        try lifecycle.serviceFileDrops(); XCTAssertEqual(entered.wait(timeout: .now() + 2), .success); release.signal()
+        while lifecycle.hasDropWorker && Date() < deadline { usleep(1_000); try lifecycle.serviceFileDrops() }
+        XCTAssertTrue(channel.frames().contains { $0.type == AgentFrameType.fileOffer.rawValue })
+        _ = try send(lifecycle, .cancelFileTransfer(attachID: second), id: id)
+        XCTAssertTrue(channel.frames().contains { $0.type == AgentFrameType.fileCancel.rawValue })
+        var statuses: [ControlV2FileTransferStatus] = []
+        while let bytes = lifecycle.takeDropStatus(fitting: 1024) {
+            var decoder = ControlV2Decoder(direction: .towardController); decoder.append(bytes)
+            if case .fileTransferStatus(let status) = try ControlV2Response.parse(try XCTUnwrap(decoder.nextFrame()).frame) {
+                statuses.append(status)
+            }
+        }
+        XCTAssertEqual(statuses.first { $0.attachID == first }?.status, 20)
+        XCTAssertEqual(statuses.first { $0.attachID == first }?.total, 16)
+        XCTAssertEqual(statuses.first { $0.attachID == second }?.status, 20)
+    }
+
+    func testGuestChunkFailureAndGuestCancellationStatus() throws {
+        func le<T: FixedWidthInteger>(_ value: T) -> [UInt8] { withUnsafeBytes(of: value.littleEndian) { Array($0) } }
+        let channel = DropTestChannel()
+        var config = AgentService.Configuration(); config.allowedBits |= AgentCapability.fileDrop
+        let agent = AgentService(channel: channel, configuration: config)
+        let lifecycle = Lifecycle(runner: FakeRunner(), lockFailure: nil, hostMemoryBytes: 64 << 30, agent: agent)
+        var id = try ready(lifecycle)
+        _ = try send(lifecycle, .start(operationID: 0), id: id); id += 1
+        channel.hello(); _ = try agent.service(); _ = channel.frames()
+        let file = (NSTemporaryDirectory() as NSString).appendingPathComponent("lifecycle-guest-failure-\(getpid()).bin")
+        FileManager.default.createFile(atPath: file, contents: Data(count: 1))
+        defer { try? FileManager.default.removeItem(atPath: file); lifecycle.closeAttachedDescriptors() }
+        var attach = ControlV2Attach(role: .dropFile); attach.fileStatusEvents = true
+        func begin() throws -> (UInt32, AgentFrame) {
+            let attachID = id
+            _ = try send(lifecycle, .attachResource(attach), id: id, descriptor: Darwin.open(file, O_RDONLY)); id += 1
+            try lifecycle.serviceFileDrops()
+            let deadline = Date().addingTimeInterval(2)
+            while lifecycle.hasDropWorker && Date() < deadline { usleep(1_000); try lifecycle.serviceFileDrops() }
+            return (attachID, try XCTUnwrap(channel.frames().first { $0.type == AgentFrameType.fileOffer.rawValue }))
+        }
+        func status() throws -> ControlV2FileTransferStatus {
+            let bytes = try XCTUnwrap(lifecycle.takeDropStatus(fitting: 1024))
+            var decoder = ControlV2Decoder(direction: .towardController); decoder.append(bytes)
+            guard case .fileTransferStatus(let value) = try ControlV2Response.parse(try XCTUnwrap(decoder.nextFrame()).frame) else {
+                throw ControlV2FatalError.structure("expected status")
+            }
+            return value
+        }
+        let (first, offer) = try begin()
+        let transfer = offer.payload.readLE(UInt64.self, at: 0)
+        channel.incoming += AgentFrame(type: .fileOfferReply, seq: offer.seq,
+            payload: le(transfer) + le(UInt16(0)) + le(UInt16(0)) + le(UInt32(4096))).encoded()
+        _ = try agent.service(); try lifecycle.serviceFileDrops()
+        let chunk = try XCTUnwrap(channel.frames().first { $0.type == AgentFrameType.fileChunk.rawValue })
+        channel.incoming += AgentFrame(type: .fileChunkAck, seq: chunk.seq,
+            payload: le(transfer) + le(UInt64(0)) + le(UInt16(2)) + [UInt8](repeating: 0, count: 6)).encoded()
+        _ = try agent.service(); try lifecycle.serviceFileDrops()
+        let failed = try status()
+        XCTAssertEqual(failed.attachID, first); XCTAssertEqual(failed.status, 19); XCTAssertEqual(failed.guestStatus, 2)
+        _ = channel.frames()
+        let (second, offer2) = try begin()
+        let transfer2 = offer2.payload.readLE(UInt64.self, at: 0)
+        channel.incoming += AgentFrame(type: .fileCancel, seq: 99,
+            payload: le(transfer2) + le(UInt16(1)) + [UInt8](repeating: 0, count: 6)).encoded()
+        _ = try agent.service(); try lifecycle.serviceFileDrops()
+        let cancelled = try status()
+        XCTAssertEqual(cancelled.attachID, second); XCTAssertEqual(cancelled.status, 20)
+    }
+
     // MARK: PREPARE_DISK (S11-08)
 
     func testStorageStatusMapping() {

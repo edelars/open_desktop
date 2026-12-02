@@ -170,12 +170,12 @@ enum DiskImageStorage {
 /// The worker owns its FD and retains only this mailbox, never the lifecycle or agent.
 private final class DropMailbox {
     private let lock = NSLock()
-    private var result: (UInt64, AgentService.PreparedFileTransfer?)?
-    func publish(_ generation: UInt64, _ prepared: AgentService.PreparedFileTransfer?) {
+    private var result: (UInt64, UInt32, AgentService.PreparedFileTransfer?)?
+    func publish(_ generation: UInt64, _ id: UInt32, _ prepared: AgentService.PreparedFileTransfer?) {
         lock.lock(); defer { lock.unlock() }
-        result = (generation, prepared)
+        result = (generation, id, prepared)
     }
-    func take() -> (UInt64, AgentService.PreparedFileTransfer?)? {
+    func take() -> (UInt64, UInt32, AgentService.PreparedFileTransfer?)? {
         lock.lock(); defer { lock.unlock() }
         let value = result
         result = nil
@@ -191,7 +191,17 @@ final class Lifecycle {
     private let dropMailbox = DropMailbox()
     private let prepareDrop: (Int32, UInt64) throws -> AgentService.PreparedFileTransfer
     private var dropWorkerActive = false
-    private var preparedDrop: AgentService.PreparedFileTransfer?
+    private var preparedDrop: (UInt32, AgentService.PreparedFileTransfer)?
+    private var workerDropID: UInt32?
+    private var activeDropID: UInt32?
+    private struct DropRecord {
+        let opted: Bool
+        var pending: ControlV2FileTransferStatus?
+        var last: ControlV2FileTransferStatus?
+        var preparedTotal: UInt64?
+    }
+    private var dropRecords: [UInt32: DropRecord] = [:]
+    private var dropOrder: [UInt32] = []
     var hasDropWorker: Bool { dropWorkerActive }
 
     private let runner: ProfileRunner
@@ -512,6 +522,22 @@ final class Lifecycle {
             return configure(value, requestID: requestID)
         case .attachResource(let attach):
             return attachResource(attach, descriptor: descriptor, requestID: requestID)
+        case .cancelFileTransfer(let id):
+            guard state == .running || state == .paused else { return fail(ControlV2ValueError(.invalidState)) }
+            captureDropOutcome()
+            guard let record = dropRecords[id], record.opted else { return fail(ControlV2ValueError(.invalidArgument)) }
+            if record.last?.isTerminal != true {
+                if let index = drops.firstIndex(where: { $0.requestID == id }) {
+                    Darwin.close(drops.remove(at: index).descriptor)
+                }
+                if preparedDrop?.0 == id { preparedDrop = nil }
+                if activeDropID == id {
+                    activeAgentService?.cancelFileTransferDeferred()
+                    captureDropOutcome()
+                }
+                if dropRecords[id]?.last?.isTerminal != true { finishDrop(id, status: 20) }
+            }
+            return accept(.cancelFileTransfer, requestID: requestID)
         case .prepareDisk(let prepare):
             return prepareDisk(prepare, requestID: requestID)
         case .start:
@@ -766,16 +792,71 @@ final class Lifecycle {
         return dispatched.result
     }
 
+    private func publishDrop(_ value: ControlV2FileTransferStatus) {
+        guard var record = dropRecords[value.attachID], record.last?.isTerminal != true else { return }
+        if record.last == value { return }
+        record.last = value
+        if record.opted { record.pending = value }
+        dropRecords[value.attachID] = record
+        if value.isTerminal && !record.opted { removeDrop(value.attachID) }
+    }
+
+    private func removeDrop(_ id: UInt32) {
+        dropRecords[id] = nil
+        dropOrder.removeAll { $0 == id }
+    }
+
+    private func finishDrop(_ id: UInt32, status: UInt16, guestStatus: UInt16 = 0, name: String = "") {
+        let old = dropRecords[id]?.last
+        publishDrop(ControlV2FileTransferStatus(attachID: id, status: status, guestStatus: guestStatus,
+                    completed: old?.completed ?? 0, total: dropRecords[id]?.preparedTotal ?? old?.total ?? 0, name: name))
+    }
+
+    private func captureDropOutcome() {
+        guard let service = activeAgentService, let outcome = service.takeFileTransferOutcome(), let id = activeDropID else { return }
+        activeDropID = nil
+        let progress = service.fileTransferFinalProgress
+        if var record = dropRecords[id] {
+            var last = record.last ?? ControlV2FileTransferStatus(attachID: id, status: 2)
+            last.completed = UInt64(progress.completed); last.total = UInt64(progress.total)
+            record.last = last; dropRecords[id] = record
+        }
+        switch outcome {
+        case .saved(let name): finishDrop(id, status: 16, name: name)
+        case .rejected(let status): finishDrop(id, status: 18, guestStatus: status)
+        case .failed(let status): finishDrop(id, status: 19, guestStatus: status)
+        case .cancelled: finishDrop(id, status: 20)
+        case .timedOut: finishDrop(id, status: 21)
+        case .interrupted: finishDrop(id, status: 22)
+        }
+    }
+
+    /// Only remove a terminal record once its bytes fit in the connection's bounded output queue.
+    func takeDropStatus(fitting capacity: Int) -> [UInt8]? {
+        for id in dropOrder {
+            guard let value = dropRecords[id]?.pending else { continue }
+            let bytes = ControlV2Frame(response: .fileTransferStatus(value), requestID: 0).encoded()
+            guard bytes.count <= capacity else { return nil }
+            if value.isTerminal { removeDrop(id) } else { dropRecords[id]?.pending = nil }
+            return bytes
+        }
+        return nil
+    }
+
     private func invalidateDrops() {
+        captureDropOutcome()
         for entry in drops { Darwin.close(entry.descriptor) }
         drops.removeAll()
         preparedDrop = nil
+        activeDropID = nil
+        for id in dropOrder { finishDrop(id, status: 22) }
         dropEpoch = nil
         dropGeneration &+= 1
     }
 
     /// Runs only on the control loop. A revision changes for every accepted HELLO and agent loss.
     private func synchronizeDropEpoch() {
+        captureDropOutcome()
         guard let service = activeAgentService, service.canAcceptFileDrop else {
             if dropEpoch != nil { invalidateDrops() }
             return
@@ -787,25 +868,42 @@ final class Lifecycle {
 
     func serviceFileDrops() throws {
         synchronizeDropEpoch()
-        if let (generation, prepared) = dropMailbox.take() {
+        if let (generation, id, prepared) = dropMailbox.take() {
             dropWorkerActive = false
-            if generation == dropGeneration, dropEpoch != nil { preparedDrop = prepared }
+            workerDropID = nil
+            if generation == dropGeneration, dropEpoch != nil, dropRecords[id]?.last?.isTerminal != true, dropRecords[id] != nil {
+                if let prepared {
+                    preparedDrop = (id, prepared)
+                    if var record = dropRecords[id] {
+                        record.preparedTotal = UInt64(prepared.byteCount)
+                        dropRecords[id] = record
+                    }
+                } else { finishDrop(id, status: 17) }
+            }
         }
         guard dropEpoch != nil else { return }
-        if state == .running, let prepared = preparedDrop, let service = activeAgentService,
-           try service.beginFileTransfer(prepared) {
+        if state == .running, let (id, prepared) = preparedDrop, let service = activeAgentService,
+           activeDropID == nil, try service.beginFileTransfer(prepared) {
             preparedDrop = nil
+            activeDropID = id
+            publishDrop(ControlV2FileTransferStatus(attachID: id, status: 2, total: UInt64(service.fileTransferProgress?.total ?? 0)))
+        }
+        if let id = activeDropID, let service = activeAgentService, let progress = service.fileTransferProgress {
+            publishDrop(ControlV2FileTransferStatus(attachID: id, status: service.fileTransferAwaitingGuest ? 3 : 2,
+                        completed: UInt64(progress.completed), total: UInt64(progress.total)))
         }
         guard state == .running, preparedDrop == nil, !dropWorkerActive, !drops.isEmpty,
-              activeAgentService?.fileTransferProgress == nil else { return }
+              activeDropID == nil else { return }
         let entry = drops.removeFirst()
         let generation = dropGeneration
         let mailbox = dropMailbox
         let prepare = prepareDrop
         dropWorkerActive = true
+        workerDropID = entry.requestID
+        publishDrop(ControlV2FileTransferStatus(attachID: entry.requestID, status: 1))
         DispatchQueue.global(qos: .utility).async {
             let prepared = try? prepare(entry.descriptor, UInt64(entry.requestID))
-            mailbox.publish(generation, prepared)
+            mailbox.publish(generation, entry.requestID, prepared)
         }
     }
 
@@ -847,7 +945,7 @@ final class Lifecycle {
         }
         // 2. A filled slot; the number of drop_file descriptors.
         if role == .dropFile {
-            if drops.count + (dropWorkerActive ? 1 : 0) >= 8 {
+            if dropRecords.count >= 8 || drops.count + (dropWorkerActive ? 1 : 0) >= 8 {
                 return refuse(ControlV2ValueError(.resourceLimit, detail: "too many drop_file descriptors"))
             }
         } else if attached[attach.role]?[attach.index] != nil {
@@ -875,6 +973,8 @@ final class Lifecycle {
         }
         // ACK confirms queue admission, not delivery to the guest.
         if role == .dropFile {
+            dropRecords[requestID] = DropRecord(opted: attach.fileStatusEvents)
+            dropOrder.append(requestID)
             drops.append(DropEntry(descriptor: descriptor, requestID: requestID))
             return accept(.attachResource, requestID: requestID)
         }

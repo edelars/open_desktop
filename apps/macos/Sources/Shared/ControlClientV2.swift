@@ -358,6 +358,8 @@ struct ControlV2ClientCore {
         case .agentCapabilities(let enabledBits):
             guard requestID == 0 else { return "AGENT_CAPABILITIES request ID must be zero" }
             actions.append(.event(.agentCapabilities(enabledBits: enabledBits)))
+        case .fileTransferStatus:
+            return "unexpected FILE_TRANSFER_STATUS without an opted transfer"
         case .error(let report):
             actions.append(.event(.error(report, requestID: requestID)))
             if pending[requestID] != nil {

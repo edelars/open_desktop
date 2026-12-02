@@ -884,6 +884,9 @@ final class ControlV2Connection {
             if let status = tickProfile(now: now) { return finish(status) }
             serviceAgent()
             publishAgentCapabilitiesIfChanged()
+            while exitStatus == nil, let frame = lifecycle.takeDropStatus(fitting: max(0, ControlV2.outputQueueLimit - Self.responseReserve - outgoing.count)) {
+                outgoing.append(contentsOf: frame)
+            }
             scheduleStats(now: now)
             if let status = flushOutput(now: now) { return finish(status) }
             if endOfStream, !decoder.hasPendingFrames, exitStatus == nil {
@@ -1150,7 +1153,7 @@ final class ControlV2Connection {
                let clipboard = agent.pendingClipboardChange {
                 let frame = ControlV2Frame(response: .clipboardChanged(clipboard.encoded()), requestID: 0)
                 let encoded = frame.encoded()
-                if outgoing.count + encoded.count <= ControlV2.outputQueueLimit {
+                if outgoing.count + encoded.count + Self.responseReserve <= ControlV2.outputQueueLimit {
                     outgoing.append(contentsOf: encoded)
                     _ = agent.takeClipboardChange()
                 }
@@ -1173,7 +1176,7 @@ final class ControlV2Connection {
         let revision = service?.capabilityEventRevision ?? 0
         guard bits != lastAgentCapabilities || revision != lastAgentCapabilityRevision else { return }
         let frame = ControlV2Frame(response: .agentCapabilities(bits), requestID: 0).encoded()
-        guard outgoing.count + frame.count <= ControlV2.outputQueueLimit else { return }
+        guard outgoing.count + frame.count + Self.responseReserve <= ControlV2.outputQueueLimit else { return }
         outgoing.append(contentsOf: frame)
         lastAgentCapabilities = bits
         lastAgentCapabilityRevision = revision

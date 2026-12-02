@@ -275,6 +275,12 @@ final class AgentService: GuestAgentLink {
     private var outboundFrames: [OutboundFrame] = []
     private var fileTransfer: FileTransfer?
     private(set) var fileTransferOutcome: FileTransferOutcome?
+    private(set) var fileTransferFinalProgress: (completed: Int, total: Int) = (0, 0)
+    var fileTransferAwaitingGuest: Bool { fileTransfer?.frame.type == AgentFrameType.fileDone.rawValue }
+    func takeFileTransferOutcome() -> FileTransferOutcome? {
+        defer { fileTransferOutcome = nil }
+        return fileTransferOutcome
+    }
     var fileTransferProgress: (completed: Int, total: Int)? {
         fileTransfer.map { ($0.offset, $0.bytes.count) }
     }
@@ -362,6 +368,7 @@ final class AgentService: GuestAgentLink {
         fileprivate let nameBytes: [UInt8]
         fileprivate let bytes: [UInt8]
         fileprivate let crc: UInt32
+        var byteCount: Int { bytes.count }
 
         static func prepare(name: String, bytes: [UInt8]) -> PreparedFileTransfer? {
             let nameBytes = Array(name.utf8)
@@ -392,6 +399,8 @@ final class AgentService: GuestAgentLink {
         finishFileTransfer(.cancelled)
         if present { try sendFileCancel(id: transfer.id, reason: 1) }
     }
+
+    func cancelFileTransferDeferred() { deferring { try cancelFileTransfer() } }
 
     func machineStarted() {
         active = true
@@ -853,7 +862,8 @@ final class AgentService: GuestAgentLink {
     }
 
     private func finishFileTransfer(_ outcome: FileTransferOutcome) {
-        guard fileTransfer != nil else { return }
+        guard let transfer = fileTransfer else { return }
+        fileTransferFinalProgress = (transfer.offset, transfer.bytes.count)
         fileTransfer = nil
         fileTransferOutcome = outcome
         var retained: [OutboundFrame] = []
