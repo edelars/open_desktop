@@ -39,12 +39,138 @@
 // The board loop uses the owner opt-in; items only the tests use stay allowed.
 #![cfg_attr(not(test), allow(dead_code))]
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+
 use crate::idle_arbiter::{ApplyError, IdleDecision, WakeView, apply, decide};
 use crate::virtual_clock::VirtualClockAdvancer;
 use crate::{DeviceError, LocalApicHandle, VirtualClockError, VirtualClockHandle};
 
 /// Virtual nanoseconds charged per retired instruction (D7).
 pub(crate) const NS_PER_RETIRED: u64 = 1;
+
+/// Shared observation state for the optional parallel execution mode. Only the clock owner
+/// publishes time; readers may project their own uncommitted retirement and device ticks.
+#[derive(Debug)]
+pub(crate) struct ParallelTimeDomain {
+    now_mirror: AtomicU64,
+    tsc_floor: AtomicU64,
+    deadline_hint: AtomicU64,
+    tsc_hz: u64,
+}
+
+impl ParallelTimeDomain {
+    fn new(now_ns: u64, tsc_hz: u64) -> Self {
+        Self {
+            now_mirror: AtomicU64::new(now_ns),
+            tsc_floor: AtomicU64::new(0),
+            deadline_hint: AtomicU64::new(u64::MAX),
+            tsc_hz,
+        }
+    }
+
+    pub(crate) fn now_ns(&self) -> u64 {
+        self.now_mirror.load(Ordering::Acquire)
+    }
+
+    fn publish_now(&self, now_ns: u64) {
+        self.now_mirror.store(now_ns, Ordering::Release);
+    }
+
+    /// The owner publishes the minimum LAPIC and board deadline. MAX is a conservative
+    /// sentinel for no deadline and also represents an actual deadline at MAX.
+    pub(crate) fn publish_deadline(&self, deadline: Option<u64>) {
+        self.deadline_hint
+            .store(deadline.unwrap_or(u64::MAX), Ordering::Release);
+    }
+
+    pub(crate) fn deadline_hint(&self) -> u64 {
+        self.deadline_hint.load(Ordering::Acquire)
+    }
+
+    /// Return the globally floored base before applying any per-vCPU offset. The caller
+    /// must retain this exact base when committing a guest IA32_TSC write.
+    pub(crate) fn base_tsc(&self, now_ns: u64) -> Result<u64, VirtualClockError> {
+        let tsc = u128::from(now_ns) * u128::from(self.tsc_hz) / 1_000_000_000;
+        let tsc = u64::try_from(tsc).map_err(|_| VirtualClockError::TscOverflow)?;
+        Ok(self.tsc_floor.fetch_max(tsc, Ordering::AcqRel).max(tsc))
+    }
+}
+
+/// Stack-local accounting for one quantum. No compiled block may retain a reference to it.
+#[derive(Debug)]
+pub(crate) struct ParallelTimeRun<'a> {
+    domain: &'a ParallelTimeDomain,
+    tsc_ticks: u64,
+}
+
+impl<'a> ParallelTimeRun<'a> {
+    pub(crate) fn new(domain: &'a ParallelTimeDomain) -> Self {
+        Self {
+            domain,
+            tsc_ticks: 0,
+        }
+    }
+
+    pub(crate) fn tsc_ticks(&self) -> u64 {
+        self.tsc_ticks
+    }
+
+    /// Project the exact retired prefix and every already charged TSC read tick.
+    pub(crate) fn projected_ns(&self, retired_prefix: u64) -> Result<u64, VirtualClockError> {
+        let ticks_ns = self
+            .tsc_ticks
+            .checked_mul(1_000)
+            .ok_or(VirtualClockError::TimeOverflow)?;
+        let retired_ns = retired_prefix
+            .checked_mul(NS_PER_RETIRED)
+            .ok_or(VirtualClockError::TimeOverflow)?;
+        self.domain
+            .now_ns()
+            .checked_add(retired_ns)
+            .and_then(|n| n.checked_add(ticks_ns))
+            .ok_or(VirtualClockError::TimeOverflow)
+    }
+
+    /// Sample before this instruction retires, then charge its tick and test the
+    /// deadline after both the instruction and the tick. The prefix excludes this read.
+    /// On overflow the run and the floor remain unchanged.
+    pub(crate) fn charge_tsc_read(
+        &mut self,
+        retired_prefix: u64,
+    ) -> Result<(u64, bool), VirtualClockError> {
+        let ticks = self
+            .tsc_ticks
+            .checked_add(1)
+            .ok_or(VirtualClockError::TimeOverflow)?;
+        let retired_ns = retired_prefix
+            .checked_mul(NS_PER_RETIRED)
+            .ok_or(VirtualClockError::TimeOverflow)?;
+        let ticks_ns = self
+            .tsc_ticks
+            .checked_mul(1_000)
+            .ok_or(VirtualClockError::TimeOverflow)?;
+        let sample = self
+            .domain
+            .now_ns()
+            .checked_add(retired_ns)
+            .and_then(|n| n.checked_add(ticks_ns))
+            .ok_or(VirtualClockError::TimeOverflow)?;
+        let after = sample
+            .checked_add(NS_PER_RETIRED)
+            .and_then(|n| n.checked_add(1_000))
+            .ok_or(VirtualClockError::TimeOverflow)?;
+        if u128::from(after) * u128::from(self.domain.tsc_hz) / 1_000_000_000 > u128::from(u64::MAX)
+        {
+            return Err(VirtualClockError::TscOverflow);
+        }
+        let base = self.domain.base_tsc(sample)?;
+        self.tsc_ticks = ticks;
+        Ok((base, after >= self.domain.deadline_hint()))
+    }
+}
 
 /// Instruction budget of one vCPU step: the scheduler quantum, cut so that the step cannot retire
 /// past the earliest deadline (S4-23h). Pure; `rate` is the nanoseconds charged per retired
@@ -138,6 +264,7 @@ impl IdleStep {
 pub(crate) struct ClockOwner {
     advancer: VirtualClockAdvancer,
     apics: Vec<LocalApicHandle>,
+    parallel_time: Option<Arc<ParallelTimeDomain>>,
 }
 
 impl ClockOwner {
@@ -150,7 +277,22 @@ impl ClockOwner {
         Ok(Self {
             advancer: clock.claim_advancer()?,
             apics,
+            parallel_time: None,
         })
+    }
+
+    /// Enable parallel observations once, retaining the same domain for all workers.
+    pub(crate) fn enable_parallel_time(&mut self) -> Arc<ParallelTimeDomain> {
+        Arc::clone(self.parallel_time.get_or_insert_with(|| {
+            let clock = self.advancer.snapshot();
+            Arc::new(ParallelTimeDomain::new(clock.now_ns(), clock.tsc_hz()))
+        }))
+    }
+
+    fn publish_parallel_time(&self) {
+        if let Some(domain) = &self.parallel_time {
+            domain.publish_now(self.now_ns());
+        }
     }
 
     pub(crate) fn now_ns(&self) -> u64 {
@@ -190,6 +332,7 @@ impl ClockOwner {
         self.advancer
             .advance_time_ns(delta)
             .map_err(ClockOwnerError::Clock)?;
+        self.publish_parallel_time();
         self.dispatch_all()
     }
 
@@ -202,6 +345,7 @@ impl ClockOwner {
         self.advancer
             .advance_time_ns(ns)
             .map_err(ClockOwnerError::Clock)?;
+        self.publish_parallel_time();
         self.dispatch_all()
     }
 
@@ -246,15 +390,24 @@ impl ClockOwner {
             IdleDecision::AdvanceTo(to_ns) => to_ns,
             other => return Ok(IdleStep::still(other.into())),
         };
-        let fired =
-            apply(now, to_ns, |d| self.advancer.advance_time_ns(d), views).map_err(|error| {
-                match error {
-                    ApplyError::Advance(error) => ClockOwnerError::Clock(error),
-                    ApplyError::Dispatch { cpu, error } => ClockOwnerError::Dispatch { cpu, error },
-                    // `decide` only returns `AdvanceTo` for a deadline after `now`.
-                    ApplyError::NoProgress => unreachable!("AdvanceTo is always after now"),
-                }
-            })?;
+        let fired = apply(
+            now,
+            to_ns,
+            |d| {
+                self.advancer.advance_time_ns(d)?;
+                self.publish_parallel_time();
+                Ok(())
+            },
+            views,
+        )
+        .map_err(|error| {
+            match error {
+                ApplyError::Advance(error) => ClockOwnerError::Clock(error),
+                ApplyError::Dispatch { cpu, error } => ClockOwnerError::Dispatch { cpu, error },
+                // `decide` only returns `AdvanceTo` for a deadline after `now`.
+                ApplyError::NoProgress => unreachable!("AdvanceTo is always after now"),
+            }
+        })?;
         let outcome = decide(self.now_ns(), stop, views, board_deadlines).into();
         Ok(IdleStep {
             outcome,
@@ -272,6 +425,56 @@ mod tests {
     use od_isa::execute::{RunConfig, RunExit, RunResult, run, run_with_halt_profile};
     use od_isa::memory::{AccessContext, AccessKind, GuestMemory, MemoryError, PrivilegeLevel};
     use od_isa::{CpuActivity, HaltProfile, LongModeState, OperandSize, Register, StiShadow};
+
+    #[test]
+    fn parallel_floor_can_exceed_mirror_and_ticks_accumulate() {
+        let domain = ParallelTimeDomain::new(10, 1_000_000_000);
+        assert_eq!(domain.base_tsc(9_000), Ok(9_000));
+        domain.publish_deadline(Some(2_012));
+        let mut run = ParallelTimeRun::new(&domain);
+        assert_eq!(run.charge_tsc_read(0), Ok((9_000, false)));
+        assert_eq!(run.charge_tsc_read(1), Ok((9_000, true)));
+        assert_eq!(run.tsc_ticks(), 2);
+        assert_eq!(run.projected_ns(2), Ok(2_012));
+    }
+
+    #[test]
+    fn parallel_read_samples_before_its_own_tick() {
+        let domain = ParallelTimeDomain::new(0, 1_000_000_000);
+        let mut run = ParallelTimeRun::new(&domain);
+        assert_eq!(run.charge_tsc_read(0), Ok((0, false)));
+        assert_eq!(run.charge_tsc_read(1), Ok((1001, false)));
+    }
+
+    #[test]
+    fn parallel_overflow_does_not_commit_tick_or_floor() {
+        let domain = ParallelTimeDomain::new(u64::MAX - 500, 1_000_000_000);
+        let mut run = ParallelTimeRun::new(&domain);
+        assert_eq!(run.charge_tsc_read(1), Err(VirtualClockError::TimeOverflow));
+        assert_eq!(run.tsc_ticks(), 0);
+        assert_eq!(domain.base_tsc(0), Ok(0));
+        let domain = ParallelTimeDomain::new(0, u64::MAX);
+        assert_eq!(
+            domain.base_tsc(1_000_000_001),
+            Err(VirtualClockError::TscOverflow)
+        );
+        assert_eq!(domain.base_tsc(0), Ok(0));
+    }
+
+    #[test]
+    fn parallel_mirror_is_published_even_when_dispatch_fails() {
+        let mut h = Harness::new(1, 1_000_000_000);
+        h.write(0, 0x320, 0x20000 | u64::from(VECTOR));
+        h.write(0, 0x3e0, 0xb);
+        h.write(0, 0x380, 1);
+        let domain = h.owner.enable_parallel_time();
+        assert!(matches!(
+            h.owner.account_device_ns(u64::MAX),
+            Err(ClockOwnerError::Dispatch { .. })
+        ));
+        assert_eq!(domain.now_ns(), u64::MAX);
+        assert_eq!(domain.now_ns(), h.now());
+    }
 
     const HZ: u64 = 1_000_000_000;
     const IF_BIT: u64 = 1 << 9;

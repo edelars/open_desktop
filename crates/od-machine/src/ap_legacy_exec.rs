@@ -912,7 +912,7 @@ mod tests {
         vectors_clear: bool,
     }
 
-    fn run_windows_smp_probe(turbo: bool) -> Option<WindowsSmpOutcome> {
+    fn windows_smp_board() -> LoadedFirmwareBoard {
         const IDT_AP: u64 = 0xE000;
         const PD_L: u64 = 0xC000;
         const PT_L: u64 = 0xD000;
@@ -940,6 +940,11 @@ mod tests {
             PT_L,
             &(LOCAL_APIC_MMIO_BASE | 0x13).to_le_bytes(),
         );
+        board
+    }
+
+    fn run_windows_smp_probe(turbo: bool) -> Option<WindowsSmpOutcome> {
+        let mut board = windows_smp_board();
         if turbo {
             let Some(arenas) = crate::turbo::test_arena_parts(2) else {
                 assert!(
@@ -1093,6 +1098,46 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn windows_parallel_starts_ap_and_shares_lock_add_with_fixed_ipis() {
+        let mut board = windows_smp_board();
+        board.set_execution_mode(crate::ExecutionMode::Parallel);
+        let Some(arenas) = crate::turbo::test_arena_parts(2) else {
+            assert!(!cfg!(all(target_os = "macos", target_arch = "aarch64")));
+            return;
+        };
+        assert!(board.enable_turbo_parts_with_order(arenas, crate::turbo::MemoryOrder::Tso));
+        let (report, observations) =
+            crate::firmware_board::windows_quantum::run_windows_parallel(&mut board, 100_000)
+                .unwrap();
+        assert_eq!(
+            report.finished,
+            crate::parallel_run::ParallelFinish::AllIdle
+        );
+        assert_eq!((report.threads_started, report.threads_exited), (2, 2));
+        assert_eq!(
+            u32::from_le_bytes(ram(&mut board, fixture::DATA, 4).try_into().unwrap()),
+            200
+        );
+        assert_eq!(
+            (report.cpus[1].init_applied, report.cpus[1].started),
+            (1, 1)
+        );
+        assert!(report.cpus[1].first_sipi_ns.is_some());
+        assert!(report.cpus[1].first_long_mode_ns.is_some());
+        assert!(
+            observations
+                .iter()
+                .map(|o| o.smp.irq.irqs_delivered)
+                .sum::<u64>()
+                >= 6
+        );
+        for cpu in 0..2 {
+            assert_eq!(board.vcpu(cpu).unwrap().activity(), CpuActivity::Halted);
+            assert_eq!(board.local_apic_of(cpu).unwrap().ipi_counts().0[0], 3);
         }
     }
 

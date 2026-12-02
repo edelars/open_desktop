@@ -90,7 +90,7 @@ fn unified_frame_journal_cli_accepts_one_and_two_vcpus_and_rejects_incomplete_op
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
-fn windows_smp_cli_reports_two_cpus_and_refuses_parallel() {
+fn windows_smp_cli_reports_two_cpus_and_validates_parallel() {
     let mut rom = image(&[0xf4]);
     rom[0x2a..0x2c].copy_from_slice(&u16::MAX.to_le_bytes());
     rom[0x30..0x34].fill(0);
@@ -107,16 +107,60 @@ fn windows_smp_cli_reports_two_cpus_and_refuses_parallel() {
             assert!(value.get("vcpus").is_none());
         } else {
             assert_eq!(value["vcpus"].as_array().unwrap().len(), 2);
+            assert!(value["vcpus"][0]["halted_ns"].is_number());
         }
         fs::remove_file(run.com1).unwrap();
     }
+    let run = invoke_with_args(
+        &rom,
+        "100",
+        &[
+            "--cpu-loop",
+            "unified",
+            "--guest",
+            "windows",
+            "--no-turbo",
+            "--vcpus",
+            "2",
+            "--parallel",
+        ],
+    );
+    assert_eq!(run.output.status.code(), Some(0));
+    let value = report(&run);
+    assert_eq!(value["vcpus"].as_array().unwrap().len(), 2);
+    assert!(value["vcpus"][0]["halted_ns"].is_null());
+    assert!(value["vcpus"][1]["halted_ns"].is_null());
+    fs::remove_file(run.com1).unwrap();
     let run = invoke_with_args(&rom, "100", &["--parallel"]);
     assert_eq!(run.output.status.code(), Some(3));
     assert!(
         report(&run)["error"]["detail"]
             .as_str()
             .unwrap()
-            .contains("not supported")
+            .contains("requires --vcpus > 1")
+    );
+    assert!(!run.com1.exists());
+    let run = invoke_with_args(
+        &rom,
+        "100",
+        &[
+            "--cpu-loop",
+            "unified",
+            "--guest",
+            "windows",
+            "--vcpus",
+            "2",
+            "--parallel",
+            "--cr0-log",
+            "8",
+        ],
+    );
+    assert_eq!(run.output.status.code(), Some(3));
+    assert!(
+        report(&run)["error"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("--cr0-log")
     );
     assert!(!run.com1.exists());
 }

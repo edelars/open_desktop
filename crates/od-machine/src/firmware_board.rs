@@ -1833,6 +1833,18 @@ impl LoadedFirmwareBoard {
     /// the agent channel (COM2, which the parallel loops do not pump). Everything but the vCPUs, the
     /// clock owner, the interrupt source and the log is shared.
     pub(crate) fn thread_parts(&mut self) -> Result<ThreadParts<'_>, FirmwareBoardError> {
+        self.parallel_quantum_parts(false)
+    }
+
+    /// Windows uses the board clock for RDTSC even when the optional standalone tick is absent.
+    pub(crate) fn windows_thread_parts(&mut self) -> Result<ThreadParts<'_>, FirmwareBoardError> {
+        self.parallel_quantum_parts(true)
+    }
+
+    fn parallel_quantum_parts(
+        &mut self,
+        force_rdtsc_source: bool,
+    ) -> Result<ThreadParts<'_>, FirmwareBoardError> {
         if self.bus.execution_mode() != crate::ExecutionMode::Parallel {
             return Err(FirmwareBoardError::Config(
                 "thread_parts: the board is not in the parallel execution mode",
@@ -1848,7 +1860,17 @@ impl LoadedFirmwareBoard {
                 "thread_parts: parallel execution requires TSO turbo engines",
             ));
         }
-        self.quantum_parts(false)
+        if self.xhci.is_some() {
+            return Err(FirmwareBoardError::Config(
+                "thread_parts: xHCI is not supported by parallel execution",
+            ));
+        }
+        if self.nic.is_some() {
+            return Err(FirmwareBoardError::Config(
+                "thread_parts: NIC is not supported by parallel execution",
+            ));
+        }
+        self.quantum_parts(force_rdtsc_source)
     }
 
     /// The shared vCPU quantum in the single-stream scheduler uses the same service view as the
@@ -10370,6 +10392,38 @@ mod tests {
         );
         assert_eq!(board.vcpu(0).unwrap().state.cr3, Some(board.cr3()));
         assert_eq!(board.execution_mode(), crate::ExecutionMode::Interleaved);
+    }
+
+    #[test]
+    fn windows_parallel_unified_joins_before_board_diagnostics() {
+        let config = FirmwareBoardConfig {
+            vcpu_count: 2,
+            ..linux_config()
+        };
+        let image = test_image(&[0xF4], &[(0x2A, &u16::MAX.to_le_bytes())]);
+        let mut board = load_firmware_image(&image, &config).unwrap();
+        board.set_execution_mode(crate::ExecutionMode::Parallel);
+        let run = crate::run_firmware_unified_guest(
+            &mut board,
+            100,
+            None,
+            Vec::new(),
+            None,
+            false,
+            crate::UnifiedGuest::Windows,
+        )
+        .unwrap();
+        assert_eq!(run.run.exit, PagedProbeExit::Halted);
+        assert_eq!(run.run.retired, 1);
+        assert_eq!(run.vcpus.unwrap()[0].retired, 1);
+        assert_eq!(
+            board.diagnostic_vcpu_state(0).unwrap().activity,
+            Some(od_isa::CpuActivity::Halted)
+        );
+        assert_eq!(
+            board.diagnostic_vcpu_state(1).unwrap().activity,
+            Some(od_isa::CpuActivity::WaitForSipi)
+        );
     }
 
     #[test]

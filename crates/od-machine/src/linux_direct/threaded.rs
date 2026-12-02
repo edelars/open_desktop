@@ -202,6 +202,7 @@ fn run_threaded(
         None,
         ThreadRunOptions {
             source_free,
+            windows: false,
             nmi_paging: NmiPaging::Board,
             discard_startup_port_ticks: true,
             fetch_cache: members.fetch_cache,

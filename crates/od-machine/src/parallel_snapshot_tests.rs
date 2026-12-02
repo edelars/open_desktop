@@ -201,6 +201,7 @@ fn round(seed: u64) -> Round {
         pre_sleep: None,
         barrier_window: None,
         standing_window: None,
+        ..ParallelConfig::default()
     };
     let (report, (snapshot, stopped)) =
         run_threads(&mut board, config, &parallel_quantum, |control| {
@@ -406,6 +407,7 @@ fn a_kick_of_the_stopped_sleeping_ap_does_not_spoil_the_snapshot() {
         pre_sleep: None,
         barrier_window: None,
         standing_window: None,
+        ..ParallelConfig::default()
     };
     let (report, taken) = run_threads(&mut board, config, &parallel_quantum, |control| {
         assert!(control.wait_until(WAIT, || control.activity(1)
@@ -475,6 +477,7 @@ fn a_kick_of_the_stopped_ap_never_lowers_safe_in_the_barrier_and_the_snapshot_is
         pre_sleep: None,
         barrier_window: Some(hold_vcpu_1_in_the_barrier_window),
         standing_window: None,
+        ..ParallelConfig::default()
     };
     HOLD_IN_WINDOW.store(false, Ordering::SeqCst);
     RELEASE_WINDOW.store(false, Ordering::SeqCst);
@@ -581,6 +584,7 @@ fn a_thread_between_its_two_stores_in_the_barrier_is_waited_for_and_not_refused(
         pre_sleep: None,
         barrier_window: Some(hold_vcpu_1_in_the_barrier_window),
         standing_window: Some(hold_vcpu_1_before_it_lowers_safe),
+        ..ParallelConfig::default()
     };
     for flag in [
         &HOLD_IN_WINDOW,
@@ -711,6 +715,7 @@ fn a_proof_with_another_number_of_acknowledgements_is_stale_and_changes_nothing(
         pre_sleep: None,
         barrier_window: None,
         standing_window: None,
+        ..ParallelConfig::default()
     };
     let (report, taken) = run_threads(&mut board, config, &parallel_quantum, |control| {
         assert!(control.wait_until(WAIT, || control.activity(1)

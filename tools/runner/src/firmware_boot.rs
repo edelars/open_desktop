@@ -28,7 +28,7 @@ const USAGE: &str = "boot-firmware --image <bin> --com1-out <file> --budget <ste
                     [--reboot-cycles <n> [--reboot-kind cold|warm]] \
                     [--nvram-in <file>] [--nvram-out <file>] \
                     [--acpi-out <file>] [--framebuffer-out <file>] [(--nvme-image <raw> | --disk <path>[,ro]) [--nvme-pci]] \
-                    [--cpu-loop firmware|unified [--guest linux|windows]] [--vcpus <1..4>] [--turbo-order tso] [--ram-mib <n>] [--mark-rip <hex>] [--sample-rip <hex> ...] [--op-histogram-out <file>] [--no-turbo] [--turbo-stats] [--turbo-profile] \
+                    [--cpu-loop firmware|unified [--guest linux|windows]] [--vcpus <1..4>] [--parallel] [--turbo-order tso] [--ram-mib <n>] [--mark-rip <hex>] [--sample-rip <hex> ...] [--op-histogram-out <file>] [--no-turbo] [--turbo-stats] [--turbo-profile] \
                     [--device-errors stop|log[:<n>]] [--cr0-log <n>] \
                     [--stop-snapshot <file> [--peek (<hex>|rip_module+<hex>)[:<bytes>] ...]] [--phase-log <file>] \
                     [--framebuffer-every <virtual seconds> --framebuffer-dir <dir> \
@@ -100,6 +100,7 @@ const PREPARE_NVRAM_USAGE: &str =
 struct Options {
     image: String,
     vcpus: usize,
+    parallel: bool,
     turbo_order: od_machine::MemoryOrder,
     /// S7-32: `--guest linux|windows` (unified loop only): the CPUID profile of the run.
     guest: od_machine::UnifiedGuest,
@@ -476,6 +477,7 @@ pub fn run(args: &[String]) -> ExitCode {
         peeks: options.peeks.clone(),
         op_histogram_out: options.op_histogram_out.clone(),
         no_turbo: options.no_turbo,
+        parallel: options.parallel,
         turbo_order: options.turbo_order,
         turbo_stats: options.turbo_stats || options.turbo_profile,
         turbo_profile: options.turbo_profile,
@@ -1122,6 +1124,7 @@ struct Diagnostics {
     op_histogram_out: Option<String>,
     /// The unified loop runs the general interpreter step only (`--no-turbo`).
     no_turbo: bool,
+    parallel: bool,
     /// M1c-2 diagnostic: generated-code order, fixed when turbo engines are created.
     turbo_order: od_machine::MemoryOrder,
     /// The statistics of the turbo engine go to stderr after the unified run (`--turbo-stats`,
@@ -1636,6 +1639,9 @@ fn boot(
     let mut op_histogram_result: Option<Result<Value, String>> = None;
     let op_histogram_path = diagnostics.op_histogram_out.clone();
     let run = if let Some(guest) = unified {
+        if diagnostics.parallel {
+            board.set_execution_mode(od_machine::ExecutionMode::Parallel);
+        }
         // The unified loop runs through the turbo engine (ADR-0022) unless `--no-turbo` asks for
         // the general step only: the runner owns the process's executable region and gives it to
         // the board. Without a region (another host, the region taken) the loop runs the general
@@ -1986,9 +1992,9 @@ fn boot(
                 "ipi_received": {"fixed": targeted[0], "nmi": targeted[1], "init": targeted[2], "sipi": targeted[3]},
                 "revocations_drained": board.turbo_revocations_drained(vcpu),
                 "revocations_sent": revoke.map(|v| v.0),
-                "revocation_wait_ns": {"value": null, "status": "not_applicable", "reason": "interleaved mode does not wait for revocations"},
+                "revocation_wait_ns": {"value": null, "status": if diagnostics.parallel { "not_measured" } else { "not_applicable" }, "reason": if diagnostics.parallel { "parallel wait time is not collected" } else { "interleaved mode does not wait for revocations" }},
                 "revoke_ack_sequence": revoke.map(|v| v.1),
-                "kick": {"value": null, "status": "not_applicable", "reason": "interleaved mode has no vCPU thread kicks"},
+                "kick": {"value": null, "status": if diagnostics.parallel { "not_measured" } else { "not_applicable" }, "reason": if diagnostics.parallel { "parallel kicks are not collected" } else { "interleaved mode has no vCPU thread kicks" }},
                 "spin": {"value": null, "status": "not_measured", "reason": "scheduler has no spin observation event"},
                 "init_applied": counters.init_applied, "sipi_applied": counters.started,
                 "first_sipi_ns": counters.first_sipi_ns,
@@ -2117,6 +2123,7 @@ fn boot(
 fn parse(args: &[String]) -> Result<Options, String> {
     let (mut image, mut com1_out, mut budget) = (None, None, None);
     let mut vcpus = None;
+    let mut parallel = false;
     let mut turbo_order = None;
     let mut fv_app = None;
     let mut nvram_reboot_out = None;
@@ -2156,8 +2163,10 @@ fn parse(args: &[String]) -> Result<Options, String> {
     let mut index = 0;
     while index < args.len() {
         let name = args[index].as_str();
-        if name == "--parallel" {
-            return Err("--parallel is not supported until M1d".to_owned());
+        if name == "--parallel" && !parallel {
+            parallel = true;
+            index += 1;
+            continue;
         }
         if name == "--tpm" && !tpm {
             tpm = true;
@@ -2518,8 +2527,26 @@ fn parse(args: &[String]) -> Result<Options, String> {
         return Err("--guest requires --cpu-loop unified".to_owned());
     }
     let vcpus = vcpus.unwrap_or(1);
-    let turbo_order = turbo_order.unwrap_or_default();
-    if turbo_order == od_machine::MemoryOrder::Tso && vcpus != 1 {
+    let turbo_order = turbo_order.unwrap_or(if parallel {
+        od_machine::MemoryOrder::Tso
+    } else {
+        od_machine::MemoryOrder::default()
+    });
+    if parallel && (vcpus < 2 || !unified || guest != Some(od_machine::UnifiedGuest::Windows)) {
+        return Err(
+            "--parallel requires --vcpus > 1 --cpu-loop unified --guest windows".to_owned(),
+        );
+    }
+    if parallel && turbo_order != od_machine::MemoryOrder::Tso {
+        return Err("--parallel requires --turbo-order tso".to_owned());
+    }
+    if parallel && (cr0_log.is_some() || xhci || phase_log.is_some() || framebuffer.is_some()) {
+        return Err(
+            "--parallel does not support --cr0-log, --xhci, --phase-log or --framebuffer-*"
+                .to_owned(),
+        );
+    }
+    if turbo_order == od_machine::MemoryOrder::Tso && vcpus != 1 && !parallel {
         return Err("--turbo-order tso requires --vcpus 1".to_owned());
     }
     if turbo_order == od_machine::MemoryOrder::Tso && !unified {
@@ -2531,6 +2558,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
     Ok(Options {
         image,
         vcpus,
+        parallel,
         turbo_order,
         guest: guest.unwrap_or_default(),
         ram_mib,
@@ -3185,7 +3213,7 @@ mod tests {
     }
 
     #[test]
-    fn smp_arguments_are_strict_and_parallel_is_refused() {
+    fn smp_arguments_are_strict_and_parallel_requires_windows_and_tso() {
         assert_eq!(parse(&unified_with(&[])).unwrap().vcpus, 1);
         assert_eq!(
             parse(&unified_with(&[])).unwrap().turbo_order,
@@ -3222,12 +3250,16 @@ mod tests {
             assert!(parse(&unified_with(&["--guest", "windows", "--vcpus", n])).is_err());
         }
         assert!(parse(&unified_with(&["--vcpus", "2"])).is_err());
-        assert!(
-            parse(&unified_with(&["--parallel"]))
-                .err()
-                .unwrap()
-                .contains("not supported")
-        );
+        assert!(parse(&unified_with(&["--parallel"])).is_err());
+        let parallel = ["--guest", "windows", "--vcpus", "2", "--parallel"];
+        let options = parse(&unified_with(&parallel)).unwrap();
+        assert!(options.parallel);
+        assert_eq!(options.turbo_order, od_machine::MemoryOrder::Tso);
+        for extra in [["--cr0-log", "2"], ["--phase-log", "log"]] {
+            let mut args = parallel.to_vec();
+            args.extend(extra);
+            assert!(parse(&unified_with(&args)).is_err());
+        }
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

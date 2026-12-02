@@ -1835,7 +1835,7 @@ pub struct FirmwareVcpuCounters {
     pub steps: u64,
     pub wakes: u64,
     pub halts: u64,
-    pub halted_ns: u64,
+    pub halted_ns: Option<u64>,
     pub init_applied: u64,
     pub started: u64,
     pub first_sipi_ns: Option<u64>,
@@ -2345,13 +2345,99 @@ fn run_firmware_unified_guest_inner(
             .state
             .cr3
             .get_or_insert(boot_cr3);
-        let smp_result = crate::firmware_board::windows_quantum::run_windows_interleaved_with_hook(
-            board,
-            instruction_budget,
-            hook,
-        );
-        // Derived board diagnostics (CR3 and the PCI CF8 latch) reflect the BSP's final vCPU and
-        // shared bus state, including a guest prefix that ran before a scheduler error.
+        let parallel = board.execution_mode() == crate::ExecutionMode::Parallel;
+        if parallel && hook.is_some() {
+            return Err(crate::FirmwareBoardError::Config(
+                "parallel Windows does not support quantum hooks",
+            ));
+        }
+        let smp_result = (|| {
+            if parallel {
+                let (report, local) = crate::firmware_board::windows_quantum::run_windows_parallel(
+                    board,
+                    instruction_budget,
+                )?;
+                if report.threads_started != board.vcpu_count()
+                    || report.threads_exited != board.vcpu_count()
+                {
+                    return Err(crate::FirmwareBoardError::Config(
+                        "parallel Windows workers did not all join",
+                    ));
+                }
+                let finished = match report.finished {
+                    crate::parallel_run::ParallelFinish::AllIdle => {
+                        crate::smp_scheduler::Finished::AllIdle
+                    }
+                    crate::parallel_run::ParallelFinish::BudgetExhausted => {
+                        crate::smp_scheduler::Finished::BudgetExhausted
+                    }
+                    crate::parallel_run::ParallelFinish::GuestStop(_) => {
+                        crate::smp_scheduler::Finished::Stopped
+                    }
+                    crate::parallel_run::ParallelFinish::Error { error, .. } => return Err(error),
+                    crate::parallel_run::ParallelFinish::Panicked { .. } => {
+                        return Err(crate::FirmwareBoardError::Config(
+                            "parallel Windows worker panicked",
+                        ));
+                    }
+                    crate::parallel_run::ParallelFinish::Stopped
+                    | crate::parallel_run::ParallelFinish::GuestExit { .. } => {
+                        return Err(crate::FirmwareBoardError::Config(
+                            "parallel Windows ended unexpectedly",
+                        ));
+                    }
+                };
+                let counters: Vec<_> = report
+                    .cpus
+                    .iter()
+                    .map(|c| crate::smp_scheduler::VcpuCounters {
+                        turns: c.calls,
+                        steps: c.steps,
+                        retired: c.retired,
+                        wakes: c.wakes,
+                        halts: c.halts,
+                        init_applied: c.init_applied,
+                        started: c.started,
+                        first_sipi_ns: c.first_sipi_ns,
+                        nmi_delivered: c.nmi_delivered,
+                        ..Default::default()
+                    })
+                    .collect();
+                let retired = counters.iter().map(|c| c.retired).sum();
+                let long_mode_ns = report.cpus.iter().map(|c| c.first_long_mode_ns).collect();
+                let mut observations =
+                    crate::firmware_board::windows_quantum::WindowsSmpObservations::default();
+                let mut cpl3 = Vec::with_capacity(local.len());
+                for mut entry in local {
+                    cpl3.push(entry.cpl3_retired);
+                    observations.exceptions += entry.smp.exceptions;
+                    observations.page_faults += entry.smp.page_faults;
+                    observations.general_protection_faults += entry.smp.general_protection_faults;
+                    observations.irq.irqs_delivered += entry.smp.irq.irqs_delivered;
+                    observations.irq.irq_refused_masked += entry.smp.irq.irq_refused_masked;
+                    observations.irq.irq_refused_shadow += entry.smp.irq.irq_refused_shadow;
+                    observations.cr3_changes.append(&mut entry.smp.cr3_changes);
+                }
+                observations.irq.irq0_edges = board.irq0_edges();
+                observations.irq.halt_wakes = counters.iter().map(|c| c.wakes).sum();
+                observations.irq.halt_idle_ns = report.idle_ns;
+                Ok((
+                    finished,
+                    counters,
+                    retired,
+                    cpl3,
+                    long_mode_ns,
+                    observations,
+                ))
+            } else {
+                crate::firmware_board::windows_quantum::run_windows_interleaved_with_hook(
+                    board,
+                    instruction_budget,
+                    hook,
+                )
+            }
+        })();
+        // After joining, the board is quiescent and can be read for diagnostic snapshots.
         let views_result = board.sync_linux_boot_views();
         let (finished, counters, retired, cpl3_retired, long_mode_ns, observations) = smp_result?;
         views_result?;
@@ -2383,7 +2469,7 @@ fn run_firmware_unified_guest_inner(
                             steps: c.steps,
                             wakes: c.wakes,
                             halts: c.halts,
-                            halted_ns: c.halted_ns,
+                            halted_ns: (!parallel).then_some(c.halted_ns),
                             init_applied: c.init_applied,
                             started: c.started,
                             first_sipi_ns: c.first_sipi_ns,

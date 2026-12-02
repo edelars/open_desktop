@@ -14,6 +14,70 @@ use crate::smp_scheduler::{
 use std::cell::Cell;
 use std::sync::Mutex;
 
+/// Thread-local observations are protected separately so a quantum never serializes its peers.
+#[derive(Default)]
+pub(crate) struct WindowsParallelObservation {
+    pub(crate) cpl3_retired: u64,
+    pub(crate) smp: WindowsSmpObservations,
+}
+
+pub(crate) fn run_windows_parallel(
+    board: &mut crate::LoadedFirmwareBoard,
+    budget: u64,
+) -> Result<
+    (
+        crate::parallel_run::ParallelReport,
+        Vec<WindowsParallelObservation>,
+    ),
+    FirmwareBoardError,
+> {
+    use crate::parallel_run::{
+        NmiPaging, ParallelConfig, QuantumCall, ThreadRunOptions, run_threads_rooted,
+    };
+    use std::time::Duration;
+
+    if board.cr0_journal().is_some() {
+        return Err(FirmwareBoardError::Config(
+            "parallel Windows does not support the CR0 journal",
+        ));
+    }
+    let shared = WindowsShared::interleaved(board.efer(), board.vcpu_count());
+    let observed: Vec<_> = (0..board.vcpu_count())
+        .map(|_| Mutex::new(WindowsParallelObservation::default()))
+        .collect();
+    let quantum = |call: QuantumCall<'_, '_>| {
+        let mut local = observed[call.cpu].lock().expect("Windows vCPU observation");
+        let WindowsParallelObservation { cpl3_retired, smp } = &mut *local;
+        run_windows_vcpu_quantum(call, &shared, cpl3_retired, None, smp)
+    };
+    let (report, finished) = run_threads_rooted(
+        board,
+        ParallelConfig {
+            quantum: 4096,
+            budget,
+            ..ParallelConfig::default()
+        },
+        &quantum,
+        None,
+        ThreadRunOptions {
+            source_free: true,
+            windows: true,
+            nmi_paging: NmiPaging::Board,
+            discard_startup_port_ticks: true,
+            fetch_cache: true,
+        },
+        |control| control.wait_finished(Duration::from_secs(24 * 60 * 60)),
+    )?;
+    if !finished {
+        return Err(FirmwareBoardError::Config("parallel Windows run timed out"));
+    }
+    let observed = observed
+        .into_iter()
+        .map(|slot| slot.into_inner().expect("Windows vCPU observation"))
+        .collect();
+    Ok((report, observed))
+}
+
 #[derive(Default)]
 pub(crate) struct WindowsSmpObservations {
     pub exceptions: u64,
@@ -343,6 +407,123 @@ mod tests {
             parts.rdtsc_clock.is_some(),
             "N>1 Windows has a shared TSC source"
         );
+
+        multi.set_execution_mode(ExecutionMode::Parallel);
+        let parts = multi.windows_thread_parts().unwrap();
+        assert_eq!(parts.vcpus.len(), 2);
+        assert!(parts.rdtsc_clock.is_some());
+    }
+
+    #[test]
+    fn parallel_windows_parts_refuse_xhci() {
+        let config = crate::FirmwareBoardConfig {
+            vcpu_count: 2,
+            pci_ecam: true,
+            xhci: Some(crate::xhci::XhciConfig::default()),
+            ..crate::FirmwareBoardConfig::default()
+        };
+        let mut board =
+            crate::firmware_board::assemble_board(&config, crate::PciEcam::new(), None, None)
+                .unwrap()
+                .into_linux_board(0x1000, 0x1000)
+                .unwrap();
+        board.set_execution_mode(ExecutionMode::Parallel);
+        assert_eq!(
+            board.windows_thread_parts().err(),
+            Some(FirmwareBoardError::Config(
+                "thread_parts: xHCI is not supported by parallel execution"
+            ))
+        );
+    }
+
+    #[test]
+    fn parallel_tsc_write_is_committed_after_retirement_and_device_time() {
+        use crate::parallel_run::{
+            NmiPaging, ParallelConfig, ThreadRunOptions, run_threads_rooted,
+        };
+        use std::time::Duration;
+
+        let mut board = fixture::board(2);
+        let requested = 123_456u64;
+        let (report, finished) = run_threads_rooted(
+            &mut board,
+            ParallelConfig {
+                budget: 1,
+                ..ParallelConfig::default()
+            },
+            &|call| {
+                call.vcpu.pending_tsc_write = Some(requested);
+                Ok(Executed {
+                    retired: 1,
+                    partial_rep: false,
+                    device_ns: 20,
+                })
+            },
+            None,
+            ThreadRunOptions {
+                windows: true,
+                source_free: true,
+                nmi_paging: NmiPaging::Board,
+                discard_startup_port_ticks: true,
+                fetch_cache: false,
+            },
+            |control| control.wait_finished(Duration::from_secs(5)),
+        )
+        .unwrap();
+        assert!(finished);
+        assert_eq!(
+            report.finished,
+            crate::parallel_run::ParallelFinish::BudgetExhausted
+        );
+        let bsp = board.vcpu(0).unwrap();
+        assert_eq!(bsp.pending_tsc_write, None);
+        assert_eq!(
+            bsp.guest_tsc_offset.wrapping_add(board.clock().tsc()),
+            requested
+        );
+        assert_eq!(board.vcpu(1).unwrap().guest_tsc_offset, 0);
+    }
+
+    #[test]
+    fn parallel_tsc_write_is_not_committed_when_device_charge_fails() {
+        use crate::parallel_run::{
+            NmiPaging, ParallelConfig, ThreadRunOptions, run_threads_rooted,
+        };
+        use std::time::Duration;
+
+        let mut board = fixture::board(2);
+        let (report, finished) = run_threads_rooted(
+            &mut board,
+            ParallelConfig {
+                budget: 1,
+                ..ParallelConfig::default()
+            },
+            &|call| {
+                call.vcpu.pending_tsc_write = Some(123_456);
+                Ok(Executed {
+                    retired: 1,
+                    partial_rep: false,
+                    device_ns: u64::MAX,
+                })
+            },
+            None,
+            ThreadRunOptions {
+                windows: true,
+                source_free: true,
+                nmi_paging: NmiPaging::Board,
+                discard_startup_port_ticks: true,
+                fetch_cache: false,
+            },
+            |control| control.wait_finished(Duration::from_secs(5)),
+        )
+        .unwrap();
+        assert!(finished);
+        assert!(matches!(
+            report.finished,
+            crate::parallel_run::ParallelFinish::Error { .. }
+        ));
+        assert_eq!(board.vcpu(0).unwrap().pending_tsc_write, Some(123_456));
+        assert_eq!(board.vcpu(0).unwrap().guest_tsc_offset, 0);
     }
 
     impl SplitLockGate for TestGate {

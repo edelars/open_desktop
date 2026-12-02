@@ -626,6 +626,7 @@ fn run_host_threads_inner<R>(
         &quantum,
         Some(on_thread_exit),
         crate::parallel_run::ThreadRunOptions {
+            windows: false,
             source_free: true,
             nmi_paging,
             discard_startup_port_ticks: false,

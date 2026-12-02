@@ -18,7 +18,7 @@
 //! `Halted`: woken when IF = 1 and a vector is acceptable, else the thread sleeps; `WaitForSipi` and
 //! `Shutdown`: the thread sleeps.
 //!
-//! **Kick and sleep.** A thread that has nothing to run parks (`thread::park`): it does not spin.
+//! **Kick and sleep.** A thread that has nothing to run spins for a bounded host duration, then parks (`thread::park`).
 //! Whatever gives its vCPU work posts it in the vCPU's Local APIC, and the APIC calls the wake
 //! sink ([`crate::apic_pair::WakeSink`]) under its lock: the sink sets the vCPU's `kick` flag and
 //! unparks its thread. The thread clears the flag BEFORE it looks at its APIC and sleeps only if
@@ -95,6 +95,8 @@ pub(crate) struct ParallelConfig {
     /// How long a vCPU waits for the other vCPUs to stand still around a split `LOCK` before the
     /// instruction fails (no effect).
     pub(crate) split_timeout: Duration,
+    /// Maximum host time to spin on a kick before parking; provisional pending M1d-9.
+    pub(crate) spin_duration: Duration,
     /// End the run when nothing can run and nothing can wake (the interleaved scheduler's
     /// `Finished::AllIdle`). `false`: the threads sleep and the run goes on until the controller
     /// ends it or something from outside (an IPI posted by the controller, a device) wakes a
@@ -105,6 +107,9 @@ pub(crate) struct ParallelConfig {
     /// tests hold the thread there and post an event, which is the window of the lost wake-up.
     #[cfg(test)]
     pub(crate) pre_sleep: Option<fn(usize)>,
+    /// Test injection after spinning, immediately before the final check and park.
+    #[cfg(test)]
+    pub(crate) pre_park: Option<fn(usize)>,
     /// Test injection (S6-36, the window of the barrier of S6-34 review m2): called by a thread
     /// in the barrier right after it has lowered its `safe` and `quiet` flags and before it reads
     /// the requests and raises them again. A thread that finds `safe` up and the stop in force
@@ -126,9 +131,12 @@ impl Default for ParallelConfig {
             quantum: crate::smp_scheduler::DEFAULT_QUANTUM,
             budget: u64::MAX,
             split_timeout: Duration::from_secs(30),
+            spin_duration: Duration::from_micros(50),
             end_when_idle: true,
             #[cfg(test)]
             pre_sleep: None,
+            #[cfg(test)]
+            pre_park: None,
             #[cfg(test)]
             barrier_window: None,
             #[cfg(test)]
@@ -174,6 +182,10 @@ impl ParallelFinish {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ParallelCpuReport {
     pub(crate) retired: u64,
+    pub(crate) steps: u64,
+    pub(crate) halts: u64,
+    pub(crate) first_sipi_ns: Option<u64>,
+    pub(crate) first_long_mode_ns: Option<u64>,
     /// Calls of the interpreter loop (the quantum calls).
     pub(crate) calls: u64,
     pub(crate) wakes: u64,
@@ -315,6 +327,10 @@ struct Cell {
     /// A call on an NVMe board may submit device work, or already owns an unfinished drain.
     nvme_work: AtomicBool,
     retired: AtomicU64,
+    steps: AtomicU64,
+    halts: AtomicU64,
+    first_sipi_ns: Mutex<Option<u64>>,
+    first_long_mode_ns: Mutex<Option<u64>>,
     calls: AtomicU64,
     wakes: AtomicU64,
     init_applied: AtomicU64,
@@ -336,6 +352,10 @@ impl Cell {
             quiet: AtomicBool::new(false),
             nvme_work: AtomicBool::new(false),
             retired: AtomicU64::new(0),
+            steps: AtomicU64::new(0),
+            halts: AtomicU64::new(0),
+            first_sipi_ns: Mutex::new(None),
+            first_long_mode_ns: Mutex::new(None),
             calls: AtomicU64::new(0),
             wakes: AtomicU64::new(0),
             init_applied: AtomicU64::new(0),
@@ -350,6 +370,10 @@ impl Cell {
     fn report(&self) -> ParallelCpuReport {
         ParallelCpuReport {
             retired: self.retired.load(SEQ),
+            steps: self.steps.load(SEQ),
+            halts: self.halts.load(SEQ),
+            first_sipi_ns: *lock(&self.first_sipi_ns),
+            first_long_mode_ns: *lock(&self.first_long_mode_ns),
             calls: self.calls.load(SEQ),
             wakes: self.wakes.load(SEQ),
             init_applied: self.init_applied.load(SEQ),
@@ -437,6 +461,7 @@ struct SharedState<'a> {
     /// A7 of S6-40: the boot processor locks the board interrupt source per operation during a
     /// host quantum. The ordinary interpreter quantum takes the lock across the call.
     source_free: bool,
+    windows: bool,
     refresh_device_lines: bool,
     kicks: Arc<Kicks>,
     cells: Vec<Cell>,
@@ -784,6 +809,18 @@ impl SharedState<'_> {
             self.kicks.unpark(owner);
         }
         self.idle_check();
+        let start = Instant::now();
+        while !self.kicks.flag(cpu)
+            && !self.finish.load(SEQ)
+            && start.elapsed() < self.config.spin_duration
+        {
+            std::hint::spin_loop();
+        }
+        #[cfg(test)]
+        if let Some(hook) = self.config.pre_park {
+            hook(cpu);
+        }
+        // Re-read after spinning. An unpark between this check and park supplies a token.
         while !self.kicks.flag(cpu) && !self.finish.load(SEQ) {
             thread::park();
         }
@@ -1038,6 +1075,9 @@ impl Worker<'_, '_, '_, '_> {
             }
             cell.init_applied.fetch_add(u64::from(applied.init), SEQ);
             cell.started.fetch_add(u64::from(applied.started), SEQ);
+            if applied.started {
+                lock(&cell.first_sipi_ns).get_or_insert_with(|| lock(&sh.owner).now_ns());
+            }
             let efer = self.nmi_efer.unwrap_or(vcpu.guest_efer);
             let gate = WorkerGate { shared: sh, cpu };
             match deliver_pending_nmi_of(
@@ -1141,6 +1181,8 @@ impl Worker<'_, '_, '_, '_> {
         let sh = self.shared;
         let cpu = self.cpu;
         let cell = &sh.cells[cpu];
+        let was_legacy = vcpu.legacy.is_some();
+        let was_running = vcpu.activity() == od_isa::CpuActivity::Running;
         let device_only = SERVICE_NVME && *nvme_pending;
         if SERVICE_NVME {
             // Publish possible device work before admitting the guest call.
@@ -1267,6 +1309,16 @@ impl Worker<'_, '_, '_, '_> {
                     FirmwareBoardError::Config("parallel: the clock refused the device charge")
                 })?;
             }
+            if let Some(requested) = vcpu.pending_tsc_write {
+                let clock = self.env.rdtsc_clock.ok_or(FirmwareBoardError::Config(
+                    "parallel: a TSC write requires the board clock",
+                ))?;
+                vcpu.guest_tsc_offset = requested.wrapping_sub(clock.snapshot().tsc());
+                vcpu.pending_tsc_write = None;
+            }
+            if was_legacy && vcpu.legacy.is_none() {
+                lock(&cell.first_long_mode_ns).get_or_insert(owner.now_ns());
+            }
             Ok(())
         })();
         if charge.is_ok() {
@@ -1280,6 +1332,11 @@ impl Worker<'_, '_, '_, '_> {
         // These instructions already changed guest state even if clock accounting failed.
         cell.calls.fetch_add(1, SEQ);
         cell.retired.fetch_add(executed.retired, SEQ);
+        cell.steps
+            .fetch_add(executed.retired + u64::from(executed.partial_rep), SEQ);
+        if was_running && vcpu.activity() == od_isa::CpuActivity::Halted {
+            cell.halts.fetch_add(1, SEQ);
+        }
         charge?;
         let unused = left - executed.retired;
         if unused != 0 {
@@ -1381,7 +1438,7 @@ impl Worker<'_, '_, '_, '_> {
             *consecutive_faults = 0;
         }
         let left = budget.saturating_sub(executed.retired);
-        if legacy.entered_long_mode && left > 0 {
+        if legacy.entered_long_mode && left > 0 && !self.shared.windows {
             let rest = quantum(vcpu, source, left, consecutive_faults, stop)
                 .map_err(|failure| failure.with_prefix(executed))?;
             executed = executed.followed_by(rest);
@@ -1641,6 +1698,7 @@ pub(crate) fn run_threads_with<R>(
         on_thread_exit,
         ThreadRunOptions {
             source_free,
+            windows: false,
             nmi_paging: NmiPaging::Board,
             discard_startup_port_ticks: true,
             fetch_cache: false,
@@ -1659,6 +1717,7 @@ pub(crate) enum NmiPaging<'a> {
 
 pub(crate) struct ThreadRunOptions<'a> {
     pub(crate) source_free: bool,
+    pub(crate) windows: bool,
     pub(crate) nmi_paging: NmiPaging<'a>,
     pub(crate) discard_startup_port_ticks: bool,
     pub(crate) fetch_cache: bool,
@@ -1700,11 +1759,16 @@ fn run_threads_inner<R>(
 ) -> Result<(ParallelReport, R), FirmwareBoardError> {
     let ThreadRunOptions {
         source_free,
+        windows,
         nmi_paging,
         discard_startup_port_ticks,
         fetch_cache,
     } = options;
-    let parts = board.thread_parts()?;
+    let parts = if windows {
+        board.windows_thread_parts()?
+    } else {
+        board.thread_parts()?
+    };
     let ThreadParts {
         bus,
         vcpus,
@@ -1763,6 +1827,7 @@ fn run_threads_inner<R>(
         count,
         config,
         source_free,
+        windows,
         refresh_device_lines: irq_source.needs_device_line_refresh(),
         kicks: Arc::clone(&kicks),
         cells: vcpus.iter().map(Cell::new).collect(),
@@ -3143,8 +3208,10 @@ mod tests {
             quantum,
             budget,
             split_timeout: Duration::from_secs(20),
+            spin_duration: Duration::from_micros(50),
             end_when_idle: true,
             pre_sleep: None,
+            pre_park: None,
             barrier_window: None,
             standing_window: None,
         }
@@ -3586,7 +3653,7 @@ mod tests {
             .and_then(|text| text.parse().ok())
             .unwrap_or(50_000);
         wake_up_around_the_sleep(rounds);
-        wake_up_between_the_look_and_the_park(rounds / 10);
+        wake_up_between_the_look_and_the_park(rounds / 10, false);
     }
 
     fn wake_up_around_the_sleep(rounds: u32) {
@@ -3690,15 +3757,28 @@ mod tests {
     /// after its look, loses it (the mutations recorded in MACHINE_CONTRACT.md, S6-34).
     #[test]
     fn a_wake_up_posted_while_the_vcpu_is_between_its_look_and_its_park_is_never_lost() {
-        wake_up_between_the_look_and_the_park(500);
+        wake_up_between_the_look_and_the_park(500, false);
     }
 
-    fn wake_up_between_the_look_and_the_park(rounds: u32) {
+    #[test]
+    fn wake_up_at_spin_park_boundary() {
+        wake_up_between_the_look_and_the_park(500, true);
+    }
+
+    #[test]
+    #[ignore = "50,000 wake-boundary rounds"]
+    fn wake_up_at_spin_park_boundary_many_rounds() {
+        wake_up_between_the_look_and_the_park(50_000, true);
+    }
+
+    fn wake_up_between_the_look_and_the_park(rounds: u32, at_park: bool) {
         let _injection = lock(&TEST_INJECTION);
         let mut board = sleeping_ap_board_with_a_busy_boot_processor();
         let sender = board.local_apic_of(0).unwrap();
         let config = ParallelConfig {
-            pre_sleep: Some(hold_vcpu_1_at_the_start_of_its_sleep),
+            pre_sleep: (!at_park).then_some(hold_vcpu_1_at_the_start_of_its_sleep),
+            pre_park: at_park.then_some(hold_vcpu_1_at_the_start_of_its_sleep),
+            spin_duration: Duration::from_micros(50),
             ..open_config(8)
         };
         let rounds_total = rounds;
@@ -3748,7 +3828,7 @@ mod tests {
         assert!(dword(&mut board, COUNTER_1) >= rounds_total, "{report:?}");
     }
 
-    /// A vCPU asleep in `HLT` does not spin: while nothing is posted it makes no call and no step.
+    /// A vCPU asleep in `HLT` makes no guest call or step while nothing is posted.
     #[test]
     fn a_sleeping_vcpu_runs_nothing_and_acknowledges_a_stop_at_once() {
         let mut board = sleeping_ap_board();
