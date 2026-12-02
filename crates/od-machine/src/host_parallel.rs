@@ -631,6 +631,7 @@ fn run_host_threads_inner<R>(
             nmi_paging,
             discard_startup_port_ticks: false,
             fetch_cache: false,
+            frame_observer: None,
         },
         |control| controller(&HostParallelControl { inner: control }),
     )?;

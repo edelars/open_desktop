@@ -256,9 +256,9 @@ pub use linux_direct::{
     UnifiedGuestCellSeed, UnifiedGuestCpl0Cells, UnsupportedMsr, load_linux_direct_board,
     load_linux_direct_board_with_nvme, load_linux_direct_board_with_nvme_and_vcpus,
     load_linux_direct_board_with_vcpus, run_firmware_unified, run_firmware_unified_guest,
-    run_firmware_unified_guest_with_quantum_hook, run_firmware_unified_marked,
-    run_firmware_unified_profiled, run_firmware_unified_traced, run_linux_direct_board,
-    run_linux_direct_board_set, run_linux_direct_board_set_observed,
+    run_firmware_unified_guest_with_parallel_frames, run_firmware_unified_guest_with_quantum_hook,
+    run_firmware_unified_marked, run_firmware_unified_profiled, run_firmware_unified_traced,
+    run_linux_direct_board, run_linux_direct_board_set, run_linux_direct_board_set_observed,
     run_linux_direct_board_set_user_mode, run_linux_direct_board_set_user_mode_interleaved,
     run_linux_direct_board_set_user_mode_parallel, run_linux_direct_board_set_user_mode_threaded,
     run_linux_direct_board_set_user_mode_with_delay_tsc_summary,
@@ -398,7 +398,7 @@ pub use paged_probe::{
 pub use paged_vcpu_session::{
     PagedProbeProfile, PagedVcpuError, PagedVcpuHostState, PagedVcpuSession,
 };
-pub use parallel_run::HostNmiPaging;
+pub use parallel_run::{HostNmiPaging, ParallelFrameObserver};
 pub use stage4_alias_probe::load_stage4_alias_probe;
 pub use stage4_cpl3_syscall_probe::{
     LoadedStage4Cpl3SyscallProbe, STAGE4_CPL3_SYSCALL_DATA_GPA, STAGE4_CPL3_SYSCALL_FINAL_RIP,

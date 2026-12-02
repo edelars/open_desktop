@@ -1677,7 +1677,34 @@ fn boot(
                 .enable_device_error_log(limit, od_machine::DEVICE_ERROR_LOG_GROUP_LIMIT);
         }
         // S7-31c: the ROM and the guest in the CPL0 profile set loop (ADR-0013 variant (b)).
-        let run = if let Some(journal) = diagnostics.journal.as_mut() {
+        let run = if diagnostics.parallel && diagnostics.journal.is_some() {
+            let journal = diagnostics.journal.as_mut().expect("checked");
+            let interval = journal
+                .frame_interval()
+                .expect("parallel journal only permits frames");
+            let journal = std::sync::Mutex::new(journal);
+            let callback = |now,
+                            retired,
+                            bus: &od_machine::MachineBus,
+                            display: &od_machine::DisplayHandle| {
+                journal
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .parallel_frame(now, retired, bus, display);
+            };
+            let observer = od_machine::ParallelFrameObserver::new(interval, &callback)
+                .expect("positive interval");
+            od_machine::run_firmware_unified_guest_with_parallel_frames(
+                &mut board,
+                budget,
+                mark_rip,
+                trace_calls.to_vec(),
+                trace_system_table,
+                op_histogram_path.is_some(),
+                guest,
+                &observer,
+            )
+        } else if let Some(journal) = diagnostics.journal.as_mut() {
             od_machine::run_firmware_unified_guest_with_quantum_hook(
                 &mut board,
                 budget,
@@ -2540,11 +2567,8 @@ fn parse(args: &[String]) -> Result<Options, String> {
     if parallel && turbo_order != od_machine::MemoryOrder::Tso {
         return Err("--parallel requires --turbo-order tso".to_owned());
     }
-    if parallel && (cr0_log.is_some() || xhci || phase_log.is_some() || framebuffer.is_some()) {
-        return Err(
-            "--parallel does not support --cr0-log, --xhci, --phase-log or --framebuffer-*"
-                .to_owned(),
-        );
+    if parallel && (cr0_log.is_some() || xhci || phase_log.is_some()) {
+        return Err("--parallel does not support --cr0-log, --xhci or --phase-log".to_owned());
     }
     if turbo_order == od_machine::MemoryOrder::Tso && vcpus != 1 && !parallel {
         return Err("--turbo-order tso requires --vcpus 1".to_owned());
@@ -3342,6 +3366,68 @@ mod tests {
         config.vcpu_count = 2;
         let mut diagnostics = Diagnostics {
             no_turbo: true,
+            journal_config: Some(JournalConfig {
+                phase_log: None,
+                frames: Some(FrameDumpConfig {
+                    dir: frames.clone(),
+                    every_ns: 1000,
+                    max_files: 4,
+                    max_bytes: 1 << 20,
+                }),
+            }),
+            ..Diagnostics::default()
+        };
+        let result = boot(
+            &rom,
+            &config,
+            100,
+            dir.join("com1").to_str().unwrap(),
+            None,
+            &[],
+            &mut diagnostics,
+            Some(od_machine::UnifiedGuest::Windows),
+            None,
+            &[],
+            None,
+            &[],
+        );
+        let Err((value, _)) = result else {
+            panic!("unmapped port must stop the SMP run")
+        };
+        assert!(value["journal"]["framebuffer_dumps"].is_object());
+        let mut files: Vec<_> = fs::read_dir(&frames)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        files.sort();
+        assert_eq!(files.len(), 2);
+        let first = fs::read(&files[0]).unwrap();
+        let last = fs::read(&files[1]).unwrap();
+        assert_eq!(u64::from_le_bytes(first[56..64].try_into().unwrap()), 8);
+        assert_eq!(u64::from_le_bytes(last[56..64].try_into().unwrap()), 10);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn parallel_error_final_frame_uses_accounted_retired_prefix() {
+        let dir = TempDir::new("unified-error-frame");
+        let frames = dir.join("frames");
+        let mut code = vec![0x48, 0xbb]; // movabs rbx, display registers
+        code.extend_from_slice(&od_machine::DISPLAY_REGISTERS_BASE.to_le_bytes());
+        for (offset, value) in [(0x40, 4u32), (0x44, 4), (0x48, 1), (0x4c, 1)] {
+            code.extend_from_slice(&[0xc7, 0x43, offset]);
+            code.extend_from_slice(&value.to_le_bytes());
+        }
+        code.extend_from_slice(&[0x31, 0xc0, 0x89, 0x83, 0x80, 0, 0, 0]); // xor eax; doorbell
+        code.extend_from_slice(&[0x0f, 0x31, 0x89, 0x83, 0x80, 0, 0, 0]); // rdtsc; new frame
+        code.extend_from_slice(&[0xba, 0x34, 0x12, 0, 0, 0xec]); // unmapped IN -> error
+        let rom = rom_with_code_and_minor(&code, u16::MAX);
+        let mut config = board_config(None, false, None);
+        apply_unified(&mut config);
+        config.vcpu_count = 2;
+        let mut diagnostics = Diagnostics {
+            no_turbo: true,
+            parallel: true,
             journal_config: Some(JournalConfig {
                 phase_log: None,
                 frames: Some(FrameDumpConfig {

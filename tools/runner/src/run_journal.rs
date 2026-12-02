@@ -1,12 +1,9 @@
 //! Phase journal and periodic screen dumps (S8-11).
 //!
-//! Both are driven by the machine owner between quanta: the hook of
-//! `LoadedFirmwareBoard::run_boot_with_quantum_hook` reads the COM1 transcript, the virtual clock and the
-//! display through a shared reference (the hook gets no mutable reference to the machine). The
-//! journal calls only reading methods of the machine (`diagnostic_*`, `read_*`); the type would
-//! also allow `&self` methods that change display state, which the journal does not call. It does
-//! not cut quanta (it sees the boundaries the guest's own I/O creates). Nothing here is read from another
-//! thread while a quantum runs.
+//! The sequential journal reads the board between quanta. In parallel Windows,
+//! periodic frames are copied by a vCPU worker after charging virtual time; the
+//! display registers are synchronized and framebuffer pixels may be torn while
+//! another worker writes. Phase logging remains unavailable in parallel mode.
 
 use od_machine::{DisplayReadError, FrameInfo, LoadedFirmwareBoard, QuantumProgress};
 use serde_json::{Value, json};
@@ -23,7 +20,8 @@ pub const DUMP_HEADER_BYTES: usize = 64;
 
 /// The header of a raw dump. Little-endian: magic, header size, width, height, stride, format,
 /// a reserved word, then the frame generation, the mode-change count, the virtual time (ns)
-/// and the retired instructions of the run at the moment of the read.
+/// and retired instructions at the capture boundary. In parallel these metadata
+/// are sampled when the deadline is claimed, before the pixel copy completes.
 pub fn dump_header(info: &FrameInfo, virtual_ns: u64, retired: u64) -> [u8; DUMP_HEADER_BYTES] {
     let mut header = [0u8; DUMP_HEADER_BYTES];
     header[..8].copy_from_slice(DUMP_MAGIC);
@@ -291,6 +289,24 @@ impl RunJournal {
         }
     }
 
+    pub fn frame_interval(&self) -> Option<u64> {
+        self.frames.as_ref().map(|frames| frames.config.every_ns)
+    }
+
+    pub fn parallel_frame(
+        &mut self,
+        now: u64,
+        retired: u64,
+        bus: &od_machine::MachineBus,
+        display: &od_machine::DisplayHandle,
+    ) {
+        if let Some(frames) = &mut self.frames {
+            frames.poll_frame(display, now, retired, false, true, |buffer| {
+                display.read_frame_into(bus, buffer)
+            });
+        }
+    }
+
     /// Called at every quantum boundary at which the run continues.
     pub fn at_boundary(&mut self, board: &LoadedFirmwareBoard, progress: QuantumProgress) {
         self.scan_com1(board, progress);
@@ -388,12 +404,26 @@ impl FrameDumper {
     /// generation (or mode) changed since the last written one.
     fn poll(&mut self, board: &LoadedFirmwareBoard, retired: u64, force: bool) {
         let now = board.clock().now_ns();
+        let display = board.display();
+        self.poll_frame(&display, now, retired, force, false, |buffer| {
+            board.read_display_frame_into(buffer)
+        });
+    }
+
+    fn poll_frame(
+        &mut self,
+        display: &od_machine::DisplayHandle,
+        now: u64,
+        retired: u64,
+        force: bool,
+        concurrent: bool,
+        copy: impl FnOnce(&mut [u8]) -> Result<od_machine::FrameInfo, DisplayReadError>,
+    ) {
         if self.error.is_some() || (!force && now < self.next_due_ns) {
             return;
         }
         let every = self.config.every_ns;
         self.next_due_ns = (now / every).saturating_add(1).saturating_mul(every);
-        let display = board.display();
         if !display.has_current_frame() {
             return;
         }
@@ -409,9 +439,14 @@ impl FrameDumper {
             return;
         }
         let mut buffer = vec![0u8; file_bytes as usize];
-        let info = match board.read_display_frame_into(&mut buffer[DUMP_HEADER_BYTES..]) {
+        let info = match copy(&mut buffer[DUMP_HEADER_BYTES..]) {
             Ok(info) => info,
             Err(DisplayReadError::NoActiveMode | DisplayReadError::NoFrame) => return,
+            Err(DisplayReadError::ModeChanged | DisplayReadError::BufferLength { .. })
+                if concurrent =>
+            {
+                return;
+            }
             Err(error) => {
                 self.error = Some(format!("{error:?}"));
                 return;

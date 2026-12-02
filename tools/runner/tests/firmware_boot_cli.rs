@@ -1175,6 +1175,52 @@ fn two_frame_program() -> Vec<u8> {
     code
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn parallel_windows_writes_periodic_frames() {
+    let mut rom = image(&two_frame_program());
+    rom[0x2a..0x2c].copy_from_slice(&u16::MAX.to_le_bytes());
+    rom[0x30..0x34].fill(0);
+    let crc = crc32(&rom);
+    rom[0x30..0x34].copy_from_slice(&crc.to_le_bytes());
+    let dir = scratch("parallel-frames");
+    let shots = dir.join("shots");
+    let run = invoke_with_args(
+        &rom,
+        "10000",
+        &[
+            "--cpu-loop",
+            "unified",
+            "--guest",
+            "windows",
+            "--vcpus",
+            "2",
+            "--parallel",
+            "--turbo-order",
+            "tso",
+            "--no-turbo",
+            "--framebuffer-every",
+            "0.000000001",
+            "--framebuffer-dir",
+            shots.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(run.output.status.code(), Some(0), "{:?}", run.output);
+    let value = report(&run);
+    assert_eq!(value["journal"]["framebuffer_dumps"]["files"], 2, "{value}");
+    let mut files: Vec<_> = fs::read_dir(&shots)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    files.sort();
+    assert_eq!(files.len(), 2);
+    for file in files {
+        assert_eq!(&fs::read(file).unwrap()[..8], b"ODFBRAW1");
+    }
+    fs::remove_dir_all(dir).unwrap();
+    fs::remove_file(run.com1).unwrap();
+}
+
 #[test]
 fn the_report_with_the_journal_equals_the_report_without_it_except_the_journal_field() {
     let rom = image(&two_frame_program());

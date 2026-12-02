@@ -1111,7 +1111,7 @@ mod tests {
         };
         assert!(board.enable_turbo_parts_with_order(arenas, crate::turbo::MemoryOrder::Tso));
         let (report, observations) =
-            crate::firmware_board::windows_quantum::run_windows_parallel(&mut board, 100_000)
+            crate::firmware_board::windows_quantum::run_windows_parallel(&mut board, 100_000, None)
                 .unwrap();
         assert_eq!(
             report.finished,

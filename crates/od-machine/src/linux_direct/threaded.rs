@@ -207,6 +207,7 @@ fn run_threaded(
             nmi_paging: NmiPaging::Board,
             discard_startup_port_ticks: true,
             fetch_cache: members.fetch_cache,
+            frame_observer: None,
         },
         |control| control.wait_finished(options.timeout),
     )

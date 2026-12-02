@@ -44,6 +44,7 @@ pub(crate) struct WindowsParallelObservation {
 pub(crate) fn run_windows_parallel(
     board: &mut crate::LoadedFirmwareBoard,
     budget: u64,
+    frame_observer: Option<&crate::ParallelFrameObserver<'_>>,
 ) -> Result<
     (
         crate::parallel_run::ParallelReport,
@@ -89,6 +90,7 @@ pub(crate) fn run_windows_parallel(
             nmi_paging: NmiPaging::Board,
             discard_startup_port_ticks: true,
             fetch_cache: true,
+            frame_observer,
         },
         |control| control.wait_finished(Duration::from_secs(24 * 60 * 60)),
     )?;
@@ -483,6 +485,183 @@ mod tests {
     }
 
     #[test]
+    fn parallel_frame_metadata_follows_clock_charge_order() {
+        use crate::parallel_run::{
+            NmiPaging, ParallelConfig, ThreadRunOptions, run_threads_rooted,
+        };
+        use std::sync::Barrier;
+        use std::time::Duration;
+        let mut board = fixture::board(2);
+        let cr3 = tables(&mut board, TABLES_1, 0x80_0000, 0);
+        install(
+            &mut board,
+            1,
+            long_state(CODE_1, STACK_1, cr3, false),
+            FIRMWARE_EFER,
+        );
+        let barrier = Barrier::new(2);
+        let seen = Mutex::new(Vec::new());
+        let callback = |now, retired, _: &crate::MachineBus, _: &crate::DisplayHandle| {
+            if now == 1 {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            seen.lock().unwrap().push((now, retired));
+        };
+        let frames = crate::ParallelFrameObserver::new(1, &callback).unwrap();
+        let (report, finished) = run_threads_rooted(
+            &mut board,
+            ParallelConfig {
+                budget: 2,
+                quantum: 1,
+                ..ParallelConfig::default()
+            },
+            &|call| {
+                barrier.wait();
+                call.vcpu.state.activity = Some(CpuActivity::Halted);
+                call.vcpu.state.rflags &= !(1 << 9);
+                Ok(Executed {
+                    retired: 1,
+                    ..Executed::default()
+                })
+            },
+            None,
+            ThreadRunOptions {
+                windows: true,
+                source_free: true,
+                nmi_paging: NmiPaging::Board,
+                discard_startup_port_ticks: true,
+                fetch_cache: false,
+                frame_observer: Some(&frames),
+            },
+            |control| control.wait_finished(Duration::from_secs(5)),
+        )
+        .unwrap();
+        assert!(finished);
+        assert_eq!(
+            report.finished,
+            crate::parallel_run::ParallelFinish::BudgetExhausted
+        );
+        assert_eq!(*seen.lock().unwrap(), [(1, 1), (2, 2)]);
+    }
+
+    #[test]
+    fn parallel_idle_frames_require_a_real_wake_and_coalesce_to_it() {
+        use crate::irq_source::BoardIrqSource;
+        use crate::parallel_run::{
+            NmiPaging, ParallelConfig, ThreadRunOptions, run_threads_rooted,
+        };
+        use std::time::Duration;
+        struct WakeAt {
+            clock: crate::virtual_clock::VirtualClockHandle,
+            wake: Option<u64>,
+        }
+        impl BoardIrqSource for WakeAt {
+            fn pending_vector(&self) -> Option<u8> {
+                None
+            }
+            fn acknowledge(&mut self, _: u8) {}
+            fn next_deadline_ns(&self) -> Option<u64> {
+                self.wake_ns()
+            }
+            fn wake_ns(&self) -> Option<u64> {
+                self.wake
+                    .filter(|wake| *wake > self.clock.snapshot().now_ns())
+            }
+        }
+        for wake in [None, Some(10)] {
+            let mut board = fixture::board(2);
+            let clock = board.clock_handle().clone();
+            board.set_irq_source(Box::new(WakeAt { clock, wake }));
+            let bsp = board.vcpu_mut(0).unwrap();
+            bsp.state.activity = Some(CpuActivity::Halted);
+            bsp.state.rflags |= 1 << 9;
+            let seen = Mutex::new(Vec::new());
+            let callback = |now, retired, _: &crate::MachineBus, _: &crate::DisplayHandle| {
+                seen.lock().unwrap().push((now, retired));
+            };
+            let frames = crate::ParallelFrameObserver::new(3, &callback).unwrap();
+            let (report, finished) = run_threads_rooted(
+                &mut board,
+                ParallelConfig {
+                    budget: 100,
+                    ..ParallelConfig::default()
+                },
+                &|_| panic!("a halted CPU cannot retire"),
+                None,
+                ThreadRunOptions {
+                    windows: true,
+                    source_free: true,
+                    nmi_paging: NmiPaging::Board,
+                    discard_startup_port_ticks: true,
+                    fetch_cache: false,
+                    frame_observer: Some(&frames),
+                },
+                |control| control.wait_finished(Duration::from_secs(5)),
+            )
+            .unwrap();
+            assert!(finished);
+            assert_eq!(
+                report.finished,
+                crate::parallel_run::ParallelFinish::AllIdle
+            );
+            assert_eq!(
+                *seen.lock().unwrap(),
+                if wake.is_some() {
+                    vec![(3, 0), (10, 0)]
+                } else {
+                    vec![]
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn parallel_frames_cut_quantum_and_emit_multiple_deadlines() {
+        use crate::parallel_run::{
+            NmiPaging, ParallelConfig, ThreadRunOptions, run_threads_rooted,
+        };
+        use std::time::Duration;
+        let mut board = fixture::board(2);
+        let seen = Mutex::new(Vec::new());
+        let callback =
+            |now, _retired, _bus: &crate::MachineBus, _display: &crate::DisplayHandle| {
+                seen.lock().unwrap().push(now);
+            };
+        let frames = crate::ParallelFrameObserver::new(3, &callback).unwrap();
+        let (report, finished) = run_threads_rooted(
+            &mut board,
+            ParallelConfig {
+                budget: 10,
+                quantum: 100,
+                ..ParallelConfig::default()
+            },
+            &|call| {
+                Ok(Executed {
+                    retired: call.budget,
+                    ..Executed::default()
+                })
+            },
+            None,
+            ThreadRunOptions {
+                windows: true,
+                source_free: true,
+                nmi_paging: NmiPaging::Board,
+                discard_startup_port_ticks: true,
+                fetch_cache: false,
+                frame_observer: Some(&frames),
+            },
+            |control| control.wait_finished(Duration::from_secs(5)),
+        )
+        .unwrap();
+        assert!(finished);
+        assert_eq!(
+            report.finished,
+            crate::parallel_run::ParallelFinish::BudgetExhausted
+        );
+        assert_eq!(*seen.lock().unwrap(), [3, 6, 9]);
+    }
+
+    #[test]
     fn parallel_tsc_write_is_committed_after_retirement_and_device_time() {
         use crate::parallel_run::{
             NmiPaging, ParallelConfig, ThreadRunOptions, run_threads_rooted,
@@ -512,6 +691,7 @@ mod tests {
                 nmi_paging: NmiPaging::Board,
                 discard_startup_port_ticks: true,
                 fetch_cache: false,
+                frame_observer: None,
             },
             |control| control.wait_finished(Duration::from_secs(5)),
         )
@@ -564,6 +744,7 @@ mod tests {
                 nmi_paging: NmiPaging::Board,
                 discard_startup_port_ticks: true,
                 fetch_cache: false,
+                frame_observer: None,
             },
             |control| control.wait_finished(Duration::from_secs(5)),
         )
@@ -608,6 +789,7 @@ mod tests {
                 nmi_paging: NmiPaging::Board,
                 discard_startup_port_ticks: true,
                 fetch_cache: false,
+                frame_observer: None,
             },
             |control| control.wait_finished(Duration::from_secs(5)),
         )
@@ -951,7 +1133,7 @@ mod tests {
         };
         board.set_execution_mode(ExecutionMode::Parallel);
         assert!(board.enable_turbo_parts_with_order(arenas, crate::turbo::MemoryOrder::Tso));
-        run_windows_parallel(&mut board, 100).unwrap();
+        run_windows_parallel(&mut board, 100, None).unwrap();
         let mut bytes = board.com1_transcript().to_vec();
         bytes.sort_unstable();
         assert_eq!(bytes, b"AB");
@@ -1411,6 +1593,7 @@ mod tests {
                 nmi_paging: NmiPaging::Board,
                 discard_startup_port_ticks: true,
                 fetch_cache: true,
+                frame_observer: None,
             },
             |control| control.wait_finished(Duration::from_secs(60)),
         )
@@ -1524,6 +1707,7 @@ mod tests {
                 nmi_paging: NmiPaging::Board,
                 discard_startup_port_ticks: true,
                 fetch_cache: true,
+                frame_observer: None,
             },
             |control| {
                 assert!(

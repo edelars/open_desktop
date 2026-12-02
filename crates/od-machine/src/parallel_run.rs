@@ -506,6 +506,73 @@ impl BoardIrqSource for ScopedBoardSource<'_, '_> {
 }
 
 /// State shared by the threads and the controller.
+/// A periodic diagnostic frame callback for the parallel Windows scheduler.
+/// The callback reads atomic framebuffer storage and can observe torn pixels.
+pub struct ParallelFrameObserver<'a> {
+    every_ns: u64,
+    next_ns: AtomicU64,
+    issued: AtomicU64,
+    completed: Mutex<u64>,
+    ready: std::sync::Condvar,
+    callback: &'a (dyn Fn(u64, u64, &crate::MachineBus, &crate::DisplayHandle) + Sync),
+}
+impl<'a> ParallelFrameObserver<'a> {
+    pub fn new(
+        every_ns: u64,
+        callback: &'a (dyn Fn(u64, u64, &crate::MachineBus, &crate::DisplayHandle) + Sync),
+    ) -> Option<Self> {
+        (every_ns != 0).then(|| Self {
+            every_ns,
+            next_ns: AtomicU64::new(every_ns),
+            issued: AtomicU64::new(0),
+            completed: Mutex::new(0),
+            ready: std::sync::Condvar::new(),
+            callback,
+        })
+    }
+    fn deadline(&self) -> Option<u64> {
+        let next = self.next_ns.load(SEQ);
+        (next != u64::MAX).then_some(next)
+    }
+    // Called only under the clock owner. Coalesce missed periods just as the sequential dumper.
+    fn claim(&self, now: u64) -> Option<u64> {
+        if self.deadline().is_none_or(|next| now < next) {
+            return None;
+        }
+        let next = (now / self.every_ns)
+            .saturating_add(1)
+            .saturating_mul(self.every_ns);
+        self.next_ns.store(next, SEQ);
+        Some(self.issued.fetch_add(1, SEQ))
+    }
+    fn emit(
+        &self,
+        ticket: u64,
+        now: u64,
+        retired: u64,
+        bus: &crate::MachineBus,
+        display: &crate::DisplayHandle,
+    ) {
+        let mut completed = lock(&self.completed);
+        while *completed != ticket {
+            completed = self
+                .ready
+                .wait(completed)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        // Advance even if a callback panics, so the peer can observe termination.
+        struct Done<'a>(&'a ParallelFrameObserver<'a>, MutexGuard<'a, u64>);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                *self.1 += 1;
+                self.0.ready.notify_all();
+            }
+        }
+        let _done = Done(self, completed);
+        (self.callback)(now, retired, bus, display);
+    }
+}
+
 struct SharedState<'a> {
     count: usize,
     config: ParallelConfig,
@@ -514,6 +581,10 @@ struct SharedState<'a> {
     source_free: bool,
     windows: bool,
     refresh_device_lines: bool,
+    frame_observer: Option<&'a ParallelFrameObserver<'a>>,
+    frame_retired: AtomicU64,
+    frame_bus: &'a crate::MachineBus,
+    frame_display: crate::DisplayHandle,
     kicks: Arc<Kicks>,
     cells: Vec<Cell>,
     /// The controller asks every vCPU to stand still.
@@ -548,6 +619,15 @@ fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl SharedState<'_> {
+    fn frame_deadline(&self) -> Option<u64> {
+        self.frame_observer
+            .and_then(ParallelFrameObserver::deadline)
+    }
+    fn emit_frame(&self, now: u64, ticket: u64, retired: u64) {
+        if let Some(observer) = self.frame_observer {
+            observer.emit(ticket, now, retired, self.frame_bus, &self.frame_display);
+        }
+    }
     fn other_split(&self, cpu: usize) -> bool {
         let owner = self.split_owner.load(SEQ);
         owner != NO_OWNER && owner != cpu
@@ -887,6 +967,7 @@ impl SharedState<'_> {
             return;
         }
         let mut owner = lock(&self.owner);
+        let mut sampled_frame = false;
         for _ in 0..64 {
             // Under the owner's lock: a stop-all that was requested meanwhile is not crossed (the
             // clock stands while stopped).
@@ -933,6 +1014,16 @@ impl SharedState<'_> {
             if !self.quiescent_for_idle() {
                 return;
             }
+            // A frame is not a wake source. Include its deadline only when an actual
+            // interrupt can advance idle time; otherwise a halted guest would never finish.
+            if !sampled_frame
+                && let crate::idle_arbiter::IdleDecision::AdvanceTo(wake) =
+                    crate::idle_arbiter::decide(now, false, &views, &deadlines)
+                && let Some(frame) = self.frame_deadline()
+                && frame < wake
+            {
+                deadlines.push(frame);
+            }
             let step = match owner.idle_step(false, &views, &deadlines) {
                 Ok(step) => step,
                 Err(error) => {
@@ -951,6 +1042,17 @@ impl SharedState<'_> {
                     return;
                 }
             };
+            let frame_now = (step.idle_ns > 0).then(|| owner.now_ns()).and_then(|now| {
+                self.frame_observer
+                    .and_then(|observer| observer.claim(now))
+                    .map(|ticket| (now, ticket, self.frame_retired.load(SEQ)))
+            });
+            if let Some((now, ticket, retired)) = frame_now {
+                sampled_frame = true;
+                drop(owner);
+                self.emit_frame(now, ticket, retired);
+                owner = lock(&self.owner);
+            }
             self.idle_ns.fetch_add(step.idle_ns, SEQ);
             self.idle_jumps.fetch_add(u64::from(step.idle_ns > 0), SEQ);
             if step.idle_ns > 0 {
@@ -1228,7 +1330,11 @@ impl Worker<'_, '_, '_, '_> {
                 .pit_ioapic_source
                 .as_ref()
                 .and_then(BoardIrqSource::next_deadline_ns);
-            let deadline = board_deadline.into_iter().chain(pit_deadline).min();
+            let deadline = board_deadline
+                .into_iter()
+                .chain(pit_deadline)
+                .chain(self.shared.frame_deadline())
+                .min();
             self.shared.lapics[0].publish_timer_deadline(domain, deadline);
         }
     }
@@ -1285,7 +1391,12 @@ impl Worker<'_, '_, '_, '_> {
                 let source = lock(&sh.irq);
                 let owner = lock(&sh.owner);
                 let now = owner.now_ns();
-                let deadline = source.next_deadline_ns().filter(|deadline| *deadline > now);
+                let deadline = source
+                    .next_deadline_ns()
+                    .into_iter()
+                    .chain(sh.frame_deadline())
+                    .filter(|deadline| *deadline > now)
+                    .min();
                 owner.step_budget(left, deadline)
             };
             let mut source = ScopedBoardSource(&sh.irq);
@@ -1306,7 +1417,12 @@ impl Worker<'_, '_, '_, '_> {
             let budget = {
                 let owner = lock(&sh.owner);
                 let now = owner.now_ns();
-                let deadline = source.next_deadline_ns().filter(|deadline| *deadline > now);
+                let deadline = source
+                    .next_deadline_ns()
+                    .into_iter()
+                    .chain(sh.frame_deadline())
+                    .filter(|deadline| *deadline > now)
+                    .min();
                 owner.step_budget(left, deadline)
             };
             self.dispatch(
@@ -1328,7 +1444,11 @@ impl Worker<'_, '_, '_, '_> {
                 .and_then(BoardIrqSource::next_deadline_ns);
             let budget = {
                 let owner = lock(&sh.owner);
-                let deadline = deadline.filter(|deadline| *deadline > owner.now_ns());
+                let deadline = deadline
+                    .into_iter()
+                    .chain(sh.frame_deadline())
+                    .filter(|deadline| *deadline > owner.now_ns())
+                    .min();
                 owner.step_budget(left, deadline)
             };
             self.dispatch(
@@ -1392,7 +1512,17 @@ impl Worker<'_, '_, '_, '_> {
             if was_legacy && vcpu.legacy.is_none() {
                 lock(&cell.first_long_mode_ns).get_or_insert(owner.now_ns());
             }
-            Ok(())
+            let now = owner.now_ns();
+            let retired = if sh.frame_observer.is_some() {
+                sh.frame_retired.fetch_add(executed.retired, SEQ) + executed.retired
+            } else {
+                0
+            };
+            Ok(sh
+                .frame_observer
+                .filter(|_| executed.retired != 0 || executed.device_ns != 0)
+                .and_then(|observer| observer.claim(now))
+                .map(|ticket| (now, ticket, retired)))
         })();
         if charge.is_ok() {
             // Guest timer programming ends this quantum. Publish its new deadline
@@ -1413,7 +1543,9 @@ impl Worker<'_, '_, '_, '_> {
         if was_running && vcpu.activity() == od_isa::CpuActivity::Halted {
             cell.halts.fetch_add(1, SEQ);
         }
-        charge?;
+        if let Some((now, ticket, retired)) = charge? {
+            sh.emit_frame(now, ticket, retired);
+        }
         let unused = left - executed.retired;
         if unused != 0 {
             sh.remaining.fetch_add(unused, SEQ);
@@ -1779,6 +1911,7 @@ pub(crate) fn run_threads_with<R>(
             nmi_paging: NmiPaging::Board,
             discard_startup_port_ticks: true,
             fetch_cache: false,
+            frame_observer: None,
         },
         controller,
     )
@@ -1798,6 +1931,7 @@ pub(crate) struct ThreadRunOptions<'a> {
     pub(crate) nmi_paging: NmiPaging<'a>,
     pub(crate) discard_startup_port_ticks: bool,
     pub(crate) fetch_cache: bool,
+    pub(crate) frame_observer: Option<&'a ParallelFrameObserver<'a>>,
 }
 
 /// Paging inputs shared by a host quantum and NMI delivery on its vCPU.
@@ -1840,12 +1974,14 @@ fn run_threads_inner<R>(
         nmi_paging,
         discard_startup_port_ticks,
         fetch_cache,
+        frame_observer,
     } = options;
     let vcpu_qos = if windows {
         parse_vcpu_qos(std::env::var_os("OD_WINDOWS_VCPU_QOS").as_deref())?
     } else {
         VcpuQos::Default
     };
+    let frame_display = board.display();
     let parts = if windows {
         board.windows_thread_parts()?
     } else {
@@ -1892,7 +2028,15 @@ fn run_threads_inner<R>(
         tpm.set_parallel_time(parallel_time.clone());
     }
     if let Some(domain) = &parallel_time {
-        domain.publish_deadline(owner.nearest_deadline(irq_source.next_deadline_ns()));
+        domain.publish_deadline(
+            owner.nearest_deadline(
+                irq_source
+                    .next_deadline_ns()
+                    .into_iter()
+                    .chain(frame_observer.and_then(ParallelFrameObserver::deadline))
+                    .min(),
+            ),
+        );
     }
     let env = ThreadQuantumEnv {
         bus,
@@ -1920,6 +2064,10 @@ fn run_threads_inner<R>(
         source_free,
         windows,
         refresh_device_lines: irq_source.needs_device_line_refresh(),
+        frame_observer,
+        frame_retired: AtomicU64::new(0),
+        frame_bus: bus,
+        frame_display,
         kicks: Arc::clone(&kicks),
         cells: vcpus.iter().map(Cell::new).collect(),
         stop_all: AtomicBool::new(false),

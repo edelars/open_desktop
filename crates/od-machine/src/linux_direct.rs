@@ -2189,6 +2189,7 @@ pub fn run_firmware_unified_guest(
         op_histogram,
         guest,
         None,
+        None,
     )
 }
 
@@ -2212,6 +2213,40 @@ pub fn run_firmware_unified_guest_with_quantum_hook(
         op_histogram,
         guest,
         Some(&mut hook),
+        None,
+    )
+}
+
+/// Run parallel Windows with periodic diagnostic framebuffer callbacks.
+#[allow(clippy::too_many_arguments)]
+pub fn run_firmware_unified_guest_with_parallel_frames(
+    board: &mut LoadedFirmwareBoard,
+    instruction_budget: u64,
+    marker_rip: Option<u64>,
+    trace: Vec<CallTraceTarget>,
+    system_table: Option<u64>,
+    op_histogram: bool,
+    guest: UnifiedGuest,
+    frames: &crate::ParallelFrameObserver<'_>,
+) -> Result<FirmwareUnifiedRun, crate::FirmwareBoardError> {
+    if guest != UnifiedGuest::Windows
+        || board.vcpu_count() < 2
+        || board.execution_mode() != crate::ExecutionMode::Parallel
+    {
+        return Err(crate::FirmwareBoardError::Config(
+            "parallel frames require multi-vCPU parallel Windows",
+        ));
+    }
+    run_firmware_unified_guest_inner(
+        board,
+        instruction_budget,
+        marker_rip,
+        trace,
+        system_table,
+        op_histogram,
+        guest,
+        None,
+        Some(frames),
     )
 }
 
@@ -2225,6 +2260,7 @@ fn run_firmware_unified_guest_inner(
     op_histogram: bool,
     guest: UnifiedGuest,
     hook: Option<&mut dyn FnMut(&LoadedFirmwareBoard, crate::QuantumProgress)>,
+    frames: Option<&crate::ParallelFrameObserver<'_>>,
 ) -> Result<FirmwareUnifiedRun, crate::FirmwareBoardError> {
     if !board.has_firmware_entry() || !board.has_linux_profile() {
         return Err(crate::FirmwareBoardError::Config(
@@ -2255,10 +2291,12 @@ fn run_firmware_unified_guest_inner(
             "run_firmware_unified Windows SMP does not support marker, trace, or histogram diagnostics",
         ));
     }
-    board.set_unified_progress(hook.as_ref().map(|_| crate::QuantumProgress {
-        retired: 0,
-        quanta: 0,
-    }));
+    board.set_unified_progress((hook.is_some() || frames.is_some()).then_some(
+        crate::QuantumProgress {
+            retired: 0,
+            quanta: 0,
+        },
+    ));
     // The entry state of a ROM models no descriptors; see `model_unified_entry_descriptors`.
     crate::firmware_board::model_unified_entry_descriptors(board.state_mut());
 
@@ -2356,7 +2394,14 @@ fn run_firmware_unified_guest_inner(
                 let (report, local) = crate::firmware_board::windows_quantum::run_windows_parallel(
                     board,
                     instruction_budget,
+                    frames,
                 )?;
+                if frames.is_some() {
+                    board.set_unified_progress(Some(crate::QuantumProgress {
+                        retired: report.cpus.iter().map(|cpu| cpu.retired).sum(),
+                        quanta: report.cpus.iter().map(|cpu| cpu.calls).sum(),
+                    }));
+                }
                 if report.threads_started != board.vcpu_count()
                     || report.threads_exited != board.vcpu_count()
                 {
