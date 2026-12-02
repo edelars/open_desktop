@@ -268,6 +268,7 @@ pub const fn cpl3_class(operation: &Operation) -> Cpl3Class {
         | Operation::CarryFlag { .. }
         | Operation::Clflush { .. }
         | Operation::CetNop
+        | Operation::RdsspqRdxNop
         | Operation::Extend { .. }
         | Operation::Lea { .. }
         | Operation::Lahf

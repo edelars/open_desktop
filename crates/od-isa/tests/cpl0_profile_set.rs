@@ -57968,18 +57968,35 @@ fn s7_32_clflush_on_a_not_present_page_raises_the_page_fault_of_a_read() {
 
 #[test]
 fn s7_32_cet_nops_and_rdsspq_rax_execute_at_cpl0_with_cr4_cet_clear() {
-    // rdsspq %rdi, endbr32, rdsspq %rax: three NOPs (CR4.CET = 0), RIP only.
+    // rdsspq %rdi/%rdx, endbr32, rdsspq %rax: four NOPs (CR4.CET = 0), RIP only.
     let code = [
-        0xf3, 0x48, 0x0f, 0x1e, 0xcf, 0xf3, 0x0f, 0x1e, 0xfb, 0xf3, 0x48, 0x0f, 0x1e, 0xc8,
+        0xf3, 0x48, 0x0f, 0x1e, 0xcf, 0xf3, 0x48, 0x0f, 0x1e, 0xca, 0xf3, 0x0f, 0x1e, 0xfb, 0xf3,
+        0x48, 0x0f, 0x1e, 0xc8,
     ];
     let mut state = board_state();
+    state.gpr[Register::Rdx as usize] = 0x1234_5678_9abc_def0;
     let before = state.clone();
-    let (result, memory) = s7_32_run(&mut state, &code, 3);
-    assert_eq!(result.instructions_executed, 3, "{:?}", result.exit);
+    let (result, memory) = s7_32_run(&mut state, &code, 4);
+    assert_eq!(result.instructions_executed, 4, "{:?}", result.exit);
     let mut expected = before;
     expected.rip += code.len() as u64;
     assert_eq!(state, expected);
     assert!(memory.reads.is_empty() && memory.writes.is_empty());
+}
+
+#[test]
+fn j2d_rdsspq_rdx_refuses_cr4_cet_at_set_entry() {
+    let value = CR4_BASE | (1 << 23);
+    let mut state = board_state();
+    state.cr4 = Some(value);
+    state.gpr[Register::Rdx as usize] = 0x1234_5678_9abc_def0;
+    let before = state.clone();
+    let mut memory = Memory::code(&[0xf3, 0x48, 0x0f, 0x1e, 0xca]);
+    assert_eq!(
+        run_set(&mut state, &mut memory, &base(), 1).unwrap_err(),
+        Cpl0ProfileSetInputError::Cr4OutsidePolicy { value }
+    );
+    assert_eq!(state, before);
 }
 
 // ---- S7-32 W2: the locked read-modify-write forms at every width in the CPL0 set. Expected values

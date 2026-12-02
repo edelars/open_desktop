@@ -500,7 +500,11 @@ fn plan(insn: &Instruction) -> Option<Plan> {
         // the value of every flag, so all of them stay needed before it (the general step counts
         // the six as defined after it whatever the count: the static effects of the decode).
         Operation::RepCmps { .. } if repe_cmps_admitted(insn) => p(Role::Straight, F_ALL, 0, true),
-        Operation::Pause | Operation::Endbr64Nop => p(Role::Straight, 0, 0, false),
+        // Long64ProbeConfig rejects CR4.CET and CR4 cannot change inside a turbo run.
+        // This is only the exact CET-disabled RDSSPQ RDX encoding, with no state effects.
+        Operation::Pause | Operation::Endbr64Nop | Operation::RdsspqRdxNop => {
+            p(Role::Straight, 0, 0, false)
+        }
         // S7-32 J1a: PREFETCHW (SDM Vol. 2B "PREFETCHW"): a hint; no access, no exception, no
         // state but RIP. The general step admits it in the set at CPL0 and CPL3 (the `0F 0D`
         // decode) and runs it as a no-op.
@@ -3612,6 +3616,7 @@ impl<'e> Ctx<'e> {
             | Operation::NopModrm
             | Operation::Pause
             | Operation::Endbr64Nop
+            | Operation::RdsspqRdxNop
             | Operation::Prefetchw => true,
             Operation::SetCondition { condition, dst, .. } => {
                 self.cond_value(condition, T0);

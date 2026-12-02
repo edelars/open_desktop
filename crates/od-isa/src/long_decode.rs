@@ -1750,9 +1750,11 @@ pub enum Operation {
         memory: MemoryOperand,
     },
     /// S7-32: `RDSSPD`/`RDSSPQ r` (`F3 [REX.W] 0F 1E /1`, mod = 11) in the forms other than the
-    /// exact [`Operation::RdsspqRax`], and `ENDBR32` (`F3 0F 1E FB`): NOPs while CR4.CET = 0 (SDM
+    /// exact [`Operation::RdsspqRax`] and [`Operation::RdsspqRdxNop`], and `ENDBR32` (`F3 0F 1E FB`): NOPs while CR4.CET = 0 (SDM
     /// "RDSSPD/RDSSPQ", "ENDBR32"). Executed only in the CPL0 profile set and only with CR4.CET clear.
     CetNop,
+    /// Exact `F3 48 0F 1E CA` RDSSPQ RDX; the existing CET-disabled NOP semantics.
+    RdsspqRdxNop,
     /// S7-32: `RDPMC` (`0F 33`). The profiles declare no performance counters (CPUID leaf 0xA is
     /// absent), so every counter index is invalid: #GP(0) at any CPL (SDM Vol. 2B "RDPMC").
     Rdpmc,
@@ -14201,7 +14203,19 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     self.length,
                     opcode,
                     OperandSize::Qword,
-                    Operation::CetNop,
+                    if self.length == 5
+                        && prefixes
+                            == (Prefixes {
+                                group1: Some(0xf3),
+                                rex: Some(0x48),
+                                ..Prefixes::default()
+                            })
+                        && modrm == 0xca
+                    {
+                        Operation::RdsspqRdxNop
+                    } else {
+                        Operation::CetNop
+                    },
                 )))
             }
             // MOV r64, CRn (0F 20) / MOV CRn, r64 (0F 22) in the canonical encoding only: no legacy
@@ -39964,6 +39978,18 @@ mod tests {
             general(&[0xf3, 0x48, 0x0f, 0x1e, 0xcf]).unwrap().operation,
             Operation::CetNop
         );
+        assert_eq!(
+            general(&[0xf3, 0x48, 0x0f, 0x1e, 0xca]).unwrap().operation,
+            Operation::RdsspqRdxNop
+        );
+        for bytes in [
+            &[0xf3, 0x48, 0x0f, 0x1e, 0xc9][..],
+            &[0xf3, 0x48, 0x0f, 0x1e, 0xcb][..],
+            &[0xf3, 0x0f, 0x1e, 0xca][..],
+            &[0xf3, 0x49, 0x0f, 0x1e, 0xca][..],
+        ] {
+            assert_eq!(general(bytes).unwrap().operation, Operation::CetNop);
+        }
         assert_eq!(
             general(&[0xf3, 0x0f, 0x1e, 0xfb]).unwrap().operation,
             Operation::CetNop

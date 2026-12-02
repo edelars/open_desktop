@@ -49850,7 +49850,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         Operation::Endbr64Nop => control_policy.is_some(),
         // S7-32: at any CPL (the Windows kernel executes it at CPL0): a NOP while CR4.CET is clear.
         // The other RDSSP forms and ENDBR32 (`CetNop`) take the same rule.
-        Operation::RdsspqRax | Operation::CetNop => {
+        Operation::RdsspqRax | Operation::RdsspqRdxNop | Operation::CetNop => {
             control_policy.is_some() && state.cr4.is_some_and(|cr4| cr4 & (1 << 23) == 0)
         }
         // S4-38L9b: `F3 90` (PAUSE) is a NOP hint; admitted only inside the CPL0 profile set
@@ -64999,6 +64999,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         // S2-53: PREFETCHW is a hint: no memory access, no fault, no state change but RIP.
         Operation::Endbr64Nop
         | Operation::RdsspqRax
+        | Operation::RdsspqRdxNop
         | Operation::CetNop
         | Operation::Pause
         | Operation::NopModrm

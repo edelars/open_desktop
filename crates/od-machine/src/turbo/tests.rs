@@ -2524,6 +2524,64 @@ fn decode_all(at: u64, bytes: &[u8]) -> Result<Vec<od_isa::long_decode::Instruct
     Ok(out)
 }
 
+#[test]
+fn j2d_rdsspq_rdx_is_the_only_new_cet_nop_template() {
+    let bytes = [0xf3, 0x48, 0x0f, 0x1e, 0xca];
+    let instruction = decode_all(CODE, &bytes).unwrap()[0];
+    assert_eq!(instruction.length, 5);
+    for mode in [super::CodeMode::Supervisor, super::CodeMode::User] {
+        assert!(super::jit::admitted(&instruction, mode));
+        for other in [
+            &[0xf3, 0x48, 0x0f, 0x1e, 0xc9][..],
+            &[0xf3, 0x48, 0x0f, 0x1e, 0xcb][..],
+            &[0xf3, 0x0f, 0x1e, 0xca][..],
+            &[0xf3, 0x49, 0x0f, 0x1e, 0xca][..],
+        ] {
+            let other = decode_all(CODE, other).unwrap()[0];
+            assert!(!super::jit::admitted(&other, mode), "{other:?}");
+        }
+    }
+    assert!(!super::jit::admitted(
+        &instruction,
+        super::CodeMode::UserNoCode
+    ));
+
+    for user in [false, true] {
+        for seed in 0..8 {
+            let prepare = |machine: &mut Machine| {
+                machine.code(CODE, &bytes);
+                machine.state.rip = CODE;
+                randomize(machine, &mut Rng::new(seed ^ 0x5eed));
+                machine.state.gpr[2] = 0x1234_5678_9abc_def0;
+                machine.sse(seed);
+            };
+            let mut initial = if user {
+                Machine::user(seed)
+            } else {
+                Machine::new(seed)
+            };
+            prepare(&mut initial);
+            let mut expected = initial.state.clone();
+            expected.rip += 5;
+            let mut case = Case::new("rdsspq rdx", seed, &prepare)
+                .program(&bytes)
+                .budget(1)
+                .calls(1);
+            if user {
+                case = case.user();
+            }
+            let outcome = case.run().unwrap();
+            assert_eq!(outcome.state, expected);
+            assert_eq!(outcome.retired, 1);
+            assert_eq!(outcome.stats.general_steps, 0, "{:?}", outcome.stats);
+            assert_eq!(outcome.stats.retired, 1, "{:?}", outcome.stats);
+            if user {
+                assert_eq!(outcome.stats.cpl3_retired, 1);
+            }
+        }
+    }
+}
+
 /// The definedness of the arithmetic flags after the instructions (a register-count shift
 /// counts as leaving every flag undefined: the generator does not track CL).
 fn defined_after(instructions: &[od_isa::long_decode::Instruction], mut defined: u64) -> u64 {

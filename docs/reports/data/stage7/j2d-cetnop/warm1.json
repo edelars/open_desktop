@@ -1,0 +1,296 @@
+{
+  "label": "warm1",
+  "order": "ABBAAB",
+  "uid": 501,
+  "nice": -5,
+  "guard_sha256": {
+    "quiet_guard.py": "66c27956c9444006c8672ecd74f4ea91c6f80abe34d8775fc10d35d68dc29955",
+    "watch_host_guard.py": "abddff292b31828b278b315a49cba3317c01706c3ea2f694e4cdaf7bb51b1030"
+  },
+  "source_patch_sha256": "d9171522aacf0b5a02afd91e907ddc4e5d91264188a462e35d4f061c8a73f13b",
+  "status": "ok",
+  "trials": [
+    {
+      "side": "A",
+      "started_utc": "2026-12-02T17:46:19.797889+00:00",
+      "status": "ok",
+      "sha_before": "4fe021ffe1982a43cde92de44565e720a0e9f556be18027acb56d145e1a91e76",
+      "sha_after": "4fe021ffe1982a43cde92de44565e720a0e9f556be18027acb56d145e1a91e76",
+      "child_uid": 501,
+      "child_nice": -5,
+      "elapsed_ns": 276740541,
+      "native_retired": 1000000,
+      "general_steps": 1000000,
+      "compiled_blocks_delta": 0,
+      "fingerprint": [
+        "2000000",
+        "LongModeState { gpr: [0, 0, 1311768467463790320, 139264, 204800, 2686976, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], rip: 65536, rflags: 2, cr0: Some(2147549235), cr4: Some(32), cr2: None, cr3: Some(4096), syscall: None, fs_base: 0, gs_base: 151552, kernel_gs_base: None, fs_selector: 0, gs_selector: 0, ds_selector: 16, es_selector: 16, cs_selector: Some(8), cs_cache: Some(CodeSegmentDescriptorCache { base: 0, limit: 4294967295, access: 155, flags: 2 }), ss_selector: Some(16), ss_cache: Some(DataSegmentDescriptorCache { base: 0, limit: 4294967295, access: 147, flags: 0 }), ds_unusable: false, es_unusable: false, ss_unusable: false, fs_unusable: false, gs_unusable: false, ds_cache: None, es_cache: None, gdtr: Some(Gdtr { base: 237568, limit: 23 }), idtr: None, tr: None, ldtr_null_selector: None, debug_registers: [None, None, None, None, None, None, None, None], fs_cache: None, gs_cache: None, x87: None, sse: None, sti_shadow: Some(Clear), activity: Some(Running), nmi_blocked: false }"
+      ],
+      "stdout_sha256": "82d36bc0cebd71aba4794c62ddc8927a4f7ccb81d4ee71c6ee403323ceae94a1",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "host_before": {
+        "mode": "relaxed_host",
+        "observed_utc": "2026-12-02T17:46:20.036911+00:00",
+        "load_average_raw": "{ 3.50 3.44 3.49 }",
+        "load_1m": 3.5,
+        "fseventsd": [
+          {
+            "pid": 325,
+            "cpu_percent": 99.7,
+            "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd"
+          }
+        ],
+        "other_process_limit_percent": 50
+      },
+      "host_after": {
+        "mode": "relaxed_host",
+        "observed_utc": "2026-12-02T17:46:21.195573+00:00",
+        "load_average_raw": "{ 3.46 3.43 3.49 }",
+        "load_1m": 3.46,
+        "fseventsd": [
+          {
+            "pid": 325,
+            "cpu_percent": 100.0,
+            "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd"
+          }
+        ],
+        "other_process_limit_percent": 50
+      }
+    },
+    {
+      "side": "B",
+      "started_utc": "2026-12-02T17:46:21.237791+00:00",
+      "status": "ok",
+      "sha_before": "9cfe5203e8c1a7d6af50abcc857a532cfaab805027341dfff29b1efd86721b97",
+      "sha_after": "9cfe5203e8c1a7d6af50abcc857a532cfaab805027341dfff29b1efd86721b97",
+      "child_uid": 501,
+      "child_nice": -5,
+      "elapsed_ns": 545875,
+      "native_retired": 2000000,
+      "general_steps": 0,
+      "compiled_blocks_delta": 0,
+      "fingerprint": [
+        "2000000",
+        "LongModeState { gpr: [0, 0, 1311768467463790320, 139264, 204800, 2686976, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], rip: 65536, rflags: 2, cr0: Some(2147549235), cr4: Some(32), cr2: None, cr3: Some(4096), syscall: None, fs_base: 0, gs_base: 151552, kernel_gs_base: None, fs_selector: 0, gs_selector: 0, ds_selector: 16, es_selector: 16, cs_selector: Some(8), cs_cache: Some(CodeSegmentDescriptorCache { base: 0, limit: 4294967295, access: 155, flags: 2 }), ss_selector: Some(16), ss_cache: Some(DataSegmentDescriptorCache { base: 0, limit: 4294967295, access: 147, flags: 0 }), ds_unusable: false, es_unusable: false, ss_unusable: false, fs_unusable: false, gs_unusable: false, ds_cache: None, es_cache: None, gdtr: Some(Gdtr { base: 237568, limit: 23 }), idtr: None, tr: None, ldtr_null_selector: None, debug_registers: [None, None, None, None, None, None, None, None], fs_cache: None, gs_cache: None, x87: None, sse: None, sti_shadow: Some(Clear), activity: Some(Running), nmi_blocked: false }"
+      ],
+      "stdout_sha256": "3f910120ee83799f8789bb1dcc5567a275fba0cde552ae7a38654d525e1806a6",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "host_before": {
+        "mode": "relaxed_host",
+        "observed_utc": "2026-12-02T17:46:21.480851+00:00",
+        "load_average_raw": "{ 3.46 3.43 3.49 }",
+        "load_1m": 3.46,
+        "fseventsd": [
+          {
+            "pid": 325,
+            "cpu_percent": 99.5,
+            "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd"
+          }
+        ],
+        "other_process_limit_percent": 50
+      },
+      "host_after": {
+        "mode": "relaxed_host",
+        "observed_utc": "2026-12-02T17:46:22.643921+00:00",
+        "load_average_raw": "{ 3.46 3.43 3.49 }",
+        "load_1m": 3.46,
+        "fseventsd": [
+          {
+            "pid": 325,
+            "cpu_percent": 100.0,
+            "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd"
+          }
+        ],
+        "other_process_limit_percent": 50
+      }
+    },
+    {
+      "side": "B",
+      "started_utc": "2026-12-02T17:46:22.681623+00:00",
+      "status": "ok",
+      "sha_before": "9cfe5203e8c1a7d6af50abcc857a532cfaab805027341dfff29b1efd86721b97",
+      "sha_after": "9cfe5203e8c1a7d6af50abcc857a532cfaab805027341dfff29b1efd86721b97",
+      "child_uid": 501,
+      "child_nice": -5,
+      "elapsed_ns": 505375,
+      "native_retired": 2000000,
+      "general_steps": 0,
+      "compiled_blocks_delta": 0,
+      "fingerprint": [
+        "2000000",
+        "LongModeState { gpr: [0, 0, 1311768467463790320, 139264, 204800, 2686976, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], rip: 65536, rflags: 2, cr0: Some(2147549235), cr4: Some(32), cr2: None, cr3: Some(4096), syscall: None, fs_base: 0, gs_base: 151552, kernel_gs_base: None, fs_selector: 0, gs_selector: 0, ds_selector: 16, es_selector: 16, cs_selector: Some(8), cs_cache: Some(CodeSegmentDescriptorCache { base: 0, limit: 4294967295, access: 155, flags: 2 }), ss_selector: Some(16), ss_cache: Some(DataSegmentDescriptorCache { base: 0, limit: 4294967295, access: 147, flags: 0 }), ds_unusable: false, es_unusable: false, ss_unusable: false, fs_unusable: false, gs_unusable: false, ds_cache: None, es_cache: None, gdtr: Some(Gdtr { base: 237568, limit: 23 }), idtr: None, tr: None, ldtr_null_selector: None, debug_registers: [None, None, None, None, None, None, None, None], fs_cache: None, gs_cache: None, x87: None, sse: None, sti_shadow: Some(Clear), activity: Some(Running), nmi_blocked: false }"
+      ],
+      "stdout_sha256": "40b261b6f7080992034f39878f4891263aa11cf351dc1ec135bd1ae40bfbde55",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "host_before": {
+        "mode": "relaxed_host",
+        "observed_utc": "2026-12-02T17:46:22.929310+00:00",
+        "load_average_raw": "{ 3.46 3.43 3.49 }",
+        "load_1m": 3.46,
+        "fseventsd": [
+          {
+            "pid": 325,
+            "cpu_percent": 97.8,
+            "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd"
+          }
+        ],
+        "other_process_limit_percent": 50
+      },
+      "host_after": {
+        "mode": "relaxed_host",
+        "observed_utc": "2026-12-02T17:46:23.032816+00:00",
+        "load_average_raw": "{ 3.46 3.43 3.49 }",
+        "load_1m": 3.46,
+        "fseventsd": [
+          {
+            "pid": 325,
+            "cpu_percent": 100.0,
+            "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd"
+          }
+        ],
+        "other_process_limit_percent": 50
+      }
+    },
+    {
+      "side": "A",
+      "started_utc": "2026-12-02T17:46:23.072032+00:00",
+      "status": "ok",
+      "sha_before": "4fe021ffe1982a43cde92de44565e720a0e9f556be18027acb56d145e1a91e76",
+      "sha_after": "4fe021ffe1982a43cde92de44565e720a0e9f556be18027acb56d145e1a91e76",
+      "child_uid": 501,
+      "child_nice": -5,
+      "elapsed_ns": 279130875,
+      "native_retired": 1000000,
+      "general_steps": 1000000,
+      "compiled_blocks_delta": 0,
+      "fingerprint": [
+        "2000000",
+        "LongModeState { gpr: [0, 0, 1311768467463790320, 139264, 204800, 2686976, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], rip: 65536, rflags: 2, cr0: Some(2147549235), cr4: Some(32), cr2: None, cr3: Some(4096), syscall: None, fs_base: 0, gs_base: 151552, kernel_gs_base: None, fs_selector: 0, gs_selector: 0, ds_selector: 16, es_selector: 16, cs_selector: Some(8), cs_cache: Some(CodeSegmentDescriptorCache { base: 0, limit: 4294967295, access: 155, flags: 2 }), ss_selector: Some(16), ss_cache: Some(DataSegmentDescriptorCache { base: 0, limit: 4294967295, access: 147, flags: 0 }), ds_unusable: false, es_unusable: false, ss_unusable: false, fs_unusable: false, gs_unusable: false, ds_cache: None, es_cache: None, gdtr: Some(Gdtr { base: 237568, limit: 23 }), idtr: None, tr: None, ldtr_null_selector: None, debug_registers: [None, None, None, None, None, None, None, None], fs_cache: None, gs_cache: None, x87: None, sse: None, sti_shadow: Some(Clear), activity: Some(Running), nmi_blocked: false }"
+      ],
+      "stdout_sha256": "a6f67018845df744311b8b12b8f8919f3e69d9bb224e8002b626ab300c219b74",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "host_before": {
+        "mode": "relaxed_host",
+        "observed_utc": "2026-12-02T17:46:23.307750+00:00",
+        "load_average_raw": "{ 3.46 3.43 3.49 }",
+        "load_1m": 3.46,
+        "fseventsd": [
+          {
+            "pid": 325,
+            "cpu_percent": 98.6,
+            "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd"
+          }
+        ],
+        "other_process_limit_percent": 50
+      },
+      "host_after": {
+        "mode": "relaxed_host",
+        "observed_utc": "2026-12-02T17:46:24.469382+00:00",
+        "load_average_raw": "{ 3.46 3.43 3.49 }",
+        "load_1m": 3.46,
+        "fseventsd": [
+          {
+            "pid": 325,
+            "cpu_percent": 99.6,
+            "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd"
+          }
+        ],
+        "other_process_limit_percent": 50
+      }
+    },
+    {
+      "side": "A",
+      "started_utc": "2026-12-02T17:46:24.508049+00:00",
+      "status": "ok",
+      "sha_before": "4fe021ffe1982a43cde92de44565e720a0e9f556be18027acb56d145e1a91e76",
+      "sha_after": "4fe021ffe1982a43cde92de44565e720a0e9f556be18027acb56d145e1a91e76",
+      "child_uid": 501,
+      "child_nice": -5,
+      "elapsed_ns": 283552041,
+      "native_retired": 1000000,
+      "general_steps": 1000000,
+      "compiled_blocks_delta": 0,
+      "fingerprint": [
+        "2000000",
+        "LongModeState { gpr: [0, 0, 1311768467463790320, 139264, 204800, 2686976, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], rip: 65536, rflags: 2, cr0: Some(2147549235), cr4: Some(32), cr2: None, cr3: Some(4096), syscall: None, fs_base: 0, gs_base: 151552, kernel_gs_base: None, fs_selector: 0, gs_selector: 0, ds_selector: 16, es_selector: 16, cs_selector: Some(8), cs_cache: Some(CodeSegmentDescriptorCache { base: 0, limit: 4294967295, access: 155, flags: 2 }), ss_selector: Some(16), ss_cache: Some(DataSegmentDescriptorCache { base: 0, limit: 4294967295, access: 147, flags: 0 }), ds_unusable: false, es_unusable: false, ss_unusable: false, fs_unusable: false, gs_unusable: false, ds_cache: None, es_cache: None, gdtr: Some(Gdtr { base: 237568, limit: 23 }), idtr: None, tr: None, ldtr_null_selector: None, debug_registers: [None, None, None, None, None, None, None, None], fs_cache: None, gs_cache: None, x87: None, sse: None, sti_shadow: Some(Clear), activity: Some(Running), nmi_blocked: false }"
+      ],
+      "stdout_sha256": "f94d3adbfeb3f36ada25a9278b4e3ae74454f1069a56587d326d196b8550a4e0",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "host_before": {
+        "mode": "relaxed_host",
+        "observed_utc": "2026-12-02T17:46:24.744148+00:00",
+        "load_average_raw": "{ 3.46 3.43 3.49 }",
+        "load_1m": 3.46,
+        "fseventsd": [
+          {
+            "pid": 325,
+            "cpu_percent": 100.0,
+            "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd"
+          }
+        ],
+        "other_process_limit_percent": 50
+      },
+      "host_after": {
+        "mode": "relaxed_host",
+        "observed_utc": "2026-12-02T17:46:25.901723+00:00",
+        "load_average_raw": "{ 3.42 3.43 3.49 }",
+        "load_1m": 3.42,
+        "fseventsd": [
+          {
+            "pid": 325,
+            "cpu_percent": 98.4,
+            "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd"
+          }
+        ],
+        "other_process_limit_percent": 50
+      }
+    },
+    {
+      "side": "B",
+      "started_utc": "2026-12-02T17:46:25.941469+00:00",
+      "status": "ok",
+      "sha_before": "9cfe5203e8c1a7d6af50abcc857a532cfaab805027341dfff29b1efd86721b97",
+      "sha_after": "9cfe5203e8c1a7d6af50abcc857a532cfaab805027341dfff29b1efd86721b97",
+      "child_uid": 501,
+      "child_nice": -5,
+      "elapsed_ns": 539625,
+      "native_retired": 2000000,
+      "general_steps": 0,
+      "compiled_blocks_delta": 0,
+      "fingerprint": [
+        "2000000",
+        "LongModeState { gpr: [0, 0, 1311768467463790320, 139264, 204800, 2686976, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], rip: 65536, rflags: 2, cr0: Some(2147549235), cr4: Some(32), cr2: None, cr3: Some(4096), syscall: None, fs_base: 0, gs_base: 151552, kernel_gs_base: None, fs_selector: 0, gs_selector: 0, ds_selector: 16, es_selector: 16, cs_selector: Some(8), cs_cache: Some(CodeSegmentDescriptorCache { base: 0, limit: 4294967295, access: 155, flags: 2 }), ss_selector: Some(16), ss_cache: Some(DataSegmentDescriptorCache { base: 0, limit: 4294967295, access: 147, flags: 0 }), ds_unusable: false, es_unusable: false, ss_unusable: false, fs_unusable: false, gs_unusable: false, ds_cache: None, es_cache: None, gdtr: Some(Gdtr { base: 237568, limit: 23 }), idtr: None, tr: None, ldtr_null_selector: None, debug_registers: [None, None, None, None, None, None, None, None], fs_cache: None, gs_cache: None, x87: None, sse: None, sti_shadow: Some(Clear), activity: Some(Running), nmi_blocked: false }"
+      ],
+      "stdout_sha256": "de56815136041606bceb86d53eaf21498ae6c4396eb61b9cebaed11ffe0f9acb",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "host_before": {
+        "mode": "relaxed_host",
+        "observed_utc": "2026-12-02T17:46:26.180890+00:00",
+        "load_average_raw": "{ 3.42 3.43 3.49 }",
+        "load_1m": 3.42,
+        "fseventsd": [
+          {
+            "pid": 325,
+            "cpu_percent": 100.0,
+            "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd"
+          }
+        ],
+        "other_process_limit_percent": 50
+      },
+      "host_after": {
+        "mode": "relaxed_host",
+        "observed_utc": "2026-12-02T17:46:26.287953+00:00",
+        "load_average_raw": "{ 3.42 3.43 3.49 }",
+        "load_1m": 3.42,
+        "fseventsd": [
+          {
+            "pid": 325,
+            "cpu_percent": 98.7,
+            "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd"
+          }
+        ],
+        "other_process_limit_percent": 50
+      }
+    }
+  ]
+}
