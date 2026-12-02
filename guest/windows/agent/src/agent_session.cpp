@@ -167,6 +167,7 @@ Frame AgentSession::make_hello() {
   write_u16(frame.payload.data() + 2, 1);
   std::uint32_t requested = 0;
   if (config_.file_sink != nullptr) requested |= kFileDropCapability;
+  if (config_.clipboard_port != nullptr) requested |= kClipboardCapability;
   if (platform_.can_shutdown()) requested |= kShutdownCapability;
   if (platform_.can_set_time()) requested |= kTimeSetCapability;
   hello_capability_bits_ = requested;
@@ -225,8 +226,28 @@ void AgentSession::reset_host_session(std::uint64_t now) {
   shutdown_done_sent_ = false;
   shutdown_seq_ = 0;
   shutdown_ack_ = {};
+  clipboard_ack_ = {};
+  clipboard_echo_.reset();
+  clipboard_queued_.reset();
+  clipboard_generation_ = 1;
+  clipboard_pending_seq_ = 0;
+  clipboard_pending_generation_ = 0;
+  clipboard_sent_ns_ = 0;
+  clipboard_connection_epoch_.reset();
   hello_attempts_ = 0;
   next_hello_ns_ = now;
+}
+
+bool AgentSession::sync_clipboard_connection() {
+  const auto snapshot = config_.clipboard_port->connection_snapshot();
+  if (!clipboard_connection_epoch_ || *clipboard_connection_epoch_ != snapshot.epoch ||
+      !snapshot.active) {
+    clipboard_pending_seq_ = 0;
+    clipboard_pending_generation_ = 0;
+    clipboard_queued_.reset();
+    clipboard_connection_epoch_ = snapshot.epoch;
+  }
+  return snapshot.active;
 }
 
 std::vector<Frame> AgentSession::receive(const Frame& frame) {
@@ -363,6 +384,11 @@ std::vector<Frame> AgentSession::receive(const Frame& frame) {
     if (generation == 0 || text_size != frame.payload.size() - 8) {
       return fail(frame.seq, frame.type, generation == 0 ? 0 : 4);
     }
+    if (clipboard_ack_.valid && clipboard_ack_.seq == frame.seq) {
+      if (clipboard_ack_.request_payload != frame.payload) return fail(frame.seq, frame.type);
+      last_host_frame_ns_ = now;
+      return {clipboard_ack_.response};
+    }
     last_host_frame_ns_ = now;
     std::uint16_t status = 1;
     if (text_size > 60'000) {
@@ -370,11 +396,18 @@ std::vector<Frame> AgentSession::receive(const Frame& frame) {
     } else if (!valid_utf8_no_nul(frame.payload.data() + 8, text_size)) {
       status = 3;
     } else if ((negotiated_bits_ & kClipboardCapability) != 0) {
-      status = 1;  // Reserved until the interactive bridge is implemented.
+      const std::string_view text(reinterpret_cast<const char*>(frame.payload.data() + 8), text_size);
+      status = config_.clipboard_port->set_from_host(generation, text);
+      if (status > 4) status = 4;
+      if (status == 0) {
+        clipboard_echo_ = std::string(text);
+        clipboard_queued_.reset();
+      }
     }
     Frame ack{1, 0x0031, frame.seq, std::vector<std::uint8_t>(8, 0)};
     write_u32(ack.payload.data(), generation);
     write_u16(ack.payload.data() + 4, status);
+    clipboard_ack_ = CachedShutdownAck{true, frame.seq, frame.payload, ack};
     return {std::move(ack)};
   }
   if (frame.type == 0x0031) {  // CLIPBOARD_ACK is valid in both directions.
@@ -383,6 +416,12 @@ std::vector<Frame> AgentSession::receive(const Frame& frame) {
         read_u16(frame.payload.data() + 6) != 0) {
       return fail(frame.seq, frame.type,
                   frame.payload.size() != 8 ? 0 : 4);
+    }
+    if (clipboard_pending_seq_ != 0 && frame.seq == clipboard_pending_seq_) {
+      if (read_u32(frame.payload.data()) != clipboard_pending_generation_)
+        return fail(frame.seq, frame.type, 0);
+      clipboard_pending_seq_ = 0;
+      clipboard_pending_generation_ = 0;
     }
     last_host_frame_ns_ = now;
     return {};
@@ -526,6 +565,44 @@ std::vector<Frame> AgentSession::tick() {
     return {make_hello()};
   }
   if (!ready_ && now >= next_hello_ns_) return {make_hello()};
+  if (ready_ && (negotiated_bits_ & kClipboardCapability) != 0) {
+    if (!sync_clipboard_connection()) return {};
+    if (clipboard_pending_seq_ != 0 && now >= clipboard_sent_ns_ &&
+        now - clipboard_sent_ns_ >= 5 * kNsPerSecond) {
+      clipboard_pending_seq_ = 0;
+      clipboard_pending_generation_ = 0;
+    }
+    const auto epoch = *clipboard_connection_epoch_;
+    auto changed = config_.clipboard_port->take_guest_change();
+    if (!sync_clipboard_connection() || *clipboard_connection_epoch_ != epoch) return {};
+    if (changed) {
+      if (clipboard_echo_ && *changed == *clipboard_echo_) {
+        // Keep the marker across bridge reconnects until a distinct value.
+      } else {
+        clipboard_echo_.reset();
+        if (changed->size() <= 60'000 && changed->size() <= peer_max_payload_ - 8 &&
+            valid_utf8_no_nul(reinterpret_cast<const std::uint8_t*>(changed->data()), changed->size()))
+          clipboard_queued_ = std::move(*changed);
+        else
+          clipboard_queued_.reset();
+      }
+    }
+    if (clipboard_pending_seq_ == 0 && clipboard_queued_) {
+      Frame frame{1, 0x0030, next_seq_, std::vector<std::uint8_t>(8 + clipboard_queued_->size())};
+      ++next_seq_;
+      if (next_seq_ == 0) next_seq_ = 1;
+      write_u32(frame.payload.data(), clipboard_generation_);
+      write_u32(frame.payload.data() + 4, static_cast<std::uint32_t>(clipboard_queued_->size()));
+      std::copy(clipboard_queued_->begin(), clipboard_queued_->end(), frame.payload.begin() + 8);
+      clipboard_pending_seq_ = frame.seq;
+      clipboard_pending_generation_ = clipboard_generation_;
+      ++clipboard_generation_;
+      if (clipboard_generation_ == 0) clipboard_generation_ = 1;
+      clipboard_sent_ns_ = now;
+      clipboard_queued_.reset();
+      return {std::move(frame)};
+    }
+  }
   return {};
 }
 

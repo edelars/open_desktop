@@ -5,6 +5,7 @@
 #include <iostream>
 #include <limits>
 #include <vector>
+#include <utility>
 
 using od::agent::AgentOperationResult;
 using od::agent::AgentOperationStatus;
@@ -116,6 +117,24 @@ class FakeSink final : public od::agent::FileSink {
   }
   bool commit(std::string_view, std::string_view) override { ++commits; return true; }
   void remove(std::string_view) noexcept override { ++removes; bytes.clear(); }
+};
+
+class FakeClipboard final : public od::agent::ClipboardPort {
+ public:
+  std::uint16_t status{};
+  int calls{};
+  std::optional<std::string> changed;
+  od::agent::ClipboardConnectionSnapshot connection{1, true};
+  od::agent::ClipboardConnectionSnapshot connection_snapshot() noexcept override {
+    return connection;
+  }
+  std::uint16_t set_from_host(std::uint32_t, std::string_view) override {
+    ++calls;
+    return status;
+  }
+  std::optional<std::string> take_guest_change() override {
+    return std::exchange(changed, std::nullopt);
+  }
 };
 
 Frame host_frame(std::uint16_t type, std::uint32_t seq,
@@ -482,6 +501,107 @@ void file_receiver_boundaries_and_session_changes() {
           "new host session clears replay cache");
 }
 
+void clipboard_integration() {
+  FakePlatform platform;
+  FakeClipboard port;
+  AgentSession session(platform, AgentSessionConfig{61'440, "clipboard", nullptr, &port});
+  begin(session, 0x0D);
+  auto request = [](std::uint32_t generation, std::string_view text) {
+    std::vector<std::uint8_t> payload(8 + text.size());
+    put32(payload, 0, generation);
+    put32(payload, 4, static_cast<std::uint32_t>(text.size()));
+    std::copy(text.begin(), text.end(), payload.begin() + 8);
+    return payload;
+  };
+  for (std::uint16_t status = 0; status <= 4; ++status) {
+    port.status = status;
+    auto result = session.receive(host_frame(0x30, 20 + status, request(5 + status, "host")));
+    require(result.size() == 1 && get16(result[0].payload, 4) == status, "clipboard status maps to ACK");
+    auto replay = session.receive(host_frame(0x30, 20 + status, request(5 + status, "host")));
+    require(replay.size() == 1 && replay[0].payload == result[0].payload && port.calls == status + 1,
+            "clipboard replay returns cached ACK without touching bridge");
+  }
+  port.status = 0;
+  session.receive(host_frame(0x30, 30, request(10, "host")));
+  port.changed = "host";
+  require(session.tick().empty(), "host echo suppressed");
+  port.connection.epoch += 2;  // A bridge detaches and a new one attaches.
+  port.changed = "host";  // The new bridge resends the current value.
+  require(session.tick().empty(), "host echo suppressed after bridge reconnect");
+  port.changed = "guest";
+  auto sent = session.tick();
+  require(sent.size() == 1 && sent[0].type == 0x30 && get32(sent[0].payload, 0) == 1,
+          "distinct guest text sends clipboard SET");
+  port.changed = "latest";
+  require(session.tick().empty(), "new change waits for ACK");
+  std::vector<std::uint8_t> ack(8);
+  put32(ack, 0, 2);
+  require(session.receive(host_frame(0x31, sent[0].seq, ack))[0].type == kError,
+          "wrong generation rejected");
+  put32(ack, 0, 1);
+  require(session.receive(host_frame(0x31, sent[0].seq, ack)).empty(), "matching ACK accepted");
+  auto latest = session.tick();
+  require(latest.size() == 1 && get32(latest[0].payload, 0) == 2 &&
+          std::string(latest[0].payload.begin() + 8, latest[0].payload.end()) == "latest",
+          "latest queued change sent after ACK");
+  port.changed = std::string(9000, 'x');
+  require(session.tick().empty(), "peer payload limit enforced");
+  port.changed = "timeout";
+  require(session.tick().empty(), "pending request remains bounded");
+  platform.mono += 5'000'000'000ull;
+  require(session.tick().size() == 1, "queued change sent on timeout");
+  session.receive(host_frame(0x30, 31, request(11, "host")));
+  auto reset = session.receive(capabilities(1, 0x0D, 8192, 78));
+  require(reset.empty(), "new host session accepted");
+  port.changed = "host";
+  require(session.tick().size() == 1, "new host session clears echo marker and pending");
+  auto invalid = session.receive(host_frame(0x30, 55, request(1, std::string_view("x\0", 2))));
+  require(get16(invalid[0].payload, 4) == 3, "invalid UTF-8 or NUL is rejected");
+  auto oversized = session.receive(host_frame(0x30, 56, request(1, std::string(60'001, 'x'))));
+  require(get16(oversized[0].payload, 4) == 2, "oversized text rejected");
+
+  FakeClipboard disabled_port;
+  AgentSession disabled(platform, AgentSessionConfig{61'440, "disabled", nullptr, &disabled_port});
+  auto hello = disabled.start();
+  require((get32(hello[0].payload, 4) & 1) != 0, "installed port advertises clipboard");
+  disabled.receive(capabilities(hello[0].seq, 0x0C));
+  auto declined = disabled.receive(host_frame(0x30, 1, request(1, "host")));
+  require(get16(declined[0].payload, 4) == 1 && disabled_port.calls == 0,
+          "host can disable clipboard without invoking port");
+  disabled_port.changed = "guest";
+  require(disabled.tick().empty(), "disabled clipboard sends no changes");
+}
+
+void clipboard_detach_discards_queued_text() {
+  FakePlatform platform;
+  FakeClipboard port;
+  AgentSession session(platform, AgentSessionConfig{61'440, "clipboard", nullptr, &port});
+  auto hello = session.start();
+  require((get32(hello[0].payload, 4) & 1) != 0, "clipboard advertised when installed");
+  session.receive(capabilities(hello[0].seq, 0x0D));
+  port.changed = "A";
+  auto sent = session.tick();
+  require(sent.size() == 1, "first change pending");
+  port.changed = "B";
+  require(session.tick().empty(), "second change queued");
+  ++port.connection.epoch;
+  port.connection.active = false;
+  require(session.tick().empty(), "detached bridge sends no queued text");
+  std::vector<std::uint8_t> ack(8);
+  put32(ack, 0, get32(sent[0].payload, 0));
+  session.receive(host_frame(0x31, sent[0].seq, ack));
+  platform.mono += 5'000'000'000ull;
+  require(session.tick().empty(), "old ACK and timeout cannot send queued text");
+  ++port.connection.epoch;
+  port.connection.active = true;
+  require(session.tick().empty(), "reconnect does not send stale text");
+  port.changed = "C";
+  auto fresh = session.tick();
+  require(fresh.size() == 1 &&
+          std::string(fresh[0].payload.begin() + 8, fresh[0].payload.end()) == "C",
+          "fresh bridge change is sent");
+}
+
 }  // namespace
 
 int main() {
@@ -493,5 +613,7 @@ int main() {
   file_offer_chunk_limit_uses_both_receive_limits();
   file_receiver_session_integration();
   file_receiver_boundaries_and_session_changes();
+  clipboard_integration();
+  clipboard_detach_discards_queued_text();
   std::cout << "ODAG agent session tests passed\n";
 }

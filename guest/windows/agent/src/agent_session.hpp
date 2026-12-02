@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace od::agent {
@@ -30,11 +31,30 @@ class AgentPlatform {
   virtual AgentOperationResult request_nonforced_shutdown() noexcept = 0;
 };
 
+struct ClipboardConnectionSnapshot {
+  std::uint64_t epoch{};
+  bool active{};
+};
+
+// Implementations own the bridge timeout (at most two seconds) and must make
+// take_guest_change nonblocking with a bounded latest-value queue.
+class ClipboardPort {
+ public:
+  virtual ~ClipboardPort() = default;
+  // Return a coherent snapshot; increment epoch on each attach, detach, or
+  // console-session switch, and clear the port's queue on detachment.
+  virtual ClipboardConnectionSnapshot connection_snapshot() noexcept = 0;
+  virtual std::uint16_t set_from_host(std::uint32_t generation,
+                                      std::string_view text) = 0;
+  virtual std::optional<std::string> take_guest_change() = 0;
+};
+
 struct AgentSessionConfig {
   std::uint32_t max_payload{61'440};
   std::string build;
   // Must outlive the session. A configured sink signals deployment readiness.
   FileSink* file_sink{};
+  ClipboardPort* clipboard_port{};
 };
 
 class AgentSession final {
@@ -77,6 +97,7 @@ class AgentSession final {
                                   std::uint32_t detail = 0,
                                   std::uint16_t version = odag_v1::kVersion) const;
   void reset_host_session(std::uint64_t now);
+  bool sync_clipboard_connection();
 
   AgentPlatform& platform_;
   AgentSessionConfig config_;
@@ -99,6 +120,14 @@ class AgentSession final {
   bool shutdown_done_sent_{};
   std::uint32_t shutdown_seq_{};
   CachedShutdownAck shutdown_ack_;
+  CachedShutdownAck clipboard_ack_;
+  std::optional<std::string> clipboard_echo_;
+  std::optional<std::string> clipboard_queued_;
+  std::uint32_t clipboard_generation_{1};
+  std::uint32_t clipboard_pending_seq_{};
+  std::uint32_t clipboard_pending_generation_{};
+  std::uint64_t clipboard_sent_ns_{};
+  std::optional<std::uint64_t> clipboard_connection_epoch_;
 };
 
 }  // namespace od::agent
