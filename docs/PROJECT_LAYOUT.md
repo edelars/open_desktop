@@ -76,7 +76,7 @@ memory forms. S2-37be добавил CVTSD2SS: обновляется тольк
 | Небольшие собственные тестовые данные | `tests/fixtures/x86/`, `tests/fixtures/guest/` (в том числе `tests/fixtures/guest/stage10/` для дисплея этапа 10), `tests/fixtures/firmware/` (fixtures прошивки этапа 7; каталог создаёт S7-08) |
 | Планы реализации | `docs/plans/` |
 | Найденные недоделки и проблемы, не устранённые в ходе задачи | `docs/KNOWN_ISSUES.md` |
-| Контракты CPU/платы/требований, обзоры ABI/протоколов | `docs/specs/` |
+| Контракты CPU/платы/требований, обзоры ABI/протоколов | `docs/specs/`, включая draft [prepared tools media ABI v1](specs/TOOLS_MEDIA_HOST_ABI_V1.md) |
 | Постоянные политики проекта | `docs/policies/` |
 | Брендбук: знак, иконка приложения, токены, голос, правила товарного знака | `docs/brand/` |
 | Стенд и методики проверки | `docs/testing/` |
