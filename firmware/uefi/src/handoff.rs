@@ -35,13 +35,15 @@ const HANDOFF_MINOR_PKCS7: u16 = od_uefi_security::pkcs7::transport::HANDOFF_MIN
 /// Versioned optional COM2 agent-channel entry (S11-21); all earlier minor versions stay valid.
 pub const HANDOFF_MINOR_COM2: u16 = HANDOFF_MINOR_PKCS7 + 1;
 pub const HANDOFF_MINOR_MAX: u16 = HANDOFF_MINOR_COM2;
+/// Parser support only; live firmware remains limited to HANDOFF_MINOR_MAX.
+pub const HANDOFF_MINOR_MULTI_NVME: u16 = HANDOFF_MINOR_COM2 + 1;
 const FEATURE_ENFORCE_PE: u32 = 1 << 0;
 const FEATURE_PKCS7_VERIFY: u32 = 1 << 1;
 const DEVICE_NVRAM: u32 = 5;
 const NVRAM_BASE: u64 = 0xff00_0000;
 const NVRAM_BYTES: u64 = 0x0004_1000;
 const DEVICE_COM2: u32 = 11;
-const MAX_HANDOFF_DEVICES: usize = DEVICE_COM2 as usize;
+const MAX_HANDOFF_DEVICES: usize = 14;
 const MAX_RTC_BASE_UNIX_SECONDS: u64 = 253_402_300_799;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -410,6 +412,7 @@ const fn validate_devices(
 ) -> Result<(), HandoffError> {
     let mut seen = [false; 12];
     let mut tpm_present = false;
+    let mut nvme_count = 0usize;
     let mut index = 0;
     while index < count {
         let at = offset + index * 0x30;
@@ -442,7 +445,14 @@ const fn validate_devices(
                 version_minor,
             });
         }
-        if seen[kind as usize] {
+        if kind == device_type::NVME {
+            nvme_count += 1;
+        }
+        if seen[kind as usize]
+            && !(version_minor == HANDOFF_MINOR_MULTI_NVME
+                && kind == device_type::NVME
+                && nvme_count <= 4)
+        {
             return Err(HandoffError::DuplicateDeviceType { index, kind });
         }
         seen[kind as usize] = true;
@@ -578,8 +588,14 @@ const fn validate_devices(
             kind: device_type::NVME,
         });
     }
-    if version_minor >= HANDOFF_MINOR_COM2 && !seen[DEVICE_COM2 as usize] {
+    if version_minor == HANDOFF_MINOR_COM2 && !seen[DEVICE_COM2 as usize] {
         return Err(HandoffError::MissingDeviceType { kind: DEVICE_COM2 });
+    }
+    if version_minor == HANDOFF_MINOR_MULTI_NVME && (nvme_count < 2 || nvme_count > 4) {
+        return Err(HandoffError::InvalidDeviceCountForVersion {
+            version_minor,
+            count: count as u32,
+        });
     }
     Ok(())
 }
@@ -639,7 +655,7 @@ impl<'a> Handoff<'a> {
         if major != 1 {
             return Err(HandoffError::UnsupportedVersion { major, minor });
         }
-        if minor > supported_minor_max || minor > HANDOFF_MINOR_MAX {
+        if minor > supported_minor_max || minor > HANDOFF_MINOR_MULTI_NVME {
             return Err(HandoffError::UnsupportedVersion { major, minor });
         }
         let header_size = u32_at(bytes, 0x0C);
@@ -721,6 +737,7 @@ impl<'a> Handoff<'a> {
             | HANDOFF_MINOR_SECURE_BOOT
             | HANDOFF_MINOR_PKCS7 => device_count >= 7 && device_count <= 10,
             HANDOFF_MINOR_COM2 => device_count >= 8 && device_count <= 11,
+            HANDOFF_MINOR_MULTI_NVME => device_count >= 9 && device_count <= 14,
             HANDOFF_MINOR_FV_APP_BLK | HANDOFF_MINOR_FV_APP_FS | HANDOFF_MINOR_TPM => {
                 device_count >= 8 && device_count <= 10
             }
@@ -795,6 +812,9 @@ impl<'a> Handoff<'a> {
             handoff.device_count,
             minor,
         )?;
+        if minor == HANDOFF_MINOR_MULTI_NVME {
+            handoff.validate_multi_nvme()?;
+        }
         validate_header_fields(bytes)?;
         let fv_app = if minor >= HANDOFF_MINOR_FV_APP {
             if u32_at(bytes, 0xA4) != 0 {
@@ -868,6 +888,90 @@ impl<'a> Handoff<'a> {
             }
         }
         Ok(handoff)
+    }
+
+    const fn validate_multi_nvme(&self) -> Result<(), HandoffError> {
+        let fixed = [0xfc00_1000u64, 0xfc04_0000, 0xfc04_4000, 0xfc04_8000];
+        let pci = [0xfc00_4000u64, 0xfc04_0000, 0xfc04_4000, 0xfc04_8000];
+        let slots = [4u64, 8, 9, 10];
+        let gsis = [16u32, 20, 21, 22];
+        let mut ordinal = 0usize;
+        let mut pci_profile = false;
+        let mut extra_started = false;
+        let mut i = 0usize;
+        while i < self.device_count {
+            let at = self.device_table_offset + i * self.device_entry_size;
+            let kind = u32_at(self.bytes, at);
+            if kind == device_type::NVME {
+                if ordinal == 0 {
+                    if i != 7 {
+                        return Err(HandoffError::InvalidDeviceRange { index: i });
+                    }
+                    pci_profile = u64_at(self.bytes, at + 8) == pci[0];
+                } else {
+                    extra_started = true;
+                }
+                let base = if pci_profile {
+                    pci[ordinal]
+                } else {
+                    fixed[ordinal]
+                };
+                let len = if pci_profile { 0x4000 } else { 0x2000 };
+                let gsi = if pci_profile { gsis[ordinal] } else { NO_OWNER };
+                let irq = if pci_profile { 3 } else { 0 };
+                let param = if pci_profile { slots[ordinal] } else { 0 };
+                if u32_at(self.bytes, at + 4) != 1
+                    || u64_at(self.bytes, at + 8) != base
+                    || u64_at(self.bytes, at + 16) != len
+                    || u32_at(self.bytes, at + 24) != gsi
+                    || u32_at(self.bytes, at + 28) != irq
+                    || u64_at(self.bytes, at + 32) != param
+                    || u64_at(self.bytes, at + 40) != 0
+                {
+                    return Err(HandoffError::InvalidDeviceRange { index: i });
+                }
+                if gsi != NO_OWNER {
+                    let mut other = 0usize;
+                    while other < self.device_count {
+                        let other_at = self.device_table_offset + other * self.device_entry_size;
+                        if other != i
+                            && u32_at(self.bytes, other_at + 4) & 1 != 0
+                            && u32_at(self.bytes, other_at + 24) == gsi
+                        {
+                            return Err(HandoffError::InvalidDeviceRange { index: i });
+                        }
+                        other += 1;
+                    }
+                }
+                let mut matches = 0usize;
+                let mut r = 0usize;
+                while r < self.region_count {
+                    let region = region_at(self.bytes, self.region_table_offset, r);
+                    if region.owner == i as u32 {
+                        if region.kind != region_kind::MMIO
+                            || region.base != base
+                            || region.length != len
+                        {
+                            return Err(HandoffError::InvalidBootReservation {
+                                kind: region_kind::MMIO,
+                            });
+                        }
+                        matches += 1;
+                    }
+                    r += 1;
+                }
+                if matches != 1 {
+                    return Err(HandoffError::InvalidBootReservation {
+                        kind: region_kind::MMIO,
+                    });
+                }
+                ordinal += 1;
+            } else if extra_started {
+                return Err(HandoffError::InvalidDeviceRange { index: i });
+            }
+            i += 1;
+        }
+        Ok(())
     }
 
     /// Parses and validates the block for use as this board's firmware boot handoff.
@@ -1308,6 +1412,98 @@ mod tests {
         b[extension + 16..extension + 24].copy_from_slice(&0x2000u64.to_le_bytes());
         seal(&mut b);
         b
+    }
+
+    fn sample_multi_nvme(count: usize, pci: bool, com2: bool) -> Vec<u8> {
+        let mut b = sample_minor_com2();
+        let old_device = u32_at(&b, 0x3c) as usize;
+        b.splice(old_device..old_device, vec![0u8; count * 0x20]);
+        let device = old_device + count * 0x20;
+        b[0x3c..0x40].copy_from_slice(&(device as u32).to_le_bytes());
+        b[0x34..0x38].copy_from_slice(&((count + 1) as u32).to_le_bytes());
+        if !com2 {
+            b.truncate(device + 7 * 0x30);
+        } else {
+            let record = b[device + 7 * 0x30..device + 8 * 0x30].to_vec();
+            b[device + 7 * 0x30..device + 8 * 0x30].fill(0);
+            b.extend_from_slice(&record);
+        }
+        b.resize(device + (7 + count + usize::from(com2)) * 0x30, 0);
+        let bases = if pci {
+            [0xfc00_4000u64, 0xfc04_0000, 0xfc04_4000, 0xfc04_8000]
+        } else {
+            [0xfc00_1000u64, 0xfc04_0000, 0xfc04_4000, 0xfc04_8000]
+        };
+        let slots = [4u64, 8, 9, 10];
+        let gsis = [16u32, 20, 21, 22];
+        let len = if pci { 0x4000u64 } else { 0x2000u64 };
+        for i in 0..count {
+            let index = if i == 0 { 7 } else { 7 + i + usize::from(com2) };
+            let at = device + index * 0x30;
+            b[at..at + 4].copy_from_slice(&8u32.to_le_bytes());
+            b[at + 4..at + 8].copy_from_slice(&1u32.to_le_bytes());
+            b[at + 8..at + 16].copy_from_slice(&bases[i].to_le_bytes());
+            b[at + 16..at + 24].copy_from_slice(&len.to_le_bytes());
+            b[at + 24..at + 28]
+                .copy_from_slice(&(if pci { gsis[i] } else { NO_OWNER }).to_le_bytes());
+            b[at + 28..at + 32].copy_from_slice(&(if pci { 3u32 } else { 0 }).to_le_bytes());
+            b[at + 32..at + 40].copy_from_slice(&(if pci { slots[i] } else { 0 }).to_le_bytes());
+            let r = old_device + i * 0x20;
+            b[r..r + 4].copy_from_slice(&region_kind::MMIO.to_le_bytes());
+            b[r + 8..r + 16].copy_from_slice(&bases[i].to_le_bytes());
+            b[r + 16..r + 24].copy_from_slice(&len.to_le_bytes());
+            b[r + 24..r + 28].copy_from_slice(&(index as u32).to_le_bytes());
+        }
+        b[0x0a..0x0c].copy_from_slice(&HANDOFF_MINOR_MULTI_NVME.to_le_bytes());
+        b[0x40..0x44].copy_from_slice(&((7 + count + usize::from(com2)) as u32).to_le_bytes());
+        let total = b.len() as u32;
+        b[0x10..0x14].copy_from_slice(&total.to_le_bytes());
+        seal(&mut b);
+        b
+    }
+
+    #[test]
+    fn v18_multi_nvme_validation() {
+        for count in 2..=4 {
+            for pci in [false, true] {
+                for com2 in [false, true] {
+                    let b = sample_multi_nvme(count, pci, com2);
+                    let parsed = Handoff::parse(&b, HANDOFF_MINOR_MULTI_NVME).unwrap();
+                    assert_eq!(parsed.device_count(), 7 + count + usize::from(com2));
+                    assert_eq!(parsed.device_entries().1, parsed.device_count());
+                    assert!(Handoff::parse(&b, HANDOFF_MINOR_MAX).is_err());
+                }
+            }
+        }
+        let good = sample_multi_nvme(3, true, true);
+        let dev = u32_at(&good, 0x3c) as usize;
+        let reg = u32_at(&good, 0x30) as usize + 0x20;
+        for (offset, value) in [
+            (dev + 9 * 0x30 + 32, 9u8),
+            (dev + 9 * 0x30 + 24, 16),
+            (dev + 9 * 0x30 + 8, 1),
+            (reg + 24, 8),
+            (0xb0, 2),
+            (0xb4, 1),
+            (dev + 9 * 0x30, 11),
+        ] {
+            let mut bad = good.clone();
+            bad[offset] = value;
+            seal(&mut bad);
+            assert!(
+                Handoff::parse(&bad, HANDOFF_MINOR_MULTI_NVME).is_err(),
+                "offset {offset:x}"
+            );
+        }
+        let mut old = good.clone();
+        old[0x0a..0x0c].copy_from_slice(&HANDOFF_MINOR_COM2.to_le_bytes());
+        seal(&mut old);
+        assert!(Handoff::parse(&old, HANDOFF_MINOR_MULTI_NVME).is_err());
+        let mut one = sample_multi_nvme(2, false, false);
+        let dev = u32_at(&one, 0x3c) as usize;
+        one[dev + 8 * 0x30..dev + 8 * 0x30 + 4].copy_from_slice(&10u32.to_le_bytes());
+        seal(&mut one);
+        assert!(Handoff::parse(&one, HANDOFF_MINOR_MULTI_NVME).is_err());
     }
 
     fn sample_minor4() -> Vec<u8> {
