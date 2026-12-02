@@ -250,8 +250,11 @@ std::optional<FileMessage> FileReceiver::offer(
   if (read_u16(payload.data() + 22) != 0) {
     return make_error(seq, kFileOffer, 22);
   }
-  if (name_size == 0 || name_size > 255 || payload.size() != 24u + name_size) {
+  if (payload.size() != 24u + name_size) {
     return make_error(seq, kFileOffer, 20);
+  }
+  if (name_size == 0 || name_size > 255) {
+    return make_offer_reply(seq, id, 3, 0);
   }
   const std::string requested(reinterpret_cast<const char*>(payload.data() + 24),
                               name_size);

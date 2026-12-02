@@ -214,8 +214,9 @@ void names_bounds_and_conflicts() {
   FileReceiver empty_receiver(empty_sink);
   auto empty_reply = receive(empty_receiver, FileReceiver::kFileOffer, 1,
                              offer_payload(1, 0, 4096, ""));
-  require(empty_reply.type == FileReceiver::kError && empty_sink.begins == 0,
-          "zero name length is malformed payload");
+  require(empty_reply.type == FileReceiver::kFileOfferReply &&
+              u16(empty_reply.payload, 8) == 3 && empty_sink.begins == 0,
+          "zero name length is rejected as an invalid name");
   const std::array<std::string, 10> invalid_names{
       ".", "..", "a/../b", "a\\b", "a:b", "a?b", "trailing.",
       "trailing ", std::string("bad\x01", 4), std::string("\xC0\xAF", 2)};

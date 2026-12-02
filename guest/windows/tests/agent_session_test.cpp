@@ -100,6 +100,24 @@ class FakePlatform final : public AgentPlatform {
   }
 };
 
+class FakeSink final : public od::agent::FileSink {
+ public:
+  std::vector<std::uint8_t> bytes;
+  int begins{};
+  int removes{};
+  int commits{};
+  bool exists(std::string_view) override { return false; }
+  BeginResult begin(std::string_view) override { ++begins; bytes.clear(); return BeginResult::ok; }
+  bool append(std::string_view, std::span<const std::uint8_t> data) override {
+    bytes.insert(bytes.end(), data.begin(), data.end()); return true;
+  }
+  bool truncate(std::string_view, std::uint64_t size) override {
+    bytes.resize(static_cast<std::size_t>(size)); return true;
+  }
+  bool commit(std::string_view, std::string_view) override { ++commits; return true; }
+  void remove(std::string_view) noexcept override { ++removes; bytes.clear(); }
+};
+
 Frame host_frame(std::uint16_t type, std::uint32_t seq,
                  std::vector<std::uint8_t> payload, std::uint16_t version = 1) {
   return Frame{version, type, seq, std::move(payload)};
@@ -350,6 +368,120 @@ void file_offer_chunk_limit_uses_both_receive_limits() {
           "FILE_OFFER at min(max_payload)-20 reaches the disabled response");
 }
 
+void file_receiver_session_integration() {
+  FakePlatform platform;
+  FakeSink sink;
+  {
+    AgentSession session(platform, AgentSessionConfig{1024, "file", &sink});
+    const auto hello = session.start().front();
+    require(get32(hello.payload, 4) == 0x0e, "configured sink advertises file drop");
+    auto caps = capabilities(hello.seq, 0x0e, 2048);
+    require(session.receive(caps).empty(), "file capability negotiated");
+    std::vector<std::uint8_t> offer(25, 0);
+    put64(offer, 0, 99); put64(offer, 8, 1); put32(offer, 16, 1);
+    put16(offer, 20, 1); offer[24] = 'f';
+    auto oversized = offer;
+    put32(oversized, 16, 1005);
+    auto invalid = session.receive(host_frame(0x40, 9, oversized));
+    require(invalid.size() == 1 && invalid[0].type == kError &&
+                get32(invalid[0].payload, 4) == 16 && sink.begins == 0,
+            "negotiated transfer observes smaller receive limit");
+    const auto offer_frame = host_frame(0x40, 10, offer);
+    auto response = session.receive(offer_frame);
+    require(response.size() == 1 && get16(response[0].payload, 8) == 0 && sink.begins == 1,
+            "negotiated offer starts transfer");
+    require(session.receive(caps).empty(), "duplicate capabilities preserve transfer");
+    response = session.receive(offer_frame);
+    require(response.size() == 1 && get16(response[0].payload, 8) == 0 && sink.begins == 1,
+            "offer replay does not reopen temporary file");
+    std::vector<std::uint8_t> chunk(21, 0);
+    put64(chunk, 0, 99); put32(chunk, 16, 1); chunk[20] = 'a';
+    const auto chunk_frame = host_frame(0x42, 11, chunk);
+    response = session.receive(chunk_frame);
+    require(response.size() == 1 && get64(response[0].payload, 8) == 1 && sink.bytes.size() == 1,
+            "chunk written and acknowledged");
+    session.receive(chunk_frame);
+    require(sink.bytes.size() == 1, "chunk replay does not write twice");
+    std::vector<std::uint8_t> done(24, 0);
+    put64(done, 0, 99); put64(done, 8, 1); put32(done, 16, 0xe8b7be43);
+    response = session.receive(host_frame(0x44, 12, done));
+    require(response.size() == 1 && get16(response[0].payload, 8) == 0 && sink.commits == 1,
+            "completed file is committed");
+    session.receive(host_frame(0x44, 12, done));
+    require(sink.commits == 1, "done replay does not commit twice");
+    session.receive(host_frame(0x40, 13, offer));
+    platform.mono += 30'000'000'000ull;
+    session.tick();
+    require(sink.removes == 1, "idle transfer expires");
+    session.receive(host_frame(0x40, 14, offer));
+    platform.mono += 60'000'000'000ull;
+    response = session.tick();
+    require(!session.ready() && response.size() == 1 && sink.removes == 2,
+            "host absence clears transfer and restarts handshake");
+    auto new_caps = capabilities(response[0].seq, 0x0e, 2048, 78);
+    session.receive(new_caps);
+    session.receive(host_frame(0x40, 14, offer));
+    require(sink.begins == 4, "new session clears replay cache");
+    std::vector<std::uint8_t> error(8, 0); put16(error, 0, 5);
+    response = session.receive(host_frame(kError, 0, error));
+    require(response.size() == 1 && sink.removes == 3, "not_ready aborts transfer");
+    session.receive(capabilities(response[0].seq, 0x0e, 2048, 79));
+    session.receive(host_frame(0x40, 15, offer));
+  }
+  require(sink.removes == 4, "destruction aborts unfinished transfer");
+
+  AgentSession declined(platform, AgentSessionConfig{1024, "file", &sink});
+  auto hello = declined.start().front();
+  declined.receive(capabilities(hello.seq, 0x0c, 2048));
+  std::vector<std::uint8_t> offer(25, 0);
+  put64(offer, 0, 100); put64(offer, 8, 1); put32(offer, 16, 1);
+  put16(offer, 20, 1); offer[24] = 'f';
+  const auto response = declined.receive(host_frame(0x40, 21, offer));
+  require(response.size() == 1 && get16(response[0].payload, 8) == 1 && sink.begins == 5,
+          "advertised but unnegotiated file capability remains declined");
+}
+
+void file_receiver_boundaries_and_session_changes() {
+  FakePlatform platform;
+  FakeSink sink;
+  AgentSession session(platform, AgentSessionConfig{1024, "file", &sink});
+  const auto hello = session.start().front();
+  auto caps = capabilities(hello.seq, 0x0e, 2048, 77);
+  session.receive(caps);
+  for (const std::size_t length : {std::size_t{0}, std::size_t{256}}) {
+    std::vector<std::uint8_t> offer(24 + length, 'x');
+    put64(offer, 0, 101); put64(offer, 8, 1); put32(offer, 16, 1);
+    put16(offer, 20, static_cast<std::uint16_t>(length)); put16(offer, 22, 0);
+    const auto result = session.receive(host_frame(0x40, 30 + static_cast<std::uint32_t>(length), offer));
+    require(result.size() == 1 && result[0].type == 0x41 &&
+                get16(result[0].payload, 8) == 3 && sink.begins == 0,
+            "out-of-range filename length produces invalid-name reply");
+  }
+  std::vector<std::uint8_t> offer(25, 0);
+  put64(offer, 0, 101); put64(offer, 8, 1); put32(offer, 16, 1);
+  put16(offer, 20, 1); offer[24] = 'x';
+  auto malformed = offer;
+  put16(malformed, 20, 2);
+  auto result = session.receive(host_frame(0x40, 31, malformed));
+  require(result.size() == 1 && result[0].type == kError &&
+              get32(result[0].payload, 4) == 20,
+          "truncated filename remains invalid payload");
+  session.receive(host_frame(0x40, 32, offer));
+  std::vector<std::uint8_t> cancel(16, 0);
+  put64(cancel, 0, 101); put16(cancel, 8, 1);
+  result = session.receive(host_frame(0x46, 33, cancel));
+  require(result.size() == 1 && result[0].type == 0x45 &&
+              get16(result[0].payload, 8) == 4 && sink.removes == 1,
+          "negotiated cancel removes temporary file and reports cancellation");
+  session.receive(host_frame(0x40, 34, offer));
+  caps = capabilities(hello.seq, 0x0e, 2048, 78);
+  require(session.receive(caps).empty() && session.ready() && sink.removes == 2,
+          "new host session aborts old transfer");
+  result = session.receive(host_frame(0x40, 34, offer));
+  require(result.size() == 1 && get16(result[0].payload, 8) == 0 && sink.begins == 3,
+          "new host session clears replay cache");
+}
+
 }  // namespace
 
 int main() {
@@ -359,5 +491,7 @@ int main() {
   shutdown_duplicate_ack_and_explicit_done();
   disabled_clipboard_and_file_operations_are_declined();
   file_offer_chunk_limit_uses_both_receive_limits();
+  file_receiver_session_integration();
+  file_receiver_boundaries_and_session_changes();
   std::cout << "ODAG agent session tests passed\n";
 }

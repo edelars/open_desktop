@@ -166,6 +166,7 @@ Frame AgentSession::make_hello() {
   write_u16(frame.payload.data(), 1);
   write_u16(frame.payload.data() + 2, 1);
   std::uint32_t requested = 0;
+  if (config_.file_sink != nullptr) requested |= kFileDropCapability;
   if (platform_.can_shutdown()) requested |= kShutdownCapability;
   if (platform_.can_set_time()) requested |= kTimeSetCapability;
   hello_capability_bits_ = requested;
@@ -211,6 +212,7 @@ std::vector<Frame> AgentSession::fail(std::uint32_t seq,
 }
 
 void AgentSession::reset_host_session(std::uint64_t now) {
+  file_receiver_.reset();
   ready_ = false;
   negotiated_bits_ = 0;
   receive_max_payload_ = 1024;
@@ -286,6 +288,10 @@ std::vector<Frame> AgentSession::receive(const Frame& frame) {
     negotiated_bits_ = enabled;
     receive_max_payload_ = config_.max_payload;
     peer_max_payload_ = max_payload;
+    if ((enabled & kFileDropCapability) != 0) {
+      file_receiver_.emplace(*config_.file_sink,
+                             FileReceiverConfig{config_.max_payload, max_payload, true});
+    }
     host_session_id_ = session_id;
     last_host_frame_ns_ = now;
     return {};
@@ -380,6 +386,16 @@ std::vector<Frame> AgentSession::receive(const Frame& frame) {
     }
     last_host_frame_ns_ = now;
     return {};
+  }
+  if (file_receiver_ && (frame.type == FileReceiver::kFileOffer ||
+                         frame.type == FileReceiver::kFileChunk ||
+                         frame.type == FileReceiver::kFileDone ||
+                         frame.type == FileReceiver::kFileCancel)) {
+    auto response = file_receiver_->receive(frame.type, frame.seq, frame.payload, now);
+    if (!response || response->type != FileReceiver::kError) last_host_frame_ns_ = now;
+    if (!response) return {};
+    return {Frame{odag_v1::kVersion, response->type, response->seq,
+                  std::move(response->payload)}};
   }
   if (frame.type == 0x0040) {  // FILE_OFFER, declined while FILE_DROP is off.
     if (frame.payload.size() < 24) return fail(frame.seq, frame.type);
@@ -503,6 +519,7 @@ std::vector<Frame> AgentSession::receive(const Frame& frame) {
 std::vector<Frame> AgentSession::tick() {
   if (!started_) return start();
   const auto now = platform_.monotonic_ns();
+  if (file_receiver_) file_receiver_->expire(now);
   if (ready_ && now >= last_host_frame_ns_ &&
       now - last_host_frame_ns_ >= kHostAbsentNs) {
     reset_host_session(now);

@@ -1,8 +1,10 @@
 #pragma once
 
 #include "odag_v1.hpp"
+#include "file_receiver.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -31,6 +33,8 @@ class AgentPlatform {
 struct AgentSessionConfig {
   std::uint32_t max_payload{61'440};
   std::string build;
+  // Must outlive the session. A configured sink signals deployment readiness.
+  FileSink* file_sink{};
 };
 
 class AgentSession final {
@@ -76,6 +80,7 @@ class AgentSession final {
 
   AgentPlatform& platform_;
   AgentSessionConfig config_;
+  std::optional<FileReceiver> file_receiver_;
   bool started_{};
   bool ready_{};
   std::uint32_t next_seq_{1};
