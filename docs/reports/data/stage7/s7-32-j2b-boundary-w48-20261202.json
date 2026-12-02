@@ -1,0 +1,496 @@
+{
+  "budget": 48000000000,
+  "claim": "No performance conclusion; retain raw timings for review.",
+  "functional_fingerprint": {
+    "com1.txt_sha256": "372f6329eb7498b3ae16dfc908c9106aeece6fb548c3079023257cc45dc732bd",
+    "fb.raw_sha256": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+    "report_sha256": "931da1c7aefd962bbaaa6165e147369cbdb2835c4f9f5646a00eaec1afca6eaf",
+    "stop.json_sha256": "e1cd771eed532fb618c143f05fd843926f49335a5f2614063065032cccd7978c"
+  },
+  "host": {
+    "machine": "arm64",
+    "nice": -5,
+    "platform": "macOS-26.7.1-arm64-arm-64bit-Mach-O",
+    "uid": 501
+  },
+  "host_guard_mode": "relaxed_host",
+  "inputs_sha256": {
+    "base": "c98bfddb953231a83db99ecda101c114d15e94d63ab7ac2d34bb2afa7b75a503",
+    "disk": "5685466bd492f1e95066e6ad592251d1da2d425c4b532628337605dea753c1e3",
+    "host_guard": "abddff292b31828b278b315a49cba3317c01706c3ea2f694e4cdaf7bb51b1030",
+    "new": "ef0c62c0e720e06f59560f2a4d38b16e9705d466c49aa3f37acdb2f34a0ffb07",
+    "nvram": "f9da31b26b69d6146c028f4e259ca017be7797f05641efc601e71ad0d3521347",
+    "quiet_guard": "66c27956c9444006c8672ecd74f4ea91c6f80abe34d8775fc10d35d68dc29955",
+    "rom": "2ac8fca0019e31994802de231c5e6dc07fe6c15be920d8a9695351ec766196ee",
+    "source_patch": "ddce34c0c773514c4002b878ed7cb7546a079f2632c899efe706b82b461d4b63"
+  },
+  "label": "j2b-boundary-w48-20261202-a",
+  "order": [
+    "base",
+    "new",
+    "new",
+    "base",
+    "base",
+    "new"
+  ],
+  "runs": [
+    {
+      "adapter_nice": -5,
+      "argv": [
+        "/usr/bin/nice",
+        "-n",
+        "0",
+        "/private/tmp/j2a-2way-artifacts/od-runner-j2a-2way",
+        "boot-firmware",
+        "--image",
+        "/Users/senya/projects/open_desktop/work/s7-32/smp/base/fw.bin",
+        "--com1-out",
+        "/private/tmp/open-desktop-j2b-evidence/j2b-boundary-w48-20261202-a/01-base/com1.txt",
+        "--disk",
+        "work/s7-32/v/media-v.raw,ro",
+        "--cpu-loop",
+        "unified",
+        "--guest",
+        "windows",
+        "--ram-mib",
+        "4096",
+        "--nvme-pci",
+        "--nvram-in",
+        "work/s7-32/sb-defaults.nv",
+        "--budget",
+        "48000000000",
+        "--framebuffer-out",
+        "/private/tmp/open-desktop-j2b-evidence/j2b-boundary-w48-20261202-a/01-base/fb.raw",
+        "--stop-snapshot",
+        "/private/tmp/open-desktop-j2b-evidence/j2b-boundary-w48-20261202-a/01-base/stop.json",
+        "--peek",
+        "rip_module+f46be0:40",
+        "--peek",
+        "fffff78000000000:1024",
+        "--device-errors",
+        "log",
+        "--cr0-log",
+        "64",
+        "--turbo-stats"
+      ],
+      "functional_fingerprint": {
+        "com1.txt_sha256": "372f6329eb7498b3ae16dfc908c9106aeece6fb548c3079023257cc45dc732bd",
+        "fb.raw_sha256": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+        "report_sha256": "931da1c7aefd962bbaaa6165e147369cbdb2835c4f9f5646a00eaec1afca6eaf",
+        "stop.json_sha256": "e1cd771eed532fb618c143f05fd843926f49335a5f2614063065032cccd7978c"
+      },
+      "host_guard": {
+        "fseventsd": [
+          {
+            "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+            "cpu_percent": 86.9,
+            "pid": 325
+          }
+        ],
+        "load_1m": 3.46,
+        "load_average_raw": "{ 3.46 3.73 6.71 }",
+        "mode": "relaxed_host",
+        "observed_utc": "2026-12-02T15:27:17.679923+00:00"
+      },
+      "index": 1,
+      "pid": 49485,
+      "raw_sha256": {
+        "com1.txt": "372f6329eb7498b3ae16dfc908c9106aeece6fb548c3079023257cc45dc732bd",
+        "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+        "report.json": "4c132b2b0051f7b78c4b61af0fe2c5856dce74b33d0ea937f54bc53dc8b98ec4",
+        "stderr.txt": "28c01f4491843cce166cd759d63de7d898ebad76d8220abf4d2d308c78826d93",
+        "stop.json": "e1cd771eed532fb618c143f05fd843926f49335a5f2614063065032cccd7978c"
+      },
+      "runner_exit_code": 5,
+      "runner_nice": -5,
+      "side": "base",
+      "started_utc": "2026-12-02T15:27:17.680775+00:00",
+      "uid": 501,
+      "wall_seconds_monotonic": 76.6330165
+    },
+    {
+      "adapter_nice": -5,
+      "argv": [
+        "/usr/bin/nice",
+        "-n",
+        "0",
+        "/private/tmp/open-desktop-j2b-evidence/od-runner-j2b-boundary",
+        "boot-firmware",
+        "--image",
+        "/Users/senya/projects/open_desktop/work/s7-32/smp/base/fw.bin",
+        "--com1-out",
+        "/private/tmp/open-desktop-j2b-evidence/j2b-boundary-w48-20261202-a/02-new/com1.txt",
+        "--disk",
+        "work/s7-32/v/media-v.raw,ro",
+        "--cpu-loop",
+        "unified",
+        "--guest",
+        "windows",
+        "--ram-mib",
+        "4096",
+        "--nvme-pci",
+        "--nvram-in",
+        "work/s7-32/sb-defaults.nv",
+        "--budget",
+        "48000000000",
+        "--framebuffer-out",
+        "/private/tmp/open-desktop-j2b-evidence/j2b-boundary-w48-20261202-a/02-new/fb.raw",
+        "--stop-snapshot",
+        "/private/tmp/open-desktop-j2b-evidence/j2b-boundary-w48-20261202-a/02-new/stop.json",
+        "--peek",
+        "rip_module+f46be0:40",
+        "--peek",
+        "fffff78000000000:1024",
+        "--device-errors",
+        "log",
+        "--cr0-log",
+        "64",
+        "--turbo-stats"
+      ],
+      "functional_fingerprint": {
+        "com1.txt_sha256": "372f6329eb7498b3ae16dfc908c9106aeece6fb548c3079023257cc45dc732bd",
+        "fb.raw_sha256": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+        "report_sha256": "931da1c7aefd962bbaaa6165e147369cbdb2835c4f9f5646a00eaec1afca6eaf",
+        "stop.json_sha256": "e1cd771eed532fb618c143f05fd843926f49335a5f2614063065032cccd7978c"
+      },
+      "host_guard": {
+        "fseventsd": [
+          {
+            "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+            "cpu_percent": 85.6,
+            "pid": 325
+          }
+        ],
+        "load_1m": 3.03,
+        "load_average_raw": "{ 3.03 3.55 6.38 }",
+        "mode": "relaxed_host",
+        "observed_utc": "2026-12-02T15:28:34.430325+00:00"
+      },
+      "index": 2,
+      "pid": 50930,
+      "raw_sha256": {
+        "com1.txt": "372f6329eb7498b3ae16dfc908c9106aeece6fb548c3079023257cc45dc732bd",
+        "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+        "report.json": "e86dc7fe1b3b43f45ece8060680d44e2f9473d6447b3d411b9b8f5f746baac24",
+        "stderr.txt": "28c01f4491843cce166cd759d63de7d898ebad76d8220abf4d2d308c78826d93",
+        "stop.json": "e1cd771eed532fb618c143f05fd843926f49335a5f2614063065032cccd7978c"
+      },
+      "runner_exit_code": 5,
+      "runner_nice": -5,
+      "side": "new",
+      "started_utc": "2026-12-02T15:28:34.431152+00:00",
+      "uid": 501,
+      "wall_seconds_monotonic": 76.175775
+    },
+    {
+      "adapter_nice": -5,
+      "argv": [
+        "/usr/bin/nice",
+        "-n",
+        "0",
+        "/private/tmp/open-desktop-j2b-evidence/od-runner-j2b-boundary",
+        "boot-firmware",
+        "--image",
+        "/Users/senya/projects/open_desktop/work/s7-32/smp/base/fw.bin",
+        "--com1-out",
+        "/private/tmp/open-desktop-j2b-evidence/j2b-boundary-w48-20261202-a/03-new/com1.txt",
+        "--disk",
+        "work/s7-32/v/media-v.raw,ro",
+        "--cpu-loop",
+        "unified",
+        "--guest",
+        "windows",
+        "--ram-mib",
+        "4096",
+        "--nvme-pci",
+        "--nvram-in",
+        "work/s7-32/sb-defaults.nv",
+        "--budget",
+        "48000000000",
+        "--framebuffer-out",
+        "/private/tmp/open-desktop-j2b-evidence/j2b-boundary-w48-20261202-a/03-new/fb.raw",
+        "--stop-snapshot",
+        "/private/tmp/open-desktop-j2b-evidence/j2b-boundary-w48-20261202-a/03-new/stop.json",
+        "--peek",
+        "rip_module+f46be0:40",
+        "--peek",
+        "fffff78000000000:1024",
+        "--device-errors",
+        "log",
+        "--cr0-log",
+        "64",
+        "--turbo-stats"
+      ],
+      "functional_fingerprint": {
+        "com1.txt_sha256": "372f6329eb7498b3ae16dfc908c9106aeece6fb548c3079023257cc45dc732bd",
+        "fb.raw_sha256": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+        "report_sha256": "931da1c7aefd962bbaaa6165e147369cbdb2835c4f9f5646a00eaec1afca6eaf",
+        "stop.json_sha256": "e1cd771eed532fb618c143f05fd843926f49335a5f2614063065032cccd7978c"
+      },
+      "host_guard": {
+        "fseventsd": [
+          {
+            "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+            "cpu_percent": 88.0,
+            "pid": 325
+          }
+        ],
+        "load_1m": 2.81,
+        "load_average_raw": "{ 2.81 3.33 6.06 }",
+        "mode": "relaxed_host",
+        "observed_utc": "2026-12-02T15:29:50.902241+00:00"
+      },
+      "index": 3,
+      "pid": 52928,
+      "raw_sha256": {
+        "com1.txt": "372f6329eb7498b3ae16dfc908c9106aeece6fb548c3079023257cc45dc732bd",
+        "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+        "report.json": "3021902ca95b4378023f1223ec8e24d0ae5706329a88219e4ec078ca1c1ea45c",
+        "stderr.txt": "28c01f4491843cce166cd759d63de7d898ebad76d8220abf4d2d308c78826d93",
+        "stop.json": "e1cd771eed532fb618c143f05fd843926f49335a5f2614063065032cccd7978c"
+      },
+      "runner_exit_code": 5,
+      "runner_nice": -5,
+      "side": "new",
+      "started_utc": "2026-12-02T15:29:50.903040+00:00",
+      "uid": 501,
+      "wall_seconds_monotonic": 76.22105075
+    },
+    {
+      "adapter_nice": -5,
+      "argv": [
+        "/usr/bin/nice",
+        "-n",
+        "0",
+        "/private/tmp/j2a-2way-artifacts/od-runner-j2a-2way",
+        "boot-firmware",
+        "--image",
+        "/Users/senya/projects/open_desktop/work/s7-32/smp/base/fw.bin",
+        "--com1-out",
+        "/private/tmp/open-desktop-j2b-evidence/j2b-boundary-w48-20261202-a/04-base/com1.txt",
+        "--disk",
+        "work/s7-32/v/media-v.raw,ro",
+        "--cpu-loop",
+        "unified",
+        "--guest",
+        "windows",
+        "--ram-mib",
+        "4096",
+        "--nvme-pci",
+        "--nvram-in",
+        "work/s7-32/sb-defaults.nv",
+        "--budget",
+        "48000000000",
+        "--framebuffer-out",
+        "/private/tmp/open-desktop-j2b-evidence/j2b-boundary-w48-20261202-a/04-base/fb.raw",
+        "--stop-snapshot",
+        "/private/tmp/open-desktop-j2b-evidence/j2b-boundary-w48-20261202-a/04-base/stop.json",
+        "--peek",
+        "rip_module+f46be0:40",
+        "--peek",
+        "fffff78000000000:1024",
+        "--device-errors",
+        "log",
+        "--cr0-log",
+        "64",
+        "--turbo-stats"
+      ],
+      "functional_fingerprint": {
+        "com1.txt_sha256": "372f6329eb7498b3ae16dfc908c9106aeece6fb548c3079023257cc45dc732bd",
+        "fb.raw_sha256": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+        "report_sha256": "931da1c7aefd962bbaaa6165e147369cbdb2835c4f9f5646a00eaec1afca6eaf",
+        "stop.json_sha256": "e1cd771eed532fb618c143f05fd843926f49335a5f2614063065032cccd7978c"
+      },
+      "host_guard": {
+        "fseventsd": [
+          {
+            "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+            "cpu_percent": 86.4,
+            "pid": 325
+          }
+        ],
+        "load_1m": 3.1,
+        "load_average_raw": "{ 3.10 3.29 5.79 }",
+        "mode": "relaxed_host",
+        "observed_utc": "2026-12-02T15:31:07.232721+00:00"
+      },
+      "index": 4,
+      "pid": 54669,
+      "raw_sha256": {
+        "com1.txt": "372f6329eb7498b3ae16dfc908c9106aeece6fb548c3079023257cc45dc732bd",
+        "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+        "report.json": "89aba0280b9e8c9a9927d5eae11be0afd8069dc5ce16ac430db7f2970511bd0e",
+        "stderr.txt": "28c01f4491843cce166cd759d63de7d898ebad76d8220abf4d2d308c78826d93",
+        "stop.json": "e1cd771eed532fb618c143f05fd843926f49335a5f2614063065032cccd7978c"
+      },
+      "runner_exit_code": 5,
+      "runner_nice": -5,
+      "side": "base",
+      "started_utc": "2026-12-02T15:31:07.233416+00:00",
+      "uid": 501,
+      "wall_seconds_monotonic": 80.492084709
+    },
+    {
+      "adapter_nice": -5,
+      "argv": [
+        "/usr/bin/nice",
+        "-n",
+        "0",
+        "/private/tmp/j2a-2way-artifacts/od-runner-j2a-2way",
+        "boot-firmware",
+        "--image",
+        "/Users/senya/projects/open_desktop/work/s7-32/smp/base/fw.bin",
+        "--com1-out",
+        "/private/tmp/open-desktop-j2b-evidence/j2b-boundary-w48-20261202-a/05-base/com1.txt",
+        "--disk",
+        "work/s7-32/v/media-v.raw,ro",
+        "--cpu-loop",
+        "unified",
+        "--guest",
+        "windows",
+        "--ram-mib",
+        "4096",
+        "--nvme-pci",
+        "--nvram-in",
+        "work/s7-32/sb-defaults.nv",
+        "--budget",
+        "48000000000",
+        "--framebuffer-out",
+        "/private/tmp/open-desktop-j2b-evidence/j2b-boundary-w48-20261202-a/05-base/fb.raw",
+        "--stop-snapshot",
+        "/private/tmp/open-desktop-j2b-evidence/j2b-boundary-w48-20261202-a/05-base/stop.json",
+        "--peek",
+        "rip_module+f46be0:40",
+        "--peek",
+        "fffff78000000000:1024",
+        "--device-errors",
+        "log",
+        "--cr0-log",
+        "64",
+        "--turbo-stats"
+      ],
+      "functional_fingerprint": {
+        "com1.txt_sha256": "372f6329eb7498b3ae16dfc908c9106aeece6fb548c3079023257cc45dc732bd",
+        "fb.raw_sha256": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+        "report_sha256": "931da1c7aefd962bbaaa6165e147369cbdb2835c4f9f5646a00eaec1afca6eaf",
+        "stop.json_sha256": "e1cd771eed532fb618c143f05fd843926f49335a5f2614063065032cccd7978c"
+      },
+      "host_guard": {
+        "fseventsd": [
+          {
+            "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+            "cpu_percent": 100.0,
+            "pid": 325
+          }
+        ],
+        "load_1m": 4.47,
+        "load_average_raw": "{ 4.47 9.04 8.21 }",
+        "mode": "relaxed_host",
+        "observed_utc": "2026-12-02T15:37:29.324285+00:00"
+      },
+      "index": 5,
+      "pid": 62575,
+      "raw_sha256": {
+        "com1.txt": "372f6329eb7498b3ae16dfc908c9106aeece6fb548c3079023257cc45dc732bd",
+        "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+        "report.json": "5d75b048290afe635a75d999ce1e5e59680e2cb9143c99b8f4044fccc8608123",
+        "stderr.txt": "28c01f4491843cce166cd759d63de7d898ebad76d8220abf4d2d308c78826d93",
+        "stop.json": "e1cd771eed532fb618c143f05fd843926f49335a5f2614063065032cccd7978c"
+      },
+      "runner_exit_code": 5,
+      "runner_nice": -5,
+      "side": "base",
+      "started_utc": "2026-12-02T15:37:29.325357+00:00",
+      "uid": 501,
+      "wall_seconds_monotonic": 73.867518208
+    },
+    {
+      "adapter_nice": -5,
+      "argv": [
+        "/usr/bin/nice",
+        "-n",
+        "0",
+        "/private/tmp/open-desktop-j2b-evidence/od-runner-j2b-boundary",
+        "boot-firmware",
+        "--image",
+        "/Users/senya/projects/open_desktop/work/s7-32/smp/base/fw.bin",
+        "--com1-out",
+        "/private/tmp/open-desktop-j2b-evidence/j2b-boundary-w48-20261202-a/06-new/com1.txt",
+        "--disk",
+        "work/s7-32/v/media-v.raw,ro",
+        "--cpu-loop",
+        "unified",
+        "--guest",
+        "windows",
+        "--ram-mib",
+        "4096",
+        "--nvme-pci",
+        "--nvram-in",
+        "work/s7-32/sb-defaults.nv",
+        "--budget",
+        "48000000000",
+        "--framebuffer-out",
+        "/private/tmp/open-desktop-j2b-evidence/j2b-boundary-w48-20261202-a/06-new/fb.raw",
+        "--stop-snapshot",
+        "/private/tmp/open-desktop-j2b-evidence/j2b-boundary-w48-20261202-a/06-new/stop.json",
+        "--peek",
+        "rip_module+f46be0:40",
+        "--peek",
+        "fffff78000000000:1024",
+        "--device-errors",
+        "log",
+        "--cr0-log",
+        "64",
+        "--turbo-stats"
+      ],
+      "functional_fingerprint": {
+        "com1.txt_sha256": "372f6329eb7498b3ae16dfc908c9106aeece6fb548c3079023257cc45dc732bd",
+        "fb.raw_sha256": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+        "report_sha256": "931da1c7aefd962bbaaa6165e147369cbdb2835c4f9f5646a00eaec1afca6eaf",
+        "stop.json_sha256": "e1cd771eed532fb618c143f05fd843926f49335a5f2614063065032cccd7978c"
+      },
+      "host_guard": {
+        "fseventsd": [
+          {
+            "command": "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd",
+            "cpu_percent": 99.7,
+            "pid": 325
+          }
+        ],
+        "load_1m": 3.75,
+        "load_average_raw": "{ 3.75 7.80 7.81 }",
+        "mode": "relaxed_host",
+        "observed_utc": "2026-12-02T15:38:43.303317+00:00"
+      },
+      "index": 6,
+      "pid": 63414,
+      "raw_sha256": {
+        "com1.txt": "372f6329eb7498b3ae16dfc908c9106aeece6fb548c3079023257cc45dc732bd",
+        "fb.raw": "bbd05cf6097ac9b1f89ea29d2542c1b7b67ee46848393895f5a9e43fa1f621e5",
+        "report.json": "ab2e26358d8800dc86fddce75519c38abdfe5ce689a47aee991586ca65e88037",
+        "stderr.txt": "28c01f4491843cce166cd759d63de7d898ebad76d8220abf4d2d308c78826d93",
+        "stop.json": "e1cd771eed532fb618c143f05fd843926f49335a5f2614063065032cccd7978c"
+      },
+      "runner_exit_code": 5,
+      "runner_nice": -5,
+      "side": "new",
+      "started_utc": "2026-12-02T15:38:43.304779+00:00",
+      "uid": 501,
+      "wall_seconds_monotonic": 77.567915333
+    }
+  ],
+  "schema": "j2b-boundary-w48-v1",
+  "status": "accepted_for_review",
+  "timing_summary_seconds": {
+    "base": {
+      "max": 80.492084709,
+      "median": 76.6330165,
+      "min": 73.867518208
+    },
+    "new": {
+      "max": 77.567915333,
+      "median": 76.22105075,
+      "min": 76.175775
+    }
+  }
+}
