@@ -69,7 +69,7 @@ final class HostSession {
         case .exited(let value): exit = value
         case .error(let report, _): if report.fatal { fatalError = report }
         case .protocolViolation(let text): violation = text
-        case .startRejected, .stats, .progress, .clipboardChanged, .agentCapabilities: break
+        case .startRejected, .stats, .progress, .clipboardChanged, .agentCapabilities, .fileTransferStatus: break
         }
         condition.broadcast()
         condition.unlock()

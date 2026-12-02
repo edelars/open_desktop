@@ -291,6 +291,20 @@ private func launch(script: String, bundle: String, log: EventLog, display: Bool
 // MARK: 1. core
 
 final class ControlClientV2XCTests: XCTestCase {
+    func testOptedFileStatusRequiresAckAndOnlyOneTerminal() throws {
+        var core = readyCore()
+        let id = try core.prepare(kind: .attachResource)
+        core.registerOptedTransfer(id)
+        let early = frame(.fileTransferStatus(ControlV2FileTransferStatus(attachID: id, status: 1)))
+        var premature = core
+        XCTAssertFalse(premature.ingest(early.encoded()).violations.isEmpty)
+        XCTAssertEqual(core.ingest(ack(.attachResource, state: .stopped, id: id).encoded()).completions.count, 1)
+        XCTAssertEqual(core.ingest(early.encoded()).events, [.fileTransferStatus(ControlV2FileTransferStatus(attachID: id, status: 1))])
+        let saved = frame(.fileTransferStatus(ControlV2FileTransferStatus(attachID: id, status: 16, name: "copy.txt")))
+        XCTAssertEqual(core.ingest(saved.encoded()).events.count, 1)
+        XCTAssertFalse(core.ingest(saved.encoded()).violations.isEmpty)
+    }
+
     private func readyCore() -> ControlV2ClientCore {
         var core = ControlV2ClientCore()
         _ = core.ingest(readyFrame.encoded())
@@ -751,6 +765,46 @@ final class ControlClientV2XCTests: XCTestCase {
         guard case .failure(.invalidArgument)? = reply({ rig.client.configure(bad, completion: $0) }) else { return XCTFail("expected invalidArgument") }
         XCTAssertEqual(rig.host.received.map { $0.frame.kind }, [.hello])
         XCTAssertEqual(reply { rig.client.send(.hello, completion: $0) }, .failure(.invalidArgument("HELLO is sent by the client itself")))
+        rig.client.terminate()
+    }
+
+    func testGenericOptedAttachReceivesStatus() throws {
+        let status = ControlV2FileTransferStatus(attachID: 1, status: 1)
+        let rig = try makeRig { host, request in
+            host.send(ack(.attachResource, state: .stopped, id: request.frame.requestID))
+            host.send(frame(.fileTransferStatus(status)))
+            if let descriptor = request.descriptor { Darwin.close(descriptor) }
+        }
+        XCTAssertTrue(rig.log.wait { $0.contains(.ready) })
+        let pipe = makePipe()
+        var attach = ControlV2Attach(role: .dropFile)
+        attach.fileStatusEvents = true
+        rig.client.send(.attachResource(attach), descriptor: pipe.write) { _ in }
+        XCTAssertTrue(rig.log.wait { $0.contains(.fileTransferStatus(status)) })
+        Darwin.close(pipe.read)
+        rig.client.terminate()
+    }
+
+    func testFileAttachDeliversIDAndAckBeforeStatus() throws {
+        let status = ControlV2FileTransferStatus(attachID: 1, status: 1)
+        let rig = try makeRig { host, request in
+            host.send(ack(.attachResource, state: .stopped, id: request.frame.requestID))
+            host.send(frame(.fileTransferStatus(status)))
+            if let descriptor = request.descriptor { Darwin.close(descriptor) }
+        }
+        XCTAssertTrue(rig.log.wait { $0.contains(.ready) })
+        let pipe = makePipe()
+        rig.client.attachFile(descriptor: pipe.write, assigned: { id in
+            rig.log.mark("id=\(id)")
+        }, completion: { _ in rig.log.mark("ack") })
+        XCTAssertTrue(rig.log.wait { $0.contains(.fileTransferStatus(status)) })
+        let timeline = rig.log.timeline
+        let assigned = try XCTUnwrap(timeline.firstIndex(of: .marker("id=1")))
+        let ack = try XCTUnwrap(timeline.firstIndex(of: .marker("ack")))
+        let event = try XCTUnwrap(timeline.firstIndex(of: .event(.fileTransferStatus(status))))
+        XCTAssertLessThan(assigned, ack)
+        XCTAssertLessThan(ack, event)
+        Darwin.close(pipe.read)
         rig.client.terminate()
     }
 

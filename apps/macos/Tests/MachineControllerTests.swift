@@ -14,6 +14,16 @@ private final class FakeSession: MachineSession {
     var calls: [Call] = []
     /// The `reason` of every `PAUSE` and `RESUME` in order (S11-12).
     var reasons: [ControlV2Reason] = []
+    var fileAttachCount = 0
+    var fileAttachCompletion: ControlClientV2.Completion?
+    var fileCancelCompletion: ControlClientV2.Completion?
+    func requestAttachFile(_ fd: Int32, assigned: @escaping (UInt32) -> Void, completion: @escaping ControlClientV2.Completion) {
+        Darwin.close(fd)
+        fileAttachCount += 1
+        assigned(UInt32(fileAttachCount))
+        fileAttachCompletion = completion
+    }
+    func requestCancelFile(_ id: UInt32, completion: @escaping ControlClientV2.Completion) { fileCancelCompletion = completion }
     var configure: ControlV2Configure?
     var processID: pid_t?
     private var pending: [Call: ControlClientV2.Completion] = [:]
@@ -185,6 +195,33 @@ final class MachineActionTableXCTests: XCTestCase {
 // MARK: 2. transitions by events
 
 final class MachineControllerXCTests: XCTestCase {
+    func testFileQueueWaitsForTerminalAndCancelRefusalDoesNotOverwriteSaved() throws {
+        let launcher = FakeLauncher()
+        let machine = makeController(launcher)
+        machine.availableSpace = { _ in nil }
+        runToRunning(machine, launcher)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let first = dir.appendingPathComponent("first.txt")
+        let second = dir.appendingPathComponent("second.txt")
+        try Data("first".utf8).write(to: first)
+        try Data("second".utf8).write(to: second)
+        var latest = ""
+        var messages: [String] = []
+        machine.onFileTransferChange = { text, _ in latest = text; messages.append(text) }
+        XCTAssertTrue(machine.acceptFiles([first, second]))
+        XCTAssertEqual(launcher.session.fileAttachCount, 1)
+        launcher.session.fileAttachCompletion?(.success(.ack(ControlV2Ack(ackedKind: ControlV2Kind.attachResource.rawValue, state: ControlV2State.running.rawValue))))
+        machine.cancelFileTransfer()
+        launcher.emit(.fileTransferStatus(ControlV2FileTransferStatus(attachID: 1, status: 16, name: "first (1).txt")))
+        XCTAssertEqual(latest, "Сохранено: first (1).txt")
+        XCTAssertEqual(launcher.session.fileAttachCount, 1)
+        launcher.session.fileCancelCompletion?(.failure(.connectionClosed))
+        XCTAssertEqual(launcher.session.fileAttachCount, 2)
+        XCTAssertFalse(messages.contains { $0.contains("Не удалось отменить") })
+    }
+
     func testStartShowsRunningOnlyAfterTheStateChangedEvent() {
         let launcher = FakeLauncher()
         let machine = makeController(launcher)

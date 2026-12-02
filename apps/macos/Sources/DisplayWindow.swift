@@ -22,6 +22,19 @@ import ODShared
 
 final class DisplayView: NSView {
     private let metalLayer = CAMetalLayer()
+    var fileDrop: (([URL], Bool) -> Bool)?
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard sender.draggingSourceOperationMask.contains(.copy),
+              let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: NSNumber(value: true)]) as? [URL],
+              fileDrop?(urls, false) == true else { return [] }
+        return .copy
+    }
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool { !draggingEntered(sender).isEmpty }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard sender.draggingSourceOperationMask.contains(.copy),
+              let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: NSNumber(value: true)]) as? [URL] else { return false }
+        return fileDrop?(urls, true) == true
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -113,11 +126,49 @@ package enum InputPhase: Equatable {
     case incompatible(UInt16)
 }
 
-package final class DisplayWindow {
+package final class DisplayWindow: NSObject {
     package let window: NSWindow
     private let view: DisplayView
     private let label: NSTextField
     private let presenter: MetalPresenter
+    private var transferPanel: NSStackView?
+    private var transferLabel: NSTextField?
+    private var transferCancel: NSButton?
+    package var onFileDrop: (([URL], Bool) -> Bool)? {
+        didSet {
+            view.fileDrop = onFileDrop
+            if onFileDrop == nil { view.unregisterDraggedTypes() }
+            else { view.registerForDraggedTypes([.fileURL]) }
+        }
+    }
+    package var onCancelFileTransfer: (() -> Void)?
+    package func showFileTransfer(_ text: String, canCancel: Bool) {
+        if transferPanel == nil {
+            let label = NSTextField(wrappingLabelWithString: text)
+            label.textColor = .labelColor
+            let button = NSButton(title: "Отменить", target: nil, action: nil)
+            button.target = self
+            button.action = #selector(cancelFileTransferAction)
+            let stack = NSStackView(views: [label, button])
+            stack.orientation = .horizontal
+            stack.spacing = 8
+            stack.edgeInsets = NSEdgeInsets(top: 8, left: 10, bottom: 8, right: 10)
+            stack.wantsLayer = true
+            stack.layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.94).cgColor
+            stack.layer?.cornerRadius = 6
+            stack.translatesAutoresizingMaskIntoConstraints = false
+            view.addSubview(stack)
+            NSLayoutConstraint.activate([
+                stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
+                stack.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -12),
+                stack.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -12),
+            ])
+            transferPanel = stack; transferLabel = label; transferCancel = button
+        }
+        transferLabel?.stringValue = text
+        transferCancel?.isHidden = !canCancel
+    }
+    @objc private func cancelFileTransferAction() { onCancelFileTransfer?() }
     /// How the frame is drawn (S10-11); the application changes it from the menu "Вид".
     package var mode: PresentMode {
         didSet { if mode != oldValue { redraw() } }
@@ -175,6 +226,7 @@ package final class DisplayWindow {
             contentRect: NSRect(origin: .zero, size: contentSize),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered, defer: false)
+        super.init()
         window.title = title
         window.contentView = view
         window.isReleasedWhenClosed = false

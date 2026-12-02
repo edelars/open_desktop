@@ -217,6 +217,8 @@ protocol MachineSession: AnyObject {
     func requestResume(reason: ControlV2Reason, completion: @escaping ControlClientV2.Completion)
     func requestStop(completion: @escaping ControlClientV2.Completion)
     func requestQuery(completion: @escaping ControlClientV2.Completion)
+    func requestAttachFile(_ fd: Int32, assigned: @escaping (UInt32) -> Void, completion: @escaping ControlClientV2.Completion)
+    func requestCancelFile(_ id: UInt32, completion: @escaping ControlClientV2.Completion)
     func requestSetClipboard(_ clipboard: ControlV2Clipboard, completion: @escaping ControlClientV2.Completion)
     func terminateSession()
     /// S11-10: the parent end of the frame socket (VMHost descriptor 5) and of the input socket (descriptor 4), once per session.
@@ -227,6 +229,8 @@ protocol MachineSession: AnyObject {
 }
 
 extension MachineSession {
+    func requestAttachFile(_ fd: Int32, assigned: @escaping (UInt32) -> Void, completion: @escaping ControlClientV2.Completion) { Darwin.close(fd); completion(.failure(.connectionClosed)) }
+    func requestCancelFile(_ id: UInt32, completion: @escaping ControlClientV2.Completion) { completion(.failure(.connectionClosed)) }
     var processID: pid_t? { nil }
     /// A session that has no frame or input socket (the tests' fakes).
     func takeDisplaySocket() -> Int32? { nil }
@@ -252,6 +256,8 @@ extension ControlClientV2: MachineSession {
     func requestSetClipboard(_ clipboard: ControlV2Clipboard, completion: @escaping Completion) {
         send(.setClipboard(clipboard), completion: completion)
     }
+    func requestAttachFile(_ fd: Int32, assigned: @escaping (UInt32) -> Void, completion: @escaping Completion) { attachFile(descriptor: fd, assigned: assigned, completion: completion) }
+    func requestCancelFile(_ id: UInt32, completion: @escaping Completion) { cancelFileTransfer(attachID: id, completion: completion) }
     func terminateSession() { terminate() }
 }
 
@@ -298,6 +304,111 @@ final class MachineController: ObservableObject, Identifiable {
     weak var windowHost: MachineWindowHost?
     /// Events and completions of an earlier session (a process that is already gone) must not touch a newer one.
     private var generation = 0
+    private var fileQueue: [(Int32, String)] = []
+    private var fileID: UInt32?
+    private var fileAttachPending = false
+    private var fileAccepted = false
+    var onFileTransferChange: ((String, Bool) -> Void)?
+    private func fileMessage(_ text: String, cancel: Bool = false) { onFileTransferChange?(text, cancel) }
+    var canAcceptFiles: Bool { session != nil && (runState == .running || runState == .paused) }
+
+    func showFileDropRejected() { fileMessage("Файлы недоступны или превышен предел очереди (8).", cancel: fileAccepted) }
+    func mayAcceptFiles(_ urls: [URL]) -> Bool {
+        guard canAcceptFiles, !urls.isEmpty, urls.count <= 8,
+              fileQueue.count + urls.count + (fileAttachPending || fileID != nil ? 1 : 0) <= 8 else { return false }
+        return urls.allSatisfy { url in
+            guard url.isFileURL else { return false }
+            let fd = Darwin.open(url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+            guard fd >= 0 else { return false }
+            defer { Darwin.close(fd) }
+            var info = stat()
+            return fstat(fd, &info) == 0 && (info.st_mode & S_IFMT) == S_IFREG
+        }
+    }
+    func acceptFiles(_ urls: [URL]) -> Bool {
+        guard canAcceptFiles, !urls.isEmpty, urls.count <= 8, fileQueue.count + urls.count + (fileAttachPending || fileID != nil ? 1 : 0) <= 8 else {
+            fileMessage("Можно передать не более 8 файлов; машина должна работать.")
+            return false
+        }
+        var opened: [(Int32, String)] = []
+        for url in urls {
+            guard url.isFileURL else { opened.forEach { Darwin.close($0.0) }; fileMessage("Недопустимый файл."); return false }
+            let fd = Darwin.open(url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+            var info = stat()
+            guard fd >= 0, fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+                if fd >= 0 { Darwin.close(fd) }
+                opened.forEach { Darwin.close($0.0) }
+                fileMessage("Не удалось открыть обычный файл: \(url.lastPathComponent)")
+                return false
+            }
+            opened.append((fd, url.lastPathComponent))
+        }
+        fileQueue.append(contentsOf: opened)
+        startNextFile()
+        return true
+    }
+    private func startNextFile() {
+        guard fileID == nil, !fileAttachPending, !fileQueue.isEmpty, canAcceptFiles, !requestInFlight, let session else { return }
+        let (fd, name) = fileQueue.removeFirst()
+        fileAttachPending = true
+        fileAccepted = false
+        requestInFlight = true
+        fileMessage("Подготовка: \(name)", cancel: false)
+        let current = generation
+        session.requestAttachFile(fd, assigned: { [weak self] id in
+            guard let self, self.generation == current else { return }
+            self.fileID = id
+        }, completion: { [weak self] result in
+            guard let self, self.generation == current else { return }
+            self.fileAttachPending = false
+            self.requestInFlight = false
+            switch result {
+            case .success:
+                self.fileAccepted = true
+                self.fileMessage("Отправка: \(name)", cancel: true)
+            case .failure:
+                self.fileID = nil
+                self.fileMessage("Не удалось передать: \(name)")
+                self.startNextFile()
+            }
+        })
+    }
+    func cancelFileTransfer() {
+        guard let id = fileID, fileAccepted, !requestInFlight, let session else { return }
+        requestInFlight = true
+        let current = generation
+        session.requestCancelFile(id) { [weak self] result in
+            guard let self, self.generation == current else { return }
+            self.requestInFlight = false
+            if self.fileID == id {
+                if case .failure = result { self.fileMessage("Не удалось отменить передачу.", cancel: true) }
+                else { self.fileMessage("Запрошена отмена…") }
+            }
+            self.startNextFile()
+        }
+    }
+    private func interruptFiles() {
+        fileQueue.forEach { Darwin.close($0.0) }; fileQueue.removeAll()
+        if fileID != nil || fileAttachPending { fileMessage("Передача прервана.") }
+        fileID = nil; fileAttachPending = false; fileAccepted = false
+    }
+    private func receiveFileStatus(_ status: ControlV2FileTransferStatus) {
+        guard status.attachID == fileID, fileAccepted else { fileMessage("Ошибка протокола передачи файла."); return }
+        switch status.status {
+        case 1: fileMessage("Подготовка файла…", cancel: true)
+        case 2:
+            if status.completed == status.total && status.total > 0 { fileMessage("Ожидание гостевой системы…", cancel: true) }
+            else { fileMessage("Отправка: \(status.completed) / \(status.total) байт", cancel: true) }
+        case 3: fileMessage("Ожидание гостевой системы…", cancel: true)
+        case 16: fileMessage("Сохранено: \(status.name)")
+        case 17: fileMessage("Не удалось подготовить файл.")
+        case 20: fileMessage("Передача отменена; файл может сохраниться у гостя.")
+        case 22: fileMessage("Передача прервана.")
+        default: fileMessage("Передача не завершена (статус \(status.status), код \(status.guestStatus)).")
+        }
+        if status.isTerminal { fileID = nil; fileAccepted = false; startNextFile() }
+    }
+
     /// The user (or the application at quit) asked this process to stop (`STOP`), or to end (`abort`, "Завершить процесс", quit): its end is
     /// not a crash. Reset by a new start.
     private var endRequested = false
@@ -602,6 +713,7 @@ final class MachineController: ObservableObject, Identifiable {
 
     func stop() {
         guard allows(.stop), let session else { return }
+        fileQueue.forEach { Darwin.close($0.0) }; fileQueue.removeAll()
         endRequested = true
         send(operation: "Остановка", isStop: true) { completion in session.requestStop(completion: completion) }
     }
@@ -702,6 +814,7 @@ final class MachineController: ObservableObject, Identifiable {
             }
             // `connectionClosed` and the like: the process is going away, `exited` follows with the real reason.
             completed?()
+            self.startNextFile()
             self.flushSystemSleepPause()
             self.flushWakeResume()
         }
@@ -722,6 +835,7 @@ final class MachineController: ObservableObject, Identifiable {
             notice = .startFailed(ErrorPresentation.rejection(rejection, context: errorContext()))
         case .stateChanged(_, let to, let reason, _):
             runState = MachineRunState(to)
+            if to == .stopped || to == .failed { interruptFiles() }
             clipboardSync.machineStateChanged(runState)
             pauseReason = to == .paused ? ControlV2Reason(rawValue: reason) : nil
             if asleep, to == .running, !sleepPauseInFlight { sleepPausePending = true }
@@ -756,6 +870,8 @@ final class MachineController: ObservableObject, Identifiable {
             clipboardSync.receive(clipboard)
         case .agentCapabilities(let enabledBits):
             clipboardSync.agentCapabilitiesChanged(enabledBits: enabledBits)
+        case .fileTransferStatus(let status):
+            receiveFileStatus(status)
         case .exited(let exit):
             finish(with: exit)
         }
@@ -779,6 +895,7 @@ final class MachineController: ObservableObject, Identifiable {
             offered.actions.removeAll { $0 == .terminateProcess }
             notice = offered.explainsExit ? offered : nil
         }
+        interruptFiles()
         session = nil
         clipboardSync.machineStateChanged(.stopped)
         requestInFlight = false

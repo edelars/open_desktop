@@ -151,6 +151,7 @@ public enum ControlClientEvent: Equatable {
     case progress(requestKind: UInt32, completed: UInt64, total: UInt64)
     case clipboardChanged(ControlV2Clipboard)
     case agentCapabilities(enabledBits: UInt32)
+    case fileTransferStatus(ControlV2FileTransferStatus)
     /// Every `ERROR` frame of the VMHost after the handshake (also the one that answers a request; that request's completion gets it too).
     case error(ControlV2ErrorReport, requestID: UInt32)
     /// The client closed the connection: the VMHost broke the protocol. The client terminates the process.
@@ -178,6 +179,7 @@ struct ControlV2ClientCore {
     private(set) var state: ControlV2State?
     private(set) var startRejection: StartRejection?
     private(set) var pending: [UInt32: ControlV2Kind] = [:]
+    private var optedTransfers: [UInt32: Bool] = [:] // false until the attach ACK
     private var nextRequestID: UInt32 = 1
     private var idsExhausted = false
     private var decoder = ControlV2Decoder(direction: .towardController)
@@ -206,6 +208,8 @@ struct ControlV2ClientCore {
         pending[id] = kind
         return id
     }
+
+    mutating func registerOptedTransfer(_ id: UInt32) { optedTransfers[id] = false }
 
     /// Forgets a request (core tests only: the client does not roll IDs back, a write failure ends the connection).
     mutating func cancel(_ requestID: UInt32) {
@@ -332,6 +336,7 @@ struct ControlV2ClientCore {
             // `in_progress` answers a repeat of a request in flight and is not terminal (6.2); the client never repeats one.
             guard ack.code == ControlV2Ack.codeOK else { return "ACK in_progress for a request that was not repeated" }
             pending[requestID] = nil
+            if optedTransfers[requestID] != nil { optedTransfers[requestID] = true }
             actions.append(.complete(requestID: requestID, .success(.ack(ack))))
         case .state(let report):
             guard pending[requestID] == .query else { return "STATE for request \(requestID) that is not a QUERY in flight" }
@@ -358,11 +363,16 @@ struct ControlV2ClientCore {
         case .agentCapabilities(let enabledBits):
             guard requestID == 0 else { return "AGENT_CAPABILITIES request ID must be zero" }
             actions.append(.event(.agentCapabilities(enabledBits: enabledBits)))
-        case .fileTransferStatus:
-            return "unexpected FILE_TRANSFER_STATUS without an opted transfer"
+        case .fileTransferStatus(let status):
+            guard requestID == 0, optedTransfers[status.attachID] == true else {
+                return "unexpected FILE_TRANSFER_STATUS without an accepted opted transfer"
+            }
+            if status.isTerminal { optedTransfers[status.attachID] = nil }
+            actions.append(.event(.fileTransferStatus(status)))
         case .error(let report):
             actions.append(.event(.error(report, requestID: requestID)))
             if pending[requestID] != nil {
+                optedTransfers[requestID] = nil
                 pending[requestID] = nil
                 actions.append(.complete(requestID: requestID, .failure(.refused(report, requestID: requestID))))
             }
@@ -531,7 +541,7 @@ public final class ControlClientV2 {
         self.pid = pid
         self.displayFD = displayFD
         self.inputFD = inputFD
-        self.deliveryQueue = deliveryQueue
+        self.deliveryQueue = DispatchQueue(label: "dev.opendesk.control.delivery", target: deliveryQueue)
         self.eventHandler = eventHandler
     }
 
@@ -577,6 +587,10 @@ public final class ControlClientV2 {
     /// A request of `ATTACH_RESOURCE` carries a descriptor, the client takes it over and closes it after the frame was sent
     /// (section 8: the sender closes its copy); every other kind carries none. `HELLO` is the client's own.
     public func send(_ request: ControlV2Request, descriptor: Int32? = nil, completion: @escaping Completion) {
+        send(request, descriptor: descriptor, assigned: nil, completion: completion)
+    }
+
+    private func send(_ request: ControlV2Request, descriptor: Int32?, assigned: ((UInt32) -> Void)?, completion: @escaping Completion) {
         queue.async { [self] in
             func fail(_ error: ControlClientError) {
                 if let descriptor { Darwin.close(descriptor) }
@@ -599,6 +613,11 @@ public final class ControlClientV2 {
             } catch {
                 return fail(.connectionClosed)
             }
+            if case .attachResource(let attach) = request,
+               attach.role == ControlV2Role.dropFile.rawValue, attach.fileStatusEvents {
+                core.registerOptedTransfer(id)
+            }
+            if let assigned { deliveryQueue.async { assigned(id) } }
             completions[id] = completion
             let written = writeFrame(ControlV2Frame(request: request, requestID: id).encoded(), descriptor: descriptor)
             // The sender closes its copy of the descriptor, whether the frame went out or not.
@@ -642,6 +661,17 @@ public final class ControlClientV2 {
     /// `descriptor` is taken over (closed after the send, also on failure). The role is from the closed list of section 8.
     public func attachResource(role: ControlV2Role, index: UInt16 = 0, descriptor: Int32, completion: @escaping Completion) {
         send(.attachResource(ControlV2Attach(role: role, index: index)), descriptor: descriptor, completion: completion)
+    }
+
+    /// Transfers ownership of the descriptor and reports its ID before any response or status.
+    public func attachFile(descriptor: Int32, assigned: @escaping (UInt32) -> Void, completion: @escaping Completion) {
+        var attach = ControlV2Attach(role: .dropFile)
+        attach.fileStatusEvents = true
+        send(.attachResource(attach), descriptor: descriptor, assigned: assigned, completion: completion)
+    }
+
+    public func cancelFileTransfer(attachID: UInt32, completion: @escaping Completion) {
+        send(.cancelFileTransfer(attachID: attachID), completion: completion)
     }
 
     /// Closes the connection and leaves the process alone: the VMHost sees EOF between frames. In `stopped` without a request in flight

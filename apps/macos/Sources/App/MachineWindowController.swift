@@ -359,6 +359,15 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
                 guard let self else { return }
                 self.tearDownChannels()
             }))
+        display.onFileDrop = { [weak self] urls, perform in
+            guard let self, !self.isEnded else { return false }
+            if perform { return self.machine.acceptFiles(urls) }
+            let accepted = self.machine.mayAcceptFiles(urls)
+            if !accepted { self.machine.showFileDropRejected() }
+            return accepted
+        }
+        display.onCancelFileTransfer = { [weak machine] in machine?.cancelFileTransfer() }
+        machine.onFileTransferChange = { [weak self] text, cancel in self?.display.showFileTransfer(text, canCancel: cancel) }
         let window = display.window
         window.delegate = self
         window.collectionBehavior.insert(.fullScreenPrimary)
