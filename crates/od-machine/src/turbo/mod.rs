@@ -4279,7 +4279,11 @@ unsafe extern "C" fn rdtsc_helper(
         state.gpr[Register::Rax as usize] = u64::from(value as u32);
         state.gpr[Register::Rdx as usize] = u64::from((value >> 32) as u32);
         state.rip = rip.wrapping_add(2);
-        if deadline {
+        if deadline
+            || env
+                .irq
+                .is_some_and(|irq| unsafe { (*irq).polled.is_none() })
+        {
             // The generated boundary exit uses seg_start - 1. Preserve all prior
             // instructions of this segment exactly as for the ordinary RDTSC exit.
             let segment = (ctx.seg_start - remaining) as u64 + 1;
@@ -4331,6 +4335,15 @@ unsafe extern "C" fn rdtsc_helper(
     ctx.run_retired += segment - 1;
     ctx.seg_start = remaining;
     let executed = env.executed_at_start + ctx.run_retired + 1;
+    // An uncached source must be polled again by the set loop at the next
+    // instruction boundary. A fast transition would otherwise continue with
+    // an unknown interrupt answer and lose masked-refusal accounting.
+    if env
+        .irq
+        .is_some_and(|irq| unsafe { (*irq).polled.is_none() })
+    {
+        return -1;
+    }
     let Some(fast) = env.fast else {
         return -1;
     };

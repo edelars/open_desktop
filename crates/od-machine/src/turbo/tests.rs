@@ -379,6 +379,12 @@ impl Eq for DeviceLine {}
 const LINE_REGISTER: usize = 0xFF0;
 
 impl crate::irq_source::BoardIrqSource for TestSource {
+    // The fixture changes pending vectors only between runs, on guest device
+    // accesses, or on acknowledgement; it has no asynchronous writer.
+    fn stable_between_device_accesses(&self) -> bool {
+        true
+    }
+
     fn pending_vector(&self) -> Option<u8> {
         self.pending.or_else(|| {
             let device = self.line.0.as_ref()?;
@@ -606,7 +612,9 @@ impl Machine {
         }
         self.irq = None;
         self.lapic = Some(CaseLapic {
-            source: crate::lapic_irq_source::LapicIrqSource::new(handle),
+            // This fixture has no asynchronous APIC writer during a run.
+            source: crate::lapic_irq_source::LapicIrqSource::new(handle)
+                .with_epoch(Arc::new(std::sync::atomic::AtomicU64::new(0))),
             apic,
             counters: Default::default(),
         });
@@ -7354,6 +7362,65 @@ fn rdtsc_helper_does_not_extend_a_stopped_run() {
     assert_eq!(state.gpr[Register::Rdx as usize], 0x1234_5678);
     assert_eq!(charged_ns.load(Ordering::Relaxed), 1_000);
     assert_eq!(rdtsc_calls.load(Ordering::Relaxed), 0);
+
+    // A source without a cache contract can change asynchronously. The helper
+    // must return to the loop after RDTSC, where a newly pending IRQ is polled.
+    struct AsyncSource(Arc<std::sync::atomic::AtomicBool>);
+    impl crate::irq_source::BoardIrqSource for AsyncSource {
+        fn pending_vector(&self) -> Option<u8> {
+            self.0.load(Ordering::Acquire).then_some(0x31)
+        }
+        fn acknowledge(&mut self, _: u8) {}
+        fn next_deadline_ns(&self) -> Option<u64> {
+            None
+        }
+    }
+    let pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut irq_source = AsyncSource(pending.clone());
+    let mut counters = crate::irq_source::IrqCounters::default();
+    let mut irq = crate::irq_source::IrqBoundaryHook {
+        source: &mut irq_source,
+        counters: &mut counters,
+        delivered_mirror: None,
+        boundary_flags: 0,
+        device_accesses: Some(&machine.device_accesses),
+        polled: None,
+        cr8: None,
+    };
+    state.rflags = 0x202;
+    state.sti_shadow = Some(od_isa::StiShadow::Clear);
+    assert_eq!(
+        crate::paged_memory_adapter::poll_pending_irq(&mut irq, &state),
+        None
+    );
+    // SAFETY: the hook and all references in it outlive the helper call below.
+    env.irq = Some(unsafe {
+        std::mem::transmute::<
+            &mut crate::irq_source::IrqBoundaryHook<'_>,
+            *mut crate::irq_source::IrqBoundaryHook<'static>,
+        >(&mut irq)
+    });
+    env.parallel_rdtsc = None;
+    ctx.env = (&mut env as *mut super::RunEnv<'_>).cast();
+    ctx.seg_start = 1;
+    ctx.run_retired = 0;
+    // SAFETY: the live hook, context, and callbacks remain valid during the call.
+    let result = unsafe { super::rdtsc_helper(&mut ctx, &mut state, CODE + 0x40, 1) };
+    assert_eq!(result, -1);
+    assert_eq!(fast_calls.load(Ordering::Relaxed), 0);
+    env.parallel_rdtsc = Some(&mut *parallel);
+    ctx.env = (&mut env as *mut super::RunEnv<'_>).cast();
+    ctx.seg_start = 1;
+    ctx.run_retired = 0;
+    // SAFETY: the same live context and callback still apply.
+    let parallel_result = unsafe { super::rdtsc_helper(&mut ctx, &mut state, CODE + 0x40, 1) };
+    assert_eq!(parallel_result, -1);
+    pending.store(true, Ordering::Release);
+    stop.store(1, Ordering::Release); // the scheduler kick accompanies publication
+    assert_eq!(
+        crate::paged_memory_adapter::poll_pending_irq(&mut irq, &state),
+        Some(0x31)
+    );
 }
 
 /// A random sequence on a new engine and on one reset from the pool: both agree with the general

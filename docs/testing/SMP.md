@@ -1418,3 +1418,16 @@ release-бинаре. Тест без смены epoch не запускался
 ```sh
 CARGO_BUILD_JOBS=2 cargo test --release -p od-machine --offline --lib --features lock-wait-metrics windows_parallel_ -- --include-ignored --test-threads=1 --nocapture
 ```
+
+После изменения кеширования IRQ отдельно проверены шесть регрессий Turbo:
+`cr8_writes_next_to_rdtsc_with_and_without_the_fast_transition`,
+`diagnostic_counters_count_their_events`,
+`rdtsc_with_the_fast_transition_counts_the_refusals_like_the_general_step`,
+`relaxed_turbo_words_match_two_way_baselines`,
+`tso_scalar_sse_and_fence_templates_emit_expected_barriers`,
+`two_way_lookup_dispatch_eviction_and_dma` — каждая прошла изолированно с
+`cargo test -j 2 -p od-machine --offline --lib <имя> -- --test-threads=1`.
+Тест `rdtsc_helper_does_not_extend_a_stopped_run` дополнительно проверяет
+возврат на границу и следующий опрос некешируемого источника после публикации
+IRQ для обычного и parallel RDTSC. Это unit-проверка границы, не отдельный
+интеграционный тест механизма native kick.
