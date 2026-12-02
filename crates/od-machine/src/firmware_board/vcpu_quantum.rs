@@ -445,6 +445,8 @@ pub(crate) struct ThreadQuantumEnv<'a> {
     pub(crate) pit: Option<Pit8254Handle>,
     pub(crate) stop_on_pit_write: bool,
     pub(crate) nvme: Vec<crate::NvmeHandle>,
+    #[cfg(test)]
+    pub(crate) nvme_scalar: bool,
     pub(crate) uart_irq_source: Option<&'a UartPicIrqSource>,
     pub(crate) uart_ioapic_source: Option<&'a UartIoapicIrqSource>,
     /// Clock read by a shared Linux-profile interpreter; the scheduler owns advancement.
@@ -465,14 +467,14 @@ impl ThreadQuantumEnv<'_> {
         committed_write: &mut dyn FnMut(GuestPhysicalRange),
     ) -> bool {
         let mut written = Vec::new();
-        for nvme in &self.nvme {
+        let mut service = |nvme: &crate::NvmeHandle| {
             loop {
                 // Poll STOP only between batches after publishing committed DMA writes.
                 if stop() {
-                    return true;
+                    return Some(true);
                 }
                 if self.machine_stop_request().is_some() {
-                    return false;
+                    return Some(false);
                 }
                 let Some(report) = nvme
                     .try_service_one_pending_ram(self.bus.physical_memory(), |range| {
@@ -489,6 +491,23 @@ impl ThreadQuantumEnv<'_> {
                 if report.commands == 0 && report.completions == 0 {
                     break;
                 }
+            }
+            None
+        };
+        #[cfg(test)]
+        if self.nvme_scalar {
+            assert_eq!(self.nvme.len(), 2);
+            if let Some(stopped) = service(&self.nvme[0]) {
+                return stopped;
+            }
+            if let Some(stopped) = service(&self.nvme[1]) {
+                return stopped;
+            }
+            return false;
+        }
+        for nvme in &self.nvme {
+            if let Some(stopped) = service(nvme) {
+                return stopped;
             }
         }
         false

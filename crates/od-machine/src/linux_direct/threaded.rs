@@ -202,6 +202,8 @@ fn run_threaded(
             nmi_paging: NmiPaging::Board,
             discard_startup_port_ticks: true,
             fetch_cache: members.fetch_cache,
+            #[cfg(test)]
+            nvme_scalar: false,
         },
         |control| control.wait_finished(options.timeout),
     )

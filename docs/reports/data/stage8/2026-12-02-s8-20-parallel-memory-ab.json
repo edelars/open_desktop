@@ -1,0 +1,158 @@
+{
+  "date": "2026-12-02",
+  "scope": "Synthetic host-only test; two vCPUs and two in-memory NVMe controllers. This is not a file-backed or guest-OS test.",
+  "source": {
+    "head": "a4fdd304fc4e9384f3c377e881e386351c930f27",
+    "dirty_diff_sha256": "cf26e9e1936a4cfba5d99bf66133a18c0471e0fbd9a5763147c83b6587774808",
+    "diff_hash_command": "git diff --binary | shasum -a 256"
+  },
+  "build": {
+    "command": "cargo test -p od-machine --lib --release --offline --no-run",
+    "profile": "workspace release, fat LTO, one codegen unit",
+    "test_binary": "target/release/deps/od_machine-280f6df1209415fc",
+    "test_binary_sha256": "c285236ca52c970dc6cebc053f152db16f0a98323e1ac61b1fbe56757f180d2f",
+    "rustc": "1.99.0"
+  },
+  "host": {
+    "model": "Mac15,11",
+    "processor": "Apple M3 Max",
+    "ram_gib": 36,
+    "os": "macOS 26.7.1 (25G241)"
+  },
+  "launch": {
+    "prefix": "sudo -n nice -n -5 sudo -u senya",
+    "test_name": "parallel_run::tests::two_nvme_memory_ab_benchmark",
+    "test_args": [
+      "--exact",
+      "--ignored",
+      "--nocapture",
+      "--test-threads=1"
+    ],
+    "benchmark_pid": 84954,
+    "benchmark_uid": 501,
+    "benchmark_nice": -5,
+    "priority_evidence": "The benchmark checks its own PID via ps before timing."
+  },
+  "correctness": {
+    "long_test": "parallel_run::tests::two_nvme_memory_long_correctness",
+    "outcome": "pass for both variants, 4096 reads per controller",
+    "test_runtime_seconds": 0.37,
+    "checks": "AllIdle, joined threads, per-command completion head/CID/status/phase and all DMA bytes."
+  },
+  "workload": {
+    "variants": {
+      "A": "traverse both controller handles in a list",
+      "B": "explicit scalar calls for controller indices 0 then 1"
+    },
+    "vcpus": 2,
+    "controllers": 2,
+    "read_commands_per_controller": 4096,
+    "bytes_per_read": 4096,
+    "queue_depth": 4,
+    "quantum": 64,
+    "instruction_budget": 331776,
+    "timed_region": "run_threads_rooted, including worker startup, execution and joining; fixture setup and result validation excluded",
+    "warmup_runs_per_variant": 1,
+    "pairs": 7
+  },
+  "samples": [
+    {
+      "pair": 0,
+      "variant": "A",
+      "elapsed_ns": 143139417,
+      "correctness": "pass"
+    },
+    {
+      "pair": 0,
+      "variant": "B",
+      "elapsed_ns": 134778083,
+      "correctness": "pass"
+    },
+    {
+      "pair": 1,
+      "variant": "B",
+      "elapsed_ns": 142007584,
+      "correctness": "pass"
+    },
+    {
+      "pair": 1,
+      "variant": "A",
+      "elapsed_ns": 139337875,
+      "correctness": "pass"
+    },
+    {
+      "pair": 2,
+      "variant": "A",
+      "elapsed_ns": 143286041,
+      "correctness": "pass"
+    },
+    {
+      "pair": 2,
+      "variant": "B",
+      "elapsed_ns": 144932834,
+      "correctness": "pass"
+    },
+    {
+      "pair": 3,
+      "variant": "B",
+      "elapsed_ns": 151811250,
+      "correctness": "pass"
+    },
+    {
+      "pair": 3,
+      "variant": "A",
+      "elapsed_ns": 147904583,
+      "correctness": "pass"
+    },
+    {
+      "pair": 4,
+      "variant": "A",
+      "elapsed_ns": 150090417,
+      "correctness": "pass"
+    },
+    {
+      "pair": 4,
+      "variant": "B",
+      "elapsed_ns": 149653000,
+      "correctness": "pass"
+    },
+    {
+      "pair": 5,
+      "variant": "B",
+      "elapsed_ns": 149685083,
+      "correctness": "pass"
+    },
+    {
+      "pair": 5,
+      "variant": "A",
+      "elapsed_ns": 150833791,
+      "correctness": "pass"
+    },
+    {
+      "pair": 6,
+      "variant": "A",
+      "elapsed_ns": 147473125,
+      "correctness": "pass"
+    },
+    {
+      "pair": 6,
+      "variant": "B",
+      "elapsed_ns": 148951125,
+      "correctness": "pass"
+    }
+  ],
+  "summary": {
+    "A_median_ns": 147473125,
+    "A_range_ns": [
+      139337875,
+      150833791
+    ],
+    "B_median_ns": 148951125,
+    "B_range_ns": [
+      134778083,
+      151811250
+    ],
+    "median_paired_B_over_A": 1.010022,
+    "interpretation": "Overlapping ranges; no measurable speedup established. Samples are approximately 0.14 seconds each and are too short to close the performance gate. File-backed performance remains unmeasured."
+  }
+}
