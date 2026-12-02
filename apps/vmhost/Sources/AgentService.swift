@@ -306,6 +306,13 @@ final class AgentService: GuestAgentLink {
             enabledBits & AgentCapability.clipboard != 0 && timeSource.monotonicNs < lastValidFrameNs + Self.absentAfterNs
     }
 
+    /// A paused session retains its negotiated capability and suspends the absence timer.
+    var canAcceptFileDrop: Bool {
+        let reference = pausedAtNs ?? timeSource.monotonicNs
+        return active && present && enabledBits & AgentCapability.fileDrop != 0 &&
+            reference >= lastValidFrameNs && reference - lastValidFrameNs < Self.absentAfterNs
+    }
+
     var maxClipboardTextBytes: Int { max(0, min(60_000, Int(agentMaxPayload) - 8)) }
 
     /// Control-v2 status only exposes capabilities while this service owns a live machine/agent connection.

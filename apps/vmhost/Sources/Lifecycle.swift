@@ -167,7 +167,33 @@ enum DiskImageStorage {
     }
 }
 
+/// The worker owns its FD and retains only this mailbox, never the lifecycle or agent.
+private final class DropMailbox {
+    private let lock = NSLock()
+    private var result: (UInt64, AgentService.PreparedFileTransfer?)?
+    func publish(_ generation: UInt64, _ prepared: AgentService.PreparedFileTransfer?) {
+        lock.lock(); defer { lock.unlock() }
+        result = (generation, prepared)
+    }
+    func take() -> (UInt64, AgentService.PreparedFileTransfer?)? {
+        lock.lock(); defer { lock.unlock() }
+        let value = result
+        result = nil
+        return value
+    }
+}
+
 final class Lifecycle {
+    private struct DropEntry { let descriptor: Int32; let requestID: UInt32 }
+    private var drops: [DropEntry] = []
+    private var dropEpoch: (ObjectIdentifier, UInt64)?
+    private var dropGeneration: UInt64 = 0
+    private let dropMailbox = DropMailbox()
+    private let prepareDrop: (Int32, UInt64) throws -> AgentService.PreparedFileTransfer
+    private var dropWorkerActive = false
+    private var preparedDrop: AgentService.PreparedFileTransfer?
+    var hasDropWorker: Bool { dropWorkerActive }
+
     private let runner: ProfileRunner
     /// The guest agent (S11-22); nil when the process has no agent channel. Without it `SHUTDOWN` is `unsupported_no_agent`.
     private var agent: GuestAgentLink?
@@ -175,6 +201,7 @@ final class Lifecycle {
     private let allowStage11AgentProbe: Bool
     private var stage11AgentProbeReadinessLogged = false
     private let agentConfiguration: AgentService.Configuration
+    private let enableFileDrop: Bool
     private let lockFailure: BundleLockFailure?
     private let hostMemoryBytes: UInt64
     /// `--bundle` of the process. `PREPARE_DISK` opens `<bundle>/disks` itself (section 9); nil only in unit tests.
@@ -194,18 +221,24 @@ final class Lifecycle {
 
     init(runner: ProfileRunner, lockFailure: BundleLockFailure?, hostMemoryBytes: UInt64, bundlePath: String? = nil,
          agent: GuestAgentLink? = nil, hasDetachedAgentInjection: Bool = false, allowStage11AgentProbe: Bool = false,
-         agentConfiguration: AgentService.Configuration = AgentService.Configuration()) {
+         agentConfiguration: AgentService.Configuration = AgentService.Configuration(), enableFileDrop: Bool = false,
+         prepareDrop: @escaping (Int32, UInt64) throws -> AgentService.PreparedFileTransfer = FileDropSource.prepare) {
         self.runner = runner
         self.agent = agent
         self.hasDetachedAgentInjection = hasDetachedAgentInjection
         self.allowStage11AgentProbe = allowStage11AgentProbe
         self.agentConfiguration = agentConfiguration
+        self.enableFileDrop = enableFileDrop
+        self.prepareDrop = prepareDrop
         self.lockFailure = lockFailure
         self.hostMemoryBytes = hostMemoryBytes
         self.bundlePath = bundlePath
     }
 
-    var attachedDescriptorCount: Int { attached.values.reduce(0) { $0 + $1.count } }
+    /// Worker ownership is counted until its completion is observed, conservatively including a closed FD awaiting collection.
+    var attachedDescriptorCount: Int {
+        attached.values.reduce(0) { $0 + $1.count } + drops.count + (dropWorkerActive ? 1 : 0)
+    }
     var hasLockFailure: Bool { lockFailure != nil }
     var activeAgentService: AgentService? { agent as? AgentService }
 
@@ -278,6 +311,7 @@ final class Lifecycle {
 
     /// Called by the connection teardown before the session owner is destroyed.
     func closeAgent() throws {
+        invalidateDrops()
         let current = agent
         agent = nil
         if let service = current as? AgentService { try service.close() }
@@ -303,6 +337,7 @@ final class Lifecycle {
 
     /// Closes descriptors stored by `ATTACH_RESOURCE`.
     func closeAttachedDescriptors() {
+        invalidateDrops()
         for (_, byIndex) in attached { for (_, descriptor) in byIndex { Darwin.close(descriptor) } }
         attached.removeAll()
     }
@@ -563,7 +598,11 @@ final class Lifecycle {
                     throw AgentChannelABIError(function: "session-owned COM2 provider is unavailable", status: UInt32(OD_AGENT_STATUS_INTERNAL_ERROR.rawValue))
                 }
                 let channel = try provider.makeSessionAgentChannel()
-                let service = AgentService(channel: channel, configuration: agentConfiguration)
+                var configuration = agentConfiguration
+                if enableFileDrop && self.configuration?.machineProfile == 8 {
+                    configuration.allowedBits |= AgentCapability.fileDrop
+                }
+                let service = AgentService(channel: channel, configuration: configuration)
                 agent = service
             }
         } catch {
@@ -727,6 +766,49 @@ final class Lifecycle {
         return dispatched.result
     }
 
+    private func invalidateDrops() {
+        for entry in drops { Darwin.close(entry.descriptor) }
+        drops.removeAll()
+        preparedDrop = nil
+        dropEpoch = nil
+        dropGeneration &+= 1
+    }
+
+    /// Runs only on the control loop. A revision changes for every accepted HELLO and agent loss.
+    private func synchronizeDropEpoch() {
+        guard let service = activeAgentService, service.canAcceptFileDrop else {
+            if dropEpoch != nil { invalidateDrops() }
+            return
+        }
+        let epoch = (ObjectIdentifier(service), service.capabilityEventRevision)
+        if let previous = dropEpoch, previous.0 != epoch.0 || previous.1 != epoch.1 { invalidateDrops() }
+        dropEpoch = epoch
+    }
+
+    func serviceFileDrops() throws {
+        synchronizeDropEpoch()
+        if let (generation, prepared) = dropMailbox.take() {
+            dropWorkerActive = false
+            if generation == dropGeneration, dropEpoch != nil { preparedDrop = prepared }
+        }
+        guard dropEpoch != nil else { return }
+        if state == .running, let prepared = preparedDrop, let service = activeAgentService,
+           try service.beginFileTransfer(prepared) {
+            preparedDrop = nil
+        }
+        guard state == .running, preparedDrop == nil, !dropWorkerActive, !drops.isEmpty,
+              activeAgentService?.fileTransferProgress == nil else { return }
+        let entry = drops.removeFirst()
+        let generation = dropGeneration
+        let mailbox = dropMailbox
+        let prepare = prepareDrop
+        dropWorkerActive = true
+        DispatchQueue.global(qos: .utility).async {
+            let prepared = try? prepare(entry.descriptor, UInt64(entry.requestID))
+            mailbox.publish(generation, prepared)
+        }
+    }
+
     // MARK: ATTACH_RESOURCE (section 8)
 
     private func attachResource(_ attach: ControlV2Attach, descriptor: Int32?, requestID: UInt32) -> Dispatched {
@@ -742,6 +824,12 @@ final class Lifecycle {
         } else {
             guard state == .stopped else { return refuse(ControlV2ValueError(.invalidState)) }
             guard configuration != nil else { return refuse(ControlV2ValueError(.notConfigured)) }
+        }
+        if role == .dropFile {
+            synchronizeDropEpoch()
+            guard dropEpoch != nil else {
+                return refuse(ControlV2ValueError(.unsupportedNoAgent, detail: "no guest agent with the FILE_DROP capability"))
+            }
         }
         // 1. Role and index.
         guard let role, let configuration = configuration else {
@@ -759,7 +847,7 @@ final class Lifecycle {
         }
         // 2. A filled slot; the number of drop_file descriptors.
         if role == .dropFile {
-            if (attached[attach.role]?.count ?? 0) >= 8 {
+            if drops.count + (dropWorkerActive ? 1 : 0) >= 8 {
                 return refuse(ControlV2ValueError(.resourceLimit, detail: "too many drop_file descriptors"))
             }
         } else if attached[attach.role]?[attach.index] != nil {
@@ -785,9 +873,13 @@ final class Lifecycle {
         guard accessMode == (writableExpected ? O_RDWR : O_RDONLY) else {
             return refuse(ControlV2ValueError(.invalidResource, aux0: UInt64(attach.role), detail: "wrong access mode"))
         }
-        // 4. The VMHost owns the descriptor until the process ends; nothing uses it yet.
+        // ACK confirms queue admission, not delivery to the guest.
+        if role == .dropFile {
+            drops.append(DropEntry(descriptor: descriptor, requestID: requestID))
+            return accept(.attachResource, requestID: requestID)
+        }
         var slots = attached[attach.role] ?? [:]
-        slots[role == .dropFile ? UInt16(slots.count) : attach.index] = descriptor
+        slots[attach.index] = descriptor
         attached[attach.role] = slots
         return accept(.attachResource, requestID: requestID)
     }

@@ -50,6 +50,31 @@ private final class FakeSessionAgentChannel: AgentByteChannel, AgentChannelRefer
 
 extension FakeRunner: SessionAgentChannelProvider {}
 
+private final class DropTestChannel: AgentByteChannel {
+    var incoming: [UInt8] = []
+    var outgoing: [UInt8] = []
+    func readFromGuest(maxCount: Int) throws -> [UInt8] {
+        let count = min(maxCount, incoming.count)
+        defer { incoming.removeFirst(count) }
+        return Array(incoming.prefix(count))
+    }
+    func writeToGuest(_ bytes: [UInt8]) throws -> Int { outgoing += bytes; return bytes.count }
+    func hello() {
+        func le<T: FixedWidthInteger>(_ n: T) -> [UInt8] { withUnsafeBytes(of: n.littleEndian) { Array($0) } }
+        let payload = le(UInt16(1)) + le(UInt16(1)) + le(AgentCapability.fileDrop) + le(UInt32(61440)) + [2, 0] + le(UInt16(1)) + [65]
+        incoming += AgentFrame(type: .hello, seq: 1, payload: payload).encoded()
+    }
+    func frames() -> [AgentFrame] {
+        var parser = AgentStreamParser()
+        parser.receiveLimit = AgentProtocol.maxPayload
+        parser.append(outgoing, nowNs: 0)
+        outgoing.removeAll()
+        var frames: [AgentFrame] = []
+        while case .frame(let frame)? = parser.next(nowNs: 0) { frames.append(frame) }
+        return frames
+    }
+}
+
 private final class FakeAgent: GuestAgentLink {
     var canShutdown = true
     var calls: [String] = []
@@ -340,24 +365,93 @@ final class LifecycleXCTests: XCTestCase {
         XCTAssertEqual(lifecycle.attachedDescriptorCount, 0)
     }
 
-    func testDropFileOnlyWhileRunningWithLimitOfEight() throws {
-        let (lifecycle, _) = make()
+    func testDropFileQueueRequiresNegotiationAndHasBoundedDescriptors() throws {
+        let channel = DropTestChannel()
+        var config = AgentService.Configuration()
+        config.allowedBits |= AgentCapability.fileDrop
+        let agent = AgentService(channel: channel, configuration: config)
+        let lifecycle = Lifecycle(runner: FakeRunner(), lockFailure: nil, hostMemoryBytes: 64 << 30, agent: agent)
         var id = try ready(lifecycle)
-        _ = try send(lifecycle, .start(operationID: 0), id: id)
-        id += 1
+        _ = try send(lifecycle, .start(operationID: 0), id: id); id += 1
         let file = (NSTemporaryDirectory() as NSString).appendingPathComponent("lifecycle-drop-\(getpid()).bin")
-        FileManager.default.createFile(atPath: file, contents: Data(count: 16))
-        defer { try? FileManager.default.removeItem(atPath: file) }
+        FileManager.default.createFile(atPath: file, contents: Data(count: 1_048_576))
+        defer { try? FileManager.default.removeItem(atPath: file); lifecycle.closeAttachedDescriptors() }
+        let rejected = Darwin.open(file, O_RDONLY)
+        XCTAssertEqual(try error(try send(lifecycle, .attachResource(.init(role: .dropFile)), id: id, descriptor: rejected)).code,
+                       ControlV2ErrorCode.unsupportedNoAgent.rawValue)
+        XCTAssertEqual(fcntl(rejected, F_GETFD), -1); id += 1
+        let badIndex = Darwin.open(file, O_RDONLY)
+        XCTAssertEqual(try error(try send(lifecycle, .attachResource(.init(role: .dropFile, index: 1)), id: id, descriptor: badIndex)).code,
+                       ControlV2ErrorCode.unsupportedNoAgent.rawValue)
+        XCTAssertEqual(fcntl(badIndex, F_GETFD), -1); id += 1
+        channel.hello(); _ = try agent.service(); _ = channel.frames()
+        _ = try send(lifecycle, .pause(reason: ControlV2Reason.user.rawValue), id: id); id += 1
         for _ in 0..<8 {
-            let descriptor = Darwin.open(file, O_RDONLY)
-            XCTAssertEqual(try responses(try send(lifecycle, .attachResource(.init(role: .dropFile)), id: id, descriptor: descriptor)),
-                           [.ack(ControlV2Ack(ackedKind: 4, state: 2))])
+            XCTAssertEqual(try responses(try send(lifecycle, .attachResource(.init(role: .dropFile)), id: id,
+                                                  descriptor: Darwin.open(file, O_RDONLY))),
+                           [.ack(ControlV2Ack(ackedKind: 4, state: 3))])
             id += 1
         }
-        let report = try error(try send(lifecycle, .attachResource(.init(role: .dropFile)), id: id, descriptor: Darwin.open(file, O_RDONLY)))
-        XCTAssertEqual(report.code, ControlV2ErrorCode.resourceLimit.rawValue)
+        try lifecycle.serviceFileDrops()
+        XCTAssertFalse(lifecycle.hasDropWorker)
+        _ = try send(lifecycle, .resume(reason: ControlV2Reason.user.rawValue), id: id); id += 1
+        try lifecycle.serviceFileDrops()
         XCTAssertEqual(lifecycle.attachedDescriptorCount, 8)
+        let extra = Darwin.open(file, O_RDONLY)
+        XCTAssertEqual(try error(try send(lifecycle, .attachResource(.init(role: .dropFile)), id: id, descriptor: extra)).code,
+                       ControlV2ErrorCode.resourceLimit.rawValue)
+        XCTAssertEqual(fcntl(extra, F_GETFD), -1); id += 1
+        let deadline = Date().addingTimeInterval(10)
+        while lifecycle.hasDropWorker && Date() < deadline {
+            usleep(1_000)
+            try lifecycle.serviceFileDrops()
+        }
+        let offer = try XCTUnwrap(channel.frames().first { $0.type == AgentFrameType.fileOffer.rawValue })
+        XCTAssertEqual(offer.payload.readLE(UInt64.self, at: 8), 1_048_576)
+        // New HELLO invalidates remaining queued descriptors; a fresh attachment is admitted.
+        channel.hello(); _ = try agent.service(); try lifecycle.serviceFileDrops()
+        let fresh = Darwin.open(file, O_RDONLY)
+        XCTAssertEqual(try responses(try send(lifecycle, .attachResource(.init(role: .dropFile)), id: id, descriptor: fresh)),
+                       [.ack(ControlV2Ack(ackedKind: 4, state: 2))])
         lifecycle.closeAttachedDescriptors()
+        XCTAssertEqual(fcntl(fresh, F_GETFD), -1)
+    }
+
+    func testLateDropWorkerResultIsDiscardedAfterAgentClose() throws {
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let channel = DropTestChannel()
+        var config = AgentService.Configuration()
+        config.allowedBits |= AgentCapability.fileDrop
+        let agent = AgentService(channel: channel, configuration: config)
+        let lifecycle = Lifecycle(runner: FakeRunner(), lockFailure: nil, hostMemoryBytes: 64 << 30, agent: agent,
+                                  prepareDrop: { fd, request in
+            entered.signal()
+            release.wait()
+            return try FileDropSource.prepare(adopting: fd, requestID: request)
+        })
+        var id = try ready(lifecycle)
+        _ = try send(lifecycle, .start(operationID: 0), id: id); id += 1
+        channel.hello(); _ = try agent.service(); _ = channel.frames()
+        let file = (NSTemporaryDirectory() as NSString).appendingPathComponent("lifecycle-late-\(getpid()).bin")
+        FileManager.default.createFile(atPath: file, contents: Data(count: 16))
+        defer { try? FileManager.default.removeItem(atPath: file); lifecycle.closeAttachedDescriptors() }
+        let fd = Darwin.open(file, O_RDONLY)
+        _ = try send(lifecycle, .attachResource(.init(role: .dropFile)), id: id, descriptor: fd)
+        try lifecycle.serviceFileDrops()
+        XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+        try lifecycle.closeAgent()
+        XCTAssertEqual(lifecycle.attachedDescriptorCount, 1)
+        XCTAssertNotEqual(fcntl(fd, F_GETFD), -1)
+        release.signal()
+        let deadline = Date().addingTimeInterval(2)
+        while lifecycle.hasDropWorker && Date() < deadline {
+            usleep(1_000)
+            try lifecycle.serviceFileDrops()
+        }
+        XCTAssertFalse(lifecycle.hasDropWorker)
+        XCTAssertEqual(fcntl(fd, F_GETFD), -1)
+        XCTAssertFalse(channel.frames().contains { $0.type == AgentFrameType.fileOffer.rawValue })
     }
 
     // MARK: PREPARE_DISK (S11-08)

@@ -821,7 +821,7 @@ enum ControlV2Host {
         let lifecycle = Lifecycle(runner: runner, lockFailure: lockFailure, hostMemoryBytes: physicalMemoryBytes(),
                                   bundlePath: options.bundlePath, hasDetachedAgentInjection: options.agentTestFD != nil,
                                   allowStage11AgentProbe: options.stage11AgentProbeTest,
-                                  agentConfiguration: agentConfiguration)
+                                  agentConfiguration: agentConfiguration, enableFileDrop: true)
         let connection = ControlV2Connection(fd: socketFD, lifecycle: lifecycle, runner: runner, input: input,
                                              agent: nil, agentChannel: nil, startupAgentFactory: agentFactory,
                                              startupAgentFD: options.agentTestFD, agentConfiguration: agentConfiguration)
@@ -1138,6 +1138,7 @@ final class ControlV2Connection {
         guard exitStatus == nil, let agent = lifecycle.activeAgentService ?? agent else { return }
         do {
             let outcomes = try agent.service()
+            try lifecycle.serviceFileDrops()
             lifecycle.stage11AgentProbeReadinessIfNeeded()
             for outcome in outcomes {
                 let output = lifecycle.agentShutdownFinished(outcome)
@@ -1254,6 +1255,7 @@ final class ControlV2Connection {
             let remaining = earliest > now ? (earliest - now + 999_999) / 1_000_000 : 0
             timeout = Int32(min(remaining, 1_000))
         }
+        if lifecycle.hasDropWorker { timeout = timeout < 0 ? 100 : min(timeout, 100) }
         if let input, let due = input.pollTimeoutMs(nowNs: now) { timeout = timeout < 0 ? due : min(timeout, due) }
         return timeout
     }

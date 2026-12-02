@@ -75,6 +75,18 @@ final class AgentServiceXCTests: XCTestCase {
         _ = try guestSends(.hello, seq: 1, helloPayload(bits: bits, maxPayload: maxPayload))
     }
 
+    func testFileDropFreshnessFreezesAtPauseWithoutRevivingExpiredSession() throws {
+        try hello(bits: AgentCapability.fileDrop)
+        clock.advance(seconds: 29)
+        service.machinePaused()
+        clock.advance(seconds: 100)
+        XCTAssertTrue(service.canAcceptFileDrop)
+        service.machineResumed()
+        clock.advance(seconds: 2)
+        service.machinePaused()
+        XCTAssertFalse(service.canAcceptFileDrop)
+    }
+
     func testFileTransferOneMiBAndEmpty() throws {
         try hello(bits: AgentCapability.fileDrop)
         _ = sent()
