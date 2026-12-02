@@ -472,7 +472,8 @@ pub(crate) fn load_linux_direct(
     // ISSUE-702: the opt-in PCI functions are served by a ROM board only: the Linux direct set
     // loop opens none of their BAR windows, its ACPI blob routes none of them, and its SMP paths
     // do not service them.
-    if config.xhci.is_some() || config.nic.is_some() || config.audio {
+    if config.xhci.is_some() || config.nic.is_some() || config.audio || config.tools_nvme.is_some()
+    {
         return Err(LinuxLoadError::Board(FirmwareBoardError::Config(
             "the xHCI, NIC and audio functions need a firmware board (no Linux direct boot)",
         )));

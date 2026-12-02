@@ -32,3 +32,5 @@ pub(crate) mod irq_source;
 
 /// Guest-RAM access shared with the other DMA-capable PCI models (the xHCI model).
 pub(crate) use queues::{BusDma, DmaError, GuestDma};
+
+pub(crate) use backend::ReadOnlyBytes;

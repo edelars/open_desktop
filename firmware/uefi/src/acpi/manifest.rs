@@ -165,7 +165,7 @@ impl DeviceEntry {
 }
 
 /// Most opt-in PCI functions a manifest describes besides NVMe (xHCI, NIC, audio).
-pub const MAX_PCI_FUNCTIONS: usize = 3;
+pub const MAX_PCI_FUNCTIONS: usize = 4;
 pub const MAX_PCI_NVME: usize = 4;
 
 /// The seven base handoff entries and validated optional devices used by ACPI.
@@ -386,10 +386,18 @@ impl BoardManifest {
         }
         let mut n = 0;
         while n < MAX_PCI_NVME {
-            if let Some(nvme) = self.pci_nvme[n]
-                && (nvme.slot == route.slot || nvme.overlaps(&route))
-            {
-                return Err(ManifestError::BadPciFunction);
+            if let Some(nvme) = self.pci_nvme[n] {
+                if nvme.slot == route.slot
+                    && nvme.min == route.min
+                    && nvme.max == route.max
+                    && nvme.length == route.length
+                    && nvme.gsi == route.gsi
+                {
+                    return Ok(());
+                }
+                if nvme.slot == route.slot || nvme.overlaps(&route) {
+                    return Err(ManifestError::BadPciFunction);
+                }
             }
             n += 1;
         }

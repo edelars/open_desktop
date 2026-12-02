@@ -284,6 +284,13 @@ pub enum FirmwareFvApp {
     Reboot = 10,
 }
 
+/// Owned tools-media bytes and a distinct controller identity.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ToolsNvmeConfig {
+    pub identity: NvmeConfig,
+    pub bytes: Arc<[u8]>,
+}
+
 /// Host-supplied board configuration. Defaults follow FIRMWARE_BOOT.md 6.1.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FirmwareBoardConfig {
@@ -302,6 +309,8 @@ pub struct FirmwareBoardConfig {
     /// Ordered NVMe configurations. Empty and single-entry profiles retain legacy bytes.
     /// Multiple entries are validated but construction is not yet supported.
     pub nvme: Vec<NvmeConfig>,
+    /// Firmware-unmanaged PCI-only read-only tools namespace.
+    pub tools_nvme: Option<ToolsNvmeConfig>,
     /// Optional variable device. Its presence uses handoff v1.7 and slot 5.
     pub nvram: Option<NvramConfig>,
     /// Optional TPM 2.0 CRB. Requires ACPI and handoff v1.13.
@@ -390,6 +399,7 @@ impl Default for FirmwareBoardConfig {
             system_uuid: [0; 16],
             serial: Vec::new(),
             nvme: Vec::new(),
+            tools_nvme: None,
             nvram: None,
             tpm: None,
             nvme_pci: false,
@@ -608,6 +618,35 @@ fn validate_config(config: &FirmwareBoardConfig) -> Result<(), FirmwareBoardErro
             }
         }
     }
+    if let Some(tools) = &config.tools_nvme {
+        tools
+            .identity
+            .validate()
+            .map_err(FirmwareBoardError::Nvme)?;
+        if config.nvme.len() > 1
+            || !config.nvme_pci
+            || !config.linux_profile
+            || config.vcpu_count != 1
+        {
+            return Err(FirmwareBoardError::Config(
+                "tools NVMe needs at most one primary PCI NVMe, Linux profile and one vCPU",
+            ));
+        }
+        if !(1 << 20..=128 << 20).contains(&tools.bytes.len()) || tools.bytes.len() % 512 != 0 {
+            return Err(FirmwareBoardError::Config(
+                "tools NVMe size must be 1..=128 MiB and sector aligned",
+            ));
+        }
+        if config.nvme.first().is_some_and(|primary| {
+            tools.identity.serial == primary.serial
+                || tools.identity.subsystem_uuid == primary.subsystem_uuid
+                || tools.identity.namespace_uuid == primary.namespace_uuid
+        }) {
+            return Err(FirmwareBoardError::Config(
+                "NVMe identities must be distinct",
+            ));
+        }
+    }
     if config.ram_bytes % (2 << 20) != 0
         || !(FIRMWARE_MIN_RAM_BYTES..=FIRMWARE_MAX_RAM_BYTES).contains(&config.ram_bytes)
     {
@@ -696,7 +735,9 @@ fn validate_config(config: &FirmwareBoardConfig) -> Result<(), FirmwareBoardErro
     if config.audio && !config.pci_ecam {
         return Err(FirmwareBoardError::Config("audio needs pci_ecam"));
     }
-    if config.nvme_pci && (config.nvme.is_empty() || !config.linux_profile) {
+    if config.nvme_pci
+        && ((config.nvme.is_empty() && config.tools_nvme.is_none()) || !config.linux_profile)
+    {
         return Err(FirmwareBoardError::Config(
             "nvme_pci needs nvme and linux_profile",
         ));
@@ -1026,6 +1067,12 @@ fn board_map(
     if config.audio {
         regions.push(MemoryRegionSpec::new(
             range(HDA_PCI_BAR_BASE, HDA_PCI_BAR_BYTES)?,
+            MemoryRegionKind::Mmio,
+        ));
+    }
+    if config.tools_nvme.is_some() {
+        regions.push(MemoryRegionSpec::new(
+            range(EXTRA_NVME_BASES[0], NVME_PCI_BAR_BYTES)?,
             MemoryRegionKind::Mmio,
         ));
     }
@@ -1929,7 +1976,10 @@ impl LoadedFirmwareBoard {
     /// ISSUE-702: whether the board has one of the opt-in PCI functions (xHCI, NIC, audio), whose
     /// INTx lines only the IOAPIC chain of the unified loop's Windows guest delivers.
     pub(crate) fn has_opt_in_pci_function(&self) -> bool {
-        self.xhci.is_some() || self.nic.is_some() || self.audio.is_some()
+        self.xhci.is_some()
+            || self.nic.is_some()
+            || self.audio.is_some()
+            || !self.nvme_extra.is_empty()
     }
 
     /// S6-34: split the board for the vCPU threads of the parallel mode. Refused (`Config`) when
@@ -5575,7 +5625,27 @@ fn assemble_board_with_layout(
     // Production callers keep the multi-controller guard; unit tests can exercise the wiring.
     let mut handles = handles.into_iter();
     let nvme = handles.next();
-    let nvme_extra = handles.collect();
+    let mut nvme_extra: Vec<_> = handles.collect();
+    if let Some(tools) = &config.tools_nvme {
+        let (device, handle, function) = NvmeDevice::new_pci_at(
+            tools.identity.clone(),
+            lapic_handle.clone(),
+            EXTRA_NVME_BASES[0],
+        )
+        .map_err(FirmwareBoardError::Nvme)?;
+        handle.enforce_read_only();
+        handle
+            .attach_backend(Box::new(crate::nvme::ReadOnlyBytes(tools.bytes.clone())))
+            .map_err(|_| FirmwareBoardError::Config("invalid tools NVMe backend"))?;
+        pci.add_function(0, EXTRA_NVME_PCI_SLOTS[0] as u8, 0, Box::new(function))
+            .map_err(|_| FirmwareBoardError::Config("tools NVMe PCI slot is occupied"))?;
+        mmio.push(MmioBinding {
+            region_start: GuestPhysicalAddress::new(EXTRA_NVME_BASES[0]),
+            device_index: bus_devices.len(),
+        });
+        bus_devices.push(Box::new(device));
+        nvme_extra.push(handle);
+    }
     let mut fixed_endpoints = fixed_endpoints.into_iter();
     let nvme_mmio = fixed_endpoints.next().map(|(_, device)| device);
     let nvme_extra_mmio = fixed_endpoints.collect();
@@ -5793,6 +5863,9 @@ fn assemble_board_with_layout(
     }
     if config.nvme_pci {
         bus.enable_nvme_pci_mmio_window();
+        if config.tools_nvme.is_some() {
+            bus.enable_nvme_pci_mmio_window_at((EXTRA_NVME_BASES[0], NVME_PCI_BAR_BYTES));
+        }
         for entry in devices
             .iter()
             .filter(|entry| entry.code == DEVICE_CODE_NVME)
@@ -7268,6 +7341,206 @@ mod tests {
                 assert_eq!(binding.region_start.get(), expected);
                 assert_eq!(binding.device_index, ordinal);
             }
+        }
+    }
+
+    fn tools_profile() -> FirmwareBoardConfig {
+        let mut identity = NvmeConfig::default();
+        identity.serial[0] = b'T';
+        identity.namespace_uuid[0] ^= 1;
+        identity.subsystem_uuid[0] ^= 1;
+        FirmwareBoardConfig {
+            nvme: vec![NvmeConfig::default()],
+            tools_nvme: Some(ToolsNvmeConfig {
+                identity,
+                bytes: Arc::from(vec![0u8; 1 << 20]),
+            }),
+            nvme_pci: true,
+            linux_profile: true,
+            pci_ecam: true,
+            acpi_pm: true,
+            acpi_tables: true,
+            ..FirmwareBoardConfig::default()
+        }
+    }
+
+    #[test]
+    fn tools_pci_board_has_one_firmware_nvme_and_independent_extra_controller() {
+        use crate::bus::SetStepMmio;
+        let config = tools_profile();
+        let entries = configured_board_devices(&config);
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| entry.code == DEVICE_CODE_NVME)
+                .count(),
+            1
+        );
+        let layout = FirmwareLayout::for_config(&config, HANDOFF_MINOR_SECURE_BOOT).unwrap();
+        let image = test_image(&[0xf4], &[(0x2a, &17u16.to_le_bytes())]);
+        let mut board = assemble_board(&config, PciEcam::new(), None, None)
+            .unwrap()
+            .load_firmware(&image, 0x40)
+            .unwrap();
+        let block = &layout.handoff;
+        assert!(le_u16(block, 0x0a).unwrap() <= 17);
+        let region_offset = le_u32(block, 0x30).unwrap() as usize;
+        let count = le_u32(block, 0x34).unwrap() as usize;
+        let tools_region = (0..count)
+            .map(|i| &block[region_offset + i * 32..region_offset + (i + 1) * 32])
+            .find(|r| le_u64(r, 8) == Ok(EXTRA_NVME_BASES[0]))
+            .unwrap();
+        assert_eq!(le_u32(tools_region, 0), Ok(REGION_MMIO));
+        assert_eq!(le_u32(tools_region, 24), Ok(u32::MAX));
+        assert_eq!(le_u64(tools_region, 16), Ok(NVME_PCI_BAR_BYTES));
+        let phys = GuestPhysicalAddress::new;
+        let read = |board: &mut LoadedFirmwareBoard, addr| {
+            board
+                .bus_mut()
+                .read_physical(phys(addr), AccessWidth::Dword)
+                .unwrap()
+        };
+        assert_eq!(
+            read(&mut board, PCI_ECAM_DESCRIPTOR.base + (4 << 15) + 8) >> 8,
+            0x010802
+        );
+        assert_eq!(
+            read(&mut board, PCI_ECAM_DESCRIPTOR.base + (8 << 15) + 8) >> 8,
+            0x010802
+        );
+        assert_eq!(
+            read(&mut board, PCI_ECAM_DESCRIPTOR.base + (8 << 15) + 0x10),
+            EXTRA_NVME_BASES[0] | 4
+        );
+        assert!(
+            board
+                .bus
+                .split_for_set_step_of_vcpu(0)
+                .1
+                .windows()
+                .contains(&(EXTRA_NVME_BASES[0], NVME_PCI_BAR_BYTES))
+        );
+        assert!(board.has_opt_in_pci_function());
+        assert!(board.nvme_at(0).is_some() && board.nvme_at(1).is_some());
+    }
+
+    #[test]
+    fn tools_pci_profile_accepts_no_primary_nvme() {
+        let mut config = tools_profile();
+        config.nvme.clear();
+        let entries = configured_board_devices(&config);
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| e.code == DEVICE_CODE_NVME)
+                .count(),
+            0
+        );
+        let image = test_image(&[0xf4], &[(0x2a, &17u16.to_le_bytes())]);
+        let mut board = assemble_board(&config, PciEcam::new(), None, None)
+            .unwrap()
+            .load_firmware(&image, 0x40)
+            .unwrap();
+        assert!(board.nvme().is_none());
+        assert!(board.nvme_at(1).is_some());
+        let cfg = PCI_ECAM_DESCRIPTOR.base + (8 << 15);
+        assert_eq!(
+            board
+                .bus_mut()
+                .read_physical(GuestPhysicalAddress::new(cfg + 8), AccessWidth::Dword)
+                .unwrap()
+                >> 8,
+            0x010802
+        );
+    }
+
+    #[test]
+    fn tools_pci_intx_reaches_gsi_twenty() {
+        let config = tools_profile();
+        let image = test_image(&[0xf4], &[(0x2a, &17u16.to_le_bytes())]);
+        let mut board = assemble_board(&config, PciEcam::new(), None, None)
+            .unwrap()
+            .load_firmware(&image, 0x40)
+            .unwrap();
+        assert!(board.enable_pit_ioapic_irq());
+        assert!(board.enable_uart_ioapic_irq4());
+        let phys = GuestPhysicalAddress::new;
+        for (address, width, value) in [
+            (LOCAL_APIC_MMIO_BASE + 0xf0, AccessWidth::Dword, 0x1ff),
+            (
+                PCI_ECAM_DESCRIPTOR.base + (8 << 15) + 4,
+                AccessWidth::Dword,
+                6,
+            ),
+            (EXTRA_NVME_BASES[0] + 0x24, AccessWidth::Dword, 0x000f_000f),
+            (EXTRA_NVME_BASES[0] + 0x28, AccessWidth::Qword, 0x60_0000),
+            (EXTRA_NVME_BASES[0] + 0x30, AccessWidth::Qword, 0x60_1000),
+            (EXTRA_NVME_BASES[0] + 0x14, AccessWidth::Dword, 0x0046_0001),
+            (IO_APIC_MMIO_BASE, AccessWidth::Dword, 0x10 + 2 * 20),
+            (
+                IO_APIC_MMIO_BASE + 0x10,
+                AccessWidth::Dword,
+                u64::from(crate::apic_pair::SCI_LEVEL_LOW) | 0x51,
+            ),
+        ] {
+            board
+                .bus_mut()
+                .write_physical(phys(address), width, value, |_| {})
+                .unwrap();
+        }
+        let mut command = [0u8; 64];
+        command[0] = 0x0a;
+        command[40] = 7;
+        board
+            .bus_mut()
+            .write_flat_bytes(phys(0x60_0000), &command, |_| {})
+            .unwrap();
+        board
+            .bus_mut()
+            .write_physical(
+                phys(EXTRA_NVME_BASES[0] + 0x1000),
+                AccessWidth::Dword,
+                1,
+                |_| {},
+            )
+            .unwrap();
+        assert_eq!(
+            board
+                .nvme_at(1)
+                .unwrap()
+                .service(board.bus_mut(), |_| {})
+                .completions,
+            1
+        );
+        board.irq_source.refresh_device_lines();
+        assert_eq!(board.lapic.acknowledge(), Some(0x51));
+    }
+
+    #[test]
+    fn tools_pci_profile_rejects_bad_inputs_before_assembly() {
+        let config = tools_profile();
+        assert!(validate_config(&config).is_ok());
+        for mutate in 0..8 {
+            let mut bad = config.clone();
+            match mutate {
+                0 => bad.tools_nvme.as_mut().unwrap().bytes = Arc::from(vec![0u8; (1 << 20) - 512]),
+                1 => {
+                    bad.tools_nvme.as_mut().unwrap().bytes = Arc::from(vec![0u8; (128 << 20) + 512])
+                }
+                2 => bad.tools_nvme.as_mut().unwrap().identity.serial = bad.nvme[0].serial,
+                3 => {
+                    bad.tools_nvme.as_mut().unwrap().identity.subsystem_uuid =
+                        bad.nvme[0].subsystem_uuid
+                }
+                4 => {
+                    bad.tools_nvme.as_mut().unwrap().identity.namespace_uuid =
+                        bad.nvme[0].namespace_uuid
+                }
+                5 => bad.nvme_pci = false,
+                6 => bad.vcpu_count = 2,
+                _ => bad.linux_profile = false,
+            }
+            assert!(validate_config(&bad).is_err(), "case {mutate}");
         }
     }
 

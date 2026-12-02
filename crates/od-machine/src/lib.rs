@@ -325,7 +325,7 @@ pub use firmware_board::{
     FIRMWARE_HANDOFF_GPA, FIRMWARE_HANDOFF_WINDOW_BYTES, FIRMWARE_IMAGE_BYTES, FIRMWARE_LINK_BASE,
     FIRMWARE_MAX_RAM_BYTES, FIRMWARE_MIN_RAM_BYTES, FIRMWARE_ROM_BASE, FirmwareBoardConfig,
     FirmwareBoardError, FirmwareFvApp, FirmwareRunReport, LoadedFirmwareBoard, PlatformResetKind,
-    QuantumProgress, firmware_handoff_block, load_firmware_image,
+    QuantumProgress, ToolsNvmeConfig, firmware_handoff_block, load_firmware_image,
 };
 
 pub use cr0_journal::{Cr0Journal, Cr0JournalEntry, Cr0WriteOutcome};

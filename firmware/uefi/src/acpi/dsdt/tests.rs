@@ -959,8 +959,10 @@ fn opt_in_pci_functions_that_the_dsdt_cannot_describe_are_refused() {
     three.add_pci_function(xhci_route()).unwrap();
     three.add_pci_function(nic_route()).unwrap();
     let mut full = three;
+    full.add_pci_function(PciRoute::new(8, 0xFC04_0000, 0x4000, 20).unwrap())
+        .unwrap();
     assert_eq!(
-        full.add_pci_function(PciRoute::new(8, 0xFC04_0000, 0x1000, 20).unwrap()),
+        full.add_pci_function(PciRoute::new(9, 0xFC04_4000, 0x4000, 21).unwrap()),
         Err(ManifestError::BadPciFunction)
     );
     // No ECAM window: no PCI0, so nothing to route.

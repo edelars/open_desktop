@@ -2518,6 +2518,77 @@ fn write_protection_survives_a_controller_reset_and_a_new_attach_clears_it() {
 }
 
 #[test]
+fn controller_read_only_policy_rejects_reattachment_after_reset() {
+    let mut rig = rig();
+    let mut bytes = vec![0u8; DISK_SECTORS as usize * 512];
+    let content = pattern(512, 7);
+    bytes[..512].copy_from_slice(&content);
+    rig.nvme.enforce_read_only();
+    rig.nvme
+        .attach_backend(Box::new(super::ReadOnlyBytes(bytes.into())))
+        .unwrap();
+    rig.nvme.platform_reset();
+    assert_eq!(
+        rig.nvme
+            .attach_backend(Box::new(InMemoryBackend::new(DISK_SECTORS * 2).unwrap())),
+        Err(NvmeAttachError::BackendSealed)
+    );
+    rig.enable();
+    let (_, page) = rig.identify(0, 1);
+    assert_eq!(page[99], 1);
+    assert_eq!(u64_at(&page, 0), DISK_SECTORS);
+    rig.create_io_queues();
+    assert_eq!(
+        rig.io(Sqe::new(OPC_READ).nsid(1).prp(BUF_C, 0).rw(0, 0))
+            .status(),
+        (0, 0)
+    );
+    assert_eq!(rig.mem_read(BUF_C, 512), content);
+    assert_eq!(
+        rig.io(Sqe::new(OPC_WRITE).nsid(1).prp(BUF_A, 0).rw(0, 0))
+            .status(),
+        (0, 0x20)
+    );
+    assert_eq!(rig.io(Sqe::new(OPC_FLUSH).nsid(1)).status(), (0, 0));
+}
+
+#[test]
+fn tools_owned_bytes_read_independently_of_primary_writes() {
+    let mut primary = rig();
+    let disk = SharedBackend::new(DISK_SECTORS);
+    primary.nvme.attach_backend(Box::new(disk.clone())).unwrap();
+    primary.enable();
+    primary.create_io_queues();
+
+    let mut tools = rig();
+    let mut bytes = vec![0u8; DISK_SECTORS as usize * 512];
+    let content = pattern(512, 7);
+    bytes[30 * 512..31 * 512].copy_from_slice(&content);
+    tools.nvme.enforce_read_only();
+    tools
+        .nvme
+        .attach_backend(Box::new(super::ReadOnlyBytes(bytes.into())))
+        .unwrap();
+    tools.enable();
+    tools.create_io_queues();
+    primary.mem_write(BUF_A, &pattern(512, 9));
+    assert_eq!(
+        primary
+            .io(Sqe::new(OPC_WRITE).nsid(1).prp(BUF_A, 0).rw(30, 0))
+            .status(),
+        (0, 0)
+    );
+    assert_eq!(
+        tools
+            .io(Sqe::new(OPC_READ).nsid(1).prp(BUF_C, 0).rw(30, 0))
+            .status(),
+        (0, 0)
+    );
+    assert_eq!(tools.mem_read(BUF_C, 512), content);
+    assert_ne!(disk.bytes(30, 1), content);
+}
+
+#[test]
 fn a_full_completion_queue_holds_back_writes_until_the_host_moves_the_head() {
     let (mut rig, disk) = Rig::with_disk();
     rig.mem_write(BUF_A, &[0x5A; 512]);

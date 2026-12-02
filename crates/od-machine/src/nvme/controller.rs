@@ -161,6 +161,10 @@ pub enum NvmeAttachError {
     ControllerEnabled,
     /// The backend has no sectors.
     EmptyBackend,
+    /// Tools media must remain between 1 and 128 MiB.
+    InvalidReadOnlySize,
+    /// The tools controller already owns its immutable snapshot.
+    BackendSealed,
 }
 
 impl fmt::Display for NvmeAttachError {
@@ -199,6 +203,8 @@ pub(crate) struct NvmeState {
     /// Host-set write protection of the namespace (`attach_backend_read_only`).
     /// It is not guest state: a controller reset keeps it.
     pub(super) write_protected: bool,
+    /// Controller policy that cannot be relaxed by replacing the backend.
+    permanently_read_only: bool,
     pub(super) io: IoStats,
     pending: bool,
     /// First submission queue slot of the next one-command arbitration step, so that serving one
@@ -261,6 +267,7 @@ impl NvmeState {
             aer: AerState::default(),
             backend: None,
             write_protected: false,
+            permanently_read_only: false,
             io: IoStats::default(),
             pending: false,
             rr_next: 0,
@@ -856,12 +863,20 @@ impl NvmeHandle {
     /// Protected` before the guest payload is fetched or the backend is
     /// touched. The backend should be read-only itself; the controller never
     /// calls `write_sectors` on it. The flag belongs to the attachment: a later
-    /// `attach_backend` clears it.
+    /// `attach_backend` clears it on ordinary controllers. Tools controllers
+    /// seal their first attachment and refuse replacement.
     pub fn attach_backend_read_only(
         &self,
         backend: Box<dyn NvmeBackend + Send>,
     ) -> Result<(), NvmeAttachError> {
         self.attach(backend, true)
+    }
+
+    /// Irreversibly protects this controller and seals its first attachment.
+    pub(crate) fn enforce_read_only(&self) {
+        let mut state = lock(&self.state);
+        state.permanently_read_only = true;
+        state.write_protected = true;
     }
 
     fn attach(
@@ -873,13 +888,19 @@ impl NvmeHandle {
         if state.cc & CC_EN != 0 {
             return Err(NvmeAttachError::ControllerEnabled);
         }
+        if state.permanently_read_only && state.backend.is_some() {
+            return Err(NvmeAttachError::BackendSealed);
+        }
         let sectors = backend.sector_count();
         if sectors == 0 {
             return Err(NvmeAttachError::EmptyBackend);
         }
+        if state.permanently_read_only && !(2048..=262144).contains(&sectors) {
+            return Err(NvmeAttachError::InvalidReadOnlySize);
+        }
         state.config.namespace_sectors = sectors;
         state.backend = Some(BackendSlot(backend));
-        state.write_protected = write_protected;
+        state.write_protected = write_protected || state.permanently_read_only;
         Ok(())
     }
 

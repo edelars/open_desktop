@@ -178,6 +178,12 @@ pub(crate) const INTX_FUNCTIONS: [IntxFunction; MAX_PCI_FUNCTIONS] = [
         bar_bytes: 0x4000,
         gsi: 19,
     },
+    IntxFunction {
+        device: 8,
+        class: 0x01_0802,
+        bar_bytes: 0x4000,
+        gsi: 20,
+    },
 ];
 
 /// The programmed address of a memory BAR0 (32- or 64-bit), read only (no size probe, so it is
@@ -328,6 +334,7 @@ mod tests {
                 (5, 0x0c_0330, 0x4000, 17),
                 (6, 0x02_0000, 0x2_0000, 18),
                 (7, 0x04_0300, 0x4000, 19),
+                (8, 0x01_0802, 0x4000, 20),
             ]
         );
     }
@@ -337,7 +344,7 @@ mod tests {
         let (routes, count) = intx_routes(&board_with_nic_and_audio()).unwrap();
         assert_eq!(count, 3);
         assert_eq!(
-            routes
+            routes[..count]
                 .iter()
                 .map(|r| (r.slot, r.min, r.max, r.length, r.gsi))
                 .collect::<Vec<_>>(),
@@ -351,6 +358,25 @@ mod tests {
         // function is the handoff's business (code 8), not the scan's.
         let (routes, count) = intx_routes(&Fake::board()).unwrap();
         assert_eq!((count, routes[0].slot), (1, 5));
+    }
+
+    #[test]
+    fn tools_nvme_is_scanned_on_slot_eight() {
+        let fake = board_with_nic_and_audio();
+        fake.functions
+            .borrow_mut()
+            .push((8, [0x0008_d1a6, 0, 0x0108_0201, 0, 0xfc04_0004, 0, 0, 0]));
+        let (routes, count) = intx_routes(&fake).unwrap();
+        assert_eq!(count, 4);
+        assert_eq!(
+            (
+                routes[3].slot,
+                routes[3].min,
+                routes[3].length,
+                routes[3].gsi
+            ),
+            (8, 0xfc04_0000, 0x4000, 20)
+        );
     }
 
     #[test]

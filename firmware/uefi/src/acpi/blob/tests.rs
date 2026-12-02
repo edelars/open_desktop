@@ -634,3 +634,27 @@ fn multi_nvme_routes_and_all_opt_in_functions_fit_runtime_tables() {
         Some(BlobError::Manifest(ManifestError::BadPciNvme))
     );
 }
+
+#[test]
+fn scanned_tools_nvme_is_routed_once_even_if_handoff_also_names_it() {
+    let route = PciRoute::new(8, 0xfc04_0000, 0x4000, 20).unwrap();
+    let mut out = vec![0; BUILD_CAPACITY];
+    for in_handoff in [false, true] {
+        let mut devices = LINUX_NVME_DEVICES.to_vec();
+        if in_handoff {
+            devices.push(DeviceEntry {
+                base: 0xfc04_0000,
+                param0: 8,
+                gsi: 20,
+                ..LINUX_NVME_DEVICES[7]
+            });
+        }
+        let segments = build_segments::<false>(&devices, &[route], &mut out).unwrap();
+        let dsdt_len = le32(&out, segments.payload + RSDP_SLOT_LEN + 4) as usize;
+        let dsdt = &out[segments.payload + RSDP_SLOT_LEN..][..dsdt_len];
+        assert_eq!(validate_dsdt(dsdt), Ok(()));
+        let prt = [0x12, 0x0b, 4, 0x0c, 0xff, 0xff, 8, 0, 0, 0, 0x0a, 20];
+        assert_eq!(dsdt.windows(prt.len()).filter(|w| *w == prt).count(), 1);
+        assert!(dsdt.windows(4).any(|w| w == 0xfc04_0000u32.to_le_bytes()));
+    }
+}

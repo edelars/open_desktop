@@ -950,3 +950,6 @@
 Добавлен ограниченный путь сборщика с проверкой staged raw существующим `od-image-tool`, детерминированным catalog и hash каталога в секции VMHost; подробности и границы — в [ADR-0032](../decisions/ADR-0032-tools-media-session.md#offline-packaging-slice). Это не production trust, не session attach и не гостевая проверка; S11-27 остаётся открытой.
 
 S11-27 runtime trust: test-only process fixture проверила A→B→A для pinned catalog и raw snapshot при включённом и выключенном static filter. Независимое Sol/high ревью нового raw boundary — PASS без P1/P2 замечаний; production остаётся fail-closed; подробности — [ADR-0032](../decisions/ADR-0032-tools-media-session.md#runtime-verifier-незавершённый-подготовительный-срез).
+
+
+**S11-27, подготовительный PCI-only board-срез (2026-12-02):** плата и firmware ACPI scan реализуют отдельный tools endpoint; product session и guest gate остаются открытыми. Контракт и фактические проверки — [ADR-0032](../decisions/ADR-0032-tools-media-session.md#подготовительный-pci-only-board-срез), остаток — [ISSUE-736](../KNOWN_ISSUES.md#issue-736).
