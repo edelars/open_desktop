@@ -628,7 +628,7 @@ fn run_host_threads_inner<R>(
             nmi_paging,
             discard_startup_port_ticks: false,
             fetch_cache: false,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
             nvme_scalar: false,
         },
         |control| controller(&HostParallelControl { inner: control }),

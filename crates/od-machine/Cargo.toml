@@ -17,6 +17,7 @@ zeroize = { version = "=1.9.1", default-features = false, features = ["alloc"] }
 sha2 = { version = "=0.11.1", default-features = false }
 
 [features]
+s8-20-nvme-fixture = []
 # S6-38 diagnostic builds only. Time acquisitions of the two shared device locks.
 lock-wait-metrics = []
 

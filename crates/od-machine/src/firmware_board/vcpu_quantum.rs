@@ -445,7 +445,7 @@ pub(crate) struct ThreadQuantumEnv<'a> {
     pub(crate) pit: Option<Pit8254Handle>,
     pub(crate) stop_on_pit_write: bool,
     pub(crate) nvme: Vec<crate::NvmeHandle>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
     pub(crate) nvme_scalar: bool,
     pub(crate) uart_irq_source: Option<&'a UartPicIrqSource>,
     pub(crate) uart_ioapic_source: Option<&'a UartIoapicIrqSource>,
@@ -494,7 +494,7 @@ impl ThreadQuantumEnv<'_> {
             }
             None
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
         if self.nvme_scalar {
             assert_eq!(self.nvme.len(), 2);
             if let Some(stopped) = service(&self.nvme[0]) {
@@ -734,9 +734,10 @@ pub(crate) fn run_litmus_ram_quantum(
     quantum_result(report, cpu, vcpu, 0)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "s8-20-nvme-fixture"))]
 /// The machine and the guests the tests of this module and of the SIPI path
 /// (`ap_legacy_exec`) run on.
+#[allow(dead_code)]
 pub(crate) mod fixture {
     use super::super::*;
     use crate::smp_scheduler::{

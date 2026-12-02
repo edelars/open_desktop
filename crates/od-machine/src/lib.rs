@@ -71,6 +71,9 @@ mod paged_probe;
 mod paged_pump_backend;
 mod paged_vcpu_session;
 mod parallel_run;
+#[cfg(feature = "s8-20-nvme-fixture")]
+#[doc(hidden)]
+pub use parallel_run::s8_20_fixture::two_nvme_trial;
 #[cfg(test)]
 mod parallel_snapshot_tests;
 mod pci_ecam;

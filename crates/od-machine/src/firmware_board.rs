@@ -5357,14 +5357,14 @@ pub(crate) fn assemble_board(
         apic_timer_clock,
         layout,
         false,
-        #[cfg(test)]
+        #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
         false,
     )
 }
 
 /// Host-only test board used to exercise the parallel path with two PCI controllers.
 /// It deliberately bypasses only the production assembly guard, never ROM validation.
-#[cfg(test)]
+#[cfg(any(test, feature = "s8-20-nvme-fixture"))]
 pub(crate) fn test_parallel_two_nvme_board(
     nvme: [NvmeConfig; 2],
 ) -> Result<LoadedFirmwareBoard, FirmwareBoardError> {
@@ -5449,11 +5449,11 @@ fn assemble_board_with_layout(
     apic_timer_clock: Option<VirtualClockHandle>,
     layout: FirmwareLayout,
     display_pci_test_profile: bool,
-    #[cfg(test)] allow_multi_for_test: bool,
+    #[cfg(any(test, feature = "s8-20-nvme-fixture"))] allow_multi_for_test: bool,
 ) -> Result<AssembledBoard, FirmwareBoardError> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
     let allow_multi = allow_multi_for_test;
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "s8-20-nvme-fixture")))]
     let allow_multi = false;
     if config.nvme.len() > 1 && !allow_multi {
         return Err(FirmwareBoardError::Config(
@@ -6173,7 +6173,7 @@ fn load_firmware_image_inner_with_display_profile(
         apic_timer_clock,
         layout,
         display_pci_test_profile,
-        #[cfg(test)]
+        #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
         false,
     )?
     .load_firmware(image, entry_offset)
