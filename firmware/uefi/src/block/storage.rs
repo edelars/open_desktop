@@ -419,6 +419,24 @@ unsafe extern "efiapi" fn exit_boot_services(_: Event, controller: *mut c_void) 
     unsafe { &*controller.cast::<Controller>() }.quiesce();
 }
 
+// Attempt every withdrawal even if an earlier one fails. A false result means that an event or
+// interface can still refer to the controller's storage, so its allocations must stay live.
+fn withdraw(
+    close_event: impl FnOnce() -> bool,
+    partitions: impl DoubleEndedIterator<Item = *mut PartitionStorage>,
+    mut uninstall_partition: impl FnMut(*mut PartitionStorage) -> bool,
+    uninstall_namespace: impl FnOnce() -> bool,
+    uninstall_controller: impl FnOnce() -> bool,
+) -> bool {
+    let mut unbound = close_event();
+    for item in partitions.rev() {
+        unbound &= uninstall_partition(item);
+    }
+    unbound &= uninstall_namespace();
+    unbound &= uninstall_controller();
+    unbound
+}
+
 /// # Safety
 /// Called once during BSP startup with live Boot Services and the board's identity map.
 pub unsafe fn install(handoff: &Handoff<'_>, system: *mut SystemTable) -> Status {
@@ -522,23 +540,26 @@ unsafe fn install_one(
             Ok(())
         })();
         if publish.is_err() {
-            let mut unbound =
-                event.is_null() || unsafe { (boot.close_event)(event) } == Status::SUCCESS;
-            if let Some(parts) = &partitions {
-                for item in parts.records().rev() {
-                    unbound &= unsafe { partition_bindings(item).uninstall(boot, (*item).handle) };
-                }
-            }
-            unbound &= unsafe { namespace.uninstall(boot, (*storage).namespace_handle) };
-            let handle = unsafe { (*storage).controller_handle };
-            if !handle.is_null() {
-                unbound &=
-                    boot.uninstall_multiple_protocol_interfaces
-                        .is_some_and(|uninstall| unsafe {
-                            uninstall(handle, &DEVICE_PATH_PROTOCOL_GUID as *const Guid, path, end)
-                                == Status::SUCCESS
-                        });
-            }
+            let unbound = withdraw(
+                || event.is_null() || unsafe { (boot.close_event)(event) } == Status::SUCCESS,
+                partitions.iter().flat_map(|parts| parts.records()),
+                |item| unsafe { partition_bindings(item).uninstall(boot, (*item).handle) },
+                || unsafe { namespace.uninstall(boot, (*storage).namespace_handle) },
+                || {
+                    let handle = unsafe { (*storage).controller_handle };
+                    handle.is_null()
+                        || boot.uninstall_multiple_protocol_interfaces.is_some_and(
+                            |uninstall| unsafe {
+                                uninstall(
+                                    handle,
+                                    &DEVICE_PATH_PROTOCOL_GUID as *const Guid,
+                                    path,
+                                    end,
+                                ) == Status::SUCCESS
+                            },
+                        )
+                },
+            );
             if unbound {
                 unsafe { controller.read().release() };
                 return publish;
@@ -556,6 +577,37 @@ unsafe fn install_one(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn withdrawal_runs_in_reverse_order_and_reports_every_failure() {
+        use core::cell::RefCell;
+
+        // These stand for opaque records: the withdrawal helper only forwards their addresses.
+        let mut records = [0u8; 3];
+        let pointers: Vec<*mut PartitionStorage> = records
+            .iter_mut()
+            .map(|record| (record as *mut u8).cast())
+            .collect();
+        for failure in 0..=6 {
+            let calls = RefCell::new(Vec::new());
+            let call = |number| {
+                calls.borrow_mut().push(number);
+                number != failure
+            };
+            let unbound = withdraw(
+                || call(1),
+                pointers.iter().copied(),
+                |pointer| {
+                    let index = pointers.iter().position(|item| *item == pointer).unwrap();
+                    call(4 - index)
+                },
+                || call(5),
+                || call(6),
+            );
+            assert_eq!(*calls.borrow(), [1, 2, 3, 4, 5, 6]);
+            assert_eq!(unbound, failure == 0);
+        }
+    }
 
     #[test]
     fn three_fixed_and_pci_controllers_have_distinct_paths() {
