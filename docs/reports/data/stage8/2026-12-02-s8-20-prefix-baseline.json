@@ -1,0 +1,158 @@
+{
+  "uid": 501,
+  "nice": -5,
+  "budget": 50000000,
+  "repeats": 3,
+  "hashes": {
+    "runner": "4cd407a6bf6499e7d5946d3cc37cf75f75df4926b9bf3b03181c765fad8324c5",
+    "firmware": "521493a767e38fbbf09964bad3423aec25743f289d5b84306b029d3922466903",
+    "disk": "dab109b55c71aa3a2413fd513057794afef4d5da618ad304f18474550a3f75a9"
+  },
+  "series": {
+    "FV": [
+      {
+        "warmup": true,
+        "wall_ns": 25494803750,
+        "pid": 9506,
+        "uid": 501,
+        "nice": -5,
+        "runner_exit": 5,
+        "guest": {
+          "status": "error",
+          "exit": "budget_exhausted",
+          "retired": 50000000,
+          "quanta": 3606,
+          "handoff_sha256": "cddaf98b5c030793fcf37faff560db254515ee612644f7bd7f4b4cfc121ad5fe",
+          "tsc_hz": 1000000000
+        }
+      },
+      {
+        "warmup": false,
+        "wall_ns": 27128426750,
+        "pid": 10702,
+        "uid": 501,
+        "nice": -5,
+        "runner_exit": 5,
+        "guest": {
+          "status": "error",
+          "exit": "budget_exhausted",
+          "retired": 50000000,
+          "quanta": 3606,
+          "handoff_sha256": "cddaf98b5c030793fcf37faff560db254515ee612644f7bd7f4b4cfc121ad5fe",
+          "tsc_hz": 1000000000
+        }
+      },
+      {
+        "warmup": false,
+        "wall_ns": 25323471500,
+        "pid": 11179,
+        "uid": 501,
+        "nice": -5,
+        "runner_exit": 5,
+        "guest": {
+          "status": "error",
+          "exit": "budget_exhausted",
+          "retired": 50000000,
+          "quanta": 3606,
+          "handoff_sha256": "cddaf98b5c030793fcf37faff560db254515ee612644f7bd7f4b4cfc121ad5fe",
+          "tsc_hz": 1000000000
+        }
+      },
+      {
+        "warmup": false,
+        "wall_ns": 24613855000,
+        "pid": 11618,
+        "uid": 501,
+        "nice": -5,
+        "runner_exit": 5,
+        "guest": {
+          "status": "error",
+          "exit": "budget_exhausted",
+          "retired": 50000000,
+          "quanta": 3606,
+          "handoff_sha256": "cddaf98b5c030793fcf37faff560db254515ee612644f7bd7f4b4cfc121ad5fe",
+          "tsc_hz": 1000000000
+        }
+      }
+    ],
+    "ESP": [
+      {
+        "warmup": true,
+        "wall_ns": 25033862000,
+        "pid": 12084,
+        "uid": 501,
+        "nice": -5,
+        "runner_exit": 5,
+        "guest": {
+          "status": "error",
+          "exit": "budget_exhausted",
+          "retired": 50000000,
+          "quanta": 3606,
+          "handoff_sha256": "eaab15873b6eee34e5100b352f429456d5803e196d96cabf25756a5adf5ca29b",
+          "tsc_hz": 1000000000
+        }
+      },
+      {
+        "warmup": false,
+        "wall_ns": 25293992750,
+        "pid": 12602,
+        "uid": 501,
+        "nice": -5,
+        "runner_exit": 5,
+        "guest": {
+          "status": "error",
+          "exit": "budget_exhausted",
+          "retired": 50000000,
+          "quanta": 3606,
+          "handoff_sha256": "eaab15873b6eee34e5100b352f429456d5803e196d96cabf25756a5adf5ca29b",
+          "tsc_hz": 1000000000
+        }
+      },
+      {
+        "warmup": false,
+        "wall_ns": 24957867167,
+        "pid": 13269,
+        "uid": 501,
+        "nice": -5,
+        "runner_exit": 5,
+        "guest": {
+          "status": "error",
+          "exit": "budget_exhausted",
+          "retired": 50000000,
+          "quanta": 3606,
+          "handoff_sha256": "eaab15873b6eee34e5100b352f429456d5803e196d96cabf25756a5adf5ca29b",
+          "tsc_hz": 1000000000
+        }
+      },
+      {
+        "warmup": false,
+        "wall_ns": 25130060208,
+        "pid": 14090,
+        "uid": 501,
+        "nice": -5,
+        "runner_exit": 5,
+        "guest": {
+          "status": "error",
+          "exit": "budget_exhausted",
+          "retired": 50000000,
+          "quanta": 3606,
+          "handoff_sha256": "eaab15873b6eee34e5100b352f429456d5803e196d96cabf25756a5adf5ca29b",
+          "tsc_hz": 1000000000
+        }
+      }
+    ]
+  },
+  "provenance_recorded_separately": {
+    "note": "These build, host and invocation details were recorded separately in the session, not by the original launcher. Raw measured rows are unchanged.",
+    "source_revision": "bb8300a4567e51928287f8c079821f0c978721ab",
+    "initial_worktree_status": "clean, observed before runner build",
+    "build_command": "cargo build -p od-runner --release --locked --offline --target-dir work/stage8/s8-20-baseline/runner-target",
+    "profile": "release, fat LTO, codegen-units=1",
+    "cpu": "Apple M3 Max",
+    "memory_bytes": 38654705664,
+    "os": "macOS 26.7.1 (25G241)",
+    "rustc": "1.99.0 (b940084d7 2026-09-28); LLVM 23.1.1; aarch64-apple-darwin",
+    "launcher_invocation": "sudo -n nice -n -5 sudo -u senya python3 work/stage8/s8-20-measure/prefix.py --runner work/stage8/s8-20-baseline/runner-target/release/od-runner --fixtures work/stage8/s8-20-baseline --out work/stage8/s8-20-measure/baseline.json --budget 50000000 --repeats 3",
+    "runner_args": "boot-firmware --image <fixtures>/firmware.bin --budget 50000000 --com1-out <per-run> --nvme-image <fixtures>/disk.raw --tpm --nvram-out <per-route>; FV adds --fv-app hello"
+  }
+}
