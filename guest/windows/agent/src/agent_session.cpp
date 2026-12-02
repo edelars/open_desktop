@@ -391,7 +391,8 @@ std::vector<Frame> AgentSession::receive(const Frame& frame) {
     const auto reserved = read_u16(p + 22);
     if (transfer_id == 0) return fail(frame.seq, frame.type, 0);
     if (reserved != 0) return fail(frame.seq, frame.type, 22);
-    if (frame.payload.size() != 24 + name_size) {
+    if (frame.payload.size() != std::size_t{24} +
+                                    static_cast<std::size_t>(name_size)) {
       return fail(frame.seq, frame.type, 20);
     }
     if (chunk_size < 1 || chunk_size > 16'384 ||
