@@ -1230,6 +1230,7 @@ mod tests {
                     nmi_paging: NmiPaging::Board,
                     discard_startup_port_ticks: true,
                     fetch_cache: true,
+                    frame_observer: None,
                 },
                 |control| {
                     let read = |address| {
@@ -1385,6 +1386,7 @@ mod tests {
                 nmi_paging: NmiPaging::Board,
                 discard_startup_port_ticks: true,
                 fetch_cache: true,
+                frame_observer: None,
             },
             |control| {
                 let read = |address| {
