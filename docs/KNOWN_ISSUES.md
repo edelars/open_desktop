@@ -12,6 +12,15 @@
 
 ## Записи
 
+<a id="issue-731-s11-27-clipboard-pipe-deadline"></a>
+### ISSUE-731 — S11-27: отмена clipboard pipe I/O не гарантирует общий таймаут 2 с
+
+- **Дата обнаружения:** 2026-12-02, независимое Sol/high review Win32 named-pipe server transport.
+- **Компонент:** `guest/windows/agent/src/win32_clipboard_pipe_server.cpp` и будущая интеграция clipboard bridge; локальный контракт [WINDOWS_AGENT_CLIPBOARD_PIPE_V1](../protocols/guest/WINDOWS_AGENT_CLIPBOARD_PIPE_V1.md).
+- **Статус:** открыта. Транспорт прошёл Sol/high review как ограниченный компонент после исправления комментария о таймауте, но endpoint и строгий deadline ещё не готовы.
+- **Основание и последствия:** ожидание overlapped I/O ограничено 2 с, затем `CancelIoEx` запрашивает отмену. Для безопасного освобождения `OVERLAPPED` и буфера код ждёт `GetOverlappedResult(..., TRUE)`; Windows не гарантирует время завершения отмены. Поэтому общий возврат после stop/timeout может превысить 2 с, и нельзя считать реализованным нормативное истечение локального запроса или ограниченную остановку clipboard thread. Это выявлено статическим ревью API-контракта, не Windows-замером.
+- **Следующий шаг:** до включения clipboard в службе выбрать безопасное владение pending I/O, которое ограничивает путь stop/timeout без преждевременного освобождения памяти, и проверить отмену/переключение сессии на гостевой Windows. Гостевая проверка отложена владельцем; обновить [отчёт S11-27](reports/STAGE_11_REPORT.md#s11-27-гостевой-агент-windows) после решения.
+
 <a id="issue-730-s11-27-agent-log"></a>
 ### ISSUE-730 — S11-27: запись журнала службы Windows не проверена в госте
 
