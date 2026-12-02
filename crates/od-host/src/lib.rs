@@ -36,6 +36,8 @@ mod session_abi_v1;
 pub mod shared_folders;
 #[cfg(target_os = "macos")]
 mod storage_abi_v1;
+#[cfg(unix)]
+pub mod tools_disk;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub use storage_abi_v1::create_raw_for_image_tool;

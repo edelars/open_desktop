@@ -846,69 +846,25 @@ fn verify_existing_tools_disk(
     let (release, entries) = parse_tools_manifest(manifest)?;
     let (lease, length) = open_input(image)?;
     let source = CheckedStorage::new(lease).map_err(|_| Refusal::io())?;
-    if hash_range(&source, 0, length).map_err(|_| Refusal::io())? != expected {
-        return Err(Refusal::new(Outcome::Corrupt, "image_hash_mismatch"));
-    }
-    let listing =
-        od_storage::install_media::list_disk(&source, length).map_err(|e| plan_refusal(&e))?;
-    if listing.label != "ODTOOLS"
-        || listing.partition_type != BASIC_DATA_GUID
-        || listing.files.len() != 4
-        || listing.directories.len() != 3
-        || !["ODTOOLS", "ODTOOLS/WINDOWS", "ODTOOLS/WINDOWS/X64"]
-            .iter()
-            .all(|p| listing.directories.iter().filter(|d| *d == p).count() == 1)
-    {
-        return Err(Refusal::new(Outcome::Corrupt, "tools_inventory"));
-    }
-    let mut metadata = Vec::new();
-    for (path, _, digest) in &entries {
-        let mut matches = listing.files.iter().filter(|file| &file.path == path);
-        let file = matches
-            .next()
-            .ok_or_else(|| Refusal::new(Outcome::Corrupt, "tools_inventory"))?;
-        if matches.next().is_some() || file.length == 0 || file.length > 256 * 1024 * 1024 {
-            return Err(Refusal::new(Outcome::Corrupt, "tools_inventory"));
-        }
-        let mut hash = Sha256::new();
-        let mut buffer = vec![0; HASH_CHUNK];
-        let mut offset = 0;
-        while offset < file.length {
-            let count = (file.length - offset).min(buffer.len() as u64) as usize;
-            file.read_exact_at(&source, offset, &mut buffer[..count])
-                .map_err(|e| plan_refusal(&e))?;
-            hash.update(&buffer[..count]);
-            offset += count as u64;
-        }
-        if Digest32::from(hash.finalize()) != *digest {
-            return Err(Refusal::new(Outcome::Corrupt, "tools_hash_mismatch"));
-        }
-        metadata
-            .push(serde_json::json!({"path": path, "size": file.length, "sha256": hex(digest)}));
-    }
-    let guest = guest_manifest(&release, metadata)?;
-    let mut manifests = listing
-        .files
+    let files = entries
         .iter()
-        .filter(|file| file.path == TOOLS_MANIFEST);
-    let embedded = manifests
-        .next()
-        .ok_or_else(|| Refusal::new(Outcome::Corrupt, "tools_inventory"))?;
-    if manifests.next().is_some()
-        || embedded.length != guest.len() as u64
-        || embedded
-            .read_to_vec(&source)
-            .map_err(|e| plan_refusal(&e))?
-            != guest
-    {
-        return Err(Refusal::new(Outcome::Corrupt, "tools_manifest_mismatch"));
-    }
+        .map(|(path, _, digest)| (*path, *digest))
+        .collect();
+    let release = od_host::tools_disk::ReleaseManifest { release, files };
+    od_host::tools_disk::verify(&source, &expected, &release).map_err(|error| match error {
+        od_host::tools_disk::VerifyError::Media(error) => plan_refusal(&error),
+        od_host::tools_disk::VerifyError::Storage => Refusal::io(),
+        od_host::tools_disk::VerifyError::InvalidManifest => {
+            Refusal::new(Outcome::Unsupported, "manifest_field")
+        }
+        od_host::tools_disk::VerifyError::Corrupt(reason) => Refusal::new(Outcome::Corrupt, reason),
+    })?;
     let mut lines = Lines::new("verify-tools-disk");
     lines
         .put("outcome", "ok")
         .put("reason", "ok")
         .put("logical_size", length)
-        .put("files", listing.files.len())
+        .put("files", 4)
         .put("volume_label", "ODTOOLS")
         .put("immutable_input_required", true)
         .put("verified", true);

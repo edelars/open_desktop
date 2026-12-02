@@ -439,6 +439,7 @@ dependencies = [
  "od-testkit",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
 ]
 
 [[package]]
@@ -446,6 +447,7 @@ name = "od-image-tool"
 version = "0.1.0"
 dependencies = [
  "od-host",
+ "od-machine",
  "od-storage",
  "serde_json",
  "sha2 0.11.1",

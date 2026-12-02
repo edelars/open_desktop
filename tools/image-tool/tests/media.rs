@@ -1002,3 +1002,95 @@ fn verify_tools_disk_streams_large_files_and_supports_bounded_reads() {
     assert!(file.read_exact_at(&source, file.length, &mut [0]).is_err());
     assert!(file.read_exact_at(&source, u64::MAX, &mut [0]).is_err());
 }
+
+#[test]
+fn verified_snapshot_is_independent_of_source_and_rejects_bad_inputs() {
+    use od_host::tools_disk::{ReleaseManifest, SnapshotError, ToolsDiskSnapshot, VerifyError};
+    use od_machine::NvmeBackend;
+    let dir = Dir::new();
+    let json = tools_manifest(&dir);
+    let path = dir.put("tools.json", &serde_json::to_vec(&json).unwrap());
+    let image = dir.path("tools.raw");
+    assert_eq!(tool(&[&"make-tools-disk", &path, &image]).exit, Exit::Ok);
+    let original = std::fs::read(&image).unwrap();
+    let digest: [u8; 32] = Sha256::digest(&original).into();
+    let files = TOOLS_PATHS
+        .iter()
+        .enumerate()
+        .map(|(i, path)| (*path, Sha256::digest(format!("synthetic tool {i}")).into()))
+        .collect();
+    let mut manifest = ReleaseManifest {
+        release: "test-1".into(),
+        files,
+    };
+    assert!(matches!(
+        ToolsDiskSnapshot::capture(&image, &[0; 32], &manifest),
+        Err(SnapshotError::Verify(VerifyError::Corrupt(
+            "image_hash_mismatch"
+        )))
+    ));
+    manifest.files[0].1 = [0; 32];
+    assert!(matches!(
+        ToolsDiskSnapshot::capture(&image, &digest, &manifest),
+        Err(SnapshotError::Verify(VerifyError::Corrupt(
+            "tools_hash_mismatch"
+        )))
+    ));
+    manifest.files[0].1 = Sha256::digest(b"synthetic tool 0").into();
+    let mut snapshot = ToolsDiskSnapshot::capture(&image, &digest, &manifest).unwrap();
+    std::fs::write(&image, vec![0; original.len()]).unwrap();
+    let mut sector = [0; 512];
+    snapshot.read_sectors(1, &mut sector).unwrap();
+    assert_eq!(&sector, &original[512..1024]);
+    assert!(snapshot.write_sectors(1, &[0; 512]).is_err());
+    assert!(
+        snapshot
+            .read_sectors(snapshot.sector_count(), &mut sector)
+            .is_err()
+    );
+    let mut extra = original.clone();
+    let entry = extra.windows(11).position(|w| w == b"INSTALL PS1").unwrap();
+    let saved: [u8; 32] = extra[entry..entry + 32].try_into().unwrap();
+    extra[entry + 32..entry + 64].copy_from_slice(&saved);
+    extra[entry + 32..entry + 43].copy_from_slice(b"EXTRA   TXT");
+    std::fs::write(&image, &extra).unwrap();
+    let changed: [u8; 32] = Sha256::digest(&extra).into();
+    assert!(ToolsDiskSnapshot::capture(&image, &changed, &manifest).is_err());
+}
+
+#[test]
+fn snapshot_rejects_nonregular_sources_without_blocking() {
+    use od_host::tools_disk::{ReleaseManifest, SnapshotError, ToolsDiskSnapshot};
+    use std::time::Duration;
+    let dir = Dir::new();
+    let fifo = dir.path("pipe");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let directory = dir.0.clone();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let manifest = ReleaseManifest {
+            release: "test".into(),
+            files: vec![],
+        };
+        let fifo_refused = matches!(
+            ToolsDiskSnapshot::capture(&fifo, &[0; 32], &manifest),
+            Err(SnapshotError::NotRegularFile)
+        );
+        let dir_refused = matches!(
+            ToolsDiskSnapshot::capture(&directory, &[0; 32], &manifest),
+            Err(SnapshotError::NotRegularFile)
+        );
+        sender.send(fifo_refused && dir_refused).unwrap();
+    });
+    assert!(
+        receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("capture must not block on FIFO")
+    );
+}
