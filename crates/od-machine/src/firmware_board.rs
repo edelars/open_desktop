@@ -254,6 +254,10 @@ const HANDOFF_MINOR_PROTECTED_NVRAM: u16 = 14;
 const HANDOFF_MINOR_SECURE_BOOT: u16 = 15;
 const HANDOFF_MINOR_PKCS7: u16 = od_uefi_security::pkcs7::transport::HANDOFF_MINOR;
 const HANDOFF_MINOR_COM2: u16 = HANDOFF_MINOR_PKCS7 + 1;
+const HANDOFF_MINOR_MULTI_NVME: u16 = HANDOFF_MINOR_COM2 + 1;
+const EXTRA_NVME_BASES: [u64; 3] = [0xFC04_0000, 0xFC04_4000, 0xFC04_8000];
+const EXTRA_NVME_PCI_SLOTS: [u64; 3] = [8, 9, 10];
+const EXTRA_NVME_GSIS: [u32; 3] = [20, 21, 22];
 const HANDOFF_FEATURE_ENFORCE_PE: u32 = 1 << 0;
 const HANDOFF_FEATURE_PKCS7_VERIFY: u32 = 1 << 1;
 const MAX_RTC_BASE_UNIX_SECONDS: u64 = 253_402_300_799;
@@ -887,12 +891,42 @@ fn configured_board_devices(config: &FirmwareBoardConfig) -> Vec<DeviceEntry> {
         nvme.irq_flags = 0b11;
         nvme.param0 = u64::from(NVME_PCI_SLOT);
     }
+    for (ordinal, base) in EXTRA_NVME_BASES
+        .iter()
+        .enumerate()
+        .take(config.nvme.len().saturating_sub(1))
+    {
+        devices.push(DeviceEntry {
+            code: DEVICE_CODE_NVME,
+            flags: DEVICE_PRESENT,
+            base: *base,
+            length: if config.nvme_pci {
+                NVME_PCI_BAR_BYTES
+            } else {
+                NVME_MMIO_BYTES
+            },
+            gsi: if config.nvme_pci {
+                EXTRA_NVME_GSIS[ordinal]
+            } else {
+                NO_GSI
+            },
+            irq_flags: if config.nvme_pci { 3 } else { 0 },
+            param0: if config.nvme_pci {
+                EXTRA_NVME_PCI_SLOTS[ordinal]
+            } else {
+                0
+            },
+            param1: 0,
+        });
+    }
     devices
 }
 
 /// `version_minor` of the handoff block, per FIRMWARE_BOOT.md 6.4.
 fn handoff_minor(config: &FirmwareBoardConfig, devices: &[DeviceEntry]) -> u16 {
-    if config.agent_channel {
+    if config.nvme.len() > 1 {
+        HANDOFF_MINOR_MULTI_NVME
+    } else if config.agent_channel {
         HANDOFF_MINOR_COM2
     } else if config.nvram.as_ref().is_some_and(NvramConfig::is_protected) {
         HANDOFF_MINOR_PROTECTED_NVRAM
@@ -5198,11 +5232,6 @@ impl FirmwareLayout {
         secure_boot_minor: u16,
     ) -> Result<Self, FirmwareBoardError> {
         validate_config(config)?;
-        if config.nvme.len() > 1 {
-            return Err(FirmwareBoardError::Config(
-                "multiple NVMe controllers are not implemented",
-            ));
-        }
         let devices = configured_board_devices(config);
         let map = board_map(config, &devices)?;
         let table_pages = boot_page_table_count(&map);
@@ -5240,7 +5269,9 @@ impl FirmwareLayout {
         } else {
             0
         };
-        let minor = if config.agent_channel {
+        let minor = if config.nvme.len() > 1 {
+            HANDOFF_MINOR_MULTI_NVME
+        } else if config.agent_channel {
             HANDOFF_MINOR_COM2
         } else if protected_secure_boot {
             secure_boot_minor
@@ -5260,7 +5291,8 @@ impl FirmwareLayout {
 }
 
 /// Serialize the board's handoff without a ROM. Use the baseline Secure Boot version
-/// until a specific ROM advertises the optional PKCS#7 transport.
+/// until a specific ROM advertises the optional PKCS#7 transport. Multi-NVMe blocks describe
+/// the future v1.18 board; assembling or executing that board is not yet supported.
 pub fn firmware_handoff_block(config: &FirmwareBoardConfig) -> Result<Vec<u8>, FirmwareBoardError> {
     Ok(FirmwareLayout::for_config(config, HANDOFF_MINOR_SECURE_BOOT)?.handoff)
 }
@@ -5296,6 +5328,11 @@ fn assemble_board_with_layout(
     layout: FirmwareLayout,
     display_pci_test_profile: bool,
 ) -> Result<AssembledBoard, FirmwareBoardError> {
+    if config.nvme.len() > 1 {
+        return Err(FirmwareBoardError::Config(
+            "multiple NVMe controllers are not implemented",
+        ));
+    }
     if display_pci_test_profile
         && (!config.pci_ecam
             || !config.display_enabled
@@ -6996,7 +7033,7 @@ mod tests {
         };
         assert!(validate_config(&config).is_ok());
         assert!(matches!(
-            FirmwareLayout::for_config(&config, 0),
+            assemble_board(&config, PciEcam::new(), None, None),
             Err(FirmwareBoardError::Config(
                 "multiple NVMe controllers are not implemented"
             ))
@@ -7021,6 +7058,127 @@ mod tests {
             validate_config(&config),
             Err(FirmwareBoardError::Config("at most four NVMe controllers"))
         ));
+    }
+
+    #[test]
+    fn multi_nvme_handoff_encodes_ordered_records_and_owned_regions_but_cannot_boot() {
+        let make_nvme = |id: u8| {
+            let mut nvme = NvmeConfig::default();
+            nvme.serial[0] = b'A' + id;
+            nvme.subsystem_uuid[0] = id + 1;
+            nvme.namespace_uuid[0] = id + 1;
+            nvme
+        };
+        for count in 2..=4 {
+            for pci in [false, true] {
+                for com2 in [false, true] {
+                    let config = FirmwareBoardConfig {
+                        nvme: (0..count).map(make_nvme).collect(),
+                        nvme_pci: pci,
+                        linux_profile: pci,
+                        acpi_pm: pci,
+                        acpi_tables: pci,
+                        pci_ecam: pci,
+                        agent_channel: com2,
+                        ..FirmwareBoardConfig::default()
+                    };
+                    let block = firmware_handoff_block(&config).unwrap();
+                    assert_eq!(le_u16(&block, 0x0a), Ok(18));
+                    assert_eq!(le_u32(&block, 0x0c), Ok(0xb8));
+                    assert_eq!(le_u32(&block, 0xb0), Ok(0));
+                    let device_count = le_u32(&block, 0x40).unwrap() as usize;
+                    assert_eq!(
+                        device_count,
+                        7 + count as usize + usize::from(pci) + usize::from(com2)
+                    );
+                    let entries: Vec<_> = (0..device_count)
+                        .filter(|&i| {
+                            le_u32(device_entry(&block, i), 0).unwrap() == DEVICE_CODE_NVME
+                        })
+                        .collect();
+                    assert_eq!(entries.len(), count as usize);
+                    assert_eq!(entries[0], 7);
+                    let region_offset = le_u32(&block, 0x30).unwrap() as usize;
+                    let region_count = le_u32(&block, 0x34).unwrap() as usize;
+                    for (ordinal, index) in entries.into_iter().enumerate() {
+                        let entry = device_entry(&block, index);
+                        let base = if ordinal == 0 {
+                            if pci {
+                                NVME_PCI_BAR_BASE
+                            } else {
+                                NVME_MMIO_BASE
+                            }
+                        } else {
+                            EXTRA_NVME_BASES[ordinal - 1]
+                        };
+                        let len = if pci {
+                            NVME_PCI_BAR_BYTES
+                        } else {
+                            NVME_MMIO_BYTES
+                        };
+                        let gsi = if pci {
+                            [16, 20, 21, 22][ordinal]
+                        } else {
+                            NO_GSI
+                        };
+                        let slot = if pci { [4, 8, 9, 10][ordinal] } else { 0 };
+                        assert_eq!(le_u32(entry, 4), Ok(DEVICE_PRESENT));
+                        assert_eq!(le_u64(entry, 8), Ok(base));
+                        assert_eq!(le_u64(entry, 16), Ok(len));
+                        assert_eq!(le_u32(entry, 24), Ok(gsi));
+                        assert_eq!(le_u32(entry, 28), Ok(if pci { 3 } else { 0 }));
+                        assert_eq!(le_u64(entry, 32), Ok(slot));
+                        assert_eq!(le_u64(entry, 40), Ok(0));
+                        let owned: Vec<_> = (0..region_count)
+                            .map(|r| &block[region_offset + r * 32..region_offset + (r + 1) * 32])
+                            .filter(|r| le_u32(r, 24).unwrap() == index as u32)
+                            .collect();
+                        assert_eq!(owned.len(), 1);
+                        assert_eq!(le_u32(owned[0], 0), Ok(REGION_MMIO));
+                        assert_eq!(le_u64(owned[0], 8), Ok(base));
+                        assert_eq!(le_u64(owned[0], 16), Ok(len));
+                    }
+                    let mut zeroed = block.clone();
+                    zeroed[0x14..0x18].fill(0);
+                    assert_eq!(le_u32(&block, 0x14), Ok(crc32_ieee(&[&zeroed])));
+                    let old = test_image(&[0xf4], &[(0x2a, &17u16.to_le_bytes())]);
+                    assert!(matches!(
+                        load_firmware_image(&old, &config),
+                        Err(FirmwareBoardError::ImageHeader {
+                            field: "handoff_minor_max",
+                            value: 17
+                        })
+                    ));
+                    let synthetic = test_image(&[0xf4], &[(0x2a, &18u16.to_le_bytes())]);
+                    assert!(matches!(
+                        load_firmware_image(&synthetic, &config),
+                        Err(FirmwareBoardError::Config(
+                            "multiple NVMe controllers are not implemented"
+                        ))
+                    ));
+                }
+            }
+        }
+        let full = FirmwareBoardConfig {
+            nvme: (0..4).map(make_nvme).collect(),
+            nvme_pci: true,
+            linux_profile: true,
+            acpi_pm: true,
+            acpi_tables: true,
+            pci_ecam: true,
+            agent_channel: true,
+            rtc_base_unix_seconds: Some(1_700_000_000),
+            ..FirmwareBoardConfig::default()
+        };
+        let block = firmware_handoff_block(&full).unwrap();
+        assert_eq!(le_u32(&block, 0x40), Ok(14));
+        assert_eq!(
+            (7..14)
+                .map(|i| le_u32(device_entry(&block, i), 0).unwrap())
+                .collect::<Vec<_>>(),
+            vec![8, 9, 10, 11, 8, 8, 8]
+        );
+        assert!(crc_is_valid(&block));
     }
 
     #[test]
@@ -8933,6 +9091,48 @@ mod tests {
         assert_eq!(le_u32(board.handoff_block(), 0xB4), Ok(0));
         assert!(crc_is_valid(board.handoff_block()));
         assert!(assemble_board(&com2_only, PciEcam::new(), None, None).is_ok());
+    }
+
+    #[test]
+    fn multi_nvme_handoff_preserves_security_features_without_requiring_com2() {
+        use od_uefi_security::protected::{Flags, HEADER_BYTES, Image};
+        let mut store = [0; HEADER_BYTES];
+        Image::write_header(
+            &mut store,
+            Flags {
+                secure_boot_disabled: false,
+                vendor_keys_modified: false,
+            },
+        )
+        .unwrap();
+        let snapshot = NvramDevice::with_protected_store(&store)
+            .unwrap()
+            .nvram_snapshot();
+        let first = NvmeConfig::default();
+        let mut second = first.clone();
+        second.serial[0] = b'X';
+        second.subsystem_uuid[0] ^= 1;
+        second.namespace_uuid[0] ^= 1;
+        for com2 in [false, true] {
+            let config = FirmwareBoardConfig {
+                nvme: vec![first.clone(), second.clone()],
+                nvram: Some(NvramConfig::Snapshot(snapshot.clone())),
+                agent_channel: com2,
+                ..FirmwareBoardConfig::default()
+            };
+            let baseline = firmware_handoff_block(&config).unwrap();
+            assert_eq!(le_u16(&baseline, 0x0a), Ok(18));
+            assert_eq!(le_u32(&baseline, 0xb0), Ok(HANDOFF_FEATURE_ENFORCE_PE));
+            let pkcs7 = FirmwareLayout::for_config(&config, HANDOFF_MINOR_PKCS7)
+                .unwrap()
+                .handoff;
+            assert_eq!(le_u16(&pkcs7, 0x0a), Ok(18));
+            assert_eq!(
+                le_u32(&pkcs7, 0xb0),
+                Ok(HANDOFF_FEATURE_ENFORCE_PE | HANDOFF_FEATURE_PKCS7_VERIFY)
+            );
+            assert!(crc_is_valid(&pkcs7));
+        }
     }
 
     fn crc_is_valid(block: &[u8]) -> bool {
