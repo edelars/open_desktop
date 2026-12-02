@@ -3666,6 +3666,7 @@ impl LoadedFirmwareBoard {
                     nvram: self.nvram.as_ref(),
                     display: self.display_mmio.as_ref(),
                     nvme: self.nvme_mmio.as_ref(),
+                    nvme_extra: [None; 3],
                     tpm: self.tpm.as_ref(),
                     xhci: self.xhci_mmio.as_ref(),
                     nic: self.nic_mmio.as_ref(),

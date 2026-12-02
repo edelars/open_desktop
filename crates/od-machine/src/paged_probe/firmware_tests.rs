@@ -587,3 +587,69 @@ fn firmware_synchronous_delivery_error_keeps_the_original_exception() {
     assert_eq!(delivery.cr2_value(), GUARD);
     assert_eq!(delivery.context().origin, AccessOrigin::DescriptorTable);
 }
+
+#[test]
+fn extra_fixed_nvme_dispatches_to_each_device_and_keeps_legacy_window() {
+    let (primary, _) = crate::NvmeDevice::new_with_handle(crate::NvmeConfig::default()).unwrap();
+    let (second, _) = crate::NvmeDevice::new_with_handle(crate::NvmeConfig::default()).unwrap();
+    let (third, _) = crate::NvmeDevice::new_with_handle(crate::NvmeConfig::default()).unwrap();
+    let (fourth, _) = crate::NvmeDevice::new_with_handle(crate::NvmeConfig::default()).unwrap();
+    let mmio = FirmwareMmio {
+        nvme: Some(&primary),
+        nvme_extra: [
+            Some((0xfc04_0000, &second)),
+            Some((0xfc04_4000, &third)),
+            Some((0xfc04_8000, &fourth)),
+        ],
+        ..FirmwareMmio::default()
+    };
+    let windows = mmio.windows();
+    assert_eq!(
+        windows.as_slice(),
+        &[
+            (NVME_MMIO_BASE, NVME_MMIO_BYTES),
+            (0xfc04_0000, NVME_MMIO_BYTES),
+            (0xfc04_4000, NVME_MMIO_BYTES),
+            (0xfc04_8000, NVME_MMIO_BYTES)
+        ]
+    );
+    let write = |address, value| {
+        mmio.access(
+            GuestPhysicalAddress::new(address),
+            RamAccessOperation::Write {
+                width: AccessWidth::Dword,
+                value,
+            },
+            &|| Ok(0),
+        )
+        .unwrap()
+    };
+    let read = |address| {
+        mmio.access(
+            GuestPhysicalAddress::new(address),
+            RamAccessOperation::Read {
+                width: AccessWidth::Dword,
+            },
+            &|| Ok(0),
+        )
+        .unwrap()
+    };
+    write(NVME_MMIO_BASE + 0xc, 1);
+    write(0xfc04_000c, 2);
+    write(0xfc04_400c, 4);
+    write(0xfc04_800c, 8);
+    assert_eq!(read(NVME_MMIO_BASE + 0xc), 1);
+    assert_eq!(read(0xfc04_000c), 2);
+    assert_eq!(read(0xfc04_400c), 4);
+    assert_eq!(read(0xfc04_800c), 8);
+    assert!(
+        mmio.access(
+            GuestPhysicalAddress::new(0xfc04_a000),
+            RamAccessOperation::Read {
+                width: AccessWidth::Dword
+            },
+            &|| Ok(0)
+        )
+        .is_err()
+    );
+}

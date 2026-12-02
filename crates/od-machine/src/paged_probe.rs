@@ -196,6 +196,8 @@ pub(crate) struct FirmwareMmio<'a> {
     pub(crate) nvram: Option<&'a NvramHandle>,
     pub(crate) display: Option<&'a DisplayDevice>,
     pub(crate) nvme: Option<&'a NvmeDevice>,
+    /// Additional fixed-MMIO endpoints, bounded by the board contract.
+    pub(crate) nvme_extra: [Option<(u64, &'a NvmeDevice)>; 3],
     pub(crate) tpm: Option<&'a TpmCrbHandle>,
     /// The xHCI controller (BAR0 of PCI 00:05.0); the firmware finds it by PCI enumeration.
     pub(crate) xhci: Option<&'a XhciDevice>,
@@ -207,10 +209,10 @@ pub(crate) struct FirmwareMmio<'a> {
     pub(crate) ecam: Option<&'a crate::pci_ecam::SharedPciEcam>,
 }
 
-/// The exact register windows of the devices a board has (at most one per device).
+/// The exact register windows of the devices a board has (up to four NVMe).
 #[derive(Default)]
 struct FirmwareWindows {
-    entries: [(u64, u64); 8],
+    entries: [(u64, u64); 11],
     len: usize,
 }
 
@@ -256,6 +258,10 @@ impl FirmwareMmio<'_> {
                 windows.len += 1;
             }
         }
+        for (base, _) in self.nvme_extra.into_iter().flatten() {
+            windows.entries[windows.len] = (base, NVME_MMIO_BYTES);
+            windows.len += 1;
+        }
         windows
     }
 
@@ -299,6 +305,17 @@ impl FirmwareMmio<'_> {
                 |access| nvme.read_mmio(access),
                 |access, value| nvme.write_mmio(access, value),
             );
+        }
+        for (base, nvme) in self.nvme_extra.into_iter().flatten() {
+            if (base..base + NVME_MMIO_BYTES).contains(&address.get()) {
+                return access_device_registers(
+                    "NVMe",
+                    address.get() - base,
+                    operation,
+                    |access| nvme.read_mmio(access),
+                    |access, value| nvme.write_mmio(access, value),
+                );
+            }
         }
         if let Some(ecam) = self.ecam
             && (crate::PCI_ECAM_DESCRIPTOR.base
