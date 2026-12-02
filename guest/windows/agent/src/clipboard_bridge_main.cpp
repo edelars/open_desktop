@@ -310,7 +310,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                 }
                 exit_code = status == 0 ? 0 : 1;
                 SetEvent(shared.stop);
-                // CancelIoEx completion drain can delay this join (ISSUE-731).
+                // The pipe worker retains unfinished I/O in quarantine before exiting.
                 WaitForSingleObject(worker, INFINITE);
                 CloseHandle(worker);
             }
