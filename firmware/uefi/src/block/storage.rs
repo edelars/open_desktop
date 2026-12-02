@@ -225,6 +225,7 @@ fn collect_partitions(
                 partition.start,
                 partition.end - partition.start + 1,
                 true,
+                storage.controller.namespace().read_only,
             );
         }
     }
@@ -454,7 +455,16 @@ pub unsafe fn install(handoff: &Handoff<'_>, system: *mut SystemTable) -> Status
         }
         let controller = unsafe { ptr::addr_of!((*storage).controller) };
         let endpoint = unsafe { ptr::addr_of_mut!((*storage).endpoint).cast::<Endpoint>() };
-        unsafe { Endpoint::init(endpoint, controller, 0, namespace.sectors, false) };
+        unsafe {
+            Endpoint::init(
+                endpoint,
+                controller,
+                0,
+                namespace.sectors,
+                false,
+                namespace.read_only,
+            )
+        };
         let partitions = match unsafe { discover_partitions(storage) } {
             Ok(parts) => parts,
             Err(error) => {
