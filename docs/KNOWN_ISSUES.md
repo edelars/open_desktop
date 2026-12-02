@@ -17,9 +17,9 @@
 
 - **Дата обнаружения:** 2026-12-02, independent review Windows service shell.
 - **Компонент:** `guest/windows/agent/src/service_main.cpp`; проверка S11-27.
-- **Статус:** открыта. `win32_event_log` подключён к службе после Sol/high re-review и strict MinGW-w64 cross-link; Windows runtime ещё не проверен.
+- **Статус:** открыта. `win32_event_log` подключён к службе, message resource встроен в PE, `install.ps1` содержит регистрацию Event Log source; код прошёл Sol/high review и strict MinGW-w64 cross-build. Windows runtime ещё не проверен.
 - **Основание и последствия:** служба теперь пишет metadata-only события в Windows Application Event Log и использует `OutputDebugStringW` при отказе записи. Порядок final log до `SERVICE_STOPPED` подтверждён ревью, но cross-build не доказывает сохраняемую запись или её чтение на гостевой Windows. Payload буфера обмена и содержимое файлов не выводятся.
-- **Следующий шаг:** зарегистрировать event source при установке службы и проверить запись/чтение журнала в госте, включая fallback при недоступном Event Log. Гостевая проверка отложена владельцем; после неё обновить [отчёт S11-27](reports/STAGE_11_REPORT.md#s11-27-гостевой-агент-windows) и статус проблемы.
+- **Следующий шаг:** выполнить установку с регистрацией event source и проверить запись/чтение журнала в госте, включая fallback при недоступном Event Log. Гостевая проверка отложена владельцем; после неё обновить [отчёт S11-27](reports/STAGE_11_REPORT.md#s11-27-гостевой-агент-windows) и статус проблемы.
 
 <a id="issue-723-s11-06-missing-bundle-delete"></a>
 ### ISSUE-723 — S11-06: выбранная строка не удаляется после внешнего исчезновения bundle
