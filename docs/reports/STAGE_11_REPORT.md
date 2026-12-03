@@ -1051,7 +1051,7 @@ Host-only тест `public_session_lifecycle_and_refusals` запускает н
 
 Последовательно, с `CARGO_BUILD_JOBS=1`, `RUSTFLAGS="-Ccodegen-units=1"`, `--offline -j 1` и для тестов `-- --test-threads=1`: `cargo check -p od-host --all-targets`, `cargo test -p od-host --lib public_session_lifecycle_and_refusals` (1/1), `cargo test -p od-host --lib product_session_worker::tests` (1/1), `cargo test -p od-host --lib product_session_registry::tests` (4/4), `cargo check -p od-host --lib` без test feature; `cargo fmt --all -- --check` прошли. Компилятор сообщил существующие предупреждения, linker — предупреждение о размере `__eh_frame`. Независимое Sol/high code review — PASS без P1/P2/P3.
 
-Это свидетельство только для обычной instruction boundary в host fixture; REP/IRQ boundary, сквозная гонка Swift→Rust и гостевые проверки не выполнялись и остаются открытыми. Бенчмарки не проводились; production path без test feature не менялся. [ISSUE-736](../KNOWN_ISSUES.md#issue-736) и S11-27 остаются открытыми.
+Эта отдельная ABI-проверка охватывает только обычную instruction boundary; сквозной Swift→Rust STOP/EOF проверен [позднее](#s11-27-swift-rust-in-flight-stop-eof). REP/IRQ boundary и гостевые проверки остаются открытыми. Бенчмарки не проводились; production path без test feature не менялся. [ISSUE-736](../KNOWN_ISSUES.md#issue-736) и S11-27 остаются открытыми.
 
 ### S11-27: ограничение fixture для partial REP STOP
 
