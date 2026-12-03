@@ -318,20 +318,29 @@ final class ControlV3Host {
             request: current.request, phase: phase, failure: failure).frame(requestID: 0))
     }
 
+    // nil denotes an ABI or host invariant failure, which remains fatal even after cancellation.
+    static func preparationFailureCode(_ error: Error) -> UInt32? {
+        switch error {
+        case ToolsCatalog.Failure.trustUnavailable: return 16
+        case ToolsCatalog.Failure.invalid, ToolsCatalog.Failure.pinMismatch,
+             ToolsBundleVerifier.Failure.security, ToolsBundleVerifier.Failure.layout,
+             ToolsBundleVerifier.Failure.invalidCatalog: return 17
+        case ToolsBundleVerifier.Failure.releaseUnavailable,
+             PreparedToolsMediaOwner.Failure.releaseUnavailable: return 18
+        case ToolsCatalog.Failure.invalidImage, PreparedToolsMediaOwner.Failure.prepare(3...8): return 19
+        case ToolsBundleVerifier.Failure.io, PreparedToolsMediaOwner.Failure.prepare(2): return 20
+        case PreparedToolsMediaOwner.Failure.abiVersion: return 8
+        case PreparedToolsMediaOwner.Failure.prepare(11): return 25
+        default: return nil
+        }
+    }
+
     private func collectPreparation(wait: Bool = false) throws {
         guard let result = wait ? tools.wait() : tools.takeResult(), var current = preparation else { return }
-        if case let .failure(error) = result {
-            switch error {
-            case ToolsCatalog.Failure.trustUnavailable,
-                 PreparedToolsMediaOwner.Failure.releaseUnavailable,
-                 PreparedToolsMediaOwner.Failure.abiVersion,
-                 PreparedToolsMediaOwner.Failure.prepare(2...8),
-                 PreparedToolsMediaOwner.Failure.prepare(11): break
-            default:
-                preparation = nil
-                try fatal(code: 30, outcome: 0, status: 6)
-                return
-            }
+        if case let .failure(error) = result, Self.preparationFailureCode(error) == nil {
+            preparation = nil
+            try fatal(code: 30, outcome: 0, status: 6)
+            return
         }
         if current.cancelled {
             if case let .success(token) = result { PreparedToolsMediaOwner.release(token) }
@@ -345,18 +354,8 @@ final class ControlV3Host {
             try toolsStatus(current, phase: 3)
         case let .failure(error):
             preparation = nil
-            let code: UInt32
-            switch error {
-            case ToolsCatalog.Failure.trustUnavailable: code = 16
-            case PreparedToolsMediaOwner.Failure.releaseUnavailable: code = 18
-            case PreparedToolsMediaOwner.Failure.abiVersion: code = 8
-            case PreparedToolsMediaOwner.Failure.prepare(2): code = 20
-            case PreparedToolsMediaOwner.Failure.prepare(3...8): code = 19
-            case PreparedToolsMediaOwner.Failure.prepare(11): code = 25
-            default:
-                try fatal(code: 30, outcome: 0, status: 6)
-                return
-            }
+            // The fatal case was handled before cancellation.
+            guard let code = Self.preparationFailureCode(error) else { preconditionFailure("unclassified preparation failure") }
             try toolsStatus(current, phase: 4, failure: code)
         }
     }

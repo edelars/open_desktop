@@ -26,25 +26,30 @@ struct ToolsCatalog: Codable, Equatable {
         "ODTOOLS/WINDOWS/X64/OpenDesktopGuestAgent.exe",
         "ODTOOLS/WINDOWS/X64/install.ps1",
     ]
-    enum Failure: Error { case invalid, pinMismatch, trustUnavailable }
+    enum Failure: Error { case invalid, invalidImage, pinMismatch, trustUnavailable }
+
+    static func validRelease(_ release: String) -> Bool {
+        !release.isEmpty && release.utf8.count <= 128 && release != "." && release != ".." &&
+            release.utf8.allSatisfy { (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || [45, 46, 95].contains($0) }
+    }
 
     static func parse(_ bytes: Data, pinnedDigest: [UInt8]) throws -> ToolsCatalog {
         guard !bytes.isEmpty, bytes.count <= maximumBytes, pinnedDigest.count == 32 else { throw Failure.invalid }
         guard Array(SHA256.hash(data: bytes)) == pinnedDigest else { throw Failure.pinMismatch }
-        let catalog = try JSONDecoder().decode(ToolsCatalog.self, from: bytes)
+        let catalog: ToolsCatalog
+        do { catalog = try JSONDecoder().decode(ToolsCatalog.self, from: bytes) }
+        catch { throw Failure.invalid }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         // Re-encoding enforces the builder's canonical representation, including no duplicate or unknown keys.
         var canonical = try encoder.encode(catalog)
         canonical.append(0x0a)
         guard canonical == bytes, catalog.version == 1, catalog.target == "windows-x64",
-              !catalog.release.isEmpty, catalog.release.utf8.count <= 128,
-              catalog.release != ".", catalog.release != "..",
-              catalog.release.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || [45, 46, 95].contains($0) }),
-              catalog.image.path == "tools.raw", catalog.image.size > 0,
-              catalog.image.size <= 128 * 1024 * 1024, catalog.image.size % 512 == 0,
+              validRelease(catalog.release), catalog.image.path == "tools.raw",
               validHash(catalog.image.sha256), catalog.files.map(\.path) == paths,
               catalog.files.allSatisfy({ validHash($0.sha256) }) else { throw Failure.invalid }
+        guard catalog.image.size >= 1024 * 1024, catalog.image.size <= 128 * 1024 * 1024,
+              catalog.image.size % 512 == 0 else { throw Failure.invalidImage }
         return catalog
     }
 

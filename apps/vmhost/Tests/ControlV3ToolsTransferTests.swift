@@ -6,6 +6,18 @@ import XCTest
 @testable import od_vmhost
 
 final class ControlV3ToolsTransferTests: XCTestCase {
+    func testPreparationFailureMapping() {
+        let cases: [(Error, UInt32?)] = [
+            (ToolsCatalog.Failure.trustUnavailable, 16), (ToolsCatalog.Failure.invalid, 17),
+            (ToolsCatalog.Failure.pinMismatch, 17), (ToolsCatalog.Failure.invalidImage, 19),
+            (ToolsBundleVerifier.Failure.security(-1), 17), (ToolsBundleVerifier.Failure.layout, 17),
+            (ToolsBundleVerifier.Failure.invalidCatalog, 17), (ToolsBundleVerifier.Failure.io, 20),
+            (ToolsBundleVerifier.Failure.releaseUnavailable, 18),
+            (PreparedToolsMediaOwner.Failure.prepare(2), 20), (PreparedToolsMediaOwner.Failure.prepare(8), 19),
+            (PreparedToolsMediaOwner.Failure.prepare(9), nil), (PreparedToolsMediaOwner.Failure.prepare(11), 25),
+        ]
+        for (error, expected) in cases { XCTAssertEqual(ControlV3Host.preparationFailureCode(error), expected) }
+    }
     func testReadyTransfersRealTokenAndStartReplayKeepsGeneration() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

@@ -60,7 +60,7 @@ final class PreparedToolsMediaOwner {
 
     private static func capture(_ releaseSelector: String) throws -> UInt64 {
         guard od_tools_media_abi_version() == vmhost_tools_media_abi_version_v1() else { throw Failure.abiVersion }
-        let candidate = try ToolsCatalogTrust.production()
+        let candidate = try ToolsCatalogTrust.production(release: releaseSelector)
         let catalog = candidate.catalog
         guard catalog.release == releaseSelector else { throw Failure.releaseUnavailable }
         var metadata = od_tools_media_metadata_v1()

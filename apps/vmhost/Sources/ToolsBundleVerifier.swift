@@ -20,7 +20,7 @@ final class AuthenticatedToolsCatalog {
 /// Production remains closed until the owner's identity and bundle mutation
 /// policy are reviewed and pinned in this source. No input can configure them.
 enum ToolsCatalogTrust {
-    static func production() throws -> AuthenticatedToolsCatalog {
+    static func production(release: String) throws -> AuthenticatedToolsCatalog {
         throw ToolsCatalog.Failure.trustUnavailable
     }
 }
@@ -28,8 +28,8 @@ enum ToolsCatalogTrust {
 // This implementation is intentionally unreachable from production until a
 // fixed owner identity and the concurrent bundle mutation policy are resolved.
 // In particular, callers cannot provide code requirements or a catalog digest.
-private enum ToolsBundleVerifier {
-    enum Failure: Error { case security(OSStatus), layout, io, invalidCatalog }
+enum ToolsBundleVerifier {
+    enum Failure: Error { case security(OSStatus), layout, io, invalidCatalog, releaseUnavailable }
 
     private static func requirement(_ source: String) throws -> SecRequirement {
         var value: SecRequirement?
@@ -65,8 +65,9 @@ private enum ToolsBundleVerifier {
 
     private static func readCatalog(_ fd: Int32) throws -> Data {
         var info = stat()
-        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
-              info.st_size > 0, info.st_size <= ToolsCatalog.maximumBytes else { throw Failure.io }
+        guard fstat(fd, &info) == 0 else { throw Failure.io }
+        guard (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_size > 0, info.st_size <= ToolsCatalog.maximumBytes else { throw Failure.invalidCatalog }
         var bytes = Data()
         var buffer = [UInt8](repeating: 0, count: 4096)
         while true {
@@ -76,7 +77,7 @@ private enum ToolsBundleVerifier {
                 throw Failure.io
             }
             if count == 0 { break }
-            guard bytes.count + count <= ToolsCatalog.maximumBytes else { throw Failure.io }
+            guard bytes.count + count <= ToolsCatalog.maximumBytes else { throw Failure.invalidCatalog }
             bytes.append(contentsOf: buffer.prefix(count))
         }
         return bytes
@@ -84,7 +85,7 @@ private enum ToolsBundleVerifier {
 
     // Requirements must eventually be source-pinned Developer ID requirements;
     // this private function is not an injection point for product callers.
-    private static func verify(helperRequirement: String, appRequirement: String?) throws -> AuthenticatedToolsCatalog {
+    private static func verify(release: String, helperRequirement: String, appRequirement: String?) throws -> AuthenticatedToolsCatalog {
         let helperPolicy = try requirement(helperRequirement)
         var current: SecCode?
         var status = SecCodeCopySelf(SecCSFlags(), &current)
@@ -122,22 +123,32 @@ private enum ToolsBundleVerifier {
         defer { close(resourcesFD) }
         let toolsFD = try openDirectory(resourcesFD, "GuestTools")
         defer { close(toolsFD) }
-        // Enumeration supplies candidate names only. Every actual read is made
-        // through the anchored directory descriptors and authenticated by pin.
-        let toolsPath = appPath + "/Contents/Resources/GuestTools"
-        let names = try FileManager.default.contentsOfDirectory(atPath: toolsPath)
-        guard names.count == 1, let release = names.first,
-              release != ".", release != "..", !release.contains("/") else { throw Failure.layout }
-        let releaseFD = try openDirectory(toolsFD, release)
+        return try openSelected(toolsFD: toolsFD, release: release, pin: pin)
+    }
+
+    private static func openSelected(toolsFD: Int32, release: String, pin: [UInt8]) throws -> AuthenticatedToolsCatalog {
+        guard ToolsCatalog.validRelease(release) else { throw Failure.releaseUnavailable }
+        let releaseFD = openat(toolsFD, release, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard releaseFD >= 0 else {
+            if errno == ENOENT { throw Failure.releaseUnavailable }
+            throw Failure.io
+        }
         defer { close(releaseFD) }
         let catalogFD = openat(releaseFD, "catalog.json", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard catalogFD >= 0 else { throw Failure.io }
         defer { close(catalogFD) }
         let bytes = try readCatalog(catalogFD)
         let catalog = try ToolsCatalog.parse(bytes, pinnedDigest: pin)
-        guard catalog.release == release else { throw Failure.invalidCatalog }
+        guard catalog.release == release else { throw Failure.releaseUnavailable }
         let rawFD = openat(releaseFD, catalog.image.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard rawFD >= 0 else { throw Failure.io }
         return AuthenticatedToolsCatalog(catalog: catalog, bytes: bytes, rawFD: rawFD)
     }
+
+    #if DEBUG
+    static func testReadCatalog(_ fd: Int32) throws -> Data { try readCatalog(fd) }
+    static func testOpenSelected(toolsFD: Int32, release: String, pin: [UInt8]) throws -> AuthenticatedToolsCatalog {
+        try openSelected(toolsFD: toolsFD, release: release, pin: pin)
+    }
+    #endif
 }
