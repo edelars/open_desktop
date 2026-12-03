@@ -24,3 +24,6 @@ sha2 = { version = "=0.11.1", default-features = false }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+od-machine = { path = "../../crates/od-machine" }

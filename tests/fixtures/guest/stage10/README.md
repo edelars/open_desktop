@@ -39,4 +39,14 @@
 
 Проверки: `python3 -m unittest tools/build/test_build_stage10_display_probe.py` (повторная генерация совпадает с файлами); `cargo test -p od-machine --offline --lib stage10_display_probe` (загрузчик на плате firmware сравнивает хеш кадра из `read_frame_into` и `expected_retired` с манифестом); `od-runner display-probe --image tests/fixtures/guest/stage10/display_probe_bars_64x48_seed0.img --frame-out FILE`.
 
+### Opt-in двухэкранный probe S10-15
+
+Опция `--second-screen` создаёт отдельный гостевой образ. Он сохраняет прежний bars-путь screen 0, затем сам пишет регистры screen 1 (`80×60`, формат BGRX8888), записывает seeded checker в framebuffer `0xF4000000`, подаёт doorbell и останавливается через `HLT`. Второй кадр не заполняется host loader-ом. Таблица bars остаётся по прежнему адресу; гостевой код переходит через её диапазон к screen-1 коду.
+
+| Файл | Команда генерации | Проверяемые кадры |
+|---|---|---|
+| `display_probe_bars_64x48_seed0_two_screen.img/.json` | `python3 tools/build/build_stage10_display_probe.py --pattern bars --width 64 --height 48 --seed 0 --second-screen --output-dir tests/fixtures/guest/stage10` | screen 0: bars 64×48 `a738f2f35ccf34d9bca698c40fcca5cc8ab4bda80b58004f6b42a71228a5a3e2`; screen 1: checker 80×60 `9d7970a72f5c37a0c4035d948b307dacd0b09763717aff81658bec7b0d0eccdb` |
+
+Loader-тест запускает образ на двухэкранной firmware board, проверяет обе активные mode/generation записи и сравнивает оба скопированных framebuffer побайтно со своими raw fixtures. Это headless guest-MMIO evidence; тест не запускает AppKit окна, драйвер ОС или гостевую ОС.
+
 Сравнение кадра с эталоном: `python3 tests/system/display_compare.py EXPECTED ACTUAL --width 64 --height 48 [--tolerance N]`.

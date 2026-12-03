@@ -15,9 +15,7 @@ use crate::{
     device_path::{DEVICE_PATH_PROTOCOL_GUID, END_PATH_BYTES, memory_mapped_node},
     handoff::Handoff,
     mem::map::MemoryType,
-    nvme::driver::{
-        BLOCK_BYTES, Controller, Location, NAMESPACE_ID, REGISTERS_BASE, REGISTERS_BYTES,
-    },
+    nvme::driver::{BLOCK_BYTES, Controller, Location, NAMESPACE_ID},
     uefi::{
         guid::Guid,
         status::Status,
@@ -61,18 +59,27 @@ const PARTITION_PATH: usize = PREFIX_MAX + 16 + 42 + 4;
 /// compressed `0x0A0341D0`), UID 0.
 const PCI_ROOT_NODE: [u8; 12] = [2, 1, 12, 0, 0xd0, 0x41, 0x03, 0x0a, 0, 0, 0, 0];
 
-struct Pool(*mut c_void);
+struct Pool(*mut c_void, #[cfg(test)] Option<unsafe fn(*mut c_void)>);
 
 impl Pool {
     fn allocate(bytes: usize) -> Result<Self, Status> {
         let mut pointer = ptr::null_mut();
         check(unsafe { allocate_pool(MemoryType::BOOT_SERVICES_DATA, bytes, &mut pointer) })?;
-        Ok(Self(pointer))
+        Ok(Self(
+            pointer,
+            #[cfg(test)]
+            None,
+        ))
     }
 }
 
 impl Drop for Pool {
     fn drop(&mut self) {
+        #[cfg(test)]
+        if let Some(drop_allocation) = self.1 {
+            unsafe { drop_allocation(self.0) };
+            return;
+        }
         unsafe { free_pool(self.0) };
     }
 }
@@ -120,11 +127,8 @@ fn check(status: Status) -> Result<(), Status> {
 fn controller_prefix(location: Location) -> ([u8; PREFIX_MAX], usize) {
     let mut prefix = [0; PREFIX_MAX];
     match location {
-        Location::Fixed => {
-            prefix.copy_from_slice(&memory_mapped_node(
-                REGISTERS_BASE,
-                REGISTERS_BASE + REGISTERS_BYTES - 1,
-            ));
+        Location::Fixed { base, length } => {
+            prefix.copy_from_slice(&memory_mapped_node(base, base + length - 1));
             (prefix, PREFIX_MAX)
         }
         Location::Pci { device } => {
@@ -225,6 +229,7 @@ fn collect_partitions(
                 partition.start,
                 partition.end - partition.start + 1,
                 true,
+                storage.controller.namespace().read_only,
             );
         }
     }
@@ -423,11 +428,200 @@ unsafe extern "efiapi" fn exit_boot_services(_: Event, controller: *mut c_void) 
     unsafe { &*controller.cast::<Controller>() }.quiesce();
 }
 
+// Attempt every withdrawal even if an earlier one fails. A false result means that an event or
+// interface can still refer to the controller's storage, so its allocations must stay live.
+fn withdraw(
+    close_event: impl FnOnce() -> bool,
+    partitions: impl DoubleEndedIterator<Item = *mut PartitionStorage>,
+    mut uninstall_partition: impl FnMut(*mut PartitionStorage) -> bool,
+    uninstall_namespace: impl FnOnce() -> bool,
+    uninstall_controller: impl FnOnce() -> bool,
+) -> bool {
+    let mut unbound = close_event();
+    for item in partitions.rev() {
+        unbound &= uninstall_partition(item);
+    }
+    unbound &= uninstall_namespace();
+    unbound &= uninstall_controller();
+    unbound
+}
+
+// Keep the adapter local to storage: the production implementation still makes the same EFI
+// batch calls, while host tests can observe their fixed-arity semantic equivalent.
+trait StorageServices {
+    unsafe fn create_event(&self, controller: *mut Controller, event: *mut Event) -> Status;
+    unsafe fn close_event(&self, event: Event) -> bool;
+    unsafe fn install_controller(
+        &self,
+        path: *const c_void,
+        handle: *mut Handle,
+    ) -> Result<(), Status>;
+    unsafe fn uninstall_controller(&self, path: *const c_void, handle: Handle) -> bool;
+    unsafe fn install_endpoint(
+        &self,
+        bindings: &EndpointBindings,
+        handle: *mut Handle,
+    ) -> Result<(), Status>;
+    unsafe fn uninstall_endpoint(&self, bindings: &EndpointBindings, handle: Handle) -> bool;
+}
+
+struct FirmwareServices<'a>(&'a BootServices);
+
+impl StorageServices for FirmwareServices<'_> {
+    unsafe fn create_event(&self, controller: *mut Controller, event: *mut Event) -> Status {
+        if self.0.install_multiple_protocol_interfaces.is_none() {
+            return Status::UNSUPPORTED;
+        }
+        unsafe {
+            (self.0.create_event)(
+                EVT_SIGNAL_EXIT_BOOT_SERVICES,
+                TPL_NOTIFY,
+                Some(exit_boot_services),
+                controller.cast(),
+                event,
+            )
+        }
+    }
+    unsafe fn close_event(&self, event: Event) -> bool {
+        unsafe { (self.0.close_event)(event) == Status::SUCCESS }
+    }
+    unsafe fn install_controller(
+        &self,
+        path: *const c_void,
+        handle: *mut Handle,
+    ) -> Result<(), Status> {
+        let install = self
+            .0
+            .install_multiple_protocol_interfaces
+            .ok_or(Status::UNSUPPORTED)?;
+        check(unsafe {
+            install(
+                handle,
+                &DEVICE_PATH_PROTOCOL_GUID as *const Guid,
+                path,
+                ptr::null::<Guid>(),
+            )
+        })
+    }
+    unsafe fn uninstall_controller(&self, path: *const c_void, handle: Handle) -> bool {
+        handle.is_null()
+            || self
+                .0
+                .uninstall_multiple_protocol_interfaces
+                .is_some_and(|uninstall| unsafe {
+                    uninstall(
+                        handle,
+                        &DEVICE_PATH_PROTOCOL_GUID as *const Guid,
+                        path,
+                        ptr::null::<Guid>(),
+                    ) == Status::SUCCESS
+                })
+    }
+    unsafe fn install_endpoint(
+        &self,
+        bindings: &EndpointBindings,
+        handle: *mut Handle,
+    ) -> Result<(), Status> {
+        unsafe { bindings.install(self.0, handle) }
+    }
+    unsafe fn uninstall_endpoint(&self, bindings: &EndpointBindings, handle: Handle) -> bool {
+        unsafe { bindings.uninstall(self.0, handle) }
+    }
+}
+
+/// Publish one prepared controller and return whether all references were withdrawn after failure.
+/// The caller owns the allocations and decides whether they may be released.
+unsafe fn publish_storage(
+    services: &impl StorageServices,
+    storage: *mut NamespaceStorage,
+    partitions: Option<&Partitions>,
+) -> (Result<(), Status>, bool) {
+    let controller = unsafe { ptr::addr_of_mut!((*storage).controller) };
+    let endpoint = unsafe { ptr::addr_of_mut!((*storage).endpoint).cast::<Endpoint>() };
+    let namespace = EndpointBindings {
+        path: unsafe { ptr::addr_of!((*storage).namespace_path).cast() },
+        endpoint,
+        info: ptr::null(),
+    };
+    let path = unsafe { ptr::addr_of!((*storage).controller_path).cast::<c_void>() };
+    let mut event = ptr::null_mut();
+    let publish = (|| {
+        check(unsafe { services.create_event(controller, &mut event) })?;
+        unsafe {
+            services.install_controller(path, ptr::addr_of_mut!((*storage).controller_handle))
+        }?;
+        unsafe {
+            services.install_endpoint(&namespace, ptr::addr_of_mut!((*storage).namespace_handle))
+        }?;
+        if let Some(parts) = partitions {
+            for item in parts.records() {
+                unsafe {
+                    services.install_endpoint(
+                        &partition_bindings(item),
+                        ptr::addr_of_mut!((*item).handle),
+                    )
+                }?;
+            }
+        }
+        Ok(())
+    })();
+    let unbound = if publish.is_err() {
+        withdraw(
+            || event.is_null() || unsafe { services.close_event(event) },
+            partitions.iter().flat_map(|parts| parts.records()),
+            |item| unsafe {
+                services.uninstall_endpoint(&partition_bindings(item), (*item).handle)
+            },
+            || unsafe { services.uninstall_endpoint(&namespace, (*storage).namespace_handle) },
+            || unsafe { services.uninstall_controller(path, (*storage).controller_handle) },
+        )
+    } else {
+        false
+    };
+    (publish, unbound)
+}
+
+// Own both pools across publication: retain both if any callback or protocol remains.
+unsafe fn publish_owned(
+    services: &impl StorageServices,
+    pool: Pool,
+    partitions: Option<Partitions>,
+    release_controller: impl FnOnce(*mut Controller),
+) -> Result<(), Status> {
+    let storage = pool.0.cast::<NamespaceStorage>();
+    let controller = unsafe { ptr::addr_of_mut!((*storage).controller) };
+    let (publish, unbound) = unsafe { publish_storage(services, storage, partitions.as_ref()) };
+    if publish.is_err() {
+        if unbound {
+            release_controller(controller);
+            return publish;
+        }
+        unsafe { &*controller }.quiesce();
+    }
+    core::mem::forget(pool);
+    core::mem::forget(partitions);
+    publish
+}
+
 /// # Safety
 /// Called once during BSP startup with live Boot Services and the board's identity map.
 pub unsafe fn install(handoff: &Handoff<'_>, system: *mut SystemTable) -> Status {
-    let result = (|| {
-        let Some(controller) = (unsafe { Controller::discover(handoff) })? else {
+    let (_, count) = handoff.device_entries();
+    for index in 0..count {
+        if let Err(error) = unsafe { install_one(handoff, system, index) } {
+            return error;
+        }
+    }
+    Status::SUCCESS
+}
+
+unsafe fn install_one(
+    handoff: &Handoff<'_>,
+    system: *mut SystemTable,
+    index: usize,
+) -> Result<(), Status> {
+    (|| {
+        let Some(controller) = (unsafe { Controller::discover(handoff, index) })? else {
             return Ok(());
         };
         let pool = match Pool::allocate(size_of::<NamespaceStorage>()) {
@@ -454,7 +648,16 @@ pub unsafe fn install(handoff: &Handoff<'_>, system: *mut SystemTable) -> Status
         }
         let controller = unsafe { ptr::addr_of!((*storage).controller) };
         let endpoint = unsafe { ptr::addr_of_mut!((*storage).endpoint).cast::<Endpoint>() };
-        unsafe { Endpoint::init(endpoint, controller, 0, namespace.sectors, false) };
+        unsafe {
+            Endpoint::init(
+                endpoint,
+                controller,
+                0,
+                namespace.sectors,
+                false,
+                namespace.read_only,
+            )
+        };
         let partitions = match unsafe { discover_partitions(storage) } {
             Ok(parts) => parts,
             Err(error) => {
@@ -463,81 +666,535 @@ pub unsafe fn install(handoff: &Handoff<'_>, system: *mut SystemTable) -> Status
             }
         };
         let boot = unsafe { &*(*system).boot_services };
-        let mut event = ptr::null_mut();
-        let namespace = EndpointBindings {
-            path: unsafe { ptr::addr_of!((*storage).namespace_path).cast() },
-            endpoint,
-            info: ptr::null(),
-        };
-        let path = unsafe { ptr::addr_of!((*storage).controller_path).cast::<c_void>() };
-        let end = ptr::null::<Guid>();
-        let publish = (|| {
-            let multiple = boot
-                .install_multiple_protocol_interfaces
-                .ok_or(Status::UNSUPPORTED)?;
-            check(unsafe {
-                (boot.create_event)(
-                    EVT_SIGNAL_EXIT_BOOT_SERVICES,
-                    TPL_NOTIFY,
-                    Some(exit_boot_services),
-                    controller.cast_mut().cast(),
-                    &mut event,
-                )
-            })?;
-            check(unsafe {
-                multiple(
-                    ptr::addr_of_mut!((*storage).controller_handle),
-                    &DEVICE_PATH_PROTOCOL_GUID as *const Guid,
-                    path,
-                    end,
-                )
-            })?;
-            unsafe { namespace.install(boot, ptr::addr_of_mut!((*storage).namespace_handle)) }?;
-            if let Some(parts) = &partitions {
-                for item in parts.records() {
-                    unsafe {
-                        partition_bindings(item).install(boot, ptr::addr_of_mut!((*item).handle))
-                    }?;
-                }
-            }
-            Ok(())
-        })();
-        if publish.is_err() {
-            let mut unbound =
-                event.is_null() || unsafe { (boot.close_event)(event) } == Status::SUCCESS;
-            if let Some(parts) = &partitions {
-                for item in parts.records().rev() {
-                    unbound &= unsafe { partition_bindings(item).uninstall(boot, (*item).handle) };
-                }
-            }
-            unbound &= unsafe { namespace.uninstall(boot, (*storage).namespace_handle) };
-            let handle = unsafe { (*storage).controller_handle };
-            if !handle.is_null() {
-                unbound &=
-                    boot.uninstall_multiple_protocol_interfaces
-                        .is_some_and(|uninstall| unsafe {
-                            uninstall(handle, &DEVICE_PATH_PROTOCOL_GUID as *const Guid, path, end)
-                                == Status::SUCCESS
-                        });
-            }
-            if unbound {
-                unsafe { controller.read().release() };
-                return publish;
-            }
-            // A callback may still hold a published interface. The driver is stopped and its
-            // allocations retain their BootServicesData lifetime when rollback cannot withdraw it.
-            unsafe { &*controller }.quiesce();
+        unsafe {
+            publish_owned(&FirmwareServices(boot), pool, partitions, |controller| {
+                controller.read().release();
+            })
         }
-        core::mem::forget(pool);
-        core::mem::forget(partitions);
-        publish
-    })();
-    result.err().unwrap_or(Status::SUCCESS)
+    })()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use core::{cell::RefCell, mem::ManuallyDrop};
+
+    #[derive(Default)]
+    struct FakeServices {
+        state: RefCell<FakeState>,
+    }
+
+    #[derive(Default)]
+    struct FakeState {
+        next: usize,
+        calls: usize,
+        fail_install: Option<usize>,
+        fail_create: bool,
+        fail_close: bool,
+        fail_uninstall: Option<usize>,
+        withdrawals: usize,
+        events: Vec<(usize, *mut Controller)>,
+        // A handle owns all of the GUID/interface pairs of one atomic batch.
+        handles: Vec<(usize, Vec<(Guid, *const c_void)>)>,
+    }
+
+    impl FakeServices {
+        fn install(
+            &self,
+            handle: *mut Handle,
+            pairs: Vec<(Guid, *const c_void)>,
+        ) -> Result<(), Status> {
+            let mut state = self.state.borrow_mut();
+            state.calls += 1;
+            if state.fail_install == Some(state.calls) {
+                return Err(Status::DEVICE_ERROR);
+            }
+            state.next += 1;
+            let id = state.next;
+            unsafe { *handle = ptr::without_provenance_mut(id) };
+            state.handles.push((id, pairs));
+            Ok(())
+        }
+        fn uninstall(&self, handle: Handle) -> bool {
+            if handle.is_null() {
+                return true;
+            }
+            let mut state = self.state.borrow_mut();
+            state.withdrawals += 1;
+            if state.fail_uninstall == Some(state.withdrawals) {
+                return false;
+            }
+            let id = handle.addr();
+            let index = state
+                .handles
+                .iter()
+                .position(|(key, _)| *key == id)
+                .unwrap();
+            state.handles.remove(index);
+            true
+        }
+    }
+
+    impl StorageServices for FakeServices {
+        unsafe fn create_event(&self, controller: *mut Controller, event: *mut Event) -> Status {
+            let mut state = self.state.borrow_mut();
+            if state.fail_create {
+                return Status::OUT_OF_RESOURCES;
+            }
+            state.next += 1;
+            let id = state.next;
+            state.events.push((id, controller));
+            unsafe { *event = ptr::without_provenance_mut(id) };
+            Status::SUCCESS
+        }
+        unsafe fn close_event(&self, event: Event) -> bool {
+            let mut state = self.state.borrow_mut();
+            if state.fail_close {
+                return false;
+            }
+            let i = state
+                .events
+                .iter()
+                .position(|(id, _)| *id == event.addr())
+                .unwrap();
+            state.events.remove(i);
+            true
+        }
+        unsafe fn install_controller(
+            &self,
+            path: *const c_void,
+            handle: *mut Handle,
+        ) -> Result<(), Status> {
+            self.install(handle, vec![(DEVICE_PATH_PROTOCOL_GUID, path)])
+        }
+        unsafe fn uninstall_controller(&self, _: *const c_void, handle: Handle) -> bool {
+            self.uninstall(handle)
+        }
+        unsafe fn install_endpoint(
+            &self,
+            bindings: &EndpointBindings,
+            handle: *mut Handle,
+        ) -> Result<(), Status> {
+            let mut pairs = vec![
+                (DEVICE_PATH_PROTOCOL_GUID, bindings.path.cast()),
+                (BLOCK_IO_PROTOCOL_GUID, unsafe {
+                    ptr::addr_of!((*bindings.endpoint).block).cast()
+                }),
+                (DISK_IO_PROTOCOL_GUID, unsafe {
+                    ptr::addr_of!((*bindings.endpoint).disk).cast()
+                }),
+            ];
+            if !bindings.info.is_null() {
+                pairs.push((PARTITION_INFO_PROTOCOL_GUID, bindings.info.cast()));
+                let marker = unsafe { bindings.type_marker() };
+                if !marker.is_null() {
+                    pairs.push((unsafe { *marker }, ptr::null()));
+                }
+            }
+            self.install(handle, pairs)
+        }
+        unsafe fn uninstall_endpoint(&self, _: &EndpointBindings, handle: Handle) -> bool {
+            self.uninstall(handle)
+        }
+    }
+
+    struct Prepared {
+        // Stable addresses even if the fixture itself moves.
+        registers: Box<[u32; 16]>,
+        storage: Box<NamespaceStorage>,
+        partition: Box<PartitionStorage>,
+    }
+
+    impl Prepared {
+        fn new(device: u8) -> Self {
+            let mut registers = Box::new([0; 16]);
+            let controller =
+                Controller::test_inert(&mut registers, Location::Pci { device }, u64::from(device));
+            let (controller_path, namespace_path, namespace_nodes) =
+                device_paths(controller.location(), controller.namespace().eui);
+            let mut storage = Box::new(NamespaceStorage {
+                controller,
+                endpoint: MaybeUninit::uninit(),
+                controller_path,
+                namespace_path,
+                namespace_nodes,
+                controller_handle: ptr::null_mut(),
+                namespace_handle: ptr::null_mut(),
+            });
+            let controller = ptr::addr_of!(storage.controller);
+            unsafe {
+                Endpoint::init(
+                    storage.endpoint.as_mut_ptr(),
+                    controller,
+                    0,
+                    8192,
+                    false,
+                    false,
+                )
+            };
+            let part = partition();
+            let mut partition = Box::new(PartitionStorage {
+                endpoint: MaybeUninit::uninit(),
+                info: PartitionInfo {
+                    revision: 0x10000,
+                    partition_type: 2,
+                    system: 0,
+                    reserved: [0; 7],
+                    partition: part,
+                },
+                path: partition_path(&storage.namespace_path, namespace_nodes, 1, part),
+                handle: ptr::null_mut(),
+            });
+            unsafe {
+                Endpoint::init(
+                    partition.endpoint.as_mut_ptr(),
+                    controller,
+                    part.start,
+                    part.end - part.start + 1,
+                    true,
+                    false,
+                )
+            };
+            Self {
+                registers,
+                storage,
+                partition,
+            }
+        }
+        fn publish(&mut self, services: &FakeServices) -> (Result<(), Status>, bool) {
+            // Pool is borrowed here, so its firmware allocator destructor must not run.
+            let parts = ManuallyDrop::new(Partitions {
+                pool: Pool((&mut *self.partition as *mut PartitionStorage).cast(), None),
+                count: 1,
+            });
+            unsafe { publish_storage(services, &mut *self.storage, Some(&parts)) }
+        }
+    }
+
+    std::thread_local! {
+        static FREED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    }
+
+    unsafe fn drop_test_box<T>(pointer: *mut c_void) {
+        FREED.with(|freed| freed.borrow_mut().push(pointer.addr()));
+        unsafe { drop(Box::from_raw(pointer.cast::<T>())) };
+    }
+
+    fn owned_box<T>(value: Box<T>) -> Pool {
+        Pool(Box::into_raw(value).cast(), Some(drop_test_box::<T>))
+    }
+
+    #[test]
+    fn owned_pools_follow_publication_rollback_lifetimes() {
+        // The fourth install fails after the first partition has been published.
+        // Exercise each surviving kind of reference, including a partition endpoint.
+        for failure in [0, 1, 2, 3, 4] {
+            FREED.with(|freed| freed.borrow_mut().clear());
+            let services = FakeServices::default();
+            let mut earlier = Vec::new();
+            for device in [4, 8] {
+                let mut prepared = Prepared::new(device);
+                assert_eq!(prepared.publish(&services).0, Ok(()));
+                earlier.push(prepared);
+            }
+            let Prepared {
+                registers,
+                storage,
+                partition,
+            } = Prepared::new(9);
+            let controller = ptr::addr_of!(storage.controller);
+            let part = partition.info.partition;
+            let second = PartitionStorage {
+                endpoint: MaybeUninit::uninit(),
+                info: PartitionInfo {
+                    revision: 0x10000,
+                    partition_type: 2,
+                    system: 0,
+                    reserved: [0; 7],
+                    partition: part,
+                },
+                path: partition_path(&storage.namespace_path, storage.namespace_nodes, 2, part),
+                handle: ptr::null_mut(),
+            };
+            let pool = owned_box(storage);
+            let parts = Partitions {
+                pool: owned_box(Box::new([*partition, second])),
+                count: 2,
+            };
+            let storage_ptr = pool.0;
+            let parts_ptr = parts.pool.0;
+            let storage_addr = storage_ptr.addr();
+            let parts_addr = parts_ptr.addr();
+            for item in parts.records() {
+                unsafe {
+                    Endpoint::init(
+                        (*item).endpoint.as_mut_ptr(),
+                        controller,
+                        part.start,
+                        part.end - part.start + 1,
+                        true,
+                        false,
+                    )
+                };
+            }
+            let earlier_handles = services.state.borrow().handles.clone();
+            let earlier_events = services.state.borrow().events.clone();
+            {
+                let mut state = services.state.borrow_mut();
+                state.fail_install = Some(10);
+                state.fail_close = failure == 1;
+                state.fail_uninstall = match failure {
+                    2 => Some(1),
+                    3 => Some(2),
+                    4 => Some(3),
+                    _ => None,
+                };
+            }
+            let released = RefCell::new(0);
+            let result = unsafe {
+                publish_owned(&services, pool, Some(parts), |controller| {
+                    *released.borrow_mut() += 1;
+                    (&*controller).quiesce();
+                })
+            };
+            assert_eq!(result, Err(Status::DEVICE_ERROR));
+            assert_eq!(*released.borrow(), usize::from(failure == 0));
+            assert_eq!(registers[0x14 / 4], 0);
+            let state = services.state.borrow();
+            assert_eq!(state.withdrawals, 3);
+            assert_eq!(state.handles.len(), 6 + usize::from(failure >= 2));
+            assert_eq!(state.events.len(), 2 + usize::from(failure == 1));
+            assert_eq!(&state.handles[..6], &earlier_handles);
+            assert_eq!(&state.events[..2], &earlier_events);
+            FREED.with(|freed| {
+                let freed = freed.borrow();
+                assert_eq!(
+                    freed.iter().filter(|&&p| p == storage_addr).count(),
+                    usize::from(failure == 0)
+                );
+                assert_eq!(
+                    freed.iter().filter(|&&p| p == parts_addr).count(),
+                    usize::from(failure == 0)
+                );
+            });
+            if failure != 0 {
+                // Every surviving interface and callback must point into a live owned pool.
+                for (_, pairs) in &state.handles[6..] {
+                    for (guid, pointer) in pairs {
+                        if !pointer.is_null() {
+                            let address = pointer.addr();
+                            assert!(
+                                (storage_addr..storage_addr + size_of::<NamespaceStorage>())
+                                    .contains(&address)
+                                    || (parts_addr
+                                        ..parts_addr + size_of::<[PartitionStorage; 2]>())
+                                        .contains(&address)
+                            );
+                            if *guid == BLOCK_IO_PROTOCOL_GUID {
+                                let block =
+                                    unsafe { &*pointer.cast::<super::super::block_io::BlockIo>() };
+                                let media = block.media.addr();
+                                assert!(
+                                    (storage_addr..storage_addr + size_of::<NamespaceStorage>())
+                                        .contains(&media)
+                                        || (parts_addr
+                                            ..parts_addr + size_of::<[PartitionStorage; 2]>())
+                                            .contains(&media)
+                                );
+                                assert_eq!(
+                                    unsafe { (*block.media).block_size },
+                                    BLOCK_BYTES as u32
+                                );
+                            }
+                        }
+                    }
+                }
+                if failure == 1 {
+                    assert_eq!(state.events[2].1, controller.cast_mut());
+                }
+                drop(state);
+                // Simulate the firmware references disappearing before fixture cleanup.
+                services.state.borrow_mut().handles.truncate(6);
+                services.state.borrow_mut().events.truncate(2);
+                drop(Pool(storage_ptr, Some(drop_test_box::<NamespaceStorage>)));
+                drop(Pool(
+                    parts_ptr,
+                    Some(drop_test_box::<[PartitionStorage; 2]>),
+                ));
+                FREED.with(|freed| {
+                    let freed = freed.borrow();
+                    assert_eq!(freed.iter().filter(|&&p| p == storage_addr).count(), 1);
+                    assert_eq!(freed.iter().filter(|&&p| p == parts_addr).count(), 1);
+                });
+            } else {
+                drop(state);
+            }
+            let mut state = services.state.borrow_mut();
+            state.handles.clear();
+            state.events.clear();
+        }
+    }
+
+    #[test]
+    fn three_prepared_controllers_publish_distinct_bindings_and_quiesce_on_ebs() {
+        let services = FakeServices::default();
+        let mut devices: Vec<_> = [4, 8, 9].into_iter().map(Prepared::new).collect();
+        for device in &mut devices {
+            assert_eq!(device.publish(&services).0, Ok(()));
+        }
+        let state = services.state.borrow();
+        assert_eq!(state.handles.len(), 9);
+        assert_eq!(state.events.len(), 3);
+        for (i, device) in devices.iter().enumerate() {
+            let handles = &state.handles[i * 3..i * 3 + 3];
+            assert_eq!(
+                handles.iter().map(|(_, p)| p.len()).collect::<Vec<_>>(),
+                [1, 3, 5]
+            );
+            assert_eq!(
+                handles[0].1[0].1,
+                device.storage.controller_path.as_ptr().cast()
+            );
+            assert_eq!(
+                handles[1].1[0].1,
+                device.storage.namespace_path.as_ptr().cast()
+            );
+            assert_eq!(handles[2].1[0].1, device.partition.path.as_ptr().cast());
+            assert_eq!(handles[1].1[1].0, BLOCK_IO_PROTOCOL_GUID);
+            assert_eq!(handles[2].1[3].0, PARTITION_INFO_PROTOCOL_GUID);
+            assert_eq!(
+                state.events[i].1,
+                ptr::addr_of!(device.storage.controller).cast_mut()
+            );
+            unsafe {
+                exit_boot_services(
+                    ptr::without_provenance_mut(state.events[i].0),
+                    state.events[i].1.cast(),
+                )
+            };
+            assert_eq!(device.registers[0x14 / 4], 0);
+        }
+        assert_ne!(
+            devices[0].storage.controller_path,
+            devices[1].storage.controller_path
+        );
+        assert_ne!(
+            devices[1].storage.namespace_path,
+            devices[2].storage.namespace_path
+        );
+        assert_ne!(devices[0].partition.path, devices[2].partition.path);
+    }
+
+    #[test]
+    fn third_publication_failure_withdraws_only_that_controller_and_attempts_all_handles() {
+        for failure in [None, Some(1), Some(2)] {
+            let services = FakeServices::default();
+            let mut devices: Vec<_> = [4, 8, 9].into_iter().map(Prepared::new).collect();
+            assert_eq!(devices[0].publish(&services).0, Ok(()));
+            assert_eq!(devices[1].publish(&services).0, Ok(()));
+            let (earlier_handles, earlier_events) = {
+                let mut s = services.state.borrow_mut();
+                let snapshot = (s.handles.clone(), s.events.clone());
+                s.fail_install = Some(9);
+                s.fail_uninstall = failure;
+                snapshot
+            };
+            let (result, unbound) = devices[2].publish(&services);
+            assert_eq!(result, Err(Status::DEVICE_ERROR));
+            assert_eq!(unbound, failure.is_none());
+            let s = services.state.borrow();
+            assert_eq!(s.withdrawals, 2);
+            assert_eq!(s.handles.len(), 6 + usize::from(failure.is_some()));
+            assert_eq!(&s.handles[..6], &earlier_handles);
+            assert_eq!(s.events, earlier_events);
+            if let Some(withdrawal) = failure {
+                let remaining = if withdrawal == 1 {
+                    devices[2].storage.namespace_handle
+                } else {
+                    devices[2].storage.controller_handle
+                };
+                assert_eq!(s.handles[6].0, remaining.addr());
+            }
+        }
+        let services = FakeServices::default();
+        services.state.borrow_mut().fail_create = true;
+        assert_eq!(
+            Prepared::new(4).publish(&services),
+            (Err(Status::OUT_OF_RESOURCES), true)
+        );
+        let services = FakeServices::default();
+        {
+            let mut s = services.state.borrow_mut();
+            s.fail_install = Some(3);
+            s.fail_close = true;
+        }
+        assert_eq!(
+            Prepared::new(4).publish(&services),
+            (Err(Status::DEVICE_ERROR), false)
+        );
+        let s = services.state.borrow();
+        assert_eq!(s.withdrawals, 2);
+        assert_eq!(s.events.len(), 1);
+    }
+
+    #[test]
+    fn withdrawal_runs_in_reverse_order_and_reports_every_failure() {
+        use core::cell::RefCell;
+
+        // These stand for opaque records: the withdrawal helper only forwards their addresses.
+        let mut records = [0u8; 3];
+        let pointers: Vec<*mut PartitionStorage> = records
+            .iter_mut()
+            .map(|record| (record as *mut u8).cast())
+            .collect();
+        for failure in 0..=6 {
+            let calls = RefCell::new(Vec::new());
+            let call = |number| {
+                calls.borrow_mut().push(number);
+                number != failure
+            };
+            let unbound = withdraw(
+                || call(1),
+                pointers.iter().copied(),
+                |pointer| {
+                    let index = pointers.iter().position(|item| *item == pointer).unwrap();
+                    call(4 - index)
+                },
+                || call(5),
+                || call(6),
+            );
+            assert_eq!(*calls.borrow(), [1, 2, 3, 4, 5, 6]);
+            assert_eq!(unbound, failure == 0);
+        }
+    }
+
+    #[test]
+    fn three_fixed_and_pci_controllers_have_distinct_paths() {
+        let fixed = [0xfc00_1000, 0xfc04_0000, 0xfc04_4000];
+        let mut paths = Vec::new();
+        for base in fixed {
+            let (controller, namespace, _) = device_paths(
+                Location::Fixed {
+                    base,
+                    length: 0x2000,
+                },
+                0,
+            );
+            assert_eq!(&controller[8..16], &base.to_le_bytes());
+            paths.push((controller, namespace));
+        }
+        for device in [4, 8, 9] {
+            let (controller, namespace, _) = device_paths(Location::Pci { device }, 0);
+            paths.push((controller, namespace));
+        }
+        for i in 0..paths.len() {
+            for j in i + 1..paths.len() {
+                assert_ne!(paths[i].0, paths[j].0);
+                assert_ne!(paths[i].1, paths[j].1);
+            }
+        }
+    }
 
     /// S7-32: the PCI controller's paths, byte by byte from UEFI 2.11 §10.3: ACPI node (type 2,
     /// subtype 1, length 12, HID 0x0A0341D0 = PNP0A03, UID 0), PCI node (type 1, subtype 1, length
@@ -608,7 +1265,13 @@ mod tests {
     /// 11, start 0xFC001000, end 0xFC002FFF) and the old layout of the partition path.
     #[test]
     fn the_fixed_controller_paths_keep_the_memory_mapped_node() {
-        let (controller, namespace, nodes) = device_paths(Location::Fixed, 0);
+        let (controller, namespace, nodes) = device_paths(
+            Location::Fixed {
+                base: crate::nvme::driver::REGISTERS_BASE,
+                length: crate::nvme::driver::REGISTERS_BYTES,
+            },
+            0,
+        );
         let mut mmio = vec![0x01, 0x03, 0x18, 0x00, 11, 0, 0, 0];
         mmio.extend_from_slice(&0xfc00_1000u64.to_le_bytes());
         mmio.extend_from_slice(&0xfc00_2fffu64.to_le_bytes());

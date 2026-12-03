@@ -220,7 +220,11 @@ pub fn parse(data: &[u8]) -> Parsed {
             return formerr;
         };
         at = record.end;
-        if index >= ancount + nscount && record.rtype == TYPE_OPT {
+        if record.rtype == TYPE_OPT {
+            // RFC 6891 defines OPT only in the additional section.
+            if index < ancount + nscount {
+                return formerr;
+            }
             // RFC 6891, section 6.1.2: the name of an OPT record is the root.
             if !record.root_name {
                 return formerr;
@@ -628,6 +632,23 @@ impl DnsService {
     /// A result for a slot that no longer exists (timeout, reset) is dropped. Never blocks.
     pub fn poll(&mut self, now: Instant) -> Vec<Completed> {
         let mut completed = Vec::new();
+        for index in 0..MAX_SLOTS {
+            if self.slots[index]
+                .as_ref()
+                .is_some_and(|p| now >= p.deadline)
+                && let Some(pending) = self.slots[index].take()
+            {
+                self.cancel(&pending);
+                let (response, kind) = build_answer(&pending.query, &ResolveOutcome::Failed);
+                completed.push(Completed {
+                    dst_port: pending.src_port,
+                    response,
+                    kind,
+                });
+            }
+        }
+        // Apply deadlines before consuming already queued results: reaching the five-second
+        // deadline wins even when a resolver completed before this poll began.
         while let Ok(done) = self.done_rx.try_recv() {
             let Some(slot) = self
                 .slots
@@ -638,21 +659,6 @@ impl DnsService {
             };
             if let Some(pending) = slot.take() {
                 let (response, kind) = build_answer(&pending.query, &done.outcome);
-                completed.push(Completed {
-                    dst_port: pending.src_port,
-                    response,
-                    kind,
-                });
-            }
-        }
-        for index in 0..MAX_SLOTS {
-            if self.slots[index]
-                .as_ref()
-                .is_some_and(|p| now >= p.deadline)
-                && let Some(pending) = self.slots[index].take()
-            {
-                self.cancel(&pending);
-                let (response, kind) = build_answer(&pending.query, &ResolveOutcome::Failed);
                 completed.push(Completed {
                     dst_port: pending.src_port,
                     response,

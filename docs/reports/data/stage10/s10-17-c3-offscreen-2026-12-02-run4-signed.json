@@ -1,0 +1,489 @@
+{
+  "bundle": {
+    "app_codesign": {
+      "CDHash": "9e027e9ef07f14dc0ebefe8f5d769db867743492",
+      "Identifier": "dev.opendesk.OpenDesktop",
+      "Signature": "adhoc",
+      "TeamIdentifier": "not set"
+    },
+    "app_executable": "/private/tmp/od-s1017-c3-offscreen/OpenDesktop.app/Contents/MacOS/OpenDesktop",
+    "app_sha256": "e2af3696f82f9eb0ce0d7c8f99a36f363197bb2625655a49c84f6940f35362eb",
+    "helper_codesign": {
+      "CDHash": "a970043a6070107f789efa545ba439c4dccabec6",
+      "Identifier": "od-vmhost-55554944350b87b511323867b49d3fe31c522cef",
+      "Signature": "adhoc",
+      "TeamIdentifier": "not set"
+    },
+    "helper_executable": "/private/tmp/od-s1017-c3-offscreen/OpenDesktop.app/Contents/Helpers/od-vmhost",
+    "helper_sha256": "e087f1287e8108fb55739f2a7b82d2b8ebb6e13581ed8b9b5994538cb71a24d7",
+    "path": "/private/tmp/od-s1017-c3-offscreen/OpenDesktop.app"
+  },
+  "command": [
+    "/opt/homebrew/opt/python@3.15/bin/python3.15",
+    "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/tests/system/iosurface_c3_offscreen_smoke.py",
+    "/private/tmp/od-s1017-c3-offscreen/OpenDesktop.app",
+    "/private/tmp/od-s1016-conin.odfw",
+    "--output",
+    "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage10/s10-17-c3-offscreen-2026-12-02-run4-signed.log",
+    "--metadata-output",
+    "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage10/s10-17-c3-offscreen-2026-12-02-run4-signed.json"
+  ],
+  "euid": 501,
+  "finished_at_utc": "2026-12-02T09:03:58.520552+00:00",
+  "fixture": {
+    "exists": true,
+    "path": "/private/tmp/od-s1016-conin.odfw",
+    "sha256": "9c995f17c017b24d2e30efc380311c36c239cb3c909ecaa14831d374120aaefb",
+    "size_bytes": 4194304
+  },
+  "metadata_path": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage10/s10-17-c3-offscreen-2026-12-02-run4-signed.json",
+  "mode_order": [
+    "invalid-image",
+    "normal",
+    "helper",
+    "broker",
+    "app",
+    "fresh"
+  ],
+  "modes": [
+    {
+      "app_process": {
+        "command": "/private/tmp/od-s1017-c3-offscreen/OpenDesktop.app/Contents/MacOS/OpenDesktop --iosurface-relay-smoke-gpu-offscreen /Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage10/s10-17-c3-offscreen-2026-12-02-run4-signed.modes/missing.odfw",
+        "euid": 501,
+        "nice": 0,
+        "pid": 88092,
+        "ppid": 88075,
+        "uid": 501
+      },
+      "app_reaped_at_utc": "2026-12-02T09:01:10.582590+00:00",
+      "broker_label": "dev.opendesk.s10-17.501.f86e93604bea474bae69128cf100642a",
+      "broker_process": null,
+      "broker_process_pid": 88095,
+      "broker_snapshot_status": "already-exited-before-snapshot",
+      "cleanup": {
+        "app_child_reaped": true,
+        "app_final_process": null,
+        "app_pid_still_same_process": false,
+        "broker_final_process": null,
+        "broker_label_absent": true,
+        "broker_natural_absence": true,
+        "broker_pid_gone": true,
+        "broker_pid_still_same_process": false,
+        "broker_teardown": {
+          "natural_absence": true,
+          "natural_returncode": 113,
+          "rescue_absence": null,
+          "rescue_attempted": false
+        },
+        "completed": true,
+        "errors": [],
+        "helper_final_process": null,
+        "helper_pid_gone": true,
+        "helper_pid_still_same_process": false,
+        "rescue_attempted": false
+      },
+      "command": [
+        "/private/tmp/od-s1017-c3-offscreen/OpenDesktop.app/Contents/MacOS/OpenDesktop",
+        "--iosurface-relay-smoke-gpu-offscreen",
+        "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage10/s10-17-c3-offscreen-2026-12-02-run4-signed.modes/missing.odfw"
+      ],
+      "exit_code": 1,
+      "finished_at_utc": "2026-12-02T09:01:10.593245+00:00",
+      "helper_process": {
+        "command": "/tmp/od-s1017-c3-offscreen/OpenDesktop.app/Contents/Helpers/od-vmhost --iosurface-gpu-offscreen-fixture /Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage10/s10-17-c3-offscreen-2026-12-02-run4-signed.modes/missing.odfw",
+        "euid": 501,
+        "nice": 0,
+        "pid": 88096,
+        "ppid": 88092,
+        "uid": 501
+      },
+      "helper_process_pid": 88096,
+      "input_exists": false,
+      "input_image": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage10/s10-17-c3-offscreen-2026-12-02-run4-signed.modes/missing.odfw",
+      "mode": "invalid-image",
+      "raw_log_sha256": "e03c1af31db140816f9a25ecd2547fed972f5cb4db46e450b4dcc4a2ee85019e",
+      "signal_injection": null,
+      "started_at_utc": "2026-12-02T09:01:10.444718+00:00"
+    },
+    {
+      "app_process": {
+        "command": "/private/tmp/od-s1017-c3-offscreen/OpenDesktop.app/Contents/MacOS/OpenDesktop --iosurface-relay-smoke-gpu-offscreen /private/tmp/od-s1016-conin.odfw",
+        "euid": 501,
+        "nice": 0,
+        "pid": 88106,
+        "ppid": 88075,
+        "uid": 501
+      },
+      "app_reaped_at_utc": "2026-12-02T09:01:43.890284+00:00",
+      "broker_label": "dev.opendesk.s10-17.501.c58089ae40c24674b0c720ecbe0eb64a",
+      "broker_process": {
+        "command": "/private/tmp/od-s1017-c3-offscreen/OpenDesktop.app/Contents/Helpers/od-vmhost --iosurface-broker --service dev.opendesk.s10-17.501.c58089ae40c24674b0c720ecbe0eb64a --app-pid 88106 --app-euid 501 --app-asid 100022 --app-cdhash 9e027e9ef07f14dc0ebefe8f5d769db867743492 --helper-cdhash a970043a6070107f789efa545ba439c4dccabec6",
+        "euid": 501,
+        "nice": 0,
+        "pid": 88109,
+        "ppid": 1,
+        "uid": 501
+      },
+      "broker_process_pid": 88109,
+      "cleanup": {
+        "app_child_reaped": true,
+        "app_final_process": null,
+        "app_pid_still_same_process": false,
+        "broker_final_process": null,
+        "broker_label_absent": true,
+        "broker_natural_absence": true,
+        "broker_pid_gone": true,
+        "broker_pid_still_same_process": false,
+        "broker_teardown": {
+          "natural_absence": true,
+          "natural_returncode": 113,
+          "rescue_absence": null,
+          "rescue_attempted": false
+        },
+        "completed": true,
+        "errors": [],
+        "helper_final_process": null,
+        "helper_pid_gone": true,
+        "helper_pid_still_same_process": false,
+        "rescue_attempted": false
+      },
+      "command": [
+        "/private/tmp/od-s1017-c3-offscreen/OpenDesktop.app/Contents/MacOS/OpenDesktop",
+        "--iosurface-relay-smoke-gpu-offscreen",
+        "/private/tmp/od-s1016-conin.odfw"
+      ],
+      "exit_code": 0,
+      "finished_at_utc": "2026-12-02T09:01:43.902629+00:00",
+      "helper_process": {
+        "command": "/tmp/od-s1017-c3-offscreen/OpenDesktop.app/Contents/Helpers/od-vmhost --iosurface-gpu-offscreen-fixture /private/tmp/od-s1016-conin.odfw",
+        "euid": 501,
+        "nice": 0,
+        "pid": 88110,
+        "ppid": 88106,
+        "uid": 501
+      },
+      "helper_process_pid": 88110,
+      "input_exists": true,
+      "input_image": "/private/tmp/od-s1016-conin.odfw",
+      "mode": "normal",
+      "raw_log_sha256": "381e3303537585455d61ec5fb5fb75651b0169f1ac1e1ca6f9832051a468b8ca",
+      "signal_injection": null,
+      "started_at_utc": "2026-12-02T09:01:10.593395+00:00"
+    },
+    {
+      "app_process": {
+        "command": "/private/tmp/od-s1017-c3-offscreen/OpenDesktop.app/Contents/MacOS/OpenDesktop --iosurface-relay-smoke-gpu-offscreen-hold /private/tmp/od-s1016-conin.odfw",
+        "euid": 501,
+        "nice": 0,
+        "pid": 88613,
+        "ppid": 88075,
+        "uid": 501
+      },
+      "app_reaped_at_utc": "2026-12-02T09:02:15.499899+00:00",
+      "broker_label": "dev.opendesk.s10-17.501.a53c7d8e508e499dae002b7446844637",
+      "broker_process": {
+        "command": "/private/tmp/od-s1017-c3-offscreen/OpenDesktop.app/Contents/Helpers/od-vmhost --iosurface-broker --service dev.opendesk.s10-17.501.a53c7d8e508e499dae002b7446844637 --app-pid 88613 --app-euid 501 --app-asid 100022 --app-cdhash 9e027e9ef07f14dc0ebefe8f5d769db867743492 --helper-cdhash a970043a6070107f789efa545ba439c4dccabec6",
+        "euid": 501,
+        "nice": 0,
+        "pid": 88616,
+        "ppid": 1,
+        "uid": 501
+      },
+      "broker_process_pid": 88616,
+      "cleanup": {
+        "app_child_reaped": true,
+        "app_final_process": null,
+        "app_pid_still_same_process": false,
+        "broker_final_process": null,
+        "broker_label_absent": true,
+        "broker_natural_absence": true,
+        "broker_pid_gone": true,
+        "broker_pid_still_same_process": false,
+        "broker_teardown": {
+          "natural_absence": true,
+          "natural_returncode": 113,
+          "rescue_absence": null,
+          "rescue_attempted": false
+        },
+        "completed": true,
+        "errors": [],
+        "helper_final_process": null,
+        "helper_pid_gone": true,
+        "helper_pid_still_same_process": false,
+        "rescue_attempted": false
+      },
+      "command": [
+        "/private/tmp/od-s1017-c3-offscreen/OpenDesktop.app/Contents/MacOS/OpenDesktop",
+        "--iosurface-relay-smoke-gpu-offscreen-hold",
+        "/private/tmp/od-s1016-conin.odfw"
+      ],
+      "exit_code": 1,
+      "finished_at_utc": "2026-12-02T09:02:15.511577+00:00",
+      "helper_process": {
+        "command": "/tmp/od-s1017-c3-offscreen/OpenDesktop.app/Contents/Helpers/od-vmhost --iosurface-gpu-offscreen-fixture /private/tmp/od-s1016-conin.odfw",
+        "euid": 501,
+        "nice": 0,
+        "pid": 88617,
+        "ppid": 88613,
+        "uid": 501
+      },
+      "helper_process_pid": 88617,
+      "input_exists": true,
+      "input_image": "/private/tmp/od-s1016-conin.odfw",
+      "mode": "helper",
+      "raw_log_sha256": "fe6ce16b9838c20990d8fa60dd8559c2388b73ae2ac324859d707959aa14f4cb",
+      "signal_injection": {
+        "pid": 88617,
+        "process_identity_at_signal": {
+          "command": "/tmp/od-s1017-c3-offscreen/OpenDesktop.app/Contents/Helpers/od-vmhost --iosurface-gpu-offscreen-fixture /private/tmp/od-s1016-conin.odfw",
+          "euid": 501,
+          "nice": 0,
+          "pid": 88617,
+          "ppid": 88613,
+          "uid": 501
+        },
+        "readiness_marker": "C3 OFFSCREEN HELD BOTH_LEASED",
+        "readiness_observed_at_utc": "2026-12-02T09:02:15.481290+00:00",
+        "role": "vmhost_helper",
+        "sent_at_utc": "2026-12-02T09:02:15.485189+00:00",
+        "signal": "SIGKILL",
+        "signal_number": 9
+      },
+      "started_at_utc": "2026-12-02T09:01:43.902769+00:00"
+    },
+    {
+      "app_process": {
+        "command": "/private/tmp/od-s1017-c3-offscreen/OpenDesktop.app/Contents/MacOS/OpenDesktop --iosurface-relay-smoke-gpu-offscreen-hold /private/tmp/od-s1016-conin.odfw",
+        "euid": 501,
+        "nice": 0,
+        "pid": 89183,
+        "ppid": 88075,
+        "uid": 501
+      },
+      "app_reaped_at_utc": "2026-12-02T09:02:50.459341+00:00",
+      "broker_label": "dev.opendesk.s10-17.501.eb7f6abe7e6a4faebf50aa2f18423040",
+      "broker_process": {
+        "command": "/private/tmp/od-s1017-c3-offscreen/OpenDesktop.app/Contents/Helpers/od-vmhost --iosurface-broker --service dev.opendesk.s10-17.501.eb7f6abe7e6a4faebf50aa2f18423040 --app-pid 89183 --app-euid 501 --app-asid 100022 --app-cdhash 9e027e9ef07f14dc0ebefe8f5d769db867743492 --helper-cdhash a970043a6070107f789efa545ba439c4dccabec6",
+        "euid": 501,
+        "nice": 0,
+        "pid": 89186,
+        "ppid": 1,
+        "uid": 501
+      },
+      "broker_process_pid": 89186,
+      "cleanup": {
+        "app_child_reaped": true,
+        "app_final_process": null,
+        "app_pid_still_same_process": false,
+        "broker_final_process": null,
+        "broker_label_absent": true,
+        "broker_natural_absence": true,
+        "broker_pid_gone": true,
+        "broker_pid_still_same_process": false,
+        "broker_teardown": {
+          "natural_absence": true,
+          "natural_returncode": 113,
+          "rescue_absence": null,
+          "rescue_attempted": false
+        },
+        "completed": true,
+        "errors": [],
+        "helper_final_process": null,
+        "helper_pid_gone": true,
+        "helper_pid_still_same_process": false,
+        "rescue_attempted": false
+      },
+      "command": [
+        "/private/tmp/od-s1017-c3-offscreen/OpenDesktop.app/Contents/MacOS/OpenDesktop",
+        "--iosurface-relay-smoke-gpu-offscreen-hold",
+        "/private/tmp/od-s1016-conin.odfw"
+      ],
+      "exit_code": 1,
+      "finished_at_utc": "2026-12-02T09:02:50.470743+00:00",
+      "helper_process": {
+        "command": "/tmp/od-s1017-c3-offscreen/OpenDesktop.app/Contents/Helpers/od-vmhost --iosurface-gpu-offscreen-fixture /private/tmp/od-s1016-conin.odfw",
+        "euid": 501,
+        "nice": 0,
+        "pid": 89187,
+        "ppid": 89183,
+        "uid": 501
+      },
+      "helper_process_pid": 89187,
+      "input_exists": true,
+      "input_image": "/private/tmp/od-s1016-conin.odfw",
+      "mode": "broker",
+      "raw_log_sha256": "067ca4c9d1a917b9672fdd72d49a3cab7c3125b43543746ac6dc7507a6872ca1",
+      "signal_injection": {
+        "pid": 89186,
+        "process_identity_at_signal": {
+          "command": "/private/tmp/od-s1017-c3-offscreen/OpenDesktop.app/Contents/Helpers/od-vmhost --iosurface-broker --service dev.opendesk.s10-17.501.eb7f6abe7e6a4faebf50aa2f18423040 --app-pid 89183 --app-euid 501 --app-asid 100022 --app-cdhash 9e027e9ef07f14dc0ebefe8f5d769db867743492 --helper-cdhash a970043a6070107f789efa545ba439c4dccabec6",
+          "euid": 501,
+          "nice": 0,
+          "pid": 89186,
+          "ppid": 1,
+          "uid": 501
+        },
+        "readiness_marker": "C3 OFFSCREEN HELD BOTH_LEASED",
+        "readiness_observed_at_utc": "2026-12-02T09:02:46.781063+00:00",
+        "role": "launchd_service_pid",
+        "sent_at_utc": "2026-12-02T09:02:46.791826+00:00",
+        "signal": "SIGKILL",
+        "signal_number": 9
+      },
+      "started_at_utc": "2026-12-02T09:02:15.516527+00:00"
+    },
+    {
+      "app_process": {
+        "command": "/private/tmp/od-s1017-c3-offscreen/OpenDesktop.app/Contents/MacOS/OpenDesktop --iosurface-relay-smoke-gpu-offscreen-hold /private/tmp/od-s1016-conin.odfw",
+        "euid": 501,
+        "nice": 0,
+        "pid": 89671,
+        "ppid": 88075,
+        "uid": 501
+      },
+      "app_reaped_at_utc": "2026-12-02T09:03:21.875790+00:00",
+      "broker_label": "dev.opendesk.s10-17.501.57626a03dc2f491382931a0fb4f84153",
+      "broker_process": {
+        "command": "/private/tmp/od-s1017-c3-offscreen/OpenDesktop.app/Contents/Helpers/od-vmhost --iosurface-broker --service dev.opendesk.s10-17.501.57626a03dc2f491382931a0fb4f84153 --app-pid 89671 --app-euid 501 --app-asid 100022 --app-cdhash 9e027e9ef07f14dc0ebefe8f5d769db867743492 --helper-cdhash a970043a6070107f789efa545ba439c4dccabec6",
+        "euid": 501,
+        "nice": 0,
+        "pid": 89674,
+        "ppid": 1,
+        "uid": 501
+      },
+      "broker_process_pid": 89674,
+      "cleanup": {
+        "app_child_reaped": true,
+        "app_final_process": null,
+        "app_pid_still_same_process": false,
+        "broker_final_process": null,
+        "broker_label_absent": true,
+        "broker_natural_absence": true,
+        "broker_pid_gone": true,
+        "broker_pid_still_same_process": false,
+        "broker_teardown": {
+          "natural_absence": true,
+          "natural_returncode": 113,
+          "rescue_absence": null,
+          "rescue_attempted": false
+        },
+        "completed": true,
+        "errors": [],
+        "helper_final_process": null,
+        "helper_pid_gone": true,
+        "helper_pid_still_same_process": false,
+        "rescue_attempted": false
+      },
+      "command": [
+        "/private/tmp/od-s1017-c3-offscreen/OpenDesktop.app/Contents/MacOS/OpenDesktop",
+        "--iosurface-relay-smoke-gpu-offscreen-hold",
+        "/private/tmp/od-s1016-conin.odfw"
+      ],
+      "exit_code": -9,
+      "finished_at_utc": "2026-12-02T09:03:25.590980+00:00",
+      "helper_process": {
+        "command": "/tmp/od-s1017-c3-offscreen/OpenDesktop.app/Contents/Helpers/od-vmhost --iosurface-gpu-offscreen-fixture /private/tmp/od-s1016-conin.odfw",
+        "euid": 501,
+        "nice": 0,
+        "pid": 89675,
+        "ppid": 89671,
+        "uid": 501
+      },
+      "helper_process_pid": 89675,
+      "input_exists": true,
+      "input_image": "/private/tmp/od-s1016-conin.odfw",
+      "mode": "app",
+      "raw_log_sha256": "e471188af37ed838153834ce3eca27d1d2e86751a066286cb9ef16383ef1b188",
+      "signal_injection": {
+        "pid": 89671,
+        "process_identity_at_signal": {
+          "command": "/private/tmp/od-s1017-c3-offscreen/OpenDesktop.app/Contents/MacOS/OpenDesktop --iosurface-relay-smoke-gpu-offscreen-hold /private/tmp/od-s1016-conin.odfw",
+          "euid": 501,
+          "nice": 0,
+          "pid": 89671,
+          "ppid": 88075,
+          "uid": 501
+        },
+        "readiness_marker": "C3 OFFSCREEN HELD BOTH_LEASED",
+        "readiness_observed_at_utc": "2026-12-02T09:03:21.867540+00:00",
+        "role": "app",
+        "sent_at_utc": "2026-12-02T09:03:21.871327+00:00",
+        "signal": "SIGKILL",
+        "signal_number": 9
+      },
+      "started_at_utc": "2026-12-02T09:02:50.470868+00:00"
+    },
+    {
+      "app_process": {
+        "command": "/private/tmp/od-s1017-c3-offscreen/OpenDesktop.app/Contents/MacOS/OpenDesktop --iosurface-relay-smoke-gpu-offscreen /private/tmp/od-s1016-conin.odfw",
+        "euid": 501,
+        "nice": 0,
+        "pid": 90369,
+        "ppid": 88075,
+        "uid": 501
+      },
+      "app_reaped_at_utc": "2026-12-02T09:03:58.508586+00:00",
+      "broker_label": "dev.opendesk.s10-17.501.7baf7d442d2f4a089ca732f726a33673",
+      "broker_process": {
+        "command": "/private/tmp/od-s1017-c3-offscreen/OpenDesktop.app/Contents/Helpers/od-vmhost --iosurface-broker --service dev.opendesk.s10-17.501.7baf7d442d2f4a089ca732f726a33673 --app-pid 90369 --app-euid 501 --app-asid 100022 --app-cdhash 9e027e9ef07f14dc0ebefe8f5d769db867743492 --helper-cdhash a970043a6070107f789efa545ba439c4dccabec6",
+        "euid": 501,
+        "nice": 0,
+        "pid": 90372,
+        "ppid": 1,
+        "uid": 501
+      },
+      "broker_process_pid": 90372,
+      "cleanup": {
+        "app_child_reaped": true,
+        "app_final_process": null,
+        "app_pid_still_same_process": false,
+        "broker_final_process": null,
+        "broker_label_absent": true,
+        "broker_natural_absence": true,
+        "broker_pid_gone": true,
+        "broker_pid_still_same_process": false,
+        "broker_teardown": {
+          "natural_absence": true,
+          "natural_returncode": 113,
+          "rescue_absence": null,
+          "rescue_attempted": false
+        },
+        "completed": true,
+        "errors": [],
+        "helper_final_process": null,
+        "helper_pid_gone": true,
+        "helper_pid_still_same_process": false,
+        "rescue_attempted": false
+      },
+      "command": [
+        "/private/tmp/od-s1017-c3-offscreen/OpenDesktop.app/Contents/MacOS/OpenDesktop",
+        "--iosurface-relay-smoke-gpu-offscreen",
+        "/private/tmp/od-s1016-conin.odfw"
+      ],
+      "exit_code": 0,
+      "finished_at_utc": "2026-12-02T09:03:58.520428+00:00",
+      "helper_process": {
+        "command": "/tmp/od-s1017-c3-offscreen/OpenDesktop.app/Contents/Helpers/od-vmhost --iosurface-gpu-offscreen-fixture /private/tmp/od-s1016-conin.odfw",
+        "euid": 501,
+        "nice": 0,
+        "pid": 90373,
+        "ppid": 90369,
+        "uid": 501
+      },
+      "helper_process_pid": 90373,
+      "input_exists": true,
+      "input_image": "/private/tmp/od-s1016-conin.odfw",
+      "mode": "fresh",
+      "raw_log_sha256": "64926cf2c293a33fac31db34b955409878cd497bca5a848bddb336fa792a2093",
+      "signal_injection": null,
+      "started_at_utc": "2026-12-02T09:03:25.591150+00:00"
+    }
+  ],
+  "nice": 0,
+  "output": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage10/s10-17-c3-offscreen-2026-12-02-run4-signed.log",
+  "output_sha256": "46a617f79a5b3a1e6d9f75c28ebc62c97b39d899569e21a60d8cd03bf43af28f",
+  "schema": "open-desktop.s10-17-c3-offscreen-matrix.v1",
+  "started_at_utc": "2026-12-02T09:01:10.419994+00:00",
+  "status": "pass",
+  "uid": 501
+}

@@ -1,0 +1,159 @@
+{
+  "date": "2026-12-02",
+  "scope": "Synthetic host-only parallel traversal test using two persistent file-backed RW NVMe namespaces. No firmware or guest OS is booted. The measured RW/RW workload does not cover the RO tools disk with RW target.",
+  "source": {
+    "head": "7adb627",
+    "tracked_diff_sha256": "541103ecfd593683ae100bab1748e9c9feab9da63a20bc33646051b79c00c9ab",
+    "diff_hash_command": "git diff --binary | shasum -a 256",
+    "note": "Snapshot at build time; later documentation changes are not part of this hash. Untracked source files are hashed separately.",
+    "untracked_source_sha256": {
+      "crates/od-host/tests/s8_20_nvme_file_ab.rs": "2c92cd0cd8223850bbb6a1031df0d29c6554c27a611c71d2f98d451de3f8b122",
+      "crates/od-machine/src/parallel_run/s8_20_fixture.rs": "4e70e87406230250f8bd2dada15dc0d6f29bf1c238b89f59e787551f7d912a5f"
+    }
+  },
+  "build": {
+    "command": "cargo test -p od-host --features s8-20-nvme-fixture --test s8_20_nvme_file_ab --release --offline --no-run",
+    "profile": "workspace release",
+    "test_binary": "target/release/deps/s8_20_nvme_file_ab-d1fc7cfb4451d948",
+    "test_binary_sha256": "1ad69a0a52f6433f6378c0d7290e4927c78fa3968682a016001ebe4ff20a8aea",
+    "rustc": "1.99",
+    "cargo": "1.99"
+  },
+  "host": {
+    "model": "Mac15,11",
+    "processor": "Apple M3 Max",
+    "ram_gib": 36,
+    "os": "macOS 26.7.1 (25G241) arm64",
+    "scratch_filesystem": "APFS, /dev/disk2s5",
+    "scratch_location": "work/stage8"
+  },
+  "launch": {
+    "command": "sudo -n nice -n -5 sudo -u senya target/release/deps/s8_20_nvme_file_ab-d1fc7cfb4451d948 file_backed_ab_benchmark --exact --ignored --nocapture --test-threads=1",
+    "benchmark_pid": 5415,
+    "benchmark_uid": 501,
+    "benchmark_nice": -5,
+    "priority_evidence": "Benchmark checks its own PID using ps before timing.",
+    "test_runtime_seconds": 38.02
+  },
+  "correctness": {
+    "outcome": "pass for both variants and every sample",
+    "checks": "AllIdle and joined threads; every I/O completion head, CID, phase and status; all guest data and final bytes of both files. Warmup runs verify the same checks before measured pairs. Separate correctness test covers 8 commands in RW/RW and RO/RW configurations."
+  },
+  "workload": {
+    "variants": {
+      "A": "traverse both controller handles in a list",
+      "B": "explicit scalar calls for controller indices 0 then 1"
+    },
+    "vcpus": 2,
+    "controllers": 2,
+    "backends": "two PersistentNvmeBackend RW files; each successful write requests file-data durability",
+    "write_commands_per_controller": 256,
+    "bytes_per_write": 4096,
+    "queue_depth": 4,
+    "quantum": 64,
+    "instruction_budget": 24576,
+    "timed_region": "run_threads_rooted, including worker startup, execution and joining; fixture setup and result validation excluded",
+    "warmup_runs_per_variant": 1,
+    "pairs": 7
+  },
+  "samples": [
+    {
+      "pair": 0,
+      "variant": "A",
+      "elapsed_ns": 2347814917,
+      "correctness": "pass"
+    },
+    {
+      "pair": 0,
+      "variant": "B",
+      "elapsed_ns": 2340715791,
+      "correctness": "pass"
+    },
+    {
+      "pair": 1,
+      "variant": "B",
+      "elapsed_ns": 4706472500,
+      "correctness": "pass"
+    },
+    {
+      "pair": 1,
+      "variant": "A",
+      "elapsed_ns": 2233815291,
+      "correctness": "pass"
+    },
+    {
+      "pair": 2,
+      "variant": "A",
+      "elapsed_ns": 2146064417,
+      "correctness": "pass"
+    },
+    {
+      "pair": 2,
+      "variant": "B",
+      "elapsed_ns": 2106625959,
+      "correctness": "pass"
+    },
+    {
+      "pair": 3,
+      "variant": "B",
+      "elapsed_ns": 2128654625,
+      "correctness": "pass"
+    },
+    {
+      "pair": 3,
+      "variant": "A",
+      "elapsed_ns": 2189668833,
+      "correctness": "pass"
+    },
+    {
+      "pair": 4,
+      "variant": "A",
+      "elapsed_ns": 2195752875,
+      "correctness": "pass"
+    },
+    {
+      "pair": 4,
+      "variant": "B",
+      "elapsed_ns": 2117766167,
+      "correctness": "pass"
+    },
+    {
+      "pair": 5,
+      "variant": "B",
+      "elapsed_ns": 2132942666,
+      "correctness": "pass"
+    },
+    {
+      "pair": 5,
+      "variant": "A",
+      "elapsed_ns": 2117839334,
+      "correctness": "pass"
+    },
+    {
+      "pair": 6,
+      "variant": "A",
+      "elapsed_ns": 2129909792,
+      "correctness": "pass"
+    },
+    {
+      "pair": 6,
+      "variant": "B",
+      "elapsed_ns": 2391909541,
+      "correctness": "pass"
+    }
+  ],
+  "summary": {
+    "A_median_ns": 2189668833,
+    "A_range_ns": [
+      2117839334,
+      2347814917
+    ],
+    "B_median_ns": 2132942666,
+    "B_range_ns": [
+      2106625959,
+      4706472500
+    ],
+    "median_paired_B_over_A": 0.9969762837996314,
+    "interpretation": "Ranges overlap; no measurable speedup established. All seven pairs retained, including the large B outlier. RW/RW does not measure mixed RO/RW or guest OS performance; S8-20 remains open."
+  }
+}

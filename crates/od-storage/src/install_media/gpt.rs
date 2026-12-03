@@ -53,6 +53,11 @@ pub(super) const BASIC_DATA: Partition = Partition {
     name: "OD8 Payload",
 };
 
+pub(super) const TOOLS_DATA: Partition = Partition {
+    name: "OpenDesktop Tools",
+    ..BASIC_DATA
+};
+
 pub(super) fn disk_sectors(partition_sectors: u32) -> Option<u32> {
     PARTITION_START
         .checked_add(partition_sectors)?

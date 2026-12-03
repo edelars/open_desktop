@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ODLocalization
 
 // Quit of the application with machines that run (S11-11). `applicationShouldTerminate` asks when a machine runs or is paused, sends `STOP`
 // to every machine that can take it, waits for the processes to end (or for the time limit), ends what is left by the policy of the client
@@ -59,6 +60,28 @@ enum QuitRules {
         let verb = names.count == 1 ? "Работает машина" : "Работают машины"
         return "\(verb) \(list). Перед выходом они получат команду остановки. "
             + "Состояние гостевой системы не сохраняется: несохранённые данные в ней будут потеряны."
+    }
+
+    static func localizedTitle(names: [String], language: AppLanguage = AppLocalization.currentLanguage) -> String {
+        AppLocalization.string(names.count == 1 ? "quit.title.single" : "quit.title.multiple",
+                               defaultValue: title(names: names), language: language)
+    }
+
+    static func localizedMessage(names: [String], language: AppLanguage = AppLocalization.currentLanguage) -> String {
+        let single = names.count == 1
+        return AppLocalization.format(single ? "quit.message.single" : "quit.message.multiple",
+                                      defaultValue: single
+                                        ? "The machine %@ is running. It will receive a stop request before the app quits. Guest state is not saved, so unsaved data will be lost."
+                                        : "These machines (%@) are running. They will receive stop requests before the app quits. Guest state is not saved, so unsaved data will be lost.",
+                                      language: language, arguments: [names.joined(separator: ", ")])
+    }
+
+    static func localizedStopButton(language: AppLanguage = AppLocalization.currentLanguage) -> String {
+        AppLocalization.string("quit.stop", defaultValue: "Stop and Quit", language: language)
+    }
+
+    static func localizedCancelButton(language: AppLanguage = AppLocalization.currentLanguage) -> String {
+        AppLocalization.string("quit.cancel", defaultValue: "Cancel", language: language)
     }
 }
 
@@ -128,9 +151,26 @@ final class AppLifecycle: NSObject, NSApplicationDelegate {
     /// The machines of the library at the time of the quit. Set by the application before the first window; a delegate has no other way
     /// to reach the model (SwiftUI creates it).
     static var machines: () -> [MachineController] = { [] }
+    static var reopenWelcome: () -> Void = {}
+    static var lastWindowCloseUptime: TimeInterval?
+
+    static func noteClosedFinalWindow() {
+        lastWindowCloseUptime = ProcessInfo.processInfo.systemUptime
+    }
 
     private var quitInProgress = false
     private var teardown: QuitTeardown?
+
+    /// Closing the last window leaves the app running; reopening it from the Dock restores welcome.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag,
+           Self.lastWindowCloseUptime.map({ ProcessInfo.processInfo.systemUptime - $0 > 0.5 }) ?? true {
+            Self.reopenWelcome()
+        }
+        return false
+    }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         // A second quit while the sheet is open or the machines are stopping waits for the first one.
@@ -174,11 +214,11 @@ final class AppLifecycle: NSObject, NSApplicationDelegate {
 
     private func ask(names: [String], answer: @escaping (Bool) -> Void) {
         let alert = NSAlert()
-        alert.messageText = QuitRules.title(names: names)
-        alert.informativeText = QuitRules.message(names: names)
+        alert.messageText = QuitRules.localizedTitle(names: names)
+        alert.informativeText = QuitRules.localizedMessage(names: names)
         alert.alertStyle = .warning
-        alert.addButton(withTitle: QuitRules.stopButton)
-        alert.addButton(withTitle: QuitRules.cancelButton)
+        alert.addButton(withTitle: QuitRules.localizedStopButton())
+        alert.addButton(withTitle: QuitRules.localizedCancelButton())
         if let window = NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first(where: { $0.isVisible }) {
             alert.beginSheetModal(for: window) { response in answer(response == .alertFirstButtonReturn) }
         } else {

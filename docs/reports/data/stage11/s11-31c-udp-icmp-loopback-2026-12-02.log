@@ -1,0 +1,131 @@
+utc=2026-12-02T09:49:11.187585+00:00
+platform=macOS-26.7.1-arm64-arm-64bit-Mach-O
+uid=501
+COMMAND ["cargo", "test", "-p", "od-host", "--offline", "--lib", "nat::udp::tests::"]
+warning: function `access_long64_4k_internal_with_writer` is never used
+    --> crates/od-machine/src/page_walk.rs:1769:4
+     |
+1769 | fn access_long64_4k_internal_with_writer(
+     |    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: method `contains` is never used
+   --> crates/od-machine/src/physical_memory.rs:102:8
+    |
+ 76 | impl GuestPhysicalRange {
+    | ----------------------- method in this implementation
+...
+102 |     fn contains(self, addr: GuestPhysicalAddress, len: u64) -> bool {
+    |        ^^^^^^^^
+
+warning: `od-machine` (lib) generated 2 warnings
+warning: unused variable: `scale`
+     --> crates/od-host/src/lib.rs:12697:19
+      |
+12697 |         for (sib, scale, initial_rax, displacement, expected_address) in [
+      |                   ^^^^^ help: if this is intentional, prefix it with an underscore: `_scale`
+      |
+      = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+     --> crates/od-host/src/lib.rs:23767:13
+      |
+23767 |         let mut callback_stop = AtomicU8::new(0);
+      |             ----^^^^^^^^^^^^^
+      |             |
+      |             help: remove this `mut`
+      |
+      = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: linker stderr: ld: __eh_frame section too large (max 16MB) to encode dwarf unwind offsets in compact unwind table, performance of exception handling might be affected
+  |
+  = note: `#[warn(linker_messages)]` on by default
+
+warning: `od-host` (lib test) generated 3 warnings (run `cargo fix --lib -p od-host --tests` to apply 2 suggestions)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.03s
+     Running unittests src/lib.rs (target/debug/deps/od_host-2f27d47eff62a300)
+
+running 15 tests
+test nat::udp::tests::dhcp_and_dns_datagrams_are_served_by_their_own_modules_not_forwarded ... ok
+test nat::udp::tests::exhausted_host_descriptors_lose_the_datagram_and_free_the_flow_slot ... ok
+test nat::udp::tests::host_errors_are_classified_by_errno_first ... ok
+test nat::udp::tests::host_errors_map_to_the_rows_of_the_table ... ok
+test nat::udp::tests::frames_for_the_guest_carry_a_counting_identification ... ok
+test nat::udp::tests::udp_to_unserved_ports_of_the_gateway_and_dns_gets_icmp_port_unreachable ... ok
+test nat::udp::tests::icmp_errors_are_limited_to_50_per_second ... ok
+test nat::udp::tests::flow_idles_out_after_exactly_120_seconds_without_datagrams_in_either_direction ... ok
+test nat::udp::tests::datagram_goes_out_and_the_reply_comes_back_with_the_documented_fields ... ok
+test nat::udp::tests::reply_that_does_not_fit_the_l3_queue_is_lost_and_counted ... ok
+test nat::udp::tests::reset_closes_the_sockets_and_forgets_the_flows ... ok
+test nat::udp::tests::datagram_from_another_sender_is_not_forwarded ... ok
+test nat::udp::tests::flow_limit_l5_is_64_and_the_65th_flow_is_dropped_without_evicting_anyone ... ok
+test nat::udp::tests::closed_host_port_gives_an_icmp_port_unreachable_that_quotes_the_datagram ... ok
+test nat::udp::tests::data_of_1472_bytes_goes_both_ways_and_1473_from_the_host_is_dropped ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 801 filtered out; finished in 0.31s
+
+EXIT 0
+COMMAND ["cargo", "test", "-p", "od-host", "--offline", "--lib", "nat::icmp::tests::"]
+warning: function `access_long64_4k_internal_with_writer` is never used
+    --> crates/od-machine/src/page_walk.rs:1769:4
+     |
+1769 | fn access_long64_4k_internal_with_writer(
+     |    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: method `contains` is never used
+   --> crates/od-machine/src/physical_memory.rs:102:8
+    |
+ 76 | impl GuestPhysicalRange {
+    | ----------------------- method in this implementation
+...
+102 |     fn contains(self, addr: GuestPhysicalAddress, len: u64) -> bool {
+    |        ^^^^^^^^
+
+warning: `od-machine` (lib) generated 2 warnings
+warning: unused variable: `scale`
+     --> crates/od-host/src/lib.rs:12697:19
+      |
+12697 |         for (sib, scale, initial_rax, displacement, expected_address) in [
+      |                   ^^^^^ help: if this is intentional, prefix it with an underscore: `_scale`
+      |
+      = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+     --> crates/od-host/src/lib.rs:23767:13
+      |
+23767 |         let mut callback_stop = AtomicU8::new(0);
+      |             ----^^^^^^^^^^^^^
+      |             |
+      |             help: remove this `mut`
+      |
+      = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: linker stderr: ld: __eh_frame section too large (max 16MB) to encode dwarf unwind offsets in compact unwind table, performance of exception handling might be affected
+  |
+  = note: `#[warn(linker_messages)]` on by default
+
+warning: `od-host` (lib test) generated 3 warnings (run `cargo fix --lib -p od-host --tests` to apply 2 suggestions)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.03s
+     Running unittests src/lib.rs (target/debug/deps/od_host-2f27d47eff62a300)
+
+running 13 tests
+test nat::icmp::tests::host_replies_are_parsed_with_or_without_the_ip_header_and_checked ... ok
+test nat::icmp::tests::echo_reply_larger_than_a_frame_is_dropped_as_oversize ... ok
+test nat::icmp::tests::gateway_and_dns_answer_echo_with_a_synthetic_reply ... ok
+test nat::icmp::tests::exhausted_descriptors_lose_the_request_and_free_the_slot ... ok
+test nat::icmp::tests::echo_request_waits_exactly_5_seconds_then_is_forgotten ... ok
+test nat::icmp::tests::reset_forgets_pending_requests ... ok
+test nat::icmp::tests::other_icmp_messages_are_unsupported_for_every_destination ... ok
+test nat::icmp::tests::synthetic_echo_handles_empty_and_maximal_data ... ok
+test nat::icmp::tests::pending_echo_limit_l6_is_8_and_the_9th_is_dropped_without_a_socket ... ok
+test nat::icmp::tests::eight_requests_wait_together_and_all_get_their_replies ... ok
+test nat::icmp::tests::external_echo_goes_through_the_host_icmp_socket_and_the_reply_keeps_the_guest_numbers ... ok
+test nat::icmp::tests::repeating_a_request_that_still_waits_replaces_it ... ok
+test nat::icmp::tests::unprivileged_icmp_socket_keeps_the_identifier_and_does_not_fix_the_checksum ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 803 filtered out; finished in 0.40s
+
+EXIT 0

@@ -1,0 +1,124 @@
+{
+  "schema": "stage11-agent-caps-timesync-shutdown-pio-v1",
+  "source_revision": "7040eb69221c4be50acc85081c4b7d36997a5df7",
+  "generator": "tools/build/build_stage11_agent_probe.py",
+  "generation_command": "python3 tools/build/build_stage11_agent_probe.py --install-fixture",
+  "profile": "COM2 PIO HELLO; reject bad-CRC and invalid CAPABILITIES; validate/store CAPABILITIES and TIME_SYNC; send TIME_SYNC_ACK seq 1; validate SHUTDOWN_REQUEST seq 2 and host_timeout_ms; send SHUTDOWN_ACK then SHUTDOWN_DONE seq 2; HLT",
+  "target": "x86_64-unknown-none-elf, Long64 CPL0 firmware-board entry",
+  "generation_parameters": {
+    "assembly_source": "tests/fixtures/guest/stage11/agent_pio_probe/entry.S",
+    "linker_script": "tests/fixtures/guest/stage11/agent_pio_probe/layout.ld",
+    "assembler_flags": [
+      "-x assembler",
+      "-ffreestanding",
+      "-fno-pic",
+      "-fno-pie",
+      "-mno-red-zone"
+    ],
+    "linker_flags": [
+      "-m elf_x86_64",
+      "--build-id=none"
+    ],
+    "objcopy_format": "binary",
+    "firmware_image": {
+      "format": "ODFWIMG1",
+      "output": "agent_pio_probe.img",
+      "padded_bytes": 4194304,
+      "link_base": "0x00200000",
+      "entry_offset": 64,
+      "handoff_major": 1,
+      "handoff_minor_max": 19,
+      "crc32_offset": 48,
+      "crc32_scope": "full 4 MiB zero-padded image with CRC field zeroed"
+    },
+    "hello_frame": {
+      "type": "HELLO",
+      "seq": 1,
+      "proto_min": 1,
+      "proto_max": 1,
+      "capability_bits": 15,
+      "max_payload": 61440,
+      "os_kind": 2,
+      "build": "probe-1"
+    },
+    "negative_host_frames": {
+      "bad_crc_capabilities": "CAPABILITIES with payload mutation and stale payload CRC",
+      "invalid_capabilities": "CAPABILITIES with enabled_bits outside HELLO capability_bits and valid CRCs"
+    },
+    "host_response_frame": {
+      "type": "CAPABILITIES",
+      "seq": 1,
+      "selected_version": 1,
+      "enabled_bits": 12,
+      "max_payload": 61440,
+      "time_sync_period_s": 60,
+      "host_session_id": "nonzero random value from AgentService.Configuration; recorded from actual CAPS"
+    },
+    "guest_store_gpa": "0x00800000",
+    "guest_ram_records": {
+      "validation_flags": "0x00800080 (bad CRC rejected=1, invalid CAPS rejected=2, valid CAPS accepted=4)",
+      "capabilities_payload": "0x00800090 (24 bytes)",
+      "time_sync_payload": "0x008000b0 (24 bytes; fixture data only, no OS clock set)",
+      "time_sync_ack_payload": "0x008000d0 (status=2, synthetic observed_offset_ns=-250000000)"
+    },
+    "time_sync_ack": {
+      "type": "TIME_SYNC_ACK",
+      "seq": 1,
+      "status": 2,
+      "reserved": 0,
+      "synthetic_observed_offset_ns": -250000000,
+      "os_clock_modified": false
+    },
+    "time_sync_frame": {
+      "type": "TIME_SYNC",
+      "seq": 1,
+      "host_utc_ns": "dynamic nonnegative SystemAgentClock CLOCK_REALTIME nanoseconds",
+      "host_mono_ns": "dynamic positive SystemAgentClock CLOCK_MONOTONIC nanoseconds",
+      "reason": 1,
+      "reserved": 0
+    },
+    "shutdown_request": {
+      "type": "SHUTDOWN_REQUEST",
+      "seq": 2,
+      "host_timeout_ms": 90000,
+      "reserved": 0
+    },
+    "shutdown_ack": {
+      "type": "SHUTDOWN_ACK",
+      "seq": 2,
+      "status": 0,
+      "reserved": 0,
+      "os_error": 0,
+      "claims_os_shutdown": false
+    },
+    "shutdown_done": {
+      "type": "SHUTDOWN_DONE",
+      "seq": 2,
+      "phase": 1,
+      "reserved": 0,
+      "claims_os_shutdown": false
+    },
+    "shutdown_request_ram_record": "0x008000e0 (validated host_timeout_ms and reserved)",
+    "rust_board_host_injection_order": [
+      "CAPABILITIES bad payload CRC",
+      "CAPABILITIES enabled_bits outside HELLO mask, valid CRCs",
+      "valid CAPABILITIES",
+      "TIME_SYNC",
+      "SHUTDOWN_REQUEST"
+    ],
+    "rust_board_host_injection_bytes": 224,
+    "swift_host_path": "production AgentService through session-owned COM2 in one engine display session",
+    "uart": "COM2 0x2f8..0x2ff, polling LSR at 0x2fd, 8N1 divisor 1"
+  },
+  "source_sha256": "851cf5dd8157f8eee89a937ace794ff6eb05266fd5ce590b167680331ed18ebe",
+  "linker_sha256": "118dbe9b130dbf4a1d2863fa6e9c6951d420434ea1b3eb2d8cea28ed0e8fc0ff",
+  "binary_sha256": "f5dee2bd5a0fd663819ce86c911c757e77e472c1dfee6423ba68f1b28ae6f58d",
+  "binary_bytes": 1116,
+  "firmware_image_sha256": "4d32383f2e64292f87f487df833ff9c9400005d92d9fc71880a3ee31c38dc122",
+  "firmware_image_bytes": 1180,
+  "toolchain": {
+    "clang": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
+    "ld_lld": "LLD 23.1.1 (https://github.com/rust-lang/llvm-project.git 1b9c0d5ff9bbe7634aead059efe6b11a7eeba145) (compatible with GNU linkers)",
+    "platform": "macOS-26.7.1-arm64-arm-64bit-Mach-O"
+  }
+}

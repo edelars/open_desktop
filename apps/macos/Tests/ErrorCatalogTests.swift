@@ -1,4 +1,5 @@
 import Foundation
+import ODLocalization
 @testable import ODShared
 import XCTest
 @testable import OpenDesktop
@@ -8,6 +9,14 @@ import XCTest
 // (`CaseIterable`), so a new code without a text fails here. No window and no process. Run: `swift test --filter ErrorCatalog` from apps/.
 
 final class ErrorCatalogXCTests: XCTestCase {
+    private func localizedTitle(_ entry: ErrorEntry) -> String {
+        AppLocalization.string(entry.titleKey, defaultValue: entry.title)
+    }
+
+    private func localizedText(_ key: String, _ englishDefault: String) -> String {
+        AppLocalization.string(key, defaultValue: englishDefault)
+    }
+
     /// Every entry of the catalog, whatever its source.
     private var allEntries: [ErrorEntry] {
         var entries: [ErrorEntry] = [ErrorCatalog.unknown]
@@ -23,8 +32,8 @@ final class ErrorCatalogXCTests: XCTestCase {
     // MARK: completeness
 
     func testEveryControlErrorCodeHasAnEntry() {
-        XCTAssertEqual(ControlV2ErrorCode.allCases.count, 25, "CONTROL_PROTOCOL_V2.md 12.1 lists 25 codes")
-        XCTAssertEqual(ControlV2ErrorCode.allCases.map(\.rawValue), Array(1...25), "the codes are 1...25 without a gap")
+        XCTAssertEqual(ControlV2ErrorCode.allCases.count, 26, "CONTROL_PROTOCOL_V2.md 12.1 lists 26 codes")
+        XCTAssertEqual(ControlV2ErrorCode.allCases.map(\.rawValue), Array(1...26), "the codes are 1...26 without a gap")
         for code in ControlV2ErrorCode.allCases {
             let entry = ErrorCatalog.entry(for: code)
             XCTAssertEqual(entry.key, "error.control." + code.wireName, "\(code)")
@@ -58,7 +67,7 @@ final class ErrorCatalogXCTests: XCTestCase {
     }
 
     func testEveryClientAndLibraryIssueHasAnEntry() {
-        XCTAssertEqual(ClientIssue.allCases.count, 8)
+        XCTAssertEqual(ClientIssue.allCases.count, 9)
         for issue in ClientIssue.allCases { XCTAssertTrue(ErrorCatalog.entry(for: issue).key.hasPrefix("client."), "\(issue)") }
         for issue in LibraryIssue.allCases { XCTAssertTrue(ErrorCatalog.entry(for: issue).key.hasPrefix("library."), "\(issue)") }
         // S11-12: the conditions of the host have their words too (the test fails when a case is added without a text).
@@ -91,7 +100,7 @@ final class ErrorCatalogXCTests: XCTestCase {
             guard cells.count > 3, let number = UInt32(cells[1]) else { continue }
             fromSpec[number] = cells[2].trimmingCharacters(in: CharacterSet(charactersIn: "`"))
         }
-        XCTAssertEqual(fromSpec.count, 25)
+        XCTAssertEqual(fromSpec.count, 26)
         XCTAssertEqual(fromSpec.count, ControlV2ErrorCode.allCases.count, "the codes of 12.1 and the enumeration are the same set")
         for code in ControlV2ErrorCode.allCases {
             XCTAssertEqual(fromSpec[code.rawValue], code.wireName, "code \(code.rawValue)")
@@ -101,7 +110,7 @@ final class ErrorCatalogXCTests: XCTestCase {
     // MARK: unknown
 
     func testUnknownCodeIsTheUnknownErrorWithDetails() {
-        for raw: UInt32 in [0, 26, 99, 0xFFFF_FFFF] {
+        for raw: UInt32 in [0, 27, 99, 0xFFFF_FFFF] {
             let entry = ErrorCatalog.entry(forErrorCode: raw)
             XCTAssertEqual(entry.title, "Неизвестная ошибка", "\(raw)")
             XCTAssertTrue(entry.showsDetails)
@@ -110,9 +119,12 @@ final class ErrorCatalogXCTests: XCTestCase {
         XCTAssertEqual(ErrorCatalog.entry(forAckCode: 2).title, "Неизвестная ошибка")
         let report = ControlV2ErrorReport(code: 99, failedKind: 6, state: ControlV2State.running.rawValue)
         let presentation = ErrorPresentation.control(report, context: ErrorContext(requestID: 4, bundleURL: nil))
-        XCTAssertEqual(presentation.title, "Неизвестная ошибка")
-        XCTAssertEqual(presentation.details?.contains("Код: неизвестный (99)"), true)
-        XCTAssertEqual(presentation.details?.contains("Запрос: 4"), true)
+        XCTAssertEqual(presentation.title, localizedTitle(ErrorCatalog.unknown))
+        let codeLabel = localizedText("details.code", "Code:")
+        let unknownCode = localizedText("details.unknown_code", "unknown")
+        let requestLabel = localizedText("details.request", "Request:")
+        XCTAssertEqual(presentation.details?.contains("\(codeLabel) \(unknownCode) (99)"), true)
+        XCTAssertEqual(presentation.details?.contains("\(requestLabel) 4"), true)
     }
 
     // MARK: rules of the text
@@ -128,7 +140,7 @@ final class ErrorCatalogXCTests: XCTestCase {
             XCTAssertEqual(entry.titleKey, entry.key + ".title")
             XCTAssertNotNil(entry.key.range(of: "^[a-z]+(\\.[a-z_]+)+$", options: .regularExpression), "key \(entry.key)")
         }
-        XCTAssertEqual(allEntries.count, 1 + 25 + 2 + 9 + 8 + LibraryIssue.allCases.count + HostConditionIssue.allCases.count)
+        XCTAssertEqual(allEntries.count, 1 + 26 + 2 + 9 + 9 + LibraryIssue.allCases.count + HostConditionIssue.allCases.count)
     }
 
     func testTitlesHaveNoCodesDigitsOrPaths() {
@@ -199,16 +211,27 @@ final class ErrorCatalogXCTests: XCTestCase {
     func testDetailsHoldTheCodeTheRequestTheLogAndTheTime() throws {
         let report = ControlV2ErrorReport(code: .pauseTimeout, failedKind: ControlV2Kind.pause.rawValue, state: ControlV2State.running.rawValue)
         let presentation = ErrorPresentation.control(report, context: context(id: 3))
-        XCTAssertEqual(presentation.title, "Машина не успела приостановиться")
+        XCTAssertEqual(presentation.title, localizedTitle(ErrorCatalog.entry(for: ControlV2ErrorCode.pauseTimeout)))
         let details = try XCTUnwrap(presentation.details)
-        XCTAssertTrue(details.contains("Код: pause_timeout (10)"), details)
-        XCTAssertTrue(details.contains("Запрос: 3"), details)
-        XCTAssertTrue(details.contains("Журнал: vmhost.log пока не ведётся"), "the log does not exist yet: the text says so, no invented path\n\(details)")
-        XCTAssertNotNil(details.range(of: "Время: \\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d [+-]\\d{4}", options: .regularExpression), details)
-        let logged = ErrorPresentation.control(report, context: context(id: 3, logExists: true))
-        XCTAssertTrue(logged.details?.contains("Журнал: /tmp/Test.odvm/logs/vmhost.log") == true, "the path of the log, when there is one")
+        let codeLabel = localizedText("details.code", "Code:")
+        let requestLabel = localizedText("details.request", "Request:")
+        let timeLabel = NSRegularExpression.escapedPattern(for: localizedText("details.time", "Time:"))
+        XCTAssertTrue(details.contains("\(codeLabel) pause_timeout (10)"), details)
+        XCTAssertTrue(details.contains("\(requestLabel) 3"), details)
+        XCTAssertTrue(details.contains(localizedText("details.log_not_started", "Log: vmhost.log is not available yet")),
+                      "the log does not exist yet: the text says so, no invented path\n\(details)")
+        XCTAssertNotNil(details.range(of: "\(timeLabel) \\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d [+-]\\d{4}", options: .regularExpression), details)
+        let bundle = URL(fileURLWithPath: "/tmp/Машина 100%.odvm")
+        let logPath = bundle.appendingPathComponent("logs/vmhost.log").path
+        let logged = ErrorPresentation.control(
+            report,
+            context: ErrorContext(requestID: 3, bundleURL: bundle, date: Date(timeIntervalSince1970: 0), logExists: { _ in true })
+        )
+        let logLabel = localizedText("details.log", "Log: %@").components(separatedBy: "%@").first?.trimmingCharacters(in: .whitespaces) ?? ""
+        XCTAssertTrue(logged.details?.contains("\(logLabel) \(logPath)") == true, "the exact log path survives localization and formatting")
         let unknownRequest = ErrorPresentation.control(report, context: context())
-        XCTAssertTrue(unknownRequest.details?.contains("Запрос: не определён") == true)
+        let unknownRequestText = "\(requestLabel) \(localizedText("details.request_unknown", "unknown"))"
+        XCTAssertTrue(unknownRequest.details?.contains(unknownRequestText) == true)
         XCTAssertFalse(presentation.title.contains("pause_timeout") || presentation.title.contains("10"), "the headline has no code")
     }
 
@@ -221,16 +244,21 @@ final class ErrorCatalogXCTests: XCTestCase {
         let report = ControlV2ErrorReport(code: .invalidName, failedKind: 5, state: 1, aux0: 4, detail: "disk root.raw")
         let presentation = ErrorPresentation.control(report, context: context(id: 1))
         XCTAssertFalse(presentation.title.contains("root.raw") || presentation.message.contains("root.raw"))
-        XCTAssertEqual(presentation.details?.contains("Сообщение процесса: disk root.raw"), true)
+        let expectedMessage = AppLocalization.format("details.process_message", defaultValue: "Process message: %@", arguments: ["disk root.raw"])
+        XCTAssertEqual(presentation.details?.contains(expectedMessage), true)
     }
 
     func testSignalIsAProcessCrashNotAGuestError() throws {
         let exit = ControlClientExit(termination: .signaled(9), startRejection: nil)
         let presentation = try XCTUnwrap(ErrorPresentation.exit(exit, context: context()))
-        XCTAssertEqual(presentation.title, "Процесс машины аварийно завершился")
-        XCTAssertEqual(presentation.details?.contains("Сигнал: 9"), true)
-        XCTAssertEqual(presentation.details?.contains("Код: сигнал 9"), true)
-        XCTAssertFalse(presentation.fullText.lowercased().contains("повтор"))
+        XCTAssertEqual(presentation.title, localizedTitle(ErrorCatalog.entry(for: .killedBySignal)))
+        let signalLabel = AppLocalization.format("details.signal", defaultValue: "Signal: %@", arguments: ["9"])
+        let codeLabel = localizedText("details.code", "Code:")
+        let signalName = localizedText("details.signal_name", "signal")
+        XCTAssertEqual(presentation.details?.contains(signalLabel), true)
+        XCTAssertEqual(presentation.details?.contains("\(codeLabel) \(signalName) 9"), true)
+        let text = presentation.fullText.lowercased()
+        XCTAssertFalse(text.contains("повтор") || text.contains("repeat") || text.contains("try again"))
     }
 
     func testNormalEndAndUnavailableStatusSayNothing() {
@@ -243,26 +271,28 @@ final class ErrorCatalogXCTests: XCTestCase {
         let presentation = try XCTUnwrap(ErrorPresentation.exit(exit, context: context()))
         XCTAssertEqual(presentation.entry, ErrorCatalog.entry(for: ControlV2ErrorCode.ioError))
         let details = try XCTUnwrap(presentation.details)
-        XCTAssertTrue(details.contains("Код: io_error (24)"), details)
+        let codeLabel = localizedText("details.code", "Code:")
+        XCTAssertTrue(details.contains("\(codeLabel) io_error (24)"), details)
         XCTAssertTrue(details.contains("errno: 13"), details)
-        XCTAssertTrue(details.contains("Статус процесса: 3"), details)
+        XCTAssertTrue(details.contains(AppLocalization.format("details.process_status", defaultValue: "Process status: %@", arguments: ["3"])), details)
     }
 
     func testLocalRefusalDetailsNameTheFieldAndSayThatNothingWasSpawned() throws {
         let presentation = ErrorPresentation.refusal(.unsupported(field: "audio"), context: context())
         let details = try XCTUnwrap(presentation.details)
-        XCTAssertTrue(details.contains("Код: unsupported (4)"), details)
-        XCTAssertTrue(details.contains("audio"), details)
-        XCTAssertTrue(details.contains("Процесс машины не запускался"), details)
+        let codeLabel = localizedText("details.code", "Code:")
+        XCTAssertTrue(details.contains("\(codeLabel) unsupported (4)"), details)
+        XCTAssertTrue(details.contains(AppLocalization.format("details.config_field", defaultValue: "Configuration field: %@", arguments: ["audio"])), details)
+        XCTAssertTrue(details.contains(localizedText("details.process_not_started", "The machine process was not started")), details)
     }
 
     func testLibraryErrorsHaveNoLogLineAndNoPathInTheHeadline() throws {
-        let presentation = ErrorPresentation.library(.notADirectory, technical: "Путь: /very/long/path", context: context())
+        let presentation = ErrorPresentation.library(.notADirectory, technical: "Path: /very/long/path", context: context())
         XCTAssertFalse(presentation.title.contains("/very"))
         let details = try XCTUnwrap(presentation.details)
         XCTAssertTrue(details.contains("/very/long/path"))
         XCTAssertFalse(details.contains("vmhost.log"), "a library error is not about a running machine")
-        XCTAssertFalse(details.contains("Запрос:"))
+        XCTAssertFalse(details.contains(localizedText("details.request", "Request:")))
     }
 
     func testRemovalErrorsMapToCatalogEntries() {

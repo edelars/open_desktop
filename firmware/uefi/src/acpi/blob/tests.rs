@@ -9,7 +9,7 @@ use crate::acpi::fadt::build_fadt;
 use crate::acpi::fadt::{build_facs, validate_facs, validate_fadt};
 use crate::acpi::madt::build_madt;
 use crate::acpi::madt::{validate_madt, validate_madt_for_cpu_count};
-use crate::acpi::manifest::{AcpiPmEntry, BoardManifest, DeviceEntry};
+use crate::acpi::manifest::{AcpiPmEntry, BoardManifest, DeviceEntry, PciRoute};
 use crate::acpi::mcfg::validate_mcfg;
 use crate::acpi::rsdp::{validate_rsdp, validate_xsdt};
 use crate::acpi::table::byte_sum;
@@ -77,6 +77,36 @@ fn runtime_cpu_count_one_preserves_blob_and_two_matches_madt_and_dsdt() {
         ]
     ));
     validate_dsdt(dsdt).unwrap();
+}
+
+#[test]
+fn optional_com2_changes_the_manifest_hash_and_emits_a_second_serial_resource() {
+    let mut devices = STAGE4_DEVICES.to_vec();
+    devices.push(DeviceEntry {
+        device_type: device_type::COM2,
+        flags: FLAG_PRESENT | FLAG_PIO,
+        base: 0x2f8,
+        length: 8,
+        gsi: 3,
+        param0: 2,
+        ..DeviceEntry::default()
+    });
+    let blob = build(&devices, 0);
+    assert_ne!(&blob[0x10..0x30], &manifest_hash(&STAGE4_DEVICES).unwrap());
+    let dsdt = table(&blob, b"DSDT");
+    assert_eq!(
+        dsdt.windows(4)
+            .filter(|bytes| *bytes == [0x41, 0xD0, 0x05, 0x01])
+            .count(),
+        2
+    );
+
+    devices.push(devices[8]);
+    let mut out = [0; STAGE4_BLOB_CAPACITY];
+    assert_eq!(
+        build_blob(&devices, &mut out),
+        Err(BlobError::Manifest(ManifestError::DeviceTypeNotUnique(11)))
+    );
 }
 
 /// Directory entry `i` as (signature, payload offset, length).
@@ -160,7 +190,97 @@ fn linux_nvme_dsdt_describes_the_bar_and_hardwired_inta() {
     );
 }
 
+/// ISSUE-702: the run-time segments of the ROM with the NVMe PCI route and an audio function from
+/// the ECAM scan: both windows and both routes, NVMe first; the packaged blob (no scan) is the
+/// one without the function, and a function window on the NVMe window is refused.
+#[test]
+fn runtime_tables_add_the_scanned_pci_functions_after_nvme() {
+    let audio = PciRoute::new(7, 0xFC00_C000, 0x4000, 19).unwrap();
+    let mut out = vec![0; BUILD_CAPACITY];
+    let segments = build_segments::<false>(&LINUX_NVME_DEVICES, &[audio], &mut out).unwrap();
+    let dsdt_len = le32(&out, segments.payload + RSDP_SLOT_LEN + 4) as usize;
+    let dsdt = &out[segments.payload + RSDP_SLOT_LEN..][..dsdt_len];
+    assert_eq!(validate_dsdt(dsdt), Ok(()));
+    assert_nvme_resources_with(dsdt, &[(7, 19)]);
+    let blob = build(&LINUX_NVME_DEVICES, 0);
+    assert_ne!(table(&blob, b"DSDT"), dsdt);
+    let clash = PciRoute::new(7, 0xFC00_4000, 0x4000, 19).unwrap();
+    assert_eq!(
+        build_segments::<false>(&LINUX_NVME_DEVICES, &[clash], &mut out).err(),
+        Some(BlobError::Manifest(ManifestError::BadPciFunction))
+    );
+}
+
+#[test]
+fn runtime_cpu_count_and_scanned_pci_routes_share_one_blob() {
+    let audio = PciRoute::new(7, 0xFC00_C000, 0x4000, 19).unwrap();
+    let mut out = vec![0; BUILD_CAPACITY];
+    let segments = build_segments_for_cpu_count_and_routes::<false>(
+        &LINUX_NVME_DEVICES,
+        &[audio],
+        2,
+        &mut out,
+    )
+    .unwrap();
+    let payload = &out[segments.payload..segments.facs];
+    let dsdt_len = le32(payload, RSDP_SLOT_LEN + 4) as usize;
+    let dsdt = &payload[RSDP_SLOT_LEN..RSDP_SLOT_LEN + dsdt_len];
+    assert_eq!(validate_dsdt(dsdt), Ok(()));
+    assert!(dsdt.windows(4).any(|bytes| bytes == b"CPU1"));
+    assert_nvme_resources_with(dsdt, &[(7, 19)]);
+
+    let madt_at = segments.payload + align_up(RSDP_SLOT_LEN + dsdt_len, TABLE_ALIGN);
+    let madt_len = le32(&out, madt_at + 4) as usize;
+    let madt = &out[madt_at..madt_at + madt_len];
+    assert_eq!(validate_madt_for_cpu_count(madt, 2), Ok(()));
+}
+
+/// ISSUE-702: the largest board the installer builds — PCI NVMe, the three opt-in functions, TPM
+/// CRB and RTC — fits the run-time buffer (`BUILD_CAPACITY`), and its DSDT carries four `_PRT`
+/// entries and four `DWordMemory` windows with consistent package lengths (`validate_dsdt`).
+#[test]
+fn the_largest_board_fits_the_runtime_buffer_with_four_routes() {
+    let mut devices = LINUX_NVME_DEVICES.to_vec();
+    devices[5].flags = FLAG_PRESENT;
+    devices[5].base = 0xfed4_0000;
+    devices[5].length = 0x5000;
+    devices.push(DeviceEntry {
+        device_type: device_type::RTC_CMOS,
+        flags: FLAG_PRESENT | FLAG_PIO,
+        base: 0x70,
+        length: 2,
+        gsi: GSI_NONE,
+        irq_flags: 0,
+        param0: 1_704_067_200,
+        param1: 0,
+    });
+    let functions = [
+        PciRoute::new(5, 0xFC00_8000, 0x4000, 17).unwrap(),
+        PciRoute::new(6, 0xFC02_0000, 0x2_0000, 18).unwrap(),
+        PciRoute::new(7, 0xFC00_C000, 0x4000, 19).unwrap(),
+    ];
+    let mut out = vec![0; BUILD_CAPACITY];
+    let segments = build_segments::<false>(&devices, &functions, &mut out).unwrap();
+    assert!(segments.end <= BUILD_CAPACITY);
+    let dsdt_len = le32(&out, segments.payload + RSDP_SLOT_LEN + 4) as usize;
+    let dsdt = &out[segments.payload + RSDP_SLOT_LEN..][..dsdt_len];
+    assert_eq!(validate_dsdt(dsdt), Ok(()));
+    assert_nvme_resources_with(dsdt, &[(5, 17), (6, 18), (7, 19)]);
+    let windows = dsdt
+        .windows(6)
+        .filter(|w| *w == [0x87, 0x17, 0, 0, 0x0c, 1])
+        .count();
+    assert_eq!(windows, 4);
+    assert!(dsdt.windows(8).any(|w| w == b"MSFT0101"));
+    assert!(dsdt.windows(4).any(|w| w == b"RTC0"));
+}
+
 fn assert_nvme_resources(dsdt: &[u8]) {
+    assert_nvme_resources_with(dsdt, &[]);
+}
+
+/// The NVMe window and route, followed in `_PRT` by INTA routes of `functions` (slot, GSI).
+fn assert_nvme_resources_with(dsdt: &[u8], functions: &[(u8, u8)]) {
     let window = [
         0x87, 0x17, 0, 0, 0x0c, 1, // DWordMemory, producer, positive decode, fixed, RW.
         0, 0, 0, 0, // Granularity.
@@ -169,10 +289,11 @@ fn assert_nvme_resources(dsdt: &[u8]) {
         0, 0, 0, 0, // Translation.
         0, 0x40, 0, 0, // Length.
     ];
-    let route = [
-        0x08, b'_', b'P', b'R', b'T', 0x12, 0x0e, 1, 0x12, 0x0b, 4, 0x0c, 0xff, 0xff, 4, 0, 0, 0,
-        0x0a, 16,
-    ];
+    let count = 1 + functions.len() as u8;
+    let mut route = vec![0x08, b'_', b'P', b'R', b'T', 0x12, 2 + 12 * count, count];
+    for &(slot, gsi) in [(4, 16)].iter().chain(functions) {
+        route.extend([0x12, 0x0b, 4, 0x0c, 0xff, 0xff, slot, 0, 0, 0, 0x0a, gsi]);
+    }
     assert!(dsdt.windows(window.len()).any(|bytes| bytes == window));
     assert!(dsdt.windows(route.len()).any(|bytes| bytes == route));
 }
@@ -525,4 +646,81 @@ fn fixture_equals_the_runtime_blob() {
     const FIXTURE: &[u8] =
         include_bytes!("../../../../../tests/fixtures/guest/stage4/acpi_blob/stage4_acpi_blob.bin");
     assert_eq!(FIXTURE, build(&STAGE4_DEVICES, 0).as_slice());
+}
+
+#[test]
+fn multi_nvme_routes_and_all_opt_in_functions_fit_runtime_tables() {
+    let mut devices = LINUX_NVME_DEVICES.to_vec();
+    for (base, slot, gsi) in [
+        (0xfc04_0000, 8, 20),
+        (0xfc04_4000, 9, 21),
+        (0xfc04_8000, 10, 22),
+    ] {
+        devices.push(DeviceEntry {
+            base,
+            param0: slot,
+            gsi,
+            ..LINUX_NVME_DEVICES[7]
+        });
+    }
+    let functions = [
+        PciRoute::new(5, 0xfc00_8000, 0x4000, 17).unwrap(),
+        PciRoute::new(6, 0xfc02_0000, 0x20000, 18).unwrap(),
+        PciRoute::new(7, 0xfc00_c000, 0x4000, 19).unwrap(),
+    ];
+    let mut out = vec![0; BUILD_CAPACITY];
+    let segments = build_segments::<false>(&devices, &functions, &mut out).unwrap();
+    let dsdt_len = le32(&out, segments.payload + RSDP_SLOT_LEN + 4) as usize;
+    let dsdt = &out[segments.payload + RSDP_SLOT_LEN..][..dsdt_len];
+    assert_eq!(validate_dsdt(dsdt), Ok(()));
+    for (slot, gsi) in [
+        (4, 16),
+        (8, 20),
+        (9, 21),
+        (10, 22),
+        (5, 17),
+        (6, 18),
+        (7, 19),
+    ] {
+        let route = [0x12, 0x0b, 4, 0x0c, 0xff, 0xff, slot, 0, 0, 0, 0x0a, gsi];
+        assert!(dsdt.windows(route.len()).any(|bytes| bytes == route));
+    }
+    for base in [0xfc00_4000u32, 0xfc04_0000, 0xfc04_4000, 0xfc04_8000] {
+        assert!(dsdt.windows(4).any(|bytes| bytes == base.to_le_bytes()));
+    }
+    assert_eq!(
+        dsdt.windows(6)
+            .filter(|w| *w == [0x87, 0x17, 0, 0, 0x0c, 1])
+            .count(),
+        7
+    );
+    devices.push(devices[7]);
+    assert_eq!(
+        build_segments::<false>(&devices, &[], &mut out).err(),
+        Some(BlobError::Manifest(ManifestError::BadPciNvme))
+    );
+}
+
+#[test]
+fn scanned_tools_nvme_is_routed_once_even_if_handoff_also_names_it() {
+    let route = PciRoute::new(8, 0xfc04_0000, 0x4000, 20).unwrap();
+    let mut out = vec![0; BUILD_CAPACITY];
+    for in_handoff in [false, true] {
+        let mut devices = LINUX_NVME_DEVICES.to_vec();
+        if in_handoff {
+            devices.push(DeviceEntry {
+                base: 0xfc04_0000,
+                param0: 8,
+                gsi: 20,
+                ..LINUX_NVME_DEVICES[7]
+            });
+        }
+        let segments = build_segments::<false>(&devices, &[route], &mut out).unwrap();
+        let dsdt_len = le32(&out, segments.payload + RSDP_SLOT_LEN + 4) as usize;
+        let dsdt = &out[segments.payload + RSDP_SLOT_LEN..][..dsdt_len];
+        assert_eq!(validate_dsdt(dsdt), Ok(()));
+        let prt = [0x12, 0x0b, 4, 0x0c, 0xff, 0xff, 8, 0, 0, 0, 0x0a, 20];
+        assert_eq!(dsdt.windows(prt.len()).filter(|w| *w == prt).count(), 1);
+        assert!(dsdt.windows(4).any(|w| w == 0xfc04_0000u32.to_le_bytes()));
+    }
 }

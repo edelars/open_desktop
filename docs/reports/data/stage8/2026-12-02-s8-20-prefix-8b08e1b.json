@@ -1,0 +1,305 @@
+{
+  "invocation": [
+    "tools/bench/s8_20_prefix_bench.py",
+    "--runner",
+    "work/stage8/s8-20-measure/archive-target/release/od-runner",
+    "--fixtures",
+    "work/stage8/s8-20-baseline",
+    "--out",
+    "work/stage8/s8-20-measure/proposed-8b08e1b.json",
+    "--budget",
+    "50000000",
+    "--repeats",
+    "3",
+    "--firmware-sha256",
+    "521493a767e38fbbf09964bad3423aec25743f289d5b84306b029d3922466903",
+    "--disk-sha256",
+    "dab109b55c71aa3a2413fd513057794afef4d5da618ad304f18474550a3f75a9",
+    "--build-revision",
+    "8b08e1b",
+    "--build-command",
+    "cargo build -p od-runner --release --locked --offline --manifest-path work/stage8/s8-20-measure/source-8b08e1b/Cargo.toml --target-dir work/stage8/s8-20-measure/archive-target"
+  ],
+  "host": {
+    "platform": "macOS-26.7.1-arm64-arm-64bit-Mach-O",
+    "cpu": "Apple M3 Max",
+    "memory_bytes": 38654705664,
+    "rustc_at_run": "rustc 1.99.0 (b940084d7 2026-09-28)\nbinary: rustc\ncommit-hash: b940084d7eb6a299eb4bfeb8e34901bc051e7ac4\ncommit-date: 2026-09-28\nhost: aarch64-apple-darwin\nrelease: 1.99.0\nLLVM version: 23.1.1"
+  },
+  "runner_build": {
+    "revision": "8b08e1b",
+    "command": "cargo build -p od-runner --release --locked --offline --manifest-path work/stage8/s8-20-measure/source-8b08e1b/Cargo.toml --target-dir work/stage8/s8-20-measure/archive-target",
+    "note": "supplied by caller; verify against build records"
+  },
+  "uid": 501,
+  "nice": -5,
+  "budget": 50000000,
+  "repeats": 3,
+  "hashes": {
+    "runner": "3f716a543fddcf63cc251a763d6246027df43fda15c02422802e84bf871675ab",
+    "firmware": "521493a767e38fbbf09964bad3423aec25743f289d5b84306b029d3922466903",
+    "disk": "dab109b55c71aa3a2413fd513057794afef4d5da618ad304f18474550a3f75a9"
+  },
+  "series": {
+    "FV": [
+      {
+        "argv": [
+          "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-measure/archive-target/release/od-runner",
+          "boot-firmware",
+          "--image",
+          "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-baseline/firmware.bin",
+          "--budget",
+          "50000000",
+          "--com1-out",
+          "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-measure/proposed-8b08e1b-FV-0.com1",
+          "--nvme-image",
+          "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-baseline/disk.raw",
+          "--tpm",
+          "--nvram-out",
+          "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-measure/proposed-8b08e1b-FV.nvram",
+          "--fv-app",
+          "hello"
+        ],
+        "warmup": true,
+        "wall_ns": 24109139750,
+        "pid": 47733,
+        "uid": 501,
+        "nice": -5,
+        "runner_exit": 5,
+        "guest": {
+          "status": "error",
+          "exit": "budget_exhausted",
+          "retired": 50000000,
+          "quanta": 3606,
+          "handoff_sha256": "cddaf98b5c030793fcf37faff560db254515ee612644f7bd7f4b4cfc121ad5fe",
+          "tsc_hz": 1000000000
+        }
+      },
+      {
+        "argv": [
+          "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-measure/archive-target/release/od-runner",
+          "boot-firmware",
+          "--image",
+          "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-baseline/firmware.bin",
+          "--budget",
+          "50000000",
+          "--com1-out",
+          "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-measure/proposed-8b08e1b-FV-1.com1",
+          "--nvme-image",
+          "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-baseline/disk.raw",
+          "--tpm",
+          "--nvram-out",
+          "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-measure/proposed-8b08e1b-FV.nvram",
+          "--fv-app",
+          "hello"
+        ],
+        "warmup": false,
+        "wall_ns": 24967296834,
+        "pid": 48078,
+        "uid": 501,
+        "nice": -5,
+        "runner_exit": 5,
+        "guest": {
+          "status": "error",
+          "exit": "budget_exhausted",
+          "retired": 50000000,
+          "quanta": 3606,
+          "handoff_sha256": "cddaf98b5c030793fcf37faff560db254515ee612644f7bd7f4b4cfc121ad5fe",
+          "tsc_hz": 1000000000
+        }
+      },
+      {
+        "argv": [
+          "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-measure/archive-target/release/od-runner",
+          "boot-firmware",
+          "--image",
+          "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-baseline/firmware.bin",
+          "--budget",
+          "50000000",
+          "--com1-out",
+          "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-measure/proposed-8b08e1b-FV-2.com1",
+          "--nvme-image",
+          "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-baseline/disk.raw",
+          "--tpm",
+          "--nvram-out",
+          "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-measure/proposed-8b08e1b-FV.nvram",
+          "--fv-app",
+          "hello"
+        ],
+        "warmup": false,
+        "wall_ns": 23277275333,
+        "pid": 48823,
+        "uid": 501,
+        "nice": -5,
+        "runner_exit": 5,
+        "guest": {
+          "status": "error",
+          "exit": "budget_exhausted",
+          "retired": 50000000,
+          "quanta": 3606,
+          "handoff_sha256": "cddaf98b5c030793fcf37faff560db254515ee612644f7bd7f4b4cfc121ad5fe",
+          "tsc_hz": 1000000000
+        }
+      },
+      {
+        "argv": [
+          "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-measure/archive-target/release/od-runner",
+          "boot-firmware",
+          "--image",
+          "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-baseline/firmware.bin",
+          "--budget",
+          "50000000",
+          "--com1-out",
+          "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-measure/proposed-8b08e1b-FV-3.com1",
+          "--nvme-image",
+          "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-baseline/disk.raw",
+          "--tpm",
+          "--nvram-out",
+          "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-measure/proposed-8b08e1b-FV.nvram",
+          "--fv-app",
+          "hello"
+        ],
+        "warmup": false,
+        "wall_ns": 25428809334,
+        "pid": 48990,
+        "uid": 501,
+        "nice": -5,
+        "runner_exit": 5,
+        "guest": {
+          "status": "error",
+          "exit": "budget_exhausted",
+          "retired": 50000000,
+          "quanta": 3606,
+          "handoff_sha256": "cddaf98b5c030793fcf37faff560db254515ee612644f7bd7f4b4cfc121ad5fe",
+          "tsc_hz": 1000000000
+        }
+      }
+    ],
+    "ESP": [
+      {
+        "argv": [
+          "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-measure/archive-target/release/od-runner",
+          "boot-firmware",
+          "--image",
+          "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-baseline/firmware.bin",
+          "--budget",
+          "50000000",
+          "--com1-out",
+          "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-measure/proposed-8b08e1b-ESP-0.com1",
+          "--nvme-image",
+          "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-baseline/disk.raw",
+          "--tpm",
+          "--nvram-out",
+          "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-measure/proposed-8b08e1b-ESP.nvram"
+        ],
+        "warmup": true,
+        "wall_ns": 24695833042,
+        "pid": 49529,
+        "uid": 501,
+        "nice": -5,
+        "runner_exit": 5,
+        "guest": {
+          "status": "error",
+          "exit": "budget_exhausted",
+          "retired": 50000000,
+          "quanta": 3606,
+          "handoff_sha256": "eaab15873b6eee34e5100b352f429456d5803e196d96cabf25756a5adf5ca29b",
+          "tsc_hz": 1000000000
+        }
+      },
+      {
+        "argv": [
+          "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-measure/archive-target/release/od-runner",
+          "boot-firmware",
+          "--image",
+          "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-baseline/firmware.bin",
+          "--budget",
+          "50000000",
+          "--com1-out",
+          "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-measure/proposed-8b08e1b-ESP-1.com1",
+          "--nvme-image",
+          "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-baseline/disk.raw",
+          "--tpm",
+          "--nvram-out",
+          "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-measure/proposed-8b08e1b-ESP.nvram"
+        ],
+        "warmup": false,
+        "wall_ns": 25599406084,
+        "pid": 49883,
+        "uid": 501,
+        "nice": -5,
+        "runner_exit": 5,
+        "guest": {
+          "status": "error",
+          "exit": "budget_exhausted",
+          "retired": 50000000,
+          "quanta": 3606,
+          "handoff_sha256": "eaab15873b6eee34e5100b352f429456d5803e196d96cabf25756a5adf5ca29b",
+          "tsc_hz": 1000000000
+        }
+      },
+      {
+        "argv": [
+          "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-measure/archive-target/release/od-runner",
+          "boot-firmware",
+          "--image",
+          "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-baseline/firmware.bin",
+          "--budget",
+          "50000000",
+          "--com1-out",
+          "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-measure/proposed-8b08e1b-ESP-2.com1",
+          "--nvme-image",
+          "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-baseline/disk.raw",
+          "--tpm",
+          "--nvram-out",
+          "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-measure/proposed-8b08e1b-ESP.nvram"
+        ],
+        "warmup": false,
+        "wall_ns": 25274364041,
+        "pid": 50573,
+        "uid": 501,
+        "nice": -5,
+        "runner_exit": 5,
+        "guest": {
+          "status": "error",
+          "exit": "budget_exhausted",
+          "retired": 50000000,
+          "quanta": 3606,
+          "handoff_sha256": "eaab15873b6eee34e5100b352f429456d5803e196d96cabf25756a5adf5ca29b",
+          "tsc_hz": 1000000000
+        }
+      },
+      {
+        "argv": [
+          "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-measure/archive-target/release/od-runner",
+          "boot-firmware",
+          "--image",
+          "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-baseline/firmware.bin",
+          "--budget",
+          "50000000",
+          "--com1-out",
+          "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-measure/proposed-8b08e1b-ESP-3.com1",
+          "--nvme-image",
+          "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-baseline/disk.raw",
+          "--tpm",
+          "--nvram-out",
+          "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage8/s8-20-measure/proposed-8b08e1b-ESP.nvram"
+        ],
+        "warmup": false,
+        "wall_ns": 26457734083,
+        "pid": 50876,
+        "uid": 501,
+        "nice": -5,
+        "runner_exit": 5,
+        "guest": {
+          "status": "error",
+          "exit": "budget_exhausted",
+          "retired": 50000000,
+          "quanta": 3606,
+          "handoff_sha256": "eaab15873b6eee34e5100b352f429456d5803e196d96cabf25756a5adf5ca29b",
+          "tsc_hz": 1000000000
+        }
+      }
+    ]
+  }
+}

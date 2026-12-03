@@ -1,0 +1,57 @@
+S10-16 signed native AppKit → product window → profile16 ConIn smoke (2026-12-01)
+Host: macOS 26.7.1, Apple Silicon, Xcode 27.0 SDK.
+Scope: native app/window acceptance only; guest OS delivery is not tested (`GUEST_DELIVERY=0`).
+
+SDK interpretation:
+  /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/System/Library/Frameworks/AppKit.framework/Headers/NSRunningApplication.h:34-42
+  `NSApplicationActivationPolicyRegular=0`, `Accessory=1`, `Prohibited=2`.
+  The SDK documents Regular as the default for bundled apps unless overridden by Info.plist.
+  Therefore `current=0` means `.regular`; `setActivationPolicy(.regular)=false` alone is not evidence of prohibited policy or a failed activation.
+
+Fixture:
+  ODFWIMG1 ConIn image, 4 MiB, SHA-256 9c995f17c017b24d2e30efc380311c36c239cb3c909ecaa14831d374120aaefb.
+
+Signed app:
+  Debug OpenDesktop app built from restored baseline source with `swift build --package-path apps --product OpenDesktop` and `python3 tools/build/build_app_bundle.py --configuration debug --skip-build --output /private/tmp/od-s1016-baseline`.
+  Replaced the nested helper with existing `apps/.build/release/od-vmhost`, then ad-hoc signed helper and app and passed `codesign --verify --strict --deep`.
+  Bundled release VMHost SHA-256: e2abddd877bdc9245b0fca44257ce1386def7f4f66c509a5ab8ab4a903a17005.
+
+Tracked acceptance harness command (fresh machine/log paths):
+  python3 tests/system/native_conin_app_smoke.py --app /private/tmp/od-s1016-baseline/OpenDesktop.app --machine /private/tmp/od-s1016-official-machine.odvm --firmware-image /private/tmp/od-s1016-conin.odfw --host-log /private/tmp/od-s1016-official-host.log --result-log /private/tmp/od-s1016-official-result.log --timeout 230
+  Result: exit 0. The app and VMHost result markers follow.
+
+App stderr/result marker:
+  S10-16 activation requested policySet=false current=0 active=false
+  S10-16 ACTIVATION WAIT pid=76880 window=186355 visible=true activeSpace=true key=false frontmostPID=76880
+  S10-16 READY generation=2 sha256=5fb54a52d1ff462760e082c3affd1c70184d14b36c32b805cf531bba28347279
+  S10-16 DOWN generation=3 sha256=c496aeb060e1332889e16df0e7374e97ec40b98cb9231342dd96f01b3c3b2e27
+  S10-16 UP generation=4 sha256=ce8d0b31eed3a2a78cc828b265788551a28734e80fc823f96a0ade93d42438a1
+  S10-16 ACTIVE KEY CAPTURE; UNCAPTURED REJECTED; PAUSE RESUME STOP EXIT0 REAP INPUT WINDOW CLOSED PASS
+
+VMHost stderr/result marker:
+  od-vmhost: input-owner ConIn READY generation=2 epoch=1 sha256=5fb54a52d1ff462760e082c3affd1c70184d14b36c32b805cf531bba28347279 GUEST_DELIVERY=0
+  od-vmhost: input-owner ConIn DOWN generation=3 epoch=1 sha256=c496aeb060e1332889e16df0e7374e97ec40b98cb9231342dd96f01b3c3b2e27
+  od-vmhost: input-owner ConIn UP generation=4 epoch=1 sha256=ce8d0b31eed3a2a78cc828b265788551a28734e80fc823f96a0ade93d42438a1
+  od-vmhost: control-v2: firmware-owner test stopped acceptedInput=3 keyboardUsages=0007/0004:DOWN,0007/0004:UP keyboardUsageOverflow=0
+  od-vmhost: input-owner endpoint_unbound=true
+  od-vmhost: input-owner summary accepted=3 focus_lost=1 queue_full_retry=0 stale_abs=0 wheel_accepted=0 unsupported=0 absent=0
+  App exit 0; temporary process group was gone after leader exit.
+
+Interpretation: the first activation line is sampled before activation and before the key-window assertion. The app is already Regular despite the setter returning false. `NSApp.activate(ignoringOtherApps: true)` brought it to the foreground (the activation-wait foreground PID equals the app PID); the existing `isActive` and key-window waits then passed. The smoke accepted the exact A DOWN/UP pair and verified ConIn and full-frame generations 2/3/4. The temporary early-guard probe from the preceding experiment incorrectly treated the false setter return as fatal and exited before VMHost/window creation; that run did not test activation. Its temporary source changes were removed before this baseline acceptance.
+
+Diagnostic boundary: an initial signed-app run with the debug VMHost helper did not reach profile16 running and showed only `waiting_for=READY chunks=8`; it is not activation evidence. The successful tracked and one-off runs used the release VMHost helper. An instrumented one-off run with only temporary early logging also passed the full native smoke (app PID 74249); a second run on restored baseline passed through the tracked `native_conin_app_smoke.py` harness as recorded above.
+
+Temporary no-guard diagnostic run (one-off Python process-group harness, no tracked harness changes):
+  App exit 0; process_group=gone.
+  S10-16 EARLY ACTIVATION POLICY set=false current=0 active=false bundle=/private/tmp/od-s1016-noguard/OpenDesktop.app LSBackgroundOnly=unset
+  S10-16 activation attempt current=0 active=false
+  S10-16 ACTIVATION WAIT pid=74249 window=186341 visible=true activeSpace=true key=false frontmostPID=74249
+  S10-16 READY generation=2 sha256=5fb54a52d1ff462760e082c3affd1c70184d14b36c32b805cf531bba28347279
+  S10-16 DOWN generation=3 sha256=c496aeb060e1332889e16df0e7374e97ec40b98cb9231342dd96f01b3c3b2e27
+  S10-16 UP generation=4 sha256=ce8d0b31eed3a2a78cc828b265788551a28734e80fc823f96a0ade93d42438a1
+  S10-16 ACTIVE KEY CAPTURE; UNCAPTURED REJECTED; PAUSE RESUME STOP EXIT0 REAP INPUT WINDOW CLOSED PASS
+  VMHost summary: acceptedInput=3 keyboardUsages=0007/0004:DOWN,0007/0004:UP keyboardUsageOverflow=0; accepted=3 focus_lost=1 endpoint_unbound=true; exit 0.
+  The `ACTIVATION WAIT` sample precedes the subsequent `isActive` and key-window waits. `frontmostPID` already equals this app PID; both waits passed before DOWN/UP.
+
+Debug-helper attempt boundary:
+  The tracked wrapper with `apps/.build/debug/od-vmhost` returned `process group survived app exit`; app result log ended after the early `current=0 active=false` diagnostic, and VMHost stderr only reached `input-owner ConIn waiting_for=READY chunks=8`. It produced no READY or activation-wait marker. This helper attempt did not reach the profile16 ConIn window and is excluded as a native activation result. The release-helper no-guard and baseline runs above both exit cleanly with process group gone.

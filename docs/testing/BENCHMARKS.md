@@ -2234,6 +2234,25 @@ python3 tools/bench/linux_boot_perf.py build --runner-only   # back to the ordin
 - A pair "without PGO" / "with PGO" is the pair rule of section 3.3 of [CPU_CORE_PERF_BLOCKS.md](../plans/CPU_CORE_PERF_BLOCKS.md): one commit, only builds between the sides, order build without → F100 → build with → F100 → build without → K3200 → build with → K3200; then `compare` G100 (and G3200) of the PGO build against the ordinary one.
 - Cargo keeps artifacts of other `RUSTFLAGS` apart: after going back, delete the PGO binary left in `target/release/deps/od_runner-*` (the one whose SHA-256 is the PGO hash). Retrain after every code change; the numbers of the line's tasks are taken on the ordinary build.
 
+## S10-12: декодирование физических адресов display BAR
+
+Это микрозамер lookup для hot path проверки гостевых GPA при динамической перекладке BAR. Сравниваются прежний binary search по отсортированным областям памяти и компактный inline `DecodeEntry` (start/length/slot/enabled), который после relocation сохраняет backing slot. Измеряются только lookup; PCI config, page walk, память кадров и полный VM/runtime в таймер не входят. Микрозамер не является заявлением об ускорении всей машины.
+
+Harness — ignored unit test `physical_memory::tests::benchmark_decode_index_lookup_vs_legacy_binary_search` в `crates/od-machine/src/physical_memory.rs`. На каждый из двух запусков выполнялся прогрев обоих вариантов, затем семь чередующихся пар (legacy → inline), по 1 000 000 одинаковых адресных lookup на вариант в каждой выборке. Сборка и LTO в измеряемое время не включены. Команда:
+
+```sh
+sudo -n nice -n -5 su -m senya -c 'cargo test --release -p od-machine --lib physical_memory::tests::benchmark_decode_index_lookup_vs_legacy_binary_search --offline -- --ignored --nocapture'
+```
+
+В самом benchmark-процессе проверены UID 501 и nice `-5`. Среда: MacBook Pro `Mac15,11`, Apple M3 Max (arm64, 14 CPU cores, 36 GB), macOS 26.7.1, rustc 1.99.0 (`b940084d7`, 2026-09-28); release flags: `-C opt-level=3 -C lto=fat -C codegen-units=1`. Два последовательных измерительных запуска дали следующие семь значений на вариант (ms):
+
+| Запуск | Legacy binary search | Inline decode entries |
+|---|---|---|
+| 1 | 3.486, 3.491, 3.503, 3.478, 3.534, 3.494, 3.524 | 3.048, 3.062, 3.062, 3.071, 3.043, 3.052, 3.062 |
+| 2 | 3.460, 3.497, 3.498, 3.506, 3.494, 3.484, 3.472 | 3.061, 3.067, 3.035, 3.043, 3.039, 3.045, 3.048 |
+
+Объединённые медианы: 3.494 ms (legacy) и 3.050 ms (inline). Диапазоны: 3.460–3.534 ms и 3.035–3.071 ms. В этой lookup-only нагрузке inline entries показали меньшее время; результат нельзя переносить на guest workload, целый VM/runtime, энергопотребление или другие машины. Корректность остаётся обязательной и независимо покрывается тестами динамического BAR.
+
 ## PERF-02: Profile by method (K6, CPU core performance line)
 
 Tool: `tools/bench/linux_boot_perf.py profile` (plan: [CPU_CORE_PERF.md](../plans/CPU_CORE_PERF.md), section 5 K6 and PERF-02). It uses only the macOS `/usr/bin/sample`; no external profiler or crate. The run is started like `record` (same inputs, same `.run.lock`, so it cannot overlap a record, a measurement or another profile), without `--stop-snapshot`.

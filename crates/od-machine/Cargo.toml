@@ -22,6 +22,8 @@ name = "firmware_handoff_roundtrip"
 path = "../../tests/system/firmware_handoff_roundtrip.rs"
 
 [features]
+test-support = []
+s8-20-nvme-fixture = []
 # S6-38 diagnostic builds only. Time acquisitions of the two shared device locks.
 lock-wait-metrics = []
 

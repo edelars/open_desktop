@@ -2,6 +2,7 @@ import Combine
 import Darwin
 import Foundation
 import ODShared
+import ODLocalization
 
 // Model of the "Create machine" wizard (S11-08a, docs/plans/STAGE_11.md section 7): the steps, their checks, the limits and the
 // cancellation. No UI framework and no side effect: this file creates no directory, no file and no process; `confirm()` returns the
@@ -108,11 +109,15 @@ final class CreateMachineModel: ObservableObject {
         MachineProfile.allCases.map { profile in
             switch profile {
             case .displayTestPattern:
-                return CreateMachineProfileChoice(profile: profile, title: "Тестовая картинка, один экран",
-                                                  detail: "тестовый, без гостя")
+                return CreateMachineProfileChoice(
+                    profile: profile,
+                    title: AppLocalization.string("create.profile-single-title", defaultValue: "Test Pattern, One Display"),
+                    detail: AppLocalization.string("create.profile-test-detail", defaultValue: "Test only, no guest"))
             case .displayTwoScreensTest:
-                return CreateMachineProfileChoice(profile: profile, title: "Тестовая картинка, два экрана",
-                                                  detail: "тестовый, без гостя")
+                return CreateMachineProfileChoice(
+                    profile: profile,
+                    title: AppLocalization.string("create.profile-dual-title", defaultValue: "Test Pattern, Two Displays"),
+                    detail: AppLocalization.string("create.profile-test-detail", defaultValue: "Test only, no guest"))
             }
         }
     }
@@ -178,18 +183,24 @@ final class CreateMachineModel: ObservableObject {
 
     private func nameIssues() -> [CreateMachineIssue] {
         let bytes = name.utf8.count
-        if bytes == 0 { return [error(.name, "Введите имя машины.")] }
+        if bytes == 0 {
+            return [error(.name, AppLocalization.string("create.name-empty", defaultValue: "Enter a machine name."))]
+        }
         if bytes > BundleConfigLimits.maxNameBytes {
-            return [error(.name, "Имя слишком длинное: \(bytes) байт в UTF-8, допустимо не больше \(BundleConfigLimits.maxNameBytes).")]
+            return [error(.name, AppLocalization.format(
+                "create.name-too-long", defaultValue: "The name is too long: %ld UTF-8 bytes; the maximum is %ld.",
+                arguments: [bytes, BundleConfigLimits.maxNameBytes]))]
         }
         if name.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) {
-            return [error(.name, "В имени есть управляющий символ. Уберите его.")]
+            return [error(.name, AppLocalization.string("create.name-control-character", defaultValue: "The name contains a control character. Remove it."))]
         }
         if name.trimmingCharacters(in: .whitespaces).isEmpty {
-            return [error(.name, "Имя состоит только из пробелов. Введите имя машины.")]
+            return [error(.name, AppLocalization.string("create.name-spaces-only", defaultValue: "The name contains only spaces. Enter a machine name."))]
         }
         if entryExists(at: bundleURL) {
-            return [error(.name, "Машина с таким именем уже есть: в каталоге «\(environment.defaultDirectory.path)» занято «\(bundleDirectoryName)». Выберите другое имя.")]
+            return [error(.name, AppLocalization.format(
+                "create.name-already-exists", defaultValue: "A machine with this name already exists: “%@” is taken in “%@”. Choose a different name.",
+                arguments: [bundleDirectoryName, environment.defaultDirectory.path]))]
         }
         return []
     }
@@ -198,11 +209,15 @@ final class CreateMachineModel: ObservableObject {
         let minimum = BundleConfigLimits.minMemoryMiB
         let maximum = BundleConfigLimits.maxMemoryMiB
         if memoryMiB < minimum || memoryMiB > maximum {
-            return [error(.memory, "Память \(memoryMiB) МиБ вне допустимого диапазона: от \(minimum) до \(maximum) МиБ.")]
+            return [error(.memory, AppLocalization.format(
+                "create.memory-range", defaultValue: "Memory %ld MiB is outside the allowed range of %ld to %ld MiB.",
+                arguments: [memoryMiB, minimum, maximum]))]
         }
         let limit = hostMemoryLimitMiB
         if memoryMiB > limit {
-            return [error(.memory, "Память \(memoryMiB) МиБ больше половины памяти компьютера: допустимо не больше \(limit) МиБ.")]
+            return [error(.memory, AppLocalization.format(
+                "create.memory-host-limit", defaultValue: "Memory %ld MiB exceeds half of this computer’s memory; the maximum is %ld MiB.",
+                arguments: [memoryMiB, limit]))]
         }
         return []
     }
@@ -210,15 +225,22 @@ final class CreateMachineModel: ObservableObject {
     private func diskIssues() -> [CreateMachineIssue] {
         guard diskEnabled else { return [] }
         let capacity = diskCapacityBytes
-        if capacity == 0 { return [error(.disk, "Ёмкость диска не может быть нулевой.")] }
-        if capacity % Self.diskBlockBytes != 0 {
-            return [error(.disk, "Ёмкость диска должна быть кратна \(Self.diskBlockBytes) байтам.")]
+        if capacity == 0 {
+            return [error(.disk, AppLocalization.string("create.disk-zero", defaultValue: "Disk capacity cannot be zero."))]
         }
-        if capacity > UInt64(Int64.max) { return [error(.disk, "Ёмкость диска больше предела в \(Int64.max) байт.")] }
+        if capacity % Self.diskBlockBytes != 0 {
+            return [error(.disk, AppLocalization.format(
+                "create.disk-block-size", defaultValue: "Disk capacity must be a multiple of %llu bytes.", arguments: [Self.diskBlockBytes]))]
+        }
+        if capacity > UInt64(Int64.max) {
+            return [error(.disk, AppLocalization.format(
+                "create.disk-too-large", defaultValue: "Disk capacity exceeds the limit of %lld bytes.", arguments: [Int64.max]))]
+        }
         if let available = availableSpaceBytes, capacity > available {
-            return [warning(.disk, "Ёмкость диска (\(Self.format(capacity))) больше свободного места на томе (\(Self.format(available))). "
-                + "Образ — разреженный файл и, по-видимому, не резервирует место на диске (гипотеза, не проверена), но процесс машины "
-                + "отклонит создание, если свободного места меньше ёмкости.")]
+            return [warning(.disk, AppLocalization.format(
+                "create.disk-exceeds-free-space",
+                defaultValue: "Disk capacity (%@) exceeds free space on the volume (%@). The image is sparse and may not reserve disk space (this is an unverified assumption), but the machine process will refuse creation if free space is below the requested capacity.",
+                arguments: [Self.format(capacity), Self.format(available)]))]
         }
         return []
     }
@@ -228,8 +250,9 @@ final class CreateMachineModel: ObservableObject {
         // Errors of the earlier steps: the summary cannot be confirmed while one stands.
         for step in CreateMachineStep.allCases where step != .summary { result += errors(for: step) }
         if diskEnabled {
-            result.append(warning(.summary, "Машина с диском в этой версии не запускается до завершения работ по надёжности хранения "
-                + "(этап 9): при запуске будет отказ «unsupported_durability». Диск будет создан, но использовать машину пока нельзя."))
+            result.append(warning(.summary, AppLocalization.string(
+                "create.disk-not-runnable-warning",
+                defaultValue: "Machines with a disk cannot run in this version until the storage reliability work (stage 9) is complete: launch will be refused with “unsupported_durability”. The disk will be created, but the machine cannot be used yet.")))
             result += warnings(for: .disk)
         }
         return result
@@ -283,13 +306,21 @@ final class CreateMachineModel: ObservableObject {
     /// Lines of the summary step: label and value.
     func summaryLines() -> [(label: String, value: String)] {
         var lines: [(label: String, value: String)] = [
-            ("Имя", name),
-            ("Профиль", profileChoices.first { $0.profile == profile }.map { "\($0.title) (\($0.detail))" } ?? profile.rawValue),
-            ("Память", "\(memoryMiB) МиБ"),
-            ("Диск", diskEnabled ? "RAW, \(Self.format(diskCapacityBytes))" : "нет"),
-            ("Каталог", bundleURL.path),
+            (AppLocalization.string("create.summary-name", defaultValue: "Name"), name),
+            (AppLocalization.string("create.summary-profile", defaultValue: "Profile"),
+             profileChoices.first { $0.profile == profile }.map {
+                 AppLocalization.format("create.summary-profile-value", defaultValue: "%@ (%@)", arguments: [$0.title, $0.detail])
+             } ?? profile.rawValue),
+            (AppLocalization.string("create.summary-memory", defaultValue: "Memory"),
+             AppLocalization.format("create.summary-memory-value", defaultValue: "%ld MiB", arguments: [memoryMiB])),
+            (AppLocalization.string("create.summary-disk", defaultValue: "Disk"), diskEnabled
+                ? AppLocalization.format("create.summary-disk-value", defaultValue: "RAW, %@", arguments: [Self.format(diskCapacityBytes)])
+                : AppLocalization.string("create.summary-none", defaultValue: "None")),
+            (AppLocalization.string("create.summary-folder", defaultValue: "Folder"), bundleURL.path),
         ]
-        if diskEnabled { lines.insert(("Файл диска", "disks/\(Self.diskImageName)"), at: 4) }
+        if diskEnabled {
+            lines.insert((AppLocalization.string("create.summary-disk-file", defaultValue: "Disk file"), "disks/\(Self.diskImageName)"), at: 4)
+        }
         return lines
     }
 

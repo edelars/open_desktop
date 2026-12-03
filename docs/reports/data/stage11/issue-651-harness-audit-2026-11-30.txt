@@ -1,0 +1,25 @@
+ISSUE-651 / ISSUE-767 build audit — 2026-11-30
+Host: Apple M3 Max, arm64, macOS 26.7.1 (25G241), Xcode 27.1 (27A9275).
+Base revision: ed61083. No full harness acceptance or audio playback claim.
+
+Actual harness invocation:
+python3 tests/cpu/stage3_harness.py --suite vmhost-process
+Result: exit 1; run root: /Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage3-harness/stage3-20261130-064823-99183093dc
+process_build_od_host: PASS, release libod_host.a SHA-256 798e44ccf55aea5c1204df16157524f7a172c13404f348ffc8ec59ce3b5b7da9
+process_compile_vmhost: FAIL before linker; missing definitions: DisplayFrameBenchmark, DisplayFrameBenchmarkOptions, IOSurfaceBrokerClient, IOSurfaceBrokerMode, IOSurfaceFrameFixture, IOSurfaceGPUFixture, IOSurfaceRevocationFixture, IOSurfaceTransferFixture, InputOwnerSmoke, InputOwnerSmokeOptions
+
+Run real harness-generated process_compile_fault_helper against that same library (the main suite cannot reach this later step). Python imported tests/cpu/stage3_harness.py, called vmhost_process_commands(run_root), and executed its process_compile_fault_helper argv with subprocess timeout 120s.
+Before fix, exact argv:
+xcrun swiftc -module-cache-path /Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage3-harness/stage3-20261130-064823-99183093dc/swift-module-cache -parse-as-library -O -import-objc-header apps/vmhost/Sources/ODHostABI/include/VMHostABI.h apps/macos/Sources/Shared/ControlFrame.swift tests/system/vmhost_generated_fault_helper.swift /Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage3-harness/stage3-20261130-064823-99183093dc/build-target/release/libod_host.a -ldl -lpthread -lm -framework Security -framework SystemConfiguration -framework CoreFoundation -framework CoreServices -framework Foundation -o /Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage3-harness/stage3-20261130-064823-99183093dc/artifacts/od-vmhost-generated-fault-smoke
+Result: exit 1; undefined framework symbols: _AudioComponentFindNext, _AudioComponentInstanceDispose, _AudioComponentInstanceNew, _AudioOutputUnitStart, _AudioOutputUnitStop, _AudioUnitInitialize, _AudioUnitSetProperty, _AudioUnitUninitialize, _ExtAudioFileCreateWithURL, _ExtAudioFileDispose, _ExtAudioFileWrite
+
+After adding -framework AudioToolbox, exact argv:
+xcrun swiftc -module-cache-path /Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage3-harness/stage3-20261130-064823-99183093dc/swift-module-cache -parse-as-library -O -import-objc-header apps/vmhost/Sources/ODHostABI/include/VMHostABI.h apps/macos/Sources/Shared/ControlFrame.swift tests/system/vmhost_generated_fault_helper.swift /Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage3-harness/stage3-20261130-064823-99183093dc/build-target/release/libod_host.a -ldl -lpthread -lm -framework Security -framework SystemConfiguration -framework CoreFoundation -framework CoreServices -framework Foundation -framework AudioToolbox -o /Users/senya/projects/open_desktop/.claude/worktrees/stage11/work/stage3-harness/stage3-20261130-064823-99183093dc/artifacts/od-vmhost-generated-fault-smoke
+Result: exit 0; output SHA-256 2825c998ce6621bab42f1335db53dc6c1484d985b0b48be94136cf80a5c8dd31
+`otool -L` reports /System/Library/Frameworks/AudioToolbox.framework/Versions/A/AudioToolbox.
+Re-running the actual generated process_compile_vmhost command after the flag: exit 1 before linking; missing definitions: DisplayFrameBenchmark, DisplayFrameBenchmarkOptions, IOSurfaceBrokerClient, IOSurfaceBrokerMode, IOSurfaceFrameFixture, IOSurfaceGPUFixture, IOSurfaceRevocationFixture, IOSurfaceTransferFixture, InputOwnerSmoke, InputOwnerSmokeOptions
+The source/module closure is a separate unresolved blocker; no full vmhost-process PASS is claimed.
+
+Release product check:
+CLANG_MODULE_CACHE_PATH=/private/tmp/od-651-clang SWIFTPM_MODULECACHE_OVERRIDE=/private/tmp/od-651-swift swift build --package-path apps --disable-sandbox --build-system native --scratch-path /private/tmp/od-651-release -c release --product od-vmhost
+Result: exit 0 (SwiftPM warns --build-system native is deprecated).

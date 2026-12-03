@@ -6,6 +6,8 @@ mod acpi_pm;
 mod agent_channel;
 mod ap_legacy_exec;
 mod apic_pair;
+mod audio_hda;
+mod audio_sink;
 mod bus;
 mod clock_owner;
 mod console_output_context;
@@ -20,6 +22,9 @@ mod fetch_cache_report;
 mod fetch_cache_sweep;
 mod fetch_translation_cache;
 mod firmware_board;
+
+#[cfg(feature = "test-support")]
+pub use firmware_board::set_stop_poll_observer_for_test;
 #[cfg(test)]
 mod host_order_litmus;
 mod host_parallel;
@@ -69,6 +74,9 @@ mod paged_probe;
 mod paged_pump_backend;
 mod paged_vcpu_session;
 mod parallel_run;
+#[cfg(feature = "s8-20-nvme-fixture")]
+#[doc(hidden)]
+pub use parallel_run::s8_20_fixture::two_nvme_trial;
 #[cfg(test)]
 mod parallel_snapshot_tests;
 mod pci_ecam;
@@ -139,6 +147,15 @@ pub use acpi_pm::{
     ACPI_RESET_REG, ACPI_RESET_REG_WIDTH_BITS, ACPI_RESET_VALUE, ACPI_SCI_GSI, ACPI_SCI_IRQ_FLAGS,
     ACPI_SLP_TYP_S5, ACPI_SMI_CMD, AcpiPm, AcpiPmDescriptor, AcpiPmHandle, MachineStopReason,
 };
+pub use audio_hda::{
+    HDA_CLASS_CODE, HDA_CODEC_VENDOR_DEVICE_ID, HDA_DEVICE_ID, HDA_INTX_GSI, HDA_PCI_BAR_BASE,
+    HDA_PCI_BAR_BYTES, HDA_PCI_SLOT, HDA_REVISION_ID, HDA_VENDOR_ID, HdaAttachError, HdaCounters,
+    HdaDevice, HdaHandle, HdaPciFunction, HdaServiceReport,
+};
+pub use audio_sink::{
+    AUDIO_BLOCK_BYTES, AUDIO_BLOCK_FRAMES, AUDIO_BLOCK_SAMPLES, AUDIO_CHANNELS,
+    AUDIO_SAMPLE_RATE_HZ, AudioBlock, AudioSink, AudioWriteResult,
+};
 pub use bus::{
     AccessWidth, BusAccessError, BusBuildError, BusDevice, DEVICE_ERROR_LOG_GROUP_LIMIT,
     DeviceAccess, DeviceError, DeviceErrorDirection, DeviceErrorGroup, DeviceErrorKey,
@@ -149,7 +166,8 @@ pub use bus::{
 };
 pub use net_backend::{
     Dropped, FrameQueue, NET_MAX_FRAME, NET_MIN_FRAME, NET_RX_QUEUE_LIMIT, NET_TX_QUEUE_LIMIT,
-    NetBackend, NetCounters, PushError,
+    NetBackend, NetCounters, PushError, SpscFrameConsumer, SpscFrameCounters, SpscFrameEpoch,
+    SpscFrameProducer, SpscPushError, SpscReceivedFrame,
 };
 pub use nic_e1000::{
     NIC_DEVICE_ID, NIC_GATEWAY_MAC, NIC_INTX_GSI, NIC_PCI_BAR_BASE, NIC_PCI_BAR_BYTES,
@@ -246,16 +264,17 @@ pub use linux_checkpoints::{
     LinuxCheckpointTarget,
 };
 pub use linux_direct::{
-    FirmwareUnifiedCheckpoint, FirmwareUnifiedInterrupts, FirmwareUnifiedMarker,
-    FirmwareUnifiedPageFault, FirmwareUnifiedRun, FirmwareUnifiedState, FirmwareUnifiedWalkEntry,
-    LINUX_STOP_RIP_BYTES, LinuxCpl0SetMembers, LinuxDirectBoot, LinuxDirectE820,
-    LinuxDirectEntryState, LinuxDirectError, LinuxDirectInput, LinuxDirectZone,
-    LinuxInterleavedRunReport, LinuxInterleavedVcpu, LinuxParallelRunReport, LinuxStopInputs,
-    LinuxStopRecord, LinuxThreadedOptions, LinuxThreadedRunReport, LinuxVcpuRunMode,
-    LinuxVcpuRunState, SYSCALL_JOURNAL_CAPACITY, SyscallJournal, SyscallJournalEntry, UnifiedGuest,
-    UnifiedGuestCellSeed, UnifiedGuestCpl0Cells, UnsupportedMsr, load_linux_direct_board,
-    load_linux_direct_board_with_nvme, load_linux_direct_board_with_nvme_and_vcpus,
-    load_linux_direct_board_with_vcpus, run_firmware_unified, run_firmware_unified_guest,
+    FirmwareUnifiedCheckpoint, FirmwareUnifiedExecutor, FirmwareUnifiedInterrupts,
+    FirmwareUnifiedMarker, FirmwareUnifiedPageFault, FirmwareUnifiedQuantum, FirmwareUnifiedRun,
+    FirmwareUnifiedState, FirmwareUnifiedStop, FirmwareUnifiedWalkEntry, LINUX_STOP_RIP_BYTES,
+    LinuxCpl0SetMembers, LinuxDirectBoot, LinuxDirectE820, LinuxDirectEntryState, LinuxDirectError,
+    LinuxDirectInput, LinuxDirectZone, LinuxInterleavedRunReport, LinuxInterleavedVcpu,
+    LinuxParallelRunReport, LinuxStopInputs, LinuxStopRecord, LinuxThreadedOptions,
+    LinuxThreadedRunReport, LinuxVcpuRunMode, LinuxVcpuRunState, SYSCALL_JOURNAL_CAPACITY,
+    SyscallJournal, SyscallJournalEntry, UnifiedGuest, UnifiedGuestCellSeed, UnifiedGuestCpl0Cells,
+    UnsupportedMsr, load_linux_direct_board, load_linux_direct_board_with_nvme,
+    load_linux_direct_board_with_nvme_and_vcpus, load_linux_direct_board_with_vcpus,
+    run_firmware_unified, run_firmware_unified_guest,
     run_firmware_unified_guest_with_parallel_frames, run_firmware_unified_guest_with_quantum_hook,
     run_firmware_unified_marked, run_firmware_unified_profiled, run_firmware_unified_traced,
     run_linux_direct_board, run_linux_direct_board_set, run_linux_direct_board_set_observed,
@@ -314,7 +333,7 @@ pub use firmware_board::{
     FIRMWARE_HANDOFF_GPA, FIRMWARE_HANDOFF_WINDOW_BYTES, FIRMWARE_IMAGE_BYTES, FIRMWARE_LINK_BASE,
     FIRMWARE_MAX_RAM_BYTES, FIRMWARE_MIN_RAM_BYTES, FIRMWARE_ROM_BASE, FirmwareBoardConfig,
     FirmwareBoardError, FirmwareFvApp, FirmwareRunReport, LoadedFirmwareBoard, PlatformResetKind,
-    QuantumProgress, firmware_handoff_block, load_firmware_image,
+    QuantumProgress, ToolsNvmeConfig, firmware_handoff_block, load_firmware_image,
 };
 
 pub use cr0_journal::{Cr0Journal, Cr0JournalEntry, Cr0WriteOutcome};
@@ -532,7 +551,8 @@ pub use stage4_uart_irq_probe::{
 };
 pub use stage10_display_probe::{
     LoadedStage10DisplayProbe, Stage10DisplayProbeError, Stage10DisplayProbeReport,
-    Stage10ProbeOutcome, Stage10ProbeStep, load_stage10_display_probe,
+    Stage10DisplayScreenReport, Stage10ProbeOutcome, Stage10ProbeStep, load_stage10_display_probe,
+    load_stage10_display_probe_with_agent_channel, load_stage10_display_probe_with_second_screen,
 };
 
 pub use litmus::{

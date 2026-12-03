@@ -1158,17 +1158,16 @@ fn the_keyboard_enumerates_and_delivers_a_report_through_the_controller() {
     assert!(f.rig.xhci.service_pending(), "the endpoint polls");
     f.rig
         .xhci
-        .push_input(InputEvent::Key {
-            usage: 0x04,
-            pressed: true,
-        })
-        .unwrap();
-    f.rig
-        .xhci
-        .push_input(InputEvent::Key {
-            usage: 0x04,
-            pressed: false,
-        })
+        .push_input_batch(&[
+            InputEvent::Key {
+                usage: 0x04,
+                pressed: true,
+            },
+            InputEvent::Key {
+                usage: 0x04,
+                pressed: false,
+            },
+        ])
         .unwrap();
     f.rig.service();
     let events = f.rig.events();
@@ -1348,6 +1347,33 @@ fn the_input_queue_holds_256_events_and_refuses_the_next_one() {
             .push_input(InputEvent::Wheel { delta: 1 })
             .unwrap();
     }
+    assert_eq!(
+        f.rig.xhci.push_input(InputEvent::Wheel { delta: 1 }),
+        Err(InputQueueFull)
+    );
+}
+
+#[test]
+fn input_batch_queue_refuses_a_prefix_when_the_complete_batch_does_not_fit() {
+    let (f, _devices) = hid_fixture(1);
+    for _ in 0..255 {
+        f.rig
+            .xhci
+            .push_input(InputEvent::Wheel { delta: 1 })
+            .unwrap();
+    }
+    let batch = [
+        InputEvent::Key {
+            usage: 0x04,
+            pressed: true,
+        },
+        InputEvent::Buttons { mask: 1 },
+    ];
+    assert_eq!(f.rig.xhci.push_input_batch(&batch), Err(InputQueueFull));
+
+    // The one remaining slot is still available, proving the failed batch
+    // inserted neither its prefix nor any other state.
+    f.rig.xhci.push_input(batch[0]).unwrap();
     assert_eq!(
         f.rig.xhci.push_input(InputEvent::Wheel { delta: 1 }),
         Err(InputQueueFull)

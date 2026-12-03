@@ -1,0 +1,11 @@
+pair	process_order	variant	pid	uid	nice	ps_uid	ps_nice	ps_elapsed	ps_cpu	ps_state	ps_command	started_ns	finished_ns	exit_code
+0	0	full_sort	55104	501	-5	501	-5	00:04	65.5	S<	/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/release/deps/od_host-a2a5f0c6f5e55cde	1795946752510714000	1795946805883553000	0
+0	1	page_select	55521	501	-5	501	-5	00:04	58.9	S<	/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/release/deps/od_host-a2a5f0c6f5e55cde	1795946805890441000	1795946851413868000	0
+1	2	page_select	55876	501	-5	501	-5	00:04	61.0	S<	/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/release/deps/od_host-a2a5f0c6f5e55cde	1795946851414605000	1795946897442138000	0
+1	3	full_sort	56364	501	-5	501	-5	00:04	61.9	S<	/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/release/deps/od_host-a2a5f0c6f5e55cde	1795946897443055000	1795946957236843000	0
+2	4	full_sort	57061	501	-5	501	-5	00:04	64.0	S<	/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/release/deps/od_host-a2a5f0c6f5e55cde	1795946957237890000	1795947009763794000	0
+2	5	page_select	57564	501	-5	501	-5	00:04	61.2	S<	/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/release/deps/od_host-a2a5f0c6f5e55cde	1795947009764717000	1795947056574045000	0
+3	6	page_select	58094	501	-5	501	-5	00:04	60.1	S<	/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/release/deps/od_host-a2a5f0c6f5e55cde	1795947056574652000	1795947102245210000	0
+3	7	full_sort	58416	501	-5	501	-5	00:04	59.4	S<	/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/release/deps/od_host-a2a5f0c6f5e55cde	1795947102245993000	1795947154521766000	0
+4	8	full_sort	58861	501	-5	501	-5	00:04	63.9	S<	/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/release/deps/od_host-a2a5f0c6f5e55cde	1795947154522711000	1795947206600623000	0
+4	9	page_select	59188	501	-5	501	-5	00:04	62.6	S<	/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/release/deps/od_host-a2a5f0c6f5e55cde	1795947206601405000	1795947251409630000	0

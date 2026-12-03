@@ -1,4 +1,5 @@
 import Foundation
+import ODLocalization
 import XCTest
 @testable import OpenDesktop
 
@@ -54,6 +55,20 @@ final class QuitRulesXCTests: XCTestCase {
         }
         XCTAssertEqual(QuitRules.stopButton, "Остановить и выйти")
         XCTAssertEqual(QuitRules.cancelButton, "Отмена")
+    }
+    func testLocalizedSheetUsesSelectedLanguageAndKeepsMachineNamesVerbatim() {
+        let one = "Tést-01"
+        let many = [one, "Servidor, A"]
+        let spanishTitle = QuitRules.localizedTitle(names: [one], language: .spanish)
+        let spanishMessage = QuitRules.localizedMessage(names: [one], language: .spanish)
+        let spanishManyMessage = QuitRules.localizedMessage(names: many, language: .spanish)
+
+        XCTAssertEqual(spanishTitle, AppLocalization.string("quit.title.single", defaultValue: "", language: .spanish))
+        XCTAssertNotEqual(spanishTitle, QuitRules.title(names: [one]))
+        XCTAssertTrue(spanishMessage.contains(one), spanishMessage)
+        XCTAssertTrue(spanishManyMessage.contains("Tést-01, Servidor, A"), spanishManyMessage)
+        XCTAssertEqual(QuitRules.localizedStopButton(language: .spanish), "Detener y salir")
+        XCTAssertEqual(QuitRules.localizedCancelButton(language: .spanish), "Cancelar")
     }
 
     func testTimeLimits() {

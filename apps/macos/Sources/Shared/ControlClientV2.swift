@@ -18,12 +18,12 @@ import Foundation
 
 public enum ControlV2Transitions {
     /// Transitions of section 7.2 that the VMHost may report in `STATE_CHANGED`: `stopped -> running`, `running <-> paused`,
-    /// `running` or `paused` or `shutting_down -> stopped`, `running -> shutting_down` (not reachable before S9-06 and S11-22), and
-    /// any state other than `failed` to `failed`. `failed` is terminal.
+    /// `running` or `paused` or `shutting_down -> stopped`, `running <-> shutting_down` (S11-22: back to `running` after
+    /// `shutdown_timeout` or `shutdown_refused`), and any state other than `failed` to `failed`. `failed` is terminal.
     public static func isAllowed(from: ControlV2State, to: ControlV2State) -> Bool {
         switch (from, to) {
         case (.stopped, .running), (.running, .paused), (.paused, .running), (.running, .stopped), (.paused, .stopped),
-             (.shuttingDown, .stopped), (.running, .shuttingDown):
+             (.shuttingDown, .stopped), (.running, .shuttingDown), (.shuttingDown, .running):
             return true
         case (.failed, _):
             return false
@@ -50,7 +50,7 @@ public enum ControlClientError: Error, Equatable, CustomStringConvertible {
     case requestInFlight
     case connectionClosed
     /// The VMHost answered with `ERROR` (not fatal for the connection unless `report.fatal`).
-    case refused(ControlV2ErrorReport)
+    case refused(ControlV2ErrorReport, requestID: UInt32? = nil)
     case protocolViolation(String)
     case io(Int32)
     case invalidArgument(String)
@@ -62,7 +62,7 @@ public enum ControlClientError: Error, Equatable, CustomStringConvertible {
         case .notReady: return "control v2: not ready"
         case .requestInFlight: return "control v2: another request is in flight"
         case .connectionClosed: return "control v2: connection closed"
-        case .refused(let report): return "control v2: refused with code \(report.code)"
+        case .refused(let report, _): return "control v2: refused with code \(report.code)"
         case .protocolViolation(let text): return "control v2: protocol violation (\(text))"
         case .io(let code): return "control v2: I/O error \(code)"
         case .invalidArgument(let text): return "control v2: invalid argument (\(text))"
@@ -149,6 +149,9 @@ public enum ControlClientEvent: Equatable {
     case stateChanged(from: ControlV2State, to: ControlV2State, reason: UInt32, requestID: UInt32)
     case stats(ControlV2Stats)
     case progress(requestKind: UInt32, completed: UInt64, total: UInt64)
+    case clipboardChanged(ControlV2Clipboard)
+    case agentCapabilities(enabledBits: UInt32)
+    case fileTransferStatus(ControlV2FileTransferStatus)
     /// Every `ERROR` frame of the VMHost after the handshake (also the one that answers a request; that request's completion gets it too).
     case error(ControlV2ErrorReport, requestID: UInt32)
     /// The client closed the connection: the VMHost broke the protocol. The client terminates the process.
@@ -176,10 +179,13 @@ struct ControlV2ClientCore {
     private(set) var state: ControlV2State?
     private(set) var startRejection: StartRejection?
     private(set) var pending: [UInt32: ControlV2Kind] = [:]
+    private var optedTransfers: [UInt32: Bool] = [:] // false until the attach ACK
     private var nextRequestID: UInt32 = 1
     private var idsExhausted = false
     private var decoder = ControlV2Decoder(direction: .towardController)
     private var broken = false
+    private var startupFailureTransitionSeen = false
+    private var startRejectionSeen = false
 
     /// Registers a request and returns its Request ID. The rules of the protocol that bind the sender: strictly increasing IDs without
     /// gaps, one request besides `QUERY`, and `ATTACH_RESOURCE` only when nothing else is in flight and with nothing sent after it
@@ -203,6 +209,8 @@ struct ControlV2ClientCore {
         return id
     }
 
+    mutating func registerOptedTransfer(_ id: UInt32) { optedTransfers[id] = false }
+
     /// Forgets a request (core tests only: the client does not roll IDs back, a write failure ends the connection).
     mutating func cancel(_ requestID: UInt32) {
         pending[requestID] = nil
@@ -218,6 +226,10 @@ struct ControlV2ClientCore {
     /// EOF between reads. A frame in progress is a truncated frame (section 11).
     mutating func endOfStream() -> [Action] {
         guard !broken else { return [] }
+        if startupFailureTransitionSeen && !startRejectionSeen {
+            broken = true
+            return [.violation("EOF after startup STATE_CHANGED without fatal ERROR")]
+        }
         do {
             try decoder.endOfStream()
         } catch {
@@ -272,18 +284,43 @@ struct ControlV2ClientCore {
     /// Returns a text when the frame breaks the order of the protocol.
     private mutating func handle(_ response: ControlV2Response, requestID: UInt32, into actions: inout [Action]) -> String? {
         if phase == .awaitingReady {
+            guard !startRejectionSeen else { return "a frame after startup rejection" }
             switch response {
             case .ready:
                 guard requestID == 0 else { return "READY with a request id" }
+                guard !startupFailureTransitionSeen else { return "READY after startup failure STATE_CHANGED" }
                 phase = .ready
                 state = .stopped
                 actions.append(.event(.ready))
                 return nil
+            case .stateChanged(let from, let to, let reason):
+                guard requestID == 0, from == ControlV2State.stopped.rawValue,
+                      to == ControlV2State.failed.rawValue, reason == ControlV2Reason.hostFailure.rawValue,
+                      !startupFailureTransitionSeen else {
+                    return "invalid STATE_CHANGED before READY"
+                }
+                startupFailureTransitionSeen = true
+                state = .failed
+                actions.append(.event(.stateChanged(from: .stopped, to: .failed, reason: reason, requestID: 0)))
+                return nil
             case .error(let report):
                 // Section 4 item 2: instead of READY, request id 0, failed_kind 0, fatal.
                 guard requestID == 0, report.failedKind == 0, report.fatal else { return "ERROR instead of READY is not fatal or not unsolicited" }
+                if report.code == ControlV2ErrorCode.hostFailure.rawValue {
+                    guard startupFailureTransitionSeen, report.state == ControlV2State.failed.rawValue else {
+                        return "host_failure before READY needs STATE_CHANGED stopped -> failed"
+                    }
+                } else {
+                    let startupRefusals: Set<UInt32> = [ControlV2ErrorCode.busy.rawValue, ControlV2ErrorCode.lockChanged.rawValue,
+                                                        ControlV2ErrorCode.lockInvalid.rawValue, ControlV2ErrorCode.ioError.rawValue]
+                    guard !startupFailureTransitionSeen, startupRefusals.contains(report.code),
+                          report.state == ControlV2State.stopped.rawValue else {
+                        return "ERROR code or state is not a startup refusal"
+                    }
+                }
                 let rejection = StartRejection(report: report)
                 startRejection = rejection
+                startRejectionSeen = true
                 actions.append(.event(.startRejected(rejection)))
                 return nil
             default:
@@ -299,6 +336,7 @@ struct ControlV2ClientCore {
             // `in_progress` answers a repeat of a request in flight and is not terminal (6.2); the client never repeats one.
             guard ack.code == ControlV2Ack.codeOK else { return "ACK in_progress for a request that was not repeated" }
             pending[requestID] = nil
+            if optedTransfers[requestID] != nil { optedTransfers[requestID] = true }
             actions.append(.complete(requestID: requestID, .success(.ack(ack))))
         case .state(let report):
             guard pending[requestID] == .query else { return "STATE for request \(requestID) that is not a QUERY in flight" }
@@ -317,13 +355,26 @@ struct ControlV2ClientCore {
             actions.append(.event(.progress(requestKind: requestKind, completed: completed, total: total)))
         case .stats(let stats):
             actions.append(.event(.stats(stats)))
-        case .clipboardChanged:
-            return "CLIPBOARD_CHANGED before S11-24"
+        case .clipboardChanged(let payload):
+            guard requestID == 0, let clipboard = try? ControlV2Clipboard.parse(payload), clipboard.validate() == nil else {
+                return "invalid CLIPBOARD_CHANGED event"
+            }
+            actions.append(.event(.clipboardChanged(clipboard)))
+        case .agentCapabilities(let enabledBits):
+            guard requestID == 0 else { return "AGENT_CAPABILITIES request ID must be zero" }
+            actions.append(.event(.agentCapabilities(enabledBits: enabledBits)))
+        case .fileTransferStatus(let status):
+            guard requestID == 0, optedTransfers[status.attachID] == true else {
+                return "unexpected FILE_TRANSFER_STATUS without an accepted opted transfer"
+            }
+            if status.isTerminal { optedTransfers[status.attachID] = nil }
+            actions.append(.event(.fileTransferStatus(status)))
         case .error(let report):
             actions.append(.event(.error(report, requestID: requestID)))
             if pending[requestID] != nil {
+                optedTransfers[requestID] = nil
                 pending[requestID] = nil
-                actions.append(.complete(requestID: requestID, .failure(.refused(report))))
+                actions.append(.complete(requestID: requestID, .failure(.refused(report, requestID: requestID))))
             }
         }
         return nil
@@ -340,12 +391,25 @@ public struct ControlClientLaunch {
     public var displayChannel: Bool
     /// Create the input socketpair (`--input-fd 4`); the parent end is taken with `takeInputSocket()`.
     public var inputChannel: Bool
+    /// S10-17 Stage A private relay fixture; normal UI never enables it.
+    public var iosurfaceBrokerRelayTest: Bool
+    public var iosurfaceBrokerAdversaryTest: Bool
+    public var iosurfaceBrokerCrossService: String?
+    public var iosurfaceStaleEndpointTest: NSXPCListenerEndpoint?
+    public var iosurfaceTimeoutTest: String?
 
-    public init(vmhostPath: String, bundlePath: String, displayChannel: Bool = true, inputChannel: Bool = false) {
+    public init(vmhostPath: String, bundlePath: String, displayChannel: Bool = true, inputChannel: Bool = false,
+                iosurfaceBrokerRelayTest: Bool = false, iosurfaceBrokerAdversaryTest: Bool = false,
+                iosurfaceBrokerCrossService: String? = nil, iosurfaceStaleEndpointTest: NSXPCListenerEndpoint? = nil, iosurfaceTimeoutTest: String? = nil) {
         self.vmhostPath = vmhostPath
         self.bundlePath = bundlePath
         self.displayChannel = displayChannel
         self.inputChannel = inputChannel
+        self.iosurfaceBrokerRelayTest = iosurfaceBrokerRelayTest
+        self.iosurfaceBrokerAdversaryTest = iosurfaceBrokerAdversaryTest
+        self.iosurfaceBrokerCrossService = iosurfaceBrokerCrossService
+        self.iosurfaceStaleEndpointTest = iosurfaceStaleEndpointTest
+        self.iosurfaceTimeoutTest = iosurfaceTimeoutTest
     }
 }
 
@@ -364,6 +428,10 @@ public final class ControlClientV2 {
     private let pid: pid_t?
     private var displayFD: Int32?
     private var inputFD: Int32?
+    private var iosurfaceBrokerLease: IOSurfaceBrokerLease?
+    /// Private relay smoke evidence, read only after the exited event.
+    public private(set) var relayService: String?
+    public private(set) var relayCleanupSucceeded: Bool?
     private var core = ControlV2ClientCore()
     private var completions: [UInt32: Completion] = [:]
     private var finished = false
@@ -399,6 +467,8 @@ public final class ControlClientV2 {
         let control: (parent: Int32, child: Int32)
         var display: (parent: Int32, child: Int32)?
         var input: (parent: Int32, child: Int32)?
+        var brokerLease: IOSurfaceBrokerLease?
+        var bootstrap: (parent: Int32, child: Int32)?
         do {
             control = try VMHostLaunch.makeSocketPair()
             opened += [control.parent, control.child]
@@ -410,6 +480,11 @@ public final class ControlClientV2 {
                 input = try VMHostLaunch.makeSocketPair()
                 opened += [input!.parent, input!.child]
             }
+            if launch.iosurfaceBrokerRelayTest {
+                bootstrap = try VMHostLaunch.makeIOSurfaceBootstrapSocketPair()
+                opened += [bootstrap!.parent, bootstrap!.child]
+                brokerLease = try IOSurfaceBrokerLease(vmhost: launch.vmhostPath, testTimeout: launch.iosurfaceTimeoutTest)
+            }
         } catch {
             closeAll()
             throw error
@@ -420,10 +495,11 @@ public final class ControlClientV2 {
         }
         let child: pid_t
         do {
+            let arguments = ["--control-v2", "--bundle", launch.bundlePath]
             child = try VMHostLaunch.spawnHelper(
-                path: launch.vmhostPath, extraArguments: ["--control-v2", "--bundle", launch.bundlePath],
-                parentFD: control.parent, childFD: control.child, input: input, display: display,
-                closeOtherDescriptors: true)
+                path: launch.vmhostPath, extraArguments: arguments,
+                parentFD: control.parent, childFD: control.child, input: input, inputVersion: 2, display: display,
+                iosurfaceBootstrap: bootstrap, closeOtherDescriptors: true)
         } catch {
             closeAll()
             throw error
@@ -432,10 +508,26 @@ public final class ControlClientV2 {
         Darwin.close(control.child)
         if let display { Darwin.close(display.child) }
         if let input { Darwin.close(input.child) }
+        if let bootstrap { Darwin.close(bootstrap.child) }
+        if let brokerLease, let bootstrap {
+            let registered = brokerLease.register(vmhostPID: child, testEndpoint: launch.iosurfaceStaleEndpointTest)
+            let adversaryRejected = !launch.iosurfaceBrokerAdversaryTest || (registered && brokerLease.probeWrongHelperPID(executable: launch.vmhostPath))
+            if launch.iosurfaceBrokerAdversaryTest && adversaryRejected { fputs("S10-17 RELAY WRONG HELPER PID REJECTED\n", stderr) }
+            let ok = registered && adversaryRejected && (brokerLease.bootstrapRecord(testCrossService: launch.iosurfaceBrokerCrossService)?.send(to: bootstrap.parent) ?? false)
+            Darwin.close(bootstrap.parent)
+            if !ok {
+                brokerLease.close(); VMHostLaunch.terminateChild(child)
+                Darwin.close(control.parent)
+                if let display { Darwin.close(display.parent) }; if let input { Darwin.close(input.parent) }
+                throw VMHostLaunchError.spawnFailed
+            }
+        }
         let client = ControlClientV2(
             socketFD: control.parent, pid: child, displayFD: display?.parent, inputFD: input?.parent,
             deliveryQueue: deliveryQueue, eventHandler: eventHandler)
         client.exitGrace = exitGrace
+        client.iosurfaceBrokerLease = brokerLease
+        client.relayService = brokerLease?.service
         client.begin()
         return client
     }
@@ -449,7 +541,7 @@ public final class ControlClientV2 {
         self.pid = pid
         self.displayFD = displayFD
         self.inputFD = inputFD
-        self.deliveryQueue = deliveryQueue
+        self.deliveryQueue = DispatchQueue(label: "dev.opendesk.control.delivery", target: deliveryQueue)
         self.eventHandler = eventHandler
     }
 
@@ -495,6 +587,10 @@ public final class ControlClientV2 {
     /// A request of `ATTACH_RESOURCE` carries a descriptor, the client takes it over and closes it after the frame was sent
     /// (section 8: the sender closes its copy); every other kind carries none. `HELLO` is the client's own.
     public func send(_ request: ControlV2Request, descriptor: Int32? = nil, completion: @escaping Completion) {
+        send(request, descriptor: descriptor, assigned: nil, completion: completion)
+    }
+
+    private func send(_ request: ControlV2Request, descriptor: Int32?, assigned: ((UInt32) -> Void)?, completion: @escaping Completion) {
         queue.async { [self] in
             func fail(_ error: ControlClientError) {
                 if let descriptor { Darwin.close(descriptor) }
@@ -517,6 +613,11 @@ public final class ControlClientV2 {
             } catch {
                 return fail(.connectionClosed)
             }
+            if case .attachResource(let attach) = request,
+               attach.role == ControlV2Role.dropFile.rawValue, attach.fileStatusEvents {
+                core.registerOptedTransfer(id)
+            }
+            if let assigned { deliveryQueue.async { assigned(id) } }
             completions[id] = completion
             let written = writeFrame(ControlV2Frame(request: request, requestID: id).encoded(), descriptor: descriptor)
             // The sender closes its copy of the descriptor, whether the frame went out or not.
@@ -562,11 +663,32 @@ public final class ControlClientV2 {
         send(.attachResource(ControlV2Attach(role: role, index: index)), descriptor: descriptor, completion: completion)
     }
 
+    /// Transfers ownership of the descriptor and reports its ID before any response or status.
+    public func attachFile(descriptor: Int32, assigned: @escaping (UInt32) -> Void, completion: @escaping Completion) {
+        var attach = ControlV2Attach(role: .dropFile)
+        attach.fileStatusEvents = true
+        send(.attachResource(attach), descriptor: descriptor, assigned: assigned, completion: completion)
+    }
+
+    public func cancelFileTransfer(attachID: UInt32, completion: @escaping Completion) {
+        send(.cancelFileTransfer(attachID: attachID), completion: completion)
+    }
+
     /// Closes the connection and leaves the process alone: the VMHost sees EOF between frames. In `stopped` without a request in flight
     /// that is a normal end with status 0 (CONTROL_PROTOCOL_V2.md 11, 12.3), the only way to end a machine with `disks` before S9-06
     /// (7.2, explanation 5). A process that does not exit within `exitGrace` after the EOF is ended by the teardown policy (as in `terminate`).
     public func closeConnection() {
         socket.shutdown()
+    }
+
+    /// Private smoke hook: retain the actual endpoint of a successfully authenticated run.
+    public func relayEndpointForStaleSmoke() -> NSXPCListenerEndpoint? {
+        queue.sync { iosurfaceBrokerLease?.endpointForStaleSmoke() }
+    }
+
+    /// Private smoke hook: simulate loss of the app side of the authenticated XPC connection.
+    public func interruptIOSurfaceRelayForSmoke() {
+        queue.async { [weak self] in _ = self?.iosurfaceBrokerLease?.close() }
     }
 
     /// Ends the connection and stops the process by the policy of the protocol (section 11): the socket is shut down, SIGTERM, up to
@@ -585,6 +707,8 @@ public final class ControlClientV2 {
                 let handler = eventHandler
                 deliveryQueue.async { handler(event) }
             case .complete(let id, let result):
+                if case .success(.ack(let ack)) = result, ack.ackedKind == ControlV2Kind.stop.rawValue,
+                   let lease = iosurfaceBrokerLease { relayCleanupSucceeded = lease.close() }
                 if let completion = completions.removeValue(forKey: id) { deliveryQueue.async { completion(result) } }
             case .violation(let text):
                 guard !violationReported else { continue }
@@ -720,6 +844,8 @@ public final class ControlClientV2 {
     private func finish(status: Int32?) {
         guard !finished else { return }
         finished = true
+        if let lease = iosurfaceBrokerLease { relayCleanupSucceeded = lease.close() }
+        iosurfaceBrokerLease = nil
         process(core.close())
         let termination: ControlClientExit.Termination
         if let status {

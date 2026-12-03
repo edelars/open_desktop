@@ -21,11 +21,12 @@
 //! `*at` family relative to its parent descriptor, so no host path string is ever
 //! built or passed to the kernel.
 //!
-//! Sources (macOS, `man 2 open`, `man 2 rename`, SDK headers; numeric flag, `errno`,
-//! `dirent` layout and `_PC_*` values verified with a C probe on macOS arm64):
+//! Sources (macOS, `man 2 open`, `man 2 stat`, `man 2 rename`, SDK headers; numeric flag, `errno`,
+//! `dirent` layout and `_PC_*` values verified with a C probe on macOS arm64;
+//! fstatat/stat layout additionally checked against the current SDK 27.0):
 //! `O_NOFOLLOW` "do not follow symlinks" (`ELOOP` at the last component),
-//! `O_SYMLINK` "allow open of symlinks" (used to inspect an entry without following
-//! it), `O_DIRECTORY`, `O_NONBLOCK` (a FIFO planted in the folder cannot block
+//! `fstatat` with `AT_SYMLINK_NOFOLLOW` (inspect a name without opening or following
+//! the final entry), `O_DIRECTORY`, `O_NONBLOCK` (a FIFO planted in the folder cannot block
 //! the open), `renameatx_np` with `RENAME_EXCL` (fails with `EEXIST` instead of
 //! replacing), `fpathconf` `_PC_CASE_SENSITIVE`/`_PC_CASE_PRESERVING`
 //! (`<unistd.h>`). `O_NOFOLLOW_ANY` and `O_RESOLVE_BENEATH` exist in newer macOS
@@ -68,7 +69,6 @@ const O_NOFOLLOW: i32 = 0x0100;
 const O_CREAT: i32 = 0x0200;
 const O_EXCL: i32 = 0x0800;
 const O_DIRECTORY: i32 = 0x0010_0000;
-const O_SYMLINK: i32 = 0x0020_0000;
 const O_CLOEXEC: i32 = 0x0100_0000;
 const F_GETFL: i32 = 3;
 const F_SETFD: i32 = 2;
@@ -80,6 +80,7 @@ const PC_CASE_PRESERVING: i32 = 12;
 const DT_DIR: u8 = 4;
 const DT_REG: u8 = 8;
 const DT_LNK: u8 = 10;
+const DT_UNKNOWN: u8 = 0;
 const EPERM: i32 = 1;
 const ENOENT: i32 = 2;
 const ENXIO: i32 = 6;
@@ -122,11 +123,36 @@ struct Dir {
     _private: [u8; 0],
 }
 
+/// Copies a `d_name` field from a live `readdir` entry, respecting its
+/// variable record length rather than constructing a full `Dirent` reference.
+///
+/// # Safety
+/// `entry` must be a non-null pointer returned by `readdir` for a live stream,
+/// and it must remain valid for this call.
+unsafe fn copy_dirent_name(entry: *mut Dirent) -> Vec<u8> {
+    // SAFETY: guaranteed by the caller; the fixed header fields are within the
+    // first 21 bytes of the variable-length record.
+    unsafe {
+        let reclen = std::ptr::addr_of!((*entry).d_reclen).read_unaligned() as usize;
+        let namlen = std::ptr::addr_of!((*entry).d_namlen).read_unaligned() as usize;
+        let len = namlen
+            .min(reclen.saturating_sub(D_NAME_OFFSET))
+            .min(DIRENT_NAME_CAPACITY);
+        let name =
+            std::slice::from_raw_parts(std::ptr::addr_of!((*entry).d_name).cast::<u8>(), len);
+        name.to_vec()
+    }
+}
+
 unsafe extern "C" {
     // Variadic in C (`int openat(int, const char *, int, ...)`); the optional
     // mode is passed as `c_uint`. SAFETY contract: `fd` is an open directory
     // descriptor and `path` a NUL-terminated string that outlives the call.
     fn openat(fd: i32, path: *const c_char, oflag: i32, ...) -> i32;
+    // SAFETY contract: `fd` is an open directory descriptor, `path` is a
+    // NUL-terminated name relative to it, and `statbuf` is writable for the
+    // duration of the call. `AT_SYMLINK_NOFOLLOW` reports the final link.
+    fn fstatat(fd: i32, path: *const c_char, statbuf: *mut libc::stat, flags: i32) -> i32;
     // SAFETY contract: as for `openat`; `flag` is 0 (a non-directory).
     fn unlinkat(fd: i32, path: *const c_char, flag: i32) -> i32;
     // SAFETY contract: both descriptors open directories, both names
@@ -232,16 +258,42 @@ pub enum EntryKind {
 
 impl EntryKind {
     fn of(metadata: &Metadata) -> Self {
-        let kind = metadata.file_type();
-        if kind.is_file() {
-            Self::File
-        } else if kind.is_dir() {
-            Self::Directory
-        } else if kind.is_symlink() {
-            Self::Symlink
-        } else {
-            Self::Other
+        Self::from_mode(metadata.mode())
+    }
+
+    fn from_mode(mode: u32) -> Self {
+        match mode & libc::S_IFMT as u32 {
+            value if value == libc::S_IFREG as u32 => Self::File,
+            value if value == libc::S_IFDIR as u32 => Self::Directory,
+            value if value == libc::S_IFLNK as u32 => Self::Symlink,
+            _ => Self::Other,
         }
+    }
+}
+
+fn file_stat(metadata: &libc::stat) -> FileStat {
+    FileStat {
+        kind: EntryKind::from_mode(metadata.st_mode as u32),
+        size: u64::try_from(metadata.st_size).unwrap_or(0),
+        modified_ns: metadata
+            .st_mtime
+            .saturating_mul(1_000_000_000)
+            .saturating_add(metadata.st_mtime_nsec),
+    }
+}
+
+/// Uses `d_type` directly when known; only `DT_UNKNOWN` needs a no-follow
+/// metadata lookup. If that lookup fails (including an entry removed during
+/// enumeration), keep the name and conservatively report `Other`.
+fn dir_entry_kind(d_type: u8, metadata: impl FnOnce() -> io::Result<libc::stat>) -> EntryKind {
+    match d_type {
+        DT_REG => EntryKind::File,
+        DT_DIR => EntryKind::Directory,
+        DT_LNK => EntryKind::Symlink,
+        DT_UNKNOWN => metadata()
+            .map(|stat| EntryKind::from_mode(stat.st_mode as u32))
+            .unwrap_or(EntryKind::Other),
+        _ => EntryKind::Other,
     }
 }
 
@@ -271,6 +323,59 @@ pub struct DirPage {
     /// Names of the whole directory that were left out because they cannot be
     /// represented to the guest (invalid UTF-8 or a forbidden character).
     pub skipped: u32,
+}
+
+/// Selects a byte-sorted range without sorting entries outside the page.
+fn select_readdir_page(
+    mut entries: Vec<DirEntry>,
+    start: usize,
+    page_size: usize,
+    skipped: u32,
+) -> DirPage {
+    let total = entries.len();
+    let begin = start.min(total);
+    let end = begin.saturating_add(page_size).min(total);
+    let compare = |a: &DirEntry, b: &DirEntry| a.name.as_bytes().cmp(b.name.as_bytes());
+    if begin < total {
+        entries.select_nth_unstable_by(begin, compare);
+        let remaining = &mut entries[begin..];
+        let page_len = end - begin;
+        if page_len < remaining.len() {
+            remaining.select_nth_unstable_by(page_len, compare);
+        }
+        remaining[..page_len].sort_unstable_by(compare);
+    }
+    let entries = if begin == total {
+        Vec::new()
+    } else {
+        entries[begin..end].to_vec()
+    };
+    DirPage {
+        entries,
+        next: (end < total).then_some(end as u32),
+        skipped,
+    }
+}
+
+#[cfg(test)]
+fn full_sort_readdir_page(
+    mut entries: Vec<DirEntry>,
+    start: usize,
+    page_size: usize,
+    skipped: u32,
+) -> DirPage {
+    entries.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+    let end = start.saturating_add(page_size).min(entries.len());
+    let page = if start >= entries.len() {
+        Vec::new()
+    } else {
+        entries[start..end].to_vec()
+    };
+    DirPage {
+        entries: page,
+        next: (end < entries.len()).then_some(end as u32),
+        skipped,
+    }
 }
 
 /// How `open` treats the file.
@@ -343,10 +448,67 @@ fn openat_fd(dir: BorrowedFd<'_>, name: &CStr, flags: i32, mode: u32) -> io::Res
     }
 }
 
-/// Opens the entry itself without following a symlink and without blocking
-/// (a FIFO opens immediately); the caller inspects the descriptor.
-fn open_entry(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<File> {
-    openat_fd(dir, name, O_RDONLY | O_SYMLINK | O_NONBLOCK | O_CLOEXEC, 0).map(File::from)
+/// Reads metadata for one name relative to an open directory, without
+/// following the final symlink or opening the entry.
+fn metadata_at(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<libc::stat> {
+    loop {
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `dir` is live, `name` is NUL-terminated, and `stat` points
+        // to writable storage matching the SDK-compatible `struct stat`.
+        // On success, fstatat initialized the complete structure.
+        let rc = unsafe {
+            fstatat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                stat.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc == 0 {
+            // SAFETY: successful fstatat initializes `stat`.
+            return Ok(unsafe { stat.assume_init() });
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+/// Open an existing regular file only after a no-follow name lookup rejects
+/// objects that must not be opened. The descriptor metadata remains
+/// authoritative after `open`: a concurrent replacement can change the leaf
+/// between the preflight and `openat`.
+fn open_existing_regular_file(
+    mode: OpenMode,
+    metadata: impl FnOnce() -> io::Result<libc::stat>,
+    open: impl FnOnce() -> io::Result<OwnedFd>,
+) -> Result<File> {
+    let stat = metadata().map_err(from_io)?;
+    match EntryKind::from_mode(stat.st_mode as u32) {
+        EntryKind::File => {}
+        EntryKind::Directory => return Err(SharedFolderError::IsADirectory),
+        EntryKind::Symlink => return Err(SharedFolderError::SymlinkRefused),
+        EntryKind::Other => return Err(SharedFolderError::UnsupportedKind),
+    }
+
+    let file = File::from(open().map_err(from_io)?);
+    validate_opened_regular_file(file, mode)
+}
+
+/// Validate the object actually opened and defer truncation until after that
+/// check. This protects against a leaf replaced after the preflight lookup.
+fn validate_opened_regular_file(file: File, mode: OpenMode) -> Result<File> {
+    let metadata = file.metadata().map_err(from_io)?;
+    match EntryKind::of(&metadata) {
+        EntryKind::File => {}
+        EntryKind::Directory => return Err(SharedFolderError::IsADirectory),
+        _ => return Err(SharedFolderError::UnsupportedKind),
+    }
+    if mode == OpenMode::Truncate {
+        file.set_len(0).map_err(from_io)?;
+    }
+    Ok(file)
 }
 
 /// Opens a sub-directory without following links. A symlink is reported as
@@ -361,10 +523,8 @@ fn open_dir(dir: BorrowedFd<'_>, name: &CStr) -> Result<OwnedFd> {
     ) {
         Ok(fd) => Ok(fd),
         Err(error) if matches!(error.raw_os_error(), Some(ELOOP | ENOTDIR)) => {
-            let metadata = open_entry(dir, name)
-                .and_then(|file| file.metadata())
-                .map_err(from_io)?;
-            if metadata.file_type().is_symlink() {
+            let metadata = metadata_at(dir, name).map_err(from_io)?;
+            if EntryKind::from_mode(metadata.st_mode as u32) == EntryKind::Symlink {
                 Err(SharedFolderError::SymlinkRefused)
             } else {
                 Err(SharedFolderError::NotADirectory)
@@ -498,25 +658,25 @@ impl SharedFolder {
     /// Metadata of the entry a path names, without following a symlink.
     pub fn stat(&self, path: impl AsRef<[u8]>) -> Result<FileStat> {
         let components = parse_path(path.as_ref())?;
-        let metadata = if components.is_empty() {
-            File::from(self.root.try_clone().map_err(from_io)?)
+        if components.is_empty() {
+            let metadata = File::from(self.root.try_clone().map_err(from_io)?)
                 .metadata()
-                .map_err(from_io)?
-        } else {
+                .map_err(from_io)?;
+            let modified_ns = metadata
+                .mtime()
+                .saturating_mul(1_000_000_000)
+                .saturating_add(metadata.mtime_nsec());
+            return Ok(FileStat {
+                kind: EntryKind::of(&metadata),
+                size: metadata.len(),
+                modified_ns,
+            });
+        }
+        let metadata = {
             let (parent, last) = self.walk_to_parent(&components)?;
-            open_entry(dir_fd(&parent, &self.root), &cstring(last)?)
-                .and_then(|file| file.metadata())
-                .map_err(from_io)?
+            metadata_at(dir_fd(&parent, &self.root), &cstring(last)?).map_err(from_io)?
         };
-        let modified_ns = metadata
-            .mtime()
-            .saturating_mul(1_000_000_000)
-            .saturating_add(metadata.mtime_nsec());
-        Ok(FileStat {
-            kind: EntryKind::of(&metadata),
-            size: metadata.len(),
-            modified_ns,
-        })
+        Ok(file_stat(&metadata))
     }
 
     /// Opens a regular file. Every mode but [`OpenMode::Read`] is refused in a
@@ -538,26 +698,21 @@ impl SharedFolder {
             OpenMode::Write | OpenMode::Truncate => O_RDWR,
             OpenMode::CreateNew => O_RDWR | O_CREAT | O_EXCL,
         };
-        let fd = openat_fd(
-            dir_fd(&parent, &self.root),
-            &cstring(last)?,
-            access | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
-            CREATE_MODE,
-        )
-        .map_err(from_io)?;
-        let file = File::from(fd);
-        // The kind is checked on the descriptor that was opened, not on a
-        // name that may have changed since. Truncation waits for this check
-        // so that `O_TRUNC` never touches a non-regular object.
-        let metadata = file.metadata().map_err(from_io)?;
-        match EntryKind::of(&metadata) {
-            EntryKind::File => {}
-            EntryKind::Directory => return Err(SharedFolderError::IsADirectory),
-            _ => return Err(SharedFolderError::UnsupportedKind),
-        }
-        if mode == OpenMode::Truncate {
-            file.set_len(0).map_err(from_io)?;
-        }
+        let parent_fd = dir_fd(&parent, &self.root);
+        let name = cstring(last)?;
+        let flags = access | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
+        let file = if mode == OpenMode::CreateNew {
+            // Preserve atomic O_EXCL semantics, including EEXIST for any
+            // existing name (such as a dangling symlink or special file).
+            let fd = openat_fd(parent_fd, &name, flags, CREATE_MODE).map_err(from_io)?;
+            validate_opened_regular_file(File::from(fd), mode)?
+        } else {
+            open_existing_regular_file(
+                mode,
+                || metadata_at(parent_fd, &name),
+                || openat_fd(parent_fd, &name, flags, CREATE_MODE),
+            )?
+        };
         let id = self.allocate_handle();
         self.files.insert(
             id,
@@ -653,26 +808,74 @@ impl SharedFolder {
         start: u32,
         max_entries: usize,
     ) -> Result<DirPage> {
+        self.readdir_using(
+            path,
+            start,
+            max_entries,
+            |d_type| d_type,
+            select_readdir_page,
+        )
+    }
+
+    #[cfg(test)]
+    fn readdir_with_type(
+        &self,
+        path: impl AsRef<[u8]>,
+        start: u32,
+        max_entries: usize,
+        override_type: impl FnMut(u8) -> u8,
+    ) -> Result<DirPage> {
+        self.readdir_using(path, start, max_entries, override_type, select_readdir_page)
+    }
+
+    #[cfg(test)]
+    fn readdir_full_sort_for_test(
+        &self,
+        path: impl AsRef<[u8]>,
+        start: u32,
+        max_entries: usize,
+    ) -> Result<DirPage> {
+        self.readdir_using(
+            path,
+            start,
+            max_entries,
+            |d_type| d_type,
+            full_sort_readdir_page,
+        )
+    }
+
+    #[cfg(test)]
+    fn readdir_with_type_full_sort_for_test(
+        &self,
+        path: impl AsRef<[u8]>,
+        start: u32,
+        max_entries: usize,
+        override_type: impl FnMut(u8) -> u8,
+    ) -> Result<DirPage> {
+        self.readdir_using(
+            path,
+            start,
+            max_entries,
+            override_type,
+            full_sort_readdir_page,
+        )
+    }
+
+    fn readdir_using(
+        &self,
+        path: impl AsRef<[u8]>,
+        start: u32,
+        max_entries: usize,
+        override_type: impl FnMut(u8) -> u8,
+        page_selector: impl FnOnce(Vec<DirEntry>, usize, usize, u32) -> DirPage,
+    ) -> Result<DirPage> {
         if max_entries == 0 || max_entries > MAX_READDIR_PAGE {
             return Err(SharedFolderError::TooLarge);
         }
         let components = parse_path(path.as_ref())?;
         let dir = self.open_directory(&components)?;
-        let (mut all, skipped) = list_directory(dir)?;
-        all.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
-        let start = start as usize;
-        let end = start.saturating_add(max_entries).min(all.len());
-        let entries = if start >= all.len() {
-            Vec::new()
-        } else {
-            all[start..end].to_vec()
-        };
-        let next = (end < all.len()).then_some(end as u32);
-        Ok(DirPage {
-            entries,
-            next,
-            skipped,
-        })
+        let (entries, skipped) = list_directory(dir, override_type)?;
+        Ok(page_selector(entries, start as usize, max_entries, skipped))
     }
 
     /// Renames `from` to `to`; never replaces an existing entry
@@ -731,9 +934,10 @@ impl SharedFolder {
         let error = io::Error::last_os_error();
         if matches!(error.raw_os_error(), Some(EPERM | EISDIR)) {
             // macOS reports a directory as EPERM; tell it from a real refusal.
-            let is_dir = open_entry(dir, &name)
-                .and_then(|file| file.metadata())
-                .map(|metadata| metadata.file_type().is_dir())
+            let is_dir = metadata_at(dir, &name)
+                .map(|metadata| {
+                    EntryKind::from_mode(metadata.st_mode as u32) == EntryKind::Directory
+                })
                 .unwrap_or(false);
             if is_dir {
                 return Err(SharedFolderError::IsADirectory);
@@ -744,7 +948,30 @@ impl SharedFolder {
 }
 
 /// Reads every entry of an open directory (consumes the descriptor).
-fn list_directory(dir: OwnedFd) -> Result<(Vec<DirEntry>, u32)> {
+/// `override_type` is identity in production and forces `DT_UNKNOWN` in tests.
+fn list_directory(
+    dir: OwnedFd,
+    override_type: impl FnMut(u8) -> u8,
+) -> Result<(Vec<DirEntry>, u32)> {
+    list_directory_with(
+        dir,
+        override_type,
+        |stream| unsafe { readdir(stream) },
+        metadata_at,
+        |stream| unsafe { closedir(stream) },
+    )
+}
+
+/// Shared enumeration implementation with module-private syscall seams.
+/// Production supplies the real reader, metadata lookup, and closer; tests can
+/// inject deterministic errors/races while retaining ownership and cleanup.
+fn list_directory_with(
+    dir: OwnedFd,
+    mut override_type: impl FnMut(u8) -> u8,
+    mut read_entry: impl FnMut(*mut Dir) -> *mut Dirent,
+    mut lookup_metadata: impl FnMut(BorrowedFd<'_>, &CStr) -> io::Result<libc::stat>,
+    mut close_stream: impl FnMut(*mut Dir) -> i32,
+) -> Result<(Vec<DirEntry>, u32)> {
     let raw = dir.as_raw_fd();
     // SAFETY: `raw` is an open directory descriptor. On success the stream
     // owns it, so ownership is released from `dir` below; on failure `dir` still
@@ -761,8 +988,9 @@ fn list_directory(dir: OwnedFd) -> Result<(Vec<DirEntry>, u32)> {
         // SAFETY: `__error` returns this thread's `errno` location; clearing
         // it tells the end of the directory from a failure after a null return.
         unsafe { *__error() = 0 };
-        // SAFETY: `stream` is live until `closedir` below.
-        let entry = unsafe { readdir(stream) };
+        // SAFETY: the production reader calls `readdir` only with this live
+        // stream; the test reader delegates to `readdir` and may inject NULL.
+        let entry = read_entry(stream);
         if entry.is_null() {
             // SAFETY: as above.
             let errno = unsafe { *__error() };
@@ -780,17 +1008,12 @@ fn list_directory(dir: OwnedFd) -> Result<(Vec<DirEntry>, u32)> {
         // bytes, which every entry has) and the name only up to
         // `min(d_namlen, d_reclen - D_NAME_OFFSET, size of d_name)` bytes, copied
         // out before the next call.
-        let (name_bytes, d_type) = unsafe {
-            let reclen = std::ptr::addr_of!((*entry).d_reclen).read_unaligned() as usize;
-            let namlen = std::ptr::addr_of!((*entry).d_namlen).read_unaligned() as usize;
+        let (name_bytes, mut d_type) = unsafe {
+            let name_bytes = copy_dirent_name(entry);
             let d_type = std::ptr::addr_of!((*entry).d_type).read();
-            let len = namlen
-                .min(reclen.saturating_sub(D_NAME_OFFSET))
-                .min(DIRENT_NAME_CAPACITY);
-            let name =
-                std::slice::from_raw_parts(std::ptr::addr_of!((*entry).d_name).cast::<u8>(), len);
-            (name.to_vec(), d_type)
+            (name_bytes, d_type)
         };
+        d_type = override_type(d_type);
         if name_bytes == b"." || name_bytes == b".." {
             continue;
         }
@@ -805,25 +1028,21 @@ fn list_directory(dir: OwnedFd) -> Result<(Vec<DirEntry>, u32)> {
                 continue;
             }
         };
-        let kind = match d_type {
-            DT_REG => Some(EntryKind::File),
-            DT_DIR => Some(EntryKind::Directory),
-            DT_LNK => Some(EntryKind::Symlink),
-            _ => None,
-        };
-        entries.push((name, kind));
+        let kind = dir_entry_kind(d_type, || {
+            let name = cstring(&name).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "validated directory name")
+            })?;
+            // SAFETY: `fdopendir` owns `raw` until `closedir` below. This
+            // temporary borrowed descriptor is used only during fstatat here.
+            let dir = unsafe { BorrowedFd::borrow_raw(raw) };
+            lookup_metadata(dir, &name)
+        });
+        entries.push(DirEntry { name, kind });
     };
-    // SAFETY: `stream` is live; this closes it and its descriptor.
-    unsafe { closedir(stream) };
+    // `fdopendir` owns the descriptor after the successful ownership transfer
+    // above. Close the stream exactly once after either successful enumeration
+    // or an error, before propagating that error.
+    close_stream(stream);
     result?;
-    // The directory descriptor is gone; entries whose type the volume did not
-    // report are listed as `Other` rather than guessed.
-    let entries = entries
-        .into_iter()
-        .map(|(name, kind)| DirEntry {
-            name,
-            kind: kind.unwrap_or(EntryKind::Other),
-        })
-        .collect();
     Ok((entries, skipped))
 }

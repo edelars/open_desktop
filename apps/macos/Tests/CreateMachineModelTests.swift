@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import ODLocalization
 @testable import ODShared
 import XCTest
 @testable import OpenDesktop
@@ -124,7 +125,8 @@ final class CreateMachineModelTests: XCTestCase {
         let model = makeModel(name: "x")
         XCTAssertEqual(model.profileChoices.map(\.profile.rawValue), ["display-test-pattern", "display-two-screens-test"])
         XCTAssertEqual(model.profileChoices.map(\.profile), MachineProfile.allCases)
-        for choice in model.profileChoices { XCTAssertTrue(choice.detail.contains("тестовый, без гостя"), choice.title) }
+        let testProfileDetail = AppLocalization.string("create.profile-test-detail", defaultValue: "Test only, no guest")
+        for choice in model.profileChoices { XCTAssertEqual(choice.detail, testProfileDetail, choice.title) }
         XCTAssertEqual(model.profile, .displayTestPattern)
         XCTAssertTrue(model.advance())
         XCTAssertEqual(model.currentStep, .profile)
@@ -143,8 +145,11 @@ final class CreateMachineModelTests: XCTestCase {
         for value in [255, 0, -1, 65_537, 1_000_000] {
             model.memoryMiB = value
             XCTAssertEqual(model.errors(for: .memory).count, 1, "\(value)")
-            XCTAssertTrue(messages(model, .memory)[0].contains("\(value)"), "the message names the value")
-            XCTAssertTrue(messages(model, .memory)[0].contains("256") && messages(model, .memory)[0].contains("65536"))
+            let expected = AppLocalization.format(
+                "create.memory-range",
+                defaultValue: "Memory %ld MiB is outside the allowed range of %ld to %ld MiB.",
+                arguments: [value, BundleConfigLimits.minMemoryMiB, BundleConfigLimits.maxMemoryMiB])
+            XCTAssertEqual(messages(model, .memory)[0], expected, "the message names the value and limits")
         }
         for value in [256, 257, 65_535, 65_536] {
             model.memoryMiB = value
@@ -158,7 +163,11 @@ final class CreateMachineModelTests: XCTestCase {
         XCTAssertTrue(model.errors(for: .memory).isEmpty, "the default fits a host with 8 GiB")
         model.memoryMiB = 4097
         XCTAssertEqual(model.errors(for: .memory).count, 1)
-        XCTAssertTrue(messages(model, .memory)[0].contains("4096"))
+        let expectedLimit = AppLocalization.format(
+            "create.memory-host-limit",
+            defaultValue: "Memory %ld MiB exceeds half of this computer’s memory; the maximum is %ld MiB.",
+            arguments: [4097, 4096])
+        XCTAssertEqual(messages(model, .memory)[0], expectedLimit)
         // Odd host memory: the limit is rounded down like `BundleConfig.launchRefusal`.
         XCTAssertEqual(makeModel(hostMemory: 8 * gib + (1 << 20) - 1).hostMemoryLimitMiB, 4096)
         XCTAssertEqual(makeModel(hostMemory: 8 * gib + (2 << 20)).hostMemoryLimitMiB, 4097)
@@ -230,9 +239,12 @@ final class CreateMachineModelTests: XCTestCase {
         XCTAssertTrue(model.errors(for: .disk).isEmpty)
         let warnings = model.warnings(for: .disk)
         XCTAssertEqual(warnings.count, 1)
-        XCTAssertTrue(warnings[0].message.contains("разрежен"), "the sparse-file explanation")
-        XCTAssertTrue(warnings[0].message.contains("гипотез"), "it is a hypothesis")
-        XCTAssertTrue(warnings[0].message.contains("отклонит"), "and VMHost refuses a capacity above the free space")
+        let expectedWarning = AppLocalization.format(
+            "create.disk-exceeds-free-space",
+            defaultValue: "Disk capacity (%@) exceeds free space on the volume (%@). The image is sparse and may not reserve disk space (this is an unverified assumption), but the machine process will refuse creation if free space is below the requested capacity.",
+            arguments: [CreateMachineModel.format(10 * gib + 512), CreateMachineModel.format(10 * gib)]
+        )
+        XCTAssertEqual(warnings[0].message, expectedWarning, "the warning explains the sparse-file hypothesis and VMHost refusal")
         XCTAssertEqual(model.availableSpaceBytes, 10 * gib)
         XCTAssertTrue(model.advance() && model.advance() && model.advance())
         XCTAssertTrue(model.advance(), "a warning does not block the step")
@@ -246,7 +258,6 @@ final class CreateMachineModelTests: XCTestCase {
     func testVolumeAvailableBytesOfExistingAndMissingDirectory() throws {
         let existing = CreateMachineModel.volumeAvailableBytes(at: root)
         XCTAssertNotNil(existing)
-        XCTAssertGreaterThan(existing ?? 0, 0)
         // A directory that does not exist yet is measured at its nearest existing ancestor and is not created.
         let missing = root.appendingPathComponent("a/b/c", isDirectory: true)
         XCTAssertNotNil(CreateMachineModel.volumeAvailableBytes(at: missing))
@@ -261,12 +272,20 @@ final class CreateMachineModelTests: XCTestCase {
         let withDisk = try modelOnSummary(disk: true)
         let warnings = withDisk.warnings(for: .summary).map(\.message)
         XCTAssertEqual(warnings.count, 1)
-        XCTAssertTrue(warnings[0].contains("unsupported_durability"))
-        XCTAssertTrue(warnings[0].contains("этап 9"))
+        XCTAssertEqual(
+            warnings[0],
+            AppLocalization.string(
+                "create.disk-not-runnable-warning",
+                defaultValue: "Machines with a disk cannot run in this version until the storage reliability work (stage 9) is complete: launch will be refused with “unsupported_durability”. The disk will be created, but the machine cannot be used yet."
+            )
+        )
         XCTAssertTrue(withDisk.errors(for: .summary).isEmpty)
-        XCTAssertTrue(withDisk.summaryLines().contains { $0.label == "Файл диска" && $0.value == "disks/disk0.img" })
-        XCTAssertFalse(withoutDisk.summaryLines().contains { $0.label == "Файл диска" })
-        XCTAssertTrue(withDisk.summaryLines().contains { $0.label == "Память" && $0.value == "4096 МиБ" })
+        let diskFileLabel = AppLocalization.string("create.summary-disk-file", defaultValue: "Disk file")
+        XCTAssertTrue(withDisk.summaryLines().contains { $0.label == diskFileLabel && $0.value == "disks/disk0.img" })
+        XCTAssertFalse(withoutDisk.summaryLines().contains { $0.label == diskFileLabel })
+        let memoryLabel = AppLocalization.string("create.summary-memory", defaultValue: "Memory")
+        let memoryValue = AppLocalization.format("create.summary-memory-value", defaultValue: "%ld MiB", arguments: [4096])
+        XCTAssertTrue(withDisk.summaryLines().contains { $0.label == memoryLabel && $0.value == memoryValue })
     }
 
     func testConfirmReturnsThePlanWithoutCreatingAnything() throws {

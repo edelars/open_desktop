@@ -1,6 +1,7 @@
 import AppKit
 import Metal
 import QuartzCore
+import ODLocalization
 #if canImport(ODShared)
 import ODShared
 #endif
@@ -22,6 +23,19 @@ import ODShared
 
 final class DisplayView: NSView {
     private let metalLayer = CAMetalLayer()
+    var fileDrop: (([URL], Bool) -> Bool)?
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard sender.draggingSourceOperationMask.contains(.copy),
+              let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: NSNumber(value: true)]) as? [URL],
+              fileDrop?(urls, false) == true else { return [] }
+        return .copy
+    }
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool { !draggingEntered(sender).isEmpty }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard sender.draggingSourceOperationMask.contains(.copy),
+              let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: NSNumber(value: true)]) as? [URL] else { return false }
+        return fileDrop?(urls, true) == true
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -113,11 +127,50 @@ package enum InputPhase: Equatable {
     case incompatible(UInt16)
 }
 
-package final class DisplayWindow {
+package final class DisplayWindow: NSObject {
     package let window: NSWindow
     private let view: DisplayView
     private let label: NSTextField
     private let presenter: MetalPresenter
+    private let localize: (String, String) -> String
+    private var transferPanel: NSStackView?
+    private var transferLabel: NSTextField?
+    private var transferCancel: NSButton?
+    package var onFileDrop: (([URL], Bool) -> Bool)? {
+        didSet {
+            view.fileDrop = onFileDrop
+            if onFileDrop == nil { view.unregisterDraggedTypes() }
+            else { view.registerForDraggedTypes([.fileURL]) }
+        }
+    }
+    package var onCancelFileTransfer: (() -> Void)?
+    package func showFileTransfer(_ text: String, canCancel: Bool) {
+        if transferPanel == nil {
+            let label = NSTextField(wrappingLabelWithString: text)
+            label.textColor = .labelColor
+            let button = NSButton(title: localize("display.cancel-transfer", "Cancel"), target: nil, action: nil)
+            button.target = self
+            button.action = #selector(cancelFileTransferAction)
+            let stack = NSStackView(views: [label, button])
+            stack.orientation = .horizontal
+            stack.spacing = 8
+            stack.edgeInsets = NSEdgeInsets(top: 8, left: 10, bottom: 8, right: 10)
+            stack.wantsLayer = true
+            stack.layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.94).cgColor
+            stack.layer?.cornerRadius = 6
+            stack.translatesAutoresizingMaskIntoConstraints = false
+            view.addSubview(stack)
+            NSLayoutConstraint.activate([
+                stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
+                stack.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -12),
+                stack.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -12),
+            ])
+            transferPanel = stack; transferLabel = label; transferCancel = button
+        }
+        transferLabel?.stringValue = text
+        transferCancel?.isHidden = !canCancel
+    }
+    @objc private func cancelFileTransferAction() { onCancelFileTransfer?() }
     /// How the frame is drawn (S10-11); the application changes it from the menu "Вид".
     package var mode: PresentMode {
         didSet { if mode != oldValue { redraw() } }
@@ -138,15 +191,18 @@ package final class DisplayWindow {
     private let input: InputChannelUI?
     /// The frame that is shown, as published with the last reader state (S10-16, section 5.3 step 6).
     private var shownInfo: ShownFrame?
+    private var benchmarkGeneration: UInt64?
     private var keyMonitor: Any?
     private var focusObservers: [NSObjectProtocol] = []
 
     package init(
-        presenter: MetalPresenter, title: String, contentSize: NSSize, mode: PresentMode, input: InputChannelUI? = nil
+        presenter: MetalPresenter, title: String, contentSize: NSSize, mode: PresentMode, input: InputChannelUI? = nil,
+        localize: @escaping (String, String) -> String = { _, english in english }
     ) {
         self.presenter = presenter
         self.mode = mode
         self.input = input
+        self.localize = localize
         view = DisplayView(frame: NSRect(origin: .zero, size: contentSize))
         let layer = view.layerForPresentation
         layer.device = presenter.device
@@ -156,7 +212,7 @@ package final class DisplayWindow {
         layer.magnificationFilter = .nearest
         layer.minificationFilter = .nearest
 
-        label = NSTextField(labelWithString: "No signal")
+        label = NSTextField(labelWithString: localize("display.no-signal", "No signal"))
         label.textColor = .white
         label.font = .systemFont(ofSize: 22, weight: .medium)
         label.alignment = .center
@@ -174,6 +230,7 @@ package final class DisplayWindow {
             contentRect: NSRect(origin: .zero, size: contentSize),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered, defer: false)
+        super.init()
         window.title = title
         window.contentView = view
         window.isReleasedWhenClosed = false
@@ -222,6 +279,12 @@ package final class DisplayWindow {
             + "physical=\(Int(drawable.width))x\(Int(drawable.height)) scale=\(scale)"
     }
 
+    package var benchmarkGeometry: (logicalWidth: Int, logicalHeight: Int, physicalWidth: Int, physicalHeight: Int, scale: Double) {
+        let scale = window.backingScaleFactor
+        let drawable = view.layerForPresentation.drawableSize
+        return (Int(view.bounds.width), Int(view.bounds.height), Int(drawable.width), Int(drawable.height), Double(scale))
+    }
+
     /// Redraws the current state after a resize or scale change; the last frame stays in the presenter.
     private func redraw() {
         refresh(state: lastState, detail: lastDetail)
@@ -243,8 +306,9 @@ package final class DisplayWindow {
 
     /// Reader state together with the frame that is shown (nil when no frame is current). `shown` feeds the absolute
     /// position of mouse events (INPUT_TRANSPORT_V1.md 5.3 step 6).
-    package func update(state: FrameReaderState, detail: String?, shown: ShownFrame?) {
+    package func update(state: FrameReaderState, detail: String?, shown: ShownFrame?, benchmarkGeneration: UInt64? = nil) {
         shownInfo = shown
+        self.benchmarkGeneration = benchmarkGeneration
         refresh(state: state, detail: detail)
     }
 
@@ -266,20 +330,22 @@ package final class DisplayWindow {
             background = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         case .connecting, .noSignal:
             background = MTLClearColor(red: 0.12, green: 0.12, blue: 0.14, alpha: 1)
-            text = "No signal"
+            text = localize("display.no-signal", "No signal")
         case .modeChanging:
             background = MTLClearColor(red: 0.08, green: 0.16, blue: 0.40, alpha: 1)
-            text = "Changing mode"
+            text = localize("display.changing-mode", "Changing mode")
         case .disabled:
             // Screen 1 disabled by the guest (DISPLAY_DEVICE.md 16.6): no frame, no stale picture.
             background = MTLClearColor(red: 0.10, green: 0.10, blue: 0.10, alpha: 1)
-            text = "Display disabled"
+            text = localize("display.disabled", "Display disabled")
         case let .disconnected(reason):
             background = MTLClearColor(red: 0.40, green: 0.08, blue: 0.08, alpha: 1)
-            text = "No signal: VMHost disconnected\n\(detail ?? reason)"
+            text = String(
+                format: localize("display.disconnected", "No signal: VMHost disconnected\n%@"), arguments: [detail ?? reason])
         case let .incompatible(reason):
             background = MTLClearColor(red: 0.45, green: 0.28, blue: 0.04, alpha: 1)
-            text = "Incompatible version\n\(detail ?? reason)"
+            text = String(
+                format: localize("display.incompatible", "Incompatible version\n%@"), arguments: [detail ?? reason])
         }
         var drawFrame = true
         if let overlay {
@@ -296,7 +362,8 @@ package final class DisplayWindow {
             logicalWidth: Double(view.bounds.width), logicalHeight: Double(view.bounds.height), scale: Double(scale))
         layer.drawableSize = CGSize(width: size.width, height: size.height)
         guard let drawable = layer.nextDrawable() else { return }
-        presenter.render(to: drawable, background: background, mode: mode, drawFrame: drawFrame)
+        presenter.render(to: drawable, background: background, mode: mode, drawFrame: drawFrame,
+                         benchmarkGeneration: benchmarkGeneration)
     }
 }
 
@@ -307,7 +374,8 @@ extension DisplayWindow {
         guard let input else { return }
         view.onMouseEvent = { [weak self] event in self?.handleMouse(event) }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { [weak self] event in
-            self?.handleKey(event) ?? event
+            guard let self else { return event }
+            return self.handleKey(event)
         }
         input.onChange = { [weak self] in self?.updateInputText() }
         // Section 6.4: GAINED on windowDidBecomeKey; LOST on resign key, resign active, minimise and close.
@@ -358,6 +426,22 @@ extension DisplayWindow {
             scale: Double(window.backingScaleFactor), mode: mode, shown: shown)
     }
 
+    /// Version-2 absolute pointer geometry uses the current drawable size and the current shown frame, never a cached viewport.
+    private func currentPointerMapperV2() -> HostPointerMapperV2? {
+        var frame: HostPointerFrameV2?
+        if lastState == .showing, let info = shownInfo, let size = presenter.shownSize,
+           size.width == info.width, size.height == info.height {
+            frame = HostPointerFrameV2(width: info.width, height: info.height, modeEpoch: info.modeChangeCount)
+        }
+        let drawable = view.layerForPresentation.drawableSize
+        guard drawable.width.isFinite, drawable.height.isFinite,
+              drawable.width >= 1, drawable.height >= 1,
+              drawable.width <= 32_768, drawable.height <= 32_768 else { return nil }
+        return HostPointerMapperV2(
+            boundsWidth: Double(view.bounds.width), boundsHeight: Double(view.bounds.height),
+            drawableWidth: Int(drawable.width), drawableHeight: Int(drawable.height), mode: mode, frame: frame)
+    }
+
     /// Keyboard (6.2, 6.3): the local monitor sees `keyDown`/`keyUp` before menu key equivalents. nil swallows the event.
     fileprivate func handleKey(_ event: NSEvent) -> NSEvent? {
         guard let input, inputCaptured, event.window === window, input.isCollecting else { return event }
@@ -392,8 +476,30 @@ extension DisplayWindow {
     /// Mouse and wheel (5.2 to 5.5).
     fileprivate func handleMouse(_ event: NSEvent) {
         guard let input, inputCaptured, input.isCollecting else { return }
-        let geometry = currentGeometry()
         let point = view.convert(event.locationInWindow, from: nil)
+        if input.usesProtocolV2 {
+            let absolute = currentPointerMapperV2()?.absolute(pointX: Double(point.x), pointY: Double(point.y))
+            switch event.type {
+            case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+                input.motionV2(wheel: 0, pan: 0, absolute: absolute)
+            case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+                let positioned = absolute.map {
+                    InputAbsolute(x: UInt32($0.x), y: UInt32($0.y), width: 32_768, height: 32_768, modeChangeCount: $0.modeEpoch)
+                }
+                input.button(number: event.buttonNumber, down: true, absolute: positioned)
+            case .leftMouseUp, .rightMouseUp, .otherMouseUp:
+                input.button(number: event.buttonNumber, down: false, absolute: nil)
+            case .scrollWheel:
+                let units = input.scrollUnits(
+                    deltaX: Double(event.scrollingDeltaX), deltaY: Double(event.scrollingDeltaY),
+                    precise: event.hasPreciseScrollingDeltas, invertedFromDevice: event.isDirectionInvertedFromDevice)
+                input.motionV2(wheel: units.wheel, pan: units.pan, absolute: absolute)
+            default:
+                break
+            }
+            return
+        }
+        let geometry = currentGeometry()
         let absolute = geometry.absolute(pointX: Double(point.x), pointY: Double(point.y))
         switch event.type {
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:

@@ -256,9 +256,7 @@ impl HostDeviceWork for ThreadQuantumEnv<'_> {
     }
 
     fn nvme_pending(&self) -> bool {
-        self.nvme
-            .as_ref()
-            .is_some_and(crate::NvmeHandle::doorbell_pending)
+        self.nvme.iter().any(crate::NvmeHandle::doorbell_pending)
     }
 
     fn service_nvme_until(
@@ -632,6 +630,8 @@ fn run_host_threads_inner<R>(
             discard_startup_port_ticks: false,
             fetch_cache: false,
             frame_observer: None,
+            #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
+            nvme_scalar: false,
         },
         |control| controller(&HostParallelControl { inner: control }),
     )?;
@@ -699,7 +699,7 @@ fn make_host_parallel_board(
         acpi_tables: true,
         linux_profile: true,
         nvme_pci: nvme.is_some(),
-        nvme,
+        nvme: nvme.into_iter().collect(),
         ..FirmwareBoardConfig::default()
     };
     let mut board = crate::firmware_board::assemble_board(&config, PciEcam::new(), None, None)?

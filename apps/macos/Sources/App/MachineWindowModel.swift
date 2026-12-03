@@ -1,6 +1,7 @@
 import Foundation
 import ODDisplay
 import ODShared
+import ODLocalization
 
 // What the machine window says and does, as pure functions and small value types (S11-10). No AppKit and no window here: the tests
 // (MachineWindowTests.swift) run without a screen. `MachineWindowController.swift` applies these decisions to a real window.
@@ -33,8 +34,8 @@ enum WindowScaling: CaseIterable, Equatable {
 
     var menuTitle: String {
         switch self {
-        case .fitWindow: return "По размеру окна"
-        case .pixelExact: return "Пиксель в пиксель"
+        case .fitWindow: return AppLocalization.string("display.scale-fit", defaultValue: "Fit to Window")
+        case .pixelExact: return AppLocalization.string("display.scale-pixel-exact", defaultValue: "Pixel Perfect")
         }
     }
 }
@@ -115,34 +116,46 @@ enum MachineWindowModel {
     static func overlay(run: MachineRunState, frame: FrameReaderState, detail: String? = nil, endReason: String? = nil) -> DisplayOverlay? {
         switch run {
         case .stopped, .failed:
-            var text = run == .failed ? "Остановлено: сбой машины" : "Остановлено"
+            var text = run == .failed
+                ? AppLocalization.string("display.stopped-failed", defaultValue: "Stopped: machine failed")
+                : AppLocalization.string("display.stopped", defaultValue: "Stopped")
             if let endReason { text += "\n\(endReason)" }
-            if case let .incompatible(reason) = frame { text += "\nНесовместимая версия: \(detail ?? reason)" }
+            if case let .incompatible(reason) = frame {
+                text += "\n" + AppLocalization.format(
+                    "display.incompatible-inline", defaultValue: "Incompatible version: %@", arguments: [detail ?? reason])
+            }
             return overlay(text, run == .failed || endReason != nil ? red : dark)
         case .starting:
-            return overlay("Запуск…", grey)
+            return overlay(AppLocalization.string("display.starting", defaultValue: "Starting…"), grey)
         case .shuttingDown, .paused, .running:
             break
         }
-        if case let .incompatible(reason) = frame { return overlay("Несовместимая версия\n\(detail ?? reason)", amber) }
-        if run == .paused { return overlay("Пауза", blue) }
-        if run == .shuttingDown { return overlay("Останавливается…", dark) }
+        if case let .incompatible(reason) = frame {
+            return overlay(AppLocalization.format(
+                "display.incompatible", defaultValue: "Incompatible version\n%@", arguments: [detail ?? reason]), amber)
+        }
+        if run == .paused { return overlay(AppLocalization.string("display.paused", defaultValue: "Paused"), blue) }
+        if run == .shuttingDown { return overlay(AppLocalization.string("display.stopping", defaultValue: "Stopping…"), dark) }
         switch frame {
         case .showing: return nil
-        case .connecting, .noSignal: return overlay("Нет сигнала", grey)
-        case .modeChanging: return overlay("Смена режима экрана", blue)
-        case .disabled: return overlay("Экран отключён гостем", dark)
-        case let .disconnected(reason): return overlay("Нет сигнала: VMHost отключился\n\(detail ?? reason)", red)
+        case .connecting, .noSignal: return overlay(AppLocalization.string("display.no-signal", defaultValue: "No signal"), grey)
+        case .modeChanging: return overlay(AppLocalization.string("display.changing-mode", defaultValue: "Changing mode"), blue)
+        case .disabled: return overlay(AppLocalization.string("display.disabled-by-guest", defaultValue: "Display disabled by guest"), dark)
+        case let .disconnected(reason):
+            return overlay(AppLocalization.format(
+                "display.disconnected", defaultValue: "No signal: VMHost disconnected\n%@", arguments: [detail ?? reason]), red)
         case .incompatible: return nil // handled above
         }
     }
 
     /// Title of the window: the name and the mode of input; the chord is named in both modes.
     static func title(name: String, run: MachineRunState, captured: Bool) -> String {
-        guard run == .running else { return "\(name) — \(MachinePresentation.stateText(run).lowercased())" }
+        guard run == .running else {
+            return AppLocalization.format("display.title-state", defaultValue: "%@ — %@", arguments: [name, MachinePresentation.stateText(run)])
+        }
         return captured
-            ? "\(name) — ввод захвачен (\(CaptureChord.symbols) — освободить)"
-            : "\(name) — ввод не захвачен (\(CaptureChord.symbols) — захватить)"
+            ? AppLocalization.format("display.title-captured", defaultValue: "%@ — Input captured (%@ to release)", arguments: [name, CaptureChord.symbols])
+            : AppLocalization.format("display.title-released", defaultValue: "%@ — Input not captured (%@ to capture)", arguments: [name, CaptureChord.symbols])
     }
 
     /// Subtitle of the window: what the input channel does. While `GUEST_DELIVERY = 0` (the board has no input device yet) it says so.
@@ -151,11 +164,11 @@ enum MachineWindowModel {
         var parts: [String] = []
         switch input {
         case nil: break
-        case .connecting: parts.append("ввод: соединение…")
-        case .ready(guestDelivery: false): parts.append("ввод в гостевую систему пока не доставляется")
-        case .ready(guestDelivery: true): parts.append("ввод доставляется в гостевую систему")
-        case .closed: parts.append("ввод отключён")
-        case .incompatible: parts.append("ввод отключён: несовместимая версия протокола")
+        case .connecting: parts.append(AppLocalization.string("display.input-connecting", defaultValue: "Input: connecting…"))
+        case .ready(guestDelivery: false): parts.append(AppLocalization.string("display.input-not-delivered", defaultValue: "Input is not delivered to the guest yet"))
+        case .ready(guestDelivery: true): parts.append(AppLocalization.string("display.input-delivered", defaultValue: "Input is delivered to the guest"))
+        case .closed: parts.append(AppLocalization.string("display.input-disconnected", defaultValue: "Input disconnected"))
+        case .incompatible: parts.append(AppLocalization.string("display.input-incompatible", defaultValue: "Input disconnected: incompatible protocol version"))
         }
         if let profile { parts.append(profile) }
         return parts.joined(separator: " · ")
@@ -163,7 +176,8 @@ enum MachineWindowModel {
 
     /// The menu item that toggles the capture.
     static func captureMenuTitle(captured: Bool) -> String {
-        captured ? "Освободить ввод" : "Захватить ввод"
+        AppLocalization.string(captured ? "display.release-input" : "display.capture-input",
+                               defaultValue: captured ? "Release Input" : "Capture Input")
     }
 
     // MARK: closing

@@ -61,6 +61,16 @@
 - Swift: если будет добавлен Swift Package Manager, декларации зависимостей и разрешённые версии проверяются вместе; `Package.resolved` хранится в Git для приложения. Системные framework фиксируются как системные зависимости, а не как внешние пакеты. `apps/Package.swift` создан в S11-05a; внешних зависимостей нет, `Package.resolved` не возникает. `unsafeFlags` в манифесте нужны только для линковки `target/<profile>/libod_host.a` в `od-vmhost`; для корневого пакета это допустимо, как зависимость пакет не подключается.
 - Firmware и гостевые компоненты собираются отдельно от host runtime; их зависимости проверяются по тем же правилам самостоятельной реализации.
 
+### utf8proc для `GuestNameKeyV1` (ISSUE-656(7), решение 2026-11-28)
+
+- Назначение: Unicode 17 NFD и full default case folding для ключа сравнения `guest_name`. Swift Foundation не используется как определение wire/config семантики из-за зависимости результата от версии ОС/Unicode; библиотека даёт стабильные таблицы Unicode и явные длины, а сам алгоритм ключа и поведение коллизий остаются контрактом Open Desktop.
+- Категория и граница: общая permissive Unicode primitive library, без транзитивных зависимостей и без guest-name policy. Vendored в `apps/macos/Sources/ODUtf8proc/` как небольшой C target leaf `ODUtf8proc`, подключённый **только из `ODShared`** и не добавляемый в `ODHostABI`; общий C API не экспортируется в публичный host ABI.
+- Источник: upstream tag [`v2.11.3`](https://github.com/JuliaStrings/utf8proc/tree/v2.11.3), commit prefix `e5e7992`; source archive URL `https://github.com/JuliaStrings/utf8proc/archive/refs/tags/v2.11.3.tar.gz`, SHA-256 `abfed50b6d4da51345713661370290f4f4747263ee73dc90356299dfc7990c78`.
+- Лицензия: новые исходники utf8proc — MIT; исходники оригинальной библиотеки также сохраняют отдельное MIT notice. Файл [`LICENSE.md` в tag v2.11.3](https://raw.githubusercontent.com/JuliaStrings/utf8proc/v2.11.3/LICENSE.md) содержит отдельный раздел **Unicode data license** с copyright Unicode, Inc. 1991–2007 и условиями: сохранять copyright/permission notice в копиях и документации, а при изменении данных указывать это в данных и документации. Этот bundled data notice описывается по его фактическому тексту; переобозначать его как SPDX `Unicode-3.0` без подтверждения источника нельзя. При vendoring сохранять upstream `LICENSE.md` целиком рядом с данными.
+- Необходимые API/флаги: `utf8proc_map` с явной длиной входа, только `STABLE`, `DECOMPOSE`, `CASEFOLD`; никаких `NULLTERM`, `COMPAT`, `IGNORE`, `STRIPMARK`, locale- или Turkic-specific режимов. Дополнительные compile-time features и runtime dependencies не нужны.
+- Реализация: архив `v2.11.3` проверен по указанному SHA-256; vendored `utf8proc.c`, `utf8proc_data.c`, `utf8proc.h` и полный upstream `LICENSE.md`. `utf8proc_data.c` включается upstream `utf8proc.c` и не компилируется отдельной translation unit.
+- Target и проверка: macOS app/CLI через `ODShared`; unit-тесты фиксируют Unicode-векторы, locale-independent default folding, отсутствие изменения исходных plist/wire bytes и поведение двух валидаторов. Критичное по скорости применение не заявлено; ключ строится при валидации конфигурации, не в файловом I/O path.
+
 На момент S0-01 workspace содержал шесть собственных crate без объявленных внешних зависимостей; Swift Package-манифесты отсутствовали. Это исходное состояние, а не запрет будущих разрешённых пакетов. Текущее уточнение политики само по себе не добавляет зависимостей и не означает готовность CPU-прототипа.
 
 ### Криптографические библиотеки vTPM и прошивки (S7-20)
@@ -119,6 +129,12 @@
 - Категория: обычная зависимость `od-machine` (`[dependencies]`; до S6-19 была dev-зависимостью).
 - Транзитивные: `itoa`, `memchr`, `serde_core`, `zmij`; запрещённых компонентов нет.
 - Полное решение этапа 6: [MACHINE_CONTRACT.md](../specs/MACHINE_CONTRACT.md), раздел с записью «Зависимость `serde_json` … изменение S6-19»; запись внесена в эту политику замечанием S7-40.
+
+### `sha2` и `serde_json` в `od-host` для S11-27
+
+- `sha2 =0.11.1` (crates.io, MIT OR Apache-2.0, `default-features = false`) стал прямой runtime-зависимостью `od-host`: SHA-256 полного снимка диска инструментов и файлов внутри него. Примитив уже использовался в workspace; формат образа и правила проверки определяет наш код.
+- `serde_json =1.0.151` (crates.io, MIT OR Apache-2.0, features по умолчанию) стал прямой runtime-зависимостью `od-host` для канонического встроенного manifest образа. Пакет уже использовался в workspace; схема manifest и пределы остаются собственным контрактом. Стандартная библиотека не предоставляет JSON-кодек или SHA-256.
+- `od-image-tool` получил внутреннюю dev-зависимость от `od-machine` только для интеграционного теста read-only NVMe backend. Новых внешних пакетов и features в `Cargo.lock` нет: добавлены рёбра к уже закреплённым версиям `sha2` и `od-machine`. Существующие внешние транзитивные пакеты SHA/JSON, в том числе `digest`, `crypto-common`, `block-buffer`, `cpufeatures`, `serde_core`, `itoa`, `memchr` и `zmij`, не содержат реализаций NVMe, GPT/FAT или прошивки. Связанный host-only контракт — [ADR-0030](../decisions/ADR-0030-guest-agent-delivery.md).
 
 ## Происхождение собственных данных
 

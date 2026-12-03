@@ -615,9 +615,11 @@ impl LoadedFirmwareBoard {
         })
     }
     pub(crate) fn service_exclusive_linux_nvme(&mut self) {
-        if let Some(nvme) = &self.nvme {
-            if nvme.doorbell_pending() {
-                nvme.service(&mut self.bus, |_| {});
+        if self.nvme.is_some() {
+            for nvme in self.nvme.iter().chain(&self.nvme_extra) {
+                if nvme.doorbell_pending() {
+                    nvme.service(&mut self.bus, |_| {});
+                }
             }
             self.irq_source.refresh_device_lines();
         }
@@ -634,7 +636,9 @@ pub(crate) struct ThreadQuantumEnv<'a> {
     pub(crate) pit: Option<Pit8254Handle>,
     pub(crate) pit_ioapic_source: Option<crate::pit_ioapic_irq_source::PitIoapicIrqSource>,
     pub(crate) stop_on_pit_write: bool,
-    pub(crate) nvme: Option<crate::NvmeHandle>,
+    pub(crate) nvme: Vec<crate::NvmeHandle>,
+    #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
+    pub(crate) nvme_scalar: bool,
     pub(crate) uart_irq_source: Option<&'a UartPicIrqSource>,
     pub(crate) uart_ioapic_source: Option<&'a UartIoapicIrqSource>,
     /// Clock read by a shared Linux-profile interpreter; the scheduler owns advancement.
@@ -655,36 +659,51 @@ impl ThreadQuantumEnv<'_> {
         stop: &mut dyn FnMut() -> bool,
         committed_write: &mut dyn FnMut(GuestPhysicalRange),
     ) -> bool {
-        let Some(nvme) = &self.nvme else {
-            return false;
-        };
         let mut written = Vec::new();
-        loop {
-            // The caller may observe a device while polling STOP. Poll only between batches,
-            // after releasing the device lock and publishing the previous batch's observations.
-            if stop() {
-                return true;
+        let mut service = |nvme: &crate::NvmeHandle| {
+            loop {
+                // Poll STOP only between batches after publishing committed DMA writes.
+                if stop() {
+                    return Some(true);
+                }
+                if self.machine_stop_request().is_some() {
+                    return Some(false);
+                }
+                let Some(report) = nvme
+                    .try_service_one_pending_ram(self.bus.physical_memory(), |range| {
+                        written.push(range)
+                    })
+                else {
+                    // Do not wait for a contended provider without polling STOP again.
+                    std::thread::park_timeout(std::time::Duration::from_micros(200));
+                    continue;
+                };
+                for range in written.drain(..) {
+                    committed_write(range);
+                }
+                if report.commands == 0 && report.completions == 0 {
+                    break;
+                }
             }
-            if self.machine_stop_request().is_some() {
-                return false;
+            None
+        };
+        #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
+        if self.nvme_scalar {
+            assert_eq!(self.nvme.len(), 2);
+            if let Some(stopped) = service(&self.nvme[0]) {
+                return stopped;
             }
-            let Some(report) = nvme
-                .try_service_one_pending_ram(self.bus.physical_memory(), |range| {
-                    written.push(range)
-                })
-            else {
-                // Another worker can be inside a synchronous provider. Do not queue a new
-                // command behind its lock without first polling STOP again.
-                std::thread::park_timeout(std::time::Duration::from_micros(200));
-                continue;
-            };
-            for range in written.drain(..) {
-                committed_write(range);
+            if let Some(stopped) = service(&self.nvme[1]) {
+                return stopped;
             }
-            if report.commands == 0 && report.completions == 0 {
-                return false;
+            return false;
+        }
+        for nvme in &self.nvme {
+            if let Some(stopped) = service(nvme) {
+                return stopped;
             }
         }
+        false
     }
 
     /// Take the outstanding device-time requests from the shared board.
@@ -809,8 +828,8 @@ pub(crate) fn run_shared_set_quantum(
         if continuation
             || env
                 .nvme
-                .as_ref()
-                .is_some_and(crate::NvmeHandle::doorbell_pending_or_contended)
+                .iter()
+                .any(crate::NvmeHandle::doorbell_pending_or_contended)
         {
             *pending = env.service_nvme_until(stop, &mut |_| {});
             *machine_stop = env.machine_stop_request();
@@ -945,9 +964,10 @@ pub(crate) fn run_litmus_ram_quantum(
     quantum_result(report, cpu, vcpu, 0)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "s8-20-nvme-fixture"))]
 /// The machine and the guests the tests of this module and of the SIPI path
 /// (`ap_legacy_exec`) run on.
+#[allow(dead_code)]
 pub(crate) mod fixture {
     use super::super::*;
     use crate::smp_scheduler::{

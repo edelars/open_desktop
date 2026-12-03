@@ -3,6 +3,8 @@
 mod agent_abi_v1;
 pub mod audio_output;
 mod display;
+pub mod firmware_input_owner;
+mod input_abi_v1;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod jit_region;
 /// Placeholder so the publication API compiles where `MAP_JIT` is unsupported.
@@ -26,6 +28,13 @@ pub mod paged_host_loop;
 pub mod persistent_nvme;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod process_clock;
+#[cfg(target_os = "macos")]
+mod product_session_abi_v1;
+#[cfg(target_os = "macos")]
+mod product_session_registry;
+#[cfg(target_os = "macos")]
+#[allow(dead_code)] // Internal preparation for the product session; no C admission yet.
+mod product_session_worker;
 #[cfg(all(unix, test))]
 mod raw_file_tests;
 pub mod session;
@@ -34,6 +43,10 @@ mod session_abi_v1;
 pub mod shared_folders;
 #[cfg(target_os = "macos")]
 mod storage_abi_v1;
+#[cfg(unix)]
+pub mod tools_disk;
+#[cfg(target_os = "macos")]
+mod tools_media_abi_v1;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub use storage_abi_v1::create_raw_for_image_tool;

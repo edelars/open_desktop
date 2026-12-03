@@ -25,6 +25,7 @@ import hashlib
 import os
 import platform
 import shutil
+import re
 import struct
 import subprocess
 import sys
@@ -39,6 +40,7 @@ ROOT = Path(__file__).resolve().parents[2]
 FIRMWARE_DIR = ROOT / "firmware/uefi"
 DEFAULT_OUT = ROOT / "work/stage7/firmware.bin"
 DEFAULT_SMOKE_OUT = ROOT / "work/stage7/mini.bin"
+DEFAULT_XHCI_INPUT_PROBE_OUT = ROOT / "work/stage10/xhci-input-probe.bin"
 DEFAULT_TARGET_DIR = ROOT / "work/stage7/firmware-target"
 
 TARGET = "x86_64-unknown-none"
@@ -66,7 +68,7 @@ HEADER_SIZE = 0x40
 IMAGE_SIZE = 0x0040_0000
 LINK_BASE = 0x0020_0000
 HANDOFF_MAJOR = 1
-HANDOFF_MINOR_MAX = 17
+HANDOFF_MINOR_MAX = 19
 CRC_OFFSET = 0x30
 
 # --smoke entry code (64-bit): mov al,'X' ; mov dx,0x3F8 ; out dx,al ; hlt
@@ -340,6 +342,37 @@ def resolve_tools(env: Mapping[str, str] | None = None) -> Tools:
     return Tools(clang, cargo, rustc, objcopy.absolute(), sysroot, tool_env)
 
 
+# --- Instructions the firmware profile does not execute ------------------------------------
+
+# The firmware profile of `od-machine` (`run_boot`) does not execute `REP MOVSD` (F3 A5 without REX.W): the
+# first version of ISSUE-702 copied an array by value, the compiler emitted it, and every board with
+# `pci_ecam` + `acpi_tables` stopped while building the DSDT (FIRMWARE_BOOT.md, "Opt-in PCI-функции в DSDT").
+# The check runs on the disassembly of the linked ELF (llvm-objdump of the Rust sysroot, AT&T syntax).
+UNSUPPORTED_INSTRUCTIONS = re.compile(r"\brep\s+movs(?:l|d)\b")
+
+
+def unsupported_instructions(disassembly: str) -> list[str]:
+    """Lines of an `llvm-objdump -d` listing whose instruction the firmware profile cannot execute."""
+    return [line.strip() for line in disassembly.splitlines() if UNSUPPORTED_INSTRUCTIONS.search(line)]
+
+
+def check_instructions(tools: "Tools", elf_path: Path) -> None:
+    objdump = tools.objcopy.parent / "llvm-objdump"
+    if not objdump.is_file() or not os.access(objdump, os.X_OK):
+        raise BuildError(
+            f"could not find llvm-objdump at {objdump}: it ships with rust-objcopy "
+            "(`rustup component add llvm-tools`); the firmware ELF is checked for REP MOVSD"
+        )
+    listing = _run([str(objdump), "-d", "--no-show-raw-insn", str(elf_path)], env=tools.tool_env)
+    found = unsupported_instructions(listing)
+    if found:
+        sample = "\n  ".join(found[:5])
+        raise BuildError(
+            f"the firmware ELF has {len(found)} REP MOVSD instruction(s), which the firmware profile "
+            f"(run_boot) does not execute:\n  {sample}\nAvoid copying large values by value on these paths."
+        )
+
+
 # --- Build ------------------------------------------------------------------------------------
 
 
@@ -367,7 +400,10 @@ def pack_fv(files: Mapping[str, bytes]) -> bytes:
     return bytes(archive)
 
 
-def build_elf(tools: Tools, target_dir: Path, *, fv_archive: Path | None = None) -> Path:
+def build_elf(
+    tools: Tools, target_dir: Path, *, fv_archive: Path | None = None,
+    features: tuple[str, ...] = (),
+) -> Path:
     env = dict(tools.tool_env)
     # RUSTFLAGS would replace firmware/uefi/.cargo/config.toml (relocation-model=static).
     env.pop("RUSTFLAGS", None)
@@ -378,8 +414,11 @@ def build_elf(tools: Tools, target_dir: Path, *, fv_archive: Path | None = None)
     if fv_archive is not None:
         env["OD_FW_FV_ARCHIVE"] = str(fv_archive)
     # cwd must be inside firmware/uefi: cargo reads .cargo/config.toml relative to the cwd.
+    command = [str(tools.cargo), "build", "--release", "--target", TARGET, "--offline"]
+    if features:
+        command.extend(["--features", ",".join(features)])
     _run(
-        [str(tools.cargo), "build", "--release", "--target", TARGET, "--offline"],
+        command,
         env=env,
         cwd=FIRMWARE_DIR,
     )
@@ -391,10 +430,12 @@ def build_elf(tools: Tools, target_dir: Path, *, fv_archive: Path | None = None)
 
 def build_image(
     tools: Tools, target_dir: Path, out: Path, *, fv_archive: Path | None = None,
+    features: tuple[str, ...] = (),
 ) -> tuple[bytes, dict[str, int]]:
-    elf_path = build_elf(tools, target_dir, fv_archive=fv_archive)
+    elf_path = build_elf(tools, target_dir, fv_archive=fv_archive, features=features)
     elf = elf_path.read_bytes()
     entry, offset, filesz = inspect_elf(elf)
+    check_instructions(tools, elf_path)
     raw_path = elf_path.with_suffix(".raw")
     _run([str(tools.objcopy), "-O", "binary", str(elf_path), str(raw_path)], env=tools.tool_env)
     raw = raw_path.read_bytes()
@@ -493,19 +534,23 @@ def build_runtime_driver(tools: ProbeTools, target_dir: Path) -> bytes:
 
 
 def build_test_apps(
-    tools: ProbeTools, target_dir: Path, extra: tuple[str, ...] = ()
+    tools: ProbeTools, target_dir: Path, extra: tuple[str, ...] = (), *,
+    names: tuple[str, ...] | None = None, features: tuple[str, ...] = (),
 ) -> dict[str, bytes]:
     env = dict(tools.tool_env)
     env.pop("RUSTFLAGS", None)
     env.pop("CARGO_ENCODED_RUSTFLAGS", None)
     env["CARGO_TARGET_DIR"] = str(target_dir)
+    command = [str(tools.cargo), "build", "--release", "--target", PROBE_TARGET, "--locked", "--offline"]
+    if features:
+        command.extend(["--features", ",".join(features)])
     _run(
-        [str(tools.cargo), "build", "--release", "--target", PROBE_TARGET, "--locked", "--offline"],
+        command,
         env=env,
         cwd=FIRMWARE_DIR / "tests/apps",
     )
     files = {}
-    for name in (*TEST_APPS, *extra):
+    for name in names if names is not None else (*TEST_APPS, *extra):
         artifact = target_dir / PROBE_TARGET / "release" / f"{name}.efi"
         if not artifact.is_file():
             raise BuildError(f"cargo did not produce {artifact}")
@@ -588,6 +633,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         action="store_true",
         help="also embed the reboot application of S7-26a (requires --with-test-apps)",
     )
+    parser.add_argument(
+        "--xhci-input-probe",
+        action="store_true",
+        help="build an opt-in diagnostic ROM whose default FV app waits for the real firmware xHCI keyboard driver and draws captured reports",
+    )
     args = parser.parse_args(argv)
     if args.with_reboot_app and not args.with_test_apps:
         parser.error("--with-reboot-app requires --with-test-apps")
@@ -597,8 +647,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         parser.error("--compare-acpi-guest requires --acpi-blob")
     if args.with_test_apps and (args.smoke or args.efi_probe is not None or args.acpi_blob is not None):
         parser.error("--with-test-apps requires a ROM build")
+    if args.xhci_input_probe and (
+        args.smoke or args.efi_probe is not None or args.acpi_blob is not None
+        or args.with_test_apps or args.with_reboot_app
+    ):
+        parser.error("--xhci-input-probe is a separate ROM build mode")
     if args.out is None:
-        args.out = DEFAULT_SMOKE_OUT if args.smoke else DEFAULT_OUT
+        args.out = DEFAULT_SMOKE_OUT if args.smoke else (
+            DEFAULT_XHCI_INPUT_PROBE_OUT if args.xhci_input_probe else DEFAULT_OUT
+        )
         if args.acpi_blob is not None:
             args.out = DEFAULT_OUT.with_name("acpi_blob.bin")
     return args
@@ -650,8 +707,53 @@ def main_efi_probe(args: argparse.Namespace) -> int:
     return 0
 
 
+def main_xhci_input_probe(args: argparse.Namespace) -> int:
+    """Build a normal ODFW ROM with only the test-only xHCI report app as default `hello`."""
+    try:
+        tools = resolve_tools()
+        pe_tools = resolve_probe_tools()
+        target_dir = args.target_dir.absolute().with_name(
+            args.target_dir.absolute().name + "-xhci-input-probe"
+        )
+        runtime = build_runtime_driver(pe_tools, target_dir / "runtime")
+        apps = build_test_apps(
+            pe_tools,
+            target_dir / "test-apps",
+            names=("xhci-input-probe",),
+            features=("xhci-input-probe",),
+        )
+        # No handoff or RAM ABI extension: the existing no-storage default-app path
+        # starts the probe because the FV's `hello` entry is this test app.
+        fv_archive = write_fv_archive(
+            target_dir,
+            pack_fv({"runtime": runtime, "hello": apps["xhci-input-probe"]}),
+        )
+        image, fields = build_image(
+            tools,
+            target_dir,
+            args.out.absolute(),
+            fv_archive=fv_archive,
+            features=("xhci-input-probe",),
+        )
+        versions = tool_versions(tools)
+    except BuildError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    print(f"xHCI input probe image: {args.out}")
+    print(f"size: {len(image):#x} ({len(image)} bytes)")
+    print(f"sha256: {hashlib.sha256(image).hexdigest()}")
+    print(f"entry_offset: {fields['entry_offset']:#x} (RIP = {LINK_BASE + fields['entry_offset']:#x})")
+    print(f"image_crc32: {fields['image_crc32']:#010x}")
+    print("embedded default app: xhci-input-probe (FV alias `hello`)")
+    for line in versions:
+        print(line)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
+    if args.xhci_input_probe:
+        return main_xhci_input_probe(args)
     if args.acpi_blob is not None:
         from build_stage4_acpi_blob import BuildError as AcpiBuildError
         from build_stage4_acpi_blob import build_elf as build_acpi_elf

@@ -34,6 +34,7 @@ HELLO, READY, CONFIGURE, ATTACH, PREPARE_DISK, START, PAUSE, RESUME, STOP, SHUTD
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
 SUSPEND = 40
 ACK, STATE, STATE_CHANGED, PROGRESS, STATS, ERROR = 64, 65, 66, 67, 68, 255
+AGENT_CAPABILITIES = 70
 # States and reasons
 STOPPED, RUNNING, PAUSED, FAILED = 1, 2, 3, 5
 USER, SYSTEM_SLEEP, SYSTEM_WAKE, HOST_FAILURE = 1, 2, 3, 5
@@ -112,11 +113,12 @@ def parse_stats(payload: bytes) -> dict:
 class Host:
     """`od-vmhost --control-v2` child: control socket on fd 3, optional frame socket on fd 5 (posix_spawn)."""
 
-    def __init__(self, binary: Path, bundle: str | None, *, display: bool = False, fd3: bool = True,
+    def __init__(self, binary: Path, bundle: str | None, *, display: bool = False, input: bool = False, fd3: bool = True,
                  args: list[str] | None = None) -> None:
         self.stderr_path = tempfile.NamedTemporaryFile(prefix="vmhost_v2_stderr_", delete=False).name
         self.sock: socket.socket | None = None
         self.display: socket.socket | None = None
+        self.input: socket.socket | None = None
         actions = [(os.POSIX_SPAWN_OPEN, 2, self.stderr_path, os.O_WRONLY | os.O_TRUNC, 0o600)]
         to_close = []
         argv = [str(binary), "--control-v2"]
@@ -134,6 +136,13 @@ class Host:
             to_close += [dchild_fd, dchild]
             self.display = dparent
             argv += ["--display-fd", "5"]
+        if input:
+            iparent, ichild = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            ichild_fd = fcntl.fcntl(ichild.fileno(), fcntl.F_DUPFD, 12)
+            actions.append((os.POSIX_SPAWN_DUP2, ichild_fd, 4))
+            to_close += [ichild_fd, ichild]
+            self.input = iparent
+            argv += ["--input-fd", "4"]
         if bundle is not None:
             argv += ["--bundle", bundle]
         argv += args or []
@@ -171,7 +180,7 @@ class Host:
                 os.waitpid(self.pid, 0)
             except OSError:
                 pass
-        for sock in (self.sock, self.display):
+        for sock in (self.sock, self.display, self.input):
             if sock:
                 sock.close()
         try:
@@ -188,6 +197,7 @@ class Conn:
         self.buffer = b""
         self.next_id = 1
         self.stats: list[tuple[float, dict]] = []
+        self.agent_capabilities: list[int] = []
 
     def send(self, data: bytes, fds: list[int] | None = None) -> None:
         if fds:
@@ -226,11 +236,20 @@ class Conn:
         return kind, rid, payload
 
     def recv_event(self, timeout: float = TIMEOUT):
-        """Next frame that is not STATS (STATS go to `self.stats`)."""
+        """Next solicited frame; STATS and AGENT_CAPABILITIES are collected as unsolicited snapshots."""
         while True:
             item = self.recv(timeout)
-            if item is None or item[0] != STATS:
+            if item is None:
                 return item
+            if item[0] == STATS:
+                continue
+            if item[0] == AGENT_CAPABILITIES:
+                check(item[1] == 0 and len(item[2]) == 8, "AGENT_CAPABILITIES request ID and length")
+                enabled_bits, reserved = struct.unpack("<II", item[2])
+                check(reserved == 0, "AGENT_CAPABILITIES reserved field")
+                self.agent_capabilities.append(enabled_bits)
+                continue
+            return item
 
     def rpc(self, kind: int, payload: bytes = b"", fds: list[int] | None = None, rid: int | None = None):
         """Sends one request with the next ID; returns (events, terminal) where terminal is (kind, payload)."""
@@ -299,10 +318,23 @@ def expect_exit(host: Host, status: int) -> None:
 
 
 def scenario_lifecycle(binary: Path, bundle: str) -> None:
-    host = Host(binary, bundle, display=True)
+    host = Host(binary, bundle, display=True, input=True)
     try:
         conn = host.conn
         conn.handshake()
+        # Control-v2 must support the third inherited socket as a live input transport.
+        host.input.settimeout(TIMEOUT)
+        host.input.sendall(b"ODIT" + struct.pack("<HHII", 1, 1, 0, 0))
+        accept = b""
+        while len(accept) < 24:
+            chunk = host.input.recv(24 - len(accept))
+            check(chunk != b"", "input channel closed before ACCEPT")
+            accept += chunk
+        magic, version, kind, reserved, length = struct.unpack("<4sHHII", accept[:16])
+        flags, payload_reserved = struct.unpack("<II", accept[16:])
+        check((magic, version, kind, reserved, length) == (b"ODIT", 1, 2, 0, 8) and payload_reserved == 0,
+              "control-v2 input socket returned a malformed ACCEPT")
+        check(flags == 0, "control-v2 input ACCEPT must report GUEST_DELIVERY=0 on test-only profiles")
         # Before CONFIGURE.
         conn.expect_state(STOPPED, 0, 0)
         conn.expect_error(START, NOT_CONFIGURED)
@@ -365,9 +397,11 @@ def scenario_lifecycle(binary: Path, bundle: str) -> None:
         conn.expect_error(PAUSE, INVALID_ARGUMENT, struct.pack("<II", SYSTEM_WAKE, 0), aux0=0)
         conn.expect_error(PREPARE_DISK, INVALID_STATE, struct.pack("<HHIQ", 1, 3, 0, 1 << 20) + b"d.i")
         conn.expect_error(ATTACH, INVALID_STATE, attach_payload(BOOT_MEDIA, 0), fds=[os.open("/dev/null", os.O_RDONLY)])
-        conn.expect_error(SET_CLIPBOARD, UNSUPPORTED)
+        # S11-24 structurally validates the v1 clipboard payload before reporting that opt-in is disabled.
+        conn.expect_error(SET_CLIPBOARD, UNSUPPORTED, struct.pack("<II", 1, 0))
         conn.expect_error(SUSPEND, UNSUPPORTED)
-        conn.expect_error(SHUTDOWN, UNSUPPORTED_DURABILITY, struct.pack("<Q", 0))
+        # S9-06 closed (narrowed v1): without a disk and without an agent channel (S11-22) the answer is no agent.
+        conn.expect_error(SHUTDOWN, UNSUPPORTED_NO_AGENT, struct.pack("<Q", 0))
         # PAUSE.
         events, ack = conn.expect_ok(PAUSE, struct.pack("<II", USER, 0))
         check(events == [(RUNNING, PAUSED, USER)] and ack["state"] == PAUSED, "PAUSE: running -> paused (user)")
@@ -748,6 +782,90 @@ def scenario_usage(binary: Path, bundle: str) -> None:
             host.cleanup()
 
 
+def scenario_startup_endpoint_types(binary: Path, bundle: str) -> None:
+    """Every v2 role rejects non-connected-socket descriptors before any control frame or flag mutation."""
+    for role in ("control", "display", "input"):
+        for kind in ("file", "pipe", "datagram", "unconnected_unix_stream", "connected_inet_stream", "closed"):
+            held: list[int] = []
+            special_sockets: list[socket.socket] = []
+            invalid_fd = 2_147_483_647
+            if kind == "file":
+                file_path = os.path.join(bundle, "endpoint-file")
+                invalid_fd = os.open(file_path, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+                held.append(invalid_fd)
+            elif kind == "pipe":
+                read_fd, write_fd = os.pipe()
+                invalid_fd = read_fd
+                held += [read_fd, write_fd]
+            elif kind == "datagram":
+                endpoint = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+                special_sockets.append(endpoint)
+                invalid_fd = endpoint.fileno()
+            elif kind == "unconnected_unix_stream":
+                endpoint = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                special_sockets.append(endpoint)
+                invalid_fd = endpoint.fileno()
+            elif kind == "connected_inet_stream":
+                listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                listener.bind(("127.0.0.1", 0))
+                listener.listen(1)
+                endpoint = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                endpoint.connect(listener.getsockname())
+                accepted, _ = listener.accept()
+                listener.close()
+                special_sockets += [endpoint, accepted]
+                invalid_fd = endpoint.fileno()
+            control_parent = control_child = None
+            try:
+                argv = [str(binary), "--control-v2", "--socket-fd", str(invalid_fd if role == "control" else 3),
+                        "--bundle", bundle]
+                pass_fds = set(held)
+                pass_fds.update(sock.fileno() for sock in special_sockets)
+                if role != "control":
+                    control_parent, control_child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+                    # Use an inherited descriptor number that cannot collide with the invalid descriptor.
+                    child_fd = fcntl.fcntl(control_child.fileno(), fcntl.F_DUPFD, 20)
+                    held.append(child_fd)
+                    pass_fds.add(child_fd)
+                    argv[argv.index("3")] = str(child_fd)
+                    if role == "display":
+                        argv += ["--display-fd", str(invalid_fd)]
+                    else:
+                        argv += ["--input-fd", str(invalid_fd)]
+                before = (fcntl.fcntl(invalid_fd, fcntl.F_GETFL), fcntl.fcntl(invalid_fd, fcntl.F_GETFD)) if kind != "closed" else None
+                try:
+                    completed = subprocess.run(argv, pass_fds=tuple(pass_fds), stdout=subprocess.PIPE,
+                                               stderr=subprocess.PIPE, timeout=TIMEOUT, check=False)
+                except subprocess.TimeoutExpired as error:
+                    raise Failure(f"{role}/{kind}: VMHost did not reject endpoint promptly: {argv}") from error
+                if control_child:
+                    control_child.close()
+                    control_child = None
+                if role != "control":
+                    os.close(child_fd)
+                    held.remove(child_fd)
+                check(completed.returncode == 2, f"{role}/{kind}: expected usage status 2, got {completed.returncode}: "
+                      + completed.stderr.decode(errors="replace"))
+                if control_parent:
+                    control_parent.settimeout(1.0)
+                    check(control_parent.recv(1) == b"", f"{role}/{kind}: sent a control frame before rejecting endpoint")
+                if before is not None:
+                    after = (fcntl.fcntl(invalid_fd, fcntl.F_GETFL), fcntl.fcntl(invalid_fd, fcntl.F_GETFD))
+                    check(after == before, f"{role}/{kind}: changed endpoint flags before rejection")
+            finally:
+                if control_parent:
+                    control_parent.close()
+                if control_child:
+                    control_child.close()
+                for endpoint in special_sockets:
+                    endpoint.close()
+                for fd in held:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+
 def main() -> int:
     binary = Path(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_BINARY
     check(binary.exists(), f"{binary} does not exist (cd apps && swift build)")
@@ -760,6 +878,7 @@ def main() -> int:
         ("protocol errors", scenario_fatal_protocol_errors),
         ("lock", scenario_lock),
         ("usage errors", scenario_usage),
+        ("startup endpoint types", scenario_startup_endpoint_types),
     ]
     for name, scenario in scenarios:
         # A bundle per scenario: only the VMHost's own `lock` appears in it.

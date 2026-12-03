@@ -1,0 +1,10 @@
+{
+  "task": "S11-61",
+  "kind": "aborted_diagnostic_attempt",
+  "run_id": "s11-61-combined-2026-12-01",
+  "scored": false,
+  "accepted_as_evidence": false,
+  "reason": "The initial combined launch was aborted after a watchdog cleanup-scope safety issue was found. Exact owned process groups were stopped and cleanup was verified; this directory contains partial diagnostic logs only.",
+  "raw_artifacts_rewritten": false,
+  "leak_verdict": null
+}

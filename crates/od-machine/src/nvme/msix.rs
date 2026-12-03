@@ -214,6 +214,30 @@ mod tests {
         assert_ne!(msix.pending & 1, 0);
     }
 
+    #[test]
+    fn separate_instances_hold_and_deliver_pending_vectors_independently() {
+        let apic = LocalApic::new();
+        let handle = apic.handle();
+        handle.set_global_enabled(true).unwrap();
+        handle.0.lock().unwrap().cpus[0].local.svr = 0x1ff;
+        let mut a = Msix::new(handle.clone());
+        let mut b = Msix::new(handle.clone());
+        a.write_control(u16::from(CAPABILITY_OFFSET) + 2, AccessWidth::Word, 0x8000);
+        b.write_control(u16::from(CAPABILITY_OFFSET) + 2, AccessWidth::Word, 0xc000);
+        entry(&mut a, 0xfee0_0000, 0x51);
+        entry(&mut b, 0xfee0_0000, 0x61);
+        a.post(0);
+        b.post(0);
+        assert!(handle.vector_state(0x51).0);
+        assert!(!handle.vector_state(0x61).0);
+        assert_eq!(a.pending, 0);
+        assert_eq!(b.pending, 1);
+        b.write_control(u16::from(CAPABILITY_OFFSET) + 2, AccessWidth::Word, 0x8000);
+        b.deliver_pending();
+        assert!(handle.vector_state(0x61).0);
+        assert_eq!(b.pending, 0);
+    }
+
     /// S7-32 (SDM Vol. 3A 11.11.1, 11.11.2): an MSI-X message with RH and DM set (logical) and
     /// the lowest-priority delivery mode, as Windows programs it, reaches the vCPU whose LDR the
     /// destination names; a destination naming no vCPU and the NMI delivery mode stay pending.

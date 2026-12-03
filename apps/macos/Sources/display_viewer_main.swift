@@ -1,4 +1,5 @@
 import AppKit
+import CoreGraphics
 import Darwin
 import Dispatch
 import Foundation
@@ -14,7 +15,8 @@ import ODShared
 // the frames of FRAME_TRANSPORT_V1.md in a Metal window, or, with `--dump-frame PATH`, renders offscreen
 // without any window and writes the raw frame (B, G, R, X rows, stride = width * 4).
 //
-// usage: display-viewer --vmhost PATH [--profile pattern|probe] [--dump-frame PATH [--dump-size WxH] [--backing-scale S] [--dump-cursor-test X,Y,HX,HY,E[,T]]] [--pixel-exact] [--input-channel] [--timeout-ms N] [--close-after-ms N]
+// usage: display-viewer --vmhost PATH [--profile pattern|probe] [--dump-frame PATH [--dump-size WxH] [--backing-scale S] [--dump-cursor-test X,Y,HX,HY,E[,T]]] [--dump-screen1 PATH --screens 2] [--pixel-exact] [--input-channel] [--timeout-ms N] [--close-after-ms N]
+// S10-15 `--window-lifecycle-smoke` (test-only): profile-4 two-screen AppKit window creation, frame, close and teardown assertions.
 //
 // S10-24 `--watch-ms N` (test-only, offscreen, no window, no dump): prints one `viewer-state: ...` line for every change of the
 // reader state of screen 0 until the connection ends or N ms have passed, then stops VMHost and prints one `viewer-end: ...` line.
@@ -48,7 +50,7 @@ private enum ViewerError: Error, CustomStringConvertible {
     var description: String {
         switch self {
         case let .usage(text):
-            return "\(text)\nusage: display-viewer --vmhost PATH [--profile pattern|probe] [--dump-frame PATH [--dump-size WxH] [--backing-scale S] [--dump-cursor-test X,Y,HX,HY,E[,T]]] [--pixel-exact] [--input-channel] [--watch-ms N] [--timeout-ms N] [--close-after-ms N]"
+            return "\(text)\nusage: display-viewer --vmhost PATH [--profile pattern|probe] [--dump-frame PATH [--dump-size WxH] [--backing-scale S] [--dump-cursor-test X,Y,HX,HY,E[,T]]] [--dump-screen1 PATH --screens 2] [--pixel-exact] [--input-channel] [--watch-ms N] [--timeout-ms N] [--close-after-ms N]"
         case let .metal(text): return "Metal: \(text)"
         case let .state(text): return "viewer state: \(text)"
         case let .vmhost(text): return "VMHost: \(text)"
@@ -60,15 +62,24 @@ private enum ViewerError: Error, CustomStringConvertible {
 private struct ViewerConfig {
     var vmhost: String
     var profile = "pattern"
+    var benchmarkImage: String?
+    var benchmarkWidth: UInt32?
+    var benchmarkHeight: UInt32?
+    var benchmarkSamples = 20
+    var benchmarkProgress = false
     /// S10-15, test-only: 1 (default) or 2 screens; 2 starts VMHost with profile 4 (DISPLAY_HOST_ABI_V1.md, section 10).
     var screens = 1
     /// S10-15, test-only: which screen the offscreen dump renders (1 needs `--screens 2`).
     var dumpScreen = 0
     var dumpPath: String?
+    /// S10-15, test-only paired dump; used with --dump-frame and --screens 2.
+    var dumpScreen1Path: String?
     /// S10-24, test-only: watch the reader state for this long (see the header comment).
     var watchMs: UInt64?
     var timeoutMs: UInt64 = 10_000
     var closeAfterMs: UInt64?
+    var windowLifecycleSmoke = false
+    var windowLifecyclePrimaryFirst = false
     var pixelExact = false
     var inputChannel = false
     var dumpLogicalSize: (width: Int, height: Int)?
@@ -83,6 +94,9 @@ private struct ViewerConfig {
         var index = 0
         var pixelExact = false
         var inputChannel = false
+        var benchmarkProgress = false
+        var windowLifecycleSmoke = false
+        var windowLifecyclePrimaryFirst = false
         while index < args.count {
             if args[index] == "--pixel-exact" {
                 pixelExact = true
@@ -94,6 +108,21 @@ private struct ViewerConfig {
                 index += 1
                 continue
             }
+            if args[index] == "--benchmark-progress" {
+                benchmarkProgress = true
+                index += 1
+                continue
+            }
+            if args[index] == "--window-lifecycle-smoke" {
+                windowLifecycleSmoke = true
+                index += 1
+                continue
+            }
+            if args[index] == "--window-lifecycle-primary-first" {
+                windowLifecyclePrimaryFirst = true
+                index += 1
+                continue
+            }
             guard args[index].hasPrefix("--"), index + 1 < args.count else {
                 throw ViewerError.usage("bad argument \(args[index])")
             }
@@ -101,8 +130,8 @@ private struct ViewerConfig {
             index += 2
         }
         let known: Set<String> = [
-            "vmhost", "profile", "dump-frame", "timeout-ms", "close-after-ms", "dump-size", "backing-scale", "screens", "dump-screen",
-            "dump-cursor-test", "watch-ms",
+            "vmhost", "profile", "dump-frame", "dump-screen1", "timeout-ms", "close-after-ms", "dump-size", "backing-scale", "screens", "dump-screen",
+            "dump-cursor-test", "watch-ms", "benchmark-image", "benchmark-width", "benchmark-height", "benchmark-samples",
         ]
         if let unknown = values.keys.first(where: { !known.contains($0) }) {
             throw ViewerError.usage("unknown option --\(unknown)")
@@ -121,15 +150,49 @@ private struct ViewerConfig {
             }
         }
         if let profile = values["profile"] {
-            guard profile == "pattern" || profile == "probe" else {
-                throw ViewerError.usage("unsupported --profile \(profile) (`pattern` or `probe`)")
+            guard profile == "pattern" || profile == "probe" || profile == "benchmark" else {
+                throw ViewerError.usage("unsupported --profile \(profile) (`pattern`, `probe`, or `benchmark`)")
             }
-            guard profile == "pattern" || config.screens == 1 else {
-                throw ViewerError.usage("--profile probe has one screen (no --screens 2)")
+            guard profile == "pattern" || config.screens == 1 || config.screens == 2 else {
+                throw ViewerError.usage("--profile \(profile) does not support the requested screen count")
             }
             config.profile = profile
         }
+        config.benchmarkImage = values["benchmark-image"]
+        config.benchmarkProgress = benchmarkProgress
+        if let text = values["benchmark-width"] { config.benchmarkWidth = UInt32(text) }
+        if let text = values["benchmark-height"] { config.benchmarkHeight = UInt32(text) }
+        if let text = values["benchmark-samples"] {
+            guard let samples = Int(text), (1...100).contains(samples) else { throw ViewerError.usage("bad --benchmark-samples (1...100)") }
+            config.benchmarkSamples = samples
+        }
+        if config.profile == "benchmark" {
+            guard let image = config.benchmarkImage, !image.isEmpty,
+                  let width = config.benchmarkWidth, let height = config.benchmarkHeight,
+                  width > 0, width <= 4096, height > 0, height <= 2304,
+                  values["dump-frame"] == nil, !inputChannel, config.screens == 1,
+                  values["watch-ms"] == nil, values["dump-screen1"] == nil else {
+                throw ViewerError.usage("benchmark needs --benchmark-image PATH --benchmark-width W --benchmark-height H, one live window, and no dump/input/watch")
+            }
+        } else if config.benchmarkImage != nil || config.benchmarkWidth != nil || config.benchmarkHeight != nil ||
+                    values["benchmark-samples"] != nil || benchmarkProgress {
+            throw ViewerError.usage("benchmark options require --profile benchmark")
+        }
         config.dumpPath = values["dump-frame"]
+        config.dumpScreen1Path = values["dump-screen1"]
+        if config.dumpScreen1Path != nil {
+            guard config.dumpPath != nil, config.screens == 2, values["dump-screen"] == nil else {
+                throw ViewerError.usage("--dump-screen1 needs --dump-frame and --screens 2; do not combine with --dump-screen")
+            }
+            guard let screen0Path = config.dumpPath, let screen1Path = config.dumpScreen1Path,
+                  !outputPathsAlias(screen0Path, screen1Path) else {
+                throw ViewerError.usage("paired dump output paths must resolve to distinct files")
+            }
+            guard !inputChannel, values["dump-size"] == nil, values["backing-scale"] == nil,
+                  values["dump-cursor-test"] == nil else {
+                throw ViewerError.usage("--dump-screen1 supports only an unscaled paired frame dump")
+            }
+        }
         if let text = values["watch-ms"] {
             guard let value = UInt64(text), value > 0, value <= 600_000 else { throw ViewerError.usage("bad --watch-ms (1...600000)") }
             guard config.dumpPath == nil, !inputChannel, config.screens == 1 else {
@@ -139,6 +202,19 @@ private struct ViewerConfig {
         }
         config.pixelExact = pixelExact
         config.inputChannel = inputChannel
+        config.windowLifecycleSmoke = windowLifecycleSmoke
+        config.windowLifecyclePrimaryFirst = windowLifecyclePrimaryFirst
+        if windowLifecycleSmoke {
+            guard config.profile == "pattern" || (config.profile == "probe" && config.screens == 2),
+                  config.dumpPath == nil, !inputChannel,
+                  windowLifecyclePrimaryFirst ? config.screens == 2 : (config.screens == 1 || config.screens == 2),
+                  config.watchMs == nil, values["dump-cursor-test"] == nil, values["dump-size"] == nil,
+                  values["backing-scale"] == nil, values["close-after-ms"] == nil else {
+                throw ViewerError.usage("--window-lifecycle-smoke needs profile pattern or two-screen probe and normal live window mode; primary-first needs two screens")
+            }
+        } else if windowLifecyclePrimaryFirst {
+            throw ViewerError.usage("--window-lifecycle-primary-first needs --window-lifecycle-smoke")
+        }
         if inputChannel, config.dumpPath != nil {
             throw ViewerError.usage("--input-channel needs the window mode (no --dump-frame)")
         }
@@ -193,31 +269,80 @@ private final class ViewerSession {
     var presenter: MetalPresenter { presenters[0] }
     /// S10-16: the UI end of the input socketpair; nil without `--input-channel`.
     let input: InputChannelUI?
+    let benchmarkAck: BenchmarkPresentationAck?
     private let pid: pid_t
+    private let windowLifecycleSmoke: Bool
+    private let windowLifecycleTriggerFD: Int32?
+    private(set) var lastFrameFingerprints: [Int: UInt64] = [:]
+
+    private static func fnv64(_ bytes: UnsafeRawBufferPointer) -> UInt64 {
+        var value: UInt64 = 14_695_981_039_346_656_037
+        for byte in bytes {
+            value ^= UInt64(byte)
+            value = value &* 1_099_511_628_211
+        }
+        return value
+    }
 
     init(config: ViewerConfig, presenter: MetalPresenter) throws {
+        windowLifecycleSmoke = config.windowLifecycleSmoke
         // One presenter per configured screen, created before any frame can arrive (main thread).
         var presenters = [presenter]
         if config.screens == 2 { presenters.append(try MetalPresenter()) }
         self.presenters = presenters
         let sockets = try VMHostLaunch.makeSocketPair()
         var inputSockets: (parent: Int32, child: Int32)?
-        if config.inputChannel {
+        var benchmarkSockets: (parent: Int32, child: Int32)?
+        var lifecycleSockets: (parent: Int32, child: Int32)?
+        if config.windowLifecycleSmoke && config.profile == "pattern" && config.screens == 2 && !config.windowLifecyclePrimaryFirst {
             do {
-                inputSockets = try VMHostLaunch.makeSocketPair()
+                lifecycleSockets = try VMHostLaunch.makeSocketPair()
             } catch {
                 Darwin.close(sockets.parent)
                 Darwin.close(sockets.child)
                 throw error
             }
         }
+        if config.inputChannel {
+            do {
+                inputSockets = try VMHostLaunch.makeSocketPair()
+            } catch {
+                Darwin.close(sockets.parent)
+                Darwin.close(sockets.child)
+                if let lifecycleSockets { Darwin.close(lifecycleSockets.parent); Darwin.close(lifecycleSockets.child) }
+                throw error
+            }
+        }
+        if config.profile == "benchmark" {
+            do {
+                benchmarkSockets = try VMHostLaunch.makeSocketPair()
+            } catch {
+                Darwin.close(sockets.parent)
+                Darwin.close(sockets.child)
+                if let inputSockets { Darwin.close(inputSockets.parent); Darwin.close(inputSockets.child) }
+                if let lifecycleSockets { Darwin.close(lifecycleSockets.parent); Darwin.close(lifecycleSockets.child) }
+                throw error
+            }
+        }
         let child: pid_t
         do {
+            let extraArguments: [String]
+            if config.profile == "benchmark", let image = config.benchmarkImage,
+               let width = config.benchmarkWidth, let height = config.benchmarkHeight {
+                extraArguments = ["--display-frame-benchmark", image, "--display-benchmark-width", String(width),
+                                  "--display-benchmark-height", String(height), "--display-benchmark-samples", String(config.benchmarkSamples)]
+                    + (config.benchmarkProgress ? ["--display-benchmark-progress"] : [])
+            } else {
+                extraArguments = ["--display-smoke", config.profile]
+                    + (config.screens == 2 ? ["--display-screens", "2"] : [])
+                    + (config.windowLifecycleSmoke && config.profile == "pattern" && config.screens == 2 && !config.windowLifecyclePrimaryFirst
+                        ? ["--display-test-fault", "window-lifecycle"] : [])
+            }
             child = try VMHostLaunch.spawnHelper(
                 path: config.vmhost,
-                extraArguments: ["--display-smoke", config.profile]
-                    + (config.screens == 2 ? ["--display-screens", "2"] : []),
-                parentFD: sockets.parent, childFD: sockets.child, input: inputSockets)
+                extraArguments: extraArguments,
+                parentFD: sockets.parent, childFD: sockets.child, input: inputSockets, inputVersion: 2,
+                benchmarkAck: benchmarkSockets, windowLifecycleTrigger: lifecycleSockets)
         } catch {
             Darwin.close(sockets.parent)
             Darwin.close(sockets.child)
@@ -225,17 +350,37 @@ private final class ViewerSession {
                 Darwin.close(inputSockets.parent)
                 Darwin.close(inputSockets.child)
             }
+            if let benchmarkSockets { Darwin.close(benchmarkSockets.parent); Darwin.close(benchmarkSockets.child) }
+            if let lifecycleSockets { Darwin.close(lifecycleSockets.parent); Darwin.close(lifecycleSockets.child) }
             throw error
         }
         pid = child
         Darwin.close(sockets.child) // the UI closes its copy of the VMHost end after spawn
         if let inputSockets {
             Darwin.close(inputSockets.child)
-            input = try InputChannelUI(fd: inputSockets.parent)
+            input = try InputChannelUI(fd: inputSockets.parent, protocolVersion: 2)
         } else {
             input = nil
         }
+        if let benchmarkSockets {
+            Darwin.close(benchmarkSockets.child)
+            benchmarkAck = BenchmarkPresentationAck(fd: benchmarkSockets.parent)
+        } else {
+            benchmarkAck = nil
+        }
+        if let lifecycleSockets {
+            Darwin.close(lifecycleSockets.child)
+            windowLifecycleTriggerFD = lifecycleSockets.parent
+        } else {
+            windowLifecycleTriggerFD = nil
+        }
         reader = FrameReader(fd: sockets.parent)
+        if config.profile == "benchmark" {
+            reader.benchmarkSlotTextureObserver = { screen, frame, wall, cpu in
+                guard screen == 0 else { return }
+                fputs("S10_BENCH|slot_texture|gen=\(frame.generation)|slot_to_texture_ns=\(wall)|ui_copy_cpu_ns=\(cpu)\n", stderr)
+            }
+        }
         reader.start(announceTimeoutMs: config.timeoutMs)
     }
 
@@ -255,6 +400,10 @@ private final class ViewerSession {
             copy: { screen, pixels, frame in
                 guard screen < presentersNow.count else { return false }
                 let succeeded = presentersNow[screen].upload(pixels: pixels, frame: frame)
+                if succeeded && windowLifecycleSmoke {
+                    lastFrameFingerprints[screen] = Self.fnv64(
+                        UnsafeRawBufferPointer(start: pixels, count: frame.stride * frame.height))
+                }
                 uploaded[screen] = succeeded
                 return succeeded
             },
@@ -268,7 +417,10 @@ private final class ViewerSession {
             // A screen announced during this pump had no counts before it (0 is the value before any frame).
             let acceptedBefore = screen < counts.count ? counts[screen].0 : 0
             if current.acceptedCount != acceptedBefore {
-                presenter.commit()
+                presenter.commit(frameGeneration: current.lastFrame?.generation)
+                if windowLifecycleSmoke, let frame = current.lastFrame {
+                    fputs("WINDOW_LIFECYCLE|READER_ACCEPTED|screen=\(screen)|generation=\(frame.generation)|accepted_count=\(current.acceptedCount)|fnv64=\(String(format: "%016llx", lastFrameFingerprints[screen] ?? 0))\n", stderr)
+                }
             } else if uploaded[screen] {
                 presenter.discard()
             }
@@ -337,10 +489,28 @@ private final class ViewerSession {
         return childStatus ?? 255
     }
 
+    var childIsRunning: Bool {
+        childLock.lock()
+        defer { childLock.unlock() }
+        return reapLocked(timeoutMs: 0) == nil
+    }
+
     /// munmap + close the socket, then stop VMHost. Returns VMHost's exit status.
     func shutdown() -> Int32 {
         reader.teardown()
+        benchmarkAck?.close()
+        if let windowLifecycleTriggerFD { Darwin.close(windowLifecycleTriggerFD) }
         return stopChild()
+    }
+
+    @discardableResult
+    func signalAuxiliaryWindowClosed() -> UInt64? {
+        guard windowLifecycleSmoke, let windowLifecycleTriggerFD else { return nil }
+        var byte: UInt8 = 1
+        let sendStartedNs = DispatchTime.now().uptimeNanoseconds
+        let written = Darwin.send(windowLifecycleTriggerFD, &byte, 1, 0)
+        guard written == 1 else { return nil }
+        return sendStartedNs
     }
 
     /// Pumps until the connection is announced (or failed), before any window exists (S10-15).
@@ -350,6 +520,56 @@ private final class ViewerSession {
             if DispatchTime.now().uptimeNanoseconds >= deadline { break }
             step(timeoutMs: 20)
         }
+    }
+}
+
+/// Benchmark-only ACK channel. The ACK is sent only from Metal's presented handler and is keyed by
+/// the generation actually committed to the drawable, never by the latest reader state.
+private final class BenchmarkPresentationAck {
+    private let fd: Int32
+    private let lock = NSLock()
+    private var closed = false
+    private var count = 0
+
+    init(fd: Int32) {
+        self.fd = fd
+        var noPipe: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noPipe, socklen_t(MemoryLayout<Int32>.size))
+    }
+
+    var acknowledgementCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
+    }
+
+    func send(generation: UInt64, presentedMachNs: UInt64) {
+        var bytes = [UInt8](repeating: 0, count: 16)
+        for i in 0..<8 {
+            bytes[i] = UInt8(truncatingIfNeeded: generation >> UInt64(i * 8))
+            bytes[8 + i] = UInt8(truncatingIfNeeded: presentedMachNs >> UInt64(i * 8))
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed else { return }
+        var sent = 0
+        while sent < bytes.count {
+            let result = bytes.withUnsafeBytes { raw in
+                Darwin.send(fd, raw.baseAddress!.advanced(by: sent), raw.count - sent, 0)
+            }
+            if result > 0 { sent += result }
+            else if result < 0 && errno == EINTR { continue }
+            else { return }
+        }
+        count += 1
+    }
+
+    func close() {
+        lock.lock()
+        guard !closed else { lock.unlock(); return }
+        closed = true
+        lock.unlock()
+        Darwin.close(fd)
     }
 }
 
@@ -424,7 +644,15 @@ private func runOffscreen(config: ViewerConfig, dumpPath: String) throws {
             _ = session.shutdown()
             throw ViewerError.usage("drawable \(physical.width)x\(physical.height) exceeds 16384")
         }
-        if let test = config.cursorTest { injectTestCursor(test, into: presenter) }
+        if let test = config.cursorTest {
+            let generationBefore = session.reader.screens[target].lastFrame?.generation
+            injectTestCursor(test, into: presenter)
+            let generationAfter = session.reader.screens[target].lastFrame?.generation
+            guard generationBefore == generationAfter else {
+                _ = session.shutdown()
+                throw ViewerError.state("cursor overlay changed frame generation \(generationBefore ?? 0) -> \(generationAfter ?? 0)")
+            }
+        }
         rendered = presenter.renderOffscreen(targetWidth: physical.width, targetHeight: physical.height, mode: config.mode)
     }
     let frameSize = presenter.shownSize
@@ -445,6 +673,127 @@ private func runOffscreen(config: ViewerConfig, dumpPath: String) throws {
         + "scale=\(config.backingScale) viewport=\(rendered.viewport) "
         + "visible=\(rendered.viewport.clipped(targetWidth: rendered.width, targetHeight: rendered.height)) "
         + "cursor=\(describe(rendered.cursor)) path=\(dumpPath)")
+}
+
+/// S10-15 profile-4 smoke: both screens must be SHOWING before either output is written.
+private func normalizedOutputPath(_ path: String) -> String {
+    let isAbsolute = path.hasPrefix("/")
+    let basePath = isAbsolute ? "/" : URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        .resolvingSymlinksInPath().standardizedFileURL.path
+    var resolved = basePath.split(separator: "/").map(String.init)
+    var unresolved: [String] = []
+
+    // Resolve existing prefixes as each component is consumed. Lexically collapsing `..` first is incorrect when
+    // the preceding component is a symlink (for example, `link/../out` uses the link target's parent).
+    for component in path.split(separator: "/", omittingEmptySubsequences: true).map(String.init) {
+        if component == "." { continue }
+        if component == ".." {
+            if !unresolved.isEmpty { unresolved.removeLast() }
+            else if !resolved.isEmpty { resolved.removeLast() }
+            continue
+        }
+        if !unresolved.isEmpty {
+            unresolved.append(component)
+            continue
+        }
+        let candidate = "/" + (resolved + [component]).joined(separator: "/")
+        if FileManager.default.fileExists(atPath: candidate) {
+            let canonical = URL(fileURLWithPath: candidate).resolvingSymlinksInPath().standardizedFileURL.path
+            resolved = canonical.split(separator: "/").map(String.init)
+        } else {
+            unresolved.append(component)
+        }
+    }
+    return "/" + (resolved + unresolved).joined(separator: "/")
+}
+
+private func fileIdentity(_ path: String) -> (volume: NSNumber, file: NSNumber)? {
+    guard let attributes = try? FileManager.default.attributesOfItem(atPath: path),
+          let volume = attributes[.systemNumber] as? NSNumber,
+          let file = attributes[.systemFileNumber] as? NSNumber else { return nil }
+    return (volume, file)
+}
+
+private func existingAncestor(of path: String) -> URL {
+    var url = URL(fileURLWithPath: path).deletingLastPathComponent()
+    while !FileManager.default.fileExists(atPath: url.path), url.path != "/" {
+        url = url.deletingLastPathComponent()
+    }
+    return url
+}
+
+private func volumeProperties(for path: String) -> (caseSensitive: Bool?, uuid: String?, ancestor: URL) {
+    let ancestor = existingAncestor(of: path)
+    let values = try? ancestor.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey, .volumeUUIDStringKey])
+    return (values?.volumeSupportsCaseSensitiveNames, values?.volumeUUIDString, ancestor)
+}
+
+private func outputPathsAlias(_ first: String, _ second: String) -> Bool {
+    let firstPath = normalizedOutputPath(first)
+    let secondPath = normalizedOutputPath(second)
+    if firstPath == secondPath { return true }
+
+    // Existing hard links have different paths but share the same filesystem and file numbers.
+    if let firstIdentity = fileIdentity(firstPath), let secondIdentity = fileIdentity(secondPath),
+       firstIdentity.volume == secondIdentity.volume && firstIdentity.file == secondIdentity.file { return true }
+
+    // Non-existing output files on a case-insensitive volume can still alias. Query volume properties from an
+    // existing ancestor, then compare case-folded paths only when both destinations are on the same volume.
+    let firstVolume = volumeProperties(for: firstPath)
+    let secondVolume = volumeProperties(for: secondPath)
+    let sameVolume: Bool
+    if let firstUUID = firstVolume.uuid, let secondUUID = secondVolume.uuid {
+        sameVolume = firstUUID == secondUUID
+    } else if let firstParent = fileIdentity(firstVolume.ancestor.path),
+              let secondParent = fileIdentity(secondVolume.ancestor.path) {
+        sameVolume = firstParent.volume == secondParent.volume && firstParent.file == secondParent.file
+    } else {
+        sameVolume = firstVolume.ancestor.path == secondVolume.ancestor.path
+    }
+    return sameVolume && (firstVolume.caseSensitive == false || secondVolume.caseSensitive == false)
+        && firstPath.compare(secondPath, options: [.caseInsensitive]) == .orderedSame
+}
+
+private func runPairedOffscreen(config: ViewerConfig, screen0Path: String, screen1Path: String) throws {
+    let session = try ViewerSession(config: config, presenter: try MetalPresenter())
+    func states() -> [FrameReaderState] {
+        [session.reader.windowState(screen: 0), session.reader.windowState(screen: 1)]
+    }
+    let deadline = DispatchTime.now().uptimeNanoseconds + config.timeoutMs * 1_000_000
+    while states().contains(where: { $0 != .showing && !$0.isTerminal }) {
+        if states().contains(.disabled) { break }
+        if DispatchTime.now().uptimeNanoseconds >= deadline { break }
+        session.step(timeoutMs: 50)
+    }
+    let finalStates = states()
+    guard finalStates == [.showing, .showing] else {
+        let status = session.shutdown()
+        throw ViewerError.state("paired dump requires both screens SHOWING; screen0=\(describe(finalStates[0])) "
+            + "screen1=\(describe(finalStates[1])) (VMHost exit status \(status))")
+    }
+
+    var outputs: [(path: String, frame: AcceptedFrame, pixels: [UInt8], generation: UInt64)] = []
+    for screen in 0..<2 {
+        let presenter = session.presenters[screen]
+        guard let frame = session.reader.screens[screen].lastFrame,
+              let rendered = presenter.renderOffscreen(targetWidth: frame.width, targetHeight: frame.height, mode: config.mode) else {
+            _ = session.shutdown()
+            throw ViewerError.metal("offscreen render failed for screen \(screen)")
+        }
+        outputs.append((screen == 0 ? screen0Path : screen1Path, frame, rendered.pixels,
+            session.reader.screens[screen].lastFrame?.generation ?? 0))
+    }
+    let status = session.shutdown()
+    guard status == 0 else { throw ViewerError.vmhost("exit status \(status) after EOF") }
+    for output in outputs {
+        guard FileManager.default.createFile(atPath: output.path, contents: Data(output.pixels)) else {
+            throw ViewerError.io("cannot write \(output.path)")
+        }
+    }
+    for (screen, output) in outputs.enumerated() {
+        print("dump-frame ok: screen=\(screen) state=SHOWING width=\(output.frame.width) height=\(output.frame.height) "
+            + "bytes=\(output.pixels.count) generation=\(output.generation) path=\(output.path)")
+    }
 }
 
 // MARK: Watch (S10-24)
@@ -482,6 +831,13 @@ private func runWatch(config: ViewerConfig, watchMs: UInt64) throws {
 // MARK: Window
 
 private final class ViewerDelegate: NSObject, NSApplicationDelegate {
+    private enum WindowLifecycleStage {
+        case waitingForFrames
+        case waitingAfterAuxiliaryClose
+        case closingPrimary
+        case finished
+    }
+
     private let config: ViewerConfig
     private var session: ViewerSession?
     /// One window per screen (S10-15); index 0 is the primary window whose closing ends the viewer (16.11).
@@ -491,6 +847,22 @@ private final class ViewerDelegate: NSObject, NSApplicationDelegate {
     private var stopFlag = false
     private var exitStatus: Int32 = 0
     private var readerStarted = false
+    private var lifecycleStage: WindowLifecycleStage = .waitingForFrames
+    private weak var lifecyclePrimaryDisplay: DisplayWindow?
+    private weak var lifecyclePrimaryWindow: NSWindow?
+    private weak var lifecycleAuxiliaryDisplay: DisplayWindow?
+    private weak var lifecycleAuxiliaryWindow: NSWindow?
+    private var lifecycleAuxiliaryWillClose = false
+    private var lifecyclePrimaryWillClose = false
+    private var lifecycleAuxiliaryVisibleAtPrimaryClose = false
+    private var lifecyclePrimaryHiddenAfterClose = false
+    private var lifecycleFollowupSnapshotLogged = false
+    private var lifecycleInitialGenerations: [UInt64] = []
+    private var lifecycleInitialAccepted: [Int] = []
+    private var lifecycleInitialFingerprints: [UInt64] = []
+    private var lifecycleAuxiliaryClosedAtNs: UInt64 = 0
+    private var lifecycleAuxiliaryCloseEventNs: UInt64 = 0
+    private var lifecycleCloseObservers: [Int: NSObjectProtocol] = [:]
 
     init(config: ViewerConfig) { self.config = config }
 
@@ -499,30 +871,101 @@ private final class ViewerDelegate: NSObject, NSApplicationDelegate {
             let presenter = try MetalPresenter()
             let session = try ViewerSession(config: config, presenter: presenter)
             self.session = session
+            if config.profile == "benchmark", let ack = session.benchmarkAck {
+                presenter.benchmarkPresented = { generation, presentedNs, renderWallNs, renderCpuNs in
+                    fputs("S10_BENCH|present|gen=\(generation)|present_mach_ns=\(presentedNs)|ui_render_wall_ns=\(renderWallNs)|ui_render_cpu_ns=\(renderCpuNs)\n", stderr)
+                    ack.send(generation: generation, presentedMachNs: presentedNs)
+                }
+                let displayID = CGMainDisplayID()
+                let refreshHz = CGDisplayCopyDisplayMode(displayID)?.refreshRate ?? 0
+                let displayMode = CGDisplayCopyDisplayMode(displayID)
+                fputs("S10_BENCH|display|id=\(displayID)|pixel_width=\(displayMode?.pixelWidth ?? 0)|pixel_height=\(displayMode?.pixelHeight ?? 0)|refresh_hz=\(refreshHz)\n", stderr)
+            }
             // The windows are created after the ANNOUNCE of every screen, on the main thread, before the reader thread.
             session.waitForAnnounce(timeoutMs: config.timeoutMs)
+            if config.windowLifecycleSmoke {
+                guard session.reader.connection == .noSignal,
+                      session.reader.screens.count == config.screens,
+                      session.reader.screens.allSatisfy(\.announced) else {
+                    throw ViewerError.state("window lifecycle smoke did not receive ANNOUNCE for configured screens")
+                }
+                print("WINDOW_LIFECYCLE|ANNOUNCED|screens=\(session.reader.screens.indices.map { String($0) }.joined(separator: ","))")
+            }
             let title = session.presenters.count == 2 ? "Open Desktop display viewer (screen 0)"
                 : "Open Desktop display viewer (\(config.profile == "probe" ? "probe" : "test pattern"))"
+            let benchmarkSize: NSSize
+            if config.profile == "benchmark", let width = config.benchmarkWidth, let height = config.benchmarkHeight {
+                let scale = NSScreen.main?.backingScaleFactor ?? 1
+                benchmarkSize = NSSize(width: CGFloat(width) / scale, height: CGFloat(height) / scale)
+            } else {
+                benchmarkSize = NSSize(width: 640, height: 480)
+            }
             let first = DisplayWindow(
                 presenter: session.presenters[0], title: title,
-                contentSize: NSSize(width: 640, height: 480), mode: config.mode, input: session.input)
+                contentSize: benchmarkSize, mode: config.mode, input: session.input)
+            if config.windowLifecycleSmoke {
+                first.window.identifier = NSUserInterfaceItemIdentifier("org.opendesk.s10-15.window-lifecycle.screen0")
+                lifecyclePrimaryDisplay = first
+                lifecyclePrimaryWindow = first.window
+                lifecycleCloseObservers[0] = NotificationCenter.default.addObserver(
+                    forName: NSWindow.willCloseNotification, object: first.window, queue: .main
+                ) { [weak self] notification in
+                    self?.windowLifecycleWillClose(screen: 0, window: notification.object as? NSWindow)
+                }
+            }
             windows.append(first)
             first.show()
+            if config.windowLifecycleSmoke {
+                try logLifecycleWindow(first, screen: 0, phase: "CREATED_SHOWN")
+            }
+            if config.profile == "benchmark", let width = config.benchmarkWidth, let height = config.benchmarkHeight {
+                let geometry = first.benchmarkGeometry
+                fputs("S10_BENCH|window|guest_width=\(width)|guest_height=\(height)|logical_width=\(geometry.logicalWidth)|logical_height=\(geometry.logicalHeight)|drawable_width=\(geometry.physicalWidth)|drawable_height=\(geometry.physicalHeight)|scale=\(geometry.scale)\n", stderr)
+            }
             if session.presenters.count == 2 {
                 let second = DisplayWindow(
                     presenter: session.presenters[1], title: "Open Desktop display viewer (screen 1)",
                     contentSize: NSSize(width: 640, height: 480), mode: config.mode, input: nil)
+                if config.windowLifecycleSmoke {
+                    second.window.identifier = NSUserInterfaceItemIdentifier("org.opendesk.s10-15.window-lifecycle.screen1")
+                    lifecycleAuxiliaryDisplay = second
+                    lifecycleAuxiliaryWindow = second.window
+                    lifecycleCloseObservers[1] = NotificationCenter.default.addObserver(
+                        forName: NSWindow.willCloseNotification, object: second.window, queue: .main
+                    ) { [weak self] notification in
+                        self?.windowLifecycleWillClose(screen: 1, window: notification.object as? NSWindow)
+                    }
+                }
                 windows.append(second)
                 second.show()
+                if config.windowLifecycleSmoke {
+                    try logLifecycleWindow(second, screen: 1, phase: "CREATED_SHOWN")
+                }
             }
             // Closing the screen-0 window ends the viewer and therefore VMHost (FRAME_TRANSPORT_V1.md, 11.8).
-            NotificationCenter.default.addObserver(
-                forName: NSWindow.willCloseNotification, object: first.window, queue: .main
-            ) { _ in NSApp.terminate(nil) }
+            if !config.windowLifecycleSmoke || config.windowLifecyclePrimaryFirst {
+                NotificationCenter.default.addObserver(
+                    forName: NSWindow.willCloseNotification, object: first.window, queue: .main
+                ) { [weak self] _ in
+                    if self?.config.windowLifecycleSmoke == true {
+                        print("WINDOW_LIFECYCLE|PRIMARY_CLOSE_TERMINATE_OBSERVER|visible_auxiliary=\(self?.lifecycleAuxiliaryWindow?.isVisible ?? false)")
+                        fflush(stdout)
+                    }
+                    // Defer out of the native willClose notification so a `.terminateLater` reply can be serviced by
+                    // the main run loop while the auxiliary screen remains open.
+                    DispatchQueue.main.async { NSApp.terminate(nil) }
+                }
+            }
             session.input?.start()
             NSApp.activate(ignoringOtherApps: true)
             readerStarted = true
             Thread.detachNewThread { [weak self] in self?.readerLoop(session) }
+            if config.windowLifecycleSmoke {
+                DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(20)) { [weak self] in
+                    guard let self, self.lifecycleStage != .finished else { return }
+                    self.failWindowLifecycle("timed out before primary-window teardown")
+                }
+            }
             if let delay = config.closeAfterMs {
                 DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Int(delay))) { NSApp.terminate(nil) }
             }
@@ -538,31 +981,60 @@ private final class ViewerDelegate: NSObject, NSApplicationDelegate {
         var published: [FrameReaderState] = []
         var statusDetail: String?
         var publishedShown: ShownFrame?
+        var publishedGeneration: UInt64?
         while !isStopRequested() {
             let changed = session.step(timeoutMs: 100)
             let connection = session.reader.connection
             if connection.isTerminal, statusDetail == nil {
                 // section 7.2: munmap and close are done by the reader; stop and reap VMHost, keep its real status.
+                if config.profile == "benchmark" {
+                    fputs("S10_BENCH|reader_terminal|detail=\(describe(connection))\n", stderr)
+                }
                 let status = session.stopChild()
                 statusDetail = "\(describe(connection)) (VMHost exit status \(status))"
-                setFailed()
+                if config.profile == "benchmark" {
+                    fputs("S10_BENCH|child_exit|status=\(status)|acks=\(session.benchmarkAck?.acknowledgementCount ?? 0)\n", stderr)
+                }
+                if config.profile == "benchmark" {
+                    let expected = config.benchmarkSamples + 1
+                    if status != 0 || session.benchmarkAck?.acknowledgementCount ?? 0 < expected {
+                        setFailed()
+                    }
+                    DispatchQueue.main.async { NSApp.terminate(nil) }
+                } else {
+                    setFailed()
+                }
             }
             // Each window shows its own screen (the connection state while connecting or after a failure, 11.7); the state
             // of screen 0 never stands in for another screen.
+            let acceptedAtNs = DispatchTime.now().uptimeNanoseconds
             let states: [FrameReaderState] = session.presenters.indices.map { session.reader.windowState(screen: $0) }
+            let generations = session.reader.screens.map { $0.lastFrame?.generation ?? 0 }
+            let acceptedCounts = session.reader.screens.map(\.acceptedCount)
+            let fingerprints = session.reader.screens.indices.map { session.lastFrameFingerprints[$0] ?? 0 }
             // S10-16: the shown frame for absolute mouse positions: only while SHOWING, with the mode count of that frame.
             var shown: ShownFrame?
+            var shownGeneration: UInt64?
             if let primary = session.reader.primary, primary.state == .showing, let frame = primary.lastFrame {
                 shown = ShownFrame(width: frame.width, height: frame.height, modeChangeCount: frame.modeChangeCount)
+                shownGeneration = frame.generation
             }
-            if changed || published != states || shown != publishedShown {
+            if changed || published != states || shown != publishedShown || shownGeneration != publishedGeneration {
                 published = states
                 publishedShown = shown
+                publishedGeneration = shownGeneration
                 let detail = statusDetail
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
                     for (index, window) in self.windows.enumerated() where index < states.count {
-                        window.update(state: states[index], detail: detail, shown: index == 0 ? shown : nil)
+                        window.update(state: states[index], detail: detail, shown: index == 0 ? shown : nil,
+                                      benchmarkGeneration: index == 0 ? shownGeneration : nil)
+                        if self.config.windowLifecycleSmoke { window.window.displayIfNeeded() }
+                    }
+                    if self.config.windowLifecycleSmoke {
+                        self.advanceWindowLifecycleSmoke(session: session, states: states,
+                                                         generations: generations, acceptedCounts: acceptedCounts,
+                                                         fingerprints: fingerprints, acceptedAtNs: acceptedAtNs)
                     }
                 }
             }
@@ -570,6 +1042,228 @@ private final class ViewerDelegate: NSObject, NSApplicationDelegate {
         }
         // The reader belongs to this thread; ownership returns to the main thread through the semaphore.
         stopped.signal()
+    }
+
+    private func logLifecycleWindow(_ display: DisplayWindow, screen: Int, phase: String) throws {
+        let window = display.window
+        let expectedIdentifier = "org.opendesk.s10-15.window-lifecycle.screen\(screen)"
+        guard window.identifier?.rawValue == expectedIdentifier,
+              window.windowNumber > 0, window.isVisible,
+              NSApp.windows.contains(where: { $0 === window }) else {
+            throw ViewerError.state("screen \(screen) NSWindow was not created and ordered visibly")
+        }
+        print("WINDOW_LIFECYCLE|\(phase)|screen=\(screen)|id=\(expectedIdentifier)|window_number=\(window.windowNumber)|visible=\(window.isVisible)|listed=true")
+        fflush(stdout)
+        fflush(stdout)
+    }
+
+    private func windowLifecycleWillClose(screen: Int, window: NSWindow?) {
+        guard config.windowLifecycleSmoke, let window else { return }
+        let identifier = window.identifier?.rawValue ?? "missing"
+        print("WINDOW_LIFECYCLE|WILL_CLOSE|screen=\(screen)|id=\(identifier)|window_number=\(window.windowNumber)")
+        fflush(stdout)
+        if let observer = lifecycleCloseObservers.removeValue(forKey: screen) {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if screen == 1 {
+            guard identifier == "org.opendesk.s10-15.window-lifecycle.screen1" else {
+                failWindowLifecycle("unexpected NSWindow closed for auxiliary screen")
+                return
+            }
+            lifecycleAuxiliaryWillClose = true
+            let closeEventNs = DispatchTime.now().uptimeNanoseconds
+            lifecycleAuxiliaryCloseEventNs = closeEventNs
+            if config.profile == "pattern" {
+                guard let triggerSentNs = session?.signalAuxiliaryWindowClosed() else {
+                    failWindowLifecycle("could not send auxiliary close acknowledgement to VMHost")
+                    return
+                }
+                print("WINDOW_LIFECYCLE|AUX_CLOSE_ACK|close_event_ns=\(closeEventNs)|trigger_send_started_ns=\(triggerSentNs)")
+            }
+        } else {
+            guard identifier == "org.opendesk.s10-15.window-lifecycle.screen0",
+                  lifecycleStage == .closingPrimary else {
+                failWindowLifecycle("primary NSWindow closed before lifecycle assertions completed")
+                return
+            }
+            lifecyclePrimaryWillClose = true
+            if config.windowLifecyclePrimaryFirst {
+                lifecycleAuxiliaryVisibleAtPrimaryClose = lifecycleAuxiliaryWindow?.isVisible == true
+                    && NSApp.windows.contains(where: { $0 === lifecycleAuxiliaryWindow })
+                print("WINDOW_LIFECYCLE|AUX_VISIBLE_AT_PRIMARY_CLOSE|visible=\(lifecycleAuxiliaryVisibleAtPrimaryClose)")
+                fflush(stdout)
+                if !lifecycleAuxiliaryVisibleAtPrimaryClose {
+                    failWindowLifecycle("auxiliary window was not visible when primary closed")
+                }
+            }
+        }
+    }
+
+    private func advanceWindowLifecycleSmoke(session: ViewerSession, states: [FrameReaderState],
+                                               generations: [UInt64], acceptedCounts: [Int], fingerprints: [UInt64],
+                                               acceptedAtNs: UInt64) {
+        guard config.windowLifecycleSmoke else { return }
+        switch lifecycleStage {
+        case .waitingForFrames:
+            if config.screens == 1 {
+                guard states.count == 1, generations.count == 1, acceptedCounts.count == 1,
+                      fingerprints.count == 1, fingerprints[0] != 0,
+                      states[0] == .showing, generations[0] > 0,
+                      windows.count == 1, let primary = windows.first,
+                      primary.window.isVisible,
+                      NSApp.windows.contains(where: { $0 === primary.window }) else { return }
+                let screen1Windows = NSApp.windows.filter {
+                    $0.identifier?.rawValue == "org.opendesk.s10-15.window-lifecycle.screen1"
+                }
+                let visibleWindows = NSApp.windows.filter(\.isVisible)
+                guard screen1Windows.isEmpty, visibleWindows.count == 1, visibleWindows[0] === primary.window else {
+                    failWindowLifecycle("single-screen profile did not leave exactly its screen-0 window visible")
+                    return
+                }
+                lifecycleInitialGenerations = generations
+                lifecycleInitialAccepted = acceptedCounts
+                lifecycleInitialFingerprints = fingerprints
+                print("WINDOW_LIFECYCLE|SINGLE_SCREEN_ONLY|windows=1|visible_windows=1|screen0_generation=\(generations[0])|screen0_fnv64=\(String(format: "%016llx", fingerprints[0]))|screen1_windows=0")
+                fflush(stdout)
+                lifecycleStage = .closingPrimary
+                primary.window.close()
+                return
+            }
+            guard states.count == 2, generations.count == 2, acceptedCounts.count == 2,
+                  fingerprints.count == 2, fingerprints[0] != 0, fingerprints[1] != 0,
+                  states[0] == .showing, states[1] == .showing,
+                  generations[0] > 0, generations[1] > 0,
+                  windows.count == 2 else { return }
+            lifecycleInitialGenerations = generations
+            lifecycleInitialAccepted = acceptedCounts
+            lifecycleInitialFingerprints = fingerprints
+            print("WINDOW_LIFECYCLE|SHOWING|screen0_generation=\(generations[0])|screen1_generation=\(generations[1])|screen0_accepted=\(acceptedCounts[0])|screen1_accepted=\(acceptedCounts[1])|screen0_fnv64=\(String(format: "%016llx", fingerprints[0]))|screen1_fnv64=\(String(format: "%016llx", fingerprints[1]))")
+            if config.windowLifecyclePrimaryFirst {
+                guard windows.count == 2, windows[1].window.isVisible,
+                      NSApp.windows.contains(where: { $0 === windows[1].window }) else {
+                    failWindowLifecycle("auxiliary window was not visible before primary close")
+                    return
+                }
+                lifecycleAuxiliaryDisplay = windows[1]
+                lifecycleAuxiliaryWindow = windows[1].window
+                print("WINDOW_LIFECYCLE|AUX_VISIBLE_BEFORE_PRIMARY_CLOSE|visible=true|listed=true")
+                lifecycleStage = .closingPrimary
+                windows[0].window.close()
+                fflush(stdout)
+                return
+            }
+            let auxiliary = windows[1]
+            lifecycleAuxiliaryDisplay = auxiliary
+            lifecycleAuxiliaryWindow = auxiliary.window
+            lifecycleAuxiliaryClosedAtNs = DispatchTime.now().uptimeNanoseconds
+            auxiliary.window.close()
+            windows.remove(at: 1)
+            if config.profile == "probe" {
+                lifecycleStage = .closingPrimary
+                closeProbePrimaryAfterAuxiliaryClose()
+                return
+            }
+            lifecycleStage = .waitingAfterAuxiliaryClose
+        case .waitingAfterAuxiliaryClose:
+            guard lifecycleAuxiliaryWillClose else { return }
+            if !lifecycleFollowupSnapshotLogged, (generations.first ?? 0) > (lifecycleInitialGenerations.first ?? 0) {
+                lifecycleFollowupSnapshotLogged = true
+                print("WINDOW_LIFECYCLE|FOLLOWUP_SNAPSHOT|accepted_ns=\(acceptedAtNs)|close_event_ns=\(lifecycleAuxiliaryCloseEventNs)|state=\(states.first?.name ?? "missing")|generation=\(generations.first ?? 0)|fingerprint=\(String(format: "%016llx", fingerprints.first ?? 0))|initial_generation=\(lifecycleInitialGenerations.first ?? 0)|initial_fingerprint=\(String(format: "%016llx", lifecycleInitialFingerprints.first ?? 0))|screens=\(generations.count)|windows=\(windows.count)")
+                fflush(stdout)
+            }
+            guard generations.count == 2, acceptedCounts.count == 2,
+                  states.first == .showing, generations[0] > lifecycleInitialGenerations[0],
+                  acceptedAtNs > lifecycleAuxiliaryCloseEventNs else { return }
+            guard fingerprints.count == 2, fingerprints[0] != lifecycleInitialFingerprints[0] else {
+                failWindowLifecycle("screen 0 follow-up frame reused the prior pixel bytes")
+                return
+            }
+            guard session.childIsRunning else {
+                failWindowLifecycle("VMHost exited after auxiliary window close")
+                return
+            }
+            guard windows.count == 1, let primary = windows.first,
+                  primary.window.isVisible,
+                  NSApp.windows.contains(where: { $0 === primary.window }) else {
+                failWindowLifecycle("primary window or shared reader did not remain live")
+                return
+            }
+            let auxiliaryID = "org.opendesk.s10-15.window-lifecycle.screen1"
+            let auxiliaryWindows = NSApp.windows.filter { $0.identifier?.rawValue == auxiliaryID }
+            let auxiliaryStillListed = !auxiliaryWindows.isEmpty
+            let auxiliaryVisible = auxiliaryWindows.contains { $0.isVisible }
+            let auxiliaryWrapperReleased = lifecycleAuxiliaryDisplay == nil
+            // Under ARC, DisplayWindow intentionally uses `isReleasedWhenClosed = false`: AppKit may therefore
+            // list a closed, hidden NSWindow. The product-owned wrapper must still be gone, and the auxiliary
+            // window must be invisible before the shared reader continues.
+            if auxiliaryVisible || !auxiliaryWrapperReleased {
+                let elapsed = DispatchTime.now().uptimeNanoseconds &- lifecycleAuxiliaryClosedAtNs
+                if elapsed > 2_000_000_000 {
+                    failWindowLifecycle("closed auxiliary window remained visible or its wrapper stayed retained")
+                } else {
+                    // Profile 4 has no further frames after the one lifecycle stimulus, so recheck AppKit release on a
+                    // bounded main-queue timer instead of waiting for another reader callback that may never arrive.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(50)) { [weak self] in
+                        self?.advanceWindowLifecycleSmoke(session: session, states: states, generations: generations,
+                                                          acceptedCounts: acceptedCounts, fingerprints: fingerprints,
+                                                          acceptedAtNs: acceptedAtNs)
+                    }
+                }
+                return
+            }
+            print("WINDOW_LIFECYCLE|AUX_DESTROYED_AND_READER_CONTINUED|accepted_ns=\(acceptedAtNs)|close_event_ns=\(lifecycleAuxiliaryCloseEventNs)|screen0_generation=\(generations[0])|screen0_initial_fnv64=\(String(format: "%016llx", lifecycleInitialFingerprints[0]))|screen0_fnv64=\(String(format: "%016llx", fingerprints[0]))|screen1_accepted=\(acceptedCounts[1])|vmhost_alive=true|primary_visible=true|aux_listed=\(auxiliaryStillListed)|aux_visible=\(auxiliaryVisible)|aux_wrapper_released=\(auxiliaryWrapperReleased)")
+            lifecycleStage = .closingPrimary
+            primary.window.close()
+        case .closingPrimary, .finished:
+            break
+        }
+        fflush(stdout)
+    }
+
+    private func closeProbePrimaryAfterAuxiliaryClose() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) { [weak self] in
+            guard let self, self.lifecycleStage == .closingPrimary, let primary = self.windows.first else { return }
+            guard self.lifecycleAuxiliaryWillClose else {
+                let elapsed = DispatchTime.now().uptimeNanoseconds &- self.lifecycleAuxiliaryClosedAtNs
+                if elapsed < 2_000_000_000 {
+                    self.closeProbePrimaryAfterAuxiliaryClose()
+                } else {
+                    self.failWindowLifecycle("guest-probe auxiliary window closed without WILL_CLOSE")
+                }
+                return
+            }
+            let auxiliaryID = "org.opendesk.s10-15.window-lifecycle.screen1"
+            let auxiliaryWindows = NSApp.windows.filter { $0.identifier?.rawValue == auxiliaryID }
+            let auxiliaryListed = !auxiliaryWindows.isEmpty
+            let auxiliaryVisible = auxiliaryWindows.contains { $0.isVisible }
+            let auxiliaryWrapperReleased = self.lifecycleAuxiliaryDisplay == nil
+            if auxiliaryVisible || !auxiliaryWrapperReleased {
+                let elapsed = DispatchTime.now().uptimeNanoseconds &- self.lifecycleAuxiliaryClosedAtNs
+                if elapsed < 2_000_000_000 {
+                    self.closeProbePrimaryAfterAuxiliaryClose()
+                } else {
+                    self.failWindowLifecycle("guest-probe auxiliary window remained visible or its wrapper stayed retained")
+                }
+                return
+            }
+            guard self.session?.childIsRunning == true, primary.window.isVisible,
+                  self.readerStarted else {
+                self.failWindowLifecycle("reader, VMHost, or primary window did not remain live after auxiliary close")
+                return
+            }
+            print("WINDOW_LIFECYCLE|PROBE_AUX_CLOSED_READER_LIVE|aux_listed=\(auxiliaryListed)|aux_visible=\(auxiliaryVisible)|aux_wrapper_released=\(auxiliaryWrapperReleased)|primary_visible=true|vmhost_alive=true|reader_started=true")
+            primary.window.close()
+        }
+    }
+
+    private func failWindowLifecycle(_ reason: String) {
+        guard config.windowLifecycleSmoke, lifecycleStage != .finished else { return }
+        fputs("WINDOW_LIFECYCLE|FAIL|\(reason)\n", stderr)
+        fflush(stderr)
+        setFailed()
+        lifecycleStage = .finished
+        if let primary = windows.first { primary.window.close() }
+        NSApp.terminate(nil)
     }
 
     private func setFailed() {
@@ -584,21 +1278,105 @@ private final class ViewerDelegate: NSObject, NSApplicationDelegate {
         return stopFlag
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        if config.windowLifecycleSmoke {
+            print("WINDOW_LIFECYCLE|LAST_WINDOW_TERMINATION_DECISION|return=true")
+            fflush(stdout)
+        }
+        return true
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if config.windowLifecycleSmoke {
+            print("WINDOW_LIFECYCLE|APPLICATION_SHOULD_TERMINATE|primary_will_close=\(lifecyclePrimaryWillClose)")
+            fflush(stdout)
+        }
+        guard config.windowLifecycleSmoke, lifecyclePrimaryWillClose else { return .terminateNow }
+        if config.windowLifecyclePrimaryFirst {
+            let visible = lifecyclePrimaryWindow?.isVisible ?? true
+            lifecyclePrimaryHiddenAfterClose = !visible
+            print("WINDOW_LIFECYCLE|PRIMARY_CLOSE_SETTLED|visible=\(visible)")
+            fflush(stdout)
+            return visible ? .terminateCancel : .terminateNow
+        }
+        // Defer only the final termination reply so AppKit can finish hiding the closed NSWindow. The actual request still
+        // comes through applicationShouldTerminateAfterLastWindowClosed returning true.
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) { [weak self] in
+            guard let self else {
+                sender.reply(toApplicationShouldTerminate: false)
+                return
+            }
+            let visible = NSApp.windows.contains {
+                $0.identifier?.rawValue == "org.opendesk.s10-15.window-lifecycle.screen0" && $0.isVisible
+            }
+            self.lifecyclePrimaryHiddenAfterClose = !visible
+            print("WINDOW_LIFECYCLE|PRIMARY_CLOSE_SETTLED|visible=\(visible)")
+            fflush(stdout)
+            sender.reply(toApplicationShouldTerminate: !visible)
+        }
+        return .terminateLater
+    }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if config.windowLifecycleSmoke {
+            print("WINDOW_LIFECYCLE|APPLICATION_WILL_TERMINATE")
+            fflush(stdout)
+        }
         stopLock.lock()
         stopFlag = true
         stopLock.unlock()
-        if readerStarted { _ = stopped.wait(timeout: .now() + 8) }
-        if let window = windows.first {
+        let readerStopped = !readerStarted || stopped.wait(timeout: .now() + 8) == .success
+        if config.windowLifecycleSmoke && (!readerStopped || !lifecyclePrimaryWillClose
+            || !lifecyclePrimaryHiddenAfterClose || lifecycleStage != .closingPrimary
+            || (config.windowLifecyclePrimaryFirst && !lifecycleAuxiliaryVisibleAtPrimaryClose)) {
+            fputs("WINDOW_LIFECYCLE|FAIL|primary close or reader termination did not complete cleanly\n", stderr)
+            setFailed()
+        }
+        if config.windowLifecycleSmoke {
+            if let geometry = windows.first?.geometryDescription { print("window geometry: \(geometry)") }
+            if let text = windows.first?.inputStatusText { print("input channel: \(text)") }
+            windows.first?.tearDownInput() // closes the input channel: VMHost sees EOF on it
+        } else if let window = windows.first {
             print("window geometry: \(window.geometryDescription)")
             if let text = window.inputStatusText { print("input channel: \(text)") }
-            window.tearDownInput() // closes the input channel: VMHost sees EOF on it
+            window.tearDownInput()
         }
-        if let status = session?.shutdown(), status != 0 {
+        session?.benchmarkAck?.close()
+        let vmhostStatus = session?.shutdown()
+        if let status = vmhostStatus, status != 0 {
             fputs("display-viewer: VMHost exit status \(status)\n", stderr)
             setFailed()
+        }
+        if config.windowLifecycleSmoke {
+            let knownIdentifiers: Set<String> = [
+                "org.opendesk.s10-15.window-lifecycle.screen0", "org.opendesk.s10-15.window-lifecycle.screen1",
+            ]
+            // Drop the delegate's last strong references before asking AppKit whether the closed windows remain.
+            windows.removeAll()
+            let retainedClosedWindows = NSApp.windows.filter { window in
+                guard let identifier = window.identifier?.rawValue else { return false }
+                return knownIdentifiers.contains(identifier)
+            }
+            let visibleClosedWindows = retainedClosedWindows.filter { window in
+                if config.windowLifecyclePrimaryFirst,
+                   window.identifier?.rawValue == "org.opendesk.s10-15.window-lifecycle.screen1" {
+                    return false // screen 1 deliberately remains open while primary teardown is exercised
+                }
+                return window.isVisible
+            }.count
+            let wrappersReleased = lifecyclePrimaryDisplay == nil && lifecycleAuxiliaryDisplay == nil
+            if visibleClosedWindows != 0 || !wrappersReleased || vmhostStatus != 0 {
+                fputs("WINDOW_LIFECYCLE|FAIL|closed window visibility, wrapper release, or VMHost exit check failed\n", stderr)
+                setFailed()
+            }
+            for observer in lifecycleCloseObservers.values { NotificationCenter.default.removeObserver(observer) }
+            lifecycleCloseObservers.removeAll()
+            stopLock.lock()
+            let lifecycleStatus = exitStatus
+            stopLock.unlock()
+            print("WINDOW_LIFECYCLE|TEARDOWN|reader_stopped=\(readerStopped)|screen0_will_close=\(lifecyclePrimaryWillClose)|vmhost_exit=\(vmhostStatus ?? 255)|visible_closed_windows=\(visibleClosedWindows)|aux_visible_at_primary_close=\(lifecycleAuxiliaryVisibleAtPrimaryClose)|appkit_retained_closed_windows=\(retainedClosedWindows.count)|display_wrappers_released=\(wrappersReleased)|exit=\(lifecycleStatus)")
+            fflush(stdout)
+            lifecycleStage = .finished
         }
         stopLock.lock()
         let code = exitStatus
@@ -628,7 +1406,11 @@ struct DisplayViewerMain {
         }
         if let dumpPath = config.dumpPath {
             do {
-                try runOffscreen(config: config, dumpPath: dumpPath)
+                if let screen1Path = config.dumpScreen1Path {
+                    try runPairedOffscreen(config: config, screen0Path: dumpPath, screen1Path: screen1Path)
+                } else {
+                    try runOffscreen(config: config, dumpPath: dumpPath)
+                }
             } catch {
                 fputs("display-viewer: \(error)\n", stderr)
                 exit(1)

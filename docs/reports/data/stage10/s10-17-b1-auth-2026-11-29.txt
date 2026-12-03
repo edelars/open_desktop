@@ -1,0 +1,69 @@
+S10-17 B1, 2026-11-29. Locally assembled ad-hoc signed OpenDesktop.app and bundled od-vmhost; Aqua launchd, non-sandbox.
+codesign --verify --strict --deep /private/tmp/od-s10-17-manual/OpenDesktop.app: exit 0
+Swift XCTest IOSurfaceAuthTests 3/3; IOSurfaceRelayRecordTests 2/2.
+
+$ /private/tmp/od-s10-17-manual/OpenDesktop.app/Contents/MacOS/OpenDesktop --iosurface-relay-smoke /private/tmp/od-s10-17-machine.odvm
+exit 0
+S10-17 RELAY ACTIVE SERVICE dev.opendesk.s10-17.501.fb55b4a62e5d4501b5b428cf0475c7b9
+S10-17 RELAY READY
+S10-17 RELAY START
+S10-17 RELAY STOP
+S10-17 RELAY SERVICE dev.opendesk.s10-17.501.fb55b4a62e5d4501b5b428cf0475c7b9 BOOTOUT_AND_ABSENCE PASS
+S10-17 RELAY EXIT 0 REAP PASS
+
+$ /private/tmp/od-s10-17-manual/OpenDesktop.app/Contents/MacOS/OpenDesktop --iosurface-relay-smoke-fail /private/tmp/od-s10-17-machine.odvm
+exit 1
+S10-17 RELAY ACTIVE SERVICE dev.opendesk.s10-17.501.36361aa64b1942e2b820e27a2f6fbfa6
+S10-17 RELAY READY
+S10-17 RELAY failure: injected failure
+S10-17 RELAY SERVICE dev.opendesk.s10-17.501.36361aa64b1942e2b820e27a2f6fbfa6 BOOTOUT_AND_ABSENCE PASS
+S10-17 RELAY CLEANED AFTER injected failure REAP PASS
+
+$ /private/tmp/od-s10-17-manual/OpenDesktop.app/Contents/MacOS/OpenDesktop --iosurface-relay-smoke-timeout /private/tmp/od-s10-17-machine.odvm
+exit 1
+S10-17 RELAY ACTIVE SERVICE dev.opendesk.s10-17.501.1750e6c730104159b1f1c41d54f1d48c
+S10-17 RELAY READY
+S10-17 RELAY failure: timeout
+S10-17 RELAY SERVICE dev.opendesk.s10-17.501.1750e6c730104159b1f1c41d54f1d48c BOOTOUT_AND_ABSENCE PASS
+S10-17 RELAY CLEANED AFTER timeout REAP PASS
+
+$ /private/tmp/od-s10-17-manual/OpenDesktop.app/Contents/MacOS/OpenDesktop --iosurface-relay-smoke-interrupt /private/tmp/od-s10-17-machine.odvm
+exit 0
+S10-17 RELAY ACTIVE SERVICE dev.opendesk.s10-17.501.6aa628a38c3848509f6f9eaebd0e8435
+S10-17 RELAY READY
+S10-17 RELAY INJECT XPC INTERRUPTION
+S10-17 RELAY SERVICE dev.opendesk.s10-17.501.6aa628a38c3848509f6f9eaebd0e8435 BOOTOUT_AND_ABSENCE PASS
+S10-17 RELAY INTERRUPTION CLOSED AND REAPED exited(0) PASS
+
+$ /private/tmp/od-s10-17-manual/OpenDesktop.app/Contents/MacOS/OpenDesktop --iosurface-relay-smoke-adversary /private/tmp/od-s10-17-machine.odvm
+exit 0
+S10-17 RELAY WRONG HELPER PID REJECTED
+S10-17 RELAY ACTIVE SERVICE dev.opendesk.s10-17.501.29ecc435c228413686a2b4b10d72e5b6
+S10-17 RELAY READY
+S10-17 RELAY START
+S10-17 RELAY STOP
+S10-17 RELAY SERVICE dev.opendesk.s10-17.501.29ecc435c228413686a2b4b10d72e5b6 BOOTOUT_AND_ABSENCE PASS
+S10-17 RELAY EXIT 0 REAP PASS
+
+$ OpenDesktop --iosurface-relay-smoke-hold /private/tmp/od-s1017-cross-a.odvm (background)
+exit 0
+S10-17 RELAY ACTIVE SERVICE dev.opendesk.s10-17.501.eb1aca2bf00c4188a37c95e340f57763
+S10-17 RELAY READY
+S10-17 RELAY HOLD ACTIVE
+S10-17 RELAY SERVICE dev.opendesk.s10-17.501.eb1aca2bf00c4188a37c95e340f57763 BOOTOUT_AND_ABSENCE PASS
+S10-17 RELAY EXIT 0 REAP PASS
+$ OpenDesktop --iosurface-relay-smoke-cross /private/tmp/od-s1017-cross-b.odvm dev.opendesk.s10-17.501.eb1aca2bf00c4188a37c95e340f57763
+exit 0
+S10-17 RELAY ACTIVE SERVICE dev.opendesk.s10-17.501.19d35c1417944ca3add0408b70917296
+S10-17 RELAY CROSS-RUN GET REJECTED
+S10-17 RELAY READY
+S10-17 RELAY START
+S10-17 RELAY STOP
+S10-17 RELAY SERVICE dev.opendesk.s10-17.501.19d35c1417944ca3add0408b70917296 BOOTOUT_AND_ABSENCE PASS
+S10-17 RELAY EXIT 0 REAP PASS
+$ od-vmhost --iosurface-broker-adversary dev.opendesk.s10-17.501.eb1aca2bf00c4188a37c95e340f57763 (after A exit)
+exit 0 (no endpoint)
+$ launchctl print gui/501/dev.opendesk.s10-17.501.eb1aca2bf00c4188a37c95e340f57763
+exit 113
+Bad request.
+Could not find service "dev.opendesk.s10-17.501.eb1aca2bf00c4188a37c95e340f57763" in domain for user gui: 501

@@ -25,7 +25,8 @@ use super::aml::validate::validate_definition_block;
 use super::bytes::{head_mut, sub, tail_mut, tri};
 use super::madt::MAX_CPU_COUNT;
 use super::manifest::{
-    BoardManifest, DeviceEntry, GSI_NONE, IRQ_ACTIVE_LOW, IRQ_LEVEL, PciNvmeRoute, device_type,
+    BoardManifest, DeviceEntry, GSI_NONE, IRQ_ACTIVE_LOW, IRQ_LEVEL, MAX_PCI_FUNCTIONS, PciRoute,
+    device_type,
 };
 use super::mcfg::{ECAM_BYTES_PER_BUS, EcamWindow, McfgError};
 use super::table::{SDT_HEADER_LEN, TableError, finish_checksum, validate_table, write_header};
@@ -142,7 +143,11 @@ const fn build_dsdt_inner(
         Some(ecam) if ecam.is_present() => {
             let window = tri!(EcamWindow::from_entry(ecam), DsdtError::Ecam);
             (
-                Some(tri!(PciRoot::from_window(&window, manifest.pci_nvme()))),
+                Some(tri!(PciRoot::from_window(
+                    &window,
+                    manifest.pci_nvme(),
+                    manifest.pci_functions()
+                ))),
                 Some(tri!(EcamReservation::from_window(&window))),
             )
         }
@@ -151,6 +156,11 @@ const fn build_dsdt_inner(
     let com = match manifest.device(device_type::COM1) {
         Some(entry) if entry.is_present() => Some(tri!(ComPort::from_entry(entry))),
         _ => None,
+    };
+    let com2 = if manifest.has_com2() {
+        Some(tri!(ComPort::com2()))
+    } else {
+        None
     };
     let aml_len = {
         let mut builder = AmlBuilder::new(tail_mut(out, SDT_HEADER_LEN));
@@ -169,6 +179,9 @@ const fn build_dsdt_inner(
         }
         if let Some(com) = &com {
             tri!(com.emit(&mut builder), DsdtError::Aml);
+        }
+        if let Some(com2) = &com2 {
+            tri!(com2.emit(&mut builder), DsdtError::Aml);
         }
         if let Some(rtc) = manifest.rtc() {
             tri!(emit_rtc(&mut builder, rtc), DsdtError::Aml);
@@ -262,18 +275,53 @@ pub const fn validate_dsdt(table: &[u8]) -> Result<(), DsdtError> {
     Ok(())
 }
 
-/// PCIe root bridge `\_SB.PCI0` from the ECAM window and optional NVMe PCI aperture and route.
-struct PciRoot {
+/// PCIe root bridge `\_SB.PCI0` from the ECAM window, the optional NVMe PCI aperture and route,
+/// and the opt-in PCI functions (xHCI, NIC, audio) the firmware found on bus 0. Each function
+/// adds one producer window to `_CRS` and one INTA entry to `_PRT`, after NVMe, in the order of
+/// the manifest; without them the table is the one of S4-31b/S7-32 byte for byte.
+struct PciRoot<'a> {
     segment: u16,
     start_bus: u16,
     crs: ResourceTemplate,
-    nvme: Option<PciNvmeRoute>,
+    nvme: &'a [Option<PciRoute>; super::manifest::MAX_PCI_NVME],
+    /// Borrowed from the manifest: see `BoardManifest::pci_functions`.
+    functions: &'a [Option<PciRoute>; MAX_PCI_FUNCTIONS],
 }
 
-impl PciRoot {
+/// `DWordMemory` producer window of one PCI function BAR.
+const fn bar_window(template: &mut ResourceTemplate, route: &PciRoute) -> Result<(), AmlError> {
+    template.dword_memory(
+        SpaceFlags::FIXED,
+        MemoryFlags {
+            cacheability: 0,
+            read_write: true,
+        },
+        AddressRange {
+            granularity: 0,
+            min: route.min,
+            max: route.max,
+            translation: 0,
+            length: route.length,
+        },
+    )
+}
+
+/// ACPI 6.6 §6.2.14: `Package { (slot << 16) | 0xFFFF, 0 (INTA), 0, GSI }` — any function of
+/// the device, pin INTA, no link device, hardwired GSI.
+const fn prt_entry(b: &mut AmlBuilder<'_>, route: &PciRoute) -> Result<(), AmlError> {
+    let entry = tri!(b.begin_package());
+    tri!(b.integer(((route.slot as u64) << 16) | 0xFFFF));
+    tri!(b.integer(0));
+    tri!(b.integer(0));
+    tri!(b.integer(route.gsi as u64));
+    b.end_package(entry)
+}
+
+impl<'a> PciRoot<'a> {
     const fn from_window(
         window: &EcamWindow,
-        nvme: Option<PciNvmeRoute>,
+        nvme: &'a [Option<PciRoute>; super::manifest::MAX_PCI_NVME],
+        functions: &'a [Option<PciRoute>; MAX_PCI_FUNCTIONS],
     ) -> Result<Self, DsdtError> {
         let segment = window.segment;
         let start_bus = window.start_bus as u16;
@@ -296,24 +344,19 @@ impl PciRoot {
             template.io(true, CONF1_PORT_BASE, CONF1_PORT_BASE, 1, CONF1_PORT_LEN),
             DsdtError::Aml
         );
-        if let Some(route) = nvme {
-            tri!(
-                template.dword_memory(
-                    SpaceFlags::FIXED,
-                    MemoryFlags {
-                        cacheability: 0,
-                        read_write: true,
-                    },
-                    AddressRange {
-                        granularity: 0,
-                        min: route.min,
-                        max: route.max,
-                        translation: 0,
-                        length: route.length,
-                    },
-                ),
-                DsdtError::Aml
-            );
+        let mut n = 0;
+        while n < super::manifest::MAX_PCI_NVME {
+            if let Some(route) = &nvme[n] {
+                tri!(bar_window(&mut template, route), DsdtError::Aml);
+            }
+            n += 1;
+        }
+        let mut i = 0;
+        while i < MAX_PCI_FUNCTIONS {
+            if let Some(route) = &functions[i] {
+                tri!(bar_window(&mut template, route), DsdtError::Aml);
+            }
+            i += 1;
         }
         let crs = tri!(template.finish(), DsdtError::Aml);
         Ok(PciRoot {
@@ -321,6 +364,7 @@ impl PciRoot {
             start_bus,
             crs,
             nvme,
+            functions,
         })
     }
 
@@ -334,14 +378,19 @@ impl PciRoot {
         tri!(b.name_resource_template("_CRS", &self.crs));
         tri!(b.begin_name("_PRT"));
         let prt = tri!(b.begin_package());
-        if let Some(route) = self.nvme {
-            // ACPI 6.6 §6.2.14: any function, INTA, hardwired GSI.
-            let entry = tri!(b.begin_package());
-            tri!(b.integer(((route.slot as u64) << 16) | 0xFFFF));
-            tri!(b.integer(0));
-            tri!(b.integer(0));
-            tri!(b.integer(route.gsi as u64));
-            tri!(b.end_package(entry));
+        let mut n = 0;
+        while n < super::manifest::MAX_PCI_NVME {
+            if let Some(route) = &self.nvme[n] {
+                tri!(prt_entry(b, route));
+            }
+            n += 1;
+        }
+        let mut i = 0;
+        while i < MAX_PCI_FUNCTIONS {
+            if let Some(route) = &self.functions[i] {
+                tri!(prt_entry(b, route));
+            }
+            i += 1;
         }
         tri!(b.end_package(prt));
         b.end(device)
@@ -392,6 +441,27 @@ struct ComPort {
 }
 
 impl ComPort {
+    /// The handoff parser has already validated type 11 against the COM2 UartPortSpec contract.
+    const fn com2() -> Result<Self, DsdtError> {
+        let mut template = ResourceTemplate::new();
+        tri!(template.io(true, 0x2f8, 0x2f8, 1, 8), DsdtError::Aml);
+        tri!(
+            template.extended_interrupt(
+                true,
+                InterruptFlags {
+                    edge: true,
+                    active_low: false,
+                    shared: false,
+                    wake: false,
+                },
+                &[3],
+            ),
+            DsdtError::Aml
+        );
+        let crs = tri!(template.finish(), DsdtError::Aml);
+        Ok(ComPort { number: 2, crs })
+    }
+
     const fn from_entry(com: &DeviceEntry) -> Result<Self, DsdtError> {
         if com.param0 < 1 || com.param0 > 9 {
             return Err(DsdtError::BadCom1);

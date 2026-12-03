@@ -1,0 +1,35 @@
+S11-24 clipboard polling CPU measurement (proxy)
+Date: 2026-12-01
+
+Scope
+-----
+Measured the actual ClipboardSync 500 ms Timer + NSPasteboard.general adapter in the SwiftPM XCTest process. The polling closure was forced true to represent an opted-in, active machine window, and the pasteboard was left unchanged. Paired control runs used the same main-runloop wait with no ClipboardSync timer. No clipboard text was read or written. This is a host-side code-path proxy, not a signed product application or guest-agent delivery measurement: the harness does not create a MachineWindowCenter window or evaluate NSApp.keyWindow identity.
+
+Environment
+-----------
+Host: Mac15,11 (arm64)
+OS: macOS 26.7.1 (25G241)
+Toolchain: Xcode 27.1 (27A9275), Apple Swift 6.4.0.34.1
+Build: SwiftPM debug test target, compiled by `swift test --package-path apps --filter ClipboardPollingBenchmarkTests`
+Benchmark executable: OpenDesktopMacTests.xctest; run notes recorded UID 501 (`senya`) and nice -5 observed with `ps`, but the artifact did not preserve the measured PID or its UID/NI row. The command used nested `sudo nice ... sudo -u senya`, so the workload's inherited nice value is not independently verified from this artifact; treat these numbers as preliminary pending a verified UID-drop-wrapper rerun.
+Duration: 3 paired repetitions; each condition ran for about 30 seconds on the main run loop
+
+Command
+-------
+`sudo -n /usr/bin/nice -n -5 /usr/bin/sudo -n -u senya /usr/bin/env OD_CLIPBOARD_POLL_BENCH=1 /usr/bin/swift test --skip-build --package-path apps --filter ClipboardPollingBenchmarkTests`
+
+Raw process CPU observations
+----------------------------
+repetition 1 baseline: wall 30.099 s, user 0.001233 s, system 0.001351 s, total 0.002584 s
+repetition 1 active 500 ms timer: wall 30.079 s, user 0.002624 s, system 0.001736 s, total 0.004360 s
+repetition 1 delta: 0.001776 CPU s / 30 s = 0.00592% of one core
+
+repetition 2 baseline: wall 30.128 s, user 0.001128 s, system 0.000979 s, total 0.002107 s
+repetition 2 active 500 ms timer: wall 30.183 s, user 0.002387 s, system 0.001434 s, total 0.003821 s
+repetition 2 delta: 0.001714 CPU s / 30 s = 0.00571% of one core
+
+repetition 3 baseline: wall 30.168 s, user 0.001154 s, system 0.001067 s, total 0.002221 s
+repetition 3 active 500 ms timer: wall 30.213 s, user 0.002277 s, system 0.001638 s, total 0.003915 s
+repetition 3 delta: 0.001694 CPU s / 30 s = 0.00565% of one core
+
+The three paired deltas are tightly grouped (0.001694–0.001776 CPU s per 30 s), but are very small and measured in XCTest, not the product process. Treat them as preliminary proxy data pending authoritative workload nice capture; they do not prove end-to-end foreground UI overhead or clipboard delivery to a guest.

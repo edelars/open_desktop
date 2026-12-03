@@ -49,11 +49,13 @@ enum od_display_status {
     OD_DISPLAY_STATUS_INTERNAL_ERROR = 11,    /* host fault (e.g. a caught Rust panic); session unusable except destroy */
     OD_DISPLAY_STATUS_NO_CURSOR_SHAPE = 12,   /* (cursor) the guest has not published a shape since create/reset */
     OD_DISPLAY_STATUS_CURSOR_BUFFER_LENGTH = 13, /* (cursor) buffer_len != width * height * 4 */
-    OD_DISPLAY_STATUS_NO_SUCH_SCREEN = 14     /* (screen index) screen >= screen count */
+    OD_DISPLAY_STATUS_NO_SUCH_SCREEN = 14,    /* (screen index) screen >= screen count */
+    OD_DISPLAY_STATUS_NO_AGENT_CHANNEL = 15   /* session was created without an opt-in COM2 channel */
 };
 
 /* Session profiles. Existing values never change; new profiles are appended
- * with new values (S10-08 adds 2). A consumer rejects values it does not know. */
+ * with new values (S10-08 adds 2, S11-22 adds opt-in agent profile 8, S10-15 adds guest two-screen probe 16, S11-23 adds agent probe 32). A
+ * consumer rejects values it does not know. */
 enum od_display_profile {
     /* TEST-ONLY. Machine with a display device and no guest code. create
      * programs mode 64x48 BGRX8888 (stride 256) and draws the `bars` seed 0
@@ -73,9 +75,20 @@ enum od_display_profile {
     /* TEST-ONLY. Two screens (DISPLAY_DEVICE.md 16.2). Screen 0 is the profile-1
      * bars frame; screen 1 is the 80x60 BGRX8888 `checker` pattern, seed 0x204080
      * (stride 320, tests/fixtures/guest/stage10/checker_80x60_seed0x204080.raw),
-     * programmed through its mirror registers at create. One of the two
-     * test-only profiles (1 and 4); see DISPLAY_HOST_ABI_V1.md rule 0. */
-    OD_DISPLAY_PROFILE_TWO_SCREENS_TEST = 4
+     * programmed through its mirror registers at create. One of three
+     * test-only profiles (1, 4, 8, 16 and 32); see DISPLAY_HOST_ABI_V1.md rule 0. */
+    OD_DISPLAY_PROFILE_TWO_SCREENS_TEST = 4,
+    /* TEST-ONLY S11-22: the Stage 10 probe firmware board with COM2 enabled.
+     * The existing S10-09 profile remains unchanged. */
+    OD_DISPLAY_PROFILE_STAGE11_AGENT_SESSION_TEST = 8,
+    /* TEST-ONLY S10-15: two-screen guest probe image, using the same bounded
+     * guest execution path as profile 2. Create has no active mode/frame on
+     * either screen; the guest programs both screens before HLT. */
+    OD_DISPLAY_PROFILE_STAGE10_TWO_SCREEN_PROBE_TEST = 16,
+    /* TEST-ONLY S11-23: guest HELLO/CAPABILITIES PIO probe with opt-in COM2.
+      * The guest frame bytes travel through CPU IN/OUT and the firmware board;
+      * it is only an integration fixture, not a guest OS agent. */
+    OD_DISPLAY_PROFILE_STAGE11_AGENT_PROBE_TEST = 32
 };
 
 /* Pixel formats of od_display_mode.format / od_display_frame_info.format
@@ -107,6 +120,14 @@ enum od_display_cursor_format {
 };
 
 typedef struct od_display_session od_display_session; /* opaque */
+typedef struct od_agent_channel od_agent_channel; /* opaque handle declared by agent_abi_v1.h */
+
+/* Returns a host reference to the COM2 channel owned by this session. A profile
+ * without COM2 returns OD_DISPLAY_STATUS_NO_AGENT_CHANNEL and leaves *out_channel
+ * NULL. Each success returns a distinct handle; od_display_session_destroy
+ * invalidates all handles returned by this getter. *out_channel must be NULL. */
+uint32_t od_display_session_agent_channel_v1(od_display_session *session,
+                                            od_agent_channel **out_channel);
 
 /* Native C layout on the supported 64-bit macOS host ABI; all fields have
  * fixed width and there is no implicit padding. Reserved fields MUST be zero

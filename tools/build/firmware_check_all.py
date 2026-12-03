@@ -48,6 +48,7 @@ class Context:
         self.reset_cycles = reset_cycles
         target = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
         self.runner = ROOT / target / "release" / "od-runner"
+        self.vmhost = ROOT / "apps" / ".build" / "release" / "od-vmhost"
         self.stock_rom = work / "stock.bin"
         self.apps_rom = work / "apps.bin"
         self.apps_target = work / "apps-target"
@@ -81,6 +82,16 @@ def script_step(name, script, arguments=lambda context: (), needs=("build-runner
 
 def build_runner(context, log):
     call(["cargo", "build", "--release", "-p", "od-runner", "--offline"], log)
+
+
+def build_od_host_release(context, log):
+    # Package.swift links this exact staticlib regardless of CARGO_TARGET_DIR.
+    call(["cargo", "build", "--release", "-p", "od-host", "--offline",
+          "--target-dir", ROOT / "target"], log)
+
+
+def build_vmhost_release(context, log):
+    call(["swift", "build", "--package-path", ROOT / "apps", "-c", "release", "--product", "od-vmhost"], log)
 
 
 def build_stock_rom(context, log):
@@ -135,6 +146,8 @@ def python_selftests(context, log):
 def steps():
     return [
         Step("build-runner", (), build_runner),
+        Step("build-od-host-release", (), build_od_host_release),
+        Step("build-vmhost-release", ("build-od-host-release",), build_vmhost_release),
         Step("build-rom-stock", (), build_stock_rom),
         Step("build-rom-test-apps", (), build_apps_rom),
         script_step("firmware_boot_smoke", "firmware_boot_smoke.py"),
@@ -154,6 +167,9 @@ def steps():
         script_step("firmware_xhci_smoke", "firmware_xhci_smoke.py",
                     lambda c: ("--runner", c.runner, "--rom", c.apps_rom, "--echo-app", c.echo_app),
                     needs=("build-runner", "build-rom-test-apps")),
+        script_step("firmware_xhci_conin_v2_owner_smoke", "firmware_xhci_conin_v2_owner_smoke.py",
+                    lambda c: (c.vmhost,), needs=("build-vmhost-release",)),
+        script_step("firmware_xhci_input_owner_smoke", "firmware_xhci_input_owner_smoke.py", needs=()),
         script_step("firmware_reset_smoke", "firmware_reset_smoke.py",
                     lambda c: ("--cycles", str(c.reset_cycles))),
         Step("host-tests-firmware-uefi", (), host_tests),

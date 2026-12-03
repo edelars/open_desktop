@@ -88,6 +88,26 @@ impl InstallMedia {
         spare_bytes: u64,
         files: &[AddedFile<'_>],
     ) -> Result<Self, ImportError> {
+        Self::payload_disk_with_partition(source, label, spare_bytes, files, gpt::BASIC_DATA)
+    }
+
+    /// Plans a Windows guest-tools disk with its own GPT partition name.
+    pub fn tools_disk<B: StorageBackend>(
+        source: &CheckedStorage<B>,
+        label: &str,
+        spare_bytes: u64,
+        files: &[AddedFile<'_>],
+    ) -> Result<Self, ImportError> {
+        Self::payload_disk_with_partition(source, label, spare_bytes, files, gpt::TOOLS_DATA)
+    }
+
+    fn payload_disk_with_partition<B: StorageBackend>(
+        source: &CheckedStorage<B>,
+        label: &str,
+        spare_bytes: u64,
+        files: &[AddedFile<'_>],
+        partition: gpt::Partition,
+    ) -> Result<Self, ImportError> {
         let label = volume_label(label)?;
         let mut entries = Vec::new();
         for added in files {
@@ -97,7 +117,7 @@ impl InstallMedia {
             .size()?
             .checked_add(spare_bytes)
             .ok_or(ImportError::Unsupported("fat_capacity"))?;
-        Self::plan(entries, size_hint, label, spare_bytes, gpt::BASIC_DATA)
+        Self::plan(entries, size_hint, label, spare_bytes, partition)
     }
 
     fn plan(
@@ -222,17 +242,34 @@ impl ListedFile {
             return Err(ImportError::Unsupported("media_read_size"));
         }
         let mut bytes = vec![0; self.length as usize];
+        self.read_exact_at(source, 0, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// Read a bounded range of this file through its validated FAT extents.
+    pub fn read_exact_at<B: StorageBackend>(
+        &self,
+        source: &CheckedStorage<B>,
+        offset: u64,
+        output: &mut [u8],
+    ) -> Result<(), ImportError> {
+        if offset
+            .checked_add(output.len() as u64)
+            .is_none_or(|end| end > self.length)
+        {
+            return Err(ImportError::Corrupt("media_extent_length"));
+        }
         let mut done = 0;
-        while done < bytes.len() {
+        while done < output.len() {
             let (physical, available) = self
                 .file
-                .locate(done as u64)
+                .locate(offset + done as u64)
                 .ok_or(ImportError::Corrupt("media_extent_length"))?;
-            let count = (bytes.len() - done).min(available.min(1 << 20) as usize);
-            source.read_exact_at(physical, &mut bytes[done..done + count])?;
+            let count = (output.len() - done).min(available.min(1 << 20) as usize);
+            source.read_exact_at(physical, &mut output[done..done + count])?;
             done += count;
         }
-        Ok(bytes)
+        Ok(())
     }
 }
 

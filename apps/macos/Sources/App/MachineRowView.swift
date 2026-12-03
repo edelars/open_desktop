@@ -1,4 +1,5 @@
 import SwiftUI
+import ODLocalization
 
 /// One row of the library (S11-06b): name, profile, state, memory. The state is the one `MachineController` keeps from the events; the
 /// row never infers it. Test-only profiles say so: there is no guest.
@@ -27,10 +28,15 @@ struct MachineRowView: View {
                         .font(.caption)
                         .foregroundColor(.secondary)
                 } else if case .config(let state) = machine.bundleStatus, let issue = state.issue {
-                    Text(issue.description).font(.caption).foregroundColor(.secondary).textSelection(.enabled)
+                    Text(AppLocalization.string("machine.configuration_attention", defaultValue: "The machine configuration needs attention."))
+                        .font(.caption).foregroundColor(.secondary)
+                    DisclosureGroup(AppLocalization.string("Подробности", defaultValue: "Details")) {
+                        Text(issue.description).font(.caption2).foregroundColor(.secondary).textSelection(.enabled)
+                    }
+                    .font(.caption)
                 }
                 if hasIdentityConflict {
-                    Text("Тот же идентификатор, что у другой машины в списке (копия каталога). Они не объединены.")
+                    Text(AppLocalization.string("Тот же идентификатор, что у другой машины в списке (копия каталога). Они не объединены.", defaultValue: "This machine has the same ID as another list entry (a copied folder). They are treated separately."))
                         .font(.caption)
                         .foregroundColor(.orange)
                 }
@@ -41,7 +47,7 @@ struct MachineRowView: View {
                         Text(hint).font(.caption2).foregroundColor(.secondary).textSelection(.enabled)
                     }
                     if let details = notice.details {
-                        DisclosureGroup("Подробности") {
+                        DisclosureGroup(AppLocalization.string("Подробности", defaultValue: "Details")) {
                             Text(details).font(.caption2).foregroundColor(.secondary).textSelection(.enabled)
                         }
                         .font(.caption)
@@ -69,14 +75,14 @@ struct MachineRowView: View {
     private func noticeButton(_ action: MachineNoticeAction) -> some View {
         switch action {
         case .restart:
-            Button("Запустить снова") { machine.start() }
+            Button(AppLocalization.string("Запустить снова", defaultValue: "Start Again")) { machine.start() }
                 .disabled(!machine.allows(.start))
                 .accessibilityIdentifier("machine-restart")
         case .showLog:
-            Button("Показать лог") { machine.showLog() }
+            Button(AppLocalization.string("Показать лог", defaultValue: "Show Log")) { machine.showLog() }
                 .accessibilityIdentifier("machine-show-log")
         case .terminateProcess:
-            Button("Завершить процесс") { machine.terminateProcess() }
+            Button(AppLocalization.string("Завершить процесс", defaultValue: "Terminate Process")) { machine.terminateProcess() }
                 .disabled(!machine.canTerminateProcess)
                 .accessibilityIdentifier("machine-terminate-process")
         }

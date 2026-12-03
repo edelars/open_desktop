@@ -8,8 +8,9 @@
 extern "C" {
 #endif
 
-/* Opt-in agent channel ABI, version 1 (S11-21, ADR-0007). Independent of
- * host_abi.h, session_abi_v1.h and display_abi_v1.h, which it does not extend.
+/* Opt-in agent channel ABI, version 1 (S11-21, ADR-0007). Its declarations do
+ * not extend host_abi.h, session_abi_v1.h or display_abi_v1.h; the display
+ * session ABI has an additive getter returning this header's opaque handle.
  * The contract (ownership, threads, queue and overflow rules, extension rules)
  * is docs/specs/AGENT_HOST_ABI_V1.md; the device behind it is
  * docs/specs/AGENT_CHANNEL_DEVICE.md. This header holds the C declarations and
@@ -87,6 +88,13 @@ uint32_t od_agent_channel_test_create_v1(od_agent_channel **out_channel);
  * register access; *out_injected is the number that fitted (the rest is dropped
  * and counted in tx_overflow_bytes). */
 uint32_t od_agent_channel_test_inject_v1(od_agent_channel *channel, const uint8_t *buf, size_t len, size_t *out_injected);
+
+/* TEST-ONLY. Takes up to len host-to-guest bytes as the guest would read them
+ * (LSR data-ready, then RBR, pumping between bytes) and stores the number in
+ * *out_drained (0: nothing queued). Only for a channel made by
+ * od_agent_channel_test_create_v1; any other handle gives INVALID_HANDLE.
+ * Added for the VMHost agent service smoke (S11-22). */
+uint32_t od_agent_channel_test_drain_v1(od_agent_channel *channel, uint8_t *buf, size_t len, size_t *out_drained);
 
 #ifdef __cplusplus
 }

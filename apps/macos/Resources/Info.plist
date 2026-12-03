@@ -4,8 +4,16 @@
 <dict>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>en</string>
+		<string>es</string>
+		<string>ru</string>
+	</array>
 	<key>CFBundleExecutable</key>
 	<string>OpenDesktop</string>
+	<key>CFBundleIconFile</key>
+	<string>OpenDesktop.icns</string>
 	<key>CFBundleIdentifier</key>
 	<string>dev.opendesk.OpenDesktop</string>
 	<key>CFBundleInfoDictionaryVersion</key>

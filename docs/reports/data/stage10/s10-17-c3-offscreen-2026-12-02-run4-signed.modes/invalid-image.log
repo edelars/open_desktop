@@ -1,0 +1,4 @@
+C3 WINDOW READY id=189373 pid=88092 visible=false key=false guest=NOT_STARTED
+C3 SERVICE dev.opendesk.s10-17.501.f86e93604bea474bae69128cf100642a HELPER=88096
+C3 OWNER ERROR: Error Domain=NSCocoaErrorDomain Code=260 "The file “missing.odfw” couldn’t be opened because there is no such file." UserInfo={NSFilePath=/Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage10/s10-17-c3-offscreen-2026-12-02-run4-signed.modes/missing.odfw, NSURL=file:///Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage10/s10-17-c3-offscreen-2026-12-02-run4-signed.modes/missing.odfw, NSUnderlyingError=0x7f743c3c0 {Error Domain=NSPOSIXErrorDomain Code=2 "No such file or directory"}}
+C3 SMOKE FAIL Error Domain=NSPOSIXErrorDomain Code=5 "Input/output error"

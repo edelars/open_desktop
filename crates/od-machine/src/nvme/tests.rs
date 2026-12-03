@@ -2518,6 +2518,77 @@ fn write_protection_survives_a_controller_reset_and_a_new_attach_clears_it() {
 }
 
 #[test]
+fn controller_read_only_policy_rejects_reattachment_after_reset() {
+    let mut rig = rig();
+    let mut bytes = vec![0u8; DISK_SECTORS as usize * 512];
+    let content = pattern(512, 7);
+    bytes[..512].copy_from_slice(&content);
+    rig.nvme.enforce_read_only();
+    rig.nvme
+        .attach_backend(Box::new(super::ReadOnlyBytes(bytes.into())))
+        .unwrap();
+    rig.nvme.platform_reset();
+    assert_eq!(
+        rig.nvme
+            .attach_backend(Box::new(InMemoryBackend::new(DISK_SECTORS * 2).unwrap())),
+        Err(NvmeAttachError::BackendSealed)
+    );
+    rig.enable();
+    let (_, page) = rig.identify(0, 1);
+    assert_eq!(page[99], 1);
+    assert_eq!(u64_at(&page, 0), DISK_SECTORS);
+    rig.create_io_queues();
+    assert_eq!(
+        rig.io(Sqe::new(OPC_READ).nsid(1).prp(BUF_C, 0).rw(0, 0))
+            .status(),
+        (0, 0)
+    );
+    assert_eq!(rig.mem_read(BUF_C, 512), content);
+    assert_eq!(
+        rig.io(Sqe::new(OPC_WRITE).nsid(1).prp(BUF_A, 0).rw(0, 0))
+            .status(),
+        (0, 0x20)
+    );
+    assert_eq!(rig.io(Sqe::new(OPC_FLUSH).nsid(1)).status(), (0, 0));
+}
+
+#[test]
+fn tools_owned_bytes_read_independently_of_primary_writes() {
+    let mut primary = rig();
+    let disk = SharedBackend::new(DISK_SECTORS);
+    primary.nvme.attach_backend(Box::new(disk.clone())).unwrap();
+    primary.enable();
+    primary.create_io_queues();
+
+    let mut tools = rig();
+    let mut bytes = vec![0u8; DISK_SECTORS as usize * 512];
+    let content = pattern(512, 7);
+    bytes[30 * 512..31 * 512].copy_from_slice(&content);
+    tools.nvme.enforce_read_only();
+    tools
+        .nvme
+        .attach_backend(Box::new(super::ReadOnlyBytes(bytes.into())))
+        .unwrap();
+    tools.enable();
+    tools.create_io_queues();
+    primary.mem_write(BUF_A, &pattern(512, 9));
+    assert_eq!(
+        primary
+            .io(Sqe::new(OPC_WRITE).nsid(1).prp(BUF_A, 0).rw(30, 0))
+            .status(),
+        (0, 0)
+    );
+    assert_eq!(
+        tools
+            .io(Sqe::new(OPC_READ).nsid(1).prp(BUF_C, 0).rw(30, 0))
+            .status(),
+        (0, 0)
+    );
+    assert_eq!(tools.mem_read(BUF_C, 512), content);
+    assert_ne!(disk.bytes(30, 1), content);
+}
+
+#[test]
 fn a_full_completion_queue_holds_back_writes_until_the_host_moves_the_head() {
     let (mut rig, disk) = Rig::with_disk();
     rig.mem_write(BUF_A, &[0x5A; 512]);
@@ -2650,4 +2721,49 @@ fn one_command_service_alternates_between_io_queues() {
         [IO_CQ, cq2, IO_CQ + cqe_bytes, cq2 + cqe_bytes],
         "a producer on one queue must not starve the other"
     );
+}
+
+#[test]
+fn independent_pci_endpoints_keep_their_bar_decode_and_msix_tables() {
+    use crate::{BusDevice, DeviceAccess, IoSpace, LocalApic};
+    let apic = LocalApic::new().handle();
+    let (mut first, _, first_fn) = NvmeDevice::new_pci(config(), apic.clone()).unwrap();
+    let (mut second, _, second_fn) = NvmeDevice::new_pci_at(config(), apic, 0xfc04_0000).unwrap();
+    assert!(matches!(
+        NvmeDevice::new_pci_at(config(), LocalApic::new().handle(), 0xfc04_1000),
+        Err(NvmeConfigError::InvalidPciBar)
+    ));
+    let mut ecam = crate::pci_ecam::PciEcam::new();
+    ecam.add_function(0, 4, 0, Box::new(first_fn)).unwrap();
+    ecam.add_function(0, 8, 0, Box::new(second_fn)).unwrap();
+    let cfg = |slot: u64, register: u64| DeviceAccess {
+        space: IoSpace::Mmio,
+        offset: (slot << 15) + register,
+        width: AccessWidth::Dword,
+    };
+    let bar = |offset| DeviceAccess {
+        space: IoSpace::Mmio,
+        offset,
+        width: AccessWidth::Dword,
+    };
+    assert_eq!(ecam.read(cfg(4, 0x08)).unwrap() >> 8, 0x010802);
+    assert_eq!(ecam.read(cfg(8, 0x08)).unwrap() >> 8, 0x010802);
+    assert_eq!(ecam.read(cfg(4, 0x10)).unwrap(), 0xfc00_4004);
+    assert_eq!(ecam.read(cfg(8, 0x10)).unwrap(), 0xfc04_0004);
+    ecam.write(cfg(4, 0x04), 6).unwrap();
+    ecam.write(cfg(8, 0x04), 6).unwrap();
+    assert_ne!(first.read(bar(0)).unwrap(), u32::MAX as u64);
+    assert_ne!(second.read(bar(0)).unwrap(), u32::MAX as u64);
+    ecam.write(cfg(4, 0x50), 0x8000_0000).unwrap();
+    assert_ne!(ecam.read(cfg(4, 0x50)).unwrap() & 0x8000_0000, 0);
+    assert_eq!(ecam.read(cfg(8, 0x50)).unwrap() & 0x8000_0000, 0);
+    first.write(bar(0x2000), 0xfee0_0000).unwrap();
+    second.write(bar(0x2000), 0xfee0_1000).unwrap();
+    assert_eq!(first.read(bar(0x2000)).unwrap(), 0xfee0_0000);
+    assert_eq!(second.read(bar(0x2000)).unwrap(), 0xfee0_1000);
+    ecam.write(cfg(8, 0x10), 0xfc00_4000).unwrap();
+    assert_eq!(second.read(bar(0)).unwrap(), u32::MAX as u64);
+    assert_ne!(first.read(bar(0)).unwrap(), u32::MAX as u64);
+    ecam.write(cfg(8, 0x10), 0xfc04_0000).unwrap();
+    assert_eq!(second.read(bar(0x2000)).unwrap(), 0xfee0_1000);
 }

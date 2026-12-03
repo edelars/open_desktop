@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import Metal
 import QuartzCore
 #if canImport(ODShared)
@@ -81,6 +82,18 @@ package final class MetalPresenter {
     /// Counters for tests and reports: frame texture uploads and cursor texture uploads.
     package private(set) var frameUploadCount = 0
     package private(set) var cursorUploadCount = 0
+#if DEBUG
+    /// DEBUG-only assertion seam for native AppKit resize tests; this is not part of presentation behavior.
+    package var testShownGeneration: UInt64? {
+        lock.lock()
+        defer { lock.unlock() }
+        return shownGeneration
+    }
+#endif
+    /// Test-only S10-10 observation; installed only by the opt-in benchmark viewer.
+    package var benchmarkPresented: ((UInt64, UInt64, UInt64, UInt64) -> Void)?
+    private var shownGeneration: UInt64?
+    private var benchmarkAcknowledgedGeneration: UInt64?
 
     package init() throws {
         guard let device = MTLCreateSystemDefaultDevice() else { throw MetalPresenterError.noDevice }
@@ -223,12 +236,13 @@ package final class MetalPresenter {
     }
 
     /// Reader accepted the frame: the staging texture becomes the shown one.
-    package func commit() {
+    package func commit(frameGeneration: UInt64? = nil) {
         lock.lock()
         if let staged = staging {
             if let old = shown { addSpare(old) }
             shown = staged
             staging = nil
+            shownGeneration = frameGeneration
         }
         lock.unlock()
     }
@@ -248,6 +262,7 @@ package final class MetalPresenter {
         lock.lock()
         if let old = shown { addSpare(old) }
         shown = nil
+        shownGeneration = nil
         lock.unlock()
     }
 
@@ -342,9 +357,29 @@ package final class MetalPresenter {
     /// Window path: draws the shown texture into the drawable (aspect-preserving or pixel-exact), margins are `background`.
     /// A resize only changes the drawable and the viewport; the shown texture is not touched or recreated.
     @discardableResult
-    package func render(to drawable: CAMetalDrawable, background: MTLClearColor, mode: PresentMode, drawFrame: Bool = true) -> Viewport? {
+    package func render(
+        to drawable: CAMetalDrawable, background: MTLClearColor, mode: PresentMode, drawFrame: Bool = true,
+        benchmarkGeneration: UInt64? = nil
+    ) -> Viewport? {
         guard let commandBuffer = queue.makeCommandBuffer() else { return nil }
+        lock.lock()
+        let generation = benchmarkGeneration ?? shownGeneration
+        let benchmarkCallback = benchmarkPresented
+        let shouldAcknowledge = generation != nil && generation != benchmarkAcknowledgedGeneration
+        if shouldAcknowledge, let generation { benchmarkAcknowledgedGeneration = generation }
+        lock.unlock()
+        let cpuStart = benchmarkCallback == nil ? 0 : s10PresenterThreadCPUTimeNs()
+        let wallStart = benchmarkCallback == nil ? 0 : s10PresenterMachTimeNs()
         let drawn = encode(into: drawable.texture, background: background, mode: mode, drawFrame: drawFrame, commandBuffer: commandBuffer)
+        if shouldAcknowledge, let generation, let benchmarkCallback {
+            let renderCPU = s10PresenterThreadCPUTimeNs() &- cpuStart
+            let renderWall = s10PresenterMachTimeNs() &- wallStart
+            drawable.addPresentedHandler { drawable in
+                let presented = drawable.presentedTime
+                let presentedNs = presented > 0 ? UInt64(presented * 1_000_000_000.0) : 0
+                benchmarkCallback(generation, presentedNs, renderWall, renderCPU)
+            }
+        }
         commandBuffer.present(drawable)
         commandBuffer.commit()
         return drawn?.viewport
@@ -378,4 +413,42 @@ package final class MetalPresenter {
         }
         return (targetWidth, targetHeight, pixels, viewport.viewport, viewport.cursor)
     }
+
+    /// Test seam for the no-frame states used by NO_SIGNAL and MODE_CHANGING. The caller clears the shown frame first;
+    /// an accepted cursor may remain cached, but encode must leave this cleared target untouched without a shown frame.
+    package func renderOffscreenNoFrame(targetWidth: Int, targetHeight: Int) -> [UInt8]? {
+        guard targetWidth > 0, targetHeight > 0, shownSize == nil else { return nil }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm, width: targetWidth, height: targetHeight, mipmapped: false)
+        descriptor.usage = .renderTarget
+        descriptor.storageMode = .shared
+        guard let target = device.makeTexture(descriptor: descriptor),
+              let commandBuffer = queue.makeCommandBuffer() else { return nil }
+        _ = encode(
+            into: target, background: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0), mode: .fit,
+            commandBuffer: commandBuffer)
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        guard commandBuffer.status == .completed else { return nil }
+        var pixels = [UInt8](repeating: 0, count: targetWidth * targetHeight * 4)
+        pixels.withUnsafeMutableBytes { raw in
+            target.getBytes(
+                raw.baseAddress!, bytesPerRow: targetWidth * 4,
+                from: MTLRegionMake2D(0, 0, targetWidth, targetHeight), mipmapLevel: 0)
+        }
+        return pixels
+    }
+}
+
+private func s10PresenterMachTimeNs() -> UInt64 {
+    var timebase = mach_timebase_info_data_t()
+    mach_timebase_info(&timebase)
+    guard timebase.denom != 0 else { return 0 }
+    return mach_absolute_time() &* UInt64(timebase.numer) / UInt64(timebase.denom)
+}
+
+private func s10PresenterThreadCPUTimeNs() -> UInt64 {
+    var value = timespec()
+    guard clock_gettime(CLOCK_THREAD_CPUTIME_ID, &value) == 0 else { return 0 }
+    return UInt64(value.tv_sec) &* 1_000_000_000 &+ UInt64(value.tv_nsec)
 }

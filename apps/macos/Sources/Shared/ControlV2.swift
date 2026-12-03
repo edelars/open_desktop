@@ -43,6 +43,7 @@ public enum ControlV2Kind: UInt16 {
     case shutdown = 10
     case query = 11
     case setClipboard = 12
+    case cancelFileTransfer = 13
     case suspend = 40
     case save = 41
     case checkpoint = 42
@@ -53,12 +54,14 @@ public enum ControlV2Kind: UInt16 {
     case progress = 67
     case stats = 68
     case clipboardChanged = 69
+    case agentCapabilities = 70
+    case fileTransferStatus = 71
     case error = 255
 
     /// True for kinds sent by the controlling process (to the VMHost).
     public var isRequest: Bool {
         switch self {
-        case .ready, .ack, .state, .stateChanged, .progress, .stats, .clipboardChanged, .error: return false
+        case .ready, .ack, .state, .stateChanged, .progress, .stats, .clipboardChanged, .agentCapabilities, .fileTransferStatus, .error: return false
         default: return true
         }
     }
@@ -68,10 +71,13 @@ public enum ControlV2Kind: UInt16 {
     func acceptsPayloadLength(_ length: Int) -> Bool {
         switch self {
         case .hello, .query, .suspend, .save, .checkpoint, .restore: return length == 0
-        case .ready, .attachResource, .start, .pause, .resume, .stop, .shutdown: return length == 8
+        case .ready, .attachResource, .start, .pause, .resume, .stop, .shutdown, .cancelFileTransfer: return length == 8
         case .configure: return length == ControlV2.configurePayloadLength
         case .prepareDisk: return length >= 16 && length <= 16 + ControlV2.maxDiskNameLength
-        case .setClipboard, .clipboardChanged: return length <= ControlV2.maxPayloadLength
+        case .setClipboard: return length >= 8 && length <= ControlV2.maxPayloadLength
+        case .clipboardChanged: return length >= 8 && length <= 60_008
+        case .agentCapabilities: return length == 8
+        case .fileTransferStatus: return (28...283).contains(length)
         case .ack, .state, .stateChanged: return length == 12
         case .progress: return length == 24
         case .stats: return length == 32
@@ -126,6 +132,8 @@ public enum ControlV2ErrorCode: UInt32, CaseIterable {
     case requestIDStale = 23
     case ioError = 24
     case hostFailure = 25
+    /// S11-22: the guest agent refused `SHUTDOWN` (`SHUTDOWN_ACK` status 1, 2, 4, or an agent `ERROR`); state `running`.
+    case shutdownRefused = 26
 }
 
 /// Roles of `ATTACH_RESOURCE` (section 8).
@@ -183,6 +191,49 @@ public struct ControlV2ValueError: Error, Equatable {
         self.aux0 = aux0
         self.aux1 = aux1
         self.detail = detail
+    }
+}
+
+/// Payload of SET_CLIPBOARD and CLIPBOARD_CHANGED (CONTROL_PROTOCOL_V2 §6.9), matching guest agent v1 §5.5.
+public struct ControlV2Clipboard: Equatable {
+    public static let maxTextBytes = 60_000
+    public var generation: UInt32
+    public var text: [UInt8]
+
+    public init(generation: UInt32, text: [UInt8]) {
+        self.generation = generation
+        self.text = text
+    }
+
+    public func encoded() -> [UInt8] {
+        var bytes: [UInt8] = []
+        bytes.putLE(generation)
+        bytes.putLE(UInt32(text.count))
+        bytes.append(contentsOf: text)
+        return bytes
+    }
+
+    /// A short/inconsistent payload is a structural frame violation; bounded text and scalar validity are request value checks.
+    public static func parse(_ payload: [UInt8]) throws -> ControlV2Clipboard {
+        guard payload.count >= 8 else {
+            throw ControlV2FatalError.badPayloadLength(kind: ControlV2Kind.setClipboard.rawValue, length: UInt32(payload.count))
+        }
+        let length = Int(payload.readLE(UInt32.self, at: 4))
+        guard payload.count == 8 + length else {
+            throw ControlV2FatalError.structure("clipboard text_len does not match payload length")
+        }
+        return ControlV2Clipboard(generation: payload.readLE(UInt32.self, at: 0), text: Array(payload[8...]))
+    }
+
+    public func validate() -> ControlV2ValueError? {
+        guard generation != 0 else { return ControlV2ValueError(.invalidArgument, aux0: 0, detail: "clipboard generation") }
+        guard text.count <= Self.maxTextBytes else {
+            return ControlV2ValueError(.invalidArgument, aux0: 4, detail: "clipboard text exceeds 60000 bytes")
+        }
+        guard !text.contains(0), String(bytes: text, encoding: .utf8) != nil else {
+            return ControlV2ValueError(.invalidArgument, aux0: 8, detail: "clipboard text must be UTF-8 without NUL")
+        }
+        return nil
     }
 }
 
@@ -389,6 +440,11 @@ public enum ControlV2Names {
 // MARK: CONFIGURE (section 6.1)
 
 public struct ControlV2Configure: Equatable {
+    /// Explicit S10-16 test-only VMHost fixture profile. Never offered by the app picker.
+    public static let stage10FirmwareOwnerTestProfile: UInt32 = 16
+    /// Explicit S11-23 VMHost CLI fixture profile. Never offered by the app picker or accepted by default.
+    public static let stage11AgentProbeTestProfile: UInt32 = 32
+
     public struct Disk: Equatable {
         /// `1` image inside the bundle (by name), `2` image outside the bundle (descriptor, role `disk`).
         public var source: UInt8
@@ -559,14 +615,18 @@ public struct ControlV2Configure: Equatable {
 
     /// Values of section 6.1 in order of ascending payload offset; the first violation answers. nil = valid.
     /// `invalid_name` for a disk name, `invalid_config` for everything else; `aux0` is the payload offset of the field.
-    public func validate() -> ControlV2ValueError? {
+    public func validate(allowStage11AgentProbe: Bool = false) -> ControlV2ValueError? {
         func config(_ offset: Int, _ what: String) -> ControlV2ValueError {
             ControlV2ValueError(.invalidConfig, aux0: UInt64(offset), detail: what)
         }
-        guard machineProfile == 1 || machineProfile == 4 else { return config(0, "machine_profile") }
+        guard machineProfile == 1 || machineProfile == 4 || machineProfile == 8 ||
+                machineProfile == Self.stage10FirmwareOwnerTestProfile ||
+                (allowStage11AgentProbe && machineProfile == Self.stage11AgentProbeTestProfile) else {
+            return config(0, "machine_profile")
+        }
         guard (256...65_536).contains(memoryMiB) else { return config(4, "memory_mib") }
         guard (1...32).contains(vcpuCount), vcpuCount == 1 else { return config(8, "vcpu_count") }
-        let expectedScreens: UInt16 = machineProfile == 1 ? 1 : 2
+        let expectedScreens: UInt16 = machineProfile == 4 ? 2 : 1
         guard displayScreens == expectedScreens else { return config(10, "display_screens") }
         guard network <= 1 else { return config(12, "network") }
         guard audio <= 1 else { return config(13, "audio") }
@@ -588,11 +648,12 @@ public struct ControlV2Configure: Equatable {
                 return config(base + 4, "duplicate disk name")
             }
         }
+        var guestNameKeys = Set<[UInt8]>()
         for (index, folder) in sharedFolders.enumerated() {
             let base = Self.sharedFoldersOffset + index * Self.sharedFolderSlotLength
             guard folder.readOnly <= 1 else { return config(base, "shared folder read_only") }
             guard ControlV2Names.isValidGuestName(folder.guestName) else { return config(base + 4, "guest_name") }
-            for earlier in sharedFolders[..<index] where earlier.guestName == folder.guestName {
+            guard let key = GuestNameKeyV1.make(folder.guestName), guestNameKeys.insert(key).inserted else {
                 return config(base + 4, "duplicate guest_name")
             }
         }
@@ -606,6 +667,7 @@ public struct ControlV2Attach: Equatable {
     /// Raw role: values outside `ControlV2Role` are answered `invalid_resource`.
     public var role: UInt16
     public var index: UInt16
+    public var fileStatusEvents: Bool = false
 
     public init(role: UInt16, index: UInt16) {
         self.role = role
@@ -620,7 +682,7 @@ public struct ControlV2Attach: Equatable {
         var bytes: [UInt8] = []
         bytes.putLE(role)
         bytes.putLE(index)
-        bytes.putZeros(4)
+        bytes.putLE(UInt32(fileStatusEvents ? 1 : 0))
         return bytes
     }
 
@@ -628,8 +690,14 @@ public struct ControlV2Attach: Equatable {
         guard payload.count == 8 else {
             throw ControlV2FatalError.badPayloadLength(kind: ControlV2Kind.attachResource.rawValue, length: UInt32(payload.count))
         }
-        guard payload.isZero(4..<8) else { throw ControlV2FatalError.nonZeroReserved("ATTACH_RESOURCE") }
-        return ControlV2Attach(role: payload.readLE(UInt16.self, at: 0), index: payload.readLE(UInt16.self, at: 2))
+        let flags = payload.readLE(UInt32.self, at: 4)
+        let role = payload.readLE(UInt16.self, at: 0)
+        guard flags == 0 || (flags == 1 && role == ControlV2Role.dropFile.rawValue) else {
+            throw ControlV2FatalError.nonZeroReserved("ATTACH_RESOURCE")
+        }
+        var attach = ControlV2Attach(role: role, index: payload.readLE(UInt16.self, at: 2))
+        attach.fileStatusEvents = flags == 1
+        return attach
     }
 }
 
@@ -690,7 +758,8 @@ public enum ControlV2Request: Equatable {
     case stop(operationID: UInt64)
     case shutdown(operationID: UInt64)
     case query
-    case setClipboard([UInt8])
+    case setClipboard(ControlV2Clipboard)
+    case cancelFileTransfer(attachID: UInt32)
     /// `SUSPEND`, `SAVE`, `CHECKPOINT`, `RESTORE`: only the kind (40...43).
     case reservedStage9(ControlV2Kind)
 
@@ -707,6 +776,7 @@ public enum ControlV2Request: Equatable {
         case .shutdown: return .shutdown
         case .query: return .query
         case .setClipboard: return .setClipboard
+        case .cancelFileTransfer: return .cancelFileTransfer
         case .reservedStage9(let kind): return kind
         }
     }
@@ -722,7 +792,8 @@ public enum ControlV2Request: Equatable {
         case .pause(let reason), .resume(let reason):
             bytes.putLE(reason)
             bytes.putZeros(4)
-        case .setClipboard(let value): bytes = value
+        case .setClipboard(let value): bytes = value.encoded()
+        case .cancelFileTransfer(let id): bytes.putLE(id); bytes.putZeros(4)
         }
         return bytes
     }
@@ -747,7 +818,10 @@ public enum ControlV2Request: Equatable {
             let reason = payload.readLE(UInt32.self, at: 0)
             return frame.kind == .pause ? .pause(reason: reason) : .resume(reason: reason)
         case .query: return .query
-        case .setClipboard: return .setClipboard(payload)
+        case .setClipboard: return .setClipboard(try ControlV2Clipboard.parse(payload))
+        case .cancelFileTransfer:
+            guard payload.isZero(4..<8) else { throw ControlV2FatalError.nonZeroReserved("CANCEL_FILE_TRANSFER") }
+            return .cancelFileTransfer(attachID: payload.readLE(UInt32.self, at: 0))
         case .suspend, .save, .checkpoint, .restore: return .reservedStage9(frame.kind)
         default: throw ControlV2FatalError.wrongDirection(frame.kind.rawValue)
         }
@@ -855,6 +929,42 @@ public struct ControlV2ErrorReport: Equatable {
     }
 }
 
+public struct ControlV2FileTransferStatus: Equatable {
+    public var attachID: UInt32
+    public var status: UInt16
+    public var guestStatus: UInt16
+    public var completed: UInt64
+    public var total: UInt64
+    public var name: String
+
+    public init(attachID: UInt32, status: UInt16, guestStatus: UInt16 = 0,
+                completed: UInt64 = 0, total: UInt64 = 0, name: String = "") {
+        self.attachID = attachID; self.status = status; self.guestStatus = guestStatus
+        self.completed = completed; self.total = total; self.name = name
+    }
+
+    public var isTerminal: Bool { status >= 16 }
+    public var isValid: Bool {
+        guard attachID != 0, [1, 2, 3, 16, 17, 18, 19, 20, 21, 22].contains(status), completed <= total,
+              total <= 16 * 1024 * 1024 else { return false }
+        if status == 18 || status == 19 {
+            guard guestStatus != 0 else { return false }
+        } else if guestStatus != 0 { return false }
+        if status == 1 || status == 17 {
+            guard completed == 0 && total == 0 else { return false }
+        }
+        if status == 3 || status == 16 {
+            guard completed == total else { return false }
+        }
+        if status == 16 {
+            let bytes = Array(name.utf8)
+            guard (1...255).contains(bytes.count), name != ".", name != "..", name.last != ".", name.last != " " else { return false }
+            return name.unicodeScalars.allSatisfy { $0.value > 31 && $0.value != 127 && $0.value != 47 && $0.value != 92 && $0.value != 58 }
+        }
+        return name.isEmpty
+    }
+}
+
 public enum ControlV2Response: Equatable {
     case ready(profile: UInt32)
     case ack(ControlV2Ack)
@@ -862,8 +972,9 @@ public enum ControlV2Response: Equatable {
     case stateChanged(from: UInt32, to: UInt32, reason: UInt32)
     case progress(requestKind: UInt32, completed: UInt64, total: UInt64)
     case stats(ControlV2Stats)
-    /// Reserved until S11-24: the VMHost does not send it.
     case clipboardChanged([UInt8])
+    case agentCapabilities(UInt32)
+    case fileTransferStatus(ControlV2FileTransferStatus)
     case error(ControlV2ErrorReport)
 
     public var kind: ControlV2Kind {
@@ -875,6 +986,8 @@ public enum ControlV2Response: Equatable {
         case .progress: return .progress
         case .stats: return .stats
         case .clipboardChanged: return .clipboardChanged
+        case .agentCapabilities: return .agentCapabilities
+        case .fileTransferStatus: return .fileTransferStatus
         case .error: return .error
         }
     }
@@ -911,6 +1024,13 @@ public enum ControlV2Response: Equatable {
             bytes.putLE(value.rssBytes)
         case .clipboardChanged(let value):
             bytes = value
+        case .agentCapabilities(let enabledBits):
+            bytes.putLE(enabledBits)
+            bytes.putZeros(4)
+        case .fileTransferStatus(let value):
+            bytes.putLE(value.attachID); bytes.putLE(value.status); bytes.putLE(value.guestStatus)
+            bytes.putLE(value.completed); bytes.putLE(value.total)
+            bytes.putLE(UInt16(value.name.utf8.count)); bytes.putZeros(2); bytes += value.name.utf8
         case .error(let value):
             let detail = Array(value.detail.prefix(ControlV2.maxErrorDetailLength))
             bytes.putLE(value.code)
@@ -967,7 +1087,21 @@ public enum ControlV2Response: Equatable {
                                          framesPublished: payload.readLE(UInt64.self, at: 16),
                                          rssBytes: payload.readLE(UInt64.self, at: 24)))
         case .clipboardChanged:
-            throw ControlV2FatalError.structure("CLIPBOARD_CHANGED before S11-24")
+            let clipboard = try ControlV2Clipboard.parse(payload)
+            guard clipboard.validate() == nil else { throw ControlV2FatalError.structure("invalid CLIPBOARD_CHANGED value") }
+            return .clipboardChanged(payload)
+        case .agentCapabilities:
+            guard payload.isZero(4..<8) else { throw ControlV2FatalError.nonZeroReserved("AGENT_CAPABILITIES") }
+            return .agentCapabilities(payload.readLE(UInt32.self, at: 0))
+        case .fileTransferStatus:
+            guard frame.requestID == 0, payload.isZero(26..<28) else { throw ControlV2FatalError.structure("FILE_TRANSFER_STATUS header") }
+            let length = Int(payload.readLE(UInt16.self, at: 24))
+            guard payload.count == 28 + length, let name = String(bytes: payload[28...], encoding: .utf8) else {
+                throw ControlV2FatalError.structure("FILE_TRANSFER_STATUS name")
+            }
+            let value = ControlV2FileTransferStatus(attachID: payload.readLE(UInt32.self, at: 0), status: payload.readLE(UInt16.self, at: 4), guestStatus: payload.readLE(UInt16.self, at: 6), completed: payload.readLE(UInt64.self, at: 8), total: payload.readLE(UInt64.self, at: 16), name: name)
+            guard value.isValid else { throw ControlV2FatalError.structure("FILE_TRANSFER_STATUS value") }
+            return .fileTransferStatus(value)
         case .error:
             let flags = payload.readLE(UInt16.self, at: 6)
             guard flags & ~(ControlV2ErrorReport.flagReplayed | ControlV2ErrorReport.flagFatal) == 0 else {

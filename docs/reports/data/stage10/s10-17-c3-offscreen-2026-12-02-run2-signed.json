@@ -1,0 +1,95 @@
+{
+  "bundle": {
+    "app_codesign": {
+      "CDHash": "9e027e9ef07f14dc0ebefe8f5d769db867743492",
+      "Identifier": "dev.opendesk.OpenDesktop",
+      "Signature": "adhoc",
+      "TeamIdentifier": "not set"
+    },
+    "app_executable": "/private/tmp/od-s1017-c3-offscreen/OpenDesktop.app/Contents/MacOS/OpenDesktop",
+    "app_sha256": "e2af3696f82f9eb0ce0d7c8f99a36f363197bb2625655a49c84f6940f35362eb",
+    "helper_codesign": {
+      "CDHash": "a970043a6070107f789efa545ba439c4dccabec6",
+      "Identifier": "od-vmhost-55554944350b87b511323867b49d3fe31c522cef",
+      "Signature": "adhoc",
+      "TeamIdentifier": "not set"
+    },
+    "helper_executable": "/private/tmp/od-s1017-c3-offscreen/OpenDesktop.app/Contents/Helpers/od-vmhost",
+    "helper_sha256": "e087f1287e8108fb55739f2a7b82d2b8ebb6e13581ed8b9b5994538cb71a24d7",
+    "path": "/private/tmp/od-s1017-c3-offscreen/OpenDesktop.app"
+  },
+  "command": [
+    "/opt/homebrew/opt/python@3.15/bin/python3.15",
+    "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/tests/system/iosurface_c3_offscreen_smoke.py",
+    "/private/tmp/od-s1017-c3-offscreen/OpenDesktop.app",
+    "/private/tmp/od-s1016-conin.odfw",
+    "--output",
+    "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage10/s10-17-c3-offscreen-2026-12-02-run2-signed.log",
+    "--metadata-output",
+    "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage10/s10-17-c3-offscreen-2026-12-02-run2-signed.json"
+  ],
+  "error_type": "RuntimeError",
+  "euid": 501,
+  "finished_at_utc": "2026-12-02T08:55:03.567800+00:00",
+  "fixture": {
+    "exists": true,
+    "path": "/private/tmp/od-s1016-conin.odfw",
+    "sha256": "9c995f17c017b24d2e30efc380311c36c239cb3c909ecaa14831d374120aaefb",
+    "size_bytes": 4194304
+  },
+  "metadata_path": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage10/s10-17-c3-offscreen-2026-12-02-run2-signed.json",
+  "mode_order": [
+    "invalid-image",
+    "normal",
+    "helper",
+    "broker",
+    "app",
+    "fresh"
+  ],
+  "modes": [
+    {
+      "cleanup": {
+        "app_child_reaped": true,
+        "app_final_process": null,
+        "app_pid_still_same_process": false,
+        "broker_final_process": null,
+        "broker_label_absent": true,
+        "broker_natural_absence": true,
+        "broker_pid_gone": true,
+        "broker_pid_still_same_process": false,
+        "completed": false,
+        "errors": [
+          {
+            "error_type": "RuntimeError",
+            "step": "snapshot_app_cleanup"
+          }
+        ],
+        "harness_killed_exact_app_pid": 80443,
+        "helper_final_process": null,
+        "helper_pid_gone": true,
+        "helper_pid_still_same_process": false,
+        "rescue_attempted": true
+      },
+      "command": [
+        "/private/tmp/od-s1017-c3-offscreen/OpenDesktop.app/Contents/MacOS/OpenDesktop",
+        "--iosurface-relay-smoke-gpu-offscreen",
+        "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage10/s10-17-c3-offscreen-2026-12-02-run2-signed.modes/missing.odfw"
+      ],
+      "error_type": "RuntimeError",
+      "finished_at_utc": "2026-12-02T08:55:03.567713+00:00",
+      "input_exists": false,
+      "input_image": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage10/s10-17-c3-offscreen-2026-12-02-run2-signed.modes/missing.odfw",
+      "mode": "invalid-image",
+      "raw_log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "signal_injection": null,
+      "started_at_utc": "2026-12-02T08:55:03.559322+00:00"
+    }
+  ],
+  "nice": 0,
+  "output": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage10/s10-17-c3-offscreen-2026-12-02-run2-signed.log",
+  "output_sha256": "0449702f59ce905cc1a9f33af11f2a30e1352e3436d1d850d8faad51583860ec",
+  "schema": "open-desktop.s10-17-c3-offscreen-matrix.v1",
+  "started_at_utc": "2026-12-02T08:55:03.534277+00:00",
+  "status": "fail",
+  "uid": 501
+}

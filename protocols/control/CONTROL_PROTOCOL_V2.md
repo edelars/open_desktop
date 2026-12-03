@@ -1,12 +1,14 @@
 # Control Protocol v2: жизненный цикл VM
 
-Статус: **написан в задаче S11-03 [плана этапа 11](../../docs/plans/STAGE_11.md), ожидает архитектурного ревью, не принят**. Это спецификация, а не реализация: кодека (`ControlV2.swift`), режима VMHost `--control-v2`, клиента приложения и CLI в коде нет, документ не запускался и не проверялся испытаниями. Пока документ не принят, числа и коды в нём правятся свободно; после принятия любое изменение wire format — явное решение о новой версии протокола, как и для [control v1](CONTROL_PROTOCOL_V1.md) («Changing peer-visible lifecycle or encoding requires an explicit protocol-version decision»). Слова MUST, MUST NOT и MAY выражают требования протокола.
+Статус: **нормативный контракт S11-03 принят после независимого архитектурного ревью 2026-11-27** ([план этапа 11](../../docs/plans/STAGE_11.md)). Это принятие не распространяется на runtime/implementation verification: кодек, VMHost-режим `--control-v2`, клиент приложения и CLI реализованы частично; наличие кода и smoke не подтверждает все свойства протокола. Реализация и runtime-проверки остаются в S11-04 и открытых границах §13. Любое изменение wire format требует явного решения о версии протокола, как и для [control v1](CONTROL_PROTOCOL_V1.md) («Changing peer-visible lifecycle or encoding requires an explicit protocol-version decision»). Слова MUST, MUST NOT и MAY выражают требования протокола.
 
 Связанные документы: [control v1](CONTROL_PROTOCOL_V1.md) (не меняется), [транспорт кадров v1](FRAME_TRANSPORT_V1.md), [состояние VM и операции](../../docs/specs/VM_STATE.md#3-операции-и-состояния-s9-02), [контракт bundle](../../docs/specs/VM_BUNDLE.md), [ADR-0006](../../docs/decisions/ADR-0006-desktop-app-shell.md), [архитектура §3, §4, §6](../../docs/ARCHITECTURE.md), [ISSUE-055](../../docs/KNOWN_ISSUES.md#issue-055-s9-host-durability-guarantee-unconfirmed), [display ABI](../../include/open_desktop/display_abi_v1.h), [план этапа 11](../../docs/plans/STAGE_11.md).
 
+**Расширение S11-25 (2026-12-02).** [ADR-0029](../../docs/decisions/ADR-0029-file-transfer-control-events.md) явно сохраняет номер версии `2` для opt-in результата/прогресса/отмены `drop_file` (§8.1–8.3). Совместимость односторонняя: прежний клиент с нулевым полем options работает с новым VMHost без новых файловых событий. Новый клиент, использующий расширение, требует парный новый VMHost из того же bundle; с прежним VMHost совместимость не обещана, negotiation и автоматического downgrade нет. Это решение о версии не является приёмкой runtime S11-25.
+
 **Пометка источника.** Всё, что в таблицах помечено «предложение / решение без источника», не следует из принятых документов репозитория и не получено замером: это решение этого документа, которое ревью вправе изменить. «Источник» с названием документа означает, что значение или правило взято оттуда (сами эти документы тоже могут быть не приняты — см. их статус).
 
-**Область.** Документ задаёт wire format, состояния, переходы, коды ошибок, события и лимиты управления одной машиной между управляющим процессом (приложение или CLI) и VMHost. Он **не** описывает: формат диска, образов и снимков ([STORAGE_FORMAT.md](../../docs/specs/STORAGE_FORMAT.md)); гостевую ОС и гостевого агента; конфигурацию на диске (`config.plist`, [VM_BUNDLE.md](../../docs/specs/VM_BUNDLE.md)); передачу пикселей, звука, сетевых пакетов и содержимого файлов (пиксели идут по [FRAME_TRANSPORT_V1.md](FRAME_TRANSPORT_V1.md), файлы — только как открытые дескрипторы в `ATTACH_RESOURCE`); `suspend`, `save`, `checkpoint`, `restore` (этап 9). Каждое утверждение о машинах в этом документе относится к **test-only профилям без гостя** (профили 1 и 4 [display ABI](../../include/open_desktop/display_abi_v1.h): нет гостевого кода, нет дисков, доступных гостю, нет persistent root) и не является утверждением о продуктовой VM.
+**Область.** Документ задаёт wire format, состояния, переходы, коды ошибок, события и лимиты управления одной машиной между управляющим процессом (приложение или CLI) и VMHost. Он **не** описывает: формат диска, образов и снимков ([STORAGE_FORMAT.md](../../docs/specs/STORAGE_FORMAT.md)); гостевую ОС и гостевого агента; конфигурацию на диске (`config.plist`, [VM_BUNDLE.md](../../docs/specs/VM_BUNDLE.md)); передачу пикселей, звука, сетевых пакетов и содержимого файлов (пиксели идут по [FRAME_TRANSPORT_V1.md](FRAME_TRANSPORT_V1.md), файлы — только как открытые дескрипторы в `ATTACH_RESOURCE`); `suspend`, `save`, `checkpoint`, `restore` (этап 9). Каждое утверждение о машинах в этом документе относится к **test-only профилям без поддерживаемой гостевой ОС** (включая профили 1, 4, 8, 16 и CLI-only 32: нет дисков, доступных гостевой ОС, и нет persistent root) и не является утверждением о продуктовой VM.
 
 ## 1. Транспорт и дескрипторы запуска
 
@@ -19,6 +21,8 @@
 | 3 | `--socket-fd 3` | control | **этот документ**. Единственное место, где дескрипторы файлов принимаются от управляющего процесса, — сообщение `ATTACH_RESOURCE` (раздел 8) |
 | 4 | `--input-fd 4` | ввод | [INPUT_TRANSPORT_V1.md](INPUT_TRANSPORT_V1.md); не меняется |
 | 5 | `--display-fd 5` (новый номер) | кадры | [FRAME_TRANSPORT_V1.md](FRAME_TRANSPORT_V1.md); его `ANNOUNCE` с `SCM_RIGHTS` — часть того протокола, а не control v2 |
+
+Каждый переданный VMHost дескриптор control, input или display MUST быть открытым концом подключённого `AF_UNIX`, `SOCK_STREAM` socketpair. VMHost проверяет тип и локальную/удалённую семьи сокета до изменения флагов дескрипторов; обычный файл, pipe, datagram socket и неподключённый stream не являются допустимым каналом.
 
 Путь bundle передаётся аргументом `--bundle PATH` ([VM_BUNDLE §7](../../docs/specs/VM_BUNDLE.md#7-что-получает-vmhost)). Соотношение во времени между событием `running` на дескрипторе 3 и первым `ANNOUNCE`/`MODE` на дескрипторе 5 этим документом **не определено** (раздел 13, п. 11): это два независимых потока без общего порядка.
 
@@ -61,7 +65,8 @@ Kind — значение из таблицы; остальные значени
 | 9 | `STOP` | 8 | Остановить машину; VMHost завершается |
 | 10 | `SHUTDOWN` | 8 | Запрос выключения гостя через агента |
 | 11 | `QUERY` | 0 | Запрос состояния |
-| 12 | `SET_CLIPBOARD` | 0–65520 | Резерв до S11-24: payload непрозрачен, формат задаёт S11-24 |
+| 12 | `SET_CLIPBOARD` | 8–65520 | Текст в буфер машины, только при `clipboard_sync=1` и живом агенте с `CLIPBOARD`; формат ниже |
+| 13 | `CANCEL_FILE_TRANSFER` | 8 | Отменить opted-in передачу по исходному Request ID `ATTACH_RESOURCE` (§8.2) |
 | 40 | `SUSPEND` | 0 | Зарезервирован: ответ `unsupported` (этап 9) |
 | 41 | `SAVE` | 0 | То же |
 | 42 | `CHECKPOINT` | 0 | То же |
@@ -77,7 +82,9 @@ Kind — значение из таблицы; остальные значени
 | 66 | `STATE_CHANGED` | 12 | Событие: переход состояния (раздел 6.4) |
 | 67 | `PROGRESS` | 24 | Событие: прогресс `PREPARE_DISK` (раздел 6.5) |
 | 68 | `STATS` | 32 | Событие: агрегированная статистика, не чаще 1 Гц (раздел 6.6) |
-| 69 | `CLIPBOARD_CHANGED` | 0–65520 | Резерв до S11-24; VMHost до S11-24 не отправляет, получение — нарушение протокола |
+| 69 | `CLIPBOARD_CHANGED` | 8–60008 | Событие нового текста от гостя, Request ID `0`; формат ниже |
+| 70 | `AGENT_CAPABILITIES` | 8 | Snapshot разрешённых возможностей агента, Request ID `0`; initial snapshot и событие при изменении |
+| 71 | `FILE_TRANSFER_STATUS` | 28 + `name_len` (не более 283) | Opt-in прогресс или терминальный результат `drop_file`, Request ID `0` (§8.1) |
 | 255 | `ERROR` | 32 + `detail_length` | Терминальный ответ-отказ или событие-сбой (раздел 6.7) |
 
 Нумерация kind принадлежит v2: совпадение значений `1` и `2` с v1 не делает кадры взаимозаменяемыми; версию определяет заголовок, а режим — запуск.
@@ -89,10 +96,15 @@ Kind — значение из таблицы; остальные значени
 1. Управляющий процесс MUST отправить `HELLO` (Request ID `0`, payload пуст) и ждать `READY`; до `READY` другие кадры не отправляются.
 2. VMHost берёт `lock` bundle при **запуске процесса**, до `HELLO` ([VM_BUNDLE §2.1](../../docs/specs/VM_BUNDLE.md#21-lock)). Он читает `HELLO` независимо от исхода захвата. Если захват удался и аргументы корректны — VMHost отвечает `READY` один раз. Если аргументы или дескрипторы запуска некорректны — кадров нет, статус 2 (раздел 12.3). Если аргументы корректны, но захват не удался:
    - пришёл корректный `HELLO` — VMHost отвечает **вместо `READY`** кадром `ERROR` (Request ID `0`, `failed_kind = 0` — «до старта машины, не вызван запросом» (предложение / решение без источника), флаг fatal, код `busy`, `lock_changed`, `lock_invalid` или `io_error` по таблице исходов [VM_BUNDLE §2.1](../../docs/specs/VM_BUNDLE.md#21-lock)), закрывает соединение и завершается со статусом 3. Это решение этого документа: оно сохраняет правило «первый кадр — `HELLO`» и даёт `busy` вместо тихого `EOF`;
-   - вместо `HELLO` пришёл мусор (или любой иной первый кадр, нарушающий структуру или порядок раздела 11) — это фатальная ошибка протокола: закрытие без ответа и статус **4**, а не 3. Обоснование по правилам статусов раздела 12.3: статус 3 означает «запуск отвергнут после `HELLO`», то есть после корректного первого кадра; без корректного `HELLO` отказа сообщить не в чем, а причина провала `lock` управляющему процессу не передаётся (он видит EOF и статус 4). Решение этого документа.
+   - вместо `HELLO` пришёл мусор или иной некорректный первый кадр — закрывает соединение без ответа и завершается со статусом 4, поскольку причина отказа `lock` не может быть сообщена.
+
+   Для `--agent-test-inject` VMHost проверяет открытый `SOCK_STREAM` и доступность флагов дескриптора до `HELLO` без их изменения. После корректного `HELLO`, но до `READY`, если `lock` захвачен, VMHost подготавливает сокет и вызывает `od_agent_channel_test_create_v1`. Если `lock` не захвачен, его ошибка имеет приоритет и канал не создаётся.
+   - подтверждённый отказ системного вызова подготовки канала, для которого известны `errno` и безопасная очистка, даёт фатальный `ERROR io_error` (Request ID `0`, `failed_kind = 0`, состояние `stopped`, `aux0 = errno`), закрытие соединения и статус 3. `READY` и `STATE_CHANGED` не отправляются;
+   - неожиданный статус ABI, `INTERNAL_ERROR` либо `OK` с нулевым handle означает сбой хоста: `STATE_CHANGED(stopped → failed, host_failure, ID 0)`, затем фатальный `ERROR host_failure` (ID `0`, `failed_kind = 0`, состояние `failed`), закрытие и статус 6. ABI-статус не интерпретируется как `errno`;
+   - пока первый кадр не принят как корректный `HELLO` (kind, payload и Request ID `0`), VMHost не меняет флаги test-сокета и не вызывает ABI создания канала.
 3. `READY` — 8 байт: `u32 profile` в смещении 0 равен `2`, `u32 reserved` в смещении 4 равен `0`. `profile = 2` означает ровно этот документ (профиль жизненного цикла VM, test-only профили машины); это не версия ABI и не маска возможностей. Любое другое значение — нарушение протокола.
 4. Повторный `HELLO`, запрос до `HELLO`, `READY` не в той стороне или повторный `READY` — фатальные ошибки протокола.
-5. После `READY` машина в состоянии `stopped`, не сконфигурирована (раздел 7).
+5. После `READY` машина в состоянии `stopped`, не сконфигурирована (раздел 7). Успешное создание test-only канала — часть запуска до `READY`.
 
 ## 5. Request ID и operation ID
 
@@ -106,12 +118,12 @@ Kind — значение из таблицы; остальные значени
   - совпал по ID, но kind другой — `ERROR request_id_conflict`;
   - в кольце нет (старше 64 запросов) — `ERROR request_id_stale`.
   Повтор не меняет `H` и состояние. Повторный `ATTACH_RESOURCE` MUST нести ровно один дескриптор (иначе фатальная ошибка по разделу 8); VMHost закрывает его и не использует.
-- **Запросов в полёте не больше одного** (предложение / решение без источника): запрос в полёте — принятый запрос, на который ещё не отправлен терминальный ответ. Пока он в полёте, VMHost продолжает читать сокет; повтор запроса в полёте получает `in_progress`, `QUERY` получает `STATE` немедленно, любой другой новый запрос — `ERROR operation_in_progress`. Запрос в полёте не блокирует цикл исполнения VMHost.
+- В полёте может быть не более одного запроса кроме `QUERY`; `QUERY` допускается параллельно с ним и с другими `QUERY` и получает `STATE` немедленно. Для каждого запроса в полёте повтор того же ID/kind получает `ACK in_progress`; любой другой новый не-`QUERY` запрос, пока уже есть не-`QUERY` запрос в полёте, получает `ERROR operation_in_progress`. VMHost продолжает читать сокет; запрос в полёте не блокирует цикл исполнения. Это соответствует текущему контракту `ControlV2ClientCore` (S11-06), не вводит лимит времени ответа.
 - Каждый запрос после `HELLO` получает **ровно один терминальный кадр**: `ACK` с кодом `ok`, `STATE` (только для `QUERY`) или `ERROR` (не фатальный). Исключения: раздел 11 (фатальные ошибки и закрытие соединения без ответа); раздел 7 (`exited`, `failed`; `SHUTDOWN` в полёте, прерванный `STOP`, ответа не получает); `ACK` с кодом `in_progress` — он **не терминальный** и не засчитывается как ответ: это ответ на повтор запроса в полёте, а терминальный ответ на тот же Request ID приходит позже (раздел 6.2).
 
-**Кадры VMHost и Request ID:** `ACK`, `STATE`, `PROGRESS`, `ERROR` повторяют ID запроса; `STATE_CHANGED`, вызванный запросом, повторяет его ID, а не вызванный (например, сбой) — `0`; `STATS` и `CLIPBOARD_CHANGED` — `0`; `ERROR` вне запроса (фатальный сбой хоста) — `0`. Событие `STATE_CHANGED`, вызванное запросом, MUST быть отправлено **раньше** терминального ответа на этот запрос.
+**Кадры VMHost и Request ID:** `ACK`, `STATE`, `PROGRESS`, `ERROR` повторяют ID запроса; `STATE_CHANGED`, вызванный запросом, повторяет его ID, а не вызванный (например, сбой) — `0`; `STATS`, `CLIPBOARD_CHANGED`, `AGENT_CAPABILITIES` и `FILE_TRANSFER_STATUS` — `0`; `ERROR` вне запроса (фатальный сбой хоста) — `0`. Событие `STATE_CHANGED`, вызванное запросом, MUST быть отправлено **раньше** терминального ответа на этот запрос. Файловое событие коррелируется через исходный attach ID в payload и не является вторым терминальным ответом на запрос; завершённый `ACK` attach освобождает request-in-flight независимо от передачи. Повтор attach воспроизводит только его ответ, не создаёт передачу или повтор событий.
 
-**Operation ID** — отдельное поле `u64` (0 = отсутствует) в payload **только** запросов `START`, `STOP`, `SHUTDOWN` (смещение 0). Это единственные запросы v2, которым по [VM_STATE §3.2](../../docs/specs/VM_STATE.md#32-operation-id) нужен durable operation record; у `PAUSE`/`RESUME` operation ID нет, у `PREPARE_DISK` и `CONFIGURE` — тоже (операции над bundle до появления identity VM, [VM_BUNDLE §6](../../docs/specs/VM_BUNDLE.md#6-durability)). Ненулевой operation ID до закрытия S9-06 — `ERROR unsupported_durability` (порядок среди проверок — раздел 7.2). Request ID и operation ID не заменяют друг друга и не сравниваются.
+**Operation ID** — отдельное поле `u64` (0 = отсутствует) в payload **только** запросов `START`, `STOP`, `SHUTDOWN` (смещение 0). Это единственные запросы v2, которым по [VM_STATE §3.2](../../docs/specs/VM_STATE.md#32-operation-id) нужен durable operation record; у `PAUSE`/`RESUME` operation ID нет, у `PREPARE_DISK` и `CONFIGURE` — тоже (операции над bundle до появления identity VM, [VM_BUNDLE §6](../../docs/specs/VM_BUNDLE.md#6-durability)). Ненулевой operation ID — `ERROR unsupported_durability`, пока у VMHost нет durable operation record: S9-06 закрыта 2026-11-18 в суженном объёме v1 (durable только данные файла) и записи операций не дала (порядок среди проверок — раздел 7.2). Request ID и operation ID не заменяют друг друга и не сравниваются.
 
 ## 6. Payload
 
@@ -121,10 +133,10 @@ Kind — значение из таблицы; остальные значени
 
 | Смещение | Байт | Поле | Значения |
 |---:|---:|---|---|
-| 0 | 4 | `machine_profile` | `1` — `display-test-pattern`, `4` — `display-two-screens-test` (номера профилей [display ABI](../../include/open_desktop/display_abi_v1.h); оба test-only, без гостя). Профиль 2 (probe) добавляется только после принятия S10-08/S10-09 |
+| 0 | 4 | `machine_profile` | `1` — `display-test-pattern`, `4` — `display-two-screens-test`, `8` — `display-agent-session-test` (профили [display ABI](../../include/open_desktop/display_abi_v1.h); test-only); `16` — `firmware-owner-test` (ControlV2/VMHost CLI-only test fixture; не является выбором приложения и доступен только при opt-in `--firmware-owner-test-image PATH`). Profile 16 требует один экран, `--display-fd`, `--input-fd` и `--input-version 2`; он соединяет один firmware owner с ODFT кадрами и ODIT v2 host input, но не доказывает guest HID delivery. `32` — `stage11-agent-probe-test` (VMHost CLI-only test fixture; разрешён только при opt-in `--stage11-agent-probe-test`, не выбирается приложением, не совмещается с `--agent-test-inject`, не требует display/input fd); он запускает ODFWIMG1 fixture с COM2 PIO через guest CPU и production `AgentService`. Profile 32 не доказывает гостевую ОС, её shutdown или изменение системного времени. Профиль 8 включает session-owned COM2, но его probe не подтверждает guest PIO или agent HELLO. Профиль 2 (probe) не используется через CONFIGURE |
 | 4 | 4 | `memory_mib` | 256–65536 |
-| 8 | 2 | `vcpu_count` | 1–32; для профилей `1` и `4` ровно `1` |
-| 10 | 2 | `display_screens` | 1–2; для профиля `1` — `1`, для профиля `4` — `2` |
+| 8 | 2 | `vcpu_count` | 1–32; для тестовых профилей `1`, `4`, `8`, `16` и `32` ровно `1` |
+| 10 | 2 | `display_screens` | 1–2; для профилей `1`, `8`, `16` и `32` — `1`, для профиля `4` — `2` |
 | 12 | 1 | `network` | `0` — `none`, `1` — `nat` |
 | 13 | 1 | `audio` | `0` или `1` |
 | 14 | 1 | `clipboard_sync` | `0` или `1` |
@@ -156,7 +168,11 @@ Kind — значение из таблицы; остальные значени
 | 0 | 1 | `read_only` | `0` или `1` |
 | 1 | 1 | `guest_name_len` | 1–64 |
 | 2 | 2 | reserved | MUST быть `0` |
-| 4 | 64 | `guest_name` | `guest_name_len` байт UTF-8, без `/`, `\`, `:`, NUL и управляющих символов, уникально среди слотов (байтовое сравнение); остаток MUST быть нулевым |
+| 4 | 64 | `guest_name` | `guest_name_len` байт UTF-8, без `/`, `\`, `:`, NUL и управляющих символов; уникально по `GuestNameKeyV1`; остаток MUST быть нулевым |
+
+**Нормативное правило `guest_name` (2026-11-28).** Для сравнения имён вычисляется `GuestNameKeyV1 = UTF8(NFD17(full-default-casefold17(NFD17(strictUTF8(raw)))))`. `NFD17` и full default case folding используют Unicode 17.0.0, Unicode Standard §3.13, D145; реализация на utf8proc 2.11.3 выполняет два прохода с явными длинами: `STABLE|DECOMPOSE`, затем `STABLE|DECOMPOSE|CASEFOLD`. Правило не обрезает пробелы, не применяет NFKC, не удаляет диакритические знаки или default-ignorable code points и не зависит от locale. Невалидный UTF-8 или NUL не дают ключ. Результат может быть длиннее исходного поля (в том числе длиннее 64 байт); усекать ключ запрещено. Исходные байты сохраняются без преобразования; wire layout и schema не меняются.
+
+В `CONFIGURE` повтор ключа более раннего слота — `ERROR invalid_config` с `aux0`, указывающим на поле `guest_name` второго совпавшего слота; состояние машины не меняется, соединение остаётся открытым. Например, коллизии: `Data`/`data`, `é`/`U+0065 U+0301`, `Straße`/`STRASSE`, `Σ`/`σ`/`ς`; `I`/`ı` и `Ａ`/`A` ключи не разделяют.
 
 Корень общей папки — дескриптор `ATTACH_RESOURCE` (роль `shared_folder_root`, индекс слота).
 
@@ -185,7 +201,7 @@ Kind — значение из таблицы; остальные значени
 
 ### 6.4. `STATE_CHANGED` (12 байт)
 
-`u32 from`, `u32 to` (значения состояний раздела 7.1), `u32 reason`: `1` — `user` (запрос управляющего процесса), `2` — `system_sleep`, `3` — `system_wake`, `4` — `guest_shutdown`, `5` — `host_failure`, `6` — `disk_space`. Допустимы только переходы раздела 7.2. При остановке по `STOP` из `running`/`paused` порядок кадров: `STATE_CHANGED → stopped`, `ACK`, затем закрытие соединения. При `STOP` из `stopped` перехода нет (`stopped → stopped` не входит в переходы раздела 7.2): `STATE_CHANGED` **не отправляется**, VMHost отвечает `ACK ok` и закрывает соединение (раздел 7.2, пояснение 1; расхождение с планом — раздел 13, п. 19). Значения `reason` у `STATE_CHANGED` из этой таблицы, в частности `6` — `disk_space` (раздел 6.8). Источник набора причин: план S11-03 п. 2 (`reason` у `STATE_CHANGED`; `user` и `system_wake` у `RESUME`); остальные значения — предложение / решение без источника.
+`u32 from`, `u32 to` (значения состояний раздела 7.1), `u32 reason`: `1` — `user` (запрос управляющего процесса), `2` — `system_sleep`, `3` — `system_wake`, `4` — `guest_shutdown`, `5` — `host_failure`, `6` — `disk_space`. Допустимы только переходы раздела 7.2. При остановке по `STOP` из `running`/`paused` порядок кадров: `STATE_CHANGED → stopped`, `ACK`, затем закрытие соединения. При `STOP` из `stopped` перехода нет (`stopped → stopped` не входит в переходы раздела 7.2): `STATE_CHANGED` **не отправляется**, VMHost отвечает `ACK ok` и закрывает соединение (раздел 7.2, пояснение 1). Значения `reason` у `STATE_CHANGED` из этой таблицы, в частности `6` — `disk_space` (раздел 6.8). Источник набора причин: план S11-03 п. 2 (`reason` у `STATE_CHANGED`; `user` и `system_wake` у `RESUME`); остальные значения — предложение / решение без источника.
 
 ### 6.5. `PROGRESS` (24 байта)
 
@@ -229,7 +245,28 @@ VMHost отправляет `STATS` только в состояниях `runnin
 | `RESUME` | 0 | 4 | `reason` | `1` — `user`, `3` — `system_wake` |
 | `RESUME` | 4 | 4 | reserved | MUST быть `0` |
 
-Другое значение `reason` при корректной структуре — `ERROR invalid_argument` (`aux0` = `0`), состояние не меняется. `reason` из `PAUSE`/`RESUME` попадает в `STATE_CHANGED`. Значение `system_sleep` у `PAUSE` — предложение под S11-12: в плане `reason` задан только для `RESUME`. Значение `disk_space` (`6`, общая нумерация с `STATE_CHANGED.reason`) — предложение: `PAUSE` по нехватке места на томе bundle; его использует S11-12 п. 3 (раздел 13, п. 21). Для `RESUME` значения `disk_space` нет: возобновление после освобождения места — `user`.
+Другое значение `reason` при корректной структуре — `ERROR invalid_argument` (`aux0` = `0`), состояние не меняется. `reason` из `PAUSE`/`RESUME` попадает в `STATE_CHANGED`. Допустимые значения соответствуют текущему клиентскому enum `ControlV2Reason`: `PAUSE` — `user`, `system_sleep`, `disk_space`; `RESUME` — `user`, `system_wake`. `disk_space` означает паузу по нехватке места; возобновление после освобождения места передаёт `user`.
+
+### 6.9. `SET_CLIPBOARD` и `CLIPBOARD_CHANGED`
+
+Оба payload имеют layout guest agent v1 §5.5: `u32 generation` (LE, `>=1`), `u32 text_len` (LE), затем ровно `text_len` байт UTF-8 без NUL. Поля идут без padding. Каждое направление ведёт независимую последовательность `generation`, начиная с 1; поколения не сравниваются между направлениями. `SET_CLIPBOARD` допускает кадр до общего frame cap 65 520 байт, чтобы корректно сформированный текст больше 60 000 байт получил nonfatal `ERROR invalid_argument` (`aux0=4`). Семантический лимит текста — 60 000 байт; максимальный валидный payload и размер события `CLIPBOARD_CHANGED` — 60 008 байт.
+
+Если payload короче 8 байт или `text_len` не равен `payload_length - 8`, это фатальная структурная ошибка кадра. `generation=0`, превышение текстового лимита, невалидный UTF-8 и NUL — nonfatal `ERROR invalid_argument`: `aux0=0` для нулевого generation, `4` для размера, `8` для текста. `SET_CLIPBOARD` требует состояние `running`, конфигурацию `clipboard_sync=1` и живого агента с объявленной host-enabled возможностью `CLIPBOARD`; соответственно отказывает `invalid_state`, `operation_in_progress`, `unsupported` (выключенная настройка) или `unsupported_no_agent` (нет подходящего агента). На текущем test-only VMHost это поле допускается только с подключённым `--agent-test-inject` на профиле 1 или 4. Agent `CAPABILITIES.enabled_bits` включает `CLIPBOARD` только при `clipboard_sync=1`.
+
+Успешный `ACK` kind 12 означает, что VMHost принял значение в ограниченную очередь с coalescing последнего значения; он **не подтверждает**, что гость записал текст. В каждом направлении одновременно не более одного `CLIPBOARD_SET` без ACK; пока ACK ожидается, последнее новое значение заменяет предыдущее ожидающее. `CLIPBOARD_ACK status`, timeout и число подавленных повторов доступны только в агрегированных счётчиках VMHost; текст не журналируется.
+
+`CLIPBOARD_CHANGED` — событие VMHost → управляющий процесс с `request_id=0`. VMHost отправляет его только после валидного гостевого `CLIPBOARD_SET` и `CLIPBOARD_ACK status=0`; повтор уже принятого текста и эхо host-origin текста не публикуются независимо от generation, который каждый отправитель ведёт отдельно. По [AGENT_PROTOCOL_V1 §3](../guest/AGENT_PROTOCOL_V1.md#3-seq-запросы-и-повторы) VMHost хранит только последний обработанный guest `CLIPBOARD_SET` sequence и его точный ответ (`CLIPBOARD_ACK` либо `ERROR`): повтор того же sequence повторяет ответ, но не меняет буфер и не выпускает новое событие. Новый `HELLO` сбрасывает этот replay cache вместе с clipboard session state. Управляющий процесс применяет событие к системному буферу только при opt-in для этой машины и когда её окно является активным; последующий host polling подавляет то же применённое значение. `changeCount` служит только для обнаружения изменения pasteboard и не является основанием для подавления эха.
+
+### 6.10. `AGENT_CAPABILITIES`
+
+VMHost отправляет initial snapshot с `request_id=0` после перехода машины в `running` или `paused`, а затем всякий раз, когда разрешённые возможности агента изменяются во время живой сессии, включая потерю или закрытие канала. Snapshot допускает `enabled_bits=0`, в том числе пока guest agent ещё не выполнил HELLO; это позволяет управляющему процессу не опрашивать pasteboard без объявленной возможности. При `STOP`, shutdown-to-stopped и EOF отдельное событие не вставляется в terminal sequence; управляющий процесс сбрасывает capabilities по `STATE_CHANGED -> stopped` или завершению процесса. Это даёт состояние агента без периодического `QUERY`.
+
+| Смещение | Байты | Поле | Значение |
+|---:|---:|---|---|
+| 0 | 4 | `enabled_bits` | Текущие разрешённые host capabilities агента; `0` означает, что живого агента сейчас нет |
+| 4 | 4 | `reserved` | Ноль |
+
+`enabled_bits` — подмножество согласованных capability bits guest agent v1. Изменение bits, в том числе переход `0 → nonzero` после HELLO и `nonzero → 0` при потере или закрытии, отправляется как новое событие. Управляющий процесс использует clipboard bit 0 для приостановки/возобновления host polling; событие не подтверждает guest OS delivery.
 
 ## 7. Состояния и переходы
 
@@ -242,57 +279,59 @@ VMHost отправляет `STATS` только в состояниях `runnin
 | 1 | `stopped` | Нет исполняющихся ресурсов. Начальное состояние. Подсостояния «не сконфигурирован» и «сконфигурирован» различает бит `configured` в `STATE` |
 | 2 | `running` | Исполнение профиля идёт. На профилях 1 и 4 кадр статичен, гостевого кода нет |
 | 3 | `paused` | Исполнение остановлено, ресурсы удержаны; **durability нет**, pause не сохраняет состояние ([VM_STATE §3.3–3.5](../../docs/specs/VM_STATE.md#33-таблица-a--prerequisites-consistency-durability)) |
-| 4 | `shutting_down` | Ожидается завершение гостя через агента. **Недостижимо до S11-22** (агента нет) **и до S9-06** (до него guest `SHUTDOWN` всегда `unsupported_durability`, раздел 7.2) |
+| 4 | `shutting_down` | Ожидается завершение гостя через агента; в полёте `SHUTDOWN`. Достижимо с S11-22 (S9-06 закрыта 2026-11-18) при `disk_count = 0` и агенте с битом `SHUTDOWN`; на 2026-11-26 агент существует только как test-only инъекция `--agent-test-inject` |
 | 5 | `failed` | VMHost не может установить состояние ресурсов (ошибка ABI при создании или уничтожении сессии); исполнения нет. Терминально для процесса |
 
 Состояния `checkpointing`, `suspended`, `restoring`, `reconcile_required` (этап 9) в v2 отсутствуют. `exited` — не значение wire: это фаза соединения после того, как VMHost закончил `STOP`/`SHUTDOWN` и закрывает сокет; VMHost-процесса уже нет, повторный `START` в нём невозможен.
 
 ### 7.2. Таблица «состояние × операция»
 
-Читается при условии, что другого запроса в полёте нет (раздел 5); единственное исключение — столбец `shutting_down`, где в полёте всегда `SHUTDOWN` (пояснение 4). Ячейка — результат запроса: `ok →` — успех и новое состояние, остальное — код `ERROR` (раздел 12.1), если не сказано иное. `закрыто` — запрос не обрабатывается и не получает ответа: соединение закрыто (`failed` — после `STATE_CHANGED → failed` и фатального `ERROR`; `exited` — после `ACK` на `STOP`/`SHUTDOWN`); управляющий процесс видит EOF и exit status (раздел 12.3). Пустых ячеек нет.
+Читается с учётом §5: одновременно в полёте не более одного запроса кроме `QUERY`; `QUERY` может завершаться независимо. Ячейки показывают результат после общих проверок Request ID/повтора и правила in-flight. Для `SHUTDOWN` после Request ID и ненулевого operation ID сначала проверяется допустимость состояния (`running`); только в `running` применяется durability gate (`disk_count > 0`), затем проверяется наличие/состояние агента. Это соответствует текущему `Lifecycle.shutdown`; для `paused`/`stopped` ошибка состояния предшествует disk gate. Ячейка — результат запроса: `ok →` — успех и новое состояние, остальное — код `ERROR` (§12.1), если не сказано иное. `закрыто` — запрос не обрабатывается и не получает ответа; управляющий процесс видит EOF и exit status (§12.3). Пустых ячеек нет.
 
 | Операция | `stopped`, не сконфигурирован | `stopped`, сконфигурирован | `running` | `paused` | `shutting_down` | `failed` | `exited` |
 |---|---|---|---|---|---|---|---|
 | `CONFIGURE` | `ok →` `stopped` сконфигурирован; значения вне лимитов — `invalid_config`, нарушение имени диска — `invalid_name` | `invalid_state` | `invalid_state` | `invalid_state` | `operation_in_progress` | закрыто | закрыто |
 | `ATTACH_RESOURCE`, роли `boot_media`, `disk`, `shared_folder_root` | `not_configured` | проверки раздела 8; `ok →` то же состояние | `invalid_state` | `invalid_state` | `operation_in_progress` | закрыто | закрыто |
 | `ATTACH_RESOURCE`, роль `drop_file` | `invalid_state` | `invalid_state` | проверки раздела 8; `ok →` то же | то же, что в `running` | `operation_in_progress` | закрыто | закрыто |
+| `CANCEL_FILE_TRANSFER` | `invalid_state` | `invalid_state` | проверки §8.2; `ok →` то же | то же, что в `running` | `operation_in_progress` | закрыто | закрыто |
 | `PREPARE_DISK` | раздел 9; `ok →` то же | раздел 9; `ok →` то же | `invalid_state` | `invalid_state` | `operation_in_progress` | закрыто | закрыто |
 | `START` | `not_configured` | проверки раздела 7.3; `ok →` `running` | `invalid_state` | `invalid_state` | `operation_in_progress` | закрыто | закрыто |
 | `PAUSE` | `invalid_state` | `invalid_state` | `ok →` `paused`; safe point не достигнут за 5000 мс — `pause_timeout`, состояние `running`, пауза позже не наступает | `invalid_state` | `operation_in_progress` | закрыто | закрыто |
 | `RESUME` | `invalid_state` | `invalid_state` | `invalid_state` | `ok →` `running`; отказ — остаётся `paused` | `operation_in_progress` | закрыто | закрыто |
 | `STOP` | `ok →` `exited` (без `STATE_CHANGED`: перехода нет) | `unsupported_durability`, если `disk_count > 0` (раздел 7.3); иначе `ok →` `exited` (без `STATE_CHANGED`) | то же, что в `stopped`, сконфигурирован, но с `STATE_CHANGED → stopped` перед `ACK` | то же, что в `running` | **исключение из шага 3:** то же, что в `running`; прерывает `SHUTDOWN` в полёте | закрыто | закрыто |
-| `SHUTDOWN` | `invalid_state` | `invalid_state` | до S9-06 — всегда `unsupported_durability`; после S9-06 — `unsupported_durability` по `disk_count > 0`, пока действует правило [VM_BUNDLE §3.4 п. 4](../../docs/specs/VM_BUNDLE.md#34-межполевые-правила); затем без агента `unsupported_no_agent`; с агентом (после S9-06 и S11-22) `ok →` `shutting_down`; тайм-аут — `shutdown_timeout`, состояние `running` | `invalid_state` | повтор того же ID — статус (шаг 2); другой ID — `operation_in_progress`; завершение гостя — `STATE_CHANGED → stopped` (причина `guest_shutdown`), `ACK` на `SHUTDOWN`, `exited` | закрыто | закрыто |
+| `SHUTDOWN` | `invalid_state` | `invalid_state` | `unsupported_durability` по `disk_count > 0`, пока действует правило [VM_BUNDLE §3.4 п. 4](../../docs/specs/VM_BUNDLE.md#34-межполевые-правила); затем без агента `unsupported_no_agent`; с агентом `STATE_CHANGED → shutting_down` (причина `user`), запрос в полёте; отказ агента — `STATE_CHANGED → running` (причина `guest_shutdown`) и `shutdown_refused`; тайм-аут — `STATE_CHANGED → running` (причина `guest_shutdown`) и `shutdown_timeout` | `invalid_state` | повтор того же ID — `ACK in_progress` (шаг 2); другой ID — `operation_in_progress` | закрыто | закрыто |
 | `QUERY` | `STATE` | `STATE` | `STATE` | `STATE` | `STATE` (шаг 3 не применяется) | закрыто | закрыто |
-| `SET_CLIPBOARD` | `unsupported` (до S11-24) | `unsupported` | `unsupported` | `unsupported` | `operation_in_progress` | закрыто | закрыто |
+| `SET_CLIPBOARD` | `invalid_state` | `invalid_state` | `invalid_argument` для некорректного значения; `unsupported` при выключенном `clipboard_sync`; `unsupported_no_agent` без живого CLIPBOARD-агента; иначе `ok` (принято в bounded queue) | `invalid_state` | `operation_in_progress` | закрыто | закрыто |
 | `SUSPEND`, `SAVE`, `CHECKPOINT`, `RESTORE` | `unsupported` (этап 9) | `unsupported` | `unsupported` | `unsupported` | `operation_in_progress` | закрыто | закрыто |
 | повторный `HELLO` | фатальная ошибка протокола | то же | то же | то же | то же | закрыто | закрыто |
 
 Пояснения к таблице:
 
-1. `STOP` — не forced stop по [VM_STATE §3.4](../../docs/specs/VM_STATE.md#34-таблица-b--переходы-cancellation-id-отказы): на профиле без persistent root (test-only) остановка сессии durability не затрагивает. В `running`/`paused` VMHost уничтожает сессию, отправляет `STATE_CHANGED → stopped`, `ACK`, закрывает соединение и завершается со статусом 0. В `stopped` (любом) перехода нет: `ACK ok` без `STATE_CHANGED`, закрытие, статус 0 (решение этого документа; план требует `STATE_CHANGED → stopped` перед `ACK` — раздел 13, п. 19). Ошибка ABI при уничтожении сессии — `STATE_CHANGED → failed` (причина `host_failure`), фатальный `ERROR`, статус 6.
+1. `STOP` — не forced stop по [VM_STATE §3.4](../../docs/specs/VM_STATE.md#34-таблица-b--переходы-cancellation-id-отказы): на профиле без persistent root (test-only) остановка сессии durability не затрагивает. В `running`/`paused` VMHost уничтожает сессию, отправляет `STATE_CHANGED → stopped`, `ACK`, закрывает соединение и завершается со статусом 0. В `stopped` (любом) перехода нет: `ACK ok` без `STATE_CHANGED`, закрытие, статус 0. Ошибка ABI при уничтожении сессии — `STATE_CHANGED → failed` (причина `host_failure`), фатальный `ERROR`, статус 6.
+**Startup агента.** Ошибка создания test-only agent channel до `READY` различается по источнику: только подтверждённая ошибка OS-подготовки с известным `errno` и безопасным cleanup — `io_error`/status 3 без смены состояния; ошибочный ABI-результат — переход `stopped → failed`, fatal `host_failure`, status 6. Rust OOM/panic с неопределённым частично изменённым состоянием registry не обещает восстановления и не классифицируется как `io_error`.
 2. `START` из `stopped`, сконфигурирован: создание сессии профиля; ошибка ABI, оставляющая ресурсы в неизвестном состоянии, — `failed` (раздел 7.1), а не `ERROR` с живым соединением. Обычный отказ до создания сессии (проверки раздела 7.3) оставляет `stopped`. Аналогично `RESUME`: отказ (любой не фатальный `ERROR`) оставляет `paused` ([VM_STATE §3.4](../../docs/specs/VM_STATE.md#34-таблица-b--переходы-cancellation-id-отказы): «Ошибка → остаётся `paused`»); ошибка ABI, оставляющая ресурсы в неизвестном состоянии, — `failed`.
 3. `PAUSE` и `RESUME` имеют поле `reason` (раздел 6.8); поддержаны на профилях 1 и 4; `PAUSE` не получает operation ID.
-4. `shutting_down` недостижимо до S9-06 и S11-22: до них столбец нормативен, но VMHost в это состояние не входит. Состояние означает, что в полёте `SHUTDOWN`, поэтому шаг 3 порядка проверок (пояснение 6) применяется к столбцу целиком: любой запрос, кроме `QUERY`, получает `operation_in_progress`; `QUERY` получает `STATE`; повтор того же Request ID — статус (шаг 2). **Единственное явное исключение из шага 3 — `STOP`**: он допустим в `shutting_down` (при `disk_count = 0`), прерывает ожидание и выполняется как в `running`; `SHUTDOWN` в полёте при этом отменяется без терминального ответа (исключение раздела 5; порядок кадров — `STATE_CHANGED → stopped` (причина `user`), `ACK` на `STOP`, закрытие). Ячейки столбца таблицы приведены в согласие с этим: `operation_in_progress` вместо `invalid_state`/`unsupported`.
-5. Машина с `disk_count > 0` до S9-06 не может быть остановлена запросом `STOP`: управляющий процесс завершает её закрытием соединения (EOF в `stopped` без запроса в полёте — нормальное завершение со статусом 0). Это следствие правила плана и [VM_BUNDLE §3.4 п. 4](../../docs/specs/VM_BUNDLE.md#34-межполевые-правила), а не ошибка таблицы (раздел 13, п. 8).
+4. `shutting_down` достижимо с S11-22 (S9-06 закрыта 2026-11-18): VMHost входит в него на `SHUTDOWN` с агентом после disk/state checks. Выход: `SHUTDOWN_DONE` — `→ stopped` (причина `guest_shutdown`); отказ агента или тайм-аут — `→ running` (причина `guest_shutdown`, затем `ERROR shutdown_refused` или `shutdown_timeout`; переход `shutting_down → running` добавлен S11-22); `STOP` — см. ниже. Состояние означает, что в полёте `SHUTDOWN`, поэтому шаг 3 порядка проверок (пояснение 6) применяется к столбцу целиком: любой запрос, кроме `QUERY`, получает `operation_in_progress`; `QUERY` получает `STATE`; повтор того же Request ID — статус (шаг 2). **Единственное явное исключение из шага 3 — `STOP`**: он допустим в `shutting_down` (при `disk_count = 0`), прерывает ожидание и выполняется как в `running`; `SHUTDOWN` в полёте при этом отменяется без терминального ответа (исключение §5; порядок кадров — `STATE_CHANGED → stopped` (причина `user`), `ACK` на `STOP`, закрытие). Ячейки столбца таблицы приведены в согласие с этим: `operation_in_progress` вместо `invalid_state`/`unsupported`.
+5. При `disk_count > 0` `STOP` и `SHUTDOWN` запрещены по §7.3/§3.4 VM_BUNDLE; после узкого закрытия S9-06 (2026-11-18) это правило остаётся в силе. Клиент завершает VMHost через EOF при таком ограничении; EOF в `stopped` без запроса в полёте — нормальное завершение со статусом 0.
 6. Порядок проверок структурно корректного кадра после рукопожатия — единый, сверху вниз; остановка на первом сработавшем:
    1. Фатальные структурные нарушения (раздел 11) — закрыть соединение без ответа.
    2. Request ID, повтор, `request_id_conflict`, `request_id_stale` (раздел 5).
    3. Запрос в полёте: любой кроме `QUERY` — `operation_in_progress`; исключение — `STOP` при `SHUTDOWN` в полёте (пояснение 4).
-   4. `SET_CLIPBOARD` и kind 40–43 — `unsupported` независимо от состояния.
+   4. kind 40–43 — `unsupported` независимо от состояния.
    5. Ненулевой operation ID (только `START`, `STOP`, `SHUTDOWN`) — `unsupported_durability`.
-   6. Допустимость в состоянии: `invalid_state`, `not_configured` по таблице.
-   7. Проверки операции: для `START` и `STOP` — `unsupported_durability` по `disk_count > 0` (раздел 7.3), для `START` затем остальное по разделу 7.3; для `ATTACH_RESOURCE` — раздел 8; для `PREPARE_DISK` — раздел 9. Для `SHUTDOWN` (допустим только в `running`, шаг 6): сначала `unsupported_durability` — до S9-06 безусловно (по [VM_STATE §3](../../docs/specs/VM_STATE.md#3-операции-и-состояния-s9-02): все mutating операции; у guest shutdown есть operation ID), после S9-06 — по `disk_count > 0`, пока действует VM_BUNDLE §3.4 п. 4; затем `unsupported_no_agent` (достижим только после S9-06 при отсутствии агента); затем с агентом (после S11-22) переход в `shutting_down`.
+6. Допустимость в состоянии: `invalid_state`, `not_configured` по таблице; для `SHUTDOWN` состояние проверяется до disk gate.
+7. Проверки операции: для `START`/`STOP` — `unsupported_durability` по `disk_count > 0` (§7.3); для `START` затем остальные проверки §7.3; для `ATTACH_RESOURCE` — §8; для `PREPARE_DISK` — §9. Для `SHUTDOWN` в `running` сначала `disk_count > 0` → `unsupported_durability`, затем наличие/состояние агента задаёт переход в `shutting_down` или `unsupported_no_agent`.
 
-   `unsupported_durability` стоит выше `invalid_state` для запроса с operation ID. Для `SHUTDOWN` порядок «durability → агент» — решение владельца по нормативным источникам (раздел 13, п. 2).
+   Для `SHUTDOWN` после Request ID/operation ID применяется порядок `state → disk gate → agent`, как в текущем `Lifecycle.shutdown`: запрос в `paused`/`stopped` отвечает `invalid_state` даже при непустом `disks`. Это проверенное поведение реализации; если архитектурное ревью выберет другой приоритет, потребуется отдельное изменение реализации и тестов. Отказ агента и timeout возвращают состояние в `running` с `STATE_CHANGED → running` перед `ERROR`.
 
 ### 7.3. Проверки `START`, durability
 
-До закрытия S9-06 ([ISSUE-055](../../docs/KNOWN_ISSUES.md#issue-055-s9-host-durability-guarantee-unconfirmed)) VMHost на `START` из `stopped`, сконфигурирован, выполняет проверки в порядке [VM_BUNDLE §3.5](../../docs/specs/VM_BUNDLE.md#35-проверки-времени-запуска-не-часть-валидности-файла) (пункты 2, 3, 4, 7; пункты 1, 5, 6 — управляющему процессу или раньше запроса) и отвечает по первому сработавшему:
+Пока действует VM_BUNDLE §3.4 п. 4 (S9-06 закрыта 2026-11-18 в суженном объёме, [ISSUE-055](../../docs/KNOWN_ISSUES.md#issue-055-s9-host-durability-guarantee-unconfirmed) остаётся пределом v1) VMHost на `START` из `stopped`, сконфигурирован, выполняет проверки в порядке [VM_BUNDLE §3.5](../../docs/specs/VM_BUNDLE.md#35-проверки-времени-запуска-не-часть-валидности-файла) (пункты 2, 3, 4, 7; пункты 1, 5, 6 — управляющему процессу или раньше запроса) и отвечает по первому сработавшему:
 
-1. **`unsupported_durability`:** `disk_count > 0` — любой диск, внутри bundle или вне. Состояние `lock`, наличие образа и остальные проверки на ответ не влияют. Это правило [VM_BUNDLE §3.4 п. 4](../../docs/specs/VM_BUNDLE.md#34-межполевые-правила) воспроизведено здесь (план S11-03 п. 4, §4.2): управляющий процесс применяет тот же порядок локально и для непустого `disks` сам выдаёт `unsupported_durability`, не запуская VMHost; VMHost повторяет его на `START`. `unsupported_durability` у `STOP` (при `disk_count > 0`) и у `SHUTDOWN` (до S9-06 всегда) — та же причина (раздел 7.2).
-2. **`unsupported`:** конфигурация требует устройства, которого у профиля нет: `network = 1`, `audio = 1`, `boot_media = 1`, `shared_folder_count > 0`, `clipboard_sync = 1` на test-only профиле без агента. `aux0` — смещение первого нарушившего поля в `CONFIGURE`.
+1. **`unsupported_durability`:** `disk_count > 0` — любой диск, внутри bundle или вне. Состояние `lock`, наличие образа и остальные проверки на ответ не влияют. Это правило [VM_BUNDLE §3.4 п. 4](../../docs/specs/VM_BUNDLE.md#34-межполевые-правила) воспроизведено здесь: управляющий процесс применяет тот же порядок локально и для непустого `disks` сам выдаёт `unsupported_durability`, не запуская VMHost; VMHost повторяет его на `START`. `STOP` и `SHUTDOWN` с `disk_count > 0` получают `unsupported_durability` только если запрос допустим в текущем состоянии; для `SHUTDOWN` state gate предшествует disk gate (§7.2).
+2. **`unsupported`:** конфигурация требует устройства, которого у профиля нет: `network = 1`, `audio = 1`, `boot_media = 1`, `shared_folder_count > 0`, либо `clipboard_sync = 1` без подключённого test-agent injection на profile 1/4. `aux0` — смещение первого нарушившего поля в `CONFIGURE`.
 3. **`host_memory_exceeded`:** `memory_mib` больше половины физической памяти host (`hw.memsize`); `aux0` — запрошенный `memory_mib`, `aux1` — предел в MiB. Гипотеза: нет замера, что половина безопасна (VM_BUNDLE §3.5 п. 4; замер — S11-14). `memory_mib` вне 256–65536 отвергнуто раньше, на `CONFIGURE`.
-4. **`disk_image_unavailable`:** образ из `disks` отсутствует или не регулярный файл (открытие по `dir_fd` + имя, без следования по симлинкам, [VM_BUNDLE §3.5 п. 7](../../docs/specs/VM_BUNDLE.md#35-проверки-времени-запуска-не-часть-валидности-файла)). Достижимо только после закрытия S9-06, потому что пункт 1 стоит выше.
+4. **`disk_image_unavailable`:** образ из `disks` отсутствует или не регулярный файл (открытие по `dir_fd` + имя, без следования по симлинкам, [VM_BUNDLE §3.5 п. 7](../../docs/specs/VM_BUNDLE.md#35-проверки-времени-запуска-не-часть-валидности-файла)). Это условие возможно проверить после снятия disk gate VM_BUNDLE §3.4 п. 4; пока gate действует, пункт 1 отвечает раньше. Узкое закрытие S9-06 не сняло этот gate.
 
 Состояние `failed` из этих проверок недостижимо. Сеанс создания bundle ([VM_BUNDLE §5.1](../../docs/specs/VM_BUNDLE.md#51-создание-bundle-порядок-видимости), шаг 3) отправляет `CONFIGURE` **без `disks`**, поэтому его `STOP` не блокируется `unsupported_durability`.
 
@@ -300,15 +339,15 @@ Create/rename `config.plist`, создание диска и файлов bundle
 
 ## 8. `ATTACH_RESOURCE`
 
-Единственное сообщение control v2, в котором разрешён дескриптор `SCM_RIGHTS`; в любом другом сообщении (в обе стороны) дескриптор — фатальная ошибка протокола. Дескрипторы файлов, которые приложение получило через `NSOpenPanel` и bookmark, VMHost получает только так; пути пользователя и bookmark по control не ходят ([ADR-0006, решение (б)](../../docs/decisions/ADR-0006-desktop-app-shell.md): рекомендация, **подтверждение владельца: ожидается**; пока его нет, раздел считается зависящим от (б) и не принятым).
+Единственное сообщение control v2, в котором разрешён дескриптор `SCM_RIGHTS`; в любом другом сообщении (в обе стороны) дескриптор — фатальная ошибка протокола. Управляющий процесс передаёт открытый ресурс только этим сообщением; пути пользователя и bookmark по control не ходят. Решение работать без App Sandbox подтверждено владельцем 2026-11-07 ([ADR-0006, решение (б)](../../docs/decisions/ADR-0006-desktop-app-shell.md)). Это не утверждает, что протокол или OS ограничивают доступ VMHost к файлу; семантика `SCM_RIGHTS`/TCC остаётся непроверенной по S11-04.
 
 **Payload (8 байт):**
 
 | Смещение | Байт | Поле | Значения |
 |---:|---:|---|---|
 | 0 | 2 | `role` | закрытое перечисление: `1` — `boot_media`, `2` — `disk`, `3` — `shared_folder_root`, `4` — `drop_file`; другое — `invalid_resource` |
-| 2 | 2 | `index` | `boot_media`: `0`; `disk`: индекс слота `disks[]` (0–3); `shared_folder_root`: индекс слота `shared_folders[]` (0–7); `drop_file`: `0` (идентификатор передачи задаст S11-25) |
-| 4 | 4 | reserved | MUST быть `0` |
+| 2 | 2 | `index` | `boot_media`: `0`; `disk`: индекс слота `disks[]` (0–3); `shared_folder_root`: индекс слота `shared_folders[]` (0–7); `drop_file`: `0` (ODAG `transfer_id` выбирает VMHost отдельно) |
+| 4 | 4 | `options` | `0` — прежнее поведение; только для `drop_file` бит 0 (`REPORT_FILE_TRANSFER_STATUS`, значение `1`) включает §8.1–8.3; остальные биты и ненулевое значение для других ролей — `invalid_resource` |
 
 **Передача.**
 
@@ -318,16 +357,60 @@ Create/rename `config.plist`, создание диска и файлов bundle
 - Фатальные ошибки протокола (раздел 11): `MSG_CTRUNC`; другой `cmsg_level`/`cmsg_type`; больше одного дескриптора; дескриптор в `recvmsg`, где первый байт не начинает кадр, или кадр, начатый им, — не `ATTACH_RESOURCE`; `ATTACH_RESOURCE` без дескриптора; дескриптор в любом кадре VMHost → управляющий процесс. Каждый принятый лишний дескриптор получатель закрывает.
 - Управляющий процесс закрывает свою копию дескриптора после того, как кадр целиком отправлен. Утверждение, что `SCM_RIGHTS` на macOS создаёт в получателе дескриптор на то же открытое файловое описание, **не заявляется**: источник не найден, проверка — smoke S11-04 (ADR-0006, решение (б)).
 
-**Проверки до использования (дескриптор закрывается при любом отказе).** Порядок: раздел 7.2, затем:
+**Проверки до использования (дескриптор закрывается при любом отказе).** Порядок: раздел 7.2, затем для `drop_file` — наличие уже принятого `HELLO` агента и согласованного `FILE_DROP` bit (`unsupported_no_agent` при отсутствии; `PAUSE` сохраняет эту возможность), затем:
 
-1. Роль и индекс: роль в перечислении; индекс в диапазоне; для `boot_media` — `CONFIGURE.boot_media = 1`; для `disk` — слот `index` существует и имеет `source = 2`; для `shared_folder_root` — слот существует. Иначе `invalid_resource`.
-2. Слот уже заполнен (в том числе повтор с другим Request ID) — `resource_conflict`. Для `drop_file` число хранимых дескрипторов не больше 8 (предложение / решение без источника) — иначе `resource_limit`.
+1. Роль, индекс и `options`: роль в перечислении; индекс в диапазоне; для `boot_media` — `CONFIGURE.boot_media = 1`; для `disk` — слот `index` существует и имеет `source = 2`; для `shared_folder_root` — слот существует; `options` соответствует таблице выше. Иначе `invalid_resource`.
+2. Слот уже заполнен (в том числе повтор с другим Request ID) — `resource_conflict`. Для `drop_file` одновременно заняты не больше 8 transfer credits суммарно для legacy и opted-in передач; девятая — `resource_limit`. Credit охватывает очередь, подготовку, готовые байты, передачу и ещё не закодированный терминальный результат (§8.3); закрытие FD само по себе credit не освобождает. Независимо проверяется лимит восьми удерживаемых drop FD (включая отменённый worker): новый FD сверх него также получает `resource_limit` и закрывается.
 3. `fstat(fd)` на принятом дескрипторе: `boot_media` и `drop_file` — обычный файл (`S_ISREG`), `disk` — обычный файл, `shared_folder_root` — каталог (`S_ISDIR`); иначе `invalid_resource`. Режим доступа по `fcntl(F_GETFL)`: `boot_media`, `drop_file`, `shared_folder_root` — только чтение (ISO только для чтения — [VM_BUNDLE §3.2](../../docs/specs/VM_BUNDLE.md#32-таблица-полей)); `disk` — чтение и запись при `writable = 1`, иначе только чтение; несовпадение — `invalid_resource`. Сбой `fstat`/`fcntl` — `io_error` (`aux0` — `errno`). Требования к режиму доступа — предложение / решение без источника.
-4. Успех: VMHost владеет дескриптором до завершения процесса, хранит его по паре (роль, индекс) и до `START` ничего с ним не делает (план S11-04 п. 3); `ACK`.
+4. Успех для `boot_media`, `disk`, `shared_folder_root`: VMHost владеет дескриптором до завершения процесса, хранит его по паре (роль, индекс) и до `START` ничего с ним не делает (план S11-04 п. 3); `ACK`. Для `drop_file`: VMHost ставит FD в ограниченную очередь подготовки, привязывает к текущему принятому agent-session epoch и отвечает `ACK` **только за приём в очередь**, а не за копирование или доставку гостю. Одновременно существует не больше одного worker и одного подготовленного или активного результата: следующий worker запускается только после освобождения предыдущего результата/передачи, а отменённый блокирующий worker удерживает свой слот до фактического завершения. Worker получает исключительное владение FD, читает его через `pread` вне control loop и закрывает на всех исходах. Подготовленные байты ограничены 16 MiB по [ODAG v1 §5.6](../guest/AGENT_PROTOCOL_V1.md#56-передача-файлов-поля-и-лимиты-v1-реализация--s11-25). При новом `HELLO`, потере агента, STOP или закрытии control старую очередь и подготовленный результат инвалидируют; queued FD закрываются немедленно, FD уже работающего worker остаётся у него до завершения чтения. `PAUSE` сохраняет очередь и подготовленный результат, передача начинается после `RESUME`.
 
-Допустимость по состояниям — таблица раздела 7.2. Лимиты: **один дескриптор на сообщение**; на соединение не более 1 `boot_media`, 4 `disk`, 8 `shared_folder_root` (источник: число устройств по [VM_BUNDLE](../../docs/specs/VM_BUNDLE.md)) и 8 `drop_file` — не более 21 хранимого дескриптора. До S11-25 хранимые `drop_file` не освобождаются: лимит — защита от утечки, а не семантика (предложение / решение без источника).
+Допустимость по состояниям — таблица раздела 7.2. Лимиты: **один дескриптор на сообщение**; на соединение не более 1 `boot_media`, 4 `disk`, 8 `shared_folder_root` (источник: число устройств по [VM_BUNDLE](../../docs/specs/VM_BUNDLE.md)) и 8 одновременно удерживаемых `drop_file` FD — не более 21 суммарно. После копирования `drop_file` worker закрывает FD; при отмене во время блокирующего `pread` закрытие может задержаться до возврата системного вызова. Credit и владение FD учитываются отдельно: терминал может освободить credit, пока отменённый worker ещё завершает чтение; его worker slot остаётся занят, новый worker не запускается до завершения старого. `ACK` не является подтверждением `FILE_RESULT` гостя; результат, прогресс и отмена opted-in передачи определены ниже.
 
-**Что этот документ не определяет:** как VMHost получает эксклюзивный writer по дескриптору диска вне bundle — в `od-host` нет конструктора из дескриптора ([VM_BUNDLE §7, §11 п. 3](../../docs/specs/VM_BUNDLE.md#7-что-получает-vmhost)); диск вне bundle до S9-06 всё равно не запускается (раздел 7.3). Семантику ресурсов `drop_file` и `shared_folder_root` определяют S11-25 и S11-26.
+**Что этот документ не определяет:** как VMHost получает эксклюзивный writer по дескриптору диска вне bundle — в `od-host` нет конструктора из дескриптора ([VM_BUNDLE §7, §11 п. 3](../../docs/specs/VM_BUNDLE.md#7-что-получает-vmhost)); диск вне bundle до S9-06 всё равно не запускается (раздел 7.3). Семантика `shared_folder_root` остаётся задачей S11-26. UI и гостевые runtime-проверки файлов остаются задачами S11-25/S11-27.
+
+### 8.1. `FILE_TRANSFER_STATUS`
+
+Событие отправляется только для успешно принятого `ATTACH_RESOURCE drop_file` с `options=1`. Заголовок содержит Request ID `0`; `attach_request_id` в payload — исходный ненулевой ID attach, а не ODAG transfer ID. Все числовые поля little-endian. VMHost MUST поставить `ACK ok` attach в выходной поток раньше любого его файлового события. Отказ attach через `ERROR` не создаёт файловых событий.
+
+| Смещение | Байты | Поле | Значение |
+|---:|---:|---|---|
+| 0 | 4 | `attach_request_id` | Исходный Request ID `ATTACH_RESOURCE` |
+| 4 | 2 | `status` | Закрытое перечисление ниже |
+| 6 | 2 | `guest_status` | Код ODAG из `FILE_ACCEPT` только для `guest_rejected`, из `FILE_CHUNK_ACK`, `FILE_RESULT` или matching `ERROR` только для `guest_failed`; иначе `0` |
+| 8 | 8 | `completed_bytes` | Подтверждённые гостем байты; `0` до передачи, не больше `total_bytes` |
+| 16 | 8 | `total_bytes` | Размер подготовленной копии, не больше 16 MiB; до успешной подготовки `0` |
+| 24 | 2 | `name_len` | Длина UTF-8 имени, 0–255 |
+| 26 | 2 | `reserved` | `0` |
+| 28 | `name_len` | `guest_final_name` | Только безопасный basename из успешного `FILE_RESULT`; никаких host/guest путей |
+
+Итого payload **28 + `name_len`**, максимум **283** байта. `name_len > 0` разрешён только для `saved`; при `saved` имя MUST быть непустым, валидным UTF-8 без NUL, разделителей пути и компонентов `.`/`..`, по правилу ODAG v1 §5.6. Во всех остальных статусах имя пустое. Невалидное событие (включая неизвестный статус, невалидное имя, счётчики или `guest_status` вне указанного назначения) — нарушение протокола; клиент прекращает соединение. Детали ошибок ОС и исходное host-имя этим событием не передаются.
+
+| Status | Имя | Смысл |
+|---:|---|---|
+| 1 | `preparing` | Ожидание/выполнение bounded подготовки FD; оба счётчика `0` |
+| 2 | `sending` | Копия готова, OFFER/CHUNK ещё передаются; completed растёт только по подтверждениям гостя |
+| 3 | `awaiting_guest` | Все байты подтверждены, ожидается финальный `FILE_RESULT`; completed = total |
+| 16 | `saved` | Получен успешный matching `FILE_RESULT`; completed = total, имя — финальный basename гостя |
+| 17 | `preparation_failed` | Подготовка копии не удалась; оба счётчика `0` |
+| 18 | `guest_rejected` | Гость отказал в `FILE_ACCEPT`; `guest_status` — ненулевой код отказа |
+| 19 | `guest_failed` | Гость сообщил ошибку в `FILE_CHUNK_ACK`, `FILE_RESULT` или matching ODAG `ERROR`; `guest_status` — соответствующий ненулевой код ошибки |
+| 20 | `cancelled` | Host обработал пользовательскую отмену либо matching guest `FILE_CANCEL` первым |
+| 21 | `timed_out` | Протокольный deadline истёк после предусмотренных повторов |
+| 22 | `interrupted` | Потеря/смена agent session прервала передачу |
+
+Статусы 1–3 — нетерминальные snapshots; промежуточные snapshots MAY объединяться или пропускаться, включая весь progress короткой передачи. Статусы 16–22 терминальные: для каждой принятой opted-in передачи во время живого соединения VMHost сохраняет один исход до постановки терминального кадра в ограниченный выходной буфер. После выбора терминала progress для этой передачи MUST NOT добавляться; уже полностью или частично выведенный progress сохраняет порядок потока. `sending` и `awaiting_guest` не подтверждают доставку. Только `saved`, основанный на успешном `FILE_RESULT`, подтверждает результат гостя.
+
+### 8.2. `CANCEL_FILE_TRANSFER`
+
+Обычный запрос с новым последовательным Request ID и без дескриптора. Payload — 8 байт: `u32 attach_request_id` (смещение 0), `u32 reserved = 0` (смещение 4). Ненулевой reserved — фатальная структурная ошибка. После общих проверок §7.2 запрос допустим в `running` и `paused`; нулевой, неизвестный или legacy attach ID — `ERROR invalid_argument`. Если исход уже выбран, но терминальный кадр ещё не закодирован, запрос получает `ACK ok`, не создавая второго исхода; после кодирования терминала запись удаляется и такой ID становится неизвестным. Повторы самого cancel подчиняются §5 и воспроизводят его ответ без повторной отмены.
+
+`ACK ok` cancel подтверждает обработку запроса, а отдельный `FILE_TRANSFER_STATUS` — исход передачи; порядок между этим ACK и терминальным событием не задаётся. Первый обработанный host исход выигрывает: уже захваченный `FILE_RESULT` сохраняется при последующей отмене/потере агента; ранее обработанная отмена завершает `cancelled`, поздний guest/worker результат отбрасывается. Отмена активной передачи отправляет best-effort ODAG `FILE_CANCEL`; queued FD закрывается немедленно, worker FD остаётся у worker до возврата I/O. `cancelled`, timeout или обрыв не доказывают отсутствие уже сохранённой гостевой копии: отмена может пересечься с гостевой публикацией файла.
+
+### 8.3. Ограничения памяти, порядок и разрыв
+
+На соединение — максимум восемь outstanding transfer credits, включая legacy attach с `options=0`. Для opted-in credit освобождается только когда единственный терминальный кадр закодирован в ограниченный control output buffer, а не при записи исхода в mailbox, закрытии FD или отправке ACK. Для legacy credit освобождается при фактическом завершении/отмене передачи или завершении worker; событий kind 71 и адресуемой клиентской отмены для неё нет. Лимит выходного буфера не позволяет медленному читателю бесконечно накапливать уже закодированные события; при нехватке места terminal остаётся в bounded transfer state и удерживает credit, progress коалесцируется. Уже начатый кадр и его частичная запись MUST сохраняться до досылки; нельзя заменить хвост частично выведенного progress новым кадром.
+
+При потере агента или новом принятом `HELLO` прежние opted-in передачи получают `interrupted`, кроме уже захваченного терминального исхода. Поздний worker/guest результат из старого epoch не создаёт progress/терминал в новом. `PAUSE` сохраняет передачу, её отмена остаётся доступной; передача/протокольные deadlines возобновляются по правилам ODAG. При STOP, shutdown-to-stopped, EOF, fatal teardown или смерти VMHost отдельные файловые события MAY отсутствовать. Клиент при завершении процесса/соединения завершает все свои ещё не завершённые передачи локально как `interrupted`, не повторяет attach автоматически и не заявляет, что гостевой копии нет. События не durable, не восстанавливаются и не воспроизводятся после reconnect.
 
 ## 9. `PREPARE_DISK`
 
@@ -371,7 +454,9 @@ Test-only профиль без гостя, машина без диска. `→
 
 ## 11. Мусор, усечённый кадр, EOF и teardown
 
-**Фатальные ошибки протокола** (у обеих сторон): неверный magic; версия не `2` (в том числе magic `ODCP` с версией `1` и magic `ODFT`); неизвестный kind; kind не в ту сторону; длина payload больше 65 520 или не равна длине по таблице раздела 3 (для kind с переменной длиной — не равна формуле); ненулевое reserved, неиспользуемый слот или остаток имени; Request ID `0` не там, где разрешено; Request ID больше `H + 1` (пропуск, раздел 5); повторный `HELLO`, запрос до `HELLO`, повторный `READY`; нарушения дескрипторов раздела 8; `disk_count`/`shared_folder_count`/`name_len`/`detail_length` вне диапазона структуры; неизвестные биты `flags`; `CLIPBOARD_CHANGED` до S11-24.
+До обработки корректного первого `HELLO` (kind, пустой payload, Request ID `0`) VMHost не создаёт test-agent channel; malformed/truncated кадр заканчивается обычным status 4 без `ERROR` и без вызова ABI. Это сохраняет разделение: валидация входа — до побочных эффектов, подготовка канала — после handshake preflight и до `READY`.
+
+**Фатальные ошибки протокола** (у обеих сторон): неверный magic; версия не `2` (в том числе magic `ODCP` с версией `1` и magic `ODFT`); неизвестный kind; kind не в ту сторону; длина payload больше 65 520 или не равна длине по таблице раздела 3 (для kind с переменной длиной — не равна формуле); ненулевое reserved, неиспользуемый слот или остаток имени; Request ID `0` не там, где разрешено; Request ID больше `H + 1` (пропуск, раздел 5); повторный `HELLO`, запрос до `HELLO`, повторный `READY`; нарушения дескрипторов раздела 8; `disk_count`/`shared_folder_count`/`name_len`/`detail_length` вне диапазона структуры; неизвестные биты `flags`; некорректная структура clipboard payload.
 
 Реакция: **соединение закрывается без ответа `ERROR`** (как в v1: «Fatal framing/protocol errors close the connection without an ERROR response»); VMHost выполняет teardown и завершается со статусом 4. Неверная версия не получает ответа: «ответ по спецификации» ([план, S11-04 п. 5](../../docs/plans/STAGE_11.md)) — закрытие и статус 4 (раздел 13, п. 6). Ошибка значения при корректной структуре (раздел 6.1, 6.8, 8) фатальной не является — это `ERROR` с живым соединением. К таким ошибкам относятся невалидный UTF-8 и NUL внутри строкового поля (имя диска — `invalid_name`, `guest_name` — `invalid_config`): это не нарушение структуры кадра (раздел 2; решение, принятое в документе, подлежит архитектурному ревью). Фатальны только ошибки структуры: заголовок, длина, версия, неизвестный kind и прочее по списку выше, как в control v1. Если при неудачном `lock` первый кадр — не `HELLO`, ошибка также фатальна, статус 4 (раздел 4, п. 2).
 
@@ -379,7 +464,7 @@ Test-only профиль без гостя, машина без диска. `→
 
 **EOF между кадрами.** В `stopped` без запроса в полёте — нормальное завершение, статус 0, никакого ответа. В `running`, `paused`, `shutting_down`, а также при запросе в полёте — потеря транспорта: VMHost закрывает приём, отменяет запрос в полёте (`PREPARE_DISK` — с удалением частичного файла, который создал этот вызов), уничтожает сессию, закрывает дескрипторы, завершается со статусом 5. Half-close не является командой «дослать ответы»: ответы после EOF не обещаны.
 
-**Teardown, внешняя политика.** При ошибке запуска, рукопожатия, фрейминга, транспорта или аварийном выходе VMHost управляющий процесс запрашивает завершение VMHost сигналом SIGTERM, ждёт до 500 мс, при необходимости посылает SIGKILL и всегда забирает статус (политика v1, [CONTROL_PROTOCOL_V1.md](CONTROL_PROTOCOL_V1.md#eof-teardown-and-failures); для control v2 повторена как есть). Поведение VMHost при самом SIGTERM этим документом не определено. Внутрипроцессных таймаутов исполнения протокол не вводит, кроме `pause_timeout` и `shutdown_timeout` (разделы 7.2, 12.1). Управляющий процесс сам ограничивает ожидание ответа на запрос и рукопожатие; значения и коды таймаутов на его стороне здесь не заданы.
+**Teardown, внешняя политика.** При ошибке запуска, рукопожатия, фрейминга, транспорта или аварийном выходе VMHost управляющий процесс запрашивает завершение VMHost сигналом SIGTERM, ждёт до 500 мс, при необходимости посылает SIGKILL и всегда забирает статус (политика v1, [CONTROL_PROTOCOL_V1.md](CONTROL_PROTOCOL_V1.md#eof-teardown-and-failures); для control v2 повторена как есть). Поведение VMHost при самом SIGTERM этим документом не определено. Внутрипроцессных таймаутов исполнения протокол не вводит, кроме `pause_timeout` и `shutdown_timeout` (§§7.2, 12.1). Текущий `ControlClientV2` не имеет тайм-аута рукопожатия или ожидания ответа на запрос; до EOF, ответа или завершения процесса completion остаётся ожидающим (подробности §13.15).
 
 **Панику Rust, нарушение инварианта и сбой сгенерированного кода** протокол не выдаёт за ошибку гостя или пользователя: хост завершается; если он ещё может безопасно сообщить, он отправляет `STATE_CHANGED → failed` и фатальный `ERROR host_failure`, иначе управляющий процесс видит только EOF и статус процесса ([план §4.4](../../docs/plans/STAGE_11.md)). Состояние `failed` — только когда VMHost не может установить состояние ресурсов ([план §4.2](../../docs/plans/STAGE_11.md)); порядок кадров: `STATE_CHANGED → failed` (ID запроса, вызвавшего сбой, или `0`), затем фатальный `ERROR host_failure` (тот же ID), затем закрытие, статус 6.
 
@@ -394,14 +479,14 @@ Test-only профиль без гостя, машина без диска. `→
 | 1 | `invalid_state` | Запрос недопустим в состоянии (раздел 7.2) | `0`, `0` | VM_STATE §3.4; имя — предложение / решение без источника |
 | 2 | `invalid_config` | Поле `CONFIGURE` вне лимитов, кроме имени диска (раздел 6.1); включая `guest_name` с невалидным UTF-8 или NUL | смещение поля, `0` | план S11-04 п. 1; VM_BUNDLE §7 п. 2 |
 | 3 | `not_configured` | `START` или `ATTACH_RESOURCE` до `CONFIGURE` | `0`, `0` | предложение / решение без источника |
-| 4 | `unsupported` | Возможность отсутствует: устройство профиля, `SET_CLIPBOARD`, kind 40–43, `PREPARE_DISK` до S11-08 | смещение поля или `0`, `0` | план §4.2, S11-03 п. 4, S11-04 п. 3 |
-| 5 | `unsupported_durability` | Ненулевой operation ID; `START`/`STOP` при `disk_count > 0` до S9-06; `SHUTDOWN` — всегда до S9-06 (после — по `disk_count > 0`, пока действует VM_BUNDLE §3.4 п. 4) | `0`, `0` | VM_STATE §3; VM_BUNDLE §3.4 п. 4; план S11-03 п. 3–4 |
-| 6 | `unsupported_no_agent` | `SHUTDOWN` без агента; достижим только после S9-06 (до него — `unsupported_durability`) | `0`, `0` | план S11-03 п. 4 |
+| 4 | `unsupported` | Возможность отсутствует: устройство профиля, выключенная `clipboard_sync`, kind 40–43, `PREPARE_DISK` до S11-08 | смещение поля или `0`, `0` | план §4.2, S11-03 п. 4, S11-04 п. 3; S11-24 |
+| 5 | `unsupported_durability` | Ненулевой operation ID; `START`/`STOP` при `disk_count > 0`, пока действует VM_BUNDLE §3.4 п. 4; `SHUTDOWN` — по `disk_count > 0`, пока действует VM_BUNDLE §3.4 п. 4 (до S9-06, закрытой 2026-11-18, — всегда) | `0`, `0` | VM_STATE §3; VM_BUNDLE §3.4 п. 4; план S11-03 п. 3–4 |
+| 6 | `unsupported_no_agent` | `SHUTDOWN` без агента: у VMHost нет канала агента, агент не прислал `HELLO`, молчит 30 с или не объявил бит `SHUTDOWN`; после S9-06 (закрыта 2026-11-18) достижим при `disk_count = 0` | `0`, `0` | план S11-03 п. 4; S11-22 |
 | 7 | `busy` | `lock` bundle занят (при запуске, вместо `READY`; фатальная) | `0`, `0` | VM_BUNDLE §2.1; план S11-04 п. 1 |
 | 8 | `lock_changed` | Подмена или удаление `lock` между `open` и `flock` (при запуске; фатальная) | `0`, `0` | VM_BUNDLE §2.1 (рабочее имя, §11 п. 17) |
 | 9 | `lock_invalid` | Объект `lock` не регулярный файл (при запуске; фатальная) | `0`, `0` | VM_BUNDLE §2.1 (там `invalid`; на wire `lock_invalid`, чтобы не совпасть с классом файла `config.plist`) |
 | 10 | `pause_timeout` | Safe point не достигнут за 5000 мс; состояние `running` | `0`, `0` | план S11-03 п. 4, VM_STATE §3.4; число 5000 — предложение / решение без источника, гипотеза до замера S11-14 |
-| 11 | `shutdown_timeout` | Гость не подтвердил завершение; состояние `running` | `0`, `0` | план §4.5, VM_STATE §3.4; значение таймаута задаёт S11-22 |
+| 11 | `shutdown_timeout` | Гость не подтвердил завершение: нет `SHUTDOWN_ACK` после трёх отправок `SHUTDOWN_REQUEST` с интервалом 5 с либо нет `SHUTDOWN_DONE` за 90 000 мс от первой отправки; состояние `running` | `0`, `0` | план §4.5, VM_STATE §3.4; значения — S11-22 (гипотеза до замера) |
 | 12 | `host_memory_exceeded` | `memory_mib` больше половины `hw.memsize` | запрошено MiB, предел MiB | VM_BUNDLE §3.5 п. 4 (рабочее имя, §11 п. 17) |
 | 13 | `disk_image_unavailable` | Образ отсутствует или не регулярный файл | индекс слота, `0` | VM_BUNDLE §3.5 п. 7 (код задаёт S11-03: имя — предложение / решение без источника) |
 | 14 | `invalid_name` | Имя диска нарушает правила (`PREPARE_DISK` и слот диска в `CONFIGURE`), включая невалидный UTF-8 и NUL | `CONFIGURE`: смещение поля имени; `PREPARE_DISK`: `0`; `0` | план S11-08 п. 4; правила — VM_BUNDLE §3.3; применение к `CONFIGURE` — решение этого документа |
@@ -410,16 +495,17 @@ Test-only профиль без гостя, машина без диска. `→
 | 17 | `invalid_resource` | Роль, индекс, тип или режим доступа дескриптора не подходят (раздел 8) | роль, `0` | план S11-03 п. 2; детали — предложение / решение без источника |
 | 18 | `resource_conflict` | Слот (роль, индекс) уже содержит дескриптор | роль, индекс | предложение / решение без источника |
 | 19 | `resource_limit` | Превышено число хранимых `drop_file` | `0`, `0` | предложение / решение без источника |
-| 20 | `invalid_argument` | Значение вне перечисления или диапазона вне `CONFIGURE` (`reason`, `format`, `capacity_bytes`) | смещение поля, `0` | предложение / решение без источника |
+| 20 | `invalid_argument` | Значение вне перечисления или диапазона вне `CONFIGURE` (`reason`, `format`, `capacity_bytes`, clipboard generation/text) | смещение поля, `0` | предложение / решение без источника; S11-24 |
 | 21 | `operation_in_progress` | Другой запрос уже в полёте | `0`, `0` | предложение / решение без источника |
 | 22 | `request_id_conflict` | Request ID повторён с другим kind | `0`, `0` | план §4.2 (повтор — статус); код — предложение / решение без источника |
 | 23 | `request_id_stale` | Request ID не больше `H`, но вышел из кольца | `0`, `0` | предложение / решение без источника |
-| 24 | `io_error` | Сбой системного вызова (`fstat`, `fcntl`, файловая система, `lock`) | `errno`, `0` | предложение / решение без источника |
-| 25 | `host_failure` | Сбой хоста, `failed`; фатальная | `0`, `0` | план §4.2, §4.4 |
+| 24 | `io_error` | Сбой системного вызова (`fstat`, `fcntl`, файловая система, `lock`); при запуске — подтверждённый системный отказ подготовки test-agent канала после корректного `HELLO` | `errno`, `0` | предложение / решение без источника |
+| 25 | `host_failure` | Сбой хоста, `failed`; фатальная. Включает неожиданный ABI-статус, `INTERNAL_ERROR` или `OK` с NULL от startup `test_create` | `0`, `0` | план §4.2, §4.4 |
+| 26 | `shutdown_refused` | Агент отказал в `SHUTDOWN`: `SHUTDOWN_ACK` со `status` 1 (нет привилегии), 2 (ошибка ОС) или 4 (выключено), либо `ERROR` агента на запрос; состояние `running` (S11-22) | `status` из `SHUTDOWN_ACK` или `0` при `ERROR` агента; `os_error` из `SHUTDOWN_ACK` или код `ERROR` агента | предложение / решение без источника (S11-22) |
 
 Коды `ACK`: `0` — `ok`, `1` — `in_progress` (источник: предложение / решение без источника). Причины `STATE_CHANGED`: раздел 6.4.
 
-Каталог пользовательских текстов (S11-09) ссылается на эти числа: добавление кода без записи в каталоге должно ломать его тест полноты.
+Всего определено 26 кодов `ERROR` (1–26 без пропусков). Каталог пользовательских текстов (S11-09) ссылается на эти числа: добавление кода без записи в каталоге должно ломать его тест полноты.
 
 ### 12.2. Сводка лимитов
 
@@ -429,7 +515,7 @@ Test-only профиль без гостя, машина без диска. `→
 | Буфер приёма / очередь вывода VMHost | 65 536 / 131 072 байт | по образцу v1; предложение / решение без источника |
 | Дескрипторов на сообщение | 1, только `ATTACH_RESOURCE` | план §4.2 |
 | Хранимых дескрипторов на соединение | `boot_media` 1, `disk` 4, `shared_folder_root` 8, `drop_file` 8; всего не более 21 | числа устройств — VM_BUNDLE; `drop_file` и общий предел — предложение / решение без источника |
-| Запросов в полёте | 1 | предложение / решение без источника |
+| Запросов в полёте | не более одного non-`QUERY`; `QUERY` допускаются параллельно с ним и друг с другом | контракт S11-06 (`ControlV2ClientCore`) |
 | Кольцо повторов Request ID | 64 | предложение / решение без источника |
 | `CONFIGURE` | 1588 байт; диапазоны полей — раздел 6.1 | VM_BUNDLE §3.2–3.4 (сами — решения без источника или гипотезы) |
 | Имя диска | 1–249 байт | VM_BUNDLE §3.3 |
@@ -438,7 +524,7 @@ Test-only профиль без гостя, машина без диска. `→
 | `STATS` | не чаще 1 в 1000 мс; только `running`, `paused` | план S11-03 п. 2 |
 | `PROGRESS` | не чаще 10 в секунду | предложение / решение без источника |
 | Таймаут safe point `PAUSE` | 5000 мс | предложение / решение без источника; гипотеза до замера |
-| Таймаут `SHUTDOWN` | определяет S11-22 | — |
+| Таймаут `SHUTDOWN` | `SHUTDOWN_ACK` — 5 с на отправку, 3 отправки; `SHUTDOWN_DONE` — 90 000 мс от первой отправки | S11-22; гипотеза до замера |
 | Таймаут дренирования очереди вывода (`output_drain_timeout`) | 5000 мс | предложение / решение без источника; гипотеза до замера |
 | Teardown внешний | SIGTERM → 500 мс → SIGKILL | CONTROL_PROTOCOL_V1 |
 
@@ -452,38 +538,44 @@ Test-only профиль без гостя, машина без диска. `→
 |---:|---|
 | 0 | `STOP` или `SHUTDOWN` завершены; EOF между кадрами в `stopped` без запроса в полёте |
 | 2 | Неверные аргументы запуска или дескрипторы: кадров нет |
-| 3 | Запуск отвергнут после `HELLO`: `busy`, `lock_changed`, `lock_invalid` или `io_error` вместо `READY` |
+| 3 | Запуск отвергнут после `HELLO`: `busy`, `lock_changed`, `lock_invalid` или подтверждённый `io_error` вместо `READY` |
 | 4 | Фатальная ошибка протокола или усечённый кадр |
 | 5 | Потеря транспорта в `running`, `paused`, `shutting_down` или при запросе в полёте; очередь вывода не дренируется дольше `output_drain_timeout` (раздел 12.2) — в любом состоянии |
 | 5 (в `stopped`) | Состояние `stopped`: очередь вывода не дренируется дольше `output_drain_timeout`, либо потеря транспорта при запросе в полёте. EOF между кадрами в `stopped` без запроса в полёте сюда **не** относится — это статус 0 |
-| 6 | Состояние `failed` |
+| 6 | Состояние `failed`, включая ошибочный ABI-результат создания test-agent канала до `READY` |
 
 ## 13. Расхождения с планом, оговорки и открытые вопросы
 
 Номера строк — [docs/plans/STAGE_11.md](../../docs/plans/STAGE_11.md) на момент написания.
 
-1. **`PREPARE_DISK` и `CONFIGURE` получают только `<имя>`** (строка 314, S11-03 п. 2: «относительный путь внутри bundle»). Документ следует [VM_BUNDLE §3.3](../../docs/specs/VM_BUNDLE.md#33-элементы-disks-и-shared_folders), §7 и §11 п. 11. **Исправить в плане.**
-2. **Порядок проверок `SHUTDOWN` — решение владельца по нормативным источникам; план подлежит исправлению.** [VM_STATE §3](../../docs/specs/VM_STATE.md#3-операции-и-состояния-s9-02) относит к mutating операциям с operation ID всё, кроме pause и resume из `paused`; строка 17 (§0 п. 7) и строка 172 (§4.5) плана отдельно перечисляют guest `SHUTDOWN`: до S9-06 он всегда отвечает `unsupported_durability`. Поэтому документ задаёт порядок: operation ID, состояние (`SHUTDOWN` допустим только в `running`), затем `unsupported_durability` (до S9-06 безусловно; после — по диску, пока действует VM_BUNDLE §3.4 п. 4), затем агент: `unsupported_no_agent` достижим **только после S9-06** при отсутствии агента. Расхождение: формулировки плана, ставящие `unsupported_no_agent` для `SHUTDOWN` без агента без оговорки о S9-06 или раньше `unsupported_durability` (строка 316 — S11-03 п. 4; строка 329 — S11-04 п. 3; строка 172 — §4.5 в части ответа без агента), расходятся с этим порядком. **Исправить в плане: S11-04 п. 3, §4.5 и S11-03 п. 4.**
-3. **`ACK` — только успех** (строка 314: «`ACK` (код результата, закрытый список)»). Здесь `ACK.code` — `ok`/`in_progress`, а закрытый список отказов — коды `ERROR` (в плане отказы тоже названы `ERROR`: `pause_timeout`, `busy`).
+1. **Исправлено в плане 2026-11-27:** `CONFIGURE` и `PREPARE_DISK` получают только `<имя>`; plist `disks[].path` хранит `disks/<имя>` (S11-02, VM_BUNDLE §§3.3/7).
+2. **Исправлено в плане 2026-11-27:** после узкого закрытия S9-06 disk gate по VM_BUNDLE §3.4 действует для операций с непустым `disks`; порядок `SHUTDOWN` — operation ID → допустимое состояние → durability/disk gate → агент. Для `paused`/`stopped` состояние отклоняется до проверки диска, как в текущем `Lifecycle.shutdown`. При отказе агента или тайм-ауте состояние возвращается в `running`. Соответствующие строки §0.7, §4.2, §4.5, S11-03 и S11-04 плана приведены к этому контракту.
+3. **Исправлено в плане 2026-11-27:** `ACK` означает только `ok` либо `in_progress`; терминальные отказы идут через `ERROR`.
 4. **`SUSPEND`/`SAVE`/`CHECKPOINT`/`RESTORE`** (строка 316: «отсутствуют в v2 и перечислены как `unsupported`»): введены как зарезервированные kind 40–43 с пустым payload только ради явного `unsupported`; иначе неизвестный kind был бы фатальной ошибкой.
-5. **`PAUSE` получает `reason` (`user`, `system_sleep`)**, хотя в плане (строка 314) `reason` только у `RESUME`: нужен S11-12 и `STATE_CHANGED.reason`.
-6. **Неверная версия** (строка 331, S11-04 п. 5: «ответ по спецификации»): ответа нет, соединение закрывается, статус 4.
-7. **Отказ `lock`** (строка 327: «занято → `ERROR busy`, выход»): `ERROR` отправляется вместо `READY` после `HELLO` (раздел 4 п. 2), статус 3.
-8. **Машина с диском до S9-06 не останавливается запросом `STOP`** (строка 316; VM_BUNDLE §3.4 п. 4): управляющий процесс завершает её закрытием соединения. Допустимо ли это для выхода из приложения (S11-11) и CLI — не решено; сеанс создания диска не затронут (`CONFIGURE` без `disks`).
-9. **`identity` в `CONFIGURE` не передаётся** (VM_BUNDLE §7 оставил решение S11-03). Когда появится operation record (S9-06), поле или версия потребуются.
-10. **Operation ID только в `START`, `STOP`, `SHUTDOWN`** (строка 315: «любое сообщение с ненулевым operation ID»): у остальных сообщений поля нет по [VM_STATE §3.2](../../docs/specs/VM_STATE.md#32-operation-id) и VM_BUNDLE §6.
+5. **Исправлено в плане 2026-11-27:** PAUSE reason set — `user`, `system_sleep`, `disk_space`; RESUME — `user`, `system_wake`; оба используют общую нумерацию `STATE_CHANGED.reason`.
+6. **Исправлено в плане 2026-11-27:** при неверной версии VMHost закрывает соединение без ответа и завершается со статусом 4.
+7. **Исправлено в плане 2026-11-27:** при неудачном lock после корректного HELLO VMHost отправляет фатальный ERROR вместо READY и завершается со статусом 3; неверный первый кадр остаётся фатальной ошибкой со статусом 4.
+8. **Машина с диском пока действует VM_BUNDLE §3.4 п. 4 (до 2026-11-18 — до S9-06) не останавливается запросом `STOP`** (строка 316; VM_BUNDLE §3.4 п. 4): управляющий процесс завершает её закрытием соединения. Допустимо ли это для выхода из приложения (S11-11) и CLI — не решено; сеанс создания диска не затронут (`CONFIGURE` без `disks`).
+9. **`identity` в `CONFIGURE` не передаётся** (VM_BUNDLE §7 оставил решение S11-03). Если будущий этап S9 введёт durable operation record, потребуется решить, нужно ли поле или новая версия протокола; конкретный этап/срок follow-up не назначен.
+10. **Исправлено в плане 2026-11-27:** operation ID есть только у `START`, `STOP`, `SHUTDOWN`; ненулевое значение получает `unsupported_durability` до появления durable operation record. У остальных сообщений такого поля нет по [VM_STATE §3.2](../../docs/specs/VM_STATE.md#32-operation-id) и VM_BUNDLE §6.
 11. **Порядок между `running` на дескрипторе 3 и `ANNOUNCE`/`MODE` на дескрипторе 5** не определён; решают S11-04 и S11-10.
 12. **Зависимость от решения (б) ADR-0006** (подтверждено владельцем 2026-11-07; гипотезы о `SCM_RIGHTS` и TCC остаются непроверенными): `ATTACH_RESOURCE`, правило «нет конвейеризации» и гипотеза о поведении `SCM_RIGHTS` и TCC для дочернего процесса проверяются smoke S11-04; без него раздел 8 — гипотеза.
 13. **Эксклюзивный writer по дескриптору диска** ([VM_BUNDLE §11 п. 3](../../docs/specs/VM_BUNDLE.md#11-что-не-проверено-и-открытые-вопросы)) и правило о симлинках (§11 п. 9) этим документом не решены.
 14. **`drop_file`:** хранимые дескрипторы не освобождаются до S11-25; лимит 8 — защита от утечки.
-15. **Тайм-ауты стороны управляющего процесса** (рукопожатие, ответ на запрос) не заданы; в плане их числа нет.
+15. **Client in-flight и deadlines.** В §5 зафиксирован in-flight контракт, совпадающий с `ControlV2ClientCore`: один запрос кроме `QUERY`, параллельные `QUERY`. Протокол не задаёт deadlines ответа. В `ControlClientV2` нет timeout на `HELLO`/ответ запроса: completion остаётся pending до ответа или закрытия соединения/процесса. После EOF запущенному VMHost даётся 2 секунды на выход; terminate policy ждёт до 500 мс между SIGTERM и SIGKILL. Это client teardown policy, не wire timeout; новые timeout значения не вводятся. Runtime backpressure и timing остаются открытыми в п. 18.
 16. **Коды завершения VMHost** (раздел 12.3) — предложение; S11-04 и S11-09 их уточняют.
-17. **Невалидный UTF-8 и NUL в строках — не фатальная ошибка** (решение, принятое в документе; подлежит архитектурному ревью). Раньше разделы 2 и 11 называли это фатальной ошибкой, раздел 9 — `invalid_name`, раздел 6.1 — `invalid_config`. Единое правило: кадр структурно корректен, поэтому строковое поле отвергается кодом `invalid_name` (имя диска в `CONFIGURE` и `PREPARE_DISK`) или `invalid_config` (`guest_name`), соединение остаётся открытым. Фатальны только ошибки структуры кадра (заголовок, длина, версия, неизвестный kind), как в [control v1](CONTROL_PROTOCOL_V1.md).
+17. **Невалидный UTF-8 и NUL в строках — не фатальная ошибка** (решение, принятое в документе). Раньше разделы 2 и 11 называли это фатальной ошибкой, раздел 9 — `invalid_name`, раздел 6.1 — `invalid_config`. Единое правило: кадр структурно корректен, поэтому строковое поле отвергается кодом `invalid_name` (имя диска в `CONFIGURE` и `PREPARE_DISK`) или `invalid_config` (`guest_name`), соединение остаётся открытым. Фатальны только ошибки структуры кадра (заголовок, длина, версия, неизвестный kind), как в [control v1](CONTROL_PROTOCOL_V1.md).
 18. **Переполнение очереди вывода — backpressure, а не статус 5.** Раньше невозможность поставить кадр в очередь завершала VMHost со статусом 5; v1 требует backpressure. Теперь VMHost прекращает чтение входа; статус 5 — только если очередь не дренируется дольше `output_drain_timeout` (5000 мс — предложение, гипотеза до замера, S11-14). Не проверено: поведение `socketpair` при длительной блокировке записи на целевых версиях macOS.
-19. **`STOP` из `stopped` без `STATE_CHANGED`.** План S11-03/S11-04 и раздел 6.4 требуют `STATE_CHANGED → stopped` перед `ACK` при остановке; из `stopped` перехода нет (`stopped → stopped` не входит в раздел 7.2), поэтому отправляется только `ACK ok`. Решение этого документа; **уточнить в плане**.
+19. **Решено и синхронизировано с планом 2026-11-27:** `STOP` из `stopped` не создаёт `STATE_CHANGED`; VMHost отправляет только `ACK ok`, затем закрывает соединение.
 20. **Request ID без пропусков.** Управляющий процесс выдаёт ID строго последовательно (`H + 1`); пропуск — фатальная ошибка протокола. Альтернатива («ID из пропуска получает `request_id_stale`») отвергнута как более сложная; решение этого документа.
-21. **`PAUSE` с причиной `disk_space`** (`6`, общая нумерация с `STATE_CHANGED.reason`): в плане `reason` у `PAUSE` не задан, а S11-12 п. 3 требует паузы по нехватке места. Значение — предложение, подлежит ревью; S11-12 его использует.
+21. **Решено и синхронизировано с планом 2026-11-27:** `PAUSE` reason `disk_space` = 6, общая нумерация с `STATE_CHANGED.reason`; S11-12 использует это значение.
+22. **`SHUTDOWN` через агента (S11-22, решения исполнителя, подлежат ревью).** (а) S9-06 закрыта владельцем 2026-11-18 в суженном объёме v1, поэтому `unsupported_durability` у `SHUTDOWN` теперь только по `disk_count > 0` (VM_BUNDLE §3.4 п. 4 действует), а машина без диска с агентом входит в `shutting_down`. (б) Тайм-аут и отказ агента возвращают машину в `running` явным `STATE_CHANGED shutting_down → running` с причиной `guest_shutdown`: без события управляющий процесс видел бы `shutting_down` до следующего `QUERY`; отдельной причины «тайм-аут» нет, её роль играет следующий `ERROR`. (в) Отказ агента (`SHUTDOWN_ACK` 1, 2, 4 или `ERROR` агента) — новый код `26 shutdown_refused`: `shutdown_timeout` описывал бы не то, что произошло. (г) Агент без бита `SHUTDOWN` в `enabled_bits` для `SHUTDOWN` — «нет агента» (`unsupported_no_agent`). (д) На профиле без persistent root (test-only) `SHUTDOWN_DONE` сразу даёт `stopped`: ждать остановки гостя нечего; для настоящего гостя правило «ждать ли после `DONE` остановки гостя» ([ADR-0007](../../docs/decisions/ADR-0007-agent-channel-transport.md), п. 5) остаётся открытым до S11-23/S11-27/S11-28.
+23. **Нормативное правило `guest_name` (2026-11-28).** Для сравнения имён вычисляется `GuestNameKeyV1 = UTF8(NFD17(full-default-casefold17(NFD17(strictUTF8(raw)))))`. `NFD17` и full default case folding используют Unicode 17.0.0, Unicode Standard §3.13, D145; реализация на utf8proc 2.11.3 выполняет два прохода с явными длинами: `STABLE|DECOMPOSE`, затем `STABLE|DECOMPOSE|CASEFOLD`. Правило не обрезает пробелы, не применяет NFKC, не удаляет диакритические знаки или default-ignorable code points и не зависит от locale. Невалидный UTF-8 или NUL не дают ключ. Результат может быть длиннее исходного поля (в том числе длиннее 64 байт); усекать ключ запрещено. Исходные байты сохраняются без преобразования; wire layout и schema не меняются.
+
+В `CONFIGURE` повтор ключа более раннего слота — `ERROR invalid_config` на поле `guest_name` второго совпавшего слота, без изменения состояния; строковая ошибка не закрывает соединение. Коллизии: `Data`/`data`, `é`/`U+0065 U+0301`, `Straße`/`STRASSE`, `Σ`/`σ`/`ς`; `I`/`ı` и `Ａ`/`A` различаются.
 
 ## 14. Совместимость и исключённое
 
-Control v2 не меняет кадры, ABI id, статусы и семантику control v0 и v1. Исключено из v2: передача пикселей, звука, пакетов и содержимого файлов; JSON и любой «универсальный» payload; пути пользователя и bookmark; reconnect и автоматический повтор; несколько машин на соединение; `suspend`, `save`, `checkpoint`, `restore`; durable operation record и operation ID до S9-06; гостевой агент и его протокол (`protocols/guest/`); аутентификация и именованные endpoints. Реализация кодека, VMHost и клиентов, проверка по байтам и smoke — задачи S11-04, S11-06, S11-13; сам документ не доказывает работоспособность протокола и производительность.
+Control v2 не меняет кадры, ABI id, статусы и семантику control v0 и v1. Исключено из v2: передача пикселей, звука, пакетов и содержимого файлов; JSON и любой «универсальный» payload; пути пользователя и bookmark; reconnect и автоматический повтор; несколько машин на соединение; `suspend`, `save`, `checkpoint`, `restore`; durable operation record; гостевой агент и его протокол (`protocols/guest/`); аутентификация и именованные endpoints. Поле operation ID присутствует только в `START`/`STOP`/`SHUTDOWN`; ненулевой ID получает `unsupported_durability`, пока durable operation record отсутствует, несмотря на узкое закрытие S9-06. Полная верификация кодека, VMHost и клиентов — S11-04/S11-06/S11-13; сам документ не доказывает runtime-поведение или производительность.
+
+**Миграция `guest_name` (2026-11-28).** `GuestNameKeyV1` меняет проверку конфигурации при неизменных кадрах control v2: ранее допустимые, различающиеся байтами пары с одинаковым ключом (например, `Data`/`data` или NFC/NFD написания) теперь дают `invalid_config`. Старые реализации control v2, не знающие этого правила, могут принять такую конфигурацию; v2 не содержит negotiation-флага, который сообщал бы о наличии проверки. Bundle и исходные байты сохраняются, а текущая реализация должна показать диагностику, не переименовывать и не удалять записи и не переписывать файл автоматически. См. также [VM_BUNDLE §3.3–3.4](../../docs/specs/VM_BUNDLE.md#33-элементы-disks-и-shared_folders) и [SHARED_FOLDERS §6](../../docs/specs/SHARED_FOLDERS.md#6-регистр-имён).

@@ -314,7 +314,10 @@ fn board_config(
         },
         nvram: (rt || reboot || fv_app == Some(FirmwareFvApp::Reboot))
             .then_some(NvramConfig::Empty),
-        nvme: matches!(fv_app, Some(FirmwareFvApp::Blk | FirmwareFvApp::Fs)).then(Default::default),
+        nvme: matches!(fv_app, Some(FirmwareFvApp::Blk | FirmwareFvApp::Fs))
+            .then(Default::default)
+            .into_iter()
+            .collect(),
         ..FirmwareBoardConfig::default()
     }
 }
@@ -447,7 +450,7 @@ pub fn run(args: &[String]) -> ExitCode {
         config.ram_bytes = bytes;
     }
     if options.nvme_path().is_some() {
-        config.nvme = Some(Default::default());
+        config.nvme = vec![Default::default()];
         config.nvme_pci = options.nvme_pci;
     }
     if options.xhci {
@@ -2402,9 +2405,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         return Err("--xhci-keys requires --xhci".to_owned());
     }
     if unified && xhci {
-        return Err(
-            "--xhci is served by the firmware profile loop, not --cpu-loop unified".to_owned(),
-        );
+        return Err("--xhci with --cpu-loop unified is not wired in the runner yet".to_owned());
     }
     if unified {
         // The unified loop has no per-instruction RIP observer, and the reboot paths run the
@@ -4428,7 +4429,7 @@ mod tests {
         read_only: bool,
     ) -> Result<BootRun, (Value, u8)> {
         let config = FirmwareBoardConfig {
-            nvme: Some(Default::default()),
+            nvme: vec![Default::default()],
             ..board_config(None, false, None)
         };
         boot(

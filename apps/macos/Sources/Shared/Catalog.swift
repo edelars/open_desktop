@@ -6,13 +6,10 @@ import Foundation
 // The index belongs to the application and is RECOVERABLE: losing or damaging it never loses a machine (disks and configuration
 // live only in the bundle). It has no classes valid/incompatible/invalid; a damaged file means "rebuild", not a damaged machine.
 //
-// ASSUMPTION OF THIS SLICE (not a decision of the spec): section 8 stores the location of a bundle as `bookmark` data. The way a
-// bookmark is created and resolved depends on decision (b) of ADR-0006, which the owner has not confirmed (VM_BUNDLE section 4).
-// Until it is confirmed an index entry stores the location as an absolute `path` string (key `path`). An entry that has only a
-// `bookmark` (written by a later version of the program) cannot be resolved here: it is kept in the file unchanged and is not
-// shown. A `bookmark` next to a `path` is carried through untouched. The key `path` is an addition to the schema of section 8; a
-// reader that follows the table to the letter skips such an element (no `bookmark`) and keeps it on rewrite. When decision (b) is
-// confirmed, `CatalogEntry` gets its bookmark resolution and `path` becomes a fallback or goes away.
+// Index entries use bookmark data as specified by VM_BUNDLE section 8. Legacy path-only entries are migrated in memory when a
+// bookmark can be created; malformed or unresolvable bookmark entries stay opaque and are preserved on rewrite. New writes contain
+// the bookmark, not the legacy path. The owner confirmed decision (b) of ADR-0006 (no App Sandbox) on 2026-11-07. Bookmark/TCC
+// behavior after restart remains unverified (VM_BUNDLE sections 4 and 11).
 //
 // Writes: the atomic replacement of 5.2 through `.Library.plist.tmp-<suffix>` in the directory of the index; there is no lock on
 // `Library.plist` (8 item 2), so a write is a read-modify-write in one step and the last writer wins. Durability is not claimed
@@ -22,10 +19,19 @@ public enum CatalogLimits {
     /// 8 table: 0 to 1000 elements in `machines`; the same limit holds for the merged list of 8 item 3.
     public static let maxMachines = 1_000
     public static let maxIndexBytes = 4 << 20
+    /// VM_BUNDLE section 8: bookmark data is limited to 1...65536 bytes.
+    public static let maxBookmarkBytes = 65_536
     public static let fileName = "Library.plist"
     public static let temporaryPrefix = ".Library.plist.tmp-"
     public static let corruptCopyPrefix = "Library.plist.corrupt-"
     public static let bundleSuffix = ".odvm"
+}
+
+// Shared by copies of a displayed entry, so a later successful index write can record its exact bytes.
+final class CatalogBookmarkOrigin: Equatable {
+    var bytes: Data?
+    init(_ bytes: Data? = nil) { self.bytes = bytes }
+    static func == (lhs: CatalogBookmarkOrigin, rhs: CatalogBookmarkOrigin) -> Bool { lhs.bytes == rhs.bytes }
 }
 
 /// One shown machine: the location of a bundle and the hint of its identity.
@@ -35,6 +41,7 @@ public struct CatalogEntry: Equatable, Identifiable {
     /// UUID from `config.plist` at the time of adding. A hint, not a source of truth (8 table).
     public var identityHint: String?
     var bookmark: Data?
+    var bookmarkOrigin: CatalogBookmarkOrigin
     var unknownKeys: UnknownKeys
 
     public var id: String { bundleURL.path }
@@ -43,6 +50,7 @@ public struct CatalogEntry: Equatable, Identifiable {
         self.bundleURL = bundleURL
         self.identityHint = identityHint
         self.bookmark = nil
+        self.bookmarkOrigin = CatalogBookmarkOrigin()
         self.unknownKeys = UnknownKeys()
     }
 }
@@ -85,6 +93,7 @@ public enum CatalogError: Error, Equatable, CustomStringConvertible {
     /// The index would be larger than 4 MiB (not the limit of entries).
     case indexTooLarge
     case notFound(String)
+    case unresolvedBookmarkFiles
     case io(Int32)
 
     public var description: String {
@@ -93,6 +102,7 @@ public enum CatalogError: Error, Equatable, CustomStringConvertible {
         case .limitReached: return "the library holds 1000 entries"
         case .indexTooLarge: return "the library index would be larger than 4 MiB"
         case .notFound(let path): return "no such entry: \(path)"
+        case .unresolvedBookmarkFiles: return "cannot delete files for an unresolved bookmark"
         case .io(let code): return "I/O error \(code)"
         }
     }
@@ -161,7 +171,7 @@ public final class Catalog {
         switch readIndex() {
         case .loaded(let loaded, let top):
             indexState = .loaded
-            slots = loaded
+            slots = Self.linkOrigins(in: loaded, from: slots)
             topLevelKeys = top
             fillMissingIdentityHints()
         case .missing:
@@ -245,7 +255,9 @@ public final class Catalog {
                 return
             }
             guard slots.count < CatalogLimits.maxMachines else { throw CatalogError.limitReached }
-            let entry = CatalogEntry(bundleURL: url, identityHint: Self.identityHint(of: url))
+            let bookmark = try Self.makeBookmark(for: url)
+            var entry = CatalogEntry(bundleURL: url, identityHint: Self.identityHint(of: url))
+            entry.bookmark = bookmark
             slots.append(.entry(entry))
             result = .added(entry, persisted: false)
         }
@@ -254,14 +266,42 @@ public final class Catalog {
         return result
     }
 
-    /// Removes the entry from the index. No file of the bundle is touched (the deletion of files is a separate, confirmed action).
+    /// Removes an entry from the index. `beforePersist` runs after the entry has been removed from the candidate list but before the
+    /// in-memory list or index is changed; if it throws, the catalog is untouched. This lets a caller delete a bundle while its bookmark
+    /// still resolves, without losing the index entry if file removal fails.
     @discardableResult
-    public func remove(_ entry: CatalogEntry) throws -> Bool {
+    public func remove(_ entry: CatalogEntry, deleteFiles: Bool = false, beforePersist: () throws -> Void = {}) throws -> Bool {
         try mutate { slots in
+            let origin = entry.bookmarkOrigin.bytes
+            if origin != nil && self.indexState != .loaded { throw CatalogError.notFound(entry.id) }
+            let matches = slots.indices.filter { index in
+                switch slots[index] {
+                case .opaque(let value):
+                    guard let dict = PlistType.dictionary(value), let raw = dict["bookmark"] else { return false }
+                    return origin != nil && PlistType.data(raw) == origin
+                case .entry(let candidate): return origin != nil && candidate.bookmarkOrigin.bytes == origin
+                }
+            }
+            if origin != nil {
+                guard matches.count == 1 else { throw CatalogError.notFound(entry.id) }
+                let index = matches[0]
+                switch slots[index] {
+                case .entry(let candidate):
+                    guard candidate.id == entry.id else { throw CatalogError.notFound(entry.id) }
+                    slots.remove(at: index)
+                    try beforePersist()
+                case .opaque:
+                    guard !deleteFiles else { throw CatalogError.unresolvedBookmarkFiles }
+                    slots.remove(at: index)
+                }
+                return
+            }
             guard let index = slots.firstIndex(where: {
-                if case .entry(let candidate) = $0 { return candidate.id == entry.id } else { return false }
+                if case .entry(let candidate) = $0 { return candidate.id == entry.id && candidate.bookmarkOrigin.bytes == nil }
+                return false
             }) else { throw CatalogError.notFound(entry.id) }
             slots.remove(at: index)
+            try beforePersist()
         }
     }
 
@@ -269,6 +309,29 @@ public final class Catalog {
     @discardableResult
     public func save() throws -> Bool {
         try mutate { _ in }
+    }
+
+    /// A controller may outlive a load. Link its old origin to the freshly resolved entry only when the exact
+    /// bookmark occurs once in each snapshot, counting opaque slots as well as resolved ones.
+    private static func linkOrigins(in fresh: [Slot], from old: [Slot]) -> [Slot] {
+        func token(_ slot: Slot) -> Data? {
+            switch slot {
+            case .entry(let entry): return entry.bookmarkOrigin.bytes
+            case .opaque(let value):
+                guard let dict = PlistType.dictionary(value), let raw = dict["bookmark"] else { return nil }
+                return PlistType.data(raw)
+            }
+        }
+        var result = fresh
+        for index in result.indices {
+            guard case .entry(var entry) = result[index], let bytes = entry.bookmarkOrigin.bytes else { continue }
+            let oldMatches = old.filter { token($0) == bytes }
+            guard oldMatches.count == 1, fresh.filter({ token($0) == bytes }).count == 1,
+                  case .entry(let previous) = oldMatches[0] else { continue }
+            entry.bookmarkOrigin = previous.bookmarkOrigin
+            result[index] = .entry(entry)
+        }
+        return result
     }
 
     /// One read-modify-write step (8 item 2): the file is read again, the change is applied to what is in it, the file is replaced.
@@ -279,7 +342,7 @@ public final class Catalog {
         var top: [String: Any]
         switch fresh {
         case .loaded(let loaded, let topLevel):
-            working = loaded
+            working = Self.linkOrigins(in: loaded, from: slots)
             top = topLevel
             indexState = .loaded
         case .missing:
@@ -388,23 +451,37 @@ public final class Catalog {
         return .loaded(slots: slots, topLevel: root.filter { $0.key != "schema_version" && $0.key != "machines" })
     }
 
-    /// An element that is not a dict or has no usable location is skipped in the list but kept as it is (opaque). A hint that is not a
-    /// canonical UUID is not used as the hint (8 "identity — подсказка, не ключ"), but its raw value stays in `unknownKeys` and is
-    /// written back as it was, until a valid hint is read from the bundle (`fillMissingIdentityHints` then replaces it). The same for a
-    /// `bookmark` that is not `Data`: nothing of an element is lost on a rewrite.
+    /// Unknown/malformed entries are skipped in the list but kept verbatim (opaque). An old path-only entry is migrated only when it
+    /// is a valid absolute path and a bookmark can be created. Once a bookmark key exists it is authoritative: malformed or
+    /// unresolvable bookmark data is never bypassed using a legacy path. A noncanonical identity remains an unknown key until a valid
+    /// hint is read from the bundle.
     private static func slot(from element: Any) -> Slot {
-        guard let dictionary = PlistType.dictionary(element), let pathValue = dictionary["path"], let path = PlistType.string(pathValue),
-              path.hasPrefix("/"), path.utf8.count < 1_024, !path.contains("\0") else { return .opaque(element) }
-        var entry = CatalogEntry(bundleURL: URL(fileURLWithPath: path, isDirectory: true))
+        guard let dictionary = PlistType.dictionary(element) else { return .opaque(element) }
+        let bundleURL: URL
+        let bookmark: Data
+        var originalBookmark: Data?
+        if let rawBookmark = dictionary["bookmark"] {
+            guard let data = PlistType.data(rawBookmark), (1...CatalogLimits.maxBookmarkBytes).contains(data.count),
+                  let resolved = resolveBookmark(data) else { return .opaque(element) }
+            bundleURL = resolved.url.standardizedFileURL
+            originalBookmark = data
+            bookmark = resolved.isStale ? ((try? makeBookmark(for: bundleURL)) ?? data) : data
+        } else {
+            guard let rawPath = dictionary["path"], let path = PlistType.string(rawPath), path.hasPrefix("/"),
+                  path.utf8.count < 1_024, !path.contains("\0") else { return .opaque(element) }
+            bundleURL = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
+            guard let migrated = try? makeBookmark(for: bundleURL) else { return .opaque(element) }
+            bookmark = migrated
+        }
+        var entry = CatalogEntry(bundleURL: bundleURL)
+        entry.bookmark = bookmark
+        entry.bookmarkOrigin = CatalogBookmarkOrigin(originalBookmark)
         var rest = dictionary
         rest["path"] = nil
+        rest["bookmark"] = nil
         if let hint = dictionary["identity"], let text = PlistType.string(hint), BundleText.isCanonicalUUID(text) {
             entry.identityHint = text
             rest["identity"] = nil
-        }
-        if let bookmark = dictionary["bookmark"], let data = PlistType.data(bookmark) {
-            entry.bookmark = data
-            rest["bookmark"] = nil
         }
         entry.unknownKeys = UnknownKeys(rest)
         return .entry(entry)
@@ -412,14 +489,19 @@ public final class Catalog {
 
     private func writeIndex(slots: [Slot], topLevel: [String: Any]) throws {
         var root = topLevel
+        var writtenOrigins: [(CatalogBookmarkOrigin, Data)] = []
         root["schema_version"] = 1
-        root["machines"] = slots.map { slot -> Any in
+        root["machines"] = try slots.map { slot -> Any in
             switch slot {
             case .opaque(let value): return value
             case .entry(let entry):
                 var element = entry.unknownKeys.values
-                element["path"] = entry.bundleURL.path
-                if let bookmark = entry.bookmark { element["bookmark"] = bookmark }
+                let bookmark = try entry.bookmark ?? Self.makeBookmark(for: entry.bundleURL)
+                guard (1...CatalogLimits.maxBookmarkBytes).contains(bookmark.count) else {
+                    throw CatalogError.io(EFBIG)
+                }
+                element["bookmark"] = bookmark
+                writtenOrigins.append((entry.bookmarkOrigin, bookmark))
                 if let identity = entry.identityHint { element["identity"] = identity }
                 return element
             }
@@ -442,6 +524,7 @@ public final class Catalog {
         } catch {
             throw CatalogError.io(EIO)
         }
+        for (origin, bytes) in writtenOrigins { origin.bytes = bytes }
     }
 
     // MARK: helpers
@@ -449,6 +532,29 @@ public final class Catalog {
     /// Symbolic links of the parent path are resolved for the comparison only: `/var/...` and `/private/var/...` are one bundle.
     static func dedupeKey(_ url: URL) -> String {
         url.resolvingSymlinksInPath().path
+    }
+
+    private static func makeBookmark(for url: URL) throws -> Data {
+        guard url.isFileURL, !url.path.contains("\0") else { throw CatalogError.io(EINVAL) }
+        let data: Data
+        do {
+            data = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+        } catch { throw CatalogError.io(EIO) }
+        guard (1...CatalogLimits.maxBookmarkBytes).contains(data.count) else {
+            throw CatalogError.io(EFBIG)
+        }
+        return data
+    }
+
+    private static func resolveBookmark(_ data: Data) -> (url: URL, isStale: Bool)? {
+        var isStale = false
+        guard let url = try? URL(
+            resolvingBookmarkData: data,
+            options: [],
+            relativeTo: nil,
+            bookmarkDataIsStale: &isStale
+        ), url.isFileURL else { return nil }
+        return (url, isStale)
     }
 
     /// UUID of a valid `config.plist` at `url`, nil for a bundle that is not valid.

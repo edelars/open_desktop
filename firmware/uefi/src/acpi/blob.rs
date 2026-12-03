@@ -49,7 +49,7 @@ use super::fadt::{FACS_LEN, FacsError, FadtAddresses, FadtError, build_facs, bui
 use super::madt::{MadtError, build_madt_for_cpu_count};
 use super::manifest::{
     AcpiPmEntry, BoardManifest, DEVICE_ENTRY_SIZE, DeviceEntry, FLAG_PIO, FLAG_PRESENT, GSI_NONE,
-    IRQ_ACTIVE_LOW, IRQ_LEVEL, ManifestError, device_type,
+    IRQ_ACTIVE_LOW, IRQ_LEVEL, ManifestError, PciRoute, device_type,
 };
 use super::mcfg::{McfgError, build_mcfg};
 use super::rsdp::{RsdpError, build_rsdp, build_xsdt};
@@ -140,7 +140,10 @@ pub const fn manifest_hash(devices: &[DeviceEntry]) -> Result<[u8; 32], Manifest
 }
 
 /// The board manifest (types 1–8 and 10) and the validated PM entry (type 9).
-const fn split_devices(devices: &[DeviceEntry]) -> Result<(BoardManifest, AcpiPmEntry), BlobError> {
+const fn split_devices(
+    devices: &[DeviceEntry],
+    manifest: &mut BoardManifest,
+) -> Result<AcpiPmEntry, BlobError> {
     let filler = DeviceEntry {
         device_type: 0,
         flags: 0,
@@ -154,8 +157,9 @@ const fn split_devices(devices: &[DeviceEntry]) -> Result<(BoardManifest, AcpiPm
     let mut base_entries = [filler; 7];
     let mut count = 0;
     let mut pm: Option<AcpiPmEntry> = None;
-    let mut nvme = None;
+    let mut nvme_count = 0;
     let mut rtc = None;
+    let mut com2 = None;
     let mut i = 0;
     while i < devices.len() {
         let entry = devices[i];
@@ -163,26 +167,38 @@ const fn split_devices(devices: &[DeviceEntry]) -> Result<(BoardManifest, AcpiPm
         if entry.device_type == device_type::ACPI_PM {
             pm = Some(tri!(AcpiPmEntry::from_entry(&entry), BlobError::Manifest));
         } else if entry.device_type == device_type::NVME {
-            nvme = Some(entry);
+            nvme_count += 1;
+            if nvme_count > super::manifest::MAX_PCI_NVME {
+                return Err(BlobError::Manifest(ManifestError::BadPciNvme));
+            }
         } else if entry.device_type == device_type::RTC_CMOS {
             rtc = Some(entry);
+        } else if entry.device_type == device_type::COM2 {
+            if com2.is_some() {
+                return Err(BlobError::Manifest(ManifestError::DuplicateCom2));
+            }
+            com2 = Some(entry);
         } else if entry.device_type >= 1 && entry.device_type <= 7 && count < 7 {
             base_entries[count] = entry;
             count += 1;
         }
     }
-    let mut manifest = tri!(
-        BoardManifest::from_entries(base_entries),
-        BlobError::Manifest
-    );
-    if let Some(entry) = nvme {
-        manifest = tri!(manifest.with_nvme(&entry), BlobError::Manifest);
+    tri!(manifest.set_base_entries(base_entries), BlobError::Manifest);
+    i = 0;
+    while i < devices.len() {
+        if devices[i].device_type == device_type::NVME {
+            tri!(manifest.add_nvme(&devices[i]), BlobError::Manifest);
+        }
+        i += 1;
     }
     if let Some(entry) = rtc {
-        manifest = tri!(manifest.with_rtc(entry), BlobError::Manifest);
+        tri!(manifest.add_rtc(entry), BlobError::Manifest);
+    }
+    if let Some(entry) = com2 {
+        tri!(manifest.add_com2(entry), BlobError::Manifest);
     }
     match pm {
-        Some(pm) => Ok((manifest, pm)),
+        Some(pm) => Ok(pm),
         None => Err(BlobError::MissingAcpiPm),
     }
 }
@@ -218,7 +234,7 @@ const fn room(out: &[u8], needed: usize) -> Result<(), BlobError> {
 /// MCFG (only with a `PRESENT` PCIe ECAM entry), XSDT; the FACS follows the payload as a
 /// separate segment loaded at 0xE_F000 (see the module comment).
 pub const fn build_blob(devices: &[DeviceEntry], out: &mut [u8]) -> Result<usize, BlobError> {
-    Ok(tri!(build_segments::<true>(devices, out)).end)
+    Ok(tri!(build_segments::<true>(devices, &[], out)).end)
 }
 
 /// Split points in the serialized blob for the adjacent reclaim and NVS payloads.
@@ -228,16 +244,30 @@ pub(super) struct AcpiSegments {
     pub(super) end: usize,
 }
 
+/// The tables of `devices` plus the opt-in PCI functions `pci_functions` (found by the firmware's
+/// ECAM scan, not in the device table and not in the manifest hash; the packaged blob has none).
 pub(super) const fn build_segments<const PACKAGE: bool>(
     devices: &[DeviceEntry],
+    pci_functions: &[PciRoute],
     out: &mut [u8],
 ) -> Result<AcpiSegments, BlobError> {
-    build_segments_for_cpu_count::<PACKAGE>(devices, 1, out)
+    build_segments_for_cpu_count_and_routes::<PACKAGE>(devices, pci_functions, 1, out)
 }
 
 /// Runtime form of the shared ACPI builder, parameterized by the handoff CPU count.
+#[cfg(test)]
 pub(super) const fn build_segments_for_cpu_count<const PACKAGE: bool>(
     devices: &[DeviceEntry],
+    cpu_count: u16,
+    out: &mut [u8],
+) -> Result<AcpiSegments, BlobError> {
+    build_segments_for_cpu_count_and_routes::<PACKAGE>(devices, &[], cpu_count, out)
+}
+
+/// Runtime serializer for the handoff CPU count and PCI functions discovered through ECAM.
+pub(super) const fn build_segments_for_cpu_count_and_routes<const PACKAGE: bool>(
+    devices: &[DeviceEntry],
+    pci_functions: &[PciRoute],
     cpu_count: u16,
     out: &mut [u8],
 ) -> Result<AcpiSegments, BlobError> {
@@ -246,7 +276,16 @@ pub(super) const fn build_segments_for_cpu_count<const PACKAGE: bool>(
     } else {
         [0; 32]
     };
-    let (manifest, pm) = tri!(split_devices(devices));
+    let mut manifest = BoardManifest::empty();
+    let pm = tri!(split_devices(devices, &mut manifest));
+    let mut function = 0;
+    while function < pci_functions.len() {
+        tri!(
+            manifest.add_pci_function(pci_functions[function]),
+            BlobError::Manifest
+        );
+        function += 1;
+    }
     let with_mcfg = match manifest.device(device_type::PCIE_ECAM) {
         Some(ecam) => ecam.is_present(),
         None => false,

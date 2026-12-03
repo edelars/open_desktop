@@ -208,6 +208,8 @@ fn run_threaded(
             discard_startup_port_ticks: true,
             fetch_cache: members.fetch_cache,
             frame_observer: None,
+            #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
+            nvme_scalar: false,
         },
         |control| control.wait_finished(options.timeout),
     )

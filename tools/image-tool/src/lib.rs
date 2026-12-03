@@ -251,7 +251,7 @@ pub fn check_file(path: &Path, parents: &[(u64, PathBuf)]) -> InspectReport {
     inspect_file(path, InspectMode::Check, parents)
 }
 
-const USAGE: &str = "usage: od-image-tool info <image>\n       od-image-tool check <image> [--parent UID=PATH]...\n       od-image-tool export <image> <out.raw> [--snapshot ID] [--parent UID=PATH]...\n       od-image-tool salvage <image> <new.img> <report.txt> [--snapshot ID] [--parent UID=PATH]... [--accept-partial]\n       od-image-tool import <in.raw> <new.img>\n       od-image-tool create-raw <directory> <name> <capacity-bytes> (macOS)\n       od-image-tool import-install-media <image.iso> <out.raw>\n       od-image-tool make-data-disk <manifest.json> <out.raw> [--nonce VALUE]\n       od-image-tool add-install-file <in.raw> <out.raw> <path-in-media> <file>\n";
+const USAGE: &str = "usage: od-image-tool info <image>\n       od-image-tool check <image> [--parent UID=PATH]...\n       od-image-tool export <image> <out.raw> [--snapshot ID] [--parent UID=PATH]...\n       od-image-tool salvage <image> <new.img> <report.txt> [--snapshot ID] [--parent UID=PATH]... [--accept-partial]\n       od-image-tool import <in.raw> <new.img>\n       od-image-tool create-raw <directory> <name> <capacity-bytes> (macOS)\n       od-image-tool import-install-media <image.iso> <out.raw>\n       od-image-tool make-data-disk <manifest.json> <out.raw> [--nonce VALUE]\n       od-image-tool make-tools-disk <manifest.json> <out.raw>\n       od-image-tool verify-tools-disk <manifest.json> <image.raw> <expected-image-sha256>\n       od-image-tool add-install-file <in.raw> <out.raw> <path-in-media> <file>\n";
 
 /// Result of one invocation: the status and what to print.
 #[derive(Debug, Eq, PartialEq)]
@@ -279,6 +279,8 @@ enum Command {
     CreateRaw,
     ImportInstallMedia,
     MakeDataDisk,
+    MakeToolsDisk,
+    VerifyToolsDisk,
     AddInstallFile,
 }
 
@@ -287,8 +289,8 @@ impl Command {
         match self {
             Self::Info | Self::Check => 1,
             Self::Export | Self::Import | Self::ImportInstallMedia => 2,
-            Self::Salvage | Self::CreateRaw => 3,
-            Self::MakeDataDisk => 2,
+            Self::Salvage | Self::CreateRaw | Self::VerifyToolsDisk => 3,
+            Self::MakeDataDisk | Self::MakeToolsDisk => 2,
             Self::AddInstallFile => 4,
         }
     }
@@ -323,6 +325,8 @@ fn parse(args: &[OsString]) -> Result<Parsed<'_>, Run> {
         "import" => Command::Import,
         "import-install-media" => Command::ImportInstallMedia,
         "make-data-disk" => Command::MakeDataDisk,
+        "make-tools-disk" => Command::MakeToolsDisk,
+        "verify-tools-disk" => Command::VerifyToolsDisk,
         "add-install-file" => Command::AddInstallFile,
         #[cfg(target_os = "macos")]
         "create-raw" => Command::CreateRaw,
@@ -390,6 +394,10 @@ fn parse(args: &[OsString]) -> Result<Parsed<'_>, Run> {
             Command::CreateRaw => "create-raw needs a directory, name and capacity-bytes",
             Command::ImportInstallMedia => "import-install-media needs an ISO and an output path",
             Command::MakeDataDisk => "make-data-disk needs a manifest and an output path",
+            Command::MakeToolsDisk => "make-tools-disk needs a manifest and an output path",
+            Command::VerifyToolsDisk => {
+                "verify-tools-disk needs a manifest, an image path and an expected SHA-256"
+            }
             Command::AddInstallFile => {
                 "add-install-file needs an input disk, an output path, a path in the media and a file"
             }
@@ -435,6 +443,12 @@ pub fn run(args: &[OsString]) -> Run {
         ),
         (Command::ImportInstallMedia, [src, out]) => {
             import_install_media(Path::new(src), Path::new(out))
+        }
+        (Command::VerifyToolsDisk, [manifest, image, digest]) => {
+            media::verify_tools_disk(Path::new(manifest), Path::new(image), digest.to_str())
+        }
+        (Command::MakeToolsDisk, [manifest, out]) => {
+            media::make_tools_disk(Path::new(manifest), Path::new(out))
         }
         (Command::MakeDataDisk, [manifest, out]) => {
             media::make_data_disk(Path::new(manifest), Path::new(out), parsed.nonce)
@@ -650,7 +664,7 @@ fn convert_install_media(input: &Path, target: &Path) -> Result<Lines, media::Re
     let source =
         CheckedStorage::new(lease).map_err(|_| media::Refusal::new(Outcome::Io, "io_error"))?;
     let plan = InstallMedia::from_iso(&source).map_err(|e| media::plan_refusal(&e))?;
-    let written = media::write_and_publish(&plan, &source, target, fresh_uid(), false, || Ok(()))?;
+    let written = media::write_and_publish(&plan, &source, target, fresh_uid(), false, |_| Ok(()))?;
     let mut lines = Lines::new("import-install-media");
     lines
         .put("outcome", "ok")

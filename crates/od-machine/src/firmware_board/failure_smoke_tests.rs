@@ -240,7 +240,7 @@ fn firmware_failure_smoke_without_tpm_or_secure_boot() {
     drop(board);
 
     let storage = FirmwareBoardConfig {
-        nvme: Some(NvmeConfig::default()),
+        nvme: vec![NvmeConfig::default()],
         nvram: Some(NvramConfig::Empty),
         ..FirmwareBoardConfig::default()
     };

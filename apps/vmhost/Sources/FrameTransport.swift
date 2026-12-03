@@ -13,7 +13,8 @@ import ODHostABI
 // Writer side of frame transport v3 (protocols/control/FRAME_TRANSPORT_V1.md; section 10 is the cursor, S10-14;
 // section 11 is up to two screens, S10-15: one shared-memory object and one notification stream per screen).
 //
-// TEST-ONLY entry point: `--display-smoke pattern` runs a VMHost without a guest.
+// TEST-ONLY entry point: `--display-smoke pattern` runs a VMHost without a guest. `--display-smoke probe --display-screens 2`
+// uses the S10-15 two-screen guest image through test-only profile 16.
 // It creates a display session with OD_DISPLAY_PROFILE_TEST_PATTERN (one screen) or, with `--display-screens 2`,
 // OD_DISPLAY_PROFILE_TWO_SCREENS_TEST (profile 4), publishes the frame of each screen into the shared-memory
 // slot of its object and notifies the reader.
@@ -75,12 +76,15 @@ struct DisplaySmokeOptions {
     let holdUntilClaim: Bool
     /// S10-16: descriptor of the input channel (INPUT_TRANSPORT_V1.md 2.2); nil = no input channel.
     let inputFD: Int32?
+    let inputVersion: UInt16
     /// S10-16, test-only: print the records that leave the VMHost input queue (section 10) instead of leaving them in the queue.
     let inputTrace: Bool
-    /// S10-15, test-only: 1 (default, transport v3 with one screen) or 2 (two screens, profile 4).
+    /// S10-15, test-only: 1 (default) or 2 (profile 4 pattern / profile 16 guest probe).
     let screens: Int
     /// S10-24, test-only fault injection (DisplayFaultHook.swift); parsed in every build, acted on only in a debug build.
     let testFault: DisplayTestFault?
+    /// S10-15, DEBUG-only event from the window harness; causes one post-close frame through the existing writer.
+    let windowLifecycleTriggerFD: Int32?
 
     /// Returns nil when `--display-smoke` is absent (normal VMHost path).
     static func parse(_ args: [String]) throws -> DisplaySmokeOptions? {
@@ -89,9 +93,11 @@ struct DisplaySmokeOptions {
         var pollHz = 60
         var hold = false
         var inputFD: Int32?
+        var inputVersion: UInt16 = 1
         var inputTrace = false
         var screens = 1
         var testFault: DisplayTestFault?
+        var windowLifecycleTriggerFD: Int32?
         var profile: DisplaySmokeProfile?
         var probeBudget: UInt64?
         var index = 0
@@ -121,6 +127,9 @@ struct DisplaySmokeOptions {
             case "--input-fd":
                 guard let fd = Int32(value), fd >= 0 else { throw FrameTransportError.usage }
                 inputFD = fd
+            case "--input-version":
+                guard let version = UInt16(value), version == 1 || version == 2 else { throw FrameTransportError.usage }
+                inputVersion = version
             case "--input-trace":
                 guard value == "1" else { throw FrameTransportError.usage }
                 inputTrace = true
@@ -131,23 +140,35 @@ struct DisplaySmokeOptions {
                 // S10-24: the hook exists only in a debug build; a release build refuses the flag like any unknown one.
                 guard DisplayTestFault.isCompiledIn, let fault = DisplayTestFault.parse(value) else { throw FrameTransportError.usage }
                 testFault = fault
+            case "--display-window-lifecycle-trigger-fd":
+                guard let fd = Int32(value), fd >= 0 else { throw FrameTransportError.usage }
+                windowLifecycleTriggerFD = fd
             default:
                 throw FrameTransportError.usage
             }
             index += 2
         }
         guard socketFD >= 0, let profile else { throw FrameTransportError.usage }
-        // The probe is one screen and the only profile with a guest to run; the budget has no meaning without it.
-        guard profile == .probe || probeBudget == nil, profile == .pattern || screens == 1 else {
+        // The probe is the only profile with a guest to run; its bounded budget has no meaning without it.
+        guard profile == .probe || probeBudget == nil, screens == 1 || screens == 2 else {
             throw FrameTransportError.usage
         }
         // The input descriptor must be another one than the frame socket; the trace needs a channel.
         guard inputFD != socketFD, inputFD != nil || !inputTrace else { throw FrameTransportError.usage }
-        // The fault hook drives screen 0 of the test pattern; it excludes the other profiles and the gate.
-        guard testFault == nil || (profile == .pattern && screens == 1 && !hold) else { throw FrameTransportError.usage }
+        guard inputFD != nil || inputVersion == 1 else { throw FrameTransportError.usage }
+        guard windowLifecycleTriggerFD.map({ $0 != socketFD && $0 != inputFD }) ?? true,
+              (testFault == .windowLifecycle) == (windowLifecycleTriggerFD != nil) else {
+            throw FrameTransportError.usage
+        }
+        // S10-24 fault hooks drive screen 0 on one-screen profile 1. The S10-15 lifecycle hook is the only two-screen
+        // exception: it publishes profile-4 screen frames first, then one bounded screen-0 follow-up generation.
+        guard testFault == nil || (profile == .pattern && !hold
+              && (screens == 1 || (screens == 2 && testFault == .windowLifecycle))) else {
+            throw FrameTransportError.usage
+        }
         return DisplaySmokeOptions(
-            socketFD: socketFD, profile: profile, probeBudget: probeBudget ?? defaultProbeBudget, pollHz: pollHz, holdUntilClaim: hold, inputFD: inputFD, inputTrace: inputTrace,
-            screens: screens, testFault: testFault)
+            socketFD: socketFD, profile: profile, probeBudget: probeBudget ?? defaultProbeBudget, pollHz: pollHz, holdUntilClaim: hold, inputFD: inputFD, inputVersion: inputVersion, inputTrace: inputTrace,
+            screens: screens, testFault: testFault, windowLifecycleTriggerFD: windowLifecycleTriggerFD)
     }
 }
 
@@ -634,6 +655,7 @@ final class FrameTransportWriter {
     }
 
     var hasPendingOutput: Bool { !queue.isEmpty }
+    var statistics: String { queue.statistics }
 
     func flush(fd: Int32) throws { try queue.flush(fd: fd) }
 
@@ -670,7 +692,8 @@ final class FrameTransportWriter {
     /// synthetic writer without a device (FRAME_TRANSPORT_V1.md 11.10, item 5).
     func publishFrame(
         mode: od_display_mode,
-        read: (UnsafeMutablePointer<UInt8>, Int, inout od_display_frame_info) -> UInt32
+        read: (UnsafeMutablePointer<UInt8>, Int, inout od_display_frame_info) -> UInt32,
+        benchmarkSample: ((UInt64, UInt64, UInt64, UInt64) -> Void)? = nil
     ) throws -> Bool {
         // 11.5: a screen whose last MODE is inactive (no signal, disabled) has no frame to publish; nothing is chosen,
         // invalidated or read for it. A frame of a newer mode queues its MODE first, below.
@@ -692,7 +715,11 @@ final class FrameTransportWriter {
         var info = od_display_frame_info()
         info.abi_version = vmhost_display_abi_version_v1()
         info.struct_size = UInt32(OD_DISPLAY_FRAME_INFO_SIZE_V1)
+        let copyWallStart = benchmarkSample == nil ? 0 : DispatchTime.now().uptimeNanoseconds
+        let copyCPUStart = benchmarkSample == nil ? 0 : s10BenchmarkThreadCPUTimeNs()
         let status = read(slotPixels(slot), length, &info)
+        let copyCPUTime = benchmarkSample == nil ? 0 : s10BenchmarkThreadCPUTimeNs() &- copyCPUStart
+        let copyWallTime = benchmarkSample == nil ? 0 : DispatchTime.now().uptimeNanoseconds &- copyWallStart
         if status != OD_DISPLAY_STATUS_OK.rawValue {
             switch status {
             case OD_DISPLAY_STATUS_NO_FRAME.rawValue, OD_DISPLAY_STATUS_NO_ACTIVE_MODE.rawValue,
@@ -728,9 +755,11 @@ final class FrameTransportWriter {
         odft_store_relaxed_u64(word64(descriptor + 48), 0)
         odft_store_relaxed_u64(word64(descriptor + 56), 0)
         odft_store_release_u64(word64(descriptor), generation)
+        let publishMachTime = benchmarkSample == nil ? 0 : s10BenchmarkMachTimeNs()
         slotGeneration[slot] = generation
         front = slot
         lastPublished = generation
+        benchmarkSample?(generation, copyWallTime, copyCPUTime, publishMachTime)
         // Step 8: the socket write happens after the publication.
         queue.queueFrame(screen: screen, Message.frame(generation: generation, modeChangeCount: modeCount, slot: UInt32(slot), screen: UInt32(screen)))
         return true
@@ -905,6 +934,141 @@ enum DisplaySmoke {
         return writers
     }
 
+    /// Test-only same-owner producer for S10-16: publish one firmware-owner frame over the existing frame transport.
+    /// The `read` closure supplies bytes and metadata from the same C owner token; no display session is created here.
+    static func publishOwnerFrame(
+        on fd: Int32,
+        mode: od_display_mode,
+        read: (UnsafeMutablePointer<UInt8>, Int, inout od_display_frame_info) -> UInt32
+    ) throws -> UInt64? {
+        guard mode.flags & vmhost_display_mode_flag_active() != 0,
+              mode.width > 0, mode.height > 0, mode.mode_change_count > 0 else {
+            throw FrameTransportError.hostRefusal("owner frame publication requires an active mode")
+        }
+        // Protect every protocol write, including VERSION on a foreign HELLO, from SIGPIPE.
+        var noSignal: Int32 = 1
+        guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
+            throw FrameTransportError.channel("owner frame SO_NOSIGPIPE errno \(errno)")
+        }
+        guard let hello = try readHello(from: fd) else {
+            throw FrameTransportError.channel("EOF before owner frame HELLO")
+        }
+        guard Array(hello[0..<4]) == Message.magic else {
+            throw FrameTransportError.protocolViolation("owner frame HELLO has foreign magic")
+        }
+        let peerVersion: UInt16 = readLE(hello, 4, as: UInt16.self)
+        guard peerVersion == Message.version else {
+            let reply = Message.header(kind: Message.kindVersion, payloadLength: 0)
+            _ = reply.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, $0.count, 0) }
+            throw FrameTransportError.hostRefusal("owner frame peer version \(peerVersion) is not \(Message.version)")
+        }
+        let kind: UInt16 = readLE(hello, 6, as: UInt16.self)
+        let reserved: UInt32 = readLE(hello, 8, as: UInt32.self)
+        let length: UInt32 = readLE(hello, 12, as: UInt32.self)
+        guard kind == Message.kindHello, reserved == 0, length == 0 else {
+            throw FrameTransportError.protocolViolation("malformed owner frame HELLO")
+        }
+
+        let flags = fcntl(fd, F_GETFL)
+        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else {
+            throw FrameTransportError.channel("owner frame O_NONBLOCK errno \(errno)")
+        }
+        let queue = NotificationQueue()
+        let writer = try FrameTransportWriter(maxWidth: mode.width, maxHeight: mode.height,
+                                              screen: 0, queue: queue)
+        try writer.sendAnnounce(on: fd, screenCount: 1)
+        try writer.queueMode(count: mode.mode_change_count, active: true, width: mode.width,
+                             height: mode.height, stride: mode.stride, format: mode.format)
+        try flushOwnerFrameOutput(writer, fd: fd)
+        let published = try writer.publishFrame(mode: mode, read: read)
+        try flushOwnerFrameOutput(writer, fd: fd)
+        fputs("od-vmhost-smoke: owner frame notification queue \(queue.statistics)\n", stderr)
+        return published ? writer.lastPublishedGeneration : nil
+    }
+
+    /// Persistent same-owner publication used only by the combined input/ConIn smoke. The writer and shared-memory
+    /// mapping remain alive across READY, DOWN, and UP so an independent reader observes one ODFT connection.
+    static func openOwnerFrameStream(
+        on fd: Int32,
+        mode: od_display_mode,
+        read: (UnsafeMutablePointer<UInt8>, Int, inout od_display_frame_info) -> UInt32,
+        benchmarkSample: ((UInt64, UInt64, UInt64, UInt64) -> Void)? = nil
+    ) throws -> OwnerFrameStream {
+        guard mode.flags & vmhost_display_mode_flag_active() != 0,
+              mode.width > 0, mode.height > 0, mode.mode_change_count > 0 else {
+            throw FrameTransportError.hostRefusal("owner frame stream requires an active mode")
+        }
+        var noSignal: Int32 = 1
+        guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
+            throw FrameTransportError.channel("owner frame SO_NOSIGPIPE errno \(errno)")
+        }
+        guard let hello = try readHello(from: fd) else { throw FrameTransportError.channel("EOF before owner frame HELLO") }
+        guard Array(hello[0..<4]) == Message.magic else { throw FrameTransportError.protocolViolation("owner frame HELLO has foreign magic") }
+        let peerVersion: UInt16 = readLE(hello, 4, as: UInt16.self)
+        guard peerVersion == Message.version else {
+            let reply = Message.header(kind: Message.kindVersion, payloadLength: 0)
+            _ = reply.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, $0.count, 0) }
+            throw FrameTransportError.hostRefusal("owner frame peer version \(peerVersion) is not \(Message.version)")
+        }
+        let kind: UInt16 = readLE(hello, 6, as: UInt16.self)
+        let reserved: UInt32 = readLE(hello, 8, as: UInt32.self)
+        let length: UInt32 = readLE(hello, 12, as: UInt32.self)
+        guard kind == Message.kindHello, reserved == 0, length == 0 else {
+            throw FrameTransportError.protocolViolation("malformed owner frame HELLO")
+        }
+        let flags = fcntl(fd, F_GETFL)
+        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else {
+            throw FrameTransportError.channel("owner frame O_NONBLOCK errno \(errno)")
+        }
+        let writer = try FrameTransportWriter(maxWidth: mode.width, maxHeight: mode.height, screen: 0)
+        try writer.sendAnnounce(on: fd, screenCount: 1)
+        try writer.queueMode(count: mode.mode_change_count, active: true, width: mode.width, height: mode.height,
+                             stride: mode.stride, format: mode.format)
+        try flushOwnerFrameOutput(writer, fd: fd)
+        guard try writer.publishFrame(mode: mode, read: read, benchmarkSample: benchmarkSample) else {
+            throw FrameTransportError.hostRefusal("owner READY frame was not published")
+        }
+        try flushOwnerFrameOutput(writer, fd: fd)
+        return OwnerFrameStream(fd: fd, writer: writer)
+    }
+
+    /// Queues and fully drains one newer frame on the persistent owner stream.
+    static func publishOwnerFrame(
+        stream: OwnerFrameStream,
+        mode: od_display_mode,
+        read: (UnsafeMutablePointer<UInt8>, Int, inout od_display_frame_info) -> UInt32,
+        benchmarkSample: ((UInt64, UInt64, UInt64, UInt64) -> Void)? = nil
+    ) throws -> UInt64? {
+        guard mode.flags & vmhost_display_mode_flag_active() != 0,
+              mode.width > 0, mode.height > 0, mode.mode_change_count > 0 else {
+            throw FrameTransportError.hostRefusal("owner frame publication requires an active mode")
+        }
+        if mode.mode_change_count != stream.writer.queuedMode {
+            try stream.writer.queueMode(count: mode.mode_change_count, active: true, width: mode.width,
+                                        height: mode.height, stride: mode.stride, format: mode.format)
+        }
+        let published = try stream.writer.publishFrame(mode: mode, read: read, benchmarkSample: benchmarkSample)
+        try flushOwnerFrameOutput(stream.writer, fd: stream.fd)
+        return published ? stream.writer.lastPublishedGeneration : nil
+    }
+
+    /// The one-frame smoke has no event loop after this helper returns, so it must drain the existing writer queue before
+    /// releasing its shared-memory mapping. Partial sends/EAGAIN retain FRAME_TRANSPORT's normal queue state.
+    private static func flushOwnerFrameOutput(_ writer: FrameTransportWriter, fd: Int32) throws {
+        let deadline = DispatchTime.now().uptimeNanoseconds + 5_000_000_000
+        while writer.hasPendingOutput {
+            try writer.flush(fd: fd)
+            if !writer.hasPendingOutput { return }
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard now < deadline else { throw FrameTransportError.channel("owner frame output timed out before FRAME drained") }
+            let remainingMs = Int32(min(100, max(1, (deadline - now + 999_999) / 1_000_000)))
+            let events = try wait(fd: fd, events: Int16(POLLOUT), timeoutMs: remainingMs)
+            if events & Int16(POLLERR | POLLHUP | POLLNVAL) != 0 {
+                throw FrameTransportError.channel("owner frame peer closed before queued output drained")
+            }
+        }
+    }
+
     /// Mode, flags and counters of one screen (DISPLAY_DEVICE.md 16.10). Flags: 1 ACTIVE, 2 HAS_FRAME, 4 DISABLED.
     static func screenMode(_ session: OpaquePointer, screen: Int) throws -> od_display_screen_mode {
         var mode = od_display_screen_mode()
@@ -981,14 +1145,16 @@ enum DisplaySmoke {
         var one: Int32 = 1
         _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
         // S10-16: the input channel exists only with --input-fd (CLOEXEC and non-blocking are set here).
-        let input = try options.inputFD.map { try InputHostChannel(fd: $0, trace: options.inputTrace) }
+        let input = try options.inputFD.map { try InputHostChannel(fd: $0, trace: options.inputTrace, protocolVersion: options.inputVersion) }
 
         var config = od_display_session_config()
         config.abi_version = vmhost_display_abi_version_v1()
         config.struct_size = UInt32(OD_DISPLAY_SESSION_CONFIG_SIZE_V1)
-        // Profile 1: one screen; profile 4 (test-only): two screens (DISPLAY_DEVICE.md 16.2); profile 2 (S10-09): the guest probe.
+        // Profiles 1/4: pattern; profile 2: one-screen guest probe; profile 16: test-only two-screen guest probe.
         switch options.profile {
-        case .probe: config.profile = OD_DISPLAY_PROFILE_STAGE10_PROBE.rawValue
+        case .probe:
+            config.profile = options.screens == 2 ? OD_DISPLAY_PROFILE_STAGE10_TWO_SCREEN_PROBE_TEST.rawValue
+                : OD_DISPLAY_PROFILE_STAGE10_PROBE.rawValue
         case .pattern:
             config.profile = options.screens == 2 ? OD_DISPLAY_PROFILE_TWO_SCREENS_TEST.rawValue
                 : OD_DISPLAY_PROFILE_TEST_PATTERN.rawValue
@@ -1067,7 +1233,9 @@ enum DisplaySmoke {
             }
         }
         #if DEBUG
-        let faultDriver = options.testFault.map { DisplayFaultDriver(fault: $0) }
+        let faultDriver = options.testFault.map {
+            DisplayFaultDriver(fault: $0, windowLifecycleTriggerFD: options.windowLifecycleTriggerFD)
+        }
         #endif
         while true {
             // One quantum, then a check no more often than the poll rate (the wait below).
@@ -1148,4 +1316,25 @@ enum DisplaySmoke {
             }
         }
     }
+}
+
+/// Owns one ODFT socket, writer, and shared-memory mapping across multiple publications.
+final class OwnerFrameStream {
+    fileprivate let fd: Int32
+    fileprivate let writer: FrameTransportWriter
+    var statistics: String { writer.statistics }
+    private var closed = false
+
+    fileprivate init(fd: Int32, writer: FrameTransportWriter) {
+        self.fd = fd
+        self.writer = writer
+    }
+
+    func close() {
+        guard !closed else { return }
+        closed = true
+        Darwin.close(fd)
+    }
+
+    deinit { close() }
 }

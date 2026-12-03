@@ -417,7 +417,7 @@ fn load_linux_direct_board_inner(
         vcpu_count,
         ram_bytes: input.ram_bytes,
         nvme_pci: nvme.is_some(),
-        nvme,
+        nvme: nvme.into_iter().collect(),
         acpi_pm: true,
         acpi_tables: true,
         pci_ecam: true,
@@ -2176,6 +2176,137 @@ impl UnifiedGuestCpl0Cells {
     }
 }
 
+/// Persistent Windows unified execution state. Construction configures the board but does not
+/// execute guest instructions. A session must be discarded after a terminal result.
+pub struct FirmwareUnifiedExecutor {
+    board: LoadedFirmwareBoard,
+    profile: LinuxCpl0Profile,
+    cpu: LinuxVcpuCells,
+    pci: Cell<u32>,
+    cr8: Cell<u8>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    terminal: bool,
+    fetch_cache: bool,
+}
+
+/// A stop request can be set from another thread and cannot be cleared.
+#[derive(Clone)]
+pub struct FirmwareUnifiedStop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl FirmwareUnifiedStop {
+    pub fn request(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// One call's result. `run.exit` keeps the typed CPU, backend and integration distinctions;
+/// `stop_reason` distinguishes ACPI S5/reset from a CPU triple-fault shutdown.
+#[derive(Debug)]
+pub enum FirmwareUnifiedQuantum {
+    Run(crate::FirmwareRunReport),
+    HostStopped {
+        retired: u64,
+        virtual_ns: u64,
+    },
+    Failed {
+        error: crate::FirmwareBoardError,
+        retired: u64,
+    },
+    Terminal,
+}
+
+impl FirmwareUnifiedExecutor {
+    pub fn new(mut board: LoadedFirmwareBoard) -> Result<Self, crate::FirmwareBoardError> {
+        if !board.has_firmware_entry() || !board.has_linux_profile() || board.vcpu_count() != 1 {
+            return Err(crate::FirmwareBoardError::Config(
+                "persistent Windows unified executor needs a single-vCPU firmware board with the Linux profile",
+            ));
+        }
+        if !board.pit_ioapic_irq_available() {
+            return Err(crate::FirmwareBoardError::Config(
+                "persistent Windows unified executor needs the PIT IOAPIC source",
+            ));
+        }
+        crate::firmware_board::model_unified_entry_descriptors(board.state_mut());
+        let members = UnifiedGuest::Windows.cpl0_set_members();
+        let profile = LinuxCpl0Profile::new(members, true, board.efer());
+        let cpu = LinuxVcpuCells::from_vcpu(board.vcpu(BOOT_VCPU_INDEX).expect("boot vCPU"));
+        let pci = Cell::new(board.pci_config_address());
+        if board.bus().msr_gp_journal().is_none() {
+            board.bus_mut().enable_msr_gp_journal(MSR_GP_JOURNAL_LIMIT);
+        }
+        board.enable_clock_owner()?;
+        assert!(board.enable_pit_ioapic_irq() && board.enable_uart_ioapic_irq4());
+        board.serve_firmware_set_windows();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        board.set_host_stop(stop.clone());
+        Ok(Self {
+            board,
+            profile,
+            cpu,
+            pci,
+            cr8: Cell::new(0),
+            stop,
+            terminal: false,
+            fetch_cache: members.fetch_cache,
+        })
+    }
+
+    /// The flag is sticky: once set this executor never resumes.
+    pub fn stop_handle(&self) -> FirmwareUnifiedStop {
+        FirmwareUnifiedStop(self.stop.clone())
+    }
+
+    pub fn board(&self) -> &LoadedFirmwareBoard {
+        &self.board
+    }
+
+    pub fn run_quantum(&mut self, budget: u64) -> FirmwareUnifiedQuantum {
+        if self.terminal {
+            return FirmwareUnifiedQuantum::Terminal;
+        }
+        if self.stop.load(std::sync::atomic::Ordering::Acquire) {
+            self.terminal = true;
+            return FirmwareUnifiedQuantum::HostStopped {
+                retired: 0,
+                virtual_ns: self.board.clock().now_ns(),
+            };
+        }
+        let set = self
+            .profile
+            .bind(&self.cpu, &self.pci, |_| {})
+            .with_cr8_tpr(&self.cr8);
+        let result =
+            self.board
+                .run_linux_boot_cpl0_set(budget, &set, false, self.fetch_cache, true);
+        self.cpu
+            .write_back(self.board.vcpu_mut(BOOT_VCPU_INDEX).expect("boot vCPU"));
+        self.board.set_pci_config_address(self.pci.get());
+        match result {
+            Err(failure) => {
+                self.terminal = true;
+                FirmwareUnifiedQuantum::Failed {
+                    error: failure.error,
+                    retired: failure.retired,
+                }
+            }
+            Ok(report) => {
+                if self.board.take_host_stop_honoured() {
+                    self.terminal = true;
+                    FirmwareUnifiedQuantum::HostStopped {
+                        retired: report.run.retired,
+                        virtual_ns: report.run.virtual_ns,
+                    }
+                } else {
+                    self.terminal =
+                        !matches!(report.run.exit, crate::PagedProbeExit::BudgetExhausted);
+                    FirmwareUnifiedQuantum::Run(report.run)
+                }
+            }
+        }
+    }
+}
+
 /// [`run_firmware_unified_profiled`] for a chosen [`UnifiedGuest`] (S7-32).
 pub fn run_firmware_unified_guest(
     board: &mut LoadedFirmwareBoard,
@@ -2303,6 +2434,13 @@ fn run_firmware_unified_guest_inner(
             quanta: 0,
         },
     ));
+    // ISSUE-702: the Linux guest runs on the 8259 model (PIT -> IR0, UART -> IR4); the INTx lines
+    // of the opt-in PCI functions reach only the IOAPIC, so they would never reach this guest.
+    if !windows && board.has_opt_in_pci_function() {
+        return Err(crate::FirmwareBoardError::Config(
+            "run_firmware_unified (Linux) does not deliver the xHCI, NIC and audio INTx lines (8259 model)",
+        ));
+    }
     // The entry state of a ROM models no descriptors; see `model_unified_entry_descriptors`.
     crate::firmware_board::model_unified_entry_descriptors(board.state_mut());
 
@@ -2337,9 +2475,9 @@ fn run_firmware_unified_guest_inner(
     }
     // S7-32: the Windows guest runs on the xAPIC platform the MADT describes (one LAPIC, the
     // IOAPIC with the ISA overrides): PIT channel 0 -> INTIN2, COM1 -> INTIN4 and the PCI INTx
-    // lines (NVMe GSI 16, xHCI 17, NIC 18) through the IOAPIC, MSI-X to the LAPIC, the LAPIC timer
-    // dispatched by the clock owner, and CR8 bound to the TPR (`with_cr8_tpr`, see
-    // `Cr8TprLink`). The windows of the LAPIC and IOAPIC open here, before the set windows are
+    // lines (NVMe GSI 16, xHCI 17, NIC 18, audio 19) through the IOAPIC, MSI-X to the LAPIC,
+    // the LAPIC timer dispatched by the clock owner, and CR8 bound to the TPR (`with_cr8_tpr`,
+    // see `Cr8TprLink`). The windows of the LAPIC and IOAPIC open here, before the set windows are
     // taken from the bus. The 8259 is still bound as ports (the firmware masks it) but injects
     // nothing: one board source at a time.
     let cr8 = Cell::new(0u8);
@@ -3069,7 +3207,7 @@ mod tests {
         let file = bzimage();
         // The hash of a board with an NVMe controller: other devices, other manifest.
         let foreign = FirmwareBoardConfig {
-            nvme: Some(crate::NvmeConfig::default()),
+            nvme: vec![crate::NvmeConfig::default()],
             pci_ecam: true,
             acpi_pm: true,
             acpi_tables: true,
@@ -3297,7 +3435,7 @@ mod tests {
         let file = bzimage_with_entry(&[0xf4]); // HLT
         let hash = FirmwareBoardConfig {
             nvme_pci: true,
-            nvme: Some(NvmeConfig::default()),
+            nvme: vec![NvmeConfig::default()],
             acpi_pm: true,
             acpi_tables: true,
             pci_ecam: true,
@@ -18496,6 +18634,81 @@ mod tests {
             let (state, _) = run_hook(&mut boot, 1, &mut source, &mut counters, false);
             assert_eq!(counters.irqs_delivered, 1);
             assert_eq!(state.rip, IRQ_HANDLER_AT + 1);
+        }
+
+        #[test]
+        fn split_partial_rep_skips_boundary_with_pending_irq() {
+            // Synthetic host fixture: split after one low-level REP iteration slice, then
+            // resume through the board loop with the same pending interrupt as a whole run.
+            fn setup() -> LinuxDirectBoot {
+                let (mut boot, _) = irq_board(&[0xF3, 0x48, 0xA5, CLD]);
+                write_phys(&mut boot, REP_SRC + 0x20000, &rep_pattern());
+                let state = boot.board.state_mut();
+                state.gpr[Register::Rsi as usize] = REP_SRC + 0x20000;
+                state.gpr[Register::Rdi as usize] = REP_DST;
+                state.gpr[Register::Rcx as usize] = REP_QWORDS;
+                boot
+            }
+            let cli = CliProfile::NonPviLong64V1;
+            let set = minimal_set(&cli).with_user_mode();
+            let mut whole = setup();
+            let whole_irq = ScriptedSource::default();
+            {
+                let mut script = whole_irq.0.lock().unwrap();
+                script.pending = Some(IRQ_VECTOR);
+                script.pending_after_queries = 1;
+            }
+            whole.board.set_irq_source(Box::new(whole_irq.clone()));
+            let whole_report = whole
+                .board
+                .run_linux_boot_cpl0_set(2, &set, false, false, true)
+                .unwrap();
+            let mut split = setup();
+            let (cr3, efer) = (split.board.cr3(), split.board.efer());
+            let mut state = split.board.state().clone();
+            state.cr3 = Some(cr3);
+            let first = run_cpl0_set_paged_2m_ram(
+                &mut state,
+                split.board.bus_mut(),
+                cr3,
+                efer,
+                long64(),
+                2,
+                INTEGER_FLAGS,
+                &set,
+                None,
+                || false,
+                |_| {},
+            );
+            assert_eq!(
+                first.exit,
+                PagedCpl0SetExit::Run(RunExit::RepIterationBudgetExhausted)
+            );
+            assert_eq!(first.instructions_executed, 0);
+            state.cr3 = None;
+            *split.board.state_mut() = state;
+            split
+                .board
+                .vcpu_mut(BOOT_VCPU_INDEX)
+                .unwrap()
+                .skip_first_boundary = true;
+            let split_irq = ScriptedSource::default();
+            split_irq.0.lock().unwrap().pending = Some(IRQ_VECTOR);
+            split.board.set_irq_source(Box::new(split_irq.clone()));
+            let split_report = split
+                .board
+                .run_linux_boot_cpl0_set(2, &set, false, false, true)
+                .unwrap();
+            assert_eq!(whole_report.run.exit, split_report.run.exit);
+            assert_eq!(whole_report.run.retired, split_report.run.retired);
+            assert_eq!(whole.board.state(), split.board.state());
+            assert_eq!(
+                read_bytes(&mut whole, REP_DST, REP_QWORDS * 8),
+                read_bytes(&mut split, REP_DST, REP_QWORDS * 8)
+            );
+            assert_eq!(whole_irq.0.lock().unwrap().acked, [IRQ_VECTOR]);
+            assert_eq!(split_irq.0.lock().unwrap().acked, [IRQ_VECTOR]);
+            assert_eq!(split.board.state().rip, IRQ_HANDLER_AT + 1);
         }
 
         #[test]

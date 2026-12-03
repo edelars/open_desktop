@@ -25,6 +25,14 @@ public struct InputAbsolute: Equatable {
     public var width: UInt32
     public var height: UInt32
     public var modeChangeCount: UInt64
+
+    public init(x: UInt32, y: UInt32, width: UInt32, height: UInt32, modeChangeCount: UInt64) {
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+        self.modeChangeCount = modeChangeCount
+    }
 }
 
 /// Geometry of one event: current bounds, scale and shown frame (nothing is cached between events, section 5.3).

@@ -41,9 +41,11 @@ memory forms. S2-37be добавил CVTSD2SS: обновляется тольк
 |---|---|
 | SwiftUI/AppKit, окна и библиотека VM | `apps/macos/Sources/` |
 | Ресурсы и настройки подписи приложения | `apps/macos/Resources/`, `apps/macos/Configuration/` |
+| Выбор языка и чтение строк интерфейса (цель `ODLocalization`) | `apps/macos/Sources/Localization/`, каталоги переводов в `apps/macos/Resources/` |
 | Общая Swift-библиотека приложения и CLI (цель `ODShared`, без `libod_host.a`; решение [ADR-0006](decisions/ADR-0006-desktop-app-shell.md)) | `apps/macos/Sources/Shared/` |
 | Манифест Swift Package приложения, VMHost и CLI | `apps/Package.swift` |
 | C-цель атомных функций транспорта кадров (`ODAtomics`) | `apps/macos/Sources/ODAtomics/` |
+| Vendored C leaf для Unicode 17 `GuestNameKeyV1` (`ODUtf8proc`, только потребитель `ODShared`) | `apps/macos/Sources/ODUtf8proc/` |
 | C-цель объявлений C ABI движка для VMHost (`ODHostABI`) | `apps/vmhost/Sources/ODHostABI/` |
 | CLI управления машинами (`odctl`) | `apps/cli/Sources/` (создаётся в S11-13) |
 | Жизненный цикл VMHost, IPC transport, мост к Rust | `apps/vmhost/Sources/` |
@@ -68,14 +70,14 @@ memory forms. S2-37be добавил CVTSD2SS: обновляется тольк
 | Host headless runner | `tools/runner/src/` |
 | Физический x86 oracle runner | `tools/x86-runner/src/` |
 | Host-side KVM-раннер (S4-34a, Linux, C) | `tools/kvm-runner/` |
-| Работа с дисковыми образами как инструмент | `tools/image-tool/src/` |
+| Работа с дисковыми образами как инструмент | `tools/image-tool/src/`; offline-команда доставки гостевых инструментов — [`tools/image-tool/README.md`](../tools/image-tool/README.md) |
 | Сборочная orchestration и генерация | `tools/build/` |
 | Запуск и обработка benchmarks | `tools/bench/` |
 | Межкомпонентные CPU/system/compat сценарии | `tests/cpu/`, `tests/system/`, `tests/compat/` |
 | Небольшие собственные тестовые данные | `tests/fixtures/x86/`, `tests/fixtures/guest/` (в том числе `tests/fixtures/guest/stage10/` для дисплея этапа 10), `tests/fixtures/firmware/` (fixtures прошивки этапа 7; каталог создаёт S7-08) |
 | Планы реализации | `docs/plans/` |
 | Найденные недоделки и проблемы, не устранённые в ходе задачи | `docs/KNOWN_ISSUES.md` |
-| Контракты CPU/платы/требований, обзоры ABI/протоколов | `docs/specs/` |
+| Контракты CPU/платы/требований, обзоры ABI/протоколов | `docs/specs/`, включая draft [prepared tools media ABI v1](specs/TOOLS_MEDIA_HOST_ABI_V1.md) и [product CPU/board session ABI v1](specs/PRODUCT_SESSION_HOST_ABI_V1.md) |
 | Постоянные политики проекта | `docs/policies/` |
 | Брендбук: знак, иконка приложения, токены, голос, правила товарного знака | `docs/brand/` |
 | Стенд и методики проверки | `docs/testing/` |
@@ -112,9 +114,13 @@ raw `execution_kind=unknown`, отдельная physical acceptance остаё�
 
 Документы этапа 7 ([план](plans/STAGE_7.md)): отчёт `reports/STAGE_7_REPORT.md`, контракт входа в прошивку `specs/FIRMWARE_BOOT.md`, сборка прошивки `../firmware/uefi/README.md`, поддержанный профиль UEFI `specs/UEFI_PROFILE.md`, NVRAM-устройство `specs/NVRAM_DEVICE.md`, таблицы ACPI и SMBIOS `specs/ACPI_SMBIOS_TABLES.md`, NVMe-контроллер `specs/NVME_DEVICE.md`, ADR vTPM `decisions/ADR-0009-vtpm-placement-and-crypto.md` (S7-20) и контракт `specs/VTPM.md` (раздел «Состояние и границы» — S7-20, остальное — S7-21…S7-23), ADR ключей Secure Boot `decisions/ADR-0011-secure-boot-keys.md`, ADR транспорта установочного носителя `decisions/ADR-0012-install-media-transport.md`, требования Windows boot path `specs/WINDOWS_PLATFORM_REQUIREMENTS.md`, методика `testing/FIRMWARE.md`. Файлы, которых ещё нет, создаёт соответствующая задача S7-NN (номера ADR назначаются при создании); пока файла нет, его описание в плане не означает реализацию. Каталог fixtures `tests/fixtures/firmware/` создаёт S7-08.
 
-Документы этапа 8 ([план](plans/STAGE_8.md)): отчёт `reports/STAGE_8_REPORT.md`, методика проверки Windows-гостя `testing/WINDOWS.md` (создаётся задачей S8-02), матрица совместимости `../tests/compat/WINDOWS_MATRIX.md` (S8-02) с описанием каталога `../tests/compat/README.md`, ADR CPU-профиля Windows `decisions/ADR-0013-windows-cpu-profile.md` (создаётся S8-03), ADR подписи гостевых компонентов `decisions/ADR-0014-windows-guest-signing.md` (создаётся S8-70, S8-71), профиль поддерживаемой конфигурации Windows `specs/WINDOWS_GUEST_PROFILE.md` (создаётся S8-05), контракт xHCI и USB HID `specs/XHCI_DEVICE.md` (создаётся S8-41), данные прогонов `reports/data/stage8/`. Файлы, которых ещё нет, создаёт соответствующая задача S8-NN; пока файла нет, его описание в плане не означает реализацию установки или поддержки Windows. Артефакты прогонов остаются в ignored `work/stage8/`.
+Документы этапа 8 ([план](plans/STAGE_8.md)): отчёт `reports/STAGE_8_REPORT.md`, методика проверки Windows-гостя `testing/WINDOWS.md` (создаётся задачей S8-02), матрица совместимости `../tests/compat/WINDOWS_MATRIX.md` (S8-02) с описанием каталога `../tests/compat/README.md`, ADR CPU-профиля Windows `decisions/ADR-0013-windows-cpu-profile.md` (создаётся S8-03), draft ADR подписи гостевых компонентов `decisions/ADR-0031-windows-guest-signing.md` (S8-70, S8-71; номер 0014 уже занят), профиль поддерживаемой конфигурации Windows `specs/WINDOWS_GUEST_PROFILE.md` (создаётся S8-05), контракт xHCI и USB HID `specs/XHCI_DEVICE.md` (создаётся S8-41), данные прогонов `reports/data/stage8/`. Файлы, которых ещё нет, создаёт соответствующая задача S8-NN; описание в плане или draft не означает реализацию установки или поддержки Windows. Артефакты прогонов остаются в ignored `work/stage8/`.
 
-Документы этапа 11 ([план](plans/STAGE_11.md)): отчёт `reports/STAGE_11_REPORT.md`, решение об оболочке приложения `decisions/ADR-0006-desktop-app-shell.md`; далее по задачам — методика `testing/DESKTOP_APP.md`, контракт bundle `specs/VM_BUNDLE.md`, control v2 `../protocols/control/CONTROL_PROTOCOL_V2.md`, storage ABI `specs/STORAGE_HOST_ABI_V1.md` и `../include/open_desktop/storage_abi_v1.h`, каталог ошибок `specs/USER_FACING_ERRORS.md`, CLI `specs/CLI.md`, ADR транспорта агента `decisions/ADR-0007-agent-channel-transport.md` (создаётся в S11-20) и протокол агента `../protocols/guest/AGENT_PROTOCOL_V1.md`, устройство и ABI агента `specs/AGENT_CHANNEL_DEVICE.md`, `specs/AGENT_HOST_ABI_V1.md`, `../include/open_desktop/agent_abi_v1.h`, общие папки `specs/SHARED_FOLDERS.md`, сеть `decisions/ADR-0008-network-backend.md` и `specs/NETWORK.md`, `specs/NIC_DEVICE.md`, `specs/AUDIO_DEVICE.md`, scope-документы `specs/GUEST_WINDOW_INTEGRATION_SCOPE.md`, `specs/USB_PRINT_SCOPE.md`. Каталоги `apps/cli/` и `tests/fixtures/guest/stage11/` создают S11-13 и S11-23 и тогда же добавляют их в машиночитаемый перечень ниже. Файлы, которых ещё нет, создаёт соответствующая задача S11-NN; пока файла нет, его описание в плане не означает реализацию.
+Документы этапа 11 ([план](plans/STAGE_11.md)): отчёт `reports/STAGE_11_REPORT.md`, решение об оболочке приложения `decisions/ADR-0006-desktop-app-shell.md`; далее по задачам — методика `testing/DESKTOP_APP.md`, контракт bundle `specs/VM_BUNDLE.md`, control v2 `../protocols/control/CONTROL_PROTOCOL_V2.md`, storage ABI `specs/STORAGE_HOST_ABI_V1.md` и `../include/open_desktop/storage_abi_v1.h`, каталог ошибок `specs/USER_FACING_ERRORS.md`, CLI `specs/CLI.md`, ADR транспорта агента `decisions/ADR-0007-agent-channel-transport.md` (создаётся в S11-20), ADR доставки гостевых агентов `decisions/ADR-0030-guest-agent-delivery.md` и протокол агента `../protocols/guest/AGENT_PROTOCOL_V1.md`, устройство и ABI агента `specs/AGENT_CHANNEL_DEVICE.md`, `specs/AGENT_HOST_ABI_V1.md`, `../include/open_desktop/agent_abi_v1.h`, общие папки `specs/SHARED_FOLDERS.md`, сеть `decisions/ADR-0008-network-backend.md` и `specs/NETWORK.md`, `specs/NIC_DEVICE.md`, `specs/AUDIO_DEVICE.md`, scope-документы `specs/GUEST_WINDOW_INTEGRATION_SCOPE.md`, `specs/USB_PRINT_SCOPE.md`. Каталоги `apps/cli/` и `tests/fixtures/guest/stage11/` создают S11-13 и S11-23 и тогда же добавляют их в машиночитаемый перечень ниже. Файлы, которых ещё нет, создаёт соответствующая задача S11-NN; пока файла нет, его описание в плане не означает реализацию.
+
+Нормативный проект bundle-only product control S11-27 — [../protocols/control/CONTROL_PROTOCOL_V3.md](../protocols/control/CONTROL_PROTOCOL_V3.md): отдельные `--control-v3`/ODCP3/profile64, release-only PREPARE без FD, явные ABI/caps, поколения и fence первого quantum после последнего байта ACK START. Это не реализованный маршрут; wire format принадлежит `protocols/control/`, будущий codec — существующему `apps/macos/Sources/Shared/`, admission/session owner — `apps/vmhost/Sources/`. Текущий control v2 и его ABI не меняются.
+
+Проект сессионного носителя гостевых инструментов S11-27 — [decisions/ADR-0032-tools-media-session.md](decisions/ADR-0032-tools-media-session.md). ADR остаётся непринятым: будущий admission/lifecycle относится к `apps/vmhost/Sources/`, owned snapshot и ABI glue — к `crates/od-host/src/`, NVMe/board — к `crates/od-machine/src/`, GPT/FAT verifier — к `crates/od-storage/src/`. Публичный product header размещён в `include/open_desktop/product_session_abi_v1.h`, C exports — в `crates/od-host/src/product_session_abi_v1.rs`, внутренние registry/worker — рядом; [контракт](specs/PRODUCT_SESSION_HOST_ABI_V1.md) задаёт bounded quantum, STOP/destroy и транзакционную передачу snapshot. Подготовительный tools-media ABI находится в `include/open_desktop/tools_media_abi_v1.h` и `crates/od-host/src/tools_media_abi_v1.rs`; C smoke — в `tools/build/product_session_abi_smoke.c` и `tools/build/test_tools_media_abi.py`. Независимое code review публичного product-среза ожидается. VMHost/control product route и production admission отсутствуют; текущие VM_BUNDLE/control v2/display ABI не изменены.
 
 Не копировать одну реализацию в несколько этих мест. Например, disk parser — в `od-storage`, а `image-tool` лишь использует его; x86 interpreter — в `od-isa`, а `runner` управляет запуском.
 
@@ -179,6 +185,7 @@ apps/macos/Configuration
 apps/macos/Tests
 apps/macos/Sources/Shared
 apps/macos/Sources/ODAtomics/include
+apps/macos/Sources/ODUtf8proc/include
 apps/cli/Sources/odctl
 apps/vmhost/Sources
 apps/vmhost/Sources/ODHostABI/include
@@ -203,6 +210,7 @@ guest/windows/agent/src
 guest/windows/drivers/display/src
 guest/windows/drivers/devices/src
 guest/windows/tests
+guest/windows/tests/fake_win32
 guest/linux/agent/src
 guest/linux/drivers/src
 guest/linux/tests
@@ -217,6 +225,7 @@ tests/system
 tests/compat
 tests/fixtures/x86
 tests/fixtures/guest
+tests/fixtures/guest/stage11
 docs/plans
 docs/specs
 docs/policies
@@ -247,7 +256,7 @@ iso
 
 ## Разрешённые исходные файлы в корне
 
-При добавлении нового корневого файла обновить этот список. `.DS_Store` — системный файл Finder и не считается компонентом проекта. `Cargo.lock` версионируется. Git metadata и генерируемые `target/`, `build/`, `dist/` не являются исходными компонентами.
+При добавлении нового корневого файла обновить этот список. `.DS_Store` — системный файл Finder и не считается компонентом проекта. `Cargo.lock` версионируется. Git metadata и генерируемые `.build/`, `target/`, `build/`, `dist/` не являются исходными компонентами.
 
 <!-- root-files:start -->
 ```text
@@ -278,3 +287,5 @@ cargo check --workspace --all-targets --offline
 Корневой `AGENTS.md` содержит общие правила проекта; `CLAUDE.md` направляет Claude к ним и уточняет выбор ролей для Claude. Дополнительные инструкции находятся в каждом верхнеуровневом компоненте и отдельно в `guest/windows/` и `guest/linux/`. Пустые каталоги инструментов и приложений сохранены через `.gitkeep`.
 
 Исходники, инструкции и небольшие доказательства версионируются. `work/`, `outputs/` и build outputs игнорируются, кроме их инструкций/маркеров. Временные и пользовательские файлы нельзя удалять только потому, что они игнорируются Git.
+
+`guest/windows/tests/clipboard_pipe_endpoint_test.cpp` использует test-only заголовки `guest/windows/tests/fake_win32/` для native fault injection публичных clipboard endpoint; production Win32 API не подменяется в гостевой сборке.

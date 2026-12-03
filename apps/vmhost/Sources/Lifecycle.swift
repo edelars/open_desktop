@@ -12,7 +12,7 @@ import ODHostABI
 // This file is the state machine of section 7: states, the table "state x operation" (7.2), the order of checks, request IDs
 // and the replay ring (section 5), ATTACH_RESOURCE checks (section 8). It reads no sockets and runs no profile itself: frames
 // come in through `handle`, frames to send and the exit status come out, and the profile session is behind `ProfileRunner`.
-// Only test-only profiles 1 and 4 exist (no guest, no disks reachable by a guest); nothing here is a statement about a VM.
+// Only test-only profiles exist; profile 32 is gated by the VMHost CLI fixture opt-in and is not a supported guest OS.
 
 /// Exit statuses of the VMHost process in the v2 mode (section 12.3).
 enum VMHostExitStatus {
@@ -39,11 +39,63 @@ protocol ProfileRunner: AnyObject {
     /// Stops polling and publishing; the last published frame stays in its slot. Resources are kept.
     /// Throws `ProfileUnsupportedError` when the profile has no pause: nothing changed and the answer is `unsupported`.
     func pause() throws
-    /// Starts polling again. `reason` is where the TIME_SYNC hook of S11-22 will look (no guest clock exists yet).
+    /// Starts polling again. The guest clock is corrected by the agent link (TIME_SYNC reason 2, S11-22), not here.
     /// Throws `ProfileUnsupportedError` like `pause`.
     func resume(reason: ControlV2Reason) throws
     /// Destroys the session. A throw means resources are in an unknown state (`failed`).
     func stop() throws
+}
+
+/// Profile 8 exposes a session-owned COM2 reference only after its display session has been created.
+protocol SessionAgentChannelProvider: AnyObject {
+    func makeSessionAgentChannel() throws -> AgentByteChannel
+}
+
+/// Fixed profile-32 fixture evidence, read from the still-live engine session.
+/// This is deliberately narrower than a guest memory diagnostic interface.
+struct Stage11AgentProbeSnapshot {
+    /// The engine reached its terminal HLT in this session before the snapshot.
+    let engineHalted: Bool
+    let evidenceFlags: UInt32
+    let capabilitiesSelectedVersion: UInt16
+    let capabilitiesReserved: UInt16
+    let capabilitiesEnabledBits: UInt32
+    let capabilitiesMaxPayload: UInt32
+    let capabilitiesTimeSyncPeriodS: UInt32
+    let capabilitiesHostSessionID: UInt64
+    let timeSyncUTCNs: Int64
+    let timeSyncMonoNs: UInt64
+    let timeSyncReason: UInt32
+    let timeSyncReserved: UInt32
+    let timeSyncAckStatus: UInt32
+    let timeSyncAckReserved: UInt32
+    let timeSyncAckOffsetNs: Int64
+    let shutdownTimeoutMs: UInt32
+
+    init(_ raw: od_stage11_agent_probe_snapshot, engineHalted: Bool) {
+        self.engineHalted = engineHalted
+        evidenceFlags = raw.evidence_flags
+        capabilitiesSelectedVersion = raw.capabilities_selected_version
+        capabilitiesReserved = raw.capabilities_reserved
+        capabilitiesEnabledBits = raw.capabilities_enabled_bits
+        capabilitiesMaxPayload = raw.capabilities_max_payload
+        capabilitiesTimeSyncPeriodS = raw.capabilities_time_sync_period_s
+        capabilitiesHostSessionID = raw.capabilities_host_session_id
+        timeSyncUTCNs = raw.time_sync_utc_ns
+        timeSyncMonoNs = raw.time_sync_mono_ns
+        timeSyncReason = raw.time_sync_reason
+        timeSyncReserved = raw.time_sync_reserved
+        timeSyncAckStatus = raw.time_sync_ack_status
+        timeSyncAckReserved = raw.time_sync_ack_reserved
+        timeSyncAckOffsetNs = raw.time_sync_ack_offset_ns
+        shutdownTimeoutMs = raw.shutdown_timeout_ms
+    }
+}
+
+/// Implemented only by the profile runner that owns the CLI-gated probe session.
+protocol Stage11AgentProbeSnapshotProvider: AnyObject {
+    /// Returns only after boundedly advancing the profile-32 engine to HLT.
+    func stage11AgentProbeSnapshot() throws -> Stage11AgentProbeSnapshot
 }
 
 /// What the I/O loop does after one request.
@@ -115,12 +167,51 @@ enum DiskImageStorage {
     }
 }
 
+/// The worker owns its FD and retains only this mailbox, never the lifecycle or agent.
+private final class DropMailbox {
+    private let lock = NSLock()
+    private var result: (UInt64, UInt32, AgentService.PreparedFileTransfer?)?
+    func publish(_ generation: UInt64, _ id: UInt32, _ prepared: AgentService.PreparedFileTransfer?) {
+        lock.lock(); defer { lock.unlock() }
+        result = (generation, id, prepared)
+    }
+    func take() -> (UInt64, UInt32, AgentService.PreparedFileTransfer?)? {
+        lock.lock(); defer { lock.unlock() }
+        let value = result
+        result = nil
+        return value
+    }
+}
+
 final class Lifecycle {
-    /// S9-06 (ISSUE-055) is not closed: every guest `SHUTDOWN` answers `unsupported_durability` (section 7.2), and
-    /// `unsupported_no_agent` is unreachable. The constant keeps the order of section 7.2 step 7 visible.
-    static let durabilityClosed = false
+    private struct DropEntry { let descriptor: Int32; let requestID: UInt32 }
+    private var drops: [DropEntry] = []
+    private var dropEpoch: (ObjectIdentifier, UInt64)?
+    private var dropGeneration: UInt64 = 0
+    private let dropMailbox = DropMailbox()
+    private let prepareDrop: (Int32, UInt64) throws -> AgentService.PreparedFileTransfer
+    private var dropWorkerActive = false
+    private var preparedDrop: (UInt32, AgentService.PreparedFileTransfer)?
+    private var workerDropID: UInt32?
+    private var activeDropID: UInt32?
+    private struct DropRecord {
+        let opted: Bool
+        var pending: ControlV2FileTransferStatus?
+        var last: ControlV2FileTransferStatus?
+        var preparedTotal: UInt64?
+    }
+    private var dropRecords: [UInt32: DropRecord] = [:]
+    private var dropOrder: [UInt32] = []
+    var hasDropWorker: Bool { dropWorkerActive }
 
     private let runner: ProfileRunner
+    /// The guest agent (S11-22); nil when the process has no agent channel. Without it `SHUTDOWN` is `unsupported_no_agent`.
+    private var agent: GuestAgentLink?
+    private let hasDetachedAgentInjection: Bool
+    private let allowStage11AgentProbe: Bool
+    private var stage11AgentProbeReadinessLogged = false
+    private let agentConfiguration: AgentService.Configuration
+    private let enableFileDrop: Bool
     private let lockFailure: BundleLockFailure?
     private let hostMemoryBytes: UInt64
     /// `--bundle` of the process. `PREPARE_DISK` opens `<bundle>/disks` itself (section 9); nil only in unit tests.
@@ -129,21 +220,121 @@ final class Lifecycle {
     private(set) var state: ControlV2State = .stopped
     private(set) var configuration: ControlV2Configure?
     private(set) var lastReason: UInt32 = 0
-    private var helloSeen = false
+    private(set) var helloSeen = false
     /// `H` of section 5: the largest accepted request ID.
     private(set) var highestRequestID: UInt32 = 0
     private var ring: [CompletedRequest] = []
+    /// The request in flight (section 5): accepted, without its terminal answer yet. Only `SHUTDOWN` is ever in flight.
+    private(set) var inFlight: (requestID: UInt32, kind: ControlV2Kind)?
     /// Descriptors stored by `ATTACH_RESOURCE`: nothing is done with them before S11-08 and later tasks (section 8 item 4).
     private(set) var attached: [UInt16: [UInt16: Int32]] = [:]
 
-    init(runner: ProfileRunner, lockFailure: BundleLockFailure?, hostMemoryBytes: UInt64, bundlePath: String? = nil) {
+    init(runner: ProfileRunner, lockFailure: BundleLockFailure?, hostMemoryBytes: UInt64, bundlePath: String? = nil,
+         agent: GuestAgentLink? = nil, hasDetachedAgentInjection: Bool = false, allowStage11AgentProbe: Bool = false,
+         agentConfiguration: AgentService.Configuration = AgentService.Configuration(), enableFileDrop: Bool = false,
+         prepareDrop: @escaping (Int32, UInt64) throws -> AgentService.PreparedFileTransfer = FileDropSource.prepare) {
         self.runner = runner
+        self.agent = agent
+        self.hasDetachedAgentInjection = hasDetachedAgentInjection
+        self.allowStage11AgentProbe = allowStage11AgentProbe
+        self.agentConfiguration = agentConfiguration
+        self.enableFileDrop = enableFileDrop
+        self.prepareDrop = prepareDrop
         self.lockFailure = lockFailure
         self.hostMemoryBytes = hostMemoryBytes
         self.bundlePath = bundlePath
     }
 
-    var attachedDescriptorCount: Int { attached.values.reduce(0) { $0 + $1.count } }
+    /// Worker ownership is counted until its completion is observed, conservatively including a closed FD awaiting collection.
+    var attachedDescriptorCount: Int {
+        attached.values.reduce(0) { $0 + $1.count } + drops.count + (dropWorkerActive ? 1 : 0)
+    }
+    var hasLockFailure: Bool { lockFailure != nil }
+    var activeAgentService: AgentService? { agent as? AgentService }
+
+    /// Validate the first frame before startup resources are created. The normal `handle` path repeats this validation while
+    /// applying the handshake state change, so no malformed HELLO can cause side effects.
+    func validateInitialHello(_ received: ControlV2Received) throws {
+        let request: ControlV2Request
+        do {
+            request = try ControlV2Request.parse(received.frame)
+        } catch {
+            closeDescriptor(received.descriptor)
+            throw error
+        }
+        guard case .hello = request else {
+            closeDescriptor(received.descriptor)
+            throw ControlV2FatalError.helloExpected
+        }
+        guard received.frame.requestID == 0 else {
+            closeDescriptor(received.descriptor)
+            throw ControlV2FatalError.structure("HELLO has request id \(received.frame.requestID)")
+        }
+    }
+
+    func installAgent(_ agent: GuestAgentLink) { self.agent = agent }
+
+    func stage11AgentProbeReadinessIfNeeded() {
+        guard allowStage11AgentProbe, !stage11AgentProbeReadinessLogged,
+              let service = agent as? AgentService,
+              service.counters.hellosAccepted == 1, service.counters.timeSyncAcks == 1 else { return }
+        stage11AgentProbeReadinessLogged = true
+        fputs("S11_23_AGENT_READY host_session_id=\(service.hostSessionID) hello=1 time_sync_ack=1 status=\(service.counters.lastTimeSyncStatus ?? UInt32.max) offset_ns=\(service.counters.lastTimeSyncOffsetNs)\n", stderr)
+    }
+
+    private func verifyStage11AgentProbeSnapshot(_ service: AgentService) throws -> Stage11AgentProbeSnapshot {
+        guard allowStage11AgentProbe, let provider = runner as? Stage11AgentProbeSnapshotProvider,
+              service.counters.hellosAccepted == 1, service.counters.timeSyncsSent == 1,
+              service.counters.timeSyncAcks == 1, service.counters.shutdownAcksAccepted == 1,
+              service.counters.shutdownDoneAccepted == 1,
+              let capabilities = service.stage11ProbeCapabilitiesSent,
+              let timeSync = service.stage11ProbeTimeSyncSent else {
+            throw FrameTransportError.hostRefusal("S11-23 probe snapshot preconditions are not satisfied")
+        }
+        let snapshot = try provider.stage11AgentProbeSnapshot()
+        // The real process sends only the one valid CAPS frame, unlike the
+        // Rust fixture test which first injects bad-CRC and invalid CAPS.
+        guard snapshot.engineHalted,
+              snapshot.evidenceFlags == 4,
+              snapshot.capabilitiesSelectedVersion == capabilities.selectedVersion,
+              snapshot.capabilitiesReserved == 0,
+              snapshot.capabilitiesEnabledBits == capabilities.enabledBits,
+              snapshot.capabilitiesMaxPayload == capabilities.maxPayload,
+              snapshot.capabilitiesTimeSyncPeriodS == capabilities.timeSyncPeriodS,
+              snapshot.capabilitiesHostSessionID == capabilities.hostSessionID,
+              snapshot.timeSyncUTCNs == timeSync.hostUTCNs,
+              snapshot.timeSyncMonoNs == timeSync.hostMonoNs,
+              snapshot.timeSyncReason == timeSync.reason,
+              snapshot.timeSyncReserved == 0,
+              snapshot.timeSyncAckStatus == service.counters.lastTimeSyncStatus,
+              snapshot.timeSyncAckReserved == 0,
+              snapshot.timeSyncAckOffsetNs == service.counters.lastTimeSyncOffsetNs,
+              snapshot.shutdownTimeoutMs == service.stage11ProbeShutdownTimeoutMs else {
+            throw FrameTransportError.hostRefusal("S11-23 probe RAM snapshot differs from this AgentService session (flags=\(snapshot.evidenceFlags), caps_session=\(snapshot.capabilitiesHostSessionID), time_reason=\(snapshot.timeSyncReason), ack_status=\(snapshot.timeSyncAckStatus), ack_offset=\(snapshot.timeSyncAckOffsetNs))")
+        }
+        return snapshot
+    }
+
+    private func logStage11AgentProbeSnapshot(_ snapshot: Stage11AgentProbeSnapshot) {
+        fputs("S11_23_AGENT_RAM_SNAPSHOT engine_halted=\(snapshot.engineHalted ? 1 : 0) flags=\(snapshot.evidenceFlags) host_session_id=\(snapshot.capabilitiesHostSessionID) caps_enabled=\(snapshot.capabilitiesEnabledBits) caps_max_payload=\(snapshot.capabilitiesMaxPayload) caps_period_s=\(snapshot.capabilitiesTimeSyncPeriodS) time_utc_ns=\(snapshot.timeSyncUTCNs) time_mono_ns=\(snapshot.timeSyncMonoNs) time_reason=\(snapshot.timeSyncReason) time_status=\(snapshot.timeSyncAckStatus) time_offset_ns=\(snapshot.timeSyncAckOffsetNs) shutdown_timeout_ms=\(snapshot.shutdownTimeoutMs)\n", stderr)
+    }
+
+    /// Called by the connection teardown before the session owner is destroyed.
+    func closeAgent() throws {
+        invalidateDrops()
+        let current = agent
+        agent = nil
+        if let service = current as? AgentService { try service.close() }
+    }
+
+    /// A proven operating-system resource preparation failure before READY. The state remains stopped and no state event is sent.
+    func startupIOFailure(function: String, errno: Int32) -> LifecycleOutput {
+        let report = ControlV2ErrorReport(code: .ioError, failedKind: 0, flags: ControlV2ErrorReport.flagFatal,
+                                          state: state.rawValue, aux0: UInt64(UInt32(bitPattern: errno)),
+                                          detail: "\(function) failed during startup, errno \(errno)")
+        return LifecycleOutput(frames: [ControlV2Frame(response: .error(report), requestID: 0)],
+                               exitStatus: VMHostExitStatus.lockRejected)
+    }
 
     /// Exit status when the peer closes the connection between frames (section 11): `stopped` is a normal end, the others are a lost transport.
     /// With a failed `lock` an EOF before `HELLO` is status 4, as garbage instead of `HELLO` is (section 4 item 2): the controller
@@ -156,6 +347,7 @@ final class Lifecycle {
 
     /// Closes descriptors stored by `ATTACH_RESOURCE`.
     func closeAttachedDescriptors() {
+        invalidateDrops()
         for (_, byIndex) in attached { for (_, descriptor) in byIndex { Darwin.close(descriptor) } }
         attached.removeAll()
     }
@@ -207,8 +399,14 @@ final class Lifecycle {
             return replay(requestID: requestID, kind: frame.kind)
         }
         highestRequestID = requestID
-        // Every request of this implementation completes before the next frame is read, so a request is never in flight:
-        // `in_progress` and `operation_in_progress` (sections 5, 7.2 step 3) are never produced.
+        // Step 3: a request in flight (only `SHUTDOWN`, waiting for the agent). `QUERY` is answered, `STOP` interrupts the
+        // shutdown (section 7.2 note 4), everything else is `operation_in_progress`.
+        if inFlight != nil, frame.kind != .query, frame.kind != .stop {
+            closeDescriptor(received.descriptor)
+            let report = errorReport(.operationInProgress, kind: frame.kind)
+            remember(requestID: requestID, kind: frame.kind, response: .error(report))
+            return LifecycleOutput(frames: [ControlV2Frame(response: .error(report), requestID: requestID)])
+        }
         let output = dispatch(request, requestID: requestID, descriptor: received.descriptor)
         if let terminal = output.terminal {
             remember(requestID: requestID, kind: frame.kind, response: terminal)
@@ -241,6 +439,14 @@ final class Lifecycle {
 
     /// ID not above `H`: a status request, never a second execution. The state does not change and `H` does not move.
     private func replay(requestID: UInt32, kind: ControlV2Kind) -> LifecycleOutput {
+        if let inFlight, inFlight.requestID == requestID {
+            guard inFlight.kind == kind else {
+                return LifecycleOutput(frames: [errorFrame(.requestIDConflict, kind: kind, requestID: requestID)])
+            }
+            // Not terminal: the answer of the request in flight comes later with the same ID (section 6.2).
+            let ack = ControlV2Ack(code: ControlV2Ack.codeInProgress, ackedKind: kind.rawValue, state: state.rawValue)
+            return LifecycleOutput(frames: [ControlV2Frame(response: .ack(ack), requestID: requestID)])
+        }
         guard let entry = ring.first(where: { $0.requestID == requestID }) else {
             return LifecycleOutput(frames: [errorFrame(.requestIDStale, kind: kind, requestID: requestID)])
         }
@@ -273,26 +479,41 @@ final class Lifecycle {
             closeDescriptor(descriptor)
             return reject(error, kind: kind, requestID: requestID)
         }
-        // Step 4: SET_CLIPBOARD and SUSPEND/SAVE/CHECKPOINT/RESTORE answer `unsupported` in every state.
+        // Step 4: SUSPEND/SAVE/CHECKPOINT/RESTORE answer `unsupported` in every state.
         switch request {
-        case .setClipboard:
-            return fail(ControlV2ValueError(.unsupported, detail: "SET_CLIPBOARD arrives with S11-24"))
         case .reservedStage9:
             return fail(ControlV2ValueError(.unsupported, detail: "suspend, save, checkpoint and restore belong to stage 9"))
         default: break
         }
-        // Step 5: a non-zero operation ID cannot be recorded before S9-06 (VM_STATE 3.2).
+        // Step 5: a non-zero operation ID cannot be recorded: no durable operation record exists (VM_STATE 3.2; the narrowed S9-06 gave none).
         switch request {
         case .start(let operationID), .stop(let operationID), .shutdown(let operationID):
             if operationID != 0 {
-                return fail(ControlV2ValueError(.unsupportedDurability, detail: "operation id needs S9-06"))
+                return fail(ControlV2ValueError(.unsupportedDurability, detail: "no durable operation record"))
             }
         default: break
         }
         // Steps 6 and 7: admissibility in the state, then the checks of the operation.
         switch request {
-        case .hello, .setClipboard, .reservedStage9:
+        case .hello, .reservedStage9:
             return fail(ControlV2ValueError(.invalidState)) // unreachable: handled above
+        case .setClipboard(let clipboard):
+            if state == .shuttingDown { return fail(ControlV2ValueError(.operationInProgress)) }
+            guard state == .running else { return fail(ControlV2ValueError(.invalidState)) }
+            if let violation = clipboard.validate() { return fail(violation) }
+            guard configuration?.clipboardSync == 1 else {
+                return fail(ControlV2ValueError(.unsupported, aux0: 14, detail: "clipboard_sync is disabled"))
+            }
+            guard let service = agent as? AgentService, service.canClipboard else {
+                return fail(ControlV2ValueError(.unsupportedNoAgent, detail: "no live CLIPBOARD-enabled agent"))
+            }
+            guard clipboard.text.count <= service.maxClipboardTextBytes else {
+                return fail(ControlV2ValueError(.unsupported, detail: "agent max_payload cannot carry this clipboard value"))
+            }
+            guard service.enqueueClipboard(clipboard) else {
+                return fail(ControlV2ValueError(.busy, detail: "clipboard queue is full"))
+            }
+            return accept(.setClipboard, requestID: requestID)
         case .query:
             var dispatched = Dispatched()
             dispatched.result.frames = [ControlV2Frame(response: .state(stateReport()), requestID: requestID)]
@@ -301,6 +522,22 @@ final class Lifecycle {
             return configure(value, requestID: requestID)
         case .attachResource(let attach):
             return attachResource(attach, descriptor: descriptor, requestID: requestID)
+        case .cancelFileTransfer(let id):
+            guard state == .running || state == .paused else { return fail(ControlV2ValueError(.invalidState)) }
+            captureDropOutcome()
+            guard let record = dropRecords[id], record.opted else { return fail(ControlV2ValueError(.invalidArgument)) }
+            if record.last?.isTerminal != true {
+                if let index = drops.firstIndex(where: { $0.requestID == id }) {
+                    Darwin.close(drops.remove(at: index).descriptor)
+                }
+                if preparedDrop?.0 == id { preparedDrop = nil }
+                if activeDropID == id {
+                    activeAgentService?.cancelFileTransferDeferred()
+                    captureDropOutcome()
+                }
+                if dropRecords[id]?.last?.isTerminal != true { finishDrop(id, status: 20) }
+            }
+            return accept(.cancelFileTransfer, requestID: requestID)
         case .prepareDisk(let prepare):
             return prepareDisk(prepare, requestID: requestID)
         case .start:
@@ -320,8 +557,11 @@ final class Lifecycle {
         guard state == .stopped, configuration == nil else {
             return reject(ControlV2ValueError(.invalidState), kind: .configure, requestID: requestID)
         }
-        if let violation = value.validate() { return reject(violation, kind: .configure, requestID: requestID) }
+        if let violation = value.validate(allowStage11AgentProbe: allowStage11AgentProbe) {
+            return reject(violation, kind: .configure, requestID: requestID)
+        }
         configuration = value
+        (agent as? AgentService)?.configureClipboardSync(value.clipboardSync == 1)
         return accept(.configure, requestID: requestID)
     }
 
@@ -348,11 +588,17 @@ final class Lifecycle {
     /// Section 7.3 in the order of VM_BUNDLE 3.5 items 2, 3, 4 and 7.
     private func startChecks(_ configuration: ControlV2Configure) -> ControlV2ValueError? {
         if configuration.hasDisks {
-            return ControlV2ValueError(.unsupportedDurability, detail: "a machine with a disk needs S9-06")
+            return ControlV2ValueError(.unsupportedDurability, detail: "a machine with a disk (VM_BUNDLE 3.4 item 4)")
         }
+        if (configuration.machineProfile == 8 || configuration.machineProfile == ControlV2Configure.stage11AgentProbeTestProfile), hasDetachedAgentInjection {
+            return ControlV2ValueError(.unsupported, aux0: UInt64(configuration.machineProfile),
+                                       detail: "the selected profile owns its COM2 channel through the display session; detached test injection cannot be combined")
+        }
+        let clipboardAvailable = configuration.clipboardSync == 0 ||
+            (hasDetachedAgentInjection && (configuration.machineProfile == 1 || configuration.machineProfile == 4))
         let unsupported: [(Bool, UInt64, String)] = [
             (configuration.network != 0, 12, "network"), (configuration.audio != 0, 13, "audio"),
-            (configuration.clipboardSync != 0, 14, "clipboard_sync"), (configuration.bootMedia != 0, 15, "boot_media"),
+            (!clipboardAvailable, 14, "clipboard_sync"), (configuration.bootMedia != 0, 15, "boot_media"),
             (!configuration.sharedFolders.isEmpty, 17, "shared folders"),
         ]
         if let first = unsupported.first(where: { $0.0 }) {
@@ -373,9 +619,26 @@ final class Lifecycle {
         if let violation = startChecks(configuration) { return reject(violation, kind: .start, requestID: requestID) }
         do {
             try runner.start(profile: configuration.machineProfile, screens: Int(configuration.displayScreens))
+            if configuration.machineProfile == 8 || configuration.machineProfile == ControlV2Configure.stage11AgentProbeTestProfile {
+                guard let provider = runner as? SessionAgentChannelProvider else {
+                    throw AgentChannelABIError(function: "session-owned COM2 provider is unavailable", status: UInt32(OD_AGENT_STATUS_INTERNAL_ERROR.rawValue))
+                }
+                let channel = try provider.makeSessionAgentChannel()
+                var configuration = agentConfiguration
+                if enableFileDrop && self.configuration?.machineProfile == 8 {
+                    configuration.allowedBits |= AgentCapability.fileDrop
+                }
+                let service = AgentService(channel: channel, configuration: configuration)
+                agent = service
+            }
         } catch {
+            // A failed session-channel acquisition is fatal, but release any acquired service reference and destroy the session
+            // before returning the START failure. The normal process teardown repeats these operations idempotently.
+            try? closeAgent()
+            try? runner.stop()
             return failure(kind: .start, requestID: requestID, detail: "profile session could not be created: \(error)")
         }
+        agent?.machineStarted()
         return accept(.start, requestID: requestID, after: transition(to: .running, reason: .user, requestID: requestID))
     }
 
@@ -393,6 +656,7 @@ final class Lifecycle {
         } catch {
             return failure(kind: .pause, requestID: requestID, detail: "profile session could not be paused: \(error)")
         }
+        agent?.machinePaused()
         return accept(.pause, requestID: requestID, after: transition(to: .paused, reason: pauseReason, requestID: requestID))
     }
 
@@ -408,6 +672,7 @@ final class Lifecycle {
         } catch {
             return failure(kind: .resume, requestID: requestID, detail: "profile session could not be resumed: \(error)")
         }
+        agent?.machineResumed()
         return accept(.resume, requestID: requestID, after: transition(to: .running, reason: resumeReason, requestID: requestID))
     }
 
@@ -415,7 +680,7 @@ final class Lifecycle {
         switch state {
         case .stopped:
             if let configuration, configuration.hasDisks {
-                return reject(ControlV2ValueError(.unsupportedDurability, detail: "STOP of a machine with a disk needs S9-06"),
+                return reject(ControlV2ValueError(.unsupportedDurability, detail: "STOP of a machine with a disk (VM_BUNDLE 3.4 item 4)"),
                               kind: .stop, requestID: requestID)
             }
             // `stopped` to `stopped` is not a transition: ACK without STATE_CHANGED, then the connection ends (section 6.4).
@@ -423,6 +688,15 @@ final class Lifecycle {
             dispatched.result.exitStatus = VMHostExitStatus.ok
             return dispatched
         case .running, .paused, .shuttingDown:
+            if state == .shuttingDown {
+                // The SHUTDOWN in flight ends without a terminal answer (section 5, section 7.2 note 4).
+                agent?.cancelShutdown()
+                inFlight = nil
+            }
+            do { try closeAgent() } catch {
+                try? runner.stop()
+                return failure(kind: .stop, requestID: requestID, detail: "agent channel could not be released: \(error)")
+            }
             do {
                 try runner.stop()
             } catch {
@@ -436,14 +710,201 @@ final class Lifecycle {
         }
     }
 
+    /// Section 7.2 step 7. S9-06 is closed (2026-11-18, narrowed v1): durability is refused by `disk_count > 0` while VM_BUNDLE
+    /// 3.4 item 4 holds, then the agent decides: none (or without the `SHUTDOWN` capability) is `unsupported_no_agent`; with one
+    /// the request goes in flight, `STATE_CHANGED → shutting_down` is sent and the answer comes with `agentShutdownFinished`.
     private func shutdown(requestID: UInt32) -> Dispatched {
         guard state == .running else { return reject(ControlV2ValueError(.invalidState), kind: .shutdown, requestID: requestID) }
-        // Section 7.2 step 7: durability first (until S9-06 always), the agent only after it.
-        if !Self.durabilityClosed || configuration?.hasDisks == true {
-            return reject(ControlV2ValueError(.unsupportedDurability, detail: "guest shutdown needs S9-06"), kind: .shutdown,
-                          requestID: requestID)
+        if configuration?.hasDisks == true {
+            return reject(ControlV2ValueError(.unsupportedDurability, detail: "guest shutdown of a machine with a disk (VM_BUNDLE 3.4 item 4)"),
+                          kind: .shutdown, requestID: requestID)
         }
-        return reject(ControlV2ValueError(.unsupportedNoAgent, detail: "no guest agent"), kind: .shutdown, requestID: requestID)
+        guard let agent, agent.canShutdown else {
+            return reject(ControlV2ValueError(.unsupportedNoAgent, detail: "no guest agent with the SHUTDOWN capability"),
+                          kind: .shutdown, requestID: requestID)
+        }
+        agent.beginShutdown()
+        inFlight = (requestID, .shutdown)
+        var dispatched = Dispatched()
+        dispatched.result.frames = transition(to: .shuttingDown, reason: .user, requestID: requestID)
+        return dispatched
+    }
+
+    /// The end of a guest shutdown in flight (S11-22 step 3). `done` on a profile without a persistent root (test-only): the
+    /// session is destroyed, `STATE_CHANGED → stopped` (`guest_shutdown`), `ACK`, then the connection ends (status 0). A timeout or
+    /// a refusal of the agent returns to `running` with `STATE_CHANGED → running` (`guest_shutdown`) and a non-fatal `ERROR`;
+    /// the VMHost does not stop.
+    func agentShutdownFinished(_ outcome: AgentShutdownOutcome) -> LifecycleOutput {
+        guard let flight = inFlight, flight.kind == .shutdown, state == .shuttingDown else { return LifecycleOutput() }
+        inFlight = nil
+        let requestID = flight.requestID
+        let dispatched: Dispatched
+        switch outcome {
+        case .done:
+            let probeService = agent as? AgentService
+            if allowStage11AgentProbe {
+                guard let probeService else {
+                    try? runner.stop()
+                    return failure(kind: .shutdown, requestID: requestID, detail: "S11-23 probe AgentService disappeared before RAM snapshot").result
+                }
+                do {
+                    let snapshot = try verifyStage11AgentProbeSnapshot(probeService)
+                    logStage11AgentProbeSnapshot(snapshot)
+                } catch {
+                    fputs("S11_23_AGENT_RAM_SNAPSHOT_FAILED \(error)\n", stderr)
+                    try? closeAgent()
+                    try? runner.stop()
+                    return failure(kind: .shutdown, requestID: requestID, detail: "S11-23 probe RAM snapshot failed: \(error)").result
+                }
+            }
+            do { try closeAgent() } catch {
+                try? runner.stop()
+                return failure(kind: .shutdown, requestID: requestID, detail: "agent channel could not be released: \(error)").result
+            }
+            do {
+                try runner.stop()
+            } catch {
+                return failure(kind: .shutdown, requestID: requestID, detail: "profile session could not be destroyed: \(error)").result
+            }
+            if allowStage11AgentProbe, let probeService {
+                fputs("S11_23_SESSION_RELEASED_BEFORE_DESTROY host_session_id=\(probeService.hostSessionID) hello=\(probeService.counters.hellosAccepted) time_sync_ack=\(probeService.counters.timeSyncAcks) shutdown_ack=\(probeService.counters.shutdownAcksAccepted) shutdown_done=\(probeService.counters.shutdownDoneAccepted)\n", stderr)
+                fputs("S11_23_SESSION_DESTROYED\n", stderr)
+            }
+            var accepted = accept(.shutdown, requestID: requestID,
+                                  after: transition(to: .stopped, reason: .guestShutdown, requestID: requestID))
+            accepted.result.exitStatus = VMHostExitStatus.ok
+            dispatched = accepted
+        case .timedOut:
+            let events = transition(to: .running, reason: .guestShutdown, requestID: requestID)
+            var refused = reject(ControlV2ValueError(.shutdownTimeout, detail: "the guest did not confirm the shutdown"),
+                                 kind: .shutdown, requestID: requestID)
+            refused.result.frames = events + refused.result.frames
+            dispatched = refused
+        case .refused(let ackStatus, let osError):
+            let events = transition(to: .running, reason: .guestShutdown, requestID: requestID)
+            var refused = reject(ControlV2ValueError(.shutdownRefused, aux0: UInt64(ackStatus), aux1: UInt64(osError),
+                                                     detail: "the guest agent refused the shutdown"),
+                                 kind: .shutdown, requestID: requestID)
+            refused.result.frames = events + refused.result.frames
+            dispatched = refused
+        }
+        if let terminal = dispatched.terminal { remember(requestID: requestID, kind: .shutdown, response: terminal) }
+        return dispatched.result
+    }
+
+    private func publishDrop(_ value: ControlV2FileTransferStatus) {
+        guard var record = dropRecords[value.attachID], record.last?.isTerminal != true else { return }
+        if record.last == value { return }
+        record.last = value
+        if record.opted { record.pending = value }
+        dropRecords[value.attachID] = record
+        if value.isTerminal && !record.opted { removeDrop(value.attachID) }
+    }
+
+    private func removeDrop(_ id: UInt32) {
+        dropRecords[id] = nil
+        dropOrder.removeAll { $0 == id }
+    }
+
+    private func finishDrop(_ id: UInt32, status: UInt16, guestStatus: UInt16 = 0, name: String = "") {
+        let old = dropRecords[id]?.last
+        publishDrop(ControlV2FileTransferStatus(attachID: id, status: status, guestStatus: guestStatus,
+                    completed: old?.completed ?? 0, total: dropRecords[id]?.preparedTotal ?? old?.total ?? 0, name: name))
+    }
+
+    private func captureDropOutcome() {
+        guard let service = activeAgentService, let outcome = service.takeFileTransferOutcome(), let id = activeDropID else { return }
+        activeDropID = nil
+        let progress = service.fileTransferFinalProgress
+        if var record = dropRecords[id] {
+            var last = record.last ?? ControlV2FileTransferStatus(attachID: id, status: 2)
+            last.completed = UInt64(progress.completed); last.total = UInt64(progress.total)
+            record.last = last; dropRecords[id] = record
+        }
+        switch outcome {
+        case .saved(let name): finishDrop(id, status: 16, name: name)
+        case .rejected(let status): finishDrop(id, status: 18, guestStatus: status)
+        case .failed(let status): finishDrop(id, status: 19, guestStatus: status)
+        case .cancelled: finishDrop(id, status: 20)
+        case .timedOut: finishDrop(id, status: 21)
+        case .interrupted: finishDrop(id, status: 22)
+        }
+    }
+
+    /// Only remove a terminal record once its bytes fit in the connection's bounded output queue.
+    func takeDropStatus(fitting capacity: Int) -> [UInt8]? {
+        for id in dropOrder {
+            guard let value = dropRecords[id]?.pending else { continue }
+            let bytes = ControlV2Frame(response: .fileTransferStatus(value), requestID: 0).encoded()
+            guard bytes.count <= capacity else { return nil }
+            if value.isTerminal { removeDrop(id) } else { dropRecords[id]?.pending = nil }
+            return bytes
+        }
+        return nil
+    }
+
+    private func invalidateDrops() {
+        captureDropOutcome()
+        for entry in drops { Darwin.close(entry.descriptor) }
+        drops.removeAll()
+        preparedDrop = nil
+        activeDropID = nil
+        for id in dropOrder { finishDrop(id, status: 22) }
+        dropEpoch = nil
+        dropGeneration &+= 1
+    }
+
+    /// Runs only on the control loop. A revision changes for every accepted HELLO and agent loss.
+    private func synchronizeDropEpoch() {
+        captureDropOutcome()
+        guard let service = activeAgentService, service.canAcceptFileDrop else {
+            if dropEpoch != nil { invalidateDrops() }
+            return
+        }
+        let epoch = (ObjectIdentifier(service), service.capabilityEventRevision)
+        if let previous = dropEpoch, previous.0 != epoch.0 || previous.1 != epoch.1 { invalidateDrops() }
+        dropEpoch = epoch
+    }
+
+    func serviceFileDrops() throws {
+        synchronizeDropEpoch()
+        if let (generation, id, prepared) = dropMailbox.take() {
+            dropWorkerActive = false
+            workerDropID = nil
+            if generation == dropGeneration, dropEpoch != nil, dropRecords[id]?.last?.isTerminal != true, dropRecords[id] != nil {
+                if let prepared {
+                    preparedDrop = (id, prepared)
+                    if var record = dropRecords[id] {
+                        record.preparedTotal = UInt64(prepared.byteCount)
+                        dropRecords[id] = record
+                    }
+                } else { finishDrop(id, status: 17) }
+            }
+        }
+        guard dropEpoch != nil else { return }
+        if state == .running, let (id, prepared) = preparedDrop, let service = activeAgentService,
+           activeDropID == nil, try service.beginFileTransfer(prepared) {
+            preparedDrop = nil
+            activeDropID = id
+            publishDrop(ControlV2FileTransferStatus(attachID: id, status: 2, total: UInt64(service.fileTransferProgress?.total ?? 0)))
+        }
+        if let id = activeDropID, let service = activeAgentService, let progress = service.fileTransferProgress {
+            publishDrop(ControlV2FileTransferStatus(attachID: id, status: service.fileTransferAwaitingGuest ? 3 : 2,
+                        completed: UInt64(progress.completed), total: UInt64(progress.total)))
+        }
+        guard state == .running, preparedDrop == nil, !dropWorkerActive, !drops.isEmpty,
+              activeDropID == nil else { return }
+        let entry = drops.removeFirst()
+        let generation = dropGeneration
+        let mailbox = dropMailbox
+        let prepare = prepareDrop
+        dropWorkerActive = true
+        workerDropID = entry.requestID
+        publishDrop(ControlV2FileTransferStatus(attachID: entry.requestID, status: 1))
+        DispatchQueue.global(qos: .utility).async {
+            let prepared = try? prepare(entry.descriptor, UInt64(entry.requestID))
+            mailbox.publish(generation, entry.requestID, prepared)
+        }
     }
 
     // MARK: ATTACH_RESOURCE (section 8)
@@ -462,6 +923,12 @@ final class Lifecycle {
             guard state == .stopped else { return refuse(ControlV2ValueError(.invalidState)) }
             guard configuration != nil else { return refuse(ControlV2ValueError(.notConfigured)) }
         }
+        if role == .dropFile {
+            synchronizeDropEpoch()
+            guard dropEpoch != nil else {
+                return refuse(ControlV2ValueError(.unsupportedNoAgent, detail: "no guest agent with the FILE_DROP capability"))
+            }
+        }
         // 1. Role and index.
         guard let role, let configuration = configuration else {
             return refuse(ControlV2ValueError(.invalidResource, aux0: UInt64(attach.role), detail: "unknown role"))
@@ -478,7 +945,7 @@ final class Lifecycle {
         }
         // 2. A filled slot; the number of drop_file descriptors.
         if role == .dropFile {
-            if (attached[attach.role]?.count ?? 0) >= 8 {
+            if dropRecords.count >= 8 || drops.count + (dropWorkerActive ? 1 : 0) >= 8 {
                 return refuse(ControlV2ValueError(.resourceLimit, detail: "too many drop_file descriptors"))
             }
         } else if attached[attach.role]?[attach.index] != nil {
@@ -504,9 +971,15 @@ final class Lifecycle {
         guard accessMode == (writableExpected ? O_RDWR : O_RDONLY) else {
             return refuse(ControlV2ValueError(.invalidResource, aux0: UInt64(attach.role), detail: "wrong access mode"))
         }
-        // 4. The VMHost owns the descriptor until the process ends; nothing uses it yet.
+        // ACK confirms queue admission, not delivery to the guest.
+        if role == .dropFile {
+            dropRecords[requestID] = DropRecord(opted: attach.fileStatusEvents)
+            dropOrder.append(requestID)
+            drops.append(DropEntry(descriptor: descriptor, requestID: requestID))
+            return accept(.attachResource, requestID: requestID)
+        }
         var slots = attached[attach.role] ?? [:]
-        slots[role == .dropFile ? UInt16(slots.count) : attach.index] = descriptor
+        slots[attach.index] = descriptor
         attached[attach.role] = slots
         return accept(.attachResource, requestID: requestID)
     }

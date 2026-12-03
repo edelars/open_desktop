@@ -182,8 +182,8 @@ def main() -> None:
             "--target-dir", scratch / "app-target",
         ])
         for image in (stock, apps):
-            if int.from_bytes(image.read_bytes()[0x2A:0x2C], "little") != 17:
-                raise RuntimeError(f"{image} does not advertise handoff minor 17")
+            if int.from_bytes(image.read_bytes()[0x2A:0x2C], "little") != 19:
+                raise RuntimeError(f"{image} does not advertise merged handoff minor 19")
         smp = subprocess.run(
             [runner, "boot-firmware", "--image", stock, "--com1-out", scratch / "smp-com1.txt",
              "--budget", "1", "--cpu-loop", "unified", "--guest", "windows", "--vcpus", "2"],

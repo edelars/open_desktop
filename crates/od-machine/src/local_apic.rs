@@ -321,15 +321,20 @@ impl LocalApicHandle {
         // The wake sink and the COM2 line are properties of this board, not of the snapshot: a
         // snapshot taken on a board without the agent channel does not disconnect INTIN3 here, and
         // one taken with it does not connect INTIN3 on a board that has no COM2.
-        let (wake, timer_deadline_sink, com2_wired) = (
+        // Optional device wiring is also a board property, not snapshot state.
+        let (wake, timer_deadline_sink, com2_wired, audio_wired, extra_nvme_wired) = (
             pair.wake.clone(),
             pair.timer_deadline_sink.clone(),
             pair.com2_wired,
+            pair.audio_wired,
+            pair.extra_nvme_wired,
         );
         *pair = state.clone();
         pair.wake = wake;
         pair.timer_deadline_sink = timer_deadline_sink;
         pair.com2_wired = com2_wired;
+        pair.audio_wired = audio_wired;
+        pair.extra_nvme_wired = extra_nvme_wired;
         Ok(())
     }
     /// Install (or with `None` remove) the wake sink of the vCPU threads (S6-34, see

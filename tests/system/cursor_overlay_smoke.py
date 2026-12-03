@@ -144,7 +144,7 @@ CASES = [
 ]
 
 LINE = re.compile(
-    r"dump-frame ok: .*? viewport=(-?\d+),(-?\d+),(\d+),(\d+) visible=\S+ cursor=(none|rect=\S+) .*?path=")
+    r"dump-frame ok: .*? generation=(\d+) .*? viewport=(-?\d+),(-?\d+),(\d+),(\d+) visible=\S+ cursor=(none|rect=\S+) .*?path=")
 
 
 def run_case(viewer: Path, vmhost: Path, workdir: Path, index: int, case) -> str:
@@ -159,7 +159,8 @@ def run_case(viewer: Path, vmhost: Path, workdir: Path, index: int, case) -> str
     check(result.returncode == 0, f"{name}: viewer exit {result.returncode}: {result.stderr.strip()}")
     match = LINE.search(result.stdout)
     check(match is not None, f"{name}: no dump-frame line in {result.stdout!r}")
-    reported = tuple(int(match.group(i)) for i in range(1, 5))
+    generation = int(match.group(1))
+    reported = tuple(int(match.group(i)) for i in range(2, 6))
     check(reported == viewport, f"{name}: reported viewport {reported}, expected {viewport}")
 
     frame = REFERENCE.read_bytes()
@@ -170,7 +171,7 @@ def run_case(viewer: Path, vmhost: Path, workdir: Path, index: int, case) -> str
 
     rect = expected_rect(x, y, hot_x, hot_y, viewport, (tw, th)) if enabled else None
     # The reported rectangle: computed independently (10.8 steps 1-4), compared with a tiny float tolerance.
-    got = match.group(5)
+    got = match.group(6)
     if rect is None:
         check(got == "none", f"{name}: cursor reported as {got}, expected none")
     else:
@@ -208,7 +209,11 @@ def run_case(viewer: Path, vmhost: Path, workdir: Path, index: int, case) -> str
     elif not enabled or (enabled and rect is None and (x - hot_x >= FW or y - hot_y >= FH)):
         check(changed == 0, f"{name}: the reference must equal the frame")
     # else: the cursor lies in the frame but in the cropped part; the comparison above shows the visible part unchanged.
-    return f"{name}: ok drawable={tw}x{th} cursor_pixels={changed} margins={margins} ambiguous={ambiguous} rect={got}"
+    return (
+        f"{name}: ok generation={generation} drawable={tw}x{th} cursor_pixels={changed} "
+        f"margins={margins} ambiguous={ambiguous} rect={got}",
+        generation,
+    )
 
 
 def main(argv: list[str]) -> int:
@@ -220,8 +225,17 @@ def main(argv: list[str]) -> int:
             return 2
     try:
         with tempfile.TemporaryDirectory(prefix="cursor_overlay_smoke_") as tmp:
+            reference_generation = None
             for index, case in enumerate(CASES):
-                print(run_case(viewer, vmhost, Path(tmp), index, case))
+                line, generation = run_case(viewer, vmhost, Path(tmp), index, case)
+                if reference_generation is None:
+                    reference_generation = generation
+                check(
+                    generation == reference_generation,
+                    f"{case[0]}: frame generation changed across cursor movement/hotspot/show-hide "
+                    f"cases ({generation} != {reference_generation})",
+                )
+                print(line)
     except (Failure, OSError, subprocess.TimeoutExpired) as error:
         print(f"FAIL: {error}", file=sys.stderr)
         return 1

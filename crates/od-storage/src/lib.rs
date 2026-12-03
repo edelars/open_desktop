@@ -14,6 +14,10 @@ pub mod raw;
 
 mod crc32;
 
+// Candidate only: no product consumer or persistence admission yet.
+#[allow(dead_code)]
+mod operation_record;
+
 /// CoW v1 commit protocol (S9-08); normative layout since 2026-11-06
 /// (`STORAGE_FORMAT.md` §9).
 #[cfg(any(test, feature = "test-support"))]

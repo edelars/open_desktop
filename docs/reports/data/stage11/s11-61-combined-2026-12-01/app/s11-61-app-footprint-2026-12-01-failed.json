@@ -1,0 +1,32 @@
+{
+  "task": "S11-61",
+  "passed": false,
+  "failure": "controlled termination: signal 15",
+  "process_group_orphans": [],
+  "sample_counts": {
+    "application": 6,
+    "vmhost": 6
+  },
+  "app_launch": {
+    "argv": [
+      "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/MacOS/OpenDesktop",
+      "--open",
+      "/tmp/desktop-app-soak-w96tkj5l/library/s11-61-app.odvm",
+      "--desktop-soak-test",
+      "/tmp/desktop-app-soak-w96tkj5l/app-events.jsonl",
+      "60.0"
+    ],
+    "cwd": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11",
+    "environment": {
+      "HOME": "/tmp/desktop-app-soak-w96tkj5l/home",
+      "CFFIXED_USER_HOME": "/tmp/desktop-app-soak-w96tkj5l/home",
+      "ODCTL_VMHOST": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/Helpers/od-vmhost"
+    },
+    "uid": 501,
+    "nice": -5,
+    "pid": 12239
+  },
+  "trace_sidecar": "s11-61-app-footprint-2026-12-01.events.jsonl",
+  "stderr_sidecar": "s11-61-app-footprint-2026-12-01.stderr.txt",
+  "work_directory": "/tmp/desktop-app-soak-w96tkj5l"
+}

@@ -1267,6 +1267,8 @@ mod tests {
                     discard_startup_port_ticks: true,
                     fetch_cache: true,
                     frame_observer: None,
+                    #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
+                    nvme_scalar: false,
                 },
                 |control| {
                     let read = |address| {
@@ -1423,6 +1425,8 @@ mod tests {
                 discard_startup_port_ticks: true,
                 fetch_cache: true,
                 frame_observer: None,
+                #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
+                nvme_scalar: false,
             },
             |control| {
                 let read = |address| {

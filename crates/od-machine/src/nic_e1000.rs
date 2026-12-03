@@ -21,7 +21,8 @@ use self::regs::*;
 use crate::net_backend::{NET_MAX_FRAME, NetBackend, NetCounters};
 use crate::nvme::{BusDma, GuestDma};
 use crate::pci_ecam::{
-    COMMAND_BUS_MASTER, COMMAND_INTX_DISABLE, COMMAND_MEMORY_ENABLE, PciFunction, Type0Config,
+    COMMAND_BUS_MASTER, COMMAND_INTX_DISABLE, COMMAND_IO_ENABLE, COMMAND_MEMORY_ENABLE,
+    PciFunction, Type0Config,
 };
 use crate::{
     AccessWidth, BusDevice, DeviceAccess, DeviceError, GuestPhysicalRange, IoSpace, MachineBus,
@@ -33,6 +34,9 @@ use std::sync::{Arc, Mutex};
 /// creation (NIC_DEVICE.md section 2).
 pub const NIC_PCI_BAR_BASE: u64 = 0xFC02_0000;
 pub const NIC_PCI_BAR_BYTES: u64 = 0x2_0000;
+/// BAR2 of the opt-in 82540EM profile: an 8-byte I/O BAR, assigned by the board at 0xC000.
+pub const NIC_PCI_IO_BAR_BASE: u32 = 0xC000;
+pub const NIC_PCI_IO_BAR_BYTES: u32 = 8;
 /// PCI device number of the NIC on bus 0 (function 0).
 pub const NIC_PCI_SLOT: u8 = 6;
 /// Fixed route of INTA to the IO-APIC (NVMe uses GSI 16, xHCI GSI 17).
@@ -129,6 +133,7 @@ pub struct NicServiceReport {
 
 /// Everything CTRL.RST resets: the registers, the rings' pointers and the frame being assembled.
 struct Hw {
+    ioaddr: u32,
     ctrl: u32,
     ctrl_ext: u32,
     eecd: u32,
@@ -167,6 +172,7 @@ impl Hw {
             u32::from(mac[4]) | (u32::from(mac[5]) << 8) | RAH_VALID,
         ];
         Self {
+            ioaddr: 0,
             ctrl: CTRL_RESET_VALUE,
             ctrl_ext: 0,
             eecd: 0,
@@ -214,6 +220,8 @@ struct NicState {
     mac: [u8; 6],
     eeprom: [u16; eeprom::WORDS],
     pci: Type0Config,
+    io_bar2_base: u32,
+    io_bar2_probe: bool,
     hw: Hw,
     backend: Option<Box<dyn NetBackend>>,
     /// Frame taken from the backend and not delivered yet (no free descriptors), and its buffer.
@@ -229,6 +237,8 @@ impl NicState {
             mac: config.mac,
             eeprom: eeprom::image(config.mac),
             pci: Self::initial_pci(),
+            io_bar2_base: NIC_PCI_IO_BAR_BASE,
+            io_bar2_probe: false,
             hw: Hw::new(config.mac),
             backend: None,
             rx_staged: None,
@@ -269,6 +279,8 @@ impl NicState {
     fn platform_reset(&mut self) {
         self.device_reset();
         self.pci = Self::initial_pci();
+        self.io_bar2_base = NIC_PCI_IO_BAR_BASE;
+        self.io_bar2_probe = false;
         self.host_dirty.store(false, Ordering::Relaxed);
     }
 
@@ -279,6 +291,10 @@ impl NicState {
 
     fn dma_enabled(&self) -> bool {
         self.pci.command() & COMMAND_BUS_MASTER != 0
+    }
+
+    fn io_decode_enabled(&self) -> bool {
+        !self.io_bar2_probe && self.io_bar2_base != 0 && self.pci.command() & COMMAND_IO_ENABLE != 0
     }
 
     /// INTx level: any enabled cause pending, unless Command.INTx Disable is set.
@@ -525,6 +541,13 @@ pub struct NicDevice {
 pub struct NicHandle {
     state: Arc<Mutex<NicState>>,
     dirty: Arc<AtomicBool>,
+    pci_pending: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct NicPciSnapshot {
+    pub(crate) io_bar2_base: u32,
+    pub(crate) io_enabled: bool,
 }
 
 // The state holds a trait object; Debug of the handle is the pointer identity only.
@@ -546,13 +569,49 @@ impl PciFunction for NicPciFunction {
         let mut state = lock(&self.0.state);
         let asserted = state.interrupt_level();
         state.pci.observe_interrupt(asserted);
+        if register & !3 == 0x18 {
+            let dword = if state.io_bar2_probe {
+                !(NIC_PCI_IO_BAR_BYTES - 1) | 1
+            } else {
+                (state.io_bar2_base & !0x7) | 1
+            };
+            let shift = u32::from(register & 3) * 8;
+            let value = dword >> shift;
+            return match width {
+                AccessWidth::Byte => value & 0xff,
+                AccessWidth::Word => value & 0xffff,
+                AccessWidth::Dword => value,
+                AccessWidth::Qword => value,
+            };
+        }
         state.pci.config_read(register, width)
     }
 
     fn config_write(&mut self, register: u16, width: AccessWidth, value: u32) {
-        // Command.IO (bit 0, the byte at 0x04) is not implemented: the function has no I/O BAR.
-        let value = if register == 0x04 { value & !1 } else { value };
-        lock(&self.0.state).pci.config_write(register, width, value);
+        let mut state = lock(&self.0.state);
+        if register & !3 == 0x18 {
+            let shift = u32::from(register & 3) * 8;
+            let width_mask = match width {
+                AccessWidth::Byte => 0xff,
+                AccessWidth::Word => 0xffff,
+                AccessWidth::Dword => 0xffff_ffff,
+                AccessWidth::Qword => return,
+            } << shift;
+            if width == AccessWidth::Dword && value == u32::MAX {
+                state.io_bar2_probe = true;
+            } else {
+                let current = (state.io_bar2_base & !0x7) | 1;
+                let merged = (current & !width_mask) | ((value << shift) & width_mask);
+                state.io_bar2_base = merged & !0x7;
+                state.io_bar2_probe = false;
+            }
+            self.0.pci_pending.store(true, Ordering::Release);
+            return;
+        }
+        state.pci.config_write(register, width, value);
+        if register & !3 == 0x04 {
+            self.0.pci_pending.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -561,10 +620,12 @@ impl NicDevice {
     pub fn new_pci(config: NicConfig) -> Result<(Self, NicHandle, NicPciFunction), NicConfigError> {
         config.validate()?;
         let dirty = Arc::new(AtomicBool::new(false));
+        let pci_pending = Arc::new(AtomicBool::new(false));
         let state = Arc::new(Mutex::new(NicState::new(config, Arc::clone(&dirty))));
         let handle = NicHandle {
             state: Arc::clone(&state),
             dirty,
+            pci_pending,
         };
         Ok((Self { state }, handle.clone(), NicPciFunction(handle)))
     }
@@ -600,19 +661,103 @@ impl NicDevice {
         state.host_dirty.store(true, Ordering::Relaxed);
         Ok(())
     }
+
+    fn read_pio(&self, access: DeviceAccess) -> Result<u64, DeviceError> {
+        if access.space != IoSpace::Pio {
+            return Err(DeviceError::UnsupportedSpace);
+        }
+        if access.width == AccessWidth::Qword {
+            return Err(DeviceError::UnsupportedWidth);
+        }
+        let end = access
+            .offset
+            .checked_add(u64::from(access.width.bytes()))
+            .ok_or(DeviceError::UnknownOffset)?;
+        let mut state = lock(&self.state);
+        if !state.io_decode_enabled() {
+            return Err(DeviceError::UnknownOffset);
+        }
+        if end <= 4 {
+            let shift = (access.offset & 3) * 8;
+            return Ok(u64::from(state.hw.ioaddr) >> shift);
+        }
+        if access.offset < 4 || access.offset >= 8 || end > 8 {
+            return Err(DeviceError::CrossesRegister);
+        }
+        if state.hw.ioaddr > 0x1_FFFC || !state.hw.ioaddr.is_multiple_of(4) {
+            return Err(DeviceError::UnknownOffset);
+        }
+        let register = state.hw.ioaddr;
+        let value = state.read_dword(u64::from(register));
+        let shift = (access.offset - 4) * 8;
+        Ok(u64::from(value) >> shift)
+    }
+
+    fn write_pio(&self, access: DeviceAccess, value: u64) -> Result<(), DeviceError> {
+        if access.space != IoSpace::Pio {
+            return Err(DeviceError::UnsupportedSpace);
+        }
+        let mut state = lock(&self.state);
+        if !state.io_decode_enabled() {
+            return Err(DeviceError::UnknownOffset);
+        }
+        if access.offset < 4 {
+            if access.width != AccessWidth::Dword || access.offset != 0 {
+                // The device specifies sub-dword IOADDR writes as ignored.
+                return Ok(());
+            }
+            state.hw.ioaddr = value as u32 & 0x000F_FFFF;
+            return Ok(());
+        }
+        if access.offset >= 8 {
+            return Err(DeviceError::UnknownOffset);
+        }
+        if state.hw.ioaddr > 0x1_FFFC || !state.hw.ioaddr.is_multiple_of(4) {
+            return Err(DeviceError::UnknownOffset);
+        }
+        if access.width != AccessWidth::Dword || access.offset != 4 {
+            // Internal register writes through IODATA are DWORD-only.
+            return Ok(());
+        }
+        let register = state.hw.ioaddr;
+        state.write_dword(u64::from(register), value as u32);
+        state.host_dirty.store(true, Ordering::Relaxed);
+        Ok(())
+    }
 }
 
 impl BusDevice for NicDevice {
     fn read(&mut self, access: DeviceAccess) -> Result<u64, DeviceError> {
-        self.read_mmio(access)
+        match access.space {
+            IoSpace::Mmio => self.read_mmio(access),
+            IoSpace::Pio => self.read_pio(access),
+        }
     }
 
     fn write(&mut self, access: DeviceAccess, value: u64) -> Result<(), DeviceError> {
-        self.write_mmio(access, value)
+        match access.space {
+            IoSpace::Mmio => self.write_mmio(access, value),
+            IoSpace::Pio => self.write_pio(access, value),
+        }
     }
 }
 
 impl NicHandle {
+    pub(crate) fn pci_pending_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.pci_pending)
+    }
+
+    pub(crate) fn take_pci_snapshot(&self) -> Option<NicPciSnapshot> {
+        if !self.pci_pending.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        let state = lock(&self.state);
+        Some(NicPciSnapshot {
+            io_bar2_base: state.io_bar2_base,
+            io_enabled: state.io_decode_enabled(),
+        })
+    }
+
     /// Connects the backend (NETWORK.md section 4). One backend per NIC; the NIC owns it from now
     /// on and calls it only from `service` and reset paths, never from a guest register access.
     pub fn attach_backend(&self, backend: Box<dyn NetBackend>) -> Result<(), NicAttachError> {
@@ -637,6 +782,7 @@ impl NicHandle {
     /// Board reset: registers, staged frame, backend flows and PCI configuration as at creation.
     pub fn platform_reset(&self) {
         lock(&self.state).platform_reset();
+        self.pci_pending.store(true, Ordering::Release);
     }
 
     /// The INTx level without waiting for a worker that holds the device (`None` then).

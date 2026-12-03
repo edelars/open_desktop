@@ -85,6 +85,12 @@ public struct InputUsage: Equatable, Hashable {
     public var id: UInt16
     public var down: Bool
 
+    public init(page: UInt16, id: UInt16, down: Bool) {
+        self.page = page
+        self.id = id
+        self.down = down
+    }
+
     /// Section 6.1 (HUT 1.7): keyboard 0x04...0xA4, 0xB0...0xDD, 0xE0...0xE7; buttons 0x01...0x05.
     static func isValid(page: UInt16, id: UInt16) -> Bool {
         switch page {

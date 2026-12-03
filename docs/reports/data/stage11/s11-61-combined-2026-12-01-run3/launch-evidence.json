@@ -1,0 +1,48 @@
+{
+  "started_at_utc": "2026-12-01T22:59:19.143806+00:00",
+  "revision": "46a7cd7",
+  "bundle": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app",
+  "bundle_codesign_verified": true,
+  "codesign_details": "Executable=/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app/Contents/MacOS/OpenDesktop\nIdentifier=dev.opendesk.OpenDesktop\nFormat=app bundle with Mach-O thin (arm64)\nCodeDirectory v=20500 size=7801 flags=0x10002(adhoc,runtime) hashes=233+7 location=embedded\nVersionPlatform=1\nVersionMin=917504\nVersionSDK=917504\nHash type=sha256 size=32\nCandidateCDHash sha256=88d1d7c89387da54e0ddb6b7a3249f5298b2fa28\nCandidateCDHashFull sha256=88d1d7c89387da54e0ddb6b7a3249f5298b2fa28939f16007aaecb8327cc2068\nHash choices=sha256\nCMSDigest=88d1d7c89387da54e0ddb6b7a3249f5298b2fa28939f16007aaecb8327cc2068\nCMSDigestType=2\nExecutable Segment base=0\nExecutable Segment limit=1703936\nExecutable Segment flags=0x1\nPage size=16384\nCDHash=88d1d7c89387da54e0ddb6b7a3249f5298b2fa28\nSignature=adhoc\nInfo.plist entries=11\nTeamIdentifier=not set\nRuntime Version=14.0.0\nSealed Resources version=2 rules=13 files=2\nInternal requirements count=0 size=12",
+  "executable_sha256": "6dbe122f6381b571a60a7929772724e787d3fdf0affef99ec35a7c2b8bec7208",
+  "vmhost_helper_sha256": "b90ff3657f0dc38854567018c14ccc92ff1552cf13ead92683a43af19174302d",
+  "odctl_path": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/apps/.build/debug/odctl",
+  "configuration": "release product bundle; debug odctl for setup",
+  "outer_uid": 501,
+  "outer_nice": -5,
+  "commands": {
+    "ab": [
+      "/Applications/Xcode.app/Contents/Developer/usr/bin/python3",
+      "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/tools/bench/desktop_soak.py",
+      "--duration-minutes",
+      "65",
+      "--configuration",
+      "release",
+      "--bundle",
+      "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app",
+      "--odctl",
+      "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/apps/.build/debug/odctl",
+      "--date",
+      "2026-12-01",
+      "--out-dir",
+      "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage11/s11-61-combined-2026-12-01-run3/ab"
+    ],
+    "app": [
+      "/Applications/Xcode.app/Contents/Developer/usr/bin/python3",
+      "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/tools/bench/desktop_app_soak.py",
+      "--duration-minutes",
+      "60",
+      "--configuration",
+      "release",
+      "--bundle",
+      "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/target/app-bundle/OpenDesktop.app",
+      "--odctl",
+      "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/apps/.build/debug/odctl",
+      "--date",
+      "2026-12-01",
+      "--out-dir",
+      "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage11/s11-61-combined-2026-12-01-run3/app"
+    ]
+  },
+  "baseline_target_processes": []
+}

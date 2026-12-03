@@ -1,0 +1,27 @@
+S10-16 native activation diagnostic, 2026-11-30, stage11 worktree
+Signed debug OpenDesktop.app with release od-vmhost, same profile16 ConIn ODFWIMG1 and budgets as headless probe.
+Command (machine directory existed before launch):
+/usr/bin/open -n -W --stdout /private/tmp/od-s1016-live2-out.log --stderr /private/tmp/od-s1016-live2-err.log /private/tmp/od-s1016-app/OpenDesktop.app --args --native-conin-smoke /private/tmp/od-s1016-live-new.odvm /private/tmp/od-s1016-wrapper /private/tmp/od-s1016-host.log
+open exit: 0 (not the smoke result; LaunchServices returned zero despite the failure marker below).
+App stderr:
+S10-16 activation requested policySet=false current=0 active=false
+S10-16 ACTIVATION WAIT pid=56053 window=179544 visible=true activeSpace=true key=false frontmostPID=397
+S10-16 NATIVE CONIN FAIL: timeout: app activation
+
+VMHost stderr:
+od-vmhost: input-owner ConIn waiting_for=READY chunks=8
+od-vmhost: input-owner ConIn waiting_for=READY chunks=16
+od-vmhost: input-owner ConIn waiting_for=READY chunks=24
+od-vmhost: input-owner ConIn waiting_for=READY chunks=32
+od-vmhost: input-owner ConIn waiting_for=READY chunks=40
+od-vmhost: input-owner ConIn waiting_for=READY chunks=48
+od-vmhost: input-owner ConIn READY generation=2 epoch=1 sha256=5fb54a52d1ff462760e082c3affd1c70184d14b36c32b805cf531bba28347279 GUEST_DELIVERY=0
+od-vmhost: input-owner endpoint_unbound=true
+od-vmhost: input-owner summary accepted=0 focus_lost=0 queue_full_retry=0 stale_abs=0 wheel_accepted=0 unsupported=0 absent=0
+
+During activation wait, the desktop bridge getApp for the exact running app returned cgWindowNotFound. No DOWN/UP events were sent.
+
+Result wrapper validation: direct signed-app invocation through tests/system/native_conin_app_smoke.py returned 1 and printed the app timeout marker (PID 64696, window 179555, visible=true, activeSpace=true, key=false, frontmostPID=397).
+Timeout cleanup fixture: a private shell app exits on TERM; its child ignores TERM in the same private process group. Wrapper invoked with --timeout 2 returned 1 (process deadline); child PID 70164 was absent after cleanup. This synthetic fixture does not establish foreground activation or keyboard delivery.
+Final wrapper checks: pre-existing host log was refused with exit 1 before the machine directory was created. A synthetic app emitting only the PASS marker exited 0 through the wrapper (oracle check only, not product evidence). A synthetic parent exiting on TERM with a TERM-ignoring child returned deadline failure 1; child PID 71393 was absent after group cleanup.
+Final cleanup follow-up: synthetic leader exit 1 before deadline with child ignoring TERM caused wrapper failure `process group survived app exit`; child PID 72725 was absent afterwards. A separate timeout fixture returned deadline failure and child PID 72913 was absent. These are wrapper cleanup tests only.

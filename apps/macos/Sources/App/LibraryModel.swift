@@ -2,6 +2,7 @@ import Combine
 import Darwin
 import Foundation
 import ODShared
+import ODLocalization
 
 // The library of machines as the window sees it (S11-06b): the `Catalog` (index `Library.plist`, VM_BUNDLE.md section 8) and one
 // `MachineController` per listed bundle. A local observable of the library, not a global store (ARCHITECTURE section 3).
@@ -86,8 +87,8 @@ struct LibraryFailure: Equatable {
         case let error as CatalogError:
             switch error {
             case .notADirectory(let path), .notFound(let path):
-                presentation = .library(LibraryIssue(error), technical: "Путь: \(path)")
-            case .limitReached, .indexTooLarge:
+                presentation = .library(LibraryIssue(error), technical: AppLocalization.format("details.path", defaultValue: "Path: %@", arguments: [path]))
+            case .limitReached, .indexTooLarge, .unresolvedBookmarkFiles:
                 presentation = .library(LibraryIssue(error))
             case .io(let code):
                 presentation = .library(LibraryIssue(error), technical: BundleRemovalError.io(code).details)
@@ -287,8 +288,11 @@ final class LibraryModel: ObservableObject {
     private func reportOpenFailure(_ url: URL, _ error: Error) {
         let failure = LibraryFailure(error)
         setBanner(
-            "Не удалось открыть «\(url.lastPathComponent)»: \(failure.text).",
-            details: ["Путь: \(url.path)", "Что делать: \(failure.hint)", failure.details].compactMap { $0 }.joined(separator: "\n"))
+            AppLocalization.format("library.open.error", defaultValue: "Could not open “%@”: %@.",
+                                   arguments: [url.lastPathComponent, failure.text]),
+            details: [AppLocalization.format("details.path", defaultValue: "Path: %@", arguments: [url.path]),
+                      AppLocalization.format("details.what_to_do", defaultValue: "What to do: %@", arguments: [failure.hint]),
+                      failure.details].compactMap { $0 }.joined(separator: "\n"))
     }
 
     // MARK: deleting
@@ -305,25 +309,52 @@ final class LibraryModel: ObservableObject {
         guard machine.allows(.delete) else { throw BundleRemovalError.notStopped }
         if deleteFiles {
             guard Self.canDeleteFiles(of: machine) else { throw BundleRemovalError.unsupportedDurability }
-            try Self.removeBundleFiles(at: machine.entry.bundleURL)
         }
-        openedThisRun.removeAll { Self.key($0.bundleURL) == Self.key(machine.entry.bundleURL) }
+        var persisted = false
+        var filesDeleted = false
         var indexFailure: Error?
         do {
-            try catalog.remove(machine.entry)
-        } catch CatalogError.notFound {
-            // Already gone from the index: the goal is reached.
+            persisted = try catalog.remove(machine.entry, deleteFiles: deleteFiles) {
+                if deleteFiles {
+                    try Self.removeBundleFiles(at: machine.entry.bundleURL)
+                    filesDeleted = true
+                }
+            }
         } catch {
-            indexFailure = error // the entry is already out of the list in memory (the write is the last step of the change)
+            // For delete-with-files, only an error from the index write after the callback completed may be
+            // reported as a completed filesystem deletion. Catalog membership can be stale when this row is
+            // retained from `openedThisRun`, so it cannot distinguish a callback failure from a write failure.
+            if deleteFiles && !filesDeleted { throw error }
+            // A write error happens after Catalog has removed the entry in memory; earlier failures leave it listed. In particular, a
+            // missing entry is not success while the current in-memory catalog still has the row.
+            guard !catalog.entries.contains(where: { $0.id == machine.id }) else { throw error }
+            if let catalogError = error as? CatalogError, case .notFound = catalogError {
+                guard !deleteFiles || filesDeleted else { throw error }
+            } else {
+                indexFailure = error
+            }
         }
+        guard !catalog.entries.contains(where: { $0.id == machine.id }) else { throw CatalogError.notFound(machine.id) }
+        openedThisRun.removeAll { Self.key($0.bundleURL) == Self.key(machine.entry.bundleURL) }
         if pendingDelete?.id == machine.id { pendingDelete = nil }
         rebuild()
         if let indexFailure {
             let failure = LibraryFailure(indexFailure)
-            let done = deleteFiles ? "Файлы машины удалены" : "Машина убрана из списка"
+            let done = AppLocalization.string(deleteFiles ? "library.files_deleted" : "library.machine_unlisted",
+                                              defaultValue: deleteFiles ? "Machine files removed" : "Machine removed from the list")
             setBanner(
-                "\(done), но \(failure.text). При следующем запуске она может появиться снова.",
-                details: ["Что делать: \(failure.hint)", failure.details].compactMap { $0 }.joined(separator: "\n"))
+                AppLocalization.format("library.remove.partial_failure", defaultValue: "%@, but %@. It may appear again next time.",
+                                       arguments: [done, failure.text]),
+                details: [AppLocalization.format("details.what_to_do", defaultValue: "What to do: %@", arguments: [failure.hint]),
+                          failure.details].compactMap { $0 }.joined(separator: "\n"))
+        } else if !persisted {
+            let done = AppLocalization.string(deleteFiles ? "library.files_deleted" : "library.machine_unlisted",
+                                              defaultValue: deleteFiles ? "Machine files removed" : "Machine removed from the list")
+            setBanner(
+                AppLocalization.format("library.remove.index_failure", defaultValue: "%@, but the list change was not saved. The entry may reappear next time.",
+                                       arguments: [done]),
+                details: AppLocalization.string("library.remove.index_details",
+                                                defaultValue: "Library.plist was saved by a newer app version; update Open Desktop."))
         }
     }
 

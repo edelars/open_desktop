@@ -72,7 +72,7 @@ struct RunReporter {
             case .unavailable: break
             }
             self.event("exited", fields, text: "Процесс машины завершился")
-        case .startRejected, .stats, .progress, .protocolViolation:
+        case .startRejected, .stats, .progress, .clipboardChanged, .agentCapabilities, .fileTransferStatus, .protocolViolation:
             break
         }
     }
@@ -81,7 +81,7 @@ struct RunReporter {
 /// The failure for an answer that was not `ok`.
 func failure(of error: ControlClientError, session: HostSession) -> CLIFailure {
     switch error {
-    case .refused(let report):
+    case .refused(let report, _):
         return CLIFailure.control(report)
     case .connectionClosed:
         if let text = session.protocolViolationText {

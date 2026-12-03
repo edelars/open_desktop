@@ -192,6 +192,7 @@ public final class ScreenReader {
     private var maxHeight = 0
 
     private var lastMode: ModeMessage?
+    private var latestFrameNotification: (generation: UInt64, modeChangeCount: UInt64, slot: Int)?
     private var lastFrameNotificationGeneration: UInt64 = 0
     private var sawFrameNotification = false
     private var lastCursorNotificationSeq: UInt64 = 0
@@ -388,6 +389,7 @@ public final class ScreenReader {
         modeHeight = height
         // Section 7.2: no frame of the new mode yet.
         lastFrame = nil
+        latestFrameNotification = nil
         if disabled {
             state = .disabled
         } else if !active {
@@ -418,7 +420,9 @@ public final class ScreenReader {
         guard slot < slotCount else { throw ProtocolFailure("FRAME slot_index \(slot) out of range") }
         sawFrameNotification = true
         lastFrameNotificationGeneration = generation
-        return (generation, modeChangeCount, slot)
+        let notification = (generation, modeChangeCount, slot)
+        latestFrameNotification = notification
+        return notification
     }
 
     /// CURSOR payload: 16 bytes; `screen` at offset 12, which must be 0 (cursors exist for screen 0 only).
@@ -524,7 +528,8 @@ public final class ScreenReader {
     // MARK: Slot read (section 5.2)
 
     func readSlot(_ notification: (generation: UInt64, modeChangeCount: UInt64, slot: Int),
-                  copy: (UnsafeRawPointer, AcceptedFrame) -> Bool) throws {
+                  copy: (UnsafeRawPointer, AcceptedFrame) -> Bool,
+                  benchmarkCopy: ((AcceptedFrame, UInt64, UInt64) -> Void)? = nil) throws {
         guard let header = headerMap, let data = dataMap, let mode = lastMode else { return }
         let slot = notification.slot
         let n = notification.generation
@@ -570,12 +575,18 @@ public final class ScreenReader {
 
         var accepted: AcceptedFrame?
         var copied = false
+        var copyWallNs: UInt64 = 0
+        var copyCpuNs: UInt64 = 0
         if valid {
             let frame = AcceptedFrame(
                 generation: g1, modeChangeCount: mcc, width: width, height: height, stride: stride)
             // 5. the copy uses only the local values; the frame is not shown yet.
             let slotBase = UnsafeRawPointer(data + (ScreenReader.slotsOffset - ScreenReader.granule) + slot * slotSize)
+            let wallStart = DispatchTime.now().uptimeNanoseconds
+            let cpuStart = s10FrameReaderThreadCPUTimeNs()
             copied = copy(slotBase, frame)
+            copyCpuNs = s10FrameReaderThreadCPUTimeNs() &- cpuStart
+            copyWallNs = DispatchTime.now().uptimeNanoseconds &- wallStart
             accepted = frame
         }
         // 6. fence(acquire), then g2 with a relaxed load.
@@ -586,16 +597,24 @@ public final class ScreenReader {
             throw ProtocolFailure("slot descriptor violates the protocol while the generation is stable")
         }
         guard copied else { return } // The consumer could not stage it; do not claim this generation as shown.
+        benchmarkCopy?(frame, copyWallNs, copyCpuNs)
         lastFrame = frame
         acceptedCount += 1
         shownOnce = true
         state = .showing
+    }
+
+    func replayLatestFrame(copy: (UnsafeRawPointer, AcceptedFrame) -> Bool) throws {
+        guard lastMode?.active == true, let latestFrameNotification else { return }
+        try readSlot(latestFrameNotification, copy: copy)
     }
 }
 
 /// The connection (section 7.1 and 11.4.1): owns the socket, reads the ANNOUNCE of every screen with its descriptor,
 /// and routes every message to the screen it names.
 public final class FrameReader {
+    /// Called immediately after the owned transport descriptor is closed. Used by product lifecycle smoke observers.
+    package var descriptorClosedObserverForTesting: (() -> Void)?
     private static let messageVersion = ScreenReader.messageVersion
     private static let kindVersion: UInt16 = 0
     private static let kindHello: UInt16 = 1
@@ -611,6 +630,8 @@ public final class FrameReader {
     private var connectionState: FrameReaderState = .connecting
     /// One reader per screen; created by the first ANNOUNCE (section 11.4.1), empty before it.
     public private(set) var screens: [ScreenReader] = []
+    /// Opt-in S10-10 observer, invoked only after the accepted shared-slot-to-texture copy is complete.
+    public var benchmarkSlotTextureObserver: ((Int, AcceptedFrame, UInt64, UInt64) -> Void)?
 
     private var inbound = [UInt8]()
     private var announcedCount = 0
@@ -646,6 +667,22 @@ public final class FrameReader {
     }
 
     public var isTerminal: Bool { connectionState.isTerminal }
+
+    /// Re-reads the newest announced slot on the reader thread after a screen presenter is attached. This avoids losing the
+    /// only frame if ANNOUNCE, MODE, and FRAME were received before the main thread created the screen's window.
+    @discardableResult
+    public func replayLatestFrame(screen: Int, copy: FrameCopy) -> Bool {
+        guard !connectionState.isTerminal, screens.indices.contains(screen), screens[screen].announced else { return false }
+        let count = screens[screen].acceptedCount
+        do {
+            try screens[screen].replayLatestFrame { pixels, frame in copy(screen, pixels, frame) }
+        } catch let failure as ProtocolFailure {
+            fail(.disconnected("protocol error: \(failure.reason)"))
+        } catch {
+            fail(.disconnected("\(error)"))
+        }
+        return screens[screen].acceptedCount != count
+    }
 
     /// Screen 0 accessors kept for the single-screen callers.
     public var lastFrame: AcceptedFrame? { primary?.lastFrame }
@@ -687,6 +724,7 @@ public final class FrameReader {
         if fd >= 0 {
             Darwin.close(fd)
             fd = -1
+            descriptorClosedObserverForTesting?()
         }
     }
 
@@ -743,7 +781,12 @@ public final class FrameReader {
             try receiveAvailable()
             let pending = try processMessages()
             for (index, frame) in pending.frames.enumerated() {
-                if let frame { try screens[index].readSlot(frame) { base, accepted in copy(index, base, accepted) } }
+                if let frame {
+                    try screens[index].readSlot(frame, copy: { base, accepted in copy(index, base, accepted) },
+                                                benchmarkCopy: { accepted, wall, cpu in
+                        self.benchmarkSlotTextureObserver?(index, accepted, wall, cpu)
+                    })
+                }
             }
             if let cursorNotification = pending.cursor, let primary {
                 try primary.readCursor(cursorNotification, copy: cursorCopy)
@@ -968,4 +1011,10 @@ public final class FrameReader {
             connectionState = .noSignal
         }
     }
+}
+
+private func s10FrameReaderThreadCPUTimeNs() -> UInt64 {
+    var value = timespec()
+    guard clock_gettime(CLOCK_THREAD_CPUTIME_ID, &value) == 0 else { return 0 }
+    return UInt64(value.tv_sec) &* 1_000_000_000 &+ UInt64(value.tv_nsec)
 }

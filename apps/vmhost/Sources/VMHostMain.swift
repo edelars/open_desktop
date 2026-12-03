@@ -20,6 +20,28 @@ struct VmHostSmoke {
         var socketFD: Int32 = -1
         do {
             let args = Array(CommandLine.arguments.dropFirst())
+            if args.contains("--control-v3") { exit(ControlV3Host.run(args: args)) }
+            if let status = IOSurfaceBrokerMode.run(args) { exit(status) }
+            if let status = IOSurfaceBrokerClient.adversary(args: args) { exit(status) }
+            if args == ["--iosurface-revocation-fixture"] { exit(IOSurfaceRevocationFixture.run()) }
+            if args == ["--iosurface-transfer-fixture"] { exit(IOSurfaceTransferFixture.run()) }
+            if args == ["--iosurface-transfer-fixture-hold"] { exit(IOSurfaceTransferFixture.run(hold: true)) }
+            if args.count == 2, args[0] == "--iosurface-frame-fixture" { exit(IOSurfaceFrameFixture.run(imagePath: args[1])) }
+            if args.count == 2, args[0] == "--iosurface-gpu-fixture" { exit(IOSurfaceGPUFixture.run(imagePath: args[1])) }
+            if args.count == 2, args[0] == "--iosurface-gpu-offscreen-fixture" { exit(IOSurfaceGPUFixture.run(imagePath: args[1], offscreen: true)) }
+            #if DEBUG
+            if args.count == 5, args[0] == "--socket-fd", args[1] == "3",
+               args[2] == "--iosurface-bootstrap-leak-check",
+               let first = Int32(args[3]), let second = Int32(args[4]) {
+                let firstClosed = fcntl(first, F_GETFD) == -1 && errno == EBADF
+                let secondClosed = fcntl(second, F_GETFD) == -1 && errno == EBADF
+                exit(firstClosed && secondClosed ? EXIT_SUCCESS : EXIT_FAILURE)
+            }
+            #endif
+            // Test-only proof of the dedicated inherited bootstrap socket. No XPC or IOSurface is opened here.
+            if args.contains("--iosurface-bootstrap-fd-probe") {
+                exit(runIOSurfaceBootstrapFDProbe(args))
+            }
             // Control protocol v2 (S11-04): selected only by the explicit flag; v0, v1 and the display smoke are not touched.
             if args.contains("--control-v2") {
                 do {
@@ -31,6 +53,27 @@ struct VmHostSmoke {
             }
             // S4-41b: the Linux direct-boot machine as a child process of VMHost (`od-runner linux-direct`); explicit flag only.
             if args.first == "--linux-direct" { exit(LinuxDirectCommand.run(args)) }
+            // S10-10: opt-in same-owner frame measurement, separate from the product and ODFT wire path.
+            if args.contains("--display-frame-benchmark") {
+                do {
+                    guard let options = try DisplayFrameBenchmarkOptions.parse(args) else { exit(VMHostExitStatus.usage) }
+                    exit(DisplayFrameBenchmark.run(options))
+                } catch {
+                    fputs("od-vmhost: display frame benchmark: \(error)\n", stderr)
+                    exit(VMHostExitStatus.usage)
+                }
+            }
+            // Explicit headless owner smokes share one firmware board for bounded run, optional FRAME_TRANSPORT publication, and v2 input.
+            if args.contains("--input-owner-smoke") || args.contains("--input-owner-frame-smoke") ||
+                args.contains("--input-owner-conin-frame-smoke") {
+                do {
+                    guard let options = try InputOwnerSmokeOptions.parse(args) else { exit(VMHostExitStatus.usage) }
+                    exit(try InputOwnerSmoke.run(options))
+                } catch {
+                    fputs("od-vmhost: input-owner smoke: \(error)\n", stderr)
+                    exit(VMHostExitStatus.usage)
+                }
+            }
             // TEST-ONLY display smoke (S10-06): selected only by the explicit flag, never implicitly.
             if let smoke = try DisplaySmokeOptions.parse(args) {
                 socketFD = smoke.socketFD
@@ -44,6 +87,37 @@ struct VmHostSmoke {
             exit(EXIT_FAILURE)
         }
         if socketFD >= 0 { Darwin.close(socketFD) }
+    }
+
+    private static func runIOSurfaceBootstrapFDProbe(_ args: [String]) -> Int32 {
+        guard args.count == 5, args[0] == "--socket-fd", args[1] == "3",
+              args[2] == "--iosurface-bootstrap-fd-probe",
+              args[3] == "--iosurface-bootstrap-fd", args[4] == "8" else { return VMHostExitStatus.usage }
+        let fd: Int32 = 8
+        var kind: Int32 = 0
+        var length = socklen_t(MemoryLayout<Int32>.size)
+        guard getsockopt(fd, SOL_SOCKET, SO_TYPE, &kind, &length) == 0,
+              length == socklen_t(MemoryLayout<Int32>.size), kind == SOCK_STREAM else { return VMHostExitStatus.usage }
+        var bytes = [UInt8](repeating: 0, count: 16)
+        let size = bytes.count
+        var offset = 0
+        while offset < size {
+            var waiter = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            guard poll(&waiter, 1, 5_000) > 0 else { return EXIT_FAILURE }
+            let count = bytes.withUnsafeMutableBytes { read(fd, $0.baseAddress!.advanced(by: offset), size - offset) }
+            if count < 0 && errno == EINTR { continue }
+            guard count > 0 else { return EXIT_FAILURE }
+            offset += count
+        }
+        offset = 0
+        while offset < size {
+            let count = bytes.withUnsafeBytes { write(fd, $0.baseAddress!.advanced(by: offset), size - offset) }
+            if count < 0 && errno == EINTR { continue }
+            guard count > 0 else { return EXIT_FAILURE }
+            offset += count
+        }
+        close(fd)
+        return EXIT_SUCCESS
     }
 
     private static func parseSocketFD(_ args: [String]) throws -> Int32 {

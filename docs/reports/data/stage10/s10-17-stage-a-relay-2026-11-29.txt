@@ -1,0 +1,27 @@
+S10-17 Stage A, 2026-11-29; local ad-hoc signed app and bundled helper; per-user Aqua launchd, non-sandbox.
+codesign --verify --strict --deep /private/tmp/od-s10-17-manual/OpenDesktop.app: exit 0
+bundle argument: /private/tmp/od-s10-17-machine.odvm (empty temporary directory)
+
+$ /private/tmp/od-s10-17-manual/OpenDesktop.app/Contents/MacOS/OpenDesktop --iosurface-relay-smoke /private/tmp/od-s10-17-machine.odvm
+exit 0
+S10-17 RELAY READY
+S10-17 RELAY START
+S10-17 RELAY STOP
+S10-17 RELAY SERVICE dev.opendesk.s10-17.501.207e44b7690243e3af293b5f8bab90d9 BOOTOUT_AND_ABSENCE PASS
+S10-17 RELAY EXIT 0 REAP PASS
+
+$ /private/tmp/od-s10-17-manual/OpenDesktop.app/Contents/MacOS/OpenDesktop --iosurface-relay-smoke-fail /private/tmp/od-s10-17-machine.odvm
+exit 1
+S10-17 RELAY READY
+S10-17 RELAY failure: injected failure
+S10-17 RELAY SERVICE dev.opendesk.s10-17.501.4781dd9af1dc4422990105bc761794f8 BOOTOUT_AND_ABSENCE PASS
+S10-17 RELAY CLEANED AFTER injected failure REAP PASS
+
+$ /private/tmp/od-s10-17-manual/OpenDesktop.app/Contents/MacOS/OpenDesktop --iosurface-relay-smoke-timeout /private/tmp/od-s10-17-machine.odvm
+exit 1
+S10-17 RELAY READY
+S10-17 RELAY failure: timeout
+S10-17 RELAY SERVICE dev.opendesk.s10-17.501.26f21bdfcfd24824bcf575cd228742f8 BOOTOUT_AND_ABSENCE PASS
+S10-17 RELAY CLEANED AFTER timeout REAP PASS
+
+Swift XCTest IOSurfaceRelayRecordTests: 2 tests, 0 failures (truncated EOF; valid record dripped beyond overall deadline).

@@ -1,0 +1,4 @@
+module ODUtf8proc {
+    header "utf8proc.h"
+    export *
+}

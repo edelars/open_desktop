@@ -765,6 +765,8 @@ impl Xhci {
         if event.residual() == 0 {
             let mut report = [0u8; BOOT_REPORT_BYTES];
             ram_read_bytes(self.page(PAGE_DATA) + DATA_REPORT, &mut report);
+            #[cfg(feature = "xhci-input-probe")]
+            super::input_probe::record(&report);
             self.decoder.process_report(&report);
         }
         self.arm_interrupt(keyboard.slot);

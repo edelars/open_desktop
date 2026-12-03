@@ -9,6 +9,7 @@ publish = false
 [features]
 pkcs7-probe = []
 firmware-bench = []
+xhci-input-probe = ["od-firmware/xhci-input-probe"]
 
 [dependencies]
 od-firmware = { path = "../.." }
@@ -65,6 +66,14 @@ doc = false
 [[bin]]
 name = "hello"
 path = "hello/main.rs"
+test = false
+bench = false
+doc = false
+
+[[bin]]
+name = "xhci-input-probe"
+path = "xhci-input-probe/main.rs"
+required-features = ["xhci-input-probe"]
 test = false
 bench = false
 doc = false

@@ -145,6 +145,12 @@ fn data_disk_reads_back_with_the_expected_layout() {
     let bytes = std::fs::read(&out).expect("output");
     assert_eq!(field(&run, "output_sha256"), sha256(&bytes));
     assert_eq!(field(&run, "logical_size"), bytes.len().to_string());
+    let name: Vec<u16> = bytes[2 * 512 + 56..2 * 512 + 128]
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .take_while(|unit| *unit != 0)
+        .collect();
+    assert_eq!(String::from_utf16(&name).unwrap(), "OD8 Payload");
     assert!(!dir.path("payload.raw.partial").exists());
 
     let (listing, source) = listing(&out);
@@ -792,4 +798,628 @@ fn macos_attaches_the_data_disk_read_only() {
         std::fs::write(mount.join("OD8/new.txt"), b"x").is_err(),
         "mounted read-only"
     );
+}
+
+const TOOLS_PATHS: [&str; 3] = [
+    "ODTOOLS/WINDOWS/X64/OpenDesktopClipboardBridge.exe",
+    "ODTOOLS/WINDOWS/X64/OpenDesktopGuestAgent.exe",
+    "ODTOOLS/WINDOWS/X64/install.ps1",
+];
+
+fn tools_manifest(dir: &Dir) -> serde_json::Value {
+    let rows: Vec<_> = TOOLS_PATHS
+        .iter()
+        .enumerate()
+        .map(|(i, path)| {
+            let name = format!("tool{i}");
+            let bytes = format!("synthetic tool {i}");
+            dir.put(&name, bytes.as_bytes());
+            serde_json::json!({"path": path, "source": name, "sha256": sha256(bytes.as_bytes())})
+        })
+        .collect();
+    serde_json::json!({"version": 1, "release": "test-1", "target": "windows-x64", "files": rows})
+}
+
+#[test]
+fn tools_disk_is_reproducible_and_inventory_is_verified() {
+    let dir = Dir::new();
+    let manifest = tools_manifest(&dir);
+    let path = dir.put("tools.json", &serde_json::to_vec(&manifest).unwrap());
+    let a = dir.path("a.raw");
+    let b = dir.path("b.raw");
+    let result = tool(&[&"make-tools-disk", &path, &a]);
+    assert_eq!(result.exit, Exit::Ok, "{}{}", result.stdout, result.stderr);
+    let mut reordered = manifest.clone();
+    let rows = reordered["files"].as_array_mut().unwrap();
+    for (i, row) in rows.iter_mut().enumerate() {
+        let alternate = format!("alternate{i}");
+        dir.put(&alternate, format!("synthetic tool {i}").as_bytes());
+        row["source"] = alternate.into();
+    }
+    rows.reverse();
+    let other = dir.put("other.json", &serde_json::to_vec(&reordered).unwrap());
+    let result = tool(&[&"make-tools-disk", &other, &b]);
+    assert_eq!(result.exit, Exit::Ok, "{}{}", result.stdout, result.stderr);
+    let image = std::fs::read(&a).unwrap();
+    assert_eq!(image, std::fs::read(&b).unwrap());
+    let name: Vec<u16> = image[2 * 512 + 56..2 * 512 + 128]
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .take_while(|unit| *unit != 0)
+        .collect();
+    assert_eq!(String::from_utf16(&name).unwrap(), "OpenDesktop Tools");
+    let (listing, source) = listing(&a);
+    assert_eq!(listing.label, "ODTOOLS");
+    assert_eq!(listing.partition_type, BASIC_DATA);
+    assert_eq!(listing.files.len(), 4);
+    for (i, path) in TOOLS_PATHS.iter().enumerate() {
+        assert_eq!(
+            content(&listing, &source, path),
+            format!("synthetic tool {i}").as_bytes()
+        );
+    }
+    let data = content(&listing, &source, "ODTOOLS/manifest.json");
+    let guest: serde_json::Value = serde_json::from_slice(&data).unwrap();
+    assert_eq!(guest["release"], "test-1");
+    assert_eq!(guest["files"].as_array().unwrap().len(), 3);
+    assert!(!String::from_utf8(data).unwrap().contains("source"));
+    let original = std::fs::read(&a).unwrap();
+    assert_ne!(tool(&[&"make-tools-disk", &path, &a]).exit, Exit::Ok);
+    assert_eq!(std::fs::read(&a).unwrap(), original);
+}
+
+#[test]
+fn tools_manifest_rejects_mismatch_missing_and_collisions() {
+    let dir = Dir::new();
+    let original = tools_manifest(&dir);
+    let mut variants = Vec::new();
+    let mut mismatch = original.clone();
+    mismatch["files"][0]["sha256"] = "00".repeat(32).into();
+    variants.push(mismatch);
+    let mut missing = original.clone();
+    missing["files"].as_array_mut().unwrap().pop();
+    variants.push(missing);
+    let mut collision = original.clone();
+    collision["files"][1]["path"] = TOOLS_PATHS[0].to_ascii_lowercase().into();
+    variants.push(collision);
+    let mut reserved = original.clone();
+    reserved["files"][0]["path"] = "ODTOOLS/manifest.json".into();
+    variants.push(reserved);
+    let mut empty = original.clone();
+    dir.put("empty", b"");
+    empty["files"][0]["source"] = "empty".into();
+    empty["files"][0]["sha256"] = sha256(b"").into();
+    variants.push(empty);
+    for (i, value) in variants.iter().enumerate() {
+        let manifest = dir.put(&format!("bad{i}.json"), &serde_json::to_vec(value).unwrap());
+        let name = format!("bad{i}.raw");
+        let out = dir.path(&name);
+        assert_ne!(tool(&[&"make-tools-disk", &manifest, &out]).exit, Exit::Ok);
+        no_output(&dir, &name);
+    }
+}
+
+#[test]
+fn verify_tools_disk_checks_trusted_digest_manifest_and_image_content() {
+    let dir = Dir::new();
+    let mut manifest = tools_manifest(&dir);
+    let path = dir.put("tools.json", &serde_json::to_vec(&manifest).unwrap());
+    let image = dir.path("tools.raw");
+    assert_eq!(tool(&[&"make-tools-disk", &path, &image]).exit, Exit::Ok);
+    let original = std::fs::read(&image).unwrap();
+    let digest = sha256(&original);
+    for i in 0..3 {
+        std::fs::remove_file(dir.path(&format!("tool{i}"))).unwrap();
+    }
+    let result = tool(&[&"verify-tools-disk", &path, &image, &digest]);
+    assert_eq!(result.exit, Exit::Ok, "{}{}", result.stdout, result.stderr);
+    let missing = tool(&[&"verify-tools-disk", &path, &image]);
+    assert_eq!(missing.exit, Exit::Usage);
+    let mismatch = tool(&[&"verify-tools-disk", &path, &image, &"00".repeat(32)]);
+    assert_eq!(mismatch.exit, Exit::Corrupt);
+    assert_eq!(field(&mismatch, "reason"), "image_hash_mismatch");
+    let malformed = tool(&[&"verify-tools-disk", &path, &image, &"invalid"]);
+    assert_eq!(malformed.exit, Exit::Unsupported);
+    assert_eq!(field(&malformed, "reason"), "image_sha256");
+    manifest["release"] = "different".into();
+    let wrong_manifest = dir.put("wrong.json", &serde_json::to_vec(&manifest).unwrap());
+    assert_ne!(
+        tool(&[&"verify-tools-disk", &wrong_manifest, &image, &digest]).exit,
+        Exit::Ok
+    );
+    manifest["release"] = "test-1".into();
+    manifest["files"][0]["sha256"] = "00".repeat(32).into();
+    let wrong_hash = dir.put("wrong-hash.json", &serde_json::to_vec(&manifest).unwrap());
+    assert_ne!(
+        tool(&[&"verify-tools-disk", &wrong_hash, &image, &digest]).exit,
+        Exit::Ok
+    );
+    // Primary GPT, backup GPT, second FAT, payload and trailing bytes are all
+    // covered by the trusted whole-image digest, even if the reader ignores them.
+    let fat_sectors = u32::from_le_bytes(
+        original[2048 * 512 + 36..2048 * 512 + 40]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let reserved = u16::from_le_bytes(
+        original[2048 * 512 + 14..2048 * 512 + 16]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let embedded = original
+        .windows(b"test-1".len())
+        .position(|w| w == b"test-1")
+        .unwrap();
+    let payload = original
+        .windows(b"synthetic tool 0".len())
+        .position(|w| w == b"synthetic tool 0")
+        .unwrap();
+    for offset in [
+        512,
+        original.len() - 512,
+        (2048 + reserved + fat_sectors) * 512,
+        payload,
+        embedded,
+    ] {
+        let mut modified = original.clone();
+        modified[offset] ^= 1;
+        std::fs::write(&image, &modified).unwrap();
+        assert_ne!(
+            tool(&[&"verify-tools-disk", &path, &image, &digest]).exit,
+            Exit::Ok
+        );
+        // Even with a trusted digest for the modified image, malformed primary
+        // GPT and modified payload are independently rejected.
+        if offset == 512 || offset == payload || offset == embedded {
+            let modified_digest = sha256(&modified);
+            let result = tool(&[&"verify-tools-disk", &path, &image, &modified_digest]);
+            assert_eq!(result.exit, Exit::Corrupt);
+            if offset == payload {
+                assert_eq!(field(&result, "reason"), "tools_hash_mismatch");
+            }
+        }
+    }
+    std::fs::write(&image, &original).unwrap();
+    // Duplicate a short directory entry with a new name to create an extra file.
+    let install_entry = original
+        .windows(11)
+        .position(|w| w == b"INSTALL PS1")
+        .unwrap();
+    let mut extra_file = original.clone();
+    let entry: [u8; 32] = original[install_entry..install_entry + 32]
+        .try_into()
+        .unwrap();
+    let extra_entry = install_entry + 32;
+    assert_eq!(original[extra_entry], 0);
+    extra_file[extra_entry..extra_entry + 32].copy_from_slice(&entry);
+    extra_file[extra_entry..extra_entry + 11].copy_from_slice(b"EXTRA   TXT");
+    std::fs::write(&image, &extra_file).unwrap();
+    let extra_digest = sha256(&extra_file);
+    assert_ne!(
+        tool(&[&"verify-tools-disk", &path, &image, &extra_digest]).exit,
+        Exit::Ok
+    );
+    let mut missing_file = original.clone();
+    missing_file[install_entry] = 0xe5;
+    std::fs::write(&image, &missing_file).unwrap();
+    let missing_digest = sha256(&missing_file);
+    assert_ne!(
+        tool(&[&"verify-tools-disk", &path, &image, &missing_digest]).exit,
+        Exit::Ok
+    );
+    let mut wrong_label = original.clone();
+    wrong_label[2048 * 512 + 71] ^= 1;
+    std::fs::write(&image, &wrong_label).unwrap();
+    let changed_digest = sha256(&wrong_label);
+    assert_ne!(
+        tool(&[&"verify-tools-disk", &path, &image, &changed_digest]).exit,
+        Exit::Ok
+    );
+    let mut trailing = original.clone();
+    trailing.extend_from_slice(&[0; 512]);
+    std::fs::write(&image, trailing).unwrap();
+    assert_ne!(
+        tool(&[&"verify-tools-disk", &path, &image, &digest]).exit,
+        Exit::Ok
+    );
+}
+
+#[test]
+fn verify_tools_disk_streams_large_files_and_supports_bounded_reads() {
+    let dir = Dir::new();
+    let mut manifest = tools_manifest(&dir);
+    let payload: Vec<u8> = (0..1024 * 1024 + 123)
+        .map(|i| ((i * 37 + i / 251) % 256) as u8)
+        .collect();
+    dir.put("tool0", &payload);
+    manifest["files"][0]["sha256"] = sha256(&payload).into();
+    let path = dir.put("manifest.json", &serde_json::to_vec(&manifest).unwrap());
+    let image = dir.path("image.raw");
+    assert_eq!(tool(&[&"make-tools-disk", &path, &image]).exit, Exit::Ok);
+    let digest = sha256(&std::fs::read(&image).unwrap());
+    assert_eq!(
+        tool(&[&"verify-tools-disk", &path, &image, &digest]).exit,
+        Exit::Ok
+    );
+    let (listing, source) = listing(&image);
+    let file = listing
+        .files
+        .iter()
+        .find(|file| file.path == TOOLS_PATHS[0])
+        .unwrap();
+    let mut bytes = [0; 17];
+    file.read_exact_at(&source, 1024 * 1024 - 8, &mut bytes)
+        .unwrap();
+    assert_eq!(&bytes, &payload[1024 * 1024 - 8..1024 * 1024 + 9]);
+    file.read_exact_at(&source, file.length, &mut []).unwrap();
+    assert!(file.read_exact_at(&source, file.length, &mut [0]).is_err());
+    assert!(file.read_exact_at(&source, u64::MAX, &mut [0]).is_err());
+}
+
+#[test]
+fn verified_snapshot_is_independent_of_source_and_rejects_bad_inputs() {
+    use od_host::tools_disk::{ReleaseManifest, SnapshotError, ToolsDiskSnapshot, VerifyError};
+    use od_machine::NvmeBackend;
+    let dir = Dir::new();
+    let json = tools_manifest(&dir);
+    let path = dir.put("tools.json", &serde_json::to_vec(&json).unwrap());
+    let image = dir.path("tools.raw");
+    assert_eq!(tool(&[&"make-tools-disk", &path, &image]).exit, Exit::Ok);
+    let original = std::fs::read(&image).unwrap();
+    let digest: [u8; 32] = Sha256::digest(&original).into();
+    let files = TOOLS_PATHS
+        .iter()
+        .enumerate()
+        .map(|(i, path)| (*path, Sha256::digest(format!("synthetic tool {i}")).into()))
+        .collect();
+    let mut manifest = ReleaseManifest {
+        release: "test-1".into(),
+        files,
+    };
+    assert!(matches!(
+        ToolsDiskSnapshot::capture(&image, &[0; 32], &manifest),
+        Err(SnapshotError::Verify(VerifyError::Corrupt(
+            "image_hash_mismatch"
+        )))
+    ));
+    manifest.files[0].1 = [0; 32];
+    assert!(matches!(
+        ToolsDiskSnapshot::capture(&image, &digest, &manifest),
+        Err(SnapshotError::Verify(VerifyError::Corrupt(
+            "tools_hash_mismatch"
+        )))
+    ));
+    manifest.files[0].1 = Sha256::digest(b"synthetic tool 0").into();
+    let mut snapshot = ToolsDiskSnapshot::capture(&image, &digest, &manifest).unwrap();
+    std::fs::write(&image, vec![0; original.len()]).unwrap();
+    let mut sector = [0; 512];
+    snapshot.read_sectors(1, &mut sector).unwrap();
+    assert_eq!(&sector, &original[512..1024]);
+    assert!(snapshot.write_sectors(1, &[0; 512]).is_err());
+    assert!(
+        snapshot
+            .read_sectors(snapshot.sector_count(), &mut sector)
+            .is_err()
+    );
+    let mut extra = original.clone();
+    let entry = extra.windows(11).position(|w| w == b"INSTALL PS1").unwrap();
+    let saved: [u8; 32] = extra[entry..entry + 32].try_into().unwrap();
+    extra[entry + 32..entry + 64].copy_from_slice(&saved);
+    extra[entry + 32..entry + 43].copy_from_slice(b"EXTRA   TXT");
+    std::fs::write(&image, &extra).unwrap();
+    let changed: [u8; 32] = Sha256::digest(&extra).into();
+    assert!(ToolsDiskSnapshot::capture(&image, &changed, &manifest).is_err());
+}
+
+#[test]
+fn snapshot_rejects_nonregular_sources_without_blocking() {
+    use od_host::tools_disk::{ReleaseManifest, SnapshotError, ToolsDiskSnapshot};
+    use std::time::Duration;
+    let dir = Dir::new();
+    let fifo = dir.path("pipe");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let directory = dir.0.clone();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let manifest = ReleaseManifest {
+            release: "test".into(),
+            files: vec![],
+        };
+        let fifo_refused = matches!(
+            ToolsDiskSnapshot::capture(&fifo, &[0; 32], &manifest),
+            Err(SnapshotError::NotRegularFile)
+        );
+        let dir_refused = matches!(
+            ToolsDiskSnapshot::capture(&directory, &[0; 32], &manifest),
+            Err(SnapshotError::NotRegularFile)
+        );
+        sender.send(fifo_refused && dir_refused).unwrap();
+    });
+    assert!(
+        receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("capture must not block on FIFO")
+    );
+}
+
+// Host-only integration of the generated tools image with the NVMe MMIO model.
+mod tools_nvme {
+    use super::*;
+    use od_host::tools_disk::{ReleaseManifest, SnapshotError, ToolsDiskSnapshot, VerifyError};
+    use od_machine::{
+        AccessWidth, GuestPhysicalAddress as Addr, GuestPhysicalRange as Range, MachineBus,
+        MachineMemoryMap, MemoryRegionKind, MemoryRegionSpec, MmioBinding, NVME_MMIO_BASE,
+        NVME_MMIO_BYTES, NvmeConfig, NvmeDevice, NvmeHandle, RamLimits,
+    };
+
+    const RAM: u64 = 0x100000;
+    const ASQ: u64 = 0x10000;
+    const ACQ: u64 = 0x20000;
+    const DATA: u64 = 0x30000;
+    const IOSQ: u64 = 0x40000;
+    const IOCQ: u64 = 0x50000;
+
+    struct Rig {
+        bus: MachineBus,
+        handle: NvmeHandle,
+        admin: u16,
+        io: u16,
+    }
+    impl Rig {
+        fn new(snapshot: ToolsDiskSnapshot) -> Self {
+            Self::with_setup(|handle| snapshot.attach(handle).unwrap())
+        }
+        fn with_setup(setup: impl FnOnce(&NvmeHandle)) -> Self {
+            let (device, handle) = NvmeDevice::new_with_handle(NvmeConfig::default()).unwrap();
+            setup(&handle); // Controller is disabled until after setup.
+            let range = |start, len| Range::new(Addr::new(start), len).unwrap();
+            let map = MachineMemoryMap::new(
+                36,
+                vec![
+                    MemoryRegionSpec::new(range(0, RAM), MemoryRegionKind::Ram),
+                    MemoryRegionSpec::new(
+                        range(NVME_MMIO_BASE, NVME_MMIO_BYTES),
+                        MemoryRegionKind::Mmio,
+                    ),
+                ],
+            )
+            .unwrap();
+            let bus = MachineBus::new(
+                map,
+                RamLimits::new(RAM),
+                vec![Box::new(device)],
+                vec![MmioBinding {
+                    region_start: Addr::new(NVME_MMIO_BASE),
+                    device_index: 0,
+                }],
+                vec![],
+            )
+            .unwrap();
+            let mut rig = Self {
+                bus,
+                handle,
+                admin: 0,
+                io: 0,
+            };
+            rig.mmio(0x24, AccessWidth::Dword, 15 | (15 << 16));
+            rig.mmio(0x28, AccessWidth::Qword, ASQ);
+            rig.mmio(0x30, AccessWidth::Qword, ACQ);
+            rig.mmio(0x14, AccessWidth::Dword, 1 | (6 << 16) | (4 << 20));
+            assert_eq!(
+                rig.bus
+                    .read_physical(Addr::new(NVME_MMIO_BASE + 0x1c), AccessWidth::Dword)
+                    .unwrap()
+                    & 3,
+                1
+            );
+            assert_eq!(rig.command(false, 5, 0, IOCQ, 1 | (15 << 16), 1), 0);
+            assert_eq!(
+                rig.command(false, 1, 0, IOSQ, 1 | (15 << 16), 1 | (1 << 16)),
+                0
+            );
+            rig
+        }
+        fn mmio(&mut self, off: u64, width: AccessWidth, value: u64) {
+            self.bus
+                .write_physical(Addr::new(NVME_MMIO_BASE + off), width, value, |_| {})
+                .unwrap();
+        }
+        fn write(&mut self, addr: u64, bytes: &[u8]) {
+            for (i, byte) in bytes.iter().enumerate() {
+                self.bus
+                    .write_physical(
+                        Addr::new(addr + i as u64),
+                        AccessWidth::Byte,
+                        u64::from(*byte),
+                        |_| {},
+                    )
+                    .unwrap();
+            }
+        }
+        fn read(&mut self, addr: u64, len: usize) -> Vec<u8> {
+            (0..len)
+                .map(|i| {
+                    self.bus
+                        .read_physical(Addr::new(addr + i as u64), AccessWidth::Byte)
+                        .unwrap() as u8
+                })
+                .collect()
+        }
+        fn command(
+            &mut self,
+            io: bool,
+            opcode: u8,
+            nsid: u32,
+            prp: u64,
+            cdw10: u32,
+            cdw11: u32,
+        ) -> u16 {
+            let index = if io { self.io } else { self.admin };
+            assert!(index < 15); // This focused test does not wrap queues.
+            let cid = index + 1;
+            let mut sqe = [0u8; 64];
+            sqe[0..4].copy_from_slice(&(u32::from(opcode) | (u32::from(cid) << 16)).to_le_bytes());
+            sqe[4..8].copy_from_slice(&nsid.to_le_bytes());
+            sqe[24..32].copy_from_slice(&prp.to_le_bytes());
+            sqe[40..44].copy_from_slice(&cdw10.to_le_bytes());
+            sqe[44..48].copy_from_slice(&cdw11.to_le_bytes());
+            self.write((if io { IOSQ } else { ASQ }) + u64::from(index) * 64, &sqe);
+            self.mmio(
+                if io { 0x1008 } else { 0x1000 },
+                AccessWidth::Dword,
+                u64::from(index + 1),
+            );
+            self.handle.service(&mut self.bus, |_| {});
+            let cqe = self.read((if io { IOCQ } else { ACQ }) + u64::from(index) * 16, 16);
+            assert_eq!(u16::from_le_bytes(cqe[12..14].try_into().unwrap()), cid);
+            assert_eq!(
+                u16::from_le_bytes(cqe[10..12].try_into().unwrap()),
+                u16::from(io)
+            );
+            let status = u16::from_le_bytes(cqe[14..16].try_into().unwrap());
+            assert_eq!(status & 1, 1, "completion phase");
+            if io {
+                self.io += 1;
+            } else {
+                self.admin += 1;
+            }
+            self.mmio(
+                if io { 0x100c } else { 0x1004 },
+                AccessWidth::Dword,
+                u64::from(index + 1),
+            );
+            status & !1
+        }
+        fn read_sector(&mut self, lba: usize) -> Vec<u8> {
+            assert_eq!(self.command(true, 2, 1, DATA, lba as u32, 0), 0);
+            self.read(DATA, 512)
+        }
+    }
+    fn manifest() -> ReleaseManifest<'static> {
+        ReleaseManifest {
+            release: "test-1".into(),
+            files: TOOLS_PATHS
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (*p, Sha256::digest(format!("synthetic tool {i}")).into()))
+                .collect(),
+        }
+    }
+    fn fixture(dir: &Dir) -> (PathBuf, Vec<u8>, ToolsDiskSnapshot) {
+        let json = tools_manifest(dir);
+        let manifest_path = dir.put("tools.json", &serde_json::to_vec(&json).unwrap());
+        let image = dir.path("tools.raw");
+        assert_eq!(
+            tool(&[&"make-tools-disk", &manifest_path, &image]).exit,
+            Exit::Ok
+        );
+        let bytes = std::fs::read(&image).unwrap();
+        let digest = Sha256::digest(&bytes).into();
+        let snapshot = ToolsDiskSnapshot::capture(&image, &digest, &manifest()).unwrap();
+        (image, bytes, snapshot)
+    }
+    #[test]
+    fn generated_tools_disk_is_read_only_through_nvme() {
+        let dir = Dir::new();
+        let (image, original, snapshot) = fixture(&dir);
+        let before = Sha256::digest(&original);
+        let mut rig = Rig::new(snapshot);
+        assert_eq!(rig.command(false, 6, 1, DATA, 0, 0), 0);
+        let namespace = rig.read(DATA, 4096);
+        assert_eq!(namespace[99] & 1, 1, "NSATTR write protected");
+        for (offset, name) in [(0, "NSZE"), (8, "NCAP"), (16, "NUSE")] {
+            let sectors = u64::from_le_bytes(namespace[offset..offset + 8].try_into().unwrap());
+            assert_eq!(sectors, (original.len() / 512) as u64, "{name}");
+        }
+        assert_eq!(namespace[130], 9, "LBAF0 LBADS: 512-byte sectors");
+        assert_eq!(rig.read_sector(1), original[512..1024]);
+        assert_eq!(&rig.read_sector(1)[..8], b"EFI PART");
+        let installer = original
+            .windows(b"synthetic tool 2".len())
+            .position(|w| w == b"synthetic tool 2")
+            .unwrap();
+        let lba = installer / 512;
+        assert_eq!(rig.read_sector(lba), original[lba * 512..(lba + 1) * 512]);
+        rig.write(DATA, &[0x5a; 512]);
+        let status = rig.command(true, 1, 1, DATA, lba as u32, 0);
+        assert_eq!((status >> 1) & 0x7ff, 0x20, "SCT 0, SC 0x20");
+        assert_ne!(status & (1 << 15), 0, "DNR");
+        assert_eq!(rig.command(true, 0, 1, 0, 0, 0), 0);
+        assert_eq!(rig.read_sector(lba), original[lba * 512..(lba + 1) * 512]);
+        assert_eq!(Sha256::digest(std::fs::read(image).unwrap()), before);
+    }
+    #[test]
+    fn nvme_reads_captured_bytes_after_source_changes() {
+        let dir = Dir::new();
+        let (image, original, snapshot) = fixture(&dir);
+        std::fs::write(image, vec![0; original.len()]).unwrap();
+        let mut rig = Rig::new(snapshot);
+        assert_eq!(rig.read_sector(1), original[512..1024]);
+        assert_eq!(&rig.read_sector(1)[..8], b"EFI PART");
+    }
+    #[test]
+    fn descriptor_capture_survives_path_replacement_and_source_mutation() {
+        use std::io::{Seek, SeekFrom};
+        let dir = Dir::new();
+        let (image, original, _) = fixture(&dir);
+        let digest = Sha256::digest(&original).into();
+        let mut file = std::fs::File::open(&image).unwrap();
+        file.seek(SeekFrom::Start(512)).unwrap();
+        let old_path = dir.path("original.raw");
+        std::fs::rename(&image, &old_path).unwrap();
+        std::fs::write(&image, vec![0; original.len()]).unwrap();
+        let snapshot = ToolsDiskSnapshot::capture_file(file, &digest, &manifest()).unwrap();
+        std::fs::write(old_path, vec![0; original.len()]).unwrap();
+        let mut rig = Rig::new(snapshot);
+        assert_eq!(rig.read_sector(1), original[512..1024]);
+    }
+
+    #[test]
+    fn descriptor_capture_failures_leave_controller_unattached() {
+        let dir = Dir::new();
+        let (image, _, _) = fixture(&dir);
+        let mut rig = Rig::with_setup(|handle| {
+            let writable = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&image)
+                .unwrap();
+            let failed = ToolsDiskSnapshot::capture_file(writable, &[0; 32], &manifest());
+            assert!(matches!(failed, Err(SnapshotError::NotReadOnly)));
+            if let Ok(snapshot) = failed {
+                snapshot.attach(handle).unwrap();
+            }
+            let failed = ToolsDiskSnapshot::capture_file(
+                std::fs::File::open(&image).unwrap(),
+                &[0; 32],
+                &manifest(),
+            );
+            assert!(matches!(
+                failed,
+                Err(SnapshotError::Verify(VerifyError::Corrupt(
+                    "image_hash_mismatch"
+                )))
+            ));
+            if let Ok(snapshot) = failed {
+                snapshot.attach(handle).unwrap();
+            }
+            let failed = ToolsDiskSnapshot::capture_file(
+                std::fs::File::open(&dir.0).unwrap(),
+                &[0; 32],
+                &manifest(),
+            );
+            assert!(matches!(failed, Err(SnapshotError::NotRegularFile)));
+            if let Ok(snapshot) = failed {
+                snapshot.attach(handle).unwrap();
+            }
+        });
+        let status = rig.command(true, 2, 1, DATA, 1, 0);
+        assert_eq!((status >> 1) & 0x7ff, 0x82, "Namespace Not Ready");
+    }
 }

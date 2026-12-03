@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod firmware_tests;
 
+use crate::audio_hda::{HDA_PCI_BAR_BASE, HDA_PCI_BAR_BYTES, HdaDevice};
 use crate::display_device::{DISPLAY_REGISTERS_BASE, DISPLAY_REGISTERS_BYTES, DisplayDevice};
 use crate::nic_e1000::{NIC_PCI_BAR_BASE, NIC_PCI_BAR_BYTES, NicDevice};
 use crate::nvme::{NVME_MMIO_BASE, NVME_MMIO_BYTES, NvmeDevice};
@@ -195,19 +196,23 @@ pub(crate) struct FirmwareMmio<'a> {
     pub(crate) nvram: Option<&'a NvramHandle>,
     pub(crate) display: Option<&'a DisplayDevice>,
     pub(crate) nvme: Option<&'a NvmeDevice>,
+    /// Additional fixed-MMIO endpoints, bounded by the board contract.
+    pub(crate) nvme_extra: [Option<(u64, &'a NvmeDevice)>; 3],
     pub(crate) tpm: Option<&'a TpmCrbHandle>,
     /// The xHCI controller (BAR0 of PCI 00:05.0); the firmware finds it by PCI enumeration.
     pub(crate) xhci: Option<&'a XhciDevice>,
     /// The NIC (BAR0 of PCI 00:06.0), found by PCI enumeration as well.
     pub(crate) nic: Option<&'a NicDevice>,
+    /// The audio controller (BAR0 of PCI 00:07.0), found by PCI enumeration as well.
+    pub(crate) audio: Option<&'a HdaDevice>,
     /// The PCI configuration device (ECAM window): the firmware enumerates PCI through it.
     pub(crate) ecam: Option<&'a crate::pci_ecam::SharedPciEcam>,
 }
 
-/// The exact register windows of the devices a board has (at most one per device).
+/// The exact register windows of the devices a board has (up to four NVMe).
 #[derive(Default)]
 struct FirmwareWindows {
-    entries: [(u64, u64); 7],
+    entries: [(u64, u64); 11],
     len: usize,
 }
 
@@ -220,30 +225,42 @@ impl FirmwareWindows {
 impl FirmwareMmio<'_> {
     /// The register windows of the devices present, in a fixed order.
     fn windows(self) -> FirmwareWindows {
-        const DISPLAY: (u64, u64) = (DISPLAY_REGISTERS_BASE, DISPLAY_REGISTERS_BYTES);
         const NVRAM: (u64, u64) = (NVRAM_MMIO_BASE, NVRAM_MMIO_BYTES);
         const NVME: (u64, u64) = (NVME_MMIO_BASE, NVME_MMIO_BYTES);
         const TPM: (u64, u64) = (TPM_CRB_BASE, TPM_CRB_LEN);
         const XHCI: (u64, u64) = (XHCI_PCI_BAR_BASE, XHCI_PCI_BAR_BYTES);
         const NIC: (u64, u64) = (NIC_PCI_BAR_BASE, NIC_PCI_BAR_BYTES);
+        const AUDIO: (u64, u64) = (HDA_PCI_BAR_BASE, HDA_PCI_BAR_BYTES);
         const ECAM: (u64, u64) = (
             crate::PCI_ECAM_DESCRIPTOR.base,
             crate::PCI_ECAM_DESCRIPTOR.size,
         );
         let mut windows = FirmwareWindows::default();
         for (present, window) in [
-            (self.display.is_some(), DISPLAY),
+            (
+                self.display
+                    .is_some_and(DisplayDevice::pci_mmio_decode_enabled),
+                self.display
+                    .map_or((DISPLAY_REGISTERS_BASE, DISPLAY_REGISTERS_BYTES), |d| {
+                        (d.registers_base(), DISPLAY_REGISTERS_BYTES)
+                    }),
+            ),
             (self.nvram.is_some(), NVRAM),
             (self.nvme.is_some(), NVME),
             (self.tpm.is_some(), TPM),
             (self.xhci.is_some(), XHCI),
             (self.nic.is_some(), NIC),
+            (self.audio.is_some(), AUDIO),
             (self.ecam.is_some(), ECAM),
         ] {
             if present {
                 windows.entries[windows.len] = window;
                 windows.len += 1;
             }
+        }
+        for (base, _) in self.nvme_extra.into_iter().flatten() {
+            windows.entries[windows.len] = (base, NVME_MMIO_BYTES);
+            windows.len += 1;
         }
         windows
     }
@@ -255,12 +272,13 @@ impl FirmwareMmio<'_> {
         sample_time: &dyn Fn() -> Result<u64, crate::DeviceError>,
     ) -> Result<u64, MmioDispatchError> {
         if let Some(display) = self.display
-            && (DISPLAY_REGISTERS_BASE..DISPLAY_REGISTERS_BASE + DISPLAY_REGISTERS_BYTES)
+            && display.pci_mmio_decode_enabled()
+            && (display.registers_base()..display.registers_base() + DISPLAY_REGISTERS_BYTES)
                 .contains(&address.get())
         {
             return access_device_registers(
                 "display",
-                address.get() - DISPLAY_REGISTERS_BASE,
+                address.get() - display.registers_base(),
                 operation,
                 |access| display.read_mmio(access),
                 |access, value| display.write_mmio(access, value),
@@ -287,6 +305,17 @@ impl FirmwareMmio<'_> {
                 |access| nvme.read_mmio(access),
                 |access, value| nvme.write_mmio(access, value),
             );
+        }
+        for (base, nvme) in self.nvme_extra.into_iter().flatten() {
+            if (base..base + NVME_MMIO_BYTES).contains(&address.get()) {
+                return access_device_registers(
+                    "NVMe",
+                    address.get() - base,
+                    operation,
+                    |access| nvme.read_mmio(access),
+                    |access, value| nvme.write_mmio(access, value),
+                );
+            }
         }
         if let Some(ecam) = self.ecam
             && (crate::PCI_ECAM_DESCRIPTOR.base
@@ -321,6 +350,17 @@ impl FirmwareMmio<'_> {
                 operation,
                 |access| nic.read_mmio(access),
                 |access, value| nic.write_mmio(access, value),
+            );
+        }
+        if let Some(audio) = self.audio
+            && (HDA_PCI_BAR_BASE..HDA_PCI_BAR_BASE + HDA_PCI_BAR_BYTES).contains(&address.get())
+        {
+            return access_device_registers(
+                "audio",
+                address.get() - HDA_PCI_BAR_BASE,
+                operation,
+                |access| audio.read_mmio(access),
+                |access, value| audio.write_mmio(access, value),
             );
         }
         if let Some(tpm) = self.tpm

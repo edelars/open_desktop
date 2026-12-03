@@ -111,6 +111,8 @@ impl Default for NvmeConfig {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NvmeConfigError {
+    /// Unsupported PCI BAR window for this board.
+    InvalidPciBar,
     /// `namespace_sectors` is zero.
     EmptyNamespace,
     /// The named text field has a byte outside `0x20..=0x7E`.
@@ -127,7 +129,7 @@ impl fmt::Display for NvmeConfigError {
 impl std::error::Error for NvmeConfigError {}
 
 impl NvmeConfig {
-    fn validate(&self) -> Result<(), NvmeConfigError> {
+    pub(crate) fn validate(&self) -> Result<(), NvmeConfigError> {
         if self.namespace_sectors == 0 {
             return Err(NvmeConfigError::EmptyNamespace);
         }
@@ -159,6 +161,12 @@ pub enum NvmeAttachError {
     ControllerEnabled,
     /// The backend has no sectors.
     EmptyBackend,
+    /// Tools media must remain between 1 and 128 MiB.
+    InvalidReadOnlySize,
+    /// The tools controller already owns its immutable snapshot.
+    BackendSealed,
+    /// The backend differs from the size reserved for the tools controller.
+    UnexpectedReadOnlySize,
 }
 
 impl fmt::Display for NvmeAttachError {
@@ -197,6 +205,9 @@ pub(crate) struct NvmeState {
     /// Host-set write protection of the namespace (`attach_backend_read_only`).
     /// It is not guest state: a controller reset keeps it.
     pub(super) write_protected: bool,
+    /// Controller policy that cannot be relaxed by replacing the backend.
+    permanently_read_only: bool,
+    expected_read_only_sectors: Option<u64>,
     pub(super) io: IoStats,
     pending: bool,
     /// First submission queue slot of the next one-command arbitration step, so that serving one
@@ -209,6 +220,7 @@ pub(crate) struct NvmeState {
 struct NvmePci {
     config: Type0Config,
     msix: Msix,
+    bar_base: u64,
 }
 
 impl NvmePci {
@@ -258,6 +270,8 @@ impl NvmeState {
             aer: AerState::default(),
             backend: None,
             write_protected: false,
+            permanently_read_only: false,
+            expected_read_only_sectors: None,
             io: IoStats::default(),
             pending: false,
             rr_next: 0,
@@ -272,7 +286,7 @@ impl NvmeState {
     fn memory_decode_enabled(&self) -> bool {
         self.pci.as_ref().is_none_or(|pci| {
             pci.config.command() & COMMAND_MEMORY_ENABLE != 0
-                && pci.config.memory_bar0_address() == NVME_PCI_BAR_BASE
+                && pci.config.memory_bar0_address() == pci.bar_base
         })
     }
 
@@ -798,6 +812,17 @@ impl NvmeDevice {
         config: NvmeConfig,
         lapic: crate::LocalApicHandle,
     ) -> Result<(Self, NvmeHandle, NvmePciFunction), NvmeConfigError> {
+        Self::new_pci_at(config, lapic, NVME_PCI_BAR_BASE)
+    }
+
+    pub(crate) fn new_pci_at(
+        config: NvmeConfig,
+        lapic: crate::LocalApicHandle,
+        bar_base: u64,
+    ) -> Result<(Self, NvmeHandle, NvmePciFunction), NvmeConfigError> {
+        if ![NVME_PCI_BAR_BASE, 0xfc04_0000, 0xfc04_4000, 0xfc04_8000].contains(&bar_base) {
+            return Err(NvmeConfigError::InvalidPciBar);
+        }
         let (device, handle) = Self::new_with_handle(config)?;
         // Reserved test endpoint identity; class/prog-if are the standard NVMe values.
         // The driver binds by class, never a specific hardware vendor or quirk.
@@ -809,12 +834,13 @@ impl NvmeDevice {
             Some(NVME_PCI_BAR_BYTES as u32),
         )
         .expect("NVMe has a valid constant class and BAR size");
-        pci.configure_64_bit_memory_bar0(NVME_PCI_BAR_BASE);
+        pci.configure_64_bit_memory_bar0(bar_base);
         pci.configure_inta();
         pci.set_capability_pointer(msix::CAPABILITY_OFFSET);
         lock(&handle.state).pci = Some(NvmePci {
             config: pci,
             msix: Msix::new(lapic),
+            bar_base,
         });
         let function = NvmePciFunction(handle.clone());
         Ok((device, handle, function))
@@ -841,12 +867,73 @@ impl NvmeHandle {
     /// Protected` before the guest payload is fetched or the backend is
     /// touched. The backend should be read-only itself; the controller never
     /// calls `write_sectors` on it. The flag belongs to the attachment: a later
-    /// `attach_backend` clears it.
+    /// `attach_backend` clears it on ordinary controllers. Tools controllers
+    /// seal their first attachment and refuse replacement.
     pub fn attach_backend_read_only(
         &self,
         backend: Box<dyn NvmeBackend + Send>,
     ) -> Result<(), NvmeAttachError> {
         self.attach(backend, true)
+    }
+
+    /// Irreversibly protects this controller and seals its first attachment.
+    pub(crate) fn enforce_read_only(&self) {
+        let mut state = lock(&self.state);
+        state.permanently_read_only = true;
+        state.write_protected = true;
+    }
+
+    /// Protects an empty tools controller and fixes its expected namespace size.
+    pub(crate) fn reserve_read_only(&self, sectors: u64) {
+        let mut state = lock(&self.state);
+        state.permanently_read_only = true;
+        state.write_protected = true;
+        state.expected_read_only_sectors = Some(sectors);
+    }
+
+    /// Returns the original backend on a safe refusal, without cloning or recapturing it.
+    pub fn try_attach_backend_read_only<B: NvmeBackend + Send + 'static>(
+        &self,
+        backend: B,
+    ) -> Result<(), (NvmeAttachError, B)> {
+        let mut state = lock(&self.state);
+        if let Err(error) = Self::validate_attachment_state(&state) {
+            return Err((error, backend));
+        }
+        let sectors = backend.sector_count();
+        if let Err(error) = Self::validate_attachment_size(&state, sectors) {
+            return Err((error, backend));
+        }
+        state.config.namespace_sectors = sectors;
+        state.backend = Some(BackendSlot(Box::new(backend)));
+        state.write_protected = true;
+        Ok(())
+    }
+
+    fn validate_attachment_state(state: &NvmeState) -> Result<(), NvmeAttachError> {
+        if state.cc & CC_EN != 0 {
+            return Err(NvmeAttachError::ControllerEnabled);
+        }
+        if state.permanently_read_only && state.backend.is_some() {
+            return Err(NvmeAttachError::BackendSealed);
+        }
+        Ok(())
+    }
+
+    fn validate_attachment_size(state: &NvmeState, sectors: u64) -> Result<(), NvmeAttachError> {
+        if sectors == 0 {
+            return Err(NvmeAttachError::EmptyBackend);
+        }
+        if state.permanently_read_only && !(2048..=262144).contains(&sectors) {
+            return Err(NvmeAttachError::InvalidReadOnlySize);
+        }
+        if state
+            .expected_read_only_sectors
+            .is_some_and(|expected| expected != sectors)
+        {
+            return Err(NvmeAttachError::UnexpectedReadOnlySize);
+        }
+        Ok(())
     }
 
     fn attach(
@@ -855,16 +942,12 @@ impl NvmeHandle {
         write_protected: bool,
     ) -> Result<(), NvmeAttachError> {
         let mut state = lock(&self.state);
-        if state.cc & CC_EN != 0 {
-            return Err(NvmeAttachError::ControllerEnabled);
-        }
+        Self::validate_attachment_state(&state)?;
         let sectors = backend.sector_count();
-        if sectors == 0 {
-            return Err(NvmeAttachError::EmptyBackend);
-        }
+        Self::validate_attachment_size(&state, sectors)?;
         state.config.namespace_sectors = sectors;
         state.backend = Some(BackendSlot(backend));
-        state.write_protected = write_protected;
+        state.write_protected = write_protected || state.permanently_read_only;
         Ok(())
     }
 

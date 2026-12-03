@@ -63,13 +63,14 @@ impl Endpoint {
         start: u64,
         sectors: u64,
         partition: bool,
+        read_only: bool,
     ) {
         let media = BlockMedia {
             media_id: 1,
             removable_media: 0,
             media_present: 1,
             logical_partition: u8::from(partition),
-            read_only: 0,
+            read_only: u8::from(read_only),
             write_caching: 0,
             block_size: BLOCK_BYTES as u32,
             io_align: 1,
@@ -157,6 +158,9 @@ impl Endpoint {
     ) -> Result<(), Status> {
         if bytes == 0 {
             return Ok(());
+        }
+        if write && self.media.read_only != 0 {
+            return Err(Status::WRITE_PROTECTED);
         }
         if buffer.is_null()
             || buffer.addr().checked_add(bytes).is_none()
@@ -278,4 +282,54 @@ unsafe extern "efiapi" fn flush_blocks(this: *mut BlockIo) -> Status {
     let result = unsafe { Endpoint::from_block(this) }
         .and_then(|endpoint| endpoint.controller().exclusive(Controller::flush));
     result.err().unwrap_or(Status::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::mem::MaybeUninit;
+
+    #[test]
+    fn write_protection_applies_to_whole_disk_and_partition() {
+        for partition in [false, true] {
+            for read_only in [false, true] {
+                let mut slot = MaybeUninit::<Endpoint>::uninit();
+                unsafe {
+                    Endpoint::init(slot.as_mut_ptr(), ptr::null(), 0, 8, partition, read_only)
+                };
+                let endpoint = unsafe { slot.assume_init_ref() };
+                assert_eq!(endpoint.media.logical_partition, u8::from(partition));
+                assert_eq!(endpoint.media.read_only, u8::from(read_only));
+                assert_eq!(
+                    unsafe { endpoint.access_blocks(2, true, 0, BLOCK_BYTES, ptr::null_mut()) },
+                    Err(Status::MEDIA_CHANGED)
+                );
+                assert_eq!(
+                    unsafe { endpoint.access_blocks(1, true, 0, 1, ptr::null_mut()) },
+                    Err(Status::BAD_BUFFER_SIZE)
+                );
+                assert_eq!(
+                    unsafe { endpoint.access_blocks(1, true, 0, 0, ptr::null_mut()) },
+                    Ok(())
+                );
+                let expected = if read_only {
+                    Status::WRITE_PROTECTED
+                } else {
+                    Status::INVALID_PARAMETER
+                };
+                assert_eq!(
+                    unsafe { endpoint.access_blocks(1, true, 0, BLOCK_BYTES, ptr::null_mut()) },
+                    Err(expected)
+                );
+                assert_eq!(
+                    unsafe { endpoint.access(1, true, 0, 1, ptr::null_mut()) },
+                    Err(expected)
+                );
+                assert_eq!(
+                    unsafe { endpoint.access(1, false, 0, 1, ptr::null_mut()) },
+                    Err(Status::INVALID_PARAMETER)
+                );
+            }
+        }
+    }
 }

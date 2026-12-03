@@ -503,6 +503,41 @@ final class TwoScreenTransportXCTests: XCTestCase {
         XCTAssertThrowsError(try rig.writers[0].queueMode(count: 3, active: false, disabled: true, width: 0, height: 0, stride: 0, format: 0))
     }
 
+    func testReaderReplaysLatestSlotOnItsOwnThreadAfterPresenterAttaches() throws {
+        let rig = try TwoScreenRig()
+        XCTAssertTrue(try rig.publish(screen: 1, generation: 1, modeCount: 1, width: 80, height: 60))
+        try rig.queue.flush(fd: rig.hostFD)
+        rig.reader.pump(timeoutMs: 15, copy: { _, _, _ in false })
+        XCTAssertEqual(rig.reader.windowState(screen: 1), .noSignal, "the unpresented frame was validated but not shown")
+        XCTAssertEqual(rig.reader.screens[1].acceptedCount, 0)
+
+        let accepted = rig.reader.replayLatestFrame(screen: 1) { screen, pixels, frame in
+            guard screen == 1 else { return false }
+            rig.frames[screen].append(Array(UnsafeRawBufferPointer(start: pixels, count: frame.stride * frame.height)))
+            return true
+        }
+        XCTAssertTrue(accepted, "the newly attached presenter receives a fresh seqlock-validated copy")
+        XCTAssertEqual(rig.reader.windowState(screen: 1), .showing)
+        XCTAssertEqual(rig.reader.screens[1].acceptedCount, 1)
+        XCTAssertEqual(rig.frames[1].count, 1)
+        XCTAssertTrue(rig.frames[0].isEmpty, "the screen ID routes the copy only to screen 1")
+    }
+
+    func testReaderKeepsValidatingScreenOneWhenItsPresenterIsDetached() throws {
+        let rig = try TwoScreenRig()
+        XCTAssertTrue(try rig.publish(screen: 1, generation: 1, modeCount: 1, width: 80, height: 60))
+        try rig.queue.flush(fd: rig.hostFD)
+        rig.reader.pump(timeoutMs: 15, copy: { _, _, _ in false }) // auxiliary window closed: no presenter accepts a copy
+        XCTAssertEqual(rig.reader.windowState(screen: 1), .noSignal)
+        XCTAssertFalse(rig.reader.isTerminal)
+
+        // A malformed stale epoch on the hidden screen still terminates the shared connection.
+        send(frameMessage(generation: 2, count: 0, slot: 0, screen: 1), on: rig.hostFD)
+        rig.drain()
+        if case .disconnected = rig.reader.connection { }
+        else { XCTFail("hidden screen protocol violation was ignored: \(rig.reader.connection)") }
+    }
+
     // MARK: 11.10 item 5: independent generations
 
     func testFramesAndModeChangesOfOneScreenDoNotTouchTheOtherOne() throws {
@@ -612,6 +647,34 @@ final class TwoScreenTransportXCTests: XCTestCase {
         // Screen 0 was showing all the time and received nothing.
         XCTAssertEqual(rig.reader.windowState(screen: 0), .showing)
         XCTAssertEqual(rig.reader.screens[0].acceptedCount, accepted0)
+    }
+
+    func testProfileModePublisherSendsActiveAndDisabledTransitions() throws {
+        let rig = try TwoScreenRig()
+        try rig.publish(screen: 0, generation: 1, modeCount: 1, width: 64, height: 48)
+        try rig.publish(screen: 1, generation: 1, modeCount: 1, width: 80, height: 60)
+        rig.drain()
+        XCTAssertEqual(rig.reader.windowState(screen: 0), .showing)
+        XCTAssertEqual(rig.reader.windowState(screen: 1), .showing)
+
+        try queueChangedProfileModes([
+            DisplayProfileModeSnapshot(modeChangeCount: 2, active: true, disabled: false,
+                                       width: 32, height: 24, stride: 128, format: 1),
+            DisplayProfileModeSnapshot(modeChangeCount: 2, active: false, disabled: true,
+                                       width: 0, height: 0, stride: 0, format: 0),
+        ], writers: rig.writers)
+        rig.drain()
+        XCTAssertEqual(rig.reader.windowState(screen: 0), .modeChanging, "active MODE is published before its replacement FRAME")
+        XCTAssertEqual(rig.reader.windowState(screen: 1), .disabled, "inactive screen publishes MODE(DISABLED)")
+
+        XCTAssertTrue(try rig.publish(screen: 0, generation: 2, modeCount: 2, width: 32, height: 24))
+        rig.drain()
+        XCTAssertEqual(rig.reader.windowState(screen: 0), .showing)
+        XCTAssertEqual(rig.reader.screens[0].lastFrame?.width, 32)
+        XCTAssertEqual(rig.reader.screens[0].lastFrame?.modeChangeCount, 2)
+        XCTAssertEqual(rig.reader.windowState(screen: 1), .disabled)
+        XCTAssertFalse(try rig.publish(screen: 1, generation: 2, modeCount: 2, width: 80, height: 60),
+                       "an inactive screen must not publish a frame")
     }
 
     func testAFrameWithAnOldModeChangeCountIsAProtocolErrorOfTheReader() throws {

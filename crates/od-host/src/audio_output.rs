@@ -4,10 +4,9 @@
 //! The device model (S11-42) is the only producer: it hands over 480-frame blocks of 48 kHz, 16-bit,
 //! interleaved stereo audio through [AudioProducer] without blocking and without allocating. The
 //! consumer is [AudioConsumer]; the CoreAudio callback ([DeviceOutput]) and the offline renderer
-//! ([WavFileOutput]) are both thin drivers of [AudioConsumer::fill]. The trait `AudioSink` of `od-machine` does not
-//! exist yet (its signature is S11-42); [AudioProducer] has the semantics section 5 prescribes and is
-//! what that trait will be implemented over. No Rust-to-Swift audio ABI exists: ring and consumer
-//! live in this crate.
+//! ([WavFileOutput]) are both thin drivers of [AudioConsumer::fill]. [AudioProducer] implements the
+//! trait [od_machine::AudioSink] (S11-42), which the device model holds; the block format constants
+//! are the trait's. No Rust-to-Swift audio ABI exists: ring and consumer live in this crate.
 //!
 //! The ring sizes (16 blocks, prime at 4) are a hypothesis until measured; see the notes in
 //! AUDIO_DEVICE.md section 10.
@@ -17,20 +16,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Sample rate of the only supported format, in Hz.
-pub const SAMPLE_RATE_HZ: u32 = 48_000;
+pub const SAMPLE_RATE_HZ: u32 = od_machine::AUDIO_SAMPLE_RATE_HZ;
 /// Interleaved channels of the only supported format (stereo).
-pub const CHANNELS: usize = 2;
+pub const CHANNELS: usize = od_machine::AUDIO_CHANNELS;
 /// Frames in one transfer block: 10 ms at 48 kHz.
-pub const BLOCK_FRAMES: usize = 480;
+pub const BLOCK_FRAMES: usize = od_machine::AUDIO_BLOCK_FRAMES;
 /// `i16` samples in one block (960, 1 920 bytes).
-pub const BLOCK_SAMPLES: usize = BLOCK_FRAMES * CHANNELS;
+pub const BLOCK_SAMPLES: usize = od_machine::AUDIO_BLOCK_SAMPLES;
 /// Ring capacity in blocks (160 ms). Hypothesis until measured.
 pub const RING_BLOCKS: usize = 16;
 /// Blocks that must be queued before the consumer starts to output (40 ms). Hypothesis until measured.
 pub const PRIME_BLOCKS: usize = 4;
 
 /// One transfer block: `BLOCK_FRAMES` frames, interleaved L/R, signed 16-bit.
-pub type AudioBlock = [i16; BLOCK_SAMPLES];
+pub type AudioBlock = od_machine::AudioBlock;
 
 /// Outcome of [AudioProducer::write_block].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -188,6 +187,20 @@ impl AudioProducer {
         self.shared.flush_mark.store(self.tail, Ordering::Release);
         self.shared.flush_count.fetch_add(1, Ordering::Release);
         self.shared.flushes.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The device model's view of the producer (AUDIO_DEVICE.md section 5).
+impl od_machine::AudioSink for AudioProducer {
+    fn write_block(&mut self, block: &AudioBlock) -> od_machine::AudioWriteResult {
+        match AudioProducer::write_block(self, block) {
+            WriteResult::Accepted => od_machine::AudioWriteResult::Accepted,
+            WriteResult::Dropped => od_machine::AudioWriteResult::Dropped,
+        }
+    }
+
+    fn flush(&mut self) {
+        AudioProducer::flush(self);
     }
 }
 
@@ -668,6 +681,31 @@ mod tests {
         let mut block = [0; BLOCK_SAMPLES];
         consumer.fill(&mut block);
         block
+    }
+
+    #[test]
+    fn the_producer_is_the_device_models_sink() {
+        let AudioRing {
+            producer,
+            mut consumer,
+            stats,
+        } = audio_ring();
+        let mut sink: Box<dyn od_machine::AudioSink> = Box::new(producer);
+        for tag in 1..=RING_BLOCKS as i16 {
+            assert_eq!(
+                sink.write_block(&tagged(tag)),
+                od_machine::AudioWriteResult::Accepted
+            );
+        }
+        assert_eq!(
+            sink.write_block(&tagged(99)),
+            od_machine::AudioWriteResult::Dropped
+        );
+        sink.flush();
+        // The flush drops the queue: the consumer primes again from the next blocks.
+        assert_eq!(pull_block(&mut consumer), [0; BLOCK_SAMPLES]);
+        let s = stats.snapshot();
+        assert_eq!((s.dropped_blocks, s.flushes, s.blocks_played), (1, 1, 0));
     }
 
     #[test]

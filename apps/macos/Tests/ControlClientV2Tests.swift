@@ -39,9 +39,15 @@ private extension Array where Element == ControlV2ClientCore.Action {
 
 /// Collects the events of a client on its delivery queue; `wait` blocks the test thread, never the queue.
 private final class EventLog {
+    enum Entry: Equatable {
+        case event(ControlClientEvent)
+        case marker(String)
+    }
+
     let queue = DispatchQueue(label: "test.event-log")
     private let condition = NSCondition()
     private var stored: [ControlClientEvent] = []
+    private var storedTimeline: [Entry] = []
 
     var events: [ControlClientEvent] {
         condition.lock()
@@ -49,9 +55,23 @@ private final class EventLog {
         return stored
     }
 
+    var timeline: [Entry] {
+        condition.lock()
+        defer { condition.unlock() }
+        return storedTimeline
+    }
+
     func append(_ event: ControlClientEvent) {
         condition.lock()
         stored.append(event)
+        storedTimeline.append(.event(event))
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    func mark(_ label: String) {
+        condition.lock()
+        storedTimeline.append(.marker(label))
         condition.broadcast()
         condition.unlock()
     }
@@ -271,6 +291,20 @@ private func launch(script: String, bundle: String, log: EventLog, display: Bool
 // MARK: 1. core
 
 final class ControlClientV2XCTests: XCTestCase {
+    func testOptedFileStatusRequiresAckAndOnlyOneTerminal() throws {
+        var core = readyCore()
+        let id = try core.prepare(kind: .attachResource)
+        core.registerOptedTransfer(id)
+        let early = frame(.fileTransferStatus(ControlV2FileTransferStatus(attachID: id, status: 1)))
+        var premature = core
+        XCTAssertFalse(premature.ingest(early.encoded()).violations.isEmpty)
+        XCTAssertEqual(core.ingest(ack(.attachResource, state: .stopped, id: id).encoded()).completions.count, 1)
+        XCTAssertEqual(core.ingest(early.encoded()).events, [.fileTransferStatus(ControlV2FileTransferStatus(attachID: id, status: 1))])
+        let saved = frame(.fileTransferStatus(ControlV2FileTransferStatus(attachID: id, status: 16, name: "copy.txt")))
+        XCTAssertEqual(core.ingest(saved.encoded()).events.count, 1)
+        XCTAssertFalse(core.ingest(saved.encoded()).violations.isEmpty)
+    }
+
     private func readyCore() -> ControlV2ClientCore {
         var core = ControlV2ClientCore()
         _ = core.ingest(readyFrame.encoded())
@@ -307,13 +341,44 @@ final class ControlClientV2XCTests: XCTestCase {
         XCTAssertEqual(rejection(.lockChanged), .lockChanged)
         XCTAssertEqual(rejection(.lockInvalid), .lockInvalid)
         XCTAssertEqual(rejection(.ioError, aux0: 13), .ioError(errno: 13))
-        XCTAssertEqual(rejection(.hostFailure), .other(code: 25))
+        var hostFailureWithoutStateChange = ControlV2ClientCore()
+        XCTAssertEqual(hostFailureWithoutStateChange.ingest(errorFrame(.hostFailure, kind: nil, id: 0, fatal: true,
+                                                                         state: .failed).encoded()).violations.count, 1)
         var core = ControlV2ClientCore()
         XCTAssertEqual(core.ingest(errorFrame(.busy, kind: .hello, id: 0, fatal: true).encoded()).violations.count, 1, "failed_kind is 0 at the start")
         var notFatal = ControlV2ClientCore()
         XCTAssertEqual(notFatal.ingest(errorFrame(.busy, kind: nil, id: 0, fatal: false).encoded()).violations.count, 1)
         var withID = ControlV2ClientCore()
         XCTAssertEqual(withID.ingest(errorFrame(.busy, kind: nil, id: 4, fatal: true).encoded()).violations.count, 1)
+    }
+
+    func testStartupHostFailureRequiresExactStateChangedThenFatalError() throws {
+        let stateChanged = changed(.stopped, .failed, .hostFailure)
+        let failure = errorFrame(.hostFailure, kind: nil, id: 0, fatal: true, state: .failed)
+        var valid = ControlV2ClientCore()
+        let transition = valid.ingest(stateChanged.encoded())
+        XCTAssertEqual(transition.violations, [])
+        XCTAssertEqual(transition.events, [.stateChanged(from: .stopped, to: .failed,
+                                                         reason: ControlV2Reason.hostFailure.rawValue, requestID: 0)])
+        let terminal = valid.ingest(failure.encoded())
+        XCTAssertEqual(terminal.violations, [])
+        XCTAssertEqual(terminal.events, [.startRejected(.other(code: ControlV2ErrorCode.hostFailure.rawValue))])
+        XCTAssertEqual(valid.state, .failed)
+        XCTAssertTrue(valid.endOfStream().violations.isEmpty)
+
+        var arbitrary = ControlV2ClientCore()
+        XCTAssertEqual(arbitrary.ingest(changed(.stopped, .running).encoded()).violations.count, 1)
+
+        var wrongReason = ControlV2ClientCore()
+        XCTAssertEqual(wrongReason.ingest(changed(.stopped, .failed, .user).encoded()).violations.count, 1)
+
+        var missingError = ControlV2ClientCore()
+        XCTAssertTrue(missingError.ingest(stateChanged.encoded()).violations.isEmpty)
+        XCTAssertEqual(missingError.endOfStream().violations.count, 1)
+
+        var wrongNextFrame = ControlV2ClientCore()
+        _ = wrongNextFrame.ingest(stateChanged.encoded())
+        XCTAssertEqual(wrongNextFrame.ingest(readyFrame.encoded()).violations.count, 1)
     }
 
     func testRequestIDsAndTheRulesOfTheSender() throws {
@@ -381,6 +446,9 @@ final class ControlClientV2XCTests: XCTestCase {
     }
 
     func testAnImpossibleTransitionBreaksTheProtocol() throws {
+        // S11-22: back to running after shutdown_timeout or shutdown_refused, and the way in.
+        XCTAssertTrue(ControlV2Transitions.isAllowed(from: .shuttingDown, to: .running))
+        XCTAssertTrue(ControlV2Transitions.isAllowed(from: .running, to: .shuttingDown))
         for (from, to) in [(ControlV2State.stopped, ControlV2State.paused), (.paused, .shuttingDown), (.stopped, .stopped), (.failed, .stopped)] {
             XCTAssertFalse(ControlV2Transitions.isAllowed(from: from, to: to), "\(from) -> \(to)")
         }
@@ -403,8 +471,10 @@ final class ControlClientV2XCTests: XCTestCase {
         guard case .error(let report, let id)? = actions.events.first else { return XCTFail("expected an error event") }
         XCTAssertEqual(id, start)
         XCTAssertEqual(report.code, ControlV2ErrorCode.notConfigured.rawValue)
-        guard case .failure(.refused(let refused)) = actions.completions[0].1 else { return XCTFail("expected refused") }
+        XCTAssertEqual(actions.completions.count, 1)
+        guard case .failure(.refused(let refused, let requestID)) = actions.completions[0].1 else { return XCTFail("expected refused") }
         XCTAssertEqual(refused, report)
+        XCTAssertEqual(requestID, start)
         XCTAssertTrue(core.pending.isEmpty)
         // An error that no request caused (id 0) is only an event; a fatal one says that the VMHost is going away.
         let unsolicited = core.ingest(errorFrame(.hostFailure, kind: nil, id: 0, fatal: true, state: .failed).encoded())
@@ -425,6 +495,9 @@ final class ControlClientV2XCTests: XCTestCase {
         XCTAssertEqual(actions.events, [.stats(ControlV2Stats(state: 2, pollCount: 5, framesPublished: 1, rssBytes: 99))])
         actions = core.ingest(frame(.progress(requestKind: 5, completed: 1, total: 2), id: 7).encoded())
         XCTAssertEqual(actions.events, [.progress(requestKind: 5, completed: 1, total: 2)])
+        let clipboard = ControlV2Clipboard(generation: 3, text: Array("guest text".utf8))
+        actions = core.ingest(frame(.clipboardChanged(clipboard.encoded()), id: 0).encoded())
+        XCTAssertEqual(actions.events, [.clipboardChanged(clipboard)])
         // The connection ends: every request in flight fails, in the order of the IDs.
         let closed = core.close()
         XCTAssertEqual(closed.completions.map { $0.0 }, [first, second])
@@ -531,6 +604,78 @@ final class ControlClientV2XCTests: XCTestCase {
         XCTAssertEqual(rig.host.received[2].frame.payload, [UInt8](repeating: 0, count: 8), "operation id 0")
     }
 
+    func testShutdownTimeoutAndRefusalReturnToRunningAndKeepTheConnectionUsable() throws {
+        for code in [ControlV2ErrorCode.shutdownTimeout, .shutdownRefused] {
+            let rig = try makeRig { host, request in
+                let id = request.frame.requestID
+                switch request.frame.kind {
+                case .start:
+                    host.send(changed(.stopped, .running, .user, id: id))
+                    host.send(ack(.start, state: .running, id: id))
+                case .shutdown:
+                    host.send(changed(.running, .shuttingDown, .user, id: id))
+                    host.send(changed(.shuttingDown, .running, .guestShutdown, id: id))
+                    host.send(errorFrame(code, kind: .shutdown, id: id, state: .running))
+                case .query:
+                    host.send(frame(.state(ControlV2StateReport(state: ControlV2State.running.rawValue,
+                                                                flags: 1, lastReason: ControlV2Reason.guestShutdown.rawValue)), id: id))
+                default: break
+                }
+            }
+
+            XCTAssertTrue(rig.log.wait { $0.contains(.ready) })
+            XCTAssertEqual(reply { rig.client.start(completion: $0) },
+                           .success(.ack(ControlV2Ack(ackedKind: ControlV2Kind.start.rawValue,
+                                                    state: ControlV2State.running.rawValue))))
+            let shutdownResult = reply { callback in
+                rig.client.send(.shutdown(operationID: 0)) { result in
+                    rig.log.mark("SHUTDOWN completion")
+                    callback(result)
+                }
+            }
+            guard case .failure(.refused(let report, _))? = shutdownResult else {
+                return XCTFail("expected SHUTDOWN refusal for code \(code.rawValue), got \(String(describing: shutdownResult))")
+            }
+            XCTAssertEqual(report.code, code.rawValue)
+            XCTAssertEqual(report.failedKind, ControlV2Kind.shutdown.rawValue)
+            XCTAssertEqual(report.state, ControlV2State.running.rawValue)
+            XCTAssertTrue(rig.log.wait { events in
+                events.contains(.error(report, requestID: 2))
+            })
+            XCTAssertEqual(rig.log.events, [
+                .ready,
+                .stateChanged(from: .stopped, to: .running, reason: ControlV2Reason.user.rawValue, requestID: 1),
+                .stateChanged(from: .running, to: .shuttingDown, reason: ControlV2Reason.user.rawValue, requestID: 2),
+                .stateChanged(from: .shuttingDown, to: .running, reason: ControlV2Reason.guestShutdown.rawValue, requestID: 2),
+                .error(report, requestID: 2),
+            ], "state recovery is delivered before its terminal ERROR; no process exit occurs")
+            XCTAssertEqual(rig.log.timeline, [
+                .event(.ready),
+                .event(.stateChanged(from: .stopped, to: .running, reason: ControlV2Reason.user.rawValue, requestID: 1)),
+                .event(.stateChanged(from: .running, to: .shuttingDown, reason: ControlV2Reason.user.rawValue, requestID: 2)),
+                .event(.stateChanged(from: .shuttingDown, to: .running, reason: ControlV2Reason.guestShutdown.rawValue, requestID: 2)),
+                .event(.error(report, requestID: 2)),
+                .marker("SHUTDOWN completion"),
+            ], "the terminal completion is delivered after both state transitions and ERROR")
+
+            XCTAssertEqual(reply { callback in
+                rig.client.query { result in
+                    rig.log.mark("QUERY completion")
+                    callback(result)
+                }
+            },
+                           .success(.state(ControlV2StateReport(state: ControlV2State.running.rawValue,
+                                                              flags: 1, lastReason: ControlV2Reason.guestShutdown.rawValue))))
+            XCTAssertEqual(rig.host.received.map { ($0.frame.kind, $0.frame.requestID) }.map { "\($0.0):\($0.1)" },
+                           ["hello:0", "start:1", "shutdown:2", "query:3"],
+                           "the same control connection accepts the next request without retrying SHUTDOWN")
+            XCTAssertEqual(rig.log.timeline.last, .marker("QUERY completion"))
+            XCTAssertFalse(rig.log.events.contains { if case .exited = $0 { return true } else { return false } })
+            rig.client.terminate()
+            XCTAssertNotNil(rig.log.waitForExit())
+        }
+    }
+
     func testTheClientNeverPollsTheVMHost() throws {
         let rig = try makeRig()
         XCTAssertTrue(rig.log.wait { $0.contains(.ready) })
@@ -546,7 +691,8 @@ final class ControlClientV2XCTests: XCTestCase {
         }
         XCTAssertTrue(rig.log.wait { $0.contains(.ready) })
         let result = reply { rig.client.start(completion: $0) }
-        guard case .failure(.refused(let report))? = result else { return XCTFail("expected refused, got \(String(describing: result))") }
+        guard case .failure(.refused(let report, let requestID))? = result else { return XCTFail("expected refused, got \(String(describing: result))") }
+        XCTAssertEqual(requestID, 1)
         XCTAssertEqual(report.code, ControlV2ErrorCode.notConfigured.rawValue)
         XCTAssertEqual(report.failedKind, ControlV2Kind.start.rawValue)
         XCTAssertTrue(rig.log.wait { $0.contains { if case .error(_, 1) = $0 { return true } else { return false } } })
@@ -554,6 +700,41 @@ final class ControlClientV2XCTests: XCTestCase {
         _ = reply { rig.client.query(completion: $0) }
         XCTAssertEqual(rig.host.received.last?.frame.requestID, 2)
         rig.client.terminate()
+    }
+
+    func testTwoRefusalsKeepTheirOwnIDsDespiteUnmatchedErrors() throws {
+        let rig = try makeRig { host, request in
+            host.send(errorFrame(.notConfigured, kind: request.frame.kind, id: 0))
+            host.send(errorFrame(.notConfigured, kind: request.frame.kind, id: 999))
+            host.send(errorFrame(.notConfigured, kind: request.frame.kind, id: request.frame.requestID))
+        }
+        XCTAssertTrue(rig.log.wait { $0.contains(.ready) })
+        for expected: UInt32 in [1, 2] {
+            let result = reply { rig.client.start(completion: $0) }
+            guard case .failure(.refused(let report, let requestID))? = result else { return XCTFail("expected matched refusal") }
+            XCTAssertEqual(report.code, ControlV2ErrorCode.notConfigured.rawValue)
+            XCTAssertEqual(requestID, expected)
+        }
+        XCTAssertEqual(rig.host.received.map(\.frame.requestID), [0, 1, 2])
+        XCTAssertTrue(rig.log.wait { events in
+            [UInt32(0), 999, 1, 2].allSatisfy { wanted in
+                events.contains { if case .error(_, let id) = $0 { return id == wanted } else { return false } }
+            }
+        })
+        rig.client.terminate()
+    }
+
+    func testTruncatedErrorCannotAttachAnIDToARefusal() throws {
+        let rig = try makeRig { host, request in
+            let encoded = errorFrame(.notConfigured, kind: request.frame.kind, id: request.frame.requestID).encoded()
+            host.sendRaw(Array(encoded.dropLast(4)))
+            host.close()
+        }
+        XCTAssertTrue(rig.log.wait { $0.contains(.ready) })
+        let result = reply { rig.client.start(completion: $0) }
+        XCTAssertEqual(result, .failure(.connectionClosed))
+        XCTAssertTrue(rig.log.wait { $0.contains { if case .protocolViolation = $0 { return true } else { return false } } })
+        XCTAssertFalse(rig.log.events.contains { if case .error = $0 { return true } else { return false } })
     }
 
     func testASecondRequestWhileOneIsInFlightIsRefusedLocally() throws {
@@ -584,6 +765,46 @@ final class ControlClientV2XCTests: XCTestCase {
         guard case .failure(.invalidArgument)? = reply({ rig.client.configure(bad, completion: $0) }) else { return XCTFail("expected invalidArgument") }
         XCTAssertEqual(rig.host.received.map { $0.frame.kind }, [.hello])
         XCTAssertEqual(reply { rig.client.send(.hello, completion: $0) }, .failure(.invalidArgument("HELLO is sent by the client itself")))
+        rig.client.terminate()
+    }
+
+    func testGenericOptedAttachReceivesStatus() throws {
+        let status = ControlV2FileTransferStatus(attachID: 1, status: 1)
+        let rig = try makeRig { host, request in
+            host.send(ack(.attachResource, state: .stopped, id: request.frame.requestID))
+            host.send(frame(.fileTransferStatus(status)))
+            if let descriptor = request.descriptor { Darwin.close(descriptor) }
+        }
+        XCTAssertTrue(rig.log.wait { $0.contains(.ready) })
+        let pipe = makePipe()
+        var attach = ControlV2Attach(role: .dropFile)
+        attach.fileStatusEvents = true
+        rig.client.send(.attachResource(attach), descriptor: pipe.write) { _ in }
+        XCTAssertTrue(rig.log.wait { $0.contains(.fileTransferStatus(status)) })
+        Darwin.close(pipe.read)
+        rig.client.terminate()
+    }
+
+    func testFileAttachDeliversIDAndAckBeforeStatus() throws {
+        let status = ControlV2FileTransferStatus(attachID: 1, status: 1)
+        let rig = try makeRig { host, request in
+            host.send(ack(.attachResource, state: .stopped, id: request.frame.requestID))
+            host.send(frame(.fileTransferStatus(status)))
+            if let descriptor = request.descriptor { Darwin.close(descriptor) }
+        }
+        XCTAssertTrue(rig.log.wait { $0.contains(.ready) })
+        let pipe = makePipe()
+        rig.client.attachFile(descriptor: pipe.write, assigned: { id in
+            rig.log.mark("id=\(id)")
+        }, completion: { _ in rig.log.mark("ack") })
+        XCTAssertTrue(rig.log.wait { $0.contains(.fileTransferStatus(status)) })
+        let timeline = rig.log.timeline
+        let assigned = try XCTUnwrap(timeline.firstIndex(of: .marker("id=1")))
+        let ack = try XCTUnwrap(timeline.firstIndex(of: .marker("ack")))
+        let event = try XCTUnwrap(timeline.firstIndex(of: .event(.fileTransferStatus(status))))
+        XCTAssertLessThan(assigned, ack)
+        XCTAssertLessThan(ack, event)
+        Darwin.close(pipe.read)
         rig.client.terminate()
     }
 
@@ -676,6 +897,15 @@ final class ControlClientV2XCTests: XCTestCase {
         rig.client.terminate()
     }
 
+    func testAgentCapabilitiesIsARequestIDZeroEvent() throws {
+        let rig = try makeRig()
+        XCTAssertTrue(rig.log.wait { $0.contains(.ready) })
+        rig.host.send(frame(.agentCapabilities(1), id: 0))
+        XCTAssertTrue(rig.log.wait { $0.contains(.agentCapabilities(enabledBits: 1)) })
+        XCTAssertEqual(rig.log.events.last, .agentCapabilities(enabledBits: 1))
+        rig.client.terminate()
+    }
+
     func testAProtocolViolationClosesTheConnectionAndFailsTheRequests() throws {
         let rig = try makeRig { host, _ in
             host.sendRaw(Array("garbage garbage garbage garbage!".utf8)) // answer to the first request
@@ -725,6 +955,26 @@ final class ControlClientV2XCTests: XCTestCase {
         XCTAssertEqual(exit?.disposition, .startRejected)
         XCTAssertEqual(log.events, [.startRejected(.busy), .exited(ControlClientExit(termination: .exited(3), startRejection: .busy))],
                        "no `ready`, no violation: busy is a result of its own")
+        XCTAssertEqual(reply { client.start(completion: $0) }, .failure(.connectionClosed))
+    }
+
+    func testFatalHostFailureBeforeReadyIsReportedWithExitStatus6() throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let startupTransition = changed(.stopped, .failed, .hostFailure).encoded()
+        let startupFailure = errorFrame(.hostFailure, kind: nil, id: 0, fatal: true, state: .failed).encoded()
+        let script = try writeScript("\(printfToControl(startupTransition))\n\(printfToControl(startupFailure))\nexit 6", in: directory)
+        let log = EventLog()
+        let client = try launch(script: script, bundle: directory.path, log: log)
+        let rejection = StartRejection.other(code: ControlV2ErrorCode.hostFailure.rawValue)
+        let exit = log.waitForExit()
+        XCTAssertEqual(exit, ControlClientExit(termination: .exited(6), startRejection: rejection))
+        XCTAssertEqual(exit?.disposition, .hostFailed)
+        XCTAssertEqual(log.events, [
+            .stateChanged(from: .stopped, to: .failed, reason: ControlV2Reason.hostFailure.rawValue, requestID: 0),
+            .startRejected(rejection),
+            .exited(ControlClientExit(termination: .exited(6), startRejection: rejection)),
+        ], "the client observes the startup failure event before its fatal ERROR and exit status")
         XCTAssertEqual(reply { client.start(completion: $0) }, .failure(.connectionClosed))
     }
 
@@ -892,7 +1142,7 @@ final class ControlClientV2XCTests: XCTestCase {
 private extension Optional where Wrapped == Result<ControlV2Reply, ControlClientError> {
     /// The `ERROR` code of a refusal, nil for anything else.
     var flatMapError: UInt32? {
-        if case .failure(.refused(let report))? = self { return report.code }
+        if case .failure(.refused(let report, _))? = self { return report.code }
         return nil
     }
 }

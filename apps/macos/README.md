@@ -11,26 +11,40 @@ The viewer links no Rust code: it only spawns VMHost, so `libod_host.a` is neede
 
 ## Swift Package (S11-05a)
 
-`apps/Package.swift` ([ADR-0006](../../docs/decisions/ADR-0006-desktop-app-shell.md), solution (a)) is the only normative build system of the macOS products (S11-05c removed the former `xcrun swiftc` command lines); the application bundle is built by `tools/build/build_app_bundle.py` (next section). No external dependencies. Targets that exist now:
+`apps/Package.swift` ([ADR-0006](../../docs/decisions/ADR-0006-desktop-app-shell.md), solution (a)) is the only normative build system of the macOS products (S11-05c removed the former `xcrun swiftc` command lines); the application bundle is built by `tools/build/build_app_bundle.py` (next section). There are no remote SwiftPM package dependencies; Unicode normalization uses the locally vendored utf8proc 2.11.3 target. Targets that exist now:
 
 | Target | Kind | Sources |
 | --- | --- | --- |
 | `ODAtomics` | C (header only plus one translation unit that compiles it) | `Sources/ODAtomics/include/FrameTransportAtomics.h` |
-| `ODShared` | library, depends on `ODAtomics` | `Sources/Shared/`: `ControlFrame`, `ControlV2` (S11-04: codec of control protocol v2), `ErrorCatalog` (S11-09: user-facing words for every code, exit status and issue), `InputProtocol`, `InputQueue`, `VMHostLaunch`, `FrameReader`, `HIDUsage`, `InputTranslation`, `Viewport`. Public API for the other targets; no `FrameTransport`, no `libod_host.a` |
+| `ODUtf8proc` | vendored C leaf (utf8proc 2.11.3, Unicode 17 tables; full upstream license in target directory) | `Sources/ODUtf8proc/` |
+| `ODLocalization` | Swift library | `Sources/Localization/` selects the interface language and reads the catalogs from `Resources/` |
+| `ODShared` | library, depends on `ODAtomics` and `ODUtf8proc` | `Sources/Shared/`: `GuestNameKey` (Unicode 17 guest-name collision key), `ControlFrame`, `ControlV2` (S11-04: codec of control protocol v2), `ErrorCatalog` (S11-09: user-facing words for every code, exit status and issue), `InputProtocol`, `InputQueue`, `VMHostLaunch`, `FrameReader`, `HIDUsage`, `InputTranslation`, `Viewport`. Public API for the other targets; no `FrameTransport`, no `libod_host.a` |
 | `ODDisplay` | library, depends on `ODShared` (S11-10) | `DisplayWindow`, `MetalPresenter`, `InputChannel` (this directory, not moved); `package` access for the application and the viewer |
 | `open-desktop-display-viewer` | executable, depends on `ODShared` and `ODDisplay` | `display_viewer_main` (this directory); keeps `--dump-frame` |
 | `ODHostConstants` | C (header plus one translation unit that compiles it) | `Sources/ODHostConstants/include/ODHostConstants.h`: includes only `include/open_desktop/host_abi.h` (`OD_HOST_ABI_VERSION_V0`, `OD_FRAGMENT_MAX_LENGTH_V0`); no session or display ABI, no VMHost helpers |
 | `open-desktop-launcher-smoke` | executable | `launcher.swift`; depends on `ODShared` and `ODHostConstants` (constants only), does not link `libod_host.a` |
+| `OpenDesktop` | executable | `Sources/App/`; depends on `ODShared` and `ODDisplay`, does not link `libod_host.a` |
+| `odctl` | executable | `../cli/Sources/odctl/`; depends on `ODShared`, does not link `libod_host.a` |
 | `OpenDesktopMacTests` | tests (XCTest) | `Tests/ViewportTests.swift`, `Tests/InputTests.swift`, `Tests/ControlV2Tests.swift` (`swift test --filter ControlV2XCTests`, 11 tests); `@testable import` of `ODShared` and `ODDisplay` (since S11-10; before it, of the viewer module), because the tests use internal API |
 
-`OpenDesktop` (S11-05b, the SwiftUI application) is described in the next section; `odctl` does not exist yet and is not declared: S11-13 adds it with its sources. The VMHost targets (`od-vmhost`, `ODHostABI`, `OpenDesktopVMHostTests`) are described in [`apps/vmhost/README.md`](../vmhost/README.md).
+The `OpenDesktop` and `odctl` rows describe manifest target registration only; they do not claim bundle/runtime or CLI behavior acceptance. The VMHost targets (`od-vmhost`, `ODHostABI`, `OpenDesktopVMHostTests`) are described in [`apps/vmhost/README.md`](../vmhost/README.md).
 
 From the repository root (the Rust staticlib first, because `od-vmhost` links `target/<profile>/libod_host.a`; `swift build` is debug, `-c release` needs `cargo build --release -p od-host --offline`):
 
 ```sh
 cargo build -p od-host --offline
 (cd apps && swift build && swift test)
-(cd apps && swift build -c release)   # binaries: apps/.build/release/{od-vmhost,open-desktop-display-viewer,open-desktop-launcher-smoke}
+cargo build --release -p od-host --offline
+(cd apps && swift build -c release && swift test -c release)
+```
+
+S11-05a release parity smokes, with explicit SwiftPM-built binaries:
+
+```sh
+python3 tests/system/display_viewer_dump_smoke.py apps/.build/release/open-desktop-display-viewer apps/.build/release/od-vmhost
+python3 tests/system/display_transport_smoke.py apps/.build/release/od-vmhost
+python3 tests/system/input_channel_smoke.py apps/.build/release/od-vmhost
+python3 tests/system/vmhost_control_v1_same_code_smoke.py apps/.build/release/od-vmhost
 ```
 
 Binaries are in `apps/.build/debug/` (or `apps/.build/release/` after `-c release`): `od-vmhost`, `open-desktop-display-viewer`, `open-desktop-launcher-smoke`, `OpenDesktop`. The smokes in `tests/system/` take these paths as optional arguments; **by default they use `apps/.build/debug/`** (the same rule everywhere: run `cargo build -p od-host --offline` and `cd apps && swift build` first). SwiftPM links `od-vmhost` ad hoc without hardened runtime and without entitlements; MAP_JIT works in that state, so the smokes run the unsigned debug binary. The signed helper with `com.apple.security.cs.allow-jit` is checked separately: `sh tests/system/vmhost_app_bundle_smoke.sh` builds the bundle (`build_app_bundle.py`, `target/app-bundle/OpenDesktop.app`) and runs a fragment through `Contents/Helpers/od-vmhost`.
@@ -72,11 +86,14 @@ What it does: `cargo build --release -p od-host --offline` (the staticlib that o
 OpenDesktop.app/Contents/Info.plist            (apps/macos/Resources/Info.plist)
 OpenDesktop.app/Contents/MacOS/OpenDesktop     (SwiftPM product OpenDesktop, apps/macos/Sources/App/)
 OpenDesktop.app/Contents/Helpers/od-vmhost     (SwiftPM product od-vmhost)
+OpenDesktop.app/Contents/Resources/OpenDesktop.icns (export of docs/brand/assets/od-app-icon.svg)
 ```
 
+**Tabbed UI (2026-12-03).** Welcome opens with actions to open an `.odvm` directory or create a VM and a list of previously opened VMs. Selecting a VM opens its own AppKit window in a logical tab group even before it starts. When VMHost reaches `running`, the existing Metal display window replaces that tab; stopped output remains in the tab. The blue title strip uses a compact unified toolbar and owns selection, close, new/welcome, vertical-drag detach, cross-window drop merge, and explicit commands in the `Вкладки` menu. Native AppKit tabbing is disabled to prevent a second strip. A single tab shows the brand and status without a tab label. Closing the last window keeps the app running without immediately reopening it; a later Dock activation restores welcome. `+` places welcome in the current tab group. The welcome screen uses the brand mark, palette and native type, with Liquid Glass on macOS 26 and a system material on macOS 14–15; technical details are in its disclosure section. The strip shows live input-capture status and release shortcut. The icon is packaged from the brandbook SVG, with its simplified mark at 16/32 px. Thirteen `MachineTabWorkspaceXCTests`, a real catalog-to-window smoke test and `tools/build/smoke_app_bundle_ui.py` pass. The custom strip, close/reopen, detach/merge by menu and modal sheet were visually checked in the dark theme; drag/drop, fullscreen, running-display replacement, input capture and light theme still need live checks.
+
 - **Helper path `Contents/Helpers/od-vmhost`: source not found.** Context7 has no Apple documentation of the bundle structure (queries for SwiftPM and for bundle layout returned only SwiftPM manifest docs and Bazel `rules_apple`, whose `additional_contents` says only that files go to a chosen subdirectory of `Contents`). The choice is a convention, not a verified Apple rule. A reviewer recalls that Apple TN2206 mentions `Contents/Helpers` for helper programs; this was not checked through Context7 and is not relied on. What was checked on this machine instead: `codesign --verify --strict` and `--strict --deep` pass for the helper and for the application, the helper keeps its own entitlements (`codesign -d --entitlements -`), and the helper runs from that path (`open-desktop-launcher-smoke --vmhost .../Contents/Helpers/od-vmhost` returns a result). The alternative is `Contents/MacOS`. Note that `_CodeSignature/CodeResources` of the application records `Helpers/od-vmhost` with a `cdhash` and a `requirement`, that is, the helper is signed as nested code: the application must be signed after the helper, which the script does.
-- **The application finds VMHost inside its bundle** (`Bundle.main.bundleURL + Contents/Helpers/od-vmhost`, `Sources/App/AppOptions.swift`); `--vmhost PATH` (or `--vmhost=PATH`) overrides it for smoke. Unknown arguments of the system are ignored; `--vmhost` without a value exits with code 2. The application does not link `libod_host.a`, does not execute guest code and does not spawn VMHost yet (S11-06 and later).
-- **Content of the window:** title "Open Desktop", the text "Библиотека машин — S11-06" and one line with the VMHost path and whether it is found. This is an intermediate fact: the window opens, the library does not exist.
+- **VMHost lookup and launch:** the application finds VMHost inside its bundle (`Bundle.main.bundleURL + Contents/Helpers/od-vmhost`, `Sources/App/AppOptions.swift`); `--vmhost PATH` (or `--vmhost=PATH`) overrides it for smoke. Unknown arguments of the system are ignored; `--vmhost` without a value exits with code 2. `MachineController` launches VMHost for a machine start. `OpenDesktop` does not link `libod_host.a`; VMHost is the process that links the Rust host library.
+- **Catalog status:** the bookmark-backed Catalog persistence slice is implemented (S11-06a): new records store bookmarks, and eligible legacy path-only records migrate when resolved. The complete S11-06 library UI integration has not been accepted; its manual UI screenshot/evidence remains open. Do not infer that the GUI flow or file-access behavior has been verified from the Catalog tests.
 - **Deployment target:** `apps/Package.swift` declares `platforms: [.macOS(.v14)]` and `Info.plist` has `LSMinimumSystemVersion` 14.0: the oldest macOS verified by the project (M1 Pro, macOS 14.6.1, `docs/testing/STAND.md`) and the value of `tests/system/vmhost_app_bundle_smoke.sh`. Before S11-05b SwiftPM built for 12.0 (checked with `vtool` on an empty package). The bundle was built and run on macOS 26.7 only; **running on macOS 14 was not re-checked for this bundle**.
 - `CFBundleIdentifier` is `dev.opendesk.OpenDesktop` (the smoke bundle uses `dev.opendesk.stage0.smoke`); it is a working value, to be fixed with the Developer ID work of stage 12.
 - Not checked: the window and its text by eye (only that a window of the process exists and is on screen), behaviour with Developer ID signing or notarization (stage 12), Gatekeeper, access to user files from the bundle (ADR-0006 (b): without App Sandbox, file access is not verified), launch through Finder or `open`, macOS 14.
@@ -129,17 +146,24 @@ python3 tests/system/cursor_overlay_smoke.py [VIEWER [VMHOST]]
 
 - `--screens 2` — viewer ждёт ANNOUNCE обоих экранов, создаёт два окна (экран 0 — основное, его закрытие завершает viewer и VMHost; экран 1 — только окно) и запускает VMHost с `--display-screens 2` (профиль 4, DISPLAY_HOST_ABI_V1.md, раздел 10).
 - `--dump-screen 1` (нужен `--screens 2`) — offscreen-дамп экрана 1; без флага дампится экран 0.
+- `tests/system/display_viewer_two_screen_window_smoke.py <viewer> <vmhost> [aux-first|single|primary-first]` — opt-in реальный AppKit lifecycle smoke: auxiliary-first (по умолчанию), одно окно profile 1, либо закрытие primary при видимом auxiliary. Это проверка shared viewer path, не product `MachineWindowController` и не guest driver.
 - Пример (после `cargo build -p od-host --offline` и `cd apps && swift build`):
 
 ```bash
 apps/.build/debug/open-desktop-display-viewer --vmhost apps/.build/debug/od-vmhost --screens 2 --dump-screen 1 --dump-frame /private/tmp/screen1.raw
 ```
 
-Экран 1 в тестовом профиле 4 (test-only, без гостя) — `checker` 80×60, seed `0x204080`, сравнивается с эталоном `tests/fixtures/guest/stage10/checker_80x60_seed0x204080.raw` побайтно (допуск 0) только в тесте транспорта `TwoScreenTransportTests.swift` и одним ручным прогоном `--screens 2 --dump-screen 1`; автоматической проверки дампа окна нет (ISSUE-654). Окна глазами не проверены; сквозной путь «регистры гостя → VMHost» для экрана 1 не проверен (нужен probe с двумя экранами, S10-09).
+Экран 1 в тестовом профиле 4 (test-only, без гостя) — `checker` 80×60, seed `0x204080`; профиль 4 сравнивает кадры с золотыми файлами в `TwoScreenTransportTests.swift`, а парный viewer smoke `tests/system/display_viewer_two_screen_dump_smoke.py` проверяет точные дампы обоих экранов за одну сессию (допуск 0). Отдельный freestanding guest-MMIO probe рисует эти два узора и сравнивает кадры на firmware board; он не проверяет путь guest registers → VMHost. В `OpenDesktop` один `MachineFrameSession` маршрутизирует оба `screen ID`; вспомогательное окно и свой presenter создаются только после `ANNOUNCE(1)`. Закрытие этого окна отсоединяет его presenter, оставляя VMHost, основной экран и reader запущенными; reader продолжает проверять скрытый экран и не открывает окно повторно. Это покрыто coordinator/state tests. Отдельный opt-in `tests/system/display_viewer_two_screen_window_smoke.py` также проверяет реальные окна shared viewer path, auxiliary close с продолжением reader/VMHost, новую screen-0 generation и primary teardown; он не запускает `MachineWindowController` product lifecycle. Сквозной guest-to-VMHost путь и driver sequence остаются непроверенными (ISSUE-654).
 
 ## User-facing errors (S11-09)
 
-`Sources/Shared/ErrorCatalog.swift` (`ODShared`, shared with the future CLI) maps every `ControlV2ErrorCode`, `ControlV2AckCode`, exit disposition, `ClientIssue` and `LibraryIssue` to a title, an explanation, an action, a severity and a "Подробности" flag; `Sources/App/ErrorPresentation.swift` adds the code, the request ID, the `vmhost.log` line and the time. The catalog, the codes and the rules are in [`docs/specs/USER_FACING_ERRORS.md`](../../docs/specs/USER_FACING_ERRORS.md); `Tests/ErrorCatalogTests.swift` fails when a code has no entry (`swift test --filter ErrorCatalog`). The texts are localization keys with Russian default values in the code. **`Localizable.strings` (ru, en) is the next step**: the SwiftPM targets have no resources yet, and adding a resource without `resources: [.process(...)]` breaks the build.
+`Sources/Shared/ErrorCatalog.swift` (`ODShared`, shared with the CLI) maps every `ControlV2ErrorCode`, `ControlV2AckCode`, exit disposition, `ClientIssue` and `LibraryIssue` to localization keys, a severity and a flag for showing details. `Sources/App/ErrorPresentation.swift` supplies the localized title, explanation and action along with the diagnostic code, request ID, log line and time. The CLI reads its Russian messages from `ErrorCatalog`. `Tests/ErrorCatalogTests.swift` checks catalog coverage (`swift test --filter ErrorCatalog`). See the [user-facing error specification](../../docs/specs/USER_FACING_ERRORS.md).
+
+## Application language
+
+Open Desktop selects English, Spanish or Russian using the primary macOS language at launch. Regional variants such as `es-419` use their base language. If the primary language is missing or unsupported, Open Desktop uses English. This selection applies to the app's library, machine windows, creation wizard, commands, alerts and error messages.
+
+The catalogs in `Resources/en.lproj`, `Resources/es.lproj` and `Resources/ru.lproj` are used by SwiftPM and copied into `OpenDesktop.app` during packaging. macOS localizes its own controls and dialogs using the system's language settings.
 
 ## Окно машины и ввод внутри приложения (S11-10)
 
@@ -148,12 +172,12 @@ apps/.build/debug/open-desktop-display-viewer --vmhost apps/.build/debug/od-vmho
 **Что происходит.** На событии `running` (`stateChanged`, только оно меняет строку машины) приложение открывает окно машины:
 
 - `MachineController` запускает VMHost с `--display-fd 5` и `--input-fd 4`, если у него есть «хозяин окон» (`MachineWindowHost`); без хозяина запуск прежний (ни кадров, ни ввода — так в тестах библиотеки).
-- `MachineWindowCenter` (`Sources/App/MachineWindowController.swift`) забирает родительские концы сокетов (`takeDisplaySocket()` и `takeInputSocket()` отдают дескриптор один раз за запуск) и создаёт `MachineWindowController`: `DisplayWindow` + `MetalPresenter` + `InputChannelUI` из цели `ODDisplay` (тот же код, что у viewer) и читатель кадров `ODShared.FrameReader` в своём потоке (`MachineFrameSession`, правила commit/discard/clear как в `ViewerSession.step`, экран 0).
+- `MachineWindowCenter` (`Sources/App/MachineWindowController.swift`) забирает родительские концы сокетов (`takeDisplaySocket()` и `takeInputSocket()` отдают дескриптор один раз за запуск) и создаёт `MachineWindowController`: `DisplayWindow` + `MetalPresenter` + `InputChannelUI` из цели `ODDisplay` (тот же код, что у viewer) и один читатель кадров `ODShared.FrameReader` в своём потоке (`MachineFrameSession`). Копирование, commit/discard и состояние маршрутизируются по screen ID; frame pointers остаются внутри reader-thread callbacks. Screen 1 получает отдельные окно и presenter только после своего `ANNOUNCE`; ввод и курсор остаются на экране 0.
 - Порядок `running` на дескрипторе 3 и первого `ANNOUNCE` на дескрипторе 5 (CONTROL_PROTOCOL_V2.md, раздел 13, п. 11) окну не нужен: оно открывается на `running`, читатель шлёт `HELLO` тогда же (VMHost читает его после `START`), до `ANNOUNCE` окно пишет «Нет сигнала», предел ожидания 10 с.
 - Состояние окна: `MachineWindowModel.overlay(run:frame:)` (чистая функция, `Sources/App/MachineWindowModel.swift`). «Нет сигнала», «Пауза», «Остановлено» (и «Остановлено: сбой машины»), «Несовместимая версия» (с причиной), «Смена режима экрана», «Экран отключён гостем», «Останавливается…», «Запуск…» — текст на однотонном фоне; кадр в этих состояниях не рисуется (текстура остаётся в презентере, но окно её не выводит: после «Продолжить» кадр на месте). Кадр рисуется только при `running` и состоянии читателя `showing`.
 - Остановка машины: окно остаётся и говорит «Остановлено»; читатель и канал ввода закрыты. Следующий запуск открывает новое окно на том же месте, старое закрывается без вопроса.
 - Закрытие окна при `running` или `paused`: вопрос «Закрыть окно и остановить машину?». Окно нельзя открыть заново до следующего запуска (кадры передаются один раз за запуск), поэтому «Остановить и закрыть» отправляет `STOP`. Если `STOP` сейчас невозможен (в полёте другой запрос), окно не закрывается. В остальных состояниях закрытие без вопроса.
-- Несколько экранов: пока один (экран 0). Тестовый профиль с двумя экранами показывает экран 0; второй экран и его окно — остаток S10-15.
+- Несколько экранов: приложение создаёт вспомогательное окно экрана 1 по `ANNOUNCE(1)` и держит его lifecycle отдельно от машины. Экран 1 остаётся test-only профилем 4 для VMHost; freestanding guest-MMIO probe проверяет два кадра на firmware board, но не регистры гостя через VMHost. Shared viewer AppKit lifecycle автоматически проверен `tests/system/display_viewer_two_screen_window_smoke.py`; product `MachineWindowController` lifecycle и guest driver sequence остаются непроверенными (ISSUE-654).
 
 **Меню.** «Вид»: «По размеру окна» (`PresentMode.fit`), «Пиксель в пиксель» (`.pixelExact`), «Во весь экран» (`toggleFullScreen`, Control-Command-F); действуют на окно машины, которое сейчас ключевое, иначе недоступны. «Машина»: «Запустить», «Приостановить», «Продолжить», «Остановить» (по `MachineActionTable`; цель — машина ключевого окна машины, иначе выбранная в библиотеке) и «Захватить ввод» / «Освободить ввод».
 
@@ -172,7 +196,9 @@ apps/.build/debug/open-desktop-display-viewer --vmhost apps/.build/debug/od-vmho
 
 **Не проверено.** Окно глазами (оверлеи, заголовок, подзаголовок, меню «Вид» и «Машина», порядок меню: `CommandMenu("Вид")` может оказаться рядом с системным меню «View»), полноэкранный режим, скрытие курсора, переключение захвата с клавиатуры, вопрос при закрытии, перенос позиции окна на новый запуск, поведение под несколькими мониторами и @2x. Скриншотов нет.
 
-**Viewer.** `open-desktop-display-viewer` остаётся (цель, `--dump-frame`, `--input-channel`, `--screens 2`): `DisplayWindow`, `MetalPresenter`, `InputChannel` вынесены в цель `ODDisplay` без переноса файлов, поведение viewer не менялось (по умолчанию ввод «захвачен», как раньше).
+**Viewer.** `open-desktop-display-viewer` остаётся (цель, `--dump-frame`, `--input-channel`, `--screens 2`): `DisplayWindow`, `MetalPresenter`, `InputChannel` находятся в цели `ODDisplay`; по умолчанию ввод по-прежнему «захвачен».
+
+Input-enabled viewer and MachineWindow launchers select input transport v2 explicitly (`--input-version 2` on VMHost, `InputChannelUI(protocolVersion: 2)` on the UI). V2 maps the current shown pointer to absolute HID coordinates `0…32767` and sends button position before `DOWN`; v1 remains available to callers that omit the version and retains its guest-pixel/relative motion fields unchanged. The mapping and wire contract are in [`INPUT_TRANSPORT_V2.md`](../../protocols/control/INPUT_TRANSPORT_V2.md). Automated tests cover v1 compatibility, v2 selection/mismatch and coordinate mapping; live window `NSEvent` behavior and guest delivery are not verified. `GUEST_DELIVERY=0`: the VMHost queue has no consumer through the C ABI.
 
 ## Сон, экраны, место и память (S11-12)
 
@@ -198,3 +224,13 @@ apps/.build/debug/open-desktop-display-viewer --vmhost apps/.build/debug/od-vmho
 **TEST-ONLY аргумент `--simulate-host-event <sleep|wake|screens|low-space|memory>`.** Только для автоматических проверок (smoke S11-61), не функция для пользователя. Через 1 секунду после запуска приложение один раз вызывает обработчик события, как будто оно произошло: Mac **не засыпает**, память **не давит**, экраны **не меняются**. `sleep`/`wake` — те же `handleWillSleep`/`handleDidWake` (настоящие `PAUSE`/`RESUME` машинам, которые к этой секунде уже `running`), `screens` — перестройка окон, `low-space` — каждая машина с этого момента видит 512 MiB свободного места и получает `PAUSE reason=disk_space`, `memory` — баннер уровня `critical`. Неизвестное значение — код выхода 2. Для `sleep`/`wake` машина должна уже работать через секунду после запуска; как это обеспечить, решает S11-61.
 
 **Не проверено.** Настоящий сон (крышка, `pmset sleepnow`), пробуждение, перерисовка окна после него; отключение внешнего монитора при открытом окне и перенос окна; настоящее давление памяти и вид баннера; вид пункта меню и баннера глазами; пороги места на живой нагрузке; поведение `PAUSE` в окне между `willSleep` и самим сном. Ручная процедура — `docs/testing/DESKTOP_APP.md`, раздел 6.
+
+### Offline guest-tools bundle (development only)
+
+`tools/build/build_app_bundle.py` optionally accepts `--tools-manifest`, `--tools-raw`, `--tools-sha256`, and `--image-tool` together. The digest must identify the complete raw image; obtain the manifest and digest through a trusted release process. The image tool must already be built. The packager captures a regular image of at most 128 MiB in a private staging directory, checks the digest and invokes `verify-tools-disk` on that copy. The manifest release is a single path component other than `.` or `..`.
+
+The bundle contains `Contents/Resources/GuestTools/<release>/catalog.json` and `tools.raw`. The catalog is compact, sorted JSON with a trailing newline: version, release, target, image path/size/SHA-256, and the three canonical Windows x64 payload paths and SHA-256 hashes; source paths are excluded. A 32-byte SHA-256 of these exact catalog bytes is linked into the thin arm64 VMHost `__TEXT,__od_catalog` section. The packager checks the copied resources and the structural Mach-O section before and after ad-hoc signing. `--skip-build` rejects a missing or stale pin. Without the four options, the previous bundle layout remains available. Publication is atomic and never replaces an existing `OpenDesktop.app`; choose a fresh directory with `--output` for each build (for example, `--output target/app-bundle-release-2`). Failed builds remove their temporary bundle and leave any previous output untouched.
+
+This is an offline packaging and integrity check, not publisher authentication: ad-hoc signing does not establish production trust. No runtime catalog validation, guest installation, or attachment is provided by this step; see [ADR-0032](../../docs/decisions/ADR-0032-tools-media-session.md).
+
+A full release packaging smoke with fixture payloads passed outside the sandbox, including the serial Cargo and Swift builds and ad-hoc seal verification. An earlier sandbox run failed at `dsymutil`; these checks do not establish production trust or guest behavior.

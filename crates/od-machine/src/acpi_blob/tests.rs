@@ -178,7 +178,7 @@ fn a_blob_built_for_another_manifest_is_refused() {
             ..board()
         },
         FirmwareBoardConfig {
-            nvme: Some(NvmeConfig::default()),
+            nvme: vec![NvmeConfig::default()],
             ..board()
         },
     ];

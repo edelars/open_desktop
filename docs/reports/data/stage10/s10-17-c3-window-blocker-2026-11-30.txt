@@ -1,0 +1,15 @@
+Preliminary uncommitted C3 WIP, 2026-11-30, ad-hoc signed debug app / release helper; not an accepted implementation.
+The window was visible but not active/key; timestamps zero are not presentation.
+C3 WINDOW id=179585 visible=true activeSpace=true key=false appActive=false pid=83871 foreground=397
+C3 PRESENT CALLBACK generation=2 time=0.0 tokenMatch=true
+C3 GPU generation=2 canonical_sha256=2858f659543f40500d2ae9703f35d6925cc3e73af4caaa5e585dcf83fff553ce
+C3 PRESENT CALLBACK generation=2 time=0.0 tokenMatch=true
+C3 GPU generation=2 canonical_sha256=2858f659543f40500d2ae9703f35d6925cc3e73af4caaa5e585dcf83fff553ce
+C3 PRESENT CALLBACK generation=2 time=0.0 tokenMatch=true
+C3 GPU generation=2 canonical_sha256=2858f659543f40500d2ae9703f35d6925cc3e73af4caaa5e585dcf83fff553ce
+C3 PRESENT CALLBACK generation=2 time=0.0 tokenMatch=true
+C3 GPU generation=2 canonical_sha256=2858f659543f40500d2ae9703f35d6925cc3e73af4caaa5e585dcf83fff553ce
+C3 PRESENT CALLBACK generation=2 time=0.0 tokenMatch=true
+C3 RECEIVER TERMINAL line=149
+C3 SMOKE FAIL Error Domain=NSPOSIXErrorDomain Code=5 "Input/output error"
+Manual wait separately ended after 300 seconds without a click; guest and broker were not started in that run.

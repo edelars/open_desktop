@@ -53,7 +53,7 @@ class ImageHeaderTest(unittest.TestCase):
         self.assertEqual(struct.unpack_from("<Q", image, 0)[0], 0x3147_4D49_5746_444F)
         self.assertEqual(struct.unpack_from("<II", image, 0x08), (1, 0x40))
         self.assertEqual(struct.unpack_from("<QQQ", image, 0x10), (0x0040_0000, 0x0020_0000, 0x40))
-        self.assertEqual(struct.unpack_from("<HHI", image, 0x28), (1, 16, 0))
+        self.assertEqual(struct.unpack_from("<HHI", image, 0x28), (1, 19, 0))
         self.assertEqual(image[0x34:0x40], bytes(12))
         # code after the header is untouched, the tail is zero padding
         self.assertEqual(image[0x40:0x100], sample_raw()[0x40:])
@@ -119,7 +119,32 @@ REFERENCE_HEADER_HEX = (
 SAMPLE_IMAGE_CRC32 = 0x9971_494B
 
 
+class UnsupportedInstructionTest(unittest.TestCase):
+    """The REP MOVSD check of the firmware ELF (ISSUE-702: the firmware profile does not execute it)."""
+
+    def test_rep_movsd_is_found_in_att_and_intel_spelling(self) -> None:
+        listing = "\n".join([
+            "ffffffff80001000 <od_firmware::acpi::install>:",
+            "ffffffff80001004:      \trep\t\tmovsl\t(%rsi), %es:(%rdi)",
+            "ffffffff80001008:      \trep movsd dword ptr es:[rdi], dword ptr [rsi]",
+        ])
+        self.assertEqual(len(BUILDER.unsupported_instructions(listing)), 2)
+
+    def test_other_string_instructions_are_accepted(self) -> None:
+        listing = "\n".join([
+            "ffffffff80002000:      \trep\t\tmovsq\t(%rsi), %es:(%rdi)",
+            "ffffffff80002004:      \trep\t\tmovsb\t(%rsi), %es:(%rdi)",
+            "ffffffff80002008:      \trep\t\tstosq\t%rax, %es:(%rdi)",
+            "ffffffff8000200c:      \tmovl\t%eax, %ebx",
+        ])
+        self.assertEqual(BUILDER.unsupported_instructions(listing), [])
+
+
 class CrossValidatorTest(unittest.TestCase):
+    def test_default_image_header_advertises_current_handoff_minor(self) -> None:
+        header = BUILDER.build_header(0x40)
+        self.assertEqual(struct.unpack_from("<H", header, 0x2A)[0], 19)
+
     def test_header_matches_reference_bytes_checked_by_rust(self) -> None:
         header = BUILDER.build_header(0x40, 0x1234_5678, handoff_minor_max=7)
         self.assertEqual(header.hex(), REFERENCE_HEADER_HEX)

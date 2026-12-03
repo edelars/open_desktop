@@ -40,6 +40,89 @@ class Stage10DisplayProbeBuilderTest(unittest.TestCase):
         self.assertEqual(manifest["frame_bytes"], len(reference))
         self.assertEqual(manifest["reference_frame"], "bars_64x48_seed0.raw")
 
+    def test_opt_in_two_screen_fixture_is_generated_and_references_both_goldens(self) -> None:
+        stem = f"{STEM}_two_screen"
+        image, manifest = BUILDER.build("bars", 64, 48, 0, second_screen=True)
+        self.assertEqual((FIXTURES / f"{stem}.img").read_bytes(), image)
+        self.assertEqual(
+            json.loads((FIXTURES / f"{stem}.json").read_text(encoding="utf-8")), manifest
+        )
+        primary = (FIXTURES / "bars_64x48_seed0.raw").read_bytes()
+        secondary = (FIXTURES / "checker_80x60_seed0x204080.raw").read_bytes()
+        self.assertEqual(manifest["expected_frame_sha256"], BUILDER.sha256(primary))
+        self.assertEqual(manifest["second_screen"]["expected_frame_sha256"], BUILDER.sha256(secondary))
+        self.assertEqual(manifest["second_screen"]["frame_bytes"], len(secondary))
+        self.assertTrue(BUILDER.image_crc_is_valid(image))
+        self.assertEqual(image[BUILDER.TABLE_OFFSET : BUILDER.TABLE_OFFSET + 32],
+                         b"".join(BUILDER.u32(value) for value in BUILDER.bars_table_dwords()))
+        self.assertEqual(manifest["expected_retired"], 73_294)
+
+    def test_screen1_lifecycle_fixture_is_reproducible(self) -> None:
+        stem = f"{STEM}_two_screen_lifecycle"
+        image, manifest = BUILDER.build("bars", 64, 48, 0, second_screen=True, screen1_lifecycle=True)
+        self.assertEqual((FIXTURES / f"{stem}.img").read_bytes(), image)
+        self.assertEqual(json.loads((FIXTURES / f"{stem}.json").read_text()), manifest)
+        self.assertTrue(BUILDER.image_crc_is_valid(image))
+        self.assertEqual(manifest["second_screen"]["expected_generation"], 2)
+        with self.assertRaises(BUILDER.BuildError):
+            BUILDER.build("bars", 64, 48, 0, screen1_lifecycle=True)
+
+    def test_reset_disabled_fixture_is_reproducible(self) -> None:
+        stem = f"{STEM}_two_screen_reset_reinit_disabled"
+        image, manifest = BUILDER.build("bars", 64, 48, 0, second_screen=True, reset_reinit=True, reset_disabled=True)
+        self.assertEqual(image, (FIXTURES / f"{stem}.img").read_bytes())
+        self.assertEqual(manifest, json.loads((FIXTURES / f"{stem}.json").read_text()))
+        self.assertEqual(manifest["second_screen"]["expected_generation"], 1)
+        with self.assertRaises(BUILDER.BuildError):
+            BUILDER.build("bars", 64, 48, 0, second_screen=True, reset_disabled=True)
+
+    def test_reset_reinit_fixture_is_reproducible(self) -> None:
+        stem = f"{STEM}_two_screen_reset_reinit"
+        image, manifest = BUILDER.build("bars", 64, 48, 0, second_screen=True, reset_reinit=True)
+        self.assertEqual((FIXTURES / f"{stem}.img").read_bytes(), image)
+        self.assertEqual(json.loads((FIXTURES / f"{stem}.json").read_text()), manifest)
+        self.assertTrue(BUILDER.image_crc_is_valid(image))
+        with self.assertRaises(BUILDER.BuildError):
+            BUILDER.build("bars", 64, 48, 0, reset_reinit=True)
+        with self.assertRaises(BUILDER.BuildError):
+            BUILDER.build("bars", 64, 48, 0, second_screen=True, screen1_lifecycle=True, reset_reinit=True)
+
+    def test_opt_in_handoff_minor_fixture_declares_com2_minor_and_matches_generator(self) -> None:
+        stem = f"{STEM}_handoff_minor_17"
+        image, manifest = BUILDER.build("bars", 64, 48, 0, handoff_minor_max=17)
+        self.assertEqual((FIXTURES / f"{stem}.img").read_bytes(), image)
+        self.assertEqual(
+            json.loads((FIXTURES / f"{stem}.json").read_text(encoding="utf-8")), manifest
+        )
+        self.assertEqual(struct.unpack_from("<H", image, 0x2A)[0], 17)
+        self.assertTrue(BUILDER.image_crc_is_valid(image))
+        self.assertEqual(manifest["expected_frame_sha256"],
+                         json.loads((FIXTURES / f"{STEM}.json").read_text(encoding="utf-8"))[
+                             "expected_frame_sha256"
+                         ])
+
+    def test_opt_in_benchmark_loop_keeps_pixels_guest_owned_and_generation_loop_bounded(self) -> None:
+        for width, height in [(1920, 1080), (2560, 1600)]:
+            with self.subTest(width=width, height=height):
+                image, manifest = BUILDER.build("bars", width, height, 0, benchmark_loop=True)
+                repeated, repeated_manifest = BUILDER.build("bars", width, height, 0, benchmark_loop=True)
+                self.assertEqual(image, repeated)
+                self.assertEqual(manifest, repeated_manifest)
+                self.assertTrue(BUILDER.image_crc_is_valid(image))
+                self.assertEqual(manifest["frame_bytes"], width * height * 4)
+                self.assertEqual(
+                    manifest["expected_frame_sha256"],
+                    BUILDER.sha256(BUILDER.DISPLAY_PATTERN.render("bars", width, height, 0)),
+                )
+                self.assertEqual(manifest["benchmark"]["generation_loop_instructions"], 1_500_004)
+                self.assertTrue(manifest["benchmark"]["requires_presentation_ack_before_next_owner_step"])
+                # The opt-in loop is in guest code after the normal frame setup; it is absent from the legacy fixture.
+                self.assertIn(b"\x41\xbb\x01\x00\x00\x00\x41\xff\xc3", image[BUILDER.CODE_OFFSET:0x200])
+
+    def test_two_screen_and_benchmark_loop_are_mutually_exclusive(self) -> None:
+        with self.assertRaises(BUILDER.BuildError):
+            BUILDER.build("bars", 64, 48, 0, second_screen=True, benchmark_loop=True)
+
     def test_guest_algorithm_equals_the_reference_for_other_sizes_and_seeds(self) -> None:
         pattern = BUILDER.DISPLAY_PATTERN
         for width, height, seed in [

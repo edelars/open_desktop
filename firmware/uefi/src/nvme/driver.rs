@@ -62,13 +62,21 @@ impl Registers {
 pub(crate) struct Namespace {
     pub(crate) sectors: u64,
     pub(crate) eui: u64,
+    pub(crate) read_only: bool,
+}
+
+fn namespace_read_only(nsattr: u8) -> Result<bool, Status> {
+    if nsattr & !1 != 0 {
+        return Err(Status::UNSUPPORTED);
+    }
+    Ok(nsattr & 1 != 0)
 }
 
 /// Where the controller's registers are (S7-32).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Location {
     /// The firmware's fixed polled window (handoff v1.1/v1.2 entry).
-    Fixed,
+    Fixed { base: u64, length: u64 },
     /// BAR0 of function 0 of `device` on PCI bus 0 (handoff v1.3 entry with a slot).
     Pci { device: u8 },
 }
@@ -207,17 +215,41 @@ impl Drop for Busy<'_> {
 }
 
 impl Controller {
+    /// Inert host fixture. The caller owns the aligned register window for the controller lifetime;
+    /// queues are never submitted and this fixture must not be passed to `release`.
+    #[cfg(test)]
+    pub(crate) fn test_inert(registers: &mut [u32; 16], location: Location, eui: u64) -> Self {
+        registers[CC / 4] = ENABLE;
+        Self {
+            registers: Registers(registers.as_mut_ptr().expose_provenance()),
+            location,
+            pci: None,
+            admin: Queue::new(0, 0, 0),
+            io: Queue::new(1, 0, 0),
+            data: 0,
+            ready_waits: 0,
+            namespace: Namespace {
+                sectors: 8192,
+                eui,
+                read_only: false,
+            },
+            busy: Cell::new(false),
+            online: Cell::new(true),
+        }
+    }
     /// # Safety
     /// Call on the BSP with the live board's identity map and Boot Services allocator.
-    pub(crate) unsafe fn discover(handoff: &Handoff<'_>) -> Result<Option<Self>, Status> {
+    pub(crate) unsafe fn discover(
+        handoff: &Handoff<'_>,
+        index: usize,
+    ) -> Result<Option<Self>, Status> {
         let (devices, count) = handoff.device_entries();
-        let Some((index, entry)) = devices[..count]
-            .iter()
-            .enumerate()
-            .find(|(_, entry)| entry.device_type == device_type::NVME && entry.is_present())
-        else {
-            return Ok(None);
+        let Some(entry) = devices[..count].get(index) else {
+            return Err(Status::UNSUPPORTED);
         };
+        if entry.device_type != device_type::NVME || !entry.is_present() {
+            return Ok(None);
+        }
         // Every check that does not touch the controller comes first: the configuration space and
         // the registers are reached only for an entry the handoff fully describes.
         let (location, pci_target) = if entry.is_pci_nvme() {
@@ -236,8 +268,15 @@ impl Controller {
                 return Err(Status::UNSUPPORTED);
             }
             (Location::Pci { device }, Some((ecam, device)))
-        } else if entry.base == REGISTERS_BASE && entry.length == REGISTERS_BYTES {
-            (Location::Fixed, None)
+        } else if entry.length == REGISTERS_BYTES && entry.base.checked_add(entry.length).is_some()
+        {
+            (
+                Location::Fixed {
+                    base: entry.base,
+                    length: entry.length,
+                },
+                None,
+            )
         } else {
             return Err(Status::UNSUPPORTED);
         };
@@ -297,7 +336,11 @@ impl Controller {
             io: Queue::new(1, base + 2 * PAGE_BYTES, base + 3 * PAGE_BYTES),
             data: base + 4 * PAGE_BYTES,
             ready_waits: (((cap_low >> 24) as usize).max(1) * 500_000) / POLL_US,
-            namespace: Namespace { sectors: 0, eui: 0 },
+            namespace: Namespace {
+                sectors: 0,
+                eui: 0,
+                read_only: false,
+            },
             busy: Cell::new(false),
             online: Cell::new(false),
         };
@@ -399,12 +442,13 @@ impl Controller {
                 ..Command::default()
             },
         )?;
-        let (sectors, format, lbaf, eui) = unsafe {
+        let (sectors, format, lbaf, eui, nsattr) = unsafe {
             (
                 data.cast::<u64>().read_volatile(),
                 data.add(26).read_volatile(),
                 data.add(128).cast::<u32>().read_volatile(),
                 data.add(120).cast::<u64>().read_volatile(),
+                data.add(99).read_volatile(),
             )
         };
         if sectors == 0 {
@@ -416,6 +460,7 @@ impl Controller {
         {
             return Err(Status::UNSUPPORTED);
         }
+        let read_only = namespace_read_only(nsattr)?;
 
         let queue_size = 1 | ((DEPTH - 1) << 16);
         self.send(
@@ -439,7 +484,11 @@ impl Controller {
             },
         )?;
         self.online.set(true);
-        Ok(Namespace { sectors, eui })
+        Ok(Namespace {
+            sectors,
+            eui,
+            read_only,
+        })
     }
 
     fn send(&self, queue: &Queue, command: Command) -> Result<(), Status> {
@@ -517,6 +566,17 @@ impl Controller {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn namespace_write_protection_attribute_is_checked() {
+        assert_eq!(super::namespace_read_only(0), Ok(false));
+        assert_eq!(super::namespace_read_only(1), Ok(true));
+        for attribute in [2, 3, 0x80, 0xff] {
+            assert_eq!(
+                super::namespace_read_only(attribute),
+                Err(crate::uefi::status::Status::UNSUPPORTED)
+            );
+        }
+    }
     use super::*;
     use crate::pci::{COMMAND_REGISTER, ConfigSpace, fake::Fake};
 

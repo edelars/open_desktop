@@ -117,6 +117,8 @@ pub(crate) fn run_windows_parallel(
             discard_startup_port_ticks: true,
             fetch_cache: true,
             frame_observer,
+            #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
+            nvme_scalar: false,
         },
         |control| control.wait_finished(Duration::from_secs(24 * 60 * 60)),
     )?;
@@ -340,6 +342,8 @@ pub(crate) fn run_windows_interleaved_with_hook(
                 pit_ioapic_source: parts.pit_ioapic_source.clone(),
                 stop_on_pit_write: parts.pit_ioapic_source.is_some(),
                 nvme: parts.nvme.clone(),
+                #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
+                nvme_scalar: false,
                 uart_irq_source: parts.uart_irq_source,
                 uart_ioapic_source: parts.uart_ioapic_source,
                 rdtsc_clock: parts.rdtsc_clock,
@@ -355,7 +359,7 @@ pub(crate) fn run_windows_interleaved_with_hook(
             let engine = parts.turbo.get_mut(cpu).and_then(Option::as_deref_mut);
             let mut machine_stop = None;
             let mut guest_exit = false;
-            let nvme_pending = parts.nvme.as_ref().map(|_| &mut nvme_pending[cpu]);
+            let nvme_pending = (!parts.nvme.is_empty()).then_some(&mut nvme_pending[cpu]);
             let executed = run_windows_vcpu_quantum(
                 QuantumCall {
                     env: &env,
@@ -582,6 +586,8 @@ mod tests {
                 discard_startup_port_ticks: true,
                 fetch_cache: false,
                 frame_observer: Some(&frames),
+                #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
+                nvme_scalar: false,
             },
             |control| control.wait_finished(Duration::from_secs(5)),
         )
@@ -645,6 +651,8 @@ mod tests {
                     discard_startup_port_ticks: true,
                     fetch_cache: false,
                     frame_observer: Some(&frames),
+                    #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
+                    nvme_scalar: false,
                 },
                 |control| control.wait_finished(Duration::from_secs(5)),
             )
@@ -699,6 +707,8 @@ mod tests {
                 discard_startup_port_ticks: true,
                 fetch_cache: false,
                 frame_observer: Some(&frames),
+                #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
+                nvme_scalar: false,
             },
             |control| control.wait_finished(Duration::from_secs(5)),
         )
@@ -742,6 +752,8 @@ mod tests {
                 discard_startup_port_ticks: true,
                 fetch_cache: false,
                 frame_observer: None,
+                #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
+                nvme_scalar: false,
             },
             |control| control.wait_finished(Duration::from_secs(5)),
         )
@@ -795,6 +807,8 @@ mod tests {
                 discard_startup_port_ticks: true,
                 fetch_cache: false,
                 frame_observer: None,
+                #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
+                nvme_scalar: false,
             },
             |control| control.wait_finished(Duration::from_secs(5)),
         )
@@ -840,6 +854,8 @@ mod tests {
                 discard_startup_port_ticks: true,
                 fetch_cache: false,
                 frame_observer: None,
+                #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
+                nvme_scalar: false,
             },
             |control| control.wait_finished(Duration::from_secs(5)),
         )
@@ -955,6 +971,8 @@ mod tests {
             pit_ioapic_source,
             stop_on_pit_write: false,
             nvme,
+            #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
+            nvme_scalar: false,
             uart_irq_source,
             uart_ioapic_source,
             rdtsc_clock,
@@ -980,7 +998,7 @@ mod tests {
         let mut machine_stop: Option<MachineStopReason> = None;
         let mut guest_exit = false;
         let mut pending = false;
-        let nvme_pending = env.nvme.as_ref().map(|_| &mut pending);
+        let nvme_pending = (!env.nvme.is_empty()).then_some(&mut pending);
         let executed = run_windows_vcpu_quantum(
             QuantumCall {
                 env: &env,
@@ -1201,7 +1219,7 @@ mod tests {
             acpi_pm: true,
             acpi_tables: true,
             linux_profile: true,
-            nvme: Some(NvmeConfig::default()),
+            nvme: vec![NvmeConfig::default()],
             ..crate::FirmwareBoardConfig::default()
         };
         let mut board =
@@ -1669,6 +1687,8 @@ mod tests {
                 discard_startup_port_ticks: true,
                 fetch_cache: true,
                 frame_observer: None,
+                #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
+                nvme_scalar: false,
             },
             |control| {
                 let early = control.wait_finished(Duration::from_secs(30));
@@ -1803,6 +1823,8 @@ mod tests {
                 discard_startup_port_ticks: true,
                 fetch_cache: true,
                 frame_observer: None,
+                #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
+                nvme_scalar: false,
             },
             |control| {
                 assert!(
@@ -1907,6 +1929,8 @@ mod tests {
                 pit_ioapic_source: parts.pit_ioapic_source.clone(),
                 stop_on_pit_write: false,
                 nvme: parts.nvme.clone(),
+                #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
+                nvme_scalar: false,
                 uart_irq_source: parts.uart_irq_source,
                 uart_ioapic_source: parts.uart_ioapic_source,
                 rdtsc_clock: parts.rdtsc_clock,

@@ -9,7 +9,7 @@ use crate::{
 
 use super::blob::{
     ACPI_RECLAIM_END, ACPI_REGION_BASE, ACPI_REGION_END, BUILD_CAPACITY, FACS_ADDRESS, absent,
-    build_segments_for_cpu_count,
+    build_segments_for_cpu_count_and_routes,
 };
 use super::manifest::device_type;
 
@@ -43,10 +43,24 @@ pub unsafe fn install(
             }
         }
     }
+    // The opt-in PCI functions (xHCI, NIC, audio) have no handoff entry: their BAR windows and
+    // INTA routes come from the ECAM scan of bus 0 (none without a present window). A present
+    // function the DSDT cannot describe refuses the tables, like a window the manifest refuses.
+    let scan = match crate::pci::ecam_window(handoff) {
+        // SAFETY: the handoff describes the ECAM window of bus 0, identity-mapped as MMIO.
+        Ok(Some(base)) => crate::pci::intx_routes(&unsafe { crate::pci::Ecam::new(base) }),
+        _ => Ok(crate::pci::NO_INTX_ROUTES),
+    };
+    let Ok((routes, route_count)) = scan else {
+        return Status::LOAD_ERROR;
+    };
     let mut blob = [0; BUILD_CAPACITY];
-    let Ok(segments) =
-        build_segments_for_cpu_count::<false>(&entries[..count], handoff.cpu_count(), &mut blob)
-    else {
+    let Ok(segments) = build_segments_for_cpu_count_and_routes::<false>(
+        &entries[..count],
+        &routes[..route_count],
+        handoff.cpu_count(),
+        &mut blob,
+    ) else {
         return Status::LOAD_ERROR;
     };
     let payload = &blob[segments.payload..segments.facs];

@@ -64,6 +64,27 @@ fn byte_range(sectors: u64, lba: u64, buffer_len: usize) -> Result<(usize, usize
     Ok((start, start + buffer_len))
 }
 
+/// Immutable, owned bytes supplied by the machine owner for a tools namespace.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ReadOnlyBytes(pub std::sync::Arc<[u8]>);
+
+impl NvmeBackend for ReadOnlyBytes {
+    fn sector_count(&self) -> u64 {
+        (self.0.len() / SECTOR_BYTES) as u64
+    }
+    fn read_sectors(&mut self, lba: u64, buffer: &mut [u8]) -> Result<(), BackendError> {
+        let (start, end) = byte_range(self.sector_count(), lba, buffer.len())?;
+        buffer.copy_from_slice(&self.0[start..end]);
+        Ok(())
+    }
+    fn write_sectors(&mut self, _: u64, _: &[u8]) -> Result<(), BackendError> {
+        Err(BackendError::Io)
+    }
+    fn flush(&mut self) -> Result<(), BackendError> {
+        Ok(())
+    }
+}
+
 /// A namespace held in RAM: a zero-filled vector of fixed size.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InMemoryBackend {

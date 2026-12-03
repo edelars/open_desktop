@@ -1,0 +1,77 @@
+{
+  "task": "S11-61",
+  "started_at_utc": "2026-12-01T22:59:19.143806+00:00",
+  "old_runner_start_utc": "2026-12-01T22:59:19.149616+00:00",
+  "app_runner_start_utc": "2026-12-01T22:59:21.194335+00:00",
+  "old_exit": 0,
+  "app_exit": 0,
+  "old_json": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage11/s11-61-combined-2026-12-01-run3/ab/s11-61-soak-2026-12-01.json",
+  "app_json": "/Users/senya/projects/open_desktop/.claude/worktrees/stage11/docs/reports/data/stage11/s11-61-combined-2026-12-01-run3/app/s11-61-app-footprint-2026-12-01.json",
+  "failure": null,
+  "old_app_rss_exception_only": false,
+  "remaining_owned_processes": [],
+  "untracked_new_target_processes": [],
+  "old_other_criteria_pass": true,
+  "old_app_rss_criterion": {
+    "name": "рост RSS приложения не больше 10 % (порог — гипотеза)",
+    "result": "выполнено",
+    "detail": "98368 -> 27808 KiB, -71.73 %"
+  },
+  "old_json_verdict_preserved": true,
+  "app_passed": true,
+  "app_checks": [
+    {
+      "name": "app and permanent VMHost stayed alive through warm-up and full score",
+      "passed": true
+    },
+    {
+      "name": "visible accepted-frame machine window",
+      "passed": true
+    },
+    {
+      "name": "NSApp active with selected machine key window",
+      "passed": true
+    },
+    {
+      "name": "simulation covered sleep/wake/screens/memory/low-space",
+      "passed": true
+    },
+    {
+      "name": "simulated sleep paused with systemSleep and paired wake resumed running",
+      "passed": true
+    },
+    {
+      "name": "low-space pause restored and explicitly resumed",
+      "passed": true
+    },
+    {
+      "name": "STOP returned exit 0 and VMHost reaped",
+      "passed": true
+    },
+    {
+      "name": "no app/VMHost/helper orphan in dedicated process group",
+      "passed": true
+    },
+    {
+      "name": "no app error/unrecognized stderr or machine notice",
+      "passed": true
+    },
+    {
+      "name": "no real user library directories created",
+      "passed": true
+    },
+    {
+      "name": "all process samples have UID normal/Nice -5 and identity brackets",
+      "passed": true
+    },
+    {
+      "name": "application phys_footprint threshold",
+      "passed": true
+    },
+    {
+      "name": "permanent app-owned VMHost phys_footprint threshold",
+      "passed": true
+    }
+  ],
+  "composite_passed": true
+}

@@ -62,6 +62,8 @@ public enum ClientIssue: CaseIterable, Equatable {
     case protocolViolation
     /// Request IDs are used up (section 5): a new process is needed.
     case requestIDsExhausted
+    /// The creation helper did not answer or exit within the local wizard deadline.
+    case creationTimeout
     /// An error of the client itself (`io`, `invalidArgument`): a defect of the application, not of the machine.
     case internalFailure
 
@@ -86,6 +88,7 @@ public enum LibraryIssue: CaseIterable, Equatable {
     case entryLimitReached
     case indexTooLarge
     case entryNotFound
+    case unresolvedBookmarkFiles
     case indexWriteFailed
     case indexNotSaved
     case indexCorrupt
@@ -116,6 +119,7 @@ public enum LibraryIssue: CaseIterable, Equatable {
         case .limitReached: self = .entryLimitReached
         case .indexTooLarge: self = .indexTooLarge
         case .notFound: self = .entryNotFound
+        case .unresolvedBookmarkFiles: self = .unresolvedBookmarkFiles
         case .io: self = .indexWriteFailed
         }
     }
@@ -183,6 +187,7 @@ extension ControlV2ErrorCode {
         case .requestIDStale: return "request_id_stale"
         case .ioError: return "io_error"
         case .hostFailure: return "host_failure"
+        case .shutdownRefused: return "shutdown_refused"
         }
     }
 }
@@ -356,6 +361,11 @@ public enum ErrorCatalog {
             return make("Сбой процесса машины",
                         "Процесс машины не может установить состояние ресурсов машины и завершается. Это не ошибка гостевой системы.",
                         "Перезапустите приложение и проверьте машину перед следующим запуском; сохраните подробности для отчёта.", .critical)
+        case .shutdownRefused:
+            return make("Гостевая система отказалась завершать работу",
+                        "Агент в гостевой системе не начал завершение: у него нет прав, завершение через агента выключено или система вернула ошибку. Машина продолжает работать.",
+                        "Завершите работу изнутри гостевой системы или остановите машину принудительно: несохранённые данные гостевой системы при этом могут быть потеряны.",
+                        .warning)
         }
     }
 
@@ -452,6 +462,10 @@ public enum ErrorCatalog {
             return make("request_ids_exhausted", "Исчерпан счётчик запросов",
                         "К этому процессу машины отправлено максимально возможное число запросов.",
                         "Остановите машину и запустите её заново.", .warning)
+        case .creationTimeout:
+            return make("creation_timeout", "Процесс создания машины не ответил вовремя",
+                        "Приложение прекратило ожидание; состояние файлов машины может быть неизвестно.",
+                        "Проверьте состояние процесса и файлов машины перед следующими действиями.", .error)
         case .internalFailure:
             return make("internal", "Внутренняя ошибка приложения",
                         "Приложение не смогло выполнить обмен с процессом машины. Это не ошибка гостевой системы.",
@@ -486,6 +500,10 @@ public enum ErrorCatalog {
             return make("entry_not_found", "Записи нет в списке",
                         "Этой машины уже нет в списке; менять ничего не нужно.",
                         "Обновите список.", .info)
+        case .unresolvedBookmarkFiles:
+            return make("unresolved_bookmark_files", "Не удалось подтвердить каталог машины",
+                        "Файлы не удалены: сохранённая ссылка на каталог больше не разрешается.",
+                        "Чтобы убрать запись из списка, отключите удаление файлов с диска.", .warning, details: false)
         case .indexWriteFailed:
             return make("index_write_failed", "Не удалось записать список машин",
                         "Файл списка машин не записан. Каталоги машин не затронуты.",

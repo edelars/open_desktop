@@ -413,12 +413,12 @@ unchanged (see the S4-27i5 section). See the
 
 ## Канал агента: COM2 и `UartPortSpec` (S11-21, S4-24f)
 
-Предложено ADR-0007 (ждёт подтверждения владельца). Полный контракт: [AGENT_CHANNEL_DEVICE.md](AGENT_CHANNEL_DEVICE.md), host ABI — [AGENT_HOST_ABI_V1.md](AGENT_HOST_ABI_V1.md).
+ADR-0007 принято после независимого review; владелец подтвердил COM2 2026-11-28. Полный контракт: [AGENT_CHANNEL_DEVICE.md](AGENT_CHANNEL_DEVICE.md), host ABI — [AGENT_HOST_ABI_V1.md](AGENT_HOST_ABI_V1.md).
 
 - **S4-24f, размещение UART.** `UartPortSpec { base_port, irq_line }` задаёт, где стоит UART: `COM1` = `0x3F8`, IRQ4; `COM2` = `0x2F8`, IRQ3. Регистровая модель не менялась и от порта не зависит; `Uart16550PollingTx::new` и `new_with_handle` по-прежнему строят COM1, `new_with_handle_at(spec)` — другое размещение. `UartPicIrqSource` берёт вход ведущего 8259 из spec handle (COM1 — IR4, как раньше); `UartIoapicIrqSource` ведёт COM1 на INTIN4 и, при `new_with_com2`, COM2 на INTIN3 (вход `COM2_PIN` в `apic_pair` с правилами INTIN4: active high, фронт или уровень, Remote IRR и повтор по EOI).
 - **Канал агента.** `AgentChannel` оборачивает UART COM2 (профиль 16450, без FIFO) ограниченной очередью host → гость (питает `inject_received_byte`) и ограниченной очередью гость → host (питается из пути THR); по 65 536 байт (гипотеза до замера). Байт, не влезший в очередь, теряется и учитывается (`rx_overflow_bytes`, `tx_overflow_bytes`). Байты движутся по `AgentChannel::pump`, который Linux-цикл и цикл прошивки `firmware_board` вызывают вместе с COM1, а `holding_occupied` канала входит в предикат остановки кванта; многопоточные циклы `host_parallel` его не вызывают: `thread_parts` отказывает (`Config`) плате с каналом; поддержка — отдельная задача.
-- **Плата.** `FirmwareBoardConfig::agent_channel` (по умолчанию `false`) привязывает устройство к `0x2F8..0x300` и снимает `AbsentPortRegion::Uart2` с Linux-профиля. COM3 и COM4 остаются absent (Linux-профиль) или ловушками. Handoff и манифест ACPI не меняются; IRQ3 идёт в IOAPIC INTIN3, когда включён `enable_uart_ioapic_irq4`.
-- **Не сделано.** Запись COM2 в манифесте платы (handoff, DSDT; ISSUE-659); IRQ3 через 8259 на плате; pump в `host_parallel`. См. раздел 9 спецификации устройства.
+- **Плата.** `FirmwareBoardConfig::agent_channel` (по умолчанию `false`) привязывает устройство к `0x2F8..0x300` и снимает `AbsentPortRegion::Uart2` с Linux-профиля. COM3 и COM4 остаются absent (Linux-профиль) или ловушками. При `agent_channel` COM2 публикуется как handoff v1.19+ type 11 и как второй DSDT serial resource; без opt-in сохраняется прежняя COM1-only плата. IRQ3 идёт в IOAPIC INTIN3, когда включён `enable_uart_ioapic_irq4`. Это не заявляет полную serial compatibility Windows/Linux.
+- **Не сделано.** IRQ3 через 8259 на плате; pump в `host_parallel`; CPU PIO end-to-end probe и guest serial-driver compatibility проверяются отдельно (S11-23/S11-27/28). Handoff/DSDT — ISSUE-659, срез S11-21 реализован, независимый review и system regressions ожидаются. См. раздел 9 спецификации устройства.
 
 ## Display device (S10-03)
 
@@ -496,18 +496,21 @@ unchanged (see the S4-27i5 section). See the
 
 Нормативно: [DISPLAY_DEVICE.md](DISPLAY_DEVICE.md), раздел 14, и
 [DISPLAY_DRIVER_V1.md](../../protocols/guest/DISPLAY_DRIVER_V1.md). Здесь записаны
-только границы, реализованные в `crates/od-machine/src/display_device.rs`. Код
-написан и ожидает ревью.
+только границы, реализованные в `crates/od-machine/src/display_device.rs`.
+Targeted gates и независимое ревью прошли 2026-11-27; задача S10-13 принята.
 
-- **Ревизия.** `VERSION = 2`, `CAPS = 0x3` на момент S10-13 (бит 0 `MODE_LIST`,
-  бит 1 `EVENTS`; биты 2–3 без своих блоков равны `0`). С блоком курсора
-  (раздел «Display device, cursor (S10-14)» ниже) `CAPS = 0x7`, в конфигурации с двумя
-  экранами (раздел «Display device, second screen (S10-15)» ниже) `CAPS = 0xF`. Один тип `DisplayDevice` обслуживает
+- **Ревизия.** `VERSION = 2`; базовая конфигурация S10-13 имела `CAPS = 0x3`
+  (бит 0 `MODE_LIST`, бит 1 `EVENTS`). Cursor-enabled конфигурация одного экрана
+  имеет `CAPS = 0x7`, двухэкранная — `CAPS = 0xF`; эти опциональные расширения
+  описаны в разделах «Display device, cursor (S10-14)» и «Display device, second
+  screen (S10-15)» ниже и имеют отдельные открытые критерии приёмки. Один тип `DisplayDevice` обслуживает
   гостей обеих ревизий: регистры ревизии 1, их значения, порядок проверок,
   счётчики, backend-ошибки и host API раздела «Display device (S10-03)» не
   изменены; меняются только значения `VERSION` и `CAPS`. Новые регистры
-  занимают бывший резерв `0x100–0x1FC` и `0x400–0x7FC`; `0x200–0x3FC`, `IRQ_*` и
-  остальной резерв читаются как `0`, запись игнорируется.
+  занимают бывший резерв `0x100–0x1FC` и `0x400–0x7FC`; блоки `0x200–0x3FC`
+  используются опциональными функциями при соответствующих битах `CAPS`, а
+  когда эти функции выключены, остаются резервом; `IRQ_*` и прочий резерв
+  читаются как `0`, запись игнорируется.
 - **Регистры.** 17 именованных (`DRIVER_PROTOCOLS`, `DRIVER_PROTOCOL`,
   `EVENT_STATUS`, `MODE_COUNT`, `EVENT_PENDING`, `EVENT_CAPACITY`, `EVENT_POP`,
   `EVENT_SEQ_LO/HI`, `EVENT_TYPE`, `EVENT_ARG0..3`, `RESPONSE_SEQ_LO/HI`,
@@ -544,11 +547,11 @@ unchanged (see the S4-27i5 section). See the
   `DRIVER_PROTOCOL <- 0` (открытый запрос → `Cancelled`), обнуляет
   `RESPONSE_SEQ_*` и `EVENT_STATUS`; `next_event_seq` и последний запрос
   сохраняются.
-- **Не реализовано.** Прерывания, snapshot,
-  путь запроса UI → VMHost → C ABI `od-host` (ABI в этом срезе не менялся;
-  DISPLAY_DEVICE.md, 14.15.1), драйверы. Гостевой CPU-путь по-прежнему не имеет
-  dword MMIO-записи (13.1), поэтому гостевой код не проверен: события и ответы
-  проверены записями и чтениями через `MachineBus`.
+- **Не реализовано в S10-13.** Прерывания, snapshot, путь запроса UI → VMHost →
+  C ABI `od-host` (ABI в этом срезе не менялся; DISPLAY_DEVICE.md, 14.15.1),
+  гостевые display-драйверы. Блокер dword MMIO §13.1 снят S10-08 для firmware-board
+  CPU-пути. Сам протокол событий/ответов S10-13 всё ещё проверен через
+  `MachineBus`, а не гостевым display-driver кодом.
 - **Проверено.** Unit-тесты `display_device.rs` и интеграционные
   `tests/display_device.rs`: значения после reset регистров 14.5, неизменность
   при записи в RO и резерв, проба ревизии 1, таблица режимов (побайтное сравнение образа, собранного из dword-чтений; каждая
@@ -562,7 +565,7 @@ unchanged (see the S4-27i5 section). See the
 
 Нормативно: [DISPLAY_DEVICE.md](DISPLAY_DEVICE.md), раздел 15. Здесь записаны
 только границы, реализованные в `crates/od-machine/src/display_device.rs`. Код
-устройства написан и ожидает ревью. Display host ABI ([DISPLAY_HOST_ABI_V1.md](DISPLAY_HOST_ABI_V1.md),
+устройства прошёл review; путь ABI/VMHost/UI ожидает отдельного review. Display host ABI ([DISPLAY_HOST_ABI_V1.md](DISPLAY_HOST_ABI_V1.md),
 раздел 9), публикация в VMHost (frame transport v2) и наложение в UI реализованы в S10-14.
 
 - **Блок.** Опциональный блок ревизии 2 по `CAPS` биту 2: `CAPS = 0x7`,
@@ -630,7 +633,8 @@ display host ABI — [DISPLAY_HOST_ABI_V1.md](DISPLAY_HOST_ABI_V1.md), разд�
 последовательность драйвера — [DISPLAY_DRIVER_V1.md](../../protocols/guest/DISPLAY_DRIVER_V1.md),
 раздел 10a. Здесь записаны только границы, реализованные в
 `crates/od-machine/src/display_device.rs`, `physical_memory.rs` и `bus.rs`. Код
-написан и ожидает ревью.
+прошёл review; критерии S10-15 закрыты частично и задача остаётся открытой до
+сквозной проверки двух гостевых кадров.
 
 - **Конфигурация.** Число экранов задаёт конструктор при создании устройства и не
   меняется: `DisplayDevice::new_with_handle()` — один экран (`CAPS = 0x7`, блок
@@ -5065,7 +5069,11 @@ ECX = 0 и тем же числом исключений); журнал `#GP(0)`
 
 ## S11-32 — модель NIC, совместимая с Intel 82540EM (расширение API)
 
-Дата: 2026-11-22. Не меняет модель памяти, порядок замков и нормативный текст других разделов. `od-machine` отдаёт хосту PCI-функцию `00:06.0` (BAR0 `[0xFC02_0000, 0xFC04_0000)`, INTA на GSI 18): `NicDevice`, `NicHandle`, `NicPciFunction`, `NicConfig`, `NicCounters`, `NicServiceReport`. Хост подключает backend через `NicHandle::attach_backend(Box<dyn NetBackend>)` ([NETWORK.md](NETWORK.md) раздел 4) и обслуживает кольца вызовом `NicHandle::service` между квантами; цикл платы `FirmwareBoardConfig` делает это сам, когда задана опция `nic` (по умолчанию `None`, плата, handoff и хеш ACPI-манифеста байт в байт прежние). Линия прерывания — `IoApicHandle::set_nic_line` (GSI 18, level, active-low). Регистры, кольца, EEPROM, PHY, классы ошибок и границы: [NIC_DEVICE.md](NIC_DEVICE.md). `FirmwareMmio` получил поле `nic`, а таблица окон набора прошивки вычисляется из присутствующих устройств вместо статического массива из 64 вариантов.
+Дата: 2026-11-22. Не меняет модель памяти, порядок замков и нормативный текст других разделов. `od-machine` отдаёт хосту PCI-функцию `00:06.0` (BAR0 `[0xFC02_0000, 0xFC04_0000)`, INTA на GSI 18): `NicDevice`, `NicHandle`, `NicPciFunction`, `NicConfig`, `NicCounters`, `NicServiceReport`. Хост подключает backend через `NicHandle::attach_backend(Box<dyn NetBackend>)` ([NETWORK.md](NETWORK.md) раздел 4) и обслуживает кольца вызовом `NicHandle::service` между квантами; цикл платы `FirmwareBoardConfig` делает это сам, когда задана опция `nic` (по умолчанию `None`, плата, handoff и хеш ACPI-манифеста байт в байт прежние). Линия прерывания — `IoApicHandle::set_nic_line` (GSI 18, level, active-low); до гостя она доходит в Windows-варианте объединённого цикла платы из ROM с `linux_profile` (ISSUE-702, раздел S11-42 ниже). Регистры, кольца, EEPROM, PHY, классы ошибок и границы: [NIC_DEVICE.md](NIC_DEVICE.md). `FirmwareMmio` получил поле `nic`, а таблица окон набора прошивки вычисляется из присутствующих устройств вместо статического массива из 64 вариантов.
+
+## S11-42 — модель аудиоконтроллера, совместимого с Intel High Definition Audio (расширение API)
+
+Дата: 2026-11-26. Не меняет модель памяти, порядок замков и нормативный текст других разделов. `od-machine` отдаёт хосту trait `AudioSink` ([audio_sink.rs](../../crates/od-machine/src/audio_sink.rs): блок 480 кадров `[i16; 960]`, `write_block -> AudioWriteResult`, `flush`) и PCI-функцию `00:07.0` (`8086:2668`, класс `040300`, 64-битный BAR0 `[0xFC00_C000, 0xFC01_0000)`, INTA на GSI 19): `HdaDevice`, `HdaHandle`, `HdaPciFunction`, `HdaCounters`, `HdaServiceReport`. Хост подключает вывод через `HdaHandle::attach_sink(Box<dyn AudioSink>)`; кольца команд, поток и буфер позиций обслуживаются вызовом `HdaHandle::service` между квантами, позиция потока считается по виртуальным часам платы (`VirtualClockHandle`, переданным при создании). Цикл платы `FirmwareBoardConfig` делает это сам, когда задана opt-in опция `audio` (по умолчанию `false`; плата, handoff и хеш ACPI-манифеста байт в байт прежние). Линия прерывания — `IoApicHandle::set_audio_line` (GSI 19, level, active-low); вход подключается `IoApicHandle::connect_audio_line` только на плате с опцией (как `connect_com2_line`), без неё INTIN19 — обычный вход; источник прерываний устройства добавляет ближайшее событие потока в `next_deadline_ns` и ближайший конец IOC-буфера в `wake_ns`. `FirmwareMmio` получил поле `audio`. **Путь прерываний (ISSUE-702, 2026-11-26).** Опции `audio`, `nic` и `xhci` разрешены вместе с `linux_profile`; на плате из ROM Windows-вариант объединённого цикла (`run_firmware_unified_guest`) ставит цепочку `enable_pit_ioapic_irq` → `enable_uart_ioapic_irq4`, и источники HDA (GSI 19), NIC (18) и xHCI (17) в ней исполняются: линия каждого сэмплируется на границах и доставляется вектором через IOAPIC и Local APIC; срез кванта по `next_deadline_ns` (событие потока) и пробуждение из HLT по `wake_ns` (конец IOC-записи) есть только у HDA, у NIC и xHCI своего дедлайна нет. `load_linux_direct` такие конфигурации отвергает (`LinuxLoadError::Board(Config("the xHCI, NIC and audio functions need a firmware board (no Linux direct boot)"))`), `thread_parts` — тоже (`Config("thread_parts: the xHCI, NIC and audio functions are not serviced by the parallel loops")`), как и Linux-вариант объединённого цикла (`Config("run_firmware_unified (Linux) does not deliver the xHCI, NIC and audio INTx lines (8259 model)")`). Профиль прошивки (`run_boot`) прерываний не доставляет, там устройства по-прежнему опрашиваются; Linux-вариант объединённого цикла (8259) линии PCI до гостя не доводит (ISSUE-688) и поэтому такую плату отвергает. Прошивка описывает найденные в ECAM opt-in функции в `PCI0._CRS`/`_PRT` без изменения handoff ([AUDIO_DEVICE.md](AUDIO_DEVICE.md) §11.5). Регистры, кодек, поток, классы ошибок и границы: [AUDIO_DEVICE.md](AUDIO_DEVICE.md) §11.
 
 ## S7-32, срез S — набор CPL0 гостя единого цикла для статической диагностики
 

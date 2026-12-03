@@ -8,6 +8,10 @@ import XCTest
 
 final class ControlV2XCTests: XCTestCase {
     private func hex(_ bytes: [UInt8]) -> String { bytes.map { String(format: "%02x", $0) }.joined(separator: " ") }
+    private func le<T: FixedWidthInteger>(_ value: T) -> [UInt8] {
+        var value = value.littleEndian
+        return Swift.withUnsafeBytes(of: &value) { Array($0) }
+    }
 
     private func decodeAll(_ bytes: [UInt8], direction: ControlV2Direction = .towardHost) throws -> [ControlV2Frame] {
         var decoder = ControlV2Decoder(direction: direction)
@@ -72,6 +76,13 @@ final class ControlV2XCTests: XCTestCase {
         }
         XCTAssertNil(ControlV2Configure().validate())
         XCTAssertNil(ControlV2Configure(machineProfile: 4, displayScreens: 2).validate())
+        XCTAssertNil(ControlV2Configure(machineProfile: 8, displayScreens: 1).validate())
+        XCTAssertNil(ControlV2Configure(machineProfile: ControlV2Configure.stage10FirmwareOwnerTestProfile,
+                                        displayScreens: 1).validate())
+        let stage11Probe = ControlV2Configure(machineProfile: ControlV2Configure.stage11AgentProbeTestProfile,
+                                              displayScreens: 1)
+        XCTAssertTrue(code(stage11Probe)! == (.invalidConfig, 0), "profile 32 is closed by default")
+        XCTAssertNil(stage11Probe.validate(allowStage11AgentProbe: true), "profile 32 is allowed only by explicit VMHost opt-in")
         XCTAssertTrue(code(ControlV2Configure(machineProfile: 2))! == (.invalidConfig, 0))
         XCTAssertTrue(code(ControlV2Configure(memoryMiB: 255))! == (.invalidConfig, 4))
         XCTAssertTrue(code(ControlV2Configure(memoryMiB: 65_537))! == (.invalidConfig, 4))
@@ -79,6 +90,7 @@ final class ControlV2XCTests: XCTestCase {
         XCTAssertTrue(code(ControlV2Configure(vcpuCount: 2))! == (.invalidConfig, 8))
         XCTAssertTrue(code(ControlV2Configure(machineProfile: 1, displayScreens: 2))! == (.invalidConfig, 10))
         XCTAssertTrue(code(ControlV2Configure(machineProfile: 4, displayScreens: 1))! == (.invalidConfig, 10))
+        XCTAssertTrue(code(ControlV2Configure(machineProfile: 8, displayScreens: 2))! == (.invalidConfig, 10))
         XCTAssertTrue(code(ControlV2Configure(network: 2))! == (.invalidConfig, 12))
         XCTAssertTrue(code(ControlV2Configure(bootMedia: 2))! == (.invalidConfig, 15))
         // Disk slots: names are `invalid_name` at the offset of the name field, the rest `invalid_config`.
@@ -97,13 +109,33 @@ final class ControlV2XCTests: XCTestCase {
             XCTAssertTrue(code(ControlV2Configure(sharedFolders: [.init(guestName: Array(name.utf8))]))! == (.invalidConfig, 1048), name)
         }
         XCTAssertTrue(code(ControlV2Configure(sharedFolders: [.init(guestName: [0xc0, 0x80])]))! == (.invalidConfig, 1048))
+        for (left, right) in [("Data", "data"), ("é", "e\u{0301}"), ("Straße", "STRASSE"), ("Σ", "ς")] {
+            let duplicate = ControlV2Configure(sharedFolders: [
+                .init(guestName: Array(left.utf8)), .init(guestName: Array(right.utf8)),
+            ])
+            XCTAssertEqual(code(duplicate)?.0, .invalidConfig, "\(left) and \(right)")
+            XCTAssertEqual(code(duplicate)?.1, 1116, "the second slot reports its guest_name field offset")
+        }
+        let distinctGuestNames = ControlV2Configure(sharedFolders: [
+            .init(guestName: Array("I".utf8)), .init(guestName: Array("ı".utf8)),
+        ])
+        XCTAssertNil(distinctGuestNames.validate(), "default folding preserves dotless-i distinction")
+        XCTAssertEqual(distinctGuestNames.sharedFolders.map(\.guestName), [Array("I".utf8), Array("ı".utf8)])
+        let decomposed = ControlV2Configure(sharedFolders: [.init(guestName: Array("e\u{0301}".utf8))])
+        XCTAssertNil(decomposed.validate())
+        XCTAssertEqual(try ControlV2Configure.parse(decomposed.encoded()).sharedFolders[0].guestName, Array("e\u{0301}".utf8),
+                       "wire bytes are not normalized")
         // The error of the field with the smaller offset wins.
         XCTAssertTrue(code(ControlV2Configure(memoryMiB: 1, disks: [.init(name: Array("a/b".utf8))]))! == (.invalidConfig, 4))
     }
 
     func testDecoderHandlesPartialReadsByteByByte() throws {
+        var oversizedClipboard: [UInt8] = []
+        oversizedClipboard.append(contentsOf: le(UInt32(1)))
+        oversizedClipboard.append(contentsOf: le(UInt32(65_512)))
+        oversizedClipboard.append(contentsOf: [UInt8](repeating: 7, count: 65_512))
         let frames = [ControlV2Frame(kind: .hello, requestID: 0), ControlV2Frame(request: .pause(reason: 1), requestID: 1),
-                      ControlV2Frame(request: .setClipboard(Array(repeating: 7, count: 65_520)), requestID: 2)]
+                      ControlV2Frame(kind: .setClipboard, requestID: 2, payload: oversizedClipboard)]
         var decoder = ControlV2Decoder()
         var seen: [ControlV2Frame] = []
         for byte in frames.flatMap({ $0.encoded() }) {
@@ -126,7 +158,7 @@ final class ControlV2XCTests: XCTestCase {
             (header(magic: Array("ODFT".utf8), kind: 11, length: 0), .badMagic),
             (header(version: 1, kind: 11, length: 0), .badVersion(1)),
             (header(version: 3, kind: 11, length: 0), .badVersion(3)),
-            (header(kind: 13, length: 0), .unknownKind(13)),
+            (header(kind: 14, length: 0), .unknownKind(14)),
             (header(kind: 64, length: 12), .wrongDirection(64)),
             (header(kind: 11, length: 1), .badPayloadLength(kind: 11, length: 1)),
             (header(kind: 3, length: 1587), .badPayloadLength(kind: 3, length: 1587)),
@@ -149,6 +181,40 @@ final class ControlV2XCTests: XCTestCase {
         truncated.append(Array(ControlV2Frame(kind: .query, requestID: 1).encoded().prefix(10)))
         XCTAssertNil(try truncated.nextFrame())
         XCTAssertThrowsError(try truncated.endOfStream()) { XCTAssertEqual($0 as? ControlV2FatalError, .truncated) }
+    }
+
+    func testFileTransferExtensionWireValidation() throws {
+        var attach = ControlV2Attach(role: .dropFile)
+        XCTAssertEqual(try ControlV2Attach.parse(attach.encoded()), attach)
+        attach.fileStatusEvents = true
+        XCTAssertEqual(try ControlV2Attach.parse(attach.encoded()), attach)
+        var bad = attach.encoded(); bad[4] = 2
+        XCTAssertThrowsError(try ControlV2Attach.parse(bad))
+        bad = ControlV2Attach(role: .bootMedia).encoded(); bad[4] = 1
+        XCTAssertThrowsError(try ControlV2Attach.parse(bad))
+        let cancel = ControlV2Frame(request: .cancelFileTransfer(attachID: 9), requestID: 10)
+        XCTAssertEqual(try ControlV2Request.parse(cancel), .cancelFileTransfer(attachID: 9))
+        let status = ControlV2FileTransferStatus(attachID: 9, status: 16, completed: 5, total: 5, name: "a.txt")
+        let frame = ControlV2Frame(response: .fileTransferStatus(status), requestID: 0)
+        XCTAssertEqual(frame.payload.count, 33)
+        XCTAssertEqual(try ControlV2Response.parse(frame), .fileTransferStatus(status))
+        XCTAssertThrowsError(try ControlV2Response.parse(ControlV2Frame(response: .fileTransferStatus(status), requestID: 1)))
+        var badStatus = status; badStatus.name = "../unsafe"
+        XCTAssertThrowsError(try ControlV2Response.parse(ControlV2Frame(response: .fileTransferStatus(badStatus), requestID: 0)))
+        badStatus = status; badStatus.guestStatus = 1
+        XCTAssertThrowsError(try ControlV2Response.parse(ControlV2Frame(response: .fileTransferStatus(badStatus), requestID: 0)))
+        let malformed = [
+            ControlV2FileTransferStatus(attachID: 9, status: 2, total: 16 * 1024 * 1024 + 1),
+            ControlV2FileTransferStatus(attachID: 9, status: 1, total: 1),
+            ControlV2FileTransferStatus(attachID: 9, status: 17, total: 1),
+            ControlV2FileTransferStatus(attachID: 9, status: 3, completed: 1, total: 2),
+            ControlV2FileTransferStatus(attachID: 9, status: 16, completed: 1, total: 2, name: "x"),
+            ControlV2FileTransferStatus(attachID: 9, status: 18),
+            ControlV2FileTransferStatus(attachID: 9, status: 19),
+        ]
+        for value in malformed {
+            XCTAssertThrowsError(try ControlV2Response.parse(ControlV2Frame(response: .fileTransferStatus(value), requestID: 0)))
+        }
     }
 
     private func openDevNull() -> Int32 { Darwin.open("/dev/null", O_RDONLY) }
@@ -193,7 +259,7 @@ final class ControlV2XCTests: XCTestCase {
             .hello, .configure(ControlV2Configure()), .attachResource(ControlV2Attach(role: .disk, index: 3)),
             .prepareDisk(ControlV2PrepareDisk(capacityBytes: 1 << 30, name: Array("d.img".utf8))),
             .start(operationID: 0), .pause(reason: 2), .resume(reason: 3), .stop(operationID: 9), .shutdown(operationID: 0),
-            .query, .setClipboard([1, 2, 3]), .reservedStage9(.checkpoint),
+            .query, .setClipboard(ControlV2Clipboard(generation: 1, text: [1, 2, 3])), .reservedStage9(.checkpoint),
         ]
         for (index, request) in requests.enumerated() {
             let frame = ControlV2Frame(request: request, requestID: UInt32(index))
@@ -244,6 +310,11 @@ final class ControlV2XCTests: XCTestCase {
         // READY with another profile and a non-zero reserved are violations.
         XCTAssertThrowsError(try ControlV2Response.parse(ControlV2Frame(kind: .ready, requestID: 0, payload: [3, 0, 0, 0, 0, 0, 0, 0])))
         XCTAssertThrowsError(try ControlV2Response.parse(ControlV2Frame(kind: .ready, requestID: 0, payload: [2, 0, 0, 0, 1, 0, 0, 0])))
+
+        let capabilities = ControlV2Frame(response: .agentCapabilities(0x09), requestID: 0)
+        XCTAssertEqual(try ControlV2Response.parse(capabilities), .agentCapabilities(0x09))
+        XCTAssertThrowsError(try ControlV2Response.parse(
+            ControlV2Frame(kind: .agentCapabilities, requestID: 0, payload: [1, 0, 0, 0, 1, 0, 0, 0])))
     }
 
     /// A frame made by hand with a payload of the wrong length is an error of `parse`, not a trap; an unknown ACK code is an error.
