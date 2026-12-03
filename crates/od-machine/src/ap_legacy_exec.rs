@@ -918,10 +918,38 @@ mod tests {
     }
 
     fn windows_smp_board() -> LoadedFirmwareBoard {
+        windows_smp_board_from(board())
+    }
+
+    fn windows_smp_pci_nvme_board() -> LoadedFirmwareBoard {
+        let config = FirmwareBoardConfig {
+            nvme: vec![crate::nvme::NvmeConfig::default()],
+            nvme_pci: true,
+            pci_ecam: true,
+            acpi_pm: true,
+            acpi_tables: true,
+            linux_profile: true,
+            vcpu_count: 2,
+            ..FirmwareBoardConfig::default()
+        };
+        let mut board = crate::firmware_board::assemble_board(&config, PciEcam::new(), None, None)
+            .unwrap()
+            .into_linux_board(BSP_PML4, 0x1000)
+            .unwrap();
+        board.enable_clock_owner().unwrap();
+        for (at, bytes) in trampoline(CELLS_AT as u32) {
+            fixture::patch(&mut board, at, &bytes);
+        }
+        let mut board = windows_smp_board_from(board);
+        assert!(board.enable_pit_ioapic_irq());
+        assert!(board.enable_uart_ioapic_irq4());
+        board
+    }
+
+    fn windows_smp_board_from(mut board: LoadedFirmwareBoard) -> LoadedFirmwareBoard {
         const IDT_AP: u64 = 0xE000;
         const PD_L: u64 = 0xC000;
         const PT_L: u64 = 0xD000;
-        let mut board = board();
         board.set_cpuid_profile(CpuidProfile::OdX8664V2Windows);
         board.bus_mut().enable_apic_mmio_windows();
         fixture::system(&mut board, true);
@@ -1419,6 +1447,8 @@ mod tests {
             &quantum,
             None,
             ThreadRunOptions {
+                // Match `run_windows_parallel`: this still polls the real board source, one scoped
+                // source operation at a time, while leaving the source lock free across the quantum.
                 source_free: true,
                 windows: true,
                 nmi_paging: NmiPaging::Board,
@@ -1495,6 +1525,113 @@ mod tests {
             "AP must execute native Turbo"
         );
         assert!(observed[1].lock().unwrap().smp.irq.irqs_delivered >= 1);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn windows_parallel_nvme_unknown_source_batches_bsp_turbo_and_delivers_peer_ipi() {
+        use crate::firmware_board::windows_quantum::{
+            WindowsParallelObservation, WindowsShared, run_windows_vcpu_quantum,
+        };
+        use crate::parallel_run::{
+            NmiPaging, ParallelConfig, ParallelFinish, ThreadRunOptions, run_threads_rooted,
+        };
+        use std::sync::Mutex;
+        use std::time::Duration;
+
+        const ITERATIONS: u32 = 20_000;
+        const WAKE_AFTER: u32 = 1_000;
+        const WAIT: Duration = Duration::from_secs(10);
+        // The PCI NVMe controller stays idle: this covers its unstable composite polling path and
+        // peer-IPI accuracy, not NVMe doorbell or completion behavior.
+        let mut board = windows_smp_pci_nvme_board();
+
+        let mut bsp = fixture::enable_lapic();
+        bsp.push(0xFA); // cli while starting the AP
+        bsp.extend(fixture::mov_eax(1 << 24));
+        bsp.extend(fixture::imm(&[0x89, 0x83], 0x310));
+        bsp.extend(fixture::mov_eax(INIT_ASSERT));
+        bsp.extend(fixture::store_eax(0x300));
+        bsp.extend(fixture::mov_eax(sipi(SIPI_VECTOR)));
+        bsp.extend(fixture::store_eax(0x300));
+        bsp.push(0xFB); // sti before the bounded native loop
+        bsp.extend(lock_add_loop(fixture::DATA, ITERATIONS));
+        bsp.extend(fixture::HLT_LOOP);
+        fixture::patch(&mut board, fixture::CODE_0, &bsp);
+
+        let mut ap = fixture::enable_lapic();
+        ap.extend(fixture::mov_ebx(fixture::DATA as u32));
+        ap.extend(fixture::imm(&[0x81, 0x3B], WAKE_AFTER)); // cmp dword ptr [ebx], WAKE_AFTER
+        ap.extend([0x72, 0xF8]); // jb back to the compare
+        ap.extend(fixture::mov_ebx(LOCAL_APIC_MMIO_BASE as u32));
+        ap.extend(fixture::send_ipi_from_ebx(fixture::TO_BSP, 0));
+        ap.extend(fixture::HLT_LOOP);
+        fixture::patch(&mut board, LONG_AT, &ap);
+        let mut handler = fixture::count_and_eoi(fixture::COUNTER_0);
+        handler.extend([0x48, 0xCF]); // iretq; this test sends no reply IPI
+        fixture::patch(&mut board, fixture::HANDLER_0, &handler);
+
+        board.set_execution_mode(crate::ExecutionMode::Parallel);
+        let arenas = crate::turbo::test_arena_parts(2).expect("two MAP_JIT parts");
+        assert!(board.enable_turbo_parts_with_order(arenas, crate::turbo::MemoryOrder::Tso));
+        let shared = WindowsShared::interleaved(board.efer(), 2);
+        let observed: Vec<_> = (0..2)
+            .map(|_| Mutex::new(WindowsParallelObservation::default()))
+            .collect();
+        let quantum = |call: crate::parallel_run::QuantumCall<'_, '_>| {
+            let mut local = observed[call.cpu].lock().unwrap();
+            let WindowsParallelObservation { cpl3_retired, smp } = &mut *local;
+            run_windows_vcpu_quantum(call, &shared, cpl3_retired, None, smp)
+        };
+        let (report, finished) = run_threads_rooted(
+            &mut board,
+            ParallelConfig {
+                quantum: 100_000_000,
+                budget: 1_000_000_000,
+                ..ParallelConfig::default()
+            },
+            &quantum,
+            None,
+            ThreadRunOptions {
+                source_free: true,
+                windows: true,
+                nmi_paging: NmiPaging::Board,
+                discard_startup_port_ticks: true,
+                fetch_cache: true,
+                frame_observer: None,
+                #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
+                nvme_scalar: false,
+            },
+            |control| control.wait_finished(WAIT),
+        )
+        .unwrap();
+
+        assert!(finished, "parallel run did not finish");
+        assert_eq!(report.finished, ParallelFinish::AllIdle);
+        assert_eq!((report.threads_started, report.threads_exited), (2, 2));
+        assert_eq!(report.cpus[1].first_sipi_vector, Some(SIPI_VECTOR));
+        assert_eq!(fixture::dword(&mut board, fixture::DATA), ITERATIONS);
+        assert_eq!(fixture::dword(&mut board, fixture::COUNTER_0), 1);
+        assert!(observed[0].lock().unwrap().smp.irq.irqs_delivered >= 1);
+        assert_eq!(
+            board
+                .local_apic_of(0)
+                .unwrap()
+                .vector_state(fixture::TO_BSP),
+            (false, false)
+        );
+        assert_eq!(board.vcpu(0).unwrap().activity(), CpuActivity::Halted);
+        assert_eq!(board.vcpu(1).unwrap().activity(), CpuActivity::Halted);
+
+        let engine = board.turbo_engine_for(0).unwrap();
+        assert_eq!(engine.memory_order(), crate::turbo::MemoryOrder::Tso);
+        assert!(engine.stats.compiled_blocks > 0);
+        assert!(engine.stats.retired >= u64::from(ITERATIONS) * 3);
+        assert!(
+            engine.stats.retired > engine.stats.runs,
+            "the BSP's bounded native loop must retire more instructions than Turbo runs: {:#?}",
+            engine.stats
+        );
     }
 
     #[test]

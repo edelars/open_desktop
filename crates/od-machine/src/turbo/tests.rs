@@ -968,6 +968,7 @@ fn run_turbo(machine: &mut Machine, engine: &mut TurboEngine, budget: u64) -> Pa
                 ),
                 super::TurboHook {
                     engine,
+                    exact_irq_poll: false,
                     tick: None,
                     fast_quantum: if fast_quantum { Some(&mut fast) } else { None },
                     native_stop: None,

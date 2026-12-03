@@ -4966,6 +4966,7 @@ impl LoadedFirmwareBoard {
                             engine: board.turbo[BOOT_VCPU_INDEX]
                                 .as_deref_mut()
                                 .expect("turbo engine"),
+                            exact_irq_poll: false,
                             native_stop: None,
                             kick_peer: None,
                             tick: rdtsc_tick.as_deref(),

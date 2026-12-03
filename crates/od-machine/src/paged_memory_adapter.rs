@@ -3203,6 +3203,9 @@ fn run_cpl0_set_loop_impl<
     let mut delivered_exceptions = 0u64;
     let mut delivered_page_faults = 0u64;
     let mut delivered_general_protection_faults = 0u64;
+    // Exact Turbo polling already evaluated these checks at the current guest boundary.
+    let mut exact_stop_result: Option<bool> = None;
+    let mut exact_irq_prepolled = false;
     // Deliveries since the last retired instruction (see `MAX_DELIVERIES_WITHOUT_RETIREMENT`).
     let (mut local_faults, yield_after_delivery) = match &exception_delivery {
         ExceptionDeliveryMode::HostStep(faults) => (*faults, true),
@@ -3233,7 +3236,7 @@ fn run_cpl0_set_loop_impl<
             Some(paging.cr0()),
             "the walker snapshot holds the CR0 of the boundary"
         );
-        let stopped = stop() || parallel_boundary.get();
+        let stopped = exact_stop_result.take().unwrap_or_else(&mut stop) || parallel_boundary.get();
         if stopped || (stop_after_mmio && mmio_written) {
             // The turbo engine: a quantum ended by the RDTSC tick alone goes on here, after
             // the board did what it does between two such quanta.
@@ -3311,7 +3314,9 @@ fn run_cpl0_set_loop_impl<
         } else {
             context
         };
-        if let Some(hook) = irq.as_mut() {
+        if exact_irq_prepolled {
+            exact_irq_prepolled = false;
+        } else if let Some(hook) = irq.as_mut() {
             let outcome = deliver_pending_irq(
                 hook,
                 state,
@@ -3457,6 +3462,16 @@ fn run_cpl0_set_loop_impl<
                     .flatten()
                     .is_some_and(|polled| polled.vector.is_some())
                     && state.rflags & RFLAGS_IF == 0;
+                let exact_irq_poll = hook.exact_irq_poll
+                    && !known
+                    && !in_shadow
+                    && !cpl3
+                    && !cpuid_boundary
+                    && !wants_boundary
+                    && checkpoints.is_none()
+                    && execution_observations.is_none()
+                    && on_syscall.is_none()
+                    && irq.is_some();
                 // SAFETY (the transmutes): lifetimes only; every pointer is used by `run` alone,
                 // while the loop does nothing else with what it points at.
                 let rdtsc_ptr = rdtsc.as_deref_mut().map(|source| unsafe {
@@ -3549,7 +3564,7 @@ fn run_cpl0_set_loop_impl<
                 // retired instruction of the set loop).
                 // With the source's answer not known yet (the first boundaries of a set call): one
                 // instruction too, the loop's next boundary asks the source.
-                let budget = if in_shadow || !known {
+                let budget = if in_shadow || (!known && !exact_irq_poll) {
                     1
                 } else {
                     instruction_budget - instructions_executed
@@ -3562,13 +3577,47 @@ fn run_cpl0_set_loop_impl<
                             .irq_observation_unknown_budget_one_if_clear += 1;
                     }
                 }
-                let outcome = hook.engine.run(
-                    &mut env,
-                    state,
-                    &mut current_rflags_defined,
-                    budget,
-                    masked && !in_shadow && known,
-                );
+                let outcome = if exact_irq_poll {
+                    let mut boundary = |state: &mut LongModeState| {
+                        let requested = stop();
+                        if requested {
+                            return crate::turbo::TurboBoundary::Stop { requested: true };
+                        }
+                        if parallel_boundary.get() {
+                            return crate::turbo::TurboBoundary::Stop { requested: false };
+                        }
+                        if stop_after_mmio && io.mmio_written() {
+                            return crate::turbo::TurboBoundary::End;
+                        }
+                        // Use the same raw capability already installed in `RunEnv`; reborrowing
+                        // `irq` here would alias the pointer native helpers use during this run.
+                        let polled = irq_ptr.and_then(|pointer| {
+                            // SAFETY: exact callbacks run between native entries, and the engine
+                            // uses this hook only through `RunEnv.irq` while no callback executes.
+                            unsafe { poll_pending_irq(&mut *pointer, state) }
+                        });
+                        match polled {
+                            Some(vector) => crate::turbo::TurboBoundary::Irq(vector),
+                            None => crate::turbo::TurboBoundary::Continue,
+                        }
+                    };
+                    hook.engine.run_with_boundary(
+                        &mut env,
+                        state,
+                        &mut current_rflags_defined,
+                        budget,
+                        masked && !in_shadow && known,
+                        Some(&mut boundary),
+                    )
+                } else {
+                    hook.engine.run(
+                        &mut env,
+                        state,
+                        &mut current_rflags_defined,
+                        budget,
+                        masked && !in_shadow && known,
+                    )
+                };
                 mmio_written |= io.mmio_written();
                 drop(io);
                 if in_shadow && outcome.retired == 1 {
@@ -3584,6 +3633,44 @@ fn run_cpl0_set_loop_impl<
                 }
                 if outcome.retired > 0 {
                     *deliveries_without_retirement = 0;
+                }
+                match outcome.boundary {
+                    Some(crate::turbo::TurboBoundary::Continue) => {
+                        exact_stop_result = Some(false);
+                        exact_irq_prepolled = true;
+                    }
+                    Some(crate::turbo::TurboBoundary::Stop { requested }) => {
+                        exact_stop_result = Some(requested);
+                        exact_irq_prepolled = false;
+                    }
+                    Some(crate::turbo::TurboBoundary::End) => {
+                        exact_stop_result = Some(false);
+                        exact_irq_prepolled = false;
+                    }
+                    Some(crate::turbo::TurboBoundary::Irq(vector)) => {
+                        let hook = irq.as_mut().expect("exact polling has an IRQ hook");
+                        match deliver_polled_irq(
+                            hook,
+                            vector,
+                            state,
+                            bus.ram(),
+                            &paging,
+                            context,
+                            &mut watch,
+                            cache,
+                            split_gate,
+                        ) {
+                            IrqBoundaryOutcome::Delivered => {
+                                if let Some(observations) = execution_observations.as_deref_mut() {
+                                    observations.note_nested_delivery();
+                                }
+                                continue;
+                            }
+                            IrqBoundaryOutcome::Failed(failure) => break failure,
+                            IrqBoundaryOutcome::None => unreachable!("captured IRQ is delivered"),
+                        }
+                    }
+                    None => {}
                 }
                 if matches!(
                     outcome.exit,

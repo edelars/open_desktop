@@ -806,6 +806,21 @@ pub(crate) enum TurboExit {
 pub(crate) struct TurboOutcome {
     pub retired: u64,
     pub exit: TurboExit,
+    /// The last boundary observed by an exact-poll run, if any.
+    pub boundary: Option<TurboBoundary>,
+}
+
+/// Result of the paged loop's checks at one exact guest boundary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TurboBoundary {
+    /// Stop/deadline checks passed and the IRQ poll found no deliverable vector.
+    Continue,
+    /// A stop or parallel deadline ended the batch. `requested` records the stop closure result.
+    Stop { requested: bool },
+    /// Another board condition ended the batch before the IRQ poll.
+    End,
+    /// A vector was polled and must be delivered after the engine materializes flags.
+    Irq(u8),
 }
 
 const TABLE_WATCH_MEMO_SIZE: usize = 4;
@@ -2508,11 +2523,26 @@ impl TurboEngine {
         budget: u64,
         masked: bool,
     ) -> TurboOutcome {
+        self.run_with_boundary(env, state, rflags_defined, budget, masked, None)
+    }
+
+    /// Run generated code while the caller polls an unstable IRQ source after each retired
+    /// instruction. Native execution remains one instruction per entry; only the engine setup is
+    /// shared across the batch.
+    pub(crate) fn run_with_boundary(
+        &mut self,
+        env: &mut RunEnv<'_>,
+        state: &mut LongModeState,
+        rflags_defined: &mut u64,
+        budget: u64,
+        masked: bool,
+        mut boundary: Option<&mut dyn FnMut(&mut LongModeState) -> TurboBoundary>,
+    ) -> TurboOutcome {
         // Keep revocation's active epoch scoped to generated execution. The paged set loop can
         // fall back to the interpreter for a split LOCK, whose gate waits for peers to become
         // quiet. Holding the epoch across that wait would prevent a peer from acknowledging a
         // code-watch revocation, creating a gate/revocation deadlock.
-        let _code_watch_epoch = env.ram.begin_code_watch_quantum(self.engine_index);
+        let mut code_watch_epoch = Some(env.ram.begin_code_watch_quantum(self.engine_index));
         self.stats.runs += 1;
         if let Some(profile) = self.profile.as_deref_mut() {
             profile
@@ -2549,6 +2579,17 @@ impl TurboEngine {
         self.ctx.seg_start = self.ctx.budget;
         self.ctx.run_retired = 0;
         self.ctx.masked = masked as u64;
+        let exact_segmenting = boundary.is_some() && budget > 0;
+        let exact_poll_budget = budget.min(i64::MAX as u64);
+        let mut segment_retired_base = 0;
+        let mut boundary_result = None;
+        if exact_segmenting {
+            // Keep native execution budget at one. The loop below polls between these entries
+            // while preserving all of the setup above and the engine's run-local state.
+            self.ctx.budget = 1;
+            self.ctx.seg_start = 1;
+            self.ctx.masked = 0;
+        }
         // S7-32: the SSE templates run where the general step would run the form: the FP member
         // is there and its gate is open (CR0.EM = 0, CR4.OSFXSR = 1, CR0.TS = 0; CR0 and CR4 do
         // not change inside a run: their writes are general steps; CR8 is written inside a run
@@ -2576,9 +2617,41 @@ impl TurboEngine {
         // the set and its cell live for the whole run, which runs on the loop's thread alone;
         // generated code only reads the byte (`ldrb`), `cr8_helper` writes it through the `Cell`.
         self.ctx.cr8 = env.cr8.map_or(0, |cell| cell as usize);
-        let mut exit;
+        let mut exit = TurboExit::Budget;
         // The engine had no code for the RIP (profile only).
         let mut no_code = false;
+        macro_rules! exact_poll_after_budget {
+            () => {{
+                if let Some(callback) = boundary.as_deref_mut() {
+                    let used = (self.ctx.seg_start - self.ctx.budget.max(0)) as u64;
+                    let retired = self.ctx.run_retired + used;
+                    if retired < exact_poll_budget {
+                        drop(code_watch_epoch.take());
+                        let observed = callback(state);
+                        code_watch_epoch =
+                            Some(env.ram.begin_code_watch_quantum(self.engine_index));
+                        boundary_result = Some(observed);
+                        exit = TurboExit::Budget;
+                        match observed {
+                            TurboBoundary::Continue => {
+                                self.ctx.run_retired += used;
+                                self.ctx.budget = 1;
+                                self.ctx.seg_start = 1;
+                                segment_retired_base = self.ctx.run_retired;
+                                Some(true)
+                            }
+                            TurboBoundary::Stop { .. }
+                            | TurboBoundary::End
+                            | TurboBoundary::Irq(_) => Some(false),
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }};
+        }
         loop {
             self.drain_code_watch(env.ram);
             if env
@@ -2589,8 +2662,14 @@ impl TurboEngine {
                 break;
             }
             if self.ctx.budget <= 0 {
-                exit = TurboExit::Budget;
-                break;
+                match exact_poll_after_budget!() {
+                    Some(true) => continue,
+                    Some(false) => break,
+                    None => {
+                        exit = TurboExit::Budget;
+                        break;
+                    }
+                }
             }
             let rip = state.rip;
             let code = if let Some(index) = self.lookup_index(rip) {
@@ -2621,22 +2700,35 @@ impl TurboEngine {
             // SAFETY: `entry` is the trampoline emitted by `emit_stubs`; it saves the callee-saved
             // registers, runs generated code that touches only `state`, the context and guest RAM
             // through the TLB, and returns through `exit_common`.
+            let retired_before_entry =
+                self.ctx.run_retired + (self.ctx.seg_start - self.ctx.budget.max(0)) as u64;
             let reason = unsafe {
                 let f: Entry = std::mem::transmute(self.entry);
                 f(state, &mut *self.ctx, code)
             };
+            let retired_after_entry =
+                self.ctx.run_retired + (self.ctx.seg_start - self.ctx.budget.max(0)) as u64;
+            if exact_segmenting && retired_after_entry > retired_before_entry {
+                boundary_result = None;
+            }
             match reason {
                 EXIT_LOOKUP => continue,
                 EXIT_BUDGET => {
                     if self.ctx.budget <= 0 {
-                        exit = TurboExit::Budget;
-                        break;
+                        match exact_poll_after_budget!() {
+                            Some(true) => continue,
+                            Some(false) => break,
+                            None => {
+                                exit = TurboExit::Budget;
+                                break;
+                            }
+                        }
                     }
                     let cached_single = if self.memory_order == MemoryOrder::Tso
                         && env.ram.execution_mode() == crate::ExecutionMode::Parallel
-                        && budget == 1
+                        && (budget == 1 || exact_segmenting)
                         && self.ctx.budget == 1
-                        && self.ctx.run_retired == 0
+                        && self.ctx.run_retired == segment_retired_base
                         && state.rip == rip
                     {
                         // A peer may have written code while the larger block refused this
@@ -2651,7 +2743,7 @@ impl TurboEngine {
                             break;
                         }
                         if self.ctx.budget == 1
-                            && self.ctx.run_retired == 0
+                            && self.ctx.run_retired == segment_retired_base
                             && state.rip == rip
                             && !env.ram.watch_pending_for(self.engine_index)
                         {
@@ -2686,12 +2778,30 @@ impl TurboEngine {
                         }
                         Some(code) => {
                             // SAFETY: as above.
+                            let retired_before_entry = self.ctx.run_retired
+                                + (self.ctx.seg_start - self.ctx.budget.max(0)) as u64;
                             let reason = unsafe {
                                 let f: Entry = std::mem::transmute(self.entry);
                                 f(state, &mut *self.ctx, code)
                             };
+                            let retired_after_entry = self.ctx.run_retired
+                                + (self.ctx.seg_start - self.ctx.budget.max(0)) as u64;
+                            if exact_segmenting && retired_after_entry > retired_before_entry {
+                                boundary_result = None;
+                            }
                             match reason {
-                                EXIT_LOOKUP | EXIT_BUDGET => continue,
+                                EXIT_LOOKUP => continue,
+                                EXIT_BUDGET if exact_segmenting && self.ctx.budget <= 0 => {
+                                    match exact_poll_after_budget!() {
+                                        Some(true) => continue,
+                                        Some(false) => break,
+                                        None => {
+                                            exit = TurboExit::Budget;
+                                            break;
+                                        }
+                                    }
+                                }
+                                EXIT_BUDGET => continue,
                                 EXIT_SLOW => {
                                     exit = TurboExit::Slow;
                                     break;
@@ -2755,6 +2865,7 @@ impl TurboEngine {
             .native_stop
             .is_some_and(|stop| stop.load(Ordering::Acquire) != 0)
             && exit != TurboExit::DeviceError
+            && !matches!(boundary_result, Some(TurboBoundary::Irq(_)))
         {
             exit = TurboExit::Kick;
         }
@@ -2838,7 +2949,11 @@ impl TurboEngine {
             self.stats.cpl3_runs += 1;
             self.stats.cpl3_retired += retired;
         }
-        TurboOutcome { retired, exit }
+        TurboOutcome {
+            retired,
+            exit,
+            boundary: boundary_result,
+        }
     }
 
     /// Fill a TLB entry from the caller's stabilized fast walk of `address`.
@@ -3697,6 +3812,8 @@ pub(crate) struct FastQuantumStart {
 /// What the board hands the set loop in turbo mode.
 pub(crate) struct TurboHook<'a> {
     pub engine: &'a mut TurboEngine,
+    /// Permit exact per-instruction IRQ polling batches for the Windows parallel BSP.
+    pub exact_irq_poll: bool,
     /// The kick byte shared with the parallel scheduler and this engine's generated code.
     pub native_stop: Option<&'a std::sync::atomic::AtomicU8>,
     /// The scheduler wake operation used to kick a peer engine.

@@ -311,6 +311,17 @@ mod turbo_litmus {
         budget: u64,
         native_stop: Option<&AtomicU8>,
     ) -> crate::turbo::TurboOutcome {
+        run_generated_with_boundary(engine, memory, state, budget, native_stop, None)
+    }
+
+    fn run_generated_with_boundary(
+        engine: &mut TurboEngine,
+        memory: &PhysicalMemory,
+        state: &mut LongModeState,
+        budget: u64,
+        native_stop: Option<&AtomicU8>,
+        boundary: Option<&mut dyn FnMut(&mut LongModeState) -> crate::turbo::TurboBoundary>,
+    ) -> crate::turbo::TurboOutcome {
         let paging = Long64ProbeConfig::new(CR0, PML4, CR4, EFER).unwrap();
         let context = AccessContext {
             mode: InstructionMode::Long64,
@@ -343,7 +354,7 @@ mod turbo_litmus {
             native_stop,
             kick_peer: None,
         };
-        engine.run(&mut env, state, &mut defined, budget, false)
+        engine.run_with_boundary(&mut env, state, &mut defined, budget, false, boundary)
     }
 
     fn long_state(rip: u64) -> LongModeState {
@@ -363,6 +374,126 @@ mod turbo_litmus {
         state.gpr[Register::Rsp as usize] = rsp;
         state.activity = Some(CpuActivity::Running);
         state
+    }
+
+    #[test]
+    fn exact_boundary_batch_polls_each_single_entry_and_skips_the_final_poll() {
+        let mut memory = memory();
+        memory.set_execution_mode(ExecutionMode::Parallel);
+        let mut code = Vec::new();
+        for _ in 0..16 {
+            code.extend_from_slice(&[0x48, 0xff, 0xc3]); // inc rbx
+        }
+        code.push(0xf4);
+        store_program(&memory, CODE_BASE, &code);
+        let Some(arena) = crate::turbo::test_arena_parts(1)
+            .and_then(|mut arenas| (!arenas.is_empty()).then(|| arenas.remove(0)))
+        else {
+            assert!(
+                !cfg!(all(target_os = "macos", target_arch = "aarch64")),
+                "MAP_JIT arena required on target host"
+            );
+            return;
+        };
+        let mut engine =
+            TurboEngine::new_for_vcpu_order(0, MemoryOrder::Tso, arena).expect("TSO turbo engine");
+        engine.reset(&memory);
+        let mut warm = long_state(CODE_BASE);
+        assert_eq!(
+            run_generated(&mut engine, &memory, &mut warm, 1, None).retired,
+            1
+        );
+
+        struct UnstableSource {
+            polls: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        }
+        impl crate::irq_source::BoardIrqSource for UnstableSource {
+            fn pending_vector(&self) -> Option<u8> {
+                let poll = self
+                    .polls
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1;
+                (poll == 5).then_some(0x51)
+            }
+
+            fn acknowledge(&mut self, _: u8) {}
+
+            fn next_deadline_ns(&self) -> Option<u64> {
+                None
+            }
+        }
+        let polls = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut source = UnstableSource {
+            polls: polls.clone(),
+        };
+        let mut irq_counters = crate::irq_source::IrqCounters::default();
+        let mut irq_hook = crate::irq_source::IrqBoundaryHook {
+            source: &mut source,
+            counters: &mut irq_counters,
+            delivered_mirror: None,
+            boundary_flags: 0,
+            device_accesses: None,
+            polled: None,
+            observation_policy: crate::irq_source::IrqObservationPolicy::CacheableOnly,
+            cr8: None,
+        };
+        let mut poll = |state: &mut LongModeState| {
+            crate::paged_memory_adapter::poll_pending_irq(&mut irq_hook, state).map_or(
+                crate::turbo::TurboBoundary::Continue,
+                crate::turbo::TurboBoundary::Irq,
+            )
+        };
+        let runs_before = engine.stats.runs;
+        let retired_before = engine.stats.retired;
+        let mut state = long_state(CODE_BASE);
+        state.rflags |= 1 << 9;
+        state.sti_shadow = Some(od_isa::StiShadow::Clear);
+        let outcome = run_generated_with_boundary(
+            &mut engine,
+            &memory,
+            &mut state,
+            20,
+            None,
+            Some(&mut poll),
+        );
+        assert_eq!(
+            outcome.exit,
+            crate::turbo::TurboExit::Budget,
+            "{outcome:?}, polls={}",
+            polls.load(std::sync::atomic::Ordering::Relaxed)
+        );
+        assert_eq!(
+            outcome.boundary,
+            Some(crate::turbo::TurboBoundary::Irq(0x51)),
+            "{outcome:?}, polls={}",
+            polls.load(std::sync::atomic::Ordering::Relaxed)
+        );
+        assert_eq!(outcome.retired, 5);
+        assert_eq!(state.rip, CODE_BASE + 15);
+        assert_eq!(state.gpr[Register::Rbx as usize], 5);
+        assert_eq!(polls.load(std::sync::atomic::Ordering::Relaxed), 5);
+        assert_eq!(engine.stats.runs - runs_before, 1);
+        assert_eq!(engine.stats.retired - retired_before, 5);
+
+        // A caller-budget-ending instruction has no following boundary poll.
+        let mut final_polls = 0;
+        let mut poll_final = |_: &mut LongModeState| {
+            final_polls += 1;
+            crate::turbo::TurboBoundary::Continue
+        };
+        let mut final_state = long_state(CODE_BASE);
+        let completed = run_generated_with_boundary(
+            &mut engine,
+            &memory,
+            &mut final_state,
+            4,
+            None,
+            Some(&mut poll_final),
+        );
+        assert_eq!(completed.exit, crate::turbo::TurboExit::Budget);
+        assert_eq!(completed.boundary, None);
+        assert_eq!(completed.retired, 4);
+        assert_eq!(final_polls, 3);
     }
 
     fn store_eax_abs(address: u64) -> Vec<u8> {
@@ -449,6 +580,7 @@ mod turbo_litmus {
             .with_cpuid(cpuid);
         let turbo = engine.map(|engine| TurboHook {
             engine,
+            exact_irq_poll: false,
             native_stop,
             kick_peer,
             tick: None,

@@ -371,6 +371,7 @@ fn quantum_loop(
             irq_hook,
             crate::turbo::TurboHook {
                 engine: hook.engine,
+                exact_irq_poll: hook.exact_irq_poll,
                 native_stop: hook.native_stop,
                 kick_peer: hook.kick_peer,
                 tick: Some(&turbo_rdtsc_tick),

@@ -208,8 +208,14 @@ pub(crate) fn run_windows_vcpu_quantum(
         .bind(&cells, &pci_config, |_| {})
         .with_cr8_tpr(&cr8);
     let mut stop_at_tsc_write = || stop() || cells.tsc_write_pending();
+    let exact_irq_poll = cpu == 0
+        && env.bus.physical_memory().execution_mode() == crate::ExecutionMode::Parallel
+        && engine
+            .as_deref()
+            .is_some_and(|engine| engine.memory_order() == crate::turbo::MemoryOrder::Tso);
     let turbo = engine.as_deref_mut().map(|engine| crate::turbo::TurboHook {
         engine,
+        exact_irq_poll,
         native_stop,
         kick_peer,
         tick: None,
