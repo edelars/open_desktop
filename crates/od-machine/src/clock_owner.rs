@@ -474,6 +474,46 @@ mod tests {
     }
 
     #[test]
+    fn parallel_rdtsc_respects_a_prepublished_deadline_with_one_tick_slack() {
+        let domain = ParallelTimeDomain::new(0, 1_000_000_000);
+        let deadline = 1_000_000;
+        domain.publish_deadline(Some(deadline));
+        let mut run = ParallelTimeRun::new(&domain);
+        let mut reached = None;
+        for i in 0..2_048 {
+            let (_, due) = run.charge_tsc_read(i * 2).unwrap();
+            if due {
+                reached = Some(run.projected_ns(i * 2 + 1).unwrap());
+                break;
+            }
+        }
+        let reached = reached.expect("the RDTSC/JMP quantum reaches its deadline");
+        assert!(reached >= deadline && reached - deadline <= 1_001);
+    }
+
+    #[test]
+    fn externally_armed_deadline_can_follow_uncommitted_rdtsc_ticks() {
+        // The active worker accumulated these ticks before the external arm was published.
+        let mut h = Harness::new(HZ, 100_000_000);
+        let domain = h.owner.enable_parallel_time();
+        let mut run = ParallelTimeRun::new(&domain);
+        for i in 0..1_200 {
+            assert_eq!(run.charge_tsc_read(i * 2).unwrap().1, false);
+        }
+        h.arm(1, 100_000);
+        let deadline = h.apic(1).next_timer_deadline().unwrap();
+        assert_eq!(deadline, 1_000_000);
+        domain.publish_deadline(Some(deadline));
+        // The next read detects the newly published deadline, but cannot undo earlier ticks.
+        assert!(run.charge_tsc_read(2_400).unwrap().1);
+        h.owner.account_retired(2_401).unwrap();
+        h.owner.account_device_ns(run.tsc_ticks() * 1_000).unwrap();
+        let posted = domain.first_timer_post_ns();
+        assert_eq!(posted, 1_203_401);
+        assert!(posted > deadline + 4_096);
+    }
+
+    #[test]
     fn parallel_floor_preserves_happens_before_for_100k_exchanges() {
         use std::sync::atomic::{AtomicU64, Ordering};
         let domain = ParallelTimeDomain::new(0, 1_000_000_000);

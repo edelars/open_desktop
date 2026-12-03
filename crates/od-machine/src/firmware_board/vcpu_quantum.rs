@@ -94,6 +94,16 @@ impl BoardIrqSource for BootProcessorSource<'_> {
         }
     }
 
+    fn pending_vector_epoch(&self) -> Option<u64> {
+        // The LAPIC epoch covers only its own asynchronous events. The board side must
+        // independently guarantee no change between guest device accesses.
+        if self.board.stable_between_device_accesses() {
+            self.lapic.pending_vector_epoch()
+        } else {
+            None
+        }
+    }
+
     fn next_deadline_ns(&self) -> Option<u64> {
         self.board.next_deadline_ns()
     }
@@ -242,9 +252,7 @@ fn quantum_loop(
 
     let timer_writes = lapic.timer_register_writes();
     let mut own = LapicIrqSource::new(lapic.clone()).with_pit_write_boundary(stop_on_pit_write);
-    if cpu != BOOT_VCPU_INDEX
-        && let Some(epoch) = irq_epoch
-    {
+    if let Some(epoch) = irq_epoch {
         own = own.with_epoch(epoch.clone());
     }
     let mut boot_source;
@@ -294,6 +302,13 @@ fn quantum_loop(
     };
     let cache_ap_boundary = cpu != BOOT_VCPU_INDEX && irq_epoch.is_some();
     let device_accesses = cache_ap_boundary.then(|| bus.machine().device_access_counter());
+    // BSP may cache only when the composed board/LAPIC source has a valid epoch.
+    // Keep the timer stop-check optimization AP-only.
+    let irq_device_accesses = if cpu == BOOT_VCPU_INDEX && source.pending_vector_epoch().is_some() {
+        Some(bus.machine().device_access_counter())
+    } else {
+        device_accesses.clone()
+    };
     // Timer register writes by this vCPU go through the bus; the first stop check
     // still reads the APIC. Later checks can skip it until a device access occurs.
     let timer_devices_seen = Cell::new(None);
@@ -323,8 +338,11 @@ fn quantum_loop(
         delivered_mirror: None,
         counters: &mut counters,
         boundary_flags: crate::irq_source::boundary_flags(skip_first_boundary, cr8),
-        device_accesses: device_accesses.as_deref(),
+        device_accesses: irq_device_accesses.as_deref(),
         polled: None,
+        observation_policy: crate::irq_source::IrqObservationPolicy::for_mode(
+            bus.machine().execution_mode(),
+        ),
         cr8,
     });
     let report = if let Some(hook) = turbo.as_mut() {
@@ -2202,6 +2220,176 @@ mod tests {
             assert_eq!(vector_state(&board, 1, BOARD_VECTOR), (false, false));
             assert!(board.clock().now_ns() >= 8381);
         }
+    }
+
+    #[test]
+    fn bsp_epoch_tracks_peer_ipi_only_with_a_stable_board_source() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        struct AsyncBoard(Arc<AtomicBool>);
+        impl BoardIrqSource for AsyncBoard {
+            fn pending_vector(&self) -> Option<u8> {
+                self.0.load(Ordering::Acquire).then_some(0x50)
+            }
+            fn acknowledge(&mut self, _: u8) {}
+            fn next_deadline_ns(&self) -> Option<u64> {
+                None
+            }
+        }
+        let mut board = board(2);
+        board
+            .bus_mut()
+            .write_mmio_shared(
+                0,
+                crate::GuestPhysicalAddress::new(crate::LOCAL_APIC_MMIO_BASE + 0xf0),
+                crate::AccessWidth::Dword,
+                0x1ff,
+            )
+            .unwrap();
+        let epoch = Arc::new(AtomicU64::new(0));
+        let lapic = board.local_apic_of(0).unwrap();
+        let sender = board.local_apic_of(1).unwrap();
+        let accesses = AtomicU64::new(0);
+        let mut counters = IrqCounters::default();
+        let mut inert = crate::irq_source::NoIrqSource;
+        let mut source = BootProcessorSource::new(
+            &mut inert,
+            LapicIrqSource::new(lapic).with_epoch(epoch.clone()),
+        );
+        let mut hook = IrqBoundaryHook {
+            source: &mut source,
+            counters: &mut counters,
+            delivered_mirror: None,
+            boundary_flags: 0,
+            device_accesses: Some(&accesses),
+            polled: None,
+            observation_policy: crate::irq_source::IrqObservationPolicy::CacheableOnly,
+            cr8: None,
+        };
+        let mut state = od_isa::LongModeState::default();
+        state.rflags |= 1 << 9;
+        state.sti_shadow = Some(od_isa::StiShadow::Clear);
+        assert_eq!(
+            crate::paged_memory_adapter::poll_pending_irq(&mut hook, &state),
+            None
+        );
+        assert_eq!(hook.polled.unwrap().epoch, Some(0));
+        sender.write_icr(1, 0, 0x40).unwrap();
+        epoch.fetch_add(1, Ordering::Release);
+        assert_eq!(
+            crate::paged_memory_adapter::poll_pending_irq(&mut hook, &state),
+            Some(0x40)
+        );
+
+        hook.source.acknowledge(0x40);
+        drop(hook);
+        let pending = Arc::new(AtomicBool::new(false));
+        let mut async_board = AsyncBoard(pending.clone());
+        let lapic = board.local_apic_of(0).unwrap();
+        let mut source = BootProcessorSource::new(
+            &mut async_board,
+            LapicIrqSource::new(lapic).with_epoch(epoch),
+        );
+        assert_eq!(source.pending_vector_epoch(), None);
+        assert!(!source.stable_between_device_accesses());
+        let mut counters = IrqCounters::default();
+        let mut hook = IrqBoundaryHook {
+            source: &mut source,
+            counters: &mut counters,
+            delivered_mirror: None,
+            boundary_flags: 0,
+            device_accesses: Some(&accesses),
+            polled: None,
+            observation_policy: crate::irq_source::IrqObservationPolicy::CacheableOnly,
+            cr8: None,
+        };
+        assert_eq!(
+            crate::paged_memory_adapter::poll_pending_irq(&mut hook, &state),
+            None
+        );
+        assert!(hook.polled.is_none());
+        pending.store(true, Ordering::Release);
+        assert_eq!(
+            crate::paged_memory_adapter::poll_pending_irq(&mut hook, &state),
+            Some(0x50)
+        );
+        assert!(hook.polled.is_none());
+    }
+
+    #[test]
+    fn bsp_epoch_sampled_before_poll_rejects_a_racing_peer_ipi() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        struct RaceOnce<'a> {
+            inner: BootProcessorSource<'a>,
+            sender: crate::LocalApicHandle,
+            epoch: Arc<AtomicU64>,
+            fired: AtomicBool,
+        }
+        impl BoardIrqSource for RaceOnce<'_> {
+            fn pending_vector(&self) -> Option<u8> {
+                let answer = self.inner.pending_vector();
+                if !self.fired.swap(true, Ordering::AcqRel) {
+                    self.sender.write_icr(1, 0, 0x40).unwrap();
+                    self.epoch.fetch_add(1, Ordering::Release);
+                }
+                answer
+            }
+            fn acknowledge(&mut self, vector: u8) {
+                self.inner.acknowledge(vector);
+            }
+            fn next_deadline_ns(&self) -> Option<u64> {
+                self.inner.next_deadline_ns()
+            }
+            fn pending_vector_epoch(&self) -> Option<u64> {
+                self.inner.pending_vector_epoch()
+            }
+        }
+        let mut board = board(2);
+        board
+            .bus_mut()
+            .write_mmio_shared(
+                0,
+                crate::GuestPhysicalAddress::new(crate::LOCAL_APIC_MMIO_BASE + 0xf0),
+                crate::AccessWidth::Dword,
+                0x1ff,
+            )
+            .unwrap();
+        let epoch = Arc::new(AtomicU64::new(0));
+        let mut inert = crate::irq_source::NoIrqSource;
+        let mut source = RaceOnce {
+            inner: BootProcessorSource::new(
+                &mut inert,
+                LapicIrqSource::new(board.local_apic_of(0).unwrap()).with_epoch(epoch.clone()),
+            ),
+            sender: board.local_apic_of(1).unwrap(),
+            epoch,
+            fired: AtomicBool::new(false),
+        };
+        let accesses = AtomicU64::new(0);
+        let mut counters = IrqCounters::default();
+        let mut hook = IrqBoundaryHook {
+            source: &mut source,
+            counters: &mut counters,
+            delivered_mirror: None,
+            boundary_flags: 0,
+            device_accesses: Some(&accesses),
+            polled: None,
+            observation_policy: crate::irq_source::IrqObservationPolicy::CacheableOnly,
+            cr8: None,
+        };
+        let mut state = od_isa::LongModeState::default();
+        state.rflags |= 1 << 9;
+        state.sti_shadow = Some(od_isa::StiShadow::Clear);
+        assert_eq!(
+            crate::paged_memory_adapter::poll_pending_irq(&mut hook, &state),
+            None
+        );
+        assert_eq!(hook.polled.unwrap().epoch, Some(0));
+        assert_eq!(
+            crate::paged_memory_adapter::poll_pending_irq(&mut hook, &state),
+            Some(0x40)
+        );
     }
 
     #[test]

@@ -482,6 +482,10 @@ pub(crate) type ThreadExitFn<'f> = dyn Fn(usize) + Sync + 'f;
 struct ScopedBoardSource<'a, 'board>(&'a Mutex<&'board mut dyn BoardIrqSource>);
 
 impl BoardIrqSource for ScopedBoardSource<'_, '_> {
+    fn stable_between_device_accesses(&self) -> bool {
+        lock(self.0).stable_between_device_accesses()
+    }
+
     fn pending_vector(&self) -> Option<u8> {
         lock(self.0).pending_vector()
     }
@@ -514,6 +518,8 @@ pub struct ParallelFrameObserver<'a> {
     every_ns: u64,
     next_ns: AtomicU64,
     issued: AtomicU64,
+    /// True after an idle frame until a real wake or guest progress ends that idle episode.
+    idle_sampled: AtomicBool,
     completed: Mutex<u64>,
     ready: std::sync::Condvar,
     callback: &'a (dyn Fn(u64, u64, &crate::MachineBus, &crate::DisplayHandle) + Sync),
@@ -527,6 +533,7 @@ impl<'a> ParallelFrameObserver<'a> {
             every_ns,
             next_ns: AtomicU64::new(every_ns),
             issued: AtomicU64::new(0),
+            idle_sampled: AtomicBool::new(false),
             completed: Mutex::new(0),
             ready: std::sync::Condvar::new(),
             callback,
@@ -630,6 +637,14 @@ impl SharedState<'_> {
             observer.emit(ticket, now, retired, self.frame_bus, &self.frame_display);
         }
     }
+    /// End an idle frame episode only after a worker consumes a real wake or startup.
+    fn reset_idle_frame_after_progress(&self) {
+        if let Some(observer) = self.frame_observer {
+            let _owner = lock(&self.owner);
+            observer.idle_sampled.store(false, SEQ);
+        }
+    }
+
     fn other_split(&self, cpu: usize) -> bool {
         let owner = self.split_owner.load(SEQ);
         owner != NO_OWNER && owner != cpu
@@ -969,7 +984,6 @@ impl SharedState<'_> {
             return;
         }
         let mut owner = lock(&self.owner);
-        let mut sampled_frame = false;
         for _ in 0..64 {
             // Under the owner's lock: a stop-all that was requested meanwhile is not crossed (the
             // clock stands while stopped).
@@ -1018,7 +1032,9 @@ impl SharedState<'_> {
             }
             // A frame is not a wake source. Include its deadline only when an actual
             // interrupt can advance idle time; otherwise a halted guest would never finish.
-            if !sampled_frame
+            if self
+                .frame_observer
+                .is_some_and(|observer| !observer.idle_sampled.load(SEQ))
                 && let crate::idle_arbiter::IdleDecision::AdvanceTo(wake) =
                     crate::idle_arbiter::decide(now, false, &views, &deadlines)
                 && let Some(frame) = self.frame_deadline()
@@ -1050,7 +1066,11 @@ impl SharedState<'_> {
                     .map(|ticket| (now, ticket, self.frame_retired.load(SEQ)))
             });
             if let Some((now, ticket, retired)) = frame_now {
-                sampled_frame = true;
+                // Publish before releasing the owner for the callback: another idle check
+                // belongs to the same episode even while this callback is in flight.
+                if let Some(observer) = self.frame_observer {
+                    observer.idle_sampled.store(true, SEQ);
+                }
                 drop(owner);
                 self.emit_frame(now, ticket, retired);
                 owner = lock(&self.owner);
@@ -1228,6 +1248,9 @@ impl Worker<'_, '_, '_, '_> {
                     engine.reset(self.memory());
                 }
             }
+            if applied.init || applied.started {
+                sh.reset_idle_frame_after_progress();
+            }
             cell.init_applied.fetch_add(u64::from(applied.init), SEQ);
             cell.started.fetch_add(u64::from(applied.started), SEQ);
             if applied.started {
@@ -1246,6 +1269,9 @@ impl Worker<'_, '_, '_, '_> {
                 Ok(nmi) => {
                     cell.nmi_delivered
                         .fetch_add(u64::from(nmi == NmiBoundary::Delivered), SEQ);
+                    if nmi == NmiBoundary::Delivered {
+                        sh.reset_idle_frame_after_progress();
+                    }
                 }
                 Err(error) => {
                     sh.publish(cpu, vcpu);
@@ -1284,6 +1310,7 @@ impl Worker<'_, '_, '_, '_> {
                         && (apic.eligible().is_some() || self.board_wakes());
                     if wake {
                         vcpu.state.activity = Some(od_isa::CpuActivity::Running);
+                        sh.reset_idle_frame_after_progress();
                         cell.wakes.fetch_add(1, SEQ);
                         sh.publish(cpu, vcpu);
                         drop(slot);
@@ -1515,6 +1542,11 @@ impl Worker<'_, '_, '_, '_> {
                 lock(&cell.first_long_mode_ns).get_or_insert(owner.now_ns());
             }
             let now = owner.now_ns();
+            if executed.retired != 0 || executed.partial_rep {
+                if let Some(observer) = sh.frame_observer {
+                    observer.idle_sampled.store(false, SEQ);
+                }
+            }
             let retired = if sh.frame_observer.is_some() {
                 sh.frame_retired.fetch_add(executed.retired, SEQ) + executed.retired
             } else {
@@ -3770,6 +3802,130 @@ mod tests {
     const WAIT: Duration = Duration::from_secs(60);
 
     #[test]
+    fn idle_frame_coalescing_survives_overlapping_idle_checks() {
+        use std::sync::atomic::AtomicBool;
+        struct WakeAt(crate::VirtualClockHandle);
+        impl BoardIrqSource for WakeAt {
+            fn pending_vector(&self) -> Option<u8> {
+                None
+            }
+            fn acknowledge(&mut self, _: u8) {}
+            fn next_deadline_ns(&self) -> Option<u64> {
+                self.wake_ns()
+            }
+            fn wake_ns(&self) -> Option<u64> {
+                (self.0.snapshot().now_ns() < 10).then_some(10)
+            }
+        }
+        let mut board = board(2);
+        board.set_irq_source(Box::new(WakeAt(board.clock_handle().clone())));
+        let bsp = board.vcpu_mut(0).unwrap();
+        bsp.state.activity = Some(od_isa::CpuActivity::Halted);
+        bsp.state.rflags |= 1 << 9;
+        let first_frame = AtomicBool::new(false);
+        let release = AtomicBool::new(false);
+        let seen = Mutex::new(Vec::new());
+        let callback = |now, retired, _: &crate::MachineBus, _: &crate::DisplayHandle| {
+            lock(&seen).push((now, retired));
+            if now == 3 {
+                first_frame.store(true, SEQ);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !release.load(SEQ) && Instant::now() < deadline {
+                    thread::yield_now();
+                }
+            }
+        };
+        let frames = ParallelFrameObserver::new(3, &callback).unwrap();
+        let (report, (first, reached)) = run_threads_rooted(
+            &mut board,
+            ParallelConfig {
+                budget: 100,
+                ..ParallelConfig::default()
+            },
+            &|_| panic!("a halted CPU cannot retire"),
+            None,
+            ThreadRunOptions {
+                windows: true,
+                source_free: true,
+                nmi_paging: NmiPaging::Board,
+                discard_startup_port_ticks: true,
+                fetch_cache: false,
+                frame_observer: Some(&frames),
+            },
+            |control| {
+                let first = control.wait_until(Duration::from_secs(5), || first_frame.load(SEQ));
+                let reached = thread::scope(|scope| {
+                    let other = scope.spawn(|| control.shared.idle_check());
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while control.clock.snapshot().now_ns() < 10 && Instant::now() < deadline {
+                        thread::yield_now();
+                    }
+                    let reached = control.clock.snapshot().now_ns() >= 10;
+                    release.store(true, SEQ);
+                    other.join().unwrap();
+                    reached
+                });
+                assert!(control.wait_finished(Duration::from_secs(5)));
+                (first, reached)
+            },
+        )
+        .unwrap();
+        assert!(
+            first && reached,
+            "a second idle check must advance to the real wake"
+        );
+        assert_eq!(report.finished, ParallelFinish::AllIdle);
+        assert_eq!(*lock(&seen), [(3, 0), (10, 0)]);
+    }
+
+    #[test]
+    fn irq_epoch_invalidates_warm_bsp_cache_through_real_wake_sink() {
+        use crate::firmware_board::vcpu_quantum::BootProcessorSource;
+        use crate::irq_source::{IrqBoundaryHook, IrqCounters};
+        use crate::lapic_irq_source::LapicIrqSource;
+        use crate::paged_memory_adapter::poll_pending_irq;
+        let lapic = crate::LocalApic::with_cpus(2).unwrap();
+        let (a0, a1) = (lapic.handle_for(0).unwrap(), lapic.handle_for(1).unwrap());
+        a0.set_global_enabled(true).unwrap();
+        a1.set_global_enabled(true).unwrap();
+        a0.0.lock().unwrap().cpus[0].local.svr = 0x1ff;
+        let kicks = Arc::new(Kicks::new(None, 2));
+        let wake = kicks.clone();
+        a0.set_wake_sink(Some(Arc::new(move |cpu| wake.kick_irq(cpu))));
+        let mut inert = NoIrqSource;
+        let source_ref: &mut dyn BoardIrqSource = &mut inert;
+        let locked = Mutex::new(source_ref);
+        let mut scoped = ScopedBoardSource(&locked);
+        assert!(scoped.stable_between_device_accesses());
+        let mut source = BootProcessorSource::new(
+            &mut scoped,
+            LapicIrqSource::new(a0.clone()).with_epoch(kicks.cells[0].irq_epoch.clone()),
+        );
+        let accesses = AtomicU64::new(0);
+        let mut counters = IrqCounters::default();
+        let mut hook = IrqBoundaryHook {
+            source: &mut source,
+            counters: &mut counters,
+            delivered_mirror: None,
+            boundary_flags: 0,
+            device_accesses: Some(&accesses),
+            polled: None,
+            observation_policy: crate::irq_source::IrqObservationPolicy::CacheableOnly,
+            cr8: None,
+        };
+        let mut state = od_isa::LongModeState::default();
+        state.rflags = 0x202;
+        state.sti_shadow = Some(od_isa::StiShadow::Clear);
+        assert_eq!(poll_pending_irq(&mut hook, &state), None);
+        let prior_epoch = hook.polled.unwrap().epoch;
+        a1.write_icr(1, 0, 0x51).unwrap();
+        assert!(kicks.flag(0));
+        assert_ne!(hook.source.pending_vector_epoch(), prior_epoch);
+        assert_eq!(poll_pending_irq(&mut hook, &state), Some(0x51));
+        a0.set_wake_sink(None);
+    }
+
+    #[test]
     fn irq_epoch_invalidates_warm_ap_cache_after_peer_ipi() {
         use crate::irq_source::{Cr8TprLink, IrqBoundaryHook, IrqCounters, boundary_flags};
         use crate::lapic_irq_source::LapicIrqSource;
@@ -3799,6 +3955,7 @@ mod tests {
             boundary_flags: boundary_flags(false, Some(&link)),
             device_accesses: Some(&accesses),
             polled: None,
+            observation_policy: crate::irq_source::IrqObservationPolicy::CacheableOnly,
             cr8: Some(&link),
         };
         let mut state = od_isa::LongModeState::default();

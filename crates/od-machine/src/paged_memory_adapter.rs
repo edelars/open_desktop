@@ -4998,7 +4998,11 @@ pub(crate) fn poll_pending_irq(
         _ => {
             let answer = hook.source.pending_vector();
             hook.polled = accesses
-                .filter(|_| cacheable)
+                .filter(|_| {
+                    cacheable
+                        || hook.observation_policy
+                            == crate::irq_source::IrqObservationPolicy::RetainLast
+                })
                 .map(|device_accesses| PolledVector {
                     vector: answer,
                     device_accesses,

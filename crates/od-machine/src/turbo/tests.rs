@@ -828,6 +828,7 @@ fn irq_hook<'a>(
             boundary_flags: crate::irq_source::boundary_flags(false, cr8),
             device_accesses: Some(device_accesses),
             polled: None,
+            observation_policy: crate::irq_source::IrqObservationPolicy::CacheableOnly,
             cr8,
         });
     }
@@ -838,6 +839,7 @@ fn irq_hook<'a>(
         boundary_flags: 0,
         device_accesses: Some(device_accesses),
         polled: None,
+        observation_policy: crate::irq_source::IrqObservationPolicy::CacheableOnly,
         cr8: None,
     })
 }
@@ -7385,6 +7387,7 @@ fn rdtsc_helper_does_not_extend_a_stopped_run() {
         boundary_flags: 0,
         device_accesses: Some(&machine.device_accesses),
         polled: None,
+        observation_policy: crate::irq_source::IrqObservationPolicy::CacheableOnly,
         cr8: None,
     };
     state.rflags = 0x202;

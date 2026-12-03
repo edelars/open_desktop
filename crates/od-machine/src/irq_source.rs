@@ -95,6 +95,10 @@ pub(crate) trait BoardIrqSource: Send {
 pub(crate) struct NoIrqSource;
 
 impl BoardIrqSource for NoIrqSource {
+    fn stable_between_device_accesses(&self) -> bool {
+        true
+    }
+
     fn pending_vector(&self) -> Option<u8> {
         None
     }
@@ -137,6 +141,24 @@ pub(crate) struct PolledVector {
     pub(crate) epoch: Option<u64>,
 }
 
+/// Whether to keep the latest answer for the legacy fast transition when reuse is unsafe.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum IrqObservationPolicy {
+    /// Historical N=1/2i behavior: retain the last answer, but never reuse it unless cacheable.
+    RetainLast,
+    /// Parallel workers may only retain answers protected by a stability or epoch contract.
+    CacheableOnly,
+}
+
+impl IrqObservationPolicy {
+    pub(crate) fn for_mode(mode: crate::ExecutionMode) -> Self {
+        match mode {
+            crate::ExecutionMode::Interleaved => Self::RetainLast,
+            crate::ExecutionMode::Parallel => Self::CacheableOnly,
+        }
+    }
+}
+
 /// The hook the set loop gets for one call: the source, the counters and whether the first
 /// boundary is inside a partial REP.
 pub(crate) struct IrqBoundaryHook<'a> {
@@ -153,9 +175,10 @@ pub(crate) struct IrqBoundaryHook<'a> {
     /// ([`crate::bus::MachineBus::device_access_counter`]). `None`: the source is asked at every
     /// boundary.
     pub(crate) device_accesses: Option<&'a std::sync::atomic::AtomicU64>,
-    /// PERF-05: the last answer of the source in this call; `None` before the first question and
-    /// after a delivery.
+    /// Last observed answer in this call, if retained by the mode-specific policy; `None`
+    /// before the first question and after delivery. Reuse has separate cacheability checks.
     pub(crate) polled: Option<PolledVector>,
+    pub(crate) observation_policy: IrqObservationPolicy,
     /// S7-32: the CR8 cell of the CPL0 set bound to this vCPU's local APIC TPR, synced at every
     /// boundary before the source is asked. `None`: the set has no CR8 member.
     pub(crate) cr8: Option<&'a Cr8TprLink<'a>>,
@@ -326,6 +349,7 @@ mod tests {
             boundary_flags: boundary_flags(false, Some(&link)),
             device_accesses: Some(&accesses),
             polled: None,
+            observation_policy: crate::irq_source::IrqObservationPolicy::CacheableOnly,
             cr8: Some(&link),
         };
         let mut state = od_isa::LongModeState::default();
@@ -409,6 +433,7 @@ mod tests {
             boundary_flags: 0,
             device_accesses: Some(&accesses),
             polled: None,
+            observation_policy: crate::irq_source::IrqObservationPolicy::CacheableOnly,
             cr8: None,
         };
         let mut state = od_isa::LongModeState::default();
@@ -435,6 +460,48 @@ mod tests {
         assert_eq!(polls.load(Ordering::Relaxed), 4);
     }
     #[test]
+    fn legacy_observation_retains_last_but_repolls_uncacheable_sources() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        struct Source(AtomicU64);
+        impl BoardIrqSource for Source {
+            fn pending_vector(&self) -> Option<u8> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+            fn acknowledge(&mut self, _: u8) {}
+            fn next_deadline_ns(&self) -> Option<u64> {
+                None
+            }
+        }
+        for with_counter in [false, true] {
+            let mut source = Source(AtomicU64::new(0));
+            let accesses = AtomicU64::new(0);
+            let mut counters = IrqCounters::default();
+            let mut hook = IrqBoundaryHook {
+                source: &mut source,
+                counters: &mut counters,
+                delivered_mirror: None,
+                boundary_flags: 0,
+                device_accesses: with_counter.then_some(&accesses),
+                polled: None,
+                observation_policy: IrqObservationPolicy::for_mode(
+                    crate::ExecutionMode::Interleaved,
+                ),
+                cr8: None,
+            };
+            let state = od_isa::LongModeState::default();
+            for _ in 0..3 {
+                assert_eq!(
+                    crate::paged_memory_adapter::poll_pending_irq(&mut hook, &state),
+                    None
+                );
+                assert_eq!(hook.polled.is_some(), with_counter);
+            }
+            assert_eq!(source.0.load(Ordering::Relaxed), 3);
+        }
+    }
+
+    #[test]
     fn asynchronous_source_without_epoch_is_never_cached() {
         struct Source(std::sync::Arc<std::sync::atomic::AtomicU64>);
         impl BoardIrqSource for Source {
@@ -458,6 +525,7 @@ mod tests {
             boundary_flags: 0,
             device_accesses: Some(&accesses),
             polled: None,
+            observation_policy: crate::irq_source::IrqObservationPolicy::CacheableOnly,
             cr8: None,
         };
         let state = od_isa::LongModeState::default();

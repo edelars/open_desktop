@@ -18315,6 +18315,7 @@ mod tests {
                     boundary_flags: crate::irq_source::boundary_flags(skip_first_boundary, None),
                     device_accesses: None,
                     polled: None,
+                    observation_policy: crate::irq_source::IrqObservationPolicy::CacheableOnly,
                     cr8: None,
                 }),
             );

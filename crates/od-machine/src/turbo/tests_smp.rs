@@ -2285,6 +2285,7 @@ mod turbo_litmus {
         writer.extend(store_imm(DATA, PAYLOAD));
         writer.extend_from_slice(&[0xF3, 0xA5, 0xF4]); // rep movsd; hlt
         patch_rel32(&mut writer, writer_retry, wait_for_reader);
+        let writer_hlt = CODE_BASE + writer.len() as u64 - 1;
         store_program(&memory, CODE_BASE, &writer);
         let reader_code = CODE_BASE + 0x1000;
         let mut reader = store_imm(READY, 1);
@@ -2296,10 +2297,10 @@ mod turbo_litmus {
         reader.extend(store_eax_abs(RESULT));
         reader.push(0xF4); // hlt
         patch_rel32(&mut reader, retry, wait_for_flag);
+        let reader_hlt = reader_code + reader.len() as u64 - 1;
         store_program(&memory, reader_code, &reader);
 
         let arenas = crate::turbo::test_arena_parts(2).expect("AArch64 test arenas");
-        let start = Barrier::new(3);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let mut start_txs = Vec::with_capacity(2);
         let mut start_rxs = Vec::with_capacity(2);
@@ -2314,10 +2315,22 @@ mod turbo_litmus {
         ];
 
         let (forbidden, first_forbidden, warmup_result, rep_calls) = std::thread::scope(|scope| {
+            // Disconnect workers waiting for another pass if the coordinator unwinds.
+            let start_txs = start_txs;
+            // Any coordinator panic must release a peer still polling guest memory before the
+            // scope joins its workers.
+            struct CancelOnDrop<'a>(&'a [std::sync::Arc<AtomicU8>; 2]);
+            impl Drop for CancelOnDrop<'_> {
+                fn drop(&mut self) {
+                    for stop in self.0 {
+                        stop.store(1, std::sync::atomic::Ordering::Release);
+                    }
+                }
+            }
+            let _cancel = CancelOnDrop(&stops);
             let mut workers = Vec::with_capacity(2);
             for (cpu, (arena, start_rx)) in arenas.into_iter().zip(start_rxs).enumerate() {
                 let memory = &memory;
-                let start = &start;
                 let done_tx = done_tx.clone();
                 let stop = stops[cpu].clone();
                 workers.push(scope.spawn(move || {
@@ -2331,8 +2344,7 @@ mod turbo_litmus {
                         state.gpr[Register::Rdi as usize] = FLAG;
                         state.gpr[Register::Rcx as usize] = 1;
                     }
-                    while let Ok(round) = start_rx.recv() {
-                        start.wait();
+                    while let Ok((round, budget)) = start_rx.recv() {
                         state.rip = code;
                         state.activity = Some(CpuActivity::Running);
                         if cpu == 0 {
@@ -2341,9 +2353,9 @@ mod turbo_litmus {
                             state.gpr[Register::Rcx as usize] = 1;
                         }
                         let outcome =
-                            run_generated(&mut engine, memory, &mut state, u64::MAX, Some(&stop));
+                            run_generated(&mut engine, memory, &mut state, budget, Some(&stop));
                         done_tx
-                            .send((cpu, round, outcome.retired))
+                            .send((cpu, round, outcome, state.rip, engine.stats.compiled_blocks))
                             .expect("MP test coordinator remains connected");
                     }
                     (
@@ -2358,8 +2370,34 @@ mod turbo_litmus {
             let mut forbidden = 0usize;
             let mut first_forbidden = None;
             let mut warmup_result = None;
+            let mut prewarmed_blocks = [0; 2];
+            // Compile both polling backedges and both completed paths one vCPU at a time.
+            // Neither peer is executing guest code during the other's cold code registration.
+            for cpu in 0..2 {
+                memory.store_u32(address(READY), 0, |_| {}).unwrap();
+                memory.store_u32(address(FLAG), 0, |_| {}).unwrap();
+                start_txs[cpu].send((usize::MAX, 1_000)).unwrap();
+                let (completed_cpu, round, outcome, _, _) = done_rx
+                    .recv_timeout(Duration::from_secs(30))
+                    .expect("REP polling prewarm timed out");
+                assert_eq!((completed_cpu, round), (cpu, usize::MAX));
+                assert_eq!(outcome.exit, crate::turbo::TurboExit::Budget);
+                assert_eq!(outcome.retired, 1_000);
+
+                memory.store_u32(address(READY), 1, |_| {}).unwrap();
+                memory.store_u32(address(FLAG), 1, |_| {}).unwrap();
+                memory.store_u32(address(DATA), PAYLOAD, |_| {}).unwrap();
+                start_txs[cpu].send((usize::MAX - 1, u64::MAX)).unwrap();
+                let (completed_cpu, round, outcome, rip, compiled_blocks) = done_rx
+                    .recv_timeout(Duration::from_secs(30))
+                    .expect("REP completion prewarm timed out");
+                assert_eq!((completed_cpu, round), (cpu, usize::MAX - 1));
+                assert_eq!(outcome.exit, crate::turbo::TurboExit::Slow);
+                assert_eq!(rip, if cpu == 0 { writer_hlt } else { reader_hlt });
+                prewarmed_blocks[cpu] = compiled_blocks;
+            }
             for pass in 0..=rounds {
-                // These harness resets happen before the start rendezvous. No host synchronization
+                // These harness resets happen before either start message. No host synchronization
                 // occurs between guest REP stores, the reader's flag/data loads, or its result
                 // store, so the harness cannot impose the outcome being tested.
                 memory.store_u32(address(DATA), 0, |_| {}).unwrap();
@@ -2367,34 +2405,44 @@ mod turbo_litmus {
                 memory.store_u32(address(READY), 0, |_| {}).unwrap();
                 memory.store_u32(address(RESULT), NOT_RUN, |_| {}).unwrap();
                 for tx in &start_txs {
-                    tx.send(pass).expect("REP worker remains connected");
+                    tx.send((pass, u64::MAX))
+                        .expect("REP worker remains connected");
                 }
-                start.wait();
-
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
                 let mut seen = [false; 2];
                 for _ in 0..2 {
-                    let (cpu, completed_pass, retired) =
-                        match done_rx.recv_timeout(Duration::from_secs(5)) {
-                            Ok(done) => done,
-                            Err(error) => {
-                                for stop in &stops {
-                                    stop.store(1, std::sync::atomic::Ordering::Release);
-                                }
-                                drop(start_txs);
-                                panic!("generated REP MP run timed out at pass {pass}: {error}");
-                            }
-                        };
+                    let (cpu, completed_pass, outcome, rip, _) = match done_rx
+                        .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                    {
+                        Ok(done) => done,
+                        Err(error) => {
+                            panic!("generated REP MP run timed out at pass {pass}: {error}");
+                        }
+                    };
                     assert!(!seen[cpu], "worker {cpu} reported pass {pass} twice");
                     assert_eq!(completed_pass, pass);
-                    assert!(retired > 0, "worker {cpu} made no generated progress");
+                    assert!(
+                        outcome.retired > 0,
+                        "worker {cpu} made no generated progress: {outcome:?}"
+                    );
+                    assert_eq!(
+                        outcome.exit,
+                        crate::turbo::TurboExit::Slow,
+                        "worker {cpu} failed to reach HLT in pass {pass}: {outcome:?}"
+                    );
+                    assert_eq!(
+                        rip,
+                        if cpu == 0 { writer_hlt } else { reader_hlt },
+                        "worker {cpu} stopped before HLT in pass {pass}"
+                    );
                     seen[cpu] = true;
                 }
 
                 let result = memory.load_u32(address(RESULT)).unwrap();
                 assert_ne!(result, NOT_RUN, "reader did not observe the published flag");
                 if pass == 0 {
-                    // This concurrent first pass compiles and fills both generated paths. Its
-                    // outcome is diagnostic only and excluded from the measured rounds below.
+                    // This concurrent first pass is diagnostic only and excluded from the
+                    // measured rounds below.
                     warmup_result = Some(result);
                 } else if result == 0 {
                     forbidden += 1;
@@ -2412,16 +2460,24 @@ mod turbo_litmus {
             let reader_stats = stats.iter().find(|(cpu, _, _, _)| *cpu == 1).unwrap();
             assert_eq!(
                 writer_stats.1,
-                (rounds + 1) as u64,
-                "REP must use generated helper on every pass"
+                (rounds + 2) as u64,
+                "REP must use generated helper on every pass and once in prewarm"
             );
             assert_eq!(
                 writer_stats.2,
-                2 * (rounds + 1) as u64,
-                "REP helper must prevalidate its source and destination walks on every pass"
+                2 * (rounds + 2) as u64,
+                "REP helper must prevalidate its source and destination walks on every pass and once in prewarm"
             );
             assert!(writer_stats.3 > 0, "writer generated path must be compiled");
             assert!(reader_stats.3 > 0, "reader generated path must be compiled");
+            assert_eq!(
+                writer_stats.3, prewarmed_blocks[0],
+                "writer compiled after prewarm"
+            );
+            assert_eq!(
+                reader_stats.3, prewarmed_blocks[1],
+                "reader compiled after prewarm"
+            );
             (forbidden, first_forbidden, warmup_result, writer_stats.1)
         });
 
@@ -2443,6 +2499,60 @@ mod turbo_litmus {
                 "REP message passing produced forbidden flag=1/data=0 at pass {first_forbidden:?}"
             );
         }
+    }
+
+    #[test]
+    fn generated_rep_message_poll_loop_observes_native_stop() {
+        const READY: u64 = XMC_DATA + 0x3000;
+        const ENTERED: u64 = XMC_DATA + 0x4000;
+        const BUDGET: u64 = 1_000_000_000;
+        let mut memory = memory();
+        memory.set_execution_mode(ExecutionMode::Parallel);
+        let mut code = store_imm(ENTERED, 1);
+        let spin = code.len();
+        code.extend(load_eax_abs(READY));
+        code.extend_from_slice(&[0x85, 0xC0]);
+        let retry = emit_jcc32(&mut code, 4);
+        patch_rel32(&mut code, retry, spin);
+        code.push(0xF4);
+        store_program(&memory, CODE_BASE, &code);
+        let arena = crate::turbo::test_arena_parts(1).unwrap().pop().unwrap();
+        let mut engine = TurboEngine::new_for_vcpu_order(0, MemoryOrder::Tso, arena)
+            .expect("turbo engine on AArch64");
+        engine.reset(&memory);
+        let mut warm_state = long_state(CODE_BASE);
+        let warm = run_generated(&mut engine, &memory, &mut warm_state, 1_000, None);
+        assert_eq!(warm.exit, crate::turbo::TurboExit::Budget);
+        assert!(
+            engine.stats.compiled_blocks >= 2,
+            "poll target must be compiled"
+        );
+        memory.store_u32(address(ENTERED), 0, |_| {}).unwrap();
+        let stop = AtomicU8::new(0);
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut state = long_state(CODE_BASE);
+                run_generated(&mut engine, &memory, &mut state, BUDGET, Some(&stop))
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while memory.load_u32(address(ENTERED)).unwrap() == 0
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::yield_now();
+            }
+            let entered = memory.load_u32(address(ENTERED)).unwrap() != 0;
+            if entered {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            stop.store(1, std::sync::atomic::Ordering::Release);
+            let outcome = worker.join().expect("poll worker did not panic");
+            assert!(entered, "poll worker did not enter generated code");
+            assert_eq!(outcome.exit, crate::turbo::TurboExit::Kick, "{outcome:?}");
+            assert!(
+                outcome.retired > 1,
+                "poll loop made no progress: {outcome:?}"
+            );
+        });
     }
 
     #[test]

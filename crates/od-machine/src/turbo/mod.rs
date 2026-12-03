@@ -4335,9 +4335,9 @@ unsafe extern "C" fn rdtsc_helper(
     ctx.run_retired += segment - 1;
     ctx.seg_start = remaining;
     let executed = env.executed_at_start + ctx.run_retired + 1;
-    // An uncached source must be polled again by the set loop at the next
-    // instruction boundary. A fast transition would otherwise continue with
-    // an unknown interrupt answer and lose masked-refusal accounting.
+    // Without a retained observation, return to the set loop for the next poll.
+    // The mode-specific policy determines whether a noncacheable last answer can be
+    // retained for the historical fast transition; retaining it does not permit reuse.
     if env
         .irq
         .is_some_and(|irq| unsafe { (*irq).polled.is_none() })

@@ -1575,6 +1575,31 @@ mod tests {
     }
 
     #[test]
+    fn parallel_bsp_no_irq_runs_multiple_turbo_instructions() {
+        let Some(mut board) = parallel_ap_board(&[0xf4]) else {
+            return;
+        };
+        let cr3 = board.vcpu(1).unwrap().state.cr3.unwrap();
+        let mut code = Vec::new();
+        for _ in 0..64 {
+            code.extend_from_slice(&[0x48, 0xff, 0xc3]); // inc rbx
+        }
+        code.push(0xf4);
+        patch(&mut board, CODE_0, &code);
+        install(
+            &mut board,
+            0,
+            long_state(CODE_0, STACK_0, cr3, false),
+            FIRMWARE_EFER,
+        );
+        let (report, _) = run_windows_parallel(&mut board, 1_000, None).unwrap();
+        assert_eq!(report.cpus[0].retired, 65);
+        assert_eq!(board.vcpu(0).unwrap().state.gpr[Register::Rbx as usize], 64);
+        let stats = board.turbo_engine_for(0).unwrap().stats;
+        assert!(stats.runs > 0 && stats.retired > stats.runs, "{stats:?}");
+    }
+
+    #[test]
     fn parallel_guest_tsc_ping_pong_100k() {
         use crate::parallel_run::{
             NmiPaging, ParallelConfig, ThreadRunOptions, run_threads_rooted,
@@ -1695,6 +1720,11 @@ mod tests {
         use crate::{AccessWidth, GuestPhysicalAddress, LOCAL_APIC_MMIO_BASE, MachineBus};
         use std::sync::atomic::AtomicU64;
         use std::time::Duration;
+        // The busy BSP executes only RDTSC/JMP. An external arm may race a
+        // quantum with uncommitted ticks; account for at most one tick per
+        // two instructions plus the retired-instruction charge of that quantum.
+        const QUANTUM: u64 = 4096;
+        const MAX_LATE_NS: u64 = QUANTUM + QUANTUM.div_ceil(2) * 1_000;
         let Some(mut board) = parallel_ap_board(&[0xf4]) else {
             return;
         };
@@ -1760,7 +1790,7 @@ mod tests {
         let (report, (deadline, observed)) = run_threads_rooted(
             &mut board,
             ParallelConfig {
-                quantum: 4096,
+                quantum: QUANTUM,
                 budget: 100_000_000,
                 ..ParallelConfig::default()
             },
@@ -1798,8 +1828,8 @@ mod tests {
         assert!(host_run >= observed);
         eprintln!("timer deadline={deadline} posted={observed} AP host-run={host_run}");
         assert!(
-            observed >= deadline && observed - deadline <= 4096,
-            "deadline {deadline}, observed {observed}"
+            observed >= deadline && observed - deadline <= MAX_LATE_NS,
+            "deadline {deadline}, observed {observed}, max lateness {MAX_LATE_NS}"
         );
     }
 

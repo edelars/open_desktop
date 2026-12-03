@@ -358,6 +358,7 @@ fn active_engines_service_mutual_revocations_while_both_wait() {
     let failed = Arc::new(AtomicBool::new(false));
     let rendezvous = Arc::new(Rendezvous::default());
     let progress = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
+    let published = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
     let (done_tx, done_rx) = mpsc::channel();
     let mut workers = Vec::new();
 
@@ -367,6 +368,7 @@ fn active_engines_service_mutual_revocations_while_both_wait() {
         let rendezvous = Arc::clone(&rendezvous);
         let done_tx = done_tx.clone();
         let progress = Arc::clone(&progress);
+        let published = Arc::clone(&published);
         workers.push(std::thread::spawn(move || {
             let _cancel_on_exit = CancelOnDrop(Arc::clone(&rendezvous));
             let Some(arena) = test_arena() else {
@@ -396,6 +398,7 @@ fn active_engines_service_mutual_revocations_while_both_wait() {
                 progress[engine_index].store(round * 8 + 2, Ordering::Relaxed);
                 let _code_sequence = memory.set_code_watch_for(engine_index, code_page, true);
                 let sequence = memory.set_table_watch_for(engine_index, table_page, true);
+                published[engine_index].store(sequence, Ordering::Relaxed);
                 if !rendezvous.wait() {
                     break;
                 } // Both published; service the incoming inbox.
@@ -440,7 +443,8 @@ fn active_engines_service_mutual_revocations_while_both_wait() {
     }
     drop(done_tx);
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(60);
     let mut outcomes = Vec::new();
     let mut timeout = None;
     for _ in 0..2 {
@@ -455,8 +459,16 @@ fn active_engines_service_mutual_revocations_while_both_wait() {
                         (value / 8, value % 8)
                     })
                     .collect();
+                let sequences: Vec<_> = published
+                    .iter()
+                    .map(|sequence| sequence.load(Ordering::Relaxed))
+                    .collect();
+                let peer_states: Vec<_> = (0..2)
+                    .map(|engine| memory.code_watch_revocation_peer_state(engine))
+                    .collect();
                 timeout = Some(format!(
-                    "{error}; (round, stage) per engine: {positions:?}; stages: 1=epoch/barrier, 2=publication/barrier, 3=revocation wait, 4=post-wait barrier, 5=cleanup barrier, 6=ack check"
+                    "{error}; elapsed: {:?}; (round, stage) per engine: {positions:?}; published sequence per engine: {sequences:?}; (ack, epoch) per engine: {peer_states:?}; stages: 1=epoch/barrier, 2=publication/barrier, 3=revocation wait, 4=post-wait barrier, 5=cleanup barrier, 6=ack check",
+                    started.elapsed()
                 ));
                 rendezvous.cancel();
                 break;

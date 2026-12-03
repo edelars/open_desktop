@@ -870,8 +870,12 @@ mod tests {
         code
     }
 
+    const WINDOWS_READY_VECTOR: u8 = 0x32;
+    const WINDOWS_READY_HANDLER: u64 = 0x2_4000;
+
     fn windows_smp_bsp_program() -> Vec<u8> {
         let mut code = fixture::enable_lapic();
+        code.push(0xFA); // cli: retain a ready IPI until the atomic sti; hlt
         code.extend(fixture::mov_eax(1 << 24)); // ICR_HIGH: APIC ID 1
         code.extend(fixture::imm(&[0x89, 0x83], 0x310));
         code.extend(fixture::mov_eax(INIT_ASSERT));
@@ -879,8 +883,7 @@ mod tests {
         code.extend(fixture::mov_eax(sipi(SIPI_VECTOR)));
         code.extend(fixture::store_eax(0x300));
         code.extend(fixture::store_eax(0x300)); // second SIPI is harmless after start
-        code.extend(fixture::imm(&[0xB9], fixture::FLAG as u32));
-        code.extend([0x8B, 0x01, 0x85, 0xC0, 0x74, 0xFA]); // wait for AP long mode
+        code.extend([0xFB, 0xF4]); // sti; hlt: wait for AP long mode without burning budget
         code.extend(lock_add_loop(fixture::DATA, 100));
         code.extend(fixture::mov_ebx(LOCAL_APIC_MMIO_BASE as u32));
         code.extend(fixture::send_ipi_from_ebx(fixture::TO_AP, 1));
@@ -894,6 +897,8 @@ mod tests {
         code.extend(fixture::imm(&[0xB9], fixture::FLAG as u32));
         code.extend(fixture::mov_eax(1));
         code.extend([0x89, 0x01]); // publish AP long-mode readiness
+        code.extend(fixture::mov_ebx(LOCAL_APIC_MMIO_BASE as u32));
+        code.extend(fixture::send_ipi_from_ebx(WINDOWS_READY_VECTOR, 0));
         code.push(0xFB); // sti
         code.extend(fixture::HLT_LOOP);
         code
@@ -920,6 +925,21 @@ mod tests {
         board.set_cpuid_profile(CpuidProfile::OdX8664V2Windows);
         board.bus_mut().enable_apic_mmio_windows();
         fixture::system(&mut board, true);
+        let mut ready_gate = [0u8; 16];
+        ready_gate[0..2].copy_from_slice(&(WINDOWS_READY_HANDLER as u16).to_le_bytes());
+        ready_gate[2..4].copy_from_slice(&0x08u16.to_le_bytes());
+        ready_gate[5] = 0x8E;
+        ready_gate[6..8].copy_from_slice(&((WINDOWS_READY_HANDLER >> 16) as u16).to_le_bytes());
+        fixture::patch(
+            &mut board,
+            fixture::IDT_AT + u64::from(WINDOWS_READY_VECTOR) * 16,
+            &ready_gate,
+        );
+        let mut ready_handler = fixture::imm(&[0x41, 0xB8], LOCAL_APIC_MMIO_BASE as u32);
+        ready_handler.extend([0x45, 0x31, 0xD2]); // xor r10d, r10d
+        ready_handler.extend(fixture::imm(&[0x45, 0x89, 0x90], 0xB0)); // LAPIC EOI
+        ready_handler.extend([0x48, 0xCF]); // iretq
+        fixture::patch(&mut board, WINDOWS_READY_HANDLER, &ready_handler);
         let cr3_bsp = fixture::tables(&mut board, fixture::TABLES_0, 0x60_0000, 0);
         fixture::patch(&mut board, fixture::CODE_0, &windows_smp_bsp_program());
         fixture::install(
@@ -975,12 +995,14 @@ mod tests {
         let bsp_ipi = board.local_apic_of(0).unwrap().ipi_counts();
         let ap_ipi = board.local_apic_of(1).unwrap().ipi_counts();
         assert_eq!((bsp_ipi.0[0], ap_ipi.1[0]), (3, 3));
-        assert_eq!((ap_ipi.0[0], bsp_ipi.1[0]), (3, 3));
-        assert!(observations.irq.irqs_delivered >= 6);
+        assert_eq!((ap_ipi.0[0], bsp_ipi.1[0]), (4, 4));
+        assert!(observations.irq.irqs_delivered >= 7);
         let vectors_clear = (0..2).all(|cpu| {
-            [fixture::TO_AP, fixture::TO_BSP].into_iter().all(|vector| {
-                board.local_apic_of(cpu).unwrap().vector_state(vector) == (false, false)
-            })
+            [fixture::TO_AP, fixture::TO_BSP, WINDOWS_READY_VECTOR]
+                .into_iter()
+                .all(|vector| {
+                    board.local_apic_of(cpu).unwrap().vector_state(vector) == (false, false)
+                })
         });
         if turbo {
             for cpu in 0..2 {
@@ -1129,9 +1151,12 @@ mod tests {
         let (report, observations) =
             crate::firmware_board::windows_quantum::run_windows_parallel(&mut board, 100_000, None)
                 .unwrap();
+        let ready = fixture::dword(&mut board, fixture::FLAG);
+        let shared_counter = fixture::dword(&mut board, fixture::DATA);
         assert_eq!(
             report.finished,
-            crate::parallel_run::ParallelFinish::AllIdle
+            crate::parallel_run::ParallelFinish::AllIdle,
+            "parallel exchange report: {report:?}; ready={ready}; shared_counter={shared_counter}"
         );
         assert_eq!((report.threads_started, report.threads_exited), (2, 2));
         assert_eq!(
@@ -1149,12 +1174,15 @@ mod tests {
                 .iter()
                 .map(|o| o.smp.irq.irqs_delivered)
                 .sum::<u64>()
-                >= 6
+                >= 7
         );
         for cpu in 0..2 {
             assert_eq!(board.vcpu(cpu).unwrap().activity(), CpuActivity::Halted);
-            assert_eq!(board.local_apic_of(cpu).unwrap().ipi_counts().0[0], 3);
-            for vector in [fixture::TO_AP, fixture::TO_BSP] {
+            assert_eq!(
+                board.local_apic_of(cpu).unwrap().ipi_counts().0[0],
+                if cpu == 0 { 3 } else { 4 }
+            );
+            for vector in [fixture::TO_AP, fixture::TO_BSP, WINDOWS_READY_VECTOR] {
                 assert_eq!(
                     board.local_apic_of(cpu).unwrap().vector_state(vector),
                     (false, false)
@@ -1169,6 +1197,7 @@ mod tests {
         }
         assert_eq!(fixture::dword(&mut board, fixture::COUNTER_0), 3);
         assert_eq!(fixture::dword(&mut board, fixture::COUNTER_1), 3);
+        assert_eq!(fixture::dword(&mut board, fixture::FLAG), 1);
     }
 
     #[test]

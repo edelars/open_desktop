@@ -4516,6 +4516,8 @@ impl LoadedFirmwareBoard {
                 journal.set_retired_base(retired);
                 journal.set_exceptions_base(exceptions_delivered);
             }
+            let irq_observation_policy =
+                crate::irq_source::IrqObservationPolicy::for_mode(board.bus.execution_mode());
             let report = if turbo_quantum {
                 // The merged transition skips the services between quanta: only for a board
                 // whose devices have no work of their own in virtual time (xHCI port resets, NIC
@@ -4647,6 +4649,7 @@ impl LoadedFirmwareBoard {
                             ),
                             device_accesses: Some(&*device_accesses),
                             polled: None,
+                            observation_policy: irq_observation_policy,
                             cr8: cr8_link.as_ref(),
                         }),
                         crate::turbo::TurboHook {
@@ -4691,6 +4694,7 @@ impl LoadedFirmwareBoard {
                         // PERF-05: the count of the guest device accesses of this bus.
                         device_accesses: Some(&*device_accesses),
                         polled: None,
+                        observation_policy: irq_observation_policy,
                         cr8: cr8_link.as_ref(),
                     }),
                     board.checkpoints.as_mut(),
@@ -10198,6 +10202,35 @@ mod tests {
     /// IOAPIC windows are served, the clock owner and IA32_APIC_BASE are members, and no 8259
     /// source is installed. The Linux guest keeps the 8259 source and has no CR8 member.
     #[test]
+    fn windows_n1_irq_source_allows_multi_instruction_turbo_run() {
+        let mut code = Vec::new();
+        for _ in 0..64 {
+            code.extend_from_slice(&[0x48, 0xff, 0xc3]); // inc rbx
+        }
+        code.push(0xf4); // hlt with IF=0
+        let mut board = load_firmware_image(&minor2_image(&code), &linux_config()).unwrap();
+        let Some(arena) = crate::turbo::test_arena() else {
+            assert!(!cfg!(all(target_os = "macos", target_arch = "aarch64")));
+            return;
+        };
+        assert!(board.enable_turbo(arena));
+        let run = crate::run_firmware_unified_guest(
+            &mut board,
+            1_000,
+            None,
+            Vec::new(),
+            None,
+            false,
+            crate::UnifiedGuest::Windows,
+        )
+        .unwrap();
+        assert_eq!(run.run.exit, PagedProbeExit::Halted);
+        assert_eq!(board.state().gpr[Register::Rbx as usize], 64);
+        let stats = board.turbo_engine().unwrap().stats;
+        assert!(stats.runs > 0 && stats.retired > stats.runs, "{stats:?}");
+    }
+
+    #[test]
     fn s7_32_the_windows_unified_run_binds_cr8_to_the_lapic_tpr() {
         let mut image = minor2_image(&vec![0x90u8; 0x80]);
         #[rustfmt::skip]
@@ -14304,6 +14337,7 @@ mod tests {
                     boundary_flags: 0,
                     device_accesses: Some(&*device_accesses),
                     polled: None,
+                    observation_policy: crate::irq_source::IrqObservationPolicy::CacheableOnly,
                     cr8: None,
                 }),
                 None,
