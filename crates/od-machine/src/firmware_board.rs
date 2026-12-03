@@ -7521,6 +7521,195 @@ mod tests {
     }
 
     #[test]
+    fn tools_pci_io_keeps_primary_writable_and_tools_sealed() {
+        use crate::nvme::InMemoryBackend;
+
+        let mut config = tools_profile();
+        let tools_bytes: Arc<[u8]> = Arc::from(vec![0x72; 1 << 20]);
+        config.tools_nvme.as_mut().unwrap().bytes = tools_bytes.clone();
+        let image = test_image(&[0xf4], &[(0x2a, &17u16.to_le_bytes())]);
+        let mut board = assemble_board(&config, PciEcam::new(), None, None)
+            .unwrap()
+            .load_firmware(&image, 0x40)
+            .unwrap();
+        board
+            .nvme()
+            .unwrap()
+            .attach_backend(Box::new(
+                InMemoryBackend::from_bytes(vec![0x31; 1 << 20]).unwrap(),
+            ))
+            .unwrap();
+        let phys = GuestPhysicalAddress::new;
+        let bases = [NVME_PCI_BAR_BASE, EXTRA_NVME_BASES[0]];
+        for (index, slot) in [4u64, 8].into_iter().enumerate() {
+            let cfg = PCI_ECAM_DESCRIPTOR.base + (slot << 15);
+            assert_eq!(
+                board
+                    .bus_mut()
+                    .read_physical(phys(cfg + 0x10), AccessWidth::Dword)
+                    .unwrap(),
+                bases[index] | 4
+            );
+            board
+                .bus_mut()
+                .write_physical(phys(cfg + 4), AccessWidth::Dword, 6, |_| {})
+                .unwrap();
+        }
+        let init = |board: &mut LoadedFirmwareBoard, index: usize| {
+            let base = bases[index];
+            let mem = 0x30_0000 + index as u64 * 0x1_0000;
+            let (asq, acq, iosq, iocq) = (mem, mem + 0x1000, mem + 0x2000, mem + 0x3000);
+            for (offset, width, value) in [
+                (0x24, AccessWidth::Dword, 0x000f_000f),
+                (0x28, AccessWidth::Qword, asq),
+                (0x30, AccessWidth::Qword, acq),
+                (0x14, AccessWidth::Dword, 0x0046_0001),
+            ] {
+                board
+                    .bus_mut()
+                    .write_physical(phys(base + offset), width, value, |_| {})
+                    .unwrap();
+            }
+            let mut admin = [0u8; 128];
+            for (at, opcode, cid, prp, cdw11) in
+                [(0, 5u32, 1u32, iocq, 1u32), (64, 1, 2, iosq, 1 | (1 << 16))]
+            {
+                admin[at..at + 4].copy_from_slice(&(opcode | (cid << 16)).to_le_bytes());
+                admin[at + 24..at + 32].copy_from_slice(&prp.to_le_bytes());
+                admin[at + 40..at + 44].copy_from_slice(&(1u32 | (15 << 16)).to_le_bytes());
+                admin[at + 44..at + 48].copy_from_slice(&cdw11.to_le_bytes());
+            }
+            board
+                .bus_mut()
+                .write_flat_bytes(phys(asq), &admin, |_| {})
+                .unwrap();
+            board
+                .bus_mut()
+                .write_physical(phys(base + 0x1000), AccessWidth::Dword, 2, |_| {})
+                .unwrap();
+            assert_eq!(
+                board
+                    .nvme_at(index)
+                    .unwrap()
+                    .service(board.bus_mut(), |_| {})
+                    .completions,
+                2
+            );
+            for n in 0..2u64 {
+                let mut cqe = [0u8; 16];
+                board
+                    .bus_mut()
+                    .read_flat_bytes(phys(acq + n * 16), &mut cqe)
+                    .unwrap();
+                let status = u32::from_le_bytes(cqe[12..16].try_into().unwrap());
+                assert_eq!(status & 0xffff, n as u32 + 1);
+                assert_eq!((status >> 16) & 0x7fff, 1);
+            }
+        };
+        let io = |board: &mut LoadedFirmwareBoard,
+                  index: usize,
+                  sequence: u32,
+                  opcode: u32,
+                  lba: u64,
+                  value: u8,
+                  expected_status: u32| {
+            let base = bases[index];
+            let mem = 0x30_0000 + index as u64 * 0x1_0000;
+            let data = mem + 0x4000;
+            board
+                .bus_mut()
+                .write_flat_bytes(
+                    phys(data),
+                    &[if opcode == 2 { !value } else { value }; 512],
+                    |_| {},
+                )
+                .unwrap();
+            let mut command = [0u8; 64];
+            command[..4].copy_from_slice(&(opcode | ((sequence + 3) << 16)).to_le_bytes());
+            command[4..8].copy_from_slice(&1u32.to_le_bytes());
+            command[24..32].copy_from_slice(&data.to_le_bytes());
+            command[40..48].copy_from_slice(&lba.to_le_bytes());
+            board
+                .bus_mut()
+                .write_flat_bytes(
+                    phys(mem + 0x2000 + u64::from(sequence) * 64),
+                    &command,
+                    |_| {},
+                )
+                .unwrap();
+            board
+                .bus_mut()
+                .write_physical(
+                    phys(base + 0x1008),
+                    AccessWidth::Dword,
+                    u64::from(sequence + 1),
+                    |_| {},
+                )
+                .unwrap();
+            assert_eq!(
+                board
+                    .nvme_at(index)
+                    .unwrap()
+                    .service(board.bus_mut(), |_| {})
+                    .completions,
+                1
+            );
+            let mut cqe = [0u8; 16];
+            board
+                .bus_mut()
+                .read_flat_bytes(phys(mem + 0x3000 + u64::from(sequence) * 16), &mut cqe)
+                .unwrap();
+            let status = u32::from_le_bytes(cqe[12..16].try_into().unwrap());
+            assert_eq!(status & 0xffff, sequence + 3);
+            assert_eq!((status >> 16) & 1, 1);
+            assert_eq!((status >> 17) & 0x7ff, expected_status);
+            if opcode == 2 {
+                let mut result = [0u8; 512];
+                board
+                    .bus_mut()
+                    .read_flat_bytes(phys(data), &mut result)
+                    .unwrap();
+                assert_eq!(result, [value; 512]);
+            }
+        };
+        for index in 0..2 {
+            init(&mut board, index);
+        }
+        io(&mut board, 0, 0, 1, 1, 0x53, 0);
+        io(&mut board, 1, 0, 1, 1, 0x95, 0x20);
+        for (index, written, neighbor) in [(0, 0x53, 0x31), (1, 0x72, 0x72)] {
+            io(&mut board, index, 1, 2, 1, written, 0);
+            io(&mut board, index, 2, 2, 0, neighbor, 0);
+            io(&mut board, index, 3, 2, 2, neighbor, 0);
+        }
+        for index in 0..2 {
+            board.nvme_at(index).unwrap().platform_reset();
+            assert!(!board.nvme_at(index).unwrap().is_ready());
+            assert!(board.nvme_at(1 - index).unwrap().is_ready());
+            init(&mut board, index);
+            io(
+                &mut board,
+                index,
+                0,
+                2,
+                1,
+                if index == 0 { 0x53 } else { 0x72 },
+                0,
+            );
+        }
+        board.tools_nvme().unwrap().platform_reset();
+        assert!(board.nvme().unwrap().is_ready());
+        let replacement = InMemoryBackend::new(2048).unwrap();
+        let (error, _) = board
+            .tools_nvme()
+            .unwrap()
+            .try_attach_backend_read_only(replacement)
+            .unwrap_err();
+        assert_eq!(error, crate::nvme::NvmeAttachError::BackendSealed);
+        assert!(tools_bytes.iter().all(|&byte| byte == 0x72));
+    }
+
+    #[test]
     fn tools_pci_profile_accepts_no_primary_nvme() {
         let mut config = tools_profile();
         config.nvme.clear();

@@ -995,3 +995,5 @@ S11-27 runtime trust: test-only process fixture проверила A→B→A д�
 **S11-27, реальный отказ send (2026-12-03):** host-only fixture проверила отказ реального send до последнего байта START ACK и teardown без quantum; подробности и ограничения — [отчёт](../reports/STAGE_11_REPORT.md#s11-27-control-v3-tools-route), [ISSUE-736](../KNOWN_ISSUES.md#issue-736). Независимое Sol/high ревью — PASS без P1/P2/P3.
 
 **S11-27, ABI refusal ownership:** host-only проверки расширены для сохранения результата quantum при доступных отказах и сохранения реального media token при отказах create. Непокрытые failure-состояния и точные результаты — [отчёт](../reports/STAGE_11_REPORT.md#s11-27-публичный-product-session-abi), [ISSUE-736](../KNOWN_ISSUES.md#issue-736).
+
+**S11-27, изоляция NVMe на host:** production tools PCI board проверена через очереди и DMA обоих контроллеров, включая защиту tools от записи и отдельные сбросы. Firmware и ОС не исполнялись; независимое Sol/high ревью — PASS без P1/P2/P3. Оставшиеся условия — [отчёт](../reports/STAGE_11_REPORT.md#s11-27-host-only-изоляция-nvme) и [ISSUE-736](../KNOWN_ISSUES.md#issue-736).
