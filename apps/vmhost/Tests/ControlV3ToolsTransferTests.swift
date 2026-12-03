@@ -60,6 +60,7 @@ final class ControlV3ToolsTransferTests: XCTestCase {
         let quantumReturned = DispatchSemaphore(value: 0), hostFinished = DispatchSemaphore(value: 0)
         let eventsLock = NSLock()
         var events: [(String, UInt32)] = []
+        var createResult: (UInt32, UInt64, UInt64)?
         defer { unblock.signal(); allowQuantumResult.signal() }
         let owner = PreparedToolsMediaOwner(testCapture: { _ in
             if scenario.hasSuffix("Safe") || scenario.hasSuffix("Fatal") {
@@ -87,7 +88,9 @@ final class ControlV3ToolsTransferTests: XCTestCase {
             }
             if scenario.hasPrefix("transfer") && name == "quantum" { quantumReturned.signal(); allowQuantumResult.wait() }
             if scenario.hasPrefix("transfer") && name == "stop" { stopCalled.signal() }
-        }, beforePreparationWait: { cleanupWaiting.signal() })
+        }, beforePreparationWait: { cleanupWaiting.signal() }, afterCreate: { status, media, handle in
+            eventsLock.lock(); createResult = (status, media, handle); eventsLock.unlock()
+        })
         let finished = expectation(description: "host stopped")
         DispatchQueue.global().async { XCTAssertEqual(host.serve(), scenario == "eof" || scenario == "transferEOF" || scenario.hasPrefix("lateEOF") || scenario.hasSuffix("Fatal") ? 6 : 0); hostFinished.signal(); finished.fulfill() }
         func send(_ frames: [ControlV3.Frame]) throws {
@@ -153,28 +156,47 @@ final class ControlV3ToolsTransferTests: XCTestCase {
             return
         }
         guard case .toolsStatus(_, 1, 2, 3, 0) = try receive() else { return XCTFail("READY") }
-        // Invalid generation must leave the ready token available for the next request.
-        try send([ControlV3.Message.start(operation: 0, config: 1, preparation: 2).frame(requestID: 3)])
-        guard case .error(14, _, _, _, _, _, _) = try receive() else { return XCTFail("wrong generation") }
+        // Every rejected request is followed by another request using the same live slot.
+        let invalid: [(ControlV3.Message, UInt32)] = [
+            (.start(operation: 0, config: 2, preparation: 1), 5),
+            (.start(operation: 0, config: 1, preparation: 2), 14),
+            (.cancel(config: 2, preparation: 1, request: 2), 5),
+            (.cancel(config: 1, preparation: 2, request: 2), 14),
+            (.cancel(config: 1, preparation: 1, request: 99), 14),
+            (.prepare(config: 1, release: Array("/".utf8)), 11),
+            (.prepare(config: 1, release: Array("1.0".utf8)), 12),
+        ]
+        for (index, item) in invalid.enumerated() {
+            try send([item.0.frame(requestID: UInt32(index + 3))])
+            guard case let .error(code, _, _, _, _, _, _) = try receive(), code == item.1 else {
+                return XCTFail("unexpected refusal for rejected request \(index)")
+            }
+        }
         XCTAssertNotEqual(captured, 0)
         if scenario == "eof" {
             XCTAssertEqual(shutdown(fds[1], SHUT_WR), 0)
         } else if scenario == "cancel" {
-            try send([ControlV3.Message.cancel(config: 1, preparation: 1, request: 2).frame(requestID: 4)])
+            try send([ControlV3.Message.cancel(config: 1, preparation: 1, request: 2).frame(requestID: 10)])
             guard case .ack = try receive() else { return XCTFail("CANCEL") }
             XCTAssertEqual(od_tools_media_release_v1(captured), 10)
-            try send([ControlV3.Message.stop(operation: 0, config: 1).frame(requestID: 5)])
+            try send([ControlV3.Message.stop(operation: 0, config: 1).frame(requestID: 11)])
             guard case .ack = try receive() else { return XCTFail("STOP") }
         } else if scenario == "refusal" || scenario == "createRefusal" {
             let operation: UInt64 = scenario == "refusal" ? 1 : 0
-            try send([ControlV3.Message.start(operation: operation, config: 1, preparation: 1).frame(requestID: 4)])
+            try send([ControlV3.Message.start(operation: operation, config: 1, preparation: 1).frame(requestID: 10)])
             let expected: UInt32 = scenario == "refusal" ? 9 : 21
             guard case let .error(code, _, _, _, _, _, _) = try receive(), code == expected else { return XCTFail("START refusal") }
+            if scenario == "createRefusal" {
+                eventsLock.lock(); let observed = createResult; eventsLock.unlock()
+                XCTAssertEqual(observed?.0, 6)
+                XCTAssertEqual(observed?.1, captured, "ABI must return the original token before cleanup")
+                XCTAssertEqual(observed?.2, 0)
+            }
             XCTAssertEqual(od_tools_media_release_v1(captured), 10)
-            try send([ControlV3.Message.stop(operation: 0, config: 1).frame(requestID: 5)])
+            try send([ControlV3.Message.stop(operation: 0, config: 1).frame(requestID: 11)])
             guard case .ack = try receive() else { return XCTFail("STOP") }
         } else {
-            let start = try ControlV3.Message.start(operation: 0, config: 1, preparation: 1).frame(requestID: 4)
+            let start = try ControlV3.Message.start(operation: 0, config: 1, preparation: 1).frame(requestID: 10)
             try send([start, start])
             guard case .ack(_, 0, _, _, 1) = try receive(), case .ack(_, 1, _, _, 1) = try receive() else { return XCTFail("START") }
             XCTAssertEqual(od_tools_media_release_v1(captured), 10)
@@ -182,7 +204,7 @@ final class ControlV3ToolsTransferTests: XCTestCase {
             if scenario == "transferEOF" {
                 XCTAssertEqual(shutdown(fds[1], SHUT_WR), 0)
             } else {
-                try send([ControlV3.Message.stop(operation: 0, config: 1).frame(requestID: 5)])
+                try send([ControlV3.Message.stop(operation: 0, config: 1).frame(requestID: 11)])
             }
             XCTAssertEqual(stopCalled.wait(timeout: .now() + 10), .success)
             XCTAssertEqual(hostFinished.wait(timeout: .now() + .milliseconds(100)), .timedOut)

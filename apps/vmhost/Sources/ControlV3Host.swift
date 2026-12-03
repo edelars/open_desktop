@@ -47,6 +47,7 @@ final class ControlV3Host {
     private var testABIObserver: ((String, UInt32) -> Void)?
     private var testAfterDrain: ((() -> Void) -> Void)?
     private var testBeforePreparationWait: (() -> Void)?
+    private var testAfterCreate: ((UInt32, UInt64, UInt64) -> Void)?
     #endif
 
     private init(fd: Int32, bundle: String) {
@@ -63,13 +64,15 @@ final class ControlV3Host {
     // In-process tests only; the command-line route always uses the production initializer.
     init(testFD: Int32, bundle: String, tools: PreparedToolsMediaOwner, firmware: @escaping () -> [UInt8]?,
          writeLimit: ((Int, Int) -> Int)? = nil, abiObserver: ((String, UInt32) -> Void)? = nil,
-         afterDrain: ((() -> Void) -> Void)? = nil, beforePreparationWait: (() -> Void)? = nil) {
+         afterDrain: ((() -> Void) -> Void)? = nil, beforePreparationWait: (() -> Void)? = nil,
+         afterCreate: ((UInt32, UInt64, UInt64) -> Void)? = nil) {
         self.fd = testFD
         stream = ControlV3Stream(fd: testFD)
         stream.testWriteLimit = writeLimit
         testABIObserver = abiObserver
         testAfterDrain = afterDrain
         testBeforePreparationWait = beforePreparationWait
+        testAfterCreate = afterCreate
         self.tools = tools
         loadFirmware = firmware
         do { lock = try BundleLock.acquire(bundlePath: bundle) }
@@ -280,6 +283,9 @@ final class ControlV3Host {
             let status = firmware.withUnsafeBytes { bytes in
                 od_product_session_create_v1(&native, bytes.bindMemory(to: UInt8.self).baseAddress, UInt64(bytes.count), &media, &handle)
             }
+            #if DEBUG
+            testAfterCreate?(status, media, handle)
+            #endif
             if status != 0 {
                 let code: UInt32
                 switch status { case 2: code = 8; case 4: code = 22; case 5: code = 25; case 6: code = 21; case 7: code = 26; default: try fatal(code: 30, outcome: 0, status: 6); return }
