@@ -46,6 +46,14 @@ def main():
         unaligned.write_bytes(b"x")
         executable = root / "smoke"
         subprocess.run(["xcrun", "clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", ROOT / "include",
+                        ROOT / "tools/build/product_session_abi_smoke.c", ROOT / "target/debug/libod_host.a",
+                        "-framework", "Security", "-framework", "CoreFoundation", "-framework", "AudioToolbox",
+                        "-framework", "CoreAudio", "-framework", "Foundation", "-o", executable], check=True)
+        product_args = [executable, image, metadata]
+        if "OD_PRODUCT_SESSION_FIRMWARE" in os.environ:
+            product_args.append(os.environ["OD_PRODUCT_SESSION_FIRMWARE"])
+        subprocess.run(product_args, check=True)
+        subprocess.run(["xcrun", "clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", ROOT / "include",
                         ROOT / "tools/build/tools_media_abi_smoke.c", ROOT / "target/debug/libod_host.a",
                         "-framework", "Security", "-framework", "CoreFoundation", "-framework", "AudioToolbox",
                         "-framework", "CoreAudio", "-framework", "Foundation", "-o", executable], check=True)

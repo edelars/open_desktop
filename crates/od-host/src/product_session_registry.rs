@@ -1,4 +1,4 @@
-//! Internal product session admission and owner-thread proxy. No C ABI is exported.
+//! Product session admission and owner-thread proxy.
 use std::sync::{Arc, Mutex};
 
 use od_machine::{
@@ -64,7 +64,7 @@ struct State {
 pub(crate) struct Registry {
     state: Mutex<State>,
 }
-/// The future product ABI must use this process-wide admission slot.
+/// The process-wide product ABI admission slot.
 pub(crate) static PRODUCT_SESSIONS: Registry = Registry::new();
 
 impl Registry {
@@ -78,12 +78,24 @@ impl Registry {
     }
 
     // Firmware and configuration have already been validated and copied by the caller.
+    #[cfg(test)]
     pub(crate) fn create(
         &self,
         firmware: Vec<u8>,
         ram: u64,
         rtc: u64,
         token: Option<u64>,
+    ) -> Result<u64, Error> {
+        self.create_published(firmware, ram, rtc, token, |_| {})
+    }
+
+    pub(crate) fn create_published(
+        &self,
+        firmware: Vec<u8>,
+        ram: u64,
+        rtc: u64,
+        token: Option<u64>,
+        publish: impl FnOnce(u64),
     ) -> Result<u64, Error> {
         let id = {
             let mut state = self.state.lock().expect("session registry poisoned");
@@ -100,17 +112,26 @@ impl Registry {
             .map(MediaTransfer::reserve)
             .transpose()
             .map_err(Error::Media)?;
-        let worker = Worker::create(firmware, ram, rtc, media).map_err(Error::Create)?;
+        let mut worker = Worker::create(firmware, ram, rtc, media).map_err(Error::Create)?;
         let stop = worker.stop_handle();
+        let media = worker.take_pending_media();
         let worker = Arc::new(worker);
         let mut state = self.state.lock().expect("session registry poisoned");
         assert!(matches!(state.slot, Slot::Creating(current) if current == id));
-        state.slot = Slot::Running {
-            id,
-            worker,
-            stop,
-            execution: Execution::Idle,
+        let commit = || {
+            state.slot = Slot::Running {
+                id,
+                worker,
+                stop,
+                execution: Execution::Idle,
+            };
+            publish(id);
         };
+        if let Some(media) = media {
+            media.commit(commit);
+        } else {
+            commit();
+        }
         std::mem::forget(reservation);
         Ok(id)
     }

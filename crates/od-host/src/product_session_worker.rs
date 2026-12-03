@@ -1,4 +1,4 @@
-//! Private owner-thread preparation for a future product session. No C ABI is exposed here.
+//! Owner-thread machine preparation for the product session ABI.
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::{self, JoinHandle};
 
@@ -28,12 +28,14 @@ enum Command {
     Destroy,
 }
 
-type SetupResult = Result<FirmwareUnifiedStop, (CreateError, Option<MediaTransfer>)>;
+type SetupResult =
+    Result<(FirmwareUnifiedStop, Option<MediaTransfer>), (CreateError, Option<MediaTransfer>)>;
 
 /// The machine and executor never leave their owner thread. This is not yet a session registry.
 pub(crate) struct Worker {
     commands: SyncSender<Command>,
     stop: FirmwareUnifiedStop,
+    pending_media: Option<MediaTransfer>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -66,9 +68,10 @@ impl Worker {
             })
             .map_err(|_| CreateError::Worker)?;
         match ready_rx.recv() {
-            Ok(Ok(stop)) => Ok(Self {
+            Ok(Ok((stop, pending_media))) => Ok(Self {
                 commands,
                 stop,
+                pending_media,
                 thread: Some(thread),
             }),
             Ok(Err((error, media))) => {
@@ -84,6 +87,10 @@ impl Worker {
                 panic!("product worker exited without reporting setup");
             }
         }
+    }
+
+    pub(crate) fn take_pending_media(&mut self) -> Option<MediaTransfer> {
+        self.pending_media.take()
     }
 
     pub(crate) fn request_stop(&self) {
@@ -157,22 +164,27 @@ fn owner(
             return;
         }
     };
-    if let Some(media) = media {
+    let pending_media = if let Some(media) = media {
         let handle = executor
             .board()
             .tools_nvme()
             .expect("configured tools endpoint");
-        if let Err((error, media)) = media.try_attach(&handle) {
-            drop(handle);
-            drop(executor);
-            let _ = ready.send(Err((CreateError::Attach(error), Some(media))));
-            return;
+        match media.try_attach_deferred(&handle) {
+            Ok(media) => Some(media),
+            Err((error, media)) => {
+                drop(handle);
+                drop(executor);
+                let _ = ready.send(Err((CreateError::Attach(error), Some(media))));
+                return;
+            }
         }
-    }
-    // Attachment has committed. Losing the receiver at this point cannot be
-    // reported as a safe refusal because the original media token is consumed.
+    } else {
+        None
+    };
+    // Attachment sealed ownership. The receipt retains the media reservation until
+    // session publication; losing it is fatal, never a recoverable refusal.
     ready
-        .send(Ok(executor.stop_handle()))
+        .send(Ok((executor.stop_handle(), pending_media)))
         .expect("product worker lost its creator after media commit");
     while let Ok(command) = commands.recv() {
         match command {

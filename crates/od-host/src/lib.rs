@@ -29,7 +29,8 @@ pub mod persistent_nvme;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod process_clock;
 #[cfg(target_os = "macos")]
-#[allow(dead_code)] // Internal registry; no product ABI admission yet.
+mod product_session_abi_v1;
+#[cfg(target_os = "macos")]
 mod product_session_registry;
 #[cfg(target_os = "macos")]
 #[allow(dead_code)] // Internal preparation for the product session; no C admission yet.

@@ -132,18 +132,30 @@ impl MediaTransfer {
 
     /// Return the reservation on refusal so the worker can drop the temporary board first.
     pub(crate) fn try_attach(
-        mut self,
+        self,
         handle: &od_machine::NvmeHandle,
     ) -> Result<(), (od_machine::NvmeAttachError, Self)> {
+        match self.try_attach_deferred(handle) {
+            Ok(transfer) => {
+                transfer.commit(|| {});
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+    pub(crate) fn try_attach_deferred(
+        mut self,
+        handle: &od_machine::NvmeHandle,
+    ) -> Result<Self, (od_machine::NvmeAttachError, Self)> {
         // Holding the mutex across the ownership move poisons the registry on panic;
         // a lost snapshot must never look like a safely recoverable refusal.
-        let mut registry = REGISTRY.lock().expect("tools media registry poisoned");
+        let registry = REGISTRY.lock().expect("tools media registry poisoned");
         assert!(matches!(registry.slot, Slot::Transferring(token) if token == self.token));
         let snapshot = self.snapshot.take().expect("transfer snapshot missing");
         match snapshot.try_attach(handle) {
             Ok(()) => {
-                registry.slot = Slot::Empty;
-                Ok(())
+                drop(registry);
+                Ok(self)
             }
             Err((error, snapshot)) => {
                 self.snapshot = Some(snapshot);
@@ -152,10 +164,21 @@ impl MediaTransfer {
             }
         }
     }
+    pub(crate) fn commit(self, publish: impl FnOnce()) {
+        assert!(self.snapshot.is_none());
+        let mut registry = REGISTRY.lock().expect("tools media registry poisoned");
+        assert!(matches!(registry.slot, Slot::Transferring(token) if token == self.token));
+        publish();
+        registry.slot = Slot::Empty;
+        std::mem::forget(self);
+    }
 }
 
 impl Drop for MediaTransfer {
     fn drop(&mut self) {
+        if self.snapshot.is_none() {
+            panic!("attached media receipt lost before commit");
+        }
         if let Some(snapshot) = self.snapshot.take() {
             let mut registry = REGISTRY.lock().expect("tools media registry poisoned");
             assert!(matches!(registry.slot, Slot::Transferring(token) if token == self.token));
@@ -369,7 +392,9 @@ mod tests {
             }
         }
         let media = MediaTransfer::reserve(token).unwrap();
-        let worker = Worker::create(image(), 128 * 1024 * 1024, 0, Some(media)).unwrap();
+        let mut worker = Worker::create(image(), 128 * 1024 * 1024, 0, Some(media)).unwrap();
+        assert!(matches!(REGISTRY.lock().unwrap().slot, Slot::Transferring(t) if t == token));
+        worker.take_pending_media().unwrap().commit(|| {});
         assert!(matches!(REGISTRY.lock().unwrap().slot, Slot::Empty));
         drop(worker);
     }

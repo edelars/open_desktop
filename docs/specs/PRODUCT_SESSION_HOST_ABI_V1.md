@@ -1,6 +1,6 @@
 # Product CPU/board session host ABI v1
 
-**Status: proposed contract, 2026-12-02; not implemented or admitted for production.** This draft fixes the proposed C surface for the next bounded S11-27 slice. There is no product header, exported implementation or VMHost control route yet. [ADR-0032](../decisions/ADR-0032-tools-media-session.md) remains unaccepted; S11-27 and Windows guest acceptance remain open. The declarations below are the draft source of truth until the reviewed header is introduced at `include/open_desktop/product_session_abi_v1.h`; that implementation slice must make the header normative and check its layout against this document.
+**Status: bounded public host implementation, 2026-12-02; independent Sol/high code review PASS without P1/P2, not admitted for production.** The [public header](../../include/open_desktop/product_session_abi_v1.h) is the normative source for C declarations, layout and constants; this document defines their ownership and execution contract. The exports in `od-host` now connect the public surface to the process-wide session registry and owner-thread worker. No VMHost/control route exists. [ADR-0032](../decisions/ADR-0032-tools-media-session.md) remains unaccepted; S11-27 and Windows guest acceptance remain open.
 
 ## Scope and admission boundary
 
@@ -14,41 +14,7 @@ This namespace is independent of [display ABI](DISPLAY_HOST_ABI_V1.md), [S0-09 s
 
 All integers use native host representation. Statuses, profiles and outcomes cross C as fixed-width integers, never C or Rust enums. Structs are naturally aligned, not packed, serialized or cast from wire records.
 
-```c
-#include <stdint.h>
-
-typedef struct od_product_session_config_v1 {
-    uint32_t struct_size;
-    uint32_t flags;
-    uint32_t profile;
-    uint32_t vcpu_count;
-    uint64_t ram_bytes;
-    uint64_t rtc_base_unix_seconds;
-    uint64_t reserved0;
-} od_product_session_config_v1;
-
-typedef struct od_product_session_quantum_result_v1 {
-    uint32_t struct_size;
-    uint32_t outcome;
-    uint64_t instructions_retired;
-    uint64_t virtual_ns;
-} od_product_session_quantum_result_v1;
-
-uint32_t od_product_session_abi_version(void);
-uint64_t od_product_session_abi_capabilities_v1(void);
-uint32_t od_product_session_create_v1(
-    const od_product_session_config_v1 *config,
-    const uint8_t *firmware_bytes,
-    uint64_t firmware_len,
-    uint64_t *inout_tools_media_handle,
-    uint64_t *out_session_handle);
-uint32_t od_product_session_run_quantum_v1(
-    uint64_t session_handle,
-    uint64_t instruction_budget,
-    od_product_session_quantum_result_v1 *out_result);
-uint32_t od_product_session_request_stop_v1(uint64_t session_handle);
-uint32_t od_product_session_destroy_v1(uint64_t session_handle);
-```
+Use the declarations in [product_session_abi_v1.h](../../include/open_desktop/product_session_abi_v1.h); do not reproduce a separate declaration set in a caller.
 
 `od_product_session_abi_version()` returns `OD_PRODUCT_SESSION_ABI_VERSION_V1 = 0x00010000`, an opaque exact-match identifier. The capability function has two assigned bits: `OD_PRODUCT_SESSION_CAP_WINDOWS_UNIFIED_V1 = 1` and `OD_PRODUCT_SESSION_CAP_PREPARED_TOOLS_V1 = 2`; all other bits are zero. The tools bit requires the Windows bit and the transactional transfer described below. Version alone promises neither bit. A build unable to implement a capability clears it and refuses the corresponding create with `UNSUPPORTED_HOST`. The functions may be queried without creating a worker or machine.
 
@@ -96,7 +62,7 @@ All recoverable failure points must precede irreversible ownership transfer, or 
 
 On a safe failure, the Rust worker first destroys every temporary board/backend reference, exits and is joined; the media reservation then restores the original Ready token, the session slot is released, and only then may create return. No unpublished token or worker remains for the caller to clean up. Exhaustion, spawn and setup refusals follow the same rule.
 
-On success a single commit consumes the media entry, transfers its exact owned snapshot to the session, publishes the session identifier and completes the handle writes. No safe failure is permitted after that commit. The media registry becomes empty and may prepare a later resource; that new token does not alter the active session. After commit, only session teardown releases the attached snapshot. VMHost still owns the sole returned session token, including when a START response cannot be delivered. On any failed attempt VMHost releases its retained media token and requires new explicit admission for another START; refusal does not authorize automatic retry.
+On success the worker returns a deferred media receipt after attaching the exact owned snapshot. The media entry remains reserved while the session registry holds its publication lock and receipt commit acquires the media registry lock. With both locks held, commit first installs the live session, then writes zero to the media slot and the session identifier to the output slot, and finally marks the media registry empty before releasing either lock. No safe failure is permitted after that commit. The media registry becomes empty and may prepare a later resource; that new token does not alter the active session. After commit, only session teardown releases the attached snapshot. VMHost still owns the sole returned session token, including when a START response cannot be delivered. On any failed attempt VMHost releases its retained media token and requires new explicit admission for another START; refusal does not authorize automatic retry.
 
 ## Worker, execution and STOP
 
@@ -149,8 +115,10 @@ Quantum checks result/budget before handle lookup, then live state and admission
 
 ## Implementation and verification gates
 
-This document is a draft, not evidence that the current internals already satisfy it. The internal media registry has an ownership-preserving transfer reservation and attach commit connected to a private session registry; no public product session is exported. The original `ToolsNvmeConfig` couples owned bytes with topology and its consuming snapshot attach loses the snapshot on refusal; a separate empty tools topology and `try_attach` seam that returns ownership on validation refusal are now present. A successful attach cannot be detached or rolled back. Product-session integration and its independent review are still required before the tools bit can be set. The internal Windows unified executor retains board and profile cells across calls; its private registry is not connected to the product ABI, and the complete quantum and reset gates below remain open. Existing host-stop machinery is a building block, not evidence for this proxy's concurrency contract.
+The public implementation validates caller ranges and configuration before passing owned firmware to the registry/worker. C declarations and Rust exports now exist; the supported build reports Windows-unified and prepared-tools capability bits. Worker setup does not execute CPU. A deferred receipt keeps the media registry reserved after attach until session publication; no safely returned failure follows this commit. The private ownership-preserving `try_attach` path remains responsible for returning the original snapshot on a safe setup refusal. No detach or successful-attach rollback is introduced.
+
+Host-only verification of this bounded slice is recorded in the [stage report](../reports/STAGE_11_REPORT.md#s11-27-публичный-product-session-abi). Independent Sol/high code review passed without P1/P2 findings. These checks do not establish the full contract matrix below, production admission, a VMHost route or guest compatibility.
 
 Implementation slices must check C/Rust layout and offsets; pointer alignment/overflow/all overlaps and untouched outputs on refusal; all config/firmware/budget bounds; zero-media and genuine prepared-registry transfer; exact snapshot/token rollback at each fallible create boundary; create reservation/exhaustion and stale/double token behavior; one worker's construction/execution/destruction identity without unsafe Send; no CPU before create return and first explicit quantum; state-preserving multi-quantum execution; early/in-flight/late/repeated STOP; simultaneous quantum/destroy/STOP; failure-state teardown and no leaked reservations. Private failure/pause seams may be used only in tests, never exported admission or trust overrides.
 
-The future negotiated control extension needs separate normative work for product profile/configuration, prepared-media admission and START ordering. Do not change [CONTROL_PROTOCOL_V2](../../protocols/control/CONTROL_PROTOCOL_V2.md), its fixed layouts or ordinary-disk `unsupported_durability` policy as part of this draft. Positive production trust, firmware storage-handle exclusion on a tools image, Windows boot/driver discovery and guest-agent gates require separate evidence, including [ISSUE-736](../KNOWN_ISSUES.md#issue-736--s11-27-pci-only-tools-ещё-не-подключён-к-product-session). No builds, runtime tests, guest runs or performance results are claimed by this document.
+The future negotiated control extension needs separate normative work for product profile/configuration, prepared-media admission and START ordering. Do not change [CONTROL_PROTOCOL_V2](../../protocols/control/CONTROL_PROTOCOL_V2.md), its fixed layouts or ordinary-disk `unsupported_durability` policy as part of this bounded slice. Positive production trust, firmware storage-handle exclusion on a tools image, Windows boot/driver discovery and guest-agent gates require separate evidence, including [ISSUE-736](../KNOWN_ISSUES.md#issue-736--s11-27-pci-only-tools-ещё-не-подключён-к-product-session). Only the host checks explicitly recorded in the stage report are claimed; no guest run or performance result is claimed.
