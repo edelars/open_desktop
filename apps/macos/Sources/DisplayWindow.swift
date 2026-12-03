@@ -1,6 +1,7 @@
 import AppKit
 import Metal
 import QuartzCore
+import ODLocalization
 #if canImport(ODShared)
 import ODShared
 #endif
@@ -131,6 +132,7 @@ package final class DisplayWindow: NSObject {
     private let view: DisplayView
     private let label: NSTextField
     private let presenter: MetalPresenter
+    private let localize: (String, String) -> String
     private var transferPanel: NSStackView?
     private var transferLabel: NSTextField?
     private var transferCancel: NSButton?
@@ -146,7 +148,7 @@ package final class DisplayWindow: NSObject {
         if transferPanel == nil {
             let label = NSTextField(wrappingLabelWithString: text)
             label.textColor = .labelColor
-            let button = NSButton(title: "Отменить", target: nil, action: nil)
+            let button = NSButton(title: localize("display.cancel-transfer", "Cancel"), target: nil, action: nil)
             button.target = self
             button.action = #selector(cancelFileTransferAction)
             let stack = NSStackView(views: [label, button])
@@ -194,11 +196,13 @@ package final class DisplayWindow: NSObject {
     private var focusObservers: [NSObjectProtocol] = []
 
     package init(
-        presenter: MetalPresenter, title: String, contentSize: NSSize, mode: PresentMode, input: InputChannelUI? = nil
+        presenter: MetalPresenter, title: String, contentSize: NSSize, mode: PresentMode, input: InputChannelUI? = nil,
+        localize: @escaping (String, String) -> String = { _, english in english }
     ) {
         self.presenter = presenter
         self.mode = mode
         self.input = input
+        self.localize = localize
         view = DisplayView(frame: NSRect(origin: .zero, size: contentSize))
         let layer = view.layerForPresentation
         layer.device = presenter.device
@@ -208,7 +212,7 @@ package final class DisplayWindow: NSObject {
         layer.magnificationFilter = .nearest
         layer.minificationFilter = .nearest
 
-        label = NSTextField(labelWithString: "No signal")
+        label = NSTextField(labelWithString: localize("display.no-signal", "No signal"))
         label.textColor = .white
         label.font = .systemFont(ofSize: 22, weight: .medium)
         label.alignment = .center
@@ -326,20 +330,22 @@ package final class DisplayWindow: NSObject {
             background = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         case .connecting, .noSignal:
             background = MTLClearColor(red: 0.12, green: 0.12, blue: 0.14, alpha: 1)
-            text = "No signal"
+            text = localize("display.no-signal", "No signal")
         case .modeChanging:
             background = MTLClearColor(red: 0.08, green: 0.16, blue: 0.40, alpha: 1)
-            text = "Changing mode"
+            text = localize("display.changing-mode", "Changing mode")
         case .disabled:
             // Screen 1 disabled by the guest (DISPLAY_DEVICE.md 16.6): no frame, no stale picture.
             background = MTLClearColor(red: 0.10, green: 0.10, blue: 0.10, alpha: 1)
-            text = "Display disabled"
+            text = localize("display.disabled", "Display disabled")
         case let .disconnected(reason):
             background = MTLClearColor(red: 0.40, green: 0.08, blue: 0.08, alpha: 1)
-            text = "No signal: VMHost disconnected\n\(detail ?? reason)"
+            text = String(
+                format: localize("display.disconnected", "No signal: VMHost disconnected\n%@"), arguments: [detail ?? reason])
         case let .incompatible(reason):
             background = MTLClearColor(red: 0.45, green: 0.28, blue: 0.04, alpha: 1)
-            text = "Incompatible version\n\(detail ?? reason)"
+            text = String(
+                format: localize("display.incompatible", "Incompatible version\n%@"), arguments: [detail ?? reason])
         }
         var drawFrame = true
         if let overlay {

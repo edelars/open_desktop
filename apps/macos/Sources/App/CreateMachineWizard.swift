@@ -1,5 +1,6 @@
 import ODShared
 import SwiftUI
+import ODLocalization
 
 /// The sheet "Создать машину" (S11-08b). The steps, their checks and the limits are `CreateMachineModel` (S11-08a); the execution of the
 /// plan and the rollback are `CreateMachineExecutor`. This file only shows them. "Отмена" at any step before "Создать" creates nothing:
@@ -33,8 +34,10 @@ struct CreateMachineWizard: View {
 
     private var editor: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Создать VM").font(.title3).bold()
-            Text("Шаг \(model.currentStep.rawValue + 1) из \(CreateMachineStep.allCases.count): \(title(of: model.currentStep))")
+            Text(AppLocalization.string("Создать VM", defaultValue: "Create VM")).font(.title3).bold()
+            Text(AppLocalization.format(
+                "wizard.step", defaultValue: "Step %d of %d: %@",
+                arguments: [Int32(model.currentStep.rawValue + 1), Int32(CreateMachineStep.allCases.count), title(of: model.currentStep)]))
                 .font(.caption)
                 .foregroundColor(.secondary)
             stepBody
@@ -48,19 +51,19 @@ struct CreateMachineWizard: View {
                     .textSelection(.enabled)
             }
             HStack {
-                Button("Отмена", role: .cancel) {
+                Button(AppLocalization.string("Отмена", defaultValue: "Cancel"), role: .cancel) {
                     model.cancel() // nothing was created: there is nothing to remove
                     onClose()
                 }
                 .keyboardShortcut(.cancelAction)
                 Spacer()
-                Button("Назад") { model.back() }.disabled(model.currentStep == .name)
+                Button(AppLocalization.string("Назад", defaultValue: "Back")) { model.back() }.disabled(model.currentStep == .name)
                 if model.currentStep == .summary {
-                    Button("Создать") { confirm() }
+                    Button(AppLocalization.string("Создать", defaultValue: "Create")) { confirm() }
                         .keyboardShortcut(.defaultAction)
                         .disabled(!model.canConfirm)
                 } else {
-                    Button("Далее") { model.advance() }
+                    Button(AppLocalization.string("Далее", defaultValue: "Next")) { model.advance() }
                         .keyboardShortcut(.defaultAction)
                         .disabled(!model.canAdvance)
                 }
@@ -70,11 +73,11 @@ struct CreateMachineWizard: View {
 
     private func title(of step: CreateMachineStep) -> String {
         switch step {
-        case .name: return "имя"
-        case .profile: return "профиль"
-        case .memory: return "память"
-        case .disk: return "диск"
-        case .summary: return "сводка"
+        case .name: return AppLocalization.string("wizard.step_name.name", defaultValue: "name")
+        case .profile: return AppLocalization.string("wizard.step_name.profile", defaultValue: "profile")
+        case .memory: return AppLocalization.string("wizard.step_name.memory", defaultValue: "memory")
+        case .disk: return AppLocalization.string("wizard.step_name.disk", defaultValue: "disk")
+        case .summary: return AppLocalization.string("wizard.step_name.summary", defaultValue: "summary")
         }
     }
 
@@ -90,25 +93,26 @@ struct CreateMachineWizard: View {
 
     private var nameStep: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Имя VM").font(.headline)
-            TextField("Например, Тест", text: $model.name)
+            Text(AppLocalization.string("Имя VM", defaultValue: "VM Name")).font(.headline)
+            TextField(AppLocalization.string("Например, Тест", defaultValue: "For example, Test"), text: $model.name)
                 .textFieldStyle(.roundedBorder)
                 .onSubmit { model.advance() }
-            Text("Каталог VM: \(model.bundleURL.path)").font(.caption).foregroundColor(.secondary).textSelection(.enabled)
+            Text(AppLocalization.format("wizard.bundle_path", defaultValue: "VM folder: %@", arguments: [model.bundleURL.path]))
+                .font(.caption).foregroundColor(.secondary).textSelection(.enabled)
         }
     }
 
     private var profileStep: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Профиль").font(.headline)
-            Picker("Профиль", selection: $model.profile) {
+            Text(AppLocalization.string("Профиль", defaultValue: "Profile")).font(.headline)
+            Picker(AppLocalization.string("Профиль", defaultValue: "Profile"), selection: $model.profile) {
                 ForEach(model.profileChoices, id: \.profile) { choice in
                     Text("\(choice.title) (\(choice.detail))").tag(choice.profile)
                 }
             }
             .pickerStyle(.radioGroup)
             .labelsHidden()
-            Text("Оба профиля тестовые: гостевой системы в них нет, VM показывает тестовую картинку.")
+            Text(AppLocalization.string("Оба профиля тестовые: гостевой системы в них нет, VM показывает тестовую картинку.", defaultValue: "Both profiles are for testing: they contain no guest OS and show a test image."))
                 .font(.caption)
                 .foregroundColor(.secondary)
         }
@@ -116,16 +120,19 @@ struct CreateMachineWizard: View {
 
     private var memoryStep: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Память").font(.headline)
+            Text(AppLocalization.string("Память", defaultValue: "Memory")).font(.headline)
             HStack {
-                TextField("МиБ", value: $model.memoryMiB, format: .number.grouping(.never))
+                TextField(AppLocalization.string("МиБ", defaultValue: "MiB"), value: $model.memoryMiB, format: .number.grouping(.never))
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 100)
-                Text("МиБ")
+                Text(AppLocalization.string("МиБ", defaultValue: "MiB"))
                 Stepper("", value: $model.memoryMiB, step: 256).labelsHidden() // no `in:` range: a value outside is an error, not a silent change
             }
-            Text("Допустимо от \(BundleConfigLimits.minMemoryMiB) до \(min(BundleConfigLimits.maxMemoryMiB, model.hostMemoryLimitMiB)) МиБ "
-                + "(не больше половины памяти компьютера). По умолчанию \(BundleConfigLimits.defaultMemoryMiB) МиБ.")
+            Text(AppLocalization.format(
+                "wizard.memory_range", defaultValue: "Allowed: %d to %d MiB (no more than half the computer's memory). Default: %d MiB.",
+                arguments: [Int32(BundleConfigLimits.minMemoryMiB),
+                            Int32(min(BundleConfigLimits.maxMemoryMiB, model.hostMemoryLimitMiB)),
+                            Int32(BundleConfigLimits.defaultMemoryMiB)]))
                 .font(.caption)
                 .foregroundColor(.secondary)
         }
@@ -144,25 +151,27 @@ struct CreateMachineWizard: View {
 
     private var diskStep: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Диск").font(.headline)
-            Toggle("Создать RAW-диск", isOn: $model.diskEnabled)
+            Text(AppLocalization.string("Диск", defaultValue: "Disk")).font(.headline)
+            Toggle(AppLocalization.string("Создать RAW-диск", defaultValue: "Create RAW disk"), isOn: $model.diskEnabled)
             HStack {
-                TextField("ГиБ", value: capacityGiB, format: .number.grouping(.never))
+                TextField(AppLocalization.string("ГиБ", defaultValue: "GiB"), value: capacityGiB, format: .number.grouping(.never))
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 100)
-                Text("ГиБ")
+                Text(AppLocalization.string("ГиБ", defaultValue: "GiB"))
             }
             .disabled(!model.diskEnabled)
             if let available = model.availableSpaceBytes {
-                Text("Свободно на томе каталога VM: \(CreateMachineModel.format(available)).").font(.caption)
+                Text(AppLocalization.format("wizard.free_space", defaultValue: "Free space on the VM folder volume: %@.",
+                                            arguments: [CreateMachineModel.format(available)])).font(.caption)
             } else {
-                Text("Свободное место на томе узнать не удалось.").font(.caption)
+                Text(AppLocalization.string("Свободное место на томе узнать не удалось.", defaultValue: "Could not determine the free space on the volume.")).font(.caption)
             }
-            Text("Образ создаёт процесс машины. Предполагается, что файл разреженный и сразу не занимает всё место (гипотеза, не проверена); "
-                + "если места не хватает, процесс машины откажет, и диск не будет создан.")
+            Text(AppLocalization.string(
+                "wizard.sparse_disk_note",
+                defaultValue: "The machine process creates the disk image. We expect the file to be sparse and not to use its full capacity immediately (unverified assumption); if there is not enough space, the machine process will refuse and no disk will be created."))
                 .font(.caption)
                 .foregroundColor(.secondary)
-            Text("VM с диском в этой версии не запускается: запуск отвечает отказом до этапа 9.")
+            Text(AppLocalization.string("wizard.disk_unavailable", defaultValue: "VMs with disks cannot start in this version: startup will be refused until stage 9."))
                 .font(.caption)
                 .foregroundColor(.secondary)
         }
@@ -170,7 +179,7 @@ struct CreateMachineWizard: View {
 
     private var summaryStep: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Сводка").font(.headline)
+            Text(AppLocalization.string("Сводка", defaultValue: "Summary")).font(.headline)
             Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 4) {
                 ForEach(Array(model.summaryLines().enumerated()), id: \.offset) { _, line in
                     GridRow {
@@ -202,7 +211,7 @@ struct CreateMachineProgressView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Создание VM").font(.title3).bold()
+            Text(AppLocalization.string("Создание VM", defaultValue: "Creating VM")).font(.title3).bold()
             content
         }
         .onChange(of: executor.phase) { _, phase in finish(phase) }
@@ -218,11 +227,12 @@ struct CreateMachineProgressView: View {
             }
             if let progress = executor.progress, progress.total > 0 {
                 ProgressView(value: Double(min(progress.completed, progress.total)), total: Double(progress.total))
-                Text("\(CreateMachineModel.format(progress.completed)) из \(CreateMachineModel.format(progress.total))").font(.caption)
+                Text(AppLocalization.format("wizard.progress", defaultValue: "%@ of %@",
+                                            arguments: [CreateMachineModel.format(progress.completed), CreateMachineModel.format(progress.total)])).font(.caption)
             }
         case .succeeded:
-            Text("VM создана и добавлена в список.")
-            HStack { Spacer(); Button("Закрыть") { onClose() }.keyboardShortcut(.defaultAction) }
+            Text(AppLocalization.string("VM создана и добавлена в список.", defaultValue: "The VM was created and added to the list."))
+            HStack { Spacer(); Button(AppLocalization.string("Закрыть", defaultValue: "Close")) { onClose() }.keyboardShortcut(.defaultAction) }
         case .failed(let failure):
             failureView(failure)
         }
@@ -230,12 +240,18 @@ struct CreateMachineProgressView: View {
 
     private var stageText: String {
         switch executor.phase {
-        case .running(.directories), .idle: return "Создаются каталоги машины…"
-        case .running(.startingHost): return "Запускается процесс машины…"
-        case .running(.configuring): return "Передаётся конфигурация…"
-        case .running(.preparingDisk): return "Создаётся образ диска…"
-        case .running(.stopping): return "Процесс машины останавливается…"
-        case .running(.writingConfig): return "Записывается конфигурация машины…"
+        case .running(.directories), .idle:
+            return AppLocalization.string("create.stage.directories", defaultValue: "Creating the machine folders…")
+        case .running(.startingHost):
+            return AppLocalization.string("create.stage.starting_host", defaultValue: "Starting the machine process…")
+        case .running(.configuring):
+            return AppLocalization.string("create.stage.configuring", defaultValue: "Sending the configuration…")
+        case .running(.preparingDisk):
+            return AppLocalization.string("create.stage.preparing_disk", defaultValue: "Creating the disk image…")
+        case .running(.stopping):
+            return AppLocalization.string("create.stage.stopping", defaultValue: "Stopping the machine process…")
+        case .running(.writingConfig):
+            return AppLocalization.string("create.stage.writing_config", defaultValue: "Writing the machine configuration…")
         default: return ""
         }
     }
@@ -245,7 +261,7 @@ struct CreateMachineProgressView: View {
             Text(failure.headline).foregroundColor(.red).textSelection(.enabled)
             Text(failure.hint).font(.callout).foregroundColor(.secondary).textSelection(.enabled)
             if let details = failure.details {
-                DisclosureGroup("Подробности") {
+                DisclosureGroup(AppLocalization.string("Подробности", defaultValue: "Details")) {
                     Text(details).font(.caption2).foregroundColor(.secondary).textSelection(.enabled)
                 }
                 .font(.caption)
@@ -256,17 +272,17 @@ struct CreateMachineProgressView: View {
             HStack {
                 Spacer()
                 if failure.canRetry {
-                    Button("Повторить") { executor.retryWriteConfig() }
+                    Button(AppLocalization.string("Повторить", defaultValue: "Retry")) { executor.retryWriteConfig() }
                 }
                 if failure.canRollback, executor.rollbackOutcome == nil {
-                    Button("Удалить частично созданную VM…", role: .destructive) { confirmingRollback = true }
+                    Button(AppLocalization.string("Удалить частично созданную VM…", defaultValue: "Remove the Partially Created VM…"), role: .destructive) { confirmingRollback = true }
                 }
-                Button("Закрыть") { onClose() }.keyboardShortcut(.defaultAction)
+                Button(AppLocalization.string("Закрыть", defaultValue: "Close")) { onClose() }.keyboardShortcut(.defaultAction)
             }
         }
-        .alert("Удалить частично созданную VM?", isPresented: $confirmingRollback) {
-            Button("Удалить", role: .destructive) { executor.rollback() }
-            Button("Отмена", role: .cancel) {}
+        .alert(AppLocalization.string("Удалить частично созданную VM?", defaultValue: "Remove the partially created VM?"), isPresented: $confirmingRollback) {
+            Button(AppLocalization.string("Удалить", defaultValue: "Remove"), role: .destructive) { executor.rollback() }
+            Button(AppLocalization.string("Отмена", defaultValue: "Cancel"), role: .cancel) {}
         } message: {
             Text(executor.rollbackDescription)
         }
@@ -275,13 +291,19 @@ struct CreateMachineProgressView: View {
     static func rollbackText(_ outcome: CreateMachineRollbackOutcome) -> String {
         switch outcome {
         case .notAllowed:
-            return "Удалять нечего."
+            return AppLocalization.string("create.rollback.none", defaultValue: "Nothing to remove.")
         case .refused:
-            return "Блокировку каталога машины взять не удалось, поэтому ничего не удалено. Каталог можно убрать вручную в Finder."
+            return AppLocalization.string("create.rollback.refused",
+                                          defaultValue: "The machine folder could not be locked, so nothing was removed. You can remove the folder manually in Finder.")
         case .done(let removed, let remaining):
-            var text = removed.isEmpty ? "Ничего не удалено." : "Удалено: \(removed.joined(separator: ", "))."
+            var text = removed.isEmpty
+                ? AppLocalization.string("create.rollback.nothing_removed", defaultValue: "Nothing was removed.")
+                : AppLocalization.format("create.rollback.removed", defaultValue: "Removed: %@.", arguments: [removed.joined(separator: ", ")])
             if !remaining.isEmpty {
-                text += " Остались: \(remaining.joined(separator: ", ")). Приложение не удаляет файл блокировки и образ диска; уберите каталог вручную в Finder."
+                text += " " + AppLocalization.format(
+                    "create.rollback.remaining",
+                    defaultValue: "Remaining: %@. The app does not delete the lock file or disk image; remove the folder manually in Finder.",
+                    arguments: [remaining.joined(separator: ", ")])
             }
             return text
         }

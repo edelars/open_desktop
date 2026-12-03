@@ -3,6 +3,7 @@ import CryptoKit
 import Foundation
 import ODDisplay
 import ODShared
+import ODLocalization
 
 enum MachineWindowLifecycleTestEvent {
     case frameReaderThreadFinished
@@ -334,7 +335,8 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
         }
         input = channel
         display = DisplayWindow(
-            presenter: presenter, title: machine.displayName, contentSize: NSSize(width: 800, height: 600), mode: .fit, input: channel)
+            presenter: presenter, title: machine.displayName, contentSize: NSSize(width: 800, height: 600), mode: .fit, input: channel,
+            localize: { AppLocalization.string($0, defaultValue: $1) })
         frames = MachineFrameSession(
             fd: displayFD, presenter: presenter, runID: runID, acceptedFrameObserver: acceptedFrameObserver,
             acceptedSHAObserver: acceptedSHAObserver, readerStoppedObserver: testObservers.lifecycleEvent.map { observer in
@@ -533,12 +535,14 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
             return true
         case .confirmStop:
             let alert = NSAlert()
-            alert.messageText = "Закрыть окно и остановить машину «\(machine.displayName)»?"
-            alert.informativeText = "Окно машины нельзя открыть заново до следующего запуска: кадры передаются один раз за запуск. "
-                + "Машина получит команду остановки."
+            alert.messageText = AppLocalization.format(
+                "display.close-stop-title", defaultValue: "Close the window and stop machine “%@”?", arguments: [machine.displayName])
+            alert.informativeText = AppLocalization.string(
+                "display.close-stop-description",
+                defaultValue: "You cannot reopen the machine window until the next launch because frames are provided only once per run. The machine will receive a stop command.")
             alert.alertStyle = .warning
-            alert.addButton(withTitle: "Остановить и закрыть")
-            alert.addButton(withTitle: "Отмена")
+            alert.addButton(withTitle: AppLocalization.string("display.stop-and-close", defaultValue: "Stop and Close"))
+            alert.addButton(withTitle: AppLocalization.string("display.cancel", defaultValue: "Cancel"))
             let response = closeAlertResponder?(alert) ?? alert.runModal()
             guard response == .alertFirstButtonReturn else { return false }
             // The state may have changed while the question was open: the stop is repeated only if it is still allowed.
@@ -547,10 +551,10 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
             return true
         case .refuse:
             let alert = NSAlert()
-            alert.messageText = "Машина занята другой операцией"
-            alert.informativeText = "Остановить её сейчас нельзя. Повторите закрытие через секунду."
+            alert.messageText = AppLocalization.string("display.machine-busy-alert", defaultValue: "Machine is busy with another operation")
+            alert.informativeText = AppLocalization.string("display.machine-busy-description", defaultValue: "It cannot be stopped now. Try closing again in a second.")
             alert.alertStyle = .informational
-            alert.addButton(withTitle: "OK")
+            alert.addButton(withTitle: AppLocalization.string("display.ok", defaultValue: "OK"))
             _ = closeAlertResponder?(alert) ?? alert.runModal()
             return false
         }
@@ -602,8 +606,10 @@ private final class MachineAuxiliaryWindowController: NSObject, NSWindowDelegate
         self.onClose = onClose
         runState = machine.runState
         display = DisplayWindow(
-            presenter: presenter, title: "\(machine.displayName) — Экран 1",
-            contentSize: NSSize(width: 800, height: 600), mode: .fit)
+            presenter: presenter,
+            title: AppLocalization.format("display.screen-title", defaultValue: "%@ — Display 1", arguments: [machine.displayName]),
+            contentSize: NSSize(width: 800, height: 600), mode: .fit,
+            localize: { AppLocalization.string($0, defaultValue: $1) })
         super.init()
         display.window.delegate = self
         display.window.tabbingMode = .disallowed

@@ -15,6 +15,7 @@ let fixtureSwiftSettings: [SwiftSetting] = fixtureLibrary == nil ? [] : [.define
 
 let package = Package(
     name: "OpenDesktop",
+    defaultLocalization: "en",
     // S11-05b: 14.0 is the oldest macOS the project verified (docs/testing/STAND.md, M1 Pro, macOS 14.6.1) and the
     // `LSMinimumSystemVersion` of `macos/Resources/Info.plist`. Without this line SwiftPM builds for 12.0 (checked on an empty package with `vtool`).
     platforms: [.macOS(.v14)],
@@ -43,6 +44,17 @@ let package = Package(
         // it declares symbols, it does not link `libod_host.a`.
         .target(name: "ODHostABI", dependencies: ["ODAtomics"], path: "vmhost/Sources/ODHostABI", publicHeadersPath: "include"),
         // Code shared by the application, the CLI and VMHost. No FrameTransport, no libod_host.a.
+        .target(
+            name: "ODLocalization",
+            path: "macos",
+            exclude: [
+                "Configuration", "Tests", "README.md", "Sources/App", "Sources/Shared", "Sources/ODAtomics", "Sources/ODHostConstants", "Sources/ODUtf8proc",
+                "Sources/DisplayWindow.swift", "Sources/MetalPresenter.swift", "Sources/InputChannel.swift", "Sources/GPUFrameProbe.swift",
+                "Sources/display_viewer_main.swift", "Sources/launcher.swift", "Resources/Info.plist", "Resources/OpenDesktop.icns",
+            ],
+            sources: ["Sources/Localization/AppLocalization.swift"],
+            resources: [.process("Resources/en.lproj"), .process("Resources/es.lproj"), .process("Resources/ru.lproj")]
+        ),
         .target(name: "ODShared", dependencies: ["ODAtomics", "ODUtf8proc"], path: "macos/Sources/Shared"),
         // The only target that links the Rust engine.
         .executableTarget(
@@ -74,16 +86,16 @@ let package = Package(
         // The application (S11-05b). SwiftUI window; finds VMHost inside its bundle; no engine, no libod_host.a.
         .executableTarget(
             name: "OpenDesktop",
-            dependencies: ["ODShared", "ODDisplay"],
+            dependencies: ["ODShared", "ODDisplay", "ODLocalization"],
             path: "macos/Sources/App"
         ),
         // S11-10: AppKit/Metal display window, Metal presenter and the input channel, shared by the application and the smoke viewer.
         // The files stay in `macos/Sources` next to the viewer (no move); what the other targets use is `package` access.
         .target(
             name: "ODDisplay",
-            dependencies: ["ODShared"],
+            dependencies: ["ODShared", "ODLocalization"],
             path: "macos/Sources",
-            exclude: ["Shared", "App", "ODAtomics", "ODHostConstants", "ODUtf8proc", "launcher.swift", "display_viewer_main.swift", ".gitkeep"],
+            exclude: ["Shared", "App", "Localization", "ODAtomics", "ODHostConstants", "ODUtf8proc", "launcher.swift", "display_viewer_main.swift", ".gitkeep"],
             sources: ["DisplayWindow.swift", "MetalPresenter.swift", "InputChannel.swift", "GPUFrameProbe.swift"],
             linkerSettings: [.linkedFramework("AppKit"), .linkedFramework("Metal"), .linkedFramework("QuartzCore")]
         ),
@@ -92,7 +104,7 @@ let package = Package(
             name: "open-desktop-display-viewer",
             dependencies: ["ODShared", "ODDisplay"],
             path: "macos/Sources",
-            exclude: ["Shared", "App", "ODAtomics", "ODHostConstants", "ODUtf8proc", "launcher.swift", "DisplayWindow.swift", "MetalPresenter.swift", "InputChannel.swift", "GPUFrameProbe.swift", ".gitkeep"],
+            exclude: ["Shared", "App", "Localization", "ODAtomics", "ODHostConstants", "ODUtf8proc", "launcher.swift", "DisplayWindow.swift", "MetalPresenter.swift", "InputChannel.swift", "GPUFrameProbe.swift", ".gitkeep"],
             sources: ["display_viewer_main.swift"],
             linkerSettings: [.linkedFramework("AppKit"), .linkedFramework("Metal"), .linkedFramework("QuartzCore")]
         ),
@@ -101,7 +113,7 @@ let package = Package(
             dependencies: ["ODShared", "ODHostConstants"],
             path: "macos/Sources",
             exclude: [
-                "Shared", "App", "ODAtomics", "ODHostConstants", "ODUtf8proc", "DisplayWindow.swift", "MetalPresenter.swift", "InputChannel.swift", "GPUFrameProbe.swift",
+                "Shared", "App", "Localization", "ODAtomics", "ODHostConstants", "ODUtf8proc", "DisplayWindow.swift", "MetalPresenter.swift", "InputChannel.swift", "GPUFrameProbe.swift",
                 "display_viewer_main.swift", ".gitkeep",
             ],
             sources: ["launcher.swift"]
@@ -109,7 +121,7 @@ let package = Package(
         // Tests (XCTest). The former executables with `@main` are test cases now.
         .testTarget(
             name: "OpenDesktopMacTests",
-            dependencies: ["ODShared", "ODDisplay", "open-desktop-display-viewer", "OpenDesktop"],
+            dependencies: ["ODShared", "ODDisplay", "ODLocalization", "open-desktop-display-viewer", "OpenDesktop"],
             path: "macos/Tests"
         ),
         .testTarget(

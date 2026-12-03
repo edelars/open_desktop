@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import SwiftUI
 import UniformTypeIdentifiers
+import ODLocalization
 
 /// Each tab keeps its real AppKit window and its VM display/input lifetime. The workspace owns
 /// only the visible window and order in each logical group, leaving AppKit's tab bar disabled.
@@ -120,7 +121,7 @@ final class MachineTabWorkspace: ObservableObject {
         let anchor = pendingWelcomeAnchor ?? tabAnchor(excluding: window)
         pendingWelcomeAnchor = nil
         welcomeWindow = window
-        configure(window, title: "Главная")
+        configure(window, title: AppLocalization.string("Главная", defaultValue: "Home"))
         if let anchor, let group = group(containing: anchor) {
             group.windows.insert(window, at: 0)
             if shouldSelect { selectWindow(window) }
@@ -147,7 +148,8 @@ final class MachineTabWorkspace: ObservableObject {
             backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.center()
-        window.contentView = NSHostingView(rootView: MachineOverviewView(machine: machine, library: library))
+        window.contentView = NSHostingView(rootView: MachineOverviewView(machine: machine, library: library)
+            .environment(\.locale, AppLocalization.locale))
         configure(window, title: machine.displayName)
         let holder = MachinePlaceholderWindow(window: window, machineID: machine.id) { [weak self] id in
             self?.placeholders[id] = nil
@@ -201,7 +203,8 @@ final class MachineTabWorkspace: ObservableObject {
     func updateDisplayBadge(_ controller: MachineWindowController) {
         guard let model = chromeModel(for: controller.display.window) else { return }
         if controller.runState == .running {
-            model.detail = controller.isCaptured ? "Ввод захвачен" : "Ввод свободен"
+            model.detail = AppLocalization.string(controller.isCaptured ? "display.input.captured" : "display.input.free",
+                                                  defaultValue: controller.isCaptured ? "Input captured" : "Input released")
             model.shortcut = CaptureChord.symbols
         } else {
             model.detail = MachinePresentation.stateText(controller.runState)
@@ -476,7 +479,8 @@ private final class ChromeTitlebarAccessory: NSTitlebarAccessoryViewController {
         model = ChromeTabModel(window: window, workspace: workspace)
         super.init(nibName: nil, bundle: nil)
         layoutAttribute = .left
-        view = ChromeTitlebarHostingView(rootView: ChromeTitlebar(model: model))
+        view = ChromeTitlebarHostingView(rootView: ChromeTitlebar(model: model)
+            .environment(\.locale, AppLocalization.locale))
         view.frame = NSRect(x: 0, y: 0, width: max(0, window.frame.width - 90), height: 42)
     }
 
@@ -533,11 +537,11 @@ private struct ChromeTitlebar: View {
     var body: some View {
         HStack(alignment: .center, spacing: 10) {
             Menu {
-                Button("Новая вкладка") { model.newTab() }
+                Button(AppLocalization.string("Новая вкладка", defaultValue: "New Tab")) { model.newTab() }
                 if model.tabs.count > 1, let selected = model.selectedID {
-                    Button("Открепить вкладку") { model.detach(selected) }
+                    Button(AppLocalization.string("Открепить вкладку", defaultValue: "Move Tab to New Window")) { model.detach(selected) }
                 }
-                Button("Объединить все вкладки") { model.merge() }
+                Button(AppLocalization.string("Объединить все вкладки", defaultValue: "Merge All Windows")) { model.merge() }
             } label: {
                 Image(systemName: "chevron.down")
                     .font(.system(size: 12, weight: .semibold))
@@ -548,7 +552,7 @@ private struct ChromeTitlebar: View {
             .menuIndicator(.hidden)
             .frame(width: 28, height: 28)
             .fixedSize()
-            .accessibilityLabel("Действия с вкладками")
+            .accessibilityLabel(AppLocalization.string("Действия с вкладками", defaultValue: "Tab Actions"))
 
             if model.tabs.count > 1 {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -605,7 +609,7 @@ private struct ChromeTitlebar: View {
                 .frame(width: 28, height: 28)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Новая вкладка")
+        .accessibilityLabel(AppLocalization.string("Новая вкладка", defaultValue: "New Tab"))
     }
 }
 
@@ -627,7 +631,7 @@ private struct ChromeTabButton: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Вкладка \(tab.title)")
+            .accessibilityLabel(AppLocalization.format("tabs.accessibility.tab", defaultValue: "Tab %@", arguments: [tab.title]))
             Button { model.close(tab.id) } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 10, weight: .semibold))
@@ -636,7 +640,7 @@ private struct ChromeTabButton: View {
             }
             .buttonStyle(.plain)
             .opacity(selected || hovered ? 1 : 0)
-            .accessibilityLabel("Закрыть вкладку \(tab.title)")
+            .accessibilityLabel(AppLocalization.format("tabs.accessibility.close", defaultValue: "Close tab %@", arguments: [tab.title]))
         }
         .padding(.horizontal, 12)
         .frame(width: 210, height: 38)
@@ -648,10 +652,10 @@ private struct ChromeTabButton: View {
         })
         .onDrag { NSItemProvider(object: NSString(string: "dev.opendesk.tab:\(tab.token)")) }
         .contextMenu {
-            Button("Открепить вкладку") { model.detach(tab.id) }
-            Button("Объединить все вкладки") { model.merge() }
+            Button(AppLocalization.string("Открепить вкладку", defaultValue: "Move Tab to New Window")) { model.detach(tab.id) }
+            Button(AppLocalization.string("Объединить все вкладки", defaultValue: "Merge All Windows")) { model.merge() }
             Divider()
-            Button("Закрыть вкладку") { model.close(tab.id) }
+            Button(AppLocalization.string("Закрыть вкладку", defaultValue: "Close Tab")) { model.close(tab.id) }
         }
     }
 }
@@ -707,23 +711,23 @@ private struct MachineOverviewView: View {
                     Divider()
                     HStack(spacing: 10) {
                         if machine.allows(.start) {
-                            Button { machine.start() } label: { Label("Запустить", systemImage: "play.fill") }
+                            Button { machine.start() } label: { Label(AppLocalization.string("Запустить", defaultValue: "Start"), systemImage: "play.fill") }
                                 .buttonStyle(.borderedProminent)
                         }
                         if machine.allows(.pause) {
-                            Button { machine.pause() } label: { Label("Приостановить", systemImage: "pause.fill") }
+                            Button { machine.pause() } label: { Label(AppLocalization.string("Приостановить", defaultValue: "Pause"), systemImage: "pause.fill") }
                         }
                         if machine.allows(.resume) {
-                            Button { machine.resume() } label: { Label("Продолжить", systemImage: "play.fill") }
+                            Button { machine.resume() } label: { Label(AppLocalization.string("Продолжить", defaultValue: "Resume"), systemImage: "play.fill") }
                         }
                         if machine.allows(.stop) {
-                            Button { machine.stop() } label: { Label("Остановить", systemImage: "stop.fill") }
+                            Button { machine.stop() } label: { Label(AppLocalization.string("Остановить", defaultValue: "Stop"), systemImage: "stop.fill") }
                         }
                         if machine.allows(.abort) {
-                            Button("Прервать запуск") { machine.abort() }
+                            Button(AppLocalization.string("Прервать запуск", defaultValue: "Abort launch")) { machine.abort() }
                         }
                     }
-                    Text("Дисплей появится в этой вкладке после запуска VM.")
+                    Text(AppLocalization.string("Дисплей появится в этой вкладке после запуска VM.", defaultValue: "The display will appear in this tab when the VM starts."))
                         .font(.caption).foregroundColor(.secondary)
                 }
                 .padding(24)
@@ -743,10 +747,10 @@ struct MachineTabCommands: Commands {
     @ObservedObject var tabs: MachineTabWorkspace
 
     var body: some Commands {
-        CommandMenu("Вкладки") {
-            Button("Открепить вкладку") { tabs.detachActive() }
+        CommandMenu(AppLocalization.string("Вкладки", defaultValue: "Tabs")) {
+            Button(AppLocalization.string("Открепить вкладку", defaultValue: "Move Tab to New Window")) { tabs.detachActive() }
                 .disabled(!tabs.hasDetachedTab)
-            Button("Объединить все вкладки") { tabs.mergeAll() }
+            Button(AppLocalization.string("Объединить все вкладки", defaultValue: "Merge All Windows")) { tabs.mergeAll() }
                 .disabled(!tabs.canMerge)
         }
     }

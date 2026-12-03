@@ -131,6 +131,55 @@ class PackagingTests(unittest.TestCase):
         self.assertEqual(len(signed), 2)
         self.assertEqual((result / 'Contents/Resources/ThirdParty/utf8proc/LICENSE.md').read_bytes(), bundle.UTF8PROC_LICENSE.read_bytes())
 
+    def test_localization_catalogs_are_copied_before_signing(self):
+        products = self.root / 'products'
+        products.mkdir()
+        (products / 'OpenDesktop').write_bytes(b'app')
+        (products / 'od-vmhost').write_bytes(b'helper')
+        source_resources = self.root / 'source-resources'
+        expected = {}
+        for language in ('en', 'es', 'ru'):
+            catalog = f'{language}.lproj/Localizable.strings'
+            contents = f'"probe" = "{language}";\n'.encode()
+            path = source_resources / catalog
+            path.parent.mkdir(parents=True)
+            path.write_bytes(contents)
+            expected[catalog] = contents
+
+        signed = []
+        def check_localizations(command, cwd=None):
+            if command[0] == 'codesign' and '--sign' in command:
+                target = Path(command[-1])
+                app = target if target.name == 'OpenDesktop.app' else target.parents[2]
+                for relative_path, contents in expected.items():
+                    self.assertEqual((app / 'Contents/Resources' / relative_path).read_bytes(), contents)
+                signed.append(target)
+            return ''
+
+        with patch.object(bundle, 'LOCALIZATION_RESOURCES', source_resources), patch.object(bundle, 'run', side_effect=check_localizations):
+            result = bundle.assemble(products, self.root / 'output', 'codesign')
+        self.assertEqual(len(signed), 2)
+        for relative_path, contents in expected.items():
+            self.assertEqual((result / 'Contents/Resources' / relative_path).read_bytes(), contents)
+
+    def test_missing_localization_catalog_prevents_signing(self):
+        products = self.root / 'products'
+        products.mkdir()
+        (products / 'OpenDesktop').write_bytes(b'app')
+        (products / 'od-vmhost').write_bytes(b'helper')
+        source_resources = self.root / 'source-resources'
+        (source_resources / 'en.lproj').mkdir(parents=True)
+        signed = []
+        def record_signing(command, cwd=None):
+            if command[0] == 'codesign' and '--sign' in command:
+                signed.append(command)
+            return ''
+
+        with patch.object(bundle, 'LOCALIZATION_RESOURCES', source_resources), patch.object(bundle, 'run', side_effect=record_signing):
+            with self.assertRaises(bundle.BuildError):
+                bundle.assemble(products, self.root / 'output', 'codesign')
+        self.assertEqual(signed, [])
+
     def test_build_commands_limit_debug_and_release(self):
         for configuration, cargo_profile in [('debug', 'dev'), ('release', 'release')]:
             with self.subTest(configuration=configuration):

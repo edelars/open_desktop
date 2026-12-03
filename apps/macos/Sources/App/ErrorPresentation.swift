@@ -1,5 +1,6 @@
 import Foundation
 import ODShared
+import ODLocalization
 
 // How an error reaches the screen (S11-09, docs/specs/USER_FACING_ERRORS.md section 2): the words come from `ErrorCatalog`
 // (ODShared), this file adds what only the application knows (the request ID, the bundle, the time) and builds the "Подробности".
@@ -23,20 +24,29 @@ struct ErrorPresentation: Equatable {
     var entry: ErrorEntry
     /// `nil` when the entry does not offer "Подробности".
     var details: String?
+    var language: AppLanguage
 
-    var title: String { entry.title }
-    var explanation: String { entry.explanation }
-    var action: String { entry.action }
+    init(entry: ErrorEntry, details: String?, language: AppLanguage = AppLocalization.currentLanguage) {
+        self.entry = entry
+        self.details = details
+        self.language = language
+    }
+
+    var title: String { AppLocalization.string(entry.titleKey, defaultValue: entry.title, language: language) }
+    var explanation: String { AppLocalization.string(entry.explanationKey, defaultValue: entry.explanation, language: language) }
+    var action: String { AppLocalization.string(entry.actionKey, defaultValue: entry.action, language: language) }
     var severity: ErrorSeverity { entry.severity }
 
     /// The explanation and the action: the second line under the headline.
-    var message: String { entry.explanation + " " + entry.action }
+    var message: String { explanation + " " + action }
     /// A whole sentence for a place that has one line (a banner).
     var fullText: String { title + ". " + message }
     /// The title for a place where it continues a sentence ("Не удалось удалить: нет прав на изменение файлов машины.").
     var fragment: String { ErrorPresentation.lowercasedFirst(title) }
 
-    static func == (lhs: ErrorPresentation, rhs: ErrorPresentation) -> Bool { lhs.entry == rhs.entry && lhs.details == rhs.details }
+    static func == (lhs: ErrorPresentation, rhs: ErrorPresentation) -> Bool {
+        lhs.entry == rhs.entry && lhs.details == rhs.details && lhs.language == rhs.language
+    }
 
     static func lowercasedFirst(_ text: String) -> String {
         guard let first = text.first else { return text }
@@ -48,10 +58,15 @@ struct ErrorPresentation: Equatable {
     /// An `ERROR` of the VMHost. `report.detail` is the text for the log (the protocol keeps it out of the logic); it goes to the details.
     static func control(_ report: ControlV2ErrorReport, context: ErrorContext = ErrorContext()) -> ErrorPresentation {
         let entry = ErrorCatalog.entry(forErrorCode: report.code)
-        var extra = ["Состояние процесса при ошибке: \(report.state)"]
-        if report.aux0 != 0 || report.aux1 != 0 { extra.append("Числа ошибки: \(report.aux0), \(report.aux1)") }
-        if !report.detail.isEmpty, let text = String(bytes: report.detail, encoding: .utf8) { extra.append("Сообщение процесса: \(text)") }
-        if report.fatal { extra.append("Ошибка закрыла соединение") }
+        var extra = [AppLocalization.format("details.process_state", defaultValue: "Process state at error: %@", arguments: [String(report.state)])]
+        if report.aux0 != 0 || report.aux1 != 0 {
+            extra.append(AppLocalization.format("details.error_numbers", defaultValue: "Error numbers: %@, %@",
+                                                arguments: [String(report.aux0), String(report.aux1)]))
+        }
+        if !report.detail.isEmpty, let text = String(bytes: report.detail, encoding: .utf8) {
+            extra.append(AppLocalization.format("details.process_message", defaultValue: "Process message: %@", arguments: [text]))
+        }
+        if report.fatal { extra.append(AppLocalization.string("details.connection_closed", defaultValue: "The error closed the connection")) }
         return make(entry, code: codeText(report.code), context: context, extra: extra)
     }
 
@@ -68,10 +83,13 @@ struct ErrorPresentation: Equatable {
         var extra: [String] = []
         var code: String
         switch exit.termination {
-        case .exited(let status): code = "статус \(status)"; extra.append("Статус процесса: \(status)")
+        case .exited(let status):
+            code = "\(AppLocalization.string("details.status", defaultValue: "status")) \(status)"
+            extra.append(AppLocalization.format("details.process_status", defaultValue: "Process status: %@", arguments: [String(status)]))
         case .signaled(let signal):
-            code = "сигнал \(signal)"
-            extra.append("Сигнал: \(signal) (\(String(cString: strsignal(signal))))")
+            code = "\(AppLocalization.string("details.signal_name", defaultValue: "signal")) \(signal)"
+            extra.append(AppLocalization.format("details.signal", defaultValue: "Signal: %@",
+                                                arguments: ["\(signal) (\(String(cString: strsignal(signal))))"]))
         case .unavailable: code = "статус неизвестен"
         }
         if let rejection = exit.startRejection {
@@ -95,7 +113,7 @@ struct ErrorPresentation: Equatable {
         case .lockInvalid: return (codeText(ControlV2ErrorCode.lockInvalid.rawValue), [])
         case .ioError(let errno):
             return (codeText(ControlV2ErrorCode.ioError.rawValue),
-                    ["errno: \(errno) (\(String(cString: strerror(Int32(truncatingIfNeeded: errno)))))"])
+                    [AppLocalization.format("details.errno", defaultValue: "errno: %@ (%@)", arguments: [String(errno), String(cString: strerror(Int32(truncatingIfNeeded: errno)))])])
         case .other(let raw): return (codeText(raw), [])
         }
     }
@@ -105,12 +123,17 @@ struct ErrorPresentation: Equatable {
         let entry = ErrorCatalog.entry(for: refusal)
         switch refusal {
         case .unsupportedDurability:
-            return make(entry, code: "unsupported_durability (5)", context: context, extra: ["Процесс машины не запускался"])
+            return make(entry, code: "unsupported_durability (5)", context: context,
+                        extra: [AppLocalization.string("details.process_not_started", defaultValue: "The machine process was not started")])
         case .unsupported(let field):
-            return make(entry, code: "unsupported (4)", context: context, extra: ["Поле конфигурации: \(field)", "Процесс машины не запускался"])
+            return make(entry, code: "unsupported (4)", context: context,
+                        extra: [AppLocalization.format("details.config_field", defaultValue: "Configuration field: %@", arguments: [field]),
+                                AppLocalization.string("details.process_not_started", defaultValue: "The machine process was not started")])
         case .hostMemoryExceeded(let requested, let limit):
             return make(entry, code: "host_memory_exceeded (12)", context: context,
-                        extra: ["Запрошено: \(requested) МиБ, предел: \(limit) МиБ", "Процесс машины не запускался"])
+                        extra: [AppLocalization.format("details.memory_limit", defaultValue: "Requested: %d MiB, limit: %d MiB",
+                                                       arguments: [Int32(requested), Int32(limit)]),
+                                AppLocalization.string("details.process_not_started", defaultValue: "The machine process was not started")])
         }
     }
 
@@ -138,15 +161,19 @@ struct ErrorPresentation: Equatable {
     private static func make(_ entry: ErrorEntry, code: String?, context: ErrorContext, extra: [String]) -> ErrorPresentation {
         guard entry.showsDetails else { return ErrorPresentation(entry: entry, details: nil) }
         var lines: [String] = []
-        if let code { lines.append("Код: \(code)") }
+        if let code { lines.append("\(AppLocalization.string("details.code", defaultValue: "Code:")) \(code)") }
         if context.bundleURL != nil || context.requestID != nil {
-            lines.append("Запрос: " + (context.requestID.map { String($0) } ?? "не определён"))
+            let request = context.requestID.map { String($0) } ?? AppLocalization.string("details.request_unknown", defaultValue: "unknown")
+            lines.append("\(AppLocalization.string("details.request", defaultValue: "Request:")) \(request)")
         }
         if let bundle = context.bundleURL {
             let log = bundle.appendingPathComponent("logs").appendingPathComponent("vmhost.log")
-            lines.append(context.logExists(log) ? "Журнал: \(log.path)" : "Журнал: vmhost.log пока не ведётся")
+            let value = context.logExists(log)
+                ? AppLocalization.format("details.log", defaultValue: "Log: %@", arguments: [log.path])
+                : AppLocalization.string("details.log_not_started", defaultValue: "Log: vmhost.log is not available yet")
+            lines.append(value)
         }
-        lines.append("Время: " + timeText(context.date))
+        lines.append("\(AppLocalization.string("details.time", defaultValue: "Time:")) \(timeText(context.date))")
         lines.append(contentsOf: extra)
         return ErrorPresentation(entry: entry, details: lines.joined(separator: "\n"))
     }
@@ -154,7 +181,7 @@ struct ErrorPresentation: Equatable {
     /// `busy (7)` for a known code, `неизвестный (99)` for an unknown one.
     static func codeText(_ raw: UInt32) -> String {
         if let code = ControlV2ErrorCode(rawValue: raw) { return "\(code.wireName) (\(raw))" }
-        return "неизвестный (\(raw))"
+        return "\(AppLocalization.string("details.unknown_code", defaultValue: "unknown")) (\(raw))"
     }
 
     /// Local time with the offset: the same moment is easy to find in a log.

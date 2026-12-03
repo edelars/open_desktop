@@ -435,8 +435,8 @@
 ### S11-09. Каталог ошибок и их показ
 
 - [ ] Принято после ревью.
-- **Текущий статус:** каталог и представление реализованы, **не принят**. Матченный Request ID отказа передаётся в подробности UI; ID 0 и локальные ошибки не подменяются выдуманным значением. Тексты — ключи плюс русские значения в `ErrorCatalog` (`Localizable.strings` — следующий шаг, нет ресурсов в SwiftPM). Владелец записи `vmhost.log` и оставшаяся приёмка открыты, см. [отчёт](../reports/STAGE_11_REPORT.md).
-- **Где:** `docs/specs/USER_FACING_ERRORS.md` (новый), `apps/macos/Sources/Shared/ErrorCatalog.swift` (новый; общий для приложения и CLI), `apps/macos/Sources/App/ErrorPresentation.swift` (новый), `apps/macos/Resources/Localizable.strings` (en и ru), `apps/macos/Tests/ErrorCatalogTests.swift`.
+- **Текущий статус:** каталог и представление реализованы, **не принят**. Матченный Request ID отказа передаётся в подробности UI; ID 0 и локальные ошибки не подменяются выдуманным значением. Приложение показывает пользовательские ошибки на английском, испанском и русском. Владелец записи `vmhost.log` и оставшаяся приёмка открыты. [Проверки локализации](../reports/STAGE_11_REPORT.md#локализация-интерфейса-open-desktop).
+- **Где:** `docs/specs/USER_FACING_ERRORS.md`, `apps/macos/Sources/Shared/ErrorCatalog.swift` (общий для приложения и CLI), `apps/macos/Sources/App/ErrorPresentation.swift`, локализованные ресурсы приложения, `apps/macos/Tests/ErrorCatalogTests.swift`.
 - **Сделать:**
   1. Таблица: каждый код `ERROR`/`ACK` control v2 (включая `unsupported_durability`, `unsupported_no_agent`, `busy`, `pause_timeout`), каждый exit status/сигнал VMHost, каждая ошибка мастера и каталога → заголовок (без кодов и путей), объяснение (одно-два предложения), действие пользователя, severity, нужно ли предлагать «Подробности».
   2. Правила: подробности содержат код, request ID, путь к `vmhost.log` и время; неизвестный код — запись «Неизвестная ошибка» с подробностями; сигнал VMHost — «Процесс машины аварийно завершился», не «ошибка гостя».

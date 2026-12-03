@@ -1,6 +1,7 @@
 import Combine
 import Darwin
 import Foundation
+import ODLocalization
 @testable import ODShared
 import XCTest
 @testable import OpenDesktop
@@ -121,14 +122,31 @@ final class CreateMachineWizardXCTests: XCTestCase {
 
     private let missingVMHost = VMHostLocation(url: URL(fileURLWithPath: "/nonexistent/od-vmhost"), source: .argument, isExecutable: false)
 
-    private func fakeExecutor(plan: CreateMachinePlan, session: FakeCreationSession) -> CreateMachineExecutor {
+    private func fakeExecutor(
+        plan: CreateMachinePlan,
+        session: FakeCreationSession,
+        availableSpace: @escaping (URL) -> UInt64? = { _ in 100 << 30 }
+    ) -> CreateMachineExecutor {
         // The location is "executable" so that the fake launcher is reached; the path is never started.
         let location = VMHostLocation(url: URL(fileURLWithPath: "/fake/od-vmhost"), source: .argument, isExecutable: true)
-        return CreateMachineExecutor(plan: plan, vmhost: location) { _, handler in
-            session.handler = handler
-            DispatchQueue.main.async { handler(.ready) }
-            return session
-        }
+        return CreateMachineExecutor(
+            plan: plan,
+            vmhost: location,
+            launcher: { _, handler in
+                session.handler = handler
+                DispatchQueue.main.async { handler(.ready) }
+                return session
+            },
+            availableSpace: availableSpace
+        )
+    }
+
+    private func failureHeadline(_ entry: ErrorEntry) -> String {
+        let title = AppLocalization.string(entry.titleKey, defaultValue: entry.title)
+        return AppLocalization.format(
+            "create.failure-headline",
+            defaultValue: "Could not create machine: %@.",
+            arguments: [ErrorPresentation.lowercasedFirst(title)])
     }
 
     private func deferredExecutor(name: String) throws -> (CreateMachineExecutor, DeferredCreationSession, CreationTestClock, URL) {
@@ -168,7 +186,7 @@ final class CreateMachineWizardXCTests: XCTestCase {
             XCTAssertFalse(exists(bundle.appendingPathComponent("config.plist")))
             session.exited()
             guard case .failed(let failure) = executor.phase else { return XCTFail("timeout should be preserved") }
-            XCTAssertTrue(failure.headline.contains("не ответил вовремя"))
+            XCTAssertEqual(failure.headline, failureHeadline(ErrorCatalog.entry(for: ClientIssue.creationTimeout)))
             XCTAssertTrue(failure.canRollback)
             clock.advance(10)
             XCTAssertEqual(session.calls, before + ["terminate"], "stale timers cannot terminate twice")
@@ -180,7 +198,8 @@ final class CreateMachineWizardXCTests: XCTestCase {
         clock.advance(1); clock.advance(1)
         guard case .failed(let failure) = executor.phase else { return XCTFail("bounded cleanup failure") }
         XCTAssertFalse(failure.canRollback)
-        XCTAssertTrue(failure.details?.contains("Завершение процесса ещё не подтверждено") ?? false)
+        XCTAssertTrue(failure.details?.contains(AppLocalization.string(
+            "create.process-exit-unconfirmed", defaultValue: "Process termination has not been confirmed; removal is disabled.")) ?? false)
         XCTAssertEqual(executor.rollback(), .notAllowed)
         XCTAssertFalse(exists(bundle.appendingPathComponent("config.plist")))
         session.exited(); XCTAssertEqual(executor.phase, .failed(failure))
@@ -235,7 +254,7 @@ final class CreateMachineWizardXCTests: XCTestCase {
         XCTAssertFalse(exists(bundle.appendingPathComponent("config.plist")))
         session.exited()
         guard case .failed(let failure) = executor.phase else { return XCTFail("deadline failure") }
-        XCTAssertTrue(failure.headline.contains("не ответил вовремя"))
+        XCTAssertEqual(failure.headline, failureHeadline(ErrorCatalog.entry(for: ClientIssue.creationTimeout)))
     }
 
     func testTimeoutTerminatesAndReapsUnresponsiveHelper() throws {
@@ -309,7 +328,7 @@ final class CreateMachineWizardXCTests: XCTestCase {
         let vmhost = try realVMHost()
         let existing = try makeExistingMachine()
         let plan = try makePlan(name: "Real Disk", disk: true, capacity: 1 << 20)
-        let executor = CreateMachineExecutor(plan: plan, vmhost: vmhost)
+        let executor = CreateMachineExecutor(plan: plan, vmhost: vmhost, availableSpace: { _ in 100 << 30 })
         var phases: [CreateMachineExecutor.Phase] = []
         var configSeenEarly = false
         let observer = executor.$phase.sink { phase in
@@ -378,12 +397,12 @@ final class CreateMachineWizardXCTests: XCTestCase {
         let existing = try makeExistingMachine()
         var plan = try makePlan(name: "Refused", disk: true)
         plan.disk?.capacityBytes = 100 // not a multiple of 512: the VMHost answers `invalid_argument`; the model would not let it pass
-        let executor = CreateMachineExecutor(plan: plan, vmhost: vmhost)
+        let executor = CreateMachineExecutor(plan: plan, vmhost: vmhost, availableSpace: { _ in 100 << 30 })
         executor.start()
         waitUntil("the end of the creation") { isFinished(executor) }
         guard case .failed(let failure) = executor.phase else { return XCTFail("\(executor.phase)") }
         XCTAssertEqual(failure.step, .prepareDisk)
-        XCTAssertTrue(failure.headline.hasPrefix("Не удалось создать машину: "), failure.headline)
+        XCTAssertEqual(failure.headline, failureHeadline(ErrorCatalog.entry(for: ControlV2ErrorCode.invalidArgument)))
         XCTAssertNil(failure.headline.range(of: "[a-z]+_[a-z_]+", options: .regularExpression), "no code name in the headline")
         XCTAssertEqual(failure.details?.contains("invalid_argument"), true, "the code is in the details")
         XCTAssertFalse(failure.canRetry)
@@ -416,8 +435,8 @@ final class CreateMachineWizardXCTests: XCTestCase {
         waitUntil("the end of the creation") { isFinished(executor) }
         guard case .failed(let failure) = executor.phase else { return XCTFail("\(executor.phase)") }
         XCTAssertEqual(failure.step, .prepareDisk)
-        XCTAssertEqual(failure.headline, "Не удалось создать машину: диск с таким именем уже есть.")
-        XCTAssertTrue(failure.details?.contains("Запрос: 42") ?? false)
+        XCTAssertEqual(failure.headline, failureHeadline(ErrorCatalog.entry(for: ControlV2ErrorCode.diskExists)))
+        XCTAssertTrue(failure.details?.contains("\(AppLocalization.string("details.request", defaultValue: "Request:")) 42") ?? false)
         XCTAssertFalse(failure.headline.contains("42"))
         XCTAssertEqual(session.calls, ["configure", "prepare", "stop"], "the session is closed with STOP after a refusal")
         XCTAssertTrue(failure.canRollback)
@@ -443,9 +462,14 @@ final class CreateMachineWizardXCTests: XCTestCase {
         waitUntil("the end of the creation") { isFinished(executor) }
         guard case .failed(let failure) = executor.phase else { return XCTFail("\(executor.phase)") }
         XCTAssertEqual(failure.step, .prepareDisk)
-        XCTAssertEqual(failure.headline, "Не удалось создать машину: не хватает места для диска машины.")
+        XCTAssertEqual(failure.headline, failureHeadline(ErrorCatalog.entry(for: HostConditionIssue.diskSpacePrepareRefused)))
         XCTAssertEqual(session.calls, ["configure", "stop"], "PREPARE_DISK is not sent")
-        XCTAssertTrue(failure.details?.contains("Свободно на томе: 100") == true, failure.details ?? "")
+        let freeSpace = CreateMachineModel.format(100 << 20)
+        let criticalDetails = AppLocalization.format(
+            "create.disk-space-critical",
+            defaultValue: "Free space on the volume: %@; critical threshold: %@",
+            arguments: [freeSpace, CreateMachineModel.format(1 << 30)])
+        XCTAssertTrue(failure.details?.contains(criticalDetails) == true, failure.details ?? "")
         XCTAssertFalse(FileManager.default.fileExists(atPath: plan.bundleURL.appendingPathComponent("disks/disk0.img").path))
     }
 
@@ -490,7 +514,8 @@ final class CreateMachineWizardXCTests: XCTestCase {
         XCTAssertEqual(failure.step, .writeConfig)
         XCTAssertTrue(failure.canRetry)
         XCTAssertFalse(failure.canRollback, "busy: nothing may be deleted (VM_BUNDLE 5.1)")
-        XCTAssertTrue(failure.hint.contains("Повторите"), failure.hint)
+        XCTAssertTrue(failure.hint.contains(AppLocalization.string(
+            "library.creation_retry_needed.action", defaultValue: "Retry the operation.")), failure.hint)
         XCTAssertEqual(executor.rollback(), .notAllowed)
         let after = names(plan.bundleURL)
         XCTAssertEqual(after, ["disks", "firmware", "lock", "logs", "snapshots", "tpm"])
@@ -516,7 +541,7 @@ final class CreateMachineWizardXCTests: XCTestCase {
         executor.start()
         guard case .failed(let failure) = executor.phase else { return XCTFail("\(executor.phase)") }
         XCTAssertEqual(failure.step, .directories)
-        XCTAssertEqual(failure.headline, "Не удалось создать машину: каталог машины уже существует.")
+        XCTAssertEqual(failure.headline, failureHeadline(ErrorCatalog.entry(for: LibraryIssue.creationDirectoryExists)))
         XCTAssertFalse(failure.canRollback)
         XCTAssertTrue(executor.createdDirectories.isEmpty, "nothing is claimed that this run did not create")
         XCTAssertEqual(executor.rollback(), .notAllowed)
@@ -552,7 +577,9 @@ final class CreateMachineWizardXCTests: XCTestCase {
     func testFailureTextsComeFromTheCatalogOfErrors() {
         let busy = ErrorCatalog.entry(for: LibraryIssue.creationRetryNeeded)
         XCTAssertTrue(busy.retrySafe)
-        XCTAssertTrue(busy.action.contains("Повторите"))
+        XCTAssertEqual(ErrorPresentation(entry: busy, details: nil).action,
+                       AppLocalization.string(busy.actionKey, defaultValue: busy.action))
+        XCTAssertFalse(ErrorPresentation(entry: busy, details: nil).action.isEmpty)
         XCTAssertFalse(ErrorCatalog.entry(for: LibraryIssue.creationLockFailed).retrySafe)
         XCTAssertEqual(CreateMachineProgressView.rollbackText(.done(removed: ["disks/"], remaining: ["lock"])).contains("lock"), true)
     }

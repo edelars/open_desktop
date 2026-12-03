@@ -2,6 +2,7 @@ import Combine
 import Darwin
 import Foundation
 import ODShared
+import ODLocalization
 
 // The library of machines as the window sees it (S11-06b): the `Catalog` (index `Library.plist`, VM_BUNDLE.md section 8) and one
 // `MachineController` per listed bundle. A local observable of the library, not a global store (ARCHITECTURE section 3).
@@ -86,7 +87,7 @@ struct LibraryFailure: Equatable {
         case let error as CatalogError:
             switch error {
             case .notADirectory(let path), .notFound(let path):
-                presentation = .library(LibraryIssue(error), technical: "Путь: \(path)")
+                presentation = .library(LibraryIssue(error), technical: AppLocalization.format("details.path", defaultValue: "Path: %@", arguments: [path]))
             case .limitReached, .indexTooLarge, .unresolvedBookmarkFiles:
                 presentation = .library(LibraryIssue(error))
             case .io(let code):
@@ -287,8 +288,11 @@ final class LibraryModel: ObservableObject {
     private func reportOpenFailure(_ url: URL, _ error: Error) {
         let failure = LibraryFailure(error)
         setBanner(
-            "Не удалось открыть «\(url.lastPathComponent)»: \(failure.text).",
-            details: ["Путь: \(url.path)", "Что делать: \(failure.hint)", failure.details].compactMap { $0 }.joined(separator: "\n"))
+            AppLocalization.format("library.open.error", defaultValue: "Could not open “%@”: %@.",
+                                   arguments: [url.lastPathComponent, failure.text]),
+            details: [AppLocalization.format("details.path", defaultValue: "Path: %@", arguments: [url.path]),
+                      AppLocalization.format("details.what_to_do", defaultValue: "What to do: %@", arguments: [failure.hint]),
+                      failure.details].compactMap { $0 }.joined(separator: "\n"))
     }
 
     // MARK: deleting
@@ -336,15 +340,21 @@ final class LibraryModel: ObservableObject {
         rebuild()
         if let indexFailure {
             let failure = LibraryFailure(indexFailure)
-            let done = deleteFiles ? "Файлы машины удалены" : "Машина убрана из списка"
+            let done = AppLocalization.string(deleteFiles ? "library.files_deleted" : "library.machine_unlisted",
+                                              defaultValue: deleteFiles ? "Machine files removed" : "Machine removed from the list")
             setBanner(
-                "\(done), но \(failure.text). При следующем запуске она может появиться снова.",
-                details: ["Что делать: \(failure.hint)", failure.details].compactMap { $0 }.joined(separator: "\n"))
+                AppLocalization.format("library.remove.partial_failure", defaultValue: "%@, but %@. It may appear again next time.",
+                                       arguments: [done, failure.text]),
+                details: [AppLocalization.format("details.what_to_do", defaultValue: "What to do: %@", arguments: [failure.hint]),
+                          failure.details].compactMap { $0 }.joined(separator: "\n"))
         } else if !persisted {
-            let done = deleteFiles ? "Файлы машины удалены" : "Машина убрана из списка"
+            let done = AppLocalization.string(deleteFiles ? "library.files_deleted" : "library.machine_unlisted",
+                                              defaultValue: deleteFiles ? "Machine files removed" : "Machine removed from the list")
             setBanner(
-                "\(done), но изменение списка не сохранено. При следующем запуске запись может появиться снова.",
-                details: "Library.plist записан более новой версией приложения; обновите OpenDesktop.")
+                AppLocalization.format("library.remove.index_failure", defaultValue: "%@, but the list change was not saved. The entry may reappear next time.",
+                                       arguments: [done]),
+                details: AppLocalization.string("library.remove.index_details",
+                                                defaultValue: "Library.plist was saved by a newer app version; update Open Desktop."))
         }
     }
 

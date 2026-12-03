@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import ODLocalization
 @testable import ODDisplay
 @testable import ODShared
 import XCTest
@@ -13,45 +14,60 @@ private func text(_ run: MachineRunState, _ frame: FrameReaderState, detail: Str
     MachineWindowModel.overlay(run: run, frame: frame, detail: detail)?.text
 }
 
+private func localized(_ key: String, _ fallback: String) -> String {
+    AppLocalization.string(key, defaultValue: fallback)
+}
+
+private func localizedFormat(_ key: String, _ fallback: String, _ arguments: [CVarArg]) -> String {
+    AppLocalization.format(key, defaultValue: fallback, arguments: arguments)
+}
+
 final class MachineWindowOverlayXCTests: XCTestCase {
     func testRunningAndShowingDrawsTheFrameWithoutText() {
         XCTAssertNil(MachineWindowModel.overlay(run: .running, frame: .showing))
     }
 
     func testRunningWithoutAFrameSaysNoSignal() {
-        XCTAssertEqual(text(.running, .connecting), "Нет сигнала")
-        XCTAssertEqual(text(.running, .noSignal), "Нет сигнала")
+        XCTAssertEqual(text(.running, .connecting), localized("display.no-signal", "No signal"))
+        XCTAssertEqual(text(.running, .noSignal), localized("display.no-signal", "No signal"))
     }
 
     func testPauseIsTextEvenWhileTheReaderStillShowsTheLastFrame() {
         // The reader says `showing` (VMHost stopped writing, nothing disconnected): the window must not show the frozen frame.
-        XCTAssertEqual(text(.paused, .showing), "Пауза")
-        XCTAssertEqual(text(.paused, .noSignal), "Пауза")
+        XCTAssertEqual(text(.paused, .showing), localized("display.paused", "Paused"))
+        XCTAssertEqual(text(.paused, .noSignal), localized("display.paused", "Paused"))
     }
 
     func testStoppedAndFailedAreTextWhateverTheReaderSays() {
         for frame: FrameReaderState in [.showing, .connecting, .disconnected("EOF")] {
-            XCTAssertEqual(text(.stopped, frame), "Остановлено")
-            XCTAssertEqual(text(.failed, frame), "Остановлено: сбой машины")
+            XCTAssertEqual(text(.stopped, frame), localized("display.stopped", "Stopped"))
+            XCTAssertEqual(text(.failed, frame), localized("display.stopped-failed", "Stopped: machine failed"))
         }
     }
 
     func testIncompatibleVersionIsNamedWithItsReason() {
-        XCTAssertEqual(text(.running, .incompatible("version 9")), "Несовместимая версия\nversion 9")
-        XCTAssertEqual(text(.paused, .incompatible("version 9")), "Несовместимая версия\nversion 9", "pause does not hide the cause")
-        XCTAssertEqual(text(.running, .incompatible("version 9"), detail: "другая версия"), "Несовместимая версия\nдругая версия")
+        let expected = localizedFormat("display.incompatible", "Incompatible version\n%@", ["version 9"])
+        XCTAssertEqual(text(.running, .incompatible("version 9")), expected)
+        XCTAssertEqual(text(.paused, .incompatible("version 9")), expected, "pause does not hide the cause")
+        XCTAssertEqual(
+            text(.running, .incompatible("version 9"), detail: "other version"),
+            localizedFormat("display.incompatible", "Incompatible version\n%@", ["other version"])
+        )
     }
 
     func testStoppedKeepsTheReasonOfAnIncompatibleReader() {
-        XCTAssertEqual(text(.stopped, .incompatible("version 9")), "Остановлено\nНесовместимая версия: version 9")
+        XCTAssertEqual(
+            text(.stopped, .incompatible("version 9")),
+            localized("display.stopped", "Stopped") + "\n" + localizedFormat("display.incompatible-inline", "Incompatible version: %@", ["version 9"])
+        )
     }
 
     func testOtherReaderStatesHaveTheirOwnWords() {
-        XCTAssertEqual(text(.running, .modeChanging), "Смена режима экрана")
-        XCTAssertEqual(text(.running, .disabled), "Экран отключён гостем")
-        XCTAssertEqual(text(.running, .disconnected("EOF")), "Нет сигнала: VMHost отключился\nEOF")
-        XCTAssertEqual(text(.shuttingDown, .showing), "Останавливается…")
-        XCTAssertEqual(text(.starting, .connecting), "Запуск…")
+        XCTAssertEqual(text(.running, .modeChanging), localized("display.changing-mode", "Changing mode"))
+        XCTAssertEqual(text(.running, .disabled), localized("display.disabled-by-guest", "Display disabled by guest"))
+        XCTAssertEqual(text(.running, .disconnected("EOF")), localizedFormat("display.disconnected", "No signal: VMHost disconnected\n%@", ["EOF"]))
+        XCTAssertEqual(text(.shuttingDown, .showing), localized("display.stopping", "Stopping…"))
+        XCTAssertEqual(text(.starting, .connecting), localized("display.starting", "Starting…"))
     }
 
     /// Every combination of machine state and reader state is either a frame or a text; a frame only for `running` + `showing`.
@@ -78,36 +94,42 @@ final class MachineWindowTextXCTests: XCTestCase {
     func testTitleNamesTheModeOfInputAndTheChord() {
         XCTAssertEqual(
             MachineWindowModel.title(name: "Тест", run: .running, captured: false),
-            "Тест — ввод не захвачен (⌃⌥⌘G — захватить)")
+            localizedFormat("display.title-released", "%@ — Input not captured (%@ to capture)", ["Тест", CaptureChord.symbols]))
         XCTAssertEqual(
             MachineWindowModel.title(name: "Тест", run: .running, captured: true),
-            "Тест — ввод захвачен (⌃⌥⌘G — освободить)")
+            localizedFormat("display.title-captured", "%@ — Input captured (%@ to release)", ["Тест", CaptureChord.symbols]))
     }
 
     func testTitleOfAMachineThatDoesNotRunHasNoCaptureText() {
-        XCTAssertEqual(MachineWindowModel.title(name: "Тест", run: .paused, captured: false), "Тест — приостановлена")
-        XCTAssertEqual(MachineWindowModel.title(name: "Тест", run: .stopped, captured: false), "Тест — остановлена")
+        XCTAssertEqual(
+            MachineWindowModel.title(name: "Тест", run: .paused, captured: false),
+            localizedFormat("display.title-state", "%@ — %@", ["Тест", MachinePresentation.stateText(.paused)])
+        )
+        XCTAssertEqual(
+            MachineWindowModel.title(name: "Тест", run: .stopped, captured: false),
+            localizedFormat("display.title-state", "%@ — %@", ["Тест", MachinePresentation.stateText(.stopped)])
+        )
     }
 
     func testSubtitleSaysThatInputIsNotDeliveredToTheGuest() {
         let subtitle = MachineWindowModel.subtitle(input: .ready(guestDelivery: false), profile: nil)
-        XCTAssertEqual(subtitle, "ввод в гостевую систему пока не доставляется")
+        XCTAssertEqual(subtitle, localized("display.input-not-delivered", "Input is not delivered to the guest yet"))
         XCTAssertEqual(
             MachineWindowModel.subtitle(input: .ready(guestDelivery: false), profile: "Тестовый узор (test-only, без гостя)"),
-            "ввод в гостевую систему пока не доставляется · Тестовый узор (test-only, без гостя)")
+            localized("display.input-not-delivered", "Input is not delivered to the guest yet") + " · Тестовый узор (test-only, без гостя)")
     }
 
     func testSubtitleOfOtherInputPhases() {
-        XCTAssertEqual(MachineWindowModel.subtitle(input: .connecting, profile: nil), "ввод: соединение…")
-        XCTAssertEqual(MachineWindowModel.subtitle(input: .closed("EOF"), profile: nil), "ввод отключён")
-        XCTAssertEqual(MachineWindowModel.subtitle(input: .incompatible(9), profile: nil), "ввод отключён: несовместимая версия протокола")
-        XCTAssertEqual(MachineWindowModel.subtitle(input: .ready(guestDelivery: true), profile: nil), "ввод доставляется в гостевую систему")
+        XCTAssertEqual(MachineWindowModel.subtitle(input: .connecting, profile: nil), localized("display.input-connecting", "Input: connecting…"))
+        XCTAssertEqual(MachineWindowModel.subtitle(input: .closed("EOF"), profile: nil), localized("display.input-disconnected", "Input disconnected"))
+        XCTAssertEqual(MachineWindowModel.subtitle(input: .incompatible(9), profile: nil), localized("display.input-incompatible", "Input disconnected: incompatible protocol version"))
+        XCTAssertEqual(MachineWindowModel.subtitle(input: .ready(guestDelivery: true), profile: nil), localized("display.input-delivered", "Input is delivered to the guest"))
         XCTAssertEqual(MachineWindowModel.subtitle(input: nil, profile: nil), "")
     }
 
     func testCaptureMenuTitle() {
-        XCTAssertEqual(MachineWindowModel.captureMenuTitle(captured: false), "Захватить ввод")
-        XCTAssertEqual(MachineWindowModel.captureMenuTitle(captured: true), "Освободить ввод")
+        XCTAssertEqual(MachineWindowModel.captureMenuTitle(captured: false), localized("display.capture-input", "Capture Input"))
+        XCTAssertEqual(MachineWindowModel.captureMenuTitle(captured: true), localized("display.release-input", "Release Input"))
     }
 }
 
@@ -195,8 +217,8 @@ final class WindowScalingXCTests: XCTestCase {
     }
 
     func testMenuWords() {
-        XCTAssertEqual(WindowScaling.fitWindow.menuTitle, "По размеру окна")
-        XCTAssertEqual(WindowScaling.pixelExact.menuTitle, "Пиксель в пиксель")
+        XCTAssertEqual(WindowScaling.fitWindow.menuTitle, localized("display.scale-fit", "Fit to Window"))
+        XCTAssertEqual(WindowScaling.pixelExact.menuTitle, localized("display.scale-pixel-exact", "Pixel Perfect"))
     }
 }
 
@@ -369,11 +391,13 @@ final class MachineWindowRealHostXCTests: XCTestCase {
 
         // The model decides the text from these real states.
         XCTAssertNil(MachineWindowModel.overlay(run: .running, frame: states.last ?? .connecting))
-        XCTAssertEqual(MachineWindowModel.overlay(run: .paused, frame: states.last ?? .connecting)?.text, "Пауза")
+        XCTAssertEqual(MachineWindowModel.overlay(run: .paused, frame: states.last ?? .connecting)?.text,
+                       localized("display.paused", "Paused"))
 
         guard case .success? = reply({ client.stop(completion: $0) }) else { return XCTFail("STOP failed") }
         XCTAssertTrue(spin { states.last?.isTerminal == true }, "the reader did not end with the machine: \(states)")
-        XCTAssertEqual(MachineWindowModel.overlay(run: .stopped, frame: states.last ?? .connecting)?.text.hasPrefix("Остановлено"), true)
+        XCTAssertEqual(MachineWindowModel.overlay(run: .stopped, frame: states.last ?? .connecting)?.text,
+                       localized("display.stopped", "Stopped"))
         XCTAssertNil(presenter.shownSize, "no frame stays in the presenter after the end")
         channel.shutdown()
         frames.stop()

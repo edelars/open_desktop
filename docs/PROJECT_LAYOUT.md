@@ -41,6 +41,7 @@ memory forms. S2-37be добавил CVTSD2SS: обновляется тольк
 |---|---|
 | SwiftUI/AppKit, окна и библиотека VM | `apps/macos/Sources/` |
 | Ресурсы и настройки подписи приложения | `apps/macos/Resources/`, `apps/macos/Configuration/` |
+| Выбор языка и чтение строк интерфейса (цель `ODLocalization`) | `apps/macos/Sources/Localization/`, каталоги переводов в `apps/macos/Resources/` |
 | Общая Swift-библиотека приложения и CLI (цель `ODShared`, без `libod_host.a`; решение [ADR-0006](decisions/ADR-0006-desktop-app-shell.md)) | `apps/macos/Sources/Shared/` |
 | Манифест Swift Package приложения, VMHost и CLI | `apps/Package.swift` |
 | C-цель атомных функций транспорта кадров (`ODAtomics`) | `apps/macos/Sources/ODAtomics/` |

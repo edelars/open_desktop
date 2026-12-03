@@ -41,6 +41,7 @@ APP_ICON = APPS / "macos" / "Resources" / "OpenDesktop.icns"
 APP_ENTITLEMENTS = APPS / "macos" / "Configuration" / "OpenDesktop.entitlements"
 VMHOST_ENTITLEMENTS = APPS / "vmhost" / "Configuration" / "vmhost.entitlements"
 UTF8PROC_LICENSE = APPS / "macos" / "Sources" / "ODUtf8proc" / "LICENSE.md"
+LOCALIZATION_RESOURCES = APPS / "macos" / "Resources"
 APP_EXECUTABLE = "OpenDesktop"
 HELPER_RELATIVE = Path("Contents") / "Helpers" / "od-vmhost"
 # Keep in sync with VMHostLocation.bundledRelativePath in apps/macos/Sources/App/AppOptions.swift.
@@ -255,6 +256,13 @@ def assemble_staged(bin_path: Path, app: Path, destination: Path, codesign: str,
     shutil.copy2(INFO_PLIST, app / "Contents" / "Info.plist")
     shutil.copy2(APP_ICON, app / "Contents" / "Resources" / APP_ICON.name)
     shutil.copy2(UTF8PROC_LICENSE, license_dir / "LICENSE.md")
+    for language in ("en", "es", "ru"):
+        source = LOCALIZATION_RESOURCES / f"{language}.lproj"
+        strings = source / "Localizable.strings"
+        if not strings.is_file():
+            raise BuildError(f"missing localization resources: {source}")
+        run(["plutil", "-lint", str(strings)])
+        shutil.copytree(source, app / "Contents" / "Resources" / source.name)
     if firmware:
         source, firmware_digest = firmware
         resource_firmware = app / FIRMWARE_RESOURCE

@@ -2,6 +2,7 @@ import Combine
 import Darwin
 import Foundation
 import ODShared
+import ODLocalization
 
 // Execution of the plan of the "Create machine" wizard (S11-08b, docs/specs/VM_BUNDLE.md 5.1, docs/plans/STAGE_11.md section 7).
 // No UI framework: the wizard window only shows `phase`; the order of the steps and the rollback are tested without windows. Main queue
@@ -58,7 +59,8 @@ struct CreateMachineFailure: Equatable {
 
     init(step: Step, presentation: ErrorPresentation, canRetry: Bool = false, canRollback: Bool = false, extraDetails: [String] = []) {
         self.step = step
-        headline = "Не удалось создать машину: \(presentation.fragment)."
+        headline = AppLocalization.format(
+            "create.failure-headline", defaultValue: "Could not create machine: %@.", arguments: [presentation.fragment])
         hint = presentation.message
         details = ([presentation.details] + extraDetails.map { Optional($0) }).compactMap { $0 }.joined(separator: "\n")
         if details?.isEmpty == true { details = nil }
@@ -181,7 +183,9 @@ final class CreateMachineExecutor: ObservableObject {
         if wait == .reap {
             var result = pendingFailure ?? failure(currentStep, timeoutPresentation(wait))
             result.canRollback = false
-            result.details = ([result.details, "Завершение процесса ещё не подтверждено; удаление отключено."].compactMap { $0 }).joined(separator: "\n")
+            result.details = ([result.details, AppLocalization.string(
+                "create.process-exit-unconfirmed", defaultValue: "Process termination has not been confirmed; removal is disabled.")]
+                .compactMap { $0 }).joined(separator: "\n")
             fail(result, keepSession: true)
             return
         }
@@ -189,7 +193,10 @@ final class CreateMachineExecutor: ObservableObject {
         beginTermination()
     }
     private func timeoutPresentation(_ wait: Wait) -> ErrorPresentation {
-        ErrorPresentation.client(.creationTimeout, technical: "Этап ожидания: \(wait)", context: errorContext())
+        ErrorPresentation.client(
+            .creationTimeout,
+            technical: AppLocalization.format("create.timeout-stage", defaultValue: "Waiting stage: %@", arguments: [String(describing: wait)]),
+            context: errorContext())
     }
     private func beginTermination() {
         guard !terminating, let session else { return }
@@ -213,7 +220,10 @@ final class CreateMachineExecutor: ObservableObject {
         started = true
         if plan.disk != nil, !vmhost.isExecutable {
             // Before anything is created: no directory exists, nothing is left to remove.
-            fail(.preparation, ErrorPresentation.client(.vmhostMissing, technical: "Путь: \(vmhost.url.path)", context: errorContext()))
+            fail(.preparation, ErrorPresentation.client(
+                .vmhostMissing,
+                technical: AppLocalization.format("create.path-detail", defaultValue: "Path: %@", arguments: [vmhost.url.path]),
+                context: errorContext()))
             return
         }
         phase = .running(.directories)
@@ -267,7 +277,10 @@ final class CreateMachineExecutor: ObservableObject {
         }
         let code = errno
         if code == EEXIST, existingIsConflict {
-            fail(.directories, ErrorPresentation.library(.creationDirectoryExists, technical: "Путь: \(url.path)", context: errorContext()))
+            fail(.directories, ErrorPresentation.library(
+                .creationDirectoryExists,
+                technical: AppLocalization.format("create.path-detail", defaultValue: "Path: %@", arguments: [url.path]),
+                context: errorContext()))
         } else {
             fail(.directories, filePresentation(.io(code), path: url.path))
         }
@@ -275,7 +288,9 @@ final class CreateMachineExecutor: ObservableObject {
     }
 
     private func filePresentation(_ error: BundleRemovalError, path: String? = nil) -> ErrorPresentation {
-        var technical = [error.details, path.map { "Путь: \($0)" }].compactMap { $0 }
+        var technical = [error.details, path.map {
+            AppLocalization.format("create.path-detail", defaultValue: "Path: %@", arguments: [$0])
+        }].compactMap { $0 }
         if technical.isEmpty { technical = ["\(error)"] }
         return ErrorPresentation.library(error.issue, technical: technical.joined(separator: "\n"), context: errorContext())
     }
@@ -372,7 +387,10 @@ final class CreateMachineExecutor: ObservableObject {
         // S11-12: free space of the volume before `PREPARE_DISK`. Below the hard threshold no image is asked for; the session is closed with
         // `STOP` as after any refusal. A RAW image may be sparse (hypothesis), so the capacity itself is not subtracted: the VMHost checks it.
         if let available = availableSpace(plan.bundleURL), thresholds.level(availableBytes: available) == .critical {
-            let technical = "Свободно на томе: \(CreateMachineModel.format(available)); жёсткий порог: \(CreateMachineModel.format(thresholds.hardBytes))"
+            let technical = AppLocalization.format(
+                "create.disk-space-critical",
+                defaultValue: "Free space on the volume: %@; critical threshold: %@",
+                arguments: [CreateMachineModel.format(available), CreateMachineModel.format(thresholds.hardBytes)])
             pendingFailure = pendingFailure
                 ?? failure(.prepareDisk, ErrorPresentation.host(.diskSpacePrepareRefused, technical: technical, context: errorContext()))
             sendStop()
@@ -434,13 +452,19 @@ final class CreateMachineExecutor: ObservableObject {
             var result = pendingFailure
             if case .unavailable = exit.termination {
                 result.canRollback = false
-                result.details = ([result.details, "Завершение процесса не подтверждено; удаление отключено."].compactMap { $0 }).joined(separator: "\n")
+                result.details = ([result.details, AppLocalization.string(
+                    "create.process-exit-unconfirmed", defaultValue: "Process termination has not been confirmed; removal is disabled.")]
+                    .compactMap { $0 }).joined(separator: "\n")
             }
             fail(result)
             return
         }
         if case .unavailable = exit.termination {
-            fail(.hostStart, ErrorPresentation.client(.connectionClosed, technical: "Завершение процесса не подтверждено; удаление отключено.", context: errorContext()), canRollback: false)
+            fail(.hostStart, ErrorPresentation.client(
+                .connectionClosed,
+                technical: AppLocalization.string(
+                    "create.process-exit-unconfirmed", defaultValue: "Process termination has not been confirmed; removal is disabled."),
+                context: errorContext()), canRollback: false)
             return
         }
         if exit.startRejection == nil, stopAcknowledged, exit.termination == .exited(0) {
@@ -451,7 +475,10 @@ final class CreateMachineExecutor: ObservableObject {
             fail(.hostStart, presentation)
         } else {
             // A normal end that nobody asked for (no `STOP` answered): the disk is not known to exist.
-            fail(.hostStart, ErrorPresentation.client(.connectionClosed, technical: "Процесс машины завершился без ответа на остановку", context: errorContext()))
+            fail(.hostStart, ErrorPresentation.client(
+                .connectionClosed,
+                technical: AppLocalization.string("create.process-ended-without-stop", defaultValue: "The machine process ended without a stop response."),
+                context: errorContext()))
         }
     }
 
@@ -510,9 +537,11 @@ final class CreateMachineExecutor: ObservableObject {
     /// The names that exist in the bundle directory now (a line for the details): the user sees what stays.
     private func leftovers() -> [String] {
         guard !createdDirectories.isEmpty else { return [] }
-        var lines = ["Каталог машины: \(plan.bundleURL.path)"]
+        var lines = [AppLocalization.format("create.leftover-bundle", defaultValue: "Machine folder: %@", arguments: [plan.bundleURL.path])]
         let names = remainingEntries()
-        if !names.isEmpty { lines.append("В каталоге машины остались: " + names.joined(separator: ", ")) }
+        if !names.isEmpty {
+            lines.append(AppLocalization.format("create.leftover-entries", defaultValue: "Remaining in the machine folder: %@", arguments: [names.joined(separator: ", ")]))
+        }
         return lines
     }
 
@@ -573,9 +602,14 @@ final class CreateMachineExecutor: ObservableObject {
     /// The words of the confirmation dialog: exactly what will be removed and what will stay.
     var rollbackDescription: String {
         let removable = createdDirectories.reversed().map { relativeName($0) }
-        var lines = ["Будут удалены только пустые каталоги, созданные при этой попытке: " + removable.joined(separator: ", ") + "."]
-        lines.append("Файл блокировки и образ диска приложение не удаляет: если они есть, каталог «\(plan.bundleURL.lastPathComponent)» останется, и его можно убрать вручную в Finder.")
-        lines.append("Существующие файлы и каталоги не затрагиваются.")
+        var lines = [AppLocalization.format(
+            "create.rollback-remove", defaultValue: "Only empty folders created during this attempt will be removed: %@.",
+            arguments: [removable.joined(separator: ", ")])]
+        lines.append(AppLocalization.format(
+            "create.rollback-protection",
+            defaultValue: "The app does not remove the lock file or disk image. If either remains, the folder “%@” will stay and you can remove it manually in Finder.",
+            arguments: [plan.bundleURL.lastPathComponent]))
+        lines.append(AppLocalization.string("create.rollback-preserve-existing", defaultValue: "Existing files and folders will not be changed."))
         return lines.joined(separator: " ")
     }
 }

@@ -1,6 +1,7 @@
 import AppKit
 import Darwin
 import Foundation
+import ODLocalization
 @testable import ODShared
 import XCTest
 @testable import OpenDesktop
@@ -252,8 +253,11 @@ final class HostConditionsSleepXCTests: XCTestCase {
         XCTAssertEqual(machine.runState, .running, "a refusal does not change the state")
         host.handleDidWake()
         let notice = try XCTUnwrap(machine.notice)
-        XCTAssertTrue(notice.text.contains("Пауза перед сном"), notice.text)
-        XCTAssertTrue(notice.text.contains(ErrorPresentation.lowercasedFirst(ErrorCatalog.entry(for: ControlV2ErrorCode.pauseTimeout).title)), notice.text)
+        let pauseBeforeSleep = AppLocalization.string("display.operation-sleep-pause", defaultValue: "Pause before sleep")
+        XCTAssertTrue(notice.text.hasPrefix(pauseBeforeSleep + ":"), notice.text)
+        let pauseTimeout = ErrorCatalog.entry(for: ControlV2ErrorCode.pauseTimeout)
+        let localizedPauseTitle = AppLocalization.string(pauseTimeout.titleKey, defaultValue: pauseTimeout.title)
+        XCTAssertTrue(notice.text.contains(ErrorPresentation.lowercasedFirst(localizedPauseTitle)), notice.text)
         XCTAssertTrue(notice.details?.contains("pause_timeout") == true, "the details name the code")
         XCTAssertEqual(launcher.session.calls, ["pause"], "nothing to resume: the machine never paused")
     }
@@ -309,7 +313,8 @@ final class HostConditionsSleepXCTests: XCTestCase {
         host.handleDidWake()
         launcher.session.refuse("resume", code: .invalidState, kind: .resume, state: .paused)
         let notice = try XCTUnwrap(machine.notice)
-        XCTAssertTrue(notice.text.contains("Продолжение после сна"), notice.text)
+        let resumeAfterWake = AppLocalization.string("display.operation-wake-resume", defaultValue: "Resume after waking")
+        XCTAssertTrue(notice.text.hasPrefix(resumeAfterWake + ":"), notice.text)
         XCTAssertEqual(machine.runState, .paused)
     }
 
@@ -322,7 +327,7 @@ final class HostConditionsSleepXCTests: XCTestCase {
         host.handleWillSleep()
         XCTAssertEqual(launcher.session.calls, ["pause"], "no second request while one is in flight")
         host.handleDidWake()
-        XCTAssertEqual(machine.notice?.text, ErrorCatalog.entry(for: HostConditionIssue.sleepPauseSkipped).title)
+        XCTAssertEqual(machine.notice?.text, ErrorPresentation.host(.sleepPauseSkipped).title)
     }
 
     func testTheWakeIgnoresTheSettingSoAnEarlierSystemPauseStillContinues() {
@@ -443,7 +448,7 @@ final class HostConditionsDiskSpaceXCTests: XCTestCase {
         free = 3 * gib
         machine.start()
         XCTAssertEqual(launcher.launches, 1, "a warning does not stop the start")
-        XCTAssertEqual(machine.notice?.text, ErrorCatalog.entry(for: HostConditionIssue.diskSpaceLow).title)
+        XCTAssertEqual(machine.notice?.text, ErrorPresentation.host(.diskSpaceLow).title)
     }
 
     func testStartBelowTheHardThresholdIsRefusedWithTheWordsOfTheCatalog() throws {
@@ -455,9 +460,13 @@ final class HostConditionsDiskSpaceXCTests: XCTestCase {
         XCTAssertEqual(machine.runState, .stopped)
         XCTAssertFalse(machine.hasSession)
         let notice = try XCTUnwrap(machine.notice)
-        XCTAssertEqual(notice.text, "Не удалось запустить: не хватает места для запуска машины.")
+        XCTAssertEqual(notice.text, MachineNotice.startFailed(ErrorPresentation.host(.diskSpaceStartRefused)).text)
         XCTAssertEqual(notice.hint, ErrorPresentation.host(.diskSpaceStartRefused).message)
-        XCTAssertTrue(notice.details?.contains("Свободно на томе: 100") == true, notice.details ?? "")
+        let diskSpaceTemplate = AppLocalization.string(
+            "display.disk-space-details", defaultValue: "Free on volume: %@; thresholds: warning %@, critical %@"
+        )
+        let freeSpaceLabel = diskSpaceTemplate.components(separatedBy: "%@").first ?? ""
+        XCTAssertTrue(notice.details?.contains(freeSpaceLabel + CreateMachineModel.format(100 << 20)) == true, notice.details ?? "")
         XCTAssertTrue(machine.allows(.start), "the user may start again after freeing the space")
     }
 
@@ -479,10 +488,10 @@ final class HostConditionsDiskSpaceXCTests: XCTestCase {
         host.handleDiskCheck()
         XCTAssertEqual(launcher.session.calls, ["pause"])
         XCTAssertEqual(launcher.session.reasons, [.diskSpace])
-        XCTAssertEqual(machine.notice?.text, ErrorCatalog.entry(for: HostConditionIssue.diskSpacePaused).title)
+        XCTAssertEqual(machine.notice?.text, ErrorPresentation.host(.diskSpacePaused).title)
         pausedBy(.diskSpace, machine, launcher)
         XCTAssertEqual(machine.pauseReason, .diskSpace)
-        XCTAssertEqual(machine.notice?.text, ErrorCatalog.entry(for: HostConditionIssue.diskSpacePaused).title, "the line stays while it is paused")
+        XCTAssertEqual(machine.notice?.text, ErrorPresentation.host(.diskSpacePaused).title, "the line stays while it is paused")
         host.handleDiskCheck()
         XCTAssertEqual(launcher.session.calls, ["pause"], "a paused machine is not paused again")
     }
@@ -495,7 +504,8 @@ final class HostConditionsDiskSpaceXCTests: XCTestCase {
         machine.availableSpace = { _ in 512 << 20 }
         host.handleDiskCheck()
         launcher.session.refuse("pause", code: .pauseTimeout, kind: .pause, state: .running)
-        XCTAssertTrue(try XCTUnwrap(machine.notice).text.hasPrefix("Пауза:"), "the refusal is shown, not swallowed")
+        let pauseLabel = AppLocalization.string("display.operation-pause", defaultValue: "Pause") + ":"
+        XCTAssertTrue(try XCTUnwrap(machine.notice).text.hasPrefix(pauseLabel), "the refusal is shown, not swallowed")
         host.handleDiskCheck()
         XCTAssertEqual(launcher.session.calls, ["pause", "pause"])
     }
@@ -507,7 +517,7 @@ final class HostConditionsDiskSpaceXCTests: XCTestCase {
         let host = conditions([machine])
         machine.availableSpace = { _ in 3 << 30 }
         host.handleDiskCheck()
-        XCTAssertEqual(machine.notice?.text, ErrorCatalog.entry(for: HostConditionIssue.diskSpaceLow).title)
+        XCTAssertEqual(machine.notice?.text, ErrorPresentation.host(.diskSpaceLow).title)
         XCTAssertEqual(launcher.session.calls, [], "a warning pauses nothing")
         machine.dismissNotice()
         host.handleDiskCheck()
@@ -555,11 +565,13 @@ final class HostConditionsMemoryXCTests: XCTestCase {
 
     func testBannerOffersToStopMachinesAndStopsNothing() throws {
         let warning = try XCTUnwrap(MemoryBanner.presentation(level: .warning, hasLiveMachines: true, dismissed: false))
-        XCTAssertEqual(warning.title, ErrorCatalog.entry(for: HostConditionIssue.memoryPressureWarning).title)
-        XCTAssertTrue(warning.message.contains("Остановите машины"))
-        XCTAssertTrue(warning.message.contains("не остановит их само"))
+        let warningEntry = ErrorCatalog.entry(for: HostConditionIssue.memoryPressureWarning)
+        XCTAssertEqual(warning.title, AppLocalization.string(warningEntry.titleKey, defaultValue: warningEntry.title))
+        XCTAssertEqual(warning.message, warning.explanation + " " + warning.action)
+        XCTAssertTrue(warning.message.contains(warning.action))
         let critical = try XCTUnwrap(MemoryBanner.presentation(level: .critical, hasLiveMachines: true, dismissed: false))
-        XCTAssertEqual(critical.title, ErrorCatalog.entry(for: HostConditionIssue.memoryPressureCritical).title)
+        let criticalEntry = ErrorCatalog.entry(for: HostConditionIssue.memoryPressureCritical)
+        XCTAssertEqual(critical.title, AppLocalization.string(criticalEntry.titleKey, defaultValue: criticalEntry.title))
         XCTAssertNil(MemoryBanner.presentation(level: .normal, hasLiveMachines: true, dismissed: false))
         XCTAssertNil(MemoryBanner.presentation(level: .critical, hasLiveMachines: false, dismissed: false), "no machine, no offer")
         XCTAssertNil(MemoryBanner.presentation(level: .critical, hasLiveMachines: true, dismissed: true))

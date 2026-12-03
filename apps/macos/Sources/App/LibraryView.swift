@@ -1,6 +1,7 @@
 import AppKit
 import ODShared
 import SwiftUI
+import ODLocalization
 
 /// The window of the application (S11-06b): the list of machines, the actions on the selected one, the empty library.
 /// Actions are available by the table of CONTROL_PROTOCOL_V2.md 7.2 (`MachineActionTable`), in the context menu, in the toolbar and in
@@ -23,7 +24,7 @@ struct LibraryView: View {
                             .font(.system(size: 11, weight: .semibold, design: .monospaced))
                             .tracking(1.2)
                             .foregroundColor(BrandPalette.trace(colorScheme))
-                        Text("Ваши VM")
+                        Text(AppLocalization.string("Ваши VM", defaultValue: "Your VMs"))
                             .font(.system(size: 34, weight: .semibold, design: .serif))
                     }
                     Spacer()
@@ -46,14 +47,14 @@ struct LibraryView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(banner).font(.callout).textSelection(.enabled)
                         if let details = model.bannerDetails {
-                            DisclosureGroup("Подробности") {
+                            DisclosureGroup(AppLocalization.string("Подробности", defaultValue: "Details")) {
                                 Text(details).font(.caption2).foregroundColor(.secondary).textSelection(.enabled)
                             }
                             .font(.caption)
                         }
                     }
                     Spacer()
-                    Button("Скрыть") { model.dismissBanner() }.buttonStyle(.link)
+                    Button(AppLocalization.string("Скрыть", defaultValue: "Dismiss")) { model.dismissBanner() }.buttonStyle(.link)
                 }
                 .padding(14)
                 .background(Color.orange.opacity(0.15), in: RoundedRectangle(cornerRadius: 8))
@@ -66,7 +67,7 @@ struct LibraryView: View {
                         Text(memory.message).font(.callout).textSelection(.enabled)
                     }
                     Spacer()
-                    Button("Скрыть") { model.dismissMemoryBanner() }.buttonStyle(.link)
+                    Button(AppLocalization.string("Скрыть", defaultValue: "Dismiss")) { model.dismissMemoryBanner() }.buttonStyle(.link)
                 }
                 .padding(14)
                 .background(Color.yellow.opacity(0.2), in: RoundedRectangle(cornerRadius: 8))
@@ -74,10 +75,10 @@ struct LibraryView: View {
             }
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
-                        Text("Недавние VM")
+                        Text(AppLocalization.string("Недавние VM", defaultValue: "Recent VMs"))
                             .font(.system(size: 18, weight: .semibold))
                         Spacer()
-                        Button("Обновить") { model.refresh() }
+                        Button(AppLocalization.string("Обновить", defaultValue: "Refresh")) { model.refresh() }
                             .buttonStyle(.link)
                     }
                     if model.machines.isEmpty {
@@ -106,11 +107,11 @@ struct LibraryView: View {
                         .modifier(WelcomeGlass())
                     }
                 }
-                DisclosureGroup("О приложении и диагностике") {
+                DisclosureGroup(AppLocalization.string("О приложении и диагностике", defaultValue: "About the app and diagnostics")) {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("Open Desktop · собственный движок x86-64 для Apple Silicon")
+                        Text(AppLocalization.string("Open Desktop · собственный движок x86-64 для Apple Silicon", defaultValue: "Open Desktop · a native x86-64 engine for Apple silicon"))
                         Text(vmhostDescription).textSelection(.enabled)
-                        Text("Состояние VM поступает от VMHost; окно показывает полученные кадры.")
+                        Text(AppLocalization.string("Состояние VM поступает от VMHost; окно показывает полученные кадры.", defaultValue: "VM status comes from VMHost; the window displays received frames."))
                     }
                     .font(.caption)
                     .foregroundColor(.secondary)
@@ -148,8 +149,8 @@ struct LibraryView: View {
                     .font(.system(size: 19, weight: .medium))
                     .frame(width: 28)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(title).font(.system(size: 15, weight: .semibold))
-                    Text(subtitle).font(.caption).foregroundColor(.secondary)
+                    Text(AppLocalization.string(title, defaultValue: title)).font(.system(size: 15, weight: .semibold))
+                    Text(AppLocalization.string(subtitle, defaultValue: subtitle)).font(.caption).foregroundColor(.secondary)
                 }
                 Spacer(minLength: 0)
             }
@@ -165,8 +166,10 @@ struct LibraryView: View {
 
     private var vmhostDescription: String {
         let origin = model.vmhost.source == .argument ? "--vmhost" : "bundle"
-        let state = model.vmhost.isExecutable ? "найден" : "не найден"
-        return "VMHost (\(origin), \(state)): \(model.vmhost.url.path)"
+        let state = AppLocalization.string(model.vmhost.isExecutable ? "vmhost.state.found" : "vmhost.state.missing",
+                                           defaultValue: model.vmhost.isExecutable ? "found" : "not found")
+        return AppLocalization.format("library.vmhost_description", defaultValue: "VMHost (%@, %@): %@",
+                                      arguments: [origin, state, model.vmhost.url.path])
     }
 }
 
@@ -260,20 +263,23 @@ struct MachineActionButtons: View {
     var includeDelete = true
 
     var body: some View {
-        Button { machine?.start() } label: { Label("Запустить", systemImage: "play.fill") }
+        Button { machine?.start() } label: { Label(AppLocalization.string("Запустить", defaultValue: "Start"), systemImage: "play.fill") }
             .disabled(!(machine?.allows(.start) ?? false))
-        Button { machine?.pause() } label: { Label("Приостановить", systemImage: "pause.fill") }
+        Button { machine?.pause() } label: { Label(AppLocalization.string("Приостановить", defaultValue: "Pause"), systemImage: "pause.fill") }
             .disabled(!(machine?.allows(.pause) ?? false))
-        Button { machine?.resume() } label: { Label("Продолжить", systemImage: "playpause.fill") }
+        Button { machine?.resume() } label: { Label(AppLocalization.string("Продолжить", defaultValue: "Resume"), systemImage: "playpause.fill") }
             .disabled(!(machine?.allows(.resume) ?? false))
-        Button { machine?.stop() } label: { Label("Остановить", systemImage: "stop.fill") }
+        Button { machine?.stop() } label: { Label(AppLocalization.string("Остановить", defaultValue: "Stop"), systemImage: "stop.fill") }
             .disabled(!(machine?.allows(.stop) ?? false))
-        Button { machine?.abort() } label: { Label("Прервать запуск", systemImage: "xmark.circle") }
-            .help("Завершить процесс VMHost, который не дошёл до состояния «Запущена»")
+        Button { machine?.abort() } label: { Label(AppLocalization.string("Прервать запуск", defaultValue: "Abort launch"), systemImage: "xmark.circle") }
+            .help(AppLocalization.string("Завершить процесс VMHost, который не дошёл до состояния «Запущена»",
+                                         defaultValue: "Terminate the VMHost process if it never reaches the Running state"))
             .disabled(!(machine?.allows(.abort) ?? false))
         if includeDelete {
             Divider()
-            Button(role: .destructive) { model.pendingDelete = machine } label: { Label("Удалить VM…", systemImage: "trash") }
+            Button(role: .destructive) { model.pendingDelete = machine } label: {
+                Label(AppLocalization.string("Удалить VM…", defaultValue: "Remove VM…"), systemImage: "trash")
+            }
                 .disabled(!(machine?.allows(.delete) ?? false))
         }
     }
@@ -289,8 +295,8 @@ struct MachineCommands: Commands {
 
     var body: some Commands {
         CommandMenu("VM") {
-            Button("Создать VM…") { tabs.activateWelcome(); model.presentingCreate = true }.keyboardShortcut("n")
-            Button("Открыть…") {
+            Button(AppLocalization.string("Создать VM…", defaultValue: "Create VM…")) { tabs.activateWelcome(); model.presentingCreate = true }.keyboardShortcut("n")
+            Button(AppLocalization.string("Открыть…", defaultValue: "Open…")) {
                 if model.presentOpenPanel(), let machine = model.selected { tabs.open(machine) }
             }.keyboardShortcut("o")
             Divider()
@@ -302,9 +308,9 @@ struct MachineCommands: Commands {
                 .disabled(!windows.canToggleCapture)
             Divider()
             // S11-12: on by default; a machine is paused (not stopped) before the sleep and resumed at the wake.
-            Toggle("Приостанавливать VM при сне", isOn: $conditions.pauseOnSleep)
+            Toggle(AppLocalization.string("Приостанавливать VM при сне", defaultValue: "Pause VMs when the Mac sleeps"), isOn: $conditions.pauseOnSleep)
             Divider()
-            Button("Обновить") { model.refresh() }.keyboardShortcut("r")
+            Button(AppLocalization.string("Обновить", defaultValue: "Refresh")) { model.refresh() }.keyboardShortcut("r")
         }
     }
 }
@@ -314,7 +320,7 @@ struct DisplayViewCommands: Commands {
     @ObservedObject var windows: MachineWindowCenter
 
     var body: some Commands {
-        CommandMenu("Вид") {
+        CommandMenu(AppLocalization.string("Вид", defaultValue: "View")) {
             ForEach(WindowScaling.allCases, id: \.self) { option in
                 Toggle(option.menuTitle, isOn: Binding(
                     get: { windows.scaling == option },
@@ -322,7 +328,7 @@ struct DisplayViewCommands: Commands {
                     .disabled(windows.active == nil)
             }
             Divider()
-            Button("Во весь экран") { windows.toggleFullScreen() }
+            Button(AppLocalization.string("Во весь экран", defaultValue: "Enter Full Screen")) { windows.toggleFullScreen() }
                 .keyboardShortcut("f", modifiers: [.control, .command])
                 .disabled(windows.active == nil)
         }
@@ -333,8 +339,8 @@ extension LibraryModel {
     /// The one panel of "Открыть…" (the menu and the empty library): a machine directory `.odvm`.
     @discardableResult func presentOpenPanel() -> Bool {
         let panel = NSOpenPanel()
-        panel.title = "Открыть VM"
-        panel.message = "Выберите пакет VM (.odvm)"
+        panel.title = AppLocalization.string("Открыть VM", defaultValue: "Open VM")
+        panel.message = AppLocalization.string("Выберите пакет VM (.odvm)", defaultValue: "Choose a VM bundle (.odvm)")
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
@@ -349,8 +355,8 @@ struct EmptyLibraryView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Пока пусто").font(.headline)
-            Text("Откройте существующую VM или создайте новую. Она появится здесь для быстрого доступа.")
+            Text(AppLocalization.string("Пока пусто", defaultValue: "Nothing here yet")).font(.headline)
+            Text(AppLocalization.string("Откройте существующую VM или создайте новую. Она появится здесь для быстрого доступа.", defaultValue: "Open an existing VM or create a new one. It will appear here for quick access."))
                 .font(.callout)
                 .foregroundColor(.secondary)
         }
@@ -373,22 +379,26 @@ struct DeleteMachineSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Удалить VM «\(machine.displayName)»?").font(.headline)
-            Text("Каталог: \(machine.entry.bundleURL.lastPathComponent)").font(.callout).textSelection(.enabled)
-            Toggle("Удалить файлы с диска", isOn: $deleteFiles)
+            Text(AppLocalization.format("library.remove.prompt", defaultValue: "Remove VM “%@”?", arguments: [machine.displayName])).font(.headline)
+            Text(AppLocalization.format("library.remove.path", defaultValue: "Folder: %@", arguments: [machine.entry.bundleURL.lastPathComponent]))
+                .font(.callout).textSelection(.enabled)
+            Toggle(AppLocalization.string("Удалить файлы с диска", defaultValue: "Delete files from disk"), isOn: $deleteFiles)
                 .disabled(!canDeleteFiles)
             if !canDeleteFiles {
-                Text(ErrorCatalog.entry(for: .removalUnsupportedDurability).explanation + " " + ErrorCatalog.entry(for: .removalUnsupportedDurability).action)
+                let entry = ErrorCatalog.entry(for: .removalUnsupportedDurability)
+                Text(AppLocalization.string(entry.explanationKey, defaultValue: entry.explanation)
+                    + " " + AppLocalization.string(entry.actionKey, defaultValue: entry.action))
                     .font(.caption)
                     .foregroundColor(.orange)
             }
             Text(deleteFiles
-                 ? "Каталог \(machine.entry.bundleURL.lastPathComponent) со всеми файлами будет удалён с диска. Это нельзя отменить."
-                 : "VM исчезнет из списка. Каталог \(machine.entry.bundleURL.lastPathComponent) останется на диске, его можно открыть снова.")
+                 ? AppLocalization.format("library.remove.confirm_delete", defaultValue: "The folder %@ and all its files will be deleted from disk. This cannot be undone.", arguments: [machine.entry.bundleURL.lastPathComponent])
+                 : AppLocalization.format("library.remove.confirm_unlist", defaultValue: "The VM will disappear from the list. Its folder %@ will stay on disk and can be opened again.", arguments: [machine.entry.bundleURL.lastPathComponent]))
                 .font(.caption)
                 .foregroundColor(.secondary)
             if let failure {
-                Text("Не удалось удалить: \(failure.text).").font(.caption).foregroundColor(.red).textSelection(.enabled)
+                Text(AppLocalization.format("library.remove.error", defaultValue: "Could not remove: %@.", arguments: [failure.text]))
+                    .font(.caption).foregroundColor(.red).textSelection(.enabled)
                 Text(failure.hint).font(.caption2).foregroundColor(.secondary).textSelection(.enabled)
                 if let details = failure.details {
                     Text(details).font(.caption2).foregroundColor(.secondary).textSelection(.enabled)
@@ -396,8 +406,10 @@ struct DeleteMachineSheet: View {
             }
             HStack {
                 Spacer()
-                Button("Отмена", role: .cancel) { model.pendingDelete = nil }.keyboardShortcut(.cancelAction)
-                Button(deleteFiles ? "Удалить с диска" : "Убрать из списка", role: .destructive) { confirm() }
+                Button(AppLocalization.string("Отмена", defaultValue: "Cancel"), role: .cancel) { model.pendingDelete = nil }.keyboardShortcut(.cancelAction)
+                Button(deleteFiles
+                       ? AppLocalization.string("Удалить с диска", defaultValue: "Delete from Disk")
+                       : AppLocalization.string("Убрать из списка", defaultValue: "Remove from List"), role: .destructive) { confirm() }
                     .disabled(!machine.allows(.delete))
             }
         }

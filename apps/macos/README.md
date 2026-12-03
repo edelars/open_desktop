@@ -17,6 +17,7 @@ The viewer links no Rust code: it only spawns VMHost, so `libod_host.a` is neede
 | --- | --- | --- |
 | `ODAtomics` | C (header only plus one translation unit that compiles it) | `Sources/ODAtomics/include/FrameTransportAtomics.h` |
 | `ODUtf8proc` | vendored C leaf (utf8proc 2.11.3, Unicode 17 tables; full upstream license in target directory) | `Sources/ODUtf8proc/` |
+| `ODLocalization` | Swift library | `Sources/Localization/` selects the interface language and reads the catalogs from `Resources/` |
 | `ODShared` | library, depends on `ODAtomics` and `ODUtf8proc` | `Sources/Shared/`: `GuestNameKey` (Unicode 17 guest-name collision key), `ControlFrame`, `ControlV2` (S11-04: codec of control protocol v2), `ErrorCatalog` (S11-09: user-facing words for every code, exit status and issue), `InputProtocol`, `InputQueue`, `VMHostLaunch`, `FrameReader`, `HIDUsage`, `InputTranslation`, `Viewport`. Public API for the other targets; no `FrameTransport`, no `libod_host.a` |
 | `ODDisplay` | library, depends on `ODShared` (S11-10) | `DisplayWindow`, `MetalPresenter`, `InputChannel` (this directory, not moved); `package` access for the application and the viewer |
 | `open-desktop-display-viewer` | executable, depends on `ODShared` and `ODDisplay` | `display_viewer_main` (this directory); keeps `--dump-frame` |
@@ -156,7 +157,13 @@ apps/.build/debug/open-desktop-display-viewer --vmhost apps/.build/debug/od-vmho
 
 ## User-facing errors (S11-09)
 
-`Sources/Shared/ErrorCatalog.swift` (`ODShared`, shared with the future CLI) maps every `ControlV2ErrorCode`, `ControlV2AckCode`, exit disposition, `ClientIssue` and `LibraryIssue` to a title, an explanation, an action, a severity and a "Подробности" flag; `Sources/App/ErrorPresentation.swift` adds the code, the request ID, the `vmhost.log` line and the time. The catalog, the codes and the rules are in [`docs/specs/USER_FACING_ERRORS.md`](../../docs/specs/USER_FACING_ERRORS.md); `Tests/ErrorCatalogTests.swift` fails when a code has no entry (`swift test --filter ErrorCatalog`). The texts are localization keys with Russian default values in the code. **`Localizable.strings` (ru, en) is the next step**: the SwiftPM targets have no resources yet, and adding a resource without `resources: [.process(...)]` breaks the build.
+`Sources/Shared/ErrorCatalog.swift` (`ODShared`, shared with the CLI) maps every `ControlV2ErrorCode`, `ControlV2AckCode`, exit disposition, `ClientIssue` and `LibraryIssue` to localization keys, a severity and a flag for showing details. `Sources/App/ErrorPresentation.swift` supplies the localized title, explanation and action along with the diagnostic code, request ID, log line and time. The CLI reads its Russian messages from `ErrorCatalog`. `Tests/ErrorCatalogTests.swift` checks catalog coverage (`swift test --filter ErrorCatalog`). See the [user-facing error specification](../../docs/specs/USER_FACING_ERRORS.md).
+
+## Application language
+
+Open Desktop selects English, Spanish or Russian using the primary macOS language at launch. Regional variants such as `es-419` use their base language. If the primary language is missing or unsupported, Open Desktop uses English. This selection applies to the app's library, machine windows, creation wizard, commands, alerts and error messages.
+
+The catalogs in `Resources/en.lproj`, `Resources/es.lproj` and `Resources/ru.lproj` are used by SwiftPM and copied into `OpenDesktop.app` during packaging. macOS localizes its own controls and dialogs using the system's language settings.
 
 ## Окно машины и ввод внутри приложения (S11-10)
 

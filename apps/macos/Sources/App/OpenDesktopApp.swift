@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import ODLocalization
 
 /// `OpenDesktop.app` (S11-05b window, S11-06b library). The application executes no guest code and does not link the engine: it lists
 /// machines, spawns VMHost per machine through `ControlClientV2` and shows the state that the events and the exit status say.
@@ -95,6 +96,7 @@ struct OpenDesktopApp: App {
     var body: some Scene {
         Window("Open Desktop", id: "library") {
             LibraryView(model: model, tabs: tabs)
+                .environment(\.locale, AppLocalization.locale)
         }
         .commands {
             MachineCommands(model: model, windows: windows, tabs: tabs, conditions: conditions)

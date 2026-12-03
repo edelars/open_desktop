@@ -1,6 +1,7 @@
 import Combine
 import Darwin
 import Foundation
+import ODLocalization
 @testable import ODShared
 import XCTest
 @testable import OpenDesktop
@@ -115,6 +116,44 @@ private func runToRunning(_ machine: MachineController, _ launcher: FakeLauncher
     launcher.session.ack(.start, kind: .start, state: .running)
 }
 
+private func localizedUI(_ key: String, _ fallback: String) -> String {
+    AppLocalization.string(key, defaultValue: fallback)
+}
+
+private func localizedTitle(_ entry: ErrorEntry) -> String {
+    AppLocalization.string(entry.titleKey, defaultValue: entry.title)
+}
+
+private func localizedFragment(_ entry: ErrorEntry) -> String {
+    ErrorPresentation.lowercasedFirst(localizedTitle(entry))
+}
+
+private func expectedStartFailure(_ entry: ErrorEntry) -> String {
+    AppLocalization.format("display.start-failed", defaultValue: "Could not start: %@.", arguments: [localizedFragment(entry)])
+}
+
+private func expectedProcessEnded(_ entry: ErrorEntry) -> String {
+    AppLocalization.format("display.process-ended", defaultValue: "Machine process ended: %@", arguments: [localizedFragment(entry)])
+}
+
+private func expectedOperationFailure(_ operationKey: String, _ fallbackOperation: String, entry: ErrorEntry) -> String {
+    AppLocalization.format("display.operation-refused", defaultValue: "%@: %@.", arguments: [
+        localizedUI(operationKey, fallbackOperation), localizedFragment(entry),
+    ])
+}
+
+private func localizedExitEntry(_ termination: ControlClientExit.Termination, rejection: StartRejection? = nil) -> ErrorEntry {
+    ErrorCatalog.entry(for: ControlClientExit(termination: termination, startRejection: rejection))
+}
+
+private func localizedRequest(_ id: String) -> String {
+    "\(localizedUI("details.request", "Request:")) \(id)"
+}
+
+private func localizedSignal(_ signal: String) -> String {
+    AppLocalization.format("details.signal", defaultValue: "Signal: %@", arguments: [signal])
+}
+
 // MARK: 1. the table of actions (CONTROL_PROTOCOL_V2.md 7.2), a pure function
 
 final class MachineActionTableXCTests: XCTestCase {
@@ -218,11 +257,11 @@ final class MachineControllerXCTests: XCTestCase {
         launcher.session.fileAttachCompletion?(.success(.ack(ControlV2Ack(ackedKind: ControlV2Kind.attachResource.rawValue, state: ControlV2State.running.rawValue))))
         machine.cancelFileTransfer()
         launcher.emit(.fileTransferStatus(ControlV2FileTransferStatus(attachID: 1, status: 16, name: "first (1).txt")))
-        XCTAssertEqual(latest, "Сохранено: first (1).txt")
+        XCTAssertEqual(latest, AppLocalization.format("display.file-saved", defaultValue: "Saved: %@", arguments: ["first (1).txt"]))
         XCTAssertEqual(launcher.session.fileAttachCount, 1)
         launcher.session.fileCancelCompletion?(.failure(.connectionClosed))
         XCTAssertEqual(launcher.session.fileAttachCount, 2)
-        XCTAssertFalse(messages.contains { $0.contains("Не удалось отменить") })
+        XCTAssertFalse(messages.contains { $0.contains(localizedUI("display.file-cancel-failed", "Could not cancel transfer.")) })
     }
 
     func testStartShowsRunningOnlyAfterTheStateChangedEvent() {
@@ -323,19 +362,22 @@ final class MachineControllerXCTests: XCTestCase {
         launcher.session.complete(.pause, .failure(.refused(report, requestID: 3)))
         XCTAssertEqual(machine.runState, .running, "7.2: `pause_timeout` leaves `running`")
         XCTAssertEqual(machine.allowedActions, [.pause, .stop])
-        XCTAssertEqual(machine.notice?.text, "Пауза: машина не успела приостановиться.")
+        let pauseTimeout = ErrorCatalog.entry(for: ControlV2ErrorCode.pauseTimeout)
+        let pauseText = expectedOperationFailure("display.operation-pause", "Pause", entry: pauseTimeout)
+        XCTAssertEqual(machine.notice?.text, pauseText)
         XCTAssertEqual(machine.notice?.details?.contains("pause_timeout (10)"), true)
-        XCTAssertEqual(machine.notice?.details?.contains("Запрос: 3"), true)
+        XCTAssertEqual(machine.notice?.details?.contains(localizedRequest("3")), true)
         XCTAssertFalse(machine.notice?.text.contains("3") ?? true, "request ID belongs in details only")
         machine.pause()
         launcher.session.complete(.pause, .failure(.refused(report, requestID: 9)))
-        XCTAssertEqual(machine.notice?.details?.contains("Запрос: 9"), true)
-        XCTAssertFalse(machine.notice?.details?.contains("Запрос: 3") ?? true)
+        XCTAssertEqual(machine.notice?.details?.contains(localizedRequest("9")), true)
+        XCTAssertFalse(machine.notice?.details?.contains(localizedRequest("3")) ?? true)
         machine.pause()
         launcher.session.complete(.pause, .failure(.refused(report, requestID: 0)))
-        XCTAssertTrue(machine.notice?.details?.contains("Запрос: не определён") ?? false)
+        let unknownRequest = localizedRequest(localizedUI("details.request_unknown", "unknown"))
+        XCTAssertTrue(machine.notice?.details?.contains(unknownRequest) ?? false)
         launcher.emit(.error(report, requestID: 0))
-        XCTAssertTrue(machine.notice?.details?.contains("Запрос: не определён") ?? false)
+        XCTAssertTrue(machine.notice?.details?.contains(unknownRequest) ?? false)
     }
 
     func testUnexpectedExitMakesItsReasonTheHeadlineNotTheEarlierRefusal() {
@@ -345,10 +387,11 @@ final class MachineControllerXCTests: XCTestCase {
         machine.pause()
         let report = ControlV2ErrorReport(code: ControlV2ErrorCode.pauseTimeout.rawValue, failedKind: ControlV2Kind.pause.rawValue, state: ControlV2State.running.rawValue)
         launcher.session.complete(.pause, .failure(.refused(report)))
-        XCTAssertEqual(machine.notice?.text.contains("не успела приостановиться"), true)
+        let pauseText = expectedOperationFailure("display.operation-pause", "Pause", entry: ErrorCatalog.entry(for: ControlV2ErrorCode.pauseTimeout))
+        XCTAssertEqual(machine.notice?.text, pauseText)
         launcher.emit(exitEvent(.signaled(SIGKILL))) // nobody asked for a STOP
-        XCTAssertEqual(machine.notice?.text, "Процесс машины аварийно завершился")
-        XCTAssertEqual(machine.notice?.details?.contains("не успела приостановиться"), true, "the earlier line is kept in the details")
+        XCTAssertEqual(machine.notice?.text, localizedTitle(localizedExitEntry(.signaled(SIGKILL))))
+        XCTAssertTrue(machine.notice?.details?.contains(pauseText) ?? false, "the earlier line is kept in the details")
         XCTAssertEqual(machine.notice?.details?.contains("pause_timeout (10)"), true)
     }
 
@@ -391,13 +434,13 @@ final class MachineControllerXCTests: XCTestCase {
         machine.start()
         launcher.emit(.startRejected(.busy))
         XCTAssertEqual(machine.runState, .starting, "the row changes at `exited`")
-        XCTAssertEqual(machine.notice?.text.contains("машина уже запущена другим процессом"), true)
+        XCTAssertEqual(machine.notice?.text, expectedStartFailure(ErrorCatalog.entry(for: ControlV2ErrorCode.busy)))
 
         launcher.emit(exitEvent(.exited(3), rejection: .busy))
         XCTAssertEqual(machine.runState, .stopped)
         XCTAssertFalse(machine.hasSession)
         XCTAssertEqual(machine.lastExit?.isBusy, true)
-        XCTAssertEqual(machine.notice?.text, "Не удалось запустить: машина уже запущена другим процессом.")
+        XCTAssertEqual(machine.notice?.text, expectedStartFailure(ErrorCatalog.entry(for: ControlV2ErrorCode.busy)))
         XCTAssertNotEqual(machine.runState, .running, "never `running` for a process that exists")
         XCTAssertEqual(machine.allowedActions, [.start, .delete], "the user may repeat the start: there are no automatic retries")
         XCTAssertEqual(launcher.launches.count, 1)
@@ -411,23 +454,22 @@ final class MachineControllerXCTests: XCTestCase {
         XCTAssertEqual(machine.runState, .stopped)
         XCTAssertFalse(machine.hasSession)
         XCTAssertEqual(machine.lastExit?.disposition, .killedBySignal)
-        XCTAssertEqual(machine.notice?.text, "Процесс машины аварийно завершился")
-        XCTAssertEqual(machine.notice?.details?.contains("Сигнал: 9"), true)
+        XCTAssertEqual(machine.notice?.text, localizedTitle(localizedExitEntry(.signaled(SIGKILL))))
+        XCTAssertEqual(machine.notice?.details?.contains(localizedSignal("9")), true)
         XCTAssertEqual(machine.allowedActions, [.start, .delete])
     }
 
     func testExitStatusesOfSection123() {
-        let cases: [(Int32, String)] = [
-            (2, "не запустился"), (4, "Нарушен обмен"), (5, "Связь с процессом машины потеряна"), (6, "Сбой процесса машины"), (77, "завершился неожиданно"),
-        ]
-        for (code, fragment) in cases {
+        for code: Int32 in [2, 4, 5, 6, 77] {
             let launcher = FakeLauncher()
             let machine = makeController(launcher)
             runToRunning(machine, launcher)
             launcher.emit(exitEvent(.exited(code)))
             XCTAssertEqual(machine.runState, .stopped, "status \(code)")
-            XCTAssertEqual(machine.notice?.text.contains(fragment), true, "status \(code): \(machine.notice?.text ?? "nil")")
-            XCTAssertEqual(machine.notice?.details?.contains("\(code)"), true, "the status is in the details")
+            let termination = ControlClientExit.Termination.exited(code)
+            XCTAssertEqual(machine.notice?.text, localizedTitle(localizedExitEntry(termination)), "status \(code)")
+            let statusDetails = AppLocalization.format("details.process_status", defaultValue: "Process status: %@", arguments: [String(code)])
+            XCTAssertTrue(machine.notice?.details?.contains(statusDetails) ?? false, "status \(code) is in the details")
         }
     }
 
@@ -442,9 +484,10 @@ final class MachineControllerXCTests: XCTestCase {
         launcher.emit(exitEvent(.exited(6)))
         XCTAssertEqual(machine.runState, .stopped)
         XCTAssertEqual(machine.lastExit?.disposition, .hostFailed)
-        XCTAssertEqual(machine.notice?.text, "Сбой процесса машины", "the cause is kept next to the status")
-        XCTAssertEqual(machine.notice?.details?.contains("Состояние: failed (по событию STATE_CHANGED)"), true, "no ERROR was sent: the state came from the event")
-        XCTAssertEqual(machine.notice?.details?.contains("Статус процесса: 6"), true)
+        XCTAssertEqual(machine.notice?.text, localizedTitle(ErrorCatalog.entry(for: ControlV2ErrorCode.hostFailure)), "the cause is kept next to the status")
+        XCTAssertEqual(machine.notice?.details?.contains(localizedUI("display.failed-state-detail", "State: failed (from STATE_CHANGED event)")), true, "no ERROR was sent: the state came from the event")
+        let statusDetails = AppLocalization.format("details.process_status", defaultValue: "Process status: %@", arguments: ["6"])
+        XCTAssertTrue(machine.notice?.details?.contains(statusDetails) ?? false)
     }
 
     func testProtocolViolationKeepsItsTextNextToTheSignal() {
@@ -453,9 +496,9 @@ final class MachineControllerXCTests: XCTestCase {
         runToRunning(machine, launcher)
         launcher.emit(.protocolViolation("bad frame"))
         launcher.emit(exitEvent(.signaled(SIGTERM)))
-        XCTAssertEqual(machine.notice?.text, "Нарушен обмен с процессом машины")
+        XCTAssertEqual(machine.notice?.text, localizedTitle(ErrorCatalog.entry(for: ClientIssue.protocolViolation)))
         XCTAssertEqual(machine.notice?.details?.contains("bad frame"), true)
-        XCTAssertEqual(machine.notice?.details?.contains("Сигнал: 15"), true)
+        XCTAssertEqual(machine.notice?.details?.contains(localizedSignal("15")), true)
     }
 
     func testLaunchRefusalForDisksDoesNotSpawnAVMHost() {
@@ -477,7 +520,10 @@ final class MachineControllerXCTests: XCTestCase {
         machine.start()
         XCTAssertEqual(launcher.launches.count, 0)
         XCTAssertEqual(machine.notice?.details?.contains("host_memory_exceeded (12)"), true)
-        XCTAssertEqual(machine.notice?.details?.contains("40000"), true, "the requested size is in the details, not in the headline")
+        let memoryDetails = AppLocalization.format(
+            "details.memory_limit", defaultValue: "Requested: %d MiB, limit: %d MiB", arguments: [40_000, 32_768])
+        XCTAssertTrue(machine.notice?.details?.contains(memoryDetails) ?? false, "the requested size and limit are in the details")
+        XCTAssertFalse(machine.notice?.text.contains("40000") ?? true, "the requested size is not in the headline")
     }
 
     func testSpawnFailureLeavesAStoppedMachine() {
@@ -487,7 +533,7 @@ final class MachineControllerXCTests: XCTestCase {
         machine.start()
         XCTAssertEqual(machine.runState, .stopped)
         XCTAssertFalse(machine.hasSession)
-        XCTAssertEqual(machine.notice?.text, "Не удалось запустить: не получилось создать процесс машины.")
+        XCTAssertEqual(machine.notice?.text, expectedStartFailure(ErrorCatalog.entry(for: ClientIssue.spawnFailed)))
     }
 
     func testMissingVMHostIsReportedWithoutSpawning() {
@@ -495,7 +541,7 @@ final class MachineControllerXCTests: XCTestCase {
         let machine = makeController(launcher, executable: false)
         machine.start()
         XCTAssertEqual(launcher.launches.count, 0)
-        XCTAssertEqual(machine.notice?.text, "Не удалось запустить: процесс машины не найден.")
+        XCTAssertEqual(machine.notice?.text, expectedStartFailure(ErrorCatalog.entry(for: ClientIssue.vmhostMissing)))
     }
 
     func testIncompatibleOrDamagedBundleCannotStart() {
@@ -505,8 +551,8 @@ final class MachineControllerXCTests: XCTestCase {
         XCTAssertEqual(machine.allowedActions, [.delete])
         machine.start()
         XCTAssertEqual(launcher.launches.count, 0)
-        XCTAssertEqual(MachinePresentation.bundleText(.config(.incompatible(issue))), "Несовместимая")
-        XCTAssertEqual(MachinePresentation.bundleText(.config(.invalid(issue))), "Повреждённая")
+        XCTAssertEqual(MachinePresentation.bundleText(.config(.incompatible(issue))), localizedUI("display.bundle-incompatible", "Incompatible"))
+        XCTAssertEqual(MachinePresentation.bundleText(.config(.invalid(issue))), localizedUI("display.bundle-invalid", "Corrupted"))
     }
 
     func testRefusedConfigureClosesTheSessionWithStop() {
@@ -518,8 +564,8 @@ final class MachineControllerXCTests: XCTestCase {
         launcher.session.complete(.configure, .failure(.refused(report, requestID: 12)))
         XCTAssertEqual(launcher.session.calls, [.configure, .stop], "STOP is valid in `stopped` and ends the process")
         XCTAssertEqual(machine.runState, .starting)
-        XCTAssertEqual(machine.notice?.text.hasPrefix("Не удалось запустить:"), true)
-        XCTAssertTrue(machine.notice?.details?.contains("Запрос: 12") ?? false)
+        XCTAssertEqual(machine.notice?.text, expectedStartFailure(ErrorCatalog.entry(for: ControlV2ErrorCode.invalidConfig)))
+        XCTAssertTrue(machine.notice?.details?.contains(localizedRequest("12")) ?? false)
         launcher.session.ack(.stop, kind: .stop, state: .stopped)
         launcher.emit(exitEvent(.exited(0)))
         XCTAssertEqual(machine.runState, .stopped)
@@ -535,7 +581,7 @@ final class MachineControllerXCTests: XCTestCase {
         let report = ControlV2ErrorReport(code: .invalidArgument, failedKind: ControlV2Kind.query.rawValue,
                                           state: ControlV2State.running.rawValue)
         launcher.session.complete(.query, .failure(.refused(report, requestID: 41)))
-        XCTAssertTrue(machine.notice?.details?.contains("Запрос: 41") ?? false)
+        XCTAssertTrue(machine.notice?.details?.contains(localizedRequest("41")) ?? false)
     }
 
     func testRefusedStartClosesTheSessionToo() {
@@ -589,13 +635,13 @@ final class MachineControllerXCTests: XCTestCase {
     }
 
     func testPresentationTexts() {
-        XCTAssertEqual(MachinePresentation.memoryText(mib: 4096), "4 ГиБ")
-        XCTAssertEqual(MachinePresentation.memoryText(mib: 512), "512 МиБ")
-        XCTAssertEqual(MachinePresentation.memoryText(mib: 1536), "1536 МиБ")
-        XCTAssertEqual(MachinePresentation.stateText(.running), "Запущена")
-        XCTAssertEqual(MachinePresentation.stateText(.starting), "Запускается…")
-        XCTAssertTrue(MachinePresentation.profileText(.displayTestPattern).contains("test-only, без гостя"))
-        XCTAssertTrue(MachinePresentation.profileText(.displayTwoScreensTest).contains("test-only, без гостя"))
+        XCTAssertEqual(MachinePresentation.memoryText(mib: 4096), AppLocalization.format("display.memory-gib", defaultValue: "%ld GiB", arguments: [4]))
+        XCTAssertEqual(MachinePresentation.memoryText(mib: 512), AppLocalization.format("display.memory-mib", defaultValue: "%ld MiB", arguments: [512]))
+        XCTAssertEqual(MachinePresentation.memoryText(mib: 1536), AppLocalization.format("display.memory-mib", defaultValue: "%ld MiB", arguments: [1536]))
+        XCTAssertEqual(MachinePresentation.stateText(.running), localizedUI("display.state-running", "Running"))
+        XCTAssertEqual(MachinePresentation.stateText(.starting), localizedUI("display.state-starting", "Starting…"))
+        XCTAssertEqual(MachinePresentation.profileText(.displayTestPattern), localizedUI("display.profile-test-pattern", "Test Pattern (test only, no guest)"))
+        XCTAssertEqual(MachinePresentation.profileText(.displayTwoScreensTest), localizedUI("display.profile-two-screens", "Two Displays Test (test only, no guest)"))
         let entry = CatalogEntry(bundleURL: URL(fileURLWithPath: "/x/Моя.odvm"))
         XCTAssertEqual(MachinePresentation.displayName(entry: entry, status: .directoryMissing), "Моя")
         XCTAssertEqual(MachinePresentation.displayName(entry: entry, status: makeStatus()), "Тест")
@@ -732,7 +778,7 @@ final class LibraryModelXCTests: XCTestCase {
         }
         XCTAssertTrue(FileManager.default.fileExists(atPath: bundle.path))
         XCTAssertTrue(model.machines.contains(where: { $0.id == machine.id }))
-        XCTAssertFalse(model.banner?.contains("Файлы машины удалены") == true)
+        XCTAssertFalse(model.banner?.contains(localizedUI("library.files_deleted", "Machine files removed")) == true)
     }
 
     func testDeleteIsRefusedWhileAProcessExists() throws {
@@ -820,7 +866,10 @@ final class LibraryModelXCTests: XCTestCase {
         XCTAssertFalse(model.open(bundle: foreign))
         XCTAssertTrue(model.machines.isEmpty)
         XCTAssertNil(model.selected)
-        XCTAssertTrue(model.banner?.contains("не похож на машину") == true, model.banner ?? "nil")
+        let notABundle = localizedFragment(ErrorCatalog.entry(for: LibraryIssue.notABundle))
+        let expectedBanner = AppLocalization.format(
+            "library.open.error", defaultValue: "Could not open “%@”: %@.", arguments: ["Photos", notABundle])
+        XCTAssertEqual(model.banner, expectedBanner)
         XCTAssertFalse(model.banner?.contains(root.path) == true, "the path is in the details, not in the headline")
         XCTAssertTrue(model.bannerDetails?.contains(foreign.path) == true)
         XCTAssertFalse(FileManager.default.fileExists(atPath: indexURL.path), "a refused directory writes nothing to the index")
@@ -870,7 +919,7 @@ final class LibraryModelXCTests: XCTestCase {
         model.load()
         XCTAssertTrue(model.open(bundle: away), "the machine is shown although the list is not saved")
         XCTAssertEqual(model.machines.count, 1)
-        XCTAssertTrue(model.banner?.contains("не сохранён") == true)
+        XCTAssertEqual(model.banner, ErrorPresentation.library(.indexNotSaved).fullText)
         model.refresh()
         XCTAssertEqual(model.machines.count, 1, "`refresh` re-reads the index and must not lose a machine opened in this run")
         XCTAssertEqual(model.machines.first?.entry.bundleURL.standardizedFileURL, away.standardizedFileURL)
@@ -910,7 +959,12 @@ final class LibraryModelXCTests: XCTestCase {
         XCTAssertNoThrow(try model.delete(machine, deleteFiles: true))
         XCTAssertFalse(FileManager.default.fileExists(atPath: bundle.path))
         XCTAssertTrue(model.machines.isEmpty)
-        XCTAssertTrue(model.banner?.contains("Файлы машины удалены") == true, model.banner ?? "nil")
+        let expectedBanner = AppLocalization.format(
+            "library.remove.partial_failure", defaultValue: "%@, but %@. It may appear again next time.", arguments: [
+                localizedUI("library.files_deleted", "Machine files removed"),
+                localizedFragment(ErrorCatalog.entry(for: LibraryIssue.indexWriteFailed)),
+            ])
+        XCTAssertEqual(model.banner, expectedBanner)
         XCTAssertNotNil(model.bannerDetails)
     }
 
@@ -963,28 +1017,33 @@ final class LibraryModelXCTests: XCTestCase {
         XCTAssertEqual((root["machines"] as? [Any])?.count, 0)
     }
 
-    func testFileSystemErrorsAreInRussianWithTheCodeOnlyInTheDetails() {
+    func testFileSystemFailureMappingKeepsPOSIXCodeInTechnicalDetails() {
         let underlying = NSError(domain: NSPOSIXErrorDomain, code: Int(EACCES))
         let wrapped = NSError(domain: NSCocoaErrorDomain, code: 513, userInfo: [NSUnderlyingErrorKey: underlying])
         let error = BundleRemovalError.from(wrapped)
         XCTAssertEqual(error, .io(EACCES), "the POSIX code, not the Cocoa code 513")
-        XCTAssertTrue(error.description.contains("нет прав"))
+        XCTAssertEqual(error.description, ErrorPresentation.lowercasedFirst(ErrorCatalog.entry(for: LibraryIssue.permissionDenied).title))
+        XCTAssertFalse(error.description.contains("13"), "the code is not part of the user-facing text")
         XCTAssertFalse(error.description.contains("513"))
         XCTAssertEqual(error.details?.contains("errno 13"), true)
         XCTAssertEqual(BundleRemovalError.from(NSError(domain: NSCocoaErrorDomain, code: 513)), .io(EACCES), "no underlying error: the Cocoa code is mapped")
-        XCTAssertEqual(BundleRemovalError.from(NSError(domain: NSPOSIXErrorDomain, code: Int(EBUSY))).description, "файл занят другой программой")
+        let busy = BundleRemovalError.from(NSError(domain: NSPOSIXErrorDomain, code: Int(EBUSY)))
+        XCTAssertEqual(busy, .io(EBUSY))
+        XCTAssertEqual(busy.description, ErrorPresentation.lowercasedFirst(ErrorCatalog.entry(for: LibraryIssue.fileBusy).title))
         let unknown = BundleRemovalError.from(NSError(domain: "Other", code: 7))
-        XCTAssertEqual(unknown.description, "ошибка файловой системы")
+        XCTAssertEqual(unknown.description, ErrorPresentation.lowercasedFirst(ErrorCatalog.entry(for: LibraryIssue.fileSystemError).title))
         XCTAssertEqual(unknown.details, "Other 7")
     }
 
-    func testCatalogErrorsAreInRussianWithoutThePathInTheHeadline() {
+    func testCatalogErrorHeadlinesAreLocalizedWithoutPaths() {
         let notADirectory = LibraryFailure(CatalogError.notADirectory("/very/long/path"))
+        XCTAssertEqual(notADirectory.text, localizedFragment(ErrorCatalog.entry(for: LibraryIssue.notADirectory)))
         XCTAssertFalse(notADirectory.text.contains("/very"))
         XCTAssertEqual(notADirectory.details?.contains("/very/long/path"), true)
         for error in [CatalogError.limitReached, .indexTooLarge, .notFound("/p"), .io(EACCES)] {
             let failure = LibraryFailure(error)
-            XCTAssertNil(failure.text.range(of: "[A-Za-z]{4,}", options: .regularExpression), "the headline is in Russian: \(failure.text)")
+            XCTAssertEqual(failure.text, localizedFragment(ErrorCatalog.entry(for: LibraryIssue(error))))
+            XCTAssertFalse(failure.text.contains("/"), "paths remain in details: \(failure.text)")
         }
     }
 
@@ -1041,7 +1100,8 @@ final class MachineControllerRealVMHostXCTests: XCTestCase {
 
         XCTAssertEqual(machine.runState, .stopped)
         XCTAssertEqual(machine.lastExit?.termination, .signaled(SIGSEGV))
-        XCTAssertEqual(machine.crashText, "Процесс машины завершился: процесс машины аварийно завершился")
+        let killed = localizedExitEntry(.signaled(SIGSEGV))
+        XCTAssertEqual(machine.crashText, expectedProcessEnded(killed))
         XCTAssertEqual(machine.notice?.actions, [.restart, .showLog])
         XCTAssertNil(BundleWriterLock.probeFailure(bundle: bundleURL), "the kernel dropped the lock with the process")
 
@@ -1079,7 +1139,7 @@ final class MachineControllerRealVMHostXCTests: XCTestCase {
         waitUntil("busy exit") { !second.hasSession && second.lastExit != nil }
         XCTAssertEqual(second.lastExit?.isBusy, true)
         XCTAssertEqual(second.runState, .stopped)
-        XCTAssertEqual(second.notice?.text, "Не удалось запустить: машина уже запущена другим процессом.")
+        XCTAssertEqual(second.notice?.text, expectedStartFailure(ErrorCatalog.entry(for: ControlV2ErrorCode.busy)))
         XCTAssertEqual(machine.runState, .running, "the first machine is not touched")
 
         machine.pause()
@@ -1104,7 +1164,7 @@ final class MachineControllerRealVMHostXCTests: XCTestCase {
 // MARK: S11-11. crash of the VMHost, "busy" with a live process, the quit of the application
 
 final class MachineCrashXCTests: XCTestCase {
-    private let crashed = "Процесс машины завершился: процесс машины аварийно завершился"
+    private var crashed: String { expectedProcessEnded(localizedExitEntry(.signaled(SIGSEGV))) }
 
     func testSignalWithoutStopIsStoppedWithAReasonAndOffersRestartAndLog() {
         let launcher = FakeLauncher()
@@ -1116,8 +1176,8 @@ final class MachineCrashXCTests: XCTestCase {
         XCTAssertFalse(machine.hasSession)
         XCTAssertEqual(machine.lastExit?.termination, .signaled(SIGSEGV))
         XCTAssertEqual(machine.crashText, crashed)
-        XCTAssertEqual(machine.notice?.text, "Процесс машины аварийно завершился", "the catalog's words for a signal, not an error of the guest")
-        XCTAssertEqual(machine.notice?.details?.contains("Сигнал: 11"), true, "the signal is in the details")
+        XCTAssertEqual(machine.notice?.text, localizedTitle(localizedExitEntry(.signaled(SIGSEGV))), "the catalog's words for a signal, not an error of the guest")
+        XCTAssertEqual(machine.notice?.details?.contains(localizedSignal("11")), true, "the signal is in the details")
         XCTAssertEqual(machine.notice?.actions, [.restart, .showLog])
         XCTAssertEqual(machine.allowedActions, [.start, .delete])
         XCTAssertEqual(launcher.launches.count, 1, "no automatic restart")
@@ -1130,9 +1190,10 @@ final class MachineCrashXCTests: XCTestCase {
         launcher.emit(exitEvent(.exited(6)))
 
         XCTAssertEqual(machine.runState, .stopped)
-        XCTAssertEqual(machine.crashText, "Процесс машины завершился: сбой процесса машины")
+        XCTAssertEqual(machine.crashText, expectedProcessEnded(ErrorCatalog.entry(for: ControlClientExit.Disposition.hostFailed)))
         XCTAssertEqual(machine.notice?.actions, [.restart, .showLog])
-        XCTAssertEqual(machine.notice?.details?.contains("Статус процесса: 6"), true)
+        let statusDetails = AppLocalization.format("details.process_status", defaultValue: "Process status: %@", arguments: ["6"])
+        XCTAssertTrue(machine.notice?.details?.contains(statusDetails) ?? false)
         XCTAssertEqual(launcher.launches.count, 1, "no automatic restart")
     }
 
@@ -1187,8 +1248,9 @@ final class MachineCrashXCTests: XCTestCase {
 
     func testWindowTextForACrash() {
         let overlay = MachineWindowModel.overlay(run: .stopped, frame: .noSignal, endReason: crashed)
-        XCTAssertEqual(overlay?.text, "Остановлено\n\(crashed)")
-        XCTAssertEqual(MachineWindowModel.overlay(run: .stopped, frame: .noSignal)?.text, "Остановлено", "without a crash the text is as before")
+        let stopped = localizedUI("display.stopped", "Stopped")
+        XCTAssertEqual(overlay?.text, "\(stopped)\n\(crashed)")
+        XCTAssertEqual(MachineWindowModel.overlay(run: .stopped, frame: .noSignal)?.text, stopped, "without a crash the text is as before")
     }
 
     // MARK: log
@@ -1215,7 +1277,7 @@ final class MachineCrashXCTests: XCTestCase {
 
         XCTAssertTrue(revealed.isEmpty)
         let note = machine.logNote ?? ""
-        XCTAssertTrue(note.hasPrefix("Журнал не ведётся"), note)
+        XCTAssertEqual(note, localizedUI("display.log-not-kept", "No log is kept for this machine."))
         XCTAssertFalse(note.contains("/"), "no path is made up: \(note)")
     }
 
@@ -1251,7 +1313,8 @@ final class MachineCrashXCTests: XCTestCase {
         machine.start()
 
         XCTAssertEqual(launcher.launches.count, 1, "no second VMHost: it would meet the lock")
-        XCTAssertEqual(machine.notice?.text, "Машина ещё занята процессом (pid 4242)")
+        XCTAssertEqual(machine.notice?.text, AppLocalization.format(
+            "display.machine-busy-pid", defaultValue: "Machine is still busy with process (pid %@)", arguments: ["4242"]))
         XCTAssertEqual(machine.notice?.actions, [.terminateProcess])
         XCTAssertEqual(machine.notice?.details?.contains("busy (7)"), true)
         machine.terminateProcess()
@@ -1268,7 +1331,7 @@ final class MachineCrashXCTests: XCTestCase {
         launcher.emit(changed(.running, .stopped, request: 3))
         machine.start()
 
-        XCTAssertEqual(machine.notice?.text, "Машина ещё занята другим процессом")
+        XCTAssertEqual(machine.notice?.text, localizedUI("display.machine-busy", "Machine is still busy with another process"))
         XCTAssertEqual(machine.notice?.actions, [])
         XCTAssertEqual(machine.notice?.details?.contains("pid"), false)
     }

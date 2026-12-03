@@ -2,6 +2,8 @@ import AppKit
 import Foundation
 import OSLog
 import ODShared
+import ODLocalization
+import ODLocalization
 
 // State of one machine row of the library (S11-06b). The rule of stage 11 (STAGE_11.md 4.1): the state of a machine is what the events of
 // the control client (`stateChanged`, `exited`, `startRejected`) and the exit status of the VMHost say. A live pid, an open window or a
@@ -121,7 +123,10 @@ struct MachineNotice: Equatable {
     }
 
     /// "Процесс машины завершился: <причина>": the reason is the title of the entry, lower case.
-    static func windowText(reason: String) -> String { "Процесс машины завершился: " + ErrorPresentation.lowercasedFirst(reason) }
+    static func windowText(reason: String) -> String {
+        AppLocalization.format(
+            "display.process-ended", defaultValue: "Machine process ended: %@", arguments: [ErrorPresentation.lowercasedFirst(reason)])
+    }
 
     static let crashActions: [MachineNoticeAction] = [.restart, .showLog]
 
@@ -130,16 +135,21 @@ struct MachineNotice: Equatable {
     /// process that it did not start. The lock itself is never touched (VM_BUNDLE.md 2.1: the kernel drops it when the process dies).
     static func busy(pid: pid_t?, _ presentation: ErrorPresentation) -> MachineNotice {
         var details = presentation.details
-        if let pid { details = [details, "Процесс машины: pid \(pid)"].compactMap { $0 }.joined(separator: "\n") }
+        if let pid {
+            details = [details, AppLocalization.format("display.process-pid", defaultValue: "Machine process: pid %@", arguments: [String(pid)])]
+                .compactMap { $0 }.joined(separator: "\n")
+        }
         return MachineNotice(
-            text: pid.map { "Машина ещё занята процессом (pid \($0))" } ?? "Машина ещё занята другим процессом",
+            text: pid.map { AppLocalization.format("display.machine-busy-pid", defaultValue: "Machine is still busy with process (pid %@)", arguments: [String($0)]) }
+                ?? AppLocalization.string("display.machine-busy", defaultValue: "Machine is still busy with another process"),
             details: details, explainsExit: false, hint: presentation.message, actions: pid == nil ? [] : [.terminateProcess])
     }
 
     /// "Не удалось запустить: <title of the entry>."
     static func startFailed(_ presentation: ErrorPresentation, explainsExit: Bool = false) -> MachineNotice {
         MachineNotice(
-            text: "Не удалось запустить: \(presentation.fragment).", details: presentation.details, explainsExit: explainsExit,
+            text: AppLocalization.format("display.start-failed", defaultValue: "Could not start: %@.", arguments: [presentation.fragment]),
+            details: presentation.details, explainsExit: explainsExit,
             hint: presentation.message)
     }
 
@@ -148,7 +158,25 @@ struct MachineNotice: Equatable {
         var context = context
         context.requestID = requestID ?? context.requestID
         let presentation = ErrorPresentation.control(report, context: context)
-        return MachineNotice(text: "\(operation): \(presentation.fragment).", details: presentation.details, hint: presentation.message)
+        let localizedOperation = localizedOperation(operation)
+        return MachineNotice(
+            text: AppLocalization.format("display.operation-refused", defaultValue: "%@: %@.", arguments: [localizedOperation, presentation.fragment]),
+            details: presentation.details, hint: presentation.message)
+    }
+
+    private static func localizedOperation(_ operation: String) -> String {
+        let key: String
+        let english: String
+        switch operation {
+        case "Пауза": key = "display.operation-pause"; english = "Pause"
+        case "Продолжение": key = "display.operation-resume"; english = "Resume"
+        case "Остановка": key = "display.operation-stop"; english = "Stop"
+        case "Пауза перед сном": key = "display.operation-sleep-pause"; english = "Pause before sleep"
+        case "Продолжение после сна": key = "display.operation-wake-resume"; english = "Resume after waking"
+        case "Обновление": key = "display.operation-refresh"; english = "Refresh"
+        default: return operation
+        }
+        return AppLocalization.string(key, defaultValue: english)
     }
 
     /// The last fact about a process: what its end says. `nil` for a normal end (status 0) that the user asked for or that came after
@@ -164,37 +192,39 @@ struct MachineNotice: Equatable {
 enum MachinePresentation {
     static func stateText(_ state: MachineRunState) -> String {
         switch state {
-        case .stopped: return "Остановлена"
-        case .starting: return "Запускается…"
-        case .running: return "Запущена"
-        case .paused: return "Приостановлена"
-        case .shuttingDown: return "Завершается…"
-        case .failed: return "Сбой"
+        case .stopped: return AppLocalization.string("display.state-stopped", defaultValue: "Stopped")
+        case .starting: return AppLocalization.string("display.state-starting", defaultValue: "Starting…")
+        case .running: return AppLocalization.string("display.state-running", defaultValue: "Running")
+        case .paused: return AppLocalization.string("display.state-paused", defaultValue: "Paused")
+        case .shuttingDown: return AppLocalization.string("display.state-stopping", defaultValue: "Stopping…")
+        case .failed: return AppLocalization.string("display.state-failed", defaultValue: "Failed")
         }
     }
 
     static func bundleText(_ status: CatalogBundleStatus) -> String? {
         switch status {
-        case .directoryMissing: return "Каталог машины не найден"
-        case .notADirectory: return "Не каталог"
+        case .directoryMissing: return AppLocalization.string("display.bundle-missing", defaultValue: "Machine folder not found")
+        case .notADirectory: return AppLocalization.string("display.bundle-not-directory", defaultValue: "Not a folder")
         case .config(let state):
             switch state {
             case .valid: return nil
-            case .incompatible: return "Несовместимая"
-            case .invalid: return "Повреждённая"
+            case .incompatible: return AppLocalization.string("display.bundle-incompatible", defaultValue: "Incompatible")
+            case .invalid: return AppLocalization.string("display.bundle-invalid", defaultValue: "Corrupted")
             }
         }
     }
 
     static func profileText(_ profile: MachineProfile) -> String {
         switch profile {
-        case .displayTestPattern: return "Тестовый узор (test-only, без гостя)"
-        case .displayTwoScreensTest: return "Два экрана, тест (test-only, без гостя)"
+        case .displayTestPattern: return AppLocalization.string("display.profile-test-pattern", defaultValue: "Test Pattern (test only, no guest)")
+        case .displayTwoScreensTest: return AppLocalization.string("display.profile-two-screens", defaultValue: "Two Displays Test (test only, no guest)")
         }
     }
 
     static func memoryText(mib: Int) -> String {
-        mib >= 1024 && mib % 1024 == 0 ? "\(mib / 1024) ГиБ" : "\(mib) МиБ"
+        mib >= 1024 && mib % 1024 == 0
+            ? AppLocalization.format("display.memory-gib", defaultValue: "%ld GiB", arguments: [mib / 1024])
+            : AppLocalization.format("display.memory-mib", defaultValue: "%ld MiB", arguments: [mib])
     }
 
     /// The name of the machine: `name` of a valid config, else the bundle directory without its suffix.
@@ -312,7 +342,9 @@ final class MachineController: ObservableObject, Identifiable {
     private func fileMessage(_ text: String, cancel: Bool = false) { onFileTransferChange?(text, cancel) }
     var canAcceptFiles: Bool { session != nil && (runState == .running || runState == .paused) }
 
-    func showFileDropRejected() { fileMessage("Файлы недоступны или превышен предел очереди (8).", cancel: fileAccepted) }
+    func showFileDropRejected() {
+        fileMessage(AppLocalization.string("display.file-drop-rejected", defaultValue: "Files are unavailable or the queue limit (8) was exceeded."), cancel: fileAccepted)
+    }
     func mayAcceptFiles(_ urls: [URL]) -> Bool {
         guard canAcceptFiles, !urls.isEmpty, urls.count <= 8,
               fileQueue.count + urls.count + (fileAttachPending || fileID != nil ? 1 : 0) <= 8 else { return false }
@@ -327,18 +359,23 @@ final class MachineController: ObservableObject, Identifiable {
     }
     func acceptFiles(_ urls: [URL]) -> Bool {
         guard canAcceptFiles, !urls.isEmpty, urls.count <= 8, fileQueue.count + urls.count + (fileAttachPending || fileID != nil ? 1 : 0) <= 8 else {
-            fileMessage("Можно передать не более 8 файлов; машина должна работать.")
+            fileMessage(AppLocalization.string("display.file-limit-or-stopped", defaultValue: "You can transfer up to 8 files; the machine must be running."))
             return false
         }
         var opened: [(Int32, String)] = []
         for url in urls {
-            guard url.isFileURL else { opened.forEach { Darwin.close($0.0) }; fileMessage("Недопустимый файл."); return false }
+            guard url.isFileURL else {
+                opened.forEach { Darwin.close($0.0) }
+                fileMessage(AppLocalization.string("display.file-invalid", defaultValue: "Invalid file."))
+                return false
+            }
             let fd = Darwin.open(url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
             var info = stat()
             guard fd >= 0, fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
                 if fd >= 0 { Darwin.close(fd) }
                 opened.forEach { Darwin.close($0.0) }
-                fileMessage("Не удалось открыть обычный файл: \(url.lastPathComponent)")
+                fileMessage(AppLocalization.format(
+                    "display.file-open-failed", defaultValue: "Could not open regular file: %@", arguments: [url.lastPathComponent]))
                 return false
             }
             opened.append((fd, url.lastPathComponent))
@@ -353,7 +390,7 @@ final class MachineController: ObservableObject, Identifiable {
         fileAttachPending = true
         fileAccepted = false
         requestInFlight = true
-        fileMessage("Подготовка: \(name)", cancel: false)
+        fileMessage(AppLocalization.format("display.file-preparing", defaultValue: "Preparing: %@", arguments: [name]), cancel: false)
         let current = generation
         session.requestAttachFile(fd, assigned: { [weak self] id in
             guard let self, self.generation == current else { return }
@@ -365,10 +402,10 @@ final class MachineController: ObservableObject, Identifiable {
             switch result {
             case .success:
                 self.fileAccepted = true
-                self.fileMessage("Отправка: \(name)", cancel: true)
+                self.fileMessage(AppLocalization.format("display.file-sending", defaultValue: "Sending: %@", arguments: [name]), cancel: true)
             case .failure:
                 self.fileID = nil
-                self.fileMessage("Не удалось передать: \(name)")
+                self.fileMessage(AppLocalization.format("display.file-send-failed", defaultValue: "Could not transfer: %@", arguments: [name]))
                 self.startNextFile()
             }
         })
@@ -381,30 +418,40 @@ final class MachineController: ObservableObject, Identifiable {
             guard let self, self.generation == current else { return }
             self.requestInFlight = false
             if self.fileID == id {
-                if case .failure = result { self.fileMessage("Не удалось отменить передачу.", cancel: true) }
-                else { self.fileMessage("Запрошена отмена…") }
+                if case .failure = result {
+                    self.fileMessage(AppLocalization.string("display.file-cancel-failed", defaultValue: "Could not cancel transfer."), cancel: true)
+                } else { self.fileMessage(AppLocalization.string("display.file-cancel-requested", defaultValue: "Cancellation requested…")) }
             }
             self.startNextFile()
         }
     }
     private func interruptFiles() {
         fileQueue.forEach { Darwin.close($0.0) }; fileQueue.removeAll()
-        if fileID != nil || fileAttachPending { fileMessage("Передача прервана.") }
+        if fileID != nil || fileAttachPending { fileMessage(AppLocalization.string("display.file-transfer-interrupted", defaultValue: "Transfer interrupted.")) }
         fileID = nil; fileAttachPending = false; fileAccepted = false
     }
     private func receiveFileStatus(_ status: ControlV2FileTransferStatus) {
-        guard status.attachID == fileID, fileAccepted else { fileMessage("Ошибка протокола передачи файла."); return }
+        guard status.attachID == fileID, fileAccepted else {
+            fileMessage(AppLocalization.string("display.file-protocol-error", defaultValue: "File transfer protocol error."))
+            return
+        }
         switch status.status {
-        case 1: fileMessage("Подготовка файла…", cancel: true)
+        case 1: fileMessage(AppLocalization.string("display.file-preparing-status", defaultValue: "Preparing file…"), cancel: true)
         case 2:
-            if status.completed == status.total && status.total > 0 { fileMessage("Ожидание гостевой системы…", cancel: true) }
-            else { fileMessage("Отправка: \(status.completed) / \(status.total) байт", cancel: true) }
-        case 3: fileMessage("Ожидание гостевой системы…", cancel: true)
-        case 16: fileMessage("Сохранено: \(status.name)")
-        case 17: fileMessage("Не удалось подготовить файл.")
-        case 20: fileMessage("Передача отменена; файл может сохраниться у гостя.")
-        case 22: fileMessage("Передача прервана.")
-        default: fileMessage("Передача не завершена (статус \(status.status), код \(status.guestStatus)).")
+            if status.completed == status.total && status.total > 0 {
+                fileMessage(AppLocalization.string("display.file-waiting-guest", defaultValue: "Waiting for the guest…"), cancel: true)
+            } else {
+                fileMessage(AppLocalization.format(
+                    "display.file-progress", defaultValue: "Sending: %lld / %lld bytes", arguments: [status.completed, status.total]), cancel: true)
+            }
+        case 3: fileMessage(AppLocalization.string("display.file-waiting-guest", defaultValue: "Waiting for the guest…"), cancel: true)
+        case 16: fileMessage(AppLocalization.format("display.file-saved", defaultValue: "Saved: %@", arguments: [status.name]))
+        case 17: fileMessage(AppLocalization.string("display.file-prepare-failed", defaultValue: "Could not prepare file."))
+        case 20: fileMessage(AppLocalization.string("display.file-cancelled-warning", defaultValue: "Transfer cancelled; the file may still be saved on the guest."))
+        case 22: fileMessage(AppLocalization.string("display.file-transfer-interrupted", defaultValue: "Transfer interrupted."))
+        default: fileMessage(AppLocalization.format(
+            "display.file-not-completed", defaultValue: "Transfer did not complete (status %@, code %@).",
+            arguments: [String(status.status), String(status.guestStatus)]))
         }
         if status.isTerminal { fileID = nil; fileAccepted = false; startNextFile() }
     }
@@ -514,8 +561,9 @@ final class MachineController: ObservableObject, Identifiable {
     private func showClipboardSizeWarning() {
         guard let window = NSApp.keyWindow else { return }
         let alert = NSAlert()
-        alert.messageText = "Текст не скопирован в виртуальную машину"
-        alert.informativeText = "Размер текста превышает лимит синхронизации буфера обмена (60 000 байт)."
+        alert.messageText = AppLocalization.string("display.clipboard-size-title", defaultValue: "Text was not copied to the virtual machine")
+        alert.informativeText = AppLocalization.string(
+            "display.clipboard-size-description", defaultValue: "The text exceeds the clipboard synchronization limit (60,000 bytes).")
         alert.alertStyle = .warning
         alert.beginSheetModal(for: window)
     }
@@ -523,8 +571,9 @@ final class MachineController: ObservableObject, Identifiable {
     private func showClipboardAgentUnavailableWarning() {
         guard let window = NSApp.keyWindow else { return }
         let alert = NSAlert()
-        alert.messageText = "Синхронизация буфера обмена недоступна"
-        alert.informativeText = "Агент виртуальной машины не подключён. Текст не будет отправлен, пока агент не станет доступен."
+        alert.messageText = AppLocalization.string("display.clipboard-agent-title", defaultValue: "Clipboard synchronization is unavailable")
+        alert.informativeText = AppLocalization.string(
+            "display.clipboard-agent-description", defaultValue: "The virtual machine agent is not connected. Text will not be sent until the agent is available.")
         alert.alertStyle = .warning
         alert.beginSheetModal(for: window)
     }
@@ -558,7 +607,10 @@ final class MachineController: ObservableObject, Identifiable {
             return
         }
         guard vmhost.isExecutable else {
-            notice = .startFailed(ErrorPresentation.client(.vmhostMissing, technical: "Путь: \(vmhost.url.path)", context: errorContext()))
+            notice = .startFailed(ErrorPresentation.client(
+                .vmhostMissing,
+                technical: AppLocalization.format("details.path", defaultValue: "Path: %@", arguments: [vmhost.url.path]),
+                context: errorContext()))
             return
         }
         // S11-12: free space of the volume of the bundle. Below the hard threshold nothing is spawned; below the warning one it starts.
@@ -683,7 +735,10 @@ final class MachineController: ObservableObject, Identifiable {
     private func diskSpace() -> (level: DiskSpaceLevel, details: String)? {
         guard let available = availableSpace(entry.bundleURL) else { return nil }
         let level = diskThresholds.level(availableBytes: available)
-        return (level, "Свободно на томе: \(CreateMachineModel.format(available)); пороги: предупреждение \(CreateMachineModel.format(diskThresholds.warningBytes)), жёсткий \(CreateMachineModel.format(diskThresholds.hardBytes))")
+        return (level, AppLocalization.format(
+            "display.disk-space-details", defaultValue: "Free on volume: %@; thresholds: warning %@, critical %@",
+            arguments: [CreateMachineModel.format(available), CreateMachineModel.format(diskThresholds.warningBytes),
+                        CreateMachineModel.format(diskThresholds.hardBytes)]))
     }
 
     /// The check of every 30 s for a running machine (`HostConditions` owns the timer). Below the warning threshold the line is shown once;
@@ -744,7 +799,7 @@ final class MachineController: ObservableObject, Identifiable {
     func showLog() {
         let url = logURL
         guard fileExists(url) else {
-            logNote = "Журнал не ведётся: файла журнала у этой машины нет."
+            logNote = AppLocalization.string("display.log-not-kept", defaultValue: "No log is kept for this machine.")
             return
         }
         logNote = nil
@@ -782,8 +837,9 @@ final class MachineController: ObservableObject, Identifiable {
             guard let self, self.generation == current else { return }
             switch result {
             case .success(.state(let report)):
-                let name = ControlV2State(rawValue: report.state).map { String(describing: $0) } ?? "неизвестное (\(report.state))"
-                self.lastQueryText = "VMHost по запросу: \(name)"
+                let name = ControlV2State(rawValue: report.state).map { String(describing: $0) }
+                    ?? AppLocalization.format("display.unknown-state", defaultValue: "unknown (%@)", arguments: [String(report.state)])
+                self.lastQueryText = AppLocalization.format("display.query-result", defaultValue: "VMHost query: %@", arguments: [name])
             case .success(.ack):
                 self.lastQueryText = nil
             case .failure(.refused(let report, let requestID)):
@@ -846,11 +902,14 @@ final class MachineController: ObservableObject, Identifiable {
             if to == .failed {
                 // The VMHost sent no `ERROR` here: the state came from `STATE_CHANGED`, so the entry is the catalog's and the details say so.
                 var line = MachineNotice.plain(
-                    ErrorPresentation(entry: ErrorCatalog.entry(for: ControlV2ErrorCode.hostFailure), details: "Состояние: failed (по событию STATE_CHANGED)"),
+                    ErrorPresentation(entry: ErrorCatalog.entry(for: ControlV2ErrorCode.hostFailure),
+                                      details: AppLocalization.string("display.failed-state-detail", defaultValue: "State: failed (from STATE_CHANGED event)")),
                     explainsExit: true)
                 if let pid = session?.processID {
                     // `failed` is terminal for the process, which closes and exits by itself; if it does not, the user may end it.
-                    line.details = [line.details, "Процесс машины: pid \(pid)"].compactMap { $0 }.joined(separator: "\n")
+                    line.details = [line.details, AppLocalization.format(
+                        "display.process-pid", defaultValue: "Machine process: pid %@", arguments: [String(pid)])]
+                        .compactMap { $0 }.joined(separator: "\n")
                     line.actions = [.terminateProcess]
                 }
                 notice = line
@@ -936,7 +995,9 @@ final class MachineController: ObservableObject, Identifiable {
             // pause) is not the cause and moves to the details.
             notice = MachineNotice(
                 text: ended.text,
-                details: [ended.details, "Ранее: \(earlier.text)", earlier.details].compactMap { $0 }.joined(separator: "\n"), hint: ended.hint,
+                details: [ended.details,
+                          AppLocalization.format("details.previous", defaultValue: "Previously: %@", arguments: [earlier.text]),
+                          earlier.details].compactMap { $0 }.joined(separator: "\n"), hint: ended.hint,
                 actions: ended.actions)
         }
     }
