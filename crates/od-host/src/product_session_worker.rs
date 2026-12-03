@@ -278,6 +278,10 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn image() -> Vec<u8> {
+        image_with_code(&[0x90, 0xf4])
+    }
+
+    pub(crate) fn image_with_code(code: &[u8]) -> Vec<u8> {
         let mut image = vec![0u8; 4 * 1024 * 1024];
         image[..8].copy_from_slice(b"ODFWIMG1");
         image[8..12].copy_from_slice(&1u32.to_le_bytes());
@@ -287,7 +291,7 @@ pub(crate) mod tests {
         image[32..40].copy_from_slice(&64u64.to_le_bytes());
         image[40..42].copy_from_slice(&1u16.to_le_bytes());
         image[42..44].copy_from_slice(&17u16.to_le_bytes());
-        image[64..66].copy_from_slice(&[0x90, 0xf4]);
+        image[64..64 + code.len()].copy_from_slice(code);
         let mut crc = !0u32;
         for &byte in &image {
             crc ^= u32::from(byte);

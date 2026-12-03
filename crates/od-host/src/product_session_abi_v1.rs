@@ -174,7 +174,7 @@ pub extern "C" fn od_product_session_destroy_v1(id: u64) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::product_session_worker::tests::{RunGate, image};
+    use crate::product_session_worker::tests::{RunGate, image, image_with_code};
     use std::sync::atomic::Ordering;
 
     fn result_bytes(result: &ResultV1) -> [u8; 24] {
@@ -277,6 +277,58 @@ mod tests {
             assert_eq!(od_product_session_request_stop_v1(id), 0);
             assert_eq!(od_product_session_run_quantum_v1(id, 1, &mut q), 0);
             assert_eq!((q.outcome, q.instructions_retired, q.virtual_ns), (2, 0, 0));
+            assert_eq!(od_product_session_destroy_v1(id), 0);
+
+            // CLI; MOV AL,1; MOV DX,0x1234; OUT DX,AL; HLT.
+            // The unmapped port fails in the real board executor, not a test seam.
+            let failing = image_with_code(&[0xfa, 0xb0, 1, 0x66, 0xba, 0x34, 0x12, 0xee, 0xf4]);
+            assert_eq!(
+                od_product_session_create_v1(
+                    &config,
+                    failing.as_ptr(),
+                    failing.len() as u64,
+                    &mut media,
+                    &mut id
+                ),
+                0
+            );
+            let failed_id = id;
+            for _ in 0..3 {
+                assert_eq!(od_product_session_run_quantum_v1(id, 1, &mut q), 0);
+                assert_eq!((q.outcome, q.instructions_retired), (1, 1));
+            }
+            q = ResultV1 {
+                struct_size: 24,
+                outcome: 0xaabbccdd,
+                instructions_retired: 0x1122334455667788,
+                virtual_ns: 0x8877665544332211,
+            };
+            let before = result_bytes(&q);
+            assert_eq!(od_product_session_run_quantum_v1(id, 16, &mut q), 7);
+            assert_eq!(result_bytes(&q), before);
+            assert_eq!(od_product_session_run_quantum_v1(id, 16, &mut q), 8);
+            assert_eq!(result_bytes(&q), before);
+            assert_eq!(od_product_session_request_stop_v1(id), 0);
+            assert_eq!(od_product_session_run_quantum_v1(id, 16, &mut q), 8);
+            assert_eq!(result_bytes(&q), before);
+            assert_eq!(od_product_session_destroy_v1(id), 0);
+            assert_eq!(od_product_session_run_quantum_v1(failed_id, 16, &mut q), 3);
+            assert_eq!(result_bytes(&q), before);
+            assert_eq!(od_product_session_request_stop_v1(failed_id), 3);
+            assert_eq!(od_product_session_destroy_v1(failed_id), 3);
+            assert_eq!(
+                od_product_session_create_v1(
+                    &config,
+                    firmware.as_ptr(),
+                    firmware.len() as u64,
+                    &mut media,
+                    &mut id
+                ),
+                0
+            );
+            assert_ne!(id, failed_id);
+            assert_eq!(od_product_session_run_quantum_v1(id, 1, &mut q), 0);
+            assert_eq!((q.outcome, q.instructions_retired), (1, 1));
             assert_eq!(od_product_session_destroy_v1(id), 0);
 
             let mut gate = RunGate::install();

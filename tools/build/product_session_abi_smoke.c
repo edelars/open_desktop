@@ -52,6 +52,39 @@ int main(int argc, char **argv) {
     assert(od_product_session_run_quantum_v1(session,1,&result)==0 && result.outcome==1 && result.instructions_retired==1);
     assert(od_product_session_run_quantum_v1(session,1,&result)==0 && result.outcome==3);
     assert(od_product_session_destroy_v1(session)==0); assert(od_product_session_destroy_v1(session)==3);
+    /* Real executor error on unmapped port, with a newly attached tools disk. */
+    const unsigned char failing_code[]={0xfa,0xb0,1,0x66,0xba,0x34,0x12,0xee,0xf4};
+    memcpy(rom+64,failing_code,sizeof(failing_code)); put(rom+48,0,4);
+    crc=~0u; for(size_t i=0;i<4194304;i++) {crc^=rom[i]; for(unsigned b=0;b<8;b++) crc=(crc>>1)^(0xedb88320u & (0u-(crc&1u)));} put(rom+48,~crc,4);
+    fd=open(argv[1],O_RDONLY); assert(fd>=0); media=0;
+    assert(od_tools_media_prepare_v1(fd,&metadata,&media)==0); close(fd); assert(media);
+    saved=media; session=0;
+    assert(od_product_session_create_v1(&config,rom,4194304,&media,&session)==0);
+    assert(media==0 && session!=0);
+    assert(od_tools_media_release_v1(saved)==OD_TOOLS_MEDIA_INVALID_HANDLE_V1);
+    for (unsigned i=0;i<3;i++) {
+        assert(od_product_session_run_quantum_v1(session,1,&result)==0);
+        assert(result.outcome==OD_PRODUCT_SESSION_QUANTUM_BUDGET_EXHAUSTED_V1 && result.instructions_retired==1);
+    }
+    result=(od_product_session_quantum_result_v1){24,0xaabbccdd,0x1122334455667788ULL,0x8877665544332211ULL}; before=result;
+    assert(od_product_session_run_quantum_v1(session,16,&result)==OD_PRODUCT_SESSION_MACHINE_ERROR_V1);
+    assert(memcmp(&result,&before,sizeof(result))==0);
+    assert(od_product_session_run_quantum_v1(session,16,&result)==OD_PRODUCT_SESSION_INVALID_STATE_V1);
+    assert(memcmp(&result,&before,sizeof(result))==0);
+    assert(od_product_session_request_stop_v1(session)==0);
+    assert(od_product_session_run_quantum_v1(session,16,&result)==OD_PRODUCT_SESSION_INVALID_STATE_V1);
+    assert(memcmp(&result,&before,sizeof(result))==0);
+    uint64_t failed_session=session;
+    assert(od_product_session_destroy_v1(session)==0);
+    assert(od_product_session_run_quantum_v1(failed_session,16,&result)==OD_PRODUCT_SESSION_INVALID_HANDLE_V1);
+    assert(memcmp(&result,&before,sizeof(result))==0);
+    assert(od_product_session_request_stop_v1(failed_session)==OD_PRODUCT_SESSION_INVALID_HANDLE_V1);
+    assert(od_product_session_destroy_v1(failed_session)==OD_PRODUCT_SESSION_INVALID_HANDLE_V1);
+    session=0;
+    assert(od_product_session_create_v1(&config,rom,4194304,&media,&session)==0);
+    assert(session!=0 && session!=failed_session && media==0);
+    assert(od_product_session_request_stop_v1(session)==0);
+    assert(od_product_session_destroy_v1(session)==0);
     if (argc == 4) {
         FILE *real_rom = fopen(argv[3], "rb"); assert(real_rom);
         assert(fread(rom, 1, 4194304, real_rom) == 4194304); assert(fgetc(real_rom) == EOF); fclose(real_rom);
