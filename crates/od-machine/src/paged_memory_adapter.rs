@@ -3554,6 +3554,14 @@ fn run_cpl0_set_loop_impl<
                 } else {
                     instruction_budget - instructions_executed
                 };
+                if !in_shadow && !known {
+                    hook.engine.stats.irq_observation_unknown_budget_one += 1;
+                    if state.rflags & RFLAGS_IF == 0 {
+                        hook.engine
+                            .stats
+                            .irq_observation_unknown_budget_one_if_clear += 1;
+                    }
+                }
                 let outcome = hook.engine.run(
                     &mut env,
                     state,

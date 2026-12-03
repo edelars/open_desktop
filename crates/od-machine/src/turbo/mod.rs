@@ -1005,6 +1005,13 @@ pub struct TurboStats {
     /// generated code; diagnostics of `--turbo-stats` only).
     pub cpl3_runs: u64,
     pub cpl3_retired: u64,
+    /// Calls taking the unknown-IRQ-answer budget-one branch outside the STI shadow. If the
+    /// caller already had one instruction left, this is branch incidence rather than clipping.
+    pub irq_observation_unknown_budget_one: u64,
+    /// The same branch incidence whose guest RFLAGS.IF was clear at entry.
+    pub irq_observation_unknown_budget_one_if_clear: u64,
+    /// Budget-one entries that reused a live cached single without rebuilding it.
+    pub single_budget_reuses: u64,
     /// S7-32 J1-0 (diagnostics of `--turbo-stats` only, none of them changes what the engine
     /// does): the write TLBs of every context emptied because a walk went through a table frame
     /// the engine did not watch yet (`fill_fast`, `fill`, `code_for_physical`, `crossing_block`).
@@ -1064,6 +1071,15 @@ impl TurboStats {
         self.cmps_calls = self.cmps_calls.saturating_add(other.cmps_calls);
         self.cpl3_runs = self.cpl3_runs.saturating_add(other.cpl3_runs);
         self.cpl3_retired = self.cpl3_retired.saturating_add(other.cpl3_retired);
+        self.irq_observation_unknown_budget_one = self
+            .irq_observation_unknown_budget_one
+            .saturating_add(other.irq_observation_unknown_budget_one);
+        self.irq_observation_unknown_budget_one_if_clear = self
+            .irq_observation_unknown_budget_one_if_clear
+            .saturating_add(other.irq_observation_unknown_budget_one_if_clear);
+        self.single_budget_reuses = self
+            .single_budget_reuses
+            .saturating_add(other.single_budget_reuses);
         self.wtlb_flushes_tables = self
             .wtlb_flushes_tables
             .saturating_add(other.wtlb_flushes_tables);
@@ -2616,8 +2632,54 @@ impl TurboEngine {
                         exit = TurboExit::Budget;
                         break;
                     }
+                    let cached_single = if self.memory_order == MemoryOrder::Tso
+                        && env.ram.execution_mode() == crate::ExecutionMode::Parallel
+                        && budget == 1
+                        && self.ctx.budget == 1
+                        && self.ctx.run_retired == 0
+                        && state.rip == rip
+                    {
+                        // A peer may have written code while the larger block refused this
+                        // one-instruction budget. Drain that write before resolving the single,
+                        // and honor a scheduler kick before entering generated code again.
+                        self.drain_code_watch(env.ram);
+                        if env
+                            .native_stop
+                            .is_some_and(|stop| stop.load(Ordering::Acquire) != 0)
+                        {
+                            exit = TurboExit::Kick;
+                            break;
+                        }
+                        if self.ctx.budget == 1
+                            && self.ctx.run_retired == 0
+                            && state.rip == rip
+                            && !env.ram.watch_pending_for(self.engine_index)
+                        {
+                            self.lookup_index(rip).and_then(|index| {
+                                let page = self.lookup_page[index];
+                                let key = self.code_key(rip, page, env.mode);
+                                self.singles
+                                    .get(&key)
+                                    .filter(|single| single.page == page)
+                                    .map(|single| single.code)
+                            })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
                     // Less budget than the block: one instruction at a time.
-                    match self.single_for(env, state.rip) {
+                    let single = if let Some(code) = cached_single {
+                        // Keep `singles` as the count of single-instruction dispatches, whether
+                        // the translation was built now or reused after the block refused.
+                        self.stats.singles += 1;
+                        self.stats.single_budget_reuses += 1;
+                        Some(code)
+                    } else {
+                        self.single_for(env, state.rip)
+                    };
+                    match single {
                         Some(code) if code == self.rdtsc_stub => {
                             exit = TurboExit::Rdtsc;
                             break;
