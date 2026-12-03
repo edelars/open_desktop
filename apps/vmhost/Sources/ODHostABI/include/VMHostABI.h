@@ -8,6 +8,7 @@
 #include "../../../../../include/open_desktop/agent_abi_v1.h"
 #include "../../../../../include/open_desktop/input_abi_v1.h"
 #include "../../../../../include/open_desktop/tools_media_abi_v1.h"
+#include "../../../../../include/open_desktop/product_session_abi_v1.h"
 #include "../../../../macos/Sources/ODAtomics/include/FrameTransportAtomics.h"
 #include <fcntl.h>
 #include <sys/mman.h>

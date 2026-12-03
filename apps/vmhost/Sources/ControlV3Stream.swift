@@ -73,6 +73,8 @@ final class ControlV3Stream {
         }
     }
 
+    var hasPendingOutput: Bool { !output.isEmpty }
+
     func enqueue(_ frame: ControlV3.Frame, completion: (() -> Void)? = nil) throws {
         if let failed { throw failed }
         let bytes = frame.encoded()

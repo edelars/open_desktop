@@ -1,6 +1,6 @@
 # Control Protocol v3: bundle-only product session
 
-**Статус: нормативный проект следующего среза S11-27, 2026-12-02; не реализован и не принят.** MUST/MUST NOT задают требования будущей реализации, а не утверждения о текущем VMHost. Независимое архитектурное ревью ожидается. [Control v2](CONTROL_PROTOCOL_V2.md), его клиенты, роли, reserved bytes и test-only профили не меняются. Ни наличие этого документа, ни успешный host ABI не принимают S11-27, production trust или Windows guest acceptance.
+**Статус: нормативный проект S11-27, 2026-12-02; не принят.** Ограниченный VMHost route реализует bit 0 без tools, bit 1 и полная матрица проверок остаются открытыми; MUST/MUST NOT задают полный контракт, а не утверждение о его приёмке. [Control v2](CONTROL_PROTOCOL_V2.md), его клиенты, роли, reserved bytes и test-only профили не меняются. Ни наличие этого документа, ни успешный host ABI не принимают S11-27, production trust или Windows guest acceptance.
 
 Связанные контракты: [архитектура](../../docs/ARCHITECTURE.md), [ADR-0032](../../docs/decisions/ADR-0032-tools-media-session.md), [product ABI](../../docs/specs/PRODUCT_SESSION_HOST_ABI_V1.md), [media ABI](../../docs/specs/TOOLS_MEDIA_HOST_ABI_V1.md), [VM bundle](../../docs/specs/VM_BUNDLE.md), [Windows deployment](../../docs/decisions/ADR-0026-windows-agent-process.md), [offline delivery](../../docs/decisions/ADR-0030-guest-agent-delivery.md), [Windows signing](../../docs/decisions/ADR-0031-windows-guest-signing.md). Числа wire format и порядок ниже — решения этого проекта, не результаты измерений.
 

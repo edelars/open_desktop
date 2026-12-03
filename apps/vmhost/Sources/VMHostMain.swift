@@ -20,6 +20,7 @@ struct VmHostSmoke {
         var socketFD: Int32 = -1
         do {
             let args = Array(CommandLine.arguments.dropFirst())
+            if args.contains("--control-v3") { exit(ControlV3Host.run(args: args)) }
             if let status = IOSurfaceBrokerMode.run(args) { exit(status) }
             if let status = IOSurfaceBrokerClient.adversary(args: args) { exit(status) }
             if args == ["--iosurface-revocation-fixture"] { exit(IOSurfaceRevocationFixture.run()) }
