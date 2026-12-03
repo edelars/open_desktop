@@ -225,6 +225,8 @@ pub(crate) struct ParallelCpuReport {
     pub(crate) steps: u64,
     pub(crate) halts: u64,
     pub(crate) first_sipi_ns: Option<u64>,
+    pub(crate) first_sipi_vector: Option<u8>,
+    pub(crate) first_sipi_retired: Option<u64>,
     pub(crate) first_long_mode_ns: Option<u64>,
     /// Calls of the interpreter loop (the quantum calls).
     pub(crate) calls: u64,
@@ -382,6 +384,8 @@ struct Cell {
     steps: AtomicU64,
     halts: AtomicU64,
     first_sipi_ns: Mutex<Option<u64>>,
+    first_sipi_vector: Mutex<Option<u8>>,
+    first_sipi_retired: Mutex<Option<u64>>,
     first_long_mode_ns: Mutex<Option<u64>>,
     calls: AtomicU64,
     wakes: AtomicU64,
@@ -407,6 +411,8 @@ impl Cell {
             steps: AtomicU64::new(0),
             halts: AtomicU64::new(0),
             first_sipi_ns: Mutex::new(None),
+            first_sipi_vector: Mutex::new(None),
+            first_sipi_retired: Mutex::new(None),
             first_long_mode_ns: Mutex::new(None),
             calls: AtomicU64::new(0),
             wakes: AtomicU64::new(0),
@@ -425,6 +431,8 @@ impl Cell {
             steps: self.steps.load(SEQ),
             halts: self.halts.load(SEQ),
             first_sipi_ns: *lock(&self.first_sipi_ns),
+            first_sipi_vector: *lock(&self.first_sipi_vector),
+            first_sipi_retired: *lock(&self.first_sipi_retired),
             first_long_mode_ns: *lock(&self.first_long_mode_ns),
             calls: self.calls.load(SEQ),
             wakes: self.wakes.load(SEQ),
@@ -608,6 +616,8 @@ struct SharedState<'a> {
     /// The single clock owner (D7): the lock is above the APIC lock in the order (a charge takes
     /// the APIC lock under it); nothing takes it under the APIC lock.
     owner: Mutex<&'a mut ClockOwner>,
+    /// Run-local retired count, updated and sampled only under `owner`.
+    accounted_retired: AtomicU64,
     /// The interrupt source of the board, used by the boot processor's thread for its quantum, its
     /// deadline and its wake test, and by the idle arbiter only when every thread is idle.
     irq: Mutex<&'a mut dyn BoardIrqSource>,
@@ -1254,7 +1264,11 @@ impl Worker<'_, '_, '_, '_> {
             cell.init_applied.fetch_add(u64::from(applied.init), SEQ);
             cell.started.fetch_add(u64::from(applied.started), SEQ);
             if applied.started {
-                lock(&cell.first_sipi_ns).get_or_insert_with(|| lock(&sh.owner).now_ns());
+                let owner = lock(&sh.owner);
+                lock(&cell.first_sipi_ns).get_or_insert(owner.now_ns());
+                lock(&cell.first_sipi_vector)
+                    .get_or_insert(pending.sipi.expect("started SIPI has a vector"));
+                lock(&cell.first_sipi_retired).get_or_insert(sh.accounted_retired.load(SEQ));
             }
             let efer = self.nmi_efer.unwrap_or(vcpu.guest_efer);
             let gate = WorkerGate { shared: sh, cpu };
@@ -1518,6 +1532,7 @@ impl Worker<'_, '_, '_, '_> {
                 owner.account_retired(executed.retired).map_err(|_| {
                     FirmwareBoardError::Config("parallel: the clock refused the retired charge")
                 })?;
+                sh.accounted_retired.fetch_add(executed.retired, SEQ);
             }
             if executed.device_ns != 0 {
                 owner.account_device_ns(executed.device_ns).map_err(|_| {
@@ -2110,6 +2125,7 @@ fn run_threads_inner<R>(
         split_owner: AtomicUsize::new(NO_OWNER),
         controller: OnceLock::new(),
         owner: Mutex::new(owner),
+        accounted_retired: AtomicU64::new(0),
         irq: Mutex::new(irq_source),
         pit_ioapic_source,
         remaining: AtomicU64::new(config.budget),
@@ -3658,6 +3674,50 @@ mod tests {
         assert_eq!(report.cpus[0].retired, 2);
         assert_eq!(report.cpus[0].calls, 3);
         assert_eq!(board.clock().now_ns(), 2);
+    }
+
+    #[test]
+    fn sipi_telemetry_samples_serialized_retirements_and_absence() {
+        let mut board = board(3);
+        let second_call = AtomicBool::new(false);
+        let release = AtomicBool::new(false);
+        let (report, ()) = run_threads(
+            &mut board,
+            open_config(8),
+            &|call| {
+                assert_eq!(call.cpu, 0);
+                if !second_call.swap(true, SEQ) {
+                    Ok(Executed {
+                        retired: 3,
+                        ..Executed::default()
+                    })
+                } else {
+                    while !release.load(SEQ) && !(call.stop)() {
+                        thread::yield_now();
+                    }
+                    Ok(Executed::default())
+                }
+            },
+            |control| {
+                assert!(control.wait_until(WAIT, || control.retired()[0] == 3));
+                assert_eq!(control.cpu_report(1).first_sipi_vector, None);
+                control.lapic(0).unwrap().write_icr(0, 1, 0x062a).unwrap();
+                assert!(
+                    control.wait_until(WAIT, || control.cpu_report(1).first_sipi_retired.is_some())
+                );
+                let ap = control.cpu_report(1);
+                assert_eq!(ap.first_sipi_vector, Some(0x2a));
+                assert_eq!(ap.first_sipi_retired, Some(3));
+                release.store(true, SEQ);
+            },
+        )
+        .unwrap();
+        assert_eq!(report.cpus[1].first_sipi_vector, Some(0x2a));
+        assert_eq!(report.cpus[1].first_sipi_retired, Some(3));
+        for cpu in [0, 2] {
+            assert_eq!(report.cpus[cpu].first_sipi_vector, None);
+            assert_eq!(report.cpus[cpu].first_sipi_retired, None);
+        }
     }
 
     #[test]

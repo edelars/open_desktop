@@ -1841,6 +1841,10 @@ pub struct FirmwareVcpuCounters {
     pub init_applied: u64,
     pub started: u64,
     pub first_sipi_ns: Option<u64>,
+    /// First applied SIPI vector in parallel mode.
+    pub first_sipi_vector: Option<u8>,
+    /// Run-local serialized retirement count at the first SIPI boundary in parallel mode.
+    pub first_sipi_retired: Option<u64>,
     pub first_long_mode_ns: Option<u64>,
     pub nmi_delivered: u64,
 }
@@ -2448,6 +2452,8 @@ fn run_firmware_unified_guest_inner(
                         init_applied: c.init_applied,
                         started: c.started,
                         first_sipi_ns: c.first_sipi_ns,
+                        first_sipi_vector: c.first_sipi_vector,
+                        first_sipi_retired: c.first_sipi_retired,
                         nmi_delivered: c.nmi_delivered,
                         ..Default::default()
                     })
@@ -2523,6 +2529,8 @@ fn run_firmware_unified_guest_inner(
                             init_applied: c.init_applied,
                             started: c.started,
                             first_sipi_ns: c.first_sipi_ns,
+                            first_sipi_vector: c.first_sipi_vector,
+                            first_sipi_retired: c.first_sipi_retired,
                             first_long_mode_ns,
                             nmi_delivered: c.nmi_delivered,
                         },

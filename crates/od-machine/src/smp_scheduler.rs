@@ -413,6 +413,8 @@ pub(crate) struct VcpuCounters {
     pub(crate) started: u64,
     /// First SIPI application boundary, in virtual nanoseconds.
     pub(crate) first_sipi_ns: Option<u64>,
+    pub(crate) first_sipi_vector: Option<u8>,
+    pub(crate) first_sipi_retired: Option<u64>,
     pub(crate) nmi_delivered: u64,
 }
 

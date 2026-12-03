@@ -251,6 +251,28 @@ OD_S6_SMP_SEEDS=0..=9999 OD_S6_SMP_SCENARIO=shootdown OD_S6_SMP_SEEDS_OUT=docs/r
 
 **Seed ranges (scenario `shootdown`, N=2).** CI: seeds `0..=63` through the CLI (`the_shootdown_scenario_ends_ok_under_every_seed_and_leaves_the_cells_of_the_manifest`) and quanta 1, 2, 7, 100, 100000 and seeds 0..16 through the library. Proof: seeds `0..=9999` in a release build, `docs/reports/data/stage6/s6-17-smp-probe-shootdown-seeds-0-9999.json`: 10 000 runs, 152.6 seconds (15.3 ms per run), one distinct transcript, 31 distinct turn counts (40..70), 459 distinct pairs of retired counts, image SHA-256 `22e60a47...b0513`. As in v2, the expected transcript and cells come from the protocol and the SDM by hand; there is no independent oracle of the interleaving.
 
+### Итоговые S6-34 и Turbo litmus на 2b09f21
+
+На `2b09f21b5d700a826455d215f3d3e5d2a8f277dd` семь команд выполнены
+последовательно; каждая завершилась с кодом 0 и результатом 1 passed, 0 failed,
+то есть совпадение с тестом было в каждом запуске. Полные команды, окружение и
+результаты записаны в `/private/tmp/m1d-final-remaining-6ad2/long-2b09/summary.jsonl`
+на диагностическом host; это временный путь.
+
+| Проверка | Параметр | Время команды, с |
+|---|---:|---:|
+| parallel probe | 2 000 запусков | 96,677 |
+| остановка во время обмена | 1 000 запусков | 289,448 |
+| пробуждение | 50 000 раундов | 2,554 |
+| split LOCK litmus | 200 запусков | 33,856 |
+| release Turbo litmus | три отдельных запуска | 162,581 / 156,280 / 166,821 |
+
+Время stop включает сборку release lib-test. Условия: запрошенный `nice +10`,
+`cargo -j1`, один тестовый поток, одновременно работали две функциональные W48-2p VM.
+Sol, выполнявший команды, не наблюдал конкуренции за ресурсы; значения не являются
+измерением скорости или подтверждением предела CPU для неохваченных выборкой тестов.
+Результат W48-2p этими проверками не устанавливается.
+
 ### S6-34 — параллельный режим: потоки vCPU, kick, остановка
 
 Параллельный режим (один host-поток на vCPU, [MACHINE_CONTRACT.md](../specs/MACHINE_CONTRACT.md#s6-34--потоки-vcpu-kick-и-остановка)) не детерминирован: seed, кванты и записанное расписание ему не нужны, и результат прогона не равен функции аргументов. Поэтому проверяется результат гостя и инварианты, а не порядок; каждый тест повторяется много раз, каждое ожидание ограничено по времени (зависание или потеря пробуждения — падение теста с причиной, а не зависание), а чувствительность каждой проверки показана заменой кода на неверный (от противного; запись в [контракте](../specs/MACHINE_CONTRACT.md#s6-34--потоки-vcpu-kick-и-остановка) и в отчёте).
@@ -1556,3 +1578,40 @@ ready IPI через `STI; HLT`, не расходуя общий бюджет �
 сохранён, бюджет 100 000 не увеличен. Нативный тест и 30/30 повторов прошли;
 сверка с interleaved прошла. Sol high ревью принято. Это исправление fixture,
 а не подтверждение загрузки реальной Windows.
+
+
+### Телеметрия первого SIPI в parallel
+
+`cargo test -p od-machine --offline --lib sipi_telemetry_samples_serialized_retirements_and_absence` проверяет вектор AP, счётчик сериализованных инструкций при параллельном работающем BSP и отсутствие значений у BSP и AP без SIPI. Поля runner `first_sipi_vector` и `first_sipi_retired` следует интерпретировать согласно [контракту](../specs/SMP_CONTRACT.md): неучтённые параллельные кванты не входят в значение. Прогон сам по себе не является доказательством Windows W48 или W120.
+
+`--acpi-out` в unified boot сохраняет содержимое ACPI/FACS reservation этой машины после остановки гостя. Файл — сырой снимок, не признак успешной инициализации ACPI: для §13.3 необходимо отдельно проверить подписи, контрольные суммы и содержимое MADT/DSDT. Режим с `--fv-app acpi` по-прежнему требует успешного завершения приложения. Проверка `unified_acpi_output_does_not_invent_uninitialized_tables` подтверждает, что неинициализированная область не получает фиктивную RSDP.
+
+
+### Короткий Windows 2p probe с SIPI и ACPI telemetry
+
+ROM17 SHA-256 `bad57870fc9dc94e76dc2dc8419b4ab593a49f5a945dc07bb78c105c3a82e985`,
+runner `work/s7-32/smp/m1d/od-runner-telemetry` SHA-256
+`54aeec1a13ed4861dcfaf2172c9dced402b5a694fd7bd72d3ea14cd363a4fac3`.
+В `work/s7-32/smp/m1d/acpi-unified-short-54ae/` сохранены отчёт и снимки одного
+запуска: бюджет и retired 100 млн, квант 4096, exit 5, `status=error`,
+`exit=budget_exhausted`. AP без SIPI и retired; итог анализатора
+`INCOMPLETE / FAIL`. Запуск диагностический, `compatibility_result=false`.
+
+Снимок `acpi.bin` размером 65 536 байт имеет SHA-256
+`09f847c94e0a1ba56ed551f1b68f71294ca15ae60a7d8307c5541f1aade167fe`.
+Анализатор этого же запуска отметил PASS для RSDP, XSDT, FADT → DSDT, MADT,
+контрольных сумм, включённых LAPIC CPU 0/1 и IOAPIC ID 2. В DSDT CPU0/CPU1
+проверены поиском известных байтовых последовательностей, без разбора AML
+namespace. CPUID evidence к этому запуску анализатор не привязал.
+
+Два прежних W48-2p Q=4096/65536 на `af31a880…` прерваны exit 143 после
+3680/3065 с из-за отсутствовавшей отчётной телеметрии; это не PASS. Новый W48
+guard отклонил до запуска из-за выполнявшегося Linux runner. Эти наблюдения не
+являются сравнением скорости, W48 ожидает выполнения.
+
+Финальные fmt, workspace check, layout и Graphify после telemetry прошли.
+`od-machine --lib` (4 test threads) — 3045 passed, 0 failed, 27 ignored,
+276,15 с; время не сопоставимо с другими прогонами. Полный `od-runner` —
+1148 passed, 0 failed, 5 ignored, 33 test targets. Логи:
+`work/s7-32/smp/m1d/od-machine-full-telemetry-threads4.log`,
+`work/s7-32/smp/m1d/od-runner-full-telemetry.log`.

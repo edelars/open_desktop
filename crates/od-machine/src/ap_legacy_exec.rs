@@ -1168,6 +1168,13 @@ mod tests {
             (1, 1)
         );
         assert!(report.cpus[1].first_sipi_ns.is_some());
+        assert_eq!(report.cpus[1].first_sipi_vector, Some(SIPI_VECTOR));
+        assert!(
+            report.cpus[1].first_sipi_retired.unwrap()
+                <= report.cpus.iter().map(|cpu| cpu.retired).sum()
+        );
+        assert_eq!(report.cpus[0].first_sipi_vector, None);
+        assert_eq!(report.cpus[0].first_sipi_retired, None);
         assert!(report.cpus[1].first_long_mode_ns.is_some());
         assert!(
             observations

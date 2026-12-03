@@ -613,7 +613,9 @@ fn write_boot_outputs(options: &Options, first: &mut BootRun) -> Result<(), (Val
 /// The body of [`write_boot_outputs`], without the diagnostic mark.
 fn boot_outputs(options: &Options, first: &mut BootRun) -> Result<(), (Value, u8)> {
     if let Some(path) = &options.acpi_out {
-        if !first.finished_app(b"OD-FW image acpi: EFI_SUCCESS\r\n") {
+        if options.fv_app == Some(FirmwareFvApp::Acpi)
+            && !first.finished_app(b"OD-FW image acpi: EFI_SUCCESS\r\n")
+        {
             first.report["status"] = json!("error");
             first.report["error"] = json!({
                 "kind": "acpi_out",
@@ -2027,6 +2029,8 @@ fn boot(
                 "spin": {"value": null, "status": "not_measured", "reason": "scheduler has no spin observation event"},
                 "init_applied": counters.init_applied, "sipi_applied": counters.started,
                 "first_sipi_ns": counters.first_sipi_ns,
+                "first_sipi_vector": counters.first_sipi_vector,
+                "first_sipi_retired": counters.first_sipi_retired,
                 "first_long_mode_ns": counters.first_long_mode_ns,
                 "nmi_delivered": counters.nmi_delivered,
                 "activity": state.activity.map(|activity| format!("{activity:?}")),
@@ -2462,8 +2466,8 @@ fn parse(args: &[String]) -> Result<Options, String> {
             );
         }
     }
-    if acpi_out.is_some() && fv_app != Some(FirmwareFvApp::Acpi) {
-        return Err("--acpi-out requires --fv-app acpi".to_owned());
+    if acpi_out.is_some() && fv_app != Some(FirmwareFvApp::Acpi) && !unified {
+        return Err("--acpi-out requires --fv-app acpi or --cpu-loop unified".to_owned());
     }
     if framebuffer_out.is_some() && fv_app != Some(FirmwareFvApp::Gop) && !unified {
         return Err("--framebuffer-out requires --fv-app gop or --cpu-loop unified".to_owned());
@@ -3236,6 +3240,36 @@ mod tests {
                 assert_ne!(parts[0].base(), parts[1].base());
             }
         }
+    }
+
+    #[test]
+    fn acpi_output_accepts_unified_windows_but_not_firmware_without_acpi_app() {
+        let options = parse(&unified_with(&[
+            "--guest",
+            "windows",
+            "--vcpus",
+            "2",
+            "--acpi-out",
+            "acpi.bin",
+        ]))
+        .unwrap();
+        assert_eq!(options.acpi_out.as_deref(), Some("acpi.bin"));
+        let firmware = args(&[
+            "--image",
+            "rom.bin",
+            "--com1-out",
+            "com1",
+            "--budget",
+            "10",
+            "--acpi-out",
+            "acpi.bin",
+        ]);
+        assert!(
+            parse(&firmware)
+                .err()
+                .unwrap()
+                .contains("--acpi-out requires")
+        );
     }
 
     #[test]
@@ -4500,6 +4534,53 @@ mod tests {
             [5, 5, 6, 5],
             "7 (completed with absorbed refusals) becomes the 5 of error"
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Unified capture is raw guest memory, so an uninitialized table remains invalid evidence.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn unified_acpi_output_does_not_invent_uninitialized_tables() {
+        let rom = rom_with_code(&[0xf4]);
+        let dir = std::env::temp_dir().join(format!("od-runner-empty-acpi-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let com1 = dir.join("com1.txt");
+        let acpi = dir.join("acpi.bin");
+        let options = parse(&args(&[
+            "--image",
+            "rom.bin",
+            "--com1-out",
+            com1.to_str().unwrap(),
+            "--budget",
+            "100",
+            "--cpu-loop",
+            "unified",
+            "--guest",
+            "windows",
+            "--acpi-out",
+            acpi.to_str().unwrap(),
+        ]))
+        .unwrap();
+        let mut config = board_config(None, false, None);
+        apply_unified(&mut config);
+        let mut first = boot(
+            &rom,
+            &config,
+            100,
+            com1.to_str().unwrap(),
+            None,
+            &[],
+            &mut Diagnostics::default(),
+            Some(od_machine::UnifiedGuest::Windows),
+            None,
+            &[],
+            None,
+            &[],
+        )
+        .unwrap_or_else(|(value, _)| panic!("{value}"));
+        write_boot_outputs(&options, &mut first).unwrap();
+        let bytes = fs::read(acpi).unwrap();
+        assert!(!bytes.windows(8).any(|bytes| bytes == b"RSD PTR "));
         fs::remove_dir_all(dir).unwrap();
     }
 
