@@ -1053,6 +1053,10 @@ Host-only тест `public_session_lifecycle_and_refusals` запускает н
 
 Это свидетельство только для обычной instruction boundary в host fixture; REP/IRQ boundary, сквозная гонка Swift→Rust и гостевые проверки не выполнялись и остаются открытыми. Бенчмарки не проводились; production path без test feature не менялся. [ISSUE-736](../KNOWN_ISSUES.md#issue-736) и S11-27 остаются открытыми.
 
+### S11-27: ограничение fixture для partial REP STOP
+
+Host-only эксперимент с `MOV ECX,1025; REP STOSB; HLT` и существующим барьером на третьем board STOP poll вернул публичный статус 7 (machine error), а не STOPPED; проверка ожидаемого результата не прошла. В firmware-entry профиле REP STOS с count больше 1024 явно отклоняется до изменения состояния; это отдельно покрыто существующим тестом `firmware_entry_rep_stosb_refuses_counts_over_work_limit_without_mutation`. Поэтому предложенная fixture не подтверждает STOP после частичной партии в этом профиле. Это ограничение тестового сценария, не подтверждение нового дефекта движка. Независимое наблюдение partial REP с памятью и регистрами, REP/IRQ, Swift→Rust и guest gates остаются открытыми. Guest execution и бенчмарки не проводились; семантика движка не менялась. Независимое Sol/high ревью итоговой записи — PASS без P1/P2/P3. См. [ISSUE-736](../KNOWN_ISSUES.md#issue-736).
+
 ### S11-27: внутренние STOP и readiness
 
 Внутренний `FirmwareUnifiedQuantum::HostStopped` сохраняет накопленное виртуальное время как при STOP до fetch, так и при остановке внутри исполнения. При исчезновении owner без setup-ответа worker больше не сообщает безопасный отказ: после attach-commit исходный media token мог быть уже потреблён. Потеря получателя после commit также считается нарушением инварианта. На момент этого среза registry/proxy и кэш терминального результата отсутствовали; позднейший внутренний срез описан ниже. На момент этого среза C header/exports отсутствовали; позднейший публичный host ABI описан ниже; production trust и гостевые проверки остаются открытыми. См. [ISSUE-736](../KNOWN_ISSUES.md#issue-736).

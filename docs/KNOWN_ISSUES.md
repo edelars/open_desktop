@@ -8415,6 +8415,8 @@ LinuxDirect с двумя vCPU, принятым RAW и seed `24301` запус�
 - **Ready refusal:** host-only fixture с реальным token проверила отказы по поколениям и selectors с последующим START/CANCEL и наблюдение исходного значения token непосредственно после безопасного отказа create до cleanup. Non-stopped с ready недостижимо по обычному маршруту; искусственное состояние не проверялось. Независимое Sol/high ревью дополнения — PASS без P1/P2/P3; подробности — в [отчёте](reports/STAGE_11_REPORT.md#s11-27-control-v3-tools-route).
 - **Следующий шаг:** завершить оставшиеся C/Rust/concurrency/failure проверки публичного ABI; завершить проверки bit 0 и bit 1, включая гонки отмены и отказы transfer; реализовать production identity/trust gate. Затем проверить firmware handles и primary/tools isolation при исполнении ROM, после этого выполнить отложенный Windows gate. Обычные диски остаются `unsupported_durability`; S11-27 не принята. См. [ADR-0032](decisions/ADR-0032-tools-media-session.md#публичный-product-session-abi-ограниченный-host-срез).
 
+Host-only эксперимент с count 1025 вернул machine error вместо ожидаемого STOPPED; firmware-entry профиль отвергает count выше 1024 до изменения состояния. Текущая fixture не подтверждает partial REP STOP; REP/IRQ остаётся открытым. Это ограничение проверки, не новый подтверждённый дефект движка. См. [отчёт](reports/STAGE_11_REPORT.md#s11-27-ограничение-fixture-для-partial-rep-stop).
+
 <a id="issue-738"></a>
 ### ISSUE-738 — кандидат operation record не обеспечивает recovery VM
 
