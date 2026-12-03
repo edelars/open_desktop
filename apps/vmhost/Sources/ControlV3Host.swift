@@ -43,6 +43,10 @@ final class ControlV3Host {
     private var quantumPending = false
     private var quantumResult: (UInt32, UInt32)?
     private let quantumDone = DispatchSemaphore(value: 0)
+    #if DEBUG
+    private var testABIObserver: ((String, UInt32) -> Void)?
+    private var testAfterDrain: ((() -> Void) -> Void)?
+    #endif
 
     private init(fd: Int32, bundle: String) {
         self.fd = fd
@@ -56,9 +60,14 @@ final class ControlV3Host {
 
     #if DEBUG
     // In-process tests only; the command-line route always uses the production initializer.
-    init(testFD: Int32, bundle: String, tools: PreparedToolsMediaOwner, firmware: @escaping () -> [UInt8]?) {
+    init(testFD: Int32, bundle: String, tools: PreparedToolsMediaOwner, firmware: @escaping () -> [UInt8]?,
+         writeLimit: ((Int, Int) -> Int)? = nil, abiObserver: ((String, UInt32) -> Void)? = nil,
+         afterDrain: ((() -> Void) -> Void)? = nil) {
         self.fd = testFD
         stream = ControlV3Stream(fd: testFD)
+        stream.testWriteLimit = writeLimit
+        testABIObserver = abiObserver
+        testAfterDrain = afterDrain
         self.tools = tools
         loadFirmware = firmware
         do { lock = try BundleLock.acquire(bundlePath: bundle) }
@@ -149,6 +158,9 @@ final class ControlV3Host {
             case .wouldBlock: break
             }
             if fenced && !stopping && session != 0 { startQuantumIfIdle() }
+            #if DEBUG
+            testAfterDrain? { self.quantumQueue.sync {} }
+            #endif
             var p = pollfd(fd: fd, events: Int16(POLLIN | (stream.hasPendingOutput ? POLLOUT : 0)), revents: 0)
             let n = poll(&p, 1, 10)
             if n < 0 && errno != EINTR { return 6 }
@@ -379,6 +391,9 @@ final class ControlV3Host {
         quantumQueue.async { [self] in
             var result = od_product_session_quantum_result_v1(struct_size: 24, outcome: 0, instructions_retired: 0, virtual_ns: 0)
             let status = od_product_session_run_quantum_v1(token, 65536, &result)
+            #if DEBUG
+            testABIObserver?("quantum", status)
+            #endif
             quantumLock.lock()
             quantumResult = (status, result.outcome)
             quantumLock.unlock()
@@ -408,13 +423,21 @@ final class ControlV3Host {
         }
         guard session != 0 else { return true }
         fenced = false; stopping = true
-        guard od_product_session_request_stop_v1(session) == 0 else { return false }
+        let stopStatus = od_product_session_request_stop_v1(session)
+        #if DEBUG
+        testABIObserver?("stop", stopStatus)
+        #endif
+        guard stopStatus == 0 else { return false }
         quantumLock.lock(); let pending = quantumPending; quantumLock.unlock()
         if pending {
             quantumDone.wait()
             quantumLock.lock(); quantumPending = false; quantumResult = nil; quantumLock.unlock()
         }
-        guard od_product_session_destroy_v1(session) == 0 else { return false }
+        let destroyStatus = od_product_session_destroy_v1(session)
+        #if DEBUG
+        testABIObserver?("destroy", destroyStatus)
+        #endif
+        guard destroyStatus == 0 else { return false }
         session = 0
         return true
     }

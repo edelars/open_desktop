@@ -14,6 +14,10 @@ final class ControlV3Stream {
     private var output: [Output] = []
     private var outputBytes = 0
     private var failed: Failure?
+    #if DEBUG
+    // Only completion-bearing output (START ACK) is controlled by host tests.
+    var testWriteLimit: ((Int, Int) -> Int)?
+    #endif
 
     init(fd: Int32) {
         self.fd = fd
@@ -89,8 +93,17 @@ final class ControlV3Stream {
     func drain() -> WriteResult {
         if let failed { return .failure(failed) }
         while !output.isEmpty {
+            var count = output[0].bytes.count - output[0].offset
+            #if DEBUG
+            if output[0].completion != nil, let testWriteLimit {
+                let limit = testWriteLimit(output[0].offset, output[0].bytes.count)
+                if limit < 0 { failed = .transport; output.removeAll(); outputBytes = 0; return .failure(.transport) }
+                if limit == 0 { return .wouldBlock }
+                count = min(count, limit)
+            }
+            #endif
             let n = output[0].bytes.withUnsafeBytes { b in
-                Darwin.send(fd, b.baseAddress!.advanced(by: output[0].offset), b.count - output[0].offset, Int32(MSG_DONTWAIT))
+                Darwin.send(fd, b.baseAddress!.advanced(by: output[0].offset), count, Int32(MSG_DONTWAIT))
             }
             if n < 0 {
                 if errno == EINTR { continue }
