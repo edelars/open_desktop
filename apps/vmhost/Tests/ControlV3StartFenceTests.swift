@@ -17,7 +17,7 @@ final class ControlV3StartFenceTests: XCTestCase {
         XCTAssertEqual(process.terminationStatus, 0)
         let firmware = [UInt8](try Data(contentsOf: firmwareURL))
 
-        for scenario in ["release", "stop", "eof", "failure"] {
+        for scenario in ["release", "stop", "eof", "failure", "sendFailure"] {
             let bundle = temp.appendingPathComponent(scenario)
             try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
             var fds: [Int32] = [0, 0]
@@ -29,6 +29,7 @@ final class ControlV3StartFenceTests: XCTestCase {
             let allowQuantum = DispatchSemaphore(value: 0)
             let stopCalled = DispatchSemaphore(value: 0)
             let ownerAtFence = DispatchSemaphore(value: 0), allowOwner = DispatchSemaphore(value: 0)
+            defer { allowOwner.signal(); allowQuantum.signal() }
             var mode = 0, signalled = false, barrierReached = false, events: [(String, UInt32)] = []
             let host = ControlV3Host(testFD: fds[0], bundle: bundle.path, tools: PreparedToolsMediaOwner(), firmware: { firmware }, writeLimit: { offset, total in
                 lock.lock(); defer { lock.unlock() }
@@ -87,6 +88,10 @@ final class ControlV3StartFenceTests: XCTestCase {
                     usleep(1000)
                 }
                 lock.lock(); mode = 1; lock.unlock()
+            } else if scenario == "sendFailure" {
+                XCTAssertEqual(shutdown(fds[0], SHUT_WR), 0)
+                lock.lock(); mode = 1; lock.unlock()
+                allowOwner.signal()
             } else if scenario == "eof" {
                 shutdown(fds[1], SHUT_WR)
                 allowOwner.signal()
@@ -112,6 +117,7 @@ final class ControlV3StartFenceTests: XCTestCase {
             }
             wait(for: [finished], timeout: 20)
             lock.lock(); let result = events; lock.unlock()
+            if scenario == "sendFailure" { XCTAssertEqual(result.map { $0.0 }, ["stop", "destroy"]) }
             XCTAssertEqual(result.filter { $0.0 == "stop" }.map { $0.1 }, [0], scenario)
             XCTAssertEqual(result.filter { $0.0 == "destroy" }.map { $0.1 }, [0], scenario)
             if scenario != "release" { XCTAssertEqual(result.filter { $0.0 == "quantum" }.count, 0, scenario) }

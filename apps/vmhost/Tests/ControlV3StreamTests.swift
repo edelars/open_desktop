@@ -35,9 +35,16 @@ final class ControlV3StreamTests: XCTestCase {
         do {
             let (host, peer) = pair(); defer { close(host); close(peer) }
             let stream = ControlV3Stream(fd: host)
+            var completed = 0
+            try stream.enqueue(hello()) { completed += 1 }
             var bytes = try hello().encoded(); bytes[12] = 255
             sendBytes(peer, Array(bytes.prefix(16)))
             guard case .failure(.protocolViolation) = stream.receive() else { return XCTFail("bad length") }
+            XCTAssertFalse(stream.hasPendingOutput)
+            guard case .failure(.protocolViolation) = stream.drain(),
+                  case .failure(.protocolViolation) = stream.receive() else { return XCTFail("sticky failure") }
+            XCTAssertThrowsError(try stream.enqueue(hello()))
+            XCTAssertEqual(completed, 0)
         }
         do {
             let (host, peer) = pair(); defer { close(host); close(peer) }
@@ -49,6 +56,8 @@ final class ControlV3StreamTests: XCTestCase {
     func testRightsOnPartialFrameAreRejectedAndClosed() throws {
         let (host, peer) = pair(); defer { close(host); close(peer) }
         let stream = ControlV3Stream(fd: host)
+        var completed = 0
+        try stream.enqueue(hello()) { completed += 1 }
         var pipeFD: [Int32] = [0, 0]; XCTAssertEqual(pipe(&pipeFD), 0)
         defer { close(pipeFD[0]); close(pipeFD[1]) }
         var byte: UInt8 = 0x4f
@@ -72,6 +81,9 @@ final class ControlV3StreamTests: XCTestCase {
         XCTAssertEqual(sent, 1)
         close(pipeFD[1]); pipeFD[1] = -1
         guard case .failure(.protocolViolation) = stream.receive() else { return XCTFail("rights") }
+        XCTAssertFalse(stream.hasPendingOutput)
+        guard case .failure(.protocolViolation) = stream.drain() else { return XCTFail("sticky failure") }
+        XCTAssertEqual(completed, 0)
         let flags = fcntl(pipeFD[0], F_GETFL)
         XCTAssertGreaterThanOrEqual(flags, 0)
         XCTAssertEqual(fcntl(pipeFD[0], F_SETFL, flags | O_NONBLOCK), 0)
@@ -133,6 +145,27 @@ final class ControlV3StreamTests: XCTestCase {
             }
         }
         XCTAssertEqual(completed, 1000)
+    }
+    func testRealSendFailureAfterPartialFrameCancelsCompletion() throws {
+        let (host, peer) = pair(); defer { close(host); close(peer) }
+        let stream = ControlV3Stream(fd: host), frame = try hello()
+        var completed = 0
+        stream.testWriteLimit = { offset, total in offset < total - 1 ? total - 1 - offset : 0 }
+        try stream.enqueue(frame) { completed += 1 }
+        try stream.enqueue(frame) { completed += 1 }
+        guard case .wouldBlock = stream.drain() else { return XCTFail("partial frame") }
+        var prefix = [UInt8](repeating: 0, count: frame.encoded().count - 1)
+        XCTAssertEqual(read(peer, &prefix, prefix.count), prefix.count)
+        XCTAssertEqual(prefix, Array(frame.encoded().dropLast()))
+        XCTAssertEqual(shutdown(host, SHUT_WR), 0)
+        stream.testWriteLimit = { _, _ in 1 }
+        guard case .failure(.transport) = stream.drain() else { return XCTFail("send failure") }
+        XCTAssertEqual(errno, EPIPE)
+        XCTAssertFalse(stream.hasPendingOutput)
+        guard case .failure(.transport) = stream.receive(),
+              case .failure(.transport) = stream.drain() else { return XCTFail("sticky failure") }
+        XCTAssertThrowsError(try stream.enqueue(frame))
+        XCTAssertEqual(completed, 0)
     }
     func testOutputCompletionAndBound() throws {
         let (host, peer) = pair(); defer { close(host); close(peer) }
