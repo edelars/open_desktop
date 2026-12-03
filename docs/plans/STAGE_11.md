@@ -956,6 +956,8 @@
 
 #### S11-27: offline упаковка tools в macOS bundle
 
+**Control v3 transport (2026-12-02):** изолированный VMHost stream проверяет заголовок до чтения payload, отклоняет ancillary и ограничивает очереди; 6 host socketpair tests прошли, независимое Sol/high ревью — PASS без открытых замечаний. В production route не подключён, state machine и START fence остаются открытыми ([ISSUE-736](../KNOWN_ISSUES.md#issue-736); [отчёт](../reports/STAGE_11_REPORT.md#s11-27-control-v3-stream)).
+
 **Firmware packaging, 2026-12-02:** явный `--with-firmware` собирает текущий собственный ROM и упаковывает проверенный 4 MiB ODFWIMG1 ресурс; проверки и ограничения — [отчёт](../reports/STAGE_11_REPORT.md#s11-27-firmware-bundle-resource). VMHost ещё не читает ресурс; S11-27 остаётся открытой; независимое Sol/high ревью — PASS без P1/P2 замечаний.
 
 Добавлен ограниченный путь сборщика с проверкой staged raw существующим `od-image-tool`, детерминированным catalog и hash каталога в секции VMHost; подробности и границы — в [ADR-0032](../decisions/ADR-0032-tools-media-session.md#offline-packaging-slice). Это не production trust, не session attach и не гостевая проверка; S11-27 остаётся открытой.

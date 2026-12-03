@@ -117,13 +117,20 @@ public enum ControlV3 {
     /// Parses exactly one frame; callers must bound stream buffering before invoking this method.
     public static func parse(_ bytes: [UInt8], direction: Direction, hasAncillary: Bool = false) throws -> Frame {
         guard !hasAncillary else { throw WireError.ancillary }
-        guard bytes.count >= 16, Array(bytes[0..<4]) == [0x4f, 0x44, 0x43, 0x50] else { throw WireError.header }
+        let n = try payloadLength(header: Array(bytes.prefix(16)), direction: direction)
+        guard bytes.count == 16 + n else { throw WireError.length }
+        let kind = Kind(rawValue: bytes.v3read(UInt16.self, 6))!
+        return try Frame(kind: kind, requestID: bytes.v3read(UInt32.self, 8), payload: Array(bytes.dropFirst(16)))
+    }
+    /// Validate the complete header before allocating or reading its payload.
+    public static func payloadLength(header bytes: [UInt8], direction: Direction) throws -> Int {
+        guard bytes.count == 16, Array(bytes[0..<4]) == [0x4f, 0x44, 0x43, 0x50] else { throw WireError.header }
         guard bytes.v3read(UInt16.self, 4) == 3 else { throw WireError.version }
         guard let kind = Kind(rawValue: bytes.v3read(UInt16.self, 6)) else { throw WireError.kind }
         guard kind.request == (direction == .towardHost) else { throw WireError.direction }
         let n = Int(bytes.v3read(UInt32.self, 12))
-        guard n <= 65520, kind.accepts(n), bytes.count == 16 + n else { throw WireError.length }
-        return try Frame(kind: kind, requestID: bytes.v3read(UInt32.self, 8), payload: Array(bytes.dropFirst(16)))
+        guard n <= 65520, kind.accepts(n) else { throw WireError.length }
+        return n
     }
 }
 private extension Array where Element == UInt8 {

@@ -1095,3 +1095,10 @@ Release-сборка `od-host` дала недостающий `libod_host.a` д
 Документальный проход: `git diff --check` — PASS; `python3 tools/check_layout.py` — PASS (57 directories, 8 crates, 14 instruction scopes); семь добавленных локальных Markdown links/anchors — PASS.
 
 Incremental socket framing, bounded stream buffering, `recvmsg`, обнаружение/закрытие реальных SCM_RIGHTS FD и ancillary truncation не реализованы этим codec; `hasAncillary` — переданный вызывающим признак для отказа. Нет VMHost `--control-v3` product route, control state/replay/counter ownership, preparation/session lifecycle, реального ABI routing и START ACK last-byte output-drain fence. Не выполнялись CPU/device/guest/performance проверки. Production factory остаётся `trustUnavailable`, обычные диски — `unsupportedDurability`; firmware storage-handle exclusion, Windows offline/signing/service/bridge/ODAG gates, [ISSUE-736](../KNOWN_ISSUES.md#issue-736), S11-27 и ADR-0032 остаются открытыми.
+
+
+### S11-27 Control v3 stream
+
+VMHost получил изолированный nonblocking AF_UNIX stream: заголовок проверяется до чтения payload, буфер входа ограничен одним кадром, выход — 131072 байтами; каждый recvmsg проверяет ancillary и закрывает полученные SCM_RIGHTS FD перед fatal отказом. Завершение исходящего кадра вызывается только после успешной передачи последнего байта; сам START fence ещё не подключён. EOF на границе отличается от неполного кадра.
+
+Host-only проверка: `CLANG_MODULE_CACHE_PATH=/private/tmp/od-stage11-clang-cache swift test --disable-sandbox --package-path apps --jobs 1 -Xswiftc -num-threads -Xswiftc 1 --filter ControlV3StreamTests` — 6/6: фрагментация, последовательные кадры, недопустимый заголовок и EOF, SCM_RIGHTS на неполном кадре и 254 переданных FD с проверкой их закрытия, переполнение очереди и backpressure. Проверка не охватывает все malformed cmsg и MSG_CTRUNC инъекции; production route, state/replay и гостевой запуск отсутствуют. Независимое Sol/high ревью — PASS после исправления комментария о Darwin ancillary bound и усиления FD-теста; открытых P1/P2/P3 нет. [ISSUE-736](../KNOWN_ISSUES.md#issue-736) остаётся открытой.
