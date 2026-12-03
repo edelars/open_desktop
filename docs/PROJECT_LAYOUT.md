@@ -286,3 +286,5 @@ cargo check --workspace --all-targets --offline
 Корневой `AGENTS.md` содержит общие правила проекта; `CLAUDE.md` направляет Claude к ним и уточняет выбор ролей для Claude. Дополнительные инструкции находятся в каждом верхнеуровневом компоненте и отдельно в `guest/windows/` и `guest/linux/`. Пустые каталоги инструментов и приложений сохранены через `.gitkeep`.
 
 Исходники, инструкции и небольшие доказательства версионируются. `work/`, `outputs/` и build outputs игнорируются, кроме их инструкций/маркеров. Временные и пользовательские файлы нельзя удалять только потому, что они игнорируются Git.
+
+`guest/windows/tests/clipboard_pipe_endpoint_test.cpp` использует test-only заголовки `guest/windows/tests/fake_win32/` для native fault injection публичных clipboard endpoint; production Win32 API не подменяется в гостевой сборке.
