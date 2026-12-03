@@ -161,5 +161,46 @@ class PackagingTests(unittest.TestCase):
             bundle.verify_bundle_tools(helper, resource, catalog, digest)
 
 
+class FirmwarePackagingTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.temp.cleanup)
+        cls.root = Path(cls.temp.name)
+        cls.image, cls.digest = bundle.prepare_firmware(cls.root)
+
+    def test_real_image_and_rejected_mutations(self):
+        original = self.image.read_bytes()
+        self.assertEqual(len(original), bundle.build_firmware.IMAGE_SIZE)
+        bundle.validate_firmware(self.image, self.digest)
+        for name, data in [('short', original[:-1]), ('long', original + b'\0'),
+                           ('magic', b'BADMAGIC' + original[8:]),
+                           ('version', original[:8] + struct.pack('<I', 2) + original[12:]),
+                           ('corrupt', original[:100] + bytes([original[100] ^ 1]) + original[101:])]:
+            with self.subTest(name=name):
+                candidate = self.root / name
+                candidate.write_bytes(data)
+                # A matching digest ensures structural and CRC validation are exercised.
+                with self.assertRaises(bundle.BuildError):
+                    bundle.validate_firmware(candidate, hashlib.sha256(data).hexdigest())
+
+    def test_staged_resource_matches_and_mutation_prevents_publication(self):
+        products = self.root / 'products'
+        products.mkdir()
+        (products / 'OpenDesktop').write_bytes(b'app')
+        (products / 'od-vmhost').write_bytes(b'helper')
+        output = self.root / 'bundle-output'
+        def mutate_on_verify(command, cwd=None):
+            if command[0] == 'codesign' and '--verify' in command and '--deep' in command:
+                path = Path(command[-1]) / bundle.FIRMWARE_RESOURCE
+                self.assertEqual(path.read_bytes(), self.image.read_bytes())
+                path.write_bytes(b'changed')
+            return ''
+        with patch.object(bundle, 'run', side_effect=mutate_on_verify):
+            with self.assertRaises(bundle.BuildError):
+                bundle.assemble(products, output, 'codesign', firmware=(self.image, self.digest))
+        self.assertFalse((output / 'OpenDesktop.app').exists())
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -32,6 +32,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import build_firmware
+
 ROOT = Path(__file__).resolve().parents[2]
 APPS = ROOT / "apps"
 INFO_PLIST = APPS / "macos" / "Resources" / "Info.plist"
@@ -42,6 +44,7 @@ APP_EXECUTABLE = "OpenDesktop"
 HELPER_RELATIVE = Path("Contents") / "Helpers" / "od-vmhost"
 # Keep in sync with VMHostLocation.bundledRelativePath in apps/macos/Sources/App/AppOptions.swift.
 DEFAULT_OUTPUT = ROOT / "target" / "app-bundle"
+FIRMWARE_RESOURCE = Path("Contents/Resources/Firmware/firmware.bin")
 
 
 class BuildError(Exception):
@@ -65,6 +68,37 @@ TOOLS_PATHS = (
     "ODTOOLS/WINDOWS/X64/install.ps1",
 )
 MAX_RAW = 128 * 1024 * 1024
+
+
+def prepare_firmware(staging: Path) -> tuple[Path, str]:
+    """Build the production ROM ourselves; never select an external or smoke image."""
+    image = staging / "firmware.bin"
+    env = os.environ.copy()
+    env["CARGO_BUILD_JOBS"] = "1"
+    env["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"] = "1"
+    command = [sys.executable, str(ROOT / "tools/build/build_firmware.py"),
+               "--out", str(image), "--target-dir", str(staging / "firmware-target")]
+    print("+ " + " ".join(command), file=sys.stderr, flush=True)
+    if subprocess.run(command, cwd=ROOT, env=env).returncode:
+        raise BuildError("firmware build failed")
+    owned = staging / "firmware-owned.bin"
+    _, digest = capture(image, owned, build_firmware.IMAGE_SIZE)
+    validate_firmware(owned, digest)
+    return owned, digest
+
+
+def validate_firmware(path: Path, digest: str) -> None:
+    # Bounded capture/read: a replaced, oversized, or altered resource is refused.
+    with tempfile.TemporaryDirectory(prefix="od-firmware-check-") as temp:
+        snapshot = Path(temp) / "image"
+        _, actual = capture(path, snapshot, build_firmware.IMAGE_SIZE)
+        image = snapshot.read_bytes()
+    if actual != digest:
+        raise BuildError("firmware image SHA-256 mismatch")
+    try:
+        build_firmware.validate_image(image)
+    except build_firmware.BuildError as error:
+        raise BuildError(f"invalid firmware image: {error}") from error
 
 
 def capture(source: Path, destination: Path, limit: int) -> tuple[int, str]:
@@ -202,13 +236,13 @@ def build_products(configuration: str, pin: Path | None = None) -> Path:
     return bin_path
 
 
-def assemble(bin_path: Path, output: Path, codesign: str, tools: tuple[Path, bytes, str, str] | None = None) -> Path:
+def assemble(bin_path: Path, output: Path, codesign: str, tools: tuple[Path, bytes, str, str] | None = None, firmware: tuple[Path, str] | None = None) -> Path:
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".opendesktop-", dir=output) as temp:
-        return assemble_staged(bin_path, Path(temp) / "OpenDesktop.app", output / "OpenDesktop.app", codesign, tools)
+        return assemble_staged(bin_path, Path(temp) / "OpenDesktop.app", output / "OpenDesktop.app", codesign, tools, firmware)
 
 
-def assemble_staged(bin_path: Path, app: Path, destination: Path, codesign: str, tools: tuple[Path, bytes, str, str] | None) -> Path:
+def assemble_staged(bin_path: Path, app: Path, destination: Path, codesign: str, tools: tuple[Path, bytes, str, str] | None, firmware: tuple[Path, str] | None = None) -> Path:
     macos_dir = app / "Contents" / "MacOS"
     helper = app / HELPER_RELATIVE
     macos_dir.mkdir(parents=True)
@@ -219,6 +253,12 @@ def assemble_staged(bin_path: Path, app: Path, destination: Path, codesign: str,
     shutil.copy2(bin_path / "od-vmhost", helper)
     shutil.copy2(INFO_PLIST, app / "Contents" / "Info.plist")
     shutil.copy2(UTF8PROC_LICENSE, license_dir / "LICENSE.md")
+    if firmware:
+        source, firmware_digest = firmware
+        resource_firmware = app / FIRMWARE_RESOURCE
+        resource_firmware.parent.mkdir(parents=True)
+        shutil.copyfile(source, resource_firmware)
+        validate_firmware(resource_firmware, firmware_digest)
     if tools:
         raw, catalog, release, digest = tools
         resource = app / "Contents" / "Resources" / "GuestTools" / release
@@ -233,6 +273,8 @@ def assemble_staged(bin_path: Path, app: Path, destination: Path, codesign: str,
     run([codesign, "--verify", "--strict", "--deep", "--verbose=2", str(app)])
     if tools:
         verify_bundle_tools(helper, resource, catalog, digest)
+    if firmware:
+        validate_firmware(resource_firmware, firmware_digest)
     publish_app(app, destination)
     return destination
 
@@ -259,6 +301,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--tools-raw", type=Path)
     parser.add_argument("--tools-sha256", help="expected full raw image SHA-256")
     parser.add_argument("--image-tool", type=Path, help="existing od-image-tool executable")
+    parser.add_argument("--with-firmware", action="store_true", help="build and package the project firmware ROM")
     args = parser.parse_args(argv)
     supplied = (args.tools_manifest, args.tools_raw, args.tools_sha256, args.image_tool)
     if any(supplied) and not all(supplied):
@@ -275,6 +318,7 @@ def main(argv: list[str]) -> int:
         with tempfile.TemporaryDirectory(prefix="od-tools-") as staging_name:
             staging = Path(staging_name)
             tools = prepare_tools(args.tools_manifest, args.tools_raw, args.tools_sha256, args.image_tool, staging) if all(supplied) else None
+            firmware = prepare_firmware(staging) if args.with_firmware else None
             pin = None
             if tools:
                 pin = staging / (hashlib.sha256(tools[1]).hexdigest() + ".pin")
@@ -289,7 +333,7 @@ def main(argv: list[str]) -> int:
                 bin_path = build_products(args.configuration, pin)
             if tools:
                 verify_pin(bin_path / "od-vmhost", hashlib.sha256(tools[1]).digest())
-            app = assemble(bin_path, args.output.resolve(), args.codesign, tools)
+            app = assemble(bin_path, args.output.resolve(), args.codesign, tools, firmware)
     except (BuildError, OSError, ValueError, json.JSONDecodeError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1

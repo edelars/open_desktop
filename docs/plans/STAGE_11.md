@@ -953,6 +953,8 @@
 
 #### S11-27: offline упаковка tools в macOS bundle
 
+**Firmware packaging, 2026-12-02:** явный `--with-firmware` собирает текущий собственный ROM и упаковывает проверенный 4 MiB ODFWIMG1 ресурс; проверки и ограничения — [отчёт](../reports/STAGE_11_REPORT.md#s11-27-firmware-bundle-resource). VMHost ещё не читает ресурс; S11-27 остаётся открытой; независимое Sol/high ревью — PASS без P1/P2 замечаний.
+
 Добавлен ограниченный путь сборщика с проверкой staged raw существующим `od-image-tool`, детерминированным catalog и hash каталога в секции VMHost; подробности и границы — в [ADR-0032](../decisions/ADR-0032-tools-media-session.md#offline-packaging-slice). Это не production trust, не session attach и не гостевая проверка; S11-27 остаётся открытой.
 
 S11-27 runtime trust: test-only process fixture проверила A→B→A для pinned catalog и raw snapshot при включённом и выключенном static filter. Независимое Sol/high ревью нового raw boundary — PASS без P1/P2 замечаний; production остаётся fail-closed; подробности — [ADR-0032](../decisions/ADR-0032-tools-media-session.md#runtime-verifier-незавершённый-подготовительный-срез).

@@ -140,6 +140,8 @@ Guest gate **отложен и не выполнен**: установленна
 
 Это только offline packaging: ad-hoc подпись не удостоверяет издателя, runtime trust проверки и product attach отсутствуют, Windows guest gate не выполнялся. Статус проекта ADR и S11-27 не меняется.
 
+Опция `--with-firmware` дополнительно запускает штатный `build_firmware.py` без diagnostic/smoke режимов во временном каталоге и помещает собственный ROM в `Contents/Resources/Firmware/firmware.bin`. Сборщик ограниченно копирует regular файл в собственный staging, повторно применяет проверку всех полей ODFWIMG1 v1, точного размера 4 МиБ и CRC, затем сверяет SHA-256 и формат скопированного ресурса до и после подписи. Внешний путь ROM не принимается; без опции прежний состав bundle сохраняется. Путь ресурса — контракт упаковки для будущего VMHost, загрузка ресурса и передача owned bytes в product ABI ещё не реализованы. Ad-hoc подпись не удостоверяет издателя.
+
 ### Runtime verifier: незавершённый подготовительный срез
 
 `ToolsBundleVerifier.swift` содержит закрытый прототип: проверку `SecCodeCopySelf`/`SecCodeCheckValidity`, необязательный static app filter с `kSecCSStrictValidate` и `kSecCSCheckAllArchitectures`, открытие компонентов без symlink через `openat`, ограниченное чтение regular catalog и проверку тех же owned bytes по загруженному pin. Поиск имени release используется только для выбора кандидата; bytes проверяются по pin. Production factory безусловно возвращает `trustUnavailable`, прототип извне недоступен, test injection нет; это не production trust и не основание включать attach.
