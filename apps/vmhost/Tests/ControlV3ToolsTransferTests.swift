@@ -5,7 +5,16 @@ import ODShared
 import XCTest
 @testable import od_vmhost
 
+#if S11_27_STOP_FIXTURE
+@_silgen_name("od_s11_27_fixture_install") private func fixtureInstall() -> UInt32
+@_silgen_name("od_s11_27_fixture_wait") private func fixtureWait() -> UInt32
+@_silgen_name("od_s11_27_fixture_release") private func fixtureRelease()
+#endif
 final class ControlV3ToolsTransferTests: XCTestCase {
+    #if S11_27_STOP_FIXTURE
+    func testInFlightStop() throws { try readyScenario("transferInFlight") }
+    func testInFlightEOF() throws { try readyScenario("transferInFlightEOF") }
+    #endif
     func testPreparationFailureMapping() {
         let cases: [(Error, UInt32?)] = [
             (ToolsCatalog.Failure.trustUnavailable, 16), (ToolsCatalog.Failure.invalid, 17),
@@ -48,7 +57,17 @@ final class ControlV3ToolsTransferTests: XCTestCase {
         try run(["-c", "import importlib.util,pathlib,sys; s=importlib.util.spec_from_file_location('fixture',sys.argv[1]); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); m.make_fixture(pathlib.Path(sys.argv[2]))", generator, temp.path])
         let firmwareURL = temp.appendingPathComponent("firmware.bin")
         try run([root.appendingPathComponent("tools/build/build_firmware.py").path, "--smoke", "--out", firmwareURL.path])
-        let firmware = [UInt8](try Data(contentsOf: firmwareURL))
+        var firmware = [UInt8](try Data(contentsOf: firmwareURL))
+        #if S11_27_STOP_FIXTURE
+        let inFlight = scenario.hasPrefix("transferInFlight")
+        if inFlight {
+            try run(["-c", "import struct,zlib,sys; b=bytearray(4194304); b[:8]=b'ODFWIMG1'; struct.pack_into('<IIQQQHH',b,8,1,64,len(b),0x200000,64,1,17); b[64:67]=bytes([0xfa,0x90,0xf4]); struct.pack_into('<I',b,48,zlib.crc32(b)); open(sys.argv[1],'wb').write(b)", firmwareURL.path])
+            firmware = [UInt8](try Data(contentsOf: firmwareURL))
+        }
+        defer { if inFlight { fixtureRelease() } }
+        #else
+        let inFlight = false
+        #endif
         let metadataBytes = try Data(contentsOf: temp.appendingPathComponent("metadata"))
         var metadata = od_tools_media_metadata_v1()
         XCTAssertEqual(metadataBytes.count, MemoryLayout.size(ofValue: metadata))
@@ -82,17 +101,27 @@ final class ControlV3ToolsTransferTests: XCTestCase {
         defer { close(fds[0]); close(fds[1]) }
         var timeout = timeval(tv_sec: 20, tv_usec: 0)
         setsockopt(fds[1], SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
-        let host = ControlV3Host(testFD: fds[0], bundle: bundle.path, tools: owner, firmware: { scenario == "createRefusal" ? [UInt8](repeating: 0, count: firmware.count) : firmware }, abiObserver: { name, status in
+        let host = ControlV3Host(testFD: fds[0], bundle: bundle.path, tools: owner, firmware: {
+            #if S11_27_STOP_FIXTURE
+            if inFlight { XCTAssertEqual(fixtureInstall(), 0) }
+            #endif
+            return scenario == "createRefusal" ? [UInt8](repeating: 0, count: firmware.count) : firmware
+        }, abiObserver: { name, status in
             if scenario.hasPrefix("transfer") {
                 eventsLock.lock(); events.append((name, status)); eventsLock.unlock()
             }
-            if scenario.hasPrefix("transfer") && name == "quantum" { quantumReturned.signal(); allowQuantumResult.wait() }
+            if scenario.hasPrefix("transfer") && name == "quantum" && !inFlight { quantumReturned.signal(); allowQuantumResult.wait() }
             if scenario.hasPrefix("transfer") && name == "stop" { stopCalled.signal() }
         }, beforePreparationWait: { cleanupWaiting.signal() }, afterCreate: { status, media, handle in
             eventsLock.lock(); createResult = (status, media, handle); eventsLock.unlock()
+        }, quantumResult: { status, result in
+            if inFlight {
+                XCTAssertEqual(status, 0); XCTAssertEqual(result.outcome, 2)
+                XCTAssertEqual(result.instructions_retired, 2); XCTAssertEqual(result.virtual_ns, 2)
+            }
         })
         let finished = expectation(description: "host stopped")
-        DispatchQueue.global().async { XCTAssertEqual(host.serve(), scenario == "eof" || scenario == "transferEOF" || scenario.hasPrefix("lateEOF") || scenario.hasSuffix("Fatal") ? 6 : 0); hostFinished.signal(); finished.fulfill() }
+        DispatchQueue.global().async { XCTAssertEqual(host.serve(), scenario == "eof" || scenario == "transferEOF" || scenario == "transferInFlightEOF" || scenario.hasPrefix("lateEOF") || scenario.hasSuffix("Fatal") ? 6 : 0); hostFinished.signal(); finished.fulfill() }
         func send(_ frames: [ControlV3.Frame]) throws {
             let bytes = frames.flatMap { $0.encoded() }
             XCTAssertEqual(bytes.withUnsafeBytes { Darwin.send(fds[1], $0.baseAddress, $0.count, 0) }, bytes.count)
@@ -200,31 +229,52 @@ final class ControlV3ToolsTransferTests: XCTestCase {
             try send([start, start])
             guard case .ack(_, 0, _, _, 1) = try receive(), case .ack(_, 1, _, _, 1) = try receive() else { return XCTFail("START") }
             XCTAssertEqual(od_tools_media_release_v1(captured), 10)
+            #if S11_27_STOP_FIXTURE
+            if inFlight { XCTAssertEqual(fixtureWait(), 0) }
+            else { XCTAssertEqual(quantumReturned.wait(timeout: .now() + 10), .success) }
+            #else
             XCTAssertEqual(quantumReturned.wait(timeout: .now() + 10), .success)
-            if scenario == "transferEOF" {
+            #endif
+            if scenario == "transferEOF" || scenario == "transferInFlightEOF" {
                 XCTAssertEqual(shutdown(fds[1], SHUT_WR), 0)
             } else {
                 try send([ControlV3.Message.stop(operation: 0, config: 1).frame(requestID: 11)])
             }
             XCTAssertEqual(stopCalled.wait(timeout: .now() + 10), .success)
-            XCTAssertEqual(hostFinished.wait(timeout: .now() + .milliseconds(100)), .timedOut)
+            if inFlight {
+                eventsLock.lock(); let handle = createResult?.2 ?? 0; eventsLock.unlock()
+                XCTAssertNotEqual(handle, 0)
+                XCTAssertEqual(od_product_session_destroy_v1(handle), 4)
+                #if S11_27_STOP_FIXTURE
+                fixtureRelease()
+                #endif
+            } else {
+                XCTAssertEqual(hostFinished.wait(timeout: .now() + .milliseconds(100)), .timedOut)
+            }
             if scenario == "transfer" {
                 var descriptor = pollfd(fd: fds[1], events: Int16(POLLIN), revents: 0)
                 XCTAssertEqual(poll(&descriptor, 1, 100), 0, "STOP ACK arrived before quantum result")
             }
             allowQuantumResult.signal()
-            if scenario == "transfer" {
+            if scenario == "transfer" || scenario == "transferInFlight" {
                 guard case .ack = try receive() else { return XCTFail("STOP") }
             }
         }
         wait(for: [finished], timeout: 20)
         if scenario.hasPrefix("transfer") {
             eventsLock.lock(); let recorded = events; eventsLock.unlock()
-            XCTAssertEqual(recorded.map { $0.0 }, ["quantum", "stop", "destroy"])
+            XCTAssertEqual(recorded.map { $0.0 }, inFlight ? ["stop", "quantum", "destroy"] : ["quantum", "stop", "destroy"])
             XCTAssertEqual(recorded.map { $0.1 }, [0, 0, 0])
         }
         XCTAssertNotEqual(captured, 0)
         XCTAssertEqual(od_tools_media_release_v1(captured), 10)
+        if inFlight {
+            var config = od_product_session_config_v1(struct_size: 40, flags: 0, profile: 1, vcpu_count: 1, ram_bytes: 128 * 1024 * 1024, rtc_base_unix_seconds: 0, reserved0: 0)
+            var media: UInt64 = 0, fresh: UInt64 = 0
+            XCTAssertEqual(firmware.withUnsafeBufferPointer { od_product_session_create_v1(&config, $0.baseAddress, UInt64($0.count), &media, &fresh) }, 0)
+            XCTAssertNotEqual(fresh, createResult?.2)
+            XCTAssertEqual(od_product_session_destroy_v1(fresh), 0)
+        }
     }
     func testCancelDoesNotHideFatalCaptureError() throws { try cancelFailure(fatal: true) }
     func testCancelSuppressesSafeCaptureError() throws { try cancelFailure(fatal: false) }

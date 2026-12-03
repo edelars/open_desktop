@@ -48,6 +48,7 @@ final class ControlV3Host {
     private var testAfterDrain: ((() -> Void) -> Void)?
     private var testBeforePreparationWait: (() -> Void)?
     private var testAfterCreate: ((UInt32, UInt64, UInt64) -> Void)?
+    private var testQuantumResult: ((UInt32, od_product_session_quantum_result_v1) -> Void)?
     #endif
 
     private init(fd: Int32, bundle: String) {
@@ -65,7 +66,8 @@ final class ControlV3Host {
     init(testFD: Int32, bundle: String, tools: PreparedToolsMediaOwner, firmware: @escaping () -> [UInt8]?,
          writeLimit: ((Int, Int) -> Int)? = nil, abiObserver: ((String, UInt32) -> Void)? = nil,
          afterDrain: ((() -> Void) -> Void)? = nil, beforePreparationWait: (() -> Void)? = nil,
-         afterCreate: ((UInt32, UInt64, UInt64) -> Void)? = nil) {
+         afterCreate: ((UInt32, UInt64, UInt64) -> Void)? = nil,
+         quantumResult: ((UInt32, od_product_session_quantum_result_v1) -> Void)? = nil) {
         self.fd = testFD
         stream = ControlV3Stream(fd: testFD)
         stream.testWriteLimit = writeLimit
@@ -73,6 +75,7 @@ final class ControlV3Host {
         testAfterDrain = afterDrain
         testBeforePreparationWait = beforePreparationWait
         testAfterCreate = afterCreate
+        testQuantumResult = quantumResult
         self.tools = tools
         loadFirmware = firmware
         do { lock = try BundleLock.acquire(bundlePath: bundle) }
@@ -399,6 +402,7 @@ final class ControlV3Host {
             var result = od_product_session_quantum_result_v1(struct_size: 24, outcome: 0, instructions_retired: 0, virtual_ns: 0)
             let status = od_product_session_run_quantum_v1(token, 65536, &result)
             #if DEBUG
+            testQuantumResult?(status, result)
             testABIObserver?("quantum", status)
             #endif
             quantumLock.lock()

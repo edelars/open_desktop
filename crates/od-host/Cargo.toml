@@ -24,6 +24,7 @@ libc = { version = "=0.2.190", default-features = false }
 
 [features]
 s8-20-nvme-fixture = ["od-machine/s8-20-nvme-fixture"]
+s11-27-stop-fixture = ["od-machine/test-support"]
 
 [dev-dependencies]
 od-machine = { path = "../od-machine", features = ["test-support"] }

@@ -5,10 +5,13 @@
 // staticlib: build it first from the repository root (`cargo build -p od-host --offline` for debug, add `--release` for
 // release). The path below is `target/<profile>/libod_host.a` of the repository root; nothing else links it.
 import PackageDescription
+import Foundation
 
 // The directory of this manifest is `apps/`; the Cargo `target/` directory is in its parent.
 let repositoryRoot = Context.packageDirectory + "/.."
-let hostLibrary = { (profile: String) in repositoryRoot + "/target/" + profile + "/libod_host.a" }
+let fixtureLibrary = ProcessInfo.processInfo.environment["OD_S11_27_FIXTURE_LIBRARY"]
+let hostLibrary = { (profile: String) in fixtureLibrary ?? (repositoryRoot + "/target/" + profile + "/libod_host.a") }
+let fixtureSwiftSettings: [SwiftSetting] = fixtureLibrary == nil ? [] : [.define("S11_27_STOP_FIXTURE")]
 
 let package = Package(
     name: "OpenDesktop",
@@ -50,6 +53,7 @@ let package = Package(
             sources: [
                 "ToolsCatalog.swift", "ToolsBundleVerifier.swift", "PreparedToolsMediaOwner.swift", "InputChannel.swift", "InputOwnerSmoke.swift", "FirmwareMachineOwner.swift", "FrameTransport.swift", "DisplayFrameBenchmark.swift", "DisplayFaultHook.swift", "BundleLock.swift", "Lifecycle.swift", "LinuxDirectRunner.swift", "AgentProtocol.swift", "AgentService.swift", "FileDropSource.swift", "IOSurfaceBroker.swift", "IOSurfaceRevocationFixture.swift", "IOSurfaceTransferFixture.swift", "IOSurfaceFrameProducer.swift", "IOSurfaceFrameFixture.swift", "IOSurfaceGPUFixture.swift", "ControlV2Host.swift", "ControlV3Stream.swift", "ControlV3Host.swift", "VMHostMain.swift",
             ],
+            swiftSettings: fixtureSwiftSettings,
             linkerSettings: [
                 .unsafeFlags([hostLibrary("debug")], .when(configuration: .debug)),
                 .unsafeFlags([hostLibrary("release")], .when(configuration: .release)),
@@ -111,7 +115,8 @@ let package = Package(
         .testTarget(
             name: "OpenDesktopVMHostTests",
             dependencies: ["ODShared", "ODAtomics", "ODHostABI", "od-vmhost"],
-            path: "vmhost/Tests"
+            path: "vmhost/Tests",
+            swiftSettings: fixtureSwiftSettings
         ),
     ]
 )

@@ -58,6 +58,8 @@ impl Worker {
         let gate = tests::take_gate();
         #[cfg(test)]
         let poll_gate = tests::take_poll_gate();
+        #[cfg(feature = "s11-27-stop-fixture")]
+        let fixture_poll_gate = stop_fixture::take();
         let thread = thread::Builder::new()
             .name("od-product-session".into())
             .spawn(move || {
@@ -72,6 +74,8 @@ impl Worker {
                     gate,
                     #[cfg(test)]
                     poll_gate,
+                    #[cfg(feature = "s11-27-stop-fixture")]
+                    fixture_poll_gate,
                 )
             })
             .map_err(|_| CreateError::Worker)?;
@@ -139,7 +143,18 @@ fn owner(
     commands: Receiver<Command>,
     #[cfg(test)] gate: Option<tests::OwnerGate>,
     #[cfg(test)] poll_gate: Option<tests::OwnerGate>,
+    #[cfg(feature = "s11-27-stop-fixture")] fixture_poll_gate: Option<stop_fixture::OwnerGate>,
 ) {
+    #[cfg(feature = "s11-27-stop-fixture")]
+    if let Some(gate) = fixture_poll_gate {
+        let mut calls = 0;
+        od_machine::set_stop_poll_observer_for_test(Some(Box::new(move || {
+            calls += 1;
+            if calls == 3 {
+                gate.enter();
+            }
+        })));
+    }
     #[cfg(test)]
     if let Some(gate) = poll_gate {
         let mut calls = 0;
@@ -216,6 +231,54 @@ fn owner(
                 let _ = reply.send(executor.run_quantum(budget));
             }
             Command::Destroy => break,
+        }
+    }
+}
+
+// Private bridge for the separately linked Swift host fixture, never in a normal staticlib.
+#[cfg(feature = "s11-27-stop-fixture")]
+mod stop_fixture {
+    use std::{
+        cell::RefCell,
+        sync::{Mutex, mpsc},
+        time::Duration,
+    };
+    pub(super) struct OwnerGate(mpsc::Sender<()>, mpsc::Receiver<()>);
+    impl OwnerGate {
+        pub(super) fn enter(&self) {
+            let _ = self.0.send(());
+            let _ = self.1.recv();
+        }
+    }
+    thread_local! { static NEXT: RefCell<Option<OwnerGate>> = const { RefCell::new(None) }; }
+    static GATE: Mutex<Option<(mpsc::Receiver<()>, mpsc::Sender<()>)>> = Mutex::new(None);
+    pub(super) fn take() -> Option<OwnerGate> {
+        NEXT.with(|slot| slot.borrow_mut().take())
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn od_s11_27_fixture_install() -> u32 {
+        let mut state = GATE.lock().unwrap();
+        if state.is_some() {
+            return 1;
+        }
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        NEXT.with(|slot| *slot.borrow_mut() = Some(OwnerGate(entered_tx, release_rx)));
+        *state = Some((entered_rx, release_tx));
+        0
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn od_s11_27_fixture_wait() -> u32 {
+        let state = GATE.lock().unwrap();
+        match state.as_ref() {
+            Some((entered, _)) if entered.recv_timeout(Duration::from_secs(10)).is_ok() => 0,
+            _ => 1,
+        }
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn od_s11_27_fixture_release() {
+        if let Some((_, release)) = GATE.lock().unwrap().take() {
+            let _ = release.send(());
         }
     }
 }
