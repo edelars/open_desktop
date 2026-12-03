@@ -271,11 +271,80 @@ fn code_snapshot_is_taken_after_peer_revocation_acknowledgement() {
     drop(peer_epoch);
 }
 
+use std::sync::{Arc, Condvar, Mutex};
+
+// Unlike Barrier, this rendezvous can release a peer when a worker fails or the
+// outer deadline expires. A completed generation still succeeds after cancellation.
+#[derive(Default)]
+struct Rendezvous {
+    state: Mutex<(u64, bool, bool)>, // generation, first arrival, cancelled
+    changed: Condvar,
+}
+impl Rendezvous {
+    fn wait(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.2 {
+            return false;
+        }
+        let generation = state.0;
+        if state.1 {
+            state.0 += 1;
+            state.1 = false;
+            self.changed.notify_all();
+            return true;
+        }
+        state.1 = true;
+        while state.0 == generation && !state.2 {
+            state = self.changed.wait(state).unwrap();
+        }
+        state.0 != generation
+    }
+    fn cancel(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.2 = true;
+        self.changed.notify_all();
+    }
+}
+struct CancelOnDrop(Arc<Rendezvous>);
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+#[test]
+fn mutual_revocation_rendezvous_cancel_releases_waiter() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let rendezvous = Arc::new(Rendezvous::default());
+    let peer = Arc::clone(&rendezvous);
+    let (tx, rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        tx.send(peer.wait()).unwrap();
+    });
+    // Wait until the peer entered the rendezvous, then simulate a failed worker.
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    let entered = loop {
+        if rendezvous.state.lock().unwrap().1 {
+            break true;
+        }
+        if std::time::Instant::now() >= deadline {
+            break false;
+        }
+        std::thread::yield_now();
+    };
+    drop(CancelOnDrop(Arc::clone(&rendezvous)));
+    assert!(!rx.recv_timeout(Duration::from_secs(1)).unwrap());
+    worker.join().unwrap();
+    assert!(entered, "worker did not reach rendezvous");
+    assert!(!rendezvous.wait());
+}
+
 #[test]
 fn active_engines_service_mutual_revocations_while_both_wait() {
     use std::sync::{
-        Arc, Barrier,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     };
     use std::time::{Duration, Instant};
@@ -287,7 +356,8 @@ fn active_engines_service_mutual_revocations_while_both_wait() {
     let (memory, _) = mapped_memory();
     let memory = Arc::new(memory);
     let failed = Arc::new(AtomicBool::new(false));
-    let rendezvous = Arc::new(Barrier::new(2));
+    let rendezvous = Arc::new(Rendezvous::default());
+    let progress = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
     let (done_tx, done_rx) = mpsc::channel();
     let mut workers = Vec::new();
 
@@ -296,7 +366,9 @@ fn active_engines_service_mutual_revocations_while_both_wait() {
         let failed = Arc::clone(&failed);
         let rendezvous = Arc::clone(&rendezvous);
         let done_tx = done_tx.clone();
+        let progress = Arc::clone(&progress);
         workers.push(std::thread::spawn(move || {
+            let _cancel_on_exit = CancelOnDrop(Arc::clone(&rendezvous));
             let Some(arena) = test_arena() else {
                 let _ = done_tx.send((engine_index, 0, false, "no test arena".to_owned()));
                 return;
@@ -315,26 +387,40 @@ fn active_engines_service_mutual_revocations_while_both_wait() {
             let mut completed = 0;
             let mut diagnostic = String::new();
 
-            for _ in 0..ROUNDS {
+            for round in 0..ROUNDS {
+                progress[engine_index].store(round * 8 + 1, Ordering::Relaxed);
                 let _quantum = memory.begin_code_watch_quantum(engine_index);
-                rendezvous.wait(); // Both engines have odd epochs before publication.
+                if !rendezvous.wait() {
+                    break;
+                } // Both engines have odd epochs before publication.
+                progress[engine_index].store(round * 8 + 2, Ordering::Relaxed);
                 let _code_sequence = memory.set_code_watch_for(engine_index, code_page, true);
                 let sequence = memory.set_table_watch_for(engine_index, table_page, true);
-                rendezvous.wait(); // Both engines published; each must service its incoming inbox.
+                if !rendezvous.wait() {
+                    break;
+                } // Both published; service the incoming inbox.
+                progress[engine_index].store(round * 8 + 3, Ordering::Relaxed);
 
                 let satisfied = engine.wait_for_revocation(&memory, sequence, env.kick_peer);
                 if !satisfied {
                     failed.store(true, Ordering::Release);
                     diagnostic = engine.revocation_wait_error.clone().unwrap_or_default();
                 }
-                rendezvous.wait();
+                progress[engine_index].store(round * 8 + 4, Ordering::Relaxed);
+                if !rendezvous.wait() {
+                    break;
+                }
                 memory.set_code_watch_for(engine_index, code_page, false);
                 memory.set_table_watch_for(engine_index, table_page, false);
-                rendezvous.wait();
+                progress[engine_index].store(round * 8 + 5, Ordering::Relaxed);
+                if !rendezvous.wait() {
+                    break;
+                }
                 if !satisfied || failed.load(Ordering::Acquire) {
                     break;
                 }
 
+                progress[engine_index].store(round * 8 + 6, Ordering::Relaxed);
                 let peer = 1 - engine_index;
                 let (ack, _) = memory.code_watch_revocation_peer_state(peer);
                 if ack < sequence {
@@ -356,17 +442,48 @@ fn active_engines_service_mutual_revocations_while_both_wait() {
 
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut outcomes = Vec::new();
+    let mut timeout = None;
     for _ in 0..2 {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        outcomes.push(
-            done_rx
-                .recv_timeout(remaining)
-                .expect("actual mutual revocation waits finish within 10 seconds"),
-        );
+        match done_rx.recv_timeout(remaining) {
+            Ok(outcome) => outcomes.push(outcome),
+            Err(error) => {
+                let positions: Vec<_> = progress
+                    .iter()
+                    .map(|p| {
+                        let value = p.load(Ordering::Relaxed);
+                        (value / 8, value % 8)
+                    })
+                    .collect();
+                timeout = Some(format!(
+                    "{error}; (round, stage) per engine: {positions:?}; stages: 1=epoch/barrier, 2=publication/barrier, 3=revocation wait, 4=post-wait barrier, 5=cleanup barrier, 6=ack check"
+                ));
+                rendezvous.cancel();
+                break;
+            }
+        }
     }
-    for worker in workers {
-        worker.join().unwrap();
+    if timeout.is_some() {
+        // wait_for_revocation has its own five-second deadline. Give both workers a
+        // bounded opportunity to observe cancellation and release their epochs.
+        let cleanup_deadline = Instant::now() + Duration::from_secs(6);
+        while outcomes.len() < 2 {
+            match done_rx.recv_timeout(cleanup_deadline.saturating_duration_since(Instant::now())) {
+                Ok(outcome) => outcomes.push(outcome),
+                Err(_) => break,
+            }
+        }
     }
+    if outcomes.len() == 2 {
+        for worker in workers {
+            worker.join().unwrap();
+        }
+    }
+    assert!(
+        timeout.is_none(),
+        "mutual revocation deadline: {}; worker outcomes: {outcomes:?}",
+        timeout.unwrap_or_default()
+    );
     for (engine, completed, success, diagnostic) in outcomes {
         assert!(success, "engine {engine}: {diagnostic}");
         assert_eq!(completed, ROUNDS, "engine {engine}");
