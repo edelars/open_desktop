@@ -316,6 +316,38 @@ mod tests {
     }
 
     #[test]
+    fn session_registry_restores_exact_media_on_failed_create() {
+        use crate::product_session_registry::Registry;
+        use crate::product_session_worker::tests::image;
+        let _test_registry = TEST_REGISTRY.lock().unwrap();
+        let snapshot = ToolsDiskSnapshot::registry_test_sized_snapshot(1024 * 1024);
+        let address = snapshot.registry_test_address();
+        let token = Reservation::acquire().unwrap().publish(snapshot).unwrap();
+        let sessions = Registry::new();
+        assert!(
+            sessions
+                .create(vec![0; 4 * 1024 * 1024], 128 * 1024 * 1024, 0, Some(token))
+                .is_err()
+        );
+        {
+            let registry = REGISTRY.lock().unwrap();
+            match &registry.slot {
+                Slot::Ready(restored_token, snapshot) => {
+                    assert_eq!(*restored_token, token);
+                    assert_eq!(snapshot.registry_test_address(), address);
+                }
+                _ => panic!("snapshot was not restored"),
+            }
+        }
+        let session = sessions
+            .create(image(), 128 * 1024 * 1024, 0, Some(token))
+            .unwrap();
+        assert!(matches!(REGISTRY.lock().unwrap().slot, Slot::Empty));
+        sessions.destroy(session).unwrap();
+        assert_eq!(od_tools_media_release_v1(token), INVALID_HANDLE);
+    }
+
+    #[test]
     fn worker_restores_original_media_on_bad_firmware_and_consumes_on_success() {
         use crate::product_session_worker::{Worker, tests::image};
         let _test_registry = TEST_REGISTRY.lock().unwrap();

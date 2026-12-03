@@ -90,6 +90,10 @@ impl Worker {
         self.stop.request();
     }
 
+    pub(crate) fn stop_handle(&self) -> FirmwareUnifiedStop {
+        self.stop.clone()
+    }
+
     pub(crate) fn run(&self, budget: u64) -> Result<FirmwareUnifiedQuantum, RunError> {
         if !(1..=65_536).contains(&budget) {
             return Err(RunError::InvalidBudget);
