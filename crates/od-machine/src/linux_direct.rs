@@ -1769,6 +1769,8 @@ const MARKER_CHECKPOINT_ID: u8 = 1;
 /// What [`run_firmware_unified`] reports besides the usual run report.
 #[derive(Debug, Eq, PartialEq)]
 pub struct FirmwareUnifiedRun {
+    /// Quantum actually used by the parallel scheduler, absent outside parallel Windows.
+    pub parallel_quantum: Option<u64>,
     /// Counters for the interleaved Windows vCPUs, absent for the single-vCPU loop.
     pub vcpus: Option<Vec<FirmwareVcpuCounters>>,
     /// The run report; `exit` is the set's exit in `PagedProbeExit` terms.
@@ -2389,6 +2391,7 @@ fn run_firmware_unified_guest_inner(
                 "parallel Windows does not support quantum hooks",
             ));
         }
+        let mut parallel_quantum = None;
         let smp_result = (|| {
             if parallel {
                 let (report, local) = crate::firmware_board::windows_quantum::run_windows_parallel(
@@ -2396,6 +2399,7 @@ fn run_firmware_unified_guest_inner(
                     instruction_budget,
                     frames,
                 )?;
+                parallel_quantum = Some(report.quantum);
                 if frames.is_some() {
                     board.set_unified_progress(Some(crate::QuantumProgress {
                         retired: report.cpus.iter().map(|cpu| cpu.retired).sum(),
@@ -2501,6 +2505,7 @@ fn run_firmware_unified_guest_inner(
             | crate::smp_scheduler::Finished::ScheduleEnd => PagedProbeExit::BudgetExhausted,
         };
         Ok(crate::firmware_board::LinuxSetRunReport {
+            parallel_quantum,
             smp_counters: Some(
                 counters
                     .iter()
@@ -2695,6 +2700,7 @@ fn run_firmware_unified_guest_inner(
         })
         .collect();
     Ok(FirmwareUnifiedRun {
+        parallel_quantum: report.parallel_quantum,
         vcpus: report.smp_counters,
         run: report.run,
         set_exit_detail: report.set_exit_detail,

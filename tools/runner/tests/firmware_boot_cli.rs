@@ -100,12 +100,14 @@ fn windows_smp_cli_reports_two_cpus_and_validates_parallel() {
     for count in ["1", "2"] {
         let mut extra = base.to_vec();
         extra.extend(["--vcpus", count]);
-        let run = invoke_with_args(&rom, "100", &extra);
+        let run = invoke_with_args_and_quantum(&rom, "100", &extra, "65536");
         assert_eq!(run.output.status.code(), Some(0));
         let value = report(&run);
         if count == "1" {
             assert!(value.get("vcpus").is_none());
+            assert!(value.get("quantum_instructions").is_none());
         } else {
+            assert_eq!(value["quantum_instructions"], 4096);
             assert_eq!(value["vcpus"].as_array().unwrap().len(), 2);
             assert!(value["vcpus"][0]["halted_ns"].is_number());
         }
@@ -131,6 +133,24 @@ fn windows_smp_cli_reports_two_cpus_and_validates_parallel() {
     assert!(value["vcpus"][0]["halted_ns"].is_null());
     assert!(value["vcpus"][1]["halted_ns"].is_null());
     fs::remove_file(run.com1).unwrap();
+    let candidate = invoke_with_args_and_quantum(
+        &rom,
+        "100",
+        &[
+            "--cpu-loop",
+            "unified",
+            "--guest",
+            "windows",
+            "--no-turbo",
+            "--vcpus",
+            "2",
+            "--parallel",
+        ],
+        "65536",
+    );
+    assert_eq!(candidate.output.status.code(), Some(0));
+    assert_eq!(report(&candidate)["quantum_instructions"], 65536);
+    fs::remove_file(candidate.com1).unwrap();
     let run = invoke_with_args(&rom, "100", &["--parallel"]);
     assert_eq!(run.output.status.code(), Some(3));
     assert!(
@@ -170,13 +190,25 @@ fn invoke(image: &[u8], budget: &str) -> Run {
 }
 
 fn invoke_with_args(image: &[u8], budget: &str, extra: &[&str]) -> Run {
+    invoke_with_args_env(image, budget, extra, None)
+}
+
+fn invoke_with_args_and_quantum(image: &[u8], budget: &str, extra: &[&str], quantum: &str) -> Run {
+    invoke_with_args_env(image, budget, extra, Some(quantum))
+}
+
+fn invoke_with_args_env(image: &[u8], budget: &str, extra: &[&str], quantum: Option<&str>) -> Run {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir();
     let bin = dir.join(format!("od-runner-fw-{}-{id}.bin", std::process::id()));
     let com1 = dir.join(format!("od-runner-fw-{}-{id}.com1", std::process::id()));
     let _ = fs::remove_file(&com1);
     fs::write(&bin, image).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_od-runner"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_od-runner"));
+    if let Some(quantum) = quantum {
+        command.env("OD_WINDOWS_2P_QUANTUM", quantum);
+    }
+    let output = command
         .args(["boot-firmware", "--image"])
         .arg(&bin)
         .arg("--com1-out")

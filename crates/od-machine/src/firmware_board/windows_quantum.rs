@@ -34,6 +34,24 @@ fn windows_parallel_spin_duration(value: Option<&OsStr>) -> Result<Duration, Fir
     Ok(Duration::from_micros(micros))
 }
 
+/// Experimental Windows 2p quantum for matched M1d measurements.
+fn windows_parallel_quantum(
+    vcpu_count: usize,
+    value: Option<&OsStr>,
+) -> Result<u64, FirmwareBoardError> {
+    if vcpu_count != 2 {
+        return Ok(4096);
+    }
+    match value.and_then(OsStr::to_str) {
+        None if value.is_none() => Ok(4096),
+        Some("4096") => Ok(4096),
+        Some("65536") => Ok(65536),
+        _ => Err(FirmwareBoardError::Config(
+            "OD_WINDOWS_2P_QUANTUM must be one of 4096, 65536",
+        )),
+    }
+}
+
 /// Thread-local observations are protected separately so a quantum never serializes its peers.
 #[derive(Default)]
 pub(crate) struct WindowsParallelObservation {
@@ -65,6 +83,14 @@ pub(crate) fn run_windows_parallel(
     } else {
         ParallelConfig::default().spin_duration
     };
+    let quantum_size = if board.vcpu_count() == 2 {
+        windows_parallel_quantum(
+            board.vcpu_count(),
+            std::env::var_os("OD_WINDOWS_2P_QUANTUM").as_deref(),
+        )?
+    } else {
+        windows_parallel_quantum(board.vcpu_count(), None)?
+    };
     let shared = WindowsShared::interleaved(board.efer(), board.vcpu_count());
     let observed: Vec<_> = (0..board.vcpu_count())
         .map(|_| Mutex::new(WindowsParallelObservation::default()))
@@ -77,7 +103,7 @@ pub(crate) fn run_windows_parallel(
     let (report, finished) = run_threads_rooted(
         board,
         ParallelConfig {
-            quantum: 4096,
+            quantum: quantum_size,
             budget,
             spin_duration,
             ..ParallelConfig::default()
@@ -424,6 +450,30 @@ mod tests {
         }
         for value in ["", "1", "020", " 20", "201", "-1"] {
             assert!(windows_parallel_spin_duration(Some(OsStr::new(value))).is_err());
+        }
+    }
+
+    #[test]
+    fn windows_parallel_quantum_is_scoped_and_accepts_only_measurement_values() {
+        assert_eq!(windows_parallel_quantum(2, None).unwrap(), 4096);
+        for value in ["4096", "65536"] {
+            assert_eq!(
+                windows_parallel_quantum(2, Some(OsStr::new(value))).unwrap(),
+                value.parse::<u64>().unwrap()
+            );
+        }
+        for value in ["", "0", "4097", "04096", " 4096", "-1"] {
+            assert!(windows_parallel_quantum(2, Some(OsStr::new(value))).is_err());
+        }
+        for count in [1, 3, 4] {
+            assert_eq!(
+                windows_parallel_quantum(count, Some(OsStr::new("65536"))).unwrap(),
+                4096
+            );
+            assert_eq!(
+                windows_parallel_quantum(count, Some(OsStr::new("invalid"))).unwrap(),
+                4096
+            );
         }
     }
 

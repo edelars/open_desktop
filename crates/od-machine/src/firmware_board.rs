@@ -1245,6 +1245,7 @@ const UNROUTED_LAPIC_WAKE: FirmwareBoardError = FirmwareBoardError::Config(
 /// Result of [`LoadedFirmwareBoard::run_linux_boot_cpl0_set`] (S4-38L3).
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct LinuxSetRunReport {
+    pub(crate) parallel_quantum: Option<u64>,
     pub(crate) smp_counters: Option<Vec<crate::linux_direct::FirmwareVcpuCounters>>,
     /// The usual run report; `exit` is the set's exit in `PagedProbeExit` terms.
     pub(crate) run: FirmwareRunReport,
@@ -5108,6 +5109,7 @@ impl LoadedFirmwareBoard {
         let (run, set_exit_detail, cpuid_divergence_leaf, user_entry) = result?;
         irq_counters.irq0_edges = self.irq_source.irq0_edges();
         Ok(LinuxSetRunReport {
+            parallel_quantum: None,
             smp_counters: None,
             run,
             translation_context_changes: changes,

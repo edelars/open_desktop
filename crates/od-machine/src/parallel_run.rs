@@ -243,6 +243,8 @@ pub(crate) struct ParallelCpuReport {
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct ParallelReport {
+    /// The quantum actually used by the parallel scheduler.
+    pub(crate) quantum: u64,
     pub(crate) finished: ParallelFinish,
     pub(crate) cpus: Vec<ParallelCpuReport>,
     /// Virtual nanoseconds the idle jumps skipped, and the number of jumps.
@@ -2215,6 +2217,7 @@ fn run_threads_inner<R>(
         .take()
         .unwrap_or(ParallelFinish::Stopped);
     let report = ParallelReport {
+        quantum: shared.config.quantum,
         finished,
         cpus: shared.cells.iter().map(Cell::report).collect(),
         idle_ns: shared.idle_ns.load(SEQ),

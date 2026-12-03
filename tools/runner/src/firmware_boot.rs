@@ -1636,6 +1636,7 @@ fn boot(
     let mut watch = XhciWatch::new(xhci_keys);
     let mut unified_run = None;
     let mut smp_counters = None;
+    let mut parallel_quantum = None;
     let mut op_histogram_result: Option<Result<Value, String>> = None;
     let op_histogram_path = diagnostics.op_histogram_out.clone();
     let run = if let Some(guest) = unified {
@@ -1728,6 +1729,7 @@ fn boot(
         };
         let unified_run = run.map(|run| {
             smp_counters = run.vcpus.clone();
+            parallel_quantum = run.parallel_quantum;
             let report = run.run;
             if let (Some(histogram), Some(path)) = (&run.op_histogram, &op_histogram_path) {
                 op_histogram_result = Some(write_op_histogram(path, histogram, report.retired));
@@ -1999,7 +2001,7 @@ fn boot(
         "memory_error": report.memory_error.map(|error| format!("{error:?}")),
     });
     if let Some(counters) = smp_counters {
-        result["quantum_instructions"] = json!(4096);
+        result["quantum_instructions"] = json!(parallel_quantum.unwrap_or(4096));
         result["vcpus"] = json!(
             counters
                 .iter()
