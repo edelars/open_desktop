@@ -46,6 +46,7 @@ final class ControlV3Host {
     #if DEBUG
     private var testABIObserver: ((String, UInt32) -> Void)?
     private var testAfterDrain: ((() -> Void) -> Void)?
+    private var testBeforePreparationWait: (() -> Void)?
     #endif
 
     private init(fd: Int32, bundle: String) {
@@ -62,12 +63,13 @@ final class ControlV3Host {
     // In-process tests only; the command-line route always uses the production initializer.
     init(testFD: Int32, bundle: String, tools: PreparedToolsMediaOwner, firmware: @escaping () -> [UInt8]?,
          writeLimit: ((Int, Int) -> Int)? = nil, abiObserver: ((String, UInt32) -> Void)? = nil,
-         afterDrain: ((() -> Void) -> Void)? = nil) {
+         afterDrain: ((() -> Void) -> Void)? = nil, beforePreparationWait: (() -> Void)? = nil) {
         self.fd = testFD
         stream = ControlV3Stream(fd: testFD)
         stream.testWriteLimit = writeLimit
         testABIObserver = abiObserver
         testAfterDrain = afterDrain
+        testBeforePreparationWait = beforePreparationWait
         self.tools = tools
         loadFirmware = firmware
         do { lock = try BundleLock.acquire(bundlePath: bundle) }
@@ -416,6 +418,9 @@ final class ControlV3Host {
                 PreparedToolsMediaOwner.release(current.ready); preparation = nil
             } else {
                 current.cancelled = true; preparation = current
+                #if DEBUG
+                testBeforePreparationWait?()
+                #endif
                 do { try collectPreparation(wait: true) } catch { return false }
                 if exitAfterDrain != nil { return false }
             }

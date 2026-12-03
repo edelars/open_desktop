@@ -99,8 +99,14 @@ final class ControlV3StartFenceTests: XCTestCase {
                 XCTAssertEqual(quantum.wait(timeout: .now() + 10), .success)
                 send(try ControlV3.Message.stop(operation: 0, config: 1).frame(requestID: 3))
                 XCTAssertEqual(stopCalled.wait(timeout: .now() + 10), .success)
+                lock.lock()
+                XCTAssertEqual(events.map { $0.0 }, ["quantum", "stop"])
+                lock.unlock()
                 allowQuantum.signal()
                 guard case .ack = try receive() else { return XCTFail("STOP ACK") }
+                lock.lock()
+                XCTAssertEqual(events.map { $0.0 }, ["quantum", "stop", "destroy"])
+                lock.unlock()
             } else if scenario == "stop" {
                 guard case .ack = try receive(), case .ack = try receive() else { return XCTFail("START/STOP ACK") }
             }

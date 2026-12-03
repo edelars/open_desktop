@@ -18,7 +18,20 @@ final class ControlV3ToolsTransferTests: XCTestCase {
         ]
         for (error, expected) in cases { XCTAssertEqual(ControlV3Host.preparationFailureCode(error), expected) }
     }
-    func testReadyTransfersRealTokenAndStartReplayKeepsGeneration() throws {
+    func testReadyTransfersRealTokenAndStartReplayKeepsGeneration() throws { try readyScenario("transfer") }
+    func testReadyCancelReleasesRealToken() throws { try readyScenario("cancel") }
+    func testReadyEOFReleasesRealToken() throws { try readyScenario("eof") }
+    func testAllowedStartRefusalConsumesRealToken() throws { try readyScenario("refusal") }
+    func testSafeCreateRefusalReleasesRealToken() throws { try readyScenario("createRefusal") }
+    func testCancelReleasesLateRealToken() throws { try readyScenario("lateCancel") }
+    func testStopReleasesLateRealToken() throws { try readyScenario("lateStop") }
+    func testEOFReleasesLateRealToken() throws { try readyScenario("lateEOF") }
+    func testStopAfterLateSafeCaptureError() throws { try readyScenario("lateStopSafe") }
+    func testStopAfterLateFatalCaptureError() throws { try readyScenario("lateStopFatal") }
+    func testEOFAfterLateSafeCaptureError() throws { try readyScenario("lateEOFSafe") }
+    func testEOFAfterLateFatalCaptureError() throws { try readyScenario("lateEOFFatal") }
+
+    private func readyScenario(_ scenario: String) throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
@@ -40,7 +53,15 @@ final class ControlV3ToolsTransferTests: XCTestCase {
         XCTAssertEqual(metadataBytes.count, MemoryLayout.size(ofValue: metadata))
         _ = withUnsafeMutableBytes(of: &metadata) { metadataBytes.copyBytes(to: $0) }
         var captured: UInt64 = 0
+        let entered = DispatchSemaphore(value: 0), unblock = DispatchSemaphore(value: 0)
+        let cleanupWaiting = DispatchSemaphore(value: 0)
+        let allowQuantumResult = DispatchSemaphore(value: 0), stopCalled = DispatchSemaphore(value: 0)
+        defer { unblock.signal(); allowQuantumResult.signal() }
         let owner = PreparedToolsMediaOwner(testCapture: { _ in
+            if scenario.hasSuffix("Safe") || scenario.hasSuffix("Fatal") {
+                entered.signal(); unblock.wait()
+                throw PreparedToolsMediaOwner.Failure.prepare(scenario.hasSuffix("Fatal") ? 9 : 2)
+            }
             let fd = open(temp.appendingPathComponent("tools.raw").path, O_RDONLY)
             guard fd >= 0 else { throw NSError(domain: "fixture", code: 1) }
             defer { close(fd) }
@@ -48,6 +69,7 @@ final class ControlV3ToolsTransferTests: XCTestCase {
             let status = od_tools_media_prepare_v1(fd, &metadata, &token)
             guard status == 0 else { throw NSError(domain: "fixture", code: Int(status)) }
             captured = token
+            if scenario.hasPrefix("late") { entered.signal(); unblock.wait() }
             return token
         })
         var fds: [Int32] = [0, 0]
@@ -55,9 +77,12 @@ final class ControlV3ToolsTransferTests: XCTestCase {
         defer { close(fds[0]); close(fds[1]) }
         var timeout = timeval(tv_sec: 20, tv_usec: 0)
         setsockopt(fds[1], SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
-        let host = ControlV3Host(testFD: fds[0], bundle: bundle.path, tools: owner, firmware: { firmware })
+        let host = ControlV3Host(testFD: fds[0], bundle: bundle.path, tools: owner, firmware: { scenario == "createRefusal" ? [UInt8](repeating: 0, count: firmware.count) : firmware }, abiObserver: { name, _ in
+            if scenario == "transfer" && name == "quantum" { allowQuantumResult.wait() }
+            if scenario == "transfer" && name == "stop" { stopCalled.signal() }
+        }, beforePreparationWait: { cleanupWaiting.signal() })
         let finished = expectation(description: "host stopped")
-        DispatchQueue.global().async { XCTAssertEqual(host.serve(), 0); finished.fulfill() }
+        DispatchQueue.global().async { XCTAssertEqual(host.serve(), scenario == "eof" || scenario.hasPrefix("lateEOF") || scenario.hasSuffix("Fatal") ? 6 : 0); finished.fulfill() }
         func send(_ frames: [ControlV3.Frame]) throws {
             let bytes = frames.flatMap { $0.encoded() }
             XCTAssertEqual(bytes.withUnsafeBytes { Darwin.send(fds[1], $0.baseAddress, $0.count, 0) }, bytes.count)
@@ -81,24 +106,92 @@ final class ControlV3ToolsTransferTests: XCTestCase {
         try send([ControlV3.Message.configure(ControlV2Configure(machineProfile: 64, memoryMiB: 256), rtc: 0).frame(requestID: 1)])
         guard case .ack = try receive() else { return XCTFail("CONFIGURE") }
         try send([ControlV3.Message.prepare(config: 1, release: Array("1.0".utf8)).frame(requestID: 2)])
-        guard case .ack(_, _, _, _, 1) = try receive(), case .toolsStatus(_, 1, 2, 1, 0) = try receive(),
-              case .toolsStatus(_, 1, 2, 3, 0) = try receive() else { return XCTFail("PREPARE") }
-        let start = try ControlV3.Message.start(operation: 0, config: 1, preparation: 1).frame(requestID: 3)
-        try send([start, start, ControlV3.Message.stop(operation: 0, config: 1).frame(requestID: 4)])
-        guard case .ack(_, 0, _, _, 1) = try receive(), case .ack(_, 1, _, _, 1) = try receive(),
-              case .ack = try receive() else { return XCTFail("START/STOP") }
+        guard case .ack(_, _, _, _, 1) = try receive(), case .toolsStatus(_, 1, 2, 1, 0) = try receive() else { return XCTFail("PREPARE") }
+        if scenario.hasPrefix("lateStop") || scenario.hasPrefix("lateEOF") {
+            XCTAssertEqual(entered.wait(timeout: .now() + 5), .success)
+            if scenario.hasPrefix("lateStop") {
+                try send([ControlV3.Message.stop(operation: 0, config: 1).frame(requestID: 3)])
+            } else {
+                XCTAssertEqual(shutdown(fds[1], SHUT_WR), 0)
+            }
+            XCTAssertEqual(cleanupWaiting.wait(timeout: .now() + 5), .success)
+            unblock.signal()
+            if scenario.hasPrefix("lateStop") {
+                if scenario.hasSuffix("Fatal") {
+                    guard case .error(30, 0, 2, _, _, _, _) = try receive() else { return XCTFail("fatal cleanup") }
+                } else {
+                    guard case .toolsStatus(_, 1, 2, 5, 0) = try receive(), case .ack = try receive() else { return XCTFail("STOP cleanup") }
+                }
+            }
+            wait(for: [finished], timeout: 20)
+            if scenario.hasSuffix("Safe") || scenario.hasSuffix("Fatal") {
+                XCTAssertEqual(captured, 0)
+            } else {
+                XCTAssertNotEqual(captured, 0)
+                XCTAssertEqual(od_tools_media_release_v1(captured), 10)
+            }
+            return
+        }
+        if scenario == "lateCancel" {
+            XCTAssertEqual(entered.wait(timeout: .now() + 5), .success)
+            try send([ControlV3.Message.cancel(config: 1, preparation: 1, request: 2).frame(requestID: 3)])
+            guard case .ack = try receive(), case .toolsStatus(_, 1, 2, 2, 0) = try receive() else { unblock.signal(); return XCTFail("CANCEL") }
+            unblock.signal()
+            guard case .toolsStatus(_, 1, 2, 5, 0) = try receive() else { return XCTFail("late cancellation") }
+            XCTAssertNotEqual(captured, 0)
+            XCTAssertEqual(od_tools_media_release_v1(captured), 10)
+            try send([ControlV3.Message.stop(operation: 0, config: 1).frame(requestID: 4)])
+            guard case .ack = try receive() else { return XCTFail("STOP") }
+            wait(for: [finished], timeout: 20)
+            return
+        }
+        guard case .toolsStatus(_, 1, 2, 3, 0) = try receive() else { return XCTFail("READY") }
+        // Invalid generation must leave the ready token available for the next request.
+        try send([ControlV3.Message.start(operation: 0, config: 1, preparation: 2).frame(requestID: 3)])
+        guard case .error(14, _, _, _, _, _, _) = try receive() else { return XCTFail("wrong generation") }
+        XCTAssertNotEqual(captured, 0)
+        if scenario == "eof" {
+            XCTAssertEqual(shutdown(fds[1], SHUT_WR), 0)
+        } else if scenario == "cancel" {
+            try send([ControlV3.Message.cancel(config: 1, preparation: 1, request: 2).frame(requestID: 4)])
+            guard case .ack = try receive() else { return XCTFail("CANCEL") }
+            XCTAssertEqual(od_tools_media_release_v1(captured), 10)
+            try send([ControlV3.Message.stop(operation: 0, config: 1).frame(requestID: 5)])
+            guard case .ack = try receive() else { return XCTFail("STOP") }
+        } else if scenario == "refusal" || scenario == "createRefusal" {
+            let operation: UInt64 = scenario == "refusal" ? 1 : 0
+            try send([ControlV3.Message.start(operation: operation, config: 1, preparation: 1).frame(requestID: 4)])
+            let expected: UInt32 = scenario == "refusal" ? 9 : 21
+            guard case let .error(code, _, _, _, _, _, _) = try receive(), code == expected else { return XCTFail("START refusal") }
+            XCTAssertEqual(od_tools_media_release_v1(captured), 10)
+            try send([ControlV3.Message.stop(operation: 0, config: 1).frame(requestID: 5)])
+            guard case .ack = try receive() else { return XCTFail("STOP") }
+        } else {
+            let start = try ControlV3.Message.start(operation: 0, config: 1, preparation: 1).frame(requestID: 4)
+            try send([start, start])
+            guard case .ack(_, 0, _, _, 1) = try receive(), case .ack(_, 1, _, _, 1) = try receive() else { return XCTFail("START") }
+            XCTAssertEqual(od_tools_media_release_v1(captured), 10)
+            try send([ControlV3.Message.stop(operation: 0, config: 1).frame(requestID: 5)])
+            XCTAssertEqual(stopCalled.wait(timeout: .now() + 10), .success)
+            allowQuantumResult.signal()
+            guard case .ack = try receive() else { return XCTFail("STOP") }
+        }
         wait(for: [finished], timeout: 20)
         XCTAssertNotEqual(captured, 0)
         XCTAssertEqual(od_tools_media_release_v1(captured), 10)
     }
-    func testCancelDoesNotHideFatalCaptureError() throws {
+    func testCancelDoesNotHideFatalCaptureError() throws { try cancelFailure(fatal: true) }
+    func testCancelSuppressesSafeCaptureError() throws { try cancelFailure(fatal: false) }
+
+    private func cancelFailure(fatal: Bool) throws {
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: temp) }
         let entered = DispatchSemaphore(value: 0), unblock = DispatchSemaphore(value: 0)
+        defer { unblock.signal() }
         let owner = PreparedToolsMediaOwner(testCapture: { _ in
             entered.signal(); unblock.wait()
-            throw PreparedToolsMediaOwner.Failure.prepare(9)
+            throw PreparedToolsMediaOwner.Failure.prepare(fatal ? 9 : 2)
         })
         var fds: [Int32] = [0, 0]
         XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
@@ -107,7 +200,7 @@ final class ControlV3ToolsTransferTests: XCTestCase {
         setsockopt(fds[1], SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         let host = ControlV3Host(testFD: fds[0], bundle: temp.path, tools: owner, firmware: { nil })
         let finished = expectation(description: "host failed")
-        DispatchQueue.global().async { XCTAssertEqual(host.serve(), 6); finished.fulfill() }
+        DispatchQueue.global().async { XCTAssertEqual(host.serve(), fatal ? 6 : 0); finished.fulfill() }
         func send(_ frames: [ControlV3.Frame]) {
             let bytes = frames.flatMap { $0.encoded() }
             XCTAssertEqual(bytes.withUnsafeBytes { Darwin.send(fds[1], $0.baseAddress, $0.count, 0) }, bytes.count)
@@ -137,7 +230,13 @@ final class ControlV3ToolsTransferTests: XCTestCase {
         guard case .ack(_, 0, _, _, 1) = try receive(),
               case .toolsStatus(1, 1, 2, 2, 0) = try receive() else { return XCTFail("CANCEL") }
         unblock.signal()
-        guard case .error(30, 0, 2, _, _, _, _) = try receive() else { return XCTFail("expected host failure") }
+        if fatal {
+            guard case .error(30, 0, 2, _, _, _, _) = try receive() else { return XCTFail("expected host failure") }
+        } else {
+            guard case .toolsStatus(1, 1, 2, 5, 0) = try receive() else { return XCTFail("expected cancellation") }
+            send([try ControlV3.Message.stop(operation: 0, config: 1).frame(requestID: 4)])
+            guard case .ack = try receive() else { return XCTFail("STOP") }
+        }
         wait(for: [finished], timeout: 10)
     }
 
