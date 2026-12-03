@@ -11374,7 +11374,10 @@ mod tests {
         stopped.stop_handle().request();
         assert!(matches!(
             stopped.run_quantum(100),
-            crate::FirmwareUnifiedQuantum::HostStopped { retired: 0 }
+            crate::FirmwareUnifiedQuantum::HostStopped {
+                retired: 0,
+                virtual_ns: 0
+            }
         ));
         assert_eq!(stopped.board().state().rip, entry);
         assert!(matches!(

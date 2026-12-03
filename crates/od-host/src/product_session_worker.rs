@@ -78,7 +78,10 @@ impl Worker {
             }
             Err(_) => {
                 thread.join().expect("product worker panicked during setup");
-                Err(CreateError::Worker)
+                // An owner that vanished without reporting setup violates the commit
+                // protocol. It may already own an attached snapshot, so this must not
+                // be returned as a recoverable refusal to the caller.
+                panic!("product worker exited without reporting setup");
             }
         }
     }
@@ -162,9 +165,11 @@ fn owner(
             return;
         }
     }
-    if ready.send(Ok(executor.stop_handle())).is_err() {
-        return;
-    }
+    // Attachment has committed. Losing the receiver at this point cannot be
+    // reported as a safe refusal because the original media token is consumed.
+    ready
+        .send(Ok(executor.stop_handle()))
+        .expect("product worker lost its creator after media commit");
     while let Ok(command) = commands.recv() {
         match command {
             Command::Run(budget, reply) => {
@@ -222,10 +227,24 @@ pub(crate) mod tests {
         ));
         drop(worker);
         let worker = Worker::create(image(), 128 * 1024 * 1024, 0, None).unwrap();
+        assert!(matches!(worker.run(1), Ok(FirmwareUnifiedQuantum::Run(_))));
         worker.request_stop();
         assert!(matches!(
             worker.run(1),
-            Ok(FirmwareUnifiedQuantum::HostStopped { retired: 0 })
+            Ok(FirmwareUnifiedQuantum::HostStopped {
+                retired: 0,
+                virtual_ns: 1
+            })
+        ));
+        drop(worker);
+        let worker = Worker::create(image(), 128 * 1024 * 1024, 0, None).unwrap();
+        worker.request_stop();
+        assert!(matches!(
+            worker.run(1),
+            Ok(FirmwareUnifiedQuantum::HostStopped {
+                retired: 0,
+                virtual_ns: 0
+            })
         ));
     }
 }

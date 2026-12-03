@@ -2180,6 +2180,7 @@ pub enum FirmwareUnifiedQuantum {
     Run(crate::FirmwareRunReport),
     HostStopped {
         retired: u64,
+        virtual_ns: u64,
     },
     Failed {
         error: crate::FirmwareBoardError,
@@ -2240,7 +2241,10 @@ impl FirmwareUnifiedExecutor {
         }
         if self.stop.load(std::sync::atomic::Ordering::Acquire) {
             self.terminal = true;
-            return FirmwareUnifiedQuantum::HostStopped { retired: 0 };
+            return FirmwareUnifiedQuantum::HostStopped {
+                retired: 0,
+                virtual_ns: self.board.clock().now_ns(),
+            };
         }
         let set = self
             .profile
@@ -2265,6 +2269,7 @@ impl FirmwareUnifiedExecutor {
                     self.terminal = true;
                     FirmwareUnifiedQuantum::HostStopped {
                         retired: report.run.retired,
+                        virtual_ns: report.run.virtual_ns,
                     }
                 } else {
                     self.terminal =
