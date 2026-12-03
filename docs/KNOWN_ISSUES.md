@@ -48,6 +48,8 @@
 <a id="issue-731-s11-27-clipboard-pipe-deadline"></a>
 ### ISSUE-731 — S11-27: локальный clipboard deadline не гарантирован
 
+- **Offline UI quarantine:** lease предотвращает reconnect до возврата старой clipboard операции; stale результат не публикуется. SET, допущенный до detach, может вызвать Win32 или изменить clipboard после detach, физический срок возврата не доказан. Проверки и ограничения — [отчёт](reports/STAGE_11_REPORT.md#s11-27-offline-clipboard-ui-quarantine).
+
 - **Дата обнаружения:** 2026-12-02, независимое Sol/high review Win32 named-pipe server transport.
 - **Компонент:** `guest/windows/agent/src/win32_clipboard_pipe_server.cpp`, `win32_clipboard_pipe_client.cpp`, `clipboard_bridge_main.cpp` и будущая интеграция службы; локальный контракт [WINDOWS_AGENT_CLIPBOARD_PIPE_V1](../protocols/guest/WINDOWS_AGENT_CLIPBOARD_PIPE_V1.md).
 - **Статус:** открыта. Архитектура ограниченного quarantine выбрана в [ADR-0028](decisions/ADR-0028-windows-clipboard-cancellation.md); оба endpoint реализованы и прошли offline source review/cross-link; общий slot прошёл native fake-completion test с ASan/UBSan. Bridge SET теперь имеет один срок от принятия до ACK; portable fake-clock тест и повторное Sol/high review после исправления порядка detach/close прошли. Явная test-only сборка службы подключает порт по deployment marker, обычная сборка оставляет capability выключенной. Native fault-injection реальных context/read-ahead/slot проверяет владение для обеих сторон; Native public endpoint fault injection проверяет ограничение запрошенного ожидания, карантин и фиксированные PID/status mismatch; UI stop, реальный SCM/session, Windows runtime и строгий deadline ещё не проверены.

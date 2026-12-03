@@ -38,3 +38,10 @@ The unchanged server and client context definitions are shared in a private head
 - [Windows I/O cancellation considerations](https://learn.microsoft.com/en-us/windows/win32/fileio/canceling-pending-i-o-operations)
 - [Overlapped named-pipe operations](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-server-using-overlapped-i-o)
 - [Service status lifecycle](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-setservicestatus)
+
+
+## Offline UI-operation quarantine (2026-12-03)
+
+The interactive bridge holds one shared-lock-protected UI lease for every synchronous clipboard read, write and snapshot; callbacks re-entering while held are declined. Detach invalidates the protocol immediately without clearing the lease. The existing pipe worker polls admission in stop-aware 25 ms waits and does not connect while the lease remains held. Once the call returns its old epoch result, ACK and notification are discarded, the lease is released, and a newly established session requests its own snapshot. No shared lock is held across a clipboard API call. A SET admitted before detach may enter or complete the clipboard call after detach and still mutate the clipboard: its physical outcome is indeterminate, and no two-second physical stop is claimed.
+
+The portable fake clipboard exercises the production UI dispatcher and admission predicate, including reentrant callbacks, detach during notification read, SET and snapshot, success and failure, stale result rejection, fresh snapshot, queued SET expiry and stop observation while held. It does not execute the actual Windows message loop or prove timing/cancellation of Win32 APIs. See ISSUE-731; Windows verification remains deferred.

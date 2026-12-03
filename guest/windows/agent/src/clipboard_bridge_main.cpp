@@ -1,5 +1,6 @@
 #include "clipboard_pipe_v1.hpp"
 #include "clipboard_bridge_state.hpp"
+#include "clipboard_bridge_ui.hpp"
 #include "win32_clipboard.h"
 #include "win32_clipboard_pipe_client.h"
 
@@ -29,6 +30,7 @@ struct Shared {
     HANDLE wake = nullptr;
     DWORD ui_thread = 0;
     bool active = false;
+    bool ui_busy = false;
     std::uint64_t epoch = 0;
     std::uint64_t change_revision = 0;
     bool snapshot = false;
@@ -43,90 +45,15 @@ struct Lock {
     Shared& shared_;
 };
 
-struct Ui {
-    explicit Ui(Shared& state) : shared(state) {}
-    Shared& shared;
-    open_desktop::Win32Clipboard clipboard;
-    bool echo = false;
-    std::uint64_t echo_epoch = 0;
-    std::string echo_text;
+struct UiPlatform {
+    static std::uint64_t now() { return GetTickCount64(); }
+    static bool stopped(Shared& shared) { return WaitForSingleObject(shared.stop, 0) != WAIT_TIMEOUT; }
+    static void wake(Shared& shared) { SetEvent(shared.wake); }
+};
 
-    void change() {
-        std::uint64_t epoch;
-        {
-            Lock lock(shared);
-            if (!shared.active) return;
-            epoch = shared.epoch;
-        }
-        std::string text;
-        if (clipboard.read(text) != open_desktop::Win32Clipboard::Result::ok) return;
-        Lock lock(shared);
-        if (!shared.active || shared.epoch != epoch) return;
-        if (echo && echo_epoch == epoch && text == echo_text) return;
-        echo = false;
-        echo_text.clear();
-        shared.latest = std::move(text);
-        shared.changed = true;
-        ++shared.change_revision;
-        SetEvent(shared.wake);
-    }
+struct Ui : clipboard_bridge::Ui<Shared, Lock, open_desktop::Win32Clipboard, UiPlatform> {
+    explicit Ui(Shared& state) : clipboard_bridge::Ui<Shared, Lock, open_desktop::Win32Clipboard, UiPlatform>(state) {}
     static void callback(void* context) { static_cast<Ui*>(context)->change(); }
-
-    void work() {
-        std::uint64_t epoch;
-        clipboard_bridge::Token token{};
-        std::string set_text;
-        {
-            Lock lock(shared);
-            if (!shared.active) return;
-            epoch = shared.epoch;
-            shared.set.begin(GetTickCount64(), token, set_text);
-        }
-        if (token.seq) {
-            {
-                Lock lock(shared);
-                if (!shared.active || shared.epoch != epoch ||
-                    !shared.set.can_write(GetTickCount64(), token) ||
-                    WaitForSingleObject(shared.stop, 0) != WAIT_TIMEOUT) return;
-            }
-            const auto result = clipboard.write(set_text);
-            Lock lock(shared);
-            if (!shared.active || shared.epoch != epoch) return;
-            const std::uint16_t status = result == open_desktop::Win32Clipboard::Result::ok ? 0 :
-                result == open_desktop::Win32Clipboard::Result::too_large ? 2 :
-                result == open_desktop::Win32Clipboard::Result::invalid_text ? 3 : 4;
-            if (!shared.set.finish(GetTickCount64(), token, status)) return;
-            if (status == 0) {
-                shared.changed = false;
-                shared.latest.clear();
-                ++shared.change_revision;
-                echo = true;
-                echo_epoch = epoch;
-                echo_text = std::move(set_text);
-            }
-            SetEvent(shared.wake);
-        }
-        std::uint64_t revision;
-        {
-            Lock lock(shared);
-            if (!shared.active || shared.epoch != epoch || !shared.snapshot) return;
-            revision = shared.change_revision;
-        }
-        {
-            std::string text;
-            if (clipboard.read(text) == open_desktop::Win32Clipboard::Result::ok) {
-                Lock lock(shared);
-                if (!shared.active || shared.epoch != epoch || !shared.snapshot) return;
-                shared.snapshot = false;
-                if (shared.change_revision == revision) {
-                    shared.latest = std::move(text);
-                    shared.changed = true;
-                    ++shared.change_revision;
-                    SetEvent(shared.wake);
-                }
-            }
-        }
-    }
 };
 
 bool post_ui(Shared& shared) { return PostThreadMessageW(shared.ui_thread, work_message, 0, 0) != FALSE; }
@@ -254,6 +181,10 @@ DWORD WINAPI pipe_worker(void* context) {
     auto& shared = *static_cast<Shared*>(context);
     Client client;
     while (WaitForSingleObject(shared.stop, 0) == WAIT_TIMEOUT) {
+        if (!clipboard_bridge::reconnect_admitted<Shared, Lock>(shared)) {
+            if (WaitForSingleObject(shared.stop, poll_interval) != WAIT_TIMEOUT) break;
+            continue;
+        }
         if (client.connect(shared.stop, io_timeout).status == Client::Status::ok)
             run_session(shared, client);
         reset(shared);
