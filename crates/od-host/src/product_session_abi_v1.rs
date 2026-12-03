@@ -176,6 +176,15 @@ mod tests {
     use super::*;
     use crate::product_session_worker::tests::{RunGate, image};
     use std::sync::atomic::Ordering;
+
+    fn result_bytes(result: &ResultV1) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        bytes[..4].copy_from_slice(&result.struct_size.to_ne_bytes());
+        bytes[4..8].copy_from_slice(&result.outcome.to_ne_bytes());
+        bytes[8..16].copy_from_slice(&result.instructions_retired.to_ne_bytes());
+        bytes[16..].copy_from_slice(&result.virtual_ns.to_ne_bytes());
+        bytes
+    }
     #[test]
     fn public_session_lifecycle_and_refusals() {
         assert_eq!(size_of::<Config>(), 40);
@@ -225,11 +234,20 @@ mod tests {
                 instructions_retired: 88,
                 virtual_ns: 99,
             };
-            assert_eq!(od_product_session_run_quantum_v1(id, 0, &mut q), 1);
-            assert_eq!(
-                (q.outcome, q.instructions_retired, q.virtual_ns),
-                (77, 88, 99)
-            );
+            let before = result_bytes(&q);
+            for budget in [0, 65537] {
+                assert_eq!(od_product_session_run_quantum_v1(id, budget, &mut q), 1);
+                assert_eq!(result_bytes(&q), before);
+            }
+            for invalid in [0, u64::MAX] {
+                assert_eq!(od_product_session_run_quantum_v1(invalid, 1, &mut q), 3);
+                assert_eq!(result_bytes(&q), before);
+            }
+            q.struct_size = 23;
+            let wrong_size = result_bytes(&q);
+            assert_eq!(od_product_session_run_quantum_v1(id, 1, &mut q), 1);
+            assert_eq!(result_bytes(&q), wrong_size);
+            q.struct_size = 24;
             assert_eq!(od_product_session_run_quantum_v1(id, 1, &mut q), 0);
             assert_eq!((q.outcome, q.instructions_retired), (1, 1));
             assert_eq!(od_product_session_run_quantum_v1(id, 1, &mut q), 0);
@@ -243,6 +261,9 @@ mod tests {
             );
             assert_eq!(od_product_session_destroy_v1(id), 0);
             assert_eq!(od_product_session_destroy_v1(id), 3);
+            let before = result_bytes(&q);
+            assert_eq!(od_product_session_run_quantum_v1(id, 1, &mut q), 3);
+            assert_eq!(result_bytes(&q), before);
             assert_eq!(
                 od_product_session_create_v1(
                     &config,
@@ -281,7 +302,9 @@ mod tests {
             });
             gate.wait();
             assert_eq!(od_product_session_request_stop_v1(id), 0);
+            let before = result_bytes(&q);
             assert_eq!(od_product_session_run_quantum_v1(id, 1, &mut q), 4);
+            assert_eq!(result_bytes(&q), before);
             assert_eq!(od_product_session_destroy_v1(id), 4);
             gate.release();
             let (status, result) = handle.join().unwrap();
