@@ -106,6 +106,10 @@ def main():
         catalog_path = resource / "catalog.json"
         catalog_path.write_bytes(data)
         shutil.copyfile(image, resource / "tools.raw")
+        mismatched_resource = resource.parent / "2.0"
+        mismatched_resource.mkdir()
+        (mismatched_resource / "catalog.json").write_bytes(data)
+        shutil.copyfile(image, mismatched_resource / "tools.raw")
         other_resource = contents / "Resources" / "unrelated.txt"
         other_resource.write_text("original")
         with (contents / "Info.plist").open("wb") as output:
@@ -118,10 +122,8 @@ def main():
         # Change only visibility in a temporary copy: release products have no
         # policy injection API, regardless of compiler flags.
         source = (ROOT / "apps/vmhost/Sources/ToolsBundleVerifier.swift").read_text()
-        assert source.count("private enum ToolsBundleVerifier {") == 1
-        assert source.count("private static func verify(helperRequirement:") == 1
-        source = source.replace("private enum ToolsBundleVerifier {", "enum ToolsBundleVerifier {")
-        source = source.replace("private static func verify(helperRequirement:", "static func verify(helperRequirement:")
+        assert source.count("private static func verify(release: String, helperRequirement:") == 1
+        source = source.replace("private static func verify(release: String, helperRequirement:", "static func verify(release: String, helperRequirement:")
         # Hooks exist only in the temporary test copy, never in product source.
         source += '''
 private func fixturePause(_ marker: UInt8) {
@@ -179,6 +181,8 @@ private func fixturePause(_ marker: UInt8) {
         result = run(helper)
         assert result.stdout.strip() == "verified 1.0", result.stdout
         print("PASS: real helper, loaded pin, catalog and ad-hoc requirements")
+        run(helper, "wrong-release", expect=1, error="rejected: releaseUnavailable")
+        run(helper, "missing-release", expect=1, error="rejected: releaseUnavailable")
         run(helper, "wrong-helper", expect=1, error="rejected: security(")
         run(helper, "wrong-app", expect=1, error="rejected: security(")
         print("PASS: wrong helper and app requirements rejected")
@@ -219,15 +223,12 @@ private func fixturePause(_ marker: UInt8) {
         raw_path.write_bytes(image_bytes)
         (module / "pin.h").write_text('#include "' + str(ROOT / "apps/vmhost/Sources/ODHostABI/include/VMHostABI.h") + '"\n')
         owner_source = (ROOT / "apps/vmhost/Sources/PreparedToolsMediaOwner.swift").read_text()
-        assert owner_source.count("try ToolsCatalogTrust.production()") == 1
-        owner_source = owner_source.replace("try ToolsCatalogTrust.production()", "try fixtureCandidate()")
-        assert owner_source.count("            box.sync {") == 1
-        owner_source = owner_source.replace("            box.sync {", "            fixturePauseOwner()\n            box.sync {")
+        assert owner_source.count("try ToolsCatalogTrust.production(release: releaseSelector)") == 1
+        owner_source = owner_source.replace("try ToolsCatalogTrust.production(release: releaseSelector)", "try fixtureCandidate(release: releaseSelector)")
         owner_copy = root / "PreparedToolsMediaOwner.swift"
         owner_copy.write_text(owner_source)
         verifier = (ROOT / "apps/vmhost/Sources/ToolsBundleVerifier.swift").read_text()
-        verifier = verifier.replace("private enum ToolsBundleVerifier {", "enum ToolsBundleVerifier {")
-        verifier = verifier.replace("private static func verify(helperRequirement:", "static func verify(helperRequirement:")
+        verifier = verifier.replace("private static func verify(release: String, helperRequirement:", "static func verify(release: String, helperRequirement:")
         fixture_source.write_text(verifier)
         run("xcrun", "swiftc", "-num-threads", "1", "-I", module,
             ROOT / "apps/vmhost/Sources/ToolsCatalog.swift", fixture_source, owner_copy,

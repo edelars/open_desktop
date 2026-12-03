@@ -9,6 +9,8 @@ struct ToolsTrustFixture {
         let appID = wrongApp ? "wrong.app" : "org.opendesktop.fixture.app"
         do {
             let value = try ToolsBundleVerifier.verify(
+                release: CommandLine.arguments.contains("wrong-release") ? "2.0" :
+                    (CommandLine.arguments.contains("missing-release") ? "3.0" : "1.0"),
                 helperRequirement: "identifier \"\(helperID)\"",
                 appRequirement: CommandLine.arguments.contains("no-static") ? nil : "identifier \"\(appID)\"")
             print("verified \(value.catalog.release)")

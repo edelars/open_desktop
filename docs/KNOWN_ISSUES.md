@@ -16,7 +16,7 @@
 
 - **Дата и компонент:** 2026-12-02, `tools/build/test_tools_trust_fixture.py`, `tools/build/tools_media_owner_fixture.swift`.
 - **Основание и последствия:** fixture ищет прежние сигнатуры приватного verifier и асинхронного owner; текущий owner использует `prepare(release:)`, поэтому эта fixture не подтверждает действующую реализацию. Обнаружено при проверке зависимостей этого среза; end-to-end fixture не запускалась.
-- **Статус:** открыта. Обновить fixture под актуальные private interfaces без production trust override и повторить её host-only проверки; до этого опираться на целевые XCTest из [отчёта](reports/STAGE_11_REPORT.md#s11-27-control-v3-tools-route).
+- **Статус:** исправлена: process fixture обновлена к текущим selector и owner, повторные host-only проверки прошли. Production trust не изменён; детали и ограничения — в [отчёте](reports/STAGE_11_REPORT.md#s11-27-trust-owner-fixture).
 
 
 <a id="issue-734-s11-27-windows-installer-retry"></a>
