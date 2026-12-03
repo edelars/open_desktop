@@ -1178,6 +1178,10 @@ Process fixture обновлена под `verify(release:)` и текущий o
 
 ### S11-27: host-only изоляция NVMe
 
+Дополнительная host-only проверка `tools_pci_board_has_one_firmware_nvme_and_independent_extra_controller` сравнивает единственную 48-байтовую NVMe-запись handoff платы с tools с записью аналогичной платы только с primary: они совпадают побайтно. Отдельно проверены PRESENT, PCI BAR primary и его длина, IRQ flags и слот 4; ни одна device-запись не указывает BAR tools, а NVMe-запись не указывает слот 8. Существующие проверки PCI-функций обоих слотов и MMIO-региона tools без владельца сохранены. Проверяется host-сформированный handoff, без исполнения ROM; отсутствие firmware storage handles и boot targets для tools-образа с ESP остаётся открытым.
+
+Проверка: `RUSTFLAGS='-Ccodegen-units=1' cargo test -p od-machine --lib tools_pci_board_has_one_firmware_nvme_and_independent_extra_controller --offline -j1 -- --test-threads=1` — PASS 1/1; `cargo fmt --all -- --check` и `RUSTFLAGS='-Ccodegen-units=1' cargo check -p od-machine --all-targets --offline -j1` — PASS. Независимое Sol/high ревью — PASS без P1/P2/P3.
+
 Тест `tools_pci_io_keeps_primary_writable_and_tools_sealed` собирает production tools PCI board и загружает синтетический HLT-образ только для создания платы и RAM, без исполнения firmware или quantum. Через ECAM включены MSE/BME слотов 4 и 8; раздельные admin и I/O очереди, MMIO doorbells и DMA проверяют успешную запись primary и отказ tools с кодом Namespace Write Protected `0x20`. Чтения подтверждают данные и соседние секторы обеих backend; отдельные сбросы контроллеров не останавливают другой, данные сохраняются, tools backend остаётся sealed. Тест не проверяет board reset, media tokens, firmware storage handles или boot targets, настоящий UEFI ROM и гостевую ОС. Эти условия остаются в [ISSUE-736](../KNOWN_ISSUES.md#issue-736).
 
 Проверка: `cargo test -p od-machine tools_pci_io_keeps_primary_writable_and_tools_sealed --offline -j 1 -- --test-threads=1` — PASS 1/1; `cargo fmt --all -- --check` и `cargo check -p od-machine --all-targets --offline -j 1` — PASS. Независимое Sol/high ревью — PASS без P1/P2/P3.

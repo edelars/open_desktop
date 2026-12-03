@@ -7490,6 +7490,10 @@ mod tests {
             1
         );
         let layout = FirmwareLayout::for_config(&config, HANDOFF_MINOR_SECURE_BOOT).unwrap();
+        let mut primary_config = config.clone();
+        primary_config.tools_nvme = None;
+        let primary_layout =
+            FirmwareLayout::for_config(&primary_config, HANDOFF_MINOR_SECURE_BOOT).unwrap();
         let image = test_image(&[0xf4], &[(0x2a, &17u16.to_le_bytes())]);
         let mut board = assemble_board(&config, PciEcam::new(), None, None)
             .unwrap()
@@ -7497,6 +7501,34 @@ mod tests {
             .unwrap();
         let block = &layout.handoff;
         assert!(le_u16(block, 0x0a).unwrap() <= 17);
+        assert!(le_u16(block, 0x0a).unwrap() >= HANDOFF_MINOR_NVME_PCI);
+        let device_count = le_u32(block, 0x40).unwrap() as usize;
+        let primary_block = &primary_layout.handoff;
+        let primary_device_count = le_u32(primary_block, 0x40).unwrap() as usize;
+        let nvme_entries: Vec<_> = (0..device_count)
+            .map(|i| device_entry(block, i))
+            .filter(|entry| le_u32(entry, 0) == Ok(DEVICE_CODE_NVME))
+            .collect();
+        let primary_nvme_entries: Vec<_> = (0..primary_device_count)
+            .map(|i| device_entry(primary_block, i))
+            .filter(|entry| le_u32(entry, 0) == Ok(DEVICE_CODE_NVME))
+            .collect();
+        assert_eq!(nvme_entries.len(), 1);
+        assert_eq!(primary_nvme_entries.len(), 1);
+        let nvme = nvme_entries[0];
+        assert_eq!(nvme, primary_nvme_entries[0]);
+        assert_eq!(le_u32(nvme, 4), Ok(DEVICE_PRESENT));
+        assert_eq!(le_u64(nvme, 8), Ok(NVME_PCI_BAR_BASE));
+        assert_eq!(le_u64(nvme, 16), Ok(NVME_PCI_BAR_BYTES));
+        assert_eq!(le_u32(nvme, 28), Ok(0b11));
+        assert_eq!(le_u64(nvme, 32), Ok(u64::from(NVME_PCI_SLOT)));
+        for i in 0..device_count {
+            let entry = device_entry(block, i);
+            assert_ne!(le_u64(entry, 8), Ok(EXTRA_NVME_BASES[0]));
+            if le_u32(entry, 0) == Ok(DEVICE_CODE_NVME) {
+                assert_ne!(le_u64(entry, 32), Ok(EXTRA_NVME_PCI_SLOTS[0]));
+            }
+        }
         let region_offset = le_u32(block, 0x30).unwrap() as usize;
         let count = le_u32(block, 0x34).unwrap() as usize;
         let tools_region = (0..count)
