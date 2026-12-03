@@ -209,6 +209,7 @@ guest/windows/agent/src
 guest/windows/drivers/display/src
 guest/windows/drivers/devices/src
 guest/windows/tests
+guest/windows/tests/fake_win32
 guest/linux/agent/src
 guest/linux/drivers/src
 guest/linux/tests

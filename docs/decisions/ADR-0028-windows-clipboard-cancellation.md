@@ -24,6 +24,10 @@ The two-second bound is on the caller's logical result and stop path, subject to
 2. Strict MinGW-w64 cross-build and independent code/security review cover both server and bridge client. No broad capability claim follows from compile-only evidence.
 3. In Windows guest, test stop, timeout, disconnect, active-console switch, delayed rendering, service restart, and malformed/zero-length pipe records. The owner deferred these guest checks; until they run, ISSUE-731 and S11-27 acceptance remain open.
 
+## Offline context ownership evidence (2026-12-02)
+
+The unchanged server and client context definitions are shared in a private header. A native macOS test compiles those real contexts, the real read-ahead and quarantine slot with test-only Win32 fakes. For each context it exercises simultaneous pending read and write, delayed completion after successful `CancelIoEx` or `ERROR_NOT_FOUND`, both completion orders, admission refusal until both are terminal, retained buffer access, late successful read disposal and exactly-once closure (server disconnect only). It detects blocking `GetOverlappedResult(TRUE)` in these paths. The test passes with ASan/UBSan. Strict ordinary and `--clipboard-test` MinGW cross-builds pass sequentially. This is context-level fault injection, not a public endpoint timeout, authentication, session, Win32 runtime or guest test; the first verification gate remains open for deadline and endpoint behavior. Independent Sol/high review passed with no open P1/P2/P3 findings.
+
 ## Sources
 
 - [CancelIoEx completion and lifetime requirements](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-cancelioex)
