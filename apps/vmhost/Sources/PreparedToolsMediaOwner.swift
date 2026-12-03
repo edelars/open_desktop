@@ -2,104 +2,67 @@ import Dispatch
 import Foundation
 import ODHostABI
 
-/// Owns the single preparatory ABI token. No token crosses the control protocol.
+/// One bounded capture at a time. The result is collected on the control
+/// thread; waiting never holds the worker's lock or runs on its queue.
 final class PreparedToolsMediaOwner {
     enum Failure: Error {
-        case busy, closed, generationExhausted, cancelled, abiVersion, prepare(UInt32)
+        case busy, releaseUnavailable, abiVersion, prepare(UInt32)
     }
-    private enum Slot {
-        case empty
-        case preparing(UInt64, Bool)
-        case ready(UInt64)
-    }
-    private final class Mailbox {
-        let queue = DispatchQueue(label: "org.opendesktop.tools-media-owner")
-        let key = DispatchSpecificKey<UInt8>()
-        var slot: Slot = .empty
-        var closed = false
-        var nextGeneration: UInt64 = 1
-        init() { queue.setSpecific(key: key, value: 1) }
-        func sync<T>(_ body: () throws -> T) rethrows -> T {
-            if DispatchQueue.getSpecific(key: key) != nil { return try body() }
-            return try queue.sync(execute: body)
-        }
-    }
-    private let mailbox = Mailbox()
+    private let lock = NSLock()
+    private let done = DispatchGroup()
+    private let capture: (String) throws -> UInt64
+    private var pending = false
+    private var result: Result<UInt64, Error>?
 
-    /// Delivery and state transitions share a serial queue. Reentrant calls
-    /// from a completion execute on that queue without deadlocking. Completions
-    /// must not block waiting for another thread that calls this owner.
-    func prepare(completion: @escaping (Result<Void, Error>) -> Void) throws {
-        let box = mailbox
-        let generation = try box.sync { () throws -> UInt64 in
-            guard !box.closed else { throw Failure.closed }
-            guard case .empty = box.slot else { throw Failure.busy }
-            guard box.nextGeneration != 0 else { throw Failure.generationExhausted }
-            let generation = box.nextGeneration
-            box.nextGeneration = generation == UInt64.max ? 0 : generation + 1
-            box.slot = .preparing(generation, false)
-            return generation
-        }
-        DispatchQueue.global(qos: .userInitiated).async {
-            let result = Result { try Self.capture() }
-            box.sync {
-                guard case let .preparing(current, cancelled) = box.slot, current == generation else {
-                    if case let .success(handle) = result { Self.release(handle) }
-                    return
-                }
-                if box.closed || cancelled {
-                    if case let .success(handle) = result { Self.release(handle) }
-                    box.slot = .empty
-                    if !box.closed { completion(.failure(Failure.cancelled)) }
-                    return
-                }
-                switch result {
-                case let .success(handle): box.slot = .ready(handle)
-                case .failure: box.slot = .empty
-                }
-                completion(result.map { _ in () })
-            }
+    init() { capture = Self.capture }
+
+    #if DEBUG
+    // The product route always constructs the production owner above.
+    init(testCapture: @escaping (String) throws -> UInt64) { capture = testCapture }
+    #endif
+
+    func prepare(release: String) throws {
+        lock.lock()
+        guard !pending else { lock.unlock(); throw Failure.busy }
+        pending = true
+        result = nil
+        done.enter()
+        lock.unlock()
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
+            let captured = Result { try capture(release) }
+            lock.lock(); result = captured; lock.unlock()
+            done.leave()
         }
     }
 
-    func cancel() {
-        mailbox.sync {
-            if case let .preparing(generation, _) = mailbox.slot {
-                mailbox.slot = .preparing(generation, true)
-            }
-        }
+    func takeResult() -> Result<UInt64, Error>? {
+        lock.lock(); defer { lock.unlock() }
+        guard result != nil else { return nil }
+        lock.unlock()
+        done.wait()
+        lock.lock()
+        guard let result else { return nil }
+        self.result = nil
+        pending = false
+        return result
     }
 
-    func releaseReady() {
-        mailbox.sync {
-            if case let .ready(handle) = mailbox.slot {
-                Self.release(handle)
-                mailbox.slot = .empty
-            }
-        }
+    func wait() -> Result<UInt64, Error>? {
+        done.wait()
+        return takeResult()
     }
 
-    func close() {
-        mailbox.sync {
-            mailbox.closed = true
-            if case let .ready(handle) = mailbox.slot {
-                Self.release(handle)
-                mailbox.slot = .empty
-            }
-        }
-    }
-    deinit { close() }
-
-    private static func release(_ handle: UInt64) {
+    static func release(_ handle: UInt64) {
         let status = od_tools_media_release_v1(handle)
         precondition(status == vmhost_tools_media_ok_v1(),
                      "prepared tools media ownership invariant violated")
     }
 
-    private static func capture() throws -> UInt64 {
+    private static func capture(_ releaseSelector: String) throws -> UInt64 {
         guard od_tools_media_abi_version() == vmhost_tools_media_abi_version_v1() else { throw Failure.abiVersion }
         let candidate = try ToolsCatalogTrust.production()
         let catalog = candidate.catalog
+        guard catalog.release == releaseSelector else { throw Failure.releaseUnavailable }
         var metadata = od_tools_media_metadata_v1()
         metadata.struct_size = vmhost_tools_media_metadata_size_v1()
         metadata.image_size_bytes = catalog.image.size

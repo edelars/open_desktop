@@ -21,7 +21,19 @@ final class ControlV3Host {
     private var state: UInt32 = 0
     private var high: UInt32 = 0
     private var replies: [(UInt32, ControlV3.Kind, ControlV3.Frame)] = []
-    private var startInFlight: UInt32?
+    private var startInFlight: (id: UInt32, preparation: UInt64)?
+    private struct Preparation {
+        let config: UInt64
+        let generation: UInt64
+        let request: UInt32
+        var cancelled = false
+        var ready: UInt64 = 0
+    }
+    private let tools: PreparedToolsMediaOwner
+    private let loadFirmware: () -> [UInt8]?
+    private var preparation: Preparation?
+    private var nextPreparation: UInt64 = 1
+    private var selected: UInt32 = 1
     private var session: UInt64 = 0
     private var fenced = false
     private var stopping = false
@@ -35,10 +47,25 @@ final class ControlV3Host {
     private init(fd: Int32, bundle: String) {
         self.fd = fd
         stream = ControlV3Stream(fd: fd)
+        tools = PreparedToolsMediaOwner()
+        loadFirmware = Self.firmware
         do { lock = try BundleLock.acquire(bundlePath: bundle) }
         catch let failure as BundleLockFailure { lockFailure = failure }
         catch { lockFailure = .io(0) }
     }
+
+    #if DEBUG
+    // In-process tests only; the command-line route always uses the production initializer.
+    init(testFD: Int32, bundle: String, tools: PreparedToolsMediaOwner, firmware: @escaping () -> [UInt8]?) {
+        self.fd = testFD
+        stream = ControlV3Stream(fd: testFD)
+        self.tools = tools
+        loadFirmware = firmware
+        do { lock = try BundleLock.acquire(bundlePath: bundle) }
+        catch let failure as BundleLockFailure { lockFailure = failure }
+        catch { lockFailure = .io(0) }
+    }
+    #endif
 
     static func run(args: [String]) -> Int32 {
         guard args.count == 5, args.filter({ $0 == "--control-v3" }).count == 1 else { return 2 }
@@ -75,7 +102,7 @@ final class ControlV3Host {
         return a == 0 && b == 0 && local.ss_family == AF_UNIX && peer.ss_family == AF_UNIX
     }
 
-    private func serve() -> Int32 {
+    func serve() -> Int32 {
         var handshake = false
         var result: Int32 = 6
         defer { _ = cleanup(); lock?.release() }
@@ -86,6 +113,8 @@ final class ControlV3Host {
                 input: while true {
                     switch stream.receive() {
                     case .frame(let frame):
+                        if handshake { do { try collectPreparation() } catch { return 6 } }
+                        if exitAfterDrain != nil { break input }
                         if !handshake {
                             guard frame.kind == .hello else { return 4 }
                             do { try hello(frame) } catch { return 6 }
@@ -101,6 +130,7 @@ final class ControlV3Host {
                     }
                 }
             }
+            if exitAfterDrain == nil { do { try collectPreparation() } catch { return 6 } }
             if exitAfterDrain == nil, let (status, outcome) = takeQuantumResult() {
                 if status != 0 || !(1...6).contains(outcome) {
                     state = 2
@@ -133,14 +163,17 @@ final class ControlV3Host {
             try handshakeFailure(code); return
         }
         if profile != 64 { try handshakeFailure(6); return }
-        if required & 1 == 0 || required & ~UInt32(1) != 0 { try handshakeFailure(7); return }
+        if required & 1 == 0 || required & ~UInt32(3) != 0 { try handshakeFailure(7); return }
         if productVersion != 0x10000 || ((required | optional) & 2 != 0 ? mediaVersion != 0x10000 : mediaVersion != 0) {
             try handshakeFailure(8); return
         }
         let caps = od_product_session_abi_capabilities_v1()
         guard od_product_session_abi_version() == 0x10000, caps & 1 != 0, caps <= UInt32.max else { try handshakeFailure(8); return }
-        try stream.enqueue(ControlV3.Message.ready(profile: 64, selected: 1, productVersion: 0x10000,
-            productCaps: UInt32(caps), mediaVersion: 0, toolsAdmission: 0).frame(requestID: 0))
+        let availableTools = caps & 2 != 0 && od_tools_media_abi_version() == 0x10000
+        if required & 2 != 0 && !availableTools { try handshakeFailure(8); return }
+        selected = 1 | (((required | optional) & 2 != 0 && availableTools) ? 2 : 0)
+        try stream.enqueue(ControlV3.Message.ready(profile: 64, selected: selected, productVersion: 0x10000,
+            productCaps: UInt32(caps), mediaVersion: selected & 2 != 0 ? 0x10000 : 0, toolsAdmission: 0).frame(requestID: 0))
     }
 
     private func handshakeFailure(_ code: UInt32) throws {
@@ -152,10 +185,10 @@ final class ControlV3Host {
     private func request(_ frame: ControlV3.Frame) throws {
         let id = frame.requestID
         if id <= high {
-            if id == startInFlight {
+            if id == startInFlight?.id {
                 guard frame.kind == .start else { try refusal(frame, 28, cache: false); return }
                 try stream.enqueue(ControlV3.Message.ack(kind: frame.kind.rawValue, status: 1, state: state,
-                    config: generation, preparation: 0).frame(requestID: id))
+                    config: generation, preparation: startInFlight!.preparation).frame(requestID: id))
                 return
             }
             guard let (_, kind, response) = replies.first(where: { $0.0 == id }) else { try refusal(frame, 29, cache: false); return }
@@ -180,35 +213,76 @@ final class ControlV3Host {
             if let offset = frame.invalidConfigurationOffset { try refusal(frame, 4, aux0: UInt64(offset)); return }
             configured = config; rtc = clock; generation = 1
             try acknowledge(frame)
-        case .prepare, .cancel:
-            try refusal(frame, 7)
+        case let .prepare(config, release):
+            guard selected & 2 != 0 else { try refusal(frame, 7); return }
+            guard configured != nil else { try refusal(frame, 2); return }
+            guard config == generation else { try refusal(frame, 5); return }
+            guard state == 0 else { try refusal(frame, 1); return }
+            guard frame.validReleaseSelector else { try refusal(frame, 11); return }
+            guard preparation == nil else { try refusal(frame, 12); return }
+            guard nextPreparation != 0 else { try refusal(frame, 15); return }
+            let number = nextPreparation
+            nextPreparation = number == UInt64.max ? 0 : number + 1
+            preparation = Preparation(config: config, generation: number, request: id)
+            try tools.prepare(release: String(decoding: release, as: UTF8.self))
+            try acknowledge(frame, preparation: number)
+            try toolsStatus(preparation!, phase: 1)
+        case let .cancel(config, number, request):
+            guard configured != nil else { try refusal(frame, 2); return }
+            guard config == generation else { try refusal(frame, 5); return }
+            guard state == 0 else { try refusal(frame, 1); return }
+            guard var current = preparation, current.config == config, current.generation == number,
+                  current.request == request else { try refusal(frame, 14); return }
+            if current.ready != 0 {
+                PreparedToolsMediaOwner.release(current.ready); preparation = nil
+                try acknowledge(frame, preparation: number)
+            } else {
+                let first = !current.cancelled
+                current.cancelled = true; preparation = current
+                try acknowledge(frame, preparation: number)
+                if first { try toolsStatus(current, phase: 2) }
+            }
         case let .start(operation, config, preparation):
             guard state == 0 else { try refusal(frame, 1); return }
             guard let configured else { try refusal(frame, 2); return }
             guard config == generation else { try refusal(frame, 5); return }
-            guard preparation == 0 else { try refusal(frame, 14); return }
+            if let current = self.preparation {
+                guard current.ready != 0 else { try refusal(frame, 13); return }
+                guard preparation == current.generation else { try refusal(frame, 14); return }
+            } else if preparation != 0 { try refusal(frame, 14); return }
+            // From here any launch refusal consumes the ready snapshot.
+            var media = self.preparation?.ready ?? 0
+            self.preparation = nil
+            defer { if media != 0 { PreparedToolsMediaOwner.release(media) } }
             guard operation == 0 && configured.disks.isEmpty else { try refusal(frame, 9); return }
             let half = ProcessInfo.processInfo.physicalMemory / 2 / 1_048_576
             guard UInt64(configured.memoryMiB) <= half else { try refusal(frame, 10, aux0: UInt64(configured.memoryMiB), aux1: half); return }
             guard od_product_session_abi_version() == 0x10000, od_product_session_abi_capabilities_v1() & 1 != 0 else { try refusal(frame, 8); return }
-            guard let firmware = Self.firmware() else { try refusal(frame, 21); return }
+            guard let firmware = loadFirmware() else { try refusal(frame, 21); return }
             var native = od_product_session_config_v1(struct_size: 40, flags: 0, profile: 1, vcpu_count: 1,
                 ram_bytes: UInt64(configured.memoryMiB) * 1_048_576, rtc_base_unix_seconds: rtc, reserved0: 0)
-            var media: UInt64 = 0, handle: UInt64 = 0
+            let originalMedia = media
+            var handle: UInt64 = 0
             let status = firmware.withUnsafeBytes { bytes in
                 od_product_session_create_v1(&native, bytes.bindMemory(to: UInt8.self).baseAddress, UInt64(bytes.count), &media, &handle)
             }
             if status != 0 {
                 let code: UInt32
                 switch status { case 2: code = 8; case 4: code = 22; case 5: code = 25; case 6: code = 21; case 7: code = 26; default: try fatal(code: 30, outcome: 0, status: 6); return }
-                guard handle == 0 && media == 0 else { try fatal(code: 30, outcome: 0, status: 6); return }
+                guard handle == 0 && media == originalMedia else {
+                    media = 0
+                    try fatal(code: 30, outcome: 0, status: 6); return
+                }
                 try refusal(frame, code); return
             }
-            guard handle != 0 && media == 0 else { try fatal(code: 30, outcome: 0, status: 6); return }
+            guard handle != 0 && media == 0 else {
+                media = 0
+                try fatal(code: 30, outcome: 0, status: 6); return
+            }
             session = handle; state = 1
             let reply = try ControlV3.Message.ack(kind: frame.kind.rawValue, status: 0, state: state,
-                config: generation, preparation: 0).frame(requestID: frame.requestID)
-            startInFlight = frame.requestID
+                config: generation, preparation: preparation).frame(requestID: frame.requestID)
+            startInFlight = (frame.requestID, preparation)
             try stream.enqueue(reply, completion: { [weak self] in
                 guard let self else { return }
                 self.startInFlight = nil
@@ -227,10 +301,58 @@ final class ControlV3Host {
         }
     }
 
+    private func toolsStatus(_ current: Preparation, phase: UInt32, failure: UInt32 = 0) throws {
+        try stream.enqueue(ControlV3.Message.toolsStatus(config: current.config, preparation: current.generation,
+            request: current.request, phase: phase, failure: failure).frame(requestID: 0))
+    }
+
+    private func collectPreparation(wait: Bool = false) throws {
+        guard let result = wait ? tools.wait() : tools.takeResult(), var current = preparation else { return }
+        if case let .failure(error) = result {
+            switch error {
+            case ToolsCatalog.Failure.trustUnavailable,
+                 PreparedToolsMediaOwner.Failure.releaseUnavailable,
+                 PreparedToolsMediaOwner.Failure.abiVersion,
+                 PreparedToolsMediaOwner.Failure.prepare(2...8),
+                 PreparedToolsMediaOwner.Failure.prepare(11): break
+            default:
+                preparation = nil
+                try fatal(code: 30, outcome: 0, status: 6)
+                return
+            }
+        }
+        if current.cancelled {
+            if case let .success(token) = result { PreparedToolsMediaOwner.release(token) }
+            preparation = nil
+            try toolsStatus(current, phase: 5)
+            return
+        }
+        switch result {
+        case let .success(token):
+            current.ready = token; preparation = current
+            try toolsStatus(current, phase: 3)
+        case let .failure(error):
+            preparation = nil
+            let code: UInt32
+            switch error {
+            case ToolsCatalog.Failure.trustUnavailable: code = 16
+            case PreparedToolsMediaOwner.Failure.releaseUnavailable: code = 18
+            case PreparedToolsMediaOwner.Failure.abiVersion: code = 8
+            case PreparedToolsMediaOwner.Failure.prepare(2): code = 20
+            case PreparedToolsMediaOwner.Failure.prepare(3...8): code = 19
+            case PreparedToolsMediaOwner.Failure.prepare(11): code = 25
+            default:
+                try fatal(code: 30, outcome: 0, status: 6)
+                return
+            }
+            try toolsStatus(current, phase: 4, failure: code)
+        }
+    }
+
     private struct ProtocolViolation: Error {}
 
-    private func acknowledge(_ frame: ControlV3.Frame, completion: (() -> Void)? = nil) throws {
-        let reply = try ControlV3.Message.ack(kind: frame.kind.rawValue, status: 0, state: state, config: generation, preparation: 0).frame(requestID: frame.requestID)
+    private func acknowledge(_ frame: ControlV3.Frame, preparation: UInt64 = 0, completion: (() -> Void)? = nil) throws {
+        let reply = try ControlV3.Message.ack(kind: frame.kind.rawValue, status: 0, state: state, config: generation, preparation: preparation).frame(requestID: frame.requestID)
         remember(frame, reply); try stream.enqueue(reply, completion: completion)
     }
     private func refusal(_ frame: ControlV3.Frame, _ code: UInt32, aux0: UInt64 = 0, aux1: UInt64 = 0, cache: Bool = true) throws {
@@ -241,6 +363,7 @@ final class ControlV3Host {
         replies.append((request.requestID, request.kind, reply)); if replies.count > 64 { replies.removeFirst() }
     }
     private func fatal(code: UInt32, outcome: UInt64, status: Int32) throws {
+        guard exitAfterDrain == nil else { return }
         stopping = true; fenced = false
         if code == 30 { state = 2 }
         try stream.enqueue(ControlV3.Message.error(code: code, failedKind: 0, flags: 2, state: state, aux0: outcome, aux1: 0, detail: []).frame(requestID: 0))
@@ -274,6 +397,15 @@ final class ControlV3Host {
     /// Stop is sticky and races the one outstanding ABI quantum. The session
     /// token remains owned until the quantum and destroy/join have completed.
     private func cleanup() -> Bool {
+        if var current = preparation {
+            if current.ready != 0 {
+                PreparedToolsMediaOwner.release(current.ready); preparation = nil
+            } else {
+                current.cancelled = true; preparation = current
+                do { try collectPreparation(wait: true) } catch { return false }
+                if exitAfterDrain != nil { return false }
+            }
+        }
         guard session != 0 else { return true }
         fenced = false; stopping = true
         guard od_product_session_request_stop_v1(session) == 0 else { return false }

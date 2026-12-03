@@ -109,7 +109,7 @@ class ProductRoute(unittest.TestCase):
         self.host.close()
 
     def handshake(self):
-        kind, ident, p = self.host.hello(optional=2, media=0x10000)
+        kind, ident, p = self.host.hello()
         self.assertEqual((kind, ident), (2, 0))
         self.assertEqual(struct.unpack('<IIIIIIQ', p)[:3], (64, 1, 0x10000))
         self.assertEqual(struct.unpack_from('<II', p, 16), (0, 0))
@@ -186,10 +186,42 @@ class ProductRoute(unittest.TestCase):
         self.assertEqual(receive(self.host.sock)[:2], (64, 67))
         self.assertEqual(self.host.wait(), 0)
 
-    def test_required_tools_refused(self):
+    def test_tools_prepare_production_trust_and_replay(self):
         kind, ident, payload = self.host.hello(required=3, media=0x10000)
-        self.assertEqual((kind, ident, struct.unpack_from('<I', payload)[0]), (255, 0, 7))
-        self.assertEqual(self.host.wait(), 3)
+        self.assertEqual((kind, ident), (2, 0))
+        self.assertEqual(struct.unpack_from('<II', payload, 4), (3, 0x10000))
+        self.assertEqual(struct.unpack_from('<II', payload, 16), (0x10000, 0))
+        self.host.send(3, 1, config())
+        receive(self.host.sock)
+        prepare = struct.pack('<QH6x', 1, 1) + b'a'
+        self.host.send(4, 2, prepare)
+        kind, ident, payload = receive(self.host.sock)
+        self.assertEqual((kind, ident, struct.unpack('<HHIQQ', payload)), (64, 2, (4, 0, 0, 1, 1)))
+        self.assertEqual(struct.unpack('<QQIIII', receive(self.host.sock)[2]), (1, 1, 2, 1, 0, 0))
+        self.assertEqual(struct.unpack('<QQIIII', receive(self.host.sock)[2]), (1, 1, 2, 4, 16, 0))
+        self.host.send(4, 2, prepare)
+        self.assertEqual(struct.unpack('<HHIQQ', receive(self.host.sock)[2]), (4, 2, 0, 1, 1))
+        self.host.send(4, 3, prepare)
+        self.assertEqual(struct.unpack('<HHIQQ', receive(self.host.sock)[2]), (4, 0, 0, 1, 2))
+        self.assertEqual(struct.unpack('<QQIIII', receive(self.host.sock)[2]), (1, 2, 3, 1, 0, 0))
+        self.assertEqual(struct.unpack('<QQIIII', receive(self.host.sock)[2]), (1, 2, 3, 4, 16, 0))
+        self.host.send(9, 4, struct.pack('<QQ', 0, 1))
+        self.assertEqual(receive(self.host.sock)[:2], (64, 4))
+        self.assertEqual(self.host.wait(), 0)
+
+    def test_stop_joins_preparation_before_ack(self):
+        self.host.hello(required=3, media=0x10000)
+        self.host.send(3, 1, config())
+        receive(self.host.sock)
+        self.host.sock.sendall(frame(4, 2, struct.pack('<QH6x', 1, 1) + b'a') +
+                               frame(9, 3, struct.pack('<QQ', 0, 1)))
+        self.assertEqual(receive(self.host.sock)[:2], (64, 2))
+        self.assertEqual(struct.unpack('<QQIIII', receive(self.host.sock)[2]), (1, 1, 2, 1, 0, 0))
+        terminal = struct.unpack('<QQIIII', receive(self.host.sock)[2])
+        self.assertEqual(terminal[:3], (1, 1, 2))
+        self.assertIn(terminal[3:5], ((4, 16), (5, 0)))
+        self.assertEqual(receive(self.host.sock)[:2], (64, 3))
+        self.assertEqual(self.host.wait(), 0)
 
     def test_ancillary_is_fatal(self):
         self.handshake()
