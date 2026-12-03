@@ -26,6 +26,7 @@ libc = { version = "=0.2.190", default-features = false }
 s8-20-nvme-fixture = ["od-machine/s8-20-nvme-fixture"]
 
 [dev-dependencies]
+od-machine = { path = "../od-machine", features = ["test-support"] }
 od-storage = { path = "../od-storage", features = ["test-support"] }
 od-testkit = { path = "../od-testkit" }
 serde = { version = "=1.0.229", features = ["derive"] }

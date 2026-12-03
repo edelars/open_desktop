@@ -6,6 +6,17 @@
 //! builds the temporary 4 KiB identity page tables and the handoff block, and
 //! hands over a `LongModeState`. It is not a reset vector and not real mode.
 
+#[cfg(feature = "test-support")]
+thread_local! {
+    static STOP_POLL_OBSERVER: std::cell::RefCell<Option<Box<dyn FnMut()>>> = std::cell::RefCell::new(None);
+}
+
+/// Installs a thread-local observer for tests; it cannot alter the stop decision.
+#[cfg(feature = "test-support")]
+pub fn set_stop_poll_observer_for_test(observer: Option<Box<dyn FnMut()>>) {
+    STOP_POLL_OBSERVER.with(|slot| *slot.borrow_mut() = observer);
+}
+
 use crate::agent_channel::AgentChannel;
 use crate::audio_hda::irq_source::HdaIoapicIrqSource;
 use crate::audio_hda::{HDA_PCI_BAR_BASE, HDA_PCI_BAR_BYTES, HDA_PCI_SLOT, HdaDevice, HdaHandle};
@@ -4358,6 +4369,12 @@ impl LoadedFirmwareBoard {
                 host_stop.as_deref(),
             ]);
             let stop = || {
+                #[cfg(feature = "test-support")]
+                STOP_POLL_OBSERVER.with(|slot| {
+                    if let Some(observer) = slot.borrow_mut().as_mut() {
+                        observer();
+                    }
+                });
                 if (scheduler_budget.is_some() && scheduler_stop()) || async_stop.raised() {
                     return true;
                 }

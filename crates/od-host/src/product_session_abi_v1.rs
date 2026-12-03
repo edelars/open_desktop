@@ -373,6 +373,63 @@ mod tests {
             assert_eq!((q.outcome, q.instructions_retired, q.virtual_ns), (2, 0, 0));
             assert_eq!(gate.count.load(Ordering::SeqCst), 1);
             assert_eq!(od_product_session_destroy_v1(id), 0);
+            // Pause the real executor on its third stop poll, after CLI and NOP.
+            let mut gate = RunGate::install_poll();
+            let firmware = image_with_code(&[0xfa, 0x90, 0xf4]);
+            assert_eq!(
+                od_product_session_create_v1(
+                    &config,
+                    firmware.as_ptr(),
+                    firmware.len() as u64,
+                    &mut media,
+                    &mut id
+                ),
+                0
+            );
+            let handle = std::thread::spawn(move || {
+                let mut result = ResultV1 {
+                    struct_size: 24,
+                    outcome: 0,
+                    instructions_retired: 0,
+                    virtual_ns: 0,
+                };
+                let status = od_product_session_run_quantum_v1(id, 16, &mut result);
+                (status, result)
+            });
+            gate.wait();
+            assert_eq!(od_product_session_request_stop_v1(id), 0);
+            let before = result_bytes(&q);
+            assert_eq!(od_product_session_run_quantum_v1(id, 16, &mut q), 4);
+            assert_eq!(result_bytes(&q), before);
+            assert_eq!(od_product_session_destroy_v1(id), 4);
+            gate.release();
+            let (status, result) = handle.join().unwrap();
+            assert_eq!(status, 0);
+            assert_eq!(
+                (
+                    result.outcome,
+                    result.instructions_retired,
+                    result.virtual_ns
+                ),
+                (2, 2, 2)
+            );
+            assert_eq!(od_product_session_run_quantum_v1(id, 16, &mut q), 0);
+            assert_eq!((q.outcome, q.instructions_retired, q.virtual_ns), (2, 0, 2));
+            assert_eq!(gate.count.load(Ordering::SeqCst), 1);
+            assert_eq!(od_product_session_destroy_v1(id), 0);
+            let old_id = id;
+            assert_eq!(
+                od_product_session_create_v1(
+                    &config,
+                    firmware.as_ptr(),
+                    firmware.len() as u64,
+                    &mut media,
+                    &mut id
+                ),
+                0
+            );
+            assert_ne!(id, old_id);
+            assert_eq!(od_product_session_destroy_v1(id), 0);
             let mut bad = config;
             bad.reserved0 = 1;
             id = 99;

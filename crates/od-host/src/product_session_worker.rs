@@ -56,6 +56,8 @@ impl Worker {
         let (ready_tx, ready_rx) = mpsc::sync_channel(0);
         #[cfg(test)]
         let gate = tests::take_gate();
+        #[cfg(test)]
+        let poll_gate = tests::take_poll_gate();
         let thread = thread::Builder::new()
             .name("od-product-session".into())
             .spawn(move || {
@@ -68,6 +70,8 @@ impl Worker {
                     command_rx,
                     #[cfg(test)]
                     gate,
+                    #[cfg(test)]
+                    poll_gate,
                 )
             })
             .map_err(|_| CreateError::Worker)?;
@@ -134,7 +138,18 @@ fn owner(
     ready: SyncSender<SetupResult>,
     commands: Receiver<Command>,
     #[cfg(test)] gate: Option<tests::OwnerGate>,
+    #[cfg(test)] poll_gate: Option<tests::OwnerGate>,
 ) {
+    #[cfg(test)]
+    if let Some(gate) = poll_gate {
+        let mut calls = 0;
+        od_machine::set_stop_poll_observer_for_test(Some(Box::new(move || {
+            calls += 1;
+            if calls == 3 {
+                gate.enter();
+            }
+        })));
+    }
     let tools_nvme_empty = media.as_ref().map(|media| {
         let mut identity = NvmeConfig::default();
         identity.namespace_sectors = media.byte_len() / 512;
@@ -217,6 +232,7 @@ pub(crate) mod tests {
     use std::time::Duration;
 
     thread_local! { static NEXT_GATE: RefCell<Option<OwnerGate>> = const { RefCell::new(None) }; }
+    thread_local! { static NEXT_POLL_GATE: RefCell<Option<OwnerGate>> = const { RefCell::new(None) }; }
     pub(crate) struct OwnerGate {
         accepted: mpsc::Sender<()>,
         release: Receiver<()>,
@@ -236,10 +252,17 @@ pub(crate) mod tests {
     }
     impl RunGate {
         pub(crate) fn install() -> Self {
+            Self::install_inner(false)
+        }
+        pub(crate) fn install_poll() -> Self {
+            Self::install_inner(true)
+        }
+        fn install_inner(poll: bool) -> Self {
             let (accepted_tx, accepted) = mpsc::channel();
             let (release, release_rx) = mpsc::channel();
             let count = Arc::new(AtomicUsize::new(0));
-            NEXT_GATE.with(|slot| {
+            let slot = if poll { &NEXT_POLL_GATE } else { &NEXT_GATE };
+            slot.with(|slot| {
                 assert!(
                     slot.borrow_mut()
                         .replace(OwnerGate {
@@ -271,10 +294,17 @@ pub(crate) mod tests {
             NEXT_GATE.with(|slot| {
                 slot.borrow_mut().take();
             });
+            NEXT_POLL_GATE.with(|slot| {
+                slot.borrow_mut().take();
+            });
         }
     }
     pub(super) fn take_gate() -> Option<OwnerGate> {
         NEXT_GATE.with(|slot| slot.borrow_mut().take())
+    }
+
+    pub(super) fn take_poll_gate() -> Option<OwnerGate> {
+        NEXT_POLL_GATE.with(|slot| slot.borrow_mut().take())
     }
 
     pub(crate) fn image() -> Vec<u8> {

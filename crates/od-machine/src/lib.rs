@@ -22,6 +22,9 @@ mod fetch_cache_report;
 mod fetch_cache_sweep;
 mod fetch_translation_cache;
 mod firmware_board;
+
+#[cfg(feature = "test-support")]
+pub use firmware_board::set_stop_poll_observer_for_test;
 #[cfg(test)]
 mod host_order_litmus;
 mod host_parallel;
