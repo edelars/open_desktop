@@ -33,7 +33,7 @@ struct CreateMachineWizard: View {
 
     private var editor: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Создать машину").font(.title3).bold()
+            Text("Создать VM").font(.title3).bold()
             Text("Шаг \(model.currentStep.rawValue + 1) из \(CreateMachineStep.allCases.count): \(title(of: model.currentStep))")
                 .font(.caption)
                 .foregroundColor(.secondary)
@@ -90,11 +90,11 @@ struct CreateMachineWizard: View {
 
     private var nameStep: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Имя машины").font(.headline)
+            Text("Имя VM").font(.headline)
             TextField("Например, Тест", text: $model.name)
                 .textFieldStyle(.roundedBorder)
                 .onSubmit { model.advance() }
-            Text("Каталог машины: \(model.bundleURL.path)").font(.caption).foregroundColor(.secondary).textSelection(.enabled)
+            Text("Каталог VM: \(model.bundleURL.path)").font(.caption).foregroundColor(.secondary).textSelection(.enabled)
         }
     }
 
@@ -108,7 +108,7 @@ struct CreateMachineWizard: View {
             }
             .pickerStyle(.radioGroup)
             .labelsHidden()
-            Text("Оба профиля тестовые: гостевой системы в них нет, машина показывает тестовую картинку.")
+            Text("Оба профиля тестовые: гостевой системы в них нет, VM показывает тестовую картинку.")
                 .font(.caption)
                 .foregroundColor(.secondary)
         }
@@ -154,7 +154,7 @@ struct CreateMachineWizard: View {
             }
             .disabled(!model.diskEnabled)
             if let available = model.availableSpaceBytes {
-                Text("Свободно на томе каталога машин: \(CreateMachineModel.format(available)).").font(.caption)
+                Text("Свободно на томе каталога VM: \(CreateMachineModel.format(available)).").font(.caption)
             } else {
                 Text("Свободное место на томе узнать не удалось.").font(.caption)
             }
@@ -162,7 +162,7 @@ struct CreateMachineWizard: View {
                 + "если места не хватает, процесс машины откажет, и диск не будет создан.")
                 .font(.caption)
                 .foregroundColor(.secondary)
-            Text("Машина с диском в этой версии не запускается: запуск отвечает отказом до этапа 9.")
+            Text("VM с диском в этой версии не запускается: запуск отвечает отказом до этапа 9.")
                 .font(.caption)
                 .foregroundColor(.secondary)
         }
@@ -202,7 +202,7 @@ struct CreateMachineProgressView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Создание машины").font(.title3).bold()
+            Text("Создание VM").font(.title3).bold()
             content
         }
         .onChange(of: executor.phase) { _, phase in finish(phase) }
@@ -221,7 +221,7 @@ struct CreateMachineProgressView: View {
                 Text("\(CreateMachineModel.format(progress.completed)) из \(CreateMachineModel.format(progress.total))").font(.caption)
             }
         case .succeeded:
-            Text("Машина создана и добавлена в список.")
+            Text("VM создана и добавлена в список.")
             HStack { Spacer(); Button("Закрыть") { onClose() }.keyboardShortcut(.defaultAction) }
         case .failed(let failure):
             failureView(failure)
@@ -259,12 +259,12 @@ struct CreateMachineProgressView: View {
                     Button("Повторить") { executor.retryWriteConfig() }
                 }
                 if failure.canRollback, executor.rollbackOutcome == nil {
-                    Button("Удалить частично созданную машину…", role: .destructive) { confirmingRollback = true }
+                    Button("Удалить частично созданную VM…", role: .destructive) { confirmingRollback = true }
                 }
                 Button("Закрыть") { onClose() }.keyboardShortcut(.defaultAction)
             }
         }
-        .alert("Удалить частично созданную машину?", isPresented: $confirmingRollback) {
+        .alert("Удалить частично созданную VM?", isPresented: $confirmingRollback) {
             Button("Удалить", role: .destructive) { executor.rollback() }
             Button("Отмена", role: .cancel) {}
         } message: {

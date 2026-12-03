@@ -422,10 +422,10 @@ final class HostConditionsDiskSpaceXCTests: XCTestCase {
     }
 
     func testTheRealVolumeAnswersForATemporaryDirectoryAndItsMissingChild() throws {
-        let existing = try XCTUnwrap(CreateMachineModel.volumeAvailableBytes(at: root))
-        XCTAssertGreaterThan(existing, 0)
+        XCTAssertNotNil(CreateMachineModel.volumeAvailableBytes(at: root))
         let missing = root.appendingPathComponent("not/created/yet.odvm")
-        XCTAssertNotNil(CreateMachineModel.volumeAvailableBytes(at: missing), "the nearest existing ancestor tells the volume")
+        XCTAssertNotNil(CreateMachineModel.volumeAvailableBytes(at: missing),
+                        "the nearest existing ancestor provides a value, including when the system reports zero")
     }
 
     /// The injected capacity decides, and it is asked for the bundle of the machine.

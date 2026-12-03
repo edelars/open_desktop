@@ -8,6 +8,7 @@ struct OpenDesktopApp: App {
     @StateObject private var model: LibraryModel
     /// The machine windows (S11-10): opens one on `running` and is the target of the menus "Вид" and "Машина".
     @StateObject private var windows: MachineWindowCenter
+    @StateObject private var tabs: MachineTabWorkspace
     /// Sleep and wake, displays, free space, memory pressure (S11-12).
     @StateObject private var conditions: HostConditions
     /// Quit with running machines (S11-11): the question, `STOP`, the wait.
@@ -44,17 +45,24 @@ struct OpenDesktopApp: App {
         }
         let vmhost = VMHostLocation.locate(options: options, bundleURL: Bundle.main.bundleURL)
         let center = MachineWindowCenter()
+        let tabs = MachineTabWorkspace()
+        center.tabWorkspace = tabs
+        tabs.windowCenter = center
         let library = LibraryModel(
             catalog: .standard(), vmhost: vmhost, windowHost: center,
             logRevealer: { NSWorkspace.shared.activateFileViewerSelecting([$0]) })
         AppLifecycle.machines = { [weak library] in library?.machines ?? [] }
+        AppLifecycle.reopenWelcome = { [weak tabs] in tabs?.activateWelcome() }
         library.load()
+        tabs.library = library
         if let path = options.openBundle {
             // `--open <bundle>` (smoke S11-14): list the bundle and select it.
             // A refusal is in the banner of the window and in stderr (a smoke run has no one to read the window).
             if !library.open(bundle: URL(fileURLWithPath: path)) {
                 let reason = [library.banner, library.bannerDetails].compactMap { $0 }.joined(separator: " ")
                 FileHandle.standardError.write(Data("OpenDesktop: --open: \(reason)\n".utf8))
+            } else if let selected = library.selected {
+                tabs.open(selected)
             }
         }
         let host = HostConditions(machines: { [weak library] in library?.machines ?? [] }, store: UserDefaultsStore())
@@ -80,17 +88,18 @@ struct OpenDesktopApp: App {
         }
         _model = StateObject(wrappedValue: library)
         _windows = StateObject(wrappedValue: center)
+        _tabs = StateObject(wrappedValue: tabs)
         _conditions = StateObject(wrappedValue: host)
     }
 
     var body: some Scene {
-        // One window: a second library window would show the same machines twice.
         Window("Open Desktop", id: "library") {
-            LibraryView(model: model)
+            LibraryView(model: model, tabs: tabs)
         }
         .commands {
-            MachineCommands(model: model, windows: windows, conditions: conditions)
+            MachineCommands(model: model, windows: windows, tabs: tabs, conditions: conditions)
             DisplayViewCommands(windows: windows)
+            MachineTabCommands(tabs: tabs)
         }
     }
 }

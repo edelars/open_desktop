@@ -91,8 +91,11 @@ private func makeController(
 ) -> MachineController {
     let location = executable ? vmhost : VMHostLocation(url: vmhost.url, source: .argument, isExecutable: false)
     let entry = CatalogEntry(bundleURL: URL(fileURLWithPath: "/x/Тест.odvm"))
-    return MachineController(
+    let machine = MachineController(
         entry: entry, status: status, vmhost: location, launcher: launcher.launcher, hostMemoryBytes: 64 << 30)
+    // These state-transition tests use a fake bundle path; free space is tested by HostConditionsDiskSpaceXCTests.
+    machine.availableSpace = { _ in nil }
+    return machine
 }
 
 private func changed(_ from: ControlV2State, _ to: ControlV2State, request: UInt32 = 0) -> ControlClientEvent {
@@ -738,7 +741,13 @@ final class LibraryModelXCTests: XCTestCase {
         let model = makeModel(launcher)
         model.load()
         let machine = try XCTUnwrap(model.machines.first)
+        XCTAssertTrue(machine.allows(.start), "status: \(machine.bundleStatus)")
+        // The disk-space gate is covered separately. A host may report zero bytes available for important usage,
+        // in which case start correctly refuses to launch and this test would never create a live session.
+        machine.availableSpace = { _ in nil }
         machine.start()
+        XCTAssertEqual(launcher.launches.count, 1, "notice: \(String(describing: machine.notice))")
+        XCTAssertTrue(machine.hasSession)
         XCTAssertThrowsError(try model.delete(machine, deleteFiles: true)) { XCTAssertEqual($0 as? BundleRemovalError, .notStopped) }
         XCTAssertEqual(model.machines.count, 1)
         XCTAssertTrue(FileManager.default.fileExists(atPath: bundle.path))

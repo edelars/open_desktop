@@ -128,9 +128,26 @@ final class AppLifecycle: NSObject, NSApplicationDelegate {
     /// The machines of the library at the time of the quit. Set by the application before the first window; a delegate has no other way
     /// to reach the model (SwiftUI creates it).
     static var machines: () -> [MachineController] = { [] }
+    static var reopenWelcome: () -> Void = {}
+    static var lastWindowCloseUptime: TimeInterval?
+
+    static func noteClosedFinalWindow() {
+        lastWindowCloseUptime = ProcessInfo.processInfo.systemUptime
+    }
 
     private var quitInProgress = false
     private var teardown: QuitTeardown?
+
+    /// Closing the last window leaves the app running; reopening it from the Dock restores welcome.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag,
+           Self.lastWindowCloseUptime.map({ ProcessInfo.processInfo.systemUptime - $0 > 0.5 }) ?? true {
+            Self.reopenWelcome()
+        }
+        return false
+    }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         // A second quit while the sheet is open or the machines are stopping waits for the first one.

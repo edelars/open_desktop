@@ -37,6 +37,7 @@ import build_firmware
 ROOT = Path(__file__).resolve().parents[2]
 APPS = ROOT / "apps"
 INFO_PLIST = APPS / "macos" / "Resources" / "Info.plist"
+APP_ICON = APPS / "macos" / "Resources" / "OpenDesktop.icns"
 APP_ENTITLEMENTS = APPS / "macos" / "Configuration" / "OpenDesktop.entitlements"
 VMHOST_ENTITLEMENTS = APPS / "vmhost" / "Configuration" / "vmhost.entitlements"
 UTF8PROC_LICENSE = APPS / "macos" / "Sources" / "ODUtf8proc" / "LICENSE.md"
@@ -252,6 +253,7 @@ def assemble_staged(bin_path: Path, app: Path, destination: Path, codesign: str,
     shutil.copy2(bin_path / APP_EXECUTABLE, macos_dir / APP_EXECUTABLE)
     shutil.copy2(bin_path / "od-vmhost", helper)
     shutil.copy2(INFO_PLIST, app / "Contents" / "Info.plist")
+    shutil.copy2(APP_ICON, app / "Contents" / "Resources" / APP_ICON.name)
     shutil.copy2(UTF8PROC_LICENSE, license_dir / "LICENSE.md")
     if firmware:
         source, firmware_digest = firmware

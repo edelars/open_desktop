@@ -463,7 +463,7 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
         display.setInputCaptured(capture.isCaptured)
         display.hidesHostCursor = capture.isCaptured
         display.window.title = MachineWindowModel.title(name: machine.displayName, run: runState, captured: capture.isCaptured)
-        center?.changed()
+        center?.windowTitleChanged(self)
     }
 
     private func inputChanged() {
@@ -606,6 +606,7 @@ private final class MachineAuxiliaryWindowController: NSObject, NSWindowDelegate
             contentSize: NSSize(width: 800, height: 600), mode: .fit)
         super.init()
         display.window.delegate = self
+        display.window.tabbingMode = .disallowed
         display.window.collectionBehavior.insert(.fullScreenPrimary)
         display.update(state: frameState, detail: nil, shown: nil)
         display.setOverlay(MachineWindowModel.overlay(run: runState, frame: frameState, endReason: machine.crashText))
@@ -660,6 +661,13 @@ final class MachineWindowCenter: NSObject, ObservableObject, MachineWindowHost {
     /// The machine window that is key, if the key window is one.
     @Published private(set) var active: MachineWindowController?
     private var windows: [String: MachineWindowController] = [:]
+    weak var tabWorkspace: MachineTabWorkspace?
+    var managedWindows: [NSWindow] { windows.values.map { $0.display.window } }
+    func closeUnlistedWindows(keeping ids: Set<String>) {
+        for controller in Array(windows.values) where !ids.contains(controller.machine.id) && !controller.machine.hasSession {
+            controller.closeWithoutQuestion()
+        }
+    }
 
     /// Test-only seams for the real product controller path; nil in the application.
     var acceptedFrameObserverForTesting: ((MachineController, UUID, Int, AcceptedFrame, Int, UInt64) -> Void)?
@@ -724,6 +732,7 @@ final class MachineWindowCenter: NSObject, ObservableObject, MachineWindowHost {
                 acceptedFrameObserver: observer, acceptedSHAObserver: shaObserver,
                 closeAlertResponder: closeAlertResponderForTesting, testObservers: testObservers)
             windows[machine.id] = created
+            tabWorkspace?.attachDisplay(created, replacing: old)
             old?.closeWithoutQuestion()
             created.machineStateChanged(machine.runState)
         } catch {
@@ -734,6 +743,7 @@ final class MachineWindowCenter: NSObject, ObservableObject, MachineWindowHost {
     func windowClosed(_ controller: MachineWindowController) {
         if windows[controller.machine.id] === controller { windows[controller.machine.id] = nil }
         if active === controller { active = nil }
+        tabWorkspace?.displayClosed()
         objectWillChange.send()
     }
 
@@ -747,6 +757,11 @@ final class MachineWindowCenter: NSObject, ObservableObject, MachineWindowHost {
 
     /// A window changed what the menus show (capture, scaling).
     func changed() { objectWillChange.send() }
+
+    func windowTitleChanged(_ controller: MachineWindowController) {
+        tabWorkspace?.updateDisplayBadge(controller)
+        changed()
+    }
 
     /// S11-12: the displays changed; every machine window rebuilds itself.
     func screenParametersChanged() { windows.values.forEach { $0.screenParametersChanged() } }
