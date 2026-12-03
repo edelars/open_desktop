@@ -1578,7 +1578,7 @@ mod tests {
             let WindowsParallelObservation { cpl3_retired, smp } = &mut *local;
             run_windows_vcpu_quantum(call, &shared, cpl3_retired, None, smp)
         };
-        let (report, finished) = run_threads_rooted(
+        let (report, (finished, halfway)) = run_threads_rooted(
             &mut board,
             ParallelConfig {
                 quantum: 4096,
@@ -1595,10 +1595,25 @@ mod tests {
                 fetch_cache: true,
                 frame_observer: None,
             },
-            |control| control.wait_finished(Duration::from_secs(60)),
+            |control| {
+                let early = control.wait_finished(Duration::from_secs(30));
+                let halfway = control.retired();
+                let finished = early || control.wait_finished(Duration::from_secs(30));
+                (finished, halfway)
+            },
         )
         .unwrap();
-        assert!(finished, "guest exchange timed out: {report:?}");
+        if !finished {
+            let flag = board.bus_mut().read_physical(
+                crate::GuestPhysicalAddress::new(SHARED + 8),
+                crate::AccessWidth::Dword,
+            );
+            panic!(
+                "guest exchange timed out: halfway retired={halfway:?}; {report:?}; flag={flag:?}; BSP={:?}; AP={:?}",
+                board.vcpu(0).unwrap().state,
+                board.vcpu(1).unwrap().state,
+            );
+        }
         assert_eq!(
             report.finished,
             crate::parallel_run::ParallelFinish::AllIdle,
