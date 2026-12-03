@@ -54,6 +54,8 @@ impl Worker {
         }
         let (commands, command_rx) = mpsc::sync_channel(0);
         let (ready_tx, ready_rx) = mpsc::sync_channel(0);
+        #[cfg(test)]
+        let gate = tests::take_gate();
         let thread = thread::Builder::new()
             .name("od-product-session".into())
             .spawn(move || {
@@ -64,6 +66,8 @@ impl Worker {
                     media,
                     ready_tx,
                     command_rx,
+                    #[cfg(test)]
+                    gate,
                 )
             })
             .map_err(|_| CreateError::Worker)?;
@@ -129,6 +133,7 @@ fn owner(
     media: Option<MediaTransfer>,
     ready: SyncSender<SetupResult>,
     commands: Receiver<Command>,
+    #[cfg(test)] gate: Option<tests::OwnerGate>,
 ) {
     let tools_nvme_empty = media.as_ref().map(|media| {
         let mut identity = NvmeConfig::default();
@@ -189,6 +194,10 @@ fn owner(
     while let Ok(command) = commands.recv() {
         match command {
             Command::Run(budget, reply) => {
+                #[cfg(test)]
+                if let Some(gate) = &gate {
+                    gate.enter();
+                }
                 let _ = reply.send(executor.run_quantum(budget));
             }
             Command::Destroy => break,
@@ -200,6 +209,73 @@ fn owner(
 pub(crate) mod tests {
     use super::*;
     use od_machine::{FirmwareRunReport, PagedProbeExit};
+    use std::cell::RefCell;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::Duration;
+
+    thread_local! { static NEXT_GATE: RefCell<Option<OwnerGate>> = const { RefCell::new(None) }; }
+    pub(crate) struct OwnerGate {
+        accepted: mpsc::Sender<()>,
+        release: Receiver<()>,
+        count: Arc<AtomicUsize>,
+    }
+    impl OwnerGate {
+        pub(super) fn enter(&self) {
+            self.count.fetch_add(1, Ordering::SeqCst);
+            let _ = self.accepted.send(());
+            let _ = self.release.recv();
+        }
+    }
+    pub(crate) struct RunGate {
+        accepted: Receiver<()>,
+        release: Option<mpsc::Sender<()>>,
+        pub(crate) count: Arc<AtomicUsize>,
+    }
+    impl RunGate {
+        pub(crate) fn install() -> Self {
+            let (accepted_tx, accepted) = mpsc::channel();
+            let (release, release_rx) = mpsc::channel();
+            let count = Arc::new(AtomicUsize::new(0));
+            NEXT_GATE.with(|slot| {
+                assert!(
+                    slot.borrow_mut()
+                        .replace(OwnerGate {
+                            accepted: accepted_tx,
+                            release: release_rx,
+                            count: count.clone(),
+                        })
+                        .is_none()
+                )
+            });
+            Self {
+                accepted,
+                release: Some(release),
+                count,
+            }
+        }
+        pub(crate) fn wait(&self) {
+            self.accepted
+                .recv_timeout(Duration::from_secs(10))
+                .expect("owner did not accept Run");
+        }
+        pub(crate) fn release(&mut self) {
+            self.release.take();
+        }
+    }
+    impl Drop for RunGate {
+        fn drop(&mut self) {
+            self.release();
+            NEXT_GATE.with(|slot| {
+                slot.borrow_mut().take();
+            });
+        }
+    }
+    pub(super) fn take_gate() -> Option<OwnerGate> {
+        NEXT_GATE.with(|slot| slot.borrow_mut().take())
+    }
 
     pub(crate) fn image() -> Vec<u8> {
         let mut image = vec![0u8; 4 * 1024 * 1024];

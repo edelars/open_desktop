@@ -174,7 +174,8 @@ pub extern "C" fn od_product_session_destroy_v1(id: u64) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::product_session_worker::tests::image;
+    use crate::product_session_worker::tests::{RunGate, image};
+    use std::sync::atomic::Ordering;
     #[test]
     fn public_session_lifecycle_and_refusals() {
         assert_eq!(size_of::<Config>(), 40);
@@ -255,6 +256,47 @@ mod tests {
             assert_eq!(od_product_session_request_stop_v1(id), 0);
             assert_eq!(od_product_session_run_quantum_v1(id, 1, &mut q), 0);
             assert_eq!((q.outcome, q.instructions_retired, q.virtual_ns), (2, 0, 0));
+            assert_eq!(od_product_session_destroy_v1(id), 0);
+
+            let mut gate = RunGate::install();
+            assert_eq!(
+                od_product_session_create_v1(
+                    &config,
+                    firmware.as_ptr(),
+                    firmware.len() as u64,
+                    &mut media,
+                    &mut id
+                ),
+                0
+            );
+            let handle = std::thread::spawn(move || {
+                let mut result = ResultV1 {
+                    struct_size: 24,
+                    outcome: 0,
+                    instructions_retired: 0,
+                    virtual_ns: 0,
+                };
+                let status = od_product_session_run_quantum_v1(id, 1, &mut result);
+                (status, result)
+            });
+            gate.wait();
+            assert_eq!(od_product_session_request_stop_v1(id), 0);
+            assert_eq!(od_product_session_run_quantum_v1(id, 1, &mut q), 4);
+            assert_eq!(od_product_session_destroy_v1(id), 4);
+            gate.release();
+            let (status, result) = handle.join().unwrap();
+            assert_eq!(status, 0);
+            assert_eq!(
+                (
+                    result.outcome,
+                    result.instructions_retired,
+                    result.virtual_ns
+                ),
+                (2, 0, 0)
+            );
+            assert_eq!(od_product_session_run_quantum_v1(id, 1, &mut q), 0);
+            assert_eq!((q.outcome, q.instructions_retired, q.virtual_ns), (2, 0, 0));
+            assert_eq!(gate.count.load(Ordering::SeqCst), 1);
             assert_eq!(od_product_session_destroy_v1(id), 0);
             let mut bad = config;
             bad.reserved0 = 1;

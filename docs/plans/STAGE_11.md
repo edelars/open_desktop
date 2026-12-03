@@ -633,6 +633,7 @@
 - **Не делать:** не реализовывать SMB/NFS/9P и не брать чужие серверы; не передавать корень путём через control; не обещать производительность.
 
 ### S11-27. Гостевой агент Windows
+- Host-only компонентное свидетельство in-flight STOP и ожидания результата при STOP/EOF добавлено; instruction/REP boundary и product/guest admission остаются открытыми ([отчёт](../reports/STAGE_11_REPORT.md#s11-27-control-v3-tools-route), [ISSUE-736](../KNOWN_ISSUES.md#issue-736)).
 
 - **Host-only catalog/policy, 2026-12-02:** selector открывает точный release относительно descriptor без перечисления и fallback; catalog pin и совпадение release обязательны. Размер вне [1 MiB, 128 MiB] отклоняется до ABI как `invalid_tools_image`; trust и IO ошибки отображаются в соответствующие terminal status, нарушение ABI остаётся fatal. Целевые XCTest 11/11; пустой, слишком большой и нерегулярный каталог дают trust_rejected, ошибки системных вызовов — io_error; production trust закрыт, guest checks отложены. Независимое Sol/high ревью — PASS после исправления catalog errors, открытых P1/P2/P3 нет; [ISSUE-737](../KNOWN_ISSUES.md#issue-737--s11-27-устаревшая-trustowner-fixture) закрыта после обновления fixture.
 

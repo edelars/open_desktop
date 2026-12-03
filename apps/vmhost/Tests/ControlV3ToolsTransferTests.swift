@@ -19,6 +19,7 @@ final class ControlV3ToolsTransferTests: XCTestCase {
         for (error, expected) in cases { XCTAssertEqual(ControlV3Host.preparationFailureCode(error), expected) }
     }
     func testReadyTransfersRealTokenAndStartReplayKeepsGeneration() throws { try readyScenario("transfer") }
+    func testRunningEOFWaitsForQuantumResult() throws { try readyScenario("transferEOF") }
     func testReadyCancelReleasesRealToken() throws { try readyScenario("cancel") }
     func testReadyEOFReleasesRealToken() throws { try readyScenario("eof") }
     func testAllowedStartRefusalConsumesRealToken() throws { try readyScenario("refusal") }
@@ -56,6 +57,9 @@ final class ControlV3ToolsTransferTests: XCTestCase {
         let entered = DispatchSemaphore(value: 0), unblock = DispatchSemaphore(value: 0)
         let cleanupWaiting = DispatchSemaphore(value: 0)
         let allowQuantumResult = DispatchSemaphore(value: 0), stopCalled = DispatchSemaphore(value: 0)
+        let quantumReturned = DispatchSemaphore(value: 0), hostFinished = DispatchSemaphore(value: 0)
+        let eventsLock = NSLock()
+        var events: [(String, UInt32)] = []
         defer { unblock.signal(); allowQuantumResult.signal() }
         let owner = PreparedToolsMediaOwner(testCapture: { _ in
             if scenario.hasSuffix("Safe") || scenario.hasSuffix("Fatal") {
@@ -77,12 +81,15 @@ final class ControlV3ToolsTransferTests: XCTestCase {
         defer { close(fds[0]); close(fds[1]) }
         var timeout = timeval(tv_sec: 20, tv_usec: 0)
         setsockopt(fds[1], SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
-        let host = ControlV3Host(testFD: fds[0], bundle: bundle.path, tools: owner, firmware: { scenario == "createRefusal" ? [UInt8](repeating: 0, count: firmware.count) : firmware }, abiObserver: { name, _ in
-            if scenario == "transfer" && name == "quantum" { allowQuantumResult.wait() }
-            if scenario == "transfer" && name == "stop" { stopCalled.signal() }
+        let host = ControlV3Host(testFD: fds[0], bundle: bundle.path, tools: owner, firmware: { scenario == "createRefusal" ? [UInt8](repeating: 0, count: firmware.count) : firmware }, abiObserver: { name, status in
+            if scenario.hasPrefix("transfer") {
+                eventsLock.lock(); events.append((name, status)); eventsLock.unlock()
+            }
+            if scenario.hasPrefix("transfer") && name == "quantum" { quantumReturned.signal(); allowQuantumResult.wait() }
+            if scenario.hasPrefix("transfer") && name == "stop" { stopCalled.signal() }
         }, beforePreparationWait: { cleanupWaiting.signal() })
         let finished = expectation(description: "host stopped")
-        DispatchQueue.global().async { XCTAssertEqual(host.serve(), scenario == "eof" || scenario.hasPrefix("lateEOF") || scenario.hasSuffix("Fatal") ? 6 : 0); finished.fulfill() }
+        DispatchQueue.global().async { XCTAssertEqual(host.serve(), scenario == "eof" || scenario == "transferEOF" || scenario.hasPrefix("lateEOF") || scenario.hasSuffix("Fatal") ? 6 : 0); hostFinished.signal(); finished.fulfill() }
         func send(_ frames: [ControlV3.Frame]) throws {
             let bytes = frames.flatMap { $0.encoded() }
             XCTAssertEqual(bytes.withUnsafeBytes { Darwin.send(fds[1], $0.baseAddress, $0.count, 0) }, bytes.count)
@@ -171,12 +178,29 @@ final class ControlV3ToolsTransferTests: XCTestCase {
             try send([start, start])
             guard case .ack(_, 0, _, _, 1) = try receive(), case .ack(_, 1, _, _, 1) = try receive() else { return XCTFail("START") }
             XCTAssertEqual(od_tools_media_release_v1(captured), 10)
-            try send([ControlV3.Message.stop(operation: 0, config: 1).frame(requestID: 5)])
+            XCTAssertEqual(quantumReturned.wait(timeout: .now() + 10), .success)
+            if scenario == "transferEOF" {
+                XCTAssertEqual(shutdown(fds[1], SHUT_WR), 0)
+            } else {
+                try send([ControlV3.Message.stop(operation: 0, config: 1).frame(requestID: 5)])
+            }
             XCTAssertEqual(stopCalled.wait(timeout: .now() + 10), .success)
+            XCTAssertEqual(hostFinished.wait(timeout: .now() + .milliseconds(100)), .timedOut)
+            if scenario == "transfer" {
+                var descriptor = pollfd(fd: fds[1], events: Int16(POLLIN), revents: 0)
+                XCTAssertEqual(poll(&descriptor, 1, 100), 0, "STOP ACK arrived before quantum result")
+            }
             allowQuantumResult.signal()
-            guard case .ack = try receive() else { return XCTFail("STOP") }
+            if scenario == "transfer" {
+                guard case .ack = try receive() else { return XCTFail("STOP") }
+            }
         }
         wait(for: [finished], timeout: 20)
+        if scenario.hasPrefix("transfer") {
+            eventsLock.lock(); let recorded = events; eventsLock.unlock()
+            XCTAssertEqual(recorded.map { $0.0 }, ["quantum", "stop", "destroy"])
+            XCTAssertEqual(recorded.map { $0.1 }, [0, 0, 0])
+        }
         XCTAssertNotEqual(captured, 0)
         XCTAssertEqual(od_tools_media_release_v1(captured), 10)
     }
