@@ -10,6 +10,7 @@ publish = false
 pkcs7-probe = []
 firmware-bench = []
 xhci-input-probe = ["od-firmware/xhci-input-probe"]
+s8-20-nvme-fixture = []
 
 [dependencies]
 od-firmware = { path = "../.." }
@@ -52,6 +53,14 @@ doc = false
 [[bin]]
 name = "blk"
 path = "blk/main.rs"
+test = false
+bench = false
+doc = false
+
+[[bin]]
+name = "s8-20-nvme-probe"
+path = "s8-20-nvme-probe/main.rs"
+required-features = ["s8-20-nvme-fixture"]
 test = false
 bench = false
 doc = false

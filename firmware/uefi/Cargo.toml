@@ -18,6 +18,8 @@ handoff-acpi = []
 runtime-driver = []
 # Opt-in diagnostic ROM/app used only by the same-owner firmware keyboard probe.
 xhci-input-probe = []
+# Experimental S8-20 handoff and diagnostic ROM; not production admission.
+s8-20-nvme-fixture = []
 
 [dependencies]
 od-uefi-security = { path = "../../crates/od-uefi-security", features = ["protected-nvram"] }

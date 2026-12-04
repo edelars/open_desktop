@@ -366,6 +366,167 @@ fn iretq_cpl3_with_a_compatibility_mode_cs_is_unsupported_without_change() {
     assert!(run.memory.writes.is_empty());
 }
 
+#[test]
+fn iretq_cpl3_opt_in_stops_at_compatibility32_boundary_before_fetch() {
+    let mut fetch_count = None;
+    for budget in [1, 3] {
+        let (mut state, mut memory) = machine(3, 0, CR4);
+        state.gpr[Register::Rsp as usize] = FRAME_RSP;
+        let frame = [
+            0x77d0_4230,
+            0x0000_7ffd_871d_0023,
+            0x202,
+            0x0333_fa08,
+            0x1234_5678_0000_002b,
+        ];
+        for (i, value) in frame.into_iter().enumerate() {
+            memory.put_u64(FRAME_RSP + i as u64 * 8, value);
+        }
+        let cs = USER_CODE32 & !ACCESSED;
+        let ss = USER_DATA & !ACCESSED;
+        memory.put_u64(GDT + 4 * 8, cs);
+        memory.put_u64(GDT + 5 * 8, ss);
+        let run = cpl3_sweep::run_on_with(
+            state,
+            memory,
+            Cells::new(),
+            &[0x48, 0xcf],
+            budget,
+            |cells| cpl3_sweep::set(cells).with_iretq_compatibility32(),
+        );
+        let result = run.result.as_ref().unwrap();
+        if let Some(count) = fetch_count {
+            assert_eq!(run.memory.fetches, count, "no fetch at the target");
+        } else {
+            fetch_count = Some(run.memory.fetches);
+        }
+        assert_eq!(*run_exit(result), RunExit::StopAddress);
+        assert_eq!(result.instructions_executed, 1);
+        assert_eq!(run.state.rip, 0x77d0_4230);
+        assert_eq!(run.state.gpr[Register::Rsp as usize], 0x0333_fa08);
+        assert_eq!(run.state.cs_selector, Some(0x23));
+        assert_eq!(run.state.ss_selector, Some(0x2b));
+        assert_eq!(run.state.cs_cache.unwrap().flags & 6, 4);
+        assert_eq!(run.state.cs_cache.unwrap().limit, u32::MAX);
+        assert_eq!(run.memory.peek_u64(GDT + 4 * 8).unwrap(), cs | ACCESSED);
+        assert_eq!(run.memory.peek_u64(GDT + 5 * 8).unwrap(), ss | ACCESSED);
+        assert!(od_isa::execute::cpl3_compatibility32_state(
+            &run.state,
+            run.cells.efer.get()
+        ));
+    }
+}
+
+#[test]
+fn iretq_compatibility32_uses_code_descriptor_base_limit_and_refuses_out_of_limit() {
+    for (target, success) in [(0x1234u64, true), (0x10000, false)] {
+        let (mut state, mut memory) = machine(3, 0, CR4);
+        state.gpr[Register::Rsp as usize] = FRAME_RSP;
+        let before = state.clone();
+        for (index, value) in [target, 0x23, 0x202, 0x333_fa08, 0x2b]
+            .into_iter()
+            .enumerate()
+        {
+            memory.put_u64(FRAME_RSP + index as u64 * 8, value);
+        }
+        let descriptor = u64::from_le_bytes([0xff, 0xff, 0x00, 0x50, 0x34, 0xfa, 0x40, 0x12]);
+        memory.put_u64(GDT + 4 * 8, descriptor);
+        let run = cpl3_sweep::run_on_with(state, memory, Cells::new(), &[0x48, 0xcf], 1, |cells| {
+            cpl3_sweep::set(cells).with_iretq_compatibility32()
+        });
+        let result = run.result.as_ref().unwrap();
+        if success {
+            assert_eq!(*run_exit(result), RunExit::StopAddress);
+            let cs = run.state.cs_cache.unwrap();
+            assert_eq!((cs.base, cs.limit), (0x1234_5000, 0xffff));
+        } else {
+            assert_eq!(
+                *run_exit(result),
+                RunExit::Fault(ArchitecturalFault {
+                    vector: 13,
+                    error_code: Some(0),
+                    linear_address: None,
+                })
+            );
+            assert_eq!(run.state, before);
+            assert_eq!(run.memory.peek_u64(GDT + 4 * 8).unwrap(), descriptor);
+        }
+    }
+}
+
+#[test]
+fn iretq_compatibility32_invalid_stack_selector_faults_before_commit() {
+    let (mut state, mut memory) = machine(3, 0, CR4);
+    state.gpr[Register::Rsp as usize] = FRAME_RSP;
+    let before = state.clone();
+    for (index, value) in [0x77d0_4230, 0x23, 0x202, 0x333_fa08, 0x10]
+        .into_iter()
+        .enumerate()
+    {
+        memory.put_u64(FRAME_RSP + index as u64 * 8, value);
+    }
+    let cs = USER_CODE32 & !ACCESSED;
+    memory.put_u64(GDT + 4 * 8, cs);
+    let run = cpl3_sweep::run_on_with(state, memory, Cells::new(), &[0x48, 0xcf], 1, |cells| {
+        cpl3_sweep::set(cells).with_iretq_compatibility32()
+    });
+    assert_eq!(
+        *run_exit(run.result.as_ref().unwrap()),
+        RunExit::Fault(ArchitecturalFault {
+            vector: 13,
+            error_code: Some(0x10),
+            linear_address: None,
+        })
+    );
+    assert_eq!(run.state, before);
+    assert_eq!(run.memory.peek_u64(GDT + 4 * 8).unwrap(), cs);
+}
+
+#[test]
+fn iretq_boundary_then_compatibility32_instructions() {
+    use od_isa::compatibility32::{self, Step};
+    use od_isa::memory::{AccessContext, AccessOrigin, InstructionMode, PrivilegeLevel};
+    let (mut state, mut memory) = machine(3, 0, CR4);
+    state.gpr[Register::Rsp as usize] = FRAME_RSP;
+    state.gpr[Register::Rax as usize] = 0x7654_3210_7fff_ffff;
+    for (index, value) in [0x77d0_4230, 0x23, 0x203, 0x333_fa08, 0x2b]
+        .into_iter()
+        .enumerate()
+    {
+        memory.put_u64(FRAME_RSP + index as u64 * 8, value);
+    }
+    memory.map(0x77d0_4230, true, true);
+    memory.put(0x77d0_4230, &[0x40, 0xb9, 2, 0, 0, 0, 0x49, 0x90]);
+    let mut run = cpl3_sweep::run_on_with(state, memory, Cells::new(), &[0x48, 0xcf], 3, |cells| {
+        cpl3_sweep::set(cells).with_iretq_compatibility32()
+    });
+    assert_eq!(
+        *run_exit(run.result.as_ref().unwrap()),
+        RunExit::StopAddress
+    );
+    let context = AccessContext {
+        mode: InstructionMode::Compatibility32,
+        privilege: PrivilegeLevel::Ring3,
+        origin: AccessOrigin::Explicit,
+    };
+    let efer = run.cells.efer.get();
+    assert_eq!(
+        compatibility32::step(&mut run.state, &mut run.memory, efer, context),
+        Ok(Step::Retired)
+    );
+    assert_eq!(run.state.gpr[Register::Rax as usize] as u32, 0x8000_0000);
+    assert_eq!(run.state.rflags & 1, 1); // INC preserves CF.
+    assert_ne!(run.state.rflags & (1 << 11), 0); // signed overflow
+    for _ in 0..3 {
+        assert_eq!(
+            compatibility32::step(&mut run.state, &mut run.memory, efer, context),
+            Ok(Step::Retired)
+        );
+    }
+    assert_eq!(run.state.gpr[Register::Rcx as usize] as u32, 1);
+    assert_eq!(run.state.rip, 0x77d0_4238);
+}
+
 /// Review A2: RF of the frame is not kept (the model clears it, as `iretq_cpl0` on its return to
 /// CPL3; ISSUE-723): a frame with RFLAGS 0x10202, then a NOP, leaves RFLAGS 0x202.
 #[test]

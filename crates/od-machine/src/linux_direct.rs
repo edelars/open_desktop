@@ -2071,6 +2071,10 @@ pub enum UnifiedGuest {
 }
 
 impl UnifiedGuest {
+    pub(crate) const fn compatibility32(self) -> bool {
+        matches!(self, Self::Windows)
+    }
+
     const fn cpuid_profile(self) -> CpuidProfile {
         match self {
             Self::Linux => CpuidProfile::X8664V1Stage4AExt2,
@@ -2142,7 +2146,8 @@ impl UnifiedGuestCpl0Cells {
         let vcpu = crate::vcpu::Vcpu::new(BOOT_VCPU_INDEX, od_isa::LongModeState::default());
         Self {
             guest,
-            profile: LinuxCpl0Profile::new(guest.cpl0_set_members(), true, crate::FIRMWARE_EFER),
+            profile: LinuxCpl0Profile::new(guest.cpl0_set_members(), true, crate::FIRMWARE_EFER)
+                .with_compatibility32(guest.compatibility32()),
             cpu: LinuxVcpuCells::from_vcpu(&vcpu),
             initial: LinuxVcpuCells::from_vcpu(&vcpu),
             pci: Cell::new(0),
@@ -2229,7 +2234,8 @@ impl FirmwareUnifiedExecutor {
         }
         crate::firmware_board::model_unified_entry_descriptors(board.state_mut());
         let members = UnifiedGuest::Windows.cpl0_set_members();
-        let profile = LinuxCpl0Profile::new(members, true, board.efer());
+        let profile = LinuxCpl0Profile::new(members, true, board.efer())
+            .with_compatibility32(UnifiedGuest::Windows.compatibility32());
         let cpu = LinuxVcpuCells::from_vcpu(board.vcpu(BOOT_VCPU_INDEX).expect("boot vCPU"));
         let pci = Cell::new(board.pci_config_address());
         if board.bus().msr_gp_journal().is_none() {
@@ -2446,7 +2452,8 @@ fn run_firmware_unified_guest_inner(
 
     // The members come from the guest (`UnifiedGuest::cpl0_set_members`, the one list).
     let members = guest.cpl0_set_members();
-    let profile = LinuxCpl0Profile::new(members, true, board.efer());
+    let profile = LinuxCpl0Profile::new(members, true, board.efer())
+        .with_compatibility32(guest.compatibility32());
     let cpu_cells = LinuxVcpuCells::from_vcpu(
         board
             .vcpu(BOOT_VCPU_INDEX)
@@ -15277,6 +15284,743 @@ mod tests {
         (boot, file)
     }
 
+    fn compatibility_event_board(vector: u8) -> LinuxDirectBoot {
+        let (mut boot, _) = c1_board(&[0x40, 0x0f], 0x202, &[(vector, 0x8e)]);
+        write_phys(&mut boot, USER_HANDLER_AT, &[0x48, 0xcf]);
+        write_phys(
+            &mut boot,
+            USER_GDT + 0x20,
+            &0x00cf_fb20_0000_ffffu64.to_le_bytes(),
+        );
+        let state = boot.board.state_mut();
+        state.rip = USER_CODE_AT - 0x20_0000;
+        state.cs_selector = Some(0x23);
+        state.cs_cache = Some(od_isa::CodeSegmentDescriptorCache {
+            base: 0x20_0000,
+            limit: u32::MAX,
+            access: 0xfb,
+            flags: 0xc,
+        });
+        state.ss_selector = Some(0x1b);
+        state.ss_cache = Some(od_isa::DataSegmentDescriptorCache {
+            base: 0,
+            limit: u32::MAX,
+            access: 0xf3,
+            flags: 0xc,
+        });
+        state.gpr[Register::Rsp as usize] = ENTRY + 0x800;
+        state.gpr[Register::Rax as usize] = 41;
+        state.rflags = 0x202;
+        state.sti_shadow = Some(od_isa::StiShadow::Clear);
+        state.activity = Some(od_isa::CpuActivity::Running);
+        boot
+    }
+
+    #[test]
+    fn compatibility32_test_clears_af_definedness_in_machine_loop() {
+        let mut boot = compatibility_event_board(0x20);
+        write_phys(&mut boot, USER_CODE_AT, &[0x85, 0xf6]);
+        let cli = CliProfile::NonPviLong64V1;
+        let efer = std::cell::Cell::new(boot.board.efer());
+        let set = minimal_set(&cli)
+            .with_user_mode()
+            .with_msr_efer_write(&efer)
+            .with_iretq_compatibility32();
+        let (_, report) = run_set(&mut boot, true, 1, &set);
+        assert_eq!(report.instructions_executed, 1);
+        assert_eq!(report.rflags_defined & (1 << 4), 0);
+        assert_eq!(
+            report.rflags_defined & (od_isa::ARITHMETIC_FLAGS & !(1 << 4)),
+            od_isa::ARITHMETIC_FLAGS & !(1 << 4)
+        );
+    }
+
+    #[test]
+    fn compatibility32_turbo_stats_count_only_retirement() {
+        let Some(arena) = crate::turbo::test_arena() else {
+            return;
+        };
+        let Some(mut engine) = crate::turbo::TurboEngine::new(arena) else {
+            return;
+        };
+        let mut boot = compatibility_event_board(0x20);
+        let (cr3, efer) = (boot.board.cr3(), boot.board.efer());
+        let mut state = boot.board.state().clone();
+        state.cr3 = Some(cr3);
+        let cli = CliProfile::NonPviLong64V1;
+        let efer_cell = std::cell::Cell::new(efer);
+        let set = minimal_set(&cli)
+            .with_user_mode()
+            .with_msr_efer_write(&efer_cell)
+            .with_iretq_compatibility32();
+        let report = crate::paged_memory_adapter::run_cpl0_set_paged_turbo(
+            &mut state,
+            boot.board.bus_mut(),
+            cr3,
+            efer,
+            long64(),
+            8,
+            INTEGER_FLAGS,
+            &set,
+            None,
+            || false,
+            |_| {},
+            None,
+            crate::turbo::TurboHook {
+                engine: &mut engine,
+                exact_irq_poll: false,
+                short_quantum: false,
+                tick: None,
+                fast_quantum: None,
+                native_stop: None,
+                kick_peer: None,
+            },
+            None,
+        );
+        assert_eq!(report.instructions_executed, 1);
+        assert_eq!(
+            report.exit,
+            PagedCpl0SetExit::Run(RunExit::Unsupported { opcode: 0x0f })
+        );
+        assert_eq!(engine.stats.compatibility32_retired, 1);
+        assert_eq!(engine.stats.general_steps, 0);
+    }
+
+    #[test]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn compatibility32_native_and_fallback_have_separate_counts() {
+        let mut boot = compatibility_event_board(0x20);
+        write_phys(&mut boot, USER_CODE_AT, &[0x40, 0x85, 0xf6, 0x0f]);
+        let (cr3, efer) = (boot.board.cr3(), boot.board.efer());
+        let mut state = boot.board.state().clone();
+        state.rip = USER_CODE_AT;
+        state.cs_cache.as_mut().unwrap().base = 0;
+        state.cr3 = Some(cr3);
+        let cli = CliProfile::NonPviLong64V1;
+        let efer_cell = std::cell::Cell::new(efer);
+        let set = minimal_set(&cli)
+            .with_user_mode()
+            .with_msr_efer_write(&efer_cell)
+            .with_iretq_compatibility32();
+        let mut engine =
+            crate::turbo::TurboEngine::new(crate::turbo::test_arena().expect("JIT arena"))
+                .expect("engine");
+        engine.compatibility32_enabled = true;
+        let report = crate::paged_memory_adapter::run_cpl0_set_paged_turbo(
+            &mut state,
+            boot.board.bus_mut(),
+            cr3,
+            efer,
+            long64(),
+            8,
+            INTEGER_FLAGS,
+            &set,
+            None,
+            || false,
+            |_| {},
+            None,
+            crate::turbo::TurboHook {
+                engine: &mut engine,
+                exact_irq_poll: false,
+                short_quantum: false,
+                tick: None,
+                fast_quantum: None,
+                native_stop: None,
+                kick_peer: None,
+            },
+            None,
+        );
+        assert_eq!(report.instructions_executed, 2);
+        assert_eq!(
+            report.exit,
+            PagedCpl0SetExit::Run(RunExit::Unsupported { opcode: 0x0f })
+        );
+        assert_eq!(engine.stats.compatibility32_native_retired, 1);
+        assert_eq!(engine.stats.compatibility32_retired, 1);
+        assert_eq!(engine.stats.general_steps, 0);
+    }
+
+    #[test]
+    fn compatibility32_locked_xadd_readonly_page_fault_rolls_back() {
+        let mut boot = compatibility_event_board(0x20);
+        let target = USER_CODE_AT + 0x200;
+        let mut code = vec![0xf0, 0x0f, 0xc1, 0x05];
+        code.extend_from_slice(&(target as u32).to_le_bytes());
+        write_phys(&mut boot, USER_CODE_AT, &code);
+        write_phys(&mut boot, target, &0x1122_3344u32.to_le_bytes());
+        let pde = user_code_pde(&boot);
+        let mut raw = [0; 8];
+        read(&mut boot.board, pde, &mut raw).unwrap();
+        write_phys(
+            &mut boot,
+            pde,
+            &(u64::from_le_bytes(raw) & !2).to_le_bytes(),
+        );
+        let cr3 = boot.board.cr3();
+        let cpu = boot.board.state_mut();
+        cpu.rip = USER_CODE_AT;
+        cpu.cs_cache.as_mut().unwrap().base = 0;
+        cpu.ds_selector = 0x1b;
+        cpu.ds_cache = Some(od_isa::DataSegmentDescriptorCache {
+            base: 0,
+            limit: u32::MAX,
+            access: 0xf3,
+            flags: 0xc,
+        });
+        cpu.cr3 = Some(cr3);
+        cpu.idtr = None;
+        cpu.gpr[Register::Rax as usize] = 0xaabb_ccdd_0000_0001;
+        let before = cpu.clone();
+        let cli = CliProfile::NonPviLong64V1;
+        let efer = std::cell::Cell::new(boot.board.efer());
+        let set = minimal_set(&cli)
+            .with_user_mode()
+            .with_msr_efer_write(&efer)
+            .with_iretq_compatibility32();
+        let (state, report) = run_set(&mut boot, true, 1, &set);
+        assert_eq!(report.instructions_executed, 0);
+        let fault = report.page_fault.as_ref().expect("write-protection fault");
+        assert_eq!(fault.saved_rip(), USER_CODE_AT);
+        assert_eq!(fault.cr2_value(), target);
+        assert_eq!(fault.fault().error_code, Some(7)); // present, write, user
+        assert_eq!(state, before);
+        assert_eq!(read_qword(&mut boot, target) as u32, 0x1122_3344);
+    }
+
+    #[test]
+    fn compatibility32_or_memory_fault_uses_write_intent() {
+        for present in [true, false] {
+            let mut boot = compatibility_event_board(0x20);
+            let target = if present {
+                USER_CODE_AT + 0x200
+            } else {
+                0x0080_0000
+            };
+            let mut code = vec![0x83, 0x0d];
+            code.extend_from_slice(&(target as u32).to_le_bytes());
+            code.push(0xff);
+            write_phys(&mut boot, USER_CODE_AT, &code);
+            if present {
+                write_phys(&mut boot, target, &0x12345678u32.to_le_bytes());
+            }
+            let cr3 = boot.board.cr3();
+            let pde = if present {
+                user_code_pde(&boot)
+            } else {
+                cr3 + 2 * 0x1000 + (target / (2 * MIB)) * 8
+            };
+            if present {
+                let mut raw = [0; 8];
+                read(&mut boot.board, pde, &mut raw).unwrap();
+                write_phys(
+                    &mut boot,
+                    pde,
+                    &(u64::from_le_bytes(raw) & !2).to_le_bytes(),
+                );
+            } else {
+                write_phys(&mut boot, pde, &0u64.to_le_bytes());
+            }
+            let cpu = boot.board.state_mut();
+            cpu.rip = USER_CODE_AT;
+            cpu.cs_cache.as_mut().unwrap().base = 0;
+            cpu.ds_selector = 0x1b;
+            cpu.ds_cache = Some(od_isa::DataSegmentDescriptorCache {
+                base: 0,
+                limit: u32::MAX,
+                access: 0xf3,
+                flags: 0xc,
+            });
+            cpu.cr3 = Some(cr3);
+            cpu.idtr = None;
+            let before = cpu.clone();
+            let cli = CliProfile::NonPviLong64V1;
+            let efer = std::cell::Cell::new(boot.board.efer());
+            let set = minimal_set(&cli)
+                .with_user_mode()
+                .with_msr_efer_write(&efer)
+                .with_iretq_compatibility32();
+            let (state, report) = run_set(&mut boot, true, 1, &set);
+            let fault = report.page_fault.as_ref().expect("write-intent fault");
+            assert_eq!(fault.saved_rip(), USER_CODE_AT);
+            assert_eq!(fault.cr2_value(), target);
+            assert_eq!(fault.fault().error_code, Some(if present { 7 } else { 6 }));
+            assert_eq!(report.instructions_executed, 0);
+            assert_eq!(state, before);
+            if present {
+                assert_eq!(read_qword(&mut boot, target) as u32, 0x12345678);
+            }
+        }
+    }
+
+    #[test]
+    fn compatibility32_ret_stack_page_fault_is_restartable() {
+        let mut boot = compatibility_event_board(0x20);
+        write_phys(&mut boot, USER_CODE_AT, &[0xc2, 8, 0]);
+        let cr3 = boot.board.cr3();
+        const STACK: u64 = 0x0080_0000;
+        let pde = cr3 + 2 * 0x1000 + (STACK / (2 * MIB)) * 8;
+        write_phys(&mut boot, pde, &0u64.to_le_bytes());
+        let cpu = boot.board.state_mut();
+        cpu.rip = USER_CODE_AT;
+        cpu.cs_cache.as_mut().unwrap().base = 0;
+        cpu.gpr[Register::Rsp as usize] = 0xaabb_ccdd_0080_0000;
+        cpu.cr3 = Some(cr3);
+        cpu.idtr = None;
+        let before = cpu.clone();
+        let cli = CliProfile::NonPviLong64V1;
+        let efer = std::cell::Cell::new(boot.board.efer());
+        let set = minimal_set(&cli)
+            .with_user_mode()
+            .with_msr_efer_write(&efer)
+            .with_iretq_compatibility32();
+        let (state, report) = run_set(&mut boot, true, 1, &set);
+        assert_eq!(report.instructions_executed, 0);
+        let fault = report.page_fault.as_ref().expect("stack fetch fault");
+        assert_eq!(fault.saved_rip(), USER_CODE_AT);
+        assert_eq!(fault.cr2_value(), STACK);
+        assert_eq!(fault.fault().error_code, Some(4));
+        assert_eq!(state, before);
+    }
+
+    #[test]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn compatibility32_native_stops_for_locked_xadd_and_matches_paged_interpreter() {
+        let target = USER_CODE_AT + 0x200;
+        let mut code = vec![0x33, 0xc0, 0x83, 0xec, 0x0c, 0x40, 0xf0, 0x0f, 0xc1, 0x05];
+        code.extend_from_slice(&(target as u32).to_le_bytes());
+        code.extend_from_slice(&[0x40, 0x0f]);
+        let prepare = || {
+            let mut boot = compatibility_event_board(0x20);
+            write_phys(&mut boot, USER_CODE_AT, &code);
+            write_phys(&mut boot, target, &u32::MAX.to_le_bytes());
+            let cpu = boot.board.state_mut();
+            cpu.rip = USER_CODE_AT;
+            cpu.cs_cache.as_mut().unwrap().base = 0;
+            cpu.ds_selector = 0x1b;
+            cpu.ds_cache = Some(od_isa::DataSegmentDescriptorCache {
+                base: 0,
+                limit: u32::MAX,
+                access: 0xf3,
+                flags: 0xc,
+            });
+            cpu.gpr[Register::Rax as usize] = 0xaabb_ccdd_1234_5678;
+            boot
+        };
+        let mut reference_boot = prepare();
+        let mut native_boot = prepare();
+        let (cr3, efer) = (native_boot.board.cr3(), native_boot.board.efer());
+        let cli = CliProfile::NonPviLong64V1;
+        let efer_cell = std::cell::Cell::new(efer);
+        let set = minimal_set(&cli)
+            .with_user_mode()
+            .with_msr_efer_write(&efer_cell)
+            .with_iretq_compatibility32();
+        let (reference, reference_report) = run_set(&mut reference_boot, true, 8, &set);
+        let mut state = native_boot.board.state().clone();
+        state.cr3 = Some(cr3);
+        let mut engine =
+            crate::turbo::TurboEngine::new(crate::turbo::test_arena().expect("JIT arena"))
+                .expect("engine");
+        engine.compatibility32_enabled = true;
+        let report = crate::paged_memory_adapter::run_cpl0_set_paged_turbo(
+            &mut state,
+            native_boot.board.bus_mut(),
+            cr3,
+            efer,
+            long64(),
+            8,
+            INTEGER_FLAGS,
+            &set,
+            None,
+            || false,
+            |_| {},
+            None,
+            crate::turbo::TurboHook {
+                engine: &mut engine,
+                exact_irq_poll: false,
+                short_quantum: false,
+                tick: None,
+                fast_quantum: None,
+                native_stop: None,
+                kick_peer: None,
+            },
+            None,
+        );
+        assert_eq!(report.exit, reference_report.exit);
+        assert_eq!(report.instructions_executed, 5);
+        assert_eq!(report.rflags_defined, reference_report.rflags_defined);
+        assert_eq!(state, reference);
+        assert_eq!(state.gpr[Register::Rax as usize], 0xaabb_ccdd_0000_0000);
+        assert_eq!(read_qword(&mut native_boot, target) as u32, 0);
+        assert_eq!(read_qword(&mut reference_boot, target) as u32, 0);
+        assert_eq!(engine.stats.compatibility32_native_retired, 4);
+        assert_eq!(engine.stats.compatibility32_retired, 1);
+    }
+
+    #[test]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn compatibility32_native_same_pc_modes_match_interpreter_and_reuse_slots() {
+        let arena = crate::turbo::test_arena().expect("test JIT arena");
+        let mut engine = crate::turbo::TurboEngine::new(arena).expect("test turbo engine");
+        engine.compatibility32_enabled = true;
+        let mut boot = compatibility_event_board(0x20);
+        write_phys(&mut boot, USER_CODE_AT, &[0x40, 0x90, 0x0f, 0x05]);
+        let (cr3, efer) = (boot.board.cr3(), boot.board.efer());
+        let cli = CliProfile::NonPviLong64V1;
+        let efer_cell = std::cell::Cell::new(efer);
+        let set = minimal_set(&cli)
+            .with_user_mode()
+            .with_msr_efer_write(&efer_cell)
+            .with_iretq_compatibility32();
+        let mut original = boot.board.state().clone();
+        original.rip = USER_CODE_AT;
+        original.cr3 = Some(cr3);
+        original.cs_cache.as_mut().unwrap().base = 0;
+        original.gpr[Register::Rax as usize] = 0xdead_beef_0000_0029;
+        let mut expected = Vec::new();
+        for compat in [true, false] {
+            let mut input = original.clone();
+            input.cs_cache.as_mut().unwrap().flags = if compat { 0xc } else { 0xa };
+            *boot.board.state_mut() = input;
+            expected.push(run_set(&mut boot, true, 1, &set));
+        }
+        let mut warm_compiled = 0;
+        for (iteration, compat) in [true, false, true, false].into_iter().enumerate() {
+            let mut state = original.clone();
+            state.cs_cache.as_mut().unwrap().flags = if compat { 0xc } else { 0xa };
+            let before = engine.stats.retired;
+            let compat_before = engine.stats.compatibility32_native_retired;
+            let report = crate::paged_memory_adapter::run_cpl0_set_paged_turbo(
+                &mut state,
+                boot.board.bus_mut(),
+                cr3,
+                efer,
+                long64(),
+                1,
+                INTEGER_FLAGS,
+                &set,
+                None,
+                || false,
+                |_| {},
+                None,
+                crate::turbo::TurboHook {
+                    engine: &mut engine,
+                    exact_irq_poll: false,
+                    short_quantum: false,
+                    tick: None,
+                    fast_quantum: None,
+                    native_stop: None,
+                    kick_peer: None,
+                },
+                None,
+            );
+            let (reference, reference_report) = &expected[usize::from(!compat)];
+            assert_eq!(report.instructions_executed, 1);
+            assert_eq!(engine.stats.retired, before + 1, "must execute native code");
+            assert_eq!(
+                engine.stats.compatibility32_native_retired,
+                compat_before + u64::from(compat)
+            );
+            assert_eq!(report.rflags_defined, reference_report.rflags_defined);
+            assert_eq!(state, *reference);
+            if iteration == 1 {
+                warm_compiled = engine.stats.compiled_blocks;
+            }
+            if iteration > 1 {
+                assert_eq!(
+                    engine.stats.compiled_blocks, warm_compiled,
+                    "warm slot must reuse code"
+                );
+            }
+        }
+        assert!(engine.stats.slot_switches >= 2);
+        assert_eq!(
+            expected[0].0.gpr[Register::Rax as usize],
+            0xdead_beef_0000_002a
+        );
+        assert_eq!(expected[1].0.rip, USER_CODE_AT + 2);
+        for invalid_cs in [true, false] {
+            let mut input = original.clone();
+            if invalid_cs {
+                input.cs_cache.as_mut().unwrap().access = 0x7b;
+            } else {
+                input.rip = 1u64 << 32;
+            }
+            *boot.board.state_mut() = input.clone();
+            let (reference, reference_report) = run_set(&mut boot, true, 1, &set);
+            let before = engine.stats.retired;
+            let report = crate::paged_memory_adapter::run_cpl0_set_paged_turbo(
+                &mut input,
+                boot.board.bus_mut(),
+                cr3,
+                efer,
+                long64(),
+                1,
+                INTEGER_FLAGS,
+                &set,
+                None,
+                || false,
+                |_| {},
+                None,
+                crate::turbo::TurboHook {
+                    engine: &mut engine,
+                    exact_irq_poll: false,
+                    short_quantum: false,
+                    tick: None,
+                    fast_quantum: None,
+                    native_stop: None,
+                    kick_peer: None,
+                },
+                None,
+            );
+            assert_eq!(report.exit, reference_report.exit);
+            assert_eq!(input, reference);
+            assert_eq!(engine.stats.retired, before);
+        }
+        engine.enable_profile(false);
+        let mut state = original.clone();
+        let report = crate::paged_memory_adapter::run_cpl0_set_paged_turbo(
+            &mut state,
+            boot.board.bus_mut(),
+            cr3,
+            efer,
+            long64(),
+            3,
+            INTEGER_FLAGS,
+            &set,
+            None,
+            || false,
+            |_| {},
+            None,
+            crate::turbo::TurboHook {
+                engine: &mut engine,
+                exact_irq_poll: false,
+                short_quantum: false,
+                tick: None,
+                fast_quantum: None,
+                native_stop: None,
+                kick_peer: None,
+            },
+            None,
+        );
+        assert_eq!(
+            report.exit,
+            PagedCpl0SetExit::Run(RunExit::Unsupported { opcode: 0x0f })
+        );
+        assert!(engine.take_slow_decode(state.rip).is_none());
+        assert!(engine.report().contains("no-code"));
+    }
+
+    #[test]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn compatibility32_native_register_forms_match_interpreter() {
+        for (code, eax) in [
+            (&[0x8b, 0xc2][..], 0x1234_5678_9999_9999u64),
+            (&[0xb8, 0x78, 0x56, 0x34, 0x12][..], 0x1234_5678_9999_9999),
+            (&[0x40][..], 0x1234_5678_ffff_ffff),
+            (&[0x48][..], 0x1234_5678_0000_0000),
+            (&[0x33, 0xc0][..], 0x1234_5678_ffff_ffff),
+            (&[0x83, 0xec, 0x0c][..], 0x1234_5678_0000_0000),
+        ] {
+            let mut boot = compatibility_event_board(0x20);
+            write_phys(&mut boot, USER_CODE_AT, code);
+            let (cr3, efer) = (boot.board.cr3(), boot.board.efer());
+            let cpu = boot.board.state_mut();
+            cpu.rip = USER_CODE_AT;
+            cpu.cs_cache.as_mut().unwrap().base = 0;
+            cpu.gpr[Register::Rax as usize] = eax;
+            cpu.gpr[Register::Rdx as usize] = 0xabcd_ef01_7654_3210;
+            cpu.rflags |= 1; // INC/DEC preserve CF.
+            let cli = CliProfile::NonPviLong64V1;
+            let efer_cell = std::cell::Cell::new(efer);
+            let set = minimal_set(&cli)
+                .with_user_mode()
+                .with_msr_efer_write(&efer_cell)
+                .with_iretq_compatibility32();
+            let (reference, expected) = run_set(&mut boot, true, 1, &set);
+            let mut state = boot.board.state().clone();
+            state.cr3 = Some(cr3);
+            let mut engine =
+                crate::turbo::TurboEngine::new(crate::turbo::test_arena().expect("JIT arena"))
+                    .expect("turbo engine");
+            engine.compatibility32_enabled = true;
+            let report = crate::paged_memory_adapter::run_cpl0_set_paged_turbo(
+                &mut state,
+                boot.board.bus_mut(),
+                cr3,
+                efer,
+                long64(),
+                1,
+                INTEGER_FLAGS,
+                &set,
+                None,
+                || false,
+                |_| {},
+                None,
+                crate::turbo::TurboHook {
+                    engine: &mut engine,
+                    exact_irq_poll: false,
+                    short_quantum: false,
+                    tick: None,
+                    fast_quantum: None,
+                    native_stop: None,
+                    kick_peer: None,
+                },
+                None,
+            );
+            assert_eq!(engine.stats.retired, 1, "native opcode {code:x?}");
+            assert_eq!(report.rflags_defined, expected.rflags_defined);
+            assert_eq!(state, reference, "opcode {code:x?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "explicit priority-controlled Compat32 native measurement"]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn compatibility32_native_benchmark_interpreter_cold_warm() {
+        use std::time::{Duration, Instant};
+        let mut boot = compatibility_event_board(0x20);
+        let code = [0x8b, 0xc0, 0x40, 0x48, 0x90].repeat(16);
+        write_phys(&mut boot, USER_CODE_AT, &code);
+        let (cr3, efer) = (boot.board.cr3(), boot.board.efer());
+        let cli = CliProfile::NonPviLong64V1;
+        let efer_cell = std::cell::Cell::new(efer);
+        let set = minimal_set(&cli)
+            .with_user_mode()
+            .with_msr_efer_write(&efer_cell)
+            .with_iretq_compatibility32();
+        let mut initial = boot.board.state().clone();
+        initial.rip = USER_CODE_AT;
+        initial.cr3 = Some(cr3);
+        initial.cs_cache.as_mut().unwrap().base = 0;
+        initial.gpr[Register::Rax as usize] = 0xdead_beef_0000_0029;
+        *boot.board.state_mut() = initial.clone();
+        let (reference, report) = run_set(&mut boot, true, 64, &set);
+        assert_eq!(report.instructions_executed, 64);
+        let make_engine = || {
+            let mut engine =
+                crate::turbo::TurboEngine::new(crate::turbo::test_arena().expect("JIT arena"))
+                    .expect("turbo engine");
+            engine.compatibility32_enabled = true;
+            engine
+        };
+        for trial in 0..5 {
+            let mut warm = make_engine();
+            let mut warm_state = initial.clone();
+            let warmed = crate::paged_memory_adapter::run_cpl0_set_paged_turbo(
+                &mut warm_state,
+                boot.board.bus_mut(),
+                cr3,
+                efer,
+                long64(),
+                64,
+                INTEGER_FLAGS,
+                &set,
+                None,
+                || false,
+                |_| {},
+                None,
+                crate::turbo::TurboHook {
+                    engine: &mut warm,
+                    exact_irq_poll: false,
+                    short_quantum: false,
+                    tick: None,
+                    fast_quantum: None,
+                    native_stop: None,
+                    kick_peer: None,
+                },
+                None,
+            );
+            assert_eq!(warmed.instructions_executed, 64);
+            assert_eq!(warmed.rflags_defined, report.rflags_defined);
+            assert_eq!(warm_state, reference);
+            let mut times = [Duration::ZERO; 3];
+            let mut checksum = 0u64;
+            let order = if trial % 2 == 0 {
+                [(0, 100), (1, 5), (2, 100)]
+            } else {
+                [(2, 100), (1, 5), (0, 100)]
+            };
+            for (variant, iterations) in order {
+                for _ in 0..iterations {
+                    let mut state = initial.clone();
+                    if variant == 0 {
+                        let start = Instant::now();
+                        let measured = run_cpl0_set_paged_2m_ram_observed(
+                            &mut state,
+                            boot.board.bus_mut(),
+                            cr3,
+                            efer,
+                            long64(),
+                            64,
+                            INTEGER_FLAGS,
+                            &set,
+                            None,
+                            || false,
+                            |_| {},
+                            false,
+                            None,
+                            None,
+                            None,
+                            None,
+                        );
+                        times[variant] += start.elapsed();
+                        assert_eq!(measured.instructions_executed, 64);
+                        assert_eq!(measured.rflags_defined, report.rflags_defined);
+                    } else {
+                        let mut fresh;
+                        let engine = if variant == 1 {
+                            fresh = make_engine();
+                            &mut fresh
+                        } else {
+                            &mut warm
+                        };
+                        let before = engine.stats.retired;
+                        let start = Instant::now();
+                        let report = crate::paged_memory_adapter::run_cpl0_set_paged_turbo(
+                            &mut state,
+                            boot.board.bus_mut(),
+                            cr3,
+                            efer,
+                            long64(),
+                            64,
+                            INTEGER_FLAGS,
+                            &set,
+                            None,
+                            || false,
+                            |_| {},
+                            None,
+                            crate::turbo::TurboHook {
+                                engine,
+                                exact_irq_poll: false,
+                                short_quantum: false,
+                                tick: None,
+                                fast_quantum: None,
+                                native_stop: None,
+                                kick_peer: None,
+                            },
+                            None,
+                        );
+                        times[variant] += start.elapsed();
+                        assert_eq!(report.instructions_executed, 64);
+                        assert_eq!(report.rflags_defined, warmed.rflags_defined);
+                        assert_eq!(engine.stats.retired - before, 64);
+                    }
+                    assert_eq!(state, reference);
+                    checksum ^=
+                        state.gpr[0].rotate_left((variant + 1) as u32) ^ state.rflags ^ state.rip;
+                    std::hint::black_box(&state);
+                }
+            }
+            eprintln!(
+                "compat32_bench trial={trial} instructions_per_run=64 interpreter_ns_per_run={} cold_ns_per_run={} warm_ns_per_run={} checksum={checksum:#x}",
+                times[0].as_nanos() / 100,
+                times[1].as_nanos() / 5,
+                times[2].as_nanos() / 100
+            );
+        }
+    }
+
     /// The delivery frame on the RSP0 stack: (RIP, CS, SS, error code).
     fn c1_frame(boot: &mut LinuxDirectBoot, error_code: bool) -> (u64, u64, u64, Option<u64>) {
         let frame = USER_RSP0 & !15;
@@ -15607,6 +16351,162 @@ mod tests {
         assert_eq!(record.gpr[Register::Rax as usize], 0x53);
         assert_eq!(record.gpr[Register::Rsp as usize], ENTRY + 0x800);
         assert_eq!(record.unsupported_opcode, Some(0x05));
+    }
+
+    #[test]
+    fn compatibility32_fault_handler_returns_and_executes_its_own_decoder() {
+        use std::cell::Cell;
+        const TARGET: u64 = 0x0080_0000;
+        const TARGET_EIP: u64 = 0x0060_0000;
+        let make_handler = |_: u64, _: u64| {
+            let mut handler = vec![0x48, 0xc7, 0xc2];
+            handler.extend_from_slice(&0u32.to_le_bytes()); // patched below with PDE address
+            handler.extend_from_slice(&[0x48, 0xc7, 0xc6]);
+            handler.extend_from_slice(&(TARGET as u32 | 0x87).to_le_bytes());
+            handler.extend_from_slice(&[0x48, 0x89, 0x32, 0x48, 0x83, 0xc4, 8, 0x48, 0xcf]);
+            handler
+        };
+        let (mut boot, _) = user_pf_board(&[0x48, 0xcf], &make_handler, true);
+        let pde = user_code_pde(&boot);
+        let target_pde = boot.board.cr3() + 2 * 0x1000 + (TARGET / (2 * MIB)) * 8;
+        let mut raw = [0; 8];
+        read(&mut boot.board, pde, &mut raw).unwrap();
+        write_phys(&mut boot, pde, &(u64::from_le_bytes(raw) | 4).to_le_bytes());
+        write_phys(&mut boot, target_pde, &0u64.to_le_bytes());
+        write_phys(
+            &mut boot,
+            USER_HANDLER_AT + 3,
+            &(target_pde as u32).to_le_bytes(),
+        );
+        write_phys(
+            &mut boot,
+            USER_GDT + 0x20,
+            &0x00cf_fb20_0000_ffffu64.to_le_bytes(),
+        );
+        boot.board.state_mut().gdtr.as_mut().unwrap().limit = 0x57;
+        write_phys(&mut boot, TARGET, &[0x40, 0x0f]); // INC EAX, then honest unsupported.
+        for (offset, value) in [
+            (0u64, TARGET_EIP),
+            (8, 0x23),
+            (16, 0x202),
+            (24, ENTRY + 0x900),
+            (32, 0x1b),
+        ] {
+            write_phys(&mut boot, ENTRY + 0x800 + offset, &value.to_le_bytes());
+        }
+        boot.board.state_mut().gpr[Register::Rax as usize] = 41;
+        let cli = CliProfile::NonPviLong64V1;
+        let efer = Cell::new(boot.board.efer());
+        let set = minimal_set(&cli)
+            .with_user_mode()
+            .with_msr_efer_write(&efer)
+            .with_iretq_compatibility32();
+        let (boundary, budget_report) = run_set(&mut boot, true, 2, &set);
+        assert_eq!(
+            budget_report.exit,
+            PagedCpl0SetExit::Run(RunExit::InstructionBudgetExhausted)
+        );
+        assert_eq!(
+            (
+                budget_report.instructions_executed,
+                budget_report.cpl3_retired,
+                budget_report.delivered_page_faults
+            ),
+            (2, 1, 0)
+        );
+        assert_eq!(boundary.rip, TARGET_EIP);
+        assert_eq!(boundary.cs_selector, Some(0x23));
+        assert_eq!(read_qword(&mut boot, target_pde), 0);
+        let mut observations = LinuxExecutionObservationCollector::default();
+        let mut recorder = crate::linux_checkpoints::CheckpointRecorder::histogram_only();
+        let (cr3, efer_value) = (boot.board.cr3(), boot.board.efer());
+        let mut state = boot.board.state().clone();
+        state.cr3 = Some(cr3);
+        let report = run_cpl0_set_paged_2m_ram_observed(
+            &mut state,
+            boot.board.bus_mut(),
+            cr3,
+            efer_value,
+            long64(),
+            16,
+            INTEGER_FLAGS,
+            &set,
+            None,
+            || false,
+            |_| {},
+            false,
+            None,
+            None,
+            Some(&mut recorder),
+            Some(&mut observations),
+        );
+        assert_eq!(
+            report.exit,
+            PagedCpl0SetExit::Run(RunExit::Unsupported { opcode: 0x0f }),
+            "{report:?}"
+        );
+        assert_eq!(
+            (
+                report.instructions_executed,
+                report.cpl3_retired,
+                report.delivered_page_faults
+            ),
+            (8, 2, 1)
+        );
+        assert_eq!(state.rip, TARGET_EIP + 1);
+        assert_eq!(state.gpr[Register::Rax as usize] as u32, 42);
+        assert_eq!(state.cs_selector, Some(0x23));
+        assert_eq!(state.cr2, Some(TARGET));
+        let histogram = recorder.take_op_histogram().unwrap();
+        assert_eq!(histogram.total, 7); // The compat INC is not passed to Long64 histogram.
+        assert_eq!(histogram.by_cpl[3], 1); // Only the Long64 IRETQ, never the compat INC.
+        let observations = observations.finish();
+        let pf = &observations.page_fault_events[0];
+        assert_eq!(
+            (pf.rip, pf.cr2, pf.error_code, pf.cpl),
+            (TARGET_EIP, TARGET, 0x14, 3)
+        );
+        assert!(pf.faulting_context.frame_chain.is_empty());
+        assert_eq!(
+            pf.faulting_context.frame_chain_end,
+            crate::FrameChainEnd::CompatibilityModeNotCaptured
+        );
+        let aligned = USER_RSP0 & !15;
+        assert_eq!(read_qword(&mut boot, aligned - 6 * 8), 0x14);
+        assert_eq!(read_qword(&mut boot, aligned - 5 * 8), TARGET_EIP);
+        assert_eq!(read_qword(&mut boot, aligned - 4 * 8), 0x23);
+    }
+
+    #[test]
+    fn compatibility32_fetch_fault_during_sti_shadow_enters_handler() {
+        use std::cell::Cell;
+        const TARGET: u64 = 0x0080_0000;
+        let (mut boot, _) = user_pf_board(&[0x90], &|_, _| vec![0x90], true);
+        let target_pde = boot.board.cr3() + 2 * 0x1000 + (TARGET / (2 * MIB)) * 8;
+        write_phys(&mut boot, target_pde, &0u64.to_le_bytes());
+        let state = boot.board.state_mut();
+        state.rip = TARGET;
+        state.cs_selector = Some(0x23);
+        state.cs_cache = Some(od_isa::CodeSegmentDescriptorCache {
+            base: 0,
+            limit: u32::MAX,
+            access: 0xfb,
+            flags: 0xc,
+        });
+        state.ss_selector = Some(0x1b);
+        state.sti_shadow = Some(od_isa::StiShadow::Blocking);
+        let cli = CliProfile::NonPviLong64V1;
+        let efer = Cell::new(boot.board.efer());
+        let set = minimal_set(&cli)
+            .with_user_mode()
+            .with_msr_efer_write(&efer)
+            .with_iretq_compatibility32();
+        let (state, report) = run_set(&mut boot, true, 1, &set);
+        assert_eq!(report.delivered_page_faults, 1, "{report:?}");
+        assert_eq!(report.instructions_executed, 1);
+        assert_eq!(state.rip, USER_HANDLER_AT + 1);
+        assert_eq!(state.sti_shadow, Some(od_isa::StiShadow::Clear));
+        assert_eq!(state.cr2, Some(TARGET));
     }
 
     #[test]
@@ -18469,6 +19369,306 @@ mod tests {
         }
 
         #[test]
+        fn compatibility32_irq_holds_and_returns_to_offset_eip() {
+            for (masked, shadow) in [(true, false), (false, true), (false, false)] {
+                let mut boot = compatibility_event_board(IRQ_VECTOR);
+                let (cr3, efer) = (boot.board.cr3(), boot.board.efer());
+                let mut state = boot.board.state().clone();
+                state.cr3 = Some(cr3);
+                if masked {
+                    state.rflags &= !(1 << 9);
+                }
+                if shadow {
+                    state.sti_shadow = Some(StiShadow::Blocking);
+                }
+                let cli = CliProfile::NonPviLong64V1;
+                let efer_cell = std::cell::Cell::new(efer);
+                let set = minimal_set(&cli)
+                    .with_user_mode()
+                    .with_msr_efer_write(&efer_cell)
+                    .with_iretq_compatibility32();
+                let mut source = ScriptedSource::default();
+                source.0.lock().unwrap().pending = Some(IRQ_VECTOR);
+                let mut counters = IrqCounters::default();
+                let report = run_cpl0_set_paged_2m_ram_with_cpuid_boundary(
+                    &mut state,
+                    boot.board.bus_mut(),
+                    cr3,
+                    efer,
+                    long64(),
+                    if masked || shadow { 1 } else { 2 },
+                    INTEGER_FLAGS,
+                    &set,
+                    None,
+                    || false,
+                    |_| {},
+                    false,
+                    false,
+                    Some(IrqBoundaryHook {
+                        source: &mut source,
+                        counters: &mut counters,
+                        delivered_mirror: None,
+                        boundary_flags: 0,
+                        device_accesses: None,
+                        polled: None,
+                        observation_policy: crate::irq_source::IrqObservationPolicy::CacheableOnly,
+                        cr8: None,
+                    }),
+                );
+                assert_eq!(
+                    report.exit,
+                    PagedCpl0SetExit::Run(RunExit::InstructionBudgetExhausted)
+                );
+                assert_eq!(state.rip, USER_CODE_AT - 0x20_0000 + 1);
+                assert_eq!(state.gpr[Register::Rax as usize] as u32, 42);
+                let script = source.0.lock().unwrap();
+                if masked || shadow {
+                    assert_eq!(script.pending, Some(IRQ_VECTOR));
+                    assert!(script.acked.is_empty());
+                    assert_eq!(counters.irqs_delivered, 0);
+                    assert_eq!(counters.irq_refused_masked, u64::from(masked));
+                    assert_eq!(counters.irq_refused_shadow, u64::from(shadow));
+                } else {
+                    assert_eq!(script.acked, [IRQ_VECTOR]);
+                    assert_eq!(counters.irqs_delivered, 1);
+                    assert_eq!(state.cs_selector, Some(0x23));
+                    assert_eq!(state.ss_selector, Some(0x1b));
+                    assert_eq!(state.gpr[Register::Rsp as usize], ENTRY + 0x800);
+                    drop(script);
+                    let frame = (USER_RSP0 & !15) - 40;
+                    assert_eq!(read_qword(&mut boot, frame), USER_CODE_AT - 0x20_0000);
+                    assert_eq!(read_qword(&mut boot, frame + 8), 0x23);
+                    assert_eq!(read_qword(&mut boot, frame + 24), ENTRY + 0x800);
+                    assert_eq!(read_qword(&mut boot, frame + 32), 0x1b);
+                }
+            }
+        }
+
+        /// Where the native Compat32 code of [`compatibility32_poll_run`] starts: a flat CS (base 0)
+        /// keeps linear and physical addresses equal and lets the engine take the code
+        /// (`compat_native` requires CS base 0 and limit 4 GiB).
+        const COMPAT_POLL_CODE: u64 = USER_CODE_AT + 0x10_0000;
+        /// The poll segment of the engine in [`compatibility32_poll_run`] (the default, set
+        /// explicitly so that `OD_TURBO_POLL_SEGMENT` does not change the test).
+        const COMPAT_POLL_SEGMENT: u64 = 4096;
+
+        /// What [`compatibility32_poll_run`] observed.
+        struct Compat32PollRun {
+            state: LongModeState,
+            report: PagedCpl0SetReport,
+            counters: IrqCounters,
+            stats: crate::turbo::TurboStats,
+            acked: Vec<u8>,
+            pending: Option<u8>,
+            /// The five qwords of the interrupt frame below TSS.RSP0: RIP, CS, RFLAGS, RSP, SS.
+            frame: [u64; 5],
+        }
+
+        /// `count` × `INC EAX` (`40`) and a `0F` the set refuses, run as native Compat32 code at
+        /// CPL3 through `run_cpl0_set_paged_turbo` with `IRQ_VECTOR` pending after `after` polls of
+        /// the source. `exact` is `TurboHook::exact_irq_poll` (the segmented run), `short` is
+        /// `TurboHook::short_quantum`; `interrupts` = false clears IF. `None` on a host without the
+        /// engine.
+        fn compatibility32_poll_run(
+            exact: bool,
+            order: crate::turbo::MemoryOrder,
+            short: bool,
+            count: usize,
+            after: u64,
+            interrupts: bool,
+        ) -> Option<Compat32PollRun> {
+            let arena = crate::turbo::test_arena()?;
+            let mut engine = crate::turbo::TurboEngine::new_for_vcpu_order(0, order, arena)?;
+            engine.compatibility32_enabled = true;
+            engine.poll_segment = COMPAT_POLL_SEGMENT as i64;
+            let mut boot = compatibility_event_board(IRQ_VECTOR);
+            let mut code = vec![0x40u8; count];
+            code.push(0x0f);
+            write_phys(&mut boot, COMPAT_POLL_CODE, &code);
+            // The flat CS in the GDT too, so the handler's IRETQ reloads the same base.
+            write_phys(
+                &mut boot,
+                USER_GDT + 0x20,
+                &0x00cf_fb00_0000_ffffu64.to_le_bytes(),
+            );
+            let (cr3, efer) = (boot.board.cr3(), boot.board.efer());
+            let mut state = boot.board.state().clone();
+            state.rip = COMPAT_POLL_CODE;
+            state.cs_cache.as_mut().unwrap().base = 0;
+            state.cr3 = Some(cr3);
+            if !interrupts {
+                state.rflags &= !(1 << 9);
+            }
+            let cli = CliProfile::NonPviLong64V1;
+            let efer_cell = std::cell::Cell::new(efer);
+            let set = minimal_set(&cli)
+                .with_user_mode()
+                .with_msr_efer_write(&efer_cell)
+                .with_iretq_compatibility32();
+            let mut source = ScriptedSource::default();
+            {
+                let mut script = source.0.lock().unwrap();
+                script.pending = Some(IRQ_VECTOR);
+                script.pending_after_queries = after;
+            }
+            let mut counters = IrqCounters::default();
+            let report = crate::paged_memory_adapter::run_cpl0_set_paged_turbo(
+                &mut state,
+                boot.board.bus_mut(),
+                cr3,
+                efer,
+                long64(),
+                count as u64 + 100,
+                INTEGER_FLAGS,
+                &set,
+                None,
+                || false,
+                |_| {},
+                Some(IrqBoundaryHook {
+                    source: &mut source,
+                    counters: &mut counters,
+                    delivered_mirror: None,
+                    boundary_flags: 0,
+                    device_accesses: None,
+                    polled: None,
+                    observation_policy: crate::irq_source::IrqObservationPolicy::CacheableOnly,
+                    cr8: None,
+                }),
+                crate::turbo::TurboHook {
+                    engine: &mut engine,
+                    exact_irq_poll: exact,
+                    short_quantum: short,
+                    tick: None,
+                    fast_quantum: None,
+                    native_stop: None,
+                    kick_peer: None,
+                },
+                None,
+            );
+            let frame_at = (USER_RSP0 & !15) - 40;
+            let frame =
+                std::array::from_fn(|index| read_qword(&mut boot, frame_at + 8 * index as u64));
+            let script = source.0.lock().unwrap();
+            Some(Compat32PollRun {
+                state,
+                report,
+                counters,
+                stats: engine.stats,
+                acked: script.acked.clone(),
+                pending: script.pending,
+                frame,
+            })
+        }
+
+        /// Since the merge of `main` into `perf-exp` the set loop's exact IRQ poll also runs at
+        /// CPL3, so native Compat32 code (`--turbo-compat32`) on the boot vCPU goes through
+        /// `TurboEngine::run_with_boundary`: the source is polled at the ends of segments of
+        /// `poll_segment` instructions, not after each instruction (ISSUE-799). For 300, 5000 and
+        /// 9000 `INC EAX`, an IRQ pending after 0, 1 or 2 polls, Relaxed and Tso, with and without
+        /// the short quantum: the run ends at the `0F` with every `INC` retired once, the IRQ is
+        /// delivered and acknowledged exactly once through TSS.RSP0, and the saved EIP is where
+        /// the model polls: with the exact poll at the segment end (`after` × 4096, the run's end
+        /// for 300), without it after `after` instructions. With the exact poll every `INC` runs
+        /// natively. With IF = 0 the vector stays pending, nothing is delivered, and only the polled
+        /// boundaries count as masked refusals (the segmented run must not report the boundaries
+        /// inside a segment).
+        #[test]
+        fn compatibility32_native_irq_is_delivered_at_the_poll_segment_end() {
+            let code = COMPAT_POLL_CODE;
+            for order in [
+                crate::turbo::MemoryOrder::Relaxed,
+                crate::turbo::MemoryOrder::Tso,
+            ] {
+                for short in [false, true] {
+                    for (count, after) in [(5000usize, 0u64), (5000, 1), (300, 1), (9000, 2)] {
+                        for exact in [false, true] {
+                            let label = format!(
+                                "order {order:?} short {short} count {count} after {after} exact {exact}"
+                            );
+                            let Some(run) =
+                                compatibility32_poll_run(exact, order, short, count, after, true)
+                            else {
+                                return;
+                            };
+                            assert_eq!(
+                                run.report.exit,
+                                PagedCpl0SetExit::Run(RunExit::Unsupported { opcode: 0x0f }),
+                                "{label}"
+                            );
+                            assert_eq!(run.state.rip, code + count as u64, "{label}");
+                            assert_eq!(
+                                run.state.gpr[Register::Rax as usize] as u32,
+                                41 + count as u32,
+                                "{label}"
+                            );
+                            assert_eq!(run.state.cs_selector, Some(0x23), "{label}");
+                            assert_eq!(run.acked, [IRQ_VECTOR], "{label}");
+                            assert_eq!(run.pending, None, "{label}");
+                            assert_eq!(run.counters.irqs_delivered, 1, "{label}");
+                            // The handler's IRETQ is the only Long64 instruction.
+                            assert_eq!(
+                                run.report.instructions_executed,
+                                count as u64 + 1,
+                                "{label}"
+                            );
+                            let saved_eip = if exact {
+                                code + (after * COMPAT_POLL_SEGMENT).min(count as u64)
+                            } else {
+                                code + after
+                            };
+                            assert_eq!(run.frame[0], saved_eip, "{label}: saved EIP");
+                            assert_eq!(run.frame[1], 0x23, "{label}: saved CS");
+                            assert_eq!(run.frame[3], ENTRY + 0x800, "{label}: saved ESP");
+                            assert_eq!(run.frame[4], 0x1b, "{label}: saved SS");
+                            let native = run.stats.compatibility32_native_retired;
+                            assert_eq!(
+                                native + run.stats.compatibility32_retired,
+                                count as u64,
+                                "{label}"
+                            );
+                            if exact {
+                                assert_eq!(native, count as u64, "{label}: native retirements");
+                            }
+                        }
+                    }
+                    // IF = 0: the pending vector is refused at every poll and never delivered.
+                    for exact in [false, true] {
+                        let label = format!("order {order:?} short {short} IF = 0 exact {exact}");
+                        let Some(run) =
+                            compatibility32_poll_run(exact, order, short, 5000, 0, false)
+                        else {
+                            return;
+                        };
+                        assert_eq!(
+                            run.report.exit,
+                            PagedCpl0SetExit::Run(RunExit::Unsupported { opcode: 0x0f }),
+                            "{label}"
+                        );
+                        assert_eq!(run.state.rip, code + 5000, "{label}");
+                        assert_eq!(
+                            run.state.gpr[Register::Rax as usize] as u32,
+                            5041,
+                            "{label}"
+                        );
+                        assert!(run.acked.is_empty(), "{label}");
+                        assert_eq!(run.pending, Some(IRQ_VECTOR), "{label}");
+                        assert_eq!(run.counters.irqs_delivered, 0, "{label}");
+                        assert_eq!(run.report.instructions_executed, 5000, "{label}");
+                        assert_eq!(
+                            run.stats.compatibility32_native_retired, 5000,
+                            "{label}: native retirements"
+                        );
+                        // Polled boundaries, each a masked refusal: with the exact poll the one
+                        // before the run, the segment end at 4096 and the run's end before the
+                        // `0F`; without it every boundary (5001).
+                        let polls = if exact { 3 } else { 5001 };
+                        assert_eq!(run.counters.irq_refused_masked, polls, "{label}");
+                    }
+                }
+            }
+        }
+
+        #[test]
         fn members_irq_is_on_in_linux_default_off_in_minimal_and_listed_last() {
             assert!(LinuxCpl0SetMembers::linux_default().irq);
             assert!(!LinuxCpl0SetMembers::minimal().irq);
@@ -19100,6 +20300,74 @@ mod tests {
                 .local_apic()
                 .write_icr(0, 0, NMI_ICR)
                 .expect("NMI IPI");
+        }
+
+        #[test]
+        fn compatibility32_nmi_latch_holds_refuses_and_returns_to_offset_eip() {
+            let mut boot = compatibility_event_board(od_isa::NMI_VECTOR);
+            send_nmi(&boot);
+            assert!(boot.board.deliver_pending_nmi(0).is_err());
+            assert!(boot.board.local_apic().pending_nmi());
+            boot.board.state_mut().sti_shadow = Some(StiShadow::Blocking);
+            assert_eq!(
+                boot.board.deliver_pending_nmi_with_compatibility(0, true),
+                Ok(NmiBoundary::Held)
+            );
+            assert!(boot.board.local_apic().pending_nmi());
+            boot.board.state_mut().sti_shadow = Some(StiShadow::Clear);
+            boot.board.state_mut().nmi_blocked = true;
+            assert_eq!(
+                boot.board.deliver_pending_nmi_with_compatibility(0, true),
+                Ok(NmiBoundary::Held)
+            );
+            assert!(boot.board.local_apic().pending_nmi());
+            boot.board.state_mut().nmi_blocked = false;
+            write_phys(
+                &mut boot,
+                USER_IDT_AT + u64::from(od_isa::NMI_VECTOR) * 16 + 5,
+                &[0],
+            );
+            let before = boot.board.state().clone();
+            assert!(
+                boot.board
+                    .deliver_pending_nmi_with_compatibility(0, true)
+                    .is_err()
+            );
+            assert_eq!(boot.board.state(), &before);
+            assert!(boot.board.local_apic().pending_nmi());
+            write_phys(
+                &mut boot,
+                USER_IDT_AT + u64::from(od_isa::NMI_VECTOR) * 16 + 5,
+                &[0x8e],
+            );
+            boot.board.state_mut().rflags &= !(1 << 9); // NMI ignores IF.
+            assert_eq!(
+                boot.board.deliver_pending_nmi_with_compatibility(0, true),
+                Ok(NmiBoundary::Delivered)
+            );
+            assert!(!boot.board.local_apic().pending_nmi());
+            let state = boot.board.state().clone();
+            assert_eq!(state.cs_selector, Some(0x08));
+            assert!(state.nmi_blocked);
+            let frame = state.gpr[Register::Rsp as usize];
+            assert_eq!(read_qword(&mut boot, frame), USER_CODE_AT - 0x20_0000);
+            assert_eq!(read_qword(&mut boot, frame + 8), 0x23);
+            assert_eq!(read_qword(&mut boot, frame + 24), ENTRY + 0x800);
+            assert_eq!(read_qword(&mut boot, frame + 32), 0x1b);
+            let cli = CliProfile::NonPviLong64V1;
+            let efer = std::cell::Cell::new(boot.board.efer());
+            let set = minimal_set(&cli)
+                .with_user_mode()
+                .with_msr_efer_write(&efer)
+                .with_iretq_compatibility32();
+            let (state, report) = run_set(&mut boot, true, 2, &set);
+            assert_eq!(report.instructions_executed, 2);
+            assert_eq!(state.rip, USER_CODE_AT - 0x20_0000 + 1);
+            assert_eq!(state.cs_selector, Some(0x23));
+            assert_eq!(state.ss_selector, Some(0x1b));
+            assert_eq!(state.gpr[Register::Rsp as usize], ENTRY + 0x800);
+            assert_eq!(state.gpr[Register::Rax as usize] as u32, 42);
+            assert!(!state.nmi_blocked);
         }
 
         /// Run `budget` instructions of the set from the board's state and keep the result.

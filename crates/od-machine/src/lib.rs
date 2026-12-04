@@ -23,6 +23,8 @@ mod fetch_cache_sweep;
 mod fetch_translation_cache;
 mod firmware_board;
 
+#[cfg(feature = "s8-20-nvme-fixture")]
+pub use firmware_board::load_firmware_image_multi_candidate;
 #[cfg(feature = "test-support")]
 pub use firmware_board::set_stop_poll_observer_for_test;
 #[cfg(test)]
@@ -340,8 +342,8 @@ pub use cr0_journal::{Cr0Journal, Cr0JournalEntry, Cr0WriteOutcome};
 pub use identity_memory_adapter::{DiagnosticFlatAccess, IdentityMemoryAdapter};
 pub use io_apic::{IO_APIC_MMIO_BASE, IO_APIC_MMIO_SIZE, IoApic, IoApicHandle};
 pub use local_apic::{
-    InterruptAcknowledge, LOCAL_APIC_MMIO_BASE, LOCAL_APIC_MMIO_SIZE, LocalApic, LocalApicHandle,
-    step_apic_base_msr, step_local_apic_cr8,
+    InterruptAcknowledge, LOCAL_APIC_MMIO_BASE, LOCAL_APIC_MMIO_SIZE, LapicTimerDiagnostic,
+    LocalApic, LocalApicHandle, step_apic_base_msr, step_local_apic_cr8,
 };
 pub use msr_gp_journal::{MsrGpEntry, MsrGpJournal};
 

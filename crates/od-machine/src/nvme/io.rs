@@ -171,6 +171,9 @@ fn read(
 ) -> Result<Completion, Status> {
     let transfer = check_transfer(state, command)?;
     let backend = state.backend.as_mut().ok_or(Status::NAMESPACE_NOT_READY)?;
+    if state.write_cache_enabled && command.cdw12 & (1 << 30) != 0 {
+        backend.flush().map_err(|_| Status::INTERNAL_ERROR)?;
+    }
     with_transfer(transfer.bytes(), |data| {
         backend
             .read_sectors(transfer.lba, data)
@@ -195,12 +198,18 @@ fn write(
     }
     // The whole payload is fetched before the backend is touched: a bad PRP
     // leaves the disk unchanged.
+    // Without FUA a write may stay in the volatile write cache while it is
+    // enabled; FUA writes go through.
+    let cached = state.write_cache_enabled && command.cdw12 & (1 << 30) == 0;
     with_transfer(transfer.bytes(), |data| {
         read_from_host_into(dma, command.prp1, command.prp2, transfer.bytes(), data)?;
         let backend = state.backend.as_mut().ok_or(Status::NAMESPACE_NOT_READY)?;
-        backend
-            .write_sectors(transfer.lba, data)
-            .map_err(|_| Status::INTERNAL_ERROR)
+        if cached {
+            backend.write_sectors_cached(transfer.lba, data)
+        } else {
+            backend.write_sectors(transfer.lba, data)
+        }
+        .map_err(|_| Status::INTERNAL_ERROR)
     })?;
     state.io.write_commands += 1;
     state.io.sectors_written += transfer.sectors;

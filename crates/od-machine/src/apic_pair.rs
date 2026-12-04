@@ -251,6 +251,8 @@ pub(crate) struct Timer {
     pub initial: u32,
     pub divide: u32,
     pub start: u64,
+    /// Count at `start`; may differ from `initial` after a live divider change.
+    pub start_count: u32,
 }
 
 impl Timer {
@@ -279,6 +281,7 @@ impl Timer {
             initial: 0,
             divide: 0,
             start: 0,
+            start_count: 0,
         })
     }
     fn divisor(&self) -> u128 {
@@ -286,10 +289,12 @@ impl Timer {
         if n == 7 { 1 } else { 2u128 << n }
     }
     pub fn current(&self) -> u32 {
+        self.current_at(self.clock.snapshot().now_ns())
+    }
+    fn current_at(&self, now: u64) -> u32 {
         let Some(deadline) = self.queue.next_deadline() else {
             return 0;
         };
-        let now = self.clock.snapshot().now_ns();
         if self.lvt & PERIODIC == 0 && deadline <= now {
             return 0;
         }
@@ -297,12 +302,12 @@ impl Timer {
         let ticks = elapsed * u128::from(self.hz) / (1_000_000_000u128 * self.divisor());
         let initial = u128::from(self.initial);
         // An active periodic timer converted to one-shot finishes the current period.
-        let ticks_in_period = if ticks < initial {
-            ticks
+        let start_count = u128::from(self.start_count);
+        if ticks < start_count {
+            (start_count - ticks) as u32
         } else {
-            ticks % initial
-        };
-        (initial - ticks_in_period) as u32
+            (initial - (ticks - start_count) % initial) as u32
+        }
     }
     pub fn due_at(&self, now_ns: u64) -> bool {
         self.queue.next_deadline().is_some_and(|d| d <= now_ns)
@@ -316,7 +321,15 @@ impl Timer {
         let elapsed = u128::from(now_ns - self.start)
             .checked_mul(u128::from(self.hz))
             .ok_or(DeviceError::UnsupportedConfiguration)?;
-        let remaining = period - elapsed % period;
+        let first_period = u128::from(self.start_count)
+            .checked_mul(self.divisor())
+            .and_then(|v| v.checked_mul(1_000_000_000))
+            .ok_or(DeviceError::UnsupportedConfiguration)?;
+        let remaining = if elapsed < first_period {
+            first_period - elapsed
+        } else {
+            period - (elapsed - first_period) % period
+        };
         let duration = remaining.div_ceil(u128::from(self.hz));
         let deadline = u128::from(now_ns)
             .checked_add(duration)
@@ -343,6 +356,21 @@ impl Timer {
             .map_err(|_| DeviceError::UnsupportedConfiguration)?;
         self.initial = count;
         self.start = now_ns;
+        self.start_count = count;
+        Ok(())
+    }
+    /// Retain the visible count and restart the fractional tick phase at this write.
+    pub fn set_divide_at(&mut self, now_ns: u64, divide: u32) -> Result<(), DeviceError> {
+        if self.divide == divide || self.queue.is_empty() {
+            self.divide = divide;
+            return Ok(());
+        }
+        let count = self.current_at(now_ns);
+        let mut updated = self.clone();
+        updated.divide = divide;
+        updated.arm_at(now_ns, count)?;
+        updated.initial = self.initial;
+        *self = updated;
         Ok(())
     }
     pub fn reset(&mut self) -> Result<(), DeviceError> {
@@ -353,6 +381,7 @@ impl Timer {
         self.initial = 0;
         self.divide = 0;
         self.start = self.clock.snapshot().now_ns();
+        self.start_count = 0;
         Ok(())
     }
 }

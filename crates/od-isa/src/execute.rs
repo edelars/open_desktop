@@ -2076,6 +2076,7 @@ pub struct Cpl0ProfileSet<'a> {
     int3: bool,
     cr8_tpr: Option<&'a Cell<u8>>,
     user_mode: bool,
+    iretq_compatibility32: bool,
     syscall: bool,
 }
 
@@ -2116,6 +2117,7 @@ impl<'a> Cpl0ProfileSet<'a> {
             int3: false,
             cr8_tpr: None,
             user_mode: false,
+            iretq_compatibility32: false,
             syscall: false,
         }
     }
@@ -2591,6 +2593,17 @@ impl<'a> Cpl0ProfileSet<'a> {
         self.user_mode
     }
 
+    /// Permit a CPL3 IRETQ into 32-bit compatibility code and stop at the mode boundary.
+    /// This does not enable execution in compatibility mode.
+    pub const fn with_iretq_compatibility32(mut self) -> Self {
+        self.iretq_compatibility32 = true;
+        self
+    }
+
+    pub const fn has_iretq_compatibility32(&self) -> bool {
+        self.iretq_compatibility32
+    }
+
     /// S4-39e: admit the bare `SYSCALL` (`0F 05`, no prefix, no REX) from CPL3, through the
     /// guest MSR cells of the set: `with_msr_efer_write` (EFER.SCE, bit 0), `with_msr_star_write`
     /// (STAR[47:32]), `with_msr_lstar_write` (LSTAR) and `with_msr_syscall_mask_write` (FMASK, the
@@ -2800,6 +2813,7 @@ struct IretqUserBoundary {
     entry: Cell<Option<IretqUserEntry>>,
     commit: bool,
     committed: Cell<bool>,
+    allow_compatibility32: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -30940,6 +30954,23 @@ fn run_with_cpl3_profile_set_inner(
         };
         retired += result.instructions_executed;
         rflags_defined = result.rflags_defined;
+        // An enabled IRETQ may have left Long64. Stop even at the budget boundary before
+        // attempting another decode; the caller can identify the mode from CS and EFER.
+        if result.instructions_executed == 1
+            && decoded
+                .as_ref()
+                .is_some_and(|insn| matches!(insn.operation, Operation::IretQ))
+            && set.iretq_compatibility32
+            && set
+                .msr_efer
+                .is_some_and(|efer| cpl3_compatibility32_state(state, efer.get()))
+        {
+            return Ok(Cpl0ProfileSetResult {
+                exit: Cpl0ProfileSetExit::Run(RunExit::StopAddress),
+                instructions_executed: retired,
+                rflags_defined,
+            });
+        }
         let mut exit = if cr3_effect.is_some() || user_entry.is_some() {
             // Unreachable: MOV CR3 at CPL3 is #GP(0) (class `Privileged`) and IRETQ at CPL3 returns
             // to the same level (`iretq_same_level_cpl3`, S4-39b: not committed either).
@@ -31133,6 +31164,13 @@ pub fn cpl3_entry_admits(state: &LongModeState, set: &Cpl0ProfileSet<'_>) -> boo
     ring3_state_admitted(state)
         && set.syscall_cells_present()
         && set.windows_msr_admission().is_ok()
+}
+
+/// Identify the committed CPL3 compatibility-32 boundary from authoritative CS and EFER.
+pub fn cpl3_compatibility32_state(state: &LongModeState, efer: u64) -> bool {
+    efer & EFER_LMA != 0
+        && state.cs_selector.is_some_and(|selector| selector & 3 == 3)
+        && state.cs_cache.is_some_and(|cs| cs.flags & 0x6 == 0x4)
 }
 
 /// S4-39a Ring3 admission by the cached state: CS selector RPL 3 over a CS cache with DPL 3 and
@@ -31548,6 +31586,8 @@ fn run_cpl0_profile_set_inner<M: GuestMemory>(
         entry: Cell::new(None),
         commit: set.user_mode,
         committed: Cell::new(false),
+        allow_compatibility32: set.iretq_compatibility32
+            && set.msr_efer.is_some_and(|efer| efer.get() & EFER_LMA != 0),
     };
     let mut pio = pio;
     // Shorten the trait-object lifetime to this call; the cell is invariant.
@@ -49624,14 +49664,24 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         // executes the null-selector load only (0..=3, any RPL), inside the CPL0 profile set at
         // CPL0 in Long64. A non-null selector (GDT read, descriptor checks) is refused with the
         // opcode and nothing mutated.
-        // S7-32: any selector (the executor checks it through `mov_to_sreg`).
+        // S7-32: any selector (the executor checks it through `mov_to_sreg`). A lone REX.B
+        // also admits the extended-register form at CPL3 for the Windows user-mode path.
         Operation::LoadFsSelectorReg { .. } | Operation::LoadGsSelectorReg { .. } => {
             instruction.opcode.map == OpcodeMap::Primary
                 && instruction.opcode.byte == 0x8e
-                && instruction.length == 2
-                && instruction.prefixes == Prefixes::default()
-                && control_policy.is_some()
-                && context.privilege == PrivilegeLevel::Ring0
+                && ((instruction.length == 2
+                    && instruction.prefixes == Prefixes::default()
+                    && control_policy.is_some()
+                    && context.privilege == PrivilegeLevel::Ring0)
+                    || (instruction.length == 3
+                        && instruction.prefixes
+                            == (Prefixes {
+                                rex: Some(0x41),
+                                ..Prefixes::default()
+                            })
+                        && (context.privilege == PrivilegeLevel::Ring3
+                            || context.privilege == PrivilegeLevel::Ring0
+                                && control_policy.is_some())))
                 && context.mode == crate::memory::InstructionMode::Long64
         }
         // S4-38L9D: `MOV ES/SS/DS, r16` (`[REX.B] 8E /r`, mod = 11) with any register but the bare
@@ -65168,7 +65218,12 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         // ADR-0023 C1: at CPL3 of the set IRETQ is the return to the same level (the CPL0 cell
         // `iretq_user_entry` is not touched).
         Operation::IretQ if context.privilege == PrivilegeLevel::Ring3 => {
-            return match iretq_same_level_cpl3(state, memory, context) {
+            return match iretq_same_level_cpl3(
+                state,
+                memory,
+                context,
+                iretq_user_entry.is_some_and(|boundary| boundary.allow_compatibility32),
+            ) {
                 Ok(IretqCpl3::Retired) => {
                     *rflags_defined = instruction.flag_effects().apply(*rflags_defined);
                     Ok(StepOutcome::Branched)
@@ -65181,7 +65236,13 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         }
         Operation::IretQ => {
             let commit_user = iretq_user_entry.is_some_and(|boundary| boundary.commit);
-            return match iretq_cpl0(state, memory, context, commit_user) {
+            return match iretq_cpl0(
+                state,
+                memory,
+                context,
+                commit_user,
+                iretq_user_entry.is_some_and(|boundary| boundary.allow_compatibility32),
+            ) {
                 Ok(IretqCpl0::Retired) => {
                     *rflags_defined = instruction.flag_effects().apply(*rflags_defined);
                     Ok(StepOutcome::Branched)
@@ -68045,6 +68106,7 @@ fn iretq_cpl0(
     memory: &mut impl GuestMemory,
     context: AccessContext,
     commit_user: bool,
+    allow_compatibility32: bool,
 ) -> Result<IretqCpl0, MemoryError> {
     let Some(gdtr) = state.gdtr else {
         return Ok(IretqCpl0::NotModeled);
@@ -68115,10 +68177,22 @@ fn iretq_cpl0(
         return Err(selector_fault(11, cs_selector));
     }
     // A compatibility-mode CS (L = 0) is legal but switches the instruction mode.
-    if cs_flags & 0x2 == 0 {
+    let compatibility32 = cs_flags & 0x2 == 0;
+    if compatibility32 && (!user || !commit_user || !allow_compatibility32 || cs_flags & 0x4 == 0) {
         return Ok(IretqCpl0::NotModeled);
     }
     if !canonical(target) {
+        return Err(general_protection());
+    }
+    let cs_limit20 = u32::from(cs_raw.1[0])
+        | (u32::from(cs_raw.1[1]) << 8)
+        | (u32::from(cs_raw.1[6] & 0x0f) << 16);
+    let cs_limit = if cs_flags & 8 != 0 {
+        (cs_limit20 << 12) | 0xfff
+    } else {
+        cs_limit20
+    };
+    if compatibility32 && target > u64::from(cs_limit) {
         return Err(general_protection());
     }
 
@@ -68232,8 +68306,17 @@ fn iretq_cpl0(
     state.nmi_blocked = false;
     state.cs_selector = Some(cs_selector);
     state.cs_cache = Some(crate::state::CodeSegmentDescriptorCache {
-        base: 0,
-        limit: u32::MAX,
+        base: if compatibility32 {
+            u64::from(
+                u32::from(cs_bytes[2])
+                    | (u32::from(cs_bytes[3]) << 8)
+                    | (u32::from(cs_bytes[4]) << 16)
+                    | (u32::from(cs_bytes[7]) << 24),
+            )
+        } else {
+            0
+        },
+        limit: if compatibility32 { cs_limit } else { u32::MAX },
         access: cs_access | 1,
         flags: cs_flags,
     });
@@ -68339,6 +68422,7 @@ fn iretq_same_level_cpl3(
     state: &mut LongModeState,
     memory: &mut impl GuestMemory,
     context: AccessContext,
+    allow_compatibility32: bool,
 ) -> Result<IretqCpl3, MemoryError> {
     const IF: u64 = 1 << 9;
     // CF, PF, AF, ZF, SF, TF, DF, OF, NT and AC, ID (TF is refused below). RF: the pseudocode loads
@@ -68400,7 +68484,8 @@ fn iretq_same_level_cpl3(
     if cs_access & 0x80 == 0 {
         return Err(selector_fault(11, cs_selector));
     }
-    if cs_flags & 0x2 == 0 {
+    let compatibility32 = cs_flags & 0x2 == 0;
+    if compatibility32 && (!allow_compatibility32 || cs_flags & 0x4 == 0) {
         return Ok(IretqCpl3::NotModeled);
     }
 
@@ -68437,6 +68522,17 @@ fn iretq_same_level_cpl3(
     if !canonical(target) {
         return Err(general_protection());
     }
+    let cs_limit20 = u32::from(cs_bytes[0])
+        | (u32::from(cs_bytes[1]) << 8)
+        | (u32::from(cs_bytes[6] & 0x0f) << 16);
+    let cs_limit = if cs_flags & 8 != 0 {
+        (cs_limit20 << 12) | 0xfff
+    } else {
+        cs_limit20
+    };
+    if compatibility32 && target > u64::from(cs_limit) {
+        return Err(general_protection());
+    }
     if new_rflags & POPFQ_CPL0_TF != 0 {
         return Ok(IretqCpl3::NotModeled);
     }
@@ -68468,8 +68564,17 @@ fn iretq_same_level_cpl3(
     state.nmi_blocked = false;
     state.cs_selector = Some(cs_selector);
     state.cs_cache = Some(crate::state::CodeSegmentDescriptorCache {
-        base: 0,
-        limit: u32::MAX,
+        base: if compatibility32 {
+            u64::from(
+                u32::from(cs_bytes[2])
+                    | (u32::from(cs_bytes[3]) << 8)
+                    | (u32::from(cs_bytes[4]) << 16)
+                    | (u32::from(cs_bytes[7]) << 24),
+            )
+        } else {
+            0
+        },
+        limit: if compatibility32 { cs_limit } else { u32::MAX },
         access: cs_access | 1,
         flags: cs_flags,
     });
@@ -69412,7 +69517,7 @@ fn execute_cpuid_leaf(state: &mut LongModeState, profile: CpuidProfile, next_rip
     state.rip = next_rip;
 }
 
-fn logic_result(
+pub(crate) fn logic_result(
     size: OperandSize,
     kind: LogicKind,
     lhs: u64,
@@ -73526,7 +73631,7 @@ const fn sse_alignment_requirement(bytes: usize) -> u8 {
 
 /// [`alignment_check_fault`] as a memory error, for the `?` of the operand helpers.
 #[inline(always)]
-fn alignment_check(
+pub(crate) fn alignment_check(
     state: &LongModeState,
     context: AccessContext,
     address: u64,
@@ -77030,7 +77135,7 @@ fn update_memory_operand(
 /// Width-aware integer arithmetic, using a 128-bit lane for carry/borrow even
 /// at qword width. Intel SDM093 ADD/ADC/SUB/SBB/CMP/INC/DEC/NEG operation and
 /// flags sections. No host signed overflow or width-sized shift is relied upon.
-fn arithmetic_result(
+pub(crate) fn arithmetic_result(
     size: OperandSize,
     kind: ArithmeticKind,
     lhs: u64,
@@ -87178,6 +87283,45 @@ mod tests {
             ((flags & 0x0f) << 4) | ((limit >> 16) as u8 & 0x0f),
             (base >> 24) as u8,
         ]
+    }
+
+    #[test]
+    fn mov_fs_r8w_loads_user_descriptor_and_rejects_privileged_descriptor() {
+        for (access, success) in [(0xf2, true), (0x92, false)] {
+            let mut state = fs_load_state(0, 0x57);
+            state.gpr[Register::R8 as usize] = 0xfeed_0000_0000_0053;
+            let before = state.clone();
+            let mut memory = Memory::new(&[0x41, 0x8e, 0xe0]);
+            memory.bytes.resize(0x58, 0);
+            memory.bytes[0x50..0x58].copy_from_slice(&descriptor(0x1234, 0xffff, access, 0));
+            let result = step(&mut state, &mut memory, AccessContext::default());
+            if success {
+                assert_eq!(result, Ok(StepOutcome::Advanced));
+                assert_eq!(state.rip, 3);
+                assert_eq!(state.fs_selector, 0x53);
+                assert_eq!(state.fs_base, 0x1234);
+                assert_eq!(state.gpr, before.gpr);
+                assert_eq!(memory.bytes[0x55], 0xf3);
+                assert_eq!(
+                    memory.accesses,
+                    [
+                        (AccessKind::Read, 0x1050, 8),
+                        (AccessKind::Write, 0x1050, 8)
+                    ]
+                );
+            } else {
+                assert_eq!(
+                    result,
+                    Ok(StepOutcome::Fault(ArchitecturalFault {
+                        vector: 13,
+                        error_code: Some(0x50),
+                        linear_address: None,
+                    }))
+                );
+                assert_eq!(state, before);
+                assert_eq!(memory.accesses, [(AccessKind::Read, 0x1050, 8)]);
+            }
+        }
     }
 
     #[test]

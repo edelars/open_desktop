@@ -1816,6 +1816,8 @@ pub struct LoadedFirmwareBoard {
     /// installed. Never `Owned` unless that call succeeded.
     clock_driver: BoardClock,
     linux_interleaved_policy: Option<QuantumPolicy>,
+    #[cfg(feature = "s8-20-nvme-fixture")]
+    diagnostic_xhci_boundary_service: bool,
     /// The opt-in checkpoint recorder of the CPL0-set loop (S4-38L4i, observation only). `None`
     /// until [`Self::enable_checkpoints`]; then the loop shows it every instruction boundary.
     checkpoints: Option<CheckpointRecorder>,
@@ -1868,6 +1870,7 @@ pub(crate) fn deliver_pending_nmi_of(
     page_table_root: Option<u64>,
     efer: u64,
     gate: Option<&dyn crate::bus::SplitLockGate>,
+    compatibility32: bool,
 ) -> Result<NmiBoundary, FirmwareBoardError> {
     use od_isa::Cpl0ExternalInterruptDelivery as Delivery;
     use od_isa::Cpl0ExternalInterruptRefusal as Refusal;
@@ -1924,7 +1927,11 @@ pub(crate) fn deliver_pending_nmi_of(
     let paging = Long64ProbeConfig::from_cpu_state(&vcpu.state, paging_root, efer)
         .map_err(|_| FirmwareBoardError::Config("deliver_pending_nmi: no paging for the vCPU"))?;
     let context = AccessContext {
-        mode: InstructionMode::Long64,
+        mode: if compatibility32 && od_isa::execute::cpl3_compatibility32_state(&vcpu.state, efer) {
+            InstructionMode::Compatibility32
+        } else {
+            InstructionMode::Long64
+        },
         privilege: if vcpu.state.cs_selector.is_some_and(|cs| cs & 3 == 3) {
             PrivilegeLevel::Ring3
         } else {
@@ -2216,6 +2223,10 @@ impl LoadedFirmwareBoard {
             cpl: state.cs_selector.map(|selector| (selector & 3) as u8),
             long_mode_model: cpu.legacy.is_none()
                 && cpu.activity() != od_isa::CpuActivity::WaitForSipi,
+            compatibility32_cs: (cpu.legacy.is_none()
+                && od_isa::execute::cpl3_compatibility32_state(state, cpu.guest_efer))
+            .then_some(state.cs_cache)
+            .flatten(),
             activity: state.activity,
         };
         if let Some(legacy) = cpu.legacy {
@@ -2678,6 +2689,14 @@ impl LoadedFirmwareBoard {
         &mut self,
         index: usize,
     ) -> Result<NmiBoundary, FirmwareBoardError> {
+        self.deliver_pending_nmi_with_compatibility(index, false)
+    }
+
+    pub(crate) fn deliver_pending_nmi_with_compatibility(
+        &mut self,
+        index: usize,
+        compatibility32: bool,
+    ) -> Result<NmiBoundary, FirmwareBoardError> {
         const NO_VCPU: FirmwareBoardError =
             FirmwareBoardError::Config("deliver_pending_nmi: no such vCPU");
         let apic = self.lapic.for_cpu(index).ok_or(NO_VCPU)?;
@@ -2690,6 +2709,7 @@ impl LoadedFirmwareBoard {
             Some(self.page_table_root),
             efer,
             None,
+            compatibility32,
         )
     }
 
@@ -2999,6 +3019,59 @@ impl LoadedFirmwareBoard {
     /// counters); `None` without `FirmwareBoardConfig::xhci`.
     pub fn hid_devices(&self) -> Option<HidDevices> {
         self.hid.clone()
+    }
+
+    /// Consume a board stopped by guest Reset and move its primary NVMe backend to its owner.
+    ///
+    /// The owner must have joined all execution workers and must not service any
+    /// retained controller handles. This preserves the exact backend and its lease;
+    /// it does not preserve controller state or detach a running machine safely.
+    pub fn into_reset_nvme_backend(
+        self,
+    ) -> Result<Option<(Box<dyn crate::NvmeBackend + Send>, bool)>, Self> {
+        if !self.nvme_extra.is_empty()
+            || self.tools_nvme.is_some()
+            || !self
+                .acpi_pm
+                .as_ref()
+                .is_some_and(|pm| pm.stop_request() == Some(MachineStopReason::Reset))
+        {
+            return Err(self);
+        }
+        Ok(self
+            .nvme
+            .as_ref()
+            .and_then(|nvme| nvme.take_stopped_backend()))
+    }
+
+    /// Experimental S8-20 candidate: move all attached NVMe backends in ordinal
+    /// order after guest Reset and after all execution workers have joined.
+    #[cfg(feature = "s8-20-nvme-fixture")]
+    pub fn into_reset_nvme_backends(
+        self,
+    ) -> Result<Vec<(Box<dyn crate::NvmeBackend + Send>, bool)>, Self> {
+        if self.tools_nvme.is_some()
+            || !self
+                .acpi_pm
+                .as_ref()
+                .is_some_and(|pm| pm.stop_request() == Some(MachineStopReason::Reset))
+            || self
+                .nvme
+                .iter()
+                .chain(&self.nvme_extra)
+                .any(|nvme| !nvme.has_attached_backend())
+        {
+            return Err(self);
+        }
+        Ok(self
+            .nvme
+            .iter()
+            .chain(&self.nvme_extra)
+            .map(|nvme| {
+                nvme.take_stopped_backend()
+                    .expect("all backends checked while stopped")
+            })
+            .collect())
     }
 
     /// Both committed NVRAM banks, for the owning host between guest quanta.
@@ -3369,6 +3442,18 @@ impl LoadedFirmwareBoard {
         true
     }
 
+    /// Opt every installed vCPU engine into the bounded experimental Compat32 native path.
+    /// Call only for the explicit unified Windows diagnostic profile, before execution.
+    pub fn enable_turbo_compatibility32(&mut self) -> bool {
+        if self.turbo.len() != self.vcpus.len() || self.turbo.iter().any(Option::is_none) {
+            return false;
+        }
+        for engine in self.turbo.iter_mut().flatten() {
+            engine.compatibility32_enabled = true;
+        }
+        true
+    }
+
     /// The unified loop of this board runs the general step only (the reference mode, the
     /// runner's `--no-turbo`): the engine, if any, is dropped (after it stopped watching guest
     /// memory) and never created again.
@@ -3535,6 +3620,34 @@ impl LoadedFirmwareBoard {
     /// Each run starts its scheduler from the given seed.
     pub fn enable_seeded_linux_interleaved(&mut self, seed: u64) -> Result<(), FirmwareBoardError> {
         self.enable_linux_interleaved_with_policy(QuantumPolicy::seeded(seed))
+    }
+
+    /// S8-20 diagnostic: bound hook latency for single-vCPU firmware input.
+    /// Does not alter the default scheduler and is available only in fixture builds.
+    #[cfg(feature = "s8-20-nvme-fixture")]
+    pub fn enable_diagnostic_fixed_interleaved(
+        &mut self,
+        quantum: u64,
+    ) -> Result<(), FirmwareBoardError> {
+        if quantum == 0 {
+            return Err(FirmwareBoardError::Config(
+                "diagnostic quantum must be positive",
+            ));
+        }
+        self.enable_linux_interleaved_with_policy(QuantumPolicy::Fixed(quantum))?;
+        self.diagnostic_xhci_boundary_service = true;
+        Ok(())
+    }
+
+    /// Service work injected by the diagnostic hook before the next CPU turn.
+    #[cfg(feature = "s8-20-nvme-fixture")]
+    pub(crate) fn service_diagnostic_xhci_after_hook(&mut self) {
+        if self.diagnostic_xhci_boundary_service
+            && let Some(xhci) = &self.xhci
+            && xhci.wakeup_pending()
+        {
+            xhci.service(&mut self.bus, |_| {});
+        }
     }
 
     fn enable_linux_interleaved_with_policy(
@@ -5374,6 +5487,7 @@ impl LoadedFirmwareBoard {
             };
             let schedule = match host {
                 Ok(mut host) => {
+                    host.set_compatibility32(set.has_iretq_compatibility32());
                     host.set_quantum_hook(between_quanta.take());
                     scheduler.run(&mut host, instruction_budget)
                 }
@@ -5657,6 +5771,33 @@ pub fn load_firmware_image(
 ) -> Result<LoadedFirmwareBoard, FirmwareBoardError> {
     // The board declares no PCI function: bus 0 stays empty.
     load_firmware_image_with_pci(image, config, PciEcam::new())
+}
+
+/// Experimental S8-20 candidate loader. It uses normal ROM validation and
+/// board assembly, with the multi-controller guard opened only for this call.
+#[cfg(feature = "s8-20-nvme-fixture")]
+pub fn load_firmware_image_multi_candidate(
+    image: &[u8],
+    config: &FirmwareBoardConfig,
+) -> Result<LoadedFirmwareBoard, FirmwareBoardError> {
+    if config.nvme.len() < 2
+        || !config.linux_profile
+        || !config.nvme_pci
+        || !(1..=2).contains(&config.vcpu_count)
+    {
+        return Err(FirmwareBoardError::Config(
+            "S8-20 candidate needs multiple PCI NVMe and one or two firmware vCPUs",
+        ));
+    }
+    load_firmware_image_inner_with_display_profile(
+        image,
+        config,
+        PciEcam::new(),
+        None,
+        None,
+        false,
+        true,
+    )
 }
 
 /// Shared loader. `pci` is registered only when `config.pci_ecam` is set; the
@@ -6509,6 +6650,8 @@ impl AssembledBoard {
             pit_ioapic_source: None,
             clock_driver: BoardClock::Standalone,
             linux_interleaved_policy: None,
+            #[cfg(feature = "s8-20-nvme-fixture")]
+            diagnostic_xhci_boundary_service: false,
             checkpoints: None,
             fetch_cache_report_enabled: false,
             fetch_cache_report: None,
@@ -6621,6 +6764,8 @@ impl AssembledBoard {
             pit_ioapic_source: None,
             clock_driver: BoardClock::Standalone,
             linux_interleaved_policy: None,
+            #[cfg(feature = "s8-20-nvme-fixture")]
+            diagnostic_xhci_boundary_service: false,
             checkpoints: None,
             fetch_cache_report_enabled: false,
             fetch_cache_report: None,
@@ -6660,6 +6805,7 @@ fn load_firmware_image_inner(
         pit_clock,
         apic_timer_clock,
         false,
+        false,
     )
 }
 
@@ -6668,7 +6814,15 @@ pub(crate) fn load_firmware_image_with_display_pci_test_profile(
     image: &[u8],
     config: &FirmwareBoardConfig,
 ) -> Result<LoadedFirmwareBoard, FirmwareBoardError> {
-    load_firmware_image_inner_with_display_profile(image, config, PciEcam::new(), None, None, true)
+    load_firmware_image_inner_with_display_profile(
+        image,
+        config,
+        PciEcam::new(),
+        None,
+        None,
+        true,
+        false,
+    )
 }
 
 fn load_firmware_image_inner_with_display_profile(
@@ -6678,7 +6832,10 @@ fn load_firmware_image_inner_with_display_profile(
     pit_clock: Option<VirtualClockHandle>,
     apic_timer_clock: Option<VirtualClockHandle>,
     display_pci_test_profile: bool,
+    allow_multi_candidate: bool,
 ) -> Result<LoadedFirmwareBoard, FirmwareBoardError> {
+    #[cfg(not(any(test, feature = "s8-20-nvme-fixture")))]
+    let _ = allow_multi_candidate;
     let devices = configured_board_devices(config);
     let mut required_minor = handoff_minor(config, &devices);
     // Minor 17 has two historical meanings (main-branch SMP and stage11 COM2). The merged ROM
@@ -6711,7 +6868,14 @@ fn load_firmware_image_inner_with_display_profile(
         layout,
         display_pci_test_profile,
         #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
-        false,
+        {
+            allow_multi_candidate
+                && cfg!(feature = "s8-20-nvme-fixture")
+                && config.linux_profile
+                && config.nvme_pci
+                && (1..=2).contains(&config.vcpu_count)
+                && !display_pci_test_profile
+        },
     )?
     .load_firmware(image, entry_offset)
 }
@@ -10211,6 +10375,57 @@ mod tests {
         assert_ne!(Some(MachineStopReason::Shutdown), report.stop_reason);
     }
 
+    #[test]
+    fn reset_backend_move_keeps_lease_and_read_only_attachment() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct LeaseProbe(Arc<AtomicUsize>);
+        impl Drop for LeaseProbe {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        impl crate::NvmeBackend for LeaseProbe {
+            fn sector_count(&self) -> u64 {
+                8
+            }
+            fn read_sectors(&mut self, _: u64, _: &mut [u8]) -> Result<(), crate::BackendError> {
+                Ok(())
+            }
+            fn write_sectors(&mut self, _: u64, _: &[u8]) -> Result<(), crate::BackendError> {
+                Ok(())
+            }
+            fn flush(&mut self) -> Result<(), crate::BackendError> {
+                Ok(())
+            }
+        }
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut config = pm_config();
+        config.nvme = vec![NvmeConfig::default()];
+        let image = smp_image(out_byte_image(ACPI_RESET_REG, ACPI_RESET_VALUE));
+        let mut board = load_firmware_image(&image, &config).unwrap();
+        board
+            .nvme()
+            .unwrap()
+            .attach_backend_read_only(Box::new(LeaseProbe(drops.clone())))
+            .unwrap();
+        assert!(board.run_boot(100).unwrap().stop_reason == Some(MachineStopReason::Reset));
+        let (backend, read_only) = board.into_reset_nvme_backend().ok().flatten().unwrap();
+        assert!(read_only);
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            0,
+            "ownership must survive board destruction"
+        );
+        let next = load_firmware_image(&image, &config).unwrap();
+        next.nvme()
+            .unwrap()
+            .attach_backend_read_only(backend)
+            .unwrap();
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(next);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
     // ---- S4-21e: restart of the processors after a stop ----
 
     fn two_vcpu_pm_config() -> FirmwareBoardConfig {
@@ -10434,6 +10649,7 @@ mod tests {
         };
         let image = test_image(&[0xf4], &[(0x2A, &HANDOFF_MINOR_COM2.to_le_bytes())]);
         let mut board = load_firmware_image(&image, &config).unwrap();
+        assert!(!board.enable_turbo_compatibility32());
         let Some(arenas) = crate::turbo::test_arena_parts(2) else {
             assert!(
                 !cfg!(all(target_os = "macos", target_arch = "aarch64")),
@@ -10451,6 +10667,11 @@ mod tests {
             );
             return;
         }
+        assert!(!board.turbo_engine_for(0).unwrap().compatibility32_enabled);
+        assert!(!board.turbo_engine_for(1).unwrap().compatibility32_enabled);
+        assert!(board.enable_turbo_compatibility32());
+        assert!(board.turbo_engine_for(0).unwrap().compatibility32_enabled);
+        assert!(board.turbo_engine_for(1).unwrap().compatibility32_enabled);
         board.set_execution_mode(crate::ExecutionMode::Parallel);
         assert_eq!(
             board.thread_parts().err(),
@@ -10503,6 +10724,8 @@ mod tests {
             .write_icr(0, 1, (5 << 8) | (3 << 14))
             .unwrap();
         assert!(board.apply_pending_startup(1).unwrap().init);
+        assert!(board.turbo_engine_for(0).unwrap().compatibility32_enabled);
+        assert!(board.turbo_engine_for(1).unwrap().compatibility32_enabled);
         assert!(
             board
                 .bus()
@@ -10544,6 +10767,7 @@ mod tests {
             return;
         };
         assert!(parallel.enable_turbo_parts_with_order(arenas, crate::turbo::MemoryOrder::Tso));
+        assert!(parallel.enable_turbo_compatibility32());
         parallel.enable_clock_owner().unwrap();
         drop(
             parallel
@@ -10554,6 +10778,12 @@ mod tests {
             assert_eq!(
                 parallel.turbo_engine_for(vcpu).unwrap().memory_order(),
                 crate::turbo::MemoryOrder::Tso
+            );
+            assert!(
+                parallel
+                    .turbo_engine_for(vcpu)
+                    .unwrap()
+                    .compatibility32_enabled
             );
         }
 

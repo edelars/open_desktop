@@ -1197,6 +1197,7 @@ struct Worker<'s, 'a, 'e, 'b> {
     page_table_root: Option<u64>,
     /// A host quantum can supply EFER independently of the modelled vCPU MSR.
     nmi_efer: Option<u64>,
+    compatibility32: bool,
     cpu: usize,
     fetch_cache: Option<crate::fetch_translation_cache::FetchTranslationCache>,
 }
@@ -1303,6 +1304,7 @@ impl Worker<'_, '_, '_, '_> {
                 self.page_table_root,
                 efer,
                 Some(&gate),
+                self.compatibility32,
             ) {
                 Ok(nmi) => {
                     cell.nmi_delivered
@@ -2245,6 +2247,8 @@ fn run_threads_inner<R>(
                             run,
                             page_table_root,
                             nmi_efer,
+                            compatibility32: windows
+                                && crate::UnifiedGuest::Windows.compatibility32(),
                             cpu,
                             fetch_cache: fetch_cache.then(|| {
                                 FetchTranslationCache::persistent(

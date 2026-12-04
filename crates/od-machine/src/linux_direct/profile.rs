@@ -125,6 +125,7 @@ pub(crate) struct LinuxCpl0Profile {
     members: LinuxCpl0SetMembers,
     user_mode: bool,
     windows_tsc_write: bool,
+    compatibility32: bool,
     msr: MsrProfile,
 }
 
@@ -134,6 +135,7 @@ impl LinuxCpl0Profile {
             members,
             user_mode,
             windows_tsc_write: false,
+            compatibility32: false,
             // The profile names the MSR member; the current guest EFER comes from the vCPU.
             msr: MsrProfile::EferReadOnlyV1(board_efer),
         }
@@ -142,6 +144,11 @@ impl LinuxCpl0Profile {
     /// Enable the pending IA32_TSC write only for a multi-vCPU Windows interleaved profile.
     pub(crate) fn with_windows_interleaved_tsc_write(mut self) -> Self {
         self.windows_tsc_write = true;
+        self
+    }
+
+    pub(crate) fn with_compatibility32(mut self, enabled: bool) -> Self {
+        self.compatibility32 = enabled;
         self
     }
 
@@ -157,6 +164,9 @@ impl LinuxCpl0Profile {
         record_member(format_args!("cli"));
         let mut set = Cpl0ProfileSet::new(ControlRegisterPolicy::Cpl0BaseLong64V1)
             .with_cli(&CliProfile::NonPviLong64V1);
+        if self.compatibility32 {
+            set = set.with_iretq_compatibility32();
+        }
         if members.cpu_owned_cr3 {
             set = set.with_cpu_owned_cr3(MovCr3Long64V1);
             record_member(format_args!("cpu_owned_cr3"));

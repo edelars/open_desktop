@@ -54003,8 +54003,10 @@ fn mov_sreg_register_form_with_a_non_null_selector_is_refused_without_mutation()
 fn mov_sreg_register_form_prefix_variants_are_refused_without_mutation() {
     // S7-32 W3 add-on: `66 8E EF` left this list: `66` does not change MOV Sreg, r/m16 (SDM "MOV":
     // the selector is the low 16 bits of r/m), so it retires like `8E EF`
-    // (`mov_sreg_register_forms_with_66_retire_like_the_unprefixed_forms`).
-    let forms: [&[u8]; 9] = [
+    // (`mov_sreg_register_forms_with_66_retire_like_the_unprefixed_forms`). ISSUE-789: `41 8E EF`
+    // (MOV GS, R15W) left it as well; it was refused here only because R15 holds a non-null
+    // selector without a GDT (`mov_fs_gs_register_form_with_a_lone_rex_b_loads_from_r8w_to_r15w`).
+    let forms: [&[u8]; 8] = [
         &[0x67, 0x8e, 0xef],
         &[0xf2, 0x8e, 0xef],
         &[0xf3, 0x8e, 0xef],
@@ -54012,7 +54014,6 @@ fn mov_sreg_register_form_prefix_variants_are_refused_without_mutation() {
         &[0x65, 0x8e, 0xef],
         &[0x48, 0x8e, 0xef],
         &[0x40, 0x8e, 0xef],
-        &[0x41, 0x8e, 0xef],
         &[0xf0, 0x8e, 0xef],
     ];
     for code in forms {
@@ -54389,33 +54390,36 @@ fn mov_ss_register_form_with_a_non_zero_rpl_is_gp0_and_a_gdt_selector_without_a_
 /// base. `mov %r12d, %ds` (`41 8E DC`) loads index 3 (DPL 0, RPL 0); `mov %edx, %ss` (`8E D2`)
 /// loads the same DPL 0 writable data segment into SS and opens the interrupt shadow. A DPL 0
 /// segment through `mov %edi, %fs` with RPL 3 (0x1b) is #GP(0x18), nothing changed.
+/// A GDT at 0x5000 for the register-form GDT loads: index 3 (0x18) a present, writable, accessed
+/// data segment with DPL 0, base 0 and 4 GiB; index 5 (0x28) the same with DPL 3 and base
+/// 0x0012_3000. Modeled FS/GS/DS caches.
+fn sreg_register_form_gdt(state: &mut LongModeState, memory: &mut BitsMemory) {
+    let gdt = 0x5000u64;
+    state.gdtr = Some(od_isa::state::Gdtr {
+        base: gdt,
+        limit: 0x37,
+    });
+    state.gs_cache = Some(FS_GS_CACHE);
+    state.fs_cache = Some(FS_GS_CACHE);
+    state.ds_cache = Some(od_isa::state::DsDescriptorCache {
+        base: 0,
+        limit: 0,
+        access: 0,
+        flags: 0,
+    });
+    for (slot, descriptor) in [
+        (3u64, [0xffu8, 0xff, 0, 0, 0, 0x93, 0xcf, 0]),
+        (5, [0xff, 0xff, 0x00, 0x30, 0x12, 0xf3, 0xcf, 0x00]),
+    ] {
+        for (index, byte) in descriptor.into_iter().enumerate() {
+            memory.data.insert(gdt + slot * 8 + index as u64, byte);
+        }
+    }
+}
+
 #[test]
 fn mov_sreg_register_forms_load_a_gdt_selector() {
-    let gdt = 0x5000u64;
-    let setup = |state: &mut LongModeState, memory: &mut BitsMemory| {
-        state.gdtr = Some(od_isa::state::Gdtr {
-            base: gdt,
-            limit: 0x37,
-        });
-        state.gs_cache = Some(FS_GS_CACHE);
-        state.fs_cache = Some(FS_GS_CACHE);
-        state.ds_cache = Some(od_isa::state::DsDescriptorCache {
-            base: 0,
-            limit: 0,
-            access: 0,
-            flags: 0,
-        });
-        // Index 3 (0x18): present, writable, accessed data, DPL 0, base 0, 4 GiB.
-        // Index 5 (0x28): present, writable, accessed data, DPL 3, base 0x0012_3000.
-        for (slot, descriptor) in [
-            (3u64, [0xffu8, 0xff, 0, 0, 0, 0x93, 0xcf, 0]),
-            (5, [0xff, 0xff, 0x00, 0x30, 0x12, 0xf3, 0xcf, 0x00]),
-        ] {
-            for (index, byte) in descriptor.into_iter().enumerate() {
-                memory.data.insert(gdt + slot * 8 + index as u64, byte);
-            }
-        }
-    };
+    let setup = sreg_register_form_gdt;
     // mov %cx, %gs with CX = 0x2b.
     let mut state = gs9b_state();
     let mut memory = BitsMemory::new(&[0x8e, 0xe9]);
@@ -54609,7 +54613,10 @@ fn mov_sreg_register_forms_with_66_retire_like_the_unprefixed_forms() {
 #[test]
 fn mov_es_ss_ds_register_form_rex_and_prefix_variants_are_refused_without_mutation() {
     // S7-32 W3 add-on: `66 41 8E DC`, `41 66 8E DC` and `66 8E DC` left this list (the `66` forms
-    // retire, `mov_sreg_register_forms_with_66_retire_like_the_unprefixed_forms`).
+    // retire, `mov_sreg_register_forms_with_66_retire_like_the_unprefixed_forms`). ISSUE-789:
+    // `41 8E E4` and `41 8E EC` (MOV FS/GS, R12W with a lone REX.B) left it too: they retire like
+    // the other REX.B forms (`mov_fs_gs_register_form_with_a_lone_rex_b_loads_from_r8w_to_r15w`);
+    // the FS/GS forms with any other REX bit or prefix are refused there.
     let forms: [&[u8]; 24] = [
         &[0x40, 0x8e, 0xdc],
         &[0x42, 0x8e, 0xdc],
@@ -54633,13 +54640,163 @@ fn mov_es_ss_ds_register_form_rex_and_prefix_variants_are_refused_without_mutati
         &[0x48, 0x8e, 0xd2],
         &[0x44, 0x8e, 0xc4],
         &[0x41, 0x8e, 0xcc], // CS with REX.B
-        &[0x41, 0x8e, 0xe4], // FS with REX.B stays refused
-        &[0x41, 0x8e, 0xec], // GS with REX.B stays refused
+        &[0x41, 0x8e, 0xf4], // reg 6 with REX.B
+        &[0x41, 0x8e, 0xfc], // reg 7 with REX.B
                              // S7-32: `41 8E 1C` (memory form with REX.B) executes as MOV DS, m16.
     ];
     for code in forms {
         let mut state = gs9d_state();
         state.gpr[Register::R12 as usize] = 0;
+        let before = state.clone();
+        let result = run_gs9b(code, &mut state);
+        assert_eq!(
+            exit(&result),
+            &RunExit::Unsupported { opcode: 0x8e },
+            "{code:02x?}"
+        );
+        assert_eq!(result.instructions_executed, 0, "{code:02x?}");
+        assert_eq!(state, before, "{code:02x?}");
+    }
+}
+
+/// ISSUE-789: `MOV FS/GS, r16` with a lone REX.B (`41 8E /4`, `41 8E /5`, mod = 11) reads the
+/// low 16 bits of R8..R15 (`mov %r8w, %fs` on the Windows path; the decoder admits REX.B alone,
+/// like the ES/SS/DS forms). A null selector (0..=3, upper bits of the source ignored) makes the
+/// register unusable with the selector as given, the base and the modeled cache untouched, and
+/// changes nothing else; a non-null one is a GDT load (refused unchanged without a GDTR,
+/// `#GP(selector)` for RPL 3 on a DPL 0 segment); any other REX bit, a second REX, a prefix, CS
+/// and reg 6/7 stay refused with nothing changed.
+#[test]
+fn mov_fs_gs_register_form_with_a_lone_rex_b_loads_from_r8w_to_r15w() {
+    const FS: u8 = 4;
+    const GS: u8 = 5;
+    for sreg in [FS, GS] {
+        for rm in 0u8..=7 {
+            for (value, selector) in [
+                (0u64, 0u16),
+                (1, 1),
+                (2, 2),
+                (3, 3),
+                (0xdead_beef_1234_0002, 2),
+                (0xffff_ffff_ffff_0000, 0),
+            ] {
+                let mut state = gs9d_state();
+                state.gpr[8 + rm as usize] = value;
+                let before = state.clone();
+                let code = [0x41, 0x8e, gs9d_modrm(sreg, rm)];
+                let label = format!("{code:02x?} value {value:#x}");
+                let result = run_gs9b(&code, &mut state);
+                assert_eq!(
+                    exit(&result),
+                    &RunExit::InstructionBudgetExhausted,
+                    "{label}"
+                );
+                assert_eq!(result.instructions_executed, 1, "{label}");
+                assert_eq!(result.rflags_defined, od_isa::INTEGER_FLAGS, "{label}");
+                let mut expected = before.clone();
+                expected.rip += 3;
+                if sreg == FS {
+                    expected.fs_selector = selector;
+                    expected.fs_unusable = true;
+                } else {
+                    expected.gs_selector = selector;
+                    expected.gs_unusable = true;
+                }
+                assert_eq!(state, expected, "{label}");
+                assert_eq!(state.fs_base, before.fs_base, "{label}");
+                assert_eq!(state.gs_base, before.gs_base, "{label}");
+                assert_eq!(state.fs_cache, before.fs_cache, "{label}");
+                assert_eq!(state.gs_cache, before.gs_cache, "{label}");
+            }
+        }
+    }
+    // A non-null selector needs the GDT: without a modeled GDTR the load is refused unchanged.
+    for code in [[0x41u8, 0x8e, 0xe4], [0x41, 0x8e, 0xec]] {
+        for value in [4u64, 0x18, 0x2b, 0x1_0000 | 0x18, 0xffff] {
+            let mut state = gs9d_state();
+            assert!(state.gdtr.is_none());
+            state.gpr[Register::R12 as usize] = value;
+            let before = state.clone();
+            let result = run_gs9b(&code, &mut state);
+            let label = format!("{code:02x?} value {value:#x}");
+            assert_eq!(
+                exit(&result),
+                &RunExit::Unsupported { opcode: 0x8e },
+                "{label}"
+            );
+            assert_eq!(result.instructions_executed, 0, "{label}");
+            assert_eq!(state, before, "{label}");
+        }
+    }
+    // With the GDT: `mov %r12w, %gs` with 0x2b loads index 5 (DPL 3, RPL 3), the GS base becomes the
+    // 32-bit descriptor base; `mov %r9w, %fs` with 0x1b (RPL 3 on the DPL 0 index 3) is #GP(0x18)
+    // with nothing changed.
+    let run_with_gdt = |code: &[u8], state: &mut LongModeState| {
+        let mut memory = BitsMemory::new(code);
+        sreg_register_form_gdt(state, &mut memory);
+        run_with_cpl0_profile_set(
+            state,
+            &mut memory,
+            config(PrivilegeLevel::Ring0, 1),
+            od_isa::INTEGER_FLAGS,
+            &base(),
+            None,
+            || false,
+        )
+        .unwrap()
+    };
+    let mut state = gs9d_state();
+    state.gpr[Register::R12 as usize] = 0xffff_0000_0000_002b;
+    let result = run_with_gdt(&[0x41, 0x8e, 0xec], &mut state);
+    assert_eq!(result.instructions_executed, 1, "{:?}", result.exit);
+    assert_eq!(state.rip, gs9d_state().rip + 3);
+    assert_eq!(state.gs_selector, 0x2b);
+    assert!(!state.gs_unusable);
+    assert_eq!(state.gs_base, 0x0012_3000);
+    assert_eq!(state.gpr, {
+        let mut gpr = gs9d_state().gpr;
+        gpr[Register::R12 as usize] = 0xffff_0000_0000_002b;
+        gpr
+    });
+    let mut state = gs9d_state();
+    state.gpr[Register::R9 as usize] = 0x1b;
+    let mut before = state.clone();
+    let result = run_with_gdt(&[0x41, 0x8e, 0xe1], &mut state);
+    assert!(
+        matches!(exit(&result), RunExit::Fault(fault) if fault.vector == 13 && fault.error_code == Some(0x18)),
+        "{:?}",
+        result.exit
+    );
+    assert_eq!(result.instructions_executed, 0);
+    sreg_register_form_gdt(&mut before, &mut BitsMemory::new(&[]));
+    assert_eq!(state, before);
+    // The neighbours stay refused, with a null R12 (and R12 the r/m of each form).
+    let refused: [&[u8]; 20] = [
+        &[0x40, 0x8e, 0xe4], // plain REX
+        &[0x42, 0x8e, 0xe4], // REX.X
+        &[0x43, 0x8e, 0xe4], // REX.XB
+        &[0x44, 0x8e, 0xec], // REX.R
+        &[0x45, 0x8e, 0xec], // REX.RB
+        &[0x48, 0x8e, 0xec], // REX.W
+        &[0x49, 0x8e, 0xe4], // REX.WB
+        &[0x4f, 0x8e, 0xec], // REX.WRXB
+        &[0x41, 0x41, 0x8e, 0xe4],
+        &[0x64, 0x41, 0x8e, 0xe4],
+        &[0x65, 0x41, 0x8e, 0xec],
+        &[0x67, 0x41, 0x8e, 0xe4],
+        &[0xf0, 0x41, 0x8e, 0xec],
+        &[0xf2, 0x41, 0x8e, 0xe4],
+        &[0xf3, 0x41, 0x8e, 0xec],
+        &[0x64, 0x8e, 0xe4],
+        &[0x65, 0x8e, 0xec],
+        &[0x41, 0x8e, 0xcc], // CS
+        &[0x41, 0x8e, 0xf4], // reg 6
+        &[0x41, 0x8e, 0xfc], // reg 7
+    ];
+    for code in refused {
+        let mut state = gs9d_state();
+        state.gpr[Register::R12 as usize] = 0;
+        state.gpr[Register::Rsp as usize] = 0;
         let before = state.clone();
         let result = run_gs9b(code, &mut state);
         assert_eq!(

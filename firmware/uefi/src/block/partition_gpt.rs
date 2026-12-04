@@ -65,10 +65,13 @@ pub(crate) fn protective_mbr(block: &[u8; BLOCK_BYTES], last_lba: u64) -> bool {
         if entry.iter().all(|&byte| byte == 0) {
             continue;
         }
+        let size = read_u32(entry, 12);
         if protective
             || entry[4] != 0xee
             || read_u32(entry, 8) != 1
-            || read_u32(entry, 12) != last_lba.min(u32::MAX as u64) as u32
+            // Windows Setup may use the saturated size even on a smaller disk. Geometry
+            // remains derived from the device, never from this compatibility sentinel.
+            || (size != last_lba.min(u32::MAX as u64) as u32 && size != u32::MAX)
         {
             return false;
         }
@@ -293,9 +296,42 @@ mod tests {
         block[458..462].copy_from_slice(&u32::MAX.to_le_bytes());
         block[510..].copy_from_slice(&[0x55, 0xaa]);
         assert!(protective_mbr(&block, u64::from(u32::MAX) + 1));
-        assert!(!protective_mbr(&block, LAST));
+        assert!(protective_mbr(&block, LAST));
         block[510] = 0;
         assert!(!protective_mbr(&block, u64::from(u32::MAX) + 1));
+    }
+
+    #[test]
+    fn windows_saturated_pmbr_on_64_gib_disk_keeps_other_checks() {
+        const LAST_64_GIB: u64 = 134_217_727;
+        let mut block = [0; BLOCK_BYTES];
+        block[450] = 0xee;
+        block[454..458].copy_from_slice(&1u32.to_le_bytes());
+        block[510..].copy_from_slice(&[0x55, 0xaa]);
+        for size in [LAST_64_GIB as u32, u32::MAX] {
+            block[458..462].copy_from_slice(&size.to_le_bytes());
+            assert!(protective_mbr(&block, LAST_64_GIB));
+        }
+        for size in [
+            0,
+            LAST_64_GIB as u32 - 1,
+            LAST_64_GIB as u32 + 1,
+            u32::MAX - 1,
+        ] {
+            block[458..462].copy_from_slice(&size.to_le_bytes());
+            assert!(!protective_mbr(&block, LAST_64_GIB), "{size:#x}");
+        }
+        block[458..462].copy_from_slice(&u32::MAX.to_le_bytes());
+        block[454..458].copy_from_slice(&2u32.to_le_bytes());
+        assert!(!protective_mbr(&block, LAST_64_GIB));
+        block[454..458].copy_from_slice(&1u32.to_le_bytes());
+        block[466] = 0x07; // A second nonempty partition makes this a hybrid MBR.
+        assert!(!protective_mbr(&block, LAST_64_GIB));
+        block[466] = 0xee; // Two protective entries are rejected too.
+        assert!(!protective_mbr(&block, LAST_64_GIB));
+        block[466] = 0;
+        block[511] = 0;
+        assert!(!protective_mbr(&block, LAST_64_GIB));
     }
 
     #[test]

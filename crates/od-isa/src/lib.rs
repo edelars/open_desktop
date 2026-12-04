@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 pub mod binary_float;
 pub mod cli;
+pub mod compatibility32;
 pub mod cpl3_class;
 pub mod cpuid;
 pub mod cr8;

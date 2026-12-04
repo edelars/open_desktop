@@ -1,0 +1,104 @@
+{
+  "schema": "od-s824-efi-copy-probe-v1",
+  "runner_sha256": "cacdf768b273deabdbd0785a48451dcfb0f89dd3b5c08ee0c6618328ddfc42fc",
+  "rom_sha256": "60622625a337666f3ad092c2bf195f1423cd333b708dea56232f38ee3d8df632",
+  "efi_sha256": "5ada60b63e11fc4dcfd0c882a1fe059a64470043fa50b33d9e22a73774724d53",
+  "efi_source_sha256": "028e494087d1a51e9652d3476d87f6387028547e9d2f3b844d0cf82abc0eb609",
+  "driver_sha256": "4b2aab78bd0e2fc2dcc3796af105a0d82c5020cec2cf783697e2d8f02409aeb4",
+  "boot_sha256": "699b61a73dc5bcaae84785f5cad1e5ad8639595a9ae03279db9b38d18a2ef170",
+  "source_full_sha256_before": "b73aed0593a3c97fd193de0bddc4172347e29fe6ec1a0482f217d80279456cc0",
+  "source_region_sha256": "a64f7ab63b4e68257c81b1f18a95c2eacc6690625ad999fba83c5a1c3b234176",
+  "source_bytes": 8388608,
+  "source_lba": 1,
+  "target_lba": 1,
+  "efi_call_bytes": 131072,
+  "underlying_nvme_chunk_bytes": 4096,
+  "repetitions": 3,
+  "runs": [
+    {
+      "run": 0,
+      "runner_nice": -5,
+      "exit_code": 6,
+      "guest_status": "firmware_stop",
+      "guest_exit": "halted",
+      "guest_success_marker": true,
+      "start_observation_ns": [
+        2069802001454583,
+        2069802004471625
+      ],
+      "done_observation_ns": [
+        2069810625761916,
+        2069810628772500
+      ],
+      "duration_min_ns": 8621290291,
+      "duration_max_ns": 8627317917,
+      "target_region_sha256": "a64f7ab63b4e68257c81b1f18a95c2eacc6690625ad999fba83c5a1c3b234176",
+      "source_full_sha256_after": "b73aed0593a3c97fd193de0bddc4172347e29fe6ec1a0482f217d80279456cc0",
+      "ok": true,
+      "midpoint_seconds": 8.624304104,
+      "midpoint_mib_s": 0.9276110748796017
+    },
+    {
+      "run": 1,
+      "runner_nice": -5,
+      "exit_code": 6,
+      "guest_status": "firmware_stop",
+      "guest_exit": "halted",
+      "guest_success_marker": true,
+      "start_observation_ns": [
+        2069811087588041,
+        2069811090602791
+      ],
+      "done_observation_ns": [
+        2069819698700166,
+        2069819701710666
+      ],
+      "duration_min_ns": 8608097375,
+      "duration_max_ns": 8614122625,
+      "target_region_sha256": "a64f7ab63b4e68257c81b1f18a95c2eacc6690625ad999fba83c5a1c3b234176",
+      "source_full_sha256_after": "b73aed0593a3c97fd193de0bddc4172347e29fe6ec1a0482f217d80279456cc0",
+      "ok": true,
+      "midpoint_seconds": 8.61111,
+      "midpoint_mib_s": 0.9290323779396616
+    },
+    {
+      "run": 2,
+      "runner_nice": -5,
+      "exit_code": 6,
+      "guest_status": "firmware_stop",
+      "guest_exit": "halted",
+      "guest_success_marker": true,
+      "start_observation_ns": [
+        2069820107299708,
+        2069820110316541
+      ],
+      "done_observation_ns": [
+        2069828776780708,
+        2069828778977250
+      ],
+      "duration_min_ns": 8666464167,
+      "duration_max_ns": 8671677542,
+      "target_region_sha256": "a64f7ab63b4e68257c81b1f18a95c2eacc6690625ad999fba83c5a1c3b234176",
+      "source_full_sha256_after": "b73aed0593a3c97fd193de0bddc4172347e29fe6ec1a0482f217d80279456cc0",
+      "ok": true,
+      "midpoint_seconds": 8.6690708545,
+      "midpoint_mib_s": 0.9228209267487192
+    }
+  ],
+  "identity": "own unsigned EFI; setup mode; 2i Windows CPU profile, not Windows guest",
+  "uid": 501,
+  "euid": 501,
+  "nice": -5,
+  "median_mib_s": 0.9276110748796017,
+  "profile": {
+    "hardware": "Apple M3 Max",
+    "host": "macOS 26.7.1 arm64",
+    "cpu_loop": "unified",
+    "guest_profile": "windows",
+    "vcpus": 2,
+    "ram_mib": 4096,
+    "storage": "three PCI NVMe images, boot RO, source RO, target RW",
+    "host_load": "Windows 2i and 2p processes active",
+    "timing": "host monotonic bracket between visibility of guest LBA0 START and DONE writes"
+  }
+}

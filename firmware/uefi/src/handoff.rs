@@ -38,9 +38,11 @@ const HANDOFF_NVRAM_FLAG_PKCS7_VERIFY: u64 = 1 << 1;
 const HANDOFF_NVRAM_FLAGS: u64 = HANDOFF_NVRAM_FLAG_SECURE_BOOT | HANDOFF_NVRAM_FLAG_PKCS7_VERIFY;
 /// Versioned optional COM2 agent-channel entry (S11-21); all earlier minor versions stay valid.
 pub const HANDOFF_MINOR_COM2: u16 = 19;
-pub const HANDOFF_MINOR_MAX: u16 = HANDOFF_MINOR_COM2;
-/// Parser support only; live firmware remains limited to HANDOFF_MINOR_MAX.
 pub const HANDOFF_MINOR_MULTI_NVME: u16 = 20;
+#[cfg(not(feature = "s8-20-nvme-fixture"))]
+pub const HANDOFF_MINOR_MAX: u16 = HANDOFF_MINOR_COM2;
+#[cfg(feature = "s8-20-nvme-fixture")]
+pub const HANDOFF_MINOR_MAX: u16 = HANDOFF_MINOR_MULTI_NVME;
 const FEATURE_ENFORCE_PE: u32 = 1 << 0;
 const FEATURE_PKCS7_VERIFY: u32 = 1 << 1;
 const DEVICE_NVRAM: u32 = 5;
@@ -1505,7 +1507,10 @@ mod tests {
                     let parsed = Handoff::parse(&b, HANDOFF_MINOR_MULTI_NVME).unwrap();
                     assert_eq!(parsed.device_count(), 7 + count + usize::from(com2));
                     assert_eq!(parsed.device_entries().1, parsed.device_count());
-                    assert!(Handoff::parse(&b, HANDOFF_MINOR_MAX).is_err());
+                    assert_eq!(
+                        Handoff::parse(&b, HANDOFF_MINOR_MAX).is_ok(),
+                        cfg!(feature = "s8-20-nvme-fixture")
+                    );
                 }
             }
         }

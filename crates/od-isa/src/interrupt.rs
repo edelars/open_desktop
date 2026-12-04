@@ -808,9 +808,18 @@ fn inspect_idt_gate(
         if state.ss_cache.is_none() {
             return Err(refuse(Refusal::MissingCurrentSelectors));
         }
-        if !valid_ring3_long_code(old_cs, old_cs_cache.access, old_cs_cache.flags)
-            || old_ss & 3 != 3
-        {
+        let valid_code = match context.mode {
+            InstructionMode::Long64 => {
+                valid_ring3_long_code(old_cs, old_cs_cache.access, old_cs_cache.flags)
+            }
+            InstructionMode::Compatibility32 => {
+                old_cs & 0xfffc != 0
+                    && old_cs & 3 == 3
+                    && old_cs_cache.access & 0xfc == 0xf8
+                    && old_cs_cache.flags & 6 == 4
+            }
+        };
+        if !valid_code || old_ss & 3 != 3 {
             return Err(refuse(Refusal::InvalidCurrentCodeSegment));
         }
     } else if !valid_ring0_long_code(old_cs, old_cs_cache.access, old_cs_cache.flags) {
@@ -1240,12 +1249,13 @@ fn pf_gate_failure(failure: GateFailure) -> Cpl0PageFaultDelivery {
 /// other mode, privilege, or a Ring3 context over a CS that is not RPL 3 (the wrapper refuses
 /// with `NotRing0Long64`). Ring1 and Ring2 do not exist in the profile.
 fn delivery_source(state: &LongModeState, context: AccessContext) -> Option<bool> {
-    if context.mode != InstructionMode::Long64 {
-        return None;
-    }
-    match context.privilege {
-        PrivilegeLevel::Ring0 => Some(false),
-        PrivilegeLevel::Ring3 if state.cs_selector.is_some_and(|cs| cs & 3 == 3) => Some(true),
+    match (context.mode, context.privilege) {
+        (InstructionMode::Long64, PrivilegeLevel::Ring0) => Some(false),
+        (InstructionMode::Long64 | InstructionMode::Compatibility32, PrivilegeLevel::Ring3)
+            if state.cs_selector.is_some_and(|cs| cs & 3 == 3) =>
+        {
+            Some(true)
+        }
         _ => None,
     }
 }

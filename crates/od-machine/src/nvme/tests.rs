@@ -1954,6 +1954,236 @@ impl NvmeBackend for SharedBackend {
     }
 }
 
+struct CachedState {
+    volatile: InMemoryBackend,
+    durable: Vec<u8>,
+    cached_writes: usize,
+    durable_writes: usize,
+    flushes: usize,
+    fail_flush: bool,
+}
+
+#[derive(Clone)]
+struct CachedBackend(Arc<Mutex<CachedState>>);
+
+impl CachedBackend {
+    fn new() -> Self {
+        let disk = InMemoryBackend::new(DISK_SECTORS).unwrap();
+        Self(Arc::new(Mutex::new(CachedState {
+            durable: disk.as_bytes().to_vec(),
+            volatile: disk,
+            cached_writes: 0,
+            durable_writes: 0,
+            flushes: 0,
+            fail_flush: false,
+        })))
+    }
+}
+
+impl NvmeBackend for CachedBackend {
+    fn sector_count(&self) -> u64 {
+        DISK_SECTORS
+    }
+    fn supports_write_cache(&self) -> bool {
+        true
+    }
+    fn read_sectors(&mut self, lba: u64, data: &mut [u8]) -> Result<(), BackendError> {
+        self.0.lock().unwrap().volatile.read_sectors(lba, data)
+    }
+    fn write_sectors(&mut self, lba: u64, data: &[u8]) -> Result<(), BackendError> {
+        let mut s = self.0.lock().unwrap();
+        s.volatile.write_sectors(lba, data)?;
+        s.durable = s.volatile.as_bytes().to_vec();
+        s.durable_writes += 1;
+        Ok(())
+    }
+    fn write_sectors_cached(&mut self, lba: u64, data: &[u8]) -> Result<(), BackendError> {
+        let mut s = self.0.lock().unwrap();
+        s.volatile.write_sectors(lba, data)?;
+        s.cached_writes += 1;
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<(), BackendError> {
+        let mut s = self.0.lock().unwrap();
+        s.flushes += 1;
+        if s.fail_flush {
+            return Err(BackendError::Io);
+        }
+        s.durable = s.volatile.as_bytes().to_vec();
+        Ok(())
+    }
+}
+
+fn rig_with_cache() -> (Rig, CachedBackend) {
+    let mut rig = rig();
+    let disk = CachedBackend::new();
+    rig.nvme.attach_backend(Box::new(disk.clone())).unwrap();
+    rig.enable();
+    rig.create_io_queues();
+    (rig, disk)
+}
+
+#[test]
+fn volatile_write_cache_fua_flush_disable_and_reset() {
+    let (mut rig, disk) = rig_with_cache();
+    assert_eq!(rig.identify(1, 0).1[525] & 1, 1);
+    assert_eq!(rig.admin(Sqe::new(OPC_GET_FEATURES).cdw(6, 0)).dw0, 1);
+    assert_eq!(
+        rig.admin(Sqe::new(OPC_GET_FEATURES).cdw(6 | (1 << 8), 0))
+            .dw0,
+        1
+    );
+    for select in [2, 3] {
+        assert_eq!(
+            rig.admin(Sqe::new(OPC_GET_FEATURES).cdw(6 | (select << 8), 0))
+                .status(),
+            (0, 2)
+        );
+    }
+    rig.mem_write(BUF_A, &[0x51; 512]);
+    assert_eq!(
+        rig.io(Sqe::new(OPC_WRITE).nsid(1).prp(BUF_A, 0).rw(2, 0))
+            .status(),
+        (0, 0)
+    );
+    {
+        let s = disk.0.lock().unwrap();
+        assert_eq!(s.cached_writes, 1);
+        assert_eq!(s.durable[1024], 0);
+    }
+    assert_eq!(
+        rig.io(Sqe::new(OPC_READ)
+            .nsid(1)
+            .prp(BUF_B, 0)
+            .rw(2, 0)
+            .cdw12_bits(1 << 30))
+            .status(),
+        (0, 0)
+    );
+    {
+        let s = disk.0.lock().unwrap();
+        assert_eq!(s.flushes, 1);
+        assert_eq!(s.durable[1024], 0x51);
+    }
+    rig.mem_write(BUF_A, &[0x73; 512]);
+    assert_eq!(
+        rig.io(Sqe::new(OPC_WRITE)
+            .nsid(1)
+            .prp(BUF_A, 0)
+            .rw(3, 0)
+            .cdw12_bits(1 << 30))
+            .status(),
+        (0, 0)
+    );
+    {
+        let s = disk.0.lock().unwrap();
+        assert_eq!(s.durable_writes, 1);
+        assert_eq!(s.durable[1536], 0x73);
+    }
+    assert_eq!(
+        rig.admin(Sqe::new(OPC_SET_FEATURES).cdw(6, 0)).status(),
+        (0, 0)
+    );
+    assert_eq!(rig.admin(Sqe::new(OPC_GET_FEATURES).cdw(6, 0)).dw0, 0);
+    assert_eq!(
+        rig.admin(Sqe::new(OPC_GET_FEATURES).cdw(6 | (1 << 8), 0))
+            .dw0,
+        1
+    );
+    assert_eq!(disk.0.lock().unwrap().flushes, 2);
+    assert_eq!(
+        rig.io(Sqe::new(OPC_WRITE).nsid(1).prp(BUF_A, 0).rw(4, 0))
+            .status(),
+        (0, 0)
+    );
+    assert_eq!(disk.0.lock().unwrap().durable_writes, 2);
+    rig.set_dword(0x14, 0);
+    rig.restart();
+    assert_eq!(rig.admin(Sqe::new(OPC_GET_FEATURES).cdw(6, 0)).dw0, 1);
+    assert_eq!(rig.io(Sqe::new(OPC_FLUSH).nsid(1)).status(), (0, 0));
+    assert_eq!(disk.0.lock().unwrap().flushes, 3);
+}
+
+#[test]
+fn volatile_write_cache_refuses_failed_flush_and_shutdown() {
+    let (mut rig, disk) = rig_with_cache();
+    disk.0.lock().unwrap().fail_flush = true;
+    assert_eq!(
+        rig.admin(Sqe::new(OPC_SET_FEATURES).cdw(6, 0)).status(),
+        (0, 6)
+    );
+    assert_eq!(rig.admin(Sqe::new(OPC_GET_FEATURES).cdw(6, 0)).dw0, 1);
+    assert_eq!(
+        rig.io(Sqe::new(OPC_READ)
+            .nsid(1)
+            .prp(BUF_A, 0)
+            .rw(0, 0)
+            .cdw12_bits(1 << 30))
+            .status(),
+        (0, 6)
+    );
+    assert_eq!(rig.nvme.flush_backend(), Err(BackendError::Io));
+    let cc = rig.dword(0x14);
+    rig.set_dword(0x14, cc | (1 << 14));
+    let csts = rig.dword(0x1c);
+    assert_ne!(csts & 2, 0, "CFS");
+    assert_ne!(csts & 0xc, 8, "shutdown cannot report complete");
+    rig.set_dword(0x14, cc | (1 << 14));
+    assert_ne!(
+        rig.dword(0x1c) & 0xc,
+        8,
+        "retry cannot report complete after failure"
+    );
+}
+
+#[test]
+fn volatile_write_cache_survives_controller_reset_and_shutdown_flushes() {
+    let (mut rig, disk) = rig_with_cache();
+    rig.mem_write(BUF_A, &[0x35; 512]);
+    assert_eq!(
+        rig.io(Sqe::new(OPC_WRITE).nsid(1).prp(BUF_A, 0).rw(2, 0))
+            .status(),
+        (0, 0)
+    );
+    rig.set_dword(0x14, 0);
+    {
+        let s = disk.0.lock().unwrap();
+        assert_eq!(s.flushes, 0);
+        assert_eq!(s.durable[1024], 0);
+    }
+    rig.restart();
+    assert_eq!(rig.admin(Sqe::new(OPC_GET_FEATURES).cdw(6, 0)).dw0, 1);
+    assert_eq!(
+        rig.io(Sqe::new(OPC_READ).nsid(1).prp(BUF_B, 0).rw(2, 0))
+            .status(),
+        (0, 0)
+    );
+    assert_eq!(rig.mem_read(BUF_B, 512), [0x35; 512]);
+    let cc = rig.dword(0x14);
+    rig.set_dword(0x14, cc | (1 << 14));
+    assert_eq!(rig.dword(0x1c) & 0xc, 8);
+    let s = disk.0.lock().unwrap();
+    assert_eq!(s.flushes, 1);
+    assert_eq!(s.durable[1024], 0x35);
+}
+
+#[test]
+fn read_only_attachment_does_not_advertise_backend_cache() {
+    let mut rig = rig();
+    let disk = CachedBackend::new();
+    rig.nvme
+        .attach_backend_read_only(Box::new(disk.clone()))
+        .unwrap();
+    rig.enable();
+    assert_eq!(rig.identify(1, 0).1[525] & 1, 0);
+    assert_eq!(
+        rig.admin(Sqe::new(OPC_GET_FEATURES).cdw(6, 0)).status(),
+        (0, 2)
+    );
+    assert_eq!(rig.nvme.flush_backend(), Ok(()));
+    assert_eq!(disk.0.lock().unwrap().flushes, 0);
+}
+
 /// A backend whose every access fails with an I/O error.
 struct FailingBackend;
 

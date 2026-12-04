@@ -630,7 +630,11 @@ pub fn deliver_exception_cpl0_set(
     if state.activity != Some(crate::CpuActivity::Running) {
         return refused(Cpl0ExceptionRefusal::ActivityOutsideProfile);
     }
-    if !fault_shadow_admitted(state, from_cpl3, false) {
+    if !fault_shadow_admitted(state, from_cpl3, false)
+        && !(from_cpl3
+            && context.mode == crate::memory::InstructionMode::Compatibility32
+            && state.sti_shadow == Some(crate::StiShadow::Blocking))
+    {
         return refused(Cpl0ExceptionRefusal::StiShadowActive);
     }
     let mut current = exception;

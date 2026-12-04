@@ -1040,6 +1040,7 @@ mod turbo_litmus {
             turbo,
             None,
             None,
+            false,
             |report, vcpu| quantum_result(report.cpu, cpu, vcpu, report.device_ns),
         )
     }
@@ -2439,6 +2440,90 @@ mod turbo_litmus {
         }
     }
 
+    /// Re-entries a counter worker allows for one operation after a run that left without
+    /// retiring it at its LOCK instruction (ISSUE-800). The atomic helper fills the write and then
+    /// the read translation of the pair; when a peer's code-watch revocation arrives between the
+    /// two fills, the read fill drains it, the drain flushes the whole write TLB, and the helper
+    /// refuses the access (`mem_helper` status 1: nothing happened besides accessed/dirty bits).
+    /// The run leaves `Slow` at the instruction and the product's loop runs it on the general path;
+    /// the test enters generated code again instead. The exact sums below still prove that no
+    /// update is lost or applied twice.
+    const COUNTER_REFUSAL_REENTRIES: u32 = 1_000;
+    /// The budget of one XCHG spinlock run and how many times the spin may go on after it ended
+    /// the run inside the acquire loop (ISSUE-800: the owner may be preempted on the host).
+    const XCHG_SPIN_BUDGET: u64 = 100_000;
+    const XCHG_SPIN_REENTRIES: u32 = 10_000;
+    /// Offsets in the `CounterOp::Xchg` program: the acquire XCHG, the end of its spin loop
+    /// (`test eax; jnz`) and the release XCHG.
+    const XCHG_ACQUIRE_OFFSET: u64 = 5;
+    const XCHG_SPIN_END: u64 = 16;
+    const XCHG_RELEASE_OFFSET: u64 = 28;
+    /// Offset of `LOCK CMPXCHG16B` in the `CounterOp::Cmpxchg16b` program.
+    const CMPXCHG16B_OFFSET: u64 = 20;
+
+    fn counter_env<'a>(
+        memory: &'a PhysicalMemory,
+        paging: Long64ProbeConfig,
+        context: AccessContext,
+        quantum_base: &'a mut u64,
+        instruction_budget: &'a mut u64,
+    ) -> RunEnv<'a> {
+        RunEnv {
+            ram: memory,
+            paging,
+            context,
+            engine: std::ptr::null_mut(),
+            rdtsc: None,
+            parallel_rdtsc: None,
+            fast: None,
+            irq: None,
+            executed_at_start: 0,
+            quantum_base,
+            instruction_budget,
+            cpl: 0,
+            mode: CodeMode::Supervisor,
+            tick: None,
+            tsc_next: None,
+            fp: None,
+            fp_sse_declared: false,
+            mmio: None,
+            cr8: None,
+            native_stop: None,
+            kick_peer: None,
+        }
+    }
+
+    /// One single-instruction run of the LOCK operation at `state.rip`, entered again while it
+    /// leaves `Slow` without retiring (see [`COUNTER_REFUSAL_REENTRIES`]); such a run must leave
+    /// the guest state as it found it.
+    fn counter_single(
+        engine: &mut TurboEngine,
+        mut env: RunEnv<'_>,
+        state: &mut LongModeState,
+        defined: &mut u64,
+        op: CounterOp,
+    ) -> crate::turbo::TurboOutcome {
+        let before = state.clone();
+        let defined_before = *defined;
+        let mut refusals = 0;
+        loop {
+            let outcome = engine.run(&mut env, state, defined, 1, false);
+            if outcome.retired != 0 || outcome.exit != crate::turbo::TurboExit::Slow {
+                return outcome;
+            }
+            assert_eq!(
+                *state, before,
+                "{op:?}: a refused LOCK access must leave the guest state untouched"
+            );
+            assert_eq!(*defined, defined_before);
+            refusals += 1;
+            assert!(
+                refusals <= COUNTER_REFUSAL_REENTRIES,
+                "{op:?} refused its access {refusals} times"
+            );
+        }
+    }
+
     fn run_counter(
         op: CounterOp,
         cpu_count: usize,
@@ -2517,31 +2602,37 @@ mod turbo_litmus {
                         CounterOp::Cmpxchg16b => {
                             state.gpr[Register::Rax as usize] = 0;
                             state.gpr[Register::Rdx as usize] = 0;
-                            let mut env = RunEnv {
-                                ram: memory,
-                                paging,
-                                context,
-                                engine: std::ptr::null_mut(),
-                                rdtsc: None,
-                                parallel_rdtsc: None,
-                                fast: None,
-                                irq: None,
-                                executed_at_start: 0,
-                                quantum_base: &mut quantum_base,
-                                instruction_budget: &mut instruction_budget,
-                                cpl: 0,
-                                mode: CodeMode::Supervisor,
-                                tick: None,
-                                tsc_next: None,
-                                fp: None,
-                                fp_sse_declared: false,
-                                mmio: None,
-                                cr8: None,
-                                native_stop: None,
-                                kick_peer: None,
+                            let mut retired = 0;
+                            let mut refusals = 0;
+                            let outcome = loop {
+                                let mut env = counter_env(
+                                    memory,
+                                    paging,
+                                    context,
+                                    &mut quantum_base,
+                                    &mut instruction_budget,
+                                );
+                                let outcome = engine.run(
+                                    &mut env,
+                                    &mut state,
+                                    &mut defined,
+                                    1_000_000 - retired,
+                                    false,
+                                );
+                                retired += outcome.retired;
+                                if outcome.exit == crate::turbo::TurboExit::Slow
+                                    && state.rip == code_address + CMPXCHG16B_OFFSET
+                                {
+                                    // ISSUE-800: the CAS itself refused (`counter_reenter`).
+                                    refusals += 1;
+                                    assert!(
+                                        refusals <= COUNTER_REFUSAL_REENTRIES,
+                                        "CMPXCHG16B refused its access {refusals} times"
+                                    );
+                                    continue;
+                                }
+                                break outcome;
                             };
-                            let outcome =
-                                engine.run(&mut env, &mut state, &mut defined, 1_000_000, false);
                             assert_eq!(
                                 outcome.exit,
                                 crate::turbo::TurboExit::Slow,
@@ -2552,39 +2643,61 @@ mod turbo_litmus {
                                 code_address + 43,
                                 "CMPXCHG16B must remain generated through all retries"
                             );
-                            assert!(outcome.retired >= 1 + 10 * operations_per_cpu as u64);
-                            outcomes[index]
-                                .store(outcome.retired, std::sync::atomic::Ordering::Relaxed);
+                            assert!(retired >= 1 + 10 * operations_per_cpu as u64);
+                            outcomes[index].store(retired, std::sync::atomic::Ordering::Relaxed);
                         }
                         CounterOp::Xchg => {
                             for _ in 0..operations_per_cpu {
                                 state.rip = code_address;
                                 state.gpr[Register::Rax as usize] = 0;
-                                let mut env = RunEnv {
-                                    ram: memory,
-                                    paging,
-                                    context,
-                                    engine: std::ptr::null_mut(),
-                                    rdtsc: None,
-                                    parallel_rdtsc: None,
-                                    fast: None,
-                                    irq: None,
-                                    executed_at_start: 0,
-                                    quantum_base: &mut quantum_base,
-                                    instruction_budget: &mut instruction_budget,
-                                    cpl: 0,
-                                    mode: CodeMode::Supervisor,
-                                    tick: None,
-                                    tsc_next: None,
-                                    fp: None,
-                                    fp_sse_declared: false,
-                                    mmio: None,
-                                    cr8: None,
-                                    native_stop: None,
-                                    kick_peer: None,
+                                let mut retired = 0;
+                                let mut refusals = 0;
+                                let mut spins = 0;
+                                let outcome = loop {
+                                    let mut env = counter_env(
+                                        memory,
+                                        paging,
+                                        context,
+                                        &mut quantum_base,
+                                        &mut instruction_budget,
+                                    );
+                                    let outcome = engine.run(
+                                        &mut env,
+                                        &mut state,
+                                        &mut defined,
+                                        XCHG_SPIN_BUDGET,
+                                        false,
+                                    );
+                                    retired += outcome.retired;
+                                    let at_xchg = state.rip == code_address + XCHG_ACQUIRE_OFFSET
+                                        || state.rip == code_address + XCHG_RELEASE_OFFSET;
+                                    if outcome.exit == crate::turbo::TurboExit::Slow && at_xchg {
+                                        // ISSUE-800: an XCHG refused its access
+                                        // (`counter_reenter`).
+                                        refusals += 1;
+                                        assert!(
+                                            refusals <= COUNTER_REFUSAL_REENTRIES,
+                                            "XCHG refused its access {refusals} times"
+                                        );
+                                        continue;
+                                    }
+                                    if outcome.exit == crate::turbo::TurboExit::Budget
+                                        && (code_address + XCHG_ACQUIRE_OFFSET
+                                            ..code_address + XCHG_SPIN_END)
+                                            .contains(&state.rip)
+                                    {
+                                        // ISSUE-800: the owner of the lock is preempted on the
+                                        // host; the spin goes on from where the budget ended it.
+                                        spins += 1;
+                                        assert!(
+                                            spins <= XCHG_SPIN_REENTRIES,
+                                            "XCHG spin did not acquire the lock within {} instructions",
+                                            XCHG_SPIN_REENTRIES as u64 * XCHG_SPIN_BUDGET
+                                        );
+                                        continue;
+                                    }
+                                    break outcome;
                                 };
-                                let outcome =
-                                    engine.run(&mut env, &mut state, &mut defined, 100_000, false);
                                 assert_eq!(
                                     outcome.exit,
                                     crate::turbo::TurboExit::Slow,
@@ -2596,13 +2709,11 @@ mod turbo_litmus {
                                     "XCHG and the critical section must stay generated"
                                 );
                                 assert!(
-                                    outcome.retired >= 7,
+                                    retired >= 7,
                                     "each XCHG critical section must retire its full body"
                                 );
-                                outcomes[index].fetch_add(
-                                    outcome.retired,
-                                    std::sync::atomic::Ordering::Relaxed,
-                                );
+                                outcomes[index]
+                                    .fetch_add(retired, std::sync::atomic::Ordering::Relaxed);
                             }
                         }
                         _ => {
@@ -2620,39 +2731,23 @@ mod turbo_litmus {
                                             state.gpr[Register::Rbx as usize] =
                                                 expected.wrapping_add(1) as u64;
                                             state.rip = code_address;
-                                            let mut env = RunEnv {
-                                                ram: memory,
-                                                paging,
-                                                context,
-                                                engine: std::ptr::null_mut(),
-                                                rdtsc: None,
-                                                parallel_rdtsc: None,
-                                                fast: None,
-                                                irq: None,
-                                                executed_at_start: 0,
-                                                quantum_base: &mut quantum_base,
-                                                instruction_budget: &mut instruction_budget,
-                                                cpl: 0,
-                                                mode: CodeMode::Supervisor,
-                                                tick: None,
-                                                tsc_next: None,
-                                                fp: None,
-                                                fp_sse_declared: false,
-                                                mmio: None,
-                                                cr8: None,
-                                                native_stop: None,
-                                                kick_peer: None,
-                                            };
-                                            let outcome = engine.run(
-                                                &mut env,
+                                            let outcome = counter_single(
+                                                &mut engine,
+                                                counter_env(
+                                                    memory,
+                                                    paging,
+                                                    context,
+                                                    &mut quantum_base,
+                                                    &mut instruction_budget,
+                                                ),
                                                 &mut state,
                                                 &mut defined,
-                                                1,
-                                                false,
+                                                op,
                                             );
                                             assert_eq!(
                                                 outcome.retired, 1,
-                                                "CMPXCHG attempt must retire generated code"
+                                                "CMPXCHG attempt must retire generated code: exit={:?} rip={:#x}",
+                                                outcome.exit, state.rip
                                             );
                                             assert_eq!(
                                                 outcome.exit,
@@ -2680,34 +2775,23 @@ mod turbo_litmus {
                                     }
                                     _ => {}
                                 }
-                                let mut env = RunEnv {
-                                    ram: memory,
-                                    paging,
-                                    context,
-                                    engine: std::ptr::null_mut(),
-                                    rdtsc: None,
-                                    parallel_rdtsc: None,
-                                    fast: None,
-                                    irq: None,
-                                    executed_at_start: 0,
-                                    quantum_base: &mut quantum_base,
-                                    instruction_budget: &mut instruction_budget,
-                                    cpl: 0,
-                                    mode: CodeMode::Supervisor,
-                                    tick: None,
-                                    tsc_next: None,
-                                    fp: None,
-                                    fp_sse_declared: false,
-                                    mmio: None,
-                                    cr8: None,
-                                    native_stop: None,
-                                    kick_peer: None,
-                                };
-                                let outcome =
-                                    engine.run(&mut env, &mut state, &mut defined, 1, false);
+                                let outcome = counter_single(
+                                    &mut engine,
+                                    counter_env(
+                                        memory,
+                                        paging,
+                                        context,
+                                        &mut quantum_base,
+                                        &mut instruction_budget,
+                                    ),
+                                    &mut state,
+                                    &mut defined,
+                                    op,
+                                );
                                 assert_eq!(
                                     outcome.retired, 1,
-                                    "{op:?} must retire one generated instruction"
+                                    "{op:?} must retire one generated instruction: exit={:?} rip={:#x}",
+                                    outcome.exit, state.rip
                                 );
                                 assert_eq!(outcome.exit, crate::turbo::TurboExit::Budget);
                                 outcomes[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed);

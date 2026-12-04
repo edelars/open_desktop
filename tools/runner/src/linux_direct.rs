@@ -3437,6 +3437,9 @@ fn rdtsc_prefix_status_name(status: od_machine::RdtscPrefixStatus) -> &'static s
 
 fn frame_chain_end_name(end: od_machine::FrameChainEnd) -> &'static str {
     match end {
+        od_machine::FrameChainEnd::CompatibilityModeNotCaptured => {
+            "compatibility_mode_not_captured"
+        }
         od_machine::FrameChainEnd::NullFramePointer => "null_frame_pointer",
         od_machine::FrameChainEnd::NonCanonicalFramePointer => "non_canonical_frame_pointer",
         od_machine::FrameChainEnd::UnalignedFramePointer => "unaligned_frame_pointer",

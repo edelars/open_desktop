@@ -17,7 +17,7 @@
 //! (`docs/specs/NVME_DEVICE.md` sections 1 and 11).
 
 use super::admin::{self, AerState, ErrorLog, Features};
-use super::backend::NvmeBackend;
+use super::backend::{BackendError, NvmeBackend};
 use super::io::{self, IoStats};
 use super::msix::{self, Msix};
 use super::queues::{
@@ -166,6 +166,8 @@ impl NvmeConfig {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NvmeAttachError {
+    /// The previous cached backend could not be made durable before replacement.
+    BackendFlushFailed,
     /// The controller is enabled (`CC.EN = 1`); the disk can change only while it is off.
     ControllerEnabled,
     /// The backend has no sectors.
@@ -214,6 +216,7 @@ pub(crate) struct NvmeState {
     /// Host-set write protection of the namespace (`attach_backend_read_only`).
     /// It is not guest state: a controller reset keeps it.
     pub(super) write_protected: bool,
+    pub(super) write_cache_enabled: bool,
     /// Controller policy that cannot be relaxed by replacing the backend.
     permanently_read_only: bool,
     expected_read_only_sectors: Option<u64>,
@@ -263,6 +266,14 @@ impl std::ops::DerefMut for BackendSlot {
 }
 
 impl NvmeState {
+    pub(super) fn has_write_cache(&self) -> bool {
+        !self.write_protected
+            && self
+                .backend
+                .as_ref()
+                .is_some_and(|backend| backend.supports_write_cache())
+    }
+
     fn new(config: NvmeConfig) -> Self {
         Self {
             config,
@@ -279,6 +290,7 @@ impl NvmeState {
             aer: AerState::default(),
             backend: None,
             write_protected: false,
+            write_cache_enabled: false,
             permanently_read_only: false,
             expected_read_only_sectors: None,
             io: IoStats::default(),
@@ -351,6 +363,7 @@ impl NvmeState {
         self.sqs = [None; QUEUE_SLOTS];
         self.cqs = [None; QUEUE_SLOTS];
         self.features = Features::default();
+        self.write_cache_enabled = self.has_write_cache();
         self.aer = AerState::default();
         self.errors.clear_entries();
         self.csts = 0;
@@ -526,8 +539,25 @@ impl NvmeState {
         if self.cqs[1..].iter().all(Option::is_none) {
             writable |= CC_IOCQES_MASK;
         }
+        let previous_shutdown = self.cc & CC_SHN_MASK;
         self.cc = (self.cc & !writable) | (value & writable);
         if value & CC_SHN_MASK != 0 {
+            if self.csts & CSTS_CFS != 0 {
+                return;
+            }
+            if value & CC_SHN_MASK == 1 << 14
+                && previous_shutdown != 1 << 14
+                && self.has_write_cache()
+            {
+                if self
+                    .backend
+                    .as_mut()
+                    .is_none_or(|backend| backend.flush().is_err())
+                {
+                    self.csts = (self.csts & !(0b11 << 2)) | CSTS_CFS;
+                    return;
+                }
+            }
             self.csts = (self.csts & !(0b11 << 2)) | CSTS_SHST_COMPLETE;
         }
     }
@@ -934,9 +964,13 @@ impl NvmeHandle {
         if let Err(error) = Self::validate_attachment_size(&state, sectors) {
             return Err((error, backend));
         }
+        if let Err(error) = Self::flush_before_replacement(&mut state) {
+            return Err((error, backend));
+        }
         state.config.namespace_sectors = sectors;
         state.backend = Some(BackendSlot(Box::new(backend)));
         state.write_protected = true;
+        state.write_cache_enabled = false;
         Ok(())
     }
 
@@ -966,6 +1000,18 @@ impl NvmeHandle {
         Ok(())
     }
 
+    fn flush_before_replacement(state: &mut NvmeState) -> Result<(), NvmeAttachError> {
+        if state.has_write_cache() {
+            state
+                .backend
+                .as_mut()
+                .expect("cache requires a backend")
+                .flush()
+                .map_err(|_| NvmeAttachError::BackendFlushFailed)?;
+        }
+        Ok(())
+    }
+
     fn attach(
         &self,
         backend: Box<dyn NvmeBackend + Send>,
@@ -975,10 +1021,33 @@ impl NvmeHandle {
         Self::validate_attachment_state(&state)?;
         let sectors = backend.sector_count();
         Self::validate_attachment_size(&state, sectors)?;
+        Self::flush_before_replacement(&mut state)?;
         state.config.namespace_sectors = sectors;
         state.backend = Some(BackendSlot(backend));
         state.write_protected = write_protected || state.permanently_read_only;
+        state.write_cache_enabled = state.has_write_cache();
         Ok(())
+    }
+
+    /// Makes completed writes durable before a stopped-board handoff or host shutdown.
+    pub fn flush_backend(&self) -> Result<(), BackendError> {
+        let mut state = lock(&self.state);
+        if state.write_protected {
+            return Ok(());
+        }
+        state.backend.as_mut().ok_or(BackendError::Io)?.flush()
+    }
+
+    #[cfg(feature = "s8-20-nvme-fixture")]
+    pub(crate) fn has_attached_backend(&self) -> bool {
+        lock(&self.state).backend.is_some()
+    }
+
+    /// Moves the attached namespace out during destruction of a stopped board.
+    pub(crate) fn take_stopped_backend(&self) -> Option<(Box<dyn NvmeBackend + Send>, bool)> {
+        let mut state = lock(&self.state);
+        let read_only = state.write_protected;
+        state.backend.take().map(|slot| (slot.0, read_only))
     }
 
     /// Takes the controller back to its power-on state (S7-26, the platform reset of the

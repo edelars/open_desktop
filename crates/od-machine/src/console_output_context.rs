@@ -27,6 +27,8 @@ pub struct ConsoleContextFrame {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FrameChainEnd {
+    /// The Long64 frame walker was not run for compatibility-mode state.
+    CompatibilityModeNotCaptured,
     NullFramePointer,
     NonCanonicalFramePointer,
     UnalignedFramePointer,
