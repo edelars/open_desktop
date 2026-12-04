@@ -6,6 +6,9 @@
 //! runs through the general step and through the engine and is compared as [`difference`]
 //! compares it (state, RAM with the accessed and dirty bits, the device's log, interrupts); the
 //! white-box checks then look at the engine to show that the fast path under test was taken.
+//! The sections after the review of the branch cover a frame that is an upper table and a leaf
+//! table at once, links inside one-instruction blocks (`single_for`), the device cache across CPL
+//! and page rights, and the shift-by-CL form in front of an exit.
 //! A child module of the differential tests: it uses their machine, cases and encoder as they are.
 
 use super::*;
@@ -1294,6 +1297,536 @@ fn a_device_write_ends_the_quantum_unless_the_device_needs_no_service_in_the_par
                 assert_eq!(machine.state.rip, after_write, "{case}");
                 assert_eq!(machine.state.gpr[Register::Rbx as usize], 3, "{case}");
                 assert_eq!(report.instructions_executed, 4, "{case}");
+            }
+        }
+    }
+}
+
+// ---- review of d588b79, risk 1: a self-mapped table frame, an upper table and a leaf table at once
+
+/// The PML4 index of the self-map entry of space A: `PML4_A[SELF]` points at `PML4_A` itself, as
+/// the PML4 of Windows does; through it the PML4 frame is a table of every level of a walk.
+const SELF: u64 = 2;
+
+/// The linear address of table indices `(a, b, c, d)` (each below 256: canonical, low half).
+const fn linear(a: u64, b: u64, c: u64, d: u64) -> u64 {
+    (a << 39) | (b << 30) | (c << 21) | (d << 12)
+}
+
+/// `PML4_A[3]`: a copy of PDPT_A. `UPPER` reaches `DATA` through it: the role of an upper table.
+const PDPT_C: u64 = 0x5000;
+const UPPER: u64 = linear(3, 0, 0, 0) + DATA;
+/// `PML4_A[4]`: a data frame. `LEAF` reaches it through the self map, with `PML4_A[4]` as the
+/// leaf entry: the role of a leaf table.
+const LEAF_FRAME: u64 = ALT + 0x3000;
+const OTHER_FRAME: u64 = ALT + 0x4000;
+const LEAF: u64 = linear(SELF, SELF, SELF, 4);
+/// The PML4 frame itself through the self map: its entries as data.
+const PML4_SELF: u64 = linear(SELF, SELF, SELF, SELF);
+
+/// Bits of an entry no walker reads (9..=11 and 52..=62).
+const IGNORED_BITS: u64 = (0b101 << 9) | (0x2A5 << 52);
+
+/// The self map of space A with the two entries above.
+fn self_map(machine: &mut Machine) {
+    put_qword(&machine.bus, PML4_A + SELF * 8, PML4_A | P | RW);
+    put_qword(&machine.bus, PML4_A + 3 * 8, PDPT_C | P | RW);
+    put_qword(&machine.bus, PDPT_C, PD_A | P | RW);
+    put_qword(&machine.bus, PML4_A + 4 * 8, LEAF_FRAME | P | RW);
+}
+
+/// A jump to the second code page (both pages are translated before any data access: the write
+/// TLB is emptied when a code page is first registered), then reads and writes through the upper
+/// role (`UPPER`) and the leaf role (`LEAF`) of the PML4 frame; HLT. The translations of the
+/// first run stay in the TLBs for the second.
+fn self_map_program() -> (Vec<u8>, Vec<u8>) {
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RSI, UPPER);
+    asm.mov_imm(RDI, LEAF);
+    jmp32(&mut asm, CODE + 0x1000);
+    let first = asm.bytes;
+    let mut second = Asm::new(CODE + 0x1000);
+    second.op(&[], 8, &[0x8B], RAX, Rm::M(RSI, 0x10), &[]);
+    second.op(&[], 8, &[0x8B], RDX, Rm::M(RDI, 0x20), &[]);
+    second.op(&[], 8, &[0x89], RAX, Rm::M(RSI, 0x18), &[]);
+    second.op(&[], 8, &[0x89], RDX, Rm::M(RDI, 0x28), &[]);
+    second.hlt();
+    (first, second.bytes)
+}
+
+/// The PML4 frame is an upper table and a leaf table at once (a self map). Between two runs one
+/// of its entries is written: the leaf entry of `LEAF`, the upper entry of `UPPER`, or the self
+/// entry (both roles). A write of bits no walker reads, with the accessed and dirty bits set,
+/// keeps every translation; a write of P, R/W, U/S, the address, XD, or (the leaf role) a cleared
+/// dirty bit flushes them, and the second run follows the new entry at once (a fault, another
+/// frame, the dirty bit set again by the write). Each case matches the general step.
+#[test]
+fn a_self_mapped_frame_keeps_translations_only_for_writes_no_walk_reads() {
+    let (first, second) = self_map_program();
+    const AD: u64 = ACCESSED | DIRTY;
+    let leaf = PML4_A + 4 * 8;
+    let upper = PML4_A + 3 * 8;
+    let selfmap = PML4_A + SELF * 8;
+    let cases: [(&str, u64, u64, bool); 13] = [
+        (
+            "leaf entry, ignored bits",
+            leaf,
+            LEAF_FRAME | P | RW | AD | IGNORED_BITS,
+            false,
+        ),
+        (
+            "leaf entry, dirty bit cleared",
+            leaf,
+            LEAF_FRAME | P | RW | ACCESSED | (1 << 9),
+            true,
+        ),
+        ("leaf entry, R/W cleared", leaf, LEAF_FRAME | P | AD, true),
+        (
+            "leaf entry, U/S set",
+            leaf,
+            LEAF_FRAME | P | RW | US | AD,
+            true,
+        ),
+        (
+            "leaf entry, XD set",
+            leaf,
+            LEAF_FRAME | P | RW | AD | NX,
+            true,
+        ),
+        (
+            "leaf entry, another frame",
+            leaf,
+            OTHER_FRAME | P | RW | AD,
+            true,
+        ),
+        ("leaf entry, not present", leaf, LEAF_FRAME | RW | AD, true),
+        (
+            "upper entry, ignored bits",
+            upper,
+            PDPT_C | P | RW | AD | IGNORED_BITS,
+            false,
+        ),
+        ("upper entry, R/W cleared", upper, PDPT_C | P | AD, true),
+        ("upper entry, not present", upper, PDPT_C | RW | AD, true),
+        (
+            "self entry, ignored bits",
+            selfmap,
+            PML4_A | P | RW | AD | IGNORED_BITS,
+            false,
+        ),
+        ("self entry, R/W cleared", selfmap, PML4_A | P | AD, true),
+        (
+            "self entry, XD set",
+            selfmap,
+            PML4_A | P | RW | AD | NX,
+            true,
+        ),
+    ];
+    for (name, entry, value, flush) in cases {
+        let prepare = |machine: &mut Machine| {
+            machine.code(CODE, &first);
+            machine.code(CODE + 0x1000, &second);
+            self_map(machine);
+        };
+        let write = |machine: &mut Machine, _: usize| {
+            put_qword(&machine.bus, entry, value);
+            machine.state.rip = CODE;
+            machine.state.activity = Some(CpuActivity::Running);
+        };
+        let outcome = Case::new(name, 22, &prepare)
+            .program(&first)
+            .between(&write)
+            .calls(2)
+            .check();
+        assert_eq!(
+            (outcome.stats.flushes_upper, outcome.stats.flushes),
+            (u64::from(flush), u64::from(flush)),
+            "{name}: {:?}",
+            outcome.stats
+        );
+        if !flush {
+            assert_eq!(outcome.report.exit, "Run(Halted)", "{name}");
+        }
+    }
+}
+
+/// The same from inside a run: the program writes through `LEAF` (a write TLB entry, the dirty
+/// bit set), rewrites the leaf entry of `LEAF` through the PML4 frame's own linear page
+/// (`PML4_SELF`), then reads and writes through `LEAF` again. An ignored bit keeps the
+/// translations; a cleared dirty bit flushes them (the next write sets it again); a cleared R/W
+/// flushes them (the next write faults). Every access matches the general step.
+#[test]
+fn stores_into_a_self_mapped_frame_inside_a_run_are_judged_by_the_entry() {
+    const AD: u64 = ACCESSED | DIRTY;
+    for (name, value, flushes) in [
+        ("ignored bit", LEAF_FRAME | P | RW | AD | (1 << 10), 0u64),
+        ("dirty bit cleared", LEAF_FRAME | P | RW | ACCESSED, 1),
+        ("R/W cleared", LEAF_FRAME | P | AD, 1),
+    ] {
+        let mut asm = Asm::new(CODE);
+        asm.mov_imm(RDI, LEAF);
+        asm.mov_imm(RSI, PML4_SELF);
+        asm.op(&[], 8, &[0x8B], RAX, Rm::M(RDI, 0x20), &[]);
+        asm.op(&[], 8, &[0x89], RAX, Rm::M(RDI, 0x28), &[]);
+        asm.mov_imm(RDX, value);
+        asm.op(&[], 8, &[0x89], RDX, Rm::M(RSI, 4 * 8), &[]);
+        asm.op(&[], 8, &[0x8B], RCX, Rm::M(RDI, 0x30), &[]);
+        asm.op(&[], 8, &[0x89], RCX, Rm::M(RDI, 0x38), &[]);
+        asm.hlt();
+        let program = asm.bytes;
+        let prepare = |machine: &mut Machine| {
+            machine.code(CODE, &program);
+            self_map(machine);
+        };
+        let outcome = Case::new(name, 23, &prepare).program(&program).check();
+        assert_eq!(
+            outcome.stats.flushes_upper, flushes,
+            "{name}: {:?}",
+            outcome.stats
+        );
+        if value & RW != 0 {
+            assert_eq!(outcome.report.exit, "Run(Halted)", "{name}");
+        } else {
+            assert_ne!(
+                outcome.report.page_fault, "None",
+                "{name}: the last write faults"
+            );
+        }
+    }
+}
+
+// ---- risk 2: link sites inside the block of one instruction (`single_for`) -------------------
+
+/// The direct branches of the singles (`TurboEngine::singles`) to the entry of a translated block:
+/// link sites of a single patched by `link_sites` or `resolve_links`. A single's code ends where
+/// the next translation of the arena begins.
+fn linked_singles(engine: &TurboEngine) -> usize {
+    let entries: HashSet<usize> = engine.blocks.values().map(|info| info.code).collect();
+    let mut starts: Vec<usize> = engine
+        .blocks
+        .values()
+        .chain(engine.singles.values())
+        .map(|info| info.code)
+        .collect();
+    starts.push(engine.arena.base + engine.arena.used);
+    starts.sort_unstable();
+    engine
+        .singles
+        .values()
+        .map(|single| {
+            let end = starts
+                .iter()
+                .copied()
+                .find(|&start| start > single.code)
+                .unwrap();
+            (single.code..end)
+                .step_by(4)
+                .filter(|&at| branches_to(at, &entries))
+                .count()
+        })
+        .sum()
+}
+
+/// Whether the word at `at` of the arena is `B` to one of `entries`.
+fn branches_to(at: usize, entries: &HashSet<usize>) -> bool {
+    // SAFETY: an initialized word of the engine's executable mapping.
+    let word = unsafe { (at as *const u32).read() };
+    if word >> 26 != 0b000101 {
+        return false;
+    }
+    let offset = (((word & 0x03FF_FFFF) << 6) as i32 >> 6) as isize * 4;
+    entries.contains(&((at as isize + offset) as usize))
+}
+
+/// Runs both machines of `prepare` call after call with `budgets` (one call each), compared after
+/// every call as [`Case`] compares them; the turbo machine and the instructions retired.
+fn check_budgets(name: &str, prepare: &dyn Fn(&mut Machine), budgets: &[u64]) -> (Machine, u64) {
+    let mut reference = Machine::new(1);
+    let mut turbo = Machine::new(1);
+    prepare(&mut reference);
+    prepare(&mut turbo);
+    let mut engine = Engine::take(&turbo);
+    let mut retired = 0;
+    for (call, &budget) in budgets.iter().enumerate() {
+        let left = run_reference(&mut reference, budget);
+        let right = run_turbo(&mut turbo, engine.get(), budget);
+        let (left_view, right_view) = (view(&left), view(&right));
+        if let Some(difference) = difference(&reference, &turbo, &left_view, &right_view) {
+            panic!("turbo mismatch: {name}, call {call} (budget {budget}): {difference}");
+        }
+        carry(&mut reference, &left);
+        carry(&mut turbo, &right);
+        retired += left.instructions_executed;
+    }
+    (turbo, retired)
+}
+
+/// A loop of one code page whose blocks end in direct jumps to each other (link sites): `L0`
+/// counts ECX down and goes to `L1` (`add eax, 1; jmp L0`) or, once at ECX = 6, to `W` on the
+/// next page, which rewrites the displacement of the `jmp` of `L1` to reach `L2`
+/// (`add eax, 0x10; jmp L0`) and goes back to `L1`. RAX ends at 5 + 6 * 0x11.
+fn single_link_loop() -> Vec<(u64, Vec<u8>)> {
+    let (l1, l2, done, w) = (CODE + 0x100, CODE + 0x200, CODE + 0x40, CODE + 0x1000);
+    let mut l0 = Asm::new(CODE);
+    dec_ecx(&mut l0);
+    jcc32(&mut l0, JZ, done);
+    l0.raw(&[0x83, 0xF9, 6]); // cmp ecx, 6
+    jcc32(&mut l0, JNZ, l1);
+    jmp32(&mut l0, w);
+    let mut first = Asm::new(l1);
+    first.raw(&[0x83, 0xC0, 0x01]); // add eax, 1
+    jmp32(&mut first, CODE);
+    let mut second = Asm::new(l2);
+    second.raw(&[0x83, 0xC0, 0x10]); // add eax, 0x10
+    jmp32(&mut second, CODE);
+    let mut writer = Asm::new(w);
+    let displacement = l2.wrapping_sub(l1 + 8) as i32;
+    writer.raw(&[0xC7, 0x07]); // mov dword [rdi], imm32
+    writer.raw(&displacement.to_le_bytes());
+    jmp32(&mut writer, l1);
+    vec![
+        (CODE, l0.bytes),
+        (done, vec![0xF4]),
+        (l1, first.bytes),
+        (l2, second.bytes),
+        (w, writer.bytes),
+    ]
+}
+
+/// Entries with a budget of one instruction run the single of the instruction at RIP, whose jump
+/// to a block of its page is a link site like a block's (white box: patched into a direct branch).
+/// The loop runs one instruction per call to the end, then in a mix of one-instruction calls and
+/// larger budgets: every call retires exactly what the general step retires, and after the guest
+/// rewrites the jump of `L1` (an invalidation of the page) the old jump is not taken again.
+#[test]
+fn links_inside_singles_keep_every_budget_and_follow_a_rewritten_jump() {
+    let blocks = single_link_loop();
+    let prepare = |machine: &mut Machine| {
+        for (address, bytes) in &blocks {
+            machine.code(*address, bytes);
+        }
+        machine.state.gpr[usize::from(RCX)] = 12;
+        machine.state.gpr[usize::from(RAX)] = 0;
+        machine.state.gpr[usize::from(RDI)] = CODE + 0x104;
+    };
+    let mut machine = Machine::new(1);
+    prepare(&mut machine);
+    let mut engine = Engine::take(&machine);
+    for _ in 0..12 {
+        let report = run_turbo(&mut machine, engine.get(), 1);
+        assert_eq!(report.instructions_executed, 1);
+    }
+    assert!(engine.get().stats.singles >= 4, "{:?}", engine.get().stats);
+    assert!(
+        linked_singles(engine.get()) >= 1,
+        "a jump of a single was linked ({} direct branches)",
+        linked_singles(engine.get())
+    );
+    drop(engine);
+    let expected = 5 + 6 * 0x11;
+    let whole = Case::new("single links, whole", 1, &prepare).check();
+    assert_eq!(whole.report.exit, "Run(Halted)");
+    assert_eq!(whole.state.gpr[usize::from(RAX)], expected);
+    assert!(whole.stats.code_invalidations > 0, "{:?}", whole.stats);
+    let resume = |_: &mut Machine, _: usize| {};
+    let ones = Case::new("single links, one instruction per call", 1, &prepare)
+        .budget(1)
+        .calls(whole.retired as usize + 2)
+        .between(&resume)
+        .check();
+    assert_eq!(ones.state.activity, Some(CpuActivity::Halted));
+    assert_eq!(ones.state.gpr[usize::from(RAX)], expected);
+    for (name, budgets) in [
+        ("ones then the rest", [&[1u64; 30][..], &[1_000]].concat()),
+        (
+            "mixed",
+            [
+                1, 2, 1, 3, 1, 1, 5, 1, 2, 7, 1, 1, 1, 4, 1, 9, 1, 1, 2, 1_000,
+            ]
+            .to_vec(),
+        ),
+        (
+            "ones across the rewrite",
+            [&[3u64; 15][..], &[1; 40], &[1_000]].concat(),
+        ),
+    ] {
+        let (turbo, retired) = check_budgets(name, &prepare, &budgets);
+        assert_eq!(retired, whole.retired, "{name}");
+        assert_eq!(turbo.state.activity, Some(CpuActivity::Halted), "{name}");
+        assert_eq!(turbo.state.gpr[usize::from(RAX)], expected, "{name}");
+    }
+}
+
+// ---- risk 3: the device translation cache across CPL and the rights of a page ---------------
+
+/// A linear page of the device without U/S (a supervisor page of the CPL3 machine) and one
+/// without R/W (read-only, with U/S).
+const SUPERVISOR_MMIO: u64 = 0x65000;
+const READ_ONLY_MMIO: u64 = 0x66000;
+
+fn device_pages(machine: &mut Machine) {
+    put_qword(
+        &machine.bus,
+        PT_A + (SUPERVISOR_MMIO >> 12) * 8,
+        MMIO_PHYS | P | RW | NX,
+    );
+    put_qword(
+        &machine.bus,
+        PT_A + (READ_ONLY_MMIO >> 12) * 8,
+        MMIO_PHYS | P | US | NX,
+    );
+}
+
+/// Device reads and writes through the linear page `page` (RDI): two reads (the second one served
+/// by the cache), a write, a read, a write; HLT.
+fn device_accesses(page: u64) -> Vec<u8> {
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RDI, page);
+    asm.op(&[], 4, &[0x8B], RAX, Rm::M(RDI, 0x40), &[]);
+    asm.op(&[], 4, &[0x8B], RDX, Rm::M(RDI, 0x50), &[]);
+    asm.op(&[], 4, &[0x89], RAX, Rm::M(RDI, 0x44), &[]);
+    asm.op(&[], 4, &[0x8B], RCX, Rm::M(RDI, 0x40), &[]);
+    asm.op(&[], 4, &[0x89], RDX, Rm::M(RDI, 0x48), &[]);
+    asm.hlt();
+    asm.bytes
+}
+
+/// The CPL3 machine runs the device accesses at CPL0 (the cache of the CPL0 context gets the
+/// page), then the same code at CPL3 without a reset of the engine: through the page without
+/// U/S the first access faults (`#PF` delivered, no device access), through the page with U/S
+/// every access reaches the device. Both match the general step, the device's log included.
+#[test]
+fn the_device_cache_of_cpl0_serves_no_cpl3_access() {
+    for (name, page, cpl3_accesses, faults) in [
+        ("supervisor device page", SUPERVISOR_MMIO, 0usize, 1u64),
+        ("user device page", MMIO_LINEAR, 5, 0),
+    ] {
+        let program = device_accesses(page);
+        let prepare = |machine: &mut Machine| {
+            machine.code(CODE, &program);
+            device_pages(machine);
+            ring0(&mut machine.state);
+            machine.state.rflags = 2;
+        };
+        let between = |machine: &mut Machine, _: usize| resume_user(machine, CODE);
+        let outcome = Case::new(name, 24, &prepare)
+            .user()
+            .program(&program)
+            .between(&between)
+            .calls(2)
+            .check();
+        assert!(
+            outcome.stats.mmio_accesses >= 5,
+            "{name}: {:?}",
+            outcome.stats
+        );
+        assert_eq!(outcome.report.delivered.1, faults, "{name}");
+        assert_eq!(
+            outcome.turbo.mmio.lock().unwrap().log.len(),
+            5 + cpl3_accesses,
+            "{name}"
+        );
+    }
+}
+
+/// Reads of a read-only device page fill the cache for reads only; the write after them faults
+/// (WP = 1) and never reaches the device, at CPL0 and at CPL3, as in the general step.
+#[test]
+fn a_write_after_cached_reads_of_a_read_only_device_page_faults() {
+    let program = device_accesses(READ_ONLY_MMIO);
+    for user in [false, true] {
+        let prepare = |machine: &mut Machine| {
+            machine.code(CODE, &program);
+            device_pages(machine);
+        };
+        let mut case = Case::new(format!("read-only device page, CPL3 {user}"), 25, &prepare)
+            .program(&program);
+        if user {
+            case = case.user();
+        }
+        let outcome = case.check();
+        assert_eq!(
+            outcome.turbo.mmio.lock().unwrap().log.len(),
+            2,
+            "only the two reads reached the device (CPL3 {user})"
+        );
+        if user {
+            assert_eq!(outcome.report.delivered.1, 1, "#PF delivered at CPL3");
+        } else {
+            assert_ne!(
+                outcome.report.page_fault, "None",
+                "the write faults at CPL0"
+            );
+        }
+    }
+}
+
+// ---- risk 4: the short form of a shift by CL before an instruction that may leave ------------
+
+/// A shift by CL whose flags are dead in the block's flow (an `ADD` overwrites them all) but where
+/// an instruction between the two may leave: a load that faults (`#PF`), a device load (the run
+/// may end at the boundary after it), a jump to the next instruction (the end of the block), or
+/// nothing (with the budget the run may end right after the shift). For every kind, dword and
+/// qword width, counts 0, 1, width - 1, width, width + 1 and 255, and every budget, the flags,
+/// their definedness and the registers where the run ends match the general step.
+#[test]
+fn shifts_by_cl_before_an_exit_keep_the_flags_of_the_general_step() {
+    #[derive(Clone, Copy, Debug)]
+    enum Between {
+        Fault,
+        Device,
+        Jump,
+        Nothing,
+    }
+    for (name, extension) in [("shl", 4u8), ("shr", 5), ("sar", 7)] {
+        for size in [4u8, 8] {
+            let width = u16::from(size) * 8;
+            let counts = [0, 1, width - 1, width, width + 1, 255];
+            for count in counts {
+                for between in [
+                    Between::Fault,
+                    Between::Device,
+                    Between::Jump,
+                    Between::Nothing,
+                ] {
+                    let mut rng = Rng::new(u64::from(count) << 8 | u64::from(extension));
+                    let mut asm = Asm::new(CODE);
+                    asm.mov_imm(RCX, rng.value() & !0xFF | u64::from(count));
+                    asm.mov_imm(RAX, rng.value());
+                    match between {
+                        Between::Fault => asm.mov_imm(RDI, UNMAPPED + 0x18),
+                        Between::Device => asm.mov_imm(RDI, MMIO_LINEAR + 0x40),
+                        _ => {}
+                    }
+                    asm.op(&[], 8, &[0x01], R9, Rm::R(R8), &[]); // add r8, r9
+                    shift_by_cl(&mut asm, size, extension, RAX);
+                    match between {
+                        Between::Fault => asm.op(&[], 8, &[0x8B], R11, Rm::M(RDI, 0), &[]),
+                        Between::Device => asm.op(&[], 4, &[0x8B], R11, Rm::M(RDI, 0), &[]),
+                        Between::Jump => {
+                            let next = asm.pc() + 5;
+                            jmp32(&mut asm, next);
+                        }
+                        Between::Nothing => {}
+                    }
+                    asm.op(&[], 8, &[0x01], RAX, Rm::R(R10), &[]); // add r10, rax
+                    asm.hlt();
+                    let program = asm.bytes;
+                    let prepare = |machine: &mut Machine| {
+                        machine.code(CODE, &program);
+                        randomize(machine, &mut Rng::new(u64::from(count) * 5 + 3));
+                    };
+                    let label = format!("{name} {size} count {count}, {between:?}");
+                    let whole = Case::new(label.clone(), 1, &prepare)
+                        .program(&program)
+                        .check();
+                    for budget in 1..whole.retired.max(1) {
+                        Case::new(format!("{label}, budget {budget}"), 1, &prepare)
+                            .program(&program)
+                            .budget(budget)
+                            .check();
+                    }
+                }
             }
         }
     }

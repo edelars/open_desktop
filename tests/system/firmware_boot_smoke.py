@@ -72,7 +72,8 @@ def run_case(
         disk = scratch / f"{name}.raw"
         if not disk.exists():
             disk_options = (
-                ["--esp-fat32"] if case["fv_app"] == "fs" else ["--damage", case["nvme_damage"]]
+                ["--esp-fat32"] if case["fv_app"] == "fs" else
+                ["--damage", case["nvme_damage"], "--blocks", str(case.get("nvme_blocks", 256))]
             )
             build([sys.executable, DISK_PATTERN, *disk_options, "--out", disk])
         digest = hashlib.sha256()
@@ -82,6 +83,8 @@ def run_case(
         if digest.hexdigest() != case["nvme_image_sha256"]:
             raise RuntimeError(f"{name} disk checksum differs from manifest")
         args.extend(["--nvme-image", disk])
+        if "nvme_mdts" in case:
+            args.extend(["--nvme-mdts", str(case["nvme_mdts"])])
     guest_acpi = scratch / f"acpi-memory-{round_number}.bin"
     guest_frame = scratch / f"gop-frame-{round_number}.raw"
     if case["fv_app"] == "acpi":
@@ -112,6 +115,7 @@ def run_case(
         or report["memory_error"] is not None
         or not 0 < report["retired"] <= case["instruction_budget"]
         or not 0 < report["quanta"] <= case["max_quanta"]
+        or ("nvme_io" in case and report.get("nvme_io") != case["nvme_io"])
     ):
         raise RuntimeError(f"{label} did not reach its expected stop: {report}")
 

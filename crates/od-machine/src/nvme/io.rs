@@ -4,7 +4,7 @@
 //! See `docs/specs/NVME_DEVICE.md` for the hardware profile and the status
 //! values and boundaries verified against the NVMe specifications.
 
-use super::admin::{MDTS, NAMESPACE_ID};
+use super::admin::NAMESPACE_ID;
 use super::backend::SECTOR_BYTES;
 use super::controller::NvmeState;
 use super::queues::{
@@ -44,8 +44,6 @@ pub(super) const OPC_FLUSH: u8 = 0x00;
 pub(super) const OPC_WRITE: u8 = 0x01;
 pub(super) const OPC_READ: u8 = 0x02;
 
-/// Largest transfer of one command in sectors: `MDTS` = 8 is 2^8 pages of 4 KiB.
-const MAX_SECTORS: u64 = (PAGE_BYTES << MDTS) / SECTOR_BYTES as u64;
 const NLB_MASK: u32 = 0xFFFF;
 const LR_FUA_MASK: u32 = (1 << 31) | (1 << 30);
 const WRITE_DTYPE_MASK: u32 = 0xF << 20;
@@ -136,7 +134,8 @@ fn check_transfer(state: &NvmeState, command: &Command) -> Result<Transfer, Stat
         return Err(Status::INVALID_FIELD.at_field(13, 0)); // DSM.AF
     }
     let sectors = u64::from(command.cdw12 & NLB_MASK) + 1;
-    if sectors > MAX_SECTORS {
+    // The largest transfer of one command: 2^MDTS pages of 4 KiB.
+    if sectors > (PAGE_BYTES << state.config.mdts) / SECTOR_BYTES as u64 {
         return Err(Status::INVALID_FIELD.at_field(12, 0)); // NLB
     }
     let lba = command.start_lba();

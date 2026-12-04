@@ -71,9 +71,9 @@ def gpt_regions(blocks: int, partitions: tuple, damage: str):
     yield last, backup
 
 
-def image(damage: str) -> bytearray:
-    disk = bytearray(BLOCK * BLOCKS)
-    for lba, data in gpt_regions(BLOCKS, PARTITIONS, damage):
+def image(damage: str, blocks: int = BLOCKS) -> bytearray:
+    disk = bytearray(BLOCK * blocks)
+    for lba, data in gpt_regions(blocks, PARTITIONS, damage):
         at = lba * BLOCK
         disk[at:at + len(data)] = data
     for _, _, _, first, _, _, name in PARTITIONS:
@@ -387,6 +387,8 @@ def extra_boot_file(spec: str, parser: argparse.ArgumentParser) -> tuple[bytes, 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--damage", choices=("none", "primary", "both"), default="none")
+    parser.add_argument("--blocks", type=int, choices=(BLOCKS, 2 * BLOCKS), default=BLOCKS,
+                        help="sectors of the GPT image (512 leaves room for a 257-sector transfer)")
     form = parser.add_mutually_exclusive_group()
     form.add_argument("--esp-fat32", action="store_true")
     form.add_argument("--iso9660", action="store_true")
@@ -412,7 +414,7 @@ def main() -> None:
     elif args.bootx64 or args.boot_probe or args.boot_file:
         parser.error("EFI files require --esp-fat32, --iso9660 or --udf102")
     else:
-        args.out.write_bytes(image(args.damage))
+        args.out.write_bytes(image(args.damage, args.blocks))
 
 
 if __name__ == "__main__":

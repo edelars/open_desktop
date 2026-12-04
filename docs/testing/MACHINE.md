@@ -2049,3 +2049,17 @@ target/release/od-runner linux-direct-gate \
 ## Тестовая двухконтроллерная плата для parallel run
 
 `cargo test -p od-machine --offline --lib test_only_two_nvme_board_supplies_both_controllers_to_threads` проверяет test-only сборку Linux-profile платы без ROM: `thread_parts` получает два vCPU и два NVMe-контроллера с разными идентификаторами. Тест не запускает I/O, не измеряет производительность и не подтверждает S8-20. Производственный запрет сборки нескольких контроллеров и проверка версии ROM не меняются.
+
+## perf-exp: тесты после ревью коммита `d588b79` (2026-12-04)
+
+Тесты запускаются вместе с `cargo test -p od-machine --offline --lib`; по группам их выбирают фильтрами ниже. Таблица тестов, мутации и непокрытые случаи — в [отчёте](../reports/S7-32-PERF-EXP.md#тесты-после-ревью-коммита-d588b79).
+
+| Группа | Фильтр | Что фиксирует |
+|---|---|---|
+| Кадр, который одновременно верхняя таблица и лист | `turbo::tests::fast_paths::a_self_mapped`, `turbo::tests::fast_paths::stores_into_a_self` | Запись игнорируемых битов сохраняет трансляции, запись битов, которые читает обход (P, R/W, U/S, адрес, XD, D листа), сбрасывает их; новая трансляция действует сразу, в роли листа и в роли верхней таблицы |
+| Связи внутри одиночек | `turbo::tests::fast_paths::links_inside_singles` | Бюджеты по 1, затем больше; переписанный `JMP` не исполняется по старой связи; `retired` точен |
+| Кеш устройств и CPL | `turbo::tests::fast_paths::the_device_cache_of_cpl0`, `turbo::tests::fast_paths::a_write_after_cached_reads_of` | Заполнение на CPL0 не обслуживает CPL3 без U/S; запись в страницу только для чтения после кешированных чтений даёт #PF; число обращений к устройству |
+| Сдвиг по CL перед выходом | `turbo::tests::fast_paths::shifts_by_cl_before` | Флаги равны общему шагу при #PF, обращении к устройству и границе блока сразу после сдвига, при каждом бюджете |
+| NVMe: контракт backend и MDTS | `nvme::tests::a_read_after_a_longer`, `nvme::tests::a_smaller_mdts`, `nvme::tests::config_is_validated` | Повторно используемый буфер не отдаёт гостю чужих байтов ни для одного backend `od-machine`; тестовый `NvmeConfig::mdts` ограничивает Read, Write и Get Log Page |
+
+Backend RAW-образа в `od-host` проверяет `cargo test -p od-host --offline --lib -- persistent_nvme::tests::raw_image_reads` (только macOS). Кейсы прошивки с передачей 257 секторов и MDTS 1, 2, 4 — в [FIRMWARE.md](FIRMWARE.md).

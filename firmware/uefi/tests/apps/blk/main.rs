@@ -90,7 +90,7 @@ unsafe fn verify(system: *mut SystemTable) -> Option<()> {
             })?;
             if media.logical_partition == 0 {
                 let raw_path = unsafe { slice::from_raw_parts(path, 44) };
-                if media.last_block != 255
+                if !(media.last_block == 255 || media.last_block == 511)
                     || sector[510..] != [0x55, 0xaa]
                     || raw_path[..8] != [1, 3, 24, 0, 11, 0, 0, 0]
                     || raw_path[8..16] != 0xfc00_1000u64.to_le_bytes()
@@ -104,6 +104,9 @@ unsafe fn verify(system: *mut SystemTable) -> Option<()> {
                 }
                 unsafe { verify_timer(boot, block, identifier, &mut sector) }?;
                 unsafe { verify_whole_disk_read(boot, block, identifier) }?;
+                if media.last_block == 511 {
+                    unsafe { verify_split_transfer(boot, block, identifier) }?;
+                }
                 verified |= 1;
                 continue;
             }
@@ -294,24 +297,63 @@ impl Drop for Pool<'_> {
     }
 }
 
-/// The whole namespace (256 sectors, 128 KiB: the largest transfer of one command, PRP2 a list
-/// of 31 pages) read at once equals the namespace read one page (eight sectors) at a time.
+/// The first 256 sectors (the whole namespace of the 256-sector image; 128 KiB: the largest
+/// transfer of one command of the driver, PRP2 a list of 31 pages) read at once equal the same
+/// sectors read one page (eight sectors) at a time.
 #[inline(never)]
 unsafe fn verify_whole_disk_read(
     boot: &BootServices,
     block: *mut BlockIo,
     media: u32,
 ) -> Option<()> {
-    const BYTES: usize = 256 * 512;
-    let read = unsafe { (*block).read_blocks };
-    let whole = unsafe { Pool::new(boot, BYTES, 0xa5) }?;
-    let paged = unsafe { Pool::new(boot, BYTES, 0x5a) }?;
-    ok(unsafe { read(block, media, 0, BYTES, whole.bytes) })?;
-    for lba in (0..256u64).step_by(8) {
-        let at = unsafe { paged.bytes.add(lba as usize * 512) };
-        ok(unsafe { read(block, media, lba, 4096, at) })?;
+    let whole = unsafe { read_whole_and_paged(boot, block, media, 0, 256) }?;
+    (whole.slice()[510..512] == [0x55, 0xaa]).then_some(())
+}
+
+/// On the 512-sector image: 257 sectors (128 KiB and one sector, more than the driver's buffer:
+/// two commands, and with a smaller controller MDTS one command per 2^MDTS pages) written at once
+/// at LBA 200, between the partitions and the backup GPT, then read back at once and eight at a
+/// time: both equal the written pattern. Even bytes of the pattern carry the low byte of the
+/// sector number and odd bytes the high byte, so a piece from the wrong place does not match.
+#[inline(never)]
+unsafe fn verify_split_transfer(
+    boot: &BootServices,
+    block: *mut BlockIo,
+    media: u32,
+) -> Option<()> {
+    const FIRST: u64 = 200;
+    const SECTORS: usize = 257;
+    let source = unsafe { Pool::new(boot, SECTORS * 512, 0) }?;
+    for (index, byte) in source.slice().iter_mut().enumerate() {
+        // No multiplication by an immediate here: `IMUL r, r/m, imm8` is outside the CPU profile.
+        let sector = (index >> (9 + 8 * (index & 1))) as u8;
+        // SAFETY: a valid exclusive reference.
+        unsafe { ptr::write_volatile(byte, (index as u8).wrapping_mul(31) ^ sector ^ 0x44) };
     }
-    (whole.slice()[510..512] == [0x55, 0xaa] && same(whole.slice(), paged.slice())).then_some(())
+    ok(unsafe { ((*block).write_blocks)(block, media, FIRST, SECTORS * 512, source.bytes) })?;
+    let whole = unsafe { read_whole_and_paged(boot, block, media, FIRST, SECTORS) }?;
+    same(whole.slice(), source.slice()).then_some(())
+}
+
+/// Reads `sectors` sectors from `first` at once and again one page (eight sectors) at a time;
+/// gives the first read if both are equal.
+unsafe fn read_whole_and_paged<'a>(
+    boot: &'a BootServices,
+    block: *mut BlockIo,
+    media: u32,
+    first: u64,
+    sectors: usize,
+) -> Option<Pool<'a>> {
+    let read = unsafe { (*block).read_blocks };
+    let whole = unsafe { Pool::new(boot, sectors * 512, 0xa5) }?;
+    let paged = unsafe { Pool::new(boot, sectors * 512, 0x5a) }?;
+    ok(unsafe { read(block, media, first, sectors * 512, whole.bytes) })?;
+    for at in (0..sectors).step_by(8) {
+        let bytes = (sectors - at).min(8) * 512;
+        let to = unsafe { paged.bytes.add(at * 512) };
+        ok(unsafe { read(block, media, first + at as u64, bytes, to) })?;
+    }
+    same(whole.slice(), paged.slice()).then_some(whole)
 }
 
 // The checks of multi-page transfers stay out of line (`#[inline(never)]`): inlined into `main`

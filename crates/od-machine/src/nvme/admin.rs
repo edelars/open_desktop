@@ -66,8 +66,8 @@ const WARNING_TEMPERATURE_K: u16 = 343;
 const CRITICAL_TEMPERATURE_K: u16 = 358;
 const COMPOSITE_TEMPERATURE_K: u16 = 300;
 const SMART_WARNING_TEMPERATURE: u8 = 1 << 1;
-/// Largest transfer of one command, `MDTS` = 8 (2^8 pages of 4 KiB).
-pub(super) const MDTS: u8 = 8;
+/// Largest `MDTS` of the controller and its default (`NvmeConfig::mdts`): 2^8 pages of 4 KiB.
+pub(super) const MAX_MDTS: u8 = 8;
 const LBA_DATA_SIZE_LOG2: u8 = 9;
 
 const EVENT_TYPE_ERROR: u8 = 0;
@@ -557,7 +557,7 @@ fn identify_controller(state: &mut NvmeState) -> Vec<u8> {
     put(&mut page, 24, &config.model);
     put(&mut page, 64, &config.firmware_revision);
     page[72] = 0; // RAB: arbitration burst of one command
-    page[77] = MDTS;
+    page[77] = config.mdts;
     put(&mut page, 80, &VERSION.to_le_bytes()); // VER
     page[111] = 1; // CNTRLTYPE: I/O controller
     page[258] = 3; // ACL: four concurrent Abort commands
@@ -640,7 +640,7 @@ fn get_log_page(
     if command.cdw14 & (1 << 23) != 0 {
         return Err(Status::INVALID_FIELD.at_field(14, 23)); // OT
     }
-    if length > PAGE_BYTES << MDTS {
+    if length > PAGE_BYTES << state.config.mdts {
         return Err(Status::INVALID_FIELD.at_field(10, 16)); // NUMD
     }
     let discovery_log = matches!(

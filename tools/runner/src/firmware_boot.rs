@@ -27,7 +27,7 @@ const USAGE: &str = "boot-firmware --image <bin> --com1-out <file> --budget <ste
                     [--fv-app hello|ebs|vars|rt|acpi|gop|blk|fs|tpm|reboot] [--tpm [--tpm-log]] [--xhci [--xhci-keys <list>]] [--nvram-reboot-out <file>] \
                     [--reboot-cycles <n> [--reboot-kind cold|warm]] \
                     [--nvram-in <file>] [--nvram-out <file>] \
-                    [--acpi-out <file>] [--framebuffer-out <file>] [(--nvme-image <raw> | --disk <path>[,ro]) [--nvme-pci]] \
+                    [--acpi-out <file>] [--framebuffer-out <file>] [(--nvme-image <raw> | --disk <path>[,ro]) [--nvme-pci] [--nvme-mdts <1..8>]] \
                     [--cpu-loop firmware|unified [--guest linux|windows]] [--vcpus <1..4>] [--parallel] [--turbo-order tso] [--ram-mib <n>] [--mark-rip <hex>] [--sample-rip <hex> ...] [--op-histogram-out <file>] [--no-turbo] [--turbo-stats] [--turbo-profile] \
                     [--device-errors stop|log[:<n>]] [--cr0-log <n>] \
                     [--stop-snapshot <file> [--peek (<hex>|rip_module+<hex>)[:<bytes>] ...]] [--phase-log <file>] \
@@ -47,6 +47,10 @@ host time after them; it reads the clock twice per run: never for speed).\n\
 \x20\x20--nvme-pci (--cpu-loop unified, with --nvme-image or --disk): the NVMe controller is a PCI \
 function (bus 0, slot 4, BAR0 0xFC004000, INTx to GSI 16) instead of the firmware's fixed window; \
 the firmware finds it through ECAM and the report records nvme_pci: true.\n\
+\x20\x20--nvme-mdts <1..8> (with --nvme-image or --disk): the controller's largest transfer of one \
+command is 2^n pages of 4 KiB instead of 2^8 (a test of drivers that split transfers). Every run \
+with an NVMe disk reports nvme_io: the Read and Write commands completed successfully and their \
+sectors.\n\
 \x20\x20--peek (with --stop-snapshot, up to 16): the snapshot also holds the guest-virtual bytes at the \
 hexadecimal address, or at the hexadecimal offset from the base of the image that covers RIP \
 (rip_module+<hex>), 64 bytes unless :<bytes> (decimal, 1 to 4096) is given; reads only, like the \
@@ -109,6 +113,8 @@ struct Options {
     /// S7-32: `--nvme-pci` (unified loop with an NVMe source): the controller is a PCI function
     /// (slot 4, BAR0 0xFC004000) instead of the firmware's fixed window.
     nvme_pci: bool,
+    /// `--nvme-mdts <1..8>` (with an NVMe source): the controller's MDTS, 8 by default.
+    nvme_mdts: Option<u8>,
     com1_out: String,
     budget: u64,
     fv_app: Option<FirmwareFvApp>,
@@ -450,7 +456,11 @@ pub fn run(args: &[String]) -> ExitCode {
         config.ram_bytes = bytes;
     }
     if options.nvme_path().is_some() {
-        config.nvme = vec![Default::default()];
+        let mut nvme = od_machine::NvmeConfig::default();
+        if let Some(mdts) = options.nvme_mdts {
+            nvme.mdts = mdts;
+        }
+        config.nvme = vec![nvme];
         config.nvme_pci = options.nvme_pci;
     }
     if options.xhci {
@@ -2063,6 +2073,13 @@ fn boot(
     if config.nvme_pci {
         result["nvme_pci"] = json!(true);
     }
+    if let Some(nvme) = board.nvme() {
+        let io = nvme.io_counts();
+        result["nvme_io"] = json!({
+            "read_commands": io.read_commands, "write_commands": io.write_commands,
+            "sectors_read": io.sectors_read, "sectors_written": io.sectors_written,
+        });
+    }
     // S7-32: a `--device-errors log` run is a diagnostic; a `stop` run has neither field.
     mark_device_error_diagnostic(&mut result, &board, device_error_limit, tpm_log);
     match op_histogram_result {
@@ -2193,6 +2210,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
     let mut guest: Option<od_machine::UnifiedGuest> = None;
     let mut ram_mib: Option<u64> = None;
     let mut nvme_pci = false;
+    let mut nvme_mdts: Option<u8> = None;
     let mut device_errors: Option<Option<u64>> = None;
     let mut cr0_log: Option<usize> = None;
     let mut tpm_log = false;
@@ -2302,6 +2320,15 @@ fn parse(args: &[String]) -> Result<Options, String> {
                         ));
                     }
                 });
+            }
+            "--nvme-mdts" if nvme_mdts.is_none() => {
+                nvme_mdts = Some(
+                    value
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|mdts| (1..=8).contains(mdts))
+                        .ok_or_else(|| format!("invalid --nvme-mdts '{value}'; expected 1 to 8"))?,
+                );
             }
             "--ram-mib" if ram_mib.is_none() => {
                 ram_mib = Some(
@@ -2554,6 +2581,9 @@ fn parse(args: &[String]) -> Result<Options, String> {
             return Err("the image and both COM1 output paths must be distinct".to_owned());
         }
     }
+    if nvme_mdts.is_some() && disk.is_none() && nvme_image.is_none() {
+        return Err("--nvme-mdts requires --nvme-image or --disk".to_owned());
+    }
     if nvme_pci && !(unified && (disk.is_some() || nvme_image.is_some())) {
         return Err("--nvme-pci requires --cpu-loop unified and --nvme-image or --disk".to_owned());
     }
@@ -2594,6 +2624,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         guest: guest.unwrap_or_default(),
         ram_mib,
         nvme_pci,
+        nvme_mdts,
         com1_out,
         budget: budget.ok_or_else(|| format!("--budget is required; usage: {USAGE}"))?,
         fv_app,

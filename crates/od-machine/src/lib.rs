@@ -596,7 +596,7 @@ pub use stage6_smp_probe::{
 
 pub use nvme::{
     BackendError, InMemoryBackend, NVME_MMIO_BASE, NVME_MMIO_BYTES, NvmeAttachError, NvmeBackend,
-    NvmeConfig, NvmeConfigError, NvmeDevice, NvmeHandle, NvmeServiceReport,
+    NvmeConfig, NvmeConfigError, NvmeDevice, NvmeHandle, NvmeIoCounts, NvmeServiceReport,
 };
 
 pub use pio_step::step_diagnostic_pio_u8;

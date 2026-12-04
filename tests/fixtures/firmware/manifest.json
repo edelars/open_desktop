@@ -17,7 +17,7 @@
       "name": "hello",
       "fv_app": "hello",
       "fixture": "hello_com1.txt",
-      "fixture_sha256": "56b5012594e99d10abddd377dbf5d0c692bd51f95018e56a74d8ead2ec7ab207",
+      "fixture_sha256": "a177ed91f84cd49a352930f9513975405444ba6f540ccc4ee1fff4c407215594",
       "repetitions": 5,
       "returncode": 6,
       "status": "firmware_stop",
@@ -32,7 +32,7 @@
       "name": "ebs",
       "fv_app": "ebs",
       "fixture": "ebs_com1.txt",
-      "fixture_sha256": "e11e33d12d02ee65f6aab5f122c5b1ea026fc019d9a4be15cca0a4db46203358",
+      "fixture_sha256": "9b52cf540b0151ac1e1bc89ea008d633f5f7d1930ef3654beeae0138e60a0396",
       "repetitions": 5,
       "returncode": 0,
       "status": "completed",
@@ -44,7 +44,7 @@
       "name": "vars",
       "fv_app": "vars",
       "fixture": "vars_com1.txt",
-      "fixture_sha256": "1602de48d8a99b6f45b4ab0cf37e6817668721828b625be12a90f91d6ec2a204",
+      "fixture_sha256": "212f498a226c30f2a25784d4249fc9f6ac9934e6cc68284f54372372576281a6",
       "repetitions": 1,
       "returncode": 6,
       "status": "firmware_stop",
@@ -59,7 +59,7 @@
       "name": "rt",
       "fv_app": "rt",
       "fixture": "rt_com1.txt",
-      "fixture_sha256": "0411b980860b6138b08cc0258320c8e51f402b924178ba15b675da43c1475bcf",
+      "fixture_sha256": "dd901eafb5ce5b9a110f5b57602d8916968f35d372bb1fe5b72946c74dbd5c61",
       "repetitions": 5,
       "returncode": 0,
       "status": "completed",
@@ -73,7 +73,7 @@
       "name": "acpi",
       "fv_app": "acpi",
       "fixture": "acpi_com1.txt",
-      "fixture_sha256": "cdd31d59011ef489f8080564ecedd3a7a28b338f7f8ed64d6dae600c4fb2be7f",
+      "fixture_sha256": "4b4f76143f5a305ec5806ea2b3d53bbd74e4b3b8b68d34554ef4b19eda979cad",
       "acpi_blob_sha256": "3c1a323131c814909f7dfcfe5a9633f8b96dee6800de1b0081f11d3ba740a862",
       "repetitions": 5,
       "returncode": 6,
@@ -89,7 +89,7 @@
       "name": "gop",
       "fv_app": "gop",
       "fixture": "gop_com1.txt",
-      "fixture_sha256": "54e93044b7ece762eb44775c95549e2bfd9587524b01c21760e9378f0572c3c2",
+      "fixture_sha256": "4547457c9b2bbf294c542f506d0415656e1147a056e3f510533c74d500226cc5",
       "framebuffer": {
         "width": 640,
         "height": 480,
@@ -114,7 +114,7 @@
       "fv_app": "blk",
       "nvme_damage": "none",
       "fixture": "blk_com1.txt",
-      "fixture_sha256": "fbed31462529b32cc9945a32e500b5b473946640223cae857efa7f9a88e51208",
+      "fixture_sha256": "f8ce9af05b88ddb0ebd1bf70f5300fa8c142fcf8861402fa5d5a28ad257871d6",
       "repetitions": 3,
       "returncode": 6,
       "status": "firmware_stop",
@@ -131,7 +131,7 @@
       "fv_app": "blk",
       "nvme_damage": "primary",
       "fixture": "blk_com1.txt",
-      "fixture_sha256": "fbed31462529b32cc9945a32e500b5b473946640223cae857efa7f9a88e51208",
+      "fixture_sha256": "f8ce9af05b88ddb0ebd1bf70f5300fa8c142fcf8861402fa5d5a28ad257871d6",
       "repetitions": 3,
       "returncode": 6,
       "status": "firmware_stop",
@@ -148,7 +148,7 @@
       "fv_app": "blk",
       "nvme_damage": "both",
       "fixture": "blk_no_gpt_com1.txt",
-      "fixture_sha256": "71031184c52380b484bd63d2dde1612bd85fc408d3fbdf37d6186162ae8de339",
+      "fixture_sha256": "a032cd79c8aa805741109d598110f7ff5ea7f0858309e11b6d2e18c15367326b",
       "repetitions": 3,
       "returncode": 6,
       "status": "firmware_stop",
@@ -161,10 +161,109 @@
       "nvme_image_sha256": "5f4945a7e5d5b76e04afc74aad63ac32b9f7e1765510044a5e062f36050a7ec2"
     },
     {
+      "name": "blk_large",
+      "fv_app": "blk",
+      "nvme_damage": "none",
+      "fixture": "blk_com1.txt",
+      "fixture_sha256": "f8ce9af05b88ddb0ebd1bf70f5300fa8c142fcf8861402fa5d5a28ad257871d6",
+      "repetitions": 3,
+      "returncode": 6,
+      "status": "firmware_stop",
+      "fw_stop": {
+        "code": "0x21",
+        "detail": "0x0000000000000000"
+      },
+      "instruction_budget": 12000000,
+      "max_quanta": 3700,
+      "nvme_image_sha256": "519045be2f0d2d074682962e36de2fe0dbde1d5a2b7e3ff02c11bd36698fe808",
+      "nvme_blocks": 512,
+      "nvme_io": {
+        "read_commands": 116,
+        "write_commands": 18,
+        "sectors_read": 1285,
+        "sectors_written": 371
+      }
+    },
+    {
+      "name": "blk_mdts1",
+      "fv_app": "blk",
+      "nvme_damage": "none",
+      "fixture": "blk_com1.txt",
+      "fixture_sha256": "f8ce9af05b88ddb0ebd1bf70f5300fa8c142fcf8861402fa5d5a28ad257871d6",
+      "repetitions": 3,
+      "returncode": 6,
+      "status": "firmware_stop",
+      "fw_stop": {
+        "code": "0x21",
+        "detail": "0x0000000000000000"
+      },
+      "instruction_budget": 12000000,
+      "max_quanta": 3700,
+      "nvme_image_sha256": "519045be2f0d2d074682962e36de2fe0dbde1d5a2b7e3ff02c11bd36698fe808",
+      "nvme_blocks": 512,
+      "nvme_mdts": 1,
+      "nvme_io": {
+        "read_commands": 155,
+        "write_commands": 35,
+        "sectors_read": 1285,
+        "sectors_written": 371
+      }
+    },
+    {
+      "name": "blk_mdts2",
+      "fv_app": "blk",
+      "nvme_damage": "none",
+      "fixture": "blk_com1.txt",
+      "fixture_sha256": "f8ce9af05b88ddb0ebd1bf70f5300fa8c142fcf8861402fa5d5a28ad257871d6",
+      "repetitions": 3,
+      "returncode": 6,
+      "status": "firmware_stop",
+      "fw_stop": {
+        "code": "0x21",
+        "detail": "0x0000000000000000"
+      },
+      "instruction_budget": 12000000,
+      "max_quanta": 3700,
+      "nvme_image_sha256": "519045be2f0d2d074682962e36de2fe0dbde1d5a2b7e3ff02c11bd36698fe808",
+      "nvme_blocks": 512,
+      "nvme_mdts": 2,
+      "nvme_io": {
+        "read_commands": 130,
+        "write_commands": 25,
+        "sectors_read": 1285,
+        "sectors_written": 371
+      }
+    },
+    {
+      "name": "blk_mdts4",
+      "fv_app": "blk",
+      "nvme_damage": "none",
+      "fixture": "blk_com1.txt",
+      "fixture_sha256": "f8ce9af05b88ddb0ebd1bf70f5300fa8c142fcf8861402fa5d5a28ad257871d6",
+      "repetitions": 3,
+      "returncode": 6,
+      "status": "firmware_stop",
+      "fw_stop": {
+        "code": "0x21",
+        "detail": "0x0000000000000000"
+      },
+      "instruction_budget": 12000000,
+      "max_quanta": 3700,
+      "nvme_image_sha256": "519045be2f0d2d074682962e36de2fe0dbde1d5a2b7e3ff02c11bd36698fe808",
+      "nvme_blocks": 512,
+      "nvme_mdts": 4,
+      "nvme_io": {
+        "read_commands": 118,
+        "write_commands": 19,
+        "sectors_read": 1285,
+        "sectors_written": 371
+      }
+    },
+    {
       "name": "fs",
       "fv_app": "fs",
       "fixture": "fs_com1.txt",
-      "fixture_sha256": "e1f2d6d240cb7471849eba5634f75b42c6ab8902f89a858541c5aed75a1399cb",
+      "fixture_sha256": "7c5a53af359aba246d7187ef1162176f9ce9366a47febb1c15ebf2c10ce0f18e",
       "repetitions": 3,
       "returncode": 6,
       "status": "firmware_stop",
@@ -188,11 +287,11 @@
     "boots": [
       {
         "fixture": "nvram_first_com1.txt",
-        "fixture_sha256": "14d958b1f27b873a4ca0d97ab5382f46078174f43c18a89abb864d40db408b8d"
+        "fixture_sha256": "3f836e79d1d3971564b1ee4b8916cc4a84abd6c6c199413e2a8abc127551812e"
       },
       {
         "fixture": "nvram_second_com1.txt",
-        "fixture_sha256": "c75804248613c058b89a18d34cc346df82960774dd71c44ad65bb85e5e3a1a75"
+        "fixture_sha256": "7a991213352873c2018dd74f7f0097f1a6fd0bceab8f136814ffcd22037e08ca"
       }
     ]
   }

@@ -856,6 +856,46 @@ mod tests {
         HostFileStorage::open_read_write_exclusive(&file.path).expect("lock released on drop");
     }
 
+    /// The NVMe controller keeps one transfer buffer between commands, its content unspecified
+    /// (`od-machine` `nvme::io::with_transfer`): a backend fills all of the buffer it is given or
+    /// fails. Both RAW-image backends over a file: reads into a buffer full of other bytes (over
+    /// pattern and zero sectors, long and short) leave none of them, and a read that reaches past
+    /// the end of the image fails.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn raw_image_reads_fill_the_whole_buffer_or_fail() {
+        let _serial = crate::storage_io::process_spawn_guard();
+        let mut image: Vec<u8> = (0..16 * SECTOR_BYTES)
+            .map(|index| (index * 7 + index / SECTOR_BYTES) as u8)
+            .collect();
+        image[8 * SECTOR_BYTES..12 * SECTOR_BYTES].fill(0);
+        let file = TempFile::new(&image);
+        let check = |backend: &mut dyn NvmeBackend, name: &str| {
+            for (lba, sectors) in [(0usize, 16usize), (3, 2), (8, 4), (6, 4), (15, 1)] {
+                let mut buffer = vec![0xC3; sectors * SECTOR_BYTES];
+                backend
+                    .read_sectors(lba as u64, &mut buffer)
+                    .unwrap_or_else(|error| panic!("{name}: read {lba}+{sectors}: {error:?}"));
+                assert_eq!(
+                    buffer,
+                    image[lba * SECTOR_BYTES..(lba + sectors) * SECTOR_BYTES],
+                    "{name}: {sectors} sectors at {lba}"
+                );
+            }
+            let mut past = vec![0xC3; 2 * SECTOR_BYTES];
+            assert_eq!(
+                backend.read_sectors(15, &mut past),
+                Err(BackendError::OutOfRange),
+                "{name}: a read past the end"
+            );
+        };
+        let mut read_only = ReadOnlyNvmeBackend::open(&file.path).expect("read-only open");
+        check(&mut read_only, "read-only RAW image");
+        drop(read_only);
+        let mut writable = PersistentNvmeBackend::open(&file.path).expect("persistent open");
+        check(&mut writable, "persistent RAW image");
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn s5_17_second_lock_ex_open_returns_typed_busy_and_keeps_image_readable() {

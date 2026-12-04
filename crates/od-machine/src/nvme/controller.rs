@@ -87,6 +87,9 @@ pub struct NvmeConfig {
     /// Namespace UUID returned in the namespace identification descriptor
     /// list and as `NGUID`; not all zero.
     pub namespace_uuid: [u8; 16],
+    /// Largest transfer of one command (`MDTS`), 2^`mdts` pages of 4 KiB, `1..=8`. The default 8
+    /// is 1 MiB; smaller values let tests make a driver split its transfers.
+    pub mdts: u8,
 }
 
 fn padded<const N: usize>(text: &[u8]) -> [u8; N] {
@@ -105,6 +108,7 @@ impl Default for NvmeConfig {
             firmware_revision: padded(b"0.1.0"),
             subsystem_uuid: *b"OpenDesktopNVMeS",
             namespace_uuid: *b"OpenDesktopNVMeN",
+            mdts: admin::MAX_MDTS,
         }
     }
 }
@@ -119,6 +123,8 @@ pub enum NvmeConfigError {
     NotAscii(&'static str),
     /// The named UUID is all zero.
     ZeroUuid(&'static str),
+    /// `mdts` is outside `1..=8`.
+    InvalidMdts(u8),
 }
 
 impl fmt::Display for NvmeConfigError {
@@ -132,6 +138,9 @@ impl NvmeConfig {
     pub(crate) fn validate(&self) -> Result<(), NvmeConfigError> {
         if self.namespace_sectors == 0 {
             return Err(NvmeConfigError::EmptyNamespace);
+        }
+        if !(1..=admin::MAX_MDTS).contains(&self.mdts) {
+            return Err(NvmeConfigError::InvalidMdts(self.mdts));
         }
         let ascii = |bytes: &[u8]| bytes.iter().all(|b| (0x20..=0x7E).contains(b));
         for (name, bytes) in [
@@ -847,7 +856,28 @@ impl NvmeDevice {
     }
 }
 
+/// Read and Write commands the controller has completed successfully since it was created, and
+/// their sectors (the Host Read/Write Commands of the SMART log count the same commands).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct NvmeIoCounts {
+    pub read_commands: u64,
+    pub write_commands: u64,
+    pub sectors_read: u64,
+    pub sectors_written: u64,
+}
+
 impl NvmeHandle {
+    /// The successful Read and Write commands so far ([`NvmeIoCounts`]).
+    pub fn io_counts(&self) -> NvmeIoCounts {
+        let io = &lock(&self.state).io;
+        NvmeIoCounts {
+            read_commands: io.read_commands,
+            write_commands: io.write_commands,
+            sectors_read: io.sectors_read,
+            sectors_written: io.sectors_written,
+        }
+    }
+
     /// Attaches the disk of the single namespace. `NSZE` (and `NCAP`, `NUSE`,
     /// `NVMCAP`, `TNVMCAP`) become the backend's sector count, replacing
     /// `NvmeConfig::namespace_sectors`. Allowed only while the controller is

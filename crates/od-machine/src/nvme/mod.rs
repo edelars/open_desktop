@@ -12,7 +12,8 @@ mod tests;
 
 pub use backend::{BackendError, InMemoryBackend, NvmeBackend};
 pub use controller::{
-    NvmeAttachError, NvmeConfig, NvmeConfigError, NvmeDevice, NvmeHandle, NvmeServiceReport,
+    NvmeAttachError, NvmeConfig, NvmeConfigError, NvmeDevice, NvmeHandle, NvmeIoCounts,
+    NvmeServiceReport,
 };
 
 /// Fixed MMIO window of the controller until the PCI binding (S4-30):

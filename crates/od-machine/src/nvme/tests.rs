@@ -1896,6 +1896,12 @@ fn config_is_validated() {
     let mut uuid = config();
     uuid.namespace_uuid = [0; 16];
     assert_eq!(bad(uuid), Some(NvmeConfigError::ZeroUuid("namespace_uuid")));
+    for mdts in [0u8, 9, 255] {
+        assert_eq!(
+            bad(NvmeConfig { mdts, ..config() }),
+            Some(NvmeConfigError::InvalidMdts(mdts))
+        );
+    }
     assert!(bad(config()).is_none());
 }
 
@@ -2145,6 +2151,68 @@ fn the_largest_transfer_is_one_mebibyte_and_a_larger_nlb_is_invalid_field() {
         }
     }
     assert_eq!(disk.bytes(0, 2048), payload, "failed writes change nothing");
+}
+
+/// A smaller `NvmeConfig::mdts` (a test parameter for drivers that split transfers) is the MDTS
+/// of Identify Controller and the limit of Read, Write and Get Log Page: 2^mdts pages; one sector
+/// more is `Invalid Field`, and only the successful commands are counted in `io_counts`.
+#[test]
+fn a_smaller_mdts_limits_every_transfer_and_is_reported() {
+    for mdts in [1u8, 2, 4] {
+        let mut rig = rig_with(NvmeConfig { mdts, ..config() });
+        let disk = SharedBackend::new(DISK_SECTORS);
+        rig.nvme.attach_backend(Box::new(disk.clone())).unwrap();
+        rig.enable();
+        rig.create_io_queues();
+        let (identify, controller) = rig.identify(1, 0);
+        assert_eq!(identify.status(), (0, 0));
+        assert_eq!(controller[77], mdts, "MDTS");
+        let pages = 1u64 << mdts;
+        let sectors = pages * 8;
+        let payload = pattern(pages as usize * 0x1000, mdts);
+        rig.mem_write(BUF_A, &payload[..0x1000]);
+        for page in 1..pages {
+            let address = BUF_B + page * 0x1000;
+            rig.mem_write(address, &payload[page as usize * 0x1000..][..0x1000]);
+            rig.mem_write(LIST + (page - 1) * 8, &address.to_le_bytes());
+        }
+        let prp2 = if pages == 2 { BUF_B + 0x1000 } else { LIST };
+        let nlb = (sectors - 1) as u16;
+        let write = rig.io(Sqe::new(OPC_WRITE).nsid(1).prp(BUF_A, prp2).rw(0, nlb));
+        assert_eq!(write.status(), (0, 0), "MDTS {mdts}");
+        assert_eq!(disk.bytes(0, sectors as usize), payload, "MDTS {mdts}");
+        let read = rig.io(Sqe::new(OPC_READ).nsid(1).prp(BUF_C, prp2).rw(0, nlb));
+        assert_eq!(read.status(), (0, 0), "MDTS {mdts}");
+        assert_eq!(
+            rig.mem_read(BUF_C, 0x1000),
+            payload[..0x1000],
+            "MDTS {mdts}"
+        );
+        for opcode in [OPC_READ, OPC_WRITE] {
+            let cqe = rig.io(Sqe::new(opcode).nsid(1).prp(BUF_A, LIST).rw(0, nlb + 1));
+            assert_eq!(cqe.status(), (0, 0x02), "MDTS {mdts} opcode {opcode}");
+        }
+        assert_eq!(
+            rig.nvme.io_counts(),
+            NvmeIoCounts {
+                read_commands: 1,
+                write_commands: 1,
+                sectors_read: sectors,
+                sectors_written: sectors,
+            },
+            "MDTS {mdts}"
+        );
+        // Get Log Page (Error Information, 64 bytes an entry): 2^mdts pages and one dword more.
+        for (dwords, status) in [(pages * 1024, (0, 0)), (pages * 1024 + 1, (0, 0x02))] {
+            let numd = (dwords - 1) as u32;
+            let cqe = rig.admin(
+                Sqe::new(OPC_GET_LOG_PAGE)
+                    .prp(BUF_A, LIST)
+                    .cdw(0x01 | (numd & 0xFFFF) << 16, numd >> 16),
+            );
+            assert_eq!(cqe.status(), status, "MDTS {mdts} log of {dwords} dwords");
+        }
+    }
 }
 
 #[test]
@@ -2497,6 +2565,143 @@ fn transfers_of_changing_sizes_return_exactly_their_own_sectors() {
                 "{label}: a byte past the transfer changed"
             );
         }
+    }
+}
+
+/// A backend over `inner` that claims `extra` sectors more than `inner` holds (a read reaching
+/// past its real end fails as the read of a medium shorter than its namespace), and that fails
+/// a read after it has filled the first half of the buffer while `fail_midway` is set.
+struct ContractProbe {
+    inner: Box<dyn NvmeBackend + Send>,
+    extra: u64,
+    fail_midway: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl NvmeBackend for ContractProbe {
+    fn sector_count(&self) -> u64 {
+        self.inner.sector_count() + self.extra
+    }
+    fn read_sectors(&mut self, lba: u64, buffer: &mut [u8]) -> Result<(), BackendError> {
+        if self.fail_midway.load(std::sync::atomic::Ordering::Relaxed) {
+            let half = buffer.len() / 2;
+            buffer[..half].fill(0xEE);
+            return Err(BackendError::Io);
+        }
+        self.inner.read_sectors(lba, buffer)
+    }
+    fn write_sectors(&mut self, lba: u64, data: &[u8]) -> Result<(), BackendError> {
+        self.inner.write_sectors(lba, data)
+    }
+    fn flush(&mut self) -> Result<(), BackendError> {
+        self.inner.flush()
+    }
+}
+
+/// The controller keeps one transfer buffer between commands, its content unspecified
+/// (`io::with_transfer`); that holds because a backend fills all of the buffer it is given or
+/// fails. For each backend of this crate (in memory, read-only bytes), behind a probe that makes
+/// the namespace 8 sectors larger than the medium: after a 16 KiB read, a 3-sector read gives
+/// exactly its sectors and nothing past them, a read of sectors that hold zeros gives zeros (not
+/// the bytes of the earlier read), and a read the backend fails after filling half the buffer,
+/// a read past the real end of the medium and a read past the end of the namespace complete
+/// with an error and leave the guest's pages as they were.
+#[test]
+fn a_read_after_a_longer_one_gets_no_byte_of_it_from_any_backend() {
+    const MEDIUM: usize = 64;
+    // Sectors 0..48 hold a pattern, 48..64 zeros.
+    let mut content = pattern(MEDIUM * 512, 0x5D);
+    content[48 * 512..].fill(0);
+    let backends: [(&str, Box<dyn NvmeBackend + Send>); 2] = [
+        (
+            "in memory",
+            Box::new(InMemoryBackend::from_bytes(content.clone()).unwrap()),
+        ),
+        (
+            "read-only bytes",
+            Box::new(super::ReadOnlyBytes(content.clone().into())),
+        ),
+    ];
+    for (name, inner) in backends {
+        let fail_midway = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut rig = rig();
+        rig.nvme
+            .attach_backend(Box::new(ContractProbe {
+                inner,
+                extra: 8,
+                fail_midway: Arc::clone(&fail_midway),
+            }))
+            .unwrap();
+        rig.enable();
+        rig.create_io_queues();
+        for page in 1..4u64 {
+            rig.mem_write(
+                LIST + (page - 1) * 8,
+                &(BUF_B + page * 0x1000).to_le_bytes(),
+            );
+        }
+        let sentinel = vec![0xC3u8; 0x4000];
+        let fill = |rig: &mut Rig| {
+            rig.mem_write(BUF_A, &sentinel[..0x1000]);
+            rig.mem_write(BUF_B, &sentinel);
+        };
+        // A 16 KiB read: the kept buffer holds 32 sectors of the pattern.
+        let long = rig.io(Sqe::new(OPC_READ).nsid(1).prp(BUF_A, LIST).rw(0, 31));
+        assert_eq!(long.status(), (0, 0), "{name}");
+        assert_eq!(rig.mem_read(BUF_A, 0x1000), content[..0x1000], "{name}");
+        assert_eq!(
+            rig.mem_read(BUF_B + 0x1000, 0x3000),
+            content[0x1000..0x4000],
+            "{name}"
+        );
+        // Three sectors elsewhere: their bytes, then the guest's own up to the end of the page.
+        fill(&mut rig);
+        let short = rig.io(Sqe::new(OPC_READ).nsid(1).prp(BUF_A, 0).rw(40, 2));
+        assert_eq!(short.status(), (0, 0), "{name}");
+        assert_eq!(
+            rig.mem_read(BUF_A, 1536),
+            content[40 * 512..43 * 512],
+            "{name}"
+        );
+        assert_eq!(
+            rig.mem_read(BUF_A + 1536, 0x1000 - 1536),
+            sentinel[1536..0x1000],
+            "{name}"
+        );
+        // Sixteen sectors of zeros over two pages: zeros, no byte of the 16 KiB read.
+        fill(&mut rig);
+        let zeros = rig.io(Sqe::new(OPC_READ).nsid(1).prp(BUF_A, BUF_B).rw(48, 15));
+        assert_eq!(zeros.status(), (0, 0), "{name}");
+        assert_eq!(rig.mem_read(BUF_A, 0x1000), [0u8; 0x1000], "{name}");
+        assert_eq!(rig.mem_read(BUF_B, 0x1000), [0u8; 0x1000], "{name}");
+        assert_eq!(
+            rig.mem_read(BUF_B + 0x1000, 0x3000),
+            sentinel[0x1000..],
+            "{name}"
+        );
+        // Failures: the guest's pages stay as they were.
+        for (label, lba, nlb, status, midway) in [
+            (
+                "a backend failure after half the buffer",
+                0u64,
+                15u16,
+                (0, 0x06),
+                true,
+            ),
+            ("past the end of the medium", 60, 7, (0, 0x06), false),
+            ("past the end of the namespace", 70, 3, (0, 0x80), false),
+        ] {
+            fail_midway.store(midway, std::sync::atomic::Ordering::Relaxed);
+            fill(&mut rig);
+            let failed = rig.io(Sqe::new(OPC_READ).nsid(1).prp(BUF_A, BUF_B).rw(lba, nlb));
+            assert_eq!(failed.status(), status, "{name}: {label}");
+            assert_eq!(
+                rig.mem_read(BUF_A, 0x1000),
+                sentinel[..0x1000],
+                "{name}: {label}"
+            );
+            assert_eq!(rig.mem_read(BUF_B, 0x4000), sentinel, "{name}: {label}");
+        }
+        fail_midway.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
