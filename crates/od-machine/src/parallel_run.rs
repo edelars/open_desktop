@@ -590,6 +590,36 @@ impl<'a> ParallelFrameObserver<'a> {
     }
 }
 
+/// The tries of [`retry_device_line_refresh`] in a row without leaving the processor.
+const REFRESH_SPIN_TRIES: u32 = 256;
+
+/// Try `refresh` (the refresh of the board's device lines under its source) until it succeeds
+/// (`true`) or `must_end` asks the call to end (`false`, asked after every failed try). The boot
+/// processor holds the source for the length of one poll: [`REFRESH_SPIN_TRIES`] tries in a row
+/// without leaving the processor get past it, and only a longer holder is waited for asleep
+/// (200 µs between rounds).
+fn retry_device_line_refresh(
+    mut refresh: impl FnMut() -> bool,
+    mut must_end: impl FnMut() -> bool,
+) -> bool {
+    let mut tries = 0u32;
+    loop {
+        if refresh() {
+            return true;
+        }
+        if must_end() {
+            return false;
+        }
+        tries += 1;
+        if tries < REFRESH_SPIN_TRIES {
+            std::hint::spin_loop();
+        } else {
+            tries = 0;
+            thread::park_timeout(Duration::from_micros(200));
+        }
+    }
+}
+
 struct SharedState<'a> {
     count: usize,
     config: ParallelConfig,
@@ -756,22 +786,16 @@ impl SharedState<'_> {
     }
 
     fn refresh_device_lines_until_stop(&self, cpu: usize) -> bool {
-        loop {
-            let refreshed = match self.irq.try_lock() {
+        retry_device_line_refresh(
+            || match self.irq.try_lock() {
                 Ok(source) => source.try_refresh_device_lines(),
                 Err(std::sync::TryLockError::Poisoned(error)) => {
                     error.into_inner().try_refresh_device_lines()
                 }
                 Err(std::sync::TryLockError::WouldBlock) => false,
-            };
-            if refreshed {
-                return true;
-            }
-            if self.call_must_end(cpu) {
-                return false;
-            }
-            thread::park_timeout(Duration::from_micros(200));
-        }
+            },
+            || self.call_must_end(cpu),
+        )
     }
 
     fn publish(&self, cpu: usize, vcpu: &Vcpu) {
@@ -3238,6 +3262,91 @@ mod tests {
                 .unwrap(),
             generation,
         );
+    }
+
+    #[test]
+    fn device_line_refresh_retries_end_when_the_call_must_end() {
+        let (mut refreshes, mut asks) = (0, 0);
+        let refreshed = retry_device_line_refresh(
+            || {
+                refreshes += 1;
+                false
+            },
+            || {
+                asks += 1;
+                asks == 3
+            },
+        );
+        assert!(!refreshed);
+        assert_eq!((refreshes, asks), (3, 3));
+        // Past the tries in a row: the end is still asked after every try.
+        let (mut refreshes, mut asks) = (0u32, 0u32);
+        let refreshed = retry_device_line_refresh(
+            || {
+                refreshes += 1;
+                false
+            },
+            || {
+                asks += 1;
+                asks == REFRESH_SPIN_TRIES + 2
+            },
+        );
+        assert!(!refreshed);
+        assert_eq!(refreshes, REFRESH_SPIN_TRIES + 2);
+        // A refresh that succeeds asks nothing.
+        let mut asks = 0;
+        assert!(retry_device_line_refresh(
+            || true,
+            || {
+                asks += 1;
+                true
+            }
+        ));
+        assert_eq!(asks, 0);
+    }
+
+    #[test]
+    fn device_line_refresh_succeeds_once_a_long_holder_releases_the_source() {
+        let source = Arc::new(Mutex::new(()));
+        let (held, released) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let holder = {
+            let (source, held, released) = (
+                Arc::clone(&source),
+                Arc::clone(&held),
+                Arc::clone(&released),
+            );
+            thread::spawn(move || {
+                let guard = lock(&source);
+                held.store(true, SEQ);
+                // Far longer than the tries in a row: the waiter sleeps between rounds.
+                thread::sleep(Duration::from_millis(20));
+                released.store(true, SEQ);
+                drop(guard);
+            })
+        };
+        while !held.load(SEQ) {
+            std::hint::spin_loop();
+        }
+        let mut tries = 0u32;
+        let refreshed = retry_device_line_refresh(
+            || match source.try_lock() {
+                Ok(_) => {
+                    assert!(released.load(SEQ), "the refresh ran under the holder");
+                    true
+                }
+                Err(_) => false,
+            },
+            || {
+                tries += 1;
+                false
+            },
+        );
+        holder.join().unwrap();
+        assert!(refreshed);
+        assert!(tries > REFRESH_SPIN_TRIES, "{tries} tries");
     }
 
     #[test]

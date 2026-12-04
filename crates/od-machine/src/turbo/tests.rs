@@ -148,6 +148,9 @@ fn context() -> AccessContext {
 struct MmioState {
     bytes: Vec<u8>,
     log: Vec<(bool, u64, u64, u64)>,
+    /// The device's writes leave no work for the board (`BusDevice::write_needs_board_service`
+    /// answers `false`, as NVRAM's); `false`: the default answer.
+    quiet_writes: bool,
 }
 
 struct MmioDevice(Arc<Mutex<MmioState>>);
@@ -165,6 +168,10 @@ fn width_bytes(width: AccessWidth) -> usize {
 const REFUSING: std::ops::Range<u64> = 0xFE0..0xFF0;
 
 impl BusDevice for MmioDevice {
+    fn write_needs_board_service(&self) -> bool {
+        !self.0.lock().unwrap().quiet_writes
+    }
+
     fn read(&mut self, access: DeviceAccess) -> Result<u64, DeviceError> {
         let mut state = self.0.lock().unwrap();
         let len = width_bytes(access.width);
@@ -461,6 +468,7 @@ impl Machine {
                 .map(|i| (i.wrapping_mul(0x3B) ^ (i >> 3)) as u8)
                 .collect(),
             log: Vec::new(),
+            quiet_writes: false,
         }));
         let regions = vec![
             MemoryRegionSpec::new(
@@ -969,6 +977,7 @@ fn run_turbo(machine: &mut Machine, engine: &mut TurboEngine, budget: u64) -> Pa
                 super::TurboHook {
                     engine,
                     exact_irq_poll: false,
+                    short_quantum: false,
                     tick: None,
                     fast_quantum: if fast_quantum { Some(&mut fast) } else { None },
                     native_stop: None,

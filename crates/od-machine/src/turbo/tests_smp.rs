@@ -398,6 +398,8 @@ mod turbo_litmus {
         let mut engine =
             TurboEngine::new_for_vcpu_order(0, MemoryOrder::Tso, arena).expect("TSO turbo engine");
         engine.reset(&memory);
+        // A segment of one instruction: the callback after every instruction.
+        engine.poll_segment = 1;
         let mut warm = long_state(CODE_BASE);
         assert_eq!(
             run_generated(&mut engine, &memory, &mut warm, 1, None).retired,
@@ -496,6 +498,438 @@ mod turbo_litmus {
         assert_eq!(final_polls, 3);
     }
 
+    // ---- the segments of `run_with_boundary`, the short quantum and the reused single ----------
+
+    /// The instructions of the block of [`segment_loop`].
+    const LOOP_BLOCK: u64 = 8;
+    /// The iterations [`segment_loop`] starts with (far more than any budget below).
+    const LOOP_COUNT: u64 = 1 << 20;
+
+    /// `loop: inc rbx (six times); dec ecx; jnz loop; hlt` at `CODE_BASE`: one block of
+    /// [`LOOP_BLOCK`] instructions that links to itself.
+    fn segment_loop(memory: &PhysicalMemory) {
+        let mut code = Vec::new();
+        for _ in 0..6 {
+            code.extend_from_slice(&[0x48, 0xff, 0xc3]); // inc rbx
+        }
+        code.extend_from_slice(&[0xff, 0xc9]); // dec ecx
+        code.extend_from_slice(&[0x75, (-(code.len() as i8) - 2) as u8]); // jnz loop
+        code.push(0xf4);
+        store_program(memory, CODE_BASE, &code);
+    }
+
+    fn segment_loop_state() -> LongModeState {
+        let mut state = long_state(CODE_BASE);
+        state.gpr[Register::Rcx as usize] = LOOP_COUNT;
+        state
+    }
+
+    /// The instructions [`segment_loop`] retired from [`segment_loop_state`] to `state`.
+    fn loop_retired(state: &LongModeState) -> u64 {
+        let decremented = LOOP_COUNT - (state.gpr[Register::Rcx as usize] & 0xffff_ffff);
+        match state.rip - CODE_BASE {
+            // At the JNZ: its DEC has retired.
+            20 => (decremented - 1) * LOOP_BLOCK + 7,
+            offset => decremented * LOOP_BLOCK + offset / 3,
+        }
+    }
+
+    /// A TSO engine of a vCPU over `memory` (`None`: no executable arena on this host).
+    fn tso_engine(memory: &PhysicalMemory) -> Option<Box<TurboEngine>> {
+        let Some(arena) = crate::turbo::test_arena_parts(1)
+            .and_then(|mut arenas| (!arenas.is_empty()).then(|| arenas.remove(0)))
+        else {
+            assert!(
+                !cfg!(all(target_os = "macos", target_arch = "aarch64")),
+                "MAP_JIT arena required on target host"
+            );
+            return None;
+        };
+        let mut engine =
+            TurboEngine::new_for_vcpu_order(0, MemoryOrder::Tso, arena).expect("TSO turbo engine");
+        engine.reset(memory);
+        Some(engine)
+    }
+
+    fn parallel_loop_memory() -> PhysicalMemory {
+        let mut memory = memory();
+        memory.set_execution_mode(ExecutionMode::Parallel);
+        segment_loop(&memory);
+        memory
+    }
+
+    /// The instruction counts at which `run_with_boundary` polls over [`segment_loop`] with a
+    /// segment of `segment` (1, or a block or more) and a budget of `budget`: a segment runs the
+    /// blocks that fit in it and is polled at its end, early when the next block does not fit while
+    /// the budget goes on; the last segment of the budget runs its rest one instruction at a time
+    /// and is not polled (nor is the boundary after the last instruction).
+    fn segment_polls(segment: u64, budget: u64) -> Vec<u64> {
+        let mut polls = Vec::new();
+        let mut retired = 0;
+        while retired < budget {
+            let length = segment.min(budget - retired);
+            let blocks = length / LOOP_BLOCK * LOOP_BLOCK;
+            retired += if blocks == 0 || retired + length == budget {
+                length
+            } else {
+                blocks
+            };
+            if retired < budget {
+                polls.push(retired);
+            }
+        }
+        polls
+    }
+
+    #[test]
+    fn segments_poll_where_they_end_and_retire_exactly_the_budget() {
+        let memory = parallel_loop_memory();
+        let Some(mut engine) = tso_engine(&memory) else {
+            return;
+        };
+        for (segment, budget) in [
+            (1, 1),
+            (1, 20),
+            (64, 1),
+            (64, 64),
+            (64, 65),
+            (64, 192),
+            (64, 197),
+            (60, 1000),
+            (100, 7),
+            (4096, 3),
+            (4096, 4096),
+            (4096, 10_000),
+        ] {
+            engine.poll_segment = segment as i64;
+            let mut polls = Vec::new();
+            let mut poll = |state: &mut LongModeState| {
+                if segment > 1 {
+                    // A segment of a block or more ends between two blocks.
+                    assert_eq!(state.rip, CODE_BASE, "segment {segment}, budget {budget}");
+                }
+                polls.push(loop_retired(state));
+                crate::turbo::TurboBoundary::Continue
+            };
+            let retired_before = engine.stats.retired;
+            let mut state = segment_loop_state();
+            let outcome = run_generated_with_boundary(
+                &mut engine,
+                &memory,
+                &mut state,
+                budget,
+                None,
+                Some(&mut poll),
+            );
+            let case = format!("segment {segment}, budget {budget}: {outcome:?}");
+            assert_eq!(outcome.exit, crate::turbo::TurboExit::Budget, "{case}");
+            assert_eq!(outcome.retired, budget, "{case}");
+            assert_eq!(engine.stats.retired - retired_before, budget, "{case}");
+            assert_eq!(loop_retired(&state), budget, "{case}");
+            // The boundary after the last instruction is the caller's.
+            assert_eq!(outcome.boundary, None, "{case}");
+            assert_eq!(polls, segment_polls(segment, budget), "{case}");
+            // The run without a callback ends in the same state.
+            let mut reference = segment_loop_state();
+            let plain = run_generated(&mut engine, &memory, &mut reference, budget, None);
+            assert_eq!(plain.retired, budget, "{case}");
+            assert_eq!(state.rip, reference.rip, "{case}");
+            assert_eq!(state.gpr, reference.gpr, "{case}");
+            assert_eq!(state.rflags, reference.rflags, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_vector_polled_at_a_segment_end_stops_the_run_at_that_boundary() {
+        let memory = parallel_loop_memory();
+        let Some(mut engine) = tso_engine(&memory) else {
+            return;
+        };
+        for (segment, at) in [(1, 5), (64, 192), (60, 168), (4096, 8192)] {
+            engine.poll_segment = segment as i64;
+            let mut polls = 0;
+            let mut poll = |state: &mut LongModeState| {
+                polls += 1;
+                if loop_retired(state) == at {
+                    crate::turbo::TurboBoundary::Irq(0x51)
+                } else {
+                    crate::turbo::TurboBoundary::Continue
+                }
+            };
+            let mut state = segment_loop_state();
+            let outcome = run_generated_with_boundary(
+                &mut engine,
+                &memory,
+                &mut state,
+                1 << 20,
+                None,
+                Some(&mut poll),
+            );
+            let case = format!("segment {segment}: {outcome:?}");
+            assert_eq!(outcome.exit, crate::turbo::TurboExit::Budget, "{case}");
+            assert_eq!(
+                outcome.boundary,
+                Some(crate::turbo::TurboBoundary::Irq(0x51)),
+                "{case}"
+            );
+            assert_eq!(outcome.retired, at, "{case}");
+            assert_eq!(loop_retired(&state), at, "{case}");
+            assert_eq!(
+                polls,
+                segment_polls(segment, 1 << 20)
+                    .iter()
+                    .take_while(|&&poll| poll <= at)
+                    .count(),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_kick_seen_between_segments_ends_the_run_and_is_consumed() {
+        let memory = parallel_loop_memory();
+        let Some(mut engine) = tso_engine(&memory) else {
+            return;
+        };
+        engine.poll_segment = 64;
+        let stop = AtomicU8::new(0);
+        let mut polls = 0;
+        let mut poll = |_: &mut LongModeState| {
+            polls += 1;
+            if polls == 2 {
+                stop.store(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            crate::turbo::TurboBoundary::Continue
+        };
+        let mut state = segment_loop_state();
+        let outcome = run_generated_with_boundary(
+            &mut engine,
+            &memory,
+            &mut state,
+            1 << 20,
+            Some(&stop),
+            Some(&mut poll),
+        );
+        assert_eq!(outcome.exit, crate::turbo::TurboExit::Kick, "{outcome:?}");
+        assert_eq!(outcome.retired, 128);
+        assert_eq!(loop_retired(&state), 128);
+        assert_eq!(polls, 2);
+        assert_eq!(stop.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // A kick before the run: nothing runs, also with the short quantum.
+        engine.short_quantum = true;
+        stop.store(1, std::sync::atomic::Ordering::SeqCst);
+        let mut state = segment_loop_state();
+        let outcome = run_generated(&mut engine, &memory, &mut state, 100, Some(&stop));
+        assert_eq!(outcome.exit, crate::turbo::TurboExit::Kick, "{outcome:?}");
+        assert_eq!(outcome.retired, 0);
+        assert_eq!(stop.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// What generated code leaves for on its own ends the run inside a segment at once, without
+    /// a poll: an STI (the loop owns the boundary after its shadow), an RDTSC, a form of the general
+    /// step (POPF), HLT.
+    #[test]
+    fn generated_exits_end_a_long_segment_at_once() {
+        let inc = [0x48, 0xff, 0xc3];
+        let incs = |count: usize| inc.repeat(count);
+        let cases: [(&str, Vec<u8>, u64, u64, crate::turbo::TurboExit); 4] = [
+            (
+                "sti",
+                [incs(3), vec![0xfb], incs(3), vec![0xf4]].concat(),
+                4,
+                10,
+                crate::turbo::TurboExit::Budget,
+            ),
+            (
+                "rdtsc",
+                [incs(3), vec![0x0f, 0x31], incs(3), vec![0xf4]].concat(),
+                3,
+                9,
+                // No time source in this run: the RDTSC is the general step's.
+                crate::turbo::TurboExit::Slow,
+            ),
+            (
+                "popf",
+                [incs(3), vec![0x9c, 0x9d], incs(3), vec![0xf4]].concat(),
+                4,
+                10,
+                crate::turbo::TurboExit::Slow,
+            ),
+            (
+                "hlt",
+                [incs(3), vec![0xf4]].concat(),
+                3,
+                9,
+                crate::turbo::TurboExit::Slow,
+            ),
+        ];
+        for (name, code, retired, rip, exit) in cases {
+            let mut memory = memory();
+            memory.set_execution_mode(ExecutionMode::Parallel);
+            store_program(&memory, CODE_BASE, &code);
+            let Some(mut engine) = tso_engine(&memory) else {
+                return;
+            };
+            assert_eq!(engine.poll_segment, 4096, "the default segment");
+            let mut polls = 0;
+            let mut poll = |_: &mut LongModeState| {
+                polls += 1;
+                crate::turbo::TurboBoundary::Continue
+            };
+            let mut state = long_state(CODE_BASE);
+            state.sti_shadow = Some(od_isa::StiShadow::Clear);
+            let outcome = run_generated_with_boundary(
+                &mut engine,
+                &memory,
+                &mut state,
+                1000,
+                None,
+                Some(&mut poll),
+            );
+            assert_eq!(outcome.exit, exit, "{name}: {outcome:?}");
+            assert_eq!(outcome.retired, retired, "{name}: {outcome:?}");
+            assert_eq!(state.rip, CODE_BASE + rip, "{name}");
+            assert_eq!(state.gpr[Register::Rbx as usize], 3, "{name}");
+            assert_eq!(polls, 0, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_short_quantum_ends_at_a_block_that_does_not_fit_and_never_passes_the_budget() {
+        let memory = parallel_loop_memory();
+        let Some(mut engine) = tso_engine(&memory) else {
+            return;
+        };
+        let stop = AtomicU8::new(0);
+        for short in [false, true] {
+            engine.short_quantum = short;
+            for budget in (1..=40).chain([200, 1003]) {
+                let mut state = segment_loop_state();
+                let outcome = run_generated(&mut engine, &memory, &mut state, budget, Some(&stop));
+                let case = format!("short {short}, budget {budget}: {outcome:?}");
+                assert!(outcome.retired <= budget, "{case}");
+                assert_eq!(loop_retired(&state), outcome.retired, "{case}");
+                assert_eq!(stop.load(std::sync::atomic::Ordering::SeqCst), 0, "{case}");
+                if short && budget > LOOP_BLOCK && budget % LOOP_BLOCK != 0 {
+                    // The blocks that fit; the rest of the budget goes back to the machine.
+                    assert_eq!(outcome.exit, crate::turbo::TurboExit::Kick, "{case}");
+                    assert_eq!(outcome.retired, budget / LOOP_BLOCK * LOOP_BLOCK, "{case}");
+                } else {
+                    // Without the flag, a budget of whole blocks, or less than a block from the
+                    // start (one instruction at a time to the end: a deadline is met exactly).
+                    assert_eq!(outcome.exit, crate::turbo::TurboExit::Budget, "{case}");
+                    assert_eq!(outcome.retired, budget, "{case}");
+                }
+            }
+        }
+        // With segments: the last segment of the budget ends at the block that does not fit; a
+        // segment shorter than the block (`poll_segment` 1) is not the end of the budget, and
+        // neither is an earlier segment.
+        for (segment, budget, retired, exit) in [
+            (64, 133, 128, crate::turbo::TurboExit::Kick),
+            (60, 1003, 1000, crate::turbo::TurboExit::Kick),
+            (60, 1000, 1000, crate::turbo::TurboExit::Budget),
+            (64, 128, 128, crate::turbo::TurboExit::Budget),
+            (1, 20, 20, crate::turbo::TurboExit::Budget),
+            (4096, 5, 5, crate::turbo::TurboExit::Budget),
+        ] {
+            engine.poll_segment = segment as i64;
+            let mut polls = Vec::new();
+            let mut poll = |state: &mut LongModeState| {
+                polls.push(loop_retired(state));
+                crate::turbo::TurboBoundary::Continue
+            };
+            let mut state = segment_loop_state();
+            let outcome = run_generated_with_boundary(
+                &mut engine,
+                &memory,
+                &mut state,
+                budget,
+                Some(&stop),
+                Some(&mut poll),
+            );
+            let case = format!("segment {segment}, budget {budget}: {outcome:?}");
+            assert_eq!(outcome.exit, exit, "{case}");
+            assert_eq!(outcome.retired, retired, "{case}");
+            assert_eq!(loop_retired(&state), retired, "{case}");
+            assert_eq!(polls, segment_polls(segment, budget), "{case}");
+        }
+        // A segment of one instruction after a block of one instruction (the JNZ alone, from its
+        // RIP): the next block does not fit in the segment, but the budget goes on.
+        engine.poll_segment = 1;
+        let mut polls = 0;
+        let mut poll = |_: &mut LongModeState| {
+            polls += 1;
+            crate::turbo::TurboBoundary::Continue
+        };
+        let mut state = segment_loop_state();
+        state.rip = CODE_BASE + 20;
+        let outcome = run_generated_with_boundary(
+            &mut engine,
+            &memory,
+            &mut state,
+            20,
+            Some(&stop),
+            Some(&mut poll),
+        );
+        assert_eq!(outcome.exit, crate::turbo::TurboExit::Budget, "{outcome:?}");
+        assert_eq!(outcome.retired, 20, "{outcome:?}");
+        assert_eq!(polls, 19);
+        engine.short_quantum = false;
+    }
+
+    #[test]
+    fn a_block_refused_by_the_budget_reuses_the_single_of_its_rip_until_the_page_changes() {
+        let memory = parallel_loop_memory();
+        let Some(mut engine) = tso_engine(&memory) else {
+            return;
+        };
+        // Two blocks, then three instructions one at a time (the block at each RIP does not fit).
+        let run = |engine: &mut TurboEngine| {
+            let mut state = segment_loop_state();
+            let outcome = run_generated(engine, &memory, &mut state, 2 * LOOP_BLOCK + 3, None);
+            assert_eq!(outcome.retired, 2 * LOOP_BLOCK + 3, "{outcome:?}");
+            state
+        };
+        let first = run(&mut engine);
+        let (singles, reuses) = (engine.stats.singles, engine.stats.single_budget_reuses);
+        let second = run(&mut engine);
+        assert_eq!(second.gpr, first.gpr);
+        assert_eq!(second.rip, first.rip);
+        assert_eq!(engine.stats.singles - singles, 3);
+        assert_eq!(
+            engine.stats.single_budget_reuses - reuses,
+            3,
+            "{:?}",
+            engine.stats
+        );
+        // The first instruction becomes `inc rdx`: the single of the old one is not run again.
+        memory
+            .store_bytes(address(CODE_BASE), &[0x48, 0xff, 0xc2], |_| {})
+            .unwrap();
+        let changed = run(&mut engine);
+        assert_eq!(changed.gpr[Register::Rbx as usize], 2 * 5 + 2);
+        assert_eq!(changed.gpr[Register::Rdx as usize], 2 + 1);
+        // Outside the parallel mode no single is reused.
+        let mut interleaved = self::memory();
+        interleaved.set_execution_mode(ExecutionMode::Interleaved);
+        segment_loop(&interleaved);
+        engine.reset(&interleaved);
+        let reuses = engine.stats.single_budget_reuses;
+        for _ in 0..2 {
+            let mut state = segment_loop_state();
+            let outcome = run_generated(
+                &mut engine,
+                &interleaved,
+                &mut state,
+                2 * LOOP_BLOCK + 3,
+                None,
+            );
+            assert_eq!(outcome.retired, 2 * LOOP_BLOCK + 3);
+        }
+        assert_eq!(engine.stats.single_budget_reuses, reuses);
+    }
+
     fn store_eax_abs(address: u64) -> Vec<u8> {
         let mut code = vec![0x89, 0x04, 0x25];
         code.extend_from_slice(&(address as u32).to_le_bytes());
@@ -581,6 +1015,7 @@ mod turbo_litmus {
         let turbo = engine.map(|engine| TurboHook {
             engine,
             exact_irq_poll: false,
+            short_quantum: false,
             native_stop,
             kick_peer,
             tick: None,

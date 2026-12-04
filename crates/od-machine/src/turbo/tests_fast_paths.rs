@@ -1047,3 +1047,254 @@ fn the_device_cache_is_not_used_outside_the_interleaved_mode() {
         "an entry in the parallel mode"
     );
 }
+
+// ---- the switches of the parallel runner: exact polling, the end of a quantum after a write ---
+
+/// An interrupt source that changes between two boundaries (asked at every boundary the loop or
+/// the engine polls, never cached): vector `vector` is pending from the `at`-th question on until
+/// it is acknowledged.
+struct PendingFromPoll {
+    polls: std::sync::atomic::AtomicU64,
+    at: u64,
+    vector: u8,
+    acknowledged: Vec<u8>,
+}
+
+impl PendingFromPoll {
+    fn new(at: u64, vector: u8) -> Self {
+        Self {
+            polls: std::sync::atomic::AtomicU64::new(0),
+            at,
+            vector,
+            acknowledged: Vec::new(),
+        }
+    }
+}
+
+impl crate::irq_source::BoardIrqSource for PendingFromPoll {
+    fn pending_vector(&self) -> Option<u8> {
+        let poll = self
+            .polls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        (self.acknowledged.is_empty() && poll >= self.at).then_some(self.vector)
+    }
+
+    fn acknowledge(&mut self, vector: u8) {
+        self.acknowledged.push(vector);
+    }
+
+    fn next_deadline_ns(&self) -> Option<u64> {
+        None
+    }
+}
+
+/// One call of the shared-bus set loop through the engine with the switches of the parallel
+/// runner's Windows quantum: `source` (the hook's source, unstable), `exact` (the boot processor's
+/// exact polling of it, `run_with_boundary`), `stop_after_mmio` (a write to a device ends the
+/// quantum: every write outside the parallel mode, one that asks for the board's service in it).
+fn run_runner_loop(
+    machine: &mut Machine,
+    engine: &mut TurboEngine,
+    budget: u64,
+    source: Option<&mut dyn crate::irq_source::BoardIrqSource>,
+    exact: bool,
+    stop_after_mmio: bool,
+) -> PagedCpl0SetReport {
+    let mut counters = crate::irq_source::IrqCounters::default();
+    let mut tsc = machine.rdtsc;
+    let device_accesses = Arc::clone(&machine.device_accesses);
+    let report = with_set(None, false, machine.user, None, None, |set| {
+        let mut rdtsc = || {
+            tsc += 1000;
+            tsc
+        };
+        let irq = source.map(|source| crate::irq_source::IrqBoundaryHook {
+            source,
+            counters: &mut counters,
+            delivered_mirror: None,
+            boundary_flags: 0,
+            device_accesses: Some(&device_accesses),
+            polled: None,
+            observation_policy: crate::irq_source::IrqObservationPolicy::CacheableOnly,
+            cr8: None,
+        });
+        crate::paged_memory_adapter::run_cpl0_set_loop_turbo(
+            &mut machine.state,
+            crate::paged_memory_adapter::LoopBus::Exclusive(&mut machine.bus),
+            None,
+            0,
+            machine.cr3,
+            machine.efer,
+            context(),
+            budget,
+            machine.defined,
+            set,
+            Some(&mut rdtsc),
+            || false,
+            |_| {},
+            false,
+            None,
+            irq,
+            crate::turbo::TurboHook {
+                engine,
+                exact_irq_poll: exact,
+                short_quantum: false,
+                native_stop: None,
+                kick_peer: None,
+                tick: None,
+                fast_quantum: None,
+            },
+            crate::paged_memory_adapter::ExceptionDeliveryMode::Quantum,
+            stop_after_mmio,
+            None,
+            None,
+            None,
+        )
+    });
+    machine.rdtsc = tsc;
+    report
+}
+
+/// `loop: inc rbx (six times); dec ecx; jnz loop; hlt`: one block of eight instructions that
+/// links to itself.
+fn eight_instruction_loop() -> Vec<u8> {
+    let mut code = [0x48, 0xff, 0xc3].repeat(6);
+    code.extend_from_slice(&[0xff, 0xc9, 0x75, 0xea, 0xf4]);
+    code
+}
+
+/// The exact polling of the boot processor runs at CPL3 too: a vector that becomes pending at a
+/// segment's end is delivered at that boundary through the TSS's RSP0, with the frame of the
+/// interrupted CPL3 loop. The boundary is the one of the segments (a poll after every eight-block
+/// segment of 64 instructions; after every instruction with a segment of one).
+#[test]
+fn the_exact_polling_delivers_at_a_segment_end_at_cpl3_through_rsp0() {
+    const ITERATIONS: u64 = 1 << 20;
+    for (segment, at, retired) in [(64, 4, 3 * 64), (1, 6, 5), (4096, 2, 4096)] {
+        let mut machine = Machine::user(7);
+        machine
+            .bus
+            .set_execution_mode(crate::ExecutionMode::Parallel);
+        machine.code(CODE, &eight_instruction_loop());
+        machine.state.rflags |= IF;
+        machine.state.gpr[Register::Rbx as usize] = 0;
+        machine.state.gpr[Register::Rcx as usize] = ITERATIONS;
+        let user_rsp = machine.state.gpr[Register::Rsp as usize];
+        let mut engine = Engine::take_order(&machine, crate::turbo::MemoryOrder::Tso);
+        engine.get().poll_segment = segment;
+        // The first question is the loop's at the call's first boundary; the engine's callback
+        // asks the next ones, one per segment.
+        let mut source = PendingFromPoll::new(at, 0x30);
+        let report = run_runner_loop(
+            &mut machine,
+            engine.get(),
+            1 << 20,
+            Some(&mut source),
+            true,
+            false,
+        );
+        let case = format!("segment {segment}: {report:?}");
+        assert_eq!(format!("{:?}", report.exit), "Run(Halted)", "{case}");
+        assert_eq!(source.acknowledged, [0x30], "{case}");
+        // And once more at the handler's first boundary, before its HLT.
+        assert_eq!(
+            source.polls.load(std::sync::atomic::Ordering::Relaxed),
+            at + 1,
+            "{case}"
+        );
+        assert_eq!(report.cpl3_retired, retired, "{case}");
+        assert_eq!(engine.get().stats.cpl3_retired, retired, "{case}");
+        // In the handler (its HLT), on the RSP0 stack: RIP, CS, RFLAGS, RSP, SS of the loop.
+        assert_eq!(machine.state.cs_selector, Some(0x08), "{case}");
+        let frame = KSTACK_TOP - 40;
+        assert_eq!(machine.state.gpr[Register::Rsp as usize], frame, "{case}");
+        let (iterations, offset) = (retired / 8, retired % 8);
+        let rip = CODE + if offset < 7 { offset * 3 } else { 20 };
+        assert_eq!(get_qword(&machine.bus, frame), rip, "{case}");
+        assert_eq!(get_qword(&machine.bus, frame + 8), 0x33, "{case}");
+        assert_ne!(get_qword(&machine.bus, frame + 16) & IF, 0, "{case}");
+        assert_eq!(get_qword(&machine.bus, frame + 24), user_rsp, "{case}");
+        assert_eq!(get_qword(&machine.bus, frame + 32), 0x2b, "{case}");
+        assert_eq!(
+            machine.state.gpr[Register::Rbx as usize],
+            iterations * 6 + offset.min(6),
+            "{case}"
+        );
+    }
+}
+
+/// `inc rbx` three times; a store of EAX into the device register `0x10`; `inc rbx` three times;
+/// HLT.
+fn device_write_program() -> Vec<u8> {
+    let mut code = [0x48, 0xff, 0xc3].repeat(3);
+    code.extend_from_slice(&[0x89, 0x04, 0x25]);
+    code.extend_from_slice(&((MMIO_LINEAR + 0x10) as u32).to_le_bytes());
+    code.extend([0x48, 0xff, 0xc3].repeat(3));
+    code.push(0xf4);
+    code
+}
+
+/// A write to a device whose writes leave the board nothing to do (NVRAM) does not end the
+/// quantum in the parallel mode, with and without the exact polling; a write to any other device
+/// ends it after the write, at once (inside a long segment too), as every write does outside the
+/// parallel mode. `mmio_written` reports every write.
+#[test]
+fn a_device_write_ends_the_quantum_unless_the_device_needs_no_service_in_the_parallel_mode() {
+    let program = device_write_program();
+    let after_write = CODE + 9 + 7;
+    for (mode, order, exact) in [
+        (
+            crate::ExecutionMode::Parallel,
+            crate::turbo::MemoryOrder::Tso,
+            false,
+        ),
+        (
+            crate::ExecutionMode::Parallel,
+            crate::turbo::MemoryOrder::Tso,
+            true,
+        ),
+        (
+            crate::ExecutionMode::Interleaved,
+            crate::turbo::MemoryOrder::Relaxed,
+            false,
+        ),
+    ] {
+        for quiet in [false, true] {
+            let mut machine = Machine::new(3);
+            machine.bus.set_execution_mode(mode);
+            machine.code(CODE, &program);
+            machine.state.gpr[Register::Rbx as usize] = 0;
+            machine.state.gpr[Register::Rax as usize] = 0x1234_5678;
+            machine.mmio.lock().unwrap().quiet_writes = quiet;
+            let mut engine = Engine::take_order(&machine, order);
+            let mut source = PendingFromPoll::new(u64::MAX, 0x30);
+            let report = run_runner_loop(
+                &mut machine,
+                engine.get(),
+                1000,
+                exact.then_some(&mut source as &mut dyn crate::irq_source::BoardIrqSource),
+                exact,
+                true,
+            );
+            let case = format!("{mode:?}, exact {exact}, quiet {quiet}: {report:?}");
+            assert!(report.mmio_written, "{case}");
+            let device = machine.mmio.lock().unwrap();
+            assert_eq!(
+                &device.bytes[0x10..0x14],
+                &0x1234_5678u32.to_le_bytes(),
+                "{case}"
+            );
+            if quiet && mode == crate::ExecutionMode::Parallel {
+                assert_eq!(format!("{:?}", report.exit), "Run(Halted)", "{case}");
+                assert_eq!(machine.state.gpr[Register::Rbx as usize], 6, "{case}");
+                assert_eq!(report.instructions_executed, 8, "{case}");
+            } else {
+                assert_eq!(format!("{:?}", report.exit), "Run(StopRequested)", "{case}");
+                assert_eq!(machine.state.rip, after_write, "{case}");
+                assert_eq!(machine.state.gpr[Register::Rbx as usize], 3, "{case}");
+                assert_eq!(report.instructions_executed, 4, "{case}");
+            }
+        }
+    }
+}

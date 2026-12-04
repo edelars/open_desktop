@@ -385,6 +385,11 @@ impl NvramHandle {
 }
 
 impl BusDevice for NvramDevice {
+    /// A command or a data byte changes the store and the device's later answers only.
+    fn write_needs_board_service(&self) -> bool {
+        false
+    }
+
     fn read(&mut self, access: DeviceAccess) -> Result<u64, DeviceError> {
         lock(&self.state).read(access)
     }

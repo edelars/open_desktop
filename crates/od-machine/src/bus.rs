@@ -183,6 +183,14 @@ pub trait BusDevice: Send {
         self.write(access, value)
     }
 
+    /// Whether a write of the guest to this device can leave work for the board between two
+    /// instructions (a doorbell to drain, an interrupt line to publish): the parallel runner
+    /// ends the quantum after such a write. A device whose writes only change its own answers
+    /// to later accesses says `false`.
+    fn write_needs_board_service(&self) -> bool {
+        true
+    }
+
     /// A display device reports the framebuffer window its registers
     /// advertise. `MachineBus::new` checks it against the memory map; every
     /// other device keeps the default `None`.
@@ -872,6 +880,9 @@ impl MachineBusPortIo<'_> {
 /// borrowed twice; if it ever is, that is a typed `Busy` error and not a panic.
 pub(crate) struct MachineBusSetStepIo<'a> {
     mmio_written: Cell<bool>,
+    /// A write reached a device that asks for the board's service after it
+    /// ([`BusDevice::write_needs_board_service`]).
+    mmio_service_written: Cell<bool>,
     devices: DeviceTable<'a>,
     /// The gate of the split `LOCK` of the vCPU thread (S6-34 step 8); `None` outside the
     /// parallel runner.
@@ -961,6 +972,10 @@ impl<'a> MachineBusSetStepIo<'a> {
 
     pub(crate) fn mmio_written(&self) -> bool {
         self.mmio_written.get()
+    }
+
+    pub(crate) fn mmio_service_written(&self) -> bool {
+        self.mmio_service_written.get()
     }
 
     /// The one place where this view reaches a device (a port or an MMIO access): it counts the
@@ -1292,11 +1307,18 @@ impl SetStepMmio for MachineBusSetStepIo<'_> {
             }
             RamAccessOperation::Write { value, .. } => self
                 .with_counted_devices(|devices| {
-                    devices[device_index].write_from_cpu(vcpu, access, value & width.mask())
+                    let device = &mut devices[device_index];
+                    let service = device.write_needs_board_service();
+                    device
+                        .write_from_cpu(vcpu, access, value & width.mask())
+                        .map(|()| service)
                 })
                 .map_err(|_| Backend("the device table is already borrowed".to_owned()))?
-                .map(|()| {
+                .map(|service| {
                     self.mmio_written.set(true);
+                    if service {
+                        self.mmio_service_written.set(true);
+                    }
                     0
                 })
                 // An absorbed write is dropped: nothing reached the device, `mmio_written` stays.
@@ -1464,6 +1486,7 @@ impl MachineBus {
             memory,
             MachineBusSetStepIo {
                 mmio_written: Cell::new(false),
+                mmio_service_written: Cell::new(false),
                 devices: DeviceTable::Exclusive(RefCell::new(
                     exclusive_devices(devices).as_mut_slice(),
                 )),
@@ -1495,6 +1518,7 @@ impl MachineBus {
             &self.memory,
             MachineBusSetStepIo {
                 mmio_written: Cell::new(false),
+                mmio_service_written: Cell::new(false),
                 devices: DeviceTable::Shared(&self.devices),
                 gate: None,
                 ports: &self.ports,
@@ -2808,6 +2832,91 @@ mod tests {
 
     fn range(start: u64, len: u64) -> GuestPhysicalRange {
         GuestPhysicalRange::new(GuestPhysicalAddress::new(start), len).unwrap()
+    }
+
+    /// [`CountingDevice`] whose writes leave no work for the board (as NVRAM's).
+    struct QuietDevice(CountingDevice);
+
+    impl BusDevice for QuietDevice {
+        fn read(&mut self, access: DeviceAccess) -> Result<u64, DeviceError> {
+            self.0.read(access)
+        }
+
+        fn write(&mut self, access: DeviceAccess, value: u64) -> Result<(), DeviceError> {
+            self.0.write(access, value)
+        }
+
+        fn write_needs_board_service(&self) -> bool {
+            false
+        }
+    }
+
+    /// A write through the set-step view marks `mmio_written` for every device and
+    /// `mmio_service_written` only for a device that asks for the board's service after it (every
+    /// device by default; NVRAM does not); a read and a refused write mark neither.
+    #[test]
+    fn a_set_step_write_asks_for_the_board_only_when_its_device_needs_it() {
+        assert!(CountingDevice(Arc::default()).write_needs_board_service());
+        assert!(!crate::nvram_device::NvramDevice::new().write_needs_board_service());
+        let (loud, quiet) = (Arc::default(), Arc::default());
+        let map = MachineMemoryMap::new(
+            36,
+            vec![
+                crate::MemoryRegionSpec::new(range(0x1000, 0x100), MemoryRegionKind::Ram),
+                crate::MemoryRegionSpec::new(range(0x2000, 0x100), MemoryRegionKind::Mmio),
+                crate::MemoryRegionSpec::new(range(0x3000, 0x100), MemoryRegionKind::Mmio),
+            ],
+        )
+        .unwrap();
+        let mut bus = MachineBus::new(
+            map,
+            RamLimits::new(0x100),
+            vec![
+                Box::new(CountingDevice(Arc::clone(&loud))),
+                Box::new(QuietDevice(CountingDevice(Arc::clone(&quiet)))),
+            ],
+            vec![
+                MmioBinding {
+                    region_start: GuestPhysicalAddress::new(0x2000),
+                    device_index: 0,
+                },
+                MmioBinding {
+                    region_start: GuestPhysicalAddress::new(0x3000),
+                    device_index: 1,
+                },
+            ],
+            vec![],
+        )
+        .unwrap();
+        bus.serve_firmware_set_windows(&[(0x2000, 0x100), (0x3000, 0x100)]);
+        let at = GuestPhysicalAddress::new;
+        let write = |value| RamAccessOperation::Write {
+            width: AccessWidth::Dword,
+            value,
+        };
+        let read = RamAccessOperation::Read {
+            width: AccessWidth::Dword,
+        };
+        for shared in [false, true] {
+            let (_, io) = if shared {
+                bus.split_for_set_step_shared(0)
+            } else {
+                bus.split_for_set_step()
+            };
+            assert!(!io.mmio_written() && !io.mmio_service_written());
+            assert!(io.dispatch(at(0x3000), 4, read).is_ok());
+            assert!(io.dispatch(at(0x2000), 4, read).is_ok());
+            assert!(!io.mmio_written() && !io.mmio_service_written());
+            assert_eq!(io.dispatch(at(0x3008), 4, write(7)), Ok(0));
+            assert!(io.mmio_written() && !io.mmio_service_written());
+            // The device refuses the write (offset 4 is read-only): nothing reached it.
+            assert!(io.dispatch(at(0x2004), 4, write(1)).is_err());
+            assert!(!io.mmio_service_written());
+            assert_eq!(io.dispatch(at(0x2008), 4, write(9)), Ok(0));
+            assert!(io.mmio_written() && io.mmio_service_written());
+        }
+        assert_eq!(quiet.lock().unwrap().value, 7);
+        assert_eq!(loud.lock().unwrap().value, 9);
     }
 
     fn setup(with_adjacent_ram: bool) -> (MachineBus, Arc<Mutex<DeviceState>>) {

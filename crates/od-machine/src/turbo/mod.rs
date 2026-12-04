@@ -981,6 +981,20 @@ pub(crate) struct TurboEngine {
     test_force_full_cold_fetch_revalidation: bool,
     memory_order: MemoryOrder,
     arena: CodeArena,
+    /// The caller takes a run that ends before its budget as the end of the quantum (the
+    /// parallel runner: what is left of the budget goes back to the machine). A block that does
+    /// not fit in what is left then ends a run that has retired something, as a kick does
+    /// ([`TurboExit::Kick`]), instead of running the rest one instruction at a time; a run that
+    /// has retired nothing still runs it so, to its budget (a budget cut at a deadline ends exactly
+    /// there, in one run and not one instruction per quantum).
+    pub(crate) short_quantum: bool,
+    /// The instructions of one segment of [`Self::run_with_boundary`] between two polls of its
+    /// boundary callback ([`poll_segment`]; 1: a poll after every instruction).
+    pub(crate) poll_segment: i64,
+    /// The current run polls its boundary callback between segments ([`Self::run_with_boundary`]
+    /// with a callback): the callback counts the refusals of the boundaries it polls, and the
+    /// boundaries inside a segment are not polled (`cr8_helper` then leaves `ctx.masked` at 0).
+    exact_run: bool,
     entry: usize,
     exit_common: usize,
     lookup_stub: usize,
@@ -1317,6 +1331,9 @@ impl TurboEngine {
             test_force_full_cold_fetch_revalidation: false,
             memory_order,
             arena,
+            short_quantum: false,
+            poll_segment: poll_segment(),
+            exact_run: false,
             entry: 0,
             exit_common: 0,
             lookup_stub: 0,
@@ -2809,9 +2826,15 @@ impl TurboEngine {
         self.run_with_boundary(env, state, rflags_defined, budget, masked, None)
     }
 
-    /// Run generated code while the caller polls an unstable IRQ source after each retired
-    /// instruction. Native execution remains one instruction per entry; only the engine setup is
-    /// shared across the batch.
+    /// Run generated code while the caller polls an unstable IRQ source (and its stop conditions)
+    /// through `boundary` between segments of at most [`Self::poll_segment`] instructions (1: after
+    /// every instruction). A segment ends earlier where generated code leaves on its own (a device
+    /// access, an RDTSC, an STI, `MOV CR8`, a kick, anything the general step runs) and where a
+    /// block does not fit in what is left of it while the run's budget goes on; the boundary after
+    /// the run's last instruction is not polled (the caller's loop polls it). What a peer or the
+    /// board changes while a segment runs is thus seen at the segment's end, at most
+    /// `poll_segment` instructions later; what must be seen sooner kicks the run (`native_stop`).
+    /// The engine setup is shared across the segments.
     pub(crate) fn run_with_boundary(
         &mut self,
         env: &mut RunEnv<'_>,
@@ -2863,14 +2886,25 @@ impl TurboEngine {
         self.ctx.run_retired = 0;
         self.ctx.masked = masked as u64;
         let exact_segmenting = boundary.is_some() && budget > 0;
+        self.exact_run = exact_segmenting;
         let exact_poll_budget = budget.min(i64::MAX as u64);
-        let mut segment_retired_base = 0;
         let mut boundary_result = None;
+        // The instructions of one native segment between two polls of the boundary callback. A
+        // segment ends earlier wherever generated code leaves on its own: a device access, an
+        // RDTSC, an STI (the loop owns the boundary after the shadow), a kick, anything the
+        // general step runs. What arrives from another thread while a segment runs is seen at
+        // its end: it kicks the run when it must be seen sooner.
+        let segment_limit = if exact_segmenting {
+            self.poll_segment
+        } else {
+            0
+        };
         if exact_segmenting {
-            // Keep native execution budget at one. The loop below polls between these entries
-            // while preserving all of the setup above and the engine's run-local state.
-            self.ctx.budget = 1;
-            self.ctx.seg_start = 1;
+            // The loop below polls between the segments while preserving all of the setup above
+            // and the engine's run-local state.
+            let first = segment_limit.min(exact_poll_budget as i64);
+            self.ctx.budget = first;
+            self.ctx.seg_start = first;
             self.ctx.masked = 0;
         }
         // S7-32: the SSE templates run where the general step would run the form: the FP member
@@ -2903,6 +2937,9 @@ impl TurboEngine {
         let mut exit = TurboExit::Budget;
         // The engine had no code for the RIP (profile only).
         let mut no_code = false;
+        // A single instruction ran because a block did not fit ([`Self::short_quantum`]: the run
+        // then goes on one instruction at a time to its budget, as without the flag).
+        let mut ran_single = false;
         macro_rules! exact_poll_after_budget {
             () => {{
                 if let Some(callback) = boundary.as_deref_mut() {
@@ -2918,9 +2955,9 @@ impl TurboEngine {
                         match observed {
                             TurboBoundary::Continue => {
                                 self.ctx.run_retired += used;
-                                self.ctx.budget = 1;
-                                self.ctx.seg_start = 1;
-                                segment_retired_base = self.ctx.run_retired;
+                                let next = segment_limit.min((exact_poll_budget - retired) as i64);
+                                self.ctx.budget = next;
+                                self.ctx.seg_start = next;
                                 Some(true)
                             }
                             TurboBoundary::Stop { .. }
@@ -2997,7 +3034,17 @@ impl TurboEngine {
             match reason {
                 EXIT_LOOKUP => continue,
                 EXIT_BUDGET => {
-                    if self.ctx.budget <= 0 {
+                    // A block that does not fit in what is left of a segment that already ran
+                    // something ends the segment here: the next one has room for it (a segment is
+                    // not shorter than a block unless the budget of the run ends).
+                    // At the end of the run's budget there is no longer segment to start: the
+                    // rest runs one instruction at a time and is polled once, at its end.
+                    if self.ctx.budget <= 0
+                        || (exact_segmenting
+                            && self.ctx.budget < self.ctx.seg_start
+                            && self.ctx.run_retired + (self.ctx.seg_start as u64)
+                                < exact_poll_budget)
+                    {
                         match exact_poll_after_budget!() {
                             Some(true) => continue,
                             Some(false) => break,
@@ -3007,12 +3054,26 @@ impl TurboEngine {
                             }
                         }
                     }
+                    // The block does not fit in what is left of the run's budget: outside the
+                    // segments, or in the last segment (a segment shorter than the block, as with
+                    // `poll_segment` 1, is not the end of the run's budget).
+                    if self.short_quantum
+                        && !ran_single
+                        && (!exact_segmenting
+                            || self.ctx.run_retired + self.ctx.seg_start as u64
+                                >= exact_poll_budget)
+                        && self.ctx.run_retired + (self.ctx.seg_start - self.ctx.budget) as u64 > 0
+                    {
+                        exit = TurboExit::Kick;
+                        break;
+                    }
+                    // The block that refused the budget is the one the lookup has for the RIP it
+                    // left at (entered from the lookup or through a link): the lookup's page of
+                    // that RIP is then as current as the block itself, and so is the single of
+                    // that page (the tail of every quantum runs here, one instruction at a time).
+                    let refused_rip = state.rip;
                     let cached_single = if self.memory_order == MemoryOrder::Tso
                         && env.ram.execution_mode() == crate::ExecutionMode::Parallel
-                        && (budget == 1 || exact_segmenting)
-                        && self.ctx.budget == 1
-                        && self.ctx.run_retired == segment_retired_base
-                        && state.rip == rip
                     {
                         // A peer may have written code while the larger block refused this
                         // one-instruction budget. Drain that write before resolving the single,
@@ -3025,14 +3086,11 @@ impl TurboEngine {
                             exit = TurboExit::Kick;
                             break;
                         }
-                        if self.ctx.budget == 1
-                            && self.ctx.run_retired == segment_retired_base
-                            && state.rip == rip
-                            && !env.ram.watch_pending_for(self.engine_index)
+                        if state.rip == refused_rip && !env.ram.watch_pending_for(self.engine_index)
                         {
-                            self.lookup_index(rip).and_then(|index| {
+                            self.lookup_index(refused_rip).and_then(|index| {
                                 let page = self.lookup_page[index];
-                                let key = self.code_key(rip, page, env.mode);
+                                let key = self.code_key(refused_rip, page, env.mode);
                                 self.singles
                                     .get(&key)
                                     .filter(|single| single.page == page)
@@ -3060,6 +3118,7 @@ impl TurboEngine {
                             break;
                         }
                         Some(code) => {
+                            ran_single = true;
                             // SAFETY: as above.
                             let retired_before_entry = self.ctx.run_retired
                                 + (self.ctx.seg_start - self.ctx.budget.max(0)) as u64;
@@ -3562,6 +3621,31 @@ std::thread_local! {
 }
 
 #[cfg(test)]
+std::thread_local! {
+    /// Test only: the chunks of `rep_run` on this thread that took the fast elements
+    /// ([`rep_fast_copy`], [`rep_fast_fill`]).
+    static REP_FAST_CHUNKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Test only: a stop byte `rep_run` on this thread raises after its next chunk (a kick between
+    /// two chunks); null: none.
+    static REP_STOP_AFTER_CHUNK: std::cell::Cell<*const std::sync::atomic::AtomicU8> = const {
+        std::cell::Cell::new(std::ptr::null())
+    };
+}
+
+/// Test only: the end of one chunk of `rep_run` (see [`REP_FAST_CHUNKS`], [`REP_STOP_AFTER_CHUNK`]).
+#[cfg(test)]
+fn rep_test_after_chunk(fast: bool) {
+    if fast {
+        REP_FAST_CHUNKS.with(|chunks| chunks.set(chunks.get() + 1));
+    }
+    let stop = REP_STOP_AFTER_CHUNK.with(|stop| stop.replace(std::ptr::null()));
+    if !stop.is_null() {
+        // SAFETY: the test keeps the byte alive for the synchronous `rep_run` call.
+        unsafe { (*stop).store(1, Ordering::SeqCst) };
+    }
+}
+
+#[cfg(test)]
 fn record_rep_execution_event(event: RepExecutionEvent) {
     REP_EXECUTION_TRACE.with(|trace| {
         let events = trace.get();
@@ -3571,6 +3655,199 @@ fn record_rep_execution_event(event: RepExecutionEvent) {
             unsafe { (*events).push(event) };
         }
     });
+}
+
+/// One element of `size` bytes (1, 2, 4 or 8) from `src` to `dst`: one relaxed atomic load and one
+/// relaxed atomic store of its width, as the RAM scalar API moves it.
+///
+/// # Safety
+/// Both pointers are aligned to `size` and point inside live RAM pages.
+#[inline(always)]
+unsafe fn rep_copy_element(src: *const u8, dst: *mut u8, size: usize) {
+    use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64};
+    // SAFETY: the caller's: aligned cells of this width inside live pages.
+    unsafe {
+        match size {
+            1 => AtomicU8::from_ptr(dst).store(
+                AtomicU8::from_ptr(src.cast_mut()).load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            ),
+            2 => AtomicU16::from_ptr(dst.cast()).store(
+                AtomicU16::from_ptr(src.cast_mut().cast()).load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            ),
+            4 => AtomicU32::from_ptr(dst.cast()).store(
+                AtomicU32::from_ptr(src.cast_mut().cast()).load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            ),
+            _ => AtomicU64::from_ptr(dst.cast()).store(
+                AtomicU64::from_ptr(src.cast_mut().cast()).load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            ),
+        }
+    }
+}
+
+/// One element of `size` bytes (1, 2, 4 or 8) of `value` at `dst`: one relaxed atomic store.
+///
+/// # Safety
+/// `dst` is aligned to `size` and points inside a live RAM page.
+#[inline(always)]
+unsafe fn rep_store_element(dst: *mut u8, size: usize, value: u64) {
+    use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64};
+    // SAFETY: the caller's: an aligned cell of this width inside a live page.
+    unsafe {
+        match size {
+            1 => AtomicU8::from_ptr(dst).store(value as u8, Ordering::Relaxed),
+            2 => AtomicU16::from_ptr(dst.cast()).store(value as u16, Ordering::Relaxed),
+            4 => AtomicU32::from_ptr(dst.cast()).store(value as u32, Ordering::Relaxed),
+            _ => AtomicU64::from_ptr(dst.cast()).store(value, Ordering::Relaxed),
+        }
+    }
+}
+
+/// The elements of one chunk of a REP MOVS with parallel vCPUs, through the host pages and
+/// without the scalar memory API (its per-element locate, overflow check and generation raise).
+/// The fences around the elements keep them after the stores before the instruction and before
+/// those after it; between the fences a fast-string operation may store its elements in any order
+/// (SDM Vol. 3A 8.2.4.1, "Fast-String Operation and Out-of-Order Stores"), so the elements need not
+/// be stored one by one in program order.
+///
+/// Every access is a relaxed atomic one, as the RAM scalar API's: the elements up to the first
+/// 8-byte boundary of the destination and those after the last one are moved one by one at their
+/// own width, the rest as aligned 8-byte stores, each of whole elements (an element aligned to its
+/// size never crosses an 8-byte boundary): a peer never sees a part of an element, and no byte is
+/// stored twice (a block copy such as `memmove` may store a byte twice, which would order a peer's
+/// store to it between two of ours). A source that is not aligned like the destination is read
+/// as aligned 8-byte words and shifted (the words stay inside the source's page: the host page is
+/// aligned as the guest page, `RamStorage`). The host is little-endian (the engine is aarch64).
+///
+/// Front to back, which is the order of the elements when the destination is not above the
+/// source: every load of a word reads source bytes no earlier store of the chunk has written.
+/// `false`: nothing was done (a destination that overlaps the source from above, whose elements
+/// feed later ones, or elements that are not aligned: the scalar path runs them one by one).
+///
+/// # Safety
+/// `src` and `dst` point at `count * size` bytes inside live RAM pages.
+unsafe fn rep_fast_copy(src: *const u8, dst: *mut u8, size: u64, count: u64) -> bool {
+    use std::sync::atomic::AtomicU64;
+
+    let size = size as usize;
+    let bytes = count as usize * size;
+    let (s0, d0) = (src as usize, dst as usize);
+    if !(d0 >= s0 + bytes || s0 >= d0 + bytes || d0 <= s0) || (s0 | d0) % size != 0 {
+        return false;
+    }
+    // A multiple of the element size: the destination is aligned to it.
+    let head = (d0.wrapping_neg() & 7).min(bytes);
+    let mut done = 0;
+    while done < head {
+        // SAFETY: aligned elements inside both ranges.
+        unsafe { rep_copy_element(src.add(done), dst.add(done), size) };
+        done += size;
+    }
+    let words = (bytes - done) / 8;
+    if words > 0 {
+        // SAFETY: 8-aligned words inside the destination range.
+        let to = unsafe { dst.add(done) }.cast::<u64>();
+        // The source's offset from its 8-byte boundary: a multiple of the element size.
+        let shift = (s0 + done) & 7;
+        // SAFETY: the aligned word holding the first source byte of the words, inside its page.
+        let from = unsafe { src.add(done).sub(shift) }.cast::<u64>().cast_mut();
+        if shift == 0 {
+            for word in 0..words {
+                // SAFETY: aligned words inside both ranges.
+                unsafe {
+                    let value = AtomicU64::from_ptr(from.add(word)).load(Ordering::Relaxed);
+                    AtomicU64::from_ptr(to.add(word)).store(value, Ordering::Relaxed);
+                }
+            }
+        } else {
+            let (low, high) = (8 * shift as u32, 64 - 8 * shift as u32);
+            // SAFETY: the word holds source bytes, so it is inside the source's page.
+            let mut lower = unsafe { AtomicU64::from_ptr(from).load(Ordering::Relaxed) };
+            for word in 0..words {
+                // SAFETY: the next word holds the last source byte of this destination word
+                // (`shift` > 0), so it is inside the source's page; `to` as above. The bytes kept
+                // from `lower` are not in any destination word stored since its load (the
+                // destination is not above the source).
+                unsafe {
+                    let upper = AtomicU64::from_ptr(from.add(word + 1)).load(Ordering::Relaxed);
+                    AtomicU64::from_ptr(to.add(word))
+                        .store((lower >> low) | (upper << high), Ordering::Relaxed);
+                    lower = upper;
+                }
+            }
+        }
+        done += words * 8;
+    }
+    while done < bytes {
+        // SAFETY: aligned elements inside both ranges.
+        unsafe { rep_copy_element(src.add(done), dst.add(done), size) };
+        done += size;
+    }
+    true
+}
+
+/// The elements of one chunk of a REP STOS with parallel vCPUs; see [`rep_fast_copy`]: the
+/// elements up to the first 8-byte boundary and after the last one at their own width, the rest
+/// as aligned 8-byte stores of whole elements. `false`: the elements are not aligned (the scalar
+/// path runs them one by one).
+///
+/// # Safety
+/// `dst` points at `count * size` bytes inside a live RAM page.
+unsafe fn rep_fast_fill(dst: *mut u8, size: u64, count: u64, value: u64) -> bool {
+    use std::sync::atomic::AtomicU64;
+
+    let size = size as usize;
+    let bytes = count as usize * size;
+    let d0 = dst as usize;
+    if d0 % size != 0 {
+        return false;
+    }
+    let pattern = match size {
+        1 => u64::from(value as u8) * 0x0101_0101_0101_0101,
+        2 => u64::from(value as u16) * 0x0001_0001_0001_0001,
+        4 => u64::from(value as u32) * 0x0000_0001_0000_0001,
+        _ => value,
+    };
+    let head = (d0.wrapping_neg() & 7).min(bytes);
+    let mut done = 0;
+    while done < head {
+        // SAFETY: aligned elements inside the range.
+        unsafe { rep_store_element(dst.add(done), size, value) };
+        done += size;
+    }
+    let words = (bytes - done) / 8;
+    // SAFETY: 8-aligned words inside the range.
+    let to = unsafe { dst.add(done) }.cast::<u64>();
+    for word in 0..words {
+        // SAFETY: as above.
+        unsafe { AtomicU64::from_ptr(to.add(word)).store(pattern, Ordering::Relaxed) };
+    }
+    done += words * 8;
+    while done < bytes {
+        // SAFETY: aligned elements inside the range.
+        unsafe { rep_store_element(dst.add(done), size, value) };
+        done += size;
+    }
+    true
+}
+
+/// Whether a REP chunk of the TSO engine may take [`rep_fast_copy`] / [`rep_fast_fill`]: always,
+/// except in a test that traces the scalar element accesses ([`capture_rep_execution_trace`]),
+/// which then runs the scalar path it observes; a trace-free run of the same test takes the fast
+/// path, so the two can be compared.
+#[inline(always)]
+fn rep_fast_elements() -> bool {
+    #[cfg(test)]
+    {
+        REP_EXECUTION_TRACE.with(|trace| trace.get().is_null())
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
 }
 
 #[inline(always)]
@@ -4228,6 +4505,9 @@ pub(crate) struct TurboHook<'a> {
     pub engine: &'a mut TurboEngine,
     /// Permit exact per-instruction IRQ polling batches for the Windows parallel BSP.
     pub exact_irq_poll: bool,
+    /// The caller takes a run that ends before its budget as the end of the quantum
+    /// ([`TurboEngine::short_quantum`], set from here for every run of the call).
+    pub short_quantum: bool,
     /// The kick byte shared with the parallel scheduler and this engine's generated code.
     pub native_stop: Option<&'a std::sync::atomic::AtomicU8>,
     /// The scheduler wake operation used to kick a peer engine.
@@ -4494,16 +4774,30 @@ unsafe fn rep_run(
         {
             code_writes.push((frame, d & 0xfff, (d & 0xfff) + bytes as u64));
         }
+        // The chunk took `rep_fast_copy` / `rep_fast_fill` (the TSO engine only).
+        let mut fast = false;
         if movs {
             let a = rsi.wrapping_add(i * size);
             // SAFETY: as above for the source page.
             let source_walk = &walks[chunk.src].1;
             let source_offset = a & 0xfff;
             if engine.memory_order == MemoryOrder::Tso {
-                // The RAM scalar API is backed by audited AtomicU{8,16,32,64} accesses (or
-                // bytewise split accesses when misaligned), so optimization cannot widen REP
-                // elements into a Q-width vector access.
-                for e in 0..chunk.count {
+                // Aligned elements: relaxed atomic accesses of whole elements through the host
+                // pages (`rep_fast_copy`). Otherwise the RAM scalar API, backed by audited
+                // AtomicU{8,16,32,64} accesses (or bytewise split accesses when misaligned), one
+                // element at a time: optimization cannot widen REP elements into a Q-width vector
+                // access that would split one.
+                // SAFETY: the chunk stays inside both host pages.
+                fast = rep_fast_elements()
+                    && unsafe {
+                        rep_fast_copy(
+                            source_walk.host_page.add(source_offset as usize),
+                            dst,
+                            size,
+                            chunk.count,
+                        )
+                    };
+                for e in 0..if fast { 0 } else { chunk.count } {
                     let offset = source_offset + e * size;
                     #[cfg(not(feature = "turbo-no-rep-fence"))]
                     let source = source_walk.physical + offset;
@@ -4557,7 +4851,10 @@ unsafe fn rep_run(
             }
         } else {
             if engine.memory_order == MemoryOrder::Tso {
-                for e in 0..chunk.count {
+                // SAFETY: the chunk stays inside the destination's host page.
+                fast = rep_fast_elements()
+                    && unsafe { rep_fast_fill(dst, size, chunk.count, accumulator) };
+                for e in 0..if fast { 0 } else { chunk.count } {
                     #[cfg(not(feature = "turbo-no-rep-fence"))]
                     let destination = dst_walk.physical + (d & 0xfff) + e * size;
                     #[cfg(feature = "turbo-no-rep-fence")]
@@ -4603,11 +4900,22 @@ unsafe fn rep_run(
                 }
             }
         }
+        if fast {
+            // The scalar memory API raises the generation of the page with every element; the
+            // fast elements raise it once for the chunk, after the data: the fetch caches of the
+            // other vCPUs see a write to a table frame by it.
+            env.ram.raise_turbo_write_generations(
+                GuestPhysicalAddress::new((frame << 12) | (d & 0xfff)),
+                bytes as u64,
+            );
+        }
         env.ram.note_turbo_write(
             GuestPhysicalAddress::new((frame << 12) | (d & 0xfff)),
             bytes as u64,
         );
         i += chunk.count;
+        #[cfg(test)]
+        rep_test_after_chunk(fast);
     }
     rep_after_elements_fence(engine.memory_order);
     state.gpr[Register::Rsi as usize] = if movs {
@@ -5070,7 +5378,12 @@ unsafe extern "C" fn cr8_helper(
         ctx.masked = 0;
         return 1;
     }
-    ctx.masked = (hook.polled.is_some_and(|polled| polled.vector.is_some())
+    // A run that polls between segments counts no refusal inside a segment: its callback counts
+    // those of the boundaries it polls (a segment may be long, `poll_segment`).
+    // SAFETY: the engine of the run.
+    let exact_run = unsafe { (*env.engine).exact_run };
+    ctx.masked = (!exact_run
+        && hook.polled.is_some_and(|polled| polled.vector.is_some())
         && state.rflags & (1 << 9) == 0) as u64;
     0
 }
@@ -5146,6 +5459,22 @@ unsafe extern "C" fn div_helper(state: *mut LongModeState, divisor: u64, params:
         }
     }
     0
+}
+
+/// The default of [`TurboEngine::poll_segment`]: `OD_TURBO_POLL_SEGMENT` (1: a poll after every instruction), 4096 by
+/// default; never below a block unless it is 1.
+fn poll_segment() -> i64 {
+    static SEGMENT: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *SEGMENT.get_or_init(|| {
+        match std::env::var("OD_TURBO_POLL_SEGMENT")
+            .ok()
+            .and_then(|value| value.parse::<i64>().ok())
+        {
+            Some(1) => 1,
+            Some(value) if value > 1 => value.max(MAX_BLOCK as i64),
+            _ => 4096,
+        }
+    })
 }
 
 /// STI of generated code (bare `FB` at CPL0): IF = 1, and the one-instruction shadow when IF was
@@ -5700,6 +6029,51 @@ mod rep_helper_tests {
     ) -> Option<(u64, LongModeState)> {
         let arena = test_arena()?;
         let mut engine = TurboEngine::new_for_vcpu_order(0, MemoryOrder::Tso, arena)?;
+        Some(run_rep_on(
+            &mut engine,
+            memory,
+            paging,
+            Rep {
+                size,
+                movs,
+                count,
+                rsi,
+                rdi,
+                rax,
+            },
+            None,
+        ))
+    }
+
+    /// One REP string instruction for [`run_rep_on`]: element size, MOVS (else STOS), RCX, RSI,
+    /// RDI, RAX.
+    #[derive(Clone, Copy, Debug)]
+    struct Rep {
+        size: u64,
+        movs: bool,
+        count: u64,
+        rsi: u64,
+        rdi: u64,
+        rax: u64,
+    }
+
+    /// `rep_run` of `rep` on `engine` over `memory`, with the stop byte `native_stop`: its status and
+    /// the state after it.
+    fn run_rep_on(
+        engine: &mut TurboEngine,
+        memory: &PhysicalMemory,
+        paging: crate::page_walk::Long64ProbeConfig,
+        rep: Rep,
+        native_stop: Option<&std::sync::atomic::AtomicU8>,
+    ) -> (u64, LongModeState) {
+        let Rep {
+            size,
+            movs,
+            count,
+            rsi,
+            rdi,
+            rax,
+        } = rep;
         let mut env = RunEnv {
             ram: memory,
             paging,
@@ -5724,7 +6098,7 @@ mod rep_helper_tests {
             fp_sse_declared: false,
             mmio: None,
             cr8: None,
-            native_stop: None,
+            native_stop,
             kick_peer: None,
         };
         // `rep_run` reads only `env`; the rest of this C-layout context is unused by the helper.
@@ -5740,7 +6114,7 @@ mod rep_helper_tests {
         let params = size | if movs { 0x10 } else { 0 };
         // SAFETY: the context points at a live RunEnv and both state and engine outlive the call.
         let status = unsafe { rep_run(&mut ctx, &mut state, params, 2, 0x1234) };
-        Some((status, state))
+        (status, state)
     }
 
     #[test]
@@ -6015,5 +6389,334 @@ mod rep_helper_tests {
         }
         done.store(true, std::sync::atomic::Ordering::Release);
         reader.join().unwrap();
+    }
+    // ---- the fast elements of the TSO engine (`rep_fast_copy`, `rep_fast_fill`) ----------------
+
+    /// The physical frame of the first of the six linear pages at `SOURCE` (each page `i` maps
+    /// frame `DATA_FRAMES + i`).
+    const DATA_FRAMES: u64 = 0x5000;
+    const DATA_BYTES: usize = 0x6000;
+
+    /// [`memory_and_paging`] with the six data pages filled from `seed`.
+    fn data_memory(seed: u64) -> (PhysicalMemory, crate::page_walk::Long64ProbeConfig) {
+        let (memory, paging) = memory_and_paging();
+        let mut value = seed | 1;
+        let bytes: Vec<u8> = (0..DATA_BYTES)
+            .map(|_| {
+                value ^= value << 13;
+                value ^= value >> 7;
+                value ^= value << 17;
+                value as u8
+            })
+            .collect();
+        memory
+            .store_bytes(GuestPhysicalAddress::new(DATA_FRAMES), &bytes, |_| {})
+            .unwrap();
+        (memory, paging)
+    }
+
+    fn data_bytes(memory: &PhysicalMemory) -> Vec<u8> {
+        let mut bytes = vec![0; DATA_BYTES];
+        memory
+            .load_bytes(GuestPhysicalAddress::new(DATA_FRAMES), &mut bytes)
+            .unwrap();
+        bytes
+    }
+
+    fn data_generations(memory: &PhysicalMemory) -> Vec<u64> {
+        (0..6)
+            .map(|page| {
+                memory
+                    .code_page_generation(GuestPhysicalAddress::new(DATA_FRAMES + page * 0x1000))
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    fn fast_chunks() -> u64 {
+        super::REP_FAST_CHUNKS.with(std::cell::Cell::get)
+    }
+
+    /// Every REP MOVS and STOS of the TSO engine ends as the scalar elements end it (the path a
+    /// traced run takes): status, registers and every byte of the data pages, for every element
+    /// width, aligned and unaligned elements, sources aligned and not aligned like the
+    /// destination, overlaps from below and from above, page crossings, several chunks and the
+    /// tails before and after the 8-byte words. The fast path runs where its rules let it.
+    #[test]
+    fn fast_rep_elements_match_the_scalar_elements() {
+        let Some(arena) = test_arena() else {
+            return;
+        };
+        let mut engine =
+            TurboEngine::new_for_vcpu_order(0, MemoryOrder::Tso, arena).expect("test arena");
+        let mut cases = Vec::new();
+        for size in [1u64, 2, 4, 8] {
+            let elements = |bytes: u64| bytes.div_ceil(size);
+            for movs in [true, false] {
+                // (RSI, RDI, bytes): small; whole pages; three pages with tails; source not
+                // aligned like the destination; elements aligned only to their size; unaligned
+                // elements; a destination below the source (front to back is the order) by a few
+                // bytes and by words; one above it (the scalar path); the same range; a crossing
+                // element; nothing. (At most `REP_ITERATION_WORK_LIMIT` elements per call: the
+                // longer ones end partial, status 2, in both runs.)
+                for (rsi, rdi, bytes) in [
+                    (SOURCE + 0x10, DESTINATION + 0x40, 37 * size),
+                    (SOURCE, DESTINATION, 0x2000),
+                    (SOURCE + 0x8, DESTINATION + 0x18, 0x2a00),
+                    (SOURCE + 0x3, DESTINATION + 0x5, 5000),
+                    (SOURCE + 0xe03, DESTINATION + 0xd05, 1000),
+                    (SOURCE + size, DESTINATION + 3 * size, 0x1100),
+                    (SOURCE + 1, DESTINATION + 2, 300),
+                    (SOURCE + 0x1013, SOURCE + 0x1010, 600),
+                    (SOURCE + 0x1018, SOURCE + 0x1000, 0x1400),
+                    (SOURCE + 0x1001, SOURCE + 0x1000, 0x900),
+                    (SOURCE + 0x1000, SOURCE + 0x1003, 600),
+                    (SOURCE + 0x1000, SOURCE + 0x1000 + 2 * size, 0x800),
+                    (SOURCE + 0x1000, SOURCE + 0x1000, 0x800),
+                    (SOURCE + 0xffd, DESTINATION + 0xffd, 3 * size),
+                    (SOURCE + 6, DESTINATION + 2, 3),
+                    (SOURCE, DESTINATION, 0),
+                ] {
+                    cases.push(Rep {
+                        size,
+                        movs,
+                        count: elements(bytes),
+                        rsi,
+                        rdi,
+                        rax: 0x1122_3344_5566_7788,
+                    });
+                }
+            }
+        }
+        let mut fast_cases = 0;
+        for (index, rep) in cases.into_iter().enumerate() {
+            let (scalar_memory, paging) = data_memory(index as u64);
+            engine.reset(&scalar_memory);
+            let ((scalar_status, scalar_state), events) = capture_rep_execution_trace(|| {
+                run_rep_on(&mut engine, &scalar_memory, paging, rep, None)
+            });
+            let (fast_memory, _) = data_memory(index as u64);
+            engine.reset(&fast_memory);
+            let chunks = fast_chunks();
+            let (fast_status, fast_state) =
+                run_rep_on(&mut engine, &fast_memory, paging, rep, None);
+            let case = format!("{rep:x?}: status {scalar_status}");
+            assert_eq!(fast_status, scalar_status, "{case}");
+            assert_eq!(fast_state.gpr, scalar_state.gpr, "{case}");
+            assert_eq!(fast_state.rip, scalar_state.rip, "{case}");
+            assert!(
+                data_bytes(&fast_memory) == data_bytes(&scalar_memory),
+                "{case}: the data differ"
+            );
+            if scalar_status == 0 && rep.count > 0 {
+                assert!(
+                    events.contains(&RepExecutionEvent::ElementWrite),
+                    "{case}: the traced run took the scalar elements"
+                );
+            }
+            if fast_chunks() > chunks {
+                fast_cases += 1;
+            }
+            // Aligned elements with a destination not above an overlapping source take the fast
+            // path.
+            let aligned = (rep.rsi | rep.rdi) % rep.size == 0;
+            let above = rep.movs && rep.rdi > rep.rsi && rep.rdi < rep.rsi + rep.count * rep.size;
+            if fast_status == 0
+                && rep.count > 0
+                && (aligned || !rep.movs && rep.rdi % rep.size == 0)
+                && !above
+            {
+                assert!(fast_chunks() > chunks, "{case}: no fast chunk");
+            }
+        }
+        assert!(fast_cases > 60, "{fast_cases} cases took the fast path");
+    }
+
+    /// The fast elements raise the generation of every destination page once per chunk, after
+    /// the data (the scalar elements raise it once per element): the fetch caches of the other
+    /// vCPUs see the write. Nothing is raised in a page the instruction does not write.
+    #[test]
+    fn fast_rep_raises_each_destination_page_generation_once_per_chunk() {
+        let Some(arena) = test_arena() else {
+            return;
+        };
+        let mut engine =
+            TurboEngine::new_for_vcpu_order(0, MemoryOrder::Tso, arena).expect("test arena");
+        // STOSQ from the middle of linear page 3 to the middle of page 5: chunks in pages 3, 4, 5.
+        // MOVSQ from page 0 into pages 1 and 2 with the source crossing too: one chunk in page 1,
+        // two in page 2. (At most `REP_ITERATION_WORK_LIMIT` elements per call.)
+        for (rep, expected) in [
+            (
+                Rep {
+                    size: 8,
+                    movs: false,
+                    count: 0x2000 / 8,
+                    rsi: 0,
+                    rdi: DESTINATION + 0x800,
+                    rax: 0x5a,
+                },
+                [0, 0, 0, 1, 1, 1],
+            ),
+            (
+                Rep {
+                    size: 8,
+                    movs: true,
+                    count: 0x1000 / 8,
+                    rsi: SOURCE + 0x400,
+                    rdi: SOURCE + 0x1800,
+                    rax: 0,
+                },
+                [0, 1, 2, 0, 0, 0],
+            ),
+        ] {
+            let (memory, paging) = data_memory(5);
+            engine.reset(&memory);
+            let before = data_generations(&memory);
+            let (status, _) = run_rep_on(&mut engine, &memory, paging, rep, None);
+            assert_eq!(status, 0, "{rep:x?}");
+            let raised: Vec<u64> = data_generations(&memory)
+                .iter()
+                .zip(&before)
+                .map(|(after, before)| after - before)
+                .collect();
+            assert_eq!(raised, expected, "{rep:x?}");
+            // The same instruction through the scalar elements: once per element.
+            let (memory, _) = data_memory(5);
+            engine.reset(&memory);
+            let before = data_generations(&memory);
+            let ((status, _), _) =
+                capture_rep_execution_trace(|| run_rep_on(&mut engine, &memory, paging, rep, None));
+            assert_eq!(status, 0, "{rep:x?}");
+            let elements: u64 = data_generations(&memory)
+                .iter()
+                .zip(&before)
+                .map(|(after, before)| after - before)
+                .sum();
+            assert_eq!(elements, rep.count, "{rep:x?}");
+        }
+    }
+
+    /// A kick between two chunks of the fast elements: the chunks before it are committed whole
+    /// (memory and registers), nothing after it is written, the instruction does not retire.
+    #[test]
+    fn a_kick_between_fast_chunks_commits_the_chunks_before_it() {
+        let Some(arena) = test_arena() else {
+            return;
+        };
+        let mut engine =
+            TurboEngine::new_for_vcpu_order(0, MemoryOrder::Tso, arena).expect("test arena");
+        // (At most `REP_ITERATION_WORK_LIMIT` elements per call.)
+        for rep in [
+            Rep {
+                size: 8,
+                movs: true,
+                count: 0x2000 / 8,
+                rsi: SOURCE,
+                rdi: DESTINATION,
+                rax: 0,
+            },
+            Rep {
+                size: 2,
+                movs: false,
+                count: 0x800 / 2,
+                rsi: 0,
+                rdi: DESTINATION + 0xc00,
+                rax: 0xbeef,
+            },
+        ] {
+            assert!(rep.count <= od_isa::execute::REP_ITERATION_WORK_LIMIT);
+            let (memory, paging) = data_memory(9);
+            engine.reset(&memory);
+            let before = data_bytes(&memory);
+            let stop = std::sync::atomic::AtomicU8::new(0);
+            super::REP_STOP_AFTER_CHUNK.with(|hook| hook.set(&stop));
+            let chunks = fast_chunks();
+            let (status, state) = run_rep_on(&mut engine, &memory, paging, rep, Some(&stop));
+            assert_eq!(status, 2, "{rep:x?}");
+            assert_eq!(fast_chunks() - chunks, 1, "{rep:x?}");
+            // The first chunk ends at the end of the destination's page (the source does not
+            // cross a page before it).
+            let first = 0x1000 - (rep.rdi & 0xfff);
+            assert_eq!(
+                state.gpr[od_isa::Register::Rcx as usize],
+                rep.count - first / rep.size,
+                "{rep:x?}"
+            );
+            assert_eq!(
+                state.gpr[od_isa::Register::Rdi as usize],
+                rep.rdi + first,
+                "{rep:x?}"
+            );
+            if rep.movs {
+                assert_eq!(
+                    state.gpr[od_isa::Register::Rsi as usize],
+                    rep.rsi + first,
+                    "{rep:x?}"
+                );
+            }
+            assert_eq!(state.rip, 0x1234, "{rep:x?}: a partial REP does not retire");
+            let after = data_bytes(&memory);
+            // The data pages from linear page 0; the destination in page 3.
+            let start = (rep.rdi - SOURCE) as usize;
+            let end = start + first as usize;
+            let expected: Vec<u8> = if rep.movs {
+                let from = (rep.rsi - SOURCE) as usize;
+                before[from..from + first as usize].to_vec()
+            } else {
+                0xbeefu16.to_le_bytes().repeat(first as usize / 2)
+            };
+            assert_eq!(&after[start..end], expected.as_slice(), "{rep:x?}");
+            assert_eq!(&after[end..], &before[end..], "{rep:x?}");
+            assert_eq!(&after[..start], &before[..start], "{rep:x?}");
+        }
+    }
+
+    /// The fast elements never write a page another engine watches as code, nor a table frame of
+    /// the instruction's walks: the helper refuses the instruction before any element (the general
+    /// step runs it).
+    #[test]
+    fn fast_rep_refuses_a_watched_code_page_and_a_table_frame() {
+        let Some(arena) = test_arena() else {
+            return;
+        };
+        let mut engine =
+            TurboEngine::new_for_vcpu_order(0, MemoryOrder::Tso, arena).expect("test arena");
+        let stos = Rep {
+            size: 8,
+            movs: false,
+            count: 4,
+            rsi: 0,
+            rdi: DESTINATION,
+            rax: u64::MAX,
+        };
+        let (memory, paging) = data_memory(11);
+        engine.reset(&memory);
+        memory.set_code_watch_for(1, GuestPhysicalAddress::new(0x8000), true);
+        let before = data_bytes(&memory);
+        let chunks = fast_chunks();
+        let (status, state) = run_rep_on(&mut engine, &memory, paging, stos, None);
+        assert_eq!(status, 1);
+        assert_eq!(state.gpr[od_isa::Register::Rcx as usize], 4);
+        assert_eq!(data_bytes(&memory), before);
+        assert_eq!(fast_chunks(), chunks);
+
+        let (memory, paging) = data_memory(11);
+        engine.reset(&memory);
+        // The destination's PTE maps it onto the frame of the walk's leaf table.
+        memory
+            .store_u64(GuestPhysicalAddress::new(0x4800 + 3 * 8), 0x4007, |_| {})
+            .unwrap();
+        let mut table = vec![0; 0x1000];
+        memory
+            .load_bytes(GuestPhysicalAddress::new(0x4000), &mut table)
+            .unwrap();
+        let (status, _) = run_rep_on(&mut engine, &memory, paging, stos, None);
+        assert_eq!(status, 1);
+        let mut after = vec![0; 0x1000];
+        memory
+            .load_bytes(GuestPhysicalAddress::new(0x4000), &mut after)
+            .unwrap();
+        assert_eq!(after, table);
+        assert_eq!(fast_chunks(), chunks);
     }
 }

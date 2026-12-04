@@ -1430,6 +1430,40 @@ impl PhysicalMemory {
             .is_some_and(|cell| cell.load(Ordering::Relaxed) != 0)
     }
 
+    /// The generations of the RAM pages a write of the turbo engine through a checked host page
+    /// touched, raised after the data as [`Self::commit_write`] raises them (once per page for
+    /// the whole write). Nothing outside the parallel mode.
+    pub(crate) fn raise_turbo_write_generations(&self, address: GuestPhysicalAddress, len: u64) {
+        if self.mode != ExecutionMode::Parallel || len == 0 {
+            return;
+        }
+        let Ok((index, _)) = self.locate_index(address, len) else {
+            return;
+        };
+        let region = &self.regions[index];
+        if region.spec.kind != MemoryRegionKind::Ram {
+            return;
+        }
+        let first = usize::try_from((address.0 >> 12) - (region.spec.range.start.0 >> 12));
+        let page_count = usize::try_from(
+            (((u128::from(address.0) + u128::from(len) - 1) >> 12) - (address.0 >> 12) as u128) + 1,
+        );
+        let (Ok(first), Ok(page_count)) = (first, page_count) else {
+            return;
+        };
+        let Some(generations) = region
+            .page_generations
+            .get(first..first.saturating_add(page_count))
+        else {
+            return;
+        };
+        for generation in generations {
+            if generation.load(Ordering::Relaxed) != u64::MAX {
+                generation.fetch_add(1, Ordering::Release);
+            }
+        }
+    }
+
     /// Record a write that generated code performed directly through a checked host page. The
     /// write itself has already happened; this publishes it to every engine whose page bit is on.
     pub(crate) fn note_turbo_write(&self, address: GuestPhysicalAddress, len: u64) {
@@ -2733,6 +2767,50 @@ mod tests {
                 0x8100
             )))
         );
+    }
+
+    #[test]
+    fn turbo_write_generations_rise_once_per_touched_ram_page_in_parallel_mode_only() {
+        const FB_START: u64 = 0x10_0000;
+        let map = MachineMemoryMap::new(
+            36,
+            vec![
+                MemoryRegionSpec::new(range(0x1000, 0x3000), MemoryRegionKind::Ram),
+                MemoryRegionSpec::new(range(FB_START, 0x2000), MemoryRegionKind::Framebuffer),
+            ],
+        )
+        .unwrap();
+        let mut memory = PhysicalMemory::new(&map, RamLimits::new(0x3000)).unwrap();
+        let at = GuestPhysicalAddress::new;
+        let generations = |memory: &PhysicalMemory| {
+            [0x1000, 0x2000, 0x3000].map(|page| memory.code_page_generation(at(page)).unwrap())
+        };
+        // The interleaved mode: nothing (the turbo engine writes no RAM past the scalar API there).
+        memory.raise_turbo_write_generations(at(0x1800), 0x1000);
+        assert_eq!(generations(&memory), [1, 1, 1]);
+
+        memory.set_execution_mode(ExecutionMode::Parallel);
+        // One byte; a write that crosses into the next page raises both, once each; an empty
+        // write nothing; the last byte of the region; the whole region.
+        memory.raise_turbo_write_generations(at(0x1000), 1);
+        assert_eq!(generations(&memory), [2, 1, 1]);
+        memory.raise_turbo_write_generations(at(0x1ffc), 8);
+        assert_eq!(generations(&memory), [3, 2, 1]);
+        memory.raise_turbo_write_generations(at(0x2000), 0);
+        assert_eq!(generations(&memory), [3, 2, 1]);
+        memory.raise_turbo_write_generations(at(0x3fff), 1);
+        assert_eq!(generations(&memory), [3, 2, 2]);
+        memory.raise_turbo_write_generations(at(0x1000), 0x3000);
+        assert_eq!(generations(&memory), [4, 3, 3]);
+        // Not RAM, outside every region, past the end of the region: nothing.
+        memory.raise_turbo_write_generations(at(FB_START), 0x100);
+        memory.raise_turbo_write_generations(at(0x20_0000), 4);
+        memory.raise_turbo_write_generations(at(0x3ff0), 0x20);
+        assert_eq!(generations(&memory), [4, 3, 3]);
+        // An exhausted generation stays at its maximum (the scalar API refuses a write there).
+        memory.regions[0].page_generations[1].store(u64::MAX, Ordering::Relaxed);
+        memory.raise_turbo_write_generations(at(0x1000), 0x2000);
+        assert_eq!(generations(&memory), [5, u64::MAX, 3]);
     }
 
     #[test]

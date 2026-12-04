@@ -4967,6 +4967,7 @@ impl LoadedFirmwareBoard {
                                 .as_deref_mut()
                                 .expect("turbo engine"),
                             exact_irq_poll: false,
+                            short_quantum: false,
                             native_stop: None,
                             kick_peer: None,
                             tick: rdtsc_tick.as_deref(),

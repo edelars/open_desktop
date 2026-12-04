@@ -1681,3 +1681,51 @@ K3200 J2/M1d: медианы 3,1775/3,2355 с (+1,8253%), диапазоны
 это не Setup или post-SIPI замер. Оба измерения использовали nice −5 и
 разобраны в [отчёте](../reports/S7-32-M1D-CORE.md); Q4096 остаётся
 предварительным. W120-2p >8 ч пропущен по указанию пользователя.
+
+## perf-exp: сегментный опрос, короткий квант и быстрый REP (2026-12-04)
+
+Механизм — [MACHINE_CONTRACT](../specs/MACHINE_CONTRACT.md#параллельный-windows-сегментный-опрос-короткий-квант-и-быстрый-rep-perf-exp-2026-12-04),
+гарантии — [SMP_CONTRACT §8](../specs/SMP_CONTRACT.md#8-время-и-два-режима-исполнения).
+Новые тесты (17) запускаются вместе с `cargo test -p od-machine --offline --lib`;
+по группам их можно выбрать фильтрами ниже.
+
+| Группа | Тесты | Что фиксирует |
+|---|---|---|
+| Сегменты (`turbo::tests::smp::turbo_litmus::`) | `segments_poll_where_they_end_and_retire_exactly_the_budget` | Двенадцать пар «сегмент × бюджет» (1, 60, 64, 100, 4096): места опросов равны модели (конец сегмента, досрочный конец перед непомещающимся блоком, хвост бюджета без опросов, без опроса после последней инструкции); `retired`, `stats.retired` и состояние равны прогону без обратного вызова |
+| | `a_vector_polled_at_a_segment_end_stops_the_run_at_that_boundary` | Вектор из обратного вызова останавливает прогон на границе опроса (RIP, retired, число опросов) |
+| | `a_kick_seen_between_segments_ends_the_run_and_is_consumed` | `native_stop`, выставленный в обратном вызове, завершает прогон `Kick` перед следующим сегментом; kick до прогона — ничего не исполнено, также с коротким квантом |
+| | `generated_exits_end_a_long_segment_at_once` | STI, RDTSC, POPF и HLT внутри сегмента 4096 завершают прогон сразу, без опроса |
+| | `the_short_quantum_ends_at_a_block_that_does_not_fit_and_never_passes_the_budget` | Бюджеты 1–40, 200, 1003 с флагом и без: `Kick` с целыми блоками, одиночные до бюджета, если ничего не исполнено, бюджет не превышается, stop-byte не трогается; в сегментах — только в последнем, не при сегменте 1 |
+| | `a_block_refused_by_the_budget_reuses_the_single_of_its_rip_until_the_page_changes` | Одиночка переиспользуется после цепочки блоков при остатке > 1; запись в кодовую страницу исполняет новую инструкцию; вне `Parallel` переиспользования нет |
+| Цикл набора (`turbo::tests::fast_paths::`) | `the_exact_polling_delivers_at_a_segment_end_at_cpl3_through_rsp0` | Точный опрос на CPL3: доставка на конце сегмента (64, 1, 4096) через TSS.RSP0, кадр прерывания, `cpl3_retired` |
+| | `a_device_write_ends_the_quantum_unless_the_device_needs_no_service_in_the_parallel_mode` | Запись в «тихое» устройство не завершает квант в `Parallel` (с точным опросом и без), запись в обычное — завершает сразу после записи; в `Interleaved` любая запись завершает квант; `mmio_written` всегда |
+| CR8 (`turbo::tests::cr8::`) | `a_cr8_write_marks_the_segment_masked_only_outside_the_exact_polling` | `cr8_helper` не выставляет `ctx.masked` в прогоне с сегментами |
+| REP (`turbo::rep_helper_tests::`) | `fast_rep_elements_match_the_scalar_elements` | 128 случаев MOVS/STOS всех ширин (выравнивания, сдвиг источника, перекрытия снизу и сверху, страницы, чанки, хвосты): статус, регистры и байты равны скалярному пути трассируемого прогона; быстрый путь взят там, где разрешён |
+| | `fast_rep_raises_each_destination_page_generation_once_per_chunk` | Поколение страницы приёмника +1 на чанк (скалярный путь — на элемент) |
+| | `a_kick_between_fast_chunks_commits_the_chunks_before_it` | Kick после первого чанка: статус 2, целый первый чанк, остальное не тронуто |
+| | `fast_rep_refuses_a_watched_code_page_and_a_table_frame` | Страница кода другого движка и кадр таблицы обхода: отказ до элементов |
+| Память, шина, работник | `physical_memory::tests::turbo_write_generations_rise_once_per_touched_ram_page_in_parallel_mode_only`, `bus::tests::a_set_step_write_asks_for_the_board_only_when_its_device_needs_it`, `parallel_run::tests::device_line_refresh_retries_end_when_the_call_must_end`, `…device_line_refresh_succeeds_once_a_long_holder_releases_the_source` | Поколения только в `Parallel` и только для RAM; `mmio_service_written` и ответ NVRAM; выход повтора по `call_must_end`, успех после освобождения замка с переходом к сну |
+
+Существующий `exact_boundary_batch_polls_each_single_entry_and_skips_the_final_poll`
+ставит `engine.poll_segment = 1` и проверяет прежнее поведение (опрос после
+каждой инструкции). `tso_rep_movsd_keeps_outer_fences_around_atomic_elements`
+по-прежнему видит скалярные элементы между барьерами: трасса отключает
+быстрый путь.
+
+Мутации (каждая вносилась временно и откатывалась, затем запускался тест
+группы): убран досрочный конец сегмента; следующий сегмент без учёта
+бюджета; короткий квант после одиночных; короткий квант в непоследнем
+сегменте; одиночка не переиспользуется; точный опрос запрещён на CPL3;
+любая запись в устройство завершает квант `Parallel`; любая запись
+помечает обслуживание; в сдвинутом слове потеряна верхняя часть; быстрое
+копирование над приёмником выше источника; быстрое заполнение пишет
+значение без размножения; быстрый чанк не поднимает поколение;
+поколения вне `Parallel`; нет проверки kick между чанками; повтор
+спрашивает конец до попытки; `cr8_helper` помечает сегмент; NVRAM требует
+обслуживания. Все 17 пойманы. Не пойманы две эквивалентные или
+недостижимые мутации: отказ от сравнения страницы у одиночки (страница уже
+входит в ключ `singles`) и конец сегмента по любой записи в обратном
+вызове (обращение к устройству и так выводит из сгенерированного кода, и
+квант завершает цикл).
+
+Системные проверки Windows 2p: [WINDOWS.md](WINDOWS.md#perf-exp-windows-2p-в-параллельном-режиме-2026-12-04).

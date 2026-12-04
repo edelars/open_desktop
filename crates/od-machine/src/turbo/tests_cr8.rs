@@ -701,3 +701,81 @@ fn cr8_writes_around_device_stores() {
         assert!(outcome.report.mmio_written || rflags_if);
     }
 }
+
+/// A `MOV CR8` inside a run polls the source at the boundary after it, and with a vector held
+/// back by IF = 0 the boundaries after it in the segment count as refused at the run's end
+/// (`ctx.masked`). A run that polls between segments (`run_with_boundary`, the boot processor's
+/// exact polling) counts refusals only at the boundaries its callback polls: the helper leaves
+/// `ctx.masked` at 0 there, so a long segment counts no refusal it did not poll.
+#[test]
+fn a_cr8_write_marks_the_segment_masked_only_outside_the_exact_polling() {
+    let Some(arena) = crate::turbo::test_arena() else {
+        return;
+    };
+    let mut engine = TurboEngine::new(arena).expect("turbo engine");
+    let machine = Machine::new(1);
+    let paging = crate::page_walk::Long64ProbeConfig::new(CR0, machine.cr3, CR4, machine.efer)
+        .expect("test paging configuration");
+    for exact in [false, true] {
+        let mut source = TestSource {
+            pending: Some(CLASS3),
+            acknowledged: Vec::new(),
+            line: DeviceLine::default(),
+        };
+        let mut counters = crate::irq_source::IrqCounters::default();
+        let device_accesses = std::sync::atomic::AtomicU64::new(0);
+        let mut hook = crate::irq_source::IrqBoundaryHook {
+            source: &mut source,
+            counters: &mut counters,
+            delivered_mirror: None,
+            boundary_flags: 0,
+            device_accesses: Some(&device_accesses),
+            polled: None,
+            observation_policy: crate::irq_source::IrqObservationPolicy::CacheableOnly,
+            cr8: None,
+        };
+        let cell = std::cell::Cell::new(0u8);
+        let (mut quantum_base, mut instruction_budget) = (0, 100);
+        let mut env =
+            super::scalar_helper_env(&machine, &mut quantum_base, &mut instruction_budget);
+        env.ram = machine.bus.physical_memory();
+        env.paging = paging;
+        // SAFETY (the transmute): lifetime only; the hook outlives the helper call below.
+        env.irq = Some(unsafe {
+            std::mem::transmute::<
+                &mut crate::irq_source::IrqBoundaryHook<'_>,
+                *mut crate::irq_source::IrqBoundaryHook<'static>,
+            >(&mut hook)
+        });
+        env.engine = &mut *engine;
+        engine.exact_run = exact;
+        // SAFETY: all-zero is valid for the integer and nullable raw-pointer fields of the
+        // context; the helper reads only `env`, `cr8`, `seg_start`, `run_retired` and `masked`.
+        let mut ctx: super::super::TurboCtx = unsafe { std::mem::zeroed() };
+        ctx.env = (&mut env as *mut super::super::RunEnv<'_>).cast();
+        ctx.cr8 = &cell as *const std::cell::Cell<u8> as usize;
+        ctx.seg_start = 10;
+        let mut state = machine.state.clone();
+        state.rflags &= !IF;
+        state.sti_shadow = Some(StiShadow::Clear);
+        // SAFETY: the context points at a live RunEnv whose engine, hook and CR8 cell outlive the
+        // call.
+        let deliverable = unsafe { super::super::cr8_helper(&mut ctx, &mut state, 2, 6) };
+        assert_eq!(
+            deliverable, 0,
+            "exact {exact}: IF = 0 holds the vector back"
+        );
+        assert_eq!(cell.get(), 2);
+        assert_eq!(
+            ctx.run_retired, 4,
+            "exact {exact}: the segment before the write"
+        );
+        assert_eq!(ctx.seg_start, 6);
+        assert_eq!(ctx.masked, u64::from(!exact), "exact {exact}");
+        assert_eq!(
+            counters.irq_refused_masked, 0,
+            "exact {exact}: the poll counts nothing"
+        );
+    }
+    engine.exact_run = false;
+}

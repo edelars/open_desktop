@@ -3225,6 +3225,7 @@ fn run_cpl0_set_loop_impl<
     let mut pit_written = false;
     let mut port_accessed = false;
     let mut mmio_written = false;
+    let mut mmio_service_written = false;
     // S7-32 slice T: the journal of MSR #GP(0) of absent MSRs, taken once per call (not per
     // instruction: the hot path stays as it was).
     let msr_gp_journal = bus.machine().msr_gp_journal().cloned();
@@ -3237,7 +3238,13 @@ fn run_cpl0_set_loop_impl<
             "the walker snapshot holds the CR0 of the boundary"
         );
         let stopped = exact_stop_result.take().unwrap_or_else(&mut stop) || parallel_boundary.get();
-        if stopped || (stop_after_mmio && mmio_written) {
+        // Outside the parallel mode every write to a device ends the quantum, as before.
+        let mmio_stop = if bus.machine().execution_mode() == crate::ExecutionMode::Parallel {
+            mmio_service_written
+        } else {
+            mmio_written
+        };
+        if stopped || (stop_after_mmio && mmio_stop) {
             // The turbo engine: a quantum ended by the RDTSC tick alone goes on here, after
             // the board did what it does between two such quanta.
             if stopped
@@ -3465,7 +3472,6 @@ fn run_cpl0_set_loop_impl<
                 let exact_irq_poll = hook.exact_irq_poll
                     && !known
                     && !in_shadow
-                    && !cpl3
                     && !cpuid_boundary
                     && !wants_boundary
                     && checkpoints.is_none()
@@ -3577,6 +3583,7 @@ fn run_cpl0_set_loop_impl<
                             .irq_observation_unknown_budget_one_if_clear += 1;
                     }
                 }
+                hook.engine.short_quantum = hook.short_quantum;
                 let outcome = if exact_irq_poll {
                     let mut boundary = |state: &mut LongModeState| {
                         let requested = stop();
@@ -3586,7 +3593,7 @@ fn run_cpl0_set_loop_impl<
                         if parallel_boundary.get() {
                             return crate::turbo::TurboBoundary::Stop { requested: false };
                         }
-                        if stop_after_mmio && io.mmio_written() {
+                        if stop_after_mmio && io.mmio_service_written() {
                             return crate::turbo::TurboBoundary::End;
                         }
                         // Use the same raw capability already installed in `RunEnv`; reborrowing
@@ -3619,6 +3626,7 @@ fn run_cpl0_set_loop_impl<
                     )
                 };
                 mmio_written |= io.mmio_written();
+                mmio_service_written |= io.mmio_service_written();
                 drop(io);
                 if in_shadow && outcome.retired == 1 {
                     state.sti_shadow = Some(od_isa::StiShadow::Clear);
@@ -3994,6 +4002,7 @@ fn run_cpl0_set_loop_impl<
         pit_written |= port.pit_written;
         port_accessed |= port.port_accessed;
         mmio_written |= io.mmio_written();
+        mmio_service_written |= io.mmio_service_written();
         pit_write_pending |= pit_write_ends_quantum && port.pit_written;
         if let Ok(done) = &result {
             // S7-32 slice R (`--cr0-log`): a `MOV CR0` that did not retire. Only with the journal:

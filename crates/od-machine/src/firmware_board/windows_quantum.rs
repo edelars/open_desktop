@@ -213,9 +213,13 @@ pub(crate) fn run_windows_vcpu_quantum(
         && engine
             .as_deref()
             .is_some_and(|engine| engine.memory_order() == crate::turbo::MemoryOrder::Tso);
+    // The parallel worker returns what a quantum did not use to the machine's budget.
+    let short_quantum =
+        env.bus.physical_memory().execution_mode() == crate::ExecutionMode::Parallel;
     let turbo = engine.as_deref_mut().map(|engine| crate::turbo::TurboHook {
         engine,
         exact_irq_poll,
+        short_quantum,
         native_stop,
         kick_peer,
         tick: None,
