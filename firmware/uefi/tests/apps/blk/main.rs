@@ -11,6 +11,7 @@ use od_firmware::{
     },
     bs::event::{EVT_NOTIFY_SIGNAL, EVT_TIMER, Event, TIMER_RELATIVE, TPL_CALLBACK},
     device_path::DEVICE_PATH_PROTOCOL_GUID,
+    mem::map::MemoryType,
     uefi::{
         guid::Guid,
         status::Status,
@@ -102,6 +103,7 @@ unsafe fn verify(system: *mut SystemTable) -> Option<()> {
                     return None;
                 }
                 unsafe { verify_timer(boot, block, identifier, &mut sector) }?;
+                unsafe { verify_whole_disk_read(boot, block, identifier) }?;
                 verified |= 1;
                 continue;
             }
@@ -146,6 +148,7 @@ unsafe fn verify(system: *mut SystemTable) -> Option<()> {
             }
             verified |= flag;
             unsafe { verify_io(block, disk, identifier, media.last_block, &mut sector) }?;
+            unsafe { verify_multi_page_io(boot, block, disk, identifier) }?;
             let mut line = [0u16; 39];
             let len = marker.len() - 1;
             line[..len].copy_from_slice(&part.name[..len]);
@@ -256,4 +259,140 @@ unsafe fn verify_io(
     sector[511] = 0;
     ok(unsafe { read(block, media, 2, sector.len(), sector.as_mut_ptr()) })?;
     (sector[0] == 0xa6 && sector[511] == 0x75).then_some(())
+}
+
+/// A pool buffer of `bytes` bytes, freed on drop.
+struct Pool<'a> {
+    boot: &'a BootServices,
+    bytes: *mut u8,
+    len: usize,
+}
+
+impl<'a> Pool<'a> {
+    unsafe fn new(boot: &'a BootServices, len: usize, fill: u8) -> Option<Self> {
+        let mut buffer = ptr::null_mut::<c_void>();
+        ok(unsafe { (boot.allocate_pool)(MemoryType::LOADER_DATA, len, &mut buffer) })?;
+        let pool = Self {
+            boot,
+            bytes: buffer.cast(),
+            len,
+        };
+        set(pool.slice(), fill);
+        Some(pool)
+    }
+
+    #[allow(clippy::mut_from_ref)]
+    fn slice(&self) -> &mut [u8] {
+        // SAFETY: a live pool allocation of `len` bytes owned by this value.
+        unsafe { slice::from_raw_parts_mut(self.bytes, self.len) }
+    }
+}
+
+impl Drop for Pool<'_> {
+    fn drop(&mut self) {
+        let _ = unsafe { (self.boot.free_pool)(self.bytes.cast()) };
+    }
+}
+
+/// The whole namespace (256 sectors, 128 KiB: the largest transfer of one command, PRP2 a list
+/// of 31 pages) read at once equals the namespace read one page (eight sectors) at a time.
+#[inline(never)]
+unsafe fn verify_whole_disk_read(
+    boot: &BootServices,
+    block: *mut BlockIo,
+    media: u32,
+) -> Option<()> {
+    const BYTES: usize = 256 * 512;
+    let read = unsafe { (*block).read_blocks };
+    let whole = unsafe { Pool::new(boot, BYTES, 0xa5) }?;
+    let paged = unsafe { Pool::new(boot, BYTES, 0x5a) }?;
+    ok(unsafe { read(block, media, 0, BYTES, whole.bytes) })?;
+    for lba in (0..256u64).step_by(8) {
+        let at = unsafe { paged.bytes.add(lba as usize * 512) };
+        ok(unsafe { read(block, media, lba, 4096, at) })?;
+    }
+    (whole.slice()[510..512] == [0x55, 0xaa] && same(whole.slice(), paged.slice())).then_some(())
+}
+
+// The checks of multi-page transfers stay out of line (`#[inline(never)]`): inlined into `main`
+// they spill its `verified` flags, and the `OR m32, imm8` that updates a spilled flag is outside
+// the CPU profile of a firmware application (`Unsupported { opcode: 131 }`).
+//
+// The bulk helpers below stay byte loops: `fill`, `copy_from_slice` and slice equality on these
+// lengths become calls of the compiler's `memset`/`memcpy`/`bcmp`, whose x86-64 forms use
+// `REP STOS`/`REP MOVS`; the CPU profile of a firmware application does not execute them
+// (`Unsupported { opcode: 171 }`). Volatile accesses keep the loops from being turned back into
+// those calls.
+
+fn set(buffer: &mut [u8], value: u8) {
+    for byte in buffer {
+        // SAFETY: a valid exclusive reference.
+        unsafe { ptr::write_volatile(byte, value) };
+    }
+}
+
+fn copy(target: &mut [u8], source: &[u8]) {
+    for (to, from) in target.iter_mut().zip(source) {
+        // SAFETY: valid references.
+        unsafe { ptr::write_volatile(to, ptr::read_volatile(from)) };
+    }
+}
+
+fn same(left: &[u8], right: &[u8]) -> bool {
+    left.len() == right.len()
+        && left.iter().zip(right).all(|(a, b)| {
+            // SAFETY: valid references.
+            unsafe { ptr::read_volatile(a) == ptr::read_volatile(b) }
+        })
+}
+
+fn pattern(buffer: &mut [u8], seed: u8) {
+    for (index, byte) in buffer.iter_mut().enumerate() {
+        *byte = (index as u8).wrapping_mul(31) ^ (index >> 8) as u8 ^ seed;
+    }
+}
+
+/// Transfers of more than one page through real DMA, compared with a model of sectors 4..28:
+/// a 12 KiB write and read (PRP2 a list), a 6 KiB write (PRP2 the second page), an unaligned
+/// Disk I/O write of 9000 bytes (a partial head and tail sector read first, 16 whole sectors
+/// between them) and an unaligned Disk I/O read across all of it.
+#[inline(never)]
+unsafe fn verify_multi_page_io(
+    boot: &BootServices,
+    block: *mut BlockIo,
+    disk: *mut DiskIo,
+    media: u32,
+) -> Option<()> {
+    const FIRST: u64 = 4;
+    const BYTES: usize = 24 * 512;
+    let read = unsafe { (*block).read_blocks };
+    let write = unsafe { (*block).write_blocks };
+    let read_disk = unsafe { (*disk).read_disk };
+    let write_disk = unsafe { (*disk).write_disk };
+    let model = unsafe { Pool::new(boot, BYTES, 0) }?;
+    let source = unsafe { Pool::new(boot, BYTES, 0) }?;
+    let back = unsafe { Pool::new(boot, BYTES, 0) }?;
+    let check = |back: &Pool, model: &Pool| -> Option<()> {
+        set(back.slice(), 0xff);
+        ok(unsafe { read(block, media, FIRST, BYTES, back.bytes) })?;
+        same(back.slice(), model.slice()).then_some(())
+    };
+    pattern(model.slice(), 0x11);
+    ok(unsafe { write(block, media, FIRST, BYTES, model.bytes) })?;
+    check(&back, &model)?;
+    pattern(&mut source.slice()[..12 * 512], 0x22);
+    ok(unsafe { write(block, media, FIRST + 1, 12 * 512, source.bytes) })?;
+    copy(
+        &mut model.slice()[512..13 * 512],
+        &source.slice()[..12 * 512],
+    );
+    check(&back, &model)?;
+    let offset = FIRST * 512 + 100;
+    pattern(&mut source.slice()[..9000], 0x33);
+    ok(unsafe { write_disk(disk, media, offset, 9000, source.bytes) })?;
+    copy(&mut model.slice()[100..9100], &source.slice()[..9000]);
+    check(&back, &model)?;
+    set(back.slice(), 0xff);
+    ok(unsafe { read_disk(disk, media, FIRST * 512 + 3, BYTES - 7, back.bytes) })?;
+    same(&back.slice()[..BYTES - 7], &model.slice()[3..BYTES - 4]).then_some(())
 }

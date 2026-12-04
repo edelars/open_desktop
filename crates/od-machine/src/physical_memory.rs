@@ -335,6 +335,57 @@ struct Region {
     code_watch: Vec<std::sync::atomic::AtomicU8>,
 }
 
+/// The granule of `PhysicalMemory::decode_hint`.
+const DECODE_HINT_SHIFT: u32 = 21;
+/// Addresses at and above this limit always take the search.
+const DECODE_HINT_LIMIT: u64 = 1 << 36;
+
+/// The hint table of `decode_order` (see `PhysicalMemory::decode_hint`).
+fn build_decode_hint(decode_order: &[DecodeEntry]) -> Box<[u8]> {
+    const CONFLICT: u8 = u8::MAX;
+    let granule = 1u128 << DECODE_HINT_SHIFT;
+    let limit = u128::from(DECODE_HINT_LIMIT);
+    let top = decode_order
+        .iter()
+        .filter(|entry| entry.enabled)
+        .map(|entry| (u128::from(entry.start) + u128::from(entry.len)).min(limit))
+        .max()
+        .unwrap_or(0);
+    let granules = (top.div_ceil(granule)) as usize;
+    let mut hint = vec![0u8; granules];
+    if decode_order.len() >= usize::from(CONFLICT) {
+        return hint.into_boxed_slice();
+    }
+    for (index, entry) in decode_order.iter().enumerate() {
+        if !entry.enabled || entry.len == 0 {
+            continue;
+        }
+        let start = u128::from(entry.start);
+        let end = (start + u128::from(entry.len)).min(limit);
+        if start >= end {
+            continue;
+        }
+        let first = (start / granule) as usize;
+        let last = ((end - 1) / granule) as usize;
+        for at in first..=last {
+            let low = at as u128 * granule;
+            let whole = start <= low && low + granule <= end;
+            hint[at] = if whole && hint[at] == 0 {
+                index as u8 + 1
+            } else {
+                // Shared with another enabled entry, or covered in part: the search decides.
+                CONFLICT
+            };
+        }
+    }
+    for cell in &mut hint {
+        if *cell == CONFLICT {
+            *cell = 0;
+        }
+    }
+    hint.into_boxed_slice()
+}
+
 #[derive(Clone, Copy)]
 struct DecodeEntry {
     start: u64,
@@ -430,6 +481,10 @@ pub struct PhysicalMemory {
     /// GPA-ordered decode entries; BAR relocation updates this compact index without moving
     /// backing storage or invalidating cached `RamFrame` identities.
     decode_order: Vec<DecodeEntry>,
+    /// Per 2 MiB granule of guest physical addresses below [`DECODE_HINT_LIMIT`]: 1 + the index
+    /// in `decode_order` of the enabled entry that covers the whole granule alone, 0 when the
+    /// granule needs the search of `locate_index_search`. Rebuilt with `decode_order`.
+    decode_hint: Box<[u8]>,
     physical_address_width: u8,
     /// S6-32: the machine's execution mode. It chooses the host memory order of ordinary scalar
     /// accesses and of bulk copies, and the host fence of the guest fences. Set once, before the memory is shared (`&mut self`), so
@@ -585,9 +640,11 @@ impl PhysicalMemory {
             })
             .collect::<Vec<_>>();
         decode_order.sort_unstable_by_key(|entry| entry.start);
+        let decode_hint = build_decode_hint(&decode_order);
         Ok(Self {
             regions,
             decode_order,
+            decode_hint,
             physical_address_width: map.physical_address_width,
             mode: ExecutionMode::default(),
             code_watch_journals: std::array::from_fn(|_| CodeWatchJournal::new()),
@@ -1666,8 +1723,10 @@ impl PhysicalMemory {
     }
 
     /// Replaces GPA decodes while retaining each region's backing slot. Callers validate the
-    /// complete map before invoking this under exclusive board ownership. No allocation occurs
-    /// here, so several regions can be changed as one execution-boundary transaction.
+    /// complete map before invoking this under exclusive board ownership. Nothing is allocated
+    /// while the entries change, so several regions can be changed as one execution-boundary
+    /// transaction; the hint table of [`Self::locate_index`] is rebuilt (allocated) once the
+    /// whole update is in place.
     pub(crate) fn replace_region_decodes(&mut self, updates: &[(usize, GuestPhysicalRange, bool)]) {
         for &(slot, range, enabled) in updates {
             self.regions[slot].spec.range = range;
@@ -1681,9 +1740,38 @@ impl PhysicalMemory {
             entry.enabled = enabled;
         }
         self.decode_order.sort_unstable_by_key(|entry| entry.start);
+        self.decode_hint = build_decode_hint(&self.decode_order);
     }
 
+    /// The backing slot and the offset in it of `[address, address + len)`. The hint table
+    /// answers an access inside a granule one enabled entry covers alone: the search would stop
+    /// at the same entry (no other enabled entry starts or ends inside the granule) and accept
+    /// the access under the same fit test.
+    #[inline]
     fn locate_index(
+        &self,
+        address: GuestPhysicalAddress,
+        len: u64,
+    ) -> Result<(usize, usize), MemoryAccessError> {
+        if let Some(&hint) = self
+            .decode_hint
+            .get((address.0 >> DECODE_HINT_SHIFT) as usize)
+            && hint != 0
+        {
+            let entry = &self.decode_order[usize::from(hint) - 1];
+            let offset = address.0 - entry.start;
+            if len <= entry.len - offset {
+                debug_assert_eq!(
+                    self.locate_index_search(address, len).ok(),
+                    Some((entry.slot, offset as usize))
+                );
+                return Ok((entry.slot, offset as usize));
+            }
+        }
+        self.locate_index_search(address, len)
+    }
+
+    fn locate_index_search(
         &self,
         address: GuestPhysicalAddress,
         len: u64,
@@ -4042,5 +4130,116 @@ mod tests {
                 "{mode:?}: no generation changed"
             );
         }
+    }
+
+    /// The hint table of `locate_index` gives the slot, the offset and the error of the search
+    /// for accesses at and around every region boundary and every 2 MiB granule boundary: regions
+    /// that cover whole granules, share one, start or end inside one, a gap, a region above
+    /// 4 GiB, addresses beyond the table; then after a region moved and one was disabled. The
+    /// granules the hint answers are checked too, so the comparison exercises it.
+    #[test]
+    fn the_decode_hint_answers_every_boundary_like_the_search() {
+        const GRANULE: u64 = 1 << DECODE_HINT_SHIFT;
+        let specs = [
+            // Granules 0 and 1 whole, granule 2 in part.
+            (0, 0x0050_0000, MemoryRegionKind::Ram),
+            // Granule 2 is shared by the end of the RAM and two device pages with a gap.
+            (0x0050_0000, 0x1000, MemoryRegionKind::Mmio),
+            (0x0050_2000, 0x1000, MemoryRegionKind::Mmio),
+            // Granules 4 and 5 whole.
+            (0x0080_0000, 2 * GRANULE, MemoryRegionKind::Mmio),
+            // Granules 6 and 7, each in part.
+            (0x00C0_1000, GRANULE, MemoryRegionKind::Rom),
+            (0xFEC0_0000, 0x1000, MemoryRegionKind::Mmio),
+            // A whole granule above 4 GiB.
+            (0x1_0000_0000, GRANULE, MemoryRegionKind::Mmio),
+        ];
+        let regions = specs
+            .iter()
+            .map(|&(start, len, kind)| MemoryRegionSpec::new(range(start, len), kind))
+            .collect();
+        let mut memory = PhysicalMemory::new(
+            &MachineMemoryMap::new(36, regions).unwrap(),
+            RamLimits::new(0x0100_0000),
+        )
+        .unwrap();
+        let compare = |memory: &PhysicalMemory, extra: &[u64]| {
+            let mut points: Vec<u64> = memory
+                .decode_order
+                .iter()
+                .flat_map(|entry| [entry.start, entry.start.wrapping_add(entry.len)])
+                .chain((0..=0x10).map(|granule| granule * GRANULE))
+                .chain([0x1_0000_0000 + GRANULE, DECODE_HINT_LIMIT, u64::MAX - 7])
+                .chain(extra.iter().copied())
+                .collect();
+            points.sort_unstable();
+            points.dedup();
+            let mut hinted = 0;
+            for point in points {
+                for delta in -9i64..=9 {
+                    let address = GuestPhysicalAddress::new(point.wrapping_add_signed(delta));
+                    for len in [0, 1, 2, 4, 8, 9, 0x1000, GRANULE, GRANULE + 1] {
+                        assert_eq!(
+                            memory.locate_index(address, len),
+                            memory.locate_index_search(address, len),
+                            "{:#x} + {len:#x}",
+                            address.get()
+                        );
+                        hinted += usize::from(
+                            memory
+                                .decode_hint
+                                .get((address.get() >> DECODE_HINT_SHIFT) as usize)
+                                .is_some_and(|&hint| hint != 0),
+                        );
+                    }
+                }
+            }
+            assert!(hinted > 0, "no access went through the hint");
+        };
+        let hint = |memory: &PhysicalMemory, address: u64| {
+            memory
+                .decode_hint
+                .get((address >> DECODE_HINT_SHIFT) as usize)
+                .copied()
+                .unwrap_or(0)
+        };
+        compare(&memory, &[]);
+        for whole in [0, GRANULE, 0x0080_0000, 0x00A0_0000, 0x1_0000_0000] {
+            assert_ne!(hint(&memory, whole), 0, "granule at {whole:#x}");
+        }
+        for shared_or_partial in [
+            0x0040_0000,
+            0x0060_0000,
+            0x00C0_0000,
+            0x00E0_0000,
+            0xFEC0_0000,
+        ] {
+            assert_eq!(
+                hint(&memory, shared_or_partial),
+                0,
+                "{shared_or_partial:#x}"
+            );
+        }
+        // The two-granule device window moves; the region above 4 GiB is disabled.
+        let window = memory
+            .region_slot(range(0x0080_0000, 2 * GRANULE), MemoryRegionKind::Mmio)
+            .unwrap();
+        let high = memory
+            .region_slot(range(0x1_0000_0000, GRANULE), MemoryRegionKind::Mmio)
+            .unwrap();
+        memory.replace_region_decodes(&[
+            (window, range(0x0200_0000, 2 * GRANULE), true),
+            (high, range(0x1_0000_0000, GRANULE), false),
+        ]);
+        compare(&memory, &[0x0080_0000, 0x00C0_0000, 0x0240_0000]);
+        assert_eq!(hint(&memory, 0x0080_0000), 0);
+        assert_eq!(hint(&memory, 0x1_0000_0000), 0);
+        assert_ne!(hint(&memory, 0x0200_0000), 0);
+        assert_eq!(
+            memory.locate_index(GuestPhysicalAddress::new(0x0080_0000), 4),
+            Err(MemoryAccessError::Unmapped(GuestPhysicalAddress::new(
+                0x0080_0000
+            )))
+        );
     }
 }

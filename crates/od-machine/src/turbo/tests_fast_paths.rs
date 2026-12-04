@@ -1,0 +1,1049 @@
+//! The differential and white-box tests of the engine's fast paths of branch `perf-exp`:
+//! block chaining inside a code page (`chain_sites`, `link_sites`, `resolve_links`), the first-way
+//! lookup probe of the jump sites (`jit::Ctx::lookup_jump`), the shift-by-CL form with dead flags
+//! (`jit::shift_by_cl_wide`), the reverse index of the write TLBs (`wtlb_pages`), the shadows of
+//! upper table frames (`upper_shadow`) and the device translation cache (`mtlb`). Every program
+//! runs through the general step and through the engine and is compared as [`difference`]
+//! compares it (state, RAM with the accessed and dirty bits, the device's log, interrupts); the
+//! white-box checks then look at the engine to show that the fast path under test was taken.
+//! A child module of the differential tests: it uses their machine, cases and encoder as they are.
+
+use super::*;
+use std::collections::HashSet;
+
+/// `JMP rel32` from `asm`'s position to `target`.
+fn jmp32(asm: &mut Asm, target: u64) {
+    let end = asm.pc() + 5;
+    asm.raw(&[0xE9]);
+    asm.raw(&(target.wrapping_sub(end) as i32).to_le_bytes());
+}
+
+/// `Jcc rel32` (`0F 8x`) from `asm`'s position to `target`.
+fn jcc32(asm: &mut Asm, condition: u8, target: u64) {
+    let end = asm.pc() + 6;
+    asm.raw(&[0x0F, 0x80 | condition]);
+    asm.raw(&(target.wrapping_sub(end) as i32).to_le_bytes());
+}
+
+const JZ: u8 = 0x4;
+const JNZ: u8 = 0x5;
+
+/// `DEC ECX`.
+fn dec_ecx(asm: &mut Asm) {
+    asm.op(&[], 4, &[0xFF], 1, Rm::R(RCX), &[]);
+}
+
+/// `MOV CR3, RAX` after `MOV RAX, root`.
+fn switch_space(asm: &mut Asm, root: u64) {
+    asm.mov_imm(RAX, root);
+    asm.raw(&[0x0F, 0x22, 0xD8]);
+}
+
+/// The branches of the engine's generated code that go straight to the entry of a translated
+/// block: the link sites patched by `patch_link` (the code of a block reaches another block
+/// otherwise only through the lookup stub or the inline probe's indirect branch).
+fn linked_branches(engine: &TurboEngine) -> usize {
+    let entries: HashSet<usize> = engine.blocks.values().map(|info| info.code).collect();
+    let start = engine.arena.base + engine.stubs_end;
+    let end = engine.arena.base + engine.arena.used;
+    (start..end)
+        .step_by(4)
+        .filter(|&at| {
+            // SAFETY: initialized words of the engine's executable mapping.
+            let word = unsafe { (at as *const u32).read() };
+            if word >> 26 != 0b000101 {
+                return false;
+            }
+            let offset = (((word & 0x03FF_FFFF) << 6) as i32 >> 6) as isize * 4;
+            entries.contains(&((at as isize + offset) as usize))
+        })
+        .count()
+}
+
+/// Whether the generated code after the stubs contains `BR X11` (the indirect branch of the
+/// inline first-way probe; the lookup stub has its own, before `stubs_end`).
+fn has_inline_probe(engine: &TurboEngine) -> bool {
+    const BR_X11: u32 = 0xD61F_0160;
+    let start = engine.arena.base + engine.stubs_end;
+    let end = engine.arena.base + engine.arena.used;
+    (start..end).step_by(4).any(|at| {
+        // SAFETY: as above.
+        let word = unsafe { (at as *const u32).read() };
+        word == BR_X11
+    })
+}
+
+// ---- 1. block chaining -----------------------------------------------------------------------
+
+/// The blocks of one code page that jump to each other: a counted loop whose body branches
+/// forward (JZ, JMP) and back (JNZ) to blocks of the same page, `L0..L4` at fixed offsets.
+fn linked_loop(iterations: u32) -> Vec<(u64, Vec<u8>)> {
+    let (l0, l1, l2, l3, l4) = (CODE, CODE + 0x100, CODE + 0x200, CODE + 0x300, CODE + 0x400);
+    let mut blocks = Vec::new();
+    let mut asm = Asm::new(l0);
+    asm.mov_imm32(RCX, iterations);
+    jmp32(&mut asm, l1);
+    blocks.push((l0, asm.bytes));
+    let mut asm = Asm::new(l1);
+    asm.op(&[], 8, &[0x01], RDX, Rm::R(RAX), &[]); // add rax, rdx
+    asm.raw(&[0xF6, 0xC1, 0x01]); // test cl, 1
+    jcc32(&mut asm, JZ, l3);
+    jmp32(&mut asm, l2);
+    blocks.push((l1, asm.bytes));
+    let mut asm = Asm::new(l2);
+    asm.bump(RSI);
+    jmp32(&mut asm, l4);
+    blocks.push((l2, asm.bytes));
+    let mut asm = Asm::new(l3);
+    asm.bump(RDI);
+    jmp32(&mut asm, l4);
+    blocks.push((l3, asm.bytes));
+    let mut asm = Asm::new(l4);
+    dec_ecx(&mut asm);
+    jcc32(&mut asm, JNZ, l1);
+    asm.hlt();
+    blocks.push((l4, asm.bytes));
+    blocks
+}
+
+/// The jumps between the blocks of one page become direct branches (white box), and the
+/// linked loop matches the general step for every budget: a run stops at the budget on any
+/// block of the chain and retires exactly what the general step retires, and runs resumed call
+/// after call over small budgets reach the same end.
+#[test]
+fn linked_blocks_of_one_page_match_the_general_step_with_every_budget() {
+    let blocks = linked_loop(6);
+    let prepare = |machine: &mut Machine| {
+        for (address, bytes) in &blocks {
+            machine.code(*address, bytes);
+        }
+        randomize(machine, &mut Rng::new(0xC4A1));
+    };
+    let mut machine = Machine::new(1);
+    prepare(&mut machine);
+    let mut engine = Engine::take(&machine);
+    let report = run_turbo(&mut machine, engine.get(), 10_000);
+    assert_eq!(format!("{:?}", report.exit), "Run(Halted)");
+    assert!(
+        linked_branches(engine.get()) >= 4,
+        "the jumps of the loop were linked ({} direct branches)",
+        linked_branches(engine.get())
+    );
+    let whole = Case::new("linked loop", 1, &prepare).check();
+    assert_eq!(whole.report.exit, "Run(Halted)");
+    assert_generated(&whole, "linked loop");
+    for budget in 1..=whole.retired {
+        Case::new(format!("linked loop, budget {budget}"), 1, &prepare)
+            .budget(budget)
+            .check_both_orders();
+    }
+    let resume = |_: &mut Machine, _: usize| {};
+    for budget in [1, 2, 3, 5, 7] {
+        let outcome = Case::new(format!("linked loop, resumed by {budget}"), 1, &prepare)
+            .budget(budget)
+            .calls(whole.retired as usize / budget as usize + 2)
+            .between(&resume)
+            .check();
+        assert_eq!(
+            outcome.state.activity,
+            Some(CpuActivity::Halted),
+            "budget {budget}"
+        );
+    }
+}
+
+/// A store into a device register raises an interrupt (IF = 1) in the middle of a linked loop:
+/// it is delivered at the boundary after the store, with every budget, as by the general step.
+#[test]
+fn an_interrupt_raised_inside_a_linked_loop_is_delivered_at_the_next_boundary() {
+    let mut blocks = linked_loop(6);
+    // L4 becomes: cmp ecx, 3; jne +8; mov byte [r13 + 0xFF0], 0x30; dec ecx; jnz L1; hlt.
+    let l4 = CODE + 0x400;
+    let mut asm = Asm::new(l4);
+    asm.raw(&[0x83, 0xF9, 0x03]);
+    asm.raw(&[0x75, 0x08]);
+    asm.raw(&[0x41, 0xC6, 0x85, 0xF0, 0x0F, 0x00, 0x00, 0x30]);
+    dec_ecx(&mut asm);
+    jcc32(&mut asm, JNZ, CODE + 0x100);
+    asm.hlt();
+    blocks[4] = (l4, asm.bytes);
+    let prepare = |machine: &mut Machine| {
+        for (address, bytes) in &blocks {
+            machine.code(*address, bytes);
+        }
+        randomize(machine, &mut Rng::new(0x1A7));
+        machine.state.gpr[usize::from(R13)] = MMIO_LINEAR;
+        machine.idt();
+        machine.state.rflags |= IF;
+        machine.mmio.lock().unwrap().bytes[LINE_REGISTER] = 0;
+        if let Some(irq) = machine.irq.as_mut() {
+            irq.source.line = DeviceLine(Some(Arc::clone(&machine.mmio)));
+        }
+    };
+    let whole = Case::new("interrupt in a linked loop", 1, &prepare).check();
+    assert_eq!(whole.acknowledged, [0x30]);
+    assert_generated(&whole, "interrupt in a linked loop");
+    for budget in 1..=whole.retired {
+        Case::new(
+            format!("interrupt in a linked loop, budget {budget}"),
+            1,
+            &prepare,
+        )
+        .budget(budget)
+        .check();
+    }
+}
+
+/// Between two runs a block of the linked loop is rewritten (a logged write, as DMA): the
+/// second run executes the new instruction, in both memory orders, although the other blocks
+/// of the page held direct branches to the old code.
+#[test]
+fn a_rewritten_block_of_a_linked_page_is_seen_through_the_links() {
+    let blocks = linked_loop(5);
+    let prepare = |machine: &mut Machine| {
+        for (address, bytes) in &blocks {
+            machine.code(*address, bytes);
+        }
+        randomize(machine, &mut Rng::new(0x5E1F));
+    };
+    let rewrite = |machine: &mut Machine, _: usize| {
+        // L3: lea rdi, [rdi + 1] becomes lea r11, [r11 + 1] (same length).
+        put(&machine.bus, CODE + 0x300, &filler(R11));
+        machine.state.rip = CODE;
+        machine.state.activity = Some(CpuActivity::Running);
+    };
+    let (relaxed, tso) = Case::new("rewritten linked block", 1, &prepare)
+        .between(&rewrite)
+        .calls(2)
+        .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        assert_eq!(outcome.report.exit, "Run(Halted)");
+        assert!(outcome.stats.code_invalidations > 0, "{:?}", outcome.stats);
+    }
+}
+
+/// A block stores a new leaf entry for its own code page (through the linear window onto the
+/// leaf table) and then jumps to a block of the same linear page that its code holds a direct
+/// branch to: the jump must reach the code of the new frame, as the general step does. The
+/// first run translates and links both blocks over the old frame (the entry is rewritten with
+/// its old frame); the second run remaps.
+#[test]
+fn a_remap_of_the_code_page_inside_a_linked_run_reaches_the_new_frame() {
+    let page = CODE + 0x3000;
+    let frame = ALT + 0x5000;
+    let mut first = Asm::new(page);
+    first.op(&[], 8, &[0x89], RDX, Rm::M(RSI, 0), &[]); // mov [rsi], rdx
+    jmp32(&mut first, page + 0x100);
+    let target = |value: u32| {
+        let mut asm = Asm::new(0);
+        asm.mov_imm32(RAX, value);
+        asm.hlt();
+        asm.bytes
+    };
+    let prepare = |machine: &mut Machine| {
+        machine.code(page, &first.bytes);
+        machine.code(page + 0x100, &target(1));
+        // The new frame has the same first block (execution goes on in it after the store).
+        put(&machine.bus, frame, &first.bytes);
+        put(&machine.bus, frame + 0x100, &target(2));
+        machine.state.rip = page;
+        machine.state.gpr[usize::from(RSI)] = PT_WINDOW + (page >> 12) * 8;
+        machine.state.gpr[usize::from(RDX)] = page | P | RW;
+    };
+    let remap = |machine: &mut Machine, _: usize| {
+        machine.state.rip = page;
+        machine.state.gpr[usize::from(RAX)] = 0;
+        machine.state.gpr[usize::from(RDX)] = frame | P | RW;
+        machine.state.activity = Some(CpuActivity::Running);
+    };
+    let mut machine = Machine::new(1);
+    prepare(&mut machine);
+    let mut engine = Engine::take(&machine);
+    run_turbo(&mut machine, engine.get(), 1_000);
+    assert!(linked_branches(engine.get()) >= 1, "the jump was linked");
+    let (relaxed, tso) = Case::new("remap inside a linked run", 1, &prepare)
+        .between(&remap)
+        .calls(2)
+        .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        assert_eq!(outcome.state.gpr[usize::from(RAX)], 2);
+    }
+}
+
+// ---- 5. the first-way probe of the jump sites ------------------------------------------------
+
+/// Three targets of one lookup set (two ways) reached by `JMP R8` from a hub, in a pattern that
+/// keeps evicting one of them: hits of the inline probe on the first way, misses that go to the
+/// stub (second way, or an exit to translate again); between two runs one target is rewritten,
+/// and the probe must not reach its old code. Both memory orders; the inline probe exists only
+/// in the relaxed code (Tso jumps to the stub, whose stop check stays in the way).
+#[test]
+fn indirect_jumps_probe_the_first_way_and_fall_back_to_the_stub() {
+    let hub = CODE;
+    let targets = [CODE + 0x100, CODE + 0x2102, CODE + 0x4104];
+    let hash = |rip: u64| (rip ^ (rip >> 12)) as usize & (super::super::LOOKUP_SIZE - 1);
+    assert!(
+        targets
+            .iter()
+            .all(|&target| hash(target) == hash(targets[0]))
+    );
+    let mut asm = Asm::new(hub);
+    dec_ecx(&mut asm);
+    let done = hub + 0x40;
+    jcc32(&mut asm, JZ, done);
+    asm.op(&[], 8, &[0x8B], R8, Rm::Sib(RBX, RCX, 3, 0), &[]); // mov r8, [rbx + rcx * 8]
+    asm.raw(&[0x41, 0xFF, 0xE0]); // jmp r8
+    let hub_bytes = asm.bytes;
+    let target = |address: u64, increment: u8| {
+        let mut asm = Asm::new(address);
+        asm.raw(&[0x83, 0xC0, increment]); // add eax, imm8
+        jmp32(&mut asm, hub);
+        asm.bytes
+    };
+    const JUMPS: u64 = 40;
+    let prepare = |machine: &mut Machine| {
+        machine.code(hub, &hub_bytes);
+        machine.code(done, &[0xF4]);
+        for (index, &address) in targets.iter().enumerate() {
+            machine.code(address, &target(address, 1 << index));
+        }
+        for slot in 0..JUMPS {
+            let pick = [0usize, 1, 0, 2, 1, 2, 2, 0][slot as usize % 8];
+            put_qword(&machine.bus, DATA_PTR + slot * 8, targets[pick]);
+        }
+        machine.state.gpr[usize::from(RCX)] = JUMPS;
+        machine.state.gpr[usize::from(RAX)] = 0;
+    };
+    let rewrite = |machine: &mut Machine, _: usize| {
+        put(&machine.bus, targets[0], &target(targets[0], 0x40));
+        machine.state.rip = hub;
+        machine.state.gpr[usize::from(RCX)] = JUMPS;
+        machine.state.activity = Some(CpuActivity::Running);
+    };
+    let (relaxed, tso) = Case::new("indirect jumps over one lookup set", 1, &prepare)
+        .between(&rewrite)
+        .calls(2)
+        .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        assert_eq!(outcome.report.exit, "Run(Halted)");
+        // A third target of the set keeps evicting another: misses reach the stub's exit.
+        assert!(outcome.stats.lookups > 6, "{:?}", outcome.stats);
+    }
+    for (order, inline) in [
+        (super::super::MemoryOrder::Relaxed, true),
+        (super::super::MemoryOrder::Tso, false),
+    ] {
+        let mut machine = Machine::new(1);
+        prepare(&mut machine);
+        let mut engine = Engine::fresh(&machine, order);
+        run_turbo(&mut machine, engine.get(), 1_000);
+        assert_eq!(has_inline_probe(engine.get()), inline, "{order:?}");
+    }
+    // Between the runs the page of the second target is mapped to another frame whose code at
+    // the same offset adds another value: the lookup entries of the old translation are dropped
+    // through the leaf index, and neither the probe nor the stub reaches the old code.
+    let frame = ALT + 0x5000;
+    let remap = |machine: &mut Machine, _: usize| {
+        let page = targets[1] & !0xFFF;
+        put(
+            &machine.bus,
+            frame + (targets[1] & 0xFFF),
+            &target(targets[1], 0x20),
+        );
+        put_qword(&machine.bus, PT_A + (page >> 12) * 8, frame | P | RW);
+        machine.state.rip = hub;
+        machine.state.gpr[usize::from(RCX)] = JUMPS;
+        machine.state.activity = Some(CpuActivity::Running);
+    };
+    let (relaxed, tso) = Case::new("indirect jumps, target page remapped", 1, &prepare)
+        .between(&remap)
+        .calls(2)
+        .check_both_orders();
+    for outcome in [&relaxed, &tso] {
+        assert_eq!(outcome.report.exit, "Run(Halted)");
+        assert!(outcome.stats.leaf_drops > 0, "{:?}", outcome.stats);
+    }
+}
+
+// ---- 6. shifts by CL -------------------------------------------------------------------------
+
+/// The masked counts the shift tests use: 0, 1, both sides of every width and of the 5-bit and
+/// 6-bit masks, and large counts.
+const SHIFT_COUNTS: [u8; 16] = [0, 1, 2, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100, 255];
+
+/// `SHL/SHR/SAR dst, CL` of `size` bytes (`D2`/`D3` with the extension of `kind`).
+fn shift_by_cl(asm: &mut Asm, size: u8, extension: u8, dst: u8) {
+    asm.op(&[], size, &[wide(0xD2, size)], extension, Rm::R(dst), &[]);
+}
+
+/// Shifts by CL of every kind (SHL, SHR, SAR), width and count, on a register and on RCX
+/// itself, match the general step: when no flag they write is read and every flag's definedness
+/// is overwritten before any exit (an `ADD` after each shift: the short form of the dword and
+/// qword ones), and when the flags are live at the end of the block or read by `SETcc` of the
+/// flags every nonzero count defines.
+#[test]
+fn shifts_by_cl_match_the_general_step_with_dead_and_live_flags() {
+    for (name, extension) in [("shl", 4u8), ("shr", 5), ("sar", 7)] {
+        for size in [1u8, 2, 4, 8] {
+            for dst in [RAX, RCX] {
+                let mut rng = Rng::new(u64::from(extension) << 8 | u64::from(size));
+                // Dead flags: every count in one block, each result summed into R10 by ADD.
+                let mut asm = Asm::new(CODE);
+                for count in SHIFT_COUNTS {
+                    if dst == RCX {
+                        asm.mov_imm(RCX, rng.value() & !0xFF | u64::from(count));
+                    } else {
+                        asm.mov_imm32(RCX, u32::from(count));
+                        asm.mov_imm(dst, rng.value());
+                    }
+                    shift_by_cl(&mut asm, size, extension, dst);
+                    asm.op(&[], 8, &[0x01], dst, Rm::R(R10), &[]); // add r10, dst
+                }
+                asm.hlt();
+                let program = asm.bytes;
+                let prepare = |machine: &mut Machine| {
+                    machine.code(CODE, &program);
+                    randomize(machine, &mut Rng::new(u64::from(size) * 3 + 1));
+                };
+                let label = format!("{name} {size} dst {dst}, dead flags");
+                let outcome = Case::new(label.clone(), 1, &prepare)
+                    .program(&program)
+                    .check();
+                assert_generated(&outcome, &label);
+                // Live flags: one shift per program, at the end of the block or before SETcc.
+                for count in SHIFT_COUNTS {
+                    for setcc in [false, true] {
+                        let mut asm = Asm::new(CODE);
+                        asm.mov_imm(RCX, rng.value() & !0xFF | u64::from(count));
+                        if dst != RCX {
+                            asm.mov_imm(dst, rng.value());
+                        }
+                        shift_by_cl(&mut asm, size, extension, dst);
+                        if setcc && count & if size == 8 { 0x3F } else { 0x1F } != 0 {
+                            asm.raw(&[0x41, 0x0F, 0x94, 0xC3]); // setz r11b
+                            asm.raw(&[0x41, 0x0F, 0x98, 0xC1]); // sets r9b
+                            asm.raw(&[0x41, 0x0F, 0x9A, 0xC0]); // setp r8b
+                        }
+                        asm.hlt();
+                        let program = asm.bytes;
+                        let prepare = |machine: &mut Machine| {
+                            machine.code(CODE, &program);
+                            randomize(machine, &mut Rng::new(u64::from(count) + 7));
+                        };
+                        Case::new(
+                            format!("{name} {size} dst {dst} count {count}, live flags {setcc}"),
+                            1,
+                            &prepare,
+                        )
+                        .program(&program)
+                        .check();
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- 3. the reverse index of the write TLBs --------------------------------------------------
+
+/// No write TLB entry of any context holds the frame of a table the engine watches (a write
+/// through it would not reach the log of `PhysicalMemory`).
+fn assert_no_write_entry_on_a_table(engine: &TurboEngine) {
+    let slots = engine.slots.iter().map(|slot| &slot.wtlb[..]);
+    for (context, wtlb) in std::iter::once(&engine.wtlb[..]).chain(slots).enumerate() {
+        for entry in wtlb.iter().filter(|entry| entry.tag != u64::MAX) {
+            let frame = entry.frame & !super::super::SEEN;
+            assert!(
+                !engine.pt_frames.contains_key(&frame),
+                "context {context}: write entry of page {:#x} holds table frame {frame:#x}",
+                entry.tag
+            );
+        }
+    }
+}
+
+/// A data frame written through the write TLBs of two contexts (spaces A and B) becomes a leaf
+/// table (a directory entry of space A points at it): the walk that first goes through it drops
+/// its write entries in both contexts, so the program's later writes of leaf entries through
+/// its linear page reach the log (the translations through the new table follow each of them),
+/// in space A and in space B.
+#[test]
+fn a_frame_that_becomes_a_table_loses_its_write_entries_in_every_context() {
+    let frame = ALT + 0x1000;
+    let window = 0x60_0000u64;
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RDI, frame);
+    asm.mov_imm(RAX, 0x1234);
+    asm.op(&[], 8, &[0x89], RAX, Rm::M(RDI, 0x800), &[]); // write entry in space A
+    switch_space(&mut asm, PML4_B);
+    asm.op(&[], 8, &[0x89], RAX, Rm::M(RDI, 0x808), &[]); // write entry in space B
+    switch_space(&mut asm, PML4_A);
+    asm.mov_imm(RSI, window);
+    asm.op(&[], 8, &[0x8B], R8, Rm::M(RSI, 0), &[]); // the walk through the new table
+    asm.mov_imm(RDX, (DATA + 0x2000) | P | RW | NX);
+    asm.op(&[], 8, &[0x89], RDX, Rm::M(RDI, 0), &[]); // its entry 0, through space A
+    asm.op(&[], 8, &[0x8B], R9, Rm::M(RSI, 0), &[]);
+    switch_space(&mut asm, PML4_B);
+    asm.mov_imm(RDX, (DATA + 0x3000) | P | RW | NX);
+    asm.op(&[], 8, &[0x89], RDX, Rm::M(RDI, 0), &[]); // its entry 0, through space B
+    switch_space(&mut asm, PML4_A);
+    asm.op(&[], 8, &[0x8B], R10, Rm::M(RSI, 0), &[]);
+    asm.hlt();
+    let program = asm.bytes;
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &program);
+        put_qword(&machine.bus, PD_A + 3 * 8, frame | P | RW);
+        put_qword(&machine.bus, frame, (DATA + 0x1000) | P | RW | NX);
+    };
+    let outcome = Case::new("frame becomes a table", 1, &prepare)
+        .program(&program)
+        .check();
+    let first = |at: u64| get_qword(&outcome.turbo.bus, at);
+    assert_eq!(outcome.state.gpr[usize::from(R8)], first(DATA + 0x1000));
+    assert_eq!(outcome.state.gpr[usize::from(R9)], first(DATA + 0x2000));
+    assert_eq!(outcome.state.gpr[usize::from(R10)], first(DATA + 0x3000));
+    let mut machine = Machine::new(1);
+    prepare(&mut machine);
+    let mut engine = Engine::take(&machine);
+    run_turbo(&mut machine, engine.get(), 1_000);
+    assert!(engine.get().pt_frames.contains_key(&(frame >> 12)));
+    assert_no_write_entry_on_a_table(engine.get());
+}
+
+/// `WritePages` keeps three linear pages and then only that there were more; the eviction of a
+/// frame empties its entries under the noted pages, or every entry of the frame after more.
+#[test]
+fn write_pages_evict_the_noted_pages_or_every_entry_of_the_frame() {
+    let frame = 0x77;
+    let other = 0x78;
+    let entry = |tag: u64, frame: u64| super::super::TlbEntry {
+        tag,
+        addend: 0,
+        leaf: 0,
+        frame,
+    };
+    let fill = || {
+        let mut wtlb = vec![super::super::EMPTY_TLB; super::super::TLB_SIZE];
+        for page in 1..=5u64 {
+            wtlb[page as usize] = entry(page, frame);
+        }
+        wtlb[6] = entry(6, other);
+        wtlb
+    };
+    let mut pages = super::super::WritePages {
+        pages: [0; super::super::WritePages::INLINE],
+        count: 0,
+    };
+    for page in [1u64, 2, 2, 3] {
+        pages.note(page);
+    }
+    assert_eq!(pages.count, 3);
+    let mut wtlb = fill();
+    super::super::evict_write_frame(&mut wtlb, frame, &pages);
+    let held = |wtlb: &[super::super::TlbEntry]| {
+        (1..=6usize)
+            .filter(|&index| wtlb[index].tag != u64::MAX)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(held(&wtlb), [4, 5, 6]);
+    pages.note(4);
+    assert_eq!(pages.count, super::super::WritePages::MANY);
+    let mut wtlb = fill();
+    super::super::evict_write_frame(&mut wtlb, frame, &pages);
+    assert_eq!(held(&wtlb), [6]);
+}
+
+/// Past `LIMIT` frames the reverse index is rebuilt from what the write TLBs of every context
+/// hold: afterwards it names exactly their frames, each with its linear page.
+#[test]
+fn the_write_page_index_is_rebuilt_from_the_write_tlbs_past_its_limit() {
+    let machine = Machine::new(1);
+    let mut engine = Engine::take(&machine);
+    let engine = engine.get();
+    let entry = |tag: u64, frame: u64| super::super::TlbEntry {
+        tag,
+        addend: 0,
+        leaf: 0,
+        frame,
+    };
+    engine.wtlb[3] = entry(3, 0x1003);
+    engine.wtlb[9] = entry(0x400 + 9, 0x1009);
+    engine.slots[0].wtlb[3] = entry(0x800 + 3, 0x1003);
+    engine.slots[2].wtlb[5] = entry(5, 0x2005);
+    for frame in 0..(1u64 << 16) {
+        engine.note_write_page(0x10_0000 + frame, frame);
+    }
+    assert_eq!(
+        engine.wtlb_pages.len(),
+        1 << 16,
+        "below the limit nothing is rebuilt"
+    );
+    engine.note_write_page(0x20_0000, 1);
+    let mut rebuilt: Vec<(u64, Vec<u64>)> = engine
+        .wtlb_pages
+        .iter()
+        .map(|(&frame, pages)| (frame, pages.pages[..usize::from(pages.count)].to_vec()))
+        .collect();
+    rebuilt.sort();
+    assert_eq!(
+        rebuilt,
+        [
+            (0x1003, vec![3, 0x803]),
+            (0x1009, vec![0x409]),
+            (0x2005, vec![5]),
+        ]
+    );
+}
+
+// ---- 4. the shadows of upper table frames ----------------------------------------------------
+
+/// The program of the upper-table cases: a read and a write through R12, a jump to the second
+/// code page, HLT.
+fn upper_program() -> (Vec<u8>, Vec<u8>) {
+    let mut asm = Asm::new(CODE);
+    asm.op(&[], 8, &[0x8B], RAX, Rm::M(R12, 0), &[]);
+    asm.op(&[], 8, &[0x89], RAX, Rm::M(R12, 8), &[]);
+    jmp32(&mut asm, CODE + 0x1000);
+    let first = asm.bytes;
+    let mut second = Asm::new(CODE + 0x1000);
+    second.bump(RAX);
+    second.hlt();
+    (first, second.bytes)
+}
+
+const ACCESSED: u64 = 1 << 5;
+const DIRTY: u64 = 1 << 6;
+
+/// Writes of upper table entries between two runs: a write that changes only bits no walker
+/// reads (9..=11, 52..=62) of an entry with both the accessed and the dirty bit, or that fills
+/// an entry which was not present, keeps every translation (no flush); a change of a bit a
+/// walker reads, or an entry left without its accessed or dirty bit, flushes them. Outside the
+/// interleaved execution mode every such write flushes. Each case also runs the program through
+/// the new entry and matches the general step.
+#[test]
+fn upper_table_writes_keep_translations_only_when_no_walk_could_differ() {
+    let (first, second) = upper_program();
+    let low = DATA + 0x10;
+    let high = 0x4000_0000 + DATA + 0x10;
+    let cases: [(&str, u64, u64, u64, bool, bool); 9] = [
+        (
+            "unused PDPT entry rewritten",
+            PDPT_A + 3 * 8,
+            0,
+            low,
+            false,
+            true,
+        ),
+        (
+            "PDPT entry filled",
+            PDPT_A + 8,
+            PD_B | P | RW,
+            high,
+            false,
+            true,
+        ),
+        (
+            "ignored bits with A and D",
+            PD_A,
+            PT_A | P | RW | ACCESSED | DIRTY | (0b101 << 9) | (0x41 << 52),
+            low,
+            false,
+            true,
+        ),
+        (
+            "ignored bit without D",
+            PD_A,
+            PT_A | P | RW | ACCESSED | (1 << 9),
+            low,
+            true,
+            true,
+        ),
+        ("accessed bit cleared", PD_A, PT_A | P | RW, low, true, true),
+        (
+            "U/S set",
+            PD_A,
+            PT_A | P | RW | US | ACCESSED | DIRTY,
+            low,
+            true,
+            true,
+        ),
+        (
+            "another table",
+            PD_A,
+            PT_B | P | RW | ACCESSED | DIRTY,
+            low,
+            true,
+            true,
+        ),
+        (
+            "ignored bits, parallel mode",
+            PD_A,
+            PT_A | P | RW | ACCESSED | DIRTY | (1 << 10),
+            low,
+            true,
+            false,
+        ),
+        (
+            "PDPT entry filled, parallel mode",
+            PDPT_A + 8,
+            PD_B | P | RW,
+            high,
+            true,
+            false,
+        ),
+    ];
+    for (name, entry, value, pointer, flush, interleaved) in cases {
+        let prepare = |machine: &mut Machine| {
+            machine.code(CODE, &first);
+            machine.code(CODE + 0x1000, &second);
+            machine.state.gpr[usize::from(R12)] = low;
+            if !interleaved {
+                machine
+                    .bus
+                    .set_execution_mode(crate::ExecutionMode::Parallel);
+            }
+        };
+        let write = |machine: &mut Machine, _: usize| {
+            put_qword(&machine.bus, entry, value);
+            machine.state.gpr[usize::from(R12)] = pointer;
+            machine.state.rip = CODE;
+            machine.state.activity = Some(CpuActivity::Running);
+        };
+        let outcome = Case::new(name, 21, &prepare)
+            .program(&first)
+            .between(&write)
+            .calls(2)
+            .check();
+        assert_eq!(outcome.report.exit, "Run(Halted)", "{name}");
+        assert_eq!(
+            (outcome.stats.flushes_upper, outcome.stats.flushes),
+            (u64::from(flush), u64::from(flush)),
+            "{name}: {:?}",
+            outcome.stats
+        );
+    }
+}
+
+/// The same from inside a run, with byte stores into one entry through the linear window onto
+/// the directory: setting an ignored bit (byte 1) of an entry that has both the accessed and
+/// the dirty bit keeps the translations; clearing its accessed bit (byte 0) flushes them; the
+/// accesses after each store match the general step.
+#[test]
+fn byte_stores_into_an_upper_entry_inside_a_run_are_judged_by_the_entry() {
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RSI, PD_WINDOW);
+    asm.op(&[], 8, &[0x8B], RAX, Rm::M(RBX, 0), &[]);
+    asm.raw(&[0x80, 0x4E, 0x01, 0x02]); // or byte [rsi + 1], 2 (bit 9)
+    asm.op(&[], 8, &[0x8B], RCX, Rm::M(RBX, 8), &[]);
+    asm.op(&[], 8, &[0x89], RCX, Rm::M(RBX, 16), &[]);
+    let kept = asm.bytes.len();
+    asm.raw(&[0x80, 0x26, 0xDF]); // and byte [rsi], ~0x20 (the accessed bit)
+    asm.op(&[], 8, &[0x8B], RDX, Rm::M(RBX, 24), &[]);
+    asm.op(&[], 8, &[0x89], RDX, Rm::M(RBX, 32), &[]);
+    asm.hlt();
+    let program = asm.bytes;
+    for (name, length, flushes) in [("ignored bit", kept, 0u64), ("then accessed bit", 0, 1)] {
+        let mut bytes = program.clone();
+        if length != 0 {
+            bytes.truncate(length);
+            bytes.push(0xF4);
+        }
+        let prepare = |machine: &mut Machine| {
+            machine.code(CODE, &bytes);
+            put_qword(&machine.bus, PD_A, PT_A | P | RW | ACCESSED | DIRTY);
+        };
+        let outcome = Case::new(name, 1, &prepare).program(&bytes).check();
+        assert_eq!(outcome.report.exit, "Run(Halted)", "{name}");
+        assert_eq!(
+            outcome.stats.flushes_upper, flushes,
+            "{name}: {:?}",
+            outcome.stats
+        );
+    }
+}
+
+// ---- 7. the device translation cache ---------------------------------------------------------
+
+/// The leaf entry of `MMIO_LINEAR` in space A's table.
+const MMIO_PTE: u64 = PT_A + (MMIO_LINEAR >> 12) * 8;
+
+/// A loop of device reads and writes of every width through `MMIO_LINEAR` (RDI).
+fn device_loop(iterations: u32) -> Vec<u8> {
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RDI, MMIO_LINEAR);
+    asm.mov_imm32(RCX, iterations);
+    let top = asm.pc();
+    asm.op(&[], 4, &[0x8B], RAX, Rm::M(RDI, 0x40), &[]);
+    asm.op(&[], 4, &[0x01], RAX, Rm::R(R10), &[]);
+    asm.op(&[], 4, &[0x89], R10, Rm::M(RDI, 0x48), &[]);
+    asm.op(&[], 2, &[0x8B], RDX, Rm::M(RDI, 0x52), &[]);
+    asm.op(&[], 1, &[0x88], RDX, Rm::M(RDI, 0x61), &[]);
+    asm.op(&[], 8, &[0x8B], RSI, Rm::M(RDI, 0x78), &[]);
+    asm.op(&[], 8, &[0x89], RSI, Rm::M(RDI, 0x80), &[]);
+    dec_ecx(&mut asm);
+    jcc32(&mut asm, JNZ, top);
+    asm.hlt();
+    asm.bytes
+}
+
+/// Repeated device reads and writes of every width match the general step (values, the device's
+/// log, the accessed and dirty bits); white box: the cache holds the page with both marks, and
+/// a later access is served by it: with the leaf entry's accessed bit cleared behind the
+/// engine's back (no logged write), a cached access leaves it clear, while a fresh engine walks
+/// and sets it again.
+#[test]
+fn repeated_device_accesses_are_served_by_the_cache_and_match_the_general_step() {
+    let program = device_loop(10);
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &program);
+        randomize(machine, &mut Rng::new(0xDE1));
+    };
+    let outcome = Case::new("device loop", 1, &prepare)
+        .program(&program)
+        .check();
+    assert_eq!(outcome.stats.mmio_accesses, 60, "{:?}", outcome.stats);
+    let mut once = Asm::new(CODE + 0x800);
+    once.op(&[], 4, &[0x8B], R11, Rm::M(RDI, 0x40), &[]);
+    once.hlt();
+    for fresh in [false, true] {
+        let mut machine = Machine::new(1);
+        prepare(&mut machine);
+        machine.code(CODE + 0x800, &once.bytes);
+        let mut engine = Engine::take(&machine);
+        run_turbo(&mut machine, engine.get(), 10_000);
+        let index = (MMIO_LINEAR >> 12) as usize & (super::super::MTLB_SIZE - 1);
+        let entry = engine.get().mtlb[index];
+        assert_eq!(entry.tag, MMIO_LINEAR >> 12);
+        assert_eq!(entry.frame & !super::super::SEEN, MMIO_PHYS >> 12);
+        assert_eq!(
+            entry.addend,
+            super::super::MTLB_READ | super::super::MTLB_WRITE
+        );
+        let pte = get_qword(&machine.bus, MMIO_PTE);
+        assert_eq!(pte & (ACCESSED | DIRTY), ACCESSED | DIRTY);
+        let host = machine
+            .bus
+            .physical_memory()
+            .ram_page_host_ptr(at(PT_A))
+            .unwrap();
+        // SAFETY: the leaf entry of a RAM page of tables; no run is in progress.
+        unsafe {
+            let entry = host.add((MMIO_LINEAR >> 12) as usize * 8).cast::<u64>();
+            entry.write(entry.read() & !ACCESSED);
+        }
+        if fresh {
+            engine
+                .get()
+                .flush_translations(machine.bus.physical_memory());
+        }
+        let log = machine.mmio.lock().unwrap().log.len();
+        machine.state.rip = CODE + 0x800;
+        machine.state.activity = Some(CpuActivity::Running);
+        run_turbo(&mut machine, engine.get(), 10);
+        assert_eq!(machine.mmio.lock().unwrap().log.len(), log + 1);
+        assert_eq!(
+            get_qword(&machine.bus, MMIO_PTE) & ACCESSED != 0,
+            fresh,
+            "fresh engine {fresh}"
+        );
+    }
+}
+
+/// Reads first (the cache entry is marked for reads only), then writes: the first write takes
+/// the full path and sets the dirty bit of the leaf entry, as the general step does.
+#[test]
+fn a_write_after_cached_reads_takes_the_full_path_and_sets_the_dirty_bit() {
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RDI, MMIO_LINEAR);
+    for _ in 0..3 {
+        asm.op(&[], 4, &[0x8B], RAX, Rm::M(RDI, 0x40), &[]);
+    }
+    for offset in [0x44, 0x48] {
+        asm.op(&[], 4, &[0x89], RAX, Rm::M(RDI, offset), &[]);
+    }
+    asm.hlt();
+    let program = asm.bytes;
+    let prepare = |machine: &mut Machine| machine.code(CODE, &program);
+    let outcome = Case::new("write after cached reads", 1, &prepare)
+        .program(&program)
+        .check();
+    assert_eq!(get_qword(&outcome.turbo.bus, MMIO_PTE) & DIRTY, DIRTY);
+}
+
+/// The leaf entry of the device page changes between two runs (to a RAM page, to the ROM page,
+/// to a read-only RAM page) or inside a run through the window onto the leaf table (to RAM and
+/// back): no access goes to the device through the old translation.
+#[test]
+fn a_changed_leaf_entry_of_a_cached_device_page_is_followed() {
+    let program = device_loop(3);
+    for (name, value) in [
+        ("to RAM", (ALT + 0x6000) | P | RW | NX),
+        ("to ROM", ROM_PHYS | P | RW | NX),
+        ("to read-only RAM", (ALT + 0x6000) | P | NX),
+    ] {
+        let prepare = |machine: &mut Machine| machine.code(CODE, &program);
+        let remap = |machine: &mut Machine, _: usize| {
+            put_qword(&machine.bus, MMIO_PTE, value);
+            machine.state.rip = CODE;
+            machine.state.activity = Some(CpuActivity::Running);
+        };
+        Case::new(format!("device leaf {name}"), 1, &prepare)
+            .program(&program)
+            .between(&remap)
+            .calls(2)
+            .check();
+    }
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RDI, MMIO_LINEAR);
+    asm.mov_imm(RSI, PT_WINDOW + (MMIO_LINEAR >> 12) * 8);
+    for value in [(ALT + 0x6000) | P | RW | NX, MMIO_PHYS | P | RW | NX] {
+        asm.op(&[], 4, &[0x8B], RAX, Rm::M(RDI, 0x40), &[]);
+        asm.op(&[], 4, &[0x89], RAX, Rm::M(RDI, 0x44), &[]);
+        asm.mov_imm(RDX, value);
+        asm.op(&[], 8, &[0x89], RDX, Rm::M(RSI, 0), &[]);
+        asm.op(&[], 4, &[0x8B], RCX, Rm::M(RDI, 0x40), &[]);
+        asm.op(&[], 4, &[0x89], RCX, Rm::M(RDI, 0x4C), &[]);
+    }
+    asm.hlt();
+    let program = asm.bytes;
+    let prepare = |machine: &mut Machine| machine.code(CODE, &program);
+    Case::new("device leaf rewritten inside the run", 1, &prepare)
+        .program(&program)
+        .check_both_orders();
+}
+
+/// Space B maps `MMIO_LINEAR` to RAM: device accesses in space A, a switch to B (its own
+/// context slot) and back, three times; each access reaches what its space maps.
+#[test]
+fn the_device_cache_follows_the_translation_context() {
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RDI, MMIO_LINEAR);
+    asm.mov_imm32(RCX, 3);
+    let top = asm.pc();
+    asm.op(&[], 4, &[0x8B], R8, Rm::M(RDI, 0x40), &[]);
+    asm.op(&[], 4, &[0x01], R8, Rm::R(R9), &[]);
+    asm.op(&[], 4, &[0x89], R9, Rm::M(RDI, 0x48), &[]);
+    switch_space(&mut asm, PML4_B);
+    asm.op(&[], 4, &[0x8B], R10, Rm::M(RDI, 0x40), &[]);
+    asm.op(&[], 4, &[0x01], R10, Rm::R(R9), &[]);
+    asm.op(&[], 4, &[0x89], R9, Rm::M(RDI, 0x48), &[]);
+    switch_space(&mut asm, PML4_A);
+    dec_ecx(&mut asm);
+    jcc32(&mut asm, JNZ, top);
+    asm.hlt();
+    let program = asm.bytes;
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &program);
+        put_qword(
+            &machine.bus,
+            PT_B + (MMIO_LINEAR >> 12) * 8,
+            (ALT + 0x7000) | P | RW | NX,
+        );
+    };
+    let outcome = Case::new("device cache and CR3", 1, &prepare)
+        .program(&program)
+        .check();
+    assert_eq!(outcome.stats.mmio_accesses, 6, "{:?}", outcome.stats);
+}
+
+/// An upper entry over the device page's leaf table changes between two runs (the directory
+/// points at a copy of the table that maps `MMIO_LINEAR` to RAM): every translation is flushed
+/// and the second run reaches the RAM page.
+#[test]
+fn an_upper_table_change_flushes_the_device_cache() {
+    let program = device_loop(3);
+    const COPY: u64 = 0xC_0000;
+    let prepare = |machine: &mut Machine| machine.code(CODE, &program);
+    let redirect = |machine: &mut Machine, _: usize| {
+        for index in 0..512u64 {
+            let entry = get_qword(&machine.bus, PT_A + index * 8);
+            put_qword(&machine.bus, COPY + index * 8, entry);
+        }
+        put_qword(
+            &machine.bus,
+            COPY + (MMIO_LINEAR >> 12) * 8,
+            (ALT + 0x6000) | P | RW | NX,
+        );
+        put_qword(&machine.bus, PD_A, COPY | P | RW);
+        machine.state.rip = CODE;
+        machine.state.activity = Some(CpuActivity::Running);
+    };
+    let outcome = Case::new("device cache and an upper table", 1, &prepare)
+        .program(&program)
+        .between(&redirect)
+        .calls(2)
+        .check();
+    assert_eq!(outcome.stats.flushes_upper, 1, "{:?}", outcome.stats);
+    assert_eq!(
+        outcome.stats.mmio_accesses, 18,
+        "only the first run reached the device"
+    );
+}
+
+/// The device window is no longer served between two runs (as after a moved BAR): the second
+/// run does not reach the device through the cached translation; it ends as the general step's.
+#[test]
+fn a_device_window_that_is_no_longer_served_is_not_reached_through_the_cache() {
+    let program = device_loop(3);
+    let prepare = |machine: &mut Machine| machine.code(CODE, &program);
+    let unserve = |machine: &mut Machine, _: usize| {
+        machine.bus.serve_firmware_set_windows(&[]);
+        machine.state.rip = CODE;
+        machine.state.activity = Some(CpuActivity::Running);
+    };
+    let outcome = Case::new("device window withdrawn", 1, &prepare)
+        .program(&program)
+        .between(&unserve)
+        .calls(2)
+        .check();
+    assert_eq!(outcome.stats.mmio_accesses, 18, "{:?}", outcome.stats);
+}
+
+/// The device refuses an access to a page the cache holds: the refusal ends the run as the
+/// general step's does (a read and a write).
+#[test]
+fn a_device_refusal_through_the_cache_matches_the_general_step() {
+    for (name, refused) in [
+        ("read", &[0x8B, 0x87, 0xE0, 0x0F, 0x00, 0x00][..]), // mov eax, [rdi + 0xFE0]
+        ("write", &[0x89, 0x87, 0xE4, 0x0F, 0x00, 0x00][..]), // mov [rdi + 0xFE4], eax
+    ] {
+        let mut asm = Asm::new(CODE);
+        asm.mov_imm(RDI, MMIO_LINEAR);
+        for _ in 0..2 {
+            asm.op(&[], 4, &[0x8B], RAX, Rm::M(RDI, 0x40), &[]);
+            asm.op(&[], 4, &[0x89], RAX, Rm::M(RDI, 0x44), &[]);
+        }
+        asm.raw(refused);
+        asm.bump(RSI);
+        asm.hlt();
+        let program = asm.bytes;
+        let prepare = |machine: &mut Machine| machine.code(CODE, &program);
+        Case::new(format!("device refusal, {name}"), 1, &prepare)
+            .program(&program)
+            .check();
+    }
+}
+
+/// In the parallel execution mode the cache is not used: the device loop matches the general
+/// step and leaves no entry.
+#[test]
+fn the_device_cache_is_not_used_outside_the_interleaved_mode() {
+    let program = device_loop(5);
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &program);
+        machine
+            .bus
+            .set_execution_mode(crate::ExecutionMode::Parallel);
+    };
+    Case::new("device loop, parallel mode", 1, &prepare)
+        .program(&program)
+        .check();
+    let mut machine = Machine::new(1);
+    prepare(&mut machine);
+    let mut engine = Engine::take(&machine);
+    run_turbo(&mut machine, engine.get(), 10_000);
+    assert!(
+        engine.get().mtlb.iter().all(|entry| entry.tag == u64::MAX),
+        "an entry in the parallel mode"
+    );
+}

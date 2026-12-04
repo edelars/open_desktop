@@ -2344,6 +2344,180 @@ fn a_failing_backend_completes_with_internal_error() {
     }
 }
 
+/// A backend over a shared disk that fails reads while `fail_reads` is set and counts the
+/// write calls that reach it.
+struct ProbedBackend {
+    disk: SharedBackend,
+    fail_reads: Arc<std::sync::atomic::AtomicBool>,
+    writes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl NvmeBackend for ProbedBackend {
+    fn sector_count(&self) -> u64 {
+        self.disk.sector_count()
+    }
+    fn read_sectors(&mut self, lba: u64, buffer: &mut [u8]) -> Result<(), BackendError> {
+        if self.fail_reads.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(BackendError::Io);
+        }
+        self.disk.read_sectors(lba, buffer)
+    }
+    fn write_sectors(&mut self, lba: u64, data: &[u8]) -> Result<(), BackendError> {
+        self.writes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.disk.write_sectors(lba, data)
+    }
+    fn flush(&mut self) -> Result<(), BackendError> {
+        self.disk.flush()
+    }
+}
+
+impl Rig {
+    /// [`Rig::with_disk`] with a [`ProbedBackend`]: the disk, its read failure switch and its
+    /// write call count.
+    fn with_probed_disk() -> (
+        Self,
+        SharedBackend,
+        Arc<std::sync::atomic::AtomicBool>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let mut rig = rig();
+        let disk = SharedBackend::new(DISK_SECTORS);
+        let fail_reads = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        rig.nvme
+            .attach_backend(Box::new(ProbedBackend {
+                disk: disk.clone(),
+                fail_reads: Arc::clone(&fail_reads),
+                writes: Arc::clone(&writes),
+            }))
+            .unwrap();
+        rig.enable();
+        rig.create_io_queues();
+        (rig, disk, fail_reads, writes)
+    }
+}
+
+/// The data of a read goes through a buffer the controller keeps between commands. A read the
+/// backend fails after a successful one leaves the guest buffer as it was: neither partial new
+/// data nor the data of the earlier read reach it, for a one-page, a two-page and a listed
+/// transfer.
+#[test]
+fn a_failed_backend_read_leaves_the_guest_buffer_untouched_after_a_good_read() {
+    let (mut rig, disk, fail_reads, _) = Rig::with_probed_disk();
+    let content = pattern(24 * 512, 0x31);
+    disk.0.lock().unwrap().write_sectors(40, &content).unwrap();
+    let pages = [BUF_C + 0x3000, BUF_C + 0x5000];
+    for (index, page) in pages.iter().enumerate() {
+        rig.mem_write(LIST + index as u64 * 8, &page.to_le_bytes());
+    }
+    let sentinel = vec![0x5Au8; 0x1000];
+    for (prp1, prp2, nlb) in [
+        (BUF_A, 0, 7u16),
+        (BUF_A + 0x800, BUF_B, 7),
+        (BUF_A, LIST, 23),
+    ] {
+        // A good read first: the kept buffer now holds `content`.
+        fail_reads.store(false, std::sync::atomic::Ordering::Relaxed);
+        let good = rig.io(Sqe::new(OPC_READ).nsid(1).prp(prp1, prp2).rw(40, nlb));
+        assert_eq!(good.status(), (0, 0));
+        assert_eq!(rig.mem_read(prp1, 0x200), content[..0x200]);
+        for page in [prp1 & !0xFFF, BUF_B].into_iter().chain(pages) {
+            rig.mem_write(page, &sentinel);
+        }
+        fail_reads.store(true, std::sync::atomic::Ordering::Relaxed);
+        let failed = rig.io(Sqe::new(OPC_READ).nsid(1).prp(prp1, prp2).rw(40, nlb));
+        assert_eq!(failed.status(), (0, 0x06), "Internal Error");
+        for page in [prp1 & !0xFFF, BUF_B].into_iter().chain(pages) {
+            assert_eq!(
+                rig.mem_read(page, 0x1000),
+                sentinel,
+                "page {page:#x} after a failed read of {} sectors",
+                nlb + 1
+            );
+        }
+    }
+}
+
+/// Transfers of growing and shrinking sizes one after another (the kept buffer is resized each
+/// time, past the capacity it keeps too): every read returns exactly its sectors and writes no
+/// byte past the end of its transfer.
+#[test]
+fn transfers_of_changing_sizes_return_exactly_their_own_sectors() {
+    let (mut rig, disk) = Rig::with_disk();
+    let content = pattern(1 << 20, 0x47);
+    disk.0.lock().unwrap().write_sectors(0, &content).unwrap();
+    for page in 1..256u64 {
+        rig.mem_write(
+            LIST + (page - 1) * 8,
+            &(BUF_B + page * 0x1000).to_le_bytes(),
+        );
+    }
+    // PRP1 is BUF_A; listed page `p` is BUF_B + p * 0x1000, so byte `o` of a transfer past its
+    // first page lands at BUF_B + o.
+    let at = |offset: usize| {
+        if offset < 0x1000 {
+            BUF_A + offset as u64
+        } else {
+            BUF_B + offset as u64
+        }
+    };
+    for (lba, sectors) in [
+        (5u64, 1usize),
+        (0, 2048),
+        (9, 3),
+        (100, 16),
+        (3, 1),
+        (0, 8),
+        (1, 2),
+    ] {
+        let bytes = sectors * 512;
+        let label = format!("{sectors} sectors at {lba}");
+        // Guard bytes from the end of the transfer to the end of its last page.
+        let tail = at(bytes - 1) + 1;
+        let guard = vec![0xC3u8; (0x1000 - (tail & 0xFFF) as usize) % 0x1000];
+        if !guard.is_empty() {
+            rig.mem_write(tail, &guard);
+        }
+        let prp2 = if bytes <= 0x1000 { 0 } else { LIST };
+        let read = rig.io(Sqe::new(OPC_READ)
+            .nsid(1)
+            .prp(BUF_A, prp2)
+            .rw(lba, (sectors - 1) as u16));
+        assert_eq!(read.status(), (0, 0), "{label}");
+        let mut got = rig.mem_read(BUF_A, bytes.min(0x1000));
+        if bytes > 0x1000 {
+            got.extend(rig.mem_read(BUF_B + 0x1000, bytes - 0x1000));
+        }
+        assert_eq!(got, content[lba as usize * 512..][..bytes], "{label}");
+        if !guard.is_empty() {
+            assert_eq!(
+                rig.mem_read(tail, guard.len()),
+                guard,
+                "{label}: a byte past the transfer changed"
+            );
+        }
+    }
+}
+
+/// A write whose payload cannot be fetched whole (a PRP list entry that is not page aligned,
+/// a listed page outside RAM) fails before the backend is called, also when the first pages
+/// of the payload were readable.
+#[test]
+fn a_write_with_a_bad_listed_page_never_reaches_the_backend() {
+    let (mut rig, disk, _, writes) = Rig::with_probed_disk();
+    rig.mem_write(BUF_A, &pattern(0x1000, 1));
+    rig.mem_write(BUF_B, &pattern(0x1000, 2));
+    for (third, status) in [(BUF_C + 0x10, 0x13), (RAM_BYTES + 0x1000, 0x04)] {
+        rig.mem_write(LIST, &BUF_B.to_le_bytes());
+        rig.mem_write(LIST + 8, &third.to_le_bytes());
+        let write = rig.io(Sqe::new(OPC_WRITE).nsid(1).prp(BUF_A, LIST).rw(60, 23));
+        assert_eq!(write.status(), (0, status), "third page {third:#x}");
+        assert_eq!(writes.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(disk.bytes(60, 24).iter().all(|&byte| byte == 0));
+    }
+}
+
 #[test]
 fn other_io_opcodes_are_invalid_command_opcode() {
     let (mut rig, _) = Rig::with_disk();

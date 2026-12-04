@@ -1175,6 +1175,11 @@ fn relaxed_turbo_words_match_two_way_baselines() {
     // FNV-1a over initialized AArch64 words. Compared with pre-M1c HEAD 63ee40f,
     // the two-way lookup stub adds four words and changes the whole-arena hash.
     // The blocks cover scalar, SSE, LOCK/CMPXCHG16B fallback, and a backward branch.
+    // Branch `perf-exp` changed only the "branch" words (same count): its JNZ and the
+    // fall-through to the HLT are jumps to blocks of the same code page (link sites); once a
+    // target block is translated, the first word of the site's lookup path is patched into a
+    // direct branch to it (`TurboEngine::patch_link`), so the arena's words differ. The other
+    // programs end in HLT without a direct jump: their words are unchanged.
     let cases: [(&str, &[u8], bool, usize, u64); 4] = [
         (
             "scalar",
@@ -1219,7 +1224,7 @@ fn relaxed_turbo_words_match_two_way_baselines() {
             &[0xb9, 0x02, 0x00, 0x00, 0x00, 0xff, 0xc9, 0x75, 0xfc, 0xf4],
             false,
             108,
-            0x596f_6a08_c233_5500,
+            0x3251_1ad9_f5e5_4e1d,
         ),
     ];
     for (name, program, sse, expected_words, expected_hash) in cases {
@@ -8606,12 +8611,16 @@ fn m1c_interleaved_warm_rep_walk_microbench() {
 
 /// S7-32 J1-0: the diagnostic counters of `TurboStats` count their events. The program reads and
 /// writes a data page and jumps to the second code page; between the two calls (a) a write to an
-/// upper table frame (an unused PDPT entry) flushes every translation (`flushes_upper`) and the
-/// blocks are only installed again (`block_reinstalls`); (b) a write to the leaf table (the PTE of
+/// upper table frame that changes what a walker reads (the accessed bit of the PDPT entry in use
+/// cleared) flushes every translation (`flushes_upper`) and the blocks are only installed again
+/// (`block_reinstalls`); (a') a write of an unused PDPT entry (not present before and after)
+/// flushes nothing since branch `perf-exp` (`upper_shadow`: no translation went through it),
+/// and the second call finds every block in place; (b) a write to the leaf table (the PTE of
 /// another page) drops the translations through that leaf, the blocks of both code pages among
 /// them, without a flush of everything. The first call watches the new table frames
-/// (`wtlb_flushes_tables`) and the two code pages (`wtlb_flushes_code`). The literals are the
-/// counts of this program (each of them checked by hand against the code paths).
+/// (`wtlb_flushes_tables`: walks through table frames not watched before) and the two code pages
+/// (`wtlb_flushes_code`). The literals are the counts of this program (each of them checked by
+/// hand against the code paths).
 #[test]
 fn diagnostic_counters_count_their_events() {
     let mut asm = Asm::new(CODE);
@@ -8635,6 +8644,10 @@ fn diagnostic_counters_count_their_events() {
         machine.state.activity = Some(CpuActivity::Running);
     };
     let upper = |machine: &mut Machine, _call: usize| {
+        put_qword(&machine.bus, PDPT_A, PD_A | P | RW);
+        again(machine);
+    };
+    let unused = |machine: &mut Machine, _call: usize| {
         put_qword(&machine.bus, PDPT_A + 3 * 8, 0);
         again(machine);
     };
@@ -8679,6 +8692,22 @@ fn diagnostic_counters_count_their_events() {
         [1, 1, 0, 3, 2, 2, 0, 0, 0],
         "{:?}",
         upper.stats
+    );
+    let unused = Case::new(
+        "diagnostic counters: unused upper entry write",
+        21,
+        &prepare,
+    )
+    .program(&program)
+    .between(&unused)
+    .calls(2)
+    .check();
+    assert_eq!(unused.report.exit, "Run(Halted)");
+    assert_eq!(
+        counters(&unused.stats),
+        [0, 0, 0, 0, 1, 2, 0, 0, 0],
+        "{:?}",
+        unused.stats
     );
     let leaf = Case::new("diagnostic counters: leaf table write", 21, &prepare)
         .program(&program)
@@ -9426,6 +9455,11 @@ mod cr8;
 
 #[path = "tests_smp.rs"]
 mod smp;
+
+// The fast paths of branch `perf-exp` (chaining, the first-way probe, shifts by CL, the write TLB
+// index, upper table shadows, the device translation cache): a child module, as the CPL3 tests.
+#[path = "tests_fast_paths.rs"]
+mod fast_paths;
 
 /// An existing writable alias must be revoked when its physical frame becomes a page table.
 #[test]

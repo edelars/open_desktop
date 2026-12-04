@@ -122,7 +122,7 @@
         "code": "0x21",
         "detail": "0x0000000000000000"
       },
-      "instruction_budget": 7750000,
+      "instruction_budget": 9250000,
       "max_quanta": 3700,
       "nvme_image_sha256": "ca2fbeded195dbf2afb60eed760787879cb5750963a17139d2283ad5ffade8a8"
     },
@@ -139,7 +139,7 @@
         "code": "0x21",
         "detail": "0x0000000000000000"
       },
-      "instruction_budget": 7750000,
+      "instruction_budget": 9250000,
       "max_quanta": 3700,
       "nvme_image_sha256": "9c50d24af94bdae12869bd97b747e9dab1e8f423de0347fe9d045441abc0747b"
     },

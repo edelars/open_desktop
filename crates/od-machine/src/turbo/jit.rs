@@ -1558,6 +1558,20 @@ impl Defined {
     }
 }
 
+/// SHL/SHR/SAR r32/r64, CL.
+fn shift_by_cl_wide(insn: &Instruction) -> bool {
+    matches!(
+        insn.operation,
+        Operation::Shift {
+            kind: ShiftKind::Shl | ShiftKind::Shr | ShiftKind::Sar,
+            dst: Operand::Register(view),
+            source: None,
+            count: Operand::Register(_),
+            ..
+        } if matches!(view.size(), OperandSize::Dword | OperandSize::Qword)
+    )
+}
+
 fn effects_of(insn: &Instruction) -> long_decode::FlagEffects {
     match insn.operation {
         Operation::Shift {
@@ -1637,11 +1651,21 @@ struct Ctx<'e> {
     boundaries_after: Vec<(Label, u64, usize, Defined)>,
     /// The exit before the current instruction.
     exit_here: Option<Label>,
+    /// No instruction after the current one needs the definedness of an arithmetic flag as the
+    /// current one leaves it: every one of the six is set or cleared before the end of the block
+    /// and before every exit.
+    defined_dead: bool,
     rip: u64,
     next_rip: u64,
     k: usize,
     len: usize,
     defined: Defined,
+    /// The linear page of the block (its instructions start on it).
+    block_page: u64,
+    /// Whether direct jumps to RIPs of `block_page` are link sites (`TurboEngine::link_sites`).
+    chain: bool,
+    /// The link sites of the block: (word index of the first word of the lookup path, target).
+    links: Vec<(usize, u64)>,
 }
 
 const T0: u32 = 9;
@@ -1983,10 +2007,77 @@ impl<'e> Ctx<'e> {
         label
     }
 
-    /// Jump to the code of guest `target` (through the lookup stub).
+    /// To the block of the RIP in x0. The first way of the lookup table is probed here, so the
+    /// indirect branch of a hit belongs to this site (the host predicts it per site, and a direct
+    /// target has one answer); anything else goes to the shared stub. `index`: the set of a
+    /// target known at translation. With parallel vCPUs the stub's stop check stays in the way.
+    fn lookup_jump(&mut self, index: Option<u64>) {
+        // The probe addresses a set as the lookup stub does: `index << 5` is the offset of a
+        // set, and a set index known at translation is the immediate of one MOVZ.
+        const _: () = assert!(
+            std::mem::size_of::<super::LookupEntry>() * super::LOOKUP_WAYS == 1 << 5
+                && super::LOOKUP_SIZE <= 1 << 16
+        );
+        let stub = self.engine.lookup_stub;
+        if self.memory_order == super::MemoryOrder::Tso {
+            self.asm.b_abs(stub);
+            return;
+        }
+        let miss = self.asm.label();
+        match index {
+            Some(index) => self.asm.emit(a64::movz(true, 9, index as u32, 0)),
+            None => {
+                self.asm
+                    .emit(a64::eor_reg_shift(true, 9, 0, 0, a64::LSR, 12));
+                self.asm
+                    .emit(a64::and_imm(true, 9, 9, (super::LOOKUP_SIZE - 1) as u64).unwrap());
+            }
+        }
+        self.asm.emit(a64::add_reg(true, 9, 28, 9, LSL, 5));
+        self.asm.emit(a64::ldp(10, 11, 9, 0));
+        self.asm.emit(a64::eor_reg(true, 10, 10, 0));
+        self.asm.cbnz_to(true, 10, miss);
+        self.asm.emit(a64::br(11));
+        self.asm.bind(miss);
+        self.asm.b_abs(stub);
+    }
+
+    /// Jump to the code of guest `target`. A target on the linear page of the block is a link
+    /// site: the engine overwrites the first word of its lookup path with a direct branch once
+    /// the block of the target on the same physical page exists. The code of the target is then
+    /// exactly the code a lookup hit would reach: the block runs from a validated translation of
+    /// its linear page, generated code changes neither tables nor translated code without
+    /// leaving to the loop, and the blocks of one physical page are dropped together. Any other
+    /// target goes through [`Self::lookup_jump`].
     fn goto(&mut self, target: u64) {
+        if self.chain && target >> 12 == self.block_page {
+            if self.memory_order == super::MemoryOrder::Tso {
+                // The scheduler's stop byte, as the lookup stub reads it: a kicked run takes the
+                // lookup path, which leaves with `EXIT_KICK`.
+                let go = self.asm.label();
+                let kicked = self.asm.label();
+                self.asm.emit(a64::ldr_imm(8, 10, 21, super::CTX_STOP));
+                self.asm.cbz_to(true, 10, go);
+                // LDRB W11, [X10]
+                self.asm.emit(0x3940_0000 | (10 << 5) | 11);
+                self.asm.cbnz_to(false, 11, kicked);
+                self.asm.bind(go);
+                self.links.push((self.asm.words.len(), target));
+                self.mov_imm(0, target);
+                self.asm.b_abs(self.engine.lookup_stub);
+                self.asm.bind(kicked);
+            } else {
+                self.links.push((self.asm.words.len(), target));
+            }
+        }
         self.mov_imm(0, target);
-        self.asm.b_abs(self.engine.lookup_stub);
+        if self.chain && target >> 12 == self.block_page {
+            // A link site: patched into a direct branch once the target is translated.
+            self.asm.b_abs(self.engine.lookup_stub);
+        } else {
+            let index = (target ^ (target >> 12)) & (super::LOOKUP_SIZE as u64 - 1);
+            self.lookup_jump(Some(index));
+        }
     }
 
     fn emit_defined(&mut self, defined: Defined) {
@@ -3304,6 +3395,21 @@ impl<'e> Ctx<'e> {
             } => {
                 let x64 = size == OperandSize::Qword;
                 let width = size_bytes(size) * 8;
+                if self.defined_dead && live_after & (F_CF | F_PF | F_ZF | F_SF | F_OF) == 0 {
+                    // Nothing reads the flags this shift writes or their definedness (AF keeps
+                    // its value): the result only. The host shift takes the count modulo the
+                    // width, as the masked count of the instruction; a count of 0 writes the
+                    // destination unchanged (a dword one zero-extended).
+                    self.load_reg(T0, view);
+                    self.load_reg(13, count_view);
+                    self.asm.emit(match kind {
+                        ShiftKind::Shl => a64::lslv(x64, T2, T0, 13),
+                        ShiftKind::Shr => a64::lsrv(x64, T2, T0, 13),
+                        _ => a64::asrv(x64, T2, T0, 13),
+                    });
+                    self.store_reg(T2, view, size == OperandSize::Dword);
+                    return true;
+                }
                 // The composition so far is applied first: this one is decided at run time.
                 let defined = self.defined;
                 self.emit_defined(defined);
@@ -4771,7 +4877,7 @@ impl<'e> Ctx<'e> {
                 let defined = self.defined;
                 self.emit_defined(defined);
                 self.asm.emit(a64::mov_reg(true, 0, T1));
-                self.asm.b_abs(self.engine.lookup_stub);
+                self.lookup_jump(None);
                 true
             }
             Operation::Sti => {
@@ -4807,7 +4913,7 @@ impl<'e> Ctx<'e> {
                 self.store_gpr64(ADDR, Register::Rsp);
                 let defined = self.defined;
                 self.emit_defined(defined);
-                self.asm.b_abs(self.engine.lookup_stub);
+                self.lookup_jump(None);
                 true
             }
             _ => false,
@@ -4857,6 +4963,7 @@ pub(crate) fn compile_limited(
     };
     let max = if next_host.is_some() { 1 } else { max };
     let _ = page;
+    engine.chain_sites.clear();
     let mut insns: Vec<(u64, Instruction, Plan)> = Vec::new();
     let mut at = rip;
     while insns.len() < max && (at >> 12 == rip >> 12 || (next_host.is_some() && insns.is_empty()))
@@ -4894,13 +5001,27 @@ pub(crate) fn compile_limited(
         .is_some_and(|(_, _, plan)| plan.role == Role::Terminator);
     let end_rip = at;
     // Flag liveness (backward): everything is live at the end and at every possible exit.
+    // The same for the definedness of the flags: needed after an instruction until the static
+    // effects of the instructions after it set or clear every one of them.
     let mut live_after = vec![0u8; insns.len()];
+    let mut defined_dead_after = vec![false; insns.len()];
     let mut live = F_ALL;
-    for (index, (_, _, plan)) in insns.iter().enumerate().rev() {
+    let mut defined_live = od_isa::ARITHMETIC_FLAGS;
+    for (index, (_, insn, plan)) in insns.iter().enumerate().rev() {
         live_after[index] = live;
-        let mut before = (live & !plan.writes) | plan.reads;
+        defined_dead_after[index] = defined_live == 0;
+        let mut before = if shift_by_cl_wide(insn) {
+            // Each flag keeps its value (a count of 0) or gets a new one: needed before exactly
+            // when it is needed after.
+            live
+        } else {
+            (live & !plan.writes) | plan.reads
+        };
+        let effects = effects_of(insn);
+        defined_live &= !(effects.defined | effects.undefined);
         if plan.can_exit {
             before = F_ALL;
+            defined_live = od_isa::ARITHMETIC_FLAGS;
         }
         live = before;
     }
@@ -4921,11 +5042,16 @@ pub(crate) fn compile_limited(
         boundaries: Vec::new(),
         boundaries_after: Vec::new(),
         exit_here: None,
+        defined_dead: false,
         rip,
         next_rip: rip,
         k: 0,
         len,
         defined: Defined::IDENTITY,
+        block_page: rip >> 12,
+        // A crossing instruction depends on the translation of the next page as well.
+        chain: next_host.is_none(),
+        links: Vec::new(),
     };
     // Prologue: the budget.
     let budget_exit = ctx.asm.label();
@@ -4941,6 +5067,7 @@ pub(crate) fn compile_limited(
             ctx.defined = ctx.defined.then(effects_of(insn));
             ctx.emit_terminator(insn)
         } else {
+            ctx.defined_dead = defined_dead_after[index];
             let ok = ctx.emit_insn(insn, live_after[index]);
             ctx.defined = ctx.defined.then(effects_of(insn));
             ok
@@ -5107,7 +5234,13 @@ pub(crate) fn compile_limited(
         return Compiled::Slow;
     }
     let code = std::mem::take(&mut ctx.asm.words);
+    let links = std::mem::take(&mut ctx.links);
     engine.arena.commit(base, &code);
+    engine.chain_sites.extend(
+        links
+            .into_iter()
+            .map(|(word, target)| (base + word * 4, target)),
+    );
     let ranges = insns
         .iter()
         .map(|(insn_rip, insn, _)| ((insn_rip & 0xfff) as u16, insn.length))

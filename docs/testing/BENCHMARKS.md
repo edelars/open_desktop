@@ -2275,3 +2275,32 @@ python3 tools/bench/linux_boot_perf.py profile --budget 3200000000 --at <sec> --
 ### Output
 
 Two tables are printed (top 40 by self and top 40 by inclusive; share of samples, samples, function) and `work/cpu-core-perf/<label>-profile.json` (schema `od-cpu-core-perf-profile-v1`) is written: the window parameters, sample exit code, whether the runner was still running after the window, runner exit code, `runner_json` (false and a warning when the runner printed no JSON, then `retired` is null), retired count, `warnings`, `raw_names`, `samples`, `self_sum`, `threads`, `top_self`, `top_inclusive`, all functions (`functions`: name, image, self, inclusive), input hashes, runner hash, host and commit. Compare the shares with the tables of section 2 of the plan: a difference of more than 3 percentage points is a finding.
+
+## S7-32 `perf-exp`: K3200, W20 и загрузка образа Windows (2026-12-04)
+
+Сценарии ветки `perf-exp`:
+
+- **K3200** — раздел PERF-01: `record --budget 3200000000`, затем `compare` с базой. Замер времени — wall-время прогона runner.
+- **W20** — Windows с носителей `work/` в `boot-firmware`, 1 vCPU, turbo, бюджет 20 млрд инструкций. Скрипт запуска и компаратор артефактов (`work/s7-32/jit/r/compare_windows.py`) локальные, вне Git. Компаратор сравнивает COM1, кадр, stop и нормализованный отчёт runner.
+- **Загрузка образа Windows** — время, за которое загрузчик читает образ 595 MiB. Точные границы интервала задавал координатор ветки, в репозитории они не записаны.
+
+Приоритет −5 (`sudo -n nice -n -5 sudo -n -u "$USER"`), стороны чередовались.
+Числа взяты из сводки координатора ветки; полные сырые данные в Git не
+вошли, SHA бинарников не записаны.
+
+| Сценарий | До | После |
+|---|---:|---:|
+| K3200, пункты 1–6 (turbo, физическая память) | 3,335 с | 2,892 с (+15,3 %) |
+| W20, пункты 1–6 | 24,4 с | 17,55 с |
+| Инструкции host, пункты 1–6 | 375,2 млрд | 297,6 млрд |
+| W20, пункты 7–10 (медианы трёх) | 18,49 с | 16,12 с со старой прошивкой; 15,95 с с новой |
+| Загрузка образа 595 MiB | ≈3,8 с (один прогон без приоритета) | 2,14 с со старой прошивкой; 1,86 с с новой |
+| Команды чтения NVMe за загрузку | 156 552 | 9 460 |
+| Запись 16 MiB через Block I/O по 128 KiB (разовая проба вне репозитория) | 0,9 и 0,6 MiB/с | 9–27 MiB/с, медиана 15 |
+
+Скорость записи ограничена `F_FULLFSYNC` host-диска, около 4 мс на
+команду: каждая запись NVMe завершается durable flush (§14.2
+[NVME_DEVICE](../specs/NVME_DEVICE.md#142-write-through-и-durable-completion)).
+Функциональное условие для каждой правки — `GOLDEN: MATCH` на K3200 и побайтное
+совпадение артефактов W20 при той же прошивке. Изменения, тесты и
+ограничения описаны в [отчёте](../reports/S7-32-PERF-EXP.md).

@@ -73,6 +73,14 @@ const ENTRY_PS_OR_PAT: u64 = 1 << 7;
 const ENTRY_NX_BIT: u64 = 1 << 63;
 const ENTRY_ADDRESS_MASK: u64 = ((1u64 << 36) - 1) & !0xfff;
 const ENTRY_2M_RESERVED: u64 = 0x1fe000;
+/// S6-31: the bits of a paging entry the translation ignores (the profile has no protection
+/// keys): 9..=11 and 52..=62. Bits 59..=62 are ignored only because CR4.PKE is not allowed
+/// (`CR4_ALLOWED`); if PKE is ever allowed, revise this mask.
+pub(crate) const ENTRY_IGNORED: u64 = (0b111 << 9) | (0x7ff << 52);
+const _: () = assert!(
+    CR4_ALLOWED & (1 << 22) == 0,
+    "CR4.PKE allowed: revise ENTRY_IGNORED"
+);
 
 /// Guest linear address; distinct from a guest physical address and host pointer.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -971,12 +979,7 @@ fn commit_leaf_dirty(
     // from the observed value (the replace is retried over it) instead of being refused.
     // Cross-reference: bits 59..=62 are ignored only because CR4.PKE is not allowed
     // (`CR4_ALLOWED`, line ~34); if PKE is ever allowed, revise `IGNORED`.
-    const IGNORED: u64 = (0b111 << 9) | (0x7ff << 52);
-    const CR4_PKE: u64 = 1 << 22;
-    const _: () = assert!(
-        CR4_ALLOWED & CR4_PKE == 0,
-        "CR4.PKE allowed: revise IGNORED"
-    );
+    const IGNORED: u64 = ENTRY_IGNORED;
     let mut expected = entry_value;
     let mut failed_replaces = 0;
     loop {

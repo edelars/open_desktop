@@ -347,6 +347,35 @@ impl<F: FnMut(GuestPhysicalRange)> GuestDma for BusDma<'_, F> {
 /// Upper bound on PRP entries of one command (1 MiB at 4 KiB pages is 256).
 const MAX_PRP_PAGES: u64 = 1024;
 
+/// The segments of a transfer of `len` (nonzero) bytes that needs no PRP list: PRP1 alone or
+/// PRP1 and PRP2 as the second page. `None`: PRP2 points to a list ([`prp_segments`]). The
+/// checks and their statuses are those of `prp_segments`, in its order.
+fn prp_direct(
+    prp1: u64,
+    prp2: u64,
+    len: usize,
+) -> Result<Option<[Option<(u64, usize)>; 2]>, Status> {
+    if prp1 & 3 != 0 {
+        return Err(Status::INVALID_FIELD.at_field(6, 0));
+    }
+    let remaining = len as u64;
+    let first = remaining.min(PAGE_BYTES - prp1 % PAGE_BYTES);
+    let remaining = remaining - first;
+    if remaining == 0 {
+        return Ok(Some([Some((prp1, first as usize)), None]));
+    }
+    if remaining <= PAGE_BYTES {
+        if !prp2.is_multiple_of(PAGE_BYTES) {
+            return Err(Status::PRP_OFFSET_INVALID.at_field(8, 0));
+        }
+        return Ok(Some([
+            Some((prp1, first as usize)),
+            Some((prp2, remaining as usize)),
+        ]));
+    }
+    Ok(None)
+}
+
 /// Splits a data transfer of `len` bytes described by `prp1`/`prp2` into
 /// contiguous guest segments (NVMe Base, "Physical Region Page Entry and
 /// List"; NOT VERIFIED against NVMe Base 2.4). Supports PRP1 with an offset,
@@ -360,23 +389,14 @@ pub(crate) fn prp_segments(
     if len == 0 {
         return Ok(Vec::new());
     }
-    if prp1 & 3 != 0 {
-        return Err(Status::INVALID_FIELD.at_field(6, 0));
+    if let Some(segments) = prp_direct(prp1, prp2, len)? {
+        return Ok(segments.into_iter().flatten().collect());
     }
     let mut remaining = len as u64;
     let first = remaining.min(PAGE_BYTES - prp1 % PAGE_BYTES);
-    let mut segments = vec![(prp1, first as usize)];
+    let mut segments = Vec::with_capacity(1 + (remaining - first).div_ceil(PAGE_BYTES) as usize);
+    segments.push((prp1, first as usize));
     remaining -= first;
-    if remaining == 0 {
-        return Ok(segments);
-    }
-    if remaining <= PAGE_BYTES {
-        if !prp2.is_multiple_of(PAGE_BYTES) {
-            return Err(Status::PRP_OFFSET_INVALID.at_field(8, 0));
-        }
-        segments.push((prp2, remaining as usize));
-        return Ok(segments);
-    }
     // PRP2 points to a PRP list; the pointer itself only has to be qword aligned.
     if prp2 & 7 != 0 {
         return Err(Status::PRP_OFFSET_INVALID.at_field(8, 0));
@@ -426,32 +446,61 @@ pub(crate) fn write_to_host(
     prp2: u64,
     data: &[u8],
 ) -> Result<(), Status> {
-    let segments = prp_segments(dma, prp1, prp2, data.len())?;
     let mut offset = 0usize;
-    for (address, length) in segments {
+    let mut put = |dma: &mut dyn GuestDma, (address, length): (u64, usize)| {
         dma.write(address, &data[offset..offset + length])
             .map_err(|_| Status::DATA_TRANSFER_ERROR)?;
         offset += length;
+        Ok(())
+    };
+    // One or two pages (the usual small transfer): no segment list is built.
+    if !data.is_empty()
+        && let Some(segments) = prp_direct(prp1, prp2, data.len())?
+    {
+        for segment in segments.into_iter().flatten() {
+            put(dma, segment)?;
+        }
+        return Ok(());
+    }
+    for segment in prp_segments(dma, prp1, prp2, data.len())? {
+        put(dma, segment)?;
     }
     Ok(())
 }
 
 /// Copies the guest buffer described by the PRPs (host to controller) into a new vector.
+#[cfg(test)]
 pub(crate) fn read_from_host(
     dma: &mut dyn GuestDma,
     prp1: u64,
     prp2: u64,
     len: usize,
 ) -> Result<Vec<u8>, Status> {
+    let mut data = Vec::new();
+    read_from_host_into(dma, prp1, prp2, len, &mut data)?;
+    Ok(data)
+}
+
+/// Copies the guest buffer described by the PRPs (host to controller) into `data`, which gets
+/// the length `len`; every byte is overwritten on success, on an error the content is unspecified.
+pub(crate) fn read_from_host_into(
+    dma: &mut dyn GuestDma,
+    prp1: u64,
+    prp2: u64,
+    len: usize,
+    data: &mut Vec<u8>,
+) -> Result<(), Status> {
     let segments = prp_segments(dma, prp1, prp2, len)?;
-    let mut data = vec![0u8; len];
+    if data.len() != len {
+        data.resize(len, 0);
+    }
     let mut offset = 0usize;
     for (address, length) in segments {
         dma.read(address, &mut data[offset..offset + length])
             .map_err(|_| Status::DATA_TRANSFER_ERROR)?;
         offset += length;
     }
-    Ok(data)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -629,6 +678,183 @@ mod tests {
             read_from_host(&mut dma, 0x2F00, 0x20_0000, 0x300),
             Err(Status::DATA_TRANSFER_ERROR)
         );
+    }
+
+    /// `prp_segments` as it was before transfers of one or two pages got [`prp_direct`] (every
+    /// transfer went through this walk), with its checks in its order: the oracle of the
+    /// equivalence tests below.
+    fn list_walk_segments(
+        dma: &mut dyn GuestDma,
+        prp1: u64,
+        prp2: u64,
+        len: usize,
+    ) -> Result<Vec<(u64, usize)>, Status> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        if prp1 & 3 != 0 {
+            return Err(Status::INVALID_FIELD.at_field(6, 0));
+        }
+        let mut remaining = len as u64;
+        let first = remaining.min(PAGE_BYTES - prp1 % PAGE_BYTES);
+        let mut segments = vec![(prp1, first as usize)];
+        remaining -= first;
+        if remaining == 0 {
+            return Ok(segments);
+        }
+        if remaining <= PAGE_BYTES {
+            if !prp2.is_multiple_of(PAGE_BYTES) {
+                return Err(Status::PRP_OFFSET_INVALID.at_field(8, 0));
+            }
+            segments.push((prp2, remaining as usize));
+            return Ok(segments);
+        }
+        if prp2 & 7 != 0 {
+            return Err(Status::PRP_OFFSET_INVALID.at_field(8, 0));
+        }
+        let mut pages_left = remaining.div_ceil(PAGE_BYTES);
+        if pages_left > MAX_PRP_PAGES {
+            return Err(Status::INVALID_FIELD);
+        }
+        let mut list = prp2;
+        while pages_left > 0 {
+            let slots = (PAGE_BYTES - list % PAGE_BYTES) / 8;
+            let chained = pages_left > slots;
+            let data_entries = if chained { slots - 1 } else { pages_left };
+            let read_entries = data_entries + u64::from(chained);
+            let mut raw = vec![0u8; (read_entries * 8) as usize];
+            dma.read(list, &mut raw)
+                .map_err(|_| Status::DATA_TRANSFER_ERROR)?;
+            let entry = |index: usize| {
+                u64::from_le_bytes(raw[index * 8..index * 8 + 8].try_into().unwrap())
+            };
+            for index in 0..data_entries as usize {
+                let page = entry(index);
+                if page % PAGE_BYTES != 0 {
+                    return Err(Status::PRP_OFFSET_INVALID);
+                }
+                let take = remaining.min(PAGE_BYTES);
+                segments.push((page, take as usize));
+                remaining -= take;
+            }
+            pages_left -= data_entries;
+            if chained {
+                list = entry(data_entries as usize);
+                if !list.is_multiple_of(PAGE_BYTES) {
+                    return Err(Status::PRP_OFFSET_INVALID);
+                }
+            }
+        }
+        Ok(segments)
+    }
+
+    /// The transfer grid of the equivalence tests: PRP1 aligned, with an offset, near the end
+    /// of its page and dword-misaligned; PRP2 absent, a page, misaligned, a qword-aligned list
+    /// pointer, a list, outside RAM; lengths inside one page, at and just past one and two
+    /// pages, and longer.
+    fn prp_grid() -> (MockDma, Vec<(u64, u64, usize)>) {
+        let mut dma = MockDma::new(0x10_0000);
+        for (list, base) in [(0x7000u64, 0x8_0000u64), (0x9008, 0xA_0000)] {
+            for index in 0..4 {
+                dma.put_qword(list + index * 8, base + index * PAGE_BYTES);
+            }
+        }
+        // A list whose second entry is not page aligned.
+        dma.put_qword(0xB000, 0xC_0000);
+        dma.put_qword(0xB008, 0xC_1010);
+        let mut grid = Vec::new();
+        for prp1 in [0x2000u64, 0x2004, 0x2002, 0x2800, 0x2E00, 0x2FFC] {
+            for prp2 in [0u64, 0x9000, 0x9004, 0x9008, 0x7000, 0xB000, 0x20_0000] {
+                for len in [
+                    1usize, 4, 0x200, 0x204, 0xE00, 0x1000, 0x1001, 0x1200, 0x2000,
+                ] {
+                    grid.push((prp1, prp2, len));
+                }
+                grid.push((prp1, prp2, 0x2001));
+                grid.push((prp1, prp2, 0x3000));
+            }
+        }
+        (dma, grid)
+    }
+
+    #[test]
+    fn prp_segments_and_write_to_host_match_the_list_walk_on_the_whole_grid() {
+        let (mut dma, grid) = prp_grid();
+        let mut direct = 0;
+        for &(prp1, prp2, len) in &grid {
+            let label = format!("prp1 {prp1:#x} prp2 {prp2:#x} len {len:#x}");
+            let expected = list_walk_segments(&mut dma, prp1, prp2, len);
+            assert_eq!(prp_segments(&mut dma, prp1, prp2, len), expected, "{label}");
+            if matches!(prp_direct(prp1, prp2, len), Ok(Some(_))) {
+                direct += 1;
+            }
+            // The same segments written in the same order: the same guest bytes, including what
+            // a failing later segment leaves of an earlier one, and the same status.
+            let data: Vec<u8> = (0..len).map(|index| (index * 7 + 3) as u8).collect();
+            let mut written = MockDma {
+                bytes: dma.bytes.clone(),
+                limit: dma.limit,
+            };
+            let mut oracle = MockDma {
+                bytes: dma.bytes.clone(),
+                limit: dma.limit,
+            };
+            let oracle_status =
+                list_walk_segments(&mut oracle, prp1, prp2, len).and_then(|segments| {
+                    let mut offset = 0;
+                    for (address, length) in segments {
+                        oracle
+                            .write(address, &data[offset..offset + length])
+                            .map_err(|_| Status::DATA_TRANSFER_ERROR)?;
+                        offset += length;
+                    }
+                    Ok(())
+                });
+            assert_eq!(
+                write_to_host(&mut written, prp1, prp2, &data),
+                oracle_status,
+                "{label}"
+            );
+            assert_eq!(written.bytes, oracle.bytes, "{label}");
+        }
+        assert!(direct > 0, "the grid exercises the direct form");
+    }
+
+    #[test]
+    fn read_from_host_into_resizes_a_reused_buffer_and_overwrites_every_byte() {
+        let (mut dma, grid) = prp_grid();
+        for (index, &(prp1, prp2, len)) in grid.iter().enumerate() {
+            let seed: Vec<u8> = (0..len).map(|byte| (byte * 5 + index) as u8).collect();
+            let segments = match list_walk_segments(&mut dma, prp1, prp2, len) {
+                Ok(segments) => segments,
+                Err(status) => {
+                    let mut buffer = vec![0xAA; 3];
+                    assert_eq!(
+                        read_from_host_into(&mut dma, prp1, prp2, len, &mut buffer),
+                        Err(status),
+                        "prp1 {prp1:#x} prp2 {prp2:#x} len {len:#x}"
+                    );
+                    continue;
+                }
+            };
+            if segments
+                .iter()
+                .any(|&(address, length)| !dma.in_range(address, length))
+            {
+                continue;
+            }
+            let mut offset = 0;
+            for &(address, length) in &segments {
+                dma.write(address, &seed[offset..offset + length]).unwrap();
+                offset += length;
+            }
+            // A longer and a shorter buffer with stale bytes: the result is the guest data alone.
+            for stale in [len + 0x1000, len / 2] {
+                let mut buffer = vec![0xEE; stale];
+                read_from_host_into(&mut dma, prp1, prp2, len, &mut buffer).unwrap();
+                assert_eq!(buffer, seed, "prp1 {prp1:#x} prp2 {prp2:#x} len {len:#x}");
+            }
+        }
     }
 
     #[test]

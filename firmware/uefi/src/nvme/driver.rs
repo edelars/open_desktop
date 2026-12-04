@@ -23,7 +23,11 @@ const NVME_CLASS: u32 = 0x01_0802;
 pub(crate) const NAMESPACE_ID: u32 = 1;
 pub(crate) const BLOCK_BYTES: usize = 512;
 const PAGE: usize = PAGE_BYTES as usize;
-const DMA_PAGES: usize = 5;
+/// Pages of the data buffer: the largest transfer of one command (128 KiB) unless the
+/// controller's MDTS is smaller.
+const DATA_PAGES: usize = 32;
+/// The two queue pairs, the PRP list of the data buffer, the data buffer.
+const DMA_PAGES: usize = 5 + DATA_PAGES;
 pub(super) const POLL_US: usize = 10;
 const CSTS: usize = 0x1c;
 const CC: usize = 0x14;
@@ -199,7 +203,11 @@ pub(crate) struct Controller {
     pci: Option<PciFunction>,
     admin: Queue,
     io: Queue,
+    /// The PRP list of the data buffer: the addresses of its second and later pages.
+    list: u64,
     data: u64,
+    /// Sectors of the largest transfer of one command: the data buffer or the controller's MDTS.
+    transfer_sectors: Cell<u32>,
     ready_waits: usize,
     namespace: Namespace,
     busy: Cell<bool>,
@@ -226,7 +234,9 @@ impl Controller {
             pci: None,
             admin: Queue::new(0, 0, 0),
             io: Queue::new(1, 0, 0),
+            list: 0,
             data: 0,
+            transfer_sectors: Cell::new((PAGE / BLOCK_BYTES) as u32),
             ready_waits: 0,
             namespace: Namespace {
                 sectors: 8192,
@@ -334,7 +344,9 @@ impl Controller {
             pci,
             admin: Queue::new(0, base, base + PAGE_BYTES),
             io: Queue::new(1, base + 2 * PAGE_BYTES, base + 3 * PAGE_BYTES),
-            data: base + 4 * PAGE_BYTES,
+            list: base + 4 * PAGE_BYTES,
+            data: base + 5 * PAGE_BYTES,
+            transfer_sectors: Cell::new((PAGE / BLOCK_BYTES) as u32),
             ready_waits: (((cap_low >> 24) as usize).max(1) * 500_000) / POLL_US,
             namespace: Namespace {
                 sectors: 0,
@@ -343,6 +355,14 @@ impl Controller {
             },
             busy: Cell::new(false),
             online: Cell::new(false),
+        };
+        // The PRP list never changes.
+        // SAFETY: the list page is a private DMA page allocated above.
+        unsafe {
+            write_prp_list(
+                ptr::with_exposed_provenance_mut(controller.list as usize),
+                controller.data,
+            )
         };
         match controller.start() {
             Ok(namespace) => {
@@ -429,10 +449,17 @@ impl Controller {
         )?;
         let data = self.buffer();
         // SAFETY: Identify has completed; the bounce page is exclusively owned by the BSP.
-        let namespaces = unsafe { data.add(516).cast::<u32>().read_volatile() };
+        let (namespaces, mdts) = unsafe {
+            (
+                data.add(516).cast::<u32>().read_volatile(),
+                data.add(77).read_volatile(),
+            )
+        };
         if namespaces < NAMESPACE_ID {
             return Err(Status::NO_MEDIA);
         }
+        self.transfer_sectors
+            .set((transfer_pages(mdts) * (PAGE / BLOCK_BYTES)) as u32);
         self.send(
             &self.admin,
             Command {
@@ -530,9 +557,14 @@ impl Controller {
         ptr::with_exposed_provenance_mut(self.data as usize)
     }
 
+    /// Bytes of the largest transfer of one command (a whole number of pages of [`Self::buffer`]).
+    pub(crate) fn transfer_bytes(&self) -> usize {
+        self.transfer_sectors.get() as usize * BLOCK_BYTES
+    }
+
     pub(crate) fn transfer(&self, write: bool, lba: u64, sectors: u32) -> Result<(), Status> {
         if sectors == 0
-            || sectors as usize > PAGE / BLOCK_BYTES
+            || sectors > self.transfer_sectors.get()
             || lba
                 .checked_add(u64::from(sectors))
                 .is_none_or(|end| end > self.namespace.sectors)
@@ -543,6 +575,7 @@ impl Controller {
             opcode: if write { 0x01 } else { 0x02 },
             namespace: NAMESPACE_ID,
             data: self.data,
+            data2: second_prp(sectors as usize * BLOCK_BYTES, self.data, self.list),
             cdw10: lba as u32,
             cdw11: (lba >> 32) as u32,
             cdw12: sectors - 1,
@@ -564,6 +597,44 @@ impl Controller {
     }
 }
 
+/// Pages of the largest transfer of one command: the data buffer, or fewer when the controller's
+/// MDTS (Identify Controller byte 77: a power of two of the minimum page size, 4 KiB as checked
+/// in CAP) is smaller; MDTS 0 means no limit.
+fn transfer_pages(mdts: u8) -> usize {
+    match mdts {
+        0 => DATA_PAGES,
+        shift => 1usize
+            .checked_shl(u32::from(shift))
+            .map_or(DATA_PAGES, |pages| pages.min(DATA_PAGES)),
+    }
+}
+
+/// PRP2 of a transfer of `bytes` from the page-aligned data buffer at `data` whose PRP list is
+/// at `list`: nothing for one page, the second page for two, the list of the later pages beyond.
+fn second_prp(bytes: usize, data: u64, list: u64) -> u64 {
+    if bytes <= PAGE {
+        0
+    } else if bytes <= 2 * PAGE {
+        data + PAGE_BYTES
+    } else {
+        list
+    }
+}
+
+/// Writes the PRP list of the data buffer at `data`: entry `i` is page `i + 1` of the buffer.
+///
+/// # Safety
+/// `list` is valid for volatile writes of `DATA_PAGES - 1` aligned `u64` entries.
+unsafe fn write_prp_list(list: *mut u64, data: u64) {
+    for page in 1..DATA_PAGES {
+        // SAFETY: entry `page - 1` is inside the caller's list.
+        unsafe {
+            list.add(page - 1)
+                .write_volatile(data + (page * PAGE) as u64)
+        };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -581,6 +652,61 @@ mod tests {
     use crate::pci::{COMMAND_REGISTER, ConfigSpace, fake::Fake};
 
     const MSE_BME: u32 = (1 << 1) | (1 << 2);
+
+    /// MDTS 0 (no limit) and MDTS at or above the data buffer give the whole buffer (32 pages,
+    /// 128 KiB); a smaller MDTS gives its power of two of 4 KiB pages; a shift too large for any
+    /// buffer does not overflow.
+    #[test]
+    fn the_transfer_size_follows_mdts_up_to_the_data_buffer() {
+        assert_eq!(DATA_PAGES, 32);
+        for (mdts, pages) in [
+            (0u8, 32usize),
+            (1, 2),
+            (2, 4),
+            (4, 16),
+            (5, 32),
+            (6, 32),
+            (8, 32),
+            (63, 32),
+            (64, 32),
+            (255, 32),
+        ] {
+            assert_eq!(transfer_pages(mdts), pages, "MDTS {mdts}");
+        }
+    }
+
+    /// PRP2 for every transfer length of the buffer: 0 up to one page, the second page of the
+    /// buffer up to two, the list beyond (up to the whole buffer).
+    #[test]
+    fn prp2_is_nothing_the_second_page_or_the_list_by_transfer_size() {
+        const DATA: u64 = 0x0012_3000;
+        const LIST: u64 = 0x0012_2000;
+        for sectors in 1..=DATA_PAGES * (PAGE / BLOCK_BYTES) {
+            let bytes = sectors * BLOCK_BYTES;
+            let expected = match bytes {
+                0..=0x1000 => 0,
+                0x1001..=0x2000 => DATA + 0x1000,
+                _ => LIST,
+            };
+            assert_eq!(second_prp(bytes, DATA, LIST), expected, "{sectors} sectors");
+        }
+    }
+
+    /// The list names pages 1.. of the buffer in order and nothing past its last page.
+    #[test]
+    fn the_prp_list_names_the_later_pages_of_the_data_buffer_in_order() {
+        const DATA: u64 = 0x0040_0000;
+        let mut list = [u64::MAX; 512];
+        unsafe { write_prp_list(list.as_mut_ptr(), DATA) };
+        for (index, &entry) in list.iter().enumerate() {
+            let expected = if index < DATA_PAGES - 1 {
+                DATA + (index as u64 + 1) * PAGE_BYTES
+            } else {
+                u64::MAX
+            };
+            assert_eq!(entry, expected, "entry {index}");
+        }
+    }
 
     #[test]
     fn the_board_nvme_function_gets_memory_decoding_and_bus_mastering() {

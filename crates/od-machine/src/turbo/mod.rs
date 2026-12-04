@@ -116,15 +116,25 @@ pub(crate) struct TlbEntry {
     pub addend: u64,
     /// The frame of the table that holds the leaf entry of this translation.
     pub leaf: u64,
-    pub pad: u64,
+    /// The guest physical frame of the page (`u64::MAX` when empty); bit 62 ([`SEEN`]) is the
+    /// mark of a compaction of the leaf reverse index, set and cleared within it.
+    pub frame: u64,
 }
 
 const EMPTY_TLB: TlbEntry = TlbEntry {
     tag: u64::MAX,
     addend: 0,
     leaf: u64::MAX,
-    pad: 0,
+    frame: u64::MAX,
 };
+
+/// Entries of the device translation cache (`mtlb`): the pages of the device registers a guest
+/// touches at a time are few.
+const MTLB_SIZE: usize = 64;
+/// `addend` of an `mtlb` entry: a read walk of the page succeeded (accessed bits set).
+const MTLB_READ: u64 = 1;
+/// `addend` of an `mtlb` entry: a write walk of the page succeeded (the dirty bit set too).
+const MTLB_WRITE: u64 = 2;
 
 /// What the general path's adapter reads of the active translation context.
 pub(crate) struct TlbView {
@@ -158,6 +168,7 @@ struct Slot {
     key: Option<SlotKey>,
     rtlb: Box<[TlbEntry]>,
     wtlb: Box<[TlbEntry]>,
+    mtlb: Box<[TlbEntry]>,
     lookup: Box<[LookupEntry]>,
     lookup_page: Box<[u64]>,
     lookup_leaf: Box<[u64]>,
@@ -171,6 +182,7 @@ impl Slot {
             key: None,
             rtlb: vec![EMPTY_TLB; TLB_SIZE].into_boxed_slice(),
             wtlb: vec![EMPTY_TLB; TLB_SIZE].into_boxed_slice(),
+            mtlb: vec![EMPTY_TLB; MTLB_SIZE].into_boxed_slice(),
             lookup: vec![EMPTY_LOOKUP; LOOKUP_ENTRIES].into_boxed_slice(),
             lookup_page: vec![u64::MAX; LOOKUP_ENTRIES].into_boxed_slice(),
             lookup_leaf: vec![u64::MAX; LOOKUP_ENTRIES].into_boxed_slice(),
@@ -181,10 +193,16 @@ impl Slot {
     fn flush(&mut self) {
         self.rtlb.fill(EMPTY_TLB);
         self.wtlb.fill(EMPTY_TLB);
+        self.mtlb.fill(EMPTY_TLB);
         self.lookup.fill(EMPTY_LOOKUP);
     }
     fn drop_leaf(&mut self, frame: u64) {
-        for entry in self.rtlb.iter_mut().chain(self.wtlb.iter_mut()) {
+        for entry in self
+            .rtlb
+            .iter_mut()
+            .chain(self.wtlb.iter_mut())
+            .chain(self.mtlb.iter_mut())
+        {
             if entry.leaf == frame {
                 *entry = EMPTY_TLB;
             }
@@ -193,6 +211,55 @@ impl Slot {
             if *leaf == frame {
                 *entry = EMPTY_LOOKUP;
             }
+        }
+    }
+}
+
+/// The linear pages through which the write TLBs may hold guest physical frame `frame`
+/// ([`TurboEngine::wtlb_pages`]).
+#[derive(Clone, Copy)]
+struct WritePages {
+    pages: [u64; WritePages::INLINE],
+    /// The pages in `pages`; `WritePages::MANY` when there were more (every entry is checked).
+    count: u8,
+}
+
+impl WritePages {
+    const INLINE: usize = 3;
+    const MANY: u8 = u8::MAX;
+
+    fn note(&mut self, linear_page: u64) {
+        if self.count == Self::MANY {
+            return;
+        }
+        let count = usize::from(self.count);
+        if self.pages[..count].contains(&linear_page) {
+            return;
+        }
+        if count == Self::INLINE {
+            self.count = Self::MANY;
+        } else {
+            self.pages[count] = linear_page;
+            self.count += 1;
+        }
+    }
+}
+
+/// Empty the entries of write TLB `wtlb` that hold guest physical frame `frame` through one of
+/// `pages`.
+fn evict_write_frame(wtlb: &mut [TlbEntry], frame: u64, pages: &WritePages) {
+    if pages.count == WritePages::MANY {
+        for entry in wtlb {
+            if entry.frame == frame {
+                *entry = EMPTY_TLB;
+            }
+        }
+        return;
+    }
+    for &linear_page in &pages.pages[..usize::from(pages.count)] {
+        let entry = &mut wtlb[(linear_page as usize) & (TLB_SIZE - 1)];
+        if entry.tag == linear_page && entry.frame == frame {
+            *entry = EMPTY_TLB;
         }
     }
 }
@@ -207,8 +274,8 @@ enum LeafRef {
 /// The shortest list of the leaf reverse index that is compacted.
 const MIN_COMPACTION: usize = 256;
 
-/// The mark of a reference seen once during a compaction (`pad` of a TLB entry, a high bit of a
-/// lookup entry's leaf; frames are far below it). Set and cleared within one compaction.
+/// The mark of a reference seen once during a compaction (a high bit of a TLB entry's frame and
+/// of a lookup entry's leaf; frames are far below it). Set and cleared within one compaction.
 const SEEN: u64 = 1 << 62;
 
 impl LeafRef {
@@ -237,7 +304,11 @@ impl LeafRef {
         // SAFETY: as above.
         unsafe {
             match self {
-                LeafRef::Tlb(entry) => std::mem::replace(&mut (*entry).pad, SEEN) == SEEN,
+                LeafRef::Tlb(entry) => {
+                    let seen = (*entry).frame & SEEN != 0;
+                    (*entry).frame |= SEEN;
+                    seen
+                }
                 LeafRef::Lookup(_, leaf) => {
                     let seen = *leaf & SEEN != 0;
                     *leaf |= SEEN;
@@ -251,7 +322,7 @@ impl LeafRef {
         // SAFETY: as above.
         unsafe {
             match self {
-                LeafRef::Tlb(entry) => (*entry).pad = 0,
+                LeafRef::Tlb(entry) => (*entry).frame &= !SEEN,
                 LeafRef::Lookup(_, leaf) => *leaf &= !SEEN,
             }
         }
@@ -919,6 +990,10 @@ pub(crate) struct TurboEngine {
     ctx: Box<TurboCtx>,
     rtlb: Box<[TlbEntry]>,
     wtlb: Box<[TlbEntry]>,
+    /// The device translation cache of the active context: linear pages whose walk ended in a
+    /// device window. `frame` is the guest physical page, `addend` the `MTLB_*` marks; entries
+    /// live and die as those of `rtlb` do (leaf references, flushes, context slots).
+    mtlb: Box<[TlbEntry]>,
     lookup: Box<[LookupEntry]>,
     /// The physical page of each lookup entry's code.
     lookup_page: Box<[u64]>,
@@ -949,6 +1024,20 @@ pub(crate) struct TurboEngine {
     crossings: HashMap<CodeKey, (u64, usize)>,
     /// Per physical page: the RIPs of its singles, slow decodes and stub lookups.
     page_extras: HashMap<u64, Vec<u64>>,
+    /// Interleaved execution: the entries of the watched table frames of an upper level as the
+    /// engine last saw them (`watch_tables`, `table_written`). A write that changes only bits no
+    /// walker reads keeps the translations through the frame.
+    upper_shadow: HashMap<u64, Box<[u64; 512]>>,
+    /// Per guest physical frame: the linear pages of the write TLB fills since the write TLBs of
+    /// every context were last emptied. A superset of what they hold (entries are also dropped
+    /// one by one); `watch_tables` drops through it the write translations of a new table frame.
+    wtlb_pages: HashMap<u64, WritePages>,
+    /// The link sites of the last translation (`jit::compile_limited`): (address of the first
+    /// word of the lookup path of a direct jump inside the linear page of the block, target RIP).
+    pub(crate) chain_sites: Vec<(usize, u64)>,
+    /// Per physical page: the link sites of its blocks and singles whose target block on the
+    /// same page is not translated yet, by (target RIP, code mode).
+    chain_pending: HashMap<u64, HashMap<(u64, CodeMode), Vec<usize>>>,
     /// Per leaf table frame: the index of the list of TLB and lookup entries filled through it.
     leaf_refs: HashMap<u64, u32>,
     ref_lists: Vec<Vec<LeafRef>>,
@@ -1028,8 +1117,8 @@ pub struct TurboStats {
     /// Budget-one entries that reused a live cached single without rebuilding it.
     pub single_budget_reuses: u64,
     /// S7-32 J1-0 (diagnostics of `--turbo-stats` only, none of them changes what the engine
-    /// does): the write TLBs of every context emptied because a walk went through a table frame
-    /// the engine did not watch yet (`fill_fast`, `fill`, `code_for_physical`, `crossing_block`).
+    /// does): walks that went through a table frame the engine did not watch yet (`watch_tables`:
+    /// the write translations of the frame are dropped in every context).
     pub wtlb_flushes_tables: u64,
     /// S7-32 J1-0: the write TLBs of every context emptied because a page became a page with
     /// translated code (no write entry may point at one).
@@ -1112,10 +1201,10 @@ impl TurboStats {
 }
 
 /// S7-32 J1-0: why the write TLBs of every context are emptied (the counters of [`TurboStats`]).
+/// A table frame not watched before does not empty them: `watch_tables` drops the write
+/// translations of that frame alone.
 #[derive(Clone, Copy)]
 enum WtlbFlush {
-    /// A walk went through a table frame not watched before.
-    Tables,
     /// A page became a page with translated code.
     Code,
 }
@@ -1237,6 +1326,7 @@ impl TurboEngine {
             ctx,
             rtlb,
             wtlb,
+            mtlb: vec![EMPTY_TLB; MTLB_SIZE].into_boxed_slice(),
             lookup,
             lookup_page: vec![u64::MAX; LOOKUP_ENTRIES].into_boxed_slice(),
             lookup_leaf: vec![u64::MAX; LOOKUP_ENTRIES].into_boxed_slice(),
@@ -1260,6 +1350,10 @@ impl TurboEngine {
             singles: HashMap::default(),
             crossings: HashMap::default(),
             page_extras: HashMap::default(),
+            chain_sites: Vec::new(),
+            wtlb_pages: HashMap::default(),
+            upper_shadow: HashMap::default(),
+            chain_pending: HashMap::default(),
             leaf_refs: HashMap::default(),
             ref_lists: Vec::new(),
             ref_compact_at: Vec::new(),
@@ -1399,9 +1493,9 @@ impl TurboEngine {
 
     fn flush_write_tlb(&mut self, cause: WtlbFlush) {
         match cause {
-            WtlbFlush::Tables => self.stats.wtlb_flushes_tables += 1,
             WtlbFlush::Code => self.stats.wtlb_flushes_code += 1,
         }
+        self.wtlb_pages.clear();
         self.wtlb.fill(EMPTY_TLB);
         for slot in &mut self.slots {
             slot.wtlb.fill(EMPTY_TLB);
@@ -1428,11 +1522,14 @@ impl TurboEngine {
         }
         self.rtlb.fill(EMPTY_TLB);
         self.wtlb.fill(EMPTY_TLB);
+        self.mtlb.fill(EMPTY_TLB);
+        self.wtlb_pages.clear();
         self.lookup.fill(EMPTY_LOOKUP);
         for slot in &mut self.slots {
             slot.flush();
         }
         self.pt_frames.clear();
+        self.upper_shadow.clear();
         self.table_watch_memo.clear();
         self.leaf_refs.clear();
         self.ref_lists.clear();
@@ -1441,12 +1538,16 @@ impl TurboEngine {
         self.last_ref = (u64::MAX, 0);
     }
 
-    /// A table frame was written: the translations through it are dropped (only those whose
-    /// leaf it holds when it is a leaf table only; everything otherwise).
-    fn table_written(&mut self, ram: &PhysicalMemory, frame: u64) {
+    /// Bytes `[start, end)` of table frame `frame` were written: the translations through it are
+    /// dropped (only those whose leaf it holds when it is a leaf table only; everything
+    /// otherwise, unless the write changed nothing a walker reads).
+    fn table_written(&mut self, ram: &PhysicalMemory, frame: u64, start: u64, end: u64) {
         match self.pt_frames.get(&frame).copied() {
             None => {}
             Some(levels) if levels & 2 != 0 => {
+                if self.upper_write_keeps_translations(ram, frame, start, end) {
+                    return;
+                }
                 self.stats.flushes_upper += 1;
                 self.flush_translations(ram);
             }
@@ -1466,6 +1567,55 @@ impl TurboEngine {
                 );
             }
         }
+    }
+
+    /// Whether the write of bytes `[start, end)` of upper-level table frame `frame` left every
+    /// cached translation valid. For each entry the write overlaps, against the entry the engine
+    /// last saw (`upper_shadow`): it was not present (no translation went through it), or the
+    /// bits the walkers read are the same and the entry has both the accessed and the dirty bit
+    /// (a walk of the general path would set neither again). The accessed and dirty bits of the
+    /// shadow itself are not compared: the walkers set them without a logged write.
+    fn upper_write_keeps_translations(
+        &mut self,
+        ram: &PhysicalMemory,
+        frame: u64,
+        start: u64,
+        end: u64,
+    ) -> bool {
+        const AD: u64 = PTE_ACCESSED | PTE_DIRTY;
+        if ram.execution_mode() != crate::ExecutionMode::Interleaved {
+            // A writer beside the engine: the entries read here need not be the logged write.
+            return false;
+        }
+        let Some(shadow) = self.upper_shadow.get_mut(&frame) else {
+            return false;
+        };
+        let Some(host) = ram.ram_only_page_host_ptr(GuestPhysicalAddress::new(frame << 12)) else {
+            return false;
+        };
+        if start >= end || end > 0x1000 {
+            return false;
+        }
+        let first = (start / 8) as usize;
+        let last = ((end - 1) / 8) as usize;
+        // Decide first: the shadow changes only when every entry passes.
+        let mut values = [0u64; 512];
+        for index in first..=last {
+            // SAFETY: an aligned u64 entry inside a host RAM page.
+            let value = unsafe {
+                std::sync::atomic::AtomicU64::from_ptr(host.add(index * 8).cast::<u64>())
+                    .load(Ordering::Relaxed)
+            };
+            let seen = shadow[index];
+            let same = (seen ^ value) & !(crate::page_walk::ENTRY_IGNORED | AD) == 0;
+            let settled = value & PTE_PRESENT == 0 || value & AD == AD;
+            if seen & PTE_PRESENT != 0 && !(same && settled) {
+                return false;
+            }
+            values[index] = value;
+        }
+        shadow[first..=last].copy_from_slice(&values[first..=last]);
+        true
     }
 
     fn note_leaf_ref(&mut self, frame: u64, reference: LeafRef) {
@@ -1519,6 +1669,59 @@ impl TurboEngine {
         std::mem::take(&mut self.ref_lists[index as usize])
     }
 
+    /// A write TLB entry of `linear_page` for guest physical frame `frame` was filled.
+    fn note_write_page(&mut self, frame: u64, linear_page: u64) {
+        /// Past this many frames the index is rebuilt from what the write TLBs hold.
+        const LIMIT: usize = 1 << 16;
+        const NONE: WritePages = WritePages {
+            pages: [0; WritePages::INLINE],
+            count: 0,
+        };
+        self.wtlb_pages
+            .entry(frame)
+            .or_insert(NONE)
+            .note(linear_page);
+        if self.wtlb_pages.len() > LIMIT {
+            let mut pages = std::mem::take(&mut self.wtlb_pages);
+            pages.clear();
+            let slots = self.slots.iter().map(|slot| &slot.wtlb[..]);
+            for wtlb in std::iter::once(&self.wtlb[..]).chain(slots) {
+                for entry in wtlb {
+                    if entry.tag != u64::MAX {
+                        pages
+                            .entry(entry.frame & !SEEN)
+                            .or_insert(NONE)
+                            .note(entry.tag);
+                    }
+                }
+            }
+            self.wtlb_pages = pages;
+        }
+    }
+
+    /// `frame` became a table frame of an upper level: keep its entries (`upper_shadow`). Only
+    /// in interleaved execution (no writer runs beside the engine) and with no logged write
+    /// waiting: the entries kept are then the entries every cached translation was made from.
+    fn shadow_upper(&mut self, ram: &PhysicalMemory, frame: u64) {
+        if ram.execution_mode() != crate::ExecutionMode::Interleaved
+            || ram.watch_pending_for(self.engine_index)
+        {
+            return;
+        }
+        let Some(host) = ram.ram_only_page_host_ptr(GuestPhysicalAddress::new(frame << 12)) else {
+            return;
+        };
+        let mut entries = Box::new([0u64; 512]);
+        for (index, entry) in entries.iter_mut().enumerate() {
+            // SAFETY: an aligned u64 entry inside a host RAM page.
+            *entry = unsafe {
+                std::sync::atomic::AtomicU64::from_ptr(host.add(index * 8).cast::<u64>())
+                    .load(Ordering::Relaxed)
+            };
+        }
+        self.upper_shadow.insert(frame, entries);
+    }
+
     /// Note the table frames of a walk (PML4 first; the last one holds the leaf) and watch the new
     /// ones (every committed write to them is logged by `PhysicalMemory`); `true` when one of them
     /// was not watched before. Returns the leaf frame too (`u64::MAX` without tables).
@@ -1531,6 +1734,8 @@ impl TurboEngine {
         let mut new = false;
         let mut leaf = u64::MAX;
         let mut sequence = 0;
+        let mut fresh = [u64::MAX; 4];
+        let mut upper = [u64::MAX; 4];
         for (index, table) in tables.iter().flatten().enumerate() {
             let frame = table.get() >> 12;
             let bit = if index + 1 == count { 1 } else { 2 };
@@ -1546,8 +1751,12 @@ impl TurboEngine {
                 continue;
             }
             let levels = self.pt_frames.entry(frame).or_insert(0);
+            if bit == 2 && *levels & 2 == 0 {
+                upper[index] = frame;
+            }
             if *levels == 0 {
                 new = true;
+                fresh[index] = frame;
                 sequence = sequence.max(ram.set_table_watch_for(
                     self.engine_index,
                     GuestPhysicalAddress::new(frame << 12),
@@ -1559,6 +1768,27 @@ impl TurboEngine {
             *levels |= bit;
             self.table_watch_memo.remember(frame, *levels);
             leaf = frame;
+        }
+        for frame in upper {
+            if frame != u64::MAX {
+                self.shadow_upper(ram, frame);
+            }
+        }
+        if new {
+            // No write entry may point at a table frame: its writes must reach the log of
+            // `PhysicalMemory`. The frame was not watched, so a store may have filled one.
+            self.stats.wtlb_flushes_tables += 1;
+            for frame in fresh {
+                if frame == u64::MAX {
+                    continue;
+                }
+                if let Some(pages) = self.wtlb_pages.remove(&frame) {
+                    evict_write_frame(&mut self.wtlb, frame, &pages);
+                    for slot in &mut self.slots {
+                        evict_write_frame(&mut slot.wtlb, frame, &pages);
+                    }
+                }
+            }
         }
         (new, leaf, sequence)
     }
@@ -1631,7 +1861,6 @@ impl TurboEngine {
             if !new {
                 return Some(walk);
             }
-            self.flush_write_tlb(WtlbFlush::Tables);
             self.kick_pending_peers(env.ram, env.kick_peer);
             if !self.wait_for_revocation(env.ram, sequence, env.kick_peer) {
                 return None;
@@ -1789,6 +2018,8 @@ impl TurboEngine {
     /// Drop the blocks of physical page `page` (its bytes changed).
     fn invalidate_code_page(&mut self, ram: &PhysicalMemory, page: u64) {
         self.code_bytes.remove(&page);
+        // The sites wait in code of this page, dropped below with their targets.
+        self.chain_pending.remove(&page);
         if let Some(keys) = self.code_pages.remove(&page) {
             self.stats.code_invalidations += 1;
             for key in keys {
@@ -1842,7 +2073,13 @@ impl TurboEngine {
                 let last = (address + len - 1) >> 12;
                 for page in first..=last {
                     if self.pt_frames.contains_key(&page) {
-                        self.table_written(ram, page);
+                        let start = if page == first { address & 0xfff } else { 0 };
+                        let end = if page == last {
+                            ((address + len - 1) & 0xfff) + 1
+                        } else {
+                            0x1000
+                        };
+                        self.table_written(ram, page, start, end);
                     }
                 }
                 self.note_code_write(ram, address, len);
@@ -1876,6 +2113,7 @@ impl TurboEngine {
         let slot = &mut self.slots[index];
         std::mem::swap(&mut self.rtlb, &mut slot.rtlb);
         std::mem::swap(&mut self.wtlb, &mut slot.wtlb);
+        std::mem::swap(&mut self.mtlb, &mut slot.mtlb);
         std::mem::swap(&mut self.lookup, &mut slot.lookup);
         std::mem::swap(&mut self.lookup_page, &mut slot.lookup_page);
         std::mem::swap(&mut self.lookup_leaf, &mut slot.lookup_leaf);
@@ -1950,6 +2188,8 @@ impl TurboEngine {
         self.code_bytes.clear();
         self.slow_insns.clear();
         self.page_extras.clear();
+        self.chain_sites.clear();
+        self.chain_pending.clear();
         for page in self.code_pages.keys() {
             ram.set_code_watch_for(
                 self.engine_index,
@@ -1979,6 +2219,49 @@ impl TurboEngine {
         self.refusal = None;
         self.revocation_wait_error = None;
         self.sync_view();
+    }
+
+    /// Overwrite the first word of the lookup path at `site` with a branch to `code`.
+    fn patch_link(&mut self, site: usize, code: usize) {
+        let words = (code as i64 - site as i64) / 4;
+        debug_assert!((-(1 << 25)..(1 << 25)).contains(&words));
+        self.arena.patch(site, od_jit::arm64::a64::b(words as i32));
+    }
+
+    /// Link the sites of the last translation, code of physical page `page` in `mode`: a site
+    /// whose target block exists branches to it now, the others wait for it.
+    fn link_sites(&mut self, page: u64, mode: CodeMode) {
+        let sites = std::mem::take(&mut self.chain_sites);
+        for &(site, target) in &sites {
+            let key = self.code_key(target, page, mode);
+            match self.blocks.get(&key).map(|info| info.code) {
+                Some(code) if code != self.slow_stub && code != self.rdtsc_stub => {
+                    self.patch_link(site, code);
+                }
+                Some(_) => {}
+                None => self
+                    .chain_pending
+                    .entry(page)
+                    .or_default()
+                    .entry((target, mode))
+                    .or_default()
+                    .push(site),
+            }
+        }
+        self.chain_sites = sites;
+        self.chain_sites.clear();
+    }
+
+    /// The block `(rip, page, mode)` got its code: the sites that waited for it branch to it.
+    fn resolve_links(&mut self, rip: u64, page: u64, mode: CodeMode, code: usize) {
+        let Some(pending) = self.chain_pending.get_mut(&page) else {
+            return;
+        };
+        if let Some(sites) = pending.remove(&(rip, mode)) {
+            for site in sites {
+                self.patch_link(site, code);
+            }
+        }
     }
 
     /// Drop the lookup entries (of every context) of the block `(rip, page)`.
@@ -2081,7 +2364,6 @@ impl TurboEngine {
         let (_, leaf, sequence) = self.watch_tables(env.ram, &tables);
         self.last_leaf = leaf;
         if sequence != 0 {
-            self.flush_write_tlb(WtlbFlush::Tables);
             self.kick_pending_peers(env.ram, env.kick_peer);
             if !self.wait_for_revocation(env.ram, sequence, env.kick_peer) {
                 return None;
@@ -2099,7 +2381,6 @@ impl TurboEngine {
         let final_walk = fast_translate(env.ram, &env.paging, rip, WalkKind::Fetch, env.user())?;
         let (_, _, sequence) = self.watch_tables(env.ram, &final_walk.tables);
         if sequence != 0 {
-            self.flush_write_tlb(WtlbFlush::Tables);
             self.kick_pending_peers(env.ram, env.kick_peer);
             if !self.wait_for_revocation(env.ram, sequence, env.kick_peer) {
                 return None;
@@ -2132,11 +2413,16 @@ impl TurboEngine {
                 self.stats.compiled_instructions += instructions as u64;
                 self.blocks.insert(key, BlockInfo { code, page });
                 self.code_pages.entry(page).or_default().push(key);
+                self.link_sites(page, mode);
+                self.resolve_links(rip, page, mode, code);
                 code
             }
             jit::Compiled::Slow => {
                 // Remembered like a block, so that a flush of the lookup table does not
-                // translate it again.
+                // translate it again. Sites that wait for it keep their lookup path.
+                if let Some(pending) = self.chain_pending.get_mut(&page) {
+                    pending.remove(&(rip, mode));
+                }
                 self.blocks.insert(
                     key,
                     BlockInfo {
@@ -2181,7 +2467,6 @@ impl TurboEngine {
         )?;
         let (_, _, sequence) = self.watch_tables(env.ram, &tables);
         if sequence != 0 {
-            self.flush_write_tlb(WtlbFlush::Tables);
             self.kick_pending_peers(env.ram, env.kick_peer);
             if !self.wait_for_revocation(env.ram, sequence, env.kick_peer) {
                 return None;
@@ -2199,7 +2484,6 @@ impl TurboEngine {
         let final_walk = fast_translate(env.ram, &env.paging, rip, WalkKind::Fetch, env.user())?;
         let (_, _, sequence) = self.watch_tables(env.ram, &final_walk.tables);
         if sequence != 0 {
-            self.flush_write_tlb(WtlbFlush::Tables);
             self.kick_pending_peers(env.ram, env.kick_peer);
             if !self.wait_for_revocation(env.ram, sequence, env.kick_peer) {
                 return None;
@@ -2237,6 +2521,7 @@ impl TurboEngine {
                 self.singles.insert(key, BlockInfo { code, page });
                 self.page_extras.entry(page).or_default().push(rip);
                 self.code_pages.entry(page).or_default();
+                self.link_sites(page, mode);
                 Some(code)
             }
             jit::Compiled::Slow => None,
@@ -2274,7 +2559,6 @@ impl TurboEngine {
         )?;
         let (_, _, sequence) = self.watch_tables(env.ram, &tables);
         if sequence != 0 {
-            self.flush_write_tlb(WtlbFlush::Tables);
             self.kick_pending_peers(env.ram, env.kick_peer);
             if !self.wait_for_revocation(env.ram, sequence, env.kick_peer) {
                 return None;
@@ -2315,7 +2599,6 @@ impl TurboEngine {
         let (new_next, _, next_sequence) = self.watch_tables(env.ram, &final_next.tables);
         let sequence = first_sequence.max(next_sequence);
         if new_first || new_next {
-            self.flush_write_tlb(WtlbFlush::Tables);
             self.kick_pending_peers(env.ram, env.kick_peer);
             if !self.wait_for_revocation(env.ram, sequence, env.kick_peer) {
                 return None;
@@ -3003,7 +3286,6 @@ impl TurboEngine {
             (leaf, sequence)
         };
         if sequence != 0 {
-            self.flush_write_tlb(WtlbFlush::Tables);
             self.kick_pending_peers(ram, env.kick_peer);
             if !self.wait_for_revocation(ram, sequence, env.kick_peer) {
                 return true;
@@ -3034,11 +3316,12 @@ impl TurboEngine {
             tag: linear_page,
             addend: (walk.host_page as u64).wrapping_sub(linear_page << 12),
             leaf,
-            pad: 0,
+            frame: page,
         };
         self.stats.tlb_fills += 1;
         let reference = if write {
             self.wtlb[index] = entry;
+            self.note_write_page(page, linear_page);
             LeafRef::Tlb(&mut self.wtlb[index])
         } else {
             self.rtlb[index] = entry;
@@ -3076,7 +3359,6 @@ impl TurboEngine {
         let page = physical.get() >> 12;
         let (_, leaf, sequence) = self.watch_tables(ram, &tables);
         if sequence != 0 {
-            self.flush_write_tlb(WtlbFlush::Tables);
             let _ = self.wait_for_revocation(ram, sequence, None);
             // `trace` contains PTE values read before the revocation completed.
             return true;
@@ -3094,11 +3376,12 @@ impl TurboEngine {
             tag: linear_page,
             addend: (host as u64).wrapping_sub(linear_page << 12),
             leaf,
-            pad: 0,
+            frame: page,
         };
         self.stats.tlb_fills += 1;
         let reference = if write {
             self.wtlb[index] = entry;
+            self.note_write_page(page, linear_page);
             LeafRef::Tlb(&mut self.wtlb[index])
         } else {
             self.rtlb[index] = entry;
@@ -3123,6 +3406,73 @@ impl TurboEngine {
         true
     }
 
+    /// The walk `trace` of a device access at `address` that was dispatched: keep its translation
+    /// in `mtlb`, with the table frames watched and the leaf referenced as [`Self::fill`] does
+    /// for RAM. A write walk also stands for a read (the same checks, less the write permission).
+    /// Only in interleaved execution: no writer of the tables runs beside the engine.
+    fn fill_mmio(
+        &mut self,
+        ram: &PhysicalMemory,
+        address: u64,
+        trace: &crate::page_walk::WalkTrace,
+        write: bool,
+    ) {
+        if ram.execution_mode() != crate::ExecutionMode::Interleaved {
+            return;
+        }
+        let Some((physical, tables)) = crate::page_walk::data_translation_of_walk_trace(
+            trace,
+            GuestLinearAddress::new(address),
+        ) else {
+            return;
+        };
+        for table in tables.iter().flatten() {
+            if !matches!(
+                ram.locate_region_kind(*table, 0x1000),
+                Ok(crate::MemoryRegionKind::Ram)
+            ) {
+                return;
+            }
+        }
+        let (new, leaf, sequence) = self.watch_tables(ram, &tables);
+        if sequence != 0 {
+            let _ = self.wait_for_revocation(ram, sequence, None);
+            return;
+        }
+        // The walk of `trace` was made before the dispatch, and a device may write guest RAM
+        // during it (DMA). A table frame watched only now did not log such a write: its entries
+        // in `trace` may be stale. The next access to the page fills the entry (its tables are
+        // watched by then, and a later write to them is logged and drops the entry).
+        if new || leaf == u64::MAX {
+            return;
+        }
+        let page = physical.get() >> 12;
+        let linear_page = address >> 12;
+        let index = (linear_page as usize) & (MTLB_SIZE - 1);
+        let previous = self.mtlb[index];
+        let kept = if previous.tag == linear_page
+            && previous.frame & !SEEN == page
+            && previous.leaf == leaf
+        {
+            previous.addend
+        } else {
+            0
+        };
+        self.mtlb[index] = TlbEntry {
+            tag: linear_page,
+            addend: kept
+                | if write {
+                    MTLB_READ | MTLB_WRITE
+                } else {
+                    MTLB_READ
+                },
+            leaf,
+            frame: page,
+        };
+        let reference = LeafRef::Tlb(&mut self.mtlb[index]);
+        self.note_leaf_ref(leaf, reference);
+    }
+
     /// Fast-walk counterpart of [`Self::fill_atomic_pair`].
     fn fill_atomic_pair_fast(
         &mut self,
@@ -3141,7 +3491,6 @@ impl TurboEngine {
         }
         let (_, _, sequence) = self.watch_tables(env.ram, &fresh.tables);
         if sequence != 0 {
-            self.flush_write_tlb(WtlbFlush::Tables);
             self.kick_pending_peers(env.ram, env.kick_peer);
             let _ = self.wait_for_revocation(env.ram, sequence, env.kick_peer);
             return false;
@@ -3370,6 +3719,12 @@ unsafe extern "C" fn mem_helper(
         return fallback;
     }
     let width = width_of(size);
+    if op & OP_MMIO != 0
+        && op & OP_ATOMIC == 0
+        && let Some(done) = mmio_cached(engine, env, address, size, write, value)
+    {
+        return done;
+    }
     // The fast form of the walk: read-only checks, then the accessed/dirty bits and the access.
     let kind = if write {
         WalkKind::Write
@@ -3696,7 +4051,66 @@ fn mmio_access(
         _ => return None,
     };
     engine.stats.mmio_accesses += 1;
+    engine.fill_mmio(env.ram, address, &report.trace, write);
     Some(HelperResult { value, status: 2 })
+}
+
+/// [`mmio_access`] for a page whose translation `mtlb` holds: the dispatch alone, without the
+/// walks that lead to it (they would find the same device page and set no accessed or dirty bit
+/// again: the entry dies with any change of the tables it was made from, as a TLB entry does).
+/// `None`: no entry (or nothing may be assumed now), the caller goes on as without the cache.
+fn mmio_cached(
+    engine: &mut TurboEngine,
+    env: &mut RunEnv<'_>,
+    address: u64,
+    size: u64,
+    write: bool,
+    value: u64,
+) -> Option<HelperResult> {
+    let linear_page = address >> 12;
+    let entry = engine.mtlb[(linear_page as usize) & (MTLB_SIZE - 1)];
+    let need = if write { MTLB_WRITE } else { MTLB_READ };
+    if entry.tag != linear_page || entry.addend & need == 0 {
+        return None;
+    }
+    if engine.revocation_wait_error.is_some()
+        || env.ram.execution_mode() != crate::ExecutionMode::Interleaved
+        || env.ram.watch_pending_for(engine.engine_index)
+    {
+        return None;
+    }
+    // SAFETY: the step view of the set loop, alive and not otherwise used during the run.
+    let mmio = unsafe { &*env.mmio? };
+    let width = width_of(size);
+    let physical = GuestPhysicalAddress::new(((entry.frame & !SEEN) << 12) | (address & 0xfff));
+    // The windows are the dispatch's own and may move (a reprogrammed BAR): asked every time.
+    if !crate::page_walk::mmio_window_serves(Some(mmio.windows()), physical, width.bytes()) {
+        return None;
+    }
+    let operation = if write {
+        RamAccessOperation::Write { width, value }
+    } else {
+        RamAccessOperation::Read { width }
+    };
+    match mmio.dispatch(physical, width.bytes(), operation) {
+        Ok(read) => {
+            engine.stats.mmio_accesses += 1;
+            Some(HelperResult {
+                value: if write { 0 } else { read },
+                status: 2,
+            })
+        }
+        Err(crate::page_walk::MmioDispatchError::Backend(message)) => {
+            engine.device_error = Some(crate::page_walk::TrackedAccessError::MmioBackend {
+                address: physical,
+                message,
+            });
+            Some(HelperResult {
+                value: 0,
+                status: 1,
+            })
+        }
+    }
 }
 
 /// S7-32: the TLB entry for a 16-byte access at `address` of the SSE templates (`OP_FILL128`):
@@ -4205,7 +4619,7 @@ unsafe fn rep_run(
     state.gpr[Register::Rcx as usize] = count - i;
     let changed = !table_writes.is_empty() || !code_writes.is_empty();
     for frame in table_writes {
-        engine.table_written(env.ram, frame);
+        engine.table_written(env.ram, frame, 0, 0x1000);
     }
     for (frame, start, end) in code_writes {
         engine.note_code_write(env.ram, (frame << 12) + start, end - start);

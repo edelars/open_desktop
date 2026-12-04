@@ -5,7 +5,6 @@ use core::{mem::offset_of, ptr};
 use crate::{
     bs::boot_services_active,
     nvme::driver::{BLOCK_BYTES, Controller},
-    paging::PAGE_BYTES,
     uefi::{guid::Guid, status::Status},
 };
 
@@ -171,18 +170,17 @@ impl Endpoint {
             return Err(Status::INVALID_PARAMETER);
         }
         self.controller().exclusive(|controller| {
+            let transfer = controller.transfer_bytes();
             while bytes != 0 {
-                let within = offset as usize % BLOCK_BYTES;
-                let available = (PAGE_BYTES as usize - within).min(bytes);
-                let count = if within == 0 && available >= BLOCK_BYTES {
-                    available / BLOCK_BYTES * BLOCK_BYTES
-                } else {
-                    available.min(BLOCK_BYTES - within)
-                };
-                let sectors = (within + count).div_ceil(BLOCK_BYTES) as u32;
+                let Piece {
+                    within,
+                    count,
+                    sectors,
+                    read_first,
+                } = piece(offset, bytes, transfer, write);
                 let lba = self.start + offset / BLOCK_BYTES as u64;
                 let bounce = controller.buffer();
-                if !write || within != 0 || count % BLOCK_BYTES != 0 {
+                if read_first {
                     controller.transfer(false, lba, sectors)?;
                 }
                 let data = unsafe { bounce.add(within) };
@@ -224,6 +222,36 @@ impl Endpoint {
             .checked_mul(BLOCK_BYTES as u64)
             .ok_or(Status::INVALID_PARAMETER)?;
         unsafe { self.access_bytes(write, offset, bytes, buffer) }
+    }
+}
+
+/// One command of a byte access through the bounce buffer: `count` bytes of the caller's
+/// buffer at byte `within` of the `sectors` sectors the command transfers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Piece {
+    within: usize,
+    count: usize,
+    sectors: u32,
+    /// The sectors are read into the buffer first: a read, or a write that covers them in part.
+    read_first: bool,
+}
+
+/// The next command of an access of `bytes` (nonzero) at byte `offset` of the device with
+/// transfers of at most `transfer` bytes (a whole number of sectors): a partial sector alone,
+/// otherwise as many whole sectors as fit.
+fn piece(offset: u64, bytes: usize, transfer: usize, write: bool) -> Piece {
+    let within = offset as usize % BLOCK_BYTES;
+    let available = (transfer - within).min(bytes);
+    let count = if within == 0 && available >= BLOCK_BYTES {
+        available / BLOCK_BYTES * BLOCK_BYTES
+    } else {
+        available.min(BLOCK_BYTES - within)
+    };
+    Piece {
+        within,
+        count,
+        sectors: (within + count).div_ceil(BLOCK_BYTES) as u32,
+        read_first: !write || within != 0 || count % BLOCK_BYTES != 0,
     }
 }
 
@@ -288,6 +316,75 @@ unsafe extern "efiapi" fn flush_blocks(this: *mut BlockIo) -> Status {
 mod tests {
     use super::*;
     use core::mem::MaybeUninit;
+
+    /// The commands of a whole access: (byte offset of the device, piece) in order.
+    fn pieces(
+        mut offset: u64,
+        mut bytes: usize,
+        transfer: usize,
+        write: bool,
+    ) -> Vec<(u64, Piece)> {
+        let mut out = Vec::new();
+        while bytes != 0 {
+            let next = piece(offset, bytes, transfer, write);
+            out.push((offset, next));
+            offset += next.count as u64;
+            bytes -= next.count;
+        }
+        out
+    }
+
+    fn p(within: usize, count: usize, sectors: u32, read_first: bool) -> Piece {
+        Piece {
+            within,
+            count,
+            sectors,
+            read_first,
+        }
+    }
+
+    /// Accesses are cut by the transfer size of the controller (128 KiB, or less under MDTS):
+    /// an unaligned head and tail are single sectors (read first when written), the middle goes
+    /// in whole sectors up to the transfer size, written without a read.
+    #[test]
+    fn accesses_are_cut_into_partial_sectors_and_whole_sectors_up_to_the_transfer_size() {
+        const FULL: usize = 128 * 1024;
+        // One aligned 8 KiB read: one command.
+        assert_eq!(pieces(0, 8192, FULL, false), [(0, p(0, 8192, 16, true))]);
+        // An unaligned read of 300000 bytes: the head sector, two full transfers, the rest of
+        // the whole sectors, the tail sector.
+        assert_eq!(
+            pieces(100, 300_000, FULL, false),
+            [
+                (100, p(100, 412, 1, true)),
+                (512, p(0, FULL, 256, true)),
+                (512 + FULL as u64, p(0, FULL, 256, true)),
+                (512 + 2 * FULL as u64, p(0, 37_376, 73, true)),
+                (512 + 2 * FULL as u64 + 37_376, p(0, 68, 1, true)),
+            ]
+        );
+        // A write with a partial head and tail under a 4 KiB transfer: read first only there.
+        assert_eq!(
+            pieces(3 * 512 + 10, 2000, 4096, true),
+            [
+                (1546, p(10, 502, 1, true)),
+                (2048, p(0, 1024, 2, false)),
+                (3072, p(0, 474, 1, true)),
+            ]
+        );
+        // MDTS of two pages: an aligned 20 KiB write in 8 KiB commands, no read.
+        assert_eq!(
+            pieces(4096, 20_480, 8192, true),
+            [
+                (4096, p(0, 8192, 16, false)),
+                (12_288, p(0, 8192, 16, false)),
+                (20_480, p(0, 4096, 8, false)),
+            ]
+        );
+        // A write inside one sector, and one shorter than a sector at an aligned start.
+        assert_eq!(pieces(700, 20, FULL, true), [(700, p(188, 20, 1, true))]);
+        assert_eq!(pieces(1024, 300, FULL, true), [(1024, p(0, 300, 1, true))]);
+    }
 
     #[test]
     fn write_protection_applies_to_whole_disk_and_partition() {

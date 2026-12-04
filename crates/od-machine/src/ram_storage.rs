@@ -588,9 +588,18 @@ impl RamStorage {
         while done < out.len() {
             let at = self.lead + offset + done;
             let width = chunk_width(at, out.len() - done);
+            if width == 8 {
+                // The aligned middle of the copy: the same qword accesses in the same order,
+                // without choosing the width again for each of them.
+                let (qwords, _) = out[done..].as_chunks_mut::<8>();
+                for (index, target) in qwords.iter_mut().enumerate() {
+                    *target = self.cell_load_u64(at + index * 8, order).to_le_bytes();
+                }
+                done += qwords.len() * 8;
+                continue;
+            }
             let target = &mut out[done..done + width];
             match width {
-                8 => target.copy_from_slice(&self.cell_load_u64(at, order).to_le_bytes()),
                 4 => target.copy_from_slice(&self.cell_load_u32(at, order).to_le_bytes()),
                 2 => target.copy_from_slice(&self.cell_load_u16(at, order).to_le_bytes()),
                 _ => target[0] = self.cell_load_u8(at, order),
@@ -608,9 +617,17 @@ impl RamStorage {
         while done < input.len() {
             let at = self.lead + offset + done;
             let width = chunk_width(at, input.len() - done);
+            if width == 8 {
+                // As in `copy_out`: the aligned middle, qword by qword in address order.
+                let (qwords, _) = input[done..].as_chunks::<8>();
+                for (index, source) in qwords.iter().enumerate() {
+                    self.cell_store_u64(at + index * 8, u64::from_le_bytes(*source), order);
+                }
+                done += qwords.len() * 8;
+                continue;
+            }
             let source = &input[done..done + width];
             match width {
-                8 => self.cell_store_u64(at, u64::from_le_bytes(source.try_into().unwrap()), order),
                 4 => self.cell_store_u32(at, u32::from_le_bytes(source.try_into().unwrap()), order),
                 2 => self.cell_store_u16(at, u16::from_le_bytes(source.try_into().unwrap()), order),
                 _ => self.cell_store_u8(at, source[0], order),
@@ -819,6 +836,54 @@ mod tests {
                     assert_eq!(back, data);
                     // restore
                     ram.copy_in(0, &before, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    /// The bulk copies on every host alignment (lead), start and length around the 8-byte
+    /// boundaries: the bytes match a byte-by-byte model read and written with single-byte
+    /// accesses, and the host accesses are those of choosing `chunk_width` again before each
+    /// access (the qword loop of the aligned middle changes neither their widths nor order).
+    #[test]
+    fn bulk_copies_match_a_byte_model_and_the_width_walk_on_every_alignment() {
+        let walk = |lead: usize, offset: usize, len: usize| {
+            let mut accesses = Vec::new();
+            let mut done = 0;
+            while done < len {
+                let width = chunk_width(lead + offset + done, len - done);
+                accesses.push((offset + done, width));
+                done += width;
+            }
+            accesses
+        };
+        const LEN: usize = 64;
+        for lead in 0..8usize {
+            let ram = storage(LEN, lead);
+            for offset in 0..24usize {
+                for len in 0..=40usize {
+                    let background: Vec<u8> = (0..LEN)
+                        .map(|i| (i as u8).wrapping_mul(13) ^ 0x5a ^ offset as u8)
+                        .collect();
+                    for (index, &byte) in background.iter().enumerate() {
+                        ram.store_u8(index, byte, Ordering::Relaxed);
+                    }
+                    let input: Vec<u8> = (0..len)
+                        .map(|i| (i as u8).wrapping_mul(37).wrapping_add((lead + len) as u8))
+                        .collect();
+                    let label = format!("lead {lead} offset {offset} len {len}");
+                    let (_, log) = traced(|| ram.copy_in(offset, &input, Ordering::Relaxed));
+                    assert_eq!(log, walk(lead, offset, len), "copy_in {label}");
+                    let mut model = background.clone();
+                    model[offset..offset + len].copy_from_slice(&input);
+                    let stored: Vec<u8> = (0..LEN)
+                        .map(|index| ram.load_u8(index, Ordering::Relaxed))
+                        .collect();
+                    assert_eq!(stored, model, "copy_in {label}");
+                    let mut out = vec![0xEEu8; len];
+                    let (_, log) = traced(|| ram.copy_out(offset, &mut out, Ordering::Relaxed));
+                    assert_eq!(log, walk(lead, offset, len), "copy_out {label}");
+                    assert_eq!(out, input, "copy_out {label}");
                 }
             }
         }
