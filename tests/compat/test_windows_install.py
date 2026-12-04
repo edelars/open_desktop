@@ -182,6 +182,21 @@ class MarkerTests(unittest.TestCase):
             with self.subTest(action=action), mock.patch.object(sys, 'argv', ['windows_install.py', action, *common, *extra]), mock.patch.object(m, handler, return_value=0) as launch:
                 self.assertEqual(m.main(), 0)
                 self.assertTrue(launch.call_args.args[0].turbo_compat32)
+    def test_handoff_turbo_compat32_defaults_for_legacy_handoffs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp).resolve()
+            for name in ('install-launch', 'boot-launch'):
+                (run / name).mkdir(mode=0o700)
+            paths = {'install': run / 'install-launch/install-handoff.json', 'boot': run / 'boot-launch/boot-handoff.json'}
+            self.assertEqual([m.handoff_turbo_compat32(run, role) for role in paths], [None, None])
+            for content, expected in (({'schema_version': 1}, False), ({'turbo_compat32': False}, False),
+                                      ({'turbo_compat32': True}, True), ({'turbo_compat32': 1}, None)):
+                for role, path in paths.items():
+                    path.write_text(json.dumps(content))
+                    self.assertEqual(m.handoff_turbo_compat32(run, role), expected, (role, content))
+            paths['boot'].write_text('[]')
+            self.assertIsNone(m.handoff_turbo_compat32(run, 'boot'))
+
     def test_private_fingerprint_rejects_links(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -350,10 +365,13 @@ class MarkerTests(unittest.TestCase):
             opts.budget = 100
             fake = mock.Mock(returncode=5)
             fake.communicate.return_value = (json.dumps({'command': 'boot-firmware', 'status': 'error', 'stop_reason': 'Reset'}), '')
-            with mock.patch.object(m.subprocess, 'Popen', return_value=fake) as invoke, mock.patch('builtins.print'):
+            with mock.patch.object(m, 'probe_runner_turbo_compat32') as turbo_probe, mock.patch.object(m.subprocess, 'Popen', return_value=fake) as invoke, mock.patch('builtins.print'):
                 self.assertEqual(m.launch_install(opts), 1)
             args = invoke.call_args.args[0]
             self.assertNotIn('--parallel', args)
+            # Without the opt-in neither flag is forwarded and the capability probe never runs.
+            self.assertEqual((args.count('--turbo-compat32'), args.count('--turbo-stats')), (0, 0))
+            turbo_probe.assert_not_called()
             disks = [args[i + 1] for i, x in enumerate(args) if x == '--disk']
             self.assertEqual(disks, [str(paths['staged_media']) + ',ro', str(target), str(payload)])
             self.assertEqual(args[args.index('--nvram-out') + 1], str(run / 'install-launch/nvram-final.bin'))
@@ -394,11 +412,21 @@ class MarkerTests(unittest.TestCase):
                     self.assertEqual(m.launch_install(opts), 1)
                 probe.assert_called_once_with(paths['runner'], parallel)
                 launched = invoke.call_args.args[0]
-                self.assertIn('--turbo-compat32', launched)
-                self.assertIn('--turbo-stats', launched)
-                self.assertEqual('--parallel' in launched, parallel)
+                self.assertEqual(launched.count('--turbo-compat32'), 1)
+                self.assertEqual(launched.count('--turbo-stats'), 1)
+                self.assertEqual(launched.count('--parallel'), int(parallel))
                 self.assertEqual(json.loads((run / 'install-launch/launch.json').read_text())['argv'], launched)
                 shutil.rmtree(run / 'install-launch')
+            # The phase's opt-in reaches the install handoff writer.
+            for opted in (True, False):
+                opts.turbo_compat32 = opted
+                opts.preserve_state = True
+                with mock.patch.object(m, 'probe_runner_turbo_compat32', return_value=True), mock.patch.object(m, 'probe_runner_tpm_handoff', return_value=True), \
+                     mock.patch.object(m, 'create_install_handoff') as create, mock.patch.object(m.subprocess, 'Popen', return_value=parallel_runner), mock.patch('builtins.print'):
+                    self.assertEqual(m.launch_install(opts), 1)
+                self.assertIs(create.call_args.kwargs['turbo_compat32'], opted)
+                shutil.rmtree(run / 'install-launch')
+            opts.preserve_state = False
             opts.turbo_compat32 = False
             opts.parallel = False
             # A fresh attempt fixture checks that timeout output remains available.
@@ -545,8 +573,17 @@ class MarkerTests(unittest.TestCase):
             report['tpm_state'] = {'written': True}
             (install / 'runner-stdout.json').write_text(json.dumps(report))
             with mock.patch.object(m, 'fingerprint_private', side_effect=fingerprint):
+                m.create_install_handoff(run, prep, attempt, (before.st_dev, before.st_ino), turbo_compat32=True)
+            self.assertIs(json.loads((install / 'install-handoff.json').read_text())['turbo_compat32'], True)
+            (install / 'install-handoff.json').unlink()
+            with mock.patch.object(m, 'fingerprint_private', side_effect=fingerprint):
                 m.create_install_handoff(run, prep, attempt, (before.st_dev, before.st_ino))
             handoff = json.loads((install / 'install-handoff.json').read_text())
+            self.assertIs(handoff['turbo_compat32'], False)
+            # A handoff written before the field existed must stay consumable by launch-boot.
+            legacy = dict(handoff)
+            del legacy['turbo_compat32']
+            (install / 'install-handoff.json').write_text(json.dumps(legacy, indent=2, sort_keys=True) + '\n')
             logs = root / 'collected'
             marker = logs / 'payload/1/OD8/markers.txt'
             marker.parent.mkdir(parents=True)
@@ -647,6 +684,15 @@ class MarkerTests(unittest.TestCase):
                                                               for i, path in enumerate((boot_payload, target))]}}
                 return json.dumps(boot_report), ''
             fake.communicate.side_effect = boot_complete
+            # Without the opt-in the legacy install handoff is consumed, no Compat32 flag is passed and no probe runs.
+            opts.turbo_compat32 = False
+            with mock.patch.object(m, 'fingerprint_private', side_effect=fingerprint), mock.patch.object(m, 'probe_runner_turbo_compat32') as turbo_probe, mock.patch.object(m.subprocess, 'Popen', return_value=fake) as invoke, mock.patch('builtins.print'):
+                self.assertEqual(m.launch_boot(opts), 1)
+            turbo_probe.assert_not_called()
+            plain_args = invoke.call_args.args[0]
+            self.assertEqual((plain_args.count('--turbo-compat32'), plain_args.count('--turbo-stats')), (0, 0))
+            self.assertIs(json.loads((run / 'boot-launch/boot-handoff.json').read_text())['turbo_compat32'], False)
+            shutil.rmtree(run / 'boot-launch')
             opts.turbo_compat32 = True
             with mock.patch.object(m, 'fingerprint_private', side_effect=fingerprint), mock.patch.object(m, 'probe_runner_turbo_compat32', return_value=False), mock.patch.object(m.subprocess, 'Popen') as invoke, self.assertRaisesRegex(ValueError, 'turbo-compat32'):
                 m.launch_boot(opts)
@@ -656,8 +702,8 @@ class MarkerTests(unittest.TestCase):
                 self.assertEqual(m.launch_boot(opts), 1)
             probe.assert_called_once_with(runner)
             args = invoke.call_args.args[0]
-            self.assertIn('--turbo-compat32', args)
-            self.assertIn('--turbo-stats', args)
+            self.assertEqual(args.count('--turbo-compat32'), 1)
+            self.assertEqual(args.count('--turbo-stats'), 1)
             disks = [args[i + 1] for i, x in enumerate(args) if x == '--disk']
             self.assertEqual(disks, [str(boot_payload), str(target)])
             self.assertEqual(args[args.index('--tpm-state-in') + 1], str(tpm))
@@ -667,6 +713,7 @@ class MarkerTests(unittest.TestCase):
             self.assertEqual(recorded['argv'], args)
             opts.turbo_compat32 = False
             boot_handoff = json.loads((run / 'boot-launch/boot-handoff.json').read_text())
+            self.assertIs(boot_handoff['turbo_compat32'], True)
             self.assertEqual(boot_handoff['target_before'], handoff['target'])
             self.assertEqual(boot_handoff['boot_payload_before'], fingerprint(boot_payload))
             self.assertEqual(boot_handoff['install_handoff'], m.read_private_json(install / 'install-handoff.json')[1])
@@ -679,6 +726,7 @@ class MarkerTests(unittest.TestCase):
             opts.boot_report = run / 'boot-launch/runner-stdout.json'
             opts.boot_summary = boot_summary
             results = {role: {'marker_errors': [], 'stop_errors': []} for role in ('install', 'boot')}
+            # Different modes in the two phases (install off, boot on) are legitimate and do not break the binding.
             self.assertTrue(m.cross_phase_bound(run, prep, opts, results))
             for bound in (True, False):
                 with mock.patch.object(m, 'cross_phase_bound', return_value=bound), \
@@ -689,6 +737,11 @@ class MarkerTests(unittest.TestCase):
                 self.assertEqual(verified['acceptance'], 'blocked')
                 self.assertEqual(any('historical target snapshot binding' in item for item in verified['blockers']), not bound)
                 self.assertTrue(any('platform gates' in item for item in verified['blockers']))
+                # Each phase reports its own opt-in; the legacy install handoff has no field and reads as False.
+                self.assertEqual({k: v['turbo_compat32'] for k, v in verified['evidence'].items()}, {'install': False, 'boot': True})
+            # The recorded value is read per phase straight from each handoff.
+            self.assertEqual(m.handoff_turbo_compat32(run, 'install'), False)
+            self.assertEqual(m.handoff_turbo_compat32(run, 'boot'), True)
             boot_summary.write_text(json.dumps({'images': [{'before': {'sha256': '0' * 64}},
                                                           {'before': {'sha256': boot_handoff['boot_payload']['sha256']}}]}))
             self.assertFalse(m.cross_phase_bound(run, prep, opts, results))

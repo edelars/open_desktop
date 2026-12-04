@@ -375,7 +375,8 @@ def launch_install(a):
     result, interrupted = run_attempt(output, args, None if a.wall_seconds == 0 else a.wall_seconds, a.run_id)
     if getattr(a, 'preserve_state', False) and not interrupted:
         try:
-            create_install_handoff(directory, prep, result, (target_info.st_dev, target_info.st_ino))
+            create_install_handoff(directory, prep, result, (target_info.st_dev, target_info.st_ino),
+                                   turbo_compat32=getattr(a, 'turbo_compat32', False))
             result['handoff'] = 'created'
         except (OSError, ValueError, KeyError, TypeError) as error:
             result['handoff'] = 'unavailable'
@@ -437,7 +438,7 @@ def run_attempt(output, args, wall_seconds, run_id):
     return result, interrupted
 
 
-def create_install_handoff(directory, prep, attempt, target_identity):
+def create_install_handoff(directory, prep, attempt, target_identity, turbo_compat32=False):
     """Bind one terminal install to its persistent outputs without copying them."""
     output = directory / 'install-launch'
     if (attempt.get('status') != 'finished' or attempt.get('host') != {'status': 'exited', 'returncode': 0}
@@ -472,6 +473,7 @@ def create_install_handoff(directory, prep, attempt, target_identity):
     handoff = {'schema_version': 1, 'run_id': prep['run_id'], 'target': target, 'nvram': nvram,
                'tpm': tpm, 'install_payload': payload, 'runner_report': report_fp,
                'runner_sha256': prep['inputs']['runner']['sha256'], 'rom_sha256': prep['inputs']['rom']['sha256'],
+               'turbo_compat32': bool(turbo_compat32),
                'scope': 'local trusted workflow; no atomic multi-file snapshot against concurrent writers'}
     path = output / 'install-handoff.json'
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -660,7 +662,8 @@ def launch_boot(a):
     result, interrupted = run_attempt(output, args, a.wall_seconds, a.run_id)
     if not interrupted:
         try:
-            create_boot_handoff(directory, prep, handoff, handoff_fp, fresh, result)
+            create_boot_handoff(directory, prep, handoff, handoff_fp, fresh, result,
+                                turbo_compat32=getattr(a, 'turbo_compat32', False))
             result['handoff'] = 'created'
         except (OSError, ValueError, KeyError, TypeError) as error:
             result['handoff'] = 'unavailable'
@@ -670,7 +673,7 @@ def launch_boot(a):
     return 130 if interrupted else 1
 
 
-def create_boot_handoff(directory, prep, install_handoff, install_handoff_fp, initial_payload, attempt):
+def create_boot_handoff(directory, prep, install_handoff, install_handoff_fp, initial_payload, attempt, turbo_compat32=False):
     """Bind a true terminal boot and its outputs to the consumed install state."""
     output = directory / 'boot-launch'
     if (attempt.get('status') != 'finished' or attempt.get('host') != {'status': 'exited', 'returncode': 0}
@@ -711,12 +714,25 @@ def create_boot_handoff(directory, prep, install_handoff, install_handoff_fp, in
                'boot_payload_before': initial_payload, 'boot_payload': payload,
                'nvram_in': install_handoff['nvram'], 'tpm_in': install_handoff['tpm'], 'nvram': nvram, 'tpm': tpm,
                'runner_report': report_fp, 'runner_sha256': install_handoff['runner_sha256'],
-               'rom_sha256': install_handoff['rom_sha256'],
+               'rom_sha256': install_handoff['rom_sha256'], 'turbo_compat32': bool(turbo_compat32),
                'scope': 'local trusted workflow; no atomic multi-file snapshot against concurrent writers'}
     fd = os.open(output / 'boot-handoff.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, 'w') as stream:
         json.dump(handoff, stream, indent=2, sort_keys=True)
         stream.write('\n')
+
+
+def handoff_turbo_compat32(directory, role):
+    """Return the phase's recorded Compat32 opt-in; a handoff without the field predates it and means False.
+
+    None means the handoff is missing, unreadable or carries a non-boolean value."""
+    name = 'install-launch/install-handoff.json' if role == 'install' else 'boot-launch/boot-handoff.json'
+    try:
+        handoff, _ = read_private_json(directory / name)
+        value = handoff.get('turbo_compat32', False)
+    except (OSError, ValueError, AttributeError):
+        return None
+    return value if isinstance(value, bool) else None
 
 
 def cross_phase_bound(directory, prep, a, results):
@@ -766,7 +782,8 @@ def verify(a):
         report = json.loads(Path(getattr(a, role + '_report')).read_text())
         stop_errors = [] if (report.get('command') == 'boot-firmware' and report.get('status') == 'completed' and report.get('stop_reason') == 'Shutdown') else ['missing or non-Shutdown stop']
         markers, log_errors, password_status = inspect_collection(getattr(a, role + '_summary'), directory / 'target.raw', directory / (role + '-payload.raw'), a.run_id + '-' + role)
-        results[role] = {'marker_errors': verify_markers(markers, prep['nonces'][role], build_hash, required), 'stop_errors': stop_errors, 'setup_findings': log_errors, 'cached_unattend_password': password_status, 'cached_unattend_password_acceptable': password_status == 'removed_or_empty', 'target_snapshot_binding': 'unverified'}
+        results[role] = {'marker_errors': verify_markers(markers, prep['nonces'][role], build_hash, required), 'stop_errors': stop_errors, 'setup_findings': log_errors, 'cached_unattend_password': password_status, 'cached_unattend_password_acceptable': password_status == 'removed_or_empty', 'target_snapshot_binding': 'unverified',
+                        'turbo_compat32': handoff_turbo_compat32(directory, role)}
     bound = cross_phase_bound(directory, prep, a, results)
     if bound:
         for role in results:

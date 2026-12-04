@@ -611,6 +611,20 @@ Turbo и по умолчанию выключен. Доступные регис
 `compatibility32_native_retired` считает нативные инструкции, а
 `compatibility32_retired` — инструкции общего шага Compat32. Сравнивать оба
 режима на отдельных копиях одного исходного диска. [Замер регистрового блока](../reports/data/stage8/2026-12-04-compat32-turbo-register-prototype.json).
+Launcher принимает `--turbo-compat32` в `launch-install` и `launch-boot` и
+сам добавляет `--turbo-stats` ровно один раз. Перед запуском он проверяет
+runner пробой; при отказе завершается с кодом 2 и не создаёт каталог попытки.
+Статистика Turbo печатается в stderr runner и сохраняется в
+`install-launch/runner-stderr.txt` или `boot-launch/runner-stderr.txt`, а не в
+`runner-stdout.json`. Флаг записан в `argv` файла `launch.json` и в булевом
+поле `turbo_compat32` файлов `install-handoff.json` и `boot-handoff.json`
+(`verify` выводит его по фазам; handoff без поля читается как `false`). Режимы
+установки и загрузки могут различаться. Поле есть только там, где создан
+handoff: install-handoff создаётся лишь с `--preserve-state` на подтверждённом
+`Shutdown`, boot-handoff — лишь на `Shutdown`; иначе флаг записан только в
+`argv`, а `verify` для фазы без читаемого handoff выводит `null`. На таймауте
+и при Ctrl-C launcher убивает runner, и статистика текущей загрузки теряется;
+строки предыдущих загрузок при Reset сохраняются.
 
 Для проверки следующей загрузки добавить `--preserve-state` к
 `launch-install`. На подтверждённом `Shutdown` runner записывает конечные
