@@ -8231,16 +8231,26 @@ fn interleaved_scalar_fill_drains_pending_watch_and_registers_remapped_table() {
     assert_ne!(initial_value, 0);
     assert!(ram.code_watch_any(at(PT_A)));
 
-    // A watched table write becomes pending between the stable walk and fill_fast.
+    // A watched table write is pending when the helper fills: the access is done, the log is
+    // drained and nothing is published (the walk whose bits are set may be stale, ISSUE-802).
     ram.store_u64(at(PT_A + 511 * 8), 0, |_| {}).unwrap();
     assert!(ram.watch_pending_for(0));
+    let fills = engine.get().stats.tlb_fills;
     let (value, status) = run_scalar_mem_helper(&machine, engine.get(), DATA, false, 0);
     assert_eq!(status, 0);
     assert_eq!(value, initial_value);
     assert!(!ram.watch_pending_for(0));
+    assert_eq!(engine.get().stats.tlb_fills, fills);
+    // The next access walks again and fills.
+    let (value, status) = run_scalar_mem_helper(&machine, engine.get(), DATA, false, 0);
+    assert_eq!((value, status), (initial_value, 0));
+    assert_eq!(engine.get().stats.tlb_fills, fills + 1);
+    assert!(ram.code_watch_any(at(PT_A)));
 
-    // Remap the PDE to a new leaf table, preserving the data translation. Stabilization must
-    // register the new frame before fill_fast takes its Interleaved shortcut.
+    // Remap the PDE to a new leaf table, preserving the data translation. The access that
+    // meets the logged write of the PDE drains it (every translation and table watch goes)
+    // and publishes nothing; the access after it fills, and stabilization must have
+    // registered the new frame before fill_fast takes its Interleaved shortcut.
     let leaf_index = DATA >> 12;
     let old_leaf = ram
         .load_u64(at(PT_A + leaf_index * 8))
@@ -8249,10 +8259,17 @@ fn interleaved_scalar_fill_drains_pending_watch_and_registers_remapped_table() {
         .unwrap();
     ram.store_u64(at(PD_A), NEW_PT | P | RW, |_| {}).unwrap();
     assert!(ram.watch_pending_for(0));
+    let fills = engine.get().stats.tlb_fills;
     let (remapped_value, remapped_status) =
         run_scalar_mem_helper(&machine, engine.get(), DATA, false, 0);
     assert_eq!(remapped_status, 0);
     assert_eq!(remapped_value, initial_value);
+    assert!(!ram.watch_pending_for(0));
+    assert_eq!(engine.get().stats.tlb_fills, fills);
+    let (remapped_value, remapped_status) =
+        run_scalar_mem_helper(&machine, engine.get(), DATA, false, 0);
+    assert_eq!((remapped_value, remapped_status), (initial_value, 0));
+    assert_eq!(engine.get().stats.tlb_fills, fills + 1);
     assert!(ram.code_watch_any(at(NEW_PT)));
     assert!(!ram.watch_pending_for(0));
 

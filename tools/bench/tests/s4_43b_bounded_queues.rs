@@ -1267,19 +1267,42 @@ enum Watchdog<T> {
     TimedOut,
 }
 
+type Worker<T> = std::thread::JoinHandle<Result<T, Box<dyn std::any::Any + Send>>>;
+
+/// Runs `work` on its own thread for at most `timeout`. A thread that ended is joined here; a
+/// stuck one is returned and not waited for.
+///
+/// The heap counter is one for the process, so nothing of the watchdog may allocate or free
+/// while `work` measures. A channel did both: the thread of an earlier call ended, and freed,
+/// inside the first heap window of the next one on a loaded host ("-776 bytes left after
+/// drop"), and the receiver's first wait allocates beside a `work` that has already started.
+/// The thread is polled and joined instead: neither the poll nor the sleep touches the heap,
+/// and the join frees the thread's result after `work` has ended.
+fn watch<T: Send + 'static>(
+    timeout: Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> (Watchdog<T>, Option<Worker<T>>) {
+    let started = Instant::now();
+    let worker: Worker<T> =
+        std::thread::spawn(move || std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)));
+    while !worker.is_finished() {
+        if started.elapsed() >= timeout {
+            return (Watchdog::TimedOut, Some(worker));
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let outcome = match worker.join() {
+        Ok(Ok(value)) => Watchdog::Done(value),
+        Ok(Err(payload)) | Err(payload) => Watchdog::Panicked(payload),
+    };
+    (outcome, None)
+}
+
 fn run_with_watchdog<T: Send + 'static>(
     timeout: Duration,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Watchdog<T> {
-    let (sender, receiver) = mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = sender.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)));
-    });
-    match receiver.recv_timeout(timeout) {
-        Ok(Ok(value)) => Watchdog::Done(value),
-        Ok(Err(payload)) => Watchdog::Panicked(payload),
-        Err(_) => Watchdog::TimedOut,
-    }
+    watch(timeout, work).0
 }
 
 #[derive(Serialize)]
@@ -1431,11 +1454,17 @@ fn workload() -> Summary {
 
 #[test]
 fn bounded_queues_and_trace_under_churn() {
-    // Watchdog self-test: a stuck closure must be reported, not waited for.
-    let stuck = run_with_watchdog(Duration::from_millis(200), || {
-        std::thread::sleep(Duration::from_secs(2));
+    // Watchdog self-test: a stuck closure must be reported, not waited for. The closure is stuck
+    // until it is released here, and its thread is gone before the first heap window opens (a
+    // thread that slept on would end, and free, inside the window of some scenario).
+    let (release, gate) = mpsc::channel::<()>();
+    let (stuck, worker) = watch(Duration::from_millis(200), move || {
+        let _ = gate.recv();
     });
     assert!(matches!(stuck, Watchdog::TimedOut));
+    let worker = worker.expect("a stuck thread is handed back, not joined");
+    drop(release);
+    assert!(matches!(worker.join(), Ok(Ok(()))));
     let quick = run_with_watchdog(Duration::from_secs(5), || 7u32);
     assert!(matches!(quick, Watchdog::Done(7)));
 

@@ -339,3 +339,41 @@ SHA-256 `964c06921f09581255863ca0fac3bd7d8d1e35bca185903e4955dbaeea4fdf73`,
 Compat32 под сегментным опросом
 ([SMP testing](../testing/SMP.md#compat32-и-сегментный-опрос-после-слияния-main)).
 
+Полный прогон набора тестов на слитом дереве под нагрузкой хоста дал три
+отказа; все три воспроизводятся на чистом `main` `0ed27f3` и закрыты до
+коммита слияния:
+
+- гонка битов A/D в turbo `Parallel`: `fill_fast` после разбора журнала
+  публиковал запись TLB по обходу без повторной установки битов
+  ([ISSUE-802](../KNOWN_ISSUES.md#issue-802)) — дефект движка, исправлен,
+  добавлен детерминированный тест
+  ([SMP testing](../testing/SMP.md#биты-ad-заполнение-tlb-после-записи-соседа-issue-802));
+- `s4_43b_bounded_queues`: поток самопроверки сторожа освобождал память внутри
+  окна кучи первого сценария ([ISSUE-803](../KNOWN_ISSUES.md#issue-803)) —
+  правка теста;
+- `stage9_storage_kill`: `Child::wait` закрывал stdin потомка, и тот успевал
+  завершиться по `abort` раньше SIGKILL
+  ([ISSUE-804](../KNOWN_ISSUES.md#issue-804)) — правка теста.
+
+Итоговая проверка слитого дерева с этими правками (2026-12-04, release-runner
+SHA-256 `d96a5221bc1155f05d6ccb3761422b55455b03d9d5401cb6e540a9f246f8ef02`):
+
+- `cargo fmt --all -- --check`, `cargo check --workspace --all-targets --offline`
+  (26 предупреждений, как до ветки);
+- `cargo test --workspace --offline --no-fail-fast`: 190 целей, 15289 passed,
+  0 failed, 67 ignored;
+- K3200 против release-runner чистого `main` `0ed27f3`: COM1 и NVRAM совпадают
+  побайтно, снимок остановки — по всем 118 полям;
+- Windows 1 vCPU, 20 млрд инструкций: COM1, кадр и снимок остановки (148 полей)
+  совпадают с `main`; 14,93 с против 24,19 с у `main`;
+- Windows 2 vCPU `Interleaved`, 150 млн: COM1, кадр и снимок остановки
+  (384 поля) совпадают с `main`; 4,50 с;
+- Windows 2 vCPU `Parallel`: 3 млрд — 6,91 с, 48 млрд — 65,60 с; COM1 и кадр
+  совпадают с прогонами до правки `fill_fast` (6,83 с и 65,29 с), событий
+  ошибок устройств нет;
+- `firmware_boot_smoke.py`, `firmware_nvram_smoke.py`,
+  `firmware_esp_boot_smoke.py` проходят.
+
+Времена — одиночные прогоны. Правка `fill_fast` видимого гостю состояния
+в `Interleaved` не меняет (сверки выше) и на времени не сказалась.
+

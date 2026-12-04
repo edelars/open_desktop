@@ -378,6 +378,12 @@ fn run_child(op: &str, dir: &Path, at: &str) -> Outcome {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn child");
+    // The child waits at its kill point for the end of its stdin and aborts when it comes.
+    // `Child::wait` closes the stdin it still holds before it waits, and a child woken by that
+    // end can abort before the SIGKILL sent just before takes effect (seen on a loaded host as
+    // signal 6 instead of 9). The pipe is taken here and stays open until the child is reaped;
+    // it closes only when this function returns or unwinds (the parent gave up).
+    let _stdin = child.stdin.take().expect("stdin");
     let stdout = child.stdout.take().expect("stdout");
     let mut lines = BufReader::new(stdout).lines();
     let event = lines

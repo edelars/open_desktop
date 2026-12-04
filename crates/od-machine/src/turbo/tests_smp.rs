@@ -3672,6 +3672,96 @@ fn new_watch_revokes_a_sibling_write_tlb_before_its_next_store() {
     );
 }
 
+/// A peer clears the accessed and dirty bits of a leaf entry (a logged write to a watched table
+/// frame) after this engine's walk set them and before the fill of that walk. The fill drains the
+/// log, so nothing would later drop an entry published from it: the entry would serve every
+/// further access with the bits clear, also after the INVLPG a guest executes following such a
+/// write (the generated INVLPG leaves only when the log has something). Nothing is published; the
+/// next access walks, sets the bits and fills.
+#[test]
+fn a_fill_publishes_nothing_after_a_logged_write_cleared_the_bits_of_its_walk() {
+    const ACCESSED: u64 = 1 << 5;
+    const DIRTY: u64 = 1 << 6;
+    let mut machine = Machine::new(105);
+    machine.bus.set_execution_mode(ExecutionMode::Parallel);
+    let mut engine_b = engine(&machine, 1);
+    let memory = machine.bus.physical_memory();
+    let paging = crate::Long64ProbeConfig::new(CR0, PML4_A, CR4, EFER).unwrap();
+    let mut quantum_base = 0;
+    let mut instruction_budget = 1;
+    let mut env = super::super::RunEnv {
+        ram: memory,
+        paging,
+        context: context(),
+        engine: std::ptr::null_mut(),
+        rdtsc: None,
+        parallel_rdtsc: None,
+        fast: None,
+        irq: None,
+        executed_at_start: 0,
+        quantum_base: &mut quantum_base,
+        instruction_budget: &mut instruction_budget,
+        cpl: 0,
+        mode: super::super::CodeMode::Supervisor,
+        tick: None,
+        tsc_next: None,
+        fp: None,
+        fp_sse_declared: false,
+        mmio: None,
+        cr8: None,
+        native_stop: None,
+        kick_peer: None,
+    };
+    for write in [false, true] {
+        let kind = if write {
+            super::super::WalkKind::Write
+        } else {
+            super::super::WalkKind::Read
+        };
+        let wanted = if write { ACCESSED | DIRTY } else { ACCESSED };
+        // The entry of the page in the TLB the access uses (the engine has not run: the TLBs of
+        // the engine are those of this context).
+        let cached = |engine: &TurboEngine| {
+            let page = DATA_PTR >> 12;
+            let index = (page as usize) & (super::super::TLB_SIZE - 1);
+            let tlb = if write { &engine.wtlb } else { &engine.rtlb };
+            tlb[index].tag == page
+        };
+
+        let walk = engine_b
+            .stabilize_walk(&mut env, DATA_PTR, kind)
+            .expect("translation");
+        assert!(super::super::apply_ad(&walk, write));
+        let leaf = walk.count - 1;
+        let entry = at(walk.tables[leaf].expect("leaf table").get()
+            + ((DATA_PTR >> (39 - 9 * leaf)) & 0x1ff) * 8);
+        let value = memory.load_u64(entry).unwrap();
+        assert_eq!(value & wanted, wanted, "write={write}");
+
+        // The peer: the table frame is watched, so the write is logged for this engine.
+        memory
+            .store_u64(entry, value & !(ACCESSED | DIRTY), |_| {})
+            .unwrap();
+        assert!(memory.watch_pending_for(1));
+        assert!(
+            engine_b.fill_fast(&mut env, DATA_PTR, &walk, write),
+            "write={write}: the fill must refuse the walk whose bits the peer cleared"
+        );
+        assert!(!memory.watch_pending_for(1), "the fill drained the log");
+        assert!(!cached(&engine_b), "write={write}");
+        assert_eq!(memory.load_u64(entry).unwrap() & (ACCESSED | DIRTY), 0);
+
+        // The next access: a walk that sets the bits again, then the entry.
+        let walk = engine_b
+            .stabilize_walk(&mut env, DATA_PTR, kind)
+            .expect("translation");
+        assert!(super::super::apply_ad(&walk, write));
+        assert!(!engine_b.fill_fast(&mut env, DATA_PTR, &walk, write));
+        assert!(cached(&engine_b), "write={write}");
+        assert_eq!(memory.load_u64(entry).unwrap() & wanted, wanted);
+    }
+}
+
 #[test]
 fn watch_bits_and_overflow_are_owned_by_each_engine() {
     let mut machine = Machine::new(103);

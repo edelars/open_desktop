@@ -3334,7 +3334,12 @@ impl TurboEngine {
         }
     }
 
-    /// Fill a TLB entry from the caller's stabilized fast walk of `address`.
+    /// Fill a TLB entry from the caller's stabilized fast walk of `address`, whose accessed and
+    /// dirty bits the caller has set. `true`: nothing was published, because this engine's log
+    /// had to be drained or a table frame had to be watched first; the walk is then no longer
+    /// known to be the one whose bits are set. `false` is not "published": a write entry for a
+    /// watched page (a table frame, translated code) is not made either, and a caller that
+    /// needs the entry looks for its tag.
     fn fill_fast(
         &mut self,
         env: &mut RunEnv<'_>,
@@ -3344,19 +3349,15 @@ impl TurboEngine {
     ) -> bool {
         let ram = env.ram;
         if ram.watch_pending_for(self.engine_index) {
+            // A peer wrote a watched page since the caller walked and set the accessed and dirty
+            // bits of `walk`: the write may have cleared those bits (the write is logged, and the
+            // drain takes it from the log). An entry published now would stand for a walk that
+            // did not set them again, and nothing would be left in the log to drop it: the next
+            // access through the entry would leave the bits clear, as no processor does after
+            // the INVLPG that follows such a write. Nothing is published: the next access walks,
+            // sets its bits and fills the entry.
             self.drain_code_watch(ram);
-            let kind = if write {
-                WalkKind::Write
-            } else {
-                WalkKind::Read
-            };
-            let Some(fresh) = self.stabilize_walk(env, address, kind) else {
-                return true;
-            };
-            if fresh.physical != walk.physical || fresh.tables != walk.tables {
-                return true;
-            }
-            return self.fill_fast(env, address, &fresh, write);
+            return true;
         }
         let page = walk.physical >> 12;
         #[cfg(test)]
@@ -3381,22 +3382,13 @@ impl TurboEngine {
             (leaf, sequence)
         };
         if sequence != 0 {
+            // A table frame of `walk` was not watched: a peer may have written it, unlogged,
+            // since the caller set the bits of `walk` (and the wait drains this engine's log).
+            // The peers are waited for, so that the watch holds from here on, and nothing is
+            // published, as above.
             self.kick_pending_peers(ram, env.kick_peer);
-            if !self.wait_for_revocation(ram, sequence, env.kick_peer) {
-                return true;
-            }
-            let kind = if write {
-                WalkKind::Write
-            } else {
-                WalkKind::Read
-            };
-            let Some(fresh) = self.stabilize_walk(env, address, kind) else {
-                return true;
-            };
-            if fresh.physical != walk.physical || fresh.tables != walk.tables {
-                return true;
-            }
-            return self.fill_fast(env, address, &fresh, write);
+            let _ = self.wait_for_revocation(ram, sequence, env.kick_peer);
+            return true;
         }
         if write
             && (self.pt_frames.contains_key(&page)
@@ -3568,32 +3560,17 @@ impl TurboEngine {
         self.note_leaf_ref(leaf, reference);
     }
 
-    /// Fast-walk counterpart of [`Self::fill_atomic_pair`].
+    /// Fast-walk counterpart of [`Self::fill_atomic_pair`]: both entries from the caller's one
+    /// write walk, whose accessed and dirty bits the caller has set. No second walk stands in
+    /// for it: a walk made here would publish the read entry without setting the bits again,
+    /// and a fill that had to drain the log or watch a frame publishes nothing by itself.
     fn fill_atomic_pair_fast(
         &mut self,
         env: &mut RunEnv<'_>,
         address: u64,
         walk: &FastWalk,
     ) -> bool {
-        if self.fill_fast(env, address, walk, true) {
-            return false;
-        }
-        let Some(fresh) = self.stabilize_walk(env, address, WalkKind::Read) else {
-            return false;
-        };
-        if fresh.physical != walk.physical || fresh.tables != walk.tables {
-            return false;
-        }
-        let (_, _, sequence) = self.watch_tables(env.ram, &fresh.tables);
-        if sequence != 0 {
-            self.kick_pending_peers(env.ram, env.kick_peer);
-            let _ = self.wait_for_revocation(env.ram, sequence, env.kick_peer);
-            return false;
-        }
-        if self.fill_fast(env, address, &fresh, false) {
-            return false;
-        }
-        true
+        !self.fill_fast(env, address, walk, true) && !self.fill_fast(env, address, walk, false)
     }
 }
 
