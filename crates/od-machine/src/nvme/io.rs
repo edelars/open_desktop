@@ -143,6 +143,9 @@ fn read(
 ) -> Result<Completion, Status> {
     let transfer = check_transfer(state, command)?;
     let backend = state.backend.as_mut().ok_or(Status::NAMESPACE_NOT_READY)?;
+    if state.write_cache_enabled && command.cdw12 & (1 << 30) != 0 {
+        backend.flush().map_err(|_| Status::INTERNAL_ERROR)?;
+    }
     let mut data = vec![0u8; transfer.bytes()];
     backend
         .read_sectors(transfer.lba, &mut data)
@@ -168,9 +171,12 @@ fn write(
     // leaves the disk unchanged.
     let data = read_from_host(dma, command.prp1, command.prp2, transfer.bytes())?;
     let backend = state.backend.as_mut().ok_or(Status::NAMESPACE_NOT_READY)?;
-    backend
-        .write_sectors(transfer.lba, &data)
-        .map_err(|_| Status::INTERNAL_ERROR)?;
+    if state.write_cache_enabled && command.cdw12 & (1 << 30) == 0 {
+        backend.write_sectors_cached(transfer.lba, &data)
+    } else {
+        backend.write_sectors(transfer.lba, &data)
+    }
+    .map_err(|_| Status::INTERNAL_ERROR)?;
     state.io.write_commands += 1;
     state.io.sectors_written += transfer.sectors;
     Ok(Completion::ok(0))

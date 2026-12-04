@@ -1,0 +1,122 @@
+{
+  "order": [
+    "off",
+    "on",
+    "on",
+    "off",
+    "off",
+    "on"
+  ],
+  "trials": [
+    {
+      "mode": "off",
+      "duration_s": 9.860657271,
+      "duration_bounds_ns": [
+        9858146417,
+        9863168125
+      ],
+      "mib_s": 0.8113049445018076,
+      "runner_nice": -5,
+      "cache": null,
+      "guest_success_marker": true,
+      "hashes_verified": true
+    },
+    {
+      "mode": "on",
+      "duration_s": 0.184429646,
+      "duration_bounds_ns": [
+        181555667,
+        187303625
+      ],
+      "mib_s": 43.37697422029428,
+      "runner_nice": -5,
+      "cache": {
+        "ordinal": 2,
+        "terminal_flush": "ok"
+      },
+      "guest_success_marker": true,
+      "hashes_verified": true
+    },
+    {
+      "mode": "on",
+      "duration_s": 0.1578375415,
+      "duration_bounds_ns": [
+        155448250,
+        160226833
+      ],
+      "mib_s": 50.68502666711898,
+      "runner_nice": -5,
+      "cache": {
+        "ordinal": 2,
+        "terminal_flush": "ok"
+      },
+      "guest_success_marker": true,
+      "hashes_verified": true
+    },
+    {
+      "mode": "off",
+      "duration_s": 8.9512562705,
+      "duration_bounds_ns": [
+        8948985916,
+        8953526625
+      ],
+      "mib_s": 0.8937292999157017,
+      "runner_nice": -5,
+      "cache": null,
+      "guest_success_marker": true,
+      "hashes_verified": true
+    },
+    {
+      "mode": "off",
+      "duration_s": 9.0442366665,
+      "duration_bounds_ns": [
+        9041723167,
+        9046750166
+      ],
+      "mib_s": 0.8845412050783822,
+      "runner_nice": -5,
+      "cache": null,
+      "guest_success_marker": true,
+      "hashes_verified": true
+    },
+    {
+      "mode": "on",
+      "duration_s": 0.0581878125,
+      "duration_bounds_ns": [
+        55667250,
+        60708375
+      ],
+      "mib_s": 137.48583519959615,
+      "runner_nice": -5,
+      "cache": {
+        "ordinal": 2,
+        "terminal_flush": "ok"
+      },
+      "guest_success_marker": true,
+      "hashes_verified": true
+    }
+  ],
+  "common": {
+    "runner_sha256": "b33057dec1fe8fb79158f844be34d0c542532cea58176edd2720a7fb715fd83b",
+    "rom_sha256": "60622625a337666f3ad092c2bf195f1423cd333b708dea56232f38ee3d8df632",
+    "efi_sha256": "5ada60b63e11fc4dcfd0c882a1fe059a64470043fa50b33d9e22a73774724d53",
+    "efi_source_sha256": "028e494087d1a51e9652d3476d87f6387028547e9d2f3b844d0cf82abc0eb609",
+    "source_full_sha256_before": "b73aed0593a3c97fd193de0bddc4172347e29fe6ec1a0482f217d80279456cc0",
+    "source_region_sha256": "a64f7ab63b4e68257c81b1f18a95c2eacc6690625ad999fba83c5a1c3b234176",
+    "source_bytes": 8388608,
+    "efi_call_bytes": 131072,
+    "underlying_nvme_chunk_bytes": 4096
+  },
+  "median_mib_s": {
+    "off": 0.8845412050783822,
+    "on": 50.68502666711898
+  },
+  "speedup": 57.30092207816097,
+  "environment": {
+    "hardware": "Apple M3 Max",
+    "host": "macOS 26.7.1 arm64",
+    "profile": "standalone UEFI in Windows CPU profile 2i, 4 GiB, file-backed PCI NVMe",
+    "concurrent": "Windows 2i install and local Graphify indexing",
+    "duration": "host-observed START-to-DONE bounds; DONE follows guest FlushBlocks"
+  }
+}

@@ -3229,6 +3229,13 @@ fn run_cpl0_set_loop_impl<
     // instruction: the hot path stays as it was).
     let msr_gp_journal = bus.machine().msr_gp_journal().cloned();
     let (exit, page_fault, memory_error) = loop {
+        let compatibility32 = set.has_iretq_compatibility32()
+            && od_isa::execute::cpl3_compatibility32_state(state, paging.efer());
+        let unsupported_compat = set.has_iretq_compatibility32()
+            && paging.efer() & (1 << 10) != 0
+            && state.cs_selector.is_some_and(|selector| selector & 3 == 3)
+            && state.cs_cache.is_some_and(|cs| cs.flags & 2 == 0)
+            && !compatibility32;
         // S7-32 slice R: the walker snapshot follows CR0 at every instruction boundary (rebuilt
         // after a step that changed it, below); nothing else in the loop writes CR0.
         debug_assert_eq!(
@@ -3244,6 +3251,8 @@ fn run_cpl0_set_loop_impl<
                 && !mmio_written
                 && !pit_write_pending
                 && instructions_executed > quantum_base
+                && !compatibility32
+                && !unsupported_compat
                 && let Some(hook) = turbo.as_mut()
                 && let Some(fast) = hook.fast_quantum.as_mut()
             {
@@ -3289,6 +3298,13 @@ fn run_cpl0_set_loop_impl<
                 None,
             );
         }
+        if unsupported_compat {
+            break (
+                PagedCpl0SetExit::Rejected(Cpl0ProfileSetInputError::WrongMode),
+                None,
+                None,
+            );
+        }
         // S4-39c: the entry follows the CPL of the state (the RPL of the CS selector). RPL 3 is
         // the CPL3 entry under `with_user_mode`; without it a CS with RPL 3 is refused before
         // anything runs, so user code never executes through the CPL0 entry (review S4-39b, 3).
@@ -3308,6 +3324,11 @@ fn run_cpl0_set_loop_impl<
         }
         let context = if cpl3 {
             AccessContext {
+                mode: if compatibility32 {
+                    InstructionMode::Compatibility32
+                } else {
+                    context.mode
+                },
                 privilege: od_isa::memory::PrivilegeLevel::Ring3,
                 ..context
             }
@@ -3341,7 +3362,8 @@ fn run_cpl0_set_loop_impl<
         // S4-38L4i: one peek serves the CPUID boundary and the recorder (no guest state is
         // written; the cache statistics move, see the doc of this function).
         // S7-31q: the call trace (opt-in) looks at RIP first; a page offset filter keeps it cheap.
-        if let Some(recorder) = checkpoints.as_deref_mut()
+        if !compatibility32
+            && let Some(recorder) = checkpoints.as_deref_mut()
             && recorder.is_call_candidate(state.rip)
             && let Ok(physical) = crate::page_walk::translate_long64_2m_ram_read_only(
                 bus.ram(),
@@ -3378,10 +3400,11 @@ fn run_cpl0_set_loop_impl<
                 },
             );
         }
-        let wants_boundary = checkpoints
-            .as_deref()
-            .is_some_and(CheckpointRecorder::wants_boundary);
-        let cpuid_leaf = if cpuid_boundary || wants_boundary {
+        let wants_boundary = !compatibility32
+            && checkpoints
+                .as_deref()
+                .is_some_and(CheckpointRecorder::wants_boundary);
+        let cpuid_leaf = if !compatibility32 && (cpuid_boundary || wants_boundary) {
             cpuid_leaf_at_rip(state, bus.ram(), &paging, context, cache)
         } else {
             None
@@ -3416,8 +3439,20 @@ fn run_cpl0_set_loop_impl<
         {
             break (PagedCpl0SetExit::CpuidDivergence { leaf }, None, None);
         }
+        // The compatibility native candidate requires explicit per-engine opt-in.
+        let compat_native = compatibility32
+            && od_isa::compatibility32::admitted(state, paging.efer(), context)
+            && state
+                .cs_cache
+                .is_some_and(|cs| cs.base == 0 && cs.limit == u32::MAX)
+            && state.sti_shadow != Some(od_isa::StiShadow::Blocking)
+            && turbo
+                .as_ref()
+                .is_some_and(|hook| hook.engine.compatibility32_enabled);
         // The turbo engine: generated code runs what it can from here.
-        if let Some(hook) = turbo.as_mut() {
+        if (!compatibility32 || compat_native)
+            && let Some(hook) = turbo.as_mut()
+        {
             if turbo_rdtsc_next == Some(state.rip)
                 && let Some(source) = rdtsc.as_mut()
             {
@@ -3455,7 +3490,11 @@ fn run_cpl0_set_loop_impl<
             // key of its code: templates at CPL3 except with CR0.AM and RFLAGS.AC; CPL 1 and 2 and
             // a CPL3 state the CPL3 entry refuses have none and leave the engine out).
             if turbo_force_slow != Some(state.rip)
-                && let Some(mode) = crate::turbo::CodeMode::of(state, set, &paging)
+                && let Some(mode) = if compat_native {
+                    Some(crate::turbo::CodeMode::Compatibility32)
+                } else {
+                    crate::turbo::CodeMode::of(state, set, &paging)
+                }
                 && (crate::turbo::admits(state) || in_shadow)
             {
                 let masked = polled
@@ -3569,7 +3608,7 @@ fn run_cpl0_set_loop_impl<
                 } else {
                     instruction_budget - instructions_executed
                 };
-                if !in_shadow && !known {
+                if !in_shadow && !known && !exact_irq_poll {
                     hook.engine.stats.irq_observation_unknown_budget_one += 1;
                     if state.rflags & RFLAGS_IF == 0 {
                         hook.engine
@@ -3771,15 +3810,17 @@ fn run_cpl0_set_loop_impl<
                 }
             }
             turbo_force_slow = None;
-            hook.engine.note_general_step(state);
+            if !compatibility32 {
+                hook.engine.note_general_step(state);
+            }
         }
-        if let Some(hook) = turbo.as_mut() {
+        if !compatibility32 && let Some(hook) = turbo.as_mut() {
             hook.engine.drain_code_watch(bus.ram());
         }
         let instruction_rip = state.rip;
         // PERF-20: the instruction about to run, decoded read-only (no accessed/dirty bit, no cache
         // or counter moves), and the CPL it runs at; counted below once it retired.
-        let (histogram_instruction, histogram_cpl) = if HISTOGRAM_ENABLED {
+        let (histogram_instruction, histogram_cpl) = if HISTOGRAM_ENABLED && !compatibility32 {
             (
                 histogram_decode(instruction_rip, bus.ram(), &paging, context),
                 state.cs_selector.map_or(0, |selector| (selector & 3) as u8),
@@ -3788,8 +3829,10 @@ fn run_cpl0_set_loop_impl<
             (None, 0)
         };
         let mut trace_before = None;
-        if let Some(observations) = execution_observations.as_deref_mut() {
+        if execution_observations.is_some() {
             last_instruction_rip = Some(instruction_rip);
+        }
+        if !compatibility32 && let Some(observations) = execution_observations.as_deref_mut() {
             if ELF_COPY_ENABLED {
                 if instruction_rip == LINUX_ELF_STACK_ALIGN_BEFORE_RIP
                     || instruction_rip == LINUX_ELF_STACK_ALIGN_AFTER_RIP
@@ -3860,22 +3903,27 @@ fn run_cpl0_set_loop_impl<
         let pending_post_iret = execution_observations
             .as_deref()
             .and_then(LinuxExecutionObservationCollector::pending_post_iret);
-        let resume_flag_is_iretq =
-            resume_flag_before && iretq_at_rip(state, bus.ram(), &paging, context, cache);
+        let resume_flag_is_iretq = !compatibility32
+            && resume_flag_before
+            && iretq_at_rip(state, bus.ram(), &paging, context, cache);
         // The selected diagnostic uses the same opcode check but bypasses the fetch cache so it
         // does not perturb cache hit/miss counters while waiting for the selected return.
-        let selected_return_is_iretq =
-            pending_post_iret.is_some() && iretq_at_rip(state, bus.ram(), &paging, context, None);
+        let selected_return_is_iretq = !compatibility32
+            && pending_post_iret.is_some()
+            && iretq_at_rip(state, bus.ram(), &paging, context, None);
         let iretq_detected = resume_flag_is_iretq || selected_return_is_iretq;
         let clear_resume_flag = resume_flag_before && !resume_flag_is_iretq;
         // S4-14h: under `GuestOnly` the guest's own invalidations flush the cache. `INVLPG` is
         // peeked before the step (read-only, through the cache like the fetch itself); CR0/CR4
         // are compared around it.
-        let invlpg_pending = guest_only && invlpg_at_rip(state, bus.ram(), &paging, context, cache);
+        let invlpg_pending = !compatibility32
+            && guest_only
+            && invlpg_at_rip(state, bus.ram(), &paging, context, cache);
         // S4-13c: the shadows of a `WriteWatch` cache learn of a retired `INVLPG` too. The peek
         // bypasses the cache (read-only walk), so neither the counters nor the order of the cache
         // move; a `GuestOnly` cache tells them itself.
-        let sweep_invlpg_pending = !guest_only
+        let sweep_invlpg_pending = !compatibility32
+            && !guest_only
             && cache.is_some_and(FetchTranslationCache::sweep_active)
             && invlpg_at_rip(state, bus.ram(), &paging, context, None);
         let control_before = (state.cr0, state.cr4);
@@ -3899,12 +3947,12 @@ fn run_cpl0_set_loop_impl<
             paging,
             instruction_rip,
             &mut watch,
-            cache,
+            if compatibility32 { None } else { cache },
             Some(&walks),
         );
         memory.capture_page_fault_trace = execution_observations.is_some();
         memory.descriptor_gate = split_gate;
-        if let Some(hook) = turbo.as_mut() {
+        if !compatibility32 && let Some(hook) = turbo.as_mut() {
             // ADR-0023 slice C5a: the engine runs CPL3 too and hands the step its decode of an
             // instruction without generated code; the decoder does not depend on the CPL.
             memory.turbo_insn = hook.engine.take_slow_decode(instruction_rip);
@@ -3919,7 +3967,38 @@ fn run_cpl0_set_loop_impl<
             .as_mut()
             .map(|source| &mut **source as &mut dyn FnMut() -> u64);
         let rax_before = state.gpr[od_isa::Register::Rax as usize];
-        let result = if let Some(source) = parallel_rdtsc.as_deref_mut() {
+        let result = if compatibility32 {
+            match od_isa::compatibility32::step_with_effects(
+                state,
+                &mut memory,
+                paging.efer(),
+                context,
+            ) {
+                Ok((od_isa::compatibility32::Step::Retired, defined)) => Ok(Cpl0ProfileSetResult {
+                    exit: Cpl0ProfileSetExit::Run(RunExit::InstructionBudgetExhausted),
+                    instructions_executed: 1,
+                    rflags_defined: defined.apply(current_rflags_defined),
+                }),
+                Ok((od_isa::compatibility32::Step::Unsupported { opcode }, _)) => {
+                    Ok(Cpl0ProfileSetResult {
+                        exit: Cpl0ProfileSetExit::Run(RunExit::Unsupported { opcode }),
+                        instructions_executed: 0,
+                        rflags_defined: current_rflags_defined,
+                    })
+                }
+                Ok((od_isa::compatibility32::Step::InvalidState, _)) => {
+                    Err(Cpl0ProfileSetInputError::WrongMode)
+                }
+                Err(error) => Ok(Cpl0ProfileSetResult {
+                    exit: Cpl0ProfileSetExit::Run(match error {
+                        MemoryError::Architectural(fault) => RunExit::Fault(fault),
+                        other => RunExit::MemoryError(other),
+                    }),
+                    instructions_executed: 0,
+                    rflags_defined: current_rflags_defined,
+                }),
+            }
+        } else if let Some(source) = parallel_rdtsc.as_deref_mut() {
             let mut checked = || {
                 let (value, deadline) = source(instructions_executed)?;
                 parallel_boundary.set(deadline);
@@ -3999,7 +4078,8 @@ fn run_cpl0_set_loop_impl<
             // S7-32 slice R (`--cr0-log`): a `MOV CR0` that did not retire. Only with the journal:
             // the instruction is decoded again read-only (no accessed bit, no cache) from the
             // walker snapshot, on the path of a fault or a refusal only.
-            if let Some(journal) = cr0_journal
+            if !compatibility32
+                && let Some(journal) = cr0_journal
                 && done.instructions_executed == 0
                 && let Some(outcome) = match &done.exit {
                     Cpl0ProfileSetExit::Run(RunExit::Fault(fault)) => {
@@ -4098,8 +4178,14 @@ fn run_cpl0_set_loop_impl<
                     .filter(|_| fault.vector == 14)
                     .map(|_| {
                         let rbp = state.gpr[od_isa::Register::Rbp as usize];
-                        let (frame_chain, frame_chain_end) =
-                            memory.capture_fault_frame_chain(instruction_rip, rbp);
+                        let (frame_chain, frame_chain_end) = if compatibility32 {
+                            (
+                                Vec::new(),
+                                crate::FrameChainEnd::CompatibilityModeNotCaptured,
+                            )
+                        } else {
+                            memory.capture_fault_frame_chain(instruction_rip, rbp)
+                        };
                         FaultingPageFaultContext {
                             cr3: reported_cr3,
                             rsp: state.gpr[od_isa::Register::Rsp as usize],
@@ -4230,10 +4316,21 @@ fn run_cpl0_set_loop_impl<
         }
         let (page_fault, memory_error) = (memory.page_fault.take(), memory.memory_error.take());
         drop(memory);
-        let result = match result {
+        let mut result = match result {
             Ok(result) => result,
             Err(error) => break (PagedCpl0SetExit::Rejected(error), page_fault, memory_error),
         };
+        // The opt-in CPL3 IRETQ uses StopAddress to end its Long64 batch. The machine loop owns
+        // the next mode boundary and may continue there (or stop on budget/IRQ policy).
+        if cpl3
+            && !compatibility32
+            && set.has_iretq_compatibility32()
+            && result.instructions_executed == 1
+            && matches!(result.exit, Cpl0ProfileSetExit::Run(RunExit::StopAddress))
+            && od_isa::execute::cpl3_compatibility32_state(state, paging.efer())
+        {
+            result.exit = Cpl0ProfileSetExit::Run(RunExit::InstructionBudgetExhausted);
+        }
         // S4-39f: the syscall journal. A retired instruction of the CPL3 entry that left CPL3 is
         // the `SYSCALL` (the only form of the allow-list that changes the CPL); a committed
         // return to CPL3 from the CPL0 entry is a `SYSRETQ` when the instruction is one (an
@@ -4342,7 +4439,15 @@ fn run_cpl0_set_loop_impl<
             }
         }
         instructions_executed += result.instructions_executed;
+        if compatibility32
+            && result.instructions_executed > 0
+            && let Some(hook) = turbo.as_mut()
+        {
+            hook.engine
+                .note_compatibility32_retired(result.instructions_executed);
+        }
         if HISTOGRAM_ENABLED
+            && !compatibility32
             && result.instructions_executed > 0
             && let Some(recorder) = checkpoints.as_deref_mut()
         {
@@ -7355,6 +7460,40 @@ mod tests {
         put(&mut bus, 0x4000, 0x7007);
         put(&mut bus, 0x5000, data_pte);
         bus
+    }
+
+    #[test]
+    fn compatibility32_fetch_uses_cs_base_and_reports_user_page_fault() {
+        let mut bus = bus(0); // DATA_LINEAR's leaf is absent; its upper levels are user-accessible.
+        let mut state = LongModeState::default();
+        state.rip = 0x400000;
+        state.cs_selector = Some(0x23);
+        state.cs_cache = Some(CodeSegmentDescriptorCache {
+            base: 0x400000,
+            limit: u32::MAX,
+            access: 0xfb,
+            flags: 0xc,
+        });
+        let before = state.clone();
+        let mut callback = |_| {};
+        let mut memory = adapter(&mut bus, &mut callback);
+        let context = AccessContext {
+            mode: InstructionMode::Compatibility32,
+            privilege: PrivilegeLevel::Ring3,
+            origin: AccessOrigin::Explicit,
+        };
+        let result = od_isa::compatibility32::step(&mut state, &mut memory, EFER, context);
+        assert!(matches!(
+            result,
+            Err(MemoryError::Architectural(ArchitecturalFault {
+                vector: 14,
+                error_code: Some(0x14),
+                linear_address: Some(DATA_LINEAR)
+            }))
+        ));
+        assert_eq!(state, before);
+        let fault = memory.page_fault.as_ref().unwrap();
+        assert_eq!(fault.fault().linear_address, Some(DATA_LINEAR));
     }
 
     #[derive(Default)]

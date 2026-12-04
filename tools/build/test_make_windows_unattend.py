@@ -95,10 +95,7 @@ class StructureTest(GeneratorTestBase):
     def test_default_disk_index_and_partitions(self) -> None:
         root = self.parse()
         setup = component(root, "windowsPE", "Microsoft-Windows-Setup")
-        self.assertEqual(setup.findtext("u:DiskConfiguration/u:Disk/u:DiskID", namespaces=NS), "0")
-        self.assertEqual(setup.findtext("u:DiskConfiguration/u:Disk/u:WillWipeDisk", namespaces=NS), "true")
-        types = [p.findtext("u:Type", namespaces=NS) for p in setup.findall(".//u:CreatePartition", NS)]
-        self.assertEqual(types, ["EFI", "MSR", "Primary"])
+        self.assertIsNone(setup.find("u:DiskConfiguration", NS))
         os_image = setup.find("u:ImageInstall/u:OSImage", NS)
         self.assertEqual(os_image.findtext("u:InstallFrom/u:MetaData/u:Key", namespaces=NS), "/IMAGE/INDEX")
         self.assertEqual(os_image.findtext("u:InstallFrom/u:MetaData/u:Value", namespaces=NS), "6")
@@ -110,13 +107,12 @@ class StructureTest(GeneratorTestBase):
     def test_disk_id_size_and_image_index_parameters(self) -> None:
         root = self.parse("--disk-id", "2", "--disk-size-gib", "80", "--image-index", "4", "--image-path", "install.swm")
         setup = component(root, "windowsPE", "Microsoft-Windows-Setup")
-        self.assertEqual(setup.findtext("u:DiskConfiguration/u:Disk/u:DiskID", namespaces=NS), "2")
+        self.assertIsNone(setup.find("u:DiskConfiguration", NS))
         self.assertEqual(setup.findtext("u:ImageInstall/u:OSImage/u:InstallTo/u:DiskID", namespaces=NS), "2")
         self.assertEqual(setup.findtext("u:ImageInstall/u:OSImage/u:InstallFrom/u:MetaData/u:Value", namespaces=NS), "4")
         self.assertEqual(setup.findtext("u:ImageInstall/u:OSImage/u:InstallFrom/u:Path", namespaces=NS), "install.swm")
         check = setup.findtext("u:RunSynchronous/u:RunSynchronousCommand/u:Path", namespaces=NS)
-        self.assertIn("Disk 2 ", check)
-        self.assertIn("80 GB", check)
+        self.assertIn("call !p!!h! 2 80", check)
 
     def test_size_check_runs_in_windowspe_and_shuts_down_on_mismatch(self) -> None:
         root = self.parse()
@@ -125,23 +121,27 @@ class StructureTest(GeneratorTestBase):
         self.assertEqual(len(commands), 1)
         self.assertEqual(commands[0].findtext("u:Order", namespaces=NS), "1")
         path = commands[0].findtext("u:Path", namespaces=NS)
-        self.assertIn("diskpart", path)
-        self.assertTrue(path.rstrip('"').endswith("|| wpeutil shutdown"), path)
-        self.assertIn("Disk 0  *Online  *64 GB ", path)
+        self.assertIn("sources\\od8prep.cmd", path)
+        self.assertIn("cmd /d /v:on /c", path)
+        self.assertIn("if !n!==1 (call !p!!h! 0 64) else (for /l %z in (0,0,1) do @wpeutil shutdown)", path)
 
-    def test_size_check_pattern_matches_diskpart_output(self) -> None:
-        # findstr has no "+": emulate its subset (. * literal) with re for the shipped pattern.
-        path = gen.size_check_command(0, 64)
-        pattern = re.search(r'/c:"([^"]+)"', path).group(1)
-        regex = re.compile(pattern)
-        self.assertTrue(regex.search("  Disk 0    Online           64 GB      0 B        *"))
-        self.assertFalse(regex.search("  Disk 0    Online          164 GB      0 B        *"))
-        self.assertFalse(regex.search("  Disk 0    Online           65 GB      0 B        *"))
-        self.assertFalse(regex.search("  Disk 01   Online           64 GB      0 B        *"))
-        self.assertFalse(regex.search("  Disk 1    Online           64 GB      0 B        *"))
+    def test_launcher_command_is_under_practical_length_bound(self) -> None:
+        # This is a local bound, not a claimed schema limit for windowsPE Path.
+        self.assertLess(len(gen.size_check_command(31, 1023)), 240)
+
+    def test_disk_guard_uses_builtins_and_precedes_partitioning(self) -> None:
+        helper = (ROOT / "tools/build/od8prep.cmd").read_text()
+        self.assertNotIn("findstr /", helper.lower())
+        self.assertIn('for /f "usebackq tokens=1-7"', helper)
+        self.assertIn('if defined seen_%%b goto fail', helper)
+        self.assertIn('for /f "delims=0123456789" %%h in ("%%b") do goto fail', helper)
+        self.assertLess(helper.index('if not "%%c"=="Online" goto fail'), helper.index('echo clean'))
+        self.assertLess(helper.index('if not "!disks!"=="3" goto fail'), helper.index('echo clean'))
+        self.assertLess(helper.index('if not "!matches!"=="1" goto fail'), helper.index('echo clean'))
+        self.assertLess(helper.index('if not "!target!"=="%~1" goto fail'), helper.index('echo clean'))
 
     def test_autologon_and_firstlogon(self) -> None:
-        root = self.parse("--payload-label", "OD8TEST")
+        root = self.parse("--payload-label", "OD8PAYLOAD", "--payload-dir", "OD8")
         shell = component(root, "oobeSystem", "Microsoft-Windows-Shell-Setup")
         self.assertEqual(shell.findtext("u:AutoLogon/u:LogonCount", namespaces=NS), "1")
         self.assertEqual(shell.findtext("u:AutoLogon/u:Enabled", namespaces=NS), "true")
@@ -150,12 +150,13 @@ class StructureTest(GeneratorTestBase):
         self.assertEqual(shell.findtext("u:UserAccounts/u:LocalAccounts/u:LocalAccount/u:Group", namespaces=NS), "Administrators")
         commands = shell.findall("u:FirstLogonCommands/u:SynchronousCommand", NS)
         lines = [c.findtext("u:CommandLine", namespaces=NS) for c in commands]
-        self.assertEqual([c.findtext("u:Order", namespaces=NS) for c in commands], ["1", "2"])
+        self.assertEqual([c.findtext("u:Order", namespaces=NS) for c in commands], ["1"])
         self.assertIn("/v AutoLogonCount /t REG_DWORD /d 0", lines[0])
-        self.assertIn("-FileSystemLabel 'OD8TEST'", lines[1])
+        self.assertIn("if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}", lines[0])
+        self.assertLess(lines[0].index("AutoLogonCount"), lines[0].index("-FileSystemLabel 'OD8PAYLOAD'"))
         # DriveLetter is a Char: "$v.DriveLetter + ':\\...'" does not concatenate in PowerShell, so the path is built with -f.
-        self.assertIn("powershell.exe -NoProfile -ExecutionPolicy Bypass -File ('{0}:\\OD8\\firstlogon.ps1' -f $v.DriveLetter)", lines[1])
-        self.assertIsNone(re.search(r"DriveLetter\s*\+|\+\s*\$\w+\.DriveLetter", lines[1]), lines[1])
+        self.assertIn("powershell.exe -NoProfile -ExecutionPolicy Bypass -File ('{0}:\\OD8\\firstlogon.ps1' -f $v.DriveLetter)", lines[0])
+        self.assertIsNone(re.search(r"DriveLetter\s*\+|\+\s*\$\w+\.DriveLetter", lines[0]), lines[0])
         for line in lines:
             self.assertNotIn(PASSWORD, line)
         for flag in ("HideEULAPage", "HideOnlineAccountScreens", "HideWirelessSetupInOOBE"):
@@ -180,6 +181,54 @@ class StructureTest(GeneratorTestBase):
 
 
 class DeterminismAndSecretTest(GeneratorTestBase):
+    def test_compact_os_disable_is_explicit_and_auto_is_byte_identical(self) -> None:
+        default, default_path = self.generate(name='default.xml')
+        explicit, explicit_path = self.generate('--compact-os', 'auto', name='auto.xml')
+        disabled, disabled_path = self.generate('--compact-os', 'disable', name='disable.xml')
+        self.assertEqual((default.returncode, explicit.returncode, disabled.returncode), (0, 0, 0))
+        self.assertEqual(default_path.read_bytes(), explicit_path.read_bytes())
+        for path, expected in ((default_path, None), (disabled_path, 'false')):
+            root = ET.parse(path).getroot()
+            setup = component(root, 'windowsPE', 'Microsoft-Windows-Setup')
+            self.assertEqual(setup.findtext('u:ImageInstall/u:OSImage/u:Compact', namespaces=NS), expected)
+            self.assertEqual(len(root.findall('.//u:Compact', NS)), 0 if expected is None else 1)
+        with self.assertRaises(gen.UnattendError):
+            gen.build_unattend(gen.Options(password=PASSWORD, compact_os='unsupported'))
+
+    def test_optional_product_key_selection_is_private_and_not_activation(self) -> None:
+        key = 'AAAAA-BBBBB-CCCCC-DDDDD-EEEEE'  # Synthetic shape only; not a real key.
+        key_file = self.tmp / 'private-key-file'
+        key_file.write_text(key + '\n', encoding='ascii')
+        result, out = self.generate('--product-key-file', str(key_file))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(key, result.stdout + result.stderr)
+        self.assertNotIn(str(key_file), result.stdout + result.stderr)
+        self.assertEqual(out.stat().st_mode & 0o777, 0o600)
+        root = ET.parse(out).getroot()
+        setup = component(root, 'windowsPE', 'Microsoft-Windows-Setup')
+        self.assertEqual(setup.findtext('u:UserData/u:ProductKey/u:Key', namespaces=NS), key)
+        self.assertEqual(setup.findtext('u:UserData/u:ProductKey/u:WillShowUI', namespaces=NS), 'Never')
+        shell = component(root, 'oobeSystem', 'Microsoft-Windows-Shell-Setup')
+        self.assertIsNone(shell.find('u:ProductKey', NS))
+        self.assertNotIn(key, repr(gen.Options(password=PASSWORD, product_key=key)))
+
+    def test_invalid_product_key_does_not_expose_secret_or_path(self) -> None:
+        key_file = self.tmp / 'sensitive-key-path'
+        for bad in ('wrong-secret', 'aaaaa-bbbbb-ccccc-ddddd-eeeee', 'AAAAA-BBBBB-CCCCC-DDDDD-EEEE!', 'AAAAA-BBBBB-CCCCC-DDDDD-EEEEE\n\n'):
+            key_file.write_text(bad, encoding='ascii')
+            result, out = self.generate('--product-key-file', str(key_file))
+            self.assertEqual(result.returncode, 2)
+            self.assertFalse(out.exists())
+            self.assertNotIn(bad.strip(), result.stdout + result.stderr)
+            self.assertNotIn(str(key_file), result.stdout + result.stderr)
+        with self.assertRaises(gen.UnattendError):
+            gen.build_unattend(gen.Options(password=PASSWORD, product_key='invalid'))
+        key_file.unlink()
+        result, out = self.generate('--product-key-file', str(key_file))
+        self.assertEqual(result.returncode, 2)
+        self.assertFalse(out.exists())
+        self.assertNotIn(str(key_file), result.stdout + result.stderr)
+
     def test_same_inputs_same_bytes_and_printed_hash_matches(self) -> None:
         first, out1 = self.generate(name="one.xml")
         second, out2 = self.generate(name="two.xml")
@@ -246,6 +295,18 @@ class ErrorTest(GeneratorTestBase):
             result, out = self.generate(*bad)
             self.assertEqual(result.returncode, 2, bad)
             self.assertFalse(out.exists(), bad)
+
+    def test_nondefault_payload_settings_rejected_by_cli_and_library(self) -> None:
+        for flag, value, field, supported in (
+            ("--payload-label", "OD8TEST", "payload_label", "OD8PAYLOAD"),
+            ("--payload-dir", "OTHER", "payload_dir", "OD8"),
+        ):
+            result, out = self.generate(flag, value)
+            self.assertEqual(result.returncode, 2)
+            self.assertFalse(out.exists())
+            self.assertIn(supported, result.stderr)
+            with self.assertRaisesRegex(gen.UnattendError, supported):
+                gen.build_unattend(gen.Options(password=PASSWORD, **{field: value}))
 
     def test_output_inside_repository_outside_work_is_refused(self) -> None:
         target = ROOT / "tools/build/should_not_exist_autounattend.xml"

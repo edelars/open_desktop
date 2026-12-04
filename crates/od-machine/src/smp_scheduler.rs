@@ -1072,6 +1072,7 @@ pub(crate) struct BoardSmpHost<'a, 'h, R> {
     board: &'a mut LoadedFirmwareBoard,
     run: R,
     standalone_linux: bool,
+    compatibility32: bool,
     long_mode_ns: Vec<Option<u64>>,
     diagnostic_retired: u64,
     quantum_hook: Option<&'h mut (dyn FnMut(&LoadedFirmwareBoard, crate::QuantumProgress) + 'h)>,
@@ -1100,6 +1101,7 @@ where
             board,
             run,
             standalone_linux: false,
+            compatibility32: false,
             long_mode_ns: vec![None; count],
             diagnostic_retired: 0,
             quantum_hook: None,
@@ -1119,6 +1121,7 @@ where
             board,
             run,
             standalone_linux: true,
+            compatibility32: false,
             long_mode_ns: vec![None; 1],
             diagnostic_retired: 0,
             quantum_hook: None,
@@ -1127,6 +1130,10 @@ where
 
     pub(crate) fn board(&self) -> &LoadedFirmwareBoard {
         self.board
+    }
+
+    pub(crate) fn set_compatibility32(&mut self, enabled: bool) {
+        self.compatibility32 = enabled;
     }
 
     pub(crate) fn set_quantum_hook(
@@ -1167,6 +1174,8 @@ where
     fn after_quantum(&mut self, progress: crate::QuantumProgress) {
         if let Some(hook) = self.quantum_hook.as_deref_mut() {
             hook(self.board, progress);
+            #[cfg(feature = "s8-20-nvme-fixture")]
+            self.board.service_diagnostic_xhci_after_hook();
         }
     }
 
@@ -1302,7 +1311,9 @@ where
             return Ok(BoundaryReport::default());
         }
         let startup = self.board.apply_pending_startup(cpu)?;
-        let nmi = self.board.deliver_pending_nmi(cpu)?;
+        let nmi = self
+            .board
+            .deliver_pending_nmi_with_compatibility(cpu, self.compatibility32)?;
         Ok(BoundaryReport {
             init: startup.init,
             started: startup.started,

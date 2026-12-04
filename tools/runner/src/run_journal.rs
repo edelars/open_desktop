@@ -136,6 +136,8 @@ pub struct RunJournal {
     /// COM1 bytes already examined: every complete line before this offset has been seen.
     com1_scanned: usize,
     first_com1_seen: bool,
+    /// Parallel runs observe COM1 only after all workers join.
+    com1_stop_only: bool,
     /// Cold restarts of the run. Reserved for S8-23 (not implemented): always 0 until then.
     restart: u32,
     events: u64,
@@ -206,6 +208,7 @@ impl RunJournal {
             frames,
             com1_scanned: 0,
             first_com1_seen: false,
+            com1_stop_only: false,
             restart: 0,
             events: 0,
             error: None,
@@ -246,6 +249,23 @@ impl RunJournal {
                 self.phase_log = None;
             }
         }
+    }
+
+    /// Do not attribute COM1 bytes to an unobserved live instant.
+    pub fn observe_com1_only_at_stop(&mut self) {
+        self.com1_stop_only = true;
+    }
+
+    /// Start an independent board/boot while retaining the session journal.
+    pub fn start_boot(&mut self, board: &LoadedFirmwareBoard, restart: u32) {
+        self.restart = restart;
+        self.com1_scanned = 0;
+        self.first_com1_seen = false;
+        if let Some(frames) = &mut self.frames {
+            frames.next_due_ns = frames.config.every_ns;
+            frames.last = None;
+        }
+        self.emit("start", None, board.clock().now_ns(), json!({}));
     }
 
     /// COM1 events: the first byte, and every completed marker-shaped line.
@@ -319,7 +339,16 @@ impl RunJournal {
     /// Returns the summary the run report carries.
     pub fn finish(&mut self, board: &LoadedFirmwareBoard, stop: StopInfo) -> Value {
         let progress = stop.progress;
-        if let Some(progress) = progress {
+        if self.com1_stop_only {
+            if !board.com1_transcript().is_empty() {
+                self.emit(
+                    "com1_observed_at_stop",
+                    progress,
+                    board.clock().now_ns(),
+                    json!({"com1_bytes": board.com1_transcript().len(), "live_timestamp": false}),
+                );
+            }
+        } else if let Some(progress) = progress {
             self.scan_com1(board, progress);
         }
         if let Some(frames) = &mut self.frames {
@@ -344,8 +373,8 @@ impl RunJournal {
 struct FrameDumper {
     config: FrameDumpConfig,
     next_due_ns: u64,
-    /// (generation, mode_change_count) of the last frame written.
-    last: Option<(u64, u64)>,
+    /// Mode and digest of the pixels last written. GOP writes need no doorbell.
+    last: Option<(od_machine::DisplayMode, String)>,
     files: u64,
     bytes: u64,
     skipped_unchanged: u64,
@@ -401,7 +430,7 @@ impl FrameDumper {
     }
 
     /// Looks at the display when `force` or the period is due, and writes the frame only if its
-    /// generation (or mode) changed since the last written one.
+    /// pixels or mode changed since the last written one.
     fn poll(&mut self, board: &LoadedFirmwareBoard, retired: u64, force: bool) {
         let now = board.clock().now_ns();
         let display = board.display();
@@ -427,17 +456,8 @@ impl FrameDumper {
         if !display.has_current_frame() {
             return;
         }
-        let key = (display.frame_generation(), display.mode_change_count());
-        if self.last == Some(key) {
-            self.skipped_unchanged += 1;
-            return;
-        }
         let frame_bytes = display.current_mode().frame_bytes();
         let file_bytes = DUMP_HEADER_BYTES as u64 + frame_bytes;
-        if self.files >= self.config.max_files || self.bytes + file_bytes > self.config.max_bytes {
-            self.skipped_limit += 1;
-            return;
-        }
         let mut buffer = vec![0u8; file_bytes as usize];
         let info = match copy(&mut buffer[DUMP_HEADER_BYTES..]) {
             Ok(info) => info,
@@ -452,6 +472,18 @@ impl FrameDumper {
                 return;
             }
         };
+        let key = (
+            info.mode,
+            od_testkit::sha256_hex(&buffer[DUMP_HEADER_BYTES..]),
+        );
+        if self.last.as_ref() == Some(&key) {
+            self.skipped_unchanged += 1;
+            return;
+        }
+        if self.files >= self.config.max_files || self.bytes + file_bytes > self.config.max_bytes {
+            self.skipped_limit += 1;
+            return;
+        }
         buffer[..DUMP_HEADER_BYTES].copy_from_slice(&dump_header(&info, now, retired));
         let path = self.config.dir.join(format!(
             "fb-{:06}-{}ms.raw",
@@ -462,7 +494,7 @@ impl FrameDumper {
             Ok(()) => {
                 self.files += 1;
                 self.bytes += file_bytes;
-                self.last = Some((info.generation, info.mode_change_count));
+                self.last = Some(key);
             }
             Err(error) => self.error = Some(format!("{}: {error}", path.display())),
         }
@@ -674,8 +706,8 @@ mod tests {
                 },
             );
             let files = dumps(&dir.0);
-            assert_eq!(files.len(), 3, "N={count}");
-            for (file, (time, retired)) in files.iter().zip([(1001, 1), (2004, 4), (3006, 6)]) {
+            assert_eq!(files.len(), 1, "N={count}");
+            for (file, (time, retired)) in files.iter().zip([(1001, 1)]) {
                 let header = &file.1[..DUMP_HEADER_BYTES];
                 assert_eq!(&header[..8], b"ODFBRAW1");
                 assert_eq!(u64::from_le_bytes(header[48..56].try_into().unwrap()), time);
@@ -685,11 +717,8 @@ mod tests {
                 );
             }
             let mut pixels = vec![0u8; 64];
-            let info = board.read_display_frame_into(&mut pixels).unwrap();
-            assert_eq!(
-                &files[2].1[..DUMP_HEADER_BYTES],
-                dump_header(&info, 3006, 6)
-            );
+            board.read_display_frame_into(&mut pixels).unwrap();
+            assert_eq!(&files[0].1[DUMP_HEADER_BYTES..], &pixels);
             assert!(
                 files
                     .iter()
@@ -699,12 +728,12 @@ mod tests {
                 &files[0].1[DUMP_HEADER_BYTES..DUMP_HEADER_BYTES + 4],
                 &[4, 3, 2, 1]
             );
-            assert_eq!(summary["framebuffer_dumps"]["skipped_unchanged"], 1);
+            assert_eq!(summary["framebuffer_dumps"]["skipped_unchanged"], 3);
         }
     }
 
     #[test]
-    fn frames_are_dumped_only_when_the_generation_changes_and_within_the_limits() {
+    fn frames_follow_pixel_changes_without_a_doorbell_and_respect_limits() {
         let dir = TempDir::new("od-frame-dumps");
         let mut board =
             load_firmware_image(&rom(0x40, &[]), &FirmwareBoardConfig::default()).unwrap();
@@ -751,12 +780,22 @@ mod tests {
         assert_eq!(dumps(&dir.0).len(), 1);
         assert_eq!(dumper.summary()["skipped_unchanged"], 2);
 
-        // A new generation is dumped; the third one hits the file limit and is counted.
+        // A doorbell alone does not change the pixels.
         doorbell(&mut board);
         dumper.poll(&board, 80, true);
-        assert_eq!(dumps(&dir.0).len(), 2);
-        doorbell(&mut board);
+        assert_eq!(dumps(&dir.0).len(), 1);
+        // Direct GOP writes do not increment the generation but must be captured.
+        let generation = board.display().frame_generation();
+        write_dword(&mut board, DISPLAY_FRAMEBUFFER_BASE, 0xfeed_beef);
+        assert_eq!(board.display().frame_generation(), generation);
         dumper.poll(&board, 81, true);
+        assert_eq!(dumps(&dir.0).len(), 2);
+        assert_eq!(
+            &dumps(&dir.0)[1].1[DUMP_HEADER_BYTES..DUMP_HEADER_BYTES + 4],
+            &0xfeed_beefu32.to_le_bytes()
+        );
+        write_dword(&mut board, DISPLAY_FRAMEBUFFER_BASE, 0xdead_beef);
+        dumper.poll(&board, 82, true);
         let summary = dumper.summary();
         assert_eq!(dumps(&dir.0).len(), 2);
         assert_eq!(summary["files"], 2);
@@ -896,6 +935,57 @@ mod tests {
         });
         assert!(journal.is_ok());
         assert_eq!(fs::read(&log).unwrap(), b"");
+    }
+
+    #[test]
+    fn stop_only_com1_reports_observation_without_inventing_live_events() {
+        let line = format!("OD8 {NONCE} boot ok {SHA}\n");
+        let mut code = vec![0x66, 0xba, 0xf8, 0x03];
+        for byte in line.bytes() {
+            code.extend_from_slice(&[0xb0, byte, 0xee]);
+        }
+        code.push(0xf4);
+        let dir = TempDir::new("od-phase-stop-only");
+        let log = dir.0.join("phase.jsonl");
+        let mut board = load_firmware_image(
+            &rom(0x40, &[(0x40, &code)]),
+            &FirmwareBoardConfig::default(),
+        )
+        .unwrap();
+        let mut journal = RunJournal::new(JournalConfig {
+            phase_log: Some(log.clone()),
+            frames: None,
+        })
+        .unwrap();
+        journal.observe_com1_only_at_stop();
+        journal.start_boot(&board, 0);
+        let report = board.run_boot(100_000).unwrap();
+        assert!(!board.com1_transcript().is_empty());
+        journal.finish(
+            &board,
+            StopInfo {
+                exit: "halted".to_owned(),
+                stop_reason: Value::Null,
+                progress: Some(QuantumProgress {
+                    retired: report.retired,
+                    quanta: report.quanta,
+                }),
+            },
+        );
+        let events: Vec<Value> = fs::read_to_string(log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            events
+                .iter()
+                .map(|e| e["event"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["start", "com1_observed_at_stop", "stop"]
+        );
+        assert_eq!(events[1]["live_timestamp"], false);
+        assert_eq!(events[1]["com1_bytes"], board.com1_transcript().len());
     }
 
     #[test]

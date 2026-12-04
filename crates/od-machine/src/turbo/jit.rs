@@ -1440,6 +1440,37 @@ fn plan_for(insn: &Instruction, mode: CodeMode, memory_order: super::MemoryOrder
                 && !od_isa::execute::cpl3_rep_string_form(insn)
         }),
         CodeMode::UserNoCode => None,
+        CodeMode::Compatibility32 => match insn.operation {
+            Operation::Arithmetic {
+                kind: ArithmeticKind::Inc | ArithmeticKind::Dec,
+                ..
+            } => Some(Plan {
+                role: Role::Straight,
+                reads: F_CF,
+                writes: F_ALL & !F_CF,
+                can_exit: false,
+            }),
+            Operation::Arithmetic {
+                kind: ArithmeticKind::Sub,
+                ..
+            }
+            | Operation::Logic {
+                kind: LogicKind::Xor,
+                ..
+            } => Some(Plan {
+                role: Role::Straight,
+                reads: 0,
+                writes: F_ALL,
+                can_exit: false,
+            }),
+            Operation::Mov { .. } | Operation::MovImmediate { .. } | Operation::Nop => Some(Plan {
+                role: Role::Straight,
+                reads: 0,
+                writes: 0,
+                can_exit: false,
+            }),
+            _ => None,
+        },
     };
     plan.filter(|_| {
         memory_order == super::MemoryOrder::Tso
@@ -1617,6 +1648,7 @@ struct Ctx<'e> {
     asm: Asm,
     engine: &'e TurboEngine,
     memory_order: super::MemoryOrder,
+    mode: CodeMode,
     gpr: u32,
     fs_base: u32,
     gs_base: u32,
@@ -1700,6 +1732,10 @@ impl<'e> Ctx<'e> {
         match view.size() {
             OperandSize::Qword => self.asm.emit(a64::str_imm(8, rs, 19, off)),
             OperandSize::Dword => {
+                if self.mode == CodeMode::Compatibility32 {
+                    self.asm.emit(a64::str_imm(4, rs, 19, off));
+                    return;
+                }
                 if !zext32 {
                     self.asm.emit(a64::uxtw(rs, rs));
                 }
@@ -4825,6 +4861,63 @@ fn form(operand: &Operand) -> &'static str {
 
 /// Translate the block of code mode `mode` at `rip` (on physical page `page`, host bytes at
 /// `host_page`).
+fn compat_instruction(
+    opcode: u8,
+    instruction: od_isa::compatibility32::CompatInstruction,
+) -> Instruction {
+    use od_isa::compatibility32::CompatInstruction as C;
+    let reg = |index| {
+        Operand::Register(RegisterView::low(
+            Register::from_encoding(index).expect("compat register"),
+            OperandSize::Dword,
+        ))
+    };
+    let operation = match instruction {
+        C::IncDec {
+            register,
+            decrement,
+        } => Operation::Arithmetic {
+            kind: if decrement {
+                ArithmeticKind::Dec
+            } else {
+                ArithmeticKind::Inc
+            },
+            dst: reg(register),
+            src: Operand::Immediate(1),
+        },
+        C::MovReg { dest, source } => Operation::Mov {
+            dst: reg(dest),
+            src: reg(source),
+        },
+        C::MovImm { dest, value } => Operation::MovImmediate {
+            dst: reg(dest),
+            value: u64::from(value),
+        },
+        C::XorReg { dest, source } => Operation::Logic {
+            kind: LogicKind::Xor,
+            dst: reg(dest),
+            src: reg(source),
+        },
+        C::SubImm { dest, value } => Operation::Arithmetic {
+            kind: ArithmeticKind::Sub,
+            dst: reg(dest),
+            src: Operand::Immediate(u64::from(value)),
+        },
+        C::Nop => Operation::Nop,
+    };
+    Instruction {
+        length: instruction.length(),
+        opcode: long_decode::Opcode {
+            map: OpcodeMap::Primary,
+            byte: opcode,
+        },
+        prefixes: Prefixes::default(),
+        operand_size: OperandSize::Dword,
+        address_size: OperandSize::Dword,
+        operation,
+    }
+}
+
 pub(crate) fn compile(
     engine: &mut TurboEngine,
     rip: u64,
@@ -4862,24 +4955,53 @@ pub(crate) fn compile_limited(
     while insns.len() < max && (at >> 12 == rip >> 12 || (next_host.is_some() && insns.is_empty()))
     {
         fetch.outside = false;
-        let decoded = long_decode::decode(&mut fetch, at, context);
+        let decoded = if mode == CodeMode::Compatibility32 {
+            let opcode = fetch.fetch(at, context);
+            opcode
+                .and_then(|opcode| {
+                    od_isa::compatibility32::decode_register(opcode, |offset| {
+                        let address = at
+                            .checked_add(u64::from(offset))
+                            .ok_or_else(|| MemoryError::Backend("compat32 EIP overflow".into()))?;
+                        if address > u64::from(u32::MAX) {
+                            return Err(MemoryError::Backend("compat32 EIP overflow".into()));
+                        }
+                        fetch.fetch(address, context)
+                    })
+                    .and_then(|value| {
+                        value
+                            .map(|instruction| compat_instruction(opcode, instruction))
+                            .ok_or_else(|| MemoryError::Backend("compat32 unsupported".into()))
+                    })
+                })
+                .ok()
+        } else {
+            long_decode::decode(&mut fetch, at, context).ok()
+        };
         if fetch.outside {
             if insns.is_empty() && next_host.is_none() {
                 return Compiled::Crossing;
             }
             break;
         }
-        let Ok(insn) = decoded else {
+        let Some(insn) = decoded else {
             break;
         };
+        if mode == CodeMode::Compatibility32 && at + u64::from(insn.length) > u64::from(u32::MAX) {
+            break;
+        }
         if fetch.crossed && !insns.is_empty() {
             break;
         }
         let Some(plan) = plan_for(&insn, mode, engine.memory_order) else {
-            engine.pending_decodes.push((at, insn));
+            if mode != CodeMode::Compatibility32 {
+                engine.pending_decodes.push((at, insn));
+            }
             break;
         };
-        engine.pending_decodes.push((at, insn));
+        if mode != CodeMode::Compatibility32 {
+            engine.pending_decodes.push((at, insn));
+        }
         insns.push((at, insn, plan));
         at = at.wrapping_add(u64::from(insn.length));
         if plan.role == Role::Terminator {
@@ -4910,6 +5032,7 @@ pub(crate) fn compile_limited(
         asm: Asm::new(),
         engine: &*engine,
         memory_order: engine.memory_order,
+        mode,
         gpr: offsets.gpr,
         fs_base: offsets.fs_base,
         gs_base: offsets.gs_base,

@@ -33,6 +33,18 @@ pub struct LocalApic(Arc<MeasuredMutex<PairState>>);
 #[derive(Clone, Debug)]
 pub struct LocalApicHandle(pub(crate) Arc<MeasuredMutex<PairState>>, pub(crate) usize);
 
+/// Read-only stop-time timer state; queue information includes masked events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LapicTimerDiagnostic {
+    pub global_enabled: bool,
+    pub software_enabled: bool,
+    pub lvt: Option<u32>,
+    pub initial: Option<u32>,
+    pub divide: Option<u32>,
+    pub queued: Option<bool>,
+    pub next_deadline_ns: Option<u64>,
+}
+
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub(crate) struct State {
     pub(crate) global_enabled: bool,
@@ -489,6 +501,21 @@ impl LocalApicHandle {
             .timer
             .is_some()
     }
+    /// Atomically inspect the LAPIC and timer without dispatching events or advancing time.
+    pub fn diagnostic_timer_state(&self) -> LapicTimerDiagnostic {
+        let pair = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let cpu = &pair.cpus[self.1];
+        let timer = cpu.timer.as_ref();
+        LapicTimerDiagnostic {
+            global_enabled: cpu.local.global_enabled,
+            software_enabled: cpu.local.svr & 0x100 != 0,
+            lvt: timer.map(|t| t.lvt),
+            initial: timer.map(|t| t.initial),
+            divide: timer.map(|t| t.divide),
+            queued: timer.map(|t| !t.queue.is_empty()),
+            next_deadline_ns: timer.and_then(|t| t.queue.next_deadline()),
+        }
+    }
     /// Virtual-time deadline (ns) of the next timer expiry that can raise an
     /// interrupt (S4-27i2). `None` when there is no timer, no armed event (not
     /// started, cancelled, or a one-shot that already fired) or the LVT Timer is
@@ -796,14 +823,19 @@ fn decode_icr(pair: &PairState, sender: usize, value: u64) -> Result<IpiCommand,
                 vector,
             })
         }
-        // NMI (100): physical destination without shorthand, or all-but-self; the vector field is
-        // ignored. Self and All are refused (SMP_CONTRACT.md 5).
+        // NMI (100): physical or logical destination without shorthand, or all-but-self; the
+        // vector field is ignored. Self and All are refused (SMP_CONTRACT.md 5).
         4 => {
             let targets = match shorthand {
-                ICR_SHORTHAND_NONE
-                    if value & (1 << 11) == 0 && matches!(level_trigger, 0b00 | 0b01) =>
-                {
+                ICR_SHORTHAND_NONE if !logical && matches!(level_trigger, 0b00 | 0b01) => {
                     vec![physical_target()?]
+                }
+                ICR_SHORTHAND_NONE if logical && matches!(level_trigger, 0b00 | 0b01) => {
+                    let targets = pair.logical_targets(destination);
+                    if targets.is_empty() {
+                        return Err(refused);
+                    }
+                    targets
                 }
                 ICR_SHORTHAND_OTHERS if matches!(level_trigger, 0b00 | 0b01) => {
                     (0..count).filter(|&cpu| cpu != sender).collect()
@@ -963,16 +995,14 @@ impl BusDevice for LocalApic {
                 }
                 match offset {
                     0x320 => {
-                        // A periodic timer can finish its current countdown as a one-shot.
-                        // Entering periodic mode still requires an idle timer.
+                        // Intel SDM rev. 090, Vol. 3A §13.5.4: changing modes does
+                        // not start the timer. Keep the active countdown; the new mode
+                        // determines whether it reloads when the count reaches zero.
                         // A masked LVT is accepted even when its vector is below 16. The SDM
                         // permits an APIC to report that illegal vector through ESR regardless
                         // of the mask bit; that optional ESR source is outside this model.
                         if value & !u64::from(MASK | PERIODIC | 0xff) != 0
                             || (value & u64::from(MASK) == 0 && value & 0xff < 16)
-                            || (value & u64::from(PERIODIC) != 0
-                                && timer.lvt & PERIODIC == 0
-                                && !timer.queue.is_empty())
                             || (value & u64::from(MASK) == 0
                                 && pair.cpus[cpu].local.svr & 0x100 == 0)
                             || (value & u64::from(MASK) == 0
@@ -1005,13 +1035,21 @@ impl BusDevice for LocalApic {
                         }
                         return armed;
                     }
-                    0x3e0
-                        if value & !0xb == 0
-                            && (timer.queue.is_empty() || value == u64::from(timer.divide)) =>
-                    {
-                        pair.cpus[cpu].timer.as_mut().unwrap().divide = value as u32;
-                        pair.cpus[cpu].timer_writes += 1;
-                        return Ok(());
+                    0x3e0 if value & !0xb == 0 => {
+                        let result = pair.cpus[cpu]
+                            .timer
+                            .as_mut()
+                            .unwrap()
+                            .set_divide_at(now_ns, value as u32);
+                        if result.is_ok() {
+                            pair.cpus[cpu].timer_writes += 1;
+                            let timer = pair.cpus[cpu].timer.as_ref().unwrap();
+                            let deadline = (timer.lvt & MASK == 0)
+                                .then(|| timer.queue.next_deadline())
+                                .flatten();
+                            pair.timer_deadline_sink.notify(deadline);
+                        }
+                        return result;
                     }
                     _ => return Err(DeviceError::UnsupportedConfiguration),
                 }
@@ -1544,6 +1582,33 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_distinguishes_masked_queued_one_shot_from_global_disable() {
+        let (mut bus, apic) = timer_setup(1_000_000_000);
+        write(&mut bus, 0x320, 0x100d1).unwrap();
+        write(&mut bus, 0x380, 100).unwrap();
+        let queued = apic.diagnostic_timer_state();
+        assert!(queued.global_enabled);
+        assert_eq!(queued.lvt, Some(0x100d1));
+        assert_eq!(queued.queued, Some(true));
+        assert!(queued.next_deadline_ns.is_some());
+        assert_eq!(apic.next_timer_deadline(), None); // Masked, but still queued.
+        write(&mut bus, 0x320, 0x300d1).unwrap();
+        let periodic = apic.diagnostic_timer_state();
+        assert_eq!(periodic.lvt, Some(0x300d1));
+        assert_eq!(periodic.queued, queued.queued);
+        assert_eq!(periodic.next_deadline_ns, queued.next_deadline_ns);
+        apic.set_global_enabled(false).unwrap();
+        let disabled = apic.diagnostic_timer_state();
+        assert!(!disabled.global_enabled);
+        assert_eq!(disabled.queued, Some(false));
+        assert_eq!(
+            write(&mut bus, 0x320, 0x300d1),
+            Err(error(DeviceError::UnsupportedConfiguration))
+        );
+        assert_eq!(apic.diagnostic_timer_state(), disabled);
+    }
+
+    #[test]
     fn timer_software_disable_masks_idle_lvt_through_expiry_and_reenable() {
         let (mut bus, apic) = timer_setup(1_000_000_000);
         write(&mut bus, 0x320, 0x40).unwrap();
@@ -1680,8 +1745,6 @@ mod tests {
             write(&mut bus, 0x320, u64::from(lvt))
                 .unwrap_or_else(|error| panic!("one-shot write {lvt:#x} failed: {error:?}"));
             assert_eq!(*apic.0.lock().unwrap(), expected);
-            assert!(write(&mut bus, 0x320, u64::from(PERIODIC | 0xec)).is_err());
-            assert_eq!(*apic.0.lock().unwrap(), expected);
             write(&mut bus, 0x3e0, 3).expect("rewrite the active divide configuration");
             expected.cpus[0].timer_writes += 1;
             assert_eq!(*apic.0.lock().unwrap(), expected);
@@ -1707,6 +1770,36 @@ mod tests {
     }
 
     #[test]
+    fn periodic_mode_preserves_active_one_shot_and_reloads_only_at_expiry() {
+        let (mut bus, apic) = timer_setup(1_000_000_000);
+        write(&mut bus, 0x320, 0x300d1).unwrap();
+        assert_eq!(apic.diagnostic_timer_state().queued, Some(false));
+        assert!(!apic.dispatch_timer().unwrap());
+        write(&mut bus, 0x320, 0xd1).unwrap();
+        write(&mut bus, 0x3e0, 0xb).unwrap();
+        write(&mut bus, 0x380, 100).unwrap();
+        apic.advance_timer_ns(30).unwrap();
+        let before = apic.diagnostic_timer_state();
+        assert_eq!(read(&mut bus, 0x390), Ok(70));
+        write(&mut bus, 0x320, 0x300d1).unwrap();
+        let after = apic.diagnostic_timer_state();
+        assert_eq!(after.next_deadline_ns, before.next_deadline_ns);
+        assert_eq!(after.initial, before.initial);
+        assert_eq!(after.divide, before.divide);
+        assert_eq!(after.queued, Some(true));
+        assert_eq!(read(&mut bus, 0x390), Ok(70));
+        apic.advance_timer_ns(70).unwrap();
+        assert!(apic.dispatch_timer().unwrap());
+        assert_eq!(apic.pending(), None); // The first periodic expiry is masked.
+        assert_eq!(read(&mut bus, 0x390), Ok(100));
+        assert_eq!(apic.diagnostic_timer_state().next_deadline_ns, Some(200));
+        write(&mut bus, 0x320, 0x200d1).unwrap();
+        apic.advance_timer_ns(100).unwrap();
+        assert!(apic.dispatch_timer().unwrap());
+        assert_eq!(apic.acknowledge(), Some(0xd1));
+    }
+
+    #[test]
     fn periodic_timer_mask_reprogram_cancel_and_reset() {
         let (mut bus, apic) = timer_setup(1_000_000_000);
         write(&mut bus, 0x320, u64::from(PERIODIC | MASK | 0x40)).unwrap();
@@ -1721,7 +1814,7 @@ mod tests {
             )
             .is_err()
         );
-        assert!(write(&mut bus, 0x3e0, 0).is_err());
+        assert!(write(&mut bus, 0x3e0, 4).is_err());
         assert_eq!(*apic.0.lock().unwrap(), before);
         apic.advance_timer_ns(3).unwrap();
         assert_eq!(read(&mut bus, 0x390), Ok(3));
@@ -1773,6 +1866,80 @@ mod tests {
     }
 
     #[test]
+    fn active_timer_divider_change_preserves_count_and_periodic_reload() {
+        let (mut bus, apic) = timer_setup(1_000_000_000);
+        write(&mut bus, 0x320, 0x300d8).unwrap();
+        write(&mut bus, 0x3e0, 0xa).unwrap(); // divide by 128
+        write(&mut bus, 0x380, 1563).unwrap();
+        apic.advance_timer_ns(129).unwrap();
+        assert_eq!(read(&mut bus, 0x390), Ok(1562));
+        write(&mut bus, 0x3e0, 0xb).unwrap(); // divide by 1
+        assert_eq!(read(&mut bus, 0x390), Ok(1562));
+        assert_eq!(read(&mut bus, 0x380), Ok(1563));
+        assert_eq!(apic.diagnostic_timer_state().next_deadline_ns, Some(1691));
+        apic.advance_timer_ns(1).unwrap();
+        assert_eq!(read(&mut bus, 0x390), Ok(1561));
+        let before = apic.diagnostic_timer_state();
+        write(&mut bus, 0x3e0, 0xb).unwrap();
+        assert_eq!(apic.diagnostic_timer_state(), before);
+        apic.advance_timer_ns(1561).unwrap();
+        assert!(apic.dispatch_timer().unwrap());
+        assert_eq!(apic.pending(), None);
+        assert_eq!(read(&mut bus, 0x390), Ok(1563));
+        assert_eq!(apic.diagnostic_timer_state().next_deadline_ns, Some(3254));
+        write(&mut bus, 0x320, 0x200d8).unwrap();
+        apic.advance_timer_ns(1563).unwrap();
+        assert!(apic.dispatch_timer().unwrap());
+        assert_eq!(apic.acknowledge(), Some(0xd8));
+    }
+
+    #[test]
+    fn active_timer_divider_change_failure_preserves_timer_and_due_event() {
+        let (mut bus, apic) = timer_setup(1_000_000_000);
+        write(&mut bus, 0x3e0, 0xb).unwrap();
+        write(&mut bus, 0x380, 10).unwrap();
+        apic.0.lock().unwrap().cpus[0]
+            .timer
+            .as_mut()
+            .unwrap()
+            .queue
+            .exhaust_generation_for_test();
+        let before = apic.0.lock().unwrap().clone();
+        assert!(write(&mut bus, 0x3e0, 0xa).is_err());
+        assert_eq!(*apic.0.lock().unwrap(), before);
+        apic.advance_timer_ns(10).unwrap();
+        let due = apic.0.lock().unwrap().clone();
+        assert_eq!(write(&mut bus, 0x3e0, 0xa), Err(error(DeviceError::Busy)));
+        assert_eq!(*apic.0.lock().unwrap(), due);
+
+        let (mut bus, apic) = timer_setup(1_000_000_000);
+        apic.advance_timer_ns(u64::MAX - 10).unwrap();
+        write(&mut bus, 0x3e0, 0xb).unwrap();
+        write(&mut bus, 0x380, 10).unwrap();
+        let before = apic.0.lock().unwrap().clone();
+        assert!(write(&mut bus, 0x3e0, 0xa).is_err());
+        assert_eq!(*apic.0.lock().unwrap(), before);
+    }
+
+    #[test]
+    fn active_unmasked_divider_change_notifies_earlier_deadline() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let (mut bus, apic) = timer_setup(1_000_000_000);
+        let last = Arc::new(AtomicU64::new(0));
+        let sink_last = Arc::clone(&last);
+        apic.set_timer_deadline_sink(Some(Arc::new(move |deadline| {
+            sink_last.store(deadline, Ordering::Relaxed);
+        })));
+        write(&mut bus, 0x320, 0x40).unwrap();
+        write(&mut bus, 0x3e0, 0xa).unwrap();
+        write(&mut bus, 0x380, 10).unwrap();
+        assert_eq!(last.load(Ordering::Relaxed), 1280);
+        write(&mut bus, 0x3e0, 0xb).unwrap();
+        assert_eq!(last.load(Ordering::Relaxed), 10);
+        assert_eq!(apic.next_timer_deadline(), Some(10));
+    }
+
+    #[test]
     fn timer_divider_mask_reset_and_overflow_are_bounded() {
         let (mut bus, apic) = timer_setup(1_000_000_000);
         write(&mut bus, 0x320, u64::from(MASK | 0x40)).unwrap();
@@ -1780,7 +1947,9 @@ mod tests {
         write(&mut bus, 0x380, 2).unwrap();
         apic.advance_timer_ns(3).unwrap();
         assert_eq!(read(&mut bus, 0x390), Ok(1));
-        assert!(write(&mut bus, 0x3e0, 0xb).is_err());
+        write(&mut bus, 0x3e0, 0xb).unwrap();
+        assert_eq!(read(&mut bus, 0x390), Ok(1));
+        assert_eq!(read(&mut bus, 0x380), Ok(2));
         apic.advance_timer_ns(1).unwrap();
         assert!(apic.dispatch_timer().unwrap());
         write(&mut bus, 0x320, 0x40).unwrap();
@@ -3327,6 +3496,9 @@ mod tests {
         let cpu0_before = cpu0.0.lock().unwrap().cpus[0].clone();
         assert!(cpu1.next_timer_deadline().is_some());
         assert_eq!(cpu0.next_timer_deadline(), None);
+        device.write_from_cpu(1, dword(0x3e0), 0xb).unwrap();
+        assert_eq!(cpu1.next_timer_deadline(), Some(1));
+        assert_eq!(cpu0.0.lock().unwrap().cpus[0], cpu0_before);
         clock.advance_standalone(10).unwrap();
         // The expiry belongs to vcpu 1 alone.
         assert_eq!(cpu0.dispatch_timer(), Ok(false));
@@ -3660,6 +3832,32 @@ mod tests {
     }
 
     #[test]
+    fn logical_nmi_routes_guest_icr_to_bsp_and_all_matching_targets() {
+        let mut device = LocalApic::with_cpus(3).unwrap();
+        for (cpu, ldr) in [(0, 1u64), (1, 2), (2, 4)] {
+            device.write_from_cpu(cpu, dword(0xd0), ldr << 24).unwrap();
+        }
+        device.write_from_cpu(1, dword(0x310), 1 << 24).unwrap();
+        device.write_from_cpu(1, dword(0x300), 0x0c00).unwrap();
+        assert_eq!(nmi_holders(&device), [0]);
+        assert!(device.handle_for(0).unwrap().take_nmi());
+
+        device.write_from_cpu(1, dword(0x310), 5 << 24).unwrap();
+        let command = icr(NMI, LOGICAL, NO_SHORTHAND, LT_10, 0x44);
+        device.write_from_cpu(1, dword(0x300), command).unwrap();
+        assert_eq!(nmi_holders(&device), [0, 2]);
+        assert!(device.handle_for(0).unwrap().take_nmi());
+        assert!(device.handle_for(2).unwrap().take_nmi());
+
+        device.write_from_cpu(1, dword(0x310), 8 << 24).unwrap();
+        assert_ipi_refused(&mut device, 1, 0x0c00);
+        device.write_from_cpu(1, dword(0x310), 1 << 24).unwrap();
+        for level in [LT_01, LT_11] {
+            assert_ipi_refused(&mut device, 1, icr(NMI, LOGICAL, NO_SHORTHAND, level, 0));
+        }
+    }
+
+    #[test]
     fn nmi_all_but_self_is_pending_in_every_other_lapic_and_not_in_the_sender() {
         let mut device = LocalApic::with_cpus(3).unwrap();
         // The destination byte and Destination Mode are ignored with a shorthand.
@@ -3706,8 +3904,8 @@ mod tests {
                 );
             }
         }
-        // Logical destination without shorthand, a destination no vCPU has (the broadcast ID
-        // included) and reserved bits on an otherwise legal command.
+        // A logical destination with no LDR match, a physical destination no vCPU has (the
+        // broadcast ID included) and reserved bits on an otherwise legal command.
         assert_ipi_refused(&mut device, 0, icr(NMI, 1 << 11, NO_SHORTHAND, LT_00, 0));
         for destination in [2u64, 3, 0xff] {
             device

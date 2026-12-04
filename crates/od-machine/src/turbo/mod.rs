@@ -151,6 +151,7 @@ struct SlotKey {
     paging: Long64ProbeConfig,
     ac: bool,
     cpl: u8,
+    mode: CodeMode,
 }
 
 /// One cached translation context (TLBs and the lookup table of one [`SlotKey`]).
@@ -387,6 +388,7 @@ pub(crate) enum CodeMode {
     /// not check alignment): no generated code; the engine decodes, keeps the code pages and the
     /// tables watched and hands the general step its decode (slice C5a).
     UserNoCode,
+    Compatibility32,
 }
 
 /// Memory ordering selected when a turbo engine is created. The order is part of every generated
@@ -422,8 +424,12 @@ mod memory_order_key_tests {
 
 impl CodeMode {
     /// Every mode (the code of a written page is dropped for each).
-    pub(crate) const ALL: [CodeMode; 3] =
-        [CodeMode::Supervisor, CodeMode::User, CodeMode::UserNoCode];
+    pub(crate) const ALL: [CodeMode; 4] = [
+        CodeMode::Supervisor,
+        CodeMode::User,
+        CodeMode::UserNoCode,
+        CodeMode::Compatibility32,
+    ];
 
     /// The mode of a run from `state` under `set` with the walker snapshot `paging`: CPL0
     /// `Supervisor`; CPL3 only when the CPL3 entry admits the state with the set
@@ -892,6 +898,7 @@ impl TableWatchMemo {
 pub(crate) struct TurboEngine {
     /// The vCPU whose page-watch bits and write journal this engine owns.
     engine_index: usize,
+    pub(crate) compatibility32_enabled: bool,
     /// Benchmark-only switch that preserves the pre-candidate revalidation path while keeping
     /// `ExecutionMode::Interleaved` and its host memory ordering identical to the candidate.
     #[cfg(test)]
@@ -999,6 +1006,10 @@ pub struct TurboStats {
     pub flushes: u64,
     pub code_invalidations: u64,
     pub general_steps: u64,
+    /// Compatibility-32 instructions retired by the general interpreter.
+    pub compatibility32_retired: u64,
+    /// Compatibility-32 instructions retired by generated code.
+    pub compatibility32_native_retired: u64,
     pub code_writes: u64,
     pub leaf_drops: u64,
     pub slot_switches: u64,
@@ -1070,6 +1081,12 @@ impl TurboStats {
             .code_invalidations
             .saturating_add(other.code_invalidations);
         self.general_steps = self.general_steps.saturating_add(other.general_steps);
+        self.compatibility32_retired = self
+            .compatibility32_retired
+            .saturating_add(other.compatibility32_retired);
+        self.compatibility32_native_retired = self
+            .compatibility32_native_retired
+            .saturating_add(other.compatibility32_native_retired);
         self.code_writes = self.code_writes.saturating_add(other.code_writes);
         self.leaf_drops = self.leaf_drops.saturating_add(other.leaf_drops);
         self.slot_switches = self.slot_switches.saturating_add(other.slot_switches);
@@ -1216,6 +1233,7 @@ impl TurboEngine {
         });
         let mut engine = Box::new(Self {
             engine_index,
+            compatibility32_enabled: false,
             #[cfg(test)]
             test_force_full_revalidation: false,
             #[cfg(test)]
@@ -1850,11 +1868,12 @@ impl TurboEngine {
         }
     }
 
-    fn check_paging(&mut self, state: &LongModeState, paging: &Long64ProbeConfig) {
+    fn check_paging(&mut self, state: &LongModeState, paging: &Long64ProbeConfig, mode: CodeMode) {
         let key = SlotKey {
             paging: *paging,
             ac: state.rflags & (1 << 18) != 0,
             cpl: cpl_of(state),
+            mode,
         };
         if self.paging_key == Some(key) {
             return;
@@ -2422,6 +2441,11 @@ impl TurboEngine {
         }
     }
 
+    pub(crate) fn note_compatibility32_retired(&mut self, count: u64) {
+        self.stats.compatibility32_retired =
+            self.stats.compatibility32_retired.saturating_add(count);
+    }
+
     /// S7-32: the error of the device access the last run ended with ([`TurboExit::DeviceError`]).
     pub(crate) fn take_device_error(&mut self) -> Option<crate::page_walk::TrackedAccessError> {
         self.device_error.take()
@@ -2469,6 +2493,9 @@ impl TurboEngine {
         no_code: bool,
     ) -> (SlowReason, Option<od_isa::long_decode::Instruction>) {
         let refusal = self.refusal.take();
+        if env.mode == CodeMode::Compatibility32 {
+            return (SlowReason::NoCode, None);
+        }
         let instruction = match self.slow_decode {
             Some((_, instruction)) => Some(instruction),
             None => crate::paged_memory_adapter::histogram_decode(
@@ -2550,7 +2577,7 @@ impl TurboEngine {
             profile.enter();
         }
         self.drain_code_watch(env.ram);
-        self.check_paging(state, &env.paging);
+        self.check_paging(state, &env.paging, env.mode);
         env.engine = self as *mut _;
         // Guest flags into the host form.
         let rflags = state.rflags;
@@ -2912,7 +2939,10 @@ impl TurboEngine {
             // The device refused the access: the call ends as the general step's would.
             exit = TurboExit::DeviceError;
         }
-        if exit == TurboExit::Slow {
+        if exit == TurboExit::Slow && env.mode == CodeMode::Compatibility32 {
+            self.slow_decode = None;
+        }
+        if exit == TurboExit::Slow && env.mode != CodeMode::Compatibility32 {
             self.stats.slow_exits += 1;
             let rip = state.rip;
             let known_page = self.lookup_index(rip).map(|index| self.lookup_page[index]);
@@ -2945,6 +2975,12 @@ impl TurboEngine {
             }
         }
         self.stats.retired += retired;
+        if env.mode == CodeMode::Compatibility32 {
+            self.stats.compatibility32_native_retired = self
+                .stats
+                .compatibility32_native_retired
+                .saturating_add(retired);
+        }
         if env.mode != CodeMode::Supervisor {
             self.stats.cpl3_runs += 1;
             self.stats.cpl3_retired += retired;

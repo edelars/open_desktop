@@ -204,11 +204,14 @@ fn stack_json(memory: &impl GuestMemory, rsp: u64) -> Value {
 /// ended early. The image that covers RIP is looked up once; a read relative to it, with no image
 /// at RIP, has a null address and the reason. Offsets wrap modulo 2^64 (a negative offset in two's
 /// complement reads below the base); a non-canonical result fails as a translation error.
-fn peeks_json(memory: &impl GuestMemory, rip: u64, peeks: &[Peek]) -> Value {
+fn peeks_json(memory: &impl GuestMemory, rip: Option<u64>, peeks: &[Peek]) -> Value {
     let needs_module = peeks.iter().any(|peek| peek.base == PeekBase::RipModule);
-    let rip_module = needs_module.then(|| match find_module(memory, rip) {
-        Lookup::Found { module, .. } => Ok(module.base),
-        Lookup::NotFound { reason, .. } => Err(reason),
+    let rip_module = needs_module.then(|| match rip {
+        Some(rip) => match find_module(memory, rip) {
+            Lookup::Found { module, .. } => Ok(module.base),
+            Lookup::NotFound { reason, .. } => Err(reason),
+        },
+        None => Err("invalid compatibility32 CS:EIP".to_owned()),
     });
     let values: Vec<Value> = peeks
         .iter()
@@ -256,20 +259,44 @@ pub fn snapshot(
         .map(|(name, value)| ((*name).to_owned(), json!(hex(value))))
         .collect();
     let rsp = state.gpr[od_isa::Register::Rsp as usize];
+    let compat_pc = state.compatibility32_cs.and_then(|cs| {
+        let eip = u32::try_from(state.rip).ok()?;
+        let base = u32::try_from(cs.base).ok()?;
+        (eip <= cs.limit).then(|| (base.wrapping_add(eip), cs.limit - eip))
+    });
+    let pc = if state.compatibility32_cs.is_some() {
+        compat_pc.map(|(linear, _)| u64::from(linear))
+    } else {
+        Some(state.rip)
+    };
+    let rip_bytes = match (pc, compat_pc) {
+        (Some(linear), Some((linear32, remaining))) => {
+            let len = RIP_BYTES
+                .min(remaining as usize + 1)
+                .min((u32::MAX - linear32) as usize + 1);
+            let mut bytes = bytes_json(memory, linear, len);
+            if len < RIP_BYTES && bytes["error"].is_null() {
+                bytes["error"] = json!("compatibility32 CS limit or linear wrap");
+            }
+            bytes
+        }
+        (Some(linear), None) => bytes_json(memory, linear, RIP_BYTES),
+        (None, _) => json!({"hex": "", "read": 0, "error": "invalid compatibility32 CS:EIP"}),
+    };
     let mut snapshot = json!({
         "schema_version": 1,
         "command": "boot-firmware",
         "kind": "stop_snapshot",
         "reason": reason,
         "vcpu": state.vcpu,
-        "mode": if state.long_mode_model { "long64" } else { "legacy_model" },
+        "mode": if state.compatibility32_cs.is_some() { "compatibility32" } else if state.long_mode_model { "long64" } else { "legacy_model" },
         "cs_selector": state.cs_selector.map(|selector| format!("0x{selector:04x}")),
         "cpl": state.cpl,
         "activity": state.activity.map(|activity| format!("{activity:?}")),
         "rip": hex(state.rip),
-        "rip_bytes": bytes_json(memory, state.rip, RIP_BYTES),
-        "module": module_json(memory, state.rip),
-        "stack": stack_json(memory, rsp),
+        "rip_bytes": rip_bytes,
+        "module": pc.map(|linear| module_json(memory, linear)).unwrap_or_else(|| json!({"found": false, "reason": "invalid compatibility32 CS:EIP"})),
+        "stack": if state.compatibility32_cs.is_some() { json!({"rsp": hex(rsp), "read_bytes": 0, "error": "compatibility32 stack not captured", "slots": []}) } else { stack_json(memory, rsp) },
         "gpr": gpr,
         "rflags": hex(state.rflags),
         "cr0": opt_hex(state.cr0),
@@ -280,10 +307,13 @@ pub fn snapshot(
         "counters": counters,
         "inputs": inputs,
     });
+    if state.compatibility32_cs.is_some() {
+        snapshot["rip_linear"] = pc.map(hex).map_or(Value::Null, |value| json!(value));
+    }
     // Only with `--peek`: a snapshot without it stays byte-identical to one written before the
     // option existed (golden comparisons hash the snapshot).
     if !peeks.is_empty() {
-        snapshot["peeks"] = peeks_json(memory, state.rip, peeks);
+        snapshot["peeks"] = peeks_json(memory, pc, peeks);
     }
     snapshot
 }
@@ -576,5 +606,50 @@ pub(crate) mod tests {
         assert_eq!(bytes["read"], 6);
         assert_eq!(bytes["hex"], "909090909090");
         assert!(bytes["error"].as_str().unwrap().contains("no page"));
+    }
+
+    #[test]
+    fn compatibility32_snapshot_uses_cs_linear_address_and_skips_long_stack() {
+        let mut board =
+            load_firmware_image(&rom(0x100, &[]), &FirmwareBoardConfig::default()).unwrap();
+        let cpu = board.state_mut();
+        cpu.rip = 0x1800;
+        cpu.cs_selector = Some(0x23);
+        cpu.cs_cache = Some(od_isa::CodeSegmentDescriptorCache {
+            base: 0x20_0000,
+            limit: 0x1801,
+            access: 0xfb,
+            flags: 0xc,
+        });
+        let state = board.diagnostic_vcpu_state(BOOT_VCPU).unwrap();
+        assert!(state.compatibility32_cs.is_some());
+        let mut memory = FakeMemory::default();
+        memory.map(0x20_0000, &test_pe("compat.pdb", 0x3000).bytes);
+        memory.map(0x20_1800, &[0x40, 0x90, 0xcc]);
+        let value = snapshot(&state, &memory, json!({}), json!({}), json!({}), &[]);
+        assert_eq!(value["mode"], "compatibility32");
+        assert_eq!(value["rip"], "0x0000000000001800");
+        assert_eq!(value["rip_linear"], "0x0000000000201800");
+        assert_eq!(value["rip_bytes"]["hex"], "4090");
+        assert_eq!(value["module"]["found"], true);
+        assert_eq!(value["stack"]["read_bytes"], 0);
+        assert_eq!(
+            value["stack"]["error"],
+            "compatibility32 stack not captured"
+        );
+        struct NoRead;
+        impl GuestMemory for NoRead {
+            fn read(&self, _: u64, _: &mut [u8]) -> Result<(), crate::guest_module::ReadFault> {
+                panic!("invalid CS:EIP must not read memory")
+            }
+        }
+        let mut invalid = state.clone();
+        invalid.rip = 0x1802;
+        let value = snapshot(&invalid, &NoRead, json!({}), json!({}), json!({}), &[]);
+        assert!(value["rip_linear"].is_null());
+        assert_eq!(
+            value["rip_bytes"]["error"],
+            "invalid compatibility32 CS:EIP"
+        );
     }
 }

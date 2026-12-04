@@ -35,10 +35,9 @@ impl std::error::Error for BackendError {}
 /// implementation must still reject an out-of-range access with
 /// [`BackendError::OutOfRange`] instead of panicking.
 ///
-/// The controller reports `VWC.VWCP = 0` (no volatile write cache). The
-/// backend must write through to its medium and read from that medium, with
-/// no device-side data cache. For a persistent backend, the write must be
-/// durable before `write_sectors` succeeds, including for FUA requests.
+/// `write_sectors` must be durable before returning, including for FUA.
+/// A backend may explicitly opt into volatile cached writes; the default
+/// remains write-through and does not advertise a volatile cache.
 /// `InMemoryBackend` models the medium with a vector for tests.
 pub trait NvmeBackend {
     fn sector_count(&self) -> u64;
@@ -46,6 +45,14 @@ pub trait NvmeBackend {
     fn read_sectors(&mut self, lba: u64, buffer: &mut [u8]) -> Result<(), BackendError>;
     /// Stores `data` (a whole number of sectors) from `lba` on.
     fn write_sectors(&mut self, lba: u64, data: &[u8]) -> Result<(), BackendError>;
+    /// Whether cached writes may complete before they are durable.
+    fn supports_write_cache(&self) -> bool {
+        false
+    }
+    /// Store a write without a durability promise when explicitly supported.
+    fn write_sectors_cached(&mut self, lba: u64, data: &[u8]) -> Result<(), BackendError> {
+        self.write_sectors(lba, data)
+    }
     /// Makes every completed write durable.
     fn flush(&mut self) -> Result<(), BackendError>;
 }

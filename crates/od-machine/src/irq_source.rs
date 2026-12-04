@@ -222,6 +222,7 @@ pub(crate) struct Cr8TprLink<'a> {
     /// The device-access count at the last read of the TPR.
     devices_seen: std::cell::Cell<Option<u64>>,
     epoch_seen: std::cell::Cell<Option<u64>>,
+    always_read_tpr: bool,
 }
 
 /// The cell value that stands for a TPR read back from the device (bit 7: TPR[3:0] not zero).
@@ -244,7 +245,14 @@ impl<'a> Cr8TprLink<'a> {
             synced: std::cell::Cell::new(value),
             devices_seen: std::cell::Cell::new(None),
             epoch_seen: std::cell::Cell::new(None),
+            always_read_tpr: false,
         }
+    }
+
+    /// Preserve uncached TPR readback when an IRQ-only observation counter is supplied.
+    pub(crate) fn with_uncached_tpr(mut self) -> Self {
+        self.always_read_tpr = true;
+        self
     }
 
     /// Apply a CR8 write the cell holds and the TPR does not have yet. `true`: the TPR moved.
@@ -272,8 +280,11 @@ impl<'a> Cr8TprLink<'a> {
         if self.flush() {
             return true;
         }
-        let accesses =
-            device_accesses.map(|counter| counter.load(std::sync::atomic::Ordering::Relaxed));
+        let accesses = if self.always_read_tpr {
+            None
+        } else {
+            device_accesses.map(|counter| counter.load(std::sync::atomic::Ordering::Relaxed))
+        };
         if accesses.is_some()
             && accesses == self.devices_seen.get()
             && epoch == self.epoch_seen.get()
@@ -321,6 +332,26 @@ mod tests {
                 halt_idle_ns: 0,
             }
         );
+    }
+
+    #[test]
+    fn uncached_tpr_observes_apic_disable_without_a_bus_access() {
+        let board = crate::firmware_board::vcpu_quantum::fixture::board(2);
+        for cpu in 0..2 {
+            let handle = board.local_apic_of(cpu).unwrap();
+            handle.set_global_enabled(true).unwrap();
+            let cell = std::cell::Cell::new(0);
+            let link = Cr8TprLink::new(&cell, handle.clone()).with_uncached_tpr();
+            let accesses = std::sync::atomic::AtomicU64::new(1);
+            cell.set(5);
+            link.sync(Some(&accesses), None);
+            assert_eq!(handle.tpr(), 0x50);
+            link.sync(Some(&accesses), None);
+            handle.set_global_enabled(false).unwrap();
+            handle.set_global_enabled(true).unwrap();
+            link.sync(Some(&accesses), None);
+            assert_eq!(cell.get(), 0, "cpu {cpu}: TPR reset must be read back");
+        }
     }
 
     /// S7-32: CR8 of the CPL0 set and the LAPIC TPR are one state. A CR8 write of 15 takes effect

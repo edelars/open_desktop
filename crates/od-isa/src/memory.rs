@@ -18,6 +18,8 @@ pub enum PrivilegeLevel {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InstructionMode {
     Long64,
+    /// 32-bit code segment while IA-32e mode is active.
+    Compatibility32,
 }
 
 /// Describes the architectural source of a memory access independently of CPL.

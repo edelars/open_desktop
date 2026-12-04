@@ -207,7 +207,7 @@ Delete I/O SQ сначала обслуживает команды, уже по�
 | 516 | `NN` | 1 | |
 | 520 | `ONCS` | 0 | необязательных NVM-команд нет: `Read`/`Write`/`Flush` в `ONCS` не объявляются (NOT VERIFIED: какие команды обязательны); Compare, Write Uncorrectable, Dataset Management, Write Zeroes, Verify, Copy — не реализованы |
 | 522 | `FUSES` | 0 | fused-операций нет |
-| 525 | `VWC` | `0x04` | `VWCP = 0`: энергозависимого кэша записи нет. `FB = 10b`: `Flush` с `NSID = 0xFFFF_FFFF` даёт `Invalid Namespace or Format`. С `NSID = 1` вызывается `flush` backend |
+| 525 | `VWC` | `0x04` по умолчанию, `0x05` для выбранного RW-диска | Бит `VWCP` объявляет энергозависимый кэш в [диагностическом профиле](#147-диагностический-кэш-записи). `FB = 10b`: `Flush` с `NSID = 0xFFFF_FFFF` даёт `Invalid Namespace or Format`. С `NSID = 1` вызывается `flush` backend |
 | 536 | `SGLS` | 0 | SGL не поддержан |
 | 768 | `SUBNQN` | `nqn.2014-08.org.nvmexpress:uuid:<UUID>` | UUID из `NvmeConfig::subsystem_uuid`, дополнено нулями |
 | 2048 | `PSD0` | `MP = 2500` (25,00 Вт), задержки 0 | описание единственного состояния питания |
@@ -236,7 +236,7 @@ Controller-scoped FID требуют `NSID = 0`; `Error Recovery (0x05)` про�
 | `0x0A` | Write Atomicity Normal | `DN` хранится |
 | `0x0B` | Asynchronous Event Configuration | Допустимы биты `[7:0]` SMART/Health critical warning. Бит 1 разрешает событие Temperature Threshold. `OAES = 0` |
 
-Не поддержаны, `Invalid Field`: `0x03` LBA Range Type, `0x06` Volatile Write Cache (`VWC.VWCP = 0`), `0x0C` APST, `0x0D…0x0F`, `0x80` Software Progress Marker и все остальные.
+`0x06` Volatile Write Cache доступна для [явно выбранного RW-диска](#147-диагностический-кэш-записи). При `VWC.VWCP = 0` она возвращает `Invalid Field`. Тот же статус возвращают `0x03` LBA Range Type, `0x0C` APST, `0x0D…0x0F`, `0x80` Software Progress Marker и остальные неподдержанные поля.
 
 ### 9.2. Get Log Page
 
@@ -318,7 +318,7 @@ Controller-scoped FID требуют `NSID = 0`; `Error Recovery (0x05)` про�
 | `PRP1`, `PRP2` | данные; правила PRP — раздел 6 |
 | `CDW10`, `CDW11` | `SLBA` (младшие, старшие 32 бита) |
 | `CDW12[15:0]` | `NLB`, 0-based: 1…2048 секторов (512 байт … 1 MiB, `MDTS = 8`) |
-| `CDW12[31:16]` | `FUA` (бит 30) и `LR` (31) допустимы. Backend работает в режиме write-through, контроллер выполняет одно обращение к backend. Для `Write` `DTYPE` игнорируется при выключенных директивах. Остальные биты должны быть нулевыми |
+| `CDW12[31:16]` | `FUA` (бит 30) и `LR` (31) допустимы. Контроллер обслуживает команду целиком. При [включённом кэше](#147-диагностический-кэш-записи) `FUA` требует подтверждения записи до завершения команды. Для `Write` `DTYPE` игнорируется при выключенных директивах. Остальные биты должны быть нулевыми |
 | `CDW13` | `DSM[7:0]` содержит подсказки, которые контроллер не использует для оптимизации. `AF[3:0]` допустим от 0 до 8 для `Read` и от 0 до 6 для `Write`. Для `Write` `DSPEC[31:16]` игнорируется при выключенных директивах. Остальные биты должны быть нулевыми |
 | `CDW14`, `CDW15`, `MPTR` | игнорируются: защиты данных (`PRINFO = 0`) и метаданных (`MS = 0`) нет |
 
@@ -469,3 +469,12 @@ Controller-scoped FID требуют `NSID = 0`; `Error Recovery (0x05)` про�
 **Host (`crates/od-host/src/persistent_nvme.rs`).** `attach_read_only_nvme(handle, path)` открывает существующий регулярный файл без доступа на запись и берёт общую блокировку `flock(LOCK_SH)` (`ReadLease` из `storage_io`). Это строже предложения исходной версии раздела (`HostFileStorage::open_read_only` без блокировки): живой писатель с `LOCK_EX` даёт отказ (`LeaseBusy`, runner — exit 3), пока ro-диск открыт, писатель не может заблокировать файл, несколько ro-прогонов одного файла совместимы. Блокировка рекомендательная: процесс, который её не берёт, по-прежнему может изменить файл — это ответственность оператора. Размер образа — ненулевое целое число 512-байтных секторов. Файл не копируется в память: чтение секторов — `pread`. `PersistentNvmeBackend` (с `file_durability` и `LOCK_EX`) для ro не используется; `ReadOnlyNvmeBackend::write_sectors` отказывает (`BackendError::Io`), `flush` успешен.
 
 **Проверено.** Тесты `od-machine` (`nvme::tests::write_protected_*`, `a_protected_namespace_*`, `write_to_a_protected_*`, `write_protection_survives_*`): NSATTR, статус и DNR, отказ до PRP (PRP вне RAM всё равно даёт 0/`0x20`), диск не изменился, Read и Flush, порядок проверок, сохранение признака после сброса и снятие новым `attach_backend`; `od-host` (`read_only_backend_*`): чтение, отказ записи, SHA/байты файла, общие читатели и исключение писателя; runner (`read_only_disk_refuses_guest_writes_and_leaves_the_file_unchanged`, `firmware_boot_cli::read_only_disk_is_attached_and_the_file_stays_unchanged`): запись гостя через MMIO отклоняется статусом `0x20` с DNR, SHA-256 файла до и после совпадают. Что **не** проверено: поведение Windows Setup и `stornvme`, сквозной сценарий UEFI с защищённым namespace и значения `NSATTR`/SC/DNR по тексту NVMe Base 2.4.
+
+### 14.7. Диагностический кэш записи
+
+`boot-firmware --disk-write-cache <path>` включает профиль только для явно указанного записываемого RAW-образа. Остальные диски используют свои настройки подключения. WinPE launcher `launch-install --write-cache` передаёт в этот параметр путь целевого диска. Штатный профиль файловых дисков описан в §14.2.
+
+- Identify Controller объявляет `VWC.VWCP = 1`, а Get/Set Features `0x06` отражает и меняет `WCE`. Значение по умолчанию для этого подключения — enabled.
+- Обычная `Write` при `WCE=1` завершает проверенную запись в файловый кэш хоста. `Flush`, запись FUA, чтение FUA и отключение кэша синхронизируют данные до возврата успеха. При `WCE=0` обычная запись использует write-through. [NVMe Base 2.3, §5.2.26.1.4](https://nvmexpress.org/wp-content/uploads/NVM-Express-Base-Specification-Revision-2.3-2025.08.01-Ratified.pdf#page=428).
+- Штатный `CC.SHN` синхронизирует данные до `CSTS.SHST=Complete`. Runner синхронизирует выбранный диск после возврата управления из гостя и до переноса backend при Reset, публикации состояния и handoff. Ошибка синхронизации передаётся как failure с карантином backend по §14.3.
+- При принудительном завершении хоста записи из энергозависимого кэша, ещё не подтверждённые синхронизацией, могут быть потеряны. Успешная гостевая запись при `WCE=1` даёт видимость данных при чтении, а устойчивость подтверждает синхронизация.

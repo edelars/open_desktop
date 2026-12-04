@@ -498,6 +498,7 @@ dependencies = [
 name = "od-runner"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "od-host",
  "od-isa",
  "od-jit",

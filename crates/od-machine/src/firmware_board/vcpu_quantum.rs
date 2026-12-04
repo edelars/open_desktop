@@ -189,6 +189,7 @@ struct QuantumEnv<'a> {
     stop_after_mmio: bool,
     stop_on_pit_write: bool,
     irq_epoch: Option<&'a std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    windows_interleaved: bool,
 }
 
 /// What a vCPU has to have before a quantum can run (checked before anything changes).
@@ -244,6 +245,7 @@ fn quantum_loop(
         stop_after_mmio,
         stop_on_pit_write,
         irq_epoch,
+        windows_interleaved,
     } = env;
     // CR2 is a cell of the vCPU between calls and the state's during the call (S4-38L5c).
     let prior_cr2 = vcpu.state.cr2;
@@ -302,9 +304,12 @@ fn quantum_loop(
     };
     let cache_ap_boundary = cpu != BOOT_VCPU_INDEX && irq_epoch.is_some();
     let device_accesses = cache_ap_boundary.then(|| bus.machine().device_access_counter());
-    // BSP may cache only when the composed board/LAPIC source has a valid epoch.
-    // Keep the timer stop-check optimization AP-only.
-    let irq_device_accesses = if cpu == BOOT_VCPU_INDEX && source.pending_vector_epoch().is_some() {
+    // Retain the last observation in the serialized Windows path even without an epoch.
+    // Reuse still requires a cacheable source; the timer stop-check remains AP-only.
+    let irq_device_accesses = if (cpu == BOOT_VCPU_INDEX && source.pending_vector_epoch().is_some())
+        || (windows_interleaved
+            && bus.machine().execution_mode() == crate::ExecutionMode::Interleaved)
+    {
         Some(bus.machine().device_access_counter())
     } else {
         device_accesses.clone()
@@ -570,6 +575,7 @@ impl LoadedFirmwareBoard {
                 stop_after_mmio: service_nvme,
                 stop_on_pit_write: linux,
                 irq_epoch: None,
+                windows_interleaved: false,
             },
             inputs,
             budget,
@@ -780,6 +786,7 @@ pub(crate) fn run_vcpu_set_quantum_shared(
         None,
         None,
         None,
+        false,
         |report, vcpu| quantum_result(report.cpu, cpu, vcpu, report.device_ns),
     )
 }
@@ -810,6 +817,7 @@ pub(crate) fn run_shared_set_quantum(
     mut turbo: Option<crate::turbo::TurboHook<'_>>,
     cr0_journal: Option<&crate::cr0_journal::Cr0Journal>,
     irq_epoch: Option<&std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    windows_interleaved: bool,
     report_result: impl FnOnce(
         SetQuantumReport,
         &Vcpu,
@@ -865,6 +873,7 @@ pub(crate) fn run_shared_set_quantum(
             stop_after_mmio: nvme_pending.is_some(),
             stop_on_pit_write: env.stop_on_pit_write,
             irq_epoch,
+            windows_interleaved,
         },
         inputs,
         budget,

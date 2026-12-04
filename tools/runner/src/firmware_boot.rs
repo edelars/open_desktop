@@ -24,11 +24,11 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::Instant;
 
 const USAGE: &str = "boot-firmware --image <bin> --com1-out <file> --budget <steps> \
-                    [--fv-app hello|ebs|vars|rt|acpi|gop|blk|fs|tpm|reboot] [--tpm [--tpm-log]] [--xhci [--xhci-keys <list>]] [--nvram-reboot-out <file>] \
-                    [--reboot-cycles <n> [--reboot-kind cold|warm]] \
+                    [--fv-app hello|ebs|vars|rt|acpi|gop|blk|fs|tpm|reboot] [--tpm [--tpm-log] [--tpm-state-in <file>] [--tpm-state-out <new file>]] [--xhci [--xhci-keys <list> | --xhci-keys-at <retired>:<list> ...]] [--nvram-reboot-out <file>] \
+                    [--reboot-cycles <n> [--reboot-kind cold|warm]] [--reset-restarts <n>] \
                     [--nvram-in <file>] [--nvram-out <file>] \
-                    [--acpi-out <file>] [--framebuffer-out <file>] [(--nvme-image <raw> | --disk <path>[,ro]) [--nvme-pci]] \
-                    [--cpu-loop firmware|unified [--guest linux|windows]] [--vcpus <1..4>] [--parallel] [--turbo-order tso] [--ram-mib <n>] [--mark-rip <hex>] [--sample-rip <hex> ...] [--op-histogram-out <file>] [--no-turbo] [--turbo-stats] [--turbo-profile] \
+                    [--acpi-out <file>] [--framebuffer-out <file>] [(--nvme-image <raw> | --disk <path>[,ro]) [--nvme-pci] [--disk-write-cache <path>]] \
+                    [--cpu-loop firmware|unified [--guest linux|windows]] [--vcpus <1..4>] [--parallel] [--turbo-order tso] [--ram-mib <n>] [--mark-rip <hex>] [--sample-rip <hex> ...] [--op-histogram-out <file>] [--no-turbo] [--turbo-stats] [--turbo-profile] [--turbo-compat32] \
                     [--device-errors stop|log[:<n>]] [--cr0-log <n>] \
                     [--stop-snapshot <file> [--peek (<hex>|rip_module+<hex>)[:<bytes>] ...]] [--phase-log <file>] \
                     [--framebuffer-every <virtual seconds> --framebuffer-dir <dir> \
@@ -36,6 +36,7 @@ const USAGE: &str = "boot-firmware --image <bin> --com1-out <file> --budget <ste
 \x20\x20--disk <path>,ro: the file is opened read-only under a shared lock and the namespace is \
 write protected: the guest sees NSATTR bit 0 and every Write is refused with Namespace is Write \
 Protected (docs/specs/NVME_DEVICE.md 14.6); the file is never modified.\n\
+\x20\x20--disk-write-cache <path>: opt in to caching one matching writable disk; terminal flush errors fail the run.\n\
 \x20\x20--disk with --nvram-reboot-out: the second boot reopens the disk after the first \
 board is dropped, so the writer lock (LOCK_EX) is released between the two boots \
 (limitation until S8-23).\n\
@@ -115,6 +116,8 @@ struct Options {
     nvram_reboot_out: Option<String>,
     nvram_in: Option<String>,
     nvram_out: Option<String>,
+    tpm_state_in: Option<String>,
+    tpm_state_out: Option<String>,
     acpi_out: Option<String>,
     framebuffer_out: Option<String>,
     /// Smoke-suite input: the whole file is copied into memory and attached as
@@ -126,6 +129,8 @@ struct Options {
     disk: Option<String>,
     /// S8-21: `--disk <path>,ro`: shared read lease and a write-protected namespace.
     disk_read_only: bool,
+    extra_disks: Vec<(String, bool)>,
+    disk_write_cache: Option<usize>,
     tpm: bool,
     /// S7-32 slice W: `--tpm-log` (with `--tpm`): the report carries the CRB command log.
     tpm_log: bool,
@@ -135,8 +140,10 @@ struct Options {
     /// S7-34 slice C: HID key events (Usage ID, pressed) fed to the keyboard behind the xHCI
     /// controller while the ROM runs (`--xhci-keys`, see [`parse_xhci_keys`]).
     xhci_keys: Vec<(u8, bool)>,
+    scheduled_xhci: Vec<(u64, u8, bool)>,
     /// S7-26: boot, reset in process and boot again this many times (`--fv-app reboot`).
     reboot_cycles: Option<u64>,
+    reset_restarts: Option<u32>,
     reboot_kind: PlatformResetKind,
     sample_rips: Vec<u64>,
     /// S8-10: JSON snapshot of the stopped machine (any stop except machine `Shutdown`).
@@ -164,6 +171,8 @@ struct Options {
     /// `--no-turbo` (unified loop only): the loop runs the general interpreter step only (the
     /// reference mode); by default it runs through the turbo engine where the host has one.
     no_turbo: bool,
+    /// Explicit bounded Windows compatibility-mode native diagnostic.
+    turbo_compat32: bool,
     /// `--turbo-stats` (unified loop only): the statistics of the turbo engine go to stderr at the
     /// end of the run.
     turbo_stats: bool,
@@ -266,6 +275,129 @@ fn tpm_config(snapshot: Option<Vec<u8>>) -> io::Result<TpmConfig> {
     };
     File::open("/dev/urandom")?.read_exact(&mut config.entropy)?;
     Ok(config)
+}
+
+// od-tpm accepts at most a 1 MiB payload, plus a 16-byte header and SHA-256.
+const TPM_STATE_MAX_BYTES: u64 = (1 << 20) + 48;
+
+fn read_tpm_state(path: &str) -> io::Result<Vec<u8>> {
+    #[cfg(not(unix))]
+    return Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "private TPM state requires Unix file permissions",
+    ));
+    #[cfg(unix)]
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let before = fs::symlink_metadata(path)?;
+    if !before.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "TPM state must be a regular file",
+        ));
+    }
+    let mut open = OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    open.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = open.open(path)?;
+    let after = file.metadata()?;
+    #[cfg(unix)]
+    if !after.is_file()
+        || before.dev() != after.dev()
+        || before.ino() != after.ino()
+        || after.mode() & 0o077 != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "TPM state must be private and unchanged while opening",
+        ));
+    }
+    if after.len() > TPM_STATE_MAX_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "TPM state exceeds the size limit",
+        ));
+    }
+    // The snapshot contains secrets: avoid growth reallocations that leave old copies behind.
+    let mut bytes = Vec::with_capacity(TPM_STATE_MAX_BYTES as usize + 1);
+    file.take(TPM_STATE_MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > TPM_STATE_MAX_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "TPM state exceeds the size limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Publish only after the guest has stopped; hard-linking a private temporary file
+/// gives an atomic no-replace destination on the same filesystem.
+fn write_tpm_state(path: &str, bytes: &[u8]) -> io::Result<()> {
+    #[cfg(not(unix))]
+    return Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "private TPM state requires Unix file permissions",
+    ));
+    #[cfg(unix)]
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    if bytes.len() as u64 > TPM_STATE_MAX_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "TPM state exceeds the size limit",
+        ));
+    }
+    let target = Path::new(path);
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    #[cfg(unix)]
+    if fs::metadata(parent)?.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "TPM state directory must be private",
+        ));
+    }
+    let mut temp = None;
+    for _ in 0..128 {
+        let candidate = parent.join(format!(
+            ".od-tpm-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut open = OpenOptions::new();
+        open.write(true).create_new(true);
+        #[cfg(unix)]
+        open.mode(0o600);
+        match open.open(&candidate) {
+            Ok(file) => {
+                temp = Some((candidate, file));
+                break;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    let (temp_path, mut file) = temp.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "cannot reserve TPM state temporary file",
+        )
+    })?;
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::hard_link(&temp_path, target)?;
+        fs::remove_file(&temp_path)?;
+        File::open(parent)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    result
 }
 
 /// The explicit UTC base of the board RTC: 2024-01-01T00:00:00Z.
@@ -401,11 +533,22 @@ pub fn run(args: &[String]) -> ExitCode {
     {
         return emit(failure("invalid_input", "paths", error), 3);
     }
+    if let Err(error) = validate_all_disk_paths(&options) {
+        return emit(failure("invalid_input", "paths", error), 3);
+    }
+    if let Some(limit) = options.reset_restarts {
+        if let Err(error) = validate_reset_artifact_families(&options, limit) {
+            return emit(failure("invalid_input", "paths", error), 3);
+        }
+    }
     if let Err(error) = validate_nvram_paths(&options) {
         return emit(failure("invalid_input", "paths", error), 3);
     }
     if let Err(error) = validate_diagnostic_paths(&options) {
         return emit(failure("invalid_input", "paths", error), 3);
+    }
+    if let Err(error) = validate_tpm_paths(&options) {
+        return emit(failure("invalid_input", "tpm_state", error), 3);
     }
     let mut image = Vec::with_capacity(FIRMWARE_IMAGE_BYTES + 1);
     let read = File::open(&options.image).and_then(|file| {
@@ -420,7 +563,25 @@ pub fn run(args: &[String]) -> ExitCode {
             options.fv_app,
             Some(FirmwareFvApp::Tpm | FirmwareFvApp::Reboot)
         ) {
-        match tpm_config(None) {
+        let snapshot = match options
+            .tpm_state_in
+            .as_deref()
+            .map(read_tpm_state)
+            .transpose()
+        {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                return emit(
+                    failure(
+                        "invalid_input",
+                        "tpm_state_in",
+                        format!("cannot read private TPM state: {:?}", error.kind()),
+                    ),
+                    3,
+                );
+            }
+        };
+        match tpm_config(snapshot) {
             Ok(config) => Some(config),
             Err(error) => {
                 return emit(failure("loader_error", "tpm_entropy", error.to_string()), 4);
@@ -450,7 +611,17 @@ pub fn run(args: &[String]) -> ExitCode {
         config.ram_bytes = bytes;
     }
     if options.nvme_path().is_some() {
-        config.nvme = vec![Default::default()];
+        config.nvme = (0..1 + options.extra_disks.len())
+            .map(|index| {
+                let mut identity = od_machine::NvmeConfig::default();
+                if index > 0 {
+                    identity.serial[11] = b'1' + index as u8;
+                    identity.subsystem_uuid[0] ^= index as u8;
+                    identity.namespace_uuid[0] ^= index as u8;
+                }
+                identity
+            })
+            .collect();
         config.nvme_pci = options.nvme_pci;
     }
     if options.xhci {
@@ -480,6 +651,7 @@ pub fn run(args: &[String]) -> ExitCode {
         peeks: options.peeks.clone(),
         op_histogram_out: options.op_histogram_out.clone(),
         no_turbo: options.no_turbo,
+        turbo_compat32: options.turbo_compat32,
         parallel: options.parallel,
         turbo_order: options.turbo_order,
         turbo_stats: options.turbo_stats || options.turbo_profile,
@@ -489,7 +661,16 @@ pub fn run(args: &[String]) -> ExitCode {
         device_error_limit: options.device_error_limit,
         cr0_log: options.cr0_log,
         tpm_log: options.tpm_log,
+        reset_mode: options.reset_restarts.is_some(),
+        restart: 0,
+        retained_backends: Vec::new(),
+        extra_disks: options.extra_disks.clone(),
+        disk_write_cache: options.disk_write_cache,
+        scheduled_xhci: options.scheduled_xhci.clone(),
     };
+    if let Some(limit) = options.reset_restarts {
+        return run_reset_restarts(&options, &image, config, diagnostics, limit);
+    }
     let nvme = options.nvme_source();
     let mut first = match boot(
         &image,
@@ -508,6 +689,11 @@ pub fn run(args: &[String]) -> ExitCode {
         Ok(run) => run,
         Err((value, code)) => return emit(value, code),
     };
+    if let Err(error) = publish_tpm_state(&options, &mut first) {
+        first.report["status"] = json!("error");
+        first.report["error"] = json!({"kind": "tpm_state_out", "detail": format!("publication failed: {:?}", error.kind())});
+        return emit(first.report, 5);
+    }
     if let Err((value, code)) = write_boot_outputs(&options, &mut first) {
         return emit(value, code);
     }
@@ -613,6 +799,332 @@ fn write_boot_outputs(options: &Options, first: &mut BootRun) -> Result<(), (Val
     })
 }
 
+/// Check the bounded sidecar name families without expanding an arbitrary u32
+/// restart count. Existing entries are refused before any disk lease is taken.
+fn validate_reset_artifact_families(options: &Options, limit: u32) -> Result<(), String> {
+    let fixed: Vec<&str> = [
+        Some(options.image.as_str()),
+        Some(options.com1_out.as_str()),
+        options.nvme_path(),
+        options.nvram_in.as_deref(),
+        options.nvram_out.as_deref(),
+        options.tpm_state_in.as_deref(),
+        options.tpm_state_out.as_deref(),
+        options.phase_log.as_deref(),
+        options.stop_snapshot.as_deref(),
+        options.acpi_out.as_deref(),
+        options.framebuffer_out.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(options.extra_disks.iter().map(|(path, _)| path.as_str()))
+    .collect();
+    let fixed = fixed
+        .into_iter()
+        .map(|path| {
+            RebootPath::resolve(Path::new(path))
+                .map(|r| r.absolute)
+                .map_err(|e| e.to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    for base in [
+        Some(options.com1_out.as_str()),
+        options.stop_snapshot.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let path = Path::new(base);
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("invalid sidecar base name")?;
+        let raw_parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let parent = RebootPath::resolve(raw_parent)
+            .map_err(|e| e.to_string())?
+            .absolute;
+        let prefix = format!("{name}.boot.");
+        let matches_family = |name: &std::ffi::OsStr| {
+            name.to_str()
+                .and_then(|name| name.strip_prefix(&prefix))
+                .and_then(|suffix| {
+                    suffix
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|index| index.to_string() == suffix)
+                })
+                .is_some_and(|index| index <= limit)
+        };
+        if fixed.iter().any(|path| {
+            path.parent() == Some(parent.as_path()) && path.file_name().is_some_and(matches_family)
+        }) {
+            return Err("a run input or output aliases a planned per-boot artifact".to_owned());
+        }
+        if let Some(frames) = &options.framebuffer {
+            let dir = RebootPath::resolve_creatable_dir(Path::new(&frames.dir))
+                .map_err(|e| e.to_string())?;
+            if parent.starts_with(&dir.absolute)
+                || dir
+                    .absolute
+                    .strip_prefix(&parent)
+                    .ok()
+                    .and_then(|relative| relative.components().next())
+                    .is_some_and(|component| matches_family(component.as_os_str()))
+            {
+                return Err("per-boot artifacts overlap framebuffer directory".to_owned());
+            }
+        }
+        for entry in fs::read_dir(&parent).map_err(|e| format!("{}: {e}", parent.display()))? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            if matches_family(&entry.file_name()) {
+                return Err("a planned per-boot artifact already exists".to_owned());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_reset_artifact(options: &Options, path: &str) -> Result<(), String> {
+    let artifact = RebootPath::resolve(Path::new(path)).map_err(|e| e.to_string())?;
+    for other in [
+        Some(options.image.as_str()),
+        Some(options.com1_out.as_str()),
+        options.nvme_path(),
+        options.nvram_in.as_deref(),
+        options.nvram_out.as_deref(),
+        options.tpm_state_in.as_deref(),
+        options.tpm_state_out.as_deref(),
+        options.phase_log.as_deref(),
+        options.stop_snapshot.as_deref(),
+        options.acpi_out.as_deref(),
+        options.framebuffer_out.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(options.extra_disks.iter().map(|(path, _)| path.as_str()))
+    {
+        let other = RebootPath::resolve(Path::new(other)).map_err(|e| e.to_string())?;
+        if artifact.aliases(&other) {
+            return Err("per-boot artifact aliases a run input or output".into());
+        }
+    }
+    if let Some(frames) = &options.framebuffer {
+        let dir =
+            RebootPath::resolve_creatable_dir(Path::new(&frames.dir)).map_err(|e| e.to_string())?;
+        if artifact.absolute.starts_with(&dir.absolute) {
+            return Err("per-boot artifact is inside the framebuffer directory".into());
+        }
+    }
+    Ok(())
+}
+
+/// S8-23 continuity: each true Reset starts a fresh board. The exact backend
+/// and its lock move between boards; no guest or host worker remains running.
+fn run_reset_restarts(
+    options: &Options,
+    image: &[u8],
+    mut config: FirmwareBoardConfig,
+    mut diagnostics: Diagnostics,
+    limit: u32,
+) -> ExitCode {
+    let mut boots = Vec::new();
+    let mut com1 = Vec::new();
+    for index in 0..=limit {
+        diagnostics.restart = index;
+        let path = format!("{}.boot.{index}", options.com1_out);
+        if let Err(error) = validate_reset_artifact(options, &path) {
+            let mut value = failure("invalid_input", "com1_out", error);
+            value["boots"] = json!(boots);
+            return emit(value, 3);
+        }
+        if let Err(error) = OpenOptions::new().write(true).create_new(true).open(&path) {
+            let mut value = failure("invalid_input", "com1_out", error.to_string());
+            value["boots"] = json!(boots);
+            return emit(value, 3);
+        }
+        let snapshot = options
+            .stop_snapshot
+            .as_ref()
+            .map(|base| format!("{base}.boot.{index}"));
+        if let Some(path) = &snapshot {
+            if let Err(error) = validate_reset_artifact(options, path).and_then(|()| {
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(path)
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            }) {
+                let mut value = failure("invalid_input", "stop_snapshot", error);
+                value["boots"] = json!(boots);
+                return emit(value, 3);
+            }
+        }
+        diagnostics.stop_snapshot.clone_from(&snapshot);
+        let outcome = boot(
+            image,
+            &config,
+            options.budget,
+            &path,
+            options.nvme_source(),
+            &[],
+            &mut diagnostics,
+            Some(options.guest),
+            None,
+            &[],
+            None,
+            &[],
+        );
+        let mut run = match outcome {
+            Ok(run) => run,
+            Err((mut value, code)) => {
+                let offset = com1.len();
+                if let Ok(bytes) = fs::read(&path) {
+                    com1.extend_from_slice(&bytes);
+                }
+                if let Err(error) = fs::write(&options.com1_out, &com1) {
+                    value["com1_out_error"] = json!(error.to_string());
+                }
+                if let (Some(source), Some(target)) = (&snapshot, &options.stop_snapshot) {
+                    if value["stop_snapshot"]["written"] == true {
+                        match fs::copy(source, target) {
+                            Ok(_) => value["stop_snapshot"]["path"] = json!(target),
+                            Err(error) => {
+                                value["stop_snapshot"] = json!({"path": target, "written": false, "error": error.to_string(), "per_boot_path": source})
+                            }
+                        }
+                    } else {
+                        let _ = fs::remove_file(source);
+                    }
+                }
+                value["restart"] = json!(index);
+                value["com1_offset"] = json!(offset);
+                value["com1_out"] = json!(options.com1_out);
+                value["total_com1_bytes"] = json!(com1.len());
+                value["total_retired"] = Value::Null;
+                value["total_quanta"] = Value::Null;
+                value["reset_restarts"] = json!(index);
+                value["reset_limit"] = json!(limit);
+                value["previous_boots"] = json!(boots);
+                return emit(value, code);
+            }
+        };
+        if let Err(error) = publish_tpm_state(options, &mut run) {
+            run.report["status"] = json!("error");
+            run.report["error"] = json!({"kind": "tpm_state_out", "detail": format!("publication failed: {:?}", error.kind())});
+            run.report["previous_boots"] = json!(boots);
+            return emit(run.report, 5);
+        }
+        let offset = com1.len();
+        com1.extend_from_slice(run.board.com1_transcript());
+        run.report["com1_offset"] = json!(offset);
+        run.report["restart"] = json!(index);
+        if let Err(error) = fs::write(&options.com1_out, &com1) {
+            let mut value = failure("invalid_input", "com1_out", error.to_string());
+            value["boots"] = json!(boots);
+            return emit(value, 3);
+        }
+        let reset = run.report["exit"] == "stopped"
+            && run.report["stop_reason"] == "Reset"
+            && run.code == 0;
+        if !reset || index == limit {
+            if let (Some(source), Some(target)) = (&snapshot, &options.stop_snapshot) {
+                if run.report["stop_snapshot"]["written"] == true {
+                    if let Err(error) = fs::copy(source, target) {
+                        let mut value = failure("run_error", "stop_snapshot", error.to_string());
+                        value["terminal_boot"] = run.report;
+                        value["previous_boots"] = json!(boots);
+                        return emit(value, 5);
+                    }
+                    run.report["stop_snapshot"]["path"] = json!(target);
+                } else {
+                    let _ = fs::remove_file(source);
+                }
+            }
+            let terminal_boot = run.report.clone();
+            if let Err((mut value, code)) = write_boot_outputs(options, &mut run) {
+                value["terminal_boot"] = terminal_boot;
+                value["previous_boots"] = json!(boots);
+                value["com1_out"] = json!(options.com1_out);
+                value["total_com1_bytes"] = json!(com1.len());
+                return emit(value, code);
+            }
+            let mut result = run.report;
+            let mut code = run.code;
+            if reset {
+                result["status"] = json!("reset_limit_exhausted");
+                code = 5;
+            }
+            let total_retired = boots
+                .iter()
+                .filter_map(|boot: &Value| boot["retired"].as_u64())
+                .fold(0u64, u64::saturating_add)
+                .saturating_add(result["retired"].as_u64().unwrap_or(0));
+            let total_quanta = boots
+                .iter()
+                .filter_map(|boot: &Value| boot["quanta"].as_u64())
+                .fold(0u64, u64::saturating_add)
+                .saturating_add(result["quanta"].as_u64().unwrap_or(0));
+            result["total_retired"] = json!(total_retired);
+            result["total_quanta"] = json!(total_quanta);
+            result["total_com1_bytes"] = json!(com1.len());
+            result["reset_restarts"] = json!(index);
+            result["reset_limit"] = json!(limit);
+            result["com1_out"] = json!(options.com1_out);
+            result["previous_boots"] = json!(boots);
+            return emit(result, code);
+        }
+        let nvram = run.board.nvram_snapshot();
+        let tpm = run.board.tpm_state_snapshot();
+        boots.push(run.report);
+        #[cfg(not(feature = "s8-20-nvme-fixture"))]
+        let backend = match run.board.into_reset_nvme_backend() {
+            Ok(backend) => backend,
+            Err(_) => {
+                let mut value = failure(
+                    "run_error",
+                    "reset",
+                    "board did not retain the Reset stop".into(),
+                );
+                value["boots"] = json!(boots);
+                return emit(value, 5);
+            }
+        };
+        #[cfg(not(feature = "s8-20-nvme-fixture"))]
+        {
+            diagnostics.retained_backends = backend.into_iter().collect();
+        }
+        #[cfg(feature = "s8-20-nvme-fixture")]
+        {
+            diagnostics.retained_backends = match run.board.into_reset_nvme_backends() {
+                Ok(backends) => backends,
+                Err(_) => {
+                    let mut value = failure(
+                        "run_error",
+                        "reset",
+                        "board or NVMe topology not transferable".into(),
+                    );
+                    value["boots"] = json!(boots);
+                    return emit(value, 5);
+                }
+            };
+        }
+        config.nvram = nvram.map(NvramConfig::Snapshot);
+        config.tpm = match tpm.map(|snapshot| tpm_config(Some(snapshot))).transpose() {
+            Ok(tpm) => tpm,
+            Err(error) => {
+                let mut value = failure("run_error", "tpm_entropy", error.to_string());
+                value["boots"] = json!(boots);
+                return emit(value, 5);
+            }
+        };
+    }
+    unreachable!("the reset bound always terminates the loop")
+}
+
 /// The body of [`write_boot_outputs`], without the diagnostic mark.
 fn boot_outputs(options: &Options, first: &mut BootRun) -> Result<(), (Value, u8)> {
     if let Some(path) = &options.acpi_out {
@@ -682,7 +1194,7 @@ fn boot_outputs(options: &Options, first: &mut BootRun) -> Result<(), (Value, u8
         });
     }
     if let Some(path) = &options.nvram_out {
-        if let Err(error) = validate_nvram_paths(&options) {
+        if let Err(error) = validate_nvram_paths(options) {
             return Err((failure("invalid_input", "paths", error), 3));
         }
         let Some(snapshot) = first.board.nvram_snapshot() else {
@@ -939,6 +1451,56 @@ fn validate_framebuffer_paths(image: &str, com1: &str, framebuffer: &str) -> Res
     )
 }
 
+/// Validate all disk identities and their aliases before opening any backend.
+fn validate_all_disk_paths(options: &Options) -> Result<(), String> {
+    let disks: Vec<&str> = options
+        .disk
+        .as_deref()
+        .into_iter()
+        .chain(options.extra_disks.iter().map(|(path, _)| path.as_str()))
+        .collect();
+    let resolved = disks
+        .iter()
+        .map(|path| {
+            RebootPath::resolve(Path::new(path)).map_err(|error| format!("{path}: {error}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    for (index, disk) in resolved.iter().enumerate() {
+        if resolved[..index].iter().any(|other| disk.aliases(other)) {
+            return Err("disk paths must refer to distinct files".to_owned());
+        }
+        for path in [
+            Some(options.image.as_str()),
+            Some(options.com1_out.as_str()),
+            options.nvram_in.as_deref(),
+            options.nvram_out.as_deref(),
+            options.nvram_reboot_out.as_deref(),
+            options.acpi_out.as_deref(),
+            options.framebuffer_out.as_deref(),
+            options.phase_log.as_deref(),
+            options.stop_snapshot.as_deref(),
+            options.op_histogram_out.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let other =
+                RebootPath::resolve(Path::new(path)).map_err(|error| format!("{path}: {error}"))?;
+            if disk.aliases(&other) {
+                return Err("all disks must be distinct from other inputs and outputs".to_owned());
+            }
+        }
+        if let Some(frames) = &options.framebuffer {
+            let dir = RebootPath::resolve_creatable_dir(Path::new(&frames.dir))
+                .map_err(|error| error.to_string())?;
+            if disk.absolute.starts_with(&dir.absolute) {
+                return Err("disk must be outside framebuffer directory".to_owned());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_nvme_paths(image: &str, options: &Options) -> Result<(), String> {
     let input =
         RebootPath::resolve(Path::new(image)).map_err(|error| format!("{image}: {error}"))?;
@@ -1015,6 +1577,81 @@ fn validate_nvram_paths(options: &Options) -> Result<(), String> {
             if output.aliases(&resolve(other)?) {
                 return Err("the NVRAM output and all other paths must be distinct".to_owned());
             }
+        }
+    }
+    Ok(())
+}
+
+fn validate_tpm_paths(options: &Options) -> Result<(), String> {
+    let paths = [
+        options.tpm_state_in.as_deref(),
+        options.tpm_state_out.as_deref(),
+    ];
+    if paths.iter().all(Option::is_none) {
+        return Ok(());
+    }
+    let others = [
+        Some(options.image.as_str()),
+        Some(options.com1_out.as_str()),
+        options.nvme_path(),
+        options.nvram_in.as_deref(),
+        options.nvram_out.as_deref(),
+        options.nvram_reboot_out.as_deref(),
+        options.phase_log.as_deref(),
+        options.stop_snapshot.as_deref(),
+        options.op_histogram_out.as_deref(),
+        options.acpi_out.as_deref(),
+        options.framebuffer_out.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(options.extra_disks.iter().map(|(path, _)| path.as_str()))
+    .map(|path| {
+        RebootPath::resolve(Path::new(path)).map_err(|_| "cannot resolve run paths".to_owned())
+    })
+    .collect::<Result<Vec<_>, _>>()?;
+    let mut resolved = Vec::new();
+    for path in paths.into_iter().flatten() {
+        let state = RebootPath::resolve(Path::new(path))
+            .map_err(|_| "cannot resolve TPM state path".to_owned())?;
+        if others.iter().any(|other| state.aliases(other))
+            || resolved
+                .iter()
+                .any(|other: &RebootPath| state.aliases(other))
+        {
+            return Err("TPM state paths must be distinct from all other run paths".into());
+        }
+        if let Some(frames) = &options.framebuffer {
+            let dir = RebootPath::resolve_creatable_dir(Path::new(&frames.dir))
+                .map_err(|_| "cannot resolve framebuffer directory".to_owned())?;
+            if state.absolute.starts_with(&dir.absolute)
+                || dir.absolute.starts_with(&state.absolute)
+            {
+                return Err("TPM state path overlaps framebuffer directory".into());
+            }
+        }
+        resolved.push(state);
+    }
+    if let Some(path) = &options.tpm_state_out {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let parent = Path::new(path)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let metadata = fs::metadata(parent)
+                .map_err(|_| "cannot inspect TPM state directory".to_owned())?;
+            if !metadata.is_dir() || metadata.mode() & 0o077 != 0 {
+                return Err("TPM state directory must be private".into());
+            }
+        }
+        #[cfg(not(unix))]
+        return Err("private TPM state requires Unix file permissions".into());
+        match fs::symlink_metadata(path) {
+            Ok(_) => return Err("TPM state output already exists".into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err("cannot inspect TPM state output".into()),
         }
     }
     Ok(())
@@ -1129,6 +1766,7 @@ struct Diagnostics {
     op_histogram_out: Option<String>,
     /// The unified loop runs the general interpreter step only (`--no-turbo`).
     no_turbo: bool,
+    turbo_compat32: bool,
     parallel: bool,
     /// M1c-2 diagnostic: generated-code order, fixed when turbo engines are created.
     turbo_order: od_machine::MemoryOrder,
@@ -1146,6 +1784,12 @@ struct Diagnostics {
     cr0_log: Option<usize>,
     /// `--tpm-log`: the report carries the CRB command log.
     tpm_log: bool,
+    reset_mode: bool,
+    restart: u32,
+    retained_backends: Vec<(Box<dyn od_machine::NvmeBackend + Send>, bool)>,
+    extra_disks: Vec<(String, bool)>,
+    disk_write_cache: Option<usize>,
+    scheduled_xhci: Vec<(u64, u8, bool)>,
 }
 
 /// The vCPU the single-processor firmware boot runs on.
@@ -1177,6 +1821,7 @@ fn write_stop_snapshot(
         inputs.clone(),
         peeks,
     );
+    attach_lapic_timer(&mut snapshot, board, BOOT_VCPU);
     if board.vcpu_count() > 1 {
         snapshot["vcpus"] = json!(
             (0..board.vcpu_count())
@@ -1185,14 +1830,16 @@ fn write_stop_snapshot(
                         .diagnostic_vcpu_state(vcpu)
                         .expect("board vCPU exists");
                     let memory = BoardMemory { board, vcpu };
-                    stop_snapshot::snapshot(
+                    let mut snapshot = stop_snapshot::snapshot(
                         &state,
                         &memory,
                         reason.clone(),
                         counters.clone(),
                         inputs.clone(),
                         peeks,
-                    )
+                    );
+                    attach_lapic_timer(&mut snapshot, board, vcpu);
+                    snapshot
                 })
                 .collect::<Vec<_>>()
         );
@@ -1205,6 +1852,23 @@ fn write_stop_snapshot(
     match fs::write(path, text) {
         Ok(()) => json!({"path": path, "written": true}),
         Err(error) => json!({"path": path, "written": false, "error": error.to_string()}),
+    }
+}
+
+/// The pair lock makes the LAPIC enable and timer fields one observation.
+fn attach_lapic_timer(snapshot: &mut Value, board: &LoadedFirmwareBoard, vcpu: usize) {
+    if let Some(lapic) = board.local_apic_of(vcpu) {
+        let state = lapic.diagnostic_timer_state();
+        snapshot["lapic_timer"] = json!({
+            "vcpu": vcpu,
+            "global_enabled": state.global_enabled,
+            "software_enabled": state.software_enabled,
+            "lvt": state.lvt.map(|v| format!("0x{v:08x}")),
+            "initial": state.initial,
+            "divide": state.divide,
+            "queued": state.queued,
+            "next_deadline_ns": state.next_deadline_ns,
+        });
     }
 }
 
@@ -1240,6 +1904,23 @@ impl BootRun {
     }
 }
 
+fn publish_tpm_state(options: &Options, run: &mut BootRun) -> io::Result<()> {
+    let Some(path) = &options.tpm_state_out else {
+        return Ok(());
+    };
+    if run.report["exit"] != "stopped" || run.report["stop_reason"] != "Shutdown" {
+        run.report["tpm_state"] = json!({"written": false, "reason": "not_shutdown"});
+        return Ok(());
+    }
+    let snapshot = run
+        .board
+        .tpm_state_snapshot()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "TPM was not bound"))?;
+    write_tpm_state(path, &snapshot)?;
+    run.report["tpm_state"] = json!({"written": true});
+    Ok(())
+}
+
 /// With `read_only` (`--disk <path>,ro`) the file is opened read-only under a
 /// shared lock (`LOCK_SH`) and the namespace is write protected (NVME_DEVICE.md
 /// 14.6): a writer is refused while it lives and the file is never modified.
@@ -1255,14 +1936,17 @@ fn attach_disk(
     nvme: &od_machine::NvmeHandle,
     path: &str,
     read_only: bool,
+    write_cache: bool,
 ) -> Result<(), (Value, u8)> {
     use od_host::persistent_nvme::{
         AttachPersistentNvmeError, PersistentNvmeOpenError, attach_persistent_nvme,
-        attach_read_only_nvme,
+        attach_persistent_nvme_with_write_cache, attach_read_only_nvme,
     };
     use od_host::storage_io::{LeaseOpenError, WriterOpenError};
     let attached = if read_only {
         attach_read_only_nvme(nvme, Path::new(path))
+    } else if write_cache {
+        attach_persistent_nvme_with_write_cache(nvme, Path::new(path))
     } else {
         attach_persistent_nvme(nvme, Path::new(path))
     };
@@ -1303,6 +1987,7 @@ fn attach_disk(
     _nvme: &od_machine::NvmeHandle,
     _path: &str,
     _read_only: bool,
+    _write_cache: bool,
 ) -> Result<(), (Value, u8)> {
     Err((
         failure(
@@ -1468,6 +2153,9 @@ fn run_reboot_cycles(
 const XHCI_KEYS_START: u64 = 60_000_000;
 /// Virtual time between two injected events, in instructions (1 ns each): 2 ms.
 const XHCI_KEYS_SPACING: u64 = 2_000_000;
+/// Diagnostic Windows input: allow the guest time to poll each HID edge.
+const XHCI_SCHEDULED_SPACING: u64 = 20_000_000;
+const XHCI_DIAGNOSTIC_QUANTUM: u64 = 1_000_000;
 
 /// `--xhci-keys`: comma-separated HID Usage IDs (hex, page 0x07, 0xE0..=0xE7 modifiers). `HH` is a
 /// press followed by a release, `HH+` a press only, `HH-` a release only. Example: `e1+,04,e1-`
@@ -1499,6 +2187,8 @@ fn parse_xhci_keys(value: &str) -> Result<Vec<(u8, bool)>, String> {
 /// ExitBootServices, XHCI_DEVICE.md 12.3), how many guest RAM accesses it had made.
 struct XhciWatch<'a> {
     keys: &'a [(u8, bool)],
+    scheduled: &'a [(u64, u8, bool)],
+    arrivals: Vec<(u64, u64, bool)>,
     injected: usize,
     refused: usize,
     last_quanta: u64,
@@ -1510,6 +2200,8 @@ impl<'a> XhciWatch<'a> {
     fn new(keys: &'a [(u8, bool)]) -> Self {
         Self {
             keys,
+            scheduled: &[],
+            arrivals: Vec::new(),
             injected: 0,
             refused: 0,
             last_quanta: u64::MAX,
@@ -1518,19 +2210,41 @@ impl<'a> XhciWatch<'a> {
         }
     }
 
+    fn with_schedule(scheduled: &'a [(u64, u8, bool)]) -> Self {
+        let mut watch = Self::new(&[]);
+        watch.scheduled = scheduled;
+        watch
+    }
+
     fn step(&mut self, handle: &od_machine::XhciHandle, retired: u64, quanta: u64) {
-        if let Some(&(usage, pressed)) = self.keys.get(self.injected)
-            && retired >= XHCI_KEYS_START + self.injected as u64 * XHCI_KEYS_SPACING
+        let event = if self.scheduled.is_empty() {
+            self.keys.get(self.injected).map(|&(usage, pressed)| {
+                (
+                    XHCI_KEYS_START + self.injected as u64 * XHCI_KEYS_SPACING,
+                    usage,
+                    pressed,
+                )
+            })
+        } else {
+            self.scheduled.get(self.injected).copied()
+        };
+        let mut did_inject = false;
+        if let Some((due, usage, pressed)) = event
+            && retired >= due
         {
-            if handle
+            did_inject = true;
+            let accepted = handle
                 .push_input(od_machine::InputEvent::Key { usage, pressed })
-                .is_err()
-            {
+                .is_ok();
+            if !accepted {
                 self.refused += 1;
+            }
+            if !self.scheduled.is_empty() {
+                self.arrivals.push((due, retired, accepted));
             }
             self.injected += 1;
         }
-        if quanta == self.last_quanta {
+        if (!self.scheduled.is_empty() && !did_inject) || quanta == self.last_quanta {
             return;
         }
         self.last_quanta = quanta;
@@ -1543,8 +2257,8 @@ impl<'a> XhciWatch<'a> {
     }
 
     fn report(&self, last: &od_machine::XhciSnapshot) -> Value {
-        json!({
-            "keys_total": self.keys.len(),
+        let mut report = json!({
+            "keys_total": if self.scheduled.is_empty() { self.keys.len() } else { self.scheduled.len() },
             "keys_injected": self.injected,
             "keys_refused": self.refused,
             "ran": self.seen_running,
@@ -1560,7 +2274,15 @@ impl<'a> XhciWatch<'a> {
                 "bar0": format!("0x{:016x}", last.bar0),
                 "ram_accesses": last.ram_accesses,
             },
-        })
+        });
+        if !self.scheduled.is_empty() {
+            // The diagnostic samples only at input edges, so it cannot establish
+            // controller transitions or the first stop after ExitBootServices.
+            report["ran"] = Value::Null;
+            report["ram_accesses_at_stop"] = Value::Null;
+            report["scheduled_input"] = json!({"events": self.arrivals.iter().map(|(due, actual, accepted)| json!({"due_retired": due, "enqueued_retired": actual, "accepted": accepted})).collect::<Vec<_>>(), "guest_delivery": "not_observed", "controller_sampling": "input_edges_only", "quantum_instructions": XHCI_DIAGNOSTIC_QUANTUM, "edge_spacing_instructions": XHCI_SCHEDULED_SPACING});
+        }
+        report
     }
 }
 
@@ -1578,14 +2300,79 @@ fn boot(
     trace_system_table: Option<u64>,
     xhci_keys: &[(u8, bool)],
 ) -> Result<BootRun, (Value, u8)> {
-    let mut board = load_firmware_image(image, config)
-        .map_err(|error| (failure("loader_error", "loader", format!("{error:?}")), 4))?;
-    if let Some(NvmeSource::Disk { path, read_only }) = nvme {
-        attach_disk(
-            &board.nvme().expect("runner enabled the NVMe controller"),
-            path,
-            read_only,
-        )?;
+    #[cfg(feature = "s8-20-nvme-fixture")]
+    let loaded = if diagnostics.extra_disks.is_empty() {
+        load_firmware_image(image, config)
+    } else {
+        od_machine::load_firmware_image_multi_candidate(image, config)
+    };
+    #[cfg(not(feature = "s8-20-nvme-fixture"))]
+    let loaded = load_firmware_image(image, config);
+    let mut board =
+        loaded.map_err(|error| (failure("loader_error", "loader", format!("{error:?}")), 4))?;
+    #[cfg(feature = "s8-20-nvme-fixture")]
+    if !diagnostics.scheduled_xhci.is_empty() {
+        board
+            .enable_diagnostic_fixed_interleaved(XHCI_DIAGNOSTIC_QUANTUM)
+            .map_err(|error| {
+                (
+                    failure("invalid_input", "xhci_schedule", format!("{error:?}")),
+                    3,
+                )
+            })?;
+    }
+
+    if !diagnostics.retained_backends.is_empty() {
+        let expected = usize::from(matches!(nvme, Some(NvmeSource::Disk { .. })))
+            + diagnostics.extra_disks.len();
+        if diagnostics.retained_backends.len() != expected {
+            return Err((
+                failure(
+                    "loader_error",
+                    "nvme_attach",
+                    "retained backend count mismatch".to_owned(),
+                ),
+                4,
+            ));
+        }
+        for (index, (backend, read_only)) in std::mem::take(&mut diagnostics.retained_backends)
+            .into_iter()
+            .enumerate()
+        {
+            let nvme = board
+                .nvme_at(index)
+                .expect("runner enabled each NVMe controller");
+            let result = if read_only {
+                nvme.attach_backend_read_only(backend)
+            } else {
+                nvme.attach_backend(backend)
+            };
+            result.map_err(|error| {
+                (
+                    failure("loader_error", "nvme_attach", format!("{error:?}")),
+                    4,
+                )
+            })?;
+        }
+    } else {
+        if let Some(NvmeSource::Disk { path, read_only }) = nvme {
+            attach_disk(
+                &board.nvme().expect("runner enabled the NVMe controller"),
+                path,
+                read_only,
+                diagnostics.disk_write_cache == Some(0),
+            )?;
+        }
+        for (index, (path, read_only)) in diagnostics.extra_disks.iter().enumerate() {
+            attach_disk(
+                &board
+                    .nvme_at(index + 1)
+                    .expect("runner enabled each NVMe controller"),
+                path,
+                *read_only,
+                diagnostics.disk_write_cache == Some(index + 1),
+            )?;
+        }
     }
     // Hashes of the inputs the stop snapshot records (only computed when it is requested).
     let snapshot_wanted = diagnostics.stop_snapshot.is_some();
@@ -1634,11 +2421,26 @@ fn boot(
                 .map_err(|error| (failure("invalid_input", "diagnostics", error), 3))?,
         );
     }
+    if let Some(journal) = diagnostics.journal.as_mut() {
+        let parallel_candidate = cfg!(feature = "s8-20-nvme-fixture")
+            && diagnostics.parallel
+            && diagnostics.extra_disks.len() == 2;
+        if parallel_candidate {
+            journal.observe_com1_only_at_stop();
+        }
+        if diagnostics.reset_mode || parallel_candidate {
+            journal.start_boot(&board, diagnostics.restart);
+        }
+    }
     let handoff_sha256 = sha256_hex(board.handoff_block());
     let handoff_bytes = board.handoff_block().len();
     let mut samples = Vec::with_capacity(sample_rips.len());
     let xhci = board.xhci();
-    let mut watch = XhciWatch::new(xhci_keys);
+    let mut watch = if diagnostics.scheduled_xhci.is_empty() {
+        XhciWatch::new(xhci_keys)
+    } else {
+        XhciWatch::with_schedule(&diagnostics.scheduled_xhci)
+    };
     let mut unified_run = None;
     let mut smp_counters = None;
     let mut parallel_quantum = None;
@@ -1662,14 +2464,48 @@ fn boot(
                         .map(|part| Box::new(part) as Box<dyn od_jit::exec_arena::ExecutableArena>)
                         .collect();
                     if !board.enable_turbo_parts_with_order(arenas, diagnostics.turbo_order) {
+                        if diagnostics.turbo_compat32 {
+                            return Err((
+                                failure(
+                                    "invalid_input",
+                                    "turbo_compat32",
+                                    "turbo unavailable".to_owned(),
+                                ),
+                                3,
+                            ));
+                        }
                         eprintln!("turbo: not available on this host; the general step runs alone");
-                    } else if diagnostics.turbo_profile {
-                        board.enable_turbo_profile();
+                    } else {
+                        if diagnostics.turbo_compat32 && !board.enable_turbo_compatibility32() {
+                            return Err((
+                                failure(
+                                    "invalid_input",
+                                    "turbo_compat32",
+                                    "turbo unavailable".to_owned(),
+                                ),
+                                3,
+                            ));
+                        }
+                        if diagnostics.turbo_profile {
+                            board.enable_turbo_profile();
+                        }
                     }
                 }
-                Err(error) => eprintln!(
-                    "turbo: no executable region ({error:?}); the general step runs alone"
-                ),
+                Err(error) => {
+                    if diagnostics.turbo_compat32 {
+                        return Err((
+                            failure(
+                                "invalid_input",
+                                "turbo_compat32",
+                                format!("no executable region: {error:?}"),
+                            ),
+                            3,
+                        ));
+                    }
+                    eprintln!(
+                        "turbo: no executable region ({error:?}); the general step runs alone"
+                    );
+                }
             }
         }
         // S7-32 slice R diagnostic: `--cr0-log` journals the `MOV CR0` of the unified loop.
@@ -1683,7 +2519,12 @@ fn boot(
                 .enable_device_error_log(limit, od_machine::DEVICE_ERROR_LOG_GROUP_LIMIT);
         }
         // S7-31c: the ROM and the guest in the CPL0 profile set loop (ADR-0013 variant (b)).
-        let run = if diagnostics.parallel && diagnostics.journal.is_some() {
+        let run = if diagnostics.parallel
+            && diagnostics
+                .journal
+                .as_ref()
+                .is_some_and(|journal| journal.frame_interval().is_some())
+        {
             let journal = diagnostics.journal.as_mut().expect("checked");
             let interval = journal
                 .frame_interval()
@@ -1710,7 +2551,10 @@ fn boot(
                 guest,
                 &observer,
             )
-        } else if let Some(journal) = diagnostics.journal.as_mut() {
+        } else if !diagnostics.parallel
+            && (diagnostics.journal.is_some() || !diagnostics.scheduled_xhci.is_empty())
+        {
+            let journal = &mut diagnostics.journal;
             od_machine::run_firmware_unified_guest_with_quantum_hook(
                 &mut board,
                 budget,
@@ -1719,7 +2563,16 @@ fn boot(
                 trace_system_table,
                 op_histogram_path.is_some(),
                 guest,
-                |board, progress| journal.at_boundary(board, progress),
+                |board, progress| {
+                    if let Some(journal) = journal {
+                        journal.at_boundary(board, progress);
+                    }
+                    if !diagnostics.scheduled_xhci.is_empty()
+                        && let Some(handle) = &xhci
+                    {
+                        watch.step(handle, progress.retired, progress.quanta);
+                    }
+                },
             )
         } else {
             od_machine::run_firmware_unified_guest(
@@ -1863,6 +2716,31 @@ fn boot(
             }
         })
     };
+    let flush_error = if let Some(index) = diagnostics.disk_write_cache {
+        board
+            .nvme_at(index)
+            .expect("cached NVMe controller exists")
+            .flush_backend()
+            .err()
+            .map(|error| format!("{error:?}"))
+    } else {
+        None
+    };
+    let flush_failure = |mut value: Value, code| {
+        if let Some(error) = &flush_error {
+            value["pre_flush_status"] = value["status"].clone();
+            value["pre_flush_exit"] = value["exit"].clone();
+            if !value["error"].is_null() {
+                value["pre_flush_error"] = value["error"].clone();
+            }
+            value["status"] = json!("run_error");
+            value["exit"] = json!("run_error");
+            value["error"] = json!({"kind": "nvme_flush", "detail": error});
+            (value, 5)
+        } else {
+            (value, code)
+        }
+    };
     let device_error_limit = diagnostics.device_error_limit;
     let cr0_log_limit = diagnostics.cr0_log;
     let tpm_log = diagnostics.tpm_log;
@@ -1879,6 +2757,9 @@ fn boot(
             },
             "nvme": nvme_input,
         });
+        if !diagnostics.extra_disks.is_empty() {
+            inputs["nvme_extra"] = json!(diagnostics.extra_disks.iter().enumerate().map(|(index, (path, read_only))| json!({"ordinal": index + 1, "path": path, "read_only": read_only, "bytes": fs::metadata(path).ok().map(|metadata| metadata.len())})).collect::<Vec<_>>());
+        }
         // Only a diagnostic `--device-errors log` run names the mode: every other snapshot keeps
         // its fields.
         if let Some(limit) = device_error_limit {
@@ -1895,6 +2776,11 @@ fn boot(
             // Keep the bytes the guest already wrote (even an empty transcript).
             let mut value = failure("run_error", "run", format!("{error:?}"));
             mark_device_error_diagnostic(&mut value, &board, device_error_limit, tpm_log);
+            if !diagnostics.scheduled_xhci.is_empty()
+                && let Some(handle) = &xhci
+            {
+                value["xhci"] = watch.report(&handle.snapshot());
+            }
             // The machine stays as the failed run left it; the diagnostics only read it.
             if let Some(journal) = &mut diagnostics.journal {
                 value["journal"] = journal.finish(
@@ -1926,7 +2812,7 @@ fn boot(
             }
             value["com1_bytes"] = json!(board.com1_transcript().len());
             value["com1_out"] = json!(com1_out);
-            return Err((value, 5));
+            return Err(flush_failure(value, 5));
         }
     };
     if let Err(error) = std::fs::write(com1_out, &report.com1) {
@@ -1945,7 +2831,7 @@ fn boot(
                 },
             );
         }
-        return Err((value, 3));
+        return Err(flush_failure(value, 3));
     }
     let fw_stop = parse_fw_stop(&report.com1);
     let exit = exit_label(&report.exit);
@@ -2005,6 +2891,20 @@ fn boot(
         "page_fault": report.page_fault.map(|fault| format!("{fault:?}")),
         "memory_error": report.memory_error.map(|error| format!("{error:?}")),
     });
+    if let Some(ordinal) = diagnostics
+        .disk_write_cache
+        .filter(|_| flush_error.is_none())
+    {
+        result["nvme_write_cache"] = json!({"ordinal": ordinal, "terminal_flush": "ok"});
+    }
+    if !diagnostics.extra_disks.is_empty() {
+        let mut disks = Vec::new();
+        if let Some(NvmeSource::Disk { path, read_only }) = nvme {
+            disks.push(json!({"ordinal": 0, "path": path, "read_only": read_only}));
+        }
+        disks.extend(diagnostics.extra_disks.iter().enumerate().map(|(i, (path, read_only))| json!({"ordinal": i + 1, "path": path, "read_only": read_only})));
+        result["nvme_candidate"] = json!({"mode": "s8-20-nvme-fixture", "disks": disks});
+    }
     if let Some(counters) = smp_counters {
         result["quantum_instructions"] = json!(parallel_quantum.unwrap_or(4096));
         result["vcpus"] = json!(
@@ -2083,7 +2983,7 @@ fn boot(
                     },
                 );
             }
-            return Err((value, 5));
+            return Err(flush_failure(value, 5));
         }
         None => {}
     }
@@ -2148,6 +3048,9 @@ fn boot(
             )
         };
     }
+    if flush_error.is_some() {
+        return Err(flush_failure(result, code));
+    }
     Ok(BootRun {
         board,
         report: result,
@@ -2165,14 +3068,20 @@ fn parse(args: &[String]) -> Result<Options, String> {
     let mut nvram_reboot_out = None;
     let mut nvram_in = None;
     let mut nvram_out = None;
+    let mut tpm_state_in = None;
+    let mut tpm_state_out = None;
     let mut acpi_out = None;
     let mut framebuffer_out = None;
     let mut nvme_image = None;
     let mut disks: Vec<&String> = Vec::new();
+    let mut disk_write_cache = None;
     let mut tpm = false;
     let mut xhci = false;
     let mut xhci_keys: Option<Vec<(u8, bool)>> = None;
+    let mut scheduled_xhci: Vec<(u64, u8, bool)> = Vec::new();
+    let mut schedule_segments = 0usize;
     let mut reboot_cycles = None;
+    let mut reset_restarts = None;
     let mut reboot_kind = PlatformResetKind::Cold;
     let mut sample_rips = Vec::new();
     let mut stop_snapshot = None;
@@ -2188,6 +3097,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
     let mut trace_system_table: Option<u64> = None;
     let mut op_histogram_out = None;
     let mut no_turbo = false;
+    let mut turbo_compat32 = false;
     let mut turbo_stats = false;
     let mut turbo_profile = false;
     let mut guest: Option<od_machine::UnifiedGuest> = None;
@@ -2229,6 +3139,11 @@ fn parse(args: &[String]) -> Result<Options, String> {
             index += 1;
             continue;
         }
+        if name == "--turbo-compat32" && !turbo_compat32 {
+            turbo_compat32 = true;
+            index += 1;
+            continue;
+        }
         if name == "--turbo-stats" && !turbo_stats {
             turbo_stats = true;
             index += 1;
@@ -2263,11 +3178,55 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--acpi-out" if acpi_out.is_none() => acpi_out = Some(value.clone()),
             "--nvme-image" if nvme_image.is_none() => nvme_image = Some(value.clone()),
             "--disk" => disks.push(value),
+            "--disk-write-cache" if disk_write_cache.is_none() => {
+                disk_write_cache = Some(value.clone())
+            }
             "--xhci-keys" if xhci_keys.is_none() => xhci_keys = Some(parse_xhci_keys(value)?),
+            "--xhci-keys-at" if schedule_segments < 2 => {
+                let (at, list) = value
+                    .split_once(':')
+                    .ok_or("--xhci-keys-at needs <retired>:<keys>")?;
+                let start = at
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or("invalid --xhci-keys-at retired count")?;
+                let keys = parse_xhci_keys(list)?;
+                if scheduled_xhci.len() + keys.len() > 512 {
+                    return Err("too many scheduled xHCI edges".to_owned());
+                }
+                for (i, (usage, pressed)) in keys.into_iter().enumerate() {
+                    let at = start
+                        .checked_add(
+                            (i as u64)
+                                .checked_mul(XHCI_SCHEDULED_SPACING)
+                                .ok_or("xHCI schedule overflow")?,
+                        )
+                        .ok_or("xHCI schedule overflow")?;
+                    if scheduled_xhci.last().is_some_and(|(previous, _, _)| {
+                        previous
+                            .checked_add(XHCI_SCHEDULED_SPACING)
+                            .is_none_or(|next| at < next)
+                    }) {
+                        return Err("xHCI schedules must be ordered and nonoverlapping".to_owned());
+                    }
+                    scheduled_xhci.push((at, usage, pressed));
+                }
+                schedule_segments += 1;
+            }
             "--nvram-in" if nvram_in.is_none() => nvram_in = Some(value.clone()),
             "--nvram-out" if nvram_out.is_none() => nvram_out = Some(value.clone()),
+            "--tpm-state-in" if tpm_state_in.is_none() => tpm_state_in = Some(value.clone()),
+            "--tpm-state-out" if tpm_state_out.is_none() => tpm_state_out = Some(value.clone()),
             "--framebuffer-out" if framebuffer_out.is_none() => {
                 framebuffer_out = Some(value.clone())
+            }
+            "--reset-restarts" if reset_restarts.is_none() => {
+                reset_restarts = Some(
+                    value
+                        .parse::<u32>()
+                        .map_err(|_| format!("invalid --reset-restarts '{value}'"))?,
+                );
             }
             "--reboot-cycles" if reboot_cycles.is_none() => {
                 reboot_cycles = Some(
@@ -2404,8 +3363,10 @@ fn parse(args: &[String]) -> Result<Options, String> {
     if xhci_keys.is_some() && !xhci {
         return Err("--xhci-keys requires --xhci".to_owned());
     }
-    if unified && xhci {
-        return Err("--xhci with --cpu-loop unified is not wired in the runner yet".to_owned());
+    if unified && xhci && scheduled_xhci.is_empty() {
+        return Err(
+            "--xhci with --cpu-loop unified requires feature-gated scheduled input".to_owned(),
+        );
     }
     if unified {
         // The unified loop has no per-instruction RIP observer, and the reboot paths run the
@@ -2435,6 +3396,13 @@ fn parse(args: &[String]) -> Result<Options, String> {
     if no_turbo && !unified {
         return Err("--no-turbo requires --cpu-loop unified".to_owned());
     }
+    if turbo_compat32 && (!unified || guest != Some(od_machine::UnifiedGuest::Windows) || no_turbo)
+    {
+        return Err(
+            "--turbo-compat32 requires --cpu-loop unified --guest windows with turbo enabled"
+                .to_owned(),
+        );
+    }
     if turbo_stats && !unified {
         return Err("--turbo-stats requires --cpu-loop unified".to_owned());
     }
@@ -2450,6 +3418,14 @@ fn parse(args: &[String]) -> Result<Options, String> {
     }
     if tpm_log && !tpm {
         return Err("--tpm-log requires --tpm".to_owned());
+    }
+    if (tpm_state_in.is_some() || tpm_state_out.is_some()) && !tpm {
+        return Err("--tpm-state-in and --tpm-state-out require --tpm".to_owned());
+    }
+    if (tpm_state_in.is_some() || tpm_state_out.is_some())
+        && (reboot_cycles.is_some() || nvram_reboot_out.is_some())
+    {
+        return Err("TPM state handoff does not support legacy reboot modes".to_owned());
     }
     if reboot_cycles.is_some() {
         if fv_app != Some(FirmwareFvApp::Reboot) {
@@ -2478,9 +3454,41 @@ fn parse(args: &[String]) -> Result<Options, String> {
         Some(FirmwareFvApp::Fs) => Some("fs"),
         _ => None,
     };
-    let (disk, disk_read_only) = match parse_disks(&disks)? {
+    let (first_disks, rest_disks) = if cfg!(feature = "s8-20-nvme-fixture") && disks.len() > 1 {
+        if disks.len() > 4 {
+            return Err("at most four --disk options".to_owned());
+        }
+        disks.split_at(1)
+    } else {
+        (disks.as_slice(), &[][..])
+    };
+    let extra_disks: Vec<(String, bool)> = rest_disks
+        .iter()
+        .map(|disk| parse_disks(&[*disk]).map(|value| value.expect("one disk")))
+        .collect::<Result<_, _>>()?;
+    let (disk, disk_read_only) = match parse_disks(first_disks)? {
         Some((path, read_only)) => (Some(path), read_only),
         None => (None, false),
+    };
+    let disk_write_cache = if let Some(path) = disk_write_cache {
+        if reboot_cycles.is_some() || nvram_reboot_out.is_some() {
+            return Err("--disk-write-cache does not support legacy reboot modes".to_owned());
+        }
+        let matches: Vec<_> = disk
+            .iter()
+            .map(|p| (p, disk_read_only))
+            .chain(extra_disks.iter().map(|(p, ro)| (p, *ro)))
+            .enumerate()
+            .filter(|(_, (p, _))| *p == &path)
+            .collect();
+        if matches.len() != 1 || matches[0].1.1 {
+            return Err(
+                "--disk-write-cache must match exactly one writable --disk path".to_owned(),
+            );
+        }
+        Some(matches[0].0)
+    } else {
+        None
     };
     if disk.is_some() && nvme_image.is_some() {
         return Err("--disk and --nvme-image are mutually exclusive".to_owned());
@@ -2561,11 +3569,57 @@ fn parse(args: &[String]) -> Result<Options, String> {
         return Err("--guest requires --cpu-loop unified".to_owned());
     }
     let vcpus = vcpus.unwrap_or(1);
+    if !scheduled_xhci.is_empty()
+        && (!cfg!(feature = "s8-20-nvme-fixture")
+            || !xhci
+            || !unified
+            || guest != Some(od_machine::UnifiedGuest::Windows)
+            || vcpus != 1
+            || !nvme_pci
+            || extra_disks.len() != 2
+            || parallel
+            || reset_restarts.is_some()
+            || xhci_keys.is_some())
+    {
+        return Err("scheduled xHCI input needs feature-gated three-disk unified Windows 1-vCPU PCI, without parallel, reset, or legacy keys".to_owned());
+    }
+    let parallel_candidate =
+        cfg!(feature = "s8-20-nvme-fixture") && extra_disks.len() == 2 && vcpus == 2 && parallel;
+    if !extra_disks.is_empty()
+        && (!unified
+            || guest != Some(od_machine::UnifiedGuest::Windows)
+            || !(1..=2).contains(&vcpus)
+            || !nvme_pci
+            || (parallel && !parallel_candidate)
+            || nvram_reboot_out.is_some()
+            || reboot_cycles.is_some())
+    {
+        return Err(
+            "multiple --disk requires S8-20 fixture unified Windows with one or two interleaved vCPUs and --nvme-pci".to_owned(),
+        );
+    }
     let turbo_order = turbo_order.unwrap_or(if parallel {
         od_machine::MemoryOrder::Tso
     } else {
         od_machine::MemoryOrder::default()
     });
+    if reset_restarts.is_some()
+        && (!unified
+            || guest != Some(od_machine::UnifiedGuest::Windows)
+            || vcpus != 2
+            || (parallel && !parallel_candidate)
+            || nvram_reboot_out.is_some()
+            || reboot_cycles.is_some()
+            || nvme_image.is_some()
+            || op_histogram_out.is_some()
+            || cr0_log.is_some()
+            || device_error_limit.is_some()
+            || mark_rip.is_some()
+            || !trace_calls.is_empty()
+            || trace_system_table.is_some())
+    {
+        return Err("--reset-restarts requires unified Windows with exactly two interleaved vCPUs and excludes volatile media and unsupported per-boot diagnostics".to_owned());
+    }
     if parallel && (vcpus < 2 || !unified || guest != Some(od_machine::UnifiedGuest::Windows)) {
         return Err(
             "--parallel requires --vcpus > 1 --cpu-loop unified --guest windows".to_owned(),
@@ -2574,7 +3628,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
     if parallel && turbo_order != od_machine::MemoryOrder::Tso {
         return Err("--parallel requires --turbo-order tso".to_owned());
     }
-    if parallel && (cr0_log.is_some() || xhci || phase_log.is_some()) {
+    if parallel && (cr0_log.is_some() || xhci || (phase_log.is_some() && !parallel_candidate)) {
         return Err("--parallel does not support --cr0-log, --xhci or --phase-log".to_owned());
     }
     if turbo_order == od_machine::MemoryOrder::Tso && vcpus != 1 && !parallel {
@@ -2600,16 +3654,22 @@ fn parse(args: &[String]) -> Result<Options, String> {
         nvram_reboot_out,
         nvram_in,
         nvram_out,
+        tpm_state_in,
+        tpm_state_out,
         acpi_out,
         framebuffer_out,
         nvme_image,
         disk,
         disk_read_only,
+        extra_disks,
+        disk_write_cache,
         tpm,
         tpm_log,
         xhci,
         xhci_keys: xhci_keys.unwrap_or_default(),
+        scheduled_xhci,
         reboot_cycles,
+        reset_restarts,
         reboot_kind,
         sample_rips,
         stop_snapshot,
@@ -2622,6 +3682,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         trace_system_table,
         op_histogram_out,
         no_turbo,
+        turbo_compat32,
         turbo_stats,
         turbo_profile,
         device_error_limit,
@@ -3036,6 +4097,134 @@ mod tests {
     }
 
     #[test]
+    fn stop_snapshot_contains_read_only_lapic_timer_state() {
+        let image = rom_with_code_and_minor(&[0xf4], u16::MAX);
+        let mut config = board_config(None, false, None);
+        apply_unified(&mut config);
+        let board = load_firmware_image(&image, &config).unwrap();
+        let dir = TempDir::new("od-lapic-stop");
+        let path = dir.join("stop.json");
+        let report = write_stop_snapshot(
+            path.to_str().unwrap(),
+            &board,
+            json!({}),
+            json!({}),
+            json!({}),
+            &[],
+            None,
+        );
+        assert_eq!(report["written"], true);
+        let snapshot: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let state = board.local_apic_of(0).unwrap().diagnostic_timer_state();
+        assert_eq!(snapshot["lapic_timer"]["vcpu"], 0);
+        assert_eq!(
+            snapshot["lapic_timer"]["global_enabled"],
+            state.global_enabled
+        );
+        assert_eq!(snapshot["lapic_timer"]["queued"], json!(state.queued));
+        assert_eq!(
+            snapshot["lapic_timer"]["lvt"],
+            json!(state.lvt.map(|v| format!("0x{v:08x}")))
+        );
+    }
+
+    #[cfg(feature = "s8-20-nvme-fixture")]
+    #[test]
+    fn scheduled_edges_are_enqueued_only_when_due_and_serviced_at_boundaries() {
+        let image = rom_with_code_and_minor(&[0xf4], u16::MAX);
+        let mut config = board_config(None, false, None);
+        apply_unified(&mut config);
+        config.xhci = Some(Default::default());
+        let mut board = load_firmware_image(&image, &config).unwrap();
+        board
+            .enable_diagnostic_fixed_interleaved(1_000_000)
+            .unwrap();
+        let handle = board.xhci().unwrap();
+        let schedule = [(100, 0xe1, true), (20_000_100, 0xe1, false)];
+        let mut watch = XhciWatch::with_schedule(&schedule);
+        watch.step(&handle, 99, 1);
+        assert_eq!(watch.injected, 0);
+        watch.step(&handle, 100, 2);
+        assert_eq!(watch.injected, 1);
+        assert!(handle.wakeup_pending());
+        handle.service(board.bus_mut(), |_| {});
+        assert!(!handle.wakeup_pending());
+        watch.step(&handle, 20_000_099, 3);
+        assert_eq!(watch.injected, 1);
+        watch.step(&handle, 20_000_100, 4);
+        assert_eq!(watch.injected, 2);
+        assert!(handle.wakeup_pending());
+        handle.service(board.bus_mut(), |_| {});
+        assert!(!handle.wakeup_pending());
+        assert_eq!(watch.refused, 0);
+        assert_eq!(
+            watch.report(&handle.snapshot())["scheduled_input"]["guest_delivery"],
+            "not_observed"
+        );
+    }
+
+    #[cfg(feature = "s8-20-nvme-fixture")]
+    #[test]
+    fn scheduled_xhci_keys_validate_timing_and_diagnostic_scope() {
+        let base = [
+            "--image",
+            "rom",
+            "--com1-out",
+            "com1",
+            "--budget",
+            "1000000000",
+            "--vcpus",
+            "1",
+            "--cpu-loop",
+            "unified",
+            "--guest",
+            "windows",
+            "--nvme-pci",
+            "--disk",
+            "a,ro",
+            "--disk",
+            "b",
+            "--disk",
+            "c",
+            "--xhci",
+        ];
+        let checked = |tail: &[&str]| {
+            let mut values = args(&base);
+            values.extend(args(tail));
+            parse(&values)
+        };
+        let valid = checked(&[
+            "--xhci-keys-at",
+            "100:e1+,43,e1-",
+            "--xhci-keys-at",
+            "100000100:04",
+        ])
+        .unwrap();
+        assert_eq!(valid.scheduled_xhci.len(), 6);
+        assert_eq!(valid.scheduled_xhci[0], (100, 0xe1, true));
+        assert_eq!(valid.scheduled_xhci[1].0, 20_000_100);
+        assert_eq!(valid.scheduled_xhci[4].0, 100_000_100);
+        for tail in [
+            vec!["--xhci-keys-at", "0:04"],
+            vec!["--xhci-keys-at", "100:04", "--xhci-keys-at", "20000000:05"],
+            vec!["--xhci-keys-at", "18446744073709551615:04"],
+            vec!["--xhci-keys-at", "100:04", "--reset-restarts", "0"],
+            vec!["--xhci-keys-at", "100:04", "--parallel"],
+            vec!["--xhci-keys-at", "100:04", "--xhci-keys", "05"],
+            vec![
+                "--xhci-keys-at",
+                "100:04",
+                "--xhci-keys-at",
+                "50000000:05",
+                "--xhci-keys-at",
+                "100000000:06",
+            ],
+        ] {
+            assert!(checked(&tail).is_err(), "{tail:?}");
+        }
+    }
+
+    #[test]
     fn xhci_keys_expand_to_press_release_pairs_and_explicit_edges() {
         assert_eq!(
             parse_xhci_keys("e1+,04,e1-").unwrap(),
@@ -3395,7 +4584,9 @@ mod tests {
             code.extend_from_slice(&value.to_le_bytes());
         }
         code.extend_from_slice(&[0x31, 0xc0, 0x89, 0x83, 0x80, 0, 0, 0]); // xor eax; doorbell
-        code.extend_from_slice(&[0x0f, 0x31, 0x89, 0x83, 0x80, 0, 0, 0]); // rdtsc; new frame
+        code.extend_from_slice(&[0x0f, 0x31, 0x48, 0xbb]); // rdtsc; framebuffer address
+        code.extend_from_slice(&od_machine::DISPLAY_FRAMEBUFFER_BASE.to_le_bytes());
+        code.extend_from_slice(&[0xc7, 0x03, 1, 0, 0, 0]); // change pixels without a doorbell
         code.extend_from_slice(&[0xba, 0x34, 0x12, 0, 0, 0xec]); // unmapped IN -> error
         let rom = rom_with_code_and_minor(&code, u16::MAX);
         let mut config = board_config(None, false, None);
@@ -3441,13 +4632,13 @@ mod tests {
         let first = fs::read(&files[0]).unwrap();
         let last = fs::read(&files[1]).unwrap();
         assert_eq!(u64::from_le_bytes(first[56..64].try_into().unwrap()), 8);
-        assert_eq!(u64::from_le_bytes(last[56..64].try_into().unwrap()), 10);
+        assert_eq!(u64::from_le_bytes(last[56..64].try_into().unwrap()), 11);
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
     fn parallel_error_final_frame_uses_accounted_retired_prefix() {
-        let dir = TempDir::new("unified-error-frame");
+        let dir = TempDir::new("parallel-error-frame");
         let frames = dir.join("frames");
         let mut code = vec![0x48, 0xbb]; // movabs rbx, display registers
         code.extend_from_slice(&od_machine::DISPLAY_REGISTERS_BASE.to_le_bytes());
@@ -3456,7 +4647,9 @@ mod tests {
             code.extend_from_slice(&value.to_le_bytes());
         }
         code.extend_from_slice(&[0x31, 0xc0, 0x89, 0x83, 0x80, 0, 0, 0]); // xor eax; doorbell
-        code.extend_from_slice(&[0x0f, 0x31, 0x89, 0x83, 0x80, 0, 0, 0]); // rdtsc; new frame
+        code.extend_from_slice(&[0x0f, 0x31, 0x48, 0xbb]); // rdtsc; framebuffer address
+        code.extend_from_slice(&od_machine::DISPLAY_FRAMEBUFFER_BASE.to_le_bytes());
+        code.extend_from_slice(&[0xc7, 0x03, 1, 0, 0, 0]); // change pixels without a doorbell
         code.extend_from_slice(&[0xba, 0x34, 0x12, 0, 0, 0xec]); // unmapped IN -> error
         let rom = rom_with_code_and_minor(&code, u16::MAX);
         let mut config = board_config(None, false, None);
@@ -3503,7 +4696,7 @@ mod tests {
         let first = fs::read(&files[0]).unwrap();
         let last = fs::read(&files[1]).unwrap();
         assert_eq!(u64::from_le_bytes(first[56..64].try_into().unwrap()), 8);
-        assert_eq!(u64::from_le_bytes(last[56..64].try_into().unwrap()), 10);
+        assert_eq!(u64::from_le_bytes(last[56..64].try_into().unwrap()), 11);
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -3671,6 +4864,33 @@ mod tests {
         assert!(with(&["--tpm", "--tpm-log", "--tpm-log"]).is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn private_tpm_state_io_refuses_links_large_files_and_replacement() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = TempDir::new("private-tpm-state-io");
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o700)).unwrap();
+        let state = dir.join("state");
+        let path = state.to_str().unwrap();
+        write_tpm_state(path, b"synthetic").unwrap();
+        assert_eq!(read_tpm_state(path).unwrap(), b"synthetic");
+        assert!(write_tpm_state(path, b"replacement").is_err());
+        assert_eq!(read_tpm_state(path).unwrap(), b"synthetic");
+        let link = dir.join("link");
+        symlink(&state, &link).unwrap();
+        assert!(read_tpm_state(link.to_str().unwrap()).is_err());
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_tpm_state(path).is_err());
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o600)).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&state)
+            .unwrap()
+            .set_len(TPM_STATE_MAX_BYTES + 1)
+            .unwrap();
+        assert!(read_tpm_state(path).is_err());
+    }
+
     /// S7-32 slice R: `--cr0-log <n>` belongs to the unified loop, takes 1 to 4096 and is off by
     /// default.
     #[test]
@@ -3711,6 +4931,40 @@ mod tests {
     /// `--no-turbo`, `--turbo-stats` and `--turbo-profile` belong to the unified loop, are off by
     /// default and are taken once each; without `--cpu-loop unified` (the firmware profile loop,
     /// given or by default) each is refused.
+    #[test]
+    fn turbo_compat32_requires_unified_windows_and_turbo_and_is_not_repeatable() {
+        assert!(
+            !parse(&unified_with(&["--guest", "windows"]))
+                .unwrap()
+                .turbo_compat32
+        );
+        assert!(
+            parse(&unified_with(&["--guest", "windows", "--turbo-compat32"]))
+                .unwrap()
+                .turbo_compat32
+        );
+        for extra in [
+            vec!["--turbo-compat32"],
+            vec!["--guest", "linux", "--turbo-compat32"],
+            vec!["--guest", "windows", "--turbo-compat32", "--no-turbo"],
+            vec!["--guest", "windows", "--turbo-compat32", "--turbo-compat32"],
+        ] {
+            assert!(parse(&unified_with(&extra)).is_err(), "{extra:?}");
+        }
+        assert!(
+            parse(&args(&[
+                "--image",
+                "rom.bin",
+                "--com1-out",
+                "out.com1",
+                "--budget",
+                "10",
+                "--turbo-compat32"
+            ]))
+            .is_err()
+        );
+    }
+
     #[test]
     fn no_turbo_and_turbo_stats_need_the_unified_loop_are_taken_once_and_are_off_by_default() {
         let options = parse(&unified_with(&[])).unwrap();
@@ -4384,6 +5638,91 @@ mod tests {
         ));
         let missing = parsed(&["--fv-app", "fs"]).err().unwrap();
         assert!(missing.contains("--fv-app fs requires --nvme-image"));
+    }
+
+    #[test]
+    fn disk_write_cache_requires_exactly_one_writable_disk() {
+        let required = ["--image", "rom.bin", "--com1-out", "c", "--budget", "1"];
+        let parsed = |extra: &[&str]| parse(&args(&[&required[..], extra].concat()));
+        assert_eq!(
+            parsed(&["--disk", "target", "--disk-write-cache", "target"])
+                .unwrap()
+                .disk_write_cache,
+            Some(0)
+        );
+        assert!(parsed(&["--disk", "target,ro", "--disk-write-cache", "target"]).is_err());
+        assert!(parsed(&["--disk", "target", "--disk-write-cache", "other"]).is_err());
+        assert_eq!(
+            parsed(&["--disk", "target"]).unwrap().disk_write_cache,
+            None
+        );
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn failed_terminal_cache_flush_refuses_completed_run() {
+        struct FailingFlush;
+        impl od_machine::NvmeBackend for FailingFlush {
+            fn sector_count(&self) -> u64 {
+                16
+            }
+            fn read_sectors(
+                &mut self,
+                _: u64,
+                _: &mut [u8],
+            ) -> Result<(), od_machine::BackendError> {
+                Ok(())
+            }
+            fn write_sectors(&mut self, _: u64, _: &[u8]) -> Result<(), od_machine::BackendError> {
+                Ok(())
+            }
+            fn flush(&mut self) -> Result<(), od_machine::BackendError> {
+                Err(od_machine::BackendError::Io)
+            }
+        }
+        let dir = TempDir::new("nvme-terminal-flush");
+        let rom = rom_with_code_and_minor(&[0xf4], u16::MAX);
+        let mut config = board_config(None, false, None);
+        config.nvme.push(Default::default());
+        let mut diagnostics = Diagnostics {
+            disk_write_cache: Some(0),
+            retained_backends: vec![(Box::new(FailingFlush), false)],
+            stop_snapshot: Some(dir.join("stop.json").to_string_lossy().into_owned()),
+            journal_config: Some(JournalConfig {
+                phase_log: Some(dir.join("phase.jsonl")),
+                frames: None,
+            }),
+            ..Diagnostics::default()
+        };
+        let outcome = boot(
+            &rom,
+            &config,
+            100,
+            dir.join("com1").to_str().unwrap(),
+            Some(NvmeSource::Disk {
+                path: "unused",
+                read_only: false,
+            }),
+            &[],
+            &mut diagnostics,
+            None,
+            None,
+            &[],
+            None,
+            &[],
+        );
+        let Err((report, code)) = outcome else {
+            panic!("failed flush must refuse the run")
+        };
+        assert_eq!(code, 5);
+        assert_eq!(report["error"]["kind"], "nvme_flush");
+        assert_ne!(report["status"], "completed");
+        assert!(report.get("tpm_state").is_none());
+        assert_eq!(report["pre_flush_status"], "completed");
+        assert_eq!(report["stop_snapshot"]["written"], true);
+        assert!(dir.join("com1").is_file());
+        assert!(dir.join("stop.json").is_file());
+        assert!(dir.join("phase.jsonl").is_file());
     }
 
     #[test]

@@ -441,8 +441,11 @@ def build_image(
     raw = raw_path.read_bytes()
     if raw != elf[offset : offset + filesz]:
         raise BuildError("rust-objcopy output does not match the ELF PT_LOAD bytes")
-    image = assemble_image(raw, entry - LINK_BASE)
+    minor = 20 if "s8-20-nvme-fixture" in features else HANDOFF_MINOR_MAX
+    image = assemble_image(raw, entry - LINK_BASE, handoff_minor_max=minor)
     fields = validate_image(image)
+    if fields["handoff_minor_max"] != minor:
+        raise BuildError("firmware header does not match the selected handoff profile")
     out.parent.mkdir(parents=True, exist_ok=True)
     temporary = out.with_name(out.name + ".tmp")
     temporary.write_bytes(image)
@@ -638,7 +641,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         action="store_true",
         help="build an opt-in diagnostic ROM whose default FV app waits for the real firmware xHCI keyboard driver and draws captured reports",
     )
+    parser.add_argument("--s8-20-nvme-fixture", action="store_true",
+                        help="build an experimental v1.20 ROM; --with-test-apps substitutes the three-disk diagnostic for blk; requires --out")
     args = parser.parse_args(argv)
+    if args.s8_20_nvme_fixture and (args.out is None or args.smoke or args.efi_probe is not None or args.acpi_blob is not None or args.xhci_input_probe or args.with_reboot_app):
+        parser.error("--s8-20-nvme-fixture requires --out and cannot be combined with another build mode")
     if args.with_reboot_app and not args.with_test_apps:
         parser.error("--with-reboot-app requires --with-test-apps")
     if args.acpi_blob is not None and (args.smoke or args.efi_probe is not None):
@@ -800,8 +807,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.with_test_apps:
             extra = EXTRA_TEST_APPS if args.with_reboot_app else ()
             fv_files.update(build_test_apps(pe_tools, target_dir / "test-apps", extra))
+            if args.s8_20_nvme_fixture:
+                apps = build_test_apps(pe_tools, target_dir / "test-apps", names=("s8-20-nvme-probe",), features=("s8-20-nvme-fixture",))
+                fv_files["blk"] = apps["s8-20-nvme-probe"]
         fv_archive = write_fv_archive(target_dir, pack_fv(fv_files))
-        image, fields = build_image(tools, fv_archive.parent, args.out.absolute(), fv_archive=fv_archive)
+        features = ("s8-20-nvme-fixture",) if args.s8_20_nvme_fixture else ()
+        image, fields = build_image(tools, fv_archive.parent, args.out.absolute(), fv_archive=fv_archive, features=features)
         versions = tool_versions(tools)
     except BuildError as error:
         print(f"error: {error}", file=sys.stderr)

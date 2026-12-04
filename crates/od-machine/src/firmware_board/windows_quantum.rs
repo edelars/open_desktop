@@ -153,13 +153,15 @@ impl WindowsShared {
                 UnifiedGuest::Windows.cpl0_set_members(),
                 true,
                 board_efer,
-            ),
+            )
+            .with_compatibility32(UnifiedGuest::Windows.compatibility32()),
         }
     }
 
     pub(crate) fn interleaved(board_efer: u64, vcpu_count: usize) -> Self {
         let profile =
-            LinuxCpl0Profile::new(UnifiedGuest::Windows.cpl0_set_members(), true, board_efer);
+            LinuxCpl0Profile::new(UnifiedGuest::Windows.cpl0_set_members(), true, board_efer)
+                .with_compatibility32(UnifiedGuest::Windows.compatibility32());
         Self {
             profile: if vcpu_count > 1 {
                 profile.with_windows_interleaved_tsc_write()
@@ -203,6 +205,11 @@ pub(crate) fn run_windows_vcpu_quantum(
     let pci_config = Cell::new(0);
     let cr8 = Cell::new(0);
     let cr8_link = Cr8TprLink::new(&cr8, lapic.clone());
+    let cr8_link = if env.bus.execution_mode() == crate::ExecutionMode::Interleaved {
+        cr8_link.with_uncached_tpr()
+    } else {
+        cr8_link
+    };
     let set = shared
         .profile
         .bind(&cells, &pci_config, |_| {})
@@ -244,6 +251,7 @@ pub(crate) fn run_windows_vcpu_quantum(
         turbo,
         cr0_journal,
         irq_epoch,
+        true,
         |mut report, vcpu| {
             *cpl3_retired += report.cpu.cpl3_retired;
             observations.exceptions += report.cpu.delivered_exceptions;
@@ -398,6 +406,7 @@ pub(crate) fn run_windows_interleaved_with_hook(
             Ok(executed)
         },
     )?;
+    host.set_compatibility32(UnifiedGuest::Windows.compatibility32());
     host.set_quantum_hook(hook);
     let mut scheduler = SmpScheduler::new(count, QuantumPolicy::Fixed(Q_INT), stop_request)
         .map_err(|_| FirmwareBoardError::Config("Windows SMP scheduler: invalid policy"))?;
@@ -1621,6 +1630,182 @@ mod tests {
         assert_eq!(board.vcpu(0).unwrap().state.gpr[Register::Rbx as usize], 64);
         let stats = board.turbo_engine_for(0).unwrap().stats;
         assert!(stats.runs > 0 && stats.retired > stats.runs, "{stats:?}");
+    }
+
+    #[test]
+    fn parallel_exact_irq_poll_does_not_count_the_budget_one_branch() {
+        let Some(mut board) = parallel_ap_board(&[0xf4]) else {
+            return;
+        };
+        let cr3 = board.vcpu(1).unwrap().state.cr3.unwrap();
+        board.vcpu_mut(1).unwrap().state.activity = Some(CpuActivity::WaitForSipi);
+        let mut code = Vec::new();
+        for _ in 0..64 {
+            code.extend_from_slice(&[0x48, 0xff, 0xc3]); // inc rbx
+        }
+        code.push(0xf4);
+        patch(&mut board, CODE_0, &code);
+        let mut state = long_state(CODE_0, STACK_0, cr3, false);
+        state.rflags &= !(1 << 9);
+        install(&mut board, 0, state, FIRMWARE_EFER);
+        board.irq_source = Box::new(LateBoardIrq {
+            polls: std::sync::Arc::new(AtomicUsize::new(0)),
+            acknowledged: std::sync::Arc::new(AtomicUsize::new(0)),
+            pending_after: 1,
+        });
+        let (report, _) = run_windows_parallel(&mut board, 65, None).unwrap();
+        assert_eq!(report.cpus[0].retired, 65);
+        let stats = board.turbo_engine_for(0).unwrap().stats;
+        assert!(stats.runs > 0 && stats.retired > stats.runs, "{stats:?}");
+        assert_eq!(stats.irq_observation_unknown_budget_one, 0, "{stats:?}");
+        assert_eq!(
+            stats.irq_observation_unknown_budget_one_if_clear, 0,
+            "{stats:?}"
+        );
+    }
+
+    #[test]
+    fn interleaved_bsp_unstable_irq_batches_and_counts_masked_boundaries() {
+        fn run(turbo: bool) -> Option<(u64, u64, u64, crate::turbo::TurboStats)> {
+            let mut board = ap_board(&[0xf4], turbo)?;
+            let cr3 = board.vcpu(1).unwrap().state.cr3.unwrap();
+            board.vcpu_mut(1).unwrap().state.activity = Some(CpuActivity::WaitForSipi);
+            let mut code = Vec::new();
+            for _ in 0..64 {
+                code.extend_from_slice(&[0x48, 0xff, 0xc3]);
+            }
+            code.push(0xf4);
+            patch(&mut board, CODE_0, &code);
+            let mut state = long_state(CODE_0, STACK_0, cr3, false);
+            state.rflags &= !(1 << 9);
+            install(&mut board, 0, state, FIRMWARE_EFER);
+            board.irq_source = Box::new(LateBoardIrq {
+                polls: std::sync::Arc::new(AtomicUsize::new(0)),
+                acknowledged: std::sync::Arc::new(AtomicUsize::new(0)),
+                pending_after: 1,
+            });
+            let (_, _, retired, _, _, observations) =
+                run_windows_interleaved(&mut board, 65).unwrap();
+            let rbx = board.vcpu(0).unwrap().state.gpr[Register::Rbx as usize];
+            let stats = board
+                .turbo_engine_for(0)
+                .map_or_default(|engine| engine.stats);
+            Some((retired, rbx, observations.irq.irq_refused_masked, stats))
+        }
+        let Some((retired, rbx, masked, stats)) = run(true) else {
+            return;
+        };
+        let (ref_retired, ref_rbx, ref_masked, _) = run(false).unwrap();
+        assert_eq!((retired, rbx, masked), (ref_retired, ref_rbx, ref_masked));
+        assert_eq!((retired, rbx, masked), (65, 64, 65));
+        assert!(stats.runs > 0 && stats.retired > stats.runs, "{stats:?}");
+    }
+
+    #[test]
+    fn interleaved_bsp_unstable_irq_sti_shadow_matches_interpreter() {
+        fn run(turbo: bool) -> Option<(u64, u64, u64, u64, u64, usize)> {
+            let mut board = ap_board(&[0xf4], turbo)?;
+            let cr3 = board.vcpu(1).unwrap().state.cr3.unwrap();
+            board.vcpu_mut(1).unwrap().state.activity = Some(CpuActivity::WaitForSipi);
+            fixture::system(&mut board, false);
+            let mut code = Vec::new();
+            for _ in 0..32 {
+                code.extend_from_slice(&[0x48, 0xff, 0xc3]);
+            }
+            code.extend_from_slice(&[0xfb, 0x48, 0xff, 0xc3, 0xf4]); // STI, shadow INC, HLT
+            patch(&mut board, CODE_0, &code);
+            let mut state = long_state(CODE_0, STACK_0, cr3, true);
+            state.rflags &= !(1 << 9);
+            install(&mut board, 0, state, FIRMWARE_EFER);
+            let acknowledged = std::sync::Arc::new(AtomicUsize::new(0));
+            board.irq_source = Box::new(LateBoardIrq {
+                polls: std::sync::Arc::new(AtomicUsize::new(0)),
+                acknowledged: acknowledged.clone(),
+                pending_after: 1,
+            });
+            let (_, _, retired, _, _, observations) =
+                run_windows_interleaved(&mut board, 35).unwrap();
+            let state = &board.vcpu(0).unwrap().state;
+            Some((
+                retired,
+                state.rip,
+                state.gpr[Register::Rbx as usize],
+                observations.irq.irq_refused_masked,
+                observations.irq.irq_refused_shadow,
+                acknowledged.load(Ordering::SeqCst),
+            ))
+        }
+        let Some(native) = run(true) else { return };
+        assert_eq!(native, run(false).unwrap());
+        assert_eq!(native.2, 33, "shadow instruction must precede delivery");
+        assert_eq!(native.5, 1, "pending vector must be acknowledged");
+    }
+
+    #[test]
+    fn interleaved_active_ap_batches_and_matches_interpreter() {
+        fn run(turbo: bool) -> Option<(u64, u64, u64, crate::turbo::TurboStats)> {
+            let mut code = Vec::new();
+            for _ in 0..64 {
+                code.extend_from_slice(&[0x48, 0xff, 0xc3]);
+            }
+            code.push(0xf4);
+            let mut board = ap_board(&code, turbo)?;
+            board.vcpu_mut(0).unwrap().state.activity = Some(CpuActivity::WaitForSipi);
+            let (_, _, retired, _, _, observations) =
+                run_windows_interleaved(&mut board, 65).unwrap();
+            let rbx = board.vcpu(1).unwrap().state.gpr[Register::Rbx as usize];
+            let stats = board
+                .turbo_engine_for(1)
+                .map_or_default(|engine| engine.stats);
+            Some((retired, rbx, observations.irq.irq_refused_masked, stats))
+        }
+        let Some((retired, rbx, masked, stats)) = run(true) else {
+            return;
+        };
+        let (ref_retired, ref_rbx, ref_masked, _) = run(false).unwrap();
+        assert_eq!((retired, rbx, masked), (ref_retired, ref_rbx, ref_masked));
+        assert_eq!((retired, rbx), (65, 64));
+        assert!(stats.runs > 0 && stats.retired > stats.runs, "{stats:?}");
+    }
+
+    #[test]
+    fn interleaved_unstable_irq_is_repolled_after_port_access() {
+        struct UartChanged(crate::Uart16550Handle);
+        impl crate::irq_source::BoardIrqSource for UartChanged {
+            fn pending_vector(&self) -> Option<u8> {
+                (self.0.fcr() & 1 != 0).then_some(0x30)
+            }
+            fn acknowledge(&mut self, _: u8) {}
+            fn next_deadline_ns(&self) -> Option<u64> {
+                None
+            }
+        }
+        let mut code = Vec::new();
+        for _ in 0..32 {
+            code.extend_from_slice(&[0x48, 0xff, 0xc3]);
+        }
+        code.extend_from_slice(&[0xba, 0xfa, 3, 0, 0, 0xb0, 1, 0xee]); // enable UART FIFO
+        for _ in 0..32 {
+            code.extend_from_slice(&[0x48, 0xff, 0xc3]);
+        }
+        code.push(0xf4);
+        let Some(mut board) = ap_board(&[0xf4], true) else {
+            return;
+        };
+        let cr3 = board.vcpu(1).unwrap().state.cr3.unwrap();
+        board.vcpu_mut(1).unwrap().state.activity = Some(CpuActivity::WaitForSipi);
+        patch(&mut board, CODE_0, &code);
+        let mut state = long_state(CODE_0, STACK_0, cr3, false);
+        state.rflags &= !(1 << 9);
+        install(&mut board, 0, state, FIRMWARE_EFER);
+        board.irq_source = Box::new(UartChanged(board.uart()));
+        let (_, _, _, _, _, observations) = run_windows_interleaved(&mut board, 68).unwrap();
+        assert_eq!(board.uart().fcr() & 1, 1);
+        assert!(
+            observations.irq.irq_refused_masked > 0,
+            "fresh poll must see the changed source"
+        );
+        assert_eq!(board.vcpu(0).unwrap().state.gpr[Register::Rbx as usize], 64);
     }
 
     #[test]

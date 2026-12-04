@@ -1,0 +1,324 @@
+{
+  "profile": "release unit-test prototype, register-only Compat32, test-only native opt-in",
+  "host": {
+    "cpu": "Apple M3 Max",
+    "arch": "arm64",
+    "os": "macOS 26.7.1",
+    "rustc": "1.99.0 (b940084d7 2026-09-28)",
+    "nice": -5,
+    "uid": 501,
+    "concurrent_workload": "clean installation and separate OOBE diagnostic remained active for all measurements"
+  },
+  "build": {
+    "head": "f2811a10fad5cb475eaa0f773e74761f86c0fa23",
+    "uncommitted_prototype": true,
+    "binary_sha256": "8c1855692f16e6828e8f585f2bfee971e67857bd292570cd5c09409983ee69e4",
+    "command": "cargo test -p od-machine --lib --release --offline --no-run compatibility32_native_benchmark_interpreter_cold_warm",
+    "test": "linux_direct::tests::compatibility32_native_benchmark_interpreter_cold_warm",
+    "args": [
+      "--exact",
+      "--ignored",
+      "--nocapture",
+      "--test-threads=1"
+    ]
+  },
+  "guest_workload": {
+    "register_block_repetitions": 16,
+    "instructions_per_run": 64,
+    "bytes_per_repetition": "8bc0404890",
+    "initial_rax": "0xdeadbeef00000029",
+    "timed_calls_per_trial": {
+      "interpreter": 100,
+      "cold": 5,
+      "warm": 100
+    },
+    "cold": "compile + first execution with a fresh engine; initial arena creation excluded",
+    "warm": "precompiled engine reused, full state compared with interpreter",
+    "scope_limit": "interpreter timing includes an additional board wrapper state clone. Timing entry points will be aligned before enabling production mode. No Windows end-to-end result."
+  },
+  "trials": [
+    {
+      "process": 1,
+      "trial": 0,
+      "interpreter_ns": 10717,
+      "cold_ns": 12508,
+      "warm_ns": 204,
+      "checksum": "0x7ab6fbbc010004f5"
+    },
+    {
+      "process": 1,
+      "trial": 1,
+      "interpreter_ns": 9690,
+      "cold_ns": 9075,
+      "warm_ns": 178,
+      "checksum": "0x7ab6fbbc010004f5"
+    },
+    {
+      "process": 1,
+      "trial": 2,
+      "interpreter_ns": 9950,
+      "cold_ns": 8625,
+      "warm_ns": 206,
+      "checksum": "0x7ab6fbbc010004f5"
+    },
+    {
+      "process": 1,
+      "trial": 3,
+      "interpreter_ns": 9730,
+      "cold_ns": 8533,
+      "warm_ns": 169,
+      "checksum": "0x7ab6fbbc010004f5"
+    },
+    {
+      "process": 1,
+      "trial": 4,
+      "interpreter_ns": 9292,
+      "cold_ns": 7933,
+      "warm_ns": 171,
+      "checksum": "0x7ab6fbbc010004f5"
+    },
+    {
+      "process": 2,
+      "trial": 0,
+      "interpreter_ns": 9821,
+      "cold_ns": 27950,
+      "warm_ns": 187,
+      "checksum": "0x7ab6fbbc010004f5"
+    },
+    {
+      "process": 2,
+      "trial": 1,
+      "interpreter_ns": 10410,
+      "cold_ns": 9842,
+      "warm_ns": 177,
+      "checksum": "0x7ab6fbbc010004f5"
+    },
+    {
+      "process": 2,
+      "trial": 2,
+      "interpreter_ns": 10184,
+      "cold_ns": 9783,
+      "warm_ns": 192,
+      "checksum": "0x7ab6fbbc010004f5"
+    },
+    {
+      "process": 2,
+      "trial": 3,
+      "interpreter_ns": 9850,
+      "cold_ns": 7500,
+      "warm_ns": 174,
+      "checksum": "0x7ab6fbbc010004f5"
+    },
+    {
+      "process": 2,
+      "trial": 4,
+      "interpreter_ns": 10021,
+      "cold_ns": 8708,
+      "warm_ns": 206,
+      "checksum": "0x7ab6fbbc010004f5"
+    },
+    {
+      "process": 3,
+      "trial": 0,
+      "interpreter_ns": 9651,
+      "cold_ns": 15308,
+      "warm_ns": 212,
+      "checksum": "0x7ab6fbbc010004f5"
+    },
+    {
+      "process": 3,
+      "trial": 1,
+      "interpreter_ns": 10067,
+      "cold_ns": 11650,
+      "warm_ns": 179,
+      "checksum": "0x7ab6fbbc010004f5"
+    },
+    {
+      "process": 3,
+      "trial": 2,
+      "interpreter_ns": 9584,
+      "cold_ns": 8000,
+      "warm_ns": 167,
+      "checksum": "0x7ab6fbbc010004f5"
+    },
+    {
+      "process": 3,
+      "trial": 3,
+      "interpreter_ns": 9300,
+      "cold_ns": 7524,
+      "warm_ns": 165,
+      "checksum": "0x7ab6fbbc010004f5"
+    },
+    {
+      "process": 3,
+      "trial": 4,
+      "interpreter_ns": 9246,
+      "cold_ns": 7591,
+      "warm_ns": 172,
+      "checksum": "0x7ab6fbbc010004f5"
+    }
+  ],
+  "summary_ns": {
+    "interpreter_ns": {
+      "median": 9821,
+      "min": 9246,
+      "max": 10717
+    },
+    "cold_ns": {
+      "median": 8708,
+      "min": 7500,
+      "max": 27950
+    },
+    "warm_ns": {
+      "median": 178,
+      "min": 165,
+      "max": 212
+    }
+  },
+  "estimate_warm_ratio": 55.17,
+  "aligned_timing": {
+    "binary_sha256": "6292275358097ee89ca76c3c3127424f6efc8d3db10efb10a7e4765f6026483a",
+    "timer": "both paths time direct common-loop calls after the same state preparation; cold includes compilation and first execution on a prepared arena",
+    "scope_limit": "test-only register block with concurrent clean and diagnostic Windows processes; no Windows end-to-end measurement",
+    "trials": [
+      {
+        "process": 1,
+        "trial": 0,
+        "interpreter_ns": 9132,
+        "cold_ns": 12091,
+        "warm_ns": 178,
+        "checksum": "0x7ab6fbbc010004f5"
+      },
+      {
+        "process": 1,
+        "trial": 1,
+        "interpreter_ns": 9177,
+        "cold_ns": 9958,
+        "warm_ns": 169,
+        "checksum": "0x7ab6fbbc010004f5"
+      },
+      {
+        "process": 1,
+        "trial": 2,
+        "interpreter_ns": 9147,
+        "cold_ns": 8216,
+        "warm_ns": 178,
+        "checksum": "0x7ab6fbbc010004f5"
+      },
+      {
+        "process": 1,
+        "trial": 3,
+        "interpreter_ns": 9207,
+        "cold_ns": 10300,
+        "warm_ns": 176,
+        "checksum": "0x7ab6fbbc010004f5"
+      },
+      {
+        "process": 1,
+        "trial": 4,
+        "interpreter_ns": 9090,
+        "cold_ns": 9083,
+        "warm_ns": 169,
+        "checksum": "0x7ab6fbbc010004f5"
+      },
+      {
+        "process": 2,
+        "trial": 0,
+        "interpreter_ns": 9190,
+        "cold_ns": 9083,
+        "warm_ns": 207,
+        "checksum": "0x7ab6fbbc010004f5"
+      },
+      {
+        "process": 2,
+        "trial": 1,
+        "interpreter_ns": 9836,
+        "cold_ns": 10891,
+        "warm_ns": 198,
+        "checksum": "0x7ab6fbbc010004f5"
+      },
+      {
+        "process": 2,
+        "trial": 2,
+        "interpreter_ns": 9962,
+        "cold_ns": 8958,
+        "warm_ns": 175,
+        "checksum": "0x7ab6fbbc010004f5"
+      },
+      {
+        "process": 2,
+        "trial": 3,
+        "interpreter_ns": 9772,
+        "cold_ns": 8816,
+        "warm_ns": 170,
+        "checksum": "0x7ab6fbbc010004f5"
+      },
+      {
+        "process": 2,
+        "trial": 4,
+        "interpreter_ns": 10568,
+        "cold_ns": 7900,
+        "warm_ns": 175,
+        "checksum": "0x7ab6fbbc010004f5"
+      },
+      {
+        "process": 3,
+        "trial": 0,
+        "interpreter_ns": 9538,
+        "cold_ns": 11558,
+        "warm_ns": 207,
+        "checksum": "0x7ab6fbbc010004f5"
+      },
+      {
+        "process": 3,
+        "trial": 1,
+        "interpreter_ns": 9455,
+        "cold_ns": 11233,
+        "warm_ns": 173,
+        "checksum": "0x7ab6fbbc010004f5"
+      },
+      {
+        "process": 3,
+        "trial": 2,
+        "interpreter_ns": 9765,
+        "cold_ns": 9200,
+        "warm_ns": 179,
+        "checksum": "0x7ab6fbbc010004f5"
+      },
+      {
+        "process": 3,
+        "trial": 3,
+        "interpreter_ns": 9402,
+        "cold_ns": 8333,
+        "warm_ns": 177,
+        "checksum": "0x7ab6fbbc010004f5"
+      },
+      {
+        "process": 3,
+        "trial": 4,
+        "interpreter_ns": 9655,
+        "cold_ns": 8950,
+        "warm_ns": 179,
+        "checksum": "0x7ab6fbbc010004f5"
+      }
+    ],
+    "summary_ns": {
+      "interpreter_ns": {
+        "median": 9455,
+        "min": 9090,
+        "max": 10568
+      },
+      "cold_ns": {
+        "median": 9083,
+        "min": 7900,
+        "max": 12091
+      },
+      "warm_ns": {
+        "median": 177,
+        "min": 169,
+        "max": 207
+      }
+    },
+    "warm_ratio": 53.42
+  }
+}

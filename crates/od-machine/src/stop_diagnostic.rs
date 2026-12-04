@@ -42,6 +42,8 @@ pub struct VcpuDiagnosticState {
     /// The vCPU executes in the 64-bit state model (an application processor still in the
     /// real-mode or protected-mode model has its registers elsewhere and is not described here).
     pub long_mode_model: bool,
+    /// Cached CS for an IA-32e compatibility-32 vCPU, if its mode is identifiable.
+    pub compatibility32_cs: Option<od_isa::CodeSegmentDescriptorCache>,
     pub activity: Option<CpuActivity>,
 }
 

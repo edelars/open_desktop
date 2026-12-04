@@ -9,8 +9,8 @@ r"""Извлечение журналов Windows с raw-образов диск
 
 Что копируется в <out-root>/<run-id>/logs/ (пути зеркалируются относительно
 корня тома; отсутствующее не ошибка, а запись в сводке):
-  Windows\Panther\*                      (рекурсивно)
-  $WINDOWS.~BT\Sources\Panther\*         (рекурсивно, если есть)
+  Windows\Panther\*                      (рекурсивно, без файлов ответов)
+  $WINDOWS.~BT\Sources\Panther\*         (рекурсивно, без файлов ответов)
   Windows\INF\setupapi.*.log
   Windows\Minidump\*
   Windows\MEMORY.DMP                     (только размер и SHA-256, если > 64 MiB)
@@ -33,6 +33,11 @@ r"""Извлечение журналов Windows с raw-образов диск
 когда файлы найдены на других томах; 4 - каталога Windows нет при смонтированных
 томах и ничего не собрано (если файлы найдены, например $WINDOWS.~BT, - код 0).
 
+unattend.xml и autounattend.xml в Panther не копируются и не хешируются.
+Для Windows\Panther\unattend.xml записывается только фиксированный статус
+удаления/наличия значений Password; любые непустые значения неизвестны и не
+принимаются как маска.
+
 Не меняйте образ и не запускайте машину на подключённом образе. Журналы Windows
 не коммитятся: work/stage8/ игнорируется Git.
 """
@@ -45,6 +50,7 @@ import os
 import plistlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -52,6 +58,8 @@ import xml.parsers.expat
 
 MAX_COPY_BYTES = 64 * 1024 * 1024
 ERROR_LINES_LIMIT = 20
+MAX_UNATTEND_BYTES = 1024 * 1024
+ANSWER_FILES = {"unattend.xml", "autounattend.xml"}
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 EXIT_OK, EXIT_FAIL, EXIT_USAGE, EXIT_NOT_MOUNTED, EXIT_NO_WINDOWS = 0, 1, 2, 3, 4
 REPO_ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
@@ -331,6 +339,7 @@ def collect_windows(root, logs_dir):
             rel
             for rel in walk_files(directory, recursive)
             if fnmatch.fnmatch(os.path.basename(rel).lower(), pattern.lower())
+            and not (category in ("panther", "panther_bt") and os.path.basename(rel).lower() in ANSWER_FILES)
         ]
         if not matched:
             missing.append(label)
@@ -382,6 +391,101 @@ def setuperr_errors(logs_dir, files):
 # ---------- образ ----------
 
 
+def inspect_cached_unattend(root):
+    """Return only a fixed status; never copy, hash, or disclose XML contents."""
+    cur = root
+    try:
+        for name in ("Windows", "Panther", "unattend.xml"):
+            matches = [entry for entry in os.listdir(cur) if entry.lower() == name.lower()]
+            if not matches:
+                return "missing"
+            if len(matches) != 1:
+                return "ambiguous"
+            cur = os.path.join(cur, matches[0])
+            if os.path.islink(cur):
+                return "unparseable"
+        fd = os.open(cur, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                return "unparseable"
+            data = source.read(MAX_UNATTEND_BYTES + 1)
+        if len(data) > MAX_UNATTEND_BYTES:
+            return "unparseable"
+    except OSError:
+        return "missing"
+
+    parser = xml.parsers.expat.ParserCreate(namespace_separator="|")
+    parser.SetParamEntityParsing(xml.parsers.expat.XML_PARAM_ENTITY_PARSING_NEVER)
+    state = {"stack": [], "valid_root": False, "unsafe": False, "shell": False, "plaintext": "", "password_frames": {}}
+    namespace = "urn:schemas-microsoft-com:unattend|"
+
+    def password_name(name):
+        return "password" in name.rsplit("|", 1)[-1].lower()
+
+    def in_password(stack):
+        return any(password_name(name) for name in stack)
+
+    def start(name, attrs):
+        stack = state["stack"]
+        if not stack:
+            state["valid_root"] = name == namespace + "unattend"
+        if name == namespace + "component" and attrs.get("name") == "Microsoft-Windows-Shell-Setup":
+            state["shell"] = True
+        if stack and password_name(stack[-1]):
+            state["password_frames"][len(stack)]["child"] = True
+        if in_password(stack) and not (password_name(name) or (name in (namespace + "Value", namespace + "PlainText") and password_name(stack[-1]))):
+            state["unsafe"] = True
+        stack.append(name)
+        if password_name(name):
+            state["password_frames"][len(stack)] = {"child": False, "text": False}
+        if any(password_name(key) and value for key, value in attrs.items()):
+            state["unsafe"] = True
+        if in_password(stack) and attrs:
+            state["unsafe"] = True
+
+    def end(name):
+        if password_name(name):
+            frame = state["password_frames"].pop(len(state["stack"]))
+            if frame["text"] and not frame["child"]:
+                state["unsafe"] = True
+        if name == namespace + "PlainText" and in_password(state["stack"]):
+            if state["plaintext"].strip().lower() not in ("true", "false", ""):
+                state["unsafe"] = True
+            state["plaintext"] = ""
+        state["stack"].pop()
+
+    def content(text):
+        stack = state["stack"]
+        if stack and password_name(stack[-1]) and text:
+            state["password_frames"][len(stack)]["text"] = True
+        if in_password(stack) and (text.strip() or stack[-1] == namespace + "Value"):
+            # PlainText is metadata, not the password. No nonempty value is
+            # accepted as a mask without an authoritative sentinel contract.
+            if stack[-1] == namespace + "PlainText" and len(stack) >= 2 and password_name(stack[-2]):
+                state["plaintext"] += text[:16]
+                if len(state["plaintext"]) > 5:
+                    state["unsafe"] = True
+            else:
+                state["unsafe"] = True
+
+    def reject(*_args):
+        raise ValueError("forbidden XML declaration")
+
+    parser.StartElementHandler = start
+    parser.EndElementHandler = end
+    parser.CharacterDataHandler = content
+    parser.StartDoctypeDeclHandler = reject
+    parser.EntityDeclHandler = reject
+    parser.ExternalEntityRefHandler = reject
+    try:
+        parser.Parse(data, True)
+    except (xml.parsers.expat.ExpatError, ValueError):
+        return "unparseable"
+    if not state["valid_root"] or not state["shell"]:
+        return "unparseable"
+    return "nonempty_unknown" if state["unsafe"] else "removed_or_empty"
+
+
 def collect_target_volume(mp, staging_logs, v, rec, missing_sets):
     """Собирает журналы Windows с одного тома целевого образа и вносит их в запись rec.
 
@@ -393,11 +497,21 @@ def collect_target_volume(mp, staging_logs, v, rec, missing_sets):
     has_windows = resolve_dir(mp, ["Windows"])[0] is not None
     if has_windows:
         v["has_windows"] = True
+        v["cached_unattend_password"] = inspect_cached_unattend(mp)
     if found:
         v["files_collected"] = len(found)
         rec["files"].extend(found)
     if has_windows or found:
         missing_sets.append(missing)
+
+
+def cached_unattend_status(volumes):
+    if any(v.get("potentially_mountable") and not v.get("mounted") for v in volumes):
+        return "ambiguous"
+    windows = [v for v in volumes if v.get("has_windows")]
+    if len(windows) > 1:
+        return "ambiguous"
+    return windows[0]["cached_unattend_password"] if windows else "missing"
 
 
 def process_image(image, role, index, staging_logs, mount_base, with_hash):
@@ -465,6 +579,8 @@ def process_image(image, role, index, staging_logs, mount_base, with_hash):
     if missing_sets:
         # Отсутствует то, чего нет ни на одном томе, давшем файлы или каталог Windows.
         rec["missing"] = [m for m in missing_sets[0] if all(m in other for other in missing_sets[1:])]
+    if role == "target":
+        rec["cached_unattend_password"] = cached_unattend_status(rec["volumes"])
     after = image_fingerprint(image, with_hash)
     rec["after"] = after
     rec["image_unchanged"] = before == after

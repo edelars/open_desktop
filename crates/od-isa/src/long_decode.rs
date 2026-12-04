@@ -12660,7 +12660,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             (OpcodeMap::Primary, 0x8e) => {
                 let modrm = self.byte()?;
                 // S4-38L9D: `41 8E /r` (REX.B only: W, R, X and the plain 0x40 stay refused) for
-                // ES/SS/DS, mod = 11. REX.B extends r/m to r8..r15. With REX the form has length 3
+                // ES/SS/DS/FS/GS, mod = 11. REX.B extends r/m to r8..r15. With REX the form has length 3
                 // and no other prefix, so the REX byte directly precedes the opcode.
                 let rex_b = prefixes
                     == Prefixes {
@@ -12674,19 +12674,20 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 }
                 // S4-38L9B: a register source other than AX for FS/GS (`8E /r`, mod = 11,
                 // reg = 4 or 5). S4-38L9D: the same for ES, SS and DS (reg = 0, 2, 3), with
-                // or without REX.B. CS (reg = 1), reg = 6/7, FS/GS with REX.B and every memory
-                // form stay unsupported.
+                // or without REX.B. CS (reg = 1), reg = 6/7 and every memory form stay unsupported.
                 let register_form = modrm >> 6 == 3;
                 let reg = (modrm >> 3) & 7;
                 match modrm {
                     _ if rex_b => {
-                        if !register_form || !matches!(reg, 0 | 2 | 3) {
+                        if !register_form || !matches!(reg, 0 | 2..=5) {
                             return Err(self.unsupported(opcode));
                         }
-                        Operation::LoadSegmentSelectorReg {
-                            sreg: reg,
-                            source: Register::from_encoding((modrm & 7) | 8)
-                                .expect("a four-bit register encoding"),
+                        let source = Register::from_encoding((modrm & 7) | 8)
+                            .expect("a four-bit register encoding");
+                        match reg {
+                            4 => Operation::LoadFsSelectorReg { source },
+                            5 => Operation::LoadGsSelectorReg { source },
+                            _ => Operation::LoadSegmentSelectorReg { sreg: reg, source },
                         }
                     }
                     0xe0 => Operation::LoadFsSelector,
@@ -14095,7 +14096,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     let modrm = self.byte()?;
                     if modrm >> 6 == 3 && !prefixes.operand_override {
                         // The register forms without `66` stay with the profile decoder (and its
-                        // refusals, e.g. `41 8E E0`).
+                        // refusals for other prefix combinations).
                         return Ok(None);
                     }
                     let sreg = (modrm >> 3) & 7;
@@ -34974,7 +34975,6 @@ mod tests {
             &[0x67, 0x8e, 0xef][..],
             &[0x48, 0x8e, 0xef][..],
             &[0x40, 0x8e, 0xef][..],
-            &[0x41, 0x8e, 0xef][..],
             &[0x64, 0x8e, 0xef][..],
             &[0x65, 0x8e, 0xef][..],
             &[0xf0, 0x8e, 0xef][..],
@@ -35074,6 +35074,26 @@ mod tests {
     }
 
     #[test]
+    fn fs_gs_selector_loads_decode_rex_b_registers() {
+        for rm in 0..=7u8 {
+            for (base, fs) in [(0xe0, true), (0xe8, false)] {
+                let mut memory = Memory::new(&[0x41, 0x8e, base | rm]);
+                let decoded = memory.decode().unwrap();
+                let source = Register::from_encoding(rm | 8).unwrap();
+                assert_eq!(decoded.length, 3);
+                assert_eq!(
+                    decoded.operation,
+                    if fs {
+                        Operation::LoadFsSelectorReg { source }
+                    } else {
+                        Operation::LoadGsSelectorReg { source }
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
     fn es_ss_ds_selector_loads_refuse_other_rex_bits_prefixes_and_forms() {
         for bytes in [
             &[0x40, 0x8e, 0xdc][..], // plain REX
@@ -35098,8 +35118,6 @@ mod tests {
             &[0x64, 0x8e, 0xdc][..],
             &[0xf3, 0x8e, 0xdc][..],
             &[0x41, 0x8e, 0xcc][..],       // CS with REX.B
-            &[0x41, 0x8e, 0xe4][..],       // FS with REX.B stays refused
-            &[0x41, 0x8e, 0xec][..],       // GS with REX.B stays refused
             &[0x41, 0x8e, 0xf4][..],       // reg 6
             &[0x41, 0x8e, 0xfc][..],       // reg 7
             &[0x41, 0x8e, 0x1c, 0x24][..], // memory form with REX.B
@@ -39775,12 +39793,13 @@ mod tests {
                 decoded.operation
             );
         }
-        // The register forms without `66` stay with the profile decoder (`41 8E E0`, REX.B with
-        // FS, is refused).
-        assert!(matches!(
-            general(&[0x41, 0x8e, 0xe0]),
-            Err(DecodeError::Unsupported { .. })
-        ));
+        // Register forms without `66` stay with the profile decoder.
+        assert_eq!(
+            general(&[0x41, 0x8e, 0xe0]).unwrap().operation,
+            Operation::LoadFsSelectorReg {
+                source: Register::R8
+            }
+        );
         // S7-32 W3 add-on: `66` does not change MOV Sreg, r/m16 (SDM "MOV"): winload's `66 8E D0`
         // (MOV SS, AX), `66 41 8E E0` (MOV FS, R8W) and `66 8E 59 18` (MOV DS, 0x18(%rcx), still
         // a word read) decode as `MovToSreg` with a 16-bit source.

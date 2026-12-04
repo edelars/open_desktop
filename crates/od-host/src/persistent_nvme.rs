@@ -55,6 +55,7 @@ impl std::error::Error for AttachPersistentNvmeError {}
 /// [`attach_persistent_nvme`] so the controller enforces `CC.EN = 0`.
 pub struct PersistentNvmeBackend {
     inner: PersistentStorage<HostFileStorage>,
+    write_cache: bool,
 }
 
 impl PersistentNvmeBackend {
@@ -69,12 +70,23 @@ impl PersistentNvmeBackend {
         Self::from_storage(file)
     }
 
+    /// Opens a locked RAW image with an explicitly enabled volatile write cache.
+    /// Cached writes require a later successful `flush` for durability.
+    pub fn open_with_write_cache(path: &Path) -> Result<Self, PersistentNvmeOpenError> {
+        let mut backend = Self::open(path)?;
+        backend.write_cache = true;
+        Ok(backend)
+    }
+
     /// Builds the backend around an already-created or already-opened locked
     /// storage object. Ownership of that exact descriptor and its `LOCK_EX`
     /// moves into the adapter; the path is not reopened.
     pub fn from_storage(file: HostFileStorage) -> Result<Self, PersistentNvmeOpenError> {
         let inner = PersistentStorage::open(file)?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            write_cache: false,
+        })
     }
 
     /// Whether a runtime error has permanently failed this adapter instance.
@@ -97,6 +109,16 @@ pub fn attach_persistent_nvme(
     path: &Path,
 ) -> Result<(), AttachPersistentNvmeError> {
     let backend = PersistentNvmeBackend::open(path).map_err(AttachPersistentNvmeError::Open)?;
+    attach_persistent_nvme_backend(handle, backend)
+}
+
+/// Opens and attaches a locked RAW backend with its volatile cache enabled.
+pub fn attach_persistent_nvme_with_write_cache(
+    handle: &NvmeHandle,
+    path: &Path,
+) -> Result<(), AttachPersistentNvmeError> {
+    let backend = PersistentNvmeBackend::open_with_write_cache(path)
+        .map_err(AttachPersistentNvmeError::Open)?;
     attach_persistent_nvme_backend(handle, backend)
 }
 
@@ -373,6 +395,21 @@ impl<B: StorageBackend> PersistentStorage<B> {
             }
         }
     }
+
+    fn write_sectors_cached(&mut self, lba: u64, data: &[u8]) -> Result<(), BackendError> {
+        if self.is_terminal_failed() {
+            return Err(BackendError::Io);
+        }
+        let offset = self.range(lba, data.len())?;
+        let mut image = self.take_active()?;
+        if image.write_aligned(offset, data).is_err() {
+            self.fail_with_image(image, true);
+            return Err(BackendError::Io);
+        }
+        self.guest_mutation_seen = true;
+        self.state = State::Active(image);
+        Ok(())
+    }
 }
 
 impl<B: StorageBackend + Send> NvmeBackend for PersistentStorage<B> {
@@ -404,6 +441,18 @@ impl NvmeBackend for PersistentNvmeBackend {
 
     fn write_sectors(&mut self, lba: u64, data: &[u8]) -> Result<(), BackendError> {
         self.inner.write_sectors(lba, data)
+    }
+
+    fn supports_write_cache(&self) -> bool {
+        self.write_cache
+    }
+
+    fn write_sectors_cached(&mut self, lba: u64, data: &[u8]) -> Result<(), BackendError> {
+        if self.write_cache {
+            self.inner.write_sectors_cached(lba, data)
+        } else {
+            self.inner.write_sectors(lba, data)
+        }
     }
 
     fn flush(&mut self) -> Result<(), BackendError> {
@@ -670,6 +719,39 @@ mod tests {
             .durable_flush()
             .expect("flush even with no new write");
         assert_eq!(flush_calls(), 2, "runtime Flush must call backend flush");
+    }
+
+    #[test]
+    fn cached_write_is_visible_but_not_durable_until_explicit_flush() {
+        let (handle, mut backend) = fault_adapter();
+        backend
+            .write_sectors_cached(0, &[0x67; SECTOR_BYTES])
+            .unwrap();
+        assert_eq!(
+            handle.volatile_bytes()[..SECTOR_BYTES],
+            [0x67; SECTOR_BYTES]
+        );
+        assert_eq!(handle.durable_bytes()[..SECTOR_BYTES], [0x31; SECTOR_BYTES]);
+        let mut read = [0u8; SECTOR_BYTES];
+        backend.read_sectors(0, &mut read).unwrap();
+        assert_eq!(read, [0x67; SECTOR_BYTES]);
+        backend.durable_flush().unwrap();
+        assert_eq!(handle.durable_bytes()[..SECTOR_BYTES], [0x67; SECTOR_BYTES]);
+    }
+
+    #[test]
+    fn cached_write_flush_failure_quarantines_backend() {
+        let (handle, mut backend) = fault_adapter();
+        backend
+            .write_sectors_cached(0, &[0x67; SECTOR_BYTES])
+            .unwrap();
+        handle.script_next(Fault::Flush(FlushFault::Unsupported));
+        assert_eq!(backend.durable_flush(), Err(BackendError::Io));
+        assert!(backend.is_terminal_failed() && backend.is_quarantined());
+        assert_eq!(
+            backend.write_sectors_cached(1, &[0x44; SECTOR_BYTES]),
+            Err(BackendError::Io)
+        );
     }
 
     #[cfg(target_os = "macos")]

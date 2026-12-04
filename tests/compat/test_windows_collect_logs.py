@@ -112,6 +112,54 @@ class CollectUnit(unittest.TestCase):
         self.assertEqual(len(errs["Windows/Panther/setuperr.log"]), 2)
         self.assertTrue(all("Error" in ln for ln in errs["Windows/Panther/setuperr.log"]))
 
+    def test_cached_answer_status_and_no_copy_or_hash(self):
+        root = os.path.join(self.tmp, "volume")
+        logs = os.path.join(self.tmp, "logs")
+        answer = os.path.join(root, "Windows", "Panther", "Unattend.XML")
+        other = os.path.join(root, "$WINDOWS.~BT", "Sources", "Panther", "autoUnattend.xml")
+        normal = os.path.join(root, "Windows", "Panther", "setupact.log")
+        head = b'<unattend xmlns="urn:schemas-microsoft-com:unattend"><settings><component name="Microsoft-Windows-Shell-Setup">'
+        tail = b'</component></settings></unattend>'
+        cases = [
+            (head + b'<AutoLogon><Password><Value>synthetic-test-value</Value><PlainText>true</PlainText></Password></AutoLogon>' + tail, "nonempty_unknown"),
+            (head + b'<AutoLogon><Password><Value>***</Value></Password></AutoLogon>' + tail, "nonempty_unknown"),
+            (head + b'<AdministratorPassword><Value>synthetic-test-value</Value><PlainText>false</PlainText></AdministratorPassword>' + tail, "nonempty_unknown"),
+            (head + b'<encodedpassword>synthetic-test-value</encodedpassword>' + tail, "nonempty_unknown"),
+            (head + b'<Password><Value><unexpected/></Value></Password>' + tail, "nonempty_unknown"),
+            (head + b'<LocalAccount password="synthetic-test-value"/>' + tail, "nonempty_unknown"),
+            (head + b'<LocalAccount password=" "/>' + tail, "nonempty_unknown"),
+            (head + b'<Password><Value/><PlainText>false</PlainText></Password>' + tail, "removed_or_empty"),
+            (head + b'<Password><Value> </Value></Password>' + tail, "nonempty_unknown"),
+            (head + b'<Password> </Password>' + tail, "nonempty_unknown"),
+            (head + b'<Password>  <Value/>  </Password>' + tail, "removed_or_empty"),
+            (head + tail, "removed_or_empty"),
+            (b'<unattend>broken', "unparseable"),
+            (b'<!DOCTYPE x [<!ENTITY a "text">]><x>&a;</x>', "unparseable"),
+            (b'x' * (wcl.MAX_UNATTEND_BYTES + 1), "unparseable"),
+        ]
+        write_file(other, b'synthetic-test-value')
+        write_file(normal, b'normal setup log')
+        for content, expected in cases:
+            with self.subTest(expected=expected):
+                write_file(answer, content)
+                self.assertEqual(wcl.inspect_cached_unattend(root), expected)
+                files, _ = wcl.collect_windows(root, logs)
+                self.assertEqual([f["path"] for f in files], ["Windows/Panther/setupact.log"])
+                self.assertNotIn('synthetic-test-value', str(files))
+                self.assertFalse(os.path.exists(os.path.join(logs, "Windows", "Panther", "Unattend.XML")))
+                self.assertFalse(os.path.exists(os.path.join(logs, "$WINDOWS.~BT", "Sources", "Panther", "autoUnattend.xml")))
+        os.unlink(answer)
+        self.assertEqual(wcl.inspect_cached_unattend(root), "missing")
+        os.symlink(normal, answer)
+        self.assertEqual(wcl.inspect_cached_unattend(root), "unparseable")
+
+    def test_cached_answer_ambiguous_volumes(self):
+        clean = {"has_windows": True, "cached_unattend_password": "removed_or_empty", "mounted": True}
+        self.assertEqual(wcl.cached_unattend_status([clean]), "removed_or_empty")
+        self.assertEqual(wcl.cached_unattend_status([clean, clean]), "ambiguous")
+        self.assertEqual(wcl.cached_unattend_status([clean, {"potentially_mountable": True, "mounted": False}]), "ambiguous")
+        self.assertEqual(wcl.cached_unattend_status([]), "missing")
+
     def test_missing_paths_are_reported_not_fatal(self):
         root = os.path.join(self.tmp, "vol")
         write_file(os.path.join(root, "Windows", "Panther", "setupact.log"), b"x")

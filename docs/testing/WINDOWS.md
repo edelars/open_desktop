@@ -281,8 +281,9 @@ target/release/od-runner boot-firmware \
 пользователя читается из `work/stage8/secret` (или `--password-file`); в вывод и отчёт идёт
 только SHA-256 готового файла. Результат по умолчанию — `work/stage8/autounattend.xml`;
 запись внутрь репозитория вне `work/` запрещена. Параметры: `--disk-id` (по порядку
-контроллеров S8-20, по умолчанию 0), `--disk-size-gib` (64), `--image-index` (6, Pro),
-`--payload-label` (OD8PAYLOAD), `--device-encryption {prevent,allow}`.
+контроллеров S8-20, по умолчанию 0), `--disk-size-gib` (64), `--image-index` (6, Pro) и
+`--device-encryption {prevent,allow}`. Поддерживаются `--payload-label OD8PAYLOAD`
+и `--payload-dir OD8`, которыми пользуется скрипт `OD8Boot`.
 Тесты: `python3 -I tools/build/test_make_windows_unattend.py`.
 
 Первоисточник: Microsoft Learn, Unattended Windows Setup Reference и Windows Setup Automation
@@ -290,19 +291,41 @@ Overview, доступ 2026-11-20. Setup для windowsPE ищет `Autounattend
 дистрибутива; корни дисков проверяются только у съёмных носителей. Набор SWM кладётся в
 `\Sources`; параметры `Path` для SWM в справочнике не найдены.
 
-Шаблон: en-US; windowsPE — проверка размера целевого диска (`RunSynchronous`, при несовпадении
-`wpeutil shutdown`), явная GPT (EFI 260 МБ, MSR 16 МБ, Windows на остаток, `WillWipeDisk`),
-образ по индексу 6; oobeSystem — локальный администратор и AutoLogon (`LogonCount=1`, плюс
-`AutoLogonCount=0` первой командой, потому что Windows прибавляет 1; что это даёт ровно один вход — гипотеза до S8-24, §3.4), пропуск экранов OOBE,
-`FirstLogonCommands` находят том OD8PAYLOAD и запускают
-`powershell.exe -NoProfile -ExecutionPolicy Bypass -File <том>:\OD8\firstlogon.ps1`
-(политика выполнения — не граница безопасности, поэтому это не «обход»); specialize —
-компонент `Microsoft-Windows-SecureStartup-FilterDriver`, параметр `PreventDeviceEncryption=true`: по умолчанию генератор выпускает его, решение S8-05 о шифровании устройства не записано (профиль [WINDOWS_GUEST_PROFILE.md](../specs/WINDOWS_GUEST_PROFILE.md) подготовлен, ждёт архитектурного ревью); действие на Windows 11 не подтверждено, а источник относит страницу параметра к Windows 8.
+В windowsPE одна команда `RunSynchronous` находит `sources\od8prep.cmd`.
+Скрипт проверяет, что DiskPart показывает единственный подходящий диск с
+ожидаемым номером. Затем скрипт размечает GPT (EFI 260 МиБ, MSR 16 МиБ, Windows
+на оставшемся месте). При отказе запрашивает `wpeutil shutdown`. В ответе
+выбраны образ с индексом 6 и `InstallTo` с номером диска и раздела Windows.
+Подготовка S8-24 создаёт пустой target ровно 64 GiB и проверяет, что установочный
+и оба payload-образа меньше 32 GiB. Для этой топологии `64 GB` в DiskPart
+однозначно выделяет целевой диск. DiskPart выводит округлённую ёмкость.
+В VM используются три заранее известные ёмкости без hotplug.
+[Скрипты в Windows Setup](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/add-a-custom-script-to-windows-setup), [образцы разметки](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/oem-deployment-of-windows-desktop-editions-sample-scripts), доступ 2026-12-03.
 
-Не подтверждено источником, проверять на S8-24 по `setupact.log`: порядок `RunSynchronous` и
-`DiskConfiguration` в windowsPE (если разметка идёт раньше проверки, защита диска не работает);
-нумерация PartitionID (EFI=1, MSR=2, Windows=3); нужен ли ключ продукта для Pro по индексу;
-маскирование пароля в `Windows\Panther\unattend.xml`. Вопрос, найдёт ли Setup `\sources` на разделе
+Разбор таблицы DiskPart выполняется встроенными командами CMD. В индексе 2
+`boot.wim` установочного носителя есть `cmd.exe`, `diskpart.exe` и
+`wpeutil.exe`. `findstr.exe` в этом образе отсутствует. Инвентарь проверен
+на `boot.wim` из смонтированного только для чтения носителя. SHA-256 WIM
+`208f81574e275185286d3dbd7c9c2e0d05e7ca74ea560c8b6cd56570b6eacfce`.
+
+Команда запуска помощника использует `cmd /d` и занимает до 237 символов
+при допустимых параметрах генератора. Для `Microsoft-Windows-Setup`
+в windowsPE Microsoft описывает `Path` как строку без опубликованного
+предела длины. Применение команды проверяется в WinPE.
+[RunSynchronousCommand Path](https://learn.microsoft.com/en-us/windows-hardware/customize/desktop/unattend/microsoft-windows-setup-runsynchronous-runsynchronouscommand-path), доступ 2026-12-03.
+
+В oobeSystem одна команда сбрасывает `AutoLogonCount` до запуска сценария.
+Затем она находит том OD8PAYLOAD и вызывает `powershell.exe -NoProfile -ExecutionPolicy Bypass -File <том>:\OD8\firstlogon.ps1`.
+Настройка `LogonCount=1` и сброс счётчика следуют рекомендации Microsoft
+для одного автоматического входа. Microsoft указывает, что отдельные
+`FirstLogonCommands` запускаются одновременно. В specialize по умолчанию
+применяется `PreventDeviceEncryption=true` по принятому профилю S8-05.
+[LogonCount](https://learn.microsoft.com/en-us/windows-hardware/customize/desktop/unattend/microsoft-windows-shell-setup-autologon-logoncount), [FirstLogonCommands](https://learn.microsoft.com/en-us/windows-hardware/customize/desktop/unattend/microsoft-windows-shell-setup-firstlogoncommands), [профиль гостя](../specs/WINDOWS_GUEST_PROFILE.md), доступ к Microsoft Learn 2026-12-03.
+
+В S8-24 проверить по `setupact.log` обнаружение ответа, разметку в WinPE,
+порядок применения `InstallTo`, `PartitionID=3` и выбор Pro без ключа. После
+первого входа проверить срабатывание задачи `OD8Boot` и маскирование
+пароля в `Windows\Panther\unattend.xml`. Вопрос, найдёт ли Setup `\sources` на разделе
 ESP, снят срезом V S7-32: Windows не назначает ESP букву диска, Setup на таком носителе сообщает
 «A media driver your computer needs is missing», поэтому `import-install-media` с этого среза пишет
 раздел Microsoft Basic Data
@@ -345,6 +368,18 @@ macOS НЕ проверен — проверить на реальном обр�
 
 `od-image-tool add-install-file <in.raw> <out.raw> <path-in-media> <file>`, например
 `od-image-tool add-install-file media.raw media-unattended.raw sources\Autounattend.xml Autounattend.xml`.
+На том же носителе нужен `sources\od8prep.cmd`. Команда
+`windows_install.py stage-media` собирает их один раз и записывает хеши.
+`prepare` использует подготовленный носитель для новых прогонов.
+
+На закреплённом носителе требуется та же копия ответа `\Autounattend.xml`
+в корне. `stage-media` размещает её также в `sources\Autounattend.xml`,
+проверяет совпадение SHA-256 и удаляет промежуточные образы. Если Setup
+запрашивает ключ выбора редакции, передать `--product-key-file` с путём
+к закрытому локальному файлу. Генератор использует его только в windowsPE
+для `UserData/ProductKey`. Для данной проверки выбран опубликованный
+Microsoft GVLK редакции Windows 11 Pro (образ `Professional`, индекс 6).
+[Выбор редакции и активация Windows](https://learn.microsoft.com/windows-hardware/manufacture/desktop/work-with-product-keys-and-activation-auth-phases), [таблица ключей Microsoft](https://learn.microsoft.com/windows-server/get-started/kms-client-activation-keys), доступ 2026-12-03.
 Исходный `media.raw` не меняется; выход — новый файл, заново разложенный тем же писателем
 GPT/FAT32. В выводе: `input_sha256`, `added_file_sha256`, `output_sha256`, `input_unchanged=true`.
 Выход сохраняет тип раздела входа: Microsoft Basic Data у носителя, сконвертированного с S7-32
@@ -381,10 +416,36 @@ backend этапа 5: каждая гостевая запись durable-flush'�
 Ограничения замеров: ISO — исходный ISO-образ, а не носитель S7-35; прошивка без
 загрузочной записи останавливается (`STOP 0x21`), поэтому гость 9 GB образ не читал: «без роста RSS до
 размера файла» подтверждено для подключения и для чтения целиком на стороне host, но не для чтения
-гостем. Пропускная способность измерена на backend, без гостя; цена записи (≈4,4 мс) не зависит от
-размера команды, то есть скорость ≈ размер команды / 4,4 мс. `nice -5` недоступен (`setpriority`:
-Permission denied), satisfied=false. Не сделано: чтение гостем 9 GB носителя S7-35 и гостевая
-пропускная способность записи (нужны сконвертированный носитель и гость; S7-32 не принят).
+гостем. В этой серии пропускная способность измерена на backend без гостя, а `setpriority`
+отклонил `nice -5`. Цена записи составляла около 4,4 мс, поэтому скорость зависела от размера команды.
+
+В замерах от 2026-12-03 подтверждён `nice -5`. На хосте медиана копирования с одним
+`F_FULLFSYNC` в конце составила 855,16 МиБ/с, с `F_FULLFSYNC` после каждой записи — 27,74 МиБ/с
+для 128 КиБ и 0,88 МиБ/с для 4 КиБ. EFI-проба копировала 8 МиБ между отдельными RO и RW PCI
+NVMe за 8,624 с по медиане трёх повторов (0,928 МиБ/с), с проверкой хешей и успешного `FlushBlocks`.
+Драйвер UEFI делил вызовы по 128 КиБ на команды NVMe по 4 КиБ. Профиль запросов Windows требуется
+измерить отдельно. [Условия и сырые данные](../reports/STAGE_8_REPORT.md#s8-21-подключить-файловые-диски-к-firmware-runner).
+
+Для воспроизведения EFI-пробы создайте чистый каталог и скопируйте в него `measure.py`,
+`src/main.rs` и собранный `.efi` из `work/stage8/s8-24-copy-probe.kF3vBqJ1`, сохранив их
+относительные пути.
+Скрипт проверяет `nice -5`, создаёт отдельные образы и записывает три измерения в `result.json`.
+Сверьте SHA-256 используемых runner, ROM и EFI с [записью измерения](../reports/data/stage8/2026-12-03-nvme-copy-efi.json).
+
+```sh
+(
+  set -e
+  od_probe=work/stage8/s8-24-copy-probe.kF3vBqJ1
+  od_replay=$(mktemp -d work/stage8/s8-24-copy-replay.XXXXXXXX)
+  od_efi=target/x86_64-unknown-uefi/release/od-s824-copy-probe.efi
+  install -m 0600 "$od_probe/measure.py" "$od_replay/measure.py"
+  mkdir -p "$od_replay/${od_efi%/*}" "$od_replay/src"
+  install -m 0600 "$od_probe/src/main.rs" "$od_replay/src/main.rs"
+  install -m 0600 "$od_probe/$od_efi" "$od_replay/$od_efi"
+  sudo -n nice -n -5 sudo -n -u "$(id -un)" /opt/homebrew/bin/python3 -I "$od_replay/measure.py"
+)
+```
+
 Ограничение: с `--nvram-reboot-out` второй запуск прошивки открывает диск заново после
 освобождения платы, и блокировка записи между двумя запусками снимается (до S8-23; запись
 в `docs/KNOWN_ISSUES.md`). Отказ backend'а (terminal failure, карантин) runner пока не
@@ -482,6 +543,124 @@ Permission denied), satisfied=false. Не сделано: чтение гост�
 
 **Трасса вызовов прошивки.** `--trace-call NAME=0xADDR[:guid=N][:name=N][:slot=OFFSET]` (до 64 целей) и `--trace-system-table <hex>` (адрес `EFI_SYSTEM_TABLE` из строки COM1 `Boot Services utilities verified ST=…`) пишут в `unified.call_trace` каждый вход в функцию ROM (первые 50 000 вызовов, `total` считает все); адреса — из ELF прошивки (`llvm-nm -C`, помощник `tests/system/firmware_protocol_trace.py`). **Ограничение:** трасса и `--mark-rip` включают регистратор контрольных точек единого цикла, а квант turbo идёт только без него (`firmware_board.rs`, условие `turbo_quantum`): такой прогон исполняет каждую инструкцию общим шагом. Оценка по прогонам данных среза W (2026-11-28; не замер по правилам `AGENTS.md`: без `nice`, рядом шли другие прогоны): первые 2·10⁹ инструкций Windows с `--no-turbo` (общий шаг; регистратор трассы добавляет к нему проверку на каждой границе, так что прогон с трассой не быстрее) — 1 068 с, ≈ 1,9·10⁶ инструкций/с; turbo — 1,2·10¹¹ за 828 с, ≈ 1,45·10⁸. Трасса до `ExitBootServices` (≈ 1,45·10¹⁰ инструкций) — не меньше 2 ч, до экрана Setup (1,2·10¹¹) — не меньше 18 ч ([ISSUE-739](../KNOWN_ISSUES.md#issue-739)). Приёмка S7-32 (срез W) сняла два таких прогона до 1,5·10¹⁰ инструкций — окно до `ExitBootServices` (≈ 1,446·10¹⁰) с запасом; цели — `work/s7-32/w/analysis/gen_trace.py` (вне Git), результат — [WINDOWS_PLATFORM_REQUIREMENTS.md, «Результаты S7-32»](../specs/WINDOWS_PLATFORM_REQUIREMENTS.md#результаты-s7-32-срез-w-2026-11-28).
 
+
+## 18. Подготовка прогона S8-24
+
+`python3 tests/compat/windows_install.py stage-media` один раз собирает носитель
+из Basic Data-образа S7-35, штатного генератора ответа и `od8prep.cmd`.
+Передать `--stage-dir`, `--install-media`, `--password-file`, `--image-tool`
+и `--target-disk-id`. В каталоге появятся `install.raw` и `stage.json` с
+хешами. Установочный образ и `Autounattend.xml` хранить в закрытом каталоге.
+
+`prepare` использует тот же `--stage-dir` и `--target-disk-id`. Передать
+`--run-id`, `--rom`, `--manifest`, `--image-tool` и `--runner`. По умолчанию
+запись идёт в `work/stage8/`. Манифест S8-27 содержит один файл
+`OD8/firstlogon.ps1` с хешем проектного скрипта. Команда создаёт новую NVRAM
+с ключами Secure Boot, пустой целевой диск и два отдельных payload-образа.
+Текущая команда завершает подготовку кодом 1 с `prepared_but_blocked` в
+`prepare.json`. В `runner_probe.multi_disk` она сохраняет фактический ответ
+выбранного runner на три `--disk` с заведомо недоступными путями. Известный
+отказ парсера записывается как `rejected_by_parser`, остальные ответы как
+`unknown`. Проверка аргументов не создаёт гостевую машину.
+[Ограничения запуска](../KNOWN_ISSUES.md#issue-782).
+
+`launch-install` запускает подготовленный каталог через выбранный runner.
+Передать тот же `--run-id` и `--out-root`, лимит инструкций на загрузку
+`--budget`, предел `--reset-restarts` и таймаут хоста `--wall-seconds`.
+Для установки `--wall-seconds 0` отключает таймаут хоста. В `launch.json`
+этому соответствует `wall_seconds: null`. Лимиты инструкций и перезапусков
+применяются по-прежнему. `launch-boot` требует положительный таймаут.
+Для трёх дисков в текущем дереве нужны runner и ROM из явной сборки
+`s8-20-nvme-fixture`, handoff v1.20. Команда сверяет хеши входов, пустой
+целевой образ и происхождение ответа, затем создаёт `install-launch/`
+для единственной попытки. `launch.json` сохраняет аргументы и отдельно
+указывает результат процесса и причину гостевой остановки. Установочная
+конфигурация передаёт installer (RO), target и payload в этом порядке.
+Номер диска Windows из ответа проверяется в WinPE. В каталоге запуска
+сохраняются журнал фаз, кадры, снимки остановок и конечная NVRAM.
+Опция `--write-cache` выбирает диагностический кэш NVMe только для target.
+Runner объявляет кэш гостю и записывает `nvme_write_cache.terminal_flush=ok`
+после успешной синхронизации выбранного диска на выходе из гостя. Внезапная
+остановка процесса может прервать подтверждение ранее кэшированных записей.
+[Контракт NVMe](../specs/NVME_DEVICE.md#147-диагностический-кэш-записи).
+Явный `--parallel` запрашивает опытный режим 2p для ровно трёх NVMe
+в `s8-20-nvme-fixture`. Для каждого Reset оба потока завершены до переноса
+backend. Журнал фиксирует начало, остановку и наблюдение COM1 на остановке.
+Время достижения Setup и полная установка в этом режиме требуют проверки.
+
+Для отдельной диагностики нативного Compat32 добавить `--turbo-compat32`
+и `--turbo-stats` к `boot-firmware --cpu-loop unified --guest windows`
+с обычными аргументами дисков, ROM и состояния. Флаг требует работающего
+Turbo и по умолчанию выключен. Доступные регистровые формы используют
+нативный путь при плоском CS. Остальные формы проходят общий шаг.
+`compatibility32_native_retired` считает нативные инструкции, а
+`compatibility32_retired` — инструкции общего шага Compat32. Сравнивать оба
+режима на отдельных копиях одного исходного диска. [Замер регистрового блока](../reports/data/stage8/2026-12-04-compat32-turbo-register-prototype.json).
+
+Для проверки следующей загрузки добавить `--preserve-state` к
+`launch-install`. На подтверждённом `Shutdown` runner записывает конечные
+NVRAM и защищённый TPM persistent state. Launcher сохраняет SHA-256 target,
+состояний, отчёта runner и установочного payload в `install-handoff.json`.
+После остановки гостя эта проверка ещё может читать образ 64 GiB. На
+таймауте или иной остановке handoff отсутствует. TPM state содержит
+чувствительные данные и хранится в приватном каталоге запуска.
+
+`launch-boot` принимает тот же `--run-id` и `--out-root`, лимиты запуска,
+`--install-summary` со сводкой сборщика после установки и
+`--build <CurrentBuild.UBR>`. Сводку установки нужно собрать с `--hash-images`,
+чтобы связать её с SHA-256 target в `install-handoff.json`. Команда проверяет запись `Shutdown`, маркеры
+установки, SHA-256 сохранённых файлов и новый nonce. Она загружает кандидата
+в 2i с двумя дисками в порядке новый payload, прежний target. Target
+сохраняет PCI-место, а установочный носитель снят. Runner восстанавливает
+NVRAM и TPM persistent state для новой загрузки. Маркер `boot` проверяется
+после остановки по текущему boot nonce. Этот путь ещё не проверен на
+установленной Windows.
+
+Для сравнения с автоматически выбранным CompactOS соберите новый носитель
+через `stage-media --compact-os disable`. Генератор добавит `<Compact>false</Compact>`
+в `windowsPE/Microsoft-Windows-Setup/ImageInstall/OSImage`; обычно параметр
+в XML отсутствует. Проверьте в `setupact.log`, что Setup распознал настройку
+и применяет тот же образ без compact, а целевого объёма хватает.
+[Документация Microsoft](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/compact-os).
+
+`verify` проверяет отдельные артефакты из двух запусков. Она принимает
+две сводки `windows_collect_logs.py` с идентификаторами `<run-id>-install`
+и `<run-id>-boot`, два отчёта runner и строку `--build <CurrentBuild.UBR>`.
+Поскольку payload создаётся заново для каждой фазы, здесь требуется ровно
+одна пара `firstlogon`, `shutdown` или `boot`, `shutdown` в этом порядке,
+с одним текущим nonce. Это условие чистого сценария S8-24. Оно дополняет
+общий формат §3. Для проверки происхождения target соберите обе сводки
+с `--hash-images` сразу после соответствующей остановки. `verify` связывает
+сводки с `install-handoff.json` и `boot-handoff.json`, отчётами runner и
+SHA-256 исторических снимков target. Без полного совпадения привязка остаётся
+неподтверждённой. Число и хеши строк `Error` помогают разобрать журналы из
+закрытого каталога. Классификация ошибок Setup и проверка требований
+платформы остаются отдельными шагами приёмки.
+
+При сборе журналов с target проверяется статус удаления пароля в
+`Windows\Panther\unattend.xml`. В сводке сохраняется только статус, а XML
+ответа из каталогов Panther пропускаются при копировании. Пустые или
+удалённые поля пароля фиксируются как `removed_or_empty`. Непустые значения
+с неизвестным форматом, недоступные и неоднозначные данные требуют
+дополнительной проверки. [Кэш ответов Windows Setup](https://learn.microsoft.com/windows-hardware/manufacture/desktop/windows-setup-automation-overview#sensitive-data-in-answer-files), доступ 2026-12-03.
+
+### Холодный перезапуск unified Windows
+
+`boot-firmware --cpu-loop unified --guest windows --vcpus 2 --reset-restarts N`
+разрешает до `N` перезапусков при гостевом `Reset`, с отдельным `--budget`
+на каждый запуск. При `Shutdown`, ошибке или исчерпании бюджета прогон
+заканчивается. `Reset` после исчерпания лимита даёт статус
+`reset_limit_exhausted`. Состояние NVRAM и постоянное состояние TPM
+передаются в памяти. Уже открытый backend NVMe сохраняет блокировку и
+режим доступа.
+
+Журнал `--phase-log` содержит порядковый `restart`, начиная с 0.
+`--stop-snapshot` сохраняется отдельно для каждой платы с суффиксом
+`.boot.<restart>`. Путь без суффикса получает снимок конечной остановки.
+Ограничения числа и общего размера периодических кадров действуют на
+полный прогон. В кандидатной сборке с несколькими NVMe runner передаёт
+backend всех контроллеров в том же порядке. Возобновление после сбоя
+процесса остаётся открытым. [S8-23](../reports/STAGE_8_REPORT.md#s8-23-выполнять-холодный-перезапуск-runnerом-с-сохранением-дисков-nvram-и-tpm).
 
 ## S7-32 M1a — диагностика чередования
 

@@ -39,6 +39,7 @@ const FID_ARBITRATION: u8 = 0x01;
 const FID_POWER_MANAGEMENT: u8 = 0x02;
 const FID_TEMPERATURE_THRESHOLD: u8 = 0x04;
 const FID_ERROR_RECOVERY: u8 = 0x05;
+const FID_VOLATILE_WRITE_CACHE: u8 = 0x06;
 const FID_NUMBER_OF_QUEUES: u8 = 0x07;
 const FID_INTERRUPT_COALESCING: u8 = 0x08;
 const FID_INTERRUPT_VECTOR_CONFIG: u8 = 0x09;
@@ -574,7 +575,7 @@ fn identify_controller(state: &mut NvmeState) -> Vec<u8> {
     page[512] = (sqes << 4) | sqes;
     page[513] = (cqes << 4) | cqes;
     put(&mut page, 516, &NAMESPACE_ID.to_le_bytes()); // NN
-    page[525] = 0b100; // VWC: FB = 10b (no broadcast Flush), VWCP = 0.
+    page[525] = 0b100 | u8::from(state.has_write_cache()); // no broadcast Flush; optional VWC.
     // SUBNQN: nqn.2014-08.org.nvmexpress:uuid:<hyphenated UUID>, NUL padded.
     let uuid = config.subsystem_uuid;
     let mut nqn = String::from("nqn.2014-08.org.nvmexpress:uuid:");
@@ -659,7 +660,7 @@ fn get_log_page(
         LID_FIRMWARE_SLOT if controller_wide => firmware_slot_page(state),
         LID_SUPPORTED_LOG_PAGES if controller_wide => supported_log_pages(),
         LID_COMMAND_EFFECTS if controller_wide => command_effects_page(),
-        LID_FEATURE_EFFECTS if controller_wide => feature_effects_page(),
+        LID_FEATURE_EFFECTS if controller_wide => feature_effects_page(state),
         LID_ERROR_INFORMATION
         | LID_SMART_HEALTH
         | LID_FIRMWARE_SLOT
@@ -726,7 +727,7 @@ fn command_effects_page() -> Vec<u8> {
     page
 }
 
-fn feature_effects_page() -> Vec<u8> {
+fn feature_effects_page(state: &NvmeState) -> Vec<u8> {
     const NAMESPACE_SCOPE: u32 = 1 << 20;
     const CONTROLLER_SCOPE: u32 = 1 << 21;
     let mut page = vec![0u8; EFFECTS_LIST_BYTES];
@@ -750,6 +751,13 @@ fn feature_effects_page() -> Vec<u8> {
             &mut page,
             usize::from(fid) * 4,
             &(SUPPORTED | scope).to_le_bytes(),
+        );
+    }
+    if state.has_write_cache() {
+        put(
+            &mut page,
+            usize::from(FID_VOLATILE_WRITE_CACHE) * 4,
+            &(SUPPORTED | CONTROLLER_SCOPE).to_le_bytes(),
         );
     }
     page
@@ -790,6 +798,25 @@ fn set_features(state: &mut NvmeState, command: &Command) -> Result<Completion, 
         return Err(Status::INVALID_FIELD.at_field(10, 31));
     }
     let value = command.cdw11;
+    if (command.cdw10 & 0xff) as u8 == FID_VOLATILE_WRITE_CACHE {
+        if !state.has_write_cache() {
+            return Err(Status::INVALID_FIELD.at_field(10, 0));
+        }
+        if value & !1 != 0 {
+            return Err(Status::INVALID_FIELD.at_field(11, 1));
+        }
+        let enabled = value & 1 != 0;
+        if state.write_cache_enabled && !enabled {
+            state
+                .backend
+                .as_mut()
+                .expect("cache requires a backend")
+                .flush()
+                .map_err(|_| Status::INTERNAL_ERROR)?;
+        }
+        state.write_cache_enabled = enabled;
+        return Ok(Completion::ok(0));
+    }
     let interrupt_vectors = state.interrupt_vector_count();
     let features = &mut state.features;
     let temperature_event_was_enabled = features.temperature_event_enabled();
@@ -929,6 +956,9 @@ fn get_features(state: &NvmeState, command: &Command) -> Result<Completion, Stat
         FID_ERROR_RECOVERY => {
             namespace_or_all(command.nsid)?;
             u32::from(features.error_recovery_tler)
+        }
+        FID_VOLATILE_WRITE_CACHE if state.has_write_cache() => {
+            u32::from((command.cdw10 >> 8) & 0x7 == 1 || state.write_cache_enabled)
         }
         FID_NUMBER_OF_QUEUES => {
             let (sq, cq) = features.allocated_queues();

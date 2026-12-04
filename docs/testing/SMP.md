@@ -1504,6 +1504,18 @@ helper относится к этому прогреву, ещё один — к
 cargo test -p od-machine --lib --offline turbo::tests::smp::turbo_litmus::generated_rep_movs_message_passing_obeys_tso -- --exact --nocapture
 ```
 
+В S8-24 Windows Setup в 2i зафиксировал `ProcessorCount: 2` и `NoIssue`
+для `CpuCores`. Запись относится к реальной установке с отключённым для
+сравнения CompactOS. Отдельный след SIPI в этом прогоне отсутствует после
+таймаута host; машинное наблюдение старта AP ранее получено в M1d.
+[Отчёт S8-24](../reports/STAGE_8_REPORT.md#s8-24-первый-сквозной-срез-автоматическая-установка-до-первого-входа).
+
+В следующем полном прогоне `2i` (`s8-24-full-2i-no-wall.AJeq6CHH/s824`)
+`stop.json` зафиксировал vCPU 1 в Long64/CPL0, исполняющий код `ntkrnlmp`
+при попытке перезагрузки Windows Setup. Для CPU-06 это прямое машинное
+наблюдение работы AP. Точное событие INIT/SIPI наблюдалось ранее в M1d.
+[Отчёт S8-24](../reports/STAGE_8_REPORT.md#s8-24-первый-сквозной-срез-автоматическая-установка-до-первого-входа), [ISSUE-786](../KNOWN_ISSUES.md#issue-786).
+
 ## M1d: политика наблюдения IRQ по режиму
 
 Для N=1 и 2i восстановлено прежнее поведение J2: при наличии счётчика доступов
