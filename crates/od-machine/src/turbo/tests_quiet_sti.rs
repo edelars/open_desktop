@@ -331,6 +331,153 @@ fn sti_without_an_interrupt_hook_leaves_at_the_boundary_after_it() {
     }
 }
 
+/// `sti_helper` asks the source itself when the hook keeps an answer (`polled` is `Some`), and
+/// that question finds a vector the start of the run did not see: the helper returns 2 (the
+/// boundary after the STI is the loop's) with IF and the shadow set, takes back the refusal its
+/// question counted (the loop polls that boundary again and counts it there), does not count an
+/// STI that went on in the run and leaves no shadow to settle; nothing is acknowledged. Two ways
+/// to that answer: a source stable between device accesses whose kept answer is stale (a device
+/// access since), and a source without a cache contract under `RetainLast`, which keeps its
+/// answer but asks again every time. The same calls with the source quiet return 0 (the run goes
+/// on, one STI counted, the shadow left to settle after the next instruction).
+#[test]
+fn sti_helper_whose_own_question_finds_a_vector_leaves_at_the_boundary() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Source {
+        pending: Arc<AtomicBool>,
+        stable: bool,
+        acknowledged: usize,
+    }
+    impl crate::irq_source::BoardIrqSource for Source {
+        fn stable_between_device_accesses(&self) -> bool {
+            self.stable
+        }
+        fn pending_vector(&self) -> Option<u8> {
+            self.pending.load(Ordering::Relaxed).then_some(0x41)
+        }
+        fn acknowledge(&mut self, _: u8) {
+            self.acknowledged += 1;
+        }
+        fn next_deadline_ns(&self) -> Option<u64> {
+            None
+        }
+    }
+
+    for (stable, policy) in [
+        (true, crate::irq_source::IrqObservationPolicy::CacheableOnly),
+        (false, crate::irq_source::IrqObservationPolicy::RetainLast),
+    ] {
+        for raised in [true, false] {
+            let what = format!("stable {stable}, vector {raised}");
+            let machine = Machine::new(1);
+            let mut engine = Engine::take(&machine);
+            let pending = Arc::new(AtomicBool::new(false));
+            let mut source = Source {
+                pending: Arc::clone(&pending),
+                stable,
+                acknowledged: 0,
+            };
+            let mut counters = crate::irq_source::IrqCounters::default();
+            let mut hook = crate::irq_source::IrqBoundaryHook {
+                source: &mut source,
+                counters: &mut counters,
+                delivered_mirror: None,
+                boundary_flags: 0,
+                device_accesses: Some(&machine.device_accesses),
+                polled: None,
+                observation_policy: policy,
+                cr8: None,
+            };
+            let mut state = LongModeState::default();
+            state.rip = CODE + 0x40;
+            state.rflags = 0x2;
+            state.sti_shadow = Some(StiShadow::Clear);
+            // The first boundary of the run: no vector, the answer is kept.
+            assert_eq!(
+                crate::paged_memory_adapter::poll_pending_irq(&mut hook, &state),
+                None,
+                "{what}"
+            );
+            assert!(hook.polled.is_some(), "{what}");
+            if stable {
+                // A device access since the kept answer: the stable source is asked again.
+                machine.device_accesses.fetch_add(1, Ordering::Relaxed);
+            }
+            pending.store(raised, Ordering::Relaxed);
+            let mut quantum_base = 0;
+            let mut instruction_budget = 10;
+            let mut env = crate::turbo::RunEnv {
+                ram: machine.bus.physical_memory(),
+                paging: crate::page_walk::Long64ProbeConfig::new(
+                    0x8000_0033,
+                    machine.cr3,
+                    1 << 5,
+                    (1 << 8) | (1 << 10) | (1 << 11),
+                )
+                .unwrap(),
+                context: context(),
+                engine: engine.get(),
+                rdtsc: None,
+                parallel_rdtsc: None,
+                fast: None,
+                // SAFETY: the hook and everything it refers to outlive the helper call below.
+                irq: Some(unsafe {
+                    std::mem::transmute::<
+                        &mut crate::irq_source::IrqBoundaryHook<'_>,
+                        *mut crate::irq_source::IrqBoundaryHook<'static>,
+                    >(&mut hook)
+                }),
+                executed_at_start: 0,
+                quantum_base: &mut quantum_base,
+                instruction_budget: &mut instruction_budget,
+                cpl: 0,
+                mode: crate::turbo::CodeMode::Supervisor,
+                tick: None,
+                tsc_next: None,
+                fp: None,
+                fp_sse_declared: false,
+                mmio: None,
+                cr8: None,
+                native_stop: None,
+                kick_peer: None,
+            };
+            // SAFETY: all-zero is valid for the integer and nullable raw-pointer fields of
+            // TurboCtx; the helper reads `env`, the segment counters, `masked` and the STI fields.
+            let mut ctx: crate::turbo::TurboCtx = unsafe { std::mem::zeroed() };
+            ctx.env = (&mut env as *mut crate::turbo::RunEnv<'_>).cast();
+            ctx.seg_start = 5;
+            ctx.run_retired = 7;
+            let inline_before = engine.get().stats.sti_inline;
+
+            // SAFETY: ctx points to the live RunEnv; the state, the hook and the engine outlive
+            // the call. Two instructions of the segment retired before the STI.
+            let status = unsafe { crate::turbo::sti_helper(&mut ctx, &mut state, 3) };
+
+            assert_ne!(state.rflags & IF, 0, "{what}");
+            assert_eq!(state.sti_shadow, Some(StiShadow::Blocking), "{what}");
+            // SAFETY: the hook is not used by anything else after the call.
+            let hook = unsafe { &mut *env.irq.unwrap() };
+            assert_eq!(hook.counters.irq_refused_masked, 0, "{what}");
+            assert_eq!(hook.counters.irq_refused_shadow, 0, "{what}");
+            assert_eq!(hook.counters.irqs_delivered, 0, "{what}");
+            let sti_inline = engine.get().stats.sti_inline - inline_before;
+            if raised {
+                assert_eq!(status, 2, "{what}");
+                assert_eq!((ctx.sti_pending, sti_inline), (0, 0), "{what}");
+            } else {
+                assert_eq!(status, 0, "{what}");
+                assert_eq!(
+                    (ctx.sti_pending, ctx.sti_mark, sti_inline),
+                    (1, 10, 1),
+                    "{what}"
+                );
+            }
+            assert_eq!(source.acknowledged, 0, "{what}");
+        }
+    }
+}
+
 /// STI; STI after an STI the run went on after: the second one is in the shadow of the first,
 /// the general step's (it refuses it); both runs stop there with the shadow blocking.
 #[test]
