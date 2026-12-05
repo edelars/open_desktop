@@ -50357,8 +50357,13 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         Operation::ClearDirectionFlag | Operation::SetDirectionFlag => {
             instruction.opcode.map == OpcodeMap::Primary
                 && matches!(instruction.opcode.byte, 0xfc | 0xfd)
-                && instruction.length == 1
-                && instruction.prefixes == Prefixes::default()
+                && ((instruction.length == 1 && instruction.prefixes == Prefixes::default())
+                    // S8-24: 32-bit code spells CLD/STD with the prefixes the processor ignores on
+                    // them (`66 FC`, an override); LOCK, REP and a 67 are not among them.
+                    || (context.mode == crate::memory::InstructionMode::Compatibility32
+                        && instruction.prefixes.group1.is_none()
+                        && !instruction.prefixes.address_override
+                        && instruction.prefixes.rex.is_none()))
         }
         Operation::Movs { size } => {
             instruction.opcode.map == OpcodeMap::Primary
@@ -69209,7 +69214,7 @@ fn mov_to_sreg(
 /// bytes, which is why the map ends with an 0xFF byte); `Some(false)` when a byte the check needs is
 /// beyond the TSS limit or a bit of `port .. port + width - 1` is set, `Some(true)` when all are clear.
 /// A fault of a read is returned as the error (its #PF precedes the #GP(0)).
-fn io_permitted_by_tss(
+pub(crate) fn io_permitted_by_tss(
     state: &LongModeState,
     memory: &mut impl GuestMemory,
     context: AccessContext,
@@ -71293,6 +71298,22 @@ fn step_mmx_operation(
             next_rip,
         )),
         Operation::Emms => Ok(step_emms(state, opcode, next_rip)),
+        // S8-24: the MMX conversions (CVTPI2PS/PD, CVT[T]PS2PI, CVT[T]PD2PI) take an MMX register and an XMM
+        // register: the x87 half of the cell and the SSE state of the set.
+        Operation::SseFpMisc {
+            kind,
+            shape,
+            destination,
+            source,
+            ..
+        } if kind.mmx() => step_sse_mmx_convert(
+            state,
+            memory,
+            context,
+            (kind, shape, destination, source),
+            opcode,
+            next_rip,
+        ),
         _ => return None,
     })
 }
@@ -71396,6 +71417,12 @@ fn step_cpl0_mmx(
             | Operation::MmxSsse3 { .. }
             | Operation::Sse2MmxMove { .. }
             | Operation::Emms
+    ) && !matches!(
+        instruction.operation,
+        // S8-24: the MMX conversions run in 32-bit code only; the 64-bit sets keep their recorded
+        // refusal of them (the pinned goldens).
+        Operation::SseFpMisc { kind, .. }
+            if kind.mmx() && context.mode == crate::memory::InstructionMode::Compatibility32
     ) {
         return None;
     }
@@ -74380,10 +74407,19 @@ fn step_cpl0_fp(
     }));
     match instruction.operation {
         Operation::Fwait => {
+            // 32-bit code ignores a segment override on FWAIT (no operand to select a segment for,
+            // S8-24): the instruction is the override bytes and the `9B`.
+            let compat_override = context.mode == InstructionMode::Compatibility32
+                && instruction.prefixes.segment.is_some()
+                && instruction.prefixes
+                    == (Prefixes {
+                        segment: instruction.prefixes.segment,
+                        ..Prefixes::default()
+                    });
             if instruction.opcode.map != OpcodeMap::Primary
                 || instruction.opcode.byte != 0x9b
-                || instruction.length != 1
-                || instruction.prefixes != Prefixes::default()
+                || !(instruction.length == 1 && instruction.prefixes == Prefixes::default()
+                    || compat_override)
             {
                 if instruction.opcode.map == OpcodeMap::Primary
                     && instruction.opcode.byte == 0x9b

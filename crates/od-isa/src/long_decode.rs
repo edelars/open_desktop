@@ -725,6 +725,15 @@ pub enum AddressBase {
     NextRip,
 }
 
+/// How an operation uses a ModR/M memory operand it carries (see [`Operation::modrm_access`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ModrmAccess {
+    /// The operand is only read (a load, a compare, a test, an address-free operand source).
+    Read,
+    /// The operand is written, alone or after a read (a store, a read-modify-write).
+    Write,
+}
+
 /// S7-32 W3: the segment a 64-bit-mode memory operand is relative to. CS, DS, ES and SS have a zero
 /// base in 64-bit mode (SDM Vol. 1 §3.4.2.1); FS and GS add the 64-bit base of
 /// `LongModeState::fs_base`/`gs_base` (SDM Vol. 3 §3.4.4). The segment also selects the canonical
@@ -16304,608 +16313,611 @@ impl Operation {
     /// nothing). The compatibility-mode check of the segments an instruction needs reads the
     /// operands here. The `match` is exhaustive on purpose: a new [`Operation`] variant does not
     /// compile until its author decides whether it carries a memory operand.
-    pub(crate) fn for_each_modrm_memory_operand(&self, visit: &mut dyn FnMut(MemoryOperand)) {
+    pub(crate) fn for_each_modrm_memory_operand(
+        &mut self,
+        visit: &mut dyn FnMut(&mut MemoryOperand),
+    ) {
         match self {
             Self::MovImmediate { dst, .. } => {
                 if let Operand::Memory(memory) = dst {
-                    visit(*memory);
+                    visit(memory);
                 }
             }
             Self::Mov { dst, src, .. } => {
                 if let Operand::Memory(memory) = dst {
-                    visit(*memory);
+                    visit(memory);
                 }
                 if let Operand::Memory(memory) = src {
-                    visit(*memory);
+                    visit(memory);
                 }
             }
             Self::MovFsLoad { src, .. } => {
-                visit(*src);
+                visit(src);
             }
             Self::MovGsLoad { src, .. } => {
-                visit(*src);
+                visit(src);
             }
             Self::MovFsStore { dst, .. } => {
-                visit(*dst);
+                visit(dst);
             }
             Self::MovGsStore { dst, .. } => {
-                visit(*dst);
+                visit(dst);
             }
             Self::MovFsLoadQ { src, .. } => {
-                visit(*src);
+                visit(src);
             }
             Self::MovGsLoadQ { src, .. } => {
-                visit(*src);
+                visit(src);
             }
             Self::MovFsLoadD { src, .. } => {
-                visit(*src);
+                visit(src);
             }
             Self::MovGsLoadD { src, .. } => {
-                visit(*src);
+                visit(src);
             }
             Self::MovzxFsLoadW { src, .. } => {
-                visit(*src);
+                visit(src);
             }
             Self::MovzxGsLoadW { src, .. } => {
-                visit(*src);
+                visit(src);
             }
             Self::MovsxdFsLoad { src, .. } => {
-                visit(*src);
+                visit(src);
             }
             Self::MovsxdGsLoad { src, .. } => {
-                visit(*src);
+                visit(src);
             }
             Self::MovsxFsLoadB { src, .. } => {
-                visit(*src);
+                visit(src);
             }
             Self::MovsxGsLoadB { src, .. } => {
-                visit(*src);
+                visit(src);
             }
             Self::MovzxFsLoadB { src, .. } => {
-                visit(*src);
+                visit(src);
             }
             Self::MovzxGsLoadB { src, .. } => {
-                visit(*src);
+                visit(src);
             }
             Self::MovFsMemByteImm { dst, .. } => {
-                visit(*dst);
+                visit(dst);
             }
             Self::MovGsMemByteImm { dst, .. } => {
-                visit(*dst);
+                visit(dst);
             }
             Self::MovFsMemImm { dst, .. } => {
-                visit(*dst);
+                visit(dst);
             }
             Self::MovGsMemImm { dst, .. } => {
-                visit(*dst);
+                visit(dst);
             }
             Self::TestFsMemByte { src, .. } => {
-                visit(*src);
+                visit(src);
             }
             Self::TestGsMemByte { src, .. } => {
-                visit(*src);
+                visit(src);
             }
             Self::TestFsMemWord { src, .. } => {
-                visit(*src);
+                visit(src);
             }
             Self::TestGsMemWord { src, .. } => {
-                visit(*src);
+                visit(src);
             }
             Self::TestFsMemWide { src, .. } => {
-                visit(*src);
+                visit(src);
             }
             Self::TestGsMemWide { src, .. } => {
-                visit(*src);
+                visit(src);
             }
             Self::IncDecFsMem { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::IncDecGsMem { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::SubFsMem { src, .. } => {
-                visit(*src);
+                visit(src);
             }
             Self::SubGsMem { src, .. } => {
-                visit(*src);
+                visit(src);
             }
             Self::AddFsLoad { src, .. } => {
-                visit(*src);
+                visit(src);
             }
             Self::AddGsLoad { src, .. } => {
-                visit(*src);
+                visit(src);
             }
             Self::CmpFsLoad { src, .. } => {
-                visit(*src);
+                visit(src);
             }
             Self::CmpGsLoad { src, .. } => {
-                visit(*src);
+                visit(src);
             }
             Self::LogicFsLoad { src, .. } => {
-                visit(*src);
+                visit(src);
             }
             Self::LogicGsLoad { src, .. } => {
-                visit(*src);
+                visit(src);
             }
             Self::CmovFsLoad { src, .. } => {
-                visit(*src);
+                visit(src);
             }
             Self::CmovGsLoad { src, .. } => {
-                visit(*src);
+                visit(src);
             }
             Self::CmpFsMem { dst, .. } => {
-                visit(*dst);
+                visit(dst);
             }
             Self::CmpGsMem { dst, .. } => {
-                visit(*dst);
+                visit(dst);
             }
             Self::OrFsMem { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::OrGsMem { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::AddFsMem { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::AddGsMem { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::CmpFsMemImm { dst, .. } => {
-                visit(*dst);
+                visit(dst);
             }
             Self::CmpGsMemImm { dst, .. } => {
-                visit(*dst);
+                visit(dst);
             }
             Self::AddFsMemImm { dst, .. } => {
-                visit(*dst);
+                visit(dst);
             }
             Self::AddGsMemImm { dst, .. } => {
-                visit(*dst);
+                visit(dst);
             }
             Self::LogicFsMemImm { dst, .. } => {
-                visit(*dst);
+                visit(dst);
             }
             Self::LogicGsMemImm { dst, .. } => {
-                visit(*dst);
+                visit(dst);
             }
             Self::SubFsMemImm { dst, .. } => {
-                visit(*dst);
+                visit(dst);
             }
             Self::SubGsMemImm { dst, .. } => {
-                visit(*dst);
+                visit(dst);
             }
             Self::MovSregStore { dst, .. } => {
                 if let Operand::Memory(memory) = dst {
-                    visit(*memory);
+                    visit(memory);
                 }
             }
             Self::VerwMem { source, .. } => {
-                visit(*source);
+                visit(source);
             }
             Self::LoadGdtr { source, .. } => {
-                visit(*source);
+                visit(source);
             }
             Self::LoadIdtr { source, .. } => {
-                visit(*source);
+                visit(source);
             }
             Self::StoreGdtr { dst, .. } => {
-                visit(*dst);
+                visit(dst);
             }
             Self::StoreIdtr { dst, .. } => {
-                visit(*dst);
+                visit(dst);
             }
             Self::StoreSystemSelector { dst, .. } => {
                 if let Operand::Memory(memory) = dst {
-                    visit(*memory);
+                    visit(memory);
                 }
             }
             Self::DescriptorQuery { source, .. } => {
                 if let Operand::Memory(memory) = source {
-                    visit(*memory);
+                    visit(memory);
                 }
             }
             Self::LoadLdtMemory { source, .. } => {
-                visit(*source);
+                visit(source);
             }
             Self::MovToSreg { source, .. } => {
                 if let Operand::Memory(memory) = source {
-                    visit(*memory);
+                    visit(memory);
                 }
             }
             Self::Clflush { memory, .. } => {
-                visit(*memory);
+                visit(memory);
             }
             Self::LoadTrMemory { source, .. } => {
-                visit(*source);
+                visit(source);
             }
             Self::Extend { src, .. } => {
                 if let Operand::Memory(memory) = src {
-                    visit(*memory);
+                    visit(memory);
                 }
             }
             Self::XchgMemory { memory, .. } => {
-                visit(*memory);
+                visit(memory);
             }
             Self::XaddMemory { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::LockXaddMem { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::XaddDsMem { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::XaddFsMem { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::XaddGsMem { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::CmpxchgMemory { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::LockCmpxchgMem { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::CmpxchgFsMemByte { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::CmpxchgGsMemByte { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::CmpxchgFsMem { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::CmpxchgGsMem { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::Cmpxchg16b { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::Cmpxchg8b { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::LockIncMem { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::LockDecMem { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::LockOrMem { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::LockAddMem { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::LockSubMem { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::LockSubDwordImm8 { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::LockAddMemReg { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::LockSubMemReg { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::LockAndMem { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::LockXorMem { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::LockLogicMemReg { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::LockBitMem { base, .. } => {
-                visit(*base);
+                visit(base);
             }
             Self::LockBitMemImm { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::LockedRmw { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::Stmxcsr(f0) => {
-                visit(*f0);
+                visit(f0);
             }
             Self::FxsaveRipRelative(f0) => {
-                visit(*f0);
+                visit(f0);
             }
             Self::Fxsave64RaxDisp8(f0) => {
-                visit(*f0);
+                visit(f0);
             }
             Self::Fxsave64R12(f0) => {
-                visit(*f0);
+                visit(f0);
             }
             Self::Fxrstor64RbxDisp8(f0) => {
-                visit(*f0);
+                visit(f0);
             }
             Self::Fxrstor64RipRelative(f0) => {
-                visit(*f0);
+                visit(f0);
             }
             Self::Fxrstor64Rdi(f0) => {
-                visit(*f0);
+                visit(f0);
             }
             Self::Fxsave { area, .. } => {
-                visit(*area);
+                visit(area);
             }
             Self::Fxrstor { area, .. } => {
-                visit(*area);
+                visit(area);
             }
             Self::MovapsStoreMemory { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::MovapsLoadMemory { source, .. } => {
-                visit(*source);
+                visit(source);
             }
             Self::MovupdLoadMemory { source, .. } => {
-                visit(*source);
+                visit(source);
             }
             Self::MovupdStoreMemory { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::PminubMemory { source, .. } => {
-                visit(*source);
+                visit(source);
             }
             Self::PinsrwMemory { source, .. } => {
-                visit(*source);
+                visit(source);
             }
             Self::MulsdMemory { source, .. } => {
-                visit(*source);
+                visit(source);
             }
             Self::MoveIntegerToXmm { source, .. } => {
                 if let Operand::Memory(memory) = source {
-                    visit(*memory);
+                    visit(memory);
                 }
             }
             Self::MovqFromXmm { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::MovsdLoadMemory { source, .. } => {
-                visit(*source);
+                visit(source);
             }
             Self::MovsdStoreMemory { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::MovssLoadMemory { source, .. } => {
-                visit(*source);
+                visit(source);
             }
             Self::MovssStoreMemory { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::MovupsLoadMemory { source, .. } => {
-                visit(*source);
+                visit(source);
             }
             Self::MovdquLoadMemory { source, .. } => {
-                visit(*source);
+                visit(source);
             }
             Self::MovdqaLoadMemory { source, .. } => {
-                visit(*source);
+                visit(source);
             }
             Self::PcmpeqbMemory { source, .. } => {
-                visit(*source);
+                visit(source);
             }
             Self::MovlpdLoadMemory { source, .. } => {
-                visit(*source);
+                visit(source);
             }
             Self::MovhpdLoadMemory { source, .. } => {
-                visit(*source);
+                visit(source);
             }
             Self::MovhpsLoadMemory { source, .. } => {
-                visit(*source);
+                visit(source);
             }
             Self::MovupsStoreMemory { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::Sse128MemoryMove { memory, .. } => {
-                visit(*memory);
+                visit(memory);
             }
             Self::Sse3Permute { source, .. } => {
                 if let Sse3Source::Memory(memory) = source {
-                    visit(*memory);
+                    visit(memory);
                 }
             }
             Self::Ssse3Int { source, .. } => {
                 if let Sse3Source::Memory(memory) = source {
-                    visit(*memory);
+                    visit(memory);
                 }
             }
             Self::MmxSsse3 { source, .. } => {
                 if let Sse3Source::Memory(memory) = source {
-                    visit(*memory);
+                    visit(memory);
                 }
             }
             Self::MmxInt { source, .. } => {
                 if let Sse3Source::Memory(memory) = source {
-                    visit(*memory);
+                    visit(memory);
                 }
             }
             Self::MmxMovd { operand, .. } => {
                 if let Operand::Memory(memory) = operand {
-                    visit(*memory);
+                    visit(memory);
                 }
             }
             Self::MmxMovq { other, .. } => {
                 if let Sse3Source::Memory(memory) = other {
-                    visit(*memory);
+                    visit(memory);
                 }
             }
             Self::Sse41 { operand, .. } => {
                 if let Sse41Operand::Memory(memory) = operand {
-                    visit(*memory);
+                    visit(memory);
                 }
             }
             Self::Sse2Int { operand, .. } => {
                 if let Sse41Operand::Memory(memory) = operand {
-                    visit(*memory);
+                    visit(memory);
                 }
             }
             Self::Sse2Maskmov { memory, .. } => {
-                visit(*memory);
+                visit(memory);
             }
             Self::SseFpArith { source, .. } => {
                 if let Sse3Source::Memory(memory) = source {
-                    visit(*memory);
+                    visit(memory);
                 }
             }
             Self::SseFpMisc { source, .. } => {
                 if let Sse3Source::Memory(memory) = source {
-                    visit(*memory);
+                    visit(memory);
                 }
             }
             Self::SseCvtFromInt { source, .. } => {
                 if let Operand::Memory(memory) = source {
-                    visit(*memory);
+                    visit(memory);
                 }
             }
             Self::SseCvtToInt { source, .. } => {
                 if let Sse3Source::Memory(memory) = source {
-                    visit(*memory);
+                    visit(memory);
                 }
             }
             Self::Sse41Fp { operand, .. } => {
                 if let Sse41Operand::Memory(memory) = operand {
-                    visit(*memory);
+                    visit(memory);
                 }
             }
             Self::SseLogicPermute { source, .. } => {
                 if let Sse3Source::Memory(memory) = source {
-                    visit(*memory);
+                    visit(memory);
                 }
             }
             Self::Popcnt { src, .. } => {
                 if let Operand::Memory(memory) = src {
-                    visit(*memory);
+                    visit(memory);
                 }
             }
             Self::Crc32 { src, .. } => {
                 if let Operand::Memory(memory) = src {
-                    visit(*memory);
+                    visit(memory);
                 }
             }
             Self::FisttpMemory { memory, .. } => {
-                visit(*memory);
+                visit(memory);
             }
             Self::LdmxcsrMemory { source, .. } => {
-                visit(*source);
+                visit(source);
             }
             Self::FnstswM16 { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::FnstcwM16 { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::FildM32Int { source, .. } => {
-                visit(*source);
+                visit(source);
             }
             Self::FnsaveMemory { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::X87 { memory, .. } => {
                 if let Some(memory) = memory {
-                    visit(*memory);
+                    visit(memory);
                 }
             }
             Self::X87Image { memory, .. } => {
-                visit(*memory);
+                visit(memory);
             }
             Self::PushMemory { source, .. } => {
-                visit(*source);
+                visit(source);
             }
             Self::PushFsMem { source, .. } => {
-                visit(*source);
+                visit(source);
             }
             Self::PushGsMem { source, .. } => {
-                visit(*source);
+                visit(source);
             }
             Self::PopMemory { destination, .. } => {
-                visit(*destination);
+                visit(destination);
             }
             Self::Bit { dst, .. } => {
                 if let Operand::Memory(memory) = dst {
-                    visit(*memory);
+                    visit(memory);
                 }
             }
             Self::BitScan { src, .. } => {
                 if let Operand::Memory(memory) = src {
-                    visit(*memory);
+                    visit(memory);
                 }
             }
             Self::Arithmetic { dst, src, .. } => {
                 if let Operand::Memory(memory) = dst {
-                    visit(*memory);
+                    visit(memory);
                 }
                 if let Operand::Memory(memory) = src {
-                    visit(*memory);
+                    visit(memory);
                 }
             }
             Self::Logic { dst, src, .. } => {
                 if let Operand::Memory(memory) = dst {
-                    visit(*memory);
+                    visit(memory);
                 }
                 if let Operand::Memory(memory) = src {
-                    visit(*memory);
+                    visit(memory);
                 }
             }
             Self::Mul { operand, .. } => {
                 if let Operand::Memory(memory) = operand {
-                    visit(*memory);
+                    visit(memory);
                 }
             }
             Self::Imul { src, .. } => {
                 if let Operand::Memory(memory) = src {
-                    visit(*memory);
+                    visit(memory);
                 }
             }
             Self::ImulImmediate { src, .. } => {
                 if let Operand::Memory(memory) = src {
-                    visit(*memory);
+                    visit(memory);
                 }
             }
             Self::Divide { divisor, .. } => {
                 if let Operand::Memory(memory) = divisor {
-                    visit(*memory);
+                    visit(memory);
                 }
             }
             Self::Shift {
                 dst, source, count, ..
             } => {
                 if let Operand::Memory(memory) = dst {
-                    visit(*memory);
+                    visit(memory);
                 }
                 if let Some(Operand::Memory(memory)) = source {
-                    visit(*memory);
+                    visit(memory);
                 }
                 if let Operand::Memory(memory) = count {
-                    visit(*memory);
+                    visit(memory);
                 }
             }
             Self::SetCondition { dst, .. } => {
                 if let Operand::Memory(memory) = dst {
-                    visit(*memory);
+                    visit(memory);
                 }
             }
             Self::ConditionalMove { src, .. } => {
                 if let Operand::Memory(memory) = src {
-                    visit(*memory);
+                    visit(memory);
                 }
             }
             Self::IndirectJump { operand, .. } => {
                 if let Operand::Memory(memory) = operand {
-                    visit(*memory);
+                    visit(memory);
                 }
             }
             Self::IndirectCall { operand, .. } => {
                 if let Operand::Memory(memory) = operand {
-                    visit(*memory);
+                    visit(memory);
                 }
             }
             Self::FarJump(f0) => {
                 if let crate::compatibility32::FarJumpTarget::Memory { operand, .. } = f0 {
-                    visit(*operand);
+                    visit(operand);
                 }
             }
             // No memory operand through the ModR/M byte: the register, immediate and implicit-access
@@ -17327,6 +17339,165 @@ impl Operation {
             | Self::Invlpg
             | Self::Compat32(..) => {}
         }
+    }
+
+    /// Compatibility mode: puts `segment` on every ModR/M memory operand of the operation
+    /// ([`Self::for_each_modrm_memory_operand`]) and returns how many it stamped. An operation
+    /// whose memory accesses are implicit (stack, string, XLAT), LEA and the register forms have no
+    /// such operand: the count is zero and a segment override on them has no effect.
+    pub(crate) fn stamp_compat32_segment(&mut self, segment: MemorySegment) -> usize {
+        let mut stamped = 0;
+        self.for_each_modrm_memory_operand(&mut |operand| {
+            operand.segment = segment;
+            stamped += 1;
+        });
+        stamped
+    }
+
+    /// How the operation uses its ModR/M memory operands, where that is settled (`None` for the
+    /// rest, which the compatibility decoder refuses with a code-segment override). A code segment
+    /// is readable and never writable as data (SDM Vol. 3 §5.3.1): the override decides on this.
+    pub(crate) fn modrm_access(&self) -> Option<ModrmAccess> {
+        use ModrmAccess::{Read, Write};
+        let operand_access = |dst: &Operand, src: &Operand, writes: bool| {
+            if matches!(dst, Operand::Memory(_)) && writes {
+                Write
+            } else {
+                // A compare, a test or a load of the operand; the other operand is a register or
+                // an immediate.
+                debug_assert!(
+                    matches!(dst, Operand::Memory(_)) || matches!(src, Operand::Memory(_))
+                );
+                Read
+            }
+        };
+        Some(match self {
+            Self::Mov { dst, src } => operand_access(dst, src, true),
+            Self::MovImmediate { .. }
+            | Self::SetCondition { .. }
+            | Self::Shift { .. }
+            | Self::XchgMemory { .. }
+            | Self::LockedRmw { .. }
+            | Self::XaddMemory { .. }
+            | Self::CmpxchgMemory { .. }
+            | Self::Cmpxchg8b { .. }
+            | Self::Cmpxchg16b { .. } => Write,
+            Self::Arithmetic { kind, dst, src } => {
+                operand_access(dst, src, !matches!(kind, ArithmeticKind::Cmp))
+            }
+            Self::Logic { kind, dst, src } => {
+                operand_access(dst, src, !matches!(kind, LogicKind::Test))
+            }
+            Self::Bit { kind, .. } => {
+                if matches!(kind, BitKind::Test) {
+                    Read
+                } else {
+                    Write
+                }
+            }
+            Self::Extend { .. }
+            | Self::Imul { .. }
+            | Self::ImulImmediate { .. }
+            | Self::BitScan { .. }
+            | Self::ConditionalMove { .. }
+            | Self::Popcnt { .. }
+            | Self::Crc32 { .. }
+            | Self::Mul { .. }
+            | Self::Divide { .. }
+            | Self::FarJump(_)
+            | Self::Fxrstor { .. }
+            | Self::LdmxcsrMemory { .. }
+            | Self::MovsdLoadMemory { .. }
+            | Self::MovssLoadMemory { .. }
+            | Self::MovapsLoadMemory { .. }
+            | Self::MovupsLoadMemory { .. }
+            | Self::MovupdLoadMemory { .. }
+            | Self::MovdquLoadMemory { .. }
+            | Self::MovdqaLoadMemory { .. }
+            | Self::MovlpdLoadMemory { .. }
+            | Self::MovhpdLoadMemory { .. }
+            | Self::MovhpsLoadMemory { .. }
+            | Self::PminubMemory { .. }
+            | Self::PcmpeqbMemory { .. }
+            | Self::MulsdMemory { .. }
+            | Self::PinsrwMemory { .. }
+            | Self::MoveIntegerToXmm { .. }
+            | Self::Sse3Permute { .. }
+            | Self::Ssse3Int { .. }
+            | Self::MmxSsse3 { .. }
+            | Self::MmxInt { .. }
+            | Self::SseFpArith { .. }
+            | Self::SseFpMisc { .. }
+            | Self::SseCvtFromInt { .. }
+            | Self::SseCvtToInt { .. }
+            | Self::SseLogicPermute { .. }
+            // CLFLUSH checks its operand as a read of one byte (SDM Vol. 3 §5.3.1).
+            | Self::Clflush { .. }
+            | Self::FildM32Int { .. } => Read,
+            Self::Fxsave { .. }
+            | Self::Stmxcsr(..)
+            | Self::MovsdStoreMemory { .. }
+            | Self::MovssStoreMemory { .. }
+            | Self::MovapsStoreMemory { .. }
+            | Self::MovupsStoreMemory { .. }
+            | Self::MovupdStoreMemory { .. }
+            | Self::MovqFromXmm { .. }
+            | Self::FisttpMemory { .. }
+            | Self::FnstswM16 { .. }
+            | Self::FnstcwM16 { .. }
+            | Self::FnsaveMemory { .. } => Write,
+            Self::Sse2Int { kind, .. } => {
+                if kind.stores_to_rm() {
+                    Write
+                } else {
+                    Read
+                }
+            }
+            Self::Sse41 { kind, .. } => {
+                if kind.stores_to_rm() {
+                    Write
+                } else {
+                    Read
+                }
+            }
+            Self::Sse41Fp { kind, .. } => {
+                if kind.stores_to_rm() {
+                    Write
+                } else {
+                    Read
+                }
+            }
+            Self::Sse2Maskmov { .. } => Write,
+            Self::Sse128MemoryMove { store, .. } => {
+                if *store {
+                    Write
+                } else {
+                    Read
+                }
+            }
+            Self::MmxMovd { to_mmx, .. } | Self::MmxMovq { to_mmx, .. } => {
+                if *to_mmx {
+                    Read
+                } else {
+                    Write
+                }
+            }
+            Self::X87 {
+                form:
+                    crate::x87_exec::X87Form::FstMem { .. }
+                    | crate::x87_exec::X87Form::Fist { .. }
+                    | crate::x87_exec::X87Form::Fisttp(_)
+                    | crate::x87_exec::X87Form::Fnstcw
+                    | crate::x87_exec::X87Form::FnstswMem,
+                ..
+            } => Write,
+            Self::X87 { .. } => Read,
+            Self::X87Image { kind, .. } => match kind {
+                X87ImageKind::Fbld | X87ImageKind::Fldenv | X87ImageKind::Frstor => Read,
+                X87ImageKind::Fbstp | X87ImageKind::Fnstenv | X87ImageKind::Fnsave => Write,
+            },
+            _ => return None,
+        })
     }
 
     /// The first memory operand of an operation [`Self::apply_segment`] admits (`None` for any other

@@ -195,7 +195,7 @@ fn address_size_prefix_and_unmodeled_opcodes_are_unsupported_without_change() {
         &[0xce],                            // INTO
         &[0x9a, 0, 0, 0, 0, 0x33, 0],       // far CALL
         &[0xff, 0x1d, 0, 0, 0x50, 0],       // far CALL m16:32
-        &[0x64, 0xff, 0x2d, 0, 0, 0x50, 0], // far JMP with a segment override
+        &[0x64, 0xff, 0x1d, 0, 0, 0x50, 0], // far CALL m16:32 with a segment override
         &[0xcf],                            // IRETD
         &[0x8e, 0xd8],                      // MOV DS, AX
         &[0xc8, 0x10, 0, 1],                // ENTER with nesting level 1
@@ -913,11 +913,11 @@ fn a_repeated_operand_size_prefix_is_one_prefix() {
     let out = run(state, memory, &long, 1);
     assert_eq!(out.exit, fault(13, Some(0)));
     assert_eq!(out.state, before);
-    // The other prefix groups stay refused when repeated.
+    // The other prefix groups stay refused when repeated; a repeated segment override is not
+    // refused (the last one acts, see the segment tests).
     for code in [
         &[0xf3u8, 0xf3, 0x90][..],
         &[0xf2, 0xf3, 0x90],
-        &[0x64, 0x64, 0x90],
         &[0x67, 0x67, 0x90],
     ] {
         let (state, memory) = compat_machine();
@@ -1002,7 +1002,7 @@ fn mov_from_a_segment_register_stores_the_selector() {
     let out = run(state, memory, &[0x8c, 0x1d, 0x00, 0x00, 0x50, 0x00], 1);
     assert_eq!(out.exit, fault(13, Some(0)));
     assert_eq!(out.state, before);
-    // Sreg 6 and 7 are #UD; a REP prefix and a CS override are refused.
+    // Sreg 6 and 7 are #UD; a REP prefix is refused.
     for code in [&[0x8c, 0xf0][..], &[0x8c, 0xf8]] {
         let (state, memory) = regs(0x2b);
         let before = state.clone();
@@ -1010,7 +1010,7 @@ fn mov_from_a_segment_register_stores_the_selector() {
         assert_eq!(out.exit, fault(6, None), "{code:02x?}: {:?}", out.exit);
         assert_eq!(out.state, before);
     }
-    for code in [&[0xf3, 0x8c, 0xd8][..], &[0x2e, 0x8c, 0x1d, 0, 0, 0x50, 0]] {
+    for code in [&[0xf3, 0x8c, 0xd8][..]] {
         let (state, memory) = regs(0x2b);
         let before = state.clone();
         let out = run(state, memory, code, 1);
@@ -1029,12 +1029,16 @@ fn int3_and_int_imm8_decode_and_into_and_int1_are_refused() {
     let int = decode(&[0xcd, 0x2e]).unwrap();
     assert_eq!(int.operation, Operation::SoftwareInterrupt { vector: 0x2e });
     assert_eq!(int.length, 2);
-    for code in [&[0xce][..], &[0xf1], &[0x66, 0xcc], &[0x2e, 0xcd, 0x2e]] {
+    for code in [&[0xce][..], &[0xf1], &[0x66, 0xcc]] {
         assert!(
             matches!(decode(code), Err(DecodeError::Unsupported { .. })),
             "{code:02x?}"
         );
     }
+    // A segment override on INT n has no memory operand to select: it is ignored.
+    let int = decode(&[0x2e, 0xcd, 0x2e]).unwrap();
+    assert_eq!(int.operation, Operation::SoftwareInterrupt { vector: 0x2e });
+    assert_eq!(int.length, 3);
 }
 
 #[test]
@@ -1241,15 +1245,13 @@ fn a_refusal_reads_no_byte_beyond_the_one_that_decides_it() {
         &[0x67],             // 16-bit addressing
         &[0xf3, 0xf3],       // a repeated REP prefix
         &[0x06],             // PUSH ES
-        &[0x2e, 0x40],       // INC with a segment prefix
-        &[0x2e, 0x50],       // PUSH with a segment prefix
+        &[0xf3, 0x40],       // INC with a REP prefix
+        &[0x66, 0x50],       // PUSH with an operand-size prefix
         &[0xff, 0x1d],       // far CALL m16:32: the ModR/M byte decides
         &[0x8f, 0x08],       // POP /1 is invalid
         &[0x66, 0xd9, 0x20], // FLDENV with `66`: the 16-bit image
-        &[0x2e, 0xff, 0xe0], // CS override on a register JMP
-        &[0x2e, 0xff, 0x25], // CS override on a memory JMP: before the displacement
-        &[0x2e, 0xff, 0x35], // CS override on a memory PUSH
-        &[0x2e, 0xff, 0x15], // CS override on a memory CALL
+        &[0xf3, 0xff, 0xe0], // REP on a register JMP
+        &[0x66, 0xff, 0x25], // operand-size prefix on a memory JMP: before the displacement
     ] {
         let decoded = decode_at_page_end(bytes);
         assert!(
@@ -1290,23 +1292,21 @@ fn prefixes_without_a_memory_operand_follow_the_branch_hint_and_notrack_rules() 
         assert_eq!(out.retired, 1, "{code:02x?}");
         assert_eq!(out.state.rip, RIP + 0x40, "{code:02x?}");
     }
-    // Other segment prefixes on a register form, and `3E` on a register PUSH, stay refused.
+    // Every other segment prefix on a register form has no operand to select: it is ignored.
     for code in [
         &[0x2e, 0xff, 0xe0][..],
         &[0x26, 0xff, 0xd0],
         &[0x64, 0xff, 0xe0],
-        &[0x3e, 0xff, 0xf0],
     ] {
-        let (state, memory) = compat_machine();
-        let before = state.clone();
+        let (mut state, memory) = compat_machine();
+        state.gpr[Register::Rax as usize] = RIP + 0x40;
         let out = run(state, memory, code, 1);
-        assert!(
-            matches!(out.exit, RunExit::Unsupported { .. }),
-            "{code:02x?}: {:?}",
-            out.exit
-        );
-        assert_eq!(out.state, before, "{code:02x?}");
+        assert_eq!(out.retired, 1, "{code:02x?}: {:?}", out.exit);
+        assert_eq!(out.state.rip, RIP + 0x40, "{code:02x?}");
     }
+    let (state, memory) = compat_machine();
+    let out = run(state, memory, &[0x3e, 0xff, 0xf0], 1);
+    assert_eq!(out.retired, 1, "PUSH EAX with DS: {:?}", out.exit);
     // LEA takes any segment prefix; the segment is unused and unchecked.
     for prefix in [0x2e, 0x3e, 0x26, 0x36, 0x64, 0x65] {
         let (mut state, memory) = compat_machine();
@@ -1375,17 +1375,20 @@ fn segment_prefixes_select_the_segment_of_the_stack_and_branch_forms() {
 
 #[test]
 fn a_cs_override_on_the_stack_and_branch_forms() {
-    // Reading code as data is not modeled: JMP, CALL and PUSH are refused without a change.
+    // JMP, CALL and PUSH read the code segment as data (base 0): the dword at the offset.
     for modrm in [0x25u8, 0x15, 0x35] {
-        let (state, memory) = compat_machine();
-        let before = state.clone();
-        let out = run(state, memory, &[0x2e, 0xff, modrm, 0, 0, 0x50, 0], 1);
-        assert!(
-            matches!(out.exit, RunExit::Unsupported { .. }),
-            "{modrm:#x}: {:?}",
-            out.exit
-        );
-        assert_eq!(out.state, before, "{modrm:#x}");
+        let (state, mut memory) = compat_machine();
+        let target = (RIP + 0x80) as u32;
+        memory.put(DATA, &target.to_le_bytes());
+        let mut code = vec![0x2e, 0xff, modrm];
+        code.extend_from_slice(&(DATA as u32).to_le_bytes());
+        let out = run(state, memory, &code, 1);
+        assert_eq!(out.retired, 1, "{modrm:#x}: {:?}", out.exit);
+        if modrm == 0x35 {
+            assert_eq!(dword(&out, ESP - 4), target, "push");
+        } else {
+            assert_eq!(out.state.rip, u64::from(target), "{modrm:#x}");
+        }
     }
     // POP to CS:[disp32] writes through the code segment: #GP(0), and ESP is left alone.
     let (mut state, memory) = compat_machine();
@@ -1661,18 +1664,21 @@ fn a_string_source_takes_a_segment_override_and_the_destination_stays_es() {
     memory.map(DATA + 0x1000, true, true);
     let out = run(state, memory, &[0x64, 0xa4], 1);
     assert_eq!(out.memory.peek(DATA + 0x1000, 1).unwrap(), [0x5a]);
-    // A CS override on the source, and any override on STOS (no source), are refused.
-    for code in [&[0x2e, 0xa4][..], &[0x64, 0xaa], &[0x2e, 0xd7]] {
-        let (state, memory) = compat_machine();
-        let before = state.clone();
-        let out = run(state, memory, code, 1);
-        assert!(
-            matches!(out.exit, RunExit::Unsupported { .. }),
-            "{code:02x?}: {:?}",
-            out.exit
-        );
-        assert_eq!(out.state, before);
-    }
+    // A CS override on the source reads the code segment (base 0) as data.
+    let (mut state, mut memory) = compat_machine();
+    memory.put(DATA + 0x10, &[0x77]);
+    state.gpr[Register::Rsi as usize] = DATA + 0x10;
+    state.gpr[Register::Rdi as usize] = DATA + 0x20;
+    let out = run(state, memory, &[0x2e, 0xa4], 1);
+    assert_eq!(out.retired, 1, "{:?}", out.exit);
+    assert_eq!(out.memory.peek(DATA + 0x20, 1).unwrap(), [0x77]);
+    // STOS has no source to select: an override on it is ignored (ES:[EDI] as without it).
+    let (mut state, memory) = compat_machine();
+    state.gpr[Register::Rax as usize] = 0x1ee;
+    state.gpr[Register::Rdi as usize] = DATA + 0x30;
+    let out = run(state, memory, &[0x64, 0xaa], 1);
+    assert_eq!(out.retired, 1, "{:?}", out.exit);
+    assert_eq!(out.memory.peek(DATA + 0x30, 1).unwrap(), [0xee]);
 }
 
 #[test]
@@ -1978,4 +1984,834 @@ fn a_set_without_the_compatibility_opt_in_refuses_a_far_jmp_into_32_bit_code() {
     assert!(matches!(out.exit, RunExit::Unsupported { opcode: 0xff }));
     assert_eq!(out.retired, 0);
     assert_eq!(out.state, before);
+}
+
+// ---- S8-24: the segment overrides on every form --------------------------------------------------
+
+/// How a form uses its memory operand, which decides what a code-segment override does with it:
+/// a read reads the code segment as data, a store is #GP(0) (SDM Vol. 3 §5.3.1), and a form whose
+/// use the decoder has not settled keeps its refusal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Use {
+    Read,
+    Write,
+    Unsettled,
+}
+
+/// A form with an absolute `disp32` operand: `code` ends with the ModR/M byte (mod = 00, rm = 101),
+/// the test appends the displacement and then `tail` (an immediate).
+struct Form {
+    name: &'static str,
+    code: &'static [u8],
+    tail: &'static [u8],
+    cs: Use,
+}
+
+const fn form(name: &'static str, code: &'static [u8], tail: &'static [u8], cs: Use) -> Form {
+    Form {
+        name,
+        code,
+        tail,
+        cs,
+    }
+}
+
+const OPERAND_OFFSET: u32 = 0x0030_0000;
+
+/// The six overrides and the base each one gets in the table tests (CS is flat).
+const OVERRIDE_BASES: [(u8, &str, u64); 6] = [
+    (0x26, "ES", 0x1000_0000),
+    (0x2e, "CS", 0),
+    (0x36, "SS", 0x2000_0000),
+    (0x3e, "DS", 0x3000_0000),
+    (0x64, "FS", 0x4000_0000),
+    (0x65, "GS", 0x5000_0000),
+];
+
+fn memory_forms() -> Vec<Form> {
+    use Use::{Read, Unsettled, Write};
+    vec![
+        // The integer forms of the shared decoder.
+        form("mov eax,[m]", &[0x8b, 0x05], &[], Read),
+        form("mov [m],eax", &[0x89, 0x05], &[], Write),
+        form(
+            "mov [m],imm32",
+            &[0xc7, 0x05],
+            &[0x78, 0x56, 0x34, 0x12],
+            Write,
+        ),
+        form("mov [m],imm8", &[0xc6, 0x05], &[0x5a], Write),
+        form("add eax,[m]", &[0x03, 0x05], &[], Read),
+        form("add [m],eax", &[0x01, 0x05], &[], Write),
+        form("add [m],imm8", &[0x83, 0x05], &[0x01], Write),
+        form("cmp eax,[m]", &[0x3b, 0x05], &[], Read),
+        form("cmp [m],eax", &[0x39, 0x05], &[], Read),
+        form("cmp [m],imm8", &[0x83, 0x3d], &[0x01], Read),
+        form("cmp byte [m],imm8", &[0x80, 0x3d], &[0x01], Read),
+        form("test [m],eax", &[0x85, 0x05], &[], Read),
+        form("test byte [m],imm8", &[0xf6, 0x05], &[0x01], Read),
+        form("and [m],eax", &[0x21, 0x05], &[], Write),
+        form("movzx eax,byte [m]", &[0x0f, 0xb6, 0x05], &[], Read),
+        form("movsx eax,word [m]", &[0x0f, 0xbf, 0x05], &[], Read),
+        form("imul eax,[m]", &[0x0f, 0xaf, 0x05], &[], Read),
+        form("imul eax,[m],imm8", &[0x6b, 0x05], &[0x03], Read),
+        form("bt [m],imm8", &[0x0f, 0xba, 0x25], &[0x03], Read),
+        form("bts [m],imm8", &[0x0f, 0xba, 0x2d], &[0x03], Write),
+        form("bsf eax,[m]", &[0x0f, 0xbc, 0x05], &[], Read),
+        form("cmove eax,[m]", &[0x0f, 0x44, 0x05], &[], Read),
+        form("sete [m]", &[0x0f, 0x94, 0x05], &[], Write),
+        form("mul dword [m]", &[0xf7, 0x25], &[], Read),
+        form("neg dword [m]", &[0xf7, 0x1d], &[], Write),
+        form("not dword [m]", &[0xf7, 0x15], &[], Write),
+        form("shl [m],1", &[0xd1, 0x25], &[], Write),
+        form("shl [m],imm8", &[0xc1, 0x25], &[0x02], Write),
+        form("inc dword [m]", &[0xff, 0x05], &[], Write),
+        form("dec word [m]", &[0x66, 0xff, 0x0d], &[], Write),
+        form("xchg [m],al", &[0x86, 0x05], &[], Write),
+        form("xadd [m],eax", &[0x0f, 0xc1, 0x05], &[], Write),
+        form("cmpxchg [m],ecx", &[0x0f, 0xb1, 0x0d], &[], Write),
+        form("cmpxchg8b [m]", &[0x0f, 0xc7, 0x0d], &[], Write),
+        // The stack and branch forms of the entry decoder.
+        form("call dword [m]", &[0xff, 0x15], &[], Read),
+        form("jmp dword [m]", &[0xff, 0x25], &[], Read),
+        form("push dword [m]", &[0xff, 0x35], &[], Read),
+        form("pop dword [m]", &[0x8f, 0x05], &[], Write),
+        form("mov [m],ds", &[0x8c, 0x1d], &[], Write),
+        // x87.
+        form("fadd dword [m]", &[0xd8, 0x05], &[], Read),
+        form("fld dword [m]", &[0xd9, 0x05], &[], Read),
+        form("fstp dword [m]", &[0xd9, 0x1d], &[], Write),
+        form("fld qword [m]", &[0xdd, 0x05], &[], Read),
+        form("fstp qword [m]", &[0xdd, 0x1d], &[], Write),
+        form("fld tbyte [m]", &[0xdb, 0x2d], &[], Read),
+        form("fstp tbyte [m]", &[0xdb, 0x3d], &[], Write),
+        form("fild qword [m]", &[0xdf, 0x2d], &[], Read),
+        form("fistp qword [m]", &[0xdf, 0x3d], &[], Write),
+        form("fldcw [m]", &[0xd9, 0x2d], &[], Read),
+        form("fnstcw [m]", &[0xd9, 0x3d], &[], Write),
+        form("fnstsw [m]", &[0xdd, 0x3d], &[], Write),
+        form("fnstenv [m]", &[0xd9, 0x35], &[], Write),
+        // SSE, SSE2, SSE3, SSSE3, SSE4.1 and MMX.
+        form("movaps xmm0,[m]", &[0x0f, 0x28, 0x05], &[], Read),
+        form("movaps [m],xmm0", &[0x0f, 0x29, 0x05], &[], Write),
+        form("movups xmm0,[m]", &[0x0f, 0x10, 0x05], &[], Read),
+        form("movups [m],xmm0", &[0x0f, 0x11, 0x05], &[], Write),
+        form("movsd xmm0,[m]", &[0xf2, 0x0f, 0x10, 0x05], &[], Read),
+        form("movsd [m],xmm0", &[0xf2, 0x0f, 0x11, 0x05], &[], Write),
+        form("movss xmm0,[m]", &[0xf3, 0x0f, 0x10, 0x05], &[], Read),
+        form("movdqa xmm0,[m]", &[0x66, 0x0f, 0x6f, 0x05], &[], Read),
+        form("movdqa [m],xmm0", &[0x66, 0x0f, 0x7f, 0x05], &[], Write),
+        form("movdqu xmm0,[m]", &[0xf3, 0x0f, 0x6f, 0x05], &[], Read),
+        form("addps xmm0,[m]", &[0x0f, 0x58, 0x05], &[], Read),
+        form("addsd xmm0,[m]", &[0xf2, 0x0f, 0x58, 0x05], &[], Read),
+        form("andps xmm0,[m]", &[0x0f, 0x54, 0x05], &[], Read),
+        form("unpcklps xmm0,[m]", &[0x0f, 0x14, 0x05], &[], Read),
+        form("shufps xmm0,[m],imm8", &[0x0f, 0xc6, 0x05], &[0x1b], Read),
+        form("pxor xmm0,[m]", &[0x66, 0x0f, 0xef, 0x05], &[], Read),
+        form("paddb xmm0,[m]", &[0x66, 0x0f, 0xfc, 0x05], &[], Read),
+        form(
+            "pshufb xmm0,[m]",
+            &[0x66, 0x0f, 0x38, 0x00, 0x05],
+            &[],
+            Read,
+        ),
+        form(
+            "palignr xmm0,[m],imm8",
+            &[0x66, 0x0f, 0x3a, 0x0f, 0x05],
+            &[0x04],
+            Read,
+        ),
+        form("ptest xmm0,[m]", &[0x66, 0x0f, 0x38, 0x17, 0x05], &[], Read),
+        form(
+            "pextrb [m],xmm0,imm8",
+            &[0x66, 0x0f, 0x3a, 0x14, 0x05],
+            &[0x01],
+            Write,
+        ),
+        form("clflush [m]", &[0x0f, 0xae, 0x3d], &[], Read),
+        form("movq mm0,[m]", &[0x0f, 0x6f, 0x05], &[], Read),
+        form("movq [m],mm0", &[0x0f, 0x7f, 0x05], &[], Write),
+        form("paddb mm0,[m]", &[0x0f, 0xfc, 0x05], &[], Read),
+        form("movd mm0,[m]", &[0x0f, 0x6e, 0x05], &[], Read),
+        form("movd [m],mm0", &[0x0f, 0x7e, 0x05], &[], Write),
+        form("movq xmm0,[m]", &[0xf3, 0x0f, 0x7e, 0x05], &[], Read),
+        form("movq [m],xmm0", &[0x66, 0x0f, 0xd6, 0x05], &[], Write),
+        form("movhps xmm0,[m]", &[0x0f, 0x16, 0x05], &[], Read),
+        form(
+            "roundsd xmm0,[m],imm8",
+            &[0x66, 0x0f, 0x3a, 0x0b, 0x05],
+            &[0x01],
+            Read,
+        ),
+        form("movddup xmm0,[m]", &[0xf2, 0x0f, 0x12, 0x05], &[], Read),
+        form("lddqu xmm0,[m]", &[0xf2, 0x0f, 0xf0, 0x05], &[], Read),
+        form("ldmxcsr [m]", &[0x0f, 0xae, 0x15], &[], Read),
+        form("stmxcsr [m]", &[0x0f, 0xae, 0x1d], &[], Write),
+        form("fxsave [m]", &[0x0f, 0xae, 0x05], &[], Write),
+        form("cvtsi2ss xmm0,[m]", &[0xf3, 0x0f, 0x2a, 0x05], &[], Read),
+        form("cvtss2si eax,[m]", &[0xf3, 0x0f, 0x2d, 0x05], &[], Read),
+        form("ucomiss xmm0,[m]", &[0x0f, 0x2e, 0x05], &[], Read),
+        form("cmpps xmm0,[m],imm8", &[0x0f, 0xc2, 0x05], &[0x01], Read),
+        form("cvtdq2ps xmm0,[m]", &[0x0f, 0x5b, 0x05], &[], Read),
+    ]
+}
+
+fn form_bytes(form: &Form, prefix: Option<u8>) -> Vec<u8> {
+    let mut code = Vec::new();
+    // The `66` of a form comes first, as the compilers write it; the override goes before everything.
+    code.extend(prefix);
+    code.extend_from_slice(form.code);
+    code.extend_from_slice(&OPERAND_OFFSET.to_le_bytes());
+    code.extend_from_slice(form.tail);
+    code
+}
+
+/// The machine of the table tests: distinct segment bases (all zero with `zero_bases`), a wide FS
+/// limit, and a memory that refuses every access width the machine's adapter refuses.
+fn table_machine(zero_bases: bool) -> (LongModeState, SweepMemory, Cells) {
+    let (mut state, mut memory) = compat_machine();
+    memory.strict_access_widths = true;
+    let base = |prefix: u8| {
+        if zero_bases {
+            0
+        } else {
+            OVERRIDE_BASES
+                .iter()
+                .find(|entry| entry.0 == prefix)
+                .unwrap()
+                .2
+        }
+    };
+    state.es_cache.as_mut().unwrap().base = base(0x26) as u32;
+    state.ss_cache.as_mut().unwrap().base = base(0x36) as u32;
+    state.ds_cache.as_mut().unwrap().base = base(0x3e) as u32;
+    state.fs_cache.as_mut().unwrap().limit = u32::MAX;
+    state.fs_base = base(0x64);
+    state.gs_base = base(0x65);
+    (state, memory, Cells::new())
+}
+
+/// The data accesses the instruction made through its operand: the accesses around the top of the
+/// stack (at SS base + ESP, which the stack forms push to and pop from) are not the operand.
+fn operand_accesses(out: &Out) -> Vec<cpl3_sweep::Access> {
+    let stack = u64::from(out.state.ss_cache.unwrap().base) + ESP;
+    out.memory
+        .accesses
+        .iter()
+        .copied()
+        .filter(|access| {
+            access.origin == AccessOrigin::Explicit
+                && !(stack - 0x100..stack + 0x100).contains(&access.address)
+        })
+        .collect()
+}
+
+#[test]
+fn every_memory_form_takes_each_segment_override_at_the_base_of_that_segment() {
+    for form in memory_forms() {
+        // Without an override: the DS base.
+        let plain = form_bytes(&form, None);
+        let (state, memory, cells) = table_machine(false);
+        let out = run_with(state, memory, &plain, 1, cells, true);
+        assert!(
+            out.retired == 1 || matches!(out.exit, RunExit::Fault(_)),
+            "{}: {:?}",
+            form.name,
+            out.exit
+        );
+        let linear = OVERRIDE_BASES[3].2 + u64::from(OPERAND_OFFSET);
+        let accesses = operand_accesses(&out);
+        assert!(!accesses.is_empty(), "{} without an override", form.name);
+        for access in &accesses {
+            assert!(
+                (linear..linear + 512).contains(&access.address),
+                "{} without an override: {access:?}",
+                form.name
+            );
+        }
+        for &(prefix, segment, base) in &OVERRIDE_BASES {
+            // An override goes before the `66` of a form that has one.
+            let code = form_bytes(&form, Some(prefix));
+            let decoded = decode(&code);
+            let (state, memory, cells) = table_machine(false);
+            let before = state.clone();
+            let out = run_with(state, memory, &code, 1, cells, true);
+            let label = format!("{} with {segment}", form.name);
+            if prefix == 0x2e && form.cs != Use::Read {
+                match form.cs {
+                    Use::Write => {
+                        assert!(decoded.is_err(), "{label}: {decoded:?}");
+                        assert_eq!(out.exit, fault(13, Some(0)), "{label}");
+                    }
+                    _ => {
+                        assert!(
+                            matches!(decoded, Err(DecodeError::Unsupported { .. })),
+                            "{label}: {decoded:?}"
+                        );
+                        assert!(matches!(out.exit, RunExit::Unsupported { .. }), "{label}");
+                    }
+                }
+                assert_eq!(out.retired, 0, "{label}");
+                assert_eq!(out.state, before, "{label}");
+                assert!(operand_accesses(&out).is_empty(), "{label}");
+                continue;
+            }
+            let decoded = decoded.unwrap_or_else(|error| panic!("{label}: {error:?}"));
+            assert_eq!(decoded.length as usize, code.len(), "{label}");
+            assert_eq!(decoded.prefixes.segment, Some(prefix), "{label}");
+            assert!(
+                out.retired == 1 || matches!(out.exit, RunExit::Fault(_)),
+                "{label}: {:?}",
+                out.exit
+            );
+            let accesses = operand_accesses(&out);
+            assert!(!accesses.is_empty(), "{label}");
+            let linear = base + u64::from(OPERAND_OFFSET);
+            for access in &accesses {
+                assert!(
+                    (linear..linear + 512).contains(&access.address),
+                    "{label}: {access:?} is not at {linear:#x}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn every_memory_form_with_a_zero_base_override_equals_the_form_without_it() {
+    for form in memory_forms() {
+        let plain = form_bytes(&form, None);
+        let (state, memory, cells) = table_machine(true);
+        let reference = run_with(state, memory, &plain, 1, cells, true);
+        for &(prefix, segment, _) in &OVERRIDE_BASES {
+            if prefix == 0x2e && form.cs != Use::Read {
+                continue;
+            }
+            let code = form_bytes(&form, Some(prefix));
+            let (state, memory, cells) = table_machine(true);
+            let mut out = run_with(state, memory, &code, 1, cells, true);
+            let label = format!("{} with {segment}", form.name);
+            // A transfer lands at the same target; every other form is one byte further.
+            let mut expected = reference.state.clone();
+            if reference.state.rip == RIP + plain.len() as u64 {
+                expected.rip += 1;
+            }
+            assert_eq!(out.state, expected, "{label}");
+            out.state.rip = reference.state.rip;
+            assert_eq!(out.state, reference.state, "{label}");
+            assert_eq!(out.exit, reference.exit, "{label}");
+            assert_eq!(out.retired, reference.retired, "{label}");
+            // The return address a CALL pushes is the address of the next instruction, which the
+            // override moves by one byte: the stack stores are not compared.
+            let stack = |memory: &SweepMemory| {
+                memory
+                    .writes
+                    .iter()
+                    .filter(|(address, _)| !(ESP - 0x100..ESP + 0x100).contains(address))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(stack(&out.memory), stack(&reference.memory), "{label}");
+            // The CPL3 entry reads the destination of a few read-modify-write forms with write
+            // intent, and only without an override (ISSUE-810): the kind of the read is not compared.
+            let kinds = |memory: &SweepMemory| {
+                memory
+                    .accesses
+                    .iter()
+                    .map(|access| {
+                        let mut access = *access;
+                        if access.kind == cpl3_sweep::DataAccess::ReadForWrite {
+                            access.kind = cpl3_sweep::DataAccess::Read;
+                        }
+                        access
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(kinds(&out.memory), kinds(&reference.memory), "{label}");
+            // FDS is the selector of the segment the operand is read through.
+            let mut fp = out.cells.fp.borrow().clone();
+            if fp.x87.data_selector != reference.cells.fp.borrow().x87.data_selector {
+                let selector = match prefix {
+                    0x2e => 0x23,
+                    0x64 => 0x53,
+                    _ => 0x2b,
+                };
+                assert_eq!(fp.x87.data_selector, Some(selector), "{label}");
+                fp.x87.data_selector = reference.cells.fp.borrow().x87.data_selector;
+            }
+            assert_eq!(fp, *reference.cells.fp.borrow(), "{label}");
+        }
+    }
+}
+
+#[test]
+fn every_segment_override_is_ignored_by_the_forms_without_a_memory_operand() {
+    // Jcc (taken and not), the near transfers, RET, the register forms and the stack forms: the
+    // override (a branch hint on Jcc) selects nothing.
+    let forms: &[&[u8]] = &[
+        &[0x74, 0x05],                // je +5
+        &[0x75, 0x05],                // jne +5
+        &[0x0f, 0x84, 0x05, 0, 0, 0], // je rel32
+        &[0x0f, 0x85, 0x05, 0, 0, 0], // jne rel32
+        &[0xe8, 0x05, 0, 0, 0],       // call rel32
+        &[0xe9, 0x05, 0, 0, 0],       // jmp rel32
+        &[0xeb, 0x05],                // jmp rel8
+        &[0xe3, 0x05],                // jecxz
+        &[0xe2, 0x05],                // loop
+        &[0xc3],                      // ret
+        &[0xc2, 0x04, 0],             // ret 4
+        &[0x90],                      // nop
+        &[0x8b, 0xc1],                // mov eax,ecx
+        &[0x03, 0xc1],                // add eax,ecx
+        &[0x41],                      // inc ecx
+        &[0x49],                      // dec ecx
+        &[0x50],                      // push eax
+        &[0x58],                      // pop eax
+        &[0x60],                      // pushad
+        &[0x61],                      // popad
+        &[0x68, 1, 0, 0, 0],          // push imm32
+        &[0x6a, 0x01],                // push imm8
+        &[0x9c],                      // pushfd
+        &[0x9d],                      // popfd
+        &[0xc9],                      // leave
+        &[0x9b],                      // fwait
+        &[0xff, 0xd0],                // call eax
+        &[0xff, 0xe0],                // jmp eax
+        &[0xff, 0xf0],                // push eax
+        &[0xff, 0xc0],                // inc eax
+        &[0x8f, 0xc0],                // pop eax (8F /0 register form)
+        &[0x8c, 0xd8],                // mov eax,ds
+        &[0x0f, 0x28, 0xc1],          // movaps xmm0,xmm1
+        &[0x66, 0x0f, 0xef, 0xc1],    // pxor xmm0,xmm1
+        &[0x0f, 0xfc, 0xc1],          // paddb mm0,mm1
+        &[0xd9, 0xe8],                // fld1
+        &[0xdf, 0xc0],                // ffreep st0
+        &[0xcd, 0x2e],                // int 0x2e (the sweep's gate)
+        &[0xfc],                      // cld
+        &[0xaa],                      // stos
+        &[0x0f, 0x1f, 0x00],          // multi-byte nop (no access)
+        &[0x8d, 0x41, 0x04],          // lea eax,[ecx+4]
+    ];
+    for code in forms {
+        for case in 0..2 {
+            // `case` 1 makes ECX zero, so that JECXZ and LOOP differ in direction.
+            let setup = || {
+                let (mut state, memory, cells) = table_machine(false);
+                state.gpr[Register::Rax as usize] = RIP + 0x80;
+                if case == 1 {
+                    state.gpr[Register::Rcx as usize] = 0;
+                }
+                state.gpr[Register::Rdi as usize] = DATA;
+                // A real gate for `int 0x2e` is not needed: the vector is either delivered or not.
+                (state, memory, cells)
+            };
+            let (state, memory, cells) = setup();
+            let reference = run_with(state, memory, code, 1, cells, true);
+            for &(prefix, segment, _) in &OVERRIDE_BASES {
+                let mut prefixed = vec![prefix];
+                prefixed.extend_from_slice(code);
+                let (state, memory, cells) = setup();
+                let mut out = run_with(state, memory, &prefixed, 1, cells, true);
+                let label = format!("{code:02x?} with {segment}, case {case}");
+                assert_eq!(out.exit, reference.exit, "{label}");
+                assert_eq!(out.retired, reference.retired, "{label}");
+                if matches!(
+                    reference.exit,
+                    RunExit::Fault(_) | RunExit::Unsupported { .. }
+                ) {
+                    continue;
+                }
+                // A relative transfer lands one byte further (the override is part of the
+                // instruction); the absolute ones land where they did.
+                let delta = out.state.rip.wrapping_sub(reference.state.rip);
+                assert!(delta <= 1, "{label}: {delta}");
+                out.state.rip = reference.state.rip;
+                if code[0] == 0xe8 || code[0] == 0xcd || code[0] == 0xff && code[1] == 0xd0 {
+                    // CALL and INT push the address after themselves.
+                    assert_eq!(out.state.gpr, reference.state.gpr, "{label}");
+                    continue;
+                }
+                assert_eq!(out.state.gpr, reference.state.gpr, "{label}");
+                assert_eq!(out.state.rflags, reference.state.rflags, "{label}");
+                assert_eq!(out.memory.writes, reference.memory.writes, "{label}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_repeated_or_conflicting_override_leaves_the_last_one_in_force() {
+    let operand = |prefixes: &[u8]| {
+        let mut code = prefixes.to_vec();
+        code.extend_from_slice(&[0x8b, 0x05]);
+        code.extend_from_slice(&OPERAND_OFFSET.to_le_bytes());
+        let (state, memory, cells) = table_machine(false);
+        let out = run_with(state, memory, &code, 1, cells, true);
+        assert_eq!(out.retired, 1, "{prefixes:02x?}: {:?}", out.exit);
+        assert_eq!(decode(&code).unwrap().length as usize, code.len());
+        operand_accesses(&out)[0].address - u64::from(OPERAND_OFFSET)
+    };
+    let base = |prefix: u8| {
+        OVERRIDE_BASES
+            .iter()
+            .find(|entry| entry.0 == prefix)
+            .unwrap()
+            .2
+    };
+    assert_eq!(operand(&[0x64, 0x3e]), base(0x3e));
+    assert_eq!(operand(&[0x3e, 0x64]), base(0x64));
+    assert_eq!(operand(&[0x64, 0x64]), base(0x64));
+    assert_eq!(operand(&[0x2e, 0x26, 0x65]), base(0x65));
+    assert_eq!(operand(&[0x65, 0x2e]), 0);
+    assert_eq!(operand(&[0x26, 0x36, 0x26]), base(0x26));
+    // With a `66` between them, and a byte-wide form with the prefixes repeated.
+    assert_eq!(operand(&[0x64, 0x66, 0x65]), base(0x65));
+    // Thirteen override bytes, the opcode, ModR/M and disp32 make an instruction of 19 bytes: longer
+    // than 15, #GP(0) (the exact 15-byte boundary is in `the_fifteen_byte_limit_holds_...`).
+    let mut long = vec![0x64; 13];
+    long.extend_from_slice(&[0x8b, 0x05]);
+    long.extend_from_slice(&OPERAND_OFFSET.to_le_bytes());
+    let (state, memory, cells) = table_machine(false);
+    let out = run_with(state, memory, &long, 1, cells, true);
+    assert_eq!(out.exit, fault(13, Some(0)));
+}
+
+#[test]
+fn a_string_source_and_xlat_take_every_override_and_stos_and_scas_ignore_it() {
+    for &(prefix, segment, base) in &OVERRIDE_BASES {
+        // LODSB reads AL from `override:[ESI]`; XLAT reads `override:[EBX + AL]`.
+        for (code, label) in [(&[prefix, 0xac][..], "lodsb"), (&[prefix, 0xd7], "xlat")] {
+            let (mut state, memory, cells) = table_machine(false);
+            state.gpr[Register::Rsi as usize] = u64::from(OPERAND_OFFSET);
+            state.gpr[Register::Rbx as usize] = u64::from(OPERAND_OFFSET);
+            state.gpr[Register::Rax as usize] = 0;
+            let out = run_with(state, memory, code, 1, cells, true);
+            let label = format!("{label} with {segment}");
+            assert_eq!(out.retired, 1, "{label}: {:?}", out.exit);
+            let accesses = operand_accesses(&out);
+            assert_eq!(accesses.len(), 1, "{label}");
+            assert_eq!(
+                accesses[0].address,
+                base + u64::from(OPERAND_OFFSET),
+                "{label}"
+            );
+        }
+        // SCASB and STOSB use ES:[EDI] whatever the override says.
+        for code in [&[prefix, 0xae][..], &[prefix, 0xaa]] {
+            let (mut state, memory, cells) = table_machine(false);
+            state.gpr[Register::Rdi as usize] = u64::from(OPERAND_OFFSET);
+            let out = run_with(state, memory, code, 1, cells, true);
+            let label = format!("{code:02x?} with {segment}");
+            assert_eq!(out.retired, 1, "{label}: {:?}", out.exit);
+            let accesses = operand_accesses(&out);
+            assert_eq!(accesses.len(), 1, "{label}");
+            assert_eq!(
+                accesses[0].address,
+                OVERRIDE_BASES[0].2 + u64::from(OPERAND_OFFSET),
+                "{label}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_call_through_a_cs_override_is_the_stop_of_the_windows_run() {
+    // `2E FF 15 disp32` (rpcrt4 at 0x754961b8, the Installing 42 % stop of the S8-24 run): CALL
+    // through CS:[disp32] pushes the address after its seven bytes and jumps to the stored target.
+    let (state, mut memory) = compat_machine();
+    let target = (RIP + 0x200) as u32;
+    memory.put(DATA, &target.to_le_bytes());
+    let mut code = vec![0x2e, 0xff, 0x15];
+    code.extend_from_slice(&(DATA as u32).to_le_bytes());
+    let out = run(state, memory, &code, 1);
+    assert_eq!(out.retired, 1, "{:?}", out.exit);
+    assert_eq!(code.len(), 7);
+    assert_eq!(out.state.rip, u64::from(target));
+    assert_eq!(dword(&out, ESP - 4), (RIP + 7) as u32);
+    assert_eq!(reg(&out, Register::Rsp), ESP - 4);
+    // The same call with the next instruction `call eax` (the MSVC sequence of the stop).
+    let (mut state, mut memory) = compat_machine();
+    memory.put(DATA, &target.to_le_bytes());
+    memory.put(u64::from(target), &[0x90]);
+    state.gpr[Register::Rax as usize] = 0;
+    let mut sequence = code.clone();
+    sequence.extend_from_slice(&[0x8b, 0x45, 0x08, 0xff, 0xd0]);
+    let out = run(state, memory, &sequence, 1);
+    assert_eq!(out.state.rip, u64::from(target));
+}
+
+#[test]
+fn a_cs_override_on_a_read_checks_the_readable_bit_and_the_limit_of_the_code_segment() {
+    let mut code = vec![0x2e, 0x8b, 0x05];
+    code.extend_from_slice(&(DATA as u32).to_le_bytes());
+    // An execute-only code segment is not readable as data: #GP(0), nothing changed.
+    let (mut state, memory) = compat_machine();
+    state.cs_cache.as_mut().unwrap().access = 0xf8;
+    let before = state.clone();
+    let out = run(state, memory, &code, 1);
+    assert_eq!(out.exit, fault(13, Some(0)));
+    assert_eq!(out.retired, 0);
+    assert_eq!(out.state, before);
+    // A readable one reads at base 0 up to the top of the 4 GiB limit.
+    let (state, mut memory) = compat_machine();
+    memory.put(DATA, &0x1234_5678u32.to_le_bytes());
+    let out = run(state, memory, &code, 1);
+    assert_eq!(reg(&out, Register::Rax), 0x1234_5678);
+    // A page fault on the operand leaves the state alone and names the linear address.
+    let (state, mut memory) = compat_machine();
+    memory.absent(0x0040_0000_0000 >> 8);
+    let page = 0x0070_0000u64;
+    memory.absent(page);
+    let mut code = vec![0x2e, 0x8b, 0x05];
+    code.extend_from_slice(&(page as u32 + 8).to_le_bytes());
+    let before = state.clone();
+    let out = run(state, memory, &code, 1);
+    assert_eq!(
+        out.exit,
+        RunExit::Fault(ArchitecturalFault {
+            vector: 14,
+            error_code: Some(0b100),
+            linear_address: Some(page + 8),
+        })
+    );
+    assert_eq!(out.state, before);
+}
+
+#[test]
+fn an_override_beyond_the_segment_limit_is_gp0_and_ss_for_the_stack_segment() {
+    for &(prefix, segment, _) in &OVERRIDE_BASES {
+        if prefix == 0x2e {
+            continue;
+        }
+        let mut code = vec![prefix, 0x8b, 0x05];
+        code.extend_from_slice(&OPERAND_OFFSET.to_le_bytes());
+        let (mut state, memory, cells) = table_machine(false);
+        match prefix {
+            0x26 => state.es_cache.as_mut().unwrap().limit = OPERAND_OFFSET - 1,
+            0x36 => state.ss_cache.as_mut().unwrap().limit = OPERAND_OFFSET - 1,
+            0x3e => state.ds_cache.as_mut().unwrap().limit = OPERAND_OFFSET - 1,
+            0x64 => state.fs_cache.as_mut().unwrap().limit = OPERAND_OFFSET - 1,
+            _ => state.gs_cache.as_mut().unwrap().limit = OPERAND_OFFSET - 1,
+        }
+        let before = state.clone();
+        let out = run_with(state, memory, &code, 1, cells, true);
+        let vector = if prefix == 0x36 { 12 } else { 13 };
+        assert_eq!(out.exit, fault(vector, Some(0)), "{segment}");
+        assert_eq!(out.state, before, "{segment}");
+        assert!(operand_accesses(&out).is_empty(), "{segment}");
+        // The last byte inside the limit reads; the dword that crosses it faults.
+        let mut crossing = vec![prefix, 0x8b, 0x05];
+        crossing.extend_from_slice(&(OPERAND_OFFSET - 3).to_le_bytes());
+        let (mut state, memory, cells) = table_machine(false);
+        match prefix {
+            0x26 => state.es_cache.as_mut().unwrap().limit = OPERAND_OFFSET - 1,
+            0x36 => state.ss_cache.as_mut().unwrap().limit = OPERAND_OFFSET - 1,
+            0x3e => state.ds_cache.as_mut().unwrap().limit = OPERAND_OFFSET - 1,
+            0x64 => state.fs_cache.as_mut().unwrap().limit = OPERAND_OFFSET - 1,
+            _ => state.gs_cache.as_mut().unwrap().limit = OPERAND_OFFSET - 1,
+        }
+        let out = run_with(state, memory, &crossing, 1, cells, true);
+        assert_eq!(out.exit, fault(vector, Some(0)), "{segment} crossing");
+    }
+}
+
+#[test]
+fn a_page_fault_through_an_override_names_the_linear_address_and_changes_nothing() {
+    for &(prefix, segment, base) in &OVERRIDE_BASES {
+        for store in [false, true] {
+            let mut code = vec![prefix, if store { 0x89 } else { 0x8b }, 0x05];
+            code.extend_from_slice(&OPERAND_OFFSET.to_le_bytes());
+            let (state, mut memory, cells) = table_machine(false);
+            let linear = base + u64::from(OPERAND_OFFSET);
+            memory.absent(linear);
+            let before = state.clone();
+            let out = run_with(state, memory, &code, 1, cells, true);
+            let label = format!("{segment} store={store}");
+            if prefix == 0x2e && store {
+                assert_eq!(out.exit, fault(13, Some(0)), "{label}");
+            } else {
+                assert_eq!(
+                    out.exit,
+                    RunExit::Fault(ArchitecturalFault {
+                        vector: 14,
+                        error_code: Some(0b100 | u32::from(store) << 1),
+                        linear_address: Some(linear),
+                    }),
+                    "{label}"
+                );
+            }
+            assert_eq!(out.state, before, "{label}");
+            assert_eq!(out.retired, 0, "{label}");
+        }
+    }
+}
+
+#[test]
+fn the_mmx_conversions_run_in_32_bit_code_and_put_the_x87_unit_in_mmx_state() {
+    // CVTTPS2PI mm0, xmm1 on 1.5f and -2.5f: truncated to 1 and -2; the unit is in MMX state
+    // afterwards (TOP 0, valid tags, bits 79:64 of the destination all ones).
+    let (state, memory) = compat_machine();
+    let mut cells = Cells::new();
+    let mut xmm1 = [0u8; 16];
+    xmm1[..4].copy_from_slice(&1.5f32.to_le_bytes());
+    xmm1[4..8].copy_from_slice(&(-2.5f32).to_le_bytes());
+    cells.fp.borrow_mut().sse.xmm[1] = xmm1;
+    let out = run_with(state, memory, &[0x0f, 0x2c, 0xc1], 1, cells, true);
+    assert_eq!(out.retired, 1, "{:?}", out.exit);
+    let fp = out.cells.fp.borrow();
+    assert_eq!(
+        fp.x87.registers[0][..8],
+        0xffff_fffe_0000_0001u64.to_le_bytes()
+    );
+    assert_eq!(fp.x87.registers[0][8..], [0xff, 0xff]);
+    assert_eq!(fp.x87.tag_word, 0);
+    drop(fp);
+    // CVTPI2PS xmm0, [CS:m64] (`2E 0F 2A 05 disp32`): two int32 to two binary32, high half kept.
+    let (state, mut memory) = compat_machine();
+    let mut operand = 7i32.to_le_bytes().to_vec();
+    operand.extend_from_slice(&(-3i32).to_le_bytes());
+    memory.put(DATA, &operand);
+    let mut code = vec![0x2e, 0x0f, 0x2a, 0x05];
+    code.extend_from_slice(&(DATA as u32).to_le_bytes());
+    let out = run(state, memory, &code, 1);
+    assert_eq!(out.retired, 1, "{:?}", out.exit);
+    let xmm0 = out.cells.fp.borrow().sse.xmm[0];
+    assert_eq!(xmm0[..4], 7.0f32.to_le_bytes());
+    assert_eq!(xmm0[4..8], (-3.0f32).to_le_bytes());
+}
+
+#[test]
+fn string_and_immediate_port_io_follow_the_iopl_and_the_tss_permission_map() {
+    // INSB/INSW/INSD, OUTSB/OUTSW/OUTSD (`6C`..`6F`) and `IN eAX, imm8` / `OUT imm8, eAX` (`E5`,
+    // `E7`), alone and with REP, an override and `66`. The port is DX (the string forms) or the
+    // immediate; the bitmap of the machine allows 0x60..0x64 and 0x3f8..0x400 only.
+    let forms: [(u8, bool); 6] = [
+        (0x6c, false),
+        (0x6d, false),
+        (0x6e, false),
+        (0x6f, false),
+        (0xe5, true),
+        (0xe7, true),
+    ];
+    for (opcode, immediate) in forms {
+        for prefixes in [&[][..], &[0xf3], &[0x64], &[0x66], &[0xf2, 0x2e]] {
+            let mut code = prefixes.to_vec();
+            code.push(opcode);
+            if immediate {
+                code.push(0x70);
+            }
+            let setup = |port: u16, iopl: u64, tr: bool| {
+                let (mut state, memory) = compat_machine();
+                state.gpr[Register::Rdx as usize] = u64::from(port);
+                state.gpr[Register::Rcx as usize] = 4;
+                state.rflags = (state.rflags & !(3 << 12)) | iopl << 12;
+                if !tr {
+                    state.tr = None;
+                }
+                (state, memory)
+            };
+            let label = format!("{code:02x?}");
+            // Closed map at IOPL 0 (port 0x70 for the immediate forms, 0x2f8 through DX): #GP(0),
+            // nothing changed.
+            let (state, memory) = setup(0x2f8, 0, true);
+            let before = state.clone();
+            let out = run(state, memory, &code, 1);
+            assert_eq!(out.exit, fault(13, Some(0)), "{label}");
+            assert_eq!(out.retired, 0, "{label}");
+            assert_eq!(out.state, before, "{label}");
+            // An open port (DX = 0x3f8; the immediate forms use 0x60 below), IOPL 3, no TR: the
+            // access has no port behind it, a refusal and not a fault.
+            let mut open = code.clone();
+            if immediate {
+                *open.last_mut().unwrap() = 0x60;
+            }
+            let (state, memory) = setup(0x3f8, 0, true);
+            let out = run(state, memory, &open, 1);
+            assert_eq!(
+                out.exit,
+                RunExit::Unsupported { opcode },
+                "{label} open map"
+            );
+            let (state, memory) = setup(0x2f8, 3, true);
+            let out = run(state, memory, &code, 1);
+            assert_eq!(out.exit, RunExit::Unsupported { opcode }, "{label} IOPL 3");
+            let (state, memory) = setup(0x2f8, 0, false);
+            let out = run(state, memory, &code, 1);
+            assert_eq!(out.exit, RunExit::Unsupported { opcode }, "{label} no TR");
+        }
+    }
+    // REP INS with ECX = 0 does nothing and needs no permission.
+    let (mut state, memory) = compat_machine();
+    state.gpr[Register::Rcx as usize] = 0;
+    state.gpr[Register::Rdx as usize] = 0x2f8;
+    let out = run(state, memory, &[0xf3, 0x6c], 1);
+    assert_eq!(out.retired, 1, "{:?}", out.exit);
+    // LOCK is #UD on the hardware: refused.
+    let (state, memory) = compat_machine();
+    let out = run(state, memory, &[0xf0, 0x6c], 1);
+    assert!(
+        matches!(out.exit, RunExit::Unsupported { .. }),
+        "{:?}",
+        out.exit
+    );
+}
+
+#[test]
+fn base_plus_offset_wraps_modulo_2_pow_32_and_a_crossing_operand_stops_the_run() {
+    // FS base 0xF000_0000, offset 0x2000_0000: the linear address is 0x1000_0000.
+    let mut code = vec![0x64, 0x8b, 0x05];
+    code.extend_from_slice(&0x2000_0000u32.to_le_bytes());
+    let (mut state, mut memory) = compat_machine();
+    state.fs_base = 0xf000_0000;
+    state.fs_cache.as_mut().unwrap().limit = u32::MAX;
+    memory.map(0x1000_0000, true, true);
+    memory.put(0x1000_0000, &0xcafe_f00du32.to_le_bytes());
+    let out = run(state, memory, &code, 1);
+    assert_eq!(out.retired, 1, "{:?}", out.exit);
+    assert_eq!(reg(&out, Register::Rax), 0xcafe_f00d);
+    // An operand whose first byte is at 0xFFFF_FFFE after the wrap crosses the top of the 4 GiB
+    // space: what the processor does there is not known, so the run stops, nothing changed.
+    let mut code = vec![0x64, 0x8b, 0x05];
+    code.extend_from_slice(&0x0fff_fffeu32.to_le_bytes());
+    let (mut state, memory) = compat_machine();
+    state.fs_base = 0xf000_0000;
+    state.fs_cache.as_mut().unwrap().limit = u32::MAX;
+    let before = state.clone();
+    let out = run(state, memory, &code, 1);
+    assert_eq!(out.retired, 0, "{:?}", out.exit);
+    assert!(
+        !matches!(out.exit, RunExit::InstructionBudgetExhausted),
+        "{:?}",
+        out.exit
+    );
+    assert_eq!(out.state, before);
+}
+
+#[test]
+fn the_fifteen_byte_limit_holds_for_the_entry_decoder_and_the_shared_one() {
+    // Nine override bytes plus six bytes of the form fit in fifteen; ten do not (#GP(0)).
+    // `FF 15 disp32` is the entry decoder's CALL [m], `8B 05 disp32` is the shared decoder's MOV.
+    for (form, name) in [
+        (&[0xff, 0x15][..], "call [m]"),
+        (&[0x8b, 0x05][..], "mov eax,[m]"),
+    ] {
+        let build = |overrides: usize| {
+            let mut code = vec![0x3e; overrides];
+            code.extend_from_slice(form);
+            code.extend_from_slice(&(DATA as u32).to_le_bytes());
+            code
+        };
+        let (state, mut memory) = compat_machine();
+        memory.put(DATA, &((RIP + 0x100) as u32).to_le_bytes());
+        let fit = build(9);
+        assert_eq!(fit.len(), 15);
+        let out = run(state, memory, &fit, 1);
+        assert_eq!(out.retired, 1, "{name}: {:?}", out.exit);
+        let (state, mut memory) = compat_machine();
+        memory.put(DATA, &((RIP + 0x100) as u32).to_le_bytes());
+        let long = build(10);
+        let out = run(state, memory, &long, 1);
+        assert_eq!(out.exit, fault(13, Some(0)), "{name}");
+        assert_eq!(out.retired, 0, "{name}");
+    }
 }

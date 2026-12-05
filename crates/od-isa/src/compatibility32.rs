@@ -22,7 +22,7 @@ use crate::execute::{
 };
 use crate::long_decode::{
     AddressBase, ArithmeticKind, ConditionCode, DecodeError, Fetch, FlagEffects, Instruction,
-    MemoryOperand, MemorySegment, Opcode, OpcodeMap, Operand, Operation, Prefixes,
+    MemoryOperand, MemorySegment, ModrmAccess, Opcode, OpcodeMap, Operand, Operation, Prefixes,
 };
 use crate::memory::{
     AccessContext, AccessOrigin, ArchitecturalFault, GuestMemory, InstructionMode, MemoryError,
@@ -114,7 +114,21 @@ const fn data_shape_modeled(access: u8) -> bool {
 fn window(state: &LongModeState, segment: Segment) -> Option<Window> {
     let null = |selector: u16, unusable: bool| unusable || selector & 0xfffc == 0;
     match segment {
-        Segment::Cs => None,
+        // The code segment is readable through an override when its R bit is set (SDM Vol. 3
+        // §3.4.5.1: a code segment is read as data only if readable); a write through it is #GP(0),
+        // which the decoder gives (`Operation::modrm_access`), so the window is a read window. An
+        // execute-only segment faults on every access (`Window::Null`).
+        Segment::Cs => {
+            let cache = state.cs_cache?;
+            Some(if cache.access & 2 != 0 {
+                Window::Ready {
+                    base: u32::try_from(cache.base).ok()?,
+                    limit: cache.limit,
+                }
+            } else {
+                Window::Null
+            })
+        }
         Segment::Ds => {
             if null(state.ds_selector, state.ds_unusable) {
                 return Some(Window::Null);
@@ -192,8 +206,7 @@ pub(crate) fn segment_base(state: &LongModeState, segment: Segment) -> u64 {
 /// A segment the model does not hold never reaches this function: `segments_needed` lists the
 /// segments of every memory operand of an instruction (the enumeration is exhaustive over
 /// `Operation`) and `pre_step` refuses the instruction before it runs. The error type has no room
-/// for a refusal, so the arm for it is #GP(0), which only the code segment (a write or read
-/// through CS) legitimately takes; `operand_range` stops the run instead.
+/// for a refusal, so the arm for it is #GP(0); `operand_range` stops the run instead.
 pub(crate) fn operand_start(
     state: &LongModeState,
     segment: Segment,
@@ -219,10 +232,6 @@ pub(crate) fn operand_range(
     let (base, limit) = match window(state, segment) {
         Some(Window::Ready { base, limit }) => (base, limit),
         Some(Window::Null) => return Err(MemoryError::Architectural(segment.fault())),
-        // Reading or writing through CS is #GP(0) (the code segment is not a data segment).
-        None if segment == Segment::Cs => {
-            return Err(MemoryError::Architectural(segment.fault()));
-        }
         None => {
             return Err(MemoryError::Backend(format!(
                 "compatibility mode: the {segment:?} segment is not modeled (its cached descriptor is \
@@ -289,10 +298,10 @@ fn segments_needed(instruction: &Instruction) -> u8 {
         Operation::Compat32(operation) => operation.segments(),
         Operation::FarJump(FarJumpTarget::Memory { operand, .. }) => operand_segment_bit(operand),
         Operation::FarJump(FarJumpTarget::Direct { .. }) => 0,
-        operation => {
+        mut operation => {
             let mut needed = 0;
             operation.for_each_modrm_memory_operand(&mut |operand| {
-                needed |= operand_segment_bit(operand);
+                needed |= operand_segment_bit(*operand);
             });
             needed
         }
@@ -359,6 +368,15 @@ pub enum CompatOperation {
     },
     /// `D7`: XLAT.
     Xlat { source: Segment },
+    /// `6C`..`6F` (INS/OUTS) and `E5`/`E7` (IN/OUT eAX, imm8): port I/O of `width` bytes. The port
+    /// is `immediate`, or DX for the string forms. It has no port behind it: the step either
+    /// raises #GP(0) (CPL above IOPL and the TSS permission bit map denies the port) or stops.
+    PortIo {
+        opcode: u8,
+        immediate: Option<u8>,
+        width: u8,
+        repeated: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -447,6 +465,7 @@ impl CompatOperation {
                 source_bit | es
             }
             Self::Xlat { source } => source.bit(),
+            Self::PortIo { .. } => 0,
         }
     }
 
@@ -778,10 +797,10 @@ fn decode_view(
             }
             // The 16-bit address size is not modeled.
             0x67 => return Err(unsupported(primary(byte), count + 1)),
+            // Repeated or conflicting overrides: the last one selects the segment (SDM Vol. 2A
+            // §2.1.1, group 2); every override byte is taken out of the stream.
             0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 => {
-                if prefixes.segment.replace(byte).is_some() {
-                    return Err(unsupported(primary(byte), count + 1));
-                }
+                prefixes.segment = Some(byte);
                 removed[removed_len] = rip.wrapping_add(u64::from(count));
                 removed_len += 1;
             }
@@ -805,8 +824,10 @@ fn decode_view(
             context,
         }
     }
-    let bare =
-        prefixes.group1.is_none() && prefixes.segment.is_none() && !prefixes.operand_override;
+    // The forms without a memory operand of their own take no group 1 prefix and no operand-size
+    // prefix; a segment override on them is ignored by the processor (SDM Vol. 2A §2.1.1: the
+    // branch hints `2E`/`3E` on Jcc, and the other overrides, which have no operand to select).
+    let plain = prefixes.group1.is_none() && !prefixes.operand_override;
     let segment = prefixes
         .segment
         .and_then(MemorySegment::compat32_override)
@@ -822,7 +843,7 @@ fn decode_view(
     match byte {
         // INC/DEC r16/r32.
         0x40..=0x4f => {
-            if prefixes.group1.is_some() || prefixes.segment.is_some() {
+            if prefixes.group1.is_some() {
                 return Err(unsupported(opcode, after_opcode));
             }
             let size = if prefixes.operand_override {
@@ -849,7 +870,7 @@ fn decode_view(
                 },
             })
         }
-        0x50..=0x5f if bare => {
+        0x50..=0x5f if plain => {
             let register = Register::from_encoding(byte & 7).expect("three-bit register");
             let operation = if byte < 0x58 {
                 CompatOperation::PushRegister(register)
@@ -858,7 +879,7 @@ fn decode_view(
             };
             Ok(compat(operation, after_opcode))
         }
-        0x60 | 0x61 if bare => {
+        0x60 | 0x61 if plain => {
             let operation = if byte == 0x60 {
                 CompatOperation::Pushad
             } else {
@@ -866,7 +887,7 @@ fn decode_view(
             };
             Ok(compat(operation, after_opcode))
         }
-        0x68 | 0x6a if bare => {
+        0x68 | 0x6a if plain => {
             let mut fetch = own(&mut *view, rip, after_opcode, context);
             let value = if byte == 0x68 {
                 fetch.immediate(OperandSize::Dword)? as u32
@@ -883,15 +904,49 @@ fn decode_view(
             }
             let operation = match fetch.rm_operand(modrm, prefixes, OperandSize::Dword)? {
                 Operand::Memory(mut operand) => {
+                    // A write through the code segment is #GP(0) (SDM Vol. 3 §5.3.1).
+                    if segment == MemorySegment::Compat32Cs {
+                        return Err(general_protection().into());
+                    }
                     operand.segment = segment;
                     CompatOperation::PopMemory(operand)
                 }
-                Operand::Register(view) if prefixes.segment.is_none() => {
-                    CompatOperation::PopRegister(view.register())
-                }
+                Operand::Register(view) => CompatOperation::PopRegister(view.register()),
                 _ => return Err(unsupported(opcode, fetch.length)),
             };
             Ok(compat(operation, fetch.length))
+        }
+        // INSB/INSW/INSD, OUTSB/OUTSW/OUTSD and `IN eAX, imm8` / `OUT imm8, eAX` (the shared decoder
+        // holds only the byte forms of the immediate pair): port I/O, decided by the step with the
+        // RFLAGS and the TSS in view, like the other IN/OUT forms (ISSUE-810). LOCK is #UD.
+        0x6c..=0x6f | 0xe5 | 0xe7 => {
+            if prefixes.group1 == Some(0xf0) {
+                return Err(unsupported(opcode, after_opcode));
+            }
+            let immediate_form = matches!(byte, 0xe5 | 0xe7);
+            let width = match byte {
+                0x6c | 0x6e => 1,
+                _ if prefixes.operand_override => 2,
+                _ => 4,
+            };
+            let mut length = after_opcode;
+            let immediate = if immediate_form {
+                let mut fetch = own(&mut *view, rip, after_opcode, context);
+                let port = fetch.byte()?;
+                length = fetch.length;
+                Some(port)
+            } else {
+                None
+            };
+            Ok(compat(
+                CompatOperation::PortIo {
+                    opcode: byte,
+                    immediate,
+                    width,
+                    repeated: !immediate_form && prefixes.group1.is_some(),
+                },
+                length,
+            ))
         }
         // MOV r/m, Sreg: the shared executor stores the visible selector. A register destination is
         // 32 bits (zero-extended) or, with `66`, 16 bits; a memory destination is always 16 bits;
@@ -916,15 +971,14 @@ fn decode_view(
             };
             let dst = match fetch.rm_operand(modrm, prefixes, size)? {
                 Operand::Memory(mut operand) => {
-                    // A CS override would store through the code segment, which is not modeled.
+                    // A write through the code segment is #GP(0) (SDM Vol. 3 §5.3.1).
                     if segment == MemorySegment::Compat32Cs {
-                        return Err(unsupported(opcode, fetch.length));
+                        return Err(general_protection().into());
                     }
                     operand.segment = segment;
                     Operand::Memory(operand)
                 }
-                register if prefixes.segment.is_none() => register,
-                _ => return Err(unsupported(opcode, fetch.length)),
+                register => register,
             };
             Ok(Instruction {
                 length: fetch.length,
@@ -942,7 +996,7 @@ fn decode_view(
         // FWAIT is one byte: the shared decoder would read `9B D9 30` / `9B DD 30` as the one-instruction
         // spellings of FSTENV and FSAVE at `[RAX]`, a narrow 64-bit form that has no 32-bit meaning here.
         // The instruction after the `9B` is decoded by its own (general) decode.
-        0x9b if bare => Ok(Instruction {
+        0x9b if plain => Ok(Instruction {
             length: after_opcode,
             opcode,
             prefixes,
@@ -950,7 +1004,7 @@ fn decode_view(
             address_size: OperandSize::Dword,
             operation: Operation::Fwait,
         }),
-        0x9c | 0x9d if bare => {
+        0x9c | 0x9d if plain => {
             let operation = if byte == 0x9c {
                 CompatOperation::Pushfd
             } else {
@@ -958,7 +1012,7 @@ fn decode_view(
             };
             Ok(compat(operation, after_opcode))
         }
-        0xc8 if bare => {
+        0xc8 if plain => {
             let mut fetch = own(&mut *view, rip, after_opcode, context);
             let size = fetch.immediate(OperandSize::Word)? as u16;
             // Only nesting level 0 is modeled.
@@ -967,11 +1021,10 @@ fn decode_view(
             }
             Ok(compat(CompatOperation::Enter { size }, fetch.length))
         }
-        0xc9 if bare => Ok(compat(CompatOperation::Leave, after_opcode)),
+        0xc9 if plain => Ok(compat(CompatOperation::Leave, after_opcode)),
         // `F3 C3` is the REP RET spelling, which the processor executes as RET.
         0xc2 | 0xc3
-            if prefixes.segment.is_none()
-                && !prefixes.operand_override
+            if !prefixes.operand_override
                 && prefixes
                     .group1
                     .is_none_or(|prefix| prefix == 0xf3 && byte == 0xc3) =>
@@ -984,14 +1037,7 @@ fn decode_view(
             };
             Ok(compat(CompatOperation::Return { adjust }, fetch.length))
         }
-        0xe8 | 0xe9 | 0xeb | 0x70..=0x7f | 0xe0..=0xe3
-            if prefixes.group1.is_none()
-                && !prefixes.operand_override
-                && prefixes.segment.is_none_or(|prefix| {
-                    // A CS/DS prefix on a conditional branch is a branch hint.
-                    matches!(prefix, 0x2e | 0x3e) && matches!(byte, 0x70..=0x7f)
-                }) =>
-        {
+        0xe8 | 0xe9 | 0xeb | 0x70..=0x7f | 0xe0..=0xe3 if plain => {
             let mut fetch = own(&mut *view, rip, after_opcode, context);
             let operation = match byte {
                 0xe8 | 0xe9 => {
@@ -1029,7 +1075,7 @@ fn decode_view(
             };
             Ok(compat(operation, fetch.length))
         }
-        0xea if bare => {
+        0xea if plain => {
             let mut fetch = own(&mut *view, rip, after_opcode, context);
             let offset = fetch.immediate(OperandSize::Dword)? as u32;
             let selector = fetch.immediate(OperandSize::Word)? as u16;
@@ -1049,18 +1095,10 @@ fn decode_view(
                 // INC/DEC and the far JMP are decoded by the shared decoder.
                 0 | 1 | 5 | 7 => {}
                 reg @ (2 | 4 | 6) => {
-                    // A CS override would read code as data (not modeled); the register form
-                    // takes no override but the `3E` of NOTRACK on CALL and JMP, which has no
-                    // effect here.
-                    let register_form = modrm >> 6 == 3;
-                    if (!register_form && prefixes.segment == Some(0x2e))
-                        || (register_form
-                            && prefixes
-                                .segment
-                                .is_some_and(|prefix| prefix != 0x3e || !matches!(reg, 2 | 4)))
-                    {
-                        return Err(unsupported(opcode, fetch.length));
-                    }
+                    // The memory form reads through the override (a CS override reads the code
+                    // segment as data); the register form has no operand to select, so an
+                    // override on it is ignored (`3E` is NOTRACK on CALL and JMP: no effect
+                    // without CET).
                     let operand = match fetch.rm_operand(modrm, prefixes, OperandSize::Dword)? {
                         Operand::Memory(mut operand) => {
                             operand.segment = segment;
@@ -1107,20 +1145,18 @@ fn decode_view(
                 (Some(0xf2), true) => RepKind::Repne,
                 _ => return Err(unsupported(opcode, after_opcode)),
             };
-            // The ES destination cannot be overridden: a prefix is only meaningful on the source.
+            // The ES destination cannot be overridden: a prefix is only meaningful on the source
+            // (MOVS, LODS, CMPS) and is ignored by STOS and SCAS, which have none.
             let source = match (prefixes.segment, kind) {
-                (None, _) => Segment::Ds,
                 (Some(prefix), StringKind::Movs | StringKind::Lods | StringKind::Cmps) => {
                     match MemorySegment::compat32_override(prefix)
                         .and_then(|segment| Segment::of_operand(segment, AddressBase::None))
                     {
-                        Some(Segment::Cs) | None => {
-                            return Err(unsupported(opcode, after_opcode));
-                        }
                         Some(segment) => segment,
+                        None => return Err(unsupported(opcode, after_opcode)),
                     }
                 }
-                _ => return Err(unsupported(opcode, after_opcode)),
+                _ => Segment::Ds,
             };
             let operation = CompatOperation::String {
                 kind,
@@ -1132,14 +1168,14 @@ fn decode_view(
             instruction.operand_size = size;
             Ok(instruction)
         }
-        0xd7 if prefixes.group1.is_none() && !prefixes.operand_override => {
+        0xd7 if plain => {
             let source = match prefixes.segment {
                 None => Segment::Ds,
                 Some(prefix) => match MemorySegment::compat32_override(prefix)
                     .and_then(|segment| Segment::of_operand(segment, AddressBase::None))
                 {
-                    Some(Segment::Cs) | None => return Err(unsupported(opcode, after_opcode)),
                     Some(segment) => segment,
+                    None => return Err(unsupported(opcode, after_opcode)),
                 },
             };
             Ok(compat(CompatOperation::Xlat { source }, after_opcode))
@@ -1152,12 +1188,7 @@ fn decode_view(
                 byte: second,
             };
             if matches!(second, 0x80..=0x8f) {
-                if prefixes.group1.is_some()
-                    || prefixes.operand_override
-                    || prefixes
-                        .segment
-                        .is_some_and(|prefix| !matches!(prefix, 0x2e | 0x3e))
-                {
+                if !plain {
                     return Err(unsupported(escape, after_opcode + 1));
                 }
                 let mut fetch = own(&mut *view, rip, after_opcode, context);
@@ -1254,16 +1285,23 @@ fn delegate(
         let Some(segment) = MemorySegment::compat32_override(prefix) else {
             return Err(unsupported(instruction.opcode, instruction.length));
         };
-        // LEA computes an offset and the multi-byte NOP accesses nothing: the override is unused
-        // and unchecked. Otherwise a CS override reads code as data, which the model does not
-        // hold, and an operation whose memory operands the decoder cannot stamp keeps its refusal.
-        if !matches!(
-            instruction.operation,
-            Operation::Lea { .. } | Operation::NopModrm
-        ) && (segment == MemorySegment::Compat32Cs
-            || !instruction.operation.apply_segment(segment))
-        {
-            return Err(unsupported(instruction.opcode, instruction.length));
+        // Every ModR/M memory operand of the operation gets the segment. An operation without one
+        // (a register form, LEA, which computes an offset, the multi-byte NOP, which accesses
+        // nothing) has no operand to select a segment for: the override is ignored, as on the
+        // processor.
+        let mut operation = instruction.operation;
+        if operation.stamp_compat32_segment(segment) > 0 {
+            if segment == MemorySegment::Compat32Cs {
+                // The code segment is read as data when readable; a store through it is #GP(0)
+                // (SDM Vol. 3 §5.3.1). A form whose use of its operand is not settled keeps its
+                // refusal.
+                match instruction.operation.modrm_access() {
+                    Some(ModrmAccess::Read) => {}
+                    Some(ModrmAccess::Write) => return Err(general_protection().into()),
+                    None => return Err(unsupported(instruction.opcode, instruction.length)),
+                }
+            }
+            instruction.operation = operation;
         }
         instruction.prefixes.segment = Some(prefix);
     }
@@ -1726,6 +1764,27 @@ fn execute(
                 jump(state, relative_target(next, i64::from(displacement)))
             } else {
                 advance(state, next)
+            }
+        }
+        CompatOperation::PortIo {
+            opcode,
+            immediate,
+            width,
+            repeated,
+        } => {
+            if repeated && reg(state, Register::Rcx) == 0 {
+                return advance(state, next);
+            }
+            // At IOPL 3 the access is allowed and there is no port behind it; so for a TR the
+            // state does not model and for a map that allows the port.
+            let unsupported = Ok(StepOutcome::Unsupported { opcode });
+            if (state.rflags >> 12) & 3 >= 3 {
+                return unsupported;
+            }
+            let port = immediate.map_or(reg(state, Register::Rdx) as u16, u16::from);
+            match crate::execute::io_permitted_by_tss(state, memory, context, port, width)? {
+                Some(false) => Err(general_protection()),
+                Some(true) | None => unsupported,
             }
         }
         CompatOperation::Xlat { source } => {

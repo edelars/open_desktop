@@ -1311,19 +1311,20 @@ fn the_fwait_environment_spellings_in_compatibility_mode_are_fwait_and_the_eax_f
 }
 
 #[test]
-fn a_segment_prefix_on_a_register_form_is_refused_in_every_mode() {
-    // `26 DF C0` (a segment override on FFREEP ST0): refused in 64-bit mode, and now in 32-bit code too.
+fn a_segment_prefix_on_a_register_form_is_ignored_in_32_bit_code_and_refused_in_64_bit_mode() {
+    // `26 DF C0` (a segment override on FFREEP ST0): a register form has no operand to select a
+    // segment for. 32-bit code ignores the override (S8-24, as the processor does); 64-bit mode
+    // keeps its refusal (ISSUE-810).
     for env in ENVS {
         let mut probe = fixture(env);
         let decoded = decode_for(env, &mut probe.memory, &[0x26, 0xdf, 0xc0]);
-        assert!(
-            decoded.is_err()
-                || !matches!(
-                    decoded.unwrap().operation,
-                    od_isa::long_decode::Operation::X87 { .. }
-                ),
-            "{env:?}"
-        );
+        let is_x87 = decoded.is_ok_and(|instruction| {
+            matches!(
+                instruction.operation,
+                od_isa::long_decode::Operation::X87 { .. }
+            )
+        });
+        assert_eq!(is_x87, matches!(env, Env::Compat32), "{env:?}");
     }
 }
 

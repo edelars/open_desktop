@@ -17395,6 +17395,240 @@ mod tests {
         }
     }
 
+    // ---- S8-24: segment overrides and the other prefixes 32-bit code puts on operand-less forms ----
+
+    /// A Compat32 board with FS and GS at distinct bases and a data area at `COMPAT_PREFIX_DATA`.
+    const COMPAT_PREFIX_DATA: u64 = ENTRY + 0xa00;
+    const COMPAT_PREFIX_FS: u64 = 0x0000_0100;
+    const COMPAT_PREFIX_GS: u64 = 0x0000_0200;
+
+    fn compat32_prefix_board(code: &[u8]) -> LinuxDirectBoot {
+        let mut boot = user_mode_machine_board(UserMode::Compat32, 13);
+        write_phys(&mut boot, USER_CODE_AT, code);
+        write_phys(&mut boot, COMPAT_PREFIX_DATA, &0x1234_5678u32.to_le_bytes());
+        let state = boot.board.state_mut();
+        let flat = od_isa::FsDescriptorCache {
+            limit: u32::MAX,
+            access: 0xf3,
+            flags: 0xc,
+        };
+        state.fs_selector = 0x1b;
+        state.gs_selector = 0x1b;
+        state.fs_cache = Some(flat);
+        state.gs_cache = Some(flat);
+        state.fs_base = COMPAT_PREFIX_FS;
+        state.gs_base = COMPAT_PREFIX_GS;
+        boot
+    }
+
+    /// The memory forms through each of the six overrides take the base of the named segment, on
+    /// every machine path (the Windows run stopped at `2E FF 15`, a CALL through CS).
+    #[test]
+    fn a_compat32_segment_override_selects_its_segment_on_every_machine_path() {
+        let overrides: [(u8, u64); 6] = [
+            (0x26, 0),
+            (0x2e, 0),
+            (0x36, 0),
+            (0x3e, 0),
+            (0x64, COMPAT_PREFIX_FS),
+            (0x65, COMPAT_PREFIX_GS),
+        ];
+        for (mut engine, label) in machine_variants() {
+            for (prefix, base) in overrides {
+                // `mov eax, [override:disp32]`
+                let disp = (COMPAT_PREFIX_DATA - base) as u32;
+                let mut code = vec![prefix, 0x8b, 0x05];
+                code.extend_from_slice(&disp.to_le_bytes());
+                let mut boot = compat32_prefix_board(&code);
+                let mut state = boot.board.state().clone();
+                let report = run_machine(&mut boot, &mut state, 1, engine.as_deref_mut());
+                let label = format!("{label}, override {prefix:#04x}");
+                assert_eq!(
+                    report.exit,
+                    PagedCpl0SetExit::Run(RunExit::InstructionBudgetExhausted),
+                    "{label}: {report:?}"
+                );
+                assert_eq!(state.gpr[Register::Rax as usize], 0x1234_5678, "{label}");
+                assert_eq!(state.rip, USER_CODE_AT + 7, "{label}");
+            }
+        }
+    }
+
+    /// The stop of the Windows run: `2E FF 15 disp32` is a CALL through CS:[disp32]; the return
+    /// address is the address after its seven bytes.
+    #[test]
+    fn a_compat32_call_through_cs_pushes_the_return_address_and_jumps() {
+        for (mut engine, label) in machine_variants() {
+            let target = (USER_CODE_AT + 0x100) as u32;
+            let mut code = vec![0x2e, 0xff, 0x15];
+            code.extend_from_slice(&(COMPAT_PREFIX_DATA as u32).to_le_bytes());
+            let mut boot = compat32_prefix_board(&code);
+            write_phys(&mut boot, COMPAT_PREFIX_DATA, &target.to_le_bytes());
+            write_phys(&mut boot, USER_CODE_AT + 0x100, &[0x90]);
+            let mut state = boot.board.state().clone();
+            let rsp = state.gpr[Register::Rsp as usize];
+            let report = run_machine(&mut boot, &mut state, 2, engine.as_deref_mut());
+            assert_eq!(report.instructions_executed, 2, "{label}: {report:?}");
+            assert_eq!(state.rip, u64::from(target) + 1, "{label}");
+            assert_eq!(state.gpr[Register::Rsp as usize], rsp - 4, "{label}");
+            let pushed = read_bytes(&mut boot, rsp - 4, 4);
+            assert_eq!(pushed, ((USER_CODE_AT + 7) as u32).to_le_bytes(), "{label}");
+        }
+    }
+
+    /// An override on a form without a memory operand selects nothing: a `2E`/`3E` hint on Jcc, a
+    /// register form, `66 FC` (CLD with an operand-size prefix).
+    #[test]
+    fn a_compat32_override_on_a_form_without_a_memory_operand_is_ignored() {
+        let cases: [(&[u8], u64); 6] = [
+            (&[0x2e, 0x74, 0x05], 8),
+            (&[0x3e, 0x75, 0x05], 3),
+            (&[0x64, 0x8b, 0xc1], 3),
+            (&[0x65, 0x03, 0xc1], 3),
+            (&[0x66, 0xfc], 2),
+            (&[0x26, 0xe9, 0x05, 0, 0, 0], 6 + 5),
+        ];
+        for (mut engine, label) in machine_variants() {
+            for (code, advance) in cases {
+                let mut boot = compat32_prefix_board(code);
+                write_phys(&mut boot, USER_CODE_AT + advance, &[0x90]);
+                let mut state = boot.board.state().clone();
+                state.gpr[Register::Rcx as usize] = 7;
+                // ZF = 1 for the `je`.
+                state.rflags |= 1 << 6;
+                let report = run_machine(&mut boot, &mut state, 1, engine.as_deref_mut());
+                let label = format!("{label}, {code:02x?}");
+                assert_eq!(
+                    report.exit,
+                    PagedCpl0SetExit::Run(RunExit::InstructionBudgetExhausted),
+                    "{label}: {report:?}"
+                );
+                assert_eq!(state.rip, USER_CODE_AT + advance, "{label}");
+            }
+        }
+    }
+
+    /// A store through CS is `#GP(0)` (the code segment is not writable), delivered through the
+    /// IDT with the RIP of the instruction, nothing written.
+    #[test]
+    fn a_compat32_store_through_cs_is_a_delivered_gp() {
+        for (mut engine, label) in machine_variants() {
+            let mut code = vec![0x2e, 0x89, 0x05];
+            code.extend_from_slice(&(COMPAT_PREFIX_DATA as u32).to_le_bytes());
+            let mut boot = compat32_prefix_board(&code);
+            // A handler that stops the run (an honest unsupported) instead of returning through
+            // the error code.
+            write_phys(&mut boot, USER_HANDLER_AT, &[0x0f, 0x05]);
+            let mut state = boot.board.state().clone();
+            state.gpr[Register::Rax as usize] = 0xdead_beef;
+            let rsp = state.gpr[Register::Rsp as usize];
+            let report = run_machine(&mut boot, &mut state, 3, engine.as_deref_mut());
+            assert_eq!(
+                report.exit,
+                PagedCpl0SetExit::Run(RunExit::Unsupported { opcode: 0x05 }),
+                "{label}: {report:?}"
+            );
+            assert_eq!(report.delivered_general_protection_faults, 1, "{label}");
+            assert_eq!(
+                read_bytes(&mut boot, COMPAT_PREFIX_DATA, 4),
+                0x1234_5678u32.to_le_bytes(),
+                "{label}"
+            );
+            let frame: Vec<u64> = (0..6)
+                .map(|index| read_qword(&mut boot, KERNEL_FRAME_TOP - 48 + 8 * index))
+                .collect();
+            assert_eq!(
+                frame,
+                [0, USER_CODE_AT, 0x23, 0x1_0202, rsp, 0x1b],
+                "{label}"
+            );
+        }
+    }
+
+    /// The `#GP(0)` of a store through CS restarts the instruction: a handler that adds the length
+    /// of the instruction to the RIP of the frame, drops the error code and returns with `IRETQ`
+    /// continues in 32-bit code after the store, which wrote nothing.
+    #[test]
+    fn a_compat32_store_through_cs_continues_after_a_handler_skips_it() {
+        for (mut engine, label) in machine_variants() {
+            let mut code = vec![0x2e, 0x89, 0x05];
+            code.extend_from_slice(&(COMPAT_PREFIX_DATA as u32).to_le_bytes());
+            code.extend_from_slice(&[0x40, 0x90]);
+            let mut boot = compat32_prefix_board(&code);
+            // add qword [rsp + 8], 7; add rsp, 8; iretq
+            write_phys(
+                &mut boot,
+                USER_HANDLER_AT,
+                &[
+                    0x48, 0x83, 0x44, 0x24, 0x08, 0x07, 0x48, 0x83, 0xc4, 0x08, 0x48, 0xcf,
+                ],
+            );
+            let mut state = boot.board.state().clone();
+            state.gpr[Register::Rax as usize] = 41;
+            let rsp = state.gpr[Register::Rsp as usize];
+            let report = run_machine(&mut boot, &mut state, 5, engine.as_deref_mut());
+            assert_eq!(
+                report.exit,
+                PagedCpl0SetExit::Run(RunExit::InstructionBudgetExhausted),
+                "{label}: {report:?}"
+            );
+            assert_eq!(report.delivered_general_protection_faults, 1, "{label}");
+            // Three handler instructions, `inc eax`, `nop`.
+            assert_eq!(report.instructions_executed, 5, "{label}: {report:?}");
+            assert_eq!(state.gpr[Register::Rax as usize], 42, "{label}");
+            assert_eq!(state.rip, USER_CODE_AT + 9, "{label}");
+            assert_eq!(state.cs_selector, Some(0x23), "{label}");
+            assert_eq!(state.cs_cache.map(|cs| cs.flags & 6), Some(4), "{label}");
+            assert_eq!(state.gpr[Register::Rsp as usize], rsp, "{label}");
+            assert_eq!(
+                read_bytes(&mut boot, COMPAT_PREFIX_DATA, 4),
+                0x1234_5678u32.to_le_bytes(),
+                "{label}"
+            );
+        }
+    }
+
+    /// The MMX conversions (`0F 2A`, `0F 2C`, `0F 2D`) of 32-bit code run on every path: the MMX
+    /// register is the x87 data register of the FP member's cell.
+    #[test]
+    fn a_compat32_mmx_conversion_runs_on_every_machine_path() {
+        for (mut engine, label) in machine_variants() {
+            // CVTTPS2PI mm0, xmm1 (1.5f, -2.5f -> 1, -2), then CVTPI2PS xmm2, mm0.
+            let code = [0x0f, 0x2c, 0xc1, 0x0f, 0x2a, 0xd0];
+            let mut boot = compat32_prefix_board(&code);
+            let mut state = boot.board.state().clone();
+            // CR4.OSFXSR: the SSE forms are #UD without it.
+            state.cr4 = state.cr4.map(|cr4| cr4 | 1 << 9);
+            let fp = std::cell::RefCell::new(od_isa::GuestFpState::initial());
+            let mut xmm1 = [0u8; 16];
+            xmm1[..4].copy_from_slice(&1.5f32.to_le_bytes());
+            xmm1[4..8].copy_from_slice(&(-2.5f32).to_le_bytes());
+            fp.borrow_mut().sse.xmm[1] = xmm1;
+            let report = run_machine_fp(
+                &mut boot,
+                &mut state,
+                2,
+                engine.as_deref_mut(),
+                true,
+                Some(&fp),
+            );
+            assert_eq!(
+                report.exit,
+                PagedCpl0SetExit::Run(RunExit::InstructionBudgetExhausted),
+                "{label}: {report:?}"
+            );
+            assert_eq!(report.instructions_executed, 2, "{label}");
+            let fp = fp.borrow();
+            assert_eq!(
+                fp.x87.registers[0][..8],
+                0xffff_fffe_0000_0001u64.to_le_bytes(),
+                "{label}"
+            );
+            assert_eq!(fp.sse.xmm[2][..4], 1.0f32.to_le_bytes(), "{label}");
+            assert_eq!(fp.sse.xmm[2][4..8], (-2.0f32).to_le_bytes(), "{label}");
+        }
+    }
+
     #[test]
     fn compatibility32_fault_handler_returns_and_executes_its_own_decoder() {
         use std::cell::Cell;
