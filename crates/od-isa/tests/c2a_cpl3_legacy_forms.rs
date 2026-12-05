@@ -225,6 +225,12 @@ fn sweep_groups() -> BTreeMap<String, Vec<Vec<u8>>> {
         ) {
             continue;
         }
+        // REX.W/REX.X on the register forms of MOVUPS, MOVUPD, MOVAPS, MOVAPD, MOVSD, MOVSS and
+        // PMOVMSKB, and any REX on the XMM immediate shifts, were refused at C1 and are decoded now
+        // (see `is_rex_wx_register_form`); the frozen sweep keeps them out like the forms above.
+        if decode(&bytes).is_ok_and(|instruction| is_rex_wx_register_form(&instruction)) {
+            continue;
+        }
         // Phase 2b: the x87 escapes (`D8`..`DF` after the prefixes and REX bytes) run in the set at
         // CPL3 through the general x87 decoder and `step_cpl0_x87`. The golden of the old paths describes
         // none of them (the narrow forms ran only for the member forms), so they are recorded in groups of

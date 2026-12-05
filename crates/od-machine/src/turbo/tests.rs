@@ -5504,6 +5504,78 @@ fn sse_part_moves_and_prefetchw_match_the_general_step() {
     );
 }
 
+/// REX.W and REX.X on the register forms of MOVUPS, MOVUPD, MOVAPS, MOVAPD, MOVSD and MOVSS
+/// (`[F2|F3|66] [REX] 0F 10/11/28/29`, mod = 11; Windows' memchr/strlen code writes them). They
+/// decode to the same operation as without the bits, so the engine compiles them as before: the
+/// block runs to its final HLT with nothing but the HLT on the general step, and the state equals
+/// that of the general step on every seed. (PMOVMSKB has no template: it runs on the general step.)
+#[test]
+fn sse_register_moves_with_rex_w_or_rex_x_are_compiled_and_match_the_general_step() {
+    // (prefix, REX, opcode, ModRM): REX.W, REX.X and both, with REX.R/REX.B reaching xmm8-15.
+    let forms: [(&[u8], u8, u8, u8); 14] = [
+        (&[], 0x48, 0x28, 0xca),     // movaps xmm1, xmm2
+        (&[], 0x4d, 0x28, 0xd9),     // movaps xmm11, xmm9
+        (&[], 0x42, 0x29, 0xe3),     // movaps xmm3, xmm4 (store form)
+        (&[], 0x4a, 0x10, 0xc5),     // movups xmm0, xmm5
+        (&[], 0x49, 0x11, 0xf8),     // movups xmm8, xmm7 (store form)
+        (&[0x66], 0x48, 0x28, 0xdc), // movapd xmm3, xmm4
+        (&[0x66], 0x4c, 0x29, 0xd6), // movapd xmm14, xmm10 (store form)
+        (&[0x66], 0x4b, 0x10, 0xea), // movupd xmm5, xmm10
+        (&[0x66], 0x46, 0x11, 0xc1), // movupd xmm1, xmm8 (store form)
+        (&[0xf2], 0x48, 0x10, 0xca), // movsd xmm1, xmm2
+        (&[0xf2], 0x4f, 0x11, 0xf9), // movsd xmm9, xmm15 (store form)
+        (&[0xf3], 0x4a, 0x10, 0xd6), // movss xmm2, xmm6
+        (&[0xf3], 0x48, 0x11, 0xc7), // movss xmm7, xmm0 (store form)
+        (&[0xf3], 0x4d, 0x10, 0xe5), // movss xmm12, xmm13
+    ];
+    let mut program = Vec::new();
+    for (prefix, rex, opcode, modrm) in forms {
+        program.extend_from_slice(prefix);
+        program.extend_from_slice(&[rex, 0x0f, opcode, modrm]);
+    }
+    // The immediate shifts of XMM registers under a REX other than 0x41: REX.B selects xmm8-15.
+    for bytes in [
+        &[0x66, 0x48, 0x0f, 0x73, 0xd9, 0x08][..], // psrldq xmm1, 8 (REX.W)
+        &[0x66, 0x42, 0x0f, 0x73, 0xd9, 0x08],     // psrldq xmm1, 8 (REX.X)
+        &[0x66, 0x40, 0x0f, 0x73, 0xd9, 0x08],     // psrldq xmm1, 8 (empty REX)
+        &[0x66, 0x44, 0x0f, 0x73, 0xd9, 0x08],     // psrldq xmm1, 8 (REX.R, unused)
+        &[0x66, 0x49, 0x0f, 0x73, 0xf9, 0x05],     // pslldq xmm9, 5 (REX.WB)
+        &[0x66, 0x48, 0x0f, 0x72, 0xe1, 0x03],     // psrad xmm1, 3
+        &[0x66, 0x4b, 0x0f, 0x71, 0xf2, 0x02],     // psllw xmm10, 2
+    ] {
+        program.extend_from_slice(bytes);
+    }
+    program.push(0xf4); // HLT
+    for seed in 1..=6u64 {
+        let outcome = run_program("rex w/x register moves", seed, CODE, &program, 100_000)
+            .unwrap_or_else(|message| panic!("{message}"));
+        assert_eq!(outcome.report.exit, "Run(Halted)", "seed {seed}");
+        assert!(
+            outcome.stats.general_steps <= 1 && outcome.stats.retired >= forms.len() as u64 + 7,
+            "seed {seed}: general steps {}, retired {}",
+            outcome.stats.general_steps,
+            outcome.stats.retired
+        );
+    }
+}
+
+/// The sequence that stopped the Windows installation ("Installing 42 %"): `PMOVMSKB rax, xmm1`
+/// with REX.W followed by `BSF rax, rax` (the strlen/memchr idiom). PMOVMSKB runs on the general
+/// step and BSF in the compiled block (or on the general step too); the registers and the flags
+/// (ZF, and the rest as the general step leaves them) end as in a run of the general step alone,
+/// on seeds that give a mask with bits set and on seeds that give none.
+#[test]
+fn pmovmskb_with_rex_w_followed_by_bsf_matches_the_general_step() {
+    let mut program = vec![0x66, 0x48, 0x0f, 0xd7, 0xc1]; // pmovmskb rax, xmm1
+    program.extend([0x48, 0x0f, 0xbc, 0xc0]); // bsf rax, rax
+    program.push(0xf4); // HLT
+    for seed in 1..=24u64 {
+        let outcome = run_program("pmovmskb rex.w + bsf", seed, CODE, &program, 100_000)
+            .unwrap_or_else(|message| panic!("{message}"));
+        assert_eq!(outcome.report.exit, "Run(Halted)", "seed {seed}");
+    }
+}
+
 /// S7-32 J1a: the ten shifts of an XMM register by an immediate, each with the counts of
 /// [`XMM_SHIFT_COUNTS`].
 #[test]

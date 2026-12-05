@@ -91,6 +91,11 @@ const INTENTIONAL_ENCODINGS: &[(&str, &str, fn(&[u8]) -> bool)] = &[
         },
     ),
     (
+        "REX.W / REX.X on the register forms of MOVUPS, MOVUPD, MOVAPS, MOVAPD, MOVSD, MOVSS, PMOVMSKB; any REX on the XMM immediate shifts",
+        "REX.W/REX.X register forms: `[F2|F3|66] [REX] 0F 10/11/28/29` and `66 [REX] 0F D7` with mod = 11 and REX.W or REX.X set, and `66 [REX] 0F 71/72/73 /digit ib` with a REX other than `0x41`, were refused (`Unsupported`) on G0; REX.W selects no wider operation of these instructions, REX.X has no memory operand to extend and REX.R is unused by the shifts (SDM Vol. 2A 2.2.1.2), so they decode as the same operation without the bits (docs/specs/CPU_CONTRACT.md, REX.W/REX.X on the register forms). The newly admitted forms are excluded from the historical baseline; the forms with REX.R/REX.B only (shifts: `0x41` only) are still compared",
+        |bytes| cpl3_sweep::decode(bytes).is_ok_and(|i| cpl3_sweep::is_rex_wx_register_form(&i)),
+    ),
+    (
         "0F 02, 0F 03",
         "C1-5c: LAR (0F 02 /r) and LSL (0F 03 /r) are decoded and executed",
         |bytes| escape_0f(bytes).is_some_and(|(opcode, _, _)| matches!(opcode, 0x02 | 0x03)),

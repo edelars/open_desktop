@@ -5915,31 +5915,42 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     prefixes.rex.is_none_or(|rex| rex & 8 != 0)
                 }
             };
+        // REX.W and REX.X on the register forms of MOVUPS/MOVUPD/MOVAPS/MOVAPD/MOVSS/MOVSD
+        // (`[F2|F3|66] 0F 10/11/28/29`, mod = 11) and of PMOVMSKB (`66 0F D7`): REX.W selects no
+        // wider operation (SDM Vol. 2A 2.2.1.2: it only matters for an instruction that has a
+        // general-register or memory operand size, and none of these moves does; PMOVMSKB
+        // zero-extends its mask into the whole destination register), and with mod = 11 there is
+        // no memory operand for REX.X to extend, so both bits are accepted and ignored. REX.R/B
+        // keep their meaning. The other SSE/MMX register forms with W/X are decoded by the general
+        // SSE decoders (the immediate shifts `66 0F 71/72/73` are below); their operation is not
+        // changed by this profile. The memory forms keep the predicates below (W excluded, X only
+        // where a SIB index exists) and reach the general decoders unchanged. The one observable
+        // difference for a form that was refused before: `66 REX(W|X) 0F D7` with a memory ModR/M
+        // is still refused, but `Unsupported.length` is 5 instead of 4 (the ModR/M is read), and a
+        // fetch that ends right after `D7` is a fetch error instead of `Unsupported`.
+        //
         // This profile deliberately accepts only bare MOVUPS or one effective
-        // REX immediately before 0F 10/11. W/X are excluded from this local form.
+        // REX immediately before 0F 10/11.
         let movups_register = opcode.map == OpcodeMap::Escape0f
             && matches!(opcode.byte, 0x10 | 0x11)
             && (prefix_count == 0
                 || (prefix_count == 1
                     && prefixes.rex.is_some()
-                    && prefix_bytes[0] == prefixes.rex.unwrap()
-                    && prefixes.rex.unwrap() & 0x0a == 0));
+                    && prefix_bytes[0] == prefixes.rex.unwrap()));
         let movaps_register = opcode.map == OpcodeMap::Escape0f
             && opcode.byte == 0x28
             && (prefix_count == 0
                 || (prefix_count == 1
                     && prefixes.rex.is_some()
-                    && prefix_bytes[0] == prefixes.rex.unwrap()
-                    && prefixes.rex.unwrap() & 0x0a == 0));
+                    && prefix_bytes[0] == prefixes.rex.unwrap()));
         let movaps_reverse_register = opcode.map == OpcodeMap::Escape0f
             && opcode.byte == 0x29
             && (prefix_count == 0
                 || (prefix_count == 1
                     && prefixes.rex.is_some()
-                    && prefix_bytes[0] == prefixes.rex.unwrap()
-                    && prefixes.rex.unwrap() & 0x0a == 0));
+                    && prefix_bytes[0] == prefixes.rex.unwrap()));
         // MOVAPD is a separate exact profile: mandatory 66 first, optionally
-        // followed by one effective REX.R/B. In particular, a REX before 66
+        // followed by one effective REX. In particular, a REX before 66
         // is not accepted because legacy prefixes invalidate that REX.
         let movapd_register = opcode.map == OpcodeMap::Escape0f
             && opcode.byte == 0x28
@@ -5952,8 +5963,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 || (prefix_count == 2
                     && prefix_bytes[0] == 0x66
                     && prefixes.rex.is_some()
-                    && prefix_bytes[1] == prefixes.rex.unwrap()
-                    && prefixes.rex.unwrap() & 0x0a == 0));
+                    && prefix_bytes[1] == prefixes.rex.unwrap()));
         let movupd_memory_load = opcode.map == OpcodeMap::Escape0f
             && opcode.byte == 0x10
             && prefixes.operand_override
@@ -6025,8 +6035,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 || (prefix_count == 2
                     && prefix_bytes[0] == 0x66
                     && prefixes.rex.is_some()
-                    && prefix_bytes[1] == prefixes.rex.unwrap()
-                    && prefixes.rex.unwrap() & 0x0a == 0));
+                    && prefix_bytes[1] == prefixes.rex.unwrap()));
         let movupd_register = opcode.map == OpcodeMap::Escape0f
             && opcode.byte == 0x10
             && prefixes.operand_override
@@ -6038,8 +6047,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 || (prefix_count == 2
                     && prefix_bytes[0] == 0x66
                     && prefixes.rex.is_some()
-                    && prefix_bytes[1] == prefixes.rex.unwrap()
-                    && prefixes.rex.unwrap() & 0x0a == 0));
+                    && prefix_bytes[1] == prefixes.rex.unwrap()));
         let movupd_reverse_register = opcode.map == OpcodeMap::Escape0f
             && opcode.byte == 0x11
             && prefixes.operand_override
@@ -6051,8 +6059,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 || (prefix_count == 2
                     && prefix_bytes[0] == 0x66
                     && prefixes.rex.is_some()
-                    && prefix_bytes[1] == prefixes.rex.unwrap()
-                    && prefixes.rex.unwrap() & 0x0a == 0));
+                    && prefix_bytes[1] == prefixes.rex.unwrap()));
         let movups_memory = opcode.map == OpcodeMap::Escape0f
             && opcode.byte == 0x10
             && (prefix_count == 0
@@ -6279,8 +6286,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
             && (prefix_count == 1
                 || (prefix_count == 2
                     && prefixes.rex.is_some()
-                    && prefix_bytes[1] == prefixes.rex.unwrap()
-                    && prefixes.rex.unwrap() & 0x0a == 0));
+                    && prefix_bytes[1] == prefixes.rex.unwrap()));
         // PMULUDQ's mandatory 66 selects the XMM/SSE2 form; bare 0F F4 is MMX.
         let pmuludq_register = opcode.map == OpcodeMap::Escape0f
             && opcode.byte == 0xf4
@@ -6618,6 +6624,11 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     && prefixes.rex.is_some()
                     && prefix_bytes[1] == prefixes.rex.unwrap()
                     && prefixes.rex.unwrap() & 0x0a == 0));
+        // The immediate shifts of XMM registers (`66 0F 71/72/73 /digit ib`, mod = 11) take one
+        // effective REX immediately before `0F`, whatever its bits: ModR/M.reg is an opcode
+        // extension, so REX.R is unused; REX.B extends ModR/M.r/m to XMM8-15; REX.W selects no
+        // wider operation and REX.X has no memory operand to extend (SDM Vol. 2A 2.2.1.2), so both
+        // are ignored.
         // PSLLW immediate uses ModR/M.reg as the /6 selector and r/m as destination.
         let psllw_immediate_register = opcode.map == OpcodeMap::Escape0f
             && opcode.byte == 0x71
@@ -6625,7 +6636,9 @@ impl<M: GuestMemory> Fetch<'_, M> {
             && prefix_count >= 1
             && prefix_bytes[0] == 0x66
             && (prefix_count == 1
-                || (prefix_count == 2 && prefixes.rex.is_some() && prefix_bytes[1] == 0x41));
+                || (prefix_count == 2
+                    && prefixes.rex.is_some()
+                    && prefix_bytes[1] == prefixes.rex.unwrap()));
         // PSLLD immediate uses ModR/M.reg as the /6 selector and r/m as destination.
         let pslld_immediate_register = opcode.map == OpcodeMap::Escape0f
             && opcode.byte == 0x72
@@ -6633,7 +6646,9 @@ impl<M: GuestMemory> Fetch<'_, M> {
             && prefix_count >= 1
             && prefix_bytes[0] == 0x66
             && (prefix_count == 1
-                || (prefix_count == 2 && prefixes.rex.is_some() && prefix_bytes[1] == 0x41));
+                || (prefix_count == 2
+                    && prefixes.rex.is_some()
+                    && prefix_bytes[1] == prefixes.rex.unwrap()));
         // PSLLQ immediate uses ModR/M.reg as the /6 selector and r/m as destination.
         let psllq_immediate_register = opcode.map == OpcodeMap::Escape0f
             && opcode.byte == 0x73
@@ -6641,7 +6656,9 @@ impl<M: GuestMemory> Fetch<'_, M> {
             && prefix_count >= 1
             && prefix_bytes[0] == 0x66
             && (prefix_count == 1
-                || (prefix_count == 2 && prefixes.rex.is_some() && prefix_bytes[1] == 0x41));
+                || (prefix_count == 2
+                    && prefixes.rex.is_some()
+                    && prefix_bytes[1] == prefixes.rex.unwrap()));
         // PSLLDQ immediate uses ModR/M.reg as the /7 selector and r/m as destination.
         let pslldq_immediate_register = opcode.map == OpcodeMap::Escape0f
             && opcode.byte == 0x73
@@ -6649,7 +6666,9 @@ impl<M: GuestMemory> Fetch<'_, M> {
             && prefix_count >= 1
             && prefix_bytes[0] == 0x66
             && (prefix_count == 1
-                || (prefix_count == 2 && prefixes.rex.is_some() && prefix_bytes[1] == 0x41));
+                || (prefix_count == 2
+                    && prefixes.rex.is_some()
+                    && prefix_bytes[1] == prefixes.rex.unwrap()));
         // PSRLDQ immediate uses ModR/M.reg as the /3 selector and r/m as destination.
         let psrldq_immediate_register = opcode.map == OpcodeMap::Escape0f
             && opcode.byte == 0x73
@@ -6657,7 +6676,9 @@ impl<M: GuestMemory> Fetch<'_, M> {
             && prefix_count >= 1
             && prefix_bytes[0] == 0x66
             && (prefix_count == 1
-                || (prefix_count == 2 && prefixes.rex.is_some() && prefix_bytes[1] == 0x41));
+                || (prefix_count == 2
+                    && prefixes.rex.is_some()
+                    && prefix_bytes[1] == prefixes.rex.unwrap()));
         // PSRLQ immediate uses ModR/M.reg as the /2 selector and r/m as destination.
         let psrlq_immediate_register = opcode.map == OpcodeMap::Escape0f
             && opcode.byte == 0x73
@@ -6665,7 +6686,9 @@ impl<M: GuestMemory> Fetch<'_, M> {
             && prefix_count >= 1
             && prefix_bytes[0] == 0x66
             && (prefix_count == 1
-                || (prefix_count == 2 && prefixes.rex.is_some() && prefix_bytes[1] == 0x41));
+                || (prefix_count == 2
+                    && prefixes.rex.is_some()
+                    && prefix_bytes[1] == prefixes.rex.unwrap()));
         // PSRLW immediate uses ModR/M.reg as the /2 selector and r/m as destination.
         let psrlw_immediate_register = opcode.map == OpcodeMap::Escape0f
             && opcode.byte == 0x71
@@ -6673,7 +6696,9 @@ impl<M: GuestMemory> Fetch<'_, M> {
             && prefix_count >= 1
             && prefix_bytes[0] == 0x66
             && (prefix_count == 1
-                || (prefix_count == 2 && prefixes.rex.is_some() && prefix_bytes[1] == 0x41));
+                || (prefix_count == 2
+                    && prefixes.rex.is_some()
+                    && prefix_bytes[1] == prefixes.rex.unwrap()));
         // PSRAW immediate uses ModR/M.reg as the /4 selector and r/m as destination.
         let psraw_immediate_register = opcode.map == OpcodeMap::Escape0f
             && opcode.byte == 0x71
@@ -6681,7 +6706,9 @@ impl<M: GuestMemory> Fetch<'_, M> {
             && prefix_count >= 1
             && prefix_bytes[0] == 0x66
             && (prefix_count == 1
-                || (prefix_count == 2 && prefixes.rex.is_some() && prefix_bytes[1] == 0x41));
+                || (prefix_count == 2
+                    && prefixes.rex.is_some()
+                    && prefix_bytes[1] == prefixes.rex.unwrap()));
         // PADDUSW's mandatory 66 selects the XMM/SSE2 form; bare 0F DD is MMX.
         let paddusw_register = opcode.map == OpcodeMap::Escape0f
             && opcode.byte == 0xdd
@@ -6700,7 +6727,9 @@ impl<M: GuestMemory> Fetch<'_, M> {
             && prefix_count >= 1
             && prefix_bytes[0] == 0x66
             && (prefix_count == 1
-                || (prefix_count == 2 && prefixes.rex.is_some() && prefix_bytes[1] == 0x41));
+                || (prefix_count == 2
+                    && prefixes.rex.is_some()
+                    && prefix_bytes[1] == prefixes.rex.unwrap()));
         // PSRAD immediate uses ModR/M.reg as the /4 selector and r/m as destination.
         let psrad_immediate_register = opcode.map == OpcodeMap::Escape0f
             && opcode.byte == 0x72
@@ -6708,7 +6737,9 @@ impl<M: GuestMemory> Fetch<'_, M> {
             && prefix_count >= 1
             && prefix_bytes[0] == 0x66
             && (prefix_count == 1
-                || (prefix_count == 2 && prefixes.rex.is_some() && prefix_bytes[1] == 0x41));
+                || (prefix_count == 2
+                    && prefixes.rex.is_some()
+                    && prefix_bytes[1] == prefixes.rex.unwrap()));
         // PSUBUSW's mandatory 66 selects the XMM/SSE2 form; bare 0F D9 is MMX.
         let psubusw_register = opcode.map == OpcodeMap::Escape0f
             && opcode.byte == 0xd9
@@ -6839,8 +6870,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 || prefix_count == 2
                     && prefixes.rex.is_some()
                     && prefix_bytes[0] == 0xf3
-                    && prefix_bytes[1] == prefixes.rex.unwrap()
-                    && prefixes.rex.unwrap() & 0x0a == 0);
+                    && prefix_bytes[1] == prefixes.rex.unwrap());
         let rsqrtss_register = opcode.map == OpcodeMap::Escape0f
             && opcode.byte == 0x52
             && prefixes.group1 == Some(0xf3)
@@ -8028,8 +8058,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 || prefix_count == 2
                     && prefixes.rex.is_some()
                     && prefix_bytes[0] == 0xf2
-                    && prefix_bytes[1] == prefixes.rex.unwrap()
-                    && prefixes.rex.unwrap() & 0x0a == 0);
+                    && prefix_bytes[1] == prefixes.rex.unwrap());
         let movsd_store_register = opcode.map == OpcodeMap::Escape0f
             && opcode.byte == 0x11
             && prefixes.group1 == Some(0xf2)
@@ -8040,8 +8069,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 || prefix_count == 2
                     && prefixes.rex.is_some()
                     && prefix_bytes[0] == 0xf2
-                    && prefix_bytes[1] == prefixes.rex.unwrap()
-                    && prefixes.rex.unwrap() & 0x0a == 0);
+                    && prefix_bytes[1] == prefixes.rex.unwrap());
         let movsd_memory_load = opcode.map == OpcodeMap::Escape0f
             && opcode.byte == 0x10
             && prefixes.group1 == Some(0xf2)
@@ -19065,8 +19093,6 @@ mod tests {
             &[0x66, 0x66, 0x0f, 0xd7, 0xc1][..],
             &[0x67, 0x66, 0x0f, 0xd7, 0xc1][..],
             &[0xf0, 0x66, 0x0f, 0xd7, 0xc1][..],
-            &[0x66, 0x48, 0x0f, 0xd7, 0xc1][..],
-            &[0x66, 0x42, 0x0f, 0xd7, 0xc1][..],
             &[0x66, 0x40, 0x41, 0x0f, 0xd7, 0xc1][..],
             &[0x66, 0x0f, 0xd7, 0x01][..],
             &[0x66, 0x0f, 0xd7][..],
@@ -19078,6 +19104,298 @@ mod tests {
             let mut memory = Memory::new(bytes);
             assert!(memory.decode().is_err(), "{bytes:02x?}");
         }
+    }
+
+    /// REX.W and REX.X on the mod = 11 forms of MOVUPS, MOVUPD, MOVAPS, MOVAPD, MOVSD, MOVSS
+    /// (`[F2|F3|66] 0F 10/11/28/29`) and PMOVMSKB (`66 0F D7`): REX.W selects no wider operation
+    /// and REX.X has no memory operand to extend, so both are ignored (Intel SDM Vol. 2A 2.2.1.2)
+    /// and the operation is that of the same instruction under the REX with only R and B kept.
+    /// Both entry points, every REX 0x40-0x4f, every register-form ModR/M.
+    #[test]
+    fn rex_w_and_rex_x_on_register_moves_and_pmovmskb_decode_as_without_them() {
+        type Build = fn(u8, u8) -> Operation;
+        // (mandatory prefix, opcode, operation for ModR/M.reg = `reg` and ModR/M.rm = `rm`)
+        let forms: [(&[u8], u8, Build); 13] = [
+            (&[], 0x10, |reg, rm| Operation::MovupsRegister {
+                destination: reg,
+                source: rm,
+            }),
+            (&[], 0x11, |reg, rm| Operation::MovupsRegister {
+                destination: rm,
+                source: reg,
+            }),
+            (&[], 0x28, |reg, rm| Operation::MovapsRegister {
+                destination: reg,
+                source: rm,
+            }),
+            (&[], 0x29, |reg, rm| Operation::MovapsReverseRegister {
+                destination: rm,
+                source: reg,
+            }),
+            (&[0x66], 0x10, |reg, rm| Operation::MovupdRegister {
+                destination: reg,
+                source: rm,
+            }),
+            (&[0x66], 0x11, |reg, rm| Operation::MovupdReverseRegister {
+                destination: rm,
+                source: reg,
+            }),
+            (&[0x66], 0x28, |reg, rm| Operation::MovapdRegister {
+                destination: reg,
+                source: rm,
+            }),
+            (&[0x66], 0x29, |reg, rm| Operation::MovapdReverseRegister {
+                destination: rm,
+                source: reg,
+            }),
+            (&[0xf2], 0x10, |reg, rm| Operation::MovsdRegister {
+                destination: reg,
+                source: rm,
+            }),
+            (&[0xf2], 0x11, |reg, rm| Operation::MovsdStoreRegister {
+                destination: rm,
+                source: reg,
+            }),
+            (&[0xf3], 0x10, |reg, rm| Operation::MovssRegister {
+                destination: reg,
+                source: rm,
+            }),
+            (&[0xf3], 0x11, |reg, rm| Operation::MovssRegister {
+                destination: rm,
+                source: reg,
+            }),
+            (&[0x66], 0xd7, |reg, rm| Operation::PmovmskbXmmToGpr {
+                destination: reg,
+                source: rm,
+            }),
+        ];
+        let mut checked = 0;
+        for (prefix, opcode, build) in forms {
+            for rex in 0x40..=0x4fu8 {
+                for modrm in 0xc0..=0xffu8 {
+                    let reg = ((modrm >> 3) & 7) | ((rex & 4) << 1);
+                    let rm = (modrm & 7) | ((rex & 1) << 3);
+                    let mut bytes = prefix.to_vec();
+                    bytes.extend([rex, 0x0f, opcode, modrm]);
+                    for decoded in [
+                        Memory::new(&bytes).decode(),
+                        Memory::new(&bytes).decode_general(),
+                    ] {
+                        let decoded =
+                            decoded.unwrap_or_else(|error| panic!("{bytes:02x?}: {error:?}"));
+                        assert_eq!(decoded.operation, build(reg, rm), "{bytes:02x?}");
+                        assert_eq!(usize::from(decoded.length), bytes.len(), "{bytes:02x?}");
+                        assert_eq!(decoded.prefixes.rex, Some(rex), "{bytes:02x?}");
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 13 * 16 * 64);
+    }
+
+    /// The forms around the REX.W/REX.X change stay as they were. REX.W that changes the meaning
+    /// (MOVD/MOVQ, CVTSI2SS/SD, CVT(T)SS/SD2SI, PEXTRQ/PINSRQ) keeps its own decode, which the
+    /// register-form profile above does not take over; the memory forms with REX.W reach the
+    /// general decoder only, and PMOVMSKB stays register-only, 66-only and without a second REX.
+    #[test]
+    fn rex_w_forms_outside_the_register_move_profile_decode_as_before() {
+        let tail = [0u8; 8];
+        let decode = |bytes: &[u8]| {
+            let mut padded = bytes.to_vec();
+            padded.extend(tail);
+            Memory::new(&padded).decode_general()
+        };
+        // REX.W changes the width: the operand is 64-bit with it, 32-bit without.
+        assert!(matches!(
+            decode(&[0x66, 0x48, 0x0f, 0x6e, 0xc1]).unwrap().operation,
+            Operation::MoveIntegerToXmm {
+                source: Operand::Register(view),
+                ..
+            } if view.size() == OperandSize::Qword
+        ));
+        assert!(matches!(
+            decode(&[0x66, 0x0f, 0x6e, 0xc1]).unwrap().operation,
+            Operation::MoveIntegerToXmm {
+                source: Operand::Register(view),
+                ..
+            } if view.size() == OperandSize::Dword
+        ));
+        assert!(matches!(
+            decode(&[0x66, 0x48, 0x0f, 0x7e, 0xc1]).unwrap().operation,
+            Operation::Sse2Int {
+                kind: Sse2IntKind::MovqToGeneral,
+                ..
+            }
+        ));
+        assert!(matches!(
+            decode(&[0x66, 0x0f, 0x7e, 0xc1]).unwrap().operation,
+            Operation::Sse2Int {
+                kind: Sse2IntKind::MovdStore,
+                ..
+            }
+        ));
+        assert_eq!(
+            decode(&[0xf3, 0x48, 0x0f, 0x2a, 0xc1]).unwrap().operation,
+            Operation::Cvtsi2ssR64Register {
+                destination: 0,
+                source: 1
+            }
+        );
+        assert_eq!(
+            decode(&[0xf2, 0x48, 0x0f, 0x2d, 0xc1]).unwrap().operation,
+            Operation::Cvtsd2siR64Register {
+                destination: 0,
+                source: 1
+            }
+        );
+        assert!(matches!(
+            decode(&[0x66, 0x48, 0x0f, 0x3a, 0x16, 0xc1, 0x01])
+                .unwrap()
+                .operation,
+            Operation::Sse41 {
+                kind: Sse41Kind::Pextrq,
+                ..
+            }
+        ));
+        assert!(matches!(
+            decode(&[0x66, 0x48, 0x0f, 0x3a, 0x22, 0xc1, 0x01])
+                .unwrap()
+                .operation,
+            Operation::Sse41 {
+                kind: Sse41Kind::Pinsrq,
+                ..
+            }
+        ));
+        // The memory forms of the moves: the profile decoder still refuses REX.W and REX.X on them
+        // (the register-form relaxation does not leak), the general decoder takes them as before.
+        for bytes in [
+            &[0x48, 0x0f, 0x10, 0x00][..],
+            &[0x66, 0x48, 0x0f, 0x10, 0x00][..],
+            &[0x48, 0x0f, 0x28, 0x00][..],
+            &[0x66, 0x48, 0x0f, 0x29, 0x00][..],
+        ] {
+            assert_profile_rejects_general_move(bytes);
+        }
+        // PMOVMSKB: a memory operand, the MMX form, a second REX and a group 1 prefix stay refused.
+        for bytes in [
+            &[0x66, 0x48, 0x0f, 0xd7, 0x01][..],
+            &[0x48, 0x0f, 0xd7, 0xc1][..],
+            &[0x66, 0x48, 0x40, 0x0f, 0xd7, 0xc1][..],
+            &[0xf2, 0x66, 0x48, 0x0f, 0xd7, 0xc1][..],
+            &[0x48, 0x66, 0x0f, 0xd7, 0xc1][..],
+        ] {
+            let mut padded = bytes.to_vec();
+            padded.extend(tail);
+            assert!(Memory::new(&padded).decode().is_err(), "{bytes:02x?}");
+        }
+    }
+
+    /// The immediate shifts of XMM registers (`66 [REX] 0F 71/72/73 /digit ib`, mod = 11) under
+    /// every REX 0x40-0x4f: ModR/M.reg is an opcode extension (REX.R unused), REX.B selects XMM8-15,
+    /// REX.W and REX.X are ignored. The destination is `rm | REX.B << 3` and the count the
+    /// immediate; the other `/digit` values, the memory forms and a second REX stay refused.
+    #[test]
+    fn xmm_immediate_shifts_decode_under_every_rex_with_rex_b_as_the_register_bit() {
+        type Build = fn(u8, u8) -> Operation;
+        // (opcode, ModR/M.reg, operation)
+        let forms: [(u8, u8, Build); 10] = [
+            (0x71, 2, |d, c| Operation::PsrlwImmediateRegister {
+                destination: d,
+                count: c,
+            }),
+            (0x71, 4, |d, c| Operation::PsrawImmediateRegister {
+                destination: d,
+                count: c,
+            }),
+            (0x71, 6, |d, c| Operation::PsllwImmediateRegister {
+                destination: d,
+                count: c,
+            }),
+            (0x72, 2, |d, c| Operation::PsrldImmediateRegister {
+                destination: d,
+                count: c,
+            }),
+            (0x72, 4, |d, c| Operation::PsradImmediateRegister {
+                destination: d,
+                count: c,
+            }),
+            (0x72, 6, |d, c| Operation::PslldImmediateRegister {
+                destination: d,
+                count: c,
+            }),
+            (0x73, 2, |d, c| Operation::PsrlqImmediateRegister {
+                destination: d,
+                count: c,
+            }),
+            (0x73, 3, |d, c| Operation::PsrldqImmediateRegister {
+                destination: d,
+                count: c,
+            }),
+            (0x73, 6, |d, c| Operation::PsllqImmediateRegister {
+                destination: d,
+                count: c,
+            }),
+            (0x73, 7, |d, c| Operation::PslldqImmediateRegister {
+                destination: d,
+                count: c,
+            }),
+        ];
+        let mut checked = 0;
+        for (opcode, digit, build) in forms {
+            for rex in 0x40..=0x4fu8 {
+                for rm in 0..8u8 {
+                    let bytes = [0x66, rex, 0x0f, opcode, 0xc0 | digit << 3 | rm, 0x13];
+                    for decoded in [
+                        Memory::new(&bytes).decode(),
+                        Memory::new(&bytes).decode_general(),
+                    ] {
+                        let decoded =
+                            decoded.unwrap_or_else(|error| panic!("{bytes:02x?}: {error:?}"));
+                        assert_eq!(
+                            decoded.operation,
+                            build(rm | (rex & 1) << 3, 0x13),
+                            "{bytes:02x?}"
+                        );
+                        assert_eq!(usize::from(decoded.length), bytes.len(), "{bytes:02x?}");
+                    }
+                    // The form without REX is the same operation (REX.B clear).
+                    if rex & 1 == 0 {
+                        let plain = [0x66, 0x0f, opcode, bytes[4], 0x13];
+                        assert_eq!(
+                            Memory::new(&plain).decode().unwrap().operation,
+                            build(rm, 0x13)
+                        );
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 10 * 16 * 8);
+        // The other /digit values, memory operands and a second REX stay refused.
+        let mut refused = 0;
+        for (opcode, valid) in [
+            (0x71u8, &[2u8, 4, 6][..]),
+            (0x72, &[2, 4, 6]),
+            (0x73, &[2, 3, 6, 7]),
+        ] {
+            for rex in 0x40..=0x4fu8 {
+                for digit in (0..8u8).filter(|digit| !valid.contains(digit)) {
+                    let bytes = [0x66, rex, 0x0f, opcode, 0xc1 | digit << 3, 0x13];
+                    assert!(Memory::new(&bytes).decode().is_err(), "{bytes:02x?}");
+                    refused += 1;
+                }
+                for digit in valid {
+                    let memory = [0x66, rex, 0x0f, opcode, 0x01 | digit << 3, 0x13];
+                    assert!(Memory::new(&memory).decode().is_err(), "{memory:02x?}");
+                    refused += 1;
+                }
+            }
+            let doubled = [0x66, 0x40, 0x41, 0x0f, opcode, 0xd1, 0x13];
+            assert!(Memory::new(&doubled).decode().is_err(), "{doubled:02x?}");
+            refused += 1;
+        }
+        assert_eq!(refused, 16 * (5 + 3) + 16 * (5 + 3) + 16 * (4 + 4) + 3);
     }
 
     #[test]
@@ -20239,12 +20557,8 @@ mod tests {
         for bytes in [
             &[0x0f, 0x71, 0xf1, 1][..],
             &[0x66, 0x0f, 0x71, 0xd9, 1][..],
-            &[0x66, 0x40, 0x0f, 0x71, 0xf1, 1][..],
             &[0x66, 0x0f, 0x71, 0x71, 1][..],
             &[0x66, 0x0f, 0x71, 0xf1][..],
-            &[0x66, 0x48, 0x0f, 0x71, 0xf1, 1][..],
-            &[0x66, 0x42, 0x0f, 0x71, 0xf1, 1][..],
-            &[0x66, 0x45, 0x0f, 0x71, 0xf1, 1][..],
             &[0xc5, 0xf9, 0x71, 0xf1, 1][..],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
@@ -20303,10 +20617,6 @@ mod tests {
         for bytes in [
             &[0x0f, 0x72, 0xf1, 1][..],
             &[0x66, 0x0f, 0x72, 0x71, 1][..], // memory destination
-            &[0x66, 0x40, 0x0f, 0x72, 0xf1, 1][..],
-            &[0x66, 0x42, 0x0f, 0x72, 0xf1, 1][..],
-            &[0x66, 0x48, 0x0f, 0x72, 0xf1, 1][..],
-            &[0x66, 0x45, 0x0f, 0x72, 0xf1, 1][..],
             &[0x66, 0x0f, 0x72, 0xf1][..],
             &[0x66, 0xf3, 0x0f, 0x72, 0xf1, 1][..],
             &[0xc5, 0xf9, 0x72, 0xf1, 1][..],
@@ -20357,10 +20667,6 @@ mod tests {
         for bytes in [
             &[0x0f, 0x73, 0xf1, 1][..],
             &[0x66, 0x0f, 0x73, 0x71, 1][..], // /6 memory destination
-            &[0x66, 0x40, 0x0f, 0x73, 0xf1, 1][..],
-            &[0x66, 0x42, 0x0f, 0x73, 0xf1, 1][..],
-            &[0x66, 0x48, 0x0f, 0x73, 0xf1, 1][..],
-            &[0x66, 0x45, 0x0f, 0x73, 0xf1, 1][..],
             &[0x66, 0x0f, 0x73, 0xf1][..],
             &[0x66, 0xf3, 0x0f, 0x73, 0xf1, 1][..],
             &[0xc5, 0xf9, 0x73, 0xf1, 1][..],
@@ -20431,10 +20737,6 @@ mod tests {
         for bytes in [
             &[0x0f, 0x73, 0xd1, 1][..],
             &[0x66, 0x0f, 0x73, 0x51, 1][..], // /2 memory destination
-            &[0x66, 0x40, 0x0f, 0x73, 0xd1, 1][..],
-            &[0x66, 0x42, 0x0f, 0x73, 0xd1, 1][..],
-            &[0x66, 0x48, 0x0f, 0x73, 0xd1, 1][..],
-            &[0x66, 0x45, 0x0f, 0x73, 0xd1, 1][..],
             &[0x66, 0x0f, 0x73, 0xd1][..],
             &[0x66, 0xf3, 0x0f, 0x73, 0xd1, 1][..],
             &[0xc5, 0xf9, 0x73, 0xd1, 1][..],
@@ -20465,10 +20767,6 @@ mod tests {
         for bytes in [
             &[0x0f, 0x73, 0xf1, 1][..],
             &[0x66, 0x0f, 0x73, 0x79, 1][..], // /7 memory destination
-            &[0x66, 0x40, 0x0f, 0x73, 0xf1, 1][..],
-            &[0x66, 0x42, 0x0f, 0x73, 0xf1, 1][..],
-            &[0x66, 0x48, 0x0f, 0x73, 0xf1, 1][..],
-            &[0x66, 0x45, 0x0f, 0x73, 0xf1, 1][..],
             &[0x66, 0x0f, 0x73, 0xf1][..],
             &[0x66, 0xf3, 0x0f, 0x73, 0xf1, 1][..],
             &[0xc5, 0xf9, 0x73, 0xf1, 1][..],
@@ -20524,10 +20822,6 @@ mod tests {
         }
         for bytes in [
             &[0x66, 0x0f, 0x73, 0x19, 1][..], // /3 memory
-            &[0x66, 0x40, 0x0f, 0x73, 0xd1, 1][..],
-            &[0x66, 0x42, 0x0f, 0x73, 0xd1, 1][..],
-            &[0x66, 0x48, 0x0f, 0x73, 0xd1, 1][..],
-            &[0x66, 0x45, 0x0f, 0x73, 0xd1, 1][..],
             &[0x66, 0xf3, 0x0f, 0x73, 0xd1, 1][..],
             &[0x66, 0x0f, 0x73, 0xd1][..],
         ] {
@@ -20722,10 +21016,6 @@ mod tests {
         for bytes in [
             &[0x0f, 0x72, 0xd1, 1][..],
             &[0x66, 0x0f, 0x72, 0x71, 1][..], // memory destination
-            &[0x66, 0x40, 0x0f, 0x72, 0xd1, 1][..],
-            &[0x66, 0x42, 0x0f, 0x72, 0xd1, 1][..],
-            &[0x66, 0x48, 0x0f, 0x72, 0xd1, 1][..],
-            &[0x66, 0x45, 0x0f, 0x72, 0xd1, 1][..],
             &[0x66, 0x0f, 0x72, 0xd1][..],
             &[0x66, 0xf3, 0x0f, 0x72, 0xd1, 1][..],
             &[0xc5, 0xf9, 0x72, 0xd1, 1][..],
@@ -20794,10 +21084,6 @@ mod tests {
         for bytes in [
             &[0x0f, 0x72, 0xe1, 1][..],
             &[0x66, 0x0f, 0x72, 0x61, 1][..], // memory destination
-            &[0x66, 0x40, 0x0f, 0x72, 0xe1, 1][..],
-            &[0x66, 0x42, 0x0f, 0x72, 0xe1, 1][..],
-            &[0x66, 0x48, 0x0f, 0x72, 0xe1, 1][..],
-            &[0x66, 0x45, 0x0f, 0x72, 0xe1, 1][..],
             &[0x66, 0xf3, 0x0f, 0x72, 0xe1, 1][..],
             &[0x66, 0x0f, 0x72, 0xe1][..],
             &[0xc5, 0xf9, 0x72, 0xe1, 1][..],
@@ -20846,12 +21132,8 @@ mod tests {
         for bytes in [
             &[0x0f, 0x71, 0xf1, 1][..],
             &[0x66, 0x0f, 0x71, 0xd9, 1][..],
-            &[0x66, 0x40, 0x0f, 0x71, 0xd1, 1][..],
             &[0x66, 0x0f, 0x71, 0x51, 1][..],
             &[0x66, 0x0f, 0x71, 0xd1][..],
-            &[0x66, 0x48, 0x0f, 0x71, 0xd1, 1][..],
-            &[0x66, 0x42, 0x0f, 0x71, 0xd1, 1][..],
-            &[0x66, 0x45, 0x0f, 0x71, 0xd1, 1][..],
             &[0xc5, 0xf9, 0x71, 0xd1, 1][..],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
@@ -20899,12 +21181,8 @@ mod tests {
         );
         for bytes in [
             &[0x0f, 0x71, 0xe1, 1][..],
-            &[0x66, 0x40, 0x0f, 0x71, 0xe1, 1][..],
             &[0x66, 0x0f, 0x71, 0x61, 1][..],
             &[0x66, 0x0f, 0x71, 0xe1][..],
-            &[0x66, 0x48, 0x0f, 0x71, 0xe1, 1][..],
-            &[0x66, 0x42, 0x0f, 0x71, 0xe1, 1][..],
-            &[0x66, 0x45, 0x0f, 0x71, 0xe1, 1][..],
             &[0xc5, 0xf9, 0x71, 0xe1, 1][..],
         ] {
             assert!(Memory::new(bytes).decode().is_err(), "{bytes:02x?}");
@@ -21614,8 +21892,6 @@ mod tests {
         }
         for bytes in [
             &[0xf2, 0x0f, 0x10, 0x01][..],             // memory form
-            &[0xf2, 0x48, 0x0f, 0x10, 0xc1][..],       // REX.W
-            &[0xf2, 0x42, 0x0f, 0x10, 0xc1][..],       // REX.X
             &[0xf2, 0x40, 0x41, 0x0f, 0x10, 0xc1][..], // duplicate REX
             &[0x40, 0xf2, 0x0f, 0x10, 0xc1][..],       // REX before F2
             &[0xf2, 0x0f, 0x10][..],
@@ -21679,8 +21955,6 @@ mod tests {
         for bytes in [
             &[0xf3, 0x0f, 0x10, 0x01][..],       // memory operand
             &[0x40, 0xf3, 0x0f, 0x10, 0xc1][..], // REX before mandatory prefix
-            &[0xf3, 0x48, 0x0f, 0x10, 0xc1][..],
-            &[0xf3, 0x42, 0x0f, 0x10, 0xc1][..],
             &[0xf3, 0x40, 0x41, 0x0f, 0x10, 0xc1][..],
             &[0xf3, 0x0f, 0x10][..],
             &[0xf3, 0x45, 0x0f, 0x10][..], // truncated ModR/M in a five-byte form
@@ -24268,8 +24542,6 @@ mod tests {
             &[0xf0, 0xf3, 0x0f, 0x11, 0xc1][..],       // LOCK
             &[0xf3, 0xf3, 0x0f, 0x11, 0xc1][..],       // duplicate mandatory prefix
             &[0x40, 0xf3, 0x0f, 0x11, 0xc1][..],       // REX before F3
-            &[0xf3, 0x48, 0x0f, 0x11, 0xc1][..],       // REX.W
-            &[0xf3, 0x42, 0x0f, 0x11, 0xc1][..],       // REX.X
             &[0xf3, 0x40, 0x41, 0x0f, 0x11, 0xc1][..], // duplicate REX
             &[0xf3, 0x0f, 0x11][..],
             &[0xf3, 0x45, 0x0f, 0x11][..],             // missing ModR/M
@@ -24323,8 +24595,6 @@ mod tests {
             &[0xf0, 0xf2, 0x0f, 0x11, 0xc1][..],       // LOCK
             &[0xf2, 0xf2, 0x0f, 0x11, 0xc1][..],       // duplicate mandatory prefix
             &[0x40, 0xf2, 0x0f, 0x11, 0xc1][..],       // REX before mandatory prefix
-            &[0xf2, 0x48, 0x0f, 0x11, 0xc1][..],       // REX.W
-            &[0xf2, 0x42, 0x0f, 0x11, 0xc1][..],       // REX.X
             &[0xf2, 0x40, 0x41, 0x0f, 0x11, 0xc1][..], // duplicate REX
             &[0xf2, 0x0f, 0x11][..],
             &[0xf2, 0x45, 0x0f, 0x11][..], // truncated ModR/M
@@ -24611,17 +24881,12 @@ mod tests {
                     "{bytes:02x?}"
                 );
             }
-            for bytes in [
-                vec![0x40, 0x41, 0x0f, opcode, 0xc1],
-                vec![0x48, 0x0f, opcode, 0xc1],
-                vec![0x42, 0x0f, opcode, 0xc1],
-            ] {
-                let mut memory = Memory::new(&bytes);
-                assert!(
-                    matches!(memory.decode(), Err(DecodeError::Unsupported { .. })),
-                    "{bytes:02x?}"
-                );
-            }
+            let bytes = vec![0x40, 0x41, 0x0f, opcode, 0xc1];
+            let mut memory = Memory::new(&bytes);
+            assert!(
+                matches!(memory.decode(), Err(DecodeError::Unsupported { .. })),
+                "{bytes:02x?}"
+            );
             for bytes in [
                 vec![0xc5, 0xf8, opcode, 0xc1],
                 vec![0xc4, 0xe1, 0x78, opcode, 0xc1],
@@ -24692,8 +24957,6 @@ mod tests {
             &[0x64, 0x0f, 0x28, 0xc1][..],
             &[0x67, 0x0f, 0x28, 0xc1][..],
             &[0xf0, 0x0f, 0x28, 0xc1][..],
-            &[0x48, 0x0f, 0x28, 0xc1][..],
-            &[0x42, 0x0f, 0x28, 0xc1][..],
             &[0x40, 0x41, 0x0f, 0x28, 0xc1][..],
             &[0xc5, 0xf8, 0x28, 0xc1][..],
             &[0x62, 0xf1, 0x7c, 0x08, 0x28, 0xc1][..],
@@ -24754,8 +25017,6 @@ mod tests {
             &[0x64, 0x64, 0x0f, 0x29, 0xc1][..],
             &[0x67, 0x0f, 0x29, 0xc1][..],
             &[0xf0, 0x0f, 0x29, 0xc1][..],
-            &[0x48, 0x0f, 0x29, 0xc1][..],
-            &[0x42, 0x0f, 0x29, 0xc1][..],
             &[0x40, 0x41, 0x0f, 0x29, 0xc1][..],
             &[0xc5, 0xf8, 0x29, 0xc1][..],
             &[0x62, 0xf1, 0x7c, 0x08, 0x29, 0xc1][..],
@@ -24828,8 +25089,6 @@ mod tests {
             &[0x64, 0x66, 0x0f, 0x28, 0xc1][..],
             &[0x67, 0x66, 0x0f, 0x28, 0xc1][..],
             &[0xf0, 0x66, 0x0f, 0x28, 0xc1][..],
-            &[0x66, 0x48, 0x0f, 0x28, 0xc1][..],
-            &[0x66, 0x42, 0x0f, 0x28, 0xc1][..],
             &[0x66, 0x0f, 0x28][..],
             &[0x66, 0x0f][..],
             &[0x66, 0xc5, 0xf9, 0x28, 0xc1][..],
@@ -24896,8 +25155,6 @@ mod tests {
             &[0x66, 0x64, 0x0f, 0x10, 0xc1][..],
             &[0x66, 0x67, 0x0f, 0x10, 0xc1][..],
             &[0x66, 0xf0, 0x0f, 0x10, 0xc1][..],
-            &[0x66, 0x48, 0x0f, 0x10, 0xc1][..],
-            &[0x66, 0x42, 0x0f, 0x10, 0xc1][..],
             &[0x66, 0xc5, 0xf9, 0x10, 0xc1][..],
             &[0x66, 0x62, 0xf1, 0xfd, 0x08, 0x10, 0xc1][..],
             &[0x66, 0x45, 0x0f, 0x10][..],
@@ -25040,8 +25297,6 @@ mod tests {
             &[0x64, 0x66, 0x0f, 0x29, 0xc1][..],
             &[0x67, 0x66, 0x0f, 0x29, 0xc1][..],
             &[0xf0, 0x66, 0x0f, 0x29, 0xc1][..],
-            &[0x66, 0x48, 0x0f, 0x29, 0xc1][..],
-            &[0x66, 0x42, 0x0f, 0x29, 0xc1][..],
             &[0xc5, 0xf9, 0x29, 0xc1][..],
             &[0x62, 0xf1, 0xfd, 0x08, 0x29, 0xc1][..],
             &[0x66, 0x0f, 0x29][..],

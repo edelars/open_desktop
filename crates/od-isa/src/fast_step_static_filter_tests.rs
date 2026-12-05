@@ -233,10 +233,17 @@ fn the_static_rule_admits_the_pinned_set_of_every_generated_decode() {
     // `decode_s7_32_x87` behind a CS/FS/GS override, which `apply_segment` takes now), 23
     // transcendental (`F2xm1` 19, `Fyl2x` 2, `Fyl2xp1` 2) and 16 `Fcmov*` (2 each) register forms
     // behind a REX or `67` byte, and 3 more `X87` decodes of the review follow-up (`DB E0`, `DB E1`, `DB E4`: FENI, FDISI and FSETPM, the no-operation `Fnop387`; 771 `X87` in all); and none admitted (the rule gives no x87 operation a class), so
-    // the admitted set and its hash are unchanged.
+    // the admitted set and its hash are unchanged. REX.W/REX.X on the register forms of MOVUPS,
+    // MOVUPD, MOVAPS, MOVAPD, MOVSD, MOVSS (`[F2|F3|66] 0F 10/11/28/29`) and PMOVMSKB (`66 0F D7`):
+    // 110 more decodes (the profile decoder takes them now; they were refused before) and none
+    // admitted (`fast_handler` gives these SSE operations no class; the numbers of the
+    // straight-line instructions, the control transfers and the admitted set, and its hash, are
+    // the same as before). The immediate shifts of XMM registers (`66 [REX] 0F 71/72/73 /digit
+    // ib`) under every REX, not only `0x41`: 20 more decodes and none admitted for the same
+    // reason.
     assert_eq!(
         (decodes, straight, transfers, admitted.len()),
-        (152_178, 32_208, 881, 33_089)
+        (152_308, 32_208, 881, 33_089)
     );
     assert_eq!(hash, 0x9173_c634_efcd_f113, "the admitted set changed");
 }

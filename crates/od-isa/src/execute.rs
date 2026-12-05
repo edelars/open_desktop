@@ -155816,6 +155816,236 @@ mod tests {
         }
     }
 
+    /// REX.W and REX.X on `66 0F D7` (PMOVMSKB r64, xmm; the mask goes into the whole register
+    /// and zero-extends, the mod = 11 form has no memory operand for REX.X to extend): every
+    /// general register 0-15 (REX.R) against every XMM 0-15 (REX.B), each with REX.W, REX.X and
+    /// both. The mask lands in the low 16 bits and the rest of the destination is zero, whatever the
+    /// destination held before; no other register and no flag changes.
+    #[test]
+    fn pmovmskb_with_rex_w_or_rex_x_zero_extends_the_mask_for_all_register_pairs() {
+        let patterns: [[u8; 16]; 4] = [
+            [0xff; 16],
+            [
+                0x80, 0, 0x80, 0, 0x80, 0, 0x80, 0, 0x80, 0, 0x80, 0, 0x80, 0, 0x80, 0,
+            ],
+            [0x7f; 16],
+            [0, 0, 0, 0, 0, 0, 0, 0x80, 0x80, 0, 0, 0, 0, 0, 0, 0x80],
+        ];
+        let mut checked = 0;
+        for overlay in [0x08u8, 0x02, 0x0a] {
+            for destination in 0..16u8 {
+                for source in 0..16u8 {
+                    let rex = 0x40 | overlay | ((destination >> 3) << 2) | (source >> 3);
+                    let modrm = 0xc0 | ((destination & 7) << 3) | (source & 7);
+                    let code = [0x66, rex, 0x0f, 0xd7, modrm];
+                    for xmm in &patterns {
+                        let mut memory = Memory::at(&code, 0x1000);
+                        let mut state = LongModeState::default();
+                        state.x87 = Some(X87State::fixture_seed());
+                        state.sse = Some(SseState {
+                            xmm: [[0xa5; 16]; 16],
+                            mxcsr: 0xe1a5_5a7e,
+                        });
+                        state.sse.as_mut().unwrap().xmm[usize::from(source)] = *xmm;
+                        state.gpr = std::array::from_fn(|i| 0xdead_beef_0000_0000 | i as u64);
+                        state.rip = 0x1000;
+                        state.rflags = 0x8d7 | crate::DF;
+                        let before = state.clone();
+                        let mask = xmm
+                            .iter()
+                            .enumerate()
+                            .fold(0u64, |mask, (i, byte)| mask | (u64::from(byte >> 7) << i));
+                        assert_eq!(
+                            step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+                            StepOutcome::Advanced,
+                            "{code:02x?}"
+                        );
+                        let mut expected = before;
+                        expected.rip += code.len() as u64;
+                        expected.gpr[usize::from(destination)] = mask;
+                        assert_eq!(state, expected, "{code:02x?} xmm={xmm:02x?}");
+                        assert!(memory.accesses.is_empty(), "PMOVMSKB accessed data");
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 3 * 16 * 16 * 4);
+    }
+
+    /// REX.W and REX.X on the register forms of all 13 instructions of the class (MOVUPS, MOVUPD,
+    /// MOVAPS, MOVAPD, MOVSD, MOVSS in both directions, and PMOVMSKB): the step ends in the state
+    /// of the same instruction with a REX that has neither bit (the operation does not depend on
+    /// them), for every pair of registers 0-15; the moves are also checked against the
+    /// architectural effect (MOVSD moves the low 64 bits, MOVSS the low 32, the rest of the
+    /// destination stays; the others copy all 128).
+    #[test]
+    fn register_moves_with_rex_w_or_rex_x_step_like_the_plain_rex_form() {
+        let forms: [(&[u8], u8); 13] = [
+            (&[], 0x10),
+            (&[], 0x11),
+            (&[], 0x28),
+            (&[], 0x29),
+            (&[0x66], 0x10),
+            (&[0x66], 0x11),
+            (&[0x66], 0x28),
+            (&[0x66], 0x29),
+            (&[0xf2], 0x10),
+            (&[0xf2], 0x11),
+            (&[0xf3], 0x10),
+            (&[0xf3], 0x11),
+            (&[0x66], 0xd7),
+        ];
+        let mut checked = 0;
+        for (prefix, opcode) in forms {
+            for overlay in [0x08u8, 0x02, 0x0a] {
+                for first in 0..16u8 {
+                    for second in 0..16u8 {
+                        let plain = 0x40 | ((first >> 3) << 2) | (second >> 3);
+                        let modrm = 0xc0 | ((first & 7) << 3) | (second & 7);
+                        let run_form = |rex: u8| {
+                            let mut code = prefix.to_vec();
+                            code.extend([rex, 0x0f, opcode, modrm]);
+                            let mut memory = Memory::at(&code, 0x1000);
+                            let mut state = LongModeState::default();
+                            state.rip = 0x1000;
+                            state.rflags = crate::DF | 2;
+                            state.x87 = Some(X87State::fixture_seed());
+                            state.sse = Some(SseState {
+                                xmm: std::array::from_fn(|register| {
+                                    std::array::from_fn(|i| {
+                                        (register as u8).wrapping_mul(16) + i as u8
+                                    })
+                                }),
+                                mxcsr: 0x1f80,
+                            });
+                            state.gpr = std::array::from_fn(|i| 0xdead_beef_0000_0000 | i as u64);
+                            let before = state.clone();
+                            assert_eq!(
+                                step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+                                StepOutcome::Advanced,
+                                "{code:02x?}"
+                            );
+                            assert!(memory.accesses.is_empty());
+                            (before, state)
+                        };
+                        let (before, with_overlay) = run_form(plain | overlay);
+                        let (_, without) = run_form(plain);
+                        assert_eq!(
+                            with_overlay, without,
+                            "{prefix:02x?} 0f {opcode:02x} {modrm:02x}"
+                        );
+                        let reg = ((modrm >> 3) & 7) | ((plain & 4) << 1);
+                        let rm = (modrm & 7) | ((plain & 1) << 3);
+                        let old = before.sse.as_ref().unwrap();
+                        if opcode == 0xd7 {
+                            let mask = old.xmm[usize::from(rm)]
+                                .iter()
+                                .enumerate()
+                                .fold(0u64, |mask, (i, byte)| mask | (u64::from(byte >> 7) << i));
+                            let mut expected = before.gpr;
+                            expected[usize::from(reg)] = mask;
+                            assert_eq!(with_overlay.gpr, expected);
+                            assert_eq!(with_overlay.sse, before.sse);
+                        } else {
+                            let store = matches!(opcode, 0x11 | 0x29);
+                            let (destination, source) = if store { (rm, reg) } else { (reg, rm) };
+                            let copied = match prefix {
+                                [0xf2] => 8,
+                                [0xf3] => 4,
+                                _ => 16,
+                            };
+                            let mut expected = old.xmm[usize::from(destination)];
+                            expected[..copied]
+                                .copy_from_slice(&old.xmm[usize::from(source)][..copied]);
+                            let new = with_overlay.sse.as_ref().unwrap();
+                            assert_eq!(new.xmm[usize::from(destination)], expected);
+                            assert_eq!(with_overlay.gpr, before.gpr);
+                        }
+                        assert_eq!(with_overlay.rflags, before.rflags);
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 13 * 3 * 16 * 16);
+    }
+
+    /// The immediate shifts of XMM registers (`66 [REX] 0F 71/72/73 /digit ib`, mod = 11) under every
+    /// REX 0x40-0x4f: the step equals the one of the same instruction with only REX.B kept; REX.B
+    /// selects XMM8-15; only the destination changes and the flags stay.
+    #[test]
+    fn xmm_immediate_shifts_with_any_rex_step_like_the_form_with_rex_b_only() {
+        // (opcode, ModR/M.reg)
+        let forms: [(u8, u8); 10] = [
+            (0x71, 2),
+            (0x71, 4),
+            (0x71, 6),
+            (0x72, 2),
+            (0x72, 4),
+            (0x72, 6),
+            (0x73, 2),
+            (0x73, 3),
+            (0x73, 6),
+            (0x73, 7),
+        ];
+        let mut checked = 0;
+        for (opcode, digit) in forms {
+            for rex in 0x40..=0x4fu8 {
+                for rm in 0..8u8 {
+                    let run_form = |rex: u8| {
+                        let code = [0x66, rex, 0x0f, opcode, 0xc0 | digit << 3 | rm, 3];
+                        let mut memory = Memory::at(&code, 0x1000);
+                        let mut state = LongModeState::default();
+                        state.rip = 0x1000;
+                        state.rflags = crate::DF | 2;
+                        state.x87 = Some(X87State::fixture_seed());
+                        state.sse = Some(SseState {
+                            xmm: std::array::from_fn(|register| {
+                                std::array::from_fn(|i| {
+                                    (register as u8)
+                                        .wrapping_mul(16)
+                                        .wrapping_add(i as u8)
+                                        .wrapping_add(0x81)
+                                })
+                            }),
+                            mxcsr: 0x1f80,
+                        });
+                        let before = state.clone();
+                        assert_eq!(
+                            step(&mut state, &mut memory, AccessContext::default()).unwrap(),
+                            StepOutcome::Advanced,
+                            "{code:02x?}"
+                        );
+                        assert!(memory.accesses.is_empty());
+                        (before, state)
+                    };
+                    let (before, with_rex) = run_form(rex);
+                    let (_, only_b) = run_form(0x40 | (rex & 1));
+                    assert_eq!(
+                        with_rex, only_b,
+                        "{opcode:02x} /{digit} rm {rm} rex {rex:02x}"
+                    );
+                    // Only the destination register (rm | REX.B << 3) changed, and it did change.
+                    let destination = usize::from(rm | (rex & 1) << 3);
+                    let (old, new) = (before.sse.as_ref().unwrap(), with_rex.sse.as_ref().unwrap());
+                    for register in 0..16 {
+                        assert_eq!(
+                            new.xmm[register] != old.xmm[register],
+                            register == destination,
+                            "{opcode:02x} /{digit} rm {rm} rex {rex:02x} xmm{register}"
+                        );
+                    }
+                    assert_eq!(with_rex.rip, 0x1006);
+                    assert_eq!(with_rex.rflags, before.rflags);
+                    assert_eq!(with_rex.gpr, before.gpr);
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 10 * 16 * 8);
+    }
+
     #[test]
     fn pmovmskb_missing_state_truncated_fetch_and_unstarted_run_are_atomic() {
         let code = [0x66, 0x0f, 0xd7, 0xc1];

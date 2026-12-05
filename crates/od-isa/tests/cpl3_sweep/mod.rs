@@ -148,6 +148,43 @@ pub fn decode(
     od_isa::long_decode::decode(&mut memory, RIP, context(PrivilegeLevel::Ring0))
 }
 
+/// A form decoded only since REX.W/REX.X were accepted where they have no effect (the frozen sweeps
+/// of C1/C2a keep it out, like the other forms the decoder gained later): the register forms of
+/// MOVUPS, MOVUPD, MOVAPS, MOVAPD, MOVSD, MOVSS (`[F2|F3|66] 0F 10/11/28/29`) and PMOVMSKB
+/// (`66 0F D7`) with REX.W or REX.X, and the immediate shifts of XMM registers (`66 0F 71/72/73
+/// /digit ib`) with a REX other than `0x41` (they took `0x41` and no REX before). Every such
+/// encoding was `Unsupported` before.
+pub fn is_rex_wx_register_form(instruction: &od_isa::long_decode::Instruction) -> bool {
+    use od_isa::long_decode::Operation as Op;
+    let Some(rex) = instruction.prefixes.rex else {
+        return false;
+    };
+    match instruction.operation {
+        Op::MovupsRegister { .. }
+        | Op::MovupdRegister { .. }
+        | Op::MovupdReverseRegister { .. }
+        | Op::MovapsRegister { .. }
+        | Op::MovapsReverseRegister { .. }
+        | Op::MovapdRegister { .. }
+        | Op::MovapdReverseRegister { .. }
+        | Op::MovsdRegister { .. }
+        | Op::MovsdStoreRegister { .. }
+        | Op::MovssRegister { .. }
+        | Op::PmovmskbXmmToGpr { .. } => rex & 0x0a != 0,
+        Op::PsrlwImmediateRegister { .. }
+        | Op::PsrawImmediateRegister { .. }
+        | Op::PsllwImmediateRegister { .. }
+        | Op::PsrldImmediateRegister { .. }
+        | Op::PsradImmediateRegister { .. }
+        | Op::PslldImmediateRegister { .. }
+        | Op::PsrlqImmediateRegister { .. }
+        | Op::PsrldqImmediateRegister { .. }
+        | Op::PsllqImmediateRegister { .. }
+        | Op::PslldqImmediateRegister { .. } => rex != 0x41,
+        _ => false,
+    }
+}
+
 /// Every encoding of the reduced sweep with its group (the first group that produced it), sorted
 /// by bytes and unique.
 pub fn encodings_with_groups() -> BTreeMap<Vec<u8>, String> {
