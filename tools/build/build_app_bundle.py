@@ -15,6 +15,11 @@ for it next to its own executable, so the slot is `Contents/Helpers/od-runner`. 
 caller passes an existing executable, in practice a debug build for development. Without `--runner` the bundle has no Windows support and
 VMHost does not offer the profile. The release signing, hardened-runtime review of the runner and notarization belong to stage 12.
 
+Windows installation needs several NVMe disks (media, target, payload). Until S8-20 is accepted that works only in the development profile
+`--s8-20-nvme-fixture` (with `--with-firmware` and `--runner`): the firmware is built by `build_firmware.py --s8-20-nvme-fixture` (handoff minor 20,
+no test application in the volume) and the runner must be built with `--features od-runner/s8-20-nvme-fixture`; this builder refuses a runner
+that is not (see `verify_runner_multi_nvme`: probed before the builds and again on the packaged file). It is not a product firmware (ADR-0034, ISSUE-807).
+
 The helper is signed first, then the application bundle (the same order as tests/system/vmhost_app_bundle_smoke.sh).
 Both use `--options runtime`; the application has no JIT entitlement and no App Sandbox (ADR-0006 (b)).
 Ad-hoc signing only: Developer ID and notarization belong to stage 12.
@@ -80,24 +85,29 @@ TOOLS_PATHS = (
 MAX_RAW = 128 * 1024 * 1024
 
 
-def prepare_firmware(staging: Path) -> tuple[Path, str]:
-    """Build the production ROM ourselves; never select an external or smoke image."""
+def prepare_firmware(staging: Path, nvme_fixture: bool = False) -> tuple[Path, str]:
+    """Build the ROM ourselves; never select an external or smoke image.
+
+    `nvme_fixture` selects the development multi-NVMe profile (handoff minor 20) instead of the production ROM.
+    """
     image = staging / "firmware.bin"
     env = os.environ.copy()
     env["CARGO_BUILD_JOBS"] = "1"
     env["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"] = "1"
     command = [sys.executable, str(ROOT / "tools/build/build_firmware.py"),
                "--out", str(image), "--target-dir", str(staging / "firmware-target")]
+    if nvme_fixture:
+        command.append("--s8-20-nvme-fixture")
     print("+ " + " ".join(command), file=sys.stderr, flush=True)
     if subprocess.run(command, cwd=ROOT, env=env).returncode:
         raise BuildError("firmware build failed")
     owned = staging / "firmware-owned.bin"
     _, digest = capture(image, owned, build_firmware.IMAGE_SIZE)
-    validate_firmware(owned, digest)
+    validate_firmware(owned, digest, nvme_fixture)
     return owned, digest
 
 
-def validate_firmware(path: Path, digest: str) -> None:
+def validate_firmware(path: Path, digest: str, nvme_fixture: bool = False) -> None:
     # Bounded capture/read: a replaced, oversized, or altered resource is refused.
     with tempfile.TemporaryDirectory(prefix="od-firmware-check-") as temp:
         snapshot = Path(temp) / "image"
@@ -106,9 +116,45 @@ def validate_firmware(path: Path, digest: str) -> None:
     if actual != digest:
         raise BuildError("firmware image SHA-256 mismatch")
     try:
-        build_firmware.validate_image(image)
+        fields = build_firmware.validate_image(image)
     except build_firmware.BuildError as error:
         raise BuildError(f"invalid firmware image: {error}") from error
+    # The profile is chosen explicitly; an image of the other profile is refused, not silently packaged.
+    expected = build_firmware.HANDOFF_MINOR_MULTI_NVME if nvme_fixture else build_firmware.HANDOFF_MINOR_MAX
+    if fields["handoff_minor_max"] != expected:
+        raise BuildError(f"firmware handoff minor is {fields['handoff_minor_max']}, expected {expected} "
+                         f"({'--s8-20-nvme-fixture profile' if nvme_fixture else 'production profile'})")
+
+
+def verify_runner_multi_nvme(runner: Path) -> None:
+    """Refuse an od-runner built without `od-runner/s8-20-nvme-fixture`.
+
+    Cheap behavioural probe, no file is touched: `boot-firmware` with two `--disk` options and a missing image. The
+    arguments are validated before any path is opened. Three outcomes: "N --disk options given, but the board has one
+    NVMe controller" (a build without the feature: refused); another `arguments` error (the probe says nothing: refused);
+    any later error kind such as `paths` (the two disks passed validation: accepted).
+    """
+    with tempfile.TemporaryDirectory(prefix="od-runner-probe-") as temp:
+        missing = Path(temp) / "missing"
+        command = [str(runner), "boot-firmware", "--image", str(missing / "firmware.bin"), "--com1-out", str(missing / "com1"),
+                   "--budget", "1", "--cpu-loop", "unified", "--guest", "windows", "--vcpus", "2", "--nvme-pci",
+                   "--disk", str(missing / "a"), "--disk", str(missing / "b")]
+        try:
+            result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise BuildError(f"cannot probe --runner for the multi-NVMe board: {error}") from error
+    try:
+        error = json.loads(result.stdout)["error"]
+        kind, detail = error["kind"], error["detail"]
+    except (ValueError, KeyError, TypeError) as error:
+        raise BuildError("--runner gave no recognizable answer to the multi-NVMe probe (is it an od-runner?)") from error
+    if "has one NVMe controller" in str(detail):
+        raise BuildError("--runner is built without the feature s8-20-nvme-fixture (one NVMe controller): rebuild it with "
+                         "`cargo build --release -p od-runner --features od-runner/s8-20-nvme-fixture`")
+    if kind == "arguments":
+        # The two disks were rejected for another reason: the probe says nothing about the board.
+        raise BuildError(f"--runner: the multi-NVMe probe gave no answer about the board (arguments error: {detail})")
+    # Any later kind (`paths`, `image_file`, ...) means the two disks passed argument validation.
 
 
 def capture(source: Path, destination: Path, limit: int) -> tuple[int, str]:
@@ -247,14 +293,14 @@ def build_products(configuration: str, pin: Path | None = None) -> Path:
 
 
 def assemble(bin_path: Path, output: Path, codesign: str, tools: tuple[Path, bytes, str, str] | None = None, firmware: tuple[Path, str] | None = None,
-             runner: Path | None = None) -> Path:
+             runner: Path | None = None, nvme_fixture: bool = False) -> Path:
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".opendesktop-", dir=output) as temp:
-        return assemble_staged(bin_path, Path(temp) / "OpenDesktop.app", output / "OpenDesktop.app", codesign, tools, firmware, runner)
+        return assemble_staged(bin_path, Path(temp) / "OpenDesktop.app", output / "OpenDesktop.app", codesign, tools, firmware, runner, nvme_fixture)
 
 
 def assemble_staged(bin_path: Path, app: Path, destination: Path, codesign: str, tools: tuple[Path, bytes, str, str] | None, firmware: tuple[Path, str] | None = None,
-                    runner: Path | None = None) -> Path:
+                    runner: Path | None = None, nvme_fixture: bool = False) -> Path:
     macos_dir = app / "Contents" / "MacOS"
     helper = app / HELPER_RELATIVE
     macos_dir.mkdir(parents=True)
@@ -266,6 +312,9 @@ def assemble_staged(bin_path: Path, app: Path, destination: Path, codesign: str,
     runner_helper = app / RUNNER_RELATIVE
     if runner is not None:
         shutil.copy2(runner, runner_helper)
+        if nvme_fixture:
+            # The file that is actually packaged, not the one probed minutes or hours earlier: a shared target/ may have been rebuilt meanwhile.
+            verify_runner_multi_nvme(runner_helper)
     shutil.copy2(INFO_PLIST, app / "Contents" / "Info.plist")
     shutil.copy2(APP_ICON, app / "Contents" / "Resources" / APP_ICON.name)
     shutil.copy2(UTF8PROC_LICENSE, license_dir / "LICENSE.md")
@@ -281,7 +330,7 @@ def assemble_staged(bin_path: Path, app: Path, destination: Path, codesign: str,
         resource_firmware = app / FIRMWARE_RESOURCE
         resource_firmware.parent.mkdir(parents=True)
         shutil.copyfile(source, resource_firmware)
-        validate_firmware(resource_firmware, firmware_digest)
+        validate_firmware(resource_firmware, firmware_digest, nvme_fixture)
     if tools:
         raw, catalog, release, digest = tools
         resource = app / "Contents" / "Resources" / "GuestTools" / release
@@ -302,21 +351,30 @@ def assemble_staged(bin_path: Path, app: Path, destination: Path, codesign: str,
     if tools:
         verify_bundle_tools(helper, resource, catalog, digest)
     if firmware:
-        validate_firmware(resource_firmware, firmware_digest)
+        validate_firmware(resource_firmware, firmware_digest, nvme_fixture)
     publish_app(app, destination)
     return destination
 
 
 
-def publish_app(app: Path, destination: Path) -> None:
-    """Atomically publish without replacing an existing deliverable on macOS."""
+RENAME_SWAP = 0x00000002  # renamex_np flags (<sys/stdio.h>)
+RENAME_EXCL = 0x00000004
+
+
+def rename_np(source: Path, destination: Path, flags: int) -> None:
+    """`renamex_np`: RENAME_EXCL fails if `destination` exists, RENAME_SWAP exchanges two existing paths atomically."""
     libc = ctypes.CDLL(None, use_errno=True)
     rename = libc.renamex_np
     rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
     rename.restype = ctypes.c_int
-    if rename(os.fsencode(app), os.fsencode(destination), 0x00000004) != 0:  # RENAME_EXCL
+    if rename(os.fsencode(source), os.fsencode(destination), flags) != 0:
         error = ctypes.get_errno()
         raise OSError(error, os.strerror(error), str(destination))
+
+
+def publish_app(app: Path, destination: Path) -> None:
+    """Atomically publish without replacing an existing deliverable on macOS."""
+    rename_np(app, destination, RENAME_EXCL)
 
 
 def main(argv: list[str]) -> int:
@@ -330,11 +388,18 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--tools-sha256", help="expected full raw image SHA-256")
     parser.add_argument("--image-tool", type=Path, help="existing od-image-tool executable")
     parser.add_argument("--with-firmware", action="store_true", help="build and package the project firmware ROM")
+    parser.add_argument("--s8-20-nvme-fixture", action="store_true",
+                        help="DEVELOPMENT profile until S8-20 is accepted (ADR-0034), not a product firmware: package the multi-NVMe ROM "
+                             "(build_firmware.py --s8-20-nvme-fixture, handoff minor 20) that a Windows installation needs; "
+                             "requires --with-firmware and a --runner built with od-runner/s8-20-nvme-fixture (checked)")
     parser.add_argument("--runner", type=Path, help="existing od-runner executable to put into Contents/Helpers/od-runner (profile windows-x64; never built here)")
     args = parser.parse_args(argv)
     supplied = (args.tools_manifest, args.tools_raw, args.tools_sha256, args.image_tool)
     if any(supplied) and not all(supplied):
         parser.error("--tools-manifest, --tools-raw, --tools-sha256 and --image-tool are required together")
+
+    if args.s8_20_nvme_fixture and not (args.with_firmware and args.runner is not None):
+        parser.error("--s8-20-nvme-fixture requires --with-firmware and --runner: the profile is useless without both")
 
     if sys.platform != "darwin":
         print("error: macOS only", file=sys.stderr)
@@ -343,14 +408,18 @@ def main(argv: list[str]) -> int:
         if not required.is_file():
             print(f"error: missing {required}", file=sys.stderr)
             return 1
+    if args.runner is not None:
+        args.runner = args.runner.resolve()  # `--runner od-runner` must name the file we check, not a PATH lookup of subprocess
     if args.runner is not None and not (args.runner.is_file() and os.access(args.runner, os.X_OK)):
         print(f"error: --runner is not an executable file: {args.runner}", file=sys.stderr)
         return 1
     try:
+        if args.s8_20_nvme_fixture:
+            verify_runner_multi_nvme(args.runner)  # fail before the long builds
         with tempfile.TemporaryDirectory(prefix="od-tools-") as staging_name:
             staging = Path(staging_name)
             tools = prepare_tools(args.tools_manifest, args.tools_raw, args.tools_sha256, args.image_tool, staging) if all(supplied) else None
-            firmware = prepare_firmware(staging) if args.with_firmware else None
+            firmware = prepare_firmware(staging, args.s8_20_nvme_fixture) if args.with_firmware else None
             pin = None
             if tools:
                 pin = staging / (hashlib.sha256(tools[1]).hexdigest() + ".pin")
@@ -365,7 +434,7 @@ def main(argv: list[str]) -> int:
                 bin_path = build_products(args.configuration, pin)
             if tools:
                 verify_pin(bin_path / "od-vmhost", hashlib.sha256(tools[1]).digest())
-            app = assemble(bin_path, args.output.resolve(), args.codesign, tools, firmware, args.runner.resolve() if args.runner else None)
+            app = assemble(bin_path, args.output.resolve(), args.codesign, tools, firmware, args.runner, args.s8_20_nvme_fixture)
     except (BuildError, OSError, ValueError, json.JSONDecodeError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1

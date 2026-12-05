@@ -69,6 +69,8 @@ IMAGE_SIZE = 0x0040_0000
 LINK_BASE = 0x0020_0000
 HANDOFF_MAJOR = 1
 HANDOFF_MINOR_MAX = 19
+# The experimental multi-NVMe profile (`--s8-20-nvme-fixture`); mirrors HANDOFF_MINOR_MULTI_NVME of firmware/uefi/src/handoff.rs.
+HANDOFF_MINOR_MULTI_NVME = 20
 CRC_OFFSET = 0x30
 
 # --smoke entry code (64-bit): mov al,'X' ; mov dx,0x3F8 ; out dx,al ; hlt
@@ -441,7 +443,7 @@ def build_image(
     raw = raw_path.read_bytes()
     if raw != elf[offset : offset + filesz]:
         raise BuildError("rust-objcopy output does not match the ELF PT_LOAD bytes")
-    minor = 20 if "s8-20-nvme-fixture" in features else HANDOFF_MINOR_MAX
+    minor = HANDOFF_MINOR_MULTI_NVME if "s8-20-nvme-fixture" in features else HANDOFF_MINOR_MAX
     image = assemble_image(raw, entry - LINK_BASE, handoff_minor_max=minor)
     fields = validate_image(image)
     if fields["handoff_minor_max"] != minor:

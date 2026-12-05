@@ -297,5 +297,161 @@ class FirmwarePackagingTests(unittest.TestCase):
         self.assertFalse((output / 'OpenDesktop.app').exists())
 
 
+def fake_image(minor):
+    """A structurally valid ODFWIMG1 image of the given handoff minor, without building any firmware."""
+    return bundle.build_firmware.assemble_image(bytes(bundle.build_firmware.HEADER_SIZE) + b'\x90' * 16,
+                                                bundle.build_firmware.HEADER_SIZE, handoff_minor_max=minor)
+
+
+class FirmwareProfileTests(unittest.TestCase):
+    """`--s8-20-nvme-fixture`: the development multi-NVMe profile of the packaged firmware (handoff minor 20)."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def write(self, name, data):
+        path = self.root / name
+        path.write_bytes(data)
+        return path, hashlib.sha256(data).hexdigest()
+
+    def test_profile_is_checked_in_both_directions(self):
+        production, production_digest = self.write('production', fake_image(bundle.build_firmware.HANDOFF_MINOR_MAX))
+        fixture, fixture_digest = self.write('fixture', fake_image(bundle.build_firmware.HANDOFF_MINOR_MULTI_NVME))
+        self.assertEqual(bundle.build_firmware.HANDOFF_MINOR_MULTI_NVME, 20)
+        bundle.validate_firmware(production, production_digest)
+        bundle.validate_firmware(fixture, fixture_digest, nvme_fixture=True)
+        with self.assertRaisesRegex(bundle.BuildError, 'expected 20'):
+            bundle.validate_firmware(production, production_digest, nvme_fixture=True)
+        with self.assertRaisesRegex(bundle.BuildError, 'expected 19'):
+            bundle.validate_firmware(fixture, fixture_digest)
+
+    def test_prepare_firmware_passes_the_flag_only_when_selected(self):
+        for selected in (False, True):
+            with self.subTest(nvme_fixture=selected):
+                commands = []
+                minor = bundle.build_firmware.HANDOFF_MINOR_MULTI_NVME if selected else bundle.build_firmware.HANDOFF_MINOR_MAX
+                def fake_build(command, cwd=None, env=None):
+                    commands.append(command)
+                    Path(command[command.index('--out') + 1]).write_bytes(fake_image(minor))
+                    return type('Result', (), {'returncode': 0})()
+                stage = self.root / f'stage-{selected}'
+                stage.mkdir()
+                with patch.object(bundle.subprocess, 'run', side_effect=fake_build):
+                    image, digest = bundle.prepare_firmware(stage, selected)
+                self.assertEqual('--s8-20-nvme-fixture' in commands[0], selected)
+                self.assertEqual(digest, hashlib.sha256(image.read_bytes()).hexdigest())
+        # An image of the wrong profile coming out of the build is refused.
+        def wrong_build(command, cwd=None, env=None):
+            Path(command[command.index('--out') + 1]).write_bytes(fake_image(bundle.build_firmware.HANDOFF_MINOR_MAX))
+            return type('Result', (), {'returncode': 0})()
+        stage = self.root / 'stage-wrong'
+        stage.mkdir()
+        with patch.object(bundle.subprocess, 'run', side_effect=wrong_build), self.assertRaises(bundle.BuildError):
+            bundle.prepare_firmware(stage, True)
+
+    def test_assemble_validates_the_packaged_resource_against_the_profile(self):
+        products = self.root / 'products'
+        products.mkdir()
+        (products / 'OpenDesktop').write_bytes(b'app')
+        (products / 'od-vmhost').write_bytes(b'helper')
+        image, digest = self.write('firmware.bin', fake_image(bundle.build_firmware.HANDOFF_MINOR_MULTI_NVME))
+        with patch.object(bundle, 'run', return_value=''):
+            result = bundle.assemble(products, self.root / 'output-fixture', 'codesign', firmware=(image, digest), nvme_fixture=True)
+            self.assertEqual((result / bundle.FIRMWARE_RESOURCE).read_bytes(), image.read_bytes())
+            # The same image is refused as a production resource: nothing is published.
+            with self.assertRaises(bundle.BuildError):
+                bundle.assemble(products, self.root / 'output-plain', 'codesign', firmware=(image, digest))
+        self.assertFalse((self.root / 'output-plain' / 'OpenDesktop.app').exists())
+
+    def runner(self, name, stdout):
+        path = self.root / name
+        path.write_text('#!/bin/sh\ncat <<\'EOF\'\n' + stdout + '\nEOF\n')
+        path.chmod(0o755)
+        return path
+
+    def test_runner_without_the_feature_is_refused(self):
+        refusal = json.dumps({'command': 'boot-firmware', 'error': {'kind': 'arguments', 'detail': '2 --disk options given, but the board has one NVMe '
+                                                                                       'controller; several disks need the multi-controller board (S8-20)'}})
+        with self.assertRaisesRegex(bundle.BuildError, 'without the feature s8-20-nvme-fixture'):
+            bundle.verify_runner_multi_nvme(self.runner('plain', refusal))
+
+    def test_runner_with_the_feature_is_accepted(self):
+        paths = json.dumps({'command': 'boot-firmware', 'error': {'detail': '/missing/a: No such file or directory', 'kind': 'paths'}})
+        bundle.verify_runner_multi_nvme(self.runner('featured', paths))
+
+    def test_probe_distinguishes_three_outcomes(self):
+        # Any later kind than `arguments` proves the two disks passed validation.
+        bundle.verify_runner_multi_nvme(self.runner('image', json.dumps({'error': {'kind': 'image_file', 'detail': 'no such image'}})))
+        # Another arguments error says nothing about the board: refused, with the detail shown.
+        other = self.runner('other', json.dumps({'error': {'kind': 'arguments', 'detail': '--budget is required'}}))
+        with self.assertRaisesRegex(bundle.BuildError, 'no answer about the board.*--budget is required'):
+            bundle.verify_runner_multi_nvme(other)
+
+    def test_runner_replaced_after_the_early_probe_is_refused_at_packaging(self):
+        products = self.root / 'products'
+        products.mkdir()
+        (products / 'OpenDesktop').write_bytes(b'app')
+        (products / 'od-vmhost').write_bytes(b'helper')
+        image, digest = self.write('firmware.bin', fake_image(bundle.build_firmware.HANDOFF_MINOR_MULTI_NVME))
+        featured = self.runner('featured', json.dumps({'error': {'kind': 'paths', 'detail': 'missing'}}))
+        bundle.verify_runner_multi_nvme(featured)  # the early probe passes ...
+        plain = self.runner('plain', json.dumps({'error': {'kind': 'arguments', 'detail': '2 --disk options given, but the board has one NVMe controller'}}))
+        featured.write_bytes(plain.read_bytes())  # ... then another build replaces the file before it is packaged
+        with patch.object(bundle, 'run', return_value=''):
+            with self.assertRaisesRegex(bundle.BuildError, 'without the feature'):
+                bundle.assemble(products, self.root / 'output', 'codesign', firmware=(image, digest), runner=featured, nvme_fixture=True)
+        self.assertFalse((self.root / 'output' / 'OpenDesktop.app').exists())
+
+    def test_relative_runner_name_is_resolved_before_it_is_checked_and_probed(self):
+        self.runner('od-runner', '{}')
+        previous = os.getcwd()
+        os.chdir(self.root)
+        self.addCleanup(os.chdir, previous)
+        with patch.object(bundle, 'verify_runner_multi_nvme', side_effect=bundle.BuildError('stop')) as probe, patch.object(bundle.sys, 'stderr'):
+            self.assertEqual(bundle.main(['--s8-20-nvme-fixture', '--with-firmware', '--runner', 'od-runner']), 1)
+        self.assertEqual(probe.call_args.args[0], (self.root / 'od-runner').resolve())
+
+    def test_unrecognizable_runner_is_refused(self):
+        for name, output in [('text', 'not json'), ('no-error', '{"status": "ok"}')]:
+            with self.subTest(name=name), self.assertRaisesRegex(bundle.BuildError, 'recognizable answer'):
+                bundle.verify_runner_multi_nvme(self.runner(name, output))
+        with self.assertRaisesRegex(bundle.BuildError, 'cannot probe'):
+            bundle.verify_runner_multi_nvme(self.root / 'absent')
+
+    def test_probe_sends_two_disks_and_touches_no_file(self):
+        seen = self.root / 'argv'
+        script = self.root / 'recording'
+        script.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > {seen}\n'
+                          'echo \'{"error": {"kind": "paths", "detail": "paths"}}\'\n')
+        script.chmod(0o755)
+        bundle.verify_runner_multi_nvme(script)
+        argv = seen.read_text().split()
+        self.assertEqual(argv.count('--disk'), 2)
+        self.assertEqual(argv[0], 'boot-firmware')
+        missing = [Path(argv[i + 1]) for i, arg in enumerate(argv) if arg in ('--image', '--com1-out', '--disk')]
+        self.assertTrue(all(not path.exists() for path in missing))
+
+    def test_profile_requires_firmware_and_runner(self):
+        runner = self.root / 'od-runner'
+        runner.write_bytes(b'x')
+        runner.chmod(0o755)
+        for arguments in (['--s8-20-nvme-fixture'], ['--s8-20-nvme-fixture', '--with-firmware'],
+                          ['--s8-20-nvme-fixture', '--runner', str(runner)]):
+            with self.subTest(arguments=arguments), patch.object(bundle.sys, 'stderr'), self.assertRaises(SystemExit) as caught:
+                bundle.main(arguments)
+            self.assertEqual(caught.exception.code, 2)
+
+    def test_incompatible_runner_stops_main_before_any_build(self):
+        runner = self.runner('plain', json.dumps({'error': {'kind': 'arguments', 'detail': '2 --disk options given, but the board has one NVMe controller'}}))
+        with patch.object(bundle, 'build_products') as build, patch.object(bundle, 'prepare_firmware') as firmware, \
+                patch.object(bundle.sys, 'stderr'):
+            status = bundle.main(['--s8-20-nvme-fixture', '--with-firmware', '--runner', str(runner), '--output', str(self.root / 'out')])
+        self.assertEqual(status, 1)
+        build.assert_not_called()
+        firmware.assert_not_called()
+
+
 if __name__ == '__main__':
     unittest.main()
