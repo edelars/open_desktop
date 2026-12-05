@@ -155,10 +155,12 @@ class InstallTests(TempDirTestCase):
     def test_leftover_of_a_live_parallel_run_is_not_touched(self):
         make_app(self.dest / f".OpenDesktop.app.new-{os.getpid()}", marker=b"in use by a live run")
         make_app(self.dest / ".OpenDesktop.app.old-nopid", marker=b"no pid in the name")
+        make_app(self.dest / ".OpenDesktop.app.new-2147483648", marker=b"a number that is no pid")
         with patch.object(install_app, "warn") as warn:
             install_app.clean_leftovers(self.dest, OURS)
-        self.assertEqual(self.names(), [f".OpenDesktop.app.new-{os.getpid()}", ".OpenDesktop.app.old-nopid"])
-        self.assertEqual(warn.call_count, 2)
+        self.assertEqual(self.names(), sorted([f".OpenDesktop.app.new-{os.getpid()}", ".OpenDesktop.app.new-2147483648",
+                                               ".OpenDesktop.app.old-nopid"]))
+        self.assertEqual(warn.call_count, 3)
         # Permission denied means that the process exists too.
         with patch.object(install_app.os, "kill", side_effect=PermissionError):
             self.assertTrue(install_app.pid_alive(dead_pid()))

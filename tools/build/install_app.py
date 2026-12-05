@@ -46,7 +46,7 @@ RUNNER_FEATURE = "od-runner/s8-20-nvme-fixture"
 # The same directory and layout as tests/system/install_fixture_route_smoke.py `build`.
 RUNNER_TARGET = ROOT / "target" / "install-fixture"
 LEFTOVER_PATTERNS = (f".{APP_NAME}.new-*", f".{APP_NAME}.old-*")
-LEFTOVER_PID = re.compile(r"\.(?:new|old)-(\d+)$")
+LEFTOVER_PID = re.compile(r"\.(?:new|old)-(\d{1,9})$")  # more digits are no pid: os.kill would overflow
 
 
 class InstallError(Exception):
