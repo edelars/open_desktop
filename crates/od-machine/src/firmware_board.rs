@@ -6986,6 +6986,7 @@ mod tests {
     mod audio_board;
     mod nic_board;
     mod pci_intx_table;
+    mod single_step_trap;
     mod xhci_board;
     mod xhci_smp;
     use super::*;
