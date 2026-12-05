@@ -1,8 +1,12 @@
 use super::*;
+use crate::input_adapter::{
+    INPUT_BATCH_CAPACITY, InputAdapter, InputBatch, WHEEL_LIMIT_PER_RECORD,
+};
 use od_machine::{
     AccessWidth, DISPLAY_FRAMEBUFFER_BASE, DISPLAY_REGISTERS_BASE, FIRMWARE_IMAGE_BYTES,
-    FIRMWARE_LINK_BASE, GuestPhysicalAddress, XhciConfig,
+    FIRMWARE_LINK_BASE, GuestPhysicalAddress, InputEvent, XhciConfig,
 };
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 fn firmware_image(code: &[u8]) -> Vec<u8> {
@@ -204,7 +208,7 @@ fn registry_owner_operations_reject_a_different_thread() {
 
 #[test]
 fn queue_full_is_atomic_and_preserves_fifo_and_accepted_held_state() {
-    let mut queue = LogicalInputQueue::default();
+    let mut queue = InputAdapter::default();
     for _ in 0..INPUT_BATCH_CAPACITY {
         queue
             .enqueue(
@@ -243,7 +247,7 @@ fn queue_full_is_atomic_and_preserves_fifo_and_accepted_held_state() {
 
 #[test]
 fn stale_epoch_and_button_down_without_current_accepted_position_are_rejected() {
-    let mut queue = LogicalInputQueue::default();
+    let mut queue = InputAdapter::default();
     assert_eq!(
         queue.enqueue(
             FirmwareInputRecord::PointerMotion {
@@ -279,7 +283,7 @@ fn stale_epoch_and_button_down_without_current_accepted_position_are_rejected() 
 
 #[test]
 fn stale_button_down_cannot_reappear_in_a_new_epoch_full_mask() {
-    let mut queue = LogicalInputQueue::default();
+    let mut queue = InputAdapter::default();
     for record in [
         FirmwareInputRecord::PointerMotion {
             absolute: Some(AbsolutePointerV1 {
@@ -346,7 +350,7 @@ fn stale_button_down_cannot_reappear_in_a_new_epoch_full_mask() {
 #[test]
 fn int32_wheel_extremes_drain_in_bounded_i8_chunks_and_retain_residual() {
     for wheel in [i32::MAX, i32::MIN] {
-        let mut queue = LogicalInputQueue::default();
+        let mut queue = InputAdapter::default();
         queue
             .enqueue(
                 FirmwareInputRecord::PointerMotion {
@@ -374,11 +378,13 @@ fn int32_wheel_extremes_drain_in_bounded_i8_chunks_and_retain_residual() {
         });
         let expected_chunk = if wheel > 0 { 127 } else { -127 };
         assert_eq!(sum, i64::from(expected_chunk));
+        // The record carries at most the per-record limit; the rest is saturated at the door.
+        let accepted = wheel.clamp(-WHEEL_LIMIT_PER_RECORD, WHEEL_LIMIT_PER_RECORD);
         let residual = match queue.batches.front() {
             Some(InputBatch::Motion { wheel_residual, .. }) => *wheel_residual,
             _ => panic!("large wheel delta must remain at the FIFO head"),
         };
-        assert_eq!(i64::from(wheel) - sum, residual);
+        assert_eq!(i64::from(accepted) - sum, residual);
         assert!(residual.signum() == i64::from(wheel).signum());
         let mut next_events = Vec::new();
         queue.service_at(false, 0, |batch| {
@@ -401,7 +407,7 @@ fn int32_wheel_extremes_drain_in_bounded_i8_chunks_and_retain_residual() {
 
 #[test]
 fn focus_lost_snapshots_accepted_state_and_releases_materialized_state_atomically() {
-    let mut queue = LogicalInputQueue::default();
+    let mut queue = InputAdapter::default();
     queue
         .enqueue(
             FirmwareInputRecord::Key {
@@ -553,4 +559,29 @@ fn endpoint_info_reports_zero_epoch_when_display_is_inactive_after_reset() {
     let info = registry.input_endpoint_info(endpoint).unwrap();
     assert!(!info.display_mode_active);
     assert_eq!(info.mode_epoch, 0);
+}
+
+#[test]
+fn adapter_counters_add_the_device_side_numbers_of_the_loaded_board() {
+    let registry = FirmwareMachineRegistry::default();
+    let machine = registry
+        .create_firmware_machine(&firmware_image(&[0xF4]), &xhci_config())
+        .unwrap();
+    let endpoint = registry.bind_input(machine).unwrap();
+    registry
+        .submit_input(
+            endpoint,
+            FirmwareInputRecord::Key {
+                usage: 0x04,
+                pressed: true,
+            },
+        )
+        .unwrap();
+    let owner = registry.owner(machine).unwrap();
+    let owner = lock(&owner);
+    let counters = owner.input.counters(owner.board.hid_devices().as_ref());
+    assert_eq!(
+        (counters.accepted, counters.coalesced, counters.dropped),
+        (1, 0, 0)
+    );
 }

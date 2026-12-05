@@ -360,6 +360,7 @@ pub(crate) fn run_windows_interleaved_with_hook(
                 pit_ioapic_source: parts.pit_ioapic_source.clone(),
                 stop_on_pit_write: parts.pit_ioapic_source.is_some(),
                 nvme: parts.nvme.clone(),
+                xhci: parts.xhci.clone(),
                 #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
                 nvme_scalar: false,
                 uart_irq_source: parts.uart_irq_source,
@@ -535,8 +536,10 @@ mod tests {
         assert!(parts.rdtsc_clock.is_some());
     }
 
+    /// The Windows parallel loop serves the xHCI (plan I-1, part 2); the Linux parallel loop
+    /// (`thread_parts`) still refuses the board, its guest does not take the IOAPIC INTx line.
     #[test]
-    fn parallel_windows_parts_refuse_xhci() {
+    fn parallel_windows_parts_serve_xhci_and_linux_parts_refuse_it() {
         let config = crate::FirmwareBoardConfig {
             vcpu_count: 2,
             pci_ecam: true,
@@ -550,9 +553,16 @@ mod tests {
                 .unwrap();
         board.set_execution_mode(ExecutionMode::Parallel);
         assert_eq!(
-            board.windows_thread_parts().err(),
+            board.thread_parts().err(),
             Some(FirmwareBoardError::Config(
                 "thread_parts: xHCI is not supported by parallel execution"
+            ))
+        );
+        // The INTx chain is part of the parts' contract: without the IOAPIC route there is none.
+        assert_eq!(
+            board.windows_thread_parts().err(),
+            Some(FirmwareBoardError::Config(
+                "quantum parts: the xHCI needs the IOAPIC interrupt chain"
             ))
         );
     }
@@ -971,6 +981,7 @@ mod tests {
             pit,
             pit_ioapic_source,
             nvme,
+            xhci,
             uart_irq_source,
             uart_ioapic_source,
             rdtsc_clock,
@@ -990,6 +1001,7 @@ mod tests {
             pit_ioapic_source,
             stop_on_pit_write: false,
             nvme,
+            xhci,
             #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
             nvme_scalar: false,
             uart_irq_source,
@@ -2124,6 +2136,7 @@ mod tests {
                 pit_ioapic_source: parts.pit_ioapic_source.clone(),
                 stop_on_pit_write: false,
                 nvme: parts.nvme.clone(),
+                xhci: parts.xhci.clone(),
                 #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
                 nvme_scalar: false,
                 uart_irq_source: parts.uart_irq_source,

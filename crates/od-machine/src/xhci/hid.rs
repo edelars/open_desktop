@@ -487,6 +487,10 @@ impl UsbDevice for HidDevice {
         })
     }
 
+    fn reporting(&self) -> bool {
+        self.with(|state| state.reporting())
+    }
+
     fn set_interrupt_endpoint_active(&mut self, active: bool) {
         self.with(|state| {
             state.active = active;

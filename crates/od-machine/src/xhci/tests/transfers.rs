@@ -1388,8 +1388,8 @@ fn interrupt_in_naks_until_a_report_is_ready_without_a_new_doorbell() {
     f.rig.put_ring(INTERRUPT_RING, &[normal_trb(BUF, 8, IOC)]);
     f.ring(EP3);
     assert!(
-        f.rig.xhci.service_pending(),
-        "the endpoint polls the device"
+        !f.rig.xhci.service_pending(),
+        "an endpoint that polls an empty device is not work (the NAK ended it)"
     );
     f.rig.service();
     assert!(f.rig.events().is_empty());

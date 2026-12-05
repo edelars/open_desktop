@@ -645,6 +645,8 @@ pub(crate) struct ThreadQuantumEnv<'a> {
     pub(crate) pit_ioapic_source: Option<crate::pit_ioapic_irq_source::PitIoapicIrqSource>,
     pub(crate) stop_on_pit_write: bool,
     pub(crate) nvme: Vec<crate::NvmeHandle>,
+    /// The xHCI and its INTx line when the board has the controller (see [`Self::service_xhci`]).
+    pub(crate) xhci: Option<crate::xhci::irq_source::XhciIntxLine>,
     #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
     pub(crate) nvme_scalar: bool,
     pub(crate) uart_irq_source: Option<&'a UartPicIrqSource>,
@@ -712,6 +714,33 @@ impl ThreadQuantumEnv<'_> {
             }
         }
         false
+    }
+
+    /// Serve the xHCI when a guest register write, the host's input or its virtual-time work (a
+    /// port reset that came due) left something to do, and present the INTx level to the IOAPIC
+    /// at once: the level follows the controller's registers, so a guest write that clears
+    /// Interrupter 0's IP lowers it here, before the guest's EOI, whichever vCPU wrote. The level
+    /// is presented with a wait for the controller (this thread holds no lock; a controller held
+    /// by another vCPU's MMIO access or by the host's push is released at once), because a missed
+    /// presentation would leave the previous level in the IOAPIC. The level is presented after the
+    /// controller was served and also when it only may have changed (this vCPU's own write may
+    /// have dropped it while a peer served the controller and merely sampled). The hot path is
+    /// two atomic loads (`XhciHandle::service_due`, `level_may_have_changed`); with no controller
+    /// on the board, a test of an `Option`.
+    pub(crate) fn service_xhci(&self) {
+        let Some(line) = &self.xhci else {
+            return;
+        };
+        let xhci = line.xhci();
+        let served = xhci.service_due();
+        if served {
+            xhci.service_ram(self.bus.physical_memory(), |_| {});
+        }
+        // Present the level also when another thread served the controller meanwhile: this
+        // vCPU's own write may have dropped it, and the server only samples without waiting.
+        if served || xhci.level_may_have_changed() {
+            line.publish_waiting();
+        }
     }
 
     /// Take the outstanding device-time requests from the shared board.
@@ -833,6 +862,7 @@ pub(crate) fn run_shared_set_quantum(
             ));
         }
     }
+    env.service_xhci();
     if let Some(pending) = nvme_pending.as_deref_mut() {
         let continuation = *pending;
         if continuation
@@ -871,7 +901,7 @@ pub(crate) fn run_shared_set_quantum(
             rdtsc_clock: env.rdtsc_clock,
             parallel_time: env.parallel_time.as_deref(),
             check_acpi_stop: true,
-            stop_after_mmio: nvme_pending.is_some(),
+            stop_after_mmio: nvme_pending.is_some() || env.xhci.is_some(),
             stop_on_pit_write: env.stop_on_pit_write,
             irq_epoch,
             windows_interleaved,
@@ -927,6 +957,9 @@ pub(crate) fn run_shared_set_quantum(
     // or before the worker publishes budget exhaustion for an exact-budget doorbell write.
     if mmio_written && let Some(pending) = nvme_pending {
         *pending = env.service_nvme_until(stop, &mut |_| {});
+    }
+    if mmio_written {
+        env.service_xhci();
     }
     *machine_stop = env.machine_stop_request();
     Ok(executed)

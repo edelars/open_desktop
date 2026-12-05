@@ -31,10 +31,10 @@ use crate::pci_ecam::{
 };
 use crate::{
     AccessWidth, BusDevice, DeviceAccess, DeviceError, GuestPhysicalRange, IoSpace, MachineBus,
-    VirtualClockHandle,
+    PhysicalMemory, VirtualClockHandle,
 };
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Input events the machine queues for the controller (contract section 16), and the ones one
@@ -169,6 +169,34 @@ impl Hw {
     }
 }
 
+/// The facts the vCPU quanta and the interrupt chain read without the controller's lock. Every
+/// write happens under that lock, after the state change it reports, so a reader that sees a flag
+/// down has missed nothing that was not also reported to the thread that made the change.
+#[derive(Debug)]
+pub(crate) struct Signals {
+    /// `service` has something to do (a register write, input, or work it left behind): the one
+    /// atomic load of the hot path of every quantum.
+    work: AtomicBool,
+    /// The INTx level may have changed since the interrupt line last took it.
+    level: AtomicBool,
+    /// The earliest virtual time at which a port reset completes; `u64::MAX` when none runs.
+    port_deadline: AtomicU64,
+    /// A HID device is configured by the guest and its Interrupt IN endpoint runs (the driver
+    /// is ready for input); updated under the controller lock.
+    hid_ready: AtomicBool,
+}
+
+impl Signals {
+    fn new() -> Self {
+        Self {
+            work: AtomicBool::new(false),
+            level: AtomicBool::new(false),
+            port_deadline: AtomicU64::new(u64::MAX),
+            hid_ready: AtomicBool::new(false),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct XhciState {
     config: XhciConfig,
@@ -177,6 +205,9 @@ pub(crate) struct XhciState {
     hw: Hw,
     ignored_doorbells: u64,
     ram_accesses: u64,
+    /// Times IP went up (a new interrupt for the driver), since creation: an upper bound of the
+    /// handler entries the controller can cause.
+    ip_episodes: u64,
     /// Events written since creation (not reset by HCRST); `service` reports the difference.
     events_written: u64,
     hse_cause: Option<HseCause>,
@@ -188,6 +219,7 @@ pub(crate) struct XhciState {
     /// A guest register write or a queued input event since the last `service`. Shared with the
     /// handle so that the run loop reads it at every instruction boundary without the state lock.
     host_dirty: Arc<AtomicBool>,
+    signals: Arc<Signals>,
 }
 
 /// The devices behind the root ports (they outlive HCRST; HCRST resets them).
@@ -218,7 +250,12 @@ impl GuestDma for CountingDma<'_> {
 }
 
 impl XhciState {
-    fn new(config: XhciConfig, clock: VirtualClockHandle, host_dirty: Arc<AtomicBool>) -> Self {
+    fn new(
+        config: XhciConfig,
+        clock: VirtualClockHandle,
+        host_dirty: Arc<AtomicBool>,
+        signals: Arc<Signals>,
+    ) -> Self {
         Self {
             config,
             clock,
@@ -226,6 +263,7 @@ impl XhciState {
             hw: Hw::new(),
             ignored_doorbells: 0,
             ram_accesses: 0,
+            ip_episodes: 0,
             events_written: 0,
             hse_cause: None,
             devices: Devices(std::array::from_fn(|_| {
@@ -234,7 +272,42 @@ impl XhciState {
             input: VecDeque::new(),
             endpoint_active: [false; MAX_PORTS],
             host_dirty,
+            signals,
         }
+    }
+
+    /// A guest register write, a PCI configuration write or queued host input: `service` is due
+    /// and the INTx level may have moved. Called under the lock after the change.
+    fn kick(&self) {
+        self.host_dirty.store(true, Ordering::Relaxed);
+        self.kick_quiet();
+    }
+
+    /// [`Self::kick`] without the guest-write wake-up flag (`wakeup_pending`): board setup and PCI
+    /// configuration changes.
+    fn kick_quiet(&self) {
+        self.signals.work.store(true, Ordering::Release);
+        self.signals.level.store(true, Ordering::Release);
+    }
+
+    /// Whether `service` would do anything now (without polling the ports): what the work flag
+    /// is set to after a call. An Interrupt IN endpoint polling an empty device is not work.
+    fn service_wanted(&self) -> bool {
+        self.input_deliverable() || self.dma_enabled() && self.work_pending()
+    }
+
+    /// The earliest completion of a running port reset, published for the hot path.
+    fn publish_port_deadline(&self) {
+        let deadline = self
+            .hw
+            .ports
+            .iter()
+            .filter_map(Port::reset_deadline)
+            .min()
+            .unwrap_or(u64::MAX);
+        self.signals
+            .port_deadline
+            .store(deadline, Ordering::Release);
     }
 
     /// The PCI configuration at board creation: reserved project identity (as the NVMe endpoint;
@@ -262,9 +335,12 @@ impl XhciState {
             .iter_mut()
             .for_each(|device| device.host_controller_reset());
         self.input.clear();
-        self.sync_endpoint_activity();
+        self.sync_endpoint_activity(); // also publishes hid_endpoints_configured
         self.pci = Self::initial_pci();
         self.host_dirty.store(false, Ordering::Relaxed);
+        self.signals.work.store(false, Ordering::Release);
+        self.signals.level.store(true, Ordering::Release);
+        self.publish_port_deadline();
     }
 
     fn now_ns(&self) -> u64 {
@@ -282,14 +358,22 @@ impl XhciState {
 
     /// Completes port resets whose virtual time has come.
     fn poll_ports(&mut self) {
+        // Nothing runs: no clock read (the clock is behind its own lock).
+        if self.signals.port_deadline.load(Ordering::Acquire) == u64::MAX {
+            return;
+        }
         let now = self.now_ns();
         for (port, device) in self.hw.ports.iter_mut().zip(self.devices.0.iter_mut()) {
             if let Some(newly_changed) = port.poll(now) {
                 // The bus reset returns the device to the Default state.
                 device.reset();
                 self.hw.pcd |= newly_changed;
+                // A completed reset owes a Port Status Change Event.
+                self.signals.work.store(true, Ordering::Release);
             }
         }
+        self.publish_hid_ready();
+        self.publish_port_deadline();
     }
 
     /// INTx level of Interrupter 0 (contract section 5): IP with IE and INTE, or a Host
@@ -315,8 +399,9 @@ impl XhciState {
     /// unacknowledged or the event blocks its interrupt (BEI).
     fn note_event_written(&mut self, raise_interrupt: bool) {
         self.events_written += 1;
-        let hw = &mut self.hw;
-        if raise_interrupt && !hw.ehb {
+        if raise_interrupt && !self.hw.ehb {
+            self.ip_episodes += 1;
+            let hw = &mut self.hw;
             hw.iman_ip = true;
             hw.ehb = true;
             hw.eint = true;
@@ -544,6 +629,7 @@ impl XhciState {
         // Events written while EHB = 1 raised no interrupt: when the driver clears EHB and
         // events are still in the ring, IP, EHB and EINT go up again (xHCI 4.17.2).
         if acknowledged && ring.unconsumed() > 0 {
+            self.ip_episodes += 1;
             let hw = &mut self.hw;
             hw.iman_ip = true;
             hw.ehb = true;
@@ -561,6 +647,7 @@ impl XhciState {
                 .iter_mut()
                 .for_each(|device| device.host_controller_reset());
             self.input.clear();
+            self.publish_hid_ready();
             return;
         }
         let hw = &mut self.hw;
@@ -841,6 +928,7 @@ impl XhciState {
             }
             delivered += 1;
         }
+        self.arm_ready_endpoints(false);
     }
 
     /// Some queued input event can be handed over now.
@@ -868,6 +956,45 @@ impl XhciState {
             if active != self.endpoint_active[port] {
                 self.endpoint_active[port] = active;
                 self.devices.0[port].set_interrupt_endpoint_active(active);
+            }
+        }
+        self.publish_hid_ready();
+    }
+
+    /// Publishes [`XhciHandle::hid_endpoints_configured`]: after everything that can change it
+    /// (endpoint sync, port reset, HCRST, board reset).
+    fn publish_hid_ready(&self) {
+        let ready = self.devices.0.iter().any(|device| device.reporting());
+        self.signals.hid_ready.store(ready, Ordering::Release);
+    }
+
+    /// Marks the Interrupt IN endpoint of every Configured slot as work when its device has a
+    /// report (or a stall) to hand over: the other half of the NAK rule of [`Self::run_endpoint`].
+    /// A device makes reports from the input events `dispatch_input` hands it (the transfers of
+    /// the same call follow, and an endpoint whose ring is empty drops the mark there, so a report
+    /// waiting for a TD is not work between two calls), and a stall from a control request
+    /// `service_rings` executes: only the stall is marked at the end of `service_rings`
+    /// (`stalls_only`), because nothing follows it in that call.
+    fn arm_ready_endpoints(&mut self, stalls_only: bool) {
+        for index in 0..MAX_SLOTS {
+            let slot = &self.hw.slots[index];
+            if slot.state != SlotState::Configured
+                || slot.interrupt_in.state != EndpointState::Running
+                || !(1..=MAX_PORTS).contains(&usize::from(slot.port))
+            {
+                continue;
+            }
+            let port = usize::from(slot.port) - 1;
+            let status = self.devices.0[port].interrupt_in();
+            let ready = match status {
+                InterruptStatus::Nak => false,
+                InterruptStatus::Stall => true,
+                // A report is made by `dispatch_input`, which the transfers of the same call
+                // follow: marking it after them would leave work for a ring with no TD.
+                _ => !stalls_only,
+            };
+            if ready {
+                self.hw.slots[index].pending |= 1 << DCI_INTERRUPT_IN;
             }
         }
     }
@@ -921,6 +1048,9 @@ impl XhciState {
         }
         // An endpoint a command stopped must not keep reports until the next call.
         self.sync_endpoint_activity();
+        // A control request of this call may have made the device report (a stall after
+        // SET_FEATURE(ENDPOINT_HALT)): the endpoint is work again for the next call.
+        self.arm_ready_endpoints(true);
     }
 
     /// Executes the transfer rings of every endpoint with pending work.
@@ -1002,11 +1132,15 @@ impl XhciState {
                     };
                     let usable = self.hw.ports[port].is_enabled()
                         && self.devices.0[port].address() == expected;
-                    // An Interrupt IN poll that gets a NAK writes no event and needs no room.
+                    // An Interrupt IN poll that gets a NAK writes no event and needs no room. The
+                    // endpoint stops being work until the device has a report
+                    // ([`Self::arm_ready_endpoints`]): a driver that always keeps a TD on the
+                    // endpoint must not make every quantum of every vCPU service the controller.
                     if td.kind() == TdKind::InterruptIn
                         && usable
                         && self.devices.0[port].interrupt_in() == InterruptStatus::Nak
                     {
+                        self.hw.slots[index].pending &= !bit;
                         return;
                     }
                     if !self.reserve_events(dma, td.event_bound()) {
@@ -1118,6 +1252,8 @@ pub struct XhciDevice {
 pub struct XhciHandle {
     state: Arc<Mutex<XhciState>>,
     dirty: Arc<AtomicBool>,
+    signals: Arc<Signals>,
+    clock: VirtualClockHandle,
 }
 
 /// The ECAM/conf1 frontend of PCI function 00:05.0. Command, BAR0 and the INTx level share
@@ -1135,7 +1271,10 @@ impl PciFunction for XhciPciFunction {
     fn config_write(&mut self, register: u16, width: AccessWidth, value: u32) {
         // Command.IO (bit 0, the byte at 0x04) is not implemented: the function has no I/O BAR.
         let value = if register == 0x04 { value & !1 } else { value };
-        lock(&self.0.state).pci.config_write(register, width, value);
+        let mut state = lock(&self.0.state);
+        state.pci.config_write(register, width, value);
+        // Bus Master Enable lets `service` start; INTx Disable moves the level.
+        state.kick_quiet();
     }
 }
 
@@ -1147,14 +1286,18 @@ impl XhciDevice {
         clock: VirtualClockHandle,
     ) -> (Self, XhciHandle, XhciPciFunction) {
         let dirty = Arc::new(AtomicBool::new(false));
+        let signals = Arc::new(Signals::new());
         let state = Arc::new(Mutex::new(XhciState::new(
             config,
-            clock,
+            clock.clone(),
             Arc::clone(&dirty),
+            Arc::clone(&signals),
         )));
         let handle = XhciHandle {
             state: Arc::clone(&state),
             dirty,
+            signals,
+            clock,
         };
         (Self { state }, handle.clone(), XhciPciFunction(handle))
     }
@@ -1186,6 +1329,7 @@ impl XhciHandle {
         let mut state = lock(&self.state);
         state.devices.0[port - 1] = device;
         state.endpoint_active[port - 1] = false;
+        state.kick_quiet();
         Ok(())
     }
 
@@ -1202,23 +1346,79 @@ impl XhciHandle {
         &self.dirty
     }
 
+    /// The controller's lock, held by the caller: a peer that is in the way of the line.
+    #[cfg(test)]
+    pub(crate) fn lock_state_for_test(&self) -> std::sync::MutexGuard<'_, XhciState> {
+        lock(&self.state)
+    }
+
+    /// The hot path of a vCPU quantum: `service_ram` has something to do. One atomic load; a
+    /// running port reset adds a read of the clock. An Interrupt IN endpoint polling a device
+    /// without a report is not work (unlike [`Self::service_pending`], which counts it
+    /// until the first NAK is seen).
+    pub(crate) fn service_due(&self) -> bool {
+        if self.signals.work.load(Ordering::Acquire) {
+            return true;
+        }
+        let deadline = self.signals.port_deadline.load(Ordering::Acquire);
+        deadline != u64::MAX && self.clock.snapshot().now_ns() >= deadline
+    }
+
+    /// The virtual time at which a running port reset completes, if one runs: the controller
+    /// must be served then (a Port Status Change Event is owed), also while every vCPU sleeps.
+    pub(crate) fn port_deadline_ns(&self) -> Option<u64> {
+        match self.signals.port_deadline.load(Ordering::Acquire) {
+            u64::MAX => None,
+            deadline => Some(deadline),
+        }
+    }
+
+    /// The INTx level may have changed since the last [`Self::take_level`] (one atomic load).
+    pub(crate) fn level_may_have_changed(&self) -> bool {
+        self.signals.level.load(Ordering::Acquire)
+    }
+
+    /// The line could not present the level (no IOAPIC route yet): sample again next time.
+    pub(crate) fn signals_level_retry(&self) {
+        self.signals.level.store(true, Ordering::Release);
+    }
+
+    /// The INTx level for the interrupt line, taking the "may have changed" flag: the flag goes
+    /// down under the controller's lock, before the level is read, so a change after it raises
+    /// the flag again. With `wait` false a busy controller is not waited for (`None`, flag kept).
+    pub(crate) fn take_level(&self, wait: bool) -> Option<bool> {
+        let state = if wait {
+            lock(&self.state)
+        } else {
+            match self.state.try_lock() {
+                Ok(state) => state,
+                Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return None,
+            }
+        };
+        state.signals.level.store(false, Ordering::Release);
+        Some(state.interrupt_level())
+    }
+
     /// Board reset: the controller returns to its power-on state (HCRST, devices reset, input
     /// queue empty, PCI configuration as at board creation). The devices stay attached.
     pub fn platform_reset(&self) {
         lock(&self.state).platform_reset();
     }
 
+    /// The guest has configured an interactive HID device and its Interrupt IN endpoint runs
+    /// (the driver is ready for input). One atomic load, no controller lock. False after HCRST,
+    /// port reset, Disable Slot / Stop Endpoint and board reset.
+    pub fn hid_endpoints_configured(&self) -> bool {
+        self.signals.hid_ready.load(Ordering::Acquire)
+    }
+
     /// The INTx level without waiting for a worker that holds the controller (`None` then).
     pub fn try_sample_pci_interrupts(&self) -> Option<bool> {
         match self.state.try_lock() {
-            Ok(mut state) => {
-                state.poll_ports();
-                Some(state.interrupt_level())
-            }
+            Ok(state) => Some(state.interrupt_level()),
             Err(std::sync::TryLockError::Poisoned(error)) => {
-                let mut state = error.into_inner();
-                state.poll_ports();
-                Some(state.interrupt_level())
+                Some(error.into_inner().interrupt_level())
             }
             Err(std::sync::TryLockError::WouldBlock) => None,
         }
@@ -1233,6 +1433,7 @@ impl XhciHandle {
         state.devices.0[0] = Box::new(keyboard);
         state.devices.0[1] = Box::new(pointer);
         state.endpoint_active = [false; MAX_PORTS];
+        state.kick_quiet();
         HidDevices {
             keyboard: keyboard_handle,
             pointer: pointer_handle,
@@ -1248,7 +1449,7 @@ impl XhciHandle {
             return Err(InputQueueFull);
         }
         state.input.push_back(event);
-        state.host_dirty.store(true, Ordering::Relaxed);
+        state.kick();
         Ok(())
     }
 
@@ -1265,15 +1466,13 @@ impl XhciHandle {
             return Err(InputQueueFull);
         }
         state.input.extend(events.iter().copied());
-        state.host_dirty.store(true, Ordering::Relaxed);
+        state.kick();
         Ok(())
     }
 
     /// The INTx level of the function (before the IO-APIC): Interrupter 0 or Host System Error.
     pub fn sample_pci_interrupts(&self) -> bool {
-        let mut state = lock(&self.state);
-        state.poll_ports();
-        state.interrupt_level()
+        lock(&self.state).interrupt_level()
     }
 
     /// `service` has work it can do: an ERST to load, or (running, with room in the event
@@ -1290,6 +1489,12 @@ impl XhciHandle {
     /// or a nonzero target of doorbell 0).
     pub fn ignored_doorbells(&self) -> u64 {
         lock(&self.state).ignored_doorbells
+    }
+
+    /// Times IP went up since creation (a test's bound for the handler entries).
+    #[cfg(test)]
+    pub(crate) fn ip_episodes(&self) -> u64 {
+        lock(&self.state).ip_episodes
     }
 
     /// Guest RAM accesses (each read or write) made by the controller since creation.
@@ -1329,25 +1534,43 @@ impl XhciHandle {
         bus: &mut MachineBus,
         committed_write: impl FnMut(GuestPhysicalRange),
     ) -> XhciServiceReport {
+        self.service_ram(bus.physical_memory(), committed_write)
+    }
+
+    /// [`Self::service`] on the guest RAM alone: the quantum of a vCPU holds the bus by a shared
+    /// reference and reaches the controller's DMA through the same physical memory.
+    pub(crate) fn service_ram(
+        &self,
+        memory: &PhysicalMemory,
+        committed_write: impl FnMut(GuestPhysicalRange),
+    ) -> XhciServiceReport {
         let mut state = lock(&self.state);
         state.poll_ports();
         state.host_dirty.store(false, Ordering::Relaxed);
         // Input is state of the devices, not DMA: it is handed over without Command.BME.
         state.dispatch_input();
-        if !state.dma_enabled() {
-            return XhciServiceReport::default();
-        }
-        let mut bus_dma = BusDma {
-            memory: bus.physical_memory(),
-            committed: committed_write,
+        let report = if state.dma_enabled() {
+            let mut bus_dma = BusDma {
+                memory,
+                committed: committed_write,
+            };
+            let mut dma = CountingDma {
+                inner: &mut bus_dma,
+                accesses: 0,
+            };
+            let report = state.service(&mut dma);
+            let accesses = dma.accesses;
+            state.ram_accesses += accesses;
+            report
+        } else {
+            XhciServiceReport::default()
         };
-        let mut dma = CountingDma {
-            inner: &mut bus_dma,
-            accesses: 0,
-        };
-        let report = state.service(&mut dma);
-        let accesses = dma.accesses;
-        state.ram_accesses += accesses;
+        // Events may have been written (the level), and work may be left (a budget ran out, an
+        // event ring is waiting for room): the flags say so for the next quantum.
+        state.signals.level.store(true, Ordering::Release);
+        let wanted = state.service_wanted();
+        state.signals.work.store(wanted, Ordering::Release);
+        state.publish_port_deadline();
         report
     }
 }
@@ -1381,8 +1604,11 @@ impl XhciDevice {
             return Ok(());
         }
         state.poll_ports();
-        state.host_dirty.store(true, Ordering::Relaxed);
-        state.write_register(access.offset, access.width, value)
+        state.kick();
+        let result = state.write_register(access.offset, access.width, value);
+        // A PORTSC write may have started a reset; HCRST may have ended one.
+        state.publish_port_deadline();
+        result
     }
 }
 

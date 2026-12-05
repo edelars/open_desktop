@@ -5,7 +5,7 @@ use super::*;
 use crate::xhci::{XHCI_PCI_BAR_BASE, XHCI_PCI_BAR_BYTES, XHCI_PCI_SLOT};
 use crate::{BusAccessError, XhciConfig};
 
-fn xhci_config() -> FirmwareBoardConfig {
+pub(super) fn xhci_config() -> FirmwareBoardConfig {
     FirmwareBoardConfig {
         pci_ecam: true,
         xhci: Some(XhciConfig::default()),
@@ -13,56 +13,60 @@ fn xhci_config() -> FirmwareBoardConfig {
     }
 }
 
-fn board_without_xhci_config() -> FirmwareBoardConfig {
+pub(super) fn board_without_xhci_config() -> FirmwareBoardConfig {
     FirmwareBoardConfig {
         xhci: None,
         ..xhci_config()
     }
 }
 
-fn loaded(config: &FirmwareBoardConfig) -> LoadedFirmwareBoard {
+pub(super) fn loaded(config: &FirmwareBoardConfig) -> LoadedFirmwareBoard {
     load_firmware_image(&test_image(&[0xf4], &[]), config).unwrap()
 }
 
-fn cfg(register: u64) -> GuestPhysicalAddress {
+pub(super) fn cfg(register: u64) -> GuestPhysicalAddress {
     GuestPhysicalAddress::new(
         PCI_ECAM_DESCRIPTOR.base + (u64::from(XHCI_PCI_SLOT) << 15) + register,
     )
 }
 
-fn bar(offset: u64) -> GuestPhysicalAddress {
+pub(super) fn bar(offset: u64) -> GuestPhysicalAddress {
     GuestPhysicalAddress::new(XHCI_PCI_BAR_BASE + offset)
 }
 
-fn read(board: &mut LoadedFirmwareBoard, address: GuestPhysicalAddress) -> u64 {
+pub(super) fn read(board: &mut LoadedFirmwareBoard, address: GuestPhysicalAddress) -> u64 {
     board
         .bus_mut()
         .read_physical(address, AccessWidth::Dword)
         .unwrap()
 }
 
-fn write(board: &mut LoadedFirmwareBoard, address: GuestPhysicalAddress, value: u64) {
+pub(super) fn write(board: &mut LoadedFirmwareBoard, address: GuestPhysicalAddress, value: u64) {
     board
         .bus_mut()
         .write_physical(address, AccessWidth::Dword, value, |_| {})
         .unwrap();
 }
 
-fn write_qword(board: &mut LoadedFirmwareBoard, address: GuestPhysicalAddress, value: u64) {
+pub(super) fn write_qword(
+    board: &mut LoadedFirmwareBoard,
+    address: GuestPhysicalAddress,
+    value: u64,
+) {
     board
         .bus_mut()
         .write_physical(address, AccessWidth::Qword, value, |_| {})
         .unwrap();
 }
 
-fn put(board: &mut LoadedFirmwareBoard, address: u64, bytes: &[u8]) {
+pub(super) fn put(board: &mut LoadedFirmwareBoard, address: u64, bytes: &[u8]) {
     board
         .bus_mut()
         .write_flat_bytes(GuestPhysicalAddress::new(address), bytes, |_| {})
         .unwrap();
 }
 
-fn get(board: &mut LoadedFirmwareBoard, address: u64, len: usize) -> Vec<u8> {
+pub(super) fn get(board: &mut LoadedFirmwareBoard, address: u64, len: usize) -> Vec<u8> {
     let mut bytes = vec![0u8; len];
     board
         .bus_mut()
@@ -71,12 +75,12 @@ fn get(board: &mut LoadedFirmwareBoard, address: u64, len: usize) -> Vec<u8> {
     bytes
 }
 
-fn service(board: &mut LoadedFirmwareBoard) {
+pub(super) fn service(board: &mut LoadedFirmwareBoard) {
     let xhci = board.xhci().unwrap();
     xhci.service(board.bus_mut(), |_| {});
 }
 
-fn trb(dw: [u32; 4]) -> Vec<u8> {
+pub(super) fn trb(dw: [u32; 4]) -> Vec<u8> {
     dw.iter().flat_map(|dword| dword.to_le_bytes()).collect()
 }
 
@@ -281,24 +285,27 @@ fn the_registers_decode_after_the_driver_sets_mse() {
 
 // ---------------------------------------------------------------- the two devices
 
-const CMD_RING: u64 = 0x0200_0000;
-const EVENT_RING: u64 = 0x0200_1000;
-const ERST: u64 = 0x0200_2000;
-const DCBAA: u64 = 0x0200_3000;
-const OUTPUT: u64 = 0x0200_4000;
-const INPUT: u64 = 0x0200_8000;
-const EP0_RING: u64 = 0x0200_9000;
-const BUF: u64 = 0x0200_A000;
+pub(super) const CMD_RING: u64 = 0x0200_0000;
+pub(super) const EVENT_RING: u64 = 0x0200_1000;
+pub(super) const ERST: u64 = 0x0200_2000;
+pub(super) const DCBAA: u64 = 0x0200_3000;
+pub(super) const OUTPUT: u64 = 0x0200_4000;
+pub(super) const INPUT: u64 = 0x0200_8000;
+pub(super) const EP0_RING: u64 = 0x0200_9000;
+pub(super) const BUF: u64 = 0x0200_A000;
+/// TRBs of the event ring segment the driver hands the controller.
+pub(super) const EVENT_RING_TRBS: u32 = 64;
 
 /// A minimal driver on the board bus: rings, one slot, the device descriptor of a port.
-struct Driver {
-    event: u64,
+pub(super) struct Driver {
+    /// Events consumed so far (the next one is at `EVENT_RING + 16 * event`).
+    pub(super) event: u64,
     event_cycle: bool,
     command: u64,
 }
 
 impl Driver {
-    fn start(board: &mut LoadedFirmwareBoard) -> Self {
+    pub(super) fn start(board: &mut LoadedFirmwareBoard) -> Self {
         write(board, cfg(4), 0x6);
         // A driver hands the controller zeroed rings.
         for (address, len) in [(CMD_RING, 0x1000), (EVENT_RING, 0x1000), (EP0_RING, 0x1000)] {
@@ -307,7 +314,7 @@ impl Driver {
         put(board, ERST, &{
             let mut entry = [0u8; 16];
             entry[0..8].copy_from_slice(&EVENT_RING.to_le_bytes());
-            entry[8..12].copy_from_slice(&16u32.to_le_bytes());
+            entry[8..12].copy_from_slice(&EVENT_RING_TRBS.to_le_bytes());
             entry
         });
         write(board, bar(0x1028), 1);
@@ -329,7 +336,7 @@ impl Driver {
         driver
     }
 
-    fn next_event(&mut self, board: &mut LoadedFirmwareBoard) -> [u32; 4] {
+    pub(super) fn next_event(&mut self, board: &mut LoadedFirmwareBoard) -> [u32; 4] {
         let raw = get(board, EVENT_RING + 16 * self.event, 16);
         let dw: [u32; 4] =
             std::array::from_fn(|i| u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap()));
@@ -339,7 +346,11 @@ impl Driver {
         dw
     }
 
-    fn command(&mut self, board: &mut LoadedFirmwareBoard, mut dw: [u32; 4]) -> [u32; 4] {
+    pub(super) fn command(
+        &mut self,
+        board: &mut LoadedFirmwareBoard,
+        mut dw: [u32; 4],
+    ) -> [u32; 4] {
         dw[3] |= 1;
         put(board, CMD_RING + 16 * self.command, &trb(dw));
         self.command += 1;
@@ -348,8 +359,10 @@ impl Driver {
         self.next_event(board)
     }
 
-    /// Resets the port, enables a slot, addresses the device and reads its device descriptor.
-    fn device_descriptor(&mut self, board: &mut LoadedFirmwareBoard, port: u64) -> Vec<u8> {
+    /// Resets the port, enables a slot and addresses the device behind it; returns the slot id.
+    /// The control endpoint ring of every slot is [`EP0_RING`] (the slots are served one after
+    /// the other).
+    pub(super) fn address_device(&mut self, board: &mut LoadedFirmwareBoard, port: u64) -> u32 {
         let portsc = 0x420 + 0x10 * (port - 1);
         write(board, bar(portsc), 1 << 4);
         board.advance_time_ns(50_000_000).unwrap();
@@ -384,6 +397,64 @@ impl Driver {
             (1, slot),
             "Address Device: Success"
         );
+        slot
+    }
+
+    /// SET_CONFIGURATION on the control endpoint of the addressed device in `slot`, then its
+    /// Interrupt IN endpoint (DCI 3) on `ring`, with `reports` Normal TRBs (IOC) of `report_len`
+    /// bytes queued there, report `i` into `buffers + 0x100 * i`. Nothing rings the endpoint's
+    /// doorbell: that is the guest's part.
+    pub(super) fn enable_interrupt_in(
+        &mut self,
+        board: &mut LoadedFirmwareBoard,
+        port: u64,
+        slot: u32,
+        (ring, buffers): (u64, u64),
+        (reports, report_len): (u32, u32),
+    ) {
+        let mut control = Vec::new();
+        control.extend(trb([0x0001_0900, 0, 8, (2 << 10) | (1 << 6) | 1]));
+        control.extend(trb([0, 0, 0, (4 << 10) | (1 << 16) | (1 << 5) | 1]));
+        put(board, EP0_RING, &control);
+        write(board, bar(0x800 + 4 * u64::from(slot)), 1);
+        service(board);
+        let status = self.next_event(board);
+        assert_eq!(status[2] >> 24, 1, "SET_CONFIGURATION completes");
+        let ctx = |dw: [u32; 8]| -> Vec<u8> { dw.iter().flat_map(|d| d.to_le_bytes()).collect() };
+        put(board, INPUT, &ctx([0, 0b1001, 0, 0, 0, 0, 0, 0]));
+        put(
+            board,
+            INPUT + 32,
+            &ctx([3 << 27, (port as u32) << 16, 0, 0, 0, 0, 0, 0]),
+        );
+        let interrupt_in = [
+            6 << 16,
+            (7 << 3) | (3 << 1) | (report_len << 16),
+            ring as u32 | 1,
+            (ring >> 32) as u32,
+            8,
+            0,
+            0,
+            0,
+        ];
+        put(board, INPUT + 128, &ctx(interrupt_in));
+        let configured = self.command(board, [INPUT as u32, 0, 0, (slot << 24) | (12 << 10)]);
+        assert_eq!(configured[2] >> 24, 1, "Configure Endpoint: Success");
+        put(board, ring, &vec![0u8; 0x1000]);
+        put(board, buffers, &vec![0u8; 0x100 * reports as usize]);
+        for index in 0..reports {
+            let buffer = buffers + 0x100 * u64::from(index);
+            put(
+                board,
+                ring + 16 * u64::from(index),
+                &trb([buffer as u32, 0, report_len, (1 << 10) | (1 << 5) | 1]),
+            );
+        }
+    }
+
+    /// Resets the port, enables a slot, addresses the device and reads its device descriptor.
+    fn device_descriptor(&mut self, board: &mut LoadedFirmwareBoard, port: u64) -> Vec<u8> {
+        let slot = self.address_device(board, port);
         let mut ring = Vec::new();
         ring.extend(trb([
             0x0100_0680,

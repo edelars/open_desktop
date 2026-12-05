@@ -62,6 +62,12 @@ pub trait UsbDevice: Send {
     /// hands over input). A device keeps no reports for an endpoint that is not running.
     fn set_interrupt_endpoint_active(&mut self, _active: bool) {}
 
+    /// The guest configured the device and its Interrupt IN endpoint is in use: the device takes
+    /// input into reports now.
+    fn reporting(&self) -> bool {
+        false
+    }
+
     /// An input event of the host; devices ignore the events that are not theirs.
     fn input(&mut self, _event: &InputEvent) {}
 

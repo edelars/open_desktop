@@ -76,6 +76,11 @@ impl Port {
         self.event_reported = true;
     }
 
+    /// The virtual time at which a running reset completes.
+    pub(super) fn reset_deadline(&self) -> Option<u64> {
+        self.pr.then_some(self.reset_done_ns)
+    }
+
     /// Completes a port reset whose time has come. Returns `Some(newly_changed)` when a reset
     /// completed (the device is back in the Default state), `newly_changed` being `true` when
     /// PRC went from 0 to 1 (USBSTS.PCD).

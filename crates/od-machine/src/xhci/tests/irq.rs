@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::irq_source::{BoardIrqSource, NoIrqSource};
-use crate::xhci::irq_source::XhciIoapicIrqSource;
+use crate::xhci::irq_source::{XhciIntxLine, XhciIoapicIrqSource};
 use crate::{BusDevice, DeviceAccess, IoApic, IoSpace, LocalApic};
 
 const VECTOR: u64 = 0x41;
@@ -29,7 +29,10 @@ fn an_event_raises_gsi_17_and_clearing_ip_lowers_it_with_the_eoi() {
     io.write(dword(0), XHCI_ENTRY_LOW).unwrap();
     io.write(dword(0x10), LEVEL_ACTIVE_LOW | VECTOR).unwrap();
     let mut rig = running_rig();
-    let source = XhciIoapicIrqSource::new(Box::new(NoIrqSource), rig.xhci.clone(), io.handle());
+    let source = XhciIoapicIrqSource::new(
+        Box::new(NoIrqSource),
+        XhciIntxLine::new(rig.xhci.clone(), io.handle()),
+    );
     source.refresh_device_lines();
     assert_eq!(apic.pending(), None, "no event, no interrupt");
     rig.command(no_op());
@@ -59,7 +62,10 @@ fn a_masked_input_holds_the_line_until_the_driver_unmasks_it() {
     io.write(dword(0x10), LEVEL_ACTIVE_LOW | VECTOR | (1 << 16))
         .unwrap();
     let mut rig = running_rig();
-    let source = XhciIoapicIrqSource::new(Box::new(NoIrqSource), rig.xhci.clone(), io.handle());
+    let source = XhciIoapicIrqSource::new(
+        Box::new(NoIrqSource),
+        XhciIntxLine::new(rig.xhci.clone(), io.handle()),
+    );
     rig.command(no_op());
     source.refresh_device_lines();
     assert_eq!(apic.pending(), None, "masked");
@@ -82,7 +88,10 @@ fn command_intx_disable_keeps_the_line_off() {
     io.write(dword(0), XHCI_ENTRY_LOW).unwrap();
     io.write(dword(0x10), LEVEL_ACTIVE_LOW | VECTOR).unwrap();
     let mut rig = running_rig();
-    let source = XhciIoapicIrqSource::new(Box::new(NoIrqSource), rig.xhci.clone(), io.handle());
+    let source = XhciIoapicIrqSource::new(
+        Box::new(NoIrqSource),
+        XhciIntxLine::new(rig.xhci.clone(), io.handle()),
+    );
     rig.cfg_write(
         0x04,
         AccessWidth::Word,

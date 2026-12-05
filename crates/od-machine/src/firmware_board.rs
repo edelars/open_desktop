@@ -69,7 +69,7 @@ use crate::vcpu::{
     BOOT_VCPU_INDEX, LINUX_AP_CPUID_PROFILE, MAX_VCPUS, NmiBoundary, StartupApplied, Vcpu,
     VcpuCpuid, vcpu_set,
 };
-use crate::xhci::irq_source::XhciIoapicIrqSource;
+use crate::xhci::irq_source::{XhciIntxLine, XhciIoapicIrqSource};
 use crate::{
     ACPI_PM_DESCRIPTOR, ACPI_SCI_GSI, ACPI_SCI_IRQ_FLAGS, AbsentPortRegion, AbsentPorts,
     AccessWidth, AcpiPm, AcpiPmHandle, BusAccessError, BusBuildError, CMOS_INDEX_PORT,
@@ -1748,6 +1748,8 @@ pub struct LoadedFirmwareBoard {
     audio_mmio: Option<HdaDevice>,
     ecam_mmio: Option<crate::pci_ecam::SharedPciEcam>,
     xhci: Option<XhciHandle>,
+    /// The INTA line of the xHCI on the IOAPIC, once the Windows interrupt chain is installed.
+    xhci_intx: Option<XhciIntxLine>,
     nic: Option<NicHandle>,
     audio: Option<HdaHandle>,
     hid: Option<HidDevices>,
@@ -1816,8 +1818,6 @@ pub struct LoadedFirmwareBoard {
     /// installed. Never `Owned` unless that call succeeded.
     clock_driver: BoardClock,
     linux_interleaved_policy: Option<QuantumPolicy>,
-    #[cfg(feature = "s8-20-nvme-fixture")]
-    diagnostic_xhci_boundary_service: bool,
     /// The opt-in checkpoint recorder of the CPL0-set loop (S4-38L4i, observation only). `None`
     /// until [`Self::enable_checkpoints`]; then the loop shows it every instruction boundary.
     checkpoints: Option<CheckpointRecorder>,
@@ -1969,6 +1969,9 @@ pub(crate) struct ThreadParts<'a> {
     pub(crate) pit: Option<Pit8254Handle>,
     pub(crate) pit_ioapic_source: Option<PitIoapicIrqSource>,
     pub(crate) nvme: Vec<NvmeHandle>,
+    /// The xHCI and its INTx line, for the quanta that serve it; `None` without the function and
+    /// without the IOAPIC chain.
+    pub(crate) xhci: Option<XhciIntxLine>,
     pub(crate) uart_irq_source: Option<&'a UartPicIrqSource>,
     pub(crate) uart_ioapic_source: Option<&'a UartIoapicIrqSource>,
     pub(crate) irq_source: &'a mut dyn BoardIrqSource,
@@ -2061,17 +2064,20 @@ impl LoadedFirmwareBoard {
     /// and opt-in PCI devices are also unsupported by these loops. Everything but the vCPUs, the
     /// clock owner, the interrupt source and the log is shared.
     pub(crate) fn thread_parts(&mut self) -> Result<ThreadParts<'_>, FirmwareBoardError> {
-        self.parallel_quantum_parts(false)
+        self.parallel_quantum_parts(false, false)
     }
 
-    /// Windows uses the board clock for RDTSC even when the optional standalone tick is absent.
+    /// Windows uses the board clock for RDTSC even when the optional standalone tick is absent,
+    /// and its parallel loop serves the xHCI (the Windows guest takes the IOAPIC INTx line; the
+    /// Linux loop of [`Self::thread_parts`] does not).
     pub(crate) fn windows_thread_parts(&mut self) -> Result<ThreadParts<'_>, FirmwareBoardError> {
-        self.parallel_quantum_parts(true)
+        self.parallel_quantum_parts(true, true)
     }
 
     fn parallel_quantum_parts(
         &mut self,
         force_rdtsc_source: bool,
+        serve_xhci: bool,
     ) -> Result<ThreadParts<'_>, FirmwareBoardError> {
         if self.bus.execution_mode() != crate::ExecutionMode::Parallel {
             return Err(FirmwareBoardError::Config(
@@ -2088,7 +2094,7 @@ impl LoadedFirmwareBoard {
                 "thread_parts: parallel execution requires TSO turbo engines",
             ));
         }
-        if self.xhci.is_some() {
+        if self.xhci.is_some() && !serve_xhci {
             return Err(FirmwareBoardError::Config(
                 "thread_parts: xHCI is not supported by parallel execution",
             ));
@@ -2098,7 +2104,7 @@ impl LoadedFirmwareBoard {
                 "thread_parts: NIC is not supported by parallel execution",
             ));
         }
-        self.quantum_parts(force_rdtsc_source)
+        self.quantum_parts(force_rdtsc_source, serve_xhci)
     }
 
     /// The shared vCPU quantum in the single-stream scheduler uses the same service view as the
@@ -2122,12 +2128,15 @@ impl LoadedFirmwareBoard {
                 "interleaved quantum parts: TSO turbo engines require parallel execution",
             ));
         }
-        self.quantum_parts(self.vcpus.len() > 1)
+        self.quantum_parts(self.vcpus.len() > 1, true)
     }
 
+    /// `serve_xhci`: the caller serves the xHCI between and inside its quanta
+    /// ([`ThreadQuantumEnv::service_xhci`]); NIC and audio are never served by shared quanta.
     fn quantum_parts(
         &mut self,
         force_rdtsc_source: bool,
+        serve_xhci: bool,
     ) -> Result<ThreadParts<'_>, FirmwareBoardError> {
         if self.console_context_parser.is_some() || self.uart_output_context.is_some() {
             return Err(FirmwareBoardError::Config(
@@ -2146,10 +2155,16 @@ impl LoadedFirmwareBoard {
                 "thread_parts: dynamic PCI display requires exclusive instruction-boundary remapping",
             ));
         }
-        // ISSUE-702: nor do they service the opt-in PCI functions or sample their INTx lines.
-        if self.has_opt_in_pci_function() {
+        // ISSUE-702: nor do they service the opt-in PCI functions or sample their INTx lines;
+        // only the xHCI is served, by the callers that ask for it.
+        if self.nic.is_some() || self.audio.is_some() || (self.xhci.is_some() && !serve_xhci) {
             return Err(FirmwareBoardError::Config(
                 "thread_parts: the xHCI, NIC and audio functions are not serviced by the parallel loops",
+            ));
+        }
+        if self.xhci.is_some() && self.xhci_intx.is_none() {
+            return Err(FirmwareBoardError::Config(
+                "quantum parts: the xHCI needs the IOAPIC interrupt chain",
             ));
         }
         let owner = match &mut self.clock_driver {
@@ -2171,6 +2186,7 @@ impl LoadedFirmwareBoard {
             pit: self.pit.clone(),
             pit_ioapic_source: self.pit_ioapic_source.clone(),
             nvme: self.nvme.iter().chain(&self.nvme_extra).cloned().collect(),
+            xhci: self.xhci_intx.clone(),
             uart_irq_source: self.uart_irq_source.as_ref(),
             uart_ioapic_source: self.uart_ioapic_source.as_ref(),
             irq_source: &mut *self.irq_source,
@@ -3256,11 +3272,9 @@ impl LoadedFirmwareBoard {
         }
         // The xHCI INTA line (GSI 17) on top, when the board has the controller.
         if let Some(xhci) = &self.xhci {
-            chain = Box::new(XhciIoapicIrqSource::new(
-                chain,
-                xhci.clone(),
-                io_apic.clone(),
-            ));
+            let line = XhciIntxLine::new(xhci.clone(), io_apic.clone());
+            chain = Box::new(XhciIoapicIrqSource::new(chain, line.clone()));
+            self.xhci_intx = Some(line);
         }
         // The NIC INTA line (GSI 18) on top of that.
         if let Some(nic) = &self.nic {
@@ -3634,20 +3648,31 @@ impl LoadedFirmwareBoard {
                 "diagnostic quantum must be positive",
             ));
         }
-        self.enable_linux_interleaved_with_policy(QuantumPolicy::Fixed(quantum))?;
-        self.diagnostic_xhci_boundary_service = true;
-        Ok(())
+        self.enable_linux_interleaved_with_policy(QuantumPolicy::Fixed(quantum))
     }
 
-    /// Service work injected by the diagnostic hook before the next CPU turn.
-    #[cfg(feature = "s8-20-nvme-fixture")]
-    pub(crate) fn service_diagnostic_xhci_after_hook(&mut self) {
-        if self.diagnostic_xhci_boundary_service
-            && let Some(xhci) = &self.xhci
-            && xhci.wakeup_pending()
-        {
-            xhci.service(&mut self.bus, |_| {});
+    /// Serve the xHCI between two turns of the interleaved scheduler (and before it idles): the
+    /// work a guest register write, the host's quantum hook (queued input) or a port reset that
+    /// came due left behind. The INTx level is presented to the IOAPIC at once, with a wait for
+    /// the controller, so a halted vCPU wakes at the scheduler's next pass. `true` when the
+    /// controller was served.
+    pub(crate) fn service_xhci_between_turns(&mut self) -> bool {
+        let Some(xhci) = &self.xhci else {
+            return false;
+        };
+        if !xhci.service_due() {
+            return false;
         }
+        xhci.service(&mut self.bus, |_| {});
+        if let Some(line) = &self.xhci_intx {
+            line.publish_waiting();
+        }
+        true
+    }
+
+    /// The completion time of a running xHCI port reset, for the idle jump of the scheduler.
+    pub(crate) fn xhci_port_deadline_ns(&self) -> Option<u64> {
+        self.xhci.as_ref()?.port_deadline_ns()
     }
 
     fn enable_linux_interleaved_with_policy(
@@ -6619,6 +6644,7 @@ impl AssembledBoard {
             audio_mmio,
             ecam_mmio,
             xhci,
+            xhci_intx: None,
             nic,
             audio,
             hid,
@@ -6650,8 +6676,6 @@ impl AssembledBoard {
             pit_ioapic_source: None,
             clock_driver: BoardClock::Standalone,
             linux_interleaved_policy: None,
-            #[cfg(feature = "s8-20-nvme-fixture")]
-            diagnostic_xhci_boundary_service: false,
             checkpoints: None,
             fetch_cache_report_enabled: false,
             fetch_cache_report: None,
@@ -6733,6 +6757,7 @@ impl AssembledBoard {
             audio_mmio: None,
             ecam_mmio: None,
             xhci,
+            xhci_intx: None,
             nic,
             audio,
             hid,
@@ -6764,8 +6789,6 @@ impl AssembledBoard {
             pit_ioapic_source: None,
             clock_driver: BoardClock::Standalone,
             linux_interleaved_policy: None,
-            #[cfg(feature = "s8-20-nvme-fixture")]
-            diagnostic_xhci_boundary_service: false,
             checkpoints: None,
             fetch_cache_report_enabled: false,
             fetch_cache_report: None,
@@ -6895,6 +6918,7 @@ mod tests {
     mod nic_board;
     mod pci_intx_table;
     mod xhci_board;
+    mod xhci_smp;
     use super::*;
     use crate::{
         ACPI_PM_TMR_BLK, ACPI_PM1_CNT_SCI_EN, ACPI_PM1_CNT_SLP_EN, ACPI_PM1A_CNT_BLK,

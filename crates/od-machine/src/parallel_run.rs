@@ -632,6 +632,8 @@ struct SharedState<'a> {
     frame_retired: AtomicU64,
     frame_bus: &'a crate::MachineBus,
     frame_display: crate::DisplayHandle,
+    /// The xHCI and its INTx line, served by the idle arbiter when every vCPU sleeps.
+    xhci: Option<crate::xhci::irq_source::XhciIntxLine>,
     kicks: Arc<Kicks>,
     cells: Vec<Cell>,
     /// The controller asks every vCPU to stand still.
@@ -1008,6 +1010,24 @@ impl SharedState<'_> {
         }
     }
 
+    /// Serve the xHCI from the idle arbiter, where no vCPU runs a quantum that could: input the
+    /// host queued (in the frame callback of an idle episode, or any time before), a doorbell
+    /// left behind, a port reset that came due. The INTx level reaches the Local APIC of the vCPU
+    /// the IOAPIC route names, whose wake sink kicks it: the caller then sees a kick pending and
+    /// does not conclude "nobody can wake". `true` when the controller was served.
+    fn serve_xhci_while_idle(&self) -> bool {
+        let Some(line) = &self.xhci else {
+            return false;
+        };
+        let xhci = line.xhci();
+        if !xhci.service_due() {
+            return false;
+        }
+        xhci.service_ram(self.frame_bus.physical_memory(), |_| {});
+        line.publish_waiting();
+        true
+    }
+
     /// One decision of the idle arbiter when the last awake thread is going to sleep (S6-34;
     /// the interleaved scheduler's `idle_step`): nobody is busy, no kick is pending, no stop is in
     /// force -> `ClockOwner::idle_step` (at most one jump per decision, repeated while it only
@@ -1031,6 +1051,9 @@ impl SharedState<'_> {
                     apic: self.lapics[cpu].clone(),
                 })
                 .collect();
+            if self.serve_xhci_while_idle() && !self.quiescent_for_idle() {
+                return;
+            }
             let now = owner.now_ns();
             let boot_halted = views[BOOT_VCPU_INDEX].activity == SchedActivity::Halted
                 && views[BOOT_VCPU_INDEX].if_set;
@@ -1047,6 +1070,13 @@ impl SharedState<'_> {
                 return;
             }
             let mut deadlines: Vec<u64> = bsp_deadline.into_iter().collect();
+            // The end of a port reset owes the guest an event, whoever sleeps: jump to it, serve.
+            deadlines.extend(
+                self.xhci
+                    .as_ref()
+                    .and_then(|line| line.xhci().port_deadline_ns())
+                    .filter(|due| *due > now),
+            );
             if let Some(pit) = &self.pit_ioapic_source {
                 for (cpu, view) in views.iter().enumerate().skip(1) {
                     if view.activity == SchedActivity::Halted
@@ -1111,6 +1141,11 @@ impl SharedState<'_> {
             }
             self.idle_ns.fetch_add(step.idle_ns, SEQ);
             self.idle_jumps.fetch_add(u64::from(step.idle_ns > 0), SEQ);
+            // The frame callback of this episode may have queued input, and the jump may have
+            // reached a port reset: serve before judging "nothing can wake".
+            if self.serve_xhci_while_idle() && !self.quiescent_for_idle() {
+                return;
+            }
             if step.idle_ns > 0 {
                 if let Some(pit) = &self.pit_ioapic_source {
                     pit.next_deadline_ns(); // publish due IOAPIC edges before another idle decision
@@ -2078,6 +2113,7 @@ fn run_threads_inner<R>(
         pit,
         pit_ioapic_source,
         nvme,
+        xhci,
         uart_irq_source,
         uart_ioapic_source,
         irq_source,
@@ -2127,6 +2163,7 @@ fn run_threads_inner<R>(
         pit_ioapic_source: pit_ioapic_source.clone(),
         stop_on_pit_write: pit_ioapic_source.is_some(),
         nvme,
+        xhci,
         #[cfg(any(test, feature = "s8-20-nvme-fixture"))]
         nvme_scalar,
         uart_irq_source,
@@ -2151,6 +2188,7 @@ fn run_threads_inner<R>(
         frame_retired: AtomicU64::new(0),
         frame_bus: bus,
         frame_display,
+        xhci: env.xhci.clone(),
         kicks: Arc::clone(&kicks),
         cells: vcpus.iter().map(Cell::new).collect(),
         stop_all: AtomicBool::new(false),
@@ -2738,6 +2776,7 @@ mod tests {
                 pit_ioapic_source: None,
                 stop_on_pit_write: parts.pit_ioapic_source.is_some(),
                 nvme: controllers,
+                xhci: None,
                 nvme_scalar: false,
                 uart_irq_source: parts.uart_irq_source,
                 uart_ioapic_source: parts.uart_ioapic_source,

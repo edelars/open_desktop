@@ -136,33 +136,6 @@ requires a new exact-match ABI version. Input reserved fields MUST be zero;
 output reserved fields MUST be supplied as zero by the caller and are written
 as zero on success.
 
-### 3.1 `od_input_event_v1`
-
-Size 64 bytes, alignment 8:
-
-| Offset | Size | Field | Meaning |
-|---:|---:|---|---|
-| 0 | 4 | `abi_version` | `OD_INPUT_ABI_VERSION_V1` |
-| 4 | 4 | `struct_size` | `64` |
-| 8 | 4 | `kind` | §4 event kind |
-| 12 | 4 | `flags` | Kind-specific flags; otherwise zero |
-| 16 | 8 | `mode_epoch` | Display mode epoch for an absolute pointer position/button down; otherwise zero |
-| 24 | 2 | `usage_page` | HID Usage Page for key/button events; otherwise zero |
-| 26 | 2 | `usage` | HID Usage ID for key/button events; otherwise zero |
-| 28 | 4 | `value` | Kind-specific scalar: pressed state or button state |
-| 32 | 2 | `abs_x` | HID absolute X, `0…32767`; otherwise zero |
-| 34 | 2 | `abs_y` | HID absolute Y, `0…32767`; otherwise zero |
-| 36 | 4 | `wheel` | Signed relative vertical wheel units |
-| 40 | 4 | `pan` | Signed relative horizontal pan units |
-| 44 | 20 | `reserved[5]` | MUST be zero |
-
-All offsets are bytes from the start of the structure. The layout has no
-implicit padding. Before reading event fields, the implementation MUST check
-the pointer is non-null and sufficiently aligned, then exact `abi_version`,
-exact `struct_size`, and all reserved fields. Unknown kinds, unknown flag bits,
-or nonzero fields not assigned to that kind are `INVALID_ARGUMENT`. A valid
-but unsupported event or device feature returns `UNSUPPORTED_EVENT`.
-
 ### 3.0 Machine creation and result structures
 
 `od_input_machine_config_v1` is 16 bytes, alignment 4, with four `uint32_t`
@@ -193,6 +166,33 @@ owner display snapshot; the active flag indicates whether the current mode is
 active.
 
 ### 3.1 `od_input_event_v1`
+
+Size 64 bytes, alignment 8:
+
+| Offset | Size | Field | Meaning |
+|---:|---:|---|---|
+| 0 | 4 | `abi_version` | `OD_INPUT_ABI_VERSION_V1` |
+| 4 | 4 | `struct_size` | `64` |
+| 8 | 4 | `kind` | §4 event kind |
+| 12 | 4 | `flags` | Kind-specific flags; otherwise zero |
+| 16 | 8 | `mode_epoch` | Display mode epoch for an absolute pointer position/button down; otherwise zero |
+| 24 | 2 | `usage_page` | HID Usage Page for key/button events; otherwise zero |
+| 26 | 2 | `usage` | HID Usage ID for key/button events; otherwise zero |
+| 28 | 4 | `value` | Kind-specific scalar: pressed state or button state |
+| 32 | 2 | `abs_x` | HID absolute X, `0…32767`; otherwise zero |
+| 34 | 2 | `abs_y` | HID absolute Y, `0…32767`; otherwise zero |
+| 36 | 4 | `wheel` | Signed relative vertical wheel units |
+| 40 | 4 | `pan` | Signed relative horizontal pan units |
+| 44 | 20 | `reserved[5]` | MUST be zero |
+
+All offsets are bytes from the start of the structure. The layout has no
+implicit padding. Before reading event fields, the implementation MUST check
+the pointer is non-null and sufficiently aligned, then exact `abi_version`,
+exact `struct_size`, and all reserved fields. Unknown kinds, unknown flag bits,
+or nonzero fields not assigned to that kind are `INVALID_ARGUMENT`. A valid
+but unsupported event or device feature returns `UNSUPPORTED_EVENT`.
+
+### 3.2 `od_input_endpoint_info_v1`
 
 Size 24 bytes, alignment 8:
 
@@ -352,9 +352,14 @@ later records. This keeps full-mask button events from resurrecting a stale
 press while preserving the accepted-order focus-loss snapshot.
 
 Wheel is signed `int32_t` in this ABI and `i8` in the current primitive
-`InputEvent`. The adapter MUST retain each accepted wheel delta as an `i64`
-residual owned by its logical batch and emit only nonzero `Wheel(i8)` chunks in
-the range `-127…127` at bounded service points. It MUST emit at most one wheel
+`InputEvent`. The adapter MUST saturate the wheel delta of one record to
+`-32767…32767` (wheel units; the pointer's own range, so a saturated record is
+still accepted, not rejected: the producer cannot know the owner's chunk size
+and the clamp loses no click of any real device), retain the accepted delta as
+a residual owned by its logical batch and emit only nonzero `Wheel(i8)` chunks
+in the range `-127…127` at bounded service points. A record therefore needs at
+most 259 safe points and cannot hold the head of the finite queue for an
+unbounded time (`INT32_MIN` would otherwise take about 17 million). It MUST emit at most one wheel
 chunk for a batch at one safe point; subtract only after the primitive event is
 accepted, and retain the signed remainder at the FIFO head on backpressure.
 Later batches MUST NOT overtake a wheel residual. The temporary residual does
@@ -408,6 +413,8 @@ state unchanged. A dangling or inaccessible non-null event/output pointer is
 a caller contract violation and is not promised to be safely detectable.
 
 ## 7. Explicit boundary and unresolved implementation
+
+- **Executor route for profile 128 (contract in progress, not implemented).** The same 64-byte `od_input_event_v1` record (§3.1) is the record of the pipe between VMHost and the child `od-runner`: the stream layout, atomic writes, backpressure, EOF as `FOCUS_LOST` and the epoch domain are defined in [EXECUTOR_CHANNELS_V1.md](../../protocols/control/EXECUTOR_CHANNELS_V1.md) without duplicating this layout. When execution moves into the VMHost process, the same record goes to `od_input_submit_v1`. This changes no C layout and no ABI constant; `GUEST_DELIVERY` stays tied to an implemented and tested route (ISSUE-761, ISSUE-808).
 
 - The current app sender selects input transport v2 and the regular
   production/control VMHost consumer remains separate from this owner. A

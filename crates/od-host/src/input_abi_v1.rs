@@ -9,6 +9,7 @@ use crate::firmware_input_owner::{
     AbsolutePointerV1, FirmwareInputError, FirmwareInputRecord, FirmwareInputToken,
     FirmwareMachineRegistry, FirmwareMachineToken, FirmwareOwnerCreateError, FirmwareOwnerError,
 };
+use crate::input_adapter::{KeyboardUsage, classify_keyboard_usage};
 use od_machine::{
     DisplayReadError, FirmwareBoardConfig, FirmwareBoardError, FirmwareRunReport, PagedProbeExit,
     XhciConfig,
@@ -24,7 +25,7 @@ const FIRMWARE_IMAGE_BYTES: usize = 0x0040_0000;
 const MACHINE_CONFIG_SIZE: usize = 16;
 const RUN_RESULT_SIZE: usize = 32;
 const DISPLAY_INFO_SIZE: usize = 48;
-const EVENT_SIZE: usize = 64;
+pub(crate) const EVENT_SIZE: usize = 64;
 const ENDPOINT_INFO_SIZE: usize = 24;
 
 const STATUS_OK: u32 = 0;
@@ -33,7 +34,7 @@ const STATUS_ABI_MISMATCH: u32 = 2;
 const STATUS_INVALID_HANDLE: u32 = 3;
 const STATUS_DEVICE_NOT_PRESENT: u32 = 4;
 const STATUS_QUEUE_FULL: u32 = 5;
-const STATUS_UNSUPPORTED_EVENT: u32 = 6;
+pub(crate) const STATUS_UNSUPPORTED_EVENT: u32 = 6;
 const STATUS_STALE_EVENT: u32 = 7;
 const STATUS_BUSY: u32 = 8;
 const STATUS_INTERNAL_ERROR: u32 = 9;
@@ -270,7 +271,29 @@ fn run_outcome(report: &FirmwareRunReport) -> u32 {
     }
 }
 
-fn event_to_record(event: EventV1) -> Result<FirmwareInputRecord, u32> {
+/// The record behind 64 bytes whose header the caller has checked (little-endian fields).
+pub(crate) fn event_from_bytes(bytes: &[u8; EVENT_SIZE]) -> EventV1 {
+    let u16_at = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+    let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let i32_at = |at: usize| i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    EventV1 {
+        abi_version: u32_at(0),
+        struct_size: u32_at(4),
+        kind: u32_at(8),
+        flags: u32_at(12),
+        mode_epoch: u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
+        usage_page: u16_at(24),
+        usage: u16_at(26),
+        value: u32_at(28),
+        abs_x: u16_at(32),
+        abs_y: u16_at(34),
+        wheel: i32_at(36),
+        pan: i32_at(40),
+        reserved: std::array::from_fn(|index| u32_at(44 + 4 * index)),
+    }
+}
+
+pub(crate) fn event_to_record(event: EventV1) -> Result<FirmwareInputRecord, u32> {
     if event.reserved.iter().any(|value| *value != 0) {
         return Err(STATUS_INVALID_ARGUMENT);
     }
@@ -288,10 +311,7 @@ fn event_to_record(event: EventV1) -> Result<FirmwareInputRecord, u32> {
             {
                 return Err(STATUS_INVALID_ARGUMENT);
             }
-            if !(0x04..=0xA4).contains(&event.usage)
-                && !(0xB0..=0xDD).contains(&event.usage)
-                && !(0xE0..=0xE7).contains(&event.usage)
-            {
+            if classify_keyboard_usage(event.usage) == KeyboardUsage::Invalid {
                 return Err(STATUS_INVALID_ARGUMENT);
             }
             Ok(FirmwareInputRecord::Key {

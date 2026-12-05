@@ -1155,7 +1155,10 @@ fn the_keyboard_enumerates_and_delivers_a_report_through_the_controller() {
     );
     f.ring(EP3);
     assert!(f.rig.events().is_empty(), "no report yet");
-    assert!(f.rig.xhci.service_pending(), "the endpoint polls");
+    assert!(
+        !f.rig.xhci.service_pending(),
+        "a polling endpoint with no report is not work"
+    );
     f.rig
         .xhci
         .push_input_batch(&[
@@ -1180,6 +1183,32 @@ fn the_keyboard_enumerates_and_delivers_a_report_through_the_controller() {
     assert_eq!(f.rig.mem_read(BUF, 8), [0, 0, 4, 0, 0, 0, 0, 0]);
     assert_eq!(f.rig.mem_read(BUF + 0x100, 8), [0; 8]);
     assert_eq!(devices.keyboard.queued_reports(), 0);
+}
+
+/// SET_FEATURE(ENDPOINT_HALT) on EP0 makes the keyboard's Interrupt IN stall in the same `service`
+/// call: the endpoint is work at the end of it (not only after the next input event), and the next
+/// call halts it.
+#[test]
+fn a_stall_made_by_a_control_request_makes_the_interrupt_endpoint_work() {
+    let (mut f, _devices) = hid_fixture(1);
+    let mut control = Control::new();
+    control.run(&mut f, &[set_configuration(0), status_trb(true, IOC)]);
+    let mut f = add_interrupt_endpoint(f, 1);
+    f.rig.put_ring(INTERRUPT_RING, &[normal_trb(BUF, 8, IOC)]);
+    f.ring(EP3);
+    assert!(!f.rig.xhci.service_pending(), "NAK: no work");
+    control.run(
+        &mut f,
+        &[setup_trb(0x02, 3, 0, 0x81, 0, 0, 0), status_trb(true, IOC)],
+    );
+    assert_eq!(f.state(EP3), EndpointState::Running);
+    assert!(
+        f.rig.xhci.service_pending(),
+        "the stall the request made is work for the next call"
+    );
+    f.rig.service();
+    assert_eq!(f.state(EP3), EndpointState::Halted);
+    assert!(!f.rig.xhci.service_pending());
 }
 
 #[test]

@@ -4,17 +4,16 @@
 //! `LoadedFirmwareBoard` per machine token; run, display and input all resolve
 //! through that entry.
 
+use crate::input_adapter::InputAdapter;
+pub use crate::input_adapter::{AbsolutePointerV1, FirmwareInputError, FirmwareInputRecord};
 use od_machine::{
     DisplayMode, DisplayReadError, FirmwareBoardConfig, FirmwareBoardError, FirmwareRunReport,
-    FrameInfo, InputEvent, InputQueueFull, LoadedFirmwareBoard, load_firmware_image,
+    FrameInfo, LoadedFirmwareBoard, load_firmware_image,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::thread::ThreadId;
-
-const INPUT_BATCH_CAPACITY: usize = 256;
-const MAX_PRIMITIVE_EVENTS_PER_SAFE_POINT: usize = 64;
 
 // Public input tokens live in a numeric domain that cannot be confused with
 // the low-valued opaque IDs used by the display ABI or canonical user pointers
@@ -50,45 +49,6 @@ impl FirmwareInputToken {
     pub(crate) fn from_abi_value(value: u64) -> Self {
         Self(value)
     }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct AbsolutePointerV1 {
-    pub mode_epoch: u64,
-    pub x: u16,
-    pub y: u16,
-}
-
-/// A logical host record. Combined absolute motion and wheel is admitted and
-/// serviced as one FIFO record, even though xHCI accepts primitive events.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FirmwareInputRecord {
-    Key {
-        usage: u8,
-        pressed: bool,
-    },
-    PointerMotion {
-        absolute: Option<AbsolutePointerV1>,
-        wheel: i32,
-        pan: i32,
-    },
-    Button {
-        button: u8,
-        pressed: bool,
-        mode_epoch: Option<u64>,
-    },
-    FocusLost,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FirmwareInputError {
-    InvalidArgument,
-    InvalidHandle,
-    Busy,
-    DeviceAbsent,
-    QueueFull,
-    UnsupportedEvent,
-    StaleEvent,
 }
 
 #[derive(Debug)]
@@ -151,7 +111,7 @@ struct RegistryState {
 
 struct FirmwareMachineEntry {
     board: LoadedFirmwareBoard,
-    input: LogicalInputQueue,
+    input: InputAdapter,
     endpoint: Option<FirmwareInputToken>,
     owner_thread: ThreadId,
     destroyed: bool,
@@ -171,7 +131,7 @@ impl FirmwareMachineRegistry {
             FirmwareMachineToken(next_token().ok_or(FirmwareOwnerCreateError::TokenExhausted)?);
         let entry = Arc::new(Mutex::new(FirmwareMachineEntry {
             board,
-            input: LogicalInputQueue::default(),
+            input: InputAdapter::default(),
             endpoint: None,
             owner_thread: std::thread::current().id(),
             destroyed: false,
@@ -191,11 +151,11 @@ impl FirmwareMachineRegistry {
         let mut owner = try_lock(&owner)?;
         ensure_live(&owner)?;
         let FirmwareMachineEntry { board, input, .. } = &mut *owner;
-        input.service(board);
+        service_input(input, board);
         let report = board.run_boot_with_quantum_hook(instruction_budget, |board, _| {
-            input.service(board);
+            service_input(input, board);
         })?;
-        input.service(board);
+        service_input(input, board);
         Ok(report)
     }
 
@@ -365,6 +325,23 @@ impl FirmwareMachineRegistry {
     }
 }
 
+/// A safe point of the board run: the adapter feeds the board's controller with the display
+/// state the board has now. Nothing happens without an xHCI and its HID devices.
+fn service_input(input: &mut InputAdapter, board: &LoadedFirmwareBoard) {
+    let Some(xhci) = board.xhci() else {
+        return;
+    };
+    if board.hid_devices().is_none() {
+        return;
+    }
+    let display = board.display();
+    input.service(
+        &xhci,
+        display.current_mode() != DisplayMode::NONE,
+        display.mode_change_count(),
+    );
+}
+
 fn next_token() -> Option<u64> {
     NEXT_OWNER_TOKEN
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |token| {
@@ -409,390 +386,6 @@ fn ensure_endpoint_live(
         Ok(())
     } else {
         Err(FirmwareInputError::InvalidHandle)
-    }
-}
-
-#[derive(Default)]
-struct LogicalInputQueue {
-    batches: VecDeque<InputBatch>,
-    accepted_keys: [u64; 4],
-    accepted_buttons: u8,
-    accepted_pointer_epoch: Option<u64>,
-    materialized_keys: [u64; 4],
-    materialized_buttons: u8,
-    materialized_pointer_epoch: Option<u64>,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum InputBatch {
-    Key {
-        usage: u8,
-        pressed: bool,
-    },
-    Motion {
-        absolute: Option<AbsolutePointerV1>,
-        wheel_residual: i64,
-    },
-    Button {
-        button: u8,
-        pressed: bool,
-        mode_epoch: Option<u64>,
-    },
-    FocusLost {
-        accepted_keys: [u64; 4],
-        accepted_buttons: u8,
-        remaining_keys: [u64; 4],
-        buttons_pending: bool,
-    },
-}
-
-impl LogicalInputQueue {
-    fn enqueue(
-        &mut self,
-        record: FirmwareInputRecord,
-        display_active: bool,
-        current_epoch: u64,
-    ) -> Result<(), FirmwareInputError> {
-        let batch = match record {
-            FirmwareInputRecord::Key { usage, pressed } => {
-                if !valid_keyboard_usage(usage) {
-                    return Err(FirmwareInputError::UnsupportedEvent);
-                }
-                InputBatch::Key { usage, pressed }
-            }
-            FirmwareInputRecord::PointerMotion {
-                absolute,
-                wheel,
-                pan,
-            } => {
-                if pan != 0 {
-                    return Err(FirmwareInputError::UnsupportedEvent);
-                }
-                if absolute.is_none() && wheel == 0 {
-                    return Err(FirmwareInputError::InvalidArgument);
-                }
-                if let Some(position) = absolute {
-                    if position.x > 32767 || position.y > 32767 {
-                        return Err(FirmwareInputError::InvalidArgument);
-                    }
-                    if !display_active || position.mode_epoch != current_epoch {
-                        return Err(FirmwareInputError::StaleEvent);
-                    }
-                }
-                InputBatch::Motion {
-                    absolute,
-                    wheel_residual: i64::from(wheel),
-                }
-            }
-            FirmwareInputRecord::Button {
-                button,
-                pressed,
-                mode_epoch,
-            } => {
-                if !(1..=3).contains(&button) {
-                    return Err(FirmwareInputError::UnsupportedEvent);
-                }
-                if pressed {
-                    if !display_active
-                        || mode_epoch != Some(current_epoch)
-                        || self.accepted_pointer_epoch != Some(current_epoch)
-                    {
-                        return Err(FirmwareInputError::StaleEvent);
-                    }
-                } else if mode_epoch.is_some() {
-                    return Err(FirmwareInputError::InvalidArgument);
-                }
-                InputBatch::Button {
-                    button,
-                    pressed,
-                    mode_epoch,
-                }
-            }
-            FirmwareInputRecord::FocusLost => InputBatch::FocusLost {
-                accepted_keys: self.accepted_keys,
-                accepted_buttons: self.accepted_buttons,
-                remaining_keys: self.accepted_keys,
-                buttons_pending: self.accepted_buttons != 0,
-            },
-        };
-
-        if self.batches.len() >= INPUT_BATCH_CAPACITY {
-            return Err(FirmwareInputError::QueueFull);
-        }
-
-        self.batches.push_back(batch);
-        match batch {
-            InputBatch::Key { usage, pressed } => set_bit(&mut self.accepted_keys, usage, pressed),
-            InputBatch::Motion {
-                absolute: Some(position),
-                ..
-            } => self.accepted_pointer_epoch = Some(position.mode_epoch),
-            InputBatch::Button {
-                button, pressed, ..
-            } => set_button(&mut self.accepted_buttons, button, pressed),
-            InputBatch::FocusLost { .. } => {
-                self.accepted_keys = [0; 4];
-                self.accepted_buttons = 0;
-                self.accepted_pointer_epoch = None;
-            }
-            InputBatch::Motion { absolute: None, .. } => {}
-        }
-        Ok(())
-    }
-
-    fn enqueue_focus_lost(&mut self) -> Result<(), FirmwareInputError> {
-        let accepted_held =
-            self.accepted_keys.iter().any(|word| *word != 0) || self.accepted_buttons != 0;
-        let materialized_held =
-            self.materialized_keys.iter().any(|word| *word != 0) || self.materialized_buttons != 0;
-        if !accepted_held && !materialized_held {
-            self.accepted_pointer_epoch = None;
-            return Ok(());
-        }
-        if self.batches.len() >= INPUT_BATCH_CAPACITY {
-            return Err(FirmwareInputError::QueueFull);
-        }
-        let batch = InputBatch::FocusLost {
-            accepted_keys: self.accepted_keys,
-            accepted_buttons: self.accepted_buttons,
-            remaining_keys: self.accepted_keys,
-            buttons_pending: self.accepted_buttons != 0,
-        };
-        self.batches.push_back(batch);
-        self.accepted_keys = [0; 4];
-        self.accepted_buttons = 0;
-        self.accepted_pointer_epoch = None;
-        Ok(())
-    }
-
-    fn clear(&mut self) {
-        self.batches.clear();
-        self.accepted_keys = [0; 4];
-        self.accepted_buttons = 0;
-        self.accepted_pointer_epoch = None;
-        self.materialized_keys = [0; 4];
-        self.materialized_buttons = 0;
-        self.materialized_pointer_epoch = None;
-    }
-
-    fn service(&mut self, board: &LoadedFirmwareBoard) {
-        let Some(xhci) = board.xhci() else {
-            return;
-        };
-        if board.hid_devices().is_none() {
-            return;
-        }
-        let display = board.display();
-        let current_mode = display.current_mode();
-        let current_epoch = display.mode_change_count();
-        self.service_at(current_mode != DisplayMode::NONE, current_epoch, |events| {
-            xhci.push_input_batch(events)
-        });
-    }
-
-    fn service_at(
-        &mut self,
-        display_active: bool,
-        current_epoch: u64,
-        mut push_batch: impl FnMut(&[InputEvent]) -> Result<(), InputQueueFull>,
-    ) {
-        let mut primitive_budget = MAX_PRIMITIVE_EVENTS_PER_SAFE_POINT;
-
-        while primitive_budget > 0 {
-            let Some(batch) = self.batches.front_mut() else {
-                break;
-            };
-            match batch {
-                InputBatch::Key { usage, pressed } => {
-                    let event = [InputEvent::Key {
-                        usage: *usage,
-                        pressed: *pressed,
-                    }];
-                    if push_batch(&event).is_err() {
-                        break;
-                    }
-                    set_bit(&mut self.materialized_keys, *usage, *pressed);
-                    self.batches.pop_front();
-                    primitive_budget -= 1;
-                }
-                InputBatch::Motion {
-                    absolute,
-                    wheel_residual,
-                } => {
-                    if absolute.is_some_and(|position| {
-                        !display_active || position.mode_epoch != current_epoch
-                    }) {
-                        *absolute = None;
-                        self.materialized_pointer_epoch = None;
-                    }
-                    if absolute.is_none() && *wheel_residual == 0 {
-                        self.batches.pop_front();
-                        continue;
-                    }
-                    let mut events = Vec::with_capacity(primitive_budget);
-                    if let Some(position) = *absolute {
-                        events.push(InputEvent::PointerAbs {
-                            x: position.x,
-                            y: position.y,
-                        });
-                    }
-                    let mut drained = 0i64;
-                    if primitive_budget > events.len() && *wheel_residual != 0 {
-                        let delta = wheel_chunk(*wheel_residual - drained);
-                        drained += i64::from(delta);
-                        events.push(InputEvent::Wheel { delta });
-                    }
-                    if events.is_empty() {
-                        self.batches.pop_front();
-                        continue;
-                    }
-                    if push_batch(&events).is_err() {
-                        break;
-                    }
-                    if absolute.is_some() {
-                        self.materialized_pointer_epoch =
-                            absolute.map(|position| position.mode_epoch);
-                        *absolute = None;
-                    }
-                    *wheel_residual -= drained;
-                    primitive_budget -= events.len();
-                    if absolute.is_none() && *wheel_residual == 0 {
-                        self.batches.pop_front();
-                    } else {
-                        // A residual is serviced at most once for this logical
-                        // record at this safe point and remains FIFO head.
-                        break;
-                    }
-                }
-                InputBatch::Button {
-                    button,
-                    pressed,
-                    mode_epoch,
-                } => {
-                    if *pressed
-                        && (!display_active
-                            || *mode_epoch != Some(current_epoch)
-                            || self.materialized_pointer_epoch != Some(current_epoch))
-                    {
-                        self.batches.pop_front();
-                        continue;
-                    }
-                    let bit = 1 << (*button - 1);
-                    let next_mask = if *pressed {
-                        self.materialized_buttons | bit
-                    } else {
-                        self.materialized_buttons & !bit
-                    };
-                    if next_mask != self.materialized_buttons {
-                        let event = [InputEvent::Buttons { mask: next_mask }];
-                        if push_batch(&event).is_err() {
-                            break;
-                        }
-                        self.materialized_buttons = next_mask;
-                    }
-                    self.batches.pop_front();
-                    primitive_budget -= 1;
-                }
-                InputBatch::FocusLost {
-                    accepted_keys,
-                    accepted_buttons,
-                    remaining_keys,
-                    buttons_pending,
-                } => {
-                    let mut events = Vec::with_capacity(256);
-                    for usage in 0..=u8::MAX {
-                        if events.len() == primitive_budget {
-                            break;
-                        }
-                        if bit_is_set(&self.materialized_keys, usage)
-                            && bit_is_set(accepted_keys, usage)
-                            && bit_is_set(remaining_keys, usage)
-                        {
-                            events.push(InputEvent::Key {
-                                usage,
-                                pressed: false,
-                            });
-                        }
-                    }
-                    let buttons_to_release = self.materialized_buttons
-                        & *accepted_buttons
-                        & (u8::from(*buttons_pending) * 0x07);
-                    if buttons_to_release != 0 && events.len() < primitive_budget {
-                        events.push(InputEvent::Buttons { mask: 0 });
-                    }
-                    if !events.is_empty() && push_batch(&events).is_err() {
-                        break;
-                    }
-                    for event in &events {
-                        match *event {
-                            InputEvent::Key {
-                                usage,
-                                pressed: false,
-                            } => {
-                                set_bit(&mut self.materialized_keys, usage, false);
-                                set_bit(remaining_keys, usage, false);
-                            }
-                            InputEvent::Buttons { .. } => {
-                                self.materialized_buttons = 0;
-                                *buttons_pending = false;
-                            }
-                            _ => unreachable!("FOCUS_LOST only emits releases"),
-                        }
-                    }
-                    primitive_budget = primitive_budget.saturating_sub(events.len());
-                    if !remaining_keys.iter().any(|word| *word != 0) && !*buttons_pending {
-                        self.materialized_pointer_epoch = None;
-                        self.batches.pop_front();
-                    } else if events.is_empty() {
-                        // A held usage that was accepted but became stale before
-                        // device admission is not materialized and needs no HID up.
-                        *remaining_keys = [0; 4];
-                        *buttons_pending = false;
-                        self.materialized_pointer_epoch = None;
-                        self.batches.pop_front();
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn valid_keyboard_usage(usage: u8) -> bool {
-    (0x04..=0xA4).contains(&usage) || (0xE0..=0xE7).contains(&usage)
-}
-
-fn set_bit(bits: &mut [u64; 4], usage: u8, pressed: bool) {
-    let word = usize::from(usage) / 64;
-    let mask = 1u64 << (usage % 64);
-    if pressed {
-        bits[word] |= mask;
-    } else {
-        bits[word] &= !mask;
-    }
-}
-
-fn bit_is_set(bits: &[u64; 4], usage: u8) -> bool {
-    let word = usize::from(usage) / 64;
-    let mask = 1u64 << (usage % 64);
-    bits[word] & mask != 0
-}
-
-fn set_button(buttons: &mut u8, button: u8, pressed: bool) {
-    let mask = 1 << (button - 1);
-    if pressed {
-        *buttons |= mask;
-    } else {
-        *buttons &= !mask;
-    }
-}
-
-fn wheel_chunk(residual: i64) -> i8 {
-    if residual > 127 {
-        127
-    } else if residual < -127 {
-        -127
-    } else {
-        residual as i8
     }
 }
 

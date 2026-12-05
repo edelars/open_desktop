@@ -281,6 +281,13 @@ pub(crate) trait SmpHost {
     fn wants_quantum_hook(&self) -> bool {
         false
     }
+    /// Serve the devices of the machine that have work between two turns (and before the
+    /// scheduler idles): whatever the quantum hook or the guest left for them. A device that
+    /// raised an interrupt line lets the next `wake_ready` pass see it. Returns whether a device
+    /// was served. Nothing by default.
+    fn serve_devices(&mut self) -> bool {
+        false
+    }
     /// A non-maskable event can make this halted vCPU runnable at its next boundary.
     fn boundary_can_resume(&self, _cpu: usize) -> bool {
         false
@@ -631,6 +638,7 @@ impl SmpScheduler {
             }
             self.resume_turn = false;
             self.boundaries(host)?;
+            host.serve_devices();
             self.wake_ready(host)?;
             if !(0..count).any(|cpu| host.activity(cpu) == SchedActivity::Running) {
                 if let Some(finished) = self.idle_step(host)? {
@@ -1128,6 +1136,24 @@ where
         })
     }
 
+    /// The earliest wake of a halted vCPU with IF = 1 (see `SmpHost::idle_deadline`).
+    fn halted_wake_deadline(&self, now: u64) -> Option<u64> {
+        (0..self.board.vcpu_count())
+            .filter_map(|cpu| {
+                let vcpu = self.board.vcpu(cpu)?;
+                if vcpu.activity() != od_isa::CpuActivity::Halted || !vcpu.interrupts_enabled() {
+                    return None;
+                }
+                if cpu == BOOT_VCPU_INDEX {
+                    self.board.irq_wake_ns()
+                } else {
+                    self.board.ap_pit_wake_ns(cpu)
+                }
+            })
+            .filter(|wake| *wake > now)
+            .min()
+    }
+
     pub(crate) fn board(&self) -> &LoadedFirmwareBoard {
         self.board
     }
@@ -1173,9 +1199,9 @@ where
 
     fn after_quantum(&mut self, progress: crate::QuantumProgress) {
         if let Some(hook) = self.quantum_hook.as_deref_mut() {
+            // The hook may queue host input; the scheduler's `serve_devices` serves it before
+            // the next turn, or before it idles.
             hook(self.board, progress);
-            #[cfg(feature = "s8-20-nvme-fixture")]
-            self.board.service_diagnostic_xhci_after_hook();
         }
     }
 
@@ -1259,6 +1285,10 @@ where
         !self.standalone_linux && self.apic(cpu).eligible().is_some()
     }
 
+    fn serve_devices(&mut self) -> bool {
+        !self.standalone_linux && self.board.service_xhci_between_turns()
+    }
+
     /// The edge of the board's source the clock has not reached. An edge the clock has reached is
     /// the boot processor's to take at its own boundary: its quantum asks the source at every
     /// instruction boundary ([`LoadedFirmwareBoard::run_vcpu_set_quantum`]) and the real sources
@@ -1282,19 +1312,11 @@ where
     /// to its LAPIC through IOAPIC INTIN2.
     fn idle_deadline(&self) -> Option<u64> {
         let now = self.board.clock().now_ns();
-        (0..self.board.vcpu_count())
-            .filter_map(|cpu| {
-                let vcpu = self.board.vcpu(cpu)?;
-                if vcpu.activity() != od_isa::CpuActivity::Halted || !vcpu.interrupts_enabled() {
-                    return None;
-                }
-                if cpu == BOOT_VCPU_INDEX {
-                    self.board.irq_wake_ns()
-                } else {
-                    self.board.ap_pit_wake_ns(cpu)
-                }
-            })
-            .filter(|wake| *wake > now)
+        // The end of an xHCI port reset owes the guest an event, whoever sleeps: serve it then.
+        let port_reset = self.board.xhci_port_deadline_ns().filter(|due| *due > now);
+        port_reset
+            .into_iter()
+            .chain(self.halted_wake_deadline(now))
             .min()
     }
 

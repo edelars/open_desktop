@@ -86,8 +86,9 @@ pub(super) struct Slot {
     /// DCIs whose EP State changed outside a command (doorbell Stopped to Running) and has not
     /// been written to the Output Endpoint Context yet.
     pub(super) unmirrored: u32,
-    /// DCIs with transfer work: a doorbell was rung, or an Interrupt IN endpoint waits for a
-    /// report. Cleared when the ring is empty or the endpoint is not Running.
+    /// DCIs with transfer work: a doorbell was rung, or an Interrupt IN endpoint whose device has
+    /// a report. Cleared when the ring is empty, the endpoint is not Running, or an Interrupt IN
+    /// poll got a NAK (the controller sets it again when the device has a report).
     pub(super) pending: u32,
 }
 
