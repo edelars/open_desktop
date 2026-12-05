@@ -432,6 +432,11 @@ pub(crate) struct TurboCtx {
     /// The instructions the run had retired when that STI retired (`run_retired` and the part of
     /// the segment, the STI included).
     pub sti_mark: u64,
+    /// REG-PIN stage 4: 1 when the general step would read CR0 and CR4 here (`MOV r64, CR0/CR4`
+    /// of generated code), 0 otherwise; set by each run with the two values below.
+    pub control_reads: u64, // 264
+    pub cr0_value: u64, // 272
+    pub cr4_value: u64, // 280
 }
 
 pub(crate) const CTX_BUDGET: u32 = 0;
@@ -459,6 +464,9 @@ pub(crate) const CTX_WATCH_PENDING: u32 = 216;
 pub(crate) const CTX_STOP: u32 = 224;
 pub(crate) const CTX_MXCSR: u32 = 232;
 pub(crate) const CTX_MXCSR_SSE: u32 = 240;
+pub(crate) const CTX_CONTROL_READS: u32 = 264;
+pub(crate) const CTX_CR0_VALUE: u32 = 272;
+pub(crate) const CTX_CR4_VALUE: u32 = 280;
 // S7-32: the fields generated code reaches by these offsets are where the offsets say.
 const _: () = assert!(std::mem::offset_of!(TurboCtx, xmm) == CTX_XMM as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, cmps_helper) == CTX_CMPS_HELPER as usize);
@@ -470,6 +478,9 @@ const _: () = assert!(std::mem::offset_of!(TurboCtx, watch_pending) == CTX_WATCH
 const _: () = assert!(std::mem::offset_of!(TurboCtx, stop) == CTX_STOP as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, mxcsr) == CTX_MXCSR as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, mxcsr_sse) == CTX_MXCSR_SSE as usize);
+const _: () = assert!(std::mem::offset_of!(TurboCtx, control_reads) == CTX_CONTROL_READS as usize);
+const _: () = assert!(std::mem::offset_of!(TurboCtx, cr0_value) == CTX_CR0_VALUE as usize);
+const _: () = assert!(std::mem::offset_of!(TurboCtx, cr4_value) == CTX_CR4_VALUE as usize);
 
 /// The code mode of a run: which generated code the engine may run (ADR-0023 decision 7). It is a
 /// key of the code cache (`blocks`, `singles`, `crossings`), computed once per run by the set loop
@@ -1161,6 +1172,9 @@ pub struct TurboStats {
     pub mmio_quiet_accesses: u64,
     /// STI of generated code with IF 0 -> 1 after which the run went on (no vector waited).
     pub sti_inline: u64,
+    /// REG-PIN stage 4: scalar RAM accesses of generated code across a page boundary made by the
+    /// memory helper (`cross_page_access`) instead of the general step.
+    pub cross_page_accesses: u64,
     /// S7-32: reads of generated code served from ROM (as the general step's `rom_read`).
     pub rom_reads: u64,
     /// S7-32: REPE CMPS executions of generated code (`cmps_helper`).
@@ -1241,6 +1255,9 @@ impl TurboStats {
             .mmio_quiet_accesses
             .saturating_add(other.mmio_quiet_accesses);
         self.sti_inline = self.sti_inline.saturating_add(other.sti_inline);
+        self.cross_page_accesses = self
+            .cross_page_accesses
+            .saturating_add(other.cross_page_accesses);
         self.rom_reads = self.rom_reads.saturating_add(other.rom_reads);
         self.cmps_calls = self.cmps_calls.saturating_add(other.cmps_calls);
         self.cpl3_runs = self.cpl3_runs.saturating_add(other.cpl3_runs);
@@ -1390,6 +1407,9 @@ impl TurboEngine {
             mxcsr_sse: 0,
             sti_pending: 0,
             sti_mark: 0,
+            control_reads: 0,
+            cr0_value: 0,
+            cr4_value: 0,
         });
         let mut engine = Box::new(Self {
             engine_index,
@@ -3032,6 +3052,15 @@ impl TurboEngine {
         // the set and its cell live for the whole run, which runs on the loop's thread alone;
         // generated code only reads the byte (`ldrb`), `cr8_helper` writes it through the `Cell`.
         self.ctx.cr8 = env.cr8.map_or(0, |cell| cell as usize);
+        // REG-PIN stage 4: `MOV r64, CR0` and `MOV r64, CR4` of generated code read the values the
+        // general step reads: the set loop runs the set with its control-register policy
+        // (`run_cpl0_profile_set_inner` passes `Some(set.policy)`), which admits both reads on a
+        // state that carries both registers. Neither changes inside a run (their writes, CLTS and
+        // the other writers of CR0/CR4 are general steps).
+        let (cr0, cr4) = (state.cr0, state.cr4);
+        self.ctx.control_reads = u64::from(cr0.is_some() && cr4.is_some());
+        self.ctx.cr0_value = cr0.unwrap_or(0);
+        self.ctx.cr4_value = cr4.unwrap_or(0);
         let mut exit = TurboExit::Budget;
         // The engine had no code for the RIP (profile only).
         let mut no_code = false;
@@ -4077,6 +4106,11 @@ unsafe extern "C" fn mem_helper(
         return fill128(engine, env, address, write, rip);
     }
     if (address & 0xfff) + size > 0x1000 {
+        if op & OP_ATOMIC == 0
+            && let Some(done) = cross_page_access(engine, env, address, size, write, value)
+        {
+            return done;
+        }
         engine.stats.tlb_fallbacks += 1;
         engine.refuse(Refusal::CrossPage, address);
         return fallback;
@@ -4360,6 +4394,133 @@ unsafe extern "C" fn mem_helper(
             fallback
         }
     }
+}
+
+/// REG-PIN stage 4: a plain (not locked) scalar access of `size` bytes at `address` whose last
+/// bytes are on the next page, made as the general step makes it (`PagedLongModeMemory::read`
+/// one translation per byte, `write_crossing_page`): both pages are translated and checked first
+/// (RAM, the rights of the access; for a write neither page is a page-table frame, translated or
+/// watched code, or a table of either walk), then the accessed/dirty bits of both walks are set
+/// and the bytes are read or written, the first page's part first. `None` (nothing done but, at
+/// worst, accessed/dirty bits the general step sets again) when either page is refused: the
+/// general step runs the instruction. Both pages get their TLB entries.
+fn cross_page_access(
+    engine: &mut TurboEngine,
+    env: &mut RunEnv<'_>,
+    address: u64,
+    size: u64,
+    write: bool,
+    value: u64,
+) -> Option<HelperResult> {
+    // Two separate RAM writes are only equivalent to the general step while the engine owns the
+    // interleaved memory turn. In particular, never split a parallel-mode write into fragments.
+    if env.ram.execution_mode() != crate::ExecutionMode::Interleaved {
+        return None;
+    }
+    let kind = if write {
+        WalkKind::Write
+    } else {
+        WalkKind::Read
+    };
+    let second = (address | 0xfff).wrapping_add(1);
+    let first_len = second.wrapping_sub(address);
+    debug_assert!(first_len < size && size <= 8);
+    let walks = [
+        engine.stabilize_walk(env, address, kind)?,
+        engine.stabilize_walk(env, second, kind)?,
+    ];
+    let parts = [
+        (walks[0].physical, first_len),
+        (walks[1].physical, size - first_len),
+    ];
+    if write {
+        // Each translated leaf must be ordinary RAM, and each page generation must have room for
+        // every byte that the general step would commit there. The virtual pages can alias one
+        // physical page, in which case both fragment lengths count against the same generation.
+        // Reject before apply_ad or the operand store so the general step handles near-exhaustion
+        // cases with its byte-granular commit behavior.
+        for &(physical, _) in &parts {
+            let page = physical >> 12;
+            let bytes_to_page = parts
+                .iter()
+                .filter(|(other, _)| other >> 12 == page)
+                .map(|(_, len)| *len)
+                .sum::<u64>();
+            let generation = env
+                .ram
+                .code_page_generation(GuestPhysicalAddress::new(physical))
+                .ok()?;
+            if generation.checked_add(bytes_to_page).is_none() {
+                return None;
+            }
+        }
+        for &(physical, len) in &parts {
+            let page = physical >> 12;
+            if engine.pt_frames.contains_key(&page)
+                || engine.overlaps_code(page, physical & 0xfff, len)
+                || env
+                    .ram
+                    .code_watch_any(GuestPhysicalAddress::new(page << 12))
+                || walks
+                    .iter()
+                    .flat_map(|walk| walk.tables.iter().flatten())
+                    .any(|table| table.get() >> 12 == page)
+            {
+                engine.refuse(Refusal::Watched, address);
+                return None;
+            }
+        }
+    } else {
+        // A fast translation can also return a framebuffer leaf. The general cross-page scalar
+        // path is the fallback for those regions.
+        for &(physical, len) in &parts {
+            if env
+                .ram
+                .locate_region_kind(GuestPhysicalAddress::new(physical), len)
+                != Ok(crate::MemoryRegionKind::Ram)
+            {
+                return None;
+            }
+        }
+    }
+    if !walks.iter().all(|walk| apply_ad(walk, write)) {
+        return None;
+    }
+    let mut bytes = value.to_le_bytes();
+    let mut at = 0usize;
+    if write {
+        #[cfg(not(feature = "turbo-weak-order"))]
+        if engine.memory_order == MemoryOrder::Tso {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        }
+        for &(physical, len) in &parts {
+            let range = at..at + len as usize;
+            env.ram
+                .store_bytes(GuestPhysicalAddress::new(physical), &bytes[range], |_| {})
+                .expect("preflighted interleaved RAM split store must commit");
+            at += len as usize;
+        }
+    } else {
+        bytes = [0; 8];
+        for &(physical, len) in &parts {
+            let range = at..at + len as usize;
+            env.ram
+                .load_bytes(GuestPhysicalAddress::new(physical), &mut bytes[range])
+                .ok()?;
+            at += len as usize;
+        }
+        #[cfg(not(feature = "turbo-weak-order"))]
+        if engine.memory_order == MemoryOrder::Tso {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        }
+    }
+    engine.stats.cross_page_accesses += 1;
+    engine.fill_fast(env, address, &walks[0], write);
+    engine.fill_fast(env, second, &walks[1], write);
+    Some(HelperResult {
+        value: if write { 0 } else { u64::from_le_bytes(bytes) },
+        status: 0,
+    })
 }
 
 /// S7-32: an `OP_MMIO` access of `size` bytes at `address` that is not RAM, made as the general

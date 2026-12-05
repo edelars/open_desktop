@@ -1571,9 +1571,18 @@ fn a_branch_to_a_refused_rip_leaves_through_the_installed_slow_entry() {
         }
         asm.raw(&[0xFF, 0xE0]); // jmp rax
         let at_target = asm.pc();
-        // PUSH [m]; POP [m]: refused by the plan (the general step), the first one at the target.
-        asm.enc(&[], false, false, &[0xFF], 6, Rm::Abs(DATA as i32), &[]);
-        asm.enc(&[], false, false, &[0x8F], 0, Rm::Abs(DATA as i32 + 8), &[]);
+        // PUSH m16; POP m16: refused by the plan (the general step), the first one at the target
+        // (REG-PIN stage 4 made PUSH m64 a template).
+        asm.enc(&[0x66], false, false, &[0xFF], 6, Rm::Abs(DATA as i32), &[]);
+        asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x8F],
+            0,
+            Rm::Abs(DATA as i32 + 8),
+            &[],
+        );
         for &reg in &changed {
             asm.op(&[], 8, &[0x83], 5, Rm::R(reg), &[0x10]); // sub reg, 0x10
         }

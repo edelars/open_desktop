@@ -2753,11 +2753,9 @@ fn no(_: u64) -> bool {
     false
 }
 
-/// ADC/SBB of 8 or 16 bits stay on the general path.
-fn alu_jit(variant: u64) -> bool {
-    let kind = variant % 8;
-    let size = SIZES[(variant / 8 % 4) as usize];
-    !(matches!(kind, 2 | 3) && size <= 2)
+/// Every ALU form is a template (ADC/SBB of 8 or 16 bits since REG-PIN stage 4).
+fn alu_jit(_variant: u64) -> bool {
+    true
 }
 
 fn alu_rr(asm: &mut Asm, rng: &mut Rng, v: u64) {
@@ -2934,7 +2932,8 @@ fn shift_imm_jit(v: u64) -> bool {
     if matches!(kind, 2 | 3) {
         return false;
     }
-    if width >= 32 {
+    // REG-PIN stage 4: ROL/ROR of 8 and 16 bits by any immediate too (`shift_any`).
+    if width >= 32 || matches!(kind, 0 | 1) {
         return true;
     }
     // 8/16 bits: SHL/SHR/SAR by an immediate below the width; the random count is decided in
@@ -2977,13 +2976,12 @@ const CL_KINDS: [u8; 6] = [4, 5, 7, 0, 1, 2];
 /// width + 1, 31, random).
 const CL_COUNTS: [u64; 7] = [0, 1, 2, 3, 4, 5, 7];
 
-/// SHL/SHR/SAR at every width and (S7-32 J1d) ROL/ROR at 32 and 64 bits are templates; RCL and
-/// the 8/16-bit rotates are the general step's. An 8/16-bit shift whose masked count is the width
-/// or more leaves for the general step at run time ([`shift_cl_slow`]).
+/// SHL/SHR/SAR and ROL/ROR at every width are templates (the 8/16-bit rotates since REG-PIN
+/// stage 4, `shift_any`); RCL is the general step's. An 8/16-bit shift whose masked count is the
+/// width or more leaves for the general step at run time ([`shift_cl_slow`]).
 fn shift_cl_jit(v: u64) -> bool {
     let kind = CL_KINDS[(v % 6) as usize];
-    let size = SIZES[(v / 6 % 4) as usize];
-    matches!(kind, 4 | 5 | 7) || (size >= 4 && matches!(kind, 0 | 1))
+    matches!(kind, 4 | 5 | 7 | 0 | 1)
 }
 
 /// S7-32 J1d: the variants of [`shift_cl`] that the plan admits but that run on the general step:
@@ -3029,6 +3027,76 @@ fn shift_mem(asm: &mut Asm, rng: &mut Rng, v: u64) {
     );
 }
 
+/// REG-PIN stage 4: the number of [`shift_any`] variants: 180 memory forms, then 28 SHLD/SHRD by CL.
+pub(super) const SHIFT_ANY_VARIANTS: u64 = 180 + 28;
+
+/// REG-PIN stage 4: SHL/SHR/SAR/ROL/ROR of memory at 8 to 64 bits (variants 0..180: by CL with
+/// the counts of [`CL_COUNTS`], by 1 with `D0`/`D1`, by an immediate, the operand sometimes across
+/// a page), then SHLD/SHRD r32/r64, r, CL (180..208; the destination or the source sometimes
+/// RCX itself).
+fn shift_any(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let garbage = (rng.next() as u32) & 0xFFFF_FF00;
+    if v >= 180 {
+        let v = v - 180;
+        let opcode = if v % 2 == 0 { 0xA5 } else { 0xAD };
+        let size = [4u8, 8][(v / 2 % 2) as usize];
+        let count = shift_count(rng, u64::from(size) * 8, CL_COUNTS[(v / 4 % 7) as usize]);
+        let (mut a, mut b) = two(rng);
+        match rng.below(4) {
+            0 => a = RCX,
+            1 => b = RCX,
+            _ => {}
+        }
+        if a == b {
+            b = if a == R14 { R15 } else { R14 };
+        }
+        asm.mov_imm32(RCX, garbage | u32::from(count));
+        asm.op(&[], size, &[0x0F, opcode], b, Rm::R(a), &[]);
+        return;
+    }
+    let kind = [0u8, 1, 4, 5, 7][(v % 5) as usize];
+    let size = SIZES[(v / 5 % 4) as usize];
+    let width = u64::from(size) * 8;
+    let mode = v / 20 % 9;
+    let operand = mem(rng, size);
+    match mode {
+        0..7 => {
+            let count = shift_count(rng, width, CL_COUNTS[mode as usize]);
+            asm.mov_imm32(RCX, garbage | u32::from(count));
+            asm.op(&[], size, &[wide(0xD2, size)], kind, operand, &[]);
+        }
+        7 => asm.op(&[], size, &[wide(0xD0, size)], kind, operand, &[]),
+        _ => {
+            let rotate = matches!(kind, 0 | 1);
+            let count = match rng.below(4) {
+                0 => 0,
+                1 => 1,
+                2 => width - 1,
+                _ if rotate => rng.below(256),
+                _ => rng.below(width) | (rng.below(8) << 5) & if width == 64 { 0xC0 } else { 0xE0 },
+            } as u8;
+            asm.op(&[], size, &[wide(0xC0, size)], kind, operand, &[count]);
+        }
+    }
+}
+
+/// REG-PIN stage 4: the variants of [`shift_any`] that the plan admits but that run on the
+/// general step: 8/16-bit SHL/SHR/SAR of memory by CL of the width, the width + 1 and 31.
+pub(super) fn shift_any_slow() -> Vec<String> {
+    (0..180u64)
+        .filter(|v| {
+            let kind = [0u8, 1, 4, 5, 7][(v % 5) as usize];
+            let size = SIZES[(v / 5 % 4) as usize];
+            let mode = v / 20 % 9;
+            size <= 2
+                && matches!(kind, 4 | 5 | 7)
+                && mode < 7
+                && matches!(CL_COUNTS[mode as usize], 3 | 4 | 5)
+        })
+        .map(|v| format!("shift_any {v}"))
+        .collect()
+}
+
 fn shld(asm: &mut Asm, rng: &mut Rng, v: u64) {
     let opcode = if v % 2 == 0 { 0xA4 } else { 0xAC };
     let size = [4u8, 8][(v / 2 % 2) as usize];
@@ -3038,7 +3106,13 @@ fn shld(asm: &mut Asm, rng: &mut Rng, v: u64) {
     asm.op(&[], size, &[0x0F, opcode], b, Rm::R(a), &[count]);
 }
 
-/// SHLD/SHRD by CL, and the 16-bit forms: the general path.
+/// REG-PIN stage 4: SHLD/SHRD by CL at 32 and 64 bits are templates (`shift_any`); the 16-bit
+/// forms stay the general step's.
+fn shld_slow_jit(v: u64) -> bool {
+    v % 3 != 0 && v / 3 % 2 == 0
+}
+
+/// SHLD/SHRD by CL, and the 16-bit forms.
 fn shld_slow(asm: &mut Asm, rng: &mut Rng, v: u64) {
     let size = [2u8, 4, 8][(v % 3) as usize];
     let (a, b) = two(rng);
@@ -4251,6 +4325,129 @@ fn sse_shift_imm(asm: &mut Asm, rng: &mut Rng, v: u64) {
     );
 }
 
+/// REG-PIN stage 4: the opcodes (`66 0F xx`) of the packed integer forms with a NEON template:
+/// unpacks, compares, additions and subtractions (wrapping and saturating), PMULLW, minimums and
+/// maximums, PAVGB/PAVGW and the bitwise forms.
+const SSE_INT_OPCODES: [u8; 41] = [
+    0x60, 0x61, 0x62, 0x68, 0x69, 0x6A, 0x6C, 0x6D, // unpacks
+    0x64, 0x65, 0x66, 0x74, 0x75, 0x76, // compares
+    0xD4, 0xD5, 0xD8, 0xD9, 0xDA, 0xDB, 0xDC, 0xDD, 0xDE, 0xDF, // PADDQ .. PANDN
+    0xE0, 0xE3, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC, 0xED, 0xEE, 0xEF, // PAVGB .. PXOR
+    0xF8, 0xF9, 0xFA, 0xFB, 0xFC, 0xFD, 0xFE, // PSUBB .. PADDD
+];
+
+/// REG-PIN stage 4: an XMM destination that sometimes equals the source in every lane or in its
+/// low quadword before the operation (MOVAPS / MOVSD register copies), so the compares see equal
+/// and unequal lanes and the saturating forms both limits.
+fn sse_int_operands(asm: &mut Asm, rng: &mut Rng) -> (u8, u8) {
+    let (dst, src) = (rng.below(16) as u8, rng.below(16) as u8);
+    match rng.below(4) {
+        0 => asm.enc(&[], false, false, &[0x0F, 0x28], dst, Rm::R(src), &[]),
+        1 => asm.enc(&[0xF2], false, false, &[0x0F, 0x10], dst, Rm::R(src), &[]),
+        _ => {}
+    }
+    (dst, src)
+}
+
+/// REG-PIN stage 4: the register forms of [`SSE_INT_OPCODES`] (variants 0..41), PMOVMSKB r32,
+/// xmm (41, with REX.W 42), PSHUFD/PSHUFLW/PSHUFHW xmm, xmm, imm8 (43..45) and PEXTRW r32, xmm,
+/// imm8 (46).
+fn sse_int(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (dst, src) = sse_int_operands(asm, rng);
+    match v {
+        0..41 => asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, SSE_INT_OPCODES[v as usize]],
+            dst,
+            Rm::R(src),
+            &[],
+        ),
+        41 | 42 => asm.enc(
+            &[0x66],
+            v == 42,
+            false,
+            &[0x0F, 0xD7],
+            free(rng),
+            Rm::R(src),
+            &[],
+        ),
+        43..=45 => {
+            let prefix = [0x66, 0xF2, 0xF3][(v - 43) as usize];
+            let control = rng.next() as u8;
+            asm.enc(
+                &[prefix],
+                false,
+                false,
+                &[0x0F, 0x70],
+                dst,
+                Rm::R(src),
+                &[control],
+            );
+        }
+        _ => {
+            let lane = rng.next() as u8;
+            asm.enc(
+                &[0x66],
+                false,
+                false,
+                &[0x0F, 0xC5],
+                free(rng),
+                Rm::R(src),
+                &[lane],
+            );
+        }
+    }
+}
+
+/// REG-PIN stage 4: the memory forms of [`SSE_INT_OPCODES`] (variants 0..41) and PSHUFLW/PSHUFHW
+/// xmm, m128, imm8 (41, 42), each with a 16-byte aligned operand.
+fn sse_int_mem(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (dst, _) = sse_int_operands(asm, rng);
+    let operand = mem128(rng, true);
+    if v < 41 {
+        asm.enc(
+            &[0x66],
+            false,
+            false,
+            &[0x0F, SSE_INT_OPCODES[v as usize]],
+            dst,
+            operand,
+            &[],
+        );
+        return;
+    }
+    let prefix = [0xF2, 0xF3][(v - 41) as usize];
+    let control = rng.next() as u8;
+    asm.enc(
+        &[prefix],
+        false,
+        false,
+        &[0x0F, 0x70],
+        dst,
+        operand,
+        &[control],
+    );
+}
+
+/// REG-PIN stage 4: POPCNT r16/r32/r64 of a register (variants 0..3, a zero source now and then)
+/// or of memory (3..6, sometimes across a page).
+fn popcnt(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let size = [2u8, 4, 8][(v % 3) as usize];
+    let dst = free(rng);
+    let src = if v < 3 {
+        let src = free(rng);
+        if rng.chance(25) {
+            asm.mov_imm(src, 0);
+        }
+        Rm::R(src)
+    } else {
+        mem(rng, size)
+    };
+    asm.op(&[0xF3], size, &[0x0F, 0xB8], dst, src, &[]);
+}
+
 /// S7-32 J1a: MOVNTDQA xmm, m128 (an aligned operand).
 fn movntdqa(asm: &mut Asm, rng: &mut Rng, _: u64) {
     let xmm = rng.below(16) as u8;
@@ -4472,10 +4669,11 @@ const TEMPLATES: &[Template] = &[
         jit: shift_cl_jit,
         emit: shift_cl,
     },
+    // REG-PIN stage 4: SHL/SHR of memory by an immediate below 8 (`shift_any`).
     Template {
         name: "shift_mem",
         variants: 8,
-        jit: no,
+        jit: yes,
         emit: shift_mem,
     },
     Template {
@@ -4487,8 +4685,15 @@ const TEMPLATES: &[Template] = &[
     Template {
         name: "shld_slow",
         variants: 12,
-        jit: no,
+        jit: shld_slow_jit,
         emit: shld_slow,
+    },
+    // REG-PIN stage 4: the shifts of `shift_any`.
+    Template {
+        name: "shift_any",
+        variants: SHIFT_ANY_VARIANTS,
+        jit: yes,
+        emit: shift_any,
     },
     Template {
         name: "bit",
@@ -4709,6 +4914,27 @@ const TEMPLATES: &[Template] = &[
         variants: 110,
         jit: yes,
         emit: sse_shift_imm,
+    },
+    // REG-PIN stage 4: the packed integer forms with a NEON template, PMOVMSKB, the word shuffles
+    // and PEXTRW.
+    Template {
+        name: "sse_int",
+        variants: 47,
+        jit: yes,
+        emit: sse_int,
+    },
+    Template {
+        name: "sse_int_mem",
+        variants: 43,
+        jit: yes,
+        emit: sse_int_mem,
+    },
+    // REG-PIN stage 4: POPCNT.
+    Template {
+        name: "popcnt",
+        variants: 6,
+        jit: yes,
+        emit: popcnt,
     },
     Template {
         name: "movntdqa",
@@ -5527,6 +5753,20 @@ fn sse_forms_match_the_general_step() {
     check_templates(&["sse_mem", "sse_reg"], 6);
 }
 
+/// REG-PIN stage 4: the packed integer forms with a NEON template (register and aligned memory
+/// sources), PMOVMSKB, PSHUFD/PSHUFLW/PSHUFHW and PEXTRW, in both memory orders.
+#[test]
+fn sse_integer_forms_match_the_general_step() {
+    check_templates(&["sse_int", "sse_int_mem"], 6);
+    check_templates_at_order(
+        &["sse_int", "sse_int_mem"],
+        3,
+        &[],
+        false,
+        super::MemoryOrder::Tso,
+    );
+}
+
 /// S7-32 J1a: the moves of halves (MOVLHPS, MOVHLPS, MOVLPS/MOVLPD/MOVHPS/MOVHPD), scalars
 /// (MOVSD/MOVSS) and general registers (MOVD/MOVQ r/m, xmm; MOVQ xmm, xmm/m64), MOVNTDQA and
 /// PREFETCHW.
@@ -5644,6 +5884,8 @@ pub(super) fn sse_gate_closed_cases_at_order(user: bool, order: super::MemoryOrd
         "sse_gpr",
         "sse_shift_imm",
         "movntdqa",
+        "sse_int",
+        "sse_int_mem",
     ];
     let mut programs: Vec<(String, Vec<u8>)> = Vec::new();
     let mut rng = Rng::new(0x55E0);
@@ -5753,6 +5995,24 @@ pub(super) fn sse_access_edge_cases_at_order(user: bool, order: super::MemoryOrd
     add("andps unaligned", &|asm| {
         asm.enc(&[], false, false, &[0x0F, 0x54], 4, Rm::M(RBX, 2), &[])
     });
+    // REG-PIN stage 4: PCMPEQB, PADDD (the NEON forms) and PSHUFLW with an unaligned m128.
+    add("pcmpeqb unaligned", &|asm| {
+        asm.enc(&[0x66], false, false, &[0x0F, 0x74], 4, Rm::M(RBX, 8), &[])
+    });
+    add("paddd unaligned", &|asm| {
+        asm.enc(&[0x66], false, false, &[0x0F, 0xFE], 12, Rm::M(RBX, 4), &[])
+    });
+    add("pshuflw unaligned", &|asm| {
+        asm.enc(
+            &[0xF2],
+            false,
+            false,
+            &[0x0F, 0x70],
+            5,
+            Rm::M(RBX, 1),
+            &[0x1B],
+        )
+    });
     for (offset, name) in [(0xFF8, "crossing"), (0xFF1, "crossing by one")] {
         add(&format!("movups load {name}"), &|asm| {
             asm.enc(&[], false, false, &[0x0F, 0x10], 5, Rm::M(RBX, offset), &[])
@@ -5796,6 +6056,11 @@ pub(super) fn sse_access_edge_cases_at_order(user: bool, order: super::MemoryOrd
         add(&format!("movd load {name}"), &|asm| {
             asm.mov_imm(RDI, address);
             asm.enc(&[0x66], false, false, &[0x0F, 0x6E], 8, Rm::M(RDI, 0), &[]);
+        });
+        // REG-PIN stage 4: a NEON form with an aligned m128 source.
+        add(&format!("pcmpeqw load {name}"), &|asm| {
+            asm.mov_imm(RDI, address);
+            asm.enc(&[0x66], false, false, &[0x0F, 0x75], 10, Rm::M(RDI, 0), &[]);
         });
         // S7-32 J1a: the 4- and 8-byte parts.
         add(&format!("movsd load {name}"), &|asm| {
@@ -6406,7 +6671,7 @@ fn check_sequences_at(pool: &[&Template], seeds: std::ops::Range<u64>, user: boo
     check_sequences_at_order(pool, seeds, user, super::MemoryOrder::Relaxed);
 }
 
-pub(super) fn check_sequences_at_order(
+fn check_sequences_at_order(
     pool: &[&Template],
     seeds: std::ops::Range<u64>,
     user: bool,
@@ -9601,6 +9866,11 @@ mod pinned;
 // cached pin words (REG-PIN stage 3): a child module, as the CPL3 tests.
 #[path = "tests_quiet_sti.rs"]
 mod quiet_sti;
+
+// The templates of REG-PIN stage 4 (scalar accesses across a page, control register reads,
+// POPCNT, shifts): a child module, as the CPL3 tests.
+#[path = "tests_stage4.rs"]
+mod stage4;
 
 /// An existing writable alias must be revoked when its physical frame becomes a page table.
 #[test]

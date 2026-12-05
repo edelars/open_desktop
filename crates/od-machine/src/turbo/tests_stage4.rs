@@ -1,0 +1,425 @@
+//! The tests of REG-PIN stage 4 (`docs/reports/S7-32-REG-PIN.md`): scalar accesses of generated
+//! code across a page boundary (`cross_page_access`), and the templates added for the forms that
+//! left generated code most often on the boot of Windows and Linux.
+//!
+//! Every program runs through the general step and through the engine and is compared as
+//! [`difference`] compares it, in both memory orders; the engine's counters then show that the
+//! path under test was taken.
+//! A child module of the differential tests: it uses their machine, cases and encoder as they are.
+
+use super::*;
+
+/// `program` at `CODE` through the general step and the engine in both memory orders, with every
+/// budget from 1 to what the whole call retires; the outcomes of the whole call (Relaxed, TSO).
+fn every_budget(name: &str, program: &[u8], prepare: &dyn Fn(&mut Machine)) -> (Outcome, Outcome) {
+    let setup = |machine: &mut Machine| {
+        machine.code(CODE, program);
+        randomize(machine, &mut Rng::new(0x5745));
+        prepare(machine);
+    };
+    let case = |budget: u64| {
+        Case::new(format!("{name}, budget {budget}"), 1, &setup)
+            .program(program)
+            .budget(budget)
+    };
+    let whole = case(100_000).check_both_orders();
+    for budget in 1..whole.0.retired {
+        case(budget).check_both_orders();
+    }
+    whole
+}
+
+// ---- scalar accesses across a page ------------------------------------------------------------
+
+/// `MOV` loads and stores of 2, 4 and 8 bytes (and an `ADD` read-modify-write and a `MOVZX`)
+/// across the boundary of two RAM pages, at every split of the access: through 4 KiB pages of the
+/// data and inside the 2 MiB page (RBP), with every budget. The engine makes them in generated
+/// code (`cross_page_accesses`), with no general step but the final HLT.
+#[test]
+fn scalar_accesses_across_a_ram_page_boundary_match_the_general_step() {
+    for (base, name) in [
+        (DATA + 0x2000, "4 KiB pages"),
+        (BIG_PTR + 0x1000, "2 MiB page"),
+    ] {
+        for split in 1..8i32 {
+            let mut asm = Asm::new(CODE);
+            asm.mov_imm(RDI, base);
+            // An 8-byte store, then loads of every width over the same bytes.
+            asm.op(&[], 8, &[0x89], RCX, Rm::M(RDI, -split), &[]);
+            asm.op(&[], 8, &[0x8B], RAX, Rm::M(RDI, -split), &[]);
+            if split < 4 {
+                asm.op(&[], 4, &[0x89], RDX, Rm::M(RDI, -split), &[]);
+                asm.op(&[], 4, &[0x8B], RSI, Rm::M(RDI, -split), &[]);
+                asm.op(&[], 4, &[0x01], RSI, Rm::M(RDI, -split), &[]);
+            }
+            if split < 2 {
+                asm.op(&[], 2, &[0x89], R8, Rm::M(RDI, -split), &[]);
+                asm.op(&[], 2, &[0x8B], R9, Rm::M(RDI, -split), &[]);
+                // MOVZX r32, m16.
+                asm.op(&[], 4, &[0x0F, 0xB7], R10, Rm::M(RDI, -split), &[]);
+            }
+            asm.op(&[], 8, &[0x8B], R11, Rm::M(RDI, -split), &[]);
+            asm.hlt();
+            let program = asm.bytes;
+            let case = format!("{name}, split {split}");
+            let (relaxed, tso) = every_budget(&case, &program, &|_| {});
+            for outcome in [&relaxed, &tso] {
+                assert_eq!(outcome.report.exit, "Run(Halted)", "{case}");
+                assert!(
+                    outcome.stats.cross_page_accesses > 0,
+                    "{case}: {:?}",
+                    outcome.stats
+                );
+                assert_eq!(
+                    outcome.stats.general_steps, 1,
+                    "{case}: {:?}",
+                    outcome.stats
+                );
+            }
+        }
+    }
+}
+
+/// A split store near generation exhaustion stays on the general step's byte-granular path, so
+/// it cannot bulk-commit a later fragment that the general step would reject.
+#[test]
+fn split_store_near_generation_exhaustion_matches_the_general_step() {
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RDI, DATA + 0x2000 - 4);
+    asm.op(&[], 8, &[0x89], RCX, Rm::M(RDI, 0), &[]);
+    asm.hlt();
+    let program = asm.bytes;
+    for generation in [u64::MAX - 1, u64::MAX] {
+        let setup = |machine: &mut Machine| {
+            machine.code(CODE, &program);
+            randomize(machine, &mut Rng::new(0x5749));
+            let window = machine
+                .bus
+                .physical_memory()
+                .atomic_operand_window(crate::GuestPhysicalAddress::new(DATA + 0x2000), 1)
+                .unwrap();
+            window
+                .generation()
+                .store(generation, std::sync::atomic::Ordering::Relaxed);
+        };
+        let (relaxed, tso) = Case::new("split store near generation exhaustion", 1, &setup)
+            .program(&program)
+            .check_both_orders();
+        assert_eq!(relaxed.stats.cross_page_accesses, 0);
+        assert_eq!(tso.stats.cross_page_accesses, 0);
+        assert_eq!(relaxed.report.exit, tso.report.exit);
+    }
+}
+
+/// Accesses across a page boundary that the engine leaves to the general step, each against it:
+/// into or out of a page that is not present (`#PF` of the general step with nothing written),
+/// a store whose first page is read-only, a load and a store reaching ROM, stores into the page
+/// table windows and into the code page of the program (watched pages), a load out of the MMIO
+/// page, and a non-canonical second page.
+#[test]
+fn scalar_accesses_across_a_page_the_engine_refuses_match_the_general_step() {
+    let cases: [(&str, u64, bool); 11] = [
+        ("load into unmapped", UNMAPPED - 4, false),
+        ("store into unmapped", UNMAPPED - 4, true),
+        ("load out of unmapped", READ_ONLY - 4, false),
+        ("store out of read-only", AFTER_READ_ONLY - 4, true),
+        ("load out of read-only", AFTER_READ_ONLY - 4, false),
+        ("load into rom", ROM_LINEAR - 4, false),
+        ("store into rom", ROM_LINEAR - 4, true),
+        ("store into page table window", PD_WINDOW - 4, true),
+        ("store into code", CODE + 0x1000 - 4, true),
+        ("load out of mmio", MMIO_LINEAR + 0x1000 - 4, false),
+        ("load into non-canonical", 0x0000_7FFF_FFFF_FFFC, false),
+    ];
+    for (name, address, store) in cases {
+        for user in [false, true] {
+            let mut asm = Asm::new(CODE);
+            asm.mov_imm(RDI, address);
+            if store {
+                asm.op(&[], 8, &[0x89], RCX, Rm::M(RDI, 0), &[]);
+            } else {
+                asm.op(&[], 8, &[0x8B], RAX, Rm::M(RDI, 0), &[]);
+            }
+            asm.raw(&filler(RDX));
+            asm.hlt();
+            let program = asm.bytes;
+            let prepare = |machine: &mut Machine| {
+                machine.code(CODE, &program);
+                randomize(machine, &mut Rng::new(0x5746));
+                machine.idt();
+            };
+            let case = Case::new(format!("{name}, user {user}"), 1, &prepare).program(&program);
+            if user { case.user() } else { case }.check_both_orders();
+        }
+    }
+}
+
+// ---- control register reads -------------------------------------------------------------------
+
+/// `MOV RAX, CR0`, `MOV RAX, CR4` and `MOV r64, CR4` into other registers (a lone REX with REX.B
+/// and REX.W, pinned and unpinned destinations), between producers and consumers of the
+/// arithmetic flags (the reads leave them undefined with their values kept), with every budget:
+/// in generated code, with no general step but the final HLT. At CPL3 each is the general step's
+/// `#GP(0)`.
+#[test]
+fn control_register_reads_match_the_general_step() {
+    let mut asm = Asm::new(CODE);
+    asm.raw(&[0x48, 0x39, 0xD8]); // cmp rax, rbx
+    asm.raw(&[0x0F, 0x20, 0xC0]); // mov rax, cr0
+    asm.raw(&[0x0F, 0x92, 0xC1]); // setb cl
+    asm.raw(&[0x0F, 0x20, 0xE0]); // mov rax, cr4 (ReadCr4)
+    asm.raw(&[0x0F, 0x20, 0xE1]); // mov rcx, cr4
+    asm.raw(&[0x41, 0x0F, 0x20, 0xE7]); // mov r15, cr4
+    asm.raw(&[0x49, 0x0F, 0x20, 0xE3]); // mov r11, cr4
+    asm.raw(&[0x0F, 0x20, 0xE4]); // mov rsp, cr4
+    asm.raw(&[0x48, 0x89, 0xC4]); // mov rsp, rax
+    asm.raw(&[0x0F, 0x20, 0xE5]); // mov rbp, cr4
+    asm.raw(&[0x0F, 0x94, 0xC2]); // sete dl
+    asm.hlt();
+    let program = asm.bytes;
+    let (relaxed, tso) = every_budget("control register reads", &program, &|_| {});
+    for outcome in [&relaxed, &tso] {
+        assert_eq!(outcome.report.exit, "Run(Halted)");
+        assert_eq!(outcome.stats.general_steps, 1, "{:?}", outcome.stats);
+        assert_eq!(outcome.state.gpr[R15 as usize], outcome.state.cr4.unwrap());
+    }
+    for form in [&[0x0F, 0x20, 0xC0][..], &[0x41, 0x0F, 0x20, 0xE7]] {
+        let mut asm = Asm::new(CODE);
+        asm.raw(form);
+        asm.hlt();
+        let program = asm.bytes;
+        let prepare = |machine: &mut Machine| {
+            machine.code(CODE, &program);
+            randomize(machine, &mut Rng::new(0x5747));
+        };
+        Case::new(
+            format!("control register read at CPL3 {form:x?}"),
+            1,
+            &prepare,
+        )
+        .program(&program)
+        .user()
+        .check_both_orders();
+    }
+}
+
+// ---- POPCNT ---------------------------------------------------------------------------------------
+
+/// POPCNT of 16, 32 and 64 bits from registers (zero sources included) and memory (across a page
+/// too), with the flag consumers of the templates after it, in both memory orders.
+#[test]
+fn popcnt_matches_the_general_step() {
+    check_templates(&["popcnt"], 8);
+    check_templates_at_order(&["popcnt"], 4, &[], false, crate::turbo::MemoryOrder::Tso);
+}
+
+// ---- shifts -----------------------------------------------------------------------------------
+
+/// The shifts of `shift_any`: memory forms of every kind, width and count (by CL with counts 0,
+/// 1, the width - 1, the width, the width + 1, 31 and random; by 1; by an immediate), with the
+/// operand sometimes across a page, and SHLD/SHRD by CL; the flags they define read after them.
+/// In both memory orders.
+#[test]
+fn shifts_of_memory_and_double_shifts_by_cl_match_the_general_step() {
+    let slow = shift_any_slow();
+    let slow: Vec<&str> = slow.iter().map(String::as_str).collect();
+    check_templates_except(&["shift_any"], 6, &slow);
+    check_templates_at_order(
+        &["shift_any"],
+        3,
+        &slow,
+        false,
+        crate::turbo::MemoryOrder::Tso,
+    );
+}
+
+/// Shifts of memory the engine leaves to the general step, each against it: a count of 0 on a
+/// read-only page (the general step writes the operand back: `#PF`), a store into the code page
+/// of the program (a watched page), and a narrow SHL by CL of 16 (the general step's, at run
+/// time); then a shift of a page table window (watched).
+#[test]
+fn shifts_of_memory_the_engine_refuses_match_the_general_step() {
+    let cases: [(&str, u64, &[u8], u8); 5] = [
+        ("shl dword [ro], cl=0", READ_ONLY + 0x10, &[0xD3, 0x27], 0),
+        ("rol byte [ro], 1", READ_ONLY + 0x10, &[0xD0, 0x07], 0),
+        ("shr qword [code], cl", CODE + 0x800, &[0x48, 0xD3, 0x2F], 3),
+        (
+            "shl word [data], cl=16",
+            DATA + 0x10,
+            &[0x66, 0xD3, 0x27],
+            16,
+        ),
+        (
+            "sar dword [pt], 3",
+            PT_WINDOW + 0x10,
+            &[0xC1, 0x3F, 0x03],
+            0,
+        ),
+    ];
+    for (name, address, form, count) in cases {
+        for user in [false, true] {
+            let mut asm = Asm::new(CODE);
+            asm.mov_imm(RDI, address);
+            asm.mov_imm32(RCX, 0x1200 | u32::from(count));
+            asm.raw(form);
+            asm.raw(&[0x0F, 0x92, 0xC2]); // setb dl
+            asm.hlt();
+            let program = asm.bytes;
+            let prepare = |machine: &mut Machine| {
+                machine.code(CODE, &program);
+                randomize(machine, &mut Rng::new(0x5748));
+                machine.idt();
+            };
+            let case = Case::new(format!("{name}, user {user}"), 1, &prepare).program(&program);
+            if user { case.user() } else { case }.check_both_orders();
+        }
+    }
+}
+
+/// A shift of memory by CL with every budget, the operand across a page boundary, then SHRD by CL
+/// into a pinned register and a 16-bit ROL by 8 of a register: in generated code (with no general
+/// step but the final HLT), both memory orders.
+#[test]
+fn shifts_of_memory_with_every_budget_match_the_general_step() {
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RDI, DATA + 0x2000 - 2);
+    asm.mov_imm32(RCX, 0xFF05);
+    asm.raw(&[0xD3, 0x27]); // shl dword [rdi], cl
+    asm.raw(&[0x48, 0xD3, 0x0F]); // ror qword [rdi], cl
+    asm.raw(&[0x66, 0xD1, 0x3F]); // sar word [rdi], 1
+    asm.raw(&[0x48, 0x0F, 0xAD, 0xC3]); // shrd rbx, rax, cl
+    asm.raw(&[0x66, 0xC1, 0xC0, 0x08]); // rol ax, 8
+    asm.raw(&[0x0F, 0x92, 0xC2]); // setb dl
+    asm.raw(&[0x0F, 0x90, 0xC6]); // seto dh
+    asm.hlt();
+    let program = asm.bytes;
+    let (relaxed, tso) = every_budget("shifts of memory", &program, &|_| {});
+    for outcome in [&relaxed, &tso] {
+        assert_eq!(outcome.report.exit, "Run(Halted)");
+        assert_eq!(outcome.stats.general_steps, 1, "{:?}", outcome.stats);
+        assert!(outcome.stats.cross_page_accesses > 0, "{:?}", outcome.stats);
+    }
+}
+
+// ---- 8- and 16-bit ADC/SBB ---------------------------------------------------------------------
+
+/// 8- and 16-bit ADC and SBB whose narrow result is 0 with a carry in of 0 and of 1 (the bits
+/// below the operand in `arith_flags` are ones or zeros then, and ZF comes from the narrow result
+/// alone), of registers (AH and CH too, the `1A`/`1C` forms) and memory; the flags of each read
+/// by PUSHFQ into R8..R15. With every budget, both memory orders, in generated code.
+#[test]
+fn narrow_adc_and_sbb_with_a_zero_result_match_the_general_step() {
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RDI, DATA + 0x100);
+    asm.raw(&[0xC7, 0x07, 0xFF, 0x00, 0x00, 0x00]); // mov dword [rdi], 0xff
+    asm.raw(&[0x66, 0xC7, 0x47, 0x08, 0x01, 0x00]); // mov word [rdi+8], 1
+    let cases: [(&[u8], u32, u32, bool); 8] = [
+        (&[0x10, 0xC8], 0x80, 0x80, false),           // adc al, cl
+        (&[0x10, 0xC8], 0xFF, 0x00, true),            // adc al, cl
+        (&[0x66, 0x11, 0xC8], 0x8000, 0x8000, false), // adc ax, cx
+        (&[0x1A, 0xC1], 0x01, 0x00, true),            // sbb al, cl
+        (&[0x66, 0x19, 0xC8], 0x0001, 0x0000, true),  // sbb ax, cx
+        (&[0x18, 0xEC], 0x0500, 0x0400, true),        // sbb ah, ch
+        (&[0x80, 0x17, 0x00], 0, 0, true),            // adc byte [rdi], 0
+        (&[0x66, 0x19, 0x4F, 0x08], 0, 0, true),      // sbb word [rdi+8], cx
+    ];
+    for (index, (form, a, b, carry)) in cases.iter().enumerate() {
+        asm.mov_imm32(RAX, *a);
+        asm.mov_imm32(RCX, *b);
+        // CF: XOR EDX, EDX clears it, CMP EDX, 1 then sets it (CLC/STC are the general step's).
+        asm.raw(&[0x31, 0xD2]);
+        if *carry {
+            asm.raw(&[0x83, 0xFA, 0x01]);
+        }
+        asm.raw(form);
+        asm.raw(&[0x9C, 0x41, 0x58 + index as u8]); // pushfq; pop r8 + index
+    }
+    asm.raw(&[0x1C, 0x00]); // sbb al, 0 (CF of the last: 0)
+    asm.hlt();
+    let program = asm.bytes;
+    let (relaxed, tso) = every_budget("narrow adc and sbb", &program, &|_| {});
+    for outcome in [&relaxed, &tso] {
+        assert_eq!(outcome.report.exit, "Run(Halted)");
+        assert_eq!(outcome.stats.general_steps, 1, "{:?}", outcome.stats);
+        for index in 0..8 {
+            assert_ne!(
+                outcome.state.gpr[R8 as usize + index] & 0x40,
+                0,
+                "ZF of case {index}"
+            );
+        }
+    }
+}
+
+// ---- CALL with a segment override --------------------------------------------------------------
+
+/// `2E E8 cd` and the other lone segment overrides of CALL (`26`, `36`, `3E`), which the general
+/// step takes as `E8 cd`, each to a RET, with every budget: in generated code. (The decoder does
+/// not give an FS or GS form.)
+#[test]
+fn calls_with_a_segment_override_match_the_general_step() {
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RSP, STACK + 0x800);
+    for prefix in [0x2Eu8, 0x26, 0x36, 0x3E] {
+        // call +2 (onto the RET); the callee returns to the short JMP, which skips the RET.
+        asm.raw(&[prefix, 0xE8, 0x02, 0x00, 0x00, 0x00]);
+        asm.raw(&[0xEB, 0x01]); // jmp over the ret
+        asm.raw(&[0xC3]); // ret
+    }
+    asm.hlt();
+    let program = asm.bytes;
+    let (relaxed, tso) = every_budget("calls with a segment override", &program, &|_| {});
+    for outcome in [&relaxed, &tso] {
+        assert_eq!(outcome.report.exit, "Run(Halted)");
+        assert_eq!(outcome.stats.general_steps, 1, "{:?}", outcome.stats);
+        assert_eq!(outcome.state.gpr[RSP as usize], STACK + 0x800);
+    }
+}
+
+// ---- PUSH m64 ---------------------------------------------------------------------------------
+
+/// PUSH m64 of a data qword, of the slot at RSP itself (`push qword [rsp]`: RSP before the push),
+/// of one across a page and RIP-relative, then POPs, with every budget: in generated code. Then
+/// pushes the engine leaves to the general step: from an unmapped page, onto a read-only stack.
+#[test]
+fn push_of_memory_matches_the_general_step() {
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RSP, STACK + 0x800);
+    asm.mov_imm(RSI, DATA + 0x2000 - 4);
+    asm.raw(&[0xFF, 0x36]); // push qword [rsi] (across a page)
+    asm.raw(&[0xFF, 0x34, 0x24]); // push qword [rsp]
+    asm.raw(&[0x41, 0xFF, 0x74, 0x24, 0x08]); // push qword [r12+8]
+    asm.raw(&[0xFF, 0x35, 0x00, 0x01, 0x00, 0x00]); // push qword [rip+0x100]
+    asm.raw(&[0x58, 0x5A, 0x41, 0x58, 0x41, 0x59]); // pop rax; pop rdx; pop r8; pop r9
+    asm.hlt();
+    let program = asm.bytes;
+    let (relaxed, tso) = every_budget("push of memory", &program, &|machine: &mut Machine| {
+        machine.state.gpr[R12 as usize] = DATA + 0x400;
+    });
+    for outcome in [&relaxed, &tso] {
+        assert_eq!(outcome.report.exit, "Run(Halted)");
+        assert_eq!(outcome.stats.general_steps, 1, "{:?}", outcome.stats);
+    }
+    for (name, source, stack) in [
+        ("from unmapped", UNMAPPED + 8, STACK + 0x800),
+        ("onto read-only", DATA + 0x10, READ_ONLY + 0x800),
+        ("onto unmapped edge", DATA + 0x10, UNMAPPED + 4),
+    ] {
+        for user in [false, true] {
+            let mut asm = Asm::new(CODE);
+            asm.mov_imm(RSP, stack);
+            asm.mov_imm(RSI, source);
+            asm.raw(&[0xFF, 0x36]);
+            asm.hlt();
+            let program = asm.bytes;
+            let prepare = |machine: &mut Machine| {
+                machine.code(CODE, &program);
+                randomize(machine, &mut Rng::new(0x5749));
+                machine.idt();
+            };
+            let case =
+                Case::new(format!("push {name}, user {user}"), 1, &prepare).program(&program);
+            if user { case.user() } else { case }.check_both_orders();
+        }
+    }
+}

@@ -765,6 +765,8 @@
 - **Подсрез M1b, функциональная проверка (2026-12-01).** В режиме чередования pinned i10 W48-2i ×2 дали побайтно одинаковые COM1, `fb.raw` и `stop.json`; нормализованный `report.json` — 397 путей, 0 различий; W120-2i достиг Windows 11 Setup «Select language settings» с двумя исполняющимися vCPU, `ActiveProcessorCount=2` у обеих, кадр побайтно равен базе M1-0. Отдельная тестовая ROM дала N = 2 ACPI-out (два enabled LAPIC, DSDT CPU0/CPU1), а короткий диагностический прогон на production ROM непосредственно показал взведённый LAPIC timer AP1 с будущим deadline. Критерии M1b §13.3 закрыты; M1b-4 (документы, заключительное ревью и коммит) оформляется. Параллельный Windows остаётся в M1d — [ISSUE-742](../KNOWN_ISSUES.md#issue-742); историческое расхождение Linux S6-21 — [ISSUE-745](../KNOWN_ISSUES.md#issue-745). [Методика и факты](../testing/WINDOWS.md), локальный план `work/s7-32/smp/plan-smp.md`.
 
 
+- **Срез REG-PIN (2026-12-05).** Turbo сохраняет часть гостевых GPR в регистрах AArch64 между инструкциями и продолжает прогон после тихого MMIO и безопасных границ STI. Этап 4 добавляет шаблоны горячих форм из профилей W20 и K3200. Условия применения, проверки и замеры относительно `main` собраны в [отчёте REG-PIN](../reports/S7-32-REG-PIN.md#итоговая-проверка-этапа-4). Профиль оставшихся выходов ведётся в [ISSUE-817](../KNOWN_ISSUES.md#issue-817).
+
 ### S7-33. Передать контракты persistence этапу 9
 
 - [x] Принято 2026-11-21 после архитектурного ревью (Opus high). Проверено по пунктам «Сделать», «Проверить» и «Готово»; ссылки: [NVRAM_DEVICE.md](../specs/NVRAM_DEVICE.md), [VTPM.md](../specs/VTPM.md#host-api-и-persistence) (Host API и persistence), [отчёт](../reports/STAGE_7_REPORT.md#s7-33--текущие-контракты-persistence).

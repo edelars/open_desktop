@@ -478,6 +478,118 @@ pub fn ccmp_imm(x64: bool, rn: u32, imm5: u32, nzcv: u32, cond: Cond) -> u32 {
     0x7A40_0800 | sf(x64) | (imm5 << 16) | ((cond as u32) << 12) | (rn << 5) | nzcv
 }
 
+// ---- Advanced SIMD (128-bit vectors, Q = 1) ------------------------------------------------------
+
+/// `LDR Qt, [Xn, #offset]`: `offset` a multiple of 16 below 65536.
+pub fn ldr_q(rt: u32, rn: u32, offset: u32) -> u32 {
+    debug_assert!(
+        offset % 16 == 0 && offset / 16 < 4096,
+        "ldr q offset {offset}"
+    );
+    0x3DC0_0000 | ((offset / 16) << 10) | (rn << 5) | rt
+}
+
+/// `STR Qt, [Xn, #offset]`: `offset` a multiple of 16 below 65536.
+pub fn str_q(rt: u32, rn: u32, offset: u32) -> u32 {
+    debug_assert!(
+        offset % 16 == 0 && offset / 16 < 4096,
+        "str q offset {offset}"
+    );
+    0x3D80_0000 | ((offset / 16) << 10) | (rn << 5) | rt
+}
+
+/// The three-register element-wise operations of [`vec3`] ("three same" and the permutes).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VecOp {
+    Add,
+    Sub,
+    /// Each element all ones when equal, zero otherwise.
+    Cmeq,
+    /// Each element all ones when the first is greater (signed), zero otherwise.
+    Cmgt,
+    Sqadd,
+    Uqadd,
+    Sqsub,
+    Uqsub,
+    Umax,
+    Umin,
+    Smax,
+    Smin,
+    /// Unsigned rounding halving add: `(a + b + 1) >> 1`.
+    Urhadd,
+    /// The low half of each product.
+    Mul,
+    /// The low halves of both vectors, element by element (first, second, first, ...).
+    Zip1,
+    /// The high halves, likewise.
+    Zip2,
+}
+
+/// `<op> Vd.T, Vn.T, Vm.T` with Q = 1; `size` is the element size: 0 bytes (`16B`), 1 halfwords
+/// (`8H`), 2 words (`4S`), 3 doublewords (`2D`; not every operation has it).
+pub fn vec3(op: VecOp, size: u32, rd: u32, rn: u32, rm: u32) -> u32 {
+    debug_assert!(size < 4);
+    let base = match op {
+        VecOp::Add => 0x4E20_8400,
+        VecOp::Sub => 0x6E20_8400,
+        VecOp::Cmeq => 0x6E20_8C00,
+        VecOp::Cmgt => 0x4E20_3400,
+        VecOp::Sqadd => 0x4E20_0C00,
+        VecOp::Uqadd => 0x6E20_0C00,
+        VecOp::Sqsub => 0x4E20_2C00,
+        VecOp::Uqsub => 0x6E20_2C00,
+        VecOp::Umax => 0x6E20_6400,
+        VecOp::Umin => 0x6E20_6C00,
+        VecOp::Smax => 0x4E20_6400,
+        VecOp::Smin => 0x4E20_6C00,
+        VecOp::Urhadd => 0x6E20_1400,
+        VecOp::Mul => 0x4E20_9C00,
+        VecOp::Zip1 => 0x4E00_3800,
+        VecOp::Zip2 => 0x4E00_7800,
+    };
+    base | (size << 22) | (rm << 16) | (rn << 5) | rd
+}
+
+/// `AND Vd.16B, Vn.16B, Vm.16B`.
+pub fn vand(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x4E20_1C00 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `BIC Vd.16B, Vn.16B, Vm.16B`: `Vn AND NOT Vm`.
+pub fn vbic(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x4E60_1C00 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `ORR Vd.16B, Vn.16B, Vm.16B`.
+pub fn vorr(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x4EA0_1C00 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `EOR Vd.16B, Vn.16B, Vm.16B`.
+pub fn veor(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x6E20_1C00 | (rm << 16) | (rn << 5) | rd
+}
+
+/// `FMOV Dd, Xn`: the general register into the low doubleword, the rest of the vector cleared.
+pub fn fmov_d_x(rd: u32, rn: u32) -> u32 {
+    0x9E67_0000 | (rn << 5) | rd
+}
+
+/// `FMOV Wd, Sn`: the low word of the vector into a general register (zero-extended).
+pub fn fmov_w_s(rd: u32, rn: u32) -> u32 {
+    0x1E26_0000 | (rn << 5) | rd
+}
+
+/// `CNT Vd.8B, Vn.8B`: the number of set bits of each byte of the low doubleword.
+pub fn cnt8b(rd: u32, rn: u32) -> u32 {
+    0x0E20_5800 | (rn << 5) | rd
+}
+
+/// `ADDV Bd, Vn.8B`: the sum of the eight bytes of the low doubleword (the rest cleared).
+pub fn addv8b(rd: u32, rn: u32) -> u32 {
+    0x0E31_B800 | (rn << 5) | rd
+}
+
 /// A label inside one assembly.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Label(pub usize);
@@ -706,6 +818,145 @@ mod tests {
                 "word {i} `{asm}`: encoder {got:#010x}, assembler {want:#010x}"
             );
         }
+    }
+
+    #[test]
+    fn enc_simd() {
+        use VecOp::*;
+        check(&[
+            (ldr_q(0, 16, 240), 0x3dc03e00, "ldr q0, [x16, #240]"),
+            (ldr_q(1, 13, 0), 0x3dc001a1, "ldr q1, [x13]"),
+            (str_q(0, 16, 48), 0x3d800e00, "str q0, [x16, #48]"),
+            (str_q(31, 0, 65520), 0x3dbffc1f, "str q31, [x0, #65520]"),
+            (
+                vec3(Add, 0, 0, 1, 2),
+                0x4e228420,
+                "add v0.16b, v1.16b, v2.16b",
+            ),
+            (vec3(Add, 1, 0, 1, 2), 0x4e628420, "add v0.8h, v1.8h, v2.8h"),
+            (vec3(Add, 2, 0, 1, 2), 0x4ea28420, "add v0.4s, v1.4s, v2.4s"),
+            (vec3(Add, 3, 3, 4, 5), 0x4ee58483, "add v3.2d, v4.2d, v5.2d"),
+            (
+                vec3(Sub, 0, 0, 1, 2),
+                0x6e228420,
+                "sub v0.16b, v1.16b, v2.16b",
+            ),
+            (vec3(Sub, 3, 0, 1, 2), 0x6ee28420, "sub v0.2d, v1.2d, v2.2d"),
+            (
+                vec3(Cmeq, 0, 0, 0, 1),
+                0x6e218c00,
+                "cmeq v0.16b, v0.16b, v1.16b",
+            ),
+            (
+                vec3(Cmeq, 1, 0, 0, 1),
+                0x6e618c00,
+                "cmeq v0.8h, v0.8h, v1.8h",
+            ),
+            (
+                vec3(Cmeq, 2, 0, 0, 1),
+                0x6ea18c00,
+                "cmeq v0.4s, v0.4s, v1.4s",
+            ),
+            (
+                vec3(Cmgt, 0, 0, 0, 1),
+                0x4e213400,
+                "cmgt v0.16b, v0.16b, v1.16b",
+            ),
+            (
+                vec3(Cmgt, 2, 0, 0, 1),
+                0x4ea13400,
+                "cmgt v0.4s, v0.4s, v1.4s",
+            ),
+            (
+                vec3(Sqadd, 0, 0, 0, 1),
+                0x4e210c00,
+                "sqadd v0.16b, v0.16b, v1.16b",
+            ),
+            (
+                vec3(Uqadd, 1, 0, 0, 1),
+                0x6e610c00,
+                "uqadd v0.8h, v0.8h, v1.8h",
+            ),
+            (
+                vec3(Sqsub, 1, 0, 0, 1),
+                0x4e612c00,
+                "sqsub v0.8h, v0.8h, v1.8h",
+            ),
+            (
+                vec3(Uqsub, 0, 0, 0, 1),
+                0x6e212c00,
+                "uqsub v0.16b, v0.16b, v1.16b",
+            ),
+            (
+                vec3(Umax, 0, 0, 0, 1),
+                0x6e216400,
+                "umax v0.16b, v0.16b, v1.16b",
+            ),
+            (
+                vec3(Umin, 0, 0, 0, 1),
+                0x6e216c00,
+                "umin v0.16b, v0.16b, v1.16b",
+            ),
+            (
+                vec3(Smax, 1, 0, 0, 1),
+                0x4e616400,
+                "smax v0.8h, v0.8h, v1.8h",
+            ),
+            (
+                vec3(Smin, 1, 0, 0, 1),
+                0x4e616c00,
+                "smin v0.8h, v0.8h, v1.8h",
+            ),
+            (
+                vec3(Urhadd, 0, 0, 0, 1),
+                0x6e211400,
+                "urhadd v0.16b, v0.16b, v1.16b",
+            ),
+            (
+                vec3(Urhadd, 1, 0, 0, 1),
+                0x6e611400,
+                "urhadd v0.8h, v0.8h, v1.8h",
+            ),
+            (vec3(Mul, 1, 0, 0, 1), 0x4e619c00, "mul v0.8h, v0.8h, v1.8h"),
+            (vand(0, 0, 1), 0x4e211c00, "and v0.16b, v0.16b, v1.16b"),
+            (vbic(0, 1, 0), 0x4e601c20, "bic v0.16b, v1.16b, v0.16b"),
+            (vorr(0, 0, 1), 0x4ea11c00, "orr v0.16b, v0.16b, v1.16b"),
+            (veor(0, 0, 1), 0x6e211c00, "eor v0.16b, v0.16b, v1.16b"),
+            (
+                vec3(Zip1, 0, 0, 0, 1),
+                0x4e013800,
+                "zip1 v0.16b, v0.16b, v1.16b",
+            ),
+            (
+                vec3(Zip1, 1, 0, 0, 1),
+                0x4e413800,
+                "zip1 v0.8h, v0.8h, v1.8h",
+            ),
+            (
+                vec3(Zip1, 2, 0, 0, 1),
+                0x4e813800,
+                "zip1 v0.4s, v0.4s, v1.4s",
+            ),
+            (
+                vec3(Zip1, 3, 0, 0, 1),
+                0x4ec13800,
+                "zip1 v0.2d, v0.2d, v1.2d",
+            ),
+            (
+                vec3(Zip2, 0, 0, 0, 1),
+                0x4e017800,
+                "zip2 v0.16b, v0.16b, v1.16b",
+            ),
+            (
+                vec3(Zip2, 3, 0, 0, 1),
+                0x4ec17800,
+                "zip2 v0.2d, v0.2d, v1.2d",
+            ),
+            (fmov_d_x(0, 9), 0x9e670120, "fmov d0, x9"),
+            (cnt8b(0, 0), 0x0e205800, "cnt v0.8b, v0.8b"),
+            (addv8b(0, 0), 0x0e31b800, "addv b0, v0.8b"),
+            (fmov_w_s(9, 0), 0x1e260009, "fmov w9, s0"),
+        ]);
     }
 
     #[test]

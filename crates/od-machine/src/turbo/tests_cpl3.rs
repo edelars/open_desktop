@@ -1232,6 +1232,18 @@ fn sse_shifts_by_an_immediate_match_the_general_step_at_cpl3() {
     check_templates_user_both_orders(&["sse_shift_imm"], 3, &[]);
 }
 
+/// REG-PIN stage 4: the integer SSE2 forms in NEON (register and aligned memory, PMOVMSKB,
+/// PSHUFLW/PSHUFHW/PSHUFD, PEXTRW), POPCNT and the shifts of `shift_any` at CPL3 (class
+/// `Neutral`: every variant in generated code but the narrow shifts of memory by CL of the width
+/// or more).
+#[test]
+fn stage4_forms_match_the_general_step_at_cpl3() {
+    check_templates_user_both_orders(&["sse_int", "sse_int_mem", "popcnt"], 3, &[]);
+    let slow = super::shift_any_slow();
+    let slow: Vec<&str> = slow.iter().map(String::as_str).collect();
+    check_templates_user_both_orders(&["shift_any", "shift_mem", "shld_slow"], 3, &slow);
+}
+
 #[test]
 fn sse_forms_with_the_gate_closed_match_the_general_step_at_cpl3() {
     for order in CPL3_MEMORY_ORDERS {

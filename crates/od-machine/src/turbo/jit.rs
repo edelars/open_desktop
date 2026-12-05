@@ -225,9 +225,8 @@ fn plan(insn: &Instruction) -> Option<Plan> {
                     return None;
                 }
             }
-            let narrow = matches!(size, OperandSize::Byte | OperandSize::Word);
             match kind {
-                ArithmeticKind::Adc | ArithmeticKind::Sbb if narrow => None,
+                // REG-PIN stage 4: 8- and 16-bit ADC/SBB too (`arith_flags`).
                 ArithmeticKind::Adc | ArithmeticKind::Sbb => p(Role::Straight, F_CF, F_ALL, mem),
                 ArithmeticKind::Inc | ArithmeticKind::Dec => {
                     p(Role::Straight, F_CF, F_ALL & !F_CF, mem)
@@ -269,6 +268,39 @@ fn plan(insn: &Instruction) -> Option<Plan> {
                 p(Role::Straight, 0, F_CF | F_PF | F_ZF | F_SF | F_OF, false)
             } else {
                 p(Role::Straight, F_OF, F_CF | F_PF | F_ZF | F_SF, false)
+            }
+        }
+        // REG-PIN stage 4: the shift forms of `shift_any`.
+        Operation::Shift { .. } if shift_any_admitted(insn) => {
+            let Operation::Shift {
+                kind, dst, count, ..
+            } = insn.operation
+            else {
+                unreachable!()
+            };
+            let memory = matches!(dst, Operand::Memory(_));
+            let Operand::Immediate(count) = count else {
+                // A count in CL: decided at run time (a count of 0 changes no flag, so everything
+                // before stays needed); a narrow SHL/SHR/SAR by the width or more leaves before it.
+                return p(Role::Straight, F_ALL, 0, true);
+            };
+            let masked = (count as u32)
+                & if size == OperandSize::Qword {
+                    0x3f
+                } else {
+                    0x1f
+                };
+            let rotate = matches!(kind, ShiftKind::Rol | ShiftKind::Ror);
+            if masked == 0 {
+                p(Role::Straight, 0, 0, memory)
+            } else if rotate && masked == 1 {
+                p(Role::Straight, 0, F_CF | F_OF, memory)
+            } else if rotate {
+                p(Role::Straight, 0, F_CF, memory)
+            } else if masked == 1 {
+                p(Role::Straight, 0, F_CF | F_PF | F_ZF | F_SF | F_OF, memory)
+            } else {
+                p(Role::Straight, F_OF, F_CF | F_PF | F_ZF | F_SF, memory)
             }
         }
         Operation::Shift {
@@ -432,6 +464,21 @@ fn plan(insn: &Instruction) -> Option<Plan> {
         }
         Operation::Jump { .. } if fast => p(Role::Terminator, 0, 0, false),
         Operation::Call { .. } if fast => p(Role::Terminator, 0, 0, true),
+        // REG-PIN stage 4: `2E E8 cd` (a lone CS/DS/ES/SS override, which the general step takes
+        // as `E8 cd`, S4-38L7af): the calls of the Linux kernel to its retpoline thunks (GCC
+        // `-mindirect-branch-cs-prefix`) are this form.
+        Operation::Call { .. }
+            if insn.opcode.map == OpcodeMap::Primary
+                && insn.opcode.byte == 0xe8
+                && matches!(insn.prefixes.segment, Some(0x26 | 0x2e | 0x36 | 0x3e))
+                && insn.prefixes
+                    == (Prefixes {
+                        segment: insn.prefixes.segment,
+                        ..Prefixes::default()
+                    }) =>
+        {
+            p(Role::Terminator, 0, 0, true)
+        }
         Operation::Return { .. } if fast => p(Role::Terminator, 0, 0, true),
         Operation::Nop | Operation::NopModrm if fast => p(Role::Straight, 0, 0, false),
         Operation::SetCondition { condition, dst, .. }
@@ -519,6 +566,14 @@ fn plan(insn: &Instruction) -> Option<Plan> {
         Operation::ReadControl { cr: 8, .. } | Operation::WriteControl { cr: 8, .. } => {
             p(Role::Straight, 0, 0, true)
         }
+        // REG-PIN stage 4: MOV RAX, CR0 and MOV RAX, CR4 (`ReadCr0`, `ReadCr4`: the decoder gives
+        // them for `0F 20 C0` and `0F 20 E0` without a prefix) and MOV r64, CR4 (`ReadCr4Into`)
+        // in the exact form the general step runs (`read_cr4_into_exact`); class `Privileged`, so
+        // none at CPL3 (`plan_for`). They leave before themselves where the general step would
+        // not read the register (`ctx.control_reads`); the six arithmetic flags become undefined
+        // with their values kept (`effects_of`).
+        Operation::ReadCr0 | Operation::ReadCr4 => p(Role::Straight, 0, 0, true),
+        Operation::ReadCr4Into(_) if read_cr4_into_exact(insn) => p(Role::Straight, 0, 0, true),
         Operation::RepMovs { size: _ } | Operation::RepStos { size: _ }
             if insn.opcode.map == OpcodeMap::Primary
                 && insn.prefixes.group1 == Some(0xf3)
@@ -700,7 +755,12 @@ fn plan(insn: &Instruction) -> Option<Plan> {
         {
             p(Role::Straight, 0, 0, false)
         }
-        Operation::Invlpg | Operation::Lfence | Operation::Mfence | Operation::Sfence => {
+        Operation::Invlpg => p(Role::Straight, 0, 0, false),
+        // The fences in the exact form the general step admits (`0F AE E8/F0/F8`, no prefix; REG-PIN
+        // stage 4: a prefixed form, if the decoder gives one, is the general step's refusal).
+        Operation::Lfence | Operation::Mfence | Operation::Sfence
+            if insn.length == 3 && insn.prefixes == Prefixes::default() =>
+        {
             p(Role::Straight, 0, 0, false)
         }
         Operation::ClearDirectionFlag | Operation::SetDirectionFlag
@@ -767,6 +827,26 @@ fn plan(insn: &Instruction) -> Option<Plan> {
                 _ => p(Role::Straight, 0, F_ALL, false),
             }
         }
+        // REG-PIN stage 4: POPCNT r16/r32/r64, r/m (`F3 [REX] 0F B8`, no segment prefix): all six
+        // arithmetic flags written (ZF from the source, the other five cleared).
+        Operation::Popcnt { dst, src }
+            if insn.prefixes.group1 == Some(0xf3)
+                && insn.prefixes.segment.is_none()
+                && matches!(
+                    dst.size(),
+                    OperandSize::Word | OperandSize::Dword | OperandSize::Qword
+                ) =>
+        {
+            match src {
+                Operand::Register(view) if view.size() == dst.size() => {
+                    p(Role::Straight, 0, F_ALL, false)
+                }
+                Operand::Memory(m) if mem_ok(&m) && m.size == dst.size() => {
+                    p(Role::Straight, 0, F_ALL, true)
+                }
+                _ => None,
+            }
+        }
         Operation::PushFlags
             if size == OperandSize::Qword
                 && insn.prefixes.segment.is_none()
@@ -778,6 +858,19 @@ fn plan(insn: &Instruction) -> Option<Plan> {
             if size == OperandSize::Qword
                 && insn.prefixes.segment.is_none()
                 && insn.prefixes.group1.is_none() =>
+        {
+            p(Role::Straight, 0, 0, true)
+        }
+        // REG-PIN stage 4: PUSH m64 (`FF /6`, no group 1 prefix, no FS/GS: `mem_ok`), as the
+        // general step's `push_stack_source`: the source (an RSP base: RSP before the push) read
+        // first, then the slot below RSP written, then RSP moved.
+        Operation::PushMemory { source }
+            if insn.opcode.map == OpcodeMap::Primary
+                && insn.opcode.byte == 0xff
+                && insn.prefixes.group1.is_none()
+                && size == OperandSize::Qword
+                && source.size == OperandSize::Qword
+                && mem_ok(&source) =>
         {
             p(Role::Straight, 0, 0, true)
         }
@@ -975,6 +1068,95 @@ enum SseForm {
     /// "PSRLW/PSRLD/PSRLQ", "PSRAW/PSRAD/PSRAQ", "PSLLDQ", "PSRLDQ"): a count above 15/31/63 (bytes:
     /// above 15) clears the register, an arithmetic one fills each element with its sign bit.
     ShiftImm { kind: XmmShift, dst: u8, count: u8 },
+    /// REG-PIN stage 4: an element-wise operation of XMM `dst` with XMM `src` or a 16-byte aligned
+    /// memory operand (`#GP(0)` otherwise), DEST := DEST op SRC, in one NEON instruction: the
+    /// packed integer additions and subtractions (wrapping and saturating), compares, minimums
+    /// and maximums, PAVGB/PAVGW, PMULLW, the unpacks of low and high halves, the bitwise forms
+    /// (SDM Vol. 2B, each instruction).
+    Vector {
+        op: VecKind,
+        dst: u8,
+        src: Sse3Source,
+    },
+    /// REG-PIN stage 4: PMOVMSKB r32, xmm (SDM Vol. 2B "PMOVMSKB"): the most significant bit of
+    /// each byte of XMM `src`, byte `i` into bit `i`, the rest of the 64-bit register cleared.
+    MoveMask { dst: Register, src: u8 },
+    /// REG-PIN stage 4: PSHUFLW (`high` false) and PSHUFHW (`high` true) xmm, xmm/m128, imm8
+    /// (SDM Vol. 2B "PSHUFLW", "PSHUFHW"): word `i` of the shuffled quadword := word
+    /// `(control >> 2i) & 3` of the same quadword of SRC, the other quadword copied from SRC; a
+    /// memory source is 16-byte aligned.
+    ShuffleWords {
+        dst: u8,
+        src: Sse3Source,
+        control: u8,
+        high: bool,
+    },
+    /// REG-PIN stage 4: PEXTRW r32, xmm, imm8 (SDM Vol. 2B "PEXTRW"): word `lane` of XMM `src`
+    /// zero-extended into the 64-bit register.
+    ExtractWord { dst: Register, src: u8, lane: u8 },
+}
+
+/// REG-PIN stage 4: the operation of [`SseForm::Vector`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VecKind {
+    /// A NEON three-register operation on elements of `1 << size` bytes.
+    Op(a64::VecOp, u32),
+    And,
+    /// (NOT DEST) AND SRC.
+    Andn,
+    Or,
+    Xor,
+}
+
+/// REG-PIN stage 4: the [`VecKind`] of an integer SSE2 operation, if it has one.
+fn vec_kind(kind: Sse2IntKind) -> Option<VecKind> {
+    use Sse2IntKind as K;
+    use a64::VecOp::*;
+    let op = |op, size| Some(VecKind::Op(op, size));
+    match kind {
+        K::Paddb => op(Add, 0),
+        K::Paddw => op(Add, 1),
+        K::Paddd => op(Add, 2),
+        K::Paddq => op(Add, 3),
+        K::Psubb => op(Sub, 0),
+        K::Psubw => op(Sub, 1),
+        K::Psubd => op(Sub, 2),
+        K::Psubq => op(Sub, 3),
+        K::Paddsb => op(Sqadd, 0),
+        K::Paddsw => op(Sqadd, 1),
+        K::Paddusb => op(Uqadd, 0),
+        K::Paddusw => op(Uqadd, 1),
+        K::Psubsb => op(Sqsub, 0),
+        K::Psubsw => op(Sqsub, 1),
+        K::Psubusb => op(Uqsub, 0),
+        K::Psubusw => op(Uqsub, 1),
+        K::Pcmpeqb => op(Cmeq, 0),
+        K::Pcmpeqw => op(Cmeq, 1),
+        K::Pcmpeqd => op(Cmeq, 2),
+        K::Pcmpgtb => op(Cmgt, 0),
+        K::Pcmpgtw => op(Cmgt, 1),
+        K::Pcmpgtd => op(Cmgt, 2),
+        K::Pmullw => op(Mul, 1),
+        K::Pavgb => op(Urhadd, 0),
+        K::Pavgw => op(Urhadd, 1),
+        K::Pmaxub => op(Umax, 0),
+        K::Pminub => op(Umin, 0),
+        K::Pmaxsw => op(Smax, 1),
+        K::Pminsw => op(Smin, 1),
+        K::Punpcklbw => op(Zip1, 0),
+        K::Punpcklwd => op(Zip1, 1),
+        K::Punpckldq => op(Zip1, 2),
+        K::Punpcklqdq => op(Zip1, 3),
+        K::Punpckhbw => op(Zip2, 0),
+        K::Punpckhwd => op(Zip2, 1),
+        K::Punpckhdq => op(Zip2, 2),
+        K::Punpckhqdq => op(Zip2, 3),
+        K::Pand => Some(VecKind::And),
+        K::Pandn => Some(VecKind::Andn),
+        K::Por => Some(VecKind::Or),
+        K::Pxor => Some(VecKind::Xor),
+        _ => None,
+    }
 }
 
 /// S7-32 J1a: the immediate shifts of [`SseForm::ShiftImm`].
@@ -1010,6 +1192,24 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
             op,
             dst,
             src: Sse3Source::Register(src),
+        })
+    };
+    use Sse2IntKind as K;
+    let vector = |kind: Sse2IntKind, dst: u8, src: u8| {
+        Some(SseForm::Vector {
+            op: vec_kind(kind)?,
+            dst,
+            src: Sse3Source::Register(src),
+        })
+    };
+    let vector_mem = |kind: Sse2IntKind, dst: u8, mem: MemoryOperand| {
+        if !mem_ok(&mem) {
+            return None;
+        }
+        Some(SseForm::Vector {
+            op: vec_kind(kind)?,
+            dst,
+            src: Sse3Source::Memory(mem),
         })
     };
     match insn.operation {
@@ -1194,6 +1394,166 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
             dst: destination,
             src: source,
         }),
+        // REG-PIN stage 4: the register forms of the integer operations the CPL0 set runs through
+        // `sse_cpl0_register_form` (`sse_cpl0_gate`) or `step_xmm_handler_form` (the same gate),
+        // and the two memory forms of the latter (16-byte aligned, `#GP(0)` otherwise).
+        Operation::PaddbRegister {
+            destination,
+            source,
+        } => vector(K::Paddb, destination, source),
+        Operation::PaddwRegister {
+            destination,
+            source,
+        } => vector(K::Paddw, destination, source),
+        Operation::PsubbRegister {
+            destination,
+            source,
+        } => vector(K::Psubb, destination, source),
+        Operation::PsubwRegister {
+            destination,
+            source,
+        } => vector(K::Psubw, destination, source),
+        Operation::PsubdRegister {
+            destination,
+            source,
+        } => vector(K::Psubd, destination, source),
+        Operation::PsubqRegister {
+            destination,
+            source,
+        } => vector(K::Psubq, destination, source),
+        Operation::PaddsbRegister {
+            destination,
+            source,
+        } => vector(K::Paddsb, destination, source),
+        Operation::PaddswRegister {
+            destination,
+            source,
+        } => vector(K::Paddsw, destination, source),
+        Operation::PaddusbRegister {
+            destination,
+            source,
+        } => vector(K::Paddusb, destination, source),
+        Operation::PadduswRegister {
+            destination,
+            source,
+        } => vector(K::Paddusw, destination, source),
+        Operation::PsubsbRegister {
+            destination,
+            source,
+        } => vector(K::Psubsb, destination, source),
+        Operation::PsubswRegister {
+            destination,
+            source,
+        } => vector(K::Psubsw, destination, source),
+        Operation::PsubusbRegister {
+            destination,
+            source,
+        } => vector(K::Psubusb, destination, source),
+        Operation::PsubuswRegister {
+            destination,
+            source,
+        } => vector(K::Psubusw, destination, source),
+        Operation::PcmpeqbRegister {
+            destination,
+            source,
+        } => vector(K::Pcmpeqb, destination, source),
+        Operation::PcmpeqwRegister {
+            destination,
+            source,
+        } => vector(K::Pcmpeqw, destination, source),
+        Operation::PcmpeqdRegister {
+            destination,
+            source,
+        } => vector(K::Pcmpeqd, destination, source),
+        Operation::PcmpgtbRegister {
+            destination,
+            source,
+        } => vector(K::Pcmpgtb, destination, source),
+        Operation::PcmpgtwRegister {
+            destination,
+            source,
+        } => vector(K::Pcmpgtw, destination, source),
+        Operation::PcmpgtdRegister {
+            destination,
+            source,
+        } => vector(K::Pcmpgtd, destination, source),
+        Operation::PmullwRegister {
+            destination,
+            source,
+        } => vector(K::Pmullw, destination, source),
+        Operation::PavgbRegister {
+            destination,
+            source,
+        } => vector(K::Pavgb, destination, source),
+        Operation::PavgwRegister {
+            destination,
+            source,
+        } => vector(K::Pavgw, destination, source),
+        Operation::PmaxubRegister {
+            destination,
+            source,
+        } => vector(K::Pmaxub, destination, source),
+        Operation::PminubRegister {
+            destination,
+            source,
+        } => vector(K::Pminub, destination, source),
+        Operation::PmaxswRegister {
+            destination,
+            source,
+        } => vector(K::Pmaxsw, destination, source),
+        Operation::PminswRegister {
+            destination,
+            source,
+        } => vector(K::Pminsw, destination, source),
+        Operation::PunpcklbwRegister {
+            destination,
+            source,
+        } => vector(K::Punpcklbw, destination, source),
+        Operation::PunpcklwdRegister {
+            destination,
+            source,
+        } => vector(K::Punpcklwd, destination, source),
+        Operation::PunpckhbwRegister {
+            destination,
+            source,
+        } => vector(K::Punpckhbw, destination, source),
+        Operation::PunpckhwdRegister {
+            destination,
+            source,
+        } => vector(K::Punpckhwd, destination, source),
+        Operation::PunpckhdqRegister {
+            destination,
+            source,
+        } => vector(K::Punpckhdq, destination, source),
+        Operation::PunpckhqdqRegister {
+            destination,
+            source,
+        } => vector(K::Punpckhqdq, destination, source),
+        Operation::PcmpeqbMemory {
+            destination,
+            source,
+        } => vector_mem(K::Pcmpeqb, destination, source),
+        Operation::PminubMemory {
+            destination,
+            source,
+        } => vector_mem(K::Pminub, destination, source),
+        Operation::PmovmskbXmmToGpr {
+            destination,
+            source,
+        } => Some(SseForm::MoveMask {
+            dst: Register::from_encoding(destination)?,
+            src: source,
+        }),
+        Operation::PshuflwRegister {
+            destination,
+            source,
+            control,
+        } => Some(SseForm::ShuffleWords {
+            dst: destination,
+            src: Sse3Source::Register(source),
+            control,
+            high: false,
+        }),
         Operation::PaddqRegister {
             destination,
             source,
@@ -1231,8 +1591,11 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
         // `MovqFromXmm` by `step_xmm_handler_form`, the MOVSS/MOVSD forms and the immediate shifts
         // through `sse_cpl0_form` (`sse_cpl0_gate`), MOVNTDQA by `step_sse41`.
         Operation::Sse2Int {
-            kind, xmm, operand, ..
-        } => sse2_int_form(kind, xmm, operand),
+            kind,
+            xmm,
+            operand,
+            immediate,
+        } => sse2_int_form(kind, xmm, operand, immediate),
         Operation::MovlpdLoadMemory {
             destination,
             source,
@@ -1368,9 +1731,62 @@ fn shift_imm(kind: XmmShift, dst: u8, count: u8) -> Option<SseForm> {
 /// XMM registers and from m64, and the register forms of MOVDQA/MOVDQU. Every other kind has no
 /// template (MOVD/MOVQ xmm, r/m decode as `MoveIntegerToXmm` for every encoding the decoder takes:
 /// `FromInteger`).
-fn sse2_int_form(kind: Sse2IntKind, xmm: u8, operand: Sse41Operand) -> Option<SseForm> {
+fn sse2_int_form(
+    kind: Sse2IntKind,
+    xmm: u8,
+    operand: Sse41Operand,
+    immediate: u8,
+) -> Option<SseForm> {
     let gpr = |encoding: u8| Register::from_encoding(encoding);
+    // REG-PIN stage 4: the packed forms with a NEON operation (every one of them is packed: a
+    // memory source is 16 bytes, aligned, `#GP(0)` otherwise, `Sse2IntKind::requires_alignment`).
+    if let Some(op) = vec_kind(kind) {
+        debug_assert!(kind.requires_alignment());
+        return match operand {
+            Sse41Operand::Xmm(src) => Some(SseForm::Vector {
+                op,
+                dst: xmm,
+                src: Sse3Source::Register(src),
+            }),
+            Sse41Operand::Memory(mem) if mem_ok(&mem) => Some(SseForm::Vector {
+                op,
+                dst: xmm,
+                src: Sse3Source::Memory(mem),
+            }),
+            _ => None,
+        };
+    }
     match (kind, operand) {
+        // REG-PIN stage 4: PSHUFLW/PSHUFHW (register or aligned m128 source), PSHUFD of a register
+        // and PEXTRW (register source only, the only form the decoder gives).
+        (Sse2IntKind::Pshuflw | Sse2IntKind::Pshufhw, Sse41Operand::Xmm(src)) => {
+            Some(SseForm::ShuffleWords {
+                dst: xmm,
+                src: Sse3Source::Register(src),
+                control: immediate,
+                high: kind == Sse2IntKind::Pshufhw,
+            })
+        }
+        (Sse2IntKind::Pshuflw | Sse2IntKind::Pshufhw, Sse41Operand::Memory(mem))
+            if mem_ok(&mem) =>
+        {
+            Some(SseForm::ShuffleWords {
+                dst: xmm,
+                src: Sse3Source::Memory(mem),
+                control: immediate,
+                high: kind == Sse2IntKind::Pshufhw,
+            })
+        }
+        (Sse2IntKind::Pshufd, Sse41Operand::Xmm(src)) => Some(SseForm::Pshufd {
+            dst: xmm,
+            src,
+            control: immediate,
+        }),
+        (Sse2IntKind::Pextrw, Sse41Operand::Gpr(encoding)) => Some(SseForm::ExtractWord {
+            dst: gpr(encoding)?,
+            src: xmm,
+            lane: immediate & 7,
+        }),
         (Sse2IntKind::Movlhps, Sse41Operand::Xmm(src)) => Some(SseForm::Half {
             dst: xmm,
             dst_high: true,
@@ -1475,10 +1891,12 @@ fn plan_for(insn: &Instruction, mode: CodeMode, memory_order: super::MemoryOrder
             _ => None,
         },
     };
-    plan.filter(|_| {
-        memory_order == super::MemoryOrder::Tso
-            || !matches!(insn.operation, Operation::Mfence | Operation::Sfence)
-    })
+    // REG-PIN stage 4: MFENCE and SFENCE are templates in both orders. The Relaxed order runs only
+    // with the interleaving mode of the memory (parallel execution requires TSO engines,
+    // `FirmwareBoard::thread_parts`), where the general step's fences place no host fence
+    // (`PhysicalMemory::fence`): the template emits nothing there, as for LFENCE.
+    let _ = memory_order;
+    plan
 }
 
 /// Whether the translator admits `insn` in code of `mode` (its `plan_for`): the differential tests
@@ -1489,6 +1907,30 @@ pub(super) fn admitted(insn: &Instruction, mode: CodeMode) -> bool {
 }
 
 /// The REP MOVS/STOS forms the general path admits with 64-bit addresses.
+/// REG-PIN stage 4: the shape of `MOV r64, CR4` the general step runs (`ReadCr4Into` in
+/// `step_configured_with_profile_mode`): `0F 20 /4` with mod = 11, no prefix but a lone REX
+/// without REX.R, a qword operand and address.
+fn read_cr4_into_exact(insn: &Instruction) -> bool {
+    let rex_only = match insn.prefixes.rex {
+        Some(rex) => {
+            (0x40..=0x4f).contains(&rex)
+                && rex & 0x04 == 0
+                && insn.length == 4
+                && insn.prefixes
+                    == (Prefixes {
+                        rex: Some(rex),
+                        ..Prefixes::default()
+                    })
+        }
+        None => insn.length == 3 && insn.prefixes == Prefixes::default(),
+    };
+    insn.opcode.map == OpcodeMap::Escape0f
+        && insn.opcode.byte == 0x20
+        && rex_only
+        && insn.operand_size == OperandSize::Qword
+        && insn.address_size == OperandSize::Qword
+}
+
 fn rep_admitted(insn: &Instruction) -> bool {
     let p = insn.prefixes;
     match insn.operation {
@@ -1592,6 +2034,47 @@ impl Defined {
     }
 }
 
+/// REG-PIN stage 4: the shifts `Ctx::shift_any` makes, which the older templates do not: SHL, SHR,
+/// SAR, ROL and ROR of memory (8 to 64 bits, by an immediate below the width for SHL/SHR/SAR or
+/// any for ROL/ROR, by 1, or by CL); ROL and ROR of an 8- or 16-bit register (by an immediate or
+/// by CL); SHLD and SHRD of a 32- or 64-bit register by CL. No group 1 prefix (a LOCK is #UD, the
+/// general step's); a memory operand as `mem_ok` admits.
+fn shift_any_admitted(insn: &Instruction) -> bool {
+    let Operation::Shift {
+        kind,
+        dst,
+        source,
+        count,
+        ..
+    } = insn.operation
+    else {
+        return false;
+    };
+    let size = insn.operand_size;
+    let width = size_bytes(size) * 8;
+    let by_cl = matches!(count, Operand::Register(view)
+        if view.register() == Register::Rcx && view.size() == OperandSize::Byte && view.shift() == 0);
+    let masked = match count {
+        Operand::Immediate(count) => Some((count as u32) & if width == 64 { 0x3f } else { 0x1f }),
+        _ => None,
+    };
+    if insn.prefixes.group1.is_some() || !(by_cl || masked.is_some()) {
+        return false;
+    }
+    let narrow = width < 32;
+    match (kind, dst, source) {
+        (ShiftKind::Shl | ShiftKind::Shr | ShiftKind::Sar, Operand::Memory(m), None) => {
+            mem_ok(&m) && masked.is_none_or(|c| c < width)
+        }
+        (ShiftKind::Rol | ShiftKind::Ror, Operand::Memory(m), None) => mem_ok(&m),
+        (ShiftKind::Rol | ShiftKind::Ror, Operand::Register(_), None) => narrow,
+        (ShiftKind::Shld | ShiftKind::Shrd, Operand::Register(_), Some(Operand::Register(_))) => {
+            by_cl && !narrow
+        }
+        _ => false,
+    }
+}
+
 /// SHL/SHR/SAR r32/r64, CL.
 fn shift_by_cl_wide(insn: &Instruction) -> bool {
     matches!(
@@ -1618,12 +2101,14 @@ fn effects_of(insn: &Instruction) -> long_decode::FlagEffects {
         // arithmetic flags undefined (`*rflags_defined &= !ARITHMETIC_FLAGS`, SDM Vol. 2B "MOV —
         // Move to/from Control Registers": OF, SF, ZF, AF, PF and CF undefined); the decoder's
         // static effects do not name them.
-        Operation::ReadControl { .. } | Operation::WriteControl { .. } => {
-            long_decode::FlagEffects {
-                defined: 0,
-                undefined: od_isa::ARITHMETIC_FLAGS,
-            }
-        }
+        Operation::ReadControl { .. }
+        | Operation::WriteControl { .. }
+        | Operation::ReadCr0
+        | Operation::ReadCr4
+        | Operation::ReadCr4Into(_) => long_decode::FlagEffects {
+            defined: 0,
+            undefined: od_isa::ARITHMETIC_FLAGS,
+        },
         _ => insn.flag_effects(),
     }
 }
@@ -2412,6 +2897,18 @@ impl<'e> Ctx<'e> {
                     asm.emit(a64::lsl_imm(false, 14, a, shift));
                     (XZR, 14)
                 }
+                ArithmeticKind::Adc => {
+                    // REG-PIN stage 4: the carry in enters at bit 0, so the bits below the operand
+                    // are all ones: a carry in of 1 runs through them into bit `shift` (and leaves
+                    // them zero), one of 0 leaves them ones. C, V and N are the narrow ones; Z is
+                    // set again from the narrow result below.
+                    asm.emit(a64::lsl_imm(false, 13, a, shift));
+                    asm.emit(a64::orr_imm(false, 13, 13, (1u64 << shift) - 1).unwrap());
+                    asm.emit(a64::lsl_imm(false, 14, b, shift));
+                    (13, 14)
+                }
+                // SBB: a borrow in of 1 runs through the zero bits below the operands into bit
+                // `shift` (and leaves them ones): C, V and N are the narrow ones, Z is set again.
                 _ => {
                     asm.emit(a64::lsl_imm(false, 13, a, shift));
                     asm.emit(a64::lsl_imm(false, 14, b, shift));
@@ -2461,6 +2958,12 @@ impl<'e> Ctx<'e> {
         }
         if narrow {
             asm.emit(a64::lsr_imm(false, 26, 15, shift));
+            if matches!(kind, ArithmeticKind::Adc | ArithmeticKind::Sbb) {
+                // Z = (narrow result = 0): bit 63 of result - 1 (the result is zero-extended)
+                // into Z, C, V and N kept.
+                asm.emit(a64::sub_imm(true, 14, 26, 1, false));
+                asm.emit(a64::rmif(14, 61, 0b0100));
+            }
         }
         let _ = subtract;
         // AF: bit 4 of a ^ b ^ result (b is 1 for INC/DEC, a is 0 for NEG).
@@ -3343,8 +3846,95 @@ impl<'e> Ctx<'e> {
             SseForm::ShiftImm { kind, dst, count } => {
                 self.xmm_shift(kind, at(dst), u32::from(count));
             }
+            SseForm::Vector { op, dst, src } => {
+                // v1 the source, v0 the destination and the result.
+                match src {
+                    Sse3Source::Register(src) => self.asm.emit(a64::ldr_q(1, 16, at(src) as u32)),
+                    Sse3Source::Memory(mem) => {
+                        self.m128_source(&mem);
+                        self.asm.emit(a64::ldr_q(1, 13, 0));
+                        if self.memory_order == super::MemoryOrder::Tso {
+                            self.asm.emit(0xD503_39BF); // DMB ISHLD
+                        }
+                    }
+                }
+                let asm = &mut self.asm;
+                asm.emit(a64::ldr_q(0, 16, at(dst) as u32));
+                asm.emit(match op {
+                    VecKind::Op(op, size) => a64::vec3(op, size, 0, 0, 1),
+                    VecKind::And => a64::vand(0, 0, 1),
+                    VecKind::Andn => a64::vbic(0, 1, 0),
+                    VecKind::Or => a64::vorr(0, 0, 1),
+                    VecKind::Xor => a64::veor(0, 0, 1),
+                });
+                asm.emit(a64::str_q(0, 16, at(dst) as u32));
+            }
+            SseForm::MoveMask { dst, src } => {
+                // Per quadword: the sign bits of its bytes (bits 8i + 7) times 0x0002040810204081
+                // land in bits 56..63 in order (no two partial products meet), then down to bit 0.
+                let asm = &mut self.asm;
+                asm.emit(a64::ldp(14, 15, 16, at(src)));
+                asm.mov_imm64(T1, 0x0002_0408_1020_4081);
+                for r in [14, 15] {
+                    asm.emit(a64::and_imm(true, r, r, 0x8080_8080_8080_8080).unwrap());
+                    asm.emit(a64::mul(true, r, r, T1));
+                    asm.emit(a64::lsr_imm(true, r, r, 56));
+                }
+                asm.emit(a64::orr_reg_shift(true, T0, 14, 15, LSL, 8));
+                self.store_gpr64(T0, dst);
+            }
+            SseForm::ShuffleWords {
+                dst,
+                src,
+                control,
+                high,
+            } => {
+                // The source quadwords in x14 (low) and x15 (high).
+                match src {
+                    Sse3Source::Register(src) => self.asm.emit(a64::ldp(14, 15, 16, at(src))),
+                    Sse3Source::Memory(mem) => {
+                        self.m128_source(&mem);
+                        self.asm.emit(a64::ldp(14, 15, 13, 0));
+                        if self.memory_order == super::MemoryOrder::Tso {
+                            self.asm.emit(0xD503_39BF); // DMB ISHLD
+                        }
+                    }
+                }
+                let quadword = if high { 15 } else { 14 };
+                let asm = &mut self.asm;
+                for word in 0..4u32 {
+                    let select = u32::from(control >> (2 * word)) & 3;
+                    if word == 0 {
+                        asm.emit(a64::ubfx(true, T0, quadword, 16 * select, 16));
+                    } else {
+                        asm.emit(a64::ubfx(true, 13, quadword, 16 * select, 16));
+                        asm.emit(a64::bfi(true, T0, 13, 16 * word, 16));
+                    }
+                }
+                asm.emit(if high {
+                    a64::stp(14, T0, 16, at(dst))
+                } else {
+                    a64::stp(T0, 15, 16, at(dst))
+                });
+            }
+            SseForm::ExtractWord { dst, src, lane } => {
+                // A halfword load zero-extends into the whole register.
+                let offset = at(src) as u32 + 2 * u32::from(lane);
+                self.asm.emit(a64::ldr_imm(2, T0, 16, offset));
+                self.store_gpr64(T0, dst);
+            }
         }
         true
+    }
+
+    /// REG-PIN stage 4: the host address of a 16-byte aligned source operand into x13 (`#GP(0)`
+    /// for an unaligned one and every access the memory helper does not take leave before the
+    /// instruction), and the XMM base into x16 again.
+    fn m128_source(&mut self, mem: &MemoryOperand) {
+        self.address(mem, false);
+        self.aligned128();
+        self.host128(false);
+        self.xmm_reload();
     }
 
     /// S7-32 J1a: the shift of [`SseForm::ShiftImm`] of the XMM register at `at` (from x16) by
@@ -3494,6 +4084,20 @@ impl<'e> Ctx<'e> {
                 false,
                 live_after,
             ),
+            Operation::Shift {
+                kind,
+                dst,
+                source,
+                count,
+                ..
+            } if shift_any_admitted(insn) => {
+                let source = match source {
+                    Some(Operand::Register(view)) => Some(view),
+                    _ => None,
+                };
+                self.shift_any(kind, dst, source, count, size);
+                true
+            }
             Operation::Shift {
                 kind: kind @ (ShiftKind::Shld | ShiftKind::Shrd),
                 dst: Operand::Register(view),
@@ -3906,6 +4510,243 @@ impl<'e> Ctx<'e> {
         self.store_reg(T2, view, size == OperandSize::Dword);
     }
 
+    /// REG-PIN stage 4: the shifts of `shift_any_admitted` (SDM Vol. 2B "SAL/SAR/SHL/SHR",
+    /// "RCL/RCR/ROL/ROR", "SHLD", "SHRD"; the general step's `exec_shift` and `shift_result`, and
+    /// `flag_effects_for_count` for the definedness).
+    ///
+    /// The count is masked to 5 bits (6 at 64 bits); a rotate of 8 or 16 bits by more than the
+    /// width rotates by the count modulo the width (a 32-bit rotate of the value repeated). The
+    /// destination is read, the result computed, and the destination written even for a count
+    /// of 0 (the general step writes a memory destination back unchanged, which can fault, and
+    /// zero-extends a dword register); only then the flags change, so that every exit (a refused
+    /// load or store, a narrow SHL/SHR/SAR by CL of the width or more) leaves before the
+    /// instruction with the flags as they were. A count of 0 changes no flag. Otherwise: SHL, SHR,
+    /// SAR, SHLD and SHRD set SF, ZF and PF from the result and CF to the last bit shifted out,
+    /// OF only for a count of 1 (SHL, SHLD: the high bit of the result XOR CF; SHR: the high bit of
+    /// the source; SAR: 0; SHRD: the high bits of the source and the result XORed), for another
+    /// count OF keeps its value and becomes undefined; AF keeps its value and becomes undefined.
+    /// ROL and ROR set CF (the low, or the high, bit of the result) and OF for a count of 1 (ROL:
+    /// the high bit of the result XOR CF; ROR: the XOR of its two high bits), for another count OF
+    /// keeps its value and becomes undefined; SF, ZF, AF and PF stay as they are. With a count in
+    /// CL the definedness is decided at run time (the composition so far applied first, as SHL
+    /// r32 by CL); with an immediate `effects_of` gives it.
+    fn shift_any(
+        &mut self,
+        kind: ShiftKind,
+        dst: Operand,
+        source: Option<RegisterView>,
+        count: Operand,
+        size: OperandSize,
+    ) {
+        const CF: u32 = 0x1;
+        const PF: u32 = 0x4;
+        const AF: u32 = 0x10;
+        const ZF: u32 = 0x40;
+        const SF: u32 = 0x80;
+        const OF: u32 = 0x800;
+        let x64 = size == OperandSize::Qword;
+        let bytes = size_bytes(size);
+        let width = bytes * 8;
+        let narrow = width < 32;
+        let mask = if x64 { u64::MAX } else { (1u64 << width) - 1 };
+        let count_mask = if x64 { 0x3f } else { 0x1f };
+        let rotate = matches!(kind, ShiftKind::Rol | ShiftKind::Ror);
+        let dynamic = matches!(count, Operand::Register(_));
+        if dynamic {
+            let defined = self.defined;
+            self.emit_defined(defined);
+            self.defined = Defined::IDENTITY;
+        }
+        let load_count = |this: &mut Self| match count {
+            Operand::Register(view) => {
+                this.load_reg(13, view);
+                this.asm
+                    .emit(a64::and_imm(false, 13, 13, count_mask).unwrap());
+            }
+            Operand::Immediate(value) => {
+                let masked = (value as u32) & count_mask as u32;
+                this.asm.emit(a64::movz(false, 13, masked, 0));
+            }
+            _ => unreachable!("a shift count is an immediate or CL"),
+        };
+        // The destination into T0 (zero-extended), the count into x13 (after the access, which
+        // uses x13 to x15), the second operand of SHLD/SHRD into T1.
+        match dst {
+            Operand::Memory(mem) => {
+                self.address(&mem, false);
+                self.load_mem(bytes, T0, &[]);
+            }
+            Operand::Register(view) => self.load_reg(T0, view),
+            _ => unreachable!("a shift destination is a register or memory"),
+        }
+        load_count(self);
+        if dynamic && narrow && !rotate {
+            // count - width >= 0: the general step.
+            let exit = self.exit_before();
+            self.asm.emit(a64::sub_imm(false, 14, 13, width, false));
+            self.asm.tbz_to(14, 31, exit);
+        }
+        if let Some(view) = source {
+            self.load_reg(T1, view);
+        }
+        let zero = self.asm.label();
+        let result = self.asm.label();
+        let asm = &mut self.asm;
+        asm.cbz_to(false, 13, zero);
+        match kind {
+            ShiftKind::Shl => asm.emit(a64::lslv(x64, T2, T0, 13)),
+            ShiftKind::Shr => asm.emit(a64::lsrv(x64, T2, T0, 13)),
+            ShiftKind::Sar if narrow => {
+                asm.emit(a64::sbfx(false, T2, T0, 0, width));
+                asm.emit(a64::asrv(false, T2, T2, 13));
+            }
+            ShiftKind::Sar => asm.emit(a64::asrv(x64, T2, T0, 13)),
+            ShiftKind::Rol | ShiftKind::Ror => {
+                // RORV takes the count modulo its width: ROL by c is ROR by -c. A narrow value is
+                // repeated over 32 bits first, so that the 32-bit rotate is its rotate.
+                let value = if narrow {
+                    if width == 8 {
+                        asm.emit(a64::orr_reg_shift(false, 15, T0, T0, LSL, 8));
+                        asm.emit(a64::orr_reg_shift(false, 15, 15, 15, LSL, 16));
+                    } else {
+                        asm.emit(a64::orr_reg_shift(false, 15, T0, T0, LSL, 16));
+                    }
+                    15
+                } else {
+                    T0
+                };
+                if kind == ShiftKind::Rol {
+                    asm.emit(a64::sub_reg(false, 14, XZR, 13, LSL, 0));
+                    asm.emit(a64::rorv(x64, T2, value, 14));
+                } else {
+                    asm.emit(a64::rorv(x64, T2, value, 13));
+                }
+            }
+            ShiftKind::Shld => {
+                // The count is 1 to width - 1: the low bits come from the top of the source.
+                asm.emit(a64::lslv(x64, T2, T0, 13));
+                asm.emit(a64::sub_reg(false, 14, XZR, 13, LSL, 0));
+                asm.emit(a64::lsrv(x64, 15, T1, 14));
+                asm.emit(a64::orr_reg(x64, T2, T2, 15));
+            }
+            ShiftKind::Shrd => {
+                asm.emit(a64::lsrv(x64, T2, T0, 13));
+                asm.emit(a64::sub_reg(false, 14, XZR, 13, LSL, 0));
+                asm.emit(a64::lslv(x64, 15, T1, 14));
+                asm.emit(a64::orr_reg(x64, T2, T2, 15));
+            }
+            ShiftKind::Rcl | ShiftKind::Rcr => unreachable!("not admitted"),
+        }
+        if narrow {
+            asm.emit(a64::and_imm(false, T2, T2, mask).unwrap());
+        }
+        asm.b_to(result);
+        asm.bind(zero);
+        asm.emit(a64::mov_reg(true, T2, T0));
+        asm.bind(result);
+        match dst {
+            Operand::Memory(_) => {
+                self.store_mem(bytes, T2, &[T0, T2]);
+                load_count(self);
+            }
+            Operand::Register(view) => self.store_reg(T2, view, true),
+            _ => unreachable!(),
+        }
+        // The flags (a count of 0: none).
+        let done = self.asm.label();
+        let asm = &mut self.asm;
+        asm.cbz_to(false, 13, done);
+        if rotate {
+            let many = asm.label();
+            // CF into x15, !CF (the C of AArch64) into x14.
+            if kind == ShiftKind::Rol {
+                asm.emit(a64::and_imm(false, 15, T2, 1).unwrap());
+            } else {
+                asm.emit(a64::lsr_imm(x64, 15, T2, width - 1));
+            }
+            asm.emit(a64::eor_imm(false, 14, 15, 1).unwrap());
+            asm.emit(a64::sub_imm(false, 16, 13, 1, false));
+            asm.cbnz_to(false, 16, many);
+            // A count of 1: OF in bit 0, !CF in bit 1; C and V inserted.
+            asm.emit(a64::lsr_imm(x64, 16, T2, width - 1));
+            if kind == ShiftKind::Rol {
+                asm.emit(a64::eor_reg(false, 16, 16, 15));
+            } else {
+                asm.emit(a64::ubfx(x64, 17, T2, width - 2, 1));
+                asm.emit(a64::eor_reg(false, 16, 16, 17));
+            }
+            asm.emit(a64::orr_reg_shift(false, 14, 16, 14, LSL, 1));
+            asm.emit(a64::rmif(14, 0, 3));
+            if dynamic {
+                asm.mov_imm32(T1, CF | OF);
+                asm.emit(a64::orr_reg(false, 24, 24, T1));
+            }
+            asm.b_to(done);
+            // Another count: C inserted, OF kept (undefined).
+            asm.bind(many);
+            asm.emit(a64::rmif(14, 63, 2));
+            if dynamic {
+                asm.emit(a64::orr_imm(false, 24, 24, u64::from(CF)).unwrap());
+                asm.emit(a64::and_imm(false, 24, 24, u64::from(!OF)).unwrap());
+            }
+        } else {
+            // CF (the last bit out) into x15: bit width - count (left) or count - 1 (right) of
+            // the source; the count is 1 to width - 1.
+            if matches!(kind, ShiftKind::Shl | ShiftKind::Shld) {
+                asm.emit(a64::movz(false, 14, width, 0));
+                asm.emit(a64::sub_reg(false, 14, 14, 13, LSL, 0));
+            } else {
+                asm.emit(a64::sub_imm(false, 14, 13, 1, false));
+            }
+            asm.emit(a64::lsrv(x64, 15, T0, 14));
+            asm.emit(a64::and_imm(false, 15, 15, 1).unwrap());
+            // OF of a count of 1 into x16.
+            match kind {
+                ShiftKind::Shl | ShiftKind::Shld => {
+                    asm.emit(a64::lsr_imm(x64, 16, T2, width - 1));
+                    asm.emit(a64::eor_reg(false, 16, 16, 15));
+                }
+                ShiftKind::Shr => asm.emit(a64::lsr_imm(x64, 16, T0, width - 1)),
+                ShiftKind::Shrd => {
+                    asm.emit(a64::lsr_imm(x64, 16, T0, width - 1));
+                    asm.emit(a64::lsr_imm(x64, 17, T2, width - 1));
+                    asm.emit(a64::eor_reg(false, 16, 16, 17));
+                }
+                _ => asm.emit(a64::movz(false, 16, 0, 0)),
+            }
+            // Another count keeps the old OF (x17).
+            asm.emit(a64::mrs_nzcv(17));
+            asm.emit(a64::ubfx(false, 17, 17, 28, 1));
+            asm.emit(a64::subs_imm(false, XZR, 13, 1, false));
+            asm.emit(a64::csel(false, 16, 16, 17, Cond::Eq));
+            // The result is the PF source; AF (x27) keeps its value.
+            asm.emit(a64::mov_reg(true, 26, T2));
+            if dynamic {
+                // SF ZF PF CF defined, OF only for a count of 1, AF undefined.
+                asm.mov_imm32(T1, SF | ZF | PF | CF | OF);
+                asm.emit(a64::orr_reg(false, T1, 24, T1));
+                asm.mov_imm32(T2, AF);
+                asm.emit(a64::bic_reg(false, T1, T1, T2));
+                asm.mov_imm32(T2, SF | ZF | PF | CF);
+                asm.emit(a64::orr_reg(false, T2, 24, T2));
+                asm.mov_imm32(ADDR, AF | OF);
+                asm.emit(a64::bic_reg(false, T2, T2, ADDR));
+                asm.emit(a64::csel(false, 24, T1, T2, Cond::Eq));
+            }
+            // N, Z from the result at its width; C = !CF, V = OF.
+            if narrow {
+                asm.emit(a64::lsl_imm(false, 14, 26, 32 - width));
+                asm.emit(a64::tst_reg(false, 14, 14));
+            } else {
+                asm.emit(a64::tst_reg(x64, 26, 26));
+            }
+            asm.emit(a64::eor_imm(false, 14, 15, 1).unwrap());
+            asm.emit(a64::orr_reg_shift(false, 14, 16, 14, LSL, 1));
+            asm.emit(a64::rmif(14, 0, 3));
+        }
+        asm.bind(done);
+    }
+
     /// S7-32 J1d (plan J1d-2, D8): SHL/SHR/SAR r8/r16, CL, AH..BH included (SDM Vol. 2B "SAL/SAR/
     /// SHL/SHR — Shift", Operation and Flags Affected; the general step's `shift_result` and
     /// `flag_effects_for_count`). The count is masked to 5 bits. A count of 0 changes nothing (the
@@ -4299,6 +5140,22 @@ impl<'e> Ctx<'e> {
             // S7-32 J1c (plan J1c-2, D6): MOV r64, CR8 — the cell's low four bits (bit 7 of the
             // cell stands for TPR[3:0] != 0 after a TPR write through the device, `Cr8TprLink`),
             // zero-extended, as the general step reads `cell & 0xf`.
+            // REG-PIN stage 4: MOV r64, CR0 / CR4 (`plan`): the value of the run.
+            Operation::ReadCr0 | Operation::ReadCr4 | Operation::ReadCr4Into(_) => {
+                let (dst, value) = match insn.operation {
+                    Operation::ReadCr0 => (Register::Rax, super::CTX_CR0_VALUE),
+                    Operation::ReadCr4 => (Register::Rax, super::CTX_CR4_VALUE),
+                    Operation::ReadCr4Into(dst) => (dst, super::CTX_CR4_VALUE),
+                    _ => unreachable!(),
+                };
+                let exit = self.exit_before();
+                let asm = &mut self.asm;
+                asm.emit(a64::ldr_imm(8, T0, 21, super::CTX_CONTROL_READS));
+                asm.cbz_to(true, T0, exit);
+                asm.emit(a64::ldr_imm(8, T0, 21, value));
+                self.store_gpr64(T0, dst);
+                true
+            }
             Operation::ReadControl { cr: 8, dst } => {
                 let exit = self.exit_before();
                 let asm = &mut self.asm;
@@ -4790,6 +5647,25 @@ impl<'e> Ctx<'e> {
                 }
                 true
             }
+            // REG-PIN stage 4: POPCNT (SDM Vol. 2B "POPCNT"): the count of the source's set bits
+            // by the NEON CNT/ADDV of its eight bytes (the source zero-extended to 64 bits); ZF =
+            // (source = 0), CF, OF, SF, AF and PF cleared, as the general step's
+            // `step_popcnt_crc32` does.
+            Operation::Popcnt { dst, src } => {
+                self.source_value(src, T1, dst.size(), &[]);
+                let asm = &mut self.asm;
+                asm.emit(a64::fmov_d_x(0, T1));
+                asm.emit(a64::cnt8b(0, 0));
+                asm.emit(a64::addv8b(0, 0));
+                asm.emit(a64::fmov_w_s(T0, 0));
+                // N = 0, Z = (count = 0), C = 1 (CF = 0), V = 0: a compare of the count with 0.
+                asm.emit(a64::subs_imm(false, XZR, T0, 0, false));
+                // PF = 0 (the low byte of x26 has odd parity), AF = 0.
+                asm.emit(a64::movz(true, 26, 1, 0));
+                asm.emit(a64::movz(true, 27, 0, 0));
+                self.store_reg(T0, dst, true);
+                true
+            }
             Operation::BitScan { kind, dst, src } => {
                 self.source_value(src, T1, dst.size(), &[]);
                 self.load_gpr64(T0, dst.register());
@@ -4853,6 +5729,14 @@ impl<'e> Ctx<'e> {
                 asm.emit(a64::orr_reg_shift(true, T0, T0, 16, LSL, 2));
                 asm.emit(a64::and_imm(false, 16, 27, 0x10).unwrap());
                 asm.emit(a64::orr_reg(true, T0, T0, 16));
+                self.addr_below_rsp(8);
+                self.store_mem(8, T0, &[]);
+                self.store_gpr64(ADDR, Register::Rsp);
+                true
+            }
+            Operation::PushMemory { source } => {
+                self.address(&source, false);
+                self.load_mem(8, T0, &[]);
                 self.addr_below_rsp(8);
                 self.store_mem(8, T0, &[]);
                 self.store_gpr64(ADDR, Register::Rsp);
