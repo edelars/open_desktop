@@ -84,31 +84,69 @@ fn scalar_accesses_across_a_ram_page_boundary_match_the_general_step() {
 /// it cannot bulk-commit a later fragment that the general step would reject.
 #[test]
 fn split_store_near_generation_exhaustion_matches_the_general_step() {
+    let second_page = DATA + 0x2000;
     let mut asm = Asm::new(CODE);
-    asm.mov_imm(RDI, DATA + 0x2000 - 4);
+    asm.mov_imm(RDI, second_page - 4);
     asm.op(&[], 8, &[0x89], RCX, Rm::M(RDI, 0), &[]);
     asm.hlt();
     let program = asm.bytes;
-    for generation in [u64::MAX - 1, u64::MAX] {
+    let run = |name: &str, generation_address: u64, generation: u64, alias_second_page: bool| {
         let setup = |machine: &mut Machine| {
             machine.code(CODE, &program);
             randomize(machine, &mut Rng::new(0x5749));
+            if alias_second_page {
+                let second_page_pte = PT_A + (second_page >> 12) * 8;
+                put_qword(
+                    &machine.bus,
+                    second_page_pte,
+                    (second_page - 0x1000) | P | RW | NX,
+                );
+            }
             let window = machine
                 .bus
                 .physical_memory()
-                .atomic_operand_window(crate::GuestPhysicalAddress::new(DATA + 0x2000), 1)
+                .atomic_operand_window(crate::GuestPhysicalAddress::new(generation_address), 1)
                 .unwrap();
             window
                 .generation()
                 .store(generation, std::sync::atomic::Ordering::Relaxed);
         };
-        let (relaxed, tso) = Case::new("split store near generation exhaustion", 1, &setup)
+        let (relaxed, tso) = Case::new(name, 1, &setup)
             .program(&program)
             .check_both_orders();
-        assert_eq!(relaxed.stats.cross_page_accesses, 0);
-        assert_eq!(tso.stats.cross_page_accesses, 0);
-        assert_eq!(relaxed.report.exit, tso.report.exit);
+        for outcome in [&relaxed, &tso] {
+            assert_eq!(outcome.stats.cross_page_accesses, 0, "{name}");
+            assert_eq!(outcome.report.instructions_executed, 1, "{name}");
+            assert!(
+                outcome.report.exit.contains("MemoryError"),
+                "{name}: {:?}",
+                outcome.report.exit
+            );
+            assert!(
+                outcome
+                    .report
+                    .memory_error
+                    .contains("CodeGenerationExhausted"),
+                "{name}: {:?}",
+                outcome.report.memory_error
+            );
+        }
+        assert_eq!(relaxed.report.exit, tso.report.exit, "{name}");
+    };
+    for generation in [u64::MAX - 1, u64::MAX] {
+        run(
+            "split store near second-page generation exhaustion",
+            second_page,
+            generation,
+            false,
+        );
     }
+    run(
+        "split store alias near generation exhaustion",
+        second_page - 0x1000,
+        u64::MAX - 4,
+        true,
+    );
 }
 
 /// Accesses across a page boundary that the engine leaves to the general step, each against it:
