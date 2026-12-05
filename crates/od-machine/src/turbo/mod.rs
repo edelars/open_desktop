@@ -4365,7 +4365,8 @@ unsafe extern "C" fn mem_helper(
 /// S7-32: an `OP_MMIO` access of `size` bytes at `address` that is not RAM, made as the general
 /// step makes it: the tracked walk (accessed/dirty bits) and the dispatch of the set loop's step
 /// view (its windows, its devices, its `mmio_written` and device-access count). `Some` with status
-/// 2 (and the value of a read) when it was done; `Some` with status 1 and the error kept in the
+/// 2 (and the value of a read) when it was done, status 0 when the dispatch was a quiet access the
+/// loop has nothing to do after ([`mmio_done_status`]); `Some` with status 1 and the error kept in the
 /// engine when the dispatch failed (`MmioBackend`: the run ends with [`TurboExit::DeviceError`]
 /// and the loop ends the call as the general step's failed access would, without reaching the
 /// device again); `None` when the general path must run the instruction (no dispatch here, an
@@ -4393,13 +4394,19 @@ fn mmio_access(
             RamAccessOperation::Read { width }
         },
     };
+    // Whether this access reached `dispatch`: the quiet flag of the view is that of its last
+    // dispatch, which may belong to an earlier access of the run.
+    let mut dispatched = false;
     let report = crate::page_walk::access_long64_2m_with_mmio(
         env.ram,
         &env.paging,
         request,
         |_| {},
         mmio.windows(),
-        |physical, width, operation| mmio.dispatch(physical, width, operation),
+        |physical, width, operation| {
+            dispatched = true;
+            mmio.dispatch(physical, width, operation)
+        },
     );
     let value = match report.outcome {
         Ok(crate::page_walk::TrackedAccessOutcome::Read(value)) => value,
@@ -4417,11 +4424,16 @@ fn mmio_access(
     engine.fill_mmio(env.ram, address, &report.trace, write);
     Some(HelperResult {
         value,
-        status: mmio_done_status(engine, mmio),
+        status: if dispatched {
+            mmio_done_status(engine, mmio)
+        } else {
+            2
+        },
     })
 }
 
-/// The status of a device access that was made: 2 (the template finishes the instruction and the
+/// The status of a device access that was made (the caller's `dispatch` ran for it, so
+/// `last_dispatch_quiet` is this access's): 2 (the template finishes the instruction and the
 /// loop owns the boundary after it), or 0 for a quiet access (`BusDevice::quiet_accesses`) the
 /// loop has nothing to do after (`SetStepMmio::last_dispatch_quiet`: a quiet read, or a quiet
 /// write the loop does not end its quantum after): generated code goes on as after a RAM access.
