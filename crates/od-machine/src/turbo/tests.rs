@@ -1189,7 +1189,14 @@ fn relaxed_turbo_words_match_two_way_baselines() {
     // target block is translated, the first word of the site's lookup path is patched into a
     // direct branch to it (`TurboEngine::patch_link`), so the arena's words differ. The other
     // programs end in HLT without a direct jump: their words are unchanged.
-    let cases: [(&str, &[u8], bool, usize, u64); 4] = [
+    // The pinned guest registers (`jit::PIN`) changed every baseline: the entry trampoline loads
+    // and `exit_common` stores the pinned registers, the lookup stubs load the table pointer from
+    // the context, the exits pass their RIP in x16, every helper call (the memory slow stubs of
+    // every block) stores and loads the pinned registers around the call, and the templates read
+    // and write pinned registers in place. The build with feature `turbo-frame-pointer` leaves R9
+    // unpinned and has baselines of its own (the second pair). On a change, the failure message
+    // lists the signatures of the build under test in the order of the cases.
+    let cases: [(&str, &[u8], bool, (usize, u64), (usize, u64)); 4] = [
         (
             "scalar",
             &[
@@ -1200,8 +1207,8 @@ fn relaxed_turbo_words_match_two_way_baselines() {
                 0xf4,
             ],
             false,
-            152,
-            0x3485_6e83_7fef_1e56,
+            (224, 0xad5e_f145_5739_2596),
+            (220, 0xfdf7_e99e_e94c_4ac1),
         ),
         (
             "sse",
@@ -1212,8 +1219,8 @@ fn relaxed_turbo_words_match_two_way_baselines() {
                 0xf4,
             ],
             true,
-            132,
-            0xb500_f896_8c52_3905,
+            (208, 0x6fe4_0fbb_6eac_3e40),
+            (204, 0x1306_4870_dbe4_5239),
         ),
         (
             "locked",
@@ -1225,27 +1232,35 @@ fn relaxed_turbo_words_match_two_way_baselines() {
                 0xf4,
             ],
             false,
-            152,
-            0x9e27_ff07_3079_ee1e,
+            (228, 0xa72d_53b7_f387_bf52),
+            (224, 0xbc73_0051_9969_2885),
         ),
         (
             "branch",
             &[0xb9, 0x02, 0x00, 0x00, 0x00, 0xff, 0xc9, 0x75, 0xfc, 0xf4],
             false,
-            108,
-            0x3251_1ad9_f5e5_4e1d,
+            (132, 0x0611_d020_93d7_8492),
+            (132, 0xed16_4a3f_8212_eccf),
         ),
     ];
-    for (name, program, sse, expected_words, expected_hash) in cases {
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for (name, program, sse, default_build, frame_pointer_build) in cases {
         let default = signature(program, sse, false);
         let explicit = signature(program, sse, true);
         assert_eq!(default, explicit, "default order differs for {name}");
-        assert_eq!(default.0, expected_words, "word count changed for {name}");
-        assert_eq!(
-            default.1, expected_hash,
-            "two-way lookup words changed for {name}"
-        );
+        actual.push((name, default.0, format!("{:#018x}", default.1)));
+        let (words, hash) = if cfg!(feature = "turbo-frame-pointer") {
+            frame_pointer_build
+        } else {
+            default_build
+        };
+        expected.push((name, words, format!("{hash:#018x}")));
     }
+    assert_eq!(
+        actual, expected,
+        "the generated words changed (word count, FNV-1a hash per case)"
+    );
 }
 
 #[test]
@@ -1278,12 +1293,22 @@ fn tso_scalar_sse_and_fence_templates_emit_expected_barriers() {
     // SAFETY: the engine owns this executable mapping and `used` covers initialized words.
     let words = unsafe { std::slice::from_raw_parts(engine.arena.base as *const u32, words_count) };
 
-    let ldapr_x9_x13 = 0xF8BF_C000 | (13 << 5) | 9;
-    let stlr_x9_x13 = 0xC89F_FC00 | (13 << 5) | 9;
-    let ordinary_load = od_jit::arm64::a64::ldr_reg(8, 9, 12, 14);
-    let ordinary_store = od_jit::arm64::a64::str_reg(8, 9, 12, 14);
-    assert!(words.contains(&ldapr_x9_x13), "missing LDAPR X9, [X13]");
-    assert!(words.contains(&stlr_x9_x13), "missing STLR X9, [X13]");
+    // The scalar MOVs load straight into and store straight from RAX's pinned host register
+    // (`jit::PIN`); the SSE forms below still go through x9/x10.
+    let rax = super::jit::PIN[Register::Rax as usize];
+    assert_ne!(rax, 0, "RAX is pinned");
+    let ldapr_rax_x13 = 0xF8BF_C000 | (13 << 5) | rax;
+    let stlr_rax_x13 = 0xC89F_FC00 | (13 << 5) | rax;
+    let ordinary_load = od_jit::arm64::a64::ldr_reg(8, rax, 12, 14);
+    let ordinary_store = od_jit::arm64::a64::str_reg(8, rax, 12, 14);
+    assert!(
+        words.contains(&ldapr_rax_x13),
+        "missing LDAPR X{rax} (RAX), [X13]"
+    );
+    assert!(
+        words.contains(&stlr_rax_x13),
+        "missing STLR X{rax} (RAX), [X13]"
+    );
     assert!(
         words
             .windows(2)
@@ -9558,6 +9583,10 @@ mod smp;
 // index, upper table shadows, the device translation cache): a child module, as the CPL3 tests.
 #[path = "tests_fast_paths.rs"]
 mod fast_paths;
+
+// The pinned guest registers of generated code (`jit::PIN`): a child module, as the CPL3 tests.
+#[path = "tests_pinned.rs"]
+mod pinned;
 
 /// An existing writable alias must be revoked when its physical frame becomes a page table.
 #[test]

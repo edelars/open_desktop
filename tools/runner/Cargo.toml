@@ -33,3 +33,6 @@ workspace = true
 [features]
 s8-20-nvme-fixture = ["od-machine/s8-20-nvme-fixture"]
 lock-wait-metrics = ["od-machine/lock-wait-metrics"]
+# Diagnostic profiling build: generated Turbo code leaves x29 as the frame pointer (see the feature
+# of the same name in `crates/od-machine/Cargo.toml`).
+turbo-frame-pointer = ["od-machine/turbo-frame-pointer"]

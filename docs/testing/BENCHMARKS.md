@@ -2264,6 +2264,15 @@ python3 tools/bench/linux_boot_perf.py profile --budget 3200000000 --at <sec> --
 
 `--at SEC` (default 30) is the time from the start of the runner to the start of sampling; `--seconds SEC` (default 20) is the window length; the sampling step is 1 ms (`sample <pid> <seconds> 1 -file work/cpu-core-perf/<label>-profile.sample.txt`). The command then waits for the run to end. The sampling command is `sample <pid> <seconds> 1 -mayDie -file ...` (`-mayDie` keeps the symbols when the runner ends early); if `sample` exits with a non-zero code its stderr is printed, the command returns 1 and no JSON is written. A stale `<label>-profile.json` and sample file of the same label are deleted at the start. SIGTERM, Ctrl-C and any error kill the runner (it never outlives the command). For the kernel window choose `--at` from the measured speed so that the window starts after 2.4 billion instructions: `--at` ≈ 2.4e9 / (median K3200 speed of the current code), now about 920 s at 2.61 million instructions per second. The window must end before the run does: `--at` + `--seconds` has to be less than budget / speed (3.2e9 / 2.61e6 ≈ 1226 s for the budget 3 200 000 000). A run under `sample` is slower: never use it for speed (K4). `--from-sample FILE` analyses a saved sample file again (tables only: nothing is run, no lock, no JSON).
 
+**Turbo code and the frame pointer.** In the default build generated Turbo code keeps guest R9 in x29 (`jit::PIN`, [ISSUE-813](../KNOWN_ISSUES.md#issue-813)), so a frame-pointer stack walk such as `sample` stops or goes astray at the frame of generated code and helper time is not attributed to the loop that runs it. To profile through generated code, build the runner with the diagnostic feature first and then run `profile` (it profiles the runner already built and does not rebuild it):
+
+```sh
+cargo build --release -p od-runner --offline --features turbo-frame-pointer
+python3 tools/bench/linux_boot_perf.py profile --budget 3200000000 --at 0.5 --seconds 1 --label kernel-fp
+```
+
+The window must end before the run does (`--at` + `--seconds` below the run time; `--seconds` is a whole number of at least 1). The `--at` guidance above (about 920 s) was sized for the interpreter speed of PERF-02; with Turbo a release K3200 run takes about 2.4 s (median 2.416 s in the [S7-32 `reg-pin` section](#s7-32-reg-pin-закреплённые-гостевые-регистры-turbo-2026-12-04)), so a K3200 profile can sample at most about 1–2 s: `--at 0.5 --seconds 1` gives about 1000 samples at the 1 ms step (which phase of the boot the window covers depends on the speed of the build; the feature build is slower). A longer window needs a longer run (a Windows run of `boot-firmware`, sampled with `/usr/bin/sample` by hand; the script profiles only the Linux route). The feature leaves R9 in `LongModeState` and x29 the frame pointer of the entry trampoline. It is slower than the default build: never use it for speed (K4), and rebuild without it (`python3 tools/bench/linux_boot_perf.py build --runner-only`) before `record` or any measurement.
+
 ### Analysis
 
 1. Only the `Call graph:` section of the sample output is read. A line is `<prefix><count> <name> (in <image>) + <offset> [<address>] <file:line>`; the prefix is made of spaces and `+ ! : |`, and its length is the depth of the node. The parent of a node is the nearest earlier node with a shorter prefix. Each thread is a root.
@@ -2340,3 +2349,24 @@ runner отличается только четырьмя полями `nvme_io`
 недетерминирован, функциональные признаки каждого прогона проверялись
 (исчерпание бюджета, 0 ошибок устройств, SIPI AP, кадр). Подробности —
 [отчёт](../reports/S7-32-PERF-EXP.md#параллельный-windows-2p-сегментный-опрос-и-короткий-квант).
+
+## S7-32 `reg-pin`: закреплённые гостевые регистры turbo (2026-12-04)
+
+Apple Silicon, release-runner, приоритет −5, стороны чередовались, прогоны
+последовательные; база — коммит `5939fd7`. Числа из сводки координатора ветки.
+Сценарии K3200 и W20 — как в разделе
+[S7-32 `perf-exp`](#s7-32-perf-exp-k3200-w20-и-загрузка-образа-windows-2026-12-04),
+Windows 2p — [WINDOWS.md](WINDOWS.md#perf-exp-windows-2p-в-параллельном-режиме-2026-12-04).
+
+| Сценарий | База | Этап 1 | Этап 1+2 |
+|---|---:|---:|---:|
+| K3200, медиана 7 | 2,836 с | 2,568 с | 2,416 с (+17,4 %) |
+| W20, 1 vCPU, медиана 3 | 15,09 с | 12,59 с | 11,54 с (+30,8 %) |
+| W20, инструкции host | 260,4 млрд | 262,0 млрд | 230,7 млрд (−11,4 %) |
+| Windows 2p parallel (`Tso`), 3 млрд, один прогон | 7,07 с | — | 6,45 с |
+| Windows 2p parallel (`Tso`), 48 млрд, один прогон | 66,57 с | — | 60,29 с |
+
+Числа 2p — по одному прогону, разброс не измерялся. Шаги этапа 1, профиль
+Windows и функциональные условия — в [отчёте](../reports/S7-32-REG-PIN.md#замеры).
+Для профиля через сгенерированный код нужна сборка `turbo-frame-pointer`
+(раздел [PERF-02](#perf-02-profile-by-method-k6-cpu-core-performance-line)); для замеров она не годится.

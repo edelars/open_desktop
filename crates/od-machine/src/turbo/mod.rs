@@ -5,14 +5,21 @@
 //! loop for everything it does not translate. Not reviewed, not a product decision.
 //!
 //! Host register convention inside generated code:
-//! - x19: `&mut LongModeState` (GPRs, RIP read/written at fixed offsets)
+//! - x1..x8, x30, x29, x28, x25: the pinned guest registers RAX..RDI, R8, R9, R10, R11
+//!   (`jit::PIN`; with feature `turbo-frame-pointer` R9 is not pinned and x29 stays the frame
+//!   pointer). The entry trampoline loads them from `LongModeState`, `exit_common` stores them
+//!   back, and every call into Rust stores them before and loads them after the call; between
+//!   those points their slots in `LongModeState` are stale.
+//! - x19: `&mut LongModeState` (R12..R15, RIP, RFLAGS and the rest at fixed offsets)
 //! - x20: remaining instruction budget of the run (signed)
-//! - x21: `&mut TurboCtx`
-//! - x22: read TLB, x23: write TLB, x28: lookup table
+//! - x21: `&mut TurboCtx` (the lookup table pointer is read from it at each use; its `nzcv` slot
+//!   holds the guest flags across a helper call)
+//! - x22: read TLB, x23: write TLB
 //! - x24: definedness of the six arithmetic flags (`rflags_defined` bits)
-//! - x25: NZCV save around helper calls
 //! - x26: the result whose low byte gives PF (PF = even parity)
 //! - x27: bit 4 gives AF
+//! - x16: the guest RIP of an exit for `exit_common` (`jit::EXIT_RIP`); otherwise, with x17,
+//!   x13..x15 and x9..x12 (`T0`..`T2`, `ADDR`), template scratch
 //! - NZCV: N = SF, Z = ZF, C = !CF, V = OF
 
 #![allow(dead_code)]
@@ -1441,16 +1448,24 @@ impl TurboEngine {
         asm.emit(ldr_imm(8, 20, 21, CTX_BUDGET));
         asm.emit(ldr_imm(8, 22, 21, CTX_RTLB));
         asm.emit(ldr_imm(8, 23, 21, CTX_WTLB));
-        asm.emit(ldr_imm(8, 28, 21, CTX_LOOKUP));
         asm.emit(ldr_imm(8, 24, 21, CTX_DEFINED));
         asm.emit(ldp(26, 27, 21, CTX_PF as i32));
         asm.emit(ldr_imm(8, 9, 21, CTX_NZCV));
         asm.emit(msr_nzcv(9));
-        asm.emit(br(2));
+        // The code address out of x2 (x2 is a pinned register), then the pinned guest registers
+        // of `jit::PIN` from the state.
+        asm.emit(mov_reg(true, 16, 2));
+        for word in jit::pin_words(self.offsets.gpr, true) {
+            asm.emit(word);
+        }
+        asm.emit(br(16));
         let entry_words = asm.words.len();
-        // exit_common (x0 reason, x1 rip)
+        // exit_common (x0 reason, x16 rip): the pinned guest registers go back to the state.
         let exit_at = entry_words;
-        asm.emit(str_imm(8, 1, 19, self.offsets.rip));
+        for word in jit::pin_words(self.offsets.gpr, false) {
+            asm.emit(word);
+        }
+        asm.emit(str_imm(8, jit::EXIT_RIP, 19, self.offsets.rip));
         asm.emit(str_imm(8, 20, 21, CTX_BUDGET));
         asm.emit(str_imm(8, 24, 21, CTX_DEFINED));
         asm.emit(stp(26, 27, 21, CTX_PF as i32));
@@ -1477,7 +1492,8 @@ impl TurboEngine {
             let miss = asm.label();
             asm.emit(eor_reg_shift(true, 9, 0, 0, LSR, 12));
             asm.emit(and_imm(true, 9, 9, (LOOKUP_SIZE - 1) as u64).unwrap());
-            asm.emit(add_reg(true, 9, 28, 9, LSL, 5));
+            asm.emit(ldr_imm(8, 10, 21, CTX_LOOKUP));
+            asm.emit(add_reg(true, 9, 10, 9, LSL, 5));
             asm.emit(ldp(10, 11, 9, 0));
             asm.emit(eor_reg(true, 10, 10, 0));
             let second = asm.label();
@@ -1489,12 +1505,12 @@ impl TurboEngine {
             asm.cbnz_to(true, 10, miss);
             asm.emit(br(11));
             asm.bind(miss);
-            asm.emit(mov_reg(true, 1, 0));
+            asm.emit(mov_reg(true, jit::EXIT_RIP, 0));
             asm.emit(movz(true, 0, EXIT_LOOKUP as u32, 0));
             let exit_rel = exit_at as i32 - asm.words.len() as i32;
             asm.emit(b(exit_rel));
             asm.bind(stop);
-            asm.emit(mov_reg(true, 1, 0));
+            asm.emit(mov_reg(true, jit::EXIT_RIP, 0));
             asm.emit(movz(true, 0, EXIT_KICK as u32, 0));
             let exit_rel = exit_at as i32 - asm.words.len() as i32;
             asm.emit(b(exit_rel));
@@ -1502,7 +1518,8 @@ impl TurboEngine {
             let miss = asm.label();
             asm.emit(eor_reg_shift(true, 9, 0, 0, LSR, 12));
             asm.emit(and_imm(true, 9, 9, (LOOKUP_SIZE - 1) as u64).unwrap());
-            asm.emit(add_reg(true, 9, 28, 9, LSL, 5));
+            asm.emit(ldr_imm(8, 10, 21, CTX_LOOKUP));
+            asm.emit(add_reg(true, 9, 10, 9, LSL, 5));
             asm.emit(ldp(10, 11, 9, 0));
             asm.emit(eor_reg(true, 10, 10, 0));
             let second = asm.label();
@@ -1514,20 +1531,20 @@ impl TurboEngine {
             asm.cbnz_to(true, 10, miss);
             asm.emit(br(11));
             asm.bind(miss);
-            asm.emit(mov_reg(true, 1, 0));
+            asm.emit(mov_reg(true, jit::EXIT_RIP, 0));
             asm.emit(movz(true, 0, EXIT_LOOKUP as u32, 0));
             let exit_rel = exit_at as i32 - asm.words.len() as i32;
             asm.emit(b(exit_rel));
         }
         // slow stub: the lookup table entry of an untranslatable RIP (x0 rip)
         let slow_at = asm.words.len();
-        asm.emit(mov_reg(true, 1, 0));
+        asm.emit(mov_reg(true, jit::EXIT_RIP, 0));
         asm.emit(movz(true, 0, EXIT_SLOW as u32, 0));
         let exit_rel = exit_at as i32 - asm.words.len() as i32;
         asm.emit(b(exit_rel));
         // rdtsc stub: entry of an RDTSC (x0 rip)
         let rdtsc_at = asm.words.len();
-        asm.emit(mov_reg(true, 1, 0));
+        asm.emit(mov_reg(true, jit::EXIT_RIP, 0));
         asm.emit(movz(true, 0, EXIT_RDTSC as u32, 0));
         let exit_rel = exit_at as i32 - asm.words.len() as i32;
         asm.emit(b(exit_rel));

@@ -1651,6 +1651,8 @@ enum MmioRest {
     Load(RegisterView),
     /// A sign-extending load of `size` bytes into `view`.
     Signed(OperandSize, RegisterView),
+    /// A load straight into the pinned register of its destination: nothing is left.
+    Direct,
 }
 
 struct MmioTail {
@@ -1708,6 +1710,74 @@ const T1: u32 = 10;
 const T2: u32 = 11;
 const ADDR: u32 = 12;
 
+/// Pinned guest registers: the host register that holds a guest general register while generated
+/// code runs, by the number of the guest register; 0: the register stays in `LongModeState` (x19)
+/// and templates load and store it there. RAX..RDI are x1..x8, R8 x30, R9 x29, R10 x28, R11 x25;
+/// R12..R15 stay in the state (no host register is free for them while x19..x24 hold the state,
+/// budget, context, TLBs and definedness and x26/x27 PF/AF).
+///
+/// Between the entry and an exit the slots of the pinned registers in `LongModeState` are stale:
+/// the entry trampoline loads the registers, `exit_common` stores them, and every call into Rust
+/// stores them before its arguments are set and loads them right after the call (helpers read and
+/// write the state; x1..x8 and x30 are clobbered by a call). Nothing else may read or write the
+/// slots while generated code runs. None of the registers is a temporary of a template or carries
+/// an argument across an exit.
+#[cfg(not(feature = "turbo-frame-pointer"))]
+pub(crate) const PIN: [u32; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 30, 29, 28, 25, 0, 0, 0, 0];
+/// The diagnostic build of feature `turbo-frame-pointer`: R9 stays in the state, x29 keeps the
+/// frame pointer of the entry trampoline (frame-pointer profilers unwind through generated code).
+#[cfg(feature = "turbo-frame-pointer")]
+pub(crate) const PIN: [u32; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 30, 0, 28, 25, 0, 0, 0, 0];
+/// The register that carries the guest RIP of an exit to `exit_common` (x1 holds guest RAX, see
+/// [`PIN`]; x16, the intra-procedure scratch, is free at every exit).
+pub(crate) const EXIT_RIP: u32 = 16;
+
+fn emit_pins(asm: &mut Asm, gpr: u32, load: bool) {
+    for word in pin_words(gpr, load) {
+        asm.emit(word);
+    }
+}
+
+fn pin(register: Register) -> Option<u32> {
+    match PIN[register as usize] {
+        0 => None,
+        host => Some(host),
+    }
+}
+
+/// The words that store (`load` false) or load the pinned registers at `gpr` of x19: a pair
+/// (`STP/LDP`) for two neighbouring pinned registers within the pair's reach, single words
+/// otherwise.
+pub(crate) fn pin_words(gpr: u32, load: bool) -> Vec<u32> {
+    let mut words = Vec::new();
+    let mut index = 0;
+    while index < 16 {
+        let host = PIN[index];
+        if host == 0 {
+            index += 1;
+            continue;
+        }
+        let offset = gpr + 8 * index as u32;
+        let next = if index + 1 < 16 { PIN[index + 1] } else { 0 };
+        if next != 0 && offset <= 504 {
+            words.push(if load {
+                a64::ldp(host, next, 19, offset as i32)
+            } else {
+                a64::stp(host, next, 19, offset as i32)
+            });
+            index += 2;
+        } else {
+            words.push(if load {
+                a64::ldr_imm(8, host, 19, offset)
+            } else {
+                a64::str_imm(8, host, 19, offset)
+            });
+            index += 1;
+        }
+    }
+    words
+}
+
 fn access_size_bits(size: u32) -> u32 {
     match size {
         1 => 0,
@@ -1747,7 +1817,94 @@ impl<'e> Ctx<'e> {
         self.gpr + 8 * register as u32
     }
 
+    /// The register that holds the 64 bits of `register`: its pinned host register, or `scratch`
+    /// loaded from the state.
+    fn gpr_in(&mut self, register: Register, scratch: u32) -> u32 {
+        match pin(register) {
+            Some(host) => host,
+            None => {
+                let off = self.gpr_off(register);
+                self.asm.emit(a64::ldr_imm(8, scratch, 19, off));
+                scratch
+            }
+        }
+    }
+
+    /// The pinned host register of `view` when a write of the view is a write of the whole
+    /// register: a qword view, or a dword view (the write zero-extends, in Compatibility32 as in
+    /// long mode). The caller writes the zero-extended value into all 64 bits.
+    fn full_dst(&self, view: RegisterView) -> Option<u32> {
+        let host = pin(view.register())?;
+        match view.size() {
+            OperandSize::Qword | OperandSize::Dword => Some(host),
+            _ => None,
+        }
+    }
+
+    /// A register whose low `view.size()` bits are the value of a dword or qword view: the pinned
+    /// register read in place (the bits above a dword are not specified), or `scratch` loaded
+    /// zero-extended. A narrower view is always loaded.
+    fn operand_in(&mut self, view: RegisterView, scratch: u32) -> u32 {
+        if let Some(host) = pin(view.register())
+            && matches!(view.size(), OperandSize::Dword | OperandSize::Qword)
+        {
+            return host;
+        }
+        self.load_reg(scratch, view);
+        scratch
+    }
+
+    /// A register whose low `view.size()` bits are the value of the view, for a store of exactly
+    /// those bytes: a pinned register read in place unless the view is a high byte.
+    fn low_in(&mut self, view: RegisterView, scratch: u32) -> u32 {
+        if let Some(host) = pin(view.register())
+            && view.shift() == 0
+        {
+            return host;
+        }
+        self.load_reg(scratch, view);
+        scratch
+    }
+
+    /// `rd` = the low `from` bytes of `rs` sign-extended to `to` (zero above a dword).
+    fn sign_extend_into(&mut self, rd: u32, rs: u32, from: OperandSize, to: OperandSize) {
+        let bits = size_bytes(from) * 8;
+        let x64 = to == OperandSize::Qword;
+        if bits == 64 {
+            self.asm.emit(a64::mov_reg(true, rd, rs));
+        } else {
+            self.asm.emit(a64::sbfx(x64, rd, rs, 0, bits));
+        }
+    }
+
+    /// ADDR = RSP - `bytes`.
+    fn addr_below_rsp(&mut self, bytes: u32) {
+        let rsp = self.gpr_in(Register::Rsp, ADDR);
+        self.asm.emit(a64::sub_imm(true, ADDR, rsp, bytes, false));
+    }
+
+    /// RSP = ADDR + `delta` (x13 is scratch).
+    fn rsp_from_addr(&mut self, delta: i64) {
+        match pin(Register::Rsp) {
+            Some(host) => self.asm.add_any(host, ADDR, delta, 13),
+            None => {
+                self.asm.add_any(ADDR, ADDR, delta, 13);
+                self.store_gpr64(ADDR, Register::Rsp);
+            }
+        }
+    }
+
     fn load_reg(&mut self, rd: u32, view: RegisterView) {
+        if let Some(host) = pin(view.register()) {
+            let shift = u32::from(view.shift());
+            match view.size() {
+                OperandSize::Qword => self.asm.emit(a64::mov_reg(true, rd, host)),
+                OperandSize::Dword => self.asm.emit(a64::mov_reg(false, rd, host)),
+                OperandSize::Word => self.asm.emit(a64::ubfx(false, rd, host, 0, 16)),
+                OperandSize::Byte => self.asm.emit(a64::ubfx(false, rd, host, shift, 8)),
+            }
+            return;
+        }
         let off = self.gpr_off(view.register()) + u32::from(view.shift() / 8);
         let size = size_bytes(view.size());
         self.asm.emit(a64::ldr_imm(size, rd, 19, off));
@@ -1755,6 +1912,19 @@ impl<'e> Ctx<'e> {
 
     /// Store `rs` into `view`; a dword view stores the zero-extended low half.
     fn store_reg(&mut self, rs: u32, view: RegisterView, zext32: bool) {
+        if let Some(host) = pin(view.register()) {
+            let shift = u32::from(view.shift());
+            match view.size() {
+                OperandSize::Qword => self.asm.emit(a64::mov_reg(true, host, rs)),
+                OperandSize::Dword => {
+                    // Already zero-extended: the whole register; otherwise the 32-bit move extends.
+                    self.asm.emit(a64::mov_reg(zext32, host, rs));
+                }
+                OperandSize::Word => self.asm.emit(a64::bfxil(true, host, rs, 0, 16)),
+                OperandSize::Byte => self.asm.emit(a64::bfi(true, host, rs, shift, 8)),
+            }
+            return;
+        }
         let off = self.gpr_off(view.register()) + u32::from(view.shift() / 8);
         match view.size() {
             OperandSize::Qword => self.asm.emit(a64::str_imm(8, rs, 19, off)),
@@ -1770,11 +1940,19 @@ impl<'e> Ctx<'e> {
     }
 
     fn load_gpr64(&mut self, rd: u32, register: Register) {
+        if let Some(host) = pin(register) {
+            self.asm.emit(a64::mov_reg(true, rd, host));
+            return;
+        }
         let off = self.gpr_off(register);
         self.asm.emit(a64::ldr_imm(8, rd, 19, off));
     }
 
     fn store_gpr64(&mut self, rs: u32, register: Register) {
+        if let Some(host) = pin(register) {
+            self.asm.emit(a64::mov_reg(true, host, rs));
+            return;
+        }
         let off = self.gpr_off(register);
         self.asm.emit(a64::str_imm(8, rs, 19, off));
     }
@@ -1785,6 +1963,12 @@ impl<'e> Ctx<'e> {
 
     /// Effective address of `mem` (+ the GS base when `gs`) into ADDR.
     fn address(&mut self, mem: &MemoryOperand, gs: bool) {
+        self.address_to(ADDR, mem, gs);
+    }
+
+    /// [`Self::address`] into `rd`. A base that is not pinned goes through ADDR and an index
+    /// through x13, so `rd` may be the pinned register of the base or of the index.
+    fn address_to(&mut self, rd: u32, mem: &MemoryOperand, gs: bool) {
         let scale_shift = match mem.scale {
             1 => 0,
             2 => 1,
@@ -1795,47 +1979,52 @@ impl<'e> Ctx<'e> {
             (AddressBase::NextRip, None) => {
                 let value =
                     self.next_rip.wrapping_add_signed(mem.displacement) & mem.address_size.mask();
-                self.mov_imm(ADDR, value);
+                self.mov_imm(rd, value);
             }
             (AddressBase::None, None) => {
                 let value = (mem.displacement as u64) & mem.address_size.mask();
-                self.mov_imm(ADDR, value);
+                self.mov_imm(rd, value);
             }
             (base, index) => {
-                let mut have = false;
+                // The register that holds the sum so far (a pinned base is read in place).
+                let mut have = None;
                 match base {
                     AddressBase::Register(register) => {
-                        self.load_gpr64(ADDR, register);
-                        have = true;
+                        have = Some(self.gpr_in(register, ADDR));
                     }
                     AddressBase::NextRip => {
                         self.mov_imm(ADDR, self.next_rip);
-                        have = true;
+                        have = Some(ADDR);
                     }
                     AddressBase::None => {}
                 }
                 if let Some(index) = index {
-                    self.load_gpr64(13, index);
-                    if have {
-                        self.asm
-                            .emit(a64::add_reg(true, ADDR, ADDR, 13, LSL, scale_shift));
-                    } else {
-                        self.asm.emit(a64::lsl_imm(true, ADDR, 13, scale_shift));
+                    let index = self.gpr_in(index, 13);
+                    match have {
+                        Some(base) => {
+                            self.asm
+                                .emit(a64::add_reg(true, rd, base, index, LSL, scale_shift))
+                        }
+                        None => self.asm.emit(a64::lsl_imm(true, rd, index, scale_shift)),
                     }
-                    have = true;
+                    have = Some(rd);
                 }
-                if !have {
-                    self.asm.emit(a64::movz(true, ADDR, 0, 0));
-                }
-                self.asm.add_any(ADDR, ADDR, mem.displacement, 13);
+                let sum = match have {
+                    Some(sum) => sum,
+                    None => {
+                        self.asm.emit(a64::movz(true, rd, 0, 0));
+                        rd
+                    }
+                };
+                self.asm.add_any(rd, sum, mem.displacement, 13);
                 if mem.address_size == OperandSize::Dword {
-                    self.asm.emit(a64::uxtw(ADDR, ADDR));
+                    self.asm.emit(a64::uxtw(rd, rd));
                 }
             }
         }
         if gs {
             self.asm.emit(a64::ldr_imm(8, 13, 19, self.gs_base));
-            self.asm.emit(a64::add_reg(true, ADDR, ADDR, 13, LSL, 0));
+            self.asm.emit(a64::add_reg(true, rd, rd, 13, LSL, 0));
         }
     }
 
@@ -2015,9 +2204,13 @@ impl<'e> Ctx<'e> {
     /// main line and the end after a device access share it.
     fn load_end(&mut self, rest: MmioRest) {
         match rest {
-            MmioRest::Store => {}
+            MmioRest::Store | MmioRest::Direct => {}
             MmioRest::Load(view) => self.store_reg(T0, view, true),
             MmioRest::Signed(size, view) => {
+                if let Some(host) = self.full_dst(view) {
+                    self.sign_extend_into(host, T0, size, view.size());
+                    return;
+                }
                 match size {
                     OperandSize::Byte => self.asm.emit(a64::sxtb(T0, T0)),
                     OperandSize::Word => self.asm.emit(a64::sxth(T0, T0)),
@@ -2068,7 +2261,9 @@ impl<'e> Ctx<'e> {
                     .emit(a64::and_imm(true, 9, 9, (super::LOOKUP_SIZE - 1) as u64).unwrap());
             }
         }
-        self.asm.emit(a64::add_reg(true, 9, 28, 9, LSL, 5));
+        // The table from the context (no host register holds it).
+        self.asm.emit(a64::ldr_imm(8, 10, 21, super::CTX_LOOKUP));
+        self.asm.emit(a64::add_reg(true, 9, 10, 9, LSL, 5));
         self.asm.emit(a64::ldp(10, 11, 9, 0));
         self.asm.emit(a64::eor_reg(true, 10, 10, 0));
         self.asm.cbnz_to(true, 10, miss);
@@ -2136,9 +2331,20 @@ impl<'e> Ctx<'e> {
 
     // ---- flags -------------------------------------------------------------------------------
 
-    /// Flag-setting ADD/SUB family of `a` (T0) and `b` (T1), result into x26 (and `result`),
-    /// with AF into x27. `narrow`: 8/16-bit operands (values zero-extended).
-    fn arith_flags(&mut self, kind: ArithmeticKind, size: OperandSize, a: u32, b: u32, live: bool) {
+    /// Flag-setting ADD/SUB family of `a` and `b`; with `live` the flags (the result into x26, AF
+    /// into x27) and the result into `out`, without `live` only the result into `out` (nothing
+    /// with `out` none). `out` may be `a` or `b` (written after their last read). 8/16-bit
+    /// operands are zero-extended values; the bits of a dword operand above bit 31 may be
+    /// anything (a pinned register read in place).
+    fn arith_flags(
+        &mut self,
+        kind: ArithmeticKind,
+        size: OperandSize,
+        a: u32,
+        b: u32,
+        live: bool,
+        out: Option<u32>,
+    ) {
         let x64 = size == OperandSize::Qword;
         let asm = &mut self.asm;
         let narrow = matches!(size, OperandSize::Byte | OperandSize::Word);
@@ -2157,7 +2363,9 @@ impl<'e> Ctx<'e> {
         );
         if !live {
             // Result only (x26 is not touched: the flags of this instruction are dead).
-            let r = T2;
+            let Some(r) = out else {
+                return;
+            };
             match kind {
                 ArithmeticKind::Add => asm.emit(a64::add_reg(x64, r, a, b, LSL, 0)),
                 ArithmeticKind::Sub | ArithmeticKind::Cmp => {
@@ -2177,7 +2385,7 @@ impl<'e> Ctx<'e> {
         }
         // Old NZCV for INC/DEC (CF kept).
         if matches!(kind, ArithmeticKind::Inc | ArithmeticKind::Dec) {
-            asm.emit(a64::mrs_nzcv(25));
+            asm.emit(a64::mrs_nzcv(16));
         }
         let (la, lb) = if narrow {
             match kind {
@@ -2218,7 +2426,7 @@ impl<'e> Ctx<'e> {
                 } else {
                     asm.emit(a64::adds_imm(fx, dst, la, 1, false));
                 }
-                asm.emit(a64::rmif(25, 28, 2));
+                asm.emit(a64::rmif(16, 28, 2));
             }
             ArithmeticKind::Dec => {
                 if narrow {
@@ -2226,7 +2434,7 @@ impl<'e> Ctx<'e> {
                 } else {
                     asm.emit(a64::subs_imm(fx, dst, la, 1, false));
                 }
-                asm.emit(a64::rmif(25, 28, 2));
+                asm.emit(a64::rmif(16, 28, 2));
             }
             ArithmeticKind::Adc => {
                 asm.emit(a64::cfinv());
@@ -2255,16 +2463,44 @@ impl<'e> Ctx<'e> {
                 asm.emit(a64::eor_reg(true, 27, 27, 26));
             }
         }
-        // The result in T2 for the write-back.
-        asm.emit(a64::mov_reg(true, T2, 26));
+        // The result for the write-back (after the last read of `a` and `b`).
+        if let Some(out) = out {
+            asm.emit(a64::mov_reg(true, out, 26));
+        }
     }
 
-    /// AND/OR/XOR/TEST of T0, T1 into T2; with `live` the flags (CF = OF = 0, SZP of the result).
-    fn logic(&mut self, kind: LogicKind, size: OperandSize, a: u32, b: u32, live: bool) {
+    /// AND/OR/XOR/TEST of `a` and `b` into `out` (none: flags only); with `live` the flags
+    /// (CF = OF = 0, SZP of the result; ANDS for 32/64-bit AND/TEST). `out` may be `a` or `b`.
+    fn logic(
+        &mut self,
+        kind: LogicKind,
+        size: OperandSize,
+        a: u32,
+        b: u32,
+        live: bool,
+        out: Option<u32>,
+    ) {
         let x64 = size == OperandSize::Qword;
         let asm = &mut self.asm;
-        let r = if live { 26 } else { T2 };
+        let r = if live {
+            26
+        } else {
+            match out {
+                Some(r) => r,
+                None => return,
+            }
+        };
+        let wide = matches!(size, OperandSize::Dword | OperandSize::Qword);
         match kind {
+            LogicKind::And | LogicKind::Test if live && wide => {
+                // ANDS: N and Z of the result, C = V = 0.
+                asm.emit(a64::ands_reg(x64, 26, a, b));
+                asm.emit(a64::cfinv());
+                if let Some(out) = out {
+                    asm.emit(a64::mov_reg(true, out, 26));
+                }
+                return;
+            }
             LogicKind::And | LogicKind::Test => asm.emit(a64::and_reg(x64, r, a, b)),
             LogicKind::Or => asm.emit(a64::orr_reg(x64, r, a, b)),
             LogicKind::Xor => asm.emit(a64::eor_reg(x64, r, a, b)),
@@ -2277,8 +2513,8 @@ impl<'e> Ctx<'e> {
                 } {
                     asm.emit(a64::and_imm(false, r, r, mask).unwrap());
                 }
-                if live {
-                    asm.emit(a64::mov_reg(true, T2, 26));
+                if live && let Some(out) = out {
+                    asm.emit(a64::mov_reg(true, out, 26));
                 }
                 return;
             }
@@ -2296,7 +2532,9 @@ impl<'e> Ctx<'e> {
                 _ => asm.emit(a64::tst_reg(x64, 26, 26)),
             }
             asm.emit(a64::cfinv());
-            asm.emit(a64::mov_reg(true, T2, 26));
+            if let Some(out) = out {
+                asm.emit(a64::mov_reg(true, out, 26));
+            }
         }
     }
 
@@ -2600,10 +2838,39 @@ impl<'e> Ctx<'e> {
         let not = kind == AluKind::Logic(LogicKind::Not);
         match dst {
             Operand::Register(view) => {
+                // A pinned destination of a full write takes the result itself.
+                let out = if writes { self.full_dst(view) } else { None };
+                let mut b = T1;
                 if !not {
                     match src {
-                        Operand::Register(view) => self.load_reg(T1, view),
-                        Operand::Immediate(value) => self.mov_imm(T1, value & size.mask()),
+                        Operand::Register(view) => b = self.operand_in(view, T1),
+                        Operand::Immediate(value) => {
+                            let value = value & size.mask();
+                            // ADD/SUB of a small constant with dead flags: one instruction.
+                            let add = match kind {
+                                AluKind::Arith(ArithmeticKind::Add) => Some(true),
+                                AluKind::Arith(ArithmeticKind::Sub) => Some(false),
+                                _ => None,
+                            };
+                            let negated = value.wrapping_neg() & size.mask();
+                            if let (Some(host), Some(add), false) = (out, add, live)
+                                && (value < 4096 || negated < 4096)
+                            {
+                                let x64 = size == OperandSize::Qword;
+                                let (add, imm) = if value < 4096 {
+                                    (add, value as u32)
+                                } else {
+                                    (!add, negated as u32)
+                                };
+                                self.asm.emit(if add {
+                                    a64::add_imm(x64, host, host, imm, false)
+                                } else {
+                                    a64::sub_imm(x64, host, host, imm, false)
+                                });
+                                return true;
+                            }
+                            self.mov_imm(T1, value);
+                        }
                         Operand::Memory(mem) => {
                             if !mem_ok(&mem) {
                                 return false;
@@ -2613,10 +2880,12 @@ impl<'e> Ctx<'e> {
                         }
                     }
                 }
-                self.load_reg(T0, view);
-                self.compute(kind, size, live && !not);
-                if writes {
+                let a = self.operand_in(view, T0);
+                if writes && out.is_none() {
+                    self.compute(kind, size, a, b, live && !not, Some(T2));
                     self.store_reg(T2, view, size == OperandSize::Dword);
+                } else {
+                    self.compute(kind, size, a, b, live && !not, out);
                 }
                 true
             }
@@ -2649,25 +2918,26 @@ impl<'e> Ctx<'e> {
                     self.address(&mem, gs);
                     self.load_mem(bytes, T0, &[]);
                 }
+                let mut b = T1;
                 if !not {
                     match src {
-                        Operand::Register(view) => self.load_reg(T1, view),
+                        Operand::Register(view) => b = self.operand_in(view, T1),
                         Operand::Immediate(value) => self.mov_imm(T1, value & size.mask()),
                         Operand::Memory(_) => return false,
                     }
                 }
                 if writes {
-                    self.compute(kind, size, false);
+                    self.compute(kind, size, T0, b, false, Some(T2));
                     if atomic {
                         self.asm.emit(a64::str_imm(bytes, T2, ADDR, 0));
                     } else {
                         self.store_mem(bytes, T2, &[T0, T1]);
                     }
                     if live && !not {
-                        self.compute(kind, size, true);
+                        self.compute(kind, size, T0, b, true, None);
                     }
                 } else if live {
-                    self.compute(kind, size, true);
+                    self.compute(kind, size, T0, b, true, None);
                 }
                 true
             }
@@ -2675,10 +2945,19 @@ impl<'e> Ctx<'e> {
         }
     }
 
-    fn compute(&mut self, kind: AluKind, size: OperandSize, live: bool) {
+    /// `kind` of `a` and `b`: the result into `out` (none: flags only), the flags with `live`.
+    fn compute(
+        &mut self,
+        kind: AluKind,
+        size: OperandSize,
+        a: u32,
+        b: u32,
+        live: bool,
+        out: Option<u32>,
+    ) {
         match kind {
-            AluKind::Arith(kind) => self.arith_flags(kind, size, T0, T1, live),
-            AluKind::Logic(kind) => self.logic(kind, size, T0, T1, live),
+            AluKind::Arith(kind) => self.arith_flags(kind, size, a, b, live, out),
+            AluKind::Logic(kind) => self.logic(kind, size, a, b, live, out),
         }
     }
 
@@ -2713,20 +2992,20 @@ impl<'e> Ctx<'e> {
         if let Some((opcode, operand)) = direct {
             self.asm.emit(lse_al_word(opcode, bytes, operand, T0, ADDR));
             if live {
-                self.compute(kind, size, true);
+                self.compute(kind, size, T0, T1, true, None);
             }
             return;
         }
         let retry = self.asm.label();
         self.asm.bind(retry);
         self.asm.emit(a64::ldr_imm(bytes, T0, ADDR, 0));
-        self.compute(kind, size, false);
+        self.compute(kind, size, T0, T1, false, Some(T2));
         self.asm.emit(a64::mov_reg(true, 14, T0));
         self.asm.emit(casal_word(bytes, 14, T2, ADDR));
         self.asm.emit(a64::eor_reg(true, 15, 14, T0));
         self.asm.cbnz_to(true, 15, retry);
         if live && kind != AluKind::Logic(LogicKind::Not) {
-            self.compute(kind, size, true);
+            self.compute(kind, size, T0, T1, true, None);
         }
     }
 
@@ -2736,6 +3015,15 @@ impl<'e> Ctx<'e> {
             return false;
         }
         self.address(&mem, gs);
+        if let Some(host) = self.full_dst(dst) {
+            if signed {
+                self.load_mem(size_bytes(mem.size), T0, &[]);
+                self.sign_extend_into(host, T0, mem.size, dst.size());
+            } else {
+                self.load_mem(size_bytes(mem.size), host, &[]);
+            }
+            return true;
+        }
         self.load_mem(size_bytes(mem.size), T0, &[]);
         if signed {
             match mem.size {
@@ -2756,13 +3044,16 @@ impl<'e> Ctx<'e> {
         if !mem_ok(&mem) {
             return false;
         }
-        match value {
-            Operand::Register(view) => self.load_reg(T0, view),
-            Operand::Immediate(value) => self.mov_imm(T0, value & mem.size.mask()),
+        let value = match value {
+            Operand::Register(view) => self.low_in(view, T0),
+            Operand::Immediate(value) => {
+                self.mov_imm(T0, value & mem.size.mask());
+                T0
+            }
             Operand::Memory(_) => return false,
-        }
+        };
         self.address(&mem, gs);
-        self.store_mem(size_bytes(mem.size), T0, &[]);
+        self.store_mem(size_bytes(mem.size), value, &[]);
         true
     }
 
@@ -3223,7 +3514,7 @@ impl<'e> Ctx<'e> {
                         asm.emit(a64::ubfx(x64, 13, T0, c - 1, 1));
                     }
                     if c != 1 {
-                        asm.emit(a64::mrs_nzcv(25));
+                        asm.emit(a64::mrs_nzcv(17));
                     }
                     asm.emit(a64::tst_reg(x64, 26, 26));
                     asm.emit(a64::eor_imm(false, 14, 13, 1).unwrap());
@@ -3240,7 +3531,7 @@ impl<'e> Ctx<'e> {
                         asm.emit(a64::rmif(14, 0, 3));
                     } else {
                         asm.emit(a64::rmif(14, 63, 2));
-                        asm.emit(a64::rmif(25, 28, 1));
+                        asm.emit(a64::rmif(17, 28, 1));
                     }
                     asm.emit(a64::mov_reg(true, T2, 26));
                 }
@@ -3287,7 +3578,7 @@ impl<'e> Ctx<'e> {
                         }
                     }
                     if c != 1 {
-                        asm.emit(a64::mrs_nzcv(25));
+                        asm.emit(a64::mrs_nzcv(17));
                     }
                     asm.emit(a64::lsl_imm(false, 14, 26, 32 - width));
                     asm.emit(a64::tst_reg(false, 14, 14));
@@ -3305,7 +3596,7 @@ impl<'e> Ctx<'e> {
                         asm.emit(a64::rmif(14, 0, 3));
                     } else {
                         asm.emit(a64::rmif(14, 63, 2));
-                        asm.emit(a64::rmif(25, 28, 1));
+                        asm.emit(a64::rmif(17, 28, 1));
                     }
                     asm.emit(a64::mov_reg(true, T2, 26));
                 }
@@ -3331,25 +3622,27 @@ impl<'e> Ctx<'e> {
                 }
                 if matches!(kind, ShiftKind::Rol | ShiftKind::Ror) {
                     let live = live_after & (F_CF | F_OF) != 0;
-                    self.load_reg(T0, view);
+                    let out = self.full_dst(view);
+                    let source = self.operand_in(view, T0);
+                    let target = out.unwrap_or(T2);
                     let asm = &mut self.asm;
                     let rotate = if kind == ShiftKind::Rol { width - c } else { c };
-                    asm.emit(a64::ror_imm(x64, T2, T0, rotate));
+                    asm.emit(a64::ror_imm(x64, target, source, rotate));
                     if live {
                         // CF: ROL the low bit of the result, ROR its high bit.
                         if kind == ShiftKind::Rol {
-                            asm.emit(a64::and_imm(false, 13, T2, 1).unwrap());
+                            asm.emit(a64::and_imm(false, 13, target, 1).unwrap());
                         } else {
-                            asm.emit(a64::lsr_imm(x64, 13, T2, width - 1));
+                            asm.emit(a64::lsr_imm(x64, 13, target, width - 1));
                         }
                         asm.emit(a64::eor_imm(false, 14, 13, 1).unwrap());
                         if c == 1 {
                             if kind == ShiftKind::Rol {
-                                asm.emit(a64::lsr_imm(x64, 15, T2, width - 1));
+                                asm.emit(a64::lsr_imm(x64, 15, target, width - 1));
                                 asm.emit(a64::eor_reg(false, 15, 15, 13));
                             } else {
-                                asm.emit(a64::lsr_imm(x64, 15, T2, width - 1));
-                                asm.emit(a64::ubfx(x64, 16, T2, width - 2, 1));
+                                asm.emit(a64::lsr_imm(x64, 15, target, width - 1));
+                                asm.emit(a64::ubfx(x64, 16, target, width - 2, 1));
                                 asm.emit(a64::eor_reg(false, 15, 15, 16));
                             }
                             asm.emit(a64::orr_reg_shift(false, 14, 15, 14, LSL, 1));
@@ -3358,26 +3651,30 @@ impl<'e> Ctx<'e> {
                             asm.emit(a64::rmif(14, 63, 2));
                         }
                     }
-                    self.store_reg(T2, view, size == OperandSize::Dword);
+                    if out.is_none() {
+                        self.store_reg(T2, view, size == OperandSize::Dword);
+                    }
                     return true;
                 }
                 let live = live_after & (F_CF | F_PF | F_ZF | F_SF | F_OF) != 0;
-                self.load_reg(T0, view);
+                let out = self.full_dst(view);
+                let source = self.operand_in(view, T0);
+                let target = out.unwrap_or(T2);
                 let asm = &mut self.asm;
-                let r = if live { 26 } else { T2 };
+                let r = if live { 26 } else { target };
                 match kind {
-                    ShiftKind::Shl => asm.emit(a64::lsl_imm(x64, r, T0, c)),
-                    ShiftKind::Shr => asm.emit(a64::lsr_imm(x64, r, T0, c)),
-                    _ => asm.emit(a64::asr_imm(x64, r, T0, c)),
+                    ShiftKind::Shl => asm.emit(a64::lsl_imm(x64, r, source, c)),
+                    ShiftKind::Shr => asm.emit(a64::lsr_imm(x64, r, source, c)),
+                    _ => asm.emit(a64::asr_imm(x64, r, source, c)),
                 }
                 if live {
                     // CF: the last bit out.
                     match kind {
-                        ShiftKind::Shl => asm.emit(a64::ubfx(x64, 13, T0, width - c, 1)),
-                        _ => asm.emit(a64::ubfx(x64, 13, T0, c - 1, 1)),
+                        ShiftKind::Shl => asm.emit(a64::ubfx(x64, 13, source, width - c, 1)),
+                        _ => asm.emit(a64::ubfx(x64, 13, source, c - 1, 1)),
                     }
                     if c != 1 {
-                        asm.emit(a64::mrs_nzcv(25));
+                        asm.emit(a64::mrs_nzcv(17));
                     }
                     asm.emit(a64::tst_reg(x64, 26, 26));
                     // C (ARM sense) = !CF: bit 1 of x14.
@@ -3390,18 +3687,20 @@ impl<'e> Ctx<'e> {
                                 asm.emit(a64::lsr_imm(x64, 15, 26, width - 1));
                                 asm.emit(a64::eor_reg(false, 15, 15, 13));
                             }
-                            ShiftKind::Shr => asm.emit(a64::lsr_imm(x64, 15, T0, width - 1)),
+                            ShiftKind::Shr => asm.emit(a64::lsr_imm(x64, 15, source, width - 1)),
                             _ => asm.emit(a64::movz(false, 15, 0, 0)),
                         }
                         asm.emit(a64::orr_reg_shift(false, 14, 15, 14, LSL, 1));
                         asm.emit(a64::rmif(14, 0, 3));
                     } else {
                         asm.emit(a64::rmif(14, 63, 2));
-                        asm.emit(a64::rmif(25, 28, 1));
+                        asm.emit(a64::rmif(17, 28, 1));
                     }
-                    asm.emit(a64::mov_reg(true, T2, 26));
+                    asm.emit(a64::mov_reg(true, target, 26));
                 }
-                self.store_reg(T2, view, size == OperandSize::Dword);
+                if out.is_none() {
+                    self.store_reg(T2, view, size == OperandSize::Dword);
+                }
                 true
             }
             Operation::Shift {
@@ -3456,7 +3755,7 @@ impl<'e> Ctx<'e> {
                 let asm = &mut self.asm;
                 asm.emit(a64::and_imm(false, 13, 13, u64::from(width - 1)).unwrap());
                 asm.cbz_to(false, 13, zero);
-                asm.emit(a64::mrs_nzcv(25));
+                asm.emit(a64::mrs_nzcv(17));
                 match kind {
                     ShiftKind::Shl => {
                         asm.emit(a64::lslv(x64, 26, T0, 13));
@@ -3485,7 +3784,7 @@ impl<'e> Ctx<'e> {
                     ShiftKind::Shr => asm.emit(a64::lsr_imm(x64, 16, T0, width - 1)),
                     _ => asm.emit(a64::movz(false, 16, 0, 0)),
                 }
-                asm.emit(a64::ubfx(false, 17, 25, 28, 1));
+                asm.emit(a64::ubfx(false, 17, 17, 28, 1));
                 asm.emit(a64::subs_imm(false, XZR, 13, 1, false));
                 asm.emit(a64::csel(false, 16, 16, 17, Cond::Eq));
                 // Definedness: a count of 1 defines OF, a larger one makes it undefined; AF is
@@ -3631,7 +3930,7 @@ impl<'e> Ctx<'e> {
         // count - width >= 0: the general step.
         asm.emit(a64::sub_imm(false, 14, 13, width, false));
         asm.tbz_to(14, 31, exit);
-        asm.emit(a64::mrs_nzcv(25));
+        asm.emit(a64::mrs_nzcv(17));
         // The result into x26 (masked to the width), the last bit out into x15.
         match kind {
             ShiftKind::Shl => {
@@ -3665,7 +3964,7 @@ impl<'e> Ctx<'e> {
             ShiftKind::Shr => asm.emit(a64::ubfx(false, 16, T0, width - 1, 1)),
             _ => asm.emit(a64::movz(false, 16, 0, 0)),
         }
-        asm.emit(a64::ubfx(false, 17, 25, 28, 1));
+        asm.emit(a64::ubfx(false, 17, 17, 28, 1));
         asm.emit(a64::subs_imm(false, XZR, 13, 1, false));
         asm.emit(a64::csel(false, 16, 16, 17, Cond::Eq));
         // Definedness: SF ZF PF CF, OF only for a count of 1; AF undefined either way.
@@ -3695,24 +3994,39 @@ impl<'e> Ctx<'e> {
         match insn.operation {
             Operation::Mov { dst, src } => {
                 match (dst, src) {
-                    (Operand::Register(d), Operand::Register(s)) => {
-                        self.load_reg(T0, s);
-                        self.store_reg(T0, d, true);
-                    }
-                    (Operand::Register(d), Operand::Immediate(value)) => {
-                        self.mov_imm(T0, value & d.size().mask());
-                        self.store_reg(T0, d, true);
-                    }
+                    (Operand::Register(d), Operand::Register(s)) => match self.full_dst(d) {
+                        // The read zero-extends into the whole destination.
+                        Some(host) => self.load_reg(host, s),
+                        None => {
+                            self.load_reg(T0, s);
+                            self.store_reg(T0, d, true);
+                        }
+                    },
+                    (Operand::Register(d), Operand::Immediate(value)) => match self.full_dst(d) {
+                        Some(host) => self.mov_imm(host, value & d.size().mask()),
+                        None => {
+                            self.mov_imm(T0, value & d.size().mask());
+                            self.store_reg(T0, d, true);
+                        }
+                    },
                     (Operand::Register(d), Operand::Memory(mem)) => {
                         self.segmented_address(&mem, mem.segment);
-                        let end = MmioRest::Load(d);
-                        self.load_mem_with(size_bytes(mem.size), T0, &[], Some(end));
-                        self.load_end(end);
+                        match self.full_dst(d) {
+                            Some(host) => {
+                                let end = Some(MmioRest::Direct);
+                                self.load_mem_with(size_bytes(mem.size), host, &[], end);
+                            }
+                            None => {
+                                let end = MmioRest::Load(d);
+                                self.load_mem_with(size_bytes(mem.size), T0, &[], Some(end));
+                                self.load_end(end);
+                            }
+                        }
                     }
                     (Operand::Memory(mem), Operand::Register(s)) => {
-                        self.load_reg(T0, s);
+                        let value = self.low_in(s, T0);
                         self.address(&mem, false);
-                        self.store_mem_with(size_bytes(mem.size), T0, &[], true);
+                        self.store_mem_with(size_bytes(mem.size), value, &[], true);
                     }
                     (Operand::Memory(mem), Operand::Immediate(value)) => {
                         self.mov_imm(T0, value & mem.size.mask());
@@ -3725,10 +4039,13 @@ impl<'e> Ctx<'e> {
             }
             Operation::MovImmediate { dst, value } => {
                 match dst {
-                    Operand::Register(d) => {
-                        self.mov_imm(T0, value & d.size().mask());
-                        self.store_reg(T0, d, true);
-                    }
+                    Operand::Register(d) => match self.full_dst(d) {
+                        Some(host) => self.mov_imm(host, value & d.size().mask()),
+                        None => {
+                            self.mov_imm(T0, value & d.size().mask());
+                            self.store_reg(T0, d, true);
+                        }
+                    },
                     Operand::Memory(mem) => {
                         self.mov_imm(T0, value & mem.size.mask());
                         self.address(&mem, false);
@@ -3739,6 +4056,26 @@ impl<'e> Ctx<'e> {
                 true
             }
             Operation::Extend { dst, src, signed } => {
+                if let Some(host) = self.full_dst(dst) {
+                    match src {
+                        Operand::Register(view) => {
+                            if signed {
+                                let source = self.low_in(view, T0);
+                                self.sign_extend_into(host, source, view.size(), dst.size());
+                            } else {
+                                self.load_reg(host, view);
+                            }
+                            return true;
+                        }
+                        Operand::Memory(mem) if !signed => {
+                            self.address(&mem, false);
+                            let end = Some(MmioRest::Direct);
+                            self.load_mem_with(size_bytes(mem.size), host, &[], end);
+                            return true;
+                        }
+                        _ => {}
+                    }
+                }
                 let end = |source_size| {
                     if signed {
                         MmioRest::Signed(source_size, dst)
@@ -3763,23 +4100,45 @@ impl<'e> Ctx<'e> {
                 true
             }
             Operation::Lea { dst, src } => {
-                self.address(&src, false);
-                self.store_reg(ADDR, dst, src.address_size == OperandSize::Dword);
+                match self.full_dst(dst) {
+                    Some(host) => {
+                        self.address_to(host, &src, false);
+                        if dst.size() == OperandSize::Dword
+                            && src.address_size != OperandSize::Dword
+                        {
+                            self.asm.emit(a64::uxtw(host, host));
+                        }
+                    }
+                    None => {
+                        self.address(&src, false);
+                        self.store_reg(ADDR, dst, src.address_size == OperandSize::Dword);
+                    }
+                }
                 true
             }
             Operation::Imul { dst, src } => {
                 let live = live_after & (F_CF | F_OF) != 0;
-                self.source_value(src, T1, size, &[]);
-                self.load_reg(T0, dst);
+                let b = match src {
+                    Operand::Register(view) => self.operand_in(view, T1),
+                    other => {
+                        self.source_value(other, T1, size, &[]);
+                        T1
+                    }
+                };
+                let a = self.operand_in(dst, T0);
+                if let (Some(host), false, OperandSize::Qword) = (self.full_dst(dst), live, size) {
+                    self.asm.emit(a64::mul(true, host, a, b));
+                    return true;
+                }
                 let asm = &mut self.asm;
                 if size == OperandSize::Qword {
-                    asm.emit(a64::mul(true, T2, T0, T1));
+                    asm.emit(a64::mul(true, T2, a, b));
                     if live {
-                        asm.emit(a64::smulh(13, T0, T1));
+                        asm.emit(a64::smulh(13, a, b));
                         asm.emit(a64::eor_reg_shift(true, 13, 13, T2, a64::ASR, 63));
                     }
                 } else {
-                    asm.emit(a64::smull(T2, T0, T1));
+                    asm.emit(a64::smull(T2, a, b));
                     if live {
                         asm.emit(a64::sxtw(13, T2));
                         asm.emit(a64::eor_reg(true, 13, 13, T2));
@@ -3801,18 +4160,25 @@ impl<'e> Ctx<'e> {
                 let bytes = size_bytes(size);
                 if push {
                     let view = RegisterView::low(register, size);
-                    self.load_reg(T0, view);
-                    self.load_gpr64(ADDR, Register::Rsp);
-                    self.asm.emit(a64::sub_imm(true, ADDR, ADDR, bytes, false));
-                    self.store_mem(bytes, T0, &[]);
+                    let value = self.low_in(view, T0);
+                    self.addr_below_rsp(bytes);
+                    self.store_mem(bytes, value, &[]);
                     self.store_gpr64(ADDR, Register::Rsp);
                 } else {
                     self.load_gpr64(ADDR, Register::Rsp);
-                    self.load_mem(bytes, T0, &[]);
-                    self.asm.emit(a64::add_imm(true, ADDR, ADDR, bytes, false));
-                    self.store_gpr64(ADDR, Register::Rsp);
                     let view = RegisterView::low(register, size);
-                    self.store_reg(T0, view, true);
+                    match self.full_dst(view) {
+                        // POP RSP writes the loaded value after the increment: the general way.
+                        Some(host) if register != Register::Rsp => {
+                            self.load_mem(bytes, host, &[]);
+                            self.rsp_from_addr(i64::from(bytes));
+                        }
+                        _ => {
+                            self.load_mem(bytes, T0, &[]);
+                            self.rsp_from_addr(i64::from(bytes));
+                            self.store_reg(T0, view, true);
+                        }
+                    }
                 }
                 true
             }
@@ -3841,6 +4207,18 @@ impl<'e> Ctx<'e> {
             } => {
                 // The source is read whatever the condition.
                 let size = dst.size();
+                if let (Some(host), Some(cond)) = (self.full_dst(dst), arm_cond(condition)) {
+                    let source = match src {
+                        Operand::Register(view) => self.operand_in(view, T1),
+                        other => {
+                            self.source_value(other, T1, size, &[]);
+                            T1
+                        }
+                    };
+                    let x64 = size == OperandSize::Qword;
+                    self.asm.emit(a64::csel(x64, host, source, host, cond));
+                    return true;
+                }
                 self.source_value(src, T1, size, &[]);
                 self.load_reg(T0, dst);
                 match arm_cond(condition) {
@@ -3854,10 +4232,10 @@ impl<'e> Ctx<'e> {
                             Cond::Eq
                         };
                         self.asm.emit(a64::and_imm(false, 13, 13, 1).unwrap());
-                        self.asm.emit(a64::mrs_nzcv(25));
+                        self.asm.emit(a64::mrs_nzcv(14));
                         self.asm.emit(a64::tst_reg(false, 13, 13));
                         self.asm.emit(a64::csel(true, T2, T0, T1, keep));
-                        self.asm.emit(a64::msr_nzcv(25));
+                        self.asm.emit(a64::msr_nzcv(14));
                     }
                 }
                 self.store_reg(T2, dst, size != OperandSize::Dword);
@@ -3872,14 +4250,18 @@ impl<'e> Ctx<'e> {
                 let rest = (self.len - self.k - 1) as u32;
                 let here = (self.len - self.k) as u32;
                 let asm = &mut self.asm;
-                asm.emit(a64::mrs_nzcv(25));
+                asm.emit(a64::mrs_nzcv(16));
+                asm.emit(a64::str_imm(8, 16, 21, super::CTX_NZCV));
+                emit_pins(asm, self.gpr, false);
                 asm.emit(a64::mov_reg(true, 0, 21));
                 asm.emit(a64::mov_reg(true, 1, 19));
                 asm.mov_imm64(2, self.rip);
                 asm.emit(a64::add_imm(true, 3, 20, here, false));
                 asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_RDTSC_HELPER));
                 asm.emit(a64::blr(16));
-                asm.emit(a64::msr_nzcv(25));
+                emit_pins(asm, self.gpr, true);
+                asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
+                asm.emit(a64::msr_nzcv(16));
                 let negative = asm.label();
                 asm.tbnz_to(0, 63, negative);
                 asm.emit(a64::sub_imm(true, 20, 0, rest, false));
@@ -3931,14 +4313,18 @@ impl<'e> Ctx<'e> {
                 asm.emit(a64::ldr_imm(1, T2, 16, 0));
                 asm.emit(a64::eor_reg(false, T2, T2, T0));
                 asm.cbz_to(false, T2, done);
-                asm.emit(a64::mrs_nzcv(25));
+                asm.emit(a64::mrs_nzcv(16));
+                asm.emit(a64::str_imm(8, 16, 21, super::CTX_NZCV));
+                emit_pins(asm, self.gpr, false);
                 asm.emit(a64::mov_reg(true, 0, 21));
                 asm.emit(a64::mov_reg(true, 1, 19));
                 asm.emit(a64::mov_reg(true, 2, T0));
                 asm.emit(a64::add_imm(true, 3, 20, here, false));
                 asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_CR8_HELPER));
                 asm.emit(a64::blr(16));
-                asm.emit(a64::msr_nzcv(25));
+                emit_pins(asm, self.gpr, true);
+                asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
+                asm.emit(a64::msr_nzcv(16));
                 asm.cbnz_to(true, 0, boundary);
                 asm.bind(done);
                 true
@@ -3951,7 +4337,9 @@ impl<'e> Ctx<'e> {
                     .push((partial, self.rip, self.k, self.defined));
                 let done = self.asm.label();
                 let asm = &mut self.asm;
-                asm.emit(a64::mrs_nzcv(25));
+                asm.emit(a64::mrs_nzcv(16));
+                asm.emit(a64::str_imm(8, 16, 21, super::CTX_NZCV));
+                emit_pins(asm, self.gpr, false);
                 asm.emit(a64::mov_reg(true, 0, 21));
                 asm.emit(a64::mov_reg(true, 1, 19));
                 asm.mov_imm64(2, size.bytes() as u64 | if movs { 0x10 } else { 0 });
@@ -3959,7 +4347,9 @@ impl<'e> Ctx<'e> {
                 asm.mov_imm64(4, self.rip);
                 asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_REP_HELPER));
                 asm.emit(a64::blr(16));
-                asm.emit(a64::msr_nzcv(25));
+                emit_pins(asm, self.gpr, true);
+                asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
+                asm.emit(a64::msr_nzcv(16));
                 asm.cbz_to(true, 0, done);
                 asm.tbnz_to(0, 1, partial);
                 let leave = asm.label();
@@ -3981,7 +4371,9 @@ impl<'e> Ctx<'e> {
                     .push((partial, self.rip, self.k, Defined::IDENTITY));
                 let no_compare = self.asm.label();
                 let asm = &mut self.asm;
-                asm.emit(a64::mrs_nzcv(25));
+                asm.emit(a64::mrs_nzcv(16));
+                asm.emit(a64::str_imm(8, 16, 21, super::CTX_NZCV));
+                emit_pins(asm, self.gpr, false);
                 asm.emit(a64::mov_reg(true, 0, 21));
                 asm.emit(a64::mov_reg(true, 1, 19));
                 asm.mov_imm64(2, size.bytes() as u64);
@@ -3989,7 +4381,9 @@ impl<'e> Ctx<'e> {
                 asm.mov_imm64(4, self.rip);
                 asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_CMPS_HELPER));
                 asm.emit(a64::blr(16));
-                asm.emit(a64::msr_nzcv(25));
+                emit_pins(asm, self.gpr, true);
+                asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
+                asm.emit(a64::msr_nzcv(16));
                 asm.tbnz_to(0, 0, exit);
                 asm.emit(a64::mov_reg(true, 17, 0));
                 asm.tbz_to(17, 2, no_compare);
@@ -3998,7 +4392,7 @@ impl<'e> Ctx<'e> {
                 // made them so; a retired one gets the static effects of the decode).
                 asm.emit(a64::ldr_imm(8, T0, 21, super::CTX_CMP_A));
                 asm.emit(a64::ldr_imm(8, T1, 21, super::CTX_CMP_B));
-                self.arith_flags(ArithmeticKind::Cmp, size, T0, T1, true);
+                self.arith_flags(ArithmeticKind::Cmp, size, T0, T1, true, Some(T2));
                 let asm = &mut self.asm;
                 asm.mov_imm32(T2, od_isa::ARITHMETIC_FLAGS as u32);
                 asm.emit(a64::orr_reg(true, 24, 24, T2));
@@ -4008,10 +4402,17 @@ impl<'e> Ctx<'e> {
             }
             Operation::Leave => {
                 self.load_gpr64(ADDR, Register::Rbp);
-                self.load_mem(8, T0, &[]);
-                self.asm.emit(a64::add_imm(true, ADDR, ADDR, 8, false));
-                self.store_gpr64(ADDR, Register::Rsp);
-                self.store_gpr64(T0, Register::Rbp);
+                match pin(Register::Rbp) {
+                    Some(host) => {
+                        self.load_mem(8, host, &[]);
+                        self.rsp_from_addr(8);
+                    }
+                    None => {
+                        self.load_mem(8, T0, &[]);
+                        self.rsp_from_addr(8);
+                        self.store_gpr64(T0, Register::Rbp);
+                    }
+                }
                 true
             }
             Operation::AddGsLoad { dst, src } => self.alu(
@@ -4328,7 +4729,9 @@ impl<'e> Ctx<'e> {
                 self.source_value(divisor, T1, size, &[]);
                 let exit = self.exit_before();
                 let asm = &mut self.asm;
-                asm.emit(a64::mrs_nzcv(25));
+                asm.emit(a64::mrs_nzcv(16));
+                asm.emit(a64::str_imm(8, 16, 21, super::CTX_NZCV));
+                emit_pins(asm, self.gpr, false);
                 asm.emit(a64::mov_reg(true, 0, 19));
                 asm.emit(a64::mov_reg(true, 1, T1));
                 asm.mov_imm64(
@@ -4337,7 +4740,9 @@ impl<'e> Ctx<'e> {
                 );
                 asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_DIV_HELPER));
                 asm.emit(a64::blr(16));
-                asm.emit(a64::msr_nzcv(25));
+                emit_pins(asm, self.gpr, true);
+                asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
+                asm.emit(a64::msr_nzcv(16));
                 asm.cbnz_to(true, 0, exit);
                 true
             }
@@ -4351,6 +4756,7 @@ impl<'e> Ctx<'e> {
                     T0,
                     T1,
                     live_after != 0,
+                    Some(T2),
                 );
                 self.store_reg(T2, dst, false);
                 true
@@ -4360,7 +4766,7 @@ impl<'e> Ctx<'e> {
                 self.load_mem(size_bytes(dst.size), T0, &[]);
                 self.load_reg(T1, src);
                 if live_after != 0 {
-                    self.arith_flags(ArithmeticKind::Cmp, dst.size, T0, T1, true);
+                    self.arith_flags(ArithmeticKind::Cmp, dst.size, T0, T1, true, Some(T2));
                 }
                 true
             }
@@ -4391,10 +4797,13 @@ impl<'e> Ctx<'e> {
                 // N = 0, C = 1 (CF = 0), V = 0; Z from the tst above.
                 asm.emit(a64::movz(false, 14, 2, 0));
                 asm.emit(a64::rmif(14, 0, 0b1011));
-                let off = self.gpr_off(dst.register());
                 match dst.size() {
-                    OperandSize::Word => self.asm.emit(a64::str_imm(2, T2, 19, off)),
-                    _ => self.asm.emit(a64::str_imm(8, T2, 19, off)),
+                    OperandSize::Word => self.store_reg(
+                        T2,
+                        RegisterView::low(dst.register(), OperandSize::Word),
+                        true,
+                    ),
+                    _ => self.store_gpr64(T2, dst.register()),
                 }
                 true
             }
@@ -4424,44 +4833,37 @@ impl<'e> Ctx<'e> {
                 asm.emit(a64::orr_reg_shift(true, T0, T0, 16, LSL, 2));
                 asm.emit(a64::and_imm(false, 16, 27, 0x10).unwrap());
                 asm.emit(a64::orr_reg(true, T0, T0, 16));
-                self.load_gpr64(ADDR, Register::Rsp);
-                self.asm.emit(a64::sub_imm(true, ADDR, ADDR, 8, false));
+                self.addr_below_rsp(8);
                 self.store_mem(8, T0, &[]);
                 self.store_gpr64(ADDR, Register::Rsp);
                 true
             }
             Operation::PushImmediate { value } => {
                 self.mov_imm(T0, value);
-                self.load_gpr64(ADDR, Register::Rsp);
-                self.asm.emit(a64::sub_imm(true, ADDR, ADDR, 8, false));
+                self.addr_below_rsp(8);
                 self.store_mem(8, T0, &[]);
                 self.store_gpr64(ADDR, Register::Rsp);
                 true
             }
             Operation::SignExtendAccumulator { double_width } => {
-                let asm = &mut self.asm;
-                let rax = self.gpr + 8 * Register::Rax as u32;
-                let rdx = self.gpr + 8 * Register::Rdx as u32;
+                self.load_gpr64(T0, Register::Rax);
                 match (size, double_width) {
                     (OperandSize::Qword, true) => {
-                        asm.emit(a64::ldr_imm(8, T0, 19, rax));
-                        asm.emit(a64::asr_imm(true, T0, T0, 63));
-                        asm.emit(a64::str_imm(8, T0, 19, rdx));
+                        self.asm.emit(a64::asr_imm(true, T0, T0, 63));
+                        self.store_gpr64(T0, Register::Rdx);
                     }
                     (OperandSize::Dword, true) => {
-                        asm.emit(a64::ldr_imm(4, T0, 19, rax));
-                        asm.emit(a64::asr_imm(false, T0, T0, 31));
-                        asm.emit(a64::str_imm(8, T0, 19, rdx));
+                        self.asm.emit(a64::asr_imm(false, T0, T0, 31));
+                        self.store_gpr64(T0, Register::Rdx);
                     }
                     (OperandSize::Qword, false) => {
-                        asm.emit(a64::ldrs_imm(4, T0, 19, rax));
-                        asm.emit(a64::str_imm(8, T0, 19, rax));
+                        self.asm.emit(a64::sxtw(T0, T0));
+                        self.store_gpr64(T0, Register::Rax);
                     }
                     _ => {
                         // CWDE: EAX = sign-extended AX, upper half of RAX clear.
-                        asm.emit(a64::ldr_imm(2, T0, 19, rax));
-                        asm.emit(a64::sbfx(false, T0, T0, 0, 16));
-                        asm.emit(a64::str_imm(8, T0, 19, rax));
+                        self.asm.emit(a64::sbfx(false, T0, T0, 0, 16));
+                        self.store_gpr64(T0, Register::Rax);
                     }
                 }
                 true
@@ -4480,27 +4882,39 @@ impl<'e> Ctx<'e> {
             }
             Operation::Mul { signed, operand } => {
                 let live = live_after & (F_CF | F_OF) != 0;
-                self.source_value(operand, T1, size, &[]);
-                let rax = self.gpr + 8 * Register::Rax as u32;
-                let rdx = self.gpr + 8 * Register::Rdx as u32;
-                let asm = &mut self.asm;
                 if size == OperandSize::Qword {
-                    asm.emit(a64::ldr_imm(8, T0, 19, rax));
-                    asm.emit(a64::mul(true, T2, T0, T1));
+                    let b = match operand {
+                        Operand::Register(view) => self.operand_in(view, T1),
+                        other => {
+                            self.source_value(other, T1, size, &[]);
+                            T1
+                        }
+                    };
+                    let a = self.gpr_in(Register::Rax, T0);
+                    // The high half first: the low one goes straight into a pinned RAX, and the
+                    // operand may be RAX or RDX.
+                    let low = pin(Register::Rax).unwrap_or(T2);
+                    let asm = &mut self.asm;
                     if signed {
-                        asm.emit(a64::smulh(13, T0, T1));
+                        asm.emit(a64::smulh(13, a, b));
                     } else {
-                        asm.emit(a64::umulh(13, T0, T1));
+                        asm.emit(a64::umulh(13, a, b));
                     }
-                    asm.emit(a64::str_imm(8, T2, 19, rax));
-                    asm.emit(a64::str_imm(8, 13, 19, rdx));
+                    asm.emit(a64::mul(true, low, a, b));
+                    if low == T2 {
+                        self.store_gpr64(T2, Register::Rax);
+                    }
+                    self.store_gpr64(13, Register::Rdx);
                     if live {
                         if signed {
-                            asm.emit(a64::eor_reg_shift(true, 13, 13, T2, a64::ASR, 63));
+                            self.asm
+                                .emit(a64::eor_reg_shift(true, 13, 13, low, a64::ASR, 63));
                         }
                     }
                 } else {
-                    asm.emit(a64::ldr_imm(4, T0, 19, rax));
+                    self.source_value(operand, T1, size, &[]);
+                    self.load_reg(T0, RegisterView::low(Register::Rax, OperandSize::Dword));
+                    let asm = &mut self.asm;
                     if signed {
                         asm.emit(a64::smull(T2, T0, T1));
                     } else {
@@ -4508,14 +4922,15 @@ impl<'e> Ctx<'e> {
                     }
                     asm.emit(a64::lsr_imm(true, 13, T2, 32));
                     asm.emit(a64::uxtw(14, T2));
-                    asm.emit(a64::str_imm(8, 14, 19, rax));
-                    asm.emit(a64::uxtw(13, 13));
-                    asm.emit(a64::str_imm(8, 13, 19, rdx));
+                    self.store_gpr64(14, Register::Rax);
+                    self.asm.emit(a64::uxtw(13, 13));
+                    self.store_gpr64(13, Register::Rdx);
                     if live && signed {
-                        asm.emit(a64::sxtw(13, T2));
-                        asm.emit(a64::eor_reg(true, 13, 13, T2));
+                        self.asm.emit(a64::sxtw(13, T2));
+                        self.asm.emit(a64::eor_reg(true, 13, 13, T2));
                     }
                 }
+                let asm = &mut self.asm;
                 if live {
                     // x13 != 0: overflow.
                     asm.emit(a64::clz(true, 14, 13));
@@ -4574,10 +4989,10 @@ impl<'e> Ctx<'e> {
                 let bytes = size_bytes(destination.size);
                 self.address(&destination, true);
                 self.load_mem(bytes, T0, &[]);
-                self.arith_flags(kind, destination.size, T0, T1, false);
+                self.arith_flags(kind, destination.size, T0, T1, false, Some(T2));
                 self.store_mem(bytes, T2, &[T0]);
                 if live {
-                    self.arith_flags(kind, destination.size, T0, T1, true);
+                    self.arith_flags(kind, destination.size, T0, T1, true, Some(T2));
                 }
                 true
             }
@@ -4627,7 +5042,14 @@ impl<'e> Ctx<'e> {
             self.asm.emit(a64::mov_reg(true, 14, T0));
             self.asm.emit(casal_word(bytes, 14, T1, ADDR));
             self.asm.emit(a64::mov_reg(true, T1, 14));
-            self.arith_flags(ArithmeticKind::Cmp, destination.size, T0, T1, true);
+            self.arith_flags(
+                ArithmeticKind::Cmp,
+                destination.size,
+                T0,
+                T1,
+                true,
+                Some(T2),
+            );
             let equal = self.asm.label();
             self.asm.b_cond_to(Cond::Eq, equal);
             self.store_reg(T1, accumulator, true);
@@ -4648,7 +5070,14 @@ impl<'e> Ctx<'e> {
         // The old memory value into T1 (the replacement is stored): `arith_flags` leaves its
         // operands and writes its result to T2.
         asm.emit(a64::mov_reg(true, T1, T2));
-        self.arith_flags(ArithmeticKind::Cmp, destination.size, T0, T1, true);
+        self.arith_flags(
+            ArithmeticKind::Cmp,
+            destination.size,
+            T0,
+            T1,
+            true,
+            Some(T2),
+        );
         // The accumulator takes the old memory value only on inequality (a dword write
         // zero-extends RAX; AL and AX keep the rest of RAX).
         let equal = self.asm.label();
@@ -4672,12 +5101,26 @@ impl<'e> Ctx<'e> {
             self.asm.emit(a64::add_reg(true, ADDR, ADDR, 14, LSL, 0));
             self.asm.emit(lse_al_word(0x3820_0000, bytes, T1, T0, ADDR)); // LDADDAL
             self.store_reg(T0, source, true);
-            self.arith_flags(ArithmeticKind::Add, destination.size, T0, T1, true);
+            self.arith_flags(
+                ArithmeticKind::Add,
+                destination.size,
+                T0,
+                T1,
+                true,
+                Some(T2),
+            );
             return true;
         }
         self.asm.emit(a64::add_reg(true, ADDR, ADDR, 14, LSL, 0));
         self.asm.emit(a64::ldr_imm(bytes, T0, ADDR, 0));
-        self.arith_flags(ArithmeticKind::Add, destination.size, T0, T1, true);
+        self.arith_flags(
+            ArithmeticKind::Add,
+            destination.size,
+            T0,
+            T1,
+            true,
+            Some(T2),
+        );
         self.asm.emit(a64::str_imm(bytes, T2, ADDR, 0));
         self.store_reg(T0, source, true);
         true
@@ -4878,8 +5321,7 @@ impl<'e> Ctx<'e> {
                     return false;
                 }
                 self.mov_imm(T0, self.next_rip);
-                self.load_gpr64(ADDR, Register::Rsp);
-                self.asm.emit(a64::sub_imm(true, ADDR, ADDR, 8, false));
+                self.addr_below_rsp(8);
                 self.store_mem(8, T0, &[]);
                 self.store_gpr64(ADDR, Register::Rsp);
                 let defined = self.defined;
@@ -4904,8 +5346,7 @@ impl<'e> Ctx<'e> {
                 self.asm.cbnz_to(true, 13, exit);
                 if call {
                     self.mov_imm(T0, self.next_rip);
-                    self.load_gpr64(ADDR, Register::Rsp);
-                    self.asm.emit(a64::sub_imm(true, ADDR, ADDR, 8, false));
+                    self.addr_below_rsp(8);
                     self.store_mem(8, T0, &[T1]);
                     self.store_gpr64(ADDR, Register::Rsp);
                 }
@@ -4923,13 +5364,17 @@ impl<'e> Ctx<'e> {
                 let defined = self.defined;
                 self.emit_defined(defined);
                 let asm = &mut self.asm;
-                asm.emit(a64::mrs_nzcv(25));
+                asm.emit(a64::mrs_nzcv(16));
+                asm.emit(a64::str_imm(8, 16, 21, super::CTX_NZCV));
+                emit_pins(asm, self.gpr, false);
                 asm.emit(a64::mov_reg(true, 0, 19));
                 asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_STI_HELPER));
                 asm.emit(a64::blr(16));
-                asm.emit(a64::msr_nzcv(25));
+                emit_pins(asm, self.gpr, true);
+                asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
+                asm.emit(a64::msr_nzcv(16));
                 asm.cbnz_to(true, 0, exit);
-                asm.mov_imm64(1, self.next_rip);
+                asm.mov_imm64(EXIT_RIP, self.next_rip);
                 asm.emit(a64::movz(true, 0, super::EXIT_BOUNDARY as u32, 0));
                 let exit_common = self.engine.exit_common;
                 self.asm.b_abs(exit_common);
@@ -4943,9 +5388,7 @@ impl<'e> Ctx<'e> {
                 self.asm.emit(a64::sbfx(true, 13, 0, 0, 48));
                 self.asm.emit(a64::eor_reg(true, 13, 13, 0));
                 self.asm.cbnz_to(true, 13, exit);
-                self.asm
-                    .add_any(ADDR, ADDR, 8 + i64::from(stack_adjust), 13);
-                self.store_gpr64(ADDR, Register::Rsp);
+                self.rsp_from_addr(8 + i64::from(stack_adjust));
                 let defined = self.defined;
                 self.emit_defined(defined);
                 self.lookup_jump(None);
@@ -5139,7 +5582,7 @@ pub(crate) fn compile_limited(
     // Budget exit: nothing ran.
     ctx.asm.bind(budget_exit);
     ctx.asm.emit(a64::add_imm(true, 20, 20, len as u32, false));
-    ctx.asm.mov_imm64(1, rip);
+    ctx.asm.mov_imm64(EXIT_RIP, rip);
     ctx.asm.emit(a64::movz(true, 0, EXIT_BUDGET as u32, 0));
     let exit_common = ctx.engine.exit_common;
     ctx.asm.b_abs(exit_common);
@@ -5148,7 +5591,12 @@ pub(crate) fn compile_limited(
     for stub in slow {
         let asm = &mut ctx.asm;
         asm.bind(stub.entry);
-        asm.emit(a64::mrs_nzcv(25));
+        // NZCV through the context across the call (x16 is the stub's own scratch).
+        asm.emit(a64::mrs_nzcv(16));
+        asm.emit(a64::str_imm(8, 16, 21, super::CTX_NZCV));
+        // The saved temporaries come back after the pinned registers: a pinned register among
+        // them would overwrite what the helper left in the state.
+        debug_assert!(stub.save.iter().all(|register| !PIN.contains(register)));
         let mut saves = stub.save.clone();
         if !saves.contains(&ADDR) {
             saves.push(ADDR);
@@ -5160,29 +5608,45 @@ pub(crate) fn compile_limited(
             let second = if pair[1] == XZR { 15 } else { pair[1] };
             asm.emit(a64::stp_pre(pair[0], second, a64::SP, -16));
         }
+        emit_pins(asm, ctx.gpr, false);
+        // The value first: it may be a pinned register among x1..x4, read in place with
+        // anything above the stored bytes (the helper gets exactly the stored bytes).
+        match stub.value {
+            Some(value) => {
+                let bits = (stub.op & 0xf) as u32 * 8;
+                if bits == 8 || bits == 16 || bits == 32 {
+                    asm.emit(a64::ubfx(true, 3, value, 0, bits));
+                } else {
+                    asm.emit(a64::mov_reg(true, 3, value));
+                }
+            }
+            None => asm.emit(a64::movz(true, 3, 0, 0)),
+        }
         asm.emit(a64::mov_reg(true, 0, 21));
         asm.emit(a64::mov_reg(true, 1, ADDR));
         asm.mov_imm64(2, stub.op);
-        match stub.value {
-            Some(value) => asm.emit(a64::mov_reg(true, 3, value)),
-            None => asm.emit(a64::movz(true, 3, 0, 0)),
-        }
         asm.mov_imm64(4, stub.rip);
         asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_MEM_HELPER));
         asm.emit(a64::blr(16));
+        // The status out of x1 (a pinned register) before the pinned registers come back; x16
+        // held the helper's address and is free.
+        asm.emit(a64::mov_reg(true, 16, 1));
+        emit_pins(asm, ctx.gpr, true);
+        // Before the saved temporaries come back (x17 may be one of them).
+        asm.emit(a64::ldr_imm(8, 17, 21, super::CTX_NZCV));
+        asm.emit(a64::msr_nzcv(17));
         for pair in saves.chunks(2).rev() {
             let second = if pair[1] == XZR { 15 } else { pair[1] };
             asm.emit(a64::ldp_post(pair[0], second, a64::SP, 16));
         }
-        asm.emit(a64::msr_nzcv(25));
         let via_device = stub.mmio.map(|tail| {
             // Status 2: the access went to a device (x17 is free here).
             let label = asm.label();
-            asm.emit(a64::eor_imm(true, 17, 1, 2).unwrap());
+            asm.emit(a64::eor_imm(true, 17, 16, 2).unwrap());
             asm.cbz_to(true, 17, label);
             (label, tail)
         });
-        asm.cbnz_to(true, 1, stub.exit);
+        asm.cbnz_to(true, 16, stub.exit);
         if let Some(dst) = stub.dst {
             if dst != 0 {
                 asm.emit(a64::mov_reg(true, dst, 0));
@@ -5208,7 +5672,7 @@ pub(crate) fn compile_limited(
         ctx.emit_defined(tail.defined);
         ctx.asm
             .emit(a64::add_imm(true, 20, 20, (len - tail.k - 1) as u32, false));
-        ctx.asm.mov_imm64(1, tail.next);
+        ctx.asm.mov_imm64(EXIT_RIP, tail.next);
         ctx.asm
             .emit(a64::movz(true, 0, super::EXIT_BOUNDARY as u32, 0));
         ctx.asm.b_abs(exit_common);
@@ -5220,7 +5684,7 @@ pub(crate) fn compile_limited(
         ctx.emit_defined(defined);
         ctx.asm
             .emit(a64::add_imm(true, 20, 20, (len - k) as u32, false));
-        ctx.asm.mov_imm64(1, exit_rip);
+        ctx.asm.mov_imm64(EXIT_RIP, exit_rip);
         ctx.asm.emit(a64::movz(true, 0, EXIT_SLOW as u32, 0));
         ctx.asm.b_abs(exit_common);
     }
@@ -5232,7 +5696,7 @@ pub(crate) fn compile_limited(
         ctx.emit_defined(defined);
         ctx.asm.emit(a64::ldr_imm(8, 20, 21, super::CTX_SEG_START));
         ctx.asm.emit(a64::sub_imm(true, 20, 20, 1, false));
-        ctx.asm.mov_imm64(1, next);
+        ctx.asm.mov_imm64(EXIT_RIP, next);
         ctx.asm
             .emit(a64::movz(true, 0, super::EXIT_BOUNDARY as u32, 0));
         ctx.asm.b_abs(exit_common);
@@ -5241,7 +5705,7 @@ pub(crate) fn compile_limited(
         ctx.emit_defined(defined);
         ctx.asm
             .emit(a64::add_imm(true, 20, 20, (len - k - 1) as u32, false));
-        ctx.asm.mov_imm64(1, next);
+        ctx.asm.mov_imm64(EXIT_RIP, next);
         ctx.asm.emit(a64::movz(true, 0, EXIT_BUDGET as u32, 0));
         ctx.asm.b_abs(exit_common);
     }
@@ -5253,7 +5717,7 @@ pub(crate) fn compile_limited(
         ctx.emit_defined(defined);
         ctx.asm
             .emit(a64::add_imm(true, 20, 20, (len - k - 1) as u32, false));
-        ctx.asm.mov_imm64(1, next);
+        ctx.asm.mov_imm64(EXIT_RIP, next);
         ctx.asm
             .emit(a64::movz(true, 0, super::EXIT_BOUNDARY as u32, 0));
         ctx.asm.b_abs(exit_common);
@@ -5264,7 +5728,7 @@ pub(crate) fn compile_limited(
         ctx.emit_defined(defined);
         ctx.asm
             .emit(a64::add_imm(true, 20, 20, (len - k - 1) as u32, false));
-        ctx.asm.mov_imm64(1, next);
+        ctx.asm.mov_imm64(EXIT_RIP, next);
         ctx.asm
             .emit(a64::movz(true, 0, super::EXIT_LOOKUP as u32, 0));
         ctx.asm.b_abs(exit_common);
@@ -5275,7 +5739,7 @@ pub(crate) fn compile_limited(
         ctx.emit_defined(defined);
         ctx.asm
             .emit(a64::add_imm(true, 20, 20, (len - k) as u32, false));
-        ctx.asm.mov_imm64(1, exit_rip);
+        ctx.asm.mov_imm64(EXIT_RIP, exit_rip);
         ctx.asm
             .emit(a64::movz(true, 0, super::EXIT_REP_PARTIAL as u32, 0));
         ctx.asm.b_abs(exit_common);

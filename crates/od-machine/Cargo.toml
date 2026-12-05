@@ -47,6 +47,12 @@ turbo-nonatomic-lock = []
 # M1c REP litmus sensitivity only: TSO REP MOVS/STOS elements use relaxed host atomics and the
 # helper omits its surrounding SeqCst fences. Never use for production or normal correctness runs.
 turbo-no-rep-fence = []
+# Diagnostic profiling builds only: generated Turbo code keeps guest R9 in `LongModeState` instead
+# of pinning it to x29, so x29 stays the frame pointer of the entry trampoline and frame-pointer
+# stack walkers (`/usr/bin/sample`, `tools/bench/linux_boot_perf.py profile`) unwind through
+# generated code. Slower than the default build; guest-visible results are identical. Not for
+# measurements of speed and not for a product profile.
+turbo-frame-pointer = []
 
 [lints]
 workspace = true

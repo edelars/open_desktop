@@ -15877,6 +15877,85 @@ mod tests {
         }
     }
 
+    /// The eight registers of compatibility mode are all pinned in generated code (`jit::PIN`,
+    /// x1..x8): a dword write of each zeroes the upper half of the register (SDM Vol. 1
+    /// §3.4.1.1), as the general step does, with every register's upper half dirty. The forms are
+    /// every form the Compatibility32 plan admits (`od_isa::compatibility32::CompatInstruction`:
+    /// INC/DEC r32, `MOV r32, imm32`, `MOV r32, r32`, `XOR r32, r32`, `SUB r32, imm8`; NOP writes
+    /// nothing), each on at least one register.
+    #[test]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn compatibility32_native_dword_writes_of_pinned_registers_zero_the_upper_half() {
+        let dirty = |index: usize| 0xA5A5_0000_0000_0000 | ((index as u64) << 40) | 0x8000_0001;
+        for (code, dst) in [
+            (&[0x8b, 0xcb][..], Register::Rcx), // mov ecx, ebx
+            (&[0xbe, 0x78, 0x56, 0x34, 0x12][..], Register::Rsi), // mov esi, 0x12345678
+            (&[0x47][..], Register::Rdi),       // inc edi
+            (&[0x4d][..], Register::Rbp),       // dec ebp
+            (&[0x33, 0xd2][..], Register::Rdx), // xor edx, edx
+            (&[0x83, 0xeb, 0x10][..], Register::Rbx), // sub ebx, 0x10
+            (&[0x8b, 0xc1][..], Register::Rax), // mov eax, ecx
+            (&[0x8b, 0xe0][..], Register::Rsp), // mov esp, eax
+            (&[0x33, 0xce][..], Register::Rcx), // xor ecx, esi (distinct operands)
+            (&[0x83, 0xe8, 0x80][..], Register::Rax), // sub eax, -0x80 (sign-extended imm8)
+            (&[0x45][..], Register::Rbp),       // inc ebp
+            (&[0x4c][..], Register::Rsp),       // dec esp
+        ] {
+            let mut boot = compatibility_event_board(0x20);
+            write_phys(&mut boot, USER_CODE_AT, code);
+            let (cr3, efer) = (boot.board.cr3(), boot.board.efer());
+            let cpu = boot.board.state_mut();
+            cpu.rip = USER_CODE_AT;
+            cpu.cs_cache.as_mut().unwrap().base = 0;
+            for index in 0..8 {
+                cpu.gpr[index] = dirty(index);
+            }
+            cpu.rflags |= 1;
+            let cli = CliProfile::NonPviLong64V1;
+            let efer_cell = std::cell::Cell::new(efer);
+            let set = minimal_set(&cli)
+                .with_user_mode()
+                .with_msr_efer_write(&efer_cell)
+                .with_iretq_compatibility32();
+            let (reference, expected) = run_set(&mut boot, true, 1, &set);
+            let mut state = boot.board.state().clone();
+            state.cr3 = Some(cr3);
+            let mut engine =
+                crate::turbo::TurboEngine::new(crate::turbo::test_arena().expect("JIT arena"))
+                    .expect("turbo engine");
+            engine.compatibility32_enabled = true;
+            let report = crate::paged_memory_adapter::run_cpl0_set_paged_turbo(
+                &mut state,
+                boot.board.bus_mut(),
+                cr3,
+                efer,
+                long64(),
+                1,
+                INTEGER_FLAGS,
+                &set,
+                None,
+                || false,
+                |_| {},
+                None,
+                crate::turbo::TurboHook {
+                    engine: &mut engine,
+                    exact_irq_poll: false,
+                    short_quantum: false,
+                    tick: None,
+                    fast_quantum: None,
+                    native_stop: None,
+                    kick_peer: None,
+                },
+                None,
+            );
+            assert_eq!(engine.stats.retired, 1, "native opcode {code:x?}");
+            assert_eq!(report.rflags_defined, expected.rflags_defined);
+            assert_eq!(state, reference, "opcode {code:x?}");
+            assert_eq!(reference.gpr[dst as usize] >> 32, 0, "opcode {code:x?}");
+            assert_eq!(state.gpr[dst as usize] >> 32, 0, "opcode {code:x?}");
+        }
+    }
+
     #[test]
     #[ignore = "explicit priority-controlled Compat32 native measurement"]
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
