@@ -290,6 +290,13 @@ struct KickCell {
 /// holds it.
 struct Kicks {
     cells: Vec<KickCell>,
+    /// Wakes the idle arbiter that waits in real time ([`crate::IdlePacing::Realtime`]); `None`
+    /// (nothing to do on a kick) in the default mode.
+    wake: Option<Arc<crate::HostWake>>,
+    /// What only the idle arbiter and the stop paths use. It lives here, behind the `Arc` and
+    /// next to the wake-up, so that the hot fields of `SharedState` keep the offsets they had
+    /// without it (`shared_state_layout_is_pinned`).
+    idle: IdleHost,
 }
 
 impl Kicks {
@@ -303,7 +310,21 @@ impl Kicks {
                     thread: OnceLock::new(),
                 })
                 .collect(),
+            wake: None,
+            idle: IdleHost {
+                pacing: crate::IdlePacing::Instant,
+                poll: crate::DEFAULT_IDLE_POLL,
+                wake: Arc::new(crate::HostWake::new()),
+                acpi_pm: None,
+            },
         }
+    }
+
+    /// The idle arbiter's host side; the kicks wake its real-time wait only in `Realtime`.
+    fn with_idle(mut self, idle: IdleHost) -> Self {
+        self.wake = (idle.pacing == crate::IdlePacing::Realtime).then(|| Arc::clone(&idle.wake));
+        self.idle = idle;
+        self
     }
 
     /// Kick vCPU `cpu`: publish the event flag, then the native STOP byte, then unpark.
@@ -316,6 +337,9 @@ impl Kicks {
         }
         if let Some(thread) = cell.thread.get() {
             thread.unpark();
+        }
+        if let Some(wake) = &self.wake {
+            wake.notify();
         }
     }
 
@@ -665,6 +689,16 @@ struct SharedState<'a> {
     vcpus: Vec<Mutex<(&'a mut Vcpu, &'a mut Option<Box<crate::turbo::TurboEngine>>)>>,
 }
 
+/// How the idle arbiter spends the time of a guest whose vCPUs all sleep, the longest chunk of
+/// one real-time wait, the wake-up of that wait (all from the board) and the ACPI PM whose stop
+/// request the arbiter reads after a wait, where no quantum ends to read it.
+struct IdleHost {
+    pacing: crate::IdlePacing,
+    poll: Duration,
+    wake: Arc<crate::HostWake>,
+    acpi_pm: Option<crate::AcpiPmHandle>,
+}
+
 fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -753,6 +787,7 @@ impl SharedState<'_> {
         drop(current);
         self.finish.store(true, SEQ);
         self.kicks.kick_all();
+        self.kicks.idle.wake.notify();
         self.wake_controller();
     }
 
@@ -1038,7 +1073,20 @@ impl SharedState<'_> {
             return;
         }
         let mut owner = lock(&self.owner);
-        for _ in 0..64 {
+        let realtime = self.kicks.idle.pacing == crate::IdlePacing::Realtime;
+        let mut passes = 0u32;
+        let mut anchor: Option<crate::host_wake::IdleAnchor> = None;
+        // A real-time wait goes on until something wakes a vCPU, the run ends or the host stops
+        // it; the default mode makes at most 64 jumps per call.
+        while realtime || passes < 64 {
+            passes = passes.saturating_add(1);
+            // Taken before anything is looked at: a host notification after this point ends the
+            // wait below at once.
+            let wake_epoch = if realtime {
+                self.kicks.idle.wake.epoch()
+            } else {
+                0
+            };
             // Under the owner's lock: a stop-all that was requested meanwhile is not crossed (the
             // clock stands while stopped).
             if !self.quiescent_for_idle() {
@@ -1106,6 +1154,39 @@ impl SharedState<'_> {
             {
                 deadlines.push(frame);
             }
+            if realtime && let Some(want) = Self::idle_want(now, &views, &deadlines) {
+                let retired = self.accounted_retired.load(SEQ);
+                let episode = crate::host_wake::IdleAnchor::continued(anchor, now, retired);
+                anchor = Some(episode);
+                let chunk = self.kicks.idle.poll.min(Duration::from_nanos(want));
+                // A clock a whole chunk behind real time (the loop was slow) catches up first.
+                if u128::from(episode.owed(now)) < chunk.as_nanos() {
+                    // The wait is without the owner's lock: whoever needs it meanwhile (a
+                    // worker that is woken, the controller's stop-all, the BSP's budget) is not
+                    // held up. The clock cannot run ahead of real time however many loops wait
+                    // at once (the anchor), and what happened meanwhile is looked at again below.
+                    drop(owner);
+                    self.kicks.idle.wake.wait(wake_epoch, chunk);
+                    owner = lock(&self.owner);
+                    if let Some(reason) = self.idle_machine_stop() {
+                        drop(owner);
+                        self.finish_with(ParallelFinish::GuestStop(reason));
+                        return;
+                    }
+                    if !self.quiescent_for_idle() {
+                        return;
+                    }
+                    if owner.now_ns() != now || self.accounted_retired.load(SEQ) != retired {
+                        // A thread ran and charged the clock meanwhile: judge again.
+                        anchor = None;
+                        continue;
+                    }
+                }
+                let advance = episode.owed(now).clamp(1, want);
+                if advance < want {
+                    deadlines.push(now + advance);
+                }
+            }
             let step = match owner.idle_step(false, &views, &deadlines) {
                 Ok(step) => step,
                 Err(error) => {
@@ -1137,6 +1218,12 @@ impl SharedState<'_> {
                 }
                 drop(owner);
                 self.emit_frame(now, ticket, retired);
+                // The frame callback of the host polls its stop flag and may have written S5 to
+                // the ACPI PM; no quantum ends while every vCPU sleeps to read it.
+                if let Some(reason) = self.idle_machine_stop() {
+                    self.finish_with(ParallelFinish::GuestStop(reason));
+                    return;
+                }
                 owner = lock(&self.owner);
             }
             self.idle_ns.fetch_add(step.idle_ns, SEQ);
@@ -1188,6 +1275,35 @@ impl SharedState<'_> {
                     return;
                 }
             }
+        }
+    }
+
+    /// The machine asked to stop (the guest or the host wrote S5 to the ACPI PM). Workers read it
+    /// at the end of a quantum; the idle arbiter reads it after a wait and a frame callback.
+    fn idle_machine_stop(&self) -> Option<MachineStopReason> {
+        self.kicks
+            .idle
+            .acpi_pm
+            .as_ref()
+            .and_then(crate::AcpiPmHandle::stop_request)
+    }
+
+    /// [`crate::IdlePacing::Realtime`]: how far the clock may go in this idle jump (`u64::MAX`:
+    /// no deadline), `None` when the decision is not an idle jump to wait out (something can run
+    /// or a deadline is due) or nothing can ever wake the guest: `AllIdle` is a wait for the host
+    /// only while some vCPU sleeps in `HLT` with IF = 1 (input can wake it); `cli; hlt` ends the
+    /// run as in the default mode.
+    fn idle_want(now: u64, views: &[WakeView], deadlines: &[u64]) -> Option<u64> {
+        match crate::idle_arbiter::decide(now, false, views, deadlines) {
+            crate::idle_arbiter::IdleDecision::AdvanceTo(to) => Some(to - now),
+            crate::idle_arbiter::IdleDecision::AllIdle
+                if views
+                    .iter()
+                    .any(|view| view.activity == SchedActivity::Halted && view.if_set) =>
+            {
+                Some(u64::MAX)
+            }
+            _ => None,
         }
     }
 
@@ -1881,6 +1997,9 @@ impl ParallelControl<'_, '_> {
             for cpu in 0..sh.count {
                 sh.kicks.unpark(cpu);
             }
+            // The idle arbiter's real-time wait is not a vCPU: end it so that the clock owner's
+            // lock the acknowledgement needs is free at once.
+            sh.kicks.idle.wake.notify();
         }
         self.wait_for_stop(timeout)
     }
@@ -2098,6 +2217,11 @@ fn run_threads_inner<R>(
         VcpuQos::Default
     };
     let frame_display = board.display();
+    let (idle_pacing, idle_poll, host_wake) = (
+        board.idle_pacing(),
+        board.idle_poll_interval(),
+        board.host_wake(),
+    );
     let parts = if windows {
         board.windows_thread_parts()?
     } else {
@@ -2138,7 +2262,12 @@ fn run_threads_inner<R>(
             .map(|cpu| bus.physical_memory().code_watch_stop_cell(cpu))
             .collect()
     });
-    let kicks = Arc::new(Kicks::new(native_stops, count));
+    let kicks = Arc::new(Kicks::new(native_stops, count).with_idle(IdleHost {
+        pacing: idle_pacing,
+        poll: idle_poll,
+        wake: host_wake,
+        acpi_pm: acpi_pm.clone(),
+    }));
     let com1 = Mutex::new(com1);
     let parallel_time = (windows && count > 1).then(|| owner.enable_parallel_time());
     if let Some(tpm) = &tpm {
@@ -5855,6 +5984,37 @@ mod qos_option_tests {
             assert_eq!(interactive.unwrap(), VcpuQos::UserInteractive);
         } else {
             assert!(interactive.is_err());
+        }
+    }
+}
+
+/// The hot atomics of the shared state sit where they sat before the idle pacing was added
+/// (measured at 0aeb2d4): the host side of the idle arbiter lives in [`Kicks`], not here, because
+/// a new field moved every offset after it by 8 bytes and a measured +1.7% in the parallel hot
+/// loop was not ruled out as a cache-line effect. The numbers are those of the pinned toolchain's
+/// field order; if a compiler update reorders the fields, re-measure the parallel hot loop (A/B
+/// against the previous layout) before changing them.
+#[cfg(test)]
+mod shared_state_layout {
+    use super::*;
+    use std::mem::{offset_of, size_of};
+
+    #[test]
+    fn shared_state_layout_is_pinned() {
+        type S = SharedState<'static>;
+        assert_eq!(size_of::<S>(), 504);
+        let fields = [
+            ("frame_retired", offset_of!(S, frame_retired), 208),
+            ("stop_all", offset_of!(S, stop_all), 499),
+            ("finish", offset_of!(S, finish), 500),
+            ("split_owner", offset_of!(S, split_owner), 352),
+            ("owner", offset_of!(S, owner), 376),
+            ("accounted_retired", offset_of!(S, accounted_retired), 400),
+            ("irq", offset_of!(S, irq), 408),
+            ("remaining", offset_of!(S, remaining), 448),
+        ];
+        for (name, actual, expected) in fields {
+            assert_eq!(actual, expected, "SharedState::{name} moved");
         }
     }
 }

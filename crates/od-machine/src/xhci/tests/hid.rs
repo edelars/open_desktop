@@ -1474,6 +1474,30 @@ fn hcrst_clears_the_input_queue_and_releases_the_keys() {
     );
 }
 
+/// Attaching a device and queueing input are work for a sleeping guest from a host thread: both
+/// wake the real-time idle wait.
+#[test]
+fn attaching_a_device_and_queued_input_wake_the_host_wait() {
+    let f = hid_fixture(1).0;
+    let wake = std::sync::Arc::new(crate::HostWake::new());
+    f.rig.xhci.set_host_wake(wake.clone());
+    let seen = wake.epoch();
+    f.rig
+        .xhci
+        .attach_device(1, Box::new(TestDevice::default()))
+        .unwrap();
+    assert!(wake.epoch() > seen, "attach_device wakes the wait");
+    let seen = wake.epoch();
+    f.rig
+        .xhci
+        .push_input(crate::InputEvent::Key {
+            usage: 4,
+            pressed: true,
+        })
+        .unwrap();
+    assert!(wake.epoch() > seen, "push_input wakes the wait");
+}
+
 #[test]
 fn attaching_a_device_to_a_port_that_does_not_exist_is_refused() {
     let f = hid_fixture(1).0;

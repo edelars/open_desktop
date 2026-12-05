@@ -2337,6 +2337,12 @@ pub fn run_firmware_unified_guest(
 }
 
 /// Run a unified firmware guest and observe continuing quantum boundaries after clock accounting.
+///
+/// With [`crate::IdlePacing::Realtime`] on the board (Windows, more than one vCPU) the hook is
+/// also called from the real-time wait while every vCPU sleeps: repeatedly, about once per
+/// [`crate::LoadedFirmwareBoard::idle_poll_interval`], with the progress of the last quantum.
+/// "One call = one quantum" holds only in the default `Instant` mode; a hook that counts quanta
+/// or journals boundaries must not be used with `Realtime`.
 pub fn run_firmware_unified_guest_with_quantum_hook(
     board: &mut LoadedFirmwareBoard,
     instruction_budget: u64,

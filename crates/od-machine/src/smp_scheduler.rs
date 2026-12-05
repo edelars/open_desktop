@@ -34,11 +34,13 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 use crate::clock_owner::{ClockOwner, ClockOwnerError, IdleOutcome, IdleStep};
-use crate::idle_arbiter::{SchedActivity, WakeView};
+use crate::host_wake::{HostWake, IdleAnchor, IdlePacing};
+use crate::idle_arbiter::{IdleDecision, SchedActivity, WakeView, decide};
 use crate::vcpu::{BOOT_VCPU_INDEX, NmiBoundary};
 use crate::{FirmwareBoardError, LoadedFirmwareBoard, LocalApicHandle, VirtualClockHandle};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 /// Quantum of the default policy, in steps. Not measured: no measurement asks for another value.
 pub(crate) const DEFAULT_QUANTUM: u64 = 1024;
@@ -106,23 +108,38 @@ impl Default for QuantumPolicy {
 /// A STOP request, shared between the scheduler and whoever asks (the host of a run, a device, a
 /// test). Read at every boundary and by the interpreter loop of a turn through the stop predicate.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct StopRequest(Arc<AtomicBool>);
+pub(crate) struct StopRequest {
+    flag: Arc<AtomicBool>,
+    /// Ends the real-time idle wait of the loop when the request comes from another thread.
+    wake: Option<Arc<HostWake>>,
+}
 
 impl StopRequest {
     pub(crate) fn new() -> Self {
         Self::default()
     }
 
+    /// A request that also wakes `wake` (the board's [`HostWake`]).
+    pub(crate) fn with_wake(wake: Arc<HostWake>) -> Self {
+        Self {
+            flag: Arc::default(),
+            wake: Some(wake),
+        }
+    }
+
     pub(crate) fn request(&self) {
-        self.0.store(true, Ordering::Release);
+        self.flag.store(true, Ordering::Release);
+        if let Some(wake) = &self.wake {
+            wake.notify();
+        }
     }
 
     pub(crate) fn clear(&self) {
-        self.0.store(false, Ordering::Release);
+        self.flag.store(false, Ordering::Release);
     }
 
     pub(crate) fn requested(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.flag.load(Ordering::Acquire)
     }
 }
 
@@ -182,6 +199,11 @@ pub(crate) enum SchedulerClock<'a> {
 }
 
 impl SchedulerClock<'_> {
+    /// The clock of an SMP host (the standalone one-vCPU Linux clock is never paced).
+    fn is_owned(&self) -> bool {
+        matches!(self, Self::Owned(_))
+    }
+
     fn now_ns(&self) -> u64 {
         match self {
             Self::Owned(owner) => owner.now_ns(),
@@ -279,6 +301,26 @@ pub(crate) trait SmpHost {
         false
     }
     fn wants_quantum_hook(&self) -> bool {
+        false
+    }
+    /// How the scheduler spends the time of a guest whose vCPUs all sleep. A host that never
+    /// asks for real time keeps the default and the loop does not change by a single operation.
+    fn idle_pacing(&self) -> IdlePacing {
+        IdlePacing::Instant
+    }
+    /// The longest chunk of a [`IdlePacing::Realtime`] wait.
+    fn idle_poll(&self) -> Duration {
+        crate::host_wake::DEFAULT_IDLE_POLL
+    }
+    /// [`IdlePacing::Realtime`]: wait up to `max` of real time for something the host did (input
+    /// queued, a stop requested), and give the host its polling hook with `progress`. The default
+    /// only sleeps.
+    fn idle_wait(&mut self, max: Duration, _progress: crate::QuantumProgress) {
+        std::thread::sleep(max);
+    }
+    /// The machine asked to stop (the guest or the host wrote S5 to the ACPI PM): something only
+    /// the end of a quantum looks at, so the idle loop asks. Never by default.
+    fn machine_stop_pending(&self) -> bool {
         false
     }
     /// Serve the devices of the machine that have work between two turns (and before the
@@ -522,7 +564,10 @@ pub(crate) struct SmpScheduler {
     counters: Vec<VcpuCounters>,
     turns: Option<Vec<TurnRecord>>,
     idle_ns: u64,
+    /// Idle jumps; in [`IdlePacing::Realtime`] one per chunk of waiting, not per episode.
     idle_jumps: u64,
+    /// The anchor of the current real-time idle episode (see [`Self::pace_idle`]).
+    idle_anchor: Option<IdleAnchor>,
 }
 
 /// The first value of the generator for a policy.
@@ -561,6 +606,7 @@ impl SmpScheduler {
             turns: None,
             idle_ns: 0,
             idle_jumps: 0,
+            idle_anchor: None,
         })
     }
 
@@ -857,7 +903,12 @@ impl SmpScheduler {
                 apic: host.apic(cpu),
             })
             .collect();
-        let deadlines: Vec<u64> = host.idle_deadline().into_iter().collect();
+        let mut deadlines: Vec<u64> = host.idle_deadline().into_iter().collect();
+        if host.idle_pacing() == IdlePacing::Realtime {
+            self.pace_idle(host, &views, &mut deadlines);
+        } else {
+            self.idle_anchor = None;
+        }
         let step = host
             .scheduler_clock()
             .idle_step(self.stop.requested(), &views, &deadlines)
@@ -878,6 +929,69 @@ impl SmpScheduler {
             // consumes the deadline on its next call (condition (a)). Without a skip nothing moved.
             IdleOutcome::NoProgress if step.idle_ns > 0 && !deadlines.is_empty() => Ok(None),
             IdleOutcome::NoProgress => Err(SmpError::IdleNoProgress),
+        }
+    }
+
+    /// [`IdlePacing::Realtime`]: spend the idle time in real time. The episode has an anchor
+    /// (real time, virtual time, retired count); the clock is moved to `anchor.now_ns +
+    /// anchor.at.elapsed()` but never past the nearest deadline, so what the loop itself spends
+    /// outside the wait (hook, serving, preemption) is counted and the clock is never ahead of
+    /// real time. The anchor is dropped when anything retired since (a vCPU ran). When the
+    /// clock is not a whole chunk behind the loop waits first: one chunk, the host's polling interval
+    /// cut at the nearest deadline, ended early by the host's wake. With no deadline at all the
+    /// clock still follows real time and the run does not end, but only while a vCPU sleeps
+    /// with IF = 1 (input can wake it); with `cli; hlt` nothing ever can, and the run ends as
+    /// `AllIdle` like the default mode. A machine stop seen after the wait is made a STOP
+    /// request.
+    fn pace_idle<H: SmpHost>(
+        &mut self,
+        host: &mut H,
+        views: &[WakeView],
+        deadlines: &mut Vec<u64>,
+    ) {
+        let (owned, now) = {
+            let clock = host.scheduler_clock();
+            (clock.is_owned(), clock.now_ns())
+        };
+        if !owned || self.stop.requested() {
+            self.idle_anchor = None;
+            return;
+        }
+        let want = match decide(now, false, views, deadlines) {
+            IdleDecision::AdvanceTo(to) => to - now,
+            IdleDecision::AllIdle
+                if views
+                    .iter()
+                    .any(|view| view.activity == SchedActivity::Halted && view.if_set) =>
+            {
+                u64::MAX
+            }
+            _ => return,
+        };
+        let retired = self.retired_total();
+        let anchor = IdleAnchor::continued(self.idle_anchor, now, retired);
+        self.idle_anchor = Some(anchor);
+        let chunk = host.idle_poll().min(Duration::from_nanos(want));
+        let progress = crate::QuantumProgress {
+            retired,
+            quanta: self.counters.iter().map(|c| c.turns).sum(),
+        };
+        // A clock a whole chunk behind real time (the loop was slow) catches up without
+        // sleeping, but the host's poll still runs: a stop request must not wait for a loop that
+        // never sleeps.
+        let behind = u128::from(anchor.owed(now)) >= chunk.as_nanos();
+        host.idle_wait(if behind { Duration::ZERO } else { chunk }, progress);
+        if host.machine_stop_pending() {
+            self.stop.request();
+            return;
+        }
+        if self.stop.requested() {
+            return;
+        }
+        // At least 1 ns, so that the jump makes progress; never past the deadline.
+        let advance = anchor.owed(now).clamp(1, want);
+        if advance < want {
+            deadlines.push(now + advance);
         }
     }
 
@@ -1209,6 +1323,41 @@ where
         self.board.set_unified_progress(Some(progress));
     }
 
+    fn idle_pacing(&self) -> IdlePacing {
+        if self.standalone_linux {
+            IdlePacing::Instant
+        } else {
+            self.board.idle_pacing()
+        }
+    }
+
+    fn idle_poll(&self) -> Duration {
+        self.board.idle_poll_interval()
+    }
+
+    /// Give the host's hook its poll (it may queue input, notice a stop or write S5 to the ACPI
+    /// PM), then sleep until something the host did or the end of the chunk. The epoch is taken
+    /// before the hook runs, so a notification in between is not lost. A machine stop the hook
+    /// just wrote is not slept on.
+    fn idle_wait(&mut self, max: Duration, progress: crate::QuantumProgress) {
+        let wake = self.board.host_wake();
+        let seen = wake.epoch();
+        if let Some(hook) = self.quantum_hook.as_deref_mut() {
+            hook(self.board, progress);
+        }
+        if self.machine_stop_pending() {
+            return;
+        }
+        wake.wait(seen, max);
+    }
+
+    fn machine_stop_pending(&self) -> bool {
+        self.board
+            .acpi_pm()
+            .and_then(|pm| pm.stop_request())
+            .is_some()
+    }
+
     fn after_clock_accounted(&mut self, cpu: usize) -> bool {
         if !self
             .board
@@ -1429,6 +1578,7 @@ mod tests {
     use od_isa::memory::{AccessContext, PrivilegeLevel};
     use od_isa::{CpuActivity, HaltProfile, LongModeState, Register};
     use std::convert::Infallible;
+    use std::time::Instant;
 
     const IF_BIT: u64 = 1 << 9;
     /// The cell the racing programs update.
@@ -1478,6 +1628,19 @@ mod tests {
         settles: Vec<usize>,
         hook_seen: Option<Vec<(u64, u64)>>,
         nmi_on_halt: bool,
+        /// Idle pacing of the host, its chunk, the wake-up of the wait, the `max` of every wait
+        /// and the wait (1-based) at which the host asks for STOP instead of sleeping.
+        pacing: IdlePacing,
+        poll: Duration,
+        wake: Arc<HostWake>,
+        waits: Vec<(Duration, u64)>,
+        stop_at_wait: Option<usize>,
+        /// The host asks for STOP at the first wait asked at or after this virtual time.
+        stop_at_now: Option<u64>,
+        /// The machine's own stop (S5 to the ACPI PM) shows from this wait (1-based) on.
+        machine_stop_at_wait: Option<usize>,
+        /// Real time `serve_devices` spends on every loop (the loop's own cost).
+        serve_cost: Duration,
     }
 
     impl Rig {
@@ -1509,11 +1672,27 @@ mod tests {
                 settles: Vec::new(),
                 hook_seen: None,
                 nmi_on_halt: false,
+                pacing: IdlePacing::Instant,
+                poll: crate::host_wake::DEFAULT_IDLE_POLL,
+                wake: Arc::new(HostWake::new()),
+                waits: Vec::new(),
+                stop_at_wait: None,
+                stop_at_now: None,
+                machine_stop_at_wait: None,
+                serve_cost: Duration::ZERO,
             };
             for cpu in 0..rig.cpus.len() {
                 rig.write(cpu, 0xf0, 0x1ff);
             }
             rig
+        }
+
+        /// The waits that slept (a zero one is the host's poll while the clock catches up).
+        fn slept(&self) -> usize {
+            self.waits
+                .iter()
+                .filter(|(chunk, _)| !chunk.is_zero())
+                .count()
         }
 
         /// `INC_LOOP` on each of `count` vCPUs (code at `CODE[i]`), `iterations` times, one cell.
@@ -1597,6 +1776,34 @@ mod tests {
             SchedulerClock::Owned(&mut self.owner)
         }
 
+        fn idle_pacing(&self) -> IdlePacing {
+            self.pacing
+        }
+        fn idle_poll(&self) -> Duration {
+            self.poll
+        }
+        fn idle_wait(&mut self, max: Duration, _progress: crate::QuantumProgress) {
+            let now = self.now();
+            self.waits.push((max, now));
+            if self.stop_at_wait == Some(self.slept())
+                || self.stop_at_now.is_some_and(|at| now >= at)
+            {
+                self.stop.request();
+                return;
+            }
+            let seen = self.wake.epoch();
+            self.wake.wait(seen, max);
+        }
+        fn machine_stop_pending(&self) -> bool {
+            self.machine_stop_at_wait
+                .is_some_and(|at| self.slept() >= at)
+        }
+        fn serve_devices(&mut self) -> bool {
+            if !self.serve_cost.is_zero() {
+                std::thread::sleep(self.serve_cost);
+            }
+            false
+        }
         fn wants_quantum_hook(&self) -> bool {
             self.hook_seen.is_some()
         }
@@ -2969,5 +3176,260 @@ mod tests {
             host.board().clock().now_ns() - start_ns,
             crate::clock_owner::NS_PER_RETIRED + 1000
         );
+    }
+
+    // ---- Real-time idle pacing (`IdlePacing::Realtime`). ----
+
+    /// A halted single vCPU whose only way out is the board deadline at `deadline` ns.
+    fn halted_until(deadline: u64) -> Rig {
+        let mut rig = Rig::spinning(1);
+        rig.cpus[0].state.activity = Some(CpuActivity::Halted);
+        rig.cpus[0].state.rflags |= IF_BIT;
+        rig.board_deadline = Some(deadline);
+        rig
+    }
+
+    /// The same halted guest in the default mode and with `Instant` named: the same run, bit for
+    /// bit (the idle jump, the clock, the calls), and the host is never asked to wait.
+    #[test]
+    fn instant_pacing_is_the_unchanged_idle_jump() {
+        let run = |explicit: bool| {
+            let mut rig = halted_until(50_000_000);
+            if explicit {
+                rig.pacing = IdlePacing::Instant;
+            }
+            let started = Instant::now();
+            let (scheduler, result) = finished(&mut rig, QuantumPolicy::default(), 1000);
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "no real waiting"
+            );
+            assert!(rig.waits.is_empty());
+            (
+                result,
+                scheduler.idle(),
+                rig.now(),
+                rig.calls.clone(),
+                rig.wakes.clone(),
+            )
+        };
+        let (result, idle, now, calls, _) = run(false);
+        assert_eq!(result, Finished::AllIdle);
+        assert_eq!((idle, now), ((50_000_000, 1), 50_000_000));
+        assert!(calls.is_empty());
+        assert_eq!(run(true), run(false));
+    }
+
+    /// A busy guest is not touched by the mode: the same turns, the same clock, no wait.
+    #[test]
+    fn realtime_pacing_does_not_touch_a_busy_guest() {
+        let run = |pacing| {
+            let mut rig = Rig::spinning(2);
+            rig.pacing = pacing;
+            let (scheduler, result) = finished(&mut rig, QuantumPolicy::Fixed(100), 5_000);
+            assert!(rig.waits.is_empty(), "a busy guest never waits");
+            (result, scheduler.idle(), rig.now(), rig.calls.clone())
+        };
+        assert_eq!(run(IdlePacing::Instant), run(IdlePacing::Realtime));
+    }
+
+    /// The idle time of a halted guest takes real time, and the virtual clock never runs ahead of
+    /// it. After the deadline nothing can wake the guest, and the run does not end by itself
+    /// (`AllIdle` is a wait for the host); the host ends it with a stop request from another
+    /// thread, which also wakes the wait.
+    #[test]
+    fn realtime_idle_takes_real_time_and_the_clock_never_runs_ahead_of_it() {
+        let mut rig = halted_until(40_000_000);
+        rig.pacing = IdlePacing::Realtime;
+        rig.stop = StopRequest::with_wake(rig.wake.clone());
+        let stop = rig.stop.clone();
+        let started = Instant::now();
+        let (scheduler, result) = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(90));
+                stop.request();
+            });
+            finished(&mut rig, QuantumPolicy::default(), 1000)
+        });
+        let real = u64::try_from(started.elapsed().as_nanos()).unwrap();
+        assert_eq!(
+            result,
+            Finished::Stopped,
+            "AllIdle did not end a Realtime run"
+        );
+        assert!(
+            rig.now() >= 40_000_000,
+            "the deadline was reached ({})",
+            rig.now()
+        );
+        assert!(
+            rig.now() <= real,
+            "the clock ({}) is not ahead of real time ({real})",
+            rig.now()
+        );
+        assert!(
+            real >= 40_000_000,
+            "reaching a 40 ms deadline took at least 40 ms ({real})"
+        );
+        assert!(scheduler.idle().1 > 5, "the idle time went in chunks");
+        assert!(
+            rig.waits
+                .iter()
+                .all(|(wait, _)| *wait <= crate::host_wake::DEFAULT_IDLE_POLL),
+            "no chunk is longer than the polling interval"
+        );
+    }
+
+    /// The polling interval is a parameter of the host, not a constant of the loop. Every chunk is
+    /// `min(poll, deadline - now)` for the virtual `now` the wait was asked at; real time does not
+    /// enter (a slow machine stretches a wait, it does not change what is asked).
+    #[test]
+    fn the_chunk_is_the_hosts_polling_interval_cut_at_the_deadline() {
+        const DEADLINE: u64 = 3_000_000;
+        let mut rig = halted_until(DEADLINE);
+        rig.pacing = IdlePacing::Realtime;
+        rig.poll = Duration::from_millis(2);
+        rig.stop_at_wait = Some(4);
+        let (_, result) = finished(&mut rig, QuantumPolicy::default(), 1000);
+        assert_eq!(result, Finished::Stopped);
+        assert!(!rig.waits.is_empty());
+        // A zero wait is the catch-up of a clock a whole chunk behind (a stretched wait): the host
+        // is only polled. Every other one is the chunk.
+        for (chunk, now) in rig.waits.iter().filter(|(chunk, _)| !chunk.is_zero()) {
+            // Past the deadline nothing is due any more (the board deadline was consumed): the
+            // chunk is the polling interval alone.
+            let expected = match DEADLINE.checked_sub(*now).filter(|left| *left > 0) {
+                Some(left) => Duration::from_millis(2).min(Duration::from_nanos(left)),
+                None => Duration::from_millis(2),
+            };
+            assert_eq!(*chunk, expected, "the chunk asked at {now} ns");
+        }
+        assert_eq!(rig.waits[0], (Duration::from_millis(2), 0));
+    }
+
+    /// What the loop itself spends outside the wait (here a 20 ms `serve_devices` per round) is
+    /// credited to the clock by the episode's anchor: the clock follows real time, not only the
+    /// sum of the waits (12 waits of 5 ms would be needed to reach a 60 ms deadline; the anchor
+    /// needs a couple), a clock a whole chunk behind catches up without waiting, and it never
+    /// runs ahead of real time.
+    #[test]
+    fn the_episode_anchor_credits_the_time_the_loop_spends_outside_the_wait() {
+        const COST: Duration = Duration::from_millis(20);
+        const DEADLINE: u64 = 60_000_000;
+        let mut rig = halted_until(DEADLINE);
+        rig.pacing = IdlePacing::Realtime;
+        rig.poll = Duration::from_millis(5);
+        rig.serve_cost = COST;
+        // After the deadline the guest sleeps with IF = 1 and nothing to wake it: the first wait
+        // there asks for the stop.
+        rig.stop_at_now = Some(DEADLINE);
+        let started = Instant::now();
+        let (_, result) = finished(&mut rig, QuantumPolicy::default(), 1000);
+        let real = u64::try_from(started.elapsed().as_nanos()).unwrap();
+        assert_eq!(result, Finished::Stopped);
+        assert_eq!(rig.now(), DEADLINE);
+        assert!(rig.now() <= real, "never ahead of real time ({real})");
+        let slept = rig.slept();
+        assert!(
+            slept <= 4,
+            "the loop's own time is credited: {slept} waits to reach the deadline"
+        );
+    }
+
+    /// The machine's own stop (S5), seen after a wait, ends the run at once as a STOP: with no
+    /// deadline and the guest sleeping with IF = 1 the loop would otherwise wait for the host
+    /// for ever.
+    #[test]
+    fn a_machine_stop_seen_after_a_wait_ends_a_realtime_run() {
+        let mut rig = halted_until(1_000_000);
+        rig.pacing = IdlePacing::Realtime;
+        rig.machine_stop_at_wait = Some(3);
+        let (_, result) = finished(&mut rig, QuantumPolicy::default(), 1000);
+        assert_eq!(result, Finished::Stopped);
+        assert_eq!(rig.slept(), 3, "it ended after the wait that saw it");
+    }
+
+    /// `AllIdle` is a wait for the host only while some vCPU sleeps in `HLT` with IF = 1 (input
+    /// can wake it); with IF = 0 nothing ever can, and the run ends as in the default mode.
+    #[test]
+    fn all_idle_with_interrupts_masked_ends_a_realtime_run() {
+        let mut rig = halted_until(1_000_000);
+        rig.cpus[0].state.rflags &= !IF_BIT;
+        rig.board_deadline = None;
+        rig.pacing = IdlePacing::Realtime;
+        let (_, result) = finished(&mut rig, QuantumPolicy::default(), 1000);
+        assert_eq!(result, Finished::AllIdle);
+        assert!(rig.waits.is_empty(), "nothing was waited for");
+        let mut rig = halted_until(1_000_000);
+        rig.board_deadline = None;
+        rig.pacing = IdlePacing::Realtime;
+        rig.stop_at_wait = Some(2);
+        let (_, result) = finished(&mut rig, QuantumPolicy::default(), 1000);
+        assert_eq!(
+            result,
+            Finished::Stopped,
+            "IF = 1: the loop waits for the host"
+        );
+    }
+
+    /// A host event (input) in the middle of a long wait ends it at once: the clock advanced by
+    /// the real time that passed, not by the interval to the (far) deadline.
+    #[test]
+    fn a_host_wake_ends_the_wait_and_advances_the_clock_by_the_time_that_passed() {
+        const FAR: u64 = 5_000_000_000;
+        let mut rig = halted_until(FAR);
+        rig.pacing = IdlePacing::Realtime;
+        rig.poll = Duration::from_secs(60);
+        // The second wait asks for STOP at once; the first one is ended by the notification.
+        rig.stop_at_wait = Some(2);
+        let wake = rig.wake.clone();
+        let started = Instant::now();
+        let (scheduler, result) = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(30));
+                wake.notify();
+            });
+            finished(&mut rig, QuantumPolicy::default(), 1000)
+        });
+        let real = u64::try_from(started.elapsed().as_nanos()).unwrap();
+        assert_eq!(result, Finished::Stopped);
+        assert_eq!(rig.slept(), 2);
+        assert!(
+            rig.now() >= 20_000_000,
+            "the clock followed the 30 ms wait ({})",
+            rig.now()
+        );
+        assert!(
+            rig.now() < FAR,
+            "far from the deadline: the wait ended early"
+        );
+        assert!(rig.now() <= real, "never ahead of real time");
+        assert!(scheduler.idle().0 == rig.now());
+    }
+
+    /// A stop requested from another thread in the middle of a wait ends the run at once, not at
+    /// the end of the chunk or of the interval to the deadline.
+    #[test]
+    fn a_stop_request_in_the_middle_of_a_wait_does_not_wait_for_the_deadline() {
+        let mut rig = halted_until(600_000_000_000);
+        rig.pacing = IdlePacing::Realtime;
+        rig.poll = Duration::from_secs(600);
+        rig.stop = StopRequest::with_wake(rig.wake.clone());
+        let stop = rig.stop.clone();
+        let started = Instant::now();
+        let (_, result) = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(30));
+                stop.request();
+            });
+            finished(&mut rig, QuantumPolicy::default(), 1000)
+        });
+        assert_eq!(result, Finished::Stopped);
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "the stop ended a ten-minute chunk"
+        );
+        // Stopped: the clock stands where the stop found it.
+        assert!(rig.now() < 600_000_000_000);
     }
 }

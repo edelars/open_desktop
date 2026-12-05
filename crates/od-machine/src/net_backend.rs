@@ -268,6 +268,7 @@ impl SpscFrameEpoch {
         let shared = Arc::new(SpscFrameRingInner::new(Arc::clone(&self.shared)));
         (
             SpscFrameProducer {
+                wake: None,
                 shared: Arc::clone(&shared),
             },
             SpscFrameConsumer { shared },
@@ -321,9 +322,17 @@ pub struct SpscFrameCounters {
 /// Sole producer endpoint, owned by the one producer thread for its ring.
 pub struct SpscFrameProducer {
     shared: Arc<SpscFrameRingInner>,
+    wake: Option<Arc<crate::HostWake>>,
 }
 
 impl SpscFrameProducer {
+    /// Wake `wake` after every frame published (a sleeping guest under
+    /// [`crate::IdlePacing::Realtime`] has a frame to receive).
+    pub fn with_host_wake(mut self, wake: Arc<crate::HostWake>) -> Self {
+        self.wake = Some(wake);
+        self
+    }
+
     /// Copies one complete frame into the ring without allocating or waiting.
     pub fn try_push(&self, generation: u64, frame: &[u8]) -> Result<(), SpscPushError> {
         self.try_push_before_publish(generation, frame, || {})
@@ -377,6 +386,9 @@ impl SpscFrameProducer {
             .tail
             .store(tail.wrapping_add(1), Ordering::Release);
         self.shared.accepted.fetch_add(1, Ordering::Relaxed);
+        if let Some(wake) = &self.wake {
+            wake.notify();
+        }
         Ok(())
     }
 }
@@ -523,6 +535,24 @@ mod tests {
     use super::*;
     use std::sync::Barrier;
     use std::thread;
+
+    /// A frame pushed by the producer thread wakes the real-time idle wait of a sleeping guest.
+    #[test]
+    fn a_published_frame_wakes_the_host_wait() {
+        let epoch = SpscFrameEpoch::new();
+        let (producer, _consumer) = epoch.ring();
+        let wake = Arc::new(crate::HostWake::new());
+        let producer = producer.with_host_wake(wake.clone());
+        let seen = wake.epoch();
+        producer.try_push(epoch.generation(), &[7; 60]).unwrap();
+        assert!(wake.epoch() > seen);
+        let seen = wake.epoch();
+        assert_eq!(
+            producer.try_push(epoch.generation(), &[7; 4]),
+            Err(SpscPushError::Runt)
+        );
+        assert_eq!(wake.epoch(), seen, "a refused frame is no work");
+    }
 
     #[test]
     fn counters_start_at_zero() {

@@ -306,6 +306,10 @@ pub(crate) fn run_windows_interleaved(
     run_windows_interleaved_with_hook(board, budget, None)
 }
 
+/// The interleaved Windows run. The `hook` runs after every accounted quantum and, under
+/// [`crate::IdlePacing::Realtime`], also from the real-time idle wait (repeatedly, about once per
+/// idle poll interval, with the progress of the last quantum): "one call = one quantum" is not
+/// guaranteed there.
 pub(crate) fn run_windows_interleaved_with_hook(
     board: &mut crate::LoadedFirmwareBoard,
     budget: u64,
@@ -333,7 +337,7 @@ pub(crate) fn run_windows_interleaved_with_hook(
 
     let count = board.vcpu_count();
     let shared = WindowsShared::interleaved(board.efer(), count);
-    let stop_request = StopRequest::new();
+    let stop_request = StopRequest::with_wake(board.host_wake());
     if board.acpi_pm().and_then(|pm| pm.stop_request()).is_some() {
         stop_request.request();
     }

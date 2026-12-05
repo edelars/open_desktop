@@ -23,6 +23,7 @@ use crate::xhci::{XHCI_PCI_BAR_BASE, XhciConfig};
 use crate::{InputEvent, LOCAL_APIC_MMIO_BASE};
 use std::sync::Mutex;
 use std::sync::atomic::Ordering::SeqCst;
+use std::time::{Duration, Instant};
 
 const VECTOR: u8 = 0x63;
 const HANDLER: u64 = 0x2_5000;
@@ -664,7 +665,7 @@ fn a_platform_reset_clears_the_controller_and_the_input_queue() {
         (KEYBOARD_RING, KEYBOARD_BUFFERS),
         (2, 8),
     );
-    let mut ring_doorbell = |board: &mut LoadedFirmwareBoard| {
+    let ring_doorbell = |board: &mut LoadedFirmwareBoard| {
         write(board, bar(0x800 + 4 * u64::from(slot)), 3);
         service(board);
     };
@@ -1090,6 +1091,545 @@ fn hid_endpoints_configured_comes_back_after_stop_endpoint_and_a_doorbell() {
     );
 }
 
+// ---- Real-time idle pacing (`IdlePacing::Realtime`) on the Windows boards. ----
+
+/// Entries of the key-hold handler: the count, then the low dword of the TSC at each entry.
+const HOLD_COUNT: u64 = COUNTER_0 + 0xC0;
+/// `out dx, ax` with `ax` = SLP_TYP S5 | SLP_EN to the ACPI PM1a control block: the machine stops.
+const POWER_OFF: [u8; 12] = [
+    0xBA, 0x04, 0x06, 0, 0, // mov edx, 0x604
+    0xB8, 0x00, 0x34, 0, 0, // mov eax, 0x3400
+    0x66, 0xEF, // out dx, ax
+];
+
+/// The xHCI handler of the key-hold tests: stamp the TSC of every entry in the table at
+/// [`HOLD_COUNT`], power the machine off at the entry number `off_at` (2: the key release; 1:
+/// the first event), and otherwise consume the events as [`handler`] does.
+fn handler_hold(off_at: u8) -> Vec<u8> {
+    let mut code = vec![0x50, 0x53, 0x56, 0x57, 0x52];
+    code.extend([0x0F, 0x31]); // rdtsc
+    code.extend(fixture::mov_ebx(HOLD_COUNT as u32));
+    code.extend([0x8B, 0x33]); // mov esi, [rbx]
+    code.extend([0x89, 0x44, 0xB3, 0x04]); // mov [rbx + rsi*4 + 4], eax
+    code.extend([0xFF, 0xC6]); // inc esi
+    code.extend([0x89, 0x33]); // mov [rbx], esi
+    code.extend([0x83, 0xFE, off_at]); // cmp esi, off_at
+    code.extend([0x75, POWER_OFF.len() as u8]); // jne past the power-off
+    code.extend(POWER_OFF);
+    code.extend(&handler_with(true, false)[5..]);
+    code
+}
+
+/// The longest a `Realtime` test may run before its poll panics and the test fails (a hang of the
+/// run under load must be a failure, not a stuck test).
+const REALTIME_WATCHDOG: Duration = Duration::from_secs(60);
+
+/// How a [`run_realtime`] run ended.
+#[derive(Debug, Eq, PartialEq)]
+enum Ended {
+    /// The machine stopped (S5 from the guest or the host).
+    Stopped,
+    /// Nothing can run and nothing can wake.
+    AllIdle,
+}
+
+/// Runs `board` (installed, prepared, `Realtime` set by the caller) in `mode` until it ends,
+/// calling `poll(bus, asleep)` where the run offers a host poll: the quantum hook of the
+/// interleaved scheduler (also while it idles) and the frame callback of the parallel one (`asleep`
+/// is then always true: a frame only comes when nobody is busy or the clock moves). A watchdog in
+/// the poll panics once the run is `REALTIME_WATCHDOG` old, and the run then fails the test.
+fn run_realtime(
+    board: &mut LoadedFirmwareBoard,
+    mode: Mode,
+    poll: &(dyn Fn(&crate::MachineBus, bool) + Sync),
+) -> (Ended, Duration) {
+    let started_at = Instant::now();
+    // The poll panics once the run is old: the panic ends the run with an error (a vCPU thread's
+    // panic is caught and finishes the parallel run), so a hang is a failure. It is not an S5: the
+    // bug a test may be looking for is exactly a stop request nobody reads.
+    let watched = |bus: &crate::MachineBus, asleep: bool| {
+        assert!(
+            started_at.elapsed() <= REALTIME_WATCHDOG,
+            "{mode:?}: the run did not end in {REALTIME_WATCHDOG:?} (watchdog)"
+        );
+        poll(bus, asleep);
+    };
+    let ended = match mode {
+        Mode::Interleaved => {
+            let mut hook = |board: &LoadedFirmwareBoard, _progress: crate::QuantumProgress| {
+                let asleep = (0..2)
+                    .all(|cpu| board.vcpu(cpu).unwrap().activity() == od_isa::CpuActivity::Halted);
+                watched(board.bus(), asleep);
+            };
+            let (finished, ..) =
+                run_windows_interleaved_with_hook(board, 10_000_000, Some(&mut hook)).unwrap();
+            match finished {
+                crate::smp_scheduler::Finished::Stopped => Ended::Stopped,
+                crate::smp_scheduler::Finished::AllIdle => Ended::AllIdle,
+                other => panic!("{mode:?} ended with {other:?}"),
+            }
+        }
+        Mode::Parallel => {
+            let callback =
+                |_now: u64,
+                 _retired: u64,
+                 bus: &crate::MachineBus,
+                 _display: &crate::DisplayHandle| watched(bus, true);
+            let frames = crate::ParallelFrameObserver::new(1_000_000, &callback).unwrap();
+            let report = crate::firmware_board::windows_quantum::run_windows_parallel(
+                board,
+                10_000_000,
+                Some(&frames),
+            )
+            .unwrap()
+            .0;
+            match report.finished {
+                crate::parallel_run::ParallelFinish::GuestStop(_) => Ended::Stopped,
+                crate::parallel_run::ParallelFinish::AllIdle => Ended::AllIdle,
+                other => panic!("{mode:?} ended with {other:?}"),
+            }
+        }
+    };
+    (ended, started_at.elapsed())
+}
+
+fn read_dword(bus: &crate::MachineBus, at: u64) -> u32 {
+    let mut bytes = [0u8; 4];
+    bus.physical_memory()
+        .load_bytes(GuestPhysicalAddress::new(at), &mut bytes)
+        .unwrap();
+    u32::from_le_bytes(bytes)
+}
+
+/// The board of the key-hold tests: both vCPUs sleep (`sti; hlt`), the controller is configured
+/// and routes its INTx to vCPU `target`, the handler is `handler`, `Realtime` pacing with
+/// `poll_interval` (unclamped, tests only). With `timer`, a one-shot Local APIC timer 1.1 s of
+/// virtual time away would end the idle wait if the clock ran ahead of real time.
+fn realtime_board(
+    mode: Mode,
+    target: usize,
+    timer: bool,
+    handler: &[u8],
+    poll_interval: Duration,
+) -> LoadedFirmwareBoard {
+    const TIMER_COUNT: u32 = 50_000_000;
+    let (mut board, mut driver) = started();
+    let devices = enumerate(&mut board, &mut driver);
+    route(&mut board, target as u32);
+    patch(
+        &mut board,
+        DEQUEUE,
+        &(EVENT_RING + 16 * driver.event).to_le_bytes(),
+    );
+    let timer = timer.then_some(TIMER_COUNT);
+    let ringer = sleeper(&[(devices.keyboard_slot, 3)], timer);
+    let idle = sleeper(&[], timer);
+    install_guest_with(&mut board, [&ringer, &idle], handler);
+    prepare(&mut board, mode);
+    board.set_idle_pacing(crate::IdlePacing::Realtime);
+    board.set_idle_poll_interval_unclamped(poll_interval);
+    board
+}
+
+const PRESS: [InputEvent; 1] = [InputEvent::Key {
+    usage: 4,
+    pressed: true,
+}];
+const RELEASE: [InputEvent; 1] = [InputEvent::Key {
+    usage: 4,
+    pressed: false,
+}];
+
+/// What the guest saw of a key held for `hold` of real time (see [`realtime_key_hold`]).
+struct Hold {
+    /// Guest time between its two interrupts, in ns.
+    seen: u64,
+    /// Real time of the run, in ns.
+    real: u64,
+    timer_fired: bool,
+    /// The longest real time between two polls of the host between the press and the release: a
+    /// stall of the host loop (a starved test process) is real time the guest never sees, as for
+    /// a machine that was not scheduled.
+    max_gap: Duration,
+    /// What the host and the guest did, for the failure message of a test.
+    detail: String,
+}
+
+/// Both vCPUs sleep (`sti; hlt`), the controller is configured, and the host holds the key down
+/// for `hold` of real time, both events queued from the loop's poll while the guest idles: the
+/// press once everyone sleeps and the doorbell was rung, the release once the guest has handled
+/// the press (`HOLD_COUNT` is 1) and `hold` of real time has passed since. (Under load a release
+/// queued earlier would reach the guest in the same interrupt as the press.) The guest powers
+/// the machine off at the release.
+fn realtime_key_hold(mode: Mode, target: usize, hold: Duration, timer: bool) -> Hold {
+    let mut board = realtime_board(
+        mode,
+        target,
+        timer,
+        &handler_hold(2),
+        crate::DEFAULT_IDLE_POLL,
+    );
+    let xhci = board.xhci().unwrap();
+    // The press is queued once, then the release `hold` after the guest counted the press.
+    let began = Instant::now();
+    let state: Mutex<(Option<Duration>, Option<Instant>, Option<Duration>)> =
+        Mutex::new((None, None, None));
+    // The previous poll, and the longest gap between two polls while the key was down.
+    let gaps: Mutex<(Instant, Duration)> = Mutex::new((began, Duration::ZERO));
+    let poll = |bus: &crate::MachineBus, asleep: bool| {
+        let mut state = state.lock().unwrap();
+        let (pressed, counted_at, released) = &mut *state;
+        {
+            let mut gaps = gaps.lock().unwrap();
+            let now = Instant::now();
+            if pressed.is_some() && released.is_none() {
+                gaps.1 = gaps.1.max(now - gaps.0);
+            }
+            gaps.0 = now;
+        }
+        if pressed.is_none() {
+            if asleep && read_dword(bus, FLAG) == 1 {
+                xhci.push_input_batch(&PRESS).unwrap();
+                *pressed = Some(began.elapsed());
+            }
+        } else if counted_at.is_none() {
+            if read_dword(bus, HOLD_COUNT) == 1 {
+                *counted_at = Some(Instant::now());
+            }
+        } else if released.is_none() && counted_at.unwrap().elapsed() >= hold {
+            xhci.push_input_batch(&RELEASE).unwrap();
+            *released = Some(began.elapsed());
+        }
+    };
+    let (ended, real) = run_realtime(&mut board, mode, &poll);
+    let label = format!("{mode:?}, INTx to vCPU {target}, timer {timer}");
+    assert_eq!(ended, Ended::Stopped, "{label}");
+    assert_eq!(
+        dword_at(&board, HOLD_COUNT),
+        2,
+        "press and release: {label}"
+    );
+    assert_eq!(
+        dword_at(&board, COUNTER_0 + 4 * target as u64),
+        1,
+        "the routed vCPU took the press (the release powers off before it counts): {label}"
+    );
+    let stamp = |n: u64| dword_at(&board, HOLD_COUNT + 4 * n);
+    let ticks = u64::from(stamp(2).wrapping_sub(stamp(1)));
+    // TSC ticks per virtual ns, from the clock itself.
+    let clock = board.clock();
+    let per_ns = clock.tsc() as f64 / clock.now_ns() as f64;
+    let (pressed, _, released) = *state.lock().unwrap();
+    let detail = format!(
+        "pressed at {pressed:?}, released at {released:?}, ended at {real:?}; TSC stamps {} {} {}; \
+         handler entries {}, clock {} ns",
+        stamp(0),
+        stamp(1),
+        stamp(2),
+        dword_at(&board, HOLD_COUNT),
+        clock.now_ns()
+    );
+    Hold {
+        max_gap: gaps.lock().unwrap().1,
+        detail,
+        seen: (ticks as f64 / per_ns) as u64,
+        real: u64::try_from(real.as_nanos()).unwrap(),
+        timer_fired: dword_at(&board, TIMER_STAMP) != 0,
+    }
+}
+
+/// A key held for `HOLD` of real time while the guest idles is `HOLD` of guest time (a lower
+/// bound with a wide margin: the clock is never ahead of real time, and falls behind it only by
+/// what the loop spends outside its waits, which the idle episode's anchor credits), not the
+/// seconds the instant jump would show, and the run neither ends at `AllIdle` nor reaches the far
+/// timer.
+fn the_guest_sees_a_held_key_as_real_time(mode: Mode) {
+    const HOLD: Duration = Duration::from_millis(60);
+    /// A stall of the host loop longer than this makes a run inconclusive: real time the process
+    /// was not scheduled is real time no guest sees, whatever the pacing does. (A starved test
+    /// process saw 5 ms of a 60 ms hold in a run of 110 ms.) Such a run is repeated.
+    const STALL: Duration = Duration::from_millis(8);
+    let hold_ns = HOLD.as_nanos() as u64;
+    for target in 0..2 {
+        let mut conclusive = false;
+        for _attempt in 0..10 {
+            let held = realtime_key_hold(mode, target, HOLD, false);
+            assert!(!held.timer_fired);
+            assert!(
+                held.seen <= held.real,
+                "{mode:?} vCPU {target}: the guest's {} ns are not ahead of the real {} ns",
+                held.seen,
+                held.real
+            );
+            if held.max_gap > STALL {
+                continue;
+            }
+            // Without stalls the guest sees the hold, less what the host spends between two
+            // polls around the two handled interrupts.
+            let stalled = held.max_gap.as_nanos() as u64;
+            assert!(
+                held.seen + 2 * stalled >= hold_ns / 10 * 9,
+                "{mode:?} vCPU {target}: the guest saw {} ns of a {hold_ns} ns hold with a longest \
+                 host gap of {stalled} ns ({})",
+                held.seen,
+                held.detail
+            );
+            conclusive = true;
+            break;
+        }
+        if !conclusive {
+            eprintln!(
+                "{mode:?} vCPU {target}: every attempt stalled the host loop; the lower bound is \
+                 not checked"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_guest_sees_a_held_key_as_real_time_in_the_interleaved_run() {
+    the_guest_sees_a_held_key_as_real_time(Mode::Interleaved);
+}
+
+#[test]
+fn the_guest_sees_a_held_key_as_real_time_in_the_parallel_run() {
+    the_guest_sees_a_held_key_as_real_time(Mode::Parallel);
+}
+
+/// Input in the middle of an idle wait with a timer 1.1 s of virtual time away wakes the vCPU long
+/// before it: the clock advanced by the real time that passed, not to the deadline (the timer
+/// handler never ran when the guest powered off).
+fn input_wakes_a_realtime_wait_before_the_deadline(mode: Mode) {
+    for target in 0..2 {
+        let held = realtime_key_hold(mode, target, Duration::from_millis(10), true);
+        assert!(
+            !held.timer_fired,
+            "{mode:?} vCPU {target}: the timer deadline (1.1 s) was not what ended the wait"
+        );
+        assert!(held.seen <= held.real, "{mode:?} vCPU {target}");
+    }
+}
+
+#[test]
+fn input_wakes_a_realtime_wait_before_the_deadline_in_the_interleaved_run() {
+    input_wakes_a_realtime_wait_before_the_deadline(Mode::Interleaved);
+}
+
+#[test]
+fn input_wakes_a_realtime_wait_before_the_deadline_in_the_parallel_run() {
+    input_wakes_a_realtime_wait_before_the_deadline(Mode::Parallel);
+}
+
+/// The host stops the machine (S5 to the ACPI PM, as the runner's SIGTERM path does) from its poll
+/// while every vCPU sleeps with no deadline of any kind: the run ends at once, not never. Nothing
+/// but the end of a quantum used to read that request, and no quantum ends while all sleep.
+fn a_host_stop_written_while_every_vcpu_sleeps_ends_a_realtime_run(mode: Mode) {
+    const AFTER: Duration = Duration::from_millis(20);
+    let mut board = realtime_board(mode, 0, false, &handler(), crate::DEFAULT_IDLE_POLL);
+    let first_asleep: Mutex<Option<Instant>> = Mutex::new(None);
+    let poll = |bus: &crate::MachineBus, asleep: bool| {
+        let mut first = first_asleep.lock().unwrap();
+        if asleep && read_dword(bus, FLAG) == 1 {
+            let at = *first.get_or_insert_with(Instant::now);
+            if at.elapsed() >= AFTER {
+                let value = crate::ACPI_PM1_CNT_SLP_EN
+                    | (u16::from(crate::ACPI_SLP_TYP_S5) << crate::ACPI_PM1_CNT_SLP_TYP_SHIFT);
+                bus.write_port_shared(
+                    crate::PortAddress::new(crate::ACPI_PM1A_CNT_BLK),
+                    crate::AccessWidth::Word,
+                    u32::from(value),
+                )
+                .unwrap();
+            }
+        }
+    };
+    let (ended, real) = run_realtime(&mut board, mode, &poll);
+    assert_eq!(ended, Ended::Stopped, "{mode:?}");
+    assert!(first_asleep.lock().unwrap().is_some(), "{mode:?}: it slept");
+    assert!(real >= AFTER, "{mode:?}: the stop was written at {AFTER:?}");
+}
+
+#[test]
+fn a_host_stop_written_while_every_vcpu_sleeps_ends_a_realtime_run_interleaved() {
+    a_host_stop_written_while_every_vcpu_sleeps_ends_a_realtime_run(Mode::Interleaved);
+}
+
+#[test]
+fn a_host_stop_written_while_every_vcpu_sleeps_ends_a_realtime_run_parallel() {
+    a_host_stop_written_while_every_vcpu_sleeps_ends_a_realtime_run(Mode::Parallel);
+}
+
+/// `cli; hlt` on every vCPU: no input can wake it, so `AllIdle` is not a wait for the host and the
+/// run ends as in the default mode, at once.
+fn hlt_with_interrupts_masked_ends_a_realtime_run_as_all_idle(mode: Mode) {
+    let program = [0xFA, 0xF4, 0xEB, 0xFD]; // cli; hlt; jmp hlt
+    let mut board = board(true);
+    install_guest(&mut board, [&program, &program]);
+    prepare(&mut board, mode);
+    board.set_idle_pacing(crate::IdlePacing::Realtime);
+    let (ended, real) = run_realtime(&mut board, mode, &|_, _| {});
+    assert_eq!(ended, Ended::AllIdle, "{mode:?}");
+    assert!(real < Duration::from_secs(30), "{mode:?}: {real:?}");
+}
+
+#[test]
+fn hlt_with_interrupts_masked_ends_a_realtime_run_as_all_idle_interleaved() {
+    hlt_with_interrupts_masked_ends_a_realtime_run_as_all_idle(Mode::Interleaved);
+}
+
+#[test]
+fn hlt_with_interrupts_masked_ends_a_realtime_run_as_all_idle_parallel() {
+    hlt_with_interrupts_masked_ends_a_realtime_run_as_all_idle(Mode::Parallel);
+}
+
+/// Input from a thread of its own (as the VMHost input thread does), not from the loop's hook or
+/// frame callback: the wake-up alone ends the wait, with the polling interval set far longer than
+/// the time the run may take. The poll only learns that the guest sleeps (the controller is
+/// ready for input) and tells the thread.
+fn input_from_another_thread_wakes_a_realtime_wait(mode: Mode) {
+    const POLL: Duration = Duration::from_secs(2);
+    let mut board = realtime_board(mode, 0, false, &handler_hold(1), POLL);
+    let xhci = board.xhci().unwrap();
+    let ready = std::sync::atomic::AtomicBool::new(false);
+    let pushed_at: Mutex<Option<Instant>> = Mutex::new(None);
+    let poll = |bus: &crate::MachineBus, asleep: bool| {
+        if asleep && read_dword(bus, FLAG) == 1 {
+            ready.store(true, SeqCst);
+        }
+    };
+    let (ended, real) = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let started = Instant::now();
+            while !ready.load(SeqCst) && started.elapsed() < REALTIME_WATCHDOG {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            *pushed_at.lock().unwrap() = Some(Instant::now());
+            xhci.push_input_batch(&PRESS).unwrap();
+        });
+        run_realtime(&mut board, mode, &poll)
+    });
+    assert_eq!(ended, Ended::Stopped, "{mode:?}");
+    let pushed = pushed_at.lock().unwrap().unwrap();
+    // The run ended long before the end of the chunk that was running when the input arrived:
+    // `real` counts from the start, the chunk began at most `POLL` before the push.
+    let after_push = Instant::now().saturating_duration_since(pushed);
+    assert!(
+        after_push < POLL / 2 && real < Duration::from_secs(30),
+        "{mode:?}: the input needed {after_push:?} to end the run (poll interval {POLL:?})"
+    );
+    assert_eq!(dword_at(&board, HOLD_COUNT), 1, "{mode:?}: the press");
+}
+
+#[test]
+fn input_from_another_thread_wakes_a_realtime_wait_interleaved() {
+    input_from_another_thread_wakes_a_realtime_wait(Mode::Interleaved);
+}
+
+#[test]
+fn input_from_another_thread_wakes_a_realtime_wait_parallel() {
+    input_from_another_thread_wakes_a_realtime_wait(Mode::Parallel);
+}
+
+/// What the default `Instant` pacing does on a board with the controller, with no host input at
+/// all: both vCPUs sleep with a one-shot timer 50 000 000 counts away; the clock jumps to it in
+/// one step, the handler runs, and the run ends at `AllIdle`. The numbers are the fixed
+/// accounting of the unchanged mode (the interleaved run to the nanosecond; the parallel one differs by the few retirements a thread
+/// charges in a different order).
+fn instant_idle_accounting(mode: Mode) -> (u64, u64, u64) {
+    let (mut board, mut driver) = started();
+    enumerate(&mut board, &mut driver);
+    let ringer = sleeper(&[], Some(50_000_000));
+    install_guest(&mut board, [&ringer, &ringer]);
+    prepare(&mut board, mode);
+    assert_eq!(board.idle_pacing(), crate::IdlePacing::Instant);
+    let (idle_ns, jumps) = match mode {
+        Mode::Interleaved => {
+            let (finished, _, _, _, _, observations) =
+                run_windows_interleaved_with_hook(&mut board, 10_000_000, None).unwrap();
+            assert_eq!(finished, crate::smp_scheduler::Finished::AllIdle);
+            (observations.irq.halt_idle_ns, 0)
+        }
+        Mode::Parallel => {
+            let report = crate::firmware_board::windows_quantum::run_windows_parallel(
+                &mut board, 10_000_000, None,
+            )
+            .unwrap()
+            .0;
+            assert_eq!(
+                report.finished,
+                crate::parallel_run::ParallelFinish::AllIdle
+            );
+            (report.idle_ns, report.idle_jumps)
+        }
+    };
+    (idle_ns, jumps, board.clock().now_ns())
+}
+
+#[test]
+fn instant_pacing_on_a_board_with_xhci_jumps_to_the_timer_in_one_step() {
+    // Interleaved: the same numbers every time (the idle jump to the timer, 1.1 s of virtual time
+    // from the start, minus what the guest retired before it slept).
+    for _ in 0..2 {
+        assert_eq!(
+            instant_idle_accounting(Mode::Interleaved),
+            (999_999_979, 0, 1_100_002_035)
+        );
+    }
+    // Parallel: one idle jump, to the same instant, up to the retirements charged in another order.
+    let (idle_ns, jumps, now) = instant_idle_accounting(Mode::Parallel);
+    assert_eq!(jumps, 1);
+    assert!(
+        (999_999_900..=1_000_000_000).contains(&idle_ns),
+        "{idle_ns}"
+    );
+    assert!((1_100_001_900..=1_100_002_100).contains(&now), "{now}");
+}
+
+/// The controller's work flag stays up while nothing can be done for it (an event ring waiting for
+/// room, a service budget used up; here the host's poll raises it on every call): a real-time idle
+/// loop must still wait out its chunks, not spin on "the controller is due". The poll is the
+/// loop's heartbeat; with a 10 ms interval it runs a handful of times in 150 ms, not tens of
+/// thousands.
+#[test]
+fn a_work_flag_that_nothing_can_serve_does_not_make_a_realtime_idle_loop_spin() {
+    const WINDOW: Duration = Duration::from_millis(150);
+    let mut board = realtime_board(
+        Mode::Interleaved,
+        0,
+        false,
+        &handler(),
+        Duration::from_millis(10),
+    );
+    let xhci = board.xhci().unwrap();
+    let calls = std::sync::atomic::AtomicU64::new(0);
+    let first_asleep: Mutex<Option<Instant>> = Mutex::new(None);
+    let poll = |bus: &crate::MachineBus, asleep: bool| {
+        calls.fetch_add(1, SeqCst);
+        xhci.raise_work_flag();
+        let mut first = first_asleep.lock().unwrap();
+        if asleep && read_dword(bus, FLAG) == 1 {
+            let at = *first.get_or_insert_with(Instant::now);
+            if at.elapsed() >= WINDOW {
+                let value = crate::ACPI_PM1_CNT_SLP_EN
+                    | (u16::from(crate::ACPI_SLP_TYP_S5) << crate::ACPI_PM1_CNT_SLP_TYP_SHIFT);
+                bus.write_port_shared(
+                    crate::PortAddress::new(crate::ACPI_PM1A_CNT_BLK),
+                    crate::AccessWidth::Word,
+                    u32::from(value),
+                )
+                .unwrap();
+            }
+        }
+    };
+    let (ended, _) = run_realtime(&mut board, Mode::Interleaved, &poll);
+    assert_eq!(ended, Ended::Stopped);
+    let calls = calls.load(SeqCst);
+    assert!(
+        calls < 300,
+        "the idle loop spun: {calls} polls in {WINDOW:?}"
+    );
+}
+
 /// The 3 ways the controller drops a held line (INTE, HCRST, Command.INTx Disable) and the board
 /// reset: the guest's handler only ends the interrupt (IP stays up), so the line stays asserted
 /// and the vCPU takes the interrupt again and again; the host then lowers the level, and after
@@ -1406,6 +1946,29 @@ fn hid_endpoints_configured_follows_the_guest_driver() {
     assert!(!ready(&board), "after the board reset");
 }
 
+/// Measurement, not a check: the host's CPU time while the guest idles in real time. The guest
+/// sleeps and the host holds a key for `OD_IDLE_BENCH_MS` milliseconds (default 3000), in the
+/// interleaved run or, with `OD_XHCI_BENCH_MODE=parallel`, on one thread per vCPU. Run it under
+/// `/usr/bin/time -p` and compare `user + sys` with `real`.
+#[test]
+#[ignore = "measurement"]
+fn realtime_idle_cpu_bench() {
+    let hold = std::env::var("OD_IDLE_BENCH_MS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(3000u64);
+    let mode = if std::env::var("OD_XHCI_BENCH_MODE").is_ok_and(|value| value == "parallel") {
+        Mode::Parallel
+    } else {
+        Mode::Interleaved
+    };
+    let held = realtime_key_hold(mode, 0, Duration::from_millis(hold), false);
+    println!(
+        "IDLEBENCH mode={mode:?} hold_ms={hold} guest_saw_ns={} real_ns={}",
+        held.seen, held.real
+    );
+}
+
 /// Measurement, not a check (AGENTS.md: performance decisions rest on measurements): the
 /// two-vCPU hot loop with the idle controller (`OD_XHCI_BENCH=1`), without it (`=0`) and with a
 /// configured one (`=2`: both HID devices enumerated, a TD standing on both Interrupt IN
@@ -1438,6 +2001,9 @@ fn xhci_hot_loop_bench() {
         install_guest(&mut board, [&program, &program]);
         board
     };
+    if std::env::var("OD_XHCI_BENCH_PACING").is_ok_and(|value| value == "realtime") {
+        board.set_idle_pacing(crate::IdlePacing::Realtime);
+    }
     let start = std::time::Instant::now();
     let retired = if parallel {
         board.set_execution_mode(crate::ExecutionMode::Parallel);

@@ -184,15 +184,26 @@ pub(crate) struct Signals {
     /// A HID device is configured by the guest and its Interrupt IN endpoint runs (the driver
     /// is ready for input); updated under the controller lock.
     hid_ready: AtomicBool,
+    /// The wake-up of a loop that waits out an idle guest in real time
+    /// ([`crate::IdlePacing::Realtime`]); set by the board when that mode is chosen.
+    host_wake: std::sync::OnceLock<Arc<crate::HostWake>>,
 }
 
 impl Signals {
+    /// Host input was queued: end the real-time wait of an idle guest at once.
+    fn notify_host(&self) {
+        if let Some(wake) = self.host_wake.get() {
+            wake.notify();
+        }
+    }
+
     fn new() -> Self {
         Self {
             work: AtomicBool::new(false),
             level: AtomicBool::new(false),
             port_deadline: AtomicU64::new(u64::MAX),
             hid_ready: AtomicBool::new(false),
+            host_wake: std::sync::OnceLock::new(),
         }
     }
 }
@@ -1330,6 +1341,8 @@ impl XhciHandle {
         state.devices.0[port - 1] = device;
         state.endpoint_active[port - 1] = false;
         state.kick_quiet();
+        drop(state);
+        self.signals.notify_host();
         Ok(())
     }
 
@@ -1373,6 +1386,13 @@ impl XhciHandle {
         }
     }
 
+    /// Tests only: leave the work flag up as a controller with work nothing can do (an event
+    /// ring waiting for room, a service budget used up) does.
+    #[cfg(test)]
+    pub(crate) fn raise_work_flag(&self) {
+        self.signals.work.store(true, Ordering::Release);
+    }
+
     /// The INTx level may have changed since the last [`Self::take_level`] (one atomic load).
     pub(crate) fn level_may_have_changed(&self) -> bool {
         self.signals.level.load(Ordering::Acquire)
@@ -1404,6 +1424,12 @@ impl XhciHandle {
     /// queue empty, PCI configuration as at board creation). The devices stay attached.
     pub fn platform_reset(&self) {
         lock(&self.state).platform_reset();
+    }
+
+    /// Connect the wake-up of a real-time idle wait: host input queued from now on notifies it.
+    /// Connected once (a second call keeps the first).
+    pub(crate) fn set_host_wake(&self, wake: Arc<crate::HostWake>) {
+        let _ = self.signals.host_wake.set(wake);
     }
 
     /// The guest has configured an interactive HID device and its Interrupt IN endpoint runs
@@ -1450,6 +1476,8 @@ impl XhciHandle {
         }
         state.input.push_back(event);
         state.kick();
+        drop(state);
+        self.signals.notify_host();
         Ok(())
     }
 
@@ -1467,6 +1495,8 @@ impl XhciHandle {
         }
         state.input.extend(events.iter().copied());
         state.kick();
+        drop(state);
+        self.signals.notify_host();
         Ok(())
     }
 

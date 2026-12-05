@@ -77,6 +77,7 @@
 //! follow the 16550 datasheet from memory and were not checked against a
 //! primary source.
 
+use crate::HostWake;
 use crate::{AccessWidth, BusDevice, DeviceAccess, DeviceError, IoSpace};
 use std::sync::{Arc, Mutex};
 
@@ -168,8 +169,22 @@ pub struct Uart16550Handle {
     spec: UartPortSpec,
 }
 
+/// The host's wake-up of an idle run loop: a byte from the line is work for a sleeping guest.
+/// Not part of the device state: all slots compare equal and a reset keeps it.
+#[derive(Clone, Debug, Default)]
+struct WakeSlot(Option<Arc<HostWake>>);
+
+impl PartialEq for WakeSlot {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for WakeSlot {}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct UartState {
+    wake: WakeSlot,
     divisor: u16,
     line_control: u8,
     scratch: u8,
@@ -350,6 +365,12 @@ impl Uart16550Handle {
         self.with_state(|state| state.fcr)
     }
 
+    /// Wake `wake` whenever a byte arrives from the line (a host thread feeding a sleeping guest
+    /// under [`crate::IdlePacing::Realtime`]). Kept across a reset.
+    pub fn set_host_wake(&self, wake: Arc<HostWake>) {
+        self.with_state(|state| state.wake = WakeSlot(Some(wake)));
+    }
+
     /// Supplies one byte to the receive register shared with the bus device.
     pub fn inject_received_byte(&self, value: u8) -> Result<(), DeviceError> {
         self.with_state(|state| state.inject_received_byte(value))
@@ -372,6 +393,7 @@ impl Uart16550Handle {
 impl UartState {
     const fn new() -> Self {
         Self {
+            wake: WakeSlot(None),
             divisor: 0,
             line_control: 0,
             scratch: 0,
@@ -422,7 +444,15 @@ impl UartState {
     }
 
     fn reset(&mut self) {
+        let wake = std::mem::take(&mut self.wake);
         *self = Self::new();
+        self.wake = wake;
+    }
+
+    fn notify_host(&self) {
+        if let Some(wake) = &self.wake.0 {
+            wake.notify();
+        }
     }
 
     fn inject_received_byte(&mut self, value: u8) -> Result<(), DeviceError> {
@@ -430,6 +460,7 @@ impl UartState {
             return Err(DeviceError::Busy);
         }
         self.received = Some(value);
+        self.notify_host();
         Ok(())
     }
 
@@ -443,6 +474,7 @@ impl UartState {
         if overrun {
             self.line_errors |= LSR_OE;
         }
+        self.notify_host();
         Ok(overrun)
     }
 
@@ -605,6 +637,25 @@ mod tests {
 
     fn write(device: &mut Uart16550PollingTx, offset: u64, value: u8) {
         device.write(access(offset), u64::from(value)).unwrap();
+    }
+
+    /// A byte from the line is work for a sleeping guest from a host thread: it wakes the
+    /// real-time idle wait, also after a reset of the device.
+    #[test]
+    fn a_received_byte_wakes_the_host_wait() {
+        let (mut device, handle) = Uart16550PollingTx::new_with_handle();
+        let wake = Arc::new(HostWake::new());
+        handle.set_host_wake(wake.clone());
+        let seen = wake.epoch();
+        handle.inject_received_byte(b'a').unwrap();
+        assert!(wake.epoch() > seen, "inject_received_byte");
+        let seen = wake.epoch();
+        handle.deliver_received_byte(b'b', 0).unwrap();
+        assert!(wake.epoch() > seen, "deliver_received_byte");
+        device.reset();
+        let seen = wake.epoch();
+        device.inject_received_byte(b'c').unwrap();
+        assert!(wake.epoch() > seen, "after a reset");
     }
 
     fn setup_8n1_divisor(device: &mut Uart16550PollingTx) {

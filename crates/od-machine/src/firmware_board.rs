@@ -1750,6 +1750,12 @@ pub struct LoadedFirmwareBoard {
     xhci: Option<XhciHandle>,
     /// The INTA line of the xHCI on the IOAPIC, once the Windows interrupt chain is installed.
     xhci_intx: Option<XhciIntxLine>,
+    /// How the run loops spend the time of a guest whose vCPUs all sleep (default: instantly).
+    idle_pacing: crate::IdlePacing,
+    /// Longest chunk of one real-time idle wait.
+    idle_poll: std::time::Duration,
+    /// Wake-up of a real-time idle wait by the host.
+    host_wake: Arc<crate::HostWake>,
     nic: Option<NicHandle>,
     audio: Option<HdaHandle>,
     hid: Option<HidDevices>,
@@ -2007,6 +2013,60 @@ impl LoadedFirmwareBoard {
     /// mode starts vCPU threads only in S6-34, so selecting it now changes the host memory order
     /// of ordinary RAM accesses and the host fence of the guest fences, never the result of a
     /// single-threaded run.
+    /// Choose how the Windows run loops spend the time of a guest whose vCPUs all sleep (both the
+    /// interleaved and the parallel loop): [`crate::IdlePacing::Instant`] (default; the virtual
+    /// clock jumps to the nearest deadline at once, runs are deterministic) or
+    /// [`crate::IdlePacing::Realtime`] (the loop waits in real time, see [`crate::HostWake`]).
+    /// Call before the run. The loop calls the host's hook (the quantum hook of the interleaved
+    /// loop, the frame observer of the parallel one) at least once per
+    /// [`Self::idle_poll_interval`] while it waits, so that the host can poll its stop flag and
+    /// input channel; [`Self::host_wake`] ends the wait at once.
+    pub fn set_idle_pacing(&mut self, pacing: crate::IdlePacing) {
+        self.idle_pacing = pacing;
+        if pacing == crate::IdlePacing::Realtime {
+            // Everything a host thread can hand a sleeping guest announces it (COM1 bytes, xHCI
+            // input and attached devices); a network producer is wired by its owner with
+            // `SpscFrameProducer::with_host_wake(board.host_wake())`.
+            if let Some(xhci) = &self.xhci {
+                xhci.set_host_wake(self.host_wake.clone());
+            }
+            self.uart.set_host_wake(self.host_wake.clone());
+        }
+    }
+
+    pub fn idle_pacing(&self) -> crate::IdlePacing {
+        self.idle_pacing
+    }
+
+    /// The longest real-time wait of one chunk (default [`crate::DEFAULT_IDLE_POLL`], 1 ms). The
+    /// host's polling latency while the guest idles. A zero interval is refused (no change); a
+    /// longer one than [`crate::host_wake::MAX_IDLE_POLL`] (100 ms) is cut to it: the interval is
+    /// the latency of everything no host thread announces with the wake-up.
+    pub fn set_idle_poll_interval(&mut self, interval: std::time::Duration) -> bool {
+        if interval.is_zero() {
+            return false;
+        }
+        self.idle_poll = interval.min(crate::host_wake::MAX_IDLE_POLL);
+        true
+    }
+
+    /// Tests only: the interval as given, without the ceiling of the product.
+    #[cfg(test)]
+    pub(crate) fn set_idle_poll_interval_unclamped(&mut self, interval: std::time::Duration) {
+        self.idle_poll = interval;
+    }
+
+    pub fn idle_poll_interval(&self) -> std::time::Duration {
+        self.idle_poll
+    }
+
+    /// The wake-up of the real-time idle wait: call [`crate::HostWake::notify`] from any host
+    /// thread after queueing something the run should look at (host input of the xHCI notifies it
+    /// by itself once [`crate::IdlePacing::Realtime`] is set).
+    pub fn host_wake(&self) -> Arc<crate::HostWake> {
+        self.host_wake.clone()
+    }
+
     pub fn set_execution_mode(&mut self, mode: crate::ExecutionMode) {
         self.bus.set_execution_mode(mode);
     }
@@ -4415,6 +4475,9 @@ impl LoadedFirmwareBoard {
     /// Quanta are not cut: a run whose hook does nothing is identical to [`Self::run_boot`], so
     /// the hook sees only the boundaries the guest's own I/O and the budget create. The final
     /// boundary (the run ends) is not reported: the caller reads the machine after the run.
+    /// Under [`crate::IdlePacing::Realtime`] the hook of the Windows interleaved loop is also
+    /// called from the idle wait, repeatedly and with the progress of the last quantum, so "one
+    /// call = one quantum" does not hold there.
     pub fn run_boot_with_quantum_hook(
         &mut self,
         instruction_budget: u64,
@@ -6645,6 +6708,9 @@ impl AssembledBoard {
             ecam_mmio,
             xhci,
             xhci_intx: None,
+            idle_pacing: crate::IdlePacing::default(),
+            idle_poll: crate::DEFAULT_IDLE_POLL,
+            host_wake: Arc::new(crate::HostWake::new()),
             nic,
             audio,
             hid,
@@ -6758,6 +6824,9 @@ impl AssembledBoard {
             ecam_mmio: None,
             xhci,
             xhci_intx: None,
+            idle_pacing: crate::IdlePacing::default(),
+            idle_poll: crate::DEFAULT_IDLE_POLL,
+            host_wake: Arc::new(crate::HostWake::new()),
             nic,
             audio,
             hid,

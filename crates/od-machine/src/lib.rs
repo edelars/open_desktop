@@ -30,6 +30,7 @@ pub use firmware_board::set_stop_poll_observer_for_test;
 #[cfg(test)]
 mod host_order_litmus;
 mod host_parallel;
+mod host_wake;
 mod identity_memory_adapter;
 mod idle_arbiter;
 #[cfg(test)]
@@ -375,6 +376,7 @@ pub use host_parallel::{
     host_parallel_board_with_nvme, run_accounted_host_threads, run_host_set_step, run_host_threads,
     run_host_threads_with_nmi_paging,
 };
+pub use host_wake::{DEFAULT_IDLE_POLL, HostWake, IdlePacing, MAX_IDLE_POLL};
 #[cfg(feature = "lock-wait-metrics")]
 pub use lock_wait_metrics::{BoardLockWaitMetrics, MutexAcquisitionMetrics};
 pub use pae_protected_step::{
