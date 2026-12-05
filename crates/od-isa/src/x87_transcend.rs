@@ -19,7 +19,10 @@
 //! (C2 is set by the caller and the operand is left unchanged).
 
 use crate::rational_rounding::RationalRoundingMode;
+use crate::x87_core::{self, Class, Control, Ext80, Precision, Rounding};
 use std::cmp::Ordering;
+
+pub mod domain;
 
 /// A binary80 value rounded from a 256-bit intermediate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -509,6 +512,20 @@ fn atan_series(t: Big) -> Big {
 }
 
 /// atan of a positive value t <= 1.
+/// `atan(t)` for `t > 0` and what is known about the Big against the true value. For a tiny `t`
+/// (the `exp` bound below) the angle is `t` itself, marked just below: `atan(t)` is under `t` by
+/// about `t^3 / 3`, far less than the distance from `t` to the nearest rounding boundary, and the
+/// division that produced `t` drops its remainder, so `t` never exceeds the true quotient. The
+/// border is only a way of computing and does not change the correctly rounded result: the series
+/// gives the same value on either side of it.
+fn atan_unit_adj(t: Big) -> (Big, Adj) {
+    if t.exp <= -110 {
+        (t, Adj::JustBelow)
+    } else {
+        (atan_unit(t), Adj::Exact)
+    }
+}
+
 fn atan_unit(t: Big) -> Big {
     let mut t = t;
     let mut scale = 0;
@@ -624,72 +641,68 @@ fn exact(bytes: [u8; 10]) -> X87Rounded {
     }
 }
 
-/// Round |v| to a 64-bit significand under the mode; None when the exponent leaves the normal range.
-fn round_big(v: Big, adj: Adj, mode: RationalRoundingMode) -> Option<X87Rounded> {
-    if v.is_zero() {
-        return Some(exact(zero_bytes(false)));
-    }
-    let neg = v.neg;
-    let mut e = v.exp - 1;
-    let mut mant = v.m[3];
-    let rest = [v.m[0], v.m[1], v.m[2]];
-    let rest_zero = rest == [0, 0, 0];
-    let half = rest == [0, 0, 1 << 63];
-    // Remainder class relative to one ulp: 0 = exactly zero, 1 = below half, 2 = half, 3 = above.
-    let mut class = if rest_zero {
-        0
-    } else if half {
-        2
-    } else if rest[2] >> 63 == 1 {
-        3
-    } else {
-        1
-    };
-    match adj {
-        Adj::Exact => {}
-        Adj::JustAbove => {
-            class = match class {
-                0 => 1,
-                2 => 3,
-                other => other,
-            };
-        }
-        Adj::JustBelow => match class {
-            0 => {
-                // the true value is just below mant: floor is mant - 1, remainder just below an ulp.
-                if mant == 1 << 63 {
-                    mant = u64::MAX;
-                    e -= 1;
-                } else {
-                    mant -= 1;
-                }
-                class = 3;
-            }
-            2 => class = 1,
-            _ => {}
+/// A rounded result with the flags the rounding raised (PE, UE, OE) and C1, exponent range and
+/// denormals of the extended format included.
+#[derive(Clone, Copy, Debug)]
+struct Computed {
+    value: Ext80,
+    flags: u8,
+    c1: bool,
+}
+
+const FLAG_PE: u8 = 32;
+const FLAG_UE: u8 = 16;
+const FLAG_OE: u8 = 8;
+
+/// The control the bounded helpers of the S2-32 profile use: every exception masked.
+fn legacy_ctl(mode: RationalRoundingMode) -> Control {
+    Control {
+        precision: Precision::Extended64,
+        rounding: match mode {
+            RationalRoundingMode::NearestTiesEven => Rounding::Nearest,
+            RationalRoundingMode::TowardNegative => Rounding::Down,
+            RationalRoundingMode::TowardPositive => Rounding::Up,
+            RationalRoundingMode::TowardZero => Rounding::Zero,
         },
+        masks: 0x3f,
     }
-    let inexact = class != 0;
-    let inc = match mode {
-        RationalRoundingMode::NearestTiesEven => class == 3 || (class == 2 && mant & 1 == 1),
-        RationalRoundingMode::TowardZero => false,
-        RationalRoundingMode::TowardPositive => inexact && !neg,
-        RationalRoundingMode::TowardNegative => inexact && neg,
-    };
-    if inc {
-        let (m2, carry) = mant.overflowing_add(1);
-        if carry {
-            mant = 1 << 63;
-            e += 1;
-        } else {
-            mant = m2;
-        }
+}
+
+/// The bounded profile models a result inside the normal range only: a denormal, an underflow or an
+/// overflow is a refusal (`None`).
+fn legacy(c: Computed) -> Option<X87Rounded> {
+    if c.flags & (FLAG_UE | FLAG_OE) != 0 || !matches!(c.value.class(), Class::Normal | Class::Zero)
+    {
+        return None;
     }
     Some(X87Rounded {
-        bytes: pack(neg, e, mant)?,
-        inexact,
-        rounded_up: inc,
+        bytes: c.value.to_bytes(),
+        inexact: c.flags & FLAG_PE != 0,
+        rounded_up: c.c1,
     })
+}
+
+/// Round `v` (exact to its last bit as `adj` says) to the extended format under the rounding control of
+/// `ctl`, through the one rounding routine of `x87_core` (overflow, tininess, denormals, UE).
+fn round_big(v: Big, adj: Adj, ctl: Control) -> Computed {
+    if v.is_zero() {
+        return Computed {
+            value: Ext80::zero(false),
+            flags: 0,
+            c1: false,
+        };
+    }
+    // The top 128 bits of the 256-bit magnitude and what is known about the rest.
+    let top = (u128::from(v.m[3]) << 64) | u128::from(v.m[2]);
+    let low = v.m[1] != 0 || v.m[0] != 0;
+    let (m, sticky) = match adj {
+        Adj::Exact => (top, low),
+        Adj::JustAbove => (top, true),
+        Adj::JustBelow if low => (top, true),
+        Adj::JustBelow => (top - 1, true),
+    };
+    let (value, flags, c1) = x87_core::round_extended(v.neg, m, v.exp - 128, sticky, ctl);
+    Computed { value, flags, c1 }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -766,14 +779,17 @@ impl Reduced {
         }
     }
 
-    /// Rounds a result of this reduction; a tiny reduced argument reports PE although the
-    /// returned value is the operand itself (or 1.0).
-    fn finish(&self, value: Big, adj: Adj, mode: RationalRoundingMode) -> Option<X87Rounded> {
-        let mut out = round_big(value, adj, mode)?;
+    /// Rounds a result of this reduction; a tiny reduced argument reports PE (and UE when the result
+    /// is tiny too) although the returned value is the operand itself (or 1.0).
+    fn finish(&self, value: Big, adj: Adj, ctl: Control) -> Computed {
+        let mut out = round_big(value, adj, ctl);
         if self.tiny {
-            out.inexact = true;
+            out.flags |= FLAG_PE;
+            if out.value.class() == Class::Denormal {
+                out.flags |= FLAG_UE;
+            }
         }
-        Some(out)
+        out
     }
 
     fn tan_x(&self) -> (Big, Adj) {
@@ -807,7 +823,7 @@ pub fn fsin(raw: [u8; 10], mode: RationalRoundingMode) -> Option<X87Trig<X87Roun
         X87Trig::OutOfRange => X87Trig::OutOfRange,
         X87Trig::Done(red) => {
             let (s, _) = red.sin_cos_x();
-            X87Trig::Done(red.finish(s, Adj::Exact, mode)?)
+            X87Trig::Done(legacy(red.finish(s, Adj::Exact, legacy_ctl(mode)))?)
         }
     })
 }
@@ -821,7 +837,7 @@ pub fn fcos(raw: [u8; 10], mode: RationalRoundingMode) -> Option<X87Trig<X87Roun
         X87Trig::OutOfRange => X87Trig::OutOfRange,
         X87Trig::Done(red) => {
             let (_, c) = red.sin_cos_x();
-            X87Trig::Done(red.finish(c, Adj::Exact, mode)?)
+            X87Trig::Done(legacy(red.finish(c, Adj::Exact, legacy_ctl(mode)))?)
         }
     })
 }
@@ -839,8 +855,8 @@ pub fn fsincos(raw: [u8; 10], mode: RationalRoundingMode) -> Option<X87Trig<X87S
         X87Trig::Done(red) => {
             let (s, c) = red.sin_cos_x();
             X87Trig::Done(X87SinCos {
-                sin: red.finish(s, Adj::Exact, mode)?,
-                cos: red.finish(c, Adj::Exact, mode)?,
+                sin: legacy(red.finish(s, Adj::Exact, legacy_ctl(mode)))?,
+                cos: legacy(red.finish(c, Adj::Exact, legacy_ctl(mode)))?,
             })
         }
     })
@@ -856,7 +872,7 @@ pub fn fptan(raw: [u8; 10], mode: RationalRoundingMode) -> Option<X87Trig<X87Rou
         X87Trig::OutOfRange => X87Trig::OutOfRange,
         X87Trig::Done(red) => {
             let (t, adj) = red.tan_x();
-            X87Trig::Done(red.finish(t, adj, mode)?)
+            X87Trig::Done(legacy(red.finish(t, adj, legacy_ctl(mode)))?)
         }
     })
 }
@@ -891,7 +907,7 @@ pub fn f2xm1(raw: [u8; 10], mode: RationalRoundingMode) -> Option<X87Rounded> {
         });
     }
     let u = x.big().mul(big_ln2());
-    round_big(expm1_series(u), Adj::Exact, mode)
+    legacy(round_big(expm1_series(u), Adj::Exact, legacy_ctl(mode)))
 }
 
 /// y * log2(x) for x > 0 (FYL2X pops; the result replaces ST(1)).
@@ -906,7 +922,7 @@ pub fn fyl2x(x_raw: [u8; 10], y_raw: [u8; 10], mode: RationalRoundingMode) -> Op
         // log2(1) = +0: the product is a zero with the sign of y, no exception.
         return Some(exact(zero_bytes(y.neg)));
     }
-    let mut out = round_big(y.big().mul(lg), Adj::Exact, mode)?;
+    let mut out = legacy(round_big(y.big().mul(lg), Adj::Exact, legacy_ctl(mode)))?;
     if power_of_two {
         // The microcode evaluates log2 approximately even for 2^k: PE is set, C1 is not modelled.
         out.inexact = true;
@@ -935,7 +951,7 @@ pub fn fyl2xp1(x_raw: [u8; 10], y_raw: [u8; 10], mode: RationalRoundingMode) -> 
     let z = xb.div(two.add(xb));
     let ln1p = atanh_series(z).scaled(1);
     let lg = ln1p.div(big_ln2());
-    round_big(y.big().mul(lg), Adj::Exact, mode)
+    legacy(round_big(y.big().mul(lg), Adj::Exact, legacy_ctl(mode)))
 }
 
 /// atan2(y, x) for nonzero normal operands (FPATAN pops; the result replaces ST(1)).
@@ -949,13 +965,7 @@ pub fn fpatan(y_raw: [u8; 10], x_raw: [u8; 10], mode: RationalRoundingMode) -> O
     } else {
         ay.div(ax)
     };
-    // Below 2^-40 the hardware returns the rounded quotient itself, with PE.
-    let tiny = !ratio_swapped && !x.neg && t.exp <= -40;
-    let (angle, adj) = if tiny {
-        (t, Adj::Exact)
-    } else {
-        (atan_unit(t), Adj::Exact)
-    };
+    let (angle, adj) = atan_unit_adj(t);
     let pi = big_pi();
     let half_pi = pi.scaled(-1);
     // |y|/|x| angle in [0, pi/2]
@@ -982,11 +992,7 @@ pub fn fpatan(y_raw: [u8; 10], x_raw: [u8; 10], mode: RationalRoundingMode) -> O
     if y.neg {
         value = value.negated();
     }
-    let mut out = round_big(value, adj, mode)?;
-    if tiny {
-        out.inexact = true;
-    }
-    Some(out)
+    legacy(round_big(value, adj, legacy_ctl(mode)))
 }
 
 // ---------------------------------------------------------------------------------------------

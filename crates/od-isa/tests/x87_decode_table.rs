@@ -39,10 +39,11 @@ impl GuestMemory for Code {
 enum Expected {
     Form(X87Form),
     Image(X87ImageKind),
-    Transcendental(&'static str),
     /// FCMOVcc: the condition (0 B, 1 E, 2 BE, 3 U, 4 NB, 5 NE, 6 NBE, 7 NU) and the register.
     Fcmov(u8, u8),
     Refused,
+    /// An operation that is neither a form nor an image of the set.
+    Unmapped(String),
 }
 
 fn expected(op: u8, modrm: u8) -> Expected {
@@ -193,22 +194,22 @@ fn expected(op: u8, modrm: u8) -> Expected {
             0xec => f(X87Form::Const(Constant::Log10Two)),
             0xed => f(X87Form::Const(Constant::LnTwo)),
             0xee => f(X87Form::Const(Constant::Zero)),
-            0xf0 => Expected::Transcendental("f2xm1"),
-            0xf1 => Expected::Transcendental("fyl2x"),
-            0xf2 => Expected::Transcendental("fptan"),
-            0xf3 => Expected::Transcendental("fpatan"),
+            0xf0 => f(X87Form::F2xm1),
+            0xf1 => f(X87Form::Fyl2x),
+            0xf2 => f(X87Form::Fptan),
+            0xf3 => f(X87Form::Fpatan),
             0xf4 => f(X87Form::Fxtract),
             0xf5 => f(X87Form::Fprem1),
             0xf6 => f(X87Form::Fdecstp),
             0xf7 => f(X87Form::Fincstp),
             0xf8 => f(X87Form::Fprem),
-            0xf9 => Expected::Transcendental("fyl2xp1"),
+            0xf9 => f(X87Form::Fyl2xp1),
             0xfa => f(X87Form::Fsqrt),
-            0xfb => Expected::Transcendental("fsincos"),
+            0xfb => f(X87Form::Fsincos),
             0xfc => f(X87Form::Frndint),
             0xfd => f(X87Form::Fscale),
-            0xfe => Expected::Transcendental("fsin"),
-            0xff => Expected::Transcendental("fcos"),
+            0xfe => f(X87Form::Fsin),
+            0xff => f(X87Form::Fcos),
             _ => Expected::Refused,
         },
         // FCMOV: (cc id, index). DA: 0 B,1 E,2 BE,3 U ; DB: 4 NB,5 NE,6 NBE,7 NU
@@ -325,17 +326,7 @@ fn actual(op: &Operation, mode: InstructionMode) -> Expected {
     if let Some((k, _)) = x87_image_of(op, mode) {
         return Expected::Image(k);
     }
-    match op {
-        Operation::F2xm1 => Expected::Transcendental("f2xm1"),
-        Operation::Fyl2x => Expected::Transcendental("fyl2x"),
-        Operation::Fptan => Expected::Transcendental("fptan"),
-        Operation::Fpatan => Expected::Transcendental("fpatan"),
-        Operation::Fyl2xp1 => Expected::Transcendental("fyl2xp1"),
-        Operation::Fsincos => Expected::Transcendental("fsincos"),
-        Operation::Fsin => Expected::Transcendental("fsin"),
-        Operation::Fcos => Expected::Transcendental("fcos"),
-        _ => Expected::Transcendental("unmapped"),
-    }
+    Expected::Unmapped(format!("{op:?}"))
 }
 
 fn ctx(mode: InstructionMode) -> AccessContext {

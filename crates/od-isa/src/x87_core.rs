@@ -641,6 +641,29 @@ fn arithmetic_step(w: &Wide, c: Control, de: u8) -> Step<Ext80> {
     Step::new(pack_extended(w.sign, r.packed, p), r.flags | de, r.c1)
 }
 
+/// The rounding of the transcendental helpers (`x87_transcend`) through the one routine of this core:
+/// the magnitude `m * 2^e` (plus a sticky fraction below one unit of `m`) rounded to the extended
+/// precision under the rounding control of `c` (the precision control does not apply to them), with the
+/// overflow, tininess and denormal rules of the module documentation. Answers the value, the flags
+/// (PE, UE, OE; UE of an exact tiny result only when UM is unmasked) and C1.
+pub(crate) fn round_extended(
+    sign: bool,
+    m: u128,
+    e: i32,
+    sticky: bool,
+    c: Control,
+) -> (Ext80, u8, bool) {
+    let step = arithmetic_step(&Wide { sign, m, e, sticky }, c.extended(), 0);
+    (step.value, step.flags, step.c1)
+}
+
+/// The NaN and unsupported-operand screen of the arithmetic (SDM table 8-10) for other instruction
+/// families of the crate: the value and the flags (IE for an unsupported operand or a signaling NaN),
+/// `None` when every operand is a number.
+pub(crate) fn screen_operands(operands: &[Ext80]) -> Option<(Ext80, u8)> {
+    screen(operands).map(|step| (step.value, step.flags))
+}
+
 /// Pack the non-zero integer `magnitude` exactly (at most 64 bits).
 fn pack_integer(sign: bool, magnitude: u64) -> Ext80 {
     if magnitude == 0 {

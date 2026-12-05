@@ -1110,4 +1110,34 @@ mod tests {
         assert_eq!(single.len(), 1);
         assert_eq!(single[0]["vector"], 13);
     }
+
+    #[test]
+    fn a_far_call_is_executed_except_for_an_ldt_selector_or_a_64_bit_target() {
+        // The sandbox has a GDT (R3 code32 at 0x23, code64 at 0x33) and no LDT: the verdict "never" of
+        // `CALL FAR ptr16:32` in the corpus comes from selectors with TI = 1 (half of the garbage
+        // selectors of a static walk) and from the 64-bit segment, not from the form.
+        let verdict = |selector: u8| {
+            let code = [0x9a, 0x00, 0x10, 0x00, 0x10, selector, 0x00, 0xc3];
+            let file = pe32(0x1000, &[(0x1000, &code)], &[], &[]);
+            let (_, pe) = report(&format!("farcall{selector:02x}"), &file, true);
+            pe["exec"]["forms"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|form| form["form"] == "9A")
+                .map(|form| form["verdict"].as_str().unwrap().to_string())
+        };
+        assert_eq!(verdict(0x23), None, "a flat 32-bit target executes");
+        assert_eq!(
+            verdict(0x99),
+            None,
+            "a selector beyond the GDT is #GP(selector)"
+        );
+        assert_eq!(verdict(0x33).as_deref(), Some("never"), "64-bit target");
+        assert_eq!(
+            verdict(0x0c).as_deref(),
+            Some("never"),
+            "TI = 1: an LDT selector"
+        );
+    }
 }

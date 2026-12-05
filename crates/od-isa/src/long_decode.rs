@@ -4114,8 +4114,8 @@ fn x87_rax_operand(mode: InstructionMode, size: OperandSize) -> MemoryOperand {
 }
 
 /// The x87 form and memory operand of an operation of the FP member of the profile set, `None` for
-/// the operations the set does not run through [`crate::x87_exec::step`] (the transcendental forms,
-/// the image forms of [`x87_image_of`], FWAIT and everything that is not x87). The narrow `[RAX]`
+/// the operations the set does not run through [`crate::x87_exec::step`] (the image forms of
+/// [`x87_image_of`], FWAIT and everything that is not x87). The narrow `[RAX]`
 /// variants map to the same form as the general decode of the same encoding. `rflags` is read only
 /// by FCMOVcc, whose condition the pure step takes from the caller (SDM Vol. 2A FCMOVcc: the EFLAGS
 /// tests CF, ZF, PF).
@@ -4268,6 +4268,14 @@ pub fn x87_form_of(
         Operation::Fscale => form(X87Form::Fscale),
         Operation::Fprem => form(X87Form::Fprem),
         Operation::Fprem1 => form(X87Form::Fprem1),
+        Operation::Fsin => form(X87Form::Fsin),
+        Operation::Fcos => form(X87Form::Fcos),
+        Operation::F2xm1 => form(X87Form::F2xm1),
+        Operation::Fsincos => form(X87Form::Fsincos),
+        Operation::Fptan => form(X87Form::Fptan),
+        Operation::Fyl2x => form(X87Form::Fyl2x),
+        Operation::Fyl2xp1 => form(X87Form::Fyl2xp1),
+        Operation::Fpatan => form(X87Form::Fpatan),
         Operation::Fincstp => form(X87Form::Fincstp),
         Operation::Fdecstp => form(X87Form::Fdecstp),
         Operation::Fld1 => form(X87Form::Const(Constant::One)),

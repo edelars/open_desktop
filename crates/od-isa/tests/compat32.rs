@@ -3485,3 +3485,214 @@ fn int_n_under_tf_enters_the_kernel_and_the_trap_is_not_delivered_from_there() {
     assert_eq!(out.state.rip, cpl3_sweep::handler(0x2e));
     assert_eq!(out.state.debug_registers[6], None);
 }
+
+// ---- the oracle of the code-segment window: the access a form makes decides what CS does ------------
+
+/// What the decoder decides for `2E <form>`: `Read` (decodes), `Write` (`#GP(0)` at decode, the store
+/// through CS) or `Unknown` (a form whose access kind `Operation::modrm_access()` does not name).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Decided {
+    Read,
+    Write,
+    Unknown,
+}
+
+/// The operation of an instruction without the register numbers and names (so that `reg` values of the
+/// same form compare equal), as text.
+fn shape_of(instruction: &od_isa::long_decode::Instruction) -> String {
+    let mut text = format!("{:?}", instruction.operation);
+    for name in ["Rax", "Rcx", "Rdx", "Rbx", "Rsp", "Rbp", "Rsi", "Rdi"] {
+        text = text.replace(name, "R");
+    }
+    text.retain(|c| !c.is_ascii_digit());
+    text
+}
+
+/// [`decode`] on a machine built once (the sweep decodes tens of thousands of byte strings).
+fn decode_on(
+    memory: &mut SweepMemory,
+    bytes: &[u8],
+) -> Result<od_isa::long_decode::Instruction, DecodeError> {
+    memory.put(RIP, bytes);
+    memory.put(RIP + bytes.len() as u64, &[0x90; 16]);
+    od_isa::long_decode::decode(
+        memory,
+        RIP,
+        AccessContext {
+            mode: InstructionMode::Compatibility32,
+            privilege: PrivilegeLevel::Ring3,
+            origin: AccessOrigin::Explicit,
+        },
+    )
+}
+
+fn decided_by_cs(memory: &mut SweepMemory, bytes_without_segment: &[u8]) -> Decided {
+    let mut code = vec![0x2e];
+    code.extend_from_slice(bytes_without_segment);
+    match decode_on(memory, &code) {
+        Ok(_) => Decided::Read,
+        Err(DecodeError::Memory(od_isa::MemoryError::Architectural(_))) => Decided::Write,
+        Err(_) => Decided::Unknown,
+    }
+}
+
+/// Every `[mandatory prefix] opcode /r` with `mod = 00, rm = 101` (an absolute `disp32` operand), the
+/// eight `reg` values, then `disp32` and four immediate bytes: the opcode space of the primary, `0F`,
+/// `0F 38` and `0F 3A` maps under none of `66`, `F2`, `F3`.
+fn modrm_sweep() -> Vec<Vec<u8>> {
+    let is_prefix = |byte: u8| {
+        matches!(
+            byte,
+            0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | 0x66 | 0x67 | 0xf0 | 0xf2 | 0xf3
+        )
+    };
+    let mut opcodes: Vec<Vec<u8>> = Vec::new();
+    for byte in 0..=255u8 {
+        // `A0`..`A3` take an absolute offset in place of a ModR/M byte (the moffs forms below).
+        if !is_prefix(byte) && byte != 0x0f && !(0xa0..=0xa3).contains(&byte) {
+            opcodes.push(vec![byte]);
+        }
+        // `0F 38` and `0F 3A` are the escapes of the three-byte maps, swept below.
+        if byte != 0x38 && byte != 0x3a {
+            opcodes.push(vec![0x0f, byte]);
+        }
+    }
+    for map in [0x38, 0x3a] {
+        for byte in 0..=255u8 {
+            opcodes.push(vec![0x0f, map, byte]);
+        }
+    }
+    let mut out = Vec::new();
+    // The moffs forms `A0`..`A3` have no ModR/M byte: the absolute offset follows the opcode.
+    for mandatory in [None, Some(0x66u8)] {
+        for opcode in 0xa0..=0xa3u8 {
+            let mut code: Vec<u8> = mandatory.into_iter().collect();
+            code.push(opcode);
+            code.extend_from_slice(&OPERAND_OFFSET.to_le_bytes());
+            code.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+            out.push(code);
+        }
+    }
+    for mandatory in [None, Some(0x66u8), Some(0xf2), Some(0xf3)] {
+        for opcode in &opcodes {
+            for reg in 0..8u8 {
+                let mut code: Vec<u8> = mandatory.into_iter().collect();
+                code.extend_from_slice(opcode);
+                code.push(0x05 | (reg << 3));
+                code.extend_from_slice(&OPERAND_OFFSET.to_le_bytes());
+                code.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+                out.push(code);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn the_code_segment_decision_agrees_with_the_accesses_every_decodable_form_makes() {
+    let linear = OVERRIDE_BASES[3].2 + u64::from(OPERAND_OFFSET);
+    let mut reads = 0;
+    let mut writes = 0;
+    let mut unknown = std::collections::BTreeSet::new();
+    let mut inconclusive_reads = std::collections::BTreeSet::new();
+    let mut inconclusive_writes = std::collections::BTreeSet::new();
+    let mut violations = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let (_, mut decoder_memory) = compat_machine();
+    for body in modrm_sweep() {
+        let mut ds = vec![0x3e];
+        ds.extend_from_slice(&body);
+        let Ok(instruction) = decode_on(&mut decoder_memory, &ds) else {
+            continue;
+        };
+        // Forms that differ only in the register the `reg` field names are one form for this oracle.
+        let shape = shape_of(&instruction);
+        let has_memory_operand = shape.contains("Memory(");
+        if !seen.insert((body[..body.len() - 9].to_vec(), shape)) {
+            continue;
+        }
+        let decided = decided_by_cs(&mut decoder_memory, &body);
+        // Every general register is zero: a bit-string form (`BT m,r`) then addresses the first
+        // element. A form that reaches no memory with the seed x87 state (`FBSTP` needs a valid
+        // ST(0) and no pending exception) runs once more with a clean full stack.
+        let mut run = None;
+        for full_stack in [false, true] {
+            let (mut state, memory, cells) = table_machine(false);
+            for (index, register) in state.gpr.iter_mut().enumerate() {
+                if index != Register::Rsp as usize {
+                    *register = 0;
+                }
+            }
+            if full_stack {
+                let mut fp = cells.fp.borrow_mut();
+                fp.x87.tag_word = 0;
+                fp.x87.status_word &= 0x3800;
+                let top = usize::from(fp.x87.top());
+                fp.x87.registers[top] = [0, 0, 0, 0, 0, 0, 0, 0x80, 0xff, 0x3f];
+            }
+            let out = run_with(state, memory, &ds, 1, cells, true);
+            let reached = operand_accesses(&out)
+                .iter()
+                .any(|access| (linear..linear + 512).contains(&access.address));
+            run = Some(out);
+            if reached {
+                break;
+            }
+        }
+        let out = run.unwrap();
+        let accesses: Vec<_> = operand_accesses(&out)
+            .into_iter()
+            .filter(|access| (linear..linear + 512).contains(&access.address))
+            .collect();
+        let stores = accesses.iter().any(|access| {
+            matches!(
+                access.kind,
+                cpl3_sweep::DataAccess::Write | cpl3_sweep::DataAccess::Atomic
+            )
+        });
+        let intends = accesses
+            .iter()
+            .any(|access| access.kind == cpl3_sweep::DataAccess::ReadForWrite);
+        let label = format!("{ds:02x?}");
+        match decided {
+            Decided::Read => {
+                if !accesses.is_empty() {
+                    reads += 1;
+                } else if has_memory_operand {
+                    inconclusive_reads.insert(label.clone());
+                }
+                if stores || intends {
+                    violations.push(format!(
+                        "{label}: CS reads it, the form writes: {accesses:?}"
+                    ));
+                }
+            }
+            Decided::Write => {
+                if out.retired == 1 && !stores && !intends && !accesses.is_empty() {
+                    violations.push(format!(
+                        "{label}: CS refuses a store, the form only reads: {accesses:?}"
+                    ));
+                }
+                if stores || intends {
+                    writes += 1;
+                } else {
+                    inconclusive_writes.insert(label.clone());
+                }
+            }
+            Decided::Unknown => {
+                unknown.insert(format!("{:02x?}", instruction.opcode));
+            }
+        }
+    }
+    // Every form with a memory operand is decided by the decoder and checked against its accesses.
+    assert!(
+        unknown.is_empty(),
+        "forms `modrm_access` does not name: {unknown:?}"
+    );
+    assert!(
+        inconclusive_reads.is_empty() && inconclusive_writes.is_empty(),
+        "forms that reached no memory: reads {inconclusive_reads:?}, writes {inconclusive_writes:?}"
+    );
+    // The size of the checked set is pinned: a decoder that stops decoding a form must be noticed.
+    assert_eq!((reads, writes), (464, 298));
+}

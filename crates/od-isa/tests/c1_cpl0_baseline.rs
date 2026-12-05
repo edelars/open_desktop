@@ -42,6 +42,26 @@ const INTENTIONAL_ENCODINGS: &[(&str, &str, fn(&[u8]) -> bool)] = &[
         },
     ),
     (
+        "D9 F0..FF transcendental forms (F2XM1, FYL2X, FPTAN, FPATAN, FYL2XP1, FSINCOS, FSIN, FCOS)",
+        "S8-24 (x87 transcendental forms over their whole domain): the forms moved from the bounded S2-32 profile to the general x87 step, so the FP member of the set executes them (a masked exception or an empty stack is the architectural response, an operand outside the domain the SDM defines is still `Unsupported`); the recorded `X87 P D9` groups hold the earlier outcome (`Unsupported`), so the eight encodings are excluded from the group digests",
+        |bytes| {
+            cpl3_sweep::decode(bytes).is_ok_and(|instruction| {
+                use od_isa::long_decode::Operation as Op;
+                matches!(
+                    instruction.operation,
+                    Op::F2xm1
+                        | Op::Fyl2x
+                        | Op::Fptan
+                        | Op::Fpatan
+                        | Op::Fyl2xp1
+                        | Op::Fsincos
+                        | Op::Fsin
+                        | Op::Fcos
+                )
+            })
+        },
+    ),
+    (
         "0F 00 /4, /5 refused on G0 or new",
         "C1-5c: VERR (0F 00 /4) and the VERW forms (0F 00 /5) without VerwGdt/VerwMem decode as \
          DescriptorQuery (not decoded on G0); of the narrow forms only the two G0 refused change: \

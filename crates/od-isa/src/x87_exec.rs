@@ -48,6 +48,7 @@ use crate::x87_core::{
     Class, CompareKind, Constant, Control, Ext80, Flags, IntWidth, IntegerRounding, Outcome,
     Relation,
 };
+use crate::x87_transcend::{X87Trig, domain as tr};
 
 const IE: u16 = 0x0001;
 const ES: u16 = 0x0080;
@@ -205,6 +206,18 @@ pub enum X87Form {
     Fscale,
     Fprem,
     Fprem1,
+    /// FSIN, FCOS, F2XM1: ST(0) in, ST(0) out.
+    Fsin,
+    Fcos,
+    F2xm1,
+    /// FSINCOS: ST(0) = sine in place, the cosine is pushed. FPTAN: ST(0) = tangent in place, 1.0 is
+    /// pushed.
+    Fsincos,
+    Fptan,
+    /// FYL2X, FYL2XP1, FPATAN: ST(1) = result, then pop.
+    Fyl2x,
+    Fyl2xp1,
+    Fpatan,
     Fxch(u8),
     Fnop,
     Fincstp,
@@ -608,6 +621,14 @@ impl Machine {
             X87Form::Fscale => self.binary_st1(fp::scale),
             X87Form::Fprem => self.prem(false),
             X87Form::Fprem1 => self.prem(true),
+            X87Form::Fsin => self.trig_unary(tr::sin),
+            X87Form::Fcos => self.trig_unary(tr::cos),
+            X87Form::F2xm1 => self.f2xm1(),
+            X87Form::Fsincos => self.trig_push(true),
+            X87Form::Fptan => self.trig_push(false),
+            X87Form::Fyl2x => self.binary_pop(tr::y_log2_x),
+            X87Form::Fyl2xp1 => self.binary_pop(tr::y_log2_x_plus_1),
+            X87Form::Fpatan => self.binary_pop(|st0, st1, ctl| tr::atan2(st1, st0, ctl)),
             X87Form::Fxch(index) => {
                 Self::check_index(index)?;
                 self.fxch(index)
@@ -981,6 +1002,109 @@ impl Machine {
         let (significand, exponent) = self.commit(outcome)?;
         self.write(0, exponent);
         self.push(significand);
+        Ok(())
+    }
+
+    /// The refusal of a transcendental operand the SDM leaves undefined.
+    fn undefined() -> X87Stop {
+        X87Stop::Unsupported("x87 transcendental operand outside the defined domain")
+    }
+
+    /// FSIN, FCOS: ST(0) in, ST(0) out. C2 is the range flag of the reduction: 1 and the operand
+    /// unchanged for `|x| >= 2^63`, else cleared. An empty ST(0) is the stack underflow response.
+    fn trig_unary(
+        &mut self,
+        operation: impl Fn(Ext80, Control) -> Option<Outcome<X87Trig<Ext80>>>,
+    ) -> Res {
+        let ctl = self.control()?;
+        if self.is_empty(0) {
+            self.stack_fault(false)?;
+            self.write(0, Ext80::indefinite());
+            return Ok(());
+        }
+        let outcome = operation(self.read(0), ctl).ok_or_else(Self::undefined)?;
+        match self.commit(outcome)? {
+            X87Trig::OutOfRange => {
+                self.set_c1(false);
+                self.set_cc_partial(true);
+            }
+            X87Trig::Done(value) => {
+                self.set_cc_partial(false);
+                self.write(0, value);
+            }
+        }
+        Ok(())
+    }
+
+    /// F2XM1: ST(0) in, ST(0) out; C0, C2 and C3 stay.
+    fn f2xm1(&mut self) -> Res {
+        let ctl = self.control()?;
+        if self.is_empty(0) {
+            self.stack_fault(false)?;
+            self.write(0, Ext80::indefinite());
+            return Ok(());
+        }
+        let outcome = tr::exp2m1(self.read(0), ctl).ok_or_else(Self::undefined)?;
+        let value = self.commit(outcome)?;
+        self.write(0, value);
+        Ok(())
+    }
+
+    /// FSINCOS (`both`) and FPTAN: ST(0) is replaced and one value is pushed (the cosine, or 1.0).
+    /// An empty ST(0) or a full register below TOP is the stack fault response of FXTRACT; for
+    /// `|x| >= 2^63` nothing else changes (C2 = 1).
+    fn trig_push(&mut self, both: bool) -> Res {
+        let ctl = self.control()?;
+        let full = !self.push_slot_free();
+        if self.is_empty(0) || full {
+            self.stack_fault(full)?;
+            self.write(0, Ext80::indefinite());
+            self.push(Ext80::indefinite());
+            return Ok(());
+        }
+        let x = self.read(0);
+        let (first, second) = if both {
+            let outcome = tr::sincos(x, ctl).ok_or_else(Self::undefined)?;
+            match self.commit(outcome)? {
+                X87Trig::OutOfRange => return self.out_of_range(),
+                X87Trig::Done((sine, cosine)) => (sine, cosine),
+            }
+        } else {
+            let outcome = tr::tan(x, ctl).ok_or_else(Self::undefined)?;
+            match self.commit(outcome)? {
+                X87Trig::OutOfRange => return self.out_of_range(),
+                X87Trig::Done(tangent) => (tangent, Ext80::ONE),
+            }
+        };
+        self.set_cc_partial(false);
+        self.write(0, first);
+        self.push(second);
+        Ok(())
+    }
+
+    fn out_of_range(&mut self) -> Res {
+        self.set_c1(false);
+        self.set_cc_partial(true);
+        Ok(())
+    }
+
+    /// FYL2X, FYL2XP1, FPATAN: ST(1) = operation(ST(0), ST(1)), then pop; both registers must be full
+    /// (otherwise the indefinite is stored in ST(1) and the pop still happens).
+    fn binary_pop(
+        &mut self,
+        operation: impl Fn(Ext80, Ext80, Control) -> Option<Outcome<Ext80>>,
+    ) -> Res {
+        let ctl = self.control()?;
+        if self.is_empty(0) || self.is_empty(1) {
+            self.stack_fault(false)?;
+            self.write(1, Ext80::indefinite());
+            self.pop();
+            return Ok(());
+        }
+        let outcome = operation(self.read(0), self.read(1), ctl).ok_or_else(Self::undefined)?;
+        let value = self.commit(outcome)?;
+        self.write(1, value);
+        self.pop();
         Ok(())
     }
 
