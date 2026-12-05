@@ -553,6 +553,40 @@ final class ControlClientV2XCTests: XCTestCase {
 
     // MARK: 2. client over a socketpair with a fake VMHost
 
+    /// Review of 7a, test 4: PREPARE_INSTALL goes only through `prepareInstall(_:completion:)` (the frame is built, written and zeroed there);
+    /// the generic `send` refuses it and writes nothing; the bytes that arrive are the real frame; FINISH_INSTALL is the kind 15 without payload.
+    func testPrepareInstallOnlyThroughItsOwnMethodAndFinishInstallOverTheSocket() throws {
+        let rig = try makeRig { host, request in
+            let id = request.frame.requestID
+            switch request.frame.kind {
+            case .prepareInstall, .finishInstall: host.send(ack(request.frame.kind, state: .stopped, id: id))
+            default: break
+            }
+        }
+        XCTAssertTrue(rig.log.wait { $0.contains(.ready) })
+        let generic = reply { rig.client.send(.prepareInstall(ControlV2PrepareInstall(user: Array("od8".utf8), password: ControlV2Secret.utf8(of: "pw"))), completion: $0) }
+        guard case .failure(.invalidArgument)? = generic else { return XCTFail("\(String(describing: generic))") }
+        XCTAssertEqual(rig.host.received.map { $0.frame.kind }, [.hello], "nothing of PREPARE_INSTALL was written by the generic send")
+        // A half pair in the manual mode is refused by the client before a byte is written.
+        let half = ControlV2PrepareInstall(flags: ControlV2PrepareInstall.flagManual, user: Array("od8".utf8), password: ControlV2Secret(bytes: []))
+        guard case .failure(.invalidArgument)? = reply({ rig.client.prepareInstall(half, completion: $0) }) else { return XCTFail("half pair") }
+        XCTAssertEqual(rig.host.received.count, 1)
+        // The own method: the frame is complete on the wire.
+        let good = ControlV2PrepareInstall(user: Array("od8".utf8), password: ControlV2Secret.utf8(of: "pw"))
+        XCTAssertEqual(reply { rig.client.prepareInstall(good, completion: $0) }, .success(.ack(ControlV2Ack(ackedKind: 14, state: 1))))
+        let received = try XCTUnwrap(rig.host.received.last)
+        XCTAssertEqual(received.frame.kind, .prepareInstall)
+        let parsed = try ControlV2PrepareInstall.parse(received.frame.payload)
+        XCTAssertEqual(parsed.user, Array("od8".utf8))
+        XCTAssertEqual(parsed.password.withBytes { Array($0) }, Array("pw".utf8))
+        XCTAssertEqual(reply { rig.client.finishInstall(completion: $0) }, .success(.ack(ControlV2Ack(ackedKind: 15, state: 1))))
+        let last = try XCTUnwrap(rig.host.received.last)
+        XCTAssertEqual(last.frame.kind, .finishInstall)
+        XCTAssertTrue(last.frame.payload.isEmpty)
+        rig.host.close()
+    }
+
+
     func testLifecycleOverTheSocketAndTheOrderOfEventsAndAnswers() throws {
         let rig = try makeRig { host, request in
             let id = request.frame.requestID

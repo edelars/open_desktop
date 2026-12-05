@@ -7,7 +7,13 @@ Steps: `cargo build -p od-host` (the staticlib that only `od-vmhost` links), `sw
     OpenDesktop.app/Contents/Info.plist
     OpenDesktop.app/Contents/MacOS/OpenDesktop      (no engine, no JIT entitlement)
     OpenDesktop.app/Contents/Helpers/od-vmhost      (allow-jit, apps/vmhost/Configuration/vmhost.entitlements)
+    OpenDesktop.app/Contents/Helpers/od-runner      (optional, `--runner PATH`: allow-jit, the same entitlements as od-vmhost)
     OpenDesktop.app/Contents/Resources/ThirdParty/utf8proc/LICENSE.md
+
+`od-runner` is the child process of VMHost for the profile `windows-x64` (`od-runner windows-install ...`, docs/specs/CLI.md 9.3). VMHost looks
+for it next to its own executable, so the slot is `Contents/Helpers/od-runner`. This script never builds it (no `cargo build -p od-runner`): the
+caller passes an existing executable, in practice a debug build for development. Without `--runner` the bundle has no Windows support and
+VMHost does not offer the profile. The release signing, hardened-runtime review of the runner and notarization belong to stage 12.
 
 The helper is signed first, then the application bundle (the same order as tests/system/vmhost_app_bundle_smoke.sh).
 Both use `--options runtime`; the application has no JIT entitlement and no App Sandbox (ADR-0006 (b)).
@@ -44,6 +50,8 @@ UTF8PROC_LICENSE = APPS / "macos" / "Sources" / "ODUtf8proc" / "LICENSE.md"
 LOCALIZATION_RESOURCES = APPS / "macos" / "Resources"
 APP_EXECUTABLE = "OpenDesktop"
 HELPER_RELATIVE = Path("Contents") / "Helpers" / "od-vmhost"
+# The child of VMHost for profile 128: VMHost resolves `od-runner` next to its own executable (apps/vmhost/Sources/ControlV2Host.swift).
+RUNNER_RELATIVE = Path("Contents") / "Helpers" / "od-runner"
 # Keep in sync with VMHostLocation.bundledRelativePath in apps/macos/Sources/App/AppOptions.swift.
 DEFAULT_OUTPUT = ROOT / "target" / "app-bundle"
 FIRMWARE_RESOURCE = Path("Contents/Resources/Firmware/firmware.bin")
@@ -238,13 +246,15 @@ def build_products(configuration: str, pin: Path | None = None) -> Path:
     return bin_path
 
 
-def assemble(bin_path: Path, output: Path, codesign: str, tools: tuple[Path, bytes, str, str] | None = None, firmware: tuple[Path, str] | None = None) -> Path:
+def assemble(bin_path: Path, output: Path, codesign: str, tools: tuple[Path, bytes, str, str] | None = None, firmware: tuple[Path, str] | None = None,
+             runner: Path | None = None) -> Path:
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".opendesktop-", dir=output) as temp:
-        return assemble_staged(bin_path, Path(temp) / "OpenDesktop.app", output / "OpenDesktop.app", codesign, tools, firmware)
+        return assemble_staged(bin_path, Path(temp) / "OpenDesktop.app", output / "OpenDesktop.app", codesign, tools, firmware, runner)
 
 
-def assemble_staged(bin_path: Path, app: Path, destination: Path, codesign: str, tools: tuple[Path, bytes, str, str] | None, firmware: tuple[Path, str] | None = None) -> Path:
+def assemble_staged(bin_path: Path, app: Path, destination: Path, codesign: str, tools: tuple[Path, bytes, str, str] | None, firmware: tuple[Path, str] | None = None,
+                    runner: Path | None = None) -> Path:
     macos_dir = app / "Contents" / "MacOS"
     helper = app / HELPER_RELATIVE
     macos_dir.mkdir(parents=True)
@@ -253,6 +263,9 @@ def assemble_staged(bin_path: Path, app: Path, destination: Path, codesign: str,
     license_dir.mkdir(parents=True)
     shutil.copy2(bin_path / APP_EXECUTABLE, macos_dir / APP_EXECUTABLE)
     shutil.copy2(bin_path / "od-vmhost", helper)
+    runner_helper = app / RUNNER_RELATIVE
+    if runner is not None:
+        shutil.copy2(runner, runner_helper)
     shutil.copy2(INFO_PLIST, app / "Contents" / "Info.plist")
     shutil.copy2(APP_ICON, app / "Contents" / "Resources" / APP_ICON.name)
     shutil.copy2(UTF8PROC_LICENSE, license_dir / "LICENSE.md")
@@ -278,8 +291,13 @@ def assemble_staged(bin_path: Path, app: Path, destination: Path, codesign: str,
         verify_bundle_tools(helper, resource, catalog, digest)
     run(["plutil", "-lint", str(app / "Contents" / "Info.plist")])
     run([codesign, "--force", "--sign", "-", "--options", "runtime", "--entitlements", str(VMHOST_ENTITLEMENTS), str(helper)])
+    if runner is not None:
+        # The executor runs generated code: it needs the same allow-jit as VMHost. Signed before the application, like the other helper.
+        run([codesign, "--force", "--sign", "-", "--options", "runtime", "--entitlements", str(VMHOST_ENTITLEMENTS), str(runner_helper)])
     run([codesign, "--force", "--sign", "-", "--options", "runtime", "--entitlements", str(APP_ENTITLEMENTS), str(app)])
     run([codesign, "--verify", "--strict", "--verbose=2", str(helper)])
+    if runner is not None:
+        run([codesign, "--verify", "--strict", "--verbose=2", str(runner_helper)])
     run([codesign, "--verify", "--strict", "--deep", "--verbose=2", str(app)])
     if tools:
         verify_bundle_tools(helper, resource, catalog, digest)
@@ -312,6 +330,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--tools-sha256", help="expected full raw image SHA-256")
     parser.add_argument("--image-tool", type=Path, help="existing od-image-tool executable")
     parser.add_argument("--with-firmware", action="store_true", help="build and package the project firmware ROM")
+    parser.add_argument("--runner", type=Path, help="existing od-runner executable to put into Contents/Helpers/od-runner (profile windows-x64; never built here)")
     args = parser.parse_args(argv)
     supplied = (args.tools_manifest, args.tools_raw, args.tools_sha256, args.image_tool)
     if any(supplied) and not all(supplied):
@@ -324,6 +343,9 @@ def main(argv: list[str]) -> int:
         if not required.is_file():
             print(f"error: missing {required}", file=sys.stderr)
             return 1
+    if args.runner is not None and not (args.runner.is_file() and os.access(args.runner, os.X_OK)):
+        print(f"error: --runner is not an executable file: {args.runner}", file=sys.stderr)
+        return 1
     try:
         with tempfile.TemporaryDirectory(prefix="od-tools-") as staging_name:
             staging = Path(staging_name)
@@ -343,7 +365,7 @@ def main(argv: list[str]) -> int:
                 bin_path = build_products(args.configuration, pin)
             if tools:
                 verify_pin(bin_path / "od-vmhost", hashlib.sha256(tools[1]).digest())
-            app = assemble(bin_path, args.output.resolve(), args.codesign, tools, firmware)
+            app = assemble(bin_path, args.output.resolve(), args.codesign, tools, firmware, args.runner.resolve() if args.runner else None)
     except (BuildError, OSError, ValueError, json.JSONDecodeError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1

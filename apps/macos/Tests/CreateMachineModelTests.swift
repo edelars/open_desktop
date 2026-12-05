@@ -123,10 +123,11 @@ final class CreateMachineModelTests: XCTestCase {
 
     func testProfilesAreTheClosedListAndLabeledTestOnly() {
         let model = makeModel(name: "x")
-        XCTAssertEqual(model.profileChoices.map(\.profile.rawValue), ["display-test-pattern", "display-two-screens-test"])
+        XCTAssertEqual(model.profileChoices.map(\.profile.rawValue), ["display-test-pattern", "display-two-screens-test", "windows-x64"])
         XCTAssertEqual(model.profileChoices.map(\.profile), MachineProfile.allCases)
         let testProfileDetail = AppLocalization.string("create.profile-test-detail", defaultValue: "Test only, no guest")
-        for choice in model.profileChoices { XCTAssertEqual(choice.detail, testProfileDetail, choice.title) }
+        for choice in model.profileChoices where !choice.profile.hasGuest { XCTAssertEqual(choice.detail, testProfileDetail, choice.title) }
+        XCTAssertNotEqual(model.profileChoices.last?.detail, testProfileDetail, "Windows is not a test profile")
         XCTAssertEqual(model.profile, .displayTestPattern)
         XCTAssertTrue(model.advance())
         XCTAssertEqual(model.currentStep, .profile)
@@ -357,7 +358,7 @@ final class CreateMachineModelTests: XCTestCase {
 
     func testStepsGoInOrderAndBackKeepsTheValues() {
         let model = makeModel(name: "x")
-        XCTAssertEqual(CreateMachineStep.allCases, [.name, .profile, .memory, .disk, .summary])
+        XCTAssertEqual(model.activeSteps, [.name, .profile, .memory, .disk, .summary], "a test profile has no ISO and no account")
         XCTAssertEqual(model.currentStep, .name)
         model.back()
         XCTAssertEqual(model.currentStep, .name)
@@ -367,7 +368,7 @@ final class CreateMachineModelTests: XCTestCase {
         model.diskCapacityBytes = 4096
         var seen: [CreateMachineStep] = [model.currentStep]
         while model.advance() { seen.append(model.currentStep) }
-        XCTAssertEqual(seen, CreateMachineStep.allCases)
+        XCTAssertEqual(seen, model.activeSteps)
         XCTAssertFalse(model.advance(), "no step after the summary")
         for _ in 0..<4 { model.back() }
         XCTAssertEqual(model.currentStep, .name)
@@ -402,7 +403,7 @@ final class CreateMachineModelTests: XCTestCase {
     // MARK: cancellation
 
     func testCancelAtAnyStepCreatesNothing() throws {
-        for stopAt in CreateMachineStep.allCases {
+        for stopAt in makeModel().activeSteps {
             let model = makeModel(name: "Cancel \(stopAt.rawValue)")
             model.diskEnabled = true
             model.diskCapacityBytes = 1 << 20
@@ -444,5 +445,181 @@ final class CreateMachineModelTests: XCTestCase {
         XCTAssertNotNil(model.confirm())
         model.cancel()
         XCTAssertEqual(model.phase, .confirmed)
+    }
+
+    // MARK: profile windows-x64 (slice 7a)
+
+    private func makeISO(bytes: Int = 2048) throws -> URL {
+        try makeLibraryDirectory()
+        let url = root.appendingPathComponent("install-\(UUID().uuidString).iso")
+        try Data(repeating: 1, count: bytes).write(to: url)
+        return url
+    }
+
+    /// A model for the profile whose picker answers `picked` (no panel is ever shown) and whose bookmark is plain.
+    private func makeWindowsModel(mode: InstallMode, account: ManualAccount = .default, picked: URL? = nil) -> CreateMachineModel {
+        var environment = CreateMachineEnvironment(hostMemoryBytes: 64 << 30, defaultDirectory: library, availableSpace: { [unowned self] _ in self.free })
+        environment.pickISO = { picked }
+        environment.makeBookmark = { try $0.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) }
+        let model = CreateMachineModel(environment: environment, name: "Win")
+        model.profile = .windowsX64
+        model.installMode = mode
+        model.manualAccount = account
+        return model
+    }
+
+    func testStepsDependOnTheProfileAndTheMode() {
+        XCTAssertEqual(makeModel(name: "x").activeSteps, [.name, .profile, .memory, .disk, .summary])
+        XCTAssertEqual(InstallMode.default, .manual)
+        XCTAssertEqual(ManualAccount.default, .local, "the default of the manual account is ONE constant")
+        XCTAssertEqual(makeWindowsModel(mode: .manual, account: .local).activeSteps, [.name, .profile, .iso, .account, .memory, .disk, .summary])
+        XCTAssertEqual(makeWindowsModel(mode: .manual, account: .none).activeSteps, [.name, .profile, .iso, .memory, .disk, .summary])
+        XCTAssertEqual(makeWindowsModel(mode: .unattended, account: .none).activeSteps, [.name, .profile, .iso, .account, .memory, .disk, .summary])
+        let model = makeWindowsModel(mode: .manual, account: .none)
+        XCTAssertEqual(model.stepCount, 6)
+    }
+
+    func testWindowsProfileDefaultsAndLimits() {
+        let model = makeWindowsModel(mode: .manual, account: .none)
+        XCTAssertEqual(model.memoryMiB, 4096)
+        XCTAssertTrue(model.diskEnabled, "the disk is not optional for Windows")
+        XCTAssertEqual(model.diskCapacityBytes, 64 * gib)
+        model.memoryMiB = 4095
+        XCTAssertEqual(messages(model, .memory).count, 1)
+        model.memoryMiB = 4096
+        XCTAssertTrue(model.errors(for: .memory).isEmpty)
+        model.diskCapacityBytes = 63 * gib
+        XCTAssertEqual(model.errors(for: .disk).count, 1)
+        model.diskCapacityBytes = 1024 * gib
+        XCTAssertEqual(model.errors(for: .disk).count, 1)
+        model.diskCapacityBytes = 1023 * gib
+        XCTAssertTrue(model.errors(for: .disk).isEmpty)
+        // Back to a test profile: the disk is optional again.
+        model.profile = .displayTestPattern
+        XCTAssertFalse(model.diskEnabled)
+    }
+
+    func testTheIsoStepIsMandatoryAndTheFilePickerIsInjected() throws {
+        // A cancelled picker leaves the step with an error: the wizard cannot go on without an ISO.
+        let cancelled = makeWindowsModel(mode: .manual, account: .none, picked: nil)
+        XCTAssertTrue(cancelled.advance()); XCTAssertTrue(cancelled.advance())
+        XCTAssertEqual(cancelled.currentStep, .iso)
+        XCTAssertFalse(cancelled.canAdvance)
+        XCTAssertFalse(cancelled.advance())
+        cancelled.chooseISO()
+        XCTAssertNil(cancelled.isoURL)
+        XCTAssertFalse(cancelled.canAdvance)
+        // A missing file, an empty file and a directory are errors of the step.
+        let missing = makeWindowsModel(mode: .manual, account: .none, picked: root.appendingPathComponent("nope.iso"))
+        _ = missing.advance(); _ = missing.advance()
+        missing.chooseISO()
+        XCTAssertFalse(missing.canAdvance, "no bookmark can be made of a missing file")
+        let empty = try makeISO(bytes: 0)
+        let emptyModel = makeWindowsModel(mode: .manual, account: .none, picked: empty)
+        _ = emptyModel.advance(); _ = emptyModel.advance()
+        emptyModel.chooseISO()
+        XCTAssertFalse(emptyModel.canAdvance)
+        // A real file passes, and the bookmark is kept (a bookmark, never a path).
+        let iso = try makeISO()
+        let ok = makeWindowsModel(mode: .manual, account: .none, picked: iso)
+        _ = ok.advance(); _ = ok.advance()
+        ok.chooseISO()
+        XCTAssertEqual(ok.isoURL, iso)
+        XCTAssertNotNil(ok.isoBookmark)
+        XCTAssertTrue(ok.canAdvance)
+        // The file vanishes after it was chosen: the summary cannot be confirmed.
+        _ = ok.advance(); _ = ok.advance(); _ = ok.advance()
+        XCTAssertEqual(ok.currentStep, .summary)
+        XCTAssertTrue(ok.canConfirm)
+        try FileManager.default.removeItem(at: iso)
+        XCTAssertFalse(ok.canConfirm)
+        XCTAssertNil(ok.confirm())
+        // A failing bookmark is a problem of the step, not a silent path.
+        var environment = CreateMachineEnvironment(hostMemoryBytes: 64 << 30, defaultDirectory: library, availableSpace: { _ in 1 << 40 })
+        let other = try makeISO()
+        environment.pickISO = { other }
+        environment.makeBookmark = { _ in throw NSError(domain: "test", code: 1) }
+        let failing = CreateMachineModel(environment: environment, name: "Win")
+        failing.profile = .windowsX64
+        _ = failing.advance(); _ = failing.advance()
+        failing.chooseISO()
+        XCTAssertNil(failing.isoURL)
+        XCTAssertFalse(failing.canAdvance)
+    }
+
+    func testAccountStepValidatesTheNameAndThePassword() throws {
+        let model = makeWindowsModel(mode: .unattended, picked: try makeISO())
+        _ = model.advance(); _ = model.advance(); model.chooseISO(); _ = model.advance()
+        XCTAssertEqual(model.currentStep, .account)
+        func problems(_ user: String, _ password: String, _ confirmation: String? = nil) -> Int {
+            model.userName = user; model.password = password; model.passwordConfirmation = confirmation ?? password
+            return model.errors(for: .account).count
+        }
+        XCTAssertEqual(problems("", "x"), 1, "empty name")
+        XCTAssertEqual(problems("od8", ""), 1, "empty password")
+        XCTAssertEqual(problems("имя", "x"), 1, "not ASCII")
+        XCTAssertEqual(problems(String(repeating: "a", count: 21), "x"), 1, "longer than 20")
+        XCTAssertEqual(problems("Administrator", "x"), 1, "built-in name, without case")
+        XCTAssertEqual(problems("guest", "x"), 1)
+        XCTAssertEqual(problems("od8", "line\nbreak"), 1, "no LF")
+        XCTAssertEqual(problems("od8", "cr\rhere"), 1, "no CR")
+        XCTAssertEqual(problems("od8", String(repeating: "p", count: 128)), 1, "longer than 127")
+        XCTAssertEqual(problems("od8", "secret", "other"), 1, "confirmation differs")
+        XCTAssertEqual(problems("", "", "x"), 3)
+        XCTAssertEqual(problems("od8-test_1", String(repeating: "p", count: 127)), 0)
+        XCTAssertTrue(model.canAdvance)
+    }
+
+    func testSummaryWarnsAboutWhatTheAdrNames() throws {
+        func warnings(_ model: CreateMachineModel) -> Set<String> { Set(model.warnings(for: .summary).map(\.message)) }
+        func text(_ key: String) -> String { AppLocalization.string(key, defaultValue: "") }
+        let iso = try makeISO()
+        let unattended = makeWindowsModel(mode: .unattended, picked: iso)
+        _ = unattended.advance(); _ = unattended.advance(); unattended.chooseISO(); _ = unattended.advance()
+        unattended.userName = "od8"; unattended.password = "pw"; unattended.passwordConfirmation = "pw"
+        for _ in 0..<4 { _ = unattended.advance() }
+        XCTAssertEqual(unattended.currentStep, .summary)
+        let shown = warnings(unattended)
+        for key in ["create.warn-autologon", "create.warn-edition", "create.warn-no-input", "create.warn-durability", "create.warn-space", "create.warn-duration"] {
+            XCTAssertTrue(shown.contains(text(key)), key)
+        }
+        let manual = makeWindowsModel(mode: .manual, account: .none, picked: iso)
+        _ = manual.advance(); _ = manual.advance(); manual.chooseISO(); _ = manual.advance(); _ = manual.advance(); _ = manual.advance()
+        XCTAssertEqual(manual.currentStep, .summary)
+        let manualShown = warnings(manual)
+        for key in ["create.warn-manual", "create.warn-manual-stop", "create.warn-manual-latency", "create.warn-durability", "create.warn-space", "create.warn-duration"] {
+            XCTAssertTrue(manualShown.contains(text(key)), key)
+        }
+        XCTAssertFalse(manualShown.contains(text("create.warn-autologon")))
+        // The summary never shows the password, not even its length.
+        let lines = unattended.summaryLines().flatMap { [$0.label, $0.value] }
+        XCTAssertFalse(lines.contains("pw"))
+        XCTAssertTrue(unattended.summaryLines().contains { $0.value == "od8" })
+    }
+
+    func testConfirmOfAWindowsMachineBuildsTheFinalConfigAndDropsThePassword() throws {
+        let iso = try makeISO()
+        let model = makeWindowsModel(mode: .unattended, picked: iso)
+        _ = model.advance(); _ = model.advance(); model.chooseISO(); _ = model.advance()
+        model.userName = "od8"; model.password = "pw-secret"; model.passwordConfirmation = "pw-secret"
+        for _ in 0..<4 { _ = model.advance() }
+        let plan = try XCTUnwrap(model.confirm())
+        XCTAssertEqual(plan.config.machineProfile, .windowsX64)
+        XCTAssertEqual(plan.config.disks, [BundleDisk(location: .inBundle(name: "system.raw"))])
+        XCTAssertNotNil(plan.config.bootMedia)
+        XCTAssertEqual(plan.disk?.name, "system.raw")
+        XCTAssertEqual(plan.install?.mode, .unattended)
+        XCTAssertEqual(plan.install?.user, "od8")
+        XCTAssertEqual(model.password, ""); XCTAssertEqual(model.passwordConfirmation, "")
+        XCTAssertEqual(plan.creationConfigure.machineProfile, 128)
+        // The request is built in the ONE place; the manual mode without an account has no name and no password.
+        let request = try XCTUnwrap(plan.install?.prepareRequest())
+        XCTAssertEqual(request.mode, .unattended)
+        let manualPlan = CreateMachineInstallPlan(mode: .manual, manualAccount: .none, isoURL: iso, user: "", password: nil)
+        XCTAssertEqual(manualPlan.prepareRequest().flags, ControlV2PrepareInstall.flagManual)
+        XCTAssertFalse(manualPlan.sendsAccount)
+        XCTAssertTrue(CreateMachineInstallPlan(mode: .manual, manualAccount: .local, isoURL: iso, user: "a", password: nil).sendsAccount)
+        // Nothing was created by the model.
+        XCTAssertNil(entries(of: library)?.first { $0.hasSuffix(".odvm") })
     }
 }

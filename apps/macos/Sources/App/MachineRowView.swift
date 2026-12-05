@@ -6,6 +6,10 @@ import ODLocalization
 struct MachineRowView: View {
     @ObservedObject var machine: MachineController
     let hasIdentityConflict: Bool
+    /// "Повторить установку" opens the sheet of the library; `nil` where the row has no library (the tests).
+    var onRetryInstall: ((MachineController) -> Void)?
+    /// "Завершить установку" (manual mode) opens the confirmation of the library.
+    var onFinishInstall: ((MachineController) -> Void)?
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
@@ -34,6 +38,30 @@ struct MachineRowView: View {
                         Text(issue.description).font(.caption2).foregroundColor(.secondary).textSelection(.enabled)
                     }
                     .font(.caption)
+                }
+                if let install = machine.installStatus {
+                    Text(install.text)
+                        .font(.caption)
+                        .foregroundColor(installColor(install))
+                        .accessibilityIdentifier("machine-install-status")
+                    HStack(spacing: 8) {
+                        if machine.canRetryInstall {
+                            Button(machine.installStatus == .manualInstalling
+                                ? AppLocalization.string("install.restart-button", defaultValue: "Start Over…")
+                                : AppLocalization.string("install.retry-button", defaultValue: "Repeat Installation…")) { onRetryInstall?(machine) }
+                                .accessibilityIdentifier("machine-retry-install")
+                        }
+                        if machine.canFinishManualInstall {
+                            Button(AppLocalization.string("install.finish-manual", defaultValue: "Finish Installation")) { onFinishInstall?(machine) }
+                                .accessibilityIdentifier("machine-finish-install")
+                        }
+                    }
+                }
+                if machine.installStatus == .manualInstalling {
+                    Text(AppLocalization.string("install.manual-stop-warning", defaultValue: "Stopping the machine is the same as cutting the power. Shut Windows down from its own Start menu when you can."))
+                        .font(.caption2).foregroundColor(.secondary)
+                    Text(AppLocalization.string("install.manual-latency-hint", defaultValue: "The machine may answer the keyboard and mouse with a delay: wait for the screen to change before pressing again."))
+                        .font(.caption2).foregroundColor(.secondary)
                 }
                 if hasIdentityConflict {
                     Text(AppLocalization.string("Тот же идентификатор, что у другой машины в списке (копия каталога). Они не объединены.", defaultValue: "This machine has the same ID as another list entry (a copied folder). They are treated separately."))
@@ -91,6 +119,14 @@ struct MachineRowView: View {
     /// A bundle that cannot be read is shown by its class (incompatible, damaged, missing); otherwise by the event-driven state.
     private var stateLabel: String {
         MachinePresentation.bundleText(machine.bundleStatus) ?? MachinePresentation.stateText(machine.runState)
+    }
+
+    private func installColor(_ status: InstallMachineStatus) -> Color {
+        switch status {
+        case .failed, .unreadable, .newer: return .red
+        case .installed: return .green
+        case .prepared, .installing, .manualInstalling: return .secondary
+        }
     }
 
     private var stateColor: Color {

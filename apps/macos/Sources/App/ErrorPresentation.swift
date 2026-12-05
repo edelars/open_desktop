@@ -57,7 +57,7 @@ struct ErrorPresentation: Equatable {
 
     /// An `ERROR` of the VMHost. `report.detail` is the text for the log (the protocol keeps it out of the logic); it goes to the details.
     static func control(_ report: ControlV2ErrorReport, context: ErrorContext = ErrorContext()) -> ErrorPresentation {
-        let entry = ErrorCatalog.entry(forErrorCode: report.code)
+        let entry = ErrorCatalog.entry(forErrorCode: report.code, aux0: report.aux0)
         var extra = [AppLocalization.format("details.process_state", defaultValue: "Process state at error: %@", arguments: [String(report.state)])]
         if report.aux0 != 0 || report.aux1 != 0 {
             extra.append(AppLocalization.format("details.error_numbers", defaultValue: "Error numbers: %@, %@",

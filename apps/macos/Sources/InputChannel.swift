@@ -44,8 +44,9 @@ package final class InputChannelUI {
         var queueViolations = 0
     }
 
-    /// Wait for ACCEPT (section 8.1 allows a limit; the value is chosen here).
-    static let acceptTimeoutMs = 5000
+    /// Wait for ACCEPT (section 8.1 allows a limit; the value is chosen here). 15 s, not 5: a VMHost with the helper of profile 128 sends
+    /// ACCEPT only after CONFIGURE (its GUEST_DELIVERY follows the profile), and the controller configures after the handshake of control.
+    static let acceptTimeoutMs = 15_000
 
     private let fd: Int32
     private let protocolVersion: UInt16

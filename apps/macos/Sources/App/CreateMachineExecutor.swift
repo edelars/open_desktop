@@ -13,6 +13,10 @@ import ODLocalization
 //  2. the directories `disks/ logs/ firmware/ tpm/ snapshots/`, then the file `lock`, taken by `BundleWriterLock` (2.1);
 //  3. a machine with a disk: the descriptor of `lock` is CLOSED, `od-vmhost --control-v2 --bundle <path>` starts (it takes the lock
 //     itself), `CONFIGURE` WITHOUT `disks`, `PREPARE_DISK disk0.img`, `STOP`, the process exits. A machine without a disk starts no VMHost;
+//  3a. profile `windows-x64` (ADR-0034, INSTALL_MESSAGES.md): `CONFIGURE` WITH `disks=[system.raw]` and `boot_media`, `ATTACH_RESOURCE(boot_media)`
+//      (the descriptor of the ISO, read only), `PREPARE_DISK system.raw`, `PREPARE_INSTALL` (progress and `INSTALL_PHASE` until the answer),
+//      then `STOP`. The password goes only in that frame and is wiped as soon as it is sent. If `config.plist` is never written, the
+//      rollback removes `install/` as a whole (the medium holds the password) with `firmware/nvram.bin` and `tpm/state.bin`.
 //  4. `config.plist` with `disks`: the lock is taken again (inside `BundleConfigStore.write`, `.create`), the file is written atomically.
 //
 // Rollback (VM_BUNDLE 5.1 "Откат"): only what THIS run created before the lock (the directories of steps 1-2), by `rmdir` (an object that
@@ -26,6 +30,11 @@ import ODLocalization
 protocol CreationSession: AnyObject {
     func requestConfigure(_ configure: ControlV2Configure, completion: @escaping ControlClientV2.Completion)
     func requestPrepareDisk(_ prepare: ControlV2PrepareDisk, completion: @escaping ControlClientV2.Completion)
+    /// Profile 128: the descriptor of the ISO (taken over: closed by the session after the send).
+    func requestAttachBootMedia(descriptor: Int32, completion: @escaping ControlClientV2.Completion)
+    func requestPrepareInstall(_ request: ControlV2PrepareInstall, completion: @escaping ControlClientV2.Completion)
+    /// Profile 128, manual mode: `FINISH_INSTALL` (valid in `stopped`).
+    func requestFinishInstall(completion: @escaping ControlClientV2.Completion)
     func requestStop(completion: @escaping ControlClientV2.Completion)
     func terminateSession()
 }
@@ -34,6 +43,13 @@ extension ControlClientV2: CreationSession {
     func requestPrepareDisk(_ prepare: ControlV2PrepareDisk, completion: @escaping Completion) {
         send(.prepareDisk(prepare), completion: completion)
     }
+    func requestAttachBootMedia(descriptor: Int32, completion: @escaping Completion) {
+        attachResource(role: .bootMedia, descriptor: descriptor, completion: completion)
+    }
+    func requestPrepareInstall(_ request: ControlV2PrepareInstall, completion: @escaping Completion) {
+        prepareInstall(request, completion: completion)
+    }
+    func requestFinishInstall(completion: @escaping Completion) { finishInstall(completion: completion) }
 }
 
 typealias CreationLauncher = (ControlClientLaunch, @escaping ControlClientV2.EventHandler) throws -> CreationSession
@@ -44,7 +60,7 @@ let defaultCreationLauncher: CreationLauncher = { launch, handler in
 
 /// A failure for the screen: the words come from `ErrorCatalog` through `ErrorPresentation` (S11-09).
 struct CreateMachineFailure: Equatable {
-    enum Step: Equatable { case preparation, directories, lock, hostStart, configure, prepareDisk, stop, writeConfig }
+    enum Step: Equatable { case preparation, directories, lock, hostStart, configure, attachMedia, prepareDisk, prepareInstall, finishInstall, stop, writeConfig }
 
     var step: Step
     /// "Не удалось создать машину: <title of the entry>."
@@ -84,6 +100,12 @@ struct CreationDeadlinePolicy {
     var ready: TimeInterval = 15
     var configure: TimeInterval = 10
     var prepareDisk: TimeInterval = 120
+    var attachMedia: TimeInterval = 10
+    /// `FINISH_INSTALL` reads the partition table and two files of the target: seconds. A hypothesis until measured.
+    var finishInstall: TimeInterval = 60
+    /// `PREPARE_INSTALL`: silence of the VMHost (no `PROGRESS` and no `INSTALL_PHASE`) after which it is taken as hung. The VMHost repeats the
+    /// last event by its own timer at least every 10 s (INSTALL_MESSAGES.md 2, "Живость"); the number is a hypothesis until measured.
+    var installSilence: TimeInterval = 120
     var stop: TimeInterval = 5
     var exit: TimeInterval = 5
     var reap: TimeInterval = 5
@@ -92,7 +114,7 @@ struct CreationDeadlinePolicy {
 typealias CreationDeadlineSchedule = (TimeInterval, @escaping () -> Void) -> Void
 
 final class CreateMachineExecutor: ObservableObject {
-    enum Stage: Equatable { case directories, startingHost, configuring, preparingDisk, stopping, writingConfig }
+    enum Stage: Equatable { case directories, startingHost, configuring, attachingMedia, preparingDisk, preparingInstall, finishingInstall, stopping, writingConfig }
 
     enum Phase: Equatable {
         case idle
@@ -103,6 +125,7 @@ final class CreateMachineExecutor: ObservableObject {
 
     /// `ControlV2Kind.prepareDisk` as the `request_kind` of `PROGRESS`.
     private static let prepareDiskKind = UInt32(ControlV2Kind.prepareDisk.rawValue)
+    private static let prepareInstallKind = UInt32(ControlV2Kind.prepareInstall.rawValue)
     /// Names of the directories of VM_BUNDLE 5.1 step 2, in the order of creation.
     static let subdirectories = ["disks", "logs", "firmware", "tpm", "snapshots"]
 
@@ -112,6 +135,8 @@ final class CreateMachineExecutor: ObservableObject {
     @Published private(set) var phase: Phase = .idle
     /// `PROGRESS` of `PREPARE_DISK`: completed and total bytes; nil before the first event.
     @Published private(set) var progress: (completed: UInt64, total: UInt64)?
+    /// The last `INSTALL_PHASE` of `PREPARE_INSTALL` (the step of the preparation); nil before the first event and for other profiles.
+    @Published private(set) var installPhase: ControlV2InstallPhase?
     @Published private(set) var rollbackOutcome: CreateMachineRollbackOutcome?
 
     /// The directories this run created, in order of creation (before the lock). The only objects the rollback may remove.
@@ -128,7 +153,7 @@ final class CreateMachineExecutor: ObservableObject {
     private var pendingFailure: CreateMachineFailure?
     private var stopAcknowledged = false
     private var started = false
-    private enum Wait: Equatable { case ready, configure, prepareDisk, stop, exit, reap }
+    private enum Wait: Equatable { case ready, configure, attachMedia, prepareDisk, prepareInstall, finishInstall, stop, exit, reap }
     private struct Deadline { let wait: Wait; let expires: UInt64; let generation: UInt64 }
     private let deadlinePolicy: CreationDeadlinePolicy
     private let now: () -> UInt64
@@ -205,6 +230,29 @@ final class CreateMachineExecutor: ObservableObject {
         session.terminateSession()
     }
 
+    /// The user cancels. There is no cancel message (INSTALL_MESSAGES.md 2): the client tears the session down (the socket is closed, the process
+    /// of the machine is ended, SIGTERM then SIGKILL after 500 ms) and the VMHost stops the child that converts the ISO. The medium is not published
+    /// and `state.json` is absent: the machine counts as not prepared. A creation then offers the rollback as after any failure. The password is wiped.
+    func cancel() {
+        guard isRunning, !terminating else { return }
+        cancelled = true
+        wipeSecrets()
+        pendingFailure = pendingFailure ?? failure(currentStep, ErrorPresentation.client(.creationCancelled, context: errorContext()))
+        if session == nil { fail(pendingFailure!); return }
+        beginTermination()
+    }
+
+    /// The stages in which the user may cancel: while the process works for a long time (the ISO conversion, the disk image).
+    var allowsCancel: Bool {
+        switch phase {
+        case .running(.preparingInstall), .running(.preparingDisk), .running(.attachingMedia): return !terminating
+        default: return false
+        }
+    }
+
+    /// The run ended because of `cancel()`.
+    private(set) var cancelled = false
+
     var isRunning: Bool {
         if case .running = phase { return true }
         return false
@@ -224,6 +272,17 @@ final class CreateMachineExecutor: ObservableObject {
                 .vmhostMissing,
                 technical: AppLocalization.format("create.path-detail", defaultValue: "Path: %@", arguments: [vmhost.url.path]),
                 context: errorContext()))
+            return
+        }
+        if plan.usesExistingBundle {
+            guard vmhost.isExecutable else {
+                fail(.preparation, ErrorPresentation.client(
+                    .vmhostMissing,
+                    technical: AppLocalization.format("create.path-detail", defaultValue: "Path: %@", arguments: [vmhost.url.path]),
+                    context: errorContext()), canRollback: false)
+                return
+            }
+            startHost()
             return
         }
         phase = .running(.directories)
@@ -328,6 +387,16 @@ final class CreateMachineExecutor: ObservableObject {
             if kind == Self.prepareDiskKind, deadline?.wait == .prepareDisk {
                 if let d = deadline, now() >= d.expires { expire(.prepareDisk); return }
                 progress = (completed, total)
+            } else if kind == Self.prepareInstallKind, deadline?.wait == .prepareInstall {
+                // Any sign of life moves the silence limit: it measures the VMHost, not the conversion (the VMHost repeats events by its timer).
+                progress = (completed, total)
+                arm(.prepareInstall, seconds: deadlinePolicy.installSilence)
+            }
+        case .installPhase(let phase, _):
+            if deadline?.wait == .finishInstall { installPhase = phase }
+            if deadline?.wait == .prepareInstall {
+                installPhase = phase
+                arm(.prepareInstall, seconds: deadlinePolicy.installSilence)
             }
         case .startRejected(let rejection):
             guard claim(.ready) else { return }
@@ -360,7 +429,10 @@ final class CreateMachineExecutor: ObservableObject {
     private var currentStep: CreateMachineFailure.Step {
         switch phase {
         case .running(.configuring): return .configure
+        case .running(.attachingMedia): return .attachMedia
         case .running(.preparingDisk): return .prepareDisk
+        case .running(.preparingInstall): return .prepareInstall
+        case .running(.finishingInstall): return .finishInstall
         case .running(.stopping): return .stop
         case .running(.writingConfig): return .writeConfig
         default: return .hostStart
@@ -375,7 +447,8 @@ final class CreateMachineExecutor: ObservableObject {
         session.requestConfigure(plan.creationConfigure) { [weak self] result in
             guard let self, self.claim(.configure) else { return }
             switch result {
-            case .success: self.sendPrepareDisk()
+            case .success:
+                if self.plan.finishInstall { self.sendFinishInstall() } else if self.plan.install == nil { self.sendPrepareDisk() } else { self.sendAttachMedia() }
             case .failure(let error): self.requestFailed(error, step: .configure)
             }
         }
@@ -401,11 +474,69 @@ final class CreateMachineExecutor: ObservableObject {
         session.requestPrepareDisk(request) { [weak self] result in
             guard let self, self.claim(.prepareDisk) else { return }
             switch result {
-            case .success: self.sendStop()
+            case .success: self.plan.install == nil ? self.sendStop() : self.sendPrepareInstall()
             case .failure(let error): self.requestFailed(error, step: .prepareDisk)
             }
         }
     }
+
+    /// Profile 128: the ISO is opened read only and its descriptor goes to the VMHost (`ATTACH_RESOURCE`, role `boot_media`); the session
+    /// takes it over. The VMHost needs it only for `PREPARE_INSTALL`; the guest never sees the ISO.
+    private func sendAttachMedia() {
+        guard let session, let install = plan.install else { return }
+        phase = .running(.attachingMedia)
+        let descriptor = Darwin.open(install.isoURL.path, O_RDONLY | O_CLOEXEC)
+        guard descriptor >= 0 else {
+            let code = errno
+            pendingFailure = pendingFailure ?? failure(.attachMedia, filePresentation(.io(code), path: install.isoURL.path))
+            sendStop()
+            return
+        }
+        arm(.attachMedia, seconds: deadlinePolicy.attachMedia)
+        session.requestAttachBootMedia(descriptor: descriptor) { [weak self] result in
+            guard let self, self.claim(.attachMedia) else { return }
+            switch result {
+            case .success: self.plan.reprepare ? self.sendPrepareInstall() : self.sendPrepareDisk()
+            case .failure(let error): self.requestFailed(error, step: .attachMedia)
+            }
+        }
+    }
+
+    /// Profile 128: `PREPARE_INSTALL`. The request is built in one place (`CreateMachineInstallPlan.prepareRequest`); the password is wiped
+    /// right after the session has taken the request, whatever the answer is.
+    private func sendPrepareInstall() {
+        guard let session, let install = plan.install else { return }
+        phase = .running(.preparingInstall)
+        progress = nil
+        arm(.prepareInstall, seconds: deadlinePolicy.installSilence)
+        let request = install.prepareRequest()
+        session.requestPrepareInstall(request) { [weak self] result in
+            request.password.wipe()
+            guard let self, self.claim(.prepareInstall) else { return }
+            switch result {
+            case .success: self.sendStop()
+            case .failure(let error): self.requestFailed(error, step: .prepareInstall)
+            }
+        }
+    }
+
+    /// Manual mode: `FINISH_INSTALL` in the `stopped` session after `CONFIGURE` (INSTALL_MESSAGES.md 2). The VMHost checks the target (read only),
+    /// deletes `install/media.raw` and answers `ACK` after `INSTALL_PHASE(completed)`; a failed check is `install_incomplete` and changes nothing.
+    private func sendFinishInstall() {
+        guard let session else { return }
+        phase = .running(.finishingInstall)
+        arm(.finishInstall, seconds: deadlinePolicy.finishInstall)
+        session.requestFinishInstall { [weak self] result in
+            guard let self, self.claim(.finishInstall) else { return }
+            switch result {
+            case .success: self.sendStop()
+            case .failure(let error): self.requestFailed(error, step: .finishInstall)
+            }
+        }
+    }
+
+    /// The password does not outlive the creation: wiped when the request is sent, and again on every end of the run.
+    private func wipeSecrets() { plan.install?.password?.wipe() }
 
     private func sendStop() {
         guard let session else { return }
@@ -468,7 +599,13 @@ final class CreateMachineExecutor: ObservableObject {
             return
         }
         if exit.startRejection == nil, stopAcknowledged, exit.termination == .exited(0) {
-            writeConfig()
+            if plan.usesExistingBundle {
+                if let bookmark = plan.newBootMedia { Self.replaceBootMedia(bookmark, bundle: plan.bundleURL) }
+                wipeSecrets()
+                phase = .succeeded
+            } else {
+                writeConfig()
+            }
             return
         }
         if let presentation = ErrorPresentation.exit(exit, context: errorContext()) {
@@ -482,12 +619,22 @@ final class CreateMachineExecutor: ObservableObject {
         }
     }
 
+    /// Reads `config.plist` under the lock, sets `boot_media`, writes it. A failure changes nothing: the preparation is done and does not need it.
+    static func replaceBootMedia(_ bookmark: Data, bundle: URL) {
+        _ = try? BundleConfigStore.update(bundle: bundle) { config in
+            guard config.machineProfile == .windowsX64, config.bootMedia != bookmark else { return false }
+            config.bootMedia = bookmark
+            return true
+        }
+    }
+
     // MARK: step 4
 
     private func writeConfig() {
         phase = .running(.writingConfig)
         do {
             try BundleConfigStore.write(plan.config, bundle: plan.bundleURL, mode: .create)
+            wipeSecrets()
             phase = .succeeded
         } catch BundleConfigWriteError.lock(.busy) {
             // VM_BUNDLE 5.1 step 4: "повторите"; nothing is deleted (a false `busy` does not prove that the disk is not needed).
@@ -518,7 +665,7 @@ final class CreateMachineExecutor: ObservableObject {
         // What remains on the disk after the failure goes to the details; the rollback is offered when something of this run can go.
         CreateMachineFailure(
             step: step, presentation: presentation, canRetry: canRetry,
-            canRollback: canRollback ?? (!createdDirectories.isEmpty && step != .lock),
+            canRollback: canRollback ?? (!plan.usesExistingBundle && !createdDirectories.isEmpty && step != .lock),
             extraDetails: leftovers())
     }
 
@@ -527,6 +674,7 @@ final class CreateMachineExecutor: ObservableObject {
     }
 
     private func fail(_ failure: CreateMachineFailure, keepSession: Bool = false) {
+        wipeSecrets()
         clearDeadline()
         lock?.release()
         lock = nil
@@ -586,6 +734,7 @@ final class CreateMachineExecutor: ObservableObject {
         }
         defer { held?.release() }
         var removed: [String] = []
+        if plan.install != nil { removed += removeInstallFiles() }
         for directory in createdDirectories.reversed() {
             // `rmdir` removes an empty directory only: the one that holds `lock` or an image stays.
             if Darwin.rmdir(directory.path) == 0 { removed.append(relativeName(directory)) }
@@ -594,6 +743,12 @@ final class CreateMachineExecutor: ObservableObject {
         rollbackOutcome = outcome
         return outcome
     }
+
+    /// Profile 128 (VM_BUNDLE 5.1, "Откат"): `config.plist` was never written, so there is no machine and nothing to repeat, while `install/media.raw`
+    /// holds the password: `install/` goes as a whole, with `firmware/nvram.bin` and `tpm/state.bin`. These files were created by the VMHost of this
+    /// run, so this is the one exception to "only what the creator made"; it needs the same lock (held by the caller). The disk image and
+    /// `lock` stay. Returns the names that were removed.
+    private func removeInstallFiles() -> [String] { InstallRollback.removeInstallFiles(bundle: plan.bundleURL) }
 
     private func relativeName(_ url: URL) -> String {
         url == plan.bundleURL ? url.lastPathComponent : url.lastPathComponent + "/"
@@ -605,6 +760,10 @@ final class CreateMachineExecutor: ObservableObject {
         var lines = [AppLocalization.format(
             "create.rollback-remove", defaultValue: "Only empty folders created during this attempt will be removed: %@.",
             arguments: [removable.joined(separator: ", ")])]
+        if plan.install != nil {
+            lines.append(AppLocalization.string(
+                "create.rollback-install", defaultValue: "The installation medium (install) and the firmware and TPM files are removed completely: the machine was not created, and the medium holds the password."))
+        }
         lines.append(AppLocalization.format(
             "create.rollback-protection",
             defaultValue: "The app does not remove the lock file or disk image. If either remains, the folder “%@” will stay and you can remove it manually in Finder.",

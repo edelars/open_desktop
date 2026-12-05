@@ -20,6 +20,8 @@ func execute(_ arguments: [String]) -> Int32 {
         case "inspect": return try runInspect(parsed)
         case "delete": return try runDelete(parsed)
         case "create": return try runCreate(parsed)
+        case "finish-install": return try runFinishInstall(parsed)
+        case "reinstall": return try runReinstall(parsed)
         default:
             let code = try runRun(parsed)
             if json { Output.json(["event": "result", "command": "run", "ok": true, "exit_code": Int(code)]) }

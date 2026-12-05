@@ -446,4 +446,67 @@ final class BundleConfigXCTests: XCTestCase {
         config.disks = [BundleDisk(location: .inBundle(name: "d"))]
         XCTAssertEqual(config.launchRefusal(hostMemoryBytes: 1 << 30), .unsupportedDurability, "durability comes first")
     }
+
+    // MARK: profile windows-x64 (slice 7a)
+
+    private func windowsConfig(_ edit: (inout BundleConfig) -> Void = { _ in }) -> BundleConfig {
+        var config = BundleConfig(name: "Win", machineProfile: .windowsX64)
+        config.memoryMiB = 4096
+        config.disks = [BundleDisk(location: .inBundle(name: "system.raw"))]
+        config.bootMedia = Data(repeating: 7, count: 64)
+        edit(&config)
+        return config
+    }
+
+    func testWindowsProfileHasTwoVcpusAndRoundTrips() throws {
+        let config = windowsConfig()
+        XCTAssertEqual(config.vcpuCount, 2, "the rule vcpu == 1 holds for the test profiles only")
+        XCTAssertEqual(BundleConfig(name: "x", machineProfile: .displayTestPattern).vcpuCount, 1)
+        XCTAssertEqual(config.machineProfile.controlValue, 128)
+        XCTAssertTrue(config.machineProfile.hasGuest)
+        let bundle = try makeBundle()
+        try BundleConfigStore.write(config, bundle: bundle, mode: .create)
+        guard case .valid(let read) = BundleConfigCodec.read(bundle: bundle) else { return XCTFail("round trip") }
+        XCTAssertEqual(read, config)
+        XCTAssertEqual(read.controlConfigure().machineProfile, 128)
+        XCTAssertEqual(read.controlConfigure().bootMedia, 1)
+        // A test profile with vcpu_count 2 is still invalid.
+        var bad = BundleConfig(name: "x", machineProfile: .displayTestPattern)
+        bad.vcpuCount = 2
+        let text = try PropertyListSerialization.data(fromPropertyList: BundleConfigCodec.plistDictionary(for: bad), format: .xml, options: 0)
+        guard case .invalid = BundleConfigCodec.parse(data: text) else { return XCTFail("vcpu 2 on a test profile") }
+    }
+
+    func testWindowsProfileFixedShapeIsEnforcedOnRead() throws {
+        func state(_ edit: (inout BundleConfig) -> Void) throws -> BundleConfigState {
+            BundleConfigCodec.parse(data: try PropertyListSerialization.data(
+                fromPropertyList: BundleConfigCodec.plistDictionary(for: windowsConfig(edit)), format: .xml, options: 0))
+        }
+        guard case .valid = try state({ _ in }) else { return XCTFail("valid") }
+        for (label, edit) in [
+            ("memory below 4096", { (c: inout BundleConfig) in c.memoryMiB = 4095 }),
+            ("no disk", { (c: inout BundleConfig) in c.disks = [] }),
+            ("two disks", { (c: inout BundleConfig) in c.disks.append(BundleDisk(location: .inBundle(name: "second.raw"))) }),
+            ("another disk name", { (c: inout BundleConfig) in c.disks = [BundleDisk(location: .inBundle(name: "disk0.img"))] }),
+            ("read-only disk", { (c: inout BundleConfig) in c.disks[0].writable = false }),
+            ("network", { (c: inout BundleConfig) in c.network = .nat }),
+            ("audio", { (c: inout BundleConfig) in c.audio = true }),
+            ("clipboard", { (c: inout BundleConfig) in c.clipboardSync = true }),
+        ] as [(String, (inout BundleConfig) -> Void)] {
+            guard case .invalid = try state(edit) else { return XCTFail(label) }
+        }
+    }
+
+    func testWindowsLaunchRefusal() {
+        let config = windowsConfig()
+        XCTAssertNil(config.launchRefusal(hostMemoryBytes: 64 << 30), "a disk and boot_media do not refuse the profile")
+        XCTAssertEqual(config.launchRefusal(hostMemoryBytes: 6 << 30), .hostMemoryExceeded(requestedMiB: 4096, limitMiB: 3072))
+        // The same fields refuse a test profile.
+        var test = BundleConfig(name: "t", machineProfile: .displayTestPattern)
+        test.disks = [BundleDisk(location: .inBundle(name: "disk0.img"))]
+        XCTAssertEqual(test.launchRefusal(hostMemoryBytes: 64 << 30), .unsupportedDurability)
+        test.disks = []
+        test.bootMedia = Data([1])
+        XCTAssertEqual(test.launchRefusal(hostMemoryBytes: 64 << 30), .unsupported(field: "boot_media"))
+    }
 }

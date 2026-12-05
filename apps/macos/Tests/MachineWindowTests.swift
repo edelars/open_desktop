@@ -27,6 +27,23 @@ final class MachineWindowOverlayXCTests: XCTestCase {
         XCTAssertNil(MachineWindowModel.overlay(run: .running, frame: .showing))
     }
 
+    /// REVIEW-vmhost A2: profile 128 names the guest screen in its "no signal" (a mode the host cannot show, a fault of the executor).
+    func testNoSignalOfProfile128NamesTheGuestScreenInEveryLanguage() throws {
+        let plain = MachineWindowModel.overlay(run: .running, frame: .noSignal)?.text
+        let guest = MachineWindowModel.overlay(run: .running, frame: .noSignal, guestScreen: true)?.text
+        XCTAssertEqual(guest, localized("display.no-signal-guest", "x"))
+        XCTAssertNotEqual(guest, plain)
+        XCTAssertTrue(try XCTUnwrap(guest).hasPrefix(try XCTUnwrap(plain)), "the first line is the usual one")
+        XCTAssertNil(MachineWindowModel.overlay(run: .running, frame: .showing, guestScreen: true))
+        XCTAssertEqual(MachineWindowModel.overlay(run: .stopped, frame: .noSignal, guestScreen: true)?.text, text(.stopped, .noSignal))
+        for language in ["en", "es", "ru"] {
+            let path = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+                .appendingPathComponent("Resources/\(language).lproj/Localizable.strings").path
+            let strings = try String(contentsOfFile: path, encoding: .utf8)
+            XCTAssertTrue(strings.contains("\"display.no-signal-guest\" = "), language)
+        }
+    }
+
     func testRunningWithoutAFrameSaysNoSignal() {
         XCTAssertEqual(text(.running, .connecting), localized("display.no-signal", "No signal"))
         XCTAssertEqual(text(.running, .noSignal), localized("display.no-signal", "No signal"))

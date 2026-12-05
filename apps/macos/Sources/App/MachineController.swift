@@ -218,6 +218,7 @@ enum MachinePresentation {
         switch profile {
         case .displayTestPattern: return AppLocalization.string("display.profile-test-pattern", defaultValue: "Test Pattern (test only, no guest)")
         case .displayTwoScreensTest: return AppLocalization.string("display.profile-two-screens", defaultValue: "Two Displays Test (test only, no guest)")
+        case .windowsX64: return AppLocalization.string("display.profile-windows-x64", defaultValue: "Windows (x64)")
         }
     }
 
@@ -323,6 +324,41 @@ final class MachineController: ObservableObject, Identifiable {
     /// S11-12: the reason of the `STATE_CHANGED` that made the machine `paused` (`user`, `system_sleep`, `disk_space`); `nil` in every other
     /// state. It comes from the event, not from what the application asked: the VMHost says why it is paused.
     @Published private(set) var pauseReason: ControlV2Reason?
+
+    /// Profile 128: the last `INSTALL_PHASE` of the running VMHost (a snapshot after `CONFIGURE`, then every change). `nil` without a session.
+    @Published private(set) var installPhase: ControlV2InstallPhase?
+    /// How this machine's installation is carried out: the `mode` of `install/state.json` (`unattended` without a file).
+    @Published private(set) var installMode: InstallMode = .unattended
+    /// What the library row says about the installation: `install/state.json` read (read only; `installing` with a free lock reads as `failed`),
+    /// with the live `INSTALL_PHASE` and the mode. `nil` for other profiles and without `install/state.json`. Refreshed on a new status of the
+    /// bundle, on every `INSTALL_PHASE` and when the process ends (not computed in the view: a file read per redraw).
+    @Published private(set) var installStatus: InstallMachineStatus?
+    /// The badge of the window (a text) from the last `INSTALL_PHASE` of the running VMHost.
+    var installBadgeText: String? { installPhase.flatMap(InstallPresentation.bannerText) }
+    /// The machine window follows the phase (set by its controller).
+    var onInstallPhaseChange: (() -> Void)?
+
+    func refreshInstallStatus() {
+        guard config?.machineProfile == .windowsX64 else {
+            if installStatus != nil { installStatus = nil }
+            return
+        }
+        let read = InstallStateReader.readEffective(bundle: entry.bundleURL)
+        if let mode = read.state?.mode, mode != installMode { installMode = mode }
+        let status = InstallMachineStatus.make(read: read, live: installPhase)
+        if status != installStatus { installStatus = status }
+    }
+
+    /// "Повторить установку": a stopped machine whose installation failed or never began.
+    var canRetryInstall: Bool {
+        installStatus?.offersRetry == true && !hasSession && runState == .stopped && !requestInFlight
+    }
+
+    /// "Завершить установку": manual mode, the medium is attached and no process holds the machine. `FINISH_INSTALL` is valid in `stopped`
+    /// (INSTALL_MESSAGES.md 2), so a running guest is stopped first, by the user, before it is offered.
+    var canFinishManualInstall: Bool {
+        installStatus?.offersFinishManualInstall == true && installMode == .manual && !hasSession && runState == .stopped && !requestInFlight
+    }
 
     private let vmhost: VMHostLocation
     private let launcher: MachineLauncher
@@ -509,6 +545,7 @@ final class MachineController: ObservableObject, Identifiable {
         self.entry = entry
         self.bundleStatus = status
         self.vmhost = vmhost
+        defer { refreshInstallStatus() }
         self.launcher = launcher
         self.hostMemoryBytes = hostMemoryBytes
         self.allowsClipboardTestAgentInjection = allowsClipboardTestAgentInjection
@@ -546,9 +583,24 @@ final class MachineController: ObservableObject, Identifiable {
     func updateStatus(_ status: CatalogBundleStatus) {
         guard !hasSession else { return }
         if status != bundleStatus { bundleStatus = status }
+        refreshInstallStatus()
     }
 
     func dismissNotice() { notice = nil }
+
+    /// Profile 128, `install/state.json` says `completed` (or this session saw the live `INSTALL_PHASE(completed)`: `sawCompleted`, then the file
+    /// is not consulted) and `config.plist` still holds `boot_media`: the installation is done, so the key goes (D1, D2 of ADR-0034; VM_BUNDLE
+    /// 3.2). The file is read, changed and written under one hold of the lock (`InstallCompletion`); with the lock busy (the VMHost still runs)
+    /// nothing is written and the next call tries again. `start()` calls it before every START: the VMHost clears `install/` at the START of a
+    /// completed installation, so a `boot_media` left behind would make every later START `install_not_prepared`. Returns whether the key was removed.
+    @discardableResult
+    func reconcileCompletedInstall(sawCompleted: Bool = false) -> Bool {
+        guard let current = config, !hasSession,
+              let updated = InstallCompletion.dropBootMediaIfCompleted(
+                bundle: entry.bundleURL, config: current, knowledge: sawCompleted ? .sawCompleted : .readFile) else { return false }
+        bundleStatus = .config(.valid(updated))
+        return true
+    }
 
     func setClipboard(_ clipboard: ControlV2Clipboard, completion: @escaping ControlClientV2.Completion = { _ in }) {
         guard runState == .running, config?.clipboardSync == true, let session else {
@@ -592,7 +644,9 @@ final class MachineController: ObservableObject, Identifiable {
             notice = .busy(pid: session?.processID, ErrorPresentation.rejection(.busy, context: errorContext()))
             return
         }
-        guard allows(.start), let config else { return }
+        guard allows(.start), var config else { return }
+        // A finished installation loses `boot_media` BEFORE the START (see `reconcileCompletedInstall`); the VMHost then gets the new file.
+        if config.machineProfile.hasGuest, config.bootMedia != nil, reconcileCompletedInstall(), let updated = self.config { config = updated }
         notice = nil
         lastQueryText = nil
         crashText = nil
@@ -925,6 +979,10 @@ final class MachineController: ObservableObject, Identifiable {
             notice = .plain(ErrorPresentation.client(.protocolViolation, technical: text, context: errorContext()), explainsExit: true)
         case .stats, .progress:
             break
+        case .installPhase(let phase, _):
+            installPhase = phase
+            refreshInstallStatus()
+            onInstallPhaseChange?()
         case .clipboardChanged(let clipboard):
             clipboardSync.receive(clipboard)
         case .agentCapabilities(let enabledBits):
@@ -963,10 +1021,15 @@ final class MachineController: ObservableObject, Identifiable {
         wakeResumePending = false
         diskWarningShown = false
         pauseReason = nil
+        let sawCompleted = installPhase?.installPhase == .completed
+        installPhase = nil
+        onInstallPhaseChange?()
         lastExit = exit
         runState = .stopped
         crashText = nil
         updateNotice(after: exit, abnormal: abnormal)
+        reconcileCompletedInstall(sawCompleted: sawCompleted)
+        refreshInstallStatus()
         // The window reads `crashText` when it learns that the machine has stopped, so the reason is set first.
         windowHost?.machine(self, didChange: .stopped)
         let handlers = endHandlers

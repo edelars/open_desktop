@@ -1,5 +1,7 @@
 import ODShared
+import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 import ODLocalization
 
 /// The sheet "Создать машину" (S11-08b). The steps, their checks and the limits are `CreateMachineModel` (S11-08a); the execution of the
@@ -14,7 +16,19 @@ struct CreateMachineWizard: View {
     init(library: LibraryModel, onClose: @escaping () -> Void) {
         self.library = library
         self.onClose = onClose
-        _model = StateObject(wrappedValue: CreateMachineModel(environment: .standard(defaultDirectory: library.catalog.defaultDirectory)))
+        _model = StateObject(wrappedValue: CreateMachineModel(
+            environment: .standard(defaultDirectory: library.catalog.defaultDirectory, pickISO: Self.pickISOWithPanel)))
+    }
+
+    /// The one place that shows `NSOpenPanel` for the ISO; the tests and the smoke inject another closure into the environment.
+    @MainActor static func pickISOWithPanel() -> URL? {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [UTType(filenameExtension: "iso") ?? .data]
+        panel.message = AppLocalization.string("wizard.iso-panel-message", defaultValue: "Choose the Windows installation ISO file")
+        return panel.runModal() == .OK ? panel.url : nil
     }
 
     var body: some View {
@@ -28,6 +42,8 @@ struct CreateMachineWizard: View {
         .padding(20)
         .frame(width: 520)
         .interactiveDismissDisabled(executor != nil)
+        // Whatever closes the sheet (Cancel, Escape, the window), the typed password does not stay in the model.
+        .onDisappear { model.clearCredentials() }
     }
 
     // MARK: steps
@@ -37,7 +53,7 @@ struct CreateMachineWizard: View {
             Text(AppLocalization.string("Создать VM", defaultValue: "Create VM")).font(.title3).bold()
             Text(AppLocalization.format(
                 "wizard.step", defaultValue: "Step %d of %d: %@",
-                arguments: [Int32(model.currentStep.rawValue + 1), Int32(CreateMachineStep.allCases.count), title(of: model.currentStep)]))
+                arguments: [Int32(model.stepNumber), Int32(model.stepCount), title(of: model.currentStep)]))
                 .font(.caption)
                 .foregroundColor(.secondary)
             stepBody
@@ -75,6 +91,8 @@ struct CreateMachineWizard: View {
         switch step {
         case .name: return AppLocalization.string("wizard.step_name.name", defaultValue: "name")
         case .profile: return AppLocalization.string("wizard.step_name.profile", defaultValue: "profile")
+        case .iso: return AppLocalization.string("wizard.step_name.iso", defaultValue: "ISO file")
+        case .account: return AppLocalization.string("wizard.step_name.account", defaultValue: "account")
         case .memory: return AppLocalization.string("wizard.step_name.memory", defaultValue: "memory")
         case .disk: return AppLocalization.string("wizard.step_name.disk", defaultValue: "disk")
         case .summary: return AppLocalization.string("wizard.step_name.summary", defaultValue: "summary")
@@ -85,6 +103,8 @@ struct CreateMachineWizard: View {
         switch model.currentStep {
         case .name: nameStep
         case .profile: profileStep
+        case .iso: isoStep
+        case .account: accountStep
         case .memory: memoryStep
         case .disk: diskStep
         case .summary: summaryStep
@@ -112,9 +132,49 @@ struct CreateMachineWizard: View {
             }
             .pickerStyle(.radioGroup)
             .labelsHidden()
-            Text(AppLocalization.string("Оба профиля тестовые: гостевой системы в них нет, VM показывает тестовую картинку.", defaultValue: "Both profiles are for testing: they contain no guest OS and show a test image."))
+            Text(AppLocalization.string("wizard.profile-note", defaultValue: "The test profiles contain no guest OS and show a test image. Windows is installed from an ISO that you choose next."))
                 .font(.caption)
                 .foregroundColor(.secondary)
+            if model.profile.hasGuest {
+                Picker(AppLocalization.string("wizard.install-mode", defaultValue: "Installation"), selection: $model.installMode) {
+                    Text(AppLocalization.string("wizard.install-mode-manual", defaultValue: "Manual: go through Windows Setup in the machine window")).tag(InstallMode.manual)
+                    Text(AppLocalization.string("wizard.install-mode-unattended", defaultValue: "Unattended: account and answer file")).tag(InstallMode.unattended)
+                }
+                .pickerStyle(.radioGroup)
+                if model.installMode == .manual {
+                    ManualInstallWarningsView(withAccount: model.asksAccount)
+                }
+            }
+        }
+    }
+
+    private var isoStep: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(AppLocalization.string("wizard.iso-title", defaultValue: "Windows installation ISO")).font(.headline)
+            HStack {
+                Button(AppLocalization.string("wizard.iso-choose", defaultValue: "Choose…")) { model.chooseISO() }
+                Text(model.isoURL?.lastPathComponent ?? AppLocalization.string("wizard.iso-none", defaultValue: "No file chosen"))
+                    .foregroundColor(model.isoURL == nil ? .secondary : .primary)
+                    .lineLimit(1).truncationMode(.middle)
+            }
+            Text(AppLocalization.string("wizard.iso-note", defaultValue: "The file is only read. The app keeps access to it so it can prepare the installation; it is not copied until the machine is created."))
+                .font(.caption).foregroundColor(.secondary)
+        }
+    }
+
+    private var accountStep: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(AppLocalization.string("wizard.account-title", defaultValue: "Windows account")).font(.headline)
+            TextField(AppLocalization.string("wizard.account-user", defaultValue: "User name"), text: $model.userName)
+                .textFieldStyle(.roundedBorder)
+            SecureField(AppLocalization.string("wizard.account-password", defaultValue: "Password"), text: $model.password)
+                .textFieldStyle(.roundedBorder)
+            SecureField(AppLocalization.string("wizard.account-password-confirm", defaultValue: "Repeat the password"), text: $model.passwordConfirmation)
+                .textFieldStyle(.roundedBorder)
+            Text(model.installMode == .manual
+                 ? AppLocalization.string("wizard.account-note-manual", defaultValue: "The account is created in advance; you go through the rest of Windows Setup yourself. The password is sent to the machine process once and is not saved by the app.")
+                 : AppLocalization.string("wizard.account-note", defaultValue: "The account is an administrator and signs in automatically. The password is sent to the machine process once and is not saved by the app."))
+                .font(.caption).foregroundColor(.secondary)
         }
     }
 
@@ -153,6 +213,7 @@ struct CreateMachineWizard: View {
         VStack(alignment: .leading, spacing: 8) {
             Text(AppLocalization.string("Диск", defaultValue: "Disk")).font(.headline)
             Toggle(AppLocalization.string("Создать RAW-диск", defaultValue: "Create RAW disk"), isOn: $model.diskEnabled)
+                .disabled(model.profile.hasGuest)
             HStack {
                 TextField(AppLocalization.string("ГиБ", defaultValue: "GiB"), value: capacityGiB, format: .number.grouping(.never))
                     .textFieldStyle(.roundedBorder)
@@ -171,9 +232,11 @@ struct CreateMachineWizard: View {
                 defaultValue: "The machine process creates the disk image. We expect the file to be sparse and not to use its full capacity immediately (unverified assumption); if there is not enough space, the machine process will refuse and no disk will be created."))
                 .font(.caption)
                 .foregroundColor(.secondary)
-            Text(AppLocalization.string("wizard.disk_unavailable", defaultValue: "VMs with disks cannot start in this version: startup will be refused until stage 9."))
-                .font(.caption)
-                .foregroundColor(.secondary)
+            if !model.profile.hasGuest {
+                Text(AppLocalization.string("wizard.disk_unavailable", defaultValue: "VMs with disks cannot start in this version: startup will be refused until stage 9."))
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
         }
     }
 
@@ -230,6 +293,10 @@ struct CreateMachineProgressView: View {
                 Text(AppLocalization.format("wizard.progress", defaultValue: "%@ of %@",
                                             arguments: [CreateMachineModel.format(progress.completed), CreateMachineModel.format(progress.total)])).font(.caption)
             }
+            if executor.allowsCancel {
+                // The preparation of the ISO takes minutes: the user can end it (INSTALL_MESSAGES.md 2, "Отмена").
+                HStack { Spacer(); Button(AppLocalization.string("install.cancel-preparation", defaultValue: "Cancel Preparation")) { executor.cancel() } }
+            }
         case .succeeded:
             Text(AppLocalization.string("VM создана и добавлена в список.", defaultValue: "The VM was created and added to the list."))
             HStack { Spacer(); Button(AppLocalization.string("Закрыть", defaultValue: "Close")) { onClose() }.keyboardShortcut(.defaultAction) }
@@ -246,8 +313,13 @@ struct CreateMachineProgressView: View {
             return AppLocalization.string("create.stage.starting_host", defaultValue: "Starting the machine process…")
         case .running(.configuring):
             return AppLocalization.string("create.stage.configuring", defaultValue: "Sending the configuration…")
+        case .running(.attachingMedia):
+            return AppLocalization.string("create.stage.attaching_media", defaultValue: "Handing the ISO to the machine process…")
         case .running(.preparingDisk):
             return AppLocalization.string("create.stage.preparing_disk", defaultValue: "Creating the disk image…")
+        case .running(.preparingInstall):
+            return executor.installPhase.flatMap(InstallPresentation.bannerText)
+                ?? AppLocalization.string("create.stage.preparing_install", defaultValue: "Preparing the installation…")
         case .running(.stopping):
             return AppLocalization.string("create.stage.stopping", defaultValue: "Stopping the machine process…")
         case .running(.writingConfig):
@@ -314,5 +386,19 @@ struct CreateMachineProgressView: View {
         guard phase == .succeeded, !opened else { return }
         opened = true
         library.open(bundle: executor.bundleURL)
+    }
+}
+
+
+/// The warnings of the manual installation (`InstallWarnings.manualLines`), small print under the choice of the mode.
+struct ManualInstallWarningsView: View {
+    let withAccount: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            ForEach(Array(InstallWarnings.manualLines(withAccount: withAccount).enumerated()), id: \.offset) { _, line in
+                Text("• " + line).font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        }
     }
 }

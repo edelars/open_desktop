@@ -107,6 +107,11 @@ func runInspect(_ parsed: ParsedArguments) throws -> Int32 {
             disks.append(item)
         }
         machine["disks"] = disks
+        if config.machineProfile.hasGuest {
+            let read = InstallStateReader.readEffective(bundle: resolved.url)
+            machine["install"] = installObject(read)
+            lines.append("Установка: " + installLine(read))
+        }
         lines.insert(contentsOf: [
             "Имя: \(config.name)", "Профиль: \(config.machineProfile.rawValue)", "Память: \(config.memoryMiB) МиБ",
             "Процессоров: \(config.vcpuCount)", "Экранов: \(config.displayScreens)", "Дисков: \(config.disks.count)",
@@ -185,4 +190,39 @@ func runDelete(_ parsed: ParsedArguments) throws -> Int32 {
         for warning in warnings { Output.stderr("Предупреждение: \(warning)") }
     }
     return ExitCode.success.rawValue
+}
+
+
+// MARK: install state of the profile windows-x64 (CLI.md 4.2, `inspect`)
+
+/// The `install` object of `inspect`: `null` without `install/state.json`; the phases of `state.json` otherwise (`installing` with a free lock is
+/// already `failed` / `runner_exited`: `readEffective`). `nonce` and the ISO hash are not printed.
+func installObject(_ read: InstallStateRead) -> Any {
+    switch read {
+    case .absent: return NSNull()
+    case .newer: return ["phase": "newer"] as [String: Any]
+    case .unreadable(let why): return ["phase": "unreadable", "problem": why] as [String: Any]
+    case .state(let state):
+        var object: [String: Any] = [
+            "mode": state.mode.rawValue, "phase": state.phase.rawValue, "attempt": state.attempt, "restarts": state.restarts,
+        ]
+        // The edition belongs to the automatic mode: a manual `state.json` has no such key (CLI.md 4.2).
+        if state.mode == .unattended { object["edition"] = ["index": state.editionIndex, "name": state.editionName] as [String: Any] }
+        object["completion_source"] = state.completionSource?.rawValue ?? NSNull()
+        object["failure"] = state.failure.map { ["code": $0.code, "message": $0.message] as [String: Any] } ?? NSNull()
+        return object
+    }
+}
+
+func installLine(_ read: InstallStateRead) -> String {
+    switch read {
+    case .absent: return "нет (install/state.json не найден)"
+    case .newer: return "состояние новее этой версии"
+    case .unreadable: return "состояние не читается"
+    case .state(let state):
+        var line = "\(state.mode.rawValue), \(state.phase.rawValue), попытка \(state.attempt)"
+        if state.phase == .installing { line += ", загрузка \(state.restarts + 1)" }
+        if let failure = state.failure { line += ": " + InstallMachineStatusText.failure(code: failure.code) }
+        return line
+    }
 }

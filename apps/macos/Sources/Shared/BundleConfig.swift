@@ -29,6 +29,13 @@ public enum BundleConfigLimits {
     public static let diskPathPrefix = "disks/"
     public static let fileName = "config.plist"
     public static let temporaryPrefix = ".config.plist.tmp-"
+
+    // Profile `windows-x64` (VM_BUNDLE 3.2, 3.4 item 1; ADR-0034 D8, D9).
+    public static let windowsMinMemoryMiB = 4_096
+    public static let windowsVcpuCount = 2
+    public static let windowsDiskName = "system.raw"
+    public static let windowsMinDiskGiB = 64
+    public static let windowsMaxDiskGiB = 1_023
 }
 
 // MARK: closed enumerations of v1
@@ -36,12 +43,15 @@ public enum BundleConfigLimits {
 public enum MachineProfile: String, CaseIterable {
     case displayTestPattern = "display-test-pattern"
     case displayTwoScreensTest = "display-two-screens-test"
+    /// The first non-test profile: installation of Windows from an ISO and the installed system (ADR-0034).
+    case windowsX64 = "windows-x64"
 
     /// Profile number of the display ABI and of `CONFIGURE.machine_profile` (CONTROL_PROTOCOL_V2.md 6.1).
     public var controlValue: UInt32 {
         switch self {
         case .displayTestPattern: return 1
         case .displayTwoScreensTest: return 4
+        case .windowsX64: return ControlV2Configure.windowsX64Profile
         }
     }
 
@@ -50,8 +60,15 @@ public enum MachineProfile: String, CaseIterable {
         switch self {
         case .displayTestPattern: return 1
         case .displayTwoScreensTest: return 2
+        case .windowsX64: return 1
         }
     }
+
+    /// A profile with a guest operating system (not a test pattern).
+    public var hasGuest: Bool { self == .windowsX64 }
+
+    /// `vcpu_count` that the profile requires (3.4 item 1).
+    public var vcpuCount: Int { self == .windowsX64 ? BundleConfigLimits.windowsVcpuCount : 1 }
 }
 
 public enum NetworkMode: String, CaseIterable {
@@ -164,7 +181,7 @@ public struct BundleConfig: Equatable {
         self.name = name
         self.machineProfile = machineProfile
         self.memoryMiB = BundleConfigLimits.defaultMemoryMiB
-        self.vcpuCount = 1
+        self.vcpuCount = machineProfile.vcpuCount
         self.disks = []
         self.bootMedia = nil
         self.displayScreens = machineProfile.screens
@@ -212,10 +229,11 @@ extension BundleConfig {
         hostMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory,
         allowClipboardSyncWithTestAgent: Bool = false
     ) -> LaunchRefusal? {
-        if !disks.isEmpty { return .unsupportedDurability }
+        // `windows-x64`: the disk works without a durability guarantee (ADR-0034 D10) and `boot_media` is the source of the conversion.
+        if !disks.isEmpty && !machineProfile.hasGuest { return .unsupportedDurability }
         if network == .nat { return .unsupported(field: "network") }
         if audio { return .unsupported(field: "audio") }
-        if bootMedia != nil { return .unsupported(field: "boot_media") }
+        if bootMedia != nil && !machineProfile.hasGuest { return .unsupported(field: "boot_media") }
         if !sharedFolders.isEmpty { return .unsupported(field: "shared_folders") }
         if clipboardSync && !allowClipboardSyncWithTestAgent { return .unsupported(field: "clipboard_sync") }
         let limitMiB = Int(hostMemoryBytes / UInt64(1 << 20) / 2)
@@ -528,7 +546,20 @@ public enum BundleConfigCodec {
         }
 
         // 3.4: cross-field rules.
-        guard vcpuCount == 1 else { return invalid("vcpu_count", "must be 1 for a display test profile") }
+        guard vcpuCount == profile.vcpuCount else {
+            return invalid("vcpu_count", profile.hasGuest ? "must be 2 for windows-x64" : "must be 1 for a display test profile")
+        }
+        if profile == .windowsX64 {
+            // 3.4 item 1: the fixed shape of the profile.
+            guard memoryMiB >= BundleConfigLimits.windowsMinMemoryMiB else { return invalid("memory_mib", "is below 4096 for windows-x64") }
+            guard disks.count == 1, disks[0].location == .inBundle(name: BundleConfigLimits.windowsDiskName), disks[0].writable else {
+                return invalid("disks", "must be exactly one writable disks/system.raw for windows-x64")
+            }
+            guard network == .none else { return invalid("network", "must be none for windows-x64") }
+            guard !audio else { return invalid("audio", "must be false for windows-x64") }
+            guard sharedFolders.isEmpty else { return invalid("shared_folders", "must be empty for windows-x64") }
+            guard !clipboardSync else { return invalid("clipboard_sync", "must be false for windows-x64") }
+        }
         if let screens, screens != profile.screens { return invalid("display.screens", "does not match machine_profile") }
         // The in-bundle names are compared byte by byte (canonically equivalent spellings are different names on disk).
         var seenNames = Set<[UInt8]>()
@@ -882,7 +913,31 @@ public enum BundleConfigStore {
             throw BundleConfigWriteError.lock(failure)
         }
         defer { lock.release() }
+        try writeHolding(data: data, config: config, bundle: bundle, mode: mode, suffix: suffix)
+    }
 
+    /// Read, change, write under ONE hold of the bundle lock: the file is read after the lock is taken, `transform` changes the configuration
+    /// it got (with the unknown keys the file carries) and returns whether to write. Returns the configuration that is in the file afterwards.
+    /// A lock that is busy, or a file that is not valid, throws as `write` does. Nothing is written when `transform` returns false.
+    @discardableResult
+    public static func update(bundle: URL, _ transform: (inout BundleConfig) -> Bool) throws -> BundleConfig {
+        let lock: BundleWriterLock
+        do {
+            lock = try BundleWriterLock.acquire(bundle: bundle)
+        } catch let failure as BundleWriterLockFailure {
+            throw BundleConfigWriteError.lock(failure)
+        }
+        defer { lock.release() }
+        let current = BundleConfigCodec.read(bundle: bundle)
+        guard case .valid(var config) = current else {
+            throw BundleConfigWriteError.currentFileNotValid(current.kind, current.issue ?? .fileMissing)
+        }
+        guard transform(&config) else { return config }
+        try writeHolding(data: try BundleConfigCodec.encode(config), config: config, bundle: bundle, mode: .update, suffix: nil)
+        return config
+    }
+
+    private static func writeHolding(data: Data, config: BundleConfig, bundle: URL, mode: BundleConfigWriteMode, suffix: String?) throws {
         let current = BundleConfigCodec.read(bundle: bundle)
         switch mode {
         case .update:

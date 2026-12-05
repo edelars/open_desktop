@@ -40,10 +40,18 @@ struct ControlV2Options {
     let firmwareOwnerConInTest: Bool
     let stage11AgentProbeTest: Bool
     let iosurfaceBootstrapFD: Int32?
+    /// `--windows-helper PATH`: the `od-runner` of profile 128. Without it the helper is `od-runner` next to this executable, and
+    /// without that file the profile is not offered (`CONFIGURE` answers `unsupported`).
+    let windowsHelperPath: String?
+    /// TEST-ONLY `--windows-install-test-com1-completion` (ADR-0034, "Признаки завершения"): `--completion-source com1` for the child.
+    let windowsInstallTestCOM1Completion: Bool
+    /// TEST-ONLY `--windows-stop-grace-ms N`: the time between SIGTERM and SIGKILL of STOP (default 10 000 ms, INSTALL_MESSAGES.md 6).
+    let windowsStopGraceMs: UInt32?
 
     static let usage = "usage: od-vmhost --control-v2 --socket-fd FD --bundle PATH [--display-fd FD] [--input-fd FD] "
         + "[--input-version 1|2] [--firmware-owner-test-image PATH [--firmware-owner-conin-test]] [--stage11-agent-probe-test] "
-        + "[--agent-test-inject FD [--agent-test-shutdown-timeout-ms MS]]"
+        + "[--agent-test-inject FD [--agent-test-shutdown-timeout-ms MS]] [--windows-helper PATH] "
+        + "[--windows-install-test-com1-completion] [--windows-stop-grace-ms MS]"
 
     /// Returns nil when `--control-v2` is absent. Any other problem is a usage error (exit status 2, no frames).
     static func parse(_ args: [String]) throws -> ControlV2Options? {
@@ -59,6 +67,9 @@ struct ControlV2Options {
         var firmwareOwnerConInTest = false
         var stage11AgentProbeTest = false
         var iosurfaceBootstrapFD: Int32?
+        var windowsHelperPath: String?
+        var windowsInstallTestCOM1Completion = false
+        var windowsStopGraceMs: UInt32?
         var sawFlag = false
         var index = 0
         while index < args.count {
@@ -72,6 +83,12 @@ struct ControlV2Options {
             if name == "--stage11-agent-probe-test" {
                 guard !stage11AgentProbeTest else { throw ControlV2UsageError(message: usage) }
                 stage11AgentProbeTest = true
+                index += 1
+                continue
+            }
+            if name == "--windows-install-test-com1-completion" {
+                guard !windowsInstallTestCOM1Completion else { throw ControlV2UsageError(message: usage) }
+                windowsInstallTestCOM1Completion = true
                 index += 1
                 continue
             }
@@ -101,6 +118,16 @@ struct ControlV2Options {
             case "--firmware-owner-test-image":
                 firmwareOwnerTestImagePath = value
             case "--iosurface-bootstrap-fd": iosurfaceBootstrapFD = try descriptor(value)
+            case "--windows-stop-grace-ms":
+                guard let milliseconds = UInt32(value), (10...60_000).contains(milliseconds) else {
+                    throw ControlV2UsageError(message: "--windows-stop-grace-ms must be 10..60000")
+                }
+                windowsStopGraceMs = milliseconds
+            case "--windows-helper":
+                guard windowsHelperPath == nil, value.hasPrefix("/") else {
+                    throw ControlV2UsageError(message: "--windows-helper must be given once, as an absolute path")
+                }
+                windowsHelperPath = value
             default: throw ControlV2UsageError(message: usage)
             }
             index += 2
@@ -124,6 +151,9 @@ struct ControlV2Options {
             }
         } else if firmwareOwnerConInTest {
             throw ControlV2UsageError(message: "--firmware-owner-conin-test requires --firmware-owner-test-image")
+        }
+        guard !windowsInstallTestCOM1Completion || windowsHelperPath != nil || WindowsMachineRunner.siblingHelperPath().map(WindowsMachineRunner.isExecutableFile) == true else {
+            throw ControlV2UsageError(message: "--windows-install-test-com1-completion needs the od-runner helper")
         }
         let descriptors = [socketFD] + [displayFD, inputFD, agentTestFD, iosurfaceBootstrapFD].compactMap { $0 }
         guard Set(descriptors).count == descriptors.count else {
@@ -151,7 +181,10 @@ struct ControlV2Options {
                                 agentTestShutdownTimeoutMs: agentTestShutdownTimeoutMs,
                                 firmwareOwnerTestImagePath: firmwareOwnerTestImagePath,
                                 firmwareOwnerConInTest: firmwareOwnerConInTest,
-                                stage11AgentProbeTest: stage11AgentProbeTest, iosurfaceBootstrapFD: iosurfaceBootstrapFD)
+                                stage11AgentProbeTest: stage11AgentProbeTest, iosurfaceBootstrapFD: iosurfaceBootstrapFD,
+                                windowsHelperPath: windowsHelperPath,
+                                windowsInstallTestCOM1Completion: windowsInstallTestCOM1Completion,
+                                windowsStopGraceMs: windowsStopGraceMs)
     }
 
     /// The test-only injected guest endpoint is a stream socket. Validate it before ControlV2Host mutates descriptor flags.
@@ -788,7 +821,7 @@ enum ControlV2Host {
             fputs("od-vmhost: control-v2: control socket flags errno \(errno)\n", stderr)
             return VMHostExitStatus.usage
         }
-        let runner: DisplayProfileRunner
+        let displayRunner: DisplayProfileRunner
         let input: InputHostChannel?
         let agentFactory: ((Int32) throws -> TestAgentChannel)?
         if options.agentTestFD != nil {
@@ -797,7 +830,7 @@ enum ControlV2Host {
             agentFactory = nil
         }
         do {
-            runner = try DisplayProfileRunner(displayFD: options.displayFD,
+            displayRunner = try DisplayProfileRunner(displayFD: options.displayFD,
                                               firmwareOwnerTestImagePath: options.firmwareOwnerTestImagePath,
                                               firmwareOwnerConInTest: options.firmwareOwnerConInTest,
                                               stage11AgentProbeTest: options.stage11AgentProbeTest)
@@ -818,10 +851,24 @@ enum ControlV2Host {
         } catch {
             lockFailure = .io(EIO)
         }
+        // Profile 128 exists only with a helper and only with the lock held: the child inherits the lock (`--lock-fd`).
+        var windows: WindowsMachineRunner?
+        if lockFailure == nil, let helper = options.windowsHelperPath ?? WindowsMachineRunner.siblingHelperPath(),
+           WindowsMachineRunner.isExecutableFile(helper) {
+            var configuration = WindowsMachineRunner.Configuration(helperPath: helper, bundlePath: options.bundlePath)
+            configuration.lockDescriptor = lock?.fd
+            configuration.com1Completion = options.windowsInstallTestCOM1Completion
+            if let grace = options.windowsStopGraceMs { configuration.stopGraceSeconds = Double(grace) / 1000 }
+            configuration.displayFD = options.displayFD
+            windows = WindowsMachineRunner(configuration: configuration)
+        }
+        // INPUT_TRANSPORT_V2 ACCEPT carries GUEST_DELIVERY, which depends on the profile: with a helper it waits for CONFIGURE.
+        input?.defersAcceptUntilConfigured = windows != nil
+        let runner = ProfileRouter(display: displayRunner, windows: windows)
         let lifecycle = Lifecycle(runner: runner, lockFailure: lockFailure, hostMemoryBytes: physicalMemoryBytes(),
                                   bundlePath: options.bundlePath, hasDetachedAgentInjection: options.agentTestFD != nil,
                                   allowStage11AgentProbe: options.stage11AgentProbeTest,
-                                  agentConfiguration: agentConfiguration, enableFileDrop: true)
+                                  agentConfiguration: agentConfiguration, enableFileDrop: true, windows: windows)
         let connection = ControlV2Connection(fd: socketFD, lifecycle: lifecycle, runner: runner, input: input,
                                              agent: nil, agentChannel: nil, startupAgentFactory: agentFactory,
                                              startupAgentFD: options.agentTestFD, agentConfiguration: agentConfiguration)
@@ -844,7 +891,7 @@ final class ControlV2Connection {
 
     private let fd: Int32
     private let lifecycle: Lifecycle
-    private let runner: DisplayProfileRunner
+    private let runner: ConnectionRunner
     private let input: InputHostChannel?
     private var agent: AgentService?
     private var lastAgentCapabilities: UInt32?
@@ -863,7 +910,7 @@ final class ControlV2Connection {
     private var nextStatsNs: UInt64?
     private var drainStalledSinceNs: UInt64?
 
-    init(fd: Int32, lifecycle: Lifecycle, runner: DisplayProfileRunner, input: InputHostChannel?, agent: AgentService?,
+    init(fd: Int32, lifecycle: Lifecycle, runner: ConnectionRunner, input: InputHostChannel?, agent: AgentService?,
          agentChannel: TestAgentChannel?, startupAgentFactory: ((Int32) throws -> TestAgentChannel)? = nil,
          startupAgentFD: Int32? = nil, agentConfiguration: AgentService.Configuration = AgentService.Configuration()) {
         self.fd = fd
@@ -882,6 +929,8 @@ final class ControlV2Connection {
             let now = monotonicNs()
             if let status = processFrames() { return finish(status) }
             if let status = tickProfile(now: now) { return finish(status) }
+            serviceWindows()
+            releaseInputAcceptIfReady()
             serviceAgent()
             publishAgentCapabilitiesIfChanged()
             while exitStatus == nil, let frame = lifecycle.takeDropStatus(fitting: max(0, ControlV2.outputQueueLimit - Self.responseReserve - outgoing.count)) {
@@ -926,6 +975,7 @@ final class ControlV2Connection {
             if let input {
                 let events = inputIndex.map { descriptors[$0].revents } ?? 0
                 input.service(revents: events, nowNs: monotonicNs()) { runner.currentInputMode() }
+                releaseInputAcceptIfReady()
                 if runner.hasInputOwner {
                     input.drainToOwner(enabled: lifecycle.state == .running, mode: { runner.currentInputMode() },
                                        submit: { runner.submitOwnerInput($0, mode: $1) },
@@ -1135,6 +1185,21 @@ final class ControlV2Connection {
         return nil
     }
 
+    /// The child process of profile 128: PROGRESS and INSTALL_PHASE of a preparation, the phases and the end of a run
+    /// (`Lifecycle.serviceWindows`). Frames are appended in order; nothing else is done here.
+    private func serviceWindows() {
+        guard exitStatus == nil else { return }
+        let output = lifecycle.serviceWindows()
+        for frame in output.frames { outgoing.append(contentsOf: frame.encoded()) }
+        if let status = output.exitStatus { exitStatus = status }
+    }
+
+    /// INPUT_TRANSPORT_V2 ACCEPT waits for `CONFIGURE` when the process has the helper of profile 128 (GUEST_DELIVERY follows the profile).
+    private func releaseInputAcceptIfReady() {
+        guard let input, input.isAcceptPending, let delivery = lifecycle.guestDelivery else { return }
+        input.releaseAccept(guestDelivery: delivery)
+    }
+
     /// The agent service (S11-22): reads the channel, answers, runs its timers; a shutdown outcome becomes the answer of the
     /// `SHUTDOWN` in flight. A failure of the channel ABI is a host failure (`failed`, status 6), not a guest error.
     private func serviceAgent() {
@@ -1259,6 +1324,10 @@ final class ControlV2Connection {
             timeout = Int32(min(remaining, 1_000))
         }
         if lifecycle.hasDropWorker { timeout = timeout < 0 ? 100 : min(timeout, 100) }
+        // A preparation or a run of the child: its lines are read by a thread and taken here, so the loop wakes in time.
+        if lifecycle.windowsBusy { timeout = timeout < 0 ? 20 : min(timeout, 20) }
+        // A record that the pipe of the executor did not take is offered again soon.
+        if let input, runner.hasInputOwner, !input.queue.records.isEmpty { timeout = timeout < 0 ? 5 : min(timeout, 5) }
         if let input, let due = input.pollTimeoutMs(nowNs: now) { timeout = timeout < 0 ? due : min(timeout, due) }
         return timeout
     }

@@ -63,7 +63,7 @@ let package = Package(
             path: "vmhost/Sources",
             exclude: ["ODHostABI", ".gitkeep"],
             sources: [
-                "ToolsCatalog.swift", "ToolsBundleVerifier.swift", "PreparedToolsMediaOwner.swift", "InputChannel.swift", "InputOwnerSmoke.swift", "FirmwareMachineOwner.swift", "FrameTransport.swift", "DisplayFrameBenchmark.swift", "DisplayFaultHook.swift", "BundleLock.swift", "Lifecycle.swift", "LinuxDirectRunner.swift", "AgentProtocol.swift", "AgentService.swift", "FileDropSource.swift", "IOSurfaceBroker.swift", "IOSurfaceRevocationFixture.swift", "IOSurfaceTransferFixture.swift", "IOSurfaceFrameProducer.swift", "IOSurfaceFrameFixture.swift", "IOSurfaceGPUFixture.swift", "ControlV2Host.swift", "ControlV3Stream.swift", "ControlV3Host.swift", "VMHostMain.swift",
+                "ToolsCatalog.swift", "ToolsBundleVerifier.swift", "PreparedToolsMediaOwner.swift", "InputChannel.swift", "InputOwnerSmoke.swift", "FirmwareMachineOwner.swift", "FrameTransport.swift", "DisplayFrameBenchmark.swift", "DisplayFaultHook.swift", "BundleLock.swift", "Lifecycle.swift", "LifecycleWindows.swift", "LinuxDirectRunner.swift", "InputEventEncoderV1.swift", "ExecutorChannels.swift", "HelperProcess.swift", "WindowsMachineRunner.swift", "ProfileRouter.swift", "AgentProtocol.swift", "AgentService.swift", "FileDropSource.swift", "IOSurfaceBroker.swift", "IOSurfaceRevocationFixture.swift", "IOSurfaceTransferFixture.swift", "IOSurfaceFrameProducer.swift", "IOSurfaceFrameFixture.swift", "IOSurfaceGPUFixture.swift", "ControlV2Host.swift", "ControlV3Stream.swift", "ControlV3Host.swift", "VMHostMain.swift",
             ],
             swiftSettings: fixtureSwiftSettings,
             linkerSettings: [

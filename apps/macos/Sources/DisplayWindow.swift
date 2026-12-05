@@ -127,6 +127,11 @@ package enum InputPhase: Equatable {
     case incompatible(UInt16)
 }
 
+/// The usages of the menu item "Отправить Ctrl+Alt+Del" (HID keyboard page: Left Control, Left Alt, Delete).
+package enum CtrlAltDelete {
+    package static let usages: [UInt16] = [0xE0, 0xE2, 0x4C]
+}
+
 package final class DisplayWindow: NSObject {
     package let window: NSWindow
     private let view: DisplayView
@@ -180,6 +185,8 @@ package final class DisplayWindow: NSObject {
     private var inputCaptured = true
     /// Release chord of the captured mode: called for a key down (not a repeat) before the translation; true consumes the key.
     package var keyChordHandler: ((_ keyCode: UInt16, _ flags: NSEvent.ModifierFlags) -> Bool)?
+    /// Profile 128: a click on the picture of a machine that is not captured captures the input (true: the click is taken and not sent).
+    package var clickCaptureHandler: (() -> Bool)?
     /// Replaces the subtitle text built from the channel state (the application writes it in Russian).
     package var inputTextFormatter: ((InputPhase) -> String)? {
         didSet { updateInputText() }
@@ -442,6 +449,14 @@ extension DisplayWindow {
             drawableWidth: Int(drawable.width), drawableHeight: Int(drawable.height), mode: mode, frame: frame)
     }
 
+    /// Menu "Отправить Ctrl+Alt+Del": the three usages go down in order and up in the reverse order (INPUT_TRANSPORT 6.3: the usual DOWN/UP
+    /// rules apply, a usage that is already pressed is not repeated). The host never sees this chord: macOS keeps it.
+    package func sendCtrlAltDelete() {
+        guard let input, inputCaptured, input.isCollecting else { return }
+        for usage in CtrlAltDelete.usages { input.usage(page: InputUsagePage.keyboard, id: usage, down: true) }
+        for usage in CtrlAltDelete.usages.reversed() { input.usage(page: InputUsagePage.keyboard, id: usage, down: false) }
+    }
+
     /// Keyboard (6.2, 6.3): the local monitor sees `keyDown`/`keyUp` before menu key equivalents. nil swallows the event.
     fileprivate func handleKey(_ event: NSEvent) -> NSEvent? {
         guard let input, inputCaptured, event.window === window, input.isCollecting else { return event }
@@ -475,6 +490,7 @@ extension DisplayWindow {
 
     /// Mouse and wheel (5.2 to 5.5).
     fileprivate func handleMouse(_ event: NSEvent) {
+        if !inputCaptured, event.type == .leftMouseDown, clickCaptureHandler?() == true { return }
         guard let input, inputCaptured, input.isCollecting else { return }
         let point = view.convert(event.locationInWindow, from: nil)
         if input.usesProtocolV2 {

@@ -204,7 +204,7 @@ final class Lifecycle {
     private var dropOrder: [UInt32] = []
     var hasDropWorker: Bool { dropWorkerActive }
 
-    private let runner: ProfileRunner
+    let runner: ProfileRunner
     /// The guest agent (S11-22); nil when the process has no agent channel. Without it `SHUTDOWN` is `unsupported_no_agent`.
     private var agent: GuestAgentLink?
     private let hasDetachedAgentInjection: Bool
@@ -213,9 +213,23 @@ final class Lifecycle {
     private let agentConfiguration: AgentService.Configuration
     private let enableFileDrop: Bool
     private let lockFailure: BundleLockFailure?
-    private let hostMemoryBytes: UInt64
+    let hostMemoryBytes: UInt64
     /// `--bundle` of the process. `PREPARE_DISK` opens `<bundle>/disks` itself (section 9); nil only in unit tests.
-    private let bundlePath: String?
+    let bundlePath: String?
+    /// How long `START` of profile 128 looks at the new child for an early exit (a refusal of its arguments or its state).
+    var earlyExitWindowNs: UInt64 = 300_000_000
+    /// The child-process side of profile 128 (WindowsMachineRunner); nil without an `od-runner` helper: `CONFIGURE` of profile 128 is `unsupported`.
+    let windows: WindowsInstallControlling?
+    /// The repeat of `PROGRESS` of a long `PREPARE_INSTALL` (INSTALL_MESSAGES.md 2, "Живость": at least every 10 s).
+    let installProgressRepeatNs: UInt64
+    /// The clock of the timers of this file; the tests replace it.
+    let clock: () -> UInt64
+    var prepareFlight: PrepareFlight?
+    var installRun: InstallRun?
+    /// The last installation state that this process knows (the snapshot after `CONFIGURE`, the end of a `PREPARE_INSTALL`, `FINISH_INSTALL`).
+    var knownInstall: WindowsInstallStatus?
+    /// Events of the child that were read while `START` waited for an early exit and are not sent yet.
+    var pendingRunEvents: [WindowsHelperEvent] = []
 
     private(set) var state: ControlV2State = .stopped
     private(set) var configuration: ControlV2Configure?
@@ -225,14 +239,19 @@ final class Lifecycle {
     private(set) var highestRequestID: UInt32 = 0
     private var ring: [CompletedRequest] = []
     /// The request in flight (section 5): accepted, without its terminal answer yet. Only `SHUTDOWN` is ever in flight.
-    private(set) var inFlight: (requestID: UInt32, kind: ControlV2Kind)?
+    var inFlight: (requestID: UInt32, kind: ControlV2Kind)?
     /// Descriptors stored by `ATTACH_RESOURCE`: nothing is done with them before S11-08 and later tasks (section 8 item 4).
     private(set) var attached: [UInt16: [UInt16: Int32]] = [:]
 
     init(runner: ProfileRunner, lockFailure: BundleLockFailure?, hostMemoryBytes: UInt64, bundlePath: String? = nil,
          agent: GuestAgentLink? = nil, hasDetachedAgentInjection: Bool = false, allowStage11AgentProbe: Bool = false,
          agentConfiguration: AgentService.Configuration = AgentService.Configuration(), enableFileDrop: Bool = false,
-         prepareDrop: @escaping (Int32, UInt64) throws -> AgentService.PreparedFileTransfer = FileDropSource.prepare) {
+         prepareDrop: @escaping (Int32, UInt64) throws -> AgentService.PreparedFileTransfer = FileDropSource.prepare,
+         windows: WindowsInstallControlling? = nil, installProgressRepeatNs: UInt64 = 2_000_000_000,
+         clock: @escaping () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }) {
+        self.windows = windows
+        self.installProgressRepeatNs = installProgressRepeatNs
+        self.clock = clock
         self.runner = runner
         self.agent = agent
         self.hasDetachedAgentInjection = hasDetachedAgentInjection
@@ -342,7 +361,9 @@ final class Lifecycle {
     /// (status 0): the section 12.3 table does not name this case separately.
     func statusOnEndOfStream() -> Int32 {
         if lockFailure != nil, !helloSeen { return VMHostExitStatus.protocolError }
-        return state == .stopped ? VMHostExitStatus.ok : VMHostExitStatus.transportLost
+        // CONTROL_PROTOCOL_V2 12.3: an EOF between frames in `stopped` is 0; the transport lost with a request in flight (a PREPARE_INSTALL of
+        // profile 128 runs in `stopped`) is 5, in any state.
+        return state == .stopped && inFlight == nil ? VMHostExitStatus.ok : VMHostExitStatus.transportLost
     }
 
     /// Closes descriptors stored by `ATTACH_RESOURCE`.
@@ -401,7 +422,9 @@ final class Lifecycle {
         highestRequestID = requestID
         // Step 3: a request in flight (only `SHUTDOWN`, waiting for the agent). `QUERY` is answered, `STOP` interrupts the
         // shutdown (section 7.2 note 4), everything else is `operation_in_progress`.
-        if inFlight != nil, frame.kind != .query, frame.kind != .stop {
+        // Only a SHUTDOWN in flight is interrupted by STOP; a PREPARE_INSTALL in flight is not (INSTALL_MESSAGES.md 2: its cancel is the
+        // teardown of the client).
+        if let flight = inFlight, frame.kind != .query, !(frame.kind == .stop && flight.kind != .prepareInstall) {
             closeDescriptor(received.descriptor)
             let report = errorReport(.operationInProgress, kind: frame.kind)
             remember(requestID: requestID, kind: frame.kind, response: .error(report))
@@ -432,7 +455,7 @@ final class Lifecycle {
 
     // MARK: request IDs (section 5)
 
-    private func remember(requestID: UInt32, kind: ControlV2Kind, response: ControlV2Response?) {
+    func remember(requestID: UInt32, kind: ControlV2Kind, response: ControlV2Response?) {
         ring.append(CompletedRequest(requestID: requestID, kind: kind, response: response))
         if ring.count > ControlV2.requestRingSize { ring.removeFirst(ring.count - ControlV2.requestRingSize) }
     }
@@ -467,7 +490,7 @@ final class Lifecycle {
 
     // MARK: dispatch (section 7.2, order of checks)
 
-    private struct Dispatched {
+    struct Dispatched {
         var result = LifecycleOutput()
         /// The ACK or ERROR to keep in the ring.
         var terminal: ControlV2Response?
@@ -540,6 +563,12 @@ final class Lifecycle {
             return accept(.cancelFileTransfer, requestID: requestID)
         case .prepareDisk(let prepare):
             return prepareDisk(prepare, requestID: requestID)
+        case .prepareInstall(let prepare):
+            closeDescriptor(descriptor)
+            return prepareInstall(prepare, requestID: requestID)
+        case .finishInstall:
+            closeDescriptor(descriptor)
+            return finishInstall(requestID: requestID)
         case .start:
             return start(requestID: requestID)
         case .pause(let reason):
@@ -557,12 +586,28 @@ final class Lifecycle {
         guard state == .stopped, configuration == nil else {
             return reject(ControlV2ValueError(.invalidState), kind: .configure, requestID: requestID)
         }
-        if let violation = value.validate(allowStage11AgentProbe: allowStage11AgentProbe) {
+        if value.machineProfile == ControlV2Configure.windowsX64Profile, windows == nil {
+            // E11 of ADR-0034: a VMHost without the helper does not offer the profile.
+            return reject(ControlV2ValueError(.unsupported, aux0: 0, detail: "profile 128 needs the od-runner helper"),
+                          kind: .configure, requestID: requestID)
+        }
+        if let violation = value.validate(allowStage11AgentProbe: allowStage11AgentProbe, allowWindowsX64: windows != nil) {
             return reject(violation, kind: .configure, requestID: requestID)
+        }
+        // INSTALL_MESSAGES.md 3: one snapshot after the ACK of CONFIGURE of profile 128, request ID 0. The state is read first: when `status` does
+        // not answer, the client would wait for a snapshot that never comes, so the CONFIGURE is refused with `io_error` (it can be repeated).
+        var snapshot: [ControlV2Frame] = []
+        if value.machineProfile == ControlV2Configure.windowsX64Profile {
+            do { snapshot = try installSnapshotFrames() } catch {
+                return reject(ControlV2ValueError(.ioError, aux0: 0, detail: "the installation state cannot be read: \(error)"),
+                              kind: .configure, requestID: requestID)
+            }
         }
         configuration = value
         (agent as? AgentService)?.configureClipboardSync(value.clipboardSync == 1)
-        return accept(.configure, requestID: requestID)
+        var accepted = accept(.configure, requestID: requestID)
+        accepted.result.frames += snapshot
+        return accepted
     }
 
     /// Section 9: state (step 6), then format, capacity and name, then the image through `od_storage_create_raw_v1` (S11-07). The call is
@@ -587,6 +632,7 @@ final class Lifecycle {
 
     /// Section 7.3 in the order of VM_BUNDLE 3.5 items 2, 3, 4 and 7.
     private func startChecks(_ configuration: ControlV2Configure) -> ControlV2ValueError? {
+        if configuration.machineProfile == ControlV2Configure.windowsX64Profile { return windowsStartChecks(configuration) }
         if configuration.hasDisks {
             return ControlV2ValueError(.unsupportedDurability, detail: "a machine with a disk (VM_BUNDLE 3.4 item 4)")
         }
@@ -617,6 +663,9 @@ final class Lifecycle {
         guard state == .stopped else { return reject(ControlV2ValueError(.invalidState), kind: .start, requestID: requestID) }
         guard let configuration else { return reject(ControlV2ValueError(.notConfigured), kind: .start, requestID: requestID) }
         if let violation = startChecks(configuration) { return reject(violation, kind: .start, requestID: requestID) }
+        if configuration.machineProfile == ControlV2Configure.windowsX64Profile {
+            return windowsStart(configuration, requestID: requestID)
+        }
         do {
             try runner.start(profile: configuration.machineProfile, screens: Int(configuration.displayScreens))
             if configuration.machineProfile == 8 || configuration.machineProfile == ControlV2Configure.stage11AgentProbeTestProfile {
@@ -679,7 +728,7 @@ final class Lifecycle {
     private func stop(requestID: UInt32) -> Dispatched {
         switch state {
         case .stopped:
-            if let configuration, configuration.hasDisks {
+            if let configuration, configuration.hasDisks, configuration.machineProfile != ControlV2Configure.windowsX64Profile {
                 return reject(ControlV2ValueError(.unsupportedDurability, detail: "STOP of a machine with a disk (VM_BUNDLE 3.4 item 4)"),
                               kind: .stop, requestID: requestID)
             }
@@ -687,6 +736,8 @@ final class Lifecycle {
             var dispatched = accept(.stop, requestID: requestID)
             dispatched.result.exitStatus = VMHostExitStatus.ok
             return dispatched
+        case .running where configuration?.machineProfile == ControlV2Configure.windowsX64Profile:
+            return windowsStop(requestID: requestID)
         case .running, .paused, .shuttingDown:
             if state == .shuttingDown {
                 // The SHUTDOWN in flight ends without a terminal answer (section 5, section 7.2 note 4).
@@ -715,7 +766,7 @@ final class Lifecycle {
     /// the request goes in flight, `STATE_CHANGED → shutting_down` is sent and the answer comes with `agentShutdownFinished`.
     private func shutdown(requestID: UInt32) -> Dispatched {
         guard state == .running else { return reject(ControlV2ValueError(.invalidState), kind: .shutdown, requestID: requestID) }
-        if configuration?.hasDisks == true {
+        if configuration?.hasDisks == true, configuration?.machineProfile != ControlV2Configure.windowsX64Profile {
             return reject(ControlV2ValueError(.unsupportedDurability, detail: "guest shutdown of a machine with a disk (VM_BUNDLE 3.4 item 4)"),
                           kind: .shutdown, requestID: requestID)
         }
@@ -996,11 +1047,11 @@ final class Lifecycle {
 
     // MARK: frames
 
-    private func closeDescriptor(_ descriptor: Int32?) {
+    func closeDescriptor(_ descriptor: Int32?) {
         if let descriptor { Darwin.close(descriptor) }
     }
 
-    private func errorReport(_ code: ControlV2ErrorCode, kind: ControlV2Kind, flags: UInt16 = 0, aux0: UInt64 = 0, aux1: UInt64 = 0,
+    func errorReport(_ code: ControlV2ErrorCode, kind: ControlV2Kind, flags: UInt16 = 0, aux0: UInt64 = 0, aux1: UInt64 = 0,
                              detail: String = "") -> ControlV2ErrorReport {
         ControlV2ErrorReport(code: code, failedKind: kind.rawValue, flags: flags, state: state.rawValue, aux0: aux0, aux1: aux1,
                              detail: detail)
@@ -1011,7 +1062,7 @@ final class Lifecycle {
     }
 
     /// A non-fatal refusal: the state does not change.
-    private func reject(_ error: ControlV2ValueError, kind: ControlV2Kind, requestID: UInt32) -> Dispatched {
+    func reject(_ error: ControlV2ValueError, kind: ControlV2Kind, requestID: UInt32) -> Dispatched {
         let report = errorReport(error.code, kind: kind, aux0: error.aux0, aux1: error.aux1, detail: error.detail)
         var dispatched = Dispatched()
         dispatched.result.frames = [ControlV2Frame(response: .error(report), requestID: requestID)]
@@ -1019,7 +1070,7 @@ final class Lifecycle {
         return dispatched
     }
 
-    private func accept(_ kind: ControlV2Kind, requestID: UInt32, after events: [ControlV2Frame] = []) -> Dispatched {
+    func accept(_ kind: ControlV2Kind, requestID: UInt32, after events: [ControlV2Frame] = []) -> Dispatched {
         let ack = ControlV2Ack(ackedKind: kind.rawValue, state: state.rawValue)
         var dispatched = Dispatched()
         dispatched.result.frames = events + [ControlV2Frame(response: .ack(ack), requestID: requestID)]
@@ -1028,7 +1079,7 @@ final class Lifecycle {
     }
 
     /// The `STATE_CHANGED` event of a transition; it goes before the terminal frame of the request (section 5).
-    private func transition(to next: ControlV2State, reason: ControlV2Reason, requestID: UInt32) -> [ControlV2Frame] {
+    func transition(to next: ControlV2State, reason: ControlV2Reason, requestID: UInt32) -> [ControlV2Frame] {
         let from = state
         state = next
         lastReason = reason.rawValue
@@ -1037,7 +1088,7 @@ final class Lifecycle {
     }
 
     /// `failed` (section 7.1): STATE_CHANGED to `failed`, then a fatal `ERROR host_failure` with the same request ID; status 6.
-    private func failure(kind: ControlV2Kind, requestID: UInt32, detail: String) -> Dispatched {
+    func failure(kind: ControlV2Kind, requestID: UInt32, detail: String) -> Dispatched {
         var frames = transition(to: .failed, reason: .hostFailure, requestID: requestID)
         let report = errorReport(.hostFailure, kind: kind, flags: ControlV2ErrorReport.flagFatal, detail: detail)
         frames.append(ControlV2Frame(response: .error(report), requestID: requestID))

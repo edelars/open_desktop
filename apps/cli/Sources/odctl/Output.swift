@@ -76,8 +76,9 @@ struct CLIFailure: Error {
         var details = ["Состояние процесса при ошибке: \(report.state)"]
         if report.aux0 != 0 || report.aux1 != 0 { details.append("Числа ошибки: \(report.aux0), \(report.aux1)") }
         if !report.detail.isEmpty, let text = String(bytes: report.detail, encoding: .utf8) { details.append("Сообщение процесса: \(text)") }
-        return entry(ErrorCatalog.entry(forErrorCode: report.code), code: known?.wireName ?? "unknown_\(report.code)", exit: exitCode(for: known),
-                     details: details)
+        if known == .installIncomplete, let check = InstallIncompleteCheck(rawValue: report.aux0) { details.insert("Проверка: \(check.name)", at: 0) }
+        return entry(ErrorCatalog.entry(forErrorCode: report.code, aux0: report.aux0), code: known?.wireName ?? "unknown_\(report.code)",
+                     exit: exitCode(for: known), details: details)
     }
 
     /// The VMHost answered `ERROR` instead of `READY`.

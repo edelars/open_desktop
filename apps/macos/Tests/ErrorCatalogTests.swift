@@ -32,8 +32,8 @@ final class ErrorCatalogXCTests: XCTestCase {
     // MARK: completeness
 
     func testEveryControlErrorCodeHasAnEntry() {
-        XCTAssertEqual(ControlV2ErrorCode.allCases.count, 26, "CONTROL_PROTOCOL_V2.md 12.1 lists 26 codes")
-        XCTAssertEqual(ControlV2ErrorCode.allCases.map(\.rawValue), Array(1...26), "the codes are 1...26 without a gap")
+        XCTAssertEqual(ControlV2ErrorCode.allCases.count, 31, "CONTROL_PROTOCOL_V2.md 12.1 lists 31 codes")
+        XCTAssertEqual(ControlV2ErrorCode.allCases.map(\.rawValue), Array(1...31), "the codes are 1...31 without a gap")
         for code in ControlV2ErrorCode.allCases {
             let entry = ErrorCatalog.entry(for: code)
             XCTAssertEqual(entry.key, "error.control." + code.wireName, "\(code)")
@@ -67,7 +67,7 @@ final class ErrorCatalogXCTests: XCTestCase {
     }
 
     func testEveryClientAndLibraryIssueHasAnEntry() {
-        XCTAssertEqual(ClientIssue.allCases.count, 9)
+        XCTAssertEqual(ClientIssue.allCases.count, 10)
         for issue in ClientIssue.allCases { XCTAssertTrue(ErrorCatalog.entry(for: issue).key.hasPrefix("client."), "\(issue)") }
         for issue in LibraryIssue.allCases { XCTAssertTrue(ErrorCatalog.entry(for: issue).key.hasPrefix("library."), "\(issue)") }
         // S11-12: the conditions of the host have their words too (the test fails when a case is added without a text).
@@ -100,7 +100,7 @@ final class ErrorCatalogXCTests: XCTestCase {
             guard cells.count > 3, let number = UInt32(cells[1]) else { continue }
             fromSpec[number] = cells[2].trimmingCharacters(in: CharacterSet(charactersIn: "`"))
         }
-        XCTAssertEqual(fromSpec.count, 26)
+        XCTAssertEqual(fromSpec.count, 31)
         XCTAssertEqual(fromSpec.count, ControlV2ErrorCode.allCases.count, "the codes of 12.1 and the enumeration are the same set")
         for code in ControlV2ErrorCode.allCases {
             XCTAssertEqual(fromSpec[code.rawValue], code.wireName, "code \(code.rawValue)")
@@ -110,7 +110,7 @@ final class ErrorCatalogXCTests: XCTestCase {
     // MARK: unknown
 
     func testUnknownCodeIsTheUnknownErrorWithDetails() {
-        for raw: UInt32 in [0, 27, 99, 0xFFFF_FFFF] {
+        for raw: UInt32 in [0, 32, 99, 0xFFFF_FFFF] {
             let entry = ErrorCatalog.entry(forErrorCode: raw)
             XCTAssertEqual(entry.title, "Неизвестная ошибка", "\(raw)")
             XCTAssertTrue(entry.showsDetails)
@@ -140,7 +140,7 @@ final class ErrorCatalogXCTests: XCTestCase {
             XCTAssertEqual(entry.titleKey, entry.key + ".title")
             XCTAssertNotNil(entry.key.range(of: "^[a-z]+(\\.[a-z_]+)+$", options: .regularExpression), "key \(entry.key)")
         }
-        XCTAssertEqual(allEntries.count, 1 + 26 + 2 + 9 + 9 + LibraryIssue.allCases.count + HostConditionIssue.allCases.count)
+        XCTAssertEqual(allEntries.count, 1 + 31 + 2 + 9 + 10 + LibraryIssue.allCases.count + HostConditionIssue.allCases.count)
     }
 
     func testTitlesHaveNoCodesDigitsOrPaths() {

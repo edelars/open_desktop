@@ -131,6 +131,28 @@ class PackagingTests(unittest.TestCase):
         self.assertEqual(len(signed), 2)
         self.assertEqual((result / 'Contents/Resources/ThirdParty/utf8proc/LICENSE.md').read_bytes(), bundle.UTF8PROC_LICENSE.read_bytes())
 
+    def test_runner_slot_is_filled_and_signed_with_allow_jit_before_the_app(self):
+        products = self.root / 'products'
+        products.mkdir()
+        (products / 'OpenDesktop').write_bytes(b'app')
+        (products / 'od-vmhost').write_bytes(b'helper')
+        runner = self.root / 'od-runner'
+        runner.write_bytes(b'runner')
+        signed = []
+        def record(command, cwd=None):
+            if command[0] == 'codesign' and '--sign' in command:
+                signed.append((Path(command[-1]).name, command[command.index('--entitlements') + 1]))
+            return ''
+        with patch.object(bundle, 'run', side_effect=record):
+            result = bundle.assemble(products, self.root / 'output', 'codesign', runner=runner)
+        self.assertEqual((result / 'Contents/Helpers/od-runner').read_bytes(), b'runner')
+        self.assertEqual([name for name, _ in signed], ['od-vmhost', 'od-runner', 'OpenDesktop.app'])
+        self.assertEqual(dict(signed)['od-runner'], str(bundle.VMHOST_ENTITLEMENTS))
+        # Without the runner the slot stays empty.
+        with patch.object(bundle, 'run', return_value=''):
+            plain = bundle.assemble(products, self.root / 'output2', 'codesign')
+        self.assertFalse((plain / 'Contents/Helpers/od-runner').exists())
+
     def test_localization_catalogs_are_copied_before_signing(self):
         products = self.root / 'products'
         products.mkdir()

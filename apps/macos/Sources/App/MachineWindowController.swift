@@ -375,8 +375,14 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
         window.collectionBehavior.insert(.fullScreenPrimary)
         if let frame { window.setFrame(frame, display: false) }
         let profile = profileText
-        display.inputTextFormatter = { MachineWindowModel.subtitle(input: $0, profile: profile) }
+        display.inputTextFormatter = { [weak machine] in MachineWindowModel.subtitle(input: $0, profile: profile, install: machine?.installBadgeText) }
+        machine.onInstallPhaseChange = { [weak self] in self?.refreshInstallBadge() }
         display.onInputChange = { [weak self] in self?.inputChanged() }
+        display.clickCaptureHandler = { [weak self] in
+            guard let self, MachineWindowModel.capturesByClick(profile: self.machine.config?.machineProfile), self.canCapture else { return false }
+            self.toggleCapture()
+            return self.isCaptured
+        }
         display.keyChordHandler = { [weak self] keyCode, flags in
             guard let self else { return false }
             let chord = CaptureChord.toggle.matches(
@@ -453,7 +459,7 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
     /// Redraws the window for the current machine state, reader state and capture.
     private func apply() {
         capture.enforce(canCapture: canCapture)
-        display.setOverlay(MachineWindowModel.overlay(run: runState, frame: frameState, endReason: machine.crashText))
+        display.setOverlay(MachineWindowModel.overlay(run: runState, frame: frameState, endReason: machine.crashText, guestScreen: guestScreenOverlay))
         applyCapture()
     }
 
@@ -466,6 +472,15 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
         display.hidesHostCursor = capture.isCaptured
         display.window.title = MachineWindowModel.title(name: machine.displayName, run: runState, captured: capture.isCaptured)
         center?.windowTitleChanged(self)
+    }
+
+    /// Profile 128 only: the "no signal" text names the guest screen.
+    private var guestScreenOverlay: Bool { machine.config?.machineProfile == .windowsX64 }
+
+    /// Profile 128: the phase badge of the subtitle follows `INSTALL_PHASE` (the other parts of the subtitle are as the input channel says).
+    private func refreshInstallBadge() {
+        guard !closed else { return }
+        display.window.subtitle = MachineWindowModel.subtitle(input: display.inputPhase, profile: profileText, install: machine.installBadgeText)
     }
 
     private func inputChanged() {
@@ -503,6 +518,12 @@ final class MachineWindowController: NSObject, NSWindowDelegate {
     }
 
     func toggleFullScreen() { display.window.toggleFullScreen(nil) }
+
+    var canSendCtrlAltDelete: Bool {
+        MachineWindowModel.canSendCtrlAltDelete(profile: machine.config?.machineProfile, captured: capture.isCaptured, run: runState, input: display.inputPhase)
+    }
+
+    func sendCtrlAltDelete() { if canSendCtrlAltDelete { display.sendCtrlAltDelete() } }
 
     /// S11-12: the displays changed. A window on a display that is gone moves to the primary one (`WindowPlacement`); a window in full screen
     /// is the system's to place. Then the drawable and the viewport are rebuilt by the code of S10-11. The number of the guest's screens
@@ -785,4 +806,6 @@ final class MachineWindowCenter: NSObject, ObservableObject, MachineWindowHost {
     func setScaling(_ scaling: WindowScaling) { active?.setScaling(scaling) }
     func toggleFullScreen() { active?.toggleFullScreen() }
     func toggleCapture() { active?.toggleCapture() }
+    var canSendCtrlAltDelete: Bool { active?.canSendCtrlAltDelete ?? false }
+    func sendCtrlAltDelete() { active?.sendCtrlAltDelete() }
 }

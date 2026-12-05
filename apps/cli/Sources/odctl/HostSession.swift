@@ -18,8 +18,11 @@ final class HostSession {
     private var isReady = false
     private var exit: ControlClientExit?
     private var lastState: ControlV2State?
+    private var lastInstall: ControlV2InstallPhase?
     private var fatalError: ControlV2ErrorReport?
     private var violation: String?
+    /// Counts the events that show the VMHost alive during `PREPARE_INSTALL` (read from another thread: guarded by `condition`).
+    private var activityCounter = 0
 
     /// Spawns the VMHost. `onEvent` runs on the delivery queue, in the order of the events, before a waiter is woken.
     init(vmhost: String, bundle: URL, onEvent: ((ControlClientEvent) -> Void)? = nil) throws {
@@ -69,13 +72,22 @@ final class HostSession {
         case .exited(let value): exit = value
         case .error(let report, _): if report.fatal { fatalError = report }
         case .protocolViolation(let text): violation = text
-        case .startRejected, .stats, .progress, .clipboardChanged, .agentCapabilities, .fileTransferStatus: break
+        case .installPhase(let phase, _): lastInstall = phase; activityCounter += 1
+        case .progress: activityCounter += 1
+        case .startRejected, .stats, .clipboardChanged, .agentCapabilities, .fileTransferStatus: break
         }
         condition.broadcast()
         condition.unlock()
     }
 
     var processID: pid_t? { client.processID }
+
+    /// The last `INSTALL_PHASE` of the VMHost (a snapshot after `CONFIGURE`, then every change); `nil` before the first one.
+    var installPhase: ControlV2InstallPhase? {
+        condition.lock()
+        defer { condition.unlock() }
+        return lastInstall
+    }
 
     /// The state known from the last `STATE_CHANGED` or answer.
     var state: ControlV2State? {
@@ -135,6 +147,33 @@ final class HostSession {
         return .reached
     }
 
+    enum PhaseWait {
+        case reached(ControlV2InstallPhase)
+        /// A terminal phase other than the awaited one (`failed` while `completed` is awaited, or the reverse).
+        case terminal(ControlV2InstallPhase)
+        case ended(ControlClientExit)
+        case timedOut
+    }
+
+    /// `wait phase` (CLI.md 6): the awaited phase, a different terminal phase (the wait cannot succeed any more), the end of the process, or
+    /// the timeout. A phase that is already reached returns at once.
+    func waitInstallPhase(_ target: InstallPhase, timeout: TimeInterval) -> PhaseWait {
+        let deadline = Date().addingTimeInterval(timeout)
+        condition.lock()
+        defer { condition.unlock() }
+        while true {
+            if let current = lastInstall, let phase = current.installPhase {
+                if phase == target { return .reached(current) }
+                if phase.isTerminal { return .terminal(current) }
+            }
+            if let exit { return .ended(exit) }
+            if !condition.wait(until: deadline) {
+                if let current = lastInstall, current.installPhase == target { return .reached(current) }
+                return .timedOut
+            }
+        }
+    }
+
     func waitExit(timeout: TimeInterval) -> ControlClientExit? {
         let deadline = Date().addingTimeInterval(timeout)
         condition.lock()
@@ -174,6 +213,54 @@ final class HostSession {
             condition.unlock()
         }
         return result
+    }
+
+    /// `ATTACH_RESOURCE` of the ISO (role `boot_media`). `descriptor` is taken over by the client.
+    func attachBootMedia(descriptor: Int32, timeout: TimeInterval = 30) -> Result<ControlV2Reply, ControlClientError> {
+        blocking(timeout: timeout) { client.attachResource(role: .bootMedia, descriptor: descriptor, completion: $0) }
+    }
+
+    /// `PREPARE_INSTALL`. The long wait is by the silence of the VMHost, not by the length of the conversion: any `PROGRESS` or
+    /// `INSTALL_PHASE` moves the limit (the VMHost repeats events by its own timer, INSTALL_MESSAGES.md 2).
+    func prepareInstall(_ request: ControlV2PrepareInstall, silenceLimit: TimeInterval = 120) -> Result<ControlV2Reply, ControlClientError> {
+        let semaphore = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var answer: Result<ControlV2Reply, ControlClientError>?
+        client.prepareInstall(request) { result in
+            lock.lock(); answer = result; lock.unlock()
+            semaphore.signal()
+        }
+        while true {
+            let before = activity
+            if semaphore.wait(timeout: .now() + silenceLimit) == .success { break }
+            if activity == before { return .failure(.io(ETIMEDOUT)) }
+        }
+        lock.lock(); defer { lock.unlock() }
+        return answer ?? .failure(.connectionClosed)
+    }
+
+    private var activity: Int {
+        condition.lock()
+        defer { condition.unlock() }
+        return activityCounter
+    }
+
+    /// `FINISH_INSTALL` (manual mode), valid in `stopped`.
+    func finishInstall(timeout: TimeInterval = 120) -> Result<ControlV2Reply, ControlClientError> {
+        blocking(timeout: timeout) { client.finishInstall(completion: $0) }
+    }
+
+    private func blocking(timeout: TimeInterval, _ body: (@escaping ControlClientV2.Completion) -> Void) -> Result<ControlV2Reply, ControlClientError> {
+        let semaphore = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var answer: Result<ControlV2Reply, ControlClientError>?
+        body { result in
+            lock.lock(); answer = result; lock.unlock()
+            semaphore.signal()
+        }
+        if semaphore.wait(timeout: .now() + timeout) == .timedOut { return .failure(.io(ETIMEDOUT)) }
+        lock.lock(); defer { lock.unlock() }
+        return answer ?? .failure(.connectionClosed)
     }
 
     /// Ends the process by the policy of the client (SIGTERM, up to 500 ms, SIGKILL) and waits for its end.

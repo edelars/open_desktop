@@ -245,3 +245,129 @@ final class OdctlBundleRemovalTests: XCTestCase {
         XCTAssertNil(BundleWriterLock.probeFailure(bundle: bundle))
     }
 }
+
+// MARK: profile windows-x64 (slice 7a)
+
+final class OdctlWindowsInstallRulesTests: XCTestCase {
+    private var root: URL!
+
+    override func setUpWithError() throws {
+        let base = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true).resolvingSymlinksInPath()
+        root = base.appendingPathComponent("odctl-install-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    }
+
+    override func tearDown() { if let root { try? FileManager.default.removeItem(at: root) } }
+
+    func testWaitPhaseGrammarAndTheDay() throws {
+        let lines = try parseScript("start\nwait phase installing\nwait phase completed 3600000\nwait running\n")
+        XCTAssertEqual(lines[1].command, .waitPhase(phase: .installing, timeoutMs: 86_400_000), "the default is 24 h")
+        XCTAssertEqual(lines[2].command, .waitPhase(phase: .completed, timeoutMs: 3_600_000))
+        XCTAssertEqual(lines[3].command, .wait(state: .running, timeoutMs: ScriptLimits.defaultWaitMs), "the ordinary wait is unchanged")
+        XCTAssertEqual(ScriptLimits.maxWaitPhaseMs, 86_400_000)
+        for text in ["wait phase", "wait phase none", "wait phase done", "wait phase completed 86400001", "wait phase completed 0", "wait phase completed 1 2", "wait phase completed x"] {
+            XCTAssertThrowsError(try parseScript(text), text) { XCTAssertTrue($0 is ScriptError) }
+        }
+        XCTAssertEqual(installPhaseName(.failed), "failed")
+        XCTAssertEqual(parseInstallPhaseName("preparing"), .preparing)
+        XCTAssertNil(parseInstallPhaseName("Installing"))
+    }
+
+    private func password(_ content: String, mode: mode_t = 0o600, name: String = "pw") throws -> String {
+        let url = root.appendingPathComponent(name)
+        try Data(content.utf8).write(to: url)
+        chmod(url.path, mode)
+        return url.path
+    }
+
+    func testPasswordFileRules() throws {
+        func read(_ path: String) -> Result<ControlV2Secret, InstallPasswordFile.Problem> { InstallPasswordFile.read(path: path) }
+        func bytes(_ path: String) throws -> [UInt8] { try read(path).get().withBytes { Array($0) } }
+        XCTAssertEqual(try bytes(try password("secret\n")), Array("secret".utf8), "one trailing LF is dropped")
+        XCTAssertEqual(try bytes(try password("secret\r\n", name: "crlf")), Array("secret".utf8), "one trailing CRLF is dropped")
+        XCTAssertEqual(try bytes(try password("secret", name: "bare")), Array("secret".utf8))
+        XCTAssertEqual(try bytes(try password(" pa ss ", name: "spaces")), Array(" pa ss ".utf8), "spaces are part of the password")
+        for (content, name) in [("", "empty"), ("\n", "newline"), ("a\nb\n", "two"), ("a\r\n\n", "extra"), ("a\rb", "cr")] {
+            XCTAssertEqual({ () -> InstallPasswordFile.Problem? in if case .failure(let p) = read((try? password(content, name: name)) ?? "") { return p }; return nil }(), .notOneLine, name)
+        }
+        // Group and others must not have any bit.
+        for mode: mode_t in [0o640, 0o604, 0o660, 0o644, 0o700 | 0o001] {
+            let path = try password("secret", mode: mode, name: "m\(mode)")
+            guard case .failure(let problem) = read(path), case .permissionsTooOpen = problem else { return XCTFail("mode \(String(mode, radix: 8))") }
+        }
+        XCTAssertNotNil(try? read(try password("secret", mode: 0o400, name: "ro")).get(), "read-only for the owner is fine")
+        // Not a regular file, a link, a missing file, too large.
+        XCTAssertEqual({ () -> InstallPasswordFile.Problem? in if case .failure(let p) = read(root.path) { return p }; return nil }(), .notRegularFile)
+        let target = try password("secret", name: "target")
+        let link = root.appendingPathComponent("link").path
+        symlink(target, link)
+        XCTAssertEqual({ () -> InstallPasswordFile.Problem? in if case .failure(let p) = read(link) { return p }; return nil }(), .notRegularFile, "a link is refused")
+        guard case .failure(.unreadable) = read(root.appendingPathComponent("missing").path) else { return XCTFail("missing") }
+        let big = try password(String(repeating: "x", count: 5000), name: "big")
+        XCTAssertEqual({ () -> InstallPasswordFile.Problem? in if case .failure(let p) = read(big) { return p }; return nil }(), .tooLarge)
+        // The secret has no description and can be wiped.
+        let secret = try read(try password("secret", name: "again")).get()
+        XCTAssertFalse("\(secret)".contains("secret"))
+        secret.wipe()
+        XCTAssertTrue(secret.isWiped)
+    }
+
+    func testInstallRollbackRemovesInstallAndFirmwareStateOnly() throws {
+        let bundle = root.appendingPathComponent("m.odvm", isDirectory: true)
+        let fm = FileManager.default
+        for dir in ["install", "firmware", "tpm", "disks", "logs"] { try fm.createDirectory(at: bundle.appendingPathComponent(dir), withIntermediateDirectories: true) }
+        for file in ["install/media.raw", "install/state.json", "firmware/nvram.bin", "tpm/state.bin", "disks/system.raw", "lock"] {
+            try Data("x".utf8).write(to: bundle.appendingPathComponent(file))
+        }
+        let removed = InstallRollback.removeInstallFiles(bundle: bundle)
+        XCTAssertEqual(Set(removed), ["install/", "firmware/nvram.bin", "tpm/state.bin"])
+        XCTAssertFalse(fm.fileExists(atPath: bundle.appendingPathComponent("install").path))
+        XCTAssertTrue(fm.fileExists(atPath: bundle.appendingPathComponent("disks/system.raw").path), "the disk image stays")
+        XCTAssertTrue(fm.fileExists(atPath: bundle.appendingPathComponent("lock").path))
+        XCTAssertEqual(InstallRollback.removeInstallFiles(bundle: bundle), [], "nothing to remove the second time")
+    }
+
+    func testDeleteWithFilesIsAllowedForTheWindowsProfileButNotForATestDisk() throws {
+        func makeBundle(_ name: String) throws -> URL {
+            let bundle = root.appendingPathComponent(name, isDirectory: true)
+            try FileManager.default.createDirectory(at: bundle.appendingPathComponent("disks"), withIntermediateDirectories: true)
+            try Data("x".utf8).write(to: bundle.appendingPathComponent("config.plist"))
+            try Data("disk".utf8).write(to: bundle.appendingPathComponent("disks/system.raw"))
+            return bundle
+        }
+        var windows = BundleConfig(name: "w", machineProfile: .windowsX64)
+        windows.disks = [BundleDisk(location: .inBundle(name: "system.raw"))]
+        let bundle = try makeBundle("w.odvm")
+        XCTAssertNoThrow(try BundleRemoval.removeFiles(at: bundle, config: windows))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: bundle.path))
+        var test = BundleConfig(name: "t", machineProfile: .displayTestPattern)
+        test.disks = [BundleDisk(location: .inBundle(name: "system.raw"))]
+        let kept = try makeBundle("t.odvm")
+        XCTAssertThrowsError(try BundleRemoval.removeFiles(at: kept, config: test)) { XCTAssertEqual($0 as? BundleRemovalRefusal, .unsupportedDurability) }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: kept.path))
+        // A busy bundle is refused for the profile too.
+        let busy = try makeBundle("b.odvm")
+        let lock = try BundleWriterLock.acquire(bundle: busy)
+        defer { lock.release() }
+        XCTAssertThrowsError(try BundleRemoval.removeFiles(at: busy, config: windows)) { XCTAssertEqual($0 as? BundleRemovalRefusal, .inUse) }
+    }
+
+    func testBootMediaIsDroppedOnlyAfterCompleted() throws {
+        let bundle = root.appendingPathComponent("c.odvm", isDirectory: true)
+        try FileManager.default.createDirectory(at: bundle.appendingPathComponent("install"), withIntermediateDirectories: true)
+        var config = BundleConfig(name: "w", machineProfile: .windowsX64)
+        config.memoryMiB = 4096
+        config.disks = [BundleDisk(location: .inBundle(name: "system.raw"))]
+        config.bootMedia = Data(repeating: 1, count: 32)
+        try BundleConfigStore.write(config, bundle: bundle, mode: .create)
+        func writeState(_ json: String) throws { try Data(json.utf8).write(to: bundle.appendingPathComponent("install/state.json")) }
+        try writeState(InstallStateFixtures.manual(phase: "installing"))
+        XCTAssertNil(InstallCompletion.dropBootMediaIfCompleted(bundle: bundle, config: config), "installing keeps the medium")
+        try writeState(InstallStateFixtures.manual(phase: "completed", completion: "user"))
+        let updated = try XCTUnwrap(InstallCompletion.dropBootMediaIfCompleted(bundle: bundle, config: config))
+        XCTAssertNil(updated.bootMedia)
+        guard case .valid(let onDisk) = BundleConfigCodec.read(bundle: bundle) else { return XCTFail("config.plist") }
+        XCTAssertNil(onDisk.bootMedia)
+        XCTAssertNil(InstallCompletion.dropBootMediaIfCompleted(bundle: bundle, config: updated), "nothing to do twice")
+    }
+}

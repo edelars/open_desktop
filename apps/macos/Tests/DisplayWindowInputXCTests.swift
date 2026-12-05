@@ -26,6 +26,19 @@ final class DisplayWindowInputXCTests: XCTestCase {
         ])
     }
 
+    func testCtrlAltDeleteSendsThreeDownsThenThreeUpsInReverse() throws {
+        try requireNativeWindowEnabled()
+        let harness = try makeHarness(ready: true)
+        defer { harness.close() }
+        harness.display.sendCtrlAltDelete()
+        let keyboard = InputUsagePage.keyboard
+        XCTAssertEqual(try drainMessages(fd: harness.peer), [
+            .usage(InputUsage(page: keyboard, id: 0xE0, down: true)), .usage(InputUsage(page: keyboard, id: 0xE2, down: true)),
+            .usage(InputUsage(page: keyboard, id: 0x4C, down: true)), .usage(InputUsage(page: keyboard, id: 0x4C, down: false)),
+            .usage(InputUsage(page: keyboard, id: 0xE2, down: false)), .usage(InputUsage(page: keyboard, id: 0xE0, down: false)),
+        ])
+    }
+
     func testCapturedRepeatAndReleaseChordAreConsumedWithoutDuplicateUsage() throws {
         try requireNativeWindowEnabled()
         let harness = try makeHarness(ready: true)

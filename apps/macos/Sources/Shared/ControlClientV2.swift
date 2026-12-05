@@ -152,6 +152,8 @@ public enum ControlClientEvent: Equatable {
     case clipboardChanged(ControlV2Clipboard)
     case agentCapabilities(enabledBits: UInt32)
     case fileTransferStatus(ControlV2FileTransferStatus)
+    /// Profile 128: `INSTALL_PHASE`. `requestID` is the request that caused it, `0` for a snapshot or an event nobody asked for.
+    case installPhase(ControlV2InstallPhase, requestID: UInt32)
     /// Every `ERROR` frame of the VMHost after the handshake (also the one that answers a request; that request's completion gets it too).
     case error(ControlV2ErrorReport, requestID: UInt32)
     /// The client closed the connection: the VMHost broke the protocol. The client terminates the process.
@@ -369,6 +371,8 @@ struct ControlV2ClientCore {
             }
             if status.isTerminal { optedTransfers[status.attachID] = nil }
             actions.append(.event(.fileTransferStatus(status)))
+        case .installPhase(let phase):
+            actions.append(.event(.installPhase(phase, requestID: requestID)))
         case .error(let report):
             actions.append(.event(.error(report, requestID: requestID)))
             if pending[requestID] != nil {
@@ -591,19 +595,48 @@ public final class ControlClientV2 {
     }
 
     private func send(_ request: ControlV2Request, descriptor: Int32?, assigned: ((UInt32) -> Void)?, completion: @escaping Completion) {
+        // The frame of this case would hold the password in an array that nobody wipes after the write: `prepareInstall(_:completion:)` is the way.
+        if case .prepareInstall = request {
+            deliveryQueue.async { completion(.failure(.invalidArgument("PREPARE_INSTALL goes through prepareInstall(_:completion:), which wipes the frame"))) }
+            return
+        }
+        if case .configure(let configure) = request, let violation = configure.validate(allowWindowsX64: true) {
+            deliveryQueue.async { completion(.failure(.invalidArgument("CONFIGURE: \(violation.detail) at offset \(violation.aux0)"))) }
+            return
+        }
+        var opted = false
+        if case .attachResource(let attach) = request, attach.role == ControlV2Role.dropFile.rawValue, attach.fileStatusEvents { opted = true }
+        sendFrame(kind: request.kind, descriptor: descriptor, assigned: assigned, wipesFrame: false, opted: opted,
+                  frame: { ControlV2Frame(request: request, requestID: $0).encoded() }, completion: completion)
+    }
+
+    /// `PREPARE_INSTALL` (profile 128). The frame holds the password: it is built in the queue of the client, written, and zeroed at once.
+    public func prepareInstall(_ request: ControlV2PrepareInstall, completion: @escaping Completion) {
+        if let violation = request.validate() {
+            deliveryQueue.async { completion(.failure(.invalidArgument("PREPARE_INSTALL: \(violation.detail) at offset \(violation.aux0)"))) }
+            return
+        }
+        sendFrame(kind: .prepareInstall, descriptor: nil, assigned: nil, wipesFrame: true, opted: false,
+                  frame: { request.encodedFrame(requestID: $0) }, completion: completion)
+    }
+
+    /// `FINISH_INSTALL` (profile 128, manual mode; kind 15, no payload): valid in `stopped`. The answer is `ACK` after `INSTALL_PHASE(completed)`,
+    /// or `ERROR install_incomplete` / `install_not_prepared`. (`ControlV2Request.finishInstall` is the same frame for the VMHost, which switches over that type.)
+    public func finishInstall(completion: @escaping Completion) {
+        sendFrame(kind: .finishInstall, descriptor: nil, assigned: nil, wipesFrame: false, opted: false, frame: { ControlV2FinishInstall.encodedFrame(requestID: $0) }, completion: completion)
+    }
+
+    private func sendFrame(kind: ControlV2Kind, descriptor: Int32?, assigned: ((UInt32) -> Void)?, wipesFrame: Bool, opted: Bool,
+                           frame makeFrame: @escaping (UInt32) -> [UInt8], completion: @escaping Completion) {
         queue.async { [self] in
             func fail(_ error: ControlClientError) {
                 if let descriptor { Darwin.close(descriptor) }
                 deliveryQueue.async { completion(.failure(error)) }
             }
             if finished || transportLost || violationReported { return fail(.connectionClosed) }
-            let kind = request.kind
             if kind == .hello { return fail(.invalidArgument("HELLO is sent by the client itself")) }
             if (kind == .attachResource) != (descriptor != nil) {
                 return fail(.invalidArgument("only ATTACH_RESOURCE carries a descriptor, and it must"))
-            }
-            if case .configure(let configure) = request, let violation = configure.validate() {
-                return fail(.invalidArgument("CONFIGURE: \(violation.detail) at offset \(violation.aux0)"))
             }
             let id: UInt32
             do {
@@ -613,13 +646,12 @@ public final class ControlClientV2 {
             } catch {
                 return fail(.connectionClosed)
             }
-            if case .attachResource(let attach) = request,
-               attach.role == ControlV2Role.dropFile.rawValue, attach.fileStatusEvents {
-                core.registerOptedTransfer(id)
-            }
+            if opted { core.registerOptedTransfer(id) }
             if let assigned { deliveryQueue.async { assigned(id) } }
             completions[id] = completion
-            let written = writeFrame(ControlV2Frame(request: request, requestID: id).encoded(), descriptor: descriptor)
+            var bytes = makeFrame(id)
+            let written = writeFrame(bytes, descriptor: descriptor)
+            if wipesFrame { wipeControlBytes(&bytes) }
             // The sender closes its copy of the descriptor, whether the frame went out or not.
             if let descriptor { Darwin.close(descriptor) }
             if written != nil {

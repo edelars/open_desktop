@@ -13,7 +13,7 @@
 | `python3 tests/system/vmhost_control_v2_lifecycle_smoke.py` | [Smoke control v2](../../tests/system/vmhost_control_v2_lifecycle_smoke.py) |
 | `python3 tests/system/odctl_lifecycle_smoke.py` | [Smoke odctl](../../tests/system/odctl_lifecycle_smoke.py) |
 | `python3 tools/build/build_app_bundle.py` и `sh tests/system/vmhost_app_bundle_smoke.sh` | [Build driver](../../tools/build/build_app_bundle.py), [bundle smoke](../../tests/system/vmhost_app_bundle_smoke.sh) |
-| `cd apps && swift build && swift test` (после `cargo build -p od-host --offline`) | [Swift package](../../apps/Package.swift) |
+| `cd apps && swift build && swift test` (после `cargo build -p od-host --offline` и `cargo build --release -p od-host --offline`: тесты VMHost линкуют и release-библиотеку). Один `swift test` запускает два бандла подряд, VMHost первым, итоги печатаются по каждому; последние строки `Executed N tests` относятся ко второму (Mac, 532), а не ко всем; с `--filter` бандл без совпадений печатает `Executed 0 tests`; точные команды — [apps/vmhost/README.md](../../apps/vmhost/README.md) | [Swift package](../../apps/Package.swift) |
 
 ### Исторический снимок состояния на 2026-11-06
 
@@ -22,7 +22,7 @@
 | Что | Состояние на 2026-11-06 |
 |---|---|
 | `cargo test -p od-host --offline` и тесты других crate | Существует |
-| Swift-тесты `apps/macos/Tests/*.swift`, `apps/vmhost/Tests/*.swift` (XCTest, SwiftPM из `apps/Package.swift`): сначала `cargo build -p od-host --offline`, затем `cd apps && swift build && swift test`; пути и назначение целей — [apps/macos/README.md](../../apps/macos/README.md), [apps/vmhost/README.md](../../apps/vmhost/README.md) | Существует (S11-05a; на 2026-11-06 выполняется 42 теста) |
+| Swift-тесты `apps/macos/Tests/*.swift`, `apps/vmhost/Tests/*.swift` (XCTest, SwiftPM из `apps/Package.swift`): сначала `cargo build -p od-host --offline` и `cargo build --release -p od-host --offline`, затем `cd apps && swift build && swift test` (два бандла, итог по каждому — в README VMHost, «What `swift test` runs»); пути и назначение целей — [apps/macos/README.md](../../apps/macos/README.md), [apps/vmhost/README.md](../../apps/vmhost/README.md) | Существует (S11-05a; на 2026-11-06 выполняется 42 теста) |
 | Протокольные smoke control v1: `tests/system/vmhost_control_v1_*_smoke.py` и `vmhost_control_race_smoke.py` | Существуют, но v1 не управляет жизненным циклом VM. `vmhost_control_race_smoke.py` падает (ISSUE-058) и не используется как доказательство |
 | Smoke control v2: `tests/system/vmhost_control_v2_lifecycle_smoke.py` (имя из плана S11-04) | Существует (S11-04), проходит на профилях без гостя |
 | `odctl` и `odctl run <bundle> --script FILE`; скрипт-обёртка `tests/system/odctl_lifecycle_smoke.py` (имя из плана S11-13) | Есть (S11-13); проверка — раздел 8 |
@@ -192,6 +192,36 @@ cargo build -p od-host --offline && python3 tools/build/build_app_bundle.py && (
 - Проверено 2026-11-06 на клоне коммита `d769a5b` (Mac15,11, macOS 26.7.1, arm64): протокольный smoke control v2 — все группы `ok`; `desktop_lifecycle_smoke.py` — 5 из 5 повторов `ok` (окно процесса найдено в каждом); `odctl_lifecycle_smoke.py` — `ok`; `CHAIN_EXIT=0`.
 - Что это не покрывает: сон Mac, смену дисплеев, давление памяти и место, гостя, визуальную проверку окон глазами (см. раздел 2 и разделы 5–6).
 
+
+## 9. Установка Windows из ISO: ручной чеклист для владельца (срез 7a)
+
+**Статус: заблокирован до настоящего исполнителя и ввода** (подкоманды `od-runner windows-install prepare|run` и канал ввода в гостя; ISSUE-807). VMHost с `PREPARE_INSTALL`, `INSTALL_PHASE`, `FINISH_INSTALL` и дочерним процессом реализован и проверен на подставном исполнителе (`tests/system/vmhost_windows_install_smoke.py`); приложение и `odctl` реализованы на контрактах ([ADR-0034](../decisions/ADR-0034-windows-install-from-iso-route.md), [INSTALL_MESSAGES](../../protocols/control/INSTALL_MESSAGES.md), [VM_BUNDLE](../specs/VM_BUNDLE.md), [CLI](../specs/CLI.md)) и проверены только на подставных сессиях. Каждый шаг ниже, кроме 1 (проверяется без VMHost), помечается `blocked`, пока сквозной смоук с настоящим `od-runner` не пройден. Нужны: Windows 11 ISO (официальный образ), около 9 ГБ под носитель и 64 ГиБ разреженно под диск, режим по умолчанию `manual`.
+
+Перед прогоном записывается fingerprint (раздел 3). Что прикладывать — как в разделе 2.
+
+| № | Шаг | Ожидаемое наблюдение | Приложить |
+|---|---|---|---|
+| 1 | «Создать VM»: выбрать профиль «Windows 11 (x64)» | Шаги: имя, профиль, ISO, учётная запись (пока `ManualAccount.default = local`), память, диск, сводка. Без выбранного ISO «Далее» недоступна. Память не меньше 4096 МиБ, диск 64–1023 ГиБ. Сводка называет: постоянный автоматический вход (только `unattended`), диск без гарантии сохранности, около 9 ГБ на носитель, часы установки, остановка равна отключению питания (`manual`) | Скриншоты шагов и сводки |
+| 2 | Подтвердить создание | Идут шаги «передаём ISO», «подготовка установки: …» с байтами; каталог `<Имя>.odvm/` содержит `install/media.raw`, `install/state.json`, `disks/system.raw`, `config.plist` (последним, с профилем `windows-x64` и `boot_media`, без пароля) | Скриншот; `ls -R` каталога; `grep -c` пароля по `config.plist` = 0 |
+| 3 | Отказ подготовки (подсунуть не ISO) | Ошибка «Образ установки не подходит»; `config.plist` нет, `install/` удалён откатом, остались каталог и `lock` | Скриншот; `ls` до и после отката |
+| 4 | Строка библиотеки | «Установка подготовлена»; для ручной установки после первого запуска — «Идёт ручная установка»; для автоматической — «Идёт установка, загрузка k» | Скриншот |
+| 5 | Запуск и окно машины (`manual`) | Окно показывает программу установки Windows; клавиатура и мышь работают через канал ввода (захват — срез 7b); в заголовке плашка фазы; предупреждение, что остановка равна отключению питания, и подсказка про задержку отклика | Скриншот окна; текст `INSTALL_PHASE` |
+| 6 | Остановка посреди установки и повторный запуск (`manual`) | Фаза остаётся `installing`, а не `failed`; установка продолжается | Содержимое `install/state.json` до и после |
+| 7 | «Завершить установку» (`manual`, машина остановлена, Windows загружалась со своего диска) | Подтверждение с объяснением (носитель будет извлечён и удалён); после успеха `install/media.raw` удалён, из `config.plist` убран `boot_media` | Скриншот; `ls`; `config.plist` до и после |
+| 8 | «Завершить установку» на недоустановленной машине | `install_incomplete` («Установка ещё не закончена»), ничего не изменено | Скриншот; `ls` |
+| 9 | «Повторить установку» после ошибки | Подтверждение со стиранием диска; повторный ввод пароля (если нужен); `install/state.json` с новой попыткой; пароль нигде не сохранён | Скриншот; `state.json` |
+| 10 | Удаление машины с файлами | Разрешено для профиля `windows-x64`: каталог вместе с `install/` и диском удалён | `ls` до и после |
+| 11 | `odctl`: `create --profile windows-x64 --iso FILE`, `inspect`, `finish-install`, `run` со сценарием `start`, `wait phase completed` (`unattended`) | Коды и поля — по [CLI](../specs/CLI.md); файл пароля с правами шире `0600` отвергается кодом 2 | Вывод команд |
+
+Что в этом срезе уже проверено без VMHost: кодек и ошибки 27–31 (`ControlV2Tests`, `ErrorCatalogTests`), `BundleConfig` профиля и чтение `install/state.json` схем 1 и 2 (`BundleConfigTests`, `InstallStateTests`), модель мастера (`CreateMachineModelTests`), исполнитель на подставной сессии (`CreateMachineWizardTests`: порядок запросов, откат `install/`, повтор, завершение), статусы библиотеки и значок фазы (`InstallStatusTests`), правила `odctl` (`OdctlRulesTests`).
+
+**Ограничения секретов (приложение, срез 7a, ревью контрактов часть 2).** Пароль учётной записи вводится в `SecureField`, связанный с `@Published String` модели мастера: строка Swift не обнуляется и может остаться в памяти приложения до перераспределения. Мы это не обходим, а сокращаем окно: поле очищается сразу после отправки `PREPARE_INSTALL`, при «Отмена» на любом шаге и при закрытии окна; байты запроса лежат в `ControlV2Secret` и кадре, которые обнуляются после записи (`ControlClientV2.prepareInstall`; обычный `send(.prepareInstall)` отвергается). В `odctl` интерфейса нет, файл пароля читается в один буфер, который обнуляется на любом выходе. Пароль ручной установки с учётной записью лежит в `install/media.raw` до «Завершить установку» (мастер предупреждает), состояние TPM не защищено, ввод под Windows не проверен (ISSUE-808).
+
+| № | Шаг | Ожидаемое наблюдение | Приложить |
+|---|---|---|---|
+| 12 | «Начать заново» для ручной установки в фазе `installing` | Подтверждение: целевой диск будет очищен; после подтверждения новая попытка (`attempt` растёт), пароль спрашивается, если выбрана учётная запись | Скриншот; `state.json` до и после |
+| 13 | «Отменить подготовку» во время `PREPARE_INSTALL` | Сессия закрыта, процесс машины завершён, `install/state.json` нет, носитель не опубликован; машина «не подготовлена»; поле пароля пусто | Скриншот; `ls` каталога |
+| 14 | Запуск завершённой установки, затем второй запуск | `boot_media` убран из `config.plist` до первого запуска (приложение и `odctl run`); второй запуск не даёт `install_not_prepared` | `config.plist` до и после |
 
 ## Аудио offline допуски
 

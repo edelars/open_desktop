@@ -377,9 +377,7 @@ final class FirmwareInputOwner {
 
     func submit(_ record: InputRecord, currentMode: InputDisplayMode?) -> InputHostChannel.OwnerDisposition {
         guard endpoint != 0 else { return .fatal(3) }
-        var event = od_input_event_v1()
-        event.abi_version = vmhost_input_abi_version_v1()
-        event.struct_size = 64
+        // The ConIn probe keeps its own rules here; the conversion of a record into an `od_input_event_v1` is `InputEventEncoderV1`.
         switch record {
         case .focus(gained: true): return .discard
         case .focus(gained: false):
@@ -387,7 +385,6 @@ final class FirmwareInputOwner {
                 conInInputViolation = "FOCUS_LOST arrived before the verified UP stage"
                 return .discard
             }
-            event.kind = 4
             lastSubmittedAbsoluteEpoch = nil
         case .usage(let usage):
             if conInProbe {
@@ -403,50 +400,37 @@ final class FirmwareInputOwner {
                     return .discard
                 }
             }
-            event.kind = usage.page == InputUsagePage.keyboard ? 1 : (usage.page == InputUsagePage.button ? 3 : 0)
-            event.usage_page = usage.page
-            event.usage = usage.id
-            event.value = usage.down ? 1 : 0
-            if usage.page == InputUsagePage.button && usage.down {
-                guard let lastSubmittedAbsoluteEpoch, let currentMode,
-                      lastSubmittedAbsoluteEpoch == currentMode.modeChangeCount else { return .discard }
-                event.mode_epoch = lastSubmittedAbsoluteEpoch
-            }
-        case .motion(let motion):
+        case .motion:
             if conInProbe {
                 unsupported += 1
                 conInInputViolation = "pointer input is outside the keyboard ConIn smoke"
                 return .discard
             }
-            // A v2 PAN record is rejected whole, including any absolute component.
-            if motion.pan != 0 { unsupported += 1; return .discard }
-            event.kind = 2
-            event.wheel = motion.wheel
-            if motion.absValid {
-                guard let currentMode, currentMode.modeChangeCount == motion.modeChangeCount,
-                      motion.absX <= 32_767, motion.absY <= 32_767 else {
-                    staleAbsolute += 1
-                    if motion.wheel == 0 { return .discard }
-                    break
-                }
-                event.flags = 1
-                event.mode_epoch = motion.modeChangeCount
-                event.abs_x = UInt16(motion.absX)
-                event.abs_y = UInt16(motion.absY)
-            }
         }
+        let bytes: [UInt8]
+        switch InputEventEncoderV1.encode(record, lastAbsoluteEpoch: lastSubmittedAbsoluteEpoch, currentEpoch: currentMode?.modeChangeCount) {
+        case .skip(let reason):
+            switch reason {
+            case .focusGained, .buttonWithoutPosition: break
+            case .unsupportedUsage, .pan: unsupported += 1
+            case .staleAbsolute: staleAbsolute += 1
+            }
+            return .discard
+        case .record(let encoded, let droppedStaleAbsolute):
+            if droppedStaleAbsolute { staleAbsolute += 1 }
+            bytes = encoded
+        }
+        var event = od_input_event_v1()
+        withUnsafeMutableBytes(of: &event) { destination in bytes.withUnsafeBytes { destination.copyMemory(from: $0) } }
         let status: UInt32
         do { status = try machineOwner.submit(&event) }
         catch { return .fatal(3) }
         if status == 0 {
             accepted += 1
             if conInProbe, case .usage(let usage) = record { pendingConInDown = usage.down }
-            if case .motion(let motion) = record, motion.absValid,
-               motion.pan == 0, currentMode?.modeChangeCount == motion.modeChangeCount {
-                lastSubmittedAbsoluteEpoch = motion.modeChangeCount
-            }
-            if case .focus(gained: false) = record { lastSubmittedAbsoluteEpoch = nil; focusLostAccepted += 1 }
-            if case .usage(let usage) = record, usage.page == InputUsagePage.button, usage.down { lastSubmittedAbsoluteEpoch = nil }
+            lastSubmittedAbsoluteEpoch = InputEventEncoderV1.lastAbsoluteEpoch(
+                afterAccepting: record, currentEpoch: currentMode?.modeChangeCount, previous: lastSubmittedAbsoluteEpoch)
+            if case .focus(gained: false) = record { focusLostAccepted += 1 }
             if case .motion(let motion) = record, motion.pan == 0 { wheelAcceptedSum += Int64(motion.wheel) }
             return .accepted
         }

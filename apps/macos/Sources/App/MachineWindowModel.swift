@@ -113,7 +113,7 @@ enum MachineWindowModel {
     /// a machine that is not there ("Остановлено") first, then an incompatible version, then pause and shutdown, then the reader state.
     /// `endReason` (S11-11) is "Процесс машины завершился: <причина>" when the process crashed (a signal, or a status that is not 0): it is
     /// the second line of "Остановлено", in the colour of a failure.
-    static func overlay(run: MachineRunState, frame: FrameReaderState, detail: String? = nil, endReason: String? = nil) -> DisplayOverlay? {
+    static func overlay(run: MachineRunState, frame: FrameReaderState, detail: String? = nil, endReason: String? = nil, guestScreen: Bool = false) -> DisplayOverlay? {
         switch run {
         case .stopped, .failed:
             var text = run == .failed
@@ -138,7 +138,14 @@ enum MachineWindowModel {
         if run == .shuttingDown { return overlay(AppLocalization.string("display.stopping", defaultValue: "Stopping…"), dark) }
         switch frame {
         case .showing: return nil
-        case .connecting, .noSignal: return overlay(AppLocalization.string("display.no-signal", defaultValue: "No signal"), grey)
+        case .connecting: return overlay(AppLocalization.string("display.no-signal", defaultValue: "No signal"), grey)
+        case .noSignal:
+            // Profile 128 (`guestScreen`): the executor's screen can be "no signal" for two reasons that the protocol does not tell apart: the
+            // guest has set no mode yet (firmware, boot), or the executor's frame memory broke its contract / the mode cannot be shown
+            // (REVIEW-vmhost A2). The second line says what to do about the second one.
+            return overlay(guestScreen
+                ? AppLocalization.string("display.no-signal-guest", defaultValue: "No signal\nThe guest has not set a screen mode yet, or its screen mode cannot be shown. The machine keeps running.")
+                : AppLocalization.string("display.no-signal", defaultValue: "No signal"), grey)
         case .modeChanging: return overlay(AppLocalization.string("display.changing-mode", defaultValue: "Changing mode"), blue)
         case .disabled: return overlay(AppLocalization.string("display.disabled-by-guest", defaultValue: "Display disabled by guest"), dark)
         case let .disconnected(reason):
@@ -160,7 +167,7 @@ enum MachineWindowModel {
 
     /// Subtitle of the window: what the input channel does. While `GUEST_DELIVERY = 0` (the board has no input device yet) it says so.
     /// `profile` is the profile line of the machine ("... (test-only, без гостя)") and is appended.
-    static func subtitle(input: InputPhase?, profile: String?) -> String {
+    static func subtitle(input: InputPhase?, profile: String?, install: String? = nil) -> String {
         var parts: [String] = []
         switch input {
         case nil: break
@@ -171,8 +178,20 @@ enum MachineWindowModel {
         case .incompatible: parts.append(AppLocalization.string("display.input-incompatible", defaultValue: "Input disconnected: incompatible protocol version"))
         }
         if let profile { parts.append(profile) }
+        // Profile 128: the phase of the installation from `INSTALL_PHASE` (a badge; the window never decides anything by it).
+        if let install { parts.append(install) }
         return parts.joined(separator: " · ")
     }
+
+    /// Profile 128 only (the guest has a keyboard that the host cannot reach with this chord): the item is enabled while the input is
+    /// captured and delivered to the guest.
+    static func canSendCtrlAltDelete(profile: MachineProfile?, captured: Bool, run: MachineRunState, input: InputPhase?) -> Bool {
+        guard profile == .windowsX64, captured, run == .running, case .ready(guestDelivery: true)? = input else { return false }
+        return true
+    }
+
+    /// A click on the picture captures the input only for profile 128 (the other profiles keep the menu item and the chord).
+    static func capturesByClick(profile: MachineProfile?) -> Bool { profile == .windowsX64 }
 
     /// The menu item that toggles the capture.
     static func captureMenuTitle(captured: Bool) -> String {

@@ -31,10 +31,20 @@ let commandSpecs: [CommandSpec] = [
         valueOptions: ["--confirm", "--library"], flagOptions: ["--files", "--json"], positionalCount: 1),
     CommandSpec(
         name: "create",
-        synopsis: "create --name N --profile P --memory-mib M [--disk-gib G] [--library DIR] [--vmhost PATH] [--json]",
-        summary: "Создать машину. Без --disk-gib процесс машины не запускается; с ним запускается на время создания образа.",
-        valueOptions: ["--name", "--profile", "--memory-mib", "--disk-gib", "--library", "--vmhost"], flagOptions: ["--json"],
+        synopsis: "create --name N --profile P [--memory-mib M] [--disk-gib G] [--iso FILE [--mode manual|unattended] [--user NAME --password-file FILE]] [--library DIR] [--vmhost PATH] [--json]",
+        summary: "Создать машину. Без --disk-gib процесс машины не запускается; с ним запускается на время создания образа. Профиль windows-x64: --iso обязателен; --mode manual (по умолчанию, установку проходит пользователь в окне машины) или unattended; --user и --password-file нужны в unattended и в manual, пока учётная запись создаётся заранее.",
+        valueOptions: ["--name", "--profile", "--memory-mib", "--disk-gib", "--library", "--vmhost", "--iso", "--mode", "--user", "--password-file"],
+        flagOptions: ["--json"],
         positionalCount: 0),
+    CommandSpec(
+        name: "finish-install", synopsis: "finish-install <имя|путь> [--library DIR] [--vmhost PATH] [--json]",
+        summary: "Профиль windows-x64, ручная установка: проверить диск машины, извлечь и удалить установочный носитель, закончить установку (FINISH_INSTALL). Машина должна быть остановлена.",
+        valueOptions: ["--library", "--vmhost"], flagOptions: ["--json"], positionalCount: 1),
+    CommandSpec(
+        name: "reinstall",
+        synopsis: "reinstall <имя|путь> --iso FILE [--mode manual|unattended] [--user NAME --password-file FILE] [--yes] [--library DIR] [--vmhost PATH] [--json]",
+        summary: "Профиль windows-x64: начать установку заново (PREPARE_INSTALL с подтверждением discard_target) для существующей машины. Из состояний installing и failed это стирает диск машины: в терминале спрашивается подтверждение (yes), без терминала нужен --yes (без него код 2, ничего не запускается).",
+        valueOptions: ["--iso", "--mode", "--user", "--password-file", "--library", "--vmhost"], flagOptions: ["--yes", "--json"], positionalCount: 1),
     CommandSpec(
         name: "run", synopsis: "run <имя|путь> --script FILE [--json-events] [--library DIR] [--vmhost PATH]",
         summary: "Запустить процесс машины, выполнить сценарий и завершиться вместе с процессом.",

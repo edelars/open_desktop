@@ -44,6 +44,10 @@ public enum ControlV2Kind: UInt16 {
     case query = 11
     case setClipboard = 12
     case cancelFileTransfer = 13
+    /// Profile 128 only (apps INSTALL_MESSAGES.md section 2).
+    case prepareInstall = 14
+    /// Profile 128, manual mode only (INSTALL_MESSAGES.md section 2): no payload; valid in `stopped`.
+    case finishInstall = 15
     case suspend = 40
     case save = 41
     case checkpoint = 42
@@ -56,12 +60,14 @@ public enum ControlV2Kind: UInt16 {
     case clipboardChanged = 69
     case agentCapabilities = 70
     case fileTransferStatus = 71
+    /// Profile 128 only (INSTALL_MESSAGES.md section 3).
+    case installPhase = 72
     case error = 255
 
     /// True for kinds sent by the controlling process (to the VMHost).
     public var isRequest: Bool {
         switch self {
-        case .ready, .ack, .state, .stateChanged, .progress, .stats, .clipboardChanged, .agentCapabilities, .fileTransferStatus, .error: return false
+        case .ready, .ack, .state, .stateChanged, .progress, .stats, .clipboardChanged, .agentCapabilities, .fileTransferStatus, .installPhase, .error: return false
         default: return true
         }
     }
@@ -70,7 +76,7 @@ public enum ControlV2Kind: UInt16 {
     /// `name_len` when the payload is parsed.
     func acceptsPayloadLength(_ length: Int) -> Bool {
         switch self {
-        case .hello, .query, .suspend, .save, .checkpoint, .restore: return length == 0
+        case .hello, .query, .finishInstall, .suspend, .save, .checkpoint, .restore: return length == 0
         case .ready, .attachResource, .start, .pause, .resume, .stop, .shutdown, .cancelFileTransfer: return length == 8
         case .configure: return length == ControlV2.configurePayloadLength
         case .prepareDisk: return length >= 16 && length <= 16 + ControlV2.maxDiskNameLength
@@ -78,6 +84,8 @@ public enum ControlV2Kind: UInt16 {
         case .clipboardChanged: return length >= 8 && length <= 60_008
         case .agentCapabilities: return length == 8
         case .fileTransferStatus: return (28...283).contains(length)
+        case .prepareInstall: return length >= ControlV2PrepareInstall.headerLength && length <= ControlV2PrepareInstall.maxPayloadLength
+        case .installPhase: return length == 24
         case .ack, .state, .stateChanged: return length == 12
         case .progress: return length == 24
         case .stats: return length == 32
@@ -134,6 +142,13 @@ public enum ControlV2ErrorCode: UInt32, CaseIterable {
     case hostFailure = 25
     /// S11-22: the guest agent refused `SHUTDOWN` (`SHUTDOWN_ACK` status 1, 2, 4, or an agent `ERROR`); state `running`.
     case shutdownRefused = 26
+    /// 27-31: profile 128 (INSTALL_MESSAGES.md section 5).
+    case mediaInvalid = 27
+    case installExists = 28
+    case installFailed = 29
+    case installNotPrepared = 30
+    /// 31: `FINISH_INSTALL` found the target disk not installed (`aux0`: the check that failed).
+    case installIncomplete = 31
 }
 
 /// Roles of `ATTACH_RESOURCE` (section 8).
@@ -444,6 +459,9 @@ public struct ControlV2Configure: Equatable {
     public static let stage10FirmwareOwnerTestProfile: UInt32 = 16
     /// Explicit S11-23 VMHost CLI fixture profile. Never offered by the app picker or accepted by default.
     public static let stage11AgentProbeTestProfile: UInt32 = 32
+    /// Profile `windows-x64` (ADR-0034, INSTALL_MESSAGES.md): the first non-test profile. A VMHost accepts it only with the `od-runner`
+    /// helper (`--windows-helper`, or `Contents/Helpers/od-runner` next to it), so `validate` takes it only with `allowWindowsX64`.
+    public static let windowsX64Profile: UInt32 = 128
 
     public struct Disk: Equatable {
         /// `1` image inside the bundle (by name), `2` image outside the bundle (descriptor, role `disk`).
@@ -615,10 +633,11 @@ public struct ControlV2Configure: Equatable {
 
     /// Values of section 6.1 in order of ascending payload offset; the first violation answers. nil = valid.
     /// `invalid_name` for a disk name, `invalid_config` for everything else; `aux0` is the payload offset of the field.
-    public func validate(allowStage11AgentProbe: Bool = false) -> ControlV2ValueError? {
+    public func validate(allowStage11AgentProbe: Bool = false, allowWindowsX64: Bool = false) -> ControlV2ValueError? {
         func config(_ offset: Int, _ what: String) -> ControlV2ValueError {
             ControlV2ValueError(.invalidConfig, aux0: UInt64(offset), detail: what)
         }
+        if allowWindowsX64, machineProfile == Self.windowsX64Profile { return validateWindowsX64() }
         guard machineProfile == 1 || machineProfile == 4 || machineProfile == 8 ||
                 machineProfile == Self.stage10FirmwareOwnerTestProfile ||
                 (allowStage11AgentProbe && machineProfile == Self.stage11AgentProbeTestProfile) else {
@@ -656,6 +675,32 @@ public struct ControlV2Configure: Equatable {
             guard let key = GuestNameKeyV1.make(folder.guestName), guestNameKeys.insert(key).inserted else {
                 return config(base + 4, "duplicate guest_name")
             }
+        }
+        return nil
+    }
+
+    /// Profile 128 (INSTALL_MESSAGES.md section 6): 4096...65536 MiB, two vCPUs, one screen, no network, audio, clipboard or shared
+    /// folders, exactly one writable image inside the bundle, `boot_media` 0 or 1. The first violation answers; `aux0` is the offset.
+    func validateWindowsX64() -> ControlV2ValueError? {
+        func config(_ offset: Int, _ what: String) -> ControlV2ValueError {
+            ControlV2ValueError(.invalidConfig, aux0: UInt64(offset), detail: what)
+        }
+        guard (4_096...65_536).contains(memoryMiB) else { return config(4, "memory_mib") }
+        guard vcpuCount == 2 else { return config(8, "vcpu_count") }
+        guard displayScreens == 1 else { return config(10, "display_screens") }
+        guard network == 0 else { return config(12, "network") }
+        guard audio == 0 else { return config(13, "audio") }
+        guard clipboardSync == 0 else { return config(14, "clipboard_sync") }
+        guard bootMedia <= 1 else { return config(15, "boot_media") }
+        guard disks.count == 1 else { return config(16, "disk_count") }
+        guard sharedFolders.isEmpty else { return config(17, "shared_folder_count") }
+        let disk = disks[0]
+        let base = Self.disksOffset
+        guard disk.source == 1 else { return config(base, "disk source") }
+        guard disk.format == 1 else { return config(base + 1, "disk format") }
+        guard disk.writable == 1 else { return config(base + 2, "disk writable") }
+        guard ControlV2Names.isValidDiskName(disk.name) else {
+            return ControlV2ValueError(.invalidName, aux0: UInt64(base + 4), detail: "disk name")
         }
         return nil
     }
@@ -751,6 +796,9 @@ public enum ControlV2Request: Equatable {
     case configure(ControlV2Configure)
     case attachResource(ControlV2Attach)
     case prepareDisk(ControlV2PrepareDisk)
+    /// Profile 128 (INSTALL_MESSAGES.md 2, 8). A VMHost without the slice-6 messages answers both kinds with a fatal `wrongDirection`.
+    case prepareInstall(ControlV2PrepareInstall)
+    case finishInstall
     case start(operationID: UInt64)
     /// Raw `reason`: a value outside section 6.8 is answered `invalid_argument` by the state machine.
     case pause(reason: UInt32)
@@ -769,6 +817,8 @@ public enum ControlV2Request: Equatable {
         case .configure: return .configure
         case .attachResource: return .attachResource
         case .prepareDisk: return .prepareDisk
+        case .prepareInstall: return .prepareInstall
+        case .finishInstall: return .finishInstall
         case .start: return .start
         case .pause: return .pause
         case .resume: return .resume
@@ -784,7 +834,14 @@ public enum ControlV2Request: Equatable {
     public func payload() -> [UInt8] {
         var bytes: [UInt8] = []
         switch self {
-        case .hello, .query, .reservedStage9: break
+        case .hello, .query, .finishInstall, .reservedStage9: break
+        case .prepareInstall(let value):
+            // For tests and for the VMHost side only: the client refuses to send this case (`ControlClientV2.send`), because a frame
+            // built here is not wiped after the write. The intermediate frame is wiped; the returned payload holds the password.
+            // The payload only: the frame of `encodedFrame` carries the 16 bytes of the header too.
+            var frame = value.encodedFrame(requestID: 0)
+            bytes = Array(frame[ControlV2.headerLength...])
+            wipeControlBytes(&frame)
         case .configure(let value): bytes = value.encoded()
         case .attachResource(let value): bytes = value.encoded()
         case .prepareDisk(let value): bytes = value.encoded()
@@ -810,6 +867,8 @@ public enum ControlV2Request: Equatable {
         case .configure: return .configure(try ControlV2Configure.parse(payload))
         case .attachResource: return .attachResource(try ControlV2Attach.parse(payload))
         case .prepareDisk: return .prepareDisk(try ControlV2PrepareDisk.parse(payload))
+        case .prepareInstall: return .prepareInstall(try ControlV2PrepareInstall.parse(payload))
+        case .finishInstall: return .finishInstall
         case .start: return .start(operationID: payload.readLE(UInt64.self, at: 0))
         case .stop: return .stop(operationID: payload.readLE(UInt64.self, at: 0))
         case .shutdown: return .shutdown(operationID: payload.readLE(UInt64.self, at: 0))
@@ -975,6 +1034,7 @@ public enum ControlV2Response: Equatable {
     case clipboardChanged([UInt8])
     case agentCapabilities(UInt32)
     case fileTransferStatus(ControlV2FileTransferStatus)
+    case installPhase(ControlV2InstallPhase)
     case error(ControlV2ErrorReport)
 
     public var kind: ControlV2Kind {
@@ -988,6 +1048,7 @@ public enum ControlV2Response: Equatable {
         case .clipboardChanged: return .clipboardChanged
         case .agentCapabilities: return .agentCapabilities
         case .fileTransferStatus: return .fileTransferStatus
+        case .installPhase: return .installPhase
         case .error: return .error
         }
     }
@@ -1031,6 +1092,8 @@ public enum ControlV2Response: Equatable {
             bytes.putLE(value.attachID); bytes.putLE(value.status); bytes.putLE(value.guestStatus)
             bytes.putLE(value.completed); bytes.putLE(value.total)
             bytes.putLE(UInt16(value.name.utf8.count)); bytes.putZeros(2); bytes += value.name.utf8
+        case .installPhase(let value):
+            bytes = value.encoded()
         case .error(let value):
             let detail = Array(value.detail.prefix(ControlV2.maxErrorDetailLength))
             bytes.putLE(value.code)
@@ -1102,6 +1165,8 @@ public enum ControlV2Response: Equatable {
             let value = ControlV2FileTransferStatus(attachID: payload.readLE(UInt32.self, at: 0), status: payload.readLE(UInt16.self, at: 4), guestStatus: payload.readLE(UInt16.self, at: 6), completed: payload.readLE(UInt64.self, at: 8), total: payload.readLE(UInt64.self, at: 16), name: name)
             guard value.isValid else { throw ControlV2FatalError.structure("FILE_TRANSFER_STATUS value") }
             return .fileTransferStatus(value)
+        case .installPhase:
+            return .installPhase(try ControlV2InstallPhase.parse(payload))
         case .error:
             let flags = payload.readLE(UInt16.self, at: 6)
             guard flags & ~(ControlV2ErrorReport.flagReplayed | ControlV2ErrorReport.flagFatal) == 0 else {
@@ -1119,5 +1184,422 @@ public enum ControlV2Response: Equatable {
         default:
             throw ControlV2FatalError.wrongDirection(frame.kind.rawValue)
         }
+    }
+}
+
+// MARK: profile 128: installation messages (INSTALL_MESSAGES.md, ADR-0034)
+
+/// The rules of the account that the installation creates (INSTALL_MESSAGES.md section 2). The wizard, `odctl` and the wire check use this one
+/// code. A name is ASCII `A-Z a-z 0-9 _ -`, 1...20 characters, not one of the built-in names (compared without case). A password is 1...127
+/// Unicode characters (508 bytes of UTF-8 at most), without control characters (`U+0000-U+001F`, `U+007F-U+009F`; so no NUL, CR or LF), and only
+/// characters that XML 1.0 allows, because the answer file is XML.
+public enum InstallCredentialRules {
+    public static let maxUserLength = 20
+    public static let maxPasswordCharacters = 127
+    public static let maxPasswordBytes = 508
+    public static let reservedUserNames = ["administrator", "guest", "defaultaccount", "wdagutilityaccount"]
+
+    public enum UserProblem: Equatable { case empty, tooLong, badCharacter, reservedName }
+    public enum PasswordProblem: Equatable { case empty, tooLong, controlCharacter, notXMLCharacter, notUTF8 }
+
+    public static func userProblem(_ bytes: [UInt8]) -> UserProblem? {
+        if bytes.isEmpty { return .empty }
+        if bytes.count > maxUserLength { return .tooLong }
+        for byte in bytes {
+            let ok = (0x41...0x5A).contains(byte) || (0x61...0x7A).contains(byte) || (0x30...0x39).contains(byte) || byte == 0x5F || byte == 0x2D
+            if !ok { return .badCharacter }
+        }
+        if reservedUserNames.contains(String(decoding: bytes, as: UTF8.self).lowercased()) { return .reservedName }
+        return nil
+    }
+
+    public static func userProblem(_ text: String) -> UserProblem? { userProblem(Array(text.utf8)) }
+
+    public static func passwordProblem(_ text: String) -> PasswordProblem? {
+        if text.isEmpty { return .empty }
+        var characters = 0
+        for scalar in text.unicodeScalars {
+            characters += 1
+            let value = scalar.value
+            if value < 0x20 || (0x7F...0x9F).contains(value) { return .controlCharacter }
+            let xml = (0x20...0xD7FF).contains(value) || (0xE000...0xFFFD).contains(value) || (0x10000...0x10FFFF).contains(value)
+            if !xml { return .notXMLCharacter }
+        }
+        if characters > maxPasswordCharacters || text.utf8.count > maxPasswordBytes { return .tooLong }
+        return nil
+    }
+
+    public static func passwordProblem(bytes: [UInt8]) -> PasswordProblem? {
+        bytes.withUnsafeBufferPointer { passwordProblem(buffer: $0) }
+    }
+
+    /// The same rules over bytes in place (no copy of the password). It decodes the scalars one by one, so no `String` of the password exists.
+    public static func passwordProblem(buffer: UnsafeBufferPointer<UInt8>) -> PasswordProblem? {
+        if buffer.isEmpty { return .empty }
+        var decoder = UTF8()
+        var iterator = buffer.makeIterator()
+        var characters = 0
+        var problem: PasswordProblem?
+        loop: while true {
+            switch decoder.decode(&iterator) {
+            case .scalarValue(let scalar):
+                characters += 1
+                let value = scalar.value
+                if problem == nil {
+                    if value < 0x20 || (0x7F...0x9F).contains(value) { problem = .controlCharacter }
+                    else if !((0x20...0xD7FF).contains(value) || (0xE000...0xFFFD).contains(value) || (0x10000...0x10FFFF).contains(value)) {
+                        problem = .notXMLCharacter
+                    }
+                }
+            case .emptyInput: break loop
+            case .error: return .notUTF8
+            }
+        }
+        if let problem { return problem }
+        if characters > maxPasswordCharacters || buffer.count > maxPasswordBytes { return .tooLong }
+        return nil
+    }
+}
+
+/// Bytes of a secret (the installation password) in memory that is zeroed by `wipe()` and on release. It has no description and no `Codable`:
+/// it cannot reach a log or a plist by accident. It is `Equatable` only through `ControlV2PrepareInstall`, which compares the bytes in place.
+/// Swift strings the UI produced are outside this class's reach (a limit of `SecureField`, docs/testing/DESKTOP_APP.md section 9).
+public final class ControlV2Secret {
+    private var storage: UnsafeMutablePointer<UInt8>?
+    public private(set) var count: Int
+
+    public init(bytes: [UInt8]) {
+        count = bytes.count
+        if bytes.isEmpty {
+            storage = nil
+        } else {
+            let pointer = UnsafeMutablePointer<UInt8>.allocate(capacity: bytes.count)
+            bytes.withUnsafeBufferPointer { pointer.initialize(from: $0.baseAddress!, count: $0.count) }
+            storage = pointer
+        }
+    }
+
+    /// Takes the bytes out of `bytes` and zeroes the source: no copy of the secret stays in the caller's array.
+    public convenience init(consuming bytes: inout [UInt8]) {
+        self.init(bytes: bytes)
+        wipeControlBytes(&bytes)
+    }
+
+    /// Copies `count` bytes from `buffer`; the source stays the caller's to wipe.
+    public init(copying buffer: UnsafeBufferPointer<UInt8>) {
+        count = buffer.count
+        if buffer.isEmpty {
+            storage = nil
+        } else {
+            let pointer = UnsafeMutablePointer<UInt8>.allocate(capacity: buffer.count)
+            pointer.initialize(from: buffer.baseAddress!, count: buffer.count)
+            storage = pointer
+        }
+    }
+
+    /// The UTF-8 of a string the UI holds, copied once into the secret without a second array (`withUTF8` makes the string contiguous
+    /// in place). The string itself stays the caller's (a `SecureField` value; docs/testing/DESKTOP_APP.md section 9 names that limit).
+    public static func utf8(of text: String) -> ControlV2Secret {
+        var local = text
+        return local.withUTF8 { ControlV2Secret(copying: $0) }
+    }
+
+    /// Byte equality without a copy of either secret.
+    public func equals(_ other: ControlV2Secret) -> Bool {
+        withBytes { a in other.withBytes { b in a.count == b.count && (a.count == 0 || memcmp(a.baseAddress!, b.baseAddress!, a.count) == 0) } }
+    }
+
+    public var isWiped: Bool { storage == nil }
+
+    /// The bytes for the duration of `body`; empty after `wipe()`.
+    public func withBytes<R>(_ body: (UnsafeBufferPointer<UInt8>) throws -> R) rethrows -> R {
+        guard let storage else { return try body(UnsafeBufferPointer(start: nil, count: 0)) }
+        return try body(UnsafeBufferPointer(start: storage, count: count))
+    }
+
+    public func wipe() {
+        guard let pointer = storage else { return }
+        memset_s(pointer, count, 0, count)
+        pointer.deallocate()
+        storage = nil
+        count = 0
+    }
+
+    deinit { wipe() }
+}
+
+/// Zeroes the elements of an array in place (the array must be uniquely referenced, or a copy is zeroed instead).
+public func wipeControlBytes(_ bytes: inout [UInt8]) {
+    bytes.withUnsafeMutableBytes { buffer in
+        if let base = buffer.baseAddress, buffer.count > 0 { memset_s(base, buffer.count, 0, buffer.count) }
+    }
+    bytes.removeAll(keepingCapacity: false)
+}
+
+/// How the installation of Windows is carried out. `manual` is the default: the user goes through Setup in the machine window (keyboard and
+/// mouse by the input channel) and finishes the installation with `FINISH_INSTALL`; the medium stays attached until then. `unattended` is the
+/// mode of ADR-0034 as first written: an account step, an answer file, the install runs by itself.
+public enum InstallMode: String, CaseIterable, Equatable {
+    case manual
+    case unattended
+
+    public static let `default`: InstallMode = .manual
+}
+
+/// The account of a MANUAL installation (PLAN-INPUT.md E, variants V0/V1 and V2; the variant is chosen by the probe X1 on a real Windows ISO).
+/// `none`: `user_len = password_len = 0`, the user creates the account in OOBE. `local`: the name and the password of the wizard go in the
+/// frame by the rules of `InstallCredentialRules`; only the account page of OOBE is skipped.
+public enum ManualAccount: String, CaseIterable, Equatable {
+    case none
+    case local
+
+    /// THE constant that switches the default after the probe X1: change it here and nowhere else (the wizard, `odctl` and the retry sheet read it).
+    public static let `default`: ManualAccount = .local
+}
+
+/// `PREPARE_INSTALL` (kind 14). Holds the password only in a `ControlV2Secret`; the frame is built in one array that `wipeControlBytes` zeroes
+/// after the write. `Equatable` compares the bytes in place; deliberately not `Codable` or `CustomStringConvertible`.
+public struct ControlV2PrepareInstall {
+    public static let headerLength = 16
+    static let maxPayloadLength = headerLength + 255 + InstallCredentialRules.maxPasswordBytes
+
+    /// `flags` bit 0: a manual installation (INSTALL_MESSAGES.md 2). `edition_index` is 0 then; `user_len = password_len = 0` is valid only
+    /// with this bit. Bit 1 is `discard_target` (below). Every other bit MUST be 0 (`invalid_argument`, `aux0 = 0`). A VMHost that does not know the bit answers
+    /// `invalid_argument` there: that is how a client learns that the manual mode is not supported.
+    public static let flagManual: UInt16 = 1
+    /// `flags` bit 1 `discard_target` (INSTALL_MESSAGES.md 2 and 5): the user confirmed that the target disk is erased. MUST be set for a new
+    /// preparation from `installing` and from `failed`; without it the VMHost answers `install_exists` with `aux0` = the phase (3 or 5). The
+    /// bit is set only after an explicit confirmation of the user (the sheet of the application, `--yes` of `odctl`), never by default.
+    public static let flagDiscardTarget: UInt16 = 2
+
+    public var flags: UInt16
+    /// `0`: automatic edition (D5 of ADR-0034); in the manual mode the user chooses in Setup. Another value is `invalid_argument`, `aux0 = 2`.
+    public var editionIndex: UInt16
+    public var user: [UInt8]
+    public var password: ControlV2Secret
+
+    public init(flags: UInt16 = 0, editionIndex: UInt16 = 0, user: [UInt8], password: ControlV2Secret) {
+        self.flags = flags
+        self.editionIndex = editionIndex
+        self.user = user
+        self.password = password
+    }
+
+    /// A manual installation without an account: `user_len = password_len = 0` (the user creates the account in OOBE).
+    public static func manualWithoutAccount() -> ControlV2PrepareInstall {
+        ControlV2PrepareInstall(flags: flagManual, user: [], password: ControlV2Secret(bytes: []))
+    }
+
+    /// A manual installation with the local account of the wizard.
+    public static func manual(user: [UInt8], password: ControlV2Secret) -> ControlV2PrepareInstall {
+        ControlV2PrepareInstall(flags: flagManual, user: user, password: password)
+    }
+
+    public var mode: InstallMode { flags & Self.flagManual != 0 ? .manual : .unattended }
+    public var discardTarget: Bool { flags & Self.flagDiscardTarget != 0 }
+
+    /// The same request with `discard_target` set (after the confirmation of the user).
+    public func confirmingDiscard() -> ControlV2PrepareInstall {
+        ControlV2PrepareInstall(flags: flags | Self.flagDiscardTarget, editionIndex: editionIndex, user: user, password: password)
+    }
+
+    /// The whole frame (16 + payload bytes), in one array. The caller wipes it with `wipeControlBytes`.
+    public func encodedFrame(requestID: UInt32) -> [UInt8] {
+        let passwordCount = password.count
+        let payloadLength = Self.headerLength + user.count + passwordCount
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(ControlV2.headerLength + payloadLength)
+        bytes += ControlV2.magic
+        bytes.putLE(ControlV2.version)
+        bytes.putLE(ControlV2Kind.prepareInstall.rawValue)
+        bytes.putLE(requestID)
+        bytes.putLE(UInt32(payloadLength))
+        bytes.putLE(flags)
+        bytes.putLE(editionIndex)
+        bytes.append(UInt8(truncatingIfNeeded: user.count))
+        bytes.append(0)
+        bytes.putLE(UInt16(truncatingIfNeeded: passwordCount))
+        bytes.putZeros(8)
+        bytes += user
+        password.withBytes { bytes.append(contentsOf: $0) }
+        return bytes
+    }
+
+    /// Structure (section 11 of v2): length, reserved bytes, counts. A frame that fails here is fatal.
+    public static func parse(_ payload: [UInt8]) throws -> ControlV2PrepareInstall {
+        guard payload.count >= headerLength, payload.count <= maxPayloadLength else {
+            throw ControlV2FatalError.badPayloadLength(kind: ControlV2Kind.prepareInstall.rawValue, length: UInt32(payload.count))
+        }
+        let userLength = Int(payload[4])
+        let passwordLength = Int(payload.readLE(UInt16.self, at: 6))
+        let manual = payload.readLE(UInt16.self, at: 0) & flagManual != 0
+        // Without the manual bit both lengths are at least 1 (a zero is a protocol error). With it any pair is structure: `(0, 0)` is no
+        // account, two non-zero values are the account, exactly one zero is a refusal of `validate` (`invalid_argument`, `aux0 = 4`), not a
+        // fatal error (INSTALL_MESSAGES.md 2).
+        guard passwordLength <= InstallCredentialRules.maxPasswordBytes,
+              manual || (userLength >= 1 && passwordLength >= 1),
+              payload.count == headerLength + userLength + passwordLength else {
+            throw ControlV2FatalError.badPayloadLength(kind: ControlV2Kind.prepareInstall.rawValue, length: UInt32(payload.count))
+        }
+        guard payload[5] == 0, payload.isZero(8..<16) else { throw ControlV2FatalError.nonZeroReserved("PREPARE_INSTALL") }
+        return ControlV2PrepareInstall(
+            flags: payload.readLE(UInt16.self, at: 0), editionIndex: payload.readLE(UInt16.self, at: 2),
+            user: Array(payload[headerLength..<(headerLength + userLength)]),
+            password: payload.withUnsafeBufferPointer {
+                ControlV2Secret(copying: UnsafeBufferPointer(rebasing: $0[(headerLength + userLength)...]))
+            })
+    }
+
+    /// Values of section 2 in order: `invalid_argument` with `aux0` = the payload offset of the field (`0` flags, `2` edition, `4` a
+    /// `user_len` above 20, `16` the name, `16 + user_len` the password). nil = valid.
+    public func validate() -> ControlV2ValueError? {
+        if flags & ~(Self.flagManual | Self.flagDiscardTarget) != 0 { return ControlV2ValueError(.invalidArgument, aux0: 0, detail: "flags") }
+        if editionIndex != 0 { return ControlV2ValueError(.invalidArgument, aux0: 2, detail: "edition_index") }
+        if mode == .manual, user.isEmpty, password.count == 0 { return nil }
+        // Exactly one of the two lengths is zero (the manual pair `(0, 0)` returned above): not an account, not "no account".
+        if mode == .manual, user.isEmpty != (password.count == 0) { return ControlV2ValueError(.invalidArgument, aux0: 4, detail: "user_len/password_len") }
+        if user.count > InstallCredentialRules.maxUserLength { return ControlV2ValueError(.invalidArgument, aux0: 4, detail: "user_len") }
+        if InstallCredentialRules.userProblem(user) != nil {
+            return ControlV2ValueError(.invalidArgument, aux0: UInt64(Self.headerLength), detail: "user name")
+        }
+        let problem = password.withBytes { InstallCredentialRules.passwordProblem(buffer: $0) }
+        if problem != nil {
+            return ControlV2ValueError(.invalidArgument, aux0: UInt64(Self.headerLength + user.count), detail: "password")
+        }
+        return nil
+    }
+}
+
+extension ControlV2PrepareInstall: Equatable {
+    public static func == (lhs: ControlV2PrepareInstall, rhs: ControlV2PrepareInstall) -> Bool {
+        lhs.flags == rhs.flags && lhs.editionIndex == rhs.editionIndex && lhs.user == rhs.user
+            && lhs.password.equals(rhs.password)
+    }
+}
+
+/// `FINISH_INSTALL` (kind 15): a bare header, no payload.
+public enum ControlV2FinishInstall {
+    public static func encodedFrame(requestID: UInt32) -> [UInt8] {
+        var bytes: [UInt8] = []
+        bytes += ControlV2.magic
+        bytes.putLE(ControlV2.version)
+        bytes.putLE(ControlV2Kind.finishInstall.rawValue)
+        bytes.putLE(requestID)
+        bytes.putLE(UInt32(0))
+        return bytes
+    }
+}
+
+/// `INSTALL_PHASE` (kind 72), the phase on the wire (INSTALL_MESSAGES.md section 3). `preparing` exists only here: the file has four phases.
+public enum InstallPhase: UInt32, CaseIterable {
+    /// No `install/state.json`.
+    case absent = 0
+    case preparing = 1
+    case prepared = 2
+    case installing = 3
+    case completed = 4
+    case failed = 5
+
+    public var isTerminal: Bool { self == .completed || self == .failed }
+}
+
+/// The reasons of a failed installation: the values of `INSTALL_PHASE.reason`; the names are the `failure.code` of `install/state.json`.
+public enum InstallFailureReason: UInt32, CaseIterable {
+    case stopNotShutdown = 4
+    case budgetExhausted = 5
+    case resetLimitExhausted = 6
+    case markerInvalid = 7
+    case runnerExited = 8
+    /// Reserved (REVIEW-contracts-3 A5): a start of the executor that fails is `io_error`, the phase stays `prepared`; VMHost sends no such phase.
+    case runnerUnavailable = 9
+    case hostStop = 10
+
+    public var code: String {
+        switch self {
+        case .stopNotShutdown: return "stop_not_shutdown"
+        case .budgetExhausted: return "budget_exhausted"
+        case .resetLimitExhausted: return "reset_limit_exhausted"
+        case .markerInvalid: return "marker_invalid"
+        case .runnerExited: return "runner_exited"
+        case .runnerUnavailable: return "runner_unavailable"
+        case .hostStop: return "host_stop"
+        }
+    }
+
+    public init?(code: String) {
+        guard let found = Self.allCases.first(where: { $0.code == code }) else { return nil }
+        self = found
+    }
+}
+
+public struct ControlV2InstallPhase: Equatable {
+    /// The event reflects the current state, not a transition (sent once after `CONFIGURE`, request ID 0).
+    public static let flagSnapshot: UInt32 = 1
+    /// `phase = completed` was accepted by the COM1 marker of a test medium, not by the marker on the payload disk.
+    public static let flagTestSource: UInt32 = 2
+    /// A manual installation: `installing` is valid in the state `stopped` (resumable), and `FINISH_INSTALL` ends it.
+    public static let flagManual: UInt32 = 4
+
+    public var phase: UInt32
+    /// `preparing` only: 1 reading_iso, 2 converting_media, 3 verifying_media, 4 payload_disk, 5 nvram, 6 finalizing.
+    public var step: UInt32
+    public var attempt: UInt32
+    public var restarts: UInt32
+    public var reason: UInt32
+    public var flags: UInt32
+
+    public init(phase: UInt32, step: UInt32 = 0, attempt: UInt32 = 0, restarts: UInt32 = 0, reason: UInt32 = 0, flags: UInt32 = 0) {
+        self.phase = phase
+        self.step = step
+        self.attempt = attempt
+        self.restarts = restarts
+        self.reason = reason
+        self.flags = flags
+    }
+
+    public init(_ phase: InstallPhase, step: UInt32 = 0, attempt: UInt32 = 0, restarts: UInt32 = 0, reason: InstallFailureReason? = nil, flags: UInt32 = 0) {
+        self.init(phase: phase.rawValue, step: step, attempt: attempt, restarts: restarts, reason: reason?.rawValue ?? 0, flags: flags)
+    }
+
+    public var installPhase: InstallPhase? { InstallPhase(rawValue: phase) }
+    public var failureReason: InstallFailureReason? { InstallFailureReason(rawValue: reason) }
+    public var isSnapshot: Bool { flags & Self.flagSnapshot != 0 }
+    public var isTestSource: Bool { flags & Self.flagTestSource != 0 }
+    public var isManual: Bool { flags & Self.flagManual != 0 }
+
+    public func encoded() -> [UInt8] {
+        var bytes: [UInt8] = []
+        bytes.putLE(phase); bytes.putLE(step); bytes.putLE(attempt); bytes.putLE(restarts); bytes.putLE(reason); bytes.putLE(flags)
+        return bytes
+    }
+
+    /// Structure and the rules of the sender (section 3): a frame that breaks them is a protocol violation of the VMHost.
+    public static func parse(_ payload: [UInt8]) throws -> ControlV2InstallPhase {
+        let value = ControlV2InstallPhase(
+            phase: payload.readLE(UInt32.self, at: 0), step: payload.readLE(UInt32.self, at: 4), attempt: payload.readLE(UInt32.self, at: 8),
+            restarts: payload.readLE(UInt32.self, at: 12), reason: payload.readLE(UInt32.self, at: 16), flags: payload.readLE(UInt32.self, at: 20))
+        guard let phase = value.installPhase else { throw ControlV2FatalError.structure("INSTALL_PHASE phase \(value.phase)") }
+        guard value.flags & ~(flagSnapshot | flagTestSource | flagManual) == 0 else { throw ControlV2FatalError.structure("INSTALL_PHASE flags") }
+        if phase == .preparing {
+            guard (1...6).contains(value.step) else { throw ControlV2FatalError.structure("INSTALL_PHASE step") }
+        } else {
+            guard value.step == 0 else { throw ControlV2FatalError.structure("INSTALL_PHASE step outside preparing") }
+        }
+        guard (phase == .absent) == (value.attempt == 0) else { throw ControlV2FatalError.structure("INSTALL_PHASE attempt") }
+        if ![.installing, .completed, .failed].contains(phase) {
+            guard value.restarts == 0 else { throw ControlV2FatalError.structure("INSTALL_PHASE restarts") }
+        }
+        if phase == .failed {
+            guard value.failureReason != nil else { throw ControlV2FatalError.structure("INSTALL_PHASE reason") }
+        } else {
+            guard value.reason == 0 else { throw ControlV2FatalError.structure("INSTALL_PHASE reason outside failed") }
+        }
+        if value.isTestSource { guard phase == .completed else { throw ControlV2FatalError.structure("INSTALL_PHASE test_source") } }
+        // Section 3, the `manual` bit: `failed` does not exist and `test_source` MUST be 0 (a manual `completed` comes from the user).
+        if value.isManual {
+            guard phase != .failed else { throw ControlV2FatalError.structure("INSTALL_PHASE failed with manual") }
+            guard !value.isTestSource else { throw ControlV2FatalError.structure("INSTALL_PHASE test_source with manual") }
+        }
+        return value
     }
 }

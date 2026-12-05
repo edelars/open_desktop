@@ -72,6 +72,13 @@ struct RunReporter {
             case .unavailable: break
             }
             self.event("exited", fields, text: "Процесс машины завершился")
+        case .installPhase(let phase, let requestID):
+            let name = phase.installPhase.map(installPhaseName) ?? "unknown_\(phase.phase)"
+            self.event("install_phase", [
+                "phase": name, "step": Int(phase.step), "attempt": Int(phase.attempt), "restarts": Int(phase.restarts),
+                "reason": phase.failureReason.map(\.code) ?? NSNull(), "snapshot": phase.isSnapshot, "test_source": phase.isTestSource,
+                "manual": phase.isManual, "request_id": requestID,
+            ], text: "Установка: \(name)" + (phase.installPhase == .installing ? ", загрузка \(Int(phase.restarts) + 1)" : ""))
         case .startRejected, .stats, .progress, .clipboardChanged, .agentCapabilities, .fileTransferStatus, .protocolViolation:
             break
         }
@@ -107,13 +114,22 @@ func runRun(_ parsed: ParsedArguments) throws -> Int32 {
     let script = try readScript(path: try require(parsed, "--script"))
     let resolved = try resolveBundle(parsed.positional[0], library: parsed.value("--library"))
     let status = CatalogBundleStatus.config(resolved.state)
-    guard let config = resolved.state.config else {
+    guard var config = resolved.state.config else {
         throw CLIFailure.library(LibraryIssue(status) ?? .bundleInvalid, details: ["Путь: \(resolved.url.path)"])
+    }
+    // Before any START: a finished installation whose `boot_media` is still in the file loses the key now. The VMHost clears `install/` at the
+    // START, so after it no `state.json` would say `completed` and every later START would meet a medium that does not exist.
+    if config.machineProfile.hasGuest, config.bootMedia != nil, let updated = InstallCompletion.dropBootMedia(bundle: resolved.url) {
+        config = updated
     }
     // The checks of VM_BUNDLE 3.5 that the controlling process applies before it starts a VMHost. Only a script that starts the machine
     // is refused with `launchRefusal` (`unsupported_durability` for a machine with a disk is told without a process, CONTROL_PROTOCOL_V2.md
     // 7.3). `stop` of such a machine is refused by the VMHost in every state (7.2): the script is refused the same way before the launch.
-    let hasDisks = !config.disks.isEmpty
+    // The profile `windows-x64` is the exception (ADR-0034, D10): it starts and stops with a disk, and `wait phase` exists only for it.
+    let hasDisks = !config.disks.isEmpty && !config.machineProfile.hasGuest
+    if !config.machineProfile.hasGuest, script.contains(where: { if case .waitPhase = $0.command { return true } else { return false } }) {
+        throw CLIFailure.usage("Команда wait phase есть только у профиля windows-x64")
+    }
     if script.contains(where: { $0.command == .start }), let refusal = config.launchRefusal() {
         throw CLIFailure.refusal(refusal)
     }
@@ -152,16 +168,30 @@ func runRun(_ parsed: ParsedArguments) throws -> Int32 {
     defer { signals.forEach { $0.cancel() } }
 
     do {
-        try drive(script: script, config: config, session: session, reporter: reporter)
+        try drive(script: script, config: config, session: session, reporter: reporter, closesByEOF: hasDisks)
     } catch let failure as CLIFailure {
         // A machine with disks cannot be stopped by `STOP`: the connection is closed (the VMHost exits in `stopped` with status 0).
         if hasDisks { session.finishByClosing() } else { session.finish() }
+        dropBootMedia(config: config, bundle: resolved.url, session: session, reporter: reporter)
         throw failure
     }
+    dropBootMedia(config: config, bundle: resolved.url, session: session, reporter: reporter)
     return ExitCode.success.rawValue
 }
 
-private func drive(script: [ScriptLine], config: BundleConfig, session: HostSession, reporter: RunReporter) throws {
+/// CLI.md 6, profile `windows-x64`: when the run saw `INSTALL_PHASE(completed)`, after the process has exited and freed the lock, `config.plist`
+/// is rewritten without `boot_media` (an ordinary atomic write of VM_BUNDLE 5.2). A failure of the write is a warning: the installation stays done.
+private func dropBootMedia(config: BundleConfig, bundle: URL, session: HostSession, reporter: RunReporter) {
+    guard config.machineProfile.hasGuest, config.bootMedia != nil, session.installPhase?.installPhase == .completed else { return }
+    // The run saw the live `INSTALL_PHASE(completed)`: the key goes without a look at the file (a START in the run may have cleared `install/`).
+    if InstallCompletion.dropBootMedia(bundle: bundle, knowledge: .sawCompleted) != nil {
+        reporter.event("boot_media_removed", text: "Носитель убран из config.plist")
+    } else {
+        Output.stderr("Предупреждение: boot_media не убран из config.plist; установка завершена, ключ уберёт приложение при следующем запуске")
+    }
+}
+
+private func drive(script: [ScriptLine], config: BundleConfig, session: HostSession, reporter: RunReporter, closesByEOF: Bool) throws {
     switch session.waitReady(timeout: 30) {
     case .ready?: break
     case .ended(let end)?: throw failure(ofEnd: end)
@@ -190,6 +220,30 @@ private func drive(script: [ScriptLine], config: BundleConfig, session: HostSess
         case .sleep(let ms):
             Thread.sleep(forTimeInterval: Double(ms) / 1000)
             reporter.event("command", fields.merging(["ok": true], uniquingKeysWith: { $1 }), text: "[\(line.number)] \(line.text): ok")
+        case .waitPhase(let target, let timeoutMs):
+            switch session.waitInstallPhase(target, timeout: Double(timeoutMs) / 1000) {
+            case .reached:
+                reporter.event("command", fields.merging(["ok": true, "phase": installPhaseName(target)], uniquingKeysWith: { $1 }),
+                               text: "[\(line.number)] \(line.text): ok")
+            case .terminal(let current):
+                // The phase that was awaited cannot come any more: `failed` carries the reason of the failure (`error.code`).
+                let reason = current.failureReason?.code ?? "install_failed"
+                let actual = current.installPhase.map(installPhaseName) ?? "unknown"
+                let text = current.installPhase == .failed
+                    ? InstallMachineStatusText.failure(code: reason)
+                    : "Установка уже в фазе «\(actual)»"
+                throw CLIFailure(
+                    exit: .failure, code: reason, title: "Фаза «\(installPhaseName(target))» не наступит: \(text)",
+                    message: "Сценарий остановлен, процесс машины будет остановлен.", details: ["Строка сценария: \(line.number)", "Фаза: \(actual)"])
+            case .ended(let end):
+                throw failure(ofEnd: end)
+            case .timedOut:
+                let current = session.installPhase?.installPhase.map(installPhaseName) ?? "неизвестна"
+                throw CLIFailure(
+                    exit: .failure, code: "wait_timeout", title: "Фаза «\(installPhaseName(target))» не наступила за \(timeoutMs) мс",
+                    message: "Сценарий остановлен, процесс машины будет остановлен: установка прервётся. Сейчас: \(current).",
+                    details: ["Строка сценария: \(line.number)"])
+            }
         case .wait(let target, let timeoutMs):
             switch session.waitState(target, timeout: Double(timeoutMs) / 1000) {
             case .reached:
@@ -209,7 +263,7 @@ private func drive(script: [ScriptLine], config: BundleConfig, session: HostSess
     // A script that does not end with `stop` is ended by `odctl`: `STOP` ends it together with the process of the machine. A machine with
     // `disks` is ended by closing the connection instead (`STOP` would be `unsupported_durability`, CONTROL_PROTOCOL_V2.md 7.2).
     let end: ControlClientExit?
-    if !config.disks.isEmpty {
+    if closesByEOF {
         end = session.finishByClosing()
     } else {
         if !stopped {
@@ -242,4 +296,10 @@ private func request(_ request: ControlV2Request, _ line: ScriptLine, _ session:
     case .failure(let error):
         throw failure(of: error, session: session)
     }
+}
+
+
+/// The words for a `failure.code` of an installation, for the lines of the CLI.
+enum InstallMachineStatusText {
+    static func failure(code: String) -> String { InstallFailureText.text(forCode: code)?.russian ?? "причина неизвестна" }
 }

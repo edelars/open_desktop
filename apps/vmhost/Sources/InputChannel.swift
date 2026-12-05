@@ -41,8 +41,14 @@ final class InputHostChannel {
     /// Bound of the work for one `service` call: messages are read in pieces of one largest message.
     private static let maxReadsPerService = 64
 
-    /// Section 4.2 `GUEST_DELIVERY`: the board has no input device yet, so this is always false.
+    /// Section 4.2 `GUEST_DELIVERY` of an ACCEPT sent at once: the board has no input device, so this is false. Profile 128 has one
+    /// (INSTALL_MESSAGES.md 7); its ACCEPT is deferred until CONFIGURE (`defersAcceptUntilConfigured`) and carries the flag then.
     static let guestDelivery = false
+
+    /// Set by the VMHost mode that has the helper of profile 128: the first HELLO is read, but ACCEPT waits until the profile is known
+    /// (`releaseAccept`). Nothing else may arrive from the UI before ACCEPT (INPUT_TRANSPORT_V2 8.1); a message that does is a protocol error.
+    var defersAcceptUntilConfigured = false
+    private(set) var isAcceptPending = false
 
     private(set) var fd: Int32
     private let protocolVersion: UInt16
@@ -227,7 +233,12 @@ final class InputHostChannel {
         switch phase {
         case .waitHello:
             // Section 8.2 item 1: the first message must be HELLO; ACCEPT goes out at once, then UNFOCUSED.
+            guard !isAcceptPending else { throw InputProtocolError.malformed("message \(message.kind) before ACCEPT") }
             guard case .hello = message else { throw InputProtocolError.malformed("first message is \(message.kind), not HELLO") }
+            if defersAcceptUntilConfigured {
+                isAcceptPending = true
+                return
+            }
             partial = encode(.accept(flags: InputHostChannel.guestDelivery ? InputProtocol.acceptGuestDeliveryFlag : 0))
             phase = .running
             flushOutput()
@@ -306,6 +317,15 @@ final class InputHostChannel {
         case .closed:
             break
         }
+    }
+
+    /// Sends the deferred ACCEPT; `guestDelivery` is the answer for the profile of the machine. No effect when none is pending.
+    func releaseAccept(guestDelivery: Bool) {
+        guard isOpen, isAcceptPending, phase == .waitHello else { return }
+        isAcceptPending = false
+        partial = encode(.accept(flags: guestDelivery ? InputProtocol.acceptGuestDeliveryFlag : 0))
+        phase = .running
+        flushOutput()
     }
 
     private func expect(_ outcome: InputQueue.Outcome) throws {

@@ -64,6 +64,8 @@ public enum ClientIssue: CaseIterable, Equatable {
     case requestIDsExhausted
     /// The creation helper did not answer or exit within the local wizard deadline.
     case creationTimeout
+    /// The user cancelled a creation or a preparation in flight (INSTALL_MESSAGES.md 2, "Отмена": the client tears the session down).
+    case creationCancelled
     /// An error of the client itself (`io`, `invalidArgument`): a defect of the application, not of the machine.
     case internalFailure
 
@@ -188,6 +190,41 @@ extension ControlV2ErrorCode {
         case .ioError: return "io_error"
         case .hostFailure: return "host_failure"
         case .shutdownRefused: return "shutdown_refused"
+        case .mediaInvalid: return "media_invalid"
+        case .installExists: return "install_exists"
+        case .installFailed: return "install_failed"
+        case .installNotPrepared: return "install_not_prepared"
+        case .installIncomplete: return "install_incomplete"
+        }
+    }
+}
+
+/// `aux0` of `ERROR install_incomplete`: the check of the target that failed (CLI.md 9.4, INSTALL_MESSAGES.md 8). Nothing is changed.
+public enum InstallIncompleteCheck: UInt64, CaseIterable {
+    case noGPT = 1, noESP, espUnreadable, noBootmgfw, noBCD
+
+    /// The name in `details` of the CLI and in the keys of the catalog.
+    public var name: String {
+        switch self {
+        case .noGPT: return "no_gpt"
+        case .noESP: return "no_esp"
+        case .espUnreadable: return "esp_unreadable"
+        case .noBootmgfw: return "no_bootmgfw"
+        case .noBCD: return "no_bcd"
+        }
+    }
+}
+
+/// `aux0` of `ERROR install_exists` (INSTALL_MESSAGES.md 5): the phase that stopped the preparation. `completed` (4): the installation is proven
+/// finished; `installing` (3) and `failed` (5): the preparation needs `discard_target` (the confirmation that the target is erased).
+public enum InstallExistsVariant: UInt64, CaseIterable {
+    case installing = 3, completed = 4, failed = 5
+
+    public var name: String {
+        switch self {
+        case .installing: return "installing"
+        case .completed: return "completed"
+        case .failed: return "failed"
         }
     }
 }
@@ -199,6 +236,54 @@ public enum ErrorCatalog {
     public static func entry(forErrorCode raw: UInt32) -> ErrorEntry {
         guard let code = ControlV2ErrorCode(rawValue: raw) else { return unknown }
         return entry(for: code)
+    }
+
+    /// `ERROR` with its numbers: `install_incomplete` names the failed check of the target in `aux0` (INSTALL_MESSAGES.md 8, 1...5); every other
+    /// code has one entry.
+    public static func entry(forErrorCode raw: UInt32, aux0: UInt64) -> ErrorEntry {
+        if raw == ControlV2ErrorCode.installIncomplete.rawValue, let check = InstallIncompleteCheck(rawValue: aux0) {
+            return installIncomplete(check)
+        }
+        if raw == ControlV2ErrorCode.installExists.rawValue, let variant = InstallExistsVariant(rawValue: aux0) {
+            return installExists(variant)
+        }
+        return entry(forErrorCode: raw)
+    }
+
+    /// The words of `install_exists` by the phase in `aux0`.
+    public static func installExists(_ variant: InstallExistsVariant) -> ErrorEntry {
+        let key = "error.control.install_exists." + variant.name
+        switch variant {
+        case .completed:
+            return ErrorEntry(
+                key: key, title: "Установка уже завершена",
+                explanation: "Установка на этой машине уже завершена: новая подготовка стёрла бы установленную систему, поэтому ничего не изменено.",
+                action: "Запустите машину.", severity: .warning, showsDetails: true, retrySafe: false)
+        case .installing, .failed:
+            return ErrorEntry(
+                key: key, title: "Нужно подтвердить стирание диска",
+                explanation: "Новая подготовка установки сотрёт диск машины: всё, что на нём записано, будет потеряно. Без подтверждения ничего не изменено.",
+                action: "Подготовьте установку заново через список машин и подтвердите стирание диска.",
+                severity: .warning, showsDetails: true, retrySafe: false)
+        }
+    }
+
+    /// The words of one failed check of `FINISH_INSTALL`.
+    public static func installIncomplete(_ check: InstallIncompleteCheck) -> ErrorEntry {
+        let key = "error.control.install_incomplete." + check.name
+        func make(_ explanation: String) -> ErrorEntry {
+            ErrorEntry(
+                key: key, title: "Установка ещё не закончена", explanation: explanation,
+                action: "Продолжите установку в окне машины, а когда увидите рабочий стол Windows, выберите «Завершить установку».",
+                severity: .warning, showsDetails: true, retrySafe: false)
+        }
+        switch check {
+        case .noGPT: return make("На диске машины нет таблицы разделов GPT: Setup ещё не разметил диск.")
+        case .noESP: return make("На диске машины нет системного раздела EFI: Setup ещё не создал загрузочный раздел.")
+        case .espUnreadable: return make("Системный раздел EFI не читается: его файловая система не создана или повреждена.")
+        case .noBootmgfw: return make("В системном разделе нет загрузчика Windows (EFI/Microsoft/Boot/bootmgfw.efi): Setup ещё не скопировал файлы.")
+        case .noBCD: return make("В системном разделе нет хранилища загрузки BCD (EFI/Microsoft/Boot/BCD): Setup ещё не настроил загрузку.")
+        }
     }
 
     /// Words for a code of `ACK`; a code outside the list is the unknown error.
@@ -280,6 +365,26 @@ public enum ErrorCatalog {
                         "Для корректного завершения нужен агент внутри гостевой системы, а он не отвечает или не установлен. Машина продолжает работать.",
                         "Завершите работу изнутри гостевой системы или остановите машину принудительно: несохранённые данные гостевой системы при этом могут быть потеряны.",
                         .warning)
+        case .mediaInvalid:
+            return make("Образ установки не подходит",
+                        "Файл ISO нельзя прочитать, его формат не поддерживается или в нём нет установочного образа Windows.",
+                        "Выберите другой ISO-файл: официальный установочный образ Windows 11.", .error, details: true, retry: false)
+        case .installExists:
+            return make("Система уже установлена",
+                        "На диске этой машины уже есть установленная система: подготовка установки стёрла бы её, поэтому ничего не изменено.",
+                        "Запустите машину. Чтобы установить систему заново, удалите машину и создайте новую.", .warning, details: true, retry: false)
+        case .installFailed:
+            return make("Не удалось подготовить установку",
+                        "Подготовка установочного носителя не завершилась: ошибка чтения ISO, записи файлов или проверки результата.",
+                        "Проверьте файл ISO и свободное место на томе и повторите подготовку.", .error, details: true, retry: true)
+        case .installNotPrepared:
+            return make("Установка не подготовлена",
+                        "Для этой машины нет подготовленной установки: она ещё не готовилась, либо предыдущая попытка не завершилась.",
+                        "Подготовьте установку заново: выберите «Повторить установку». Для автоматической установки пароль придётся ввести ещё раз.", .error, details: true, retry: true)
+        case .installIncomplete:
+            return make("Установка ещё не закончена",
+                        "На диске машины пока нет загрузчика установленной системы: Windows не дошла до конца установки, поэтому носитель не извлечён.",
+                        "Продолжите установку в окне машины, а когда увидите рабочий стол Windows, выберите «Завершить установку».", .warning, details: true, retry: false)
         case .busy:
             return make("Машина уже запущена другим процессом",
                         "Файлы машины заняты: её запустил другой процесс, либо блокировка была занята на мгновение.",
@@ -466,6 +571,10 @@ public enum ErrorCatalog {
             return make("creation_timeout", "Процесс создания машины не ответил вовремя",
                         "Приложение прекратило ожидание; состояние файлов машины может быть неизвестно.",
                         "Проверьте состояние процесса и файлов машины перед следующими действиями.", .error)
+        case .creationCancelled:
+            return make("creation_cancelled", "Подготовка отменена",
+                        "Операция прервана по вашей просьбе: процесс машины остановлен, установочный носитель не опубликован.",
+                        "Установка не подготовлена. Начните подготовку заново, когда будете готовы.", .warning)
         case .internalFailure:
             return make("internal", "Внутренняя ошибка приложения",
                         "Приложение не смогло выполнить обмен с процессом машины. Это не ошибка гостевой системы.",

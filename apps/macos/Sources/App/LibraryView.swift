@@ -90,7 +90,9 @@ struct LibraryView: View {
                                     HStack(spacing: 12) {
                                         MachineRowView(
                                             machine: machine,
-                                            hasIdentityConflict: model.conflictingIDs.contains(machine.id))
+                                            hasIdentityConflict: model.conflictingIDs.contains(machine.id),
+                                            onRetryInstall: { model.pendingInstallRetry = $0 },
+                                            onFinishInstall: { model.pendingInstallFinish = $0 })
                                         Image(systemName: "arrow.up.right")
                                             .font(.caption)
                                             .foregroundColor(.secondary)
@@ -129,6 +131,12 @@ struct LibraryView: View {
         .background(WelcomeWindowReader { window in
             tabs.registerWelcome(window) { openWindow(id: "library") }
         })
+        .sheet(item: $model.pendingInstallFinish) { machine in
+            InstallFinishSheet(machine: machine, model: model)
+        }
+        .sheet(item: $model.pendingInstallRetry) { machine in
+            InstallRetrySheet(machine: machine, model: model)
+        }
         .sheet(item: $model.pendingDelete) { machine in
             DeleteMachineSheet(machine: machine, model: model)
         }
@@ -306,6 +314,9 @@ struct MachineCommands: Commands {
             Button(windows.captureMenuTitle) { windows.toggleCapture() }
                 .keyboardShortcut("g", modifiers: [.control, .option, .command])
                 .disabled(!windows.canToggleCapture)
+            // Profile 128: macOS keeps this chord, so the guest gets it from the menu (enabled while the input is captured).
+            Button(AppLocalization.string("Отправить Ctrl+Alt+Del", defaultValue: "Send Ctrl+Alt+Del")) { windows.sendCtrlAltDelete() }
+                .disabled(!windows.canSendCtrlAltDelete)
             Divider()
             // S11-12: on by default; a machine is paused (not stopped) before the sleep and resumed at the wake.
             Toggle(AppLocalization.string("Приостанавливать VM при сне", defaultValue: "Pause VMs when the Mac sleeps"), isOn: $conditions.pauseOnSleep)

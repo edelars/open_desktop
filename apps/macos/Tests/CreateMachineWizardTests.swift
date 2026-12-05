@@ -47,6 +47,29 @@ private final class FakeCreationSession: CreationSession {
             handler(.exited(ControlClientExit(termination: .signaled(SIGTERM), startRejection: nil)))
         }
     }
+
+    // Profile 128 (slice 7a). `onAttach` sees the descriptor (and closes it); `onInstall` sees the request and may emit events.
+    var onAttach: (Int32) -> Result<ControlV2Reply, ControlClientError> = { Darwin.close($0); return .success(.ack(ControlV2Ack(ackedKind: 10, state: 0))) }
+    var onInstall: (ControlV2PrepareInstall) -> Result<ControlV2Reply, ControlClientError> = { _ in .success(.ack(ControlV2Ack(ackedKind: 14, state: 0))) }
+    /// What the fake saw of the password at the moment of the request.
+    private(set) var seenInstall: [(flags: UInt16, user: [UInt8], password: [UInt8])] = []
+
+    func requestAttachBootMedia(descriptor: Int32, completion: @escaping ControlClientV2.Completion) {
+        calls.append("attach_boot_media")
+        deliver(onAttach(descriptor), to: completion)
+    }
+
+    var onFinish: () -> Result<ControlV2Reply, ControlClientError> = { .success(.ack(ControlV2Ack(ackedKind: 15, state: 0))) }
+    func requestFinishInstall(completion: @escaping ControlClientV2.Completion) {
+        calls.append("finish_install")
+        deliver(onFinish(), to: completion)
+    }
+
+    func requestPrepareInstall(_ request: ControlV2PrepareInstall, completion: @escaping ControlClientV2.Completion) {
+        calls.append("prepare_install")
+        seenInstall.append((request.flags, request.user, request.password.withBytes { Array($0) }))
+        deliver(onInstall(request), to: completion)
+    }
 }
 
 private final class CreationTestClock {
@@ -72,6 +95,11 @@ private final class DeferredCreationSession: CreationSession {
     func requestConfigure(_ value: ControlV2Configure, completion: @escaping ControlClientV2.Completion) { calls.append("configure"); configure = completion }
     func requestPrepareDisk(_ value: ControlV2PrepareDisk, completion: @escaping ControlClientV2.Completion) { calls.append("prepare"); prepare = completion }
     func requestStop(completion: @escaping ControlClientV2.Completion) { calls.append("stop"); stop = completion }
+    func requestAttachBootMedia(descriptor: Int32, completion: @escaping ControlClientV2.Completion) { Darwin.close(descriptor); calls.append("attach_boot_media"); attach = completion }
+    func requestPrepareInstall(_ request: ControlV2PrepareInstall, completion: @escaping ControlClientV2.Completion) { calls.append("prepare_install"); install = completion }
+    func requestFinishInstall(completion: @escaping ControlClientV2.Completion) { calls.append("finish_install") }
+    var attach: ControlClientV2.Completion?
+    var install: ControlClientV2.Completion?
     func terminateSession() { calls.append("terminate") }
     func success(_ kind: ControlV2Kind) -> Result<ControlV2Reply, ControlClientError> {
         .success(.ack(ControlV2Ack(ackedKind: kind.rawValue, state: ControlV2State.stopped.rawValue)))
@@ -561,7 +589,7 @@ final class CreateMachineWizardXCTests: XCTestCase {
 
     func testCancelAtAnyStepCreatesNothing() throws {
         let missingLibrary = root.appendingPathComponent("Never Created", isDirectory: true)
-        for stop in 0..<CreateMachineStep.allCases.count {
+        for stop in 0..<5 {
             let environment = CreateMachineEnvironment(hostMemoryBytes: 64 << 30, defaultDirectory: missingLibrary, availableSpace: { _ in 1 << 40 })
             let model = CreateMachineModel(environment: environment, name: "Cancelled")
             model.diskEnabled = true
@@ -572,6 +600,311 @@ final class CreateMachineWizardXCTests: XCTestCase {
             XCTAssertFalse(exists(missingLibrary), "step \(stop): the wizard created no directory")
         }
         XCTAssertEqual(names(library), [])
+    }
+
+    // MARK: profile windows-x64 (slice 7a)
+
+    private func makeISO() throws -> URL {
+        let url = root.appendingPathComponent("install.iso")
+        try Data(repeating: 0x5A, count: 4096).write(to: url)
+        return url
+    }
+
+    /// The plan of the wizard for the profile, walked through the real model (an injected picker; the bookmark is plain: no sandbox here).
+    private func makeWindowsPlan(
+        name: String, mode: InstallMode, account: ManualAccount = .default, user: String = "od8", password: String = "pw-1"
+    ) throws -> CreateMachinePlan {
+        let iso = try makeISO()
+        var environment = CreateMachineEnvironment(hostMemoryBytes: 64 << 30, defaultDirectory: library, availableSpace: { _ in 1 << 40 })
+        environment.pickISO = { iso }
+        environment.makeBookmark = { try $0.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) }
+        let model = CreateMachineModel(environment: environment, name: name)
+        model.profile = .windowsX64
+        model.installMode = mode
+        model.manualAccount = account
+        XCTAssertTrue(model.advance()) // name
+        XCTAssertTrue(model.advance()) // profile
+        XCTAssertEqual(model.currentStep, .iso)
+        model.chooseISO()
+        XCTAssertTrue(model.advance()) // iso
+        if model.asksAccount {
+            XCTAssertEqual(model.currentStep, .account)
+            model.userName = user; model.password = password; model.passwordConfirmation = password
+            XCTAssertTrue(model.advance())
+        }
+        XCTAssertEqual(model.currentStep, .memory)
+        XCTAssertTrue(model.advance()); XCTAssertTrue(model.advance())
+        XCTAssertEqual(model.currentStep, .summary)
+        let plan = try XCTUnwrap(model.confirm())
+        XCTAssertEqual(model.password, "", "the model does not keep the password after confirm()")
+        XCTAssertEqual(model.passwordConfirmation, "")
+        return plan
+    }
+
+    func testWindowsUnattendedCreationOrderConfigAndWipedPassword() throws {
+        let plan = try makeWindowsPlan(name: "Win", mode: .unattended)
+        XCTAssertEqual(plan.config.machineProfile, .windowsX64)
+        XCTAssertEqual(plan.config.disks.count, 1)
+        XCTAssertNotNil(plan.config.bootMedia)
+        XCTAssertEqual(plan.disk?.name, "system.raw")
+        XCTAssertEqual(plan.disk?.capacityBytes, 64 << 30)
+        let session = FakeCreationSession()
+        var attached = false
+        session.onAttach = { fd in
+            var info = stat()
+            attached = fstat(fd, &info) == 0 && (info.st_mode & S_IFMT) == S_IFREG
+            Darwin.close(fd)
+            return .success(.ack(ControlV2Ack(ackedKind: 10, state: 0)))
+        }
+        let executor = fakeExecutor(plan: plan, session: session)
+        executor.start()
+        waitUntil("the end of the creation") { isFinished(executor) }
+        XCTAssertEqual(executor.phase, .succeeded)
+        XCTAssertEqual(session.calls, ["configure", "attach_boot_media", "prepare", "prepare_install", "stop"])
+        XCTAssertTrue(attached, "the ISO descriptor is a regular file")
+        XCTAssertEqual(session.seenInstall.count, 1)
+        XCTAssertEqual(session.seenInstall[0].flags, 0)
+        XCTAssertEqual(session.seenInstall[0].user, Array("od8".utf8))
+        XCTAssertEqual(session.seenInstall[0].password, Array("pw-1".utf8))
+        XCTAssertTrue(try XCTUnwrap(plan.install?.password).isWiped, "the secret is wiped when the creation ends")
+        // config.plist is the last file and holds no password; the profile and the bookmark are there.
+        let written = try Data(contentsOf: plan.bundleURL.appendingPathComponent("config.plist"))
+        XCTAssertNil(String(data: written, encoding: .isoLatin1)?.range(of: "pw-1"))
+        guard case .valid(let config) = BundleConfigCodec.read(bundle: plan.bundleURL) else { return XCTFail("config.plist") }
+        XCTAssertEqual(config.machineProfile, .windowsX64)
+        XCTAssertEqual(config.vcpuCount, 2)
+        XCTAssertNotNil(config.bootMedia)
+    }
+
+    func testWindowsManualCreationSendsTheManualFlagWithOrWithoutAccount() throws {
+        for (account, hasName) in [(ManualAccount.local, true), (.none, false)] {
+            let plan = try makeWindowsPlan(name: "Manual-\(account)", mode: .manual, account: account)
+            let session = FakeCreationSession()
+            let executor = fakeExecutor(plan: plan, session: session)
+            executor.start()
+            waitUntil("the end of the creation") { isFinished(executor) }
+            XCTAssertEqual(executor.phase, .succeeded, "\(account)")
+            XCTAssertEqual(session.calls, ["configure", "attach_boot_media", "prepare", "prepare_install", "stop"])
+            XCTAssertEqual(session.seenInstall[0].flags, ControlV2PrepareInstall.flagManual)
+            XCTAssertEqual(session.seenInstall[0].user, hasName ? Array("od8".utf8) : [])
+            XCTAssertEqual(session.seenInstall[0].password, hasName ? Array("pw-1".utf8) : [])
+        }
+    }
+
+    func testWindowsPrepareInstallRefusalRollsBackInstallFilesButNotTheDiskImage() throws {
+        let plan = try makeWindowsPlan(name: "Refused", mode: .unattended)
+        let session = FakeCreationSession()
+        let bundle = plan.bundleURL
+        session.onInstall = { _ in
+            // What the VMHost of this run had made by then.
+            let fm = FileManager.default
+            try? fm.createDirectory(at: bundle.appendingPathComponent("install"), withIntermediateDirectories: true)
+            fm.createFile(atPath: bundle.appendingPathComponent("install/media.raw").path, contents: Data([1]))
+            fm.createFile(atPath: bundle.appendingPathComponent("firmware/nvram.bin").path, contents: Data([1]))
+            fm.createFile(atPath: bundle.appendingPathComponent("tpm/state.bin").path, contents: Data([1]))
+            let report = ControlV2ErrorReport(code: .mediaInvalid, failedKind: 14, state: ControlV2State.stopped.rawValue)
+            return .failure(.refused(report, requestID: 9))
+        }
+        let executor = fakeExecutor(plan: plan, session: session)
+        executor.start()
+        waitUntil("the end of the creation") { isFinished(executor) }
+        guard case .failed(let failure) = executor.phase else { return XCTFail("\(executor.phase)") }
+        XCTAssertEqual(failure.step, .prepareInstall)
+        XCTAssertEqual(failure.headline, failureHeadline(ErrorCatalog.entry(for: ControlV2ErrorCode.mediaInvalid)))
+        XCTAssertEqual(session.calls, ["configure", "attach_boot_media", "prepare", "prepare_install", "stop"], "a refusal ends with STOP")
+        XCTAssertTrue(try XCTUnwrap(plan.install?.password).isWiped)
+        XCTAssertFalse(exists(bundle.appendingPathComponent("config.plist")), "no config.plist: there is no machine")
+        XCTAssertTrue(failure.canRollback)
+        guard case .done(let removed, _) = executor.rollback() else { return XCTFail("rollback") }
+        XCTAssertTrue(removed.contains("install/"), "\(removed)")
+        XCTAssertFalse(exists(bundle.appendingPathComponent("install")))
+        XCTAssertFalse(exists(bundle.appendingPathComponent("firmware/nvram.bin")))
+        XCTAssertFalse(exists(bundle.appendingPathComponent("tpm/state.bin")))
+        XCTAssertEqual(names(bundle), ["lock"])
+    }
+
+    func testWindowsAttachRefusalStopsBeforeAnyDiskIsAsked() throws {
+        let plan = try makeWindowsPlan(name: "NoISO", mode: .manual, account: .none)
+        let session = FakeCreationSession()
+        let report = ControlV2ErrorReport(code: .invalidArgument, failedKind: 10, state: ControlV2State.stopped.rawValue)
+        session.onAttach = { Darwin.close($0); return .failure(.refused(report, requestID: 5)) }
+        let executor = fakeExecutor(plan: plan, session: session)
+        executor.start()
+        waitUntil("the end of the creation") { isFinished(executor) }
+        guard case .failed(let failure) = executor.phase else { return XCTFail("\(executor.phase)") }
+        XCTAssertEqual(failure.step, .attachMedia)
+        XCTAssertEqual(session.calls, ["configure", "attach_boot_media", "stop"])
+        XCTAssertTrue(session.seenInstall.isEmpty)
+    }
+
+    func testWindowsProgressOfPrepareInstallAndSilenceLimit() throws {
+        let plan = try makeWindowsPlan(name: "Silent", mode: .manual, account: .none)
+        let session = DeferredCreationSession(); let clock = CreationTestClock()
+        let location = VMHostLocation(url: URL(fileURLWithPath: "/fake/od-vmhost"), source: .argument, isExecutable: true)
+        var policy = CreationDeadlinePolicy(ready: 1, configure: 1, prepareDisk: 1, stop: 1, exit: 1, reap: 1)
+        policy.installSilence = 1
+        let executor = CreateMachineExecutor(plan: plan, vmhost: location, launcher: { _, handler in
+            session.handler = handler; return session
+        }, availableSpace: { _ in 100 << 30 }, deadlinePolicy: policy, now: { clock.time }, schedule: clock.schedule)
+        executor.start()
+        session.handler(.ready)
+        session.configure?(session.success(.configure))
+        session.attach?(session.success(.attachResource))
+        session.prepare?(session.success(.prepareDisk))
+        XCTAssertEqual(session.calls, ["configure", "attach_boot_media", "prepare", "prepare_install"])
+        let kind = UInt32(ControlV2Kind.prepareInstall.rawValue)
+        clock.advance(0.6)
+        session.handler(.installPhase(ControlV2InstallPhase(.preparing, step: 2, attempt: 1), requestID: 4))
+        session.handler(.progress(requestKind: kind, completed: 5, total: 10))
+        XCTAssertEqual(executor.progress?.completed, 5)
+        XCTAssertEqual(executor.installPhase?.step, 2)
+        clock.advance(0.6)
+        XCTAssertEqual(session.calls.last, "prepare_install", "a sign of life moved the silence limit")
+        clock.advance(0.5)
+        XCTAssertEqual(session.calls.last, "terminate", "no sign of life for the whole limit: the VMHost is taken as hung")
+    }
+
+    private func makeExistingWindowsMachine(phase: InstallState.Phase, mode: InstallMode) throws -> (CreateMachinePlan, URL) {
+        let created = try makeWindowsPlan(name: "Existing-\(phase.rawValue)-\(mode.rawValue)", mode: mode, account: .none)
+        let bundle = created.bundleURL
+        for name in ["disks", "logs", "firmware", "tpm", "snapshots"] {
+            try FileManager.default.createDirectory(at: bundle.appendingPathComponent(name), withIntermediateDirectories: true)
+        }
+        try BundleConfigStore.write(created.config, bundle: bundle, mode: .create)
+        return (created, bundle)
+    }
+
+    func testRepeatInstallationSendsOnlyConfigureMediaAndPrepareInstall() throws {
+        let (created, bundle) = try makeExistingWindowsMachine(phase: .failed, mode: .unattended)
+        let before = try Data(contentsOf: bundle.appendingPathComponent("config.plist"))
+        let retry = InstallRetryModel(bundleURL: bundle, config: created.config, mode: .unattended, pickISO: { nil }, resolveBookmark: { _ in nil })
+        XCTAssertFalse(retry.canConfirm, "the ISO is chosen again when the bookmark cannot be resolved")
+        XCTAssertTrue(retry.issues.contains { $0.contains("ISO") })
+        let iso = try makeISO()
+        let picking = InstallRetryModel(bundleURL: bundle, config: created.config, mode: .unattended, pickISO: { iso }, resolveBookmark: { _ in nil })
+        picking.chooseISO()
+        XCTAssertFalse(picking.canConfirm, "the password is asked again")
+        picking.userName = "od8"; picking.password = "again"; picking.passwordConfirmation = "again"
+        XCTAssertTrue(picking.canConfirm)
+        let plan = try XCTUnwrap(picking.makePlan())
+        XCTAssertEqual(picking.password, "")
+        XCTAssertTrue(plan.reprepare)
+        let session = FakeCreationSession()
+        let executor = fakeExecutor(plan: plan, session: session)
+        executor.start()
+        waitUntil("the end") { isFinished(executor) }
+        XCTAssertEqual(executor.phase, .succeeded)
+        XCTAssertEqual(session.calls, ["configure", "attach_boot_media", "prepare_install", "stop"], "no PREPARE_DISK, the disk exists")
+        XCTAssertEqual(session.seenInstall[0].password, Array("again".utf8))
+        // Only `boot_media` is rewritten (the new bookmark of the chosen ISO); nothing else of config.plist changes.
+        guard case .valid(var onDisk) = BundleConfigCodec.read(bundle: bundle) else { return XCTFail("config.plist") }
+        XCTAssertNotEqual(onDisk.bootMedia, created.config.bootMedia, "boot_media is the bookmark of the new ISO")
+        onDisk.bootMedia = created.config.bootMedia
+        XCTAssertEqual(onDisk, created.config, "the rest of config.plist is as it was")
+        _ = before
+        XCTAssertTrue(try XCTUnwrap(plan.install?.password).isWiped)
+    }
+
+    func testFinishInstallSendsFinishInstallInStoppedAndRollbackIsNeverOffered() throws {
+        let (created, bundle) = try makeExistingWindowsMachine(phase: .installing, mode: .manual)
+        let plan = CreateMachinePlan(bundleURL: bundle, config: created.config, creationConfigure: created.config.controlConfigure(),
+                                     disk: nil, install: nil, reprepare: false, finishInstall: true)
+        let session = FakeCreationSession()
+        let executor = fakeExecutor(plan: plan, session: session)
+        executor.start()
+        waitUntil("the end") { isFinished(executor) }
+        XCTAssertEqual(executor.phase, .succeeded)
+        XCTAssertEqual(session.calls, ["configure", "finish_install", "stop"])
+        // The target is not installed: `install_incomplete`, nothing is rolled back, the bundle is as it was.
+        let refusing = FakeCreationSession()
+        let report = ControlV2ErrorReport(code: .installIncomplete, failedKind: 15, state: ControlV2State.stopped.rawValue, aux0: 2)
+        refusing.onFinish = { .failure(.refused(report, requestID: 3)) }
+        let second = fakeExecutor(plan: plan, session: refusing)
+        second.start()
+        waitUntil("the end") { isFinished(second) }
+        guard case .failed(let failure) = second.phase else { return XCTFail("\(second.phase)") }
+        XCTAssertEqual(failure.step, .finishInstall)
+        XCTAssertEqual(failure.headline, failureHeadline(ErrorCatalog.entry(for: ControlV2ErrorCode.installIncomplete)))
+        XCTAssertFalse(failure.canRollback)
+        XCTAssertEqual(second.rollback(), .notAllowed)
+        XCTAssertTrue(exists(bundle.appendingPathComponent("config.plist")))
+        XCTAssertEqual(refusing.calls, ["configure", "finish_install", "stop"])
+    }
+
+    /// Review of 7a, test 6: a refused repeat (`reprepare`) is a failure of an existing machine: `install/` and `config.plist` stay as they were,
+    /// no rollback is offered, and the password is wiped.
+    func testRefusedRepeatTouchesNeitherInstallNorConfigAndWipesThePassword() throws {
+        let (created, bundle) = try makeExistingWindowsMachine(phase: .failed, mode: .unattended)
+        let fm = FileManager.default
+        try fm.createDirectory(at: bundle.appendingPathComponent("install"), withIntermediateDirectories: true)
+        try Data(InstallStateFixtures.v1(phase: "failed").utf8).write(to: bundle.appendingPathComponent("install/state.json"))
+        try Data([1, 2, 3]).write(to: bundle.appendingPathComponent("install/media.raw"))
+        let configBefore = try Data(contentsOf: bundle.appendingPathComponent("config.plist"))
+        let stateBefore = try Data(contentsOf: bundle.appendingPathComponent("install/state.json"))
+        let iso = try makeISO()
+        let retry = InstallRetryModel(bundleURL: bundle, config: created.config, mode: .unattended, pickISO: { iso }, resolveBookmark: { _ in nil })
+        retry.chooseISO()
+        retry.userName = "od8"; retry.password = "again"; retry.passwordConfirmation = "again"
+        let plan = try XCTUnwrap(retry.makePlan())
+        XCTAssertTrue(plan.reprepare)
+        let session = FakeCreationSession()
+        session.onInstall = { _ in
+            .failure(.refused(ControlV2ErrorReport(code: .mediaInvalid, failedKind: 14, state: ControlV2State.stopped.rawValue), requestID: 9))
+        }
+        let executor = fakeExecutor(plan: plan, session: session)
+        executor.start()
+        waitUntil("the end") { isFinished(executor) }
+        guard case .failed(let failure) = executor.phase else { return XCTFail("\(executor.phase)") }
+        XCTAssertFalse(failure.canRollback, "an existing machine is never rolled back")
+        XCTAssertEqual(executor.rollback(), .notAllowed)
+        XCTAssertTrue(try XCTUnwrap(plan.install?.password).isWiped)
+        XCTAssertEqual(try Data(contentsOf: bundle.appendingPathComponent("config.plist")), configBefore)
+        XCTAssertEqual(try Data(contentsOf: bundle.appendingPathComponent("install/state.json")), stateBefore)
+        XCTAssertEqual(try Data(contentsOf: bundle.appendingPathComponent("install/media.raw")), Data([1, 2, 3]))
+    }
+
+    /// Contract 3: the retry sheet of a `failed` (or manual `installing`) machine sets `discard_target` in the plan; a `prepared` one does not.
+    func testRetryPlanCarriesDiscardTargetOnlyForAMachineThatErasesTheTarget() throws {
+        let (created, bundle) = try makeExistingWindowsMachine(phase: .failed, mode: .unattended)
+        let iso = try makeISO()
+        for (discards, expected) in [(true, true), (false, false)] {
+            let retry = InstallRetryModel(bundleURL: bundle, config: created.config, mode: .unattended, discardsTarget: discards, pickISO: { iso }, resolveBookmark: { _ in nil })
+            retry.chooseISO()
+            retry.userName = "od8"; retry.password = "again"; retry.passwordConfirmation = "again"
+            let plan = try XCTUnwrap(retry.makePlan())
+            XCTAssertEqual(plan.install?.discardTarget, expected)
+            XCTAssertEqual(plan.install?.prepareRequest().discardTarget, expected)
+        }
+        XCTAssertTrue(InstallMachineStatus.failed(code: nil, message: nil).needsDiscardConfirmation)
+        XCTAssertTrue(InstallMachineStatus.manualInstalling.needsDiscardConfirmation)
+        XCTAssertFalse(InstallMachineStatus.prepared.needsDiscardConfirmation)
+        XCTAssertFalse(InstallMachineStatus.installed.needsDiscardConfirmation)
+    }
+
+    /// Review of 7a, test 7: cancelling at the steps of the ISO and of the account leaves no password in the model, and `confirm()` gives no plan.
+    func testCancelAtTheIsoAndAccountStepsClearsThePassword() throws {
+        let iso = try makeISO()
+        for stopAt in [CreateMachineStep.iso, .account] {
+            var environment = CreateMachineEnvironment(hostMemoryBytes: 64 << 30, defaultDirectory: library, availableSpace: { _ in 1 << 40 })
+            environment.pickISO = { iso }
+            environment.makeBookmark = { try $0.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) }
+            let model = CreateMachineModel(environment: environment, name: "Cancel-\(stopAt)")
+            model.profile = .windowsX64
+            model.installMode = .unattended
+            XCTAssertTrue(model.advance()); XCTAssertTrue(model.advance())
+            XCTAssertEqual(model.currentStep, .iso)
+            model.chooseISO()
+            model.userName = "od8"; model.password = "secret-1"; model.passwordConfirmation = "secret-1"
+            if stopAt == .account {
+                XCTAssertTrue(model.advance())
+                XCTAssertEqual(model.currentStep, .account)
+            }
+            model.cancel()
+            XCTAssertEqual(model.phase, .cancelled)
+            XCTAssertEqual(model.password, "", "\(stopAt)")
+            XCTAssertEqual(model.passwordConfirmation, "", "\(stopAt)")
+            XCTAssertNil(model.confirm())
+        }
     }
 
     func testFailureTextsComeFromTheCatalogOfErrors() {

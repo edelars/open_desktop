@@ -117,6 +117,10 @@ final class LibraryModel: ObservableObject {
     @Published var selection: String?
     /// The machine whose deletion sheet is open ("Удалить машину…").
     @Published var pendingDelete: MachineController?
+    /// "Повторить установку": the machine whose installation the sheet repeats.
+    @Published var pendingInstallRetry: MachineController?
+    /// "Завершить установку" (manual mode): the machine whose installation the sheet finishes.
+    @Published var pendingInstallFinish: MachineController?
     /// The wizard "Создать машину…" is open (S11-08b).
     @Published var presentingCreate = false
     /// A line about the library itself (a damaged or newer index, a failed add or delete), not about one machine.
@@ -299,7 +303,10 @@ final class LibraryModel: ObservableObject {
 
     /// Whether the files of the machine may be deleted from the disk at all: not for a configuration with `disks` (before S9-06).
     static func canDeleteFiles(of machine: MachineController) -> Bool {
-        machine.config?.disks.isEmpty ?? true
+        // The profile `windows-x64` is the exception (ADR-0034, D10): its disk is the installation, and keeping 64 GiB for a manual removal
+        // would be worse than deleting it with the machine.
+        if machine.config?.machineProfile.hasGuest == true { return true }
+        return machine.config?.disks.isEmpty ?? true
     }
 
     /// Removes the machine from the library; with `deleteFiles` also the bundle directory. The files go first: when they cannot be

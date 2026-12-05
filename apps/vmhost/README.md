@@ -12,6 +12,7 @@
 
 ```sh
 cargo build -p od-host --offline            # debug staticlib
+cargo build --release -p od-host --offline  # the VMHost test bundle links target/release/libod_host.a too (Package.swift), so `swift test` needs both
 (cd apps && swift build && swift test)
 apps/.build/debug/open-desktop-launcher-smoke --vmhost "$PWD/apps/.build/debug/od-vmhost" --hex '48 2b c1 75 fb' --rax 3 --rcx 1 --budget 32
 ```
@@ -22,6 +23,16 @@ For release artifacts and tests, build the matching static library first:
 cargo build --release -p od-host --offline
 (cd apps && swift build -c release && swift test -c release)
 ```
+
+**What `swift test` runs.** The package has two separate XCTest bundles, `OpenDesktopVMHostTests` (`apps/vmhost/Tests`) and `OpenDesktopMacTests` (`apps/macos/Tests`). One `swift test` runs both, one after the other (VMHost first), and prints a summary per bundle; the **last** `Executed N tests` lines belong to the **second** bundle (Mac), so reading only the end of the output shows 532 tests and hides the 228 of VMHost. With a filter the bundle that has no match prints `Executed 0 tests`: `swift test --filter OpenDesktopVMHostTests` runs the VMHost bundle and ends with a Mac summary of 0, and the other way round. Read the totals per bundle:
+
+```sh
+cd apps
+swift test --filter OpenDesktopVMHostTests 2>&1 | grep -A1 -E "Test Suite 'OpenDesktopVMHostTests.xctest' (passed|failed)"   # 228 tests
+swift test --filter OpenDesktopMacTests    2>&1 | grep -A1 -E "Test Suite 'OpenDesktopMacTests.xctest' (passed|failed)"      # 532 tests, 11 skipped
+```
+
+A bundle can also be run on its own: `xcrun xctest apps/.build/debug/OpenDesktopVMHostTests.xctest` (the path changes with `--scratch-path`). Counts of 2026-12-05: VMHost 228, Mac 532 (11 skipped).
 
 The four S11-05a release-parity smoke commands with explicit binary paths are listed in [`apps/macos/README.md`](../macos/README.md#swift-package-s11-05a).
 
@@ -192,3 +203,33 @@ The `INVALID_ARGUMENT` status with `os_errno` 0 is mapped to `invalid_argument` 
 Tests: `python3 tests/system/vmhost_control_v2_prepare_disk_smoke.py` (creation and `stat`, replay, conflict, existing name, bad names and capacities, no space, `running`/`paused`, missing and linked `disks/`) and `swift test --filter LifecycleXCTests`.
 
 Control v3 offers an explicit product-only route (`--control-v3 --socket-fd 3 --bundle PATH`), independently of Control v2 and its display profiles. It selects only PRODUCT_SESSION_ROUTE bit 0, and the fixed firmware bundle resource is required for START. PREPARE/CANCEL return unsupported capability; production tools trust remains unavailable. Host-only validation and remaining fence/concurrency gates are recorded in the [stage report](../../docs/reports/STAGE_11_REPORT.md#s11-27-control-v3-product-route).
+
+## Profile 128 `windows-x64` (slice 6 of `work/iso-ui/PLAN.md`, I-5 of `work/iso-ui/PLAN-INPUT.md`; written, awaiting review)
+
+Contracts: [ADR-0034](../../docs/decisions/ADR-0034-windows-install-from-iso-route.md), [`INSTALL_MESSAGES.md`](../../protocols/control/INSTALL_MESSAGES.md) (kinds 14, 15, 72, errors 27 to 31), [`EXECUTOR_CHANNELS_V1.md`](../../protocols/control/EXECUTOR_CHANNELS_V1.md) (input pipe `ODEI`, frame memory `ODEF`), [CLI.md 9.3](../../docs/specs/CLI.md). **Status: verified against a stub executor only** (`tests/system/windows_install_stub_runner.py`). The real `od-runner windows-install` and its `--input-fd` / `--frame-shm-fd` do not exist yet; nothing here shows that Windows installs or that input reaches a guest.
+
+The machine is a child process: `od-runner windows-install status|prepare|run|finish`, one JSON object per stdout line (the only source of the installation state; Swift repeats no check of the disk or of `state.json`). VMHost finds `od-runner` next to its own executable (`Contents/Helpers/od-runner` in the application bundle, `tools/build/build_app_bundle.py --runner PATH`) or by `--windows-helper PATH`; without the file `CONFIGURE` of profile 128 answers `unsupported`.
+
+| File | What |
+|---|---|
+| `Sources/WindowsMachineRunner.swift` | the helper protocol (`WindowsHelperProtocol`), `WindowsInstallControlling` (what `Lifecycle` needs), the runner: `prepare` (descriptors 3 ISO, 4 lock, 5 password pipe), `run` (4 lock, 6 input pipe, 7 frame memory), `finish`, `status`; SIGTERM, a grace, SIGKILL; frame polling at 30 Hz into `FrameTransport` |
+| `Sources/HelperProcess.swift` | `posix_spawn` with `POSIX_SPAWN_CLOEXEC_DEFAULT` and an explicit list of inherited descriptors, a reader thread for stdout and stderr, a `/bin/sh` watchdog on a lifeline pipe (no orphan child if VMHost dies) |
+| `Sources/ExecutorChannels.swift` | `ExecutorInputPipe` (non-blocking, `F_SETNOSIGPIPE`, one atomic 64-byte `write` per record, `EAGAIN` is `retry`), `ExecutorFrameReader` (read-only mapping, seqlock with C atomics from `ODAtomics`, `mode_epoch` never decreases, page 16 384, `frames_oversize`) |
+| `Sources/InputEventEncoderV1.swift` | an ODIT record to `od_input_event_v1` (shared with the in-process owner of the test profile 16) |
+| `Sources/LifecycleWindows.swift` | `PREPARE_INSTALL` (a progress timer, cancel by connection drop), `FINISH_INSTALL`, `START`/`STOP` by the installation state, `INSTALL_PHASE`, `GUEST_DELIVERY` |
+| `Sources/ProfileRouter.swift` | the profile router: profile 128 goes to the runner above, the test profiles to their own runners |
+
+**Rules worth knowing**
+
+- `START` is decided by the helper, VMHost keeps no table and reads no disk: `od-runner windows-install status --bundle B --boot-media 0|1` prints `target_pristine` and `start` (`decide_start` of `od-install`: `install` / `resume_install` / `installed` / `not_prepared` with `aux0`, plus `drop_boot_media` and `clear_install_dir`), and VMHost executes the answer (INSTALL_MESSAGES 6). A status without `start` is `io_error`. Kept in VMHost on purpose: `effective()` (an unattended `installing` while this process holds the lock reads as `failed/runner_exited`; the state file says `installing` until the helper writes it).
+- `PAUSE`, `RESUME` and `SHUTDOWN` of a profile 128 machine are refused (`unsupported`). `STOP` is SIGTERM, up to 10 s, then SIGKILL (`--windows-stop-grace-ms` shortens it in tests). A **dropped connection** gives a running machine SIGTERM and nothing else (A1 of REVIEW-vmhost): the soft stop (NVRAM, TPM, the report) takes its time, the hard 10 s limit is the watchdog's (a `/bin/sh` sibling on the lifeline pipe; it records the child's start time with `ps -o lstart=` and signals only a process that still has it, so a reused PID is not hit). `run` gets `--stop-on-parent-exit` too. A `prepare` child keeps the short rule (SIGTERM, 0.5 s, SIGKILL). Limitation: when VMHost dies, the watchdog and VMHost's own teardown may both send SIGTERM; the helper must take the second as the first.
+- **New preparation.** `PREPARE_INSTALL.flags` bit 1 `discard_target` is the confirmation of the user that the target is erased. VMHost does not check the target or the state before it: the bit is passed on as `--discard-target`, and the helper's `install_exists` (with its phase) becomes `install_exists` with `aux0` = the phase (3 installing, 5 failed; 4 completed, 0 an installed disk); when this very request moved the state to `completed` (the markers proved it) `INSTALL_PHASE(completed)` goes first (A3); a repeated request on an installation that the client already knows as `completed` gets the error alone (no transition, no phase). `test_source` of `INSTALL_PHASE(completed)` is set only when the recorded `completion.source` is `com1_marker` (the COM1 opt-in only allows it). Other failures to begin are `io_error` (errno in `aux0`); `insufficient_space` carries `aux0` = required and `aux1` = available bytes of the helper. The `attempt` of `INSTALL_PHASE(prepared)` is the helper's (result, else `status`); with none known no phase is sent. The recreation of the target (`system.raw.new`, fsync, rename, removal of the state) belongs to `od-runner`, the stub does it. A start that fails to spawn the executor is `io_error` (errno in `aux0`), the phase stays `prepared` and no `INSTALL_PHASE` is sent (reason 9 is reserved). `marker_invalid` at the death of an unattended run is `reason = guest_shutdown`; an unknown `error.check` of `finish` is `io_error`.
+- **Input.** `GUEST_DELIVERY` in the ODIT `ACCEPT` is 1 for profile 128 in every mode (ODIT v2 required), so the `ACCEPT` is sent once and never waits. A manual installation and the installed system have an input channel (`--input-fd 6 --frame-shm-fd 7`); an unattended installation has none (the executor gets `--parallel`, builds no xHCI, runs its vCPUs in parallel and publishes no frames: CLI.md 9.3), and VMHost takes the ODIT records of such a run and discards them with a counter. **Frames.** The writer of the frame link is created at the device limit 4096 x 2304 (FRAME_TRANSPORT_V1 allows it), so no mode that the guest sets is larger than the writer and no mode closes the connection; the slot capacity of the executor memory is the same maximum. A frame of the executor that breaks the writer contract (`frameFault`: epoch goes back, geometry outside the slot, bad header) stops the reading, is logged once, and gives the window an inactive MODE ("no signal"; the count grows by one over the last); the machine keeps running and the link stays open. The same state is shown while the counter `frames_oversize` has grown since the last accepted publication (`WindowsMachineRunner.screenModeUnsupported`; the protocol has no other message for it, so the window text for the windows profile covers both: the screen of the guest cannot be shown). Records leave the 256-record ODIT queue through the pipe; a full pipe keeps the head record for a later retry, so a burst larger than the queue plus the pipe loses `DOWN`s by design (INPUT_TRANSPORT 7.3).
+- **Limitation (ISSUE-807).** The I/O loop of VMHost is synchronous around the helper: `status` waits up to 15 s and `finish` up to 120 s, and in that time the connection is not served (no frames, no input, no `STOP`). `STOP` during `finish` waits for it. An asynchronous `status`/`finish` is a later slice.
+- `--reset-restarts 32` is passed to installation runs only.
+- The application deletes `boot_media` from `config.plist` before every `START` once the installation is `completed`.
+- Test-only flag `--windows-install-test-com1-completion`: the completion of an unattended installation by a COM1 marker is reported with `test_source`.
+
+**Not verified (needs the real runner):** the argument list of `run` (`--memory-mib`, `--stop-on-sigterm`, `--lock-fd 4`, `--input-fd 6`, `--frame-shm-fd 7`, `--reset-restarts 32`, `--completion-source`), the exit codes 0/1/3/4/5, the real frame rate and `frame_min_interval`, the behavior of a 72 MiB virtual frame object under memory pressure, and everything about a guest.
+
+Smoke (stub, no Rust): `python3 tests/system/vmhost_windows_install_smoke.py [--only manual|unattended|refusals|orphans|review|odctl]` (about 1 minute; `cd apps && swift build --product od-vmhost` first). XCTests: `swift test --filter 'WindowsExecutorXCTests|WindowsLifecycleXCTests|WindowsRunnerXCTests'` from `apps/` (`WindowsRunnerXCTests`: teardown against shell scripts, frame faults, the seqlock against a writer in another thread; the encoder is checked against `protocols/control/fixtures/input_event_v1/`). The `review` scenario of the smoke covers A2 to A6, a writer in another process (frames in a loop, 640x480 and 2560x1440) and a death of the executor between the steps of a new preparation. `swift test` needs `libod_host.a` in `target/debug` and `target/release` (`cargo build --offline -p od-host [--release]`).
