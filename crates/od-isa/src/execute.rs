@@ -10,7 +10,7 @@ use crate::long_decode::{
     FlagEffects, FxsaveLayout, LockedRmwOp, LogicKind, MemoryOperand, OpcodeMap, Operand,
     Operation, Prefixes, ShiftKind, Sse3PermuteKind, Sse3Source, Sse41FpKind, Sse41Kind,
     Sse41Operand, Sse128MoveKind, SseFpArithKind, SseFpMiscKind, SseFpShape, SseLogicPermuteKind,
-    Ssse3IntKind, canonical, general_protection,
+    Ssse3IntKind, X87ImageKind, canonical, general_protection,
 };
 use crate::memory::{
     AccessContext, AccessKind, AccessOrigin, ArchitecturalFault, FenceKind, GuestMemory,
@@ -34,6 +34,7 @@ use crate::x87::{
     round_pack_exact_coefficient, round_quotient_magnitude,
     sqrt_finite_to_binary80_precision_with_diagnostics,
 };
+use crate::x87_exec::{self, X87Form};
 use crate::{FsDescriptorCache, LongModeState, OperandSize, Register, RegisterView};
 
 fn cvtss2si_rounding_mode(mxcsr: u32) -> RationalRoundingMode {
@@ -45320,17 +45321,56 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
     } else {
         state.rip.wrapping_add(u64::from(instruction.length))
     };
-    // S4-38L9d/E, S4-39f22 and S6-22 ISSUE-578: the FP member of the CPL0 set owns `FNINIT`, the
-    // plain `FXSAVE` and the exact `FXSAVE64`/`FXRSTOR64` kernel forms; its state lives in the
-    // member's cell, so these operations never reach the `state.x87`/`state.sse` paths below.
-    // S7-32 W4: and every other memory form of FXSAVE/FXRSTOR (`Fxsave`/`Fxrstor`), FNCLEX,
-    // FFREE ST(i), FILD m32int and FNSAVE at any memory operand (the Windows kernel's FXRSTOR probe).
+    // Phase 2b: the x87 forms of the FP member of the set (CPL0 and CPL3, both modes) run on the FPU
+    // state of the member's cell. Every `X87Form` goes through `x87_exec::step` (`step_cpl0_x87`), the
+    // packed BCD and the environment and state images through `step_cpl0_x87_image`; the narrow
+    // variants of the bare run and the general ones are mapped to the same form. Only the
+    // D8..DF escapes and the `9B` of the FSTENV/FSAVE spelling are looked at.
+    if let Some(fp_cell) = fp_cpl0
+        && set_cpl
+        && state.x87.is_none()
+        && instruction.opcode.map == long_decode::OpcodeMap::Primary
+        && matches!(instruction.opcode.byte, 0xd8..=0xdf | 0x9b)
+    {
+        if let Some((form, operand)) =
+            long_decode::x87_form_of(&instruction.operation, context.mode, state.rflags)
+        {
+            return step_cpl0_x87(
+                state,
+                memory,
+                context,
+                rflags_defined,
+                &instruction,
+                next_rip,
+                fp_cell,
+                (form, operand),
+            );
+        }
+        if let Some((kind, operand)) =
+            long_decode::x87_image_of(&instruction.operation, context.mode)
+        {
+            return step_cpl0_x87_image(
+                state,
+                memory,
+                context,
+                &instruction,
+                next_rip,
+                fp_cell,
+                (kind, operand),
+            );
+        }
+    }
+    // S4-38L9d/E, S4-39f22 and S6-22 ISSUE-578: the FP member of the CPL0 set owns the plain `FXSAVE`
+    // and the exact `FXSAVE64`/`FXRSTOR64` kernel forms; its state lives in the member's cell, so these
+    // operations never reach the `state.x87`/`state.sse` paths below. S7-32 W4: and every other memory
+    // form of FXSAVE/FXRSTOR (`Fxsave`/`Fxrstor`), LDMXCSR and FWAIT (the Windows kernel's FXRSTOR
+    // probe). Phase 2b: every x87 instruction (FNINIT, FNCLEX, FFREE, FILD, FNSAVE and the rest of the
+    // D8..DF escapes) is decoded and run by the branch above (`step_cpl0_x87`, `step_cpl0_x87_image`).
     if let Some(fp_cell) = fp_cpl0
         && control_policy.is_some()
         && matches!(
             instruction.operation,
-            Operation::Fninit
-                | Operation::Fwait
+            Operation::Fwait
                 | Operation::FxsaveRipRelative(_)
                 | Operation::Fxsave64RaxDisp8(_)
                 | Operation::Fxsave64R12(_)
@@ -45339,14 +45379,6 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                 | Operation::Fxrstor64Rdi(_)
                 | Operation::Fxsave { .. }
                 | Operation::Fxrstor { .. }
-                | Operation::Fnclex
-                | Operation::FfreeSti { .. }
-                | Operation::FildM32IntRax
-                | Operation::FildM32Int { .. }
-                | Operation::FnsaveRax
-                | Operation::FnsaveMemory { .. }
-                | Operation::FnstswM16 { .. }
-                | Operation::FnstcwM16 { .. }
                 | Operation::LdmxcsrMemory { .. }
         )
     {
@@ -45385,9 +45417,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                 &mut *stop_requested,
             ),
             fp_cell,
-            instruction.opcode.byte,
-            // S2-32f: the spelling `9B D9 30` / `9B DD 30` (opcode `9B`) waits first.
-            instruction.opcode.byte == 0x9b,
+            &instruction,
         );
     }
     // S2-39: the MMX forms of the set work on the x87 state of the FP member's cell (ADR-0023 slice C2a,
@@ -50743,6 +50773,9 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::Fxrstor { .. }
         | Operation::FildM32Int { .. }
         | Operation::FnsaveMemory { .. }
+        // Phase 2b: the general x87 forms run only in the FP member of the set.
+        | Operation::X87 { .. }
+        | Operation::X87Image { .. }
         // S7-31d: FNSTSW/FNSTCW with any memory operand run only in the FP member of the set.
         | Operation::FnstswM16 { .. }
         | Operation::FnstcwM16 { .. }
@@ -51987,7 +52020,9 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         Operation::Fxsave { .. }
         | Operation::Fxrstor { .. }
         | Operation::FildM32Int { .. }
-        | Operation::FnsaveMemory { .. } => {
+        | Operation::FnsaveMemory { .. }
+        | Operation::X87 { .. }
+        | Operation::X87Image { .. } => {
             unreachable!("the W4 forms are not executable outside the FP member of the set")
         }
         Operation::FnstswM16 { .. }
@@ -66136,11 +66171,16 @@ fn bcd_to_binary80(raw: [u8; 10]) -> Option<([u8; 10], X87Tag)> {
 /// all-exception-masked control words, no sticky exception except PE and an Empty slot below TOP.
 fn bounded_x87_fbld_destination(state: &LongModeState) -> Option<usize> {
     let x87 = state.x87.as_ref()?;
-    if x87.instruction_selector.is_some()
-        || x87.data_selector.is_some()
-        || !X87_ALL_MASKED_CONTROL_WORDS.contains(&x87.control_word)
-        || x87.status_word & 0x80df != 0
-    {
+    if x87.instruction_selector.is_some() || x87.data_selector.is_some() {
+        return None;
+    }
+    x87_fbld_destination(x87)
+}
+
+/// [`bounded_x87_fbld_destination`] without the selector rule: the x87 state of the FP member keeps
+/// its selectors (FCS/FDS are tracked there).
+fn x87_fbld_destination(x87: &X87State) -> Option<usize> {
+    if !X87_ALL_MASKED_CONTROL_WORDS.contains(&x87.control_word) || x87.status_word & 0x80df != 0 {
         return None;
     }
     let destination = x87.top().wrapping_add(7) & 7;
@@ -66158,11 +66198,15 @@ const X87_ALL_MASKED_CONTROL_WORDS: [u16; 12] = [
 /// infinities keep their refusal.
 fn bounded_x87_fbstp_result(state: &LongModeState) -> Option<([u8; 10], u16)> {
     let x87 = state.x87.as_ref()?;
-    if x87.instruction_selector.is_some()
-        || x87.data_selector.is_some()
-        || !X87_ALL_MASKED_CONTROL_WORDS.contains(&x87.control_word)
-        || x87.status_word & 0x80df != 0
-    {
+    if x87.instruction_selector.is_some() || x87.data_selector.is_some() {
+        return None;
+    }
+    x87_fbstp_result(x87)
+}
+
+/// [`bounded_x87_fbstp_result`] without the selector rule (see [`x87_fbld_destination`]).
+fn x87_fbstp_result(x87: &X87State) -> Option<([u8; 10], u16)> {
+    if !X87_ALL_MASKED_CONTROL_WORDS.contains(&x87.control_word) || x87.status_word & 0x80df != 0 {
         return None;
     }
     let top = x87.top();
@@ -66221,9 +66265,12 @@ fn bounded_x87_fbstp_result(state: &LongModeState) -> Option<([u8; 10], u16)> {
 /// summary (ES, bit 7) nor busy (B, bit 15) set; the sticky exception flags may be any value.
 /// Selectors are not part of the check: an unrepresented selector images as 0000H.
 fn bounded_x87_environment_admitted(state: &LongModeState) -> bool {
-    state.x87.as_ref().is_some_and(|x87| {
-        X87_ALL_MASKED_CONTROL_WORDS.contains(&x87.control_word) && x87.status_word & 0x8080 == 0
-    })
+    state.x87.as_ref().is_some_and(x87_environment_admitted)
+}
+
+/// [`bounded_x87_environment_admitted`] on an x87 state.
+fn x87_environment_admitted(x87: &X87State) -> bool {
+    X87_ALL_MASKED_CONTROL_WORDS.contains(&x87.control_word) && x87.status_word & 0x8080 == 0
 }
 
 /// The tag the processor derives from a non-empty register's contents when it saves the tag word
@@ -71250,10 +71297,11 @@ fn step_mmx_operation(
     })
 }
 
-/// S2-32e: the x87 forms of the bounded S2-32 slices that the CPL0 set connects: the ten transcendental forms
-/// of S2-32a (`D9 F0..FF`), FBLD/FBSTP of S2-32b, FNSTENV/FRSTOR of S2-32c and FLDENV of S2-32d. FNSAVE (S2-32c) runs
-/// in `step_cpl0_fp` since S7-32 W4 (`step_cpl0_fnsave`, with every memory operand). Every other x87 form stays
-/// refused in the set (`state.x87` is `None` there), except the W4 forms of `step_cpl0_fp`.
+/// S2-32e: the transcendental forms of the bounded S2-32a slice that the set connects: `D9 F0..F4`,
+/// `F9`, `FB`, `FE`, `FF` (F2XM1, FYL2X, FPTAN, FPATAN, FYL2XP1, FSINCOS, FSIN, FCOS), whose
+/// results the bounded profile computes. Since phase 2b every other x87 form of the set (FXTRACT,
+/// FSCALE and FNSTSW AX included) runs in `step_cpl0_x87`, and FBLD/FBSTP and the environment and
+/// state images in `step_cpl0_x87_image`.
 fn cpl0_bounded_x87_form(operation: &Operation) -> bool {
     matches!(
         operation,
@@ -71261,31 +71309,22 @@ fn cpl0_bounded_x87_form(operation: &Operation) -> bool {
             | Operation::Fyl2x
             | Operation::Fptan
             | Operation::Fpatan
-            | Operation::Fxtract
             | Operation::Fyl2xp1
             | Operation::Fsincos
-            | Operation::Fscale
             | Operation::Fsin
             | Operation::Fcos
-            | Operation::FbldM80Rax
-            | Operation::FbstpM80Rax
-            | Operation::FnstenvRax
-            | Operation::FrstorRax
-            | Operation::FldenvRax
-            // S7-32 slice S: `DF E0` FNSTSW AX (the x87/SIMD exception path of the Windows kernel).
-            | Operation::FnstswAx
     )
 }
 
-/// S2-32e: one bounded x87 instruction at CPL0 of the set. The gates come first and are the ones of
-/// `FNINIT` in the set: CR0 must be modeled (else `Unsupported`), CR0.EM or CR0.TS raise `#NM` (Intel SDM Vol. 2A
-/// "Protected Mode Exceptions" of FSIN, FBLD, FNSTENV and FRSTOR; Vol. 3A 2.5); CR4.OSFXSR is not a gate of x87
-/// instructions. Then the x87 half of the FP member's cell is moved into `state.x87` for the length of the instruction
-/// and the bounded profile of the bare run executes it unchanged (its own admission, refusals and the global refusal of
-/// a represented FCS/FDS selector included: the set admits no FCS/FDS tracking), and the state is stored back with
-/// whatever the instruction left (a fault or a refusal leaves it as it was). `profiles` has no FP member, so the
-/// nested step does not return here. `opcode` is the opcode byte of the instruction (`D9`, `DB`, `DD` or `DF`) for the
-/// `Unsupported` of an unmodeled CR0. `fwait` is the three-byte spelling of FNSTENV/FNSAVE with a leading FWAIT (S2-32f).
+/// S2-32e: one bounded transcendental x87 instruction of the set. The gates come first and are the
+/// ones of `FNINIT` in the set: CR0 must be modeled (else `Unsupported`), CR0.EM or CR0.TS raise `#NM` (Intel SDM
+/// Vol. 2A "Protected Mode Exceptions" of FSIN; Vol. 3A 2.5); CR4.OSFXSR is not a gate of x87 instructions. Then
+/// the x87 half of the FP member's cell is moved into `state.x87` for the length of the instruction and the
+/// bounded profile of the bare run executes it unchanged (its own admission and refusals included), and the state is
+/// stored back with whatever the instruction left (a fault or a refusal leaves it as it was). The bare profile has no
+/// FCS/FDS: the selectors are taken out of the copy for the step and put back after it, and a retired instruction sets
+/// FCS to the CS selector (FIP is the bare profile's; the transcendental forms have no memory operand, so FDP and FDS
+/// stay, Vol. 1 §8.1.8). `profiles` has no FP member, so the nested step does not return here.
 fn step_cpl0_bounded_x87<const NO_PROFILES: bool>(
     state: &mut LongModeState,
     memory: &mut impl GuestMemory,
@@ -71294,52 +71333,26 @@ fn step_cpl0_bounded_x87<const NO_PROFILES: bool>(
     profiles: ExecutionProfiles<'_>,
     runtime: StepRuntime<'_, '_, '_, '_>,
     cell: &RefCell<GuestFpState>,
-    opcode: u8,
-    fwait: bool,
+    instruction: &long_decode::Instruction,
 ) -> Result<StepOutcome, MemoryError> {
+    let opcode = instruction.opcode.byte;
     let Some(cr0) = state.cr0 else {
         return Ok(StepOutcome::Unsupported { opcode });
     };
-    if fwait {
-        // S2-32f: FSTENV/FSAVE is FWAIT and then the non-waiting form, with the checks of `step_cpl0_fp`
-        // for FWAIT first: CR0 and CR4 modeled, #NM for CR0.MP and CR0.TS, then a pending unmasked
-        // exception is #MF (CR0.NE set; with NE clear the FERR# path has no model: `Unsupported`).
-        if state.cr4.is_none() {
-            return Ok(StepOutcome::Unsupported { opcode });
-        }
-        if cr0 & (1 << 1) != 0 && cr0 & (1 << 3) != 0 {
-            return Ok(StepOutcome::Fault(ArchitecturalFault {
-                vector: 7,
-                error_code: None,
-                linear_address: None,
-            }));
-        }
-        let status_word = cell.borrow().x87.status_word;
-        let control_word = cell.borrow().x87.control_word;
-        if status_word & (1 << 7) != 0 && status_word & 0x003f & !control_word != 0 {
-            if cr0 & (1 << 5) == 0 {
-                return Ok(StepOutcome::Unsupported { opcode });
-            }
-            return Ok(StepOutcome::Fault(ArchitecturalFault {
-                vector: 16,
-                error_code: None,
-                linear_address: None,
-            }));
-        }
-    }
+    // #NM does not depend on the code selector: it is raised before FCS is needed.
     if cr0 & 0xc != 0 {
-        if fwait {
-            // S2-32f: CR0.EM, or CR0.TS with MP clear, is no condition of FWAIT: the #NM is that of the
-            // FNSTENV/FNSAVE part, after the FWAIT part retired, so the saved RIP is `9B` + 1.
-            state.rip = state.rip.wrapping_add(1);
-        }
         return Ok(StepOutcome::Fault(ArchitecturalFault {
             vector: 7,
             error_code: None,
             linear_address: None,
         }));
     }
-    state.x87 = Some(cell.borrow().x87.clone());
+    let Some(cs) = state.cs_selector else {
+        return Ok(StepOutcome::Unsupported { opcode });
+    };
+    let mut x87 = cell.borrow().x87.clone();
+    let selectors = (x87.instruction_selector.take(), x87.data_selector.take());
+    state.x87 = Some(x87);
     let outcome = step_configured_with_profile_mode::<NO_PROFILES>(
         state,
         memory,
@@ -71348,10 +71361,15 @@ fn step_cpl0_bounded_x87<const NO_PROFILES: bool>(
         profiles,
         runtime,
     );
-    cell.borrow_mut().x87 = state
+    let mut x87 = state
         .x87
         .take()
         .expect("the bounded x87 step keeps the x87 state");
+    (x87.instruction_selector, x87.data_selector) = selectors;
+    if matches!(outcome, Ok(StepOutcome::Advanced)) {
+        x87.instruction_selector = Some(cs);
+    }
+    cell.borrow_mut().x87 = x87;
     outcome
 }
 
@@ -73609,6 +73627,8 @@ fn step_fisttp(
     if let Err(error) = memory.write_integer(address, context, size, value) {
         return report_memory_error(error);
     }
+    // FDP is the effective offset (SDM Vol. 1 §8.1.8), not the linear address: an FS or GS base is not in it.
+    let offset = destination.effective_address(state, next_rip);
     let x87 = state.x87.as_mut().expect("FISTTP state was prevalidated");
     let old_top = x87.top();
     x87.set_tag(old_top, X87Tag::Empty);
@@ -73616,7 +73636,7 @@ fn step_fisttp(
         | (u16::from(old_top.wrapping_add(1) & 7) << 11)
         | flags;
     x87.instruction_pointer = state.rip;
-    x87.data_pointer = address;
+    x87.data_pointer = offset;
     state.rip = next_rip;
     Ok(StepOutcome::Advanced)
 }
@@ -74393,119 +74413,6 @@ fn step_cpl0_fp(
             state.rip = next_rip;
             Ok(StepOutcome::Advanced)
         }
-        // S7-32 W4: FNCLEX (`DB E2`), a control instruction: the exception flags, SF, ES and B are
-        // cleared (C0..C3 keep their values, the SDM leaves them undefined); FIP/FDP/FOP and the
-        // selectors stay (Vol. 1 §8.1.8). No pending-exception check (the no-wait form).
-        Operation::Fnclex => {
-            if instruction.opcode.map != OpcodeMap::Primary
-                || instruction.opcode.byte != 0xdb
-                || instruction.length != 2
-                || instruction.prefixes != Prefixes::default()
-            {
-                return unsupported;
-            }
-            if cr0 & 0xc != 0 {
-                return device_not_available;
-            }
-            cell.borrow_mut().x87.fnclex();
-            state.rip = next_rip;
-            Ok(StepOutcome::Advanced)
-        }
-        // S7-32 W4: FFREE ST(i) (`DD C0+i`): the tag of ST(i) becomes empty; TOP and the register
-        // stay. A pending unmasked exception is #MF first (SDM Vol. 2A FFREE). FIP and FCS take the
-        // address and the CS selector of this instruction: Vol. 1 §8.1.8 keeps them only for the
-        // listed control instructions (FCLEX, FLDCW, FSTCW, FSTSW, FSTENV, FLDENV, WAIT), and
-        // FFREE is not among them; FDP/FDS (undefined without a memory operand, §8.1.8) and FOP
-        // (changed only with an unmasked exception, §8.1.9) stay.
-        Operation::FfreeSti { index } => {
-            if instruction.opcode.map != OpcodeMap::Primary
-                || instruction.opcode.byte != 0xdd
-                || instruction.length != 2
-                || instruction.prefixes != Prefixes::default()
-            {
-                return unsupported;
-            }
-            if cr0 & 0xc != 0 {
-                return device_not_available;
-            }
-            if let Some(outcome) = x87_pending_exception(&cell.borrow().x87, cr0, instruction) {
-                return outcome;
-            }
-            let Some(cs) = state.cs_selector else {
-                return unsupported;
-            };
-            let mut fp = cell.borrow_mut();
-            let x87 = &mut fp.x87;
-            let physical = x87.top().wrapping_add(index) & 7;
-            x87.set_tag(physical, X87Tag::Empty);
-            x87.instruction_pointer = state.rip;
-            x87.instruction_selector = Some(cs);
-            state.rip = next_rip;
-            Ok(StepOutcome::Advanced)
-        }
-        Operation::FildM32IntRax | Operation::FildM32Int { .. } => {
-            step_cpl0_fild_m32(state, memory, context, instruction, next_rip, cell, cr0)
-        }
-        // S7-32 W4: FNSAVE at any memory operand, the exact `DD 30` at [RAX] and its S2-32f FSAVE
-        // spelling `9B DD 30` (one instruction of three bytes) have one executor. The FSAVE spelling
-        // is FWAIT first, with the checks of the FWAIT arm (#NM for MP and TS, then a pending
-        // unmasked exception); a fault of the FNSAVE part leaves RIP after the `9B` (the FWAIT part
-        // retired, SDM FSAVE: "the save EIP points to the instruction that caused the exception").
-        Operation::FnsaveRax | Operation::FnsaveMemory { .. } => {
-            let (destination, fwait) = match instruction.operation {
-                Operation::FnsaveMemory { destination }
-                    if instruction.opcode.byte == 0xdd
-                        && instruction.prefixes.segment.is_none()
-                        && instruction.prefixes.group1.is_none()
-                        && !instruction.prefixes.operand_override
-                        && destination.segment == crate::long_decode::MemorySegment::Flat =>
-                {
-                    (destination, false)
-                }
-                Operation::FnsaveRax
-                    if instruction.prefixes == Prefixes::default()
-                        && matches!(
-                            (instruction.opcode.byte, instruction.length),
-                            (0xdd, 2) | (0x9b, 3)
-                        ) =>
-                {
-                    let destination = MemoryOperand {
-                        segment: crate::long_decode::MemorySegment::Flat,
-                        base: AddressBase::Register(Register::Rax),
-                        index: None,
-                        scale: 1,
-                        displacement: 0,
-                        address_size: OperandSize::Qword,
-                        size: OperandSize::Qword,
-                    };
-                    (destination, instruction.opcode.byte == 0x9b)
-                }
-                _ => return unsupported,
-            };
-            if instruction.opcode.map != OpcodeMap::Primary
-                // ADR-0023 slice C2a (decision 2): the x87 forms of the member run at CPL0 and CPL3 alike.
-                || !matches!(context.privilege, PrivilegeLevel::Ring0 | PrivilegeLevel::Ring3)
-            {
-                return unsupported;
-            }
-            if fwait {
-                if cr0 & (1 << 1) != 0 && cr0 & (1 << 3) != 0 {
-                    return device_not_available;
-                }
-                if let Some(outcome) = x87_pending_exception(&cell.borrow().x87, cr0, instruction) {
-                    return outcome;
-                }
-            }
-            let outcome = if cr0 & 0xc != 0 {
-                device_not_available
-            } else {
-                step_cpl0_fnsave(state, memory, context, next_rip, cell, destination)
-            };
-            if fwait && matches!(outcome, Ok(StepOutcome::Fault(_))) {
-                state.rip = state.rip.wrapping_add(1);
-            }
-            outcome
-        }
         Operation::LdmxcsrMemory { source } => {
             // S7-31i. Intel SDM Vol. 2A, LDMXCSR: load MXCSR from a 32-bit memory operand. #UD if
             // CR0.EM = 1 or CR4.OSFXSR = 0 (and without SSE: refused here, `Unsupported`, the
@@ -74556,73 +74463,6 @@ fn step_cpl0_fp(
             // The SSE half of the FP member lives in `state.sse` while the set runs (S2-39; FXSAVE64/FXRSTOR64
             // and STMXCSR use it too) and returns to the cell at the exit, so MXCSR is written there.
             sse_mut(state).mxcsr = value;
-            state.rip = next_rip;
-            Ok(StepOutcome::Advanced)
-        }
-        Operation::FnstswM16 { destination } | Operation::FnstcwM16 { destination } => {
-            // S7-31d. Intel SDM Vol. 2A, FNSTSW/FNSTCW (stores without checking for pending
-            // unmasked x87 exceptions, so there is no FWAIT): the status word (`DD /7`) or the
-            // control word (`D9 /7`) goes to the 16-bit memory operand; no flag and no other
-            // register changes. #NM when CR0.EM or CR0.TS is 1; the memory faults are the
-            // ordinary ones. They are control instructions: the x87 instruction and data
-            // pointers and the opcode register are not updated (Vol. 1, 8.1.8).
-            let control = matches!(instruction.operation, Operation::FnstcwM16 { .. });
-            if instruction.opcode.map != OpcodeMap::Primary
-                || instruction.opcode.byte != if control { 0xd9 } else { 0xdd }
-                || instruction.prefixes != Prefixes::default()
-                || destination.size != OperandSize::Word
-            {
-                return unsupported;
-            }
-            if cr0 & 0xc != 0 {
-                return device_not_available;
-            }
-            let value = {
-                let fp = cell.borrow();
-                if control {
-                    fp.x87.control_word
-                } else {
-                    fp.x87.status_word
-                }
-            };
-            let address = match destination.access_address_48(state, next_rip) {
-                Ok(address) => address,
-                Err(error) => return report_memory_error(error),
-            };
-            // ADR-0023 decision 4, Table 7-7 (a 16-bit x87 store: word); reachable at CPL3 since
-            // slice C2a (ISSUE-722).
-            if let Some(fault) = alignment_check_fault(state, context, address, 2) {
-                return Ok(StepOutcome::Fault(fault));
-            }
-            if let Err(error) =
-                memory.write_integer(address, context, OperandSize::Word, u64::from(value))
-            {
-                return report_memory_error(error);
-            }
-            state.rip = next_rip;
-            Ok(StepOutcome::Advanced)
-        }
-        Operation::Fninit => {
-            if instruction.opcode.map != OpcodeMap::Primary
-                || instruction.opcode.byte != 0xdb
-                || instruction.length != 2
-                || instruction.prefixes != Prefixes::default()
-            {
-                return unsupported;
-            }
-            if cr0 & 0xc != 0 {
-                return device_not_available;
-            }
-            let mut fp = cell.borrow_mut();
-            fp.x87.fninit();
-            // FNINIT also clears the selectors the model represents (SDM Vol. 1 Table 8-1,
-            // from memory); `Some(0)` stays known.
-            let x87 = &mut fp.x87;
-            for selector in [&mut x87.instruction_selector, &mut x87.data_selector] {
-                if selector.is_some() {
-                    *selector = Some(0);
-                }
-            }
             state.rip = next_rip;
             Ok(StepOutcome::Advanced)
         }
@@ -74677,65 +74517,89 @@ fn x87_pending_exception(
     }))
 }
 
-/// S7-32 W4: FILD m32int (`DB /0`) of the FP member at CPL0, at any memory operand without a
-/// segment override (Intel SDM Vol. 2A FILD; Vol. 1 §8.1.8, §8.1.9). In order: the encoding (the
-/// exact `[RAX]` form or the general one), CR0.EM/TS `#NM`, a pending unmasked exception (`#MF`,
-/// see [`x87_pending_exception`]), the operand address (`#SS(0)`/`#GP(0)` when not canonical),
-/// a stack overflow (the destination ST(7) not empty: the masked `#IS` response and the unmasked
-/// `#MF` are not modeled, `Unsupported`), then the dword read (its fault changes nothing). The
-/// push: TOP - 1, ST(0) the exact binary80 value (tag Zero for 0, Valid otherwise), C1 = 0
-/// (C0, C2, C3 keep their values, the SDM leaves them undefined); FIP and FCS take this
-/// instruction's address and CS selector, FDP and FDS the operand offset and the selector of its
-/// default segment (SS for an RSP/RBP base, DS otherwise); FOP stays (it changes only with an
-/// unmasked exception, §8.1.9).
-fn step_cpl0_fild_m32(
+/// The selector FDS records for the memory operand of an x87 instruction: the selector of the
+/// segment the operand is read through (SDM Vol. 1 §8.1.8, §3.7.4). `None` when the model holds no
+/// selector for it (an unknown CS or SS selector), which stops the instruction honestly.
+fn x87_operand_selector(
+    state: &LongModeState,
+    instruction: &long_decode::Instruction,
+    operand: &MemoryOperand,
+) -> Option<u16> {
+    use crate::compatibility32::Segment;
+    use crate::long_decode::MemorySegment;
+    let segment = match operand.segment {
+        MemorySegment::Fs => Segment::Fs,
+        MemorySegment::Gs => Segment::Gs,
+        MemorySegment::Stack => Segment::Ss,
+        // A CS, DS or ES override of 64-bit mode; the prefix byte tells which.
+        MemorySegment::Data => match instruction.prefixes.segment {
+            Some(0x2e) => Segment::Cs,
+            Some(0x26) => Segment::Es,
+            _ => Segment::Ds,
+        },
+        MemorySegment::Flat => Segment::by_base(operand.base),
+        compat32 => Segment::of_operand(compat32, operand.base)?,
+    };
+    match segment {
+        Segment::Cs => state.cs_selector,
+        Segment::Ds => Some(state.ds_selector),
+        Segment::Es => Some(state.es_selector),
+        Segment::Ss => state.ss_selector,
+        Segment::Fs => Some(state.fs_selector),
+        Segment::Gs => Some(state.gs_selector),
+    }
+}
+
+/// The alignment-check size of an x87 memory operand (ADR-0023 decision 4, Table 7-7: word 2, dword
+/// 4, qword 8; the 80-bit operands and the packed BCD 8, a choice of the model).
+const fn x87_alignment(bytes: usize) -> u8 {
+    match bytes {
+        2 => 2,
+        4 => 4,
+        _ => 8,
+    }
+}
+
+/// Phase 2b: one x87 instruction of [`x87_exec::X87Form`] in the FP member of the profile set, CPL0
+/// and CPL3, Long64 and Compat32 (Intel SDM Vol. 1 chapter 8, Vol. 2 per instruction). The order of
+/// the steps, each of which ends the instruction with no state change when it fails:
+///
+/// 1. CR0 must be modeled; CR0.EM or CR0.TS is `#NM` (every x87 instruction, the control ones too).
+/// 2. A waiting form (everything but FNINIT, FNCLEX, FNSTCW, FNSTSW) with FSW.ES set is `#MF`
+///    (CR0.NE = 1) before the operand is touched; with NE = 0 the FERR# path has no model and the
+///    instruction is refused (`x87_pending_exception`).
+/// 3. The operand: the range of the memory operand through its segment (`#GP(0)`/`#SS(0)` for the
+///    limit, a null segment or a non-canonical address, `#PF` through the memory backend), the
+///    alignment check, and the read of the operand of a load.
+/// 4. [`x87_exec::step`] on a copy of the FPU state: an unmasked exception, precision control 01b
+///    or an operand it does not model is `Unsupported`, nothing changed.
+/// 5. The store of the result, if any: a fault leaves the FPU, the registers and the flags as
+///    they were (an FSTP does not pop).
+/// 6. The commit: the new FPU state, AX (FNSTSW AX), ZF/PF/CF with OF/SF/AF cleared (FCOMI), and RIP.
+///    FNINIT clears the represented selectors; every other form but the control forms (FNCLEX,
+///    FLDCW, FNSTCW, FNSTSW, which leave the pointers alone, Vol. 1 §8.1.8) records FIP (the
+///    address of this instruction: the 32-bit EIP in compatibility mode) and FCS (the CS selector),
+///    and, with a memory operand, FDP (the offset in its segment) and FDS (that segment's selector).
+///    FOP stays: it changes only with an unmasked exception (Vol. 1 §8.1.9), which the step refuses.
+///
+/// FCMOVcc: the condition is evaluated on EFLAGS by `x87_form_of`, as CMOVcc does in this executor
+/// (no definedness check).
+fn step_cpl0_x87(
     state: &mut LongModeState,
     memory: &mut impl GuestMemory,
     context: AccessContext,
+    rflags_defined: &mut u64,
     instruction: &long_decode::Instruction,
     next_rip: u64,
     cell: &RefCell<GuestFpState>,
-    cr0: u64,
+    (form, operand): (X87Form, Option<MemoryOperand>),
 ) -> Result<StepOutcome, MemoryError> {
     let unsupported = Ok(StepOutcome::Unsupported {
         opcode: instruction.opcode.byte,
     });
-    let source = match instruction.operation {
-        Operation::FildM32IntRax
-            if instruction.length == 2 && instruction.prefixes == Prefixes::default() =>
-        {
-            MemoryOperand {
-                segment: crate::long_decode::MemorySegment::Flat,
-                base: AddressBase::Register(Register::Rax),
-                index: None,
-                scale: 1,
-                displacement: 0,
-                address_size: OperandSize::Qword,
-                size: OperandSize::Dword,
-            }
-        }
-        Operation::FildM32Int { source }
-            if instruction.prefixes.segment.is_none()
-                && instruction.prefixes.group1.is_none()
-                && !instruction.prefixes.operand_override =>
-        {
-            source
-        }
-        _ => return unsupported,
-    };
-    if instruction.opcode.map != OpcodeMap::Primary
-        || instruction.opcode.byte != 0xdb
-        || source.size != OperandSize::Dword
-        || !matches!(
-            source.segment,
-            crate::long_decode::MemorySegment::Flat
-                | crate::long_decode::MemorySegment::Compat32Default
-        )
-        // ADR-0023 slice C2a (decision 2): the x87 forms of the member run at CPL0 and CPL3 alike.
-        || !matches!(context.privilege, PrivilegeLevel::Ring0 | PrivilegeLevel::Ring3)
-    {
+    let Some(cr0) = state.cr0 else {
         return unsupported;
-    }
+    };
     if cr0 & 0xc != 0 {
         return Ok(StepOutcome::Fault(ArchitecturalFault {
             vector: 7,
@@ -74743,53 +74607,366 @@ fn step_cpl0_fild_m32(
             linear_address: None,
         }));
     }
-    if let Some(outcome) = x87_pending_exception(&cell.borrow().x87, cr0, instruction) {
-        return outcome;
+    if x87_exec::pending(&cell.borrow().x87, &form) {
+        return x87_pending_exception(&cell.borrow().x87, cr0, instruction).unwrap_or(unsupported);
     }
-    let stack_segment = matches!(
-        source.base,
-        AddressBase::Register(Register::Rsp | Register::Rbp)
+    let tracks_pointers = !matches!(
+        form,
+        X87Form::Fninit
+            | X87Form::Fnclex
+            | X87Form::Fnop387
+            | X87Form::Fldcw
+            | X87Form::Fnstcw
+            | X87Form::FnstswMem
+            | X87Form::FnstswAx
     );
-    let (Some(cs), Some(data_selector)) = (
-        state.cs_selector,
-        if stack_segment {
-            state.ss_selector
-        } else {
-            Some(state.ds_selector)
-        },
-    ) else {
+    let access = x87_exec::memory_operand(&form);
+    // FCS and FDS of a form that records the pointers: an unknown selector stops the instruction.
+    let mut cs = 0;
+    let mut data_selector = None;
+    if tracks_pointers {
+        let Some(selector) = state.cs_selector else {
+            return unsupported;
+        };
+        cs = selector;
+        if let (Some(_), Some(operand)) = (access, operand) {
+            let Some(selector) = x87_operand_selector(state, instruction, &operand) else {
+                return unsupported;
+            };
+            data_selector = Some(selector);
+        }
+    }
+    let address = match (access, operand) {
+        (Some((kind, _)), Some(operand)) => {
+            let address = match operand.access_range_address_48(state, next_rip, kind.len()) {
+                Ok(address) => address,
+                Err(error) => return report_memory_error(error),
+            };
+            if let Some(fault) =
+                alignment_check_fault(state, context, address, x87_alignment(kind.len()))
+            {
+                return Ok(StepOutcome::Fault(fault));
+            }
+            Some(address)
+        }
+        (Some(_), None) => return unsupported,
+        (None, _) => None,
+    };
+    let mut buffer = [0_u8; 10];
+    let loaded = match (access, address) {
+        (Some((kind, x87_exec::X87Access::Read)), Some(address)) => {
+            let bytes = &mut buffer[..kind.len()];
+            if let Err(error) = x87_read_operand(memory, context, address, bytes) {
+                return report_memory_error(error);
+            }
+            Some(&buffer[..kind.len()])
+        }
+        _ => None,
+    };
+    let step = x87_exec::step(&cell.borrow().x87, &form, loaded);
+    let Ok(step) = step else {
         return unsupported;
     };
-    let address = match source.access_address_48(state, next_rip) {
+    if let (Some(store), Some(address)) = (step.store, address)
+        && let Err(error) = x87_write_operand(memory, context, address, store.as_slice())
+    {
+        return report_memory_error(error);
+    }
+    {
+        let mut fp = cell.borrow_mut();
+        fp.x87 = step.state;
+        let x87 = &mut fp.x87;
+        if form == X87Form::Fninit {
+            // FNINIT also clears the selectors the model represents (SDM Vol. 1 Table 8-1); `Some(0)`
+            // stays known.
+            for selector in [&mut x87.instruction_selector, &mut x87.data_selector] {
+                if selector.is_some() {
+                    *selector = Some(0);
+                }
+            }
+        } else if tracks_pointers {
+            x87.instruction_pointer = state.rip;
+            x87.instruction_selector = Some(cs);
+            if let (Some(operand), Some(selector)) = (operand, data_selector) {
+                x87.data_pointer = operand.effective_address(state, next_rip);
+                x87.data_selector = Some(selector);
+            }
+        }
+    }
+    if let Some(ax) = step.ax {
+        state.write(
+            RegisterView::low(Register::Rax, OperandSize::Word),
+            u64::from(ax),
+        );
+    }
+    if let Some(flags) = step.eflags {
+        state.rflags = (state.rflags & !crate::ARITHMETIC_FLAGS)
+            | if flags.cf { crate::CF } else { 0 }
+            | if flags.pf { crate::PF } else { 0 }
+            | if flags.zf { crate::ZF } else { 0 };
+        *rflags_defined = instruction.flag_effects().apply(*rflags_defined);
+    }
+    state.rip = next_rip;
+    Ok(StepOutcome::Advanced)
+}
+
+/// Phase 2b: FBLD, FBSTP, FNSTENV, FLDENV, FRSTOR and FNSAVE at any memory operand in the FP member
+/// of the set (Intel SDM Vol. 2A; the 32-bit protected-mode images of Vol. 1 §8.1.10: 28 and 108
+/// bytes, the layout of 64-bit and compatibility mode without `66`). The checks of `step_cpl0_x87`
+/// come first (`#NM`; `#MF` for the waiting forms FBLD, FBSTP, FLDENV and FRSTOR). The spellings
+/// `9B D9 30` and `9B DD 30` (FSTENV, FSAVE: opcode `9B`, three bytes) are FWAIT first (`#NM` for
+/// CR0.MP and CR0.TS, then a pending exception); a fault of the instruction part leaves RIP after
+/// the `9B`.
+///
+/// The model's domain stays that of the bounded slices S2-32b/c/d: the control word must be one of
+/// the twelve all-masked words and ES/B clear for the environment forms and the packed BCD
+/// (`x87_environment_admitted`); FBLD refuses a non-decimal digit and a full stack, FBSTP a value
+/// that is not an exact finite integer below 10^18 after rounding (`Unsupported`, nothing changed).
+/// FNSTENV also masks every exception, FNSAVE initializes the FPU as FNINIT; those two and FLDENV
+/// and FRSTOR define FIP/FCS/FDP/FDS themselves. FBLD and FBSTP record the pointers like any
+/// other non-control instruction.
+fn step_cpl0_x87_image(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    instruction: &long_decode::Instruction,
+    next_rip: u64,
+    cell: &RefCell<GuestFpState>,
+    (kind, operand): (X87ImageKind, MemoryOperand),
+) -> Result<StepOutcome, MemoryError> {
+    let unsupported = Ok(StepOutcome::Unsupported {
+        opcode: instruction.opcode.byte,
+    });
+    let Some(cr0) = state.cr0 else {
+        return unsupported;
+    };
+    let fwait = instruction.opcode.byte == 0x9b;
+    if fwait {
+        if cr0 & (1 << 1) != 0 && cr0 & (1 << 3) != 0 {
+            return Ok(StepOutcome::Fault(ArchitecturalFault {
+                vector: 7,
+                error_code: None,
+                linear_address: None,
+            }));
+        }
+        if let Some(outcome) = x87_pending_exception(&cell.borrow().x87, cr0, instruction) {
+            return outcome;
+        }
+    }
+    let outcome = step_x87_image_part(
+        state,
+        memory,
+        context,
+        instruction,
+        next_rip,
+        cell,
+        (kind, operand),
+        cr0,
+    );
+    if fwait && matches!(outcome, Ok(StepOutcome::Fault(_))) {
+        state.rip = state.rip.wrapping_add(1);
+    }
+    outcome
+}
+
+/// The part of [`step_cpl0_x87_image`] after the FWAIT of the spelled forms.
+fn step_x87_image_part(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    instruction: &long_decode::Instruction,
+    next_rip: u64,
+    cell: &RefCell<GuestFpState>,
+    (kind, operand): (X87ImageKind, MemoryOperand),
+    cr0: u64,
+) -> Result<StepOutcome, MemoryError> {
+    let unsupported = Ok(StepOutcome::Unsupported {
+        opcode: instruction.opcode.byte,
+    });
+    if cr0 & 0xc != 0 {
+        return Ok(StepOutcome::Fault(ArchitecturalFault {
+            vector: 7,
+            error_code: None,
+            linear_address: None,
+        }));
+    }
+    let waits = matches!(
+        kind,
+        X87ImageKind::Fbld | X87ImageKind::Fbstp | X87ImageKind::Fldenv | X87ImageKind::Frstor
+    );
+    if waits && let Some(outcome) = x87_pending_exception(&cell.borrow().x87, cr0, instruction) {
+        return outcome;
+    }
+    if kind == X87ImageKind::Fnsave {
+        return step_cpl0_fnsave(state, memory, context, next_rip, cell, operand);
+    }
+    let bcd = matches!(kind, X87ImageKind::Fbld | X87ImageKind::Fbstp);
+    // FBLD and FBSTP record FCS and FDS; an unknown selector stops the instruction.
+    let mut cs = 0;
+    let mut data_selector = None;
+    if bcd {
+        let (Some(code), Some(data)) = (
+            state.cs_selector,
+            x87_operand_selector(state, instruction, &operand),
+        ) else {
+            return unsupported;
+        };
+        cs = code;
+        data_selector = Some(data);
+    }
+    let length = kind.bytes();
+    let address = match operand.access_range_address_48(state, next_rip, length) {
         Ok(address) => address,
         Err(error) => return report_memory_error(error),
     };
-    let destination = cell.borrow().x87.top().wrapping_add(7) & 7;
-    if cell.borrow().x87.tag(destination) != Some(X87Tag::Empty) {
-        return unsupported;
-    }
-    // ADR-0023 decision 4, Table 7-7 (an m32int operand: doubleword), before the read; reachable at
-    // CPL3 since slice C2a (ISSUE-722). A full stack is refused first (`Unsupported`, the masked
-    // stack fault is not modeled), so no #AC is invented for a form the set does not execute.
-    if let Some(fault) = alignment_check_fault(state, context, address, 4) {
+    if let Some(fault) = alignment_check_fault(
+        state,
+        context,
+        address,
+        x87_alignment(if bcd { 8 } else { 4 }),
+    ) {
         return Ok(StepOutcome::Fault(fault));
     }
-    let value = match memory.read_integer(address, context, OperandSize::Dword) {
-        Ok(value) => i64::from(value as u32 as i32),
-        Err(error) => return report_memory_error(error),
-    };
-    let (payload, tag) = pack_i64_binary80(value);
-    let mut fp = cell.borrow_mut();
-    let x87 = &mut fp.x87;
-    x87.registers[usize::from(destination)] = payload;
-    x87.set_tag(destination, tag);
-    x87.status_word = (x87.status_word & !((7 << 11) | (1 << 9))) | (u16::from(destination) << 11);
-    x87.instruction_pointer = state.rip;
-    x87.instruction_selector = Some(cs);
-    x87.data_pointer = source.effective_address(state, next_rip);
-    x87.data_selector = Some(data_selector);
+    let x87 = cell.borrow().x87.clone();
+    let mut next = x87.clone();
+    match kind {
+        X87ImageKind::Fnstenv => {
+            if !x87_environment_admitted(&x87) {
+                return unsupported;
+            }
+            let image = x87_save_image(&x87, false);
+            if let Err(error) = write_in_pieces(memory, context, address, &image[..length]) {
+                return report_memory_error(error);
+            }
+            next.control_word |= 0x003f;
+        }
+        X87ImageKind::Fldenv | X87ImageKind::Frstor => {
+            let mut image = [0_u8; 108];
+            if let Err(error) = read_in_pieces(memory, context, address, &mut image[..length]) {
+                return report_memory_error(error);
+            }
+            // The instruction replaces the whole environment: only the loaded image must be admitted
+            // (`x87_restore_image`), not the current control word (a pending exception was `#MF` above).
+            if !x87_restore_image(&mut next, &image, kind == X87ImageKind::Frstor) {
+                return unsupported;
+            }
+        }
+        X87ImageKind::Fbld => {
+            let mut raw = [0_u8; 10];
+            if let Err(error) = read_in_pieces(memory, context, address, &mut raw) {
+                return report_memory_error(error);
+            }
+            let (Some(destination), Some((value, tag))) =
+                (x87_fbld_destination(&x87), bcd_to_binary80(raw))
+            else {
+                return unsupported;
+            };
+            next.registers[destination] = value;
+            next.set_tag(destination as u8, tag);
+            next.status_word =
+                (x87.status_word & !((7 << 11) | (1 << 9))) | (u16::from(destination as u8) << 11);
+        }
+        X87ImageKind::Fbstp => {
+            let Some((bytes, flags)) = x87_fbstp_result(&x87) else {
+                return unsupported;
+            };
+            if let Err(error) = write_in_pieces(memory, context, address, &bytes) {
+                return report_memory_error(error);
+            }
+            let old_top = x87.top();
+            next.set_tag(old_top, X87Tag::Empty);
+            next.status_word = (x87.status_word & !((7 << 11) | (1 << 9)))
+                | (u16::from(old_top.wrapping_add(1) & 7) << 11)
+                | flags;
+        }
+        X87ImageKind::Fnsave => unreachable!("FNSAVE returned above"),
+    }
+    if bcd {
+        next.instruction_pointer = state.rip;
+        next.instruction_selector = Some(cs);
+        next.data_pointer = operand.effective_address(state, next_rip);
+        next.data_selector = data_selector;
+    }
+    cell.borrow_mut().x87 = next;
     state.rip = next_rip;
     Ok(StepOutcome::Advanced)
+}
+
+/// The width of the next naturally aligned piece (8, 4, 2 or 1 bytes) of a range of `remaining` bytes
+/// at `address`: no piece crosses a page, and each is an access width every memory backend of the set
+/// accepts (the machine's paged adapter takes 1, 2, 4, 8 and 16 bytes only).
+fn aligned_piece(address: u64, remaining: usize) -> usize {
+    [8, 4, 2, 1]
+        .into_iter()
+        .find(|&width| address % width as u64 == 0 && width <= remaining)
+        .expect("a one-byte piece always fits")
+}
+
+/// Reads `out.len()` bytes at `address` in naturally aligned pieces of at most 8 bytes (the 10-byte
+/// operands and the 28 and 108-byte images of the x87 forms). The whole range is read before the caller
+/// changes anything; a failing piece leaves the caller's state untouched.
+fn read_in_pieces(
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    address: u64,
+    out: &mut [u8],
+) -> Result<(), MemoryError> {
+    let mut offset = 0;
+    while offset < out.len() {
+        let at = address.wrapping_add(offset as u64);
+        let width = aligned_piece(at, out.len() - offset);
+        memory.read(at, context, &mut out[offset..offset + width])?;
+        offset += width;
+    }
+    Ok(())
+}
+
+/// Writes `bytes` at `address` in naturally aligned pieces of at most 8 bytes. A failing piece leaves the
+/// earlier ones written (not a transaction): the instruction changes no register or flag then, and executed
+/// again it stores the same bytes (the policy of FNSAVE and FXSAVE).
+fn write_in_pieces(
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    address: u64,
+    bytes: &[u8],
+) -> Result<(), MemoryError> {
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let at = address.wrapping_add(offset as u64);
+        let width = aligned_piece(at, bytes.len() - offset);
+        memory.write(at, context, &bytes[offset..offset + width])?;
+        offset += width;
+    }
+    Ok(())
+}
+
+/// The operand of a `step_cpl0_x87` form: one access for the 2, 4 and 8-byte operands (the backends take
+/// them whole, also across a page), pieces for the 10-byte extended operand.
+fn x87_read_operand(
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    address: u64,
+    out: &mut [u8],
+) -> Result<(), MemoryError> {
+    if out.len() == 10 {
+        read_in_pieces(memory, context, address, out)
+    } else {
+        memory.read(address, context, out)
+    }
+}
+
+/// The store counterpart of [`x87_read_operand`].
+fn x87_write_operand(
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    address: u64,
+    bytes: &[u8],
+) -> Result<(), MemoryError> {
+    if bytes.len() == 10 {
+        write_in_pieces(memory, context, address, bytes)
+    } else {
+        memory.write(address, context, bytes)
+    }
 }
 
 /// S7-32 W4: FNSAVE m108byte (`DD /6`) of the FP member at CPL0 (Intel SDM Vol. 2A FSAVE/FNSAVE;
@@ -74821,17 +74998,8 @@ fn step_cpl0_fnsave(
         return Ok(StepOutcome::Fault(fault));
     }
     let image = x87_save_image(&cell.borrow().x87, true);
-    let mut offset = 0;
-    while offset < IMAGE_BYTES {
-        let at = address.wrapping_add(offset as u64);
-        let width = [8, 4, 2, 1]
-            .into_iter()
-            .find(|&width| at % width as u64 == 0 && offset + width <= IMAGE_BYTES)
-            .expect("a one-byte piece always fits");
-        if let Err(error) = memory.write(at, context, &image[offset..offset + width]) {
-            return report_memory_error(error);
-        }
-        offset += width;
+    if let Err(error) = write_in_pieces(memory, context, address, &image[..IMAGE_BYTES]) {
+        return report_memory_error(error);
     }
     let mut fp = cell.borrow_mut();
     fp.x87.fninit();

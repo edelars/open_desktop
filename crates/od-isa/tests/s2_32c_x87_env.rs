@@ -516,8 +516,39 @@ fn decoder_and_the_fwait_pairs() {
     ] {
         let instruction = decode(&code).unwrap();
         assert_eq!((instruction.operation, instruction.length), (operation, 2));
+        // Phase 2b: `2E`, `64` and `67` are decoded by the general x87 decoders (`X87Image`, or
+        // `FnsaveMemory` for `67 DD 30`); `66`, `F2`, `F3` and REX.W stay refused.
+        let kind = match operation {
+            Operation::FnstenvRax => long_decode::X87ImageKind::Fnstenv,
+            Operation::FnsaveRax => long_decode::X87ImageKind::Fnsave,
+            _ => long_decode::X87ImageKind::Frstor,
+        };
+        for prefix in [0x2eu8, 0x64] {
+            let decoded = decode(&[prefix, code[0], code[1]]).unwrap();
+            assert_eq!(decoded.length, 3, "{prefix:02x} {code:02x?}");
+            assert_eq!(
+                long_decode::x87_image_of(&decoded.operation, od_isa::InstructionMode::Long64)
+                    .map(|(found, _)| found),
+                Some(kind),
+                "{prefix:02x} {code:02x?}"
+            );
+        }
         for prefix in [0x66u8, 0xf2, 0xf3, 0x2e, 0x67, 0x48, 0x64] {
+            if matches!(prefix, 0x2e | 0x64) {
+                continue;
+            }
             let decoded = decode(&[prefix, code[0], code[1]]);
+            if prefix == 0x67 && operation != Operation::FnsaveRax {
+                let decoded = decoded.unwrap();
+                assert_eq!(decoded.length, 3, "{prefix:02x} {code:02x?}");
+                assert_eq!(
+                    long_decode::x87_image_of(&decoded.operation, od_isa::InstructionMode::Long64)
+                        .map(|(found, _)| found),
+                    Some(kind),
+                    "{prefix:02x} {code:02x?}"
+                );
+                continue;
+            }
             // S7-32 W4: `67 DD 30` is FNSAVE at [EAX], the general memory form that only the FP
             // member of the CPL0 set executes (the bare step refuses it).
             if prefix == 0x67 && operation == Operation::FnsaveRax {

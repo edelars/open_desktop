@@ -1822,8 +1822,8 @@ fn lock_before_fisttp_is_ud_and_other_prefixes_are_refused() {
             (vec![0x66, opcode, 0x08], "66 prefix"),
             (vec![0xf3, opcode, 0x08], "F3 prefix"),
             (vec![0xf2, opcode, 0x08], "F2 prefix"),
-            (vec![0x64, opcode, 0x08], "FS override"),
-            (vec![0x65, opcode, 0x08], "GS override"),
+            // Phase 2b: an FS or GS override is decoded (`decode_segment_override` takes the operand through
+            // `apply_segment`) and the executors add the segment base: `fisttp fs:[rax]` executes.
             (vec![0x2e, 0x3e, opcode, 0x08], "two segment overrides"),
             (vec![0x48, 0x48, opcode, 0x08], "duplicate REX"),
             (vec![0x67, 0x67, opcode, 0x08], "duplicate 67"),
@@ -1841,6 +1841,44 @@ fn lock_before_fisttp_is_ud_and_other_prefixes_are_refused() {
             );
             assert_eq!(cpu, before, "{name}");
             assert!(ram.writes.is_empty(), "{name}");
+        }
+    }
+}
+
+/// Review A2: with an FS or GS override the store goes to base + offset, and FDP is the offset alone (Intel SDM
+/// Vol. 1 §8.1.8: the effective address of the operand, not its linear address).
+#[test]
+fn fisttp_with_an_fs_or_gs_override_records_the_offset_in_fdp() {
+    const LINEAR: u64 = 0x8010;
+    for (prefix, base_of) in [(0x64u8, true), (0x65, false)] {
+        for opcode in [0xdf, 0xdb, 0xdd] {
+            let code = vec![prefix, opcode, 0x08]; // fisttp fs/gs:[rax]
+            let mut cpu = cpu();
+            cpu.x87 = Some(x87_with(1, fp80(false, 0, HALF), 0x037f));
+            let base = 0x2000;
+            let offset = LINEAR - base;
+            if base_of {
+                cpu.fs_base = base;
+                cpu.gs_base = 0x5000;
+            } else {
+                cpu.gs_base = base;
+                cpu.fs_base = 0x5000;
+            }
+            cpu.gpr[Register::Rax as usize] = offset;
+            let mut ram = Ram::new(&code);
+            assert_eq!(
+                step(&code, &mut cpu, &mut ram, PrivilegeLevel::Ring0),
+                Ok(StepOutcome::Advanced),
+                "{prefix:#x} {opcode:#x}"
+            );
+            let width = WIDTHS.iter().find(|w| w.0 == opcode).unwrap().1;
+            assert_eq!(ram.writes, [(LINEAR, width)], "{prefix:#x} {opcode:#x}");
+            let x87 = cpu.x87.as_ref().unwrap();
+            assert_eq!(x87.data_pointer, offset, "{prefix:#x} {opcode:#x}: FDP");
+            assert_eq!(
+                x87.instruction_pointer, CODE,
+                "{prefix:#x} {opcode:#x}: FIP"
+            );
         }
     }
 }

@@ -939,6 +939,17 @@ fn decode_view(
                 },
             })
         }
+        // FWAIT is one byte: the shared decoder would read `9B D9 30` / `9B DD 30` as the one-instruction
+        // spellings of FSTENV and FSAVE at `[RAX]`, a narrow 64-bit form that has no 32-bit meaning here.
+        // The instruction after the `9B` is decoded by its own (general) decode.
+        0x9b if bare => Ok(Instruction {
+            length: after_opcode,
+            opcode,
+            prefixes,
+            operand_size: OperandSize::Dword,
+            address_size: OperandSize::Dword,
+            operation: Operation::Fwait,
+        }),
         0x9c | 0x9d if bare => {
             let operation = if byte == 0x9c {
                 CompatOperation::Pushfd
@@ -1176,14 +1187,11 @@ fn decode_view(
             }
             delegate(&mut *view, rip, context, prefixes, &removed[..removed_len])
         }
-        // The x87 environment images (FLDENV, FNSTENV, FRSTOR, FNSAVE) differ by mode.
-        0xd9 | 0xdd => {
-            let modrm = view.fetch(rip.wrapping_add(u64::from(after_opcode)), context)?;
-            if modrm >> 6 != 3 && matches!((modrm >> 3) & 7, 4 | 6) {
-                return Err(unsupported(opcode, after_opcode + 1));
-            }
-            delegate(&mut *view, rip, context, prefixes, &removed[..removed_len])
-        }
+        // The x87 environment images (FLDENV, FNSTENV, FRSTOR, FNSAVE) differ by mode (the 16-bit
+        // formats and the real-mode layouts); with a 32-bit operand size, which is the only one
+        // decoded here (`66` is refused by the x87 decoder), the layout of protected mode is the
+        // 28-byte and 108-byte image of 64-bit mode (SDM Vol. 1 §8.1.10, Figures 8-9 and 8-10),
+        // so the shared decoder and executor take them like every other x87 form.
         byte if primary_unmodeled(byte) => Err(unsupported(opcode, after_opcode)),
         // The stack and branch opcodes above with a prefix they do not take.
         0x50..=0x5f

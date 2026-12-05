@@ -144,6 +144,34 @@ fn escape_0f(bytes: &[u8]) -> Option<(u8, Option<u8>, bool)> {
     Some((opcode, bytes.get(index + 2).copied(), rex_r))
 }
 
+/// Phase 2b: an encoding whose opcode, after its legacy prefixes and REX bytes (in any order), is an x87 escape
+/// `D8`..`DF` (the sweep's artifacts included: a prefix or a REX byte taken as the opcode of the candidate). The
+/// general x87 decoder and the FP member of the set run all of them at CPL0 and CPL3, so the baseline records
+/// them in groups of their own (`X87 <group>`, recorded on the tree of phase 2b); the groups of every other
+/// encoding are those of G0.
+fn x87_escape(bytes: &[u8]) -> bool {
+    let index = bytes
+        .iter()
+        .take_while(|byte| {
+            matches!(
+                **byte,
+                0x26 | 0x2e | 0x36 | 0x3e | 0x40
+                    ..=0x4f | 0x64 | 0x65 | 0x66 | 0x67 | 0xf0 | 0xf2 | 0xf3
+            )
+        })
+        .count();
+    matches!(bytes.get(index), Some(0xd8..=0xdf))
+}
+
+/// The group a baseline line is recorded under: the group of the sweep, or `X87 <group>` for an x87 escape.
+fn recorded_group(bytes: &[u8], group: String) -> String {
+    if x87_escape(bytes) {
+        format!("X87 {group}")
+    } else {
+        group
+    }
+}
+
 fn intentional_encoding(bytes: &[u8]) -> bool {
     INTENTIONAL_ENCODINGS
         .iter()
@@ -230,6 +258,7 @@ fn sweep(expanded: impl Fn(&str) -> bool + Sync) -> Sweep {
     let count = encodings.len();
     let mut groups: BTreeMap<String, Vec<(Vec<u8>, EncodingOutcome)>> = BTreeMap::new();
     for ((bytes, group), outcome) in encodings.into_iter().zip(outcomes) {
+        let group = recorded_group(&bytes, group);
         groups.entry(group).or_default().push((bytes, outcome));
     }
     Sweep {

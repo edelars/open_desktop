@@ -1,5 +1,6 @@
 # S7-32 ADR-0023 C1 (review B7): the extra CPL0 baseline (c1_cpl0_baseline_extra.rs), written on G0 = ad625e3
 # (git archive checkout + the test files). FS/GS qword forms and selector inputs; line: group|encodings|digest.
+# Phase 2b: the groups `X87 <group>` are the encodings whose opcode (after prefixes and REX) is D8..DF; recorded on the tree of phase 2b, not on G0. Every other group is as written on G0.
 0F 01 [64 48]|4|eec83176645f5fe9
 0F 01 [65 48]|4|b4f4efe558dddc41
 0F 0D [64 48]|4|b2274f2b8bbf97e1
@@ -476,6 +477,14 @@ P FE [64 48]|14|be854b8a3f7efef6
 P FE [65 48]|14|62e419c83ecee9b1
 P FF [64 48]|26|86d8fc70a3a32a1b
 P FF [65 48]|26|4d117085ec5c1f24
+X87 P 67 [64 48]|3|5e0f8741919f48c3
+X87 P 67 [65 48]|3|28310e1771a2053f
+X87 P DB [64 48]|4|b7a4ac997284b546
+X87 P DB [65 48]|4|a86ab36603fbcd24
+X87 P DD [64 48]|4|a732b38af8d34fd0
+X87 P DD [65 48]|4|38d80e10a0d0c737
+X87 P DF [64 48]|4|6e5f84ba6d57e80e
+X87 P DF [65 48]|4|8d0ac8ae1a99a7ed
 sel 0F 00 [47]|28|a5a3ce7ad5c9a363
 sel 0F 00 [48]|18|420e6b2fcf45d4f1
 sel 0F 00 [4F]|18|8bd82d4718c6597a

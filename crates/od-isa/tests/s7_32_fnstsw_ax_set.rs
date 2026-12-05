@@ -195,7 +195,8 @@ fn fnstsw_ax_outside_its_exact_form_or_member_stays_unsupported() {
     for code in [
         &[0x48, 0xdf, 0xe0][..],
         &[0x66, 0xdf, 0xe0],
-        &[0x41, 0xdf, 0xe0],
+        // Phase 2b: `41 DF E0` (a REX prefix without W is ignored, SDM Vol. 2A "REX") is FNSTSW AX in the
+        // set (`tests/x87_set.rs`).
     ] {
         let mut state = state(CR0_BASE);
         let before = state.clone();

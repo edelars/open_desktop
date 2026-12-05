@@ -427,12 +427,31 @@ fn the_new_forms_stay_outside_every_path_but_the_set_with_the_fp_member() {
         // FNSTSW; a segment override or an operand-size prefix is outside the form).
     }
     let cell = fp(0, 0x037f);
+    // Phase 2b: a REX prefix (REX.B reaches r8..r15), `67` and an FS override are part of the general
+    // x87 decoding and the FP member runs them (`tests/x87_set.rs`: the operand is taken like any other
+    // ModR/M memory operand). Here the fixture has no memory for the operand, so `41 DD 79 08` stops on
+    // the memory error with nothing retired and nothing written, the other two store the status word.
     for code in [
-        // A REX prefix (REX.B would reach r8..r15) is outside the form, as every prefix is.
         &[0x41, 0xdd, 0x79, 0x08][..],
-        &[0x66, 0xdd, 0x7c, 0x24, 0x0e][..],
         &[0x67, 0xdd, 0x7c, 0x24, 0x0e][..],
         &[0x64, 0xdd, 0x7c, 0x24, 0x0e][..],
+    ] {
+        let mut state = state(CR0_BASE, 2);
+        let mut memory = Memory::new(code);
+        let (exit, retired, _) = run_fp(&mut state, &mut memory, &cell, 1);
+        assert!(
+            !matches!(exit, RunExit::Unsupported { .. }),
+            "{code:02x?}: {exit:?}"
+        );
+        // `41 DD 79 08` has no memory at [r9 + 8]; the other two store the status word.
+        assert_eq!(
+            (retired, memory.writes.len()),
+            if code[0] == 0x41 { (0, 0) } else { (1, 1) },
+            "{code:02x?}: {exit:?}"
+        );
+    }
+    for code in [
+        &[0x66, 0xdd, 0x7c, 0x24, 0x0e][..],
         &[0x66, 0xd9, 0x7c, 0x24, 0x0c][..],
         &[0xdd, 0xf8][..],
     ] {

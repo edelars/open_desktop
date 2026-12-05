@@ -40,6 +40,8 @@ pub mod sti;
 pub mod swapgs;
 pub mod syscall;
 pub mod x87;
+pub mod x87_core;
+pub mod x87_exec;
 pub mod x87_transcend;
 pub use cli::CliProfile;
 pub use cpl3_class::{Cpl3Class, Cpl3Gate, Cr4Gate, IoplKind, cpl3_class, cpl3_gate};

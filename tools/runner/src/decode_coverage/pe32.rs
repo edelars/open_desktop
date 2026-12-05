@@ -293,10 +293,23 @@ fn refusal_reason(
         }
         Ok(_) => Reason::Long64Decodes,
         Err(_) => match opcode_byte(bytes) {
-            Some(byte) if is_compat32_only_primary(byte) => Reason::Compat32OnlyOpcode,
+            Some(byte) if is_compat32_only_primary(byte) && !is_vex_or_evex(bytes) => {
+                Reason::Compat32OnlyOpcode
+            }
             _ => Reason::Long64Refuses,
         },
     }
+}
+
+/// `C4`/`C5` and `62` with a register ModR/M (`mod = 3`): in 32-bit code too, `LES`/`LDS`/`BOUND` take
+/// only a memory operand, so the register form is the VEX or EVEX escape (SDM Vol. 2A §2.3.5, §2.6),
+/// which is no 32-bit-only opcode: the 64-bit decoder refuses it for the same reason.
+fn is_vex_or_evex(bytes: &[u8]) -> bool {
+    let Some(at) = opcode_at(bytes) else {
+        return false;
+    };
+    matches!(bytes[at], 0xc4 | 0xc5 | 0x62)
+        && bytes.get(at + 1).is_some_and(|modrm| modrm >> 6 == 3)
 }
 
 /// What a decoded instruction does to the flow: its target (an RVA) if it is a direct transfer and
@@ -866,6 +879,32 @@ mod tests {
     // `INTO` (`CE`) is a 32-bit-only opcode the entry decoder does not model; the fixtures use it as
     // the refused form, so they hold whatever the decoder gains for other opcodes.
     const REFUSED: u8 = 0xce;
+
+    #[test]
+    fn the_vex_and_evex_escapes_are_not_compat32_only_opcodes() {
+        // `C5 F8 77` (vzeroupper, VEX) and `62 F1 7C 48 10 C1` (EVEX) have `mod = 3`; `LDS`, `LES` and
+        // `BOUND` with a memory operand (`C5 00`, `C4 00`, `62 00`) are 32-bit-only forms.
+        for (code, reason) in [
+            (&[0xc5u8, 0xf8, 0x77, 0xc3][..], "long64_refuses"),
+            (&[0xc4, 0xe1, 0x7c, 0x77, 0xc3], "long64_refuses"),
+            (
+                &[0x62, 0xf1, 0x7c, 0x48, 0x10, 0xc1, 0xc3],
+                "long64_refuses",
+            ),
+            (&[0xc5, 0x00, 0xc3], "compat32_only_opcode"),
+            (&[0xc4, 0x00, 0xc3], "compat32_only_opcode"),
+            (&[0x62, 0x00, 0xc3], "compat32_only_opcode"),
+        ] {
+            let file = pe32(0x1000, &[(0x1000, code)], &[], &[]);
+            let (_, section) = report("vex", &file, false);
+            let gaps = section["gaps"].as_array().unwrap();
+            assert_eq!(gaps[0]["reason"], reason, "{code:02x?}");
+        }
+        assert!(is_vex_or_evex(&[0x66, 0xc5, 0xf8]));
+        assert!(!is_vex_or_evex(&[0xc5, 0x00]));
+        assert!(!is_vex_or_evex(&[0xc5]));
+        assert!(!is_vex_or_evex(&[0xce, 0xc0]));
+    }
 
     #[test]
     fn a_refused_form_is_stepped_over_and_the_run_goes_on() {

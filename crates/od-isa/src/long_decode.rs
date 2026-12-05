@@ -6,6 +6,10 @@ use crate::compatibility32::Segment;
 use crate::memory::{AccessContext, ArchitecturalFault, GuestMemory, InstructionMode, MemoryError};
 use crate::mmx_int::MmxIntKind;
 use crate::sse2_int::{Sse2IntKind, Sse2Prefix};
+use crate::x87_core::Constant;
+use crate::x87_exec::{
+    X87ArithOp, X87ArithOperand, X87CompareOperand, X87FloatSize, X87Form, X87IntSize,
+};
 use crate::{LongModeState, OperandSize, Register, RegisterView};
 
 /// The six raw 128-bit SSE moves (Intel SDM Vol. 2B: MOVAPD pp. 4-37..4-40, MOVAPS pp. 4-41..4-44,
@@ -3581,6 +3585,21 @@ pub enum Operation {
     FnsaveMemory {
         destination: MemoryOperand,
     },
+    /// Phase 2b: an x87 instruction of [`crate::x87_exec::X87Form`] with any ModR/M memory operand (or
+    /// none), decoded by `decode_x87_general` for every encoding the older narrow variants do not
+    /// claim (their exact encodings keep the old variants; [`x87_form_of`] maps both to one form).
+    /// Executed only by the FP member of the profile set (`step_cpl0_x87`), at CPL0 and CPL3.
+    X87 {
+        form: crate::x87_exec::X87Form,
+        memory: Option<MemoryOperand>,
+    },
+    /// Phase 2b: FBLD, FBSTP, FNSTENV, FLDENV and FRSTOR with any ModR/M memory operand (the
+    /// exact `[RAX]` forms keep their variants, FNSAVE its own: [`x87_image_of`] maps all of them).
+    /// Executed only by the FP member of the profile set.
+    X87Image {
+        kind: X87ImageKind,
+        memory: MemoryOperand,
+    },
     /// Bare `DF 00` FILD word integer at [RAX], bounded stack-push profile.
     FildM16IntRax,
     /// Bare `DF 28` FILD qword integer at [RAX], bounded stack-push profile.
@@ -4022,9 +4041,448 @@ fn x87_fcmovu(opcode: u8, modrm: u8) -> Option<Operation> {
         .then_some(Operation::Fcmovu { source: modrm & 7 })
 }
 
+fn x87_fcmovnbe(opcode: u8, modrm: u8) -> Option<Operation> {
+    (opcode == 0xdb && (0xd0..=0xd7).contains(&modrm))
+        .then_some(Operation::Fcmovnbe { source: modrm & 7 })
+}
+
 fn x87_fcmovnu(opcode: u8, modrm: u8) -> Option<Operation> {
     (opcode == 0xdb && (0xd8..=0xdf).contains(&modrm))
         .then_some(Operation::Fcmovnu { source: modrm & 7 })
+}
+
+/// The x87 forms with an operand that is not a number: the packed BCD and the environment and state
+/// images (Intel SDM Vol. 1 §8.1.10, Figures 8-9 and 8-10; the 32-bit protected-mode layout, which
+/// is also the layout of 64-bit and compatibility mode without a `66` prefix).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum X87ImageKind {
+    /// `DF /4` FBLD m80bcd.
+    Fbld,
+    /// `DF /6` FBSTP m80bcd.
+    Fbstp,
+    /// `D9 /6` FNSTENV m28byte.
+    Fnstenv,
+    /// `D9 /4` FLDENV m28byte.
+    Fldenv,
+    /// `DD /4` FRSTOR m108byte.
+    Frstor,
+    /// `DD /6` FNSAVE m108byte.
+    Fnsave,
+}
+
+impl X87ImageKind {
+    /// Bytes of the memory operand.
+    pub const fn bytes(self) -> usize {
+        match self {
+            Self::Fbld | Self::Fbstp => 10,
+            Self::Fnstenv | Self::Fldenv => 28,
+            Self::Frstor | Self::Fnsave => 108,
+        }
+    }
+}
+
+/// The implicit `[RAX]` operand of the narrow x87 variants as the general operand the set executes:
+/// flat 64-bit in Long64, `DS:[EAX]` of the 32-bit address size in Compat32 (SDM Vol. 1 §3.7.4).
+fn x87_rax_operand(mode: InstructionMode, size: OperandSize) -> MemoryOperand {
+    let compat32 = mode == InstructionMode::Compatibility32;
+    MemoryOperand {
+        segment: if compat32 {
+            MemorySegment::Compat32Default
+        } else {
+            MemorySegment::Flat
+        },
+        base: AddressBase::Register(Register::Rax),
+        index: None,
+        scale: 1,
+        displacement: 0,
+        address_size: if compat32 {
+            OperandSize::Dword
+        } else {
+            OperandSize::Qword
+        },
+        size,
+    }
+}
+
+/// The x87 form and memory operand of an operation of the FP member of the profile set, `None` for
+/// the operations the set does not run through [`crate::x87_exec::step`] (the transcendental forms,
+/// the image forms of [`x87_image_of`], FWAIT and everything that is not x87). The narrow `[RAX]`
+/// variants map to the same form as the general decode of the same encoding. `rflags` is read only
+/// by FCMOVcc, whose condition the pure step takes from the caller (SDM Vol. 2A FCMOVcc: the EFLAGS
+/// tests CF, ZF, PF).
+pub fn x87_form_of(
+    operation: &Operation,
+    mode: InstructionMode,
+    rflags: u64,
+) -> Option<(X87Form, Option<MemoryOperand>)> {
+    use X87ArithOp::{Add, Div, DivR, Mul, Sub, SubR};
+    use X87ArithOperand::{St0Sti, StiSt0};
+    let rax = |size| Some(x87_rax_operand(mode, size));
+    let form = |form| Some((form, None));
+    let memory = |form, operand| Some((form, operand));
+    let st0 = |op, source: u8| {
+        form(X87Form::Arith {
+            op,
+            operand: St0Sti(source),
+        })
+    };
+    let sti = |op, destination: u8, pop| {
+        form(X87Form::Arith {
+            op,
+            operand: StiSt0 {
+                index: destination,
+                pop,
+            },
+        })
+    };
+    let compare = |index: u8, unordered, pops| {
+        form(X87Form::Compare {
+            operand: X87CompareOperand::Sti(index),
+            unordered,
+            pops,
+        })
+    };
+    let fcmov = |index: u8, condition| form(X87Form::Fcmov { index, condition });
+    let carry = rflags & crate::CF != 0;
+    let zero = rflags & crate::ZF != 0;
+    let parity = rflags & crate::PF != 0;
+    match *operation {
+        Operation::X87 { form, memory } => Some((form, memory)),
+        Operation::Fninit => form(X87Form::Fninit),
+        Operation::Fnclex => form(X87Form::Fnclex),
+        Operation::FnstswAx => form(X87Form::FnstswAx),
+        Operation::Fnop => form(X87Form::Fnop),
+        Operation::FfreeSti { index } => form(X87Form::Ffree(index)),
+        Operation::FildM16IntRax => memory(X87Form::Fild(X87IntSize::I16), rax(OperandSize::Word)),
+        Operation::FildM32IntRax => memory(X87Form::Fild(X87IntSize::I32), rax(OperandSize::Dword)),
+        Operation::FildM64IntRax => memory(X87Form::Fild(X87IntSize::I64), rax(OperandSize::Qword)),
+        Operation::FildM32Int { source } => memory(X87Form::Fild(X87IntSize::I32), Some(source)),
+        Operation::FistM16IntRax => memory(
+            X87Form::Fist {
+                size: X87IntSize::I16,
+                pop: false,
+            },
+            rax(OperandSize::Word),
+        ),
+        Operation::FistpM16IntRax => memory(
+            X87Form::Fist {
+                size: X87IntSize::I16,
+                pop: true,
+            },
+            rax(OperandSize::Word),
+        ),
+        Operation::FistM32IntRax => memory(
+            X87Form::Fist {
+                size: X87IntSize::I32,
+                pop: false,
+            },
+            rax(OperandSize::Dword),
+        ),
+        Operation::FistpM32IntRax => memory(
+            X87Form::Fist {
+                size: X87IntSize::I32,
+                pop: true,
+            },
+            rax(OperandSize::Dword),
+        ),
+        Operation::FistpM64IntRax => memory(
+            X87Form::Fist {
+                size: X87IntSize::I64,
+                pop: true,
+            },
+            rax(OperandSize::Qword),
+        ),
+        Operation::FisttpMemory { memory: operand } => {
+            let size = match operand.size {
+                OperandSize::Word => X87IntSize::I16,
+                OperandSize::Dword => X87IntSize::I32,
+                _ => X87IntSize::I64,
+            };
+            memory(X87Form::Fisttp(size), Some(operand))
+        }
+        Operation::FldM32FpRax => {
+            memory(X87Form::FldMem(X87FloatSize::F32), rax(OperandSize::Dword))
+        }
+        Operation::FldM64FpRax => {
+            memory(X87Form::FldMem(X87FloatSize::F64), rax(OperandSize::Qword))
+        }
+        Operation::FldM80FpRax => {
+            memory(X87Form::FldMem(X87FloatSize::F80), rax(OperandSize::Qword))
+        }
+        Operation::FstM32FpRax => memory(
+            X87Form::FstMem {
+                size: X87FloatSize::F32,
+                pop: false,
+            },
+            rax(OperandSize::Dword),
+        ),
+        Operation::FstpM32FpRax => memory(
+            X87Form::FstMem {
+                size: X87FloatSize::F32,
+                pop: true,
+            },
+            rax(OperandSize::Dword),
+        ),
+        Operation::FstM64FpRax => memory(
+            X87Form::FstMem {
+                size: X87FloatSize::F64,
+                pop: false,
+            },
+            rax(OperandSize::Qword),
+        ),
+        Operation::FstpM64FpRax => memory(
+            X87Form::FstMem {
+                size: X87FloatSize::F64,
+                pop: true,
+            },
+            rax(OperandSize::Qword),
+        ),
+        Operation::FstpM80FpRax => memory(
+            X87Form::FstMem {
+                size: X87FloatSize::F80,
+                pop: true,
+            },
+            rax(OperandSize::Qword),
+        ),
+        Operation::FldcwM16Rax => memory(X87Form::Fldcw, rax(OperandSize::Word)),
+        Operation::FnstcwM16Rax => memory(X87Form::Fnstcw, rax(OperandSize::Word)),
+        Operation::FnstswM16Rax => memory(X87Form::FnstswMem, rax(OperandSize::Word)),
+        Operation::FnstcwM16 { destination } => memory(X87Form::Fnstcw, Some(destination)),
+        Operation::FnstswM16 { destination } => memory(X87Form::FnstswMem, Some(destination)),
+        Operation::Fchs => form(X87Form::Fchs),
+        Operation::Fabs => form(X87Form::Fabs),
+        Operation::Ftst => form(X87Form::Ftst),
+        Operation::Fxam => form(X87Form::Fxam),
+        Operation::Fsqrt => form(X87Form::Fsqrt),
+        Operation::Frndint => form(X87Form::Frndint),
+        Operation::Fxtract => form(X87Form::Fxtract),
+        Operation::Fscale => form(X87Form::Fscale),
+        Operation::Fprem => form(X87Form::Fprem),
+        Operation::Fprem1 => form(X87Form::Fprem1),
+        Operation::Fincstp => form(X87Form::Fincstp),
+        Operation::Fdecstp => form(X87Form::Fdecstp),
+        Operation::Fld1 => form(X87Form::Const(Constant::One)),
+        Operation::Fldz => form(X87Form::Const(Constant::Zero)),
+        Operation::FxchSti { source } => form(X87Form::Fxch(source)),
+        Operation::FldSti { source } => form(X87Form::FldSt(source)),
+        Operation::FcomSt { source } => compare(source, false, 0),
+        Operation::FcompSt { source } => compare(source, false, 1),
+        Operation::Fcompp => compare(1, false, 2),
+        Operation::Fucompp => compare(1, true, 2),
+        Operation::Fucom => compare(1, true, 0),
+        Operation::Fucomp => compare(1, true, 1),
+        Operation::Fcomi { source } => form(X87Form::Fcomi {
+            index: source,
+            unordered: false,
+            pop: false,
+        }),
+        Operation::Fucomi { source } => form(X87Form::Fcomi {
+            index: source,
+            unordered: true,
+            pop: false,
+        }),
+        Operation::Fcomip { source } => form(X87Form::Fcomi {
+            index: source,
+            unordered: false,
+            pop: true,
+        }),
+        Operation::Fucomip { source } => form(X87Form::Fcomi {
+            index: source,
+            unordered: true,
+            pop: true,
+        }),
+        Operation::Fcmovb { source } => fcmov(source, carry),
+        Operation::Fcmovnb { source } => fcmov(source, !carry),
+        Operation::Fcmove { source } => fcmov(source, zero),
+        Operation::Fcmovne { source } => fcmov(source, !zero),
+        Operation::Fcmovbe { source } => fcmov(source, carry || zero),
+        Operation::Fcmovnbe { source } => fcmov(source, !carry && !zero),
+        Operation::Fcmovu { source } => fcmov(source, parity),
+        Operation::Fcmovnu { source } => fcmov(source, !parity),
+        Operation::FstpSti { destination } => form(X87Form::FstSt {
+            index: destination,
+            pop: true,
+        }),
+        Operation::FstSti { destination } => form(X87Form::FstSt {
+            index: destination,
+            pop: false,
+        }),
+        Operation::FaddSt0St { source } => st0(Add, source),
+        Operation::FmulSt0St { source } => st0(Mul, source),
+        Operation::FsubSt0St { source } => st0(Sub, source),
+        Operation::FsubrSt0St { source } => st0(SubR, source),
+        Operation::FdivSt0St { source } => st0(Div, source),
+        Operation::FdivrSt0St { source } => st0(DivR, source),
+        Operation::FaddStSt0 { destination } => sti(Add, destination, false),
+        Operation::FmulStSt0 { destination } => sti(Mul, destination, false),
+        Operation::FsubStSt0 { destination } => sti(Sub, destination, false),
+        Operation::FsubrStSt0 { destination } => sti(SubR, destination, false),
+        Operation::FdivStSt0 { destination } => sti(Div, destination, false),
+        Operation::FdivrStSt0 { destination } => sti(DivR, destination, false),
+        Operation::FaddpStSt0 { destination } => sti(Add, destination, true),
+        Operation::FmulpStSt0 { destination } => sti(Mul, destination, true),
+        Operation::FsubpStSt0 { destination } => sti(Sub, destination, true),
+        Operation::FsubrpStSt0 { destination } => sti(SubR, destination, true),
+        Operation::FdivpStSt0 { destination } => sti(Div, destination, true),
+        Operation::FdivrpStSt0 { destination } => sti(DivR, destination, true),
+        _ => None,
+    }
+}
+
+/// The image kind and memory operand of an x87 image or BCD operation (see [`X87ImageKind`]); the
+/// narrow `[RAX]` variants map as in [`x87_form_of`].
+pub fn x87_image_of(
+    operation: &Operation,
+    mode: InstructionMode,
+) -> Option<(X87ImageKind, MemoryOperand)> {
+    let rax = |kind: X87ImageKind| {
+        let size = if kind.bytes() == 108 {
+            OperandSize::Qword
+        } else {
+            OperandSize::Dword
+        };
+        Some((kind, x87_rax_operand(mode, size)))
+    };
+    match *operation {
+        Operation::X87Image { kind, memory } => Some((kind, memory)),
+        Operation::FbldM80Rax => rax(X87ImageKind::Fbld),
+        Operation::FbstpM80Rax => rax(X87ImageKind::Fbstp),
+        Operation::FnstenvRax => rax(X87ImageKind::Fnstenv),
+        Operation::FldenvRax => rax(X87ImageKind::Fldenv),
+        Operation::FrstorRax => rax(X87ImageKind::Frstor),
+        Operation::FnsaveRax => rax(X87ImageKind::Fnsave),
+        Operation::FnsaveMemory { destination } => Some((X87ImageKind::Fnsave, destination)),
+        _ => None,
+    }
+}
+
+/// The operation of a register-only x87 encoding (`mod = 3`) of `D8`..`DF`, with the aliases the
+/// processors execute (the module documentation of [`crate::x87_exec`] lists them). FCMOVcc and the
+/// transcendental functions keep their dedicated variants; every other form is an
+/// [`Operation::X87`]. `None` for an undefined encoding.
+fn x87_register_operation(opcode: u8, modrm: u8) -> Option<Operation> {
+    use X87ArithOp::{Add, Div, DivR, Mul, Sub, SubR};
+    use X87ArithOperand::{St0Sti, StiSt0};
+    let index = modrm & 7;
+    let digit = (modrm >> 3) & 7;
+    let form = |form| Some(Operation::X87 { form, memory: None });
+    let arith = |op, operand| form(X87Form::Arith { op, operand });
+    let compare = |index, unordered, pops| {
+        form(X87Form::Compare {
+            operand: X87CompareOperand::Sti(index),
+            unordered,
+            pops,
+        })
+    };
+    // The order of `D8`/`DC`/`DE` by `/r`: FADD, FMUL, (FCOM, FCOMP,) FSUB, FSUBR, FDIV, FDIVR for
+    // `D8`; the `ST(i), ST(0)` forms of `DC`/`DE` swap the two of each subtract/divide pair.
+    let st0_op = [Add, Mul, Add, Add, Sub, SubR, Div, DivR][usize::from(digit)];
+    let sti_op = [Add, Mul, Add, Add, SubR, Sub, DivR, Div][usize::from(digit)];
+    match (opcode, digit) {
+        (0xd8, 2) => compare(index, false, 0),
+        (0xd8, 3) => compare(index, false, 1),
+        (0xd8, _) => arith(st0_op, St0Sti(index)),
+        (0xd9, 0) => form(X87Form::FldSt(index)),
+        (0xd9, 1) => form(X87Form::Fxch(index)),
+        (0xd9, 2) => (index == 0).then_some(Operation::X87 {
+            form: X87Form::Fnop,
+            memory: None,
+        }),
+        // The alias of FSTP ST(i).
+        (0xd9, 3) => form(X87Form::FstSt { index, pop: true }),
+        (0xd9, 4) => match modrm {
+            0xe0 => form(X87Form::Fchs),
+            0xe1 => form(X87Form::Fabs),
+            0xe4 => form(X87Form::Ftst),
+            0xe5 => form(X87Form::Fxam),
+            _ => None,
+        },
+        (0xd9, 5) => form(X87Form::Const(match index {
+            0 => Constant::One,
+            1 => Constant::Log2Ten,
+            2 => Constant::Log2E,
+            3 => Constant::Pi,
+            4 => Constant::Log10Two,
+            5 => Constant::LnTwo,
+            6 => Constant::Zero,
+            _ => return None,
+        })),
+        (0xd9, 6 | 7) => match modrm {
+            0xf0 => Some(Operation::F2xm1),
+            0xf1 => Some(Operation::Fyl2x),
+            0xf2 => Some(Operation::Fptan),
+            0xf3 => Some(Operation::Fpatan),
+            0xf4 => form(X87Form::Fxtract),
+            0xf5 => form(X87Form::Fprem1),
+            0xf6 => form(X87Form::Fdecstp),
+            0xf7 => form(X87Form::Fincstp),
+            0xf8 => form(X87Form::Fprem),
+            0xf9 => Some(Operation::Fyl2xp1),
+            0xfa => form(X87Form::Fsqrt),
+            0xfb => Some(Operation::Fsincos),
+            0xfc => form(X87Form::Frndint),
+            0xfd => form(X87Form::Fscale),
+            0xfe => Some(Operation::Fsin),
+            _ => Some(Operation::Fcos),
+        },
+        (0xda, 0..=3) => x87_fcmovb(opcode, modrm)
+            .or_else(|| x87_fcmove(opcode, modrm))
+            .or_else(|| x87_fcmovbe(opcode, modrm))
+            .or_else(|| x87_fcmovu(opcode, modrm)),
+        (0xda, 5) if modrm == 0xe9 => compare(1, true, 2),
+        (0xdb, 0..=3) => x87_fcmovnb(opcode, modrm)
+            .or_else(|| x87_fcmovne(opcode, modrm))
+            .or_else(|| x87_fcmovnbe(opcode, modrm))
+            .or_else(|| x87_fcmovnu(opcode, modrm)),
+        (0xdb, 4) => match modrm {
+            0xe0 | 0xe1 | 0xe4 => form(X87Form::Fnop387),
+            0xe2 => form(X87Form::Fnclex),
+            0xe3 => form(X87Form::Fninit),
+            _ => None,
+        },
+        (0xdb, 5) => form(X87Form::Fcomi {
+            index,
+            unordered: true,
+            pop: false,
+        }),
+        (0xdb, 6) => form(X87Form::Fcomi {
+            index,
+            unordered: false,
+            pop: false,
+        }),
+        (0xdc, 2) => compare(index, false, 0),
+        (0xdc, 3) => compare(index, false, 1),
+        (0xdc, _) => arith(sti_op, StiSt0 { index, pop: false }),
+        (0xdd, 0) => form(X87Form::Ffree(index)),
+        (0xdd, 1) => form(X87Form::Fxch(index)),
+        (0xdd, 2) => form(X87Form::FstSt { index, pop: false }),
+        (0xdd, 3) => form(X87Form::FstSt { index, pop: true }),
+        (0xdd, 4) => compare(index, true, 0),
+        (0xdd, 5) => compare(index, true, 1),
+        (0xde, 2) => compare(index, false, 1),
+        (0xde, 3) => (modrm == 0xd9)
+            .then_some(())
+            .and_then(|()| compare(1, false, 2)),
+        (0xde, _) => arith(sti_op, StiSt0 { index, pop: true }),
+        (0xdf, 0) => form(X87Form::Ffreep(index)),
+        (0xdf, 1) => form(X87Form::Fxch(index)),
+        (0xdf, 2 | 3) => form(X87Form::FstSt { index, pop: true }),
+        (0xdf, 4) => (modrm == 0xe0).then_some(Operation::X87 {
+            form: X87Form::FnstswAx,
+            memory: None,
+        }),
+        (0xdf, 5) => form(X87Form::Fcomi {
+            index,
+            unordered: true,
+            pop: true,
+        }),
+        (0xdf, 6) => form(X87Form::Fcomi {
+            index,
+            unordered: false,
+            pop: true,
+        }),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -4284,7 +4742,11 @@ impl Instruction {
             Operation::Fcomi { .. }
             | Operation::Fcomip { .. }
             | Operation::Fucomi { .. }
-            | Operation::Fucomip { .. } => FlagEffects {
+            | Operation::Fucomip { .. }
+            | Operation::X87 {
+                form: X87Form::Fcomi { .. },
+                ..
+            } => FlagEffects {
                 defined: 0x8d5,
                 undefined: 0,
             },
@@ -13605,6 +14067,175 @@ impl<M: GuestMemory> Fetch<'_, M> {
         }))
     }
 
+    /// Phase 2b: every x87 encoding of `D8`..`DF` that the narrow profile decoder and the earlier
+    /// fallbacks (FISTTP, FILD m32int/FNSAVE) leave: all register forms with their aliases
+    /// ([`x87_register_operation`]) and all memory forms with any ModR/M operand
+    /// ([`Operation::X87`], and [`Operation::X87Image`] for FBLD/FBSTP/FNSTENV/FLDENV/FRSTOR). LOCK
+    /// is #UD (SDM Vol. 2A, each x87 instruction: "If the LOCK prefix is used"). Refused
+    /// (`Ok(None)`): `66`, `F2`, `F3` (their effect on x87 opcodes is not asserted; `66` selects the
+    /// 16-bit image of the environment forms), every segment override (the segment fallback of
+    /// [`decode_general`] and the compatibility-mode wrapper take it off the byte stream and apply it
+    /// to the operand), REX.W, the undefined and the FISTTP/FILD m32int/FNSAVE encodings (decoded
+    /// before this decoder), and the `8087` NOPs (`DB E0/E1/E4`).
+    fn decode_x87_general(&mut self) -> Result<Option<Instruction>, DecodeError> {
+        let Some((prefixes, locked, first)) = self.scan_slice_c_prefixes()? else {
+            return Ok(None);
+        };
+        if !(0xd8..=0xdf).contains(&first)
+            || prefixes.operand_override
+            || prefixes.group1.is_some()
+            || prefixes.segment.is_some()
+            || prefixes.rex.is_some_and(|rex| rex & 8 != 0)
+        {
+            return Ok(None);
+        }
+        let opcode = Opcode {
+            map: OpcodeMap::Primary,
+            byte: first,
+        };
+        let modrm = self.byte()?;
+        let digit = (modrm >> 3) & 7;
+        let (operation, address_size) = if modrm >> 6 == 3 {
+            let Some(operation) = x87_register_operation(first, modrm) else {
+                return Ok(None);
+            };
+            (operation, OperandSize::Qword)
+        } else {
+            use X87ArithOp::{Add, Div, DivR, Mul, Sub, SubR};
+            use X87ArithOperand::{MemF32, MemF64, MemI16, MemI32};
+            let float = |size, pop| X87Form::FstMem { size, pop };
+            let int = |size, pop| X87Form::Fist { size, pop };
+            let (form, image, size) = match (first, digit) {
+                (0xd8 | 0xda | 0xdc | 0xde, 2 | 3) => {
+                    let (operand, size) = match first {
+                        0xd8 => (X87CompareOperand::MemF32, OperandSize::Dword),
+                        0xda => (X87CompareOperand::MemI32, OperandSize::Dword),
+                        0xdc => (X87CompareOperand::MemF64, OperandSize::Qword),
+                        _ => (X87CompareOperand::MemI16, OperandSize::Word),
+                    };
+                    let form = X87Form::Compare {
+                        operand,
+                        unordered: false,
+                        pops: u8::from(digit == 3),
+                    };
+                    (Some(form), None, size)
+                }
+                (0xd8 | 0xda | 0xdc | 0xde, _) => {
+                    let (operand, size) = match first {
+                        0xd8 => (MemF32, OperandSize::Dword),
+                        0xda => (MemI32, OperandSize::Dword),
+                        0xdc => (MemF64, OperandSize::Qword),
+                        _ => (MemI16, OperandSize::Word),
+                    };
+                    let op = [Add, Mul, Add, Add, Sub, SubR, Div, DivR][usize::from(digit)];
+                    (Some(X87Form::Arith { op, operand }), None, size)
+                }
+                (0xd9, 0) => (
+                    Some(X87Form::FldMem(X87FloatSize::F32)),
+                    None,
+                    OperandSize::Dword,
+                ),
+                (0xd9, 2) => (
+                    Some(float(X87FloatSize::F32, false)),
+                    None,
+                    OperandSize::Dword,
+                ),
+                (0xd9, 3) => (
+                    Some(float(X87FloatSize::F32, true)),
+                    None,
+                    OperandSize::Dword,
+                ),
+                (0xd9, 4) => (None, Some(X87ImageKind::Fldenv), OperandSize::Dword),
+                (0xd9, 5) => (Some(X87Form::Fldcw), None, OperandSize::Word),
+                (0xd9, 6) => (None, Some(X87ImageKind::Fnstenv), OperandSize::Dword),
+                (0xd9, 7) => (Some(X87Form::Fnstcw), None, OperandSize::Word),
+                (0xdb, 0) => (
+                    Some(X87Form::Fild(X87IntSize::I32)),
+                    None,
+                    OperandSize::Dword,
+                ),
+                (0xdb, 2) => (Some(int(X87IntSize::I32, false)), None, OperandSize::Dword),
+                (0xdb, 3) => (Some(int(X87IntSize::I32, true)), None, OperandSize::Dword),
+                (0xdb, 5) => (
+                    Some(X87Form::FldMem(X87FloatSize::F80)),
+                    None,
+                    OperandSize::Qword,
+                ),
+                (0xdb, 7) => (
+                    Some(float(X87FloatSize::F80, true)),
+                    None,
+                    OperandSize::Qword,
+                ),
+                (0xdd, 0) => (
+                    Some(X87Form::FldMem(X87FloatSize::F64)),
+                    None,
+                    OperandSize::Qword,
+                ),
+                (0xdd, 2) => (
+                    Some(float(X87FloatSize::F64, false)),
+                    None,
+                    OperandSize::Qword,
+                ),
+                (0xdd, 3) => (
+                    Some(float(X87FloatSize::F64, true)),
+                    None,
+                    OperandSize::Qword,
+                ),
+                (0xdd, 4) => (None, Some(X87ImageKind::Frstor), OperandSize::Qword),
+                (0xdd, 6) => (None, Some(X87ImageKind::Fnsave), OperandSize::Qword),
+                (0xdd, 7) => (Some(X87Form::FnstswMem), None, OperandSize::Word),
+                (0xdf, 0) => (
+                    Some(X87Form::Fild(X87IntSize::I16)),
+                    None,
+                    OperandSize::Word,
+                ),
+                (0xdf, 2) => (Some(int(X87IntSize::I16, false)), None, OperandSize::Word),
+                (0xdf, 3) => (Some(int(X87IntSize::I16, true)), None, OperandSize::Word),
+                (0xdf, 4) => (None, Some(X87ImageKind::Fbld), OperandSize::Qword),
+                (0xdf, 5) => (
+                    Some(X87Form::Fild(X87IntSize::I64)),
+                    None,
+                    OperandSize::Qword,
+                ),
+                (0xdf, 6) => (None, Some(X87ImageKind::Fbstp), OperandSize::Qword),
+                (0xdf, 7) => (Some(int(X87IntSize::I64, true)), None, OperandSize::Qword),
+                _ => return Ok(None),
+            };
+            if locked {
+                return Err(DecodeError::Invalid {
+                    opcode,
+                    length: self.length,
+                });
+            }
+            let Operand::Memory(memory) = self.rm_operand(modrm, prefixes, size)? else {
+                return Ok(None);
+            };
+            let operation = match (form, image) {
+                (Some(form), _) => Operation::X87 {
+                    form,
+                    memory: Some(memory),
+                },
+                (None, Some(kind)) => Operation::X87Image { kind, memory },
+                (None, None) => return Ok(None),
+            };
+            (operation, memory.address_size)
+        };
+        if locked {
+            return Err(DecodeError::Invalid {
+                opcode,
+                length: self.length,
+            });
+        }
+        Ok(Some(Instruction {
+            length: self.length,
+            opcode,
+            prefixes,
+            operand_size: OperandSize::Qword,
+            address_size,
+            operation,
+        }))
+    }
+
     /// S7-32 (ISA batch W4): x87 `DB /0` FILD m32int and `DD /6` FNSAVE m108byte with any ModR/M
     /// memory operand, tried by [`decode`] after the profile decoder (which owns the exact `[RAX]`
     /// forms) and `decode_fisttp` refused `DB`/`DD`. LOCK is #UD (SDM Vol. 2A FILD, FSAVE/FNSAVE:
@@ -15487,7 +16118,7 @@ fn segment_override_candidate(opcode: Opcode) -> bool {
         OpcodeMap::Primary => matches!(
             opcode.byte,
             0x00..=0x3f | 0x63 | 0x69 | 0x6b | 0x80..=0x8f | 0xa0..=0xa3 | 0xc0 | 0xc1 | 0xc6 | 0xc7
-                | 0xd0..=0xd3 | 0xf6 | 0xf7 | 0xfe | 0xff
+                | 0xd0..=0xd3 | 0xd8..=0xdf | 0xf6 | 0xf7 | 0xfe | 0xff
         ),
         OpcodeMap::Escape0f => matches!(
             opcode.byte,
@@ -15586,7 +16217,35 @@ fn decode_segment_override(
         memory,
         at: rip.wrapping_add(offset),
     };
-    match decode_uncached(&mut view, rip, context) {
+    let mut decoded = decode_uncached(&mut view, rip, context);
+    // Phase 2b: the profile decoder answers an x87 `[RAX]` form with its narrow operation, which carries no
+    // segment; the general x87 decoders take the operand from the ModR/M byte and can.
+    if let Ok(instruction) = &decoded
+        && instruction.opcode.map == OpcodeMap::Primary
+        && (0xd8..=0xdf).contains(&instruction.opcode.byte)
+        && instruction.operation.is_narrow_profile_form()
+    {
+        let mut fetch = Fetch {
+            memory: &mut view,
+            start: rip,
+            length: 0,
+            context,
+        };
+        let general = match fetch.decode_s7_32_x87() {
+            Ok(None) => Fetch {
+                memory: &mut view,
+                start: rip,
+                length: 0,
+                context,
+            }
+            .decode_x87_general(),
+            other => other,
+        };
+        if let Ok(Some(general)) = general {
+            decoded = Ok(general);
+        }
+    }
+    match decoded {
         Ok(mut instruction) => {
             // Only forms with a memory operand (and LEA/NOP, which have an address but no access)
             // take the override: a prefix on a register-only form stays the profile decoder's.
@@ -16144,6 +16803,14 @@ impl Operation {
             }
             Self::FnsaveMemory { destination, .. } => {
                 visit(*destination);
+            }
+            Self::X87 { memory, .. } => {
+                if let Some(memory) = memory {
+                    visit(*memory);
+                }
+            }
+            Self::X87Image { memory, .. } => {
+                visit(*memory);
             }
             Self::PushMemory { source, .. } => {
                 visit(*source);
@@ -16744,6 +17411,26 @@ impl Operation {
             | Operation::Fxrstor64RbxDisp8(area)
             | Operation::Fxrstor64RipRelative(area)
             | Operation::Fxrstor64Rdi(area) => visit(area),
+            // Phase 2b: the x87 memory forms of the FP member, which adds the segment through
+            // `access_range_address_48`.
+            // A register form takes no segment override (as in 64-bit mode and the profile decoder).
+            Operation::X87 {
+                memory: Some(memory),
+                ..
+            } => visit(memory),
+            Operation::X87 { memory: None, .. } => return false,
+            Operation::X87Image { memory, .. }
+            | Operation::FisttpMemory { memory }
+            | Operation::FnstswM16 {
+                destination: memory,
+            }
+            | Operation::FnstcwM16 {
+                destination: memory,
+            }
+            | Operation::FildM32Int { source: memory }
+            | Operation::FnsaveMemory {
+                destination: memory,
+            } => visit(memory),
             Operation::Lea { .. } | Operation::NopModrm => {}
             _ => return false,
         }
@@ -16969,17 +17656,35 @@ pub(crate) fn decode_general(
             fetch.decode_mmx_int()
         }
         (OpcodeMap::Escape0f, 0x12 | 0x16 | 0xf0) => fetch.decode_sse3_permute(),
-        (OpcodeMap::Primary, 0xdb | 0xdd | 0xdf) => match fetch.decode_fisttp() {
+        (OpcodeMap::Primary, 0xd8..=0xdf) => {
+            let first = if matches!(opcode.byte, 0xdb | 0xdd | 0xdf) {
+                fetch.decode_fisttp()
+            } else {
+                Ok(None)
+            };
             // S7-32 W4: FILD m32int and FNSAVE at any memory operand after FISTTP.
-            Ok(None) if opcode.byte != 0xdf => Fetch {
-                memory: &mut *fetch.memory,
-                start: rip,
-                length: 0,
-                context,
+            let second = match first {
+                Ok(None) if matches!(opcode.byte, 0xdb | 0xdd) => Fetch {
+                    memory: &mut *fetch.memory,
+                    start: rip,
+                    length: 0,
+                    context,
+                }
+                .decode_s7_32_x87(),
+                other => other,
+            };
+            // Phase 2b: every other x87 encoding.
+            match second {
+                Ok(None) => Fetch {
+                    memory: &mut *fetch.memory,
+                    start: rip,
+                    length: 0,
+                    context,
+                }
+                .decode_x87_general(),
+                other => other,
             }
-            .decode_s7_32_x87(),
-            other => other,
-        },
+        }
         // S2-33: EMMS.
         (OpcodeMap::Escape0f, 0x77) => fetch.decode_emms(),
         // S2-54 slice D: the integer SSSE3 forms.

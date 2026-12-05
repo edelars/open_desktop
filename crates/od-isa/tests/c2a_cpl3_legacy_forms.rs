@@ -196,6 +196,21 @@ fn unrle(text: &str) -> Vec<u16> {
         .collect()
 }
 
+/// Whether the opcode of an encoding, after its legacy prefixes and REX bytes, is `D8`..`DF`.
+fn x87_escape(bytes: &[u8]) -> bool {
+    let index = bytes
+        .iter()
+        .take_while(|byte| {
+            matches!(
+                **byte,
+                0x26 | 0x2e | 0x36 | 0x3e | 0x40
+                    ..=0x4f | 0x64 | 0x65 | 0x66 | 0x67 | 0xf0 | 0xf2 | 0xf3
+            )
+        })
+        .count();
+    matches!(bytes.get(index), Some(0xd8..=0xdf))
+}
+
 /// The sweep of C1-0 by group, the encodings of a group in byte order.
 fn sweep_groups() -> BTreeMap<String, Vec<Vec<u8>>> {
     let mut groups: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
@@ -210,6 +225,15 @@ fn sweep_groups() -> BTreeMap<String, Vec<Vec<u8>>> {
         ) {
             continue;
         }
+        // Phase 2b: the x87 escapes (`D8`..`DF` after the prefixes and REX bytes) run in the set at
+        // CPL3 through the general x87 decoder and `step_cpl0_x87`. The golden of the old paths describes
+        // none of them (the narrow forms ran only for the member forms), so they are recorded in groups of
+        // their own, `X87 <group>`, on the tree of phase 2b; every other group is as recorded on C1.
+        let group = if x87_escape(&bytes) {
+            format!("X87 {group}")
+        } else {
+            group
+        };
         groups.entry(group).or_default().push(bytes);
     }
     groups
@@ -460,6 +484,35 @@ fn write_legacy_golden() {
         sweep.push_str(&format!("{group}|{value:016x}|{}\n", rle(masks)));
     }
     std::fs::write(SWEEP_GOLDEN_FILE, sweep).unwrap();
+}
+
+/// Phase 2b: the lines of the `X87 <group>` groups of the sweep golden, recorded on the tree of phase 2b
+/// (`OD_C2A_X87_OUT=<file>`): the same fold and masks as `write_legacy_golden` writes for the other groups.
+#[test]
+#[ignore = "generator: OD_C2A_X87_OUT=<file> writes the lines of the X87 groups of c2a_cpl3_legacy_sweep_golden.txt"]
+fn write_x87_sweep_golden_lines() {
+    let Ok(path) = std::env::var("OD_C2A_X87_OUT") else {
+        return;
+    };
+    let groups: Vec<(String, Vec<Vec<u8>>)> = sweep_groups()
+        .into_iter()
+        .filter(|(group, _)| group.starts_with("X87 "))
+        .collect();
+    let rows = parallel_map_with(
+        &groups,
+        || (),
+        |_, (group, members)| {
+            let mut hash = FNV_OFFSET;
+            let mut masks = Vec::new();
+            for bytes in members {
+                let digests = twelve(bytes);
+                hash = fnv1a(hash, &fold(&digests).to_le_bytes());
+                masks.push(mask(&digests));
+            }
+            format!("{group}|{hash:016x}|{}\n", rle(&masks))
+        },
+    );
+    std::fs::write(path, rows.concat()).unwrap();
 }
 
 /// The fold of an encoding on the new code over the inputs the old entry recorded (`recorded`), with

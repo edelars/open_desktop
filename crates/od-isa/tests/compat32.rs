@@ -1245,7 +1245,7 @@ fn a_refusal_reads_no_byte_beyond_the_one_that_decides_it() {
         &[0x2e, 0x50],       // PUSH with a segment prefix
         &[0xff, 0x1d],       // far CALL m16:32: the ModR/M byte decides
         &[0x8f, 0x08],       // POP /1 is invalid
-        &[0xd9, 0x20],       // FLDENV: the 32-bit image differs
+        &[0x66, 0xd9, 0x20], // FLDENV with `66`: the 16-bit image
         &[0x2e, 0xff, 0xe0], // CS override on a register JMP
         &[0x2e, 0xff, 0x25], // CS override on a memory JMP: before the displacement
         &[0x2e, 0xff, 0x35], // CS override on a memory PUSH

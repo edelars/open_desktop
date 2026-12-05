@@ -248,9 +248,13 @@ fn piecewise_operand(bytes: &[u8]) -> bool {
         "Frstor",
         "Fstenv",
         "Fsave",
+        // Phase 2b: FBLD/FBSTP/FNSTENV/FLDENV/FRSTOR at any operand.
+        "X87Image",
     ]
     .iter()
     .any(|prefix| name.starts_with(prefix))
+        // Phase 2b: FLD/FSTP m80 of the general form (`X87 { form: FldMem(F80) .. }`, 10 bytes in one piece).
+        || (name.starts_with("X87 {") && name.contains("F80"))
 }
 
 /// Review B1: an #AC is justified only when the same form with AC = 0 makes an explicit or stack

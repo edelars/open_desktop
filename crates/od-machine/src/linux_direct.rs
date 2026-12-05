@@ -16433,10 +16433,24 @@ mod tests {
         engine: Option<&mut crate::turbo::TurboEngine>,
         compat_opt_in: bool,
     ) -> PagedCpl0SetReport {
+        run_machine_fp(boot, state, budget, engine, compat_opt_in, None)
+    }
+
+    /// [`run_machine_with`] with the FP member of the set on `fp` (the Windows CPUID profile, which declares
+    /// FPU and FXSR) when one is given.
+    fn run_machine_fp(
+        boot: &mut LinuxDirectBoot,
+        state: &mut LongModeState,
+        budget: u64,
+        engine: Option<&mut crate::turbo::TurboEngine>,
+        compat_opt_in: bool,
+        fp: Option<&std::cell::RefCell<od_isa::GuestFpState>>,
+    ) -> PagedCpl0SetReport {
         let (cr3, efer) = (boot.board.cr3(), boot.board.efer());
         state.cr3 = Some(cr3);
         let cli = CliProfile::NonPviLong64V1;
         let efer_cell = Cell::new(efer);
+        let cpuid = od_isa::cpuid::CpuidProfile::OdX8664V2Windows;
         let set = minimal_set(&cli)
             .with_user_mode()
             .with_msr_efer_write(&efer_cell);
@@ -16444,6 +16458,10 @@ mod tests {
             set.with_iretq_compatibility32()
         } else {
             set
+        };
+        let set = match fp {
+            Some(fp) => set.with_cpuid(&cpuid).with_fp_state(fp),
+            None => set,
         };
         match engine {
             None => run_cpl0_set_paged_2m_ram_observed(
@@ -16856,6 +16874,425 @@ mod tests {
                     engine.compatibility32_enabled,
                     "{label}"
                 );
+            }
+        }
+    }
+
+    /// Phase 2b: 32-bit code with x87 arithmetic (the Windows `fld1; push esi; fstp dword [ebp-4]; mov eax, [ebp-4]`
+    /// sequence and a double multiplication through memory) runs in the FP member of the set on every path of the
+    /// machine: the general step, the Turbo engine without the Compat32 opt-in and with it (a block ends before
+    /// an x87 instruction: `Operation::X87` is not planned).
+    #[test]
+    fn a_compat32_program_with_x87_arithmetic_runs_on_every_path() {
+        const DATA_AT: u64 = ENTRY + 0x2000;
+        for (mut engine, label) in machine_variants() {
+            let mut boot = user_mode_machine_board(UserMode::Compat32, 14);
+            write_phys(&mut boot, DATA_AT, &1.5f64.to_le_bytes());
+            write_phys(&mut boot, DATA_AT + 8, &2.0f64.to_le_bytes());
+            write_phys(&mut boot, DATA_AT + 16, &[0xaa; 8]);
+            let address = |offset: u64| ((DATA_AT + offset) as u32).to_le_bytes();
+            // fld1; push esi; fstp dword [ebp-4]; mov eax, [ebp-4];
+            // fld qword [A]; fmul qword [A+8]; fstp qword [A+16]; mov ebx, [A+20]; (0F 05: refused)
+            let mut code = vec![0xd9, 0xe8, 0x56, 0xd9, 0x5d, 0xfc, 0x8b, 0x45, 0xfc];
+            code.extend_from_slice(&[0xdd, 0x05]);
+            code.extend_from_slice(&address(0));
+            code.extend_from_slice(&[0xdc, 0x0d]);
+            code.extend_from_slice(&address(8));
+            code.extend_from_slice(&[0xdd, 0x1d]);
+            code.extend_from_slice(&address(16));
+            code.extend_from_slice(&[0x8b, 0x1d]);
+            code.extend_from_slice(&address(20));
+            code.extend_from_slice(&[0x0f, 0x05]);
+            write_phys(&mut boot, USER_CODE_AT, &code);
+            let mut state = boot.board.state().clone();
+            state.gpr[Register::Rbp as usize] = DATA_AT + 0x100;
+            let fp = std::cell::RefCell::new(od_isa::GuestFpState::initial());
+            fp.borrow_mut().x87.control_word = 0x027f;
+            let report = run_machine_fp(
+                &mut boot,
+                &mut state,
+                40,
+                engine.as_deref_mut(),
+                true,
+                Some(&fp),
+            );
+            assert_eq!(
+                report.exit,
+                PagedCpl0SetExit::Run(RunExit::Unsupported { opcode: 0x05 }),
+                "{label}: {report:?}"
+            );
+            assert_eq!(report.instructions_executed, 8, "{label}");
+            assert_eq!(
+                state.gpr[Register::Rax as usize],
+                0x3f80_0000,
+                "{label}: the float of the FSTP"
+            );
+            assert_eq!(
+                state.gpr[Register::Rbx as usize],
+                0x4008_0000,
+                "{label}: the high dword of 3.0"
+            );
+            assert_eq!(
+                read_qword(&mut boot, DATA_AT + 16),
+                3.0f64.to_bits(),
+                "{label}"
+            );
+            let x87 = fp.borrow().x87.clone();
+            assert_eq!(x87.tag_word, 0xffff, "{label}: the stack is empty");
+            assert_eq!(x87.control_word, 0x027f, "{label}");
+            // FIP/FCS of the last data instruction (the FSTP at the 7th place), FCS = 0x23.
+            assert_eq!(x87.instruction_selector, Some(0x23), "{label}");
+            assert_eq!(x87.data_pointer, DATA_AT + 16, "{label}");
+        }
+    }
+
+    /// Phase 2b: a `#PF` on the operand write of `fstp qword [m]` (page absent) reaches the kernel handler with
+    /// the EIP of the FSTP; the register is still on the x87 stack, so the retry after `IRETQ` stores it and pops.
+    #[test]
+    fn a_compat32_x87_store_page_fault_reaches_the_kernel_handler_and_the_retry_stores_and_pops() {
+        const TARGET: u64 = 0x0080_0000;
+        for (mut engine, label) in machine_variants() {
+            let mut boot = user_mode_machine_board(UserMode::Compat32, 14);
+            let target_pde = boot.board.cr3() + 2 * 0x1000 + (TARGET / (2 * MIB)) * 8;
+            let mut handler = vec![0x48, 0xc7, 0xc2];
+            handler.extend_from_slice(&(target_pde as u32).to_le_bytes());
+            handler.extend_from_slice(&[0x48, 0xc7, 0xc6]);
+            handler.extend_from_slice(&(TARGET as u32 | 0x87).to_le_bytes());
+            handler.extend_from_slice(&[0x48, 0x89, 0x32, 0x48, 0x83, 0xc4, 8, 0x48, 0xcf]);
+            write_phys(&mut boot, USER_HANDLER_AT, &handler);
+            write_phys(&mut boot, target_pde, &0u64.to_le_bytes());
+            write_phys(&mut boot, TARGET, &[0xaa; 8]);
+            // fld1; fstp qword [TARGET]; mov ebx, [TARGET+4]; (0F 05: refused)
+            let mut code = vec![0xd9, 0xe8, 0xdd, 0x1d];
+            code.extend_from_slice(&(TARGET as u32).to_le_bytes());
+            code.extend_from_slice(&[0x8b, 0x1d]);
+            code.extend_from_slice(&((TARGET + 4) as u32).to_le_bytes());
+            code.extend_from_slice(&[0x0f, 0x05]);
+            write_phys(&mut boot, USER_CODE_AT, &code);
+            let mut state = boot.board.state().clone();
+            let rsp = state.gpr[Register::Rsp as usize];
+            let fp = std::cell::RefCell::new(od_isa::GuestFpState::initial());
+            fp.borrow_mut().x87.control_word = 0x027f;
+            let report = run_machine_fp(
+                &mut boot,
+                &mut state,
+                40,
+                engine.as_deref_mut(),
+                true,
+                Some(&fp),
+            );
+            assert_eq!(
+                report.exit,
+                PagedCpl0SetExit::Run(RunExit::Unsupported { opcode: 0x05 }),
+                "{label}: {report:?}"
+            );
+            assert_eq!(report.delivered_page_faults, 1, "{label}");
+            let frame: Vec<u64> = (0..6)
+                .map(|index| read_qword(&mut boot, KERNEL_FRAME_TOP - 48 + 8 * index))
+                .collect();
+            assert_eq!(frame[0], 0x6, "{label}: a user write to a non-present page");
+            assert_eq!(frame[1], USER_CODE_AT + 2, "{label}: the EIP of the FSTP");
+            assert_eq!(frame[2], 0x23, "{label}");
+            assert_eq!(frame[4], rsp, "{label}");
+            assert_eq!(state.cr2, Some(TARGET), "{label}");
+            assert_eq!(state.cs_selector, Some(0x23), "{label}");
+            assert_eq!(
+                read_qword(&mut boot, TARGET),
+                1.0f64.to_bits(),
+                "{label}: the retry stored 1.0"
+            );
+            assert_eq!(state.gpr[Register::Rbx as usize], 0x3ff0_0000, "{label}");
+            assert_eq!(
+                fp.borrow().x87.tag_word,
+                0xffff,
+                "{label}: the FSTP popped once"
+            );
+        }
+    }
+
+    /// Phase 2b (review A1): the x87 operands of 10, 28 and 108 bytes (`fld`/`fstp tbyte`, `fnstenv`/`fldenv`,
+    /// `fnsave`/`frstor`, `fbld`/`fbstp`) reach the machine in naturally aligned pieces of at most 8 bytes: its
+    /// paged adapter refuses every other width of data access. Each operand straddles a 4 KiB boundary
+    /// (the offsets are 4 bytes below it), on every path of the machine.
+    #[test]
+    fn a_compat32_program_with_wide_x87_operands_runs_on_every_path() {
+        // The 4-byte-aligned operand `k` starts four bytes below the 4 KiB boundary `0x0100_3000 + 0x1000 * k`.
+        let at = |k: u64| 0x0100_3000 + 0x1000 * k - 4;
+        let three = [0, 0, 0, 0, 0, 0, 0, 0xc0, 0x00, 0x40]; // 3.0 in the 80-bit format
+        let bcd = [0x21, 0x43, 0x65, 0x87, 0x09, 0, 0, 0, 0, 0]; // 987654321
+        for (mut engine, label) in machine_variants() {
+            let mut boot = user_mode_machine_board(UserMode::Compat32, 14);
+            write_phys(&mut boot, at(0), &three);
+            write_phys(&mut boot, at(4), &bcd);
+            for k in [1, 2, 3, 5, 6] {
+                write_phys(&mut boot, at(k), &[0xaa; 112]);
+            }
+            let mut code = Vec::new();
+            // (escape, ModRM of the absolute [disp32] form, operand): fld tbyte [0]; fstp tbyte [1]; fnstenv [2];
+            // fldenv [2]; fld tbyte [0]; fnsave [3]; frstor [3]; fbstp [5]; fbld [4]; fbstp [6].
+            for (opcode, modrm, k) in [
+                (0xdb, 0x2d, 0),
+                (0xdb, 0x3d, 1),
+                (0xd9, 0x35, 2),
+                (0xd9, 0x25, 2),
+                (0xdb, 0x2d, 0),
+                (0xdd, 0x35, 3),
+                (0xdd, 0x25, 3),
+                (0xdf, 0x35, 5),
+                (0xdf, 0x25, 4),
+                (0xdf, 0x35, 6),
+            ] {
+                code.extend_from_slice(&[opcode, modrm]);
+                code.extend_from_slice(&(at(k) as u32).to_le_bytes());
+            }
+            code.extend_from_slice(&[0x0f, 0x05]);
+            write_phys(&mut boot, USER_CODE_AT, &code);
+            let mut state = boot.board.state().clone();
+            let fp = std::cell::RefCell::new(od_isa::GuestFpState::initial());
+            fp.borrow_mut().x87.control_word = 0x027f;
+            let report = run_machine_fp(
+                &mut boot,
+                &mut state,
+                40,
+                engine.as_deref_mut(),
+                true,
+                Some(&fp),
+            );
+            assert_eq!(
+                report.exit,
+                PagedCpl0SetExit::Run(RunExit::Unsupported { opcode: 0x05 }),
+                "{label}: {report:?}"
+            );
+            assert_eq!(report.instructions_executed, 10, "{label}");
+            assert_eq!(
+                read_bytes(&mut boot, at(1), 10),
+                three,
+                "{label}: fstp tbyte"
+            );
+            let env = read_bytes(&mut boot, at(2), 28);
+            assert_eq!(
+                &env[..2],
+                &[0x7f, 0x02],
+                "{label}: FNSTENV, the control word"
+            );
+            assert_eq!(&env[8..10], &[0xff, 0xff], "{label}: FNSTENV, the tag word");
+            let image = read_bytes(&mut boot, at(3), 108);
+            assert_eq!(
+                &image[..2],
+                &[0x7f, 0x02],
+                "{label}: FNSAVE, the control word"
+            );
+            assert_eq!(&image[28..38], &three, "{label}: FNSAVE, ST(0) = 3.0");
+            assert_eq!(
+                read_bytes(&mut boot, at(5), 10),
+                [3, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                "{label}: FBSTP of 3.0"
+            );
+            assert_eq!(
+                read_bytes(&mut boot, at(6), 10),
+                bcd,
+                "{label}: FBLD, FBSTP"
+            );
+            let x87 = fp.borrow().x87.clone();
+            assert_eq!(x87.tag_word, 0xffff, "{label}: the stack is empty");
+            assert_eq!(x87.control_word, 0x027f, "{label}");
+        }
+    }
+
+    /// Phase 2b (review A1): a wide x87 operand across the boundary of two 2 MiB pages whose second page is
+    /// absent: the fault is the `#PF` of the second page (CR2 = its first byte), the kernel handler maps it,
+    /// and the retry after `IRETQ` gives the result of an operand inside one page; the first piece may be
+    /// written before the fault (executed again the instruction stores the same bytes).
+    #[test]
+    fn a_wide_compat32_x87_operand_faults_on_the_second_page_and_the_retry_completes() {
+        const TARGET: u64 = 0x0080_0000;
+        const OPERAND: u64 = TARGET - 4;
+        let one = [0, 0, 0, 0, 0, 0, 0, 0x80, 0xff, 0x3f]; // 1.0 in the 80-bit format
+        let mut env = vec![0u8; 28];
+        env[..2].copy_from_slice(&0x037fu16.to_le_bytes());
+        env[8..10].copy_from_slice(&0xffffu16.to_le_bytes());
+        let mut saved = env.clone();
+        saved.resize(108, 0);
+        let bcd12 = [0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        type Check = fn(&mut LinuxDirectBoot, &std::cell::RefCell<od_isa::GuestFpState>, &str);
+        // (name, instructions before it, the instruction, the bytes at the operand, a write, the check)
+        let forms: Vec<(&str, Vec<u8>, [u8; 2], Vec<u8>, bool, Check)> = vec![
+            (
+                "fld tbyte",
+                vec![],
+                [0xdb, 0x2d],
+                one.to_vec(),
+                false,
+                |_, fp, label| {
+                    let x87 = fp.borrow().x87.clone();
+                    assert_eq!(
+                        x87.registers[7],
+                        [0, 0, 0, 0, 0, 0, 0, 0x80, 0xff, 0x3f],
+                        "{label}"
+                    );
+                },
+            ),
+            (
+                "fstp tbyte",
+                vec![0xd9, 0xe8],
+                [0xdb, 0x3d],
+                vec![],
+                true,
+                |boot, fp, label| {
+                    assert_eq!(
+                        read_bytes(boot, OPERAND, 10),
+                        [0, 0, 0, 0, 0, 0, 0, 0x80, 0xff, 0x3f],
+                        "{label}"
+                    );
+                    assert_eq!(fp.borrow().x87.tag_word, 0xffff, "{label}: popped once");
+                },
+            ),
+            (
+                "fnstenv",
+                vec![0xd9, 0xe8],
+                [0xd9, 0x35],
+                vec![],
+                true,
+                |boot, _, label| {
+                    let env = read_bytes(boot, OPERAND, 28);
+                    assert_eq!(&env[..2], &[0x7f, 0x02], "{label}: FCW");
+                    assert_eq!(&env[4..6], &[0x00, 0x38], "{label}: FSW, TOP = 7");
+                    assert_eq!(&env[8..10], &[0xff, 0x3f], "{label}: tag word");
+                },
+            ),
+            (
+                "fldenv",
+                vec![],
+                [0xd9, 0x25],
+                env.clone(),
+                false,
+                |_, fp, label| {
+                    assert_eq!(fp.borrow().x87.control_word, 0x037f, "{label}");
+                },
+            ),
+            (
+                "fnsave",
+                vec![0xd9, 0xe8],
+                [0xdd, 0x35],
+                vec![],
+                true,
+                |boot, fp, label| {
+                    let image = read_bytes(boot, OPERAND, 108);
+                    assert_eq!(&image[..2], &[0x7f, 0x02], "{label}: FCW");
+                    assert_eq!(
+                        &image[28..38],
+                        &[0, 0, 0, 0, 0, 0, 0, 0x80, 0xff, 0x3f],
+                        "{label}: ST(0)"
+                    );
+                    assert_eq!(fp.borrow().x87.tag_word, 0xffff, "{label}: FNINIT");
+                    assert_eq!(fp.borrow().x87.control_word, 0x037f, "{label}: FNINIT");
+                },
+            ),
+            (
+                "frstor",
+                vec![],
+                [0xdd, 0x25],
+                saved.clone(),
+                false,
+                |_, fp, label| {
+                    assert_eq!(fp.borrow().x87.control_word, 0x037f, "{label}");
+                },
+            ),
+            (
+                "fbld",
+                vec![],
+                [0xdf, 0x25],
+                bcd12.to_vec(),
+                false,
+                |_, fp, label| {
+                    let x87 = fp.borrow().x87.clone();
+                    assert_eq!(
+                        x87.registers[7],
+                        [0, 0, 0, 0, 0, 0, 0, 0xc0, 0x02, 0x40],
+                        "{label}: 12.0"
+                    );
+                },
+            ),
+            (
+                "fbstp",
+                vec![0xd9, 0xe8],
+                [0xdf, 0x35],
+                vec![],
+                true,
+                |boot, fp, label| {
+                    assert_eq!(
+                        read_bytes(boot, OPERAND, 10),
+                        [1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                        "{label}"
+                    );
+                    assert_eq!(fp.borrow().x87.tag_word, 0xffff, "{label}: popped once");
+                },
+            ),
+        ];
+        for (mut engine, label) in machine_variants() {
+            for (name, before, escape, bytes, writes, check) in &forms {
+                let label = format!("{label}, {name}");
+                let mut boot = user_mode_machine_board(UserMode::Compat32, 14);
+                let target_pde = boot.board.cr3() + 2 * 0x1000 + (TARGET / (2 * MIB)) * 8;
+                let mut handler = vec![0x48, 0xc7, 0xc2];
+                handler.extend_from_slice(&(target_pde as u32).to_le_bytes());
+                handler.extend_from_slice(&[0x48, 0xc7, 0xc6]);
+                handler.extend_from_slice(&(TARGET as u32 | 0x87).to_le_bytes());
+                handler.extend_from_slice(&[0x48, 0x89, 0x32, 0x48, 0x83, 0xc4, 8, 0x48, 0xcf]);
+                write_phys(&mut boot, USER_HANDLER_AT, &handler);
+                write_phys(&mut boot, target_pde, &0u64.to_le_bytes());
+                // The page before TARGET is present for the user (the first piece of the operand).
+                write_phys(
+                    &mut boot,
+                    target_pde - 8,
+                    &((TARGET - 2 * MIB) | 0x87).to_le_bytes(),
+                );
+                write_phys(&mut boot, OPERAND - 0x1000, &[0xaa; 0x1000]);
+                write_phys(&mut boot, OPERAND, &[0xaa; 112]);
+                if !bytes.is_empty() {
+                    write_phys(&mut boot, OPERAND, bytes);
+                }
+                let mut code = before.clone();
+                code.extend_from_slice(escape);
+                code.extend_from_slice(&(OPERAND as u32).to_le_bytes());
+                code.extend_from_slice(&[0x0f, 0x05]);
+                write_phys(&mut boot, USER_CODE_AT, &code);
+                let mut state = boot.board.state().clone();
+                let fp = std::cell::RefCell::new(od_isa::GuestFpState::initial());
+                fp.borrow_mut().x87.control_word = 0x027f;
+                let report = run_machine_fp(
+                    &mut boot,
+                    &mut state,
+                    40,
+                    engine.as_deref_mut(),
+                    true,
+                    Some(&fp),
+                );
+                assert_eq!(
+                    report.exit,
+                    PagedCpl0SetExit::Run(RunExit::Unsupported { opcode: 0x05 }),
+                    "{label}: {report:?}"
+                );
+                assert_eq!(report.delivered_page_faults, 1, "{label}");
+                let frame: Vec<u64> = (0..6)
+                    .map(|index| read_qword(&mut boot, KERNEL_FRAME_TOP - 48 + 8 * index))
+                    .collect();
+                assert_eq!(
+                    frame[0],
+                    if *writes { 6 } else { 4 },
+                    "{label}: the error code"
+                );
+                assert_eq!(
+                    frame[1],
+                    USER_CODE_AT + before.len() as u64,
+                    "{label}: the EIP of the faulting instruction"
+                );
+                assert_eq!(
+                    state.cr2,
+                    Some(TARGET),
+                    "{label}: the first byte of the second page"
+                );
+                check(&mut boot, &fp, &label);
             }
         }
     }

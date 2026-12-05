@@ -239,16 +239,17 @@ fn image_of(x87: &X87State) -> Vec<u8> {
     bare(&FNSAVE, x87, &data).memory[..108].to_vec()
 }
 
-/// S7-32 W4: the stores of FNSAVE in the set, naturally aligned pieces of 8, 4, 2 and 1 bytes in ascending order
-/// (the paged adapter of the board stores only those widths); the bare run stores the image in one write.
-fn fnsave_pieces(address: u64) -> Vec<(u64, usize)> {
+/// S7-32 W4 and phase 2b: the accesses of the wide x87 forms in the set (FNSAVE, FNSTENV, FLDENV, FRSTOR, the
+/// 10-byte operands) are naturally aligned pieces of 8, 4, 2 and 1 bytes in ascending order (the paged adapter
+/// of the board takes only those widths); the bare run accesses the operand in one piece.
+fn pieces(address: u64, length: usize) -> Vec<(u64, usize)> {
     let mut pieces = Vec::new();
     let mut offset = 0;
-    while offset < 108 {
+    while offset < length {
         let at = address + offset as u64;
         let width = [8usize, 4, 2, 1]
             .into_iter()
-            .find(|&width| at % width as u64 == 0 && offset + width <= 108)
+            .find(|&width| at % width as u64 == 0 && offset + width <= length)
             .unwrap();
         pieces.push((at, width));
         offset += width;
@@ -256,9 +257,26 @@ fn fnsave_pieces(address: u64) -> Vec<(u64, usize)> {
     pieces
 }
 
-/// `observed` with the stores of `reference`, for comparing everything else with the bare run.
+fn fnsave_pieces(address: u64) -> Vec<(u64, usize)> {
+    pieces(address, 108)
+}
+
+/// Adjacent accesses merged into one (the pieces of an operand against the bare run's single access).
+fn coalesce(accesses: &[(u64, usize)]) -> Vec<(u64, usize)> {
+    let mut merged: Vec<(u64, usize)> = Vec::new();
+    for &(address, length) in accesses {
+        match merged.last_mut() {
+            Some((start, total)) if *start + *total as u64 == address => *total += length,
+            _ => merged.push((address, length)),
+        }
+    }
+    merged
+}
+
+/// `observed` with the accesses of `reference`, for comparing everything else with the bare run.
 fn with_writes_of(observed: &Observed, reference: &Observed) -> Observed {
     Observed {
+        reads: reference.reads.clone(),
         writes: reference.writes.clone(),
         ..observed.clone()
     }
@@ -296,7 +314,7 @@ fn fnstenv_and_fnsave_in_the_set_give_the_image_of_the_bare_run() {
             let writes = if *name == "fnsave [rax]" {
                 fnsave_pieces(DATA)
             } else {
-                vec![(DATA, 28)]
+                pieces(DATA, 28)
             };
             assert_eq!(observed.writes, writes, "{name} {label}");
             assert_eq!(
@@ -336,8 +354,12 @@ fn frstor_in_the_set_loads_the_image_like_the_bare_run() {
                 reference.exit, "InstructionBudgetExhausted",
                 "{label} <- {index}"
             );
-            assert_eq!(observed, reference, "{label} <- {index}");
-            assert_eq!(observed.reads, vec![(DATA, 108)], "{label} <- {index}");
+            assert_eq!(
+                with_writes_of(&observed, &reference),
+                reference,
+                "{label} <- {index}"
+            );
+            assert_eq!(observed.reads, pieces(DATA, 108), "{label} <- {index}");
             assert!(observed.writes.is_empty(), "{label} <- {index}");
             // The selectors of the image are loaded as represented values.
             assert_eq!(
@@ -366,8 +388,12 @@ fn fldenv_in_the_set_equals_the_bare_run_over_the_whole_environment_set() {
                 reference.exit, "InstructionBudgetExhausted",
                 "{label} <- {index}"
             );
-            assert_eq!(observed, reference, "{label} <- {index}");
-            assert_eq!(observed.reads, vec![(DATA, 28)], "{label} <- {index}");
+            assert_eq!(
+                with_writes_of(&observed, &reference),
+                reference,
+                "{label} <- {index}"
+            );
+            assert_eq!(observed.reads, pieces(DATA, 28), "{label} <- {index}");
             assert!(observed.writes.is_empty(), "{label} <- {index}");
             assert_eq!(
                 before.sse, after.sse,
@@ -395,9 +421,13 @@ fn a_program_of_environment_forms_in_the_set_equals_the_bare_steps() {
         assert_eq!(with_writes_of(&observed, &reference), reference, "{label}");
         // S7-32 W4: FNSAVE in aligned pieces, FNSTENV in one write.
         let writes: Vec<(u64, usize)> =
-            [fnsave_pieces(DATA), vec![(DATA, 28)], fnsave_pieces(DATA)].concat();
+            [fnsave_pieces(DATA), pieces(DATA, 28), fnsave_pieces(DATA)].concat();
         assert_eq!(observed.writes, writes, "{label}");
-        assert_eq!(observed.reads.len(), 2, "{label}");
+        assert_eq!(
+            observed.reads,
+            [fnsave_pieces(DATA), fnsave_pieces(DATA)].concat(),
+            "{label}"
+        );
     }
 }
 
@@ -781,10 +811,19 @@ fn faults_and_refusals_of_the_environment_forms_in_the_set_equal_the_bare_run() 
         assert_eq!(observed.rflags, reference.rflags, "{name}: rflags");
         assert_eq!(observed.x87, reference.x87, "{name}");
         assert_eq!(observed.memory, reference.memory, "{name}");
-        assert_eq!(observed.reads, reference.reads, "{name}");
-        // S7-32 W4: FNSAVE in the set tries the first aligned piece of the image (refused by the page),
-        // the bare run the whole image in one write; nothing is written in either.
-        let writes = if *name == "fnsave #PF" {
+        // The wide forms in the set try the first aligned piece of the operand (refused by the page), the bare
+        // run the whole operand in one access; otherwise the pieces merge into the bare access.
+        let reads_ok = coalesce(&observed.reads) == reference.reads
+            || (observed.reads.len() == 1
+                && reference.reads.len() == 1
+                && observed.reads[0].0 == reference.reads[0].0
+                && observed.reads[0].1 < reference.reads[0].1);
+        assert!(
+            reads_ok,
+            "{name}: reads {:?} / bare {:?}",
+            observed.reads, reference.reads
+        );
+        let writes = if name.ends_with("#PF") && name.starts_with("fn") {
             vec![(DATA, 8)]
         } else {
             reference.writes.clone()
@@ -800,8 +839,9 @@ fn faults_and_refusals_of_the_environment_forms_in_the_set_equal_the_bare_run() 
 fn other_x87_forms_stay_refused_in_the_set_with_no_change() {
     for (name, code) in [
         ("fld dword [rax]", [0xd9u8, 0x00]),
-        ("fldcw [rax]", [0xd9, 0x28]),
-        ("fnstcw [rax]", [0xd9, 0x38]),
+        // Phase 2b: `fldcw [rax]` and `fnstcw [rax]` run in the set (control forms: they do not record FIP/FDP,
+        // so they need no code selector; `tests/x87_set.rs`). The forms below record the pointers: the fixture
+        // has no CS selector, so the FP member stops at them as before (the selector rule).
         ("fsqrt", [0xd9, 0xfa]),
         ("fprem", [0xd9, 0xf8]),
         ("fld1", [0xd9, 0xe8]),
@@ -884,7 +924,11 @@ fn the_oracle_rows_of_s2_32c_are_reproduced_byte_for_byte_through_the_set() {
             let mut ram = Ram::new(&[]);
             ram.put(IN, image);
             set_step(&cell, &mut ram, FRSTOR, IN);
-            assert_eq!(ram.reads, [(IN, 108)], "one 108-byte read: {line}");
+            assert_eq!(
+                ram.reads,
+                pieces(IN, 108),
+                "the 108-byte read in pieces: {line}"
+            );
             set_step(&cell, &mut ram, FNSTENV, ENV);
             assert_eq!(ram.get(ENV, 28), &env[..], "env {line}");
             set_step(&cell, &mut ram, FNSAVE, SAVE);
@@ -892,7 +936,7 @@ fn the_oracle_rows_of_s2_32c_are_reproduced_byte_for_byte_through_the_set() {
             set_step(&cell, &mut ram, FNSTENV, ENV2);
             assert_eq!(ram.get(ENV2, 28), &env2[..], "env2 {line}");
             let writes: Vec<(u64, usize)> =
-                [vec![(ENV, 28)], fnsave_pieces(SAVE), vec![(ENV2, 28)]].concat();
+                [pieces(ENV, 28), fnsave_pieces(SAVE), pieces(ENV2, 28)].concat();
             assert_eq!(ram.writes, writes, "{line}");
             let x87 = cell.borrow().x87.clone();
             assert_eq!(

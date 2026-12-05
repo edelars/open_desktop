@@ -43821,11 +43821,9 @@ fn every_other_fp_and_sse_form_keeps_its_exact_opcode_refusal_under_the_member()
     // S7-32 W4: `fxsave [rax]`, `fxrstor [rip+0]`, `fxsave64 [rip+0]` and `fnclex` execute
     // (FXSAVE/FXRSTOR at any memory operand and the x87 forms of the kernel's FXRSTOR probe, the
     // `s7_32_w4_*` tests); `66 fxsave` stays refused (no mandatory prefix).
-    let rip_forms: [(&str, &[u8], u8); 5] = [
-        ("fnstcw [rax]", &[0xd9, 0x38], 0xd9),
-        ("fldcw [rax]", &[0xd9, 0x28], 0xd9),
-        // S7-32 slice S: `fnstsw ax` (DF E0) executes under the member (tests/s7_32_fnstsw_ax_set.rs).
-        ("fld1", &[0xd9, 0xe8], 0xd9),
+    // Phase 2b: `fnstcw [rax]`, `fldcw [rax]` and `fld1` execute too, every x87 form of `x87_exec` does
+    // (`tests/x87_set.rs`).
+    let rip_forms: [(&str, &[u8], u8); 2] = [
         (
             "66 fxsave [rip+0]",
             &[0x66, 0x0f, 0xae, 0x05, 0, 0, 0, 0],
@@ -44006,7 +44004,8 @@ fn fxsave_whose_area_wraps_the_address_space_is_gp0_with_no_write_and_no_state_c
 fn fninit_with_a_prefix_is_unsupported_with_its_opcode_and_changes_nothing() {
     for code in [
         &[0x66, 0xdb, 0xe3][..],
-        &[0x40, 0xdb, 0xe3][..],
+        // Phase 2b: a REX prefix without W is ignored by `fninit` (SDM Vol. 2A, REX): `40 db e3` executes
+        // (`tests/x87_set.rs`).
         &[0xf3, 0xdb, 0xe3][..],
     ] {
         let cell = RefCell::new(dirty_fp_state());
@@ -60103,7 +60102,7 @@ fn s7_32_w4_fild_m32int_faults_and_refusals_change_nothing() {
         })
     };
     type Setup = fn(&mut LongModeState, &mut GuestFpState);
-    let cases: [(&str, &[u8], u64, Setup, RunExit); 9] = [
+    let cases: [(&str, &[u8], u64, Setup, RunExit); 7] = [
         (
             "TS",
             &[0xdb, 0x01],
@@ -60126,16 +60125,8 @@ fn s7_32_w4_fild_m32int_faults_and_refusals_change_nothing() {
                 linear_address: None,
             }),
         ),
-        (
-            "stack overflow (ST(7) not empty)",
-            &[0xdb, 0x01],
-            CR0_BASE,
-            |s, fp| {
-                s.gpr[1] = 0x1800;
-                fp.x87.tag_word = 0xffc3;
-            },
-            RunExit::Unsupported { opcode: 0xdb },
-        ),
+        // Phase 2b: FILD with ST(7) occupied is the masked stack overflow of `x87_exec::step` now (the
+        // indefinite is pushed, IE, SF and C1 are set); `tests/x87_set.rs` pins it.
         (
             "non-canonical RSP base",
             &[0xdb, 0x04, 0x24],
@@ -60167,13 +60158,8 @@ fn s7_32_w4_fild_m32int_faults_and_refusals_change_nothing() {
             |s, _| s.gpr[1] = 0x1800,
             ud.clone(),
         ),
-        (
-            "GS override",
-            &[0x65, 0xdb, 0x01],
-            CR0_BASE,
-            |s, _| s.gpr[1] = 0x1800,
-            RunExit::Unsupported { opcode: 0xdb },
-        ),
+        // Phase 2b: a GS override executes (the operand is read through the GS base, FDS is the GS
+        // selector); `tests/x87_set.rs` pins it.
         (
             "REX.W",
             &[0x48, 0xdb, 0x01],

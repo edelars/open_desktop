@@ -391,17 +391,24 @@ fn decoder_consumes_exactly_the_two_spellings() {
                 (Operation::Fwait, 1),
                 "{code:02x?}"
             );
-            // S7-32 W4: `67 DD 30` and a REX without W before `DD 30` are the general FNSAVE at
-            // [EAX] or [RAX]/[R8] (only the FP member of the CPL0 set executes it).
+            // Phase 2b: `67`, REX without W, `2E`, `64` and `65` before `D9 30` / `DD 30` are the general
+            // FNSTENV / FNSAVE at a ModR/M operand (the FP member of the set executes them); `66`, `F2`,
+            // `F3` and REX.W stay refused.
             let rest = decode(&code[1..]);
-            if escape == 0xdd && (prefix == 0x67 || (0x40..=0x47).contains(&prefix)) {
+            if matches!(prefix, 0x67 | 0x2e | 0x64 | 0x65 | 0x40..=0x47) {
+                let kind = if escape == 0xdd {
+                    long_decode::X87ImageKind::Fnsave
+                } else {
+                    long_decode::X87ImageKind::Fnstenv
+                };
                 assert!(
                     matches!(
-                        rest,
-                        Ok(long_decode::Instruction {
-                            operation: Operation::FnsaveMemory { .. },
-                            ..
-                        })
+                        &rest,
+                        Ok(instruction) if long_decode::x87_image_of(
+                            &instruction.operation,
+                            od_isa::InstructionMode::Long64
+                        )
+                        .is_some_and(|(found, _)| found == kind)
                     ),
                     "{code:02x?}: {rest:?}"
                 );
@@ -688,9 +695,10 @@ fn in_the_set_the_waiting_spellings_store_the_image_of_the_non_waiting_forms() {
         assert_eq!((state.rip, plain_state.rip), (CODE + 3, CODE + 2));
         assert_eq!(after, plain_after);
         assert_eq!(bytes, plain_bytes);
-        // FSTENV stores in one write; FSAVE, like FNSAVE in the set since S7-32 W4, in 14 aligned pieces
-        // (13 qwords and a dword at the 8-byte aligned DATA).
-        let stores = if waiting == &FSAVE[..] { 14 } else { 1 };
+        // The images are stored in naturally aligned pieces (the machine's adapter takes no wider access than 8
+        // bytes): FSTENV in 4 (3 qwords and a dword at the 8-byte aligned DATA), FSAVE in 14 (13 qwords and a
+        // dword).
+        let stores = if waiting == &FSAVE[..] { 14 } else { 4 };
         assert_eq!(accesses, stores, "the stores of the image");
         assert_eq!(before.sse, after.sse, "the SSE half is untouched");
     }

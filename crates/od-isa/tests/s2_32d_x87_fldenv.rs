@@ -522,7 +522,20 @@ fn decoder_and_the_fwait_pair() {
         (instruction.operation, instruction.length),
         (Operation::FldenvRax, 2)
     );
-    for prefix in [0x66u8, 0xf2, 0xf3, 0x2e, 0x67, 0x48, 0x64] {
+    // Phase 2b: `2E`, `64` and `67` are decoded by the general x87 decoders (`X87Image`); `66`, `F2`,
+    // `F3` and REX.W stay refused.
+    for prefix in [0x2eu8, 0x64, 0x67] {
+        let decoded = decode(&[prefix, 0xd9, 0x20]).unwrap();
+        assert_eq!(decoded.length, 3, "{prefix:02x}");
+        assert!(
+            matches!(
+                long_decode::x87_image_of(&decoded.operation, od_isa::InstructionMode::Long64),
+                Some((long_decode::X87ImageKind::Fldenv, _))
+            ),
+            "{prefix:02x}"
+        );
+    }
+    for prefix in [0x66u8, 0xf2, 0xf3, 0x48] {
         assert!(
             matches!(
                 decode(&[prefix, 0xd9, 0x20]),

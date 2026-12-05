@@ -234,6 +234,11 @@ pub struct SweepMemory {
     /// offset of different pages read different bytes. `false` ([`pattern`], the low eight address
     /// bits) is the G0 behaviour of the frozen machine.
     pub full_address_pattern: bool,
+    /// Phase 2b (review A1): the machine's paged adapter takes data accesses of 1, 2, 4, 8 and 16 bytes
+    /// only (anything else is `MemoryError::Backend`, a host stop); with this flag the memory refuses
+    /// the same widths, so that a test of od-isa sees what the machine would stop on. `false` is the
+    /// unrestricted memory of the frozen sweeps.
+    pub strict_access_widths: bool,
 }
 
 /// The byte of an on-demand page at `address`.
@@ -275,6 +280,14 @@ fn pattern_page(page: u64, full: bool) -> Rc<[u8; 4096]> {
 }
 
 impl SweepMemory {
+    /// The access widths of the machine's adapter (see [`Self::strict_access_widths`]).
+    fn check_width(&self, len: usize) -> Result<(), MemoryError> {
+        if self.strict_access_widths && !matches!(len, 1 | 2 | 4 | 8 | 16) {
+            return Err(MemoryError::Backend(format!("access width {len}")));
+        }
+        Ok(())
+    }
+
     /// Map `page` (any address in it) with the [`pattern`] contents.
     pub fn map(&mut self, page: u64, user: bool, writable: bool) {
         let page = page & !0xfff;
@@ -448,6 +461,7 @@ impl SweepMemory {
         kind: DataAccess,
         access: AccessKind,
     ) -> Result<(), MemoryError> {
+        self.check_width(out.len())?;
         self.log(address, out.len(), kind, context);
         self.check(address, out.len(), access, context)?;
         self.load(address, out);
@@ -503,6 +517,7 @@ impl GuestMemory for SweepMemory {
         context: AccessContext,
         source: &[u8],
     ) -> Result<(), MemoryError> {
+        self.check_width(source.len())?;
         self.log(address, source.len(), DataAccess::Write, context);
         self.check(address, source.len(), AccessKind::Write, context)?;
         self.store(address, source);
@@ -1944,6 +1959,21 @@ pub fn normalized(
             "fp" if allowed.contains(&Allowed::X87CodeSelector) => {
                 let mut fp = run.cells.fp.borrow().clone();
                 fp.x87.instruction_selector = None;
+                // A CS or SS override makes FDS the selector of that register (it differs by CPL).
+                // Only the prefix bytes in front of the opcode count (`D9 36` is FNSTENV [RSI], no override).
+                if bytes
+                    .iter()
+                    .take_while(|byte| {
+                        matches!(
+                            **byte,
+                            0x26 | 0x2e | 0x36 | 0x3e | 0x40
+                                ..=0x4f | 0x64 | 0x65 | 0x66 | 0x67 | 0xf0 | 0xf2 | 0xf3
+                        )
+                    })
+                    .any(|byte| matches!(byte, 0x2e | 0x36))
+                {
+                    fp.x87.data_selector = None;
+                }
                 *value = format!("{fp:x?}");
             }
             "writes" => {
@@ -2122,7 +2152,10 @@ pub fn applicable(bytes: &[u8], name: &str, cpl0: &Run, cpl3: &Run) -> BTreeSet<
     if cpl3_write_intent_form(bytes) {
         allowed.insert(Allowed::WriteIntentRmw);
     }
-    let x87 = name.starts_with('F') && !name.starts_with("Fxrstor") || name.starts_with("Fxsave");
+    // Phase 2b: the general x87 operations (`X87`, `X87Image`) record FCS as the CS selector of the side.
+    let x87 = name.starts_with('F') && !name.starts_with("Fxrstor")
+        || name.starts_with("Fxsave")
+        || name.starts_with("X87");
     if x87 {
         allowed.insert(Allowed::X87CodeSelector);
     }

@@ -10398,6 +10398,52 @@ fn j2d_d2_mxcsr_store_to_active_code_or_pte_invalidates_before_next_load() {
     }
 }
 
+/// Phase 2b: the general x87 operations (`Operation::X87`, `Operation::X87Image`, and the narrow x87 variants
+/// the profile decoder keeps) are never translated: a block ends before them in every code mode, so the general
+/// step (the FP member of the set) runs them.
+#[test]
+fn the_x87_operations_are_not_admitted_in_any_code_mode() {
+    for (mode, instruction_mode) in [
+        (super::CodeMode::Supervisor, InstructionMode::Long64),
+        (super::CodeMode::User, InstructionMode::Long64),
+        (super::CodeMode::UserNoCode, InstructionMode::Long64),
+        (
+            super::CodeMode::Compatibility32,
+            InstructionMode::Compatibility32,
+        ),
+    ] {
+        let context = AccessContext {
+            mode: instruction_mode,
+            ..context()
+        };
+        for bytes in [
+            &[0xd9u8, 0xe8][..], // fld1
+            &[0xd9, 0xee],       // fldz
+            &[0xdd, 0x45, 0xf8], // fld qword [ebp-8]
+            &[0xdd, 0x5d, 0xf8], // fstp qword [ebp-8]
+            &[0xdb, 0x45, 0xf8], // fild dword [ebp-8]
+            &[0xdc, 0x4d, 0xf0], // fmul qword [ebp-16]
+            &[0xde, 0xf9],       // fdivp st(1), st
+            &[0xdf, 0xe9],       // fucomip st, st(1)
+            &[0xda, 0xc1],       // fcmovb st, st(1)
+            &[0xd9, 0x7d, 0xfc], // fnstcw [ebp-4]
+            &[0xdf, 0xe0],       // fnstsw ax
+            &[0xd9, 0x75, 0xc0], // fnstenv [ebp-64]
+            &[0xdd, 0x65, 0x90], // frstor [ebp-112]
+            &[0xdf, 0x20],       // fbld [eax]
+            &[0xd9, 0xf9],       // fyl2xp1
+        ] {
+            let mut memory = Bytes { at: CODE, bytes };
+            let instruction = od_isa::long_decode::decode(&mut memory, CODE, context).unwrap();
+            assert!(
+                !super::jit::admitted(&instruction, mode),
+                "{mode:?} {bytes:02x?}: {:?}",
+                instruction.operation
+            );
+        }
+    }
+}
+
 #[test]
 fn compatibility_mode_translates_only_the_register_forms() {
     let compat = AccessContext {

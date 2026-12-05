@@ -224,10 +224,19 @@ fn the_static_rule_admits_the_pinned_set_of_every_generated_decode() {
     // and none admitted (the rule gives `DescriptorQuery` no class). S7-32 M1b adds two decodes
     // for `LTR m16`; neither receives a fast-step class. S8-24 / ISSUE-795: 3 more decodes, the far
     // JMP through memory (`FF /5`: `FF 28` and `40 FF 28` m16:32, `48 FF 28` m16:64, `FarJump`),
-    // and none admitted (the rule gives `FarJump` no class).
+    // and none admitted (the rule gives `FarJump` no class). Phase 2b (the general x87 decoder
+    // `decode_x87_general`, and the x87 forms in the segment-override fallback): 913 more decodes, all
+    // of `D8`..`DF`, counted by operation against the decode of HEAD `2d6621f` (no encoding was
+    // lost and none changed its operation): 768 `X87` and 55 `X87Image` (the register and memory
+    // forms the narrow profile decoder refuses: with a REX or `67` byte, with a non-`[RAX]` operand),
+    // 30 `FisttpMemory`, 9 `FildM32Int` and 9 `FnsaveMemory` (the forms of `decode_fisttp` and
+    // `decode_s7_32_x87` behind a CS/FS/GS override, which `apply_segment` takes now), 23
+    // transcendental (`F2xm1` 19, `Fyl2x` 2, `Fyl2xp1` 2) and 16 `Fcmov*` (2 each) register forms
+    // behind a REX or `67` byte, and 3 more `X87` decodes of the review follow-up (`DB E0`, `DB E1`, `DB E4`: FENI, FDISI and FSETPM, the no-operation `Fnop387`; 771 `X87` in all); and none admitted (the rule gives no x87 operation a class), so
+    // the admitted set and its hash are unchanged.
     assert_eq!(
         (decodes, straight, transfers, admitted.len()),
-        (151_265, 32_208, 881, 33_089)
+        (152_178, 32_208, 881, 33_089)
     );
     assert_eq!(hash, 0x9173_c634_efcd_f113, "the admitted set changed");
 }

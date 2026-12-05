@@ -644,12 +644,36 @@ fn decoder_maps_the_ten_opcodes_and_rejects_prefixes() {
     for (second, operation) in expected {
         let instruction = decode(&[0xd9, second]).unwrap();
         assert_eq!((instruction.operation, instruction.length), (operation, 2));
-        for prefix in [0x66u8, 0xf2, 0xf3, 0x2e, 0x67, 0x48, 0x64, 0xf0] {
+        // Phase 2b: the general x87 decoder refuses the other prefixes of the register forms as before, ignores
+        // `67` (the address size acts on memory operands only, SDM Vol. 1 §3.6.1) and a REX byte without W
+        // (`40`), and `LOCK` is #UD (Vol. 2A "LOCK": only on the listed memory-destination forms).
+        for prefix in [0x66u8, 0xf2, 0xf3, 0x2e, 0x48, 0x64] {
             assert!(
                 matches!(
                     decode(&[prefix, 0xd9, second]),
                     Err(DecodeError::Unsupported { .. })
                 ),
+                "{prefix:02x} D9 {second:02x}"
+            );
+        }
+        assert!(
+            matches!(
+                decode(&[0xf0, 0xd9, second]),
+                Err(DecodeError::Invalid { .. })
+            ),
+            "f0 D9 {second:02x}"
+        );
+        for prefix in [0x67u8, 0x40] {
+            let instruction = decode(&[prefix, 0xd9, second]).unwrap();
+            // The prefixed spelling is `Operation::X87` (general decoder); it is the same form.
+            assert_eq!(instruction.length, 3, "{prefix:02x} D9 {second:02x}");
+            assert_eq!(
+                long_decode::x87_form_of(
+                    &instruction.operation,
+                    od_isa::InstructionMode::Long64,
+                    0
+                ),
+                long_decode::x87_form_of(&operation, od_isa::InstructionMode::Long64, 0),
                 "{prefix:02x} D9 {second:02x}"
             );
         }

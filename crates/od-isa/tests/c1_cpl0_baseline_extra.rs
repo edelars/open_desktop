@@ -30,6 +30,25 @@ const VARIANTS: [(u8, u64); 4] = [(0, CR4), (0, CR4 & !CR4_DE), (3, CR4), (3, CR
 /// The encodings this baseline excludes on purpose: C1-5c new decodes and bare `VERW AX`, plus
 /// S7-32 M1b-i8's newly admitted `LTR m16` memory forms and the far JMP memory forms (`FF /5`),
 /// which G0 refused at CPL0.
+/// Phase 2b: an encoding whose opcode, after its legacy prefixes and REX bytes (in any order), is an x87 escape
+/// `D8`..`DF` (the sweep's artifacts included: a prefix or a REX byte taken as the opcode of the candidate). The
+/// general x87 decoder and the FP member of the set run all of them at CPL0 and CPL3, so the baseline records
+/// them in groups of their own (`X87 <group>`, recorded on the tree of phase 2b); the groups of every other
+/// encoding are those of G0.
+fn x87_escape(bytes: &[u8]) -> bool {
+    let index = bytes
+        .iter()
+        .take_while(|byte| {
+            matches!(
+                **byte,
+                0x26 | 0x2e | 0x36 | 0x3e | 0x40
+                    ..=0x4f | 0x64 | 0x65 | 0x66 | 0x67 | 0xf0 | 0xf2 | 0xf3
+            )
+        })
+        .count();
+    matches!(bytes.get(index), Some(0xd8..=0xdf))
+}
+
 fn intentional(bytes: &[u8]) -> bool {
     let name = decode(bytes).map(|instruction| format!("{:?}", instruction.operation));
     name.as_deref().is_ok_and(|name| {
@@ -155,9 +174,12 @@ fn sweep() -> BTreeMap<String, (usize, u64)> {
         if intentional(bytes) {
             continue;
         }
-        let entry = groups
-            .entry(group.clone())
-            .or_insert((0, cpl3_sweep::FNV_OFFSET));
+        let group = if x87_escape(bytes) {
+            format!("X87 {group}")
+        } else {
+            group.clone()
+        };
+        let entry = groups.entry(group).or_insert((0, cpl3_sweep::FNV_OFFSET));
         entry.0 += 1;
         for digest in digests {
             entry.1 = fnv1a(entry.1, &digest.to_le_bytes());

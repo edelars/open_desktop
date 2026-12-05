@@ -10,6 +10,7 @@
 //! values that need 19 digits stay refused.
 
 use od_isa::execute::{StepOutcome, step};
+use od_isa::long_decode::X87ImageKind;
 use od_isa::long_decode::{self, DecodeError, Operation};
 use od_isa::state::{X87State, X87Tag};
 use od_isa::{AccessContext, AccessKind, GuestMemory, LongModeState, MemoryError, Register};
@@ -308,7 +309,23 @@ fn memory_faults_and_decoder() {
         Operation::FbstpM80Rax
     );
     assert_eq!(decode(&[0xdf, 0x20]).unwrap().length, 2);
-    for prefix in [0x66u8, 0xf2, 0xf3, 0x2e, 0x67, 0x48, 0x64] {
+    // Phase 2b: `67` (a 32-bit address), `64` (FS) and `2E` (a null override in 64-bit mode) are decoded by the general decoder as `X87Image`.
+    for (prefix, kind) in [
+        (0x67u8, X87ImageKind::Fbld),
+        (0x64, X87ImageKind::Fbld),
+        (0x2e, X87ImageKind::Fbld),
+    ] {
+        let instruction = decode(&[prefix, 0xdf, 0x20]).unwrap();
+        assert_eq!(instruction.length, 3, "{prefix:02x}");
+        assert!(
+            matches!(
+                long_decode::x87_image_of(&instruction.operation, od_isa::InstructionMode::Long64),
+                Some((found, _)) if found == kind
+            ),
+            "{prefix:02x}"
+        );
+    }
+    for prefix in [0x66u8, 0xf2, 0xf3, 0x48] {
         assert!(
             matches!(
                 decode(&[prefix, 0xdf, 0x20]),
