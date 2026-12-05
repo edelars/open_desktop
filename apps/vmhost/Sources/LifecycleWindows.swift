@@ -319,13 +319,14 @@ extension Lifecycle {
         guard let windows else { return reject(ControlV2ValueError(.unsupported, aux0: 0), kind: .start, requestID: requestID) }
         let status: WindowsInstallStatus
         do { status = try windows.queryStatus(bootMedia: configuration.bootMedia == 1) } catch {
-            return requestUnavailable("runner_unavailable: the installation state cannot be read", kind: .start, requestID: requestID)
+            return requestUnavailable("runner_unavailable: the installation state cannot be read (\(error))", kind: .start, requestID: requestID)
         }
         knownInstall = status
         // What `START` does is the helper's decision (`od_install::start::decide_start`, INSTALL_MESSAGES.md 6): VMHost executes it. A helper
         // that gives none is not a state of the machine: `io_error`.
         guard let decision = status.start else {
-            return requestUnavailable("od-runner status gave no start decision", kind: .start, requestID: requestID)
+            let said = status.errorMessage.map { ": " + String($0.prefix(160)) } ?? ""
+            return requestUnavailable("od-runner status gave no start decision\(said)", kind: .start, requestID: requestID)
         }
         let mode = status.mode ?? .unattended
         let isInstallation: Bool
@@ -388,7 +389,8 @@ extension Lifecycle {
                     return ControlV2ValueError(.unsupported, aux0: 0, detail: "this od-runner cannot run the machine (build without the fixture feature)")
                 default:
                     let how = exit.exit.exitedNormally ? "exit \(exit.exit.code)" : "signal \(exit.exit.signal)"
-                    return ControlV2ValueError(.ioError, aux0: 0, detail: "runner_unavailable: the od-runner helper ended at once (\(how))")
+                    let said = exit.result?.errorCode.map { " [\($0)\(exit.result?.errorMessage.map { ": " + String($0.prefix(160)) } ?? "")]" } ?? ""
+                    return ControlV2ValueError(.ioError, aux0: 0, detail: "runner_unavailable: the od-runner helper ended at once (\(how))\(said)")
                 }
             }
             if clock() >= deadline { return nil }

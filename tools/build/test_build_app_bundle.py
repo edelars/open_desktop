@@ -1,6 +1,7 @@
 import hashlib
 import importlib.util
 import json
+import os
 import struct
 import tempfile
 import unittest
@@ -152,6 +153,29 @@ class PackagingTests(unittest.TestCase):
         with patch.object(bundle, 'run', return_value=''):
             plain = bundle.assemble(products, self.root / 'output2', 'codesign')
         self.assertFalse((plain / 'Contents/Helpers/od-runner').exists())
+
+    def test_windows_profile_finds_the_runner_and_the_firmware_where_vmhost_looks(self):
+        # VMHost (`WindowsMachineRunner.siblingHelperPath` / `bundledFirmwarePath`) looks for the runner next to its own executable and for
+        # the firmware at `../Resources/Firmware/firmware.bin` of it: the layout the builder gives with `--runner` and `--with-firmware`.
+        products = self.root / 'products'
+        products.mkdir()
+        (products / 'OpenDesktop').write_bytes(b'app')
+        (products / 'od-vmhost').write_bytes(b'helper')
+        runner = self.root / 'od-runner'
+        runner.write_bytes(b'runner')
+        runner.chmod(0o755)
+        image = self.root / 'firmware.bin'
+        image.write_bytes(b'firmware image')
+        digest = hashlib.sha256(image.read_bytes()).hexdigest()
+        with patch.object(bundle, 'run', return_value=''), patch.object(bundle, 'validate_firmware'):
+            result = bundle.assemble(products, self.root / 'output-windows', 'codesign', firmware=(image, digest), runner=runner)
+        vmhost = result / 'Contents/Helpers/od-vmhost'
+        sibling = vmhost.parent / 'od-runner'
+        firmware = vmhost.parent.parent / 'Resources/Firmware/firmware.bin'
+        self.assertEqual(sibling.read_bytes(), b'runner')
+        self.assertTrue(os.access(sibling, os.X_OK))
+        self.assertEqual(firmware.read_bytes(), b'firmware image')
+        self.assertEqual(firmware, result / bundle.FIRMWARE_RESOURCE)
 
     def test_localization_catalogs_are_copied_before_signing(self):
         products = self.root / 'products'

@@ -371,7 +371,7 @@ final class WindowsExecutorXCTests: XCTestCase {
 
 // MARK: Lifecycle against a fake helper
 
-private final class FakeProfileRunner: ProfileRunner {
+final class FakeProfileRunner: ProfileRunner {
     var calls: [String] = []
     func start(profile: UInt32, screens: Int) throws { calls.append("start") }
     func pause() throws { calls.append("pause"); throw ProfileUnsupportedError(operation: "fake") }
@@ -383,7 +383,7 @@ private final class FakeWindows: WindowsInstallControlling {
     var com1CompletionTest = false
     var status = WindowsInstallStatus(phase: .absent)
     /// What `status --boot-media` says about the target of a machine without a state.
-    var pristine = true
+    var pristine: Bool? = true
     /// No `start` in the answer (a helper that does not know `--boot-media`).
     var answersStart = true
     var statusError: Error?
@@ -401,12 +401,16 @@ private final class FakeWindows: WindowsInstallControlling {
     /// The end of the run child, handed out by `pollRun`.
     var runExit: WindowsRunExit?
 
-    /// The table of START of the oracle (`od_install::start::decide_start`): the test side of the contract, not VMHost's.
-    static func decide(_ status: WindowsInstallStatus, bootMedia: Bool, pristine: Bool) -> WindowsStartDecision {
+    /// A copy of the table of `od_install::start::decide_start` (crates/od-install/src/start.rs) for the test; the crate is the original.
+    /// nil is `TargetUnknown` (the state of the target is unknown where it decides): the fake's `status` then fails.
+    static func decide(_ status: WindowsInstallStatus, bootMedia: Bool, pristine: Bool?) -> WindowsStartDecision? {
         switch (status.phase, status.mode ?? .unattended) {
         case (.absent, _):
-            return bootMedia && pristine ? WindowsStartDecision(action: .notPrepared) : WindowsStartDecision(action: .installed, dropBootMedia: bootMedia)
-        case (.prepared, _): return WindowsStartDecision(action: .install)
+            if !bootMedia || pristine == false { return WindowsStartDecision(action: .installed, dropBootMedia: bootMedia) }
+            return pristine == nil ? nil : WindowsStartDecision(action: .notPrepared)
+        case (.prepared, _):
+            guard let pristine else { return nil }
+            return pristine ? WindowsStartDecision(action: .install) : WindowsStartDecision(action: .notPrepared, aux0: UInt64(InstallPhase.prepared.rawValue))
         case (.installing, .manual): return WindowsStartDecision(action: .resumeInstall)
         case (.installing, _), (.failed, _): return WindowsStartDecision(action: .notPrepared, aux0: UInt64(status.phase.rawValue))
         case (.completed, _): return WindowsStartDecision(action: .installed, clearInstallDir: true, dropBootMedia: bootMedia)
@@ -419,7 +423,10 @@ private final class FakeWindows: WindowsInstallControlling {
         if let statusError { throw statusError }
         var answer = status
         if let bootMedia, answersStart {
-            answer.start = Self.decide(status, bootMedia: bootMedia, pristine: pristine)
+            guard let decision = Self.decide(status, bootMedia: bootMedia, pristine: pristine) else {
+                throw WindowsHelperError.statusUnavailable("the state of the target is unknown")
+            }
+            answer.start = decision
             answer.targetPristine = pristine
         }
         return answer
@@ -454,7 +461,7 @@ private final class FakeWindows: WindowsInstallControlling {
 }
 
 final class WindowsLifecycleXCTests: XCTestCase {
-    private func make(_ status: WindowsInstallStatus, bootMedia: UInt8 = 1, pristine: Bool = true) throws -> (Lifecycle, FakeWindows, FakeProfileRunner) {
+    private func make(_ status: WindowsInstallStatus, bootMedia: UInt8 = 1, pristine: Bool? = true) throws -> (Lifecycle, FakeWindows, FakeProfileRunner) {
         let windows = FakeWindows()
         windows.status = status
         windows.pristine = pristine
@@ -521,6 +528,18 @@ final class WindowsLifecycleXCTests: XCTestCase {
         let (resumed, resumedWindows, _) = try make(WindowsInstallStatus(phase: .installing, mode: .manual, attempt: 2))
         XCTAssertNil(try firstError(try send(resumed, .start(operationID: 0), id: 2)))
         XCTAssertEqual(resumedWindows.startedWith.map(\.installMode), [.manual])
+        // A prepared installation whose target is no longer pristine needs a new preparation (`aux0` = 2, the phase `prepared`); an unknown
+        // state of the target is an error of `status` (`io_error`), and nothing runs.
+        let (stale, staleWindows, _) = try make(WindowsInstallStatus(phase: .prepared, mode: .manual, attempt: 1), pristine: false)
+        let staleReport = try firstError(try send(stale, .start(operationID: 0), id: 2))
+        XCTAssertEqual(staleReport?.code, ControlV2ErrorCode.installNotPrepared.rawValue)
+        XCTAssertEqual(staleReport?.aux0, 2)
+        XCTAssertTrue(staleWindows.startedWith.isEmpty)
+        for status in [WindowsInstallStatus(phase: .prepared, mode: .manual, attempt: 1), WindowsInstallStatus(phase: .absent)] {
+            let (unknown, unknownWindows, _) = try make(status, bootMedia: 1, pristine: nil)
+            XCTAssertEqual(try firstError(try send(unknown, .start(operationID: 0), id: 2))?.code, ControlV2ErrorCode.ioError.rawValue, "\(status.phase)")
+            XCTAssertTrue(unknownWindows.startedWith.isEmpty)
+        }
         // A helper that gives no decision is not a state of the machine.
         let (silent, silentWindows, _) = try make(WindowsInstallStatus(phase: .prepared, mode: .manual, attempt: 1))
         silentWindows.answersStart = false

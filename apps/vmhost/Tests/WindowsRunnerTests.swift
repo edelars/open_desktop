@@ -30,6 +30,9 @@ final class WindowsRunnerXCTests: XCTestCase {
     private func makeRunner(_ helper: String, displayFD: Int32? = nil) -> WindowsMachineRunner {
         var configuration = WindowsMachineRunner.Configuration(helperPath: helper, bundlePath: directory.path)
         configuration.useWatchdog = false
+        let firmware = directory.appendingPathComponent("firmware.bin").path
+        if !FileManager.default.fileExists(atPath: firmware) { FileManager.default.createFile(atPath: firmware, contents: Data(count: 16)) }
+        configuration.firmwarePath = firmware
         configuration.keepExecutorDescriptor = true
         configuration.displayFD = displayFD
         configuration.frameIntervalNs = 0
@@ -61,6 +64,8 @@ final class WindowsRunnerXCTests: XCTestCase {
         XCTAssertTrue(arguments.contains("--stop-on-parent-exit"), arguments)
         XCTAssertTrue(arguments.contains("--stop-on-sigterm"), arguments)
         XCTAssertTrue(arguments.contains("--input-fd 6 --frame-shm-fd 7"), arguments)
+        XCTAssertTrue(arguments.contains("--firmware \(out)/firmware.bin"), "the firmware image is named explicitly: \(arguments)")
+        XCTAssertFalse(arguments.contains("--parallel"), "a manual run gets no mode flag of its own: the executor's plan decides")
         let pid = pid_t(try String(contentsOfFile: out + "/pid", encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines))!
         let began = Date()
         runner.teardown()
@@ -70,6 +75,94 @@ final class WindowsRunnerXCTests: XCTestCase {
         Thread.sleep(forTimeInterval: 0.9)
         XCTAssertEqual(kill(pid, 0), 0, "still alive after 0.9 s: not killed")
         waitFor("the soft stop ran to its end", timeout: 5) { FileManager.default.fileExists(atPath: out + "/exited") }
+    }
+
+    /// No firmware image (none configured, or the file is gone): `START` cannot start the helper; the error is ENOENT, nothing is spawned.
+    func testRunWithoutAFirmwareImageIsRefusedBeforeTheSpawn() throws {
+        let out = directory.path
+        let helper = try script("echo started > \"\(out)/started\"")
+        for firmware in [nil, directory.appendingPathComponent("absent.bin").path] as [String?] {
+            var configuration = WindowsMachineRunner.Configuration(helperPath: helper, bundlePath: directory.path)
+            configuration.useWatchdog = false
+            configuration.firmwarePath = firmware
+            let runner = WindowsMachineRunner(configuration: configuration)
+            XCTAssertThrowsError(try runner.startRun(WindowsRunOptions(memoryMiB: 4096, installMode: nil))) { error in
+                XCTAssertEqual(error as? WindowsHelperError, .spawnFailed("the firmware image is not found", ENOENT))
+            }
+            XCTAssertFalse(runner.isRunActive)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: out + "/started"))
+    }
+
+    /// An unattended run has no channels; a manual installation and the installed system have them. No mode passes `--parallel` or any
+    /// other execution-mode flag: that is the plan's decision.
+    func testRunArgumentsFollowTheModes() throws {
+        let out = directory.path
+        let helper = try script("echo \"$@\" > \"\(out)/args-$$\"; sleep 0.3")
+        for (mode, wantChannels, wantReset) in [(InstallMode.unattended, false, true), (.manual, true, true), (nil, true, false)] as [(InstallMode?, Bool, Bool)] {
+            let runner = makeRunner(helper)
+            try runner.startRun(WindowsRunOptions(memoryMiB: 4096, installMode: mode))
+            waitFor("the helper started") { (try? FileManager.default.contentsOfDirectory(atPath: out).contains { $0.hasPrefix("args-") }) == true }
+            let file = try XCTUnwrap(try FileManager.default.contentsOfDirectory(atPath: out).first { $0.hasPrefix("args-") })
+            let arguments = try String(contentsOfFile: out + "/" + file, encoding: .utf8)
+            try FileManager.default.removeItem(atPath: out + "/" + file)
+            XCTAssertFalse(arguments.contains("--parallel"), "\(String(describing: mode)): \(arguments)")
+            XCTAssertEqual(arguments.contains("--input-fd 6"), wantChannels, "\(String(describing: mode)): \(arguments)")
+            XCTAssertEqual(arguments.contains("--frame-shm-fd 7"), wantChannels)
+            XCTAssertEqual(arguments.contains("--reset-restarts 32"), wantReset)
+            XCTAssertFalse(arguments.contains("--budget") || arguments.contains("--mode"), arguments)
+            runner.teardown()
+        }
+    }
+
+    /// A `status` with an `error` or with an exit code other than 0 is no answer about the state, even with a `start` in it (the runner
+    /// reports `target_pristine: null`, no `start`, `error.code = io_error` and a nonzero code when it cannot tell the state of the target).
+    func testAStatusWithAnErrorOrANonzeroExitIsUnavailable() throws {
+        let start = #""start":{"action":"install","aux0":0}"#
+        let line = #"{"event":"status","phase":"prepared","mode":"manual","attempt":1,"restarts":0"#
+        let error = #""error":{"code":"io_error","message":"the target cannot be read"}"#
+        for (body, expectation) in [
+            ("echo '\(line),\(start)}'", "ok"),
+            ("echo '\(line),\(start),\(error)}'", "io_error"),
+            ("echo '\(line),\(start)}'; exit 1", "exit 1"),
+            ("echo '\(line),\"target_pristine\":null,\(error)}'; exit 1", "the target cannot be read"),
+        ] {
+            let runner = makeRunner(try script(body))
+            if expectation == "ok" {
+                XCTAssertEqual(try runner.queryStatus(bootMedia: true).start?.action, .install)
+            } else {
+                XCTAssertThrowsError(try runner.queryStatus(bootMedia: true), body) { thrown in
+                    XCTAssertTrue("\(thrown)".contains(expectation), "\(thrown)")
+                }
+            }
+        }
+    }
+
+    /// The same line through the real parsing and the lifecycle: `START` is `io_error` with the runner's message and nothing runs.
+    func testStartWithAnUnreadableStatusIsAnIoErrorAndRunsNothing() throws {
+        let helper = try script("""
+        case "$*" in
+        *--boot-media*) echo '{"event":"status","phase":"none","target_pristine":null,"error":{"code":"io_error","message":"the target cannot be read"}}'; exit 1;;
+        *) echo '{"event":"status","phase":"none"}';;
+        esac
+        """)
+        let runner = makeRunner(helper)
+        let lifecycle = Lifecycle(runner: FakeProfileRunner(), lockFailure: nil, hostMemoryBytes: 64 << 30, windows: runner)
+        func send(_ request: ControlV2Request, id: UInt32) throws -> LifecycleOutput {
+            try lifecycle.handle(ControlV2Received(frame: ControlV2Frame(request: request, requestID: id), descriptor: nil))
+        }
+        _ = try send(.hello, id: 0)
+        let configure = ControlV2Configure(machineProfile: 128, memoryMiB: 4096, vcpuCount: 2, displayScreens: 1, bootMedia: 1,
+                                           disks: [.init(source: 1, format: 1, writable: 1, name: Array("system.raw".utf8))])
+        _ = try send(.configure(configure), id: 1)
+        let output = try send(.start(operationID: 0), id: 2)
+        var report: ControlV2ErrorReport?
+        for frame in output.frames { if case .error(let found) = try ControlV2Response.parse(frame) { report = found } }
+        XCTAssertEqual(report?.code, ControlV2ErrorCode.ioError.rawValue)
+        let detail = String(decoding: report?.detail ?? [], as: UTF8.self)
+        XCTAssertTrue(detail.contains("the target cannot be read"), detail)
+        XCTAssertFalse(runner.isRunActive, "no run was started")
+        runner.teardown()
     }
 
     /// `prepare` keeps the short rule: SIGTERM, 500 ms, SIGKILL.

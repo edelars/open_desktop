@@ -71,6 +71,14 @@ def _ok(fd: int) -> bool:
 INHERITED = [fd for fd in range(3, 128) if _ok(fd)]
 
 
+STEP_NAMES = ["reading_iso", "converting_media", "verifying_media", "payload_disk", "nvram", "finalizing"]
+
+
+def preparing(step: int, attempt: int, no_attempt: bool) -> None:
+    """The `phase` line of a preparation as the real runner prints it: numeric `step` 1 to 6 and the string `step_name`."""
+    emit(event="phase", phase="preparing", step=step, step_name=STEP_NAMES[step - 1], **attempt_field(attempt, no_attempt), restarts=0)
+
+
 def emit(**fields) -> None:
     sys.stdout.write(json.dumps(fields, sort_keys=True) + "\n")
     sys.stdout.flush()
@@ -269,20 +277,23 @@ def do_prepare(options: dict) -> None:
     shutil.rmtree(p["install"], ignore_errors=True)
     os.makedirs(p["install"])
     duration = float(os.environ.get("OD_STUB_PREPARE_MS", "1500")) / 1000
-    emit(event="phase", phase="preparing", step="reading_iso", **attempt_field(attempt, no_attempt), restarts=0)
+    preparing(1, attempt, no_attempt)
     time.sleep(duration / 6)
     if fail == "media_invalid":
         shutil.rmtree(p["install"], ignore_errors=True)
         result(False, None, 1, {"code": "media_invalid", "message": "no sources/install.wim"})
-    emit(event="phase", phase="preparing", step="converting_media", **attempt_field(attempt, no_attempt), restarts=0)
+    preparing(2, attempt, no_attempt)
     for done in range(1, 6):
         time.sleep(duration / 6)
-        emit(event="progress", step="converting_media", completed=total * done // 5, total=total)
-    emit(event="phase", phase="preparing", step="verifying_media", **attempt_field(attempt, no_attempt), restarts=0)
-    emit(event="progress", step="verifying_media", completed=0, total=total)
+        emit(event="progress", step=2, completed=total * done // 5, total=total)
+    preparing(3, attempt, no_attempt)
+    emit(event="progress", step=3, completed=0, total=total)
     time.sleep(duration / 12)
-    emit(event="progress", step="verifying_media", completed=total, total=total)
-    emit(event="phase", phase="preparing", step="finalizing", **attempt_field(attempt, no_attempt), restarts=0)
+    emit(event="progress", step=3, completed=total, total=total)
+    if mode == "unattended":
+        preparing(4, attempt, no_attempt)
+    preparing(5, attempt, no_attempt)
+    preparing(6, attempt, no_attempt)
     with open(p["media"], "wb") as handle:
         handle.write(b"stub media\n")
     state = {"schema_version": 2, "mode": mode, "phase": "prepared", "attempt": attempt, "restarts": 0,
@@ -304,15 +315,20 @@ def do_prepare(options: dict) -> None:
 PHASE_WIRE = {"installing": 3, "failed": 5}
 
 
-def decide_start(state: dict | None, boot_media: bool, pristine: bool) -> dict:
-    """`od_install::start::decide_start`, the one table of START (crates/od-install/src/start.rs)."""
+def decide_start(state: dict | None, boot_media: bool, pristine: bool | None) -> dict | None:
+    """A copy of the table of `od_install::start::decide_start` (crates/od-install/src/start.rs) for the test; the crate is the original.
+    `pristine` is None when the state of the target is unknown; the answer None is `TargetUnknown` (the caller reports an error)."""
     if state is None:
-        if boot_media and pristine:
-            return {"action": "not_prepared", "aux0": 0}
-        return {"action": "installed", "aux0": 0, "clear_install_dir": False, "drop_boot_media": boot_media}
+        if not boot_media or pristine is False:
+            return {"action": "installed", "aux0": 0, "clear_install_dir": False, "drop_boot_media": boot_media}
+        if pristine is None:
+            return None
+        return {"action": "not_prepared", "aux0": 0}
     phase, mode = state["phase"], state.get("mode", "unattended")
     if phase == "prepared":
-        return {"action": "install", "aux0": 0}
+        if pristine is None:
+            return None
+        return {"action": "install", "aux0": 0} if pristine else {"action": "not_prepared", "aux0": 2}
     if phase == "installing" and mode == "manual":
         return {"action": "resume_install", "aux0": 0}
     if phase in ("installing", "failed"):
@@ -328,8 +344,14 @@ def do_status(options: dict) -> None:
     extra: dict = {}
     if "--boot-media" in options:
         boot_media = options["--boot-media"] == "1"
-        pristine = target_untouched(p["disk"]) if os.path.exists(p["disk"]) else True
-        extra = {"target_pristine": pristine, "start": decide_start(state, boot_media, pristine)}
+        pristine = target_untouched(p["disk"]) if os.path.isfile(p["disk"]) else None
+        start = decide_start(state, boot_media, pristine)
+        if start is None:
+            # The state of the target is unknown where it decides: no `start`, an `error`, a code other than 0 (as the real runner does).
+            emit(event="status", phase=state["phase"] if state else "none", target_pristine=None,
+                 error={"code": "io_error", "message": "the target disk cannot be read"})
+            sys.exit(1)
+        extra = {"target_pristine": pristine, "start": start}
     if state is None:
         emit(event="status", phase="none", **extra)
         return

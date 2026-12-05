@@ -34,6 +34,7 @@ import select
 import shutil
 import signal
 import socket
+import subprocess
 import struct
 import sys
 import tempfile
@@ -89,6 +90,13 @@ class Env:
         if self.iso is None:
             self.iso = self.tmp / "fixture.iso"
             self.iso.write_bytes(bytes(3 << 20))
+        # The firmware image for `run`: the real one when the driver of the real runner names it (`OD_FIRMWARE_IMAGE`), else a placeholder
+        # (the stub does not read it).
+        named = os.environ.get("OD_FIRMWARE_IMAGE")
+        self.setup_nvram: Path | None = None
+        self.firmware = Path(named) if named and not self.stub else self.tmp / "firmware.bin"
+        if not self.firmware.exists():
+            self.firmware.write_bytes(bytes(64))
 
     def bundle(self, name: str = "Win") -> str:
         root = self.tmp / uuid.uuid4().hex[:8]
@@ -213,9 +221,13 @@ def prepare_disk(conn, env: Env) -> None:
     expect_ack(conn, v2.PREPARE_DISK, prepare_disk_payload(b"system.raw", env.disk_bytes))
 
 
-def start_host(env: Env, bundle: str, *, helper: bool = True, extra: list[str] | None = None, knobs: dict | None = None) -> Host:
-    """VMHost child; `knobs` are the OD_STUB_* variables of the stub, set in the environment of this one process (the executors inherit it)."""
-    args = ["--windows-helper", str(env.runner)] if helper else []
+def start_host(env: Env, bundle: str, *, helper: bool = True, extra: list[str] | None = None, knobs: dict | None = None,
+               firmware: str | None = None) -> Host:
+    """VMHost child; `knobs` are the OD_STUB_* variables of the stub, set in the environment of this one process (the executors inherit it).
+
+    `--windows-firmware` is always explicit (CLI.md 9.3: the helper would look at `OD_FIRMWARE_IMAGE` or next to itself): the image of
+    `env.firmware` (the stub never reads it), or `firmware` for a test of a missing one."""
+    args = ["--windows-helper", str(env.runner), "--windows-firmware", firmware or str(env.firmware)] if helper else []
     args += ["--input-version", "2"] + (extra or [])
     saved = {name: os.environ.get(name) for name in (knobs or {})}
     os.environ.update(knobs or {})
@@ -350,6 +362,78 @@ def uniform_seed(frame_: dict) -> int:
     return seed
 
 
+# ---------------------------------------------------------------------------------------------------------------------
+# the interactive install fixture (`firmware/uefi/tests/apps/install-fixture`), the guest of the real runner
+
+FIXTURE_BARS = ((255, 255, 255), (255, 255, 0), (0, 255, 255), (0, 255, 0), (255, 0, 255), (255, 0, 0), (0, 0, 255), (0, 0, 0))
+FIXTURE_BACKGROUND = (0x12, 0x1C, 0x2E)
+FIXTURE_SIZE = (1024, 768)
+KEY_ENTER = 0x28
+GUEST_BOOT_SECONDS = 600.0
+
+
+def pixel_at(frame_: dict, x: int, y: int) -> tuple[int, int, int]:
+    """(red, green, blue) of a pixel of a frame (the window's pixels are B, G, R, X)."""
+    offset = (y * frame_["width"] + x) * 4
+    blue, green, red = frame_["pixels"][offset:offset + 3]
+    return red, green, blue
+
+
+def is_fixture_frame(frame_: dict) -> bool:
+    """The frame `draw_frame` of the fixture paints: bars, swatches, a box; nothing is checked that depends on a key."""
+    if (frame_["width"], frame_["height"]) != FIXTURE_SIZE:
+        return False
+    return (all(pixel_at(frame_, index * 128 + 64, 100) == FIXTURE_BARS[index] for index in range(8))
+            and pixel_at(frame_, 5, 700) == FIXTURE_BACKGROUND and pixel_at(frame_, 512, 672) == (255, 255, 255))
+
+
+def key_square(frame_: dict, index: int) -> bool:
+    """The nth key the fixture read has painted a white 16 x 16 square (20 pixels apart, wrapping)."""
+    x = (index * 20) % (FIXTURE_SIZE[0] - 20)
+    return pixel_at(frame_, x + 8, FIXTURE_SIZE[1] // 4 * 3 + 16) == (255, 255, 255)
+
+
+def wait_frame(window: "Window", predicate, what: str, timeout: float) -> dict:
+    """Frames of the window until `predicate` holds (the guest boots in minutes under the real runner)."""
+    deadline = time.monotonic() + timeout
+    seen = 0
+    while time.monotonic() < deadline:
+        try:
+            frame_ = window.next_frame(max(1.0, min(30.0, deadline - time.monotonic())))
+        except Failure:
+            continue
+        seen += 1
+        if predicate(frame_):
+            return frame_
+    raise Failure(f"no frame with {what} within {timeout:.0f} s ({seen} frames, the last modes: {window.modes[-2:]})")
+
+
+def use_setup_nvram(env: "Env", bundle: str) -> None:
+    """The fixture's EFI applications are unsigned: the platform boots them in Setup mode (as `windows_install_route_smoke.py` does).
+    Done between PREPARE_INSTALL and START, only against the real runner."""
+    if env.setup_nvram is None:
+        path = env.tmp / "setup.nvram"
+        done = subprocess.run([str(env.runner), "prepare-secure-boot-nvram", "setup", "--out", str(path)], capture_output=True, text=True)
+        check(done.returncode == 0, f"prepare-secure-boot-nvram: {done.stderr[-300:]}")
+        env.setup_nvram = path
+    target = Path(bundle, "firmware", "nvram.bin")
+    temporary = target.with_name("nvram.setup")
+    temporary.write_bytes(env.setup_nvram.read_bytes())
+    temporary.chmod(0o600)
+    os.replace(temporary, target)
+
+
+def typed_keys(com1: bytes) -> str:
+    """The characters the fixture read (`OD8 key <scan> <char>` lines of COM1; a key without a character is `<scan>`)."""
+    text = ""
+    for line in com1.decode("latin-1").splitlines():
+        parts = line.strip().split(" ")
+        if len(parts) == 4 and parts[:2] == ["OD8", "key"]:
+            scan, char = int(parts[2], 16), int(parts[3], 16)
+            text += chr(char) if char else f"<{scan:02x}>"
+    return text
+
+
 class InputPeer:
     """ODIT v2 over fd 4."""
 
@@ -433,25 +517,31 @@ def scenario_manual(env: Env) -> None:
         expect_error(conn, PREPARE_INSTALL, INVALID_ARGUMENT, prepare_payload(edition=1), aux0=2)
 
         rid = send_request(conn, PREPARE_INSTALL, prepare_payload())
-        # In flight: QUERY is answered, STOP and START are `operation_in_progress`.
-        events, (kind, body) = request(conn, v2.QUERY)
-        check(kind == STATE, "QUERY while PREPARE_INSTALL is in flight")
-        expect_error(conn, v2.STOP, OPERATION_IN_PROGRESS)
-        expect_error(conn, v2.START, OPERATION_IN_PROGRESS)
+        if env.stub:
+            # In flight: QUERY is answered, STOP and START are `operation_in_progress`. (The preparation of the real runner on the fixture
+            # medium may end before the second request arrives: a race, so only the stub, which is slow on purpose, is asked.)
+            events, (kind, body) = request(conn, v2.QUERY)
+            check(kind == STATE, "QUERY while PREPARE_INSTALL is in flight")
+            expect_error(conn, v2.STOP, OPERATION_IN_PROGRESS)
+            expect_error(conn, v2.START, OPERATION_IN_PROGRESS)
         events, (kind, body) = read_until_terminal(conn, rid, 30)
         check(kind == ACK, f"ACK of PREPARE_INSTALL, got {kind}: {parse_error(body) if kind == ERROR else ''}")
         progress = [parse_progress(p) for k, p in events if k == PROGRESS]
         check(progress and all(p["request_kind"] == PREPARE_INSTALL for p in progress), "PROGRESS of request kind 14")
         done = [p["completed"] for p in progress]
         # completed/total count the bytes of the CURRENT step: they grow inside the conversion and restart at the next step.
-        check(len(set(done)) >= 4 and done[:4] == sorted(done[:4]) and done[3] > done[0], f"PROGRESS grows: {done}")
+        if env.stub:
+            check(len(set(done)) >= 4 and done[:4] == sorted(done[:4]) and done[3] > done[0], f"PROGRESS grows: {done}")
+        else:
+            # The fixture medium is tiny (steps 2 and 3 of the real runner print a few lines at most): something was counted.
+            check(len(done) >= 1 and done[-1] > 0, f"PROGRESS of the real runner: {done}")
         steps = [p for p in phases(events)]
         check([s["phase"] for s in steps][-1] == PHASE_PREPARED, f"INSTALL_PHASE prepared is the last event: {steps}")
         check({s["step"] for s in steps if s["phase"] == PHASE_PREPARING} >= {1, 2, 3, 6}, f"INSTALL_PHASE steps: {steps}")
         check(all(s["flags"] & FLAG_MANUAL for s in steps), "manual flag in INSTALL_PHASE")
+        state = read_state(bundle)
+        check(state and state["phase"] == "prepared" and state["mode"] == "manual" and state["attempt"] == 1, f"state.json: {state}")
         if env.stub:
-            state = read_state(bundle)
-            check(state and state["phase"] == "prepared" and state["mode"] == "manual" and state["attempt"] == 1, f"state.json: {state}")
             fds = stub_log(bundle, "stub-prepare.json")["fds"]
             check(fds == [3, 4], f"prepare inherits exactly the ISO (3) and the lock (4): {fds}")
             prepare_input = stub_log(bundle, "stub-prepare-input.json")
@@ -464,7 +554,9 @@ def scenario_manual(env: Env) -> None:
         check(steps and steps[-1]["phase"] == PHASE_PREPARED and steps[-1]["attempt"] == 2, f"second attempt: {steps[-1:]}")
 
         # START: INSTALL_PHASE(installing) before the ACK, then the machine runs.
-        events, ack = expect_ack(conn, v2.START)
+        if not env.stub:
+            use_setup_nvram(env, bundle)  # the fixture's applications are unsigned
+        events, ack = expect_ack(conn, v2.START, timeout=60)
         kinds = [k for k, _ in events]
         check(kinds == [INSTALL_PHASE, STATE_CHANGED], f"START events (INSTALL_PHASE, then STATE_CHANGED): {kinds}")
         started = parse_phase(events[0][1])
@@ -513,6 +605,18 @@ def scenario_manual(env: Env) -> None:
             peer.send(peer.motion(2, 100, 200), peer.button(1, True), peer.button(1, False))
             lines = wait_com1(bundle, lambda l: any("epoch=2 page=0 usage=0" in x for x in l) and any("kind=3 flags=0 epoch=2" in x for x in l))
             check(any("kind=2 flags=1 epoch=2 page=0 usage=0 value=0 abs=100,200" in x for x in lines), "motion of epoch 2 reaches the executor")
+        else:
+            # The real runner and the interactive fixture: the first end-to-end proof of the whole chain "input event of the client -> VMHost ->
+            # input pipe -> runner -> xHCI -> guest (ConIn) -> frame in the shared memory -> VMHost -> window".
+            window = Window(host.display)
+            frame_ = wait_frame(window, is_fixture_frame, "the frame of the fixture", GUEST_BOOT_SECONDS)
+            check(window.modes[-1]["active"] and (window.modes[-1]["width"], window.modes[-1]["height"]) == FIXTURE_SIZE, f"MODE of the fixture: {window.modes[-1]}")
+            check(not key_square(frame_, 0), "no key was read yet")
+            peer.send(peer.focus(True))
+            peer.send(peer.key(KEY_A, True), peer.key(KEY_A, False))
+            wait_frame(window, lambda f: key_square(f, 0), "the square of the first key", 120)
+            peer.send(peer.key(0x05, True), peer.key(0x05, False))  # b
+            wait_frame(window, lambda f: key_square(f, 1), "the square of the second key", 120)
 
         stop_started = time.monotonic()
         events, ack = expect_ack(conn, v2.STOP, timeout=15)
@@ -520,10 +624,14 @@ def scenario_manual(env: Env) -> None:
         check(stop_seconds < 5.0, f"STOP took {stop_seconds:.1f} s")
         check([k for k, _ in events] == [STATE_CHANGED], f"STOP of a manual installation sends no INSTALL_PHASE: {[k for k, _ in events]}")
         check(struct.unpack("<III", events[0][1]) == (2, 1, REASON_USER), "STATE_CHANGED running -> stopped")
+        state = read_state(bundle)
+        check(state["phase"] == "installing", f"a manual installation stays `installing` after STOP: {state['phase']}")
         if env.stub:
             check(pid_dead(run_pid, 3), "the executor is gone after STOP (no orphan)")
-            state = read_state(bundle)
-            check(state["phase"] == "installing", f"a manual installation stays `installing` after STOP: {state['phase']}")
+        else:
+            report = json.loads(Path(bundle, "logs", "runner-report.json").read_text())
+            check(report["host_stop"] is True and report["host_stop_reason"] == "sigterm", f"the executor stopped on SIGTERM: {report.get('host_stop_reason')}")
+            check(report["input"]["accepted"] >= 4, f"the executor accepted the keys of the client: {report['input']}")
         v2_exit(host, 0)
     finally:
         host.cleanup()
@@ -570,7 +678,34 @@ def scenario_manual(env: Env) -> None:
             check((from_state, to_state, reason) == (2, 1, REASON_GUEST_SHUTDOWN), f"running -> stopped (guest_shutdown): {(from_state, to_state, reason)}")
             check(read_state(bundle)["phase"] == "installing", "the phase stays `installing` after a guest Shutdown of a manual installation")
         else:
-            raise Failure("this scenario ends the guest through the keys of the stub; run it with the stub")
+            # The real runner: the keys of the user start the "installation" of the fixture and its guest powers off.
+            window = Window(host.display)
+            wait_frame(window, is_fixture_frame, "the frame of the fixture", GUEST_BOOT_SECONDS)
+            peer.hello()
+            peer.accept_flags()
+            peer.send(peer.focus(True))
+            for index, usage in enumerate((0x06, 0x07)):  # c, d
+                peer.send(peer.key(usage, True), peer.key(usage, False))
+                wait_frame(window, lambda f, n=index: key_square(f, n), f"the square of key {index}", 120)
+            peer.send(peer.key(KEY_ENTER, True), peer.key(KEY_ENTER, False))
+            kind, payload = read_unsolicited(conn, 600)
+            check(kind == STATE_CHANGED, f"the end of the machine is STATE_CHANGED, got kind {kind}")
+            check(struct.unpack("<III", payload) == (2, 1, REASON_GUEST_SHUTDOWN), f"running -> stopped (guest_shutdown): {struct.unpack('<III', payload)}")
+            check(read_state(bundle)["phase"] == "installing", "the phase stays `installing` after a guest Shutdown of a manual installation")
+            check(typed_keys(Path(bundle, "logs", "com1.txt").read_bytes()) == "cd\r", "the guest read exactly the keys that were sent")
+            # The fixture's system has a GPT, an ESP and FAT but no `bootmgfw.efi`: FINISH_INSTALL is `install_incomplete` (check 4), nothing changes.
+            before = Path(bundle, "install", "state.json").read_bytes()
+            expect_error(conn, FINISH_INSTALL, INSTALL_INCOMPLETE, aux0=4, timeout=120)
+            check(Path(bundle, "install", "state.json").read_bytes() == before and Path(bundle, "install", "media.raw").exists(), "a refused FINISH_INSTALL changed something")
+            # A new preparation of the installing machine needs the confirmation of the user (`discard_target`).
+            attach_iso(conn, env)
+            expect_error(conn, PREPARE_INSTALL, INSTALL_EXISTS, prepare_payload(flags=1), aux0=PHASE_INSTALLING)
+            events, ack = expect_ack(conn, PREPARE_INSTALL, prepare_payload(flags=3), timeout=120)
+            check(phases(events)[-1]["phase"] == PHASE_PREPARED and phases(events)[-1]["attempt"] == 3, f"attempt 3 after the confirmation: {phases(events)[-1:]}")
+            check(read_state(bundle)["phase"] == "prepared", "the state is prepared again")
+            expect_ack(conn, v2.STOP)
+            v2_exit(host, 0)
+            return
         # FINISH_INSTALL: INSTALL_PHASE(completed) before the ACK; then `install_exists`.
         events, ack = expect_ack(conn, FINISH_INSTALL)
         steps = phases(events)
@@ -609,10 +744,10 @@ def v2_exit(host: Host, status: int) -> None:
 
 
 def scenario_unattended(env: Env) -> None:
-    if not env.stub:
-        return
     password = b"Zx9-secret-pw"
-    for com1 in (True, False):
+    # The fixture's guest cannot write the marker file of the payload disk (its FAT is read-only to the firmware), so against the real runner only
+    # the COM1 source (the test opt-in) completes an installation; the payload source is the stub's.
+    for com1 in (True, False) if env.stub else (True,):
         bundle = env.bundle()
         host = start_host(env, bundle, extra=["--windows-install-test-com1-completion"] if com1 else [],
                           knobs={"OD_STUB_PREPARE_MS": "300", "OD_STUB_UNATTENDED_MS": "1000"})
@@ -626,31 +761,38 @@ def scenario_unattended(env: Env) -> None:
             events, ack = expect_ack(conn, PREPARE_INSTALL, prepare_payload(flags=0, user=b"od8", password=password), timeout=30)
             check(peer.accept_flags() == 1, "ACCEPT carries GUEST_DELIVERY = 1 in every mode (an unattended run discards the records)")
             check(phases(events)[-1]["phase"] == PHASE_PREPARED and not phases(events)[-1]["flags"] & FLAG_MANUAL, "unattended prepared")
-            fds = stub_log(bundle, "stub-prepare.json")["fds"]
-            check(fds == [3, 4, 5], f"prepare of an account inherits the ISO, the lock and the password pipe: {fds}")
-            argv = stub_log(bundle, "stub-prepare.json")["argv"]
-            check(password.decode() not in " ".join(argv), "the password is not in argv")
-            prepare_input = stub_log(bundle, "stub-prepare-input.json")
-            check(prepare_input["password_bytes"] == len(password) and prepare_input["user"] == "od8", f"the child read the password: {prepare_input}")
+            if env.stub:
+                fds = stub_log(bundle, "stub-prepare.json")["fds"]
+                check(fds == [3, 4, 5], f"prepare of an account inherits the ISO, the lock and the password pipe: {fds}")
+                argv = stub_log(bundle, "stub-prepare.json")["argv"]
+                check(password.decode() not in " ".join(argv), "the password is not in argv")
+                prepare_input = stub_log(bundle, "stub-prepare-input.json")
+                check(prepare_input["password_bytes"] == len(password) and prepare_input["user"] == "od8", f"the child read the password: {prepare_input}")
             check(password.decode() not in host.stderr_text(), "the password is not in the VMHost log")
-            events, ack = expect_ack(conn, v2.START)
+            state = read_state(bundle)
+            check(state["phase"] == "prepared" and state["mode"] == "unattended" and "password" not in json.dumps(state), f"state.json: {state}")
+            if not env.stub:
+                use_setup_nvram(env, bundle)  # the fixture's applications are unsigned
+            events, ack = expect_ack(conn, v2.START, timeout=60)
             check([k for k, _ in events] == [INSTALL_PHASE, STATE_CHANGED] and parse_phase(events[0][1])["phase"] == PHASE_INSTALLING, "START of an unattended installation")
-            run_log = stub_log(bundle, "stub-run.json")
-            run_argv = run_log["argv"]
-            check("--input-fd" not in run_argv and "--frame-shm-fd" not in run_argv and run_log["fds"] == [4],
-                  f"unattended run has no input channel and no frame memory (only the lock, 4): {run_log}")
-            check("--parallel" in run_argv, "an unattended installation runs with --parallel")
+            if env.stub:
+                run_log = stub_log(bundle, "stub-run.json")
+                run_argv = run_log["argv"]
+                check("--input-fd" not in run_argv and "--frame-shm-fd" not in run_argv and run_log["fds"] == [4],
+                      f"unattended run has no input channel and no frame memory (only the lock, 4): {run_log}")
+                check("--parallel" not in run_argv, "no mode flag: the execution mode is the executor's (plan) decision")
             # The records of ODIT that reach an unattended run are taken and thrown away (GUEST_DELIVERY = 1): the VMHost neither blocks nor dies.
             peer.send(peer.focus(True), peer.key(KEY_A, True), peer.key(KEY_A, False))
             time.sleep(0.5)
             events, (kind, body) = request(conn, v2.QUERY)
             check(kind == STATE and struct.unpack("<III", body)[0] == 2, "an unattended run still runs after input records")
-            check(run_argv[run_argv.index("--reset-restarts") + 1] == "32", "the restart limit is passed to an installation")
-            check(("--completion-source" in run_argv) == com1, f"--completion-source only with the test flag: {run_argv}")
-            if com1:
-                check(run_argv[run_argv.index("--completion-source") + 1] == "com1", "completion source com1")
+            if env.stub:
+                check(run_argv[run_argv.index("--reset-restarts") + 1] == "32", "the restart limit is passed to an installation")
+                check(("--completion-source" in run_argv) == com1, f"--completion-source only with the test flag: {run_argv}")
+                if com1:
+                    check(run_argv[run_argv.index("--completion-source") + 1] == "com1", "completion source com1")
             # The end: INSTALL_PHASE(completed) first, then STATE_CHANGED(running -> stopped, guest_shutdown); the process stays.
-            kind, payload = read_unsolicited(conn, 15)
+            kind, payload = read_unsolicited(conn, 15 if env.stub else GUEST_BOOT_SECONDS)
             check(kind == INSTALL_PHASE, f"INSTALL_PHASE(completed) precedes STATE_CHANGED, got kind {kind}")
             done = parse_phase(payload)
             check(done["phase"] == PHASE_COMPLETED and bool(done["flags"] & FLAG_TEST_SOURCE) == com1, f"completed phase: {done}")
@@ -659,10 +801,19 @@ def scenario_unattended(env: Env) -> None:
             events, (kind, body) = request(conn, v2.QUERY)
             check(kind == STATE and struct.unpack("<III", body)[0] == 1, "VMHost stays alive in `stopped`")
             # The installed system starts again from the same process; `completed` + START clears install/.
-            events, ack = expect_ack(conn, v2.START)
+            events, ack = expect_ack(conn, v2.START, timeout=60)
             check([k for k, _ in events] == [STATE_CHANGED], "START after completion")
-            expect_ack(conn, v2.STOP, timeout=15)
-            v2_exit(host, 0)
+            if env.stub:
+                expect_ack(conn, v2.STOP, timeout=15)
+                v2_exit(host, 0)
+            else:
+                # The installed system of the fixture (`hello.efi`) prints its line and powers off by itself.
+                kind, payload = read_unsolicited(conn, GUEST_BOOT_SECONDS)
+                check(kind == STATE_CHANGED and struct.unpack("<III", payload) == (2, 1, REASON_GUEST_SHUTDOWN), f"the installed system ended: kind {kind}")
+                check(b"OD-UEFI hello 0.1.0" in Path(bundle, "logs", "com1.txt").read_bytes(), "the installed system printed its line on COM1")
+                check(read_state(bundle) is None and not os.path.exists(os.path.join(bundle, "install", "media.raw")), "install/ was cleared by the run of the installed system")
+                host.sock.close()
+                v2_exit(host, 0)
         finally:
             host.cleanup()
 
@@ -670,7 +821,10 @@ def scenario_unattended(env: Env) -> None:
     bundle = env.bundle()
     Path(bundle, "install").mkdir()
     Path(bundle, "disks", "system.raw").write_bytes(b"")
-    Path(bundle, "install", "state.json").write_text(json.dumps({"schema_version": 2, "mode": "unattended", "phase": "installing", "attempt": 3, "restarts": 0}))
+    Path(bundle, "install", "state.json").write_text(json.dumps({
+        "schema_version": 2, "mode": "unattended", "phase": "installing", "attempt": 3, "restarts": 0, "nonce": "ab" * 16,
+        "edition": {"index": 1, "name": "Windows 11 Pro"}, "updated_at": 1_700_000_000,
+        "iso": {"size_bytes": 1 << 20, "sha256": "cd" * 32}}))
     host = start_host(env, bundle)
     conn = host.conn
     try:
@@ -696,8 +850,22 @@ def scenario_refusals(env: Env) -> None:
     finally:
         host.cleanup()
 
-    if not env.stub:
-        return
+    # No firmware image for `run`: START is `io_error` with ENOENT, and no executor was started. Whatever the runner is.
+    bundle = env.bundle()
+    host = start_host(env, bundle, firmware=str(env.tmp / "missing" / "firmware.bin"))
+    conn = host.conn
+    try:
+        configure(conn, env, boot_media=0)
+        prepare_disk(conn, env)
+        expect_error(conn, v2.START, IO_ERROR, aux0=2)
+        check(not os.path.exists(os.path.join(bundle, "logs", "stub-run.json")), "the executor was not started")
+        events, (kind, body) = request(conn, v2.QUERY)
+        check(kind == STATE and struct.unpack("<III", body)[0] == 1, "stopped after the refused START")
+        expect_ack(conn, v2.STOP)
+        v2_exit(host, 0)
+    finally:
+        host.cleanup()
+
     # A touched disk without a state: the child refuses (`install_exists`), nothing is changed.
     bundle = env.bundle()
     host = start_host(env, bundle)
@@ -726,7 +894,8 @@ def scenario_refusals(env: Env) -> None:
         with open(disk, "wb") as handle:
             handle.truncate(env.disk_bytes)
         disk.write_bytes(b"\x01" * 4096 + disk.read_bytes()[4096:])
-        state = {"schema_version": 2, "mode": old_mode, "phase": old_phase, "attempt": 2, "restarts": 1}
+        state = {"schema_version": 2, "mode": old_mode, "phase": old_phase, "attempt": 2, "restarts": 1, "updated_at": 1_700_000_000,
+                 "iso": {"size_bytes": 1 << 20, "sha256": "cd" * 32}}
         if old_phase == "failed":
             state.update(nonce="ab" * 16, edition={"index": 1, "name": "Pro"}, failure={"code": "host_stop", "message": "stopped"})
         Path(bundle, "install", "state.json").write_text(json.dumps(state))
@@ -742,7 +911,8 @@ def scenario_refusals(env: Env) -> None:
             events, ack = expect_ack(conn, PREPARE_INSTALL, prepare_payload(flags=flags | 2, **account), timeout=30)
             steps = phases(events)
             check(steps and steps[-1]["phase"] == PHASE_PREPARED and steps[-1]["attempt"] == 3, f"prepared again after the confirmation: {steps[-1:]}")
-            check("--discard-target" in stub_log(bundle, "stub-prepare.json")["argv"], "the confirmation reaches the helper")
+            if env.stub:
+                check("--discard-target" in stub_log(bundle, "stub-prepare.json")["argv"], "the confirmation reaches the helper")
             check(disk.stat().st_size == env.disk_bytes and not any(disk.read_bytes()[:17408]), "the target was recreated empty with the same capacity")
             expect_ack(conn, v2.STOP)
             v2_exit(host, 0)
@@ -760,8 +930,17 @@ def scenario_refusals(env: Env) -> None:
         disk = Path(bundle, "disks", "system.raw")
         with open(disk, "r+b") as handle:
             handle.write(b"EFI PART")
-        events, ack = expect_ack(conn, v2.START)
-        check([k for k, _ in events] == [STATE_CHANGED], "a touched target with boot_media = 1 starts the installed system")
+        if env.stub:
+            events, ack = expect_ack(conn, v2.START)
+            check([k for k, _ in events] == [STATE_CHANGED], "a touched target with boot_media = 1 starts the installed system")
+        else:
+            # The real runner starts the installed system only with its NVRAM and TPM state (an installed system always has them): a bundle
+            # with a touched disk and neither is refused by the executor, and VMHost reports it as `io_error` with the executor's words.
+            events, error = expect_error(conn, v2.START, IO_ERROR)
+            check("NVRAM" in error["detail"] and "installed system" in error["detail"], f"the executor's reason reaches the client: {error['detail']}")
+            check(events == [], f"no event before the refusal: {[k for k, _ in events]}")
+            state, = struct.unpack_from("<I", request(conn, v2.QUERY)[1][1])
+            check(state == 1, f"the machine stays stopped after the refusal: state {state}")
         expect_ack(conn, v2.STOP, timeout=15)
         v2_exit(host, 0)
     finally:
@@ -798,7 +977,17 @@ def scenario_refusals(env: Env) -> None:
     try:
         configure(conn, env)
         prepare_disk(conn, env)
-        attach_iso(conn, env)
+        if env.stub:
+            attach_iso(conn, env)
+        else:
+            # The real runner reads the medium: a file that is no ISO is `media_invalid`.
+            junk = env.tmp / "not-an-iso.bin"
+            junk.write_bytes(bytes(3 << 20))
+            fd = os.open(junk, os.O_RDONLY)
+            try:
+                expect_ack(conn, v2.ATTACH, v2.attach_payload(BOOT_MEDIA, 0), [fd])
+            finally:
+                os.close(fd)
         expect_error(conn, PREPARE_INSTALL, MEDIA_INVALID, prepare_payload(), aux0=0)
         check(read_state(bundle) is None and not os.path.exists(os.path.join(bundle, "install", "media.raw")), "nothing stays after media_invalid")
         expect_ack(conn, v2.STOP)
@@ -806,6 +995,8 @@ def scenario_refusals(env: Env) -> None:
     finally:
         host.cleanup()
 
+    if not env.stub:
+        return
     # A child that cannot run (a build without the fixture feature, exit 4): START is refused, the state is still `stopped`.
     bundle = env.bundle()
     host = start_host(env, bundle, knobs={"OD_STUB_UNSUPPORTED": "1"})
@@ -897,6 +1088,7 @@ def scenario_orphans(env: Env) -> None:
         expect_ack(conn, v2.START)
         log = stub_log(bundle, "stub-run.json")
         check("--stop-on-parent-exit" in log["argv"] and "--stop-on-sigterm" in log["argv"], f"run arguments: {log['argv']}")
+        check(log["argv"][log["argv"].index("--firmware") + 1] == str(env.firmware), f"the firmware image is named explicitly: {log['argv']}")
         pid = log["pid"]
         report = Path(bundle, "logs", "stub-run-report.json")
         check(not report.exists(), "no report before the drop")
@@ -1174,7 +1366,10 @@ def main(argv: list[str]) -> int:
         return 1
     finally:
         import shutil
-        shutil.rmtree(env.tmp, ignore_errors=True)
+        if os.environ.get("OD_SMOKE_KEEP"):
+            print(f"kept: {env.tmp}", file=sys.stderr)
+        else:
+            shutil.rmtree(env.tmp, ignore_errors=True)
     print("ok")
     return 0
 

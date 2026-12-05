@@ -43,6 +43,9 @@ struct ControlV2Options {
     /// `--windows-helper PATH`: the `od-runner` of profile 128. Without it the helper is `od-runner` next to this executable, and
     /// without that file the profile is not offered (`CONFIGURE` answers `unsupported`).
     let windowsHelperPath: String?
+    /// `--windows-firmware PATH`: the firmware image for `run` (`--firmware` of the helper). Without it the bundle resource
+    /// `Contents/Resources/Firmware/firmware.bin` next to `Contents/Helpers/`; without that file `START` answers `io_error`.
+    let windowsFirmwarePath: String?
     /// TEST-ONLY `--windows-install-test-com1-completion` (ADR-0034, "Признаки завершения"): `--completion-source com1` for the child.
     let windowsInstallTestCOM1Completion: Bool
     /// TEST-ONLY `--windows-stop-grace-ms N`: the time between SIGTERM and SIGKILL of STOP (default 10 000 ms, INSTALL_MESSAGES.md 6).
@@ -50,7 +53,7 @@ struct ControlV2Options {
 
     static let usage = "usage: od-vmhost --control-v2 --socket-fd FD --bundle PATH [--display-fd FD] [--input-fd FD] "
         + "[--input-version 1|2] [--firmware-owner-test-image PATH [--firmware-owner-conin-test]] [--stage11-agent-probe-test] "
-        + "[--agent-test-inject FD [--agent-test-shutdown-timeout-ms MS]] [--windows-helper PATH] "
+        + "[--agent-test-inject FD [--agent-test-shutdown-timeout-ms MS]] [--windows-helper PATH] [--windows-firmware PATH] "
         + "[--windows-install-test-com1-completion] [--windows-stop-grace-ms MS]"
 
     /// Returns nil when `--control-v2` is absent. Any other problem is a usage error (exit status 2, no frames).
@@ -68,6 +71,7 @@ struct ControlV2Options {
         var stage11AgentProbeTest = false
         var iosurfaceBootstrapFD: Int32?
         var windowsHelperPath: String?
+        var windowsFirmwarePath: String?
         var windowsInstallTestCOM1Completion = false
         var windowsStopGraceMs: UInt32?
         var sawFlag = false
@@ -128,6 +132,11 @@ struct ControlV2Options {
                     throw ControlV2UsageError(message: "--windows-helper must be given once, as an absolute path")
                 }
                 windowsHelperPath = value
+            case "--windows-firmware":
+                guard windowsFirmwarePath == nil, value.hasPrefix("/") else {
+                    throw ControlV2UsageError(message: "--windows-firmware must be given once, as an absolute path")
+                }
+                windowsFirmwarePath = value
             default: throw ControlV2UsageError(message: usage)
             }
             index += 2
@@ -183,6 +192,7 @@ struct ControlV2Options {
                                 firmwareOwnerConInTest: firmwareOwnerConInTest,
                                 stage11AgentProbeTest: stage11AgentProbeTest, iosurfaceBootstrapFD: iosurfaceBootstrapFD,
                                 windowsHelperPath: windowsHelperPath,
+                                windowsFirmwarePath: windowsFirmwarePath,
                                 windowsInstallTestCOM1Completion: windowsInstallTestCOM1Completion,
                                 windowsStopGraceMs: windowsStopGraceMs)
     }
@@ -858,6 +868,7 @@ enum ControlV2Host {
             var configuration = WindowsMachineRunner.Configuration(helperPath: helper, bundlePath: options.bundlePath)
             configuration.lockDescriptor = lock?.fd
             configuration.com1Completion = options.windowsInstallTestCOM1Completion
+            configuration.firmwarePath = options.windowsFirmwarePath ?? WindowsMachineRunner.bundledFirmwarePath()
             if let grace = options.windowsStopGraceMs { configuration.stopGraceSeconds = Double(grace) / 1000 }
             configuration.displayFD = options.displayFD
             windows = WindowsMachineRunner(configuration: configuration)

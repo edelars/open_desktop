@@ -41,9 +41,14 @@ struct WindowsInstallStatus: Equatable {
     var start: WindowsStartDecision?
     /// `target_pristine` of the same answer (informational: VMHost never looks at the disk).
     var targetPristine: Bool?
+    /// `error.code` and `error.message` of the line, when the helper put an `error` into its `status` (state or target undeterminable).
+    var errorCode: String?
+    var errorMessage: String?
     init(phase: InstallPhase, mode: InstallMode? = nil, attempt: UInt32 = 0, restarts: UInt32 = 0,
          failureReason: InstallFailureReason? = nil, completionSource: String? = nil, start: WindowsStartDecision? = nil,
-         targetPristine: Bool? = nil) {
+         targetPristine: Bool? = nil, errorCode: String? = nil, errorMessage: String? = nil) {
+        self.errorCode = errorCode
+        self.errorMessage = errorMessage
         self.start = start
         self.targetPristine = targetPristine
         self.phase = phase
@@ -195,11 +200,13 @@ enum WindowsHelperProtocol {
             start = WindowsStartDecision(action: action, aux0: unsigned(fields["aux0"]), clearInstallDir: (fields["clear_install_dir"] as? Bool) ?? false,
                                          dropBootMedia: (fields["drop_boot_media"] as? Bool) ?? false)
         }
+        let error = object["error"] as? [String: Any]
         return WindowsInstallStatus(
             phase: phase, mode: (object["mode"] as? String).flatMap(InstallMode.init(rawValue:)),
             attempt: UInt32(truncatingIfNeeded: unsigned(object["attempt"])), restarts: UInt32(truncatingIfNeeded: unsigned(object["restarts"])),
             failureReason: failure.flatMap(InstallFailureReason.init(code:)), completionSource: completion, start: start,
-            targetPristine: object["target_pristine"] as? Bool)
+            targetPristine: object["target_pristine"] as? Bool,
+            errorCode: error.map { ($0["code"] as? String) ?? "error" }, errorMessage: error?["message"] as? String)
     }
 }
 
@@ -290,6 +297,10 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
         /// The lock of the bundle that VMHost holds; the child inherits it as descriptor 4 (`--lock-fd 4`).
         var lockDescriptor: Int32?
         var com1Completion = false
+        /// Absolute path of the firmware image that `run` gets as `--firmware` (CLI.md 9.3). The helper would look for it in
+        /// `OD_FIRMWARE_IMAGE` or next to its own executable; VMHost says it explicitly. nil or a missing file: `START` is refused with
+        /// `io_error` (errno ENOENT in `aux0`), the helper is not started.
+        var firmwarePath: String?
         /// STOP: SIGTERM, then SIGKILL after this many seconds (INSTALL_MESSAGES.md 6: 10 s).
         var stopGraceSeconds: Double = 10
         /// Teardown of the control connection while `prepare` runs: SIGTERM, then SIGKILL after this many seconds (CONTROL_PROTOCOL_V2.md 12.2).
@@ -344,6 +355,19 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
         return executable.deletingLastPathComponent().appendingPathComponent("od-runner").path
     }
 
+    /// The firmware image of the application bundle: `Contents/Resources/Firmware/firmware.bin`, seen from `Contents/Helpers/od-vmhost`
+    /// (`tools/build/build_app_bundle.py --with-firmware`).
+    static func bundledFirmwarePath() -> String? {
+        guard let executable = Bundle.main.executableURL else { return nil }
+        return executable.deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Resources/Firmware/firmware.bin").standardizedFileURL.path
+    }
+
+    static func isRegularFile(_ path: String) -> Bool {
+        var info = stat()
+        return stat(path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFREG && access(path, R_OK) == 0
+    }
+
     static func isExecutableFile(_ path: String) -> Bool {
         var info = stat()
         return stat(path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFREG && access(path, X_OK) == 0
@@ -379,10 +403,17 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
             process.terminate(grace: 0.5)
             throw WindowsHelperError.statusUnavailable("timeout")
         }
-        for object in process.takeEvents().reversed() {
-            if let status = WindowsHelperProtocol.status(object) { return status }
-        }
         let exit = process.exit
+        for object in process.takeEvents().reversed() {
+            guard let status = WindowsHelperProtocol.status(object) else { continue }
+            // A status that carries an `error`, or that ended with a code other than 0, is not an answer about the state, even with a `start`
+            // in it: the helper could not determine the state or the target (`target_pristine: null`).
+            if status.errorCode != nil || exit?.exitedNormally != true || exit?.code != 0 {
+                let said = status.errorCode.map { " [\($0)\(status.errorMessage.map { ": " + String($0.prefix(160)) } ?? "")]" } ?? ""
+                throw WindowsHelperError.statusUnavailable("exit \(exit?.code ?? -1) signal \(exit?.signal ?? 0)\(said)")
+            }
+            return status
+        }
         throw WindowsHelperError.statusUnavailable("no status line, exit \(exit?.code ?? -1) signal \(exit?.signal ?? 0)")
     }
 
@@ -459,13 +490,17 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
 
     func startRun(_ options: WindowsRunOptions) throws {
         guard prepare == nil, run == nil else { throw WindowsHelperError.alreadyRunning }
+        // The firmware image is VMHost's to name (the helper started from a copy would not find "od-firmware.bin" next to itself).
+        guard let firmware = configuration.firmwarePath, Self.isRegularFile(firmware) else {
+            throw WindowsHelperError.spawnFailed("the firmware image is not found", ENOENT)
+        }
         // Section 3.1: the capacity is chosen for the largest mode the device can produce, not for the current one; until the device says
         // otherwise it is the whole limit of a slot (virtual memory only, pages appear as they are written).
         let slotCapacity = ExecutorFrameLayout.maxSlotCapacity
         // The input channel (and with it the xHCI of the executor) exists for a manual installation and for the installed system. An
-        // unattended installation gets none: with xHCI the executor cannot run its vCPUs in parallel and the installation would be about six
-        // times slower; its ODIT `ACCEPT` says GUEST_DELIVERY = 0 (`Lifecycle.guestDelivery`). It gets no frame memory either (CLI.md 9.3: "xHCI,
-        // `--input-fd` and `--frame-shm-fd` are not passed") and runs with `--parallel`, which is valid only in an installation mode.
+        // unattended installation gets none (CLI.md 9.3: "xHCI, `--input-fd` and `--frame-shm-fd` are not passed": nobody types into it and
+        // the frame is not shown). The execution mode (`--parallel` or not) is never passed: it is the decision of `od_install::plan` and the
+        // executor's own, the same for every mode (ADR-0034).
         let wantsInput = options.installMode != .unattended
         let input: ExecutorInputPipe?
         let frames: ExecutorFrameReader?
@@ -477,8 +512,8 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
         }
         // `--stop-on-parent-exit`: the death of VMHost is the same soft stop as SIGTERM; it closes the window between the spawn of the child and
         // the start of the watchdog (the watchdog stays as the insurance with the hard limit).
-        var arguments = baseArguments("run") + ["--memory-mib", String(options.memoryMiB), "--stop-on-sigterm", "--stop-on-parent-exit"] + lockArguments
-        if wantsInput { arguments += ["--input-fd", "6", "--frame-shm-fd", "7"] } else { arguments += ["--parallel"] }
+        var arguments = baseArguments("run") + ["--memory-mib", String(options.memoryMiB), "--stop-on-sigterm", "--stop-on-parent-exit", "--firmware", firmware] + lockArguments
+        if wantsInput { arguments += ["--input-fd", "6", "--frame-shm-fd", "7"] }
         // The limit of guest restarts belongs to the installation modes only; the installed system runs under the executor's own policy.
         if options.installMode != nil { arguments += ["--reset-restarts", "32"] }
         // COM1 completion is the test source of an UNATTENDED installation only (INSTALL_MESSAGES.md 6): never for the manual mode,
