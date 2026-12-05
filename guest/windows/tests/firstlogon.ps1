@@ -48,7 +48,9 @@
 [CmdletBinding()]
 param(
     [ValidateSet('FirstLogon', 'Boot')]
-    [string]$Mode = 'FirstLogon'
+    [string]$Mode = 'FirstLogon',
+    # The product does not register the OD8Boot task (ADR-0034, ISSUE-807).
+    [switch]$NoBootTask
 )
 
 Set-StrictMode -Version 2.0
@@ -180,7 +182,7 @@ function Invoke-FirstLogon {
     param([string]$Root, [string]$Nonce, [string]$MarkersPath)
     $status = 'ok'
     try {
-        Register-BootTask
+        if (-not $NoBootTask) { Register-BootTask }
         $hash = Get-StringSha256Hex -Text (Get-BuildString)
     } catch {
         $status = 'fail'

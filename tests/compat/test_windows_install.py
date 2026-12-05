@@ -757,5 +757,371 @@ class MarkerTests(unittest.TestCase):
                 m.launch_boot(opts)
 
 
+REAL_ISO_BUILD = m.quick_iso_build
+
+
+class QuickTests(unittest.TestCase):
+    """quick only orchestrates existing steps: every step function is replaced, no runner and no ISO are used."""
+
+    def setUp(self):
+        import contextlib
+        import io
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        for name in ('image.iso', 'password', 'rom.img', 'od-runner', 'od-image-tool'):
+            (self.root / name).write_bytes(b'x' * 16)
+        os.chmod(self.root / 'password', 0o600)
+        self.out = self.root / 'out'
+        self.calls = []
+        self.expected_build = '26100.1'
+        self.fail_install = False
+        self.collect_code = 0
+        self.output = io.StringIO()
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(contextlib.redirect_stdout(self.output))
+        for name, value in (('probe_runner_multi_disk', {'multi_disk': 'unknown'}), ('probe_runner_tpm_handoff', True),
+                            ('probe_runner_turbo_compat32', True)):
+            stack.enter_context(mock.patch.object(m, name, return_value=value))
+        self.iso_build = None
+        stack.enter_context(mock.patch.object(m, 'quick_iso_build', side_effect=lambda tool, iso, *rest: self.iso_build))
+        stack.enter_context(mock.patch.object(m, 'command', side_effect=self.fake_import))
+        stack.enter_context(mock.patch.object(m, 'stage_media', side_effect=self.fake_stage))
+        stack.enter_context(mock.patch.object(m, 'prepare', side_effect=self.fake_prepare))
+        stack.enter_context(mock.patch.object(m, 'launch_install', side_effect=self.fake_install))
+        stack.enter_context(mock.patch.object(m, 'launch_boot', side_effect=self.fake_boot))
+        stack.enter_context(mock.patch.object(m, 'inspect_collection', return_value=(b'', [], 'removed_or_empty')))
+        stack.enter_context(mock.patch.object(m.subprocess, 'run', side_effect=self.fake_collect))
+
+    def args(self, **override):
+        values = dict(iso=self.root / 'image.iso', password_file=self.root / 'password', out=self.out, rom=self.root / 'rom.img',
+                      runner=self.root / 'od-runner', image_tool=self.root / 'od-image-tool', run_id='quick', target_disk_id=1,
+                      build='26100.1', budget=4_000_000_000_000, boot_budget=1_000_000_000_000, reset_restarts=8,
+                      install_wall_seconds=0, boot_wall_seconds=3600, parallel=True, write_cache=True, turbo_compat32=True)
+        values.update(override)
+        return SimpleNamespace(**values)
+
+    def fake_import(self, args, image_tool=False):
+        self.assertTrue(image_tool)
+        self.assertEqual(args[1], 'import-install-media')
+        self.calls.append('import')
+        Path(args[3]).write_bytes(b'medium')
+        return {'outcome': 'ok', 'verified': 'true', 'published': 'true'}
+
+    def fake_stage(self, opts):
+        self.calls.append('stage')
+        self.assertEqual((opts.target_disk_id, opts.compact_os, opts.product_key_file), (1, 'auto', None))
+        opts.stage_dir.mkdir(mode=0o700)
+        (opts.stage_dir / 'install.raw').write_bytes(b'staged')
+        (opts.stage_dir / 'stage.json').write_text(json.dumps(
+            {'status': 'staged', 'target_disk_id': opts.target_disk_id,
+             'inputs': {'install_media': {'path': str(Path(opts.install_media).resolve())}}}))
+        return 0
+
+    def fake_prepare(self, opts):
+        self.calls.append('prepare')
+        manifest = json.loads(Path(opts.manifest).read_text())
+        self.assertEqual([f['path'] for f in manifest['files']], ['OD8/firstlogon.ps1'])
+        self.assertEqual(manifest['files'][0]['sha256'], m.digest(m.REPO / 'guest/windows/tests/firstlogon.ps1'))
+        run = Path(opts.out_root) / opts.run_id
+        run.mkdir(mode=0o700, parents=True)
+        (run / 'prepare.json').write_text(json.dumps({'status': 'prepared_but_blocked', 'run_id': opts.run_id}))
+        (run / 'target.raw').write_bytes(b'')
+        return 1  # by design: acceptance stays blocked
+
+    def fake_install(self, opts):
+        self.calls.append('install')
+        self.assertEqual((opts.preserve_state, opts.parallel, opts.write_cache, opts.turbo_compat32), (True, True, True, True))
+        self.assertEqual((opts.budget, opts.reset_restarts, opts.wall_seconds), (4_000_000_000_000, 8, 0))
+        launch = Path(opts.out_root) / opts.run_id / 'install-launch'
+        launch.mkdir(mode=0o700)
+        if self.fail_install:
+            (launch / 'launch.json').write_text(json.dumps({'status': 'finished', 'host': {'status': 'timeout'}, 'guest': {'stop_reason': None}}))
+            return 1
+        (launch / 'launch.json').write_text(json.dumps({
+            'status': 'finished', 'host': {'status': 'exited', 'returncode': 0},
+            'guest': {'stop_reason': 'Shutdown', 'runner_status': 'completed'}, 'handoff': 'created'}))
+        (launch / 'install-handoff.json').write_text(json.dumps({'install_payload': {'sha256': 'p'}, 'target': {'sha256': 't'}}))
+        return 1
+
+    def fake_collect(self, argv, **kwargs):
+        self.calls.append('collect')
+        self.assertEqual(argv[2].endswith('windows_collect_logs.py'), True)
+        self.assertIn('--hash-images', argv)
+        run_id, root = argv[argv.index('--run-id') + 1], Path(argv[argv.index('--out-root') + 1])
+        self.assertTrue(run_id.endswith('-install'))
+        if self.collect_code == 0:
+            logs = root / run_id / 'logs'
+            logs.mkdir(parents=True, exist_ok=True)
+            (logs / 'summary.json').write_text(json.dumps({'images': [{'before': {'sha256': 't'}}, {'before': {'sha256': 'p'}}]}))
+        return mock.Mock(returncode=self.collect_code, stdout='', stderr='')
+
+    def fake_boot(self, opts):
+        self.calls.append('boot')
+        self.assertEqual((opts.build, opts.parallel, opts.budget, opts.wall_seconds, opts.turbo_compat32), (self.expected_build, False, 1_000_000_000_000, 3600, True))
+        self.assertEqual(Path(opts.install_summary), self.out / 'collect' / (opts.run_id + '-install') / 'logs/summary.json')
+        launch = Path(opts.out_root) / opts.run_id / 'boot-launch'
+        launch.mkdir(mode=0o700)
+        (launch / 'launch.json').write_text(json.dumps({
+            'status': 'finished', 'host': {'status': 'exited', 'returncode': 0},
+            'guest': {'stop_reason': 'Shutdown', 'runner_status': 'completed'}, 'handoff': 'created'}))
+        (launch / 'boot-handoff.json').write_text('{}')
+        return 1
+
+    def run_quick(self, **override):
+        self.output.truncate(0)
+        self.output.seek(0)
+        self.calls.clear()
+        return m.quick(self.args(**override))
+
+    def test_arguments_parse_with_documented_defaults_and_passthrough(self):
+        argv = ['windows_install.py', 'quick', '--iso', 'a.iso', '--password-file', 'pw', '--out', 'o', '--rom', 'rom']
+        with mock.patch.object(sys, 'argv', argv), mock.patch.object(m, 'quick', return_value=0) as quick:
+            self.assertEqual(m.main(), 0)
+        a = quick.call_args.args[0]
+        self.assertEqual((a.run_id, a.target_disk_id, a.build, a.budget, a.boot_budget, a.reset_restarts, a.install_wall_seconds, a.boot_wall_seconds),
+                         ('quick', 1, None, 4_000_000_000_000, 1_000_000_000_000, 8, 0, 3600))
+        self.assertEqual((a.parallel, a.write_cache, a.turbo_compat32), (False, False, False))
+        self.assertTrue(a.runner.endswith('target/release/od-runner') and a.image_tool.endswith('target/release/od-image-tool'))
+        argv += ['--parallel', '--write-cache', '--turbo-compat32', '--install-wall-seconds', '7200', '--run-id', 'again', '--build', '26100.1742']
+        with mock.patch.object(sys, 'argv', argv), mock.patch.object(m, 'quick', return_value=0) as quick:
+            m.main()
+        a = quick.call_args.args[0]
+        self.assertEqual((a.parallel, a.write_cache, a.turbo_compat32, a.install_wall_seconds, a.run_id, a.build), (True, True, True, 7200, 'again', '26100.1742'))
+        for missing in ('--iso', '--password-file', '--out', '--rom'):
+            trimmed = [x for i, x in enumerate(argv) if not (x == missing or (i and argv[i - 1] == missing))]
+            with self.subTest(missing=missing), mock.patch.object(sys, 'argv', trimmed), mock.patch('sys.stderr'), self.assertRaises(SystemExit):
+                m.main()
+
+    def test_invalid_values_are_refused_before_any_step(self):
+        for override in ({'run_id': '../x'}, {'budget': 4_000_000_000_001}, {'boot_budget': 0}, {'reset_restarts': 33},
+                         {'boot_wall_seconds': 0}, {'build': 'abc'}, {'rom': self.root / 'missing'}):
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                self.run_quick(**override)
+            self.assertEqual(self.calls, [])
+
+    def test_steps_run_in_order_and_blocked_exit_codes_do_not_stop_the_chain(self):
+        self.assertEqual(self.run_quick(), 0)
+        self.assertEqual(self.calls, ['import', 'stage', 'prepare', 'install', 'collect', 'boot'])
+        text = self.output.getvalue()
+        self.assertIn('NOT an S8-24 acceptance', text)
+        self.assertIn('by design (acceptance stays blocked)', text)
+        for name in ('stage', 'prepare', 'install', 'boot'):
+            self.assertTrue((self.out / 'quick-logs' / (name + '.txt')).is_file())
+        self.assertEqual(oct(self.out.stat().st_mode & 0o777), '0o700')
+
+    def test_rerun_after_success_does_nothing_and_overwrites_nothing(self):
+        self.assertEqual(self.run_quick(), 0)
+        before = {p: p.read_bytes() for p in self.out.rglob('*') if p.is_file() and 'quick-logs' not in p.parts}
+        self.assertEqual(self.run_quick(), 0)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(before, {p: p.read_bytes() for p in self.out.rglob('*') if p.is_file() and 'quick-logs' not in p.parts})
+
+    def test_unfinished_install_is_kept_and_only_a_new_run_id_continues(self):
+        self.fail_install = True
+        self.assertEqual(self.run_quick(), 1)
+        self.assertEqual(self.calls, ['import', 'stage', 'prepare', 'install'])
+        self.assertIn('new --run-id', self.output.getvalue())
+        evidence = (self.out / 'runs/quick/install-launch/launch.json').read_bytes()
+        self.assertEqual(self.run_quick(), 1)  # resumed: nothing is rerun, the attempt is not touched
+        self.assertEqual(self.calls, [])
+        self.assertEqual((self.out / 'runs/quick/install-launch/launch.json').read_bytes(), evidence)
+        self.fail_install = False
+        # a new run id reuses the medium and the staging, and repeats prepare and install
+        def fake_collect_second(argv, **kwargs):
+            self.assertEqual(argv[argv.index('--run-id') + 1], 'second-install')
+            logs = Path(argv[argv.index('--out-root') + 1]) / 'second-install/logs'
+            logs.mkdir(parents=True)
+            (logs / 'summary.json').write_text(json.dumps({'images': [{'before': {'sha256': 't'}}]}))
+            self.calls.append('collect')
+            return mock.Mock(returncode=0, stdout='', stderr='')
+        with mock.patch.object(m.subprocess, 'run', side_effect=fake_collect_second), \
+                mock.patch.object(m, 'launch_boot', side_effect=lambda opts: self.calls.append('boot') or 1):
+            self.run_quick(run_id='second', build=None)
+        self.assertEqual(self.calls, ['prepare', 'install', 'collect'])
+
+    def test_boot_needs_build_and_resumes_at_boot(self):
+        self.assertEqual(self.run_quick(build=None), 1)
+        self.assertEqual(self.calls, ['import', 'stage', 'prepare', 'install', 'collect'])
+        self.assertIn('--build', self.output.getvalue())
+        self.assertEqual(self.run_quick(), 0)
+        self.assertEqual(self.calls, ['boot'])
+
+    def test_failed_log_collection_is_retried_alone(self):
+        self.collect_code = 3
+        self.assertEqual(self.run_quick(), 1)
+        self.assertEqual(self.calls[-1], 'collect')
+        self.assertIn('exit code 3', self.output.getvalue())
+        self.collect_code = 0
+        self.assertEqual(self.run_quick(), 0)
+        self.assertEqual(self.calls, ['collect', 'boot'])
+
+    def test_interrupted_leftovers_of_stage_and_prepare_are_replaced_but_unknown_files_are_refused(self):
+        self.assertEqual(self.run_quick(build=None, run_id='first'), 1)
+        shutil.rmtree(self.out / 'stage')
+        (self.out / 'stage').mkdir(mode=0o700)
+        (self.out / 'stage/Autounattend.xml').write_text('secret')
+        shutil.rmtree(self.out / 'runs/first')
+        (self.out / 'runs/first').mkdir()
+        (self.out / 'runs/first/prepare.json').write_text('{"status": "preparing"}')
+        self.run_quick(build=None, run_id='first')
+        self.assertEqual(self.calls[:3], ['stage', 'prepare', 'install'])
+        self.assertIn('removing leftovers', self.output.getvalue())
+        self.assertFalse((self.out / 'stage/Autounattend.xml').exists())
+        shutil.rmtree(self.out / 'stage')
+        (self.out / 'stage').mkdir(mode=0o700)
+        (self.out / 'stage/mine.txt').write_text('user data')
+        with self.assertRaisesRegex(ValueError, 'unexpected files'):
+            self.run_quick(build=None, run_id='first')
+        self.assertEqual((self.out / 'stage/mine.txt').read_text(), 'user data')
+
+    def test_prepare_leftovers_with_an_install_attempt_are_never_removed(self):
+        self.assertEqual(self.run_quick(build=None), 1)
+        (self.out / 'runs/quick/prepare.json').write_text('{"status": "preparing"}')
+        with self.assertRaisesRegex(ValueError, 'install attempt'):
+            self.run_quick(build=None)
+        self.assertTrue((self.out / 'runs/quick/install-launch/launch.json').is_file())
+
+    def test_medium_from_another_iso_or_unpublished_medium_is_refused(self):
+        self.assertEqual(self.run_quick(build=None), 1)
+        (self.root / 'other.iso').write_bytes(b'y' * 32)
+        with self.assertRaisesRegex(ValueError, 'different ISO'):
+            self.run_quick(iso=self.root / 'other.iso')
+        (self.out / 'import.json').unlink()
+        with self.assertRaisesRegex(ValueError, 'not published by quick'):
+            self.run_quick()
+        self.assertEqual(self.calls, [])
+
+    def test_out_directory_must_be_private_and_outside_tracked_tree(self):
+        loose = self.root / 'loose'
+        loose.mkdir(mode=0o755)
+        os.chmod(loose, 0o755)
+        with self.assertRaisesRegex(ValueError, 'owner-private'):
+            self.run_quick(out=loose)
+        with self.assertRaisesRegex(ValueError, 'under work/'):
+            self.run_quick(out=m.REPO / 'tests' / 'quick-out-never-created')
+        self.assertFalse((m.REPO / 'tests' / 'quick-out-never-created').exists())
+        self.assertEqual(self.calls, [])
+
+    def test_runner_without_the_three_disk_topology_is_refused_before_the_import(self):
+        with mock.patch.object(m, 'probe_runner_multi_disk', return_value={'multi_disk': 'rejected_by_parser'}), \
+                self.assertRaisesRegex(ValueError, 's8-20-nvme-fixture'):
+            self.run_quick()
+        self.assertEqual(self.calls, [])
+
+    def test_ctrl_c_during_install_returns_130_and_a_new_run_id_continues(self):
+        def interrupted(opts):
+            self.calls.append('install')
+            (Path(opts.out_root) / opts.run_id / 'install-launch').mkdir(mode=0o700)
+            raise KeyboardInterrupt
+        with mock.patch.object(m, 'launch_install', side_effect=interrupted):
+            self.assertEqual(self.run_quick(build=None), 130)
+        self.assertEqual(self.calls, ['import', 'stage', 'prepare', 'install'])
+        self.assertIn('rerun with the same --out', self.output.getvalue())
+        evidence = (self.out / 'runs/quick/install-launch')
+        self.assertTrue(evidence.is_dir())
+        self.assertEqual(self.run_quick(build=None), 1)  # same run id: attempt is kept, never reused
+        self.assertEqual(self.calls, [])
+        self.assertTrue(evidence.is_dir())
+        def fake_collect_second(argv, **kwargs):
+            logs = Path(argv[argv.index('--out-root') + 1]) / 'second-install/logs'
+            logs.mkdir(parents=True)
+            (logs / 'summary.json').write_text(json.dumps({'images': [{'before': {'sha256': 't'}}]}))
+            self.calls.append('collect')
+            return mock.Mock(returncode=0, stdout='', stderr='')
+        with mock.patch.object(m.subprocess, 'run', side_effect=fake_collect_second):
+            self.assertEqual(self.run_quick(build=None, run_id='second'), 1)
+        self.assertEqual(self.calls, ['prepare', 'install', 'collect'])
+
+    def test_corrupt_stage_json_is_not_deleted(self):
+        self.assertEqual(self.run_quick(build=None), 1)
+        (self.out / 'stage/stage.json').write_text('{not json')
+        with self.assertRaisesRegex(ValueError, 'is not readable JSON; it is not deleted'):
+            self.run_quick(build=None)
+        self.assertEqual((self.out / 'stage/stage.json').read_text(), '{not json')
+        self.assertTrue((self.out / 'stage/install.raw').is_file())
+
+    def test_target_disk_id_that_differs_from_the_staging_is_refused(self):
+        self.assertEqual(self.run_quick(build=None), 1)
+        with self.assertRaisesRegex(ValueError, 'staged for target DiskID 1, not 2'):
+            self.run_quick(build=None, target_disk_id=2)
+        self.assertEqual(self.calls, [])
+
+    def test_leftover_partial_medium_is_removed_before_import(self):
+        self.out.mkdir(mode=0o700)
+        (self.out / 'media.raw.partial').write_bytes(b'half')
+        self.assertEqual(self.run_quick(build=None), 1)
+        self.assertEqual(self.calls[0], 'import')
+        self.assertFalse((self.out / 'media.raw.partial').exists())
+        self.assertIn('removing leftover of an interrupted import', self.output.getvalue())
+
+    def test_prepare_partial_files_are_replaced_but_a_stranger_is_not(self):
+        self.assertEqual(self.run_quick(build=None, run_id='first'), 1)
+        shutil.rmtree(self.out / 'runs/first')
+        (self.out / 'runs/first').mkdir()
+        (self.out / 'runs/first/install-payload.raw.partial').write_bytes(b'half')
+        (self.out / 'runs/first/nvram.bin.partial').write_bytes(b'half')
+        self.run_quick(build=None, run_id='first')
+        self.assertEqual(self.calls[:2], ['prepare', 'install'])
+        shutil.rmtree(self.out / 'runs/first')
+        (self.out / 'runs/first').mkdir()
+        (self.out / 'runs/first/notes.txt').write_text('mine')
+        with self.assertRaisesRegex(ValueError, 'unexpected files'):
+            self.run_quick(build=None, run_id='first')
+        self.assertEqual((self.out / 'runs/first/notes.txt').read_text(), 'mine')
+
+    def test_two_quick_runs_in_one_out_are_refused(self):
+        self.out.mkdir(mode=0o700)
+        with m.quick_lock(self.out):
+            with self.assertRaisesRegex(ValueError, 'another quick run'):
+                self.run_quick()
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.run_quick(build=None), 1)  # the lock is released on exit
+        self.assertEqual(self.calls[0], 'import')
+
+    def test_password_file_must_be_private_and_not_tracked(self):
+        os.chmod(self.root / 'password', 0o644)
+        with self.assertRaisesRegex(ValueError, 'no group or other permission bits'):
+            self.run_quick()
+        self.assertEqual(self.calls, [])
+        os.chmod(self.root / 'password', 0o600)
+        with self.assertRaisesRegex(ValueError, 'must be under work/'):
+            m.quick_check_password_file(m.REPO / 'tests' / 'quick-password-never-read')
+        # after stage the file is not read at all: a loosened mode no longer matters, and the rerun says so
+        self.assertEqual(self.run_quick(build=None), 1)
+        os.chmod(self.root / 'password', 0o644)
+        self.run_quick(build=None)
+        self.assertIn('--password-file is not read', self.output.getvalue())
+
+    def test_build_is_taken_from_the_iso_metadata_when_not_given(self):
+        self.iso_build = '26100.1742'
+        self.expected_build = '26100.1742'
+        self.assertEqual(self.run_quick(build=None), 0)
+        self.assertEqual(self.calls[-1], 'boot')
+        self.assertIn('build expectation 26100.1742 taken from the ISO metadata', self.output.getvalue())
+
+    def test_missing_build_in_the_iso_metadata_keeps_the_stop_after_collect(self):
+        self.iso_build = None
+        self.assertEqual(self.run_quick(build=None), 1)
+        self.assertEqual(self.calls[-1], 'collect')
+        self.assertIn('the ISO does not state the build', self.output.getvalue())
+        self.assertIn('not a desktop', self.output.getvalue())
+
+    def test_iso_build_parser_reads_the_edition_line_only(self):
+        output = 'command=install-editions\neditions=2\nedition.1.name=Home\nedition.1.build=26100.1\nedition.6.name=Pro\n'
+        with mock.patch.object(m.subprocess, 'run', return_value=mock.Mock(returncode=0, stdout=output, stderr='')) as run:
+            self.assertEqual(REAL_ISO_BUILD(self.root / 'tool', self.root / 'a.iso', 1), '26100.1')
+            self.assertEqual(run.call_args.args[0][1:], ['install-editions', '--iso', str(self.root / 'a.iso')])
+            self.assertIsNone(REAL_ISO_BUILD(self.root / 'tool', self.root / 'a.iso', 6))  # no build key: not stated
+            self.assertIsNone(REAL_ISO_BUILD(self.root / 'tool', self.root / 'a.iso', 7))
+        bad = 'edition.6.build=not-a-build\n'
+        with mock.patch.object(m.subprocess, 'run', return_value=mock.Mock(returncode=0, stdout=bad, stderr='')):
+            self.assertIsNone(REAL_ISO_BUILD(self.root / 'tool', self.root / 'a.iso'))
+        with mock.patch.object(m.subprocess, 'run', return_value=mock.Mock(returncode=2, stdout='', stderr='usage')):
+            self.assertIsNone(REAL_ISO_BUILD(self.root / 'tool', self.root / 'a.iso'))
+        with mock.patch.object(m.subprocess, 'run', side_effect=OSError):
+            self.assertIsNone(REAL_ISO_BUILD(self.root / 'tool', self.root / 'a.iso'))
+
 if __name__ == '__main__':
     unittest.main()

@@ -56,6 +56,8 @@ memory forms. S2-37be добавил CVTSD2SS: обновляется тольк
 | Форматы и проверка Secure Boot без I/O, включая разбор PE32+ и Authenticode, общие для firmware и защищённой границы NVRAM ([ADR-0011](decisions/ADR-0011-secure-boot-keys.md)) | `crates/od-uefi-security/src/` |
 | Процессор команд TPM 2.0 и его состояние: чистая логика без шины и устройств; CRB-устройство остаётся в `od-machine` (решение D8, [ADR-0009](decisions/ADR-0009-vtpm-placement-and-crypto.md)) | `crates/od-tpm/src/` (фаза A — S7-21: команды Startup/Capability/Random/PCR/Hash/Clock; фаза B, срез A — S7-23: модули `hierarchy.rs` (иерархии, seeds, auth, enables, Clear), `session.rs` (HMAC-сессии, StartAuthSession, FlushContext), `nv.rs` (база NV-индексов), `crypto.rs` (HMAC/KDFa на крейте `hmac`, RSA-2048 на `rsa` и ECC P-256 на `p256`); фаза B, срез B — S7-23: модули `object.rs` (объекты, шаблоны, вывод primary-ключей, защита `outPrivate`) и `object_cmd.rs` (`CreatePrimary`, `Create`, `Load`, `LoadExternal`, `ReadPublic`, `Unseal`, `EvictControl`, `Sign`, `VerifySignature`); фаза B, срез C1 — S7-23: модули `asym.rs` (`RSA_Encrypt`, `RSA_Decrypt`, `ECDH_ZGen`), `da.rs` (защита от подбора, `DictionaryAttackLockReset`, `DictionaryAttackParameters`) и `snapshot.rs` (кодек payload snapshot `ODTPMSTA`, v3 начиная со среза C3); фаза B, срез C2 — S7-23: модули `policy.rs` (policy-сессии, `Policy*`, проверка авторизации policy-сессией), `context.rs` (`ContextSave`, `ContextLoad`) и `attest.rs` (`TPM2_HMAC`, `Quote`, `Certify`); фаза B, срез C3 — S7-23: модуль `paramenc.rs` (шифрование параметров сессий, AES-128-CFB и XOR), NV counter/bits/extend (`nv.rs`), `GetTime` и NULL `signHandle` (`attest.rs`); legacy-шаблоны EK L-1/L-2 и NV-контракт — S7-23, производственный издатель и PTP 1.07 отслеживаются в VTPM) |
 | Формат диска, метаданные и контейнер снимка | `crates/od-storage/src/` |
+| Подготовка и проверка установки гостевой ОС из ISO (крейт существует, реализован частично; приводится к ADR-0034): ответ-файл, диск полезной нагрузки с nonce, NVRAM с Secure Boot по умолчанию, `install/state.json`, план запуска, признаки завершения ([ADR-0034](decisions/ADR-0034-windows-install-from-iso-route.md)) | `crates/od-install/src/` |
+| Гостевые скрипты установки Windows (`od8prep.cmd`) — **планируется** (срез 3 плана установки); до создания каталога лежат `tools/build/od8prep.cmd` и `guest/windows/tests/firstlogon.ps1`. Продуктовый `firstlogon` — тот же скрипт с параметром `-NoBootTask` (E16 ADR-0034), отдельной копии нет | `guest/windows/setup/` |
 | macOS host-примитивы, JIT memory, glue C ABI | `crates/od-host/src/` |
 | Общие генераторы/сравнение/сокращение тестов | `crates/od-testkit/src/` |
 | Общий публичный host C ABI header | `include/open_desktop/` |
@@ -128,6 +130,9 @@ raw `execution_kind=unknown`, отдельная physical acceptance остаё�
 
 - Прошивка: `firmware/uefi/` — отдельный Cargo-проект вне корневого workspace (корневой `Cargo.toml` перечисляет его в `exclude`, в `members` его нет). Он собирается для guest-target `x86_64-unknown-none` скриптом `tools/build/build_firmware.py`, а его host-side тесты запускаются `cargo test --manifest-path firmware/uefi/Cargo.toml --offline`; `cargo check --workspace` прошивку не проверяет. Команды, версии и карта модулей — в `firmware/uefi/README.md`.
 - vTPM: процессор команд, состояние и кодек persistent state — `crates/od-tpm/`; CRB-регистры и выдача байтов state host-стороне — `od-machine`; клиент TCG2 и measured boot — `firmware/uefi/`; защита ключей и хранение — этап 9 (S9-27). Crate создан в S7-21 (фаза A), каталог `crates/od-tpm/src` внесён в машиночитаемый перечень ниже.
+- Установка гостевой ОС из ISO: подготовка (разбор настроек, ответ-файл, диск полезной нагрузки, NVRAM, состояние, признаки завершения) — `crates/od-install`; запись и чтение образов и носителя — `od-storage`; исполнение на переходный период — дочерний `od-runner` (подкоманда `windows-install`) под VMHost, а не код в `od-machine`; управление и протокол — `apps/` и `protocols/control/INSTALL_MESSAGES.md`. Гостевые скрипты Setup принадлежат `guest/windows/setup/` (планируется), а не `tools/` и не `crates/`. Условия замены переходного исполнения — [ADR-0034](decisions/ADR-0034-windows-install-from-iso-route.md).
+- Ручная установка и ввод в гостя (редакция 2026-12-05, контракты среза I-0, **реализации нет**): режимы `manual` и `unattended` — [ADR-0034](decisions/ADR-0034-windows-install-from-iso-route.md); байты канала ввода (pipe с заголовком `ODEI` и записями `od_input_event_v1`) и кадрового канала (разделяемая память, два слота) между VMHost и дочерним `od-runner` — `protocols/control/EXECUTOR_CHANNELS_V1.md`; завершение ручной установки — `FINISH_INSTALL` в `protocols/control/INSTALL_MESSAGES.md`. Путь ввода: `INPUT_TRANSPORT_V2` → VMHost → канал исполнителя → адаптер `od-host` → xHCI. План — `work/iso-ui/PLAN-INPUT.md`. Общие эталоны `install/state.json` для тестов обеих реализаций (Rust `od-install` и Swift `InstallState`) — `protocols/control/fixtures/install_state/` (допустимые `valid-*.json` читаются, недопустимые `invalid-*.json` отвергаются, правило и имена — `README.md` каталога; тест Rust — `crates/od-install/tests/state_fixtures.rs`).
+- Тестовая оснастка маршрута установки из ISO (срез 5 плана установки): `firmware/uefi/tests/apps/install-fixture` — тестовое UEFI-приложение, имитация установки для маршрута ISO; `tools/build/make_install_fixture_iso.py` — генератор синтетического установочного ISO; `tests/system/install_fixture_route_smoke.py` — смоук маршрута. Описание и команды — [testing/FIRMWARE.md](testing/FIRMWARE.md), раздел «Фикстур маршрута установки из ISO».
 - Гостевое устройство: модель и guest-visible registers — в `od-machine`; системный backend — в host-слое; guest driver — в `guest/`; wire contract — в `protocols/guest/`.
 - Снимок: остановка CPU/I/O и сбор согласованного состояния — в `od-machine`; запись контейнера/дисковых данных — в `od-storage`.
 - JIT: блоки и dispatcher — в `od-jit`; отображение исполняемой памяти через macOS — в `od-host`, предоставляемое через узкий интерфейс.
@@ -153,6 +158,8 @@ od-machine --> od-uefi-security (защищённый путь NVRAM, S7-24)
 od-uefi-security --> только общие криптобиблиотеки (ADR-0009 / ADR-0011)
 od-jit --> od-isa
 od-storage --> стандартные библиотеки / внедрённый storage I/O contract
+od-install --> od-storage / общие библиотеки (ADR-0034); crate'ов CPU, JIT и host не использует
+tools/runner (подкоманда windows-install) --> od-install
 od-testkit --> od-isa; прочие компоненты только для проверок
 tools --> необходимые библиотеки
 ```
@@ -195,6 +202,7 @@ crates/od-isa/src
 crates/od-jit/src
 crates/od-machine/src
 crates/od-storage/src
+crates/od-install/src
 crates/od-tpm/src
 crates/od-uefi-security/src
 crates/od-host/src

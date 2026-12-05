@@ -462,6 +462,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "od-install"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "od-storage",
+ "serde_json",
+ "sha2 0.11.1",
+]
+
+[[package]]
 name = "od-isa"
 version = "0.1.0"
 

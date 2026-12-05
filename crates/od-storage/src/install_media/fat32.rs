@@ -108,6 +108,21 @@ impl Volume {
         })
     }
 
+    /// Bytes that [`emit`](Self::emit) passes to `put`: the boot and FSInfo
+    /// sectors (twice), both FATs, every directory and every file.
+    pub(super) fn emitted_bytes(&self) -> u64 {
+        let sector = u64::from(SECTOR);
+        let data: u64 = self
+            .allocations
+            .iter()
+            .map(|run| match &run.data {
+                Data::Directory(bytes) => bytes.len() as u64,
+                Data::File(file) => file.length(),
+            })
+            .sum();
+        4 * sector + 2 * u64::from(self.fat_sectors) * sector + data
+    }
+
     pub(super) fn sectors(&self) -> u32 {
         self.partition_sectors
     }

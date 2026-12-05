@@ -205,6 +205,25 @@ pub fn publish_no_replace(
     publish_checking(partial, target, writer, &mut |_| {})
 }
 
+/// Removes the name `partial` if, and only if, it still names the file with
+/// `identity` (`(st_dev, st_ino)` from [`HostFileStorage::file_identity`] of
+/// the writer that created it): the abandoned output of a failed or cancelled
+/// write. Returns whether a name was removed. A name that is missing or has
+/// been replaced by another file is left alone (`Ok(false)`): without
+/// namespace guarantees only a name that is provably this writer's own is
+/// ever removed.
+pub fn discard_partial(partial: &Path, identity: (u64, u64)) -> io::Result<bool> {
+    match std::fs::symlink_metadata(partial) {
+        Ok(meta) if (meta.dev(), meta.ino()) == identity => {
+            std::fs::remove_file(partial)?;
+            Ok(true)
+        }
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// Points inside [`publish_checking`] where tests can act.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PublishStage {
@@ -486,6 +505,22 @@ mod tests {
         );
         assert_eq!(std::fs::read(&target).expect("read"), BYTES);
         assert_eq!(std::fs::read(&partial).expect("read"), b"new bytes");
+    }
+
+    #[test]
+    fn discard_partial_removes_only_the_name_of_the_held_file() {
+        let dir = TempDir::new();
+        let partial = dir.file("x.partial", BYTES);
+        let writer = writer_for(&partial);
+        let identity = writer.file_identity().expect("identity");
+        assert!(discard_partial(&partial, identity).expect("discard"));
+        assert!(!partial.exists());
+        // Nothing left to remove.
+        assert!(!discard_partial(&partial, identity).expect("again"));
+        // Another file under the name stays.
+        dir.file("x.partial", b"someone else");
+        assert!(!discard_partial(&partial, identity).expect("other"));
+        assert_eq!(std::fs::read(&partial).expect("read"), b"someone else");
     }
 
     #[test]

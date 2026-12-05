@@ -3,6 +3,7 @@ use crate::io::{CheckedStorage, StorageBackend};
 use super::ImportError;
 use super::wim;
 
+#[derive(Clone)]
 pub(super) enum Name {
     Short([u8; 11]),
     Long(String),
@@ -103,16 +104,19 @@ fn valid_component(part: &str) -> bool {
             .all(|byte| (0x20..0x7f).contains(&byte) && !b"\"*/:<>?\\|".contains(&byte))
 }
 
+#[derive(Clone)]
 pub(super) struct Entry {
     pub(super) name: Name,
     pub(super) contents: Contents,
 }
 
+#[derive(Clone)]
 pub(super) enum Contents {
     Directory(Vec<Entry>),
     File(FileData),
 }
 
+#[derive(Clone)]
 pub(super) enum FileData {
     Source(File),
     SplitWim(wim::Part),
@@ -140,11 +144,13 @@ impl FileData {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Extent {
     pub(super) offset: u64,
     pub(super) length: u64,
 }
 
+#[derive(Clone)]
 pub(super) struct File {
     pub(super) length: u64,
     extents: Vec<Extent>,

@@ -171,6 +171,7 @@ class Options:
     device_encryption: str = "prevent"
     product_key: Optional[str] = field(default=None, repr=False)
     compact_os: str = "auto"
+    boot_task: str = "register"
 
 
 def _q(tag: str) -> str:
@@ -216,8 +217,8 @@ def size_check_command(disk_id: int, disk_size_gib: int) -> str:
     )
 
 
-def payload_launch_command(label: str, directory: str, script: str) -> str:
-    """Сбрасывает AutoLogonCount, затем запускает script с тома label."""
+def payload_launch_command(label: str, directory: str, script: str, boot_task: str = "register") -> str:
+    """Сбрасывает AutoLogonCount, затем запускает script с тома label (без задачи OD8Boot при boot_task=none)."""
     finder = (
         "& reg.exe add 'HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon' "
         "/v AutoLogonCount /t REG_DWORD /d 0 /f;"
@@ -229,7 +230,8 @@ def payload_launch_command(label: str, directory: str, script: str) -> str:
         "if(-not $v){Start-Sleep -Seconds 2}};"
         "if(-not $v){exit 2};"
         "& powershell.exe -NoProfile -ExecutionPolicy Bypass -File "
-        f"('{{0}}:\\{directory}\\{script}' -f $v.DriveLetter);"
+        f"('{{0}}:\\{directory}\\{script}' -f $v.DriveLetter)"
+        f"{' -NoBootTask' if boot_task == 'none' else ''};"
         "exit $LASTEXITCODE"
     )
     return f'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "{finder}"'
@@ -319,7 +321,7 @@ def _oobe_pass(root: ET.Element, opts: Options) -> None:
     commands = _el(shell, "FirstLogonCommands")
     command = _el(commands, "SynchronousCommand", add=True)
     _el(command, "Order", "1")
-    _el(command, "CommandLine", payload_launch_command(opts.payload_label, opts.payload_dir, FIRSTLOGON_SCRIPT))
+    _el(command, "CommandLine", payload_launch_command(opts.payload_label, opts.payload_dir, FIRSTLOGON_SCRIPT, opts.boot_task))
     _el(command, "Description", "Limit AutoLogon and run firstlogon.ps1")
 
 
@@ -345,6 +347,8 @@ def validate_options(opts: Options) -> None:
         raise UnattendError("image-index must be in 1..99")
     if opts.device_encryption not in ("prevent", "allow"):
         raise UnattendError("device-encryption must be prevent or allow")
+    if opts.boot_task not in ("register", "none"):
+        raise UnattendError("boot-task must be register or none")
     if not opts.password or any(ch in opts.password for ch in "\r\n\0"):
         raise UnattendError("password must be a non-empty single line")
     if not _is_xml10_text(opts.password):
@@ -469,6 +473,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--payload-label", default="OD8PAYLOAD", help="payload volume label (only OD8PAYLOAD is supported)")
     parser.add_argument("--payload-dir", default="OD8", help="payload directory (only OD8 is supported)")
     parser.add_argument("--device-encryption", choices=("prevent", "allow"), default="prevent", help="prevent: emit PreventDeviceEncryption=true (default; S8-05 decision accepted by architecture review); allow: emit nothing")
+    parser.add_argument("--boot-task", choices=("register", "none"), default="register", help="register: firstlogon.ps1 registers the OD8Boot task (the verification pipeline); none: it is started with -NoBootTask (the product)")
     return parser.parse_args(argv)
 
 
@@ -493,6 +498,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             device_encryption=args.device_encryption,
             product_key=read_product_key(args.product_key_file) if args.product_key_file is not None else None,
             compact_os=args.compact_os,
+            boot_task=args.boot_task,
         )
         data = build_unattend(opts)
         write_atomic(args.output, data)

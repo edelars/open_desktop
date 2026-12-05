@@ -1,0 +1,17 @@
+{
+  "schema_version": 2,
+  "mode": "unattended",
+  "phase": "prepared",
+  "attempt": 1,
+  "iso": {
+    "sha256": "abababababababababababababababababababababababababababababababab",
+    "size_bytes": 7000000000
+  },
+  "restarts": -1,
+  "updated_at": 1700000000,
+  "nonce": "0123456789abcdef0123456789abcdef",
+  "edition": {
+    "index": 2,
+    "name": "Windows 11 Pro"
+  }
+}

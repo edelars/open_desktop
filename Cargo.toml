@@ -5,6 +5,7 @@ members = [
     "crates/od-jit",
     "crates/od-machine",
     "crates/od-storage",
+    "crates/od-install",
     "crates/od-tpm",
     "crates/od-uefi-security",
     "crates/od-host",

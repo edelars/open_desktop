@@ -78,6 +78,7 @@ struct Row {
     sha1: [u8; 20],
 }
 
+#[derive(Clone)]
 pub(super) struct Part {
     header: [u8; HEADER_BYTES],
     payload: File,
@@ -325,6 +326,299 @@ fn build_part(
         lookup: table,
         xml: File::new(xml.stored_bytes, xml_ranges)?,
     })
+}
+
+/// One image of the install WIM: what Setup lists as an edition.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Edition {
+    /// `INDEX` of the image (the 1-based number Setup and `/IMAGE/INDEX` use).
+    pub index: u32,
+    /// `NAME`, for example `Windows 11 Pro`; empty if the image has none.
+    pub name: String,
+    pub display_name: Option<String>,
+    pub description: Option<String>,
+    /// `EDITIONID` of the `WINDOWS` block, for example `Professional`.
+    pub edition_id: Option<String>,
+    /// `<BUILD>.<SPBUILD>` from `WINDOWS/VERSION` (for example `26100.1`), the
+    /// build that the installed system reports before any update; `None`
+    /// unless both are there and numeric.
+    pub build: Option<String>,
+}
+
+impl Edition {
+    /// What to show a person: the display name, else the name.
+    pub fn label(&self) -> &str {
+        self.display_name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&self.name)
+    }
+}
+
+/// The longest text of a field in bytes (UTF-8); `edition.name` of
+/// `install/state.json` has the same limit.
+const MAX_FIELD_BYTES: usize = 256;
+/// More images than this are not read (a WIM of a Windows ISO has a handful).
+const MAX_EDITIONS: usize = 1024;
+
+/// The editions of `sources/install.wim` in `tree`. Only the header and the
+/// XML resource are read. An ISO that has only `install.esd` (LZMS, which this
+/// crate does not read or convert) is `Unsupported("install_esd")`.
+pub(super) fn editions<B: StorageBackend>(
+    source: &CheckedStorage<B>,
+    tree: &[Entry],
+) -> Result<Vec<Edition>, ImportError> {
+    let sources = tree
+        .iter()
+        .find(|entry| entry.name.eq_ignore_ascii_case("sources"))
+        .and_then(|entry| match &entry.contents {
+            Contents::Directory(children) => Some(children),
+            Contents::File(_) => None,
+        })
+        .ok_or(ImportError::Unsupported("install_image_missing"))?;
+    let find = |name: &str| {
+        sources
+            .iter()
+            .find(|entry| entry.name.eq_ignore_ascii_case(name))
+    };
+    let Some(Entry {
+        contents: Contents::File(FileData::Source(file)),
+        ..
+    }) = find("install.wim")
+    else {
+        return Err(ImportError::Unsupported(if find("install.esd").is_some() {
+            "install_esd"
+        } else {
+            "install_image_missing"
+        }));
+    };
+    if file.length < HEADER_BYTES as u64 {
+        return Err(ImportError::Corrupt("wim_header"));
+    }
+    let mut header = [0; HEADER_BYTES];
+    file.read_exact_at(source, 0, &mut header)?;
+    if &header[..8] != b"MSWIM\0\0\0" || le32(&header, 8) != HEADER_BYTES as u32 {
+        return Err(ImportError::Unsupported("wim_profile"));
+    }
+    let image_count = le32(&header, 44);
+    let xml = Resource::parse(&header[72..96]);
+    xml.table_or_xml(MAX_XML_BYTES)?;
+    xml.bounds(file.length)?;
+    if xml.stored_bytes < 2 || !xml.stored_bytes.is_multiple_of(2) {
+        return Err(ImportError::Corrupt("wim_metadata_length"));
+    }
+    let mut bytes = vec![0; xml.stored_bytes as usize];
+    file.read_exact_at(source, xml.offset, &mut bytes)?;
+    if bytes[..2] != [0xff, 0xfe] {
+        return Err(ImportError::Unsupported("wim_xml_encoding"));
+    }
+    let editions = parse_editions_xml(&bytes);
+    if editions.len() != image_count as usize {
+        return Err(ImportError::Corrupt("wim_image_count"));
+    }
+    // The indexes are what `/IMAGE/INDEX` names: exactly 1..=image_count, once each.
+    let mut indexes: Vec<u32> = editions.iter().map(|edition| edition.index).collect();
+    indexes.sort_unstable();
+    if !indexes.iter().copied().eq(1..=image_count) {
+        return Err(ImportError::Corrupt("wim_image_index"));
+    }
+    Ok(editions)
+}
+
+/// Reads the images out of the XML metadata of a WIM (UTF-16LE, usually with
+/// a byte order mark). Not a general XML parser: it follows the tags, ignores
+/// what it does not know, takes the `NAME`, `DESCRIPTION` and `DISPLAYNAME`
+/// elements that are direct children of an `IMAGE`, and the first `EDITIONID`
+/// anywhere inside it. Damaged input gives what could be read: an `IMAGE`
+/// that is cut off before its end tag, or has no usable `INDEX`, is left out,
+/// and reading stops at the first tag that never closes.
+pub fn parse_editions_xml(bytes: &[u8]) -> Vec<Edition> {
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .collect();
+    let units = units.strip_prefix(&[0xfeff]).unwrap_or(&units);
+    let text: String = char::decode_utf16(units.iter().copied())
+        .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect();
+
+    let mut editions = Vec::new();
+    // The image being read: its edition, the open elements below it, the
+    // text of the innermost.
+    let mut image: Option<Edition> = None;
+    let mut open: Vec<String> = Vec::new();
+    // `BUILD` and `SPBUILD` of the image being read.
+    let mut build_parts: (Option<String>, Option<String>) = (None, None);
+    let mut field = String::new();
+    let mut rest = text.as_str();
+    while let Some(start) = rest.find('<') {
+        if image.is_some() {
+            field.push_str(&rest[..start]);
+        }
+        rest = &rest[start..];
+        if let Some(body) = rest.strip_prefix("<![CDATA[") {
+            let Some(end) = body.find("]]>") else { break };
+            if image.is_some() {
+                field.push_str(&body[..end]);
+            }
+            rest = &body[end + 3..];
+            continue;
+        }
+        let skip = if rest.starts_with("<!--") {
+            "-->"
+        } else if rest.starts_with("<?") {
+            "?>"
+        } else {
+            ">"
+        };
+        let Some(end) = rest.find(skip) else { break };
+        let tag = &rest[1..end];
+        rest = &rest[end + skip.len()..];
+        if skip != ">" {
+            continue;
+        }
+        if let Some(name) = tag.strip_prefix('/') {
+            let name = name.trim();
+            let Some(edition) = image.as_mut() else {
+                continue;
+            };
+            if open.is_empty() {
+                if name == "IMAGE" {
+                    if let (Some(build), Some(service_pack)) = build_parts.clone() {
+                        edition.build = Some(format!("{build}.{service_pack}"));
+                    }
+                    editions.extend(image.take());
+                    if editions.len() == MAX_EDITIONS {
+                        break;
+                    }
+                }
+            } else if open.last().is_some_and(|last| last == name) {
+                let value = decode_text(&field);
+                match (open.len(), name) {
+                    (1, "NAME") => edition.name = value,
+                    (1, "DISPLAYNAME") => edition.display_name = Some(value),
+                    (1, "DESCRIPTION") => edition.description = Some(value),
+                    (_, "EDITIONID") if edition.edition_id.is_none() => {
+                        edition.edition_id = Some(value);
+                    }
+                    (3, "BUILD" | "SPBUILD") if open[0] == "WINDOWS" && open[1] == "VERSION" => {
+                        let number = (!value.is_empty()
+                            && value.len() <= 10
+                            && value.bytes().all(|byte| byte.is_ascii_digit()))
+                        .then_some(value);
+                        if name == "BUILD" {
+                            build_parts.0 = number;
+                        } else {
+                            build_parts.1 = number;
+                        }
+                    }
+                    _ => {}
+                }
+                open.pop();
+                field.clear();
+            }
+            continue;
+        }
+        let self_closing = tag.ends_with('/');
+        let tag = tag.trim_end_matches('/');
+        let (name, attributes) = tag.split_once(char::is_whitespace).unwrap_or((tag, ""));
+        match image {
+            None if name == "IMAGE" => {
+                // An image without a usable index is skipped along with its content.
+                let index = attribute(attributes, "INDEX").and_then(|v| v.trim().parse().ok());
+                if let (Some(index), false) = (index.filter(|index| *index != 0), self_closing) {
+                    image = Some(Edition {
+                        index,
+                        name: String::new(),
+                        display_name: None,
+                        description: None,
+                        edition_id: None,
+                        build: None,
+                    });
+                    build_parts = (None, None);
+                    open.clear();
+                    field.clear();
+                }
+            }
+            Some(_) if !self_closing => {
+                open.push(name.to_owned());
+                field.clear();
+            }
+            _ => {}
+        }
+    }
+    editions
+}
+
+/// The value of attribute `name` in the text of a start tag.
+fn attribute<'a>(attributes: &'a str, name: &str) -> Option<&'a str> {
+    let mut rest = attributes;
+    while let Some(equals) = rest.find('=') {
+        let key = rest[..equals].trim();
+        let after = rest[equals + 1..].trim_start();
+        let quote = after.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+        let value_end = after[1..].find(quote)?;
+        let value = &after[1..1 + value_end];
+        if key == name {
+            return Some(value);
+        }
+        rest = &after[value_end + 2..];
+    }
+    None
+}
+
+/// Resolves the predefined and numeric character references, drops control
+/// characters (also those written as `&#N;`), trims, and limits the length to
+/// [`MAX_FIELD_BYTES`] at a character boundary. An unknown or malformed
+/// reference stays as written. Linear in the length: a `;` is looked for in the
+/// next 11 bytes only.
+fn decode_text(raw: &str) -> String {
+    let mut out = String::new();
+    let mut rest = raw.trim();
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp..];
+        let end = rest
+            .as_bytes()
+            .iter()
+            .take(11)
+            .position(|byte| *byte == b';');
+        let decoded = end.and_then(|end| {
+            let entity = &rest[1..end];
+            let ch = match entity {
+                "amp" => '&',
+                "lt" => '<',
+                "gt" => '>',
+                "quot" => '"',
+                "apos" => '\'',
+                _ => {
+                    let number = entity.strip_prefix('#')?;
+                    let code = match number.strip_prefix(['x', 'X']) {
+                        Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                        None => number.parse().ok()?,
+                    };
+                    char::from_u32(code)?
+                }
+            };
+            Some((ch, end + 1))
+        });
+        match decoded {
+            Some((ch, used)) => {
+                out.push(ch);
+                rest = &rest[used..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    let mut clean: String = out.chars().filter(|ch| !ch.is_control()).collect();
+    clean.truncate(clean.floor_char_boundary(MAX_FIELD_BYTES));
+    clean.trim().to_owned()
 }
 
 fn le32(bytes: &[u8], at: usize) -> u32 {

@@ -1,0 +1,15 @@
+{
+  "schema_version": 2,
+  "mode": "manual",
+  "phase": "completed",
+  "attempt": 1,
+  "iso": {
+    "sha256": "abababababababababababababababababababababababababababababababab",
+    "size_bytes": 7000000000
+  },
+  "restarts": 0,
+  "updated_at": 1700000000,
+  "completion": {
+    "source": "payload_marker"
+  }
+}

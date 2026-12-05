@@ -49,6 +49,11 @@
 //! * the kernel releases it when the descriptor is closed, including when the
 //!   holder process crashes or is killed. There is no PID file and no lock
 //!   file age: a live holder can never be displaced by a timeout.
+//! * the writer also calls `flock(LOCK_UN)` itself before the close (`Drop`):
+//!   a process spawned at that moment holds a copy of the descriptor until its
+//!   `exec`, the description (and the lock) outlives the `close`, and a lease
+//!   request right after would see a transient `LeaseBusy`; `LOCK_UN` drops the
+//!   lock of the whole description.
 //!
 //! The held lock is the only reason `exclusive_lock` is reported `true`; every
 //! other open reports `false`. [`HostFileStorage::open_read_only`] takes no
@@ -115,11 +120,37 @@ pub(crate) const HOST_MAX_LEN: u64 = i64::MAX as u64;
 const LOCK_SH: i32 = 0x01;
 const LOCK_EX: i32 = 0x02;
 const LOCK_NB: i32 = 0x04;
+const LOCK_UN: i32 = 0x08;
 
 unsafe extern "C" {
     // SAFETY contract: `fd` is an open descriptor owned by the caller;
     // `flock` reads no memory and only changes lock state in the kernel.
     fn flock(fd: i32, operation: i32) -> i32;
+}
+
+/// `fcntl(2)` `F_GETFL` and the access-mode mask `O_ACCMODE` (`<sys/fcntl.h>`;
+/// the same on macOS and Linux). `fcntl` is variadic in C, so it is declared
+/// variadic here too.
+const F_GETFL: i32 = 3;
+const O_ACCMODE: i32 = 3;
+const O_RDONLY_MODE: i32 = 0;
+
+unsafe extern "C" {
+    // SAFETY contract: `fd` is an open descriptor owned by the caller;
+    // `F_GETFL` reads no caller memory.
+    #[link_name = "fcntl"]
+    fn fcntl_getfl(fd: i32, cmd: i32, ...) -> i32;
+}
+
+/// Whether `file` was opened read-only (`O_ACCMODE == O_RDONLY`).
+fn is_read_only_descriptor(file: &File) -> io::Result<bool> {
+    // SAFETY: `file` is open for the duration of the call.
+    let flags = unsafe { fcntl_getfl(file.as_raw_fd(), F_GETFL, 0_i32) };
+    if flags < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(flags & O_ACCMODE == O_RDONLY_MODE)
+    }
 }
 
 /// `fcntl(2)` command `F_FULLFSYNC` from the macOS SDK `<sys/fcntl.h>`.
@@ -599,6 +630,22 @@ impl HostFileStorage {
     }
 }
 
+impl Drop for HostFileStorage {
+    /// Releases the writer lock **explicitly** before the descriptor is closed.
+    /// `flock` belongs to the open file description, and a descriptor that a
+    /// process spawned at this moment has copied (between `fork` and `exec`)
+    /// keeps the description, and so the lock, alive after this `close`: a
+    /// following `ReadLease::open` would see `LeaseBusy` for a moment.
+    /// `LOCK_UN` drops the lock of the whole description, whoever holds a copy.
+    fn drop(&mut self) {
+        if self.lock.is_some() {
+            // SAFETY: `file` is an open descriptor owned by `self`; `LOCK_UN`
+            // only changes lock state. An error leaves nothing to do here.
+            let _ = unsafe { flock(self.file.as_raw_fd(), LOCK_UN) };
+        }
+    }
+}
+
 /// Opens `path` after checking that it names a regular file.
 fn open_regular_file(path: &Path, writable: bool) -> io::Result<File> {
     // Check the kind before open: opening a FIFO can block forever and
@@ -677,6 +724,39 @@ impl ReadLease {
         check_path: &Path,
     ) -> Result<Self, LeaseOpenError> {
         Self::lock_opened(open_regular_file(open_path, false)?, check_path)
+    }
+
+    /// Takes a shared lease on a file the caller has already opened (for
+    /// example a descriptor received from another process; `File::from(OwnedFd)`
+    /// converts one). The file must be a regular file; it is read with
+    /// `pread`, so its offset is never used or changed and the descriptor may be
+    /// shared. `flock(LOCK_SH | LOCK_NB)` is taken on it and never waited for
+    /// ([`LeaseOpenError::LeaseBusy`] while a writer holds `LOCK_EX`).
+    ///
+    /// Unlike [`open`](Self::open) there is no path to compare with, so a
+    /// replaced or unlinked name is not detected: the lease is on the opened
+    /// inode.
+    ///
+    /// The descriptor must be open **read-only** (`O_ACCMODE == O_RDONLY`),
+    /// otherwise `InvalidInput`: a `flock(LOCK_SH)` on an open file description
+    /// that already holds `LOCK_EX` does not fail but downgrades it, so a
+    /// duplicate of a writer's descriptor would silently end the writer's
+    /// exclusivity.
+    pub fn from_file(file: File) -> Result<Self, LeaseOpenError> {
+        if !file.metadata()?.is_file() {
+            return Err(LeaseOpenError::Io(not_regular_file()));
+        }
+        if !is_read_only_descriptor(&file)? {
+            return Err(LeaseOpenError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a lease needs a read-only descriptor",
+            )));
+        }
+        if !flock_nonblocking(&file, LOCK_SH)? {
+            return Err(LeaseOpenError::LeaseBusy);
+        }
+        let identity = FileIdentity::of(&file.metadata()?);
+        Ok(Self { file, identity })
     }
 
     /// Locks an already opened file and checks that `path` still names it.
@@ -1431,6 +1511,71 @@ mod tests {
     }
 
     #[test]
+    fn lease_from_an_open_file_reads_without_using_its_offset() {
+        use std::io::{Read, Seek, SeekFrom};
+        let _serial = serial();
+        let dir = TempDir::new();
+        let path = dir.path("a.raw");
+        std::fs::write(&path, b"0123456789").unwrap();
+        let mut file = File::open(&path).unwrap();
+        file.seek(SeekFrom::Start(7)).unwrap();
+        // A second handle to the same open file description shares the offset.
+        let shared = file.try_clone().unwrap();
+        let lease = ReadLease::from_file(shared).expect("lease on an open file");
+        let storage = CheckedStorage::new(lease).unwrap();
+        assert_eq!(storage.size(), Ok(10));
+        let mut buf = [0u8; 4];
+        storage.read_exact_at(1, &mut buf).unwrap();
+        assert_eq!(&buf, b"1234");
+        let mut rest = Vec::new();
+        file.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, b"789", "the shared offset was not moved");
+        // The lease keeps writers out like an opened one.
+        assert!(matches!(
+            HostFileStorage::open_read_write_exclusive(&path),
+            Err(WriterOpenError::WriterBusy)
+        ));
+    }
+
+    #[test]
+    fn lease_from_a_file_refuses_a_directory_and_a_writer_held_file() {
+        let _serial = serial();
+        let dir = TempDir::new();
+        assert!(matches!(
+            ReadLease::from_file(File::open(&dir.0).unwrap()),
+            Err(LeaseOpenError::Io(_))
+        ));
+        let path = make_file(&dir, "a.raw");
+        let writer = HostFileStorage::open_read_write_exclusive(&path).unwrap();
+        assert!(matches!(
+            ReadLease::from_file(File::open(&path).unwrap()),
+            Err(LeaseOpenError::LeaseBusy)
+        ));
+        drop(writer);
+    }
+
+    #[test]
+    fn lease_from_a_file_needs_a_read_only_descriptor() {
+        let _serial = serial();
+        let dir = TempDir::new();
+        let path = make_file(&dir, "a.raw");
+        // A duplicate of a writer's own descriptor must not downgrade its lock.
+        let writer = HostFileStorage::open_read_write_exclusive(&path).unwrap();
+        let writable = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let error = ReadLease::from_file(writable).expect_err("a writable descriptor");
+        assert!(matches!(&error, LeaseOpenError::Io(e) if e.kind() == io::ErrorKind::InvalidInput));
+        // Neither does it when no writer is there: the check is on the descriptor.
+        drop(writer);
+        let writable = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        assert!(ReadLease::from_file(writable).is_err());
+        assert!(ReadLease::from_file(File::open(&path).unwrap()).is_ok());
+    }
+
+    #[test]
     fn lease_is_busy_while_writer_holds_the_lock_and_works_after() {
         let _serial = serial();
         let dir = TempDir::new();
@@ -1457,6 +1602,21 @@ mod tests {
         ));
         drop(writer);
         assert_eq!(lease(&created).size(), Ok(16));
+    }
+
+    #[test]
+    fn dropping_the_writer_releases_the_lock_even_if_a_copy_of_its_descriptor_lives_on() {
+        let _serial = serial();
+        let dir = TempDir::new();
+        let path = make_file(&dir, "a.raw");
+        let writer = HostFileStorage::open_read_write_exclusive(&path).unwrap();
+        // What a process spawned at this moment holds until its `exec`: another
+        // descriptor of the same open file description.
+        let copy = writer.file.try_clone().unwrap();
+        drop(writer);
+        // Without `LOCK_UN` the lock would live as long as `copy`.
+        let _lease = lease(&path);
+        drop(copy);
     }
 
     #[test]

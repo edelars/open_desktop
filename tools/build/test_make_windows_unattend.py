@@ -163,6 +163,21 @@ class StructureTest(GeneratorTestBase):
             self.assertEqual(shell.findtext(f"u:OOBE/u:{flag}", namespaces=NS), "true")
         self.assertEqual(shell.findtext("u:OOBE/u:ProtectYourPC", namespaces=NS), "3")
 
+    def test_boot_task_none_adds_the_switch_and_register_stays_byte_identical(self) -> None:
+        default_result, default_out = self.generate(name="default.xml")
+        register_result, register_out = self.generate("--boot-task", "register", name="register.xml")
+        none_result, none_out = self.generate("--boot-task", "none", name="none.xml")
+        for result in (default_result, register_result, none_result):
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(default_out.read_bytes(), register_out.read_bytes())
+        default_text = default_out.read_text(encoding="utf-8")
+        none_text = none_out.read_text(encoding="utf-8")
+        self.assertNotIn("NoBootTask", default_text)
+        self.assertEqual(none_text, default_text.replace("DriveLetter);exit", "DriveLetter) -NoBootTask;exit"))
+        self.assertNotEqual(none_text, default_text)
+        bad, _ = self.generate("--boot-task", "maybe", name="bad.xml")
+        self.assertNotEqual(bad.returncode, 0)
+
     def test_device_encryption_modes(self) -> None:
         root = self.parse()
         node = component(root, "specialize", "Microsoft-Windows-SecureStartup-FilterDriver")

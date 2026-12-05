@@ -1,0 +1,684 @@
+//! Launch plans: which disks the board gets, in which order, and the
+//! `od-runner boot-firmware` argv for them. A pure function of paths and
+//! options; nothing is started, opened or checked on disk here (see
+//! `limits.rs` for that).
+//!
+//! The argv are exactly those of `tests/compat/windows_install.py`
+//! (`launch_install` and `launch_boot`); `tests/launch_plan.rs` compares them
+//! with argv captured from those functions.
+
+use crate::bundle::BundleLayout;
+use crate::limits::DiskRole;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+/// The Windows board has two vCPUs; Setup refuses one core (ISSUE-782).
+pub const VCPUS: u32 = 2;
+pub const DEFAULT_RAM_MIB: u32 = 4096;
+/// The most `--reset-restarts` this crate passes, and the default (a Windows
+/// installation resets the guest several times).
+pub const MAX_RESET_RESTARTS: u32 = 32;
+pub const DEFAULT_RESET_RESTARTS: u32 = MAX_RESET_RESTARTS;
+const FRAMEBUFFER_EVERY_SECONDS: &str = "10";
+const FRAMEBUFFER_MAX_BYTES: u64 = 256 * 1024 * 1024;
+const DEFAULT_FRAMEBUFFER_MAX_FILES: u32 = 16;
+
+/// The disks of an installation in NVMe controller order, which is the order
+/// of `diskpart` and of Setup's `DiskID`.
+pub const INSTALL_DISK_ORDER: [DiskRole; 3] =
+    [DiskRole::InstallMedia, DiskRole::Target, DiskRole::Payload];
+
+/// The disks of a manual installation: [medium read-only, target]. There is
+/// no payload disk and no `od8prep.cmd`, so the three-disk rules of
+/// [`INSTALL_DISK_ORDER`] do not apply; the target is still the second NVMe.
+pub const MANUAL_INSTALL_DISK_ORDER: [DiskRole; 2] = [DiskRole::InstallMedia, DiskRole::Target];
+
+/// Setup's `DiskID` of the target disk: its place in [`INSTALL_DISK_ORDER`]
+/// (1 in the S8-22/S8-24 runs; 0 would be the installation medium).
+pub const INSTALL_TARGET_DISK_ID: u32 = target_position();
+
+const fn target_position() -> u32 {
+    let mut index = 0;
+    while index < INSTALL_DISK_ORDER.len() {
+        if matches!(INSTALL_DISK_ORDER[index], DiskRole::Target) {
+            return index as u32;
+        }
+        index += 1;
+    }
+    panic!("the installation topology has no target disk")
+}
+
+/// What the board is built for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Topology {
+    /// Three NVMe: [installation medium read-only, target, payload] (S8-24).
+    Install,
+    /// Two NVMe: [installation medium read-only, target], the user runs Setup
+    /// in the window (manual mode). xHCI and the input channel are always on.
+    ManualInstall,
+    /// Two NVMe: [payload, target], as the S8-24 `launch-boot` does.
+    Installed,
+    /// One NVMe: the target alone. This is the installed system of the
+    /// product (it deletes the payload disk after the installation), but it is
+    /// not verified (ISSUE-782): a start without the payload disk has not been
+    /// shown to boot Windows. [`Topology::Installed`] stays for the
+    /// verification pipeline.
+    InstalledTargetOnly,
+}
+
+/// How far the topology is known to work.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TopologyStatus {
+    /// The shape the S8-24 pipeline uses.
+    Pipeline,
+    /// Not verified; the string names the issue that records it.
+    Unverified(&'static str),
+}
+
+impl Topology {
+    pub fn status(self) -> TopologyStatus {
+        match self {
+            Self::Install | Self::Installed => TopologyStatus::Pipeline,
+            // Never run on Windows: the xHCI model has not carried Windows
+            // yet (ISSUE-808).
+            Self::ManualInstall => TopologyStatus::Unverified("ISSUE-808"),
+            Self::InstalledTargetOnly => TopologyStatus::Unverified("ISSUE-782"),
+        }
+    }
+}
+
+/// One NVMe controller of the board, in controller order.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PlannedDisk {
+    pub role: DiskRole,
+    pub path: PathBuf,
+    pub read_only: bool,
+}
+
+/// The files of an installation launch.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InstallPaths {
+    pub media: PathBuf,
+    pub target: PathBuf,
+    pub payload: PathBuf,
+    pub nvram_in: PathBuf,
+}
+
+/// The files of a manual installation launch.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ManualInstallPaths {
+    pub media: PathBuf,
+    pub target: PathBuf,
+    pub nvram_in: PathBuf,
+    /// The TPM state saved by an earlier run of the same installation (a
+    /// resumed `installing`); `None` on the first run.
+    pub tpm_state_in: Option<PathBuf>,
+}
+
+/// The files of a launch of an installed system.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BootPaths {
+    /// The payload disk to attach first; `None` starts with the target alone
+    /// ([`Topology::InstalledTargetOnly`]).
+    pub payload: Option<PathBuf>,
+    pub target: PathBuf,
+    pub nvram_in: PathBuf,
+    pub tpm_state_in: PathBuf,
+}
+
+impl BundleLayout {
+    /// The manual installation of a bundle: `install/media.raw`,
+    /// `disks/system.raw`, `firmware/nvram.bin`, and `tpm/state.bin` when it
+    /// exists already (a resumed installation).
+    pub fn manual_install_paths(&self, tpm_state_exists: bool) -> ManualInstallPaths {
+        ManualInstallPaths {
+            media: self.install_media(),
+            target: self.system_disk(),
+            nvram_in: self.nvram(),
+            tpm_state_in: tpm_state_exists.then(|| self.tpm_state()),
+        }
+    }
+
+    /// The installation of a bundle: `install/media.raw`, `disks/system.raw`,
+    /// `install/payload.raw`, `firmware/nvram.bin`.
+    pub fn install_paths(&self) -> InstallPaths {
+        InstallPaths {
+            media: self.install_media(),
+            target: self.system_disk(),
+            payload: self.install_payload(),
+            nvram_in: self.nvram(),
+        }
+    }
+
+    /// The installed system of the product: the target alone
+    /// ([`Topology::InstalledTargetOnly`], not verified, ISSUE-782).
+    pub fn product_boot_paths(&self) -> BootPaths {
+        self.boot_paths(None)
+    }
+
+    /// An installed bundle, with or without a payload disk.
+    pub fn boot_paths(&self, payload: Option<PathBuf>) -> BootPaths {
+        BootPaths {
+            payload,
+            target: self.system_disk(),
+            nvram_in: self.nvram(),
+            tpm_state_in: self.tpm_state(),
+        }
+    }
+}
+
+/// Where the runner writes what a launch produces.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RunFiles {
+    pub com1: PathBuf,
+    pub nvram_out: PathBuf,
+    /// `None` on an installation that does not keep the TPM state.
+    pub tpm_state_out: Option<PathBuf>,
+    pub phase_log: PathBuf,
+    pub stop_snapshot: PathBuf,
+    pub framebuffer: PathBuf,
+    /// Periodic frame dumps (`--framebuffer-dir`, with `--framebuffer-every`
+    /// and the `--framebuffer-max-*` limits); `None` writes none (the bundle).
+    pub framebuffer_dir: Option<PathBuf>,
+}
+
+impl RunFiles {
+    /// The names the S8-24 pipeline uses inside one launch directory.
+    pub fn in_dir(dir: &Path) -> Self {
+        Self {
+            com1: dir.join("com1.txt"),
+            nvram_out: dir.join("nvram-final.bin"),
+            tpm_state_out: Some(dir.join("tpm-final.bin")),
+            phase_log: dir.join("phase.jsonl"),
+            stop_snapshot: dir.join("stop.json"),
+            framebuffer: dir.join("framebuffer.bin"),
+            framebuffer_dir: Some(dir.join("frames")),
+        }
+    }
+
+    /// The product's files in a bundle: the runner's own names in `logs/`
+    /// (`com1.txt`, `phase.jsonl`, `stop.json`, `framebuffer.bin`), no frame
+    /// directory, and NVRAM and TPM state exported over the bundle's own
+    /// files (`firmware/nvram.bin` is both `--nvram-in` and `--nvram-out`,
+    /// `tpm/state.bin` the TPM state).
+    pub fn in_bundle(layout: &BundleLayout) -> Self {
+        Self {
+            com1: layout.com1_log(),
+            nvram_out: layout.nvram(),
+            tpm_state_out: Some(layout.tpm_state()),
+            phase_log: layout.phase_log(),
+            stop_snapshot: layout.stop_snapshot(),
+            framebuffer: layout.framebuffer(),
+            framebuffer_dir: None,
+        }
+    }
+}
+
+/// Knobs of a launch. [`LaunchOptions::new`] gives the defaults of the pipeline.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LaunchOptions {
+    /// Instruction budget of one boot (`--budget`); `None` is no limit. The
+    /// runner has no way to say that yet (it requires a number), so a plan
+    /// with `None` is refused ([`PlanError::UnlimitedBudgetUnsupported`]) until
+    /// the runner learns one; the argv is settled in slice 4.
+    pub budget: Option<u64>,
+    /// `--reset-restarts`: how many guest resets one run survives. **For the
+    /// installation modes** (it ends the run of a guest that resets forever;
+    /// at most [`MAX_RESET_RESTARTS`]; required there, [`PlanError::RestartLimitRequired`]).
+    /// An installed system's guest restarts as often as it likes: for it use
+    /// `None`, and no flag is passed. (What the runner does with no flag is the
+    /// runner author's to settle; the contract is: no limit.)
+    pub reset_restarts: Option<u32>,
+    pub ram_mib: u32,
+    /// The experimental parallel two-vCPU loop (installation only).
+    pub parallel: bool,
+    /// The bounded native Compat32 diagnostic with statistics.
+    pub turbo_compat32: bool,
+    /// The experimental NVMe write cache on the target (installation only).
+    pub target_write_cache: bool,
+    /// `--framebuffer-max-files`.
+    pub framebuffer_max_files: u32,
+    /// `--xhci`: the USB controller with a keyboard and an absolute pointer.
+    /// A manual installation always has it (the plan sets it itself); an
+    /// installed system of a manual machine needs it too. Not for `--parallel`
+    /// ([`PlanError::XhciWithParallel`]). **Runner state:** `boot-firmware`
+    /// accepts `--xhci` today only with the diagnostic key schedule; running a
+    /// unified loop with it needs slice I-1 of the input plan.
+    pub xhci: bool,
+    /// `--input-fd N`: the inherited read end of the input channel
+    /// (`protocols/control/EXECUTOR_CHANNELS_V1.md`); needs `xhci`. **Contract,
+    /// not implemented in the runner yet** (slice I-3): leave `None` until it
+    /// is. Never invented by this crate: it is only passed through when set.
+    pub input_fd: Option<i32>,
+    /// `--frame-shm-fd N`: the inherited frame shared memory (same contract and
+    /// state as `input_fd`, slice I-4).
+    pub frame_shm_fd: Option<i32>,
+}
+
+impl LaunchOptions {
+    pub fn new(budget: u64) -> Self {
+        Self {
+            budget: Some(budget),
+            reset_restarts: Some(DEFAULT_RESET_RESTARTS),
+            ram_mib: DEFAULT_RAM_MIB,
+            parallel: false,
+            turbo_compat32: false,
+            target_write_cache: false,
+            framebuffer_max_files: DEFAULT_FRAMEBUFFER_MAX_FILES,
+            xhci: false,
+            input_fd: None,
+            frame_shm_fd: None,
+        }
+    }
+}
+
+impl LaunchOptions {
+    /// No instruction budget (see [`LaunchOptions::budget`]).
+    pub fn unlimited() -> Self {
+        Self {
+            budget: None,
+            ..Self::new(0)
+        }
+    }
+}
+
+/// The runner binary and the firmware image of the launch.
+#[derive(Clone, Copy, Debug)]
+pub struct Tools<'a> {
+    pub runner: &'a Path,
+    pub firmware: &'a Path,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum PlanError {
+    ZeroBudget,
+    /// `budget: None`: the runner's `--budget` needs a number.
+    UnlimitedBudgetUnsupported,
+    ZeroRam,
+    TooManyRestarts,
+    /// `--parallel` or the target write cache on a launch of an installed system.
+    OptionNotForInstalled(&'static str),
+    /// A disk path with a comma cannot be given to `--disk`.
+    PathHasComma(PathBuf),
+    NonUtf8Path(PathBuf),
+    /// The runner is given absolute paths only (it may run elsewhere).
+    RelativePath(PathBuf),
+    /// An installed launch always exports the TPM state again, so it needs a path.
+    MissingTpmStateOut,
+    /// `--parallel` with `--xhci`: the parallel loop does not support xHCI.
+    XhciWithParallel,
+    /// The automatic installation through VMHost gets no xHCI and no input
+    /// channel (it keeps the parallel two-vCPU loop, which is several times
+    /// faster; nobody types into it): `xhci`, `input_fd` or `frame_shm_fd` was set.
+    UnattendedHasNoInput,
+    /// An installation mode needs `reset_restarts`; it was `None`.
+    RestartLimitRequired,
+    /// `--input-fd` or `--frame-shm-fd` without `--xhci`.
+    ChannelWithoutXhci,
+    /// A channel descriptor below 3 (standard streams) or the same one twice.
+    BadChannelFd(i32),
+}
+
+impl fmt::Display for PlanError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ZeroBudget => f.write_str("budget must be positive"),
+            Self::UnlimitedBudgetUnsupported => f.write_str(
+                "a launch without an instruction budget is unsupported until the runner has a flag for it",
+            ),
+            Self::ZeroRam => f.write_str("memory must be positive"),
+            Self::TooManyRestarts => {
+                write!(f, "reset restarts must be at most {MAX_RESET_RESTARTS}")
+            }
+            Self::OptionNotForInstalled(option) => {
+                write!(
+                    f,
+                    "{option} is not supported when starting an installed system"
+                )
+            }
+            Self::PathHasComma(path) => {
+                write!(f, "disk path {} contains a comma", path.display())
+            }
+            Self::NonUtf8Path(path) => write!(f, "path {} is not UTF-8", path.display()),
+            Self::RelativePath(path) => write!(f, "path {} is not absolute", path.display()),
+            Self::MissingTpmStateOut => {
+                f.write_str("starting an installed system needs a TPM state output path")
+            }
+            Self::UnattendedHasNoInput => f.write_str(
+                "the automatic installation takes no xHCI and no input or frame channel",
+            ),
+            Self::RestartLimitRequired => {
+                f.write_str("an installation needs a restart limit (--reset-restarts)")
+            }
+            Self::XhciWithParallel => {
+                f.write_str("--xhci is not supported by the parallel execution mode")
+            }
+            Self::ChannelWithoutXhci => {
+                f.write_str("--input-fd and --frame-shm-fd need --xhci")
+            }
+            Self::BadChannelFd(fd) => write!(
+                f,
+                "channel descriptor {fd} is a standard stream or used twice"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PlanError {}
+
+/// A launch: the board's disks and the command line that builds it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LaunchPlan {
+    pub topology: Topology,
+    pub disks: Vec<PlannedDisk>,
+    /// `argv[0]` is the runner.
+    pub argv: Vec<String>,
+}
+
+/// The automatic (`unattended`) installation: [media (read-only), target,
+/// payload], a fresh TPM. **No xHCI and no input channel**, so `--parallel`
+/// stays possible; `options.xhci`, `input_fd` and `frame_shm_fd` must be
+/// unset ([`PlanError::UnattendedHasNoInput`]) and a restart limit is required.
+pub fn plan_install(
+    tools: Tools<'_>,
+    paths: &InstallPaths,
+    files: &RunFiles,
+    options: &LaunchOptions,
+) -> Result<LaunchPlan, PlanError> {
+    if options.xhci || options.input_fd.is_some() || options.frame_shm_fd.is_some() {
+        return Err(PlanError::UnattendedHasNoInput);
+    }
+    if options.reset_restarts.is_none() {
+        return Err(PlanError::RestartLimitRequired);
+    }
+    let disks: Vec<PlannedDisk> = INSTALL_DISK_ORDER
+        .into_iter()
+        .filter_map(|role| match role {
+            DiskRole::InstallMedia => Some((role, &paths.media, true)),
+            DiskRole::Target => Some((role, &paths.target, false)),
+            DiskRole::Payload => Some((role, &paths.payload, false)),
+            // Not a disk; `INSTALL_DISK_ORDER` never lists it.
+            DiskRole::Nvram => None,
+        })
+        .map(|(role, path, read_only)| PlannedDisk {
+            role,
+            path: path.clone(),
+            read_only,
+        })
+        .collect();
+    let mut argv = common_argv(tools, files, options, &disks, &paths.nvram_in, None)?;
+    if options.parallel {
+        argv.push("--parallel".to_owned());
+    }
+    push_turbo(&mut argv, options);
+    if options.target_write_cache {
+        argv.push("--disk-write-cache".to_owned());
+        argv.push(text(&paths.target)?);
+    }
+    finish_with_tpm_out(&mut argv, files)?;
+    Ok(LaunchPlan {
+        topology: Topology::Install,
+        disks,
+        argv,
+    })
+}
+
+/// The manual installation: [media (read-only), target], xHCI on, no payload
+/// disk. The TPM state is always exported again (a manual installation is
+/// resumed and ends as the installed system, which needs the state); a resumed
+/// run reads the saved one back ([`ManualInstallPaths::tpm_state_in`]).
+/// `options.xhci` is ignored: the plan always has it.
+pub fn plan_manual_install(
+    tools: Tools<'_>,
+    paths: &ManualInstallPaths,
+    files: &RunFiles,
+    options: &LaunchOptions,
+) -> Result<LaunchPlan, PlanError> {
+    if options.reset_restarts.is_none() {
+        return Err(PlanError::RestartLimitRequired);
+    }
+    let disks: Vec<PlannedDisk> = MANUAL_INSTALL_DISK_ORDER
+        .into_iter()
+        .filter_map(|role| match role {
+            DiskRole::InstallMedia => Some((role, &paths.media, true)),
+            DiskRole::Target => Some((role, &paths.target, false)),
+            DiskRole::Payload | DiskRole::Nvram => None,
+        })
+        .map(|(role, path, read_only)| PlannedDisk {
+            role,
+            path: path.clone(),
+            read_only,
+        })
+        .collect();
+    let options = LaunchOptions {
+        xhci: true,
+        ..options.clone()
+    };
+    let mut argv = common_argv(
+        tools,
+        files,
+        &options,
+        &disks,
+        &paths.nvram_in,
+        paths.tpm_state_in.as_deref(),
+    )?;
+    if paths.tpm_state_in.is_none() {
+        finish_with_tpm_out(&mut argv, files)?;
+    }
+    push_turbo(&mut argv, &options);
+    if options.target_write_cache {
+        argv.push("--disk-write-cache".to_owned());
+        argv.push(text(&paths.target)?);
+    }
+    Ok(LaunchPlan {
+        topology: Topology::ManualInstall,
+        disks,
+        argv,
+    })
+}
+
+/// An installed system: [payload, target] when there is a payload disk
+/// (`Topology::Installed`), the target alone otherwise
+/// (`Topology::InstalledTargetOnly`, unverified), with the saved TPM state.
+pub fn plan_installed(
+    tools: Tools<'_>,
+    paths: &BootPaths,
+    files: &RunFiles,
+    options: &LaunchOptions,
+) -> Result<LaunchPlan, PlanError> {
+    if options.parallel {
+        return Err(PlanError::OptionNotForInstalled("--parallel"));
+    }
+    if options.target_write_cache {
+        return Err(PlanError::OptionNotForInstalled("--disk-write-cache"));
+    }
+    let mut disks = Vec::new();
+    if let Some(payload) = &paths.payload {
+        disks.push(PlannedDisk {
+            role: DiskRole::Payload,
+            path: payload.clone(),
+            read_only: false,
+        });
+    }
+    disks.push(PlannedDisk {
+        role: DiskRole::Target,
+        path: paths.target.clone(),
+        read_only: false,
+    });
+    let mut argv = common_argv(
+        tools,
+        files,
+        options,
+        &disks,
+        &paths.nvram_in,
+        Some(&paths.tpm_state_in),
+    )?;
+    push_turbo(&mut argv, options);
+    Ok(LaunchPlan {
+        topology: if paths.payload.is_some() {
+            Topology::Installed
+        } else {
+            Topology::InstalledTargetOnly
+        },
+        disks,
+        argv,
+    })
+}
+
+/// A path as argv text: absolute and UTF-8.
+fn text(path: &Path) -> Result<String, PlanError> {
+    if !path.is_absolute() {
+        return Err(PlanError::RelativePath(path.to_owned()));
+    }
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| PlanError::NonUtf8Path(path.to_owned()))
+}
+
+/// Everything up to the options that differ between the launches.
+fn common_argv(
+    tools: Tools<'_>,
+    files: &RunFiles,
+    options: &LaunchOptions,
+    disks: &[PlannedDisk],
+    nvram_in: &Path,
+    tpm_state_in: Option<&Path>,
+) -> Result<Vec<String>, PlanError> {
+    let budget = match options.budget {
+        Some(0) => return Err(PlanError::ZeroBudget),
+        Some(budget) => budget,
+        None => return Err(PlanError::UnlimitedBudgetUnsupported),
+    };
+    if options.ram_mib == 0 {
+        return Err(PlanError::ZeroRam);
+    }
+    if options
+        .reset_restarts
+        .is_some_and(|limit| limit > MAX_RESET_RESTARTS)
+    {
+        return Err(PlanError::TooManyRestarts);
+    }
+    let mut argv = vec![
+        text(tools.runner)?,
+        "boot-firmware".to_owned(),
+        "--image".to_owned(),
+        text(tools.firmware)?,
+        "--com1-out".to_owned(),
+        text(&files.com1)?,
+        "--budget".to_owned(),
+        budget.to_string(),
+        "--cpu-loop".to_owned(),
+        "unified".to_owned(),
+        "--guest".to_owned(),
+        "windows".to_owned(),
+        "--vcpus".to_owned(),
+        VCPUS.to_string(),
+        "--ram-mib".to_owned(),
+        options.ram_mib.to_string(),
+        "--nvme-pci".to_owned(),
+    ];
+    for disk in disks {
+        if disk.path.to_string_lossy().contains(',') {
+            return Err(PlanError::PathHasComma(disk.path.clone()));
+        }
+        argv.push("--disk".to_owned());
+        let path = text(&disk.path)?;
+        argv.push(if disk.read_only {
+            format!("{path},ro")
+        } else {
+            path
+        });
+    }
+    argv.push("--tpm".to_owned());
+    argv.push("--nvram-in".to_owned());
+    argv.push(text(nvram_in)?);
+    argv.push("--nvram-out".to_owned());
+    argv.push(text(&files.nvram_out)?);
+    if let Some(tpm) = tpm_state_in {
+        argv.push("--tpm-state-in".to_owned());
+        argv.push(text(tpm)?);
+        // The installed launch always exports the TPM state again.
+        argv.push("--tpm-state-out".to_owned());
+        argv.push(text(
+            files
+                .tpm_state_out
+                .as_deref()
+                .ok_or(PlanError::MissingTpmStateOut)?,
+        )?);
+    }
+    let mut flags = Vec::new();
+    if let Some(limit) = options.reset_restarts {
+        flags.push(("--reset-restarts", limit.to_string()));
+    }
+    flags.extend([
+        ("--phase-log", text(&files.phase_log)?),
+        ("--stop-snapshot", text(&files.stop_snapshot)?),
+        ("--framebuffer-out", text(&files.framebuffer)?),
+    ]);
+    // The runner takes the frame dumps' three options together or not at all.
+    if let Some(directory) = &files.framebuffer_dir {
+        flags.extend([
+            ("--framebuffer-every", FRAMEBUFFER_EVERY_SECONDS.to_owned()),
+            ("--framebuffer-dir", text(directory)?),
+            (
+                "--framebuffer-max-files",
+                options.framebuffer_max_files.to_string(),
+            ),
+            ("--framebuffer-max-bytes", FRAMEBUFFER_MAX_BYTES.to_string()),
+        ]);
+    }
+    for (flag, value) in flags {
+        argv.push(flag.to_owned());
+        argv.push(value);
+    }
+    push_xhci(&mut argv, options)?;
+    Ok(argv)
+}
+
+/// `--xhci` and the channel descriptors, with their combination rules.
+fn push_xhci(argv: &mut Vec<String>, options: &LaunchOptions) -> Result<(), PlanError> {
+    let channels = [options.input_fd, options.frame_shm_fd];
+    if !options.xhci {
+        return if channels.iter().any(Option::is_some) {
+            Err(PlanError::ChannelWithoutXhci)
+        } else {
+            Ok(())
+        };
+    }
+    if options.parallel {
+        return Err(PlanError::XhciWithParallel);
+    }
+    for (index, fd) in channels.iter().enumerate() {
+        if let Some(fd) = *fd
+            && (fd < 3 || channels[..index].contains(&Some(fd)))
+        {
+            return Err(PlanError::BadChannelFd(fd));
+        }
+    }
+    argv.push("--xhci".to_owned());
+    if let Some(fd) = options.input_fd {
+        argv.push("--input-fd".to_owned());
+        argv.push(fd.to_string());
+    }
+    if let Some(fd) = options.frame_shm_fd {
+        argv.push("--frame-shm-fd".to_owned());
+        argv.push(fd.to_string());
+    }
+    Ok(())
+}
+
+fn push_turbo(argv: &mut Vec<String>, options: &LaunchOptions) {
+    if options.turbo_compat32 {
+        argv.push("--turbo-compat32".to_owned());
+        argv.push("--turbo-stats".to_owned());
+    }
+}
+
+/// The installation keeps the TPM state only when asked to.
+fn finish_with_tpm_out(argv: &mut Vec<String>, files: &RunFiles) -> Result<(), PlanError> {
+    if let Some(path) = &files.tpm_state_out {
+        argv.push("--tpm-state-out".to_owned());
+        argv.push(text(path)?);
+    }
+    Ok(())
+}

@@ -55,6 +55,14 @@
 //!   (`input_changed`, exit 2) when an input changed during the run; as with
 //!   the hash check above, a change found only before publication leaves
 //!   `<out>.partial` (`partial_left=true`).
+//! * `install-editions --iso <image.iso>` lists the editions of
+//!   `sources/install.wim` (read from the WIM's XML metadata, nothing is
+//!   unpacked or written). It prints `editions=<n>` and, for every image,
+//!   `edition.<index>.name=<name>` and, when the image states it,
+//!   `edition.<index>.build=<BUILD>.<SPBUILD>`. Control characters in a name
+//!   are shown as spaces. An ISO without `install.wim` is exit 3
+//!   (`install_image_missing`, or `install_esd` for an ESD); a damaged image
+//!   is exit 2.
 //!
 //! # Exit statuses
 //!
@@ -143,7 +151,7 @@ use od_storage::cow_export::{ExportOptions, ImportError, StateSelection, export_
 use od_storage::cow_inspect::{InspectMode, InspectReport, Outcome, inspect_storage};
 use od_storage::cow_salvage::{CopyStatus, SalvageError, SalvageOptions, salvage_to_copy};
 use od_storage::cow_snapshot::{ParentRef, ParentResolver, ResolveError};
-use od_storage::install_media::InstallMedia;
+use od_storage::install_media::{InstallMedia, install_editions as read_editions};
 use od_storage::io::{BackendError, CheckedStorage, StorageBackend, StorageCapabilities};
 use od_storage::testing::rng::SplitMix64;
 mod media;
@@ -251,7 +259,7 @@ pub fn check_file(path: &Path, parents: &[(u64, PathBuf)]) -> InspectReport {
     inspect_file(path, InspectMode::Check, parents)
 }
 
-const USAGE: &str = "usage: od-image-tool info <image>\n       od-image-tool check <image> [--parent UID=PATH]...\n       od-image-tool export <image> <out.raw> [--snapshot ID] [--parent UID=PATH]...\n       od-image-tool salvage <image> <new.img> <report.txt> [--snapshot ID] [--parent UID=PATH]... [--accept-partial]\n       od-image-tool import <in.raw> <new.img>\n       od-image-tool create-raw <directory> <name> <capacity-bytes> (macOS)\n       od-image-tool import-install-media <image.iso> <out.raw>\n       od-image-tool make-data-disk <manifest.json> <out.raw> [--nonce VALUE]\n       od-image-tool make-tools-disk <manifest.json> <out.raw>\n       od-image-tool verify-tools-disk <manifest.json> <image.raw> <expected-image-sha256>\n       od-image-tool add-install-file <in.raw> <out.raw> <path-in-media> <file>\n";
+const USAGE: &str = "usage: od-image-tool info <image>\n       od-image-tool check <image> [--parent UID=PATH]...\n       od-image-tool export <image> <out.raw> [--snapshot ID] [--parent UID=PATH]...\n       od-image-tool salvage <image> <new.img> <report.txt> [--snapshot ID] [--parent UID=PATH]... [--accept-partial]\n       od-image-tool import <in.raw> <new.img>\n       od-image-tool create-raw <directory> <name> <capacity-bytes> (macOS)\n       od-image-tool import-install-media <image.iso> <out.raw>\n       od-image-tool make-data-disk <manifest.json> <out.raw> [--nonce VALUE]\n       od-image-tool make-tools-disk <manifest.json> <out.raw>\n       od-image-tool verify-tools-disk <manifest.json> <image.raw> <expected-image-sha256>\n       od-image-tool add-install-file <in.raw> <out.raw> <path-in-media> <file>\n       od-image-tool install-editions --iso <image.iso>\n";
 
 /// Result of one invocation: the status and what to print.
 #[derive(Debug, Eq, PartialEq)]
@@ -282,6 +290,7 @@ enum Command {
     MakeToolsDisk,
     VerifyToolsDisk,
     AddInstallFile,
+    InstallEditions,
 }
 
 impl Command {
@@ -292,6 +301,7 @@ impl Command {
             Self::Salvage | Self::CreateRaw | Self::VerifyToolsDisk => 3,
             Self::MakeDataDisk | Self::MakeToolsDisk => 2,
             Self::AddInstallFile => 4,
+            Self::InstallEditions => 0,
         }
     }
 
@@ -311,6 +321,7 @@ struct Parsed<'a> {
     snapshot: Option<u64>,
     accept_partial: bool,
     nonce: Option<&'a str>,
+    iso: Option<&'a OsString>,
 }
 
 fn parse(args: &[OsString]) -> Result<Parsed<'_>, Run> {
@@ -328,6 +339,7 @@ fn parse(args: &[OsString]) -> Result<Parsed<'_>, Run> {
         "make-tools-disk" => Command::MakeToolsDisk,
         "verify-tools-disk" => Command::VerifyToolsDisk,
         "add-install-file" => Command::AddInstallFile,
+        "install-editions" => Command::InstallEditions,
         #[cfg(target_os = "macos")]
         "create-raw" => Command::CreateRaw,
         _ => return Err(usage("unknown command")),
@@ -339,6 +351,7 @@ fn parse(args: &[OsString]) -> Result<Parsed<'_>, Run> {
         snapshot: None,
         accept_partial: false,
         nonce: None,
+        iso: None,
     };
     let mut rest = args.iter().skip(1);
     while let Some(arg) = rest.next() {
@@ -376,6 +389,10 @@ fn parse(args: &[OsString]) -> Result<Parsed<'_>, Run> {
                     _ => return Err(usage("--nonce needs a value and may not repeat")),
                 }
             }
+            Some("--iso") if command == Command::InstallEditions => match rest.next() {
+                Some(path) if parsed.iso.is_none() => parsed.iso = Some(path),
+                _ => return Err(usage("--iso needs a path and may not repeat")),
+            },
             Some(a) if a.starts_with("--") => return Err(usage("unexpected argument")),
             _ => {
                 if parsed.paths.len() >= command.positionals() {
@@ -384,6 +401,9 @@ fn parse(args: &[OsString]) -> Result<Parsed<'_>, Run> {
                 parsed.paths.push(arg);
             }
         }
+    }
+    if command == Command::InstallEditions && parsed.iso.is_none() {
+        return Err(usage("install-editions needs --iso <path>"));
     }
     if parsed.paths.len() != command.positionals() {
         return Err(usage(match command {
@@ -401,6 +421,7 @@ fn parse(args: &[OsString]) -> Result<Parsed<'_>, Run> {
             Command::AddInstallFile => {
                 "add-install-file needs an input disk, an output path, a path in the media and a file"
             }
+            Command::InstallEditions => "install-editions takes no positional arguments",
         }));
     }
     Ok(parsed)
@@ -441,6 +462,9 @@ pub fn run(args: &[OsString]) -> Run {
             &parsed.parents,
             parsed.accept_partial,
         ),
+        (Command::InstallEditions, []) => {
+            install_editions(Path::new(parsed.iso.expect("checked while parsing")))
+        }
         (Command::ImportInstallMedia, [src, out]) => {
             import_install_media(Path::new(src), Path::new(out))
         }
@@ -572,7 +596,9 @@ impl Lines {
 
     fn finish(mut self) -> String {
         if self.0.len() > MAX_REPORT_BYTES {
-            self.0.truncate(MAX_REPORT_BYTES - 11);
+            // Cut at a character boundary: values carry text from the image.
+            let cut = self.0.floor_char_boundary(MAX_REPORT_BYTES - 11);
+            self.0.truncate(cut);
             self.0.push_str("\ntruncated\n");
         }
         self.0
@@ -646,6 +672,53 @@ fn fresh_uid() -> u64 {
         if uid != 0 {
             return uid;
         }
+    }
+}
+
+/// `install-editions --iso <path>`: the images of `sources/install.wim`, read
+/// from its XML metadata without unpacking anything. Names are shown with
+/// control characters replaced by a space, so every value stays on its line.
+fn install_editions(iso: &Path) -> Run {
+    const COMMAND: &str = "install-editions";
+    let editions = (|| {
+        let lease = ReadLease::open(iso).map_err(media::lease_refusal)?;
+        let source =
+            CheckedStorage::new(lease).map_err(|_| media::Refusal::new(Outcome::Io, "io_error"))?;
+        read_editions(&source).map_err(|e| media::plan_refusal(&e))
+    })();
+    match editions {
+        Ok(editions) => {
+            let clean = |text: &str| -> String {
+                text.chars()
+                    // Control characters and the Unicode line and paragraph
+                    // separators (which Python's `splitlines` honours) would
+                    // start a new `key=value` line in the report.
+                    .map(|ch| {
+                        if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+                            ' '
+                        } else {
+                            ch
+                        }
+                    })
+                    .collect()
+            };
+            let mut lines = Lines::new(COMMAND);
+            lines.put("editions", editions.len());
+            for edition in &editions {
+                lines.put(
+                    &format!("edition.{}.name", edition.index),
+                    clean(&edition.name),
+                );
+                if let Some(build) = &edition.build {
+                    lines.put(&format!("edition.{}.build", edition.index), clean(build));
+                }
+            }
+            run_of(lines, Outcome::Ok)
+        }
+        Err(refusal) => run_of(
+            failure(COMMAND, refusal.outcome, refusal.reason, None),
+            refusal.outcome,
+        ),
     }
 }
 

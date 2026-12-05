@@ -1,0 +1,16 @@
+{
+  "schema_version": 2,
+  "mode": "manual",
+  "phase": "prepared",
+  "attempt": 1,
+  "iso": {
+    "sha256": "abababababababababababababababababababababababababababababababab",
+    "size_bytes": 7000000000
+  },
+  "restarts": 0,
+  "updated_at": 1700000000,
+  "edition": {
+    "index": 2,
+    "name": "Windows 11 Pro"
+  }
+}

@@ -114,6 +114,22 @@ pub(super) fn emit(
     Ok(())
 }
 
+/// Bytes that [`emit`] passes to `put`.
+pub(super) fn emitted_bytes() -> u64 {
+    let mut total = 0;
+    // The layout does not depend on the sector count or the identity.
+    let _ = emit(
+        PARTITION_START + TABLE_SECTORS + 2,
+        1,
+        INSTALL,
+        |_, bytes| {
+            total += bytes.len() as u64;
+            Ok(())
+        },
+    );
+    total
+}
+
 fn guid(identity: u64, kind: u8) -> [u8; 16] {
     let mut result = [0; 16];
     result[0] = kind;

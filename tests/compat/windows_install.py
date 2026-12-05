@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
 """Prepare S8-24 inputs and inspect evidence; never start an unsupported VM."""
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import stat
 import subprocess
 import sys
+import time
+from types import SimpleNamespace
 
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 MARKER = re.compile(rb"OD8 ([0-9a-f]{32}) (firstlogon|boot|build|shutdown|update|app:[a-z0-9][a-z0-9._-]{0,31}) (ok|fail) ([0-9a-f]{64})")
@@ -796,6 +801,456 @@ def verify(a):
     return 1
 
 
+# ---------------------------------------------------------------------------
+# quick: one command from an ISO to the installed system, built only from the
+# existing steps. It adds no preparation logic of its own: each step below is a
+# call to an existing function (or tool) plus a check of the files that step
+# leaves behind. Those files are also what makes a rerun resumable.
+
+QUICK_STEPS = ('import', 'stage', 'prepare', 'install', 'collect', 'boot')
+QUICK_TITLES = {
+    'import': 'convert the ISO to an install medium (od-image-tool import-install-media)',
+    'stage': 'add the answer file and helper to the medium (stage-media)',
+    'prepare': 'create payload disks, NVRAM and the empty target (prepare)',
+    'install': 'run the Windows installation (launch-install --preserve-state)',
+    'collect': 'collect logs and markers from the installed disk (windows_collect_logs.py)',
+    'boot': 'boot the installed system once (launch-boot)',
+}
+QUICK_IMAGE_INDEX = 6  # the answer file generator's default install image (Pro)
+QUICK_STAGE_TEMP = ('Autounattend.xml', 'answer.raw', 'root-answer.raw', 'install.raw',
+                    'answer.raw.partial', 'root-answer.raw.partial', 'install.raw.partial')
+QUICK_EPILOG = """\
+steps, in order, each skipped when its files already show it finished:
+  import, stage, prepare, install, collect, boot
+A rerun with the same --out continues at the first unfinished step and never
+overwrites finished work. Leftovers of an interrupted import, stage or prepare
+(derived copies and *.partial files only) are removed with a message; an
+install or boot attempt that did not finish is never touched: its evidence
+stays and the run must be repeated with a new --run-id (the existing launcher
+needs a pristine target disk). Two quick runs in one --out are refused
+(<out>/.quick.lock).
+
+The password is read only by the stage step and lives in plain text in
+<out>/stage/Autounattend.xml and on the install media (<out>/media.raw copies,
+the staged media and the answer images). Changing --password-file after stage
+is finished has no effect: remove <out>/stage (and rerun) to stage again.
+--password-file must be a regular file you own with no group or other
+permission bits, outside the repository or under work/.
+
+prepare, launch-install and launch-boot always exit 1 and record
+"acceptance: blocked": that is the launcher's deliberate refusal to call a run
+accepted without independent verification (see `verify`), not a failure.
+quick therefore judges each step by the files it wrote (prepare.json status,
+launch.json, handoffs), never by that exit code, bypasses none of the launcher
+checks, and never claims acceptance. Exit codes: 0 all steps finished,
+1 stopped at a step (message says why and how to continue), 2 error,
+130 interrupted.
+
+--build (CurrentBuild.UBR, for example 26100.1742) is only needed by the last
+step: the guest marker contains its SHA-256. Without it quick asks
+`od-image-tool install-editions --iso` for the <BUILD>.<SPBUILD> of the edition
+image the answer file installs (index 6, Pro) and says so ("expectation taken
+from the ISO metadata"); if the ISO does not state it, quick stops after the
+install and the log collection and a rerun with --build boots.
+
+The boot step will NOT show a desktop: the installed system is booted once with
+the diagnostic OD8Boot task, which stops at the sign-in screen and shuts the
+guest down. The desktop is visible only in the last frames of
+<out>/runs/<run-id>/install-launch/frames (first sign-in). A desktop with one
+command is `od-runner windows-install` (slices 3-4 of the install plan).
+"""
+
+
+class QuickStop(Exception):
+    """A step stopped without an error; the message says how to continue."""
+
+    def __init__(self, message, code=1):
+        super().__init__(message)
+        self.code = code
+
+
+def _quick_say(message):
+    print('[quick %s] %s' % (time.strftime('%H:%M:%S'), message), flush=True)
+
+
+def _json_or_none(path):
+    try:
+        value = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def quick_paths(a):
+    out = Path(a.out).resolve()
+    runs = out / 'runs'
+    run = run_dir(runs, a.run_id)
+    return SimpleNamespace(
+        out=out, media=out / 'media.raw', import_report=out / 'import.json', stage=out / 'stage',
+        manifest=out / 'payload-manifest.json', runs=runs, run=run, collect=out / 'collect',
+        summary=out / 'collect' / (a.run_id + '-install') / 'logs' / 'summary.json', logs=out / 'quick-logs')
+
+
+def quick_check_out(out):
+    """The output directory holds a password-bearing answer file and 64-GiB disks: keep it private and out of Git."""
+    work = (REPO / 'work').resolve()
+    inside_repo = out == REPO or REPO in out.parents
+    if inside_repo and not (out == work or work in out.parents):
+        raise ValueError('--out inside the repository must be under work/ (ignored by Git)')
+    if not out.exists():
+        out.mkdir(mode=0o700, parents=True)
+    info = out.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError('--out must be an owner-private directory (mode 0700) owned by you')
+
+
+@contextlib.contextmanager
+def quick_lock(out):
+    """One quick per --out: a second one would delete the first one's *.partial files and prepare leftovers."""
+    descriptor = os.open(out / '.quick.lock', os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as e:
+            raise ValueError('another quick run uses %s (%s is locked)' % (out, out / '.quick.lock')) from e
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def quick_check_password_file(path):
+    """The password sits in plain text in the answer file, so its source must not be readable by others or tracked by Git."""
+    work = (REPO / 'work').resolve()
+    if (path == REPO or REPO in path.parents) and not (path == work or work in path.parents):
+        raise ValueError('--password-file inside the repository must be under work/ (ignored by Git)')
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError('--password-file must be a regular file you own with no group or other permission bits (chmod 600)')
+
+
+def quick_iso_build(image_tool, iso, index=QUICK_IMAGE_INDEX):
+    """<BUILD>.<SPBUILD> of an edition from the ISO's own metadata, or None when the tool or the ISO does not state it."""
+    try:
+        result = subprocess.run([str(image_tool), 'install-editions', '--iso', str(iso)], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=600)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode:
+        return None
+    pairs = [line.split('=', 1) for line in result.stdout.splitlines() if '=' in line]
+    value = dict(pairs).get('edition.%d.build' % index)
+    return value if value is not None and re.fullmatch(r'[0-9]+\.[0-9]+', value, flags=re.ASCII) else None
+
+
+def quick_media_identity(path):
+    info = Path(path).stat()
+    return {'path': str(Path(path).resolve()), 'size': info.st_size, 'mtime_ns': info.st_mtime_ns}
+
+
+def quick_import_state(p, a):
+    report = _json_or_none(p.import_report)
+    if report is None:
+        if p.media.exists():
+            raise ValueError('%s exists but %s does not: it was not published by quick; remove it or choose another --out' % (p.media, p.import_report.name))
+        return 'pending'
+    if (report.get('status') != 'imported' or not p.media.is_file()
+            or p.media.stat().st_size != report.get('media', {}).get('size')):
+        raise ValueError('%s does not describe %s; remove both to import again' % (p.import_report.name, p.media.name))
+    if a.iso.exists() and quick_media_identity(a.iso) != report.get('iso'):
+        raise ValueError('--out already holds a medium imported from a different ISO (path, size or time differ); use another --out')
+    return 'done'
+
+
+def quick_stage_state(p, a):
+    record = _json_or_none(p.stage / 'stage.json')
+    if record is None:
+        if (p.stage / 'stage.json').exists():
+            raise ValueError('%s is not readable JSON; it is not deleted: remove %s yourself to stage again' % (p.stage / 'stage.json', p.stage))
+        return 'pending'
+    if (record.get('status') != 'staged' or not (p.stage / 'install.raw').is_file()
+            or record.get('inputs', {}).get('install_media', {}).get('path') != str(p.media.resolve())):
+        raise ValueError('%s does not describe the medium of this --out; remove %s to stage again' % (p.stage / 'stage.json', p.stage))
+    if record.get('target_disk_id') != a.target_disk_id:
+        raise ValueError('--out was staged for target DiskID %s, not %s' % (record.get('target_disk_id'), a.target_disk_id))
+    return 'done'
+
+
+def quick_prepare_state(p, a):
+    record = _json_or_none(p.run / 'prepare.json')
+    if record is not None and record.get('status') == 'prepared_but_blocked' and record.get('run_id') == a.run_id:
+        return 'done'
+    return 'pending'
+
+
+def quick_attempt_state(directory, install):
+    """done / pending / failed for an install-launch or boot-launch directory."""
+    if not directory.exists():
+        return 'pending', ''
+    record = _json_or_none(directory / 'launch.json')
+    if record is None:
+        return 'failed', 'attempt directory without a readable launch.json'
+    host, guest = record.get('host'), record.get('guest')
+    handoff = directory / ('install-handoff.json' if install else 'boot-handoff.json')
+    if (record.get('status') == 'finished' and host == {'status': 'exited', 'returncode': 0}
+            and guest == {'stop_reason': 'Shutdown', 'runner_status': 'completed'}
+            and record.get('handoff') == 'created' and handoff.is_file()):
+        return 'done', ''
+    detail = 'status=%s host=%s guest=%s' % (record.get('status'), json.dumps(host, sort_keys=True), json.dumps(guest, sort_keys=True))
+    if record.get('handoff_error'):
+        detail += ' handoff_error=%s' % record['handoff_error']
+    return 'failed', detail
+
+
+def quick_collect_state(p, a):
+    """Same acceptance as launch-boot applies to the collector summary."""
+    handoff = _json_or_none(p.run / 'install-launch' / 'install-handoff.json')
+    if handoff is None or not p.summary.is_file():
+        return 'pending'
+    try:
+        inspect_collection(p.summary, p.run / 'target.raw', p.run / 'install-payload.raw', a.run_id + '-install',
+                           payload_sha256=handoff['install_payload']['sha256'])
+        summary = json.loads(p.summary.read_text())
+        if summary['images'][0]['before']['sha256'] != handoff['target']['sha256']:
+            return 'pending'
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        return 'pending'
+    return 'done'
+
+
+def quick_states(p, a):
+    states = {'import': quick_import_state(p, a)}
+    states['stage'] = quick_stage_state(p, a)
+    states['prepare'] = quick_prepare_state(p, a)
+    states['install'] = quick_attempt_state(p.run / 'install-launch', True)[0]
+    states['collect'] = quick_collect_state(p, a)
+    states['boot'] = quick_attempt_state(p.run / 'boot-launch', False)[0]
+    return states
+
+
+def quick_logged(p, name, function, *args, **kwargs):
+    """Run an existing step with its JSON chatter appended to quick-logs/<name>.txt instead of the terminal."""
+    p.logs.mkdir(mode=0o700, exist_ok=True)
+    path = p.logs / (name + '.txt')
+    with open(path, 'a') as stream:
+        stream.write('--- %s ---\n' % time.strftime('%Y-%m-%d %H:%M:%S'))
+        stream.flush()
+        with contextlib.redirect_stdout(stream):
+            try:
+                return function(*args, **kwargs)
+            finally:
+                stream.flush()
+
+
+def quick_remove_stage_leftovers(p):
+    """An interrupted stage-media leaves only derived copies in its own directory; anything else is never touched."""
+    if not p.stage.exists():
+        return
+    names = {child.name for child in p.stage.iterdir()}
+    if not names <= set(QUICK_STAGE_TEMP) or 'stage.json' in names:
+        raise ValueError('%s exists but holds unexpected files; remove it yourself' % p.stage)
+    _quick_say('removing leftovers of an interrupted stage-media: %s' % (', '.join(sorted(names)) or 'empty directory'))
+    for child in p.stage.iterdir():
+        child.unlink()
+    p.stage.rmdir()
+
+
+def quick_remove_prepare_leftovers(p):
+    """A prepare that did not finish created only fresh derived files; once a launch exists nothing is removed."""
+    if not p.run.exists():
+        return
+    if (p.run / 'install-launch').exists():
+        raise ValueError('%s holds an install attempt but no finished prepare record' % p.run)
+    names = {child.name for child in p.run.iterdir()}
+    known = {'prepare.json', 'install-payload.raw', 'boot-payload.raw', 'nvram.bin', 'target.raw'}
+    known |= {name + '.partial' for name in known}
+    if not names <= known:
+        raise ValueError('%s exists but holds unexpected files; remove it yourself or use another --run-id' % p.run)
+    _quick_say('removing leftovers of an unfinished prepare: %s' % ', '.join(sorted(names)))
+    for child in p.run.iterdir():
+        child.unlink()
+    p.run.rmdir()
+
+
+def quick_write_manifest(p):
+    """The payload manifest prepare requires: exactly the repository's firstlogon.ps1, hashed now."""
+    script = REPO / 'guest/windows/tests/firstlogon.ps1'
+    expected = digest(script)
+    if p.manifest.exists():
+        manifest = _json_or_none(p.manifest) or {}
+        files = manifest.get('files')
+        if not isinstance(files, list) or len(files) != 1 or files[0].get('sha256') != expected:
+            raise ValueError('%s does not match the current firstlogon.ps1; remove it to regenerate' % p.manifest)
+        return
+    record = {'version': 1, 'comment': 'generated by windows_install.py quick',
+              'files': [{'path': 'OD8/firstlogon.ps1', 'source': str(script), 'sha256': expected}]}
+    with open(p.manifest, 'x') as stream:
+        json.dump(record, stream, indent=2, sort_keys=True)
+        stream.write('\n')
+
+
+def quick_step_import(p, a):
+    partial = p.media.with_name(p.media.name + '.partial')
+    if partial.exists():
+        _quick_say('removing leftover of an interrupted import: %s' % partial.name)
+        partial.unlink()
+    identity = quick_media_identity(a.iso)
+    report = command([a.image_tool, 'import-install-media', a.iso, p.media], image_tool=True)
+    os.chmod(p.media, 0o600)
+    record = {'schema_version': 1, 'status': 'imported', 'iso': identity,
+              'media': {'path': str(p.media), 'size': p.media.stat().st_size}, 'report': report}
+    p.import_report.write_text(json.dumps(record, indent=2, sort_keys=True) + '\n')
+
+
+def quick_step_stage(p, a):
+    quick_remove_stage_leftovers(p)
+    options = SimpleNamespace(install_media=p.media, image_tool=a.image_tool, password_file=a.password_file,
+                              stage_dir=p.stage, target_disk_id=a.target_disk_id, product_key_file=None, compact_os='auto')
+    quick_logged(p, 'stage', stage_media, options)
+
+
+def quick_step_prepare(p, a):
+    quick_remove_prepare_leftovers(p)
+    quick_write_manifest(p)
+    options = SimpleNamespace(rom=a.rom, manifest=p.manifest, runner=a.runner, image_tool=a.image_tool,
+                              stage_dir=p.stage, target_disk_id=a.target_disk_id, out_root=p.runs, run_id=a.run_id)
+    code = quick_logged(p, 'prepare', prepare, options)
+    _quick_say('prepare exited %s by design (acceptance stays blocked); judging it by prepare.json' % code)
+
+
+def quick_step_install(p, a):
+    options = SimpleNamespace(out_root=p.runs, run_id=a.run_id, budget=a.budget, reset_restarts=a.reset_restarts,
+                              wall_seconds=a.install_wall_seconds, parallel=a.parallel, write_cache=a.write_cache,
+                              preserve_state=True, turbo_compat32=a.turbo_compat32)
+    launch = p.run / 'install-launch'
+    _quick_say('installation started; this takes hours and prints nothing until it ends (Ctrl-C kills it and loses the attempt)')
+    _quick_say('watch: tail -f %s ; frames: %s ; guest serial: %s' % (launch / 'phase.jsonl', launch / 'frames', launch / 'com1.txt'))
+    _quick_say('a frame dump converts to PNG with tools/build/display_raw_to_png.py')
+    code = quick_logged(p, 'install', launch_install, options)
+    _quick_say('launch-install exited %s by design (acceptance stays blocked); judging it by launch.json' % code)
+    return code
+
+
+def quick_step_collect(p, a):
+    collector = REPO / 'tests/compat/windows_collect_logs.py'
+    if p.summary.exists():
+        _quick_say('collector summary exists but is not acceptable; collecting again (the collector replaces its own logs directory)')
+    argv = [sys.executable, '-I', str(collector), '--run-id', a.run_id + '-install', '--target-image', str(p.run / 'target.raw'),
+            '--payload-image', str(p.run / 'install-payload.raw'), '--out-root', str(p.collect), '--json', '--hash-images']
+    result = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    p.logs.mkdir(mode=0o700, exist_ok=True)
+    with open(p.logs / 'collect.txt', 'a') as stream:
+        stream.write('--- %s exit %s ---\n%s\n%s\n' % (time.strftime('%Y-%m-%d %H:%M:%S'), result.returncode, result.stdout, result.stderr))
+    if result.returncode:
+        raise QuickStop('log collection failed with exit code %s (3: macOS did not mount the volume, 4: no Windows directory on it); '
+                        'see %s; after fixing, rerun with the same --out to repeat only this step' % (result.returncode, p.logs / 'collect.txt'))
+
+
+def quick_step_boot(p, a):
+    options = SimpleNamespace(out_root=p.runs, run_id=a.run_id, budget=a.boot_budget, reset_restarts=a.reset_restarts,
+                              wall_seconds=a.boot_wall_seconds, turbo_compat32=a.turbo_compat32, parallel=False,
+                              install_summary=p.summary, build=a.build)
+    boot = p.run / 'boot-launch'
+    _quick_say('booting the installed system (budget %d instructions, wall limit %ds); frames: %s' % (a.boot_budget, a.boot_wall_seconds, boot / 'frames'))
+    code = quick_logged(p, 'boot', launch_boot, options)
+    _quick_say('launch-boot exited %s by design (acceptance stays blocked); judging it by launch.json' % code)
+    return code
+
+
+def quick_validate(a):
+    if not ID.fullmatch(a.run_id) or a.run_id in ('.', '..'):
+        raise ValueError('invalid --run-id')
+    if not 1 <= a.budget <= 4_000_000_000_000 or not 1 <= a.boot_budget <= 1_000_000_000_000:
+        raise ValueError('--budget must be 1..4000000000000 and --boot-budget 1..1000000000000')
+    if not 0 <= a.reset_restarts <= 32 or not 0 <= a.install_wall_seconds <= 86400 or not 1 <= a.boot_wall_seconds <= 86400:
+        raise ValueError('--reset-restarts 0..32, --install-wall-seconds 0..86400 (0 = no limit), --boot-wall-seconds 1..86400')
+    if a.build is not None and not re.fullmatch(r'[0-9]+\.[0-9]+', a.build, flags=re.ASCII):
+        raise ValueError('--build must be CurrentBuild.UBR, for example 26100.1742')
+    for name in ('iso', 'password_file', 'rom', 'runner', 'image_tool'):
+        setattr(a, name, Path(getattr(a, name)).resolve())
+    for name in ('rom', 'runner', 'image_tool'):
+        if not getattr(a, name).is_file():
+            raise ValueError('--%s is not a file: %s' % (name.replace('_', '-'), getattr(a, name)))
+
+
+def quick_preflight(p, a, states):
+    """Cheap checks before a multi-hour step: the runner must accept the topology and options launch-install will use."""
+    if 'pending' in (states['import'], states['stage'], states['prepare'], states['install']):
+        if probe_runner_multi_disk(a.runner).get('multi_disk') == 'rejected_by_parser':
+            raise ValueError('the runner rejected the three-disk topology; build it with --features s8-20-nvme-fixture (ISSUE-782)')
+        if not probe_runner_tpm_handoff(a.runner):
+            raise ValueError('the runner did not establish TPM state handoff support (needed by --preserve-state)')
+        if a.turbo_compat32 and not probe_runner_turbo_compat32(a.runner, a.parallel):
+            raise ValueError('the runner did not establish --turbo-compat32 support')
+    if states['import'] == 'pending' and not a.iso.is_file():
+        raise ValueError('--iso is not a file: %s' % a.iso)
+    if states['stage'] == 'pending':
+        if not a.password_file.is_file():
+            raise ValueError('--password-file is not a file: %s' % a.password_file)
+        quick_check_password_file(a.password_file)
+    else:
+        _quick_say('stage is finished: --password-file is not read; to change the password remove %s and rerun' % p.stage)
+    if states['import'] == 'pending':
+        needed = 3 * a.iso.stat().st_size + 40 * 1024**3
+        free = shutil.disk_usage(p.out).free
+        if free < needed:
+            _quick_say('WARNING: %.0f GiB free in --out, staging needs roughly %.0f GiB at its peak (three copies of the medium plus the target; an estimate, not a measurement)'
+                       % (free / 1024**3, needed / 1024**3))
+
+
+def quick(a):
+    quick_validate(a)
+    p = quick_paths(a)
+    quick_check_out(p.out)
+    with quick_lock(p.out):
+        return quick_locked(a, p)
+
+
+def quick_locked(a, p):
+    states = quick_states(p, a)
+    _quick_say('out: %s   run id: %s   target DiskID: %d' % (p.out, a.run_id, a.target_disk_id))
+    for number, step in enumerate(QUICK_STEPS, 1):
+        _quick_say('step %d/%d %-8s %-7s %s' % (number, len(QUICK_STEPS), step, states[step], QUICK_TITLES[step]))
+    quick_preflight(p, a, states)
+    steps = (('import', quick_step_import), ('stage', quick_step_stage), ('prepare', quick_step_prepare),
+             ('install', quick_step_install), ('collect', quick_step_collect), ('boot', quick_step_boot))
+    try:
+        for number, (step, function) in enumerate(steps, 1):
+            state = states[step]
+            if step == 'boot' and state == 'pending' and a.build is None:
+                a.build = quick_iso_build(a.image_tool, a.iso) if a.iso.is_file() else None
+                if a.build is not None:
+                    _quick_say('build expectation %s taken from the ISO metadata (edition image %d, od-image-tool install-editions)' % (a.build, QUICK_IMAGE_INDEX))
+            if step == 'boot' and state == 'pending' and a.build is None:
+                raise QuickStop('install finished and logs are collected; the ISO does not state the build: to boot the installed system rerun with --build <CurrentBuild.UBR> (the same --out). Note: the boot step shows the sign-in screen and shuts down, not a desktop; the desktop is in the last frames of %s' % (p.run / 'install-launch' / 'frames'))
+            if state == 'failed':
+                detail = quick_attempt_state(p.run / ('install-launch' if step == 'install' else 'boot-launch'), step == 'install')[1]
+                raise QuickStop('the %s attempt of run %s did not finish (%s). Its evidence stays in %s and is never reused: '
+                                'repeat with a new --run-id (import and stage are reused)' % (step, a.run_id, detail, p.run))
+            if state == 'done':
+                continue
+            _quick_say('step %d/%d %s: starting' % (number, len(steps), step))
+            code = function(p, a)
+            states = quick_states(p, a)
+            if states[step] != 'done':
+                if step in ('install', 'boot'):
+                    detail = quick_attempt_state(p.run / ('install-launch' if step == 'install' else 'boot-launch'), step == 'install')[1]
+                    raise QuickStop('step %s did not finish (%s); evidence in %s; repeat with a new --run-id' % (step, detail, p.run),
+                                    130 if code == 130 else 1)
+                raise QuickStop('step %s left no finished record; see %s' % (step, p.logs))
+            _quick_say('step %d/%d %s: finished' % (number, len(steps), step))
+    except QuickStop as stop:
+        _quick_say('STOPPED: %s' % stop)
+        return stop.code
+    except KeyboardInterrupt:
+        _quick_say('interrupted; rerun with the same --out to continue at the first unfinished step')
+        return 130
+    boot = p.run / 'boot-launch'
+    _quick_say('all %d steps finished. This is NOT an S8-24 acceptance: run `verify` for that (see docs/testing/WINDOWS.md).' % len(QUICK_STEPS))
+    _quick_say('the boot step ends at the sign-in screen and a shutdown (OD8Boot); the desktop is visible in the last frames of %s' % (p.run / 'install-launch' / 'frames'))
+    _quick_say('installed disk: %s ; boot frames: %s ; boot serial: %s ; logs of every step: %s' % (p.run / 'target.raw', boot / 'frames', boot / 'com1.txt', p.logs))
+    return 0
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     subs = p.add_subparsers(dest='action', required=True)
@@ -830,8 +1285,29 @@ def main():
         else:
             for option in ('install-summary', 'boot-summary', 'install-report', 'boot-report', 'build'):
                 s.add_argument('--' + option, required=True)
+    q = subs.add_parser('quick', description='ISO to an installed, booted Windows with one command, built only from the existing steps.',
+                        epilog=QUICK_EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter)
+    for option, help_text in (('iso', 'Windows installation ISO'), ('password-file', 'file with the local user password (one line)'),
+                              ('out', 'working directory (private; under work/ when inside the repository); rerun with the same value to resume'),
+                              ('rom', 'firmware image built with tools/build/build_firmware.py --s8-20-nvme-fixture --out ...')):
+        q.add_argument('--' + option, required=True, help=help_text)
+    q.add_argument('--runner', default=str(REPO / 'target/release/od-runner'), help='od-runner built with --features s8-20-nvme-fixture (default: target/release/od-runner)')
+    q.add_argument('--image-tool', default=str(REPO / 'target/release/od-image-tool'), help='od-image-tool (default: target/release/od-image-tool)')
+    q.add_argument('--run-id', default='quick', help='run directory name under <out>/runs; use a new one to repeat an unfinished install (default: quick)')
+    q.add_argument('--target-disk-id', type=int, default=1, choices=range(3), help='Setup DiskID of the target in the order media, target, payload (default: 1)')
+    q.add_argument('--build', default=None, help='CurrentBuild.UBR of the installed Windows, needed only by the final boot step; by default taken from the ISO metadata (od-image-tool install-editions) when it states it')
+    q.add_argument('--budget', type=int, default=4_000_000_000_000, help='instruction budget per boot of the install (default and maximum: 4000000000000)')
+    q.add_argument('--boot-budget', type=int, default=1_000_000_000_000, help='instruction budget of the final boot (default and maximum: 1000000000000)')
+    q.add_argument('--reset-restarts', type=int, default=8, help='guest Reset restarts allowed per run (default: 8, maximum 32)')
+    q.add_argument('--install-wall-seconds', type=int, default=0, help='host time limit of the install in seconds; 0 = none (default)')
+    q.add_argument('--boot-wall-seconds', type=int, default=3600, help='host time limit of the final boot in seconds (default: 3600)')
+    q.add_argument('--parallel', action='store_true', help='experimental two-vCPU parallel profile for the install (as launch-install)')
+    q.add_argument('--write-cache', action='store_true', help='experimental NVMe write cache on the target for the install (as launch-install)')
+    q.add_argument('--turbo-compat32', action='store_true', help='native Compat32 diagnostic for install and boot (as launch-install and launch-boot)')
     a = p.parse_args()
     try:
+        if a.action == 'quick':
+            return quick(a)
         return (stage_media(a) if a.action == 'stage-media' else prepare(a) if a.action == 'prepare'
                 else launch_install(a) if a.action == 'launch-install' else launch_boot(a) if a.action == 'launch-boot' else verify(a))
     except (OSError, ValueError, RuntimeError, KeyError, TypeError) as e:

@@ -1,0 +1,469 @@
+//! The launch plans must give the argv of `launch_install` and `launch_boot` of
+//! `tests/compat/windows_install.py`: `tests/data/launch_argv_reference.json` was
+//! captured from those functions (see `windows_install_reference_gen.py`; the
+//! runner is not started). `/R` stands for the temporary directory there.
+
+use od_install::BundleLayout;
+use od_install::limits::DiskRole;
+use od_install::plan::{
+    BootPaths, DEFAULT_RESET_RESTARTS, INSTALL_DISK_ORDER, INSTALL_TARGET_DISK_ID, InstallPaths,
+    LaunchOptions, MAX_RESET_RESTARTS, PlanError, RunFiles, Tools, Topology, TopologyStatus,
+    plan_install, plan_installed,
+};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+fn reference() -> Vec<Value> {
+    let text = std::fs::read_to_string(format!(
+        "{}/tests/data/launch_argv_reference.json",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+fn flag(case: &Value, name: &str) -> bool {
+    case["options"][name].as_bool().unwrap_or(false)
+}
+
+fn options(case: &Value) -> LaunchOptions {
+    let mut options = LaunchOptions::new(case["options"]["budget"].as_u64().unwrap());
+    options.reset_restarts = Some(case["options"]["reset_restarts"].as_u64().unwrap() as u32);
+    options.parallel = flag(case, "parallel");
+    options.turbo_compat32 = flag(case, "turbo_compat32");
+    options.target_write_cache = flag(case, "write_cache");
+    // `launch_install` keeps 64 frames when it keeps the TPM state, else 16.
+    if flag(case, "preserve_state") {
+        options.framebuffer_max_files = 64;
+    }
+    options
+}
+
+fn argv(case: &Value) -> Vec<String> {
+    case["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn install_argv_equals_the_python_argv() {
+    let mut seen = 0;
+    for case in reference().iter().filter(|c| c["kind"] == "install") {
+        let name = case["name"].as_str().unwrap();
+        let dir = Path::new("/R/run-1/install-launch");
+        let mut files = RunFiles::in_dir(dir);
+        if !flag(case, "preserve_state") {
+            files.tpm_state_out = None;
+        }
+        let paths = InstallPaths {
+            media: "/R/stage/install.raw".into(),
+            target: "/R/run-1/target.raw".into(),
+            payload: "/R/run-1/install-payload.raw".into(),
+            nvram_in: "/R/run-1/nvram.bin".into(),
+        };
+        let tools = Tools {
+            runner: Path::new("/R/runner"),
+            firmware: Path::new("/R/firmware"),
+        };
+        let plan = plan_install(tools, &paths, &files, &options(case)).unwrap();
+        assert_eq!(plan.argv, argv(case), "{name}");
+        assert_eq!(plan.topology, Topology::Install);
+        assert_eq!(plan.topology.status(), TopologyStatus::Pipeline);
+        let roles: Vec<(DiskRole, bool)> =
+            plan.disks.iter().map(|d| (d.role, d.read_only)).collect();
+        assert_eq!(
+            roles,
+            [
+                (DiskRole::InstallMedia, true),
+                (DiskRole::Target, false),
+                (DiskRole::Payload, false)
+            ]
+        );
+        seen += 1;
+    }
+    assert_eq!(seen, 6);
+}
+
+#[test]
+fn installed_argv_equals_the_python_boot_argv() {
+    let mut seen = 0;
+    for case in reference().iter().filter(|c| c["kind"] == "boot") {
+        let name = case["name"].as_str().unwrap();
+        let files = RunFiles::in_dir(Path::new("/R/run-1/boot-launch"));
+        let paths = BootPaths {
+            payload: Some("/R/run-1/boot-payload.raw".into()),
+            target: "/R/run-1/target.raw".into(),
+            nvram_in: "/R/run-1/install-launch/nvram-final.bin".into(),
+            tpm_state_in: "/R/run-1/install-launch/tpm-final.bin".into(),
+        };
+        let tools = Tools {
+            runner: Path::new("/R/runner"),
+            firmware: Path::new("/R/rom"),
+        };
+        let plan = plan_installed(tools, &paths, &files, &options(case)).unwrap();
+        assert_eq!(plan.argv, argv(case), "{name}");
+        assert_eq!(plan.topology, Topology::Installed);
+        let roles: Vec<DiskRole> = plan.disks.iter().map(|d| d.role).collect();
+        assert_eq!(roles, [DiskRole::Payload, DiskRole::Target]);
+        seen += 1;
+    }
+    assert_eq!(seen, 2);
+}
+
+#[test]
+fn target_only_start_is_a_separate_unverified_state() {
+    let layout = BundleLayout::new("/V/Win.odvm");
+    let files = RunFiles::in_dir(Path::new("/V/Win.odvm/logs"));
+    let tools = Tools {
+        runner: Path::new("/bin/od-runner"),
+        firmware: Path::new("/fw/rom"),
+    };
+    let with_payload = plan_installed(
+        tools,
+        &layout.boot_paths(Some(PathBuf::from("/V/payload.raw"))),
+        &files,
+        &LaunchOptions::new(10),
+    )
+    .unwrap();
+    let alone = plan_installed(
+        tools,
+        &layout.boot_paths(None),
+        &files,
+        &LaunchOptions::new(10),
+    )
+    .unwrap();
+    assert_eq!(with_payload.topology, Topology::Installed);
+    assert_eq!(alone.topology, Topology::InstalledTargetOnly);
+    assert_eq!(
+        alone.topology.status(),
+        TopologyStatus::Unverified("ISSUE-782")
+    );
+    assert_eq!(alone.disks.len(), 1);
+    assert_eq!(alone.disks[0].path, layout.system_disk());
+    // The only difference is the missing payload disk.
+    let mut expected = with_payload.argv.clone();
+    let at = expected.iter().position(|a| a == "/V/payload.raw").unwrap();
+    expected.drain(at - 1..=at);
+    assert_eq!(alone.argv, expected);
+    assert!(
+        alone
+            .argv
+            .windows(2)
+            .any(|w| w == ["--disk", "/V/Win.odvm/disks/system.raw"])
+    );
+    assert_eq!(alone.argv.iter().filter(|a| *a == "--disk").count(), 1);
+}
+
+#[test]
+fn bundle_layout_gives_the_product_paths() {
+    let layout = BundleLayout::new("/V/Win.odvm");
+    let files = RunFiles::in_dir(Path::new("/V/Win.odvm/logs"));
+    let tools = Tools {
+        runner: Path::new("/bin/od-runner"),
+        firmware: Path::new("/fw/rom"),
+    };
+    let plan = plan_install(
+        tools,
+        &layout.install_paths(),
+        &files,
+        &LaunchOptions::new(5),
+    )
+    .unwrap();
+    let joined = plan.argv.join(" ");
+    for expected in [
+        "--disk /V/Win.odvm/install/media.raw,ro",
+        "--disk /V/Win.odvm/disks/system.raw",
+        "--disk /V/Win.odvm/install/payload.raw",
+        "--nvram-in /V/Win.odvm/firmware/nvram.bin",
+        "--tpm-state-out /V/Win.odvm/logs/tpm-final.bin",
+    ] {
+        assert!(joined.contains(expected), "{expected}");
+    }
+    // Media, target and payload keep this order (NVMe controller order).
+    let at = |needle: &str| joined.find(needle).unwrap();
+    assert!(at("media.raw") < at("system.raw") && at("system.raw") < at("payload.raw"));
+}
+
+#[test]
+fn invalid_launches_are_refused() {
+    let layout = BundleLayout::new("/V/Win.odvm");
+    let files = RunFiles::in_dir(Path::new("/V/logs"));
+    let tools = Tools {
+        runner: Path::new("/bin/od-runner"),
+        firmware: Path::new("/fw/rom"),
+    };
+    let install =
+        |options: &LaunchOptions| plan_install(tools, &layout.install_paths(), &files, options);
+    assert_eq!(
+        install(&LaunchOptions::new(0)).err(),
+        Some(PlanError::ZeroBudget)
+    );
+    let mut o = LaunchOptions::new(1);
+    o.ram_mib = 0;
+    assert_eq!(install(&o).err(), Some(PlanError::ZeroRam));
+    let mut o = LaunchOptions::new(1);
+    o.reset_restarts = Some(33);
+    assert_eq!(install(&o).err(), Some(PlanError::TooManyRestarts));
+    let comma = BundleLayout::new("/V/a,b.odvm");
+    assert!(matches!(
+        plan_install(
+            tools,
+            &comma.install_paths(),
+            &files,
+            &LaunchOptions::new(1)
+        ),
+        Err(PlanError::PathHasComma(_))
+    ));
+    let mut o = LaunchOptions::new(1);
+    o.parallel = true;
+    assert_eq!(
+        plan_installed(tools, &layout.boot_paths(None), &files, &o).err(),
+        Some(PlanError::OptionNotForInstalled("--parallel"))
+    );
+    let mut o = LaunchOptions::new(1);
+    o.target_write_cache = true;
+    assert_eq!(
+        plan_installed(tools, &layout.boot_paths(None), &files, &o).err(),
+        Some(PlanError::OptionNotForInstalled("--disk-write-cache"))
+    );
+    let mut no_tpm = files.clone();
+    no_tpm.tpm_state_out = None;
+    assert_eq!(
+        plan_installed(
+            tools,
+            &layout.boot_paths(None),
+            &no_tpm,
+            &LaunchOptions::new(1)
+        )
+        .err(),
+        Some(PlanError::MissingTpmStateOut)
+    );
+}
+
+fn tools() -> Tools<'static> {
+    Tools {
+        runner: Path::new("/bin/od-runner"),
+        firmware: Path::new("/fw/rom"),
+    }
+}
+
+fn value_of<'a>(argv: &'a [String], flag: &str) -> Option<&'a str> {
+    let at = argv.iter().position(|arg| arg == flag)?;
+    argv.get(at + 1).map(String::as_str)
+}
+
+#[test]
+fn the_target_disk_id_is_the_targets_place_in_the_installation_topology() {
+    let layout = BundleLayout::new("/V/Win.odvm");
+    let plan = plan_install(
+        tools(),
+        &layout.install_paths(),
+        &RunFiles::in_bundle(&layout),
+        &LaunchOptions::new(1),
+    )
+    .unwrap();
+    let place = plan
+        .disks
+        .iter()
+        .position(|disk| disk.role == DiskRole::Target)
+        .unwrap();
+    assert_eq!(place as u32, INSTALL_TARGET_DISK_ID);
+    assert_eq!(INSTALL_TARGET_DISK_ID, 1);
+    // The argv lists the disks in that order, and the order is the constant's.
+    let disks: Vec<&str> = plan
+        .argv
+        .windows(2)
+        .filter(|pair| pair[0] == "--disk")
+        .map(|pair| pair[1].as_str())
+        .collect();
+    assert_eq!(disks.len(), INSTALL_DISK_ORDER.len());
+    assert!(disks[place].ends_with("disks/system.raw"));
+    assert_eq!(
+        plan.disks.iter().map(|d| d.role).collect::<Vec<_>>(),
+        INSTALL_DISK_ORDER
+    );
+    // And the answer file's default is that place.
+    let params = od_install::AnswerFileParams::new(od_install::Password::new("x".into()).unwrap());
+    assert_eq!(params.disk_id, INSTALL_TARGET_DISK_ID);
+}
+
+#[test]
+fn the_bundle_mode_uses_the_runners_own_names_and_no_frame_directory() {
+    let layout = BundleLayout::new("/V/Win.odvm");
+    let files = RunFiles::in_bundle(&layout);
+    assert_eq!(files.framebuffer_dir, None);
+    let plan = plan_install(
+        tools(),
+        &layout.install_paths(),
+        &files,
+        &LaunchOptions::new(5),
+    )
+    .unwrap();
+    let argv = &plan.argv;
+    for (flag, value) in [
+        ("--com1-out", "/V/Win.odvm/logs/com1.txt"),
+        ("--phase-log", "/V/Win.odvm/logs/phase.jsonl"),
+        ("--stop-snapshot", "/V/Win.odvm/logs/stop.json"),
+        ("--framebuffer-out", "/V/Win.odvm/logs/framebuffer.bin"),
+        ("--nvram-in", "/V/Win.odvm/firmware/nvram.bin"),
+        ("--nvram-out", "/V/Win.odvm/firmware/nvram.bin"),
+        ("--tpm-state-out", "/V/Win.odvm/tpm/state.bin"),
+    ] {
+        assert_eq!(value_of(argv, flag), Some(value), "{flag}");
+    }
+    // The three frame-dump options go together or not at all.
+    for flag in [
+        "--framebuffer-dir",
+        "--framebuffer-every",
+        "--framebuffer-max-files",
+        "--framebuffer-max-bytes",
+        "--tpm-state-in",
+    ] {
+        assert!(!argv.iter().any(|arg| arg == flag), "{flag}");
+    }
+    assert_eq!(
+        layout.runner_report(),
+        Path::new("/V/Win.odvm/logs/runner-report.json")
+    );
+
+    // The installed system of the product: the target alone, the saved TPM state.
+    let installed = plan_installed(
+        tools(),
+        &layout.product_boot_paths(),
+        &files,
+        &LaunchOptions::new(5),
+    )
+    .unwrap();
+    assert_eq!(installed.topology, Topology::InstalledTargetOnly);
+    assert_eq!(installed.disks.len(), 1);
+    assert_eq!(
+        value_of(&installed.argv, "--tpm-state-in"),
+        Some("/V/Win.odvm/tpm/state.bin")
+    );
+    assert_eq!(
+        value_of(&installed.argv, "--tpm-state-out"),
+        Some("/V/Win.odvm/tpm/state.bin")
+    );
+    assert!(!installed.argv.iter().any(|arg| arg == "--framebuffer-dir"));
+}
+
+#[test]
+fn the_restart_limit_defaults_to_and_is_capped_at_32() {
+    assert_eq!(DEFAULT_RESET_RESTARTS, 32);
+    assert_eq!(MAX_RESET_RESTARTS, 32);
+    assert_eq!(LaunchOptions::new(1).reset_restarts, Some(32));
+    let layout = BundleLayout::new("/V/Win.odvm");
+    let files = RunFiles::in_bundle(&layout);
+    let plan = |restarts| {
+        let mut options = LaunchOptions::new(1);
+        options.reset_restarts = Some(restarts);
+        plan_install(tools(), &layout.install_paths(), &files, &options)
+    };
+    assert_eq!(
+        value_of(&plan(32).unwrap().argv, "--reset-restarts"),
+        Some("32")
+    );
+    assert_eq!(
+        value_of(&plan(0).unwrap().argv, "--reset-restarts"),
+        Some("0")
+    );
+    assert_eq!(plan(33).err(), Some(PlanError::TooManyRestarts));
+}
+
+#[test]
+fn a_launch_without_a_budget_is_refused_until_the_runner_can_take_one() {
+    // `tools/runner` requires `--budget <number>`; no flag means "no limit".
+    let layout = BundleLayout::new("/V/Win.odvm");
+    let files = RunFiles::in_bundle(&layout);
+    let unlimited = LaunchOptions::unlimited();
+    assert_eq!(unlimited.budget, None);
+    assert_eq!(
+        plan_install(tools(), &layout.install_paths(), &files, &unlimited).err(),
+        Some(PlanError::UnlimitedBudgetUnsupported)
+    );
+    assert_eq!(
+        plan_installed(tools(), &layout.product_boot_paths(), &files, &unlimited).err(),
+        Some(PlanError::UnlimitedBudgetUnsupported)
+    );
+    assert!(
+        PlanError::UnlimitedBudgetUnsupported
+            .to_string()
+            .contains("unsupported until the runner")
+    );
+    // A number is still refused at zero, and passed as it is otherwise.
+    assert_eq!(
+        plan_install(
+            tools(),
+            &layout.install_paths(),
+            &files,
+            &LaunchOptions::new(0)
+        )
+        .err(),
+        Some(PlanError::ZeroBudget)
+    );
+    let plan = plan_install(
+        tools(),
+        &layout.install_paths(),
+        &files,
+        &LaunchOptions::new(7),
+    )
+    .unwrap();
+    assert_eq!(value_of(&plan.argv, "--budget"), Some("7"));
+}
+
+#[test]
+fn every_path_in_the_argv_is_absolute() {
+    let layout = BundleLayout::new("Win.odvm");
+    let files = RunFiles::in_bundle(&BundleLayout::new("/V/Win.odvm"));
+    assert!(matches!(
+        plan_install(
+            tools(),
+            &layout.install_paths(),
+            &files,
+            &LaunchOptions::new(1)
+        ),
+        Err(PlanError::RelativePath(_))
+    ));
+    let absolute = BundleLayout::new("/V/Win.odvm");
+    let relative_runner = Tools {
+        runner: Path::new("od-runner"),
+        firmware: Path::new("/fw/rom"),
+    };
+    assert!(matches!(
+        plan_install(
+            relative_runner,
+            &absolute.install_paths(),
+            &files,
+            &LaunchOptions::new(1)
+        ),
+        Err(PlanError::RelativePath(p)) if p == Path::new("od-runner")
+    ));
+    let mut relative_files = files.clone();
+    relative_files.phase_log = "phase.jsonl".into();
+    assert!(matches!(
+        plan_install(
+            tools(),
+            &absolute.install_paths(),
+            &relative_files,
+            &LaunchOptions::new(1)
+        ),
+        Err(PlanError::RelativePath(_))
+    ));
+}
+
+#[test]
+fn parallel_and_the_write_cache_are_for_the_installation_only() {
+    let layout = BundleLayout::new("/V/Win.odvm");
+    let files = RunFiles::in_bundle(&layout);
+    let mut options = LaunchOptions::new(1);
+    options.parallel = true;
+    let install = plan_install(tools(), &layout.install_paths(), &files, &options).unwrap();
+    assert!(install.argv.iter().any(|arg| arg == "--parallel"));
+    assert_eq!(
+        plan_installed(tools(), &layout.product_boot_paths(), &files, &options).err(),
+        Some(PlanError::OptionNotForInstalled("--parallel"))
+    );
+}

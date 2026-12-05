@@ -1,0 +1,12 @@
+{
+  "schema_version": 2,
+  "mode": "manual",
+  "phase": "installing",
+  "attempt": 1,
+  "iso": {
+    "sha256": "abababababababababababababababababababababababababababababababab",
+    "size_bytes": 7000000000
+  },
+  "restarts": 3,
+  "updated_at": 1700000000
+}

@@ -1,0 +1,18 @@
+[package]
+name = "od-install"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+# open(2) flags for the state file reader (no guessed per-platform constants); same pin as od-host.
+libc = { version = "=0.2.190", default-features = false }
+od-storage = { path = "../od-storage" }
+# SHA-256 of the ISO, payload disk and NVRAM; same pin as od-host and od-image-tool.
+sha2 = { version = "=0.11.1", default-features = false }
+# state.json is read and written as a plain JSON value (no derive); same pin as od-host and od-image-tool.
+serde_json = "=1.0.151"
+
+[lints]
+workspace = true

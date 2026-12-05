@@ -5,14 +5,15 @@
 
 use super::{Lines, Run, failure, io_reason, name_taken, run_of, with_suffix};
 use od_host::storage_io::{HostFileStorage, LeaseOpenError, ReadLease, WriterOpenError};
-use od_host::storage_policy::{PublishError, publish_no_replace};
+use od_host::storage_policy::{PublishError, discard_partial, publish_no_replace};
 use od_storage::cow_inspect::Outcome;
-use od_storage::install_media::{AddedFile, ImportError, InstallMedia};
-use od_storage::io::{
-    BackendError, CheckedStorage, StorageBackend, StorageCapabilities, StorageError,
+use od_storage::install_media::{
+    AddedFile, CompositeSource, ImportError, InstallMedia, WriteProgress,
 };
+use od_storage::io::{BackendError, CheckedStorage, StorageBackend, StorageError};
 use sha2::{Digest, Sha256};
 use std::io;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 pub(super) const PAYLOAD_LABEL: &str = "OD8PAYLOAD";
@@ -140,7 +141,8 @@ pub(super) struct Written {
 
 /// Writes `plan` to `<target>.partial` (created exclusively), reads it back
 /// against a second emission, runs `before_publish`, and gives the file the
-/// name `target` without replacing anything.
+/// name `target` without replacing anything. A failure leaves the partial
+/// file (`partial_left`).
 pub(super) fn write_and_publish<S: StorageBackend>(
     plan: &InstallMedia,
     source: &CheckedStorage<S>,
@@ -148,6 +150,36 @@ pub(super) fn write_and_publish<S: StorageBackend>(
     identity: u64,
     hash_output: bool,
     before_publish: impl FnOnce(&CheckedStorage<HostFileStorage>) -> Result<(), Refusal>,
+) -> Result<Written, Refusal> {
+    write_and_publish_observed(
+        plan,
+        source,
+        target,
+        identity,
+        hash_output,
+        before_publish,
+        &mut |_| ControlFlow::Continue(()),
+        false,
+    )
+}
+
+/// [`write_and_publish`] with a progress and cancel observer (see
+/// `InstallMedia::write_and_verify_observed`; a cancel is the refusal
+/// `cancelled`). With `discard_failed`, a failure before publication removes
+/// `<target>.partial` again when it still names the file this call created
+/// (`partial_left` then says whether it is still there); `target` is never
+/// created before the verified file is complete.
+// One parameter per input of the single place that creates the output.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn write_and_publish_observed<S: StorageBackend>(
+    plan: &InstallMedia,
+    source: &CheckedStorage<S>,
+    target: &Path,
+    identity: u64,
+    hash_output: bool,
+    before_publish: impl FnOnce(&CheckedStorage<HostFileStorage>) -> Result<(), Refusal>,
+    observer: &mut dyn FnMut(WriteProgress) -> ControlFlow<()>,
+    discard_failed: bool,
 ) -> Result<Written, Refusal> {
     let partial = with_suffix(target, ".partial");
     let writer = match HostFileStorage::create_new_exclusive(&partial, 0) {
@@ -166,24 +198,35 @@ pub(super) fn write_and_publish<S: StorageBackend>(
             return Err(refusal);
         }
     };
-    let Ok(mut destination) = CheckedStorage::new(writer) else {
-        return Err(Refusal::io().partial());
+    let created = writer.file_identity();
+    // Whatever happens after this point, the partial file is either removed
+    // (when asked, and only if it is still ours) or reported as left.
+    let abandon = |refusal: Refusal| {
+        let removed = discard_failed
+            && created
+                .is_some_and(|created| matches!(discard_partial(&partial, created), Ok(true)));
+        if removed { refusal } else { refusal.partial() }
     };
-    if let Err(error) = plan.write_and_verify(source, &mut destination, identity) {
+    let Ok(mut destination) = CheckedStorage::new(writer) else {
+        return Err(abandon(Refusal::io()));
+    };
+    if let Err(error) = plan.write_and_verify_observed(source, &mut destination, identity, observer)
+    {
         let reason = match error {
             ImportError::Output(reason) => reason,
             _ => "io_error",
         };
-        return Err(Refusal::new(Outcome::Io, reason).partial());
+        // The writer still holds its lock; the name is removed while it does.
+        return Err(abandon(Refusal::new(Outcome::Io, reason)));
     }
-    before_publish(&destination).map_err(Refusal::partial)?;
+    before_publish(&destination).map_err(&abandon)?;
     let Ok(writer) = destination.into_backend() else {
-        return Err(Refusal::io().partial());
+        return Err(abandon(Refusal::io()));
     };
     let output_sha256 = if hash_output {
         match hash_backend(&writer) {
             Ok(digest) => Some(digest),
-            Err(_) => return Err(Refusal::io().partial()),
+            Err(_) => return Err(abandon(Refusal::io())),
         }
     } else {
         None
@@ -200,9 +243,17 @@ pub(super) fn write_and_publish<S: StorageBackend>(
                 PublishError::TargetUnverified(_) => "target_unverified",
                 PublishError::Io(_) => "publish_failed",
             };
-            let mut refusal = Refusal::new(Outcome::Io, reason).partial();
+            let mut refusal = Refusal::new(Outcome::Io, reason);
             refusal.target_left = reason == "target_unverified";
-            Err(refusal)
+            // Every failure before the verified name exists discards the
+            // partial that is still ours (`abandon` checks the identity), except
+            // when the target could not be checked: then nothing proves the
+            // partial is not what the name now points at.
+            Err(if reason == "target_unverified" {
+                refusal.partial()
+            } else {
+                abandon(refusal)
+            })
         }
     }
 }
@@ -255,70 +306,6 @@ fn hash_range<B: StorageBackend>(
         done += count as u64;
     }
     Ok(hasher.finalize().into())
-}
-
-enum Segment {
-    File(ReadLease),
-    Bytes(Vec<u8>),
-}
-
-/// Read-only concatenation of share-locked files and small in-memory pieces:
-/// the one source object whose ranges the FAT writer copies from.
-struct ConcatSource {
-    parts: Vec<(u64, u64, Segment)>,
-    size: u64,
-}
-
-impl ConcatSource {
-    fn new() -> Self {
-        Self {
-            parts: Vec::new(),
-            size: 0,
-        }
-    }
-
-    /// Appends a part and returns its offset.
-    fn push(&mut self, length: u64, segment: Segment) -> u64 {
-        let offset = self.size;
-        self.size += length;
-        if length != 0 {
-            self.parts.push((offset, length, segment));
-        }
-        offset
-    }
-}
-
-impl StorageBackend for ConcatSource {
-    fn capabilities(&self) -> StorageCapabilities {
-        StorageCapabilities::read_only(u64::MAX >> 1)
-    }
-
-    fn size(&self) -> Result<u64, BackendError> {
-        Ok(self.size)
-    }
-
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, BackendError> {
-        let index = self.parts.partition_point(|(start, _, _)| *start <= offset);
-        let Some((start, length, segment)) = index.checked_sub(1).map(|i| &self.parts[i]) else {
-            return Ok(0);
-        };
-        let inside = offset - start;
-        if inside >= *length {
-            return Ok(0);
-        }
-        let count = buf.len().min((length - inside) as usize);
-        match segment {
-            Segment::File(lease) => lease.read_at(inside, &mut buf[..count]),
-            Segment::Bytes(bytes) => {
-                buf[..count].copy_from_slice(&bytes[inside as usize..inside as usize + count]);
-                Ok(count)
-            }
-        }
-    }
-
-    fn write_at(&mut self, _offset: u64, _buf: &[u8]) -> Result<usize, BackendError> {
-        Err(BackendError::Unsupported)
-    }
 }
 
 fn open_input(path: &Path) -> Result<(ReadLease, u64), Refusal> {
@@ -454,23 +441,20 @@ fn build_data_disk(
 
     // The tool's own files come first; the manifest cannot replace them.
     let nonce_bytes = nonce.unwrap_or("").as_bytes().to_vec();
-    let mut source = ConcatSource::new();
+    let mut source = CompositeSource::<ReadLease>::new();
     let mut added = vec![
         (
             format!("{PAYLOAD_DIRECTORY}/nonce.txt"),
-            source.push(
-                nonce_bytes.len() as u64,
-                Segment::Bytes(nonce_bytes.clone()),
-            ),
+            source.push_bytes(nonce_bytes.clone()),
             nonce_bytes.len() as u64,
         ),
-        (format!("{PAYLOAD_DIRECTORY}/markers.txt"), source.size, 0),
+        (format!("{PAYLOAD_DIRECTORY}/markers.txt"), source.len(), 0),
     ];
     let mut expected = Vec::new();
     for (index, file) in manifest.files.iter().enumerate() {
         let (lease, length) =
             open_input(&file.source).map_err(|refusal| refusal.detail(index as u64))?;
-        let offset = source.push(length, Segment::File(lease));
+        let offset = source.push_backend(lease, length);
         added.push((file.path.clone(), offset, length));
         expected.push((offset, length, file.sha256));
     }
@@ -571,9 +555,9 @@ fn build_extended_media(
 
     let (media, media_length) = open_input(input)?;
     let (added, added_length) = open_input(file).map_err(|refusal| refusal.detail(1))?;
-    let mut source = ConcatSource::new();
-    source.push(media_length, Segment::File(media));
-    let added_offset = source.push(added_length, Segment::File(added));
+    let mut source = CompositeSource::<ReadLease>::new();
+    source.push_backend(media, media_length);
+    let added_offset = source.push_backend(added, added_length);
     let source = CheckedStorage::new(source).map_err(|_| Refusal::io())?;
 
     let input_sha256 = hash_range(&source, 0, media_length).map_err(|_| Refusal::io())?;
@@ -727,7 +711,7 @@ fn guest_manifest(release: &str, metadata: Vec<serde_json::Value>) -> Result<Vec
 fn build_tools_disk(manifest_path: &Path, target: &Path) -> Result<Lines, Refusal> {
     refuse_existing(target, &with_suffix(target, ".partial"))?;
     let (release, entries) = parse_tools_manifest(manifest_path)?;
-    let mut source = ConcatSource::new();
+    let mut source = CompositeSource::<ReadLease>::new();
     let mut added = Vec::new();
     let mut expected = Vec::new();
     let mut metadata = Vec::new();
@@ -737,13 +721,13 @@ fn build_tools_disk(manifest_path: &Path, target: &Path) -> Result<Lines, Refusa
         if length == 0 || length > 256 * 1024 * 1024 {
             return Err(Refusal::new(Outcome::Unsupported, "tools_file_size"));
         }
-        let offset = source.push(length, Segment::File(lease));
+        let offset = source.push_backend(lease, length);
         added.push((path.to_string(), offset, length));
         expected.push((offset, length, *digest));
         metadata.push(serde_json::json!({"path": path, "size": length, "sha256": hex(digest)}));
     }
     let guest = guest_manifest(&release, metadata)?;
-    let guest_offset = source.push(guest.len() as u64, Segment::Bytes(guest.clone()));
+    let guest_offset = source.push_bytes(guest.clone());
     added.push((TOOLS_MANIFEST.to_string(), guest_offset, guest.len() as u64));
     let source = CheckedStorage::new(source).map_err(|_| Refusal::io())?;
     verify_inputs(&source, &expected)?;
@@ -870,3 +854,6 @@ fn verify_existing_tools_disk(
         .put("verified", true);
     Ok(lines)
 }
+
+#[cfg(test)]
+mod tests;
