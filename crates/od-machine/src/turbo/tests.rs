@@ -151,6 +151,10 @@ struct MmioState {
     /// The device's writes leave no work for the board (`BusDevice::write_needs_board_service`
     /// answers `false`, as NVRAM's); `false`: the default answer.
     quiet_writes: bool,
+    /// Every access of the guest to the device is quiet (`BusDevice::quiet_accesses` answers
+    /// `true`, as NVRAM's): a case that sets it does not use the interrupt line of the device
+    /// ([`DeviceLine`]), which a quiet device must not have.
+    quiet: bool,
 }
 
 struct MmioDevice(Arc<Mutex<MmioState>>);
@@ -170,6 +174,10 @@ const REFUSING: std::ops::Range<u64> = 0xFE0..0xFF0;
 impl BusDevice for MmioDevice {
     fn write_needs_board_service(&self) -> bool {
         !self.0.lock().unwrap().quiet_writes
+    }
+
+    fn quiet_accesses(&self) -> bool {
+        self.0.lock().unwrap().quiet
     }
 
     fn read(&mut self, access: DeviceAccess) -> Result<u64, DeviceError> {
@@ -469,6 +477,7 @@ impl Machine {
                 .collect(),
             log: Vec::new(),
             quiet_writes: false,
+            quiet: false,
         }));
         let regions = vec![
             MemoryRegionSpec::new(
@@ -9587,6 +9596,11 @@ mod fast_paths;
 // The pinned guest registers of generated code (`jit::PIN`): a child module, as the CPL3 tests.
 #[path = "tests_pinned.rs"]
 mod pinned;
+
+// Quiet device accesses, STI without leaving the run, the direct-mapped table watch memo and the
+// cached pin words (REG-PIN stage 3): a child module, as the CPL3 tests.
+#[path = "tests_quiet_sti.rs"]
+mod quiet_sti;
 
 /// An existing writable alias must be revoked when its physical frame becomes a page table.
 #[test]

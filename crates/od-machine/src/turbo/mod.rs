@@ -21,6 +21,21 @@
 //! - x16: the guest RIP of an exit for `exit_common` (`jit::EXIT_RIP`); otherwise, with x17,
 //!   x13..x15 and x9..x12 (`T0`..`T2`, `ADDR`), template scratch
 //! - NZCV: N = SF, Z = ZF, C = !CF, V = OF
+//!
+//! Boundaries of a run: generated code goes on from instruction to instruction and block to block
+//! while the loop would do nothing at the boundaries between them (the interrupt source's saved
+//! answer stands while no device is reached). It leaves at the loop's boundary after an access to
+//! a device that is not quiet (the source may answer otherwise) and after an RDTSC without the
+//! fast transition. An access to a device whose accesses are quiet (`BusDevice::quiet_accesses`,
+//! NVRAM) changes nothing the loop looks at: the code goes on (`mmio_done_status`). An STI that
+//! sets IF polls the boundary after it in `sti_helper`: with no vector the code goes on and the
+//! shadow is settled once an instruction retired after the STI (`sti_shadow_settle`: at the end of
+//! the run, in the helpers that poll); an RDTSC right after it leaves before itself (the loop runs
+//! the instruction of the shadow). The boundary after the STI is the loop's with a vector at it,
+//! with a vector held back at the start of the run (`ctx.masked`), with no answer of the source
+//! kept in the hook, without a hook, and in a run that polls between segments. A quiet write
+//! leaves at the loop's boundary too where the loop ends its quantum after every device write
+//! (`stop_after_mmio` outside the parallel mode).
 
 #![allow(dead_code)]
 #![allow(clippy::all)]
@@ -410,6 +425,13 @@ pub(crate) struct TurboCtx {
     pub mxcsr: usize, // 232
     /// As `mxcsr`, additionally gated by the CPUID SSE declaration required by LDMXCSR.
     pub mxcsr_sse: usize, // 240
+    /// An STI of this run set IF and the one-instruction shadow and the run went on
+    /// ([`sti_helper`]): `state.sti_shadow` is `Blocking` until [`sti_shadow_settle`] sees an
+    /// instruction retired after it. Not read by generated code.
+    pub sti_pending: u64,
+    /// The instructions the run had retired when that STI retired (`run_retired` and the part of
+    /// the segment, the STI included).
+    pub sti_mark: u64,
 }
 
 pub(crate) const CTX_BUDGET: u32 = 0;
@@ -907,7 +929,7 @@ pub(crate) enum TurboBoundary {
     Irq(u8),
 }
 
-const TABLE_WATCH_MEMO_SIZE: usize = 4;
+const TABLE_WATCH_MEMO_SIZE: usize = 1024;
 
 #[derive(Clone, Copy)]
 struct TableWatchMemoEntry {
@@ -920,11 +942,12 @@ const EMPTY_TABLE_WATCH_MEMO: TableWatchMemoEntry = TableWatchMemoEntry {
     levels: 0,
 };
 
-/// A tiny per-engine memo for the hottest already-registered page-table frames. Membership is
-/// authoritative in `pt_frames`; callers must forget entries whenever that membership changes.
+/// A per-engine memo of already-registered page-table frames, direct-mapped by the frame number:
+/// one load and one compare answer a frame every walk goes through (the four frames of a walk
+/// and those of the other walks of a loop all stay in it). Membership is authoritative in
+/// `pt_frames`; callers must forget entries whenever that membership changes.
 struct TableWatchMemo {
-    entries: [TableWatchMemoEntry; TABLE_WATCH_MEMO_SIZE],
-    next: usize,
+    entries: Box<[TableWatchMemoEntry; TABLE_WATCH_MEMO_SIZE]>,
     #[cfg(test)]
     hits: usize,
 }
@@ -932,43 +955,43 @@ struct TableWatchMemo {
 impl TableWatchMemo {
     fn new() -> Self {
         Self {
-            entries: [EMPTY_TABLE_WATCH_MEMO; TABLE_WATCH_MEMO_SIZE],
-            next: 0,
+            entries: Box::new([EMPTY_TABLE_WATCH_MEMO; TABLE_WATCH_MEMO_SIZE]),
             #[cfg(test)]
             hits: 0,
         }
     }
 
+    #[inline]
+    fn index(frame: u64) -> usize {
+        ((frame ^ (frame >> 10)) as usize) & (TABLE_WATCH_MEMO_SIZE - 1)
+    }
+
+    #[inline]
     fn levels_for(&self, frame: u64) -> Option<u8> {
-        self.entries
-            .iter()
-            .find(|entry| entry.frame == frame)
-            .map(|entry| entry.levels)
+        let entry = &self.entries[Self::index(frame)];
+        (entry.frame == frame).then_some(entry.levels)
     }
 
+    #[inline]
     fn has_role(&self, frame: u64, role: u8) -> bool {
-        self.levels_for(frame)
-            .is_some_and(|levels| levels & role != 0)
+        let entry = &self.entries[Self::index(frame)];
+        entry.frame == frame && entry.levels & role != 0
     }
 
+    #[inline]
     fn remember(&mut self, frame: u64, levels: u8) {
-        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.frame == frame) {
-            entry.levels = levels;
-            return;
-        }
-        self.entries[self.next] = TableWatchMemoEntry { frame, levels };
-        self.next = (self.next + 1) % TABLE_WATCH_MEMO_SIZE;
+        self.entries[Self::index(frame)] = TableWatchMemoEntry { frame, levels };
     }
 
     fn forget(&mut self, frame: u64) {
-        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.frame == frame) {
+        let entry = &mut self.entries[Self::index(frame)];
+        if entry.frame == frame {
             *entry = EMPTY_TABLE_WATCH_MEMO;
         }
     }
 
     fn clear(&mut self) {
         self.entries.fill(EMPTY_TABLE_WATCH_MEMO);
-        self.next = 0;
     }
 }
 
@@ -1041,7 +1064,8 @@ pub(crate) struct TurboEngine {
     /// Physical pages known to be page-table frames of cached translations: bit 0 a leaf
     /// table, bit 1 an upper level.
     pt_frames: HashMap<u64, u8>,
-    /// Four-entry memo of already-watched frames, kept coherent with `pt_frames` membership.
+    /// Direct-mapped memo (by frame number) of already-watched frames, kept coherent with
+    /// `pt_frames` membership.
     table_watch_memo: TableWatchMemo,
     offsets: StateOffsets,
     paging_key: Option<SlotKey>,
@@ -1133,6 +1157,10 @@ pub struct TurboStats {
     pub helper_writes: u64,
     /// S7-32: accesses of generated code that went to a device (`OP_MMIO`).
     pub mmio_accesses: u64,
+    /// Those of them that were quiet (`BusDevice::quiet_accesses`): the run went on after them.
+    pub mmio_quiet_accesses: u64,
+    /// STI of generated code with IF 0 -> 1 after which the run went on (no vector waited).
+    pub sti_inline: u64,
     /// S7-32: reads of generated code served from ROM (as the general step's `rom_read`).
     pub rom_reads: u64,
     /// S7-32: REPE CMPS executions of generated code (`cmps_helper`).
@@ -1209,6 +1237,10 @@ impl TurboStats {
         self.helper_reads = self.helper_reads.saturating_add(other.helper_reads);
         self.helper_writes = self.helper_writes.saturating_add(other.helper_writes);
         self.mmio_accesses = self.mmio_accesses.saturating_add(other.mmio_accesses);
+        self.mmio_quiet_accesses = self
+            .mmio_quiet_accesses
+            .saturating_add(other.mmio_quiet_accesses);
+        self.sti_inline = self.sti_inline.saturating_add(other.sti_inline);
         self.rom_reads = self.rom_reads.saturating_add(other.rom_reads);
         self.cmps_calls = self.cmps_calls.saturating_add(other.cmps_calls);
         self.cpl3_runs = self.cpl3_runs.saturating_add(other.cpl3_runs);
@@ -1356,6 +1388,8 @@ impl TurboEngine {
             stop: 0,
             mxcsr: 0,
             mxcsr_sse: 0,
+            sti_pending: 0,
+            sti_mark: 0,
         });
         let mut engine = Box::new(Self {
             engine_index,
@@ -2888,8 +2922,10 @@ impl TurboEngine {
 
     /// Run generated code while the caller polls an unstable IRQ source (and its stop conditions)
     /// through `boundary` between segments of at most [`Self::poll_segment`] instructions (1: after
-    /// every instruction). A segment ends earlier where generated code leaves on its own (a device
-    /// access, an RDTSC, an STI, `MOV CR8`, a kick, anything the general step runs) and where a
+    /// every instruction). A segment ends earlier where generated code leaves on its own (an access
+    /// to a device whose accesses are not quiet, an RDTSC, an STI that sets IF — in this mode it
+    /// always leaves, see [`sti_helper`] —, `MOV CR8`, a kick, anything the general step runs; a
+    /// quiet device access, `BusDevice::quiet_accesses`, does not end it) and where a
     /// block does not fit in what is left of it while the run's budget goes on; the boundary after
     /// the run's last instruction is not polled (the caller's loop polls it). What a peer or the
     /// board changes while a segment runs is thus seen at the segment's end, at most
@@ -2944,16 +2980,18 @@ impl TurboEngine {
         ];
         self.ctx.seg_start = self.ctx.budget;
         self.ctx.run_retired = 0;
+        self.ctx.sti_pending = 0;
         self.ctx.masked = masked as u64;
         let exact_segmenting = boundary.is_some() && budget > 0;
         self.exact_run = exact_segmenting;
         let exact_poll_budget = budget.min(i64::MAX as u64);
         let mut boundary_result = None;
         // The instructions of one native segment between two polls of the boundary callback. A
-        // segment ends earlier wherever generated code leaves on its own: a device access, an
-        // RDTSC, an STI (the loop owns the boundary after the shadow), a kick, anything the
-        // general step runs. What arrives from another thread while a segment runs is seen at
-        // its end: it kicks the run when it must be seen sooner.
+        // segment ends earlier wherever generated code leaves on its own: an access to a device
+        // that is not quiet, an RDTSC, an STI that sets IF (in a run that polls between segments
+        // the loop owns the boundary after the shadow; `sti_helper` goes on only outside it), a
+        // kick, anything the general step runs. What arrives from another thread while a segment
+        // runs is seen at its end: it kicks the run when it must be seen sooner.
         let segment_limit = if exact_segmenting {
             self.poll_segment
         } else {
@@ -3302,6 +3340,8 @@ impl TurboEngine {
         *rflags_defined = (*rflags_defined & !ARITH) | (self.ctx.defined & ARITH);
         let last = (self.ctx.seg_start - self.ctx.budget.max(0)) as u64;
         let retired = self.ctx.run_retired + last;
+        // The shadow of an STI the run went on after: over once an instruction retired after it.
+        sti_shadow_settle(&mut self.ctx, state, retired);
         // Every boundary between two instructions of the last segment polled the source.
         if self.ctx.masked != 0 && last > 1 {
             if let Some(irq) = env.irq {
@@ -4375,7 +4415,23 @@ fn mmio_access(
     };
     engine.stats.mmio_accesses += 1;
     engine.fill_mmio(env.ram, address, &report.trace, write);
-    Some(HelperResult { value, status: 2 })
+    Some(HelperResult {
+        value,
+        status: mmio_done_status(engine, mmio),
+    })
+}
+
+/// The status of a device access that was made: 2 (the template finishes the instruction and the
+/// loop owns the boundary after it), or 0 for a quiet access (`BusDevice::quiet_accesses`) the
+/// loop has nothing to do after (`SetStepMmio::last_dispatch_quiet`: a quiet read, or a quiet
+/// write the loop does not end its quantum after): generated code goes on as after a RAM access.
+fn mmio_done_status(engine: &mut TurboEngine, mmio: &dyn crate::bus::SetStepMmio) -> u64 {
+    if mmio.last_dispatch_quiet() {
+        engine.stats.mmio_quiet_accesses += 1;
+        0
+    } else {
+        2
+    }
 }
 
 /// [`mmio_access`] for a page whose translation `mtlb` holds: the dispatch alone, without the
@@ -4420,7 +4476,7 @@ fn mmio_cached(
             engine.stats.mmio_accesses += 1;
             Some(HelperResult {
                 value: if write { 0 } else { read },
-                status: 2,
+                status: mmio_done_status(engine, mmio),
             })
         }
         Err(crate::page_walk::MmioDispatchError::Backend(message)) => {
@@ -5183,7 +5239,10 @@ pub(crate) fn tlb_host(tlb: *const TlbEntry, address: u64, len: usize) -> Option
 /// the quantum; the board's fast transition then starts the next one at the boundary after it, and
 /// that boundary polls the interrupt source as the loop would. Returns the budget of the new
 /// quantum (the generated code goes on), or -1 (the boundary belongs to the loop: an interrupt to
-/// deliver, or no fast transition), or -3 (no source: the general path runs the instruction).
+/// deliver, no fast transition, or the RDTSC is the instruction of an STI shadow), or -3 (no
+/// source: the general path runs the instruction), or -4 (nothing happened: the RDTSC comes right
+/// after an STI the run went on after, [`sti_helper`]; the code leaves at the loop's boundary
+/// before it, and the loop runs it in the shadow as it did when the STI ended the run).
 ///
 /// S7-32 J1-B (ISSUE-741, `docs/KNOWN_ISSUES.md`): the RDTSC is the first
 /// instruction of the next segment (`seg_start` is the budget before it), so the boundary after it
@@ -5201,6 +5260,13 @@ unsafe extern "C" fn rdtsc_helper(
     let ctx = unsafe { &mut *ctx };
     let env = unsafe { &mut *ctx.env };
     let state = unsafe { &mut *state };
+    // The RDTSC right after an STI the run went on after is the instruction of its shadow: the
+    // loop owns it (it runs that one instruction on its own), so the code leaves before it at a
+    // boundary of the loop, as it left after the STI before the run could go on.
+    let retired_before = ctx.run_retired + (ctx.seg_start - remaining) as u64;
+    if sti_shadow_settle(ctx, state, retired_before) {
+        return -4;
+    }
     if env
         .native_stop
         .is_some_and(|stop| stop.load(Ordering::Acquire) != 0)
@@ -5289,6 +5355,12 @@ unsafe extern "C" fn rdtsc_helper(
         .irq
         .is_some_and(|irq| unsafe { (*irq).polled.is_none() })
     {
+        return -1;
+    }
+    // The RDTSC in the STI shadow (the loop's run of the one instruction there): the shadow ends
+    // at the boundary after it, which the loop owns (it clears the shadow after the run); the
+    // next quantum's poll below would still see the shadow and the run would go on in it.
+    if state.sti_shadow != Some(od_isa::StiShadow::Clear) {
         return -1;
     }
     let Some(fast) = env.fast else {
@@ -5385,7 +5457,14 @@ unsafe extern "C" fn cr8_helper(
     // cell (`ctx.cr8`, not 0: the code checked it).
     let ctx = unsafe { &mut *ctx };
     let env = unsafe { &mut *ctx.env };
-    let state = unsafe { &*state };
+    let state = unsafe { &mut *state };
+    // The write retires here: it ends the shadow of an STI the run went on after, and the
+    // boundary polled below is the one after it.
+    if ctx.sti_pending != 0 {
+        state.sti_shadow = Some(od_isa::StiShadow::Clear);
+        ctx.sti_pending = 0;
+    }
+    let state = &*state;
     // ADR-0023 slice C5b: MOV CR8 has no template at CPL3 (class `Privileged`).
     debug_assert!(env.cpl == 0, "a turbo MOV CR8 at CPL{}", env.cpl);
     debug_assert!(ctx.cr8 != 0 && value < 16);
@@ -5523,23 +5602,88 @@ fn poll_segment() -> i64 {
     })
 }
 
-/// STI of generated code (bare `FB` at CPL0): IF = 1, and the one-instruction shadow when IF was
-/// 0; 0 returned. In the shadow of another STI (the one instruction the engine runs there) nothing
-/// changes and 1 is returned: the general step owns that case (its profile refuses it).
-unsafe extern "C" fn sti_helper(state: *mut LongModeState) -> u64 {
-    // SAFETY: called only from generated code during a run.
+/// The shadow of an STI the run went on after ([`sti_helper`]) at a point where the run has
+/// retired `retired` instructions: an instruction retired after the STI ends it, as the loop ends
+/// it after the one instruction it runs in the shadow. `true`: the shadow still blocks (nothing
+/// retired after the STI).
+fn sti_shadow_settle(ctx: &mut TurboCtx, state: &mut LongModeState, retired: u64) -> bool {
+    if ctx.sti_pending == 0 {
+        return false;
+    }
+    if retired > ctx.sti_mark {
+        state.sti_shadow = Some(od_isa::StiShadow::Clear);
+        ctx.sti_pending = 0;
+        return false;
+    }
+    true
+}
+
+/// STI of generated code (bare `FB` at CPL0), `remaining` instructions of budget left before it:
+/// IF = 1, and the one-instruction shadow when IF was 0. In the shadow of another STI (the one
+/// instruction the engine runs there) nothing changes and 1 is returned: the general step owns
+/// that case (its profile refuses it).
+///
+/// 0: the generated code goes on. With IF already 1 nothing changed. With IF 0 -> 1 the boundary
+/// after the STI is polled here as the loop polls it (`poll_pending_irq`, in the shadow: nothing
+/// is delivered); when the source has no vector, the loop has nothing to do at that boundary nor
+/// at the one after the next instruction (no device was reached in between: the answer stands,
+/// as it stands for every other boundary inside a run), so the run goes on and the shadow is
+/// settled where it is looked at ([`sti_shadow_settle`]: the end of the run, the helpers that
+/// poll). 2: the boundary is the loop's, as before, with IF and the shadow set: without an
+/// interrupt hook, in a run that polls between segments (`exact_run`), with a vector held back
+/// at the start of the run (`ctx.masked`), and with no answer of the source kept in the hook
+/// (`polled` is `None`: the source is not asked here, the loop asks it at that boundary), all
+/// without a poll here; or when the poll here finds a vector (or keeps no answer): the
+/// refusals it counted are taken back, the loop polls that boundary again.
+unsafe extern "C" fn sti_helper(
+    ctx: *mut TurboCtx,
+    state: *mut LongModeState,
+    remaining: i64,
+) -> u64 {
+    // SAFETY: called only from generated code during `TurboEngine::run`, which set `env`.
+    let ctx = unsafe { &mut *ctx };
+    let env = unsafe { &mut *ctx.env };
     let state = unsafe { &mut *state };
+    let retired_before = ctx.run_retired + (ctx.seg_start - remaining) as u64;
+    sti_shadow_settle(ctx, state, retired_before);
     if state.sti_shadow != Some(od_isa::StiShadow::Clear) {
         return 1;
     }
     let was_enabled = state.rflags & (1 << 9) != 0;
     state.rflags |= 1 << 9;
-    state.sti_shadow = Some(if was_enabled {
-        od_isa::StiShadow::Clear
-    } else {
-        od_isa::StiShadow::Blocking
-    });
-    0
+    if was_enabled {
+        return 0;
+    }
+    state.sti_shadow = Some(od_isa::StiShadow::Blocking);
+    // SAFETY: the engine of the run.
+    let engine = unsafe { &mut *env.engine };
+    let Some(irq) = env.irq else {
+        return 2;
+    };
+    if engine.exact_run || ctx.masked != 0 {
+        return 2;
+    }
+    // SAFETY: the hook of the set loop, alive for the run; the loop does nothing with it while
+    // the run lasts.
+    let hook = unsafe { &mut *irq };
+    // No kept answer (the source is not cacheable, or not asked yet in this call): the loop asks
+    // at this boundary itself; asking here too would ask the source twice.
+    if hook.polled.is_none() {
+        return 2;
+    }
+    let refused_masked = hook.counters.irq_refused_masked;
+    let refused_shadow = hook.counters.irq_refused_shadow;
+    let _ = crate::paged_memory_adapter::poll_pending_irq(hook, state);
+    if hook.polled.is_some_and(|polled| polled.vector.is_none()) {
+        ctx.sti_pending = 1;
+        ctx.sti_mark = retired_before + 1;
+        engine.stats.sti_inline += 1;
+        return 0;
+    }
+    // The loop polls this boundary itself: what the poll here counted is taken back.
+    hook.counters.irq_refused_masked = refused_masked;
+    hook.counters.irq_refused_shadow = refused_shadow;
+    2
 }
 
 /// Admission of one instruction of generated code in the STI shadow (it clears after it).

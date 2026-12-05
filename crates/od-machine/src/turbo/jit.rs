@@ -1686,6 +1686,8 @@ struct Ctx<'e> {
     /// helper started the segment the write belongs to): (label, next RIP, index, definedness
     /// after the instruction).
     boundaries_after: Vec<(Label, u64, usize, Defined)>,
+    /// The loop's boundary before an instruction that did nothing (label, its RIP, its index).
+    boundaries_before: Vec<(Label, u64, usize, Defined)>,
     /// The exit before the current instruction.
     exit_here: Option<Label>,
     /// No instruction after the current one needs the definedness of an arithmetic flag as the
@@ -1732,7 +1734,19 @@ pub(crate) const PIN: [u32; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 30, 0, 28, 25, 0, 0, 
 /// [`PIN`]; x16, the intra-procedure scratch, is free at every exit).
 pub(crate) const EXIT_RIP: u32 = 16;
 
-fn emit_pins(asm: &mut Asm, gpr: u32, load: bool) {
+/// The words of [`pin_words`] into `asm`.
+pub(crate) fn emit_pins(asm: &mut Asm, gpr: u32, load: bool) {
+    // Every helper call of every block emits the two sequences: built once (the offset of the
+    // registers in the state is one value for the process; another one is built as before).
+    static WORDS: std::sync::OnceLock<(u32, Vec<u32>, Vec<u32>)> = std::sync::OnceLock::new();
+    let (cached, loads, stores) =
+        WORDS.get_or_init(|| (gpr, pin_words(gpr, true), pin_words(gpr, false)));
+    if *cached == gpr {
+        for &word in if load { loads } else { stores } {
+            asm.emit(word);
+        }
+        return;
+    }
     for word in pin_words(gpr, load) {
         asm.emit(word);
     }
@@ -4247,6 +4261,9 @@ impl<'e> Ctx<'e> {
                 let short = self.asm.label();
                 self.boundaries
                     .push((boundary, short, self.next_rip, self.k, self.defined));
+                let before = self.asm.label();
+                self.boundaries_before
+                    .push((before, self.rip, self.k, self.defined));
                 let rest = (self.len - self.k - 1) as u32;
                 let here = (self.len - self.k) as u32;
                 let asm = &mut self.asm;
@@ -4272,6 +4289,9 @@ impl<'e> Ctx<'e> {
                 // -3: nothing happened, the general path runs it.
                 asm.emit(a64::add_imm(true, 9, 0, 3, false));
                 asm.cbz_to(true, 9, exit);
+                // -4: nothing happened, the loop's boundary before it (the shadow of an STI).
+                asm.emit(a64::add_imm(true, 9, 0, 4, false));
+                asm.cbz_to(true, 9, before);
                 asm.b_to(boundary);
                 asm.bind(done);
                 true
@@ -5357,27 +5377,41 @@ impl<'e> Ctx<'e> {
                 true
             }
             Operation::Sti => {
-                // IF = 1 and the shadow (the helper); the boundary after it is the loop's. An STI
-                // in the shadow of another one is the general step's (it refuses it): the helper
-                // changes nothing and the block leaves before the STI.
+                // IF = 1 and the shadow (the helper). The code goes on at the next RIP when IF
+                // was 1 already or when the source has no vector at the boundary after the STI
+                // (the helper settles the shadow later, `sti_shadow_settle`); otherwise the
+                // boundary after it is the loop's. An STI in the shadow of another one is the
+                // general step's (it refuses it): the helper changes nothing and the block leaves
+                // before the STI.
                 let exit = self.exit_before();
                 let defined = self.defined;
                 self.emit_defined(defined);
                 let asm = &mut self.asm;
+                let here = (self.len - self.k) as u32;
                 asm.emit(a64::mrs_nzcv(16));
                 asm.emit(a64::str_imm(8, 16, 21, super::CTX_NZCV));
                 emit_pins(asm, self.gpr, false);
-                asm.emit(a64::mov_reg(true, 0, 19));
+                asm.emit(a64::mov_reg(true, 0, 21));
+                asm.emit(a64::mov_reg(true, 1, 19));
+                // The budget before the STI (the block took its instructions at its start).
+                asm.emit(a64::add_imm(true, 2, 20, here, false));
                 asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_STI_HELPER));
                 asm.emit(a64::blr(16));
                 emit_pins(asm, self.gpr, true);
                 asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
                 asm.emit(a64::msr_nzcv(16));
-                asm.cbnz_to(true, 0, exit);
+                // 0: the run goes on; 1: the general step runs the STI; 2: the loop's boundary.
+                let on = asm.label();
+                asm.cbz_to(true, 0, on);
+                asm.emit(a64::sub_imm(true, 16, 0, 1, false));
+                asm.cbz_to(true, 16, exit);
                 asm.mov_imm64(EXIT_RIP, self.next_rip);
                 asm.emit(a64::movz(true, 0, super::EXIT_BOUNDARY as u32, 0));
                 let exit_common = self.engine.exit_common;
                 self.asm.b_abs(exit_common);
+                self.asm.bind(on);
+                let next = self.next_rip;
+                self.goto(next);
                 true
             }
             Operation::Return { stack_adjust } => {
@@ -5538,6 +5572,7 @@ pub(crate) fn compile_limited(
         mmio_tails: Vec::new(),
         boundaries: Vec::new(),
         boundaries_after: Vec::new(),
+        boundaries_before: Vec::new(),
         exit_here: None,
         defined_dead: false,
         rip,
@@ -5718,6 +5753,17 @@ pub(crate) fn compile_limited(
         ctx.asm
             .emit(a64::add_imm(true, 20, 20, (len - k - 1) as u32, false));
         ctx.asm.mov_imm64(EXIT_RIP, next);
+        ctx.asm
+            .emit(a64::movz(true, 0, super::EXIT_BOUNDARY as u32, 0));
+        ctx.asm.b_abs(exit_common);
+    }
+    let before = std::mem::take(&mut ctx.boundaries_before);
+    for (label, rip, k, defined) in before {
+        ctx.asm.bind(label);
+        ctx.emit_defined(defined);
+        ctx.asm
+            .emit(a64::add_imm(true, 20, 20, (len - k) as u32, false));
+        ctx.asm.mov_imm64(EXIT_RIP, rip);
         ctx.asm
             .emit(a64::movz(true, 0, super::EXIT_BOUNDARY as u32, 0));
         ctx.asm.b_abs(exit_common);

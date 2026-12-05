@@ -191,6 +191,20 @@ pub trait BusDevice: Send {
         true
     }
 
+    /// Whether every access of the guest to this device is quiet: it changes nothing but the
+    /// device's own answers to later accesses. No interrupt line moves, no flag the board or its
+    /// stop conditions look at is raised, nothing depends on the time of the access, and no write
+    /// leaves work for the board. An MMIO access of the set loop's step view
+    /// ([`MachineBusSetStepIo`]'s `dispatch`) to such a device is not counted in
+    /// [`MachineBus::device_access_counter`], and generated code goes on after it
+    /// ([`SetStepMmio::last_dispatch_quiet`]) unless it is a write the loop ends its quantum
+    /// after; a write still marks `mmio_written` (and `mmio_service_written` by
+    /// [`Self::write_needs_board_service`]) as every write does. Port accesses and every other
+    /// path count and mark as before.
+    fn quiet_accesses(&self) -> bool {
+        false
+    }
+
     /// A display device reports the framebuffer window its registers
     /// advertise. `MachineBus::new` checks it against the memory map; every
     /// other device keeps the default `None`.
@@ -339,7 +353,9 @@ pub struct MachineBus {
     /// dispatch (a port in or out, an MMIO read or write). It lives in a shared cell, like
     /// `rdtsc_tick`, so the `stop` predicate of a run loop reads it without borrowing the bus. A
     /// device flag that is raised only by an access of the guest's own instruction can change
-    /// only when this count changes.
+    /// only when this count changes. An MMIO access of the set-step dispatch to a device whose
+    /// accesses are quiet ([`BusDevice::quiet_accesses`], NVRAM) raises no such flag and is not
+    /// counted.
     device_accesses: Arc<AtomicU64>,
     /// S7-32 diagnostic (`--device-errors log`): the log of refused guest accesses the general
     /// step of the set loop absorbs; `None` (the default) keeps every refusal a stop.
@@ -883,6 +899,14 @@ pub(crate) struct MachineBusSetStepIo<'a> {
     /// A write reached a device that asks for the board's service after it
     /// ([`BusDevice::write_needs_board_service`]).
     mmio_service_written: Cell<bool>,
+    /// The last dispatch reached a device whose accesses are quiet
+    /// ([`BusDevice::quiet_accesses`]), the device took it, and the loop has no boundary to own
+    /// after it (see `quiet_write_ends_quantum`).
+    quiet: Cell<bool>,
+    /// The loop ends its quantum after every write that reached a device (`stop_after_mmio`
+    /// outside the parallel mode): a quiet write is then not quiet for
+    /// [`SetStepMmio::last_dispatch_quiet`]. Set by the loop for the turbo engine's view.
+    quiet_write_ends_quantum: Cell<bool>,
     devices: DeviceTable<'a>,
     /// The gate of the split `LOCK` of the vCPU thread (S6-34 step 8); `None` outside the
     /// parallel runner.
@@ -895,7 +919,8 @@ pub(crate) struct MachineBusSetStepIo<'a> {
     /// per-processor devices (the Local APIC window) as that vCPU's. Every other device ignores it.
     vcpu: usize,
     /// The count of [`MachineBus::device_access_counter`]; every device access of this view adds
-    /// one before the device is called.
+    /// one before the device is called, except an access to a device whose accesses are quiet
+    /// ([`BusDevice::quiet_accesses`]: nothing a reader of the count looks at can change by it).
     device_accesses: &'a AtomicU64,
     /// S7-32 diagnostic: the log of the bus, if it has one. A refusal is absorbed only when the
     /// view also has the instruction (`device_error_context`): the general step of the set loop
@@ -963,6 +988,13 @@ pub(crate) trait SetStepMmio {
     fn split_gate(&self) -> Option<&dyn SplitLockGate> {
         None
     }
+
+    /// The last [`Self::dispatch`] was a quiet access a device took
+    /// ([`BusDevice::quiet_accesses`]) and the loop has no boundary to own after it: a quiet
+    /// read, or a quiet write the loop does not end its quantum after.
+    fn last_dispatch_quiet(&self) -> bool {
+        false
+    }
 }
 
 impl<'a> MachineBusSetStepIo<'a> {
@@ -972,6 +1004,14 @@ impl<'a> MachineBusSetStepIo<'a> {
 
     pub(crate) fn mmio_written(&self) -> bool {
         self.mmio_written.get()
+    }
+
+    /// The loop ends its quantum after every write that reached a device (`stop_after_mmio`
+    /// outside the parallel mode): a write to a quiet device then leaves
+    /// [`SetStepMmio::last_dispatch_quiet`] `false`, and generated code leaves at the boundary
+    /// after it as after any device write.
+    pub(crate) fn set_quiet_write_ends_quantum(&self, ends: bool) {
+        self.quiet_write_ends_quantum.set(ends);
     }
 
     pub(crate) fn mmio_service_written(&self) -> bool {
@@ -1230,6 +1270,10 @@ impl SetStepMmio for MachineBusSetStepIo<'_> {
         self.gate
     }
 
+    fn last_dispatch_quiet(&self) -> bool {
+        self.quiet.get()
+    }
+
     fn dispatch(
         &self,
         address: GuestPhysicalAddress,
@@ -1237,6 +1281,8 @@ impl SetStepMmio for MachineBusSetStepIo<'_> {
         operation: RamAccessOperation,
     ) -> Result<u64, crate::page_walk::MmioDispatchError> {
         use crate::page_walk::MmioDispatchError::Backend;
+        // Before anything can fail: a dispatch that reaches no device is not a quiet access.
+        self.quiet.set(false);
         let width = match width {
             8 => AccessWidth::Qword,
             4 => AccessWidth::Dword,
@@ -1276,7 +1322,18 @@ impl SetStepMmio for MachineBusSetStepIo<'_> {
         let device_index = binding.device_index;
         match operation {
             RamAccessOperation::Read { .. } => self
-                .with_counted_devices(|devices| devices[device_index].read_from_cpu(vcpu, access))
+                .devices
+                .with(|devices| {
+                    let device = &mut devices[device_index];
+                    let quiet = device.quiet_accesses();
+                    if !quiet {
+                        // Counted before the device is called, as `with_counted_devices` does.
+                        self.device_accesses.fetch_add(1, AtomicOrdering::Relaxed);
+                    }
+                    device.read_from_cpu(vcpu, access).inspect(|_| {
+                        self.quiet.set(quiet);
+                    })
+                })
                 .map_err(|_| Backend("the device table is already borrowed".to_owned()))?
                 .map(|value| value & width.mask())
                 .or_else(|error| {
@@ -1306,19 +1363,29 @@ impl SetStepMmio for MachineBusSetStepIo<'_> {
                 )
             }
             RamAccessOperation::Write { value, .. } => self
-                .with_counted_devices(|devices| {
+                .devices
+                .with(|devices| {
                     let device = &mut devices[device_index];
+                    let quiet = device.quiet_accesses();
+                    if !quiet {
+                        // Counted before the device is called, as `with_counted_devices` does.
+                        self.device_accesses.fetch_add(1, AtomicOrdering::Relaxed);
+                    }
                     let service = device.write_needs_board_service();
                     device
                         .write_from_cpu(vcpu, access, value & width.mask())
-                        .map(|()| service)
+                        .map(|()| (service, quiet))
                 })
                 .map_err(|_| Backend("the device table is already borrowed".to_owned()))?
-                .map(|service| {
+                .map(|(service, quiet)| {
                     self.mmio_written.set(true);
                     if service {
                         self.mmio_service_written.set(true);
                     }
+                    // Generated code goes on after a quiet write unless the loop ends its quantum
+                    // after it (every device write, or one that asks for the board's service).
+                    self.quiet
+                        .set(quiet && !service && !self.quiet_write_ends_quantum.get());
                     0
                 })
                 // An absorbed write is dropped: nothing reached the device, `mmio_written` stays.
@@ -1487,6 +1554,8 @@ impl MachineBus {
             MachineBusSetStepIo {
                 mmio_written: Cell::new(false),
                 mmio_service_written: Cell::new(false),
+                quiet: Cell::new(false),
+                quiet_write_ends_quantum: Cell::new(false),
                 devices: DeviceTable::Exclusive(RefCell::new(
                     exclusive_devices(devices).as_mut_slice(),
                 )),
@@ -1519,6 +1588,8 @@ impl MachineBus {
             MachineBusSetStepIo {
                 mmio_written: Cell::new(false),
                 mmio_service_written: Cell::new(false),
+                quiet: Cell::new(false),
+                quiet_write_ends_quantum: Cell::new(false),
                 devices: DeviceTable::Shared(&self.devices),
                 gate: None,
                 ports: &self.ports,
@@ -2917,6 +2988,181 @@ mod tests {
         }
         assert_eq!(quiet.lock().unwrap().value, 7);
         assert_eq!(loud.lock().unwrap().value, 9);
+    }
+
+    /// [`CountingDevice`] whose accesses are quiet ([`BusDevice::quiet_accesses`], as NVRAM's);
+    /// `.1`: its writes ask for the board's service all the same (outside the contract of a quiet
+    /// device, for the check that such a write is never treated as quiet).
+    struct SilentDevice(CountingDevice, bool);
+
+    impl BusDevice for SilentDevice {
+        fn read(&mut self, access: DeviceAccess) -> Result<u64, DeviceError> {
+            self.0.read(access)
+        }
+
+        fn write(&mut self, access: DeviceAccess, value: u64) -> Result<(), DeviceError> {
+            self.0.write(access, value)
+        }
+
+        fn write_needs_board_service(&self) -> bool {
+            self.1
+        }
+
+        fn quiet_accesses(&self) -> bool {
+            true
+        }
+    }
+
+    /// RAM at `0x1000`, an ordinary [`CountingDevice`] at `0x2000`, a [`SilentDevice`] at `0x3000`
+    /// (its writes ask for service with `silent_service`); both device windows served.
+    fn quiet_bus(
+        silent_service: bool,
+    ) -> (MachineBus, Arc<Mutex<DeviceState>>, Arc<Mutex<DeviceState>>) {
+        let (loud, silent) = (Arc::default(), Arc::default());
+        let map = MachineMemoryMap::new(
+            36,
+            vec![
+                crate::MemoryRegionSpec::new(range(0x1000, 0x100), MemoryRegionKind::Ram),
+                crate::MemoryRegionSpec::new(range(0x2000, 0x100), MemoryRegionKind::Mmio),
+                crate::MemoryRegionSpec::new(range(0x3000, 0x100), MemoryRegionKind::Mmio),
+            ],
+        )
+        .unwrap();
+        let mut bus = MachineBus::new(
+            map,
+            RamLimits::new(0x100),
+            vec![
+                Box::new(CountingDevice(Arc::clone(&loud))),
+                Box::new(SilentDevice(
+                    CountingDevice(Arc::clone(&silent)),
+                    silent_service,
+                )),
+            ],
+            vec![
+                MmioBinding {
+                    region_start: GuestPhysicalAddress::new(0x2000),
+                    device_index: 0,
+                },
+                MmioBinding {
+                    region_start: GuestPhysicalAddress::new(0x3000),
+                    device_index: 1,
+                },
+            ],
+            vec![],
+        )
+        .unwrap();
+        bus.serve_firmware_set_windows(&[(0x2000, 0x100), (0x3000, 0x100)]);
+        (bus, loud, silent)
+    }
+
+    fn dword_write(value: u64) -> RamAccessOperation {
+        RamAccessOperation::Write {
+            width: AccessWidth::Dword,
+            value,
+        }
+    }
+
+    const DWORD_READ: RamAccessOperation = RamAccessOperation::Read {
+        width: AccessWidth::Dword,
+    };
+
+    /// An MMIO access of the set-step view to a device whose accesses are quiet is not counted in
+    /// the device-access count; its write marks `mmio_written` (and not `mmio_service_written`:
+    /// the device needs no service) as every write does. `last_dispatch_quiet` holds after a quiet
+    /// read and a quiet write the device took, and not after a refusal of the quiet device (not
+    /// counted, nothing marked), an access to another device or a dispatch that reached no device
+    /// (outside the windows).
+    #[test]
+    fn a_quiet_device_access_is_not_counted_and_its_write_is_marked() {
+        assert!(!CountingDevice(Arc::default()).quiet_accesses());
+        assert!(crate::nvram_device::NvramDevice::new().quiet_accesses());
+        let (mut bus, loud, silent) = quiet_bus(false);
+        let counter = bus.device_access_counter();
+        let count = || counter.load(AtomicOrdering::Relaxed);
+        let at = GuestPhysicalAddress::new;
+        for shared in [false, true] {
+            let start = count();
+            let (_, io) = if shared {
+                bus.split_for_set_step_shared(0)
+            } else {
+                bus.split_for_set_step()
+            };
+            assert!(!io.last_dispatch_quiet());
+            // The quiet device refuses a read (unknown offset) and a write (read-only offset):
+            // not quiet accesses it took, not counted, nothing marked.
+            assert!(io.dispatch(at(0x3010), 4, DWORD_READ).is_err());
+            assert!(!io.last_dispatch_quiet());
+            assert!(io.dispatch(at(0x3000), 4, DWORD_READ).is_ok());
+            assert!(io.dispatch(at(0x3004), 4, dword_write(1)).is_err());
+            assert!(!io.last_dispatch_quiet());
+            assert!(!io.mmio_written() && !io.mmio_service_written());
+            assert_eq!(count(), start);
+            // A quiet read and a quiet write: not counted, the write marked.
+            assert!(io.dispatch(at(0x3000), 4, DWORD_READ).is_ok());
+            assert!(io.last_dispatch_quiet());
+            assert!(!io.mmio_written());
+            assert_eq!(io.dispatch(at(0x3008), 4, dword_write(7)), Ok(0));
+            assert!(io.last_dispatch_quiet());
+            assert!(io.mmio_written() && !io.mmio_service_written());
+            assert_eq!(count(), start);
+            // Another device after a quiet access: counted, not quiet.
+            assert!(io.dispatch(at(0x3000), 4, DWORD_READ).is_ok());
+            assert!(io.dispatch(at(0x2000), 4, DWORD_READ).is_ok());
+            assert!(!io.last_dispatch_quiet());
+            assert_eq!(count(), start + 1);
+            // A dispatch outside the windows after a quiet access reaches no device.
+            assert!(io.dispatch(at(0x3000), 4, DWORD_READ).is_ok());
+            assert!(io.dispatch(at(0x1000), 4, DWORD_READ).is_err());
+            assert!(!io.last_dispatch_quiet());
+            assert_eq!(count(), start + 1);
+            // A write to the other device: counted, service marked.
+            assert_eq!(io.dispatch(at(0x2008), 4, dword_write(9)), Ok(0));
+            assert!(!io.last_dispatch_quiet());
+            assert!(io.mmio_written() && io.mmio_service_written());
+            assert_eq!(count(), start + 2);
+        }
+        assert_eq!(silent.lock().unwrap().value, 7);
+        assert_eq!(loud.lock().unwrap().value, 9);
+    }
+
+    /// Where the loop ends its quantum after every device write (`set_quiet_write_ends_quantum`),
+    /// a quiet write is not quiet for `last_dispatch_quiet` (generated code leaves after it) while
+    /// a quiet read still is; cleared again, the write is quiet. A quiet write that asks for the
+    /// board's service is never quiet. Neither changes the count or the marks of the write.
+    #[test]
+    fn a_quiet_write_is_not_quiet_where_the_loop_ends_its_quantum_after_writes() {
+        let at = GuestPhysicalAddress::new;
+        for shared in [false, true] {
+            let (mut bus, _, _) = quiet_bus(false);
+            let counter = bus.device_access_counter();
+            let (_, io) = if shared {
+                bus.split_for_set_step_shared(0)
+            } else {
+                bus.split_for_set_step()
+            };
+            io.set_quiet_write_ends_quantum(true);
+            assert_eq!(io.dispatch(at(0x3008), 4, dword_write(7)), Ok(0));
+            assert!(!io.last_dispatch_quiet());
+            assert!(io.mmio_written() && !io.mmio_service_written());
+            assert!(io.dispatch(at(0x3008), 4, DWORD_READ).is_ok());
+            assert!(io.last_dispatch_quiet(), "a quiet read stays quiet");
+            io.set_quiet_write_ends_quantum(false);
+            assert_eq!(io.dispatch(at(0x3008), 4, dword_write(8)), Ok(0));
+            assert!(io.last_dispatch_quiet());
+            assert_eq!(counter.load(AtomicOrdering::Relaxed), 0);
+
+            let (mut bus, _, _) = quiet_bus(true);
+            let (_, io) = if shared {
+                bus.split_for_set_step_shared(0)
+            } else {
+                bus.split_for_set_step()
+            };
+            assert_eq!(io.dispatch(at(0x3008), 4, dword_write(7)), Ok(0));
+            assert!(!io.last_dispatch_quiet(), "a write that needs service");
+            assert!(io.mmio_written() && io.mmio_service_written());
+            assert!(io.dispatch(at(0x3008), 4, DWORD_READ).is_ok());
+            assert!(io.last_dispatch_quiet());
+        }
     }
 
     fn setup(with_adjacent_ram: bool) -> (MachineBus, Arc<Mutex<DeviceState>>) {

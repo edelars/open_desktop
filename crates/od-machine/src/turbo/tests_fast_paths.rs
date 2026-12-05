@@ -1302,6 +1302,240 @@ fn a_device_write_ends_the_quantum_unless_the_device_needs_no_service_in_the_par
     }
 }
 
+/// REG-PIN stage 3: an STI with IF = 0 does not go on in the run when the source's answer cannot
+/// be kept: with the exact polling (the run polls between segments, `exact_run`) and without it
+/// (an unstable source: every run is one instruction); the boundary after it is the loop's, the
+/// shadow ends after the next instruction, the program runs to its HLT. Without the exact polling
+/// the source (it keeps no answer) is asked as often as by the general step: the STI does not ask
+/// it a second time.
+#[test]
+fn an_sti_does_not_go_on_in_the_run_with_an_unstable_source() {
+    let mut program = [0x48, 0xff, 0xc3].repeat(3);
+    program.push(0xFB);
+    program.extend([0x48, 0xff, 0xc3].repeat(3));
+    program.push(0xf4);
+    for (mode, order) in [
+        (
+            crate::ExecutionMode::Interleaved,
+            crate::turbo::MemoryOrder::Relaxed,
+        ),
+        (
+            crate::ExecutionMode::Parallel,
+            crate::turbo::MemoryOrder::Tso,
+        ),
+    ] {
+        for exact in [false, true] {
+            let mut machine = Machine::new(5);
+            machine.bus.set_execution_mode(mode);
+            machine.code(CODE, &program);
+            machine.state.rflags &= !IF;
+            machine.state.gpr[Register::Rbx as usize] = 0;
+            let mut engine = Engine::take_order(&machine, order);
+            let mut source = PendingFromPoll::new(u64::MAX, 0x30);
+            let report = run_runner_loop(
+                &mut machine,
+                engine.get(),
+                1000,
+                Some(&mut source),
+                exact,
+                false,
+            );
+            let stats = engine.get().stats;
+            let case = format!("{mode:?}, exact {exact}: {report:?} {stats:?}");
+            assert_eq!(format!("{:?}", report.exit), "Run(Halted)", "{case}");
+            assert_eq!(report.instructions_executed, 8, "{case}");
+            assert_eq!(machine.state.gpr[Register::Rbx as usize], 6, "{case}");
+            assert_ne!(machine.state.rflags & IF, 0, "{case}");
+            assert_eq!(machine.state.sti_shadow, Some(StiShadow::Clear), "{case}");
+            assert!(stats.retired > 0, "{case}");
+            assert_eq!(stats.sti_inline, 0, "{case}");
+            if exact {
+                continue;
+            }
+            // The source keeps no answer: `sti_helper` does not ask it (the loop asks it at the
+            // boundary after the STI), so it is asked as often as by the general step.
+            let mut reference = Machine::new(5);
+            reference.bus.set_execution_mode(mode);
+            reference.code(CODE, &program);
+            reference.state.rflags &= !IF;
+            reference.state.gpr[Register::Rbx as usize] = 0;
+            let mut reference_source = PendingFromPoll::new(u64::MAX, 0x30);
+            let expected =
+                run_runner_loop_reference(&mut reference, 1000, Some(&mut reference_source), false);
+            assert_eq!(format!("{:?}", expected.exit), "Run(Halted)", "{case}");
+            assert_eq!(machine.state, reference.state, "{case}");
+            assert_eq!(
+                source.polls.load(std::sync::atomic::Ordering::Relaxed),
+                reference_source
+                    .polls
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                "{case}"
+            );
+        }
+    }
+}
+
+/// [`run_runner_loop`] without the engine: the general step of the same shared-bus set loop with
+/// the same hook over `source` and the same `stop_after_mmio` (the reference).
+fn run_runner_loop_reference(
+    machine: &mut Machine,
+    budget: u64,
+    source: Option<&mut dyn crate::irq_source::BoardIrqSource>,
+    stop_after_mmio: bool,
+) -> PagedCpl0SetReport {
+    let mut counters = crate::irq_source::IrqCounters::default();
+    let mut tsc = machine.rdtsc;
+    let device_accesses = Arc::clone(&machine.device_accesses);
+    let report = with_set(None, false, machine.user, None, None, |set| {
+        let mut rdtsc = || {
+            tsc += 1000;
+            tsc
+        };
+        let irq = source.map(|source| crate::irq_source::IrqBoundaryHook {
+            source,
+            counters: &mut counters,
+            delivered_mirror: None,
+            boundary_flags: 0,
+            device_accesses: Some(&device_accesses),
+            polled: None,
+            observation_policy: crate::irq_source::IrqObservationPolicy::CacheableOnly,
+            cr8: None,
+        });
+        crate::paged_memory_adapter::run_cpl0_set_loop(
+            &mut machine.state,
+            crate::paged_memory_adapter::LoopBus::Exclusive(&mut machine.bus),
+            None,
+            0,
+            machine.cr3,
+            machine.efer,
+            context(),
+            budget,
+            machine.defined,
+            set,
+            Some(&mut rdtsc),
+            || false,
+            |_| {},
+            false,
+            None,
+            irq,
+            None,
+            None,
+            crate::paged_memory_adapter::ExceptionDeliveryMode::Quantum,
+            stop_after_mmio,
+            None,
+            None,
+            None,
+        )
+    });
+    machine.rdtsc = tsc;
+    report
+}
+
+/// REG-PIN stage 3, review: the quanta of a quiet device's writes are laid out as before. With
+/// `stop_after_mmio` outside the parallel mode the loop ends its quantum after every device write,
+/// a quiet one too: generated code leaves at the boundary after the quiet write (it does not go
+/// on to the HLT) and the call ends there as the general step's does. In the parallel mode (the
+/// write needs no service) and without `stop_after_mmio` the quiet write goes on in the run. A
+/// quiet read before it always goes on in the run. The engine matches the general step with
+/// every budget (state, exit, retired count, `mmio_written`, the device's bytes).
+#[test]
+fn a_quiet_device_write_ends_the_quantum_where_every_device_write_does() {
+    let read_at = (MMIO_LINEAR + 0x20) as u32;
+    let write_at = (MMIO_LINEAR + 0x10) as u32;
+    let mut program = [0x48, 0xff, 0xc3].repeat(3);
+    program.extend_from_slice(&[0x8B, 0x14, 0x25]); // mov edx, [read_at]
+    program.extend_from_slice(&read_at.to_le_bytes());
+    program.extend_from_slice(&[0x48, 0xff, 0xc3]);
+    program.extend_from_slice(&[0x89, 0x04, 0x25]); // mov [write_at], eax
+    program.extend_from_slice(&write_at.to_le_bytes());
+    program.extend([0x48, 0xff, 0xc3].repeat(3));
+    program.push(0xf4);
+    let after_write = CODE + 9 + 7 + 3 + 7;
+    for (mode, order) in [
+        (
+            crate::ExecutionMode::Interleaved,
+            crate::turbo::MemoryOrder::Relaxed,
+        ),
+        (
+            crate::ExecutionMode::Parallel,
+            crate::turbo::MemoryOrder::Tso,
+        ),
+    ] {
+        for stop_after_mmio in [false, true] {
+            let ends = stop_after_mmio && mode != crate::ExecutionMode::Parallel;
+            for budget in (1..=10).chain([1000]) {
+                let prepare = || {
+                    let mut machine = Machine::new(11);
+                    machine.bus.set_execution_mode(mode);
+                    machine.code(CODE, &program);
+                    machine.state.gpr[Register::Rbx as usize] = 0;
+                    machine.state.gpr[Register::Rax as usize] = 0x1234_5678;
+                    let mut device = machine.mmio.lock().unwrap();
+                    device.quiet = true;
+                    device.quiet_writes = true;
+                    device.bytes[0x20..0x24].copy_from_slice(&0xA5A5_0101u32.to_le_bytes());
+                    drop(device);
+                    machine
+                };
+                let mut reference = prepare();
+                let expected =
+                    run_runner_loop_reference(&mut reference, budget, None, stop_after_mmio);
+                let mut machine = prepare();
+                let mut engine = Engine::take_order(&machine, order);
+                let report = run_runner_loop(
+                    &mut machine,
+                    engine.get(),
+                    budget,
+                    None,
+                    false,
+                    stop_after_mmio,
+                );
+                let stats = engine.get().stats;
+                let case = format!(
+                    "{mode:?}, stop_after_mmio {stop_after_mmio}, budget {budget}: \
+                     {report:?} {expected:?} {stats:?}"
+                );
+                assert_eq!(
+                    format!("{:?}", report.exit),
+                    format!("{:?}", expected.exit),
+                    "{case}"
+                );
+                assert_eq!(
+                    report.instructions_executed, expected.instructions_executed,
+                    "{case}"
+                );
+                assert_eq!(report.mmio_written, expected.mmio_written, "{case}");
+                assert_eq!(machine.state, reference.state, "{case}");
+                assert_eq!(
+                    machine.mmio.lock().unwrap().bytes,
+                    reference.mmio.lock().unwrap().bytes,
+                    "{case}"
+                );
+                if budget < 1000 {
+                    continue;
+                }
+                assert!(report.mmio_written, "{case}");
+                assert_eq!(
+                    machine.state.gpr[Register::Rdx as usize],
+                    0xA5A5_0101,
+                    "{case}"
+                );
+                if ends {
+                    assert_eq!(format!("{:?}", report.exit), "Run(StopRequested)", "{case}");
+                    assert_eq!(machine.state.rip, after_write, "{case}");
+                    assert_eq!(report.instructions_executed, 6, "{case}");
+                    // The read went on in the run; the write left it.
+                    assert_eq!(stats.mmio_quiet_accesses, 1, "{case}");
+                } else {
+                    assert_eq!(format!("{:?}", report.exit), "Run(Halted)", "{case}");
+                    assert_eq!(report.instructions_executed, 10, "{case}");
+                    assert_eq!(stats.mmio_quiet_accesses, 2, "{case}");
+                }
+            }
+        }
+    }
+}
+
 // ---- review of d588b79, risk 1: a self-mapped table frame, an upper table and a leaf table at once
 
 /// The PML4 index of the self-map entry of space A: `PML4_A[SELF]` points at `PML4_A` itself, as

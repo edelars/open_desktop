@@ -673,6 +673,43 @@ fn cr8_writes_after_sti() {
     }
 }
 
+/// REG-PIN stage 3: STI with IF = 0 and no vector deliverable (none requested, or one held back by
+/// TPR 0xF0), so the run goes on after it (`sti_helper`); the CR8 write right after it is the
+/// instruction of its shadow: it ends the shadow before the boundary it polls, so lowering CR8
+/// there releases the held vector at the boundary after the write (delivered, no refusal for the
+/// shadow), and raising it holds the vector back; every budget.
+#[test]
+fn a_cr8_write_in_the_shadow_of_an_sti_the_run_went_on_after() {
+    for request in [&[][..], &[CLASS3][..]] {
+        let mut asm = Asm::new(CODE);
+        asm.mov_imm32(RCX, 0);
+        asm.mov_imm32(RSI, 15);
+        inc(&mut asm, RDX);
+        asm.raw(&[0xFB]);
+        mov_to_cr8(&mut asm, RCX, false);
+        inc(&mut asm, RDX);
+        mov_to_cr8(&mut asm, RSI, false);
+        inc(&mut asm, RDX);
+        asm.hlt();
+        let outcome = check_cr8_every_budget(
+            &format!("sti, then cr8 in its shadow, request {request:x?}"),
+            47,
+            &asm.bytes,
+            false,
+            0xF0,
+            request,
+        );
+        assert_eq!(outcome.stats.sti_inline, 1, "{:?}", outcome.stats);
+        let counters = irq_counters_of(&outcome.turbo);
+        assert_eq!(counters.irq_refused_shadow, 0, "{counters:?}");
+        assert_eq!(
+            counters.irqs_delivered,
+            request.len() as u64,
+            "{counters:?}"
+        );
+    }
+}
+
 /// J1-B review (S6): CR8 writes around stores to the device page (each store ends the run at the
 /// boundary after it, where the loop polls), IF = 0 and 1; every budget.
 #[test]

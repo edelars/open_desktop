@@ -3245,7 +3245,9 @@ fn run_cpl0_set_loop_impl<
             "the walker snapshot holds the CR0 of the boundary"
         );
         let stopped = exact_stop_result.take().unwrap_or_else(&mut stop) || parallel_boundary.get();
-        // Outside the parallel mode every write to a device ends the quantum, as before.
+        // Outside the parallel mode every write to a device ends the quantum, as before (a write
+        // to a quiet device too: generated code leaves after it then, see
+        // `set_quiet_write_ends_quantum`).
         let mmio_stop = if bus.machine().execution_mode() == crate::ExecutionMode::Parallel {
             mmio_service_written
         } else {
@@ -3549,7 +3551,11 @@ fn run_cpl0_set_loop_impl<
                 });
                 // S7-32: the step view of the general step, for the plain loads and stores of
                 // generated code that reach a device.
+                let parallel = bus.machine().execution_mode() == crate::ExecutionMode::Parallel;
                 let (ram, io) = bus.split_for_set_step_of_vcpu(vcpu, split_gate);
+                // A quiet device write ends the run where this loop ends its quantum after every
+                // device write (`mmio_stop` below); elsewhere generated code goes on after it.
+                io.set_quiet_write_ends_quantum(stop_after_mmio && !parallel);
                 // SAFETY (the transmute): lifetime only; `run` alone uses the view, which lives
                 // until after it.
                 let mmio_ptr = unsafe {

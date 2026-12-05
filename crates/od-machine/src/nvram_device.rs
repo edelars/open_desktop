@@ -390,6 +390,12 @@ impl BusDevice for NvramDevice {
         false
     }
 
+    /// The window and the registers are a store with a command protocol: no interrupt, no flag of
+    /// the board, no time. The host reads the banks only between runs.
+    fn quiet_accesses(&self) -> bool {
+        true
+    }
+
     fn read(&mut self, access: DeviceAccess) -> Result<u64, DeviceError> {
         lock(&self.state).read(access)
     }
