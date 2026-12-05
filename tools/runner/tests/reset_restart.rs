@@ -505,7 +505,7 @@ fn frame_dump_sequence_survives_new_boards_with_shared_limits() {
 
 #[test]
 fn reset_option_refuses_unsupported_execution_modes() {
-    for args in [
+    let mut cases = vec![
         vec!["--cpu-loop", "firmware", "--vcpus", "2"],
         vec!["--cpu-loop", "unified", "--guest", "linux", "--vcpus", "2"],
         vec![
@@ -516,7 +516,10 @@ fn reset_option_refuses_unsupported_execution_modes() {
             "--vcpus",
             "1",
         ],
-        vec![
+    ];
+    // The parallel candidate (feature builds) accepts the reset option, so this refusal only holds without it.
+    if !cfg!(feature = "s8-20-nvme-fixture") {
+        cases.push(vec![
             "--cpu-loop",
             "unified",
             "--guest",
@@ -524,8 +527,9 @@ fn reset_option_refuses_unsupported_execution_modes() {
             "--vcpus",
             "2",
             "--parallel",
-        ],
-    ] {
+        ]);
+    }
+    for args in cases {
         let out = Command::new(env!("CARGO_BIN_EXE_od-runner"))
             .args([
                 "boot-firmware",
@@ -1415,7 +1419,7 @@ fn parallel_candidate_phase_only_works_and_non_candidate_is_refused() {
     let image = dir.join("rom");
     let com1 = dir.join("com1");
     let phase = dir.join("phase");
-    let paths: Vec<_> = (0..3).map(|i| dir.join(format!("disk{i}"))).collect();
+    let paths: Vec<_> = (0..4).map(|i| dir.join(format!("disk{i}"))).collect();
     for path in &paths {
         fs::write(path, vec![0u8; 4096]).unwrap();
     }
@@ -1451,7 +1455,8 @@ fn parallel_candidate_phase_only_works_and_non_candidate_is_refused() {
         }
         cmd.output().unwrap()
     };
-    let refused = invoke(2);
+    // Up to three disks (two extra) are a candidate; four are not.
+    let refused = invoke(4);
     assert_eq!(refused.status.code(), Some(3));
     assert!(!phase.exists());
     let out = invoke(3);
@@ -1465,5 +1470,437 @@ fn parallel_candidate_phase_only_works_and_non_candidate_is_refused() {
     assert_eq!(events.first().unwrap()["event"], "start");
     assert_eq!(events.last().unwrap()["event"], "stop");
     assert_eq!(events.last().unwrap()["stop_reason"], "Shutdown");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// `--stop-on-sigterm` on the real binary: `JMP $` with `--budget unlimited` ends only by the
+/// signal; the stop is a guest-like shutdown at a quantum boundary, the report says
+/// `host_stop: true`, and the NVRAM, the TPM state and the report are written. Runs in the
+/// interleaved and the parallel two-vCPU loops, and with `--reset-restarts`.
+#[cfg(all(unix, target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn sigterm_stops_every_two_vcpu_loop_and_writes_the_state_outputs() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let dir = std::env::temp_dir().join(format!("od-sigterm-{}-{}", std::process::id(), nonce()));
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let image = dir.join("rom");
+    // Prints `R` to COM1, then loops: the live COM1 file says the guest runs.
+    fs::write(&image, fixture(&GUEST_PRINTS_R_AND_LOOPS)).unwrap();
+    for (name, extra) in [
+        ("interleaved", &["--no-turbo"][..]),
+        ("parallel", &["--parallel", "--turbo-order", "tso"][..]),
+        (
+            "interleaved-reset",
+            &["--no-turbo", "--reset-restarts", "3"][..],
+        ),
+    ] {
+        let nvram = dir.join(format!("{name}.nvram"));
+        let tpm = dir.join(format!("{name}.tpm"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_od-runner"));
+        command
+            .args(["boot-firmware", "--image"])
+            .arg(&image)
+            .arg("--com1-out")
+            .arg(dir.join(format!("{name}.com1")))
+            .args([
+                "--budget",
+                "unlimited",
+                "--stop-on-sigterm",
+                "--vcpus",
+                "2",
+                "--cpu-loop",
+                "unified",
+                "--guest",
+                "windows",
+                "--tpm",
+                "--com1-live",
+            ])
+            .arg(dir.join(format!("{name}.live")))
+            .arg("--nvram-out")
+            .arg(&nvram)
+            .arg("--tpm-state-out")
+            .arg(&tpm)
+            .args(extra)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = command.spawn().unwrap();
+        wait_for_live_com1(&dir.join(format!("{name}.live")), &mut child);
+        let started = Instant::now();
+        Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "{name}: slow stop"
+        );
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(0), "{name}: {report}");
+        assert_eq!(report["exit"], "stopped", "{name}: {report}");
+        assert_eq!(report["stop_reason"], "Shutdown", "{name}: {report}");
+        assert_eq!(report["host_stop"], true, "{name}: {report}");
+        assert_eq!(report["budget"], "unlimited", "{name}: {report}");
+        assert_eq!(report["tpm_state"]["written"], true, "{name}: {report}");
+        assert!(
+            report["nvram_snapshot_sha256"].is_string(),
+            "{name}: {report}"
+        );
+        for path in [&nvram, &tpm] {
+            let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{name}: {path:?}");
+        }
+        assert!(fs::metadata(&nvram).unwrap().len() > 0);
+        let leftovers = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+            .count();
+        assert_eq!(leftovers, 0, "{name}: temporary files are left");
+        if name == "interleaved-reset" {
+            assert_eq!(report["reset_restarts"], 0, "{name}: {report}");
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// The controller of an installed system with nothing behind it: `--xhci` alone (no `--input-fd`,
+/// no schedule) on the two-vCPU Windows board runs to the guest's `Shutdown` in the interleaved
+/// and in the parallel loop; `--xhci-keys` stays refused in the unified loop (its keys would be
+/// lost), and so does the controller alone on every other unified board.
+#[cfg(all(unix, target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn a_controller_without_an_input_source_runs_in_both_two_vcpu_loops() {
+    let dir =
+        std::env::temp_dir().join(format!("od-xhci-alone-{}-{}", std::process::id(), nonce()));
+    fs::create_dir(&dir).unwrap();
+    let image = dir.join("rom");
+    // `mov al, 0x34; mov dx, 0x605; out dx, al; hlt`: the S5 request, as in the shutdown test.
+    fs::write(
+        &image,
+        fixture(&[0xb0, 0x34, 0x66, 0xba, 0x05, 0x06, 0xee, 0xf4]),
+    )
+    .unwrap();
+    let boot = |name: &str, board: &[&str], extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_od-runner"))
+            .args(["boot-firmware", "--image"])
+            .arg(&image)
+            .arg("--com1-out")
+            .arg(dir.join(format!("{name}.com1")))
+            .args(["--budget", "100000", "--cpu-loop", "unified", "--xhci"])
+            .args(board)
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let windows = ["--guest", "windows", "--vcpus", "2"];
+    for (name, extra) in [
+        ("interleaved", &["--no-turbo"][..]),
+        ("parallel", &["--parallel", "--turbo-order", "tso"][..]),
+    ] {
+        let out = boot(name, &windows, extra);
+        let report: Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{name}: {e}: {}", String::from_utf8_lossy(&out.stderr)));
+        assert_eq!(out.status.code(), Some(0), "{name}: {report}");
+        assert_eq!(report["stop_reason"], "Shutdown", "{name}: {report}");
+    }
+    for (name, board, extra) in [
+        ("keys", &windows[..], &["--xhci-keys", "04"][..]),
+        (
+            "keys-parallel",
+            &windows[..],
+            &["--xhci-keys", "04", "--parallel", "--turbo-order", "tso"][..],
+        ),
+        ("linux", &["--guest", "linux", "--vcpus", "2"][..], &[][..]),
+        ("four", &["--guest", "windows", "--vcpus", "4"][..], &[][..]),
+    ] {
+        let out = boot(name, board, extra);
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A guest that writes `R` to COM1 and then loops for ever.
+#[allow(dead_code)]
+const GUEST_PRINTS_R_AND_LOOPS: [u8; 9] = [0xb0, 0x52, 0x66, 0xba, 0xf8, 0x03, 0xee, 0xeb, 0xfe];
+
+/// Waits (at most 120 s) until the guest's `R` is in the live COM1 file: the run is going, with
+/// no sleep that a slow host could outrun.
+#[allow(dead_code)]
+fn wait_for_live_com1(path: &std::path::Path, child: &mut std::process::Child) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while fs::read(path).map_or(true, |bytes| !bytes.contains(&b'R')) {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the runner ended before the guest printed"
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the guest never printed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// `--stop-on-parent-exit`: when the process that started the runner dies (SIGKILL: no chance to
+/// stop its child), the runner ends like a SIGTERM stop and says `host_stop_reason: parent_exit`.
+#[cfg(all(unix, target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn a_dead_parent_stops_the_runner_like_sigterm() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("od-orphan-{}-{}", std::process::id(), nonce()));
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let image = dir.join("rom");
+    fs::write(&image, fixture(&GUEST_PRINTS_R_AND_LOOPS)).unwrap();
+    let (report_path, pid_path, live) =
+        (dir.join("report.json"), dir.join("pid"), dir.join("live"));
+    // The runner is the child of a shell; the test kills the shell.
+    let script = format!(
+        "\"$0\" boot-firmware --image '{}' --com1-out '{}' --budget unlimited --stop-on-sigterm \
+         --stop-on-parent-exit --com1-live '{}' --vcpus 2 --cpu-loop unified --guest windows \
+         --no-turbo > '{}' & echo $! > '{}'; wait",
+        image.display(),
+        dir.join("com1").display(),
+        live.display(),
+        report_path.display(),
+        pid_path.display()
+    );
+    let mut shell = Command::new("sh")
+        .arg("-c")
+        .arg(script)
+        .arg(env!("CARGO_BIN_EXE_od-runner"))
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while fs::read(&live).map_or(true, |bytes| !bytes.contains(&b'R')) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the guest never printed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let runner_pid: i32 = fs::read_to_string(&pid_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    shell.kill().unwrap();
+    shell.wait().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let report = loop {
+        if let Ok(bytes) = fs::read(&report_path)
+            && let Ok(report) = serde_json::from_slice::<Value>(&bytes)
+        {
+            break report;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the orphaned runner did not stop"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert_eq!(report["host_stop"], true, "{report}");
+    assert_eq!(report["host_stop_reason"], "parent_exit", "{report}");
+    assert_eq!(report["stop_reason"], "Shutdown", "{report}");
+    // The process is gone, too.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    // SAFETY: signal 0 only tests for the process.
+    while unsafe { libc_kill(runner_pid, 0) } == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the runner process is still there"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    #[link_name = "kill"]
+    fn libc_kill(pid: i32, signal: i32) -> i32;
+}
+
+/// Bundle mode: one NVRAM path and one TPM state path are both input and output. Every guest
+/// reset replaces them atomically (a new inode each time), so a host stop right after a reset
+/// loses nothing; a stop without a signal keeps the budget semantics.
+#[cfg(all(unix, target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn reset_boundaries_replace_the_bundle_state_files_in_place() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let dir = std::env::temp_dir().join(format!("od-bundle-{}-{}", std::process::id(), nonce()));
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let image = dir.join("rom");
+    let nvram = dir.join("nvram.bin");
+    let tpm = dir.join("tpm.state");
+    let runner = env!("CARGO_BIN_EXE_od-runner");
+    // The bundle's first state: a defaults-mode NVRAM and the TPM state of a first clean run.
+    let prepared = Command::new(runner)
+        .args(["prepare-secure-boot-nvram", "setup", "--out"])
+        .arg(&nvram)
+        .output()
+        .unwrap();
+    assert!(prepared.status.success());
+    let args = |base: &mut Command, reset_limit: &str, tpm_flags: &[&std::ffi::OsStr]| {
+        base.args(["boot-firmware", "--image"])
+            .arg(&image)
+            .arg("--com1-out")
+            .arg(dir.join(format!("com1-{reset_limit}-{}", nonce())))
+            .args([
+                "--budget",
+                "100",
+                "--vcpus",
+                "2",
+                "--cpu-loop",
+                "unified",
+                "--guest",
+                "windows",
+                "--no-turbo",
+                "--tpm",
+                "--reset-restarts",
+                reset_limit,
+                "--nvram-in",
+            ])
+            .arg(&nvram)
+            .arg("--nvram-out")
+            .arg(&nvram)
+            .args(tpm_flags.iter().copied());
+    };
+    fs::write(
+        &image,
+        fixture(&[0xb0, 0x34, 0x66, 0xba, 0x05, 0x06, 0xee, 0xf4]),
+    )
+    .unwrap();
+    let mut first = Command::new(runner);
+    args(
+        &mut first,
+        "0",
+        &["--tpm-state-out".as_ref(), tpm.as_os_str()],
+    );
+    let first = first.output().unwrap();
+    let report: Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(first.status.code(), Some(0), "{report}");
+    assert_eq!(report["tpm_state"]["written"], true, "{report}");
+    assert_eq!(fs::metadata(&nvram).unwrap().mode() & 0o777, 0o600);
+
+    // Three resets with the state files as input and output: the TPM file is written only at
+    // the two boundaries (the run ends on a reset, not on a shutdown), each time as a new inode.
+    fs::write(
+        &image,
+        fixture(&[0xb0, 6, 0x66, 0xba, 0x0c, 0x06, 0xee, 0xf4]),
+    )
+    .unwrap();
+    let tpm_before = fs::metadata(&tpm).unwrap().ino();
+    let nvram_before = fs::metadata(&nvram).unwrap().ino();
+    let mut resets = Command::new(runner);
+    args(
+        &mut resets,
+        "2",
+        &[
+            "--tpm-state-in".as_ref(),
+            tpm.as_os_str(),
+            "--tpm-state-out".as_ref(),
+            tpm.as_os_str(),
+        ],
+    );
+    let resets = resets.output().unwrap();
+    let report: Value = serde_json::from_slice(&resets.stdout).unwrap();
+    assert_eq!(report["status"], "reset_limit_exhausted", "{report}");
+    assert_eq!(report["reset_restarts"], 2, "{report}");
+    // The last boundary is a reset too (`reset_limit_exhausted`): both files are published, the
+    // NVRAM first, and the report says so.
+    assert_eq!(report["state_publication"]["published"], true, "{report}");
+    assert_eq!(report["tpm_state"]["written"], true, "{report}");
+    assert_ne!(
+        fs::metadata(&tpm).unwrap().ino(),
+        tpm_before,
+        "TPM state not replaced"
+    );
+    assert_ne!(
+        fs::metadata(&nvram).unwrap().ino(),
+        nvram_before,
+        "NVRAM not replaced"
+    );
+    for path in [&tpm, &nvram] {
+        assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, 0o600);
+    }
+    // The replaced files are valid input of the next run (the state survived being rewritten).
+    fs::write(
+        &image,
+        fixture(&[0xb0, 0x34, 0x66, 0xba, 0x05, 0x06, 0xee, 0xf4]),
+    )
+    .unwrap();
+    let mut again = Command::new(runner);
+    args(
+        &mut again,
+        "0",
+        &[
+            "--tpm-state-in".as_ref(),
+            tpm.as_os_str(),
+            "--tpm-state-out".as_ref(),
+            tpm.as_os_str(),
+        ],
+    );
+    let again = again.output().unwrap();
+    let report: Value = serde_json::from_slice(&again.stdout).unwrap();
+    assert_eq!(again.status.code(), Some(0), "{report}");
+    assert_eq!(report["tpm_state"]["written"], true, "{report}");
+
+    // A bundle run that does not end at a clean boundary (here the numeric budget runs out in a
+    // `JMP $`) touches neither file: the last whole pair stays, and the report says why.
+    fs::write(&image, fixture(&[0xeb, 0xfe])).unwrap();
+    let (tpm_before, nvram_before) = (
+        fs::metadata(&tpm).unwrap().ino(),
+        fs::metadata(&nvram).unwrap().ino(),
+    );
+    let (tpm_bytes, nvram_bytes) = (fs::read(&tpm).unwrap(), fs::read(&nvram).unwrap());
+    let mut stuck = Command::new(runner);
+    args(
+        &mut stuck,
+        "0",
+        &[
+            "--tpm-state-in".as_ref(),
+            tpm.as_os_str(),
+            "--tpm-state-out".as_ref(),
+            tpm.as_os_str(),
+        ],
+    );
+    let stuck = stuck.output().unwrap();
+    let report: Value = serde_json::from_slice(&stuck.stdout).unwrap();
+    assert_ne!(stuck.status.code(), Some(0), "{report}");
+    assert_eq!(report["state_publication"]["published"], false, "{report}");
+    assert_eq!(
+        report["state_publication"]["reason"], "stop_not_clean_boundary",
+        "{report}"
+    );
+    assert_eq!(
+        fs::metadata(&tpm).unwrap().ino(),
+        tpm_before,
+        "TPM file touched after a stop that is not clean"
+    );
+    assert_eq!(
+        fs::metadata(&nvram).unwrap().ino(),
+        nvram_before,
+        "NVRAM file touched after a stop that is not clean"
+    );
+    assert_eq!(fs::read(&tpm).unwrap(), tpm_bytes);
+    assert_eq!(fs::read(&nvram).unwrap(), nvram_bytes);
+
+    let leftovers = fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+        .count();
+    assert_eq!(leftovers, 0);
     fs::remove_dir_all(dir).unwrap();
 }

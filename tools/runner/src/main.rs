@@ -5,18 +5,23 @@ use std::time::{Duration, Instant};
 
 use od_isa::{CpuState, ExecutionResult, interpret};
 
+mod com1_live;
 mod decode_coverage;
 mod diagnostic;
 mod display_probe;
 mod firmware_boot;
+mod frame_channel;
 mod guest_module;
 mod host_stop;
+mod input_channel;
 mod linux_direct;
 mod linux_discovery;
 mod linux_gate;
+mod published_epoch;
 mod run_journal;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod s5_nvme_stand;
+mod secret_input;
 mod stage4_alias_probe;
 mod stage4_cpl3_syscall_probe;
 mod stage4_cross_page_probe;
@@ -36,8 +41,11 @@ mod stage4_store_load_probe;
 mod stage4_uart_irq_probe;
 mod stage6_litmus;
 mod stage6_smp_probe;
+mod state_files;
 mod stop_snapshot;
 mod test_cli;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod windows_install;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Engine {
@@ -116,6 +124,15 @@ fn main() -> ExitCode {
         Some("--stage6-smp-probe") => return stage6_smp_probe::run(&args),
         Some("--compare-results") => return test_cli::compare_results(&args[1..]),
         Some("boot-firmware") => return firmware_boot::run(&args[1..]),
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        Some("windows-install") => return windows_install::run(&args[1..]),
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        Some("windows-install") => {
+            println!(
+                "{{\"event\":\"result\",\"exit_code\":4,\"error\":{{\"code\":\"unsupported\",\"message\":\"windows-install needs macOS on Apple silicon\"}},\"ok\":false}}"
+            );
+            return ExitCode::from(4);
+        }
         Some("decode-coverage") => return decode_coverage::run(&args[1..]),
         Some("display-probe") => return display_probe::run(&args[1..]),
         Some("prepare-secure-boot-nvram") => {

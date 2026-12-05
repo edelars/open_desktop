@@ -349,15 +349,38 @@ fn nvram_snapshot_round_trips_and_cannot_alias_input() {
         sha256_hex(&snapshot)
     );
     assert_eq!(fs::read(&output).unwrap(), snapshot);
+    // Bundle mode: the NVRAM output may be the input itself. This run ends at the firmware
+    // application's stop, not at a clean boundary (`Shutdown`/`Reset`), so nothing is published
+    // and the file keeps its bytes; the replacement itself is tested by `reset_restart.rs`.
     let alias = invoke_with_args(
         &rom,
         "64",
         &["--nvram-in", input_path, "--nvram-out", input_path],
     );
-    assert_eq!(alias.output.status.code(), Some(3));
-    assert_eq!(report(&alias)["error"]["kind"], "paths");
+    assert_eq!(alias.output.status.code(), Some(0), "{:?}", alias.output);
+    assert_eq!(report(&alias)["state_publication"]["published"], false);
+    assert_eq!(
+        report(&alias)["state_publication"]["reason"],
+        "stop_not_clean_boundary"
+    );
     assert_eq!(fs::read(&input).unwrap(), snapshot);
-    assert!(!alias.com1.exists());
+    fs::remove_file(alias.com1).unwrap();
+    // Any other output still may not alias the input: the reboot output here.
+    let other = invoke_with_args(
+        &rom,
+        "64",
+        &[
+            "--fv-app",
+            "vars",
+            "--nvram-in",
+            input_path,
+            "--nvram-reboot-out",
+            input_path,
+        ],
+    );
+    assert_eq!(other.output.status.code(), Some(3));
+    assert_eq!(report(&other)["error"]["kind"], "paths");
+    assert_eq!(fs::read(&input).unwrap(), snapshot);
 
     fs::write(&input, b"short").unwrap();
     let truncated = invoke_with_args(&rom, "64", &["--nvram-in", input_path]);

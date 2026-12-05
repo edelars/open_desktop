@@ -528,17 +528,30 @@ fn start_is_decided_by_the_state_and_by_the_target_when_there_is_none() {
     };
     // No state: a fresh bundle (pristine target) does not boot; an installed one
     // runs even if the client left `boot_media` in the configuration.
-    assert_eq!(decide_start(None, true, true), D::NotPrepared { aux0: 0 });
-    assert_eq!(decide_start(None, true, false), installed(false, true));
-    assert_eq!(decide_start(None, false, false), installed(false, false));
-    assert_eq!(decide_start(None, false, true), installed(false, false));
-    // The state decides, whatever `boot_media` and the target are.
+    assert_eq!(
+        decide_start(None, true, Some(true)),
+        D::NotPrepared { aux0: 0 }
+    );
+    assert_eq!(
+        decide_start(None, true, Some(false)),
+        installed(false, true)
+    );
+    assert_eq!(
+        decide_start(None, false, Some(false)),
+        installed(false, false)
+    );
+    assert_eq!(
+        decide_start(None, false, Some(true)),
+        installed(false, false)
+    );
+    // The state of the target is unknown (the check failed): with `boot_media` the answer is
+    // never "installed, drop the key"; without it the target is not what decides.
+    assert_eq!(decide_start(None, true, None), D::TargetUnknown);
+    assert_eq!(decide_start(None, false, None), installed(false, false));
+    // The state decides, whatever `boot_media` is; the target only matters for `prepared`.
     for boot_media in [false, true] {
-        for pristine in [false, true] {
+        for pristine in [Some(false), Some(true), None] {
             let go = |state: &InstallState| decide_start(Some(state), boot_media, pristine);
-            let prepared = manual();
-            assert_eq!(go(&prepared), D::Install { resume: false });
-            assert_eq!(go(&unattended()), D::Install { resume: false });
             let mut manual_installing = manual();
             manual_installing.begin_attempt(2).unwrap();
             assert_eq!(go(&manual_installing), D::Install { resume: true });
@@ -553,6 +566,18 @@ fn start_is_decided_by_the_state_and_by_the_target_when_there_is_none() {
             let mut completed = manual_installing.clone();
             completed.complete_by_user(3).unwrap();
             assert_eq!(go(&completed), installed(true, boot_media));
+            // `prepared`: the same decision the runner's `run` takes (it refuses a target that
+            // is no longer pristine, and one it cannot look at).
+            for prepared in [manual(), unattended()] {
+                assert_eq!(
+                    go(&prepared),
+                    match pristine {
+                        Some(true) => D::Install { resume: false },
+                        Some(false) => D::NotPrepared { aux0: 2 },
+                        None => D::TargetUnknown,
+                    }
+                );
+            }
         }
     }
 }

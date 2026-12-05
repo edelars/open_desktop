@@ -1,0 +1,1106 @@
+//! `windows-install run`: runs the guest of a bundle in a child `od-runner boot-firmware` process
+//! (the plan and its argv are `od-install`'s) and records what happened (CLI.md 9.3).
+//!
+//! The wrapper owns the bundle's lock (or the descriptor VMHost handed over) and the state file; the
+//! child owns the machine. Why a child: the machine runs with the runner's own signal handler and
+//! files, and its report is a document that this process turns into the `outcome` and the new state
+//! (`od_install::markers::completion` for the automatic mode). SIGTERM, with `--stop-on-sigterm`, is
+//! forwarded to the child, which stops at the next boundary and writes NVRAM, TPM state and its
+//! report; the death of the wrapper (or of its parent, with `--stop-on-parent-exit`) stops the child
+//! the same way, so no guest outlives its owner.
+
+use super::lock;
+use super::{
+    EXIT_BUSY_OR_UNSUPPORTED, EXIT_FAILED, EXIT_STOPPED, Failure, Options, TargetLook, diag, emit,
+    emit_failure, emit_phase, look_at_target, new_dir_private, read_state, state_failure, sync_dir,
+    target_gib, unknown_target,
+};
+use crate::state_files::replace_private_file;
+use od_install::BundleLayout;
+use od_install::limits::{
+    InstallFiles, LimitError, ManualInstallFiles, TargetCondition, check_install_files,
+    check_manual_install_files,
+};
+use od_install::markers::{Completion, Verdict, com1_verdict, completion, payload_image_verdict};
+use od_install::plan::{
+    LaunchOptions, MAX_RESET_RESTARTS, PlanError, RunFiles, Tools, plan_install, plan_installed,
+    plan_manual_install,
+};
+use od_install::state::{Failure as StateFailure, FailureCode, InstallState, unix_now};
+use od_install::{CompletionSource, InstallMode, StartDecision, decide_start};
+use serde_json::{Value, json};
+use std::fs;
+use std::io::Read;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+const DEFAULT_MEMORY_MIB: u64 = 4096;
+const PARENT_POLL: Duration = Duration::from_millis(50);
+const CHILD_POLL: Duration = Duration::from_millis(10);
+
+pub(super) fn run(args: &[String]) -> ExitCode {
+    match execute(args) {
+        Ok(code) => code,
+        Err(failure) => emit_failure(failure),
+    }
+}
+
+/// What the state asks `run` to do.
+enum Route {
+    /// The installation (the medium attached). `resume`: a manual `installing`, the target is not cleaned.
+    Install { state: InstallState, resume: bool },
+    /// The installed system; `clean_install` removes `install/` first (`completed`).
+    Installed { clean_install: bool },
+}
+
+struct Request {
+    layout: BundleLayout,
+    memory_mib: u32,
+    completion_source_com1: bool,
+    completion_source_given: bool,
+    reset_restarts: Option<u32>,
+    budget: Option<u64>,
+    lock_fd: Option<i32>,
+    input_fd: Option<i32>,
+    frame_shm_fd: Option<i32>,
+    firmware: Option<PathBuf>,
+    /// `--com1-live FILE` (a diagnostic, not passed by VMHost): the guest's COM1 streamed into a new file.
+    com1_live: Option<PathBuf>,
+    stop_on_sigterm: bool,
+    stop_on_parent_exit: bool,
+}
+
+fn parse(args: &[String]) -> Result<Request, Failure> {
+    let options = Options::parse(
+        args,
+        &[
+            "--bundle",
+            "--memory-mib",
+            "--completion-source",
+            "--reset-restarts",
+            "--budget",
+            "--lock-fd",
+            "--input-fd",
+            "--frame-shm-fd",
+            "--firmware",
+            "--com1-live",
+        ],
+        // `--parallel` is accepted and ignored: VMHost passes it for an unattended installation, but the
+        // execution mode is the plan's decision (`od_install::plan::execution_mode`), not the caller's.
+        &["--stop-on-sigterm", "--stop-on-parent-exit", "--parallel"],
+    )?;
+    let layout = options.bundle()?;
+    options.distinct_fds(&["--lock-fd", "--input-fd", "--frame-shm-fd"])?;
+    let completion_source_com1 = match options.get("--completion-source") {
+        None | Some("payload") => false,
+        Some("com1") => true,
+        Some(other) => {
+            return Err(Failure::usage(format!(
+                "invalid --completion-source {other}; expected payload or com1"
+            )));
+        }
+    };
+    let memory_mib = options
+        .number("--memory-mib", 1..=u64::from(u32::MAX))?
+        .unwrap_or(DEFAULT_MEMORY_MIB) as u32;
+    let reset_restarts = options
+        .number("--reset-restarts", 0..=u64::from(MAX_RESET_RESTARTS))?
+        .map(|limit| limit as u32);
+    let budget = options.number("--budget", 1..=u64::MAX)?;
+    let stop_on_sigterm = options.has("--stop-on-sigterm");
+    let stop_on_parent_exit = options.has("--stop-on-parent-exit");
+    if stop_on_parent_exit && !stop_on_sigterm {
+        return Err(Failure::usage(
+            "--stop-on-parent-exit requires --stop-on-sigterm",
+        ));
+    }
+    let firmware = options
+        .get("--firmware")
+        .map(|path| {
+            let path = PathBuf::from(path);
+            path.is_absolute()
+                .then_some(path)
+                .ok_or_else(|| Failure::usage("--firmware must be an absolute path"))
+        })
+        .transpose()?;
+    Ok(Request {
+        layout,
+        memory_mib,
+        completion_source_com1,
+        completion_source_given: options.has_value("--completion-source"),
+        reset_restarts,
+        budget,
+        lock_fd: options.fd("--lock-fd")?,
+        input_fd: options.fd("--input-fd")?,
+        frame_shm_fd: options.fd("--frame-shm-fd")?,
+        firmware,
+        com1_live: options
+            .get("--com1-live")
+            .map(|path| {
+                let path = PathBuf::from(path);
+                path.is_absolute()
+                    .then_some(path)
+                    .ok_or_else(|| Failure::usage("--com1-live must be an absolute path"))
+            })
+            .transpose()?,
+        stop_on_sigterm,
+        stop_on_parent_exit,
+    })
+}
+
+fn execute(args: &[String]) -> Result<ExitCode, Failure> {
+    let request = parse(args)?;
+    if !cfg!(feature = "s8-20-nvme-fixture") {
+        return Err(Failure::new(
+            "unsupported",
+            EXIT_BUSY_OR_UNSUPPORTED,
+            "this build of od-runner has no Windows machine (feature s8-20-nvme-fixture)",
+        ));
+    }
+    let stop = if request.stop_on_sigterm {
+        let flag = crate::host_stop::install()
+            .map_err(|detail| Failure::new("io_error", EXIT_FAILED, detail))?;
+        if request.stop_on_parent_exit {
+            crate::host_stop::watch_parent(Arc::clone(&flag), PARENT_POLL);
+        }
+        flag
+    } else {
+        Arc::new(AtomicBool::new(false))
+    };
+    let layout = request.layout.clone();
+    let lock_file = lock::take(&layout, request.lock_fd)?;
+
+    let route = route(&layout)?;
+    check_arguments(&request, &route)?;
+    let launch = launch(&request, &route)?;
+    if let Route::Installed {
+        clean_install: true,
+    } = route
+    {
+        // Rule 3 of the protection of an installed disk: `completed` removes `install/` unconditionally.
+        remove_install_dir(&layout)?;
+    }
+    prepare_logs(&layout)?;
+    if stop.load(Ordering::Acquire) {
+        let phase = match &route {
+            Route::Install { state, .. } => state.phase.as_str(),
+            Route::Installed { .. } => "none",
+        };
+        return Ok(emit_failure(host_stop_failure(phase)));
+    }
+
+    lock::inherit_across_exec(&lock_file);
+    let mut child = spawn(&launch)?;
+    let mut state = match route {
+        Route::Install { state, .. } => Some(state),
+        Route::Installed { .. } => None,
+    };
+    if let Some(state) = &mut state
+        && let Err(failure) = begin_attempt(&layout, state)
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(failure);
+    }
+    let (status, stdout) = wait(&mut child, &stop);
+    let report = parse_report(&stdout);
+    // The report is the child's stdout: kept as the bundle's `runner-report.json` whatever it says.
+    if let Some(dir) = layout.runner_report().parent() {
+        let _ = new_dir_private(dir);
+    }
+    let _ = replace_private_file(&layout.runner_report().to_string_lossy(), &stdout);
+    let outcome = Outcome::classify(report.as_ref(), status);
+    let restarts = report
+        .as_ref()
+        .and_then(|report| report["reset_restarts"].as_u64())
+        .unwrap_or(0);
+    finish_run(&request, &layout, state, outcome, restarts, report.as_ref())
+}
+
+/// A stop request that came before the machine started: the same `result` as a stop of a running
+/// machine (`outcome: sigterm`, no restarts); the phase is the one the state has (`none` without).
+fn host_stop_failure(phase: &'static str) -> Failure {
+    Failure::new("host_stop", EXIT_STOPPED, "stopped by the host")
+        .in_phase(phase)
+        .with_result("outcome", "sigterm")
+        .with_result("restarts", 0)
+}
+
+fn route(layout: &BundleLayout) -> Result<Route, Failure> {
+    let state = read_state(layout)?;
+    route_from(state, &look_at_target(layout))
+}
+
+/// What `run` does, from `od_install::start::decide_start` (the one table, shared with `status` and
+/// so with VMHost: `status --boot-media` answers what this function executes). `run` does not know
+/// `config.plist`, so it asks as for a machine without the medium key: with no state it is the
+/// installed system. Two refusals that table does not make for that case stay here: a target that
+/// cannot be looked at is never started as an installed system.
+fn route_from(state: Option<InstallState>, look: &TargetLook) -> Result<Route, Failure> {
+    if state.is_none() && look.pristine.is_none() {
+        return Err(unknown_target(look));
+    }
+    match decide_start(state.as_ref(), false, look.pristine) {
+        StartDecision::Install { resume } => Ok(Route::Install {
+            state: state.expect("an installation has a state"),
+            resume,
+        }),
+        StartDecision::Installed {
+            clean_install_dir, ..
+        } => Ok(Route::Installed {
+            clean_install: clean_install_dir,
+        }),
+        StartDecision::NotPrepared { aux0 } => {
+            let (message, phase) = match &state {
+                Some(state) => (
+                    if aux0 == 2 {
+                        "the target disk changed since the preparation"
+                    } else {
+                        "the installation needs a new preparation"
+                    },
+                    Some(state.phase.as_str()),
+                ),
+                None => ("the machine is not prepared", None),
+            };
+            let failure = Failure::new("install_not_prepared", EXIT_FAILED, message);
+            Err(match phase {
+                Some(phase) => failure.in_phase(phase).with("phase", aux0),
+                None => failure.with("phase", aux0),
+            })
+        }
+        StartDecision::TargetUnknown => Err(unknown_target(look)),
+    }
+}
+
+/// The options that the route does not allow (code 3), before anything is changed.
+fn check_arguments(request: &Request, route: &Route) -> Result<(), Failure> {
+    match route {
+        Route::Install { state, .. } if state.mode == InstallMode::Manual => {
+            if request.input_fd.is_none() {
+                return Err(Failure::usage("a manual installation needs --input-fd"));
+            }
+            if request.completion_source_given {
+                return Err(Failure::usage(
+                    "--completion-source is not for a manual installation",
+                ));
+            }
+        }
+        Route::Install { .. } => {
+            if request.input_fd.is_some() || request.frame_shm_fd.is_some() {
+                return Err(Failure::usage(
+                    "the automatic installation takes no input or frame channel",
+                ));
+            }
+            if request.completion_source_com1 {
+                diag(
+                    "completion source com1: the test fixture's evidence, not an installed Windows",
+                );
+            }
+        }
+        Route::Installed { .. } => {
+            if request.completion_source_given {
+                return Err(Failure::usage(
+                    "--completion-source is not for an installed system",
+                ));
+            }
+            if request.reset_restarts.is_some() {
+                return Err(Failure::usage(
+                    "--reset-restarts is only for the installation modes",
+                ));
+            }
+        }
+    }
+    if request.frame_shm_fd.is_some() && request.input_fd.is_none() {
+        return Err(Failure::usage("--frame-shm-fd needs --input-fd"));
+    }
+    Ok(())
+}
+
+/// The command line of the child, from the crate's plan, and the files it needs to exist.
+struct Launch {
+    argv: Vec<String>,
+}
+
+fn launch(request: &Request, route: &Route) -> Result<Launch, Failure> {
+    let layout = &request.layout;
+    let runner =
+        std::env::current_exe().map_err(|error| Failure::io("the runner executable", &error))?;
+    let firmware = firmware_path(request)?;
+    let tools = Tools {
+        runner: &runner,
+        firmware: &firmware,
+    };
+    let files = RunFiles::in_bundle(layout);
+    // No `--budget`: no limit (`budget: None` gives `--budget unlimited`). The execution mode
+    // (`--parallel` or not) is the plan's decision (`od_install::plan::execution_mode`).
+    let mut options = LaunchOptions::new(1);
+    options.budget = request.budget;
+    options.ram_mib = request.memory_mib;
+    options.input_fd = request.input_fd;
+    options.frame_shm_fd = request.frame_shm_fd;
+    let mut plan = match route {
+        Route::Install { state, resume } if state.mode == InstallMode::Unattended => {
+            options.reset_restarts = Some(
+                request
+                    .reset_restarts
+                    .unwrap_or(od_install::plan::DEFAULT_RESET_RESTARTS),
+            );
+            options.input_fd = None;
+            options.frame_shm_fd = None;
+            check_install_files(
+                &InstallFiles {
+                    media: &layout.install_media(),
+                    target: &layout.system_disk(),
+                    payload: &layout.install_payload(),
+                    nvram: &layout.nvram(),
+                },
+                target_gib(layout)?,
+                condition(*resume),
+            )
+            .map_err(limit_failure)?;
+            plan_install(tools, &layout.install_paths(), &files, &options)
+        }
+        Route::Install { resume, .. } => {
+            options.reset_restarts = Some(
+                request
+                    .reset_restarts
+                    .unwrap_or(od_install::plan::DEFAULT_RESET_RESTARTS),
+            );
+            check_manual_install_files(
+                &ManualInstallFiles {
+                    media: &layout.install_media(),
+                    target: &layout.system_disk(),
+                    nvram: &layout.nvram(),
+                },
+                condition(*resume),
+            )
+            .map_err(limit_failure)?;
+            let tpm_exists = layout.tpm_state().is_file();
+            plan_manual_install(
+                tools,
+                &layout.manual_install_paths(tpm_exists),
+                &files,
+                &options,
+            )
+        }
+        Route::Installed { .. } => {
+            options.reset_restarts = None;
+            target_gib(layout)?;
+            for (path, what) in [
+                (layout.nvram(), "the NVRAM"),
+                (layout.tpm_state(), "the TPM state"),
+            ] {
+                if !path.is_file() {
+                    return Err(Failure::new(
+                        "io_error",
+                        EXIT_FAILED,
+                        format!("{what} of the installed system is missing"),
+                    ));
+                }
+            }
+            plan_installed(tools, &layout.product_boot_paths(), &files, &options)
+        }
+    }
+    .map_err(plan_failure)?;
+    let argv = &mut plan.argv;
+    if matches!(route, Route::Installed { .. })
+        && !argv.iter().any(|argument| argument == "--reset-restarts")
+    {
+        // The plan gives an installed system no limit (`reset_restarts = None`, no flag); `boot-firmware`
+        // needs it said (this is the translation the plan's contract leaves to the runner).
+        argv.extend(["--reset-restarts".to_owned(), "unlimited".to_owned()]);
+    }
+    // The xHCI and the idle pacing of the launch are the plan's (`od_install::plan::idle_pacing`);
+    // the runner only adds what is about this process: stop on SIGTERM and with the parent. The
+    // plan's `--idle-pacing realtime` needs `--stop-on-sigterm`, which is passed here, always.
+    // The child stops on SIGTERM (forwarded) and when this process is gone.
+    argv.extend([
+        "--stop-on-sigterm".to_owned(),
+        "--stop-on-parent-exit".to_owned(),
+    ]);
+    if let Some(live) = &request.com1_live {
+        argv.extend([
+            "--com1-live".to_owned(),
+            live.to_string_lossy().into_owned(),
+        ]);
+    }
+    Ok(Launch { argv: plan.argv })
+}
+
+fn condition(resume: bool) -> TargetCondition {
+    if resume {
+        TargetCondition::Existing
+    } else {
+        TargetCondition::Pristine
+    }
+}
+
+fn limit_failure(error: LimitError) -> Failure {
+    match error {
+        // Only a start from `prepared` asks for a pristine target (the same answer as `route_from`).
+        LimitError::TargetNotPristine => Failure::new(
+            "install_not_prepared",
+            EXIT_FAILED,
+            "the target disk changed since the preparation",
+        )
+        .in_phase("prepared")
+        .with("phase", 2),
+        LimitError::Io { .. } => Failure::new("io_error", EXIT_FAILED, error.to_string()),
+        other => Failure::usage(other.to_string()),
+    }
+}
+
+fn plan_failure(error: PlanError) -> Failure {
+    Failure::usage(error.to_string())
+}
+
+/// `--firmware`, else `OD_FIRMWARE_IMAGE`, else `od-firmware.bin` next to this executable.
+fn firmware_path(request: &Request) -> Result<PathBuf, Failure> {
+    let path = request
+        .firmware
+        .clone()
+        .or_else(|| std::env::var_os("OD_FIRMWARE_IMAGE").map(PathBuf::from))
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|dir| dir.join("od-firmware.bin")))
+        })
+        .ok_or_else(|| Failure::new("io_error", EXIT_FAILED, "the firmware image is unknown"))?;
+    if !path.is_absolute() || !path.is_file() {
+        return Err(Failure::new(
+            "io_error",
+            EXIT_FAILED,
+            "the firmware image is not found",
+        ));
+    }
+    Ok(path)
+}
+
+fn remove_install_dir(layout: &BundleLayout) -> Result<(), Failure> {
+    let install = layout.install_dir();
+    match fs::symlink_metadata(&install) {
+        Ok(meta) if meta.is_dir() && super::is_ours(&install) => {
+            fs::remove_dir_all(&install).map_err(|error| Failure::io("install/", &error))
+        }
+        Ok(_) => Err(Failure::new(
+            "io_error",
+            EXIT_FAILED,
+            "install/ is not a directory of this user",
+        )),
+        Err(_) => Ok(()),
+    }
+}
+
+/// Makes room for this run's logs: the files of the previous run become `<name>.prev`, and the
+/// per-boot files of a restarting run (`*.boot.N`, which the runner creates new) are removed.
+fn prepare_logs(layout: &BundleLayout) -> Result<(), Failure> {
+    let logs = layout.logs_dir();
+    new_dir_private(&logs).map_err(|error| Failure::io("logs/", &error))?;
+    for path in [
+        layout.com1_log(),
+        layout.phase_log(),
+        layout.stop_snapshot(),
+        layout.runner_report(),
+        layout.framebuffer(),
+    ] {
+        if path.is_file() {
+            let previous = PathBuf::from(format!("{}.prev", path.display()));
+            fs::rename(&path, &previous)
+                .map_err(|error| Failure::io("the logs of the previous run", &error))?;
+        }
+    }
+    let entries = fs::read_dir(&logs).map_err(|error| Failure::io("logs/", &error))?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy().contains(".boot.")
+            && entry.file_type().is_ok_and(|kind| kind.is_file())
+            && fs::symlink_metadata(entry.path()).is_ok_and(|meta| meta.nlink() == 1)
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    Ok(())
+}
+
+fn spawn(launch: &Launch) -> Result<Child, Failure> {
+    let (program, arguments) = launch
+        .argv
+        .split_first()
+        .ok_or_else(|| Failure::new("io_error", EXIT_FAILED, "the plan is empty"))?;
+    let mut command = Command::new(program);
+    command
+        .args(arguments)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped());
+    // SIGTERM is blocked in the child until its handler exists (`host_stop::install` unblocks it): a
+    // stop request that arrives in the first milliseconds waits instead of killing the process.
+    // SAFETY: the hook runs between fork and exec and only calls async-signal-safe functions.
+    unsafe {
+        command.pre_exec(|| {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGTERM);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+            Ok(())
+        });
+    }
+    command
+        .spawn()
+        .map_err(|error| Failure::io("starting the machine", &error))
+}
+
+/// `prepared` -> `installing` (or a manual `installing` again), only after the child has started.
+fn begin_attempt(layout: &BundleLayout, state: &mut InstallState) -> Result<(), Failure> {
+    state
+        .begin_attempt(unix_now())
+        .map_err(|error| state_failure(&error))?;
+    state
+        .write(&layout.install_state())
+        .map_err(|error| state_failure(&error))?;
+    emit_phase("installing", 0, state.attempt, 0, &[]);
+    Ok(())
+}
+
+/// Waits for the child, forwarding the stop request, and returns its status and its whole stdout.
+fn wait(child: &mut Child, stop: &Arc<AtomicBool>) -> (std::process::ExitStatus, Vec<u8>) {
+    let mut stdout = child.stdout.take().expect("the child's stdout is piped");
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout.read_to_end(&mut bytes);
+        bytes
+    });
+    let mut forwarded = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(_) => {
+                let _ = child.kill();
+                break child
+                    .wait()
+                    .expect("a child that was killed can be waited for");
+            }
+        }
+        if stop.load(Ordering::Acquire) && !forwarded {
+            forwarded = true;
+            // SAFETY: signals a process this one started and has not yet waited for.
+            unsafe {
+                libc::kill(child.id() as i32, libc::SIGTERM);
+            }
+        }
+        std::thread::sleep(CHILD_POLL);
+    };
+    let bytes = reader.join().unwrap_or_default();
+    (status, bytes)
+}
+
+/// The report of `boot-firmware`: the last line of its stdout that is a JSON object.
+fn parse_report(stdout: &[u8]) -> Option<Value> {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .rev()
+        .filter(|line| !line.trim().is_empty())
+        .find_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(Value::is_object)
+}
+
+/// How the run of the machine ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Outcome {
+    GuestShutdown,
+    Sigterm,
+    BudgetExhausted,
+    ResetLimitExhausted,
+    /// The machine stopped for another reason, or the child left no report.
+    RunnerError {
+        report: bool,
+    },
+}
+
+impl Outcome {
+    fn classify(report: Option<&Value>, _status: std::process::ExitStatus) -> Self {
+        let Some(report) = report else {
+            return Self::RunnerError { report: false };
+        };
+        // With `--reset-restarts` the report is the last boot's, nested under `terminal_boot`.
+        let boot = if report["terminal_boot"].is_object() {
+            &report["terminal_boot"]
+        } else {
+            report
+        };
+        if boot["host_stop"] == true || report["host_stop"] == true {
+            Self::Sigterm
+        } else if report["status"] == "reset_limit_exhausted" {
+            Self::ResetLimitExhausted
+        } else if boot["exit"] == "budget_exhausted" {
+            Self::BudgetExhausted
+        } else if report["status"] == "completed"
+            && boot["exit"] == "stopped"
+            && boot["stop_reason"] == "Shutdown"
+        {
+            Self::GuestShutdown
+        } else {
+            Self::RunnerError { report: true }
+        }
+    }
+
+    /// The name in the `outcome` member of the result (CLI.md 9.3).
+    fn name(self) -> &'static str {
+        match self {
+            Self::GuestShutdown => "guest_shutdown",
+            Self::Sigterm => "sigterm",
+            Self::BudgetExhausted => "budget_exhausted",
+            Self::ResetLimitExhausted => "reset_limit_exhausted",
+            Self::RunnerError { .. } => "runner_error",
+        }
+    }
+
+    /// The `failure.code` of an automatic installation that ended so.
+    fn failure_code(self) -> FailureCode {
+        match self {
+            Self::Sigterm => FailureCode::HostStop,
+            Self::BudgetExhausted => FailureCode::BudgetExhausted,
+            Self::ResetLimitExhausted => FailureCode::ResetLimitExhausted,
+            Self::RunnerError { report: true } | Self::GuestShutdown => {
+                FailureCode::StopNotShutdown
+            }
+            Self::RunnerError { report: false } => FailureCode::RunnerExited,
+        }
+    }
+}
+
+/// Records the end of the run in the state and prints the result.
+fn finish_run(
+    request: &Request,
+    layout: &BundleLayout,
+    state: Option<InstallState>,
+    outcome: Outcome,
+    restarts: u64,
+    report: Option<&Value>,
+) -> Result<ExitCode, Failure> {
+    let _ = report;
+    let mut phase_name = "none";
+    let mut failure: Option<(&'static str, String)> = None;
+    if let Some(mut state) = state {
+        for _ in 0..restarts.min(u64::from(MAX_RESET_RESTARTS)) {
+            if state.record_restart(unix_now()).is_err() {
+                break;
+            }
+        }
+        match state.mode {
+            InstallMode::Unattended => {
+                match settle_unattended(request, layout, &mut state, outcome) {
+                    Settled::Completed => phase_name = "completed",
+                    Settled::Failed(code, message) => {
+                        phase_name = "failed";
+                        failure = Some((code, message));
+                    }
+                    Settled::Unrecorded(message) => {
+                        // Nothing new reached the disk: the file still says `installing`.
+                        phase_name = "installing";
+                        failure = Some(("io_error", message));
+                    }
+                }
+            }
+            InstallMode::Manual => {
+                // The phase stays `installing`: the user may continue (or finish).
+                phase_name = "installing";
+                state
+                    .write(&layout.install_state())
+                    .map_err(|error| state_failure(&error))?;
+            }
+        }
+        emit_phase(phase_name, 0, state.attempt, state.restarts, &[]);
+        sync_dir(&layout.install_dir());
+    }
+    let (result, code) = result_line(outcome, failure, phase_name, restarts);
+    emit(result);
+    Ok(ExitCode::from(code))
+}
+
+/// The `result` line of a `run` that started the machine and its exit code: 0 for a guest `Shutdown`
+/// (and a completed automatic installation), 5 for a stop by the host, 1 for the rest.
+fn result_line(
+    outcome: Outcome,
+    failure: Option<(&'static str, String)>,
+    phase_name: &str,
+    restarts: u64,
+) -> (Value, u8) {
+    let (ok, code, error) = match (outcome, failure) {
+        (Outcome::Sigterm, _) => (
+            false,
+            EXIT_STOPPED,
+            Some(("host_stop", "stopped by the host".to_owned())),
+        ),
+        (_, Some((code, message))) => (false, EXIT_FAILED, Some((code, message))),
+        (Outcome::GuestShutdown, None) => (true, 0, None),
+        (other, None) => (
+            false,
+            EXIT_FAILED,
+            Some(match other {
+                Outcome::BudgetExhausted => (
+                    "budget_exhausted",
+                    "the instruction budget ended before the guest shut down".to_owned(),
+                ),
+                Outcome::ResetLimitExhausted => (
+                    "reset_limit_exhausted",
+                    "the guest reset more often than allowed".to_owned(),
+                ),
+                Outcome::RunnerError { report: true } => (
+                    "stop_not_shutdown",
+                    "the machine stopped for a reason other than a shutdown".to_owned(),
+                ),
+                _ => (
+                    "io_error",
+                    "the machine process ended without a report".to_owned(),
+                ),
+            }),
+        ),
+    };
+    let mut result = json!({
+        "event": "result", "ok": ok, "exit_code": code, "phase": phase_name,
+        "outcome": outcome.name(), "restarts": restarts,
+    });
+    if let Some((code_name, message)) = error {
+        result["error"] = json!({"code": code_name, "message": message});
+    }
+    (result, code)
+}
+
+enum Settled {
+    Completed,
+    Failed(&'static str, String),
+    /// The guest's evidence is good but the new state could not be written (`io_error`).
+    Unrecorded(String),
+}
+
+/// The automatic installation after the run: `completed` on the evidence of the guest, else `failed`
+/// with the code of the reason (`od_install::markers::completion` decides about the markers).
+fn settle_unattended(
+    request: &Request,
+    layout: &BundleLayout,
+    state: &mut InstallState,
+    outcome: Outcome,
+) -> Settled {
+    let now = unix_now();
+    let mut verdict_failure = None;
+    if outcome == Outcome::GuestShutdown {
+        match completion_of(request, layout, state) {
+            Completion::Completed(evidence) => {
+                let source = CompletionSource::from(evidence);
+                let recorded = state
+                    .complete(source, now)
+                    .map_err(|error| error.to_string())
+                    .and_then(|()| {
+                        state
+                            .write(&layout.install_state())
+                            .map_err(|error| error.to_string())
+                    });
+                return match recorded {
+                    Ok(()) => Settled::Completed,
+                    Err(error) => {
+                        diag(format_args!(
+                            "the completed installation could not be recorded: {error}"
+                        ));
+                        Settled::Unrecorded(
+                            "the completed installation could not be recorded".to_owned(),
+                        )
+                    }
+                };
+            }
+            Completion::NotYet => {
+                verdict_failure =
+                    Some("the guest shut down without the completion markers".to_owned());
+            }
+            Completion::Rejected(_) => {
+                verdict_failure = Some("the guest's completion markers are wrong".to_owned());
+            }
+        }
+    }
+    let (code, message) = match verdict_failure {
+        Some(message) => (FailureCode::MarkerInvalid, message),
+        None => (outcome.failure_code(), failure_message(outcome).to_owned()),
+    };
+    let record = StateFailure::new(code, &message);
+    match state.fail(record, now) {
+        Ok(()) => {
+            if let Err(error) = state.write(&layout.install_state()) {
+                diag(format_args!(
+                    "the failed state could not be written: {error}"
+                ));
+            }
+        }
+        Err(error) => diag(format_args!(
+            "the failed state could not be recorded: {error}"
+        )),
+    }
+    Settled::Failed(code.as_str(), message)
+}
+
+fn failure_message(outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::Sigterm => "stopped by the host",
+        Outcome::BudgetExhausted => "the instruction budget ended before the guest shut down",
+        Outcome::ResetLimitExhausted => "the guest reset more often than allowed",
+        Outcome::RunnerError { report: true } | Outcome::GuestShutdown => {
+            "the machine stopped for a reason other than a shutdown"
+        }
+        Outcome::RunnerError { report: false } => "the machine process ended without a report",
+    }
+}
+
+fn completion_of(request: &Request, layout: &BundleLayout, state: &InstallState) -> Completion {
+    let Some(nonce) = state.nonce.as_ref() else {
+        return Completion::NotYet;
+    };
+    let payload = payload_image_verdict(&layout.install_payload(), nonce, None).ok();
+    if request.completion_source_com1 {
+        let transcript = fs::read(layout.com1_log()).unwrap_or_default();
+        let com1: Verdict = com1_verdict(&transcript, nonce, None);
+        completion(None, Some(&com1), true)
+    } else {
+        completion(payload.as_ref(), None, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+
+    fn status() -> std::process::ExitStatus {
+        std::process::ExitStatus::from_raw(0)
+    }
+
+    #[test]
+    fn the_report_decides_the_outcome() {
+        let outcome = |report: Value| Outcome::classify(Some(&report), status());
+        assert_eq!(
+            outcome(json!({"exit": "stopped", "stop_reason": "Shutdown", "status": "completed"})),
+            Outcome::GuestShutdown
+        );
+        assert_eq!(
+            outcome(
+                json!({"exit": "stopped", "stop_reason": "Shutdown", "status": "completed", "host_stop": true})
+            ),
+            Outcome::Sigterm
+        );
+        assert_eq!(
+            outcome(
+                json!({"exit": "stopped", "stop_reason": "Reset", "status": "reset_limit_exhausted"})
+            ),
+            Outcome::ResetLimitExhausted
+        );
+        assert_eq!(
+            outcome(json!({"exit": "budget_exhausted", "status": "error"})),
+            Outcome::BudgetExhausted
+        );
+        assert_eq!(
+            outcome(json!({"exit": "fault", "status": "error"})),
+            Outcome::RunnerError { report: true }
+        );
+        // The report of a run with `--reset-restarts` is the last boot's, nested; an early host stop
+        // whose frame could not be dumped still is a host stop.
+        assert_eq!(
+            outcome(
+                json!({"status": "run_error", "exit": "run_error", "terminal_boot": {"host_stop": true, "exit": "stopped"}})
+            ),
+            Outcome::Sigterm
+        );
+        assert_eq!(
+            outcome(
+                json!({"status": "completed", "terminal_boot": {"exit": "stopped", "stop_reason": "Shutdown"}})
+            ),
+            Outcome::GuestShutdown
+        );
+        assert_eq!(
+            Outcome::classify(None, status()),
+            Outcome::RunnerError { report: false }
+        );
+    }
+
+    fn iso() -> od_install::state::IsoIdentity {
+        od_install::state::IsoIdentity {
+            sha256: "cd".repeat(32),
+            size_bytes: 1 << 30,
+        }
+    }
+
+    fn manual_state() -> InstallState {
+        InstallState::prepared_manual(iso(), 1_000).unwrap()
+    }
+
+    fn unattended_state() -> InstallState {
+        let nonce = od_install::Nonce::generate().unwrap();
+        let edition = od_install::state::Edition {
+            index: 2,
+            name: "Windows 11 Pro".to_owned(),
+        };
+        InstallState::prepared(nonce, iso(), edition, 1_000).unwrap()
+    }
+
+    fn look(pristine: Option<bool>) -> TargetLook {
+        TargetLook {
+            pristine,
+            cause: pristine.is_none().then(|| "no such file".to_owned()),
+        }
+    }
+
+    fn refusal(route: Result<Route, Failure>) -> Failure {
+        match route {
+            Err(failure) => failure,
+            Ok(_) => panic!("expected a refusal"),
+        }
+    }
+
+    #[test]
+    fn the_route_is_the_start_decision_of_the_crate() {
+        // No state: the installed system whatever the target is, except one that cannot be looked at.
+        for pristine in [Some(true), Some(false)] {
+            assert!(matches!(
+                route_from(None, &look(pristine)),
+                Ok(Route::Installed {
+                    clean_install: false
+                })
+            ));
+        }
+        let failure = refusal(route_from(None, &look(None)));
+        assert_eq!((failure.code, failure.exit), ("io_error", EXIT_FAILED));
+        // `prepared` installs on a pristine target, any mode.
+        for state in [manual_state(), unattended_state()] {
+            assert!(matches!(
+                route_from(Some(state.clone()), &look(Some(true))),
+                Ok(Route::Install { resume: false, .. })
+            ));
+            // A target that is not pristine any more: `install_not_prepared`, phase 2 in the error.
+            let failure = refusal(route_from(Some(state.clone()), &look(Some(false))));
+            assert_eq!(failure.code, "install_not_prepared");
+            assert_eq!(failure.phase, Some("prepared"));
+            assert_eq!(failure.extra, vec![("phase", json!(2))]);
+            // One that cannot be looked at: `io_error`.
+            let failure = refusal(route_from(Some(state), &look(None)));
+            assert_eq!(failure.code, "io_error");
+        }
+        // A manual `installing` resumes whatever the target says.
+        let mut manual_installing = manual_state();
+        manual_installing.begin_attempt(2).unwrap();
+        for pristine in [Some(true), Some(false), None] {
+            assert!(matches!(
+                route_from(Some(manual_installing.clone()), &look(pristine)),
+                Ok(Route::Install { resume: true, .. })
+            ));
+        }
+        // An unattended `installing` and a `failed` need a new preparation (phase 3 and 5).
+        let mut unattended_installing = unattended_state();
+        unattended_installing.begin_attempt(2).unwrap();
+        let failure = refusal(route_from(
+            Some(unattended_installing.clone()),
+            &look(Some(true)),
+        ));
+        assert_eq!(failure.extra, vec![("phase", json!(3))]);
+        assert_eq!(failure.phase, Some("installing"));
+        let mut failed = unattended_installing;
+        failed
+            .fail(StateFailure::new(FailureCode::HostStop, "stopped"), 3)
+            .unwrap();
+        let failure = refusal(route_from(Some(failed), &look(None)));
+        assert_eq!(failure.extra, vec![("phase", json!(5))]);
+        assert_eq!(failure.phase, Some("failed"));
+        // `completed` runs the installed system and cleans `install/`, even if the target is unreadable.
+        let mut completed = manual_installing;
+        completed.complete_by_user(3).unwrap();
+        assert!(matches!(
+            route_from(Some(completed), &look(None)),
+            Ok(Route::Installed {
+                clean_install: true
+            })
+        ));
+    }
+
+    #[test]
+    fn the_result_line_has_the_outcome_the_code_and_the_error_of_each_end() {
+        let line = |outcome, failure: Option<(&'static str, &str)>, phase| {
+            let failure = failure.map(|(code, message)| (code, message.to_owned()));
+            result_line(outcome, failure, phase, 2)
+        };
+        let (result, code) = line(Outcome::GuestShutdown, None, "none");
+        assert_eq!(code, 0);
+        assert_eq!(
+            result,
+            json!({"event": "result", "ok": true, "exit_code": 0, "phase": "none",
+                   "outcome": "guest_shutdown", "restarts": 2})
+        );
+        let (result, code) = line(Outcome::Sigterm, None, "installing");
+        assert_eq!(
+            (code, result["error"]["code"].clone()),
+            (5, json!("host_stop"))
+        );
+        assert_eq!(
+            (result["ok"].clone(), result["outcome"].clone()),
+            (json!(false), json!("sigterm"))
+        );
+        for (outcome, name, text) in [
+            (
+                Outcome::BudgetExhausted,
+                "budget_exhausted",
+                "budget_exhausted",
+            ),
+            (
+                Outcome::ResetLimitExhausted,
+                "reset_limit_exhausted",
+                "reset_limit_exhausted",
+            ),
+            (
+                Outcome::RunnerError { report: true },
+                "stop_not_shutdown",
+                "runner_error",
+            ),
+            // A machine process without a report: `io_error` in a manual run (no state to say more).
+            (
+                Outcome::RunnerError { report: false },
+                "io_error",
+                "runner_error",
+            ),
+        ] {
+            let (result, code) = line(outcome, None, "installing");
+            assert_eq!(code, 1, "{name}");
+            assert_eq!(result["error"]["code"], name);
+            assert_eq!(result["outcome"], text);
+            assert_eq!(result["phase"], "installing");
+        }
+        // The failure the state recorded wins over the outcome's own text, with code 1.
+        let (result, code) = line(
+            Outcome::GuestShutdown,
+            Some(("marker_invalid", "the guest's completion markers are wrong")),
+            "failed",
+        );
+        assert_eq!(
+            (code, result["error"]["code"].clone()),
+            (1, json!("marker_invalid"))
+        );
+        assert_eq!(result["outcome"], "guest_shutdown");
+        // A stop request before the machine started carries the same members.
+        let early = host_stop_failure("prepared");
+        assert_eq!(
+            (early.code, early.exit, early.phase),
+            ("host_stop", EXIT_STOPPED, Some("prepared"))
+        );
+        assert_eq!(
+            early.result_extra,
+            vec![("outcome", json!("sigterm")), ("restarts", json!(0))]
+        );
+    }
+
+    #[test]
+    fn the_last_json_object_of_the_output_is_the_report() {
+        assert!(parse_report(b"").is_none());
+        assert!(parse_report(b"not json\n").is_none());
+        assert_eq!(parse_report(b"{\"a\":1}\n{\"b\":2}\n").unwrap()["b"], 2);
+        assert!(parse_report(b"[1]\n").is_none());
+    }
+}

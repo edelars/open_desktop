@@ -29,7 +29,6 @@ fn flag(case: &Value, name: &str) -> bool {
 fn options(case: &Value) -> LaunchOptions {
     let mut options = LaunchOptions::new(case["options"]["budget"].as_u64().unwrap());
     options.reset_restarts = Some(case["options"]["reset_restarts"].as_u64().unwrap() as u32);
-    options.parallel = flag(case, "parallel");
     options.turbo_compat32 = flag(case, "turbo_compat32");
     options.target_write_cache = flag(case, "write_cache");
     // `launch_install` keeps 64 frames when it keeps the TPM state, else 16.
@@ -46,6 +45,43 @@ fn argv(case: &Value) -> Vec<String> {
         .iter()
         .map(|a| a.as_str().unwrap().to_owned())
         .collect()
+}
+
+/// The reference argv is the Python pipeline's, which runs interleaved unless
+/// asked; the product plan always runs in the parallel loop (one flag, from
+/// [`od_install::plan::execution_mode`]). The plan has exactly one
+/// `--parallel` and the rest equals the reference without it. The plan also
+/// decides the flags of a machine a person uses ([`od_install::plan::idle_pacing`]:
+/// `--idle-pacing realtime`; the installed system always has `--xhci`): where
+/// the reference lacks them they are not compared.
+fn same_argv(plan: &[String], case: &Value, name: &str) {
+    assert_eq!(
+        plan.iter().filter(|a| *a == "--parallel").count(),
+        1,
+        "{name}"
+    );
+    let reference = argv(case);
+    if reference.iter().any(|a| a == "--parallel") {
+        // Where the reference has it, it stands in the same place.
+        assert_eq!(plan, reference, "{name}");
+    } else {
+        let mut stripped: Vec<String> = Vec::new();
+        let mut iter = plan.iter().peekable();
+        while let Some(argument) = iter.next() {
+            let product_only = |flag: &str| {
+                argument == flag && !reference.iter().any(|reference| reference == flag)
+            };
+            if argument == "--parallel" || product_only("--xhci") {
+                continue;
+            }
+            if product_only("--idle-pacing") {
+                iter.next();
+                continue;
+            }
+            stripped.push(argument.clone());
+        }
+        assert_eq!(stripped, reference, "{name}");
+    }
 }
 
 #[test]
@@ -69,7 +105,7 @@ fn install_argv_equals_the_python_argv() {
             firmware: Path::new("/R/firmware"),
         };
         let plan = plan_install(tools, &paths, &files, &options(case)).unwrap();
-        assert_eq!(plan.argv, argv(case), "{name}");
+        same_argv(&plan.argv, case, name);
         assert_eq!(plan.topology, Topology::Install);
         assert_eq!(plan.topology.status(), TopologyStatus::Pipeline);
         let roles: Vec<(DiskRole, bool)> =
@@ -104,7 +140,7 @@ fn installed_argv_equals_the_python_boot_argv() {
             firmware: Path::new("/R/rom"),
         };
         let plan = plan_installed(tools, &paths, &files, &options(case)).unwrap();
-        assert_eq!(plan.argv, argv(case), "{name}");
+        same_argv(&plan.argv, case, name);
         assert_eq!(plan.topology, Topology::Installed);
         let roles: Vec<DiskRole> = plan.disks.iter().map(|d| d.role).collect();
         assert_eq!(roles, [DiskRole::Payload, DiskRole::Target]);
@@ -217,12 +253,6 @@ fn invalid_launches_are_refused() {
         ),
         Err(PlanError::PathHasComma(_))
     ));
-    let mut o = LaunchOptions::new(1);
-    o.parallel = true;
-    assert_eq!(
-        plan_installed(tools, &layout.boot_paths(None), &files, &o).err(),
-        Some(PlanError::OptionNotForInstalled("--parallel"))
-    );
     let mut o = LaunchOptions::new(1);
     o.target_write_cache = true;
     assert_eq!(
@@ -374,25 +404,35 @@ fn the_restart_limit_defaults_to_and_is_capped_at_32() {
 }
 
 #[test]
-fn a_launch_without_a_budget_is_refused_until_the_runner_can_take_one() {
-    // `tools/runner` requires `--budget <number>`; no flag means "no limit".
+fn a_launch_without_a_budget_gives_budget_unlimited() {
+    // `boot-firmware --budget <steps>|unlimited`: `None` is the runner's own word.
     let layout = BundleLayout::new("/V/Win.odvm");
     let files = RunFiles::in_bundle(&layout);
     let unlimited = LaunchOptions::unlimited();
     assert_eq!(unlimited.budget, None);
-    assert_eq!(
-        plan_install(tools(), &layout.install_paths(), &files, &unlimited).err(),
-        Some(PlanError::UnlimitedBudgetUnsupported)
-    );
-    assert_eq!(
-        plan_installed(tools(), &layout.product_boot_paths(), &files, &unlimited).err(),
-        Some(PlanError::UnlimitedBudgetUnsupported)
-    );
-    assert!(
-        PlanError::UnlimitedBudgetUnsupported
-            .to_string()
-            .contains("unsupported until the runner")
-    );
+    let installed = |budget: Option<u64>| {
+        let mut o = LaunchOptions::new(7);
+        o.budget = budget;
+        o.reset_restarts = None;
+        plan_installed(tools(), &layout.product_boot_paths(), &files, &o).unwrap()
+    };
+    let install = |options: &LaunchOptions| {
+        plan_install(tools(), &layout.install_paths(), &files, options).unwrap()
+    };
+    for (unlimited_plan, numbered_plan) in [
+        (install(&unlimited), install(&LaunchOptions::new(7))),
+        (installed(None), installed(Some(7))),
+    ] {
+        assert_eq!(
+            value_of(&unlimited_plan.argv, "--budget"),
+            Some("unlimited")
+        );
+        // Only the budget's value differs.
+        let mut same = numbered_plan.argv.clone();
+        let at = same.iter().position(|a| a == "--budget").unwrap();
+        same[at + 1] = "unlimited".to_owned();
+        assert_eq!(unlimited_plan.argv, same);
+    }
     // A number is still refused at zero, and passed as it is otherwise.
     assert_eq!(
         plan_install(
@@ -455,15 +495,40 @@ fn every_path_in_the_argv_is_absolute() {
 }
 
 #[test]
-fn parallel_and_the_write_cache_are_for_the_installation_only() {
+fn the_write_cache_is_for_the_installation_only_and_every_plan_runs_in_the_parallel_loop() {
     let layout = BundleLayout::new("/V/Win.odvm");
     let files = RunFiles::in_bundle(&layout);
-    let mut options = LaunchOptions::new(1);
-    options.parallel = true;
+    let options = LaunchOptions::new(1);
     let install = plan_install(tools(), &layout.install_paths(), &files, &options).unwrap();
-    assert!(install.argv.iter().any(|arg| arg == "--parallel"));
     assert_eq!(
-        plan_installed(tools(), &layout.product_boot_paths(), &files, &options).err(),
-        Some(PlanError::OptionNotForInstalled("--parallel"))
+        install
+            .argv
+            .iter()
+            .filter(|arg| *arg == "--parallel")
+            .count(),
+        1
+    );
+    let mut installed_options = options.clone();
+    installed_options.reset_restarts = None;
+    let installed = plan_installed(
+        tools(),
+        &layout.product_boot_paths(),
+        &files,
+        &installed_options,
+    )
+    .unwrap();
+    assert_eq!(
+        installed
+            .argv
+            .iter()
+            .filter(|arg| *arg == "--parallel")
+            .count(),
+        1
+    );
+    let mut cached = options.clone();
+    cached.target_write_cache = true;
+    assert_eq!(
+        plan_installed(tools(), &layout.product_boot_paths(), &files, &cached).err(),
+        Some(PlanError::OptionNotForInstalled("--disk-write-cache"))
     );
 }

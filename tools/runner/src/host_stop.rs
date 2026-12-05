@@ -56,13 +56,66 @@ pub fn install() -> Result<Arc<AtomicBool>, String> {
     if previous == sys::SIG_ERR {
         return Err("signal(SIGTERM) failed".to_string());
     }
+    unblock_sigterm();
     Ok(flag)
+}
+
+/// A parent that starts this process with SIGTERM blocked (`windows-install run` does, so that a
+/// stop request sent before the handler exists waits instead of killing the child) gets the signal
+/// delivered to the new handler from here on. Harmless when it was not blocked.
+#[cfg(unix)]
+fn unblock_sigterm() {
+    // SAFETY: builds a signal set holding SIGTERM and removes it from this thread's mask.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+    }
 }
 
 #[cfg(not(unix))]
 pub fn install() -> Result<Arc<AtomicBool>, String> {
     Err("--stop-on-sigterm needs a Unix host".to_string())
 }
+
+static PARENT_EXIT: AtomicBool = AtomicBool::new(false);
+
+/// Whether the stop was asked for by the death of the parent process ([`watch_parent`]).
+pub fn parent_exited() -> bool {
+    PARENT_EXIT.load(Ordering::Acquire)
+}
+
+/// `--stop-on-parent-exit`: a thread notices when the process that started the runner is gone
+/// (`getppid()` changes: the child is adopted by `launchd`) and raises the same flag SIGTERM
+/// raises, so the stop is the one SIGTERM makes. A runner that outlives its VMHost would otherwise
+/// run on with an unlimited budget and hold the disk lock for ever. Polling, not `kqueue`: the
+/// thread costs nothing on the hot path and 50 ms of delay does not matter. Needs the flag
+/// ([`install`]) first. A parent that is already gone raises it at once.
+#[cfg(unix)]
+pub fn watch_parent(flag: Arc<AtomicBool>, period: std::time::Duration) {
+    // SAFETY: `getppid` has no preconditions.
+    let original = unsafe { libc::getppid() };
+    if original == 1 {
+        PARENT_EXIT.store(true, Ordering::Release);
+        flag.store(true, Ordering::Release);
+        return;
+    }
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(period);
+            // SAFETY: `getppid` has no preconditions.
+            if unsafe { libc::getppid() } != original {
+                PARENT_EXIT.store(true, Ordering::Release);
+                flag.store(true, Ordering::Release);
+                return;
+            }
+        }
+    });
+}
+
+#[cfg(not(unix))]
+pub fn watch_parent(_flag: Arc<AtomicBool>, _period: std::time::Duration) {}
 
 /// The flag is process-global, so the tests that raise or read it take this lock and clear it.
 #[cfg(test)]

@@ -61,6 +61,20 @@ impl Password {
         }
     }
 
+    /// The bytes exactly as they are, with no line break dropped: what VMHost
+    /// passes through a pipe up to EOF. The rules are those of [`Password::new`]
+    /// (a line break is part of the value and is refused), and the buffer is
+    /// wiped when it is refused.
+    pub fn from_exact_bytes(bytes: Vec<u8>) -> Result<Self, PasswordError> {
+        match String::from_utf8(bytes) {
+            Ok(text) => Self::new(text),
+            Err(error) => {
+                wipe(&mut error.into_bytes());
+                Err(PasswordError::NotUtf8)
+            }
+        }
+    }
+
     /// The contents of a password file: UTF-8 with at most one trailing line
     /// break (`\n` or `\r\n`), which is removed.
     pub fn from_file_bytes(mut bytes: Vec<u8>) -> Result<Self, PasswordError> {
@@ -69,13 +83,7 @@ impl Password {
         } else if bytes.ends_with(b"\n") {
             bytes.truncate(bytes.len() - 1);
         }
-        match String::from_utf8(bytes) {
-            Ok(text) => Self::new(text),
-            Err(error) => {
-                wipe(&mut error.into_bytes());
-                Err(PasswordError::NotUtf8)
-            }
-        }
+        Self::from_exact_bytes(bytes)
     }
 
     /// Length in characters, for sizing the answer file's buffer in advance.
@@ -125,8 +133,10 @@ fn is_xml10_char(ch: char) -> bool {
         | '\u{10000}'..='\u{10FFFF}')
 }
 
-/// Overwrites `bytes` with zeros in a way the optimizer may not drop.
-pub(crate) fn wipe(bytes: &mut [u8]) {
+/// Overwrites `bytes` with zeros in a way the optimizer may not drop. Public so
+/// that the callers that hold password bytes before they reach [`Password`]
+/// (a buffer read from a pipe) wipe them the same way.
+pub fn wipe(bytes: &mut [u8]) {
     for byte in bytes.iter_mut() {
         *byte = 0;
     }
@@ -165,6 +175,43 @@ mod tests {
         assert_eq!(
             Password::new("a\u{FFFF}".to_owned()).err(),
             Some(PasswordError::NotXmlText)
+        );
+    }
+
+    #[test]
+    fn exact_bytes_keep_a_line_break_as_part_of_the_value_and_obey_the_same_rules() {
+        // What a pipe carries is not trimmed: a trailing line break is refused,
+        // where a password file's is dropped.
+        assert!(Password::from_exact_bytes(b"secret".to_vec()).is_ok());
+        for bad in [&b"secret\n"[..], b"secret\r\n", b"a\rb", b"a\0b"] {
+            assert_eq!(
+                Password::from_exact_bytes(bad.to_vec()).err(),
+                Some(PasswordError::NotSingleLine),
+                "{bad:?}"
+            );
+        }
+        assert!(Password::from_file_bytes(b"secret\n".to_vec()).is_ok());
+        assert_eq!(
+            Password::from_exact_bytes(Vec::new()).err(),
+            Some(PasswordError::Empty)
+        );
+        assert_eq!(
+            Password::from_exact_bytes(vec![0xff, 0xfe]).err(),
+            Some(PasswordError::NotUtf8)
+        );
+        assert_eq!(
+            Password::from_exact_bytes(b"\x01".to_vec()).err(),
+            Some(PasswordError::ControlCharacter)
+        );
+        assert_eq!(
+            Password::from_exact_bytes("a".repeat(128).into_bytes()).err(),
+            Some(PasswordError::TooLong)
+        );
+        assert_eq!(
+            Password::from_exact_bytes("\u{1F600}".as_bytes().to_vec())
+                .unwrap()
+                .expose(),
+            "\u{1F600}"
         );
     }
 

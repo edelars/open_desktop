@@ -217,21 +217,21 @@ impl RunFiles {
 /// Knobs of a launch. [`LaunchOptions::new`] gives the defaults of the pipeline.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LaunchOptions {
-    /// Instruction budget of one boot (`--budget`); `None` is no limit. The
-    /// runner has no way to say that yet (it requires a number), so a plan
-    /// with `None` is refused ([`PlanError::UnlimitedBudgetUnsupported`]) until
-    /// the runner learns one; the argv is settled in slice 4.
+    /// Instruction budget of one boot (`--budget`); `None` is no limit and
+    /// gives `--budget unlimited` (the runner's own spelling: the report then
+    /// says `"budget": "unlimited"`). `Some(0)` is refused.
     pub budget: Option<u64>,
     /// `--reset-restarts`: how many guest resets one run survives. **For the
     /// installation modes** (it ends the run of a guest that resets forever;
     /// at most [`MAX_RESET_RESTARTS`]; required there, [`PlanError::RestartLimitRequired`]).
     /// An installed system's guest restarts as often as it likes: for it use
-    /// `None`, and no flag is passed. (What the runner does with no flag is the
-    /// runner author's to settle; the contract is: no limit.)
+    /// `None`, and **no flag is passed** (the contract is: no limit).
+    /// `od-runner windows-install run` translates the missing flag itself: for
+    /// an installed system it appends `--reset-restarts unlimited` (the word
+    /// `boot-firmware` accepts for a run without a limit). The plan stays `None`
+    /// and never writes that word.
     pub reset_restarts: Option<u32>,
     pub ram_mib: u32,
-    /// The experimental parallel two-vCPU loop (installation only).
-    pub parallel: bool,
     /// The bounded native Compat32 diagnostic with statistics.
     pub turbo_compat32: bool,
     /// The experimental NVMe write cache on the target (installation only).
@@ -239,11 +239,10 @@ pub struct LaunchOptions {
     /// `--framebuffer-max-files`.
     pub framebuffer_max_files: u32,
     /// `--xhci`: the USB controller with a keyboard and an absolute pointer.
-    /// A manual installation always has it (the plan sets it itself); an
-    /// installed system of a manual machine needs it too. Not for `--parallel`
-    /// ([`PlanError::XhciWithParallel`]). **Runner state:** `boot-firmware`
-    /// accepts `--xhci` today only with the diagnostic key schedule; running a
-    /// unified loop with it needs slice I-1 of the input plan.
+    /// A manual installation and an installed system always have it (the plan
+    /// sets it itself, with or without channel descriptors); the automatic
+    /// installation must not ([`PlanError::UnattendedHasNoInput`]). It runs in the parallel loop like every
+    /// other launch ([`execution_mode`]).
     pub xhci: bool,
     /// `--input-fd N`: the inherited read end of the input channel
     /// (`protocols/control/EXECUTOR_CHANNELS_V1.md`); needs `xhci`. **Contract,
@@ -261,7 +260,6 @@ impl LaunchOptions {
             budget: Some(budget),
             reset_restarts: Some(DEFAULT_RESET_RESTARTS),
             ram_mib: DEFAULT_RAM_MIB,
-            parallel: false,
             turbo_compat32: false,
             target_write_cache: false,
             framebuffer_max_files: DEFAULT_FRAMEBUFFER_MAX_FILES,
@@ -292,11 +290,9 @@ pub struct Tools<'a> {
 #[derive(Debug, Eq, PartialEq)]
 pub enum PlanError {
     ZeroBudget,
-    /// `budget: None`: the runner's `--budget` needs a number.
-    UnlimitedBudgetUnsupported,
     ZeroRam,
     TooManyRestarts,
-    /// `--parallel` or the target write cache on a launch of an installed system.
+    /// The target write cache on a launch of an installed system.
     OptionNotForInstalled(&'static str),
     /// A disk path with a comma cannot be given to `--disk`.
     PathHasComma(PathBuf),
@@ -305,8 +301,6 @@ pub enum PlanError {
     RelativePath(PathBuf),
     /// An installed launch always exports the TPM state again, so it needs a path.
     MissingTpmStateOut,
-    /// `--parallel` with `--xhci`: the parallel loop does not support xHCI.
-    XhciWithParallel,
     /// The automatic installation through VMHost gets no xHCI and no input
     /// channel (it keeps the parallel two-vCPU loop, which is several times
     /// faster; nobody types into it): `xhci`, `input_fd` or `frame_shm_fd` was set.
@@ -323,9 +317,6 @@ impl fmt::Display for PlanError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ZeroBudget => f.write_str("budget must be positive"),
-            Self::UnlimitedBudgetUnsupported => f.write_str(
-                "a launch without an instruction budget is unsupported until the runner has a flag for it",
-            ),
             Self::ZeroRam => f.write_str("memory must be positive"),
             Self::TooManyRestarts => {
                 write!(f, "reset restarts must be at most {MAX_RESET_RESTARTS}")
@@ -350,12 +341,7 @@ impl fmt::Display for PlanError {
             Self::RestartLimitRequired => {
                 f.write_str("an installation needs a restart limit (--reset-restarts)")
             }
-            Self::XhciWithParallel => {
-                f.write_str("--xhci is not supported by the parallel execution mode")
-            }
-            Self::ChannelWithoutXhci => {
-                f.write_str("--input-fd and --frame-shm-fd need --xhci")
-            }
+            Self::ChannelWithoutXhci => f.write_str("--input-fd and --frame-shm-fd need --xhci"),
             Self::BadChannelFd(fd) => write!(
                 f,
                 "channel descriptor {fd} is a standard stream or used twice"
@@ -376,9 +362,8 @@ pub struct LaunchPlan {
 }
 
 /// The automatic (`unattended`) installation: [media (read-only), target,
-/// payload], a fresh TPM. **No xHCI and no input channel**, so `--parallel`
-/// stays possible; `options.xhci`, `input_fd` and `frame_shm_fd` must be
-/// unset ([`PlanError::UnattendedHasNoInput`]) and a restart limit is required.
+/// payload], a fresh TPM. **No xHCI and no input channel** (nobody types into
+/// it); `options.xhci`, `input_fd` and `frame_shm_fd` must be unset ([`PlanError::UnattendedHasNoInput`]) and a restart limit is required.
 pub fn plan_install(
     tools: Tools<'_>,
     paths: &InstallPaths,
@@ -406,10 +391,15 @@ pub fn plan_install(
             read_only,
         })
         .collect();
-    let mut argv = common_argv(tools, files, options, &disks, &paths.nvram_in, None)?;
-    if options.parallel {
-        argv.push("--parallel".to_owned());
-    }
+    let mut argv = common_argv(
+        tools,
+        Topology::Install,
+        files,
+        options,
+        &disks,
+        &paths.nvram_in,
+        None,
+    )?;
     push_turbo(&mut argv, options);
     if options.target_write_cache {
         argv.push("--disk-write-cache".to_owned());
@@ -456,6 +446,7 @@ pub fn plan_manual_install(
     };
     let mut argv = common_argv(
         tools,
+        Topology::ManualInstall,
         files,
         &options,
         &disks,
@@ -486,12 +477,15 @@ pub fn plan_installed(
     files: &RunFiles,
     options: &LaunchOptions,
 ) -> Result<LaunchPlan, PlanError> {
-    if options.parallel {
-        return Err(PlanError::OptionNotForInstalled("--parallel"));
-    }
     if options.target_write_cache {
         return Err(PlanError::OptionNotForInstalled("--disk-write-cache"));
     }
+    // An installed system always has the USB controller (a person uses it), with or without the
+    // channel descriptors: the plan, not the caller, decides (`options.xhci` is ignored).
+    let options = &LaunchOptions {
+        xhci: true,
+        ..options.clone()
+    };
     let mut disks = Vec::new();
     if let Some(payload) = &paths.payload {
         disks.push(PlannedDisk {
@@ -505,8 +499,14 @@ pub fn plan_installed(
         path: paths.target.clone(),
         read_only: false,
     });
+    let topology = if paths.payload.is_some() {
+        Topology::Installed
+    } else {
+        Topology::InstalledTargetOnly
+    };
     let mut argv = common_argv(
         tools,
+        topology,
         files,
         options,
         &disks,
@@ -515,11 +515,7 @@ pub fn plan_installed(
     )?;
     push_turbo(&mut argv, options);
     Ok(LaunchPlan {
-        topology: if paths.payload.is_some() {
-            Topology::Installed
-        } else {
-            Topology::InstalledTargetOnly
-        },
+        topology,
         disks,
         argv,
     })
@@ -538,6 +534,7 @@ fn text(path: &Path) -> Result<String, PlanError> {
 /// Everything up to the options that differ between the launches.
 fn common_argv(
     tools: Tools<'_>,
+    topology: Topology,
     files: &RunFiles,
     options: &LaunchOptions,
     disks: &[PlannedDisk],
@@ -546,8 +543,8 @@ fn common_argv(
 ) -> Result<Vec<String>, PlanError> {
     let budget = match options.budget {
         Some(0) => return Err(PlanError::ZeroBudget),
-        Some(budget) => budget,
-        None => return Err(PlanError::UnlimitedBudgetUnsupported),
+        Some(budget) => budget.to_string(),
+        None => "unlimited".to_owned(),
     };
     if options.ram_mib == 0 {
         return Err(PlanError::ZeroRam);
@@ -566,7 +563,7 @@ fn common_argv(
         "--com1-out".to_owned(),
         text(&files.com1)?,
         "--budget".to_owned(),
-        budget.to_string(),
+        budget,
         "--cpu-loop".to_owned(),
         "unified".to_owned(),
         "--guest".to_owned(),
@@ -632,7 +629,68 @@ fn common_argv(
         argv.push(value);
     }
     push_xhci(&mut argv, options)?;
+    push_execution_mode(&mut argv, topology);
+    push_idle_pacing(&mut argv, topology);
     Ok(argv)
+}
+
+/// How the virtual clock goes while every vCPU of a launch sleeps.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IdlePacing {
+    /// As fast as the host can (`--idle-pacing instant`, the default of the runner).
+    Instant,
+    /// In real time (`--idle-pacing realtime`): a person uses the machine.
+    Realtime,
+}
+
+/// **The one place that decides the idle pacing**, next to [`execution_mode`]: a machine a person
+/// uses (the manual installation and an installed system) waits in real time, so a key held for
+/// 150 ms lasts 150 ms for the guest and an idle guest does not burn a core; the automatic
+/// installation runs as fast as it can. `realtime` needs the runner's `--stop-on-sigterm` (an idle
+/// wait has no other way out): the runner (`windows-install run`) always passes it.
+pub fn idle_pacing(topology: Topology) -> IdlePacing {
+    match topology {
+        Topology::Install => IdlePacing::Instant,
+        Topology::ManualInstall | Topology::Installed | Topology::InstalledTargetOnly => {
+            IdlePacing::Realtime
+        }
+    }
+}
+
+fn push_idle_pacing(argv: &mut Vec<String>, topology: Topology) {
+    if idle_pacing(topology) == IdlePacing::Realtime {
+        argv.push("--idle-pacing".to_owned());
+        argv.push("realtime".to_owned());
+    }
+}
+
+/// How a launch executes the guest's vCPUs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExecutionMode {
+    /// The parallel two-vCPU loop (`--parallel`): several times faster than
+    /// the interleaved one.
+    Parallel,
+}
+
+/// **The one place that decides the execution mode** (decision of the
+/// architect, ADR-0034, "Режим исполнения"): every launch runs in the parallel
+/// loop, which supports xHCI. The automatic installation has no xHCI and no
+/// channels, the manual one has xHCI, `--input-fd` and `--frame-shm-fd`, and an
+/// installed system has them as well; none of them is a reason for the
+/// interleaved loop. The runner adds no check of its own on top.
+pub fn execution_mode(topology: Topology) -> ExecutionMode {
+    match topology {
+        Topology::Install
+        | Topology::ManualInstall
+        | Topology::Installed
+        | Topology::InstalledTargetOnly => ExecutionMode::Parallel,
+    }
+}
+
+fn push_execution_mode(argv: &mut Vec<String>, topology: Topology) {
+    match execution_mode(topology) {
+        ExecutionMode::Parallel => argv.push("--parallel".to_owned()),
+    }
 }
 
 /// `--xhci` and the channel descriptors, with their combination rules.
@@ -644,9 +702,6 @@ fn push_xhci(argv: &mut Vec<String>, options: &LaunchOptions) -> Result<(), Plan
         } else {
             Ok(())
         };
-    }
-    if options.parallel {
-        return Err(PlanError::XhciWithParallel);
     }
     for (index, fd) in channels.iter().enumerate() {
         if let Some(fd) = *fd

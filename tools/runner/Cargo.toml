@@ -10,6 +10,7 @@ name = "od-runner"
 path = "src/main.rs"
 
 [dependencies]
+od-install = { path = "../../crates/od-install" }
 od-isa = { path = "../../crates/od-isa" }
 od-jit = { path = "../../crates/od-jit" }
 od-machine = { path = "../../crates/od-machine" }
@@ -22,6 +23,9 @@ libc = { version = "=0.2.190", default-features = false }
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 od-host = { path = "../../crates/od-host" }
+# `windows-install prepare` converts the ISO with the storage crate and hashes it.
+od-storage = { path = "../../crates/od-storage" }
+sha2 = { version = "=0.11.1", default-features = false }
 
 [lints]
 workspace = true

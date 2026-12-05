@@ -66,6 +66,20 @@ bench = false
 doc = false
 
 [[bin]]
+name = "install-fixture"
+path = "install-fixture/main.rs"
+test = false
+bench = false
+doc = false
+
+[[bin]]
+name = "installed-fixture"
+path = "installed-fixture/main.rs"
+test = false
+bench = false
+doc = false
+
+[[bin]]
 name = "fs"
 path = "fs/main.rs"
 test = false

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from binascii import crc_hqx
+import re
 import struct
 import uuid
 import zlib
@@ -185,11 +186,57 @@ def write_fat32(out: Path, damage: str, boot_files: tuple[tuple[bytes, bytes], .
 
 def write_iso9660(out: Path, app: bytes) -> None:
     """ECMA-119 (5th ed.) Level 1 directory tree with an EFI app and README."""
+    write_iso9660_tree(out, {"EFI/BOOT/BOOTX64.EFI": app, "README.TXT": README})
+
+
+def write_iso9660_tree(out: Path, files: dict[str, bytes], volume_id: bytes = b"OD_INSTALL_FIXTURE") -> None:
+    """ECMA-119 Level 1 image of `files`: `DIR/NAME.EXT` upper-case 8.3 paths, version `;1`.
+
+    Each directory takes one 2048-byte sector, breadth first from LBA 20; file data follows in
+    depth-first order of the sorted tree. The bytes depend only on the arguments.
+    """
     sector = 2048
-    root, efi, boot = 20, 21, 22
-    app_lba = 23
-    readme_lba = app_lba + (len(app) + sector - 1) // sector
-    blocks = readme_lba + 1
+    first_dir = 20
+    name_part = re.compile(r"[A-Z0-9_]{1,8}(\.[A-Z0-9_]{0,3})?")
+    dir_part = re.compile(r"[A-Z0-9_]{1,8}")
+    tree: dict = {}
+    for path, content in files.items():
+        *parents, name = path.split("/")
+        # The readers of the product accept only upper-case 8.3 names (ECMA-119 level 1).
+        if not name_part.fullmatch(name) or not all(dir_part.fullmatch(part) for part in parents):
+            raise ValueError(f"{path!r} is not an upper-case 8.3 path (DIR/NAME.EXT, A-Z 0-9 _)")
+        node = tree
+        for parent in parents:
+            node = node.setdefault(parent, {})
+        node[name] = content
+
+    # (name, index of the parent directory, children, path); the root is index 0. LBAs are kept
+    # per path: equal contents (even the same object) at two paths are still two files.
+    directories = [(b"\0", 0, tree, "")]
+    index = 0
+    while index < len(directories):
+        for name, child in sorted(directories[index][2].items()):
+            if isinstance(child, dict):
+                directories.append((name.encode("ascii"), index, child, f"{directories[index][3]}{name}/"))
+        index += 1
+    directory_lba = {path: first_dir + number for number, (_, _, _, path) in enumerate(directories)}
+
+    next_lba = first_dir + len(directories)
+    placed: list[tuple[int, bytes]] = []
+    file_lba: dict[str, int] = {}
+
+    def place(children, prefix=""):
+        nonlocal next_lba
+        for name, child in sorted(children.items()):
+            if isinstance(child, dict):
+                place(child, f"{prefix}{name}/")
+            else:
+                file_lba[f"{prefix}{name}"] = next_lba
+                placed.append((next_lba, child))
+                next_lba += max(1, (len(child) + sector - 1) // sector)
+
+    place(tree)
+    blocks = next_lba
     disk = bytearray(blocks * sector)
 
     def both16(number):
@@ -211,40 +258,44 @@ def write_iso9660(out: Path, app: bytes) -> None:
         row[33:33 + len(name)] = name
         return bytes(row)
 
-    def directory(lba, parent, children):
-        return record(b"\0", lba, sector, True) + record(b"\1", parent, sector, True) + children
+    contents = []
+    for number, (_, parent, children, here) in enumerate(directories):
+        rows = record(b"\0", first_dir + number, sector, True) + record(b"\1", first_dir + parent, sector, True)
+        for name, child in sorted(children.items()):
+            if isinstance(child, dict):
+                rows += record(name.encode("ascii"), directory_lba[f"{here}{name}/"], sector, True)
+            else:
+                rows += record(name.encode("ascii") + b";1", file_lba[f"{here}{name}"], len(child), False)
+        if len(rows) > sector:
+            raise ValueError("an ISO directory does not fit in one sector")
+        contents.append((first_dir + number, rows))
 
     def path_table(order):
         rows = []
-        for name, lba, parent in ((b"\0", root, 1), (b"EFI", efi, 1), (b"BOOT", boot, 2)):
-            rows.append(struct.pack(order + "BBIH", len(name), 0, lba, parent) + name + bytes(len(name) % 2))
+        for number, (name, parent, _, _) in enumerate(directories):
+            rows.append(struct.pack(order + "BBIH", len(name), 0, first_dir + number, parent + 1) + name + bytes(len(name) % 2))
         return b"".join(rows)
 
     path_l, path_m = path_table("<"), path_table(">")
+    if len(path_l) > sector:
+        raise ValueError("the ISO path table does not fit in one sector")
     pvd = bytearray(sector)
     pvd[:7] = b"\x01CD001\x01"
     pvd[8:40] = b"OPEN DESKTOP".ljust(32)
-    pvd[40:72] = b"OD_INSTALL_FIXTURE".ljust(32)
+    pvd[40:72] = volume_id.ljust(32)
     pvd[80:88] = both32(blocks)
     pvd[120:132] = both16(1) + both16(1) + both16(sector)
     pvd[132:140] = both32(len(path_l))
     struct.pack_into("<I", pvd, 140, 18)
     struct.pack_into(">I", pvd, 148, 19)
-    pvd[156:190] = record(b"\0", root, sector, True)
+    pvd[156:190] = record(b"\0", first_dir, sector, True)
     pvd[190:813] = b" " * (813 - 190)
     pvd[813:847] = (b"2026112000000000\0") * 2
     pvd[847:881] = (b"0000000000000000\0") * 2
     pvd[881] = 1
-    for lba, contents in (
-        (16, pvd), (17, b"\xffCD001\x01"), (18, path_l), (19, path_m),
-        (root, directory(root, root, record(b"EFI", efi, sector, True)
-                         + record(b"README.TXT;1", readme_lba, len(README), False))),
-        (efi, directory(efi, root, record(b"BOOT", boot, sector, True))),
-        (boot, directory(boot, efi, record(b"BOOTX64.EFI;1", app_lba, len(app), False))),
-        (app_lba, app), (readme_lba, README),
-    ):
+    for lba, data in ((16, pvd), (17, b"\xffCD001\x01"), (18, path_l), (19, path_m), *contents, *placed):
         start = lba * sector
-        disk[start:start + len(contents)] = contents
+        disk[start:start + len(data)] = data
     out.write_bytes(disk)
 
 

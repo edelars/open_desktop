@@ -294,28 +294,35 @@ fn channel_flags_are_passed_through_only_when_given_and_checked() {
             Err(PlanError::BadChannelFd(_))
         ));
     }
-    // The parallel loop has no xHCI: an explicit error, not a silent drop.
-    let mut parallel = LaunchOptions::new(7);
-    parallel.parallel = true;
+    // The manual installation runs in the parallel loop together with the xHCI
+    // and both channels (the plan decides it, nothing else).
+    let mut channels = LaunchOptions::new(7);
+    channels.input_fd = Some(4);
+    channels.frame_shm_fd = Some(5);
+    let plan = plan_manual_install(tools(), &manual_paths(false), &files, &channels).unwrap();
+    assert_eq!(plan.argv.iter().filter(|a| *a == "--parallel").count(), 1);
+    assert_eq!(plan.argv.iter().filter(|a| *a == "--xhci").count(), 1);
+    assert_eq!(pairs(&plan.argv, "--input-fd"), ["4"]);
+    assert_eq!(pairs(&plan.argv, "--frame-shm-fd"), ["5"]);
+    // No limit on the instructions is `--budget unlimited`; zero is refused.
+    let unlimited = plan_manual_install(
+        tools(),
+        &manual_paths(false),
+        &files,
+        &LaunchOptions::unlimited(),
+    )
+    .unwrap();
+    assert_eq!(pairs(&unlimited.argv, "--budget"), ["unlimited"]);
+    let mut zero = LaunchOptions::new(7);
+    zero.budget = Some(0);
     assert_eq!(
-        plan_manual_install(tools(), &manual_paths(false), &files, &parallel).err(),
-        Some(PlanError::XhciWithParallel)
-    );
-    // The usual checks apply.
-    assert_eq!(
-        plan_manual_install(
-            tools(),
-            &manual_paths(false),
-            &files,
-            &LaunchOptions::unlimited()
-        )
-        .err(),
-        Some(PlanError::UnlimitedBudgetUnsupported)
+        plan_manual_install(tools(), &manual_paths(false), &files, &zero).err(),
+        Some(PlanError::ZeroBudget)
     );
 }
 
 #[test]
-fn an_installed_system_of_a_manual_machine_has_xhci_by_option() {
+fn an_installed_system_always_has_xhci_with_or_without_the_channels() {
     let layout = BundleLayout::new("/V/Win.odvm");
     let files = RunFiles::in_bundle(&layout);
     let plain = plan_installed(
@@ -325,7 +332,9 @@ fn an_installed_system_of_a_manual_machine_has_xhci_by_option() {
         &LaunchOptions::new(7),
     )
     .unwrap();
-    assert!(!plain.argv.iter().any(|a| a == "--xhci"));
+    // The plan, not the caller, decides: the USB controller is there, no channel descriptor is invented.
+    assert_eq!(plain.argv.iter().filter(|a| *a == "--xhci").count(), 1);
+    assert!(pairs(&plain.argv, "--input-fd").is_empty());
     let mut options = LaunchOptions::new(7);
     options.xhci = true;
     options.input_fd = Some(4);
@@ -333,16 +342,20 @@ fn an_installed_system_of_a_manual_machine_has_xhci_by_option() {
     assert_eq!(plan.topology, Topology::InstalledTargetOnly);
     assert_eq!(plan.argv.iter().filter(|a| *a == "--xhci").count(), 1);
     assert_eq!(pairs(&plan.argv, "--input-fd"), ["4"]);
-    // A channel without the controller is an error, and parallel never runs installed.
+    // The installed system runs in the parallel loop, with or without xHCI.
+    for argv in [&plain.argv, &plan.argv] {
+        assert_eq!(argv.iter().filter(|a| *a == "--parallel").count(), 1);
+    }
+    // The controller is the plan's: a channel alone is enough, and a bad descriptor is refused.
     let mut orphan = LaunchOptions::new(7);
     orphan.input_fd = Some(4);
+    let alone = plan_installed(tools(), &layout.product_boot_paths(), &files, &orphan).unwrap();
+    assert_eq!(alone.argv.iter().filter(|a| *a == "--xhci").count(), 1);
+    orphan.input_fd = Some(1);
     assert_eq!(
         plan_installed(tools(), &layout.product_boot_paths(), &files, &orphan).err(),
-        Some(PlanError::ChannelWithoutXhci)
+        Some(PlanError::BadChannelFd(1))
     );
-    let mut parallel = options.clone();
-    parallel.parallel = true;
-    assert!(plan_installed(tools(), &layout.product_boot_paths(), &files, &parallel).is_err());
 }
 
 fn sparse(dir: &TempDir, name: &str, bytes: u64) -> PathBuf {
@@ -504,10 +517,8 @@ fn the_automatic_install_takes_no_input_and_both_installs_need_a_restart_limit()
     let files = RunFiles::in_bundle(&layout);
     let install =
         |options: &LaunchOptions| plan_install(tools(), &layout.install_paths(), &files, options);
-    // The automatic mode keeps the parallel loop: nothing of xHCI or channels.
-    let mut parallel = LaunchOptions::new(7);
-    parallel.parallel = true;
-    let plan = install(&parallel).unwrap();
+    // The automatic mode runs in the parallel loop: nothing of xHCI or channels.
+    let plan = install(&LaunchOptions::new(7)).unwrap();
     assert!(plan.argv.iter().any(|a| a == "--parallel"));
     assert!(!plan.argv.iter().any(|a| a == "--xhci"));
     for mutate in [
@@ -602,4 +613,44 @@ fn a_target_shorter_than_both_table_areas_is_not_pristine() {
     let exact = dir.join("exact.raw");
     std::fs::write(&exact, vec![0u8; 67 * 512]).unwrap();
     check_target_pristine(&exact).unwrap();
+}
+
+#[test]
+fn the_idle_pacing_is_realtime_for_a_machine_a_person_uses() {
+    use od_install::plan::{IdlePacing, idle_pacing};
+    let layout = BundleLayout::new("/V/Win.odvm");
+    let files = RunFiles::in_bundle(&layout);
+    let pacing = |argv: &[String]| pairs(argv, "--idle-pacing");
+    let install = plan_install(
+        tools(),
+        &layout.install_paths(),
+        &files,
+        &LaunchOptions::new(7),
+    )
+    .unwrap();
+    assert!(pacing(&install.argv).is_empty());
+    assert_eq!(idle_pacing(install.topology), IdlePacing::Instant);
+    let manual = plan_manual_install(
+        tools(),
+        &manual_paths(false),
+        &files,
+        &LaunchOptions::new(7),
+    )
+    .unwrap();
+    assert_eq!(pacing(&manual.argv), ["realtime"]);
+    let installed = plan_installed(
+        tools(),
+        &layout.product_boot_paths(),
+        &files,
+        &LaunchOptions::new(7),
+    )
+    .unwrap();
+    assert_eq!(pacing(&installed.argv), ["realtime"]);
+    for topology in [
+        Topology::ManualInstall,
+        Topology::Installed,
+        Topology::InstalledTargetOnly,
+    ] {
+        assert_eq!(idle_pacing(topology), IdlePacing::Realtime);
+    }
 }

@@ -8,24 +8,44 @@
 use crate::run_journal::{
     DEFAULT_MAX_BYTES, DEFAULT_MAX_FILES, FrameDumpConfig, JournalConfig, RunJournal, StopInfo,
 };
+#[cfg(test)]
+use crate::state_files::RunnerNvramSource;
+use crate::state_files::{generate_platform_certificate, secure_boot_snapshot};
+use crate::state_files::{
+    is_clean_boundary, publish_state_pair, remove_stale_temporaries, replace_private_file,
+    replace_tpm_state,
+};
 use crate::stop_snapshot::{self, BoardMemory};
 use od_machine::{
     FIRMWARE_EXECUTION_CYCLE_NS, FIRMWARE_IMAGE_BYTES, FirmwareBoardConfig, FirmwareFvApp,
     InMemoryBackend, LoadedFirmwareBoard, MachineStopReason, NVRAM_SNAPSHOT_BYTES, NvramConfig,
-    NvramDevice, PagedProbeExit, PlatformResetKind, QuantumProgress, SecureBootKeys, TpmConfig,
-    firmware_handoff_block, load_firmware_image,
+    PagedProbeExit, PlatformResetKind, QuantumProgress, TpmConfig, firmware_handoff_block,
+    load_firmware_image,
 };
 use od_testkit::sha256_hex;
 use serde_json::{Value, json};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Command, ExitCode};
 use std::time::Instant;
 
-const USAGE: &str = "boot-firmware --image <bin> --com1-out <file> --budget <steps> \
-                    [--fv-app hello|ebs|vars|rt|acpi|gop|blk|fs|tpm|reboot] [--tpm [--tpm-log] [--tpm-state-in <file>] [--tpm-state-out <new file>]] [--xhci [--xhci-keys <list> | --xhci-keys-at <retired>:<list> ...]] [--nvram-reboot-out <file>] \
-                    [--reboot-cycles <n> [--reboot-kind cold|warm]] [--reset-restarts <n>] \
+/// `--budget unlimited`: no instruction limit the run could reach (2^62 instructions are decades
+/// of host time); the report says `"budget": "unlimited"`.
+const UNLIMITED_BUDGET: u64 = 1 << 62;
+
+/// The reports' `budget` field: the number, or `"unlimited"`.
+fn budget_json(budget: u64) -> Value {
+    if budget == UNLIMITED_BUDGET {
+        json!("unlimited")
+    } else {
+        json!(budget)
+    }
+}
+
+const USAGE: &str = "boot-firmware --image <bin> --com1-out <file> --budget <steps>|unlimited [--stop-on-sigterm [--stop-on-parent-exit]] [--com1-live <new file>] [--idle-pacing instant|realtime] \
+                    [--fv-app hello|ebs|vars|rt|acpi|gop|blk|fs|tpm|reboot] [--tpm [--tpm-log] [--tpm-state-in <file>] [--tpm-state-out <new file>]] [--xhci [--xhci-keys <list> | --xhci-keys-at <retired>:<list> ... | --input-fd <n>]] [--frame-shm-fd <n> [--frame-interval-ms <ms>]] [--nvram-reboot-out <file>] \
+                    [--reboot-cycles <n> [--reboot-kind cold|warm]] [--reset-restarts <n>|unlimited] \
                     [--nvram-in <file>] [--nvram-out <file>] \
                     [--acpi-out <file>] [--framebuffer-out <file>] [(--nvme-image <raw> | --disk <path>[,ro]) [--nvme-pci] [--disk-write-cache <path>] [--nvme-mdts <1..8>]] \
                     [--cpu-loop firmware|unified [--guest linux|windows]] [--vcpus <1..4>] [--parallel] [--turbo-order tso] [--ram-mib <n>] [--mark-rip <hex>] [--sample-rip <hex> ...] [--op-histogram-out <file>] [--no-turbo] [--turbo-stats] [--turbo-profile] [--turbo-compat32] \
@@ -119,7 +139,18 @@ struct Options {
     /// `--nvme-mdts <1..8>` (with an NVMe source): the controller's MDTS, 8 by default.
     nvme_mdts: Option<u8>,
     com1_out: String,
+    /// `--budget <n>`, or [`UNLIMITED_BUDGET`] for `--budget unlimited`.
     budget: u64,
+    /// `--stop-on-sigterm` (unified loop only): SIGTERM ends the run like a guest shutdown, with
+    /// the report and every requested output written; the report says `host_stop: true`.
+    stop_on_sigterm: bool,
+    /// `--stop-on-parent-exit` (needs `--stop-on-sigterm`): the death of the parent process is a
+    /// stop request like SIGTERM, reported with `host_stop_reason: "parent_exit"`.
+    stop_on_parent_exit: bool,
+    /// `--com1-live FILE`: COM1 streamed into a new file while the guest runs (`com1_live`).
+    com1_live: Option<String>,
+    /// `--idle-pacing instant|realtime`: how fast the virtual clock goes while every vCPU sleeps.
+    idle_pacing: IdlePacing,
     fv_app: Option<FirmwareFvApp>,
     nvram_reboot_out: Option<String>,
     nvram_in: Option<String>,
@@ -149,6 +180,13 @@ struct Options {
     /// controller while the ROM runs (`--xhci-keys`, see [`parse_xhci_keys`]).
     xhci_keys: Vec<(u8, bool)>,
     scheduled_xhci: Vec<(u64, u8, bool)>,
+    /// `--input-fd N` (with `--xhci`, unified Windows, two vCPUs): the read end of the input
+    /// channel (EXECUTOR_CHANNELS_V1 section 2).
+    input_fd: Option<i32>,
+    /// `--frame-shm-fd N` (unified Windows, two vCPUs): the shared-memory frame channel
+    /// (EXECUTOR_CHANNELS_V1 section 3), and `--frame-interval-ms` its shortest real-time period.
+    frame_shm_fd: Option<i32>,
+    frame_interval: std::time::Duration,
     /// S7-26: boot, reset in process and boot again this many times (`--fv-app reboot`).
     reboot_cycles: Option<u64>,
     reset_restarts: Option<u32>,
@@ -286,7 +324,7 @@ fn tpm_config(snapshot: Option<Vec<u8>>) -> io::Result<TpmConfig> {
 }
 
 // od-tpm accepts at most a 1 MiB payload, plus a 16-byte header and SHA-256.
-const TPM_STATE_MAX_BYTES: u64 = (1 << 20) + 48;
+pub(crate) const TPM_STATE_MAX_BYTES: u64 = (1 << 20) + 48;
 
 fn read_tpm_state(path: &str) -> io::Result<Vec<u8>> {
     #[cfg(not(unix))]
@@ -336,76 +374,6 @@ fn read_tpm_state(path: &str) -> io::Result<Vec<u8>> {
         ));
     }
     Ok(bytes)
-}
-
-/// Publish only after the guest has stopped; hard-linking a private temporary file
-/// gives an atomic no-replace destination on the same filesystem.
-fn write_tpm_state(path: &str, bytes: &[u8]) -> io::Result<()> {
-    #[cfg(not(unix))]
-    return Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "private TPM state requires Unix file permissions",
-    ));
-    #[cfg(unix)]
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    if bytes.len() as u64 > TPM_STATE_MAX_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "TPM state exceeds the size limit",
-        ));
-    }
-    let target = Path::new(path);
-    let parent = target
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    #[cfg(unix)]
-    if fs::metadata(parent)?.mode() & 0o077 != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "TPM state directory must be private",
-        ));
-    }
-    let mut temp = None;
-    for _ in 0..128 {
-        let candidate = parent.join(format!(
-            ".od-tpm-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut open = OpenOptions::new();
-        open.write(true).create_new(true);
-        #[cfg(unix)]
-        open.mode(0o600);
-        match open.open(&candidate) {
-            Ok(file) => {
-                temp = Some((candidate, file));
-                break;
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    let (temp_path, mut file) = temp.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "cannot reserve TPM state temporary file",
-        )
-    })?;
-    let result = (|| {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        fs::hard_link(&temp_path, target)?;
-        fs::remove_file(&temp_path)?;
-        File::open(parent)?.sync_all()?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp_path);
-    }
-    result
 }
 
 /// The explicit UTC base of the board RTC: 2024-01-01T00:00:00Z.
@@ -520,6 +488,16 @@ pub fn run(args: &[String]) -> ExitCode {
     };
     if options.vcpus > 2 {
         eprintln!("--vcpus > 2: diagnostic only, not supported");
+    }
+    if options.stop_on_sigterm {
+        match crate::host_stop::install() {
+            Ok(flag) => {
+                if options.stop_on_parent_exit {
+                    crate::host_stop::watch_parent(flag, std::time::Duration::from_millis(50));
+                }
+            }
+            Err(detail) => return emit(failure("invalid_input", "stop_on_sigterm", detail), 3),
+        }
     }
     if let Some(reboot_out) = &options.nvram_reboot_out
         && let Err(error) = validate_reboot_paths(&options.image, &options.com1_out, reboot_out)
@@ -658,6 +636,16 @@ pub fn run(args: &[String]) -> ExitCode {
     // configuration is built here; `boot` creates it once the image is loaded and the NVMe
     // controller is attached. A run refused before that point (bad arguments or paths, an
     // unreadable image or NVRAM snapshot, a loader or NVMe refusal) leaves neither file behind.
+    // Temporary files a killed earlier run left next to the state files it would publish.
+    for path in [
+        options.nvram_out.as_deref(),
+        options.tpm_state_out.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        remove_stale_temporaries(path);
+    }
     let mut diagnostics = Diagnostics {
         stop_snapshot: options.stop_snapshot.clone(),
         peeks: options.peeks.clone(),
@@ -679,7 +667,49 @@ pub fn run(args: &[String]) -> ExitCode {
         extra_disks: options.extra_disks.clone(),
         disk_write_cache: options.disk_write_cache,
         scheduled_xhci: options.scheduled_xhci.clone(),
+        stop_on_sigterm: options.stop_on_sigterm,
+        com1_live: None,
+        idle_pacing: options.idle_pacing,
+        input: None,
+        frame: None,
+        epoch: None,
     };
+    // The headers are checked before the guest starts: a bad channel is a refusal (code 3).
+    if options.input_fd.is_some() || options.frame_shm_fd.is_some() {
+        diagnostics.epoch = Some(crate::published_epoch::shared());
+    }
+    if let (Some(fd), Some(epoch)) = (options.input_fd, &diagnostics.epoch) {
+        match crate::input_channel::InputChannel::open(fd, epoch.clone()) {
+            Ok(channel) => {
+                diagnostics.input = Some(std::sync::Arc::new(std::sync::Mutex::new(channel)));
+            }
+            Err(detail) => return emit(failure("invalid_input", "input_fd", detail), 3),
+        }
+    }
+    if let (Some(fd), Some(epoch)) = (options.frame_shm_fd, &diagnostics.epoch) {
+        match crate::frame_channel::FrameChannel::open(fd, epoch.clone(), options.frame_interval) {
+            Ok(channel) => {
+                diagnostics.frame = Some(std::sync::Arc::new(std::sync::Mutex::new(channel)));
+            }
+            Err(detail) => return emit(failure("invalid_input", "frame_shm_fd", detail), 3),
+        }
+    }
+    // The live COM1 file is created last of the refusals, so a run that is refused for its arguments
+    // or its channels leaves no file behind.
+    if let Some(path) = &options.com1_live {
+        let created = com1_live_distinct(
+            path,
+            &[
+                ("--com1-out", &options.com1_out),
+                ("--image", &options.image),
+            ],
+        )
+        .and_then(|()| crate::com1_live::Com1Live::create(path));
+        match created {
+            Ok(live) => diagnostics.com1_live = Some(live),
+            Err(detail) => return emit(failure("invalid_input", "com1_live", detail), 3),
+        }
+    }
     if let Some(limit) = options.reset_restarts {
         return run_reset_restarts(&options, &image, config, diagnostics, limit);
     }
@@ -701,13 +731,14 @@ pub fn run(args: &[String]) -> ExitCode {
         Ok(run) => run,
         Err((value, code)) => return emit(value, code),
     };
+    // NVRAM first (inside the boot outputs), then the TPM state: the same order everywhere.
+    if let Err((value, code)) = write_boot_outputs(&options, &mut first) {
+        return emit(value, code);
+    }
     if let Err(error) = publish_tpm_state(&options, &mut first) {
         first.report["status"] = json!("error");
         first.report["error"] = json!({"kind": "tpm_state_out", "detail": format!("publication failed: {:?}", error.kind())});
         return emit(first.report, 5);
-    }
-    if let Err((value, code)) = write_boot_outputs(&options, &mut first) {
-        return emit(value, code);
     }
     let Some(reboot_out) = options.nvram_reboot_out.clone() else {
         return emit(first.report, first.code);
@@ -793,6 +824,86 @@ pub fn run(args: &[String]) -> ExitCode {
         }),
         if completed { 0 } else { second.code.max(5) },
     )
+}
+
+/// The pace of the virtual clock while every vCPU sleeps in `HLT`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum IdlePacing {
+    /// The clock jumps to the next deadline at once: deterministic runs (the default).
+    #[default]
+    Instant,
+    /// The clock goes no faster than the real one, and the sleep ends at once for host input: for
+    /// a machine a person uses (a key held for 100 ms must not look like seconds to the guest).
+    Realtime,
+}
+
+/// Puts `pacing` into effect on the board (before the run; both Windows loops read it from the
+/// board). In `realtime` the loop calls the host hook (the quantum hook of the interleaved loop, the
+/// frame observer of the parallel one) at least once per poll interval while the guest idles, so
+/// the SIGTERM flag and the input channel are looked at in time; the run does not end because every
+/// vCPU is idle, only by a host stop or a guest shutdown.
+fn apply_idle_pacing(board: &mut LoadedFirmwareBoard, pacing: IdlePacing) {
+    if pacing == IdlePacing::Realtime {
+        board.set_idle_pacing(od_machine::IdlePacing::Realtime);
+    }
+}
+
+/// The NVRAM and the TPM state at a clean boundary (a reset, or the end of the run), NVRAM first.
+fn publish_reset_boundary(
+    options: &Options,
+    nvram: Option<&[u8]>,
+    tpm: Option<&[u8]>,
+) -> Result<(), (&'static str, io::Error)> {
+    publish_state_pair(
+        options.nvram_out.as_deref(),
+        options.tpm_state_out.as_deref(),
+        nvram,
+        tpm,
+    )
+}
+
+/// Whether an output state path is also its input (bundle mode, `state_files`): the run updates
+/// the files it started from, so the pair must stay whole.
+fn bundle_state(options: &Options) -> bool {
+    let same = |input: &Option<String>, output: &Option<String>| match (input, output) {
+        (Some(input), Some(output)) => {
+            match (
+                RebootPath::resolve(Path::new(input)),
+                RebootPath::resolve(Path::new(output)),
+            ) {
+                (Ok(input), Ok(output)) => input.aliases(&output),
+                _ => input == output,
+            }
+        }
+        _ => false,
+    };
+    same(&options.nvram_in, &options.nvram_out)
+        || same(&options.tpm_state_in, &options.tpm_state_out)
+}
+
+/// In bundle mode neither state file is touched unless the run ended at a clean boundary; says
+/// so in the report (`state_publication`). Outside bundle mode the old rules apply (NVRAM after any
+/// stop, TPM after `Shutdown`) and the report is unchanged.
+fn bundle_publication_blocked(options: &Options, report: &mut Value) -> bool {
+    if !bundle_state(options) {
+        return false;
+    }
+    let clean = is_clean_boundary(
+        report["exit"].as_str().unwrap_or(""),
+        report["stop_reason"].as_str(),
+    );
+    if clean {
+        report["state_publication"] = json!({"published": true});
+    } else {
+        report["state_publication"] = json!({
+            "published": false,
+            "reason": "stop_not_clean_boundary",
+            "exit": report["exit"].clone(),
+            "stop_reason": report["stop_reason"].clone(),
+            "detail": "the NVRAM and TPM files keep the last whole pair",
+        });
+    }
+    !clean
 }
 
 /// The outputs a single boot writes after it ran (`--acpi-out`, `--framebuffer-out`,
@@ -1024,12 +1135,6 @@ fn run_reset_restarts(
                 return emit(value, code);
             }
         };
-        if let Err(error) = publish_tpm_state(options, &mut run) {
-            run.report["status"] = json!("error");
-            run.report["error"] = json!({"kind": "tpm_state_out", "detail": format!("publication failed: {:?}", error.kind())});
-            run.report["previous_boots"] = json!(boots);
-            return emit(run.report, 5);
-        }
         let offset = com1.len();
         com1.extend_from_slice(run.board.com1_transcript());
         run.report["com1_offset"] = json!(offset);
@@ -1064,6 +1169,12 @@ fn run_reset_restarts(
                 value["total_com1_bytes"] = json!(com1.len());
                 return emit(value, code);
             }
+            if let Err(error) = publish_tpm_state(options, &mut run) {
+                run.report["status"] = json!("error");
+                run.report["error"] = json!({"kind": "tpm_state_out", "detail": format!("publication failed: {:?}", error.kind())});
+                run.report["previous_boots"] = json!(boots);
+                return emit(run.report, 5);
+            }
             let mut result = run.report;
             let mut code = run.code;
             if reset {
@@ -1091,6 +1202,20 @@ fn run_reset_restarts(
         }
         let nvram = run.board.nvram_snapshot();
         let tpm = run.board.tpm_state_snapshot();
+        // The reset boundary is a point a host stop or a crash can follow: the outputs hold the
+        // state of the boot that just ended (atomic replace; the same path as the input is fine).
+        if let Err((kind, error)) =
+            publish_reset_boundary(options, nvram.as_deref(), tpm.as_deref())
+        {
+            let mut value = failure(
+                "run_error",
+                kind,
+                format!("reset boundary publication failed: {:?}", error.kind()),
+            );
+            boots.push(run.report);
+            value["boots"] = json!(boots);
+            return emit(value, 5);
+        }
         boots.push(run.report);
         #[cfg(not(feature = "s8-20-nvme-fixture"))]
         let backend = match run.board.into_reset_nvme_backend() {
@@ -1184,28 +1309,41 @@ fn boot_outputs(options: &Options, first: &mut BootRun) -> Result<(), (Value, u8
         let display = first.board.display();
         let mode = display.current_mode();
         let mut pixels = vec![0; mode.frame_bytes() as usize];
-        let frame = match display.read_frame_into(first.board.bus_mut(), &mut pixels) {
-            Ok(frame) => frame,
+        match display.read_frame_into(first.board.bus_mut(), &mut pixels) {
+            Ok(frame) => {
+                if let Err(error) = fs::write(path, &pixels) {
+                    return Err((
+                        failure("run_error", "framebuffer_out", error.to_string()),
+                        5,
+                    ));
+                }
+                first.report["framebuffer"] = json!({
+                    "width": frame.mode.width, "height": frame.mode.height, "stride": frame.mode.stride,
+                    "format": frame.mode.format, "generation": frame.generation,
+                    "mode_change_count": frame.mode_change_count, "sha256": sha256_hex(&pixels),
+                });
+            }
+            // A host stop in the first moments of the boot: the guest has not drawn anything yet.
+            // That is no failure of the run (the frame file is simply not written), and the
+            // NVRAM and TPM state below must still be published.
+            Err(
+                od_machine::DisplayReadError::NoActiveMode | od_machine::DisplayReadError::NoFrame,
+            ) if first.report["host_stop"] == true => {
+                first.report["framebuffer"] = Value::Null;
+            }
             Err(error) => {
                 return Err((
                     failure("run_error", "framebuffer_out", format!("{error:?}")),
                     5,
                 ));
             }
-        };
-        if let Err(error) = fs::write(path, &pixels) {
-            return Err((
-                failure("run_error", "framebuffer_out", error.to_string()),
-                5,
-            ));
         }
-        first.report["framebuffer"] = json!({
-            "width": frame.mode.width, "height": frame.mode.height, "stride": frame.mode.stride,
-            "format": frame.mode.format, "generation": frame.generation,
-            "mode_change_count": frame.mode_change_count, "sha256": sha256_hex(&pixels),
-        });
     }
-    if let Some(path) = &options.nvram_out {
+    if let Some(path) = options
+        .nvram_out
+        .as_ref()
+        .filter(|_| !bundle_publication_blocked(options, &mut first.report))
+    {
         if let Err(error) = validate_nvram_paths(options) {
             return Err((failure("invalid_input", "paths", error), 3));
         }
@@ -1215,7 +1353,7 @@ fn boot_outputs(options: &Options, first: &mut BootRun) -> Result<(), (Value, u8
                 5,
             ));
         };
-        if let Err(error) = fs::write(path, &snapshot) {
+        if let Err(error) = replace_private_file(path, &snapshot) {
             return Err((failure("run_error", "nvram_out", error.to_string()), 5));
         }
         first.report["nvram_snapshot_sha256"] = json!(sha256_hex(&snapshot));
@@ -1274,23 +1412,13 @@ fn prepare_nvram(args: &[String]) -> Result<Vec<u8>, String> {
     let prior = input
         .map(|path| read_nvram_snapshot(path).map_err(|error| format!("{path}: {error}")))
         .transpose()?;
-    let certificate;
-    let keys = match mode.as_str() {
-        "setup" => SecureBootKeys::SetupMode,
+    let snapshot = match mode.as_str() {
+        "setup" => secure_boot_snapshot(prior.as_deref(), None)?,
         "defaults" => {
-            certificate = generate_platform_certificate()?;
-            SecureBootKeys::Defaults {
-                public_platform_key: &certificate,
-            }
+            secure_boot_snapshot(prior.as_deref(), Some(generate_platform_certificate()?))?
         }
         _ => return Err(usage()),
     };
-    let device = match prior {
-        Some(bytes) => NvramDevice::reset_secure_boot_keys(&bytes, keys),
-        None => NvramDevice::with_secure_boot_keys(keys),
-    }
-    .map_err(|error| error.to_string())?;
-    let snapshot = device.nvram_snapshot();
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1302,37 +1430,6 @@ fn prepare_nvram(args: &[String]) -> Result<Vec<u8>, String> {
         return Err(format!("{}: {error}", out.display()));
     }
     Ok(snapshot)
-}
-
-fn generate_platform_certificate() -> Result<Vec<u8>, String> {
-    let output = Command::new("openssl")
-        .args([
-            "req",
-            "-x509",
-            "-newkey",
-            "rsa:2048",
-            "-nodes",
-            "-batch",
-            "-sha256",
-            "-days",
-            "365",
-            "-subj",
-            "/CN=Open Desktop VM Platform Key",
-            "-keyout",
-            "/dev/null",
-            "-outform",
-            "DER",
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| format!("openssl: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "openssl: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(output.stdout)
 }
 
 fn read_nvram_snapshot(path: &str) -> io::Result<Vec<u8>> {
@@ -1569,11 +1666,9 @@ fn validate_nvram_paths(options: &Options) -> Result<(), String> {
     };
     if let Some(input) = options.nvram_in.as_deref() {
         let input = resolve(input)?;
-        for other in outputs
-            .into_iter()
-            .chain([options.nvram_out.as_deref()])
-            .flatten()
-        {
+        // `--nvram-out` may name the input itself (bundle mode: the run updates the file it
+        // started from, by atomic replacement); every other output must be distinct from it.
+        for other in outputs.into_iter().flatten() {
             if input.aliases(&resolve(other)?) {
                 return Err("the NVRAM input and all output paths must be distinct".to_owned());
             }
@@ -1622,8 +1717,24 @@ fn validate_tpm_paths(options: &Options) -> Result<(), String> {
         RebootPath::resolve(Path::new(path)).map_err(|_| "cannot resolve run paths".to_owned())
     })
     .collect::<Result<Vec<_>, _>>()?;
+    // `--tpm-state-out` may name `--tpm-state-in` (bundle mode: the run updates the state it
+    // started from, by atomic replacement); the pair then counts as one path.
+    let same_state = match (&options.tpm_state_in, &options.tpm_state_out) {
+        (Some(input), Some(output)) => {
+            let input = RebootPath::resolve(Path::new(input))
+                .map_err(|_| "cannot resolve TPM state path".to_owned())?;
+            let output = RebootPath::resolve(Path::new(output))
+                .map_err(|_| "cannot resolve TPM state path".to_owned())?;
+            input.aliases(&output)
+        }
+        _ => false,
+    };
     let mut resolved = Vec::new();
-    for path in paths.into_iter().flatten() {
+    for path in paths
+        .into_iter()
+        .flatten()
+        .take(if same_state { 1 } else { 2 })
+    {
         let state = RebootPath::resolve(Path::new(path))
             .map_err(|_| "cannot resolve TPM state path".to_owned())?;
         if others.iter().any(|other| state.aliases(other))
@@ -1661,6 +1772,7 @@ fn validate_tpm_paths(options: &Options) -> Result<(), String> {
         #[cfg(not(unix))]
         return Err("private TPM state requires Unix file permissions".into());
         match fs::symlink_metadata(path) {
+            Ok(_) if same_state => {}
             Ok(_) => return Err("TPM state output already exists".into()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(_) => return Err("cannot inspect TPM state output".into()),
@@ -1802,7 +1914,71 @@ struct Diagnostics {
     extra_disks: Vec<(String, bool)>,
     disk_write_cache: Option<usize>,
     scheduled_xhci: Vec<(u64, u8, bool)>,
+    /// `--stop-on-sigterm`: the unified loop ends with a guest-like shutdown after SIGTERM.
+    stop_on_sigterm: bool,
+    /// The live COM1 file of `--com1-live`: one for the whole run, observed on every board.
+    com1_live: Option<crate::com1_live::Com1Live>,
+    idle_pacing: IdlePacing,
+    /// The input channel of `--input-fd`: one for the whole run, rebound to every new board.
+    input: Option<std::sync::Arc<std::sync::Mutex<crate::input_channel::InputChannel>>>,
+    /// The frame channel of `--frame-shm-fd`: one for the whole run.
+    frame: Option<std::sync::Arc<std::sync::Mutex<crate::frame_channel::FrameChannel>>>,
+    /// The published epoch both channels share; told about every new board by `boot`.
+    epoch: Option<crate::published_epoch::SharedEpoch>,
 }
+
+/// Whether a launch is a candidate of the parallel two-vCPU Windows loop with the install route's
+/// disk sets (the medium, the target and the payload: up to two disks besides the first), which is
+/// where the phase journal, `--reset-restarts` and the channels are supported. **One definition**
+/// for the argument parser and for `boot`.
+fn is_parallel_candidate(parallel: bool, vcpus: usize, extra_disks: usize) -> bool {
+    cfg!(feature = "s8-20-nvme-fixture") && parallel && vcpus == 2 && extra_disks <= 2
+}
+
+/// `--com1-live` is a file of its own: not the image and not `--com1-out`, by what the paths name
+/// (`RebootPath::aliases`: a symbolic link or another spelling of the same file is the same file).
+fn com1_live_distinct(live: &str, others: &[(&str, &str)]) -> Result<(), String> {
+    let live = RebootPath::resolve(Path::new(live)).map_err(|error| format!("{live}: {error}"))?;
+    for (what, other) in others {
+        let other =
+            RebootPath::resolve(Path::new(other)).map_err(|error| format!("{what}: {error}"))?;
+        if live.aliases(&other) {
+            return Err(format!("--com1-live must differ from {what}"));
+        }
+    }
+    Ok(())
+}
+
+/// The ACPI S5 request (`SLP_TYP = S5` with `SLP_EN`) a SIGTERM turns into: the host writes the
+/// same `PM1_CNT` register the guest would, so every loop ends with the machine stop it already
+/// honours (`Shutdown`), the clock accounted and the devices serviced.
+fn request_host_shutdown(bus: &od_machine::MachineBus) -> bool {
+    let value = od_machine::ACPI_PM1_CNT_SLP_EN
+        | (u16::from(od_machine::ACPI_SLP_TYP_S5) << od_machine::ACPI_PM1_CNT_SLP_TYP_SHIFT);
+    bus.write_port_shared(
+        od_machine::PortAddress::new(od_machine::ACPI_PM1A_CNT_BLK),
+        od_machine::AccessWidth::Word,
+        u32::from(value),
+    )
+    .is_ok()
+}
+
+/// The virtual-time period of the observer of a parallel run that has no frame dumps (the SIGTERM
+/// flag, the input pipe, the frame channel). Every period is a quantum boundary of the parallel
+/// loop, and a boundary costs: measured with 1 ms the parallel installation of the fixture ran
+/// 9 % slower than without an observer, with 4 ms still 3.5 % (minimum of 8 alternating runs), so
+/// the release build polls every 16 ms of virtual time (a few tens of milliseconds of real time;
+/// the pipe is read every 10 ms and a frame is looked at every 33 ms anyway). A slow
+/// (interpreter-only, debug) build keeps 1 ms: a longer period would be seconds of host time.
+const HOST_STOP_POLL_NS: u64 = if cfg!(debug_assertions) {
+    1_000_000
+} else {
+    16_000_000
+};
+
+/// While nothing is queued the interleaved loop's calls to a channel return at once except every
+/// this many quanta.
+const QUANTUM_SKIP: u32 = 15;
 
 /// The vCPU the single-processor firmware boot runs on.
 const BOOT_VCPU: usize = 0;
@@ -1920,7 +2096,14 @@ fn publish_tpm_state(options: &Options, run: &mut BootRun) -> io::Result<()> {
     let Some(path) = &options.tpm_state_out else {
         return Ok(());
     };
-    if run.report["exit"] != "stopped" || run.report["stop_reason"] != "Shutdown" {
+    // Bundle mode: the TPM state is published with the NVRAM at the same clean boundaries
+    // (`Shutdown` and `Reset`); otherwise it is the end of the guest's run only (`Shutdown`).
+    let write = if bundle_state(options) {
+        !bundle_publication_blocked(options, &mut run.report)
+    } else {
+        run.report["exit"] == "stopped" && run.report["stop_reason"] == "Shutdown"
+    };
+    if !write {
         run.report["tpm_state"] = json!({"written": false, "reason": "not_shutdown"});
         return Ok(());
     }
@@ -1928,7 +2111,7 @@ fn publish_tpm_state(options: &Options, run: &mut BootRun) -> io::Result<()> {
         .board
         .tpm_state_snapshot()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "TPM was not bound"))?;
-    write_tpm_state(path, &snapshot)?;
+    replace_tpm_state(path, &snapshot)?;
     run.report["tpm_state"] = json!({"written": true});
     Ok(())
 }
@@ -2138,7 +2321,7 @@ fn run_reboot_cycles(
         "reboot_cycles": cycles,
         "reboot_kind": format!("{:?}", options.reboot_kind),
         "image_sha256": sha256_hex(image),
-        "budget": options.budget,
+        "budget": budget_json(options.budget),
         "com1_bytes": com1.len(),
         "com1_out": options.com1_out,
         "rss_kib_start": rss_start,
@@ -2434,9 +2617,11 @@ fn boot(
         );
     }
     if let Some(journal) = diagnostics.journal.as_mut() {
-        let parallel_candidate = cfg!(feature = "s8-20-nvme-fixture")
-            && diagnostics.parallel
-            && diagnostics.extra_disks.len() == 2;
+        let parallel_candidate = is_parallel_candidate(
+            diagnostics.parallel,
+            config.vcpu_count,
+            diagnostics.extra_disks.len(),
+        );
         if parallel_candidate {
             journal.observe_com1_only_at_stop();
         }
@@ -2455,6 +2640,14 @@ fn boot(
     };
     let mut unified_run = None;
     let mut smp_counters = None;
+    let stop_flag = if diagnostics.stop_on_sigterm {
+        crate::host_stop::installed()
+    } else {
+        None
+    };
+    let host_stop_issued = std::sync::atomic::AtomicBool::new(false);
+    let input = diagnostics.input.clone();
+    let frame = diagnostics.frame.clone();
     let mut parallel_quantum = None;
     let mut op_histogram_result: Option<Result<Value, String>> = None;
     let op_histogram_path = diagnostics.op_histogram_out.clone();
@@ -2531,12 +2724,115 @@ fn boot(
                 .enable_device_error_log(limit, od_machine::DEVICE_ERROR_LOG_GROUP_LIMIT);
         }
         // S7-31c: the ROM and the guest in the CPL0 profile set loop (ADR-0013 variant (b)).
-        let run = if diagnostics.parallel
+        // `--stop-on-sigterm`: every loop with a boundary callback polls the flag there; the
+        // single-vCPU and the parallel loops are reached through the hook or the frame observer.
+        // The wake of the realtime idle wait: a stop request ends the wait at once (this runs on the
+        // run's own thread at a boundary, never in the signal handler).
+        let host_wake = board.host_wake();
+        let poll_host_stop = |bus: &od_machine::MachineBus| {
+            if let Some(flag) = &stop_flag
+                && flag.load(std::sync::atomic::Ordering::Acquire)
+                && !host_stop_issued.swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                if !request_host_shutdown(bus) {
+                    // The guest cannot be stopped at a boundary (the register is not there): a run that
+                    // would go on forever behind a lost stop is ended with a refusal. Nothing is
+                    // published (not a clean boundary); the state files keep their last pair.
+                    let report = failure(
+                        "run_error",
+                        "host_stop",
+                        "the stop request could not be delivered to the guest".to_owned(),
+                    );
+                    let _ = emit(report, 5);
+                    std::process::exit(5);
+                }
+                host_wake.notify();
+            }
+        };
+        // The input channel (`--input-fd`) is rebound to this board and read at the same safe
+        // points as the SIGTERM flag.
+        apply_idle_pacing(&mut board, diagnostics.idle_pacing);
+        // The live COM1 file sees every byte of every board.
+        if let Some(live) = &diagnostics.com1_live {
+            board.set_com1_observer(live.observer());
+        }
+        // The shared epoch learns about the board first, then the channels are bound to it.
+        if let Some(epoch) = &diagnostics.epoch {
+            epoch.new_board();
+        }
+        if let Some(input) = &input {
+            input
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .attach(&board);
+        }
+        // The interleaved loop calls the channels at every quantum (at most 4096 instructions):
+        // while nothing is queued most calls return at once. The parallel observer is already
+        // sparse.
+        let quantum_skip = if diagnostics.parallel {
+            0
+        } else {
+            QUANTUM_SKIP
+        };
+        if let Some(input) = &input {
+            input
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .set_quantum_skip(quantum_skip);
+        }
+        if let Some(frame) = &frame {
+            let mut frame = frame
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            frame.new_board();
+            frame.set_quantum_skip(quantum_skip);
+        }
+        let step_input = || {
+            if let Some(input) = &input {
+                input
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .step();
+            }
+        };
+        let step_frame = |bus: &od_machine::MachineBus, display: &od_machine::DisplayHandle| {
+            if let Some(frame) = &frame {
+                frame
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .step(bus, display);
+            }
+        };
+        let frame_journal = diagnostics.parallel
             && diagnostics
                 .journal
                 .as_ref()
-                .is_some_and(|journal| journal.frame_interval().is_some())
+                .is_some_and(|journal| journal.frame_interval().is_some());
+        let run = if diagnostics.parallel
+            && !frame_journal
+            && (stop_flag.is_some() || input.is_some() || frame.is_some())
         {
+            let callback = |_now,
+                            _retired,
+                            bus: &od_machine::MachineBus,
+                            display: &od_machine::DisplayHandle| {
+                poll_host_stop(bus);
+                step_input();
+                step_frame(bus, display);
+            };
+            let observer = od_machine::ParallelFrameObserver::new(HOST_STOP_POLL_NS, &callback)
+                .expect("positive interval");
+            od_machine::run_firmware_unified_guest_with_parallel_frames(
+                &mut board,
+                budget,
+                mark_rip,
+                trace_calls.to_vec(),
+                trace_system_table,
+                op_histogram_path.is_some(),
+                guest,
+                &observer,
+            )
+        } else if frame_journal {
             let journal = diagnostics.journal.as_mut().expect("checked");
             let interval = journal
                 .frame_interval()
@@ -2550,6 +2846,8 @@ fn boot(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .parallel_frame(now, retired, bus, display);
+                poll_host_stop(bus);
+                step_input();
             };
             let observer = od_machine::ParallelFrameObserver::new(interval, &callback)
                 .expect("positive interval");
@@ -2564,9 +2862,18 @@ fn boot(
                 &observer,
             )
         } else if !diagnostics.parallel
-            && (diagnostics.journal.is_some() || !diagnostics.scheduled_xhci.is_empty())
+            && (diagnostics.journal.is_some()
+                || !diagnostics.scheduled_xhci.is_empty()
+                || stop_flag.is_some()
+                || input.is_some()
+                || frame.is_some())
         {
             let journal = &mut diagnostics.journal;
+            // In `--idle-pacing realtime` the hook is also called from the idle wait, once per chunk,
+            // with the progress of the last quantum again: the stop flag, the input channel and the
+            // frame channel are looked at every time (they keep their own rates), but the journal and
+            // the xHCI schedule see each quantum boundary once.
+            let mut last_quanta = None;
             od_machine::run_firmware_unified_guest_with_quantum_hook(
                 &mut board,
                 budget,
@@ -2576,6 +2883,19 @@ fn boot(
                 op_histogram_path.is_some(),
                 guest,
                 |board, progress| {
+                    poll_host_stop(board.bus());
+                    step_input();
+                    if let Some(frame) = &frame {
+                        let mut frame = frame
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if frame.due() {
+                            frame.look_now(board.bus(), &board.display());
+                        }
+                    }
+                    if last_quanta.replace(progress.quanta) == Some(progress.quanta) {
+                        return;
+                    }
                     if let Some(journal) = journal {
                         journal.at_boundary(board, progress);
                     }
@@ -2760,7 +3080,7 @@ fn boot(
         let mut inputs = json!({
             "image_sha256": sha256_hex(image),
             "handoff_sha256": handoff_sha256,
-            "budget": budget,
+            "budget": budget_json(budget),
             "fv_app": config.fv_app.map(|app| format!("{app:?}")),
             "tpm": config.tpm.is_some(),
             "nvram_in_sha256": match &config.nvram {
@@ -2887,7 +3207,7 @@ fn boot(
         "quanta": report.quanta,
         "rip": format!("0x{:016x}", state.rip),
         "activity": state.activity.map(|activity| format!("{activity:?}")),
-        "budget": budget,
+        "budget": budget_json(budget),
         "tsc_hz": report.tsc_hz,
         "time_step_ns_per_instruction": FIRMWARE_EXECUTION_CYCLE_NS,
         "virtual_ns": report.virtual_ns,
@@ -2959,6 +3279,33 @@ fn boot(
             MachineStopReason::Reset => "Reset",
             MachineStopReason::Shutdown => "Shutdown",
         }));
+    }
+    if let Some(input) = &input {
+        let mut input = input
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        result["input"] = input.report();
+        input.detach();
+    }
+    if let Some(frame) = &frame {
+        let mut frame = frame
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The last frame of this board is published before the board goes (section 3.2).
+        frame.finish_board(board.bus(), &board.display());
+        result["frame"] = frame.report();
+    }
+    if diagnostics.stop_on_sigterm {
+        let stopped = host_stop_issued.load(std::sync::atomic::Ordering::Acquire)
+            && report.stop_reason == Some(MachineStopReason::Shutdown);
+        result["host_stop"] = json!(stopped);
+        if stopped {
+            result["host_stop_reason"] = json!(if crate::host_stop::parent_exited() {
+                "parent_exit"
+            } else {
+                "sigterm"
+            });
+        }
     }
     if let Some(handle) = &xhci {
         result["xhci"] = watch.report(&handle.snapshot());
@@ -3070,7 +3417,7 @@ fn boot(
                 "quanta": report.quanta,
                 "virtual_ns": report.virtual_ns,
                 "tsc_hz": report.tsc_hz,
-                "budget": budget,
+                "budget": budget_json(budget),
             });
             write_stop_snapshot(
                 path,
@@ -3111,6 +3458,13 @@ fn parse(args: &[String]) -> Result<Options, String> {
     let mut disks: Vec<&String> = Vec::new();
     let mut disk_write_cache = None;
     let mut tpm = false;
+    let mut stop_on_sigterm = false;
+    let mut stop_on_parent_exit = false;
+    let mut com1_live: Option<String> = None;
+    let mut idle_pacing: Option<IdlePacing> = None;
+    let mut input_fd: Option<i32> = None;
+    let mut frame_shm_fd: Option<i32> = None;
+    let mut frame_interval_ms: Option<u64> = None;
     let mut xhci = false;
     let mut xhci_keys: Option<Vec<(u8, bool)>> = None;
     let mut scheduled_xhci: Vec<(u64, u8, bool)> = Vec::new();
@@ -3147,6 +3501,16 @@ fn parse(args: &[String]) -> Result<Options, String> {
         let name = args[index].as_str();
         if name == "--parallel" && !parallel {
             parallel = true;
+            index += 1;
+            continue;
+        }
+        if name == "--stop-on-sigterm" && !stop_on_sigterm {
+            stop_on_sigterm = true;
+            index += 1;
+            continue;
+        }
+        if name == "--stop-on-parent-exit" && !stop_on_parent_exit {
+            stop_on_parent_exit = true;
             index += 1;
             continue;
         }
@@ -3217,6 +3581,39 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--disk-write-cache" if disk_write_cache.is_none() => {
                 disk_write_cache = Some(value.clone())
             }
+            "--input-fd" if input_fd.is_none() => {
+                input_fd = Some(value.parse::<i32>().ok().filter(|fd| *fd > 2).ok_or_else(
+                    || format!("invalid --input-fd '{value}'; expected a descriptor above 2"),
+                )?);
+            }
+            "--com1-live" if com1_live.is_none() => com1_live = Some(value.clone()),
+            "--idle-pacing" if idle_pacing.is_none() => {
+                idle_pacing = Some(match value.as_str() {
+                    "instant" => IdlePacing::Instant,
+                    "realtime" => IdlePacing::Realtime,
+                    other => {
+                        return Err(format!(
+                            "invalid --idle-pacing '{other}'; expected instant or realtime"
+                        ));
+                    }
+                });
+            }
+            "--frame-shm-fd" if frame_shm_fd.is_none() => {
+                frame_shm_fd = Some(value.parse::<i32>().ok().filter(|fd| *fd > 2).ok_or_else(
+                    || format!("invalid --frame-shm-fd '{value}'; expected a descriptor above 2"),
+                )?);
+            }
+            "--frame-interval-ms" if frame_interval_ms.is_none() => {
+                frame_interval_ms = Some(
+                    value
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|ms| (1..=60_000).contains(ms))
+                        .ok_or_else(|| {
+                            format!("invalid --frame-interval-ms '{value}'; expected 1..=60000")
+                        })?,
+                );
+            }
             "--xhci-keys" if xhci_keys.is_none() => xhci_keys = Some(parse_xhci_keys(value)?),
             "--xhci-keys-at" if schedule_segments < 2 => {
                 let (at, list) = value
@@ -3258,11 +3655,15 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 framebuffer_out = Some(value.clone())
             }
             "--reset-restarts" if reset_restarts.is_none() => {
-                reset_restarts = Some(
+                // `unlimited` (an installed system resets as often as an update wants): the
+                // largest limit; the per-boot artifacts of a run are then not bounded by it either.
+                reset_restarts = Some(if value == "unlimited" {
+                    u32::MAX
+                } else {
                     value
                         .parse::<u32>()
-                        .map_err(|_| format!("invalid --reset-restarts '{value}'"))?,
-                );
+                        .map_err(|_| format!("invalid --reset-restarts '{value}'"))?
+                });
             }
             "--reboot-cycles" if reboot_cycles.is_none() => {
                 reboot_cycles = Some(
@@ -3319,11 +3720,13 @@ fn parse(args: &[String]) -> Result<Options, String> {
                 );
             }
             "--budget" if budget.is_none() => {
-                budget = Some(
+                budget = Some(if value == "unlimited" {
+                    UNLIMITED_BUDGET
+                } else {
                     value
                         .parse::<u64>()
-                        .map_err(|_| format!("invalid --budget '{value}'"))?,
-                );
+                        .map_err(|_| format!("invalid --budget '{value}'"))?
+                });
             }
             "--fv-app" if fv_app.is_none() => {
                 fv_app = Some(parse_app(value)?);
@@ -3408,7 +3811,19 @@ fn parse(args: &[String]) -> Result<Options, String> {
     if xhci_keys.is_some() && !xhci {
         return Err("--xhci-keys requires --xhci".to_owned());
     }
-    if unified && xhci && scheduled_xhci.is_empty() {
+    if input_fd.is_some() && !xhci {
+        return Err("--input-fd requires --xhci".to_owned());
+    }
+    if input_fd.is_some() && (xhci_keys.is_some() || !scheduled_xhci.is_empty()) {
+        return Err("--input-fd cannot be combined with --xhci-keys or --xhci-keys-at".to_owned());
+    }
+    // The two-vCPU Windows loops serve the controller themselves (between quanta, on BAR0 writes,
+    // while idle), so an installed system keeps its xHCI with no input source behind it; the other
+    // unified boards only have the diagnostic schedule to feed the controller. `--xhci-keys` types
+    // only in the firmware loop, so in the unified loop it stays refused: its keys would be lost.
+    let controller_alone_ok =
+        guest == Some(od_machine::UnifiedGuest::Windows) && vcpus == Some(2) && xhci_keys.is_none();
+    if unified && xhci && scheduled_xhci.is_empty() && input_fd.is_none() && !controller_alone_ok {
         return Err(
             "--xhci with --cpu-loop unified requires feature-gated scheduled input".to_owned(),
         );
@@ -3463,6 +3878,30 @@ fn parse(args: &[String]) -> Result<Options, String> {
     }
     if tpm_log && !tpm {
         return Err("--tpm-log requires --tpm".to_owned());
+    }
+    // The stop is polled at the quantum boundaries of the two-vCPU Windows loops (interleaved
+    // and parallel), where a running guest always has them (timer ticks); the single-vCPU unified
+    // loop has no boundary while nothing but the budget bounds a quantum, so it is refused.
+    if stop_on_sigterm
+        && (!unified || guest != Some(od_machine::UnifiedGuest::Windows) || vcpus != Some(2))
+    {
+        return Err(
+            "--stop-on-sigterm requires --cpu-loop unified --guest windows --vcpus 2".to_owned(),
+        );
+    }
+    if idle_pacing == Some(IdlePacing::Realtime)
+        && (!unified || guest != Some(od_machine::UnifiedGuest::Windows) || vcpus != Some(2))
+    {
+        return Err(
+            "--idle-pacing requires --cpu-loop unified --guest windows --vcpus 2".to_owned(),
+        );
+    }
+    if idle_pacing == Some(IdlePacing::Realtime) && !stop_on_sigterm {
+        // A realtime idle wait has no way out but a host stop or a guest shutdown.
+        return Err("--idle-pacing realtime requires --stop-on-sigterm".to_owned());
+    }
+    if stop_on_parent_exit && !stop_on_sigterm {
+        return Err("--stop-on-parent-exit requires --stop-on-sigterm".to_owned());
     }
     if (tpm_state_in.is_some() || tpm_state_out.is_some()) && !tpm {
         return Err("--tpm-state-in and --tpm-state-out require --tpm".to_owned());
@@ -3631,8 +4070,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
     {
         return Err("scheduled xHCI input needs feature-gated three-disk unified Windows 1-vCPU PCI, without parallel, reset, or legacy keys".to_owned());
     }
-    let parallel_candidate =
-        cfg!(feature = "s8-20-nvme-fixture") && extra_disks.len() == 2 && vcpus == 2 && parallel;
+    let parallel_candidate = is_parallel_candidate(parallel, vcpus, extra_disks.len());
     if !extra_disks.is_empty()
         && (!unified
             || guest != Some(od_machine::UnifiedGuest::Windows)
@@ -3643,7 +4081,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
             || reboot_cycles.is_some())
     {
         return Err(
-            "multiple --disk requires S8-20 fixture unified Windows with one or two interleaved vCPUs and --nvme-pci".to_owned(),
+            "multiple --disk requires S8-20 fixture unified Windows with --nvme-pci and either one or two vCPUs interleaved or two vCPUs in --parallel (a disk set of the install route: [target], [media, target] or [media, target, payload])".to_owned(),
         );
     }
     let turbo_order = turbo_order.unwrap_or(if parallel {
@@ -3676,8 +4114,36 @@ fn parse(args: &[String]) -> Result<Options, String> {
     if parallel && turbo_order != od_machine::MemoryOrder::Tso {
         return Err("--parallel requires --turbo-order tso".to_owned());
     }
-    if parallel && (cr0_log.is_some() || xhci || (phase_log.is_some() && !parallel_candidate)) {
-        return Err("--parallel does not support --cr0-log, --xhci or --phase-log".to_owned());
+    if parallel && (cr0_log.is_some() || (phase_log.is_some() && !parallel_candidate)) {
+        return Err("--parallel does not support --cr0-log or --phase-log".to_owned());
+    }
+    if input_fd.is_some() && input_fd == frame_shm_fd {
+        return Err("--input-fd and --frame-shm-fd name the same descriptor".to_owned());
+    }
+    if input_fd.is_some() {
+        if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            return Err("--input-fd needs macOS on arm64".to_owned());
+        }
+        if !unified || guest != Some(od_machine::UnifiedGuest::Windows) || vcpus != 2 {
+            return Err(
+                "--input-fd requires --cpu-loop unified --guest windows --vcpus 2".to_owned(),
+            );
+        }
+    }
+    if frame_interval_ms.is_some() && frame_shm_fd.is_none() {
+        return Err("--frame-interval-ms requires --frame-shm-fd".to_owned());
+    }
+    if frame_shm_fd.is_some() {
+        if !unified || guest != Some(od_machine::UnifiedGuest::Windows) || vcpus != 2 {
+            return Err(
+                "--frame-shm-fd requires --cpu-loop unified --guest windows --vcpus 2".to_owned(),
+            );
+        }
+    }
+    if parallel && framebuffer.is_some() && (input_fd.is_some() || frame_shm_fd.is_some()) {
+        // The parallel loop polls the channels at the period of its frame observer, which with
+        // frame dumps is the dump period.
+        return Err("--input-fd and --frame-shm-fd with --parallel cannot be combined with --framebuffer-every".to_owned());
     }
     if turbo_order == od_machine::MemoryOrder::Tso && vcpus != 1 && !parallel {
         return Err("--turbo-order tso requires --vcpus 1".to_owned());
@@ -3699,6 +4165,10 @@ fn parse(args: &[String]) -> Result<Options, String> {
         nvme_mdts,
         com1_out,
         budget: budget.ok_or_else(|| format!("--budget is required; usage: {USAGE}"))?,
+        stop_on_sigterm,
+        stop_on_parent_exit,
+        com1_live,
+        idle_pacing: idle_pacing.unwrap_or_default(),
         fv_app,
         nvram_reboot_out,
         nvram_in,
@@ -3717,6 +4187,12 @@ fn parse(args: &[String]) -> Result<Options, String> {
         xhci,
         xhci_keys: xhci_keys.unwrap_or_default(),
         scheduled_xhci,
+        input_fd,
+        frame_shm_fd,
+        frame_interval: frame_interval_ms.map_or(
+            crate::frame_channel::DEFAULT_INTERVAL,
+            std::time::Duration::from_millis,
+        ),
         reboot_cycles,
         reset_restarts,
         reboot_kind,
@@ -4103,8 +4579,11 @@ fn failure(status: &str, kind: &str, detail: String) -> Value {
     })
 }
 
+/// Prints the report. A reader that is gone (EPIPE: the parent died, which is the very case of
+/// `--stop-on-parent-exit`) is no reason to panic with code 101: the exit code stays the run's own.
 fn emit(value: Value, code: u8) -> ExitCode {
-    println!("{value}");
+    use std::io::Write as _;
+    let _ = writeln!(io::stdout().lock(), "{value}");
     ExitCode::from(code)
 }
 
@@ -4554,7 +5033,13 @@ mod tests {
         let options = parse(&unified_with(&parallel)).unwrap();
         assert!(options.parallel);
         assert_eq!(options.turbo_order, od_machine::MemoryOrder::Tso);
-        for extra in [["--cr0-log", "2"], ["--phase-log", "log"]] {
+        // `--phase-log` is accepted in the parallel candidate (feature builds): the phase journal is
+        // the only journal the parallel loop supports.
+        let mut refused_extras = vec![["--cr0-log", "2"]];
+        if !cfg!(feature = "s8-20-nvme-fixture") {
+            refused_extras.push(["--phase-log", "log"]);
+        }
+        for extra in refused_extras {
             let mut args = parallel.to_vec();
             args.extend(extra);
             assert!(parse(&unified_with(&args)).is_err());
@@ -4915,15 +5400,13 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn private_tpm_state_io_refuses_links_large_files_and_replacement() {
+    fn private_tpm_state_io_refuses_links_and_large_files() {
         use std::os::unix::fs::{PermissionsExt, symlink};
         let dir = TempDir::new("private-tpm-state-io");
         fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o700)).unwrap();
         let state = dir.join("state");
         let path = state.to_str().unwrap();
-        write_tpm_state(path, b"synthetic").unwrap();
-        assert_eq!(read_tpm_state(path).unwrap(), b"synthetic");
-        assert!(write_tpm_state(path, b"replacement").is_err());
+        replace_tpm_state(path, b"synthetic").unwrap();
         assert_eq!(read_tpm_state(path).unwrap(), b"synthetic");
         let link = dir.join("link");
         symlink(&state, &link).unwrap();
@@ -6373,5 +6856,645 @@ mod tests {
                 .ok()
                 .expect("writer after the reader"),
         );
+    }
+
+    fn unified_with_args(extra: &[&str]) -> Result<Options, String> {
+        let mut values = vec![
+            "--image",
+            "rom.bin",
+            "--com1-out",
+            "c",
+            "--cpu-loop",
+            "unified",
+            "--guest",
+            "windows",
+        ];
+        values.extend_from_slice(extra);
+        parse(&args(&values))
+    }
+
+    /// The three disk sets of the install route run in `--parallel`, with and without the xHCI and its
+    /// channels, together with a phase log and `--reset-restarts` (what `windows-install run` passes).
+    #[test]
+    #[cfg(feature = "s8-20-nvme-fixture")]
+    fn every_disk_set_of_the_install_route_is_accepted_in_parallel() {
+        let sets: [&[&str]; 3] = [
+            &["--disk", "target"],
+            &["--disk", "media,ro", "--disk", "target"],
+            &[
+                "--disk", "media,ro", "--disk", "target", "--disk", "payload",
+            ],
+        ];
+        for (index, disks) in sets.iter().enumerate() {
+            for xhci in [false, true] {
+                for restarts in [false, true] {
+                    let mut values = vec![
+                        "--budget",
+                        "unlimited",
+                        "--vcpus",
+                        "2",
+                        "--nvme-pci",
+                        "--parallel",
+                        "--phase-log",
+                        "p.jsonl",
+                    ];
+                    values.extend_from_slice(disks);
+                    if xhci {
+                        values.extend(["--xhci", "--input-fd", "6", "--frame-shm-fd", "7"]);
+                    }
+                    if restarts {
+                        values.extend(["--reset-restarts", "unlimited"]);
+                    }
+                    let options = unified_with_args(&values).unwrap_or_else(|error| {
+                        panic!("disk set {index}, xhci {xhci}, restarts {restarts}: {error}")
+                    });
+                    assert!(options.parallel && options.xhci == xhci);
+                }
+            }
+        }
+        // Not accepted: three or more extra disks, or one vCPU in parallel.
+        assert!(
+            unified_with_args(&[
+                "--vcpus",
+                "2",
+                "--nvme-pci",
+                "--parallel",
+                "--disk",
+                "a",
+                "--disk",
+                "b",
+                "--disk",
+                "c",
+                "--disk",
+                "d",
+                "--budget",
+                "1"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn stop_on_sigterm_and_an_unlimited_budget_are_parsed() {
+        let options =
+            unified_with_args(&["--budget", "unlimited", "--stop-on-sigterm", "--vcpus", "2"])
+                .unwrap();
+        assert!(options.stop_on_sigterm);
+        assert_eq!(options.budget, UNLIMITED_BUDGET);
+        assert_eq!(budget_json(UNLIMITED_BUDGET), json!("unlimited"));
+        assert_eq!(budget_json(7), json!(7));
+        // A given budget keeps its number; the flag is off unless asked for.
+        let options = unified_with_args(&["--budget", "12345"]).unwrap();
+        assert!(!options.stop_on_sigterm);
+        assert_eq!(options.budget, 12345);
+        // Neither a number nor the word.
+        assert!(unified_with_args(&["--budget", "Unlimited"]).is_err());
+        assert!(unified_with_args(&["--budget", "-1"]).is_err());
+        // Twice, and outside the unified loop, is refused.
+        assert!(
+            unified_with_args(&[
+                "--budget",
+                "1",
+                "--stop-on-sigterm",
+                "--stop-on-sigterm",
+                "--vcpus",
+                "2"
+            ])
+            .is_err()
+        );
+        // Only the two-vCPU Windows loops poll it.
+        assert!(unified_with_args(&["--budget", "1", "--stop-on-sigterm"]).is_err());
+        assert!(
+            parse(&args(&[
+                "--image",
+                "rom.bin",
+                "--com1-out",
+                "c",
+                "--budget",
+                "1",
+                "--cpu-loop",
+                "unified",
+                "--guest",
+                "linux",
+                "--stop-on-sigterm",
+            ]))
+            .is_err()
+        );
+        let plain = parse(&args(&[
+            "--image",
+            "rom.bin",
+            "--com1-out",
+            "c",
+            "--budget",
+            "1",
+            "--stop-on-sigterm",
+        ]));
+        assert!(plain.err().unwrap().contains("--cpu-loop unified"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_a_private_file_is_atomic_private_and_leaves_nothing_behind() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = TempDir::new("replace-private");
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o700)).unwrap();
+        let target = dir.join("nvram.bin");
+        let path = target.to_str().unwrap();
+        // Created with mode 0600.
+        replace_private_file(path, b"first").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"first");
+        assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o600);
+        // Replaced by a new inode (rename), also over a looser file; a reader that had the old
+        // file open keeps reading the old bytes whole.
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        let old_inode = fs::metadata(&target).unwrap().ino();
+        let mut reader = File::open(&target).unwrap();
+        replace_private_file(path, b"second, longer").unwrap();
+        let mut seen = Vec::new();
+        reader.read_to_end(&mut seen).unwrap();
+        assert_eq!(seen, b"first");
+        assert_eq!(fs::read(&target).unwrap(), b"second, longer");
+        assert_ne!(fs::metadata(&target).unwrap().ino(), old_inode);
+        assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o600);
+        // No temporary file stays.
+        let names: Vec<_> = fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("nvram.bin")]);
+        // A missing directory is an error and creates nothing.
+        let missing = dir.join("absent").join("x");
+        assert!(replace_private_file(missing.to_str().unwrap(), b"x").is_err());
+        // The TPM variant keeps the directory and size rules.
+        let state = dir.join("tpm-state");
+        replace_tpm_state(state.to_str().unwrap(), b"a").unwrap();
+        replace_tpm_state(state.to_str().unwrap(), b"b").unwrap();
+        assert_eq!(read_tpm_state(state.to_str().unwrap()).unwrap(), b"b");
+        let big = vec![0u8; TPM_STATE_MAX_BYTES as usize + 1];
+        assert!(replace_tpm_state(state.to_str().unwrap(), &big).is_err());
+        assert_eq!(read_tpm_state(state.to_str().unwrap()).unwrap(), b"b");
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(replace_tpm_state(state.to_str().unwrap(), b"c").is_err());
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// Bundle mode: the NVRAM and the TPM state are read from and written to the same paths, at
+    /// every reset boundary and at the end of the run.
+    #[cfg(unix)]
+    #[test]
+    fn the_reset_boundary_replaces_the_input_files_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new("reset-boundary");
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o700)).unwrap();
+        let nvram = dir.join("nvram.bin");
+        let tpm = dir.join("tpm.state");
+        let (nvram_path, tpm_path) = (nvram.to_str().unwrap(), tpm.to_str().unwrap());
+        fs::write(&nvram, b"old nvram").unwrap();
+        fs::write(&tpm, b"old tpm").unwrap();
+        fs::set_permissions(&tpm, fs::Permissions::from_mode(0o600)).unwrap();
+        let com1 = dir.join("com1.txt");
+        let options = parse(&args(&[
+            "--image",
+            "rom.bin",
+            "--com1-out",
+            com1.to_str().unwrap(),
+            "--budget",
+            "1",
+            "--cpu-loop",
+            "unified",
+            "--guest",
+            "windows",
+            "--nvram-in",
+            nvram_path,
+            "--nvram-out",
+            nvram_path,
+            "--tpm",
+            "--tpm-state-in",
+            tpm_path,
+            "--tpm-state-out",
+            tpm_path,
+        ]))
+        .unwrap();
+        validate_nvram_paths(&options).expect("the NVRAM output may name its input");
+        validate_tpm_paths(&options).expect("the TPM output may name its input");
+        publish_reset_boundary(
+            &options,
+            Some(b"nvram after reset 1"),
+            Some(b"tpm after reset 1"),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&nvram).unwrap(), b"nvram after reset 1");
+        assert_eq!(read_tpm_state(tpm_path).unwrap(), b"tpm after reset 1");
+        publish_reset_boundary(
+            &options,
+            Some(b"nvram after reset 2"),
+            Some(b"tpm after reset 2"),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&nvram).unwrap(), b"nvram after reset 2");
+        assert_eq!(read_tpm_state(tpm_path).unwrap(), b"tpm after reset 2");
+        // Nothing to write (no TPM bound) leaves the file as it is.
+        publish_reset_boundary(&options, None, None).unwrap();
+        assert_eq!(read_tpm_state(tpm_path).unwrap(), b"tpm after reset 2");
+        // A different output path still refuses an existing TPM file and an aliased image.
+        let other = dir.join("other.state");
+        fs::write(&other, b"x").unwrap();
+        let mut distinct = options;
+        distinct.tpm_state_out = Some(other.to_str().unwrap().to_owned());
+        assert!(validate_tpm_paths(&distinct).is_err());
+        let onto_image = parse(&args(&[
+            "--image",
+            nvram_path,
+            "--com1-out",
+            "c",
+            "--budget",
+            "1",
+            "--nvram-out",
+            nvram_path,
+        ]))
+        .unwrap();
+        assert!(validate_nvram_paths(&onto_image).is_err());
+    }
+
+    /// The source of the cold-start NVRAM for `od-install` builds the defaults-mode store the
+    /// `prepare-secure-boot-nvram defaults` command writes (it needs the external `openssl`).
+    #[test]
+    fn the_runner_implements_the_install_nvram_source() {
+        use od_install::nvram::{SecureBootNvramSource, secure_boot_defaults_nvram};
+        let source = RunnerNvramSource;
+        let snapshot = source.secure_boot_defaults().expect("openssl is installed");
+        assert_eq!(snapshot.len(), NVRAM_SNAPSHOT_BYTES);
+        // It is a usable `--nvram-in`: the machine accepts it as a snapshot.
+        assert!(od_machine::verify_nvram_snapshot(&snapshot).is_ok());
+        let dir = TempDir::new("install-nvram-source");
+        let out = dir.join("nvram.bin");
+        let file = secure_boot_defaults_nvram(&source, &out).unwrap();
+        assert_eq!(file.size_bytes as usize, NVRAM_SNAPSHOT_BYTES);
+        assert_eq!(
+            read_nvram_snapshot(out.to_str().unwrap()).unwrap().len(),
+            file.size_bytes as usize
+        );
+        // Setup mode is the same store without keys and differs from defaults.
+        let setup = secure_boot_snapshot(None, None).unwrap();
+        assert_ne!(setup, snapshot);
+        // A prior snapshot keeps its other variables: resetting the keys of the defaults store
+        // into setup mode gives the setup store again.
+        assert_eq!(secure_boot_snapshot(Some(&snapshot), None).unwrap(), setup);
+    }
+
+    /// SIGTERM during `JMP $` with an unlimited budget: the run ends as a guest shutdown at the
+    /// next quantum boundary, with `host_stop: true`, for the interleaved two-vCPU loop and the
+    /// parallel one. The signal is repeated until the run returns, so a
+    /// slow start cannot lose it.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn sigterm_ends_a_unified_run_in_every_loop_with_the_outputs_available() {
+        unsafe extern "C" {
+            fn raise(signum: std::os::raw::c_int) -> std::os::raw::c_int;
+        }
+        let _guard = crate::host_stop::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::host_stop::install().expect("installs");
+        for (vcpus, parallel) in [(2usize, false), (2, true)] {
+            crate::host_stop::clear_for_test();
+            let dir = TempDir::new("sigterm-unified");
+            let rom = rom_with_code_and_minor(&[0xeb, 0xfe], u16::MAX);
+            let mut config = board_config(None, false, None);
+            apply_unified(&mut config);
+            config.vcpu_count = vcpus;
+            config.nvram = Some(NvramConfig::Empty);
+            let mut diagnostics = Diagnostics {
+                stop_on_sigterm: true,
+                parallel,
+                turbo_order: if parallel {
+                    od_machine::MemoryOrder::Tso
+                } else {
+                    od_machine::MemoryOrder::default()
+                },
+                ..Diagnostics::default()
+            };
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let done_for_signaller = done.clone();
+            let signaller = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                while !done_for_signaller.load(std::sync::atomic::Ordering::Acquire) {
+                    // SAFETY: `raise` is the C library function; the handler is installed above.
+                    assert_eq!(unsafe { raise(15) }, 0);
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            });
+            let started = Instant::now();
+            let result = boot(
+                &rom,
+                &config,
+                UNLIMITED_BUDGET,
+                dir.join("com1.txt").to_str().unwrap(),
+                None,
+                &[],
+                &mut diagnostics,
+                Some(od_machine::UnifiedGuest::Windows),
+                None,
+                &[],
+                None,
+                &[],
+            );
+            done.store(true, std::sync::atomic::Ordering::Release);
+            signaller.join().unwrap();
+            let run =
+                result.unwrap_or_else(|(value, _)| panic!("vcpus {vcpus} {parallel}: {value:#}"));
+            let label = format!("vcpus {vcpus} parallel {parallel}: {:#}", run.report);
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(300),
+                "{label}"
+            );
+            assert_eq!(run.report["exit"], "stopped", "{label}");
+            assert_eq!(run.report["stop_reason"], "Shutdown", "{label}");
+            assert_eq!(run.report["host_stop"], true, "{label}");
+            assert_eq!(run.report["budget"], "unlimited", "{label}");
+            assert_eq!(run.code, 0, "{label}");
+            // The state outputs are available from the stopped board.
+            assert_eq!(
+                run.board.nvram_snapshot().map(|bytes| bytes.len()),
+                Some(NVRAM_SNAPSHOT_BYTES)
+            );
+        }
+        crate::host_stop::clear_for_test();
+        crate::host_stop::restore_default_for_test();
+    }
+
+    /// Without a signal the option changes nothing: the budget ends the run and `host_stop` is
+    /// false.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn stop_on_sigterm_without_a_signal_keeps_the_budget_exit() {
+        let _guard = crate::host_stop::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::host_stop::install().expect("installs");
+        crate::host_stop::clear_for_test();
+        let dir = TempDir::new("sigterm-quiet");
+        let rom = rom_with_code_and_minor(&[0xeb, 0xfe], u16::MAX);
+        let mut config = board_config(None, false, None);
+        apply_unified(&mut config);
+        let mut diagnostics = Diagnostics {
+            stop_on_sigterm: true,
+            ..Diagnostics::default()
+        };
+        let run = boot(
+            &rom,
+            &config,
+            20_000,
+            dir.join("com1.txt").to_str().unwrap(),
+            None,
+            &[],
+            &mut diagnostics,
+            Some(od_machine::UnifiedGuest::Windows),
+            None,
+            &[],
+            None,
+            &[],
+        )
+        .unwrap_or_else(|(value, _)| panic!("{value:#}"));
+        assert_eq!(run.report["host_stop"], false, "{:#}", run.report);
+        assert_eq!(run.report["exit"], "budget_exhausted", "{:#}", run.report);
+        assert_eq!(run.report["budget"], 20_000);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn com1_live_is_a_file_of_its_own_by_identity_not_by_spelling() {
+        let dir = std::env::temp_dir().join(format!("od-com1-live-alias-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("com1.txt");
+        fs::write(&out, b"").unwrap();
+        let link = dir.join("link.txt");
+        std::os::unix::fs::symlink(&out, &link).unwrap();
+        let text = |path: &Path| path.to_str().unwrap().to_owned();
+        let others = [
+            ("--com1-out", text(&out)),
+            ("--image", text(&dir.join("rom"))),
+        ];
+        let others: Vec<(&str, &str)> = others.iter().map(|(a, b)| (*a, b.as_str())).collect();
+        // The same file under another spelling (a link; a path with `..`) is refused.
+        assert!(com1_live_distinct(&text(&link), &others).is_err());
+        let dotted = dir.join("sub/../com1.txt");
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        assert!(com1_live_distinct(&text(&dotted), &others).is_err());
+        // A file of its own is fine.
+        assert!(com1_live_distinct(&text(&dir.join("live.txt")), &others).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_installed_system_keeps_its_controller_without_an_input_source() {
+        // Two-vCPU Windows: `--xhci` alone is accepted (the loops serve the controller).
+        let windows = |extra: &[&str]| {
+            let mut values = vec!["--budget", "1", "--xhci"];
+            values.extend_from_slice(extra);
+            unified_with_args(&values)
+        };
+        assert!(windows(&["--vcpus", "2"]).unwrap().xhci);
+        // Any other unified board still needs the schedule (or the channel) behind the controller.
+        assert!(windows(&[]).is_err());
+        assert!(windows(&["--vcpus", "4"]).is_err());
+        let linux = parse(&args(&[
+            "--image",
+            "rom.bin",
+            "--com1-out",
+            "c",
+            "--budget",
+            "1",
+            "--cpu-loop",
+            "unified",
+            "--guest",
+            "linux",
+            "--vcpus",
+            "2",
+            "--xhci",
+        ]));
+        assert!(linux.is_err());
+        // `--xhci-keys` types only in the firmware loop: with the unified loop it is refused,
+        // whatever the board, rather than run and lose its keys.
+        assert!(windows(&["--vcpus", "2", "--xhci-keys", "04"]).is_err());
+        assert!(
+            windows(&[
+                "--vcpus",
+                "2",
+                "--xhci-keys",
+                "04",
+                "--parallel",
+                "--turbo-order",
+                "tso"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn input_fd_needs_xhci_unified_windows_two_vcpus_and_no_schedule() {
+        let ok = unified_with_args(&["--budget", "1", "--vcpus", "2", "--xhci", "--input-fd", "5"])
+            .unwrap();
+        assert_eq!(ok.input_fd, Some(5));
+        // Interleaved and parallel both, with the xHCI the parallel loop now serves.
+        let parallel = unified_with_args(&[
+            "--budget",
+            "1",
+            "--vcpus",
+            "2",
+            "--xhci",
+            "--input-fd",
+            "5",
+            "--parallel",
+            "--turbo-order",
+            "tso",
+        ])
+        .unwrap();
+        assert!(parallel.parallel && parallel.xhci);
+        // Without the controller, a bad descriptor, twice, wrong shapes: refused.
+        let base = ["--budget", "1", "--vcpus", "2", "--xhci"];
+        for extra in [
+            &["--input-fd", "0"][..],
+            &["--input-fd", "2"],
+            &["--input-fd", "x"],
+            &["--input-fd", "5", "--input-fd", "6"],
+            &["--input-fd", "5", "--xhci-keys", "04"],
+        ] {
+            let mut values = base.to_vec();
+            values.extend_from_slice(extra);
+            assert!(unified_with_args(&values).is_err(), "{extra:?}");
+        }
+        assert!(unified_with_args(&["--budget", "1", "--vcpus", "2", "--input-fd", "5"]).is_err());
+        assert!(unified_with_args(&["--budget", "1", "--xhci", "--input-fd", "5"]).is_err());
+        assert!(
+            parse(&args(&[
+                "--image",
+                "rom.bin",
+                "--com1-out",
+                "c",
+                "--budget",
+                "1",
+                "--cpu-loop",
+                "unified",
+                "--guest",
+                "linux",
+                "--xhci",
+                "--input-fd",
+                "5",
+            ]))
+            .is_err()
+        );
+        // The xHCI alone stays refused on every unified board but the two-vCPU Windows one.
+        assert!(unified_with_args(&["--budget", "1", "--xhci"]).is_err());
+        assert!(unified_with_args(&["--budget", "1", "--vcpus", "2", "--xhci"]).is_ok());
+        // The parallel poll period is the frame period: frame dumps are refused with the channel.
+        assert!(
+            unified_with_args(&[
+                "--budget",
+                "1",
+                "--vcpus",
+                "2",
+                "--xhci",
+                "--input-fd",
+                "5",
+                "--parallel",
+                "--turbo-order",
+                "tso",
+                "--framebuffer-every",
+                "1",
+                "--framebuffer-dir",
+                "d",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn the_host_options_of_the_windows_loops_are_parsed_and_their_shapes_checked() {
+        let base = ["--budget", "unlimited", "--vcpus", "2"];
+        let with = |extra: &[&str]| {
+            let mut values = base.to_vec();
+            values.extend_from_slice(extra);
+            unified_with_args(&values)
+        };
+        // --frame-shm-fd: interleaved and parallel, with or without the input channel.
+        let ok = with(&["--frame-shm-fd", "6", "--frame-interval-ms", "10"]).unwrap();
+        assert_eq!(ok.frame_shm_fd, Some(6));
+        assert_eq!(ok.frame_interval, std::time::Duration::from_millis(10));
+        assert_eq!(
+            with(&["--frame-shm-fd", "6"]).unwrap().frame_interval,
+            crate::frame_channel::DEFAULT_INTERVAL
+        );
+        assert!(
+            with(&["--frame-shm-fd", "6", "--parallel", "--turbo-order", "tso"])
+                .unwrap()
+                .parallel
+        );
+        for bad in [
+            &["--frame-shm-fd", "2"][..],
+            &["--frame-shm-fd", "x"],
+            &["--frame-shm-fd", "6", "--frame-shm-fd", "7"],
+            &["--frame-interval-ms", "10"],
+            &["--frame-shm-fd", "6", "--frame-interval-ms", "0"],
+            &["--frame-shm-fd", "6", "--frame-interval-ms", "60001"],
+        ] {
+            assert!(with(bad).is_err(), "{bad:?}");
+        }
+        assert!(unified_with_args(&["--budget", "1", "--frame-shm-fd", "6"]).is_err());
+        // --stop-on-parent-exit needs --stop-on-sigterm.
+        let both = with(&["--stop-on-sigterm", "--stop-on-parent-exit"]).unwrap();
+        assert!(both.stop_on_sigterm && both.stop_on_parent_exit);
+        assert!(with(&["--stop-on-parent-exit"]).is_err());
+        assert!(
+            with(&[
+                "--stop-on-sigterm",
+                "--stop-on-parent-exit",
+                "--stop-on-parent-exit"
+            ])
+            .is_err()
+        );
+        // --com1-live is a path of its own.
+        assert_eq!(
+            with(&["--com1-live", "live.txt"])
+                .unwrap()
+                .com1_live
+                .as_deref(),
+            Some("live.txt")
+        );
+        // The comparison with `--com1-out` and `--image` is by file identity at the start of the
+        // run (`com1_live_distinct`), not by the spelling of the parser's text.
+        // --idle-pacing.
+        assert_eq!(with(&[]).unwrap().idle_pacing, IdlePacing::Instant);
+        assert_eq!(
+            with(&["--idle-pacing", "realtime", "--stop-on-sigterm"])
+                .unwrap()
+                .idle_pacing,
+            IdlePacing::Realtime
+        );
+        assert_eq!(
+            with(&["--idle-pacing", "instant"]).unwrap().idle_pacing,
+            IdlePacing::Instant
+        );
+        assert!(with(&["--idle-pacing", "fast"]).is_err());
+        assert!(unified_with_args(&["--budget", "1", "--idle-pacing", "realtime"]).is_err());
+        // `realtime` needs `--stop-on-sigterm` (an idle wait has no other way out).
+        assert!(
+            with(&["--idle-pacing", "realtime"]).is_err(),
+            "realtime without --stop-on-sigterm"
+        );
+        assert!(with(&["--idle-pacing", "realtime", "--stop-on-sigterm"]).is_ok());
+        // --reset-restarts takes a number or `unlimited` (an installed system).
+        assert_eq!(
+            with(&["--reset-restarts", "32"]).unwrap().reset_restarts,
+            Some(32)
+        );
+        assert_eq!(
+            with(&["--reset-restarts", "unlimited"])
+                .unwrap()
+                .reset_restarts,
+            Some(u32::MAX)
+        );
+        assert!(with(&["--reset-restarts", "many"]).is_err());
     }
 }

@@ -41,7 +41,7 @@ pub mod state;
 pub mod unattend;
 
 pub use bundle::BundleLayout;
-pub use files::{new_target_path, recreate_target};
+pub use files::{new_target_path, recreate_target, replace_file};
 pub use markers::{Completion, Evidence, MarkerError, Verdict};
 pub use nonce::Nonce;
 pub use secret::Password;
