@@ -2050,6 +2050,41 @@ pub fn deliver_software_interrupt_cpl0_set(
     return_rip: u64,
     context: AccessContext,
 ) -> SoftwareInterruptDelivery {
+    deliver_gate_cpl0_set(state, memory, vector, return_rip, context, true)
+}
+
+/// S8-24: the single-step trap (`#DB`, vector 1, no error code) after a retired instruction with
+/// `RFLAGS.TF` set. It is a trap: `return_rip` is the next instruction. Delivery is that of
+/// [`deliver_software_interrupt_cpl0_set`] without the gate DPL check (the processor raises the
+/// exception itself, SDM Vol. 3 §6.12.1.1 applies the DPL rule to software interrupts only); the
+/// image of RFLAGS keeps TF and the gate clears it (an interrupt gate clears TF, IF). DR6.BS is set
+/// once the gate is entered; a delivery that aborts leaves DR6 untouched.
+pub fn deliver_debug_trap_cpl0_set(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    return_rip: u64,
+    context: AccessContext,
+) -> SoftwareInterruptDelivery {
+    let delivery = deliver_gate_cpl0_set(state, memory, 1, return_rip, context, false);
+    if matches!(delivery, SoftwareInterruptDelivery::Delivered { .. }) {
+        // DR6.BS (bit 14) tells the handler it is a single step; the other DR6 bits are sticky
+        // (software clears them), and an unwritten DR6 reads as its reset value.
+        const DR6_RESET: u64 = 0xffff_0ff0;
+        const DR6_BS: u64 = 1 << 14;
+        let dr6 = state.debug_registers[6].unwrap_or(DR6_RESET);
+        state.debug_registers[6] = Some(dr6 | DR6_BS);
+    }
+    delivery
+}
+
+fn deliver_gate_cpl0_set(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    vector: u8,
+    return_rip: u64,
+    context: AccessContext,
+    check_dpl: bool,
+) -> SoftwareInterruptDelivery {
     let Some(from_cpl3) = delivery_source(state, context) else {
         return SoftwareInterruptDelivery::Refused;
     };
@@ -2061,7 +2096,7 @@ pub fn deliver_software_interrupt_cpl0_set(
     // The DPL check of the software form, on the gate alone (attributes byte 5 of the low qword:
     // type 0xE interrupt or 0xF trap gate with S = 0, DPL in bits 6:5), before anything else of the
     // gate or the target is examined. A gate the shared resolution below refuses stays a refusal.
-    if let Some(idtr) = state.idtr {
+    if let Some(idtr) = state.idtr.filter(|_| check_dpl) {
         let offset = u64::from(vector) * 16;
         let address = idtr.base.wrapping_add(offset);
         // A guest IDT base near the top of the address space must not overflow (the shared
@@ -2092,7 +2127,7 @@ pub fn deliver_software_interrupt_cpl0_set(
         Err(GateRefused(_)) => return SoftwareInterruptDelivery::Refused,
         Err(GateAborted { cause, .. }) => return SoftwareInterruptDelivery::Aborted(cause),
     };
-    if !software_gate_dpl_ok(if from_cpl3 { 3 } else { 0 }, gate.dpl) {
+    if check_dpl && !software_gate_dpl_ok(if from_cpl3 { 3 } else { 0 }, gate.dpl) {
         return SoftwareInterruptDelivery::GateDpl;
     }
     if from_cpl3 {

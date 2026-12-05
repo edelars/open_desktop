@@ -36,6 +36,9 @@ const IF: u64 = 1 << 9;
 const DF: u64 = 1 << 10;
 const NT: u64 = 1 << 14;
 const RF: u64 = 1 << 16;
+const VM: u64 = 1 << 17;
+const VIF: u64 = 1 << 19;
+const VIP: u64 = 1 << 20;
 const AC: u64 = 1 << 18;
 const ID: u64 = 1 << 21;
 
@@ -331,6 +334,10 @@ pub enum CompatOperation {
     Pushfd,
     /// `9D`: POPFD with the CPL3 flag rules.
     Popfd,
+    /// `66 9C`: PUSHFW (the low 16 bits of the flags image, ESP - 2).
+    Pushfw,
+    /// `66 9D`: POPFW (the low 16 bits, ESP + 2; no AC, ID or upper bits).
+    Popfw,
     /// `C9`: LEAVE.
     Leave,
     /// `C8 iw 00`: ENTER with nesting level 0.
@@ -368,6 +375,10 @@ pub enum CompatOperation {
     },
     /// `D7`: XLAT.
     Xlat { source: Segment },
+    /// `9A cp`, `FF /3`: far CALL to a code segment of the same privilege level.
+    FarCall(FarJumpTarget),
+    /// `CB`, `CA iw`: far RET; `CF`: IRETD (`iret`), to the same privilege level.
+    FarReturn { adjust: u16, iret: bool },
     /// `6C`..`6F` (INS/OUTS) and `E5`/`E7` (IN/OUT eAX, imm8): port I/O of `width` bytes. The port
     /// is `immediate`, or DX for the string forms. It has no port behind it: the step either
     /// raises #GP(0) (CPL above IOPL and the TSS permission bit map denies the port) or stops.
@@ -428,12 +439,19 @@ impl CompatOperation {
             | Self::PushImmediate(_)
             | Self::Pushfd
             | Self::Popfd
+            | Self::Pushfw
+            | Self::Popfw
             | Self::Leave
             | Self::Enter { .. }
             | Self::Pushad
             | Self::Popad
             | Self::CallRelative(_)
             | Self::Return { .. } => stack,
+            Self::FarReturn { .. } => stack,
+            Self::FarCall(FarJumpTarget::Direct { .. }) => stack,
+            Self::FarCall(FarJumpTarget::Memory { operand, .. }) => {
+                stack | operand_segment_bit(operand)
+            }
             Self::PushMemory(operand) | Self::PopMemory(operand) => {
                 stack | operand_segment_bit(operand)
             }
@@ -472,7 +490,7 @@ impl CompatOperation {
     /// The flag definedness changes of a retired instruction.
     pub fn flag_effects(self) -> FlagEffects {
         match self {
-            Self::Popfd => FlagEffects {
+            Self::Popfd | Self::Popfw | Self::FarReturn { iret: true, .. } => FlagEffects {
                 defined: crate::POPFQ_INTEGER_FLAGS,
                 undefined: 0,
             },
@@ -1004,11 +1022,13 @@ fn decode_view(
             address_size: OperandSize::Dword,
             operation: Operation::Fwait,
         }),
-        0x9c | 0x9d if plain => {
-            let operation = if byte == 0x9c {
-                CompatOperation::Pushfd
-            } else {
-                CompatOperation::Popfd
+        // With `66` the 16-bit forms (POPFW/PUSHFW); REP and LOCK are refused.
+        0x9c | 0x9d if prefixes.group1.is_none() => {
+            let operation = match (byte == 0x9c, prefixes.operand_override) {
+                (true, false) => CompatOperation::Pushfd,
+                (false, false) => CompatOperation::Popfd,
+                (true, true) => CompatOperation::Pushfw,
+                (false, true) => CompatOperation::Popfw,
             };
             Ok(compat(operation, after_opcode))
         }
@@ -1075,6 +1095,34 @@ fn decode_view(
             };
             Ok(compat(operation, fetch.length))
         }
+        // Far CALL to a pointer, far RET and IRETD (same privilege level only).
+        0x9a if plain => {
+            let mut fetch = own(&mut *view, rip, after_opcode, context);
+            let offset = fetch.immediate(OperandSize::Dword)? as u32;
+            let selector = fetch.immediate(OperandSize::Word)? as u16;
+            Ok(compat(
+                CompatOperation::FarCall(FarJumpTarget::Direct { selector, offset }),
+                fetch.length,
+            ))
+        }
+        0xcb | 0xcf if plain => Ok(compat(
+            CompatOperation::FarReturn {
+                adjust: 0,
+                iret: byte == 0xcf,
+            },
+            after_opcode,
+        )),
+        0xca if plain => {
+            let mut fetch = own(&mut *view, rip, after_opcode, context);
+            let adjust = fetch.immediate(OperandSize::Word)? as u16;
+            Ok(compat(
+                CompatOperation::FarReturn {
+                    adjust,
+                    iret: false,
+                },
+                fetch.length,
+            ))
+        }
         0xea if plain => {
             let mut fetch = own(&mut *view, rip, after_opcode, context);
             let offset = fetch.immediate(OperandSize::Dword)? as u32;
@@ -1117,8 +1165,25 @@ fn decode_view(
                     };
                     return Ok(compat(operation, fetch.length));
                 }
-                // The far CALL.
-                _ => return Err(unsupported(opcode, fetch.length)),
+                // The far CALL, `m16:32` (the register form is invalid).
+                _ => {
+                    return match fetch.rm_operand(modrm, prefixes, OperandSize::Dword)? {
+                        Operand::Memory(mut operand) => {
+                            operand.segment = segment;
+                            Ok(compat(
+                                CompatOperation::FarCall(FarJumpTarget::Memory {
+                                    operand,
+                                    offset_size: OperandSize::Dword,
+                                }),
+                                fetch.length,
+                            ))
+                        }
+                        _ => Err(DecodeError::Invalid {
+                            opcode,
+                            length: fetch.length,
+                        }),
+                    };
+                }
             }
             delegate(&mut *view, rip, context, prefixes, &removed[..removed_len])
         }
@@ -1405,34 +1470,220 @@ pub(crate) fn pre_step(
     // EIP is 32 bits wide: the end of an instruction at the top of the 4 GiB code segment leaves
     // EIP at 0.
     let next_rip = u64::from((state.rip as u32).wrapping_add(u32::from(instruction.length)));
-    let outcome = match instruction.operation {
-        Operation::Compat32(operation) => {
-            let outcome = report(execute(
+    let outcome =
+        match instruction.operation {
+            Operation::Compat32(
+                CompatOperation::FarCall(_) | CompatOperation::FarReturn { .. },
+            ) if !far_transfer_admitted(state, context, Some(efer)) => Ok(unsupported),
+            Operation::Compat32(CompatOperation::FarCall(target)) => report(far_call(
                 state,
                 memory,
                 context,
-                operation,
+                target,
+                allow_compat_target,
                 next_rip,
-                rflags_defined,
-            ));
-            if matches!(outcome, Ok(StepOutcome::Advanced | StepOutcome::Branched)) {
-                *rflags_defined = operation.flag_effects().apply(*rflags_defined);
+            ))
+            .map(|outcome| match outcome {
+                StepOutcome::Advanced => unsupported,
+                other => other,
+            }),
+            Operation::Compat32(CompatOperation::FarReturn { adjust, iret }) => report(far_return(
+                state,
+                memory,
+                context,
+                adjust,
+                iret,
+                allow_compat_target,
+            ))
+            .map(|outcome| match outcome {
+                StepOutcome::Advanced => unsupported,
+                other => other,
+            }),
+            Operation::Compat32(operation) => {
+                let outcome = report(execute(
+                    state,
+                    memory,
+                    context,
+                    operation,
+                    next_rip,
+                    rflags_defined,
+                ));
+                if matches!(outcome, Ok(StepOutcome::Advanced | StepOutcome::Branched)) {
+                    *rflags_defined = operation.flag_effects().apply(*rflags_defined);
+                }
+                outcome
             }
-            outcome
-        }
-        Operation::FarJump(target) => far_jump_step(
-            state,
-            memory,
-            context,
-            target,
-            instruction.opcode.byte,
-            Some(efer),
-            allow_compat_target,
-            next_rip,
-        ),
-        _ => return Ok(None),
-    };
+            Operation::FarJump(target) => far_jump_step(
+                state,
+                memory,
+                context,
+                target,
+                instruction.opcode.byte,
+                Some(efer),
+                allow_compat_target,
+                next_rip,
+            ),
+            _ => return Ok(None),
+        };
     outcome.map(Some)
+}
+
+/// The selector and offset of a far-transfer operand: immediate, or read from memory (the fault of
+/// the operand comes first).
+fn read_far_target(
+    state: &LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    target: FarJumpTarget,
+    next_rip: u64,
+) -> Result<(u16, u64), MemoryError> {
+    Ok(match target {
+        FarJumpTarget::Direct { selector, offset } => (selector, u64::from(offset)),
+        FarJumpTarget::Memory {
+            operand,
+            offset_size,
+        } => {
+            let width = offset_size.bytes();
+            let linear = operand.access_range_address_48(state, next_rip, width + 2)?;
+            alignment_check(state, context, linear, width)?;
+            let offset = memory.read_integer(linear, context, offset_size)?;
+            alignment_check(state, context, linear + width as u64, 2)?;
+            let selector =
+                memory.read_integer(linear + width as u64, context, OperandSize::Word)? as u16;
+            (selector, offset)
+        }
+    })
+}
+
+/// A far CALL at CPL3 to a flat 32-bit code segment of the same privilege level (SDM Vol. 2A "CALL",
+/// far call, same privilege): the operand, the descriptor checks of [`resolve_far_code`], then the
+/// stack (#SS(0) when the eight bytes do not fit), then CS:EIP are pushed (CS in a dword, upper
+/// half zero) and the Accessed bit, CS and EIP are committed. A call into a 64-bit code segment is
+/// not modeled (`Advanced`, mapped to `Unsupported` by the caller).
+fn far_call(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    target: FarJumpTarget,
+    allow_compat_target: bool,
+    next_rip: u64,
+) -> Result<StepOutcome, MemoryError> {
+    const NOT_MODELED: Result<StepOutcome, MemoryError> = Ok(StepOutcome::Advanced);
+    let (selector, offset) = read_far_target(state, memory, context, target, next_rip)?;
+    let Some(code) = resolve_far_code(
+        state,
+        memory,
+        context,
+        selector,
+        offset,
+        allow_compat_target,
+    )?
+    else {
+        return NOT_MODELED;
+    };
+    if code.long {
+        return NOT_MODELED;
+    }
+    let old_esp = reg(state, Register::Rsp);
+    if old_esp < 8 {
+        return Err(MemoryError::AddressOverflow {
+            address: u64::from(old_esp),
+            length: 8,
+        });
+    }
+    let (esp, linear) = push_slot(state, old_esp, 8)?;
+    alignment_check(state, context, linear, 4)?;
+    write_dword(state, memory, context, linear, next_rip as u32)?;
+    write_dword(
+        state,
+        memory,
+        context,
+        linear + 4,
+        u32::from(state.cs_selector.unwrap_or(0x23)),
+    )?;
+    commit_far_code(state, memory, context, &code)?;
+    set_reg(state, Register::Rsp, esp);
+    Ok(StepOutcome::Branched)
+}
+
+/// A far RET (`CB`, `CA iw`) or IRETD (`CF`) at CPL3 back to a flat 32-bit code segment of the same
+/// privilege level (SDM Vol. 2A "RET", "IRET/IRETD"): EIP, CS (and EFLAGS) come off the stack
+/// (#SS(0) when they do not fit), the selector's RPL must be 3 (#GP(selector)), the descriptor
+/// checks are those of [`resolve_far_code`], and the stack, flags, CS and EIP are committed after
+/// every check. EFLAGS load as POPFD at CPL3; a set RF, VM, VIF or VIP in the image is not modeled
+/// (`Advanced`, mapped to `Unsupported`), and so is a return into a 64-bit code segment.
+fn far_return(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    adjust: u16,
+    iret: bool,
+    allow_compat_target: bool,
+) -> Result<StepOutcome, MemoryError> {
+    const NOT_MODELED: Result<StepOutcome, MemoryError> = Ok(StepOutcome::Advanced);
+    // IRETD with NT = 1 is a task return (SDM Vol. 2A IRET, IA-32e mode: #GP(0)).
+    if iret && state.rflags & NT != 0 {
+        return Err(general_protection());
+    }
+    let esp = reg(state, Register::Rsp);
+    let width = if iret { 12 } else { 8 };
+    // The slots are checked as the stack segment sees them; a transfer that wraps ESP through 0 is
+    // an address overflow (a stop of the model), not a stack fault.
+    if u64::from(esp) + width as u64 > 1 << 32 {
+        return Err(MemoryError::AddressOverflow {
+            address: u64::from(esp),
+            length: width,
+        });
+    }
+    let linear = operand_range(state, Segment::Ss, esp, width)?;
+    let offset = read_dword(state, memory, context, linear)?;
+    let selector = read_dword(state, memory, context, linear + 4)? as u16;
+    let image = if iret {
+        u64::from(read_dword(state, memory, context, linear + 8)?)
+    } else {
+        0
+    };
+    if selector & 0xfffc != 0 && selector & 3 != 3 {
+        return Err(selector_fault(13, selector));
+    }
+    if iret && image & (RF | VM | VIF | VIP) != 0 {
+        return NOT_MODELED;
+    }
+    let Some(code) = resolve_far_code(
+        state,
+        memory,
+        context,
+        selector,
+        u64::from(offset),
+        allow_compat_target,
+    )?
+    else {
+        return NOT_MODELED;
+    };
+    if code.long {
+        return NOT_MODELED;
+    }
+    commit_far_code(state, memory, context, &code)?;
+    if iret {
+        let iopl = (state.rflags >> 12) & 3;
+        let loaded =
+            crate::POPFQ_INTEGER_FLAGS | TF | NT | AC | ID | if iopl == 3 { IF } else { 0 };
+        state.rflags = ((state.rflags & !loaded) | (image & loaded)) & !RF;
+    }
+    set_reg(
+        state,
+        Register::Rsp,
+        esp.wrapping_add(width as u32)
+            .wrapping_add(u32::from(adjust)),
+    );
+    Ok(StepOutcome::Branched)
+}
+
+/// Whether a far transfer of the step is at CPL3 in IA-32e mode on a CS with RPL 3.
+fn far_transfer_admitted(state: &LongModeState, context: AccessContext, efer: Option<u64>) -> bool {
+    context.privilege == PrivilegeLevel::Ring3
+        && efer.unwrap_or(0) & EFER_LMA != 0
+        && state.cs_selector.is_some_and(|selector| selector & 3 == 3)
 }
 
 /// A far JMP (`FarJump`) of the step, in either mode: an architectural fault or a model refusal is
@@ -1619,21 +1870,37 @@ fn execute(
             advance(state, next)
         }
         CompatOperation::Popfd => {
-            // A set TF (now or in the image) is not modeled (no single-step trap).
-            if state.rflags & TF != 0 {
-                return Ok(StepOutcome::Unsupported { opcode: 0x9d });
-            }
             let linear = operand_range(state, Segment::Ss, esp, 4)?;
             let image = u64::from(read_dword(state, memory, context, linear)?);
-            if image & TF != 0 {
-                return Ok(StepOutcome::Unsupported { opcode: 0x9d });
-            }
-            // CPL3 (SDM Vol. 2B, POPF): the status flags, DF, NT, AC and ID load from the image;
-            // IF only when IOPL = 3; IOPL, VIP, VIF and VM never; RF is cleared.
+            // CPL3 (SDM Vol. 2B, POPF): the status flags, DF, TF, NT, AC and ID load from the
+            // image; IF only when IOPL = 3; IOPL, VIP, VIF and VM never; RF is cleared. A TF the
+            // image sets traps after the next instruction (the run loop delivers the `#DB`).
             let iopl = (state.rflags >> 12) & 3;
-            let loaded = crate::POPFQ_INTEGER_FLAGS | NT | AC | ID | if iopl == 3 { IF } else { 0 };
+            let loaded =
+                crate::POPFQ_INTEGER_FLAGS | TF | NT | AC | ID | if iopl == 3 { IF } else { 0 };
             state.rflags = ((state.rflags & !loaded) | (image & loaded)) & !RF;
             set_reg(state, Register::Rsp, esp.wrapping_add(4));
+            advance(state, next)
+        }
+        CompatOperation::Pushfw => {
+            // The 16-bit image: the low half of the flags with RF and VM (bits 16, 17) out of it.
+            let image = (state.rflags & 0xffff) as u16;
+            let new = esp.wrapping_sub(2);
+            let linear = operand_range(state, Segment::Ss, new, 2)?;
+            alignment_check(state, context, linear, 2)?;
+            memory.write_integer(linear, context, OperandSize::Word, u64::from(image))?;
+            set_reg(state, Register::Rsp, new);
+            advance(state, next)
+        }
+        CompatOperation::Popfw => {
+            let linear = operand_range(state, Segment::Ss, esp, 2)?;
+            alignment_check(state, context, linear, 2)?;
+            let image = memory.read_integer(linear, context, OperandSize::Word)?;
+            // As POPFD at CPL3 on the low 16 bits: AC and ID are above them and keep their values.
+            let iopl = (state.rflags >> 12) & 3;
+            let loaded = crate::POPFQ_INTEGER_FLAGS | TF | NT | if iopl == 3 { IF } else { 0 };
+            state.rflags = ((state.rflags & !loaded) | (image & loaded)) & !RF;
+            set_reg(state, Register::Rsp, esp.wrapping_add(2));
             advance(state, next)
         }
         CompatOperation::Leave => {
@@ -1765,6 +2032,10 @@ fn execute(
             } else {
                 advance(state, next)
             }
+        }
+        // Decided by `pre_step`, which holds the EFER and the opt-in.
+        CompatOperation::FarCall(_) | CompatOperation::FarReturn { .. } => {
+            unreachable!("far transfers are executed by `pre_step`")
         }
         CompatOperation::PortIo {
             opcode,
@@ -1921,6 +2192,12 @@ fn string(
         if stop {
             return advance(state, next);
         }
+        // TF: one iteration per trap (SDM Vol. 3 §17.3.1.4: the trap follows each iteration of a
+        // repeated string instruction, with the address of the instruction itself while iterations
+        // remain). The instruction retires with EIP unchanged; the run loop delivers the `#DB`.
+        if state.rflags & TF != 0 {
+            return Ok(StepOutcome::Branched);
+        }
         iterations += 1;
         if iterations == REP_ITERATION_WORK_LIMIT {
             return Ok(StepOutcome::RepIterationBudgetExhausted);
@@ -1948,34 +2225,59 @@ fn far_jump(
     next_rip: u64,
 ) -> Result<StepOutcome, MemoryError> {
     const NOT_MODELED: Result<StepOutcome, MemoryError> = Ok(StepOutcome::Advanced);
-    let (selector, offset) = match target {
-        FarJumpTarget::Direct { selector, offset } => (selector, u64::from(offset)),
-        FarJumpTarget::Memory {
-            operand,
-            offset_size,
-        } => {
-            let width = offset_size.bytes();
-            let linear = operand.access_range_address_48(state, next_rip, width + 2)?;
-            alignment_check(state, context, linear, width)?;
-            let offset = memory.read_integer(linear, context, offset_size)?;
-            alignment_check(state, context, linear + width as u64, 2)?;
-            let selector =
-                memory.read_integer(linear + width as u64, context, OperandSize::Word)? as u16;
-            (selector, offset)
-        }
+    let (selector, offset) = read_far_target(state, memory, context, target, next_rip)?;
+    let Some(code) = resolve_far_code(
+        state,
+        memory,
+        context,
+        selector,
+        offset,
+        allow_compat_target,
+    )?
+    else {
+        return NOT_MODELED;
     };
+    commit_far_code(state, memory, context, &code)?;
+    Ok(StepOutcome::Branched)
+}
+
+/// A code segment a far transfer at CPL3 has checked, ready to commit.
+struct FarCode {
+    selector: u16,
+    offset: u64,
+    descriptor_address: u64,
+    descriptor: [u8; 8],
+    long: bool,
+}
+
+/// The checks of a far transfer to a code segment of the GDT, shared by far JMP, far CALL, far
+/// RET and IRETD at CPL3 (same privilege level), in the order of the pseudocode: a null selector
+/// (#GP(0)), the index against the GDT limit (#GP(selector)), the type (a data segment is
+/// #GP(selector)), L = D = 1 (#GP(selector)), the privilege rules (#GP(selector)), presence
+/// (#NP(selector)), the target against the limit or canonical form (#GP(0)). `Ok(None)`: a form
+/// the model does not hold (a selector in the LDT, a gate or TSS descriptor, a 16-bit code
+/// segment, a compatibility-mode code segment that is not flat, one the caller does not continue
+/// in, a conforming segment of DPL below 3). Nothing is written.
+fn resolve_far_code(
+    state: &LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    selector: u16,
+    offset: u64,
+    allow_compat_target: bool,
+) -> Result<Option<FarCode>, MemoryError> {
     // The CPL is 3: a conforming segment passes `DPL > CPL` always, a nonconforming one needs DPL 3.
     if selector & 0xfffc == 0 {
         return Err(general_protection());
     }
     let (Some(gdtr), false) = (state.gdtr, selector & 4 != 0) else {
-        return NOT_MODELED;
+        return Ok(None);
     };
     let (address, bytes) = read_gdt_raw_descriptor(gdtr, memory, context, selector)?;
     let access = bytes[5];
     let flags = bytes[6] >> 4;
     if access & 0x10 == 0 {
-        return NOT_MODELED;
+        return Ok(None);
     }
     if access & 0x08 == 0 || flags & 0x6 == 0x6 {
         return Err(selector_fault(13, selector));
@@ -1990,7 +2292,7 @@ fn far_jump(
     }
     // A conforming segment of DPL below 3 would leave a CS cache the CPL3 entry does not admit.
     if dpl != 3 {
-        return NOT_MODELED;
+        return Ok(None);
     }
     let long = flags & 0x2 != 0;
     let limit20 =
@@ -2012,29 +2314,58 @@ fn far_jump(
         // Only a flat 32-bit code segment is modeled, and only where the caller continues in
         // compatibility mode (without the opt-in the machine has no loop for it).
         if flags & 0x4 == 0 || base != 0 || limit != u32::MAX || !allow_compat_target {
-            return NOT_MODELED;
+            return Ok(None);
         }
         if offset > u64::from(limit) {
             return Err(general_protection());
         }
     }
+    Ok(Some(FarCode {
+        selector,
+        offset,
+        descriptor_address: address,
+        descriptor: bytes,
+        long,
+    }))
+}
+
+/// The commit of a checked far transfer: the Accessed bit, then CS and EIP/RIP together.
+fn commit_far_code(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    code: &FarCode,
+) -> Result<(), MemoryError> {
+    let bytes = code.descriptor;
+    let (access, flags) = (bytes[5], bytes[6] >> 4);
     if access & 1 == 0 {
         let mut accessed = bytes;
         accessed[5] |= 1;
         memory.write_integer(
-            address,
+            code.descriptor_address,
             context.descriptor_table(),
             OperandSize::Qword,
             u64::from_le_bytes(accessed),
         )?;
     }
-    state.cs_selector = Some((selector & 0xfffc) | 3);
+    let limit20 =
+        u32::from(bytes[0]) | (u32::from(bytes[1]) << 8) | (u32::from(bytes[6] & 0x0f) << 16);
+    let limit = if flags & 8 != 0 {
+        (limit20 << 12) | 0xfff
+    } else {
+        limit20
+    };
+    let base = u32::from(bytes[2])
+        | (u32::from(bytes[3]) << 8)
+        | (u32::from(bytes[4]) << 16)
+        | (u32::from(bytes[7]) << 24);
+    state.cs_selector = Some((code.selector & 0xfffc) | 3);
     state.cs_cache = Some(crate::state::CodeSegmentDescriptorCache {
-        base: if long { 0 } else { u64::from(base) },
-        limit: if long { u32::MAX } else { limit },
+        base: if code.long { 0 } else { u64::from(base) },
+        limit: if code.long { u32::MAX } else { limit },
         access: access | 1,
         flags,
     });
-    state.rip = offset;
-    Ok(StepOutcome::Branched)
+    state.rip = code.offset;
+    Ok(())
 }

@@ -325,7 +325,9 @@ fn flow(operation: &Operation, rva: u32, length: usize) -> (Option<u32>, bool) {
             C::Loop { displacement, .. } | C::Jecxz { displacement } => {
                 (target(i64::from(displacement)), true)
             }
-            C::Return { .. } | C::JumpIndirect(_) => (None, false),
+            // `RETF`, `RETF imm16` and `IRETD` (modelled since S8-24) end the flow like `RET`; a
+            // far `CALL` comes back, so the next instruction follows it.
+            C::Return { .. } | C::FarReturn { .. } | C::JumpIndirect(_) => (None, false),
             _ => (None, true),
         },
         // Control does not continue after a far jump, `int3`, `HLT` and `INT 29h` (`__fastfail`).
@@ -937,7 +939,7 @@ mod tests {
     fn a_transfer_that_does_not_fall_through_ends_the_run_decoded_or_refused() {
         // Each case: bytes that end the flow, then `nop; nop` that must not be walked. Whether the
         // decoder models the form or refuses it, the run covers exactly the form.
-        let cases: [&[u8]; 13] = [
+        let cases: [&[u8]; 14] = [
             &[0xcc],
             &[0xcd, 0x29],
             &[0xf4],
@@ -947,6 +949,7 @@ mod tests {
             &[0x2e, 0xc3],
             &[0xc2, 0x04, 0x00],
             &[0xcb],
+            &[0xca, 0x08, 0x00],
             &[0xcf],
             &[0x66, 0xe9, 0xff, 0x7f],
             &[0xff, 0xe0],

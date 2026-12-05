@@ -17395,6 +17395,47 @@ mod tests {
         }
     }
 
+    /// A fault under TF (here the `#GP` of `INT n` through a DPL 0 gate) is not a retired
+    /// instruction: no single-step trap, and the frame holds TF in its flags image.
+    #[test]
+    fn a_compat32_fault_under_tf_has_no_trap_and_keeps_tf_in_the_frame() {
+        for (mut engine, label) in machine_variants() {
+            let mut boot = user_mode_machine_board(UserMode::Compat32, 13);
+            write_phys(
+                &mut boot,
+                USER_IDT_AT + 0x2e * 16,
+                &idt_gate(USER_HANDLER_AT, 0x08, 0),
+            );
+            // popfd (loads TF); int 0x2e
+            write_phys(&mut boot, USER_CODE_AT, &[0x9d, 0xcd, 0x2e]);
+            write_phys(&mut boot, COMPAT_PREFIX_DATA, &0x0000_0302u32.to_le_bytes());
+            let mut state = boot.board.state().clone();
+            state.gpr[Register::Rsp as usize] = COMPAT_PREFIX_DATA;
+            let report = run_machine(&mut boot, &mut state, 4, engine.as_deref_mut());
+            assert_eq!(
+                report.exit,
+                PagedCpl0SetExit::Run(RunExit::Unsupported { opcode: 0xcf }),
+                "{label}: {report:?}"
+            );
+            assert_eq!(report.delivered_general_protection_faults, 1, "{label}");
+            assert_eq!(
+                report.instructions_executed, 1,
+                "{label}: only the popfd retired"
+            );
+            assert_eq!(state.debug_registers[6], None, "{label}: no single step");
+            let frame: Vec<u64> = (0..6)
+                .map(|index| read_qword(&mut boot, KERNEL_FRAME_TOP - 48 + 8 * index))
+                .collect();
+            assert_eq!(frame[0], 0x2e * 8 + 2, "{label}: error code");
+            assert_eq!(
+                frame[1],
+                USER_CODE_AT + 1,
+                "{label}: the instruction itself"
+            );
+            assert_eq!(frame[3] & 0x100, 0x100, "{label}: TF in the image");
+        }
+    }
+
     // ---- S8-24: segment overrides and the other prefixes 32-bit code puts on operand-less forms ----
 
     /// A Compat32 board with FS and GS at distinct bases and a data area at `COMPAT_PREFIX_DATA`.
@@ -17584,6 +17625,135 @@ mod tests {
                 read_bytes(&mut boot, COMPAT_PREFIX_DATA, 4),
                 0x1234_5678u32.to_le_bytes(),
                 "{label}"
+            );
+        }
+    }
+
+    /// A TF that POPFD loads traps after the next instruction: the `#DB` goes through the IDT
+    /// (vector 1) with the address after that instruction, the handler runs in 64-bit kernel mode
+    /// (DR6 read, TF cleared in the saved flags, `IRETQ`) and the 32-bit code goes on, on every
+    /// machine path. The trap on the last instruction of a budget leaves the run at the handler.
+    #[test]
+    fn a_compat32_popfd_with_tf_delivers_the_single_step_trap_and_the_handler_returns() {
+        for (mut engine, label) in machine_variants() {
+            // popfd; inc eax; inc ebx; syscall (refused: ends the run)
+            let mut boot = user_mode_machine_board(UserMode::Compat32, 1);
+            write_phys(&mut boot, USER_CODE_AT, &[0x9d, 0x40, 0x43, 0x0f, 0x05]);
+            // The handler: mov rcx, dr6; and qword [rsp+16], ~TF; iretq.
+            write_phys(
+                &mut boot,
+                USER_HANDLER_AT,
+                &[
+                    0x0f, 0x21, 0xf1, 0x48, 0x81, 0x64, 0x24, 0x10, 0xff, 0xfe, 0xff, 0xff, 0x48,
+                    0xcf,
+                ],
+            );
+            write_phys(&mut boot, COMPAT_PREFIX_DATA, &0x0000_0302u32.to_le_bytes());
+            let mut state = boot.board.state().clone();
+            state.gpr[Register::Rsp as usize] = COMPAT_PREFIX_DATA;
+            state.gpr[Register::Rax as usize] = 41;
+            state.gpr[Register::Rbx as usize] = 7;
+            // Budget 2: popfd, inc eax and the trap after it; the run ends at the budget with the
+            // CPU in the handler (the budget is spent by the retired instruction, as after INT n).
+            let first = run_machine(&mut boot, &mut state, 2, engine.as_deref_mut());
+            assert_eq!(
+                first.exit,
+                PagedCpl0SetExit::Run(RunExit::InstructionBudgetExhausted),
+                "{label}: {first:?}"
+            );
+            assert_eq!(first.instructions_executed, 2, "{label}");
+            assert_eq!(state.rip, USER_HANDLER_AT, "{label}");
+            assert_eq!(state.cs_selector, Some(0x08), "{label}");
+            assert_eq!(state.rflags & 0x100, 0, "{label}: the gate clears TF");
+            assert_eq!(
+                state.debug_registers[6],
+                Some(0xffff_0ff0 | (1 << 14)),
+                "{label}: DR6.BS"
+            );
+            let frame: Vec<u64> = (0..5)
+                .map(|index| read_qword(&mut boot, KERNEL_FRAME_TOP - 40 + 8 * index))
+                .collect();
+            assert_eq!(frame[0], USER_CODE_AT + 2, "{label}: after the inc");
+            assert_eq!(frame[1], 0x23, "{label}");
+            assert_eq!(frame[2] & 0x100, 0x100, "{label}: TF in the image");
+            assert_eq!(frame[3], COMPAT_PREFIX_DATA + 4, "{label}");
+            // The rest: the handler (3 instructions), then `inc ebx` without a further trap (the
+            // handler cleared TF in the saved flags) and the refused `syscall`.
+            let rest = run_machine(&mut boot, &mut state, 40, engine.as_deref_mut());
+            assert_eq!(
+                rest.exit,
+                PagedCpl0SetExit::Run(RunExit::Unsupported { opcode: 0x05 }),
+                "{label}: {rest:?}"
+            );
+            assert_eq!(
+                rest.instructions_executed, 4,
+                "{label}: handler x3 and inc ebx"
+            );
+            assert_eq!(state.gpr[Register::Rax as usize], 42, "{label}");
+            assert_eq!(state.gpr[Register::Rbx as usize], 8, "{label}");
+            assert_eq!(
+                state.gpr[Register::Rcx as usize],
+                0xffff_0ff0 | (1 << 14),
+                "{label}: DR6 read by the handler"
+            );
+            assert_eq!(state.cs_selector, Some(0x23), "{label}");
+            assert_eq!(state.rflags & 0x100, 0, "{label}");
+            assert_eq!(state.rip, USER_CODE_AT + 3, "{label}");
+        }
+    }
+
+    /// A far CALL through a pointer (`FF /3`, here through a CS override) to the 32-bit code
+    /// segment, `inc eax`, `RETF` and `IRETD` back, on every machine path.
+    #[test]
+    fn a_compat32_far_call_far_ret_and_iretd_run_on_every_machine_path() {
+        for (mut engine, label) in machine_variants() {
+            let target = (USER_CODE_AT + 0x100) as u32;
+            // call far cs:[data]; inc ecx; nop
+            let mut code = vec![0x2e, 0xff, 0x1d];
+            code.extend_from_slice(&(COMPAT_PREFIX_DATA as u32).to_le_bytes());
+            code.extend_from_slice(&[0x41, 0x90]);
+            let mut boot = compat32_prefix_board(&code);
+            let mut pointer = target.to_le_bytes().to_vec();
+            pointer.extend_from_slice(&0x23u16.to_le_bytes());
+            write_phys(&mut boot, COMPAT_PREFIX_DATA, &pointer);
+            // At the target: inc eax; retf.
+            write_phys(&mut boot, u64::from(target), &[0x40, 0xcb]);
+            let mut state = boot.board.state().clone();
+            state.gpr[Register::Rax as usize] = 41;
+            state.gpr[Register::Rcx as usize] = 1;
+            let rsp = state.gpr[Register::Rsp as usize];
+            let report = run_machine(&mut boot, &mut state, 5, engine.as_deref_mut());
+            assert_eq!(
+                report.exit,
+                PagedCpl0SetExit::Run(RunExit::InstructionBudgetExhausted),
+                "{label}: {report:?}"
+            );
+            assert_eq!(report.instructions_executed, 5, "{label}");
+            assert_eq!(state.gpr[Register::Rax as usize], 42, "{label}");
+            assert_eq!(state.gpr[Register::Rcx as usize], 2, "{label}");
+            assert_eq!(state.rip, USER_CODE_AT + 9, "{label}");
+            assert_eq!(state.gpr[Register::Rsp as usize], rsp, "{label}");
+            assert_eq!(state.cs_selector, Some(0x23), "{label}");
+            // IRETD from a hand-built frame back to the 32-bit segment.
+            let mut boot = compat32_prefix_board(&[0xcf, 0x90]);
+            let mut frame = (USER_CODE_AT as u32 + 1).to_le_bytes().to_vec();
+            frame.extend_from_slice(&0x23u32.to_le_bytes());
+            frame.extend_from_slice(&0x0000_0246u32.to_le_bytes());
+            write_phys(&mut boot, COMPAT_PREFIX_DATA, &frame);
+            let mut state = boot.board.state().clone();
+            state.gpr[Register::Rsp as usize] = COMPAT_PREFIX_DATA;
+            let report = run_machine(&mut boot, &mut state, 2, engine.as_deref_mut());
+            assert_eq!(report.instructions_executed, 2, "{label}: {report:?}");
+            assert_eq!(state.rip, USER_CODE_AT + 2, "{label}");
+            assert_eq!(
+                state.gpr[Register::Rsp as usize],
+                COMPAT_PREFIX_DATA + 12,
+                "{label}"
+            );
+            assert_eq!(
+                state.rflags & 0xd5,
+                0x44,
+                "{label}: ZF and PF from the image"
             );
         }
     }

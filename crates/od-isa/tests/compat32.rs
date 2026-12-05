@@ -13,7 +13,7 @@ use od_isa::execute::{RunConfig, RunExit, run_with_cpl3_profile_set};
 use od_isa::long_decode::{DecodeError, Operation};
 use od_isa::{
     AccessContext, AccessOrigin, ArchitecturalFault, CodeSegmentDescriptorCache, InstructionMode,
-    LongModeState, PrivilegeLevel, Register,
+    LongModeState, PrivilegeLevel, Register, StiShadow,
 };
 
 const RIP: u64 = cpl3_sweep::RIP;
@@ -188,18 +188,18 @@ fn a_32_bit_register_write_zeroes_the_upper_half() {
 #[test]
 fn address_size_prefix_and_unmodeled_opcodes_are_unsupported_without_change() {
     for code in [
-        &[0x67, 0x8b, 0x00][..],            // 16-bit addressing
-        &[0x0f, 0x05],                      // SYSCALL is not a compatibility-mode instruction here
-        &[0x63, 0xc0],                      // ARPL, not MOVSXD
-        &[0x06],                            // PUSH ES
-        &[0xce],                            // INTO
-        &[0x9a, 0, 0, 0, 0, 0x33, 0],       // far CALL
-        &[0xff, 0x1d, 0, 0, 0x50, 0],       // far CALL m16:32
-        &[0x64, 0xff, 0x1d, 0, 0, 0x50, 0], // far CALL m16:32 with a segment override
-        &[0xcf],                            // IRETD
-        &[0x8e, 0xd8],                      // MOV DS, AX
-        &[0xc8, 0x10, 0, 1],                // ENTER with nesting level 1
-        &[0x0f, 0x01, 0x00],                // SGDT
+        &[0x67, 0x8b, 0x00][..],      // 16-bit addressing
+        &[0x0f, 0x05],                // SYSCALL is not a compatibility-mode instruction here
+        &[0x63, 0xc0],                // ARPL, not MOVSXD
+        &[0x06],                      // PUSH ES
+        &[0xce],                      // INTO
+        &[0x9a, 0, 0, 0, 0, 0x33, 0], // far CALL
+        &[0x66, 0x9a, 0, 0, 0x33, 0], // far CALL with a 16-bit offset
+        &[0x66, 0xcf],                // IRETW
+        &[0xf3, 0xcb],                // far RET with REP
+        &[0x8e, 0xd8],                // MOV DS, AX
+        &[0xc8, 0x10, 0, 1],          // ENTER with nesting level 1
+        &[0x0f, 0x01, 0x00],          // SGDT
     ] {
         let (state, memory) = compat_machine();
         let before = state.clone();
@@ -1247,7 +1247,6 @@ fn a_refusal_reads_no_byte_beyond_the_one_that_decides_it() {
         &[0x06],             // PUSH ES
         &[0xf3, 0x40],       // INC with a REP prefix
         &[0x66, 0x50],       // PUSH with an operand-size prefix
-        &[0xff, 0x1d],       // far CALL m16:32: the ModR/M byte decides
         &[0x8f, 0x08],       // POP /1 is invalid
         &[0x66, 0xd9, 0x20], // FLDENV with `66`: the 16-bit image
         &[0xf3, 0xff, 0xe0], // REP on a register JMP
@@ -1989,13 +1988,11 @@ fn a_set_without_the_compatibility_opt_in_refuses_a_far_jmp_into_32_bit_code() {
 // ---- S8-24: the segment overrides on every form --------------------------------------------------
 
 /// How a form uses its memory operand, which decides what a code-segment override does with it:
-/// a read reads the code segment as data, a store is #GP(0) (SDM Vol. 3 §5.3.1), and a form whose
-/// use the decoder has not settled keeps its refusal.
+/// a read reads the code segment as data, a store is #GP(0) (SDM Vol. 3 §5.3.1).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Use {
     Read,
     Write,
-    Unsettled,
 }
 
 /// A form with an absolute `disp32` operand: `code` ends with the ModR/M byte (mod = 00, rm = 101),
@@ -2029,7 +2026,7 @@ const OVERRIDE_BASES: [(u8, &str, u64); 6] = [
 ];
 
 fn memory_forms() -> Vec<Form> {
-    use Use::{Read, Unsettled, Write};
+    use Use::{Read, Write};
     vec![
         // The integer forms of the shared decoder.
         form("mov eax,[m]", &[0x8b, 0x05], &[], Read),
@@ -2238,19 +2235,9 @@ fn every_memory_form_takes_each_segment_override_at_the_base_of_that_segment() {
             let out = run_with(state, memory, &code, 1, cells, true);
             let label = format!("{} with {segment}", form.name);
             if prefix == 0x2e && form.cs != Use::Read {
-                match form.cs {
-                    Use::Write => {
-                        assert!(decoded.is_err(), "{label}: {decoded:?}");
-                        assert_eq!(out.exit, fault(13, Some(0)), "{label}");
-                    }
-                    _ => {
-                        assert!(
-                            matches!(decoded, Err(DecodeError::Unsupported { .. })),
-                            "{label}: {decoded:?}"
-                        );
-                        assert!(matches!(out.exit, RunExit::Unsupported { .. }), "{label}");
-                    }
-                }
+                // A store through CS is #GP(0) at decode, before any access.
+                assert!(decoded.is_err(), "{label}: {decoded:?}");
+                assert_eq!(out.exit, fault(13, Some(0)), "{label}");
                 assert_eq!(out.retired, 0, "{label}");
                 assert_eq!(out.state, before, "{label}");
                 assert!(operand_accesses(&out).is_empty(), "{label}");
@@ -2651,7 +2638,7 @@ fn the_mmx_conversions_run_in_32_bit_code_and_put_the_x87_unit_in_mmx_state() {
     // CVTTPS2PI mm0, xmm1 on 1.5f and -2.5f: truncated to 1 and -2; the unit is in MMX state
     // afterwards (TOP 0, valid tags, bits 79:64 of the destination all ones).
     let (state, memory) = compat_machine();
-    let mut cells = Cells::new();
+    let cells = Cells::new();
     let mut xmm1 = [0u8; 16];
     xmm1[..4].copy_from_slice(&1.5f32.to_le_bytes());
     xmm1[4..8].copy_from_slice(&(-2.5f32).to_le_bytes());
@@ -2814,4 +2801,687 @@ fn the_fifteen_byte_limit_holds_for_the_entry_decoder_and_the_shared_one() {
         assert_eq!(out.exit, fault(13, Some(0)), "{name}");
         assert_eq!(out.retired, 0, "{name}");
     }
+}
+
+const FLAG_CF: u64 = 1;
+const FLAG_TF: u64 = 1 << 8;
+const FLAG_IF: u64 = 1 << 9;
+const FLAG_DF: u64 = 1 << 10;
+const FLAG_NT: u64 = 1 << 14;
+const FLAG_RF: u64 = 1 << 16;
+const FLAG_VM: u64 = 1 << 17;
+const FLAG_AC: u64 = 1 << 18;
+const FLAG_VIF: u64 = 1 << 19;
+const FLAG_VIP: u64 = 1 << 20;
+const FLAG_ID: u64 = 1 << 21;
+
+/// The flags of a machine after `code` (a POPFD/POPFW of `image` pushed by hand, IOPL `iopl`).
+fn popf_flags(code: &[u8], image: u32, iopl: u64, before: u64) -> u64 {
+    let (mut state, mut memory) = compat_machine();
+    state.rflags = (state.rflags & !(0xffff_ffff)) | 2 | FLAG_IF | before | iopl << 12;
+    state.gpr[Register::Rsp as usize] = ESP - 4;
+    memory.put(ESP - 4, &image.to_le_bytes());
+    let out = run(state, memory, code, 1);
+    assert_eq!(out.retired, 1, "{code:02x?}: {:?}", out.exit);
+    out.state.rflags
+}
+
+#[test]
+fn popfd_and_popfw_at_cpl3_follow_the_flag_rules_of_the_sdm() {
+    let all = 0x00ff_ffffu32;
+    // IOPL 0: IF, IOPL, VIF, VIP, VM do not load; RF clears; TF, NT, DF, AC, ID and the status
+    // flags do.
+    let flags = popf_flags(&[0x9d], all, 0, FLAG_RF);
+    assert_eq!(flags & FLAG_IF, FLAG_IF, "IF keeps its (set) value");
+    let flags = popf_flags(&[0x9d], all & !(FLAG_IF as u32), 0, 0);
+    assert_eq!(flags & FLAG_IF, FLAG_IF, "IF is not cleared at IOPL 0");
+    let flags = popf_flags(&[0x9d], all, 0, 0);
+    assert_eq!((flags >> 12) & 3, 0, "IOPL does not load");
+    assert_eq!(flags & (FLAG_VM | FLAG_VIF | FLAG_VIP | FLAG_RF), 0);
+    for flag in [
+        FLAG_TF,
+        FLAG_NT,
+        FLAG_DF,
+        FLAG_AC,
+        FLAG_ID,
+        FLAG_CF,
+        1 << 2,
+        1 << 4,
+        1 << 6,
+        1 << 7,
+        1 << 11,
+    ] {
+        assert_eq!(flags & flag, flag, "{flag:#x} loads");
+    }
+    // The image clears them again.
+    let flags = popf_flags(
+        &[0x9d],
+        0,
+        0,
+        FLAG_TF | FLAG_NT | FLAG_DF | FLAG_AC | FLAG_ID | FLAG_CF,
+    );
+    assert_eq!(
+        flags & (FLAG_TF | FLAG_NT | FLAG_DF | FLAG_AC | FLAG_ID | FLAG_CF),
+        0
+    );
+    // IOPL 3: IF loads, IOPL still does not.
+    let flags = popf_flags(&[0x9d], all & !(FLAG_IF as u32), 3, 0);
+    assert_eq!(flags & FLAG_IF, 0);
+    assert_eq!((flags >> 12) & 3, 3);
+    let flags = popf_flags(&[0x9d], (FLAG_IF as u32) | 0x3000, 1, 0);
+    assert_eq!((flags >> 12) & 3, 1, "IOPL is not raised from CPL3");
+    // POPFW: 16 bits; AC and ID keep their values; ESP + 2.
+    let (mut state, mut memory) = compat_machine();
+    state.rflags |= FLAG_AC | FLAG_ID;
+    state.gpr[Register::Rsp as usize] = ESP - 2;
+    memory.put(ESP - 2, &0xffffu16.to_le_bytes());
+    let out = run(state, memory, &[0x66, 0x9d], 1);
+    assert_eq!(out.retired, 1, "{:?}", out.exit);
+    assert_eq!(reg(&out, Register::Rsp), ESP);
+    assert_eq!(out.state.rflags & (FLAG_AC | FLAG_ID), FLAG_AC | FLAG_ID);
+    assert_eq!(
+        out.state.rflags & (FLAG_TF | FLAG_NT | FLAG_DF),
+        FLAG_TF | FLAG_NT | FLAG_DF
+    );
+    assert_eq!((out.state.rflags >> 12) & 3, 0);
+    // PUSHFD and PUSHFW: RF and VM are zero in the image; the 16-bit image is the low half.
+    let (mut state, memory) = compat_machine();
+    state.rflags |= FLAG_RF | FLAG_AC | FLAG_NT | FLAG_CF;
+    let out = run(state, memory, &[0x9c], 1);
+    let image = u64::from(dword(&out, ESP - 4));
+    assert_eq!(image & (FLAG_RF | FLAG_VM), 0);
+    assert_eq!(
+        image & (FLAG_AC | FLAG_NT | FLAG_CF),
+        FLAG_AC | FLAG_NT | FLAG_CF
+    );
+    let (mut state, memory) = compat_machine();
+    state.rflags |= FLAG_NT | FLAG_CF | FLAG_AC;
+    let out = run(state, memory, &[0x66, 0x9c], 1);
+    assert_eq!(reg(&out, Register::Rsp), ESP - 2);
+    let image = u64::from(u16::from_le_bytes(
+        out.memory.peek(ESP - 2, 2).unwrap().try_into().unwrap(),
+    ));
+    assert_eq!(image & (FLAG_NT | FLAG_CF), FLAG_NT | FLAG_CF);
+    assert_eq!(image & FLAG_AC, 0, "bits above 16 are not in the image");
+    // REP and LOCK are refused.
+    let (state, memory) = compat_machine();
+    let out = run(state, memory, &[0xf3, 0x9d], 1);
+    assert!(matches!(out.exit, RunExit::Unsupported { .. }));
+}
+
+#[test]
+fn tf_set_by_popfd_traps_after_the_next_instruction_and_not_after_the_popfd() {
+    // POPFD loads TF = 1; `inc eax` then retires with TF set at its start: the `#DB` trap is
+    // delivered after it, with the address of the instruction after `inc eax` and TF still set in
+    // the image; the gate clears TF and IF.
+    let (mut state, mut memory) = compat_machine();
+    state.gpr[Register::Rsp as usize] = ESP - 4;
+    memory.put(ESP - 4, &(FLAG_TF as u32 | 2).to_le_bytes());
+    state.gpr[Register::Rax as usize] = 41;
+    let out = run(state, memory, &[0x9d, 0x40, 0x90], 2);
+    assert_eq!(out.retired, 2, "{:?}", out.exit);
+    assert_eq!(reg(&out, Register::Rax), 42);
+    assert_eq!(out.state.rip, cpl3_sweep::handler(1));
+    assert_eq!(out.state.cs_selector, Some(0x08));
+    assert_eq!(out.state.rflags & (FLAG_TF | FLAG_IF), 0);
+    // DR6.BS marks the single step; an unwritten DR6 starts from its reset value, and bits
+    // the handler has not cleared stay (here B0).
+    assert_eq!(out.state.debug_registers[6], Some(0xffff_0ff0 | (1 << 14)));
+    let top = cpl3_sweep::KERNEL_STACK + 0x1000;
+    let frame: Vec<u64> = (0..5)
+        .map(|index| {
+            u64::from_le_bytes(
+                out.memory
+                    .peek(top - 40 + 8 * index, 8)
+                    .unwrap()
+                    .try_into()
+                    .unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(frame[0], RIP + 2, "the next instruction");
+    assert_eq!(frame[1], 0x23);
+    assert_eq!(frame[2] & FLAG_TF, FLAG_TF);
+    assert_eq!(frame[3], ESP);
+    // Without TF: no trap.
+    let (mut state, mut memory) = compat_machine();
+    state.gpr[Register::Rsp as usize] = ESP - 4;
+    memory.put(ESP - 4, &2u32.to_le_bytes());
+    let out = run(state, memory, &[0x9d, 0x40, 0x90], 3);
+    assert_eq!(out.state.rip, RIP + 3);
+    assert_eq!(out.exit, RunExit::InstructionBudgetExhausted);
+}
+
+// ---- far CALL, far RET and IRETD at the same privilege level -----------------------------------
+
+fn reg_of(state: &LongModeState, register: Register) -> u64 {
+    state.gpr[register as usize]
+}
+
+fn far_machine() -> (LongModeState, SweepMemory) {
+    let (state, mut memory) = compat_machine();
+    memory.put_u64(GDT + 4 * 8, USER_CODE32);
+    memory.put_u64(GDT + 6 * 8, USER_CODE64);
+    memory.map(RIP + 0x1000, true, false);
+    (state, memory)
+}
+
+#[test]
+fn far_call_through_a_pointer_pushes_cs_and_eip_and_far_ret_comes_back() {
+    let target = (RIP + 0x1000) as u32;
+    // `FF 1D disp32` (CALL m16:32), `9A ptr16:32`, and the same through a CS override.
+    let pointer = |code: &mut Vec<u8>| {
+        code.extend_from_slice(&(DATA as u32).to_le_bytes());
+    };
+    let mut memory_form = vec![0xff, 0x1d];
+    pointer(&mut memory_form);
+    let mut cs_form = vec![0x2e, 0xff, 0x1d];
+    pointer(&mut cs_form);
+    let mut direct = vec![0x9a];
+    direct.extend_from_slice(&target.to_le_bytes());
+    direct.extend_from_slice(&0x23u16.to_le_bytes());
+    for code in [memory_form, cs_form, direct] {
+        let (state, mut memory) = far_machine();
+        memory.put(DATA, &target.to_le_bytes());
+        memory.put(DATA + 4, &0x23u16.to_le_bytes());
+        // At the target: `inc eax`, `retf`; back at the instruction after the call: `inc ecx`.
+        memory.put(u64::from(target), &[0x40, 0xcb]);
+        let mut program = code.clone();
+        program.push(0x41);
+        let (rax0, rcx0) = (reg_of(&state, Register::Rax), reg_of(&state, Register::Rcx));
+        let out = run(state, memory, &program, 4);
+        let label = format!("{code:02x?}");
+        assert_eq!(out.retired, 4, "{label}: {:?}", out.exit);
+        assert_eq!(out.state.cs_selector, Some(0x23), "{label}");
+        assert_eq!(out.state.rip, RIP + code.len() as u64 + 1, "{label}");
+        assert_eq!(
+            reg(&out, Register::Rax),
+            rax0 as u32 as u64 + 1,
+            "{label}: inc eax at the target"
+        );
+        assert_eq!(
+            reg(&out, Register::Rcx),
+            rcx0 as u32 as u64 + 1,
+            "{label}: inc ecx after the return"
+        );
+        assert_eq!(reg(&out, Register::Rsp), ESP, "{label}");
+        assert_eq!(
+            dword(&out, ESP - 8),
+            RIP as u32 + code.len() as u32,
+            "{label}: EIP"
+        );
+        assert_eq!(dword(&out, ESP - 4), 0x23, "{label}: CS");
+    }
+    // One step: the stack and the target.
+    let (state, mut memory) = far_machine();
+    memory.put(DATA, &target.to_le_bytes());
+    memory.put(DATA + 4, &0x23u16.to_le_bytes());
+    let out = run(
+        state,
+        memory,
+        &[
+            0xff,
+            0x1d,
+            DATA as u8,
+            (DATA >> 8) as u8,
+            (DATA >> 16) as u8,
+            0,
+        ],
+        1,
+    );
+    assert_eq!(out.state.rip, u64::from(target));
+    assert_eq!(reg(&out, Register::Rsp), ESP - 8);
+}
+
+#[test]
+fn far_ret_with_an_adjustment_drops_the_arguments() {
+    let (mut state, mut memory) = far_machine();
+    // The stack: EIP, CS, then eight bytes of arguments.
+    state.gpr[Register::Rsp as usize] = ESP - 16;
+    memory.put(ESP - 16, &((RIP + 0x1000) as u32).to_le_bytes());
+    memory.put(ESP - 12, &0x23u32.to_le_bytes());
+    memory.put(RIP + 0x1000, &[0x90]);
+    let out = run(state, memory, &[0xca, 0x08, 0x00], 1);
+    assert_eq!(out.retired, 1, "{:?}", out.exit);
+    assert_eq!(out.state.rip, RIP + 0x1000);
+    assert_eq!(reg(&out, Register::Rsp), ESP);
+}
+
+#[test]
+fn iretd_to_the_same_level_loads_the_flags_like_popfd_and_cs_and_eip() {
+    let image = |flags: u32| {
+        let (mut state, mut memory) = far_machine();
+        state.gpr[Register::Rsp as usize] = ESP - 12;
+        memory.put(ESP - 12, &((RIP + 0x1000) as u32).to_le_bytes());
+        memory.put(ESP - 8, &0x23u32.to_le_bytes());
+        memory.put(ESP - 4, &flags.to_le_bytes());
+        memory.put(RIP + 0x1000, &[0x90]);
+        run(state, memory, &[0xcf], 1)
+    };
+    let out = image(0x0000_4a47 | (1 << 21) | (1 << 18) | (3 << 12) | (1 << 8));
+    assert_eq!(out.retired, 1, "{:?}", out.exit);
+    assert_eq!(out.state.rip, RIP + 0x1000);
+    assert_eq!(reg(&out, Register::Rsp), ESP);
+    let flags = out.state.rflags;
+    // Status flags, DF, TF, NT, AC and ID load; IOPL does not; IF stays (IOPL 0).
+    assert_eq!(flags & 0x8d5, 0x847 & 0x8d5);
+    assert_eq!(
+        flags & (FLAG_TF | FLAG_NT | FLAG_AC | FLAG_ID),
+        FLAG_TF | FLAG_NT | FLAG_AC | FLAG_ID
+    );
+    assert_eq!((flags >> 12) & 3, 0);
+    assert_eq!(flags & FLAG_IF, FLAG_IF);
+    // An image with RF, VM, VIF or VIP set is not modeled: refused with nothing changed.
+    for bit in [FLAG_RF, FLAG_VM, FLAG_VIF, FLAG_VIP] {
+        let out = image(2 | bit as u32);
+        assert!(
+            matches!(out.exit, RunExit::Unsupported { .. }),
+            "{bit:#x}: {:?}",
+            out.exit
+        );
+        assert_eq!(out.retired, 0);
+    }
+}
+
+#[test]
+fn far_transfers_check_the_descriptor_the_rpl_and_the_stack() {
+    let call = |selector: u16, descriptor: Option<u64>, mutate: &dyn Fn(&mut LongModeState)| {
+        let (mut state, mut memory) = far_machine();
+        if let Some(descriptor) = descriptor {
+            memory.put_u64(GDT + 7 * 8, descriptor);
+        }
+        mutate(&mut state);
+        let mut code = vec![0x9a];
+        code.extend_from_slice(&((RIP + 0x1000) as u32).to_le_bytes());
+        code.extend_from_slice(&selector.to_le_bytes());
+        let before = state.clone();
+        let out = run(state, memory, &code, 1);
+        assert_eq!(out.state, before, "selector {selector:#x}: state");
+        out.exit
+    };
+    let nothing = |_: &mut LongModeState| {};
+    assert_eq!(call(0, None, &nothing), fault(13, Some(0)));
+    assert_eq!(call(0x63, None, &nothing), fault(13, Some(0x60)));
+    assert_eq!(
+        call(0x3b, Some(cpl3_sweep::USER_DATA), &nothing),
+        fault(13, Some(0x38))
+    );
+    assert_eq!(
+        call(0x3b, Some(USER_CODE32 & !(1 << 47)), &nothing),
+        fault(11, Some(0x38))
+    );
+    // A call into a 64-bit code segment is not modeled.
+    assert!(matches!(
+        call(0x33, None, &nothing),
+        RunExit::Unsupported { .. }
+    ));
+    // The stack segment limit: ESP is beyond it, the push is #SS(0).
+    let low_stack = |state: &mut LongModeState| {
+        state.ss_cache.as_mut().unwrap().limit = 0x1000;
+    };
+    assert_eq!(call(0x23, None, &low_stack), fault(12, Some(0)));
+    // A far RET to a selector whose RPL is below 3 is #GP(selector); a null one is #GP(0).
+    let ret = |selector: u32| {
+        let (mut state, mut memory) = far_machine();
+        state.gpr[Register::Rsp as usize] = ESP - 8;
+        memory.put(ESP - 8, &((RIP + 0x1000) as u32).to_le_bytes());
+        memory.put(ESP - 4, &selector.to_le_bytes());
+        let before = state.clone();
+        let out = run(state, memory, &[0xcb], 1);
+        assert_eq!(out.state, before);
+        out.exit
+    };
+    assert_eq!(ret(0x20), fault(13, Some(0x20)));
+    assert_eq!(ret(0), fault(13, Some(0)));
+    assert!(matches!(ret(0x33), RunExit::Unsupported { .. }));
+}
+
+#[test]
+fn the_single_step_trap_sets_dr6_bs_and_keeps_the_other_dr6_bits() {
+    let (mut state, memory) = compat_machine();
+    state.rflags |= FLAG_TF;
+    state.debug_registers[6] = Some(0xffff_0ff1);
+    let out = run(state, memory, &[0x90], 1);
+    assert_eq!(out.state.rip, cpl3_sweep::handler(1), "{:?}", out.exit);
+    assert_eq!(out.state.debug_registers[6], Some(0xffff_0ff1 | (1 << 14)));
+}
+
+// ---- the single-step trap: more cases, and the far transfers under it ---------------------------
+
+/// The five qwords of the `#DB` frame on the kernel stack: RIP, CS, RFLAGS, RSP, SS.
+fn trap_frame(out: &Out) -> Vec<u64> {
+    let top = cpl3_sweep::KERNEL_STACK + 0x1000;
+    (0..5)
+        .map(|index| out.memory.peek_u64(top - 40 + 8 * index).unwrap())
+        .collect()
+}
+
+fn with_tf() -> (LongModeState, SweepMemory) {
+    let (mut state, memory) = compat_machine();
+    state.rflags |= FLAG_TF;
+    state
+        .debug_registers
+        .iter_mut()
+        .for_each(|register| *register = None);
+    (state, memory)
+}
+
+#[test]
+fn a_popfd_that_clears_tf_traps_after_the_popfd_itself() {
+    // TF was set at the start of POPFD: the trap follows it although the image cleared TF, and the
+    // frame holds the flags POPFD loaded.
+    let (mut state, mut memory) = with_tf();
+    state.gpr[Register::Rsp as usize] = ESP - 4;
+    memory.put(ESP - 4, &2u32.to_le_bytes());
+    let out = run(state, memory, &[0x9d, 0x40], 1);
+    assert_eq!(out.retired, 1, "{:?}", out.exit);
+    assert_eq!(out.state.rip, cpl3_sweep::handler(1));
+    let frame = trap_frame(&out);
+    assert_eq!(frame[0], RIP + 1);
+    assert_eq!(frame[2] & FLAG_TF, 0);
+}
+
+#[test]
+fn a_faulting_instruction_under_tf_does_not_trap_and_keeps_tf() {
+    // A fault is not a retired instruction: the run returns the fault with the state untouched and
+    // TF set (the delivery of the fault is the machine's, its frame holds TF).
+    let (state, memory) = with_tf();
+    let before = state.clone();
+    // mov eax, [DATA] with the page of DATA absent.
+    let mut memory = memory;
+    memory.absent(DATA & !0xfff);
+    let mut code = vec![0xa1];
+    code.extend_from_slice(&(DATA as u32).to_le_bytes());
+    let out = run(state, memory, &code, 1);
+    assert_eq!(out.retired, 0, "{:?}", out.exit);
+    assert!(matches!(
+        out.exit,
+        RunExit::Fault(_) | RunExit::MemoryError(_)
+    ));
+    assert_eq!(out.state, before);
+}
+
+#[test]
+fn a_rep_string_under_tf_traps_after_every_iteration_with_the_address_of_the_instruction() {
+    for (ecx, expected_rip, expected_ecx) in [(3u64, RIP, 2u64), (1, RIP + 2, 0)] {
+        let (mut state, memory) = with_tf();
+        state.gpr[Register::Rcx as usize] = ecx;
+        state.gpr[Register::Rdi as usize] = DATA;
+        state.gpr[Register::Rax as usize] = 0xaa;
+        let out = run(state, memory, &[0xf3, 0xaa], 1);
+        assert_eq!(out.retired, 1, "ecx {ecx}: {:?}", out.exit);
+        assert_eq!(reg(&out, Register::Rcx), expected_ecx, "ecx {ecx}");
+        assert_eq!(
+            reg(&out, Register::Rdi),
+            DATA + 1,
+            "ecx {ecx}: one byte stored"
+        );
+        assert_eq!(out.state.rip, cpl3_sweep::handler(1), "ecx {ecx}");
+        assert_eq!(
+            trap_frame(&out)[0],
+            expected_rip,
+            "ecx {ecx}: the return address"
+        );
+    }
+    // A repeated compare stops on its condition: the last iteration traps after the instruction.
+    let (mut state, memory) = with_tf();
+    state.gpr[Register::Rcx as usize] = 5;
+    state.gpr[Register::Rsi as usize] = DATA;
+    state.gpr[Register::Rdi as usize] = DATA + 0x10;
+    let out = run(state, memory, &[0xf3, 0xa6], 1);
+    assert_eq!(out.retired, 1);
+    assert_eq!(
+        trap_frame(&out)[0],
+        RIP + 2,
+        "equal bytes would go on; 0 = 0 continues here"
+    );
+}
+
+#[test]
+fn iretd_with_nt_set_is_gp0_before_anything_is_popped() {
+    let (mut state, mut memory) = far_machine();
+    state.gpr[Register::Rsp as usize] = ESP - 16;
+    // POPFD loads NT from the first dword; the IRETD frame follows.
+    memory.put(ESP - 16, &(FLAG_NT as u32 | 2).to_le_bytes());
+    memory.put(ESP - 12, &((RIP + 0x1000) as u32).to_le_bytes());
+    memory.put(ESP - 8, &0x23u32.to_le_bytes());
+    memory.put(ESP - 4, &2u32.to_le_bytes());
+    let out = run(state, memory, &[0x9d, 0xcf], 2);
+    assert_eq!(out.exit, fault(13, Some(0)));
+    assert_eq!(out.retired, 1, "the POPFD retired, the IRETD did not");
+    assert_eq!(out.state.rip, RIP + 1);
+    assert_eq!(
+        reg(&out, Register::Rsp),
+        ESP - 12,
+        "nothing popped by the IRETD"
+    );
+}
+
+#[test]
+fn iretd_to_the_same_level_with_tf_in_the_image_traps_after_the_next_instruction() {
+    let (mut state, mut memory) = far_machine();
+    state.gpr[Register::Rsp as usize] = ESP - 12;
+    memory.put(ESP - 12, &((RIP + 0x1000) as u32).to_le_bytes());
+    memory.put(ESP - 8, &0x23u32.to_le_bytes());
+    memory.put(ESP - 4, &(FLAG_TF as u32 | 2).to_le_bytes());
+    memory.put(RIP + 0x1000, &[0x40]);
+    // No trap after the IRETD (TF was clear at its start), one after the `inc eax` it returns to.
+    let out = run(state, memory, &[0xcf], 2);
+    assert_eq!(out.retired, 2, "{:?}", out.exit);
+    assert_eq!(out.state.rip, cpl3_sweep::handler(1));
+    assert_eq!(trap_frame(&out)[0], RIP + 0x1001);
+    assert_eq!(
+        reg(&out, Register::Rax) & 0xff,
+        (0x0u64.wrapping_add(1)) & 0xff,
+        "inc eax ran"
+    );
+}
+
+#[test]
+fn far_return_and_iretd_to_a_selector_with_rpl_below_3_are_gp_selector() {
+    for (iret, selector) in [
+        (false, 0x20u32),
+        (false, 0x22),
+        (true, 0x20),
+        (true, 0x22),
+        (true, 0x21),
+    ] {
+        let (mut state, mut memory) = far_machine();
+        let size = if iret { 12 } else { 8 };
+        state.gpr[Register::Rsp as usize] = ESP - size;
+        memory.put(ESP - size, &((RIP + 0x1000) as u32).to_le_bytes());
+        memory.put(ESP - size + 4, &selector.to_le_bytes());
+        memory.put(ESP - size + 8, &2u32.to_le_bytes());
+        let before = state.clone();
+        let out = run(state, memory, &[if iret { 0xcf } else { 0xcb }], 1);
+        assert_eq!(
+            out.exit,
+            fault(13, Some(selector & !3)),
+            "iret {iret} {selector:#x}"
+        );
+        assert_eq!(out.state, before, "iret {iret} {selector:#x}");
+    }
+}
+
+#[test]
+fn far_transfers_under_tf_trap_after_the_transfer_with_the_new_cs() {
+    let target = (RIP + 0x1000) as u32;
+    // CALL FAR ptr16:32 to 0x23: the frame holds CS 0x23 and the target.
+    let (mut state, mut memory) = far_machine();
+    state.rflags |= FLAG_TF;
+    memory.put(u64::from(target), &[0x90]);
+    let mut call = vec![0x9a];
+    call.extend_from_slice(&target.to_le_bytes());
+    call.extend_from_slice(&0x23u16.to_le_bytes());
+    let out = run(state, memory, &call, 1);
+    assert_eq!(out.retired, 1, "{:?}", out.exit);
+    assert_eq!(out.state.rip, cpl3_sweep::handler(1));
+    let frame = trap_frame(&out);
+    assert_eq!((frame[0], frame[1]), (u64::from(target), 0x23), "far call");
+    // RETF with TF set: the frame holds the return address.
+    let (mut state, mut memory) = far_machine();
+    state.rflags |= FLAG_TF;
+    state.gpr[Register::Rsp as usize] = ESP - 8;
+    memory.put(ESP - 8, &target.to_le_bytes());
+    memory.put(ESP - 4, &0x23u32.to_le_bytes());
+    let out = run(state, memory, &[0xcb], 1);
+    assert_eq!(out.retired, 1, "{:?}", out.exit);
+    assert_eq!(trap_frame(&out)[0], u64::from(target), "far return");
+    // JMP FAR to the 64-bit segment 0x33: the trap is delivered from there (CS 0x33 in the frame);
+    // the entry of the run does not mistake the kernel CS of the handler for a mode change.
+    let (mut state, mut memory) = far_machine();
+    state.rflags |= FLAG_TF;
+    memory.map(0x76e4_7000, true, false);
+    let mut jump = vec![0xea];
+    jump.extend_from_slice(&0x76e4_7009u32.to_le_bytes());
+    jump.extend_from_slice(&0x33u16.to_le_bytes());
+    let out = run(state, memory, &jump, 1);
+    assert_eq!(out.state.rip, cpl3_sweep::handler(1), "{:?}", out.exit);
+    let frame = trap_frame(&out);
+    assert_eq!((frame[0], frame[1]), (0x76e4_7009, 0x33), "far jump");
+    assert_eq!(out.state.cs_selector, Some(0x08));
+}
+
+#[test]
+fn far_call_and_far_return_set_the_accessed_bit_of_the_target() {
+    let target = (RIP + 0x1000) as u32;
+    let unaccessed = USER_CODE32 & !(1 << 40);
+    let (state, mut memory) = far_machine();
+    memory.put_u64(GDT + 4 * 8, unaccessed);
+    memory.put(u64::from(target), &[0x90]);
+    let mut call = vec![0x9a];
+    call.extend_from_slice(&target.to_le_bytes());
+    call.extend_from_slice(&0x23u16.to_le_bytes());
+    let out = run(state, memory, &call, 1);
+    assert_eq!(out.retired, 1, "{:?}", out.exit);
+    assert_ne!(
+        out.memory.peek_u64(GDT + 4 * 8).unwrap() & (1 << 40),
+        0,
+        "far call"
+    );
+    let (mut state, mut memory) = far_machine();
+    memory.put_u64(GDT + 4 * 8, unaccessed);
+    state.gpr[Register::Rsp as usize] = ESP - 8;
+    memory.put(ESP - 8, &target.to_le_bytes());
+    memory.put(ESP - 4, &0x23u32.to_le_bytes());
+    let out = run(state, memory, &[0xcb], 1);
+    assert_eq!(out.retired, 1, "{:?}", out.exit);
+    assert_ne!(
+        out.memory.peek_u64(GDT + 4 * 8).unwrap() & (1 << 40),
+        0,
+        "far return"
+    );
+}
+
+#[test]
+fn a_far_call_whose_stack_write_faults_changes_no_register() {
+    // The stack page below ESP is absent: #PF, with EIP, CS and ESP of the instruction.
+    let target = (RIP + 0x1000) as u32;
+    let (mut state, memory) = far_machine();
+    let page = (ESP - 8) & !0xfff;
+    let mut memory = memory;
+    memory.absent(page);
+    state.gpr[Register::Rsp as usize] = page + 4;
+    let before = state.clone();
+    let mut call = vec![0x9a];
+    call.extend_from_slice(&target.to_le_bytes());
+    call.extend_from_slice(&0x23u16.to_le_bytes());
+    let out = run(state, memory, &call, 1);
+    assert!(
+        matches!(out.exit, RunExit::Fault(ref f) if f.vector == 14),
+        "{:?}",
+        out.exit
+    );
+    assert_eq!(out.retired, 0);
+    assert_eq!(out.state, before);
+}
+
+#[test]
+fn a_far_transfer_that_wraps_esp_through_zero_is_an_address_overflow_not_a_stack_fault() {
+    let target = (RIP + 0x1000) as u32;
+    let mut call = vec![0x9a];
+    call.extend_from_slice(&target.to_le_bytes());
+    call.extend_from_slice(&0x23u16.to_le_bytes());
+    let (mut state, memory) = far_machine();
+    state.gpr[Register::Rsp as usize] = 4;
+    let before = state.clone();
+    let out = run(state, memory, &call, 1);
+    assert!(
+        matches!(
+            out.exit,
+            RunExit::MemoryError(od_isa::MemoryError::AddressOverflow { .. })
+        ),
+        "{:?}",
+        out.exit
+    );
+    assert_eq!(out.state, before);
+    for (code, esp) in [(vec![0xcb], 0xffff_fffcu64), (vec![0xcf], 0xffff_fff8)] {
+        let (mut state, memory) = far_machine();
+        state.gpr[Register::Rsp as usize] = esp;
+        let before = state.clone();
+        let out = run(state, memory, &code, 1);
+        assert!(
+            matches!(
+                out.exit,
+                RunExit::MemoryError(od_isa::MemoryError::AddressOverflow { .. })
+            ),
+            "{code:02x?} esp {esp:#x}: {:?}",
+            out.exit
+        );
+        assert_eq!(out.state, before);
+    }
+}
+
+#[test]
+fn a_gate_the_model_does_not_hold_leaves_the_trap_as_f1_after_the_retired_instruction() {
+    let (mut state, mut memory) = with_tf();
+    // The gate of vector 1 is not present: the delivery is refused.
+    memory.put(cpl3_sweep::IDT + 16, &[0u8; 16]);
+    state.gpr[Register::Rax as usize] = 41;
+    let out = run(state, memory, &[0x40, 0x90], 2);
+    assert_eq!(
+        out.exit,
+        RunExit::Unsupported { opcode: 0xf1 },
+        "{:?}",
+        out.exit
+    );
+    assert_eq!(out.retired, 1, "the instruction retired");
+    assert_eq!(reg(&out, Register::Rax), 42);
+    assert_eq!(out.state.rip, RIP + 1);
+}
+
+#[test]
+fn a_mov_ss_shadow_at_entry_ends_with_the_next_instruction_and_its_trap_follows_it() {
+    // MOV SS and POP SS are refused in Compat32, so the shadow can only arrive from the caller
+    // (a MOV SS retired by another member of the machine): the instruction under it retires with
+    // TF set, the shadow is spent, and the trap follows that instruction (SDM Vol. 3 §6.8.3: the
+    // trap of the MOV SS itself is delayed to the end of the next instruction).
+    let (mut state, memory) = with_tf();
+    state.sti_shadow = Some(StiShadow::Blocking);
+    let out = run(state, memory, &[0x90, 0x90], 1);
+    assert_eq!(out.retired, 1, "{:?}", out.exit);
+    assert_eq!(out.state.rip, cpl3_sweep::handler(1));
+    assert_eq!(trap_frame(&out)[0], RIP + 1);
+    assert_eq!(out.state.sti_shadow, Some(StiShadow::Clear));
+    for refused in [[0x8e, 0xd0], [0x17, 0x90]] {
+        let (state, memory) = compat_machine();
+        let out = run(state, memory, &refused, 1);
+        assert!(
+            matches!(out.exit, RunExit::Unsupported { .. }),
+            "{refused:02x?}"
+        );
+    }
+}
+
+#[test]
+fn int_n_under_tf_enters_the_kernel_and_the_trap_is_not_delivered_from_there() {
+    // `INT 0x2e` retires into the handler (CPL0); the single-step trap of that instruction is not
+    // delivered from kernel mode: the run stops with F1 after the retired instruction, with the
+    // INT frame intact (recorded in ISSUE-810 item 8).
+    let (state, memory) = with_tf();
+    let out = run(state, memory, &[0xcd, 0x2e], 1);
+    assert_eq!(out.retired, 1, "{:?}", out.exit);
+    assert_eq!(out.exit, RunExit::Unsupported { opcode: 0xf1 });
+    assert_eq!(out.state.rip, cpl3_sweep::handler(0x2e));
+    assert_eq!(out.state.debug_registers[6], None);
 }

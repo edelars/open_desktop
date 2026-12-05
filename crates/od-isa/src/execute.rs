@@ -30982,6 +30982,8 @@ fn run_with_cpl3_profile_set_inner(
         // budget boundary before attempting another decode; the caller can identify the mode from
         // CS and EFER.
         if result.instructions_executed == 1
+            && result.exit == RunExit::InstructionBudgetExhausted
+            && state.cs_selector.is_some_and(|selector| selector & 3 == 3)
             && let Some(insn) = decoded.as_ref()
             && match insn.operation {
                 Operation::IretQ => {
@@ -32506,6 +32508,11 @@ fn run_configured_with_profile_mode<const NO_PROFILES: bool, M: GuestMemory>(
     }
     let mut sti_sequence = sti_profile.map(|_| StiSequenceProgress::new(state));
     let mut retired = 0;
+    // S8-24: only the CPL3 set in 32-bit code takes a single-step trap (the entry's context does not
+    // change inside the loop).
+    let trap_enabled = control_policy.is_some()
+        && config.context.mode == InstructionMode::Compatibility32
+        && config.context.privilege == PrivilegeLevel::Ring3;
     loop {
         // The harness address is checked first; STOP then budget are checked
         // before fetch at every instruction boundary. A fault does not retire.
@@ -32519,6 +32526,10 @@ fn run_configured_with_profile_mode<const NO_PROFILES: bool, M: GuestMemory>(
             Some(RunExit::Halted)
         } else {
             let old_shadow = state.sti_shadow;
+            // S8-24: TF at the start of an instruction in 32-bit user code: a single-step trap
+            // (`#DB`) follows the instruction (SDM Vol. 3 §17.3.1.4). The instruction that sets
+            // the MOV SS shadow (below) delays it by one instruction.
+            let single_step = trap_enabled && state.rflags & (1 << 8) != 0;
             let outcome = if let Some(source) = rdtsc_source.take() {
                 let outcome = step_configured_with_profile_mode::<NO_PROFILES>(
                     state,
@@ -32567,6 +32578,44 @@ fn run_configured_with_profile_mode<const NO_PROFILES: bool, M: GuestMemory>(
                         state.sti_shadow = Some(crate::StiShadow::Clear);
                     }
                     retired += 1;
+                    if single_step && state.sti_shadow != Some(crate::StiShadow::Blocking) {
+                        // The instruction may have changed the mode (a far JMP or CALL to the
+                        // 64-bit code segment): the trap is delivered from where it ended.
+                        let delivery_context = AccessContext {
+                            mode: if state.cs_cache.is_some_and(|cs| cs.flags & 0x2 != 0) {
+                                InstructionMode::Long64
+                            } else {
+                                InstructionMode::Compatibility32
+                            },
+                            ..config.context
+                        };
+                        match crate::interrupt::deliver_debug_trap_cpl0_set(
+                            state,
+                            memory,
+                            state.rip,
+                            delivery_context,
+                        ) {
+                            // The handler is kernel code: the run goes on as after an `INT n`
+                            // (the entry ends it at the budget boundary of its single step).
+                            crate::interrupt::SoftwareInterruptDelivery::Delivered { .. } => {}
+                            crate::interrupt::SoftwareInterruptDelivery::Aborted(cause) => {
+                                return RunResult {
+                                    exit: RunExit::MemoryError(cause),
+                                    instructions_executed: retired,
+                                    rflags_defined,
+                                };
+                            }
+                            // A gate the model does not hold: the instruction retired, the trap
+                            // cannot be delivered, the run stops (`F1` names the trap).
+                            _ => {
+                                return RunResult {
+                                    exit: RunExit::Unsupported { opcode: 0xf1 },
+                                    instructions_executed: retired,
+                                    rflags_defined,
+                                };
+                            }
+                        }
+                    }
                     // Stop right after a retired CPU-owned MOV CR3, before the
                     // next fetch; the effect stays in the cell for the caller.
                     if profiles
