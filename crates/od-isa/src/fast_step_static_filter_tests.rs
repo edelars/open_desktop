@@ -222,10 +222,12 @@ fn the_static_rule_admits_the_pinned_set_of_every_generated_decode() {
     // none admitted (the rule gives these operations no class; they run on the general step).
     // ADR-0023 C1: 1 006 more decodes (LAR, LSL, VERR and the other VERW forms, `DescriptorQuery`)
     // and none admitted (the rule gives `DescriptorQuery` no class). S7-32 M1b adds two decodes
-    // for `LTR m16`; neither receives a fast-step class.
+    // for `LTR m16`; neither receives a fast-step class. S8-24 / ISSUE-795: 3 more decodes, the far
+    // JMP through memory (`FF /5`: `FF 28` and `40 FF 28` m16:32, `48 FF 28` m16:64, `FarJump`),
+    // and none admitted (the rule gives `FarJump` no class).
     assert_eq!(
         (decodes, straight, transfers, admitted.len()),
-        (151_262, 32_208, 881, 33_089)
+        (151_265, 32_208, 881, 33_089)
     );
     assert_eq!(hash, 0x9173_c634_efcd_f113, "the admitted set changed");
 }

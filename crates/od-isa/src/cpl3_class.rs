@@ -142,7 +142,12 @@ pub const fn cpl3_class(operation: &Operation) -> Cpl3Class {
         | Operation::Int3
         // ADR-0023 C1: LAR, LSL, VERR and the VERW forms of `DescriptorQuery` (descriptor
         // visibility DPL >= CPL and DPL >= RPL; Vol. 2A "LAR", Vol. 2B "LSL", "VERR/VERW").
-        | Operation::DescriptorQuery { .. } => Cpl3Class::CplSpecific,
+        | Operation::DescriptorQuery { .. }
+        // The 32-bit forms of compatibility mode (the flag image of POPFD, the 32-bit limits and
+        // stack faults) and the far JMP (the descriptor checks of CPL3) apply their own rules; the
+        // set refuses them at CPL0.
+        | Operation::Compat32(_)
+        | Operation::FarJump(_) => Cpl3Class::CplSpecific,
         // An honest `Unsupported` at CPL3 (ADR-0023, decision 1): far returns (`LRETQ`); SYSENTER, which
         // the set does not model from CPL3 (plan C1/C2a, question V12).
         Operation::Sysenter

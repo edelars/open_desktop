@@ -484,7 +484,7 @@ fn iretq_compatibility32_invalid_stack_selector_faults_before_commit() {
 
 #[test]
 fn iretq_boundary_then_compatibility32_instructions() {
-    use od_isa::compatibility32::{self, Step};
+    use od_isa::execute::{RunConfig, run_with_cpl3_profile_set};
     use od_isa::memory::{AccessContext, AccessOrigin, InstructionMode, PrivilegeLevel};
     let (mut state, mut memory) = machine(3, 0, CR4);
     state.gpr[Register::Rsp as usize] = FRAME_RSP;
@@ -496,6 +496,7 @@ fn iretq_boundary_then_compatibility32_instructions() {
         memory.put_u64(FRAME_RSP + index as u64 * 8, value);
     }
     memory.map(0x77d0_4230, true, true);
+    // INC EAX; MOV ECX, 2; DEC ECX; NOP: 40..4F are INC/DEC in compatibility mode.
     memory.put(0x77d0_4230, &[0x40, 0xb9, 2, 0, 0, 0, 0x49, 0x90]);
     let mut run = cpl3_sweep::run_on_with(state, memory, Cells::new(), &[0x48, 0xcf], 3, |cells| {
         cpl3_sweep::set(cells).with_iretq_compatibility32()
@@ -509,21 +510,40 @@ fn iretq_boundary_then_compatibility32_instructions() {
         privilege: PrivilegeLevel::Ring3,
         origin: AccessOrigin::Explicit,
     };
-    let efer = run.cells.efer.get();
-    assert_eq!(
-        compatibility32::step(&mut run.state, &mut run.memory, efer, context),
-        Ok(Step::Retired)
-    );
-    assert_eq!(run.state.gpr[Register::Rax as usize] as u32, 0x8000_0000);
+    let config = |budget| RunConfig {
+        instruction_budget: budget,
+        stop_rip: None,
+        context,
+    };
+    // The first instruction on its own: INC EAX wraps the low half to 0x8000_0000 and zeroes the
+    // upper half of RAX (a 32-bit write, SDM Vol. 1 §3.4.1.1).
+    let set = cpl3_sweep::set(&run.cells).with_iretq_compatibility32();
+    let first = run_with_cpl3_profile_set(
+        &mut run.state,
+        &mut run.memory,
+        config(1),
+        od_isa::INTEGER_FLAGS,
+        &set,
+        None,
+        || false,
+    )
+    .unwrap();
+    assert_eq!(first.instructions_executed, 1);
+    assert_eq!(run.state.gpr[Register::Rax as usize], 0x8000_0000);
     assert_eq!(run.state.rflags & 1, 1); // INC preserves CF.
     assert_ne!(run.state.rflags & (1 << 11), 0); // signed overflow
-    for _ in 0..3 {
-        assert_eq!(
-            compatibility32::step(&mut run.state, &mut run.memory, efer, context),
-            Ok(Step::Retired)
-        );
-    }
-    assert_eq!(run.state.gpr[Register::Rcx as usize] as u32, 1);
+    let rest = run_with_cpl3_profile_set(
+        &mut run.state,
+        &mut run.memory,
+        config(3),
+        od_isa::INTEGER_FLAGS,
+        &set,
+        None,
+        || false,
+    )
+    .unwrap();
+    assert_eq!(rest.instructions_executed, 3);
+    assert_eq!(run.state.gpr[Register::Rcx as usize], 1);
     assert_eq!(run.state.rip, 0x77d0_4238);
 }
 

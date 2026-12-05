@@ -15,6 +15,12 @@
 //! a policy, an MSR index, a selector, a frame); `never` — `Unsupported` in every variant;
 //! `memory_error` / `other_exit` — a host memory error or another exit (not `exec`).
 //!
+//! PE32 images (`ExecCoverage::windows_compat`) run the same step through the CPL3 entry in a
+//! Compatibility32 context: CS `0x23` (L = 0, D = 1, DPL 3, base 0, limit 4 GiB), flat DPL 3 data
+//! segments for SS/DS/ES/GS, FS a DPL 3 data segment with its base in the sandbox (a TEB page,
+//! limit `0x3c00`), 32-bit register values and a 32-bit stack. The set, the cells and the verdicts
+//! are the ones above.
+//!
 //! Limits (FIRMWARE.md, «Статическое покрытие»): the sandbox does not see the memory adapter of the
 //! board (access widths, MMIO, device errors), values outside the two variants, or code outside
 //! `.pdata` and the targets of `call rel32`. `exec` is not a proof that a run passes the form.
@@ -44,6 +50,14 @@ const CR3: u64 = 0x1a_a000;
 const GDT: u64 = 0xffff_f800_0300_0000;
 const IDT: u64 = 0xffff_f800_0300_1000;
 const TSS: u64 = 0xffff_f800_0300_2000;
+/// The 32-bit linear address of the sandbox code in compatibility mode (EIP), in the middle of the
+/// address space so that a relative transfer of either sign stays inside it (the executor does not
+/// wrap a target outside 4 GiB: it is #GP).
+const USER_CODE32: u64 = 0x4000_0100;
+/// The base of the FS segment (a 32-bit TEB) of the compatibility-mode sandbox.
+const TEB32: u64 = 0x7ffd_e000;
+/// The limit of the FS segment of the compatibility-mode sandbox: the size of a thread's TEB.
+const TEB32_LIMIT: u64 = 0x3c00;
 /// The ECX of an RDMSR/WRMSR without a `mov ecx, imm32` before it in the same function.
 pub(super) const UNKNOWN_MSR: u32 = 0xdead_0000;
 
@@ -184,6 +198,8 @@ impl PortIo for Ports {
 struct Variant {
     /// CPL3 (ADR-0023 slice C2a, `--cpl 3`): the step runs through the CPL3 entry.
     cpl3: bool,
+    /// Compatibility mode (32-bit code of a PE32 image); implies `cpl3`.
+    compat: bool,
     gpr: [u64; 16],
     rflags: u64,
     fill: u8,
@@ -328,6 +344,7 @@ fn variants(cpl3: bool) -> Vec<Variant> {
     vec![
         Variant {
             cpl3,
+            compat: false,
             gpr: v0,
             rflags: 0x246,
             fill: 0,
@@ -336,6 +353,86 @@ fn variants(cpl3: bool) -> Vec<Variant> {
         },
         Variant {
             cpl3,
+            compat: false,
+            gpr: v1,
+            rflags: 0x2 | 0x200 | 0x400 | 0x1 | 0x80 | 0x800,
+            fill: 0xa5,
+            regions: regions1,
+            seed: seed(fp1),
+        },
+    ]
+}
+
+fn dwords(values: &[u32]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
+}
+
+/// The sandbox of 32-bit code (see the module comment): V0 — 32-bit addresses in every register,
+/// reads of 0, x87 after FNINIT, a return address on the stack; V1 — other addresses, DF = 1 with
+/// CF/SF/OF, reads of 0xA5, two values on the x87 stack. The FS segment is the Windows 32-bit TEB
+/// (the GDT entry `0x50`, base `TEB32`, limit `0x3c00` as a thread's TEB segment has, self pointer at
+/// `0x18`); V0 runs with the x87 control word `0x027F` (what the CPU resets to, 53-bit precision),
+/// V1 with `0x037F` (FNINIT, 64-bit precision), so a form that depends on the precision control
+/// differs between the two.
+fn variants_compat() -> Vec<Variant> {
+    let teb = {
+        let mut page = vec![0u8; 0x1000];
+        page[0x18..0x1c].copy_from_slice(&(TEB32 as u32).to_le_bytes());
+        page[0x30..0x34].copy_from_slice(&(TEB32 as u32 + 0x800).to_le_bytes());
+        page
+    };
+    let teb_descriptor = TEB32_LIMIT
+        | ((TEB32 & 0xff_ffff) << 16)
+        | (0xf3u64 << 40)
+        | (0x4u64 << 52)
+        | ((TEB32 >> 24) << 56);
+    let with_teb = |mut regions: Vec<(u64, Vec<u8>)>| {
+        regions[0].1[0x50..0x58].copy_from_slice(&teb_descriptor.to_le_bytes());
+        regions.push((TEB32, teb.clone()));
+        regions
+    };
+    let mut v0 = [0u64; 16];
+    for (index, register) in v0.iter_mut().enumerate() {
+        *register = 0x0100_0000 + (index as u64) * 0x1_0000 + 0x40;
+    }
+    let esp0 = 0x0080_0f00u64;
+    v0[4] = esp0;
+    let mut regions0 = with_teb(tables(0xffff_f800_0a00_0000));
+    regions0.push((
+        esp0,
+        dwords(&[(USER_CODE32 + 0x40) as u32, 0x23, 0x202, 0, 0, 0, 0, 0]),
+    ));
+    let mut v1 = [0u64; 16];
+    for (index, register) in v1.iter_mut().enumerate() {
+        *register = 0x0123_0000 + (index as u64) * 0x1_0000 + 0x80;
+    }
+    let esp1 = 0x0090_0800u64;
+    v1[4] = esp1;
+    let mut regions1 = with_teb(tables(0xffff_f800_0b00_0000));
+    regions1.push((esp1, dwords(&[0x0050_0000, 0x23, 0x202, 0, 0, 0, 0, 0])));
+    let mut fp0 = GuestFpState::initial();
+    fp0.x87.control_word = 0x027f;
+    let mut fp1 = GuestFpState::initial();
+    fp1.x87.registers[6] = [0, 0, 0, 0, 0, 0, 0, 0x80, 0xff, 0x3f];
+    fp1.x87.registers[7] = [0, 0, 0, 0, 0, 0, 0, 0x80, 0x00, 0x40];
+    fp1.x87.status_word = 6 << 11;
+    fp1.x87.tag_word = 0x0fff;
+    vec![
+        Variant {
+            cpl3: true,
+            compat: true,
+            gpr: v0,
+            rflags: 0x246,
+            fill: 0,
+            regions: regions0,
+            seed: seed(fp0),
+        },
+        Variant {
+            cpl3: true,
+            compat: true,
             gpr: v1,
             rflags: 0x2 | 0x200 | 0x400 | 0x1 | 0x80 | 0x800,
             fill: 0xa5,
@@ -361,9 +458,16 @@ fn state(variant: &Variant) -> LongModeState {
         access: 0xf3,
         flags: 0xc,
     };
+    let teb_segment = FsDescriptorCache {
+        limit: TEB32_LIMIT as u32,
+        access: 0xf3,
+        flags: 0x4,
+    };
     // ADR-0023 slice C2a (`--cpl 3`): the selectors and caches of a Windows thread at CPL3 (CS
     // `KGDT64_R3_CODE | 3` with L = 1, SS `KGDT64_R3_DATA | 3`) and GS at a user TEB address.
-    let (rip, cs_selector, cs_access, ss_selector, ss_cache, gs_base) = if variant.cpl3 {
+    let (rip, cs_selector, cs_access, ss_selector, ss_cache, gs_base) = if variant.compat {
+        (USER_CODE32, 0x23, 0xfb, 0x2b, user, 0)
+    } else if variant.cpl3 {
         (USER_CODE, 0x33, 0xfb, 0x2b, user, 0x0000_7ff6_1000_0000)
     } else {
         (CODE, 0x10, 0x9b, 0x18, data, 0xffff_f800_0200_0000)
@@ -377,7 +481,7 @@ fn state(variant: &Variant) -> LongModeState {
         cr4: Some(CR4),
         cr3: Some(CR3),
         gs_base,
-        fs_base: 0,
+        fs_base: if variant.compat { TEB32 } else { 0 },
         ds_selector: 0x2b,
         es_selector: 0x2b,
         fs_selector: 0x53,
@@ -387,13 +491,14 @@ fn state(variant: &Variant) -> LongModeState {
             base: 0,
             limit: u32::MAX,
             access: cs_access,
-            flags: 2,
+            // L = 1 (64-bit code), or L = 0 with D = 1 and G = 1 (32-bit code).
+            flags: if variant.compat { 0xc } else { 2 },
         }),
         ss_selector: Some(ss_selector),
         ss_cache: Some(ss_cache),
         ds_cache: Some(user),
         es_cache: Some(user),
-        fs_cache: Some(flat),
+        fs_cache: Some(if variant.compat { teb_segment } else { flat }),
         gs_cache: Some(flat),
         gdtr: Some(Gdtr {
             base: GDT,
@@ -467,11 +572,15 @@ struct Classified {
     single_fault: Option<u8>,
     odd_width: Option<usize>,
     detail: String,
+    /// What each variant's step ended in (counted by kind in compatibility mode).
+    kinds: Vec<&'static str>,
 }
 
 #[derive(Default)]
 struct Bucket {
     count: u64,
+    /// Occurrences found in runs that look like code (compatibility mode only).
+    plausible: u64,
     distinct: u64,
     files: BTreeMap<String, u64>,
     faults: BTreeMap<u8, u64>,
@@ -479,8 +588,15 @@ struct Bucket {
 }
 
 impl Bucket {
-    fn add(&mut self, file: &str, example: impl FnOnce() -> String, faults: &[u8]) {
+    fn add(
+        &mut self,
+        file: &str,
+        example: impl FnOnce() -> String,
+        faults: &[u8],
+        plausible: bool,
+    ) {
         self.count += 1;
+        self.plausible += u64::from(plausible);
         *self.files.entry(file.to_owned()).or_default() += 1;
         for vector in faults {
             *self.faults.entry(*vector).or_default() += 1;
@@ -490,10 +606,13 @@ impl Bucket {
         }
     }
 
-    fn json(&self, mut fields: serde_json::Map<String, Value>) -> Value {
+    fn json(&self, mut fields: serde_json::Map<String, Value>, plausible: bool) -> Value {
         let mut files: Vec<(&String, &u64)> = self.files.iter().collect();
         files.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
         fields.insert("count".into(), json!(self.count));
+        if plausible {
+            fields.insert("count_plausible".into(), json!(self.plausible));
+        }
         if self.distinct != 0 {
             fields.insert("distinct".into(), json!(self.distinct));
         }
@@ -535,9 +654,13 @@ fn msr_decision(classified: &Classified) -> &'static str {
     }
 }
 
-/// The name of the operation: its `Debug` text up to the first `{`, `(` or space (diagnostic).
+/// The name of the operation: its `Debug` text up to the first `{`, `(` or space (diagnostic); a
+/// compatibility-mode operation is named with its own variant (`Compat32::PushRegister`).
 fn operation_name(operation: &Operation) -> String {
-    let text = format!("{operation:?}");
+    let text = match operation {
+        Operation::Compat32(inner) => format!("Compat32::{inner:?}"),
+        other => format!("{other:?}"),
+    };
     text.split(|c: char| !c.is_alphanumeric() && c != '_')
         .next()
         .unwrap_or("")
@@ -578,6 +701,12 @@ fn outcome_of<E: std::fmt::Debug>(exit: Cpl0ProfileSetExit<E>) -> (Outcome, Stri
 pub(super) struct ExecCoverage {
     /// ADR-0023 slice C2a: the sandbox runs at CPL3 through the CPL3 entry (`--cpl 3`).
     cpl3: bool,
+    /// The sandbox runs 32-bit code (compatibility mode, PE32 images); implies `cpl3`.
+    compat: bool,
+    /// Step outcomes by kind over all variants of all decoded instructions (compatibility mode only).
+    step_outcomes: BTreeMap<&'static str, u64>,
+    /// The same counts for the instructions of runs that look like code.
+    step_outcomes_plausible: BTreeMap<&'static str, u64>,
     cells: UnifiedGuestCpl0Cells,
     variants: Vec<Variant>,
     cache: HashMap<Vec<u8>, Classified>,
@@ -597,10 +726,22 @@ pub(super) struct ExecCoverage {
 impl ExecCoverage {
     /// The sandbox of the Windows set at CPL0, or at CPL3 through the CPL3 entry (`cpl3`).
     pub(super) fn windows(cpl3: bool) -> Self {
+        Self::with_variants(cpl3, false, variants(cpl3))
+    }
+
+    /// The sandbox of the Windows set for 32-bit code in compatibility mode at CPL3.
+    pub(super) fn windows_compat() -> Self {
+        Self::with_variants(true, true, variants_compat())
+    }
+
+    fn with_variants(cpl3: bool, compat: bool, variants: Vec<Variant>) -> Self {
         Self {
             cpl3,
+            compat,
+            step_outcomes: BTreeMap::new(),
+            step_outcomes_plausible: BTreeMap::new(),
             cells: UnifiedGuestCpl0Cells::new(UnifiedGuest::Windows),
-            variants: variants(cpl3),
+            variants,
             cache: HashMap::new(),
             verdicts: BTreeMap::new(),
             families: HashMap::new(),
@@ -636,7 +777,13 @@ impl ExecCoverage {
         let length = window.len().min(16);
         code[..length].copy_from_slice(&window[..length]);
         let mut memory = Sandbox {
-            code_base: if variant.cpl3 { USER_CODE } else { CODE },
+            code_base: if variant.compat {
+                USER_CODE32
+            } else if variant.cpl3 {
+                USER_CODE
+            } else {
+                CODE
+            },
             code,
             fill: variant.fill,
             regions: &variant.regions,
@@ -654,7 +801,11 @@ impl ExecCoverage {
             instruction_budget: 1,
             stop_rip: None,
             context: AccessContext {
-                mode: InstructionMode::Long64,
+                mode: if variant.compat {
+                    InstructionMode::Compatibility32
+                } else {
+                    InstructionMode::Long64
+                },
                 privilege: self.privilege(),
                 origin: AccessOrigin::Explicit,
             },
@@ -737,8 +888,19 @@ impl ExecCoverage {
             }
             _ => None,
         };
+        let kinds = outcomes
+            .iter()
+            .map(|outcome| match outcome {
+                Outcome::Exec => "executed",
+                Outcome::Fault(_) => "architectural_fault",
+                Outcome::Unsupported => "unsupported",
+                Outcome::MemoryError => "memory_error",
+                Outcome::OtherExit => "other_exit",
+            })
+            .collect();
         Ok(Classified {
             verdict,
+            kinds,
             operation: operation_name(&instruction.operation),
             faults,
             single_fault,
@@ -760,6 +922,7 @@ impl ExecCoverage {
         last_ecx: Option<u32>,
         extra: bool,
         in_try: bool,
+        plausible: bool,
     ) -> Result<(), Cpl0ProfileSetInputError> {
         self.decoded += 1;
         if extra {
@@ -804,6 +967,15 @@ impl ExecCoverage {
             }
         };
         *self.verdicts.entry(classified.verdict).or_default() += 1;
+        if self.compat {
+            for kind in &classified.kinds {
+                *self.step_outcomes.entry(kind).or_default() += 1;
+                if plausible {
+                    *self.step_outcomes_plausible.entry(kind).or_default() += 1;
+                }
+            }
+        }
+        let signature = |bytes: &[u8]| super::signature_in(bytes, self.compat);
         let example = || {
             let mut text = format!("{file}+{rva:#x} {}", super::hex(bytes));
             if !classified.detail.is_empty() {
@@ -816,24 +988,20 @@ impl ExecCoverage {
             self.families
                 .entry((classified.verdict, classified.operation.clone()))
                 .or_default()
-                .add(file, example, &classified.faults);
+                .add(file, example, &classified.faults, plausible);
             self.forms
                 .entry((
                     classified.verdict,
                     classified.operation.clone(),
-                    super::signature(bytes),
+                    signature(bytes),
                 ))
                 .or_default()
-                .add(file, example, &classified.faults);
+                .add(file, example, &classified.faults, plausible);
         } else if let Some(vector) = classified.single_fault {
             self.single_fault
-                .entry((
-                    classified.operation.clone(),
-                    super::signature(bytes),
-                    vector,
-                ))
+                .entry((classified.operation.clone(), signature(bytes), vector))
                 .or_default()
-                .add(file, example, &classified.faults);
+                .add(file, example, &classified.faults, plausible);
         }
         Ok(())
     }
@@ -868,7 +1036,7 @@ impl ExecCoverage {
                     .collect(),
             )
         };
-        json!({
+        let mut report = json!({
             "set": "windows",
             "cpl": if self.cpl3 { 3 } else { 0 },
             "variants": self.variants.len(),
@@ -877,15 +1045,15 @@ impl ExecCoverage {
             "verdicts": self.verdicts.iter().map(|(verdict, count)| (verdict.name(), *count)).collect::<BTreeMap<_, _>>(),
             "families": families.iter().take(top).map(|((verdict, operation), bucket)| {
                 let Value::Object(fields) = object(vec![("verdict", json!(verdict.name())), ("operation", json!(operation))]) else { unreachable!() };
-                bucket.json(fields)
+                bucket.json(fields, self.compat)
             }).collect::<Vec<_>>(),
             "forms": forms.iter().take(top).map(|((verdict, operation, form), bucket)| {
                 let Value::Object(fields) = object(vec![("verdict", json!(verdict.name())), ("operation", json!(operation)), ("form", json!(form))]) else { unreachable!() };
-                bucket.json(fields)
+                bucket.json(fields, self.compat)
             }).collect::<Vec<_>>(),
             "exec_single_fault": single.iter().take(top).map(|((operation, form, vector), bucket)| {
                 let Value::Object(fields) = object(vec![("operation", json!(operation)), ("form", json!(form)), ("vector", json!(vector))]) else { unreachable!() };
-                bucket.json(fields)
+                bucket.json(fields, self.compat)
             }).collect::<Vec<_>>(),
             "msr_indexes": self.msrs.iter().map(|((write, index), (count, in_try, files))| {
                 let mut key = vec![0x0f, if *write { 0x30 } else { 0x32 }];
@@ -910,7 +1078,15 @@ impl ExecCoverage {
             "extra_instructions": self.extra_instructions,
             "extra_decoder_refusals": refusals.iter().take(top).map(|(form, count)| json!({"form": form, "count": count})).collect::<Vec<_>>(),
             "odd_widths": self.odd_widths.iter().map(|(width, count)| json!({"width": width, "distinct": count})).collect::<Vec<_>>(),
-        })
+        });
+        if self.compat {
+            // Per (decoded instruction, variant): retired or modelled exit, architectural exception,
+            // and `unsupported` — the form decodes but the executor or the CPL3 layer refuses it.
+            report["mode"] = json!("compat32");
+            report["step_outcomes"] = json!(self.step_outcomes);
+            report["step_outcomes_plausible"] = json!(self.step_outcomes_plausible);
+        }
+        report
     }
 }
 
@@ -961,6 +1137,19 @@ mod tests {
             Cpl0ProfileSetExit::Run(RunExit::InstructionBudgetExhausted)
         );
         state
+    }
+
+    #[test]
+    fn the_compat_variants_differ_in_the_x87_precision_and_share_the_teb_limit() {
+        let variants = variants_compat();
+        assert_eq!(variants[0].seed.fp.x87.control_word, 0x027f);
+        assert_eq!(variants[1].seed.fp.x87.control_word, 0x037f);
+        for variant in &variants {
+            let descriptor = &variant.regions[0].1[0x50..0x58];
+            let low = u32::from_le_bytes(descriptor[..4].try_into().unwrap());
+            assert_eq!(low & 0xffff, 0x3c00);
+            assert_eq!(state(variant).fs_cache.unwrap().limit, 0x3c00);
+        }
     }
 
     #[test]
@@ -1037,6 +1226,7 @@ mod tests {
                 None,
                 false,
                 false,
+                true,
             )
             .unwrap();
         assert_eq!(coverage.verdicts.get(&Verdict::Never), Some(&1));

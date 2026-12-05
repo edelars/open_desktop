@@ -2,7 +2,8 @@
 //! Encoding rules: Intel SDM 093 Vol.2A §§2.1.1–2.2.1, ADD/CMP/Jcc;
 //! Vol.2B MOV/SUB. This is independent of the strict S0 fragment decoder.
 
-use crate::memory::{AccessContext, ArchitecturalFault, GuestMemory, MemoryError};
+use crate::compatibility32::Segment;
+use crate::memory::{AccessContext, ArchitecturalFault, GuestMemory, InstructionMode, MemoryError};
 use crate::mmx_int::MmxIntKind;
 use crate::sse2_int::{Sse2IntKind, Sse2Prefix};
 use crate::{LongModeState, OperandSize, Register, RegisterView};
@@ -724,6 +725,12 @@ pub enum AddressBase {
 /// base in 64-bit mode (SDM Vol. 1 §3.4.2.1); FS and GS add the 64-bit base of
 /// `LongModeState::fs_base`/`gs_base` (SDM Vol. 3 §3.4.4). The segment also selects the canonical
 /// fault: a stack (SS) reference is #SS(0), any other #GP(0) (SDM Vol. 1 §3.3.7.1).
+///
+/// The `Compat32*` variants belong to an operand decoded in compatibility mode (32-bit code under
+/// IA-32e): its offset is a 32-bit effective address, and the base, the limit and the fault of the
+/// segment are those of the cached descriptor (`compatibility32::operand_range`, SDM Vol. 3
+/// §3.4.5, §5.3.1). `Compat32Default` is the segment of the addressing form (SS for an ESP/EBP
+/// base, DS otherwise); the others come from a segment-override prefix.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum MemorySegment {
     /// No override: the default segment of the addressing form (SS for an RSP/RBP base, DS
@@ -736,6 +743,42 @@ pub enum MemorySegment {
     Stack,
     Fs,
     Gs,
+    Compat32Default,
+    Compat32Cs,
+    Compat32Ds,
+    Compat32Es,
+    Compat32Ss,
+    Compat32Fs,
+    Compat32Gs,
+}
+
+impl MemorySegment {
+    /// Whether the operand is a compatibility-mode (32-bit) operand.
+    pub const fn is_compat32(self) -> bool {
+        matches!(
+            self,
+            Self::Compat32Default
+                | Self::Compat32Cs
+                | Self::Compat32Ds
+                | Self::Compat32Es
+                | Self::Compat32Ss
+                | Self::Compat32Fs
+                | Self::Compat32Gs
+        )
+    }
+
+    /// The compatibility-mode segment of a segment-override prefix byte.
+    pub const fn compat32_override(prefix: u8) -> Option<Self> {
+        Some(match prefix {
+            0x2e => Self::Compat32Cs,
+            0x3e => Self::Compat32Ds,
+            0x26 => Self::Compat32Es,
+            0x36 => Self::Compat32Ss,
+            0x64 => Self::Compat32Fs,
+            0x65 => Self::Compat32Gs,
+            _ => return None,
+        })
+    }
 }
 
 /// Long-mode address expression. CS/DS/ES/SS bases are zero; an FS/GS operand adds the segment
@@ -777,7 +820,46 @@ impl MemoryOperand {
             MemorySegment::Flat | MemorySegment::Data | MemorySegment::Stack => 0,
             MemorySegment::Fs => state.fs_base,
             MemorySegment::Gs => state.gs_base,
+            _ => self.compat32_segment().map_or(0, |segment| {
+                crate::compatibility32::segment_base(state, segment)
+            }),
         }
+    }
+
+    /// The compatibility-mode segment of a 32-bit operand (`None` for a 64-bit one): the override
+    /// it carries, or SS/DS by the base register of the addressing form.
+    fn compat32_segment(self) -> Option<crate::compatibility32::Segment> {
+        crate::compatibility32::Segment::of_operand(self.segment, self.base)
+    }
+
+    /// The first byte of a compatibility-mode operand in `segment` (`linear_address_48`).
+    fn compat32_start(
+        self,
+        state: &LongModeState,
+        next_rip: u64,
+        segment: Segment,
+    ) -> Result<u64, ArchitecturalFault> {
+        crate::compatibility32::operand_start(
+            state,
+            segment,
+            self.effective_address(state, next_rip) as u32,
+        )
+    }
+
+    /// The byte range of a compatibility-mode operand in `segment` (`access_range_address_48`).
+    fn compat32_range(
+        self,
+        state: &LongModeState,
+        next_rip: u64,
+        length: usize,
+        segment: Segment,
+    ) -> Result<u64, MemoryError> {
+        crate::compatibility32::operand_range(
+            state,
+            segment,
+            self.effective_address(state, next_rip) as u32,
+            length,
+        )
     }
 
     /// Start linear address in the canonical48, no-LA57 profile: the effective offset (truncated
@@ -788,9 +870,23 @@ impl MemoryOperand {
         state: &LongModeState,
         next_rip: u64,
     ) -> Result<u64, ArchitecturalFault> {
-        let address = self
-            .effective_address(state, next_rip)
-            .wrapping_add(self.segment_base(state));
+        let base = match self.segment {
+            MemorySegment::Flat | MemorySegment::Data | MemorySegment::Stack => 0,
+            MemorySegment::Fs => state.fs_base,
+            MemorySegment::Gs => state.gs_base,
+            // Compatibility mode: the segment checks the first byte (usable, present, inside the
+            // limit); the whole span is checked by `access_range_address_48`.
+            MemorySegment::Compat32Default => {
+                return self.compat32_start(state, next_rip, Segment::by_base(self.base));
+            }
+            MemorySegment::Compat32Cs => return self.compat32_start(state, next_rip, Segment::Cs),
+            MemorySegment::Compat32Ds => return self.compat32_start(state, next_rip, Segment::Ds),
+            MemorySegment::Compat32Es => return self.compat32_start(state, next_rip, Segment::Es),
+            MemorySegment::Compat32Ss => return self.compat32_start(state, next_rip, Segment::Ss),
+            MemorySegment::Compat32Fs => return self.compat32_start(state, next_rip, Segment::Fs),
+            MemorySegment::Compat32Gs => return self.compat32_start(state, next_rip, Segment::Gs),
+        };
+        let address = self.effective_address(state, next_rip).wrapping_add(base);
         if canonical(address) {
             return Ok(address);
         }
@@ -824,9 +920,36 @@ impl MemoryOperand {
                 length,
             });
         }
-        let start = self
-            .linear_address_48(state, next_rip)
-            .map_err(MemoryError::Architectural)?;
+        let base = match self.segment {
+            MemorySegment::Flat | MemorySegment::Data | MemorySegment::Stack => 0,
+            MemorySegment::Fs => state.fs_base,
+            MemorySegment::Gs => state.gs_base,
+            MemorySegment::Compat32Default => {
+                return self.compat32_range(state, next_rip, length, Segment::by_base(self.base));
+            }
+            MemorySegment::Compat32Cs => {
+                return self.compat32_range(state, next_rip, length, Segment::Cs);
+            }
+            MemorySegment::Compat32Ds => {
+                return self.compat32_range(state, next_rip, length, Segment::Ds);
+            }
+            MemorySegment::Compat32Es => {
+                return self.compat32_range(state, next_rip, length, Segment::Es);
+            }
+            MemorySegment::Compat32Ss => {
+                return self.compat32_range(state, next_rip, length, Segment::Ss);
+            }
+            MemorySegment::Compat32Fs => {
+                return self.compat32_range(state, next_rip, length, Segment::Fs);
+            }
+            MemorySegment::Compat32Gs => {
+                return self.compat32_range(state, next_rip, length, Segment::Gs);
+            }
+        };
+        let start = self.effective_address(state, next_rip).wrapping_add(base);
+        if !canonical(start) {
+            return Err(MemoryError::Architectural(self.canonical_fault()));
+        }
         let last = start
             .checked_add(length as u64 - 1)
             .ok_or(MemoryError::AddressOverflow {
@@ -880,6 +1003,9 @@ impl MemoryOperand {
             ),
             MemorySegment::Stack => true,
             MemorySegment::Data | MemorySegment::Fs | MemorySegment::Gs => false,
+            _ => self
+                .compat32_segment()
+                .is_some_and(|segment| segment == crate::compatibility32::Segment::Ss),
         };
         ArchitecturalFault {
             vector: if stack { 12 } else { 13 },
@@ -3845,6 +3971,13 @@ pub enum Operation {
     IndirectCall {
         operand: Operand,
     },
+    /// A compatibility-mode (32-bit code under IA-32e) form whose meaning depends on the mode: the
+    /// 32-bit stack, the near transfers with a 32-bit target and the 32-bit string instructions.
+    /// Decoded by `compatibility32::decode` and executed by `compatibility32::execute`.
+    Compat32(crate::compatibility32::CompatOperation),
+    /// A far JMP through a code-segment selector: `EA ptr16:32` and `FF /5` in compatibility mode,
+    /// `FF /5` in 64-bit mode. Executed at CPL3 only (`compatibility32::far_jump_cpl3`).
+    FarJump(crate::compatibility32::FarJumpTarget),
 }
 
 /// Exact register-only FCOMI-family encodings admitted by the bounded x87
@@ -3913,6 +4046,7 @@ impl Instruction {
                 defined: crate::POPFQ_INTEGER_FLAGS,
                 undefined: 0,
             },
+            Operation::Compat32(operation) => operation.flag_effects(),
             Operation::ClearDirectionFlag | Operation::SetDirectionFlag => FlagEffects {
                 defined: crate::DF,
                 undefined: 0,
@@ -4276,15 +4410,15 @@ impl From<MemoryError> for DecodeError {
     }
 }
 
-struct Fetch<'a, M> {
-    memory: &'a mut M,
-    start: u64,
-    length: u8,
-    context: AccessContext,
+pub(crate) struct Fetch<'a, M> {
+    pub(crate) memory: &'a mut M,
+    pub(crate) start: u64,
+    pub(crate) length: u8,
+    pub(crate) context: AccessContext,
 }
 
 impl<M: GuestMemory> Fetch<'_, M> {
-    fn byte(&mut self) -> Result<u8, DecodeError> {
+    pub(crate) fn byte(&mut self) -> Result<u8, DecodeError> {
         if self.length == 15 {
             return Err(general_protection().into());
         }
@@ -4297,7 +4431,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
         Ok(value)
     }
 
-    fn immediate(&mut self, size: OperandSize) -> Result<u64, DecodeError> {
+    pub(crate) fn immediate(&mut self, size: OperandSize) -> Result<u64, DecodeError> {
         let mut bytes = [0; 8];
         for byte in &mut bytes[..size.bytes()] {
             *byte = self.byte()?;
@@ -4305,12 +4439,13 @@ impl<M: GuestMemory> Fetch<'_, M> {
         Ok(u64::from_le_bytes(bytes))
     }
 
-    fn rm_operand(
+    pub(crate) fn rm_operand(
         &mut self,
         modrm: u8,
         prefixes: Prefixes,
         size: OperandSize,
     ) -> Result<Operand, DecodeError> {
+        let compat32 = self.context.mode == InstructionMode::Compatibility32;
         let mode = modrm >> 6;
         let rm = modrm & 7;
         let rex = prefixes.rex.unwrap_or(0);
@@ -4338,7 +4473,13 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 )
             }
         } else if mode == 0 && rm == 5 {
-            AddressBase::NextRip
+            // Compatibility mode has no RIP-relative form: mod 00, r/m 101 is an absolute disp32
+            // (SDM Vol. 2A Table 2-2).
+            if compat32 {
+                AddressBase::None
+            } else {
+                AddressBase::NextRip
+            }
         } else {
             AddressBase::Register(Register::from_encoding(rm | ((rex & 1) << 3)).unwrap())
         };
@@ -4354,13 +4495,17 @@ impl<M: GuestMemory> Fetch<'_, M> {
             index,
             scale,
             displacement,
-            address_size: if prefixes.address_override {
+            address_size: if prefixes.address_override || compat32 {
                 OperandSize::Dword
             } else {
                 OperandSize::Qword
             },
             size,
-            segment: null_override_class(prefixes),
+            segment: if compat32 {
+                MemorySegment::Compat32Default
+            } else {
+                null_override_class(prefixes)
+            },
         }))
     }
 
@@ -9758,6 +9903,15 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 }
                 let reg = ((modrm >> 3) & 7) | ((rex & 4) << 1);
                 let rm = (modrm & 7) | ((rex & 1) << 3);
+                if modrm >> 6 == 0
+                    && (modrm & 7) == 0
+                    && (movupd_memory_load || movupd_memory_store)
+                    && self.context.mode == InstructionMode::Compatibility32
+                {
+                    // The narrow `[rax]` forms carry a flat 64-bit operand; compatibility mode
+                    // decodes the form through the general decoder (32-bit operand, segment).
+                    return Err(self.unsupported(opcode));
+                }
                 if modrm >> 6 == 0 && (modrm & 7) == 0 && movupd_memory_load {
                     if rex & 3 != 0 || rex & 2 != 0 {
                         return Err(self.unsupported(opcode));
@@ -12032,6 +12186,31 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     Operation::IndirectCall {
                         operand: self.rm_operand(modrm, prefixes, OperandSize::Qword)?,
                     }
+                } else if byte == 0xff && group == 5 && modrm >> 6 != 3 {
+                    // Far JMP m16:32 (no REX.W) or m16:64 (REX.W): a selector and an offset from
+                    // memory (SDM Vol. 2A "JMP"). Prefixes other than REX keep the refusal; the
+                    // register form (an invalid encoding) falls to the refusal below.
+                    if prefixes.group1.is_some()
+                        || prefixes.segment.is_some()
+                        || prefixes.operand_override
+                        || prefixes.address_override
+                    {
+                        return Err(self.unsupported(opcode));
+                    }
+                    let offset_size = if rex & 8 != 0 {
+                        OperandSize::Qword
+                    } else {
+                        OperandSize::Dword
+                    };
+                    size = offset_size;
+                    let Operand::Memory(operand) = self.rm_operand(modrm, prefixes, offset_size)?
+                    else {
+                        unreachable!("the register form is excluded above")
+                    };
+                    Operation::FarJump(crate::compatibility32::FarJumpTarget::Memory {
+                        operand,
+                        offset_size,
+                    })
                 } else if byte == 0xff && group == 6 {
                     // Memory PUSH reads its complete source before changing
                     // RSP. Only qword default and explicit word operands use
@@ -12258,10 +12437,11 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 }
             }
             (OpcodeMap::Primary, byte @ 0xa0..=0xa3) => {
+                let compat32 = self.context.mode == InstructionMode::Compatibility32;
                 if byte & 1 == 0 {
                     size = OperandSize::Byte;
                 }
-                let address_size = if prefixes.address_override {
+                let address_size = if prefixes.address_override || compat32 {
                     OperandSize::Dword
                 } else {
                     OperandSize::Qword
@@ -12271,7 +12451,11 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 // the absolute offset's two's-complement bit pattern, not disp32. A null
                 // override still selects the fault class (36: #SS(0) for a non-canonical offset).
                 let mem = Operand::Memory(MemoryOperand {
-                    segment: null_override_class(prefixes),
+                    segment: if compat32 {
+                        MemorySegment::Compat32Default
+                    } else {
+                        null_override_class(prefixes)
+                    },
                     base: AddressBase::None,
                     index: None,
                     scale: 1,
@@ -13851,7 +14035,8 @@ impl<M: GuestMemory> Fetch<'_, M> {
         }
         let rm = (modrm & 7) | ((rex & 1) << 3);
         let reg = ((modrm >> 3) & 7) | ((rex & 4) << 1);
-        let address_size = if prefixes.address_override {
+        let compat32 = self.context.mode == InstructionMode::Compatibility32;
+        let address_size = if prefixes.address_override || compat32 {
             OperandSize::Dword
         } else {
             OperandSize::Qword
@@ -13862,7 +14047,11 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 data: reg,
                 mask: rm,
                 memory: MemoryOperand {
-                    segment: MemorySegment::Flat,
+                    segment: if compat32 {
+                        MemorySegment::Compat32Default
+                    } else {
+                        MemorySegment::Flat
+                    },
                     base: AddressBase::Register(Register::Rdi),
                     index: None,
                     scale: 1,
@@ -15451,6 +15640,1028 @@ impl Operation {
         found
     }
 
+    /// Passes every memory operand an operation reads or writes through its ModR/M byte to `visit`
+    /// (the operations whose memory accesses are implicit (stack, string, XLAT) and LEA pass
+    /// nothing). The compatibility-mode check of the segments an instruction needs reads the
+    /// operands here. The `match` is exhaustive on purpose: a new [`Operation`] variant does not
+    /// compile until its author decides whether it carries a memory operand.
+    pub(crate) fn for_each_modrm_memory_operand(&self, visit: &mut dyn FnMut(MemoryOperand)) {
+        match self {
+            Self::MovImmediate { dst, .. } => {
+                if let Operand::Memory(memory) = dst {
+                    visit(*memory);
+                }
+            }
+            Self::Mov { dst, src, .. } => {
+                if let Operand::Memory(memory) = dst {
+                    visit(*memory);
+                }
+                if let Operand::Memory(memory) = src {
+                    visit(*memory);
+                }
+            }
+            Self::MovFsLoad { src, .. } => {
+                visit(*src);
+            }
+            Self::MovGsLoad { src, .. } => {
+                visit(*src);
+            }
+            Self::MovFsStore { dst, .. } => {
+                visit(*dst);
+            }
+            Self::MovGsStore { dst, .. } => {
+                visit(*dst);
+            }
+            Self::MovFsLoadQ { src, .. } => {
+                visit(*src);
+            }
+            Self::MovGsLoadQ { src, .. } => {
+                visit(*src);
+            }
+            Self::MovFsLoadD { src, .. } => {
+                visit(*src);
+            }
+            Self::MovGsLoadD { src, .. } => {
+                visit(*src);
+            }
+            Self::MovzxFsLoadW { src, .. } => {
+                visit(*src);
+            }
+            Self::MovzxGsLoadW { src, .. } => {
+                visit(*src);
+            }
+            Self::MovsxdFsLoad { src, .. } => {
+                visit(*src);
+            }
+            Self::MovsxdGsLoad { src, .. } => {
+                visit(*src);
+            }
+            Self::MovsxFsLoadB { src, .. } => {
+                visit(*src);
+            }
+            Self::MovsxGsLoadB { src, .. } => {
+                visit(*src);
+            }
+            Self::MovzxFsLoadB { src, .. } => {
+                visit(*src);
+            }
+            Self::MovzxGsLoadB { src, .. } => {
+                visit(*src);
+            }
+            Self::MovFsMemByteImm { dst, .. } => {
+                visit(*dst);
+            }
+            Self::MovGsMemByteImm { dst, .. } => {
+                visit(*dst);
+            }
+            Self::MovFsMemImm { dst, .. } => {
+                visit(*dst);
+            }
+            Self::MovGsMemImm { dst, .. } => {
+                visit(*dst);
+            }
+            Self::TestFsMemByte { src, .. } => {
+                visit(*src);
+            }
+            Self::TestGsMemByte { src, .. } => {
+                visit(*src);
+            }
+            Self::TestFsMemWord { src, .. } => {
+                visit(*src);
+            }
+            Self::TestGsMemWord { src, .. } => {
+                visit(*src);
+            }
+            Self::TestFsMemWide { src, .. } => {
+                visit(*src);
+            }
+            Self::TestGsMemWide { src, .. } => {
+                visit(*src);
+            }
+            Self::IncDecFsMem { destination, .. } => {
+                visit(*destination);
+            }
+            Self::IncDecGsMem { destination, .. } => {
+                visit(*destination);
+            }
+            Self::SubFsMem { src, .. } => {
+                visit(*src);
+            }
+            Self::SubGsMem { src, .. } => {
+                visit(*src);
+            }
+            Self::AddFsLoad { src, .. } => {
+                visit(*src);
+            }
+            Self::AddGsLoad { src, .. } => {
+                visit(*src);
+            }
+            Self::CmpFsLoad { src, .. } => {
+                visit(*src);
+            }
+            Self::CmpGsLoad { src, .. } => {
+                visit(*src);
+            }
+            Self::LogicFsLoad { src, .. } => {
+                visit(*src);
+            }
+            Self::LogicGsLoad { src, .. } => {
+                visit(*src);
+            }
+            Self::CmovFsLoad { src, .. } => {
+                visit(*src);
+            }
+            Self::CmovGsLoad { src, .. } => {
+                visit(*src);
+            }
+            Self::CmpFsMem { dst, .. } => {
+                visit(*dst);
+            }
+            Self::CmpGsMem { dst, .. } => {
+                visit(*dst);
+            }
+            Self::OrFsMem { destination, .. } => {
+                visit(*destination);
+            }
+            Self::OrGsMem { destination, .. } => {
+                visit(*destination);
+            }
+            Self::AddFsMem { destination, .. } => {
+                visit(*destination);
+            }
+            Self::AddGsMem { destination, .. } => {
+                visit(*destination);
+            }
+            Self::CmpFsMemImm { dst, .. } => {
+                visit(*dst);
+            }
+            Self::CmpGsMemImm { dst, .. } => {
+                visit(*dst);
+            }
+            Self::AddFsMemImm { dst, .. } => {
+                visit(*dst);
+            }
+            Self::AddGsMemImm { dst, .. } => {
+                visit(*dst);
+            }
+            Self::LogicFsMemImm { dst, .. } => {
+                visit(*dst);
+            }
+            Self::LogicGsMemImm { dst, .. } => {
+                visit(*dst);
+            }
+            Self::SubFsMemImm { dst, .. } => {
+                visit(*dst);
+            }
+            Self::SubGsMemImm { dst, .. } => {
+                visit(*dst);
+            }
+            Self::MovSregStore { dst, .. } => {
+                if let Operand::Memory(memory) = dst {
+                    visit(*memory);
+                }
+            }
+            Self::VerwMem { source, .. } => {
+                visit(*source);
+            }
+            Self::LoadGdtr { source, .. } => {
+                visit(*source);
+            }
+            Self::LoadIdtr { source, .. } => {
+                visit(*source);
+            }
+            Self::StoreGdtr { dst, .. } => {
+                visit(*dst);
+            }
+            Self::StoreIdtr { dst, .. } => {
+                visit(*dst);
+            }
+            Self::StoreSystemSelector { dst, .. } => {
+                if let Operand::Memory(memory) = dst {
+                    visit(*memory);
+                }
+            }
+            Self::DescriptorQuery { source, .. } => {
+                if let Operand::Memory(memory) = source {
+                    visit(*memory);
+                }
+            }
+            Self::LoadLdtMemory { source, .. } => {
+                visit(*source);
+            }
+            Self::MovToSreg { source, .. } => {
+                if let Operand::Memory(memory) = source {
+                    visit(*memory);
+                }
+            }
+            Self::Clflush { memory, .. } => {
+                visit(*memory);
+            }
+            Self::LoadTrMemory { source, .. } => {
+                visit(*source);
+            }
+            Self::Extend { src, .. } => {
+                if let Operand::Memory(memory) = src {
+                    visit(*memory);
+                }
+            }
+            Self::XchgMemory { memory, .. } => {
+                visit(*memory);
+            }
+            Self::XaddMemory { destination, .. } => {
+                visit(*destination);
+            }
+            Self::LockXaddMem { destination, .. } => {
+                visit(*destination);
+            }
+            Self::XaddDsMem { destination, .. } => {
+                visit(*destination);
+            }
+            Self::XaddFsMem { destination, .. } => {
+                visit(*destination);
+            }
+            Self::XaddGsMem { destination, .. } => {
+                visit(*destination);
+            }
+            Self::CmpxchgMemory { destination, .. } => {
+                visit(*destination);
+            }
+            Self::LockCmpxchgMem { destination, .. } => {
+                visit(*destination);
+            }
+            Self::CmpxchgFsMemByte { destination, .. } => {
+                visit(*destination);
+            }
+            Self::CmpxchgGsMemByte { destination, .. } => {
+                visit(*destination);
+            }
+            Self::CmpxchgFsMem { destination, .. } => {
+                visit(*destination);
+            }
+            Self::CmpxchgGsMem { destination, .. } => {
+                visit(*destination);
+            }
+            Self::Cmpxchg16b { destination, .. } => {
+                visit(*destination);
+            }
+            Self::Cmpxchg8b { destination, .. } => {
+                visit(*destination);
+            }
+            Self::LockIncMem { destination, .. } => {
+                visit(*destination);
+            }
+            Self::LockDecMem { destination, .. } => {
+                visit(*destination);
+            }
+            Self::LockOrMem { destination, .. } => {
+                visit(*destination);
+            }
+            Self::LockAddMem { destination, .. } => {
+                visit(*destination);
+            }
+            Self::LockSubMem { destination, .. } => {
+                visit(*destination);
+            }
+            Self::LockSubDwordImm8 { destination, .. } => {
+                visit(*destination);
+            }
+            Self::LockAddMemReg { destination, .. } => {
+                visit(*destination);
+            }
+            Self::LockSubMemReg { destination, .. } => {
+                visit(*destination);
+            }
+            Self::LockAndMem { destination, .. } => {
+                visit(*destination);
+            }
+            Self::LockXorMem { destination, .. } => {
+                visit(*destination);
+            }
+            Self::LockLogicMemReg { destination, .. } => {
+                visit(*destination);
+            }
+            Self::LockBitMem { base, .. } => {
+                visit(*base);
+            }
+            Self::LockBitMemImm { destination, .. } => {
+                visit(*destination);
+            }
+            Self::LockedRmw { destination, .. } => {
+                visit(*destination);
+            }
+            Self::Stmxcsr(f0) => {
+                visit(*f0);
+            }
+            Self::FxsaveRipRelative(f0) => {
+                visit(*f0);
+            }
+            Self::Fxsave64RaxDisp8(f0) => {
+                visit(*f0);
+            }
+            Self::Fxsave64R12(f0) => {
+                visit(*f0);
+            }
+            Self::Fxrstor64RbxDisp8(f0) => {
+                visit(*f0);
+            }
+            Self::Fxrstor64RipRelative(f0) => {
+                visit(*f0);
+            }
+            Self::Fxrstor64Rdi(f0) => {
+                visit(*f0);
+            }
+            Self::Fxsave { area, .. } => {
+                visit(*area);
+            }
+            Self::Fxrstor { area, .. } => {
+                visit(*area);
+            }
+            Self::MovapsStoreMemory { destination, .. } => {
+                visit(*destination);
+            }
+            Self::MovapsLoadMemory { source, .. } => {
+                visit(*source);
+            }
+            Self::MovupdLoadMemory { source, .. } => {
+                visit(*source);
+            }
+            Self::MovupdStoreMemory { destination, .. } => {
+                visit(*destination);
+            }
+            Self::PminubMemory { source, .. } => {
+                visit(*source);
+            }
+            Self::PinsrwMemory { source, .. } => {
+                visit(*source);
+            }
+            Self::MulsdMemory { source, .. } => {
+                visit(*source);
+            }
+            Self::MoveIntegerToXmm { source, .. } => {
+                if let Operand::Memory(memory) = source {
+                    visit(*memory);
+                }
+            }
+            Self::MovqFromXmm { destination, .. } => {
+                visit(*destination);
+            }
+            Self::MovsdLoadMemory { source, .. } => {
+                visit(*source);
+            }
+            Self::MovsdStoreMemory { destination, .. } => {
+                visit(*destination);
+            }
+            Self::MovssLoadMemory { source, .. } => {
+                visit(*source);
+            }
+            Self::MovssStoreMemory { destination, .. } => {
+                visit(*destination);
+            }
+            Self::MovupsLoadMemory { source, .. } => {
+                visit(*source);
+            }
+            Self::MovdquLoadMemory { source, .. } => {
+                visit(*source);
+            }
+            Self::MovdqaLoadMemory { source, .. } => {
+                visit(*source);
+            }
+            Self::PcmpeqbMemory { source, .. } => {
+                visit(*source);
+            }
+            Self::MovlpdLoadMemory { source, .. } => {
+                visit(*source);
+            }
+            Self::MovhpdLoadMemory { source, .. } => {
+                visit(*source);
+            }
+            Self::MovhpsLoadMemory { source, .. } => {
+                visit(*source);
+            }
+            Self::MovupsStoreMemory { destination, .. } => {
+                visit(*destination);
+            }
+            Self::Sse128MemoryMove { memory, .. } => {
+                visit(*memory);
+            }
+            Self::Sse3Permute { source, .. } => {
+                if let Sse3Source::Memory(memory) = source {
+                    visit(*memory);
+                }
+            }
+            Self::Ssse3Int { source, .. } => {
+                if let Sse3Source::Memory(memory) = source {
+                    visit(*memory);
+                }
+            }
+            Self::MmxSsse3 { source, .. } => {
+                if let Sse3Source::Memory(memory) = source {
+                    visit(*memory);
+                }
+            }
+            Self::MmxInt { source, .. } => {
+                if let Sse3Source::Memory(memory) = source {
+                    visit(*memory);
+                }
+            }
+            Self::MmxMovd { operand, .. } => {
+                if let Operand::Memory(memory) = operand {
+                    visit(*memory);
+                }
+            }
+            Self::MmxMovq { other, .. } => {
+                if let Sse3Source::Memory(memory) = other {
+                    visit(*memory);
+                }
+            }
+            Self::Sse41 { operand, .. } => {
+                if let Sse41Operand::Memory(memory) = operand {
+                    visit(*memory);
+                }
+            }
+            Self::Sse2Int { operand, .. } => {
+                if let Sse41Operand::Memory(memory) = operand {
+                    visit(*memory);
+                }
+            }
+            Self::Sse2Maskmov { memory, .. } => {
+                visit(*memory);
+            }
+            Self::SseFpArith { source, .. } => {
+                if let Sse3Source::Memory(memory) = source {
+                    visit(*memory);
+                }
+            }
+            Self::SseFpMisc { source, .. } => {
+                if let Sse3Source::Memory(memory) = source {
+                    visit(*memory);
+                }
+            }
+            Self::SseCvtFromInt { source, .. } => {
+                if let Operand::Memory(memory) = source {
+                    visit(*memory);
+                }
+            }
+            Self::SseCvtToInt { source, .. } => {
+                if let Sse3Source::Memory(memory) = source {
+                    visit(*memory);
+                }
+            }
+            Self::Sse41Fp { operand, .. } => {
+                if let Sse41Operand::Memory(memory) = operand {
+                    visit(*memory);
+                }
+            }
+            Self::SseLogicPermute { source, .. } => {
+                if let Sse3Source::Memory(memory) = source {
+                    visit(*memory);
+                }
+            }
+            Self::Popcnt { src, .. } => {
+                if let Operand::Memory(memory) = src {
+                    visit(*memory);
+                }
+            }
+            Self::Crc32 { src, .. } => {
+                if let Operand::Memory(memory) = src {
+                    visit(*memory);
+                }
+            }
+            Self::FisttpMemory { memory, .. } => {
+                visit(*memory);
+            }
+            Self::LdmxcsrMemory { source, .. } => {
+                visit(*source);
+            }
+            Self::FnstswM16 { destination, .. } => {
+                visit(*destination);
+            }
+            Self::FnstcwM16 { destination, .. } => {
+                visit(*destination);
+            }
+            Self::FildM32Int { source, .. } => {
+                visit(*source);
+            }
+            Self::FnsaveMemory { destination, .. } => {
+                visit(*destination);
+            }
+            Self::PushMemory { source, .. } => {
+                visit(*source);
+            }
+            Self::PushFsMem { source, .. } => {
+                visit(*source);
+            }
+            Self::PushGsMem { source, .. } => {
+                visit(*source);
+            }
+            Self::PopMemory { destination, .. } => {
+                visit(*destination);
+            }
+            Self::Bit { dst, .. } => {
+                if let Operand::Memory(memory) = dst {
+                    visit(*memory);
+                }
+            }
+            Self::BitScan { src, .. } => {
+                if let Operand::Memory(memory) = src {
+                    visit(*memory);
+                }
+            }
+            Self::Arithmetic { dst, src, .. } => {
+                if let Operand::Memory(memory) = dst {
+                    visit(*memory);
+                }
+                if let Operand::Memory(memory) = src {
+                    visit(*memory);
+                }
+            }
+            Self::Logic { dst, src, .. } => {
+                if let Operand::Memory(memory) = dst {
+                    visit(*memory);
+                }
+                if let Operand::Memory(memory) = src {
+                    visit(*memory);
+                }
+            }
+            Self::Mul { operand, .. } => {
+                if let Operand::Memory(memory) = operand {
+                    visit(*memory);
+                }
+            }
+            Self::Imul { src, .. } => {
+                if let Operand::Memory(memory) = src {
+                    visit(*memory);
+                }
+            }
+            Self::ImulImmediate { src, .. } => {
+                if let Operand::Memory(memory) = src {
+                    visit(*memory);
+                }
+            }
+            Self::Divide { divisor, .. } => {
+                if let Operand::Memory(memory) = divisor {
+                    visit(*memory);
+                }
+            }
+            Self::Shift {
+                dst, source, count, ..
+            } => {
+                if let Operand::Memory(memory) = dst {
+                    visit(*memory);
+                }
+                if let Some(Operand::Memory(memory)) = source {
+                    visit(*memory);
+                }
+                if let Operand::Memory(memory) = count {
+                    visit(*memory);
+                }
+            }
+            Self::SetCondition { dst, .. } => {
+                if let Operand::Memory(memory) = dst {
+                    visit(*memory);
+                }
+            }
+            Self::ConditionalMove { src, .. } => {
+                if let Operand::Memory(memory) = src {
+                    visit(*memory);
+                }
+            }
+            Self::IndirectJump { operand, .. } => {
+                if let Operand::Memory(memory) = operand {
+                    visit(*memory);
+                }
+            }
+            Self::IndirectCall { operand, .. } => {
+                if let Operand::Memory(memory) = operand {
+                    visit(*memory);
+                }
+            }
+            Self::FarJump(f0) => {
+                if let crate::compatibility32::FarJumpTarget::Memory { operand, .. } = f0 {
+                    visit(*operand);
+                }
+            }
+            // No memory operand through the ModR/M byte: the register, immediate and implicit-access
+            // forms, LEA (the offset only) and the forms `compatibility32` enumerates itself.
+            Self::Hlt
+            | Self::Cli
+            | Self::Sti
+            | Self::Cpuid
+            | Self::Wbinvd
+            | Self::Rdtsc
+            | Self::ReadMsr
+            | Self::WriteMsr
+            | Self::Sysenter
+            | Self::Sysexit
+            | Self::Syscall
+            | Self::Sysret
+            | Self::InAlDx
+            | Self::OutDxAl
+            | Self::InAlImm8 { .. }
+            | Self::OutImm8Al { .. }
+            | Self::InDx { .. }
+            | Self::OutDx { .. }
+            | Self::ClearDirectionFlag
+            | Self::SetDirectionFlag
+            | Self::MovFsSelectorToRax
+            | Self::MovGsSelectorToRax
+            | Self::VerwGdt
+            | Self::Swapgs
+            | Self::ReadControl { .. }
+            | Self::WriteControl { .. }
+            | Self::ReadDebugRegister { .. }
+            | Self::SoftwareInterrupt { .. }
+            | Self::CarryFlag { .. }
+            | Self::CetNop
+            | Self::RdsspqRdxNop
+            | Self::Rdpmc
+            | Self::LoadTr { .. }
+            | Self::LoadLdt { .. }
+            | Self::WriteDebugRegister { .. }
+            | Self::LoadFsSelector
+            | Self::LoadGsSelector
+            | Self::LoadFsSelectorReg { .. }
+            | Self::LoadGsSelectorReg { .. }
+            | Self::LoadSegmentSelectorReg { .. }
+            | Self::LoadNullDsSelector
+            | Self::LoadNullEsSelector
+            | Self::LoadNullSsSelector
+            | Self::Lea { .. }
+            | Self::Xchg { .. }
+            | Self::Xadd { .. }
+            | Self::Cmpxchg { .. }
+            | Self::Lahf
+            | Self::Sahf
+            | Self::Prefetchw
+            | Self::Mfence
+            | Self::Lfence
+            | Self::Sfence
+            | Self::MovupsRegister { .. }
+            | Self::MovapsRegister { .. }
+            | Self::MovapsReverseRegister { .. }
+            | Self::MovdqaRegister { .. }
+            | Self::MovapdRegister { .. }
+            | Self::MovupdRegister { .. }
+            | Self::MovapdReverseRegister { .. }
+            | Self::MovupdReverseRegister { .. }
+            | Self::XorpsRegister { .. }
+            | Self::XorpdRegister { .. }
+            | Self::AndpdRegister { .. }
+            | Self::OrpdRegister { .. }
+            | Self::AndnpdRegister { .. }
+            | Self::PxorRegister { .. }
+            | Self::PandRegister { .. }
+            | Self::PandnRegister { .. }
+            | Self::PorRegister { .. }
+            | Self::PavgbRegister { .. }
+            | Self::PavgwRegister { .. }
+            | Self::PmaxubRegister { .. }
+            | Self::PminubRegister { .. }
+            | Self::PmaxswRegister { .. }
+            | Self::PminswRegister { .. }
+            | Self::PmullwRegister { .. }
+            | Self::PmulhuwRegister { .. }
+            | Self::PsadbwRegister { .. }
+            | Self::PmovmskbXmmToGpr { .. }
+            | Self::PmuludqRegister { .. }
+            | Self::PmaddwdRegister { .. }
+            | Self::PaddbRegister { .. }
+            | Self::PaddwRegister { .. }
+            | Self::PadddRegister { .. }
+            | Self::PsubdRegister { .. }
+            | Self::PaddqRegister { .. }
+            | Self::PsubqRegister { .. }
+            | Self::PcmpeqbRegister { .. }
+            | Self::PcmpeqwRegister { .. }
+            | Self::PcmpeqdRegister { .. }
+            | Self::PcmpgtbRegister { .. }
+            | Self::PcmpgtwRegister { .. }
+            | Self::PcmpgtdRegister { .. }
+            | Self::PunpcklbwRegister { .. }
+            | Self::PunpckhbwRegister { .. }
+            | Self::PunpcklwdRegister { .. }
+            | Self::PunpckhwdRegister { .. }
+            | Self::PunpckldqRegister { .. }
+            | Self::PunpckhdqRegister { .. }
+            | Self::PunpcklqdqRegister { .. }
+            | Self::PunpckhqdqRegister { .. }
+            | Self::PsubwRegister { .. }
+            | Self::PadduswRegister { .. }
+            | Self::PsubuswRegister { .. }
+            | Self::PsubbRegister { .. }
+            | Self::PaddusbRegister { .. }
+            | Self::PaddsbRegister { .. }
+            | Self::PsubsbRegister { .. }
+            | Self::PaddswRegister { .. }
+            | Self::PsubswRegister { .. }
+            | Self::PacksswbRegister { .. }
+            | Self::PackuswbRegister { .. }
+            | Self::PackssdwRegister { .. }
+            | Self::PshufdRegister { .. }
+            | Self::PshuflwRegister { .. }
+            | Self::PsllwImmediateRegister { .. }
+            | Self::PslldImmediateRegister { .. }
+            | Self::PsllqImmediateRegister { .. }
+            | Self::PslldqImmediateRegister { .. }
+            | Self::PsrldqImmediateRegister { .. }
+            | Self::PsrlqImmediateRegister { .. }
+            | Self::PsrldImmediateRegister { .. }
+            | Self::PsrlwImmediateRegister { .. }
+            | Self::PsrawImmediateRegister { .. }
+            | Self::PsradImmediateRegister { .. }
+            | Self::PsubusbRegister { .. }
+            | Self::AndpsRegister { .. }
+            | Self::OrpsRegister { .. }
+            | Self::AndnpsRegister { .. }
+            | Self::MovssRegister { .. }
+            | Self::RsqrtssRegister { .. }
+            | Self::RsqrtssMemoryRax
+            | Self::RcpssRegister { .. }
+            | Self::RsqrtpsRegister { .. }
+            | Self::RcppsRegister { .. }
+            | Self::RcppsMemoryRax
+            | Self::RcpssMemoryRax
+            | Self::RsqrtpsMemoryRax
+            | Self::MinssRegisterMasked { .. }
+            | Self::MinssMemoryRax
+            | Self::MaxssRegisterMasked { .. }
+            | Self::MaxssMemoryRax
+            | Self::MinsdRegisterMasked { .. }
+            | Self::MinsdMemoryRax
+            | Self::MaxsdRegisterMasked { .. }
+            | Self::MaxsdMemoryRax
+            | Self::MaxpdMemoryRax
+            | Self::MinpdMemoryRax
+            | Self::MaxpsMemoryRax
+            | Self::MinpdRegisterMasked { .. }
+            | Self::MaxpdRegisterMasked { .. }
+            | Self::Cvtdq2pdRegister { .. }
+            | Self::Cvtdq2pdMemoryRax
+            | Self::Cvtpd2dqRegister { .. }
+            | Self::Cvtpd2dqMemoryRax
+            | Self::Cvtpd2psRegister { .. }
+            | Self::Cvtpd2psMemoryRax
+            | Self::Cvttpd2dqRegister { .. }
+            | Self::SqrtssRegister { .. }
+            | Self::SqrtssMemoryRax
+            | Self::SqrtsdRegister { .. }
+            | Self::SqrtpsRegister { .. }
+            | Self::SqrtpdRegister { .. }
+            | Self::SubpdRegister { .. }
+            | Self::SubpdMemoryRax
+            | Self::MulpdMemoryRax
+            | Self::MulpdRegister { .. }
+            | Self::AddpdRegister { .. }
+            | Self::AddpdMemoryRax
+            | Self::AddsdRegister { .. }
+            | Self::AddsdMemoryRax
+            | Self::AddssRegister { .. }
+            | Self::AddssMemoryRax
+            | Self::AddpsRegister { .. }
+            | Self::AddpsMemoryRax
+            | Self::SubpsMemoryRax
+            | Self::DivpdRegister { .. }
+            | Self::DivpdMemoryRax
+            | Self::DivsdRegister { .. }
+            | Self::DivsdMemoryRax
+            | Self::DivpsRegister { .. }
+            | Self::DivpsMemoryRax
+            | Self::DivssRegister { .. }
+            | Self::DivssMemoryRax
+            | Self::MulsdRegister { .. }
+            | Self::MulssRegister { .. }
+            | Self::MulssMemoryRax
+            | Self::MulsdMemoryRax
+            | Self::MulpsRegister { .. }
+            | Self::MulpsMemoryRax
+            | Self::SubpsRegister { .. }
+            | Self::SubsdRegister { .. }
+            | Self::SubssRegister { .. }
+            | Self::SubsdMemoryRax
+            | Self::SubssMemoryRax
+            | Self::Cvtdq2psRegister { .. }
+            | Self::Cvtdq2psMemoryRax
+            | Self::Cvtps2dqRegister { .. }
+            | Self::Cvtps2dqMemoryRax
+            | Self::Cvttps2dqRegister { .. }
+            | Self::Cvttps2dqMemoryRax
+            | Self::Cvttpd2dqMemoryRax
+            | Self::Cvtss2sdRegister { .. }
+            | Self::Cvtss2sdMemoryRax
+            | Self::Cvtsd2ssRegister { .. }
+            | Self::Cvtsd2ssMemoryRax
+            | Self::Cvtpi2pdMemoryRax
+            | Self::Cvtpi2pdXmm0Mm1
+            | Self::Cvtpi2psMemoryRax
+            | Self::Cvtpi2psXmm0Mm1
+            | Self::Cvttps2piMm0Xmm1
+            | Self::Cvttps2piMm0MemoryRax
+            | Self::Cvttpd2piMm0Xmm1
+            | Self::Cvttpd2piMm0MemoryRax
+            | Self::Cvtpd2piMm0MemoryRax
+            | Self::Cvtps2piMm0Xmm1
+            | Self::Cvtps2piMm0MemoryRax
+            | Self::Cvtpd2piMm0Xmm1
+            | Self::Cvtps2pdRegister { .. }
+            | Self::Cvtps2pdMemoryRax
+            | Self::ComissUcomissRegister { .. }
+            | Self::ComisdMemoryRax
+            | Self::UcomisdMemoryRax
+            | Self::ComissMemoryRax
+            | Self::UcomissMemoryRax
+            | Self::CmpssRegister { .. }
+            | Self::CmpssMemoryRax { .. }
+            | Self::CmpsdMemoryRax { .. }
+            | Self::CmpsdRegister { .. }
+            | Self::CmppdRegister { .. }
+            | Self::CmppdMemoryRax { .. }
+            | Self::CmppsMemoryRax { .. }
+            | Self::CmppsRegister { .. }
+            | Self::Cvtsi2sdR32Register { .. }
+            | Self::Cvtsi2sdR32MemoryRax
+            | Self::Cvtsi2ssR32MemoryRax
+            | Self::Cvtsi2sdR64MemoryRax
+            | Self::Cvtsi2sdR64Register { .. }
+            | Self::Cvtsi2ssR32Register { .. }
+            | Self::Cvtsi2ssR64Register { .. }
+            | Self::Cvtsi2ssR64MemoryRax
+            | Self::Cvtss2siR32Register { .. }
+            | Self::Cvtss2siR32MemoryRax
+            | Self::Cvtss2siR64MemoryRax
+            | Self::Cvttss2siR32MemoryRax
+            | Self::Cvttss2siR64MemoryRax
+            | Self::Cvtss2siR64Register { .. }
+            | Self::Cvttss2siR32Register { .. }
+            | Self::Cvttss2siR64Register { .. }
+            | Self::Cvttsd2siR32Register { .. }
+            | Self::Cvttsd2siR32MemoryRax
+            | Self::Cvttsd2siR64Register { .. }
+            | Self::Cvttsd2siR64MemoryRax
+            | Self::Cvtsd2siR32Register { .. }
+            | Self::Cvtsd2siR32MemoryRax
+            | Self::Cvtsd2siR64MemoryRax
+            | Self::Cvtsd2siR64Register { .. }
+            | Self::MinpsRegisterMasked { .. }
+            | Self::MinpsMemoryRax
+            | Self::SqrtpsMemoryRax
+            | Self::SqrtpdMemoryRax
+            | Self::SqrtsdMemoryRax
+            | Self::MaxpsRegisterMasked { .. }
+            | Self::MovsdRegister { .. }
+            | Self::MovsdStoreRegister { .. }
+            | Self::Emms
+            | Self::MmxShiftImmediate { .. }
+            | Self::Sse2MmxMove { .. }
+            | Self::SseMovmsk { .. }
+            | Self::Fninit
+            | Self::Fwait
+            | Self::ReadCr0
+            | Self::WriteCr0
+            | Self::WriteCr0Rdi
+            | Self::ReadCr4
+            | Self::WriteCr4
+            | Self::WriteCr3
+            | Self::ReadCr3
+            | Self::ReadCr2
+            | Self::ReadCr3Into(..)
+            | Self::ReadCr2Into(..)
+            | Self::ReadCr4Into(..)
+            | Self::WriteCr4From(..)
+            | Self::WriteCr3From(..)
+            | Self::Fnclex
+            | Self::FnstswAx
+            | Self::Fnop
+            | Self::FnstcwM16Rax
+            | Self::FldcwM16Rax
+            | Self::FnstswM16Rax
+            | Self::FstpM64FpRax
+            | Self::FfreeSti { .. }
+            | Self::FstpM80FpRax
+            | Self::FbldM80Rax
+            | Self::FbstpM80Rax
+            | Self::FnstenvRax
+            | Self::FnsaveRax
+            | Self::FrstorRax
+            | Self::FldenvRax
+            | Self::FldM80FpRax
+            | Self::FstM64FpRax
+            | Self::FldM64FpRax
+            | Self::Fchs
+            | Self::FxchSti { .. }
+            | Self::FldSti { .. }
+            | Self::Fincstp
+            | Self::Fdecstp
+            | Self::Fld1
+            | Self::Fldz
+            | Self::Fabs
+            | Self::Ftst
+            | Self::Fxam
+            | Self::Frndint
+            | Self::Fsqrt
+            | Self::Fprem
+            | Self::Fprem1
+            | Self::F2xm1
+            | Self::Fyl2x
+            | Self::Fptan
+            | Self::Fpatan
+            | Self::Fxtract
+            | Self::Fyl2xp1
+            | Self::Fsincos
+            | Self::Fscale
+            | Self::Fsin
+            | Self::Fcos
+            | Self::FstpM32FpRax
+            | Self::FldM32FpRax
+            | Self::FstM32FpRax
+            | Self::FistpM32IntRax
+            | Self::FistpM16IntRax
+            | Self::FistpM64IntRax
+            | Self::FistM16IntRax
+            | Self::FistM32IntRax
+            | Self::FildM32IntRax
+            | Self::FildM16IntRax
+            | Self::FildM64IntRax
+            | Self::FcomSt { .. }
+            | Self::Fcomi { .. }
+            | Self::Fucomi { .. }
+            | Self::Fcomip { .. }
+            | Self::Fucomip { .. }
+            | Self::Fcmovb { .. }
+            | Self::Fcmovnb { .. }
+            | Self::Fcmovne { .. }
+            | Self::Fcmove { .. }
+            | Self::Fcmovbe { .. }
+            | Self::Fcmovnbe { .. }
+            | Self::Fcmovu { .. }
+            | Self::Fcmovnu { .. }
+            | Self::FcompSt { .. }
+            | Self::Fcompp
+            | Self::Fucompp
+            | Self::Fucom
+            | Self::Fucomp
+            | Self::FstpSti { .. }
+            | Self::FstSti { .. }
+            | Self::FmulSt0St { .. }
+            | Self::FdivSt0St { .. }
+            | Self::FdivrSt0St { .. }
+            | Self::FdivrStSt0 { .. }
+            | Self::FdivStSt0 { .. }
+            | Self::FdivpStSt0 { .. }
+            | Self::FdivrpStSt0 { .. }
+            | Self::FaddSt0St { .. }
+            | Self::FsubSt0St { .. }
+            | Self::FsubrSt0St { .. }
+            | Self::FsubStSt0 { .. }
+            | Self::FsubrStSt0 { .. }
+            | Self::FaddStSt0 { .. }
+            | Self::FmulStSt0 { .. }
+            | Self::FaddpStSt0 { .. }
+            | Self::FmulpStSt0 { .. }
+            | Self::FsubpStSt0 { .. }
+            | Self::FsubrpStSt0 { .. }
+            | Self::Nop
+            | Self::StackRegister { .. }
+            | Self::PopFlags
+            | Self::PushFlags
+            | Self::Movs { .. }
+            | Self::RepMovs { .. }
+            | Self::Lods { .. }
+            | Self::Stos { .. }
+            | Self::Scas { .. }
+            | Self::Cmps { .. }
+            | Self::RepStos { .. }
+            | Self::RepLods { .. }
+            | Self::RepScas { .. }
+            | Self::RepneScas { .. }
+            | Self::RepneScasbAddr32
+            | Self::RepneScasWdqAddr32 { .. }
+            | Self::RepneCmpsbAddr32
+            | Self::RepneCmpsWdqAddr32 { .. }
+            | Self::RepCmps { .. }
+            | Self::PushImmediate { .. }
+            | Self::SignExtendAccumulator { .. }
+            | Self::Bswap { .. }
+            | Self::Branch { .. }
+            | Self::Loop { .. }
+            | Self::Loope { .. }
+            | Self::Loopne { .. }
+            | Self::Jrcxz { .. }
+            | Self::Jump { .. }
+            | Self::Call { .. }
+            | Self::Return { .. }
+            | Self::Leave
+            | Self::FarReturn
+            | Self::IretQ
+            | Self::Endbr64Nop
+            | Self::RdsspqRax
+            | Self::Pause
+            | Self::Int3
+            | Self::NopModrm
+            | Self::Invlpg
+            | Self::Compat32(..) => {}
+        }
+    }
+
     /// The first memory operand of an operation [`Self::apply_segment`] admits (`None` for any other
     /// operation or one without a memory operand), for diagnostics and tests.
     pub fn segment_operand(&self) -> Option<MemoryOperand> {
@@ -15540,12 +16751,147 @@ impl Operation {
     }
 }
 
+impl Operation {
+    /// Whether the operation is a narrow 64-bit-mode profile form: one with an implicit flat
+    /// 64-bit memory operand (`[RAX]`, `[RBX+disp8]`, `[R12]`, `[RDI]`, `[RIP+disp32]` of the
+    /// decoder profiles), whose executor builds a zero-base 64-bit address that no segment or
+    /// 32-bit address size can change, or one that writes a whole 64-bit register from a segment
+    /// register or the shadow stack. Compatibility mode decodes those encodings through the
+    /// general decoders (which take the operand from the ModR/M byte) and refuses the encodings
+    /// that have no general form.
+    pub fn is_narrow_profile_form(&self) -> bool {
+        matches!(
+            self,
+            Self::MovFsSelectorToRax
+                | Self::MovGsSelectorToRax
+                | Self::LoadNullDsSelector
+                | Self::RdsspqRax
+                | Self::AddpdMemoryRax
+                | Self::AddpsMemoryRax
+                | Self::AddsdMemoryRax
+                | Self::AddssMemoryRax
+                | Self::CmppdMemoryRax { .. }
+                | Self::CmppsMemoryRax { .. }
+                | Self::CmpsdMemoryRax { .. }
+                | Self::CmpssMemoryRax { .. }
+                | Self::ComisdMemoryRax
+                | Self::ComissMemoryRax
+                | Self::Cvtdq2pdMemoryRax
+                | Self::Cvtdq2psMemoryRax
+                | Self::Cvtpd2dqMemoryRax
+                | Self::Cvtpd2piMm0MemoryRax
+                | Self::Cvtpd2psMemoryRax
+                | Self::Cvtpi2pdMemoryRax
+                | Self::Cvtpi2psMemoryRax
+                | Self::Cvtps2dqMemoryRax
+                | Self::Cvtps2pdMemoryRax
+                | Self::Cvtps2piMm0MemoryRax
+                | Self::Cvtsd2siR32MemoryRax
+                | Self::Cvtsd2siR64MemoryRax
+                | Self::Cvtsd2ssMemoryRax
+                | Self::Cvtsi2sdR32MemoryRax
+                | Self::Cvtsi2sdR64MemoryRax
+                | Self::Cvtsi2ssR32MemoryRax
+                | Self::Cvtsi2ssR64MemoryRax
+                | Self::Cvtss2sdMemoryRax
+                | Self::Cvtss2siR32MemoryRax
+                | Self::Cvtss2siR64MemoryRax
+                | Self::Cvttpd2dqMemoryRax
+                | Self::Cvttpd2piMm0MemoryRax
+                | Self::Cvttps2dqMemoryRax
+                | Self::Cvttps2piMm0MemoryRax
+                | Self::Cvttsd2siR32MemoryRax
+                | Self::Cvttsd2siR64MemoryRax
+                | Self::Cvttss2siR32MemoryRax
+                | Self::Cvttss2siR64MemoryRax
+                | Self::DivpdMemoryRax
+                | Self::DivpsMemoryRax
+                | Self::DivsdMemoryRax
+                | Self::DivssMemoryRax
+                | Self::FbldM80Rax
+                | Self::FbstpM80Rax
+                | Self::FildM16IntRax
+                | Self::FildM32IntRax
+                | Self::FildM64IntRax
+                | Self::FistM16IntRax
+                | Self::FistM32IntRax
+                | Self::FistpM16IntRax
+                | Self::FistpM32IntRax
+                | Self::FistpM64IntRax
+                | Self::FldcwM16Rax
+                | Self::FldenvRax
+                | Self::FldM32FpRax
+                | Self::FldM64FpRax
+                | Self::FldM80FpRax
+                | Self::FnsaveRax
+                | Self::FnstcwM16Rax
+                | Self::FnstenvRax
+                | Self::FnstswM16Rax
+                | Self::FrstorRax
+                | Self::FstM32FpRax
+                | Self::FstM64FpRax
+                | Self::FstpM32FpRax
+                | Self::FstpM64FpRax
+                | Self::FstpM80FpRax
+                | Self::Fxrstor64RbxDisp8(..)
+                | Self::Fxrstor64Rdi(..)
+                | Self::Fxrstor64RipRelative(..)
+                | Self::Fxsave64R12(..)
+                | Self::Fxsave64RaxDisp8(..)
+                | Self::FxsaveRipRelative(..)
+                | Self::MaxpdMemoryRax
+                | Self::MaxpsMemoryRax
+                | Self::MaxsdMemoryRax
+                | Self::MaxssMemoryRax
+                | Self::MinpdMemoryRax
+                | Self::MinpsMemoryRax
+                | Self::MinsdMemoryRax
+                | Self::MinssMemoryRax
+                | Self::MulpdMemoryRax
+                | Self::MulpsMemoryRax
+                | Self::MulsdMemoryRax
+                | Self::MulssMemoryRax
+                | Self::RcppsMemoryRax
+                | Self::RcpssMemoryRax
+                | Self::RsqrtpsMemoryRax
+                | Self::RsqrtssMemoryRax
+                | Self::SqrtpdMemoryRax
+                | Self::SqrtpsMemoryRax
+                | Self::SqrtsdMemoryRax
+                | Self::SqrtssMemoryRax
+                | Self::SubpdMemoryRax
+                | Self::SubpsMemoryRax
+                | Self::SubsdMemoryRax
+                | Self::SubssMemoryRax
+                | Self::UcomisdMemoryRax
+                | Self::UcomissMemoryRax
+                | Self::WriteCr0Rdi
+        )
+    }
+}
+
 /// The form decoders of [`decode_uncached`]: the profile decoder, then the general fallbacks.
 fn decode_uncached(
     memory: &mut impl GuestMemory,
     rip: u64,
     context: AccessContext,
 ) -> Result<Instruction, DecodeError> {
+    if context.mode == InstructionMode::Compatibility32 {
+        return crate::compatibility32::decode(memory, rip, context);
+    }
+    decode_general(memory, rip, context)
+}
+
+/// The form decoders shared by both instruction modes. In compatibility mode only
+/// `compatibility32::decode` calls it, after it has taken the forms whose meaning depends on the
+/// mode and removed the segment-override byte (the memory it passes fetches through a 32-bit
+/// code-segment view).
+pub(crate) fn decode_general(
+    memory: &mut impl GuestMemory,
+    rip: u64,
+    context: AccessContext,
+) -> Result<Instruction, DecodeError> {
+    let compat32 = context.mode == InstructionMode::Compatibility32;
     let profile = Fetch {
         memory: &mut *memory,
         start: rip,
@@ -15553,6 +16899,17 @@ fn decode_uncached(
         context,
     }
     .decode();
+    // A narrow profile form with an implicit flat operand is not a compatibility-mode form: the
+    // general decoders below take the operand from the ModR/M byte.
+    let profile = match profile {
+        Ok(instruction) if compat32 && instruction.operation.is_narrow_profile_form() => {
+            Err(DecodeError::Unsupported {
+                opcode: instruction.opcode,
+                length: instruction.length,
+            })
+        }
+        other => other,
+    };
     // S2-34 (m128 addressing): the profile decoder claims only its own narrow forms of the six raw
     // SSE moves; every other memory form of them gets the general decode below.
     let Err(DecodeError::Unsupported { opcode, .. }) = profile else {
@@ -15686,7 +17043,9 @@ fn decode_uncached(
         // S7-32 W3, cold (only after every form decoder refused): a form whose opcode can decode
         // into an operation the segment fallback admits is decoded again without its segment
         // override (the bytes are fetched again).
-        Err(DecodeError::Unsupported { opcode, .. }) if segment_override_candidate(opcode) => {
+        Err(DecodeError::Unsupported { opcode, .. })
+            if !compat32 && segment_override_candidate(opcode) =>
+        {
             decode_segment_override(&mut *fetch.memory, rip, context).unwrap_or(refused)
         }
         other => other,

@@ -222,6 +222,9 @@ fn sdm_class(bytes: &[u8]) -> Model {
         ("P", 0x9d) => Model::Popf,
         // Vol. 2A "IRET", "INT n/INTO/INT3/INT1", "MOV" (to Sreg).
         ("P", 0xcf | 0xcc | 0xcd | 0x8e) => Model::CplSpecific,
+        // Vol. 2A "JMP" far, memory operand (`FF /5`): the privilege rules of the target code
+        // segment compare its DPL with the CPL. The register form is invalid and is not decoded.
+        ("P", 0xff) if reg == Some(5) && !register_form => Model::CplSpecific,
         // Far returns (ADR-0023: `NotAtCpl3`).
         ("P", 0xca | 0xcb) => Model::NotAtCpl3,
         // Vol. 2B "SLDT", "STR" (UMIP); Vol. 3A Table 2-3 LLDT, LTR; Vol. 2B "VERR/VERW".
@@ -398,6 +401,16 @@ const ALLOWED_UNSUPPORTED_REASONS: &[Reason] = &[
     (
         "IRET without REX.W (IRETD) is not decoded as IRETQ: the decoder form",
         |bytes, _, _| opcode_is(bytes, "P", &[0xcf]) && !has_rex(bytes),
+    ),
+    (
+        "FF /5 far JMP: the selector read from memory names a descriptor the model does not hold \
+         (LDT, gate, TSS, 16-bit or non-flat code)",
+        |bytes, _, _| {
+            opcode_is(bytes, "P", &[0xff])
+                && parse(bytes)
+                    .modrm
+                    .is_some_and(|modrm| (modrm >> 3) & 7 == 5 && modrm >> 6 != 3)
+        },
     ),
     ("POPF: TF in the stack image", |bytes, state, memory| {
         opcode_is(bytes, "P", &[0x9d])

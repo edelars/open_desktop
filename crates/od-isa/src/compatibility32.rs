@@ -1,26 +1,476 @@
-//! A bounded CPL3 compatibility-mode instruction step. No Long64 decode or fallback.
+//! Compatibility mode (32-bit code under IA-32e) at CPL3.
 //!
-//! This slice supports selected integer moves, stack operations, near calls, INC/DEC and NOP.
-//! Instruction bytes are fetched through the caller's IA-32e GuestMemory with CPL3 permissions;
-//! the caller owns EFER and page-fault delivery.
-use crate::execute::{alignment_check, arithmetic_result, logic_result};
-use crate::long_decode::{ArithmeticKind, ConditionCode, FlagEffects, LogicKind};
+//! Compatibility mode runs through the shared decoder and the shared executor. This module keeps
+//! only what differs from 64-bit mode (Intel SDM Vol. 1 §3.3, Vol. 3 §5.3.1, §5.4):
+//!
+//! - the segment model: a 32-bit effective address is checked against the cached limit and gets the
+//!   cached base of its segment (`operand_start`, `operand_range`);
+//! - the entry decoder (`decode`): the legacy prefixes, INC/DEC in 40..4F (no REX), the forms whose
+//!   meaning depends on the mode (stack, near transfers, strings, `EA` far JMP) and the refusal of
+//!   the encodings that are valid in 32-bit code but not modeled;
+//! - the 32-bit operations (`CompatOperation`) and the far JMP (`far_jump`).
+//!
+//! The model admits a flat code segment (base 0, limit 4 GiB - 1, `admitted`) and, for each
+//! instruction, the data segments it accesses memory through (`segments_needed`): usable, present,
+//! DPL 3, expand-up and writable with a base that fits 32 bits (`window`). Any other shape is an
+//! honest `Unsupported` with no state change. Instruction bytes are fetched through the caller's
+//! IA-32e `GuestMemory` with CPL3 permissions; the caller owns EFER and page-fault delivery.
+use crate::Register;
+use crate::execute::{
+    REP_ITERATION_WORK_LIMIT, StepOutcome, alignment_check, arithmetic_result,
+    read_gdt_raw_descriptor, selector_fault,
+};
+use crate::long_decode::{
+    AddressBase, ArithmeticKind, ConditionCode, DecodeError, Fetch, FlagEffects, Instruction,
+    MemoryOperand, MemorySegment, Opcode, OpcodeMap, Operand, Operation, Prefixes,
+};
 use crate::memory::{
     AccessContext, AccessOrigin, ArchitecturalFault, GuestMemory, InstructionMode, MemoryError,
     PrivilegeLevel,
 };
-use crate::state::{CpuActivity, LongModeState, OperandSize};
+use crate::state::{CpuActivity, LongModeState, OperandSize, RegisterView};
 
 const EFER_LMA: u64 = 1 << 10;
+const TF: u64 = 1 << 8;
+const IF: u64 = 1 << 9;
+const DF: u64 = 1 << 10;
+const NT: u64 = 1 << 14;
+const RF: u64 = 1 << 16;
+const AC: u64 = 1 << 18;
+const ID: u64 = 1 << 21;
 
+/// A segment register of the 32-bit segment model.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Step {
-    Retired,
-    Unsupported { opcode: u8 },
-    InvalidState,
+pub enum Segment {
+    Cs,
+    Ds,
+    Es,
+    Ss,
+    Fs,
+    Gs,
 }
 
-/// Small shared register-only decode for the interpreter and experimental native planner.
+impl Segment {
+    /// The segment of a compatibility-mode operand: the override it carries, or SS for an
+    /// ESP/EBP base and DS otherwise (SDM Vol. 1 §3.7.4). `None` for a 64-bit-mode operand.
+    pub(crate) fn of_operand(segment: MemorySegment, base: AddressBase) -> Option<Self> {
+        Some(match segment {
+            MemorySegment::Compat32Default => Self::by_base(base),
+            MemorySegment::Compat32Cs => Self::Cs,
+            MemorySegment::Compat32Ds => Self::Ds,
+            MemorySegment::Compat32Es => Self::Es,
+            MemorySegment::Compat32Ss => Self::Ss,
+            MemorySegment::Compat32Fs => Self::Fs,
+            MemorySegment::Compat32Gs => Self::Gs,
+            _ => return None,
+        })
+    }
+
+    /// The default segment of an addressing form: SS for an ESP/EBP base, DS otherwise.
+    pub(crate) const fn by_base(base: AddressBase) -> Self {
+        if matches!(base, AddressBase::Register(Register::Rsp | Register::Rbp)) {
+            Self::Ss
+        } else {
+            Self::Ds
+        }
+    }
+
+    const fn bit(self) -> u8 {
+        1 << self as u8
+    }
+
+    const fn fault(self) -> ArchitecturalFault {
+        ArchitecturalFault {
+            vector: if matches!(self, Self::Ss) { 12 } else { 13 },
+            error_code: Some(0),
+            linear_address: None,
+        }
+    }
+}
+
+const ALL_DATA_SEGMENTS: u8 = (1 << Segment::Ds as u8)
+    | (1 << Segment::Es as u8)
+    | (1 << Segment::Ss as u8)
+    | (1 << Segment::Fs as u8)
+    | (1 << Segment::Gs as u8);
+
+/// A cached data segment as the model sees it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Window {
+    /// A null selector or an unusable register: every access is #GP(0) (#SS(0) for SS).
+    Null,
+    Ready {
+        base: u32,
+        limit: u32,
+    },
+}
+
+/// A present, DPL 3, expand-up, writable data segment (SDM Vol. 3 §3.4.5.1: S = 1, code = 0,
+/// E = 0, W = 1). Other data shapes (expand-down, read-only, other DPL, not present) are not modeled.
+const fn data_shape_modeled(access: u8) -> bool {
+    access & 0xfe == 0xf2
+}
+
+fn window(state: &LongModeState, segment: Segment) -> Option<Window> {
+    let null = |selector: u16, unusable: bool| unusable || selector & 0xfffc == 0;
+    match segment {
+        Segment::Cs => None,
+        Segment::Ds => {
+            if null(state.ds_selector, state.ds_unusable) {
+                return Some(Window::Null);
+            }
+            let cache = state.ds_cache?;
+            data_shape_modeled(cache.access).then_some(Window::Ready {
+                base: cache.base,
+                limit: cache.limit,
+            })
+        }
+        Segment::Es => {
+            if null(state.es_selector, state.es_unusable) {
+                return Some(Window::Null);
+            }
+            let cache = state.es_cache?;
+            data_shape_modeled(cache.access).then_some(Window::Ready {
+                base: cache.base,
+                limit: cache.limit,
+            })
+        }
+        Segment::Ss => {
+            // CPL3 runs on a loaded SS; a 32-bit stack (B = 1) with RPL 3.
+            let selector = state.ss_selector?;
+            let cache = state.ss_cache?;
+            (!state.ss_unusable
+                && selector & 0xfffc != 0
+                && selector & 3 == 3
+                && cache.flags & 4 != 0
+                && data_shape_modeled(cache.access))
+            .then_some(Window::Ready {
+                base: cache.base,
+                limit: cache.limit,
+            })
+        }
+        Segment::Fs | Segment::Gs => {
+            let (selector, unusable, cache, base) = if segment == Segment::Fs {
+                (
+                    state.fs_selector,
+                    state.fs_unusable,
+                    state.fs_cache,
+                    state.fs_base,
+                )
+            } else {
+                (
+                    state.gs_selector,
+                    state.gs_unusable,
+                    state.gs_cache,
+                    state.gs_base,
+                )
+            };
+            if null(selector, unusable) {
+                return Some(Window::Null);
+            }
+            let cache = cache?;
+            let base = u32::try_from(base).ok()?;
+            data_shape_modeled(cache.access).then_some(Window::Ready {
+                base,
+                limit: cache.limit,
+            })
+        }
+    }
+}
+
+/// The base of a modeled segment (0 for a segment the model does not hold).
+pub(crate) fn segment_base(state: &LongModeState, segment: Segment) -> u64 {
+    match window(state, segment) {
+        Some(Window::Ready { base, .. }) => u64::from(base),
+        _ => 0,
+    }
+}
+
+/// The linear address of the first byte of an operand at `offset` in `segment`: #GP(0) (#SS(0) for
+/// SS) when the segment is null or the offset is beyond the limit (SDM Vol. 3 §5.3.1).
+///
+/// A segment the model does not hold never reaches this function: `segments_needed` lists the
+/// segments of every memory operand of an instruction (the enumeration is exhaustive over
+/// `Operation`) and `pre_step` refuses the instruction before it runs. The error type has no room
+/// for a refusal, so the arm for it is #GP(0), which only the code segment (a write or read
+/// through CS) legitimately takes; `operand_range` stops the run instead.
+pub(crate) fn operand_start(
+    state: &LongModeState,
+    segment: Segment,
+    offset: u32,
+) -> Result<u64, ArchitecturalFault> {
+    match window(state, segment) {
+        Some(Window::Ready { base, limit }) if offset <= limit => {
+            Ok(u64::from(base.wrapping_add(offset)))
+        }
+        _ => Err(segment.fault()),
+    }
+}
+
+/// The linear address of an operand of `length` bytes at `offset` in `segment`: every byte must be
+/// inside the limit (#GP(0), #SS(0) for SS). An access that crosses the end of the 4 GiB linear
+/// space is not modeled (`AddressOverflow`).
+pub(crate) fn operand_range(
+    state: &LongModeState,
+    segment: Segment,
+    offset: u32,
+    length: usize,
+) -> Result<u64, MemoryError> {
+    let (base, limit) = match window(state, segment) {
+        Some(Window::Ready { base, limit }) => (base, limit),
+        Some(Window::Null) => return Err(MemoryError::Architectural(segment.fault())),
+        // Reading or writing through CS is #GP(0) (the code segment is not a data segment).
+        None if segment == Segment::Cs => {
+            return Err(MemoryError::Architectural(segment.fault()));
+        }
+        None => {
+            return Err(MemoryError::Backend(format!(
+                "compatibility mode: the {segment:?} segment is not modeled (its cached descriptor is \
+                 not a present, DPL 3, expand-up, writable data segment with a base below 4 GiB)"
+            )));
+        }
+    };
+    if offset > limit {
+        return Err(MemoryError::Architectural(segment.fault()));
+    }
+    let start = u64::from(base.wrapping_add(offset));
+    let last = u64::from(offset) + length as u64 - 1;
+    if last > u64::from(limit) {
+        return Err(MemoryError::Architectural(segment.fault()));
+    }
+    if start + length as u64 - 1 > u64::from(u32::MAX) {
+        return Err(MemoryError::AddressOverflow {
+            address: start,
+            length,
+        });
+    }
+    Ok(start)
+}
+
+/// The code segment of the model: a flat CS (base 0, limit 4 GiB - 1 with the granularity applied)
+/// and an EIP that fits 32 bits (a larger RIP is not a compatibility-mode state). The instruction
+/// bytes are fetched at EIP; EIP wraps modulo 2^32.
+pub fn admitted(state: &LongModeState, efer: u64, context: AccessContext) -> bool {
+    let Some(cs) = state.cs_cache else {
+        return false;
+    };
+    context.mode == InstructionMode::Compatibility32
+        && context.privilege == PrivilegeLevel::Ring3
+        && context.origin == AccessOrigin::Explicit
+        && efer & EFER_LMA != 0
+        && state.cs_selector.is_some_and(|selector| selector & 3 == 3)
+        && cs.flags & 6 == 4
+        && cs.access & 0xf8 == 0xf8
+        && matches!(state.activity, None | Some(CpuActivity::Running))
+        && cs.base == 0
+        && cs.limit == u32::MAX
+        && state.rip <= u64::from(u32::MAX)
+}
+
+/// Whether every segment `needed` (a bit set of `Segment::bit`) is held by the model.
+fn segments_held(state: &LongModeState, needed: u8) -> bool {
+    [
+        Segment::Ds,
+        Segment::Es,
+        Segment::Ss,
+        Segment::Fs,
+        Segment::Gs,
+    ]
+    .into_iter()
+    .all(|segment| needed & segment.bit() == 0 || window(state, segment).is_some())
+}
+
+/// The segments an instruction accesses memory through, exactly: the segment of each ModR/M memory
+/// operand, and the implicit ones of the operations of this module (the stack, the string source
+/// and destination, XLAT). An instruction without a memory access needs no segment, and LEA never
+/// uses one.
+fn segments_needed(instruction: &Instruction) -> u8 {
+    match instruction.operation {
+        Operation::Compat32(operation) => operation.segments(),
+        Operation::FarJump(FarJumpTarget::Memory { operand, .. }) => operand_segment_bit(operand),
+        Operation::FarJump(FarJumpTarget::Direct { .. }) => 0,
+        operation => {
+            let mut needed = 0;
+            operation.for_each_modrm_memory_operand(&mut |operand| {
+                needed |= operand_segment_bit(operand);
+            });
+            needed
+        }
+    }
+}
+
+fn operand_segment_bit(operand: MemoryOperand) -> u8 {
+    Segment::of_operand(operand.segment, operand.base).map_or(ALL_DATA_SEGMENTS, Segment::bit)
+}
+
+/// The forms of 32-bit code whose meaning depends on the mode. Operand size is 32 bits (a `66`
+/// prefix is not modeled for them, except for the string instructions); the stack pointer is ESP and
+/// the stack segment is SS (a 32-bit stack).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CompatOperation {
+    /// `50+r`: PUSH r32.
+    PushRegister(Register),
+    /// `58+r`: POP r32.
+    PopRegister(Register),
+    /// `68 id`, `6A ib` (sign-extended): PUSH imm32.
+    PushImmediate(u32),
+    /// `FF /6` memory: PUSH m32.
+    PushMemory(MemoryOperand),
+    /// `8F /0` memory: POP m32. The address is computed after ESP is incremented.
+    PopMemory(MemoryOperand),
+    /// `9C`: PUSHFD.
+    Pushfd,
+    /// `9D`: POPFD with the CPL3 flag rules.
+    Popfd,
+    /// `C9`: LEAVE.
+    Leave,
+    /// `C8 iw 00`: ENTER with nesting level 0.
+    Enter { size: u16 },
+    /// `60`: PUSHAD.
+    Pushad,
+    /// `61`: POPAD.
+    Popad,
+    /// `E8 cd`: CALL rel32.
+    CallRelative(i32),
+    /// `E9 cd`, `EB cb`: JMP rel32 / rel8.
+    JumpRelative(i32),
+    /// `70+cc cb`, `0F 80+cc cd`: Jcc.
+    Branch {
+        condition: ConditionCode,
+        displacement: i32,
+    },
+    /// `FF /2`: CALL r/m32 (register or memory operand of 4 bytes).
+    CallIndirect(Operand),
+    /// `FF /4`: JMP r/m32.
+    JumpIndirect(Operand),
+    /// `C3`, `C2 iw`: near RET.
+    Return { adjust: u16 },
+    /// `E0`, `E1`, `E2`: LOOPNE, LOOPE, LOOP with ECX.
+    Loop { kind: LoopKind, displacement: i8 },
+    /// `E3 cb`: JECXZ.
+    Jecxz { displacement: i8 },
+    /// `A4..A7`, `AA..AF`: a string instruction with 32-bit addressing (ESI, EDI, ECX).
+    String {
+        kind: StringKind,
+        size: OperandSize,
+        rep: RepKind,
+        /// The segment of the source operand (DS unless overridden).
+        source: Segment,
+    },
+    /// `D7`: XLAT.
+    Xlat { source: Segment },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LoopKind {
+    Loopne,
+    Loope,
+    Loop,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StringKind {
+    Movs,
+    Stos,
+    Lods,
+    Cmps,
+    Scas,
+}
+
+/// The repeat prefix of a string instruction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RepKind {
+    None,
+    /// `F3` on MOVS, STOS, LODS.
+    Rep,
+    /// `F3` on CMPS, SCAS.
+    Repe,
+    /// `F2` on CMPS, SCAS.
+    Repne,
+}
+
+/// The target of a far JMP.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FarJumpTarget {
+    /// `EA cp` (compatibility mode): selector and 32-bit offset in the instruction.
+    Direct { selector: u16, offset: u32 },
+    /// `FF /5` memory: an offset of `offset_size` bytes (4, or 8 with REX.W) then a selector.
+    Memory {
+        operand: MemoryOperand,
+        offset_size: OperandSize,
+    },
+}
+
+impl CompatOperation {
+    fn segments(self) -> u8 {
+        let stack = Segment::Ss.bit();
+        match self {
+            Self::PushRegister(_)
+            | Self::PopRegister(_)
+            | Self::PushImmediate(_)
+            | Self::Pushfd
+            | Self::Popfd
+            | Self::Leave
+            | Self::Enter { .. }
+            | Self::Pushad
+            | Self::Popad
+            | Self::CallRelative(_)
+            | Self::Return { .. } => stack,
+            Self::PushMemory(operand) | Self::PopMemory(operand) => {
+                stack | operand_segment_bit(operand)
+            }
+            Self::CallIndirect(operand) | Self::JumpIndirect(operand) => {
+                let memory = match operand {
+                    Operand::Memory(memory) => operand_segment_bit(memory),
+                    _ => 0,
+                };
+                memory
+                    | if matches!(self, Self::CallIndirect(_)) {
+                        stack
+                    } else {
+                        0
+                    }
+            }
+            Self::JumpRelative(_)
+            | Self::Branch { .. }
+            | Self::Loop { .. }
+            | Self::Jecxz { .. } => 0,
+            Self::String { kind, source, .. } => {
+                let source_bit = match kind {
+                    StringKind::Movs | StringKind::Lods | StringKind::Cmps => source.bit(),
+                    StringKind::Stos | StringKind::Scas => 0,
+                };
+                let es = match kind {
+                    StringKind::Lods => 0,
+                    _ => Segment::Es.bit(),
+                };
+                source_bit | es
+            }
+            Self::Xlat { source } => source.bit(),
+        }
+    }
+
+    /// The flag definedness changes of a retired instruction.
+    pub fn flag_effects(self) -> FlagEffects {
+        match self {
+            Self::Popfd => FlagEffects {
+                defined: crate::POPFQ_INTEGER_FLAGS,
+                undefined: 0,
+            },
+            Self::String {
+                kind: StringKind::Cmps | StringKind::Scas,
+                ..
+            } => FlagEffects {
+                defined: crate::ARITHMETIC_FLAGS,
+                undefined: 0,
+            },
+            _ => FlagEffects::default(),
+        }
+    }
+}
+
+/// The exact register forms the Turbo planner knows (INC/DEC r32, MOV r32,r32, MOV r32,imm32,
+/// XOR r32,r32, SUB r32,imm8 and NOP), recovered from a decoded instruction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CompatInstruction {
     IncDec { register: u8, decrement: bool },
@@ -40,1627 +490,1484 @@ impl CompatInstruction {
             Self::MovImm { .. } => 5,
         }
     }
-}
 
-/// Decode only the bounded register subset. An unrecognized form remains for the general step.
-pub fn decode_register(
-    opcode: u8,
-    mut fetch: impl FnMut(u32) -> Result<u8, MemoryError>,
-) -> Result<Option<CompatInstruction>, MemoryError> {
-    Ok(match opcode {
-        0x40..=0x4f => Some(CompatInstruction::IncDec {
-            register: opcode & 7,
-            decrement: opcode & 8 != 0,
-        }),
-        0x90 => Some(CompatInstruction::Nop),
-        0xb8..=0xbf => {
-            let mut bytes = [0; 4];
-            for (index, byte) in bytes.iter_mut().enumerate() {
-                *byte = fetch(index as u32 + 1)?;
-            }
-            Some(CompatInstruction::MovImm {
-                dest: opcode & 7,
-                value: u32::from_le_bytes(bytes),
-            })
+    /// The Turbo form of a decoded compatibility-mode instruction, `None` for any other.
+    pub fn of(instruction: &Instruction) -> Option<Self> {
+        use crate::long_decode::LogicKind;
+        let bare = instruction.prefixes == Prefixes::default()
+            && instruction.opcode.map == OpcodeMap::Primary
+            && instruction.operand_size == OperandSize::Dword;
+        if !bare {
+            return None;
         }
-        0x8b => {
-            let modrm = fetch(1)?;
-            (modrm >> 6 == 3).then_some(CompatInstruction::MovReg {
-                dest: (modrm >> 3) & 7,
-                source: modrm & 7,
-            })
-        }
-        0x33 => {
-            let modrm = fetch(1)?;
-            (modrm >> 6 == 3).then_some(CompatInstruction::XorReg {
-                dest: (modrm >> 3) & 7,
-                source: modrm & 7,
-            })
-        }
-        0x83 => {
-            let modrm = fetch(1)?;
-            if modrm >> 6 == 3 && (modrm >> 3) & 7 == 5 {
-                Some(CompatInstruction::SubImm {
-                    dest: modrm & 7,
-                    value: fetch(2)? as i8 as i32 as u32,
-                })
-            } else {
-                None
-            }
-        }
-        _ => None,
-    })
-}
-
-/// Execute at most one instruction. Architectural fetch faults and backend errors are returned
-/// unchanged; a fetch or decode failure leaves all CPU state intact. Only a modeled CPL3 32-bit
-/// code segment in active IA-32e mode is admitted; this does not deliver IRQs or exceptions.
-pub fn step<M: GuestMemory>(
-    state: &mut LongModeState,
-    memory: &mut M,
-    efer: u64,
-    context: AccessContext,
-) -> Result<Step, MemoryError> {
-    step_with_effects(state, memory, efer, context).map(|(result, _)| result)
-}
-
-/// As [`step`], also returning the flags newly defined by a retired instruction.
-pub fn admitted(state: &LongModeState, efer: u64, context: AccessContext) -> bool {
-    let Some(cs) = state.cs_cache else {
-        return false;
-    };
-    context.mode == InstructionMode::Compatibility32
-        && context.privilege == PrivilegeLevel::Ring3
-        && context.origin == AccessOrigin::Explicit
-        && efer & EFER_LMA != 0
-        && state.cs_selector.is_some_and(|selector| selector & 3 == 3)
-        && cs.flags & 6 == 4
-        && cs.access & 0xf8 == 0xf8
-        && matches!(state.activity, None | Some(CpuActivity::Running))
-        && state.rip <= u64::from(u32::MAX)
-        && cs.base <= u64::from(u32::MAX)
-}
-
-/// Execute one step and report architectural flag-definedness changes.
-pub fn step_with_effects<M: GuestMemory>(
-    state: &mut LongModeState,
-    memory: &mut M,
-    efer: u64,
-    context: AccessContext,
-) -> Result<(Step, FlagEffects), MemoryError> {
-    if !admitted(state, efer, context) {
-        return Ok((Step::InvalidState, FlagEffects::default()));
+        let register = |view: RegisterView| {
+            (view.size() == OperandSize::Dword && view.shift() == 0)
+                .then_some(view.register() as u8)
+        };
+        let byte = instruction.opcode.byte;
+        let result = match (instruction.operation, byte) {
+            (Operation::Nop, 0x90) => Self::Nop,
+            (
+                Operation::Arithmetic {
+                    kind: kind @ (ArithmeticKind::Inc | ArithmeticKind::Dec),
+                    dst: Operand::Register(dst),
+                    src: Operand::Immediate(1),
+                },
+                0x40..=0x4f,
+            ) => Self::IncDec {
+                register: register(dst)?,
+                decrement: kind == ArithmeticKind::Dec,
+            },
+            (
+                Operation::Mov {
+                    dst: Operand::Register(dst),
+                    src: Operand::Register(src),
+                },
+                0x8b,
+            ) if instruction.length == 2 => Self::MovReg {
+                dest: register(dst)?,
+                source: register(src)?,
+            },
+            (
+                Operation::MovImmediate {
+                    dst: Operand::Register(dst),
+                    value,
+                },
+                0xb8..=0xbf,
+            ) => Self::MovImm {
+                dest: register(dst)?,
+                value: value as u32,
+            },
+            (
+                Operation::Logic {
+                    kind: LogicKind::Xor,
+                    dst: Operand::Register(dst),
+                    src: Operand::Register(src),
+                },
+                0x33,
+            ) if instruction.length == 2 => Self::XorReg {
+                dest: register(dst)?,
+                source: register(src)?,
+            },
+            (
+                Operation::Arithmetic {
+                    kind: ArithmeticKind::Sub,
+                    dst: Operand::Register(dst),
+                    src: Operand::Immediate(value),
+                },
+                0x83,
+            ) if instruction.length == 3 => Self::SubImm {
+                dest: register(dst)?,
+                value: value as u32,
+            },
+            _ => return None,
+        };
+        (result.length() == instruction.length).then_some(result)
     }
-    let cs = state.cs_cache.expect("admitted CS");
-    let eip = state.rip as u32;
-    let fetch = |memory: &mut M, displacement: u32| -> Result<u8, MemoryError> {
-        let offset = eip.checked_add(displacement).ok_or_else(gp)?;
-        if offset > cs.limit {
-            return Err(gp());
+}
+
+/// Guest code seen through a 32-bit code segment with base 0: an instruction byte is fetched at
+/// its EIP, and a byte past 4 GiB ends the decode (`decode_dyn` refuses the instruction). One byte of the prefix chain may be skipped
+/// (the segment override, which the entry decoder takes out of the byte stream).
+struct CodeView<'m> {
+    memory: &'m mut dyn GuestMemory,
+    skipped: [u64; 15],
+    skipped_len: usize,
+    /// The first byte fetched (the first byte of the instruction).
+    first: Option<u8>,
+    /// A fetch went past the top of the code segment.
+    crossed: bool,
+}
+
+impl GuestMemory for CodeView<'_> {
+    fn fetch(&mut self, address: u64, context: AccessContext) -> Result<u8, MemoryError> {
+        // The bytes taken out of the stream are skipped, in ascending order of their positions.
+        let address = self.skipped[..self.skipped_len]
+            .iter()
+            .fold(address, |address, &at| {
+                if address >= at {
+                    address.wrapping_add(1)
+                } else {
+                    address
+                }
+            });
+        if address > u64::from(u32::MAX) {
+            self.crossed = true;
+            return Err(MemoryError::Backend(
+                "compatibility mode: the instruction continues past the top of the 4 GiB code segment"
+                    .to_owned(),
+            ));
         }
-        let linear = (cs.base as u32).wrapping_add(offset);
-        memory.fetch(u64::from(linear), context)
-    };
-    let opcode = fetch(memory, 0)?;
-    let mut effects = FlagEffects::default();
-    let mut cached_modrm = None;
-    let decoded = decode_register(opcode, |index| {
-        let byte = fetch(memory, index)?;
-        if matches!(opcode, 0x8b | 0x83 | 0x33) && index == 1 {
-            cached_modrm = Some(byte);
-        }
+        let byte = self.memory.fetch(address, context)?;
+        self.first.get_or_insert(byte);
         Ok(byte)
-    })?;
-    if let Some(instruction) = decoded {
-        match instruction {
-            CompatInstruction::IncDec {
-                register,
-                decrement,
-            } => {
-                let index = usize::from(register);
-                let kind = if decrement {
-                    ArithmeticKind::Dec
-                } else {
-                    ArithmeticKind::Inc
-                };
-                let old = state.gpr[index];
-                let (value, flags) =
-                    arithmetic_result(OperandSize::Dword, kind, old, 1, state.rflags);
-                state.gpr[index] = (old & !u64::from(u32::MAX)) | value;
-                state.rflags = flags;
-                effects.defined = crate::ARITHMETIC_FLAGS & !1;
-            }
-            CompatInstruction::MovReg { dest, source } => {
-                let value = state.gpr[usize::from(source)] as u32;
-                let dst = &mut state.gpr[usize::from(dest)];
-                *dst = (*dst & !u64::from(u32::MAX)) | u64::from(value);
-            }
-            CompatInstruction::MovImm { dest, value } => {
-                let dst = &mut state.gpr[usize::from(dest)];
-                *dst = (*dst & !u64::from(u32::MAX)) | u64::from(value);
-            }
-            CompatInstruction::XorReg { dest, source } => {
-                let left = state.gpr[usize::from(dest)];
-                let right = state.gpr[usize::from(source)];
-                let (value, flags) = logic_result(
-                    OperandSize::Dword,
-                    LogicKind::Xor,
-                    left,
-                    right,
-                    state.rflags,
-                );
-                state.gpr[usize::from(dest)] = (left & !u64::from(u32::MAX)) | value;
-                state.rflags = flags;
-                effects.defined = crate::ARITHMETIC_FLAGS & !crate::AF;
-                effects.undefined = crate::AF;
-            }
-            CompatInstruction::SubImm { dest, value } => {
-                let left = state.gpr[usize::from(dest)];
-                let (result, flags) = arithmetic_result(
-                    OperandSize::Dword,
-                    ArithmeticKind::Sub,
-                    left,
-                    u64::from(value),
-                    state.rflags,
-                );
-                state.gpr[usize::from(dest)] = (left & !u64::from(u32::MAX)) | result;
-                state.rflags = flags;
-                effects.defined = crate::ARITHMETIC_FLAGS;
-            }
-            CompatInstruction::Nop => {}
-        }
-        state.rip = u64::from(eip.wrapping_add(u32::from(instruction.length())));
-        if state.sti_shadow == Some(crate::StiShadow::Blocking) {
-            state.sti_shadow = Some(crate::StiShadow::Clear);
-        }
-        return Ok((Step::Retired, effects));
     }
-    match opcode {
-        0x8b => {
-            let modrm = cached_modrm.expect("8B decode fetched ModRM");
-            let dest = usize::from((modrm >> 3) & 7);
-            let source = usize::from(modrm & 7);
-            let mode = modrm >> 6;
-            let (value, length) = if mode == 3 {
-                (state.gpr[source] as u32, 2)
-            } else {
-                let Some((offset, stack, length)) = modrm_address(state, memory, modrm, &fetch)?
-                else {
-                    return Ok((Step::Unsupported { opcode }, FlagEffects::default()));
-                };
-                let Some(linear) = segment_address(state, stack, offset, 4, false)? else {
-                    return Ok((Step::Unsupported { opcode }, FlagEffects::default()));
-                };
-                alignment_check(state, context, linear, 4)?;
-                let mut bytes = [0; 4];
-                memory.read(linear, context, &mut bytes)?;
-                (u32::from_le_bytes(bytes), length)
-            };
-            state.gpr[dest] = (state.gpr[dest] & !u64::from(u32::MAX)) | u64::from(value);
-            state.rip = u64::from(eip.wrapping_add(length));
-        }
-        0x50..=0x57 | 0xe8 => {
-            let (value, target) = if opcode == 0xe8 {
-                let mut displacement = [0; 4];
-                for (index, byte) in displacement.iter_mut().enumerate() {
-                    *byte = fetch(memory, index as u32 + 1)?;
-                }
-                let next = eip.wrapping_add(5);
-                let target = next.wrapping_add(u32::from_le_bytes(displacement));
-                if target > cs.limit {
-                    return Err(gp());
-                }
-                (next, target)
-            } else {
-                (
-                    state.gpr[usize::from(opcode & 7)] as u32,
-                    eip.wrapping_add(1),
-                )
-            };
-            let esp = (state.gpr[4] as u32).wrapping_sub(4);
-            let Some(linear) = segment_address(state, true, esp, 4, true)? else {
-                return Ok((Step::Unsupported { opcode }, FlagEffects::default()));
-            };
-            alignment_check(state, context, linear, 4)?;
-            memory.write(linear, context, &value.to_le_bytes())?;
-            state.gpr[4] = (state.gpr[4] & !u64::from(u32::MAX)) | u64::from(esp);
-            state.rip = u64::from(target);
-        }
-        0x58..=0x5f => {
-            let esp = state.gpr[4] as u32;
-            let Some(linear) = segment_address(state, true, esp, 4, false)? else {
-                return Ok((Step::Unsupported { opcode }, FlagEffects::default()));
-            };
-            alignment_check(state, context, linear, 4)?;
-            let mut bytes = [0; 4];
-            memory.read(linear, context, &mut bytes)?;
-            let dest = usize::from(opcode & 7);
-            let value = u32::from_le_bytes(bytes);
-            state.gpr[4] = (state.gpr[4] & !u64::from(u32::MAX)) | u64::from(esp.wrapping_add(4));
-            state.gpr[dest] = (state.gpr[dest] & !u64::from(u32::MAX)) | u64::from(value);
-            state.rip = u64::from(eip.wrapping_add(1));
-        }
-        0x80 => {
-            let modrm = fetch(memory, 1)?;
-            if modrm != 0x3d {
-                return Ok((Step::Unsupported { opcode }, FlagEffects::default()));
-            }
-            let Some((offset, stack, length)) = modrm_address(state, memory, modrm, &fetch)? else {
-                return Ok((Step::Unsupported { opcode }, FlagEffects::default()));
-            };
-            let immediate = fetch(memory, length)?;
-            let Some(linear) = segment_address(state, stack, offset, 1, false)? else {
-                return Ok((Step::Unsupported { opcode }, FlagEffects::default()));
-            };
-            let mut byte = [0];
-            memory.read(linear, context, &mut byte)?;
-            let (_, flags) = arithmetic_result(
-                OperandSize::Byte,
-                ArithmeticKind::Cmp,
-                u64::from(byte[0]),
-                u64::from(immediate),
-                state.rflags,
-            );
-            state.rflags = flags;
-            effects.defined = crate::ARITHMETIC_FLAGS;
-            state.rip = u64::from(eip.wrapping_add(length + 1));
-        }
-        0x64 => {
-            let (offset, length, dest) = match fetch(memory, 1)? {
-                0xa1 => {
-                    let mut bytes = [0; 4];
-                    for (index, byte) in bytes.iter_mut().enumerate() {
-                        *byte = fetch(memory, 2 + index as u32)?;
-                    }
-                    (u32::from_le_bytes(bytes), 6, 0)
-                }
-                0x8b => {
-                    let modrm = fetch(memory, 2)?;
-                    if modrm >> 6 == 3 {
-                        return Ok((Step::Unsupported { opcode }, FlagEffects::default()));
-                    }
-                    let shifted = |memory: &mut M, index| fetch(memory, index + 1);
-                    let Some((offset, _, length)) = modrm_address(state, memory, modrm, &shifted)?
-                    else {
-                        return Ok((Step::Unsupported { opcode }, FlagEffects::default()));
-                    };
-                    (offset, length + 1, usize::from((modrm >> 3) & 7))
-                }
-                _ => return Ok((Step::Unsupported { opcode }, FlagEffects::default())),
-            };
-            let Some(linear) = fs_address(state, offset, 4)? else {
-                return Ok((Step::Unsupported { opcode }, FlagEffects::default()));
-            };
-            alignment_check(state, context, linear, 4)?;
-            let mut bytes = [0; 4];
-            memory.read(linear, context, &mut bytes)?;
-            state.gpr[dest] =
-                (state.gpr[dest] & !u64::from(u32::MAX)) | u64::from(u32::from_le_bytes(bytes));
-            state.rip = u64::from(eip.wrapping_add(length));
-        }
-        0x83 | 0xc6 | 0xc7 => {
-            let modrm = if opcode == 0x83 {
-                cached_modrm.expect("83 decode fetched ModRM")
-            } else {
-                fetch(memory, 1)?
-            };
-            let group = (modrm >> 3) & 7;
-            if (opcode == 0x83 && group != 7 && !(group == 1 && modrm >> 6 != 3))
-                || (matches!(opcode, 0xc6 | 0xc7) && (group != 0 || modrm >> 6 == 3))
-            {
-                return Ok((Step::Unsupported { opcode }, FlagEffects::default()));
-            }
-            let address = if modrm >> 6 == 3 {
-                None
-            } else {
-                let Some(address) = modrm_address(state, memory, modrm, &fetch)? else {
-                    return Ok((Step::Unsupported { opcode }, FlagEffects::default()));
-                };
-                Some(address)
-            };
-            let length = address.map_or(2, |(_, _, length)| length);
-            let mut immediate_bytes = [0; 4];
-            let immediate_width = if opcode == 0xc7 { 4 } else { 1 };
-            for (index, byte) in immediate_bytes.iter_mut().take(immediate_width).enumerate() {
-                *byte = fetch(memory, length + index as u32)?;
-            }
-            let immediate = immediate_bytes[0];
-            if opcode == 0xc7 {
-                let (offset, stack, _) = address.unwrap();
-                let Some(linear) = segment_address(state, stack, offset, 4, true)? else {
-                    return Ok((Step::Unsupported { opcode }, FlagEffects::default()));
-                };
-                alignment_check(state, context, linear, 4)?;
-                memory.write(linear, context, &immediate_bytes)?;
-            } else if opcode == 0x83 && group == 1 {
-                let (offset, stack, _) = address.unwrap();
-                let Some(linear) = segment_address(state, stack, offset, 4, true)? else {
-                    return Ok((Step::Unsupported { opcode }, FlagEffects::default()));
-                };
-                alignment_check(state, context, linear, 4)?;
-                let old = memory.read_integer_for_write(linear, context, OperandSize::Dword)?;
-                let (value, flags) = logic_result(
-                    OperandSize::Dword,
-                    LogicKind::Or,
-                    old,
-                    u64::from(immediate as i8 as i32 as u32),
-                    state.rflags,
-                );
-                memory.write_integer(linear, context, OperandSize::Dword, value)?;
-                state.rflags = flags;
-                effects.defined = crate::ARITHMETIC_FLAGS & !crate::AF;
-                effects.undefined = crate::AF;
-            } else if opcode == 0xc6 {
-                let (offset, stack, _) = address.unwrap();
-                let Some(linear) = segment_address(state, stack, offset, 1, true)? else {
-                    return Ok((Step::Unsupported { opcode }, FlagEffects::default()));
-                };
-                memory.write(linear, context, &[immediate])?;
-            } else {
-                let value = if let Some((offset, stack, _)) = address {
-                    let Some(linear) = segment_address(state, stack, offset, 4, false)? else {
-                        return Ok((Step::Unsupported { opcode }, FlagEffects::default()));
-                    };
-                    alignment_check(state, context, linear, 4)?;
-                    let mut bytes = [0; 4];
-                    memory.read(linear, context, &mut bytes)?;
-                    u32::from_le_bytes(bytes)
-                } else {
-                    state.gpr[usize::from(modrm & 7)] as u32
-                };
-                let (_, flags) = arithmetic_result(
-                    OperandSize::Dword,
-                    ArithmeticKind::Cmp,
-                    u64::from(value),
-                    u64::from(immediate as i8 as i32 as u32),
-                    state.rflags,
-                );
-                state.rflags = flags;
-                effects.defined = crate::ARITHMETIC_FLAGS;
-            }
-            state.rip = u64::from(eip.wrapping_add(length + immediate_width as u32));
-        }
-        0xf0 => {
-            if fetch(memory, 1)? != 0x0f || fetch(memory, 2)? != 0xc1 {
-                return Ok((Step::Unsupported { opcode }, FlagEffects::default()));
-            }
-            let modrm = fetch(memory, 3)?;
-            if modrm >> 6 == 3 {
-                return Ok((Step::Unsupported { opcode }, FlagEffects::default()));
-            }
-            let shifted = |memory: &mut M, index| fetch(memory, index + 2);
-            let Some((offset, stack, length)) = modrm_address(state, memory, modrm, &shifted)?
-            else {
-                return Ok((Step::Unsupported { opcode }, FlagEffects::default()));
-            };
-            let Some(linear) = segment_address(state, stack, offset, 4, true)? else {
-                return Ok((Step::Unsupported { opcode }, FlagEffects::default()));
-            };
-            alignment_check(state, context, linear, 4)?;
-            let index = usize::from((modrm >> 3) & 7);
-            let source = state.gpr[index] as u32;
-            let flags_before = state.rflags;
-            let old =
-                memory.atomic_rmw_integer(linear, context, OperandSize::Dword, &mut |old| {
-                    arithmetic_result(
-                        OperandSize::Dword,
-                        ArithmeticKind::Add,
-                        old,
-                        u64::from(source),
-                        flags_before,
-                    )
-                    .0
-                })?;
-            let (_, flags) = arithmetic_result(
-                OperandSize::Dword,
-                ArithmeticKind::Add,
-                old,
-                u64::from(source),
-                flags_before,
-            );
-            state.gpr[index] =
-                (state.gpr[index] & !u64::from(u32::MAX)) | (old & u64::from(u32::MAX));
-            state.rflags = flags;
-            effects.defined = crate::ARITHMETIC_FLAGS;
-            state.rip = u64::from(eip.wrapping_add(length + 2));
-        }
-        0x85 => {
-            let modrm = fetch(memory, 1)?;
-            if modrm >> 6 != 3 {
-                return Ok((Step::Unsupported { opcode }, FlagEffects::default()));
-            }
-            let lhs = state.gpr[usize::from(modrm & 7)];
-            let rhs = state.gpr[usize::from((modrm >> 3) & 7)];
-            let (_, flags) =
-                logic_result(OperandSize::Dword, LogicKind::Test, lhs, rhs, state.rflags);
-            state.rflags = flags;
-            effects.defined = crate::ARITHMETIC_FLAGS & !crate::AF;
-            effects.undefined = crate::AF;
-            state.rip = u64::from(eip.wrapping_add(2));
-        }
-        0x6a | 0xff => {
-            let (value, length, call) = if opcode == 0x6a {
-                (fetch(memory, 1)? as i8 as i32 as u32, 2, false)
-            } else {
-                let modrm = fetch(memory, 1)?;
-                let group = (modrm >> 3) & 7;
-                if group == 2 && modrm >> 6 == 3 {
-                    (state.gpr[usize::from(modrm & 7)] as u32, 2, true)
-                } else if group == 4 && modrm >> 6 != 3 {
-                    let Some((offset, stack, _)) = modrm_address(state, memory, modrm, &fetch)?
-                    else {
-                        return Ok((Step::Unsupported { opcode }, FlagEffects::default()));
-                    };
-                    let Some(linear) = segment_address(state, stack, offset, 4, false)? else {
-                        return Ok((Step::Unsupported { opcode }, FlagEffects::default()));
-                    };
-                    alignment_check(state, context, linear, 4)?;
-                    let mut bytes = [0; 4];
-                    memory.read(linear, context, &mut bytes)?;
-                    let target = u32::from_le_bytes(bytes);
-                    if target > cs.limit {
-                        return Err(gp());
-                    }
-                    state.rip = u64::from(target);
-                    if state.sti_shadow == Some(crate::StiShadow::Blocking) {
-                        state.sti_shadow = Some(crate::StiShadow::Clear);
-                    }
-                    return Ok((Step::Retired, effects));
-                } else if group == 6 {
-                    if modrm >> 6 == 3 {
-                        (state.gpr[usize::from(modrm & 7)] as u32, 2, false)
-                    } else {
-                        let Some((offset, stack, length)) =
-                            modrm_address(state, memory, modrm, &fetch)?
-                        else {
-                            return Ok((Step::Unsupported { opcode }, FlagEffects::default()));
-                        };
-                        let Some(linear) = segment_address(state, stack, offset, 4, false)? else {
-                            return Ok((Step::Unsupported { opcode }, FlagEffects::default()));
-                        };
-                        alignment_check(state, context, linear, 4)?;
-                        let mut bytes = [0; 4];
-                        memory.read(linear, context, &mut bytes)?;
-                        (u32::from_le_bytes(bytes), length, false)
-                    }
-                } else {
-                    return Ok((Step::Unsupported { opcode }, FlagEffects::default()));
-                }
-            };
-            if call && value > cs.limit {
-                return Err(gp());
-            }
-            let esp = (state.gpr[4] as u32).wrapping_sub(4);
-            let Some(linear) = segment_address(state, true, esp, 4, true)? else {
-                return Ok((Step::Unsupported { opcode }, FlagEffects::default()));
-            };
-            alignment_check(state, context, linear, 4)?;
-            let next = eip.wrapping_add(length);
-            let pushed = if call { next } else { value };
-            memory.write(linear, context, &pushed.to_le_bytes())?;
-            state.gpr[4] = (state.gpr[4] & !u64::from(u32::MAX)) | u64::from(esp);
-            state.rip = u64::from(if call { value } else { next });
-        }
-        0xc2 | 0xc3 | 0xc9 => {
-            let adjust = if opcode == 0xc2 {
-                u16::from_le_bytes([fetch(memory, 1)?, fetch(memory, 2)?]) as u32
-            } else {
-                0
-            };
-            let offset = if opcode == 0xc9 {
-                state.gpr[5] as u32
-            } else {
-                state.gpr[4] as u32
-            };
-            let Some(linear) = segment_address(state, true, offset, 4, false)? else {
-                return Ok((Step::Unsupported { opcode }, FlagEffects::default()));
-            };
-            alignment_check(state, context, linear, 4)?;
-            let mut bytes = [0; 4];
-            memory.read(linear, context, &mut bytes)?;
-            let value = u32::from_le_bytes(bytes);
-            if opcode != 0xc9 && value > cs.limit {
-                return Err(gp());
-            }
-            let esp = offset.wrapping_add(4).wrapping_add(adjust);
-            state.gpr[4] = (state.gpr[4] & !u64::from(u32::MAX)) | u64::from(esp);
-            if opcode == 0xc9 {
-                state.gpr[5] = (state.gpr[5] & !u64::from(u32::MAX)) | u64::from(value);
-                state.rip = u64::from(eip.wrapping_add(1));
-            } else {
-                state.rip = u64::from(value);
-            }
-        }
-        0x84 => {
-            let modrm = fetch(memory, 1)?;
-            if modrm >> 6 != 3 {
-                return Ok((Step::Unsupported { opcode }, FlagEffects::default()));
-            }
-            let byte = |encoding: u8| {
-                let reg = usize::from(encoding & 3);
-                let shift = if encoding & 4 == 0 { 0 } else { 8 };
-                (state.gpr[reg] >> shift) & 0xff
-            };
-            let (_, flags) = logic_result(
-                OperandSize::Byte,
-                LogicKind::Test,
-                byte((modrm >> 3) & 7),
-                byte(modrm & 7),
-                state.rflags,
-            );
-            state.rflags = flags;
-            effects.defined = crate::ARITHMETIC_FLAGS & !crate::AF;
-            effects.undefined = crate::AF;
-            state.rip = u64::from(eip.wrapping_add(2));
-        }
-        0x70..=0x7f | 0xe9 | 0xeb => {
-            let (length, displacement, taken) = if opcode == 0xe9 {
-                let mut bytes = [0; 4];
-                for (index, byte) in bytes.iter_mut().enumerate() {
-                    *byte = fetch(memory, index as u32 + 1)?;
-                }
-                (5, u32::from_le_bytes(bytes), true)
-            } else {
-                let displacement = fetch(memory, 1)? as i8 as i32 as u32;
-                (
-                    2,
-                    displacement,
-                    opcode == 0xeb
-                        || ConditionCode::from_encoding(opcode & 15)
-                            .unwrap()
-                            .evaluate(state.rflags),
-                )
-            };
-            let next = eip.wrapping_add(length);
-            let target = if taken {
-                next.wrapping_add(displacement)
-            } else {
-                next
-            };
-            if taken && target > cs.limit {
-                return Err(gp());
-            }
-            state.rip = u64::from(target);
-        }
-        _ => return Ok((Step::Unsupported { opcode }, FlagEffects::default())),
+
+    fn read(
+        &mut self,
+        address: u64,
+        context: AccessContext,
+        destination: &mut [u8],
+    ) -> Result<(), MemoryError> {
+        self.memory.read(address, context, destination)
     }
-    if state.sti_shadow == Some(crate::StiShadow::Blocking) {
-        state.sti_shadow = Some(crate::StiShadow::Clear);
+
+    fn write(
+        &mut self,
+        address: u64,
+        context: AccessContext,
+        source: &[u8],
+    ) -> Result<(), MemoryError> {
+        self.memory.write(address, context, source)
     }
-    Ok((Step::Retired, effects))
+
+    fn mfence(&mut self, context: AccessContext) -> Result<(), MemoryError> {
+        self.memory.mfence(context)
+    }
 }
 
-fn gp() -> MemoryError {
-    MemoryError::Architectural(ArchitecturalFault {
+fn general_protection() -> MemoryError {
+    MemoryError::Architectural(gp0())
+}
+
+const fn gp0() -> ArchitecturalFault {
+    ArchitecturalFault {
         vector: 13,
         error_code: Some(0),
         linear_address: None,
-    })
+    }
 }
 
-/// Decode the bounded 32-bit ModRM memory-address forms shared by MOV and CMP.
-fn modrm_address<M: GuestMemory>(
-    state: &LongModeState,
-    memory: &mut M,
-    modrm: u8,
-    fetch: &impl Fn(&mut M, u32) -> Result<u8, MemoryError>,
-) -> Result<Option<(u32, bool, u32)>, MemoryError> {
-    let mode = modrm >> 6;
-    let source = usize::from(modrm & 7);
-    if mode == 3 || source == 4 {
-        return Ok(None);
+const fn primary(byte: u8) -> Opcode {
+    Opcode {
+        map: OpcodeMap::Primary,
+        byte,
     }
-    let absolute = mode == 0 && source == 5;
-    let disp_len = if absolute || mode == 2 {
-        4
-    } else if mode == 1 {
-        1
-    } else {
-        0
-    };
-    let mut disp = [0u8; 4];
-    for (index, byte) in disp.iter_mut().take(disp_len).enumerate() {
-        *byte = fetch(memory, 2 + index as u32)?;
-    }
-    let displacement = if disp_len == 1 {
-        (disp[0] as i8 as i32) as u32
-    } else {
-        u32::from_le_bytes(disp)
-    };
-    let offset = if absolute {
-        displacement
-    } else {
-        (state.gpr[source] as u32).wrapping_add(displacement)
-    };
-    Ok(Some((
-        offset,
-        !absolute && source == 5,
-        2 + disp_len as u32,
-    )))
 }
 
-/// Resolve an operand span. Expand-down and 16-bit stacks remain unsupported.
-fn segment_address(
-    state: &LongModeState,
-    stack: bool,
-    offset: u32,
-    width: u32,
-    write: bool,
-) -> Result<Option<u64>, MemoryError> {
-    let fault = || if stack { ss() } else { gp() };
-    let cache = if stack {
-        if state.ss_unusable || state.ss_selector.is_none_or(|s| s & !3 == 0) {
-            return Err(fault());
-        }
-        state.ss_cache
-    } else {
-        if state.ds_unusable || state.ds_selector & !3 == 0 {
-            return Err(fault());
-        }
-        state.ds_cache
-    };
-    let Some(cache) = cache else { return Ok(None) };
-    check_segment(cache, stack, state.ss_selector, offset, width, write)
+fn unsupported(opcode: Opcode, length: u8) -> DecodeError {
+    DecodeError::Unsupported { opcode, length }
 }
 
-fn fs_address(state: &LongModeState, offset: u32, width: u32) -> Result<Option<u64>, MemoryError> {
-    if state.fs_unusable || state.fs_selector & !3 == 0 {
-        return Err(gp());
-    }
-    let Some(cache) = state.fs_cache else {
-        return Ok(None);
-    };
-    let base = state.fs_base as u32;
-    check_segment(
-        crate::state::DataSegmentDescriptorCache {
-            base,
-            limit: cache.limit,
-            access: cache.access,
-            flags: cache.flags,
-        },
-        false,
-        None,
-        offset,
-        width,
-        false,
+/// Primary opcodes that are valid in 32-bit code but whose semantics are not modeled here (or that
+/// the 64-bit decoder would read as another instruction): segment-register and far-pointer forms,
+/// decimal-adjust, BOUND, ARPL, INTO and INT1, far calls and returns, IRETD, SALC, the
+/// 32-bit LES/LDS (VEX bytes in 64-bit mode), INS/OUTS, and the invalid-in-64-bit `82`.
+const fn primary_unmodeled(byte: u8) -> bool {
+    matches!(
+        byte,
+        0x06 | 0x07
+            | 0x0e
+            | 0x16
+            | 0x17
+            | 0x1e
+            | 0x1f
+            | 0x27
+            | 0x2f
+            | 0x37
+            | 0x3f
+            | 0x62
+            | 0x63
+            | 0x6c
+            ..=0x6f
+                | 0x82
+                | 0x8e
+                | 0x9a
+                | 0xc4
+                | 0xc5
+                | 0xca
+                | 0xcb
+                | 0xce
+                | 0xcf
+                | 0xd4
+                | 0xd5
+                | 0xd6
+                | 0xf1
     )
 }
 
-fn check_segment(
-    cache: crate::state::DataSegmentDescriptorCache,
-    stack: bool,
-    ss_selector: Option<u16>,
-    offset: u32,
-    width: u32,
-    write: bool,
-) -> Result<Option<u64>, MemoryError> {
-    let fault = || if stack { ss() } else { gp() };
-    // Only normal data segments are admitted; expand-down requires separate limit rules.
-    // Fail closed until privilege-return paths invalidate inaccessible cached data segments.
-    if cache.access & 0x1c != 0x10
-        || cache.access & 0x60 != 0x60
-        || (stack
-            && (cache.flags & 4 == 0
-                || cache.access & 2 == 0
-                || ss_selector.is_none_or(|selector| selector & 3 != 3)))
-    {
-        return Ok(None);
-    }
-    if cache.access & 0x80 == 0 || (write && cache.access & 2 == 0) {
-        return Err(fault());
-    }
-    let end = offset.checked_add(width - 1).ok_or_else(fault)?;
-    if end > cache.limit {
-        return Err(fault());
-    }
-    let linear = cache.base.wrapping_add(offset);
-    if linear.checked_add(width - 1).is_none() {
-        return Ok(None);
-    }
-    Ok(Some(u64::from(linear)))
+/// Two-byte opcodes (`0F xx`) whose semantics depend on the mode and are not modeled: LAR, LSL,
+/// SYSCALL, SYSRET, SYSENTER, SYSEXIT, PUSH/POP FS/GS, LSS/LFS/LGS, and the descriptor-table group
+/// (`0F 00`, `0F 01`; XGETBV and RDTSCP are the exceptions, see `decode`).
+const fn escape_unmodeled(byte: u8) -> bool {
+    matches!(
+        byte,
+        0x00 | 0x01
+            | 0x02
+            | 0x03
+            | 0x05
+            | 0x07
+            | 0x34
+            | 0x35
+            | 0xa0
+            | 0xa1
+            | 0xa8
+            | 0xa9
+            | 0xb2
+            | 0xb4
+            | 0xb5
+    )
 }
 
-fn ss() -> MemoryError {
-    MemoryError::Architectural(ArchitecturalFault {
-        vector: 12,
-        error_code: Some(0),
-        linear_address: None,
+/// Decodes the instruction at EIP `rip` of a 32-bit code segment (compatibility mode).
+pub(crate) fn decode(
+    memory: &mut impl GuestMemory,
+    rip: u64,
+    context: AccessContext,
+) -> Result<Instruction, DecodeError> {
+    decode_dyn(&mut *memory, rip, context)
+}
+
+#[inline(never)]
+fn decode_dyn(
+    memory: &mut dyn GuestMemory,
+    rip: u64,
+    context: AccessContext,
+) -> Result<Instruction, DecodeError> {
+    let mut view = CodeView {
+        memory,
+        skipped: [0; 15],
+        skipped_len: 0,
+        first: None,
+        crossed: false,
+    };
+    let decoded = decode_view(&mut view, rip, context);
+    // An instruction that continues past the top of the 4 GiB code segment: what the processor does
+    // with it is not known, so the decode is a refusal and not a fault.
+    if view.crossed {
+        return Err(unsupported(primary(view.first.unwrap_or(0)), 0));
+    }
+    decoded
+}
+
+fn decode_view(
+    view: &mut CodeView<'_>,
+    rip: u64,
+    context: AccessContext,
+) -> Result<Instruction, DecodeError> {
+    // The prefix chain. The REX bytes of 64-bit mode are INC/DEC here.
+    let mut prefixes = Prefixes::default();
+    // The prefix bytes the shared decoder must not see: the segment override (the entry decoder takes
+    // it out of the byte stream) and the repeats of `66` (a repeated operand-size prefix has the
+    // effect of one, SDM Vol. 2 §2.1.1; compilers pad with `66 66 .. 0F 1F` and `66 66 90`).
+    let mut removed = [0u64; 15];
+    let mut removed_len = 0usize;
+    let mut count = 0u8;
+    let byte = loop {
+        let byte = view.fetch(rip.wrapping_add(u64::from(count)), context)?;
+        // A 15th prefix byte leaves no room for the opcode.
+        if count >= 14
+            && matches!(
+                byte,
+                0xf0 | 0xf2 | 0xf3 | 0x66 | 0x67 | 0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65
+            )
+        {
+            return Err(general_protection().into());
+        }
+        match byte {
+            0xf0 | 0xf2 | 0xf3 => {
+                if prefixes.group1.replace(byte).is_some() {
+                    return Err(unsupported(primary(byte), count + 1));
+                }
+            }
+            0x66 => {
+                if std::mem::replace(&mut prefixes.operand_override, true) {
+                    removed[removed_len] = rip.wrapping_add(u64::from(count));
+                    removed_len += 1;
+                }
+            }
+            // The 16-bit address size is not modeled.
+            0x67 => return Err(unsupported(primary(byte), count + 1)),
+            0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 => {
+                if prefixes.segment.replace(byte).is_some() {
+                    return Err(unsupported(primary(byte), count + 1));
+                }
+                removed[removed_len] = rip.wrapping_add(u64::from(count));
+                removed_len += 1;
+            }
+            _ => break byte,
+        }
+        count += 1;
+    };
+    let opcode = primary(byte);
+    let after_opcode = count + 1;
+    // A reader positioned after the prefixes and the opcode byte.
+    fn own<'a, 'm>(
+        view: &'a mut CodeView<'m>,
+        rip: u64,
+        length: u8,
+        context: AccessContext,
+    ) -> Fetch<'a, CodeView<'m>> {
+        Fetch {
+            memory: view,
+            start: rip,
+            length,
+            context,
+        }
+    }
+    let bare =
+        prefixes.group1.is_none() && prefixes.segment.is_none() && !prefixes.operand_override;
+    let segment = prefixes
+        .segment
+        .and_then(MemorySegment::compat32_override)
+        .unwrap_or(MemorySegment::Compat32Default);
+    let compat = |operation: CompatOperation, length: u8| Instruction {
+        length,
+        opcode,
+        prefixes,
+        operand_size: OperandSize::Dword,
+        address_size: OperandSize::Dword,
+        operation: Operation::Compat32(operation),
+    };
+    match byte {
+        // INC/DEC r16/r32.
+        0x40..=0x4f => {
+            if prefixes.group1.is_some() || prefixes.segment.is_some() {
+                return Err(unsupported(opcode, after_opcode));
+            }
+            let size = if prefixes.operand_override {
+                OperandSize::Word
+            } else {
+                OperandSize::Dword
+            };
+            let kind = if byte & 8 == 0 {
+                ArithmeticKind::Inc
+            } else {
+                ArithmeticKind::Dec
+            };
+            let register = Register::from_encoding(byte & 7).expect("three-bit register");
+            Ok(Instruction {
+                length: after_opcode,
+                opcode,
+                prefixes,
+                operand_size: size,
+                address_size: OperandSize::Dword,
+                operation: Operation::Arithmetic {
+                    kind,
+                    dst: Operand::Register(RegisterView::low(register, size)),
+                    src: Operand::Immediate(1),
+                },
+            })
+        }
+        0x50..=0x5f if bare => {
+            let register = Register::from_encoding(byte & 7).expect("three-bit register");
+            let operation = if byte < 0x58 {
+                CompatOperation::PushRegister(register)
+            } else {
+                CompatOperation::PopRegister(register)
+            };
+            Ok(compat(operation, after_opcode))
+        }
+        0x60 | 0x61 if bare => {
+            let operation = if byte == 0x60 {
+                CompatOperation::Pushad
+            } else {
+                CompatOperation::Popad
+            };
+            Ok(compat(operation, after_opcode))
+        }
+        0x68 | 0x6a if bare => {
+            let mut fetch = own(&mut *view, rip, after_opcode, context);
+            let value = if byte == 0x68 {
+                fetch.immediate(OperandSize::Dword)? as u32
+            } else {
+                fetch.byte()? as i8 as i32 as u32
+            };
+            Ok(compat(CompatOperation::PushImmediate(value), fetch.length))
+        }
+        0x8f if prefixes.group1.is_none() && !prefixes.operand_override => {
+            let mut fetch = own(&mut *view, rip, after_opcode, context);
+            let modrm = fetch.byte()?;
+            if (modrm >> 3) & 7 != 0 {
+                return Err(unsupported(opcode, fetch.length));
+            }
+            let operation = match fetch.rm_operand(modrm, prefixes, OperandSize::Dword)? {
+                Operand::Memory(mut operand) => {
+                    operand.segment = segment;
+                    CompatOperation::PopMemory(operand)
+                }
+                Operand::Register(view) if prefixes.segment.is_none() => {
+                    CompatOperation::PopRegister(view.register())
+                }
+                _ => return Err(unsupported(opcode, fetch.length)),
+            };
+            Ok(compat(operation, fetch.length))
+        }
+        // MOV r/m, Sreg: the shared executor stores the visible selector. A register destination is
+        // 32 bits (zero-extended) or, with `66`, 16 bits; a memory destination is always 16 bits;
+        // Sreg 6 and 7 are #UD (SDM Vol. 2 "MOV").
+        0x8c => {
+            if prefixes.group1.is_some() {
+                return Err(unsupported(opcode, after_opcode));
+            }
+            let mut fetch = own(&mut *view, rip, after_opcode, context);
+            let modrm = fetch.byte()?;
+            let sreg = (modrm >> 3) & 7;
+            if sreg > 5 {
+                return Err(DecodeError::Invalid {
+                    opcode,
+                    length: fetch.length,
+                });
+            }
+            let size = if modrm >> 6 == 3 && !prefixes.operand_override {
+                OperandSize::Dword
+            } else {
+                OperandSize::Word
+            };
+            let dst = match fetch.rm_operand(modrm, prefixes, size)? {
+                Operand::Memory(mut operand) => {
+                    // A CS override would store through the code segment, which is not modeled.
+                    if segment == MemorySegment::Compat32Cs {
+                        return Err(unsupported(opcode, fetch.length));
+                    }
+                    operand.segment = segment;
+                    Operand::Memory(operand)
+                }
+                register if prefixes.segment.is_none() => register,
+                _ => return Err(unsupported(opcode, fetch.length)),
+            };
+            Ok(Instruction {
+                length: fetch.length,
+                opcode,
+                prefixes,
+                operand_size: size,
+                address_size: OperandSize::Dword,
+                operation: Operation::MovSregStore {
+                    dst,
+                    sreg,
+                    segment: None,
+                },
+            })
+        }
+        0x9c | 0x9d if bare => {
+            let operation = if byte == 0x9c {
+                CompatOperation::Pushfd
+            } else {
+                CompatOperation::Popfd
+            };
+            Ok(compat(operation, after_opcode))
+        }
+        0xc8 if bare => {
+            let mut fetch = own(&mut *view, rip, after_opcode, context);
+            let size = fetch.immediate(OperandSize::Word)? as u16;
+            // Only nesting level 0 is modeled.
+            if fetch.byte()? != 0 {
+                return Err(unsupported(opcode, fetch.length));
+            }
+            Ok(compat(CompatOperation::Enter { size }, fetch.length))
+        }
+        0xc9 if bare => Ok(compat(CompatOperation::Leave, after_opcode)),
+        // `F3 C3` is the REP RET spelling, which the processor executes as RET.
+        0xc2 | 0xc3
+            if prefixes.segment.is_none()
+                && !prefixes.operand_override
+                && prefixes
+                    .group1
+                    .is_none_or(|prefix| prefix == 0xf3 && byte == 0xc3) =>
+        {
+            let mut fetch = own(&mut *view, rip, after_opcode, context);
+            let adjust = if byte == 0xc2 {
+                fetch.immediate(OperandSize::Word)? as u16
+            } else {
+                0
+            };
+            Ok(compat(CompatOperation::Return { adjust }, fetch.length))
+        }
+        0xe8 | 0xe9 | 0xeb | 0x70..=0x7f | 0xe0..=0xe3
+            if prefixes.group1.is_none()
+                && !prefixes.operand_override
+                && prefixes.segment.is_none_or(|prefix| {
+                    // A CS/DS prefix on a conditional branch is a branch hint.
+                    matches!(prefix, 0x2e | 0x3e) && matches!(byte, 0x70..=0x7f)
+                }) =>
+        {
+            let mut fetch = own(&mut *view, rip, after_opcode, context);
+            let operation = match byte {
+                0xe8 | 0xe9 => {
+                    let displacement = fetch.immediate(OperandSize::Dword)? as u32 as i32;
+                    if byte == 0xe8 {
+                        CompatOperation::CallRelative(displacement)
+                    } else {
+                        CompatOperation::JumpRelative(displacement)
+                    }
+                }
+                _ => {
+                    let displacement = fetch.byte()? as i8;
+                    match byte {
+                        0xeb => CompatOperation::JumpRelative(i32::from(displacement)),
+                        0xe0 => CompatOperation::Loop {
+                            kind: LoopKind::Loopne,
+                            displacement,
+                        },
+                        0xe1 => CompatOperation::Loop {
+                            kind: LoopKind::Loope,
+                            displacement,
+                        },
+                        0xe2 => CompatOperation::Loop {
+                            kind: LoopKind::Loop,
+                            displacement,
+                        },
+                        0xe3 => CompatOperation::Jecxz { displacement },
+                        _ => CompatOperation::Branch {
+                            condition: ConditionCode::from_encoding(byte & 15)
+                                .expect("four-bit condition"),
+                            displacement: i32::from(displacement),
+                        },
+                    }
+                }
+            };
+            Ok(compat(operation, fetch.length))
+        }
+        0xea if bare => {
+            let mut fetch = own(&mut *view, rip, after_opcode, context);
+            let offset = fetch.immediate(OperandSize::Dword)? as u32;
+            let selector = fetch.immediate(OperandSize::Word)? as u16;
+            Ok(Instruction {
+                length: fetch.length,
+                opcode,
+                prefixes,
+                operand_size: OperandSize::Dword,
+                address_size: OperandSize::Dword,
+                operation: Operation::FarJump(FarJumpTarget::Direct { selector, offset }),
+            })
+        }
+        0xff if prefixes.group1.is_none() && !prefixes.operand_override => {
+            let mut fetch = own(&mut *view, rip, after_opcode, context);
+            let modrm = fetch.byte()?;
+            match (modrm >> 3) & 7 {
+                // INC/DEC and the far JMP are decoded by the shared decoder.
+                0 | 1 | 5 | 7 => {}
+                reg @ (2 | 4 | 6) => {
+                    // A CS override would read code as data (not modeled); the register form
+                    // takes no override but the `3E` of NOTRACK on CALL and JMP, which has no
+                    // effect here.
+                    let register_form = modrm >> 6 == 3;
+                    if (!register_form && prefixes.segment == Some(0x2e))
+                        || (register_form
+                            && prefixes
+                                .segment
+                                .is_some_and(|prefix| prefix != 0x3e || !matches!(reg, 2 | 4)))
+                    {
+                        return Err(unsupported(opcode, fetch.length));
+                    }
+                    let operand = match fetch.rm_operand(modrm, prefixes, OperandSize::Dword)? {
+                        Operand::Memory(mut operand) => {
+                            operand.segment = segment;
+                            Operand::Memory(operand)
+                        }
+                        register => register,
+                    };
+                    let operation = match (reg, operand) {
+                        (2, operand) => CompatOperation::CallIndirect(operand),
+                        (4, operand) => CompatOperation::JumpIndirect(operand),
+                        (_, Operand::Memory(operand)) => CompatOperation::PushMemory(operand),
+                        (_, Operand::Register(view)) => {
+                            CompatOperation::PushRegister(view.register())
+                        }
+                        _ => return Err(unsupported(opcode, fetch.length)),
+                    };
+                    return Ok(compat(operation, fetch.length));
+                }
+                // The far CALL.
+                _ => return Err(unsupported(opcode, fetch.length)),
+            }
+            delegate(&mut *view, rip, context, prefixes, &removed[..removed_len])
+        }
+        0xa4..=0xa7 | 0xaa..=0xaf => {
+            let size = if byte & 1 == 0 {
+                OperandSize::Byte
+            } else if prefixes.operand_override {
+                OperandSize::Word
+            } else {
+                OperandSize::Dword
+            };
+            let kind = match byte {
+                0xa4 | 0xa5 => StringKind::Movs,
+                0xa6 | 0xa7 => StringKind::Cmps,
+                0xaa | 0xab => StringKind::Stos,
+                0xac | 0xad => StringKind::Lods,
+                _ => StringKind::Scas,
+            };
+            let compares = matches!(kind, StringKind::Cmps | StringKind::Scas);
+            let rep = match (prefixes.group1, compares) {
+                (None, _) => RepKind::None,
+                (Some(0xf3), false) => RepKind::Rep,
+                (Some(0xf3), true) => RepKind::Repe,
+                (Some(0xf2), true) => RepKind::Repne,
+                _ => return Err(unsupported(opcode, after_opcode)),
+            };
+            // The ES destination cannot be overridden: a prefix is only meaningful on the source.
+            let source = match (prefixes.segment, kind) {
+                (None, _) => Segment::Ds,
+                (Some(prefix), StringKind::Movs | StringKind::Lods | StringKind::Cmps) => {
+                    match MemorySegment::compat32_override(prefix)
+                        .and_then(|segment| Segment::of_operand(segment, AddressBase::None))
+                    {
+                        Some(Segment::Cs) | None => {
+                            return Err(unsupported(opcode, after_opcode));
+                        }
+                        Some(segment) => segment,
+                    }
+                }
+                _ => return Err(unsupported(opcode, after_opcode)),
+            };
+            let operation = CompatOperation::String {
+                kind,
+                size,
+                rep,
+                source,
+            };
+            let mut instruction = compat(operation, after_opcode);
+            instruction.operand_size = size;
+            Ok(instruction)
+        }
+        0xd7 if prefixes.group1.is_none() && !prefixes.operand_override => {
+            let source = match prefixes.segment {
+                None => Segment::Ds,
+                Some(prefix) => match MemorySegment::compat32_override(prefix)
+                    .and_then(|segment| Segment::of_operand(segment, AddressBase::None))
+                {
+                    Some(Segment::Cs) | None => return Err(unsupported(opcode, after_opcode)),
+                    Some(segment) => segment,
+                },
+            };
+            Ok(compat(CompatOperation::Xlat { source }, after_opcode))
+        }
+        // The 32-bit forms that stay with the shared decoder after the checks below.
+        0x0f => {
+            let second = view.fetch(rip.wrapping_add(u64::from(after_opcode)), context)?;
+            let escape = Opcode {
+                map: OpcodeMap::Escape0f,
+                byte: second,
+            };
+            if matches!(second, 0x80..=0x8f) {
+                if prefixes.group1.is_some()
+                    || prefixes.operand_override
+                    || prefixes
+                        .segment
+                        .is_some_and(|prefix| !matches!(prefix, 0x2e | 0x3e))
+                {
+                    return Err(unsupported(escape, after_opcode + 1));
+                }
+                let mut fetch = own(&mut *view, rip, after_opcode, context);
+                fetch.length += 1;
+                let displacement = fetch.immediate(OperandSize::Dword)? as u32 as i32;
+                let mut instruction = compat(
+                    CompatOperation::Branch {
+                        condition: ConditionCode::from_encoding(second & 15)
+                            .expect("four-bit condition"),
+                        displacement,
+                    },
+                    fetch.length,
+                );
+                instruction.opcode = escape;
+                return Ok(instruction);
+            }
+            // XGETBV and RDTSCP are `0F 01 D0` and `0F 01 F9`; only the `0F 01` group needs its
+            // third byte to be refused or not.
+            if escape_unmodeled(second)
+                && (second != 0x01
+                    || !matches!(
+                        view.fetch(rip.wrapping_add(u64::from(after_opcode) + 1), context)?,
+                        0xd0 | 0xf9
+                    ))
+            {
+                return Err(unsupported(escape, after_opcode + 1));
+            }
+            delegate(&mut *view, rip, context, prefixes, &removed[..removed_len])
+        }
+        // The x87 environment images (FLDENV, FNSTENV, FRSTOR, FNSAVE) differ by mode.
+        0xd9 | 0xdd => {
+            let modrm = view.fetch(rip.wrapping_add(u64::from(after_opcode)), context)?;
+            if modrm >> 6 != 3 && matches!((modrm >> 3) & 7, 4 | 6) {
+                return Err(unsupported(opcode, after_opcode + 1));
+            }
+            delegate(&mut *view, rip, context, prefixes, &removed[..removed_len])
+        }
+        byte if primary_unmodeled(byte) => Err(unsupported(opcode, after_opcode)),
+        // The stack and branch opcodes above with a prefix they do not take.
+        0x50..=0x5f
+        | 0x60
+        | 0x61
+        | 0x68
+        | 0x6a
+        | 0x8f
+        | 0x9c
+        | 0x9d
+        | 0xc2
+        | 0xc3
+        | 0xc8
+        | 0xc9
+        | 0xe0..=0xe3
+        | 0xe8
+        | 0xe9
+        | 0xea
+        | 0xeb
+        | 0x70..=0x7f => Err(unsupported(opcode, after_opcode)),
+        _ => delegate(&mut *view, rip, context, prefixes, &removed[..removed_len]),
+    }
+}
+
+/// The shared decoder reads the instruction (with the segment-override byte removed from the
+/// stream); its operation takes the segment, and the forms that are 64-bit operations are refused.
+fn delegate(
+    view: &mut CodeView<'_>,
+    rip: u64,
+    context: AccessContext,
+    prefixes: Prefixes,
+    removed: &[u64],
+) -> Result<Instruction, DecodeError> {
+    view.skipped[..removed.len()].copy_from_slice(removed);
+    view.skipped_len = removed.len();
+    let removed = removed.len() as u8;
+    let decoded = crate::long_decode::decode_general(view, rip, context);
+    let Ok(mut instruction) = decoded else {
+        // An architectural fault or refusal of the form without the removed bytes is that of the
+        // instruction; the length of a refusal counts them again.
+        return decoded.map_err(|error| match error {
+            DecodeError::Unsupported { opcode, length } => DecodeError::Unsupported {
+                opcode,
+                length: length.saturating_add(removed),
+            },
+            DecodeError::Invalid { opcode, length } => DecodeError::Invalid {
+                opcode,
+                length: length.saturating_add(removed),
+            },
+            other => other,
+        });
+    };
+    if long64_only(&instruction.operation)
+        || instruction.prefixes.rex.is_some()
+        || instruction.prefixes.segment.is_some()
+    {
+        return Err(unsupported(instruction.opcode, instruction.length));
+    }
+    if let Some(prefix) = prefixes.segment {
+        let Some(segment) = MemorySegment::compat32_override(prefix) else {
+            return Err(unsupported(instruction.opcode, instruction.length));
+        };
+        // LEA computes an offset and the multi-byte NOP accesses nothing: the override is unused
+        // and unchecked. Otherwise a CS override reads code as data, which the model does not
+        // hold, and an operation whose memory operands the decoder cannot stamp keeps its refusal.
+        if !matches!(
+            instruction.operation,
+            Operation::Lea { .. } | Operation::NopModrm
+        ) && (segment == MemorySegment::Compat32Cs
+            || !instruction.operation.apply_segment(segment))
+        {
+            return Err(unsupported(instruction.opcode, instruction.length));
+        }
+        instruction.prefixes.segment = Some(prefix);
+    }
+    // The removed bytes are part of the instruction, which is at most 15 bytes long.
+    if instruction.length + removed > 15 {
+        return Err(general_protection().into());
+    }
+    instruction.length += removed;
+    instruction.address_size = OperandSize::Dword;
+    Ok(instruction)
+}
+
+/// The operations whose semantics are those of 64-bit mode (a 64-bit stack, RIP-relative or
+/// 64-bit transfers, RSI/RDI/RCX strings, 64-bit selector and system-call forms): none of them
+/// is a compatibility-mode operation.
+fn long64_only(operation: &Operation) -> bool {
+    matches!(
+        operation,
+        Operation::StackRegister { .. }
+            | Operation::PopFlags
+            | Operation::PushFlags
+            | Operation::Movs { .. }
+            | Operation::RepMovs { .. }
+            | Operation::Lods { .. }
+            | Operation::Stos { .. }
+            | Operation::Scas { .. }
+            | Operation::Cmps { .. }
+            | Operation::RepStos { .. }
+            | Operation::RepLods { .. }
+            | Operation::RepScas { .. }
+            | Operation::RepneScas { .. }
+            | Operation::RepneScasbAddr32
+            | Operation::RepneScasWdqAddr32 { .. }
+            | Operation::RepneCmpsbAddr32
+            | Operation::RepneCmpsWdqAddr32 { .. }
+            | Operation::RepCmps { .. }
+            | Operation::PushImmediate { .. }
+            | Operation::PushMemory { .. }
+            | Operation::PushFsMem { .. }
+            | Operation::PushGsMem { .. }
+            | Operation::PopMemory { .. }
+            | Operation::Loop { .. }
+            | Operation::Loope { .. }
+            | Operation::Loopne { .. }
+            | Operation::Jrcxz { .. }
+            | Operation::Branch { .. }
+            | Operation::Jump { .. }
+            | Operation::Call { .. }
+            | Operation::Return { .. }
+            | Operation::Leave
+            | Operation::FarReturn
+            | Operation::IretQ
+            | Operation::IndirectJump { .. }
+            | Operation::IndirectCall { .. }
+            | Operation::Syscall
+            | Operation::Sysret
+            | Operation::Sysenter
+            | Operation::Sysexit
+            | Operation::Swapgs
+            | Operation::MovToSreg { .. }
+            | Operation::MovSregStore { .. }
+            | Operation::StoreSystemSelector { .. }
+            | Operation::LoadFsSelector
+            | Operation::LoadGsSelector
+            | Operation::LoadFsSelectorReg { .. }
+            | Operation::LoadGsSelectorReg { .. }
+            | Operation::LoadSegmentSelectorReg { .. }
+            | Operation::LoadNullDsSelector
+            | Operation::LoadNullEsSelector
+            | Operation::LoadNullSsSelector
+    ) || operation.is_narrow_profile_form()
+}
+
+/// The part of a step that belongs to compatibility mode, run by the shared step after its
+/// privilege layer. `Ok(None)`: the shared step goes on with the instruction (a mode-independent
+/// operation of an admitted state). `Ok(Some(_))`: the outcome of the step; an inadmissible state,
+/// a segment the model does not hold and a form it does not model are `Unsupported` with nothing
+/// changed. `allow_compat_target` is whether the caller continues in compatibility mode after a
+/// far JMP (the `iretq_compatibility32` opt-in of the set).
+pub(crate) fn pre_step(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    instruction: &Instruction,
+    efer: Option<u64>,
+    allow_compat_target: bool,
+    rflags_defined: &mut u64,
+) -> Result<Option<StepOutcome>, MemoryError> {
+    let unsupported = StepOutcome::Unsupported {
+        opcode: instruction.opcode.byte,
+    };
+    let efer = efer.unwrap_or(0);
+    if !admitted(state, efer, context) {
+        return Ok(Some(unsupported));
+    }
+    // The model has no data segment the instruction's own memory accesses cannot use: the
+    // operands that carry a segment are checked as they are accessed.
+    if !segments_held(state, segments_needed(instruction)) {
+        return Ok(Some(unsupported));
+    }
+    // EIP is 32 bits wide: the end of an instruction at the top of the 4 GiB code segment leaves
+    // EIP at 0.
+    let next_rip = u64::from((state.rip as u32).wrapping_add(u32::from(instruction.length)));
+    let outcome = match instruction.operation {
+        Operation::Compat32(operation) => {
+            let outcome = report(execute(
+                state,
+                memory,
+                context,
+                operation,
+                next_rip,
+                rflags_defined,
+            ));
+            if matches!(outcome, Ok(StepOutcome::Advanced | StepOutcome::Branched)) {
+                *rflags_defined = operation.flag_effects().apply(*rflags_defined);
+            }
+            outcome
+        }
+        Operation::FarJump(target) => far_jump_step(
+            state,
+            memory,
+            context,
+            target,
+            instruction.opcode.byte,
+            Some(efer),
+            allow_compat_target,
+            next_rip,
+        ),
+        _ => return Ok(None),
+    };
+    outcome.map(Some)
+}
+
+/// A far JMP (`FarJump`) of the step, in either mode: an architectural fault or a model refusal is
+/// an outcome, a committed jump is `Branched` (the caller stops the run so that the machine
+/// re-evaluates the instruction mode of the new code segment).
+pub(crate) fn far_jump_step(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    target: FarJumpTarget,
+    opcode: u8,
+    efer: Option<u64>,
+    allow_compat_target: bool,
+    next_rip: u64,
+) -> Result<StepOutcome, MemoryError> {
+    let unsupported = StepOutcome::Unsupported { opcode };
+    if context.privilege != PrivilegeLevel::Ring3
+        || efer.unwrap_or(0) & EFER_LMA == 0
+        || state.cs_selector.is_none_or(|selector| selector & 3 != 3)
+    {
+        return Ok(unsupported);
+    }
+    let outcome = report(far_jump(
+        state,
+        memory,
+        context,
+        target,
+        allow_compat_target,
+        next_rip,
+    ))?;
+    Ok(match outcome {
+        StepOutcome::Advanced => unsupported,
+        other => other,
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::state::CodeSegmentDescriptorCache;
+/// An architectural fault is an outcome of the step; a model error is an error.
+fn report(result: Result<StepOutcome, MemoryError>) -> Result<StepOutcome, MemoryError> {
+    match result {
+        Err(MemoryError::Architectural(fault)) => Ok(StepOutcome::Fault(fault)),
+        other => other,
+    }
+}
 
-    struct Memory {
-        base: u64,
-        bytes: Vec<u8>,
-        fetches: Vec<(u64, AccessContext)>,
-    }
-    impl GuestMemory for Memory {
-        fn fetch(&mut self, addr: u64, context: AccessContext) -> Result<u8, MemoryError> {
-            self.fetches.push((addr, context));
-            self.bytes
-                .get(addr.wrapping_sub(self.base) as usize)
-                .copied()
-                .ok_or(MemoryError::Architectural(ArchitecturalFault {
-                    vector: 14,
-                    error_code: Some(0x14),
-                    linear_address: Some(addr),
-                }))
-        }
-        fn read(&mut self, _: u64, _: AccessContext, _: &mut [u8]) -> Result<(), MemoryError> {
-            unreachable!()
-        }
-        fn write(&mut self, _: u64, _: AccessContext, _: &[u8]) -> Result<(), MemoryError> {
-            unreachable!()
-        }
-        fn mfence(&mut self, _: AccessContext) -> Result<(), MemoryError> {
-            unreachable!()
-        }
-    }
-    fn state(base: u64, limit: u32, rip: u64) -> LongModeState {
-        let mut state = LongModeState::default();
-        state.cs_selector = Some(0x23);
-        state.cs_cache = Some(CodeSegmentDescriptorCache {
-            base,
-            limit,
-            access: 0xfb,
-            flags: 0xc,
-        });
-        state.rip = rip;
-        state
-    }
-    fn context() -> AccessContext {
-        AccessContext {
-            mode: InstructionMode::Compatibility32,
-            privilege: PrivilegeLevel::Ring3,
-            origin: AccessOrigin::Explicit,
-        }
-    }
+fn reg(state: &LongModeState, register: Register) -> u32 {
+    state.gpr[register as usize] as u32
+}
 
-    struct BlockMemory {
-        bytes: Vec<u8>,
-        fail_read: bool,
-        fail_write: bool,
-        fail_store_only: bool,
-        reads: Vec<u64>,
-        atomic_calls: Vec<(u64, AccessContext)>,
-        atomic_value: u32,
+/// A 32-bit register write: the upper half of the 64-bit register becomes zero.
+fn set_reg(state: &mut LongModeState, register: Register, value: u32) {
+    state.gpr[register as usize] = u64::from(value);
+}
+
+fn read_dword(
+    state: &LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    linear: u64,
+) -> Result<u32, MemoryError> {
+    alignment_check(state, context, linear, 4)?;
+    Ok(memory.read_integer(linear, context, OperandSize::Dword)? as u32)
+}
+
+fn write_dword(
+    state: &LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    linear: u64,
+    value: u32,
+) -> Result<(), MemoryError> {
+    alignment_check(state, context, linear, 4)?;
+    memory.write_integer(linear, context, OperandSize::Dword, u64::from(value))
+}
+
+/// The new ESP of a push of `length` bytes (modulo 2^32) and the linear address of the pushed
+/// bytes; a push outside the stack segment limit is #SS(0).
+fn push_slot(state: &LongModeState, esp: u32, length: u32) -> Result<(u32, u64), MemoryError> {
+    let new = esp.wrapping_sub(length);
+    Ok((
+        new,
+        operand_range(state, Segment::Ss, new, length as usize)?,
+    ))
+}
+
+/// The target of a relative transfer: `tempEIP := EIP + SignExtend(rel)` in 32 bits (SDM Vol. 2,
+/// JMP, CALL, Jcc, LOOP), so a target past either end of the 4 GiB space wraps. The flat code
+/// segment has the limit 0xFFFFFFFF, so every 32-bit target passes the limit check.
+fn relative_target(next: u64, displacement: i64) -> u64 {
+    u64::from((next as u32).wrapping_add(displacement as u32))
+}
+
+fn jump(state: &mut LongModeState, target: u64) -> Result<StepOutcome, MemoryError> {
+    state.rip = target;
+    Ok(StepOutcome::Branched)
+}
+
+/// The next instruction follows at `next` (a 32-bit EIP, wrapped by `pre_step`).
+fn advance(state: &mut LongModeState, next: u64) -> Result<StepOutcome, MemoryError> {
+    state.rip = next;
+    Ok(StepOutcome::Advanced)
+}
+
+/// The 32-bit value of a source operand (a register, or four bytes of memory).
+fn operand_dword(
+    state: &LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    operand: Operand,
+    next: u64,
+) -> Result<u32, MemoryError> {
+    match operand {
+        Operand::Register(view) => Ok(reg(state, view.register())),
+        Operand::Memory(operand) => {
+            let linear = operand.access_range_address_48(state, next, 4)?;
+            read_dword(state, memory, context, linear)
+        }
+        Operand::Immediate(value) => Ok(value as u32),
     }
-    impl GuestMemory for BlockMemory {
-        fn fetch(&mut self, addr: u64, _: AccessContext) -> Result<u8, MemoryError> {
-            self.bytes
-                .get(addr as usize)
-                .copied()
-                .ok_or_else(|| pf(addr, 0x14))
+}
+
+fn push_dword(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    value: u32,
+) -> Result<(), MemoryError> {
+    let (esp, linear) = push_slot(state, reg(state, Register::Rsp), 4)?;
+    write_dword(state, memory, context, linear, value)?;
+    set_reg(state, Register::Rsp, esp);
+    Ok(())
+}
+
+fn execute(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    operation: CompatOperation,
+    next: u64,
+    rflags_defined: &mut u64,
+) -> Result<StepOutcome, MemoryError> {
+    let esp = reg(state, Register::Rsp);
+    match operation {
+        CompatOperation::PushRegister(register) => {
+            // PUSH ESP pushes the value ESP had before the push.
+            let value = reg(state, register);
+            push_dword(state, memory, context, value)?;
+            advance(state, next)
         }
-        fn read(&mut self, addr: u64, _: AccessContext, out: &mut [u8]) -> Result<(), MemoryError> {
-            self.reads.push(addr);
-            if self.fail_read {
-                return Err(pf(addr, 4));
+        CompatOperation::PushImmediate(value) => {
+            push_dword(state, memory, context, value)?;
+            advance(state, next)
+        }
+        CompatOperation::PushMemory(source) => {
+            let value = operand_dword(state, memory, context, Operand::Memory(source), next)?;
+            push_dword(state, memory, context, value)?;
+            advance(state, next)
+        }
+        CompatOperation::PopRegister(register) => {
+            let linear = operand_range(state, Segment::Ss, esp, 4)?;
+            let value = read_dword(state, memory, context, linear)?;
+            // POP ESP leaves the popped value in ESP.
+            set_reg(state, Register::Rsp, esp.wrapping_add(4));
+            set_reg(state, register, value);
+            advance(state, next)
+        }
+        CompatOperation::PopMemory(destination) => {
+            let linear = operand_range(state, Segment::Ss, esp, 4)?;
+            let value = read_dword(state, memory, context, linear)?;
+            // An ESP-relative destination is addressed with the ESP after the pop (SDM, POP).
+            set_reg(state, Register::Rsp, esp.wrapping_add(4));
+            let written = destination
+                .access_range_address_48(state, next, 4)
+                .and_then(|linear| write_dword(state, memory, context, linear, value));
+            if let Err(error) = written {
+                set_reg(state, Register::Rsp, esp);
+                return Err(error);
             }
-            out.copy_from_slice(&self.bytes[addr as usize..addr as usize + out.len()]);
-            Ok(())
+            advance(state, next)
         }
-        fn write(&mut self, addr: u64, _: AccessContext, value: &[u8]) -> Result<(), MemoryError> {
-            if self.fail_write || self.fail_store_only {
-                return Err(pf(addr, 6));
+        CompatOperation::Pushfd => {
+            // The image has VM and RF clear (SDM Vol. 2B, PUSHF).
+            let image = (state.rflags & 0x00fc_ffff) as u32;
+            push_dword(state, memory, context, image)?;
+            advance(state, next)
+        }
+        CompatOperation::Popfd => {
+            // A set TF (now or in the image) is not modeled (no single-step trap).
+            if state.rflags & TF != 0 {
+                return Ok(StepOutcome::Unsupported { opcode: 0x9d });
             }
-            self.bytes[addr as usize..addr as usize + value.len()].copy_from_slice(value);
-            Ok(())
-        }
-        fn mfence(&mut self, _: AccessContext) -> Result<(), MemoryError> {
-            unreachable!()
-        }
-        fn read_integer_for_write(
-            &mut self,
-            addr: u64,
-            context: AccessContext,
-            size: OperandSize,
-        ) -> Result<u64, MemoryError> {
-            if self.fail_write {
-                return Err(pf(addr, 6));
+            let linear = operand_range(state, Segment::Ss, esp, 4)?;
+            let image = u64::from(read_dword(state, memory, context, linear)?);
+            if image & TF != 0 {
+                return Ok(StepOutcome::Unsupported { opcode: 0x9d });
             }
-            self.read_integer(addr, context, size)
+            // CPL3 (SDM Vol. 2B, POPF): the status flags, DF, NT, AC and ID load from the image;
+            // IF only when IOPL = 3; IOPL, VIP, VIF and VM never; RF is cleared.
+            let iopl = (state.rflags >> 12) & 3;
+            let loaded = crate::POPFQ_INTEGER_FLAGS | NT | AC | ID | if iopl == 3 { IF } else { 0 };
+            state.rflags = ((state.rflags & !loaded) | (image & loaded)) & !RF;
+            set_reg(state, Register::Rsp, esp.wrapping_add(4));
+            advance(state, next)
         }
-        fn atomic_rmw_integer(
-            &mut self,
-            addr: u64,
-            context: AccessContext,
-            size: OperandSize,
-            update: &mut dyn FnMut(u64) -> u64,
-        ) -> Result<u64, MemoryError> {
-            assert_eq!(size, OperandSize::Dword);
-            self.atomic_calls.push((addr, context));
-            if self.fail_write {
-                return Err(pf(addr, 6));
+        CompatOperation::Leave => {
+            let ebp = reg(state, Register::Rbp);
+            let linear = operand_range(state, Segment::Ss, ebp, 4)?;
+            let value = read_dword(state, memory, context, linear)?;
+            set_reg(state, Register::Rsp, ebp.wrapping_add(4));
+            set_reg(state, Register::Rbp, value);
+            advance(state, next)
+        }
+        CompatOperation::Enter { size } => {
+            let ebp = reg(state, Register::Rbp);
+            let (frame, linear) = push_slot(state, esp, 4)?;
+            write_dword(state, memory, context, linear, ebp)?;
+            // ESP - size must stay inside the stack segment.
+            let new_esp = frame.wrapping_sub(u32::from(size));
+            operand_start(state, Segment::Ss, new_esp).map_err(MemoryError::Architectural)?;
+            set_reg(state, Register::Rbp, frame);
+            set_reg(state, Register::Rsp, new_esp);
+            advance(state, next)
+        }
+        CompatOperation::Pushad => {
+            let (new_esp, linear) = push_slot(state, esp, 32)?;
+            let order = [
+                Register::Rax,
+                Register::Rcx,
+                Register::Rdx,
+                Register::Rbx,
+                Register::Rsp,
+                Register::Rbp,
+                Register::Rsi,
+                Register::Rdi,
+            ];
+            for (index, register) in order.into_iter().enumerate() {
+                // EAX is pushed first, at the highest address; ESP is its value before PUSHAD.
+                let address = linear + 28 - 4 * index as u64;
+                write_dword(state, memory, context, address, reg(state, register))?;
             }
-            let old = self.atomic_value;
-            self.atomic_value = update(u64::from(old)) as u32;
-            Ok(u64::from(old))
+            set_reg(state, Register::Rsp, new_esp);
+            advance(state, next)
         }
-    }
-    fn pf(addr: u64, code: u32) -> MemoryError {
-        MemoryError::Architectural(ArchitecturalFault {
-            vector: 14,
-            error_code: Some(code),
-            linear_address: Some(addr),
-        })
-    }
-    fn block_fixture() -> (LongModeState, BlockMemory) {
-        let mut cpu = state(0, 0xffff, 0x100);
-        cpu.ss_selector = Some(0x2b);
-        cpu.ss_cache = Some(crate::state::DataSegmentDescriptorCache {
-            base: 0x2000,
-            limit: 0xffff,
-            access: 0xf3,
-            flags: 0xc,
-        });
-        cpu.ds_selector = 0x2b;
-        cpu.ds_cache = Some(crate::state::DataSegmentDescriptorCache {
-            base: 0x5000,
-            limit: 0xffff,
-            access: 0xf3,
-            flags: 0xc,
-        });
-        cpu.gpr[4] = 0x1000;
-        cpu.gpr[5] = 0x8888;
-        cpu.gpr[6] = 0x12345678;
-        let mut memory = BlockMemory {
-            bytes: vec![0; 0x8000],
-            fail_read: false,
-            fail_write: false,
-            fail_store_only: false,
-            reads: vec![],
-            atomic_calls: vec![],
-            atomic_value: 0,
-        };
-        // E8's final displacement byte is synthetic: the observed snapshot ends before it.
-        memory.bytes[0x100..0x111].copy_from_slice(&[
-            0x8b, 0xff, 0x55, 0x8b, 0xec, 0x8b, 0x55, 0x0c, 0x8b, 0x4d, 0x08, 0x56, 0xe8, 0x24, 0,
-            0, 0,
-        ]);
-        memory.bytes[0x3004..0x3008].copy_from_slice(&0x11223344u32.to_le_bytes());
-        memory.bytes[0x3008..0x300c].copy_from_slice(&0x55667788u32.to_le_bytes());
-        (cpu, memory)
-    }
-    #[test]
-    fn observed_prologue_and_synthetic_call_use_ss_and_commit_stack() {
-        let (mut cpu, mut memory) = block_fixture();
-        for _ in 0..7 {
-            assert_eq!(
-                step(&mut cpu, &mut memory, EFER_LMA, context()),
-                Ok(Step::Retired)
+        CompatOperation::Popad => {
+            let linear = operand_range(state, Segment::Ss, esp, 32)?;
+            let mut values = [0u32; 8];
+            for (index, value) in values.iter_mut().enumerate() {
+                *value = read_dword(state, memory, context, linear + 4 * index as u64)?;
+            }
+            // EDI, ESI, EBP, (ESP skipped), EBX, EDX, ECX, EAX.
+            for (index, register) in [
+                Register::Rdi,
+                Register::Rsi,
+                Register::Rbp,
+                Register::Rsp,
+                Register::Rbx,
+                Register::Rdx,
+                Register::Rcx,
+                Register::Rax,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if register != Register::Rsp {
+                    set_reg(state, register, values[index]);
+                }
+            }
+            set_reg(state, Register::Rsp, esp.wrapping_add(32));
+            advance(state, next)
+        }
+        CompatOperation::CallRelative(displacement) => {
+            let target = relative_target(next, i64::from(displacement));
+            push_dword(state, memory, context, next as u32)?;
+            state.rip = target;
+            Ok(StepOutcome::Branched)
+        }
+        CompatOperation::JumpRelative(displacement) => {
+            jump(state, relative_target(next, i64::from(displacement)))
+        }
+        CompatOperation::Branch {
+            condition,
+            displacement,
+        } => {
+            if condition.evaluate(state.rflags) {
+                jump(state, relative_target(next, i64::from(displacement)))
+            } else {
+                advance(state, next)
+            }
+        }
+        CompatOperation::CallIndirect(operand) => {
+            let target = u64::from(operand_dword(state, memory, context, operand, next)?);
+            push_dword(state, memory, context, next as u32)?;
+            state.rip = target;
+            Ok(StepOutcome::Branched)
+        }
+        CompatOperation::JumpIndirect(operand) => {
+            let target = operand_dword(state, memory, context, operand, next)?;
+            jump(state, u64::from(target))
+        }
+        CompatOperation::Return { adjust } => {
+            let linear = operand_range(state, Segment::Ss, esp, 4)?;
+            let target = read_dword(state, memory, context, linear)?;
+            set_reg(
+                state,
+                Register::Rsp,
+                esp.wrapping_add(4).wrapping_add(u32::from(adjust)),
             );
+            state.rip = u64::from(target);
+            Ok(StepOutcome::Branched)
         }
-        assert_eq!(cpu.gpr[5] as u32, 0xffc);
-        assert_eq!(cpu.gpr[2] as u32, 0x55667788);
-        assert_eq!(cpu.gpr[1] as u32, 0x11223344);
-        assert_eq!(memory.reads, [0x3008, 0x3004]);
-        assert_eq!(cpu.gpr[4] as u32, 0xff4);
-        assert_eq!(
-            &memory.bytes[0x2ff4..0x3000],
-            &[0x11, 1, 0, 0, 0x78, 0x56, 0x34, 0x12, 0x88, 0x88, 0, 0]
-        );
-        assert_eq!(cpu.rip, 0x135);
+        CompatOperation::Loop { kind, displacement } => {
+            let ecx = reg(state, Register::Rcx).wrapping_sub(1);
+            let zero = state.rflags & crate::ZF != 0;
+            let taken = ecx != 0
+                && match kind {
+                    LoopKind::Loop => true,
+                    LoopKind::Loope => zero,
+                    LoopKind::Loopne => !zero,
+                };
+            let target = relative_target(next, i64::from(displacement));
+            set_reg(state, Register::Rcx, ecx);
+            if taken {
+                jump(state, target)
+            } else {
+                advance(state, next)
+            }
+        }
+        CompatOperation::Jecxz { displacement } => {
+            if reg(state, Register::Rcx) == 0 {
+                jump(state, relative_target(next, i64::from(displacement)))
+            } else {
+                advance(state, next)
+            }
+        }
+        CompatOperation::Xlat { source } => {
+            let offset = reg(state, Register::Rbx).wrapping_add(reg(state, Register::Rax) & 0xff);
+            let linear = operand_range(state, source, offset, 1)?;
+            let value = memory.read_integer(linear, context, OperandSize::Byte)?;
+            state.gpr[Register::Rax as usize] =
+                (state.gpr[Register::Rax as usize] & !0xff) | (value & 0xff);
+            advance(state, next)
+        }
+        CompatOperation::String {
+            kind,
+            size,
+            rep,
+            source,
+        } => string(
+            state,
+            memory,
+            context,
+            kind,
+            size,
+            rep,
+            source,
+            next,
+            rflags_defined,
+        ),
     }
+}
 
-    #[test]
-    fn observed_xor_sub_inc_locked_xadd_sequence_and_faults() {
-        let (mut cpu, mut memory) = block_fixture();
-        let code = [
-            0x33, 0xc0, 0x83, 0xec, 0x0c, 0x40, 0xf0, 0x0f, 0xc1, 0x05, 0x7c, 0x9d, 0x66, 0x77,
-            0x40,
-        ];
-        memory.bytes[0x100..0x100 + code.len()].copy_from_slice(&code);
-        cpu.ds_cache.as_mut().unwrap().base = 0;
-        cpu.ds_cache.as_mut().unwrap().limit = u32::MAX;
-        cpu.gpr[0] = 0xaaaa_bbbb_ffff_ffff;
-        cpu.gpr[4] = 0xcccc_dddd_0000_1000;
-        cpu.rflags |= crate::AF;
-        memory.atomic_value = 0xffff_ffff;
-        let (_, xor_flags) = step_with_effects(&mut cpu, &mut memory, EFER_LMA, context()).unwrap();
-        assert_eq!(cpu.gpr[0], 0xaaaa_bbbb_0000_0000);
-        assert_eq!(xor_flags.undefined, crate::AF);
-        assert_eq!(xor_flags.defined, crate::ARITHMETIC_FLAGS & !crate::AF);
-        let (_, sub_flags) = step_with_effects(&mut cpu, &mut memory, EFER_LMA, context()).unwrap();
-        assert_eq!(cpu.gpr[4], 0xcccc_dddd_0000_0ff4);
-        assert_eq!(sub_flags.defined, crate::ARITHMETIC_FLAGS);
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Ok(Step::Retired)
-        );
-        let before = cpu.clone();
-        memory.fail_write = true;
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Err(pf(0x7766_9d7c, 6))
-        );
-        assert_eq!(cpu, before);
-        assert_eq!(memory.atomic_value, u32::MAX);
-        memory.fail_write = false;
-        let (_, xadd_flags) =
-            step_with_effects(&mut cpu, &mut memory, EFER_LMA, context()).unwrap();
-        assert_eq!(xadd_flags.defined, crate::ARITHMETIC_FLAGS);
-        assert_eq!(memory.atomic_value, 0);
-        assert_eq!(cpu.gpr[0], 0xaaaa_bbbb_ffff_ffff);
-        assert_ne!(cpu.rflags & crate::CF, 0);
-        assert_ne!(cpu.rflags & crate::ZF, 0);
-        assert_eq!(
-            memory.atomic_calls,
-            [(0x7766_9d7c, context()), (0x7766_9d7c, context())]
-        );
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Ok(Step::Retired)
-        );
-        assert_eq!(cpu.gpr[0], 0xaaaa_bbbb_0000_0000);
-        assert_eq!(cpu.rip, 0x10f);
+/// One string instruction, or up to `REP_ITERATION_WORK_LIMIT` iterations of its repeated form.
+/// ESI, EDI and ECX are committed after every iteration, so a fault (or the work limit) leaves
+/// the instruction restartable at the same EIP.
+fn string(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    kind: StringKind,
+    size: OperandSize,
+    rep: RepKind,
+    source: Segment,
+    next: u64,
+    rflags_defined: &mut u64,
+) -> Result<StepOutcome, MemoryError> {
+    let width = size.bytes();
+    let step = if state.rflags & DF == 0 {
+        width as u32
+    } else {
+        (width as u32).wrapping_neg()
+    };
+    let repeated = rep != RepKind::None;
+    if repeated && reg(state, Register::Rcx) == 0 {
+        return advance(state, next);
     }
-
-    #[test]
-    fn locked_xadd_checks_segments_and_alignment_before_atomic_call() {
-        let (mut cpu, mut memory) = block_fixture();
-        memory.bytes[0x100..0x105].copy_from_slice(&[0xf0, 0x0f, 0xc1, 0x45, 0]);
-        cpu.gpr[5] = 0xfff;
-        cpu.ss_cache.as_mut().unwrap().limit = 0x1000;
-        let before = cpu.clone();
-        assert_eq!(step(&mut cpu, &mut memory, EFER_LMA, context()), Err(ss()));
-        assert_eq!(cpu, before);
-        assert!(memory.atomic_calls.is_empty());
-        memory.bytes[0x100..0x108].copy_from_slice(&[0xf0, 0x0f, 0xc1, 0x05, 0x01, 0x02, 0, 0]);
-        cpu.ds_cache.as_mut().unwrap().limit = 0x202;
-        let before = cpu.clone();
-        assert_eq!(step(&mut cpu, &mut memory, EFER_LMA, context()), Err(gp()));
-        assert_eq!(cpu, before);
-        assert!(memory.atomic_calls.is_empty());
-        cpu.ds_cache.as_mut().unwrap().limit = u32::MAX;
-        cpu.cr0 = Some(1 << 18);
-        cpu.rflags |= 1 << 18;
-        let before = cpu.clone();
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Err(MemoryError::Architectural(ArchitecturalFault {
-                vector: 17,
-                error_code: Some(0),
-                linear_address: None
-            }))
-        );
-        assert_eq!(cpu, before);
-        assert!(memory.atomic_calls.is_empty());
-    }
-
-    #[test]
-    fn indirect_call_jump_return_leave_and_byte_test_are_restartable() {
-        let (mut cpu, mut memory) = block_fixture();
-        cpu.gpr[2] = 0xeeee_ffff_0000_0200;
-        cpu.gpr[4] = 0xaaaa_bbbb_0000_1000;
-        memory.bytes[0x100..0x102].copy_from_slice(&[0xff, 0xd2]);
-        memory.bytes[0x200..0x203].copy_from_slice(&[0xc2, 8, 0]);
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Ok(Step::Retired)
-        );
-        assert_eq!(cpu.rip, 0x200);
-        assert_eq!(cpu.gpr[4], 0xaaaa_bbbb_0000_0ffc);
-        assert_eq!(&memory.bytes[0x2ffc..0x3000], &0x102u32.to_le_bytes());
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Ok(Step::Retired)
-        );
-        assert_eq!(cpu.rip, 0x102);
-        assert_eq!(cpu.gpr[4], 0xaaaa_bbbb_0000_1008);
-
-        // CALL ESP captures the original ESP before the stack write.
-        memory.bytes[0x100..0x102].copy_from_slice(&[0xff, 0xd4]);
-        cpu.rip = 0x100;
-        cpu.gpr[4] = 0xaaaa_bbbb_0000_0400;
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Ok(Step::Retired)
-        );
-        assert_eq!(cpu.rip, 0x400);
-        assert_eq!(cpu.gpr[4], 0xaaaa_bbbb_0000_03fc);
-
-        memory.bytes[0x100..0x106].copy_from_slice(&[0xff, 0x25, 0, 2, 0, 0]);
-        memory.bytes[0x5200..0x5204].copy_from_slice(&0x345u32.to_le_bytes());
-        cpu.rip = 0x100;
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Ok(Step::Retired)
-        );
-        assert_eq!(cpu.rip, 0x345);
-
-        // TEST AH,AL exercises the legacy high-byte register encoding.
-        memory.bytes[0x100..0x102].copy_from_slice(&[0x84, 0xe0]);
-        cpu.rip = 0x100;
-        cpu.gpr[0] = 0x1122_3344_0000_0101;
-        let (_, effects) = step_with_effects(&mut cpu, &mut memory, EFER_LMA, context()).unwrap();
-        assert_eq!(effects.undefined, crate::AF);
-        assert_eq!(cpu.rflags & crate::ZF, 0);
-        assert_eq!(cpu.gpr[0], 0x1122_3344_0000_0101);
-
-        memory.bytes[0x100] = 0xc9;
-        cpu.rip = 0x100;
-        cpu.gpr[5] = 0xcccc_dddd_0000_0800;
-        memory.bytes[0x2800..0x2804].copy_from_slice(&0x12345678u32.to_le_bytes());
-        let before = cpu.clone();
-        memory.fail_read = true;
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Err(pf(0x2800, 4))
-        );
-        assert_eq!(cpu, before);
-        memory.fail_read = false;
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Ok(Step::Retired)
-        );
-        assert_eq!(cpu.gpr[4], 0xaaaa_bbbb_0000_0804);
-        assert_eq!(cpu.gpr[5], 0xcccc_dddd_1234_5678);
-    }
-
-    #[test]
-    fn near_transfer_faults_leave_cpu_and_stack_unchanged() {
-        let (mut cpu, mut memory) = block_fixture();
-        memory.bytes[0x100..0x102].copy_from_slice(&[0xff, 0xd2]);
-        cpu.gpr[2] = 0x1_0000;
-        cpu.cs_cache.as_mut().unwrap().limit = 0x1000;
-        cpu.ss_cache.as_mut().unwrap().limit = 0; // Target #GP precedes the stack #SS.
-        let before = cpu.clone();
-        let bytes = memory.bytes.clone();
-        assert_eq!(step(&mut cpu, &mut memory, EFER_LMA, context()), Err(gp()));
-        assert_eq!(cpu, before);
-        assert_eq!(memory.bytes, bytes);
-        cpu.gpr[2] = 0x200;
-        let before = cpu.clone();
-        assert_eq!(step(&mut cpu, &mut memory, EFER_LMA, context()), Err(ss()));
-        assert_eq!(cpu, before);
-        assert_eq!(memory.bytes, bytes);
-        memory.bytes[0x100] = 0xc3;
-        cpu.ss_cache.as_mut().unwrap().limit = u32::MAX;
-        memory.bytes[0x3000..0x3004].copy_from_slice(&0x1001u32.to_le_bytes());
-        let before = cpu.clone();
-        assert_eq!(step(&mut cpu, &mut memory, EFER_LMA, context()), Err(gp()));
-        assert_eq!(cpu, before);
-        memory.fail_read = true;
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Err(pf(0x3000, 4))
-        );
-        assert_eq!(cpu, before);
-    }
-
-    #[test]
-    fn observed_or_mov_short_jump_and_fs_moffs() {
-        let (mut cpu, mut memory) = block_fixture();
-        let code = [
-            0x83, 0x4d, 0xf8, 0xff, 0xc7, 0x45, 0xf4, 0x78, 0x56, 0x34, 0x12, 0xeb, 0x02, 0x0f,
-            0x0f, 0x64, 0xa1, 0x30, 0, 0, 0,
-        ];
-        memory.bytes[0x100..0x100 + code.len()].copy_from_slice(&code);
-        cpu.gpr[5] = 0x1000;
-        cpu.gpr[0] = 0xaaaa_bbbb_1234_5678;
-        cpu.fs_selector = 0x53;
-        cpu.fs_base = 0x1234_0000_6000;
-        cpu.fs_cache = Some(crate::state::FsDescriptorCache {
-            limit: 0x33,
-            access: 0xf3,
-            flags: 0xc,
-        });
-        memory.bytes[0x6030..0x6034].copy_from_slice(&0xdead_beefu32.to_le_bytes());
-        let (_, effect) = step_with_effects(&mut cpu, &mut memory, EFER_LMA, context()).unwrap();
-        assert_eq!(effect.undefined, crate::AF);
-        assert_eq!(effect.defined, crate::ARITHMETIC_FLAGS & !crate::AF);
-        assert_eq!(&memory.bytes[0x2ff8..0x2ffc], &u32::MAX.to_le_bytes());
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Ok(Step::Retired)
-        );
-        assert_eq!(&memory.bytes[0x2ff4..0x2ff8], &0x12345678u32.to_le_bytes());
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Ok(Step::Retired)
-        );
-        assert_eq!(cpu.rip, 0x10f);
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Ok(Step::Retired)
-        );
-        assert_eq!(cpu.gpr[0], 0xaaaa_bbbb_dead_beef);
-    }
-
-    #[test]
-    fn or_and_mov_fetch_before_data_and_roll_back_on_write_fault() {
-        let (mut cpu, mut memory) = block_fixture();
-        cpu.gpr[5] = 0x1000;
-        memory.bytes[0x100..0x10b].copy_from_slice(&[
-            0x83, 0x4d, 0xf8, 0xff, 0xc7, 0x45, 0xf4, 0x78, 0x56, 0x34, 0x12,
-        ]);
-        let before = cpu.clone();
-        let bytes = memory.bytes.clone();
-        memory.fail_write = true;
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Err(pf(0x2ff8, 6))
-        );
-        assert_eq!(cpu, before);
-        assert_eq!(memory.bytes, bytes);
-        memory.fail_write = false;
-        memory.fail_store_only = true;
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Err(pf(0x2ff8, 6))
-        );
-        assert_eq!(memory.reads, [0x2ff8]);
-        assert_eq!(cpu, before);
-        assert_eq!(memory.bytes, bytes);
-        memory.reads.clear();
-        memory.fail_store_only = false;
-        cpu.rip = 0x104;
-        cpu.cs_cache.as_mut().unwrap().limit = 0x109;
-        let before = cpu.clone();
-        assert_eq!(step(&mut cpu, &mut memory, EFER_LMA, context()), Err(gp()));
-        assert_eq!(cpu, before);
-        assert_eq!(memory.bytes, bytes);
-        assert!(memory.reads.is_empty());
-        cpu.cs_cache.as_mut().unwrap().limit = 0x10a;
-        memory.fail_write = true;
-        let before = cpu.clone();
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Err(pf(0x2ff4, 6))
-        );
-        assert_eq!(cpu, before);
-        assert_eq!(memory.bytes, bytes);
-    }
-
-    #[test]
-    fn call_cmp_branch_and_pop_follow_both_paths() {
-        for (data, taken) in [(0u8, false), (1u8, true)] {
-            let (mut cpu, mut memory) = block_fixture();
-            // Synthetic target: cmp byte [0x200],0; jne +1; pop eax; pop ecx.
-            memory.bytes[0x135..0x140]
-                .copy_from_slice(&[0x80, 0x3d, 0, 2, 0, 0, 0, 0x75, 1, 0x58, 0x59]);
-            memory.bytes[0x5200] = data;
-            for _ in 0..7 {
-                assert_eq!(
-                    step(&mut cpu, &mut memory, EFER_LMA, context()),
-                    Ok(Step::Retired)
+    let accumulator = state.gpr[Register::Rax as usize] & size.mask();
+    let mut iterations = 0u64;
+    loop {
+        let esi = reg(state, Register::Rsi);
+        let edi = reg(state, Register::Rdi);
+        let mut flags = None;
+        match kind {
+            StringKind::Movs => {
+                let from = operand_range(state, source, esi, width)?;
+                alignment_check(state, context, from, width)?;
+                let value = memory.read_integer(from, context, size)?;
+                let to = operand_range(state, Segment::Es, edi, width)?;
+                alignment_check(state, context, to, width)?;
+                memory.write_integer(to, context, size, value)?;
+            }
+            StringKind::Stos => {
+                let to = operand_range(state, Segment::Es, edi, width)?;
+                alignment_check(state, context, to, width)?;
+                memory.write_integer(to, context, size, accumulator)?;
+            }
+            StringKind::Lods => {
+                let from = operand_range(state, source, esi, width)?;
+                alignment_check(state, context, from, width)?;
+                let value = memory.read_integer(from, context, size)?;
+                let rax = &mut state.gpr[Register::Rax as usize];
+                *rax = match size {
+                    OperandSize::Dword => value,
+                    _ => (*rax & !size.mask()) | value,
+                };
+            }
+            StringKind::Cmps => {
+                let from = operand_range(state, source, esi, width)?;
+                alignment_check(state, context, from, width)?;
+                let left = memory.read_integer(from, context, size)?;
+                let to = operand_range(state, Segment::Es, edi, width)?;
+                alignment_check(state, context, to, width)?;
+                let right = memory.read_integer(to, context, size)?;
+                flags =
+                    Some(arithmetic_result(size, ArithmeticKind::Cmp, left, right, state.rflags).1);
+            }
+            StringKind::Scas => {
+                let from = operand_range(state, Segment::Es, edi, width)?;
+                alignment_check(state, context, from, width)?;
+                let right = memory.read_integer(from, context, size)?;
+                flags = Some(
+                    arithmetic_result(size, ArithmeticKind::Cmp, accumulator, right, state.rflags)
+                        .1,
                 );
             }
-            let (_, defined) =
-                step_with_effects(&mut cpu, &mut memory, EFER_LMA, context()).unwrap();
-            assert_eq!(defined.defined, crate::ARITHMETIC_FLAGS);
-            assert_eq!(cpu.rflags & crate::ZF != 0, !taken);
-            assert_eq!(
-                cpu.rflags & crate::ARITHMETIC_FLAGS,
-                if taken { 0 } else { crate::ZF | crate::PF }
-            );
-            assert_eq!(
-                step(&mut cpu, &mut memory, EFER_LMA, context()),
-                Ok(Step::Retired)
-            );
-            assert_eq!(cpu.rip, if taken { 0x13f } else { 0x13e });
-            assert_eq!(
-                step(&mut cpu, &mut memory, EFER_LMA, context()),
-                Ok(Step::Retired)
-            );
-            assert_eq!(cpu.gpr[if taken { 1 } else { 0 }] as u32, 0x111);
-            assert_eq!(cpu.gpr[4] as u32, 0xff8);
         }
-    }
-
-    #[test]
-    fn branch_limits_signed_offsets_and_pop_faults_are_precise() {
-        let (mut cpu, mut memory) = block_fixture();
-        // JE -4: taken target 0xfe; untaken next 0x102.
-        memory.bytes[0x100..0x102].copy_from_slice(&[0x74, 0xfc]);
-        cpu.cs_cache.as_mut().unwrap().limit = 0x101;
-        cpu.rflags &= !crate::ZF;
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Ok(Step::Retired)
-        );
-        assert_eq!(cpu.rip, 0x102); // Unselected target/future fetch is not checked.
-        cpu.rip = 0x100;
-        cpu.rflags |= crate::ZF;
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Ok(Step::Retired)
-        );
-        assert_eq!(cpu.rip, 0xfe);
-        // A non-taken branch must not validate its out-of-limit destination.
-        memory.bytes[0x101] = 0x7f;
-        cpu.rip = 0x100;
-        cpu.rflags &= !crate::ZF;
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Ok(Step::Retired)
-        );
-        cpu.rip = 0x100;
-        cpu.rflags |= crate::ZF;
-        let before = cpu.clone();
-        assert_eq!(step(&mut cpu, &mut memory, EFER_LMA, context()), Err(gp()));
-        assert_eq!(cpu, before);
-        // JMP -6 reaches the previous byte; an out-of-limit target faults before commit.
-        memory.bytes[0x100..0x105].copy_from_slice(&[0xe9, 0xfa, 0xff, 0xff, 0xff]);
-        cpu.cs_cache.as_mut().unwrap().limit = 0x104;
-        cpu.rip = 0x100;
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Ok(Step::Retired)
-        );
-        assert_eq!(cpu.rip, 0xff);
-        memory.bytes[0x100..0x105].copy_from_slice(&[0xe9, 0, 1, 0, 0]);
-        cpu.rip = 0x100;
-        let before = cpu.clone();
-        assert_eq!(step(&mut cpu, &mut memory, EFER_LMA, context()), Err(gp()));
-        assert_eq!(cpu, before);
-        memory.bytes[0x100] = 0x5c; // POP ESP uses old stack address and commits the loaded ESP.
-        memory.fail_read = true;
-        let before = cpu.clone();
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Err(pf(0x3000, 4))
-        );
-        assert_eq!(cpu, before);
-        memory.fail_read = false;
-        memory.bytes[0x3000..0x3004].copy_from_slice(&0x1234u32.to_le_bytes());
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Ok(Step::Retired)
-        );
-        assert_eq!(cpu.gpr[4] as u32, 0x1234);
-    }
-
-    #[test]
-    fn cmp_byte_faults_preserve_flags_and_byte_access_needs_no_alignment() {
-        let (mut cpu, mut memory) = block_fixture();
-        memory.bytes[0x100..0x107].copy_from_slice(&[0x80, 0x3d, 1, 2, 0, 0, 0]);
-        cpu.cr0 = Some(1 << 18);
-        cpu.rflags |= 1 << 18;
-        memory.fail_read = true;
-        let before = cpu.clone();
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Err(pf(0x5201, 4))
-        );
-        assert_eq!(cpu, before);
-        memory.fail_read = false;
-        cpu.ds_cache.as_mut().unwrap().limit = 0x200;
-        let before = cpu.clone();
-        assert_eq!(step(&mut cpu, &mut memory, EFER_LMA, context()), Err(gp()));
-        assert_eq!(cpu, before);
-        cpu.ds_cache.as_mut().unwrap().limit = 0x201;
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Ok(Step::Retired)
-        );
-        assert_ne!(cpu.rflags & crate::ZF, 0);
-    }
-
-    #[test]
-    fn fs_cmp_test_push_and_byte_store_use_cached_segments() {
-        let (mut cpu, mut memory) = block_fixture();
-        cpu.fs_selector = 0x53;
-        cpu.fs_base = 0x1234_0000_6000;
-        cpu.fs_cache = Some(crate::state::FsDescriptorCache {
-            limit: 0x33,
-            access: 0xf3,
-            flags: 0xc,
-        });
-        memory.bytes[0x6030..0x6034].copy_from_slice(&0xaabbccddu32.to_le_bytes());
-        memory.bytes[0x5200..0x5204].copy_from_slice(&0x44332211u32.to_le_bytes());
-        let code = [
-            0x64, 0x8b, 0x0d, 0x30, 0, 0, 0, 0x83, 0xf8, 0xff, 0x85, 0xf6, 0x6a, 0xff, 0xff, 0x35,
-            0, 2, 0, 0, 0xc6, 0x05, 0x01, 2, 0, 0, 0x7a,
-        ];
-        memory.bytes[0x100..0x100 + code.len()].copy_from_slice(&code);
-        cpu.gpr[0] = u64::from(u32::MAX);
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Ok(Step::Retired)
-        );
-        assert_eq!(cpu.gpr[1] as u32, 0xaabbccdd);
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Ok(Step::Retired)
-        );
-        assert_ne!(cpu.rflags & crate::ZF, 0);
-        let (_, flags) = step_with_effects(&mut cpu, &mut memory, EFER_LMA, context()).unwrap();
-        assert_eq!(flags.undefined, crate::AF);
-        assert_eq!(flags.defined, crate::ARITHMETIC_FLAGS & !crate::AF);
-        assert_eq!(flags.apply(crate::INTEGER_FLAGS) & crate::AF, 0);
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Ok(Step::Retired)
-        );
-        assert_eq!(&memory.bytes[0x2ffc..0x3000], &u32::MAX.to_le_bytes());
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Ok(Step::Retired)
-        );
-        assert_eq!(&memory.bytes[0x2ff8..0x2ffc], &0x44332211u32.to_le_bytes());
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Ok(Step::Retired)
-        );
-        assert_eq!(memory.bytes[0x5201], 0x7a);
-    }
-
-    #[test]
-    fn fs_limit_and_store_or_push_fault_leave_cpu_and_operand_unchanged() {
-        let (mut cpu, mut memory) = block_fixture();
-        cpu.fs_selector = 0x53;
-        cpu.fs_base = 0x6000;
-        cpu.fs_cache = Some(crate::state::FsDescriptorCache {
-            limit: 0x32,
-            access: 0xf3,
-            flags: 0xc,
-        });
-        memory.bytes[0x100..0x107].copy_from_slice(&[0x64, 0x8b, 0x0d, 0x30, 0, 0, 0]);
-        let before = cpu.clone();
-        assert_eq!(step(&mut cpu, &mut memory, EFER_LMA, context()), Err(gp()));
-        assert_eq!(cpu, before);
-        assert!(memory.reads.is_empty());
-        memory.bytes[0x100..0x107].copy_from_slice(&[0xc6, 0x05, 0, 2, 0, 0, 1]);
-        memory.fail_write = true;
-        let before = cpu.clone();
-        let bytes = memory.bytes.clone();
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Err(pf(0x5200, 6))
-        );
-        assert_eq!(cpu, before);
-        assert_eq!(memory.bytes, bytes);
-        memory.bytes[0x100..0x102].copy_from_slice(&[0x6a, 0x80]);
-        let before = cpu.clone();
-        let bytes = memory.bytes.clone();
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Err(pf(0x2ffc, 6))
-        );
-        assert_eq!(cpu, before);
-        assert_eq!(memory.bytes, bytes);
-    }
-    #[test]
-    fn data_and_stack_faults_and_call_limit_precede_commit() {
-        let (mut cpu, mut memory) = block_fixture();
-        cpu.rip = 0x105;
-        cpu.gpr[5] = 0xffc;
-        memory.fail_read = true;
-        let before = cpu.clone();
-        let bytes = memory.bytes.clone();
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Err(pf(0x3008, 4))
-        );
-        assert_eq!(cpu, before);
-        assert_eq!(memory.bytes, bytes);
-        memory.fail_read = false;
-        cpu.ss_cache.as_mut().unwrap().limit = 0xffe;
-        let before = cpu.clone();
-        assert_eq!(step(&mut cpu, &mut memory, EFER_LMA, context()), Err(ss()));
-        assert_eq!(cpu, before);
-        assert_eq!(memory.bytes, bytes);
-        cpu.rip = 0x102;
-        cpu.ss_cache.as_mut().unwrap().limit = 0xffe;
-        let before = cpu.clone();
-        assert_eq!(step(&mut cpu, &mut memory, EFER_LMA, context()), Err(ss()));
-        assert_eq!(cpu, before);
-        assert_eq!(memory.bytes, bytes);
-        cpu.ss_cache.as_mut().unwrap().limit = u32::MAX;
-        memory.fail_write = true;
-        let before = cpu.clone();
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Err(pf(0x2ffc, 6))
-        );
-        assert_eq!(cpu, before);
-        assert_eq!(memory.bytes, bytes);
-        cpu.rip = 0x10c;
-        cpu.cs_cache.as_mut().unwrap().limit = 0x120;
-        let before = cpu.clone();
-        assert_eq!(step(&mut cpu, &mut memory, EFER_LMA, context()), Err(gp()));
-        assert_eq!(cpu, before);
-        assert_eq!(memory.bytes, bytes);
-    }
-
-    #[test]
-    fn ds_addressing_and_unmodeled_sib_fail_closed() {
-        let (mut cpu, mut memory) = block_fixture();
-        memory.bytes[0x100..0x103].copy_from_slice(&[0x8b, 0x40, 0x08]);
-        cpu.gpr[0] = 0x200;
-        memory.bytes[0x5208..0x520c].copy_from_slice(&0xaabbccddu32.to_le_bytes());
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Ok(Step::Retired)
-        );
-        assert_eq!(cpu.gpr[0] as u32, 0xaabbccdd);
-        assert_eq!(memory.reads, [0x5208]);
-        cpu.rip = 0x100;
-        cpu.ds_cache.as_mut().unwrap().limit = 0x209;
-        let before = cpu.clone();
-        assert_eq!(step(&mut cpu, &mut memory, EFER_LMA, context()), Err(gp()));
-        assert_eq!(cpu, before);
-        memory.bytes[0x101] = 0x04;
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Ok(Step::Unsupported { opcode: 0x8b })
-        );
-        assert_eq!(cpu, before);
-        memory.bytes[0x101] = 0x40;
-        cpu.ds_cache.as_mut().unwrap().access = 0x93; // DPL0 retained across a return.
-        let before = cpu.clone();
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Ok(Step::Unsupported { opcode: 0x8b })
-        );
-        assert_eq!(cpu, before);
-        assert_eq!(memory.reads, [0x5208]);
-    }
-
-    #[test]
-    fn alignment_fault_precedes_data_access_and_preserves_state() {
-        let (mut cpu, mut memory) = block_fixture();
-        cpu.cr0 = Some(1 << 18);
-        cpu.rflags |= 1 << 18;
-        cpu.rip = 0x105;
-        cpu.gpr[5] = 0xffd;
-        let before = cpu.clone();
-        let bytes = memory.bytes.clone();
-        let ac = Err(MemoryError::Architectural(ArchitecturalFault {
-            vector: 17,
-            error_code: Some(0),
-            linear_address: None,
-        }));
-        assert_eq!(step(&mut cpu, &mut memory, EFER_LMA, context()), ac);
-        assert_eq!(cpu, before);
-        assert!(memory.reads.is_empty());
-        assert_eq!(memory.bytes, bytes);
-        cpu.rip = 0x102;
-        cpu.gpr[4] = 0x1001;
-        let before = cpu.clone();
-        assert_eq!(step(&mut cpu, &mut memory, EFER_LMA, context()), ac);
-        assert_eq!(cpu, before);
-        assert_eq!(memory.bytes, bytes);
-    }
-    #[test]
-    fn limit_and_fetch_fault_precede_commit_and_unsupported_does_not_decode_long64() {
-        let mut cpu = state(0x1000, 0x20, 0x20);
-        let before = cpu.clone();
-        let mut memory = Memory {
-            base: 0x1020,
-            bytes: vec![0xb8],
-            fetches: vec![],
-        };
-        assert_eq!(step(&mut cpu, &mut memory, EFER_LMA, context()), Err(gp()));
-        assert_eq!(cpu, before);
-        assert_eq!(memory.fetches.len(), 1);
-        cpu.cs_cache.as_mut().unwrap().limit += 4;
-        let before = cpu.clone();
-        assert!(matches!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Err(MemoryError::Architectural(ArchitecturalFault {
-                vector: 14,
-                error_code: Some(0x14),
-                linear_address: Some(0x1021)
-            }))
-        ));
-        assert_eq!(cpu, before);
-        memory.bytes = vec![0x48]; // DEC EAX in compatibility mode, never a REX prefix.
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Ok(Step::Retired)
-        );
-        assert_eq!(cpu.gpr[0] as u32, u32::MAX);
-        cpu.rip = 0x20;
-        memory.bytes = vec![0x0f];
-        let before = cpu.clone();
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Ok(Step::Unsupported { opcode: 0x0f })
-        );
-        assert_eq!(cpu, before);
-    }
-    #[test]
-    fn fetch_wraps_32_bit_segment_linear_address_and_requires_compatibility_context() {
-        let mut cpu = state(0xffff_f000, u32::MAX, 0x2000);
-        let mut memory = Memory {
-            base: 0x1000,
-            bytes: vec![0x90],
-            fetches: vec![],
-        };
-        let bad = AccessContext {
-            mode: InstructionMode::Long64,
-            ..context()
-        };
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, bad),
-            Ok(Step::InvalidState)
-        );
-        assert!(memory.fetches.is_empty());
-        assert_eq!(
-            step(&mut cpu, &mut memory, EFER_LMA, context()),
-            Ok(Step::Retired)
-        );
-        assert_eq!(memory.fetches, [(0x1000, context())]);
-        assert_eq!(cpu.rip, 0x2001);
-    }
-
-    #[test]
-    fn sti_shadow_ends_only_after_retirement() {
-        use crate::StiShadow;
-
-        for bytes in [
-            &[0x40][..],
-            &[0x48][..],
-            &[0x90][..],
-            &[0xb8, 1, 2, 3, 4][..],
-        ] {
-            let mut cpu = state(0x1000, 0x100, 0x20);
-            cpu.sti_shadow = Some(StiShadow::Blocking);
-            let mut memory = Memory {
-                base: 0x1020,
-                bytes: bytes.to_vec(),
-                fetches: vec![],
+        if let Some(flags) = flags {
+            state.rflags = flags;
+            // The flags of a completed iteration stay defined when a later one stops.
+            *rflags_defined = CompatOperation::String {
+                kind,
+                size,
+                rep,
+                source,
+            }
+            .flag_effects()
+            .apply(*rflags_defined);
+        }
+        if matches!(kind, StringKind::Movs | StringKind::Lods | StringKind::Cmps) {
+            set_reg(state, Register::Rsi, esi.wrapping_add(step));
+        }
+        if !matches!(kind, StringKind::Lods) {
+            set_reg(state, Register::Rdi, edi.wrapping_add(step));
+        }
+        if !repeated {
+            return advance(state, next);
+        }
+        let ecx = reg(state, Register::Rcx).wrapping_sub(1);
+        set_reg(state, Register::Rcx, ecx);
+        let zero = state.rflags & crate::ZF != 0;
+        let stop = ecx == 0
+            || match rep {
+                RepKind::Repe => !zero,
+                RepKind::Repne => zero,
+                _ => false,
             };
-            assert_eq!(
-                step(&mut cpu, &mut memory, EFER_LMA, context()),
-                Ok(Step::Retired)
-            );
-            assert_eq!(cpu.sti_shadow, Some(StiShadow::Clear));
+        if stop {
+            return advance(state, next);
         }
-        for (limit, bytes, expected) in [
-            (0x20, &[0xb8][..], Err(gp())),
-            (
-                0x24,
-                &[0xb8][..],
-                Err(MemoryError::Architectural(ArchitecturalFault {
-                    vector: 14,
-                    error_code: Some(0x14),
-                    linear_address: Some(0x1021),
-                })),
-            ),
-            (0x24, &[0x0f][..], Ok(Step::Unsupported { opcode: 0x0f })),
-        ] {
-            let mut cpu = state(0x1000, limit, 0x20);
-            cpu.sti_shadow = Some(StiShadow::Blocking);
-            let before = cpu.clone();
-            let mut memory = Memory {
-                base: 0x1020,
-                bytes: bytes.to_vec(),
-                fetches: vec![],
-            };
-            let result = step(&mut cpu, &mut memory, EFER_LMA, context());
-            assert_eq!(result, expected);
-            assert_eq!(cpu, before);
-        }
-        let mut cpu = state(0x1000, 0x100, 0x20);
-        cpu.sti_shadow = Some(StiShadow::Blocking);
-        let before = cpu.clone();
-        let mut memory = Memory {
-            base: 0x1020,
-            bytes: vec![0x90],
-            fetches: vec![],
-        };
-        assert_eq!(
-            step(&mut cpu, &mut memory, 0, context()),
-            Ok(Step::InvalidState)
-        );
-        assert_eq!(cpu, before);
-        assert!(memory.fetches.is_empty());
-        for shadow in [None, Some(StiShadow::Clear)] {
-            cpu.sti_shadow = shadow;
-            assert_eq!(
-                step(&mut cpu, &mut memory, EFER_LMA, context()),
-                Ok(Step::Retired)
-            );
-            assert_eq!(cpu.sti_shadow, shadow);
-            cpu.rip = 0x20;
+        iterations += 1;
+        if iterations == REP_ITERATION_WORK_LIMIT {
+            return Ok(StepOutcome::RepIterationBudgetExhausted);
         }
     }
+}
+
+/// The far JMP at CPL3 to a code segment of the GDT (SDM Vol. 2A "JMP", far jump in protected
+/// mode and IA-32e mode). Checks, in the order of the pseudocode: the memory operand (a fault of
+/// the operand first), a null selector (#GP(0)), the index against the GDT limit (#GP(selector)),
+/// the type (a data segment is #GP(selector)), L = D = 1 (#GP(selector)), the privilege rules
+/// (#GP(selector)), presence (#NP(selector)), the target against the limit or canonical form
+/// (#GP(0)). The Accessed bit, CS and EIP/RIP are written last, after every check.
+///
+/// Not modeled (`Advanced` is returned for them, the caller maps it to `Unsupported`): a selector
+/// in the LDT, a gate or TSS descriptor, a 16-bit code segment, a compatibility-mode code segment
+/// that is not flat, one the caller does not continue in (`allow_compat_target`), and a conforming
+/// segment of DPL below 3.
+fn far_jump(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    target: FarJumpTarget,
+    allow_compat_target: bool,
+    next_rip: u64,
+) -> Result<StepOutcome, MemoryError> {
+    const NOT_MODELED: Result<StepOutcome, MemoryError> = Ok(StepOutcome::Advanced);
+    let (selector, offset) = match target {
+        FarJumpTarget::Direct { selector, offset } => (selector, u64::from(offset)),
+        FarJumpTarget::Memory {
+            operand,
+            offset_size,
+        } => {
+            let width = offset_size.bytes();
+            let linear = operand.access_range_address_48(state, next_rip, width + 2)?;
+            alignment_check(state, context, linear, width)?;
+            let offset = memory.read_integer(linear, context, offset_size)?;
+            alignment_check(state, context, linear + width as u64, 2)?;
+            let selector =
+                memory.read_integer(linear + width as u64, context, OperandSize::Word)? as u16;
+            (selector, offset)
+        }
+    };
+    // The CPL is 3: a conforming segment passes `DPL > CPL` always, a nonconforming one needs DPL 3.
+    if selector & 0xfffc == 0 {
+        return Err(general_protection());
+    }
+    let (Some(gdtr), false) = (state.gdtr, selector & 4 != 0) else {
+        return NOT_MODELED;
+    };
+    let (address, bytes) = read_gdt_raw_descriptor(gdtr, memory, context, selector)?;
+    let access = bytes[5];
+    let flags = bytes[6] >> 4;
+    if access & 0x10 == 0 {
+        return NOT_MODELED;
+    }
+    if access & 0x08 == 0 || flags & 0x6 == 0x6 {
+        return Err(selector_fault(13, selector));
+    }
+    let conforming = access & 0x04 != 0;
+    let dpl = (access >> 5) & 3;
+    if !conforming && dpl != 3 {
+        return Err(selector_fault(13, selector));
+    }
+    if access & 0x80 == 0 {
+        return Err(selector_fault(11, selector));
+    }
+    // A conforming segment of DPL below 3 would leave a CS cache the CPL3 entry does not admit.
+    if dpl != 3 {
+        return NOT_MODELED;
+    }
+    let long = flags & 0x2 != 0;
+    let limit20 =
+        u32::from(bytes[0]) | (u32::from(bytes[1]) << 8) | (u32::from(bytes[6] & 0x0f) << 16);
+    let limit = if flags & 8 != 0 {
+        (limit20 << 12) | 0xfff
+    } else {
+        limit20
+    };
+    let base = u32::from(bytes[2])
+        | (u32::from(bytes[3]) << 8)
+        | (u32::from(bytes[4]) << 16)
+        | (u32::from(bytes[7]) << 24);
+    if long {
+        if !crate::long_decode::canonical(offset) {
+            return Err(general_protection());
+        }
+    } else {
+        // Only a flat 32-bit code segment is modeled, and only where the caller continues in
+        // compatibility mode (without the opt-in the machine has no loop for it).
+        if flags & 0x4 == 0 || base != 0 || limit != u32::MAX || !allow_compat_target {
+            return NOT_MODELED;
+        }
+        if offset > u64::from(limit) {
+            return Err(general_protection());
+        }
+    }
+    if access & 1 == 0 {
+        let mut accessed = bytes;
+        accessed[5] |= 1;
+        memory.write_integer(
+            address,
+            context.descriptor_table(),
+            OperandSize::Qword,
+            u64::from_le_bytes(accessed),
+        )?;
+    }
+    state.cs_selector = Some((selector & 0xfffc) | 3);
+    state.cs_cache = Some(crate::state::CodeSegmentDescriptorCache {
+        base: if long { 0 } else { u64::from(base) },
+        limit: if long { u32::MAX } else { limit },
+        access: access | 1,
+        flags,
+    });
+    state.rip = offset;
+    Ok(StepOutcome::Branched)
 }

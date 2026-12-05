@@ -201,10 +201,12 @@ fn sweep_groups() -> BTreeMap<String, Vec<Vec<u8>>> {
     let mut groups: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
     for (bytes, group) in encodings_with_groups() {
         // C2a records the C1 decoder's historical CPL3 outcomes. At that revision, memory-form
-        // LTR was rejected during decode, so keep the new M1b form out of this frozen sweep.
+        // LTR was rejected during decode, so keep the new M1b form out of this frozen sweep; the
+        // far JMP memory forms (`FF /5`) were rejected too.
         if matches!(
             decode(&bytes).map(|instruction| instruction.operation),
-            Ok(od_isa::long_decode::Operation::LoadTrMemory { .. })
+            Ok(od_isa::long_decode::Operation::LoadTrMemory { .. }
+                | od_isa::long_decode::Operation::FarJump(_))
         ) {
             continue;
         }

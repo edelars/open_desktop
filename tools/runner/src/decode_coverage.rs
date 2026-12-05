@@ -1,5 +1,6 @@
 //! S7-32: `od-runner decode-coverage` — which instruction forms of a PE32+ x64 image the decoder
-//! of `od-isa` does not admit.
+//! of `od-isa` does not admit. A PE32 (x86) image is recognised by its headers and walked as
+//! 32-bit code in compatibility mode by [`pe32`].
 //!
 //! The image is mapped at its `ImageBase` from the section table; every function range of the
 //! exception directory (`.pdata`, `RUNTIME_FUNCTION`: begin, end, unwind RVAs) is walked linearly
@@ -23,6 +24,7 @@
 //! stdout.
 
 mod exec;
+mod pe32;
 mod seh;
 
 use od_isa::length::long64_length;
@@ -35,7 +37,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::process::ExitCode;
 
 const USAGE: &str =
-    "usage: decode-coverage [--cpl 0|3] [--exec windows] [--top <n>] <pe32+ image> ...";
+    "usage: decode-coverage [--cpl 0|3] [--exec windows] [--top <n>] <pe32+ or pe32 image> ...";
+
+/// A mapped image of either format.
+enum Loaded {
+    Pe32Plus(Image),
+    Pe32(pe32::Image32),
+}
 
 struct Image {
     base: u64,
@@ -93,6 +101,51 @@ fn u64_at(bytes: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?))
 }
 
+/// A section as mapped by [`map_sections`]: its RVA, the number of bytes copied from the file
+/// (the rest of the section is zero fill) and its `Characteristics`.
+struct MappedSection {
+    rva: usize,
+    length: usize,
+    characteristics: u32,
+}
+
+/// Map the headers and the sections of a PE file (`table` is the offset of its section table) into
+/// an image of `size_of_image` bytes, and list the sections that mapped bytes. A truncated file or a
+/// section outside SizeOfImage maps nothing (never a panic).
+fn map_sections(
+    file: &[u8],
+    size_of_image: usize,
+    size_of_headers: usize,
+    table: usize,
+    sections: usize,
+) -> Result<(Vec<u8>, Vec<MappedSection>), String> {
+    let mut mapped = Vec::new();
+    let mut bytes = vec![0; size_of_image];
+    let headers = size_of_headers.min(file.len()).min(size_of_image);
+    bytes[..headers].copy_from_slice(&file[..headers]);
+    for index in 0..sections {
+        let header = table + index * 40;
+        let virtual_size = u32_at(file, header + 8).ok_or("short section table")? as usize;
+        let rva = u32_at(file, header + 12).ok_or("short section table")? as usize;
+        let raw_size = u32_at(file, header + 16).ok_or("short section table")? as usize;
+        let raw = u32_at(file, header + 20).ok_or("short section table")? as usize;
+        if raw >= file.len() || rva >= size_of_image {
+            continue;
+        }
+        let length = virtual_size
+            .min(raw_size)
+            .min(file.len() - raw)
+            .min(size_of_image - rva);
+        bytes[rva..rva + length].copy_from_slice(&file[raw..raw + length]);
+        mapped.push(MappedSection {
+            rva,
+            length,
+            characteristics: u32_at(file, header + 36).unwrap_or(0),
+        });
+    }
+    Ok((bytes, mapped))
+}
+
 /// Map a PE32+ file at its image base and read its function ranges.
 fn load_image(file: &[u8]) -> Result<Image, String> {
     let pe = u32_at(file, 0x3c).ok_or("no DOS header")? as usize;
@@ -136,26 +189,8 @@ fn load_image(file: &[u8]) -> Result<Image, String> {
     if size_of_image > 1 << 30 {
         return Err("SizeOfImage above 1 GiB".into());
     }
-    let mut bytes = vec![0; size_of_image];
-    let headers = size_of_headers.min(file.len()).min(size_of_image);
-    bytes[..headers].copy_from_slice(&file[..headers]);
     let table = optional + optional_size;
-    for index in 0..sections {
-        let header = table + index * 40;
-        let virtual_size = u32_at(file, header + 8).ok_or("short section table")? as usize;
-        let rva = u32_at(file, header + 12).ok_or("short section table")? as usize;
-        let raw_size = u32_at(file, header + 16).ok_or("short section table")? as usize;
-        let raw = u32_at(file, header + 20).ok_or("short section table")? as usize;
-        // A truncated file or a section outside SizeOfImage maps nothing (never a panic).
-        if raw >= file.len() || rva >= size_of_image {
-            continue;
-        }
-        let length = virtual_size
-            .min(raw_size)
-            .min(file.len() - raw)
-            .min(size_of_image - rva);
-        bytes[rva..rva + length].copy_from_slice(&file[raw..raw + length]);
-    }
+    let (bytes, _) = map_sections(file, size_of_image, size_of_headers, table, sections)?;
     let mut functions = Vec::new();
     let mut runtime_functions = Vec::new();
     for entry in (pdata_rva..pdata_rva + pdata_size).step_by(12) {
@@ -200,6 +235,12 @@ fn is_group(opcode: Opcode) -> bool {
 /// The signature of the form at the start of `bytes`: the prefix class (`LOCK`, `66`, `F2`, `F3`,
 /// `REX.W`, a segment override), the opcode and, for ModRM forms, the group and register/memory form.
 fn signature(bytes: &[u8]) -> String {
+    signature_in(bytes, false)
+}
+
+/// [`signature`] of 64-bit code, or (`compat32`) of 32-bit code: no REX prefix, and `C4`/`C5`/`62`
+/// are VEX/EVEX only when the next byte has `mod = 3` (otherwise LES, LDS, BOUND forms).
+fn signature_in(bytes: &[u8], compat32: bool) -> String {
     let mut at = 0;
     let mut prefixes = Vec::new();
     let mut rex_w = false;
@@ -213,7 +254,7 @@ fn signature(bytes: &[u8]) -> String {
             0x64 => prefixes.push("FS"),
             0x65 => prefixes.push("GS"),
             0x2e | 0x36 | 0x3e | 0x26 => prefixes.push("SEG"),
-            0x40..=0x4f => rex_w = byte & 8 != 0,
+            0x40..=0x4f if !compat32 => rex_w = byte & 8 != 0,
             _ => break,
         }
         at += 1;
@@ -234,7 +275,9 @@ fn signature(bytes: &[u8]) -> String {
         return text;
     };
     let (opcode, modrm_at) = match first {
-        0xc4 | 0xc5 | 0x62 => {
+        0xc4 | 0xc5 | 0x62
+            if !compat32 || bytes.get(at + 1).is_some_and(|&next| next >> 6 == 3) =>
+        {
             push(&mut text, &format!("{first:02X} (VEX/EVEX)"));
             return text;
         }
@@ -278,7 +321,12 @@ fn signature(bytes: &[u8]) -> String {
             )
         }
     };
-    let modrm = od_isa::length::long64_layout(bytes)
+    let layout = if compat32 {
+        od_isa::length::compat32_layout(bytes)
+    } else {
+        od_isa::length::long64_layout(bytes)
+    };
+    let modrm = layout
         .ok()
         .and_then(|layout| layout.modrm)
         .filter(|&at| at == modrm_at)
@@ -367,6 +415,9 @@ fn coverage(
 ) -> Result<Value, u8> {
     let mut exec =
         exec_set.then(|| exec::ExecCoverage::windows(cpl == Some(PrivilegeLevel::Ring3)));
+    let mut exec32 = exec_set.then(exec::ExecCoverage::windows_compat);
+    let mut pe32_report = pe32::Pe32Report::default();
+    let mut saw_pe32 = false;
     let mut gaps: HashMap<String, Gap> = HashMap::new();
     let mut reports = Vec::new();
     let mut mismatches = Vec::new();
@@ -376,9 +427,28 @@ fn coverage(
             .map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned());
         let image = match std::fs::read(path)
             .map_err(|error| error.to_string())
-            .and_then(|file| load_image(&file))
-        {
-            Ok(image) => image,
+            .and_then(|file| {
+                if pe32::is_pe32(&file) {
+                    pe32::load_image32(&file).map(Loaded::Pe32)
+                } else {
+                    load_image(&file).map(Loaded::Pe32Plus)
+                }
+            }) {
+            Ok(Loaded::Pe32Plus(image)) => image,
+            Ok(Loaded::Pe32(image)) => {
+                // 32-bit code runs in compatibility mode at CPL3, whatever `--cpl` says.
+                match pe32::walk(&name, &image, exec32.as_mut(), &mut pe32_report) {
+                    Ok(entry) => reports.push(entry),
+                    Err(error) => {
+                        eprintln!(
+                            "decode-coverage --exec: the sandbox state is refused: {error:?}"
+                        );
+                        return Err(4);
+                    }
+                }
+                saw_pe32 = true;
+                continue;
+            }
             Err(error) => {
                 reports.push(json!({"file": name, "error": error}));
                 continue;
@@ -457,6 +527,7 @@ fn coverage(
                                 last_ecx,
                                 extra,
                                 in_try,
+                                true,
                             ) {
                                 eprintln!(
                                     "decode-coverage --exec: the sandbox state is refused: {error:?}"
@@ -581,6 +652,12 @@ fn coverage(
     });
     if let Some(exec) = &exec {
         report["exec"] = exec.report(top);
+    }
+    if saw_pe32 {
+        report["pe32"] = pe32_report.json(top);
+        if let Some(exec) = &exec32 {
+            report["pe32"]["exec"] = exec.report(top);
+        }
     }
     Ok(report)
 }

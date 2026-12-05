@@ -30843,8 +30843,30 @@ fn run_with_cpl3_profile_set_inner(
     mut stop_requested: impl FnMut() -> bool,
     stop_after_tsc_read: bool,
 ) -> Result<Cpl0ProfileSetResult, Cpl0ProfileSetInputError> {
-    if config.context.privilege != PrivilegeLevel::Ring3 || !ring3_state_admitted(state) {
+    if config.context.privilege != PrivilegeLevel::Ring3
+        || !ring3_state_admitted(state)
+        // The instruction mode is the one of the code segment: L = 1 is 64-bit mode, L = 0 with
+        // D = 1 compatibility mode (which the caller admits with EFER.LMA = 1).
+        || (config.context.mode == InstructionMode::Compatibility32)
+            != state.cs_cache.is_some_and(|cs| cs.flags & 0x2 == 0)
+    {
         return Err(Cpl0ProfileSetInputError::WrongPrivilege);
+    }
+    // Compatibility mode models a flat code segment only: any other CS is refused before the
+    // first instruction byte is fetched. The code segment cannot change inside a run (a far JMP
+    // ends it).
+    if config.context.mode == InstructionMode::Compatibility32
+        && !crate::compatibility32::admitted(
+            state,
+            set.msr_efer.map_or(0, |efer| efer.get()),
+            config.context,
+        )
+    {
+        return Ok(Cpl0ProfileSetResult {
+            exit: Cpl0ProfileSetExit::Run(RunExit::Unsupported { opcode: 0x0f }),
+            instructions_executed: 0,
+            rflags_defined: initial_rflags_defined,
+        });
     }
     // S4-39e: checked up front too, so that the later `SYSCALL` step never meets a member
     // without cells (the loop below maps a late admission error to `Unsupported`).
@@ -30954,16 +30976,26 @@ fn run_with_cpl3_profile_set_inner(
         };
         retired += result.instructions_executed;
         rflags_defined = result.rflags_defined;
-        // An enabled IRETQ may have left Long64. Stop even at the budget boundary before
-        // attempting another decode; the caller can identify the mode from CS and EFER.
+        // An enabled IRETQ may have left Long64, and a far JMP may have changed the instruction
+        // mode (the code segment tells 64-bit mode and compatibility mode apart). Stop even at the
+        // budget boundary before attempting another decode; the caller can identify the mode from
+        // CS and EFER.
         if result.instructions_executed == 1
-            && decoded
-                .as_ref()
-                .is_some_and(|insn| matches!(insn.operation, Operation::IretQ))
-            && set.iretq_compatibility32
-            && set
-                .msr_efer
-                .is_some_and(|efer| cpl3_compatibility32_state(state, efer.get()))
+            && let Some(insn) = decoded.as_ref()
+            && match insn.operation {
+                Operation::IretQ => {
+                    set.iretq_compatibility32
+                        && set
+                            .msr_efer
+                            .is_some_and(|efer| cpl3_compatibility32_state(state, efer.get()))
+                }
+                // The code segment of the new CS is of the other instruction mode.
+                Operation::FarJump(_) => state.cs_cache.is_some_and(|cs| {
+                    (cs.flags & 0x2 == 0)
+                        != (config.context.mode == InstructionMode::Compatibility32)
+                }),
+                _ => false,
+            }
         {
             return Ok(Cpl0ProfileSetResult {
                 exit: Cpl0ProfileSetExit::Run(RunExit::StopAddress),
@@ -31162,8 +31194,18 @@ fn cpl3_rep_string_retire_shadow(state: &mut LongModeState) {
 /// context is the caller's (Ring3 at CPL3).
 pub fn cpl3_entry_admits(state: &LongModeState, set: &Cpl0ProfileSet<'_>) -> bool {
     ring3_state_admitted(state)
+        // 64-bit mode only: the code segment of a compatibility-mode run has L = 0.
+        && state.cs_cache.is_some_and(|cs| cs.flags & 0x2 != 0)
         && set.syscall_cells_present()
         && set.windows_msr_admission().is_ok()
+}
+
+/// The instruction modes the profile set runs: 64-bit mode, and compatibility mode at CPL3 (the
+/// 32-bit code of a WoW64 thread, `compatibility32`).
+fn set_mode_admitted(context: AccessContext) -> bool {
+    context.mode == InstructionMode::Long64
+        || (context.mode == InstructionMode::Compatibility32
+            && context.privilege == PrivilegeLevel::Ring3)
 }
 
 /// Identify the committed CPL3 compatibility-32 boundary from authoritative CS and EFER.
@@ -31174,7 +31216,8 @@ pub fn cpl3_compatibility32_state(state: &LongModeState, efer: u64) -> bool {
 }
 
 /// S4-39a Ring3 admission by the cached state: CS selector RPL 3 over a CS cache with DPL 3 and
-/// L = 1, SS selector RPL 3 over a loaded SS cache.
+/// either L = 1 (64-bit mode) or D = 1 (compatibility mode), SS selector RPL 3 over a loaded SS
+/// cache.
 fn ring3_state_admitted(state: &LongModeState) -> bool {
     let (Some(cs_selector), Some(cs), Some(ss_selector), Some(_)) = (
         state.cs_selector,
@@ -31184,7 +31227,11 @@ fn ring3_state_admitted(state: &LongModeState) -> bool {
     ) else {
         return false;
     };
-    cs_selector & 3 == 3 && (cs.access >> 5) & 3 == 3 && cs.flags & 0x2 != 0 && ss_selector & 3 == 3
+    // L = 1 (64-bit mode), or L = 0 with D = 1 (compatibility mode).
+    cs_selector & 3 == 3
+        && (cs.access >> 5) & 3 == 3
+        && (cs.flags & 0x2 != 0 || cs.flags & 0x4 != 0)
+        && ss_selector & 3 == 3
 }
 
 /// The read-modify-write forms whose destination the CPL3 entry reads with write intent
@@ -31196,6 +31243,7 @@ fn ring3_state_admitted(state: &LongModeState) -> bool {
 /// right.
 fn cpl3_write_intent_rmw_destination(
     instruction: &long_decode::Instruction,
+    mode: InstructionMode,
 ) -> Option<MemoryOperand> {
     let prefixes = instruction.prefixes;
     if instruction.opcode.map != OpcodeMap::Primary
@@ -31305,7 +31353,13 @@ fn cpl3_write_intent_rmw_destination(
         } if opcode == 0xd0 && dst.size == OperandSize::Byte => Some(dst),
         _ => None,
     }?;
-    (destination.address_size == OperandSize::Qword && destination.size == instruction.operand_size)
+    // Compatibility mode addresses with 32 bits: its operands carry the 32-bit address size.
+    let address_size = if mode == InstructionMode::Compatibility32 {
+        OperandSize::Dword
+    } else {
+        OperandSize::Qword
+    };
+    (destination.address_size == address_size && destination.size == instruction.operand_size)
         .then_some(destination)
 }
 
@@ -31314,10 +31368,16 @@ fn cpl3_write_intent_rmw_destination(
 /// class-stamped operand, or FS/GS on an operand the segment-override decoder stamped with that
 /// segment (the `*_48` helpers add the base). An FS/GS prefix on a flat operand stays refused: its
 /// executor would ignore the base.
+///
+/// Compatibility mode (32-bit operands): a prefix-less operand carries the default segment of its
+/// addressing form (`Compat32Default`), an operand with a prefix the 32-bit segment of that prefix.
 fn operand_carries_segment(prefix: Option<u8>, segment: long_decode::MemorySegment) -> bool {
     use long_decode::MemorySegment;
-    match prefix {
-        None => segment == MemorySegment::Flat,
+    let carried = match prefix {
+        None => matches!(
+            segment,
+            MemorySegment::Flat | MemorySegment::Compat32Default
+        ),
         // A null override stamps its fault class (`Stack` for SS, `Data` otherwise); an operation
         // outside the stamped set keeps a flat operand, as before.
         Some(0x36) => matches!(segment, MemorySegment::Flat | MemorySegment::Stack),
@@ -31325,7 +31385,9 @@ fn operand_carries_segment(prefix: Option<u8>, segment: long_decode::MemorySegme
         Some(0x64) => segment == MemorySegment::Fs,
         Some(0x65) => segment == MemorySegment::Gs,
         Some(_) => false,
-    }
+    };
+    carried
+        || prefix.is_some_and(|prefix| MemorySegment::compat32_override(prefix) == Some(segment))
 }
 
 fn is_addr32_direct_call(instruction: &long_decode::Instruction) -> bool {
@@ -31488,7 +31550,7 @@ fn run_cpl0_profile_set_inner<M: GuestMemory>(
     // `Long64`: no `RunConfig` can carry another mode, so a test for this
     // error cannot be built. The check stays so that adding a mode variant
     // cannot silently admit it into the CPL0 profile set.
-    if config.context.mode != InstructionMode::Long64 {
+    if !set_mode_admitted(config.context) {
         return Err(Error::WrongMode);
     }
     if config.context.privilege != required_privilege {
@@ -32262,7 +32324,7 @@ fn run_configured_with_profile_mode<const NO_PROFILES: bool, M: GuestMemory>(
         let exclusive =
             profiles.cr0.is_none() && profiles.cr4.is_none() && profiles.mov_cr3.is_none();
         if !exclusive
-            || config.context.mode != InstructionMode::Long64
+            || !set_mode_admitted(config.context)
             || !policy.admits_state(state, profiles.cpu_owned_cr3.is_some())
         {
             return RunResult {
@@ -32394,7 +32456,7 @@ fn run_configured_with_profile_mode<const NO_PROFILES: bool, M: GuestMemory>(
         };
     }
     if halt_profile.is_some()
-        && (config.context.mode != InstructionMode::Long64
+        && (!set_mode_admitted(config.context)
             || state.activity.is_none()
             || state.sti_shadow.is_none()
             || (state.activity == Some(crate::CpuActivity::Halted)
@@ -39289,7 +39351,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         // release builds.
         let exclusive = cr0_profile.is_none() && cr4_profile.is_none() && mov_cr3_profile.is_none();
         if !exclusive
-            || context.mode != InstructionMode::Long64
+            || !set_mode_admitted(context)
             || !policy.admits_state(state, cpu_owned_cr3.is_some())
         {
             return Ok(StepOutcome::Unsupported { opcode: 0x0f });
@@ -39396,7 +39458,7 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         return Ok(StepOutcome::Unsupported { opcode: 0x0f });
     }
     if halt_profile.is_some()
-        && (context.mode != InstructionMode::Long64
+        && (!set_mode_admitted(context)
             || state.activity.is_none()
             || state.sti_shadow.is_none()
             || (state.activity == Some(crate::CpuActivity::Halted)
@@ -39963,6 +40025,21 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             }
             crate::cpl3_class::Cpl3Gate::Execute | crate::cpl3_class::Cpl3Gate::ByExecutor => {}
         }
+    }
+    // Compatibility mode: the admission of the 32-bit state and the forms whose meaning depends
+    // on the mode belong to `compatibility32`.
+    if context.mode == InstructionMode::Compatibility32
+        && let Some(outcome) = crate::compatibility32::pre_step(
+            state,
+            memory,
+            context,
+            &instruction,
+            msr_efer_cell.map(Cell::get),
+            iretq_user_entry.is_some_and(|boundary| boundary.allow_compatibility32),
+            rflags_defined,
+        )?
+    {
+        return Ok(outcome);
     }
     // The paths outside the set and the narrow per-register profiles (in the set the layer above
     // decides every MOV CRn / MOV DRn at CPL > 0).
@@ -45236,7 +45313,13 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             opcode: instruction.opcode.byte,
         });
     }
-    let next_rip = state.rip.wrapping_add(u64::from(instruction.length));
+    // EIP is 32 bits wide in compatibility mode: the end of an instruction at the top of the 4 GiB
+    // code segment leaves EIP at 0.
+    let next_rip = if context.mode == InstructionMode::Compatibility32 {
+        u64::from((state.rip as u32).wrapping_add(u32::from(instruction.length)))
+    } else {
+        state.rip.wrapping_add(u64::from(instruction.length))
+    };
     // S4-38L9d/E, S4-39f22 and S6-22 ISSUE-578: the FP member of the CPL0 set owns `FNINIT`, the
     // plain `FXSAVE` and the exact `FXSAVE64`/`FXRSTOR64` kernel forms; its state lives in the
     // member's cell, so these operations never reach the `state.x87`/`state.sse` paths below.
@@ -50664,7 +50747,16 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::FnstswM16 { .. }
         | Operation::FnstcwM16 { .. }
         // S7-31i: LDMXCSR runs only in the FP member of the set.
-        | Operation::LdmxcsrMemory { .. } => false,
+        | Operation::LdmxcsrMemory { .. }
+        // The compatibility-mode forms are executed by `compatibility32::pre_step`.
+        | Operation::Compat32(_) => false,
+        // A far JMP at CPL3 of the set in 64-bit mode (`compatibility32::far_jump_step`); in
+        // compatibility mode `pre_step` runs it.
+        Operation::FarJump(_) => {
+            control_policy.is_some()
+                && context.privilege == PrivilegeLevel::Ring3
+                && context.mode == crate::memory::InstructionMode::Long64
+        }
     };
     if !executable {
         return Ok(StepOutcome::Unsupported {
@@ -51837,6 +51929,21 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
             unreachable!("PIO operations are rejected outside the explicit PIO entry")
         }
         Operation::Hlt => unreachable!("HLT commits in its profile-gated state path"),
+        Operation::Compat32(_) => {
+            unreachable!("compatibility32::pre_step executes or refuses these forms")
+        }
+        Operation::FarJump(target) => {
+            return crate::compatibility32::far_jump_step(
+                state,
+                memory,
+                context,
+                target,
+                instruction.opcode.byte,
+                msr_efer_cell.map(Cell::get),
+                iretq_user_entry.is_some_and(|boundary| boundary.allow_compatibility32),
+                next_rip,
+            );
+        }
 
         Operation::Int3 => unreachable!("INT3 commits in its profile-gated state path"),
         Operation::ReadCr0
@@ -68616,7 +68723,7 @@ fn user_return_data_segments_admitted(state: &LongModeState) -> bool {
 
 /// Reads the raw 8-byte GDT descriptor of `selector` (index checked against the GDT limit,
 /// canonical addresses) and returns its address with the bytes.
-fn read_gdt_raw_descriptor(
+pub(crate) fn read_gdt_raw_descriptor(
     gdtr: crate::state::Gdtr,
     memory: &mut impl GuestMemory,
     context: AccessContext,
@@ -68642,7 +68749,7 @@ fn read_gdt_raw_descriptor(
     Ok((address, raw))
 }
 
-fn selector_fault(vector: u8, selector: u16) -> MemoryError {
+pub(crate) fn selector_fault(vector: u8, selector: u16) -> MemoryError {
     MemoryError::Architectural(ArchitecturalFault {
         vector,
         error_code: Some(u32::from(selector & 0xfffc)),
@@ -74415,7 +74522,13 @@ fn step_cpl0_fp(
                 }) != Prefixes::default()
                 || !operand_carries_segment(instruction.prefixes.segment, source.segment)
                 || source.size != OperandSize::Dword
-                || source.address_size != OperandSize::Qword
+                // 64-bit addressing, or the 32-bit addressing of a compatibility-mode operand.
+                || source.address_size
+                    != if source.segment.is_compat32() {
+                        OperandSize::Dword
+                    } else {
+                        OperandSize::Qword
+                    }
                 || !sse_declared
                 || cr0 & (1 << 2) != 0
                 || cr4 & (1 << 9) == 0
@@ -74613,7 +74726,11 @@ fn step_cpl0_fild_m32(
     if instruction.opcode.map != OpcodeMap::Primary
         || instruction.opcode.byte != 0xdb
         || source.size != OperandSize::Dword
-        || source.segment != crate::long_decode::MemorySegment::Flat
+        || !matches!(
+            source.segment,
+            crate::long_decode::MemorySegment::Flat
+                | crate::long_decode::MemorySegment::Compat32Default
+        )
         // ADR-0023 slice C2a (decision 2): the x87 forms of the member run at CPL0 and CPL3 alike.
         || !matches!(context.privilege, PrivilegeLevel::Ring0 | PrivilegeLevel::Ring3)
     {
@@ -77073,7 +77190,7 @@ fn read_rmw_destination(
 ) -> Result<u64, MemoryError> {
     if control_policy
         && context.privilege == PrivilegeLevel::Ring3
-        && let Some(operand) = cpl3_write_intent_rmw_destination(instruction)
+        && let Some(operand) = cpl3_write_intent_rmw_destination(instruction, context.mode)
     {
         let address = operand.access_address_48(state, next_rip)?;
         alignment_check(state, context, address, operand.size.bytes())?;

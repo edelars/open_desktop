@@ -149,13 +149,13 @@ pub(crate) struct TlbView {
     pub privilege: PrivilegeLevel,
 }
 
-/// The key of a translation context: the walker snapshot (CR0, CR3, CR4, EFER), RFLAGS.AC and the
-/// CPL (ADR-0023 decision 7: "the key of the translation slot includes the CPL"). The rights of a
-/// cached translation are those of the accesses of its context: a context of CPL3 holds only
-/// translations filled by user accesses, one of CPL0 only by supervisor ones, so neither
-/// generated code nor `view_host` checks U/S or R/W on a hit. The CPL and AC also keep the code of
-/// different code modes apart: the lookup table of a context is consulted before `code_for`, and
-/// the code mode is a function of this key (plan C5, contract 4.9).
+/// The key of a translation context: the walker snapshot (CR0, CR3, CR4, EFER), RFLAGS.AC, the
+/// CPL (ADR-0023 decision 7: "the key of the translation slot includes the CPL") and the code
+/// mode. The rights of a cached translation are those of the accesses of its context: a context
+/// of CPL3 holds only translations filled by user accesses, one of CPL0 only by supervisor ones,
+/// so neither generated code nor `view_host` checks U/S or R/W on a hit. The code mode is part of
+/// the key itself, so the lookup table of a context never holds code of another code mode (the
+/// table is consulted before `code_for`; plan C5, contract 4.9).
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct SlotKey {
     paging: Long64ProbeConfig,
@@ -1247,6 +1247,22 @@ impl TurboEngine {
 
     fn code_key(&self, rip: u64, page: u64, mode: CodeMode) -> CodeKey {
         code_key(rip, page, mode, self.memory_order)
+    }
+
+    /// The code modes of the translated code (blocks, singles, crossings) that starts at `rip`.
+    #[cfg(test)]
+    pub(crate) fn code_modes_at_for_test(&self, rip: u64) -> Vec<CodeMode> {
+        let mut modes: Vec<CodeMode> = self
+            .blocks
+            .keys()
+            .chain(self.singles.keys())
+            .chain(self.crossings.keys())
+            .filter(|key| key.0 == rip)
+            .map(|key| key.2)
+            .collect();
+        modes.sort_by_key(|mode| *mode as u8);
+        modes.dedup();
+        modes
     }
 
     #[cfg(test)]

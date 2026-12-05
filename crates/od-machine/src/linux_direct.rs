@@ -15285,18 +15285,18 @@ mod tests {
     }
 
     fn compatibility_event_board(vector: u8) -> LinuxDirectBoot {
-        let (mut boot, _) = c1_board(&[0x40, 0x0f], 0x202, &[(vector, 0x8e)]);
+        let (mut boot, _) = c1_board(&[0x40, 0x0f, 0x05], 0x202, &[(vector, 0x8e)]);
         write_phys(&mut boot, USER_HANDLER_AT, &[0x48, 0xcf]);
         write_phys(
             &mut boot,
             USER_GDT + 0x20,
-            &0x00cf_fb20_0000_ffffu64.to_le_bytes(),
+            &0x00cf_fb00_0000_ffffu64.to_le_bytes(),
         );
         let state = boot.board.state_mut();
-        state.rip = USER_CODE_AT - 0x20_0000;
+        state.rip = USER_CODE_AT;
         state.cs_selector = Some(0x23);
         state.cs_cache = Some(od_isa::CodeSegmentDescriptorCache {
-            base: 0x20_0000,
+            base: 0,
             limit: u32::MAX,
             access: 0xfb,
             flags: 0xc,
@@ -15380,7 +15380,7 @@ mod tests {
         assert_eq!(report.instructions_executed, 1);
         assert_eq!(
             report.exit,
-            PagedCpl0SetExit::Run(RunExit::Unsupported { opcode: 0x0f })
+            PagedCpl0SetExit::Run(RunExit::Unsupported { opcode: 0x05 })
         );
         assert_eq!(engine.stats.compatibility32_retired, 1);
         assert_eq!(engine.stats.general_steps, 0);
@@ -15390,7 +15390,7 @@ mod tests {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn compatibility32_native_and_fallback_have_separate_counts() {
         let mut boot = compatibility_event_board(0x20);
-        write_phys(&mut boot, USER_CODE_AT, &[0x40, 0x85, 0xf6, 0x0f]);
+        write_phys(&mut boot, USER_CODE_AT, &[0x40, 0x85, 0xf6, 0x0f, 0x05]);
         let (cr3, efer) = (boot.board.cr3(), boot.board.efer());
         let mut state = boot.board.state().clone();
         state.rip = USER_CODE_AT;
@@ -15433,7 +15433,7 @@ mod tests {
         assert_eq!(report.instructions_executed, 2);
         assert_eq!(
             report.exit,
-            PagedCpl0SetExit::Run(RunExit::Unsupported { opcode: 0x0f })
+            PagedCpl0SetExit::Run(RunExit::Unsupported { opcode: 0x05 })
         );
         assert_eq!(engine.stats.compatibility32_native_retired, 1);
         assert_eq!(engine.stats.compatibility32_retired, 1);
@@ -15588,7 +15588,7 @@ mod tests {
         let target = USER_CODE_AT + 0x200;
         let mut code = vec![0x33, 0xc0, 0x83, 0xec, 0x0c, 0x40, 0xf0, 0x0f, 0xc1, 0x05];
         code.extend_from_slice(&(target as u32).to_le_bytes());
-        code.extend_from_slice(&[0x40, 0x0f]);
+        code.extend_from_slice(&[0x40, 0x0f, 0x05]);
         let prepare = || {
             let mut boot = compatibility_event_board(0x20);
             write_phys(&mut boot, USER_CODE_AT, &code);
@@ -15650,7 +15650,7 @@ mod tests {
         assert_eq!(report.instructions_executed, 5);
         assert_eq!(report.rflags_defined, reference_report.rflags_defined);
         assert_eq!(state, reference);
-        assert_eq!(state.gpr[Register::Rax as usize], 0xaabb_ccdd_0000_0000);
+        assert_eq!(state.gpr[Register::Rax as usize], 0);
         assert_eq!(read_qword(&mut native_boot, target) as u32, 0);
         assert_eq!(read_qword(&mut reference_boot, target) as u32, 0);
         assert_eq!(engine.stats.compatibility32_native_retired, 4);
@@ -15734,10 +15734,7 @@ mod tests {
             }
         }
         assert!(engine.stats.slot_switches >= 2);
-        assert_eq!(
-            expected[0].0.gpr[Register::Rax as usize],
-            0xdead_beef_0000_002a
-        );
+        assert_eq!(expected[0].0.gpr[Register::Rax as usize], 0x2a);
         assert_eq!(expected[1].0.rip, USER_CODE_AT + 2);
         for invalid_cs in [true, false] {
             let mut input = original.clone();
@@ -15805,7 +15802,7 @@ mod tests {
         );
         assert_eq!(
             report.exit,
-            PagedCpl0SetExit::Run(RunExit::Unsupported { opcode: 0x0f })
+            PagedCpl0SetExit::Run(RunExit::Unsupported { opcode: 0x05 })
         );
         assert!(engine.take_slow_decode(state.rip).is_none());
         assert!(engine.report().contains("no-code"));
@@ -16353,11 +16350,619 @@ mod tests {
         assert_eq!(record.unsupported_opcode, Some(0x05));
     }
 
+    // ---- Compat32 and Long64 through the step of the machine (shared decoder) ----
+
+    const COMPAT_CS_DESCRIPTOR: u64 = 0x00cf_fb00_0000_ffff;
+    const LONG_CS_DESCRIPTOR: u64 = 0x00af_fb00_0000_ffff;
+    /// The frame of an exception with an error code below the kernel stack top of the TSS.
+    const KERNEL_FRAME_TOP: u64 = USER_RSP0 & !15;
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum UserMode {
+        Compat32,
+        Long64,
+    }
+
+    fn set_user_mode(state: &mut LongModeState, mode: UserMode) {
+        let (selector, flags) = match mode {
+            UserMode::Compat32 => (0x23, 0xc),
+            UserMode::Long64 => (0x33, 0xa),
+        };
+        state.cs_selector = Some(selector);
+        state.cs_cache = Some(od_isa::CodeSegmentDescriptorCache {
+            base: 0,
+            limit: u32::MAX,
+            access: 0xfb,
+            flags,
+        });
+    }
+
+    /// A board at CPL3 in `mode` at `USER_CODE_AT` (CS base 0) with the code descriptors 0x23
+    /// (L = 0, D = 1, DPL 3) and 0x33 (L = 1, DPL 3), flat DS/ES, and gate `vector` an interrupt
+    /// gate to a kernel handler that executes `IRETQ`.
+    fn user_mode_machine_board(mode: UserMode, vector: u8) -> LinuxDirectBoot {
+        let mut boot = compatibility_event_board(vector);
+        write_phys(
+            &mut boot,
+            USER_GDT + 0x20,
+            &COMPAT_CS_DESCRIPTOR.to_le_bytes(),
+        );
+        write_phys(
+            &mut boot,
+            USER_GDT + 0x30,
+            &LONG_CS_DESCRIPTOR.to_le_bytes(),
+        );
+        let state = boot.board.state_mut();
+        state.rip = USER_CODE_AT;
+        set_user_mode(state, mode);
+        state.ds_selector = 0x1b;
+        state.es_selector = 0x1b;
+        let flat = od_isa::DataSegmentDescriptorCache {
+            base: 0,
+            limit: u32::MAX,
+            access: 0xf3,
+            flags: 0xc,
+        };
+        state.ds_cache = Some(flat);
+        state.es_cache = Some(flat);
+        boot
+    }
+
+    fn machine_engine(compat_opt_in: bool) -> Option<Box<crate::turbo::TurboEngine>> {
+        let mut engine = crate::turbo::TurboEngine::new(crate::turbo::test_arena()?)?;
+        engine.compatibility32_enabled = compat_opt_in;
+        Some(engine)
+    }
+
+    /// Runs `budget` instructions from `state` through the step of the machine: the paged set
+    /// loop, with the turbo engine when one is given.
+    fn run_machine(
+        boot: &mut LinuxDirectBoot,
+        state: &mut LongModeState,
+        budget: u64,
+        engine: Option<&mut crate::turbo::TurboEngine>,
+    ) -> PagedCpl0SetReport {
+        run_machine_with(boot, state, budget, engine, true)
+    }
+
+    /// [`run_machine`] with the `iretq_compatibility32` opt-in of the set on or off.
+    fn run_machine_with(
+        boot: &mut LinuxDirectBoot,
+        state: &mut LongModeState,
+        budget: u64,
+        engine: Option<&mut crate::turbo::TurboEngine>,
+        compat_opt_in: bool,
+    ) -> PagedCpl0SetReport {
+        let (cr3, efer) = (boot.board.cr3(), boot.board.efer());
+        state.cr3 = Some(cr3);
+        let cli = CliProfile::NonPviLong64V1;
+        let efer_cell = Cell::new(efer);
+        let set = minimal_set(&cli)
+            .with_user_mode()
+            .with_msr_efer_write(&efer_cell);
+        let set = if compat_opt_in {
+            set.with_iretq_compatibility32()
+        } else {
+            set
+        };
+        match engine {
+            None => run_cpl0_set_paged_2m_ram_observed(
+                state,
+                boot.board.bus_mut(),
+                cr3,
+                efer,
+                long64(),
+                budget,
+                INTEGER_FLAGS,
+                &set,
+                None,
+                || false,
+                |_| {},
+                false,
+                None,
+                None,
+                None,
+                None,
+            ),
+            Some(engine) => crate::paged_memory_adapter::run_cpl0_set_paged_turbo(
+                state,
+                boot.board.bus_mut(),
+                cr3,
+                efer,
+                long64(),
+                budget,
+                INTEGER_FLAGS,
+                &set,
+                None,
+                || false,
+                |_| {},
+                None,
+                crate::turbo::TurboHook {
+                    engine,
+                    exact_irq_poll: false,
+                    short_quantum: false,
+                    tick: None,
+                    fast_quantum: None,
+                    native_stop: None,
+                    kick_peer: None,
+                },
+                None,
+            ),
+        }
+    }
+
+    /// `(engine, label)` of the variants of a scenario: the general step alone, the engine with
+    /// the Compat32 opt-in off (Compat32 bypasses it) and the engine with the opt-in on.
+    fn machine_variants() -> Vec<(Option<Box<crate::turbo::TurboEngine>>, &'static str)> {
+        let mut variants = vec![(None, "general step")];
+        if let Some(engine) = machine_engine(false) {
+            variants.push((Some(engine), "turbo, compat32 off"));
+        }
+        if let Some(engine) = machine_engine(true) {
+            variants.push((Some(engine), "turbo, compat32 on"));
+        }
+        variants
+    }
+
+    /// A 2 MiB leaf at linear `0x76e0_0000` (the GiB 1 of the address space, a new PD) onto
+    /// physical `0x0520_0000`, user-accessible; returns the physical address of linear `linear`.
+    fn map_wow64_window(boot: &mut LinuxDirectBoot, linear: u64) -> u64 {
+        const PD: u64 = 0x0500_1000;
+        const FRAME: u64 = 0x0520_0000;
+        let cr3 = boot.board.cr3();
+        write_phys(boot, cr3 + 0x1000 + 8, &(PD | 7).to_le_bytes());
+        write_phys(
+            boot,
+            PD + ((0x76e0_0000 - 0x4000_0000) / (2 * MIB)) * 8,
+            &(FRAME | 0x87).to_le_bytes(),
+        );
+        FRAME + (linear - 0x76e0_0000)
+    }
+
+    #[test]
+    fn issue_795_far_jmp_from_compat32_continues_as_long64() {
+        const AT: u64 = 0x76e4_7000;
+        for (mut engine, label) in machine_variants() {
+            let mut boot = user_mode_machine_board(UserMode::Compat32, 14);
+            let physical = map_wow64_window(&mut boot, AT);
+            write_phys(
+                &mut boot,
+                physical,
+                &[0xea, 0x09, 0x70, 0xe4, 0x76, 0x33, 0x00],
+            );
+            // wow64cpu: `jmp qword ptr [r15+0xf8]`.
+            write_phys(&mut boot, physical + 9, &[0x41, 0xff, 0xa7, 0xf8, 0, 0, 0]);
+            const DESTINATION: u64 = USER_CODE_AT + 0x100;
+            write_phys(&mut boot, DESTINATION, &[0x90]);
+            write_phys(&mut boot, ENTRY + 0x900 + 0xf8, &DESTINATION.to_le_bytes());
+            let mut state = boot.board.state().clone();
+            state.rip = AT;
+            state.gpr[Register::R15 as usize] = ENTRY + 0x900;
+            let rsp = state.gpr[Register::Rsp as usize];
+            // The far JMP alone: CS and RIP change together, nothing else.
+            let first = run_machine(&mut boot, &mut state, 1, engine.as_deref_mut());
+            assert_eq!(
+                first.exit,
+                PagedCpl0SetExit::Run(RunExit::InstructionBudgetExhausted),
+                "{label}"
+            );
+            assert_eq!(first.instructions_executed, 1, "{label}");
+            assert_eq!(state.cs_selector, Some(0x33), "{label}");
+            assert_eq!(state.rip, 0x76e4_7009, "{label}");
+            assert!(
+                state
+                    .cs_cache
+                    .is_some_and(|cs| cs.flags & 2 != 0 && cs.access == 0xfb),
+                "{label}"
+            );
+            assert_eq!(state.gpr[Register::Rsp as usize], rsp, "{label}");
+            if let Some(engine) = engine.as_ref() {
+                // The 32-bit code at AT is compiled for compatibility mode only when the opt-in is on.
+                let expected: &[crate::turbo::CodeMode] = if engine.compatibility32_enabled {
+                    &[crate::turbo::CodeMode::Compatibility32]
+                } else {
+                    &[]
+                };
+                assert_eq!(engine.code_modes_at_for_test(AT), expected, "{label}");
+            }
+            // The next step decodes as Long64: `41 FF A7` is a REX.B `jmp [r15+0xf8]`, which in
+            // 32-bit code would be `inc ecx; jmp [edi+0xf8]`.
+            let second = run_machine(&mut boot, &mut state, 1, engine.as_deref_mut());
+            assert_eq!(second.instructions_executed, 1, "{label}: {second:?}");
+            assert_eq!(state.rip, DESTINATION, "{label}");
+            assert_eq!(state.cs_selector, Some(0x33), "{label}");
+            if let Some(engine) = engine.as_ref() {
+                let modes = engine.code_modes_at_for_test(0x76e4_7009);
+                assert_eq!(modes, [crate::turbo::CodeMode::User], "{label}");
+                assert_eq!(engine.stats.compatibility32_native_retired, 0, "{label}");
+            }
+            // The whole sequence in one call, ending with the NOP at the destination.
+            let mut boot = user_mode_machine_board(UserMode::Compat32, 14);
+            let physical = map_wow64_window(&mut boot, AT);
+            write_phys(
+                &mut boot,
+                physical,
+                &[0xea, 0x09, 0x70, 0xe4, 0x76, 0x33, 0x00],
+            );
+            write_phys(&mut boot, physical + 9, &[0x41, 0xff, 0xa7, 0xf8, 0, 0, 0]);
+            write_phys(&mut boot, DESTINATION, &[0x90]);
+            write_phys(&mut boot, ENTRY + 0x900 + 0xf8, &DESTINATION.to_le_bytes());
+            let mut state = boot.board.state().clone();
+            state.rip = AT;
+            state.gpr[Register::R15 as usize] = ENTRY + 0x900;
+            let report = run_machine(&mut boot, &mut state, 3, engine.as_deref_mut());
+            assert_eq!(report.instructions_executed, 3, "{label}: {report:?}");
+            assert_eq!(state.rip, DESTINATION + 1, "{label}");
+        }
+    }
+
+    #[test]
+    fn far_jmp_from_long64_to_compat32_decodes_the_next_instruction_as_32_bit() {
+        for (mut engine, label) in machine_variants() {
+            let mut boot = user_mode_machine_board(UserMode::Long64, 14);
+            const DESTINATION: u64 = USER_CODE_AT + 0x100;
+            // `jmp fword ptr [r14]`, then `inc eax; nop` in 32-bit code.
+            write_phys(&mut boot, USER_CODE_AT, &[0x41, 0xff, 0x2e]);
+            write_phys(&mut boot, DESTINATION, &[0x40, 0x90]);
+            let mut pointer = (DESTINATION as u32).to_le_bytes().to_vec();
+            pointer.extend_from_slice(&0x23u16.to_le_bytes());
+            write_phys(&mut boot, ENTRY + 0x900, &pointer);
+            let mut state = boot.board.state().clone();
+            state.gpr[Register::R14 as usize] = ENTRY + 0x900;
+            state.gpr[Register::Rax as usize] = 0x0000_0007_0000_0029;
+            let rsp = state.gpr[Register::Rsp as usize];
+            let first = run_machine(&mut boot, &mut state, 1, engine.as_deref_mut());
+            assert_eq!(first.instructions_executed, 1, "{label}");
+            assert_eq!(state.cs_selector, Some(0x23), "{label}");
+            assert_eq!(state.rip, DESTINATION, "{label}");
+            assert_eq!(state.cs_cache.map(|cs| cs.flags & 6), Some(4), "{label}");
+            assert_eq!(state.gpr[Register::Rsp as usize], rsp, "{label}");
+            // One instruction: `inc eax` (a REX prefix would leave RAX alone), zero-extended.
+            let second = run_machine(&mut boot, &mut state, 1, engine.as_deref_mut());
+            assert_eq!(second.instructions_executed, 1, "{label}: {second:?}");
+            assert_eq!(state.rip, DESTINATION + 1, "{label}");
+            assert_eq!(state.gpr[Register::Rax as usize], 0x2a, "{label}");
+            let third = run_machine(&mut boot, &mut state, 1, engine.as_deref_mut());
+            assert_eq!(third.instructions_executed, 1, "{label}");
+            assert_eq!(state.rip, DESTINATION + 2, "{label}");
+            if let Some(engine) = engine.as_ref() {
+                let modes = engine.code_modes_at_for_test(DESTINATION);
+                if engine.compatibility32_enabled {
+                    assert_eq!(modes, [crate::turbo::CodeMode::Compatibility32], "{label}");
+                    assert!(engine.stats.compatibility32_native_retired >= 1, "{label}");
+                } else {
+                    assert!(modes.is_empty(), "{label}: {modes:?}");
+                    assert_eq!(engine.stats.compatibility32_native_retired, 0, "{label}");
+                }
+            }
+        }
+    }
+
+    /// A set without the `iretq_compatibility32` opt-in (a Linux guest) has no machine loop for
+    /// compatibility mode: a far JMP to an L = 0 code segment is refused with nothing changed, and
+    /// a far JMP to a 64-bit code segment still runs.
+    #[test]
+    fn far_jmp_to_compat32_without_the_opt_in_is_refused_and_to_long64_runs() {
+        const DESTINATION: u64 = USER_CODE_AT + 0x100;
+        for (mut engine, label) in machine_variants() {
+            let mut boot = user_mode_machine_board(UserMode::Long64, 14);
+            write_phys(&mut boot, USER_CODE_AT, &[0x41, 0xff, 0x2e]); // jmp fword ptr [r14]
+            write_phys(&mut boot, DESTINATION, &[0x90]);
+            let mut pointer = (DESTINATION as u32).to_le_bytes().to_vec();
+            pointer.extend_from_slice(&0x23u16.to_le_bytes());
+            write_phys(&mut boot, ENTRY + 0x900, &pointer);
+            let mut state = boot.board.state().clone();
+            state.gpr[Register::R14 as usize] = ENTRY + 0x900;
+            let before = state.clone();
+            let report = run_machine_with(&mut boot, &mut state, 1, engine.as_deref_mut(), false);
+            assert_eq!(
+                report.exit,
+                PagedCpl0SetExit::Run(RunExit::Unsupported { opcode: 0xff }),
+                "{label}: {report:?}"
+            );
+            assert_eq!(report.instructions_executed, 0, "{label}");
+            assert_eq!(state.cs_selector, before.cs_selector, "{label}");
+            assert_eq!(state.cs_cache, before.cs_cache, "{label}");
+            assert_eq!(state.rip, USER_CODE_AT, "{label}");
+            // The 64-bit target (selector 0x33, m16:64 with REX.W) is not affected.
+            let mut pointer = DESTINATION.to_le_bytes().to_vec();
+            pointer.extend_from_slice(&0x33u16.to_le_bytes());
+            write_phys(&mut boot, ENTRY + 0x900, &pointer);
+            write_phys(&mut boot, USER_CODE_AT, &[0x49, 0xff, 0x2e]); // rex.WB: jmp fword [r14]
+            let report = run_machine_with(&mut boot, &mut state, 2, engine.as_deref_mut(), false);
+            assert_eq!(report.instructions_executed, 2, "{label}: {report:?}");
+            assert_eq!(state.cs_selector, Some(0x33), "{label}");
+            assert_eq!(state.rip, DESTINATION + 1, "{label}");
+        }
+    }
+
+    /// The bytes `40 90 90` at one RIP: in Long64 `REX NOP` and `NOP` (RAX unchanged, RIP + 3
+    /// after two instructions), in Compat32 `INC EAX` and `NOP` (RIP + 2, RAX + 1).
+    #[test]
+    fn the_same_bytes_at_one_rip_run_in_either_mode_and_in_both_orders() {
+        const RAX: u64 = 0x0000_0007_0000_0029;
+        let check = |state: &LongModeState, mode: UserMode, label: &str, round: usize| {
+            let (rip, rax) = match mode {
+                UserMode::Long64 => (USER_CODE_AT + 3, RAX),
+                UserMode::Compat32 => (USER_CODE_AT + 2, 0x2a),
+            };
+            assert_eq!(
+                (state.rip, state.gpr[Register::Rax as usize]),
+                (rip, rax),
+                "{label}, round {round}"
+            );
+        };
+        for order in [
+            [UserMode::Long64, UserMode::Compat32],
+            [UserMode::Compat32, UserMode::Long64],
+        ] {
+            for (mut engine, label) in machine_variants() {
+                let mut boot = user_mode_machine_board(UserMode::Long64, 14);
+                write_phys(&mut boot, USER_CODE_AT, &[0x40, 0x90, 0x90, 0x90]);
+                let base = boot.board.state().clone();
+                // Each mode is warmed (three runs) before the other one runs; then both again.
+                for round in 0..2 {
+                    for mode in order {
+                        for warm in 0..3 {
+                            let mut state = base.clone();
+                            state.gpr[Register::Rax as usize] = RAX;
+                            set_user_mode(&mut state, mode);
+                            let report =
+                                run_machine(&mut boot, &mut state, 2, engine.as_deref_mut());
+                            assert_eq!(report.instructions_executed, 2, "{label}: {report:?}");
+                            check(&state, mode, label, round * 3 + warm);
+                        }
+                    }
+                }
+                if let Some(engine) = engine.as_ref() {
+                    let modes = engine.code_modes_at_for_test(USER_CODE_AT);
+                    assert!(
+                        modes.contains(&crate::turbo::CodeMode::User),
+                        "{label}: {modes:?}"
+                    );
+                    assert_eq!(
+                        modes.contains(&crate::turbo::CodeMode::Compatibility32),
+                        engine.compatibility32_enabled,
+                        "{label}: {modes:?}"
+                    );
+                    if engine.compatibility32_enabled {
+                        assert!(engine.stats.compatibility32_native_retired >= 2, "{label}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// `PUSHF` (`9C`) is not generated code in either mode, so the engine hands the decode of
+    /// the Long64 form to the general step; Compat32 must never receive it (and vice versa):
+    /// PUSHFQ stores eight bytes, PUSHFD four.
+    #[test]
+    fn the_decode_the_engine_hands_over_never_crosses_the_modes() {
+        for order in [
+            [UserMode::Long64, UserMode::Compat32],
+            [UserMode::Compat32, UserMode::Long64],
+        ] {
+            for (mut engine, label) in machine_variants() {
+                let mut boot = user_mode_machine_board(UserMode::Long64, 14);
+                write_phys(&mut boot, USER_CODE_AT, &[0x9c, 0x90]);
+                let base = boot.board.state().clone();
+                let rsp = base.gpr[Register::Rsp as usize];
+                for round in 0..3 {
+                    for mode in order {
+                        write_phys(&mut boot, rsp - 8, &[0xee; 8]);
+                        let mut state = base.clone();
+                        set_user_mode(&mut state, mode);
+                        let report = run_machine(&mut boot, &mut state, 1, engine.as_deref_mut());
+                        assert_eq!(report.instructions_executed, 1, "{label}: {report:?}");
+                        assert_eq!(state.rip, USER_CODE_AT + 1, "{label}");
+                        let image = state.rflags & !(3 << 16);
+                        let (width, expected) = match mode {
+                            UserMode::Long64 => (8, image),
+                            // The four bytes at ESP - 4; the four below are untouched.
+                            UserMode::Compat32 => (4, 0xeeee_eeee | (image << 32)),
+                        };
+                        assert_eq!(
+                            state.gpr[Register::Rsp as usize],
+                            rsp - width,
+                            "{label}, round {round}"
+                        );
+                        let pushed = read_qword(&mut boot, rsp - 8);
+                        assert_eq!(pushed, expected, "{label}, round {round}");
+                    }
+                }
+                if let Some(engine) = engine.as_ref() {
+                    // The Long64 runs left the form to the general step with its decode.
+                    assert!(
+                        engine.stats.slow_exits >= 3,
+                        "{label}: {:?}",
+                        engine.stats.slow_exits
+                    );
+                    assert_eq!(
+                        engine
+                            .code_modes_at_for_test(USER_CODE_AT)
+                            .contains(&crate::turbo::CodeMode::Compatibility32),
+                        engine.compatibility32_enabled,
+                        "{label}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_compat32_page_fault_reaches_the_kernel_handler_and_iretq_returns_to_32_bit_code() {
+        const TARGET: u64 = 0x0080_0000;
+        for (mut engine, label) in machine_variants() {
+            let mut boot = user_mode_machine_board(UserMode::Compat32, 14);
+            let target_pde = boot.board.cr3() + 2 * 0x1000 + (TARGET / (2 * MIB)) * 8;
+            // The handler maps the 2 MiB page of TARGET (user, writable), drops the error code
+            // and returns with `IRETQ`.
+            let mut handler = vec![0x48, 0xc7, 0xc2];
+            handler.extend_from_slice(&(target_pde as u32).to_le_bytes());
+            handler.extend_from_slice(&[0x48, 0xc7, 0xc6]);
+            handler.extend_from_slice(&(TARGET as u32 | 0x87).to_le_bytes());
+            handler.extend_from_slice(&[0x48, 0x89, 0x32, 0x48, 0x83, 0xc4, 8, 0x48, 0xcf]);
+            write_phys(&mut boot, USER_HANDLER_AT, &handler);
+            write_phys(&mut boot, target_pde, &0u64.to_le_bytes());
+            write_phys(&mut boot, TARGET, &0x1122_3344u32.to_le_bytes());
+            // inc eax; mov ebx, [TARGET]; inc ebx; (0F 05: refused, ends the run)
+            let mut code = vec![0x40, 0x8b, 0x1d];
+            code.extend_from_slice(&(TARGET as u32).to_le_bytes());
+            code.extend_from_slice(&[0x43, 0x0f, 0x05]);
+            write_phys(&mut boot, USER_CODE_AT, &code);
+            let mut state = boot.board.state().clone();
+            state.gpr[Register::Rax as usize] = 41;
+            let rsp = state.gpr[Register::Rsp as usize];
+            let report = run_machine(&mut boot, &mut state, 40, engine.as_deref_mut());
+            assert_eq!(
+                report.exit,
+                PagedCpl0SetExit::Run(RunExit::Unsupported { opcode: 0x05 }),
+                "{label}: {report:?}"
+            );
+            assert_eq!(report.delivered_page_faults, 1, "{label}");
+            // The frame of the delivery: error code, RIP = EIP of the faulting MOV, CS, RFLAGS,
+            // RSP, SS.
+            let frame: Vec<u64> = (0..6)
+                .map(|index| read_qword(&mut boot, KERNEL_FRAME_TOP - 48 + 8 * index))
+                .collect();
+            assert_eq!(frame[0], 0x4, "{label}: user read of a non-present page");
+            assert_eq!(frame[1], USER_CODE_AT + 1, "{label}");
+            assert_eq!(frame[2], 0x23, "{label}");
+            // IF set (the user board's RFLAGS) and RF (a fault saves the image with RF set), nothing
+            // else: `inc eax` of 41 clears the result flags and leaves the reserved bit 1.
+            assert_eq!(frame[3], 0x1_0202, "{label}");
+            assert_eq!(frame[4], rsp, "{label}");
+            assert_eq!(frame[5], 0x1b, "{label}");
+            // The handler's `IRETQ` came back to 32-bit code and the MOV ran again.
+            assert_eq!(state.cr2, Some(TARGET), "{label}");
+            assert_eq!(state.cs_selector, Some(0x23), "{label}");
+            assert_eq!(state.cs_cache.map(|cs| cs.flags & 6), Some(4), "{label}");
+            assert_eq!(state.ss_selector, Some(0x1b), "{label}");
+            assert_eq!(state.rip, USER_CODE_AT + 8, "{label}");
+            assert_eq!(state.gpr[Register::Rax as usize], 42, "{label}");
+            assert_eq!(state.gpr[Register::Rbx as usize], 0x1122_3345, "{label}");
+            assert_eq!(state.gpr[Register::Rsp as usize], rsp, "{label}");
+            if let Some(engine) = engine.as_ref() {
+                // The kernel handler runs in the supervisor mode, the 32-bit code in its own.
+                assert_eq!(
+                    engine.code_modes_at_for_test(USER_HANDLER_AT),
+                    [crate::turbo::CodeMode::Supervisor],
+                    "{label}"
+                );
+                assert_eq!(
+                    engine
+                        .code_modes_at_for_test(USER_CODE_AT)
+                        .contains(&crate::turbo::CodeMode::Compatibility32),
+                    engine.compatibility32_enabled,
+                    "{label}"
+                );
+            }
+        }
+    }
+
+    /// `INT3` and `INT n` from 32-bit code go through the 64-bit IDT like those of 64-bit code: the
+    /// frame holds CS = 0x23 and the EIP of the next instruction, and the handler's `IRETQ` returns
+    /// to 32-bit code.
+    #[test]
+    fn a_compat32_software_interrupt_reaches_the_kernel_handler_and_iretq_returns_to_32_bit_code() {
+        for (mut engine, label) in machine_variants() {
+            let mut boot = user_mode_machine_board(UserMode::Compat32, 3);
+            let mut gate = idt_gate(USER_HANDLER_AT, 0x08, 0);
+            gate[5] = 0xee;
+            write_phys(&mut boot, USER_IDT_AT + 3 * 16, &gate);
+            write_phys(&mut boot, USER_IDT_AT + 0x2e * 16, &gate);
+            // inc eax; int3; inc ebx; int 0x2e; inc ecx; (0F 05: refused, ends the run)
+            write_phys(
+                &mut boot,
+                USER_CODE_AT,
+                &[0x40, 0xcc, 0x43, 0xcd, 0x2e, 0x41, 0x0f, 0x05],
+            );
+            let mut state = boot.board.state().clone();
+            state.gpr[Register::Rax as usize] = 41;
+            state.gpr[Register::Rbx as usize] = 7;
+            state.gpr[Register::Rcx as usize] = 9;
+            let rsp = state.gpr[Register::Rsp as usize];
+            // Up to the INT3 delivery: the handler is about to run `IRETQ`.
+            let first = run_machine(&mut boot, &mut state, 2, engine.as_deref_mut());
+            assert_eq!(first.instructions_executed, 2, "{label}: {first:?}");
+            assert_eq!(state.rip, USER_HANDLER_AT, "{label}");
+            assert_eq!(state.cs_selector, Some(0x08), "{label}");
+            let frame: Vec<u64> = (0..5)
+                .map(|index| read_qword(&mut boot, KERNEL_FRAME_TOP - 40 + 8 * index))
+                .collect();
+            assert_eq!(
+                frame,
+                [USER_CODE_AT + 2, 0x23, 0x202, rsp, 0x1b],
+                "{label}: int3 frame"
+            );
+            let report = run_machine(&mut boot, &mut state, 40, engine.as_deref_mut());
+            assert_eq!(
+                report.exit,
+                PagedCpl0SetExit::Run(RunExit::Unsupported { opcode: 0x05 }),
+                "{label}: {report:?}"
+            );
+            // The second frame is the one of `int 0x2e` (it is overwritten at the same address).
+            let frame: Vec<u64> = (0..5)
+                .map(|index| read_qword(&mut boot, KERNEL_FRAME_TOP - 40 + 8 * index))
+                .collect();
+            assert_eq!(
+                frame,
+                [USER_CODE_AT + 5, 0x23, 0x202, rsp, 0x1b],
+                "{label}: int 0x2e frame"
+            );
+            assert_eq!(state.cs_selector, Some(0x23), "{label}");
+            assert_eq!(state.cs_cache.map(|cs| cs.flags & 6), Some(4), "{label}");
+            assert_eq!(state.rip, USER_CODE_AT + 6, "{label}");
+            assert_eq!(state.gpr[Register::Rax as usize], 42, "{label}");
+            assert_eq!(state.gpr[Register::Rbx as usize], 8, "{label}");
+            assert_eq!(state.gpr[Register::Rcx as usize], 10, "{label}");
+            assert_eq!(state.gpr[Register::Rsp as usize], rsp, "{label}");
+        }
+    }
+
+    /// `INT n` through a gate with DPL 0 from 32-bit code is `#GP(n * 8 + 2)` with the RIP of the
+    /// instruction itself.
+    #[test]
+    fn a_compat32_int_to_a_dpl0_gate_is_a_gp_with_the_idt_error_code() {
+        for (mut engine, label) in machine_variants() {
+            let mut boot = user_mode_machine_board(UserMode::Compat32, 13);
+            // The gate of vector 0x2e keeps DPL 0 (an interrupt gate, attributes 0x8E).
+            write_phys(
+                &mut boot,
+                USER_IDT_AT + 0x2e * 16,
+                &idt_gate(USER_HANDLER_AT, 0x08, 0),
+            );
+            write_phys(&mut boot, USER_CODE_AT, &[0x40, 0xcd, 0x2e]);
+            let mut state = boot.board.state().clone();
+            let rsp = state.gpr[Register::Rsp as usize];
+            let report = run_machine(&mut boot, &mut state, 2, engine.as_deref_mut());
+            // The #GP is delivered; the run stops at the handler's `IRETQ` (CPL0), which this set does
+            // not execute.
+            assert_eq!(
+                report.exit,
+                PagedCpl0SetExit::Run(RunExit::Unsupported { opcode: 0xcf }),
+                "{label}: {report:?}"
+            );
+            assert_eq!(report.delivered_general_protection_faults, 1, "{label}");
+            assert_eq!(report.instructions_executed, 1, "{label}");
+            assert_eq!(state.rip, USER_HANDLER_AT, "{label}");
+            assert_eq!(state.cs_selector, Some(0x08), "{label}");
+            let frame: Vec<u64> = (0..6)
+                .map(|index| read_qword(&mut boot, KERNEL_FRAME_TOP - 48 + 8 * index))
+                .collect();
+            assert_eq!(
+                frame,
+                [0x2e * 8 + 2, USER_CODE_AT + 1, 0x23, 0x1_0202, rsp, 0x1b],
+                "{label}"
+            );
+        }
+    }
+
     #[test]
     fn compatibility32_fault_handler_returns_and_executes_its_own_decoder() {
         use std::cell::Cell;
         const TARGET: u64 = 0x0080_0000;
-        const TARGET_EIP: u64 = 0x0060_0000;
+        const TARGET_EIP: u64 = TARGET;
         let make_handler = |_: u64, _: u64| {
             let mut handler = vec![0x48, 0xc7, 0xc2];
             handler.extend_from_slice(&0u32.to_le_bytes()); // patched below with PDE address
@@ -16381,10 +16986,10 @@ mod tests {
         write_phys(
             &mut boot,
             USER_GDT + 0x20,
-            &0x00cf_fb20_0000_ffffu64.to_le_bytes(),
+            &0x00cf_fb00_0000_ffffu64.to_le_bytes(),
         );
         boot.board.state_mut().gdtr.as_mut().unwrap().limit = 0x57;
-        write_phys(&mut boot, TARGET, &[0x40, 0x0f]); // INC EAX, then honest unsupported.
+        write_phys(&mut boot, TARGET, &[0x40, 0x0f, 0x05]); // INC EAX, then honest unsupported.
         for (offset, value) in [
             (0u64, TARGET_EIP),
             (8, 0x23),
@@ -16442,7 +17047,7 @@ mod tests {
         );
         assert_eq!(
             report.exit,
-            PagedCpl0SetExit::Run(RunExit::Unsupported { opcode: 0x0f }),
+            PagedCpl0SetExit::Run(RunExit::Unsupported { opcode: 0x05 }),
             "{report:?}"
         );
         assert_eq!(
@@ -19419,7 +20024,7 @@ mod tests {
                     report.exit,
                     PagedCpl0SetExit::Run(RunExit::InstructionBudgetExhausted)
                 );
-                assert_eq!(state.rip, USER_CODE_AT - 0x20_0000 + 1);
+                assert_eq!(state.rip, USER_CODE_AT + 1);
                 assert_eq!(state.gpr[Register::Rax as usize] as u32, 42);
                 let script = source.0.lock().unwrap();
                 if masked || shadow {
@@ -19436,7 +20041,7 @@ mod tests {
                     assert_eq!(state.gpr[Register::Rsp as usize], ENTRY + 0x800);
                     drop(script);
                     let frame = (USER_RSP0 & !15) - 40;
-                    assert_eq!(read_qword(&mut boot, frame), USER_CODE_AT - 0x20_0000);
+                    assert_eq!(read_qword(&mut boot, frame), USER_CODE_AT);
                     assert_eq!(read_qword(&mut boot, frame + 8), 0x23);
                     assert_eq!(read_qword(&mut boot, frame + 24), ENTRY + 0x800);
                     assert_eq!(read_qword(&mut boot, frame + 32), 0x1b);
@@ -19464,7 +20069,7 @@ mod tests {
             frame: [u64; 5],
         }
 
-        /// `count` × `INC EAX` (`40`) and a `0F` the set refuses, run as native Compat32 code at
+        /// `count` × `INC EAX` (`40`) and a `0F 05` the set refuses, run as native Compat32 code at
         /// CPL3 through `run_cpl0_set_paged_turbo` with `IRQ_VECTOR` pending after `after` polls of
         /// the source. `exact` is `TurboHook::exact_irq_poll` (the segmented run), `short` is
         /// `TurboHook::short_quantum`; `interrupts` = false clears IF. `None` on a host without the
@@ -19483,7 +20088,7 @@ mod tests {
             engine.poll_segment = COMPAT_POLL_SEGMENT as i64;
             let mut boot = compatibility_event_board(IRQ_VECTOR);
             let mut code = vec![0x40u8; count];
-            code.push(0x0f);
+            code.extend_from_slice(&[0x0f, 0x05]);
             write_phys(&mut boot, COMPAT_POLL_CODE, &code);
             // The flat CS in the GDT too, so the handler's IRETQ reloads the same base.
             write_phys(
@@ -19592,7 +20197,7 @@ mod tests {
                             };
                             assert_eq!(
                                 run.report.exit,
-                                PagedCpl0SetExit::Run(RunExit::Unsupported { opcode: 0x0f }),
+                                PagedCpl0SetExit::Run(RunExit::Unsupported { opcode: 0x05 }),
                                 "{label}"
                             );
                             assert_eq!(run.state.rip, code + count as u64, "{label}");
@@ -19641,7 +20246,7 @@ mod tests {
                         };
                         assert_eq!(
                             run.report.exit,
-                            PagedCpl0SetExit::Run(RunExit::Unsupported { opcode: 0x0f }),
+                            PagedCpl0SetExit::Run(RunExit::Unsupported { opcode: 0x05 }),
                             "{label}"
                         );
                         assert_eq!(run.state.rip, code + 5000, "{label}");
@@ -20350,7 +20955,7 @@ mod tests {
             assert_eq!(state.cs_selector, Some(0x08));
             assert!(state.nmi_blocked);
             let frame = state.gpr[Register::Rsp as usize];
-            assert_eq!(read_qword(&mut boot, frame), USER_CODE_AT - 0x20_0000);
+            assert_eq!(read_qword(&mut boot, frame), USER_CODE_AT);
             assert_eq!(read_qword(&mut boot, frame + 8), 0x23);
             assert_eq!(read_qword(&mut boot, frame + 24), ENTRY + 0x800);
             assert_eq!(read_qword(&mut boot, frame + 32), 0x1b);
@@ -20362,7 +20967,7 @@ mod tests {
                 .with_iretq_compatibility32();
             let (state, report) = run_set(&mut boot, true, 2, &set);
             assert_eq!(report.instructions_executed, 2);
-            assert_eq!(state.rip, USER_CODE_AT - 0x20_0000 + 1);
+            assert_eq!(state.rip, USER_CODE_AT + 1);
             assert_eq!(state.cs_selector, Some(0x23));
             assert_eq!(state.ss_selector, Some(0x1b));
             assert_eq!(state.gpr[Register::Rsp as usize], ENTRY + 0x800);

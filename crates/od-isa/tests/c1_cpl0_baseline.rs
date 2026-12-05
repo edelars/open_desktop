@@ -59,6 +59,18 @@ const INTENTIONAL_ENCODINGS: &[(&str, &str, fn(&[u8]) -> bool)] = &[
         },
     ),
     (
+        "FF /5 memory (JMP m16:32, m16:64)",
+        "S7-32 Compat32 unification: the far JMP memory forms were not decoded on G0; at CPL0 they are refused without a state change, so the newly decoded forms are excluded from the historical baseline",
+        |bytes| {
+            cpl3_sweep::decode(bytes).is_ok_and(|instruction| {
+                matches!(
+                    instruction.operation,
+                    od_isa::long_decode::Operation::FarJump(_)
+                )
+            })
+        },
+    ),
+    (
         "0F 02, 0F 03",
         "C1-5c: LAR (0F 02 /r) and LSL (0F 03 /r) are decoded and executed",
         |bytes| escape_0f(bytes).is_some_and(|(opcode, _, _)| matches!(opcode, 0x02 | 0x03)),

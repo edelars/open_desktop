@@ -3975,38 +3975,7 @@ fn run_cpl0_set_loop_impl<
             .as_mut()
             .map(|source| &mut **source as &mut dyn FnMut() -> u64);
         let rax_before = state.gpr[od_isa::Register::Rax as usize];
-        let result = if compatibility32 {
-            match od_isa::compatibility32::step_with_effects(
-                state,
-                &mut memory,
-                paging.efer(),
-                context,
-            ) {
-                Ok((od_isa::compatibility32::Step::Retired, defined)) => Ok(Cpl0ProfileSetResult {
-                    exit: Cpl0ProfileSetExit::Run(RunExit::InstructionBudgetExhausted),
-                    instructions_executed: 1,
-                    rflags_defined: defined.apply(current_rflags_defined),
-                }),
-                Ok((od_isa::compatibility32::Step::Unsupported { opcode }, _)) => {
-                    Ok(Cpl0ProfileSetResult {
-                        exit: Cpl0ProfileSetExit::Run(RunExit::Unsupported { opcode }),
-                        instructions_executed: 0,
-                        rflags_defined: current_rflags_defined,
-                    })
-                }
-                Ok((od_isa::compatibility32::Step::InvalidState, _)) => {
-                    Err(Cpl0ProfileSetInputError::WrongMode)
-                }
-                Err(error) => Ok(Cpl0ProfileSetResult {
-                    exit: Cpl0ProfileSetExit::Run(match error {
-                        MemoryError::Architectural(fault) => RunExit::Fault(fault),
-                        other => RunExit::MemoryError(other),
-                    }),
-                    instructions_executed: 0,
-                    rflags_defined: current_rflags_defined,
-                }),
-            }
-        } else if let Some(source) = parallel_rdtsc.as_deref_mut() {
+        let result = if let Some(source) = parallel_rdtsc.as_deref_mut() {
             let mut checked = || {
                 let (value, deadline) = source(instructions_executed)?;
                 parallel_boundary.set(deadline);
@@ -4329,14 +4298,15 @@ fn run_cpl0_set_loop_impl<
             Ok(result) => result,
             Err(error) => break (PagedCpl0SetExit::Rejected(error), page_fault, memory_error),
         };
-        // The opt-in CPL3 IRETQ uses StopAddress to end its Long64 batch. The machine loop owns
-        // the next mode boundary and may continue there (or stop on budget/IRQ policy).
+        // The opt-in CPL3 IRETQ and the far JMP use StopAddress to end their batch where the
+        // instruction mode may change (64-bit mode and compatibility mode follow the code segment).
+        // The machine loop owns the next mode boundary and may continue there (or stop on
+        // budget/IRQ policy). A `SYSCALL` leaves CPL3 and keeps its StopAddress.
         if cpl3
-            && !compatibility32
             && set.has_iretq_compatibility32()
             && result.instructions_executed == 1
             && matches!(result.exit, Cpl0ProfileSetExit::Run(RunExit::StopAddress))
-            && od_isa::execute::cpl3_compatibility32_state(state, paging.efer())
+            && state.cs_selector.is_some_and(|selector| selector & 3 == 3)
         {
             result.exit = Cpl0ProfileSetExit::Run(RunExit::InstructionBudgetExhausted);
         }
@@ -7472,18 +7442,8 @@ mod tests {
     }
 
     #[test]
-    fn compatibility32_fetch_uses_cs_base_and_reports_user_page_fault() {
+    fn compatibility32_fetch_at_eip_reports_user_page_fault() {
         let mut bus = bus(0); // DATA_LINEAR's leaf is absent; its upper levels are user-accessible.
-        let mut state = LongModeState::default();
-        state.rip = 0x400000;
-        state.cs_selector = Some(0x23);
-        state.cs_cache = Some(CodeSegmentDescriptorCache {
-            base: 0x400000,
-            limit: u32::MAX,
-            access: 0xfb,
-            flags: 0xc,
-        });
-        let before = state.clone();
         let mut callback = |_| {};
         let mut memory = adapter(&mut bus, &mut callback);
         let context = AccessContext {
@@ -7491,16 +7451,19 @@ mod tests {
             privilege: PrivilegeLevel::Ring3,
             origin: AccessOrigin::Explicit,
         };
-        let result = od_isa::compatibility32::step(&mut state, &mut memory, EFER, context);
+        // Compatibility mode decodes with the shared decoder: the bytes are fetched at EIP through
+        // the user paging of the adapter.
+        let result = od_isa::long_decode::decode(&mut memory, DATA_LINEAR, context);
         assert!(matches!(
             result,
-            Err(MemoryError::Architectural(ArchitecturalFault {
-                vector: 14,
-                error_code: Some(0x14),
-                linear_address: Some(DATA_LINEAR)
-            }))
+            Err(od_isa::long_decode::DecodeError::Memory(
+                MemoryError::Architectural(ArchitecturalFault {
+                    vector: 14,
+                    error_code: Some(0x14),
+                    linear_address: Some(DATA_LINEAR)
+                })
+            ))
         ));
-        assert_eq!(state, before);
         let fault = memory.page_fault.as_ref().unwrap();
         assert_eq!(fault.fault().linear_address, Some(DATA_LINEAR));
     }

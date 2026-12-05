@@ -10397,3 +10397,41 @@ fn j2d_d2_mxcsr_store_to_active_code_or_pte_invalidates_before_next_load() {
         }
     }
 }
+
+#[test]
+fn compatibility_mode_translates_only_the_register_forms() {
+    let compat = AccessContext {
+        mode: InstructionMode::Compatibility32,
+        ..context()
+    };
+    let admitted = |bytes: &[u8]| {
+        let mut memory = Bytes { at: CODE, bytes };
+        let instruction = od_isa::long_decode::decode(&mut memory, CODE, compat).unwrap();
+        super::jit::admitted(&instruction, super::CodeMode::Compatibility32)
+    };
+    // INC ECX, DEC EDX, MOV EAX,EBX, MOV EAX,imm32, XOR EAX,EAX, SUB EAX,imm8, NOP.
+    for bytes in [
+        &[0x41][..],
+        &[0x4a],
+        &[0x8b, 0xc3],
+        &[0xb8, 1, 0, 0, 0],
+        &[0x33, 0xc0],
+        &[0x83, 0xe8, 0x04],
+        &[0x90],
+    ] {
+        assert!(admitted(bytes), "{bytes:02x?}");
+    }
+    // Stack, memory, branch and string forms stay on the general path.
+    for bytes in [
+        &[0x50][..],
+        &[0x8b, 0x00],
+        &[0xe8, 0, 0, 0, 0],
+        &[0xeb, 0x00],
+        &[0xa4],
+        &[0x01, 0xd8],
+        &[0x89, 0xd8],
+        &[0x64, 0xa1, 0, 0, 0, 0],
+    ] {
+        assert!(!admitted(bytes), "{bytes:02x?}");
+    }
+}
