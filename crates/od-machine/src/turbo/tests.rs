@@ -1198,6 +1198,9 @@ fn relaxed_turbo_words_match_two_way_baselines() {
     // target block is translated, the first word of the site's lookup path is patched into a
     // direct branch to it (`TurboEngine::patch_link`), so the arena's words differ. The other
     // programs end in HLT without a direct jump: their words are unchanged.
+    // REG-PIN stage 7 added the crossing path of a 16-byte SSE access (`SseForm::Move128`): the
+    // "sse" words grow by the crossing check and the helper call of both directions (their
+    // comparison against the general step is in `sse_accesses_across_*` tests).
     // The pinned guest registers (`jit::PIN`) changed every baseline: the entry trampoline loads
     // and `exit_common` stores the pinned registers, the lookup stubs load the table pointer from
     // the context, the exits pass their RIP in x16, every helper call (the memory slow stubs of
@@ -1228,8 +1231,8 @@ fn relaxed_turbo_words_match_two_way_baselines() {
                 0xf4,
             ],
             true,
-            (208, 0x6fe4_0fbb_6eac_3e40),
-            (204, 0x1306_4870_dbe4_5239),
+            (284, 0x22d7_0f50_6a87_2989),
+            (276, 0x9e44_88ad_f2db_8416),
         ),
         (
             "locked",
@@ -6327,6 +6330,116 @@ pub(super) fn sse_access_edge_cases_at_order(user: bool, order: super::MemoryOrd
     }
     if user {
         assert!(in_code > 0 && helper > 0, "{in_code} {helper}");
+    }
+}
+
+/// REG-PIN stage 7: the 16-byte SSE accesses that cross the boundary of two RAM pages, at every
+/// split of the access (the last 1 to 15 bytes of the page), both ways, through 4 KiB pages of the
+/// data and inside the 2 MiB page: generated code makes both spans (`cross128`: the walk of each
+/// page and the bytes of the two, with the accessed and dirty bits the general step sets), with no
+/// general step but the final HLT. Every program makes the access twice (the TLB entries of the
+/// first one serve nothing: the template asks the helper for each crossing access).
+#[test]
+fn sse_accesses_across_a_ram_page_boundary_match_the_general_step() {
+    for (base, name) in [
+        (DATA + 0x2000, "4 KiB pages"),
+        (BIG_PTR + 0x1000, "2 MiB page"),
+    ] {
+        for split in 1..16i32 {
+            for store in [false, true] {
+                let mut asm = Asm::new(CODE);
+                asm.mov_imm(RDI, base);
+                for _ in 0..2 {
+                    if store {
+                        // MOVDQU [rdi - split], xmm6; MOVUPS [rdi - split], xmm6.
+                        asm.enc(
+                            &[0xF3],
+                            false,
+                            false,
+                            &[0x0F, 0x7F],
+                            6,
+                            Rm::M(RDI, -split),
+                            &[],
+                        );
+                    } else {
+                        asm.enc(&[], false, false, &[0x0F, 0x10], 5, Rm::M(RDI, -split), &[]);
+                    }
+                }
+                // The flags of the entry are those a consumer reads: the path takes none.
+                asm.raw(&[0x0F, 0x94, 0xC0]); // sete al
+                asm.raw(&[0x0F, 0x92, 0xC1]); // setb cl
+                asm.raw(&filler(RAX));
+                asm.hlt();
+                let program = asm.bytes;
+                let case = format!(
+                    "{name}, split {split}, {}",
+                    if store { "store" } else { "load" }
+                );
+                let prepare = |machine: &mut Machine| {
+                    machine.code(CODE, &program);
+                    randomize(machine, &mut Rng::new(0x5742));
+                    machine.sse(0x5743);
+                };
+                let (relaxed, tso) = Case::new(&case, 1, &prepare)
+                    .program(&program)
+                    .check_both_orders();
+                for outcome in [&relaxed, &tso] {
+                    assert_eq!(outcome.report.exit, "Run(Halted)", "{case}");
+                    assert_eq!(
+                        outcome.stats.general_steps, 1,
+                        "{case}: {:?}",
+                        outcome.stats
+                    );
+                    assert!(
+                        outcome.stats.sse_cross_page_accesses >= 2,
+                        "{case}: {:?}",
+                        outcome.stats
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A 16-byte SSE access across a page boundary that the engine leaves to the general step, each
+/// against it: into or out of a page that is not present (`#PF` of the general step with no byte
+/// stored), out of the read-only page, into ROM, a store into the page table window and into the
+/// code pages of the program (watched), a load out of the MMIO page, and a second page that is not
+/// canonical.
+#[test]
+fn sse_accesses_across_a_page_the_engine_leaves_match_the_general_step() {
+    let cases: [(&str, u64); 7] = [
+        ("into unmapped", UNMAPPED - 8),
+        ("out of read-only", AFTER_READ_ONLY - 8),
+        ("into rom", ROM_LINEAR - 8),
+        ("out of mmio", MMIO_LINEAR + 0x1000 - 8),
+        ("into non-canonical", 0x0000_7FFF_FFFF_FFF8),
+        ("into page table window", PD_WINDOW - 8),
+        ("into code", CODE + 0x1000 - 8),
+    ];
+    for (name, address) in cases {
+        for store in [false, true] {
+            let mut asm = Asm::new(CODE);
+            asm.mov_imm(RDI, address);
+            if store {
+                asm.enc(&[0xF3], false, false, &[0x0F, 0x7F], 6, Rm::M(RDI, 0), &[]);
+            } else {
+                asm.enc(&[], false, false, &[0x0F, 0x10], 5, Rm::M(RDI, 0), &[]);
+            }
+            asm.raw(&filler(RAX));
+            asm.hlt();
+            let program = asm.bytes;
+            let prepare = |machine: &mut Machine| {
+                machine.code(CODE, &program);
+                randomize(machine, &mut Rng::new(0x5744));
+                machine.sse(0x5745);
+                machine.idt();
+            };
+            let case = format!("{name}, {}", if store { "store" } else { "load" });
+            Case::new(case, 1, &prepare)
+                .program(&program)
+                .check_both_orders();
+        }
     }
 }
 

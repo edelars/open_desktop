@@ -3749,6 +3749,51 @@ impl<'e> Ctx<'e> {
         self.asm.cbnz_to(true, 15, exit);
     }
 
+    /// The 16 bytes of a `Move128` at the host address in x13 (the whole access on one page):
+    /// the XMM register of the context and the host memory, in the memory order of the run.
+    fn move128(&mut self, store: bool, xmm: u8) {
+        let at = |xmm: u8| 16 * i32::from(xmm);
+        self.xmm_reload();
+        if store {
+            self.asm.emit(a64::ldp(T0, T1, 16, at(xmm)));
+            if self.memory_order == super::MemoryOrder::Tso {
+                self.asm.emit(0xD503_3ABF); // DMB ISHST
+            }
+            self.asm.emit(a64::stp(T0, T1, 13, 0));
+        } else {
+            self.asm.emit(a64::ldp(T0, T1, 13, 0));
+            if self.memory_order == super::MemoryOrder::Tso {
+                self.asm.emit(0xD503_39BF); // DMB ISHLD
+            }
+            self.asm.emit(a64::stp(T0, T1, 16, at(xmm)));
+        }
+    }
+
+    /// REG-PIN stage 7: the 16 bytes of a `Move128` that crosses a page boundary, through
+    /// `cross128_helper`: the helper makes the whole access (the general step's walk of both
+    /// pages, the accessed and dirty bits, the bytes) and fills both TLB entries; status 0 means
+    /// the instruction retired, 1 that the general step runs it. The instruction changes no flag:
+    /// the entry NZCV goes through the context across the call, as for `pcmpistri_helper`.
+    fn cross128(&mut self, store: bool, xmm: u8) {
+        let exit = self.exit_before();
+        {
+            let asm = &mut self.asm;
+            asm.emit(a64::mrs_nzcv(16));
+            asm.emit(a64::str_imm(8, 16, 21, super::CTX_NZCV));
+            emit_pins(asm, self.gpr, false);
+            asm.emit(a64::mov_reg(true, 0, 21));
+            asm.mov_imm64(1, u64::from(xmm));
+            asm.mov_imm64(2, u64::from(store));
+            asm.emit(a64::mov_reg(true, 3, ADDR));
+            asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_CROSS128_HELPER));
+            asm.emit(a64::blr(16));
+            emit_pins(asm, self.gpr, true);
+            asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
+            asm.emit(a64::msr_nzcv(16));
+        }
+        self.asm.cbnz_to(true, 0, exit);
+    }
+
     fn emit_sse(&mut self, form: SseForm) -> bool {
         let at = |xmm: u8| 16 * i32::from(xmm);
         self.xmm_gate();
@@ -3801,22 +3846,34 @@ impl<'e> Ctx<'e> {
             } => {
                 self.address(&mem, false);
                 if aligned {
+                    // 16-byte aligned: the access stays on the page (the #GP of a misaligned
+                    // operand comes first).
                     self.aligned128();
-                }
-                self.host128(store);
-                self.xmm_reload();
-                if store {
-                    self.asm.emit(a64::ldp(T0, T1, 16, at(xmm)));
-                    if self.memory_order == super::MemoryOrder::Tso {
-                        self.asm.emit(0xD503_3ABF); // DMB ISHST
-                    }
-                    self.asm.emit(a64::stp(T0, T1, 13, 0));
+                    self.host128(store);
+                    self.move128(store, xmm);
                 } else {
-                    self.asm.emit(a64::ldp(T0, T1, 13, 0));
-                    if self.memory_order == super::MemoryOrder::Tso {
-                        self.asm.emit(0xD503_39BF); // DMB ISHLD
+                    // REG-PIN stage 7: any 16-byte offset of the page, so the access may cross
+                    // into the next one (offsets 0xff1..=0xfff): the two spans of a crossing are
+                    // made in generated code ([`Self::cross128`]) rather than leaving to the
+                    // general step. `tbnz` and `add_imm` leave the flags of the guest alone.
+                    let single = self.asm.label();
+                    let cross = self.asm.label();
+                    let done = self.asm.label();
+                    {
+                        let asm = &mut self.asm;
+                        // Bit 12 of `(ADDR & 0xfff) + 15`: the low 12 bits of ADDR are at
+                        // least 0xff1, so the 16 bytes end on the next page.
+                        asm.emit(a64::and_imm(true, 15, ADDR, 0xfff).unwrap());
+                        asm.emit(a64::add_imm(true, 15, 15, 15, false));
+                        asm.tbnz_to(15, 12, cross);
                     }
-                    self.asm.emit(a64::stp(T0, T1, 16, at(xmm)));
+                    self.asm.bind(single);
+                    self.host128(store);
+                    self.move128(store, xmm);
+                    self.asm.b_to(done);
+                    self.asm.bind(cross);
+                    self.cross128(store, xmm);
+                    self.asm.bind(done);
                 }
             }
             SseForm::Copy { dst, src } => {

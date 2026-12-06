@@ -443,6 +443,8 @@ pub(crate) struct TurboCtx {
     pub scas_helper: usize, // 288
     /// REG-PIN stage 6: PCMPISTRI of generated code (`pcmpistri_helper`), both operands in XMM.
     pub pcmpistri_helper: usize, // 296
+    /// REG-PIN stage 7: the 16-byte access across a page boundary of an SSE template (`cross128`).
+    pub cross128_helper: usize, // 304
 }
 
 pub(crate) const CTX_BUDGET: u32 = 0;
@@ -475,6 +477,7 @@ pub(crate) const CTX_CR0_VALUE: u32 = 272;
 pub(crate) const CTX_CR4_VALUE: u32 = 280;
 pub(crate) const CTX_SCAS_HELPER: u32 = 288;
 pub(crate) const CTX_PCMPISTRI_HELPER: u32 = 296;
+pub(crate) const CTX_CROSS128_HELPER: u32 = 304;
 // S7-32: the fields generated code reaches by these offsets are where the offsets say.
 const _: () = assert!(std::mem::offset_of!(TurboCtx, xmm) == CTX_XMM as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, cmps_helper) == CTX_CMPS_HELPER as usize);
@@ -492,6 +495,8 @@ const _: () = assert!(std::mem::offset_of!(TurboCtx, cr4_value) == CTX_CR4_VALUE
 const _: () = assert!(std::mem::offset_of!(TurboCtx, scas_helper) == CTX_SCAS_HELPER as usize);
 const _: () =
     assert!(std::mem::offset_of!(TurboCtx, pcmpistri_helper) == CTX_PCMPISTRI_HELPER as usize);
+const _: () =
+    assert!(std::mem::offset_of!(TurboCtx, cross128_helper) == CTX_CROSS128_HELPER as usize);
 
 /// The code mode of a run: which generated code the engine may run (ADR-0023 decision 7). It is a
 /// key of the code cache (`blocks`, `singles`, `crossings`), computed once per run by the set loop
@@ -1193,6 +1198,9 @@ pub struct TurboStats {
     /// REG-PIN stage 4: scalar RAM accesses of generated code across a page boundary made by the
     /// memory helper (`cross_page_access`) instead of the general step.
     pub cross_page_accesses: u64,
+    /// REG-PIN stage 7: 16-byte SSE accesses of generated code across a page boundary made by
+    /// their template (`cross128`) instead of the general step.
+    pub sse_cross_page_accesses: u64,
     /// S7-32: reads of generated code served from ROM (as the general step's `rom_read`).
     pub rom_reads: u64,
     /// S7-32: REPE CMPS executions of generated code (`cmps_helper`).
@@ -1278,6 +1286,9 @@ impl TurboStats {
         self.cross_page_accesses = self
             .cross_page_accesses
             .saturating_add(other.cross_page_accesses);
+        self.sse_cross_page_accesses = self
+            .sse_cross_page_accesses
+            .saturating_add(other.sse_cross_page_accesses);
         self.rom_reads = self.rom_reads.saturating_add(other.rom_reads);
         self.cmps_calls = self.cmps_calls.saturating_add(other.cmps_calls);
         self.scas_calls = self.scas_calls.saturating_add(other.scas_calls);
@@ -1433,6 +1444,7 @@ impl TurboEngine {
             cr4_value: 0,
             scas_helper: scas_helper as *const () as usize,
             pcmpistri_helper: pcmpistri_helper as *const () as usize,
+            cross128_helper: cross128_helper as *const () as usize,
         });
         let mut engine = Box::new(Self {
             engine_index,
@@ -4873,6 +4885,196 @@ fn fill128(
         engine.refuse(Refusal::Watched, address);
         fallback
     }
+}
+
+/// REG-PIN stage 7: a 16-byte access of an SSE template that crosses a page boundary
+/// (`cross128`), made as the general step makes it (`access_long64_2m_ram_vector`): the first
+/// span's walk and its region, then the second span's, then, for a store, the dirty bits of both
+/// leaves, the room of the code page generations and the two spans of bytes (the first first).
+/// The template's XMM register (`ctx.xmm` of `xmm`) is the operand. Status 0: done, both TLB
+/// entries filled; 1: the general step runs the instruction (nothing stored; at worst the
+/// accessed bit of a page whose walk it repeats).
+unsafe extern "C" fn cross128_helper(
+    ctx: *mut TurboCtx,
+    xmm: u64,
+    write: u64,
+    address: u64,
+) -> u64 {
+    // SAFETY: called only from generated code during `TurboEngine::run`, which set `env`.
+    let ctx = unsafe { &mut *ctx };
+    let register = ctx.xmm as *mut [u8; 16];
+    if register.is_null() {
+        return 1;
+    }
+    // SAFETY: `ctx.xmm` is the XMM array of the run's FP member (16 bytes a register).
+    let operand = unsafe { &mut *register.add((xmm & 0xf) as usize) };
+    // SAFETY: the run's environment, as in `mem_helper`.
+    let env = unsafe { &mut *ctx.env };
+    let engine = unsafe { &mut *env.engine };
+    if cross128(engine, env, address, write != 0, operand) {
+        engine.stats.sse_cross_page_accesses += 1;
+        0
+    } else {
+        1
+    }
+}
+
+/// [`cross128_helper`] of an access at `address` with the bytes in `operand` (the XMM register of
+/// the run). `false`: the general step runs the instruction.
+fn cross128(
+    engine: &mut TurboEngine,
+    env: &mut RunEnv<'_>,
+    address: u64,
+    write: bool,
+    operand: &mut [u8; 16],
+) -> bool {
+    if env
+        .native_stop
+        .is_some_and(|stop| stop.load(Ordering::Acquire) != 0)
+    {
+        return false;
+    }
+    // Two separate RAM writes are only equivalent to the general step while the engine owns the
+    // interleaved memory turn, as for a scalar split (`cross_page_access`).
+    if write && env.ram.execution_mode() != crate::ExecutionMode::Interleaved {
+        engine.stats.tlb_fallbacks += 1;
+        engine.refuse(Refusal::CrossPage, address);
+        return false;
+    }
+    let kind = if write {
+        WalkKind::Write
+    } else {
+        WalkKind::Read
+    };
+    let second = (address | 0xfff).wrapping_add(1);
+    let first_len = second.wrapping_sub(address) as usize;
+    let spans = [(address, first_len), (second, 16 - first_len)];
+    // The general step's order: the first span's walk, its region, the second span's walk, its
+    // region. A walk that succeeds leaves the accessed bits of the entries it reached (the dirty
+    // bit of no leaf yet), and nothing of the operand moves before both spans are there.
+    let mut walks = [None, None];
+    for (slot, &(span, len)) in walks.iter_mut().zip(&spans) {
+        let Some(walk) = engine.stabilize_walk(env, span, kind) else {
+            engine.stats.tlb_fallbacks += 1;
+            engine.refuse(Refusal::Walk, span);
+            return false;
+        };
+        if !apply_ad(&walk, false) {
+            engine.stats.tlb_fallbacks += 1;
+            engine.refuse(Refusal::Walk, span);
+            return false;
+        }
+        if !matches!(
+            env.ram
+                .locate_region_kind(GuestPhysicalAddress::new(walk.physical), len as u64),
+            Ok(crate::MemoryRegionKind::Ram)
+        ) {
+            engine.stats.tlb_fallbacks += 1;
+            engine.refuse(Refusal::NotRam, span);
+            return false;
+        }
+        *slot = Some(walk);
+    }
+    let [Some(first), Some(last)] = walks else {
+        return false;
+    };
+    let parts = [(first.physical, first_len), (last.physical, 16 - first_len)];
+    if write {
+        // The dirty bits come after both pages validated, as the general step commits them after
+        // its two walks, and before its `store_bytes` checks the room of the generations.
+        if !apply_ad(&first, true) || !apply_ad(&last, true) {
+            engine.stats.tlb_fallbacks += 1;
+            engine.refuse(Refusal::Walk, address);
+            return false;
+        }
+        // The two spans can alias one physical page: its generation takes both parts.
+        for &(physical, _) in &parts {
+            let page = physical >> 12;
+            let bytes = parts
+                .iter()
+                .filter(|(other, _)| other >> 12 == page)
+                .map(|(_, len)| *len as u64)
+                .sum::<u64>();
+            let Ok(generation) = env
+                .ram
+                .code_page_generation(GuestPhysicalAddress::new(physical))
+            else {
+                engine.stats.tlb_fallbacks += 1;
+                engine.refuse(Refusal::NotRam, physical);
+                return false;
+            };
+            if generation.checked_add(bytes).is_none() {
+                engine.stats.tlb_fallbacks += 1;
+                engine.refuse(Refusal::Walk, address);
+                return false;
+            }
+        }
+        // A write the TLB must not make: a table frame, bytes of translated code or a table of a
+        // walk (the general step makes it, with the code cache through its journal).
+        for &(physical, len) in &parts {
+            let page = physical >> 12;
+            if engine.pt_frames.contains_key(&page)
+                || engine.overlaps_code(page, physical & 0xfff, len as u64)
+                || env
+                    .ram
+                    .code_watch_any(GuestPhysicalAddress::new(page << 12))
+                || first
+                    .tables
+                    .iter()
+                    .flatten()
+                    .chain(last.tables.iter().flatten())
+                    .any(|table| table.get() >> 12 == page)
+            {
+                engine.stats.tlb_fallbacks += 1;
+                engine.refuse(Refusal::Watched, address);
+                return false;
+            }
+        }
+        #[cfg(not(feature = "turbo-weak-order"))]
+        if engine.memory_order == MemoryOrder::Tso {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        }
+        let mut at = 0usize;
+        for &(physical, len) in &parts {
+            let range = at..at + len;
+            if env
+                .ram
+                .store_bytes(
+                    GuestPhysicalAddress::new(physical),
+                    &operand[range],
+                    &mut |_| {},
+                )
+                .is_err()
+            {
+                return false;
+            }
+            at += len;
+        }
+    } else {
+        // The register of the run changes only once both spans are read (a failed read leaves it
+        // as the general step's own failed access would).
+        let mut bytes = [0u8; 16];
+        let mut at = 0usize;
+        for &(physical, len) in &parts {
+            let range = at..at + len;
+            if env
+                .ram
+                .load_bytes(GuestPhysicalAddress::new(physical), &mut bytes[range])
+                .is_err()
+            {
+                return false;
+            }
+            at += len;
+        }
+        *operand = bytes;
+        #[cfg(not(feature = "turbo-weak-order"))]
+        if engine.memory_order == MemoryOrder::Tso {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        }
+    }
+    engine.fill_fast(env, address, &first, write);
+    engine.fill_fast(env, second, &last, write);
+    true
 }
 
 /// The end of a logical quantum the set loop offers the board for a fast transition: the
