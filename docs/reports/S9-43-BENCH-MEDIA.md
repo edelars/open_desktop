@@ -84,6 +84,13 @@ Runner — `cargo build --release -p od-runner --offline`.
 | Windows Setup, `--nvme-image`, `--guest windows` | 3 200 000 000 | остановка `MemoryError(Backend(… UnreadableRegion(Mmio)))` через 9 014 439 инструкций на чтении MMIO `0xFC004000` (BAR0 контроллера NVMe), 46 команд чтения (6 083 сектора, 3,0 МиБ) |
 | Windows Setup, `--nvme-pci`, `--guest windows` | 50 000 000 | бюджет исчерпан в `bootmgr`, RIP `0x7bb1795`, 208 команд чтения (12 571 сектор, 6,1 МиБ), отказа устройства нет |
 
+Памяти прогона по умолчанию не хватает WinPE: `bootmgr` авторизован по
+`db`, читает носитель и останавливается на 1,563 млрд инструкций с экраном
+Windows Recovery «There isn't enough memory available to create a ramdisk
+device» (`0xc0000017`). С `--ram-mib 4096` носитель Setup грузит `boot.wim`
+(624 МиБ чтения) и доходит до бюджета (32 млрд инструкций, 12 с);
+подробности — [ISSUE-832](../KNOWN_ISSUES.md#issue-832--решена-windows-setup-перезапускает-машину-на-07-млрд-инструкций).
+
 То есть оба медиа читаются прошивкой как NVMe-диск: ядро Debian загружается
 с ESP и исполняется до отказа декодера на `CS: JMP rel32` (класс префиксов
 [ISSUE-810](../KNOWN_ISSUES.md#issue-810--сегментные-переопределения-и-префиксы-в-compat32-принятые-расхождения-и-неизменённые-отказы-long64)),

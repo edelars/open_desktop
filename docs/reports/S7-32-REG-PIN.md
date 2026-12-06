@@ -857,20 +857,34 @@ NVRAM побитно совпадает, COM1 и снимок остановки
 прошивки), входы разные — числа сравнимы только между собой.
 
 **W32** — Windows с носителя `work/media/windows-11-26300.9457-setup.raw`
-(`boot-firmware --guest windows --cpu-loop unified --nvme-pci --budget
-32000000000`), по три прогона на сторону:
+(`boot-firmware --guest windows --cpu-loop unified --ram-mib 4096 --disk
+…,ro --nvme-pci --nvram-in sb-defaults.nv --budget 32000000000`, без
+`--tpm`: с ним число инструкций между прогонами не воспроизводится),
+по пять прогонов на сторону:
 
 | Сторона | Прогоны, с | Медиана, с | Остановка |
 |---|---|---:|---|
-| ветка `8623d27` | 23,83 / 24,08 / 25,34 | **24,08** | `Run(StopRequested)` после 698 958 993 инструкций, 5 961 команда чтения NVMe |
-| `main` `72ab901` | 23,97 / 24,24 / 24,23 | **24,23** | `Run(StopRequested)` после 698 956 067 инструкций, 5 961 команда чтения NVMe |
+| ветка `8623d27` | 11,97 / 12,29 / 12,85 / 12,72 / 12,40 | **12,40** | бюджет, 32 млрд инструкций, `cpl3_retired` 2 614 454, `cr3_changes` 52 747 |
+| `main` `72ab901` | 13,60 / 12,63 / 12,37 / 12,38 / 12,34 | **12,38** | бюджет, 32 млрд инструкций, `cpl3_retired` 2 195 688, `cr3_changes` 52 631 |
 
-Разница 0,6 %, интервалы пересекаются (23,83–25,34 против 23,97–24,24) —
-ускорения не подтверждено. **Бюджет 32 млрд не достигается:** гость сам
-перезапускает машину после ~0,699 млрд инструкций (в COM1 гость ничего не
-пишет), поэтому W32 здесь — время до этой остановки, а не прогон на 32 млрд.
-Снимок остановки у сторон побитно совпадает, COM1 отличается строками
-прошивки.
+Разница 0,2 %, интервалы пересекаются (11,97–12,85 против 12,34–13,60) —
+различия не подтверждено. Внутри стороны прогоны воспроизводятся побитно
+(NVRAM и снимок остановки, `cpl3_retired` и `cr3_changes` совпадают); между
+сторонами NVRAM совпадает, COM1 у гостя пуст.
+
+**Первая попытка W32 была неверной.** Прогон с `--nvme-image` (образ в
+памяти) и seed'ом Linux (`seed.nv`, без Secure Boot) не авторизовал
+`bootmgr` и кончился `Run(StopRequested)` через 0,699 млрд инструкций;
+поэтому 24 с в таблице выше — время неудавшейся загрузки, а не W32. На
+маршруте приёмки S7-32 (`--disk …,ro --nvram-in sb-defaults.nv`) `bootmgr`
+авторизован (`OD-FW S7-32 image authorized by db` ×2), но машина
+перезапускалась на 1,563 млрд инструкций: кадр — экран Windows Recovery
+«Your PC/Device needs to be repaired. There isn't enough memory available to
+create a ramdisk device. Error code: 0xc0000017». Диск исправен: это сам
+`bootmgr` прочитал носитель (5 966 команд, 9,6 МиБ) и не смог создать
+ramdisk под `boot.wim`. С `--ram-mib 4096` прогон читает 624 МиБ (`boot.wim`
+грузится) и доходит до бюджета; при 32 млрд — 12 с. Подробности —
+[ISSUE-832](../KNOWN_ISSUES.md#issue-832--решена-windows-setup-перезапускает-машину-на-07-млрд-инструкций).
 
 Повторить:
 
@@ -881,11 +895,10 @@ python3 tools/bench/linux_boot_perf.py record --budget 3200000000 --label <ме�
 
 # W32
 target/release/od-runner boot-firmware --image work/cpu-core-perf/inputs/firmware.bin \
-  --nvme-image work/media/windows-11-26300.9457-setup.raw --nvme-pci --guest windows \
-  --cpu-loop unified --budget 32000000000 \
-  --com1-out <com1> --nvram-in work/cpu-core-perf/inputs/seed.nv \
-  --nvram-out <nvram> --stop-snapshot <stop.json>
+  --ram-mib 4096 --disk work/media/windows-11-26300.9457-setup.raw,ro --nvme-pci \
+  --guest windows --cpu-loop unified --nvram-in <sb-defaults.nv> --budget 32000000000 \
+  --com1-out <com1> --nvram-out <nvram> --stop-snapshot <stop.json>
 ```
 
 Сырые записи K3200 и артефакты W32 — в `work/cpu-core-perf/` обеих копий,
-в Git не входят. Остановку W32 на носителе Setup — [ISSUE-832](../KNOWN_ISSUES.md#issue-832--windows-setup-перезапускает-машину-после-07-млрд-инструкций).
+в Git не входят. 
