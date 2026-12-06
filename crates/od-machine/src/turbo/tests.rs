@@ -4920,7 +4920,7 @@ const TEMPLATES: &[Template] = &[
     },
     Template {
         name: "pcmpistri",
-        variants: 24,
+        variants: 32,
         jit: yes,
         emit: pcmpistri,
     },
@@ -5799,11 +5799,14 @@ fn repe_scas_after_a_refused_element_continues_in_the_general_step() {
 
 /// REG-PIN stage 6: PCMPISTRI with both operands in XMM registers (base registers through REX.R
 /// and REX.B), the immediate over the aggregation (`imm8[3:2]`), the polarity (`imm8[5:4]`), the
-/// mask/index output (`imm8[6]`) and the length unit (`imm8[1]`).
+/// mask/index output (`imm8[6]`) and the length unit (`imm8[0]`: byte or word).
 fn pcmpistri(asm: &mut Asm, rng: &mut Rng, v: u64) {
     let (first, second) = (rng.below(16) as u8, rng.below(16) as u8);
-    let immediates: [u8; 12] = [
-        0x00, 0x02, 0x04, 0x06, 0x0a, 0x12, 0x16, 0x1a, 0x40, 0x41, 0x44, 0x61,
+    // Every aggregation (imm8[3:2]), polarity (imm8[5:4]), output (imm8[6]) and both length
+    // units (imm8[0]: byte and word) at least once.
+    let immediates: [u8; 16] = [
+        0x00, 0x01, 0x04, 0x05, 0x08, 0x09, 0x0c, 0x0d, 0x10, 0x11, 0x20, 0x21, 0x30, 0x31, 0x40,
+        0x41,
     ];
     let mut bytes = vec![0x66];
     let rex = 0x40 | if first >= 8 { 0x04 } else { 0 } | if second >= 8 { 0x01 } else { 0 };
@@ -5811,7 +5814,7 @@ fn pcmpistri(asm: &mut Asm, rng: &mut Rng, v: u64) {
         bytes.push(rex);
     }
     bytes.extend([0x0F, 0x3A, 0x63, 0xc0 | (first & 7) << 3 | (second & 7)]);
-    bytes.push(immediates[(v % 12) as usize]);
+    bytes.push(immediates[(v % 16) as usize]);
     asm.raw(&bytes);
 }
 

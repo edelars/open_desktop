@@ -46,8 +46,8 @@ turbo: `plan` (`crates/od-machine/src/turbo/jit.rs`) при допуске
 
 | Тест | Что покрывает |
 |---|---|
-| `turbo::tests::repe_scas_matches_the_general_step` | Семейство `scas` (24 варианта: 4 ширины × 64/32-битные адреса × счёт 0 / несколько равных / больше предела; регион обнулён в сгенерированном коде REP STOSQ), 6 зёрен, оба порядка памяти, разностное сравнение состояния, RAM и отчёта с общим шагом после каждого вызова; все варианты доходят до конечного HLT |
-| `turbo::tests::repe_scas_after_a_refused_element_continues_in_the_general_step` | Скан из последнего qword страниц данных в неотображённую страницу: после одного сравнения помощник отказывает, прогресс и флаги зафиксированы, общий шаг продолжает и отдаёт `#PF` следующего элемента (`RIP` инструкции, RCX = 3, RDI + 8, ZF = 1) |
+| `turbo::tests::repe_scas_matches_the_general_step` | Семейство `scas` (24 варианта: 4 ширины × 64/32-битные адреса × счёт 0 / несколько равных / больше предела; регион обнулён в сгенерированном коде REP STOSQ), 6 зёрен, `Relaxed` (второй порядок не проверяется), разностное сравнение состояния, RAM и отчёта с общим шагом после каждого вызова; все варианты доходят до конечного HLT |
+| `turbo::tests::repe_scas_after_a_refused_element_continues_in_the_general_step` | Скан из последнего qword страниц данных в неотображённую страницу: после одного сравнения помощник отказывает, общий шаг повторяет REPE SCAS с входного состояния и отдаёт `#PF` следующего элемента (`RIP` инструкции, RCX = 3, RDI + 8, ZF = 1) |
 | `turbo::tests::pinned::repe_scas_sees_the_pinned_registers_and_keeps_flags_on_a_zero_count` | Закреплённые RCX/RDI на входе и выходе, сохранение CF/PF и отсутствие ZF при нулевом счёте, флаги последнего сравнения иначе, `scas_calls > 0` |
 | `turbo::tests::every_template_variant_is_admitted_as_declared`, `cpl3::cpl3_template_exclusions_are_the_forms_with_cpl0_rules` | Декларация `jit: yes` семейства и его исключение на CPL3 |
 
