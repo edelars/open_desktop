@@ -5868,13 +5868,9 @@ pub fn load_firmware_image_multi_candidate(
     image: &[u8],
     config: &FirmwareBoardConfig,
 ) -> Result<LoadedFirmwareBoard, FirmwareBoardError> {
-    if config.nvme.len() < 2
-        || !config.linux_profile
-        || !config.nvme_pci
-        || !(1..=2).contains(&config.vcpu_count)
-    {
+    if !is_multi_nvme_candidate_config(config) {
         return Err(FirmwareBoardError::Config(
-            "S8-20 candidate needs multiple PCI NVMe and one or two firmware vCPUs",
+            "S8-20 candidate needs multiple PCI NVMe, Linux profile and 1..=4 firmware vCPUs",
         ));
     }
     load_firmware_image_inner_with_display_profile(
@@ -5886,6 +5882,14 @@ pub fn load_firmware_image_multi_candidate(
         false,
         true,
     )
+}
+
+#[cfg(any(test, feature = "s8-20-nvme-fixture"))]
+fn is_multi_nvme_candidate_config(config: &FirmwareBoardConfig) -> bool {
+    config.nvme.len() >= 2
+        && config.linux_profile
+        && config.nvme_pci
+        && (1..=MAX_VCPUS).contains(&config.vcpu_count)
 }
 
 /// Shared loader. `pci` is registered only when `config.pci_ecam` is set; the
@@ -6963,9 +6967,7 @@ fn load_firmware_image_inner_with_display_profile(
         {
             allow_multi_candidate
                 && cfg!(feature = "s8-20-nvme-fixture")
-                && config.linux_profile
-                && config.nvme_pci
-                && (1..=2).contains(&config.vcpu_count)
+                && is_multi_nvme_candidate_config(config)
                 && !display_pci_test_profile
         },
     )?

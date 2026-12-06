@@ -640,7 +640,7 @@ fn candidate_three_real_disks_survive_fresh_board_reset_in_order() {
         linux_profile: true,
         acpi_pm: true,
         acpi_tables: true,
-        vcpu_count: 2,
+        vcpu_count: 4,
         ..Default::default()
     };
     let code = [0xb0, 6, 0x66, 0xba, 0x0c, 0x06, 0xee, 0xf4];
@@ -648,6 +648,7 @@ fn candidate_three_real_disks_survive_fresh_board_reset_in_order() {
     assert!(load_firmware_image(&rom, &config).is_err());
     assert!(load_firmware_image_multi_candidate(&fixture_minor(&code, 19), &config).is_err());
     let mut board = load_firmware_image_multi_candidate(&rom, &config).unwrap();
+    assert_eq!(board.vcpu_count(), 4);
     assert!(board.nvme_at(3).is_none());
     for (i, path) in paths.iter().enumerate() {
         let handle = board.nvme_at(i).unwrap();
@@ -706,6 +707,51 @@ fn candidate_three_real_disks_survive_fresh_board_reset_in_order() {
     target_arch = "aarch64"
 ))]
 #[test]
+fn multi_nvme_candidate_loader_accepts_four_vcpus_with_two_or_three_controllers() {
+    use od_machine::{
+        FirmwareBoardConfig, NvmeConfig, load_firmware_image, load_firmware_image_multi_candidate,
+    };
+
+    let rom = fixture_minor(&[0xf4], 20);
+    for count in [2, 3] {
+        let mut nvme = Vec::with_capacity(count);
+        for index in 0..count {
+            let mut config = NvmeConfig::default();
+            if index > 0 {
+                config.serial[11] = b'1' + index as u8;
+                config.namespace_uuid[0] ^= index as u8;
+                config.subsystem_uuid[0] ^= index as u8;
+            }
+            nvme.push(config);
+        }
+        let config = FirmwareBoardConfig {
+            nvme,
+            nvme_pci: true,
+            pci_ecam: true,
+            linux_profile: true,
+            acpi_pm: true,
+            acpi_tables: true,
+            vcpu_count: 4,
+            ..Default::default()
+        };
+
+        // The candidate path validates a ROM advertising handoff v1.20 and builds
+        // the board; the ordinary loader keeps its production multi-controller guard.
+        assert!(load_firmware_image(&rom, &config).is_err());
+        let board = load_firmware_image_multi_candidate(&rom, &config)
+            .unwrap_or_else(|error| panic!("{count} NVMe with four vCPUs: {error}"));
+        assert_eq!(board.vcpu_count(), 4);
+        assert!(board.nvme_at(count - 1).is_some());
+        assert!(board.nvme_at(count).is_none());
+    }
+}
+
+#[cfg(all(
+    feature = "s8-20-nvme-fixture",
+    target_os = "macos",
+    target_arch = "aarch64"
+))]
+#[test]
 fn candidate_runner_attaches_three_disks_and_reports_order_across_reset() {
     let dir = std::env::temp_dir().join(format!(
         "od-three-runner-{}-{}",
@@ -735,7 +781,7 @@ fn candidate_runner_attaches_three_disks_and_reports_order_across_reset() {
             "--budget",
             "100",
             "--vcpus",
-            "2",
+            "4",
             "--cpu-loop",
             "unified",
             "--guest",
