@@ -8250,12 +8250,42 @@ fn table_watch_memo_warm_hit_and_dma_remap_use_current_membership() {
         Some(1)
     );
 
+    engine.get().watch_tables_all_hit = true;
     let hits = engine.get().table_watch_memo.hits;
-    let tables = [Some(GuestPhysicalAddress::new(PT_A)), None, None, None];
-    engine
+    let tables = [
+        Some(GuestPhysicalAddress::new(PML4_A)),
+        Some(GuestPhysicalAddress::new(PDPT_A)),
+        Some(GuestPhysicalAddress::new(PD_A)),
+        Some(GuestPhysicalAddress::new(PT_A)),
+    ];
+    let (new, leaf, sequence) = engine
         .get()
         .watch_tables(machine.bus.physical_memory(), &tables);
-    assert!(engine.get().table_watch_memo.hits > hits);
+    assert_eq!((new, leaf, sequence), (false, table_frame, 0));
+    assert_eq!(engine.get().table_watch_memo.hits, hits + 4);
+
+    // A 2MiB walk has three table frames, with PD_A now also used as its leaf table role.
+    let three_level = [
+        Some(GuestPhysicalAddress::new(PML4_A)),
+        Some(GuestPhysicalAddress::new(PDPT_A)),
+        Some(GuestPhysicalAddress::new(PD_A)),
+        None,
+    ];
+    let (new_role, _, role_sequence) = engine
+        .get()
+        .watch_tables(machine.bus.physical_memory(), &three_level);
+    assert!(!new_role);
+    assert_eq!(role_sequence, 0);
+    assert_eq!(
+        engine.get().table_watch_memo.levels_for(PD_A >> 12),
+        Some(3)
+    );
+    let hits = engine.get().table_watch_memo.hits;
+    let (new, leaf, sequence) = engine
+        .get()
+        .watch_tables(machine.bus.physical_memory(), &three_level);
+    assert_eq!((new, leaf, sequence), (false, PD_A >> 12, 0));
+    assert_eq!(engine.get().table_watch_memo.hits, hits + 3);
 
     machine.state.rip = CODE;
     machine.state.activity = Some(CpuActivity::Running);
@@ -8291,6 +8321,186 @@ fn table_watch_memo_warm_hit_and_dma_remap_use_current_membership() {
         machine.state.gpr[RAX as usize],
         get_qword(&machine.bus, DATA)
     );
+}
+
+#[test]
+fn parallel_upper_flush_retains_bounded_physical_watches_but_rebuilds_translations() {
+    let mut asm = Asm::new(CODE);
+    asm.op(&[], 8, &[0x8B], RAX, Rm::M(R12, 0), &[]);
+    asm.hlt();
+    let program = asm.bytes;
+
+    let mut machine = Machine::new(0x7C);
+    machine.code(CODE, &program);
+    machine.state.gpr[usize::from(R12)] = DATA + 0x10;
+    put_qword(&machine.bus, ALT + 0x10, 0xD3A_D3A);
+    machine
+        .bus
+        .set_execution_mode(crate::ExecutionMode::Parallel);
+    let mut engine = Engine::fresh(&machine, super::MemoryOrder::Relaxed);
+    engine.get().retain_upper_watches = true;
+
+    let first = run_turbo(&mut machine, engine.get(), 8);
+    assert_eq!(first.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+    assert_eq!(
+        machine.state.gpr[RAX as usize],
+        get_qword(&machine.bus, DATA + 0x10)
+    );
+    let pdpt_frame = PDPT_A >> 12;
+    let pdpt_page = GuestPhysicalAddress::new(PDPT_A);
+    assert!(engine.get().pt_frames.contains_key(&pdpt_frame));
+
+    // A logged upper-table write in parallel mode forces a full logical flush. The detached
+    // physical watch remains, while every translation and the watch memo are discarded.
+    put_qword(&machine.bus, PDPT_A + 3 * 8, 0);
+    engine.get().drain_code_watch(machine.bus.physical_memory());
+    assert!(engine.get().pt_frames.is_empty());
+    assert_eq!(engine.get().table_watch_memo.levels_for(pdpt_frame), None);
+    assert!(engine.get().detached_upper_watches.contains(&pdpt_frame));
+    assert!(machine.bus.physical_memory().code_watch_any(pdpt_page));
+
+    // A subsequent walk still executes the full registration/stabilization path. Since the
+    // physical bit never went away, this re-registration must not publish a fresh revocation.
+    let sent = machine
+        .bus
+        .physical_memory()
+        .code_watch_revoke_diagnostics(0)
+        .0;
+    let tables = [Some(pdpt_page), None, None, None];
+    let (new, _, _) = engine
+        .get()
+        .watch_tables(machine.bus.physical_memory(), &tables);
+    assert!(new);
+    assert!(!engine.get().detached_upper_watches.contains(&pdpt_frame));
+    assert_eq!(
+        machine
+            .bus
+            .physical_memory()
+            .code_watch_revoke_diagnostics(0)
+            .0,
+        sent
+    );
+
+    // A detached upper frame can return as a leaf. Its ordinary leaf-drop path releases the
+    // retained physical watch.
+    put_qword(&machine.bus, PDPT_A, PD_A | P | RW);
+    engine.get().drain_code_watch(machine.bus.physical_memory());
+    assert!(!engine.get().detached_upper_watch_set.contains(&pdpt_frame));
+    assert!(!engine.get().pt_frames.contains_key(&pdpt_frame));
+    assert!(!machine.bus.physical_memory().code_watch_any(pdpt_page));
+
+    // Change a leaf mapping after the logical flush. A fresh low linear lookup must see the new
+    // physical page, proving no stale translation survived alongside the retained upper watch.
+    put_qword(&machine.bus, PT_A + (DATA >> 12) * 8, ALT | P | RW | NX);
+    machine.state.gpr[usize::from(R12)] = DATA + 0x10;
+    machine.state.rip = CODE;
+    machine.state.activity = Some(CpuActivity::Running);
+    let remapped = run_turbo(&mut machine, engine.get(), 8);
+    assert_eq!(remapped.exit, PagedCpl0SetExit::Run(RunExit::Halted));
+    assert_eq!(
+        machine.state.gpr[RAX as usize],
+        get_qword(&machine.bus, ALT + 0x10)
+    );
+    assert_ne!(
+        machine.state.gpr[RAX as usize],
+        get_qword(&machine.bus, DATA + 0x10)
+    );
+
+    // A retention flush evicts oldest frames before adding beyond the cap. Every evicted
+    // physical bit is released; a subsequent ordinary full flush releases retained bits too.
+    for frame in 100..140 {
+        let address = GuestPhysicalAddress::new(frame << 12);
+        machine
+            .bus
+            .physical_memory()
+            .set_table_watch_for(0, address, true);
+        engine.get().pt_frames.insert(frame, 2);
+    }
+    engine
+        .get()
+        .flush_translations_inner(machine.bus.physical_memory(), true);
+    assert_eq!(engine.get().detached_upper_watches.len(), 32);
+    for frame in 100..140 {
+        let retained = engine.get().detached_upper_watch_set.contains(&frame);
+        assert_eq!(
+            machine
+                .bus
+                .physical_memory()
+                .code_watch_any(GuestPhysicalAddress::new(frame << 12)),
+            retained,
+            "watch bit for frame {frame}"
+        );
+    }
+    engine
+        .get()
+        .flush_translations(machine.bus.physical_memory());
+    assert!(engine.get().detached_upper_watches.is_empty());
+    assert!(engine.get().detached_upper_watch_set.is_empty());
+    assert!(!machine.bus.physical_memory().code_watch_any(pdpt_page));
+    assert!(
+        !machine
+            .bus
+            .physical_memory()
+            .code_watch_any(GuestPhysicalAddress::new(139 << 12))
+    );
+
+    // Reset removes this engine's active and detached bits without clearing a sibling's bit.
+    let active_frame = 140;
+    let active_page = GuestPhysicalAddress::new(active_frame << 12);
+    machine
+        .bus
+        .physical_memory()
+        .set_table_watch_for(0, pdpt_page, true);
+    machine
+        .bus
+        .physical_memory()
+        .set_table_watch_for(0, active_page, true);
+    machine
+        .bus
+        .physical_memory()
+        .set_code_watch_for(1, pdpt_page, true);
+    engine.get().detached_upper_watches.push_back(pdpt_frame);
+    engine.get().detached_upper_watch_set.insert(pdpt_frame);
+    engine.get().pt_frames.insert(active_frame, 1);
+    engine.get().reset(machine.bus.physical_memory());
+    assert!(machine.bus.physical_memory().code_watch_for(1, pdpt_page));
+    assert!(!machine.bus.physical_memory().code_watch_any(active_page));
+    machine
+        .bus
+        .physical_memory()
+        .set_code_watch_for(1, pdpt_page, false);
+    assert!(!machine.bus.physical_memory().code_watch_any(pdpt_page));
+
+    // Overflow takes the same conservative full-clear path, including detached bits.
+    let detached_frame = 150;
+    let overflow_frame = 151;
+    let detached_page = GuestPhysicalAddress::new(detached_frame << 12);
+    let overflow_page = GuestPhysicalAddress::new(overflow_frame << 12);
+    machine
+        .bus
+        .physical_memory()
+        .set_table_watch_for(0, detached_page, true);
+    machine
+        .bus
+        .physical_memory()
+        .set_table_watch_for(0, overflow_page, true);
+    engine
+        .get()
+        .detached_upper_watches
+        .push_back(detached_frame);
+    engine.get().detached_upper_watch_set.insert(detached_frame);
+    engine.get().pt_frames.insert(overflow_frame, 2);
+    for _ in 0..=(1 << 16) {
+        machine
+            .bus
+            .physical_memory()
+            .store_bytes(detached_page, &[0x90], |_| {})
+            .unwrap();
+    }
+    engine.get().drain_code_watch(machine.bus.physical_memory());
+    assert!(engine.get().detached_upper_watches.is_empty());
+    assert!(!machine.bus.physical_memory().code_watch_any(detached_page));
+    assert!(!machine.bus.physical_memory().code_watch_any(overflow_page));
 }
 
 #[test]
@@ -10522,7 +10732,12 @@ fn j2d_d2_mxcsr_controls_and_alignment_use_general_faults() {
 fn j2d_d2_mxcsr_mmio_falls_back_before_one_device_effect() {
     for (name, code, load, value) in [
         ("load valid", &[0x0f, 0xae, 0x12][..], true, 0x1f80u32),
-        ("load invalid", &[0x0f, 0xae, 0x12][..], true, 0x1fc0u32),
+        (
+            "load invalid",
+            &[0x0f, 0xae, 0x12][..],
+            true,
+            0x0001_1fc0u32,
+        ),
         ("store", &[0x0f, 0xae, 0x1a][..], false, 0x1f80u32),
     ] {
         let prepare = |machine: &mut Machine| {
@@ -10675,7 +10890,7 @@ fn j2d_d2_cpl3_reserved_bits_deliver_gp_without_retirement() {
         machine.sse(7);
         machine.fp_sse_declared = true;
         machine.state.gpr[Register::Rdx as usize] = DATA_PTR;
-        put_qword(&machine.bus, DATA_PTR, 0x1fc0);
+        put_qword(&machine.bus, DATA_PTR, 0x0001_1fc0);
     };
     let out = Case::new("user reserved MXCSR", 7, &prepare)
         .program(&code)
@@ -10721,6 +10936,105 @@ fn j2d_d2_mxcsr_positive_tso() {
         assert_eq!(out.stats.retired, 1, "{:?}", out.stats);
         assert_eq!(out.stats.general_steps, 0, "{:?}", out.stats);
     }
+}
+
+#[test]
+fn cpl3_warp_daz_load_is_native_and_mulss_falls_back_with_signed_zero() {
+    let code = [
+        0x0f, 0xae, 0x54, 0x24, 0x38, // LDMXCSR [RSP+0x38]
+        0xf3, 0x0f, 0x59, 0xca, // MULSS XMM1,XMM2
+        0x0f, 0xae, 0x5c, 0x24, 0x3c, // STMXCSR [RSP+0x3c]
+    ];
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &code);
+        machine.sse(0x9fc0);
+        machine.fp_sse_declared = true;
+        machine.state.gpr[Register::Rsp as usize] = DATA_PTR + 0x100;
+        machine.fp.as_mut().unwrap().sse.xmm[1][..4].copy_from_slice(&0x8000_0001u32.to_le_bytes());
+        machine.fp.as_mut().unwrap().sse.xmm[2][..4].copy_from_slice(&0x3f80_0000u32.to_le_bytes());
+        put(&machine.bus, DATA_PTR + 0x138, &0x9fc0u32.to_le_bytes());
+        put(&machine.bus, DATA_PTR + 0x13c, &[0; 4]);
+    };
+    let outcome = Case::new("CPL3 WARP DAZ LDMXCSR", 0x9fc0, &prepare)
+        .program(&code)
+        .budget(3)
+        .calls(1)
+        .fresh()
+        .memory_order(super::MemoryOrder::Tso)
+        .user()
+        .check();
+
+    assert_eq!(outcome.retired, 3);
+    assert_eq!(
+        outcome.stats.retired, 2,
+        "native MXCSR forms: {:?}",
+        outcome.stats
+    );
+    assert_eq!(
+        outcome.stats.general_steps, 1,
+        "MULSS fallback: {:?}",
+        outcome.stats
+    );
+    assert_eq!(outcome.state.rip, CODE + code.len() as u64);
+    let fp = outcome.turbo.fp.as_ref().unwrap();
+    assert_eq!(fp.sse.mxcsr, 0x9fc0);
+    assert_eq!(fp.sse.xmm[1][..4], 0x8000_0000u32.to_le_bytes());
+    let mut saved = [0; 4];
+    outcome
+        .turbo
+        .bus
+        .physical_memory()
+        .load_bytes(at(DATA_PTR + 0x13c), &mut saved)
+        .unwrap();
+    assert_eq!(saved, 0x9fc0u32.to_le_bytes());
+}
+
+#[test]
+fn cpl3_rex_b_ldmxcsr_falls_back_after_native_nop_under_tso() {
+    let flags = 2 | 0x85;
+    let code: &[u8] = &[
+        0x90, // NOP: ensure this run retires at least one native instruction.
+        0x41, 0x0f, 0xae, 0x50, 0x34, // LDMXCSR [R8+0x34]
+        0x41, 0xd9, 0xa8, 0x00, 0x01, 0x00, 0x00, // FLDCW [R8+0x100]
+        0x49, 0x8b, 0xa0, 0x98, 0x00, 0x00, 0x00, // MOV RSP,[R8+0x98]
+        0xc3, // RET
+    ];
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, code);
+        machine.sse(0x18);
+        machine.fp_sse_declared = true;
+        machine.fp.as_mut().unwrap().sse.mxcsr = 0x1f00;
+        machine.state.rflags = flags;
+        machine.state.gpr[Register::R8 as usize] = DATA_PTR;
+        put(&machine.bus, DATA_PTR + 0x34, &0x1fa0u32.to_le_bytes());
+        put(&machine.bus, DATA_PTR + 0x100, &0x077fu16.to_le_bytes());
+        put_qword(&machine.bus, DATA_PTR + 0x98, STACK_TOP - 8);
+        put_qword(&machine.bus, STACK_TOP - 8, CODE + code.len() as u64);
+    };
+    let out = Case::new("CPL3 REX.B LDMXCSR fallback", 0x18, &prepare)
+        .program(code)
+        .memory_order(super::MemoryOrder::Tso)
+        .budget(5)
+        .calls(1)
+        .user()
+        .fresh()
+        .check();
+    assert_eq!(out.retired, 5);
+    assert_eq!(out.report.instructions_executed, 5);
+    assert_eq!(out.stats.retired, 3, "native retirements: {:?}", out.stats);
+    assert_eq!(out.stats.general_steps, 2, "general steps: {:?}", out.stats);
+    assert_eq!(out.reference_rip, CODE + code.len() as u64);
+    assert_eq!(out.state.rip, out.reference_rip);
+    assert_eq!(out.state.rflags, flags);
+    assert_eq!(out.state.gpr[Register::R8 as usize], DATA_PTR);
+    assert_eq!(out.state.gpr[Register::Rsp as usize], STACK_TOP);
+    let fp = out
+        .turbo
+        .fp
+        .as_ref()
+        .expect("the user FP member remains live");
+    assert_eq!(fp.sse.mxcsr, 0x1fa0);
+    assert_eq!(fp.x87.control_word, 0x077f);
 }
 
 #[test]
@@ -10781,6 +11095,128 @@ fn j2d_d2_mxcsr_store_to_active_code_or_pte_invalidates_before_next_load() {
             );
         }
     }
+}
+
+#[test]
+fn cpl3_rex_w_indirect_calls_stay_native_and_return_through_the_caller_tail() {
+    for (rex, target_register) in [(0x48, Register::Rax), (0x49, Register::R8)] {
+        // CALL RAX/R8; MOV byte ptr [RSI], 1; RET; NOP; target: RET.
+        let program = [rex, 0xff, 0xd0, 0xc6, 0x06, 0x01, 0xc3, 0x90, 0xc3];
+        let prepare = |machine: &mut Machine| {
+            machine.code(CODE, &program);
+            machine.state.gpr[target_register as usize] = CODE + 8;
+            machine.state.gpr[Register::Rsi as usize] = DATA_PTR + 0x80;
+            machine.state.gpr[Register::Rsp as usize] = STACK_TOP;
+            put_qword(&machine.bus, STACK_TOP, CODE + 0x80);
+            put(&machine.bus, DATA_PTR + 0x80, &[0]);
+        };
+        let outcome = Case::new(format!("REX {rex:#x} indirect call"), 0xC411, &prepare)
+            .program(&program)
+            .budget(4)
+            .calls(1)
+            .fresh()
+            .memory_order(super::MemoryOrder::Tso)
+            .user()
+            .check();
+        assert_eq!(outcome.retired, 4, "REX {rex:#x}");
+        assert_eq!(
+            outcome.stats.retired, 4,
+            "REX {rex:#x}: {:?}",
+            outcome.stats
+        );
+        assert_eq!(
+            outcome.stats.general_steps, 0,
+            "REX {rex:#x}: {:?}",
+            outcome.stats
+        );
+        assert_eq!(outcome.state.rip, CODE + 0x80, "REX {rex:#x}");
+        assert_eq!(outcome.state.rflags, 2, "REX {rex:#x}");
+        assert_eq!(outcome.state.gpr[Register::Rsp as usize], STACK_TOP + 8);
+        assert_eq!(get_qword(&outcome.turbo.bus, STACK_TOP - 8), CODE + 3);
+        let mut stored = [0];
+        outcome
+            .turbo
+            .bus
+            .physical_memory()
+            .load_bytes(at(DATA_PTR + 0x80), &mut stored)
+            .unwrap();
+        assert_eq!(stored, [1], "REX {rex:#x}");
+    }
+}
+
+#[test]
+fn cpl3_rep_ret_uses_native_near_return_semantics() {
+    // REP RET; MOV byte ptr [RSI], 1; RET; NOP; outer RET.
+    let program = [0xf3, 0xc3, 0xc6, 0x06, 0x01, 0xc3, 0x90, 0xc3];
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &program);
+        machine.state.gpr[Register::Rcx as usize] = 2;
+        machine.state.gpr[Register::Rsi as usize] = DATA_PTR + 0x80;
+        machine.state.gpr[Register::Rsp as usize] = STACK_TOP;
+        put_qword(&machine.bus, STACK_TOP, CODE + 2);
+        put_qword(&machine.bus, STACK_TOP + 8, CODE + 0x80);
+        put(&machine.bus, DATA_PTR + 0x80, &[0]);
+    };
+    let outcome = Case::new("CPL3 REP RET", 0xC412, &prepare)
+        .program(&program)
+        .budget(3)
+        .calls(1)
+        .fresh()
+        .memory_order(super::MemoryOrder::Tso)
+        .user()
+        .check();
+    assert_eq!(outcome.retired, 3);
+    assert_eq!(outcome.stats.retired, 3, "{:?}", outcome.stats);
+    assert_eq!(outcome.stats.general_steps, 0, "{:?}", outcome.stats);
+    assert_eq!(outcome.state.rip, CODE + 0x80);
+    assert_eq!(outcome.state.rflags, 2);
+    assert_eq!(outcome.state.gpr[Register::Rcx as usize], 2);
+    assert_eq!(outcome.state.gpr[Register::Rsp as usize], STACK_TOP + 16);
+    let mut stored = [0];
+    outcome
+        .turbo
+        .bus
+        .physical_memory()
+        .load_bytes(at(DATA_PTR + 0x80), &mut stored)
+        .unwrap();
+    assert_eq!(stored, [1]);
+}
+
+#[test]
+fn cpl3_rex_prefixed_direct_near_jmp_uses_native_rel32_semantics() {
+    // REX; JMP rel32 +1; NOP; MOV byte ptr [RSI], 1; RET; NOP; RET.
+    let program = [
+        0x40, 0xe9, 0x01, 0x00, 0x00, 0x00, 0x90, 0xc6, 0x06, 0x01, 0xc3, 0x90, 0xc3,
+    ];
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &program);
+        machine.state.gpr[Register::Rsi as usize] = DATA_PTR + 0x80;
+        machine.state.gpr[Register::Rsp as usize] = STACK_TOP;
+        put_qword(&machine.bus, STACK_TOP, CODE + 0x80);
+        put(&machine.bus, DATA_PTR + 0x80, &[0]);
+    };
+    let outcome = Case::new("CPL3 REX E9", 0xC413, &prepare)
+        .program(&program)
+        .budget(3)
+        .calls(1)
+        .fresh()
+        .memory_order(super::MemoryOrder::Tso)
+        .user()
+        .check();
+    assert_eq!(outcome.retired, 3);
+    assert_eq!(outcome.stats.retired, 3, "{:?}", outcome.stats);
+    assert_eq!(outcome.stats.general_steps, 0, "{:?}", outcome.stats);
+    assert_eq!(outcome.state.rip, CODE + 0x80);
+    assert_eq!(outcome.state.rflags, 2);
+    assert_eq!(outcome.state.gpr[Register::Rsp as usize], STACK_TOP + 8);
+    let mut stored = [0];
+    outcome
+        .turbo
+        .bus
+        .physical_memory()
+        .load_bytes(at(DATA_PTR + 0x80), &mut stored)
+        .unwrap();
+    assert_eq!(stored, [1]);
 }
 
 /// Phase 2b: the general x87 operations (`Operation::X87`, `Operation::X87Image`, and the narrow x87 variants

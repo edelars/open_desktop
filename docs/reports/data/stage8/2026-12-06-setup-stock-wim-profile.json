@@ -1,0 +1,1573 @@
+{
+  "schema_version": 1,
+  "scenario": "Bounded live sampling of stock Windows Setup applying Install.swm from a private media clone",
+  "host": {
+    "cpu": "Apple M3 Max",
+    "mem_gib": 36,
+    "os": "macOS 26.7.1 (25G241)",
+    "uid": 501,
+    "nice": -5
+  },
+  "artifacts_directory": "work/stage8/setup-wim-profile-20261206",
+  "runner_sha256": "d11464a9f24524e748c24801f5da81e4f54cf8bee14c4b198f6215b1ce5b2b7f",
+  "firmware_sha256": "60ee3523bf0553bb32fe67b9222bbcd31b414c4f665a457d5cf4ba1fadd90108",
+  "iso_sha256": "bd4307df32bc8af33b39ccecb1174aeb345386630f89a2b86c7a4e36b55ea650",
+  "initial_images_sha256": {
+    "media": "e1e0c561f2f4155c40dc518cd3ca03d89a270fb1a7e212846e330bb67552af84",
+    "payload": "24b1d7717c8c90960ad0a2523fb89f5a00e017547c3ef222db268613fb317943",
+    "nvram": "14fba44c0ffa0492d79d03c7eb153edf25d2f4be535311ec993cc41ae98b0f61"
+  },
+  "cpu_environment": {
+    "OD_TURBO_POLL_SEGMENT": "4096",
+    "OD_TURBO_RETAIN_UPPER_WATCHES": "1",
+    "OD_TURBO_WATCH_TABLES_ALL_HIT": "1",
+    "OD_WINDOWS_2P_QUANTUM": "65536",
+    "OD_WINDOWS_2P_SPIN_US": "0"
+  },
+  "guest": {
+    "parallel_vcpus": 2,
+    "memory_mib": 4096,
+    "instruction_budget": 450000000000,
+    "reset_restarts": 0,
+    "disk_ordinals": {
+      "media": 0,
+      "target": 1,
+      "payload": 2
+    },
+    "read_only_disks": [],
+    "cached_disk_ordinal": 1
+  },
+  "marker": {
+    "ui_progress_percent": 11,
+    "first_matching_path": "fb-000119-266000ms.raw",
+    "host_elapsed_s_since_phase_start": 486.224,
+    "guest_virtual_ns": 266000000000,
+    "retired_instructions": 259099709925,
+    "reference": "work/stage8/setup-product-fast-storage-20261206/fast.odvm/logs/framebuffer.bin",
+    "region_xyxy_exclusive": [
+      43,
+      192,
+      160,
+      223
+    ],
+    "mask": "red channel >170",
+    "frame_interval_guest_ns": 2000000000
+  },
+  "host_stack_counts_method": "Subtract immediate child counts from each vCPU call-tree node to obtain its self count. Sum self counts once per matching stack category for each stack. Categories may overlap. Parked vCPUs contribute observations. Unresolved leaves are unassigned.",
+  "samples": [
+    {
+      "sample": "wim-1.sample",
+      "counts": {
+        "od-vcpu-0": {
+          "stack_observations": 435,
+          "shared_state_sleep": 130,
+          "semaphore_wait_leaf": 129,
+          "stabilize_walk": 45,
+          "ram_only_page_host_ptr": 4,
+          "watch_tables": 14,
+          "fast_translate": 18,
+          "wait_for_revocation": 3,
+          "nvme": 2,
+          "file_write_or_flush": 1,
+          "unresolved_leaf": 128
+        },
+        "od-vcpu-1": {
+          "stack_observations": 435,
+          "shared_state_sleep": 209,
+          "semaphore_wait_leaf": 208,
+          "stabilize_walk": 37,
+          "ram_only_page_host_ptr": 9,
+          "watch_tables": 10,
+          "fast_translate": 18,
+          "wait_for_revocation": 5,
+          "nvme": 0,
+          "file_write_or_flush": 0,
+          "unresolved_leaf": 107
+        }
+      },
+      "profile_start_s_since_process_launch": 498.438,
+      "profile_end_s_since_process_launch": 503.758,
+      "requested_duration_s": 5,
+      "requested_interval_ms": 10
+    },
+    {
+      "sample": "wim-2.sample",
+      "counts": {
+        "od-vcpu-0": {
+          "stack_observations": 442,
+          "shared_state_sleep": 179,
+          "semaphore_wait_leaf": 184,
+          "stabilize_walk": 43,
+          "ram_only_page_host_ptr": 21,
+          "watch_tables": 21,
+          "fast_translate": 25,
+          "wait_for_revocation": 5,
+          "nvme": 3,
+          "file_write_or_flush": 0,
+          "unresolved_leaf": 103
+        },
+        "od-vcpu-1": {
+          "stack_observations": 442,
+          "shared_state_sleep": 153,
+          "semaphore_wait_leaf": 154,
+          "stabilize_walk": 67,
+          "ram_only_page_host_ptr": 20,
+          "watch_tables": 22,
+          "fast_translate": 33,
+          "wait_for_revocation": 8,
+          "nvme": 0,
+          "file_write_or_flush": 0,
+          "unresolved_leaf": 106
+        }
+      },
+      "profile_start_s_since_process_launch": 541.437,
+      "profile_end_s_since_process_launch": 546.578,
+      "requested_duration_s": 5,
+      "requested_interval_ms": 10
+    },
+    {
+      "sample": "wim-3.sample",
+      "counts": {
+        "od-vcpu-0": {
+          "stack_observations": 440,
+          "shared_state_sleep": 153,
+          "semaphore_wait_leaf": 156,
+          "stabilize_walk": 60,
+          "ram_only_page_host_ptr": 16,
+          "watch_tables": 21,
+          "fast_translate": 25,
+          "wait_for_revocation": 10,
+          "nvme": 5,
+          "file_write_or_flush": 0,
+          "unresolved_leaf": 98
+        },
+        "od-vcpu-1": {
+          "stack_observations": 440,
+          "shared_state_sleep": 170,
+          "semaphore_wait_leaf": 176,
+          "stabilize_walk": 66,
+          "ram_only_page_host_ptr": 20,
+          "watch_tables": 18,
+          "fast_translate": 36,
+          "wait_for_revocation": 13,
+          "nvme": 0,
+          "file_write_or_flush": 0,
+          "unresolved_leaf": 90
+        }
+      },
+      "profile_start_s_since_process_launch": 588.439,
+      "profile_end_s_since_process_launch": 593.647,
+      "requested_duration_s": 5,
+      "requested_interval_ms": 10
+    }
+  ],
+  "total_counts": {
+    "stack_observations": 2634,
+    "shared_state_sleep": 994,
+    "semaphore_wait_leaf": 1007,
+    "stabilize_walk": 318,
+    "ram_only_page_host_ptr": 90,
+    "watch_tables": 106,
+    "fast_translate": 155,
+    "wait_for_revocation": 44,
+    "nvme": 10,
+    "file_write_or_flush": 1,
+    "unresolved_leaf": 632
+  },
+  "stop": {
+    "host_elapsed_s": 688.702436,
+    "host_stop_reason": "sigterm",
+    "stop_reason": "Shutdown",
+    "nvme_target_terminal_flush": "ok",
+    "retired_instructions": 313661695967,
+    "guest_virtual_ns": 324001714042,
+    "target_sectors_written": 3718145,
+    "payload_sectors_written": 0,
+    "guest_reset_observed": false
+  },
+  "panther": {
+    "path": "postcheck/stock-wim-profile-01/logs/$Windows.~BT/Sources/Panther/setupact.log",
+    "extracted_files": 15,
+    "inspected_clone_metadata_unchanged": true,
+    "lines": [
+      {
+        "line": 2875,
+        "text": "2024-03-31 23:44:06, Info                  SP         Applying WIM file: C:\\Sources\\Install.swm, index 6(create EAs), to E:\\$WINDOWS.~BT\\NewOS. Work dir: E:\\$WINDOWS.~BT\\Work"
+      },
+      {
+        "line": 2877,
+        "text": "2024-03-31 23:44:06, Info                  SP           C:\\Sources\\Install2.swm"
+      },
+      {
+        "line": 2878,
+        "text": "2024-03-31 23:44:06, Info                  SP           C:\\Sources\\Install3.swm"
+      },
+      {
+        "line": 2879,
+        "text": "2024-03-31 23:44:06, Info                  MOUPG  Action progress: [2%]"
+      },
+      {
+        "line": 2880,
+        "text": "2024-03-31 23:44:06, Info                  MOUPG  Task progress: [11%]"
+      },
+      {
+        "line": 2885,
+        "text": "2024-03-31 23:44:54, Info                  SP     SPWIMCallback: Image apply. Progress: 1"
+      },
+      {
+        "line": 2886,
+        "text": "2024-03-31 23:44:55, Info                  MOUPG  Action progress: [3%]"
+      }
+    ]
+  },
+  "codegen_experiment": {
+    "candidate": "Ordinary #[inline] on ram_only_page_host_ptr, ram_page_host_ptr and operand_ptr",
+    "release_build": "cargo build --release -p od-runner --features s8-20-nvme-fixture --offline",
+    "compiler": "rustc 1.99.0 (b940084d7 2026-09-28)",
+    "baseline_sha256": "d11464a9f24524e748c24801f5da81e4f54cf8bee14c4b198f6215b1ce5b2b7f",
+    "experimental_sha256": "10cd3d6d8d838514174382384e563c767c73ffa0328aa081f384544bee33c19e",
+    "identical_normalized_disassembly": {
+      "fast_translate": {
+        "call_count": 6,
+        "calls_to_ram_only": 5,
+        "calls_to_ram_page": 1,
+        "instruction_count": 186,
+        "normalized_disassembly_sha256": "70a707be565ae28c8ceebfc66d29c13c89240fb7d5b7b523a425535f72ad63b5"
+      },
+      "ram_only_page_host_ptr": {
+        "call_count": 2,
+        "calls_to_ram_only": 0,
+        "calls_to_ram_page": 0,
+        "instruction_count": 127,
+        "normalized_disassembly_sha256": "61c1a21ec40eee66dd779a454796d12541c67f6268e3c4e59e492571f79d5e47"
+      },
+      "ram_page_host_ptr": {
+        "call_count": 2,
+        "calls_to_ram_only": 0,
+        "calls_to_ram_page": 0,
+        "instruction_count": 140,
+        "normalized_disassembly_sha256": "224cdcded7cd91c363adf085de5a06aaca34cb8af235f9b69fcc2381fa832927"
+      }
+    },
+    "source_annotations_removed": true,
+    "guest_benchmark_run": false
+  },
+  "isolated_winpe_prefix": {
+    "scenario": "Launch DISM Apply-Image for real split Install.swm index 6 during WinPE RunSynchronous. Stop after a short observed START interval.",
+    "run_artifacts": "work/stage8/winpe-swm-prefix-20261206/runs/run-20261206-025503",
+    "runner_sha256": "d11464a9f24524e748c24801f5da81e4f54cf8bee14c4b198f6215b1ce5b2b7f",
+    "staged_media_sha256": "187a673bc8a5920c97f76357c6dde4ed4f89cc4c08a02324fbda2626fcb32b73",
+    "helper_sha256": "84294f789bbb5e84d1c7cd42fc6ce2e5aacac7a2f4233aa2ee67b00ea5b1fd98",
+    "source_media_unchanged": true,
+    "swm_parts_and_answer_files_unchanged": true,
+    "uid": 501,
+    "nice": -5,
+    "disk_modes": {
+      "media": "guest-writable private APFS clone",
+      "payload": "read-only",
+      "target": "guest-writable; write cache enabled"
+    },
+    "target_cached_ordinal": 1,
+    "start_observed_host_seconds": 170.309,
+    "start_frame": "fb-000030-88000ms.raw",
+    "post_start_seconds_requested": 70,
+    "absolute_wall_cap_seconds": 420,
+    "stop_host_elapsed_seconds": 242.504407,
+    "stop_recorded_sigterm": true,
+    "terminal_flush": "ok",
+    "target_sectors_written_including_partition_and_format": 400421,
+    "payload_sectors_written": 0,
+    "disk_readback": {
+      "volume": "Microsoft Basic Data",
+      "kind": "ntfs",
+      "mounted": true,
+      "status": "OD8_APPLY_START image=Install.swm index=6 target_disk=1",
+      "windows_directory_present": true,
+      "top_level_directories": [
+        "PerfLogs",
+        "Program Files",
+        "Program Files (x86)",
+        "ProgramData",
+        "Recovery",
+        "Users",
+        "Windows",
+        "inetpub"
+      ],
+      "windows_children": [
+        "AppReadiness",
+        "Boot",
+        "Branding",
+        "BrowserCore",
+        "CbsTemp",
+        "Containers",
+        "Cursors",
+        "DiagTrack",
+        "DigitalLocker",
+        "Downloaded Program Files",
+        "ELAMBKUP",
+        "Fonts",
+        "GameBarPresenceWriter",
+        "Globalization",
+        "Help",
+        "IME",
+        "INF",
+        "IdentityCRL",
+        "ImmersiveControlPanel",
+        "InboxApps",
+        "InputMethod",
+        "Installer",
+        "L2Schemas",
+        "LanguageOverlayCache",
+        "LiveKernelReports",
+        "Logs",
+        "Media",
+        "Microsoft",
+        "Microsoft.NET",
+        "Migration"
+      ],
+      "known_file_sizes": {},
+      "nonempty_file_examples": [],
+      "example_search_directories_visited": 100
+    },
+    "detached_after_readback": true,
+    "wrapper_exit_code": 1,
+    "wrapper_error": "[Errno 1] Operation not permitted",
+    "wrapper_summary_written": false,
+    "apply_finished": false
+  },
+  "isolated_winpe_longer_window": {
+    "scenario": "Same isolated WinPE startup on fresh private media and target clones, with a longer observation window.",
+    "run_artifacts": "work/stage8/winpe-swm-prefix-20261206/runs/run-20261206-030748",
+    "runner_sha256": "d11464a9f24524e748c24801f5da81e4f54cf8bee14c4b198f6215b1ce5b2b7f",
+    "uid": 501,
+    "nice": -5,
+    "start_observed_host_seconds": 168.788,
+    "start_frame": "fb-000030-88000ms.raw",
+    "post_start_seconds_requested": 180,
+    "absolute_wall_cap_seconds": 420,
+    "stop_host_elapsed_seconds": 352.094669,
+    "host_stop_reason": "parent_exit",
+    "terminal_flush": "ok",
+    "guest_virtual_ns_at_stop": 134000338576,
+    "target_sectors_written_including_partition_and_format": 689733,
+    "payload_sectors_written": 0,
+    "disk_readback": {
+      "status": "OD8_APPLY_START image=Install.swm index=6 target_disk=1",
+      "windows_directory_present": true,
+      "nonempty_files_found_within_bounded_check": [],
+      "files_matched_to_swm": [],
+      "target_detached_and_metadata_unchanged": true,
+      "tree_search": {
+        "directories_visited": 31011,
+        "deadline_reached": false,
+        "skipped_dollar_prefixed_directories": true,
+        "maximum_candidate_file_size_bytes": 8388608
+      }
+    },
+    "wrapper": {
+      "exit_code": 1,
+      "reported_elapsed_s": 349.016,
+      "errors": [
+        "cleanup_error: TypeError: terminate() missing 1 required positional argument: 'hard_deadline'"
+      ],
+      "summary_written": true,
+      "runner_terminal_captured_by_wrapper": false
+    },
+    "apply_finished": false,
+    "corrected_harness": {
+      "sha256": "bdd3bd2e291b063d3653a7ddd2b2d0d6e73bb7e885e1e4624a38728c34dd3b0b",
+      "review": "Independent review of the exact file; three-argument call matches terminate signature.",
+      "validation": "Mocked integration ran the real teardown call with a disposable child process; group TERM, reaping, verified absence and summary publication succeeded.",
+      "guest_rerun_with_exact_corrected_harness": false
+    }
+  },
+  "extended_file_content_profile": {
+    "scenario": "Three five-second host sampling windows during one bounded WinPE DISM apply of real stock Install.swm index 6.",
+    "artifacts_directory": "work/stage8/winpe-swm-prefix-20261206/runs/run-20261206-040428",
+    "wrapper_sha256": "277a7ce124805c5eac4c830c66cd5c09c5c65e4e488ff16fab8af9235e24b488",
+    "runner_sha256": "d11464a9f24524e748c24801f5da81e4f54cf8bee14c4b198f6215b1ce5b2b7f",
+    "host": {
+      "cpu": "Apple M3 Max",
+      "os": "macOS 26.7.1 (25G241)",
+      "uid": 501,
+      "nice": -5
+    },
+    "cpu_environment": {
+      "OD_TURBO_POLL_SEGMENT": "4096",
+      "OD_TURBO_RETAIN_UPPER_WATCHES": "1",
+      "OD_TURBO_WATCH_TABLES_ALL_HIT": "1",
+      "OD_WINDOWS_2P_QUANTUM": "65536",
+      "OD_WINDOWS_2P_SPIN_US": "0"
+    },
+    "disk_modes": {
+      "media": "guest-writable private APFS clone",
+      "payload": "read-only",
+      "target": "guest-writable; write cache enabled"
+    },
+    "apply_marker": {
+      "blue_probe_bgrx": [
+        218,
+        55,
+        0,
+        0
+      ],
+      "frame": "/Users/senya/projects/open_desktop/work/stage8/winpe-swm-prefix-20261206/runs/run-20261206-040428/logs/frames/fb-000030-88000ms.raw",
+      "marker": "OD8_APPLY_START",
+      "observed_elapsed_seconds": 170.193,
+      "title_roi_byte_match": 1.0
+    },
+    "phase_elapsed_host_s": 480.828582,
+    "retired_instructions": 212826470969,
+    "stop_virtual_ns": 220000431086,
+    "host_stop_reason": "sigterm",
+    "runner_return_code": 0,
+    "wrapper_cleanup": {
+      "errors": [],
+      "group_final": "absent",
+      "group_initial": "present",
+      "kill_direct_child": null,
+      "kill_group": null,
+      "leader_reaped": true,
+      "reason": "310_seconds_after_observed_OD8_APPLY_START",
+      "term_direct_child": null,
+      "term_group": "sent"
+    },
+    "target_sectors_written": 5531973,
+    "target_apfs_reported_allocated_bytes_at_stop": 2477293568,
+    "target_terminal_flush": "ok",
+    "samples": [
+      {
+        "name": "apply-1.sample",
+        "requested_after_marker_s": 220,
+        "approx_host_start_s": 391.329,
+        "utc_start": "2026-12-06T07:13:36.645848+00:00",
+        "allocated_bytes_at_start": 706019328,
+        "rc": 0,
+        "bytes": 294243,
+        "approx_host_end_s": 396.598,
+        "vcpu_counts": {
+          "od-vcpu-0": {
+            "stack_observations": 443,
+            "shared_state_sleep": 14,
+            "stabilize_walk": 76,
+            "ram_only_page_host_ptr": 22,
+            "watch_tables": 18,
+            "fast_translate": 33,
+            "wait_for_revocation": 22,
+            "nvme": 6,
+            "file_write_or_flush": 3,
+            "turbo_run": 109,
+            "semaphore_wait_leaf": 35,
+            "unresolved_leaf": 130,
+            "unresolved_leaf_in_jit_allocation": 130
+          },
+          "od-vcpu-1": {
+            "stack_observations": 443,
+            "shared_state_sleep": 10,
+            "stabilize_walk": 86,
+            "ram_only_page_host_ptr": 20,
+            "watch_tables": 18,
+            "fast_translate": 27,
+            "wait_for_revocation": 32,
+            "nvme": 17,
+            "file_write_or_flush": 12,
+            "turbo_run": 96,
+            "semaphore_wait_leaf": 30,
+            "unresolved_leaf": 145,
+            "unresolved_leaf_in_jit_allocation": 145
+          }
+        }
+      },
+      {
+        "name": "apply-2.sample",
+        "requested_after_marker_s": 265,
+        "approx_host_start_s": 435.581,
+        "utc_start": "2026-12-06T07:14:20.897951+00:00",
+        "allocated_bytes_at_start": 1314549760,
+        "rc": 0,
+        "bytes": 260444,
+        "approx_host_end_s": 440.716,
+        "vcpu_counts": {
+          "od-vcpu-0": {
+            "stack_observations": 441,
+            "shared_state_sleep": 40,
+            "stabilize_walk": 46,
+            "ram_only_page_host_ptr": 13,
+            "watch_tables": 11,
+            "fast_translate": 23,
+            "wait_for_revocation": 17,
+            "nvme": 10,
+            "file_write_or_flush": 2,
+            "turbo_run": 85,
+            "semaphore_wait_leaf": 51,
+            "unresolved_leaf": 143,
+            "unresolved_leaf_in_jit_allocation": 143
+          },
+          "od-vcpu-1": {
+            "stack_observations": 441,
+            "shared_state_sleep": 49,
+            "stabilize_walk": 52,
+            "ram_only_page_host_ptr": 9,
+            "watch_tables": 25,
+            "fast_translate": 18,
+            "wait_for_revocation": 16,
+            "nvme": 6,
+            "file_write_or_flush": 6,
+            "turbo_run": 77,
+            "semaphore_wait_leaf": 60,
+            "unresolved_leaf": 155,
+            "unresolved_leaf_in_jit_allocation": 155
+          }
+        }
+      },
+      {
+        "name": "apply-3.sample",
+        "requested_after_marker_s": 291,
+        "approx_host_start_s": 461.957,
+        "utc_start": "2026-12-06T07:14:47.273061+00:00",
+        "allocated_bytes_at_start": 1996693504,
+        "rc": 0,
+        "bytes": 288661,
+        "approx_host_end_s": 467.099,
+        "vcpu_counts": {
+          "od-vcpu-0": {
+            "stack_observations": 444,
+            "shared_state_sleep": 18,
+            "stabilize_walk": 61,
+            "ram_only_page_host_ptr": 19,
+            "watch_tables": 13,
+            "fast_translate": 36,
+            "wait_for_revocation": 13,
+            "nvme": 22,
+            "file_write_or_flush": 15,
+            "turbo_run": 88,
+            "semaphore_wait_leaf": 41,
+            "unresolved_leaf": 130,
+            "unresolved_leaf_in_jit_allocation": 130
+          },
+          "od-vcpu-1": {
+            "stack_observations": 444,
+            "shared_state_sleep": 33,
+            "stabilize_walk": 78,
+            "ram_only_page_host_ptr": 19,
+            "watch_tables": 22,
+            "fast_translate": 29,
+            "wait_for_revocation": 25,
+            "nvme": 5,
+            "file_write_or_flush": 0,
+            "turbo_run": 88,
+            "semaphore_wait_leaf": 61,
+            "unresolved_leaf": 121,
+            "unresolved_leaf_in_jit_allocation": 121
+          }
+        }
+      }
+    ],
+    "total_stack_counts": {
+      "stack_observations": 2656,
+      "shared_state_sleep": 164,
+      "stabilize_walk": 399,
+      "ram_only_page_host_ptr": 102,
+      "watch_tables": 107,
+      "fast_translate": 166,
+      "wait_for_revocation": 125,
+      "nvme": 66,
+      "file_write_or_flush": 38,
+      "turbo_run": 543,
+      "semaphore_wait_leaf": 278,
+      "unresolved_leaf": 824,
+      "unresolved_leaf_in_jit_allocation": 824
+    },
+    "jit_allocation": {
+      "start": "0x105c60000",
+      "end_exclusive": "0x111c60000",
+      "bytes": 201326592,
+      "vmmap_observer": {
+        "rc": 0,
+        "approx_host_s": 441.82
+      }
+    },
+    "observed_target_allocation": [
+      {
+        "approx_host_since_launch_s": 171.213,
+        "apfs_reported_allocated_bytes": 98205696
+      },
+      {
+        "approx_host_since_launch_s": 186.313,
+        "apfs_reported_allocated_bytes": 103198720
+      },
+      {
+        "approx_host_since_launch_s": 201.42,
+        "apfs_reported_allocated_bytes": 111050752
+      },
+      {
+        "approx_host_since_launch_s": 215.233,
+        "apfs_reported_allocated_bytes": 115159040
+      },
+      {
+        "approx_host_since_launch_s": 230.309,
+        "apfs_reported_allocated_bytes": 119353344
+      },
+      {
+        "approx_host_since_launch_s": 245.41,
+        "apfs_reported_allocated_bytes": 123289600
+      },
+      {
+        "approx_host_since_launch_s": 260.516,
+        "apfs_reported_allocated_bytes": 127479808
+      },
+      {
+        "approx_host_since_launch_s": 275.611,
+        "apfs_reported_allocated_bytes": 131674112
+      },
+      {
+        "approx_host_since_launch_s": 290.71,
+        "apfs_reported_allocated_bytes": 135868416
+      },
+      {
+        "approx_host_since_launch_s": 305.809,
+        "apfs_reported_allocated_bytes": 140017664
+      },
+      {
+        "approx_host_since_launch_s": 320.909,
+        "apfs_reported_allocated_bytes": 144211968
+      },
+      {
+        "approx_host_since_launch_s": 335.982,
+        "apfs_reported_allocated_bytes": 148144128
+      },
+      {
+        "approx_host_since_launch_s": 351.096,
+        "apfs_reported_allocated_bytes": 155897856
+      },
+      {
+        "approx_host_since_launch_s": 366.186,
+        "apfs_reported_allocated_bytes": 219770880
+      },
+      {
+        "approx_host_since_launch_s": 381.279,
+        "apfs_reported_allocated_bytes": 453296128
+      },
+      {
+        "approx_host_since_launch_s": 397.853,
+        "apfs_reported_allocated_bytes": 786644992
+      },
+      {
+        "approx_host_since_launch_s": 410.443,
+        "apfs_reported_allocated_bytes": 1031561216
+      },
+      {
+        "approx_host_since_launch_s": 425.534,
+        "apfs_reported_allocated_bytes": 1177174016
+      },
+      {
+        "approx_host_since_launch_s": 443.083,
+        "apfs_reported_allocated_bytes": 1508274176
+      },
+      {
+        "approx_host_since_launch_s": 455.67,
+        "apfs_reported_allocated_bytes": 1826299904
+      },
+      {
+        "approx_host_since_launch_s": 470.87,
+        "apfs_reported_allocated_bytes": 2208366592
+      }
+    ],
+    "whole_run_turbo_counters": {
+      "revocations_drained": 9814572,
+      "runs": 184048575,
+      "retired": 212736916995,
+      "compiled_blocks": 11987628,
+      "compiled_instructions": 62760554,
+      "slow_exits": 89877295,
+      "lookups": 657455067,
+      "tlb_fills": 575249767,
+      "tlb_fallbacks": 6558239,
+      "flushes": 1045251,
+      "code_invalidations": 745,
+      "general_steps": 89987166,
+      "compatibility32_retired": 0,
+      "compatibility32_native_retired": 0,
+      "code_writes": 5995011,
+      "leaf_drops": 3443667,
+      "slot_switches": 6045036,
+      "slot_misses": 103718,
+      "singles": 37480899,
+      "rep_calls": 40034310,
+      "rep_pages": 38804760,
+      "rdtsc_calls": 1764987,
+      "fast_transitions": 0,
+      "helper_reads": 390634940,
+      "helper_writes": 156434807,
+      "mmio_accesses": 14651589,
+      "mmio_quiet_accesses": 12527593,
+      "sti_inline": 40411504,
+      "cross_page_accesses": 0,
+      "rom_reads": 1572864,
+      "cmps_calls": 3244301,
+      "cpl3_runs": 45972482,
+      "cpl3_retired": 82489809405,
+      "irq_observation_unknown_budget_one": 727,
+      "irq_observation_unknown_budget_one_if_clear": 0,
+      "single_budget_reuses": 37301051,
+      "wtlb_flushes_tables": 29298925,
+      "wtlb_flushes_code": 10190161,
+      "flushes_upper": 1045250,
+      "flushes_overflow": 0,
+      "code_drops": 94,
+      "code_drops_nospace": 93,
+      "block_reinstalls": 637640887
+    },
+    "disk_readback": {
+      "zero_content_prefix_samples": [
+        {
+          "path": "Windows/DtcInstall.log",
+          "size": 1156,
+          "target_sha256": "6bed6ecd7fb8a2ef5778c39309a072b28fd839f212be56b3537c590866129ce7"
+        },
+        {
+          "path": "Windows/system.ini",
+          "size": 219,
+          "target_sha256": "cff3a163e0daf664f1df7b1a42c5dedd58a8928698fed83f6596244b0919cd20"
+        },
+        {
+          "path": "Windows/win.ini",
+          "size": 92,
+          "target_sha256": "62b14867e4e79d50673d2f7474335229f54c478f56d2a910235e1953c6d29206"
+        },
+        {
+          "path": "Windows/apppatch/en-US/AcRes.dll.mui",
+          "size": 334336,
+          "target_sha256": "3777dff584bc842770d886e130a9f476ae968249e51abd500f51aad9077eb209"
+        },
+        {
+          "path": "Windows/apppatch/MergeSdbFilesSource/msiMerge.sdb",
+          "size": 5956,
+          "target_sha256": "e68c8d57c2ec82f624ace41fa849577126d70e05a72e57d98d9d5e099a4c79d1"
+        },
+        {
+          "path": "Windows/apppatch/MergeSdbFilesSource/sysMerge.sdb",
+          "size": 78264,
+          "target_sha256": "7f7ef6590ec1fdac8f98d28b33b280430ddd44a07ca846410318e983ada7dbb5"
+        }
+      ],
+      "target_files_verified_against_install_swm": [
+        {
+          "path": "Windows/assembly/GAC_MSIL/Microsoft.Ink/6.1.0.0__31bf3856ad364e35/Microsoft.Ink.dll",
+          "size": 503808,
+          "target_sha256": "99649f839f36d72744338c15bc8c32e803b16a0e4ab00fb28c26c74e70b17a0b",
+          "swm_sha256": "99649f839f36d72744338c15bc8c32e803b16a0e4ab00fb28c26c74e70b17a0b",
+          "same_content": true
+        },
+        {
+          "path": "Windows/System32/msinfo32.exe",
+          "size": 376832,
+          "target_sha256": "4331bb4d2e988aa301cb95b723a4b8cf8b61b502bd763a983af9784e03761d70",
+          "swm_sha256": "4331bb4d2e988aa301cb95b723a4b8cf8b61b502bd763a983af9784e03761d70",
+          "same_content": true
+        },
+        {
+          "path": "Windows/System32/wpcmon.png",
+          "size": 18414,
+          "target_sha256": "9f92bae783e92745909386a59c0f5c7e6b0f0b889104c250df8b448db90f8eab",
+          "swm_sha256": "9f92bae783e92745909386a59c0f5c7e6b0f0b889104c250df8b448db90f8eab",
+          "same_content": true
+        },
+        {
+          "path": "Windows/System32/Microsoft-Edge-WebView/Copilot.dat",
+          "size": 8192,
+          "target_sha256": "d79e27858722fcb4c2db9a7fa6bb4fb958eb90c2ab12fd35370be8c05dee7878",
+          "swm_sha256": "d79e27858722fcb4c2db9a7fa6bb4fb958eb90c2ab12fd35370be8c05dee7878",
+          "same_content": true
+        },
+        {
+          "path": "Windows/System32/Microsoft-Edge-WebView/Edge.dat",
+          "size": 12288,
+          "target_sha256": "aad5a84356ee96f3d6ca9742b23b6124eafba558f6d60ceed6c3067dac459c81",
+          "swm_sha256": "aad5a84356ee96f3d6ca9742b23b6124eafba558f6d60ceed6c3067dac459c81",
+          "same_content": true
+        },
+        {
+          "path": "Windows/System32/Microsoft-Edge-WebView/EdgeWebView.dat",
+          "size": 8192,
+          "target_sha256": "482297326005fcb6e961e9b3e327e4cbb151901e7ca55cbe2bf982823bc06934",
+          "swm_sha256": "482297326005fcb6e961e9b3e327e4cbb151901e7ca55cbe2bf982823bc06934",
+          "same_content": true
+        },
+        {
+          "path": "Windows/System32/Microsoft-Edge-WebView/icudtl.dat",
+          "size": 12461408,
+          "target_sha256": "45f7134340f3479f46d2e36f4fb663a86cf0a81484d93d851806fcaf2fc8257c",
+          "swm_sha256": "45f7134340f3479f46d2e36f4fb663a86cf0a81484d93d851806fcaf2fc8257c",
+          "same_content": true
+        },
+        {
+          "path": "Windows/System32/Microsoft-Edge-WebView/show_third_party_software_licenses.bat",
+          "size": 270,
+          "target_sha256": "3e867e263b64592b2dad5c334b6aa46d0bb46a20aa0db01c5ff08c707c3e148d",
+          "swm_sha256": "3e867e263b64592b2dad5c334b6aa46d0bb46a20aa0db01c5ff08c707c3e148d",
+          "same_content": true
+        },
+        {
+          "path": "Windows/System32/Microsoft-Edge-WebView/textInputMethod.sccd",
+          "size": 18615,
+          "target_sha256": "f88664c021237bbc0299b5ae3f5686b915e3007bf2902be8186ad847476447bf",
+          "swm_sha256": "f88664c021237bbc0299b5ae3f5686b915e3007bf2902be8186ad847476447bf",
+          "same_content": true
+        },
+        {
+          "path": "Windows/System32/Microsoft-Edge-WebView/vk_swiftshader_icd.json",
+          "size": 106,
+          "target_sha256": "32d83ff113fef532a9f97e0d2831f8656628ab1c99e9060f0332b1532839afd9",
+          "swm_sha256": "32d83ff113fef532a9f97e0d2831f8656628ab1c99e9060f0332b1532839afd9",
+          "same_content": true
+        }
+      ],
+      "target_and_reference_detached_and_metadata_unchanged": true
+    },
+    "claim_limit": "Samples were taken while the target allocation was growing; stop readback verifies ten selected nonzero files. This does not time complete WIM or Windows Setup. Turbo counters include WinPE startup and the entire bounded run.",
+    "additional_code_path_stack_counts": {
+      "code_for_physical": 257,
+      "drain_code_watch": 169,
+      "code_cache_write": 1,
+      "fetch_translation_cache": 15
+    }
+  },
+  "ram_page_hint_lookup_experiment": {
+    "candidate": "One non-owning pointer hint per uniquely decoded complete 2 MiB RAM granule, rebuilt on GPA decode changes, preserving existing fallback.",
+    "artifacts_directory": "work/stage8/setup-ram-pointer-hint-20261206",
+    "patch_sha256": "6aacafba364fd40bc390a2ffb5e95c15814a2eb5c0652befa814eccaefab2b34",
+    "host": {
+      "cpu": "Apple M3 Max",
+      "os": "macOS 26.7.1 (25G241)"
+    },
+    "test_release_build": "cargo test -p od-machine --lib --release --offline --no-run",
+    "checks": {
+      "physical_memory_tests_passed": 44,
+      "ram_storage_tests_passed": 13,
+      "fast_walk_tests_passed": 1,
+      "watch_memo_tests_passed": 4,
+      "display_bar_relocation_tests_passed": 1,
+      "format_check": "passed"
+    },
+    "lookup_benchmark": {
+      "benchmark_rep_count": 9,
+      "paired_samples_per_execution": 7,
+      "warmups_each_path": 1,
+      "ops_per_sample": 500000,
+      "ram_bytes": 67108864,
+      "uid": 501,
+      "nice_process_reported": -5,
+      "test_binary_sha256": "55cab06e4fac76133630bd27ae61f9dab80baf3d9ff1e3396d0623c6742490b9",
+      "rows": [
+        {
+          "execution": 1,
+          "fallback_ns_per_lookup": 1.591666,
+          "hinted_ns_per_lookup": 0.913832,
+          "fallback_over_hinted": 1.741749030456364
+        },
+        {
+          "execution": 2,
+          "fallback_ns_per_lookup": 1.590416,
+          "hinted_ns_per_lookup": 0.885666,
+          "fallback_over_hinted": 1.7957288639283886
+        },
+        {
+          "execution": 3,
+          "fallback_ns_per_lookup": 1.6345,
+          "hinted_ns_per_lookup": 0.885084,
+          "fallback_over_hinted": 1.8467173737182008
+        },
+        {
+          "execution": 4,
+          "fallback_ns_per_lookup": 1.740584,
+          "hinted_ns_per_lookup": 0.888084,
+          "fallback_over_hinted": 1.9599317181708036
+        },
+        {
+          "execution": 5,
+          "fallback_ns_per_lookup": 1.700418,
+          "hinted_ns_per_lookup": 0.894582,
+          "fallback_over_hinted": 1.900796126011925
+        },
+        {
+          "execution": 6,
+          "fallback_ns_per_lookup": 1.610834,
+          "hinted_ns_per_lookup": 0.882668,
+          "fallback_over_hinted": 1.824960234199042
+        },
+        {
+          "execution": 7,
+          "fallback_ns_per_lookup": 1.607666,
+          "hinted_ns_per_lookup": 0.885,
+          "fallback_over_hinted": 1.8165717514124293
+        },
+        {
+          "execution": 8,
+          "fallback_ns_per_lookup": 1.613166,
+          "hinted_ns_per_lookup": 0.883334,
+          "fallback_over_hinted": 1.8262242820948817
+        },
+        {
+          "execution": 9,
+          "fallback_ns_per_lookup": 1.593584,
+          "hinted_ns_per_lookup": 0.884918,
+          "fallback_over_hinted": 1.8008267432688678
+        }
+      ],
+      "fallback_ns_per_lookup": {
+        "median": 1.610834,
+        "range": [
+          1.590416,
+          1.740584
+        ]
+      },
+      "hinted_ns_per_lookup": {
+        "median": 0.885084,
+        "range": [
+          0.882668,
+          0.913832
+        ]
+      },
+      "fallback_over_hinted": {
+        "median": 1.824960234199042,
+        "range": [
+          1.741749030456364,
+          1.9599317181708036
+        ]
+      }
+    },
+    "interpretation": "Same release test process, same allocation and page sequence for baseline lookup and checked hint. Nine repeated executions contain seven alternating paired timings. These are lookup microbenchmark results."
+  },
+  "ram_page_hint_guest_pilot": {
+    "order": [
+      "baseline",
+      "candidate"
+    ],
+    "arms": {
+      "baseline": {
+        "id": "run-20261206-040428",
+        "runner_sha256": "d11464a9f24524e748c24801f5da81e4f54cf8bee14c4b198f6215b1ce5b2b7f",
+        "host_stop_reason": "sigterm",
+        "host_phase_s": 480.828582,
+        "marker_observed_host_s": 170.193,
+        "requested_post_marker_host_s": 310,
+        "terminal_retired": 212826470969,
+        "terminal_virtual_ns": 220000431086,
+        "target_nvme_sectors_written": 5531973,
+        "target_apfs_allocated_bytes": 2477293568,
+        "terminal_flush": "ok",
+        "sampling_offsets_after_marker_s": [
+          220,
+          265,
+          291
+        ],
+        "stats": {
+          "retired": 212736916995,
+          "tlb_fills": 575249767,
+          "flushes_upper": 1045250,
+          "wtlb_flushes_tables": 29298925,
+          "revocations_drained": 9814572,
+          "helper_reads": 390634940,
+          "helper_writes": 156434807,
+          "block_reinstalls": 637640887,
+          "code_drops_nospace": 93
+        },
+        "windows": {
+          "160_200_guest_s": {
+            "host_s": 65.188128,
+            "retired_delta": 38896498518
+          },
+          "160_210_guest_s": {
+            "host_s": 80.075947,
+            "retired_delta": 48627537000
+          },
+          "180_210_guest_s": {
+            "host_s": 46.000105,
+            "retired_delta": 29174997000
+          }
+        },
+        "frame_boundaries": {
+          "88000": {
+            "frame": "fb-000030-88000ms.raw",
+            "host_since_phase_start_s": 169.863771,
+            "guest_ns": 88000000000,
+            "retired": 85444120883
+          },
+          "140000": {
+            "frame": "fb-000056-140000ms.raw",
+            "host_since_phase_start_s": 361.791734,
+            "guest_ns": 140000000000,
+            "retired": 134964274883
+          },
+          "160000": {
+            "frame": "fb-000066-160000ms.raw",
+            "host_since_phase_start_s": 389.054735,
+            "guest_ns": 160000000000,
+            "retired": 154443688883
+          },
+          "180000": {
+            "frame": "fb-000076-180000ms.raw",
+            "host_since_phase_start_s": 423.130577,
+            "guest_ns": 180000000000,
+            "retired": 173896228883
+          },
+          "200000": {
+            "frame": "fb-000086-200000ms.raw",
+            "host_since_phase_start_s": 454.242863,
+            "guest_ns": 200000000518,
+            "retired": 193340187401
+          },
+          "210000": {
+            "frame": "fb-000091-210000ms.raw",
+            "host_since_phase_start_s": 469.130682,
+            "guest_ns": 210000000000,
+            "retired": 203071225883
+          },
+          "220000": {
+            "frame": "fb-000096-220000ms.raw",
+            "host_since_phase_start_s": 480.652755,
+            "guest_ns": 220000000000,
+            "retired": 212826101883
+          }
+        },
+        "marker_to_guest_160_s": 219.190964
+      },
+      "candidate": {
+        "id": "run-20261206-042737",
+        "runner_sha256": "05ee1d9c2e08900ec992ee3124f2b833ba74997a9689c89eff2160e9321cb895",
+        "host_stop_reason": "sigterm",
+        "host_phase_s": 477.378079,
+        "marker_observed_host_s": 167.101,
+        "requested_post_marker_host_s": 310,
+        "terminal_retired": 218698073541,
+        "terminal_virtual_ns": 226000000000,
+        "target_nvme_sectors_written": 6004853,
+        "target_apfs_allocated_bytes": 2715648000,
+        "terminal_flush": "ok",
+        "sampling_offsets_after_marker_s": [
+          220,
+          265,
+          291
+        ],
+        "stats": {
+          "retired": 218607589370,
+          "tlb_fills": 598989068,
+          "flushes_upper": 1009938,
+          "wtlb_flushes_tables": 28099112,
+          "revocations_drained": 9724362,
+          "helper_reads": 399716152,
+          "helper_writes": 169748116,
+          "block_reinstalls": 637511761,
+          "code_drops_nospace": 94
+        },
+        "windows": {
+          "160_200_guest_s": {
+            "host_s": 66.156213,
+            "retired_delta": 38892868778
+          },
+          "160_210_guest_s": {
+            "host_s": 80.671451,
+            "retired_delta": 48632932000
+          },
+          "180_210_guest_s": {
+            "host_s": 46.505687,
+            "retired_delta": 29174890996
+          }
+        },
+        "frame_boundaries": {
+          "88000": {
+            "frame": "fb-000030-88000ms.raw",
+            "host_since_phase_start_s": 166.483233,
+            "guest_ns": 88000000000,
+            "retired": 85460061541
+          },
+          "140000": {
+            "frame": "fb-000056-140000ms.raw",
+            "host_since_phase_start_s": 349.325989,
+            "guest_ns": 140000000000,
+            "retired": 134984996541
+          },
+          "160000": {
+            "frame": "fb-000066-160000ms.raw",
+            "host_since_phase_start_s": 376.53644,
+            "guest_ns": 160000000000,
+            "retired": 154463659541
+          },
+          "180000": {
+            "frame": "fb-000076-180000ms.raw",
+            "host_since_phase_start_s": 410.702204,
+            "guest_ns": 180000000004,
+            "retired": 173921700545
+          },
+          "200000": {
+            "frame": "fb-000086-200000ms.raw",
+            "host_since_phase_start_s": 442.692653,
+            "guest_ns": 200000002778,
+            "retired": 193356528319
+          },
+          "210000": {
+            "frame": "fb-000091-210000ms.raw",
+            "host_since_phase_start_s": 457.207891,
+            "guest_ns": 210000000000,
+            "retired": 203096591541
+          },
+          "220000": {
+            "frame": "fb-000096-220000ms.raw",
+            "host_since_phase_start_s": 469.208422,
+            "guest_ns": 220000000000,
+            "retired": 212850528541
+          }
+        },
+        "marker_to_guest_160_s": 210.053207
+      }
+    },
+    "normalized_runner_argv_equal": true,
+    "cpu_environment": {
+      "OD_TURBO_POLL_SEGMENT": "4096",
+      "OD_TURBO_RETAIN_UPPER_WATCHES": "1",
+      "OD_TURBO_WATCH_TABLES_ALL_HIT": "1",
+      "OD_WINDOWS_2P_QUANTUM": "65536",
+      "OD_WINDOWS_2P_SPIN_US": "0"
+    },
+    "comparison": {
+      "target_sectors_relative_change": 0.0854812559641922,
+      "candidate_host_interval_change_s": {
+        "160_200_guest_s": 0.968085,
+        "160_210_guest_s": 0.595504,
+        "180_210_guest_s": 0.505582
+      }
+    },
+    "matching_content_candidate_vs_swm": 10,
+    "readback_file_count": 10,
+    "scope": "One paired run in baseline then candidate order, same sampling offsets and 310-second post-marker wall limit. Both stop targets match the same ten SWM files; complete WIM or Setup remained outside scope.",
+    "restoration": {
+      "restored_source_sha256": {
+        "crates/od-machine/src/physical_memory.rs": "e72f73e568c2a92753863d77a13a72cf32a64841232c581e8ad1d5e597242448",
+        "crates/od-machine/src/ram_storage.rs": "0921a898600d59928aa895f7e72488183309efec6d256f31e0096ae4c56241a7"
+      },
+      "restored_release_runner_sha256": "d11464a9f24524e748c24801f5da81e4f54cf8bee14c4b198f6215b1ce5b2b7f",
+      "candidate_snapshot_preserved": "/Users/senya/projects/open_desktop/work/stage8/setup-ram-pointer-hint-20261206/od-runner-candidate"
+    },
+    "disposition": "Candidate retained as a scratch experiment. Source and default release runner restored to the prior versions."
+  },
+  "parallel_reinstall_next_prototype": {
+    "scratch_patch": "work/stage8/setup-parallel-reinstall-20261206/candidate.patch",
+    "sha256": "e63f3f5a86b25e8404a22a4d5e006c24d9ec77dc9c9a229315141cc18e21662c",
+    "scope": "Parallel fast caller already stabilized the fetch walk and applied A/D. Reuse that result through the initial duplicate checks only. Preserve code-page registration and the final walk, watches, physical frame and ownership checks.",
+    "review": "Independent review passed for both patch digests. Eight targeted optimized tests passed after application.",
+    "test_delta_sha256": "5d2bba9cb85d400c8a2d805c3c8fb623eb43c3a5b1307b5cefa4debf01f5c73e",
+    "test_delta_scope": "Require the ALT physical block and dispatch slot immediately before any journal drain; count reinstalls/compilations/retirement and final register after the timed loop.",
+    "optimized_test_build": "cargo test -p od-machine --lib --release --offline --no-run",
+    "host": {
+      "cpu": "Apple M3 Max",
+      "os": "macOS 26.7.1 (25G241)"
+    },
+    "passing_test_groups": {
+      "stale_remap_and_nx": 1,
+      "parallel_code_write": 1,
+      "interleaved_code_remap": 1,
+      "table_role_and_revocation": 4,
+      "guest_page_permissions": 1
+    },
+    "warm_parallel_reinstall_benchmark": {
+      "test_binary_sha256": "4c2ef5064ac4eb949cb7e9b9762af2b47eb80279ae69aa9c599beb566fe94a6a",
+      "uid": 501,
+      "nice_process_reported": -5,
+      "iterations_per_measurement": 2048,
+      "alternating_pairs_per_execution": 9,
+      "separate_executions_per_config": 9,
+      "groups": {
+        "winpe": {
+          "environment": {
+            "OD_TURBO_POLL_SEGMENT": "4096",
+            "OD_TURBO_RETAIN_UPPER_WATCHES": "1",
+            "OD_TURBO_WATCH_TABLES_ALL_HIT": "1",
+            "OD_WINDOWS_2P_QUANTUM": "65536",
+            "OD_WINDOWS_2P_SPIN_US": "0"
+          },
+          "runs": [
+            {
+              "execution": 1,
+              "baseline_ns_per_call": 529,
+              "candidate_ns_per_call": 483,
+              "baseline_over_candidate": 1.0952380952380953
+            },
+            {
+              "execution": 2,
+              "baseline_ns_per_call": 520,
+              "candidate_ns_per_call": 477,
+              "baseline_over_candidate": 1.090146750524109
+            },
+            {
+              "execution": 3,
+              "baseline_ns_per_call": 531,
+              "candidate_ns_per_call": 477,
+              "baseline_over_candidate": 1.1132075471698113
+            },
+            {
+              "execution": 4,
+              "baseline_ns_per_call": 534,
+              "candidate_ns_per_call": 482,
+              "baseline_over_candidate": 1.107883817427386
+            },
+            {
+              "execution": 5,
+              "baseline_ns_per_call": 530,
+              "candidate_ns_per_call": 477,
+              "baseline_over_candidate": 1.1111111111111112
+            },
+            {
+              "execution": 6,
+              "baseline_ns_per_call": 524,
+              "candidate_ns_per_call": 473,
+              "baseline_over_candidate": 1.1078224101479917
+            },
+            {
+              "execution": 7,
+              "baseline_ns_per_call": 528,
+              "candidate_ns_per_call": 483,
+              "baseline_over_candidate": 1.093167701863354
+            },
+            {
+              "execution": 8,
+              "baseline_ns_per_call": 527,
+              "candidate_ns_per_call": 476,
+              "baseline_over_candidate": 1.1071428571428572
+            },
+            {
+              "execution": 9,
+              "baseline_ns_per_call": 520,
+              "candidate_ns_per_call": 477,
+              "baseline_over_candidate": 1.090146750524109
+            }
+          ],
+          "baseline_ns_per_call": {
+            "median": 528,
+            "range": [
+              520,
+              534
+            ]
+          },
+          "candidate_ns_per_call": {
+            "median": 477,
+            "range": [
+              473,
+              483
+            ]
+          },
+          "baseline_over_candidate": {
+            "median": 1.1071428571428572,
+            "range": [
+              1.090146750524109,
+              1.1132075471698113
+            ]
+          }
+        },
+        "defaults": {
+          "environment": {},
+          "runs": [
+            {
+              "execution": 1,
+              "baseline_ns_per_call": 552,
+              "candidate_ns_per_call": 488,
+              "baseline_over_candidate": 1.1311475409836065
+            },
+            {
+              "execution": 2,
+              "baseline_ns_per_call": 545,
+              "candidate_ns_per_call": 489,
+              "baseline_over_candidate": 1.114519427402863
+            },
+            {
+              "execution": 3,
+              "baseline_ns_per_call": 548,
+              "candidate_ns_per_call": 487,
+              "baseline_over_candidate": 1.1252566735112937
+            },
+            {
+              "execution": 4,
+              "baseline_ns_per_call": 557,
+              "candidate_ns_per_call": 496,
+              "baseline_over_candidate": 1.122983870967742
+            },
+            {
+              "execution": 5,
+              "baseline_ns_per_call": 545,
+              "candidate_ns_per_call": 487,
+              "baseline_over_candidate": 1.1190965092402465
+            },
+            {
+              "execution": 6,
+              "baseline_ns_per_call": 551,
+              "candidate_ns_per_call": 490,
+              "baseline_over_candidate": 1.1244897959183673
+            },
+            {
+              "execution": 7,
+              "baseline_ns_per_call": 554,
+              "candidate_ns_per_call": 494,
+              "baseline_over_candidate": 1.1214574898785425
+            },
+            {
+              "execution": 8,
+              "baseline_ns_per_call": 543,
+              "candidate_ns_per_call": 484,
+              "baseline_over_candidate": 1.121900826446281
+            },
+            {
+              "execution": 9,
+              "baseline_ns_per_call": 546,
+              "candidate_ns_per_call": 482,
+              "baseline_over_candidate": 1.1327800829875518
+            }
+          ],
+          "baseline_ns_per_call": {
+            "median": 548,
+            "range": [
+              543,
+              557
+            ]
+          },
+          "candidate_ns_per_call": {
+            "median": 488,
+            "range": [
+              482,
+              496
+            ]
+          },
+          "baseline_over_candidate": {
+            "median": 1.122983870967742,
+            "range": [
+              1.114519427402863,
+              1.1327800829875518
+            ]
+          }
+        }
+      }
+    },
+    "microbenchmark_scope": "One actual warm block reinstall per call, same prepared code and TSO engine mode. Snapshots of each fixture record only medians across alternating pairs; range is across process medians.",
+    "real_swm_prefix_pair": {
+      "fixture": "WinPE DISM applying official split-WIM, index 6",
+      "harness_sha256": "277a7ce124805c5eac4c830c66cd5c09c5c65e4e488ff16fab8af9235e24b488",
+      "prepared_media_sha256": "187a673bc8a5920c97f76357c6dde4ed4f89cc4c08a02324fbda2626fcb32b73",
+      "normal_user_uid": 501,
+      "observed_nice": -5,
+      "profiling_enabled": false,
+      "guest_vcpus": 2,
+      "guest_memory_mib": 4096,
+      "target_nominal_gib": 64,
+      "storage": "Fresh per-arm media copy RW, target write cache, fresh payload copy RO",
+      "ntfs_verification": "For both targets, ten files matched the reference SWM size and SHA-256; read-only detach succeeded and image metadata was unchanged.",
+      "order": [
+        "candidate",
+        "baseline"
+      ],
+      "arms": {
+        "candidate": {
+          "id": "run-20261206-050504",
+          "runner_sha256": "5dff83f7da8e30e48ca667292c8a9fbb04b525470aaa50d1bcdf42db6d82d6a1",
+          "host_stop_reason": "sigterm",
+          "host_phase_s": 474.519125,
+          "marker_observed_host_s": 163.169,
+          "requested_post_marker_host_s": 310,
+          "terminal_retired": 222571259559,
+          "terminal_virtual_ns": 230000000000,
+          "target_nvme_sectors_written": 6187357,
+          "target_apfs_allocated_bytes": 2798878720,
+          "terminal_flush": "ok",
+          "stats": {
+            "retired": 222480239208,
+            "tlb_fills": 608196964,
+            "flushes_upper": 1034167,
+            "wtlb_flushes_tables": 29257431,
+            "revocations_drained": 10237700,
+            "helper_reads": 415392929,
+            "helper_writes": 163267594,
+            "block_reinstalls": 652134505,
+            "code_drops_nospace": 93,
+            "lookups": 672130021
+          },
+          "windows": {
+            "88_160_guest_s": {
+              "host_s": 209.125619,
+              "retired_delta": 68995229317
+            },
+            "160_200_guest_s": {
+              "host_s": 61.627313,
+              "retired_delta": 38911040902
+            },
+            "160_210_guest_s": {
+              "host_s": 76.349273,
+              "retired_delta": 48636500683
+            },
+            "180_210_guest_s": {
+              "host_s": 43.841314,
+              "retired_delta": 29179477754
+            }
+          },
+          "frame_boundaries": {
+            "88000": {
+              "frame": "fb-000030-88000ms.raw",
+              "host_since_phase_start_s": 162.828233,
+              "guest_ns": 88000000000,
+              "retired": 85459012559
+            },
+            "140000": {
+              "frame": "fb-000056-140000ms.raw",
+              "host_since_phase_start_s": 345.284847,
+              "guest_ns": 140000000000,
+              "retired": 134975077559
+            },
+            "160000": {
+              "frame": "fb-000066-160000ms.raw",
+              "host_since_phase_start_s": 371.953852,
+              "guest_ns": 160000001317,
+              "retired": 154454241876
+            },
+            "180000": {
+              "frame": "fb-000076-180000ms.raw",
+              "host_since_phase_start_s": 404.461811,
+              "guest_ns": 180000001246,
+              "retired": 173911264805
+            },
+            "200000": {
+              "frame": "fb-000086-200000ms.raw",
+              "host_since_phase_start_s": 433.581165,
+              "guest_ns": 200000000219,
+              "retired": 193365282778
+            },
+            "210000": {
+              "frame": "fb-000091-210000ms.raw",
+              "host_since_phase_start_s": 448.303125,
+              "guest_ns": 210000000000,
+              "retired": 203090742559
+            },
+            "220000": {
+              "frame": "fb-000096-220000ms.raw",
+              "host_since_phase_start_s": 459.731726,
+              "guest_ns": 220000000000,
+              "retired": 212844060559
+            }
+          },
+          "matching_content_vs_swm": 10,
+          "readback_file_count": 10
+        },
+        "baseline": {
+          "id": "run-20261206-050056",
+          "runner_sha256": "d11464a9f24524e748c24801f5da81e4f54cf8bee14c4b198f6215b1ce5b2b7f",
+          "host_stop_reason": "sigterm",
+          "host_phase_s": 484.388648,
+          "marker_observed_host_s": 171.802,
+          "requested_post_marker_host_s": 310,
+          "terminal_retired": 216733034150,
+          "terminal_virtual_ns": 224000221571,
+          "target_nvme_sectors_written": 5875317,
+          "target_apfs_allocated_bytes": 2652127232,
+          "terminal_flush": "ok",
+          "stats": {
+            "retired": 216643091133,
+            "tlb_fills": 601635904,
+            "flushes_upper": 1033875,
+            "wtlb_flushes_tables": 28186236,
+            "revocations_drained": 9866490,
+            "helper_reads": 413682432,
+            "helper_writes": 158864632,
+            "block_reinstalls": 641104937,
+            "code_drops_nospace": 94,
+            "lookups": 660989812
+          },
+          "windows": {
+            "88_160_guest_s": {
+              "host_s": 218.281071,
+              "retired_delta": 68989662000
+            },
+            "160_200_guest_s": {
+              "host_s": 63.594294,
+              "retired_delta": 38897922000
+            },
+            "160_210_guest_s": {
+              "host_s": 77.668197,
+              "retired_delta": 48638798000
+            },
+            "180_210_guest_s": {
+              "host_s": 43.779291,
+              "retired_delta": 29178632000
+            }
+          },
+          "frame_boundaries": {
+            "88000": {
+              "frame": "fb-000030-88000ms.raw",
+              "host_since_phase_start_s": 171.167858,
+              "guest_ns": 88000000000,
+              "retired": 85453984579
+            },
+            "140000": {
+              "frame": "fb-000056-140000ms.raw",
+              "host_since_phase_start_s": 362.454447,
+              "guest_ns": 140000000000,
+              "retired": 134963999579
+            },
+            "160000": {
+              "frame": "fb-000066-160000ms.raw",
+              "host_since_phase_start_s": 389.448929,
+              "guest_ns": 160000000000,
+              "retired": 154443646579
+            },
+            "180000": {
+              "frame": "fb-000076-180000ms.raw",
+              "host_since_phase_start_s": 423.337835,
+              "guest_ns": 180000000000,
+              "retired": 173903812579
+            },
+            "200000": {
+              "frame": "fb-000086-200000ms.raw",
+              "host_since_phase_start_s": 453.043223,
+              "guest_ns": 200000000000,
+              "retired": 193341568579
+            },
+            "210000": {
+              "frame": "fb-000091-210000ms.raw",
+              "host_since_phase_start_s": 467.117126,
+              "guest_ns": 210000000000,
+              "retired": 203082444579
+            },
+            "220000": {
+              "frame": "fb-000096-220000ms.raw",
+              "host_since_phase_start_s": 478.809366,
+              "guest_ns": 220000000000,
+              "retired": 212835000579
+            }
+          },
+          "matching_content_vs_swm": 10,
+          "readback_file_count": 10
+        }
+      },
+      "normalized_runner_argv_equal": true,
+      "cpu_environment": {
+        "OD_TURBO_POLL_SEGMENT": "4096",
+        "OD_TURBO_RETAIN_UPPER_WATCHES": "1",
+        "OD_TURBO_WATCH_TABLES_ALL_HIT": "1",
+        "OD_WINDOWS_2P_QUANTUM": "65536",
+        "OD_WINDOWS_2P_SPIN_US": "0"
+      },
+      "comparison": {
+        "target_sectors_relative_change": 0.053110325791782875,
+        "candidate_host_interval_change_s": {
+          "88_160_guest_s": -9.155452,
+          "160_200_guest_s": -1.966981,
+          "160_210_guest_s": -1.318924,
+          "180_210_guest_s": 0.062023
+        }
+      }
+    },
+    "decision": "One pair showed a 1.7% reduction in the active write interval with equivalent retired work, no reduction in its last 30 guest seconds, and 5.3% more cumulative sectors at the end of the fixed post-marker host budget. Stable speedup during active writes was not established. No Setup completion or Reset was measured. Keep the patch and its runner in work only.",
+    "rollback": {
+      "touched_source_sha256": {
+        "crates/od-machine/src/turbo/mod.rs": "86bc7df03d351c399a76145158aa82c8cb61652bfc85b7441ae653363beeb284",
+        "crates/od-machine/src/turbo/tests.rs": "6c454d8a120540e69e54de8320e296e72eb601195fd7e0486448c0c6fc0c0778"
+      },
+      "ordinary_release_runner_sha256": "d11464a9f24524e748c24801f5da81e4f54cf8bee14c4b198f6215b1ce5b2b7f"
+    }
+  }
+}

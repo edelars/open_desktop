@@ -591,6 +591,9 @@ pub const fn cpl3_class(operation: &Operation) -> Cpl3Class {
         Operation::MmxSsse3 { .. }
         | Operation::Emms
         | Operation::MmxInt { .. }
+        | Operation::MmxSse2Int { .. }
+        | Operation::MmxPinsrw { .. }
+        | Operation::MmxPmovmskb { .. }
         | Operation::MmxShiftImmediate { .. }
         | Operation::MmxMovd { .. }
         | Operation::MmxMovq { .. } => Cpl3Class::Neutral,

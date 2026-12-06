@@ -1,0 +1,306 @@
+{
+  "schema_version": 1,
+  "scenario": "Stock Windows 11 Setup from fresh private APFS clones, first saved screen until SWM apply prefix",
+  "method": "Host filesystem mtime of each raw framebuffer frame minus phase start epoch. Relative elapsed subtracts the first saved Setup frame. Sampling period is 10 guest seconds. The pristine stock observations are in RW then RO order. The third observation attaches a private seeded RO copy; its source is the earlier RW installer clone, verified to differ only in last-access dates.",
+  "host": {
+    "cpu": "Apple M3 Max",
+    "mem_gib": 36,
+    "os": "macOS 26.7.1 (25G241)",
+    "uid": 501,
+    "nice": -5
+  },
+  "guest": {
+    "parallel_vcpus": 2,
+    "mem_gib": 4,
+    "target_nvme_write_cache": true,
+    "target_ordinal": 1,
+    "installer_ordinal": 0,
+    "payload_ordinal": 2
+  },
+  "runner_sha256": "9017ec0dc2f341151645c8001ae5269613d42afe67420649e70a20508e5174be",
+  "pristine_installer_sha256": "e1e0c561f2f4155c40dc518cd3ca03d89a270fb1a7e212846e330bb67552af84",
+  "payload_sha256": "24b1d7717c8c90960ad0a2523fb89f5a00e017547c3ef222db268613fb317943",
+  "environment": {
+    "OD_WINDOWS_2P_QUANTUM": "65536",
+    "OD_WINDOWS_2P_SPIN_US": "0",
+    "OD_TURBO_RETAIN_UPPER_WATCHES": "1",
+    "OD_TURBO_WATCH_TABLES_ALL_HIT": "1",
+    "OD_TURBO_POLL_SEGMENT": "4096"
+  },
+  "instruction_budget": 300000000000,
+  "host_wall_cap_seconds": 600,
+  "order": [
+    "rw",
+    "ro",
+    "ro_prepared_dates"
+  ],
+  "runs": {
+    "rw": {
+      "artifact_dir": "work/stage8/setup-media-rw-replay/run-stock-prefix-02",
+      "frames": {
+        "before_setup_window": {
+          "file": "fb-000006-60000ms.raw",
+          "guest_seconds": 60,
+          "host_seconds_from_start": 65.739187,
+          "host_seconds_from_setup_frame": -39.405684,
+          "virtual_ns": 60000000000,
+          "retired": 58814720456,
+          "retired_from_setup_frame": -9693630429
+        },
+        "setup_window": {
+          "file": "fb-000007-70000ms.raw",
+          "guest_seconds": 70,
+          "host_seconds_from_start": 105.144871,
+          "host_seconds_from_setup_frame": 0.0,
+          "virtual_ns": 70000000000,
+          "retired": 68508350885,
+          "retired_from_setup_frame": 0
+        },
+        "before_installing": {
+          "file": "fb-000021-210000ms.raw",
+          "guest_seconds": 210,
+          "host_seconds_from_start": 377.922034,
+          "host_seconds_from_setup_frame": 272.777163,
+          "virtual_ns": 210000000000,
+          "retired": 204752681760,
+          "retired_from_setup_frame": 136244330875
+        },
+        "installing": {
+          "file": "fb-000022-220000ms.raw",
+          "guest_seconds": 220,
+          "host_seconds_from_start": 391.890502,
+          "host_seconds_from_setup_frame": 286.745632,
+          "virtual_ns": 220000003417,
+          "retired": 214518152177,
+          "retired_from_setup_frame": 146009801292
+        },
+        "installing_10_percent": {
+          "file": "fb-000023-230000ms.raw",
+          "guest_seconds": 230,
+          "host_seconds_from_start": 405.70006,
+          "host_seconds_from_setup_frame": 300.55519,
+          "virtual_ns": 230000000000,
+          "retired": 224282393760,
+          "retired_from_setup_frame": 155774042875
+        },
+        "before_installing_11_percent": {
+          "file": "fb-000026-260000ms.raw",
+          "guest_seconds": 260,
+          "host_seconds_from_start": 469.451204,
+          "host_seconds_from_setup_frame": 364.306334,
+          "virtual_ns": 260000000000,
+          "retired": 253328286576,
+          "retired_from_setup_frame": 184819935691
+        },
+        "installing_11_percent": {
+          "file": "fb-000027-270000ms.raw",
+          "guest_seconds": 270,
+          "host_seconds_from_start": 498.767009,
+          "host_seconds_from_setup_frame": 393.622139,
+          "virtual_ns": 270000000000,
+          "retired": 263046789576,
+          "retired_from_setup_frame": 194538438691
+        },
+        "last_saved": {
+          "file": "fb-000029-290000ms.raw",
+          "guest_seconds": 290,
+          "host_seconds_from_start": 580.591814,
+          "host_seconds_from_setup_frame": 475.446943,
+          "virtual_ns": 290000000000,
+          "retired": 281941406576,
+          "retired_from_setup_frame": 213433055691
+        }
+      },
+      "first_blue_frame_progress_percent": 6,
+      "host_elapsed_seconds": 595.047,
+      "host_return_code": -9,
+      "host_wall_cap_hit": true,
+      "first_reset_validated": false,
+      "terminal_flush_validated": false,
+      "installer_diff_after_stop": {
+        "sha256_after": "c386cef81bba4884e7b20b5aa8464509d06ee0f9c70bdb04f88bec03fc5f0c93",
+        "changed_bytes": 1908,
+        "changed_directory_sectors": 286,
+        "changed_access_date_fields": 954,
+        "access_date_before": null,
+        "access_date_after": "2024-03-31",
+        "verification": "Whole image comparison, every changed byte belongs to one FAT directory entry last-access date; use the FAT directory cluster chains of the pinned source to verify membership.",
+        "artifact": "work/stage8/setup-media-rw-replay/run-stock-prefix-02/artifacts/installer-byte-diff.json"
+      }
+    },
+    "ro": {
+      "artifact_dir": "work/stage8/setup-media-rw-replay/run-stock-prefix-ro-01",
+      "frames": {
+        "before_setup_window": {
+          "file": "fb-000006-60000ms.raw",
+          "guest_seconds": 60,
+          "host_seconds_from_start": 65.320211,
+          "host_seconds_from_setup_frame": -23.19767,
+          "virtual_ns": 60000000000,
+          "retired": 58808362424,
+          "retired_from_setup_frame": -5622600883
+        },
+        "setup_window": {
+          "file": "fb-000007-70000ms.raw",
+          "guest_seconds": 70,
+          "host_seconds_from_start": 88.517882,
+          "host_seconds_from_setup_frame": 0.0,
+          "virtual_ns": 70000000000,
+          "retired": 64430963307,
+          "retired_from_setup_frame": 0
+        },
+        "before_installing": {
+          "file": "fb-000042-420000ms.raw",
+          "guest_seconds": 420,
+          "host_seconds_from_start": 438.148188,
+          "host_seconds_from_setup_frame": 349.630306,
+          "virtual_ns": 420000001167,
+          "retired": 225331424186,
+          "retired_from_setup_frame": 160900460879
+        },
+        "installing": {
+          "file": "fb-000043-430000ms.raw",
+          "guest_seconds": 430,
+          "host_seconds_from_start": 454.850835,
+          "host_seconds_from_setup_frame": 366.332954,
+          "virtual_ns": 430000010096,
+          "retired": 235071123115,
+          "retired_from_setup_frame": 170640159808
+        },
+        "installing_10_percent": {
+          "file": "fb-000044-440000ms.raw",
+          "guest_seconds": 440,
+          "host_seconds_from_start": 467.677124,
+          "host_seconds_from_setup_frame": 379.159242,
+          "virtual_ns": 440000028266,
+          "retired": 244842398285,
+          "retired_from_setup_frame": 180411434978
+        },
+        "before_installing_11_percent": {
+          "file": "fb-000046-460000ms.raw",
+          "guest_seconds": 460,
+          "host_seconds_from_start": 515.876251,
+          "host_seconds_from_setup_frame": 427.358369,
+          "virtual_ns": 460000005100,
+          "retired": 264401824119,
+          "retired_from_setup_frame": 199970860812
+        },
+        "installing_11_percent": {
+          "file": "fb-000047-470000ms.raw",
+          "guest_seconds": 470,
+          "host_seconds_from_start": 537.977878,
+          "host_seconds_from_setup_frame": 449.459996,
+          "virtual_ns": 470000000000,
+          "retired": 273843502982,
+          "retired_from_setup_frame": 209412539675
+        },
+        "last_saved": {
+          "file": "fb-000048-480000ms.raw",
+          "guest_seconds": 480,
+          "host_seconds_from_start": 571.5074,
+          "host_seconds_from_setup_frame": 482.989518,
+          "virtual_ns": 480000000000,
+          "retired": 283331961982,
+          "retired_from_setup_frame": 218900998675
+        }
+      },
+      "first_blue_frame_progress_percent": 7,
+      "host_elapsed_seconds": 595.034,
+      "host_return_code": -9,
+      "host_wall_cap_hit": true,
+      "first_reset_validated": false,
+      "terminal_flush_validated": false
+    },
+    "ro_prepared_dates": {
+      "artifact_dir": "work/stage8/setup-media-rw-replay/run-stock-prefix-ro-dates-01",
+      "installer_access": "ro",
+      "installer_seed_sha256": "c386cef81bba4884e7b20b5aa8464509d06ee0f9c70bdb04f88bec03fc5f0c93",
+      "frames": {
+        "before_setup_window": {
+          "file": "fb-000006-60000ms.raw",
+          "guest_seconds": 60,
+          "host_seconds_from_start": 67.933567,
+          "host_seconds_from_setup_frame": -38.036531,
+          "virtual_ns": 60000000000,
+          "retired": 58832693608,
+          "retired_from_setup_frame": -9705150000
+        },
+        "setup_window": {
+          "file": "fb-000007-70000ms.raw",
+          "guest_seconds": 70,
+          "host_seconds_from_start": 105.970098,
+          "host_seconds_from_setup_frame": 0.0,
+          "virtual_ns": 70000000000,
+          "retired": 68537843608,
+          "retired_from_setup_frame": 0
+        },
+        "before_installing": {
+          "file": "fb-000021-210000ms.raw",
+          "guest_seconds": 210,
+          "host_seconds_from_start": 373.04529,
+          "host_seconds_from_setup_frame": 267.075192,
+          "virtual_ns": 210000000000,
+          "retired": 204759809005,
+          "retired_from_setup_frame": 136221965397
+        },
+        "installing": {
+          "file": "fb-000022-220000ms.raw",
+          "guest_seconds": 220,
+          "host_seconds_from_start": 387.409098,
+          "host_seconds_from_setup_frame": 281.439,
+          "virtual_ns": 220000000000,
+          "retired": 214511806005,
+          "retired_from_setup_frame": 145973962397
+        },
+        "installing_10_percent": {
+          "file": "fb-000023-230000ms.raw",
+          "guest_seconds": 230,
+          "host_seconds_from_start": 400.320359,
+          "host_seconds_from_setup_frame": 294.350261,
+          "virtual_ns": 230000001315,
+          "retired": 224266239320,
+          "retired_from_setup_frame": 155728395712
+        },
+        "before_installing_11_percent": {
+          "file": "fb-000026-260000ms.raw",
+          "guest_seconds": 260,
+          "host_seconds_from_start": 467.93086,
+          "host_seconds_from_setup_frame": 361.960762,
+          "virtual_ns": 260000000000,
+          "retired": 253296350569,
+          "retired_from_setup_frame": 184758506961
+        },
+        "installing_11_percent": {
+          "file": "fb-000027-270000ms.raw",
+          "guest_seconds": 270,
+          "host_seconds_from_start": 497.823912,
+          "host_seconds_from_setup_frame": 391.853814,
+          "virtual_ns": 270000004999,
+          "retired": 262847323568,
+          "retired_from_setup_frame": 194309479960
+        },
+        "last_saved": {
+          "file": "fb-000029-290000ms.raw",
+          "guest_seconds": 290,
+          "host_seconds_from_start": 574.311464,
+          "host_seconds_from_setup_frame": 468.341365,
+          "virtual_ns": 290000000000,
+          "retired": 281448932569,
+          "retired_from_setup_frame": 212911088961
+        }
+      },
+      "first_blue_frame_progress_percent": 7,
+      "host_elapsed_seconds": 595.051,
+      "host_return_code": -9,
+      "host_wall_cap_hit": true,
+      "first_reset_validated": false,
+      "terminal_flush_validated": false,
+      "panther_apply": {
+        "wim": "C:\\Sources\\Install.swm",
+        "index": 6,
+        "target": "E:\\$WINDOWS.~BT\\NewOS",
+        "last_action_percent": 2
+      }
+    }
+  }
+}

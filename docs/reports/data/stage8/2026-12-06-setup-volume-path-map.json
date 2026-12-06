@@ -1,0 +1,2345 @@
+{
+  "schema_version": 1,
+  "scenario": "Archived late WinPE queue reload around FindGlobalPath and a post-reboot control",
+  "timing_scope": "Panther whole-second guest local timestamps. Host timestamps were not captured for these boundaries.",
+  "archived_logs": [
+    {
+      "archive_profile": "2p",
+      "path": "work/stage8/setup-wow2-phase-timing/logs/Windows/Panther/setupact.log",
+      "sha256": "9bf6c11ca100c13ff91a852c65b355f838c401a13d3dfe8af1114ff266b2c9fa",
+      "timings": [
+        {
+          "phase": "first_install_phase",
+          "lines": [
+            4444,
+            4445,
+            4446
+          ],
+          "guest_timestamps": [
+            "2024-04-01 00:21:16",
+            "2024-04-01 00:35:35",
+            "2024-04-01 00:41:46"
+          ],
+          "before_msr_warning_guest_s": 859,
+          "after_msr_warning_guest_s": 371
+        },
+        {
+          "phase": "first_install_phase",
+          "lines": [
+            4662,
+            4663,
+            4664
+          ],
+          "guest_timestamps": [
+            "2024-04-01 01:14:34",
+            "2024-04-01 01:28:34",
+            "2024-04-01 01:35:20"
+          ],
+          "before_msr_warning_guest_s": 840,
+          "after_msr_warning_guest_s": 406
+        },
+        {
+          "phase": "first_install_phase",
+          "lines": [
+            5040,
+            5041,
+            5042
+          ],
+          "guest_timestamps": [
+            "2024-04-01 02:08:43",
+            "2024-04-01 02:21:54",
+            "2024-04-01 02:28:15"
+          ],
+          "before_msr_warning_guest_s": 791,
+          "after_msr_warning_guest_s": 381
+        },
+        {
+          "phase": "first_install_phase",
+          "lines": [
+            8201,
+            8202,
+            8203
+          ],
+          "guest_timestamps": [
+            "2024-04-01 03:06:44",
+            "2024-04-01 03:20:14",
+            "2024-04-01 03:26:32"
+          ],
+          "before_msr_warning_guest_s": 810,
+          "after_msr_warning_guest_s": 378
+        }
+      ],
+      "first_phase_totals_guest_s": {
+        "before_msr_warning": 3300,
+        "after_msr_warning": 1536
+      }
+    },
+    {
+      "archive_profile": "2i",
+      "path": "work/stage8/ntfs-diagnostic/check-pmbr/Windows/Panther/setupact.log",
+      "sha256": "3c74800cbc51c4150fc8ccb7be0abdf5f193027eec1ba414d3cf0f2be4dfeef3",
+      "timings": [
+        {
+          "phase": "first_install_phase",
+          "lines": [
+            4437,
+            4443,
+            4444
+          ],
+          "guest_timestamps": [
+            "2024-04-01 00:19:33",
+            "2024-04-01 00:33:07",
+            "2024-04-01 00:39:41"
+          ],
+          "before_msr_warning_guest_s": 814,
+          "after_msr_warning_guest_s": 394
+        },
+        {
+          "phase": "first_install_phase",
+          "lines": [
+            4660,
+            4661,
+            4662
+          ],
+          "guest_timestamps": [
+            "2024-04-01 01:12:20",
+            "2024-04-01 01:26:01",
+            "2024-04-01 01:32:24"
+          ],
+          "before_msr_warning_guest_s": 821,
+          "after_msr_warning_guest_s": 383
+        },
+        {
+          "phase": "first_install_phase",
+          "lines": [
+            5036,
+            5037,
+            5038
+          ],
+          "guest_timestamps": [
+            "2024-04-01 02:05:38",
+            "2024-04-01 02:18:17",
+            "2024-04-01 02:25:05"
+          ],
+          "before_msr_warning_guest_s": 759,
+          "after_msr_warning_guest_s": 408
+        },
+        {
+          "phase": "first_install_phase",
+          "lines": [
+            8196,
+            8197,
+            8198
+          ],
+          "guest_timestamps": [
+            "2024-04-01 03:05:47",
+            "2024-04-01 03:19:04",
+            "2024-04-01 03:25:12"
+          ],
+          "before_msr_warning_guest_s": 797,
+          "after_msr_warning_guest_s": 368
+        },
+        {
+          "phase": "pre_sysprep_after_reboot",
+          "lines": [
+            9787,
+            9788,
+            9789
+          ],
+          "guest_timestamps": [
+            "2024-03-31 23:27:32",
+            "2024-03-31 23:27:32",
+            "2024-03-31 23:27:32"
+          ],
+          "before_msr_warning_guest_s": 0,
+          "after_msr_warning_guest_s": 0
+        }
+      ],
+      "first_phase_totals_guest_s": {
+        "before_msr_warning": 3191,
+        "after_msr_warning": 1553
+      }
+    }
+  ],
+  "static_analysis": {
+    "module": "work/stage8/minidump-analysis/iso-sources/setupplatform.dll",
+    "module_sha256": "3e03e306ea92de46650a92fc1e893edd18642781b0090757816324870b2f8af7",
+    "rva": {
+      "find_global_path": "0x368be0",
+      "partition_warning_callsite": "0x36917a",
+      "loop_increment": "0x369646",
+      "physical_disk_layout_helper": "0x49d6dc",
+      "per_partition_drive_letter_scan": "0x49d804",
+      "volume_extents_helper": "0x49dd58"
+    },
+    "sequence": [
+      "Read physical disk layout and iterate partitions by target partition index.",
+      "For each partition, enumerate GetLogicalDrives, open raw drive-letter paths with GENERIC_READ/share 3/OPEN_EXISTING/flags 0x80.",
+      "Match disk and start offset against IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS 0x560000 (alternate 0x564000). Fallback: IOCTL_STORAGE_GET_DEVICE_NUMBER 0x2d1080 and IOCTL_DISK_GET_DRIVE_LAYOUT_EX 0x70050.",
+      "Run volume-path lookup for the partition and emit warning if unresolved. Continue scanning subsequent partitions."
+    ],
+    "queue_persistence": {
+      "tool": "LLVM objdump, x86_64-w64-mingw32-objdump, and PE delay-import/name mapping",
+      "stream_write": {
+        "operations_dat_callsite_rva": "0x130ee0",
+        "operations_dat_helper_rva": "0x3d3c34",
+        "serialize_object_callsite_rvas": [
+          "0x3d3d92",
+          "0x3d3dbf"
+        ],
+        "flush_file_stream_callsite_rva": "0x3d3dd3",
+        "backup_mounts_callsite_rva": "0x130f17",
+        "wim_query_callsite_rva": "0x0c95cf",
+        "close_handle_callsite_rvas": [
+          "0x0c95ee",
+          "0x0c960b"
+        ],
+        "mount_data_log_callsite_rva": "0x0c9814"
+      },
+      "stream_read": {
+        "operations_dat_callsite_rva": "0x12dbee",
+        "operations_dat_helper_rva": "0x3d2e0c",
+        "deserialize_object_callsite_rvas": [
+          "0x3d2f4b",
+          "0x3d2f79"
+        ],
+        "restored_object_virtual_callsite_rva": "0x3d2fe9",
+        "restore_mounts_callsite_rva": "0x12dc8f",
+        "mount_data_log_callsite_rva": "0x126886",
+        "mount_data_file_stream_callsite_rva": "0x126917",
+        "wim_query_callsite_rva": "0x126a2b"
+      },
+      "wim_query": {
+        "delay_import_table_slot_rva": "0x971850",
+        "export": "WIMGAPI.DLL!WIMGetMountedImageHandle",
+        "flags_from_register_edx": "0x200",
+        "logged_mount_path_in_2p": "E:\\$WINDOWS.~BT\\Sources\\SafeOS\\SafeOS.Mount",
+        "logged_mount_path_lines": [
+          4336,
+          4556,
+          4871,
+          8111
+        ]
+      },
+      "claim_limit": "Static call ordering does not time the operations or establish that a conditional call ran. Panther records an associated path. The actual query path argument and mount registration were not captured. The first three queue cycles precede the explicit SafeOS mount and the fourth follows its unmount. The RestoreMounts query is after the read-side log and outside the preceding pause.",
+      "operations_dat_rtti": {
+        "first_object": "COperationQueue",
+        "first_object_type_descriptor_rva": "0x8e0b98",
+        "second_object": "UnBCL::Hashtable<UnBCL::String*, UnBCL::ISerializable*>",
+        "second_object_type_descriptor_rva": "0x8e09f0",
+        "serializable_type_descriptor_rva": "0x8e2fd0",
+        "restoration_loop": "After deserialization, invoke the virtual method at vtable offset 0x20 on each operation in COperationQueue.",
+        "drive_letter_rebase_examples": {
+          "shared_unbcl_string_rebase_rva": "0x340c5c",
+          "CAddBootEntry": {
+            "primary_vtable_rva": "0x5cdc90",
+            "slot_0x20_target_rva": "0x172630"
+          },
+          "CMountWIM": {
+            "primary_vtable_rva": "0x5d7790",
+            "slot_0x20_target_rva": "0x172790"
+          },
+          "CApplyWIM": {
+            "primary_vtable_rva": "0x5d7dc0",
+            "slot_0x20_target_rva": "0x219800"
+          }
+        }
+      }
+    }
+  },
+  "interpretation": "Repeated scan is a candidate source of delay. The warning alone does not time the scan or any individual API. The same warning and surrounding operations share a timestamp after reboot in the 2i archive.",
+  "volume_scan_v13": {
+    "scenario": "Three exhaustive drive-letter scans of the five WinPE volumes after creating three stock target partitions, with writable versus read-only private installer media.",
+    "scope": "Fresh WinPE, same input images and runner. Times are per measured API call using guest QPC; the whole host phase includes startup and partition setup. The native volume-GUID reopen and path-to-serial lookup were not exercised.",
+    "host": {
+      "cpu": "Apple M3 Max",
+      "os": "macOS 26.7.1 (25G241)",
+      "uid": 501,
+      "nice": -5
+    },
+    "order": [
+      "rw",
+      "ro"
+    ],
+    "runner_sha256": "d11464a9f24524e748c24801f5da81e4f54cf8bee14c4b198f6215b1ce5b2b7f",
+    "staged_media_sha256": "11d33b9e2062c1f7dcd945fd47276a049f3155cbf2ac7e004cfa0f752c8028d8",
+    "helper_sha256": "aecddabd0634d68677a491f1c76b4997900b697b692c29415371e7b41e1dc43b",
+    "cmd_sha256": "0b1140ed742d59334f108124a231c86e147725ad0a1546dcd93b162f49363663",
+    "protected_files_unchanged": true,
+    "source_digest_unchanged": true,
+    "cpu_environment": {
+      "OD_WINDOWS_2P_QUANTUM": "65536",
+      "OD_WINDOWS_2P_SPIN_US": "0",
+      "OD_TURBO_RETAIN_UPPER_WATCHES": "1",
+      "OD_TURBO_WATCH_TABLES_ALL_HIT": "1",
+      "OD_TURBO_POLL_SEGMENT": "4096"
+    },
+    "preflight_marker": {
+      "reference": "work/stage8/partition-volume-probe-20261205/v13-volume-path-map/run-13-ro/frames/fb-000102-132000ms.raw",
+      "title_roi_xyxy_exclusive": [
+        200,
+        62,
+        420,
+        82
+      ]
+    },
+    "normalized_runner_argument_difference": [
+      [
+        "<run>/installer.raw",
+        "<run>/installer.raw,ro"
+      ]
+    ],
+    "arms": {
+      "rw": {
+        "run_artifacts": "work/stage8/partition-volume-probe-20261205/v13-volume-path-map/run-13-rw",
+        "phase_elapsed_host_s": 169.225222,
+        "guest_virtual_ns_at_stop": 95870373508,
+        "terminal_guest_shutdown": true,
+        "terminal_flush": "ok",
+        "installer_sectors_written": 28,
+        "target_sectors_written": 191141,
+        "call_count": 48,
+        "successful_calls": 48,
+        "all_calls_guest_s": 0.0084971,
+        "drive_c_open_guest_s_by_pass": [
+          0.001832,
+          0.0014449,
+          0.0015094
+        ],
+        "primary_volume_extents_ok": 15,
+        "fallback_calls_executed": false,
+        "preflight_title_frames": [
+          {
+            "frame": "fb-000035-65000ms.raw",
+            "host_s_since_phase_start": 86.69
+          },
+          {
+            "frame": "fb-000036-66000ms.raw",
+            "host_s_since_phase_start": 90.709
+          },
+          {
+            "frame": "fb-000057-87000ms.raw",
+            "host_s_since_phase_start": 163.788
+          },
+          {
+            "frame": "fb-000058-88000ms.raw",
+            "host_s_since_phase_start": 167.09
+          }
+        ],
+        "readback_files": {
+          "status.txt": {
+            "bytes": 53,
+            "sha256": "8cf21ee50b7dba4700192898504ceae1cdf19a704170f37ba5eab4f348c46883"
+          },
+          "volume-map-v13.txt": {
+            "bytes": 9113,
+            "sha256": "66f35f0806768c4227b101716b14cb00630eb9b07ee6dee29f445c6be8d1d370"
+          }
+        }
+      },
+      "ro": {
+        "run_artifacts": "work/stage8/partition-volume-probe-20261205/v13-volume-path-map/run-13-ro",
+        "phase_elapsed_host_s": 230.759278,
+        "guest_virtual_ns_at_stop": 303594847165,
+        "terminal_guest_shutdown": true,
+        "terminal_flush": "ok",
+        "installer_sectors_written": 0,
+        "target_sectors_written": 191254,
+        "call_count": 48,
+        "successful_calls": 48,
+        "all_calls_guest_s": 31.406639,
+        "drive_c_open_guest_s_by_pass": [
+          13.8110229,
+          9.5001954,
+          8.0916703
+        ],
+        "primary_volume_extents_ok": 15,
+        "fallback_calls_executed": false,
+        "preflight_title_frames": [
+          {
+            "frame": "fb-000038-68000ms.raw",
+            "host_s_since_phase_start": 88.745
+          },
+          {
+            "frame": "fb-000039-69000ms.raw",
+            "host_s_since_phase_start": 89.604
+          },
+          {
+            "frame": "fb-000197-227000ms.raw",
+            "host_s_since_phase_start": 207.969
+          },
+          {
+            "frame": "fb-000198-228000ms.raw",
+            "host_s_since_phase_start": 209.153
+          }
+        ],
+        "readback_files": {
+          "status.txt": {
+            "bytes": 53,
+            "sha256": "8cf21ee50b7dba4700192898504ceae1cdf19a704170f37ba5eab4f348c46883"
+          },
+          "volume-map-v13.txt": {
+            "bytes": 9264,
+            "sha256": "5cda4865a27954bb10a4528d02a7558ad59676c112e4eb562c4fd723c6f3e075"
+          }
+        },
+        "installer_sha256_after": "11d33b9e2062c1f7dcd945fd47276a049f3155cbf2ac7e004cfa0f752c8028d8"
+      }
+    }
+  },
+  "preflight_v14": {
+    "scenario": "Repeat in reversed order with CMD-only titles identifying individual WinPE preflight operations. Same diagnostic executable as v13.",
+    "order": [
+      "ro",
+      "rw"
+    ],
+    "bounds_method": "Use the first and last matching title frames for a lower bound. The previous and following frames bound the interval from above. Short title stages can occur between frames; the bounds include the scheduling and frame capture around the command.",
+    "list_disk_ro_minus_rw_host_s_bounds": [
+      18.65,
+      32.932
+    ],
+    "staged_media_sha256": "f778d9d9b8272d224725a90704237862cf43df9bae5f9fed7874575daf4cfd5e",
+    "cmd_sha256": "1e11ee04e9ca7b8a638e1882fbfee6ffe49830c0ea1129ceb1e75a5f65440dea",
+    "helper_sha256": "aecddabd0634d68677a491f1c76b4997900b697b692c29415371e7b41e1dc43b",
+    "runner_wrapper_sha256": "e397d89053674004b8a25d995ecae5a8dfed24a9fb0efd11db91285addaf83fd",
+    "only_media_mode_differs_in_normalized_args": true,
+    "protected_files_unchanged": true,
+    "arms": {
+      "ro": {
+        "run_artifacts": "work/stage8/partition-volume-probe-20261205/v14-volume-preflight/run-14-ro",
+        "phase_elapsed_host_s": 234.06503,
+        "call_count": 48,
+        "drive_c_open_guest_s_by_pass": [
+          15.5307378,
+          8.0904903,
+          8.1041451
+        ],
+        "guest_shutdown": true,
+        "terminal_flush": "ok",
+        "installer_sectors_written": 0,
+        "readback_files": {
+          "status.txt": {
+            "bytes": 53,
+            "sha256": "8cf21ee50b7dba4700192898504ceae1cdf19a704170f37ba5eab4f348c46883"
+          },
+          "volume-map-v13.txt": {
+            "bytes": 9266,
+            "sha256": "f9d95ad1e0aac69fb85d51e26e42b475a816e6211e0b98a59d30adf4a2e155e7"
+          }
+        },
+        "title_roi_xyxy_exclusive": [
+          52,
+          62,
+          441,
+          82
+        ],
+        "list_disk_host_s_bounds": [
+          94.647,
+          98.529
+        ],
+        "list_disk_title_first_and_last_frames": [
+          {
+            "frame": "fb-000039-69000ms.raw",
+            "host_s_since_start": 89.383
+          },
+          {
+            "frame": "fb-000136-166000ms.raw",
+            "host_s_since_start": 184.03
+          }
+        ],
+        "list_disk_neighboring_frames": [
+          {
+            "frame": "fb-000038-68000ms.raw",
+            "host_s_since_start": 88.121
+          },
+          {
+            "frame": "fb-000137-167000ms.raw",
+            "host_s_since_start": 186.65
+          }
+        ],
+        "titles_audit_images": "work/stage8/partition-volume-probe-20261205/v14-volume-preflight/run-14-ro/titles-audit.png"
+      },
+      "rw": {
+        "run_artifacts": "work/stage8/partition-volume-probe-20261205/v14-volume-preflight/run-14-rw",
+        "phase_elapsed_host_s": 173.557261,
+        "call_count": 48,
+        "drive_c_open_guest_s_by_pass": [
+          0.0046883,
+          0.0015138,
+          0.0015329
+        ],
+        "guest_shutdown": true,
+        "terminal_flush": "ok",
+        "installer_sectors_written": 28,
+        "readback_files": {
+          "status.txt": {
+            "bytes": 53,
+            "sha256": "8cf21ee50b7dba4700192898504ceae1cdf19a704170f37ba5eab4f348c46883"
+          },
+          "volume-map-v13.txt": {
+            "bytes": 9123,
+            "sha256": "3b1279f096f69621271ace4420035d692032c6dbe1f1d0c21e0925f0e4dff6dd"
+          }
+        },
+        "title_roi_xyxy_exclusive": [
+          52,
+          62,
+          441,
+          82
+        ],
+        "list_disk_host_s_bounds": [
+          65.597,
+          75.997
+        ],
+        "list_disk_title_first_and_last_frames": [
+          {
+            "frame": "fb-000036-66000ms.raw",
+            "host_s_since_start": 93.308
+          },
+          {
+            "frame": "fb-000055-85000ms.raw",
+            "host_s_since_start": 158.905
+          }
+        ],
+        "list_disk_neighboring_frames": [
+          {
+            "frame": "fb-000035-65000ms.raw",
+            "host_s_since_start": 89.16
+          },
+          {
+            "frame": "fb-000056-86000ms.raw",
+            "host_s_since_start": 165.157
+          }
+        ],
+        "titles_audit_images": "work/stage8/partition-volume-probe-20261205/v14-volume-preflight/run-14-rw/titles-audit.png"
+      }
+    }
+  },
+  "read_only_dates_control_v15": {
+    "scenario": "Repeat the v14 read-only arm with only three FAT last-access-date fields changed to match the archived guest date 2024-03-31.",
+    "run_artifacts": "work/stage8/partition-volume-probe-20261205/v15-volume-dates/run-15-ro",
+    "same_normalized_runner_argv_as_v14_ro": true,
+    "source_sha256": "f778d9d9b8272d224725a90704237862cf43df9bae5f9fed7874575daf4cfd5e",
+    "staged_media_sha256": "16f4042dfb71830dbd75e759929479cf96a6c3e18b02ed74d19a192e84e4104a",
+    "installer_sha256_after": "16f4042dfb71830dbd75e759929479cf96a6c3e18b02ed74d19a192e84e4104a",
+    "wrapper_sha256": "c9c1ea2011def80b968af469516d9a5c34dfe89589b771b195d83348d3a2a46a",
+    "changed_fields": [
+      {
+        "file": "Autounattend.xml",
+        "start_byte": 18634418,
+        "before": "0000",
+        "after": "7f58"
+      },
+      {
+        "file": "sources/od8prep.cmd",
+        "start_byte": 69829010,
+        "before": "0000",
+        "after": "7f58"
+      },
+      {
+        "file": "sources/od8-bcdedit-probe.exe",
+        "start_byte": 69829202,
+        "before": "0000",
+        "after": "7f58"
+      }
+    ],
+    "verified_full_image_changed_offsets": [
+      18634418,
+      18634419,
+      69829010,
+      69829011,
+      69829202,
+      69829203
+    ],
+    "untouched_fields": "FSInfo, both FATs, file data and all other directory entry bytes.",
+    "guest_shutdown": true,
+    "terminal_flush": "ok",
+    "installer_sectors_written": 0,
+    "phase_elapsed_host_s": 173.701106,
+    "call_count": 48,
+    "drive_c_open_guest_s_by_pass": [
+      0.0015301,
+      0.0015074,
+      0.0015078
+    ],
+    "title_roi_xyxy_exclusive": [
+      52,
+      62,
+      441,
+      82
+    ],
+    "list_disk_host_s_bounds": [
+      64.967,
+      76.023
+    ],
+    "list_disk_title_first_and_last_frames": [
+      {
+        "frame": "fb-000038-66000ms.raw",
+        "host_s_since_start": 93.315
+      },
+      {
+        "frame": "fb-000057-85000ms.raw",
+        "host_s_since_start": 158.282
+      }
+    ],
+    "list_disk_neighboring_frames": [
+      {
+        "frame": "fb-000037-65000ms.raw",
+        "host_s_since_start": 87.735
+      },
+      {
+        "frame": "fb-000058-86000ms.raw",
+        "host_s_since_start": 163.758
+      }
+    ],
+    "titles_audit_image": "work/stage8/partition-volume-probe-20261205/v15-volume-dates/run-15-ro/titles-audit.png",
+    "readback_files": {
+      "status.txt": {
+        "bytes": 53,
+        "sha256": "8cf21ee50b7dba4700192898504ceae1cdf19a704170f37ba5eab4f348c46883"
+      },
+      "volume-map-v13.txt": {
+        "bytes": 9112,
+        "sha256": "a072c7f97e0b39cc37366f14486fbe9120efa4e1d906b6e69a0f79e9ad004d10"
+      }
+    },
+    "interpretation": "Sufficiency of these three fields for the isolated probe on the tested date. Necessity of each field, mechanism inside Windows, and whole first-phase Setup timing remain unverified."
+  },
+  "late_guest_phase_timing_audit": {
+    "scope": "Disjoint Panther line intervals, from first SetupHost Logging Begin through first Requesting reboot. Times are guest-local at 1 s resolution with no host synchronization. The 2i log appends a post-reboot phase on a reset guest clock, outside the interval.",
+    "interpretation": "The queue is the sum of three families in each of four serialization and reload cycles. End markers precede mount-data I/O and do not identify which call used the preceding elapsed time. The final 92 percent gap also has unknown work. The whole WIM operation includes its progress callback interval.",
+    "by_archive": {
+      "2p": {
+        "regions": {
+          "panther_observation": {
+            "intervals": [
+              {
+                "lines": [
+                  1,
+                  9773
+                ],
+                "guest_timestamps": [
+                  "2024-03-31 23:40:41",
+                  "2024-04-01 06:53:28"
+                ],
+                "guest_s": 25967
+              }
+            ],
+            "total_guest_s": 25967
+          },
+          "queue_before_serializing_mount_data": {
+            "intervals": [
+              {
+                "lines": [
+                  4334,
+                  4335
+                ],
+                "guest_timestamps": [
+                  "2024-04-01 00:00:18",
+                  "2024-04-01 00:21:14"
+                ],
+                "guest_s": 1256
+              },
+              {
+                "lines": [
+                  4554,
+                  4555
+                ],
+                "guest_timestamps": [
+                  "2024-04-01 00:54:38",
+                  "2024-04-01 01:14:33"
+                ],
+                "guest_s": 1195
+              },
+              {
+                "lines": [
+                  4869,
+                  4870
+                ],
+                "guest_timestamps": [
+                  "2024-04-01 01:48:29",
+                  "2024-04-01 02:08:39"
+                ],
+                "guest_s": 1210
+              },
+              {
+                "lines": [
+                  8109,
+                  8110
+                ],
+                "guest_timestamps": [
+                  "2024-04-01 02:47:20",
+                  "2024-04-01 03:06:42"
+                ],
+                "guest_s": 1162
+              }
+            ],
+            "total_guest_s": 4823
+          },
+          "queue_around_find_global_path": {
+            "intervals": [
+              {
+                "lines": [
+                  4444,
+                  4446
+                ],
+                "guest_timestamps": [
+                  "2024-04-01 00:21:16",
+                  "2024-04-01 00:41:46"
+                ],
+                "guest_s": 1230
+              },
+              {
+                "lines": [
+                  4662,
+                  4664
+                ],
+                "guest_timestamps": [
+                  "2024-04-01 01:14:34",
+                  "2024-04-01 01:35:20"
+                ],
+                "guest_s": 1246
+              },
+              {
+                "lines": [
+                  5040,
+                  5042
+                ],
+                "guest_timestamps": [
+                  "2024-04-01 02:08:43",
+                  "2024-04-01 02:28:15"
+                ],
+                "guest_s": 1172
+              },
+              {
+                "lines": [
+                  8201,
+                  8203
+                ],
+                "guest_timestamps": [
+                  "2024-04-01 03:06:44",
+                  "2024-04-01 03:26:32"
+                ],
+                "guest_s": 1188
+              }
+            ],
+            "total_guest_s": 4836
+          },
+          "queue_before_deserializing_mount_data": {
+            "intervals": [
+              {
+                "lines": [
+                  4505,
+                  4506
+                ],
+                "guest_timestamps": [
+                  "2024-04-01 00:41:46",
+                  "2024-04-01 00:54:38"
+                ],
+                "guest_s": 772
+              },
+              {
+                "lines": [
+                  4727,
+                  4728
+                ],
+                "guest_timestamps": [
+                  "2024-04-01 01:35:21",
+                  "2024-04-01 01:48:29"
+                ],
+                "guest_s": 788
+              },
+              {
+                "lines": [
+                  5119,
+                  5120
+                ],
+                "guest_timestamps": [
+                  "2024-04-01 02:28:15",
+                  "2024-04-01 02:41:13"
+                ],
+                "guest_s": 778
+              },
+              {
+                "lines": [
+                  8294,
+                  8295
+                ],
+                "guest_timestamps": [
+                  "2024-04-01 03:26:32",
+                  "2024-04-01 03:40:02"
+                ],
+                "guest_s": 810
+              }
+            ],
+            "total_guest_s": 3148
+          },
+          "bcd": {
+            "intervals": [
+              {
+                "lines": [
+                  8956,
+                  8998
+                ],
+                "guest_timestamps": [
+                  "2024-04-01 03:40:03",
+                  "2024-04-01 04:58:31"
+                ],
+                "guest_s": 4708
+              },
+              {
+                "lines": [
+                  9179,
+                  9219
+                ],
+                "guest_timestamps": [
+                  "2024-04-01 04:58:31",
+                  "2024-04-01 05:49:43"
+                ],
+                "guest_s": 3072
+              },
+              {
+                "lines": [
+                  9528,
+                  9542
+                ],
+                "guest_timestamps": [
+                  "2024-04-01 06:09:46",
+                  "2024-04-01 06:34:48"
+                ],
+                "guest_s": 1502
+              }
+            ],
+            "total_guest_s": 9282
+          },
+          "apply_wim_full_operation": {
+            "intervals": [
+              {
+                "lines": [
+                  2861,
+                  3183
+                ],
+                "guest_timestamps": [
+                  "2024-03-31 23:47:36",
+                  "2024-03-31 23:59:37"
+                ],
+                "guest_s": 721
+              }
+            ],
+            "total_guest_s": 721
+          },
+          "mount_unmount_and_recovery_prepare": {
+            "intervals": [
+              {
+                "lines": [
+                  6118,
+                  6258
+                ],
+                "guest_timestamps": [
+                  "2024-04-01 02:41:40",
+                  "2024-04-01 02:42:16"
+                ],
+                "guest_s": 36
+              },
+              {
+                "lines": [
+                  7649,
+                  7781
+                ],
+                "guest_timestamps": [
+                  "2024-04-01 02:43:19",
+                  "2024-04-01 02:44:41"
+                ],
+                "guest_s": 82
+              },
+              {
+                "lines": [
+                  7849,
+                  7880
+                ],
+                "guest_timestamps": [
+                  "2024-04-01 02:44:41",
+                  "2024-04-01 02:47:16"
+                ],
+                "guest_s": 155
+              }
+            ],
+            "total_guest_s": 273
+          },
+          "remove_system_restore_checkpoints": {
+            "intervals": [
+              {
+                "lines": [
+                  9370,
+                  9384
+                ],
+                "guest_timestamps": [
+                  "2024-04-01 05:49:43",
+                  "2024-04-01 06:09:46"
+                ],
+                "guest_s": 1203
+              }
+            ],
+            "total_guest_s": 1203
+          },
+          "after_last_92_percent_log": {
+            "intervals": [
+              {
+                "lines": [
+                  9691,
+                  9692
+                ],
+                "guest_timestamps": [
+                  "2024-04-01 06:34:49",
+                  "2024-04-01 06:53:27"
+                ],
+                "guest_s": 1118
+              }
+            ],
+            "total_guest_s": 1118
+          }
+        },
+        "queue_total_guest_s": 12807,
+        "queue_share_of_observed_guest_time": 0.4932029113875303,
+        "remaining_guest_s": 563
+      },
+      "2i": {
+        "regions": {
+          "panther_observation": {
+            "intervals": [
+              {
+                "lines": [
+                  1,
+                  9768
+                ],
+                "guest_timestamps": [
+                  "2024-03-31 23:40:40",
+                  "2024-04-01 06:55:09"
+                ],
+                "guest_s": 26069
+              }
+            ],
+            "total_guest_s": 26069
+          },
+          "queue_before_serializing_mount_data": {
+            "intervals": [
+              {
+                "lines": [
+                  4332,
+                  4333
+                ],
+                "guest_timestamps": [
+                  "2024-03-31 23:59:49",
+                  "2024-04-01 00:19:32"
+                ],
+                "guest_s": 1183
+              },
+              {
+                "lines": [
+                  4552,
+                  4553
+                ],
+                "guest_timestamps": [
+                  "2024-04-01 00:52:49",
+                  "2024-04-01 01:12:19"
+                ],
+                "guest_s": 1170
+              },
+              {
+                "lines": [
+                  4867,
+                  4868
+                ],
+                "guest_timestamps": [
+                  "2024-04-01 01:45:48",
+                  "2024-04-01 02:05:36"
+                ],
+                "guest_s": 1188
+              },
+              {
+                "lines": [
+                  8104,
+                  8105
+                ],
+                "guest_timestamps": [
+                  "2024-04-01 02:44:58",
+                  "2024-04-01 03:05:47"
+                ],
+                "guest_s": 1249
+              }
+            ],
+            "total_guest_s": 4790
+          },
+          "queue_around_find_global_path": {
+            "intervals": [
+              {
+                "lines": [
+                  4437,
+                  4444
+                ],
+                "guest_timestamps": [
+                  "2024-04-01 00:19:33",
+                  "2024-04-01 00:39:41"
+                ],
+                "guest_s": 1208
+              },
+              {
+                "lines": [
+                  4660,
+                  4662
+                ],
+                "guest_timestamps": [
+                  "2024-04-01 01:12:20",
+                  "2024-04-01 01:32:24"
+                ],
+                "guest_s": 1204
+              },
+              {
+                "lines": [
+                  5036,
+                  5038
+                ],
+                "guest_timestamps": [
+                  "2024-04-01 02:05:38",
+                  "2024-04-01 02:25:05"
+                ],
+                "guest_s": 1167
+              },
+              {
+                "lines": [
+                  8196,
+                  8198
+                ],
+                "guest_timestamps": [
+                  "2024-04-01 03:05:47",
+                  "2024-04-01 03:25:12"
+                ],
+                "guest_s": 1165
+              }
+            ],
+            "total_guest_s": 4744
+          },
+          "queue_before_deserializing_mount_data": {
+            "intervals": [
+              {
+                "lines": [
+                  4503,
+                  4504
+                ],
+                "guest_timestamps": [
+                  "2024-04-01 00:39:41",
+                  "2024-04-01 00:52:48"
+                ],
+                "guest_s": 787
+              },
+              {
+                "lines": [
+                  4725,
+                  4726
+                ],
+                "guest_timestamps": [
+                  "2024-04-01 01:32:24",
+                  "2024-04-01 01:45:47"
+                ],
+                "guest_s": 803
+              },
+              {
+                "lines": [
+                  5115,
+                  5116
+                ],
+                "guest_timestamps": [
+                  "2024-04-01 02:25:05",
+                  "2024-04-01 02:38:50"
+                ],
+                "guest_s": 825
+              },
+              {
+                "lines": [
+                  8289,
+                  8290
+                ],
+                "guest_timestamps": [
+                  "2024-04-01 03:25:12",
+                  "2024-04-01 03:38:29"
+                ],
+                "guest_s": 797
+              }
+            ],
+            "total_guest_s": 3212
+          },
+          "bcd": {
+            "intervals": [
+              {
+                "lines": [
+                  8951,
+                  8993
+                ],
+                "guest_timestamps": [
+                  "2024-04-01 03:38:30",
+                  "2024-04-01 04:57:03"
+                ],
+                "guest_s": 4713
+              },
+              {
+                "lines": [
+                  9178,
+                  9218
+                ],
+                "guest_timestamps": [
+                  "2024-04-01 04:57:04",
+                  "2024-04-01 05:49:01"
+                ],
+                "guest_s": 3117
+              },
+              {
+                "lines": [
+                  9527,
+                  9541
+                ],
+                "guest_timestamps": [
+                  "2024-04-01 06:10:10",
+                  "2024-04-01 06:36:01"
+                ],
+                "guest_s": 1551
+              }
+            ],
+            "total_guest_s": 9381
+          },
+          "apply_wim_full_operation": {
+            "intervals": [
+              {
+                "lines": [
+                  2857,
+                  3179
+                ],
+                "guest_timestamps": [
+                  "2024-03-31 23:47:22",
+                  "2024-03-31 23:59:08"
+                ],
+                "guest_s": 706
+              }
+            ],
+            "total_guest_s": 706
+          },
+          "mount_unmount_and_recovery_prepare": {
+            "intervals": [
+              {
+                "lines": [
+                  6113,
+                  6254
+                ],
+                "guest_timestamps": [
+                  "2024-04-01 02:39:18",
+                  "2024-04-01 02:39:54"
+                ],
+                "guest_s": 36
+              },
+              {
+                "lines": [
+                  7645,
+                  7777
+                ],
+                "guest_timestamps": [
+                  "2024-04-01 02:40:56",
+                  "2024-04-01 02:42:18"
+                ],
+                "guest_s": 82
+              },
+              {
+                "lines": [
+                  7845,
+                  7876
+                ],
+                "guest_timestamps": [
+                  "2024-04-01 02:42:19",
+                  "2024-04-01 02:44:54"
+                ],
+                "guest_s": 155
+              }
+            ],
+            "total_guest_s": 273
+          },
+          "remove_system_restore_checkpoints": {
+            "intervals": [
+              {
+                "lines": [
+                  9369,
+                  9383
+                ],
+                "guest_timestamps": [
+                  "2024-04-01 05:49:02",
+                  "2024-04-01 06:10:09"
+                ],
+                "guest_s": 1267
+              }
+            ],
+            "total_guest_s": 1267
+          },
+          "after_last_92_percent_log": {
+            "intervals": [
+              {
+                "lines": [
+                  9686,
+                  9687
+                ],
+                "guest_timestamps": [
+                  "2024-04-01 06:36:02",
+                  "2024-04-01 06:55:09"
+                ],
+                "guest_s": 1147
+              }
+            ],
+            "total_guest_s": 1147
+          }
+        },
+        "queue_total_guest_s": 12746,
+        "queue_share_of_observed_guest_time": 0.48893321569680465,
+        "remaining_guest_s": 549
+      }
+    }
+  },
+  "queue_files_at_archived_reset": {
+    "archive_target": "work/stage8/s8-24-wow2-20261205/target.raw",
+    "relative_directory": "$Windows.~BT/Sources",
+    "work_directory": "work/stage8/setup-wow2-phase-timing/queue-artifacts",
+    "readonly_detach_verified": true,
+    "archive_metadata_unchanged": true,
+    "files": [
+      {
+        "file": "operations.dat",
+        "is_file": true,
+        "size": 85877,
+        "sha256": "2fc189734c2d1d0473bafd5ed594df3fab8b50accb61cae8552382716f8ffcc2"
+      },
+      {
+        "file": "mountpaths.dat",
+        "is_file": true,
+        "size": 329,
+        "sha256": "1c04cadc9f93b721801beeacad33aff9958cbe32f3f637c48dfaba5d880d3866"
+      },
+      {
+        "file": "NewSystem.dat",
+        "is_file": false
+      },
+      {
+        "file": "wimgapi.dll",
+        "is_file": true,
+        "size": 910640,
+        "sha256": "03d8c769743ca79daefeb62e7b0c159ffdcbcfeb77465c0640403936995d1aef"
+      },
+      {
+        "file": "unbcl.dll",
+        "is_file": true,
+        "size": 1152512,
+        "sha256": "422b0e32f3cf1a179befbc7b30997dedf04d2160a6be9cfc976eb07a73a94781"
+      }
+    ],
+    "claim_limit": "These are retained post-Reset bytes; file sizes and contents during each earlier queue cycle were not measured.",
+    "mountpaths_decode": {
+      "archive_setupplatform_rva": {
+        "cmounted_path_info_write": "0x0a8584",
+        "flag_mounted_assignment": "0x0c95df",
+        "flag_unmounted_assignment": "0x0c9635"
+      },
+      "archive_unbcl_rva": {
+        "serialization_int_operator": "0x50eb0",
+        "serialization_int_write": "0x4f230",
+        "serialization_int_read": "0x4ea1c",
+        "write_object": "0x55c30",
+        "write_utf16_string": "0x64620"
+      },
+      "objects_reported": 1,
+      "path_extent_bytes": [
+        239,
+        325
+      ],
+      "little_endian_int_extent_bytes": [
+        325,
+        329
+      ],
+      "end_of_file_byte": 329,
+      "mounted_flag": 0
+    },
+    "wimgapi_get_mounted_image_handle": {
+      "export_rva": "0x4e440",
+      "existing_directory_check_callsite": "0x4e82d",
+      "alternate_data_stream_open_callsite": "0x4be11",
+      "alternate_data_stream_name": ":$WIMMOUNTDATA",
+      "error_to_last_error_helper_rva": "0x42270",
+      "current_directory_without_mount_stream": {
+        "return_bool": false,
+        "get_last_error": "0xc142011c"
+      },
+      "missing_directory": {
+        "return_bool": false,
+        "get_last_error_values": [
+          2,
+          3
+        ]
+      },
+      "valid_mount_data_reopen_wim_callsite": "0x88c2a",
+      "registry_after_valid_mount_data_callsite": "0x4e98c"
+    },
+    "operations_dat_file_stream": {
+      "identity": "SetupPlatform via matching UnBCL file and serialization stream",
+      "open_write": {
+        "setupplatform_callsite_rva": "0x3d3d1d",
+        "access": "GENERIC_WRITE",
+        "create": "CREATE_ALWAYS",
+        "share": 0,
+        "attributes": "0x80"
+      },
+      "open_read": {
+        "setupplatform_callsite_rva": "0x3d2f09",
+        "access": "GENERIC_READ",
+        "create": "OPEN_EXISTING",
+        "share": 0,
+        "attributes": "0x80"
+      },
+      "unbcl_rva": {
+        "create_file": "0x3b85e",
+        "serialization_write_bytes": "0x55ba0",
+        "write_file": "0x3c499",
+        "serialization_read_bytes": "0x54180",
+        "read_file": "0x3be38",
+        "flush_file_buffers": "0x3bd02"
+      },
+      "call_limit": "Scalar and string writes forward through the underlying FileStream. The number and cost of calls in the original queue were not measured."
+    }
+  },
+  "winpe_mount_lookup_v16": {
+    "probe": "WIMGetMountedImageHandle(path, 0x200) on existing empty archive-shaped directory, then on missing directory. Registered control was not used.",
+    "order": [
+      "ro",
+      "rw"
+    ],
+    "run_cap_host_seconds": 390,
+    "host": "Apple M3 Max, macOS 26.7.1",
+    "runner_sha256": "d11464a9f24524e748c24801f5da81e4f54cf8bee14c4b198f6215b1ce5b2b7f",
+    "identical_matched_arguments_and_cpu_environment": true,
+    "cpu_environment": {
+      "OD_WINDOWS_2P_QUANTUM": "65536",
+      "OD_WINDOWS_2P_SPIN_US": "0",
+      "OD_TURBO_RETAIN_UPPER_WATCHES": "1",
+      "OD_TURBO_WATCH_TABLES_ALL_HIT": "1",
+      "OD_TURBO_POLL_SEGMENT": "4096"
+    },
+    "wimgapi_loaded": "X:\\Sources\\wimgapi.dll, version 6.2.26100.9444 in both arms",
+    "media_wimgapi_sha256_matches_archived_target": true,
+    "loaded_dll_identity_limit": "Both guests reported X:\\Sources\\wimgapi.dll. An extracted index-2 wimgapi.dll from the byte-matched boot.wim differs from the archived target wimgapi.dll. The two calls still returned the same expected error classes.",
+    "input_source_sha256": "f778d9d9b8272d224725a90704237862cf43df9bae5f9fed7874575daf4cfd5e",
+    "input_staged_sha256": "3d1f3d1ccee1abe0bd52252305e2910b4d53e89a217b92790c6c0aa447c743e2",
+    "fixture_artifacts": {
+      "sources/od8prep.cmd": "2e11bba586cf1c9bc66d4c3e34d3a3de6666888ed279309a291de7a3140b4b7d",
+      "sources/od8-bcdedit-probe.exe": "ae7087016cafccd279a7930bffc6fc6f2a9a37ebf37f1d567a9d63bbc14ad40f",
+      "sources/v16-small-valid.wim": "cd7fce58e6ce477aba4326c0def313e50716b23d22ed71deaf07d49a94d54522"
+    },
+    "helper_source_sha256": "178194b855eaff170a3daf80653784b8f7bb02d7858414ab381cbfb25fd43e58",
+    "armed_guest_stop": "Shutdown, host_stop false",
+    "arms": {
+      "ro": {
+        "work_dir": "work/stage8/partition-volume-probe-20261205/v16-wim-mount-lookup/run-16-ro-01",
+        "uid": 501,
+        "nice": -5,
+        "initial_installer_sha256": "3d1f3d1ccee1abe0bd52252305e2910b4d53e89a217b92790c6c0aa447c743e2",
+        "host_total_s": 220.554,
+        "guest_total_ns": 274809929801,
+        "installer_sectors_written": 0,
+        "target_sectors_written": 189533,
+        "terminal_flush": "ok",
+        "target_readback": {
+          "files": {
+            "status.txt": {
+              "sha256": "05bb132b96b159f262b0879bd7c8592dd541f59f7494fbacabbb7e9b6ed6473d",
+              "bytes": 64
+            },
+            "01-empty.txt": {
+              "sha256": "45e91ce58b0d682f99b5b5bd6b262de1d3f6c1516f5cea0a071c210d6bf6c08f",
+              "bytes": 523
+            },
+            "02-missing.txt": {
+              "sha256": "78c94c56ae3d277ee52d876e2f2ab94459f82dce557632c9da33f07b7900ccd5",
+              "bytes": 523
+            }
+          },
+          "readback": {
+            "01-empty.txt": {
+              "markers": [
+                "wimgapi_load=archive_side_load path=X:\\Sources\\wimgapi.dll provenance=exact-side-load",
+                "wimgapi_module=X:\\Sources\\wimgapi.dll",
+                "wimgapi_file_version=6.2.26100.9444",
+                "lookup ok=0 last_error=0xC142011C expected=failure expected_error=0xC142011C wim_handle=0000000000000000 image_handle=0000000000000000 flags=0x200 path=W:\\$WINDOWS.~BT\\Sources\\SafeOS\\SafeOS.Mount",
+                "V16_MOUNT_PROBE_DONE status=0"
+              ],
+              "guest_qpc_s": 0.0222874
+            },
+            "02-missing.txt": {
+              "markers": [
+                "wimgapi_load=archive_side_load path=X:\\Sources\\wimgapi.dll provenance=exact-side-load",
+                "wimgapi_module=X:\\Sources\\wimgapi.dll",
+                "wimgapi_file_version=6.2.26100.9444",
+                "lookup ok=0 last_error=0x00000003 expected=failure expected_error=0xFFFFFFFE wim_handle=0000000000000000 image_handle=0000000000000000 flags=0x200 path=W:\\$WINDOWS.~BT\\Sources\\SafeOS\\Absent.Mount",
+                "V16_MOUNT_PROBE_DONE status=0"
+              ],
+              "guest_qpc_s": 0.0006519
+            }
+          },
+          "status": [
+            "V16_WIM_MOUNT_LOOKUP_BEGIN ",
+            "EMPTY_RC=0 ",
+            "MISSING_RC=0 ",
+            "DONE "
+          ],
+          "detached": true,
+          "target_metadata_unchanged": true
+        }
+      },
+      "rw": {
+        "work_dir": "work/stage8/partition-volume-probe-20261205/v16-wim-mount-lookup/run-16-rw-01",
+        "uid": 501,
+        "nice": -5,
+        "initial_installer_sha256": "3d1f3d1ccee1abe0bd52252305e2910b4d53e89a217b92790c6c0aa447c743e2",
+        "host_total_s": 178.395,
+        "guest_total_ns": 95714726163,
+        "installer_sectors_written": 28,
+        "target_sectors_written": 189533,
+        "terminal_flush": "ok",
+        "target_readback": {
+          "files": {
+            "status.txt": {
+              "sha256": "05bb132b96b159f262b0879bd7c8592dd541f59f7494fbacabbb7e9b6ed6473d",
+              "bytes": 64
+            },
+            "01-empty.txt": {
+              "sha256": "631f49a914ee64c808f27b4a454985ccabe23823eb340cb56c56526a3e1edb38",
+              "bytes": 521
+            },
+            "02-missing.txt": {
+              "sha256": "d2176093529962687be25b1bd55bd198a07f88a36be60b2428f80f4e6d07c87c",
+              "bytes": 521
+            }
+          },
+          "readback": {
+            "01-empty.txt": {
+              "markers": [
+                "wimgapi_load=archive_side_load path=X:\\Sources\\wimgapi.dll provenance=exact-side-load",
+                "wimgapi_module=X:\\Sources\\wimgapi.dll",
+                "wimgapi_file_version=6.2.26100.9444",
+                "lookup ok=0 last_error=0xC142011C expected=failure expected_error=0xC142011C wim_handle=0000000000000000 image_handle=0000000000000000 flags=0x200 path=W:\\$WINDOWS.~BT\\Sources\\SafeOS\\SafeOS.Mount",
+                "V16_MOUNT_PROBE_DONE status=0"
+              ],
+              "guest_qpc_s": 0.0199056
+            },
+            "02-missing.txt": {
+              "markers": [
+                "wimgapi_load=archive_side_load path=X:\\Sources\\wimgapi.dll provenance=exact-side-load",
+                "wimgapi_module=X:\\Sources\\wimgapi.dll",
+                "wimgapi_file_version=6.2.26100.9444",
+                "lookup ok=0 last_error=0x00000003 expected=failure expected_error=0xFFFFFFFE wim_handle=0000000000000000 image_handle=0000000000000000 flags=0x200 path=W:\\$WINDOWS.~BT\\Sources\\SafeOS\\Absent.Mount",
+                "V16_MOUNT_PROBE_DONE status=0"
+              ],
+              "guest_qpc_s": 0.0002352
+            }
+          },
+          "status": [
+            "V16_WIM_MOUNT_LOOKUP_BEGIN ",
+            "EMPTY_RC=0 ",
+            "MISSING_RC=0 ",
+            "DONE "
+          ],
+          "detached": true,
+          "target_metadata_unchanged": true
+        }
+      }
+    },
+    "conclusion": "Both calls returned the archived expected error classes on RO and RW, and each empty-context call completed within 23 ms of guest QPC time. These measurements do not cover registered mounts or the complete operations.dat persistence cycle. Total host time includes boot and target preparation.",
+    "loaded_dll_boot_wim_evidence": {
+      "source_boot_wim": "/Users/senya/projects/open_desktop/work/stage8/winpe-short-20261205/boot.wim",
+      "boot_wim_reference_sha256": "208f81574e275185286d3dbd7c9c2e0d05e7ca74ea560c8b6cd56570b6eacfce",
+      "v16_media_boot_wim_sha256": "208f81574e275185286d3dbd7c9c2e0d05e7ca74ea560c8b6cd56570b6eacfce",
+      "wimgapi_winpe_index2_bytes": 914912,
+      "wimgapi_winpe_index2_sha256": "c99e3ca4cfcec6efc0a48cc3a58bdf3c674fc4bc8b9c2cd6d2f2b87fbb6607e9"
+    }
+  },
+  "winpe_queue_file_io_v17": {
+    "probe": "Synthetic ordinary cached NTFS I/O, one new 85877-byte file per mode, one final flush per write and immediate reopen/read. Compare 16380 calls per chunked read/write loop against one call per equivalent bulk loop.",
+    "order": [
+      "rw",
+      "ro"
+    ],
+    "samples_per_arm": {
+      "boot_repetitions": 1,
+      "alternating_pairs_in_each_boot": 6
+    },
+    "run_cap_host_seconds": 390,
+    "host": "Apple M3 Max, macOS 26.7.1",
+    "runner_sha256": "d11464a9f24524e748c24801f5da81e4f54cf8bee14c4b198f6215b1ce5b2b7f",
+    "identical_matched_arguments_and_cpu_environment": true,
+    "cpu_environment": {
+      "OD_WINDOWS_2P_QUANTUM": "65536",
+      "OD_WINDOWS_2P_SPIN_US": "0",
+      "OD_TURBO_RETAIN_UPPER_WATCHES": "1",
+      "OD_TURBO_WATCH_TABLES_ALL_HIT": "1",
+      "OD_TURBO_POLL_SEGMENT": "4096"
+    },
+    "input_source_sha256": "f778d9d9b8272d224725a90704237862cf43df9bae5f9fed7874575daf4cfd5e",
+    "input_staged_sha256": "465639f07141533e21f170669cd543ab2801a6054bc28c1ae948e9b3dca1502e",
+    "fixture_artifacts": {
+      "sources/od8prep.cmd": "6edd05535fe0a3460d0f6e7e586503b2291caecddd4692dbae03dde767eea528",
+      "sources/od8-bcdedit-probe.exe": "8d823b33eebf8d8ef4962e4cd5dba842b3dcf37d3f05b3b3effaa87bc88c345d"
+    },
+    "helper_source_sha256": "c205a3d71cc2a4f80e8c29318d348b0fc13fa79ca0c7739d343a850555c3b14e",
+    "armed_guest_stop": "Shutdown, host_stop false",
+    "arms": {
+      "rw": {
+        "work_dir": "work/stage8/partition-volume-probe-20261205/v17-queue-file-io/run-17-rw-01",
+        "uid": 501,
+        "nice": -5,
+        "initial_installer_sha256": "465639f07141533e21f170669cd543ab2801a6054bc28c1ae948e9b3dca1502e",
+        "host_total_s": 176.431,
+        "guest_total_ns": 97640146652,
+        "installer_sectors_written": 28,
+        "target_sectors_written": 192155,
+        "terminal_flush": "ok",
+        "target_readback": {
+          "detached": true,
+          "target_metadata_unchanged": true,
+          "synthesized_target_sha256": "20922b6fabea25241c7d0bbe766bac33e00872c34720702a7cec629ecb72ae1d",
+          "status": [
+            "V17_QUEUE_FILE_IO_BEGIN",
+            "HELPER_RC=0",
+            "DONE"
+          ],
+          "samples": [
+            {
+              "pair": 0,
+              "mode": "chunked",
+              "guest_qpc_s": {
+                "CREATE_WRITE": 0.0001495,
+                "WRITE_LOOP": 0.1511376,
+                "FLUSH_FILE_BUFFERS": 0.0003534,
+                "CLOSE_WRITE": 2.13e-05,
+                "CREATE_READ": 3.86e-05,
+                "READ_LOOP": 0.1099385,
+                "VERIFY_SYNTHESIZED_BYTES": 4.66e-05,
+                "CLOSE_READ": 5.01e-05
+              },
+              "write_loop_calls": 16380,
+              "read_loop_calls": 16380,
+              "content_match_in_guest": true
+            },
+            {
+              "pair": 0,
+              "mode": "bulk",
+              "guest_qpc_s": {
+                "CREATE_WRITE": 0.0001573,
+                "WRITE_LOOP": 0.0002372,
+                "FLUSH_FILE_BUFFERS": 0.0010169,
+                "CLOSE_WRITE": 6.7e-05,
+                "CREATE_READ": 4.25e-05,
+                "READ_LOOP": 0.0001187,
+                "VERIFY_SYNTHESIZED_BYTES": 3.83e-05,
+                "CLOSE_READ": 5.28e-05
+              },
+              "write_loop_calls": 1,
+              "read_loop_calls": 1,
+              "content_match_in_guest": true
+            },
+            {
+              "pair": 1,
+              "mode": "bulk",
+              "guest_qpc_s": {
+                "CREATE_WRITE": 8.46e-05,
+                "WRITE_LOOP": 0.0001995,
+                "FLUSH_FILE_BUFFERS": 0.0002818,
+                "CLOSE_WRITE": 5.89e-05,
+                "CREATE_READ": 9.7e-06,
+                "READ_LOOP": 0.000107,
+                "VERIFY_SYNTHESIZED_BYTES": 4.53e-05,
+                "CLOSE_READ": 2.37e-05
+              },
+              "write_loop_calls": 1,
+              "read_loop_calls": 1,
+              "content_match_in_guest": true
+            },
+            {
+              "pair": 1,
+              "mode": "chunked",
+              "guest_qpc_s": {
+                "CREATE_WRITE": 8.83e-05,
+                "WRITE_LOOP": 0.1498381,
+                "FLUSH_FILE_BUFFERS": 0.0003738,
+                "CLOSE_WRITE": 5.81e-05,
+                "CREATE_READ": 3.88e-05,
+                "READ_LOOP": 0.1073637,
+                "VERIFY_SYNTHESIZED_BYTES": 0.0001008,
+                "CLOSE_READ": 5.03e-05
+              },
+              "write_loop_calls": 16380,
+              "read_loop_calls": 16380,
+              "content_match_in_guest": true
+            },
+            {
+              "pair": 2,
+              "mode": "chunked",
+              "guest_qpc_s": {
+                "CREATE_WRITE": 9.64e-05,
+                "WRITE_LOOP": 0.1502157,
+                "FLUSH_FILE_BUFFERS": 0.0003425,
+                "CLOSE_WRITE": 5.81e-05,
+                "CREATE_READ": 3.85e-05,
+                "READ_LOOP": 0.1082817,
+                "VERIFY_SYNTHESIZED_BYTES": 4.67e-05,
+                "CLOSE_READ": 7.85e-05
+              },
+              "write_loop_calls": 16380,
+              "read_loop_calls": 16380,
+              "content_match_in_guest": true
+            },
+            {
+              "pair": 2,
+              "mode": "bulk",
+              "guest_qpc_s": {
+                "CREATE_WRITE": 0.000663,
+                "WRITE_LOOP": 0.0020114,
+                "FLUSH_FILE_BUFFERS": 0.0005244,
+                "CLOSE_WRITE": 5.81e-05,
+                "CREATE_READ": 3.86e-05,
+                "READ_LOOP": 9.16e-05,
+                "VERIFY_SYNTHESIZED_BYTES": 7.04e-05,
+                "CLOSE_READ": 2.15e-05
+              },
+              "write_loop_calls": 1,
+              "read_loop_calls": 1,
+              "content_match_in_guest": true
+            },
+            {
+              "pair": 3,
+              "mode": "bulk",
+              "guest_qpc_s": {
+                "CREATE_WRITE": 9.02e-05,
+                "WRITE_LOOP": 0.0002075,
+                "FLUSH_FILE_BUFFERS": 0.0002531,
+                "CLOSE_WRITE": 2.88e-05,
+                "CREATE_READ": 3.88e-05,
+                "READ_LOOP": 9.16e-05,
+                "VERIFY_SYNTHESIZED_BYTES": 4.5e-05,
+                "CLOSE_READ": 5e-05
+              },
+              "write_loop_calls": 1,
+              "read_loop_calls": 1,
+              "content_match_in_guest": true
+            },
+            {
+              "pair": 3,
+              "mode": "chunked",
+              "guest_qpc_s": {
+                "CREATE_WRITE": 0.0001877,
+                "WRITE_LOOP": 0.1511426,
+                "FLUSH_FILE_BUFFERS": 0.0003411,
+                "CLOSE_WRITE": 3.47e-05,
+                "CREATE_READ": 3.85e-05,
+                "READ_LOOP": 0.1091435,
+                "VERIFY_SYNTHESIZED_BYTES": 4.7e-05,
+                "CLOSE_READ": 5e-05
+              },
+              "write_loop_calls": 16380,
+              "read_loop_calls": 16380,
+              "content_match_in_guest": true
+            },
+            {
+              "pair": 4,
+              "mode": "chunked",
+              "guest_qpc_s": {
+                "CREATE_WRITE": 0.0002836,
+                "WRITE_LOOP": 0.1487438,
+                "FLUSH_FILE_BUFFERS": 0.0003805,
+                "CLOSE_WRITE": 5.81e-05,
+                "CREATE_READ": 1.29e-05,
+                "READ_LOOP": 0.1089722,
+                "VERIFY_SYNTHESIZED_BYTES": 4.67e-05,
+                "CLOSE_READ": 5e-05
+              },
+              "write_loop_calls": 16380,
+              "read_loop_calls": 16380,
+              "content_match_in_guest": true
+            },
+            {
+              "pair": 4,
+              "mode": "bulk",
+              "guest_qpc_s": {
+                "CREATE_WRITE": 0.000242,
+                "WRITE_LOOP": 0.0021889,
+                "FLUSH_FILE_BUFFERS": 0.0007031,
+                "CLOSE_WRITE": 5.92e-05,
+                "CREATE_READ": 6.82e-05,
+                "READ_LOOP": 0.0001053,
+                "VERIFY_SYNTHESIZED_BYTES": 5.89e-05,
+                "CLOSE_READ": 8.33e-05
+              },
+              "write_loop_calls": 1,
+              "read_loop_calls": 1,
+              "content_match_in_guest": true
+            },
+            {
+              "pair": 5,
+              "mode": "bulk",
+              "guest_qpc_s": {
+                "CREATE_WRITE": 8.89e-05,
+                "WRITE_LOOP": 0.0001983,
+                "FLUSH_FILE_BUFFERS": 0.0003537,
+                "CLOSE_WRITE": 5.79e-05,
+                "CREATE_READ": 3.88e-05,
+                "READ_LOOP": 9.17e-05,
+                "VERIFY_SYNTHESIZED_BYTES": 4.53e-05,
+                "CLOSE_READ": 5e-05
+              },
+              "write_loop_calls": 1,
+              "read_loop_calls": 1,
+              "content_match_in_guest": true
+            },
+            {
+              "pair": 5,
+              "mode": "chunked",
+              "guest_qpc_s": {
+                "CREATE_WRITE": 0.0001037,
+                "WRITE_LOOP": 0.1508828,
+                "FLUSH_FILE_BUFFERS": 0.0003852,
+                "CLOSE_WRITE": 9.34e-05,
+                "CREATE_READ": 1.29e-05,
+                "READ_LOOP": 0.107819,
+                "VERIFY_SYNTHESIZED_BYTES": 4.69e-05,
+                "CLOSE_READ": 5e-05
+              },
+              "write_loop_calls": 16380,
+              "read_loop_calls": 16380,
+              "content_match_in_guest": true
+            }
+          ],
+          "median_guest_qpc_s": {
+            "bulk": {
+              "CREATE_WRITE": 0.00012375,
+              "WRITE_LOOP": 0.00022235,
+              "FLUSH_FILE_BUFFERS": 0.00043904999999999997,
+              "CLOSE_WRITE": 5.85e-05,
+              "CREATE_READ": 3.88e-05,
+              "READ_LOOP": 9.850000000000001e-05,
+              "VERIFY_SYNTHESIZED_BYTES": 4.53e-05,
+              "CLOSE_READ": 5e-05
+            },
+            "chunked": {
+              "CREATE_WRITE": 0.0001266,
+              "WRITE_LOOP": 0.15054925000000002,
+              "FLUSH_FILE_BUFFERS": 0.0003636,
+              "CLOSE_WRITE": 5.81e-05,
+              "CREATE_READ": 3.85e-05,
+              "READ_LOOP": 0.10862695,
+              "VERIFY_SYNTHESIZED_BYTES": 4.68e-05,
+              "CLOSE_READ": 5.005e-05
+            }
+          },
+          "guest_qpc_s_range": {
+            "bulk": {
+              "CREATE_WRITE": [
+                8.46e-05,
+                0.000663
+              ],
+              "WRITE_LOOP": [
+                0.0001983,
+                0.0021889
+              ],
+              "FLUSH_FILE_BUFFERS": [
+                0.0002531,
+                0.0010169
+              ],
+              "CLOSE_WRITE": [
+                2.88e-05,
+                6.7e-05
+              ],
+              "CREATE_READ": [
+                9.7e-06,
+                6.82e-05
+              ],
+              "READ_LOOP": [
+                9.16e-05,
+                0.0001187
+              ],
+              "VERIFY_SYNTHESIZED_BYTES": [
+                3.83e-05,
+                7.04e-05
+              ],
+              "CLOSE_READ": [
+                2.15e-05,
+                8.33e-05
+              ]
+            },
+            "chunked": {
+              "CREATE_WRITE": [
+                8.83e-05,
+                0.0002836
+              ],
+              "WRITE_LOOP": [
+                0.1487438,
+                0.1511426
+              ],
+              "FLUSH_FILE_BUFFERS": [
+                0.0003411,
+                0.0003852
+              ],
+              "CLOSE_WRITE": [
+                2.13e-05,
+                9.34e-05
+              ],
+              "CREATE_READ": [
+                1.29e-05,
+                3.88e-05
+              ],
+              "READ_LOOP": [
+                0.1073637,
+                0.1099385
+              ],
+              "VERIFY_SYNTHESIZED_BYTES": [
+                4.66e-05,
+                0.0001008
+              ],
+              "CLOSE_READ": [
+                5e-05,
+                7.85e-05
+              ]
+            }
+          }
+        }
+      },
+      "ro": {
+        "work_dir": "work/stage8/partition-volume-probe-20261205/v17-queue-file-io/run-17-ro-01",
+        "uid": 501,
+        "nice": -5,
+        "initial_installer_sha256": "465639f07141533e21f170669cd543ab2801a6054bc28c1ae948e9b3dca1502e",
+        "host_total_s": 230.614,
+        "guest_total_ns": 276797389854,
+        "installer_sectors_written": 0,
+        "target_sectors_written": 192156,
+        "terminal_flush": "ok",
+        "target_readback": {
+          "detached": true,
+          "target_metadata_unchanged": true,
+          "synthesized_target_sha256": "20922b6fabea25241c7d0bbe766bac33e00872c34720702a7cec629ecb72ae1d",
+          "status": [
+            "V17_QUEUE_FILE_IO_BEGIN",
+            "HELPER_RC=0",
+            "DONE"
+          ],
+          "samples": [
+            {
+              "pair": 0,
+              "mode": "chunked",
+              "guest_qpc_s": {
+                "CREATE_WRITE": 0.0001495,
+                "WRITE_LOOP": 0.1512491,
+                "FLUSH_FILE_BUFFERS": 0.0004165,
+                "CLOSE_WRITE": 2.1e-05,
+                "CREATE_READ": 3.91e-05,
+                "READ_LOOP": 0.10995,
+                "VERIFY_SYNTHESIZED_BYTES": 4.72e-05,
+                "CLOSE_READ": 5.06e-05
+              },
+              "write_loop_calls": 16380,
+              "read_loop_calls": 16380,
+              "content_match_in_guest": true
+            },
+            {
+              "pair": 0,
+              "mode": "bulk",
+              "guest_qpc_s": {
+                "CREATE_WRITE": 0.0003059,
+                "WRITE_LOOP": 0.000216,
+                "FLUSH_FILE_BUFFERS": 0.0010987,
+                "CLOSE_WRITE": 6.76e-05,
+                "CREATE_READ": 0.0002036,
+                "READ_LOOP": 0.000852,
+                "VERIFY_SYNTHESIZED_BYTES": 1.7e-05,
+                "CLOSE_READ": 8.85e-05
+              },
+              "write_loop_calls": 1,
+              "read_loop_calls": 1,
+              "content_match_in_guest": true
+            },
+            {
+              "pair": 1,
+              "mode": "bulk",
+              "guest_qpc_s": {
+                "CREATE_WRITE": 9.08e-05,
+                "WRITE_LOOP": 0.0002,
+                "FLUSH_FILE_BUFFERS": 0.0002509,
+                "CLOSE_WRITE": 5.9e-05,
+                "CREATE_READ": 3.91e-05,
+                "READ_LOOP": 9.22e-05,
+                "VERIFY_SYNTHESIZED_BYTES": 4.58e-05,
+                "CLOSE_READ": 2.34e-05
+              },
+              "write_loop_calls": 1,
+              "read_loop_calls": 1,
+              "content_match_in_guest": true
+            },
+            {
+              "pair": 1,
+              "mode": "chunked",
+              "guest_qpc_s": {
+                "CREATE_WRITE": 0.0001251,
+                "WRITE_LOOP": 0.1496933,
+                "FLUSH_FILE_BUFFERS": 0.0009143,
+                "CLOSE_WRITE": 0.0001828,
+                "CREATE_READ": 7.62e-05,
+                "READ_LOOP": 0.1079419,
+                "VERIFY_SYNTHESIZED_BYTES": 4.72e-05,
+                "CLOSE_READ": 5.06e-05
+              },
+              "write_loop_calls": 16380,
+              "read_loop_calls": 16380,
+              "content_match_in_guest": true
+            },
+            {
+              "pair": 2,
+              "mode": "chunked",
+              "guest_qpc_s": {
+                "CREATE_WRITE": 0.0002416,
+                "WRITE_LOOP": 0.1502049,
+                "FLUSH_FILE_BUFFERS": 0.0004613,
+                "CLOSE_WRITE": 5.86e-05,
+                "CREATE_READ": 3.92e-05,
+                "READ_LOOP": 0.1074497,
+                "VERIFY_SYNTHESIZED_BYTES": 4.75e-05,
+                "CLOSE_READ": 5.06e-05
+              },
+              "write_loop_calls": 16380,
+              "read_loop_calls": 16380,
+              "content_match_in_guest": true
+            },
+            {
+              "pair": 2,
+              "mode": "bulk",
+              "guest_qpc_s": {
+                "CREATE_WRITE": 0.0002738,
+                "WRITE_LOOP": 0.000445,
+                "FLUSH_FILE_BUFFERS": 0.0019684,
+                "CLOSE_WRITE": 9.55e-05,
+                "CREATE_READ": 0.0001497,
+                "READ_LOOP": 0.0001159,
+                "VERIFY_SYNTHESIZED_BYTES": 1.9e-05,
+                "CLOSE_READ": 7.32e-05
+              },
+              "write_loop_calls": 1,
+              "read_loop_calls": 1,
+              "content_match_in_guest": true
+            },
+            {
+              "pair": 3,
+              "mode": "bulk",
+              "guest_qpc_s": {
+                "CREATE_WRITE": 9.94e-05,
+                "WRITE_LOOP": 0.0002062,
+                "FLUSH_FILE_BUFFERS": 0.000252,
+                "CLOSE_WRITE": 9.47e-05,
+                "CREATE_READ": 2.85e-05,
+                "READ_LOOP": 9.17e-05,
+                "VERIFY_SYNTHESIZED_BYTES": 2.9e-05,
+                "CLOSE_READ": 5.03e-05
+              },
+              "write_loop_calls": 1,
+              "read_loop_calls": 1,
+              "content_match_in_guest": true
+            },
+            {
+              "pair": 3,
+              "mode": "chunked",
+              "guest_qpc_s": {
+                "CREATE_WRITE": 8.88e-05,
+                "WRITE_LOOP": 0.1516151,
+                "FLUSH_FILE_BUFFERS": 0.0003743,
+                "CLOSE_WRITE": 5.87e-05,
+                "CREATE_READ": 9.8e-06,
+                "READ_LOOP": 0.1074712,
+                "VERIFY_SYNTHESIZED_BYTES": 5.25e-05,
+                "CLOSE_READ": 6.23e-05
+              },
+              "write_loop_calls": 16380,
+              "read_loop_calls": 16380,
+              "content_match_in_guest": true
+            },
+            {
+              "pair": 4,
+              "mode": "chunked",
+              "guest_qpc_s": {
+                "CREATE_WRITE": 0.000742,
+                "WRITE_LOOP": 0.1491992,
+                "FLUSH_FILE_BUFFERS": 0.0003578,
+                "CLOSE_WRITE": 5.84e-05,
+                "CREATE_READ": 1.25e-05,
+                "READ_LOOP": 0.1093952,
+                "VERIFY_SYNTHESIZED_BYTES": 4.75e-05,
+                "CLOSE_READ": 5.06e-05
+              },
+              "write_loop_calls": 16380,
+              "read_loop_calls": 16380,
+              "content_match_in_guest": true
+            },
+            {
+              "pair": 4,
+              "mode": "bulk",
+              "guest_qpc_s": {
+                "CREATE_WRITE": 0.0002866,
+                "WRITE_LOOP": 0.0006669,
+                "FLUSH_FILE_BUFFERS": 0.0009602,
+                "CLOSE_WRITE": 0.0004014,
+                "CREATE_READ": 0.0001581,
+                "READ_LOOP": 0.0001302,
+                "VERIFY_SYNTHESIZED_BYTES": 4.59e-05,
+                "CLOSE_READ": 4.25e-05
+              },
+              "write_loop_calls": 1,
+              "read_loop_calls": 1,
+              "content_match_in_guest": true
+            },
+            {
+              "pair": 5,
+              "mode": "bulk",
+              "guest_qpc_s": {
+                "CREATE_WRITE": 0.0001162,
+                "WRITE_LOOP": 0.0002,
+                "FLUSH_FILE_BUFFERS": 0.0002545,
+                "CLOSE_WRITE": 5.87e-05,
+                "CREATE_READ": 3.91e-05,
+                "READ_LOOP": 9.1e-05,
+                "VERIFY_SYNTHESIZED_BYTES": 4.55e-05,
+                "CLOSE_READ": 1.84e-05
+              },
+              "write_loop_calls": 1,
+              "read_loop_calls": 1,
+              "content_match_in_guest": true
+            },
+            {
+              "pair": 5,
+              "mode": "chunked",
+              "guest_qpc_s": {
+                "CREATE_WRITE": 9.08e-05,
+                "WRITE_LOOP": 0.1508639,
+                "FLUSH_FILE_BUFFERS": 0.0004251,
+                "CLOSE_WRITE": 3.01e-05,
+                "CREATE_READ": 3.91e-05,
+                "READ_LOOP": 0.1077668,
+                "VERIFY_SYNTHESIZED_BYTES": 4.72e-05,
+                "CLOSE_READ": 5.05e-05
+              },
+              "write_loop_calls": 16380,
+              "read_loop_calls": 16380,
+              "content_match_in_guest": true
+            }
+          ],
+          "median_guest_qpc_s": {
+            "bulk": {
+              "CREATE_WRITE": 0.000195,
+              "WRITE_LOOP": 0.00021109999999999998,
+              "FLUSH_FILE_BUFFERS": 0.00060735,
+              "CLOSE_WRITE": 8.115e-05,
+              "CREATE_READ": 9.44e-05,
+              "READ_LOOP": 0.00010405000000000001,
+              "VERIFY_SYNTHESIZED_BYTES": 3.725e-05,
+              "CLOSE_READ": 4.64e-05
+            },
+            "chunked": {
+              "CREATE_WRITE": 0.0001373,
+              "WRITE_LOOP": 0.1505344,
+              "FLUSH_FILE_BUFFERS": 0.0004208,
+              "CLOSE_WRITE": 5.85e-05,
+              "CREATE_READ": 3.91e-05,
+              "READ_LOOP": 0.10785434999999999,
+              "VERIFY_SYNTHESIZED_BYTES": 4.735e-05,
+              "CLOSE_READ": 5.06e-05
+            }
+          },
+          "guest_qpc_s_range": {
+            "bulk": {
+              "CREATE_WRITE": [
+                9.08e-05,
+                0.0003059
+              ],
+              "WRITE_LOOP": [
+                0.0002,
+                0.0006669
+              ],
+              "FLUSH_FILE_BUFFERS": [
+                0.0002509,
+                0.0019684
+              ],
+              "CLOSE_WRITE": [
+                5.87e-05,
+                0.0004014
+              ],
+              "CREATE_READ": [
+                2.85e-05,
+                0.0002036
+              ],
+              "READ_LOOP": [
+                9.1e-05,
+                0.000852
+              ],
+              "VERIFY_SYNTHESIZED_BYTES": [
+                1.7e-05,
+                4.59e-05
+              ],
+              "CLOSE_READ": [
+                1.84e-05,
+                8.85e-05
+              ]
+            },
+            "chunked": {
+              "CREATE_WRITE": [
+                8.88e-05,
+                0.000742
+              ],
+              "WRITE_LOOP": [
+                0.1491992,
+                0.1516151
+              ],
+              "FLUSH_FILE_BUFFERS": [
+                0.0003578,
+                0.0009143
+              ],
+              "CLOSE_WRITE": [
+                2.1e-05,
+                0.0001828
+              ],
+              "CREATE_READ": [
+                9.8e-06,
+                7.62e-05
+              ],
+              "READ_LOOP": [
+                0.1074497,
+                0.10995
+              ],
+              "VERIFY_SYNTHESIZED_BYTES": [
+                4.72e-05,
+                5.25e-05
+              ],
+              "CLOSE_READ": [
+                5.05e-05,
+                6.23e-05
+              ]
+            }
+          }
+        }
+      }
+    },
+    "conclusion": "Small cached write and read calls together took about 0.26 s by guest QPC in both arms. A final flush took below 1 ms by guest median QPC. Mode differences do not reproduce the archived multi-minute queue gaps. This does not time the actual object deserialization or identify the source of the gaps."
+  },
+  "winpe_archive_queue_decode_v18": {
+    "pilot": {
+      "access": "rw",
+      "work_dir": "work/stage8/setup-wow2-phase-timing/v18-queue-deserialize/run-18-rw-01",
+      "staged_media_sha256": "9bb0c251f03d467f5fc181a278dee2ef3d38487288c2c9e7cc64a2ae98bc1c6a",
+      "runner_sha256": "d11464a9f24524e748c24801f5da81e4f54cf8bee14c4b198f6215b1ce5b2b7f",
+      "observed_nice": -5,
+      "host_total_s": 174.382,
+      "result": "Archived mountpaths.dat read one object and reached EOF329. Original CMD checked through unavailable findstr, so operations.dat child did not run. Source changed to built-in for /f guard and passed independent review.",
+      "readback": {
+        "stop_reason": "Shutdown",
+        "host_stop": false,
+        "status": [
+          "V18_QUEUE_DESERIALIZE_BEGIN",
+          "MOUNTPATHS_RC=0",
+          "FAILED phase=MOUNTPATHS_WITNESS rc=0"
+        ],
+        "cases": {
+          "mountpaths": {
+            "guest_qpc_s": {
+              "LoadLibraryW_UnBCL": 0.0221464,
+              "LoadLibraryW_SetupPlatform": 0.1094824,
+              "UnBCL_String_ctor": 1.23e-05,
+              "UnBCL_FileStream_ctor": 0.0055658,
+              "FileStream_get_Position_initial": 3.24e-05,
+              "FileStream_get_Length_before": 2.2e-05,
+              "UnBCL_SerializationStream_ctor": 1.62e-05,
+              "UnBCL_ReadObject_1": 0.0006898,
+              "FileStream_get_Position_1": 6.01e-05,
+              "FileStream_Close": 5.4e-06
+            },
+            "markers": [
+              "HASH name=serialized_input path=W:\\OD8IO\\mountpaths.dat ok=1 expected=1c04cadc9f93b721801beeacad33aff9958cbe32f3f637c48dfaba5d880d3866",
+              "MARKER V18 BEFORE LOAD UNBCL",
+              "HASH name=UnBCL_input path=W:\\OD8IO\\unbcl.dll ok=1 expected=422b0e32f3cf1a179befbc7b30997dedf04d2160a6be9cfc976eb07a73a94781",
+              "HASH name=UnBCL_loaded_path path=W:\\OD8IO\\unbcl.dll ok=1 expected=422b0e32f3cf1a179befbc7b30997dedf04d2160a6be9cfc976eb07a73a94781",
+              "MARKER V18 BEFORE LOAD SETUPPLATFORM",
+              "HASH name=SetupPlatform_input path=W:\\OD8IO\\setupplatform.dll ok=1 expected=3e03e306ea92de46650a92fc1e893edd18642781b0090757816324870b2f8af7",
+              "HASH name=SetupPlatform_loaded_path path=W:\\OD8IO\\setupplatform.dll ok=1 expected=3e03e306ea92de46650a92fc1e893edd18642781b0090757816324870b2f8af7",
+              "MARKER V18 mountpaths BEFORE STRING",
+              "MARKER V18 mountpaths BEFORE FILESTREAM",
+              "FILESTREAM_CTOR mode=mountpaths returned_this=1 flags=mode3_access2_share0_attrs0x80_hidden1",
+              "FILESTREAM_POSITION mode=mountpaths phase=initial value=0 expected=0",
+              "MARKER V18 mountpaths BEFORE FILESTREAM LENGTH",
+              "FILESTREAM_LENGTH value=329 expected=329",
+              "MARKER V18 mountpaths BEFORE SERIALIZER",
+              "MARKER V18 mountpaths BEFORE READOBJECT 1",
+              "READ_OBJECT mode=mountpaths index=1 returned_stream=1 output_nonnull=1",
+              "FILESTREAM_POSITION mode=mountpaths index=1 value=329 expected_total=329",
+              "MARKER V18 mountpaths BEFORE CLOSE",
+              "CLOSE mode=mountpaths complete_stream_pointer=used status=returned",
+              "MODE_RESULT mode=mountpaths status=success objects=1 eof_bytes=329"
+            ],
+            "checks": {
+              "marker": true,
+              "object_returns": true,
+              "eof": true,
+              "durations": true
+            },
+            "success": true
+          }
+        },
+        "archived_inputs": {
+          "mountpaths.dat": {
+            "bytes": 329,
+            "sha256": "1c04cadc9f93b721801beeacad33aff9958cbe32f3f637c48dfaba5d880d3866",
+            "matches_archived_manifest": true
+          },
+          "operations.dat": {
+            "bytes": 85877,
+            "sha256": "2fc189734c2d1d0473bafd5ed594df3fab8b50accb61cae8552382716f8ffcc2",
+            "matches_archived_manifest": true
+          },
+          "unbcl.dll": {
+            "bytes": 1152512,
+            "sha256": "422b0e32f3cf1a179befbc7b30997dedf04d2160a6be9cfc976eb07a73a94781",
+            "matches_archived_manifest": true
+          },
+          "setupplatform.dll": {
+            "bytes": 9954808,
+            "sha256": "3e03e306ea92de46650a92fc1e893edd18642781b0090757816324870b2f8af7",
+            "matches_archived_manifest": true
+          }
+        },
+        "detached": true,
+        "target_metadata_unchanged": true,
+        "confirmed_success": false
+      }
+    },
+    "paired_result": {
+      "probe": "Read two exact archived serialization files with exact archived SetupPlatform and UnBCL. Witness reads one object from mountpaths.dat; a separate process then reads two objects from operations.dat.",
+      "order": [
+        "rw",
+        "ro"
+      ],
+      "run_cap_host_seconds": 390,
+      "host": "Apple M3 Max, macOS 26.7.1",
+      "runner_sha256": "d11464a9f24524e748c24801f5da81e4f54cf8bee14c4b198f6215b1ce5b2b7f",
+      "identical_matched_arguments_and_cpu_environment": true,
+      "cpu_environment": {
+        "OD_WINDOWS_2P_QUANTUM": "65536",
+        "OD_WINDOWS_2P_SPIN_US": "0",
+        "OD_TURBO_RETAIN_UPPER_WATCHES": "1",
+        "OD_TURBO_WATCH_TABLES_ALL_HIT": "1",
+        "OD_TURBO_POLL_SEGMENT": "4096"
+      },
+      "input_source_sha256": "f778d9d9b8272d224725a90704237862cf43df9bae5f9fed7874575daf4cfd5e",
+      "input_staged_sha256": "02c3620cdffaaf801661254b77610139500e38bddf2db270c454c0c97c069284",
+      "fixture_artifacts": {
+        "sources/od8prep.cmd": "276a71d14f99a5377db3139b8c23c868da393c52a33d968dcb0fb81c189815e7",
+        "sources/od8-bcdedit-probe.exe": "cbf5bc3b3581f6dd72346bb0beb72595743a2ad44516ec9b32e71d68298579a5",
+        "sources/operations.dat": "2fc189734c2d1d0473bafd5ed594df3fab8b50accb61cae8552382716f8ffcc2",
+        "sources/mountpaths.dat": "1c04cadc9f93b721801beeacad33aff9958cbe32f3f637c48dfaba5d880d3866"
+      },
+      "helper_source_sha256": "08131b8033897b79eb385e117a052e5f33d38b485dd64b2a4c741a8c8f9fa481",
+      "arm_guest_stop": "Shutdown, host_stop false",
+      "arms": {
+        "rw": {
+          "work_dir": "work/stage8/setup-wow2-phase-timing/v18-queue-deserialize/run-18-rw-02",
+          "uid": 501,
+          "nice": -5,
+          "initial_installer_sha256": "02c3620cdffaaf801661254b77610139500e38bddf2db270c454c0c97c069284",
+          "host_total_s": 176.394,
+          "guest_total_ns": 98666578428,
+          "installer_sectors_written": 44,
+          "target_sectors_written": 211441,
+          "terminal_flush": "ok",
+          "mountpaths_object_read_guest_qpc_s": 0.0005806,
+          "operation_object_reads_guest_qpc_s": [
+            0.0737111,
+            0.0174324
+          ],
+          "operation_object_reads_guest_qpc_sum_s": 0.0911435,
+          "operation_file_positions_bytes": [
+            83933,
+            85877
+          ],
+          "readonly_readback_verified": true,
+          "input_artifacts_verified": {
+            "mountpaths.dat": {
+              "bytes": 329,
+              "sha256": "1c04cadc9f93b721801beeacad33aff9958cbe32f3f637c48dfaba5d880d3866",
+              "matches_archived_manifest": true
+            },
+            "operations.dat": {
+              "bytes": 85877,
+              "sha256": "2fc189734c2d1d0473bafd5ed594df3fab8b50accb61cae8552382716f8ffcc2",
+              "matches_archived_manifest": true
+            },
+            "unbcl.dll": {
+              "bytes": 1152512,
+              "sha256": "422b0e32f3cf1a179befbc7b30997dedf04d2160a6be9cfc976eb07a73a94781",
+              "matches_archived_manifest": true
+            },
+            "setupplatform.dll": {
+              "bytes": 9954808,
+              "sha256": "3e03e306ea92de46650a92fc1e893edd18642781b0090757816324870b2f8af7",
+              "matches_archived_manifest": true
+            }
+          }
+        },
+        "ro": {
+          "work_dir": "work/stage8/setup-wow2-phase-timing/v18-queue-deserialize/run-18-ro-02",
+          "uid": 501,
+          "nice": -5,
+          "initial_installer_sha256": "02c3620cdffaaf801661254b77610139500e38bddf2db270c454c0c97c069284",
+          "host_total_s": 228.546,
+          "guest_total_ns": 278893025451,
+          "installer_sectors_written": 0,
+          "target_sectors_written": 211441,
+          "terminal_flush": "ok",
+          "mountpaths_object_read_guest_qpc_s": 0.0006059,
+          "operation_object_reads_guest_qpc_s": [
+            0.0697509,
+            0.0176895
+          ],
+          "operation_object_reads_guest_qpc_sum_s": 0.0874404,
+          "operation_file_positions_bytes": [
+            83933,
+            85877
+          ],
+          "readonly_readback_verified": true,
+          "input_artifacts_verified": {
+            "mountpaths.dat": {
+              "bytes": 329,
+              "sha256": "1c04cadc9f93b721801beeacad33aff9958cbe32f3f637c48dfaba5d880d3866",
+              "matches_archived_manifest": true
+            },
+            "operations.dat": {
+              "bytes": 85877,
+              "sha256": "2fc189734c2d1d0473bafd5ed594df3fab8b50accb61cae8552382716f8ffcc2",
+              "matches_archived_manifest": true
+            },
+            "unbcl.dll": {
+              "bytes": 1152512,
+              "sha256": "422b0e32f3cf1a179befbc7b30997dedf04d2160a6be9cfc976eb07a73a94781",
+              "matches_archived_manifest": true
+            },
+            "setupplatform.dll": {
+              "bytes": 9954808,
+              "sha256": "3e03e306ea92de46650a92fc1e893edd18642781b0090757816324870b2f8af7",
+              "matches_archived_manifest": true
+            }
+          }
+        }
+      },
+      "conclusion": "Both standalone WinPE object reads together took less than 0.1 s guest QPC in each arm. Replay did not call the restored queue operation methods or the full Setup lifecycle. It does not reproduce the multi-minute queue gaps or directly measure first Reset."
+    }
+  }
+}

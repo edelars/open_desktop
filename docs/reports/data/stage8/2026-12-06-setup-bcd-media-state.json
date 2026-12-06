@@ -1,0 +1,390 @@
+{
+  "schema_version": 1,
+  "scenario": "Short WinPE v8 with BCDBoot creating target BCD before the first bcdedit /enum all without /sysstore",
+  "runner_sha256": "9017ec0dc2f341151645c8001ae5269613d42afe67420649e70a20508e5174be",
+  "host": {
+    "cpu": "Apple M3 Max",
+    "mem_gib": 36,
+    "os": "macOS 26.7.1 (25G241)",
+    "uid": 501,
+    "nice": -5
+  },
+  "guest": {
+    "parallel_vcpus": 2,
+    "mem_gib": 4,
+    "target_nvme_write_cache": true,
+    "target_ordinal": 1,
+    "installer_ordinal": 0,
+    "payload_ordinal": 2
+  },
+  "instruction_budget": 200000000000,
+  "host_wall_cap_seconds": 480,
+  "environment": {
+    "OD_WINDOWS_2P_QUANTUM": "65536",
+    "OD_WINDOWS_2P_SPIN_US": "0",
+    "OD_TURBO_RETAIN_UPPER_WATCHES": "1",
+    "OD_TURBO_WATCH_TABLES_ALL_HIT": "1",
+    "OD_TURBO_POLL_SEGMENT": "4096"
+  },
+  "pristine_sha256": "6b8e26712d6ab903208467fce9ec5f53fceae9f19723d148a80960ef7526cd64",
+  "post_rw_sha256": "637a35a0932be780abbc2583382b9603e0cfb80507211dfe3a2e0041d249844c",
+  "post_rw_media_diff": {
+    "changed_bytes": 12,
+    "changed_lbas": [
+      2049,
+      2080,
+      19237,
+      36395,
+      136384,
+      136385
+    ],
+    "changed_byte_ranges_half_open": [
+      [
+        1049580,
+        1049581
+      ],
+      [
+        1049582,
+        1049583
+      ],
+      [
+        1064967,
+        1064968
+      ],
+      [
+        9849351,
+        9849352
+      ],
+      [
+        18634418,
+        18634420
+      ],
+      [
+        69829010,
+        69829012
+      ],
+      [
+        69829106,
+        69829108
+      ],
+      [
+        69829202,
+        69829204
+      ]
+    ],
+    "entry_changes": [
+      "FSInfo Next_Free hint",
+      "upper reserved nibble of entry 1 in both FAT copies",
+      "last access date fields of four directory entries"
+    ],
+    "file_contents_changed": false,
+    "evidence": "work/stage8/partition-volume-probe-20261205/v8/run-probe-11-post-rw-media-byte-diff.json"
+  },
+  "runs": [
+    {
+      "artifact_dir": "work/stage8/partition-volume-probe-20261205/v8/run-probe-06",
+      "installer_access": "rw",
+      "installer_starting_state": "pristine",
+      "implicit_enum_all": {
+        "wait_code": 0,
+        "child_rc": 0,
+        "result_elapsed_us": 542680,
+        "start_to_wait1_us": 541013
+      },
+      "implicit_copy": {
+        "wait_code": 0,
+        "child_rc": 0,
+        "result_elapsed_us": 299676,
+        "start_to_wait1_us": 298349
+      },
+      "explicit_target_esp_readback": {
+        "wait_code": 0,
+        "child_rc": 0,
+        "result_elapsed_us": 156663,
+        "start_to_wait1_us": 155181
+      },
+      "readback_loader_guid": "{381b5ef5-effb-11ee-9ba2-9435dbb9e1b8}",
+      "guest_done_marker": true,
+      "installer_successful_write_commands": 6,
+      "target_terminal_flush": "ok",
+      "guest_stop": "Shutdown",
+      "host_seconds_from_phase_start_to_stop": 194.365216334
+    },
+    {
+      "artifact_dir": "work/stage8/partition-volume-probe-20261205/v8/run-probe-08",
+      "installer_access": "ro",
+      "installer_starting_state": "pristine",
+      "implicit_enum_all": {
+        "wait_code": 258,
+        "child_rc": null,
+        "result_elapsed_us": 36263971,
+        "start_to_wait1_us": 15038492
+      },
+      "implicit_copy": null,
+      "explicit_target_esp_readback": null,
+      "readback_loader_guid": null,
+      "guest_done_marker": false,
+      "installer_successful_write_commands": 0,
+      "target_terminal_flush": "ok",
+      "guest_stop": "Shutdown",
+      "host_seconds_from_phase_start_to_stop": 254.315774333
+    },
+    {
+      "artifact_dir": "work/stage8/partition-volume-probe-20261205/v8/run-probe-11",
+      "installer_access": "ro",
+      "installer_starting_state": "post_rw",
+      "implicit_enum_all": {
+        "wait_code": 0,
+        "child_rc": 0,
+        "result_elapsed_us": 551043,
+        "start_to_wait1_us": 549536
+      },
+      "implicit_copy": {
+        "wait_code": 0,
+        "child_rc": 0,
+        "result_elapsed_us": 298948,
+        "start_to_wait1_us": 297077
+      },
+      "explicit_target_esp_readback": {
+        "wait_code": 0,
+        "child_rc": 0,
+        "result_elapsed_us": 157538,
+        "start_to_wait1_us": 154760
+      },
+      "readback_loader_guid": "{38527bc9-effb-11ee-9830-baf11579dd7b}",
+      "guest_done_marker": true,
+      "installer_successful_write_commands": 0,
+      "target_terminal_flush": "ok",
+      "guest_stop": "Shutdown",
+      "host_seconds_from_phase_start_to_stop": 201.874134667
+    },
+    {
+      "artifact_dir": "work/stage8/partition-volume-probe-20261205/v8/run-probe-12-date-only-ro",
+      "installer_access": "ro",
+      "installer_starting_state": "date_only",
+      "implicit_enum_all": {
+        "wait_code": 0,
+        "child_rc": 0,
+        "result_elapsed_us": 565177,
+        "start_to_wait1_us": 562048
+      },
+      "implicit_copy": {
+        "wait_code": 0,
+        "child_rc": 0,
+        "result_elapsed_us": 315748,
+        "start_to_wait1_us": 312077
+      },
+      "explicit_target_esp_readback": {
+        "wait_code": 0,
+        "child_rc": 0,
+        "result_elapsed_us": 161620,
+        "start_to_wait1_us": 160090
+      },
+      "readback_loader_guid": "{3851d212-effb-11ee-9cd4-e15cbb88b187}",
+      "guest_done_marker": true,
+      "installer_successful_write_commands": 0,
+      "target_terminal_flush": "ok",
+      "guest_stop": "Shutdown",
+      "host_seconds_from_phase_start_to_stop": 199.201442958
+    }
+  ],
+  "date_only_media_diff": {
+    "sha256": "4a45dc4201105b59bd12ad4de60e298f516661be925e7309ff0870b2b1f71014",
+    "changed_bytes": 8,
+    "date_from_raw": "0000",
+    "date_to_raw": "7f58",
+    "fat_date": "2024-03-31",
+    "patched_ranges": [
+      {
+        "start": 18634418,
+        "end_exclusive": 18634420,
+        "run06_hex": "7f58"
+      },
+      {
+        "start": 69829010,
+        "end_exclusive": 69829012,
+        "run06_hex": "7f58"
+      },
+      {
+        "start": 69829106,
+        "end_exclusive": 69829108,
+        "run06_hex": "7f58"
+      },
+      {
+        "start": 69829202,
+        "end_exclusive": 69829204,
+        "run06_hex": "7f58"
+      }
+    ],
+    "source": "Four individual FAT last-access dates copied from the post-RW v8 medium onto a private pristine v8 clone. FSInfo, both FATs, and file contents equal the pristine image."
+  },
+  "direct_archived_api_replay": {
+    "artifact_dir": "work/stage8/partition-volume-probe-20261205/v12/run-probe-12-rw",
+    "scope": "Fresh short WinPE target, index-6 boot assets, archived BootSvc and BCD DLLs, writable installer clone. No BCDBoot before measured calls. Exact exported entry points and Setup flags, staged WinPE context.",
+    "guest_module_paths": {
+      "bootsvc": "D:\\OD8-V12-API\\bootsvc.dll",
+      "bcd": "D:\\OD8-V12-API\\bcd.dll"
+    },
+    "qpc_frequency_hz": 10000000,
+    "qpc_excludes_log_io": true,
+    "target_bcd_sha256": "bfabd3fda9e1ac8336b21a7ce4f67a624f27e5e3b4cd579fb5900064ddf2f6e9",
+    "native_done": true,
+    "installer_successful_write_commands": 3,
+    "guest_stop": "Shutdown",
+    "host_seconds_from_phase_start_to_stop": 462.969319458,
+    "target_terminal_flush": "ok",
+    "host_limit_requested_sigterm": true,
+    "background_work": {
+      "initial_graphify_overlap_seconds_approx": 14,
+      "native_calls_overlapped": false
+    },
+    "calls": {
+      "first": {
+        "initialize": {
+          "qpc_start": 742975342,
+          "qpc_end": 750358069,
+          "elapsed_us": 738272.7,
+          "bool_return": 1
+        },
+        "open": {
+          "qpc_start": 750436722,
+          "qpc_end": 751211212,
+          "elapsed_us": 77449.0,
+          "status_hex": "0x00000000",
+          "valid_handle": true
+        },
+        "close": {
+          "qpc_start": 751297887,
+          "qpc_end": 751300101,
+          "elapsed_us": 221.4,
+          "status_hex": "0x00000000"
+        },
+        "flags": "0x00081008",
+        "guid_in": "{00000000-0000-0000-0000-000000000000}",
+        "guid_out": "{359170e2-effb-11ee-9d01-db19640f1a72}"
+      },
+      "second": {
+        "initialize": {
+          "qpc_start": 751362848,
+          "qpc_end": 755146563,
+          "elapsed_us": 378371.5,
+          "bool_return": 1
+        },
+        "open": {
+          "qpc_start": 755226372,
+          "qpc_end": 756138816,
+          "elapsed_us": 91244.4,
+          "status_hex": "0x00000000",
+          "valid_handle": true
+        },
+        "close": {
+          "qpc_start": 756219715,
+          "qpc_end": 756395010,
+          "elapsed_us": 17529.5,
+          "status_hex": "0x00000000"
+        },
+        "flags": "0x00021148",
+        "guid_in": "{359170e2-effb-11ee-9d01-db19640f1a72}",
+        "guid_out": "{359170e2-effb-11ee-9d01-db19640f1a72}"
+      }
+    },
+    "target_bcd_elements": {
+      "primary_and_secondary_hive_sequence": 8,
+      "loader_id": "{359170e2-effb-11ee-9d01-db19640f1a72}",
+      "loader_object_type_hex": "0x10200003",
+      "loader_application_path": "\\Windows\\system32\\winload.efi",
+      "loader_systemroot": "\\Windows",
+      "bootmgr_default_id": "{359170e2-effb-11ee-9d01-db19640f1a72}"
+    },
+    "matched_pristine_ro": {
+      "artifact_dir": "work/stage8/partition-volume-probe-20261205/v12/run-probe-12-ro",
+      "scope": "Same v12 image, release runner, environment and disk roles; fresh target and media copy; ordinal 0 changed from RW to RO.",
+      "qpc_frequency_hz": 10000000,
+      "calls": {
+        "first": {
+          "initialize": {
+            "qpc_start": 2620468228,
+            "qpc_end": 3356561700,
+            "elapsed_us": 73609347.2,
+            "bool_return": 1
+          },
+          "open": {
+            "qpc_start": 3356663653,
+            "qpc_end": 3749266081,
+            "elapsed_us": 39260242.8,
+            "status_hex": "0x00000000",
+            "valid_handle": true
+          },
+          "close": {
+            "qpc_start": 3749339402,
+            "qpc_end": 3749341890,
+            "elapsed_us": 248.8,
+            "status_hex": "0x00000000"
+          },
+          "flags": "0x00081008",
+          "guid_in": "{00000000-0000-0000-0000-000000000000}",
+          "guid_out": "{a57374d5-effb-11ee-934a-fb11236ea0ec}"
+        },
+        "second": {
+          "initialize": {
+            "qpc_start": 3749404748,
+            "qpc_end": 3753005103,
+            "elapsed_us": 360035.5,
+            "bool_return": 1
+          },
+          "open": {
+            "qpc_start": 3753085753,
+            "qpc_end": 4118771827,
+            "elapsed_us": 36568607.4,
+            "status_hex": "0x00000000",
+            "valid_handle": true
+          },
+          "close": {
+            "qpc_start": 4118845855,
+            "qpc_end": 4119009086,
+            "elapsed_us": 16323.1,
+            "status_hex": "0x00000000"
+          },
+          "flags": "0x00021148",
+          "guid_in": "{a57374d5-effb-11ee-934a-fb11236ea0ec}",
+          "guid_out": "{a57374d5-effb-11ee-934a-fb11236ea0ec}"
+        }
+      },
+      "target_bcd_sha256": "295ff647f4fa3ca84b8438943383e3771abff2476f7e88c2409ff34fee751d04",
+      "target_bcd_elements": {
+        "loader_id": "{a57374d5-effb-11ee-934a-fb11236ea0ec}",
+        "loader_application_path": "\\Windows\\system32\\winload.efi",
+        "loader_systemroot": "\\Windows",
+        "bootmgr_default_id": "{a57374d5-effb-11ee-934a-fb11236ea0ec}"
+      },
+      "guest_stop": "Shutdown",
+      "host_limit_requested_sigterm": true,
+      "host_seconds_from_phase_start_to_stop": 462.979850667,
+      "native_done": true,
+      "installer_successful_write_commands": 0,
+      "target_terminal_flush": "ok",
+      "host_api_helper_frame_bounds": {
+        "guest_frame_seconds": {
+          "before": 273,
+          "first_blue": 274,
+          "last_blue": 426,
+          "done": 427
+        },
+        "lower_s": 43.410208212,
+        "upper_s": 48.914115896,
+        "scope": "Frame mtime bounds on the blue console helper interval, which includes guest wrapper work and asynchronous display sampling."
+      }
+    },
+    "host_api_helper_frame_bounds": {
+      "guest_frame_seconds": {
+        "before": 88,
+        "first_blue": 89,
+        "last_blue": 90,
+        "done": 91
+      },
+      "lower_s": 5.039029319,
+      "upper_s": 12.998605799,
+      "scope": "Frame mtime bounds on the blue console helper interval, which includes guest wrapper work and asynchronous display sampling."
+    }
+  }
+}

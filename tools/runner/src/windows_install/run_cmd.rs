@@ -29,9 +29,11 @@ use od_install::plan::{
 use od_install::state::{Failure as StateFailure, FailureCode, InstallState, unix_now};
 use od_install::{CompletionSource, InstallMode, StartDecision, decide_start};
 use serde_json::{Value, json};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitCode, Stdio};
@@ -73,6 +75,7 @@ struct Request {
     com1_live: Option<PathBuf>,
     stop_on_sigterm: bool,
     stop_on_parent_exit: bool,
+    fast_storage: bool,
 }
 
 fn parse(args: &[String]) -> Result<Request, Failure> {
@@ -150,6 +153,9 @@ fn parse(args: &[String]) -> Result<Request, Failure> {
             .transpose()?,
         stop_on_sigterm,
         stop_on_parent_exit,
+        fast_storage: fast_storage_requested(
+            std::env::var_os("OD_WINDOWS_INSTALL_FAST_STORAGE").as_deref(),
+        ),
     })
 }
 
@@ -343,6 +349,12 @@ fn launch(request: &Request, route: &Route) -> Result<Launch, Failure> {
     options.ram_mib = request.memory_mib;
     options.input_fd = request.input_fd;
     options.frame_shm_fd = request.frame_shm_fd;
+    let fast_storage = request.fast_storage && matches!(route, Route::Install { .. });
+    if fast_storage {
+        validate_private_install_media(layout)?;
+        options.install_media_write = true;
+        options.target_write_cache = true;
+    }
     let mut plan = match route {
         Route::Install { state, resume } if state.mode == InstallMode::Unattended => {
             options.reset_restarts = Some(
@@ -430,6 +442,50 @@ fn launch(request: &Request, route: &Route) -> Result<Launch, Failure> {
         ]);
     }
     Ok(Launch { argv: plan.argv })
+}
+
+fn fast_storage_requested(value: Option<&OsStr>) -> bool {
+    value == Some(OsStr::new("1"))
+}
+
+/// The RW install medium is safe only while it is a direct file in a private, owned install dir.
+/// The normal install-file checks below additionally prove that it is distinct from target,
+/// payload and NVRAM and has one link. Keep this strict check opt-in so the default RO route keeps
+/// its existing compatibility with prepared bundles.
+fn validate_private_install_media(layout: &BundleLayout) -> Result<(), Failure> {
+    let uid = unsafe { libc::geteuid() };
+    let install = layout.install_dir();
+    let install_meta =
+        fs::symlink_metadata(&install).map_err(|error| Failure::io("install/", &error))?;
+    if !install_meta.is_dir()
+        || install_meta.uid() != uid
+        || install_meta.permissions().mode() & 0o077 != 0
+    {
+        return Err(Failure::new(
+            "io_error",
+            EXIT_FAILED,
+            "install/ is not a private directory owned by this user",
+        ));
+    }
+
+    let media = layout.install_media();
+    let media_meta =
+        fs::symlink_metadata(&media).map_err(|error| Failure::io("install/media.raw", &error))?;
+    if !media_meta.is_file() || media_meta.uid() != uid {
+        return Err(Failure::new(
+            "io_error",
+            EXIT_FAILED,
+            "install/media.raw is not a direct regular file owned by this user",
+        ));
+    }
+    if media_meta.nlink() != 1 {
+        return Err(Failure::new(
+            "io_error",
+            EXIT_FAILED,
+            "install/media.raw has more than one hard link",
+        ));
+    }
+    Ok(())
 }
 
 fn condition(resume: bool) -> TargetCondition {
@@ -871,10 +927,89 @@ fn completion_of(request: &Request, layout: &BundleLayout, state: &InstallState)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use std::os::unix::process::ExitStatusExt;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "od-fast-storage-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn private_bundle(scratch: &Scratch) -> BundleLayout {
+        let layout = BundleLayout::new(scratch.0.join("machine.odvm"));
+        let install = layout.install_dir();
+        fs::create_dir_all(install.parent().unwrap()).unwrap();
+        fs::create_dir(&install).unwrap();
+        fs::set_permissions(&install, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(layout.install_media(), b"prepared media").unwrap();
+        layout
+    }
 
     fn status() -> std::process::ExitStatus {
         std::process::ExitStatus::from_raw(0)
+    }
+
+    #[test]
+    fn fast_storage_requires_exact_opt_in_value() {
+        assert!(fast_storage_requested(Some(OsStr::new("1"))));
+        for value in [
+            None,
+            Some(OsStr::new("")),
+            Some(OsStr::new("0")),
+            Some(OsStr::new("true")),
+        ] {
+            assert!(!fast_storage_requested(value));
+        }
+    }
+
+    #[test]
+    fn fast_storage_accepts_only_direct_private_install_media() {
+        let scratch = Scratch::new();
+        let layout = private_bundle(&scratch);
+        validate_private_install_media(&layout).unwrap();
+
+        let external_media = scratch.0.join("external.raw");
+        fs::write(&external_media, b"external").unwrap();
+        fs::remove_file(layout.install_media()).unwrap();
+        symlink(&external_media, layout.install_media()).unwrap();
+        assert!(validate_private_install_media(&layout).is_err());
+
+        fs::remove_file(layout.install_media()).unwrap();
+        fs::remove_dir(layout.install_dir()).unwrap();
+        let external_install = scratch.0.join("external-install");
+        fs::create_dir(&external_install).unwrap();
+        fs::set_permissions(&external_install, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(external_install.join("media.raw"), b"external").unwrap();
+        symlink(&external_install, layout.install_dir()).unwrap();
+        assert!(validate_private_install_media(&layout).is_err());
+    }
+
+    #[test]
+    fn fast_storage_rejects_nonprivate_directory_and_hardlinked_media() {
+        let scratch = Scratch::new();
+        let layout = private_bundle(&scratch);
+        fs::set_permissions(layout.install_dir(), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(validate_private_install_media(&layout).is_err());
+
+        fs::set_permissions(layout.install_dir(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::hard_link(layout.install_media(), scratch.0.join("media-alias.raw")).unwrap();
+        assert!(validate_private_install_media(&layout).is_err());
     }
 
     #[test]

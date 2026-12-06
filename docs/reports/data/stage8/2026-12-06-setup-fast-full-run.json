@@ -1,0 +1,1596 @@
+{
+  "schema_version": 1,
+  "status": "first_reset_observed_then_oobe_run_error",
+  "continuation_status": "verified_first_interactive_logon_and_guest_shutdown_from_archived_post_oobe_disk",
+  "scenario": "Fresh unattended stock Windows 11 Setup from a zero-block 64 GiB target, through first Reset and guest installation termination",
+  "host": {
+    "cpu": "Apple M3 Max",
+    "os": "macOS 26.7.1",
+    "uid": 501,
+    "nice": -5
+  },
+  "work_dir": "work/stage8/setup-fast-full-20261206/run-01",
+  "configuration": {
+    "vcpu": 2,
+    "ram_mib": 4096,
+    "virtual_storage": "APFS-cloned stock installer RW, target-only NVMe write cache, fresh payload, fresh initial NVRAM and TPM",
+    "idle_pacing": "instant",
+    "guest_instruction_budget": "unlimited",
+    "reset_restarts": 32,
+    "host_time_limit": null,
+    "cpu_environment": {
+      "OD_TURBO_POLL_SEGMENT": "4096",
+      "OD_TURBO_RETAIN_UPPER_WATCHES": "1",
+      "OD_TURBO_WATCH_TABLES_ALL_HIT": "1",
+      "OD_WINDOWS_2P_QUANTUM": "65536",
+      "OD_WINDOWS_2P_SPIN_US": "0"
+    }
+  },
+  "inputs": {
+    "media_sha256": "e1e0c561f2f4155c40dc518cd3ca03d89a270fb1a7e212846e330bb67552af84",
+    "payload_sha256": "24b1d7717c8c90960ad0a2523fb89f5a00e017547c3ef222db268613fb317943",
+    "initial_nvram_sha256": "14fba44c0ffa0492d79d03c7eb153edf25d2f4be535311ec993cc41ae98b0f61",
+    "firmware_sha256": "60ee3523bf0553bb32fe67b9222bbcd31b414c4f665a457d5cf4ba1fadd90108",
+    "runner_sha256": "d11464a9f24524e748c24801f5da81e4f54cf8bee14c4b198f6215b1ce5b2b7f",
+    "target_bytes": 68719476736,
+    "initial_target_allocated_blocks": 0
+  },
+  "started_utc": "2026-12-06T10:30:45.878221+00:00",
+  "capture_method": "Boot firmware directly with the matched fast-storage product child flags, adding early 5 guest-second framebuffer capture. Format ODFBRAW1. First Setup title matches archived ROI byte-for-byte and is visually confirmed. Host frame mtime bounds window start with the immediately preceding capture. Phase journal independently provides restart and terminal monotonic and wall stamps.",
+  "timing": {
+    "start": {
+      "event": "start",
+      "host_elapsed_ns": 46500,
+      "host_unix_ms": 1796553046080,
+      "instructions": null,
+      "quanta": null,
+      "restart": 0,
+      "virtual_ns": 0
+    },
+    "first_setup_frame": {
+      "file": "fb-000012-70000ms.raw",
+      "host_unix_ns": 1796553152417647742,
+      "guest_virtual_ns": 70000000000,
+      "guest_retired": 68489151392,
+      "title_roi_byte_match": 1.0,
+      "preceding_frame": {
+        "file": "fb-000011-65000ms.raw",
+        "host_unix_ns": 1796553133132164859,
+        "guest_virtual_ns": 65000000000,
+        "guest_retired": 63641076392,
+        "title_roi_byte_match": 0.020170454545454547
+      }
+    },
+    "launch_to_first_setup_frame_s": 106.338,
+    "first_installing_screen": {
+      "filename": "fb-000041-215000ms.raw",
+      "host_mtime_ns": 1796553432736023668,
+      "elapsed_since_first_setup_host_s": 280.318375926
+    },
+    "first_11_percent_frame": {
+      "filename": "fb-000051-265000ms.raw",
+      "host_mtime_ns": 1796553535048633385,
+      "elapsed_since_first_setup_host_s": 382.630985643
+    },
+    "first_20_percent_frame": {
+      "filename": "fb-000082-420000ms.raw",
+      "host_mtime_ns": 1796553867158714042,
+      "elapsed_since_first_setup_host_s": 714.7410663,
+      "comparison_reference": "fb-000063-640000ms.raw"
+    },
+    "last_periodic_frame": {
+      "filename": "fb-000128-650000ms.raw",
+      "host_mtime_ns": 1796554236036017812,
+      "visually_confirmed_setup_percent": 39,
+      "elapsed_since_first_setup_host_s": 1083.61837007,
+      "limit_reached": true
+    },
+    "first_reset": {
+      "event": "stop",
+      "exit": "stopped",
+      "host_elapsed_ns": 3090452804167,
+      "host_unix_ms": 1796556136587,
+      "instructions": 1363253618106,
+      "quanta": 189657913,
+      "restart": 0,
+      "stop_reason": "Reset",
+      "virtual_ns": 1426952757492
+    },
+    "start_after_first_reset": {
+      "event": "start",
+      "host_elapsed_ns": 3090737262333,
+      "host_unix_ms": 1796556136871,
+      "instructions": null,
+      "quanta": null,
+      "restart": 1,
+      "virtual_ns": 0
+    },
+    "first_setup_frame_to_first_reset_host_s": 2984.169352258,
+    "setup_window_to_first_reset_host_interval_s_from_frame_bracket": [
+      2984.169352258,
+      3003.454835141
+    ]
+  },
+  "comparison_archive": {
+    "run": "s8-24-wow2-20261205",
+    "first_setup_frame_to_reset_host_s_approx": 11606,
+    "scope": "Historical reference, different runner/settings. Keep first full current trajectory separate from the short controlled A/B.",
+    "first_setup_frame_to_20_percent_host_s_approx": 1566.2
+  },
+  "live_readonly_panther_observations": [
+    {
+      "artifact": "work/stage8/setup-fast-full-20261206/run-01/live-panther-1796554783.json",
+      "started_host_unix_s": 1796554783.470572,
+      "live_source": "/Users/senya/projects/open_desktop/work/stage8/setup-fast-full-20261206/run-01/system.raw",
+      "scope": "One crash-consistent APFS disk clone, read-only Panther observation while VM continues; cached writes may be ahead of clone.",
+      "logs": [
+        {
+          "path": "$Windows.~BT/Sources/Panther/setupact.log",
+          "bytes": 325023,
+          "lines": 3152,
+          "last_guest_log_stamp": "2024-03-31 23:53:08",
+          "last_events": {
+            "global_progress": {
+              "line": 3146,
+              "guest_log_stamp": "2024-03-31 23:52:43",
+              "percent": "60"
+            }
+          }
+        }
+      ],
+      "ended_host_unix_s": 1796554784.215234,
+      "read_only_clone_detached": true
+    },
+    {
+      "artifact": "work/stage8/setup-fast-full-20261206/run-01/live-panther-1796555126.json",
+      "started_host_unix_s": 1796555126.638429,
+      "live_source": "/Users/senya/projects/open_desktop/work/stage8/setup-fast-full-20261206/run-01/system.raw",
+      "scope": "One crash-consistent APFS disk clone, read-only Panther observation while VM continues; cached writes may be ahead of clone.",
+      "logs": [
+        {
+          "path": "$Windows.~BT/Sources/Panther/setupact.log",
+          "bytes": 657090,
+          "lines": 5532,
+          "last_guest_log_stamp": "2024-03-31 23:56:48",
+          "last_events": {
+            "global_progress": {
+              "line": 4899,
+              "guest_log_stamp": "2024-03-31 23:56:38",
+              "percent": "80"
+            },
+            "wim_apply_finished": {
+              "line": 3184,
+              "guest_log_stamp": "2024-03-31 23:55:47"
+            },
+            "queue_serialize_mounts": {
+              "line": 4877,
+              "guest_log_stamp": "2024-03-31 23:56:37"
+            },
+            "path_mapping_warning": {
+              "line": 5046,
+              "guest_log_stamp": "2024-03-31 23:56:42"
+            },
+            "queue_read_mounts": {
+              "line": 5125,
+              "guest_log_stamp": "2024-03-31 23:56:43"
+            }
+          }
+        }
+      ],
+      "ended_host_unix_s": 1796555127.289085,
+      "read_only_clone_detached": true
+    },
+    {
+      "artifact": "work/stage8/setup-fast-full-20261206/run-01/live-panther-1796555559.json",
+      "started_host_unix_s": 1796555559.4996521,
+      "live_source": "/Users/senya/projects/open_desktop/work/stage8/setup-fast-full-20261206/run-01/system.raw",
+      "scope": "One crash-consistent APFS disk clone, read-only Panther observation while VM continues; cached writes may be ahead of clone.",
+      "logs": [
+        {
+          "path": "$Windows.~BT/Sources/Panther/setupact.log",
+          "bytes": 960560,
+          "lines": 7785,
+          "last_guest_log_stamp": "[1044.1184] Wimserv",
+          "last_events": {
+            "global_progress": {
+              "line": 7717,
+              "guest_log_stamp": "2024-03-31 23:59:06",
+              "percent": "81"
+            },
+            "wim_apply_finished": {
+              "line": 3184,
+              "guest_log_stamp": "2024-03-31 23:55:47"
+            },
+            "queue_serialize_mounts": {
+              "line": 4877,
+              "guest_log_stamp": "2024-03-31 23:56:37"
+            },
+            "path_mapping_warning": {
+              "line": 5046,
+              "guest_log_stamp": "2024-03-31 23:56:42"
+            },
+            "queue_read_mounts": {
+              "line": 5125,
+              "guest_log_stamp": "2024-03-31 23:56:43"
+            },
+            "recovery_mount_started": {
+              "line": 6122,
+              "guest_log_stamp": "2024-03-31 23:57:08"
+            }
+          }
+        }
+      ],
+      "ended_host_unix_s": 1796555560.3167858,
+      "read_only_clone_detached": true
+    },
+    {
+      "artifact": "work/stage8/setup-fast-full-20261206/run-01/live-panther-1796555964.json",
+      "started_host_unix_s": 1796555964.642787,
+      "live_source": "/Users/senya/projects/open_desktop/work/stage8/setup-fast-full-20261206/run-01/system.raw",
+      "scope": "One crash-consistent APFS disk clone, read-only Panther observation while VM continues; cached writes may be ahead of clone.",
+      "logs": [
+        {
+          "path": "$Windows.~BT/Sources/Panther/setupact.log",
+          "bytes": 973738,
+          "lines": 7880,
+          "last_guest_log_stamp": "2024-04-01 00:01:01",
+          "last_events": {
+            "global_progress": {
+              "line": 7717,
+              "guest_log_stamp": "2024-03-31 23:59:06",
+              "percent": "81"
+            },
+            "wim_apply_finished": {
+              "line": 3184,
+              "guest_log_stamp": "2024-03-31 23:55:47"
+            },
+            "queue_serialize_mounts": {
+              "line": 4877,
+              "guest_log_stamp": "2024-03-31 23:56:37"
+            },
+            "path_mapping_warning": {
+              "line": 5046,
+              "guest_log_stamp": "2024-03-31 23:56:42"
+            },
+            "queue_read_mounts": {
+              "line": 5125,
+              "guest_log_stamp": "2024-03-31 23:56:43"
+            },
+            "recovery_mount_started": {
+              "line": 6122,
+              "guest_log_stamp": "2024-03-31 23:57:08"
+            }
+          }
+        }
+      ],
+      "ended_host_unix_s": 1796555965.348403,
+      "read_only_clone_detached": true
+    },
+    {
+      "artifact": "work/stage8/setup-fast-full-20261206/run-01/live-panther-1796556273.json",
+      "started_host_unix_s": 1796556273.789288,
+      "live_source": "/Users/senya/projects/open_desktop/work/stage8/setup-fast-full-20261206/run-01/system.raw",
+      "scope": "One crash-consistent APFS disk clone, read-only Panther observation while VM continues; cached writes may be ahead of clone.",
+      "logs": [
+        {
+          "path": "$Windows.~BT/Sources/Panther/setupact.log",
+          "preserved_log": "/Users/senya/projects/open_desktop/work/stage8/setup-fast-full-20261206/run-01/first-reset-panther-1796556273-0.log",
+          "bytes": 1247119,
+          "lines": 9779,
+          "last_guest_log_stamp": "2024-04-01 00:03:19",
+          "last_events": {
+            "global_progress": {
+              "line": 9747,
+              "guest_log_stamp": "2024-04-01 00:03:07",
+              "percent": "92"
+            },
+            "wim_apply_finished": {
+              "line": 3184,
+              "guest_log_stamp": "2024-03-31 23:55:47"
+            },
+            "queue_serialize_mounts": {
+              "line": 8112,
+              "guest_log_stamp": "2024-04-01 00:02:49"
+            },
+            "path_mapping_warning": {
+              "line": 8208,
+              "guest_log_stamp": "2024-04-01 00:02:51"
+            },
+            "queue_read_mounts": {
+              "line": 8301,
+              "guest_log_stamp": "2024-04-01 00:02:52"
+            },
+            "recovery_mount_started": {
+              "line": 6122,
+              "guest_log_stamp": "2024-03-31 23:57:08"
+            },
+            "recovery_mount_finished": {
+              "line": 6263,
+              "guest_log_stamp": "2024-03-31 23:57:45"
+            },
+            "recovery_unmount_finished": {
+              "line": 7787,
+              "guest_log_stamp": "2024-04-01 00:00:10"
+            },
+            "recovery_prepare_started": {
+              "line": 7855,
+              "guest_log_stamp": "2024-04-01 00:00:10"
+            },
+            "recovery_prepare_finished": {
+              "line": 7886,
+              "guest_log_stamp": "2024-04-01 00:02:46"
+            },
+            "boot_entry_started": {
+              "line": 9183,
+              "guest_log_stamp": "2024-04-01 00:03:04"
+            },
+            "boot_entry_finished": {
+              "line": 9216,
+              "guest_log_stamp": "2024-04-01 00:03:04"
+            },
+            "default_boot_finished": {
+              "line": 9536,
+              "guest_log_stamp": "2024-04-01 00:03:05"
+            },
+            "request_reboot": {
+              "line": 9767,
+              "guest_log_stamp": "2024-04-01 00:03:07"
+            }
+          }
+        },
+        {
+          "path": "Windows/Panther/setupact.log",
+          "preserved_log": "/Users/senya/projects/open_desktop/work/stage8/setup-fast-full-20261206/run-01/first-reset-panther-1796556273-1.log",
+          "bytes": 1246033,
+          "lines": 9767,
+          "last_guest_log_stamp": "2024-04-01 00:03:07",
+          "last_events": {
+            "global_progress": {
+              "line": 9747,
+              "guest_log_stamp": "2024-04-01 00:03:07",
+              "percent": "92"
+            },
+            "wim_apply_finished": {
+              "line": 3184,
+              "guest_log_stamp": "2024-03-31 23:55:47"
+            },
+            "queue_serialize_mounts": {
+              "line": 8112,
+              "guest_log_stamp": "2024-04-01 00:02:49"
+            },
+            "path_mapping_warning": {
+              "line": 8208,
+              "guest_log_stamp": "2024-04-01 00:02:51"
+            },
+            "queue_read_mounts": {
+              "line": 8301,
+              "guest_log_stamp": "2024-04-01 00:02:52"
+            },
+            "recovery_mount_started": {
+              "line": 6122,
+              "guest_log_stamp": "2024-03-31 23:57:08"
+            },
+            "recovery_mount_finished": {
+              "line": 6263,
+              "guest_log_stamp": "2024-03-31 23:57:45"
+            },
+            "recovery_unmount_finished": {
+              "line": 7787,
+              "guest_log_stamp": "2024-04-01 00:00:10"
+            },
+            "recovery_prepare_started": {
+              "line": 7855,
+              "guest_log_stamp": "2024-04-01 00:00:10"
+            },
+            "recovery_prepare_finished": {
+              "line": 7886,
+              "guest_log_stamp": "2024-04-01 00:02:46"
+            },
+            "boot_entry_started": {
+              "line": 9183,
+              "guest_log_stamp": "2024-04-01 00:03:04"
+            },
+            "boot_entry_finished": {
+              "line": 9216,
+              "guest_log_stamp": "2024-04-01 00:03:04"
+            },
+            "default_boot_finished": {
+              "line": 9536,
+              "guest_log_stamp": "2024-04-01 00:03:05"
+            },
+            "request_reboot": {
+              "line": 9767,
+              "guest_log_stamp": "2024-04-01 00:03:07"
+            }
+          }
+        }
+      ],
+      "ended_host_unix_s": 1796556274.545363,
+      "read_only_clone_detached": true
+    },
+    {
+      "artifact": "work/stage8/setup-fast-full-20261206/run-01/live-panther-1796556616.json",
+      "started_host_unix_s": 1796556616.6532521,
+      "live_source": "/Users/senya/projects/open_desktop/work/stage8/setup-fast-full-20261206/run-01/system.raw",
+      "scope": "One crash-consistent APFS disk clone, read-only Panther observation while VM continues; cached writes may be ahead of clone.",
+      "logs": [
+        {
+          "path": "$Windows.~BT/Sources/Panther/setupact.log",
+          "bytes": 1247119,
+          "lines": 9779,
+          "last_guest_log_stamp": "2024-04-01 00:03:19",
+          "last_events": {
+            "global_progress": {
+              "line": 9747,
+              "guest_log_stamp": "2024-04-01 00:03:07",
+              "percent": "92"
+            },
+            "presysprep": {
+              "line": 9644,
+              "guest_log_stamp": "2024-04-01 00:03:06"
+            },
+            "wim_apply_finished": {
+              "line": 3184,
+              "guest_log_stamp": "2024-03-31 23:55:47"
+            },
+            "queue_serialize_mounts": {
+              "line": 8112,
+              "guest_log_stamp": "2024-04-01 00:02:49"
+            },
+            "path_mapping_warning": {
+              "line": 8208,
+              "guest_log_stamp": "2024-04-01 00:02:51"
+            },
+            "queue_read_mounts": {
+              "line": 8301,
+              "guest_log_stamp": "2024-04-01 00:02:52"
+            },
+            "recovery_mount_started": {
+              "line": 6122,
+              "guest_log_stamp": "2024-03-31 23:57:08"
+            },
+            "recovery_mount_finished": {
+              "line": 6263,
+              "guest_log_stamp": "2024-03-31 23:57:45"
+            },
+            "specialize": {
+              "line": 7367,
+              "guest_log_stamp": "2024-03-31 23:58:37"
+            },
+            "recovery_unmount_finished": {
+              "line": 7787,
+              "guest_log_stamp": "2024-04-01 00:00:10"
+            },
+            "recovery_prepare_started": {
+              "line": 7855,
+              "guest_log_stamp": "2024-04-01 00:00:10"
+            },
+            "recovery_prepare_finished": {
+              "line": 7886,
+              "guest_log_stamp": "2024-04-01 00:02:46"
+            },
+            "boot_entry_started": {
+              "line": 9183,
+              "guest_log_stamp": "2024-04-01 00:03:04"
+            },
+            "boot_entry_finished": {
+              "line": 9216,
+              "guest_log_stamp": "2024-04-01 00:03:04"
+            },
+            "default_boot_finished": {
+              "line": 9536,
+              "guest_log_stamp": "2024-04-01 00:03:05"
+            },
+            "request_reboot": {
+              "line": 9767,
+              "guest_log_stamp": "2024-04-01 00:03:07"
+            }
+          }
+        },
+        {
+          "path": "Windows/Panther/setupact.log",
+          "bytes": 1312710,
+          "lines": 10194,
+          "last_guest_log_stamp": "2024-03-31 23:29:51",
+          "last_events": {
+            "global_progress": {
+              "line": 9747,
+              "guest_log_stamp": "2024-04-01 00:03:07",
+              "percent": "92"
+            },
+            "presysprep": {
+              "line": 9986,
+              "guest_log_stamp": "2024-03-31 23:27:33"
+            },
+            "wim_apply_finished": {
+              "line": 3184,
+              "guest_log_stamp": "2024-03-31 23:55:47"
+            },
+            "queue_serialize_mounts": {
+              "line": 8112,
+              "guest_log_stamp": "2024-04-01 00:02:49"
+            },
+            "path_mapping_warning": {
+              "line": 9787,
+              "guest_log_stamp": "2024-03-31 23:27:32"
+            },
+            "queue_read_mounts": {
+              "line": 8301,
+              "guest_log_stamp": "2024-04-01 00:02:52"
+            },
+            "recovery_mount_started": {
+              "line": 6122,
+              "guest_log_stamp": "2024-03-31 23:57:08"
+            },
+            "recovery_mount_finished": {
+              "line": 6263,
+              "guest_log_stamp": "2024-03-31 23:57:45"
+            },
+            "specialize": {
+              "line": 7367,
+              "guest_log_stamp": "2024-03-31 23:58:37"
+            },
+            "recovery_unmount_finished": {
+              "line": 7787,
+              "guest_log_stamp": "2024-04-01 00:00:10"
+            },
+            "recovery_prepare_started": {
+              "line": 7855,
+              "guest_log_stamp": "2024-04-01 00:00:10"
+            },
+            "recovery_prepare_finished": {
+              "line": 7886,
+              "guest_log_stamp": "2024-04-01 00:02:46"
+            },
+            "boot_entry_started": {
+              "line": 9183,
+              "guest_log_stamp": "2024-04-01 00:03:04"
+            },
+            "boot_entry_finished": {
+              "line": 9216,
+              "guest_log_stamp": "2024-04-01 00:03:04"
+            },
+            "default_boot_finished": {
+              "line": 9536,
+              "guest_log_stamp": "2024-04-01 00:03:05"
+            },
+            "request_reboot": {
+              "line": 9767,
+              "guest_log_stamp": "2024-04-01 00:03:07"
+            }
+          }
+        },
+        {
+          "path": "Windows/Panther/UnattendGC/setupact.log",
+          "bytes": 1280,
+          "lines": 9,
+          "last_guest_log_stamp": "2024-03-31 23:27:30",
+          "last_events": {
+            "windows_deploy": {
+              "line": 9,
+              "guest_log_stamp": "2024-03-31 23:27:30"
+            },
+            "presysprep": {
+              "line": 9,
+              "guest_log_stamp": "2024-03-31 23:27:30"
+            }
+          }
+        }
+      ],
+      "ended_host_unix_s": 1796556617.627394,
+      "read_only_clone_detached": true
+    },
+    {
+      "artifact": "work/stage8/setup-fast-full-20261206/run-01/live-panther-1796557092.json",
+      "started_host_unix_s": 1796557092.7243369,
+      "live_source": "/Users/senya/projects/open_desktop/work/stage8/setup-fast-full-20261206/run-01/system.raw",
+      "scope": "One crash-consistent APFS disk clone, read-only Panther observation while VM continues; cached writes may be ahead of clone.",
+      "logs": [
+        {
+          "path": "$Windows.~BT/Sources/Panther/setupact.log",
+          "bytes": 1247119,
+          "lines": 9779,
+          "last_guest_log_stamp": "2024-04-01 00:03:19",
+          "last_events": {
+            "global_progress": {
+              "line": 9747,
+              "guest_log_stamp": "2024-04-01 00:03:07",
+              "percent": "92"
+            },
+            "presysprep": {
+              "line": 9644,
+              "guest_log_stamp": "2024-04-01 00:03:06"
+            },
+            "wim_apply_finished": {
+              "line": 3184,
+              "guest_log_stamp": "2024-03-31 23:55:47"
+            },
+            "queue_serialize_mounts": {
+              "line": 8112,
+              "guest_log_stamp": "2024-04-01 00:02:49"
+            },
+            "path_mapping_warning": {
+              "line": 8208,
+              "guest_log_stamp": "2024-04-01 00:02:51"
+            },
+            "queue_read_mounts": {
+              "line": 8301,
+              "guest_log_stamp": "2024-04-01 00:02:52"
+            },
+            "recovery_mount_started": {
+              "line": 6122,
+              "guest_log_stamp": "2024-03-31 23:57:08"
+            },
+            "recovery_mount_finished": {
+              "line": 6263,
+              "guest_log_stamp": "2024-03-31 23:57:45"
+            },
+            "specialize": {
+              "line": 7367,
+              "guest_log_stamp": "2024-03-31 23:58:37"
+            },
+            "recovery_unmount_finished": {
+              "line": 7787,
+              "guest_log_stamp": "2024-04-01 00:00:10"
+            },
+            "recovery_prepare_started": {
+              "line": 7855,
+              "guest_log_stamp": "2024-04-01 00:00:10"
+            },
+            "recovery_prepare_finished": {
+              "line": 7886,
+              "guest_log_stamp": "2024-04-01 00:02:46"
+            },
+            "boot_entry_started": {
+              "line": 9183,
+              "guest_log_stamp": "2024-04-01 00:03:04"
+            },
+            "boot_entry_finished": {
+              "line": 9216,
+              "guest_log_stamp": "2024-04-01 00:03:04"
+            },
+            "default_boot_finished": {
+              "line": 9536,
+              "guest_log_stamp": "2024-04-01 00:03:05"
+            },
+            "request_reboot": {
+              "line": 9767,
+              "guest_log_stamp": "2024-04-01 00:03:07"
+            }
+          }
+        },
+        {
+          "path": "Windows/Panther/setupact.log",
+          "bytes": 1395370,
+          "lines": 10926,
+          "last_guest_log_stamp": "2024-03-31 23:31:03",
+          "last_events": {
+            "global_progress": {
+              "line": 9747,
+              "guest_log_stamp": "2024-04-01 00:03:07",
+              "percent": "92"
+            },
+            "presysprep": {
+              "line": 10328,
+              "guest_log_stamp": "2024-03-31 23:29:55"
+            },
+            "wim_apply_finished": {
+              "line": 3184,
+              "guest_log_stamp": "2024-03-31 23:55:47"
+            },
+            "queue_serialize_mounts": {
+              "line": 8112,
+              "guest_log_stamp": "2024-04-01 00:02:49"
+            },
+            "path_mapping_warning": {
+              "line": 9787,
+              "guest_log_stamp": "2024-03-31 23:27:32"
+            },
+            "queue_read_mounts": {
+              "line": 8301,
+              "guest_log_stamp": "2024-04-01 00:02:52"
+            },
+            "recovery_mount_started": {
+              "line": 6122,
+              "guest_log_stamp": "2024-03-31 23:57:08"
+            },
+            "recovery_mount_finished": {
+              "line": 6263,
+              "guest_log_stamp": "2024-03-31 23:57:45"
+            },
+            "specialize": {
+              "line": 10512,
+              "guest_log_stamp": "2024-03-31 23:30:00"
+            },
+            "recovery_unmount_finished": {
+              "line": 7787,
+              "guest_log_stamp": "2024-04-01 00:00:10"
+            },
+            "recovery_prepare_started": {
+              "line": 7855,
+              "guest_log_stamp": "2024-04-01 00:00:10"
+            },
+            "recovery_prepare_finished": {
+              "line": 7886,
+              "guest_log_stamp": "2024-04-01 00:02:46"
+            },
+            "boot_entry_started": {
+              "line": 9183,
+              "guest_log_stamp": "2024-04-01 00:03:04"
+            },
+            "boot_entry_finished": {
+              "line": 9216,
+              "guest_log_stamp": "2024-04-01 00:03:04"
+            },
+            "default_boot_finished": {
+              "line": 9536,
+              "guest_log_stamp": "2024-04-01 00:03:05"
+            },
+            "request_reboot": {
+              "line": 9767,
+              "guest_log_stamp": "2024-04-01 00:03:07"
+            }
+          }
+        },
+        {
+          "path": "Windows/Panther/UnattendGC/setupact.log",
+          "bytes": 1912,
+          "lines": 14,
+          "last_guest_log_stamp": "2024-03-31 23:29:55",
+          "last_events": {
+            "windows_deploy": {
+              "line": 14,
+              "guest_log_stamp": "2024-03-31 23:29:55"
+            },
+            "presysprep": {
+              "line": 9,
+              "guest_log_stamp": "2024-03-31 23:27:30"
+            },
+            "oobe_setup": {
+              "line": 14,
+              "guest_log_stamp": "2024-03-31 23:29:55"
+            }
+          }
+        }
+      ],
+      "ended_host_unix_s": 1796557093.620826,
+      "read_only_clone_detached": true
+    },
+    {
+      "artifact": "work/stage8/setup-fast-full-20261206/run-01/live-panther-1796557553.json",
+      "started_host_unix_s": 1796557553.735264,
+      "live_source": "/Users/senya/projects/open_desktop/work/stage8/setup-fast-full-20261206/run-01/system.raw",
+      "scope": "One crash-consistent APFS disk clone, read-only Panther observation while VM continues; cached writes may be ahead of clone.",
+      "logs": [
+        {
+          "path": "$Windows.~BT/Sources/Panther/setupact.log",
+          "bytes": 1247119,
+          "lines": 9779,
+          "last_guest_log_stamp": "2024-04-01 00:03:19",
+          "last_events": {
+            "global_progress": {
+              "line": 9747,
+              "guest_log_stamp": "2024-04-01 00:03:07",
+              "percent": "92"
+            },
+            "presysprep": {
+              "line": 9644,
+              "guest_log_stamp": "2024-04-01 00:03:06"
+            },
+            "wim_apply_finished": {
+              "line": 3184,
+              "guest_log_stamp": "2024-03-31 23:55:47"
+            },
+            "queue_serialize_mounts": {
+              "line": 8112,
+              "guest_log_stamp": "2024-04-01 00:02:49"
+            },
+            "path_mapping_warning": {
+              "line": 8208,
+              "guest_log_stamp": "2024-04-01 00:02:51"
+            },
+            "queue_read_mounts": {
+              "line": 8301,
+              "guest_log_stamp": "2024-04-01 00:02:52"
+            },
+            "recovery_mount_started": {
+              "line": 6122,
+              "guest_log_stamp": "2024-03-31 23:57:08"
+            },
+            "recovery_mount_finished": {
+              "line": 6263,
+              "guest_log_stamp": "2024-03-31 23:57:45"
+            },
+            "specialize": {
+              "line": 7367,
+              "guest_log_stamp": "2024-03-31 23:58:37"
+            },
+            "recovery_unmount_finished": {
+              "line": 7787,
+              "guest_log_stamp": "2024-04-01 00:00:10"
+            },
+            "recovery_prepare_started": {
+              "line": 7855,
+              "guest_log_stamp": "2024-04-01 00:00:10"
+            },
+            "recovery_prepare_finished": {
+              "line": 7886,
+              "guest_log_stamp": "2024-04-01 00:02:46"
+            },
+            "boot_entry_started": {
+              "line": 9183,
+              "guest_log_stamp": "2024-04-01 00:03:04"
+            },
+            "boot_entry_finished": {
+              "line": 9216,
+              "guest_log_stamp": "2024-04-01 00:03:04"
+            },
+            "default_boot_finished": {
+              "line": 9536,
+              "guest_log_stamp": "2024-04-01 00:03:05"
+            },
+            "request_reboot": {
+              "line": 9767,
+              "guest_log_stamp": "2024-04-01 00:03:07"
+            }
+          }
+        },
+        {
+          "path": "Windows/Panther/setupact.log",
+          "bytes": 1510656,
+          "lines": 11725,
+          "last_guest_log_stamp": "2024-03-31 23:33:01",
+          "last_events": {
+            "global_progress": {
+              "line": 9747,
+              "guest_log_stamp": "2024-04-01 00:03:07",
+              "percent": "92"
+            },
+            "presysprep": {
+              "line": 10328,
+              "guest_log_stamp": "2024-03-31 23:29:55"
+            },
+            "wim_apply_finished": {
+              "line": 3184,
+              "guest_log_stamp": "2024-03-31 23:55:47"
+            },
+            "queue_serialize_mounts": {
+              "line": 8112,
+              "guest_log_stamp": "2024-04-01 00:02:49"
+            },
+            "path_mapping_warning": {
+              "line": 9787,
+              "guest_log_stamp": "2024-03-31 23:27:32"
+            },
+            "queue_read_mounts": {
+              "line": 8301,
+              "guest_log_stamp": "2024-04-01 00:02:52"
+            },
+            "recovery_mount_started": {
+              "line": 6122,
+              "guest_log_stamp": "2024-03-31 23:57:08"
+            },
+            "recovery_mount_finished": {
+              "line": 6263,
+              "guest_log_stamp": "2024-03-31 23:57:45"
+            },
+            "specialize": {
+              "line": 11503,
+              "guest_log_stamp": "2024-03-31 23:32:34"
+            },
+            "recovery_unmount_finished": {
+              "line": 7787,
+              "guest_log_stamp": "2024-04-01 00:00:10"
+            },
+            "recovery_prepare_started": {
+              "line": 7855,
+              "guest_log_stamp": "2024-04-01 00:00:10"
+            },
+            "recovery_prepare_finished": {
+              "line": 7886,
+              "guest_log_stamp": "2024-04-01 00:02:46"
+            },
+            "boot_entry_started": {
+              "line": 9183,
+              "guest_log_stamp": "2024-04-01 00:03:04"
+            },
+            "boot_entry_finished": {
+              "line": 9216,
+              "guest_log_stamp": "2024-04-01 00:03:04"
+            },
+            "default_boot_finished": {
+              "line": 9536,
+              "guest_log_stamp": "2024-04-01 00:03:05"
+            },
+            "request_reboot": {
+              "line": 9767,
+              "guest_log_stamp": "2024-04-01 00:03:07"
+            }
+          }
+        },
+        {
+          "path": "Windows/Panther/UnattendGC/setupact.log",
+          "bytes": 2221,
+          "lines": 17,
+          "last_guest_log_stamp": "2024-03-31 23:31:59",
+          "last_events": {
+            "windows_deploy": {
+              "line": 14,
+              "guest_log_stamp": "2024-03-31 23:29:55"
+            },
+            "presysprep": {
+              "line": 9,
+              "guest_log_stamp": "2024-03-31 23:27:30"
+            },
+            "oobe_setup": {
+              "line": 14,
+              "guest_log_stamp": "2024-03-31 23:29:55"
+            }
+          }
+        }
+      ],
+      "ended_host_unix_s": 1796557557.1836429,
+      "read_only_clone_detached": true
+    }
+  ],
+  "historical_speed_comparison": {
+    "legacy_host_s_approx": 11606,
+    "current_host_s": 2984.169352258,
+    "elapsed_ratio_historical_to_current": 3.889189462795806,
+    "relative_host_time_reduction": 0.7428770160039635,
+    "host_seconds_saved_approx": 8621.830647742001,
+    "scope": "One current end-to-end first-phase run vs historical archive; engine/settings differ. No isolated attribution to a single setting."
+  },
+  "first_reset_panther_audit": {
+    "source_log": "/Users/senya/projects/open_desktop/work/stage8/setup-fast-full-20261206/run-01/first-reset-panther-1796556273-1.log",
+    "source_sha256": "8dac01daf2f7b7b77111c311ac5d4fcbe6fad18faa5cf8a61f178375b0a39069",
+    "clock": "Panther guest-local timestamps, 1 s resolution",
+    "regions": {
+      "panther_observation": {
+        "intervals": [
+          {
+            "lines": [
+              1,
+              9767
+            ],
+            "guest_timestamps": [
+              "2024-03-31 23:40:41",
+              "2024-04-01 00:03:07"
+            ],
+            "guest_s": 1346
+          }
+        ],
+        "total_guest_s": 1346
+      },
+      "queue_before_serializing_mount_data": {
+        "intervals": [
+          {
+            "lines": [
+              4337,
+              4338
+            ],
+            "guest_timestamps": [
+              "2024-03-31 23:56:28",
+              "2024-03-31 23:56:28"
+            ],
+            "guest_s": 0
+          },
+          {
+            "lines": [
+              4561,
+              4562
+            ],
+            "guest_timestamps": [
+              "2024-03-31 23:56:32",
+              "2024-03-31 23:56:33"
+            ],
+            "guest_s": 1
+          },
+          {
+            "lines": [
+              4876,
+              4877
+            ],
+            "guest_timestamps": [
+              "2024-03-31 23:56:37",
+              "2024-03-31 23:56:37"
+            ],
+            "guest_s": 0
+          },
+          {
+            "lines": [
+              8111,
+              8112
+            ],
+            "guest_timestamps": [
+              "2024-04-01 00:02:49",
+              "2024-04-01 00:02:49"
+            ],
+            "guest_s": 0
+          }
+        ],
+        "total_guest_s": 1
+      },
+      "queue_around_find_global_path": {
+        "intervals": [
+          {
+            "lines": [
+              4451,
+              4453
+            ],
+            "guest_timestamps": [
+              "2024-03-31 23:56:31",
+              "2024-03-31 23:56:32"
+            ],
+            "guest_s": 1
+          },
+          {
+            "lines": [
+              4669,
+              4671
+            ],
+            "guest_timestamps": [
+              "2024-03-31 23:56:35",
+              "2024-03-31 23:56:35"
+            ],
+            "guest_s": 0
+          },
+          {
+            "lines": [
+              5045,
+              5047
+            ],
+            "guest_timestamps": [
+              "2024-03-31 23:56:42",
+              "2024-03-31 23:56:42"
+            ],
+            "guest_s": 0
+          },
+          {
+            "lines": [
+              8207,
+              8209
+            ],
+            "guest_timestamps": [
+              "2024-04-01 00:02:51",
+              "2024-04-01 00:02:51"
+            ],
+            "guest_s": 0
+          }
+        ],
+        "total_guest_s": 1
+      },
+      "queue_before_deserializing_mount_data": {
+        "intervals": [
+          {
+            "lines": [
+              4512,
+              4513
+            ],
+            "guest_timestamps": [
+              "2024-03-31 23:56:32",
+              "2024-03-31 23:56:32"
+            ],
+            "guest_s": 0
+          },
+          {
+            "lines": [
+              4734,
+              4735
+            ],
+            "guest_timestamps": [
+              "2024-03-31 23:56:35",
+              "2024-03-31 23:56:36"
+            ],
+            "guest_s": 1
+          },
+          {
+            "lines": [
+              5124,
+              5125
+            ],
+            "guest_timestamps": [
+              "2024-03-31 23:56:42",
+              "2024-03-31 23:56:43"
+            ],
+            "guest_s": 1
+          },
+          {
+            "lines": [
+              8300,
+              8301
+            ],
+            "guest_timestamps": [
+              "2024-04-01 00:02:52",
+              "2024-04-01 00:02:52"
+            ],
+            "guest_s": 0
+          }
+        ],
+        "total_guest_s": 2
+      },
+      "bcd": {
+        "intervals": [
+          {
+            "lines": [
+              8960,
+              8998
+            ],
+            "guest_timestamps": [
+              "2024-04-01 00:02:57",
+              "2024-04-01 00:03:03"
+            ],
+            "guest_s": 6
+          },
+          {
+            "lines": [
+              9183,
+              9216
+            ],
+            "guest_timestamps": [
+              "2024-04-01 00:03:04",
+              "2024-04-01 00:03:04"
+            ],
+            "guest_s": 0
+          },
+          {
+            "lines": [
+              9526,
+              9536
+            ],
+            "guest_timestamps": [
+              "2024-04-01 00:03:05",
+              "2024-04-01 00:03:05"
+            ],
+            "guest_s": 0
+          }
+        ],
+        "total_guest_s": 6
+      },
+      "apply_wim_full_operation": {
+        "intervals": [
+          {
+            "lines": [
+              2864,
+              3184
+            ],
+            "guest_timestamps": [
+              "2024-03-31 23:44:04",
+              "2024-03-31 23:55:47"
+            ],
+            "guest_s": 703
+          }
+        ],
+        "total_guest_s": 703
+      },
+      "mount_unmount_and_recovery_prepare": {
+        "intervals": [
+          {
+            "lines": [
+              6122,
+              6263
+            ],
+            "guest_timestamps": [
+              "2024-03-31 23:57:08",
+              "2024-03-31 23:57:45"
+            ],
+            "guest_s": 37
+          },
+          {
+            "lines": [
+              7654,
+              7787
+            ],
+            "guest_timestamps": [
+              "2024-03-31 23:58:48",
+              "2024-04-01 00:00:10"
+            ],
+            "guest_s": 82
+          },
+          {
+            "lines": [
+              7855,
+              7886
+            ],
+            "guest_timestamps": [
+              "2024-04-01 00:00:10",
+              "2024-04-01 00:02:46"
+            ],
+            "guest_s": 156
+          }
+        ],
+        "total_guest_s": 275
+      }
+    },
+    "queue_total_guest_s": 4,
+    "bcd_diagnostic_timeout_count": 0
+  },
+  "terminal": {
+    "finished_utc": "2026-12-06T11:49:55.375036+00:00",
+    "elapsed_host_s": 4749.414,
+    "elapsed_since_first_setup_frame_host_s": 4642.902352258,
+    "post_first_reset_host_s": 1658.704213416,
+    "runner_result": {
+      "detail": "VcpuQuantum { cpu: 0, detail: \"Run(Unsupported { opcode: 174 }); page_fault: None; memory_error: None\" }",
+      "kind": "run"
+    },
+    "snapshot": {
+      "path": "work/stage8/setup-fast-full-20261206/run-01/logs/stop.json",
+      "cpl": 3,
+      "mode": "long64",
+      "rip": "0x00007ffd8706715d",
+      "rip_bytes": "410fae503441d9a800010000498ba098",
+      "instruction": "LDMXCSR [r8+0x34], 41 0F AE 50 34"
+    },
+    "oobe_path_audit": {
+      "module": "Windows/System32/KernelBase.dll",
+      "module_sha256": "becad014fb8efa8cb5e314931cca92778ad42c649b12a6909632cacd68af4f40",
+      "archive_file_offset": 1667421,
+      "image_base_in_guest": "0x00007ffd86ed0000",
+      "export": "SwitchToFiber",
+      "export_rva": "0xe3cc0",
+      "worker_rva_range_end_exclusive": ["0x196f70", "0x197171"],
+      "captured_tail": [
+        {"rva": "0x19715d", "bytes": "410fae5034", "instruction": "LDMXCSR dword ptr [R8+0x34]", "baseline": "unsupported"},
+        {"rva": "0x197162", "bytes": "41d9a800010000", "instruction": "FLDCW word ptr [R8+0x100]", "baseline": "supported"},
+        {"rva": "0x197169", "bytes": "498ba098000000", "instruction": "MOV RSP,qword ptr [R8+0x98]", "baseline": "supported"},
+        {"rva": "0x197170", "bytes": "c3", "instruction": "RET on the incoming fiber's stack", "baseline": "supported"}
+      ],
+      "after_ret": "The incoming fiber's return address was outside the captured memory, so later execution is not established by this snapshot.",
+      "static_refusal_counts": {"instructions_decoded": 395533, "runtime_functions": 6448, "refusal_sites": 141, "forms": 26},
+      "patched_decoder_stopped_rva_refused": false,
+      "patched_decoder_refusal_forms": 25,
+      "targeted_regression": {
+        "cpl3_fiber_tail": "passed",
+        "turbo_tso_exact_tail_plus_nop": "passed",
+        "turbo_native_retired": 3,
+        "turbo_general_steps": 2,
+        "independent_review": "passed"
+      },
+      "artifacts": "work/stage8/setup-fast-full-20261206/run-01/oobe-path-audit/"
+    },
+    "postcheck": {
+      "runner_return_code": 5,
+      "runner_status": "run_error",
+      "guest_stop_reason": null,
+      "host_stop": false,
+      "exit": "run_error",
+      "cpu_exit_detail": null,
+      "runner_elapsed_s": 4749.414,
+      "last_phase_event": {
+        "event": "stop",
+        "exit": "run_error",
+        "host_elapsed_ns": 4749157017583,
+        "host_unix_ms": 1796557795320,
+        "instructions": 535868034909,
+        "quanta": 91456049,
+        "restart": 1,
+        "stop_reason": null,
+        "virtual_ns": 559221958214
+      },
+      "target_cache_result": null,
+      "tpm_state_written": null,
+      "guest_restarts": 1,
+      "payload_nonce_matches_pristine": true,
+      "payload_markers_size": 0,
+      "payload_marker_errors": [
+        "required phases are duplicated or out of order",
+        "missing, failed, or ambiguous firstlogon",
+        "missing, failed, or ambiguous shutdown"
+      ],
+      "marker_expected_windows_build": "26300.9457",
+      "target_files": {
+        "kernel": 13104632,
+        "panther": 1510656,
+        "oobe_panther": 2221
+      },
+      "readonly_images_detached_and_unchanged": true,
+      "guest_install_verified": false
+    },
+    "diagnosis": "New runner stopped during OOBE at an unsupported REX.B-encoded LDMXCSR. No guest Shutdown or first-logon marker. The first Reset remains verified."
+  },
+  "continuation_checks": {
+    "patched_runner_sha256": "5e36ded6f52fe6cf089ae2da3aabdc3d415a76c7474dcec7511d4bcab37c73be",
+    "interrupted_oobe_disk_cold_boot": {
+      "result": "windows_setup_reported_unexpected_restart",
+      "frame": "work/stage8/setup-fast-full-20261206/resume-01/restart-error.png",
+      "host_stopped_after_s": 195.332,
+      "target_cache_flushed": true,
+      "payload_nonce_matches": true,
+      "payload_marker_bytes": 0
+    },
+    "archived_clean_reset_boot": {
+      "work_dir": "work/stage8/setup-fast-full-20261206/resume-preboot-01",
+      "source": "work/stage8/s8-24-wow2-20261205/install-launch/runner-stdout.json",
+      "source_status": "reset_limit_exhausted",
+      "source_target_cache_flushed": true,
+      "tpm": "fresh; archived runner did not persist TPM at the terminal Reset",
+      "installer_media": "same archived image bytes, opened writable on a private APFS clone",
+      "started_utc": "2026-12-06T12:14:25.669118+00:00",
+      "live_milestones": {
+        "installing_33_percent_frame": "resume-preboot-01/installing-33pct.png",
+        "installing_42_percent_frame": "resume-preboot-01/installing-42pct.png",
+        "oobe_setup_observed_in_panther": true,
+        "frame_beyond_initial_stop_virtual_ms": 595000
+      },
+      "status": "oobe_run_error_on_fnstenv",
+      "finished_utc": "2026-12-06T12:52:03.614973+00:00",
+      "elapsed_host_s": 2257.907,
+      "elapsed_guest_s": 720.164156429,
+      "postcheck": {
+        "payload_nonce_matches_archive": true,
+        "payload_marker_bytes": 0,
+        "windows_kernel_present": true,
+        "guest_shutdown_confirmed": false
+      },
+      "terminal": {
+        "runner_code": 5,
+        "opcode": "0xd9",
+        "cpl": 3,
+        "mode": "long64",
+        "rip": "0x00007ffc2f6039e4",
+        "bytes": "d931c9c30f1f84000000000055488bec",
+        "module": "MpEngine.dll",
+        "component_version": "10.0.26100.7309",
+        "module_sha256": "61e716826e1af756794e6b59b023b58f6eae9cddff041607d016aba9927ae812",
+        "module_runtime_base": "0x00007ffc2ee90000",
+        "module_rva": "0x7739e4",
+        "instruction": "FNSTENV m28byte [RCX]",
+        "tail": ["FNSTENV [RCX]", "LEAVE", "RET"],
+        "caller_return_rva": "0x23497f",
+        "caller_next_x87": "Conditional call to FNCLEX then FLDENV [RBX+0x20], or alternate call to FNINIT. The dynamic branch operand was not captured.",
+        "caller_second_return_target": "0x00000251bd1e02c9, outside the captured memory"
+      }
+    },
+    "archived_clean_reset_boot_after_x87_fix": {
+      "work_dir": "work/stage8/setup-fast-full-20261206/resume-preboot-02",
+      "runner_sha256": "2452b1bf938c6d4ffa65055607c2a148c90ea9dffa57143ccaab0447ee4c4095",
+      "started_utc": "2026-12-06T13:12:08.560502+00:00",
+      "setup_snapshot": "same archived clean Reset on fresh APFS clones as archived_clean_reset_boot",
+      "focused_test_counts": {"cpl3_sse": 26, "cpl0_x87": 14, "bounded_x87_environment": 8},
+      "independent_review": "passed",
+      "beyond_fnstenv_failure": {
+        "host_elapsed_s_at_observation": 2334.17,
+        "windows_panther_last_guest_stamp": "2024-03-31 23:39:11",
+        "last_completed_observation": "SYSPRP successfully pre-registered Windows inbox packages",
+        "previous_runner_host_elapsed_s_on_failure": 2257.907
+      },
+      "oobe_restart": {
+        "host_elapsed_s": 3320.270376583,
+        "guest_elapsed_s": 1018.006220944,
+        "stop_reason": "Reset",
+        "next_boot_started": true,
+        "win_deploy_exit_code": 0
+      },
+      "post_oobe_exited_successfully": true,
+      "status": "post_oobe_run_error_on_rex_w_indirect_call",
+      "finished_utc": "2026-12-06T14:34:40.555456+00:00",
+      "elapsed_host_s": 4951.909,
+      "terminal": {
+        "runner_code": 5,
+        "boot": 1,
+        "elapsed_guest_s_this_boot": 323.435091711,
+        "opcode": "0xff",
+        "cpl": 3,
+        "mode": "long64",
+        "rip": "0x0000020488003092",
+        "bytes": "48ffd0c60601488b45184881e0ffffff",
+        "instruction": "CALL RAX (redundant REX.W)",
+        "immediate_following_instructions": ["MOV byte ptr [RSI],1", "MOV RAX,[RBP+0x18]"],
+        "payload_nonce_matches_archive": true,
+        "payload_marker_bytes": 0,
+        "guest_shutdown_confirmed": false
+      }
+    },
+    "post_oobe_disk_boot_after_rex_w_call_fix": {
+      "work_dir": "work/stage8/setup-fast-full-20261206/resume-installed-01",
+      "source": "work/stage8/setup-fast-full-20261206/resume-preboot-02",
+      "runner_sha256": "a893ff344ca0e73e0a11814f4a264331234ae0c180bcedfd67974e2987ed26a9",
+      "started_utc": "2026-12-06T14:43:43.023710+00:00",
+      "boot_state": "Cold boot on APFS clones. TPM and NVRAM were persisted at the clean Reset before the post-OOBE run error.",
+      "status": "host_stopped_after_repeated_dwm_fault",
+      "elapsed_host_s": 1008.298,
+      "host_stop_reason": "sigterm",
+      "payload_marker_bytes_before_host_stop": 0,
+      "dwm_fault": {
+        "application": "dwm.exe",
+        "module": "d3d10warp.dll",
+        "module_version": "10.0.26100.9278",
+        "module_sha256": "cd1a6f11eabe677ca3d8f5e7721cde1e56c552e253ce13bdfbb9a056c2b2ed52",
+        "rva": "0xcb83e",
+        "exception_code": "0xc0000005",
+        "instruction": "LDMXCSR dword ptr [RSP+0x38]",
+        "candidate_operand_values": ["0x9fc0", "0x1f80"],
+        "candidate_daz_operand_rejected_by_old_mask": "0x9fc0",
+        "guest_faulting_operand_confirmed": false,
+        "rendered_screen": "black"
+      }
+    },
+    "post_oobe_disk_boot_with_daz": {
+      "work_dir": "work/stage8/setup-fast-full-20261206/resume-installed-02",
+      "source": "work/stage8/setup-fast-full-20261206/resume-preboot-02",
+      "runner_sha256": "effb04fbee85840a15e3cb77753a00318215a08304b9133bd0150fba91398693",
+      "started_utc": "2026-12-06T15:00:45.566193+00:00",
+      "target_mxcsr_mask": "0x0000ffff",
+      "status": "rendered_windows_then_run_error_on_mmx_pinsrw",
+      "rendered_windows_frame": "work/stage8/setup-fast-full-20261206/resume-installed-02/just-a-moment-after-daz.png",
+      "rendered_frame_guest_ms": 30000,
+      "finished_utc": "2026-12-06T15:10:35.080221+00:00",
+      "elapsed_host_s": 589.504,
+      "elapsed_guest_s": 92.752124817,
+      "terminal": {
+        "runner_code": 5,
+        "faulting_vcpu": 1,
+        "opcode": "0xc4",
+        "cpl": 3,
+        "mode": "long64",
+        "rip": "0x00007ffe7a8cf8b6",
+        "bytes": "0fc43b00498bd90fc43b010f60ff0ff8",
+        "instruction": "PINSRW MM7,[RBX],0",
+        "module": "Windows/System32/mfperfhelper.dll",
+        "module_sha256": "88e54fdb0a2d0e1f74e988386b379432fc2b7607f42c2828a2c297b7a8494477",
+        "module_rva": "0x3f8b6",
+        "audited_function_rva_range": ["0x3f5f0", "0x3fffc"],
+        "function_coverage_before_fix": {
+          "decodes": 658,
+          "sandbox_executes": 658,
+          "refusals": {"PINSRW MMX": 10, "PMINUB MMX": 19, "PMAXUB MMX": 19, "PAVGB MMX": 8, "PMOVMSKB MMX": 5}
+        },
+        "payload_marker_bytes": 0,
+        "guest_shutdown_confirmed": false
+      }
+    },
+    "post_oobe_disk_boot_with_daz_and_mmx": {
+      "work_dir": "work/stage8/setup-fast-full-20261206/resume-installed-03",
+      "source": "work/stage8/setup-fast-full-20261206/resume-preboot-02",
+      "runner_sha256": "b7e81c6aff89e478d0a09fe85234d95a2b082e1ca1096a58fe32ebc8c058bcf5",
+      "started_utc": "2026-12-06T15:25:23.191748+00:00",
+      "boot_state": "Cold boot with private APFS clones of all disks, NVRAM and TPM state from the same post-OOBE source as the two prior cold boots.",
+      "runner_uid": 501,
+      "runner_nice": -5,
+      "status": "passed_mmx_then_run_error_on_rep_ret",
+      "finished_utc": "2026-12-06T15:49:41.191262+00:00",
+      "elapsed_host_s": 1457.974,
+      "elapsed_guest_s": 178.676392846,
+      "focused_mmx_tests_passed": 9,
+      "independent_review": "passed",
+      "first_observed_frame_after_prior_failure": {"guest_ms": 100000, "observed_host_s": 734.8},
+      "function_coverage_after_fix": {
+        "decodes": 719,
+        "sandbox_executes": 719,
+        "decoder_refusals": 0,
+        "executor_refusals": 0,
+        "length_mismatches": 0,
+        "artifact": "work/stage8/setup-fast-full-20261206/resume-installed-03/function-coverage-after.json"
+      },
+      "terminal": {
+        "runner_code": 5,
+        "faulting_vcpu": 1,
+        "opcode": "0xc3",
+        "cpl": 3,
+        "mode": "long64",
+        "rip": "0x00007ff80c111233",
+        "bytes": "f3c39090909090909090909090f30f1e",
+        "instruction": "REP RET",
+        "mapped_module_rva": "0x1233",
+        "mapped_image_size": 6008832,
+        "mapped_module_pdb": "smartscreen.pdb",
+        "mapped_module_pdb_key": "90BB1DC007394F459045682717C9E8DD1",
+        "on_disk_module_identity_confirmed": false,
+        "payload_nonce_matches_archive": true,
+        "payload_marker_bytes": 0,
+        "guest_shutdown_confirmed": false
+      }
+    },
+    "post_oobe_disk_boot_with_rep_ret": {
+      "work_dir": "work/stage8/setup-fast-full-20261206/resume-installed-04",
+      "source": "work/stage8/setup-fast-full-20261206/resume-preboot-02",
+      "runner_sha256": "97a29b34f8f5e8e19209ed70571e437eea325b48612a5f271e492b6f8b4ef442",
+      "started_utc": "2026-12-06T16:01:33.249076+00:00",
+      "runner_uid": 501,
+      "runner_nice": -5,
+      "status": "first_interactive_logon_then_run_error_on_rex_direct_jump",
+      "finished_utc": "2026-12-06T16:31:05.603260+00:00",
+      "elapsed_host_s": 1772.323,
+      "elapsed_guest_s": 234.194036293,
+      "focused_tests": {"decoder": "passed", "native_turbo": "passed", "static_filter": "passed", "known_forms": "passed"},
+      "turbo_golden_native_retired": 3,
+      "turbo_golden_shared_steps": 0,
+      "independent_review": "passed",
+      "first_interactive_logon": {
+        "verified_by_host_elapsed_s": 1532.61,
+        "guest_utc": "2024-04-01T06:45:56.127464Z",
+        "event_id": 4624,
+        "logon_type": 2,
+        "expected_account": true,
+        "guest_user_profile_load_confirmed": true,
+        "source": "Read-only APFS clone of the active system disk. The earlier boot from the same source had no successful login event for the expected account.",
+        "first_login_frame_guest_ms": 220000,
+        "first_login_frame_text": "Getting things ready for you."
+      },
+      "terminal": {
+        "runner_code": 5,
+        "faulting_vcpu": 1,
+        "opcode": "0xe9",
+        "cpl": 3,
+        "mode": "long64",
+        "rip": "0x00007ffac7027a42",
+        "bytes": "40e99875725fe8f36f725f5e0003e8eb",
+        "instruction": "JMP rel32 (one adjacent neutral REX)",
+        "computed_target": "0x00007ffb2674efe0",
+        "module_identified": false,
+        "payload_nonce_matches_archive": true,
+        "payload_marker_bytes": 0,
+        "guest_shutdown_confirmed": false
+      }
+    },
+    "post_oobe_disk_boot_with_rex_direct_jump": {
+      "work_dir": "work/stage8/setup-fast-full-20261206/resume-installed-05",
+      "source": "work/stage8/setup-fast-full-20261206/resume-preboot-02",
+      "runner_sha256": "fa4d5b91ff955e7cfa41464e0dac9f0f21d6e73e674ea77040c8e52aaf3d52c9",
+      "started_utc": "2026-12-06T16:42:14.908951+00:00",
+      "runner_uid": 501,
+      "runner_nice": -5,
+      "status": "verified_first_interactive_logon_and_guest_shutdown",
+      "finished_utc": "2026-12-06T17:56:12.002936+00:00",
+      "elapsed_host_s": 4437.017,
+      "elapsed_guest_s": 936.940033102,
+      "focused_tests": {"rex_encodings": 16, "native_turbo": "passed", "static_filter": "passed"},
+      "turbo_golden_native_retired": 3,
+      "turbo_golden_shared_steps": 0,
+      "isa_library_tests_passed": 2788,
+      "cpl0_profile_tests_passed": 1690,
+      "cpl3_profile_tests_passed": 208,
+      "independent_review": "passed",
+      "first_interactive_logon": {
+        "guest_utc": "2024-04-01T06:45:52.230484Z",
+        "event_id": 4624,
+        "logon_type": 2,
+        "expected_account": true,
+        "guest_user_profile_load_confirmed": true
+      },
+      "after_previous_instruction_stop": {
+        "observed_guest_ms": 290000,
+        "frame_text": "This might take a few minutes. Don't turn off your PC."
+      },
+      "desktop": {
+        "first_saved_guest_ms": 310000,
+        "start_menu_guest_ms": 350000,
+        "start_menu_shows_expected_account": true,
+        "frame": "work/stage8/setup-fast-full-20261206/resume-installed-05/first-desktop-310.png",
+        "start_menu_frame": "work/stage8/setup-fast-full-20261206/resume-installed-05/desktop-start-menu-350.png"
+      },
+      "first_logon_script": {
+        "payload_label": "OD8PAYLOAD",
+        "windows_drive_letter": "E:",
+        "outer_powershell_engine_guest_utc": "2024-04-01T06:51:09.295784Z",
+        "firstlogon_ps1_engine_guest_utc": "2024-04-01T06:55:03.430914Z",
+        "evidence": "PowerShell engine events and MountedDevices on a read-only system disk clone."
+      },
+      "terminal": {
+        "runner_code": 0,
+        "runner_status": "completed",
+        "exit": "stopped",
+        "stop_reason": "Shutdown",
+        "host_stop": false,
+        "guest_restarts": 0,
+        "target_cache": {"ordinal": 1, "terminal_flush": "ok"},
+        "tpm_state_written": true,
+        "build": "26300.9457",
+        "payload_nonce_matches_archive": true,
+        "payload_marker_bytes": 230,
+        "verified_marker_phases": ["firstlogon", "shutdown"],
+        "marker_errors": [],
+        "guest_install_verified": true
+      },
+      "host_pmu": {
+        "source": "macOS proc_pid_rusage RUSAGE_INFO_V4, cumulative runner process counters; 1 s sampling intervals",
+        "host_instructions": 97185271741626,
+        "host_cycles": 29815449614355,
+        "guest_instructions": 908407954102,
+        "host_instructions_per_guest": 106.984,
+        "host_sample_time_relative_to_terminal_s": -0.013
+      }
+    }
+  }
+}

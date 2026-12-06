@@ -3244,6 +3244,23 @@ pub enum Operation {
         source: Sse3Source,
         immediate: u8,
     },
+    /// ISSUE-823: MMX PMINUB, PMAXUB and PAVGB use the ModR/M destination and register or m64 source.
+    MmxSse2Int {
+        kind: Sse2IntKind,
+        destination: u8,
+        source: Sse3Source,
+    },
+    /// ISSUE-823: MMX PINSRW takes an r32/m16 source and inserts its low word into MMd.
+    MmxPinsrw {
+        destination: u8,
+        source: Operand,
+        immediate: u8,
+    },
+    /// ISSUE-823: MMX PMOVMSKB writes a zero-extended byte mask to r32 from the MMd named by ModR/M.r/m.
+    MmxPmovmskb {
+        destination: u8,
+        source: u8,
+    },
     /// S2-39 (MMX): `NP 0F 71/72/73 /r ib` (PSRLW/PSRAW/PSLLW, PSRLD/PSRAD/PSLLD, PSRLQ/PSLLQ `mm, imm8`);
     /// `destination` is ModR/M.r/m (REX.B ignored), `kind` one of the eight shifts.
     MmxShiftImmediate {
@@ -3468,8 +3485,9 @@ pub enum Operation {
     FldcwM16Rax,
     /// Bare `DD 38` FNSTSW m2byte at [RAX], preserving the x87 snapshot.
     FnstswM16Rax,
-    /// S7-31i: `0F AE /2` LDMXCSR m32 (no prefix, memory operand only). Executed only in the FP member
-    /// of the CPL0 set, over a CPUID profile that declares SSE.
+    /// S7-31i/S2-39s: `0F AE /2` LDMXCSR m32 (memory operand only; no legacy prefix and an optional
+    /// directly adjacent REX with W clear). Executed by the FP member of the CPL0/CPL3 profile sets
+    /// over a CPUID profile that declares SSE.
     LdmxcsrMemory {
         source: MemoryOperand,
     },
@@ -8144,6 +8162,16 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     ..Prefixes::default()
                 })
             && self.length == 2;
+        let rep_ret = opcode.map == OpcodeMap::Primary
+            && opcode.byte == 0xc3
+            && prefixes
+                == (Prefixes {
+                    group1: Some(0xf3),
+                    ..Prefixes::default()
+                })
+            && prefix_count == 1
+            && prefix_bytes[0] == 0xf3
+            && self.length == 2;
         let f3_xmm_load = opcode.map == OpcodeMap::Escape0f
             && matches!(opcode.byte, 0x6f | 0x7e)
             && prefixes.group1 == Some(0xf3)
@@ -8158,6 +8186,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
         if !known
             || (prefixes.group1.is_some()
                 && !pause
+                && !rep_ret
                 && !rep_bsf
                 && !rep_stosb
                 && !rep_stos
@@ -11044,9 +11073,9 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 // S2-39n: `[REX] 0F AE /3` STMXCSR m32 (memory operand, any addressing form). `0F AE /2`
                 // (LDMXCSR m32) is NOT decoded here: by the owner's "main priority" rule (merge 56c60c9) the
                 // S7-31i `Operation::LdmxcsrMemory` below is the only LDMXCSR form (ADR-0014 superseded for it).
-                // No 66/F2/F3/LOCK prefix, no stale REX (a REX not directly before the opcode)
-                // and no REX.W (refused, like the Linux profile refuses `48 0F AE 17`: the operand is 32 bits and
-                // the architectural effect of REX.W here is not measured).
+                // No 66/F2/F3/LOCK prefix, no stale REX (a REX not directly before the opcode),
+                // and no REX.W. A directly adjacent non-W REX is allowed for memory address
+                // extension; REX.R does not change the `/2` opcode extension.
                 let stale_rex = prefix_bytes[..prefix_count]
                     .iter()
                     .enumerate()
@@ -11067,6 +11096,21 @@ impl<M: GuestMemory> Fetch<'_, M> {
                         unreachable!("a mod != 11 ModRM is a memory operand");
                     };
                     Operation::Stmxcsr(area)
+                } else if modrm >> 6 != 3
+                    && (modrm >> 3) & 7 == 2
+                    && prefixes.group1.is_none()
+                    && !prefixes.operand_override
+                    && prefixes.segment.is_none()
+                    && prefixes.rex.is_some_and(|rex| rex & 8 == 0)
+                    && prefix_count == 1
+                    && prefix_bytes[0] == prefixes.rex.expect("checked above")
+                {
+                    let Operand::Memory(source) =
+                        self.rm_operand(modrm, prefixes, OperandSize::Dword)?
+                    else {
+                        unreachable!("mod != 3 is a memory operand")
+                    };
+                    Operation::LdmxcsrMemory { source }
                 } else if prefixes == Prefixes::default() {
                     match modrm {
                         0xf0 => Operation::Mfence,
@@ -12682,10 +12726,18 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     let bad_common_prefix = prefixes.group1.is_some()
                         || matches!(prefixes.segment, Some(0x64 | 0x65))
                         || prefixes.operand_override;
+                    let bad_register_rex = match prefixes.rex {
+                        Some(0x41) => false,
+                        // REX.W is ignored for near CALL in Long64; B selects R8 in 49 FF /2.
+                        // Keep these newly admitted forms to a single REX byte.
+                        Some(0x48 | 0x49) => prefix_count != 1,
+                        Some(_) => true,
+                        None => false,
+                    };
                     let bad_register_prefix = register_form
                         && (prefixes.segment.is_some()
                             || prefixes.address_override
-                            || prefixes.rex.is_some_and(|value| value != 0x41));
+                            || bad_register_rex);
                     if bad_common_prefix || bad_register_prefix {
                         return Err(self.unsupported(opcode));
                     }
@@ -13551,6 +13603,13 @@ impl<M: GuestMemory> Fetch<'_, M> {
                             operand_override: true,
                             ..Prefixes::default()
                         })
+                    && !(prefix_count == 1
+                        && prefix_bytes[0] == 0xf3
+                        && prefixes
+                            == (Prefixes {
+                                group1: Some(0xf3),
+                                ..Prefixes::default()
+                            }))
                 {
                     return Err(self.unsupported(opcode));
                 }
@@ -14455,8 +14514,7 @@ impl<M: GuestMemory> Fetch<'_, M> {
         }))
     }
 
-    /// S2-39 (MMX): the `NP 0F xx` MMX forms of [`Operation::MmxInt`], [`Operation::MmxShiftImmediate`],
-    /// [`Operation::MmxMovd`] and [`Operation::MmxMovq`], tried by [`decode`] only after the profile decoder
+    /// S2-39 (MMX): the `NP 0F xx` MMX integer forms, tried by [`decode`] only after the profile decoder
     /// returned `Unsupported` for the opcode. LOCK is #UD (SDM Vol. 2A, every MMX instruction: "If the LOCK
     /// prefix is used"), as is the memory form of the shift groups and an unassigned shift-group register
     /// field. Refused (`Ok(None)`): a repeated prefix, `66` (the 128-bit forms), `F2`/`F3`, FS/GS overrides
@@ -14474,7 +14532,19 @@ impl<M: GuestMemory> Fetch<'_, M> {
             byte: self.byte()?,
         };
         let kind = MmxIntKind::from_opcode(opcode.byte);
-        if kind.is_none() && !matches!(opcode.byte, 0x6e | 0x6f | 0x71..=0x73 | 0x7e | 0x7f) {
+        let sse2_kind = match opcode.byte {
+            0xda => Some(Sse2IntKind::Pminub),
+            0xde => Some(Sse2IntKind::Pmaxub),
+            0xe0 => Some(Sse2IntKind::Pavgb),
+            _ => None,
+        };
+        if kind.is_none()
+            && sse2_kind.is_none()
+            && !matches!(
+                opcode.byte,
+                0x6e | 0x6f | 0x71..=0x73 | 0x7e | 0x7f | 0xc4 | 0xd7
+            )
+        {
             return Ok(None);
         }
         if prefixes.operand_override
@@ -14519,7 +14589,29 @@ impl<M: GuestMemory> Fetch<'_, M> {
                 },
             }));
         }
-        let (operand_size, operation) = if matches!(opcode.byte, 0x6e | 0x7e) {
+        let (operand_size, operation) = if opcode.byte == 0xc4 {
+            let source = self.rm_operand(modrm, prefixes, OperandSize::Word)?;
+            let immediate = self.byte()?;
+            (
+                OperandSize::Qword,
+                Operation::MmxPinsrw {
+                    destination: register_field,
+                    source,
+                    immediate,
+                },
+            )
+        } else if opcode.byte == 0xd7 {
+            if modrm >> 6 != 3 {
+                return Err(invalid(self.length));
+            }
+            (
+                OperandSize::Dword,
+                Operation::MmxPmovmskb {
+                    destination: register_field | ((prefixes.rex.unwrap_or(0) & 4) << 1),
+                    source: register_rm,
+                },
+            )
+        } else if matches!(opcode.byte, 0x6e | 0x7e) {
             let size = if prefixes.rex.is_some_and(|rex| rex & 8 != 0) {
                 OperandSize::Qword
             } else {
@@ -14532,6 +14624,25 @@ impl<M: GuestMemory> Fetch<'_, M> {
                     to_mmx: opcode.byte == 0x6e,
                     mmx: register_field,
                     operand,
+                },
+            )
+        } else if let Some(kind) = sse2_kind {
+            let source = if modrm >> 6 == 3 {
+                Sse3Source::Register(register_rm)
+            } else {
+                let Operand::Memory(memory) =
+                    self.rm_operand(modrm, prefixes, OperandSize::Qword)?
+                else {
+                    return Ok(None);
+                };
+                Sse3Source::Memory(memory)
+            };
+            (
+                OperandSize::Qword,
+                Operation::MmxSse2Int {
+                    kind,
+                    destination: register_field,
+                    source,
                 },
             )
         } else {
@@ -16771,6 +16882,16 @@ impl Operation {
                     visit(memory);
                 }
             }
+            Self::MmxSse2Int { source, .. } => {
+                if let Sse3Source::Memory(memory) = source {
+                    visit(memory);
+                }
+            }
+            Self::MmxPinsrw { source, .. } => {
+                if let Operand::Memory(memory) = source {
+                    visit(memory);
+                }
+            }
             Self::MmxMovd { operand, .. } => {
                 if let Operand::Memory(memory) = operand {
                     visit(memory);
@@ -17226,6 +17347,7 @@ impl Operation {
             | Self::MovsdStoreRegister { .. }
             | Self::Emms
             | Self::MmxShiftImmediate { .. }
+            | Self::MmxPmovmskb { .. }
             | Self::Sse2MmxMove { .. }
             | Self::SseMovmsk { .. }
             | Self::Fninit
@@ -17462,6 +17584,9 @@ impl Operation {
             | Self::Ssse3Int { .. }
             | Self::MmxSsse3 { .. }
             | Self::MmxInt { .. }
+            | Self::MmxSse2Int { .. }
+            | Self::MmxPinsrw { .. }
+            | Self::MmxPmovmskb { .. }
             | Self::SseFpArith { .. }
             | Self::SseFpMisc { .. }
             | Self::SseCvtFromInt { .. }
@@ -17858,7 +17983,10 @@ pub(crate) fn decode_general(
         // S2-39 (MMX): the rest of the no-prefix MMX forms.
         (OpcodeMap::Escape0f, byte)
             if MmxIntKind::from_opcode(byte).is_some()
-                || matches!(byte, 0x6e | 0x71..=0x73 | 0x7e) =>
+                || matches!(
+                    byte,
+                    0x6e | 0x71..=0x73 | 0x7e | 0xc4 | 0xd7 | 0xda | 0xde | 0xe0
+                ) =>
         {
             fetch.decode_mmx_int()
         }
@@ -29426,6 +29554,9 @@ mod tests {
             &[0x48, 0xe8, 0, 0, 0, 0][..],
             &[0xf3, 0xe8, 0, 0, 0, 0][..],
             &[0x48, 0xc3][..],
+            &[0xf2, 0xc3][..],
+            &[0xf3, 0xf3, 0xc3][..],
+            &[0x66, 0xf3, 0xc3][..],
             &[0x2e, 0x66, 0xc3][..],
             &[0x66, 0x48, 0xc3][..],
             &[0x66, 0x66, 0xc3][..],
@@ -29469,6 +29600,38 @@ mod tests {
             assert_eq!(instruction.length as usize, bytes.len());
             assert_eq!(instruction.operand_size, OperandSize::Qword);
             assert_eq!(instruction.operation, Operation::Return { stack_adjust: 0 });
+        }
+        let rep_ret = Memory::new(&[0xf3, 0xc3]).decode().unwrap();
+        assert_eq!(rep_ret.length, 2);
+        assert_eq!(rep_ret.operand_size, OperandSize::Qword);
+        assert_eq!(rep_ret.operation, Operation::Return { stack_adjust: 0 });
+    }
+
+    #[test]
+    fn a_single_rex_prefix_on_direct_near_jmp_keeps_qword_rel32_semantics() {
+        for rex in 0x40..=0x4f {
+            let bytes = [rex, 0xe9, 0x98, 0x75, 0x72, 0x5f];
+            let instruction = Memory::new(&bytes).decode().unwrap();
+            assert_eq!(instruction.length, 6, "{bytes:02x?}");
+            assert_eq!(instruction.operand_size, OperandSize::Qword, "{bytes:02x?}");
+            assert_eq!(
+                instruction.operation,
+                Operation::Jump {
+                    displacement: 0x5f72_7598
+                },
+                "{bytes:02x?}"
+            );
+        }
+
+        // These spellings already decoded before the REX execution gate; retain that decoder
+        // behavior while the profile admission below continues to refuse them.
+        for bytes in [
+            &[0x48, 0x49, 0xe9, 0, 0, 0, 0][..], // repeated REX
+            &[0x2e, 0x40, 0xe9, 0, 0, 0, 0][..], // mixed segment and REX
+            &[0x66, 0x40, 0xe9, 0, 0, 0, 0][..], // mixed operand-size and REX
+            &[0x67, 0x40, 0xe9, 0, 0, 0, 0][..], // mixed address-size and REX
+        ] {
+            assert!(Memory::new(bytes).decode().is_ok(), "{bytes:02x?}");
         }
     }
 
@@ -29603,7 +29766,9 @@ mod tests {
     fn indirect_call_decodes_register_and_ordinary_memory_r64_forms() {
         for (bytes, register) in [
             (&[0xff, 0xd0][..], Register::Rax),
+            (&[0x48, 0xff, 0xd0][..], Register::Rax),
             (&[0x41, 0xff, 0xd0][..], Register::R8),
+            (&[0x49, 0xff, 0xd0][..], Register::R8),
         ] {
             let mut memory = Memory::new(bytes);
             let instruction = memory.decode().unwrap();
@@ -29641,8 +29806,9 @@ mod tests {
 
         for bytes in [
             &[0xff, 0xd8][..], // far /3
-            &[0x48, 0xff, 0xd0][..],
             &[0x40, 0xff, 0xd0][..],
+            &[0x48, 0x48, 0xff, 0xd0][..],
+            &[0x49, 0x49, 0xff, 0xd0][..],
             &[0x66, 0xff, 0xd0][..],
             &[0x67, 0xff, 0xd0][..],
             &[0xf3, 0xff, 0xd0][..],
@@ -29745,8 +29911,8 @@ mod tests {
     #[test]
     fn ldmxcsr_and_stmxcsr_decode_any_memory_form_and_nothing_else() {
         // S2-39n: `[REX] 0F AE /3` STMXCSR with a memory operand, size dword; `0F AE /2` is the S7-31i
-        // `LdmxcsrMemory` (no prefix at all; by the "main priority" rule no REX form of LDMXCSR is decoded).
-        let cases: [(&[u8], bool, AddressBase, i64, u8); 5] = [
+        // `LdmxcsrMemory` accepts a directly adjacent non-W REX for memory addressing, but no legacy prefix.
+        let cases: [(&[u8], bool, AddressBase, i64, u8); 6] = [
             (
                 &[0x0f, 0xae, 0x10],
                 true,
@@ -29782,6 +29948,13 @@ mod tests {
                 -16,
                 7,
             ),
+            (
+                &[0x41, 0x0f, 0xae, 0x50, 0x08],
+                true,
+                AddressBase::Register(Register::R8),
+                8,
+                5,
+            ),
         ];
         for (bytes, load, base, displacement, length) in cases {
             let instruction = Memory::new(bytes).decode().unwrap();
@@ -29801,16 +29974,21 @@ mod tests {
             assert_eq!(area.size, OperandSize::Dword, "{bytes:02x?}");
         }
         for bytes in [
-            &[0x66, 0x0f, 0xae, 0x10][..],       // operand-size prefix
-            &[0xf3, 0x0f, 0xae, 0x10][..],       // REP
-            &[0xf2, 0x0f, 0xae, 0x18][..],       // REPNE
-            &[0xf0, 0x0f, 0xae, 0x10][..],       // LOCK
-            &[0x48, 0x0f, 0xae, 0x10][..],       // REX.W
-            &[0x48, 0x41, 0x0f, 0xae, 0x10][..], // stale REX
-            &[0x41, 0x0f, 0xae, 0x50, 0x08][..], // REX LDMXCSR (S7-31i has no REX form)
-            &[0x40, 0x0f, 0xae, 0x95, 0xf0, 0xff, 0xff, 0xff][..], // REX LDMXCSR
-            &[0x0f, 0xae, 0xd0][..],             // mod = 11, /2
-            &[0x0f, 0xae, 0xd8][..],             // mod = 11, /3
+            &[0x66, 0x0f, 0xae, 0x10][..],             // operand-size prefix
+            &[0xf3, 0x0f, 0xae, 0x10][..],             // REP
+            &[0xf2, 0x0f, 0xae, 0x18][..],             // REPNE
+            &[0xf0, 0x0f, 0xae, 0x10][..],             // LOCK
+            &[0x67, 0x41, 0x0f, 0xae, 0x50, 0x08][..], // address-size plus REX.B
+            &[0x66, 0x41, 0x0f, 0xae, 0x50, 0x08][..], // operand-size plus REX.B
+            &[0xf2, 0x41, 0x0f, 0xae, 0x50, 0x08][..], // REPNE plus REX.B
+            &[0xf3, 0x41, 0x0f, 0xae, 0x50, 0x08][..], // REP plus REX.B
+            &[0xf0, 0x41, 0x0f, 0xae, 0x50, 0x08][..], // LOCK plus REX.B
+            &[0x48, 0x0f, 0xae, 0x10][..],             // REX.W
+            &[0x48, 0x41, 0x0f, 0xae, 0x10][..],       // stale REX
+            &[0x41, 0x41, 0x0f, 0xae, 0x10][..],       // repeated REX (prefix_count != 1)
+            &[0x49, 0x0f, 0xae, 0x50, 0x08][..],       // REX.W LDMXCSR
+            &[0x0f, 0xae, 0xd0][..],                   // mod = 11, /2
+            &[0x0f, 0xae, 0xd8][..],                   // mod = 11, /3
         ] {
             assert!(
                 matches!(

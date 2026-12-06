@@ -15229,6 +15229,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn cpl3_rex_b_ldmxcsr_uses_the_general_fallback_with_turbo() {
+        // Seed a valid MXCSR dword in the user stack page, then execute the recovered REX.B
+        // addressing form. Turbo has no native emission for this REX form; its fallback must match the
+        // ordinary CPL3 profile-set step before WRMSR supplies a bounded terminal #GP.
+        let code: &[u8] = &[
+            0x49, 0x89, 0xe0, // mov r8,rsp
+            0x41, 0xc7, 0x40, 0xfc, 0xa0, 0x1f, 0x00, 0x00, // mov dword [r8-4],0x1fa0
+            0x41, 0x0f, 0xae, 0x50, 0xfc, // ldmxcsr [r8-4]
+            0x0f, 0x30, // wrmsr (#GP(0) at CPL3)
+        ];
+        let (general, without) = windows_run_at_cpl_with(code, true, false, 16, true);
+        let (turbo, with) = windows_run_at_cpl_with(code, true, true, 16, true);
+        assert_eq!(with.run, without.run);
+        assert_eq!(with.set_exit_detail, without.set_exit_detail);
+        assert_eq!(with.cpl3_retired, without.cpl3_retired);
+        assert_eq!(turbo.state(), general.state());
+        assert_eq!(without.cpl3_retired, 3, "{}", without.set_exit_detail);
+        assert!(
+            matches!(without.run.exit, PagedProbeExit::Fault(fault) if fault.vector == 13),
+            "{}",
+            without.set_exit_detail
+        );
+    }
+
     /// S7-32 slice T: the Windows set lets the bare `RDMSR` reach the step at CPL3 (the privilege
     /// layer of ADR-0023, class `Privileged`), where it is #GP(0) by the CPL rule — not
     /// because the CPU lacks the MSR — and the journal (`!cpl3` in the set loop) records nothing;

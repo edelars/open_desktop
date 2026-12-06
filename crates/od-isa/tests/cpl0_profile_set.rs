@@ -43141,7 +43141,7 @@ fn apic_base_with_prefixes_is_unsupported_without_mutation() {
 // this implementation): FNINIT leaves FCW = 0x037F, FSW = 0, FTW = 0xFFFF, FIP/FDP/FOP = 0 and the
 // register payloads; the FXSAVE image has FCW at 0, FSW at 2, the abridged FTW at 4 (one bit per
 // nonempty physical register), FOP at 6, FIP/FCS at 8/12, FDP/FDS at 16/20, MXCSR at 24,
-// MXCSR_MASK at 28 (0xFFBF for this target), ST0-7 in 16-byte slots from 32, XMM0-15 from 160;
+// MXCSR_MASK at 28 (0xFFFF for this target), ST0-7 in 16-byte slots from 32, XMM0-15 from 160;
 // the bytes in between and 416..512 are not written. The kernel sequence is `fpu__init_cpu_generic`
 // (`mov %cr0,%rax; and $-13,%rax; mov %cr0 <- %rdi` through `native_write_cr0`, CR4 |= 0x600, `fninit`)
 // followed by `fpu__init_system_mxcsr` (`fxsave fxregs(%rip)`), arch/x86/kernel/fpu/init.c.
@@ -43429,7 +43429,7 @@ fn expected_image_after_fninit(fp: &GuestFpState) -> [u8; 512] {
     image[16..20].copy_from_slice(&[0; 4]); // FDP
     image[20..22].copy_from_slice(&[0; 2]); // FDS
     image[24..28].copy_from_slice(&[0xa0, 0x1f, 0, 0]); // MXCSR 0x1FA0, untouched by FNINIT
-    image[28..32].copy_from_slice(&[0xbf, 0xff, 0, 0]); // MXCSR_MASK 0xFFBF
+    image[28..32].copy_from_slice(&[0xff, 0xff, 0, 0]); // MXCSR_MASK 0xFFFF
     // TOP = 0 after FNINIT: ST(i) is physical register i.
     for (slot, register) in fp.x87.registers.iter().enumerate() {
         image[32 + 16 * slot..42 + 16 * slot].copy_from_slice(register);
@@ -43534,7 +43534,7 @@ fn fxsave_of_the_initial_state_writes_the_architectural_defaults() {
     expected[8..14].copy_from_slice(&[0; 6]);
     expected[16..22].copy_from_slice(&[0; 6]);
     expected[24..28].copy_from_slice(&[0x80, 0x1f, 0, 0]); // MXCSR 0x1F80
-    expected[28..32].copy_from_slice(&[0xbf, 0xff, 0, 0]);
+    expected[28..32].copy_from_slice(&[0xff, 0xff, 0, 0]);
     for slot in 0..8 {
         expected[32 + 16 * slot..42 + 16 * slot].copy_from_slice(&[0; 10]);
     }
@@ -54860,7 +54860,7 @@ fn mov_es_ss_ds_register_form_at_cpl3_is_rejected_at_entry_without_mutation() {
 // Long64 image has FCW at 0, FSW at 2, the abridged FTW at 4, FOP at 6, FIP (8 bytes) at 8, FDP
 // (8 bytes) at 16, MXCSR at 24, MXCSR_MASK at 28 (ignored on load), ST0-7 (logical order from TOP)
 // in 16-byte slots from 32 and XMM0-15 from 160. FXRSTOR faults with #GP(0) on an area that is not
-// 16-byte aligned and on MXCSR bits outside MXCSR_MASK (0xFFBF here).
+// 16-byte aligned and on MXCSR bits outside MXCSR_MASK (0xFFFF here).
 
 const FXRSTOR64_RBX_DISP8: [u8; 5] = [0x48, 0x0f, 0xae, 0x4b, 0x40];
 
@@ -55110,7 +55110,7 @@ fn fxrstor64_non_canonical_area_is_gp0_with_no_read() {
 
 #[test]
 fn fxrstor64_reserved_mxcsr_bits_are_gp0_with_no_state_change() {
-    for mxcsr in [0x0000_1fc0u32, 0x0001_1f80, 0x8000_1f80, 0xffff_ffff] {
+    for mxcsr in [0x0001_1f80u32, 0x8000_1f80, 0xffff_ffff] {
         let cell = RefCell::new(dirty_fp_state());
         let before_cell = cell.borrow().clone();
         let (before, state, memory, result) = run_fxrstor_at(
@@ -55128,7 +55128,7 @@ fn fxrstor64_reserved_mxcsr_bits_are_gp0_with_no_state_change() {
         assert_eq!(state, before, "{mxcsr:#x}");
         assert_eq!(*cell.borrow(), before_cell, "{mxcsr:#x}");
     }
-    // Every bit of MXCSR_MASK (0xFFBF) is accepted.
+    // Every bit of MXCSR_MASK (0xFFFF) is accepted.
     let cell = RefCell::new(dirty_fp_state());
     let (_, _, _, result) = run_fxrstor_at(
         &cell,
@@ -55136,10 +55136,10 @@ fn fxrstor64_reserved_mxcsr_bits_are_gp0_with_no_state_change() {
         CR4_FP,
         &FXRSTOR64_RBX_DISP8,
         FP_AREA,
-        |m| write_image(m, FP_AREA, &image_with_mxcsr(0xffbf)),
+        |m| write_image(m, FP_AREA, &image_with_mxcsr(0xffff)),
     );
     assert_eq!(result.instructions_executed, 1);
-    assert_eq!(cell.borrow().sse.mxcsr, 0xffbf);
+    assert_eq!(cell.borrow().sse.mxcsr, 0xffff);
 }
 
 #[test]
@@ -55284,7 +55284,7 @@ fn fxrstor64_at_cpl3_is_refused_at_entry_without_mutation() {
 //
 // Oracles (by hand, Intel SDM from memory, the layout of the FXRSTOR64 tests above): the Long64
 // image has FCW at 0, FSW at 2, the abridged FTW at 4 (one bit per nonempty physical register), FOP
-// at 6, FIP (8 bytes) at 8, FDP (8 bytes) at 16, MXCSR at 24, MXCSR_MASK at 28 (0xFFBF for this
+// at 6, FIP (8 bytes) at 8, FDP (8 bytes) at 16, MXCSR at 24, MXCSR_MASK at 28 (0xFFFF for this
 // target), ST0-7 (logical order from TOP) in 16-byte slots from 32 (10 bytes each) and XMM0-15 from
 // 160. Bytes 5, 14..16 and 22..24 are inside the 64-bit fields or reserved; the 6 high bytes of every
 // ST slot, 416..512 and the bytes between the fields are not written (the sentinel stays). FXSAVE
@@ -55367,7 +55367,7 @@ fn fxsave64_stores_the_exact_image_and_nothing_else() {
     expected[8..16].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes()); // FIP
     expected[16..24].copy_from_slice(&0x8877_6655_4433_2211u64.to_le_bytes()); // FDP
     expected[24..28].copy_from_slice(&0x0000_9fa0u32.to_le_bytes()); // MXCSR
-    expected[28..32].copy_from_slice(&0x0000_ffbfu32.to_le_bytes()); // MXCSR_MASK
+    expected[28..32].copy_from_slice(&0x0000_ffffu32.to_le_bytes()); // MXCSR_MASK
     for logical in 0..8usize {
         let physical = (3 + logical) & 7;
         let source = before_cell.x87.registers[physical];
@@ -55425,7 +55425,7 @@ fn fxsave64_of_the_initial_state_writes_the_architectural_defaults() {
     assert_eq!(image[8..16], [0; 8], "FIP");
     assert_eq!(image[16..24], [0; 8], "FDP");
     assert_eq!(image[24..28], [0x80, 0x1f, 0, 0], "MXCSR 0x1F80");
-    assert_eq!(image[28..32], [0xbf, 0xff, 0, 0], "MXCSR_MASK 0xFFBF");
+    assert_eq!(image[28..32], [0xff, 0xff, 0, 0], "MXCSR_MASK 0xFFFF");
     assert_eq!(
         image[416..512],
         [FP_SENTINEL; 96],
@@ -58965,7 +58965,7 @@ fn s7_32_w3_scalar_sse_moves_through_gs() {
 //
 // Oracles by hand from the Intel SDM (Vol. 2A FXSAVE/FXRSTOR, Tables 1-42 and 1-43; Vol. 1 §8.1.8,
 // §10.5): both layouts hold FCW at 0, FSW at 2, the abridged FTW at 4 (one bit per nonempty
-// physical register), FOP at 6, MXCSR at 24, MXCSR_MASK at 28 (0xFFBF for this target), ST0-7 (the
+// physical register), FOP at 6, MXCSR at 24, MXCSR_MASK at 28 (0xFFFF for this target), ST0-7 (the
 // logical order from TOP) in 16-byte slots from 32 and XMM0-15 from 160. Without REX.W bytes 8..12
 // are FIP[31:0], 12..14 FCS, 16..20 FDP[31:0], 20..22 FDS (14..16 and 22..24 unused); with REX.W
 // bytes 8..16 are the 64-bit FIP and 16..24 the 64-bit FDP. FXRSTOR without REX.W loads the
@@ -58973,7 +58973,7 @@ fn s7_32_w3_scalar_sse_moves_through_gs() {
 // pointers and clears FCS/FDS. Reserved bytes, the upper six bytes of every ST slot and 416..512 are
 // neither written nor used. Faults: an area not 16-byte aligned is #GP(0); a non-canonical area is
 // #SS(0) for a stack reference, #GP(0) otherwise; CR0.EM or CR0.TS is #NM; LOCK is #UD; FXRSTOR
-// with a reserved MXCSR bit (outside 0xFFBF) is #GP(0).
+// with a reserved MXCSR bit (outside 0xFFFF) is #GP(0).
 
 /// The FXSAVE image of `fp` over the sentinel, field by field from the SDM tables (see above).
 fn w4_expected_image(fp: &GuestFpState, long64: bool) -> [u8; 512] {
@@ -58995,7 +58995,7 @@ fn w4_expected_image(fp: &GuestFpState, long64: bool) -> [u8; 512] {
         image[20..22].copy_from_slice(&x87.data_selector.unwrap().to_le_bytes());
     }
     image[24..28].copy_from_slice(&fp.sse.mxcsr.to_le_bytes());
-    image[28..32].copy_from_slice(&0x0000_ffbfu32.to_le_bytes());
+    image[28..32].copy_from_slice(&0x0000_ffffu32.to_le_bytes());
     let top = usize::from((x87.status_word >> 11) & 7);
     for logical in 0..8 {
         image[32 + 16 * logical..42 + 16 * logical]
@@ -59261,7 +59261,7 @@ fn s7_32_w4_the_windows_fxsave_stores_the_plain_image_byte_for_byte() {
         image[0..8],
         [0x7a, 0x03, 0x21, 0x18, 0x05, 0xa5, 0xff, 0x07]
     );
-    assert_eq!(image[24..32], [0xa0, 0x9f, 0, 0, 0xbf, 0xff, 0, 0]);
+    assert_eq!(image[24..32], [0xa0, 0x9f, 0, 0, 0xff, 0xff, 0, 0]);
     assert_eq!(image, &w4_expected_image(&before_cell, false)[..]);
     // The 13 field stores, ascending, 1/2/4/8 bytes each (363 bytes, the last ending at 416).
     assert_narrow_ascending_field_stores(&memory.writes, FP_AREA, true);
@@ -59619,9 +59619,9 @@ fn s7_32_w4_em_ts_are_nm_and_osfxsr_clear_is_refused_before_any_access() {
 
 #[test]
 fn s7_32_w4_fxrstor_with_reserved_mxcsr_bits_is_gp0_after_the_reads_and_changes_nothing() {
-    // DAZ (bit 6) is outside the target mask 0xFFBF (ISSUE-680), as are bits 31:16.
+    // Bits 31:16 are outside the target mask 0xFFFF.
     for code in [&[0x0f, 0xae, 0x08][..], &[0x48, 0x0f, 0xae, 0x08][..]] {
-        for mxcsr in [0x0000_1fc0u32, 0x0001_1f80, 0x8000_1f80, 0xffff_ffff] {
+        for mxcsr in [0x0001_1f80u32, 0x8000_1f80, 0xffff_ffff] {
             let cell = RefCell::new(dirty_fp_state());
             let before_cell = cell.borrow().clone();
             let (before, state, memory, result) = w4_run(
@@ -59646,10 +59646,10 @@ fn s7_32_w4_fxrstor_with_reserved_mxcsr_bits_is_gp0_after_the_reads_and_changes_
             CR4_FP,
             code,
             |s| s.gpr[0] = FP_AREA,
-            |m| write_image(m, FP_AREA, &image_with_mxcsr(0xffbf)),
+            |m| write_image(m, FP_AREA, &image_with_mxcsr(0xffff)),
         );
         assert_eq!(result.instructions_executed, 1);
-        assert_eq!(cell.borrow().sse.mxcsr, 0xffbf);
+        assert_eq!(cell.borrow().sse.mxcsr, 0xffff);
     }
 }
 

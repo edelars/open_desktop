@@ -1,0 +1,158 @@
+{
+  "schema_version": 1,
+  "scenario": "Fixed-duration real stock Windows Setup comparison through product od-runner windows-install run, unattended, fresh APFS clone bundles",
+  "host": {
+    "cpu": "Apple M3 Max",
+    "mem_gib": 36,
+    "os": "macOS 26.7.1 (25G241)",
+    "uid": 501,
+    "nice": -5
+  },
+  "cpu_environment": {
+    "OD_WINDOWS_2P_QUANTUM": "65536",
+    "OD_WINDOWS_2P_SPIN_US": "0",
+    "OD_TURBO_RETAIN_UPPER_WATCHES": "1",
+    "OD_TURBO_WATCH_TABLES_ALL_HIT": "1",
+    "OD_TURBO_POLL_SEGMENT": "4096"
+  },
+  "guest": {
+    "parallel_vcpus": 2,
+    "memory_mib": 4096,
+    "reset_restarts": 0,
+    "instruction_budget": 300000000000
+  },
+  "inputs": {
+    "iso": {
+      "path": "/Users/senya/projects/open_desktop/iso/Windows11_Client_x64_en-us_26300_9457.iso",
+      "size_bytes": 9047330816,
+      "sha256": "bd4307df32bc8af33b39ccecb1174aeb345386630f89a2b86c7a4e36b55ea650"
+    },
+    "firmware_sha256": "60ee3523bf0553bb32fe67b9222bbcd31b414c4f665a457d5cf4ba1fadd90108",
+    "media_sha256": "e1e0c561f2f4155c40dc518cd3ca03d89a270fb1a7e212846e330bb67552af84",
+    "payload_sha256": "24b1d7717c8c90960ad0a2523fb89f5a00e017547c3ef222db268613fb317943",
+    "nvram_sha256": "14fba44c0ffa0492d79d03c7eb153edf25d2f4be535311ec993cc41ae98b0f61",
+    "preparation": "Private APFS clones of verified S8-24 stock artifacts; product run consumes these fresh bundle paths."
+  },
+  "post_run_source_identities": {
+    "original_iso": {
+      "sha256": "bd4307df32bc8af33b39ccecb1174aeb345386630f89a2b86c7a4e36b55ea650",
+      "matches_prelaunch": true
+    },
+    "pristine_installer": {
+      "sha256": "e1e0c561f2f4155c40dc518cd3ca03d89a270fb1a7e212846e330bb67552af84",
+      "matches_prelaunch": true
+    },
+    "baseline_ro_media": {
+      "sha256": "e1e0c561f2f4155c40dc518cd3ca03d89a270fb1a7e212846e330bb67552af84",
+      "matches_prelaunch": true
+    }
+  },
+  "execution_order": [
+    "baseline",
+    "fast"
+  ],
+  "term_request_host_seconds": 560,
+  "runs": {
+    "baseline": {
+      "bundle": "work/stage8/setup-product-fast-storage-20261206/baseline.odvm",
+      "launch_manifest": "work/stage8/setup-product-fast-storage-20261206/baseline.launch.json",
+      "actual_child_argv": "work/stage8/setup-product-fast-storage-20261206/baseline.boot-firmware.argv.txt",
+      "launcher_wall_s": 560.177,
+      "phase_start_to_stop_host_s": 559.772088916,
+      "finish": {
+        "error": {
+          "code": "host_stop",
+          "message": "stopped by the host"
+        },
+        "event": "result",
+        "exit_code": 5,
+        "ok": false,
+        "outcome": "sigterm",
+        "phase": "failed",
+        "restarts": 0
+      },
+      "inner_stop_reason": "Shutdown",
+      "inner_host_stop": true,
+      "inner_nice": -5,
+      "inner_uid": 501,
+      "retired": 277743051969,
+      "virtual_ns": 478976000000,
+      "installer_access": "ro",
+      "installer_write_commands": 0,
+      "target_write_commands": 1902,
+      "target_sectors_written": 1405633,
+      "target_write_cache": null,
+      "final_setup_screen_percent": 10,
+      "panther": {
+        "collection_exit": 4,
+        "files_collected": 3,
+        "images_detached": true,
+        "applying_install_swm_index": null,
+        "last_applied_action_percent": null
+      },
+      "live_engine_priority_check": {
+        "source": "Live macOS /bin/ps -axo pid=,ppid=,uid=,nice=,comm=, filtered to the launcher and its child.",
+        "launcher_pid": 40457,
+        "boot_firmware_pid": 40458,
+        "boot_firmware_ppid": 40457,
+        "boot_firmware_uid": 501,
+        "boot_firmware_nice": -5,
+        "boot_firmware_command": "/Users/senya/projects/open_desktop/target/release/od-runner"
+      }
+    },
+    "fast": {
+      "bundle": "work/stage8/setup-product-fast-storage-20261206/fast.odvm",
+      "launch_manifest": "work/stage8/setup-product-fast-storage-20261206/fast.launch.json",
+      "actual_child_argv": "work/stage8/setup-product-fast-storage-20261206/fast.boot-firmware.argv.txt",
+      "launcher_wall_s": 560.164,
+      "phase_start_to_stop_host_s": 559.829391083,
+      "finish": {
+        "error": {
+          "code": "host_stop",
+          "message": "stopped by the host"
+        },
+        "event": "result",
+        "exit_code": 5,
+        "ok": false,
+        "outcome": "sigterm",
+        "phase": "failed",
+        "restarts": 0
+      },
+      "inner_stop_reason": "Shutdown",
+      "inner_host_stop": true,
+      "inner_nice": -5,
+      "inner_uid": 501,
+      "retired": 277434172050,
+      "virtual_ns": 285584000999,
+      "installer_access": "rw",
+      "installer_write_commands": 88,
+      "target_write_commands": 4261,
+      "target_sectors_written": 3225713,
+      "target_write_cache": {
+        "ordinal": 1,
+        "terminal_flush": "ok"
+      },
+      "final_setup_screen_percent": 11,
+      "panther": {
+        "collection_exit": 0,
+        "files_collected": 15,
+        "images_detached": true,
+        "applying_install_swm_index": 6,
+        "last_applied_action_percent": 2
+      },
+      "live_engine_priority_check": {
+        "source": "Live macOS /bin/ps -axo pid=,ppid=,uid=,nice=,comm=, filtered to the launcher and its child.",
+        "launcher_pid": 45567,
+        "boot_firmware_pid": 45568,
+        "boot_firmware_ppid": 45567,
+        "boot_firmware_uid": 501,
+        "boot_firmware_nice": -5,
+        "boot_firmware_command": "/Users/senya/projects/open_desktop/target/release/od-runner"
+      }
+    }
+  },
+  "runner_sha256": "d11464a9f24524e748c24801f5da81e4f54cf8bee14c4b198f6215b1ce5b2b7f",
+  "target_sector_write_count_ratio": 2.2948472325279785,
+  "limits": "Single pair, cutoff from product launch; final framebuffer only. Writes include all target I/O, not decompressed WIM bytes. Neither arm reached the first guest Reset.",
+  "build_command": "cargo build -p od-runner --bin od-runner --release --no-default-features --features s8-20-nvme-fixture --offline"
+}

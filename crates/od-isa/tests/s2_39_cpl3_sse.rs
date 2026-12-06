@@ -391,10 +391,36 @@ fn in_set(
     count: u64,
     change: impl FnOnce(&mut LongModeState),
 ) -> (Observed, GuestFpState, GuestFpState) {
+    in_set_with_memory(level, code, case, count, change, |_| {})
+}
+
+/// Runs `count` instructions after applying a focused fixture-only memory seed.
+fn in_set_with_memory(
+    level: Level,
+    code: &[u8],
+    case: &Case,
+    count: u64,
+    change: impl FnOnce(&mut LongModeState),
+    seed: impl FnOnce(&mut Ram),
+) -> (Observed, GuestFpState, GuestFpState) {
+    in_set_with_fp_memory(level, code, case, count, change, |_| {}, seed)
+}
+
+fn in_set_with_fp_memory(
+    level: Level,
+    code: &[u8],
+    case: &Case,
+    count: u64,
+    change: impl FnOnce(&mut LongModeState),
+    seed_x87: impl FnOnce(&mut X87State),
+    seed: impl FnOnce(&mut Ram),
+) -> (Observed, GuestFpState, GuestFpState) {
     let mut state = initial_state(case, level);
     change(&mut state);
     let mut ram = initial_memory(code, case);
+    seed(&mut ram);
     let cell = cell_for(case);
+    seed_x87(&mut cell.borrow_mut().x87);
     let before = cell.borrow().clone();
     let (exit, executed) = run_set(level, &mut state, &mut ram, &cell, count);
     assert!(
@@ -416,6 +442,167 @@ fn in_set(
         before,
         after,
     )
+}
+
+#[test]
+fn cpl3_fnstenv_saves_before_masking_then_leave_ret_completes() {
+    let code = [0xd9, 0x31, 0xc9, 0xc3]; // FNSTENV [RCX]; LEAVE; RET.
+    let return_rip = CODE + 0x80;
+    let old_rbp = 0x1122_3344_5566_7788_u64;
+    let (observed, before, after) = in_set_with_fp_memory(
+        Level::Cpl3,
+        &code,
+        &Case::new(true),
+        3,
+        |state| {
+            state.gpr[1] = DATA + 0x100;
+            state.gpr[5] = DATA + 0x300;
+        },
+        |x87| {
+            x87.control_word = 0x037b; // ZE unmasked.
+            x87.status_word = 0x8084; // ZE sticky, ES and B set.
+        },
+        |ram| {
+            ram.put(DATA + 0x300, &old_rbp.to_le_bytes());
+            ram.put(DATA + 0x308, &return_rip.to_le_bytes());
+        },
+    );
+
+    assert_eq!(observed.result, Result_::Retired);
+    assert_eq!(observed.executed, 3);
+    assert_eq!(observed.rip, return_rip);
+    assert_eq!(observed.gpr[5], old_rbp);
+    assert_eq!(observed.gpr[4], DATA + 0x310);
+    let image = &observed.data[0x100..0x11c];
+    assert_eq!(u16::from_le_bytes([image[0], image[1]]), 0x037b);
+    assert_eq!(u16::from_le_bytes([image[4], image[5]]), 0x8084);
+    assert_eq!(after.x87.control_word, 0x037f);
+    assert_eq!(after.x87.status_word, 0x0004);
+    assert_eq!(after.x87.registers, before.x87.registers);
+    assert_eq!(after.x87.tag_word, before.x87.tag_word);
+    assert_eq!(
+        after.x87.instruction_pointer,
+        before.x87.instruction_pointer
+    );
+    assert_eq!(after.x87.data_pointer, before.x87.data_pointer);
+}
+
+#[test]
+fn cpl3_fnclex_fldenv_recomputes_pending_summary_for_followup_fwait() {
+    let code = [0xdb, 0xe2, 0xd9, 0x21, 0x9b]; // FNCLEX; FLDENV [RCX]; FWAIT.
+    let (observed, _before, after) = in_set_with_fp_memory(
+        Level::Cpl3,
+        &code,
+        &Case::new(true),
+        3,
+        |state| state.gpr[1] = DATA + 0x100,
+        |x87| {
+            x87.control_word = 0x037b;
+            x87.status_word = 0x8084;
+        },
+        |ram| {
+            let mut image = [0_u8; 28];
+            image[0..2].copy_from_slice(&0x037b_u16.to_le_bytes());
+            image[4..6].copy_from_slice(&0x0004_u16.to_le_bytes());
+            image[8..10].copy_from_slice(&0x1be4_u16.to_le_bytes());
+            image[12..16].copy_from_slice(&0x1234_5678_u32.to_le_bytes());
+            image[18..20].copy_from_slice(&0x0123_u16.to_le_bytes());
+            image[20..24].copy_from_slice(&0x8765_4321_u32.to_le_bytes());
+            ram.put(DATA + 0x100, &image);
+        },
+    );
+
+    assert_eq!(observed.result, fault(16));
+    assert_eq!(observed.executed, 2);
+    assert_eq!(observed.rip, CODE + 4);
+    assert_eq!(after.x87.control_word, 0x037b);
+    assert_eq!(after.x87.status_word, 0x8084);
+    assert_eq!(after.x87.instruction_pointer, 0x1234_5678);
+    assert_eq!(after.x87.data_pointer, 0x8765_4321);
+}
+
+#[test]
+fn cpl3_fldenv_clears_stale_es_busy_when_restored_flags_are_masked() {
+    let code = [0xd9, 0x21]; // FLDENV [RCX].
+    let (observed, _before, after) = in_set_with_fp_memory(
+        Level::Cpl3,
+        &code,
+        &Case::new(true),
+        1,
+        |state| state.gpr[1] = DATA + 0x100,
+        |_| {},
+        |ram| {
+            let mut image = [0_u8; 28];
+            image[0..2].copy_from_slice(&0xffff_u16.to_le_bytes());
+            image[4..6].copy_from_slice(&0x8084_u16.to_le_bytes());
+            image[8..10].copy_from_slice(&0x1be4_u16.to_le_bytes());
+            ram.put(DATA + 0x100, &image);
+        },
+    );
+
+    assert_eq!(observed.result, Result_::Retired);
+    assert_eq!(after.x87.control_word, 0x1f7f);
+    assert_eq!(after.x87.status_word, 0x0004);
+}
+
+#[test]
+fn cpl3_fnstenv_fault_does_not_mask_or_change_x87_state() {
+    let code = [0xd9, 0x31]; // FNSTENV [RCX].
+    let (observed, before, after) = in_set_with_fp_memory(
+        Level::Cpl3,
+        &code,
+        &Case::new(true),
+        1,
+        |state| state.gpr[1] = SUPERVISOR_PAGE,
+        |x87| {
+            x87.control_word = 0x037b;
+            x87.status_word = 0x8084;
+        },
+        |_| {},
+    );
+
+    assert!(matches!(observed.result, Result_::Fault(fault) if fault.vector == 14));
+    assert_eq!(after.x87, before.x87);
+}
+
+#[test]
+fn cpl3_fldenv_pending_exception_precedes_memory_fault() {
+    let code = [0xd9, 0x21]; // FLDENV [RCX].
+    let (observed, before, after) = in_set_with_fp_memory(
+        Level::Cpl3,
+        &code,
+        &Case::new(true),
+        1,
+        |state| state.gpr[1] = SUPERVISOR_PAGE,
+        |x87| {
+            x87.control_word = 0x037b;
+            x87.status_word = 0x8084;
+        },
+        |_| {},
+    );
+
+    assert_eq!(observed.result, fault(16));
+    assert_eq!(after.x87.status_word, 0x8084);
+    assert_eq!(after.x87, before.x87);
+}
+
+#[test]
+fn cpl3_fldenv_partial_read_fault_leaves_fp_state_uncommitted() {
+    let code = [0xd9, 0x21]; // FLDENV [RCX].
+    let (observed, before, after) = in_set_with_fp_memory(
+        Level::Cpl3,
+        &code,
+        &Case::new(true),
+        1,
+        |state| state.gpr[1] = SUPERVISOR_PAGE - 8,
+        |_| {},
+        |_| {},
+    );
+
+    assert!(matches!(observed.result, Result_::Fault(fault) if fault.vector == 14));
+    assert_eq!(observed.executed, 0);
+    assert_eq!(observed.rip, CODE);
+    assert_eq!(after.x87, before.x87);
 }
 
 fn fault(vector: u8) -> Result_ {
@@ -900,10 +1087,12 @@ fn byte_form(prefix: Option<u8>, map: u8, opcode: u8) -> bool {
 }
 
 fn word_form(prefix: Option<u8>, map: u8, opcode: u8) -> bool {
-    prefix == Some(0x66)
+    (prefix == Some(0x66)
         && ((map == 0 && opcode == 0xc4)
             || (map == 1 && matches!(opcode, 0x22 | 0x32))
-            || (map == 2 && opcode == 0x15))
+            || (map == 2 && opcode == 0x15)))
+        // Default-prefix `0F C4 /r ib` is the MMX PINSRW form; its memory source remains m16.
+        || (prefix.is_none() && map == 0 && opcode == 0xc4)
 }
 
 /// Forms with an eight-byte memory operand (the rest of the retirements are of at most four bytes): none may retire
@@ -1213,8 +1402,10 @@ fn an_unmasked_exception_at_cpl3_is_xm_or_ud_by_cr4_osxmmexcpt_and_keeps_the_des
 fn ldmxcsr_and_stmxcsr_work_at_cpl3_with_the_target_mask() {
     let ldmxcsr = [0x0f, 0xae, 0x50, 0x10];
     let stmxcsr = [0x0f, 0xae, 0x18];
-    // Every valid value of TARGET_FXSAVE_MXCSR_MASK = 0xffbf (S7-31i; bits 31:16 and DAZ, bit 6, are reserved).
-    for value in [0x1f80u32, 0x1fa0, 0x0000, 0x003f, 0x9fbf, 0xffbf] {
+    // The target mask includes DAZ (bit 6) and reserves bits 31:16.
+    for value in [
+        0x1f80u32, 0x1fa0, 0x0000, 0x003f, 0x9fbf, 0x9fc0, 0xffbf, 0xffff,
+    ] {
         let mut case = Case::new(true);
         case.tail[..4].copy_from_slice(&value.to_le_bytes());
         let (cpl0, _, _) = in_set(Level::Cpl0, &ldmxcsr, &case, 1, |_| {});
@@ -1228,19 +1419,8 @@ fn ldmxcsr_and_stmxcsr_work_at_cpl3_with_the_target_mask() {
         );
         assert_eq!(cpl3.rflags, RFLAGS_BASE, "{value:#x}");
     }
-    // A reserved bit (31:16, or DAZ, bit 6: ISSUE-680, the oracle accepts it) is #GP(0) and the value is not loaded.
-    for value in [
-        1u32 << 16,
-        1 << 31,
-        0xffff_ffff,
-        0x0001_1f80,
-        0x0040,
-        0x1f40,
-        0x1fc0,
-        0xffff,
-        0x9fe0,
-        0x007f,
-    ] {
+    // Bits 31:16 are reserved and raise #GP(0) without loading the value.
+    for value in [1u32 << 16, 1 << 31, 0xffff_ffff, 0x0001_1f80] {
         let mut case = Case::new(true);
         case.tail[..4].copy_from_slice(&value.to_le_bytes());
         let (cpl3, before, after) = in_set(Level::Cpl3, &ldmxcsr, &case, 1, |_| {});
@@ -1263,6 +1443,66 @@ fn ldmxcsr_and_stmxcsr_work_at_cpl3_with_the_target_mask() {
     assert_eq!(cpl3.result, fault(19));
     assert_eq!(cpl3.executed, 1);
     assert_eq!(after.sse.mxcsr, (MXCSR_MASKED & !(1 << 9)) | 1 << 2);
+}
+
+#[test]
+fn cpl3_warp_daz_multiply_preserves_signed_zero_without_denormal_flag() {
+    let code = [
+        0x0f, 0xae, 0x50, 0x10, // LDMXCSR [RAX+0x10]
+        0xf3, 0x0f, 0x59, 0xca, // MULSS XMM1,XMM2
+        0x0f, 0xae, 0x18, // STMXCSR [RAX]
+    ];
+    let mut case = Case::new(true);
+    case.tail[..4].copy_from_slice(&0x9fc0u32.to_le_bytes());
+    case.xmm[1][..4].copy_from_slice(&0x8000_0001u32.to_le_bytes());
+    case.xmm[2][..4].copy_from_slice(&0x3f80_0000u32.to_le_bytes());
+    let (observed, _before, after) = in_set(Level::Cpl3, &code, &case, 3, |_| {});
+
+    assert_eq!(observed.result, Result_::Retired);
+    assert_eq!(observed.rip, CODE + code.len() as u64);
+    assert_eq!(after.sse.mxcsr, 0x9fc0);
+    assert_eq!(after.sse.xmm[1][..4], 0x8000_0000u32.to_le_bytes());
+    assert_eq!(after.sse.xmm[1][4..], case.xmm[1][4..]);
+    assert_eq!(observed.data[..4], 0x9fc0u32.to_le_bytes());
+}
+
+#[test]
+fn rex_b_ldmxcsr_and_following_fiber_tail_execute_at_cpl3() {
+    let code = [
+        0x41, 0x0f, 0xae, 0x50, 0x34, // LDMXCSR [R8+0x34]
+        0x41, 0xd9, 0xa8, 0x00, 0x01, 0x00, 0x00, // FLDCW [R8+0x100]
+        0x49, 0x8b, 0xa0, 0x98, 0x00, 0x00, 0x00, // MOV RSP,[R8+0x98]
+        0xc3, // RET
+    ];
+    let mut case = Case::new(true);
+    case.mxcsr = MXCSR_MASKED ^ 0x20;
+    let new_mxcsr = 0x1fa0u32;
+    let old_x87_control = 0x077fu16;
+    let return_stack = DATA + 0x200;
+    let return_rip = CODE + code.len() as u64;
+    let (observed, before, after) = in_set_with_memory(
+        Level::Cpl3,
+        &code,
+        &case,
+        4,
+        |state| state.gpr[8] = DATA,
+        |ram| {
+            ram.put(DATA + 0x34, &new_mxcsr.to_le_bytes());
+            ram.put(DATA + 0x100, &old_x87_control.to_le_bytes());
+            ram.put(DATA + 0x98, &return_stack.to_le_bytes());
+            ram.put(return_stack, &return_rip.to_le_bytes());
+        },
+    );
+    assert_eq!(observed.result, Result_::Retired);
+    assert_eq!(observed.executed, 4);
+    assert_eq!(observed.rip, return_rip);
+    assert_eq!(observed.gpr[4], return_stack + 8);
+    assert_eq!(observed.gpr[8], DATA);
+    assert_eq!(observed.rflags, case.rflags);
+    assert_eq!(after.sse.mxcsr, new_mxcsr);
+    assert_eq!(after.sse.xmm, before.sse.xmm);
+    assert_eq!(after.x87.control_word, old_x87_control);
+    assert_eq!(after.x87.status_word, before.x87.status_word);
 }
 
 #[test]
@@ -1813,12 +2053,12 @@ fn s7_32_w4_fxsave_and_fxrstor_run_at_cpl3_like_the_cpl0_set() {
             "long64 {long64}: the same image"
         );
         assert_eq!(cpl3.after, cpl3.before, "FXSAVE changes no FP state");
-        // Literal fields of the image: MXCSR, MXCSR_MASK 0xFFBF and, in the 32-bit layout, FCS 0x2B / FDS 0x53
+        // Literal fields of the image: MXCSR, MXCSR_MASK 0xFFFF and, in the 32-bit layout, FCS 0x2B / FDS 0x53
         // of the cell (`cell_for`); bytes 14..16 and 22..24 keep what the memory held.
         let image = &cpl3.ram.bytes[DATA as usize..DATA as usize + 512];
         let previous =
             &initial_memory(save, &Case::new(true)).bytes[DATA as usize..DATA as usize + 512];
-        assert_eq!(image[24..32], [0x80, 0x1f, 0, 0, 0xbf, 0xff, 0, 0]);
+        assert_eq!(image[24..32], [0x80, 0x1f, 0, 0, 0xff, 0xff, 0, 0]);
         if !long64 {
             assert_eq!(image[12..14], [0x2b, 0x00]);
             assert_eq!(image[20..22], [0x53, 0x00]);
@@ -1887,7 +2127,7 @@ fn s7_32_w4_fxsave_and_fxrstor_run_at_cpl3_like_the_cpl0_set() {
         state.gs_base = 0x100;
     });
     assert_eq!(cpl3.result, Result_::Retired);
-    assert_eq!(cpl3.data[28..32], [0xbf, 0xff, 0, 0]);
+    assert_eq!(cpl3.data[28..32], [0xff, 0xff, 0, 0]);
 }
 
 #[test]

@@ -22643,14 +22643,20 @@ fn step_paged_probe_mode<P: crate::PortIo>(
             state.gpr[Register::Rbp as usize] = value;
             state.rip = next_rip;
         }
-        // S7-04: admit only the observed bare near RET `C3` form. Read the
-        // qword target first, validate it, then commit RSP and RIP together.
+        // Admit near RET `C3` and its exact REP alias. Read the qword target first,
+        // validate it, then commit RSP and RIP together.
         Operation::Return { stack_adjust: 0 }
             if base_profile
-                && instruction.length == 1
+                && (instruction.length == 1 || instruction.length == 2)
                 && instruction.opcode.map == OpcodeMap::Primary
                 && instruction.opcode.byte == 0xc3
-                && instruction.prefixes == Prefixes::default()
+                && (instruction.prefixes == Prefixes::default()
+                    || (instruction.length == 2
+                        && instruction.prefixes
+                            == (Prefixes {
+                                group1: Some(0xf3),
+                                ..Prefixes::default()
+                            })))
                 && instruction.operand_size == OperandSize::Qword =>
         {
             let old_rsp = state.gpr[Register::Rsp as usize];
@@ -31408,6 +31414,21 @@ fn is_addr32_direct_call(instruction: &long_decode::Instruction) -> bool {
         })
 }
 
+/// The single-byte REX prefixes on `E9 rel32` do not change its Qword near-branch semantics.
+/// The exact tuple and six-byte length exclude legacy and repeated prefix spellings.
+fn is_neutral_rex_direct_jump(instruction: &long_decode::Instruction) -> bool {
+    instruction.opcode.map == OpcodeMap::Primary
+        && instruction.opcode.byte == 0xe9
+        && instruction.length == 6
+        && instruction.operand_size == OperandSize::Qword
+        && matches!(instruction.prefixes.rex, Some(0x40..=0x4f))
+        && instruction.prefixes
+            == (Prefixes {
+                rex: instruction.prefixes.rex,
+                ..Prefixes::default()
+            })
+}
+
 /// What an `IRETQ` to CPL3 left in the cell of a set run (S4-38L9H boundary, S4-39b commit).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum UserEntryOutcome {
@@ -32099,10 +32120,19 @@ enum FastOp {
 /// prefix, an FS/GS segment prefix, an operation outside groups G1-G6, an operand form the fast
 /// path has no arm for (`Shift` with memory, `Extend` of an immediate, shapes the decoder does not
 /// produce), a control transfer outside the form of `executable` (ADR-0017, 2.2: opcode map and
-/// byte, default prefixes). Reads `instruction` only.
+/// byte, default prefixes, with the exact REP RET alias). Reads `instruction` only.
 #[inline(always)]
 pub fn fast_handler(instruction: &crate::long_decode::Instruction) -> Option<FastHandler> {
-    if instruction.prefixes.group1.is_some()
+    let rep_ret = instruction.prefixes.group1.is_some()
+        && instruction.opcode.map == OpcodeMap::Primary
+        && instruction.opcode.byte == 0xc3
+        && instruction.length == 2
+        && instruction.prefixes
+            == (Prefixes {
+                group1: Some(0xf3),
+                ..Prefixes::default()
+            });
+    if (instruction.prefixes.group1.is_some() && !rep_ret)
         || matches!(instruction.prefixes.segment, Some(0x64 | 0x65))
     {
         return None;
@@ -32264,7 +32294,8 @@ pub fn fast_handler(instruction: &crate::long_decode::Instruction) -> Option<Fas
             }
         }
         Operation::Jump { displacement }
-            if default_prefixes && instruction.opcode.map == OpcodeMap::Primary =>
+            if (default_prefixes || is_neutral_rex_direct_jump(instruction))
+                && instruction.opcode.map == OpcodeMap::Primary =>
         {
             FastOp::Jump { displacement }
         }
@@ -32276,7 +32307,7 @@ pub fn fast_handler(instruction: &crate::long_decode::Instruction) -> Option<Fas
             FastOp::Call { displacement }
         }
         Operation::Return { stack_adjust }
-            if default_prefixes
+            if (default_prefixes || rep_ret)
                 && instruction.opcode.map == OpcodeMap::Primary
                 && matches!(instruction.opcode.byte, 0xc3 | 0xc2) =>
         {
@@ -40008,6 +40039,9 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                                 | Operation::Ssse3Int { .. }
                                 | Operation::MmxSsse3 { .. }
                                 | Operation::MmxInt { .. }
+                                | Operation::MmxSse2Int { .. }
+                                | Operation::MmxPinsrw { .. }
+                                | Operation::MmxPmovmskb { .. }
                                 | Operation::MmxShiftImmediate { .. }
                                 | Operation::MmxMovd { .. }
                                 | Operation::MmxMovq { .. }
@@ -49974,6 +50008,9 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         // S2-39: the integer MMX forms of two operands, the shifts by an immediate and MOVD/MOVQ likewise.
         Operation::MmxSsse3 { .. }
         | Operation::MmxInt { .. }
+        | Operation::MmxSse2Int { .. }
+        | Operation::MmxPinsrw { .. }
+        | Operation::MmxPmovmskb { .. }
         | Operation::MmxShiftImmediate { .. }
         | Operation::MmxMovd { .. }
         | Operation::MmxMovq { .. }
@@ -50183,7 +50220,8 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         }
         Operation::Jump { .. } => {
             instruction.opcode.map == OpcodeMap::Primary
-                && instruction.prefixes == Prefixes::default()
+                && (instruction.prefixes == Prefixes::default()
+                    || is_neutral_rex_direct_jump(&instruction))
         }
         // BSF/BSR. S4-38L4g: the decoder also yields BSF for `F3 0F BC` (REP ignored, no
         // BMI1 in the profile); that REP form executes only inside the CPL0 profile set.
@@ -50344,6 +50382,13 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                                 operand_override: true,
                                 ..Prefixes::default()
                             }))
+                    || (instruction.opcode.byte == 0xc3
+                        && instruction.length == 2
+                        && instruction.prefixes
+                            == (Prefixes {
+                                group1: Some(0xf3),
+                                ..Prefixes::default()
+                            }))
                     // `67 E8 cd`: ADR-0023 decision 1 (slice C2a): a `Neutral` form runs alike at every CPL
                     // of the set. 67h does not change CALL rel32 in 64-bit mode: the address size acts only
                     // on memory operands and the implicit rCX/rSI/rDI, the stack size is the mode's (SDM
@@ -50359,7 +50404,10 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
                 } => {
                     instruction.prefixes.segment.is_none()
                         && !instruction.prefixes.address_override
-                        && instruction.prefixes.rex.is_none_or(|rex| rex == 0x41)
+                        && instruction
+                            .prefixes
+                            .rex
+                            .is_none_or(|rex| matches!(rex, 0x41 | 0x48 | 0x49))
                 }
                 Operation::IndirectCall {
                     operand: Operand::Memory(memory),
@@ -51010,6 +51058,9 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
     if matches!(
         instruction.operation,
         Operation::MmxInt { .. }
+            | Operation::MmxSse2Int { .. }
+            | Operation::MmxPinsrw { .. }
+            | Operation::MmxPmovmskb { .. }
             | Operation::MmxShiftImmediate { .. }
             | Operation::MmxMovd { .. }
             | Operation::MmxMovq { .. }
@@ -62809,6 +62860,9 @@ fn step_configured_with_profile_mode<const NO_PROFILES: bool>(
         | Operation::Ssse3Int { .. }
         | Operation::MmxSsse3 { .. }
         | Operation::MmxInt { .. }
+        | Operation::MmxSse2Int { .. }
+        | Operation::MmxPinsrw { .. }
+        | Operation::MmxPmovmskb { .. }
         | Operation::MmxShiftImmediate { .. }
         | Operation::MmxMovd { .. }
         | Operation::MmxMovq { .. }
@@ -66392,11 +66446,30 @@ fn x87_save_image(x87: &X87State, with_registers: bool) -> [u8; 108] {
 /// image tag is empty stays empty, every other register is tagged from its contents (for FLDENV the
 /// contents already in the register); FRSTOR stores the registers in ST order from the loaded TOP.
 fn x87_restore_image(x87: &mut X87State, image: &[u8; 108], with_registers: bool) -> bool {
-    let control_word = u16::from_le_bytes([image[0], image[1]]);
-    let status_word = u16::from_le_bytes([image[4], image[5]]);
-    if !X87_ALL_MASKED_CONTROL_WORDS.contains(&control_word) || status_word & 0x8080 != 0 {
+    if !x87_environment_image_admitted(image) {
         return false;
     }
+    x87_load_image(x87, image, with_registers);
+    true
+}
+
+/// FP-member FLDENV restores the 28-byte environment and recomputes ES/B from the loaded sticky
+/// flags and masks. The bounded bare path and FRSTOR continue to use the strict policy above.
+fn x87_restore_fp_environment(x87: &mut X87State, image: &[u8; 108]) {
+    x87_load_image(x87, image, false);
+    x87.control_word = crate::x87_exec::normalize_control_word(x87.control_word);
+    crate::x87_exec::recompute_exception_summary(x87);
+}
+
+fn x87_environment_image_admitted(image: &[u8; 108]) -> bool {
+    let control_word = u16::from_le_bytes([image[0], image[1]]);
+    let status_word = u16::from_le_bytes([image[4], image[5]]);
+    X87_ALL_MASKED_CONTROL_WORDS.contains(&control_word) && status_word & 0x8080 == 0
+}
+
+fn x87_load_image(x87: &mut X87State, image: &[u8; 108], with_registers: bool) {
+    let control_word = u16::from_le_bytes([image[0], image[1]]);
+    let status_word = u16::from_le_bytes([image[4], image[5]]);
     let tag_word = u16::from_le_bytes([image[8], image[9]]);
     x87.control_word = control_word;
     x87.status_word = status_word;
@@ -66427,7 +66500,6 @@ fn x87_restore_image(x87: &mut X87State, image: &[u8; 108], with_registers: bool
         };
         x87.set_tag(physical as u8, tag);
     }
-    true
 }
 
 /// The complete architectural effect of one bounded S2-32 instruction: register payloads, tags
@@ -71124,6 +71196,112 @@ fn step_mmx_int(
     Ok(StepOutcome::Advanced)
 }
 
+/// The MMX forms of PMINUB, PMAXUB and PAVGB share the SSE2 byte-lane definitions, but operate on the
+/// low 64-bit MMX aliases in the x87 data-register file.
+fn step_mmx_sse2_int(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    (kind, destination, source): (Sse2IntKind, u8, Sse3Source),
+    opcode: u8,
+    next_rip: u64,
+) -> Result<StepOutcome, MemoryError> {
+    if let Some(outcome) = mmx_entry_fault(state, opcode) {
+        return Ok(outcome);
+    }
+    let raw = match mmx_source_qword(state, memory, context, source, next_rip, 8) {
+        Ok(raw) => raw,
+        Err(outcome) => return outcome,
+    };
+    let x87 = state.x87.as_mut().expect("MMX state was prevalidated");
+    let current = x87
+        .mmx_register(destination)
+        .expect("the decoder gives MM0..MM7");
+    let mut lhs = [0; 16];
+    let mut rhs = [0; 16];
+    lhs[..8].copy_from_slice(&current);
+    rhs[..8].copy_from_slice(&raw);
+    let result = sse2_int::apply(kind, lhs, rhs, 0);
+    x87.enter_mmx_state();
+    x87.write_mmx_register(destination, result[..8].try_into().unwrap());
+    state.rip = next_rip;
+    Ok(StepOutcome::Advanced)
+}
+
+/// `PINSRW mm, r32/m16, imm8`: read the source before entering MMX state, then replace one of MMd's
+/// four words. A memory operand is a two-byte access and faults leave the x87 image and RIP unchanged.
+fn step_mmx_pinsrw(
+    state: &mut LongModeState,
+    memory: &mut impl GuestMemory,
+    context: AccessContext,
+    (destination, source, immediate): (u8, Operand, u8),
+    opcode: u8,
+    next_rip: u64,
+) -> Result<StepOutcome, MemoryError> {
+    if let Some(outcome) = mmx_entry_fault(state, opcode) {
+        return Ok(outcome);
+    }
+    let raw = match source {
+        Operand::Register(register) => (state.read(register) as u16).to_le_bytes(),
+        Operand::Memory(operand) => {
+            let address = match operand.access_range_address_48(state, next_rip, 2) {
+                Ok(address) => address,
+                Err(error) => return report_memory_error(error),
+            };
+            if let Some(fault) = alignment_check_fault(state, context, address, 2) {
+                return Ok(StepOutcome::Fault(fault));
+            }
+            let mut raw = [0; 2];
+            if let Err(error) = memory.read(address, context, &mut raw) {
+                return report_memory_error(error);
+            }
+            raw
+        }
+        Operand::Immediate(_) => unreachable!("PINSRW source is a register or memory operand"),
+    };
+    let x87 = state.x87.as_mut().expect("MMX state was prevalidated");
+    let mut result = x87
+        .mmx_register(destination)
+        .expect("the decoder gives MM0..MM7");
+    let lane = usize::from(immediate & 3);
+    result[lane * 2..lane * 2 + 2].copy_from_slice(&raw);
+    x87.enter_mmx_state();
+    x87.write_mmx_register(destination, result);
+    state.rip = next_rip;
+    Ok(StepOutcome::Advanced)
+}
+
+/// `PMOVMSKB r32, mm`: copy each source byte's high bit to the corresponding low GPR bit, zero-extending
+/// the result to 64 bits. It enters MMX mode but does not rewrite any x87 data-register payload.
+fn step_mmx_pmovmskb(
+    state: &mut LongModeState,
+    (destination, source): (u8, u8),
+    opcode: u8,
+    next_rip: u64,
+) -> StepOutcome {
+    if let Some(outcome) = mmx_entry_fault(state, opcode) {
+        return outcome;
+    }
+    let value = state
+        .x87
+        .as_ref()
+        .expect("MMX state was prevalidated")
+        .mmx_register(source)
+        .expect("the decoder gives MM0..MM7");
+    let mask = value.iter().enumerate().fold(0u32, |mask, (lane, byte)| {
+        mask | (u32::from(byte >> 7) << lane)
+    });
+    state
+        .x87
+        .as_mut()
+        .expect("MMX state was prevalidated")
+        .enter_mmx_state();
+    let register = Register::from_encoding(destination).expect("decoder gives a GPR encoding");
+    state.gpr[register as usize] = u64::from(mask);
+    state.rip = next_rip;
+    StepOutcome::Advanced
+}
+
 /// S2-39 (MMX): PSRLW/PSRAW/PSLLW/PSRLD/PSRAD/PSLLD/PSRLQ/PSLLQ with an imm8 count.
 fn step_mmx_shift_immediate(
     state: &mut LongModeState,
@@ -71309,6 +71487,39 @@ fn step_mmx_operation(
             opcode,
             next_rip,
         ),
+        Operation::MmxSse2Int {
+            kind,
+            destination,
+            source,
+        } => step_mmx_sse2_int(
+            state,
+            memory,
+            context,
+            (kind, destination, source),
+            opcode,
+            next_rip,
+        ),
+        Operation::MmxPinsrw {
+            destination,
+            source,
+            immediate,
+        } => step_mmx_pinsrw(
+            state,
+            memory,
+            context,
+            (destination, source, immediate),
+            opcode,
+            next_rip,
+        ),
+        Operation::MmxPmovmskb {
+            destination,
+            source,
+        } => Ok(step_mmx_pmovmskb(
+            state,
+            (destination, source),
+            opcode,
+            next_rip,
+        )),
         Operation::MmxShiftImmediate {
             kind,
             destination,
@@ -71460,6 +71671,9 @@ fn step_cpl0_mmx(
     if !matches!(
         instruction.operation,
         Operation::MmxInt { .. }
+            | Operation::MmxSse2Int { .. }
+            | Operation::MmxPinsrw { .. }
+            | Operation::MmxPmovmskb { .. }
             | Operation::MmxShiftImmediate { .. }
             | Operation::MmxMovd { .. }
             | Operation::MmxMovq { .. }
@@ -74505,13 +74719,19 @@ fn step_cpl0_fp(
             // read; #GP(0) if a reserved MXCSR bit (outside `TARGET_FXSAVE_MXCSR_MASK`) is set.
             // No flag, no register but RIP changes; the new value is committed with the RIP.
             // S7-32 W3: a segment override is carried by the operand (`source.segment`), which
-            // `access_range_address_48` applies; every other prefix stays refused.
+            // `access_range_address_48` applies. A directly adjacent non-W REX is allowed for
+            // memory-address extension; other legacy prefixes and REX.W stay refused.
+            let prefixes_without_segment = Prefixes {
+                segment: None,
+                ..instruction.prefixes
+            };
+            let allowed_prefixes = prefixes_without_segment == Prefixes::default()
+                || (prefixes_without_segment.group1.is_none()
+                    && !prefixes_without_segment.operand_override
+                    && prefixes_without_segment.rex.is_some_and(|rex| rex & 8 == 0));
             if instruction.opcode.map != OpcodeMap::Escape0f
                 || instruction.opcode.byte != 0xae
-                || (Prefixes {
-                    segment: None,
-                    ..instruction.prefixes
-                }) != Prefixes::default()
+                || !allowed_prefixes
                 || !operand_carries_segment(instruction.prefixes.segment, source.segment)
                 || source.size != OperandSize::Dword
                 // 64-bit addressing, or the 32-bit addressing of a compatibility-mode operand.
@@ -74916,23 +75136,27 @@ fn step_x87_image_part(
     let mut next = x87.clone();
     match kind {
         X87ImageKind::Fnstenv => {
-            if !x87_environment_admitted(&x87) {
-                return unsupported;
-            }
             let image = x87_save_image(&x87, false);
             if let Err(error) = write_in_pieces(memory, context, address, &image[..length]) {
                 return report_memory_error(error);
             }
             next.control_word |= 0x003f;
+            crate::x87_exec::recompute_exception_summary(&mut next);
         }
         X87ImageKind::Fldenv | X87ImageKind::Frstor => {
             let mut image = [0_u8; 108];
             if let Err(error) = read_in_pieces(memory, context, address, &mut image[..length]) {
                 return report_memory_error(error);
             }
-            // The instruction replaces the whole environment: only the loaded image must be admitted
-            // (`x87_restore_image`), not the current control word (a pending exception was `#MF` above).
-            if !x87_restore_image(&mut next, &image, kind == X87ImageKind::Frstor) {
+            // FLDENV accepts any defined control-word mask combination in the shared FP profile;
+            // FRSTOR retains the bounded legacy admission contract.
+            let restored = if kind == X87ImageKind::Fldenv {
+                x87_restore_fp_environment(&mut next, &image);
+                true
+            } else {
+                x87_restore_image(&mut next, &image, true)
+            };
+            if !restored {
                 return unsupported;
             }
         }
@@ -184848,7 +185072,7 @@ mod fxsave_rip_tests {
         image[16..20].copy_from_slice(&(x87.data_pointer as u32).to_le_bytes());
         image[20..22].copy_from_slice(&x87.data_selector.unwrap().to_le_bytes());
         image[24..28].copy_from_slice(&sse.mxcsr.to_le_bytes());
-        image[28..32].copy_from_slice(&0x0000_ffbfu32.to_le_bytes());
+        image[28..32].copy_from_slice(&0x0000_ffffu32.to_le_bytes());
         for logical in 0..8 {
             let physical = (usize::from(x87.top()) + logical) & 7;
             image[32 + 16 * logical..42 + 16 * logical].copy_from_slice(&x87.registers[physical]);
@@ -184876,7 +185100,7 @@ mod fxsave_rip_tests {
         image[8..16].copy_from_slice(&x87.instruction_pointer.to_le_bytes());
         image[16..24].copy_from_slice(&x87.data_pointer.to_le_bytes());
         image[24..28].copy_from_slice(&sse.mxcsr.to_le_bytes());
-        image[28..32].copy_from_slice(&0x0000_ffbfu32.to_le_bytes());
+        image[28..32].copy_from_slice(&0x0000_ffffu32.to_le_bytes());
         for logical in 0..8 {
             let physical = (usize::from(x87.top()) + logical) & 7;
             image[32 + 16 * logical..42 + 16 * logical].copy_from_slice(&x87.registers[physical]);
@@ -185340,7 +185564,7 @@ mod fxsave_rip_tests {
         assert_eq!(&image[0..5], &[0x5a, 0xa5, 0x05, 0x00, 0b0111_0111]);
         assert_eq!(&image[6..14], &[0xff, 0x07, 0xef, 0xcd, 0xab, 0x89, 0, 0]);
         assert_eq!(&image[16..22], &[0x10, 0x32, 0x54, 0x76, 0x53, 0]);
-        assert_eq!(&image[24..32], &[0x34, 0x12, 0xa5, 0xa5, 0xbf, 0xff, 0, 0]);
+        assert_eq!(&image[24..32], &[0x34, 0x12, 0xa5, 0xa5, 0xff, 0xff, 0, 0]);
         assert_eq!(&image[464..], &[0xa5; 48]);
     }
 
@@ -185884,8 +186108,8 @@ mod fxsave_rip_tests {
         }
 
         let mut invalid = image;
-        // Bits 31:16 and DAZ (bit 6) are outside the target mask 0xffbf (S7-31i; ADR-0014 superseded, ISSUE-680).
-        for unsupported_mxcsr_bits in [0x0001_0000u32, 0x8000_0000, 0x0000_0040] {
+        // Bits 31:16 are outside the target mask.
+        for unsupported_mxcsr_bits in [0x0001_0000u32, 0x8000_0000] {
             invalid[24..28].copy_from_slice(&(0x0000_1f80 | unsupported_mxcsr_bits).to_le_bytes());
             let mut state = fixture_state(2, 0x2b, 0x53);
             state.gpr[Register::Rbx as usize] = area - 0x40;
@@ -185913,8 +186137,28 @@ mod fxsave_rip_tests {
             assert_eq!(state, before);
         }
 
-        // (A DAZ image, `0x1fc0`, is the `0x0000_0040` case of the loop above: the i5-3210M restores it, the model
-        // refuses it by the mask 0xffbf, ISSUE-680.)
+        // DAZ is valid in the target mask and restores through the same FXRSTOR64 path.
+        let mut daz_image = image;
+        daz_image[24..28].copy_from_slice(&0x0000_9fc0u32.to_le_bytes());
+        let mut daz_state = fixture_state(4, 0x2b, 0x53);
+        daz_state.gpr[Register::Rbx as usize] = area - 0x40;
+        let mut daz_memory = RestoreMemory::literal(daz_image, area, None);
+        let daz_result = run(
+            &mut daz_state,
+            &mut daz_memory,
+            RunConfig {
+                instruction_budget: 1,
+                stop_rip: Some(RIP + 5),
+                context: AccessContext::default(),
+            },
+            || false,
+        );
+        assert_eq!(daz_result.exit, RunExit::StopAddress);
+        assert_eq!(daz_result.instructions_executed, 1);
+        assert_eq!(daz_state.sse.as_ref().unwrap().mxcsr, 0x9fc0);
+        assert_eq!(daz_memory.reads.len(), 13);
+
+        // A later fault during image read leaves all state unchanged.
         let mut state = fixture_state(4, 0x2b, 0x53);
         state.gpr[Register::Rbx as usize] = area - 0x40;
         let before = state.clone();

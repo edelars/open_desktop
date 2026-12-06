@@ -524,7 +524,10 @@ fn plan(insn: &Instruction) -> Option<Plan> {
                 Operand::Register(view)
                     if insn.prefixes.segment.is_none()
                         && !insn.prefixes.address_override
-                        && insn.prefixes.rex.is_none_or(|rex| rex == 0x41)
+                        && insn
+                            .prefixes
+                            .rex
+                            .is_none_or(|rex| matches!(rex, 0x41 | 0x48 | 0x49))
                         && view.size() == OperandSize::Qword =>
                 {
                     p(Role::Terminator, 0, 0, true)

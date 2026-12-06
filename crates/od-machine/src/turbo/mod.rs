@@ -55,6 +55,7 @@ use od_jit::exec_arena::ExecutableArena;
 use profile::{Refusal, SlowProfile, SlowReason};
 use std::collections::HashMap as StdHashMap;
 use std::collections::HashSet as StdHashSet;
+use std::collections::VecDeque as StdVecDeque;
 use std::sync::atomic::Ordering;
 
 /// A multiply-rotate hasher for integer keys (the maps here are keyed by RIPs and pages).
@@ -1010,6 +1011,13 @@ impl TableWatchMemo {
 pub(crate) struct TurboEngine {
     /// The vCPU whose page-watch bits and write journal this engine owns.
     engine_index: usize,
+    /// Experimental bounded retention of detached upper-table physical watches. Enabled only
+    /// by OD_TURBO_RETAIN_UPPER_WATCHES=1; translation state is still fully flushed.
+    retain_upper_watches: bool,
+    detached_upper_watches: StdVecDeque<u64>,
+    detached_upper_watch_set: StdHashSet<u64>,
+    /// Experimental all-hit `watch_tables` path; the memo remains authoritative for roles.
+    watch_tables_all_hit: bool,
     pub(crate) compatibility32_enabled: bool,
     /// Benchmark-only switch that preserves the pre-candidate revalidation path while keeping
     /// `ExecutionMode::Interleaved` and its host memory ordering identical to the candidate.
@@ -1413,6 +1421,12 @@ impl TurboEngine {
         });
         let mut engine = Box::new(Self {
             engine_index,
+            retain_upper_watches: std::env::var_os("OD_TURBO_RETAIN_UPPER_WATCHES")
+                .is_some_and(|value| value == "1"),
+            detached_upper_watches: StdVecDeque::new(),
+            detached_upper_watch_set: StdHashSet::default(),
+            watch_tables_all_hit: std::env::var_os("OD_TURBO_WATCH_TABLES_ALL_HIT")
+                .is_some_and(|value| value == "1"),
             compatibility32_enabled: false,
             #[cfg(test)]
             test_force_full_revalidation: false,
@@ -1634,13 +1648,53 @@ impl TurboEngine {
     /// Every translation the engine cached (TLBs, lookup tables, page-table watch), in every
     /// context.
     pub(crate) fn flush_translations(&mut self, ram: &PhysicalMemory) {
+        self.flush_translations_inner(ram, false);
+    }
+
+    fn flush_translations_inner(&mut self, ram: &PhysicalMemory, retain_upper: bool) {
         self.stats.flushes += 1;
-        for &frame in self.pt_frames.keys() {
-            ram.set_table_watch_for(
-                self.engine_index,
-                GuestPhysicalAddress::new(frame << 12),
-                false,
-            );
+        let keep = retain_upper
+            && self.retain_upper_watches
+            && ram.execution_mode() == crate::ExecutionMode::Parallel;
+        if keep {
+            const DETACHED_UPPER_WATCH_LIMIT: usize = 32;
+            for (&frame, &levels) in &self.pt_frames {
+                if levels & 2 != 0 {
+                    debug_assert!(!self.detached_upper_watch_set.contains(&frame));
+                    while self.detached_upper_watches.len() >= DETACHED_UPPER_WATCH_LIMIT {
+                        if let Some(oldest) = self.detached_upper_watches.pop_front() {
+                            self.detached_upper_watch_set.remove(&oldest);
+                            ram.set_table_watch_for(
+                                self.engine_index,
+                                GuestPhysicalAddress::new(oldest << 12),
+                                false,
+                            );
+                        }
+                    }
+                    self.detached_upper_watches.push_back(frame);
+                    self.detached_upper_watch_set.insert(frame);
+                    continue;
+                }
+                ram.set_table_watch_for(
+                    self.engine_index,
+                    GuestPhysicalAddress::new(frame << 12),
+                    false,
+                );
+            }
+        } else {
+            for &frame in self
+                .pt_frames
+                .keys()
+                .chain(self.detached_upper_watches.iter())
+            {
+                ram.set_table_watch_for(
+                    self.engine_index,
+                    GuestPhysicalAddress::new(frame << 12),
+                    false,
+                );
+            }
+            self.detached_upper_watches.clear();
+            self.detached_upper_watch_set.clear();
         }
         self.rtlb.fill(EMPTY_TLB);
         self.wtlb.fill(EMPTY_TLB);
@@ -1671,7 +1725,7 @@ impl TurboEngine {
                     return;
                 }
                 self.stats.flushes_upper += 1;
-                self.flush_translations(ram);
+                self.flush_translations_inner(ram, true);
             }
             Some(_) => {
                 self.stats.leaf_drops += 1;
@@ -1852,6 +1906,52 @@ impl TurboEngine {
         ram: &PhysicalMemory,
         tables: &[Option<GuestPhysicalAddress>; 4],
     ) -> (bool, u64, u64) {
+        if self.watch_tables_all_hit {
+            // Long64 2MiB translation: the absent fourth frame makes the third frame the leaf.
+            if let [Some(first), Some(second), Some(third), None] = tables {
+                let first = first.get() >> 12;
+                let second = second.get() >> 12;
+                let leaf = third.get() >> 12;
+                if self.table_watch_memo.has_role(first, 2)
+                    && self.table_watch_memo.has_role(second, 2)
+                    && self.table_watch_memo.has_role(leaf, 1)
+                {
+                    #[cfg(test)]
+                    {
+                        self.table_watch_memo.hits += 3;
+                    }
+                    if let Some(profile) = self.profile.as_deref_mut() {
+                        profile.repeated_table_watch();
+                        profile.repeated_table_watch();
+                        profile.repeated_table_watch();
+                    }
+                    return (false, leaf, 0);
+                }
+            }
+            if let [Some(first), Some(second), Some(third), Some(fourth)] = tables {
+                let first = first.get() >> 12;
+                let second = second.get() >> 12;
+                let third = third.get() >> 12;
+                let leaf = fourth.get() >> 12;
+                if self.table_watch_memo.has_role(first, 2)
+                    && self.table_watch_memo.has_role(second, 2)
+                    && self.table_watch_memo.has_role(third, 2)
+                    && self.table_watch_memo.has_role(leaf, 1)
+                {
+                    #[cfg(test)]
+                    {
+                        self.table_watch_memo.hits += 4;
+                    }
+                    if let Some(profile) = self.profile.as_deref_mut() {
+                        profile.repeated_table_watch();
+                        profile.repeated_table_watch();
+                        profile.repeated_table_watch();
+                        profile.repeated_table_watch();
+                    }
+                    return (false, leaf, 0);
+                }
+            }
+        }
         let count = tables.iter().flatten().count();
         let mut new = false;
         let mut leaf = u64::MAX;
@@ -1873,6 +1973,10 @@ impl TurboEngine {
                 continue;
             }
             let levels = self.pt_frames.entry(frame).or_insert(0);
+            if *levels == 0 && self.detached_upper_watch_set.remove(&frame) {
+                self.detached_upper_watches
+                    .retain(|&detached| detached != frame);
+            }
             if bit == 2 && *levels & 2 == 0 {
                 upper[index] = frame;
             }

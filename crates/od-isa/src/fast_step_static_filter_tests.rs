@@ -7,7 +7,7 @@
 //! every `reg` field and two immediate/displacement patterns.
 //!
 //! For every successful decode the rule gives a class only to an instruction without a LOCK/REP
-//! prefix and without an FS/GS segment prefix, and a control transfer only in the form of
+//! prefix (except exact `F3 C3`) and without an FS/GS segment prefix, and a control transfer only in the form of
 //! `executable` (`3E 75`, `2E E8`, `66 C3`, `67 E8`, ... have none). The admitted set is the one of
 //! HEAD `1500400` (its count, the counts of straight-line instructions and control transfers, and an
 //! FNV-1a-64 hash of the sorted encodings, taken there with this generator). A change of the decoder
@@ -126,10 +126,29 @@ fn is_transfer(instruction: &Instruction) -> bool {
 }
 
 /// Whether a control transfer is in the form of `executable` (ADR-0017, 2.2): default prefixes,
-/// and the opcode map and byte of its arm.
+/// except for the exact F3 C3 alias, and the opcode map and byte of its arm.
 fn in_executable_form(instruction: &Instruction) -> bool {
     let opcode = instruction.opcode;
-    instruction.prefixes == Prefixes::default()
+    let rep_ret = opcode.map == OpcodeMap::Primary
+        && opcode.byte == 0xc3
+        && instruction.length == 2
+        && instruction.operand_size == crate::OperandSize::Qword
+        && instruction.prefixes
+            == (Prefixes {
+                group1: Some(0xf3),
+                ..Prefixes::default()
+            });
+    let rex_neutral_jump = opcode.map == OpcodeMap::Primary
+        && opcode.byte == 0xe9
+        && instruction.length == 6
+        && instruction.operand_size == crate::OperandSize::Qword
+        && matches!(instruction.prefixes.rex, Some(0x40..=0x4f))
+        && instruction.prefixes
+            == (Prefixes {
+                rex: instruction.prefixes.rex,
+                ..Prefixes::default()
+            });
+    (instruction.prefixes == Prefixes::default() || rep_ret || rex_neutral_jump)
         && match instruction.operation {
             Operation::Branch { .. } => {
                 matches!(opcode.map, OpcodeMap::Primary | OpcodeMap::Escape0f)
@@ -174,8 +193,16 @@ fn the_static_rule_admits_the_pinned_set_of_every_generated_decode() {
         if fast_handler(&instruction).is_none() {
             continue;
         }
+        let rep_ret = instruction.opcode.map == OpcodeMap::Primary
+            && instruction.opcode.byte == 0xc3
+            && instruction.length == 2
+            && instruction.prefixes
+                == (Prefixes {
+                    group1: Some(0xf3),
+                    ..Prefixes::default()
+                });
         assert!(
-            instruction.prefixes.group1.is_none()
+            (instruction.prefixes.group1.is_none() || rep_ret)
                 && !matches!(instruction.prefixes.segment, Some(0x64 | 0x65)),
             "{bytes:02x?}: a LOCK/REP or FS/GS prefix admitted: {instruction:?}"
         );
@@ -205,7 +232,10 @@ fn the_static_rule_admits_the_pinned_set_of_every_generated_decode() {
             hash = hash.wrapping_mul(0x0100_0000_01b3);
         }
     }
-    // S7-32: 385 more decodes (the system-form fallback of `decode`) and 80 more admitted, all
+    // Combined decoder changes including the exact REP RET alias and single-REX E9 forms are
+    // counted in the current pin. The exact REP RET alias adds one admitted encoding; the pure
+    // REX E9 forms add their generated displacement variants while the rule refuses mixed/repeated
+    // REX prefixes. S7-32: 385 more decodes (the system-form fallback of `decode`) and 80 more admitted, all
     // MOVNTI (`0F C3` with a memory destination), decoded as the plain `Mov` store it is for the
     // model. S7-32 W2: 4 028 more decodes (the locked read-modify-write forms, `LockedRmw`, and
     // the scalar MOVSD/MOVSS memory forms) and none admitted: the rule gives no class to a LOCK
@@ -243,9 +273,9 @@ fn the_static_rule_admits_the_pinned_set_of_every_generated_decode() {
     // reason.
     assert_eq!(
         (decodes, straight, transfers, admitted.len()),
-        (152_308, 32_208, 881, 33_089)
+        (153_194, 32_208, 978, 33_186)
     );
-    assert_eq!(hash, 0x9173_c634_efcd_f113, "the admitted set changed");
+    assert_eq!(hash, 0x2f46_080a_9189_62f2, "the admitted set changed");
 }
 
 /// Known encodings and whether the rule gives them a class.
@@ -271,6 +301,12 @@ fn the_static_rule_on_known_forms() {
         (&[0xe8, 0, 0, 0, 0], true),                   // call rel32
         (&[0x2e, 0xe8, 0, 0, 0, 0], false),            // cs: call rel32
         (&[0xc3], true),                               // ret
+        (&[0xf3, 0xc3], true),                         // rep ret
+        (&[0x40, 0xe9, 0, 0, 0, 0], true),             // rex-neutral jmp rel32
+        (&[0x48, 0x49, 0xe9, 0, 0, 0, 0], false),      // repeated REX jmp rel32
+        (&[0x2e, 0x40, 0xe9, 0, 0, 0, 0], false),      // mixed segment and REX
+        (&[0x66, 0x40, 0xe9, 0, 0, 0, 0], false),      // mixed operand-size and REX
+        (&[0x67, 0x40, 0xe9, 0, 0, 0, 0], false),      // mixed address-size and REX
         (&[0xc2, 8, 0], true),                         // ret 8
         (&[0x66, 0xc3], false),                        // o16 ret
         (&[0xee], false),                              // out dx, al

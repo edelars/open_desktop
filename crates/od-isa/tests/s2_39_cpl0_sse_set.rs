@@ -916,6 +916,8 @@ fn ldmxcsr_loads_every_valid_value_and_changes_nothing_else() {
         0x1fa5,
         0xffbf,
         0x9fbf,
+        0x9fc0,
+        0xffff,
         0x003f,
         0x6000,
         0x8000,
@@ -937,21 +939,14 @@ fn ldmxcsr_loads_every_valid_value_and_changes_nothing_else() {
 
 #[test]
 fn ldmxcsr_with_a_reserved_bit_is_gp0_and_changes_nothing() {
-    // TARGET_FXSAVE_MXCSR_MASK = 0xffbf (S7-31i, "main priority" rule of merge 56c60c9; ADR-0014 superseded):
-    // bits 31:16 and DAZ (bit 6) are reserved. The i5-3210M accepts DAZ (S2-39p, KNOWN_ISSUES ISSUE-680), the
-    // model refuses it by the owner's decision.
+    // MXCSR bits 31:16 are reserved; DAZ (bit 6) is part of the target mask.
     for value in [
-        0x0040u32,
-        0x1fc0,
-        0x9fc0,
-        0xffff,
-        0x8040,
-        0x1f40,
+        0x0001_0040u32,
+        0x0002_0000,
         0x0001_1f80,
         0x8000_1f80,
         0xffff_ffff,
         0x0001_ffff,
-        0x0002_0000,
         0x1f80 | (1 << 20),
     ] {
         let case = mxcsr_case(value, 0x1f80);
@@ -965,9 +960,8 @@ fn ldmxcsr_with_a_reserved_bit_is_gp0_and_changes_nothing() {
 
 #[test]
 fn ldmxcsr_and_stmxcsr_take_every_addressing_form_with_an_unaligned_operand() {
-    // 0x1fa5 and values of the target mask 0xffbf (the DAZ values of the physical oracle are #GP here, see the
-    // reserved-bit test and ISSUE-680).
-    for value in [0x1fa5u32, 0x003f, 0x9fbf, 0xffbf, 0x6000, 0x1f80] {
+    // Includes 0x9fc0 to exercise DAZ through the alternate addressing forms.
+    for value in [0x1fa5u32, 0x003f, 0x9fbf, 0x9fc0, 0xffbf, 0x6000, 0x1f80] {
         let mut case = mxcsr_case(value, 0x1f80);
         // The operand is unaligned at DATA + 1 (a 16-byte memory image holds the dword at offset 1).
         case.memory = [0; 16];
@@ -991,10 +985,10 @@ fn ldmxcsr_and_stmxcsr_take_every_addressing_form_with_an_unaligned_operand() {
         ];
         for (name, code, change) in forms {
             let (observed, before, after) = in_set_with(code, &case, 1, |state| change(state));
-            // S7-31i (main priority): the `LdmxcsrMemory` executor refuses a REX and a 67 (`Unsupported`,
-            // nothing changes); only the unprefixed forms with a 64-bit address run. S7-32 W3: a segment
-            // override is carried by the operand, so `ds:[rax+1]` (a zero base) runs like `[rax+1]`.
-            if matches!(*name, "[r8+1]" | "[eax+1] 67") {
+            // S7-31i admits the directly adjacent non-W REX used for extended memory addressing,
+            // while 67 remains refused. S7-32 W3: a segment override is carried by the operand,
+            // so `ds:[rax+1]` (a zero base) runs like `[rax+1]`.
+            if *name == "[eax+1] 67" {
                 assert_eq!(observed.result, Result_::Unsupported(0xae), "{name}");
                 assert_eq!(observed.rip, CODE, "{name}");
                 assert_eq!(after, before, "{name}");
@@ -1031,36 +1025,31 @@ fn ldmxcsr_and_stmxcsr_take_every_addressing_form_with_an_unaligned_operand() {
 
 #[test]
 fn ldmxcsr_daz_makes_the_next_sse_form_read_a_denormal_source_as_zero() {
-    // LDMXCSR [rax], then ADDSS xmm1,xmm2 with xmm1.low = 0x0000_0001 (the smallest binary32 denormal) and
-    // xmm2.low = 1.0. DAZ = 1: the denormal is +0, the sum 1.0 is exact and no flag is set (SDM Vol. 1
-    // §10.2.3.4). DAZ = 0: DE (denormal operand) and PE (1.0 + 2^-149 rounds to 1.0) are set. The i5-3210M
-    // gives 0x3f80_0000 with MXCSR 0x1fc0 and 0x1fa2 for the two loads (ADR-0014). By the "main priority" rule
-    // (merge 56c60c9, mask 0xffbf) the DAZ load is `#GP(0)` at the LDMXCSR and nothing changes (ISSUE-680).
-    {
-        let mut case = mxcsr_case(0x1fc0, 0x1f80);
-        case.xmm[1][..4].copy_from_slice(&1u32.to_le_bytes());
-        case.xmm[2][..4].copy_from_slice(&0x3f80_0000u32.to_le_bytes());
-        let code = [&[0x0f, 0xae, 0x10][..], &[0xf3, 0x0f, 0x58, 0xca][..]].concat();
-        let (observed, before, after) = in_set_program(&code, &case, 2);
-        assert_eq!(observed.result, gp0());
-        assert_eq!(observed.rip, CODE);
-        assert_eq!(after, before);
-    }
-    for (loaded, expected_mxcsr) in [(0x1f80, 0x1fa2u32)] {
+    // Load the WARP value, multiply a negative binary32 denormal by 1.0, then save MXCSR.
+    // DAZ turns the input into negative zero without DE; with DAZ clear the exact subnormal product sets DE.
+    let code = [
+        0x0f, 0xae, 0x10, // LDMXCSR [RAX]
+        0xf3, 0x0f, 0x59, 0xca, // MULSS XMM1,XMM2
+        0x0f, 0xae, 0x18, // STMXCSR [RAX]
+    ];
+    for (loaded, result, expected_mxcsr) in [
+        (0x9fc0u32, 0x8000_0000u32, 0x9fc0u32),
+        (0x1f80, 0x8000_0001, 0x1f82),
+    ] {
         let mut case = mxcsr_case(loaded, 0x1f80);
-        case.xmm[1][..4].copy_from_slice(&1u32.to_le_bytes());
+        case.xmm[1][..4].copy_from_slice(&0x8000_0001u32.to_le_bytes());
         case.xmm[2][..4].copy_from_slice(&0x3f80_0000u32.to_le_bytes());
-        let code = [&[0x0f, 0xae, 0x10][..], &[0xf3, 0x0f, 0x58, 0xca][..]].concat();
-        let (observed, _, after) = in_set_program(&code, &case, 2);
+        let (observed, _, after) = in_set_program(&code, &case, 3);
         assert_eq!(observed.result, Result_::Retired, "{loaded:#x}");
-        assert_eq!(observed.rip, CODE + 7, "{loaded:#x}");
+        assert_eq!(observed.rip, CODE + code.len() as u64, "{loaded:#x}");
         assert_eq!(after.sse.mxcsr, expected_mxcsr, "{loaded:#x}");
+        assert_eq!(after.sse.xmm[1][..4], result.to_le_bytes(), "{loaded:#x}");
+        assert_eq!(after.sse.xmm[1][4..], case.xmm[1][4..], "{loaded:#x}");
         assert_eq!(
-            after.sse.xmm[1][..4],
-            0x3f80_0000u32.to_le_bytes(),
+            observed.data[..4],
+            expected_mxcsr.to_le_bytes(),
             "{loaded:#x}"
         );
-        assert_eq!(after.sse.xmm[1][4..], case.xmm[1][4..], "{loaded:#x}");
     }
 }
 

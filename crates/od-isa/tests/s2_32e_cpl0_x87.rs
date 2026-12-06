@@ -699,22 +699,8 @@ fn faults_and_refusals_of_the_environment_forms_in_the_set_equal_the_bare_run() 
     let mut summary = good.clone();
     summary[4..6].copy_from_slice(&0x0080_u16.to_le_bytes());
 
-    let mut unmasked_cw = seed();
-    unmasked_cw.control_word = 0x037e;
-    let mut es_set = seed();
-    es_set.status_word |= 0x0080;
-
     type Prepare = Box<dyn Fn(&mut LongModeState, &mut Ram)>;
     let cases: Vec<(&str, [u8; 2], X87State, Prepare, &str)> = vec![
-        (
-            "fnstenv unmasked CW",
-            FNSTENV,
-            unmasked_cw,
-            Box::new(data),
-            "Unsupported",
-        ),
-        // S7-32 W4: FNSAVE with an unmasked control word or B set runs in the set (below).
-        ("fnstenv ES", FNSTENV, es_set, Box::new(data), "Unsupported"),
         (
             "frstor unmasked image",
             FRSTOR,

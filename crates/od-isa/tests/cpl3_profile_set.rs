@@ -1464,13 +1464,14 @@ fn test_r32_then_je_chain_keeps_the_boundary_state() {
     // `85 c9` (testl %ecx, %ecx), `74 01` (je, taken on a zero low dword),
     // a skipped `90`, then `8a 06` (movb (%rsi), %al), `38 07` (cmpb %al, (%rdi); executes since
     // S4-39f11) and `48 ff c6` (incq %rsi; executes since S4-39f12) retire, `eb 00` (jmp rel8;
-    // executes since S4-39f13) retires too, and `48 e9` (prefixed jmp rel32) stops the run.
+    // executes since S4-39f13) retires too, and `66 e9` (operand-size-prefixed jmp rel32) stops the
+    // run because this execution profile admits only bare and pure-REX E9 forms.
     let mut state = user_state();
     state.gpr[Register::Rcx as usize] = 0xffff_ffff_0000_0000;
     state.gpr[Register::Rsi as usize] = DATA;
     state.gpr[Register::Rdi as usize] = DATA + 0x40;
     let mut memory = DataMemory::new(&[
-        0x85, 0xc9, 0x74, 0x01, 0x90, 0x8a, 0x06, 0x38, 0x07, 0x48, 0xff, 0xc6, 0xeb, 0x00, 0x48,
+        0x85, 0xc9, 0x74, 0x01, 0x90, 0x8a, 0x06, 0x38, 0x07, 0x48, 0xff, 0xc6, 0xeb, 0x00, 0x66,
         0xe9, 0x00, 0x00, 0x00, 0x00,
     ])
     .with_user(DATA, 0x5a)
@@ -3077,12 +3078,13 @@ fn movb_load_sib_with_rex_x_or_without_a_base_uses_the_decoded_registers() {
 }
 
 #[test]
-fn init_movb_load_then_cmpb_then_jne_then_incq_then_jmp_chain_stops_at_prefixed_jmp_rel32() {
+fn init_movb_load_then_cmpb_then_jne_then_incq_then_jmp_chain_stops_at_o16_prefixed_jmp_rel32() {
     // Synthetic bytes modelled on the `/init` loop (the real `/init` at 0x40016f has `jne +0x0a`
     // and `incq %rsi`/`incq %rdi` at 0x400175/0x400178): `8a 06` (movb (%rsi), %al), `38 07`
     // (cmpb %al, (%rdi); executes since S4-39f11), `75 00` (jne rel8 with displacement 0: taken and
     // not taken reach the same RIP, so this test does not tell them apart), `48 ff c6` (incq %rsi;
-    // executes since S4-39f12), `eb 00` (jmp rel8, executes since S4-39f13) and `48 e9` (prefixed jmp rel32).
+    // executes since S4-39f12), `eb 00` (jmp rel8, executes since S4-39f13), and `66 e9` (operand-size
+    // prefixed jmp rel32, which this bounded execution profile refuses).
     let mut state = mov_byte_state();
     state.gpr[Register::Rsi as usize] = DATA;
     state.gpr[Register::Rdi as usize] = DATA + 0x40;
@@ -3093,7 +3095,7 @@ fn init_movb_load_then_cmpb_then_jne_then_incq_then_jmp_chain_stops_at_prefixed_
     // (rdi) - al = 'b' - 'a' = 1: no arithmetic flag set; DATA + 1 has none either.
     expected.rflags &= !ARITH;
     let mut memory = DataMemory::new(&[
-        0x8a, 0x06, 0x38, 0x07, 0x75, 0x00, 0x48, 0xff, 0xc6, 0xeb, 0x00, 0x48, 0xe9, 0x00, 0x00,
+        0x8a, 0x06, 0x38, 0x07, 0x75, 0x00, 0x48, 0xff, 0xc6, 0xeb, 0x00, 0x66, 0xe9, 0x00, 0x00,
         0x00, 0x00,
     ])
     .with_user(DATA, b'a')
@@ -7173,6 +7175,38 @@ fn cpl3_indirect_call_checks_user_memory_before_pushing_return_address() {
                     .collect::<Vec<_>>()
             );
         }
+    }
+}
+
+#[test]
+fn cpl3_rex_w_indirect_call_returns_to_following_instruction() {
+    let stack = DATA + 0x30;
+    let caller_return = RIP + 0x80;
+    for (rex, target_register) in [(0x48, Register::Rax), (0x49, Register::R8)] {
+        // CALL RAX/R8; MOV byte ptr [RSI], 1; RET; NOP; target: RET.
+        let code = [rex, 0xff, 0xd0, 0xc6, 0x06, 0x01, 0xc3, 0x90, 0xc3];
+        let mut state = user_state();
+        state.gpr[target_register as usize] = RIP + 8;
+        state.gpr[Register::Rsi as usize] = DATA + 0x80;
+        state.gpr[Register::Rsp as usize] = stack + 8;
+        let mut memory = DataMemory::new(&code);
+        for address in stack..stack + 16 {
+            memory = memory.with_user(address, 0);
+        }
+        for (offset, byte) in caller_return.to_le_bytes().into_iter().enumerate() {
+            memory = memory.with_user(stack + 8 + offset as u64, byte);
+        }
+        memory = memory.with_user(DATA + 0x80, 0);
+
+        let result = run3_data(&mut state, &mut memory, 4).unwrap();
+        assert_eq!(exit(&result), &RunExit::InstructionBudgetExhausted);
+        assert_eq!(result.instructions_executed, 4);
+        assert_eq!(state.rip, caller_return);
+        assert_eq!(state.gpr[Register::Rsp as usize], stack + 16);
+        assert_eq!(memory.user.get(&(DATA + 0x80)), Some(&1));
+        let mut expected_writes: Vec<_> = (stack..stack + 8).zip((RIP + 3).to_le_bytes()).collect();
+        expected_writes.push((DATA + 0x80, 1));
+        assert_eq!(memory.writes, expected_writes, "REX byte {rex:#x}");
     }
 }
 

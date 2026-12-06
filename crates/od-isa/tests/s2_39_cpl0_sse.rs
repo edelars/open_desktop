@@ -689,6 +689,23 @@ fn fxrstor64_then_fxsave64_round_trips_the_xmm_and_mxcsr_state() {
 }
 
 #[test]
+fn fxrstor64_then_fxsave64_round_trips_warp_daz_and_target_mask() {
+    let image = image_with(0x9fc0);
+    let case = case_with_image();
+    let code = [FXRSTOR64_RBX, FXSAVE64_RAX].concat();
+    let (exit, _, ram, _, after) = run_image_program(&code, &case, &image, 2);
+
+    assert_eq!(exit, RunExit::InstructionBudgetExhausted);
+    assert_eq!(after.sse.mxcsr, 0x9fc0);
+    let saved = &ram.bytes[IMAGE_OUT as usize..IMAGE_OUT as usize + 512];
+    assert_eq!(saved[24..28], 0x9fc0u32.to_le_bytes());
+    assert_eq!(
+        saved[28..32],
+        od_isa::TARGET_FXSAVE_MXCSR_MASK.to_le_bytes()
+    );
+}
+
+#[test]
 fn an_sse_instruction_between_restore_and_save_sees_the_restored_state_and_is_saved() {
     let image = image_with(0x1fa0);
     let case = case_with_image();

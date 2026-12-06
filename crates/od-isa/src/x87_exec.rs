@@ -60,6 +60,21 @@ const C3: u16 = 0x4000;
 const BUSY: u16 = 0x8000;
 const FLAG_BITS: u16 = 0x003f;
 
+/// Reserved control-word bits read back cleared, with bit 6 set.
+pub(crate) const fn normalize_control_word(word: u16) -> u16 {
+    (word & !0xe0c0) | 0x0040
+}
+
+/// ES and B summarize sticky exception flags that remain unmasked.
+pub(crate) fn recompute_exception_summary(state: &mut X87State) {
+    let pending = state.status_word & FLAG_BITS & !(state.control_word & FLAG_BITS);
+    if pending != 0 {
+        state.status_word |= ES | BUSY;
+    } else {
+        state.status_word &= !(ES | BUSY);
+    }
+}
+
 /// The size of a memory operand.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum X87Memory {
@@ -672,14 +687,8 @@ impl Machine {
             X87Form::Fldcw => {
                 // Reserved bits read back as Bochs and Rosetta 2 do: 15:13 and 7 clear, 6 set.
                 self.st.control_word =
-                    (u16::from_le_bytes([loaded[0], loaded[1]]) & !0xe0c0) | 0x0040;
-                // ES (and B) follow the flags that the new masks leave unmasked.
-                let pending = self.st.status_word & FLAG_BITS & !(self.st.control_word & FLAG_BITS);
-                if pending != 0 {
-                    self.st.status_word |= ES | BUSY;
-                } else {
-                    self.st.status_word &= !(ES | BUSY);
-                }
+                    normalize_control_word(u16::from_le_bytes([loaded[0], loaded[1]]));
+                recompute_exception_summary(&mut self.st);
                 Ok(())
             }
             X87Form::Fnstcw => {

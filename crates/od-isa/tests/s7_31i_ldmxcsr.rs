@@ -3,7 +3,7 @@
 //!
 //! Semantics from the Intel SDM Vol. 2A, LDMXCSR: MXCSR is loaded from the 32-bit operand;
 //! #UD if CR0.EM = 1 or CR4.OSFXSR = 0 (and on a CPU without SSE); #NM if CR0.TS = 1; #GP(0) if a
-//! reserved MXCSR bit is set (here: outside `TARGET_FXSAVE_MXCSR_MASK` = 0xFFBF); the memory
+//! reserved MXCSR bit is set (here: outside `TARGET_FXSAVE_MXCSR_MASK` = 0xFFFF); the memory
 //! faults of the 32-bit read. No flag or register but RIP changes.
 
 use od_isa::cpuid::CpuidProfile;
@@ -266,7 +266,7 @@ fn mxcsr_cell(mxcsr: u32) -> RefCell<GuestFpState> {
 
 #[test]
 fn ldmxcsr_rbp_minus_0x14_loads_mxcsr_and_changes_nothing_else() {
-    for value in [0x1f80u32, 0x1fa0, 0x0000, 0xffbf, 0x3f80] {
+    for value in [0x1f80u32, 0x1fa0, 0x0000, 0xffbf, 0x9fc0, 0xffff, 0x3f80] {
         let cell = mxcsr_cell(0x1f80 ^ 0x0aa0);
         let before_fp = cell.borrow().clone();
         let (mut state, mut memory) = setup(value);
@@ -330,8 +330,8 @@ fn ldmxcsr_raises_nm_when_cr0_ts_is_set_before_any_read() {
 
 #[test]
 fn ldmxcsr_reserved_mxcsr_bits_raise_gp0_and_leave_mxcsr() {
-    // Bit 6 (DAZ, outside the target mask) and the upper half are reserved.
-    for value in [0x1fc0u32, 0x0001_1f80, 0xffff_ffff, 0x8000_0000] {
+    // Bits 31:16 are outside the target mask.
+    for value in [0x0001_1f80u32, 0xffff_ffff, 0x8000_0000] {
         let cell = mxcsr_cell(0x1f80);
         let (mut state, mut memory) = setup(value);
         let before = state.clone();

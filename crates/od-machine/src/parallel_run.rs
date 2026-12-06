@@ -4781,6 +4781,84 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "release A/B benchmark; run the built test binary under nice -n -5 /usr/bin/time -lp"]
+    fn two_vcpu_fixed_ipi_exchange_spin_ab_benchmark() {
+        assert!(!cfg!(debug_assertions), "release build required");
+        let pid = std::process::id();
+        let output = std::process::Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "uid=", "-o", "nice="])
+            .output()
+            .expect("ps must inspect the benchmark process");
+        assert!(output.status.success());
+        let fields = String::from_utf8(output.stdout).unwrap();
+        let values: Vec<i32> = fields
+            .split_whitespace()
+            .map(|value| value.parse().unwrap())
+            .collect();
+        assert_eq!(values.len(), 2);
+        assert_ne!(values[0], 0, "benchmark PID {pid} must not run as root");
+        assert_eq!(values[1], -5, "benchmark PID {pid} must have NI -5");
+
+        const WARMUP_PAIRS: usize = 1;
+        const MEASURED_PAIRS: usize = 5;
+        const EXCHANGE_ROUNDS: u32 = 1_000;
+        fn sample(spin_duration: Duration, rounds: u32) -> (u128, u64) {
+            // Board construction stays outside the wall interval; every run performs the same
+            // fixed IPI→HLT guest exchange with an exact guest request/reply count.
+            let mut board = long_exchange_board(rounds);
+            let config = ParallelConfig {
+                spin_duration,
+                ..config(32, 10_000_000)
+            };
+            let started = Instant::now();
+            let (report, ()) = run(&mut board, config, |control| {
+                assert!(control.wait_finished(WAIT), "the run does not end");
+            });
+            let elapsed_ns = started.elapsed().as_nanos();
+            assert_eq!(report.finished, ParallelFinish::AllIdle, "{report:?}");
+            assert_eq!((report.threads_started, report.threads_exited), (2, 2));
+            assert_eq!(dword(&mut board, COUNTER_1), rounds);
+            assert_eq!(dword(&mut board, COUNTER_0), rounds);
+            assert_eq!(board.vcpu(0).unwrap().activity(), CpuActivity::Halted);
+            assert_eq!(board.vcpu(1).unwrap().activity(), CpuActivity::Halted);
+            for cpu in 0..2 {
+                for vector in [TO_AP, TO_BSP] {
+                    assert_eq!(
+                        board.local_apic_of(cpu).unwrap().vector_state(vector),
+                        (false, false),
+                        "cpu {cpu} vector {vector:#x}"
+                    );
+                }
+            }
+            (elapsed_ns, report.cpus.iter().map(|cpu| cpu.retired).sum())
+        }
+        println!(
+            "spin_exchange A/B: two active vCPUs; fixed IPI↔HLT; rounds_per_direction={EXCHANGE_ROUNDS}; warmup_pairs={WARMUP_PAIRS}; measured_pairs={MEASURED_PAIRS}; wall timer covers run_threads setup/start/exchange/join; outer /usr/bin/time -lp reports aggregate process user/sys CPU"
+        );
+        for pair in 0..(WARMUP_PAIRS + MEASURED_PAIRS) {
+            let order = if pair % 2 == 0 {
+                [("50us", Duration::from_micros(50)), ("0us", Duration::ZERO)]
+            } else {
+                [("0us", Duration::ZERO), ("50us", Duration::from_micros(50))]
+            };
+            for (variant, spin) in order {
+                let (wall_ns, retired) = sample(spin, EXCHANGE_ROUNDS);
+                if pair >= WARMUP_PAIRS {
+                    println!(
+                        "pair={} variant={} spin_us={} wall_ns={} rounds_per_direction={} retired={}",
+                        pair - WARMUP_PAIRS,
+                        variant,
+                        spin.as_micros(),
+                        wall_ns,
+                        EXCHANGE_ROUNDS,
+                        retired
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_exchange_is_right_every_time_under_every_quantum() {
         for quantum in [1u64, 2, 3, 7, 100, 1024] {
             for _ in 0..25 {
@@ -5219,12 +5297,14 @@ mod tests {
         assert_joined(&report, 2);
     }
 
-    /// The exchange with `rounds` (at most 127) replies, so that a stop can land in the middle.
-    fn long_exchange_board(rounds: u8) -> LoadedFirmwareBoard {
+    /// The exchange with `rounds` replies, so that a stop can land in the middle or run a longer
+    /// fixed IPI workload. The immediate is 32-bit for the bounded diagnostic benchmark.
+    fn long_exchange_board(rounds: u32) -> LoadedFirmwareBoard {
         let mut board = exchange_board();
         let mut code = count_and_eoi(COUNTER_0);
         let send = send_ipi_from_r8(TO_AP, 1);
-        code.extend([0x41, 0x83, 0xF9, rounds]); // cmp r9d, rounds
+        code.extend([0x41, 0x81, 0xF9]); // cmp r9d, rounds
+        code.extend_from_slice(&rounds.to_le_bytes());
         code.extend([0x73, send.len() as u8]); // jae over the send
         code.extend(send);
         code.extend([0x48, 0xCF]);
@@ -5251,7 +5331,7 @@ mod tests {
     }
 
     fn stop_in_the_middle_of_an_exchange(attempts: usize) {
-        const ROUNDS_: u8 = 100;
+        const ROUNDS_: u32 = 100;
 
         let mut landed_inside = 0;
         for attempt in 0..attempts {

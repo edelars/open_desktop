@@ -236,6 +236,9 @@ pub struct LaunchOptions {
     pub turbo_compat32: bool,
     /// The experimental NVMe write cache on the target (installation only).
     pub target_write_cache: bool,
+    /// Let an installation write its bundle-private prepared medium (installation only).
+    /// Defaults to read-only; the caller must establish that the path is private before enabling it.
+    pub install_media_write: bool,
     /// `--framebuffer-max-files`.
     pub framebuffer_max_files: u32,
     /// `--xhci`: the USB controller with a keyboard and an absolute pointer.
@@ -262,6 +265,7 @@ impl LaunchOptions {
             ram_mib: DEFAULT_RAM_MIB,
             turbo_compat32: false,
             target_write_cache: false,
+            install_media_write: false,
             framebuffer_max_files: DEFAULT_FRAMEBUFFER_MAX_FILES,
             xhci: false,
             input_fd: None,
@@ -379,7 +383,7 @@ pub fn plan_install(
     let disks: Vec<PlannedDisk> = INSTALL_DISK_ORDER
         .into_iter()
         .filter_map(|role| match role {
-            DiskRole::InstallMedia => Some((role, &paths.media, true)),
+            DiskRole::InstallMedia => Some((role, &paths.media, !options.install_media_write)),
             DiskRole::Target => Some((role, &paths.target, false)),
             DiskRole::Payload => Some((role, &paths.payload, false)),
             // Not a disk; `INSTALL_DISK_ORDER` never lists it.
@@ -430,7 +434,7 @@ pub fn plan_manual_install(
     let disks: Vec<PlannedDisk> = MANUAL_INSTALL_DISK_ORDER
         .into_iter()
         .filter_map(|role| match role {
-            DiskRole::InstallMedia => Some((role, &paths.media, true)),
+            DiskRole::InstallMedia => Some((role, &paths.media, !options.install_media_write)),
             DiskRole::Target => Some((role, &paths.target, false)),
             DiskRole::Payload | DiskRole::Nvram => None,
         })
@@ -479,6 +483,11 @@ pub fn plan_installed(
 ) -> Result<LaunchPlan, PlanError> {
     if options.target_write_cache {
         return Err(PlanError::OptionNotForInstalled("--disk-write-cache"));
+    }
+    if options.install_media_write {
+        return Err(PlanError::OptionNotForInstalled(
+            "writable installation media",
+        ));
     }
     // An installed system always has the USB controller (a person uses it), with or without the
     // channel descriptors: the plan, not the caller, decides (`options.xhci` is ignored).

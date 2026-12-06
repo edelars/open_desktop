@@ -495,6 +495,49 @@ fn every_path_in_the_argv_is_absolute() {
 }
 
 #[test]
+fn fast_install_storage_changes_only_media_mode_and_target_cache() {
+    let layout = BundleLayout::new("/V/Win.odvm");
+    let files = RunFiles::in_bundle(&layout);
+    let ordinary = plan_install(
+        tools(),
+        &layout.install_paths(),
+        &files,
+        &LaunchOptions::new(1),
+    )
+    .unwrap();
+    let mut fast = LaunchOptions::new(1);
+    fast.install_media_write = true;
+    fast.target_write_cache = true;
+    let fast = plan_install(tools(), &layout.install_paths(), &files, &fast).unwrap();
+
+    assert_eq!(
+        ordinary.disks.iter().map(|d| d.role).collect::<Vec<_>>(),
+        fast.disks.iter().map(|d| d.role).collect::<Vec<_>>()
+    );
+    assert_eq!(ordinary.disks[0].read_only, true);
+    assert_eq!(
+        fast.disks.iter().map(|d| d.read_only).collect::<Vec<_>>(),
+        [false, false, false]
+    );
+    assert_eq!(value_of(&ordinary.argv, "--disk-write-cache"), None);
+    assert_eq!(
+        value_of(&fast.argv, "--disk-write-cache"),
+        Some("/V/Win.odvm/disks/system.raw")
+    );
+    assert!(
+        fast.argv
+            .windows(2)
+            .any(|pair| pair[0] == "--disk" && pair[1] == "/V/Win.odvm/install/media.raw")
+    );
+    assert!(
+        !fast
+            .argv
+            .iter()
+            .any(|arg| arg == "/V/Win.odvm/install/media.raw,ro")
+    );
+}
+
+#[test]
 fn the_write_cache_is_for_the_installation_only_and_every_plan_runs_in_the_parallel_loop() {
     let layout = BundleLayout::new("/V/Win.odvm");
     let files = RunFiles::in_bundle(&layout);
@@ -530,5 +573,13 @@ fn the_write_cache_is_for_the_installation_only_and_every_plan_runs_in_the_paral
     assert_eq!(
         plan_installed(tools(), &layout.product_boot_paths(), &files, &cached).err(),
         Some(PlanError::OptionNotForInstalled("--disk-write-cache"))
+    );
+    cached.target_write_cache = false;
+    cached.install_media_write = true;
+    assert_eq!(
+        plan_installed(tools(), &layout.product_boot_paths(), &files, &cached).err(),
+        Some(PlanError::OptionNotForInstalled(
+            "writable installation media"
+        ))
     );
 }

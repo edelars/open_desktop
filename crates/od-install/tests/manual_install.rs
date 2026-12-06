@@ -256,6 +256,39 @@ fn the_manual_plan_has_the_medium_and_the_target_and_always_xhci() {
 }
 
 #[test]
+fn fast_manual_install_writes_the_medium_and_caches_only_the_target() {
+    let layout = BundleLayout::new("/V/Win.odvm");
+    let files = RunFiles::in_bundle(&layout);
+    let mut options = LaunchOptions::new(7);
+    options.install_media_write = true;
+    options.target_write_cache = true;
+    let plan = plan_manual_install(tools(), &manual_paths(false), &files, &options).unwrap();
+
+    assert_eq!(
+        plan.disks.iter().map(|disk| disk.role).collect::<Vec<_>>(),
+        MANUAL_INSTALL_DISK_ORDER
+    );
+    assert_eq!(
+        plan.disks
+            .iter()
+            .map(|disk| disk.read_only)
+            .collect::<Vec<_>>(),
+        [false, false]
+    );
+    assert_eq!(
+        pairs(&plan.argv, "--disk"),
+        [
+            "/V/Win.odvm/install/media.raw",
+            "/V/Win.odvm/disks/system.raw"
+        ]
+    );
+    assert_eq!(
+        pairs(&plan.argv, "--disk-write-cache"),
+        ["/V/Win.odvm/disks/system.raw"]
+    );
+}
+
+#[test]
 fn a_resumed_manual_run_reads_the_saved_tpm_state_back() {
     let layout = BundleLayout::new("/V/Win.odvm");
     let files = RunFiles::in_bundle(&layout);
