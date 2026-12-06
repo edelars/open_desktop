@@ -4,8 +4,9 @@
 `a3fa758` (PCMPISTRI). Взят пункт профиля медленных выходов W20: `MOVUPS`/`MOVDQU`
 16 байтами через границу страницы — 3,0 % времени после медленных выходов этапа 4
 ([ISSUE-817](../KNOWN_ISSUES.md#issue-817)). Замер **не выполнен** — см. раздел
-«Замер». Ревью не выполнялось: владелец проекта явно исключил его для этой
-подзадачи (2026-12-06, «ревью делать не надо»).
+«Замер». Независимое ревью не запускалось: владелец проекта исключил его для этой
+подзадачи (2026-12-06, «ревью делать не надо»); два замечания внешнего ревью,
+переданные владельцем, учтены — см. раздел «Ревью».
 
 ## Что сделано
 
@@ -70,13 +71,14 @@
 |---|---|
 | `turbo::tests::sse_accesses_across_a_ram_page_boundary_match_the_general_step` | Обе формы, каждое разбиение 1…15 байт второй страницы, 4 KiB-страницы данных и 2 MiB-страница (RBP); по два обращения на программу, затем потребители флагов (`SETcc`); оба порядка памяти; полное сравнение состояния и памяти с общим шагом; `general_steps == 1` (только конечный HLT) и `sse_cross_page_accesses >= 2` — путь взят, общий шаг инструкцию не исполнял |
 | `turbo::tests::sse_accesses_across_a_page_the_engine_leaves_match_the_general_step` | Отказы через границу: в непредставленную страницу, из страницы только для чтения, в ROM, из MMIO, в неканонический адрес, запись в окно таблицы страниц и в переведённый код; полное сравнение с общим шагом (в том числе ни одного записанного байта) |
+| `turbo::tests::sse_accesses_across_a_page_in_parallel_mode_match_the_general_step` | Параллельный режим (движок не владеет памятью): чтение через границу делает сгенерированный код (`general_steps == 1`, `sse_cross_page_accesses == 1`), запись отказывает и её делает общий шаг (`general_steps == 2`, `sse_cross_page_accesses == 0`); разбиения 1, 8 и 15 |
 | `turbo::tests::sse_access_edges_match_the_general_step` (существовал) | Те же обращения через границу (`movups load crossing`, `movdqu store crossing`) на прежних адресах — сравнение с общим шагом не изменилось |
 | `turbo::tests::random_sequences_*` (существовали) | Случайные последовательности с SSE-формами и потребителями флагов |
 
-Проверки: `cargo test -p od-machine --lib -- sse_accesses_across` — 2 passed;
-`cargo test -p od-machine --lib --offline` — см. раздел «Проверки» ниже;
+Проверки: `cargo test -p od-machine --lib -- sse_accesses_across` — 3 passed;
+`cargo test -p od-machine --lib --offline` — 3402 passed, 1 failed;
 `cargo test -p od-machine --lib --offline --features turbo-frame-pointer --
-sse_accesses_across` — 2 passed; `cargo fmt --all -- --check` — чисто;
+sse_accesses_across` — 3 passed; `cargo fmt --all -- --check` — чисто;
 `cargo check -p od-machine --offline` — собирается; `python3 tools/check_layout.py` —
 14 `ERROR` (все — ссылки на `work/`, каталог вне Git: в worktree его нет; ошибки те же,
 что на базе).
@@ -124,9 +126,9 @@ TLB без `D` нельзя (запись через такую запись б�
 
 | Команда | Результат |
 |---|---|
-| `cargo test -p od-machine --lib -- sse_accesses_across` | 2 passed |
-| `cargo test -p od-machine --lib --offline` | 3401 passed, 1 failed — `turbo::tests::j2d_d2_reserved_mxcsr_bits_fault_without_fp_commit`, падает и на базе ([ISSUE-827](../KNOWN_ISSUES.md#issue-827)) |
-| `cargo test -p od-machine --lib --offline --features turbo-frame-pointer sse_accesses_across` | 2 passed |
+| `cargo test -p od-machine --lib -- sse_accesses_across` | 3 passed |
+| `cargo test -p od-machine --lib --offline` | 3402 passed, 1 failed — `turbo::tests::j2d_d2_reserved_mxcsr_bits_fault_without_fp_commit`, падает и на базе ([ISSUE-827](../KNOWN_ISSUES.md#issue-827)) |
+| `cargo test -p od-machine --lib --offline --features turbo-frame-pointer sse_accesses_across` | 3 passed |
 | `cargo test -p od-machine --lib --offline --features turbo-frame-pointer relaxed_turbo_words_match_two_way_baselines` | 1 passed (обновлённый эталон `turbo-frame-pointer`) |
 | `cargo fmt --all -- --check` | чисто |
 | `cargo check -p od-machine --offline` | собирается |
@@ -134,10 +136,24 @@ TLB без `D` нельзя (запись через такую запись б�
 
 ## Ревью
 
-Не выполнялось по указанию владельца проекта (2026-12-06, «ревью делать не надо»).
-Независимый ревьюер не запускался; дефекты не найдены и не подтверждены. До
-приёмки — ревью затронутой части (`cross128_helper`, `cross128`, проверка границы
-в шаблоне) по правилам [AGENTS.md](../../AGENTS.md), затем замер.
+Независимое ревью не выполнялось по указанию владельца проекта (2026-12-06,
+«ревью делать не надо»). Владелец передал два замечания внешнего ревью (мелкие, не
+блокирующие), оба учтены:
+
+1. Пути ошибки `store_bytes`/`load_bytes` в помощнике возвращали `false` молча, без
+   `engine.refuse` и `tlb_fallbacks`, в отличие от остальных отказов. Исправлено:
+   оба пути пишут `Refusal::Walk` и счётчик (после префлайта они недостижимы — у
+   скалярного аналога там `.expect`, — но отказ теперь виден в профиле).
+2. Чтение через границу разрешено вне `Interleaved`-режима, тогда как скалярный
+   `cross_page_access` отказывает в обоих направлениях. Эквивалентность держалась
+   по структуре (общий шаг читает теми же двумя `load_bytes`), но теста не было.
+   Добавлен `sse_accesses_across_a_page_in_parallel_mode_match_the_general_step`:
+   в параллельном режиме чтение остаётся в сгенерированном коде, запись отказывает.
+
+Исправления — коммит «Turbo: crossing 128-bit accesses, review fixes» поверх этапа
+`2ed4d1d`. До приёмки — полное ревью затронутой части
+(`cross128_helper`, `cross128`, проверка границы в шаблоне) по правилам
+[AGENTS.md](../../AGENTS.md), затем замер.
 
 ## Что осталось
 

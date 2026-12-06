@@ -6401,6 +6401,68 @@ fn sse_accesses_across_a_ram_page_boundary_match_the_general_step() {
     }
 }
 
+/// REG-PIN stage 7 in the parallel memory turn (the engine does not own the memory): a crossing
+/// read is made by generated code (`cross128`, the two `load_bytes` of the general step's own
+/// split), a crossing store refuses (`Refusal::CrossPage`, as the scalar `cross_page_access`
+/// refuses both directions there) and the general step makes it. Each against the general step.
+#[test]
+fn sse_accesses_across_a_page_in_parallel_mode_match_the_general_step() {
+    for split in [1, 8, 15] {
+        for store in [false, true] {
+            let mut asm = Asm::new(CODE);
+            asm.mov_imm(RDI, DATA + 0x2000);
+            if store {
+                asm.enc(
+                    &[0xF3],
+                    false,
+                    false,
+                    &[0x0F, 0x7F],
+                    6,
+                    Rm::M(RDI, -split),
+                    &[],
+                );
+            } else {
+                asm.enc(&[], false, false, &[0x0F, 0x10], 5, Rm::M(RDI, -split), &[]);
+            }
+            asm.raw(&filler(RAX));
+            asm.hlt();
+            let program = asm.bytes;
+            let case = format!(
+                "parallel, split {split}, {}",
+                if store { "store" } else { "load" }
+            );
+            let prepare = |machine: &mut Machine| {
+                machine.code(CODE, &program);
+                randomize(machine, &mut Rng::new(0x5746));
+                machine.sse(0x5747);
+                machine
+                    .bus
+                    .set_execution_mode(crate::ExecutionMode::Parallel);
+            };
+            let (relaxed, tso) = Case::new(&case, 1, &prepare)
+                .program(&program)
+                .check_both_orders();
+            for outcome in [&relaxed, &tso] {
+                assert_eq!(outcome.report.exit, "Run(Halted)", "{case}");
+                // A read stays in generated code; a store leaves to the general step (the
+                // instruction and the final HLT).
+                assert_eq!(
+                    outcome.stats.general_steps,
+                    if store { 2 } else { 1 },
+                    "{case}: {:?}",
+                    outcome.stats
+                );
+                assert_eq!(
+                    outcome.stats.sse_cross_page_accesses,
+                    if store { 0 } else { 1 },
+                    "{case}: {:?}",
+                    outcome.stats
+                );
+            }
+        }
+    }
+}
+
 /// A 16-byte SSE access across a page boundary that the engine leaves to the general step, each
 /// against it: into or out of a page that is not present (`#PF` of the general step with no byte
 /// stored), out of the read-only page, into ROM, a store into the page table window and into the

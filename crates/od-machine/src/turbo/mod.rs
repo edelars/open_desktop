@@ -5046,6 +5046,10 @@ fn cross128(
                 )
                 .is_err()
             {
+                // After the preflight the store cannot fail; if it does, the general step
+                // repeats the whole access (a store of the same bytes is idempotent).
+                engine.stats.tlb_fallbacks += 1;
+                engine.refuse(Refusal::Walk, physical);
                 return false;
             }
             at += len;
@@ -5062,6 +5066,9 @@ fn cross128(
                 .load_bytes(GuestPhysicalAddress::new(physical), &mut bytes[range])
                 .is_err()
             {
+                // As in the store path: the general step repeats the access.
+                engine.stats.tlb_fallbacks += 1;
+                engine.refuse(Refusal::Walk, physical);
                 return false;
             }
             at += len;
