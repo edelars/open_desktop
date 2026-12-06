@@ -556,6 +556,11 @@ final class MachineController: ObservableObject, Identifiable {
 
     var hasSession: Bool { session != nil }
 
+    /// Resource edits are allowed only for a stopped Windows bundle with no local session or request in flight.
+    var allowsVcpuCountEdit: Bool {
+        config?.machineProfile == .windowsX64 && runState == .stopped && !hasSession && !requestInFlight
+    }
+
     /// The pid of the live VMHost of this machine, when the session knows it (the real client does). For the text "(pid N)" and the tests.
     var processID: pid_t? { session?.processID }
 

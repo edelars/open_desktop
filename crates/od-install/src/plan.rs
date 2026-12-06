@@ -12,8 +12,8 @@ use crate::limits::DiskRole;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-/// The Windows board has two vCPUs; Setup refuses one core (ISSUE-782).
-pub const VCPUS: u32 = 2;
+/// The default Windows board size; Setup requires at least two CPUs (ISSUE-782).
+pub const DEFAULT_VCPUS: u32 = 2;
 pub const DEFAULT_RAM_MIB: u32 = 4096;
 /// The most `--reset-restarts` this crate passes, and the default (a Windows
 /// installation resets the guest several times).
@@ -221,6 +221,8 @@ pub struct LaunchOptions {
     /// gives `--budget unlimited` (the runner's own spelling: the report then
     /// says `"budget": "unlimited"`). `Some(0)` is refused.
     pub budget: Option<u64>,
+    /// Number of Windows virtual CPUs (`--vcpus`); product launch plans allow 2 or 4.
+    pub vcpus: u32,
     /// `--reset-restarts`: how many guest resets one run survives. **For the
     /// installation modes** (it ends the run of a guest that resets forever;
     /// at most [`MAX_RESET_RESTARTS`]; required there, [`PlanError::RestartLimitRequired`]).
@@ -261,6 +263,7 @@ impl LaunchOptions {
     pub fn new(budget: u64) -> Self {
         Self {
             budget: Some(budget),
+            vcpus: DEFAULT_VCPUS,
             reset_restarts: Some(DEFAULT_RESET_RESTARTS),
             ram_mib: DEFAULT_RAM_MIB,
             turbo_compat32: false,
@@ -295,6 +298,8 @@ pub struct Tools<'a> {
 pub enum PlanError {
     ZeroBudget,
     ZeroRam,
+    /// The Windows product launch accepts only the configured 2- or 4-vCPU profiles.
+    InvalidVcpuCount(u32),
     TooManyRestarts,
     /// The target write cache on a launch of an installed system.
     OptionNotForInstalled(&'static str),
@@ -306,8 +311,7 @@ pub enum PlanError {
     /// An installed launch always exports the TPM state again, so it needs a path.
     MissingTpmStateOut,
     /// The automatic installation through VMHost gets no xHCI and no input
-    /// channel (it keeps the parallel two-vCPU loop, which is several times
-    /// faster; nobody types into it): `xhci`, `input_fd` or `frame_shm_fd` was set.
+    /// channel (nobody types into it): `xhci`, `input_fd` or `frame_shm_fd` was set.
     UnattendedHasNoInput,
     /// An installation mode needs `reset_restarts`; it was `None`.
     RestartLimitRequired,
@@ -322,6 +326,9 @@ impl fmt::Display for PlanError {
         match self {
             Self::ZeroBudget => f.write_str("budget must be positive"),
             Self::ZeroRam => f.write_str("memory must be positive"),
+            Self::InvalidVcpuCount(count) => {
+                write!(f, "vCPU count must be 2 or 4, got {count}")
+            }
             Self::TooManyRestarts => {
                 write!(f, "reset restarts must be at most {MAX_RESET_RESTARTS}")
             }
@@ -558,6 +565,9 @@ fn common_argv(
     if options.ram_mib == 0 {
         return Err(PlanError::ZeroRam);
     }
+    if !matches!(options.vcpus, 2 | 4) {
+        return Err(PlanError::InvalidVcpuCount(options.vcpus));
+    }
     if options
         .reset_restarts
         .is_some_and(|limit| limit > MAX_RESET_RESTARTS)
@@ -578,7 +588,7 @@ fn common_argv(
         "--guest".to_owned(),
         "windows".to_owned(),
         "--vcpus".to_owned(),
-        VCPUS.to_string(),
+        options.vcpus.to_string(),
         "--ram-mib".to_owned(),
         options.ram_mib.to_string(),
         "--nvme-pci".to_owned(),
@@ -676,8 +686,7 @@ fn push_idle_pacing(argv: &mut Vec<String>, topology: Topology) {
 /// How a launch executes the guest's vCPUs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExecutionMode {
-    /// The parallel two-vCPU loop (`--parallel`): several times faster than
-    /// the interleaved one.
+    /// The parallel Windows loop (`--parallel`), one host thread per vCPU.
     Parallel,
 }
 

@@ -461,14 +461,15 @@ private final class FakeWindows: WindowsInstallControlling {
 }
 
 final class WindowsLifecycleXCTests: XCTestCase {
-    private func make(_ status: WindowsInstallStatus, bootMedia: UInt8 = 1, pristine: Bool? = true) throws -> (Lifecycle, FakeWindows, FakeProfileRunner) {
+    private func make(_ status: WindowsInstallStatus, bootMedia: UInt8 = 1, pristine: Bool? = true,
+                      vcpuCount: UInt16 = 2) throws -> (Lifecycle, FakeWindows, FakeProfileRunner) {
         let windows = FakeWindows()
         windows.status = status
         windows.pristine = pristine
         let runner = FakeProfileRunner()
         let lifecycle = Lifecycle(runner: runner, lockFailure: nil, hostMemoryBytes: 64 << 30, windows: windows)
         _ = try send(lifecycle, .hello, id: 0)
-        let configure = ControlV2Configure(machineProfile: 128, memoryMiB: 4096, vcpuCount: 2, displayScreens: 1, bootMedia: bootMedia,
+        let configure = ControlV2Configure(machineProfile: 128, memoryMiB: 4096, vcpuCount: vcpuCount, displayScreens: 1, bootMedia: bootMedia,
                                            disks: [.init(source: 1, format: 1, writable: 1, name: Array("system.raw".utf8))])
         let output = try send(lifecycle, .configure(configure), id: 1)
         let responses = try output.frames.map { try ControlV2Response.parse($0) }
@@ -503,6 +504,10 @@ final class WindowsLifecycleXCTests: XCTestCase {
     }
 
     func testStartPassesTheModeAndRefusesAMediumWithoutAPreparation() throws {
+        let (fourCpu, fourCpuWindows, _) = try make(WindowsInstallStatus(phase: .absent), bootMedia: 0, vcpuCount: 4)
+        XCTAssertNil(try firstError(try send(fourCpu, .start(operationID: 0), id: 2)))
+        XCTAssertEqual(fourCpuWindows.startedWith.first?.vcpuCount, 4)
+
         // No state, `boot_media = 1`, an untouched target: never prepared.
         let (fresh, freshWindows, _) = try make(WindowsInstallStatus(phase: .absent), bootMedia: 1)
         let refused = try send(fresh, .start(operationID: 0), id: 2)

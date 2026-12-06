@@ -340,7 +340,8 @@ extension Lifecycle {
             // The installed system; the child clears `install/` when the decision says so, and the client drops `boot_media`.
             isInstallation = false
         }
-        let options = WindowsRunOptions(memoryMiB: UInt32(configuration.memoryMiB), installMode: isInstallation ? mode : nil)
+        let options = WindowsRunOptions(memoryMiB: UInt32(configuration.memoryMiB), vcpuCount: configuration.vcpuCount,
+                                        installMode: isInstallation ? mode : nil)
         do {
             try windows.startRun(options)
         } catch {

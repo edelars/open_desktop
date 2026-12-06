@@ -63,6 +63,7 @@ enum Route {
 struct Request {
     layout: BundleLayout,
     memory_mib: u32,
+    vcpus: u32,
     completion_source_com1: bool,
     completion_source_given: bool,
     reset_restarts: Option<u32>,
@@ -84,6 +85,7 @@ fn parse(args: &[String]) -> Result<Request, Failure> {
         &[
             "--bundle",
             "--memory-mib",
+            "--vcpus",
             "--completion-source",
             "--reset-restarts",
             "--budget",
@@ -111,6 +113,10 @@ fn parse(args: &[String]) -> Result<Request, Failure> {
     let memory_mib = options
         .number("--memory-mib", 1..=u64::from(u32::MAX))?
         .unwrap_or(DEFAULT_MEMORY_MIB) as u32;
+    let vcpus = options.number("--vcpus", 2..=4)?.unwrap_or(2) as u32;
+    if !matches!(vcpus, 2 | 4) {
+        return Err(Failure::usage("--vcpus must be 2 or 4"));
+    }
     let reset_restarts = options
         .number("--reset-restarts", 0..=u64::from(MAX_RESET_RESTARTS))?
         .map(|limit| limit as u32);
@@ -134,6 +140,7 @@ fn parse(args: &[String]) -> Result<Request, Failure> {
     Ok(Request {
         layout,
         memory_mib,
+        vcpus,
         completion_source_com1,
         completion_source_given: options.has_value("--completion-source"),
         reset_restarts,
@@ -347,6 +354,7 @@ fn launch(request: &Request, route: &Route) -> Result<Launch, Failure> {
     let mut options = LaunchOptions::new(1);
     options.budget = request.budget;
     options.ram_mib = request.memory_mib;
+    options.vcpus = request.vcpus;
     options.input_fd = request.input_fd;
     options.frame_shm_fd = request.frame_shm_fd;
     let fast_storage = request.fast_storage && matches!(route, Route::Install { .. });
@@ -963,6 +971,36 @@ mod tests {
 
     fn status() -> std::process::ExitStatus {
         std::process::ExitStatus::from_raw(0)
+    }
+
+    #[test]
+    fn vcpu_count_defaults_to_two_and_accepts_only_two_or_four() {
+        let scratch = Scratch::new();
+        let _layout = private_bundle(&scratch);
+        let bundle = scratch
+            .0
+            .join("machine.odvm")
+            .to_string_lossy()
+            .into_owned();
+        let request = parse(&["--bundle".into(), bundle.clone()]).unwrap();
+        assert_eq!(request.vcpus, 2);
+        let request = parse(&[
+            "--bundle".into(),
+            bundle.clone(),
+            "--vcpus".into(),
+            "4".into(),
+        ])
+        .unwrap();
+        assert_eq!(request.vcpus, 4);
+        for value in ["1", "3", "5"] {
+            let result = parse(&[
+                "--bundle".into(),
+                bundle.clone(),
+                "--vcpus".into(),
+                value.into(),
+            ]);
+            assert!(result.is_err(), "accepted --vcpus {value}");
+        }
     }
 
     #[test]

@@ -60,9 +60,10 @@ public enum WindowsInstallRules {
     }
 
     /// The `config.plist` of a Windows machine at creation (VM_BUNDLE 5.1): the disk `disks/system.raw` and the bookmark of the ISO.
-    public static func bundleConfig(name: String, memoryMiB: Int, bootMedia: Data?) -> BundleConfig {
+    public static func bundleConfig(name: String, memoryMiB: Int, bootMedia: Data?, vcpuCount: Int = BundleConfigLimits.windowsDefaultVcpuCount) -> BundleConfig {
         var config = BundleConfig(name: name, machineProfile: .windowsX64)
         config.memoryMiB = memoryMiB
+        config.vcpuCount = vcpuCount
         config.disks = [BundleDisk(location: .inBundle(name: BundleConfigLimits.windowsDiskName))]
         config.bootMedia = bootMedia
         return config

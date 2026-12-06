@@ -71,6 +71,20 @@ enum BundleRemovalError: Error, Equatable, CustomStringConvertible {
     }
 }
 
+enum VcpuCountEditError: Error, Equatable, CustomStringConvertible {
+    case notStopped
+    case invalidCount
+    case notWindowsProfile
+
+    var description: String {
+        switch self {
+        case .notStopped: return "The machine must be stopped before its CPU cores can be changed."
+        case .invalidCount: return "The CPU core count must be 2 or 4."
+        case .notWindowsProfile: return "CPU core editing is available only for Windows machines."
+        }
+    }
+}
+
 /// A failure for the screen: a fragment of a sentence in Russian (the title of the catalog entry), the explanation with the action, and the
 /// technical part kept apart (the banner and the sheets show the details on request).
 struct LibraryFailure: Equatable {
@@ -121,6 +135,8 @@ final class LibraryModel: ObservableObject {
     @Published var pendingInstallRetry: MachineController?
     /// "Завершить установку" (manual mode): the machine whose installation the sheet finishes.
     @Published var pendingInstallFinish: MachineController?
+    /// The stopped Windows machine whose vCPU count is being edited.
+    @Published var pendingVcpuEdit: MachineController?
     /// The wizard "Создать машину…" is open (S11-08b).
     @Published var presentingCreate = false
     /// A line about the library itself (a damaged or newer index, a failed add or delete), not about one machine.
@@ -175,6 +191,22 @@ final class LibraryModel: ObservableObject {
         setBanner(presentation: Self.banner(for: catalog.warnings))
         rebuild()
         machines.forEach { $0.refresh() }
+    }
+
+    /// Change only `vcpu_count` in a stopped Windows bundle. The store rereads under the bundle lock and preserves unknown keys.
+    func updateVcpuCount(for machine: MachineController, to count: Int) throws {
+        guard machine.allowsVcpuCountEdit else { throw VcpuCountEditError.notStopped }
+        guard BundleConfigLimits.windowsVcpuCounts.contains(count) else { throw VcpuCountEditError.invalidCount }
+        let updated = try BundleConfigStore.update(bundle: machine.entry.bundleURL) { config in
+            guard config.machineProfile == .windowsX64 else { return false }
+            guard config.vcpuCount != count else { return false }
+            config.vcpuCount = count
+            return true
+        }
+        guard updated.machineProfile == .windowsX64, updated.vcpuCount == count else { throw VcpuCountEditError.notWindowsProfile }
+        catalog.load()
+        setBanner(presentation: Self.banner(for: catalog.warnings))
+        rebuild()
     }
 
     /// The first warning of the catalog, as the words of the catalog of errors (S11-09).

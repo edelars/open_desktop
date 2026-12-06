@@ -77,6 +77,18 @@ final class WindowsRunnerXCTests: XCTestCase {
         waitFor("the soft stop ran to its end", timeout: 5) { FileManager.default.fileExists(atPath: out + "/exited") }
     }
 
+    func testRunPassesConfiguredVcpuCountWithoutInputChannels() throws {
+        let out = directory.path
+        let helper = try script("echo \"$@\" > \"\(out)/args\"\nexec sleep 30")
+        let runner = makeRunner(helper)
+        try runner.startRun(WindowsRunOptions(memoryMiB: 4096, vcpuCount: 4, installMode: .unattended))
+        waitFor("the helper started") { FileManager.default.fileExists(atPath: out + "/args") }
+        let arguments = try String(contentsOfFile: out + "/args", encoding: .utf8)
+        XCTAssertTrue(arguments.contains("--vcpus 4"), arguments)
+        XCTAssertFalse(arguments.contains("--input-fd"), "unattended execution creates no input or shared memory channel: \(arguments)")
+        _ = runner.stopRun()
+    }
+
     /// No firmware image (none configured, or the file is gone): `START` cannot start the helper; the error is ENOENT, nothing is spawned.
     func testRunWithoutAFirmwareImageIsRefusedBeforeTheSpawn() throws {
         let out = directory.path

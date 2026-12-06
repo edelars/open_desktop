@@ -679,14 +679,14 @@ public struct ControlV2Configure: Equatable {
         return nil
     }
 
-    /// Profile 128 (INSTALL_MESSAGES.md section 6): 4096...65536 MiB, two vCPUs, one screen, no network, audio, clipboard or shared
+    /// Profile 128 (INSTALL_MESSAGES.md section 6): 4096...65536 MiB, two or four vCPUs, one screen, no network, audio, clipboard or shared
     /// folders, exactly one writable image inside the bundle, `boot_media` 0 or 1. The first violation answers; `aux0` is the offset.
     func validateWindowsX64() -> ControlV2ValueError? {
         func config(_ offset: Int, _ what: String) -> ControlV2ValueError {
             ControlV2ValueError(.invalidConfig, aux0: UInt64(offset), detail: what)
         }
         guard (4_096...65_536).contains(memoryMiB) else { return config(4, "memory_mib") }
-        guard vcpuCount == 2 else { return config(8, "vcpu_count") }
+        guard vcpuCount == 2 || vcpuCount == 4 else { return config(8, "vcpu_count") }
         guard displayScreens == 1 else { return config(10, "display_screens") }
         guard network == 0 else { return config(12, "network") }
         guard audio == 0 else { return config(13, "audio") }

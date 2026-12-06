@@ -679,3 +679,11 @@
 "install.restart-confirm" = "Borrar y empezar de nuevo";
 "install.restart-button" = "Empezar de nuevo…";
 "install.cancel-preparation" = "Cancelar la preparación";
+"wizard.cpu-count" = "Núcleos de CPU";
+"wizard.cpu-count-2" = "2 núcleos";
+"wizard.cpu-count-4" = "4 núcleos";
+"create.cpu-count-invalid" = "Elige 2 o 4 núcleos de CPU.";
+"machine.cpu-count-edit" = "Cambiar núcleos de CPU…";
+"machine.cpu-count-title" = "Núcleos de CPU";
+"machine.cpu-count-stopped-note" = "Detén la máquina antes de cambiar sus núcleos de CPU. El valor nuevo se guarda en la configuración y se usa la próxima vez que se inicie.";
+"machine.cpu-count-save" = "Guardar";

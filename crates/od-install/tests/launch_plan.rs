@@ -7,8 +7,8 @@ use od_install::BundleLayout;
 use od_install::limits::DiskRole;
 use od_install::plan::{
     BootPaths, DEFAULT_RESET_RESTARTS, INSTALL_DISK_ORDER, INSTALL_TARGET_DISK_ID, InstallPaths,
-    LaunchOptions, MAX_RESET_RESTARTS, PlanError, RunFiles, Tools, Topology, TopologyStatus,
-    plan_install, plan_installed,
+    LaunchOptions, MAX_RESET_RESTARTS, ManualInstallPaths, PlanError, RunFiles, Tools, Topology,
+    TopologyStatus, plan_install, plan_installed, plan_manual_install,
 };
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -240,6 +240,14 @@ fn invalid_launches_are_refused() {
     let mut o = LaunchOptions::new(1);
     o.ram_mib = 0;
     assert_eq!(install(&o).err(), Some(PlanError::ZeroRam));
+    for count in [1, 3, 5] {
+        let mut options = LaunchOptions::new(1);
+        options.vcpus = count;
+        assert_eq!(
+            install(&options).err(),
+            Some(PlanError::InvalidVcpuCount(count))
+        );
+    }
     let mut o = LaunchOptions::new(1);
     o.reset_restarts = Some(33);
     assert_eq!(install(&o).err(), Some(PlanError::TooManyRestarts));
@@ -271,6 +279,60 @@ fn invalid_launches_are_refused() {
         .err(),
         Some(PlanError::MissingTpmStateOut)
     );
+}
+
+#[test]
+fn four_vcpus_are_passed_for_every_windows_launch_topology() {
+    let files = RunFiles::in_dir(Path::new("/R/run"));
+    let layout = BundleLayout::new("/R/Win.odvm");
+    let tools = Tools {
+        runner: Path::new("/bin/od-runner"),
+        firmware: Path::new("/fw/rom"),
+    };
+    let mut options = LaunchOptions::new(100);
+    options.vcpus = 4;
+    let unattended = plan_install(tools, &layout.install_paths(), &files, &options).unwrap();
+    assert!(
+        unattended
+            .argv
+            .windows(2)
+            .any(|pair| pair == ["--vcpus", "4"])
+    );
+    assert!(unattended.argv.iter().any(|arg| arg == "--parallel"));
+
+    let mut interactive = options.clone();
+    interactive.input_fd = Some(5);
+    interactive.frame_shm_fd = Some(6);
+    let manual = plan_manual_install(
+        tools,
+        &ManualInstallPaths {
+            media: "/R/media.raw".into(),
+            target: "/R/target.raw".into(),
+            nvram_in: "/R/nvram.bin".into(),
+            tpm_state_in: None,
+        },
+        &files,
+        &interactive,
+    )
+    .unwrap();
+    let installed = plan_installed(
+        tools,
+        &layout.boot_paths(Some("/R/payload.raw".into())),
+        &files,
+        &interactive,
+    )
+    .unwrap();
+    for plan in [manual, installed] {
+        assert!(plan.argv.windows(2).any(|pair| pair == ["--vcpus", "4"]));
+        assert!(plan.argv.iter().any(|arg| arg == "--parallel"));
+        assert!(plan.argv.iter().any(|arg| arg == "--xhci"));
+        assert!(plan.argv.windows(2).any(|pair| pair == ["--input-fd", "5"]));
+        assert!(
+            plan.argv
+                .windows(2)
+                .any(|pair| pair == ["--frame-shm-fd", "6"])
+        );
+    }
 }
 
 fn tools() -> Tools<'static> {

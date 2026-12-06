@@ -32,7 +32,8 @@ public enum BundleConfigLimits {
 
     // Profile `windows-x64` (VM_BUNDLE 3.2, 3.4 item 1; ADR-0034 D8, D9).
     public static let windowsMinMemoryMiB = 4_096
-    public static let windowsVcpuCount = 2
+    public static let windowsDefaultVcpuCount = 2
+    public static let windowsVcpuCounts = [2, 4]
     public static let windowsDiskName = "system.raw"
     public static let windowsMinDiskGiB = 64
     public static let windowsMaxDiskGiB = 1_023
@@ -67,8 +68,8 @@ public enum MachineProfile: String, CaseIterable {
     /// A profile with a guest operating system (not a test pattern).
     public var hasGuest: Bool { self == .windowsX64 }
 
-    /// `vcpu_count` that the profile requires (3.4 item 1).
-    public var vcpuCount: Int { self == .windowsX64 ? BundleConfigLimits.windowsVcpuCount : 1 }
+    /// Default `vcpu_count` for the profile (3.4 item 1).
+    public var vcpuCount: Int { self == .windowsX64 ? BundleConfigLimits.windowsDefaultVcpuCount : 1 }
 }
 
 public enum NetworkMode: String, CaseIterable {
@@ -546,8 +547,8 @@ public enum BundleConfigCodec {
         }
 
         // 3.4: cross-field rules.
-        guard vcpuCount == profile.vcpuCount else {
-            return invalid("vcpu_count", profile.hasGuest ? "must be 2 for windows-x64" : "must be 1 for a display test profile")
+        guard profile == .windowsX64 ? BundleConfigLimits.windowsVcpuCounts.contains(vcpuCount) : vcpuCount == profile.vcpuCount else {
+            return invalid("vcpu_count", profile.hasGuest ? "must be 2 or 4 for windows-x64" : "must be 1 for a display test profile")
         }
         if profile == .windowsX64 {
             // 3.4 item 1: the fixed shape of the profile.

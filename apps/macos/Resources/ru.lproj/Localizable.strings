@@ -685,3 +685,11 @@
 "install.restart-confirm" = "Очистить и начать заново";
 "install.restart-button" = "Начать заново…";
 "install.cancel-preparation" = "Отменить подготовку";
+"wizard.cpu-count" = "Ядра процессора";
+"wizard.cpu-count-2" = "2 ядра";
+"wizard.cpu-count-4" = "4 ядра";
+"create.cpu-count-invalid" = "Выберите 2 или 4 ядра процессора.";
+"machine.cpu-count-edit" = "Изменить число ядер…";
+"machine.cpu-count-title" = "Ядра процессора";
+"machine.cpu-count-stopped-note" = "Остановите VM перед изменением числа ядер. Новое значение сохранится в конфигурации и применится при следующем запуске.";
+"machine.cpu-count-save" = "Сохранить";

@@ -477,6 +477,19 @@ final class BundleConfigXCTests: XCTestCase {
         guard case .invalid = BundleConfigCodec.parse(data: text) else { return XCTFail("vcpu 2 on a test profile") }
     }
 
+    func testWindowsProfileAllowsFourVcpusAndRejectsThree() throws {
+        let four = windowsConfig { $0.vcpuCount = 4 }
+        let data = try PropertyListSerialization.data(fromPropertyList: BundleConfigCodec.plistDictionary(for: four), format: .xml, options: 0)
+        guard case .valid(let parsed) = BundleConfigCodec.parse(data: data) else { return XCTFail("4 vCPUs are valid") }
+        XCTAssertEqual(parsed.vcpuCount, 4)
+        XCTAssertEqual(parsed.controlConfigure().vcpuCount, 4)
+
+        let three = windowsConfig { $0.vcpuCount = 3 }
+        let invalid = try PropertyListSerialization.data(fromPropertyList: BundleConfigCodec.plistDictionary(for: three), format: .xml, options: 0)
+        guard case .invalid(let issue) = BundleConfigCodec.parse(data: invalid) else { return XCTFail("3 vCPUs are outside the Windows choices") }
+        XCTAssertEqual(issue.field, "vcpu_count")
+    }
+
     func testWindowsProfileFixedShapeIsEnforcedOnRead() throws {
         func state(_ edit: (inout BundleConfig) -> Void) throws -> BundleConfigState {
             BundleConfigCodec.parse(data: try PropertyListSerialization.data(

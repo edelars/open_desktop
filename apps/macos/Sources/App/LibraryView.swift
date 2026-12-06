@@ -140,6 +140,9 @@ struct LibraryView: View {
         .sheet(item: $model.pendingDelete) { machine in
             DeleteMachineSheet(machine: machine, model: model)
         }
+        .sheet(item: $model.pendingVcpuEdit) { machine in
+            VcpuCountEditSheet(machine: machine, model: model)
+        }
         .sheet(isPresented: $model.presentingCreate) {
             CreateMachineWizard(library: model) { model.presentingCreate = false }
         }
@@ -283,12 +286,68 @@ struct MachineActionButtons: View {
             .help(AppLocalization.string("Завершить процесс VMHost, который не дошёл до состояния «Запущена»",
                                          defaultValue: "Terminate the VMHost process if it never reaches the Running state"))
             .disabled(!(machine?.allows(.abort) ?? false))
+        if let machine, machine.config?.machineProfile == .windowsX64 {
+            Divider()
+            Button { model.pendingVcpuEdit = machine } label: {
+                Label(AppLocalization.string("machine.cpu-count-edit", defaultValue: "Change CPU cores…"), systemImage: "cpu")
+            }
+            .disabled(!machine.allowsVcpuCountEdit)
+        }
         if includeDelete {
             Divider()
             Button(role: .destructive) { model.pendingDelete = machine } label: {
                 Label(AppLocalization.string("Удалить VM…", defaultValue: "Remove VM…"), systemImage: "trash")
             }
                 .disabled(!(machine?.allows(.delete) ?? false))
+        }
+    }
+}
+
+private struct VcpuCountEditSheet: View {
+    @ObservedObject var machine: MachineController
+    @ObservedObject var model: LibraryModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var selectedCount: Int
+    @State private var failure: String?
+
+    init(machine: MachineController, model: LibraryModel) {
+        self.machine = machine
+        self.model = model
+        _selectedCount = State(initialValue: machine.config?.vcpuCount ?? BundleConfigLimits.windowsDefaultVcpuCount)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(AppLocalization.string("machine.cpu-count-title", defaultValue: "CPU cores")).font(.title3).bold()
+            Text(AppLocalization.string("machine.cpu-count-stopped-note", defaultValue: "Stop the machine before changing its CPU cores. The new value is saved to its configuration and used the next time it starts."))
+                .font(.callout).foregroundColor(.secondary)
+            Picker(AppLocalization.string("wizard.cpu-count", defaultValue: "CPU cores"), selection: $selectedCount) {
+                Text(AppLocalization.string("wizard.cpu-count-2", defaultValue: "2 cores")).tag(2)
+                Text(AppLocalization.string("wizard.cpu-count-4", defaultValue: "4 cores")).tag(4)
+            }
+            .pickerStyle(.segmented)
+            if let failure {
+                Text(failure).font(.callout).foregroundColor(.red).textSelection(.enabled)
+            }
+            HStack {
+                Button(AppLocalization.string("Отмена", defaultValue: "Cancel")) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Spacer()
+                Button(AppLocalization.string("machine.cpu-count-save", defaultValue: "Save"), action: save)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!machine.allowsVcpuCountEdit)
+            }
+        }
+        .padding(20)
+        .frame(width: 420)
+    }
+
+    private func save() {
+        do {
+            try model.updateVcpuCount(for: machine, to: selectedCount)
+            dismiss()
+        } catch {
+            failure = (error as? CustomStringConvertible)?.description ?? String(describing: error)
         }
     }
 }

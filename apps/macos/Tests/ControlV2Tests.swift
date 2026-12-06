@@ -544,10 +544,12 @@ final class ControlV2XCTests: XCTestCase {
             return value
         }
         XCTAssertNil(windows().validate(allowWindowsX64: true))
+        XCTAssertNil(windows { $0.vcpuCount = 4 }.validate(allowWindowsX64: true))
         // The VMHost does not accept the profile until slice 6: without the flag it is an unknown profile (offset 0).
         XCTAssertEqual(windows().validate()?.aux0, 0)
         XCTAssertEqual(windows { $0.memoryMiB = 4095 }.validate(allowWindowsX64: true)?.aux0, 4)
         XCTAssertEqual(windows { $0.vcpuCount = 1 }.validate(allowWindowsX64: true)?.aux0, 8)
+        XCTAssertEqual(windows { $0.vcpuCount = 3 }.validate(allowWindowsX64: true)?.aux0, 8)
         XCTAssertEqual(windows { $0.displayScreens = 2 }.validate(allowWindowsX64: true)?.aux0, 10)
         XCTAssertEqual(windows { $0.network = 1 }.validate(allowWindowsX64: true)?.aux0, 12)
         XCTAssertEqual(windows { $0.audio = 1 }.validate(allowWindowsX64: true)?.aux0, 13)

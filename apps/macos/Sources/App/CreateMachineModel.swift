@@ -135,6 +135,8 @@ final class CreateMachineModel: ObservableObject {
         didSet { if profile != oldValue { profileDidChange() } }
     }
     @Published var memoryMiB: Int
+    /// Guest vCPU count for `windows-x64`; test profiles stay at one.
+    @Published var vcpuCount: Int
     /// Profile `windows-x64` only. `manual` is the default (ADR-0034 after the owner's decision).
     @Published var installMode: InstallMode = .default
     /// The account of a manual installation (`ManualAccount.default`; the probe X1 may change that constant).
@@ -159,6 +161,7 @@ final class CreateMachineModel: ObservableObject {
         self.environment = environment
         self.name = name
         self.profile = .displayTestPattern
+        self.vcpuCount = MachineProfile.displayTestPattern.vcpuCount
         self.memoryMiB = BundleConfigLimits.defaultMemoryMiB
         self.diskEnabled = false
         self.diskCapacityBytes = Self.defaultDiskCapacityBytes
@@ -185,6 +188,7 @@ final class CreateMachineModel: ObservableObject {
     var stepCount: Int { activeSteps.count }
 
     private func profileDidChange() {
+        vcpuCount = profile.vcpuCount
         if profile.hasGuest {
             diskEnabled = true
             if memoryMiB < BundleConfigLimits.windowsMinMemoryMiB { memoryMiB = BundleConfigLimits.windowsMinMemoryMiB }
@@ -370,6 +374,11 @@ final class CreateMachineModel: ObservableObject {
     }
 
     private func memoryIssues() -> [CreateMachineIssue] {
+        let allowedVcpuCounts = profile.hasGuest ? BundleConfigLimits.windowsVcpuCounts : [profile.vcpuCount]
+        if !allowedVcpuCounts.contains(vcpuCount) {
+            return [error(.memory, AppLocalization.string(
+                "create.cpu-count-invalid", defaultValue: "Choose either 2 or 4 CPU cores."))]
+        }
         let minimum = profile.hasGuest ? BundleConfigLimits.windowsMinMemoryMiB : BundleConfigLimits.minMemoryMiB
         let maximum = BundleConfigLimits.maxMemoryMiB
         if memoryMiB < minimum || memoryMiB > maximum {
@@ -495,7 +504,7 @@ final class CreateMachineModel: ObservableObject {
         config.memoryMiB = memoryMiB
         if profile == .windowsX64, let isoURL, let isoBookmark {
             // VM_BUNDLE 5.1 (profile `windows-x64`): the session of the creation configures the final machine, with its disk and `boot_media`.
-            config = WindowsInstallRules.bundleConfig(name: name, memoryMiB: memoryMiB, bootMedia: isoBookmark)
+            config = WindowsInstallRules.bundleConfig(name: name, memoryMiB: memoryMiB, bootMedia: isoBookmark, vcpuCount: vcpuCount)
             let secret = asksAccount ? ControlV2Secret.utf8(of: password) : nil
             let install = CreateMachineInstallPlan(
                 mode: installMode, manualAccount: manualAccount, isoURL: isoURL, user: asksAccount ? userName : "", password: secret)
@@ -541,7 +550,7 @@ final class CreateMachineModel: ObservableObject {
              AppLocalization.format("create.summary-memory-value", defaultValue: "%ld MiB", arguments: [memoryMiB])),
         ]
         if profile.hasGuest {
-            lines.append((AppLocalization.string("create.summary-cpus", defaultValue: "Processors"), "2"))
+            lines.append((AppLocalization.string("create.summary-cpus", defaultValue: "Processors"), String(vcpuCount)))
         }
         lines += [
             (AppLocalization.string("create.summary-disk", defaultValue: "Disk"), diskEnabled

@@ -39,7 +39,7 @@
 
 | Путь | Владелец записи | Содержимое |
 |---|---|---|
-| `config.plist` | приложение или CLI (последним при создании; [VM_BUNDLE §5.1](../specs/VM_BUNDLE.md#51-создание-bundle-порядок-видимости)) | `machine_profile = windows-x64`, `vcpu_count = 2`, `memory_mib`, `disks = [disks/system.raw]`, `boot_media` (bookmark ISO — **источник конвертации**, не подключённый гостю носитель). `boot_media` присутствует, пока установка не завершена; приложение убирает его после `completed` |
+| `config.plist` | приложение или CLI (последним при создании; [VM_BUNDLE §5.1](../specs/VM_BUNDLE.md#51-создание-bundle-порядок-видимости)) | `machine_profile = windows-x64`, `vcpu_count = 2` по умолчанию или выбранные `4`, `memory_mib`, `disks = [disks/system.raw]`, `boot_media` (bookmark ISO — **источник конвертации**, не подключённый гостю носитель). `boot_media` присутствует, пока установка не завершена; приложение убирает его после `completed` |
 | `disks/system.raw` | VMHost (`PREPARE_DISK`) | Целевой диск. Размер — «ровно N GiB» из выбора пользователя (D8) |
 | `install/` | VMHost (дочерний `windows-install`); существует только пока идёт установка | см. ниже. Отдельного файла блокировки нет: используется `lock` bundle ([VM_BUNDLE §2.1](../specs/VM_BUNDLE.md#21-lock)), дочернему процессу он передаётся как `--lock-fd` |
 | `install/media.raw` | `windows-install prepare` | Сконвертированный ISO с ответ-файлом (GPT, один раздел Microsoft Basic Data, FAT32, [ADR-0012](ADR-0012-install-media-transport.md)); порядка 9 ГБ; `unattended` и `manual` с вариантом V2: **содержит пароль** в ответ-файле. Менее 32 GiB. Режим `manual`: ответ-файл минимальный (раздел «Режимы установки»), без `od8prep.cmd` |
@@ -233,7 +233,7 @@
 | D6 | Ключ продукта не запрашивается; редакция выбирается индексом образа | ответ-файл без `ProductKey` |
 | D7 | Режим `unattended`: язык и раскладка — `en-US`. Режим `manual`: выбирает пользователь (G7) | ответ-файл |
 | D8 | Диск: по умолчанию и минимум 64 GiB; максимум 1023 GiB (предел генератора ответ-файла: DiskPart печатает больший диск в TB) | [VM_BUNDLE §3.2](../specs/VM_BUNDLE.md#32-таблица-полей), [CLI.md](../specs/CLI.md) |
-| D9 | Память по умолчанию 4096 MiB (минимум профиля 4096 MiB: Windows 11 стартует с 4096 МиБ, [WINDOWS_PLATFORM_REQUIREMENTS](../specs/WINDOWS_PLATFORM_REQUIREMENTS.md)); 2 vCPU фиксировано | [VM_BUNDLE §3.2](../specs/VM_BUNDLE.md#32-таблица-полей) |
+| D9 | Память по умолчанию 4096 MiB (минимум профиля 4096 MiB: Windows 11 стартует с 4096 МиБ, [WINDOWS_PLATFORM_REQUIREMENTS](../specs/WINDOWS_PLATFORM_REQUIREMENTS.md)); vCPU по умолчанию 2, пользователь может выбрать 2 или 4 | [VM_BUNDLE §3.2](../specs/VM_BUNDLE.md#32-таблица-полей) |
 | D10 | Диск профиля `windows-x64` без гарантии durability (исключение из disk gate), с предупреждением | раздел «Политика дисков» |
 | D11 | NVRAM и TPM хранятся в bundle в промежуточном формате (сырой снимок, атомарная замена) до S9-26 и S9-27; BitLocker и шифрование устройства отключены ответ-файлом (`PreventDeviceEncryption`) | раскладка выше |
 | D12 | `od-runner` включается в `.app` как переходный helper (`Contents/Helpers/od-runner`) **только в dev- и debug-сборках** | ISSUE-807; без helper профиль отвечает `unsupported` |
@@ -245,7 +245,7 @@
 
 ## Control
 
-- `CONFIGURE.machine_profile` для `windows-x64` — `128` (значение `64` занято wire-профилем control v3). Профиль требует `vcpu_count = 2`, `display_screens = 1`, `disk_count = 1` (слот 0, образ внутри bundle, `writable = 1`), `memory_mib` 4096–65536, `network = audio = clipboard_sync = 0`, `shared_folder_count = 0`; `boot_media` — `0` или `1` ([CONTROL_PROTOCOL_V2 §6.1](../../protocols/control/CONTROL_PROTOCOL_V2.md#61-configure-1588-байт)).
+- `CONFIGURE.machine_profile` для `windows-x64` — `128` (значение `64` занято wire-профилем control v3). Профиль требует `vcpu_count = 2` или `4`, `display_screens = 1`, `disk_count = 1` (слот 0, образ внутри bundle, `writable = 1`), `memory_mib` 4096–65536, `network = audio = clipboard_sync = 0`, `shared_folder_count = 0`; `boot_media` — `0` или `1` ([CONTROL_PROTOCOL_V2 §6.1](../../protocols/control/CONTROL_PROTOCOL_V2.md#61-configure-1588-байт)).
 - `READY profile` остаётся `2`. Поле называет документ с wire-форматом жизненного цикла, а не множество профилей машины: пометка «только тестовые профили» в §4 п. 3 сужается до «профили 1–32 test-only; профиль 128 — нетестовый, описан ADR-0034». Новый номер в `READY` сломал бы клиентов, проверяющих `== 2`. Клиент определяет поддержку профиля 128 по ответу на `CONFIGURE`: прежний VMHost отвечает `invalid_config`, VMHost без helper — `unsupported`. Это решение подлежит ревью ([ISSUE-807](../KNOWN_ISSUES.md#issue-807)).
 - Новые сообщения: `PREPARE_INSTALL` (флаг `manual`, бит 0), `FINISH_INSTALL` (kind 15, без payload), событие `INSTALL_PHASE` (флаг `manual`, бит 2), использование `PROGRESS` с `request_kind = 14`, пять кодов `ERROR` (27–31, новый `install_incomplete`) — [INSTALL_MESSAGES.md](../../protocols/control/INSTALL_MESSAGES.md). Ввод и кадр исполнителя — [EXECUTOR_CHANNELS_V1.md](../../protocols/control/EXECUTOR_CHANNELS_V1.md); `ACCEPT.GUEST_DELIVERY = 1` для профиля 128 — [INPUT_TRANSPORT_V2 §2](../../protocols/control/INPUT_TRANSPORT_V2.md).
 - `boot_media` для профиля 128 — источник конвертации: `ATTACH_RESOURCE(boot_media)` передаёт дескриптор ISO, нужный только `PREPARE_INSTALL`; гостю ISO не подаётся ([CONTROL_PROTOCOL_V2 §8](../../protocols/control/CONTROL_PROTOCOL_V2.md#8-attach_resource)).
@@ -293,7 +293,7 @@
 | № | Противоречие | Как закрыто |
 |---|---|---|
 | E1 | `boot_media` — «подключённый ISO» против преобразованного носителя | **Закрыто контрактом**: `boot_media` — источник конвертации ([VM_BUNDLE §3.2](../specs/VM_BUNDLE.md#32-таблица-полей)) |
-| E2 | `vcpu_count`: плате Windows нужно ≥ 2, product ABI — ровно 1 | Профиль `windows-x64` фиксирует 2; противоречие product ABI остаётся до замены маршрута |
+| E2 | `vcpu_count`: плате Windows нужно ≥ 2, product ABI — ровно 1 | Профиль `windows-x64` допускает 2 или 4; противоречие product ABI остаётся до замены маршрута |
 | E3 | Control v3 непригоден для установки | Закреплено как причина отказа от Product Session; открыто до замены маршрута |
 | E4 | `firmware/` и `tpm/` зарезервированы до S9-26/27 | Промежуточный формат для профиля; открыто до S9-26/27 |
 | E5 | Disk gate | **Закрыто исключением для профиля** (D10); ISSUE-055 остаётся |

@@ -679,3 +679,11 @@
 "install.restart-confirm" = "Erase and Start Over";
 "install.restart-button" = "Start Over…";
 "install.cancel-preparation" = "Cancel Preparation";
+"wizard.cpu-count" = "CPU cores";
+"wizard.cpu-count-2" = "2 cores";
+"wizard.cpu-count-4" = "4 cores";
+"create.cpu-count-invalid" = "Choose either 2 or 4 CPU cores.";
+"machine.cpu-count-edit" = "Change CPU cores…";
+"machine.cpu-count-title" = "CPU cores";
+"machine.cpu-count-stopped-note" = "Stop the machine before changing its CPU cores. The new value is saved to its configuration and used the next time it starts.";
+"machine.cpu-count-save" = "Save";

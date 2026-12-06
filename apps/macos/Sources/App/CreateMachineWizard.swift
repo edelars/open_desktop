@@ -181,6 +181,13 @@ struct CreateMachineWizard: View {
     private var memoryStep: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(AppLocalization.string("Память", defaultValue: "Memory")).font(.headline)
+            if model.profile.hasGuest {
+                Picker(AppLocalization.string("wizard.cpu-count", defaultValue: "CPU cores"), selection: $model.vcpuCount) {
+                    Text(AppLocalization.string("wizard.cpu-count-2", defaultValue: "2 cores")).tag(2)
+                    Text(AppLocalization.string("wizard.cpu-count-4", defaultValue: "4 cores")).tag(4)
+                }
+                .pickerStyle(.segmented)
+            }
             HStack {
                 TextField(AppLocalization.string("МиБ", defaultValue: "MiB"), value: $model.memoryMiB, format: .number.grouping(.never))
                     .textFieldStyle(.roundedBorder)

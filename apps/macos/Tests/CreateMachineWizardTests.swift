@@ -604,15 +604,16 @@ final class CreateMachineWizardXCTests: XCTestCase {
 
     // MARK: profile windows-x64 (slice 7a)
 
-    private func makeISO() throws -> URL {
-        let url = root.appendingPathComponent("install.iso")
+    private func makeISO(named name: String = "install.iso") throws -> URL {
+        let url = root.appendingPathComponent(name)
         try Data(repeating: 0x5A, count: 4096).write(to: url)
         return url
     }
 
     /// The plan of the wizard for the profile, walked through the real model (an injected picker; the bookmark is plain: no sandbox here).
     private func makeWindowsPlan(
-        name: String, mode: InstallMode, account: ManualAccount = .default, user: String = "od8", password: String = "pw-1"
+        name: String, mode: InstallMode, account: ManualAccount = .default, user: String = "od8", password: String = "pw-1",
+        vcpuCount: Int = 2
     ) throws -> CreateMachinePlan {
         let iso = try makeISO()
         var environment = CreateMachineEnvironment(hostMemoryBytes: 64 << 30, defaultDirectory: library, availableSpace: { _ in 1 << 40 })
@@ -620,6 +621,7 @@ final class CreateMachineWizardXCTests: XCTestCase {
         environment.makeBookmark = { try $0.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) }
         let model = CreateMachineModel(environment: environment, name: name)
         model.profile = .windowsX64
+        model.vcpuCount = vcpuCount
         model.installMode = mode
         model.manualAccount = account
         XCTAssertTrue(model.advance()) // name
@@ -674,6 +676,20 @@ final class CreateMachineWizardXCTests: XCTestCase {
         XCTAssertEqual(config.machineProfile, .windowsX64)
         XCTAssertEqual(config.vcpuCount, 2)
         XCTAssertNotNil(config.bootMedia)
+    }
+
+    func testWindowsFourCoreSelectionIsSentAndStored() throws {
+        let plan = try makeWindowsPlan(name: "Win-4", mode: .manual, account: .none, vcpuCount: 4)
+        XCTAssertEqual(plan.config.vcpuCount, 4)
+        XCTAssertEqual(plan.creationConfigure.vcpuCount, 4)
+
+        let session = FakeCreationSession()
+        let executor = fakeExecutor(plan: plan, session: session)
+        executor.start()
+        waitUntil("the end of the four-core creation") { isFinished(executor) }
+        XCTAssertEqual(executor.phase, .succeeded)
+        guard case .valid(let saved) = BundleConfigCodec.read(bundle: plan.bundleURL) else { return XCTFail("config.plist") }
+        XCTAssertEqual(saved.vcpuCount, 4)
     }
 
     func testWindowsManualCreationSendsTheManualFlagWithOrWithoutAccount() throws {
@@ -780,8 +796,9 @@ final class CreateMachineWizardXCTests: XCTestCase {
         let retry = InstallRetryModel(bundleURL: bundle, config: created.config, mode: .unattended, pickISO: { nil }, resolveBookmark: { _ in nil })
         XCTAssertFalse(retry.canConfirm, "the ISO is chosen again when the bookmark cannot be resolved")
         XCTAssertTrue(retry.issues.contains { $0.contains("ISO") })
-        let iso = try makeISO()
-        let picking = InstallRetryModel(bundleURL: bundle, config: created.config, mode: .unattended, pickISO: { iso }, resolveBookmark: { _ in nil })
+        let iso = try makeISO(named: "replacement.iso")
+        let picking = InstallRetryModel(bundleURL: bundle, config: created.config, mode: .unattended, pickISO: { iso },
+                                        resolveBookmark: { _ in nil }, makeBookmark: { _ in Data("replacement-bookmark".utf8) })
         picking.chooseISO()
         XCTAssertFalse(picking.canConfirm, "the password is asked again")
         picking.userName = "od8"; picking.password = "again"; picking.passwordConfirmation = "again"

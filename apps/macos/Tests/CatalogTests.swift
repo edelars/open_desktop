@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 import XCTest
 @testable import ODShared
+@testable import OpenDesktop
 
 // Tests of Shared/Catalog.swift (S11-06a): the index `Library.plist` of docs/specs/VM_BUNDLE.md section 8. A temporary directory stands
 // in for `~/Library/Application Support/OpenDesktop` and `~/Documents/Open Desktop`; the user's real library is never touched.
@@ -24,6 +25,16 @@ final class CatalogXCTests: XCTestCase {
     }
 
     private func makeCatalog() -> Catalog { Catalog(indexURL: indexURL, defaultDirectory: defaultDirectory) }
+
+    private func makeWindowsBundle(_ name: String) throws -> URL {
+        let bundle = defaultDirectory.appendingPathComponent("\(name).odvm", isDirectory: true)
+        try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
+        var config = BundleConfig(name: name, machineProfile: .windowsX64)
+        config.memoryMiB = 4096
+        config.disks = [BundleDisk(location: .inBundle(name: BundleConfigLimits.windowsDiskName))]
+        try BundleConfigStore.write(config, bundle: bundle, mode: .create)
+        return bundle
+    }
 
     private func bookmarkData(for url: URL) throws -> Data {
         try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
@@ -93,6 +104,31 @@ final class CatalogXCTests: XCTestCase {
         catalog.load()
         XCTAssertEqual(catalog.entries, [])
         XCTAssertEqual(catalog.warnings, [])
+    }
+
+    func testStoppedWindowsMachineCanChangeCpuCountUnderItsBundleLock() throws {
+        let bundle = try makeWindowsBundle("Win")
+        let catalog = makeCatalog()
+        try catalog.add(bundle: bundle)
+        let vmhost = VMHostLocation(url: root.appendingPathComponent("od-vmhost"), source: .argument, isExecutable: false)
+        let model = LibraryModel(catalog: catalog, vmhost: vmhost)
+        model.load()
+        let machine = try XCTUnwrap(model.machines.first)
+        XCTAssertTrue(machine.allowsVcpuCountEdit)
+
+        let otherProcess = try BundleWriterLock.acquire(bundle: bundle)
+        XCTAssertThrowsError(try model.updateVcpuCount(for: machine, to: 4), "a running VMHost or another editor owns the bundle lock")
+        guard case .valid(let unchanged) = BundleConfigCodec.read(bundle: bundle) else { return XCTFail("config remains valid") }
+        XCTAssertEqual(unchanged.vcpuCount, 2)
+        otherProcess.release()
+
+        try model.updateVcpuCount(for: machine, to: 4)
+
+        XCTAssertEqual(machine.config?.vcpuCount, 4, "the refreshed library row sees the saved value before the next start")
+        guard case .valid(let saved) = BundleConfigCodec.read(bundle: bundle) else { return XCTFail("updated config.plist") }
+        XCTAssertEqual(saved.vcpuCount, 4)
+        XCTAssertEqual(saved.name, "Win")
+        XCTAssertEqual(saved.machineProfile, .windowsX64)
     }
 
     func testTheOrderOfTheIndexIsKeptAndRescanAppendsNewBundlesAtTheEnd() throws {

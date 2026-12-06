@@ -180,10 +180,10 @@ struct Options {
     /// controller while the ROM runs (`--xhci-keys`, see [`parse_xhci_keys`]).
     xhci_keys: Vec<(u8, bool)>,
     scheduled_xhci: Vec<(u64, u8, bool)>,
-    /// `--input-fd N` (with `--xhci`, unified Windows, two vCPUs): the read end of the input
+    /// `--input-fd N` (with `--xhci`, unified Windows, 2..=4 vCPUs): the read end of the input
     /// channel (EXECUTOR_CHANNELS_V1 section 2).
     input_fd: Option<i32>,
-    /// `--frame-shm-fd N` (unified Windows, two vCPUs): the shared-memory frame channel
+    /// `--frame-shm-fd N` (unified Windows, 2..=4 vCPUs): the shared-memory frame channel
     /// (EXECUTOR_CHANNELS_V1 section 3), and `--frame-interval-ms` its shortest real-time period.
     frame_shm_fd: Option<i32>,
     frame_interval: std::time::Duration,
@@ -487,7 +487,9 @@ pub fn run(args: &[String]) -> ExitCode {
         Err(detail) => return emit(failure("invalid_input", "arguments", detail), 3),
     };
     if options.vcpus > 2 {
-        eprintln!("--vcpus > 2: diagnostic only, not supported");
+        eprintln!(
+            "--vcpus 3..=4: experimental diagnostic configuration; product support is pending S6-38 validation"
+        );
     }
     if options.stop_on_sigterm {
         match crate::host_stop::install() {
@@ -1927,12 +1929,12 @@ struct Diagnostics {
     epoch: Option<crate::published_epoch::SharedEpoch>,
 }
 
-/// Whether a launch is a candidate of the parallel two-vCPU Windows loop with the install route's
+/// Whether a launch is a candidate of the parallel multi-vCPU Windows loop with the install route's
 /// disk sets (the medium, the target and the payload: up to two disks besides the first), which is
 /// where the phase journal, `--reset-restarts` and the channels are supported. **One definition**
 /// for the argument parser and for `boot`.
 fn is_parallel_candidate(parallel: bool, vcpus: usize, extra_disks: usize) -> bool {
-    cfg!(feature = "s8-20-nvme-fixture") && parallel && vcpus == 2 && extra_disks <= 2
+    cfg!(feature = "s8-20-nvme-fixture") && parallel && (2..=4).contains(&vcpus) && extra_disks <= 2
 }
 
 /// `--com1-live` is a file of its own: not the image and not `--com1-out`, by what the paths name
@@ -3817,12 +3819,13 @@ fn parse(args: &[String]) -> Result<Options, String> {
     if input_fd.is_some() && (xhci_keys.is_some() || !scheduled_xhci.is_empty()) {
         return Err("--input-fd cannot be combined with --xhci-keys or --xhci-keys-at".to_owned());
     }
-    // The two-vCPU Windows loops serve the controller themselves (between quanta, on BAR0 writes,
+    // The multi-vCPU Windows loops serve the controller themselves (between quanta, on BAR0 writes,
     // while idle), so an installed system keeps its xHCI with no input source behind it; the other
     // unified boards only have the diagnostic schedule to feed the controller. `--xhci-keys` types
     // only in the firmware loop, so in the unified loop it stays refused: its keys would be lost.
-    let controller_alone_ok =
-        guest == Some(od_machine::UnifiedGuest::Windows) && vcpus == Some(2) && xhci_keys.is_none();
+    let controller_alone_ok = guest == Some(od_machine::UnifiedGuest::Windows)
+        && vcpus.is_some_and(|count| (2..=4).contains(&count))
+        && xhci_keys.is_none();
     if unified && xhci && scheduled_xhci.is_empty() && input_fd.is_none() && !controller_alone_ok {
         return Err(
             "--xhci with --cpu-loop unified requires feature-gated scheduled input".to_owned(),
@@ -3879,21 +3882,26 @@ fn parse(args: &[String]) -> Result<Options, String> {
     if tpm_log && !tpm {
         return Err("--tpm-log requires --tpm".to_owned());
     }
-    // The stop is polled at the quantum boundaries of the two-vCPU Windows loops (interleaved
+    // The stop is polled at the quantum boundaries of the multi-vCPU Windows loops (interleaved
     // and parallel), where a running guest always has them (timer ticks); the single-vCPU unified
     // loop has no boundary while nothing but the budget bounds a quantum, so it is refused.
     if stop_on_sigterm
-        && (!unified || guest != Some(od_machine::UnifiedGuest::Windows) || vcpus != Some(2))
+        && (!unified
+            || guest != Some(od_machine::UnifiedGuest::Windows)
+            || !matches!(vcpus, Some(2..=4)))
     {
         return Err(
-            "--stop-on-sigterm requires --cpu-loop unified --guest windows --vcpus 2".to_owned(),
+            "--stop-on-sigterm requires --cpu-loop unified --guest windows --vcpus 2..=4"
+                .to_owned(),
         );
     }
     if idle_pacing == Some(IdlePacing::Realtime)
-        && (!unified || guest != Some(od_machine::UnifiedGuest::Windows) || vcpus != Some(2))
+        && (!unified
+            || guest != Some(od_machine::UnifiedGuest::Windows)
+            || !matches!(vcpus, Some(2..=4)))
     {
         return Err(
-            "--idle-pacing requires --cpu-loop unified --guest windows --vcpus 2".to_owned(),
+            "--idle-pacing requires --cpu-loop unified --guest windows --vcpus 2..=4".to_owned(),
         );
     }
     if idle_pacing == Some(IdlePacing::Realtime) && !stop_on_sigterm {
@@ -4074,14 +4082,14 @@ fn parse(args: &[String]) -> Result<Options, String> {
     if !extra_disks.is_empty()
         && (!unified
             || guest != Some(od_machine::UnifiedGuest::Windows)
-            || !(1..=2).contains(&vcpus)
+            || !(1..=4).contains(&vcpus)
             || !nvme_pci
-            || (parallel && !parallel_candidate)
+            || (parallel && (!parallel_candidate || vcpus < 2))
             || nvram_reboot_out.is_some()
             || reboot_cycles.is_some())
     {
         return Err(
-            "multiple --disk requires S8-20 fixture unified Windows with --nvme-pci and either one or two vCPUs interleaved or two vCPUs in --parallel (a disk set of the install route: [target], [media, target] or [media, target, payload])".to_owned(),
+            "multiple --disk requires S8-20 fixture unified Windows with --nvme-pci and 1..=4 interleaved or 2..=4 parallel vCPUs (a disk set of the install route: [target], [media, target] or [media, target, payload])".to_owned(),
         );
     }
     let turbo_order = turbo_order.unwrap_or(if parallel {
@@ -4092,7 +4100,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
     if reset_restarts.is_some()
         && (!unified
             || guest != Some(od_machine::UnifiedGuest::Windows)
-            || vcpus != 2
+            || !(2..=4).contains(&vcpus)
             || (parallel && !parallel_candidate)
             || nvram_reboot_out.is_some()
             || reboot_cycles.is_some()
@@ -4104,7 +4112,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
             || !trace_calls.is_empty()
             || trace_system_table.is_some())
     {
-        return Err("--reset-restarts requires unified Windows with exactly two interleaved vCPUs and excludes volatile media and unsupported per-boot diagnostics".to_owned());
+        return Err("--reset-restarts requires unified Windows with 2..=4 interleaved vCPUs and excludes volatile media and unsupported per-boot diagnostics".to_owned());
     }
     if parallel && (vcpus < 2 || !unified || guest != Some(od_machine::UnifiedGuest::Windows)) {
         return Err(
@@ -4124,9 +4132,10 @@ fn parse(args: &[String]) -> Result<Options, String> {
         if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
             return Err("--input-fd needs macOS on arm64".to_owned());
         }
-        if !unified || guest != Some(od_machine::UnifiedGuest::Windows) || vcpus != 2 {
+        if !unified || guest != Some(od_machine::UnifiedGuest::Windows) || !(2..=4).contains(&vcpus)
+        {
             return Err(
-                "--input-fd requires --cpu-loop unified --guest windows --vcpus 2".to_owned(),
+                "--input-fd requires --cpu-loop unified --guest windows --vcpus 2..=4".to_owned(),
             );
         }
     }
@@ -4134,9 +4143,11 @@ fn parse(args: &[String]) -> Result<Options, String> {
         return Err("--frame-interval-ms requires --frame-shm-fd".to_owned());
     }
     if frame_shm_fd.is_some() {
-        if !unified || guest != Some(od_machine::UnifiedGuest::Windows) || vcpus != 2 {
+        if !unified || guest != Some(od_machine::UnifiedGuest::Windows) || !(2..=4).contains(&vcpus)
+        {
             return Err(
-                "--frame-shm-fd requires --cpu-loop unified --guest windows --vcpus 2".to_owned(),
+                "--frame-shm-fd requires --cpu-loop unified --guest windows --vcpus 2..=4"
+                    .to_owned(),
             );
         }
     }
@@ -4945,7 +4956,7 @@ mod tests {
             assert!(status.success(), "isolated arena test failed: {status}");
             return;
         }
-        for count in [1, 2] {
+        for count in [1, 2, 4] {
             let parts = turbo_arenas(count).expect("MAP_JIT arena");
             assert_eq!(parts.len(), count);
             assert!(
@@ -5239,7 +5250,7 @@ mod tests {
         let dir = TempDir::new("smp-report");
         let rom = rom_with_code_and_minor(&[0xf4], u16::MAX);
         let mut reports = Vec::new();
-        for count in [1, 2] {
+        for count in [1, 2, 4] {
             let mut config = board_config(None, false, None);
             apply_unified(&mut config);
             config.vcpu_count = count;
@@ -5270,8 +5281,8 @@ mod tests {
                 assert!(run.report.get("quantum_instructions").is_none());
                 assert!(snap.get("vcpus").is_none());
             } else {
-                assert_eq!(run.report["vcpus"].as_array().unwrap().len(), 2);
-                assert_eq!(snap["vcpus"].as_array().unwrap().len(), 2);
+                assert_eq!(run.report["vcpus"].as_array().unwrap().len(), count);
+                assert_eq!(snap["vcpus"].as_array().unwrap().len(), count);
                 assert_eq!(run.report["vcpus"][0]["retired"], 1);
                 assert_eq!(run.report["vcpus"][1]["retired"], 0);
                 for vcpu in run.report["vcpus"].as_array().unwrap() {
@@ -6962,8 +6973,13 @@ mod tests {
             ])
             .is_err()
         );
-        // Only the two-vCPU Windows loops poll it.
+        // Multi-vCPU Windows loops poll it; the single-vCPU Windows loop has no periodic boundary.
         assert!(unified_with_args(&["--budget", "1", "--stop-on-sigterm"]).is_err());
+        assert!(
+            unified_with_args(&["--budget", "1", "--stop-on-sigterm", "--vcpus", "4"])
+                .unwrap()
+                .stop_on_sigterm
+        );
         assert!(
             parse(&args(&[
                 "--image",
@@ -7143,7 +7159,7 @@ mod tests {
     }
 
     /// SIGTERM during `JMP $` with an unlimited budget: the run ends as a guest shutdown at the
-    /// next quantum boundary, with `host_stop: true`, for the interleaved two-vCPU loop and the
+    /// next quantum boundary, with `host_stop: true`, for the interleaved multi-vCPU loop and the
     /// parallel one. The signal is repeated until the run returns, so a
     /// slow start cannot lose it.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -7156,7 +7172,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         crate::host_stop::install().expect("installs");
-        for (vcpus, parallel) in [(2usize, false), (2, true)] {
+        for (vcpus, parallel) in [(2usize, false), (2, true), (4, false), (4, true)] {
             crate::host_stop::clear_for_test();
             let dir = TempDir::new("sigterm-unified");
             let rom = rom_with_code_and_minor(&[0xeb, 0xfe], u16::MAX);
@@ -7289,16 +7305,17 @@ mod tests {
 
     #[test]
     fn an_installed_system_keeps_its_controller_without_an_input_source() {
-        // Two-vCPU Windows: `--xhci` alone is accepted (the loops serve the controller).
+        // Multi-vCPU Windows: `--xhci` alone is accepted (the loops serve the controller).
         let windows = |extra: &[&str]| {
             let mut values = vec!["--budget", "1", "--xhci"];
             values.extend_from_slice(extra);
             unified_with_args(&values)
         };
         assert!(windows(&["--vcpus", "2"]).unwrap().xhci);
+        assert!(windows(&["--vcpus", "4"]).unwrap().xhci);
         // Any other unified board still needs the schedule (or the channel) behind the controller.
         assert!(windows(&[]).is_err());
-        assert!(windows(&["--vcpus", "4"]).is_err());
+        assert!(windows(&["--vcpus", "1"]).is_err());
         let linux = parse(&args(&[
             "--image",
             "rom.bin",
@@ -7333,10 +7350,16 @@ mod tests {
     }
 
     #[test]
-    fn input_fd_needs_xhci_unified_windows_two_vcpus_and_no_schedule() {
+    fn input_fd_needs_xhci_unified_windows_multiple_vcpus_and_no_schedule() {
         let ok = unified_with_args(&["--budget", "1", "--vcpus", "2", "--xhci", "--input-fd", "5"])
             .unwrap();
         assert_eq!(ok.input_fd, Some(5));
+        assert_eq!(
+            unified_with_args(&["--budget", "1", "--vcpus", "4", "--xhci", "--input-fd", "5"])
+                .unwrap()
+                .input_fd,
+            Some(5)
+        );
         // Interleaved and parallel both, with the xHCI the parallel loop now serves.
         let parallel = unified_with_args(&[
             "--budget",
@@ -7385,9 +7408,10 @@ mod tests {
             ]))
             .is_err()
         );
-        // The xHCI alone stays refused on every unified board but the two-vCPU Windows one.
+        // The xHCI alone stays refused on every unified board but the multi-vCPU Windows one.
         assert!(unified_with_args(&["--budget", "1", "--xhci"]).is_err());
         assert!(unified_with_args(&["--budget", "1", "--vcpus", "2", "--xhci"]).is_ok());
+        assert!(unified_with_args(&["--budget", "1", "--vcpus", "4", "--xhci"]).is_ok());
         // The parallel poll period is the frame period: frame dumps are refused with the channel.
         assert!(
             unified_with_args(&[
@@ -7411,6 +7435,56 @@ mod tests {
     }
 
     #[test]
+    fn four_vcpu_windows_channels_stop_and_restart_options_compose() {
+        let interleaved = unified_with_args(&[
+            "--budget",
+            "unlimited",
+            "--vcpus",
+            "4",
+            "--xhci",
+            "--input-fd",
+            "5",
+            "--frame-shm-fd",
+            "6",
+            "--stop-on-sigterm",
+            "--idle-pacing",
+            "realtime",
+            "--reset-restarts",
+            "32",
+        ])
+        .unwrap();
+        assert_eq!(interleaved.vcpus, 4);
+        assert_eq!(interleaved.input_fd, Some(5));
+        assert_eq!(interleaved.frame_shm_fd, Some(6));
+        assert!(interleaved.stop_on_sigterm);
+        assert_eq!(interleaved.reset_restarts, Some(32));
+
+        let mut parallel = vec![
+            "--budget",
+            "unlimited",
+            "--vcpus",
+            "4",
+            "--xhci",
+            "--input-fd",
+            "5",
+            "--frame-shm-fd",
+            "6",
+            "--stop-on-sigterm",
+            "--parallel",
+            "--turbo-order",
+            "tso",
+        ];
+        if cfg!(feature = "s8-20-nvme-fixture") {
+            parallel.extend(["--reset-restarts", "32"]);
+        }
+        let parallel = unified_with_args(&parallel).unwrap();
+        assert_eq!(parallel.vcpus, 4);
+        assert!(parallel.parallel && parallel.xhci && parallel.stop_on_sigterm);
+        assert_eq!(parallel.input_fd, Some(5));
+        assert_eq!(parallel.frame_shm_fd, Some(6));
+    }
+
+    #[test]
     fn the_host_options_of_the_windows_loops_are_parsed_and_their_shapes_checked() {
         let base = ["--budget", "unlimited", "--vcpus", "2"];
         let with = |extra: &[&str]| {
@@ -7430,6 +7504,27 @@ mod tests {
             with(&["--frame-shm-fd", "6", "--parallel", "--turbo-order", "tso"])
                 .unwrap()
                 .parallel
+        );
+        assert_eq!(
+            unified_with_args(&["--budget", "1", "--vcpus", "4", "--frame-shm-fd", "6"])
+                .unwrap()
+                .frame_shm_fd,
+            Some(6)
+        );
+        assert!(
+            unified_with_args(&[
+                "--budget",
+                "1",
+                "--vcpus",
+                "4",
+                "--frame-shm-fd",
+                "6",
+                "--parallel",
+                "--turbo-order",
+                "tso"
+            ])
+            .unwrap()
+            .parallel
         );
         for bad in [
             &["--frame-shm-fd", "2"][..],
