@@ -194,11 +194,12 @@ fn plan(insn: &Instruction) -> Option<Plan> {
     }
     // REG-PIN stage 6: PCMPISTRI with both operands in XMM registers through `pcmpistri_helper`:
     // ECX and the six flags (PF and AF cleared) change, and the FP member's gate can end the run.
+    // REG-PIN stage 9: the memory form through `pcmpistri_memory_helper` (the same flags; the
+    // 16-byte operand is read with the general step's checks).
     if matches!(
         insn.operation,
         Operation::Sse41 {
             kind: Sse41Kind::Pcmpistri,
-            operand: Sse41Operand::Xmm(_),
             ..
         }
     ) {
@@ -1038,6 +1039,13 @@ enum SseForm {
     /// REG-PIN stage 6: PCMPISTRI with both operands in XMM registers (`xmm` and `src`), through
     /// `pcmpistri_helper`: ECX and the six flags change (PF and AF cleared).
     Pcmpistri { xmm: u8, src: u8, immediate: u8 },
+    /// REG-PIN stage 9: PCMPISTRI with a 16-byte memory operand (no alignment requirement, a
+    /// crossing included), through `pcmpistri_memory_helper`: the same ECX and six flags.
+    PcmpistriMemory {
+        xmm: u8,
+        mem: MemoryOperand,
+        immediate: u8,
+    },
     /// XMM `dst` := XMM `src` (MOVAPS/MOVUPS/MOVAPD/MOVUPD/MOVDQA register forms).
     Copy { dst: u8, src: u8 },
     /// MOVD/MOVQ xmm, r/m32/r/m64: the value zero-extended to 128 bits.
@@ -1736,6 +1744,18 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
         } => Some(SseForm::Pcmpistri {
             xmm,
             src,
+            immediate,
+        }),
+        // REG-PIN stage 9: the memory form (16 bytes, no alignment requirement; the general
+        // step's `step_sse41` reads it as one 16-byte operand).
+        Operation::Sse41 {
+            kind: Sse41Kind::Pcmpistri,
+            xmm,
+            operand: Sse41Operand::Memory(memory),
+            immediate,
+        } if mem_ok(&memory) => Some(SseForm::PcmpistriMemory {
+            xmm,
+            mem: memory,
             immediate,
         }),
         _ => None,
@@ -3845,6 +3865,44 @@ impl<'e> Ctx<'e> {
                 });
                 let asm = &mut self.asm;
                 // PF and AF are cleared: a result of odd parity and no AF.
+                asm.emit(a64::movz(true, 26, 1, 0));
+                asm.emit(a64::movz(true, 27, 0, 0));
+            }
+            SseForm::PcmpistriMemory {
+                xmm,
+                mem,
+                immediate,
+            } => {
+                // REG-PIN stage 9: the same shape as the register form, with the memory operand's
+                // linear address (ADDR) instead of the second XMM register; the helper reads the
+                // 16 bytes itself (no alignment requirement, a crossing included) and refuses
+                // (status 1) where the general step's read would take another path.
+                self.address(&mem, false);
+                let exit = self.exit_before();
+                {
+                    let asm = &mut self.asm;
+                    asm.emit(a64::mrs_nzcv(16));
+                    asm.emit(a64::str_imm(8, 16, 21, super::CTX_NZCV));
+                    emit_pins(asm, self.gpr, false);
+                    asm.emit(a64::mov_reg(true, 0, 21));
+                    asm.emit(a64::mov_reg(true, 1, 19));
+                    asm.mov_imm64(2, u64::from(xmm));
+                    asm.emit(a64::mov_reg(true, 3, ADDR));
+                    asm.mov_imm64(4, u64::from(immediate));
+                    asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_PCMPISTRI_MEMORY_HELPER));
+                    asm.emit(a64::blr(16));
+                    emit_pins(asm, self.gpr, true);
+                    asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
+                    asm.emit(a64::msr_nzcv(16));
+                    asm.cbnz_to(true, 0, exit);
+                    asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_CMP_A));
+                    asm.emit(a64::msr_nzcv(16));
+                }
+                self.emit_defined(Defined {
+                    keep: 0,
+                    set: od_isa::ARITHMETIC_FLAGS,
+                });
+                let asm = &mut self.asm;
                 asm.emit(a64::movz(true, 26, 1, 0));
                 asm.emit(a64::movz(true, 27, 0, 0));
             }

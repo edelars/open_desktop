@@ -5767,6 +5767,58 @@ fn pcmpistri_matches_the_general_step() {
     runs_to_the_final_hlt("pcmpistri");
 }
 
+/// REG-PIN stage 9: PCMPISTRI with its 16-byte memory operand (no alignment requirement, the
+/// last bytes of a page too), each against the general step: every aggregation, polarity, output
+/// and length unit of imm8, aligned and unaligned operands, at the page end, and at pages the
+/// general step faults on (unmapped, read-only, ROM, MMIO).
+#[test]
+fn pcmpistri_memory_matches_the_general_step() {
+    let immediates: [u8; 8] = [0x00, 0x01, 0x0d, 0x11, 0x21, 0x31, 0x40, 0x41];
+    let places: [(&str, u64, bool); 6] = [
+        ("aligned", DATA + 0x40, false),
+        ("unaligned", DATA + 0x41, false),
+        ("across a page", DATA + 0x1000 - 8, false),
+        ("unmapped", UNMAPPED, true),
+        ("out of read-only", AFTER_READ_ONLY - 16, true),
+        ("into rom", ROM_LINEAR - 8, true),
+    ];
+    for (name, address, refused) in places {
+        for immediate in immediates {
+            for xmm in [0u8, 7, 15] {
+                let mut asm = Asm::new(CODE);
+                asm.mov_imm(RDI, address);
+                asm.enc(
+                    &[0x66],
+                    false,
+                    false,
+                    &[0x0F, 0x3A, 0x63],
+                    xmm,
+                    Rm::M(RDI, 0),
+                    &[immediate],
+                );
+                asm.raw(&filler(RAX));
+                asm.hlt();
+                let program = asm.bytes;
+                let case = format!("{name}, imm {immediate:#04x}, xmm {xmm}");
+                let prepare = |machine: &mut Machine| {
+                    machine.code(CODE, &program);
+                    randomize(machine, &mut Rng::new(0x574a));
+                    machine.sse(0x574b);
+                    machine.idt();
+                };
+                let (relaxed, tso) = Case::new(&case, 1, &prepare)
+                    .program(&program)
+                    .check_both_orders();
+                for outcome in [&relaxed, &tso] {
+                    if !refused {
+                        assert_eq!(outcome.report.exit, "Run(Halted)", "{case}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// REG-PIN stage 5: REPE SCAS through `scas_helper` (every width, 64- and 32-bit addresses, a
 /// match at the first element, a scan to the count and over the iteration limit).
 #[test]

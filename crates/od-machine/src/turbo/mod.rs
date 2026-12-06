@@ -445,6 +445,8 @@ pub(crate) struct TurboCtx {
     pub pcmpistri_helper: usize, // 296
     /// REG-PIN stage 7: the 16-byte access across a page boundary of an SSE template (`cross128`).
     pub cross128_helper: usize, // 304
+    /// REG-PIN stage 9: PCMPISTRI with a 16-byte memory operand (`pcmpistri_memory_helper`).
+    pub pcmpistri_memory_helper: usize, // 312
 }
 
 pub(crate) const CTX_BUDGET: u32 = 0;
@@ -478,6 +480,7 @@ pub(crate) const CTX_CR4_VALUE: u32 = 280;
 pub(crate) const CTX_SCAS_HELPER: u32 = 288;
 pub(crate) const CTX_PCMPISTRI_HELPER: u32 = 296;
 pub(crate) const CTX_CROSS128_HELPER: u32 = 304;
+pub(crate) const CTX_PCMPISTRI_MEMORY_HELPER: u32 = 312;
 // S7-32: the fields generated code reaches by these offsets are where the offsets say.
 const _: () = assert!(std::mem::offset_of!(TurboCtx, xmm) == CTX_XMM as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, cmps_helper) == CTX_CMPS_HELPER as usize);
@@ -497,6 +500,9 @@ const _: () =
     assert!(std::mem::offset_of!(TurboCtx, pcmpistri_helper) == CTX_PCMPISTRI_HELPER as usize);
 const _: () =
     assert!(std::mem::offset_of!(TurboCtx, cross128_helper) == CTX_CROSS128_HELPER as usize);
+const _: () = assert!(
+    std::mem::offset_of!(TurboCtx, pcmpistri_memory_helper) == CTX_PCMPISTRI_MEMORY_HELPER as usize
+);
 
 /// The code mode of a run: which generated code the engine may run (ADR-0023 decision 7). It is a
 /// key of the code cache (`blocks`, `singles`, `crossings`), computed once per run by the set loop
@@ -1445,6 +1451,7 @@ impl TurboEngine {
             scas_helper: scas_helper as *const () as usize,
             pcmpistri_helper: pcmpistri_helper as *const () as usize,
             cross128_helper: cross128_helper as *const () as usize,
+            pcmpistri_memory_helper: pcmpistri_memory_helper as *const () as usize,
         });
         let mut engine = Box::new(Self {
             engine_index,
@@ -4941,45 +4948,24 @@ fn cross128(
         engine.refuse(Refusal::CrossPage, address);
         return false;
     }
-    let kind = if write {
-        WalkKind::Write
-    } else {
-        WalkKind::Read
-    };
-    let second = (address | 0xfff).wrapping_add(1);
-    let first_len = second.wrapping_sub(address) as usize;
-    let spans = [(address, first_len), (second, 16 - first_len)];
-    // The general step's order: the first span's walk, its region, the second span's walk, its
-    // region. A walk that succeeds leaves the accessed bits of the entries it reached (the dirty
-    // bit of no leaf yet), and nothing of the operand moves before both spans are there.
-    let mut walks = [None, None];
-    for (slot, &(span, len)) in walks.iter_mut().zip(&spans) {
-        let Some(walk) = engine.stabilize_walk(env, span, kind) else {
-            engine.stats.tlb_fallbacks += 1;
-            engine.refuse(Refusal::Walk, span);
+    if !write {
+        // REG-PIN stage 9: the read direction is `read128` itself (the PCMPISTRI memory form
+        // reads the same 16 bytes).
+        let Some(bytes) = read128(engine, env, address) else {
             return false;
         };
-        if !apply_ad(&walk, false) {
-            engine.stats.tlb_fallbacks += 1;
-            engine.refuse(Refusal::Walk, span);
-            return false;
-        }
-        if !matches!(
-            env.ram
-                .locate_region_kind(GuestPhysicalAddress::new(walk.physical), len as u64),
-            Ok(crate::MemoryRegionKind::Ram)
-        ) {
-            engine.stats.tlb_fallbacks += 1;
-            engine.refuse(Refusal::NotRam, span);
-            return false;
-        }
-        *slot = Some(walk);
+        *operand = bytes;
+        return true;
     }
+    let Some((walks, lengths)) = lanes(engine, env, address, true) else {
+        return false;
+    };
     let [Some(first), Some(last)] = walks else {
         return false;
     };
-    let parts = [(first.physical, first_len), (last.physical, 16 - first_len)];
-    if write {
+    let [first_len, last_len] = lengths;
+    let parts = [(first.physical, first_len), (last.physical, last_len)];
+    {
         // The dirty bits come after both pages validated, as the general step commits them after
         // its two walks, and before its `store_bytes` checks the room of the generations.
         if !apply_ad(&first, true) || !apply_ad(&last, true) {
@@ -5054,34 +5040,95 @@ fn cross128(
             }
             at += len;
         }
+    }
+    engine.fill_fast(env, address, &first, true);
+    engine.fill_fast(env, address + first_len as u64, &last, true);
+    true
+}
+
+/// REG-PIN stage 9: the walks, the regions and the accessed bits of the two spans of a 16-byte
+/// access at `address`, in the general step's order (`access_long64_2m_ram_vector`): the first
+/// span's walk, its region, the second span's walk, its region. A walk that succeeds leaves the
+/// accessed bits of the entries it reached (the dirty bit of no leaf); `None`: the general step
+/// runs the instruction (the bits of the pages it walked stay as they are).
+fn lanes(
+    engine: &mut TurboEngine,
+    env: &mut RunEnv<'_>,
+    address: u64,
+    write: bool,
+) -> Option<([Option<FastWalk>; 2], [usize; 2])> {
+    let kind = if write {
+        WalkKind::Write
     } else {
-        // The register of the run changes only once both spans are read (a failed read leaves it
-        // as the general step's own failed access would).
-        let mut bytes = [0u8; 16];
-        let mut at = 0usize;
-        for &(physical, len) in &parts {
-            let range = at..at + len;
-            if env
-                .ram
-                .load_bytes(GuestPhysicalAddress::new(physical), &mut bytes[range])
-                .is_err()
-            {
-                // As in the store path: the general step repeats the access.
-                engine.stats.tlb_fallbacks += 1;
-                engine.refuse(Refusal::Walk, physical);
-                return false;
-            }
-            at += len;
+        WalkKind::Read
+    };
+    let second = (address | 0xfff).wrapping_add(1);
+    // A page-aligned access does not cross: its second span is empty and has no walk.
+    let first_len = (second.wrapping_sub(address) as usize).min(16);
+    let spans = [(address, first_len), (second, 16 - first_len)];
+    let mut walks = [None, None];
+    for (slot, &(span, len)) in walks.iter_mut().zip(&spans) {
+        if len == 0 {
+            continue;
         }
-        *operand = bytes;
-        #[cfg(not(feature = "turbo-weak-order"))]
-        if engine.memory_order == MemoryOrder::Tso {
-            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        let Some(walk) = engine.stabilize_walk(env, span, kind) else {
+            engine.stats.tlb_fallbacks += 1;
+            engine.refuse(Refusal::Walk, span);
+            return None;
+        };
+        if !apply_ad(&walk, false) {
+            engine.stats.tlb_fallbacks += 1;
+            engine.refuse(Refusal::Walk, span);
+            return None;
+        }
+        if !matches!(
+            env.ram
+                .locate_region_kind(GuestPhysicalAddress::new(walk.physical), len as u64),
+            Ok(crate::MemoryRegionKind::Ram)
+        ) {
+            engine.stats.tlb_fallbacks += 1;
+            engine.refuse(Refusal::NotRam, span);
+            return None;
+        }
+        *slot = Some(walk);
+    }
+    Some((walks, [first_len, 16 - first_len]))
+}
+
+/// REG-PIN stage 9: the 16 bytes at the linear `address`, read as the general step's vector
+/// read (`access_long64_2m_ram_vector`): both spans' walks and regions (the accessed bits),
+/// then the bytes, the first span first (a crossing included). `None`: the general step runs
+/// the instruction (no byte of the register changed; at worst an accessed bit of a page whose
+/// walk it repeats).
+fn read128(engine: &mut TurboEngine, env: &mut RunEnv<'_>, address: u64) -> Option<[u8; 16]> {
+    let (walks, lengths) = lanes(engine, env, address, false)?;
+    let mut bytes = [0u8; 16];
+    let mut at = 0usize;
+    for (walk, len) in walks.iter().zip(lengths) {
+        let Some(walk) = walk else {
+            continue;
+        };
+        let range = at..at + len;
+        if env
+            .ram
+            .load_bytes(GuestPhysicalAddress::new(walk.physical), &mut bytes[range])
+            .is_err()
+        {
+            engine.stats.tlb_fallbacks += 1;
+            engine.refuse(Refusal::Walk, walk.physical);
+            return None;
+        }
+        at += len;
+    }
+    for (walk, span) in walks
+        .iter()
+        .zip([address, (address | 0xfff).wrapping_add(1)])
+    {
+        if let Some(walk) = walk {
+            engine.fill_fast(env, span, walk, false);
         }
     }
-    engine.fill_fast(env, address, &first, write);
-    engine.fill_fast(env, second, &last, write);
-    true
+    Some(bytes)
 }
 
 /// The end of a logical quantum the set loop offers the board for a fast transition: the
@@ -5882,8 +5929,51 @@ unsafe extern "C" fn pcmpistri_helper(
     let registers = ctx.xmm as *const [u8; 16];
     let first = unsafe { *registers.add(xmm as usize) };
     let second = unsafe { *registers.add(src as usize) };
-    let (index, _mask, flags) =
-        od_isa::execute::pcmp_string_result(first, second, immediate as u8, None);
+    pcmpistri_result(ctx, state, first, second, immediate as u8);
+    0
+}
+
+/// REG-PIN stage 9: PCMPISTRI with the second operand in memory (`xmm`, `[m128]`, imm8): the
+/// 16 bytes at the linear `address` read as the general step reads them ([`read128`]; no
+/// alignment requirement, a crossing included), then the same computation and the same ECX and
+/// flags writes as [`pcmpistri_helper`]. Status 0: the instruction retired; 1: the general step
+/// runs it (a page its read does not cover: not RAM, a fault; the register is unchanged).
+unsafe extern "C" fn pcmpistri_memory_helper(
+    ctx: *mut TurboCtx,
+    state: *mut LongModeState,
+    xmm: u64,
+    address: u64,
+    immediate: u64,
+) -> u64 {
+    // SAFETY: called only from generated code during `TurboEngine::run`, which set `env`.
+    let ctx = unsafe { &mut *ctx };
+    if ctx.xmm == 0 {
+        return 1;
+    }
+    // SAFETY: the run's environment, as in `mem_helper`.
+    let env = unsafe { &mut *ctx.env };
+    let engine = unsafe { &mut *env.engine };
+    let Some(operand) = read128(engine, env, address) else {
+        return 1;
+    };
+    let state = unsafe { &mut *state };
+    // SAFETY: `ctx.xmm` is the XMM array of the run's FP member (16 bytes a register).
+    let registers = ctx.xmm as *const [u8; 16];
+    let first = unsafe { *registers.add(xmm as usize) };
+    pcmpistri_result(ctx, state, first, operand, immediate as u8);
+    0
+}
+
+/// The computation of PCMPISTRI on `first` and `second` and its effect on the state: ECX and
+/// `ctx.cmp_a`/`ctx.pf`/`ctx.af`/`ctx.defined` (the template loads them; PF and AF cleared).
+fn pcmpistri_result(
+    ctx: &mut TurboCtx,
+    state: &mut LongModeState,
+    first: [u8; 16],
+    second: [u8; 16],
+    immediate: u8,
+) {
+    let (index, _mask, flags) = od_isa::execute::pcmp_string_result(first, second, immediate, None);
     state.gpr[od_isa::Register::Rcx as usize] = u64::from(index);
     // The host NZCV: C is inverted, as everywhere in the engine. The entry NZCV is in
     // `ctx.nzcv` (saved by the template): status 1 keeps it, so the new one goes to `cmp_a`.
@@ -5894,7 +5984,6 @@ unsafe extern "C" fn pcmpistri_helper(
     ctx.pf = 1;
     ctx.af = 0;
     ctx.defined = od_isa::ARITHMETIC_FLAGS;
-    0
 }
 
 fn width_mask(size: u64) -> u64 {
