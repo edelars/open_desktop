@@ -41,12 +41,13 @@
 
 | Тест | Что покрывает |
 |---|---|
-| `turbo::tests::pcmpistri_memory_matches_the_general_step` | Форма с памятью: 8 imm8 (все агрегации imm8[3:2], полярности imm8[5:4], оба выхода imm8[6], обе единицы длины imm8[0]), XMM0/7/15 (REX.R на XMM8–15), выровненный и невыровненный операнд, последние 8 байт страницы (через границу), непредставленная страница, страница только для чтения, ROM; оба порядка памяти; полное сравнение состояния (XMM, ECX, флаги) с общим шагом |
+| `turbo::tests::pcmpistri_memory_matches_the_general_step` | Форма с памятью: 13 imm8 (`00 01 04 05 08 09 0c 0d 10 20 30 40 41`: все четыре агрегации imm8[3:2], все четыре полярности imm8[5:4], оба выхода imm8[6], обе единицы длины imm8[0]), XMM0/7/15 (REX.R на XMM8–15), выровненный и невыровненный операнд, последние 8 байт страницы (через границу), непредставленная страница, страница только для чтения, ROM; оба порядка памяти; полное сравнение состояния (XMM, ECX, флаги) с общим шагом |
+| `turbo::tests::pcmpistri_the_plan_admits_only_the_forms_with_an_emitter` | План допускает ровно формы `sse_form`: регистровая (admitted), память с 64-битной адресацией и SIB (admitted), память с `67` (32-битная адресация — не admitted), операнд с FS (декодер отказывает); оба режима |
 | `turbo::tests::pcmpistri_matches_the_general_step` (этап 6) | Регистровая форма, 32 варианта × 6 зёрен — не изменилась |
 | `turbo::tests::sse_accesses_across_a_ram_page_boundary_match_the_general_step` (этап 7) | Чтение через границу после выноса в `read128` — тот же путь, тест не менялся |
 | `turbo::tests::every_template_variant_is_admitted_as_declared` | Декларация `jit: yes` семейства `pcmpistri` |
 
-Проверки: `cargo test -p od-machine --lib -- pcmpistri` — 2 passed; `cargo fmt --all --
+Проверки: `cargo test -p od-machine --lib -- pcmpistri` — 3 passed; `cargo fmt --all --
 --check` — чисто; `cargo check -p od-machine --offline` — собирается;
 `cargo test -p od-machine --lib --offline` — см. раздел «Проверки» ниже;
 `python3 tools/check_layout.py` — 14 прежних `ERROR` (ссылки на `work/`).
@@ -55,8 +56,8 @@
 
 | Команда | Результат |
 |---|---|
-| `cargo test -p od-machine --lib -- pcmpistri` | 2 passed |
-| `cargo test -p od-machine --lib --offline` | 3404 passed, 1 failed — `turbo::tests::j2d_d2_reserved_mxcsr_bits_fault_without_fp_commit`, падает и на базе ([ISSUE-827](../KNOWN_ISSUES.md#issue-827)) |
+| `cargo test -p od-machine --lib -- pcmpistri` | 3 passed |
+| `cargo test -p od-machine --lib --offline` | 3405 passed, 1 failed — `turbo::tests::j2d_d2_reserved_mxcsr_bits_fault_without_fp_commit`, падает и на базе ([ISSUE-827](../KNOWN_ISSUES.md#issue-827)) |
 | `cargo fmt --all -- --check` | чисто |
 | `cargo check -p od-machine --offline` | собирается |
 | `python3 tools/check_layout.py` | 14 `ERROR` — те же, что на базе |
@@ -71,10 +72,27 @@
 
 ## Ревью
 
-Не выполнялось по указанию владельца проекта (2026-12-06). Независимый ревьюер не
-запускался; дефекты не найдены и не подтверждены. До приёмки — ревью затронутой части
-(`read128`, `lanes`, `pcmpistri_result`, помощник, ветка шаблона) по правилам
-[AGENTS.md](../../AGENTS.md), затем замер.
+Независимое ревью не выполнялось по указанию владельца проекта (2026-12-06).
+Независимый ревьюер не запускался. Владелец передал два замечания, оба учтены:
+
+1. **Расхождение плана и эмиттера (настоящий дефект).** Ветку `plan` расширили на любую
+   форму `Pcmpistri` (условие `operand: Xmm` убрали), а `sse_form` для памяти требует
+   `mem_ok` (64-битная адресация): для формы с `67` план давал `Some`, эмиттер — нет,
+   `emit_insn` падал в catch-all, и весь блок отбрасывался как `Compiled::Slow` — при
+   каждом повторном попадании на такой RIP. Семантика не нарушалась, но блок
+   пересобирался заново. Исправлено: `plan` спрашивает сам `sse_form` (`Some(Pcmpistri)`
+   или `Some(PcmpistriMemory)`), так что источник истины один (DRY) и форма без шаблона
+   просто кончает блок перед инструкцией, как до этапа 9. Закреплено тестом
+   `pcmpistri_the_plan_admits_only_the_forms_with_an_emitter` (память с `67` —
+   не admitted; регистровая форма, память с SIB — admitted).
+2. **Неточность таблицы тестов.** Заявлялось «все агрегации imm8[3:2]» для теста формы с
+   памятью, но 8 imm8 покрывали только 00 и 11 (01/10 были в регистровом тесте этапа 6).
+   Исправлено: тест формы с памятью расширен до 13 imm8 (`00 01 04 05 08 09 0c 0d 10 20 30
+   40 41`) и теперь сам покрывает все четыре агрегации, все четыре полярности, оба выхода
+   и обе единицы длины; таблица описывает именно их.
+
+До приёмки — полное ревью затронутой части (`read128`, `lanes`, `pcmpistri_result`,
+помощник, план и ветка шаблона) по правилам [AGENTS.md](../../AGENTS.md), затем замер.
 
 ## Что осталось
 

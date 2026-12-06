@@ -5773,7 +5773,11 @@ fn pcmpistri_matches_the_general_step() {
 /// general step faults on (unmapped, read-only, ROM, MMIO).
 #[test]
 fn pcmpistri_memory_matches_the_general_step() {
-    let immediates: [u8; 8] = [0x00, 0x01, 0x0d, 0x11, 0x21, 0x31, 0x40, 0x41];
+    // All four aggregations (imm8[3:2]), all four polarities (imm8[5:4]), both outputs
+    // (imm8[6]) and both length units (imm8[0]) at least once.
+    let immediates: [u8; 13] = [
+        0x00, 0x01, 0x04, 0x05, 0x08, 0x09, 0x0c, 0x0d, 0x10, 0x20, 0x30, 0x40, 0x41,
+    ];
     let places: [(&str, u64, bool); 6] = [
         ("aligned", DATA + 0x40, false),
         ("unaligned", DATA + 0x41, false),
@@ -5815,6 +5819,38 @@ fn pcmpistri_memory_matches_the_general_step() {
                     }
                 }
             }
+        }
+    }
+}
+
+/// REG-PIN stage 9: the plan admits exactly the forms of `sse_form` for PCMPISTRI, so an
+/// encoding without a template ends the block before the instruction instead of dropping the
+/// whole block as `Compiled::Slow` at every re-encounter of its RIP. `Some`: the form decodes
+/// and the plan admits it or not; `None`: the decoder refuses it before the plan is asked.
+#[test]
+fn pcmpistri_the_plan_admits_only_the_forms_with_an_emitter() {
+    let forms: [(&[u8], Option<bool>); 5] = [
+        (&[0x66, 0x0f, 0x3a, 0x63, 0xc1, 0x00], Some(true)),
+        (&[0x66, 0x0f, 0x3a, 0x63, 0x07, 0x00], Some(true)),
+        (&[0x66, 0x0f, 0x3a, 0x63, 0x04, 0x24, 0x00], Some(true)),
+        // A 67-prefixed memory operand (32-bit addressing) decodes and the plan leaves it
+        // (`mem_ok`) to the general step; an FS-stamped one the decoder refuses.
+        (&[0x67, 0x66, 0x0f, 0x3a, 0x63, 0x07, 0x00], Some(false)),
+        (&[0x64, 0x66, 0x0f, 0x3a, 0x63, 0x07, 0x00], None),
+    ];
+    for (bytes, expected) in forms {
+        match (decode_all(CODE, bytes), expected) {
+            (Ok(instructions), Some(admitted)) => {
+                for mode in [super::CodeMode::Supervisor, super::CodeMode::User] {
+                    assert_eq!(
+                        super::jit::admitted(&instructions[0], mode),
+                        admitted,
+                        "{bytes:x?} {mode:?}"
+                    );
+                }
+            }
+            (Err(_), None) => {}
+            (decoded, expected) => panic!("{bytes:x?}: {decoded:?}, expected {expected:?}"),
         }
     }
 }

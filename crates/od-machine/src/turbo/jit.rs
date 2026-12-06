@@ -195,13 +195,12 @@ fn plan(insn: &Instruction) -> Option<Plan> {
     // REG-PIN stage 6: PCMPISTRI with both operands in XMM registers through `pcmpistri_helper`:
     // ECX and the six flags (PF and AF cleared) change, and the FP member's gate can end the run.
     // REG-PIN stage 9: the memory form through `pcmpistri_memory_helper` (the same flags; the
-    // 16-byte operand is read with the general step's checks).
+    // 16-byte operand is read with the general step's checks). The plan admits exactly the forms
+    // `sse_form` has, so an operand the emitter leaves (a 32-bit addressing memory operand) ends
+    // the block before the instruction instead of dropping the whole block as `Compiled::Slow`.
     if matches!(
-        insn.operation,
-        Operation::Sse41 {
-            kind: Sse41Kind::Pcmpistri,
-            ..
-        }
+        sse_form(insn),
+        Some(SseForm::Pcmpistri { .. } | SseForm::PcmpistriMemory { .. })
     ) {
         return Some(Plan {
             role: Role::Straight,
