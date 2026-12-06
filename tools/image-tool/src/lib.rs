@@ -737,7 +737,11 @@ fn convert_install_media(input: &Path, target: &Path) -> Result<Lines, media::Re
     let source =
         CheckedStorage::new(lease).map_err(|_| media::Refusal::new(Outcome::Io, "io_error"))?;
     let plan = InstallMedia::from_iso(&source).map_err(|e| media::plan_refusal(&e))?;
-    let written = media::write_and_publish(&plan, &source, target, fresh_uid(), false, |_| Ok(()))?;
+    // The identity comes from the ISO, not from the clock: the same ISO writes
+    // the same bytes, so a rebuilt medium matches the stored one (see
+    // `tools/build/make_bench_media.py check --rebuild`).
+    let identity = media::iso_identity(&source)?;
+    let written = media::write_and_publish(&plan, &source, target, identity, false, |_| Ok(()))?;
     let mut lines = Lines::new("import-install-media");
     lines
         .put("outcome", "ok")

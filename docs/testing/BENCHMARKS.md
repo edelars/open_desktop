@@ -2383,3 +2383,64 @@ Windows и функциональные условия — в [отчёте](../
 | Windows 2p parallel (`Tso`), 48 млрд, один прогон | 61,3 с | 59,5 с |
 
 Счётчики W20 и функциональные условия — в [отчёте](../reports/S7-32-REG-PIN.md#этап-3-тихие-обращения-к-устройству-и-sti-без-выхода-из-прогона-2026-12-05).
+
+## S9-43: медиа проверок и бенчей из локальных ISO
+
+Инструмент `tools/build/make_bench_media.py` собирает raw-диски для
+`od-runner boot-firmware` из ISO, которые лежат вне Git в `iso/` корня
+репозитория, и ведёт манифест для golden-сверки (словарь и коды выхода
+[PERF-01](#perf-01-linux-boot-golden-run-and-speed-measurement-cpu-core-performance-line)).
+Спецификация медиа — `tools/build/bench_media.json`; разрешённые сборщики —
+`od-image-tool` (конвертер маршрута установки из ISO) и `esp-fat32`
+(`make_test_disk.py --esp-fat32`; файлы ISO достаёт `7zz`, как в аудите
+носителя S7-30). Всё пишется в `work/media/`, которое не входит в Git
+(`/work/**`).
+
+```sh
+# в рабочей копии без iso/ источник называет --iso-dir основной копии
+python3 tools/build/make_bench_media.py --spec tools/build/bench_media.json \
+  build --iso-dir ~/projects/open_desktop
+
+python3 tools/build/make_bench_media.py check --iso-dir ~/projects/open_desktop
+python3 tools/build/make_bench_media.py check --iso-dir ~/projects/open_desktop --rebuild
+python3 -I tools/build/test_make_bench_media.py
+```
+
+`build` пишет `work/media/media.json`: путь, размер и SHA-256 источника,
+сборщика (и его двоичного файла) и выхода, число файлов и дату сборки.
+`check` сравнивает источник и хранимый диск с манифестом; `--rebuild`
+дополнительно собирает диск заново во временном каталоге и сравнивает байты.
+Печать и коды выхода — `GOLDEN: MATCH` (0), `GOLDEN: MISMATCH` (1),
+`INPUTS DIFFER` (2); ошибка спецификации или манифеста — 3.
+
+**Два медиа (2026-12-06):**
+
+| Имя | Источник (SHA-256) | Сборщик | Выход | SHA-256 выхода |
+|---|---|---|---:|---|
+| `windows-11-26300.9457-setup` | `Windows11_Client_x64_en-us_26300_9457.iso`, 9 047 330 816 Б, `bd4307df…a650` | `import-install-media` | 9 013 129 728 Б, 979 файлов | `2f1c36f8…091b` |
+| `debian-13.7.0-amd64-netinst-esp` | `debian-13.7.0-amd64-netinst.iso`, 792 723 456 Б, `a7ef94ac…e355` | `make_test_disk.py --esp-fat32` | 41 943 040 Б, `\EFI\BOOT\BOOTX64.EFI` = `install.amd/vmlinuz`, `\EFI\BOOT\INITRD.IMG` = `install.amd/initrd.gz` | `1fb2fd89…54d6e` |
+
+**Golden.** `check` без `--rebuild` и с `--rebuild` дал `GOLDEN: MATCH` для
+обоих медиа: собранный заново диск побайтно равен хранимому (включая
+9-ГиБ носитель Setup). Для этого идентичность переконвертированного диска
+(GPT GUID, серийный номер FAT, GUID частей WIM) выводится из SHA-256
+источника и фиксированной метки, а не из часов: один и тот же ISO всегда
+пишет одни и те же байты. Медиа, собранные до 2026-12-06, имели случайную
+идентичность на прогон; записанный тогда SHA-256 `5685466b…` остаётся
+историей и повторной сборкой не воспроизводится.
+
+**Запуск.** Оба медиа прошивка читает как NVMe-диск: ESP Debian
+(`--guest linux`) загружает ядро `BOOTX64.EFI` и исполняет его до отказа
+декодера на `CS: JMP rel32` (класс префиксов ISSUE-810); носителю Setup нужен
+`--nvme-pci` — иначе прогон кончается на нечитаемой MMIO-области BAR0
+контроллера (`0xFC004000`), к которой обращается подсистема хранения
+`bootmgr`. Номера прогонов и остановки — в [отчёте](../reports/S9-43-BENCH-MEDIA.md#запуск-медиа-на-плате-прошивки).
+
+**Границы.** Это не проверка корректного запуска гостя: драйверы Windows
+Setup, Debian installer и определение носителя гостем здесь не проверяются.
+Windows-медиа — тот же маршрут установки, что принимался в S7-32; Debian-медиа
+кладёт ядро установщика на ESP как `BOOTX64.EFI` (EFI stub) и initrd как
+`INITRD.IMG` — то же расположение, что у PERF-01. Дерево Debian ISO как
+ISO-9660 с записями Rock Ridge конвертер не принимает (`iso_record_features`,
+[ADR-0012](../decisions/ADR-0012-install-media-transport.md)): у медиа Linux
+файлы достаёт `7zz`, и конвертер не проверяет их.

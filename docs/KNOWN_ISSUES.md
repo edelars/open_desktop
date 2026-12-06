@@ -9732,3 +9732,17 @@ Host-only эксперимент с count 1025 вернул machine error вме
 - **Следующий шаг:** проверка обеих страниц без AD-битов плюс отдельный помощник,
   который ставит `D` и заполняет обе записи TLB после удавшихся проверок (две новые
   операции помощника); затем быстрый путь по TLB для повторов и замер W20 с ним.
+
+### ISSUE-830 — Конвертер не принимает ISO с записями Rock Ridge
+
+- **Дата и компонент:** 2026-12-06, `crates/od-storage/src/install_media/iso9660.rs` (`record`: `iso_record_features`).
+- **Основание и последствия:** Debian 13.7 netinst — ISO-9660 Level 1 с записями Rock Ridge (`NM`, `PX`, `TF` в system use area), поэтому `od-image-tool import-install-media` отказывает ещё на разборе дерева. Медиа Linux для проверок и бенчей собираются `tools/build/make_bench_media.py` обходным путём: `7zz` достаёт `install.amd/vmlinuz` и `install.amd/initrd.gz`, а ESP пишет `make_test_disk.py` ([BENCHMARKS](testing/BENCHMARKS.md#s9-43-медиа-проверок-и-бенчей-из-локальных-iso)). Последствие — две разные цепочки сборки медиа и отсутствие проверки перенесённых файлов самим конвертером для Linux; корректность гостя не затронута.
+- **Статус:** открыта; ограничение было записано заранее в [ADR-0012](decisions/ADR-0012-install-media-transport.md) («деревья Rock Ridge и Joliet требуют отдельной поддержки»).
+- **Следующий шаг:** читать записи Rock Ridge (`NM` как длинное имя, `PX` как режим и права, `TF` как время) в `iso9660::read` и отдавать их в `tree::Name::Long` без изменения раскладки FAT, либо отдельная подкоманда чтения файлов ISO, чтобы ESP Linux собирался одним инструментом; проверить тестом `import-install-media` на ISO из `make_test_disk.write_iso9660_tree` с Rock Ridge-подобными записями.
+
+### ISSUE-831 — Решена: медиа из ISO не воспроизводились побайтно
+
+- **Дата и компонент:** 2026-12-06, `tools/image-tool/src/lib.rs` (`convert_install_media`).
+- **Основание и последствия:** `import-install-media` передавал в GPT/FAT32/WIM случайную идентичность (`fresh_uid()` из часов и PID), поэтому два прогона на одном ISO давали разные байты, и golden-сверка собранного медиа с хранимым была невозможна. Записанный в S7-32 SHA-256 носителя `5685466b…` относится к одной случайной идентичности.
+- **Статус:** решена 2026-12-06: идентичность выводится из SHA-256 всего источника и фиксированной метки (`media::iso_identity`), по тому же правилу, что у `make-tools-disk` с хешем манифеста. Тест `the_same_iso_writes_identical_media_and_another_iso_does_not` (`tools/image-tool/tests/media.rs`) подтверждает побайтное равенство двух сборок одного ISO и различие двух разных; `make_bench_media.py check --rebuild` даёт `GOLDEN: MATCH` на 9-ГиБ носителе Setup ([BENCHMARKS](testing/BENCHMARKS.md#s9-43-медиа-проверок-и-бенчей-из-локальных-iso)). `add-install-file` и `make-data-disk` по-прежнему пишут случайную идентичность.
+- **Документация реализации:** [README `od-image-tool`](../tools/image-tool/README.md).
