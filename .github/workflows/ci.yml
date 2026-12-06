@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust checks
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Check workspace
+        run: cargo check --workspace --all-targets --locked
+      - name: Test workspace
+        run: cargo test --workspace --locked
+      - name: Check project layout
+        run: python3 tools/check_layout.py
+      - name: Python unit suites
+        run: |
+          python3 -m unittest discover -s tools/build -p 'test_*.py'
+          python3 -m unittest discover -s tools/bench -p 'test_*.py'
+          python3 -m unittest discover -s tests/cpu -p 'test_*.py'
+          python3 -m unittest discover -s tests/system -p 'test_*.py'
+          python3 -m unittest discover -s tests/compat -p 'test_*.py'
+
+  firmware:
+    name: Firmware checks
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview,rustfmt
+          targets: x86_64-unknown-none,x86_64-unknown-uefi
+      - name: Install cargo-binutils
+        run: cargo install cargo-binutils --locked
+      - name: Check firmware formatting
+        run: cargo fmt --manifest-path firmware/uefi/Cargo.toml -- --check
+      - name: Test firmware host code
+        run: cargo test --manifest-path firmware/uefi/Cargo.toml --locked
+      - name: Fetch UEFI test application dependencies
+        run: cargo fetch --manifest-path firmware/uefi/tests/apps/Cargo.toml --locked --target x86_64-unknown-uefi
+      - name: Build firmware and test applications
+        run: python3 tools/build/build_firmware.py --with-test-apps --out work/ci/firmware.bin
+
+  windows-agent:
+    name: Windows agent cross-build
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install MinGW-w64
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes g++-mingw-w64-x86-64
+      - name: Cross-build Windows guest agent
+        run: python3 tools/build/build_windows_agent.py
+
+  macos:
+    name: macOS app checks
+    runs-on: macos-15
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test Rust workspace on native ARM64
+        run: cargo test --workspace --all-targets --locked
+      - name: Build host library for Swift tests
+        run: |
+          cargo build -p od-host --locked
+          cargo build -p od-host --release --locked
+      - name: Build app package
+        run: swift build --package-path apps
+      - name: Test app package
+        run: swift test --package-path apps

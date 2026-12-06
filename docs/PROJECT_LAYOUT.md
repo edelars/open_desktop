@@ -88,6 +88,7 @@ memory forms. S2-37be добавил CVTSD2SS: обновляется тольк
 | Временные прогоны этапа 0 | `work/stage-0/<run-id>/` |
 | Логи, scratch и локальные VM; `work/stage4/` (ignored; S4-35 - Linux-артефакт, другие срезы этапа 4 - свои каталоги) | `work/logs/`, `work/tmp/`, `work/vms/`, `work/stage4/` |
 | Готовые deliverables | `outputs/` |
+| GitHub Actions CI workflow configuration | `.github/workflows/`; CI responsibilities and branch protection requirements are documented in [testing/CI.md](testing/CI.md) |
 
 Ограниченный privileged LGDT oracle protocol S2-41a размещён в
 [docs/testing/S2_41A_LGDT_ORACLE.md](testing/S2_41A_LGDT_ORACLE.md); это методика
@@ -250,12 +251,13 @@ outputs
 
 ## Разрешённые необязательные каталоги в корне
 
-Эти пользовательские каталоги могут присутствовать локально и не входят в обязательную структуру проекта. `iso/` содержит локальные образы и не версионируется. `.claude/`, `.codex/` и `.opencode/` содержат локальную конфигурацию инструментов. `graphify-out/` содержит производный граф проекта.
+Эти каталоги могут присутствовать локально и не входят в обязательную структуру проекта. `iso/` содержит локальные образы и не версионируется. `.claude/`, `.codex/` и `.opencode/` содержат локальную конфигурацию инструментов. `graphify-out/` содержит производный граф проекта. `.github/` содержит версионируемую конфигурацию GitHub Actions и не является каталогом исходного компонента продукта.
 
 <!-- allowed-root-directories:start -->
 ```text
 .claude
 .codex
+.github
 .opencode
 graphify-out
 iso
