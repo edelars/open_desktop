@@ -590,6 +590,11 @@ fn plan(insn: &Instruction) -> Option<Plan> {
         // the value of every flag, so all of them stay needed before it (the general step counts
         // the six as defined after it whatever the count: the static effects of the decode).
         Operation::RepCmps { .. } if repe_cmps_admitted(insn) => p(Role::Straight, F_ALL, 0, true),
+        // REG-PIN stage 5: REPE SCAS (all widths, 64- and 32-bit addresses) through
+        // `scas_helper`; a zero count keeps the value of every flag, so all of them stay needed
+        // before it (the general step counts the six as defined after it whatever the count: the
+        // static effects of the decode).
+        Operation::RepScas { .. } if repe_scas_admitted(insn) => p(Role::Straight, F_ALL, 0, true),
         // Long64ProbeConfig rejects CR4.CET and CR4 cannot change inside a turbo run.
         // This is only the exact CET-disabled RDSSPQ RDX encoding, with no state effects.
         Operation::Pause | Operation::Endbr64Nop | Operation::RdsspqRdxNop => {
@@ -1857,6 +1862,12 @@ fn plan_for(insn: &Instruction, mode: CodeMode, memory_order: super::MemoryOrder
         CodeMode::User => plan(insn).filter(|_| {
             od_isa::cpl3_class(&insn.operation) == od_isa::Cpl3Class::Neutral
                 && !od_isa::execute::cpl3_rep_string_form(insn)
+                // REG-PIN stage 5: REPE SCAS is a CPL0 template only. Outside the CPL0 profile
+                // set the general step keeps an entry gate on it (RFLAGS exactly PF|ZF with the
+                // six defined, `execute.rs`), which the helper does not model: at CPL3 the
+                // instruction stays the general step's, as every other REP string of a set
+                // without `F3 48 A5`/`F3 AB` (the CPL3 template exclusions).
+                && !matches!(insn.operation, Operation::RepScas { .. })
         }),
         CodeMode::UserNoCode => None,
         CodeMode::Compatibility32 => match insn.operation {
@@ -2000,6 +2011,61 @@ fn repe_cmps_admitted(insn: &Instruction) -> bool {
                         }
             }
             _ => false,
+        }
+}
+
+/// REG-PIN stage 5: the REPE SCAS forms the general CPL0 step admits (`rep_scas_admitted` of
+/// `od_isa::execute` with the `F3` prefix): `F3 AE` with 64- or 32-bit addresses, and `F3 A7` with
+/// the size of its 66/REX.W prefixes, the `67` spellings included. The helper runs only forward
+/// (DF = 1 sends the instruction to the general step), as REPE CMPS does.
+fn repe_scas_admitted(insn: &Instruction) -> bool {
+    let Operation::RepScas { size } = insn.operation else {
+        return false;
+    };
+    let p = insn.prefixes;
+    let group1 = Some(0xf3);
+    insn.opcode.map == OpcodeMap::Primary
+        && p.group1 == group1
+        && p.segment.is_none()
+        && if insn.opcode.byte == 0xae {
+            ((insn.length == 2
+                && p == (Prefixes {
+                    group1,
+                    ..Prefixes::default()
+                })
+                && insn.address_size == OperandSize::Qword)
+                || (insn.length == 3
+                    && p == (Prefixes {
+                        group1,
+                        address_override: true,
+                        ..Prefixes::default()
+                    })
+                    && insn.address_size == OperandSize::Dword))
+                && size == OperandSize::Byte
+        } else if insn.opcode.byte == 0xaf {
+            p.rex.is_none_or(|rex| rex & 8 != 0)
+                && if insn.address_size == OperandSize::Dword {
+                    match (insn.length, p.operand_override, p.rex) {
+                        (3 | 4, false, None) => size == OperandSize::Dword,
+                        (4 | 5, true, None) => size == OperandSize::Word,
+                        (4, false, Some(0x48..=0x4f)) | (5, true, Some(0x48..=0x4f)) => {
+                            size == OperandSize::Qword
+                        }
+                        _ => false,
+                    }
+                } else {
+                    !p.address_override
+                        && size
+                            == if p.rex.is_some_and(|rex| rex & 8 != 0) {
+                                OperandSize::Qword
+                            } else if p.operand_override {
+                                OperandSize::Word
+                            } else {
+                                OperandSize::Dword
+                            }
+                }
+        } else {
+            false
         }
 }
 
@@ -5270,6 +5336,50 @@ impl<'e> Ctx<'e> {
                 // The flags of the last compare (CMP of the RSI element with the RDI one), all six
                 // defined from here (also at a partial exit, where the general step's iterations
                 // made them so; a retired one gets the static effects of the decode).
+                asm.emit(a64::ldr_imm(8, T0, 21, super::CTX_CMP_A));
+                asm.emit(a64::ldr_imm(8, T1, 21, super::CTX_CMP_B));
+                self.arith_flags(ArithmeticKind::Cmp, size, T0, T1, true, Some(T2));
+                let asm = &mut self.asm;
+                asm.mov_imm32(T2, od_isa::ARITHMETIC_FLAGS as u32);
+                asm.emit(a64::orr_reg(true, 24, 24, T2));
+                asm.bind(no_compare);
+                asm.tbnz_to(17, 1, partial);
+                true
+            }
+            // REG-PIN stage 5: REPE SCAS through `scas_helper`, the same composition as REPE CMPS
+            // (a zero count keeps every flag; the flags of the last compare come from
+            // `ctx.cmp_a`/`ctx.cmp_b`; the limit is the loop's partial boundary at this RIP).
+            Operation::RepScas { size } => {
+                let defined = self.defined;
+                self.emit_defined(defined);
+                self.defined = Defined::IDENTITY;
+                let exit = self.exit_before();
+                let partial = self.asm.label();
+                self.partials
+                    .push((partial, self.rip, self.k, Defined::IDENTITY));
+                let no_compare = self.asm.label();
+                let address32 = u64::from(matches!(insn.address_size, OperandSize::Dword));
+                let asm = &mut self.asm;
+                asm.emit(a64::mrs_nzcv(16));
+                asm.emit(a64::str_imm(8, 16, 21, super::CTX_NZCV));
+                emit_pins(asm, self.gpr, false);
+                asm.emit(a64::mov_reg(true, 0, 21));
+                asm.emit(a64::mov_reg(true, 1, 19));
+                asm.mov_imm64(2, size.bytes() as u64);
+                asm.mov_imm64(3, u64::from(insn.length));
+                asm.mov_imm64(4, self.rip);
+                asm.mov_imm64(5, address32);
+                asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_SCAS_HELPER));
+                asm.emit(a64::blr(16));
+                emit_pins(asm, self.gpr, true);
+                asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
+                asm.emit(a64::msr_nzcv(16));
+                asm.tbnz_to(0, 0, exit);
+                asm.emit(a64::mov_reg(true, 17, 0));
+                asm.tbz_to(17, 2, no_compare);
+                // The flags of the last compare (CMP of the accumulator with the element read),
+                // all six defined from here (also at a partial exit, where the general step's
+                // iterations made them so; a zero count keeps their values).
                 asm.emit(a64::ldr_imm(8, T0, 21, super::CTX_CMP_A));
                 asm.emit(a64::ldr_imm(8, T1, 21, super::CTX_CMP_B));
                 self.arith_flags(ArithmeticKind::Cmp, size, T0, T1, true, Some(T2));

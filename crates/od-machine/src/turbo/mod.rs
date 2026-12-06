@@ -438,6 +438,9 @@ pub(crate) struct TurboCtx {
     pub control_reads: u64, // 264
     pub cr0_value: u64, // 272
     pub cr4_value: u64, // 280
+    /// REG-PIN stage 5: REPE SCAS of generated code (`scas_helper`). Its last compare leaves its
+    /// operands in `cmp_a` (the accumulator) and `cmp_b` (the element read), as `cmps_helper`.
+    pub scas_helper: usize, // 288
 }
 
 pub(crate) const CTX_BUDGET: u32 = 0;
@@ -468,6 +471,7 @@ pub(crate) const CTX_MXCSR_SSE: u32 = 240;
 pub(crate) const CTX_CONTROL_READS: u32 = 264;
 pub(crate) const CTX_CR0_VALUE: u32 = 272;
 pub(crate) const CTX_CR4_VALUE: u32 = 280;
+pub(crate) const CTX_SCAS_HELPER: u32 = 288;
 // S7-32: the fields generated code reaches by these offsets are where the offsets say.
 const _: () = assert!(std::mem::offset_of!(TurboCtx, xmm) == CTX_XMM as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, cmps_helper) == CTX_CMPS_HELPER as usize);
@@ -482,6 +486,7 @@ const _: () = assert!(std::mem::offset_of!(TurboCtx, mxcsr_sse) == CTX_MXCSR_SSE
 const _: () = assert!(std::mem::offset_of!(TurboCtx, control_reads) == CTX_CONTROL_READS as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, cr0_value) == CTX_CR0_VALUE as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, cr4_value) == CTX_CR4_VALUE as usize);
+const _: () = assert!(std::mem::offset_of!(TurboCtx, scas_helper) == CTX_SCAS_HELPER as usize);
 
 /// The code mode of a run: which generated code the engine may run (ADR-0023 decision 7). It is a
 /// key of the code cache (`blocks`, `singles`, `crossings`), computed once per run by the set loop
@@ -1187,6 +1192,8 @@ pub struct TurboStats {
     pub rom_reads: u64,
     /// S7-32: REPE CMPS executions of generated code (`cmps_helper`).
     pub cmps_calls: u64,
+    /// REG-PIN stage 5: REPE SCAS executions of generated code (`scas_helper`).
+    pub scas_calls: u64,
     /// ADR-0023 slice C5b: the runs of a CPL3 code mode and the instructions they retired (in
     /// generated code; diagnostics of `--turbo-stats` only).
     pub cpl3_runs: u64,
@@ -1268,6 +1275,7 @@ impl TurboStats {
             .saturating_add(other.cross_page_accesses);
         self.rom_reads = self.rom_reads.saturating_add(other.rom_reads);
         self.cmps_calls = self.cmps_calls.saturating_add(other.cmps_calls);
+        self.scas_calls = self.scas_calls.saturating_add(other.scas_calls);
         self.cpl3_runs = self.cpl3_runs.saturating_add(other.cpl3_runs);
         self.cpl3_retired = self.cpl3_retired.saturating_add(other.cpl3_retired);
         self.irq_observation_unknown_budget_one = self
@@ -1418,6 +1426,7 @@ impl TurboEngine {
             control_reads: 0,
             cr0_value: 0,
             cr4_value: 0,
+            scas_helper: scas_helper as *const () as usize,
         });
         let mut engine = Box::new(Self {
             engine_index,
@@ -5462,6 +5471,174 @@ unsafe extern "C" fn cmps_helper(
     ctx.cmp_b = b;
     if count != 0 && a == b {
         // The limit: registers moved, the instruction did not retire.
+        return 2 | 4;
+    }
+    state.rip = rip.wrapping_add(length);
+    4
+}
+
+/// REG-PIN stage 5: REPE SCAS of generated code at `rip` (`length` bytes, element width `size`,
+/// address size 32 when `address32` is 1), the iterations of `od_isa::execute`'s
+/// `rep_scas_iterations`: one width-sized read of flat `ES:[RDI]` per element (`CMP` of AL/AX/EAX/RAX
+/// against it, `SetStatusFlags`), RDI stepped by DF and the count decremented; REPE ends when the
+/// count is 0 or ZF = 0. The flags of the last compare are computed in generated code from
+/// `ctx.cmp_a` (the accumulator) and `ctx.cmp_b` (the element read) after the call, as for REPE
+/// CMPS; with a zero count every flag keeps its value.
+///
+/// The element is read through the fast walk (`cmps_helper`): the host page of the element's page
+/// is taken once per page, the accessed bit is set by the walk, and in TSO mode the reads are the
+/// audited scalar ones (`load_ram_scalar`).
+///
+/// Status: 1, the general step runs the instruction — the scheduler stop byte, DF = 1, or an element
+/// the fast walk does not take (outside RAM, a crossing element, a non-canonical address, a page the
+/// walk does not model). Nothing is written then: the general step runs the whole iteration from the
+/// entry state, as the loop would, with its own `REP_ITERATION_WORK_LIMIT` allowance. 0: the count was
+/// 0 and nothing ran (every flag keeps its value). 4: the instruction retired. 6 (2 | 4): the iteration
+/// limit ended the step, as the loop's `RepIterationBudgetExhausted`; bit 1 is the partial boundary of
+/// generated code instead of retirement and bit 2 tells it to load the flags of the last compare.
+unsafe extern "C" fn scas_helper(
+    ctx: *mut TurboCtx,
+    state: *mut LongModeState,
+    size: u64,
+    length: u64,
+    rip: u64,
+    address32: u64,
+) -> u64 {
+    // SAFETY: called only from generated code during `TurboEngine::run`, which set `env`.
+    let ctx = unsafe { &mut *ctx };
+    let env = unsafe { &mut *ctx.env };
+    let engine = unsafe { &mut *env.engine };
+    let state = unsafe { &mut *state };
+    if env
+        .native_stop
+        .is_some_and(|stop| stop.load(Ordering::Acquire) != 0)
+    {
+        return 1;
+    }
+    engine.stats.scas_calls += 1;
+    const DF: u64 = 1 << 10;
+    if state.rflags & DF != 0 {
+        engine.refusal = Some(Refusal::Rep);
+        return 1;
+    }
+    use od_isa::Register;
+    let address32 = address32 != 0;
+    let accumulator = state.gpr[Register::Rax as usize] & width_mask(size);
+    let mut count = if address32 {
+        state.gpr[Register::Rcx as usize] as u32 as u64
+    } else {
+        state.gpr[Register::Rcx as usize]
+    };
+    if count == 0 {
+        state.rip = rip.wrapping_add(length);
+        return 0;
+    }
+    let mut rdi = state.gpr[Register::Rdi as usize];
+    // The host page of the last element's page (linear page, host page, physical page).
+    let mut pages = [(u64::MAX, std::ptr::null::<u8>(), 0u64); 1];
+    let ram = env.ram;
+    let memory_order = engine.memory_order;
+    let host = |engine: &mut TurboEngine,
+                env: &mut RunEnv<'_>,
+                pages: &mut [(u64, *const u8, u64); 1],
+                address: u64,
+                size: u64| {
+        if (address & 0xfff) + size > 0x1000 {
+            return None;
+        }
+        if pages[0].0 != address >> 12 {
+            let walk = engine.stabilize_walk(env, address, WalkKind::Read)?;
+            if !apply_ad(&walk, false) {
+                return None;
+            }
+            pages[0] = (address >> 12, walk.host_page, walk.physical & !0xfff);
+        }
+        // SAFETY: inside the host page of the element's page (no crossing, checked above).
+        Some((
+            unsafe { pages[0].1.add((address & 0xfff) as usize) },
+            pages[0].2 + (address & 0xfff),
+        ))
+    };
+    let read = |(at, physical): (*const u8, u64)| -> u64 {
+        if memory_order == MemoryOrder::Tso {
+            load_ram_scalar(ram, physical, size)
+                .expect("REPE SCAS element remains in the prevalidated RAM page")
+        } else {
+            // SAFETY: `size` bytes inside one host RAM page.
+            unsafe {
+                match size {
+                    1 => u64::from(*at),
+                    2 => u64::from(at.cast::<u16>().read_unaligned()),
+                    4 => u64::from(at.cast::<u32>().read_unaligned()),
+                    _ => at.cast::<u64>().read_unaligned(),
+                }
+            }
+        }
+    };
+    let limit = od_isa::execute::REP_ITERATION_WORK_LIMIT;
+    let mut completed = 0;
+    let mut ordered = false;
+    let mut observed = 0;
+    loop {
+        if env
+            .native_stop
+            .is_some_and(|stop| stop.load(Ordering::Acquire) != 0)
+        {
+            if completed == 0 {
+                return 1;
+            }
+            break;
+        }
+        // The address of the read: the 32-bit form of `67` ignores the upper half of RDI, as the
+        // general step's `access_address_48` does.
+        let address = if address32 {
+            u64::from(rdi as u32)
+        } else {
+            rdi
+        };
+        let Some(source) = host(engine, env, &mut pages, address, size) else {
+            if ordered && memory_order == MemoryOrder::Tso {
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            }
+            engine.refusal = Some(Refusal::Rep);
+            // The general step runs the instruction from the entry state, as for REPE CMPS: its
+            // iterations then start their own `REP_ITERATION_WORK_LIMIT` allowance, so a handover
+            // of the completed progress would let one call run more iterations than the loop's
+            // budget allows (the reference returns `RepIterationBudgetExhausted`). Nothing is
+            // written here. The replay can compare memory that the walk of the refused element
+            // changed (a page that aliases its own page tables; ISSUE-826, the same exposure
+            // `cmps_helper` has).
+            return 1;
+        };
+        if !ordered && memory_order == MemoryOrder::Tso {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            ordered = true;
+        }
+        observed = read(source);
+        // DF = 0 here (the reverse case went to the general step above): forward elements only.
+        rdi = if address32 {
+            u64::from((rdi as u32).wrapping_add(size as u32))
+        } else {
+            rdi.wrapping_add(size)
+        };
+        count -= 1;
+        completed += 1;
+        if count == 0 || accumulator != observed {
+            break;
+        }
+        if completed == limit {
+            break;
+        }
+    }
+    if ordered && memory_order == MemoryOrder::Tso {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    }
+    state.gpr[Register::Rdi as usize] = rdi;
+    state.gpr[Register::Rcx as usize] = count;
+    ctx.cmp_a = accumulator;
+    ctx.cmp_b = observed;
+    if count != 0 && accumulator == observed {
+        // The limit: the registers moved, the instruction did not retire.
         return 2 | 4;
     }
     state.rip = rip.wrapping_add(length);

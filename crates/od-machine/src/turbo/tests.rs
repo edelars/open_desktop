@@ -3872,6 +3872,49 @@ fn cmps(asm: &mut Asm, rng: &mut Rng, v: u64) {
     }
 }
 
+/// REG-PIN stage 5: REPE SCAS at width `SIZES[v % 4]`, with or without `67` (`v / 4 % 2`), over a
+/// zero count, a few elements or more than `REP_ITERATION_WORK_LIMIT` elements (`v / 8 % 3`). The
+/// scanned region is zeroed in generated code (REP STOSQ) and the accumulator is 0, so the scan ends
+/// at the first element (ZF = 1) — or the bytes `01` of the width, which no zeroed element has, so
+/// it runs to the count (a zero count keeps every flag, the limit is the partial boundary).
+fn scas(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let size = SIZES[(v % 4) as usize];
+    let address32 = v / 4 % 2 == 1;
+    let case = v / 8 % 3;
+    let elements = match case {
+        0 => 0,
+        1 => 1 + rng.below(60),
+        _ => REP_ITERATION_WORK_LIMIT + 1 + rng.below(60),
+    };
+    let align = !(u64::from(size) - 1);
+    let start = (DATA + 0x20 + rng.below(0x400)) & align;
+    if elements > 0 {
+        // Zero the scanned elements first (REP STOSQ over the bytes they cover).
+        asm.mov_imm(RDI, start);
+        asm.mov_imm(RCX, (elements * u64::from(size)).div_ceil(8));
+        asm.mov_imm(RAX, 0);
+        asm.raw(&[0xF3, 0x48, 0xAB]);
+    }
+    asm.mov_imm(RDI, start);
+    asm.mov_imm(RCX, elements);
+    // Every element equals the accumulator (the region is zero): the scan runs to the count and,
+    // past `REP_ITERATION_WORK_LIMIT` elements, to the limit of the loop (the partial boundary).
+    // A zero count keeps the value of every flag (the accumulator does not matter there).
+    asm.mov_imm(RAX, 0);
+    let mut encoding = vec![0xF3];
+    if address32 {
+        encoding.push(0x67);
+    }
+    if size == 2 {
+        encoding.push(0x66);
+    }
+    if size == 8 {
+        encoding.push(0x48);
+    }
+    encoding.push(wide(0xAE, size));
+    asm.raw(&encoding);
+}
+
 /// S7-32 slice S: REPNE SCAS at width `SIZES[v % 4]`, with or without `67` (`v / 4 % 2`), DF 0 or 1
 /// (`v / 8 % 2`, restored after), over 0, a few or more than `REP_ITERATION_WORK_LIMIT` elements of
 /// the data pages (`v / 16 % 3`); the scanned value is that of an element in the middle when the
@@ -4869,6 +4912,12 @@ const TEMPLATES: &[Template] = &[
         jit: yes,
         emit: cmps,
     },
+    Template {
+        name: "scas",
+        variants: 24,
+        jit: yes,
+        emit: scas,
+    },
     // S7-32 slice S: REPNE SCAS and the LOOP family run on the general step (turbo compiles
     // neither): the block ends before them and goes on after them.
     Template {
@@ -5338,6 +5387,11 @@ const CPL3_EXCLUDED: &[&str] = &[
     "rep 7", "rep 8", "rep 9", "rep 12", "rep 13", "rep 15", "rep 16", "rep 17", "rep 20",
     "rep 21", "rep 23", "rep 24", "rep 25", "rep 28", "rep 29", "rep 31", "rep 32", "rep 33",
     "rep 36", "rep 37", "rep 39", "rep 40", "rep 41", "rep 44", "rep 45", "rep 47",
+    // REG-PIN stage 5: REPE SCAS is a CPL0 template only (the `PF|ZF` entry gate of a path
+    // without the control policy is the general step's).
+    "scas 0", "scas 1", "scas 2", "scas 3", "scas 4", "scas 5", "scas 6", "scas 7", "scas 8",
+    "scas 9", "scas 10", "scas 11", "scas 12", "scas 13", "scas 14", "scas 15", "scas 16",
+    "scas 17", "scas 18", "scas 19", "scas 20", "scas 21", "scas 22", "scas 23",
 ];
 
 fn check_templates_at(names: &[&str], seeds: u64, slow: &[&str], user: bool) {
@@ -5682,6 +5736,51 @@ fn repe_cmps_matches_the_general_step() {
         .collect();
     let slow: Vec<&str> = slow.iter().map(String::as_str).collect();
     check_templates_except(&["cmps"], 6, &slow);
+}
+
+/// REG-PIN stage 5: REPE SCAS through `scas_helper` (every width, 64- and 32-bit addresses, a
+/// match at the first element, a scan to the count and over the iteration limit).
+#[test]
+fn repe_scas_matches_the_general_step() {
+    check_templates(&["scas"], 6);
+    runs_to_the_final_hlt("scas");
+}
+
+/// REG-PIN stage 5: a scan whose next element is outside RAM after a comparison leaves the
+/// instruction to the general step, as for REPE CMPS: the `#PF` of the replay is delivered at the
+/// element after the last equal one (the instruction not retired, RIP at the scan).
+#[test]
+fn repe_scas_after_a_refused_element_continues_in_the_general_step() {
+    let start = DATA + DATA_PAGES * 0x1000 - 8;
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RDI, start);
+    asm.mov_imm(RCX, 4);
+    asm.mov_imm(RAX, 0);
+    let at = CODE + asm.bytes.len() as u64;
+    asm.raw(&[0xF3, 0x48, 0xAF]); // repe scasq
+    asm.hlt();
+    let program = asm.bytes;
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &program);
+        put(&machine.bus, start, &[0u8; 8]);
+        machine.state.rflags = 2 | CF | PF;
+    };
+    let outcome = Case::new("repe scasq into an unmapped page", 61, &prepare)
+        .program(&program)
+        .calls(1)
+        .check();
+    let state = &outcome.state;
+    assert_eq!(state.rip, at, "{}", outcome.report.exit);
+    assert_eq!(state.gpr[usize::from(RCX)], 3);
+    assert_eq!(state.gpr[usize::from(RDI)], start + 8);
+    assert_eq!(state.rflags & ZF, ZF);
+    // The fault of the continuation, not a replay: the reference of the differential check
+    // delivered the same fault with the same state.
+    assert!(
+        outcome.report.exit.starts_with("Run(Fault"),
+        "{}",
+        outcome.report.exit
+    );
 }
 
 /// S7-32 slice S: REPNE SCAS (general step: partial exits, DF = 1, `67`) inside generated code.
