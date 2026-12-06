@@ -7,14 +7,14 @@
 [![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue.svg)](LICENSE)
 [![Platform: macOS on Apple Silicon](https://img.shields.io/badge/platform-macOS%20%C2%B7%20Apple%20Silicon-lightgrey.svg)](#requirements)
 [![Rust 2024](https://img.shields.io/badge/rust-2024%20edition-orange.svg)](https://www.rust-lang.org)
-[![Status: pre-alpha](https://img.shields.io/badge/status-pre--alpha-red.svg)](#status)
+[![Status: alpha](https://img.shields.io/badge/status-alpha-orange.svg)](#status)
 
 [Architecture](#architecture) · [Status](#status) · [Building](#building) · [Documentation](#documentation) · [Contributing](#contributing) · [License](#licensing)
 
 </div>
 
 > [!WARNING]
-> Open Desktop is in early development. It cannot boot a guest operating system yet and is not intended for end users. Watch the repository to follow progress.
+> Open Desktop is alpha software for testing and development. A minimal Linux initramfs booted without a disk in development tests. Windows 11 reached initial setup (OOBE) from the virtual NVMe disk after a reboot, but did not reach first sign-in. Full guest support is still in development.
 
 ## About
 
@@ -90,6 +90,19 @@ Development follows the stages in the [roadmap](docs/ROADMAP.md). Each stage has
 | 12 | Beta and first commercial release | Planned |
 
 Open problems are tracked in [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md).
+
+### Virtual devices
+
+These are emulated guest devices. A working device model or firmware test does not necessarily mean the device is ready to use inside Windows or Linux.
+
+| Device | What works today |
+| --- | --- |
+| **USB keyboard and pointer** | The emulated xHCI controller provides a USB HID keyboard and absolute pointer. Input has been exercised in firmware tests; Windows guest input is not yet verified. No physical USB passthrough or USB storage support. [USB report](docs/reports/STAGE_8_REPORT.md#s8-43-реализовать-usb-hid-клавиатуру-и-абсолютный-указатель) |
+| **Audio** | An experimental Intel HD Audio (HDA) controller model is implemented. Guest-driver compatibility and audible playback through the macOS app are not yet verified. [Audio spec](docs/specs/AUDIO_DEVICE.md) |
+| **Networking** | An experimental Intel 82540EM-compatible Ethernet adapter is implemented (off by default). Guest networking is not yet verified end to end. [Network spec](docs/specs/NIC_DEVICE.md) |
+| **Display** | A basic UEFI GOP framebuffer provides firmware and Windows Setup output. GPU acceleration and passthrough are not supported. [Display spec](docs/specs/DISPLAY_DEVICE.md) |
+| **Storage** | A minimal virtual NVMe controller uses RAW disk images. A Linux test guest read from it, and a Windows test booted from the virtual NVMe disk into OOBE. [NVMe spec](docs/specs/NVME_DEVICE.md) |
+| **Firmware and security** | Built-in UEFI, ACPI/SMBIOS, virtual TPM 2.0, Secure Boot and measured boot. Firmware tests cover these features; they are not a guarantee of guest OS compatibility. [Firmware report](docs/reports/STAGE_7_REPORT.md) |
 
 ## Building
 
