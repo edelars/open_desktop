@@ -441,6 +441,8 @@ pub(crate) struct TurboCtx {
     /// REG-PIN stage 5: REPE SCAS of generated code (`scas_helper`). Its last compare leaves its
     /// operands in `cmp_a` (the accumulator) and `cmp_b` (the element read), as `cmps_helper`.
     pub scas_helper: usize, // 288
+    /// REG-PIN stage 6: PCMPISTRI of generated code (`pcmpistri_helper`), both operands in XMM.
+    pub pcmpistri_helper: usize, // 296
 }
 
 pub(crate) const CTX_BUDGET: u32 = 0;
@@ -472,6 +474,7 @@ pub(crate) const CTX_CONTROL_READS: u32 = 264;
 pub(crate) const CTX_CR0_VALUE: u32 = 272;
 pub(crate) const CTX_CR4_VALUE: u32 = 280;
 pub(crate) const CTX_SCAS_HELPER: u32 = 288;
+pub(crate) const CTX_PCMPISTRI_HELPER: u32 = 296;
 // S7-32: the fields generated code reaches by these offsets are where the offsets say.
 const _: () = assert!(std::mem::offset_of!(TurboCtx, xmm) == CTX_XMM as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, cmps_helper) == CTX_CMPS_HELPER as usize);
@@ -487,6 +490,8 @@ const _: () = assert!(std::mem::offset_of!(TurboCtx, control_reads) == CTX_CONTR
 const _: () = assert!(std::mem::offset_of!(TurboCtx, cr0_value) == CTX_CR0_VALUE as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, cr4_value) == CTX_CR4_VALUE as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, scas_helper) == CTX_SCAS_HELPER as usize);
+const _: () =
+    assert!(std::mem::offset_of!(TurboCtx, pcmpistri_helper) == CTX_PCMPISTRI_HELPER as usize);
 
 /// The code mode of a run: which generated code the engine may run (ADR-0023 decision 7). It is a
 /// key of the code cache (`blocks`, `singles`, `crossings`), computed once per run by the set loop
@@ -1427,6 +1432,7 @@ impl TurboEngine {
             cr0_value: 0,
             cr4_value: 0,
             scas_helper: scas_helper as *const () as usize,
+            pcmpistri_helper: pcmpistri_helper as *const () as usize,
         });
         let mut engine = Box::new(Self {
             engine_index,
@@ -5643,6 +5649,43 @@ unsafe extern "C" fn scas_helper(
     }
     state.rip = rip.wrapping_add(length);
     4
+}
+
+/// REG-PIN stage 6: PCMPISTRI of generated code with both operands in XMM registers (`xmm` and
+/// `src`). The general step's PCMPxSTRx computation (`pcmp_string_result`, S2-56 slice B) writes
+/// ECX and the six flags: SF, ZF, CF and OF of the comparison, PF and AF cleared (`ctx.pf` is
+/// then odd so the run end clears PF, `ctx.af` has no AF). Status 1: the run has no XMM state,
+/// so the general step runs the instruction.
+unsafe extern "C" fn pcmpistri_helper(
+    ctx: *mut TurboCtx,
+    state: *mut LongModeState,
+    xmm: u64,
+    src: u64,
+    immediate: u64,
+) -> u64 {
+    // SAFETY: called only from generated code during `TurboEngine::run`, which set `env`.
+    let ctx = unsafe { &mut *ctx };
+    let state = unsafe { &mut *state };
+    if ctx.xmm == 0 {
+        return 1;
+    }
+    // SAFETY: `ctx.xmm` is the XMM array of the run's FP member (16 bytes a register).
+    let registers = ctx.xmm as *const [u8; 16];
+    let first = unsafe { *registers.add(xmm as usize) };
+    let second = unsafe { *registers.add(src as usize) };
+    let (index, _mask, flags) =
+        od_isa::execute::pcmp_string_result(first, second, immediate as u8, None);
+    state.gpr[od_isa::Register::Rcx as usize] = u64::from(index);
+    // The host NZCV: C is inverted, as everywhere in the engine. The entry NZCV is in
+    // `ctx.nzcv` (saved by the template): status 1 keeps it, so the new one goes to `cmp_a`.
+    ctx.cmp_a = (u64::from(flags & SF != 0) << 31)
+        | (u64::from(flags & ZF != 0) << 30)
+        | (u64::from(flags & CF == 0) << 29)
+        | (u64::from(flags & OF != 0) << 28);
+    ctx.pf = 1;
+    ctx.af = 0;
+    ctx.defined = od_isa::ARITHMETIC_FLAGS;
+    0
 }
 
 fn width_mask(size: u64) -> u64 {

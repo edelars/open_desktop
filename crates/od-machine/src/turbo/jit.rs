@@ -192,6 +192,23 @@ fn plan(insn: &Instruction) -> Option<Plan> {
     {
         return None;
     }
+    // REG-PIN stage 6: PCMPISTRI with both operands in XMM registers through `pcmpistri_helper`:
+    // ECX and the six flags (PF and AF cleared) change, and the FP member's gate can end the run.
+    if matches!(
+        insn.operation,
+        Operation::Sse41 {
+            kind: Sse41Kind::Pcmpistri,
+            operand: Sse41Operand::Xmm(_),
+            ..
+        }
+    ) {
+        return Some(Plan {
+            role: Role::Straight,
+            reads: 0,
+            writes: F_ALL,
+            can_exit: true,
+        });
+    }
     // S7-32: the SSE forms of the FP member leave when the member's gate is closed (any of them
     // can exit) and change no flag.
     if sse_form(insn).is_some() {
@@ -1008,6 +1025,9 @@ enum SseForm {
         xmm: u8,
         mem: MemoryOperand,
     },
+    /// REG-PIN stage 6: PCMPISTRI with both operands in XMM registers (`xmm` and `src`), through
+    /// `pcmpistri_helper`: ECX and the six flags change (PF and AF cleared).
+    Pcmpistri { xmm: u8, src: u8, immediate: u8 },
     /// XMM `dst` := XMM `src` (MOVAPS/MOVUPS/MOVAPD/MOVUPD/MOVDQA register forms).
     Copy { dst: u8, src: u8 },
     /// MOVD/MOVQ xmm, r/m32/r/m64: the value zero-extended to 128 bits.
@@ -1698,6 +1718,16 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
             operand: Sse41Operand::Memory(memory),
             ..
         } => mem128(false, true, xmm, memory),
+        Operation::Sse41 {
+            kind: Sse41Kind::Pcmpistri,
+            xmm,
+            operand: Sse41Operand::Xmm(src),
+            immediate,
+        } => Some(SseForm::Pcmpistri {
+            xmm,
+            src,
+            immediate,
+        }),
         _ => None,
     }
 }
@@ -3723,6 +3753,46 @@ impl<'e> Ctx<'e> {
         let at = |xmm: u8| 16 * i32::from(xmm);
         self.xmm_gate();
         match form {
+            SseForm::Pcmpistri {
+                xmm,
+                src,
+                immediate,
+            } => {
+                let exit = self.exit_before();
+                {
+                    let asm = &mut self.asm;
+                    // The entry flags survive the call through the context (the helper is a Rust
+                    // function and does not preserve NZCV): status 1 restores them, and the general
+                    // step runs the instruction with them.
+                    asm.emit(a64::mrs_nzcv(16));
+                    asm.emit(a64::str_imm(8, 16, 21, super::CTX_NZCV));
+                    emit_pins(asm, self.gpr, false);
+                    asm.emit(a64::mov_reg(true, 0, 21));
+                    asm.emit(a64::mov_reg(true, 1, 19));
+                    asm.mov_imm64(2, u64::from(xmm));
+                    asm.mov_imm64(3, u64::from(src));
+                    asm.mov_imm64(4, u64::from(immediate));
+                    asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_PCMPISTRI_HELPER));
+                    asm.emit(a64::blr(16));
+                    emit_pins(asm, self.gpr, true);
+                    asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
+                    asm.emit(a64::msr_nzcv(16));
+                    // 1: the general step (the entry flags and definedness stay as they were).
+                    asm.cbnz_to(true, 0, exit);
+                    // 0: the computation's flags of the last compare (the helper left them in
+                    // `ctx.cmp_a`; `ctx.pf` and `ctx.af` are already the new ones).
+                    asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_CMP_A));
+                    asm.emit(a64::msr_nzcv(16));
+                }
+                self.emit_defined(Defined {
+                    keep: 0,
+                    set: od_isa::ARITHMETIC_FLAGS,
+                });
+                let asm = &mut self.asm;
+                // PF and AF are cleared: a result of odd parity and no AF.
+                asm.emit(a64::movz(true, 26, 1, 0));
+                asm.emit(a64::movz(true, 27, 0, 0));
+            }
             SseForm::Move128 {
                 store,
                 aligned,

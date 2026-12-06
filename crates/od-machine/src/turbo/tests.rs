@@ -4918,6 +4918,12 @@ const TEMPLATES: &[Template] = &[
         jit: yes,
         emit: scas,
     },
+    Template {
+        name: "pcmpistri",
+        variants: 24,
+        jit: yes,
+        emit: pcmpistri,
+    },
     // S7-32 slice S: REPNE SCAS and the LOOP family run on the general step (turbo compiles
     // neither): the block ends before them and goes on after them.
     Template {
@@ -5738,6 +5744,14 @@ fn repe_cmps_matches_the_general_step() {
     check_templates_except(&["cmps"], 6, &slow);
 }
 
+/// REG-PIN stage 6: PCMPISTRI through `pcmpistri_helper` (both operands in XMM registers, every
+/// aggregation, polarity, output and length form).
+#[test]
+fn pcmpistri_matches_the_general_step() {
+    check_templates(&["pcmpistri"], 6);
+    runs_to_the_final_hlt("pcmpistri");
+}
+
 /// REG-PIN stage 5: REPE SCAS through `scas_helper` (every width, 64- and 32-bit addresses, a
 /// match at the first element, a scan to the count and over the iteration limit).
 #[test]
@@ -5781,6 +5795,24 @@ fn repe_scas_after_a_refused_element_continues_in_the_general_step() {
         "{}",
         outcome.report.exit
     );
+}
+
+/// REG-PIN stage 6: PCMPISTRI with both operands in XMM registers (base registers through REX.R
+/// and REX.B), the immediate over the aggregation (`imm8[3:2]`), the polarity (`imm8[5:4]`), the
+/// mask/index output (`imm8[6]`) and the length unit (`imm8[1]`).
+fn pcmpistri(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (first, second) = (rng.below(16) as u8, rng.below(16) as u8);
+    let immediates: [u8; 12] = [
+        0x00, 0x02, 0x04, 0x06, 0x0a, 0x12, 0x16, 0x1a, 0x40, 0x41, 0x44, 0x61,
+    ];
+    let mut bytes = vec![0x66];
+    let rex = 0x40 | if first >= 8 { 0x04 } else { 0 } | if second >= 8 { 0x01 } else { 0 };
+    if rex != 0x40 {
+        bytes.push(rex);
+    }
+    bytes.extend([0x0F, 0x3A, 0x63, 0xc0 | (first & 7) << 3 | (second & 7)]);
+    bytes.push(immediates[(v % 12) as usize]);
+    asm.raw(&bytes);
 }
 
 /// S7-32 slice S: REPNE SCAS (general step: partial exits, DF = 1, `67`) inside generated code.
