@@ -4077,9 +4077,21 @@ fn lock_any(asm: &mut Asm, rng: &mut Rng, v: u64) {
 }
 
 /// MOV r, Sreg (ES, CS, SS, DS, FS, GS) into a 32- and 64-bit register (the decoder has no 16-bit
-/// register form; `MOV RAX, FS/GS` is a separate operation of the general path).
+/// register form; `MOV RAX, FS/GS` is a separate operation of the general path), and
+/// `MOV m16, Sreg` through the flat DS (REG-PIN stage 8), sometimes the last bytes of a page
+/// (into the next one).
 fn sreg(asm: &mut Asm, rng: &mut Rng, v: u64) {
     let segment = (v % 6) as u8;
+    if v >= 18 {
+        let base = if rng.chance(30) { RBP } else { RBX };
+        let disp = if rng.chance(6) {
+            0x1000 - 1 - rng.below(2) as i32
+        } else {
+            (rng.below(0x400) * 2) as i32 - 0x400
+        };
+        asm.enc(&[], false, false, &[0x8C], segment, Rm::M(base, disp), &[]);
+        return;
+    }
     let size = [4u8, 8, 4][(v / 6 % 3) as usize];
     let mut dst = free(rng);
     if dst == RAX && size == 8 && segment >= 4 {
@@ -4893,7 +4905,7 @@ const TEMPLATES: &[Template] = &[
     },
     Template {
         name: "sreg",
-        variants: 18,
+        variants: 30,
         jit: yes,
         emit: sreg,
     },
@@ -6501,6 +6513,50 @@ fn sse_accesses_across_a_page_the_engine_leaves_match_the_general_step() {
             Case::new(case, 1, &prepare)
                 .program(&program)
                 .check_both_orders();
+        }
+    }
+}
+
+/// REG-PIN stage 8: `MOV m16, Sreg` (the visible selector stored with 16 bits through the flat
+/// DS) at the last byte of a page (the store crosses into the next one; generated code makes it,
+/// `general_steps == 1`), and at pages the general step faults on (nothing stored), each
+/// against it; every Sreg of the memory form (ES, CS, SS, DS, FS, GS).
+#[test]
+fn mov_sreg_memory_edges_match_the_general_step() {
+    let edges: [(&str, u64, bool); 5] = [
+        ("across a page", DATA + 0x2000 - 1, true),
+        ("unmapped", UNMAPPED - 1, false),
+        ("out of read-only", AFTER_READ_ONLY - 1, false),
+        ("into rom", ROM_LINEAR - 1, false),
+        ("into the page table window", PD_WINDOW - 1, false),
+    ];
+    for (name, address, generated) in edges {
+        for sreg in 0..6u8 {
+            let mut asm = Asm::new(CODE);
+            asm.mov_imm(RDI, address);
+            asm.enc(&[], false, false, &[0x8C], sreg, Rm::M(RDI, 0), &[]);
+            asm.raw(&filler(RAX));
+            asm.hlt();
+            let program = asm.bytes;
+            let case = format!("{name}, sreg {sreg}");
+            let prepare = |machine: &mut Machine| {
+                machine.code(CODE, &program);
+                randomize(machine, &mut Rng::new(0x5748));
+                machine.idt();
+            };
+            let (relaxed, tso) = Case::new(&case, 1, &prepare)
+                .program(&program)
+                .check_both_orders();
+            for outcome in [&relaxed, &tso] {
+                if generated {
+                    assert_eq!(outcome.report.exit, "Run(Halted)", "{case}");
+                    assert_eq!(
+                        outcome.stats.general_steps, 1,
+                        "{case}: {:?}",
+                        outcome.stats
+                    );
+                }
+            }
         }
     }
 }

@@ -946,6 +946,16 @@ fn plan(insn: &Instruction) -> Option<Plan> {
         {
             p(Role::Straight, 0, 0, true)
         }
+        // REG-PIN stage 8: the memory form (`[REX] 8C /r`, 16 bits through the flat DS): the
+        // visible selector from the context, then the store of `store_mem`; an FS/GS prefix and
+        // a non-flat operand stay the general step's.
+        Operation::MovSregStore {
+            dst: Operand::Memory(mem),
+            sreg,
+            segment: None,
+        } if sreg <= 5 && mem.size == OperandSize::Word && mem_ok(&mem) => {
+            p(Role::Straight, 0, 0, true)
+        }
         Operation::LockCmpxchgMem {
             destination,
             source,
@@ -6106,6 +6116,23 @@ impl<'e> Ctx<'e> {
                 self.asm.tbz_to(T0, 16, exit);
                 self.asm.emit(a64::and_imm(false, T0, T0, 0xffff).unwrap());
                 self.store_reg(T0, view, true);
+                true
+            }
+            Operation::MovSregStore {
+                dst: Operand::Memory(mem),
+                sreg,
+                ..
+            } => {
+                // REG-PIN stage 8: the same visible selector (bit 16: modelled), then the
+                // 16-bit store through the flat DS the general step writes. Flags are not
+                // affected; the address is resolved before the store.
+                let exit = self.exit_before();
+                let slot = super::CTX_SELECTORS + 4 * u32::from(sreg);
+                self.asm.emit(a64::ldr_imm(4, T0, 21, slot));
+                self.asm.tbz_to(T0, 16, exit);
+                self.asm.emit(a64::and_imm(false, T0, T0, 0xffff).unwrap());
+                self.address(&mem, false);
+                self.store_mem(2, T0, &[]);
                 true
             }
             Operation::LockCmpxchgMem {
