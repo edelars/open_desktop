@@ -14,7 +14,7 @@
 </div>
 
 > [!WARNING]
-> Open Desktop is alpha software for testing and development. A minimal Linux initramfs booted without a disk in development tests. Windows 11 reached initial setup (OOBE) from the virtual NVMe disk after a reboot, but did not reach first sign-in. Full guest support is still in development.
+> Open Desktop is alpha software for testing and development. A minimal Linux initramfs booted without a disk in development tests. [Windows 11 Pro 26H2](#windows-11) has booted to the desktop in development testing. Full guest support is still in development.
 
 ## About
 
@@ -83,13 +83,21 @@ Development follows the stages in the [roadmap](docs/ROADMAP.md). Each stage has
 | 5 | Linux as a system test bench | Planned |
 | 6 | Multiple CPUs and the x86 memory model | Planned |
 | 7 | Own UEFI, ACPI and Windows platform | Planned |
-| 8 | Windows x64 guest support | Planned |
+| 8 | Windows x64 guest support | In progress (boots to desktop) |
 | 9 | Data reliability and VM state management | Early work |
 | 10 | Graphics acceleration through Metal | Planned |
 | 11 | macOS integration and desktop app quality | Partial |
 | 12 | Beta and first commercial release | Planned |
 
 Open problems are tracked in [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md).
+
+### Windows 11
+
+**Tested guest:** Windows 11 Pro x64, version 26H2 (en-US installation media, build `26300.9457`). This is the build on the installer, not a claim about an updated guest. [Tested media](docs/specs/SUPPORT_MATRIX.md)
+
+**What works:** Windows Setup has applied the image to a virtual NVMe disk, and the project maintainer has since confirmed that Windows boots to the desktop in a development run. This is an alpha milestone; repeatable unattended installation and compatibility with other Windows builds are not yet established.
+
+[Windows test instructions](docs/testing/WINDOWS.md) · [Earlier install and reboot report](https://github.com/edelars/open_desktop/blob/0ed27f38e83a753a76180f2687b6cecee759e3a3/docs/reports/STAGE_8_REPORT.md#L457-L460)
 
 ### Virtual devices
 
