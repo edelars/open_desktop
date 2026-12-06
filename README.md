@@ -7,14 +7,14 @@
 [![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue.svg)](LICENSE)
 [![Platform: macOS on Apple Silicon](https://img.shields.io/badge/platform-macOS%20%C2%B7%20Apple%20Silicon-lightgrey.svg)](#requirements)
 [![Rust 2024](https://img.shields.io/badge/rust-2024%20edition-orange.svg)](https://www.rust-lang.org)
-[![Status: pre-alpha](https://img.shields.io/badge/status-pre--alpha-red.svg)](#status)
+[![Status: alpha](https://img.shields.io/badge/status-alpha-orange.svg)](#status)
 
 [Architecture](#architecture) · [Status](#status) · [Building](#building) · [Documentation](#documentation) · [Contributing](#contributing) · [License](#licensing)
 
 </div>
 
 > [!WARNING]
-> Open Desktop is in early development. It cannot boot a guest operating system yet and is not intended for end users. Watch the repository to follow progress.
+> Open Desktop is alpha software for testing and development. A minimal Linux initramfs booted without a disk in development tests. [Windows 11 Pro 26H2](#windows-11) has booted to the desktop in development testing. Full guest support is still in development.
 
 ## About
 
@@ -83,13 +83,34 @@ Development follows the stages in the [roadmap](docs/ROADMAP.md). Each stage has
 | 5 | Linux as a system test bench | Planned |
 | 6 | Multiple CPUs and the x86 memory model | Planned |
 | 7 | Own UEFI, ACPI and Windows platform | Planned |
-| 8 | Windows x64 guest support | Planned |
+| 8 | Windows x64 guest support | In progress (boots to desktop) |
 | 9 | Data reliability and VM state management | Early work |
 | 10 | Graphics acceleration through Metal | Planned |
 | 11 | macOS integration and desktop app quality | Partial |
 | 12 | Beta and first commercial release | Planned |
 
 Open problems are tracked in [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md).
+
+### Windows 11
+
+**Tested guest:** Windows 11 Pro x64, version 26H2 (en-US installation media, build `26300.9457`). This is the build on the installer, not a claim about an updated guest. [Tested media](docs/specs/SUPPORT_MATRIX.md)
+
+**What works:** Windows Setup has applied the image to a virtual NVMe disk, and the project maintainer has since confirmed that Windows boots to the desktop in a development run. This is an alpha milestone; repeatable unattended installation and compatibility with other Windows builds are not yet established.
+
+[Windows test instructions](docs/testing/WINDOWS.md) · [Earlier install and reboot report](https://github.com/edelars/open_desktop/blob/0ed27f38e83a753a76180f2687b6cecee759e3a3/docs/reports/STAGE_8_REPORT.md#L457-L460)
+
+### Virtual devices
+
+These are emulated guest devices. A working device model or firmware test does not necessarily mean the device is ready to use inside Windows or Linux.
+
+| Device | What works today |
+| --- | --- |
+| **USB keyboard and pointer** | The emulated xHCI controller provides a USB HID keyboard and absolute pointer. Input has been exercised in firmware tests; Windows guest input is not yet verified. No physical USB passthrough or USB storage support. [USB report](docs/reports/STAGE_8_REPORT.md#s8-43-реализовать-usb-hid-клавиатуру-и-абсолютный-указатель) |
+| **Audio** | An experimental Intel HD Audio (HDA) controller model is implemented. Guest-driver compatibility and audible playback through the macOS app are not yet verified. [Audio spec](docs/specs/AUDIO_DEVICE.md) |
+| **Networking** | An experimental Intel 82540EM-compatible Ethernet adapter is implemented (off by default). Guest networking is not yet verified end to end. [Network spec](docs/specs/NIC_DEVICE.md) |
+| **Display** | A basic UEFI GOP framebuffer provides firmware and Windows Setup output. GPU acceleration and passthrough are not supported. [Display spec](docs/specs/DISPLAY_DEVICE.md) |
+| **Storage** | A minimal virtual NVMe controller uses RAW disk images. A Linux test guest read from it, and a Windows test booted from the virtual NVMe disk into OOBE. [NVMe spec](docs/specs/NVME_DEVICE.md) |
+| **Firmware and security** | Built-in UEFI, ACPI/SMBIOS, virtual TPM 2.0, Secure Boot and measured boot. Firmware tests cover these features; they are not a guarantee of guest OS compatibility. [Firmware report](docs/reports/STAGE_7_REPORT.md) |
 
 ## Building
 
