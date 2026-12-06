@@ -3554,6 +3554,15 @@ impl TurboEngine {
         write: bool,
     ) -> bool {
         let ram = env.ram;
+        if write {
+            let physical = GuestPhysicalAddress::new(walk.physical);
+            let Some(writable_host) = ram.ram_only_page_host_ptr(physical) else {
+                return false;
+            };
+            if writable_host != walk.host_page {
+                return false;
+            }
+        }
         if ram.watch_pending_for(self.engine_index) {
             // A peer wrote a watched page since the caller walked and set the accessed and dirty
             // bits of `walk`: the write may have cleared those bits (the write is logged, and the
@@ -3638,7 +3647,12 @@ impl TurboEngine {
         ) else {
             return false;
         };
-        let Some(host) = ram.ram_page_host_ptr(physical) else {
+        let host = if write {
+            ram.ram_only_page_host_ptr(physical)
+        } else {
+            ram.ram_page_host_ptr(physical)
+        };
+        let Some(host) = host else {
             return false;
         };
         for table in tables.iter().flatten() {
@@ -6096,10 +6110,10 @@ pub(crate) fn fast_translate(
     let offset_mask = if large { 0x1f_ffff } else { 0xfff };
     walk.physical = (leaf & PTE_ADDRESS_MASK & !offset_mask) | (linear & offset_mask);
     let page = GuestPhysicalAddress::new(walk.physical & !0xfff);
-    walk.host_page = if kind == WalkKind::Fetch {
-        ram.ram_only_page_host_ptr(page)?
-    } else {
-        ram.ram_page_host_ptr(page)?
+    walk.host_page = match kind {
+        WalkKind::Fetch => ram.ram_only_page_host_ptr(page)?,
+        WalkKind::Read => ram.ram_page_host_ptr(page)?,
+        WalkKind::Write => ram.ram_only_page_host_ptr(page)?,
     };
     Some(walk)
 }
@@ -6205,6 +6219,57 @@ fn apply_ad_entry_with(
                 current = observed;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod fast_translate_framebuffer_tests {
+    use super::{WalkKind, fast_translate};
+    use crate::{
+        GuestPhysicalAddress, GuestPhysicalRange, MachineMemoryMap, MemoryRegionKind,
+        MemoryRegionSpec, PhysicalMemory, RamLimits,
+    };
+
+    #[test]
+    fn framebuffer_leaf_is_readable_but_never_enters_the_write_tlb() {
+        const FB: u64 = 0x1_0000;
+        let map = MachineMemoryMap::new(
+            36,
+            vec![
+                MemoryRegionSpec::new(
+                    GuestPhysicalRange::new(GuestPhysicalAddress::new(0), FB).unwrap(),
+                    MemoryRegionKind::Ram,
+                ),
+                MemoryRegionSpec::new(
+                    GuestPhysicalRange::new(GuestPhysicalAddress::new(FB), 0x1000).unwrap(),
+                    MemoryRegionKind::Framebuffer,
+                ),
+            ],
+        )
+        .unwrap();
+        let memory = PhysicalMemory::new(&map, RamLimits::new(FB)).unwrap();
+        for (address, value) in [
+            (0x1000, 0x2007),
+            (0x2000, 0x3007),
+            (0x3000, 0x4007),
+            (0x4000, FB | 7),
+        ] {
+            memory
+                .store_u64(GuestPhysicalAddress::new(address), value, |_| {})
+                .unwrap();
+        }
+        let paging = crate::page_walk::Long64ProbeConfig::new(
+            0x8000_0033,
+            0x1000,
+            1 << 5,
+            (1 << 8) | (1 << 10) | (1 << 11),
+        )
+        .unwrap();
+
+        let read = fast_translate(&memory, &paging, 0, WalkKind::Read, false)
+            .expect("guest display reads retain the framebuffer mapping");
+        assert_eq!(read.physical, FB);
+        assert!(fast_translate(&memory, &paging, 0, WalkKind::Write, false).is_none());
     }
 }
 
