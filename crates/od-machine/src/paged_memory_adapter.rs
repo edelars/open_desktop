@@ -3593,7 +3593,10 @@ fn run_cpl0_set_loop_impl<
                 };
                 // REG-PIN stage 11: `IRETQ` of the CPL0 set through
                 // `od_isa::execute::iretq_cpl0_set` (`iretq_helper`).
-                let mut iretq = |state: &mut od_isa::LongModeState| -> i64 {
+                let mut iretq = |state: *mut od_isa::LongModeState| -> i64 {
+                    // SAFETY: generated code passes the state of the run (its x19), which lives
+                    // for its whole duration.
+                    let state = unsafe { &mut *state };
                     let mut memory = crate::turbo::SetStepRamMemory {
                         ram,
                         paging: &paging,
@@ -3605,11 +3608,12 @@ fn run_cpl0_set_loop_impl<
                         Ok(false) | Err(_) => 1,
                     }
                 };
-                // SAFETY (the transmute): lifetime only; `run` alone uses the closure, which
-                // lives until after it.
+                // SAFETY (the transmute): lifetime only; the signature is the same `*mut`
+                // `LongModeState`, and `run` alone uses the closure, which lives until after
+                // it.
                 let iretq_ptr = unsafe {
                     std::mem::transmute::<
-                        &mut dyn FnMut(&mut od_isa::LongModeState) -> i64,
+                        &mut dyn FnMut(*mut od_isa::LongModeState) -> i64,
                         *mut (dyn FnMut(*mut od_isa::LongModeState) -> i64 + 'static),
                     >(&mut iretq)
                 };
