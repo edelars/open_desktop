@@ -29,7 +29,8 @@ use super::TurboEngine;
 use crate::paged_memory_adapter::{PagedCpl0SetExit, PagedCpl0SetReport};
 use crate::{
     AccessWidth, BusDevice, DeviceAccess, DeviceError, GuestPhysicalAddress, GuestPhysicalRange,
-    MachineBus, MachineMemoryMap, MemoryRegionKind, MemoryRegionSpec, MmioBinding, RamLimits,
+    MachineBus, MachineMemoryMap, MemoryRegionKind, MemoryRegionSpec, MmioBinding, PortAddress,
+    PortRange, PortRegionBinding, RamLimits,
 };
 use od_isa::execute::{
     ControlRegisterPolicy, Cpl0ProfileSet, GuestFpState, MovCr3Long64V1, REP_ITERATION_WORK_LIMIT,
@@ -269,6 +270,9 @@ impl Rng {
 
 // ---- the machine ---------------------------------------------------------------------------------
 
+/// REG-PIN stage 10: the first port of the test device (`MmioDevice` behind ports; 16 of them).
+const PORT_TEST: u16 = 0x30;
+
 struct Machine {
     bus: MachineBus,
     state: LongModeState,
@@ -299,6 +303,10 @@ struct Machine {
     /// ends the quantum, the next one gets the rest of the call's budget; the reference runs the
     /// call as one quantum), see [`run_turbo`].
     fast_quantum: bool,
+    /// REG-PIN stage 10: the set has the byte port member (`with_pio_u8`): `IN AL, DX` /
+    /// `OUT DX, AL` / `IN AL, imm8` / `OUT imm8, AL` reach the bus's ports instead of being
+    /// refused by the general step.
+    pio: bool,
 }
 
 /// S7-32 J1c: the local APIC of a machine whose set has the CR8 member (the board's Windows set):
@@ -501,7 +509,12 @@ impl Machine {
                 region_start: at(MMIO_PHYS),
                 device_index: 0,
             }],
-            vec![],
+            // REG-PIN stage 10: the same test device behind a port range, so the byte port
+            // forms of generated code reach a device (they would be refused otherwise).
+            vec![PortRegionBinding {
+                range: PortRange::new(PortAddress::new(PORT_TEST), 16).unwrap(),
+                device_index: 0,
+            }],
         )
         .unwrap();
         // The set loop reaches the device, as it reaches the firmware's devices on the board.
@@ -609,6 +622,7 @@ impl Machine {
             msrs: None,
             lapic: None,
             fast_quantum: false,
+            pio: false,
         }
     }
 
@@ -784,6 +798,7 @@ fn with_set<R>(
     user: bool,
     msrs: Option<&MsrCells>,
     cr8: Option<&std::cell::Cell<u8>>,
+    pio: bool,
     f: impl FnOnce(&Cpl0ProfileSet<'_>) -> R,
 ) -> R {
     let (cli, sti, halt) = (
@@ -823,6 +838,8 @@ fn with_set<R>(
         Some(cell) => set.with_cr8_tpr(cell),
         None => set,
     };
+    // REG-PIN stage 10: the byte port member, when a case reaches a device through ports.
+    let set = if pio { set.with_pio_u8() } else { set };
     f(&set)
 }
 
@@ -887,6 +904,7 @@ fn run_reference(machine: &mut Machine, budget: u64) -> PagedCpl0SetReport {
         machine.user,
         msrs.as_ref(),
         cr8,
+        machine.pio,
         |set| {
             let mut source = || {
                 tsc += 1000;
@@ -960,6 +978,7 @@ fn run_turbo(machine: &mut Machine, engine: &mut TurboEngine, budget: u64) -> Pa
         machine.user,
         msrs.as_ref(),
         cr8,
+        machine.pio,
         |set| {
             let mut source = || {
                 tsc += 1000;
@@ -1034,6 +1053,7 @@ fn scalar_helper_env<'a>(
         fp: None,
         fp_sse_declared: false,
         mmio: None,
+        port: None,
         cr8: None,
         native_stop: None,
         kick_peer: None,
@@ -1198,6 +1218,9 @@ fn relaxed_turbo_words_match_two_way_baselines() {
     // target block is translated, the first word of the site's lookup path is patched into a
     // direct branch to it (`TurboEngine::patch_link`), so the arena's words differ. The other
     // programs end in HLT without a direct jump: their words are unchanged.
+    // REG-PIN stage 7 added the crossing path of a 16-byte SSE access (`SseForm::Move128`): the
+    // "sse" words grow by the crossing check and the helper call of both directions (their
+    // comparison against the general step is in `sse_accesses_across_*` tests).
     // The pinned guest registers (`jit::PIN`) changed every baseline: the entry trampoline loads
     // and `exit_common` stores the pinned registers, the lookup stubs load the table pointer from
     // the context, the exits pass their RIP in x16, every helper call (the memory slow stubs of
@@ -1228,8 +1251,8 @@ fn relaxed_turbo_words_match_two_way_baselines() {
                 0xf4,
             ],
             true,
-            (208, 0x6fe4_0fbb_6eac_3e40),
-            (204, 0x1306_4870_dbe4_5239),
+            (284, 0x22d7_0f50_6a87_2989),
+            (276, 0x9e44_88ad_f2db_8416),
         ),
         (
             "locked",
@@ -2130,6 +2153,8 @@ struct Case<'a> {
     fresh: bool,
     /// ADR-0023 slice C5a: the machines are [`Machine::user`] ones.
     user: bool,
+    /// REG-PIN stage 10: the set has the byte port member (the machines reach the bus's ports).
+    pio: bool,
     /// The code-generation memory order under test.
     memory_order: super::MemoryOrder,
 }
@@ -2146,6 +2171,7 @@ impl<'a> Case<'a> {
             between: None,
             fresh: false,
             user: false,
+            pio: false,
             memory_order: super::MemoryOrder::Relaxed,
         }
     }
@@ -2158,6 +2184,12 @@ impl<'a> Case<'a> {
     /// The case runs on [`Machine::user`] machines.
     fn user(mut self) -> Self {
         self.user = true;
+        self
+    }
+
+    /// REG-PIN stage 10: the set has the byte port member, so the port forms reach a device.
+    fn pio(mut self) -> Self {
+        self.pio = true;
         self
     }
 
@@ -2177,17 +2209,20 @@ impl<'a> Case<'a> {
             between: self.between,
             fresh: self.fresh,
             user: self.user,
+            pio: self.pio,
             memory_order: order,
         }
     }
 
     /// A machine of the case before `prepare`.
     fn machine(&self) -> Machine {
-        if self.user {
+        let mut machine = if self.user {
             Machine::user(self.seed)
         } else {
             Machine::new(self.seed)
-        }
+        };
+        machine.pio = self.pio;
+        machine
     }
 
     fn program(mut self, program: &[u8]) -> Self {
@@ -2239,6 +2274,7 @@ impl<'a> Case<'a> {
                 between: None,
                 fresh: self.fresh,
                 user: self.user,
+                pio: self.pio,
                 memory_order: self.memory_order,
             };
             match case.run_once() {
@@ -3872,6 +3908,49 @@ fn cmps(asm: &mut Asm, rng: &mut Rng, v: u64) {
     }
 }
 
+/// REG-PIN stage 5: REPE SCAS at width `SIZES[v % 4]`, with or without `67` (`v / 4 % 2`), over a
+/// zero count, a few elements or more than `REP_ITERATION_WORK_LIMIT` elements (`v / 8 % 3`). The
+/// scanned region is zeroed in generated code (REP STOSQ) and the accumulator is 0, so the scan ends
+/// at the first element (ZF = 1) — or the bytes `01` of the width, which no zeroed element has, so
+/// it runs to the count (a zero count keeps every flag, the limit is the partial boundary).
+fn scas(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let size = SIZES[(v % 4) as usize];
+    let address32 = v / 4 % 2 == 1;
+    let case = v / 8 % 3;
+    let elements = match case {
+        0 => 0,
+        1 => 1 + rng.below(60),
+        _ => REP_ITERATION_WORK_LIMIT + 1 + rng.below(60),
+    };
+    let align = !(u64::from(size) - 1);
+    let start = (DATA + 0x20 + rng.below(0x400)) & align;
+    if elements > 0 {
+        // Zero the scanned elements first (REP STOSQ over the bytes they cover).
+        asm.mov_imm(RDI, start);
+        asm.mov_imm(RCX, (elements * u64::from(size)).div_ceil(8));
+        asm.mov_imm(RAX, 0);
+        asm.raw(&[0xF3, 0x48, 0xAB]);
+    }
+    asm.mov_imm(RDI, start);
+    asm.mov_imm(RCX, elements);
+    // Every element equals the accumulator (the region is zero): the scan runs to the count and,
+    // past `REP_ITERATION_WORK_LIMIT` elements, to the limit of the loop (the partial boundary).
+    // A zero count keeps the value of every flag (the accumulator does not matter there).
+    asm.mov_imm(RAX, 0);
+    let mut encoding = vec![0xF3];
+    if address32 {
+        encoding.push(0x67);
+    }
+    if size == 2 {
+        encoding.push(0x66);
+    }
+    if size == 8 {
+        encoding.push(0x48);
+    }
+    encoding.push(wide(0xAE, size));
+    asm.raw(&encoding);
+}
+
 /// S7-32 slice S: REPNE SCAS at width `SIZES[v % 4]`, with or without `67` (`v / 4 % 2`), DF 0 or 1
 /// (`v / 8 % 2`, restored after), over 0, a few or more than `REP_ITERATION_WORK_LIMIT` elements of
 /// the data pages (`v / 16 % 3`); the scanned value is that of an element in the middle when the
@@ -4031,9 +4110,21 @@ fn lock_any(asm: &mut Asm, rng: &mut Rng, v: u64) {
 }
 
 /// MOV r, Sreg (ES, CS, SS, DS, FS, GS) into a 32- and 64-bit register (the decoder has no 16-bit
-/// register form; `MOV RAX, FS/GS` is a separate operation of the general path).
+/// register form; `MOV RAX, FS/GS` is a separate operation of the general path), and
+/// `MOV m16, Sreg` through the flat DS (REG-PIN stage 8), sometimes the last bytes of a page
+/// (into the next one).
 fn sreg(asm: &mut Asm, rng: &mut Rng, v: u64) {
     let segment = (v % 6) as u8;
+    if v >= 18 {
+        let base = if rng.chance(30) { RBP } else { RBX };
+        let disp = if rng.chance(6) {
+            0x1000 - 1 - rng.below(2) as i32
+        } else {
+            (rng.below(0x400) * 2) as i32 - 0x400
+        };
+        asm.enc(&[], false, false, &[0x8C], segment, Rm::M(base, disp), &[]);
+        return;
+    }
     let size = [4u8, 8, 4][(v / 6 % 3) as usize];
     let mut dst = free(rng);
     if dst == RAX && size == 8 && segment >= 4 {
@@ -4847,7 +4938,7 @@ const TEMPLATES: &[Template] = &[
     },
     Template {
         name: "sreg",
-        variants: 18,
+        variants: 30,
         jit: yes,
         emit: sreg,
     },
@@ -4868,6 +4959,18 @@ const TEMPLATES: &[Template] = &[
         variants: 28,
         jit: yes,
         emit: cmps,
+    },
+    Template {
+        name: "scas",
+        variants: 24,
+        jit: yes,
+        emit: scas,
+    },
+    Template {
+        name: "pcmpistri",
+        variants: 32,
+        jit: yes,
+        emit: pcmpistri,
     },
     // S7-32 slice S: REPNE SCAS and the LOOP family run on the general step (turbo compiles
     // neither): the block ends before them and goes on after them.
@@ -5338,6 +5441,11 @@ const CPL3_EXCLUDED: &[&str] = &[
     "rep 7", "rep 8", "rep 9", "rep 12", "rep 13", "rep 15", "rep 16", "rep 17", "rep 20",
     "rep 21", "rep 23", "rep 24", "rep 25", "rep 28", "rep 29", "rep 31", "rep 32", "rep 33",
     "rep 36", "rep 37", "rep 39", "rep 40", "rep 41", "rep 44", "rep 45", "rep 47",
+    // REG-PIN stage 5: REPE SCAS is a CPL0 template only (the `PF|ZF` entry gate of a path
+    // without the control policy is the general step's).
+    "scas 0", "scas 1", "scas 2", "scas 3", "scas 4", "scas 5", "scas 6", "scas 7", "scas 8",
+    "scas 9", "scas 10", "scas 11", "scas 12", "scas 13", "scas 14", "scas 15", "scas 16",
+    "scas 17", "scas 18", "scas 19", "scas 20", "scas 21", "scas 22", "scas 23",
 ];
 
 fn check_templates_at(names: &[&str], seeds: u64, slow: &[&str], user: bool) {
@@ -5682,6 +5790,268 @@ fn repe_cmps_matches_the_general_step() {
         .collect();
     let slow: Vec<&str> = slow.iter().map(String::as_str).collect();
     check_templates_except(&["cmps"], 6, &slow);
+}
+
+/// REG-PIN stage 6: PCMPISTRI through `pcmpistri_helper` (both operands in XMM registers, every
+/// aggregation, polarity, output and length form).
+#[test]
+fn pcmpistri_matches_the_general_step() {
+    check_templates(&["pcmpistri"], 6);
+    runs_to_the_final_hlt("pcmpistri");
+}
+
+/// REG-PIN stage 9: PCMPISTRI with its 16-byte memory operand (no alignment requirement, the
+/// last bytes of a page too), each against the general step: every aggregation, polarity, output
+/// and length unit of imm8, aligned and unaligned operands, at the page end, and at pages the
+/// general step faults on (unmapped, read-only, ROM, MMIO).
+#[test]
+fn pcmpistri_memory_matches_the_general_step() {
+    // All four aggregations (imm8[3:2]), all four polarities (imm8[5:4]), both outputs
+    // (imm8[6]) and both length units (imm8[0]) at least once.
+    let immediates: [u8; 13] = [
+        0x00, 0x01, 0x04, 0x05, 0x08, 0x09, 0x0c, 0x0d, 0x10, 0x20, 0x30, 0x40, 0x41,
+    ];
+    let places: [(&str, u64, bool); 6] = [
+        ("aligned", DATA + 0x40, false),
+        ("unaligned", DATA + 0x41, false),
+        ("across a page", DATA + 0x1000 - 8, false),
+        ("unmapped", UNMAPPED, true),
+        ("out of read-only", AFTER_READ_ONLY - 16, true),
+        ("into rom", ROM_LINEAR - 8, true),
+    ];
+    for (name, address, refused) in places {
+        for immediate in immediates {
+            for xmm in [0u8, 7, 15] {
+                let mut asm = Asm::new(CODE);
+                asm.mov_imm(RDI, address);
+                asm.enc(
+                    &[0x66],
+                    false,
+                    false,
+                    &[0x0F, 0x3A, 0x63],
+                    xmm,
+                    Rm::M(RDI, 0),
+                    &[immediate],
+                );
+                asm.raw(&filler(RAX));
+                asm.hlt();
+                let program = asm.bytes;
+                let case = format!("{name}, imm {immediate:#04x}, xmm {xmm}");
+                let prepare = |machine: &mut Machine| {
+                    machine.code(CODE, &program);
+                    randomize(machine, &mut Rng::new(0x574a));
+                    machine.sse(0x574b);
+                    machine.idt();
+                };
+                let (relaxed, tso) = Case::new(&case, 1, &prepare)
+                    .program(&program)
+                    .check_both_orders();
+                for outcome in [&relaxed, &tso] {
+                    if !refused {
+                        assert_eq!(outcome.report.exit, "Run(Halted)", "{case}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// REG-PIN stage 9: the plan admits exactly the forms of `sse_form` for PCMPISTRI, so an
+/// encoding without a template ends the block before the instruction instead of dropping the
+/// whole block as `Compiled::Slow` at every re-encounter of its RIP. `Some`: the form decodes
+/// and the plan admits it or not; `None`: the decoder refuses it before the plan is asked.
+#[test]
+fn pcmpistri_the_plan_admits_only_the_forms_with_an_emitter() {
+    let forms: [(&[u8], Option<bool>); 5] = [
+        (&[0x66, 0x0f, 0x3a, 0x63, 0xc1, 0x00], Some(true)),
+        (&[0x66, 0x0f, 0x3a, 0x63, 0x07, 0x00], Some(true)),
+        (&[0x66, 0x0f, 0x3a, 0x63, 0x04, 0x24, 0x00], Some(true)),
+        // A 67-prefixed memory operand (32-bit addressing) decodes and the plan leaves it
+        // (`mem_ok`) to the general step; an FS-stamped one the decoder refuses.
+        (&[0x67, 0x66, 0x0f, 0x3a, 0x63, 0x07, 0x00], Some(false)),
+        (&[0x64, 0x66, 0x0f, 0x3a, 0x63, 0x07, 0x00], None),
+    ];
+    for (bytes, expected) in forms {
+        match (decode_all(CODE, bytes), expected) {
+            (Ok(instructions), Some(admitted)) => {
+                for mode in [super::CodeMode::Supervisor, super::CodeMode::User] {
+                    assert_eq!(
+                        super::jit::admitted(&instructions[0], mode),
+                        admitted,
+                        "{bytes:x?} {mode:?}"
+                    );
+                }
+            }
+            (Err(_), None) => {}
+            (decoded, expected) => panic!("{bytes:x?}: {decoded:?}, expected {expected:?}"),
+        }
+    }
+}
+
+/// REG-PIN stage 10: the plan admits exactly the byte port forms of the general step
+/// (`EC`, `EE`, `E4 ib`, `E6 ib`) at CPL0 and refuses them at CPL3, where the class is
+/// `Privileged` (the general step keeps the IOPL and the CPL3 #GP of every port form).
+#[test]
+fn byte_port_the_plan_admits_the_byte_forms_at_cpl0_only() {
+    let forms: [&[u8]; 4] = [&[0xec], &[0xee], &[0xe4, 0x30], &[0xe6, 0x30]];
+    for bytes in forms {
+        let instructions = decode_all(CODE, bytes).expect("the byte port forms decode");
+        assert!(
+            super::jit::admitted(&instructions[0], super::CodeMode::Supervisor),
+            "{bytes:x?}"
+        );
+        assert!(
+            !super::jit::admitted(&instructions[0], super::CodeMode::User),
+            "{bytes:x?} at CPL3"
+        );
+    }
+    // The decoder refuses every other form (the word `IN`/`OUT`, any prefix on the byte one),
+    // so nothing else reaches the plan: those stay the general step's without a block ending.
+    for bytes in [
+        &[0x66, 0xec][..],
+        &[0x66, 0xee][..],
+        &[0x66, 0xe4, 0x30][..],
+        &[0x2e, 0xec][..],
+    ] {
+        assert!(decode_all(CODE, bytes).is_err(), "{bytes:x?}");
+    }
+}
+
+/// REG-PIN stage 10: the four byte port forms through `port_helper` against the general step:
+/// the device at `PORT_TEST` (16 ports) is read and written, AL keeps RAX[63:8], no flag
+/// changes, and a read of an unbound port ends the call with the general step's refusal.
+#[test]
+fn byte_port_forms_match_the_general_step() {
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RDX, u64::from(PORT_TEST));
+    asm.raw(&[0xEC]); // in al, dx
+    asm.mov_imm(RAX, 0x1234_5678_9ABC_DEFF);
+    asm.raw(&[0xE4, PORT_TEST as u8 + 1]); // in al, 0x31
+    asm.mov_imm(RAX, 0xA5);
+    asm.raw(&[0xE6, PORT_TEST as u8]); // out 0x30, al
+    asm.mov_imm(RAX, 0x5A);
+    asm.raw(&[0xEE]); // out dx, al
+    asm.raw(&[0xEC]); // in al, dx
+    asm.hlt();
+    let program = asm.bytes;
+    let prepare = |machine: &mut Machine| machine.code(CODE, &program);
+    let outcome = Case::new("byte port forms", 41, &prepare)
+        .program(&program)
+        .pio()
+        .calls(1)
+        .check();
+    // The device took both writes; the last read returned the value of the `OUT DX, AL`.
+    // The device offsets are relative to the port range: 0 for `0x30`, 1 for `0x31`. Both
+    // `OUT`s stored their byte and the last `IN` read back the value of `OUT DX, AL`.
+    let log = outcome.turbo.mmio.lock().unwrap().log.clone();
+    assert_eq!(
+        log.iter()
+            .map(|(write, offset, len, value)| (*write, *offset, *len, *value))
+            .collect::<Vec<_>>(),
+        vec![
+            (false, 0, 1, 0),
+            (false, 1, 1, 0x3B),
+            (true, 0, 1, 0xA5),
+            (true, 0, 1, 0x5A),
+            (false, 0, 1, 0x5A),
+        ],
+        "{}",
+        outcome.report.exit
+    );
+    assert_eq!(
+        outcome.state.gpr[usize::from(RAX)] & 0xff,
+        0x5A,
+        "{}",
+        outcome.report.exit
+    );
+
+    // A read of a port no device serves ends the call as the general step's failed access: the
+    // differential check compares the report and the state of both sides (the instruction did
+    // not retire and AL keeps its value).
+    let mut refused = Asm::new(CODE);
+    refused.mov_imm(RDX, 0x3f8);
+    refused.raw(&[0xEC]); // in al, dx
+    refused.hlt();
+    let program = refused.bytes;
+    let prepare = |machine: &mut Machine| machine.code(CODE, &program);
+    let outcome = Case::new("byte port read of an unbound port", 42, &prepare)
+        .program(&program)
+        .pio()
+        .calls(1)
+        .check();
+    assert!(
+        outcome.report.exit.contains("PortIo"),
+        "{}",
+        outcome.report.exit
+    );
+    // The instruction did not retire: RIP is on the `IN`, the byte before the `HLT`.
+    assert_eq!(outcome.state.rip, CODE + program.len() as u64 - 2);
+}
+
+/// REG-PIN stage 5: REPE SCAS through `scas_helper` (every width, 64- and 32-bit addresses, a
+/// match at the first element, a scan to the count and over the iteration limit).
+#[test]
+fn repe_scas_matches_the_general_step() {
+    check_templates(&["scas"], 6);
+    runs_to_the_final_hlt("scas");
+}
+
+/// REG-PIN stage 5: a scan whose next element is outside RAM after a comparison leaves the
+/// instruction to the general step, as for REPE CMPS: the `#PF` of the replay is delivered at the
+/// element after the last equal one (the instruction not retired, RIP at the scan).
+#[test]
+fn repe_scas_after_a_refused_element_continues_in_the_general_step() {
+    let start = DATA + DATA_PAGES * 0x1000 - 8;
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RDI, start);
+    asm.mov_imm(RCX, 4);
+    asm.mov_imm(RAX, 0);
+    let at = CODE + asm.bytes.len() as u64;
+    asm.raw(&[0xF3, 0x48, 0xAF]); // repe scasq
+    asm.hlt();
+    let program = asm.bytes;
+    let prepare = |machine: &mut Machine| {
+        machine.code(CODE, &program);
+        put(&machine.bus, start, &[0u8; 8]);
+        machine.state.rflags = 2 | CF | PF;
+    };
+    let outcome = Case::new("repe scasq into an unmapped page", 61, &prepare)
+        .program(&program)
+        .calls(1)
+        .check();
+    let state = &outcome.state;
+    assert_eq!(state.rip, at, "{}", outcome.report.exit);
+    assert_eq!(state.gpr[usize::from(RCX)], 3);
+    assert_eq!(state.gpr[usize::from(RDI)], start + 8);
+    assert_eq!(state.rflags & ZF, ZF);
+    // The fault of the continuation, not a replay: the reference of the differential check
+    // delivered the same fault with the same state.
+    assert!(
+        outcome.report.exit.starts_with("Run(Fault"),
+        "{}",
+        outcome.report.exit
+    );
+}
+
+/// REG-PIN stage 6: PCMPISTRI with both operands in XMM registers (base registers through REX.R
+/// and REX.B), the immediate over the aggregation (`imm8[3:2]`), the polarity (`imm8[5:4]`), the
+/// mask/index output (`imm8[6]`) and the length unit (`imm8[0]`: byte or word).
+fn pcmpistri(asm: &mut Asm, rng: &mut Rng, v: u64) {
+    let (first, second) = (rng.below(16) as u8, rng.below(16) as u8);
+    // Every aggregation (imm8[3:2]), polarity (imm8[5:4]), output (imm8[6]) and both length
+    // units (imm8[0]: byte and word) at least once.
+    let immediates: [u8; 16] = [
+        0x00, 0x01, 0x04, 0x05, 0x08, 0x09, 0x0c, 0x0d, 0x10, 0x11, 0x20, 0x21, 0x30, 0x31, 0x40,
+        0x41,
+    ];
+    let mut bytes = vec![0x66];
+    let rex = 0x40 | if first >= 8 { 0x04 } else { 0 } | if second >= 8 { 0x01 } else { 0 };
+    if rex != 0x40 {
+        bytes.push(rex);
+    }
+    bytes.extend([0x0F, 0x3A, 0x63, 0xc0 | (first & 7) << 3 | (second & 7)]);
+    bytes.push(immediates[(v % 16) as usize]);
+    asm.raw(&bytes);
 }
 
 /// S7-32 slice S: REPNE SCAS (general step: partial exits, DF = 1, `67`) inside generated code.
@@ -6193,6 +6563,222 @@ pub(super) fn sse_access_edge_cases_at_order(user: bool, order: super::MemoryOrd
     }
     if user {
         assert!(in_code > 0 && helper > 0, "{in_code} {helper}");
+    }
+}
+
+/// REG-PIN stage 7: the 16-byte SSE accesses that cross the boundary of two RAM pages, at every
+/// split of the access (the last 1 to 15 bytes of the page), both ways, through 4 KiB pages of the
+/// data and inside the 2 MiB page: generated code makes both spans (`cross128`: the walk of each
+/// page and the bytes of the two, with the accessed and dirty bits the general step sets), with no
+/// general step but the final HLT. Every program makes the access twice (the TLB entries of the
+/// first one serve nothing: the template asks the helper for each crossing access).
+#[test]
+fn sse_accesses_across_a_ram_page_boundary_match_the_general_step() {
+    for (base, name) in [
+        (DATA + 0x2000, "4 KiB pages"),
+        (BIG_PTR + 0x1000, "2 MiB page"),
+    ] {
+        for split in 1..16i32 {
+            for store in [false, true] {
+                let mut asm = Asm::new(CODE);
+                asm.mov_imm(RDI, base);
+                for _ in 0..2 {
+                    if store {
+                        // MOVDQU [rdi - split], xmm6; MOVUPS [rdi - split], xmm6.
+                        asm.enc(
+                            &[0xF3],
+                            false,
+                            false,
+                            &[0x0F, 0x7F],
+                            6,
+                            Rm::M(RDI, -split),
+                            &[],
+                        );
+                    } else {
+                        asm.enc(&[], false, false, &[0x0F, 0x10], 5, Rm::M(RDI, -split), &[]);
+                    }
+                }
+                // The flags of the entry are those a consumer reads: the path takes none.
+                asm.raw(&[0x0F, 0x94, 0xC0]); // sete al
+                asm.raw(&[0x0F, 0x92, 0xC1]); // setb cl
+                asm.raw(&filler(RAX));
+                asm.hlt();
+                let program = asm.bytes;
+                let case = format!(
+                    "{name}, split {split}, {}",
+                    if store { "store" } else { "load" }
+                );
+                let prepare = |machine: &mut Machine| {
+                    machine.code(CODE, &program);
+                    randomize(machine, &mut Rng::new(0x5742));
+                    machine.sse(0x5743);
+                };
+                let (relaxed, tso) = Case::new(&case, 1, &prepare)
+                    .program(&program)
+                    .check_both_orders();
+                for outcome in [&relaxed, &tso] {
+                    assert_eq!(outcome.report.exit, "Run(Halted)", "{case}");
+                    assert_eq!(
+                        outcome.stats.general_steps, 1,
+                        "{case}: {:?}",
+                        outcome.stats
+                    );
+                    assert!(
+                        outcome.stats.sse_cross_page_accesses >= 2,
+                        "{case}: {:?}",
+                        outcome.stats
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// REG-PIN stage 7 in the parallel memory turn (the engine does not own the memory): a crossing
+/// read is made by generated code (`cross128`, the two `load_bytes` of the general step's own
+/// split), a crossing store refuses (`Refusal::CrossPage`, as the scalar `cross_page_access`
+/// refuses both directions there) and the general step makes it. Each against the general step.
+#[test]
+fn sse_accesses_across_a_page_in_parallel_mode_match_the_general_step() {
+    for split in [1, 8, 15] {
+        for store in [false, true] {
+            let mut asm = Asm::new(CODE);
+            asm.mov_imm(RDI, DATA + 0x2000);
+            if store {
+                asm.enc(
+                    &[0xF3],
+                    false,
+                    false,
+                    &[0x0F, 0x7F],
+                    6,
+                    Rm::M(RDI, -split),
+                    &[],
+                );
+            } else {
+                asm.enc(&[], false, false, &[0x0F, 0x10], 5, Rm::M(RDI, -split), &[]);
+            }
+            asm.raw(&filler(RAX));
+            asm.hlt();
+            let program = asm.bytes;
+            let case = format!(
+                "parallel, split {split}, {}",
+                if store { "store" } else { "load" }
+            );
+            let prepare = |machine: &mut Machine| {
+                machine.code(CODE, &program);
+                randomize(machine, &mut Rng::new(0x5746));
+                machine.sse(0x5747);
+                machine
+                    .bus
+                    .set_execution_mode(crate::ExecutionMode::Parallel);
+            };
+            let (relaxed, tso) = Case::new(&case, 1, &prepare)
+                .program(&program)
+                .check_both_orders();
+            for outcome in [&relaxed, &tso] {
+                assert_eq!(outcome.report.exit, "Run(Halted)", "{case}");
+                // A read stays in generated code; a store leaves to the general step (the
+                // instruction and the final HLT).
+                assert_eq!(
+                    outcome.stats.general_steps,
+                    if store { 2 } else { 1 },
+                    "{case}: {:?}",
+                    outcome.stats
+                );
+                assert_eq!(
+                    outcome.stats.sse_cross_page_accesses,
+                    if store { 0 } else { 1 },
+                    "{case}: {:?}",
+                    outcome.stats
+                );
+            }
+        }
+    }
+}
+
+/// A 16-byte SSE access across a page boundary that the engine leaves to the general step, each
+/// against it: into or out of a page that is not present (`#PF` of the general step with no byte
+/// stored), out of the read-only page, into ROM, a store into the page table window and into the
+/// code pages of the program (watched), a load out of the MMIO page, and a second page that is not
+/// canonical.
+#[test]
+fn sse_accesses_across_a_page_the_engine_leaves_match_the_general_step() {
+    let cases: [(&str, u64); 7] = [
+        ("into unmapped", UNMAPPED - 8),
+        ("out of read-only", AFTER_READ_ONLY - 8),
+        ("into rom", ROM_LINEAR - 8),
+        ("out of mmio", MMIO_LINEAR + 0x1000 - 8),
+        ("into non-canonical", 0x0000_7FFF_FFFF_FFF8),
+        ("into page table window", PD_WINDOW - 8),
+        ("into code", CODE + 0x1000 - 8),
+    ];
+    for (name, address) in cases {
+        for store in [false, true] {
+            let mut asm = Asm::new(CODE);
+            asm.mov_imm(RDI, address);
+            if store {
+                asm.enc(&[0xF3], false, false, &[0x0F, 0x7F], 6, Rm::M(RDI, 0), &[]);
+            } else {
+                asm.enc(&[], false, false, &[0x0F, 0x10], 5, Rm::M(RDI, 0), &[]);
+            }
+            asm.raw(&filler(RAX));
+            asm.hlt();
+            let program = asm.bytes;
+            let prepare = |machine: &mut Machine| {
+                machine.code(CODE, &program);
+                randomize(machine, &mut Rng::new(0x5744));
+                machine.sse(0x5745);
+                machine.idt();
+            };
+            let case = format!("{name}, {}", if store { "store" } else { "load" });
+            Case::new(case, 1, &prepare)
+                .program(&program)
+                .check_both_orders();
+        }
+    }
+}
+
+/// REG-PIN stage 8: `MOV m16, Sreg` (the visible selector stored with 16 bits through the flat
+/// DS) at the last byte of a page (the store crosses into the next one; generated code makes it,
+/// `general_steps == 1`), and at pages the general step faults on (nothing stored), each
+/// against it; every Sreg of the memory form (ES, CS, SS, DS, FS, GS).
+#[test]
+fn mov_sreg_memory_edges_match_the_general_step() {
+    let edges: [(&str, u64, bool); 5] = [
+        ("across a page", DATA + 0x2000 - 1, true),
+        ("unmapped", UNMAPPED - 1, false),
+        ("out of read-only", AFTER_READ_ONLY - 1, false),
+        ("into rom", ROM_LINEAR - 1, false),
+        ("into the page table window", PD_WINDOW - 1, false),
+    ];
+    for (name, address, generated) in edges {
+        for sreg in 0..6u8 {
+            let mut asm = Asm::new(CODE);
+            asm.mov_imm(RDI, address);
+            asm.enc(&[], false, false, &[0x8C], sreg, Rm::M(RDI, 0), &[]);
+            asm.raw(&filler(RAX));
+            asm.hlt();
+            let program = asm.bytes;
+            let case = format!("{name}, sreg {sreg}");
+            let prepare = |machine: &mut Machine| {
+                machine.code(CODE, &program);
+                randomize(machine, &mut Rng::new(0x5748));
+                machine.idt();
+            };
+            let (relaxed, tso) = Case::new(&case, 1, &prepare)
+                .program(&program)
+                .check_both_orders();
+            for outcome in [&relaxed, &tso] {
+                if generated {
+                    assert_eq!(outcome.report.exit, "Run(Halted)", "{case}");
+                    assert_eq!(
+                        outcome.stats.general_steps, 1,
+                        "{case}: {:?}",
+                        outcome.stats
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -7688,6 +8274,7 @@ fn rdtsc_helper_does_not_extend_a_stopped_run() {
         fp: None,
         fp_sse_declared: false,
         mmio: None,
+        port: None,
         cr8: None,
         native_stop: Some(&stop),
         kick_peer: None,

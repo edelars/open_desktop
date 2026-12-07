@@ -920,6 +920,8 @@ fn cpl3_template_exclusions_are_the_forms_with_cpl0_rules() {
         "Invlpg",
         "ReadControl",
         "Rdtsc",
+        // REG-PIN stage 5: REPE SCAS (a CPL0 template only).
+        "RepScas",
         "RepMovs",
         "RepStos",
         "Sti",
@@ -1212,7 +1214,8 @@ fn loop_family_matches_the_general_step_at_cpl3() {
 
 #[test]
 fn sse_forms_match_the_general_step_at_cpl3() {
-    check_templates_user_both_orders(&["sse_mem", "sse_reg"], 6, &[]);
+    check_templates_user_both_orders(&["sse_mem", "sse_reg", "pcmpistri"], 6, &[]);
+    runs_to_the_final_hlt_at_cpl3("pcmpistri");
 }
 
 /// S7-32 J1a: the moves of halves, scalars and general registers, MOVNTDQA and PREFETCHW at CPL3

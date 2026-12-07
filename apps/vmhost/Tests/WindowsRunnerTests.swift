@@ -111,7 +111,7 @@ final class WindowsRunnerXCTests: XCTestCase {
     func testRunArgumentsFollowTheModes() throws {
         let out = directory.path
         let helper = try script("echo \"$@\" > \"\(out)/args-$$\"; sleep 0.3")
-        for (mode, wantChannels, wantReset) in [(InstallMode.unattended, false, true), (.manual, true, true), (nil, true, false)] as [(InstallMode?, Bool, Bool)] {
+        for (mode, wantChannels, wantReset, wantFast) in [(InstallMode.unattended, false, true, true), (.manual, true, true, true), (nil, true, false, false)] as [(InstallMode?, Bool, Bool, Bool)] {
             let runner = makeRunner(helper)
             try runner.startRun(WindowsRunOptions(memoryMiB: 4096, installMode: mode))
             waitFor("the helper started") { (try? FileManager.default.contentsOfDirectory(atPath: out).contains { $0.hasPrefix("args-") }) == true }
@@ -122,6 +122,7 @@ final class WindowsRunnerXCTests: XCTestCase {
             XCTAssertEqual(arguments.contains("--input-fd 6"), wantChannels, "\(String(describing: mode)): \(arguments)")
             XCTAssertEqual(arguments.contains("--frame-shm-fd 7"), wantChannels)
             XCTAssertEqual(arguments.contains("--reset-restarts 32"), wantReset)
+            XCTAssertEqual(arguments.contains("--fast-storage"), wantFast, "\(String(describing: mode)): \(arguments)")
             XCTAssertFalse(arguments.contains("--budget") || arguments.contains("--mode"), arguments)
             runner.teardown()
         }

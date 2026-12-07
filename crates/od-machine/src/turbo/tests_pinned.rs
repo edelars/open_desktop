@@ -585,6 +585,49 @@ fn repe_cmps_sees_the_pinned_registers_and_keeps_flags_on_a_zero_count() {
     }
 }
 
+/// REPE SCAS through its helper: the pinned RCX/RDI in and out; with a count of 0 the flags before
+/// it are kept (through the context), otherwise they are the last compare's, and the helper counts
+/// the execution (`scas_calls`).
+#[test]
+fn repe_scas_sees_the_pinned_registers_and_keeps_flags_on_a_zero_count() {
+    for (count, equal) in [(0u64, false), (1, true), (16, true), (16, false)] {
+        let mut asm = Asm::new(CODE);
+        asm.mov_imm(RDI, DATA + 0x400);
+        asm.mov_imm(RCX, count);
+        asm.mov_imm(RAX, if equal { 0 } else { 1 });
+        asm.raw(&[0xF3, 0xAE]); // repe scasb
+        asm.hlt();
+        let name = format!("repe scasb count {count} equal {equal}");
+        let prepare = |machine: &mut Machine| {
+            distinct_registers(machine);
+            put(&machine.bus, DATA + 0x400, &[0u8; 0x40]);
+            machine.state.rflags = 2 | CF | PF;
+        };
+        let (relaxed, tso) = check_every_budget(&name, &asm.bytes, &prepare);
+        let compared = count.min(if equal { count } else { 1 });
+        for outcome in [&relaxed, &tso] {
+            let state = &outcome.state;
+            assert_eq!(state.gpr[usize::from(RCX)], count - compared, "{name}");
+            assert_eq!(
+                state.gpr[usize::from(RDI)],
+                DATA + 0x400 + compared,
+                "{name}"
+            );
+            if count == 0 {
+                // Nothing ran: CF and PF are those of the seed.
+                assert_eq!(state.rflags & (CF | PF), CF | PF, "{name}");
+                assert_eq!(state.rflags & ZF, 0, "{name}");
+            } else {
+                // The last compare: 0 - 0 (equal) or 1 - 0 clears CF and sets ZF only in the
+                // first case.
+                assert_eq!(state.rflags & CF, 0, "{name}");
+                assert_eq!(state.rflags & ZF != 0, equal, "{name}");
+                assert!(outcome.stats.scas_calls > 0, "{name}: {:?}", outcome.stats);
+            }
+        }
+    }
+}
+
 /// RDTSC through its helper (with and without the fast transition between quanta): RAX and RDX
 /// written by the helper are what the code after it reads; the flags before it survive it.
 #[test]

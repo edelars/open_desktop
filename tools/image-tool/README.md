@@ -1,5 +1,7 @@
 # od-image-tool: offline guest tools disk
 
+`od-image-tool import-install-media <image.iso> <out.raw>` converts the supported ISO subset (ISO 9660 without Rock Ridge records, or UDF) into a new raw disk with one Microsoft Basic Data partition labelled `OD INSTALL`; `sources/install.wim` larger than 4 GiB is split into SWM parts. The disk identity (GPT GUIDs, FAT volume serial, WIM part GUIDs) is a digest of the whole source ISO and a fixed label, so the same ISO always writes the same bytes and a rebuilt medium can be compared with the stored one. A medium built before 2026-12-06 used a fresh identity per run; its recorded SHA-256 stays as history and a rebuild does not match it. An ISO with Rock Ridge records is refused (`iso_record_features`).
+
 `od-image-tool make-tools-disk <manifest.json> <out.raw>` builds a new raw GPT/FAT32 disk for the initial Windows x64 guest-tools delivery slice. The only partition is Microsoft Basic Data; its FAT label is `ODTOOLS`. This command does not install or execute anything in a guest.
 
 The input JSON has `version: 1`, `target: "windows-x64"`, a nonempty `release` token (up to 128 ASCII letters, digits, `.`, `_` or `-`), and exactly three `files` rows. Each row has `path`, `source`, and `sha256`; optional `origin` is a string. Relative sources resolve against the input manifest's directory. The paths, matched case-insensitively, are:

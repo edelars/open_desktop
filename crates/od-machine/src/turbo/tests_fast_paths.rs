@@ -1107,7 +1107,7 @@ fn run_runner_loop(
     let mut counters = crate::irq_source::IrqCounters::default();
     let mut tsc = machine.rdtsc;
     let device_accesses = Arc::clone(&machine.device_accesses);
-    let report = with_set(None, false, machine.user, None, None, |set| {
+    let report = with_set(None, false, machine.user, None, None, machine.pio, |set| {
         let mut rdtsc = || {
             tsc += 1000;
             tsc
@@ -1386,7 +1386,7 @@ fn run_runner_loop_reference(
     let mut counters = crate::irq_source::IrqCounters::default();
     let mut tsc = machine.rdtsc;
     let device_accesses = Arc::clone(&machine.device_accesses);
-    let report = with_set(None, false, machine.user, None, None, |set| {
+    let report = with_set(None, false, machine.user, None, None, machine.pio, |set| {
         let mut rdtsc = || {
             tsc += 1000;
             tsc

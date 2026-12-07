@@ -107,6 +107,10 @@ pub(crate) const EXIT_REP_PARTIAL: u64 = 6;
 pub(crate) const EXIT_BOUNDARY: u64 = 7;
 /// A scheduler kick stopped generated code at a lookup boundary.
 pub(crate) const EXIT_KICK: u64 = 8;
+/// REG-PIN stage 10: a byte port access retired through the set loop's port view and the
+/// boundary after the instruction belongs to the loop (as after an access to a device that is not
+/// quiet): the loop polls its stop conditions and the interrupt source there.
+pub(crate) const EXIT_PORT_BOUNDARY: u64 = 9;
 
 /// Memory helper op bits.
 pub(crate) const OP_WRITE: u64 = 0x10;
@@ -438,6 +442,18 @@ pub(crate) struct TurboCtx {
     pub control_reads: u64, // 264
     pub cr0_value: u64, // 272
     pub cr4_value: u64, // 280
+    /// REG-PIN stage 5: REPE SCAS of generated code (`scas_helper`). Its last compare leaves its
+    /// operands in `cmp_a` (the accumulator) and `cmp_b` (the element read), as `cmps_helper`.
+    pub scas_helper: usize, // 288
+    /// REG-PIN stage 6: PCMPISTRI of generated code (`pcmpistri_helper`), both operands in XMM.
+    pub pcmpistri_helper: usize, // 296
+    /// REG-PIN stage 7: the 16-byte access across a page boundary of an SSE template (`cross128`).
+    pub cross128_helper: usize, // 304
+    /// REG-PIN stage 9: PCMPISTRI with a 16-byte memory operand (`pcmpistri_memory_helper`).
+    pub pcmpistri_memory_helper: usize, // 312
+    /// REG-PIN stage 10: the byte port forms (`IN AL, DX`, `OUT DX, AL`, `IN AL, imm8`,
+    /// `OUT imm8, AL`) through the set loop's port view ([`port_helper`]).
+    pub port_helper: usize, // 320
 }
 
 pub(crate) const CTX_BUDGET: u32 = 0;
@@ -468,6 +484,11 @@ pub(crate) const CTX_MXCSR_SSE: u32 = 240;
 pub(crate) const CTX_CONTROL_READS: u32 = 264;
 pub(crate) const CTX_CR0_VALUE: u32 = 272;
 pub(crate) const CTX_CR4_VALUE: u32 = 280;
+pub(crate) const CTX_SCAS_HELPER: u32 = 288;
+pub(crate) const CTX_PCMPISTRI_HELPER: u32 = 296;
+pub(crate) const CTX_CROSS128_HELPER: u32 = 304;
+pub(crate) const CTX_PCMPISTRI_MEMORY_HELPER: u32 = 312;
+pub(crate) const CTX_PORT_HELPER: u32 = 320;
 // S7-32: the fields generated code reaches by these offsets are where the offsets say.
 const _: () = assert!(std::mem::offset_of!(TurboCtx, xmm) == CTX_XMM as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, cmps_helper) == CTX_CMPS_HELPER as usize);
@@ -482,6 +503,15 @@ const _: () = assert!(std::mem::offset_of!(TurboCtx, mxcsr_sse) == CTX_MXCSR_SSE
 const _: () = assert!(std::mem::offset_of!(TurboCtx, control_reads) == CTX_CONTROL_READS as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, cr0_value) == CTX_CR0_VALUE as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, cr4_value) == CTX_CR4_VALUE as usize);
+const _: () = assert!(std::mem::offset_of!(TurboCtx, scas_helper) == CTX_SCAS_HELPER as usize);
+const _: () =
+    assert!(std::mem::offset_of!(TurboCtx, pcmpistri_helper) == CTX_PCMPISTRI_HELPER as usize);
+const _: () = assert!(std::mem::offset_of!(TurboCtx, port_helper) == CTX_PORT_HELPER as usize);
+const _: () =
+    assert!(std::mem::offset_of!(TurboCtx, cross128_helper) == CTX_CROSS128_HELPER as usize);
+const _: () = assert!(
+    std::mem::offset_of!(TurboCtx, pcmpistri_memory_helper) == CTX_PCMPISTRI_MEMORY_HELPER as usize
+);
 
 /// The code mode of a run: which generated code the engine may run (ADR-0023 decision 7). It is a
 /// key of the code cache (`blocks`, `singles`, `crossings`), computed once per run by the set loop
@@ -609,6 +639,12 @@ pub(crate) struct RunEnv<'a> {
     pub fp: Option<*mut od_isa::execute::GuestFpState>,
     /// LDMXCSR additionally requires the set's CPUID SSE declaration.
     pub fp_sse_declared: bool,
+    /// REG-PIN stage 10: the port view of the set loop: `Some(byte)` writes that byte to the
+    /// port, `None` reads it (the byte, or an unused 0 for a write). An `Err` (or no view at
+    /// all) ends the run before the instruction: the loop runs it in the general step. The port
+    /// is the low 16 bits.
+    pub port:
+        Option<*mut (dyn FnMut(u16, Option<u8>) -> Result<u8, crate::BusAccessError> + 'static)>,
     /// S7-32: the MMIO dispatch of the set loop's step view (the windows and devices the general
     /// step reaches), for the `OP_MMIO` accesses.
     pub mmio: Option<*const (dyn crate::bus::SetStepMmio + 'static)>,
@@ -914,6 +950,15 @@ pub(crate) enum TurboExit {
     /// [`TurboEngine::take_device_error`] gives the error the general step's access would have
     /// returned (the device was reached once).
     DeviceError,
+    /// REG-PIN stage 10: the set loop's port view refused the access of the instruction at
+    /// `state.rip` (not retired); [`TurboEngine::take_port_error`] gives the error the general
+    /// step's access would have returned (the device was reached once).
+    PortIo,
+    /// REG-PIN stage 10: a port access retired and generated code left at the boundary after it
+    /// (`EXIT_PORT_BOUNDARY`): the loop polls its stop conditions there, as after the instruction
+    /// of the general step (a port view that keeps the byte of the board's UART holds the
+    /// register, so the next byte waits for the loop's pump).
+    PortBoundary,
     /// The scheduler stop byte was observed at a generated lookup boundary.
     Kick,
     /// A watch registration could not obtain peer revocation acknowledgements in time.
@@ -1135,6 +1180,8 @@ pub(crate) struct TurboEngine {
     refusal: Option<Refusal>,
     /// S7-32: the error of a device access of generated code (`OP_MMIO`), for the loop.
     device_error: Option<crate::page_walk::TrackedAccessError>,
+    /// REG-PIN stage 10: the error of a port access of generated code, for the loop.
+    port_error: Option<crate::BusAccessError>,
     /// A watch registration exceeded its bounded peer-wait interval.
     revocation_wait_error: Option<String>,
 }
@@ -1183,10 +1230,15 @@ pub struct TurboStats {
     /// REG-PIN stage 4: scalar RAM accesses of generated code across a page boundary made by the
     /// memory helper (`cross_page_access`) instead of the general step.
     pub cross_page_accesses: u64,
+    /// REG-PIN stage 7: 16-byte SSE accesses of generated code across a page boundary made by
+    /// their template (`cross128`) instead of the general step.
+    pub sse_cross_page_accesses: u64,
     /// S7-32: reads of generated code served from ROM (as the general step's `rom_read`).
     pub rom_reads: u64,
     /// S7-32: REPE CMPS executions of generated code (`cmps_helper`).
     pub cmps_calls: u64,
+    /// REG-PIN stage 5: REPE SCAS executions of generated code (`scas_helper`).
+    pub scas_calls: u64,
     /// ADR-0023 slice C5b: the runs of a CPL3 code mode and the instructions they retired (in
     /// generated code; diagnostics of `--turbo-stats` only).
     pub cpl3_runs: u64,
@@ -1266,8 +1318,12 @@ impl TurboStats {
         self.cross_page_accesses = self
             .cross_page_accesses
             .saturating_add(other.cross_page_accesses);
+        self.sse_cross_page_accesses = self
+            .sse_cross_page_accesses
+            .saturating_add(other.sse_cross_page_accesses);
         self.rom_reads = self.rom_reads.saturating_add(other.rom_reads);
         self.cmps_calls = self.cmps_calls.saturating_add(other.cmps_calls);
+        self.scas_calls = self.scas_calls.saturating_add(other.scas_calls);
         self.cpl3_runs = self.cpl3_runs.saturating_add(other.cpl3_runs);
         self.cpl3_retired = self.cpl3_retired.saturating_add(other.cpl3_retired);
         self.irq_observation_unknown_budget_one = self
@@ -1418,6 +1474,11 @@ impl TurboEngine {
             control_reads: 0,
             cr0_value: 0,
             cr4_value: 0,
+            scas_helper: scas_helper as *const () as usize,
+            pcmpistri_helper: pcmpistri_helper as *const () as usize,
+            cross128_helper: cross128_helper as *const () as usize,
+            pcmpistri_memory_helper: pcmpistri_memory_helper as *const () as usize,
+            port_helper: port_helper as *const () as usize,
         });
         let mut engine = Box::new(Self {
             engine_index,
@@ -1494,6 +1555,7 @@ impl TurboEngine {
             profile: None,
             refusal: None,
             device_error: None,
+            port_error: None,
             revocation_wait_error: None,
         });
         engine.emit_stubs();
@@ -2942,6 +3004,12 @@ impl TurboEngine {
         self.device_error.take()
     }
 
+    /// REG-PIN stage 10: the error of the port access the last run ended with
+    /// ([`TurboExit::PortIo`]).
+    pub(crate) fn take_port_error(&mut self) -> Option<crate::BusAccessError> {
+        self.port_error.take()
+    }
+
     pub(crate) fn take_revocation_wait_error(&mut self) -> Option<String> {
         self.revocation_wait_error.take()
     }
@@ -3391,6 +3459,10 @@ impl TurboEngine {
                                     exit = TurboExit::Budget;
                                     break;
                                 }
+                                EXIT_PORT_BOUNDARY => {
+                                    exit = TurboExit::PortBoundary;
+                                    break;
+                                }
                                 EXIT_KICK => {
                                     exit = TurboExit::Kick;
                                     break;
@@ -3423,6 +3495,10 @@ impl TurboEngine {
                 }
                 EXIT_BOUNDARY => {
                     exit = TurboExit::Budget;
+                    break;
+                }
+                EXIT_PORT_BOUNDARY => {
+                    exit = TurboExit::PortBoundary;
                     break;
                 }
                 EXIT_KICK => {
@@ -3486,6 +3562,10 @@ impl TurboEngine {
         if exit == TurboExit::Slow && self.device_error.is_some() {
             // The device refused the access: the call ends as the general step's would.
             exit = TurboExit::DeviceError;
+        }
+        if exit == TurboExit::Slow && self.port_error.is_some() {
+            // The port view refused the access: the call ends as the general step's would.
+            exit = TurboExit::PortIo;
         }
         if exit == TurboExit::Slow && env.mode == CodeMode::Compatibility32 {
             self.slow_decode = None;
@@ -4874,6 +4954,243 @@ fn fill128(
     }
 }
 
+/// REG-PIN stage 7: a 16-byte access of an SSE template that crosses a page boundary
+/// (`cross128`), made as the general step makes it (`access_long64_2m_ram_vector`): the first
+/// span's walk and its region, then the second span's, then, for a store, the dirty bits of both
+/// leaves, the room of the code page generations and the two spans of bytes (the first first).
+/// The template's XMM register (`ctx.xmm` of `xmm`) is the operand. Status 0: done, both TLB
+/// entries filled; 1: the general step runs the instruction (nothing stored; at worst the
+/// accessed bit of a page whose walk it repeats).
+unsafe extern "C" fn cross128_helper(
+    ctx: *mut TurboCtx,
+    xmm: u64,
+    write: u64,
+    address: u64,
+) -> u64 {
+    // SAFETY: called only from generated code during `TurboEngine::run`, which set `env`.
+    let ctx = unsafe { &mut *ctx };
+    let register = ctx.xmm as *mut [u8; 16];
+    if register.is_null() {
+        return 1;
+    }
+    // SAFETY: `ctx.xmm` is the XMM array of the run's FP member (16 bytes a register).
+    let operand = unsafe { &mut *register.add((xmm & 0xf) as usize) };
+    // SAFETY: the run's environment, as in `mem_helper`.
+    let env = unsafe { &mut *ctx.env };
+    let engine = unsafe { &mut *env.engine };
+    if cross128(engine, env, address, write != 0, operand) {
+        engine.stats.sse_cross_page_accesses += 1;
+        0
+    } else {
+        1
+    }
+}
+
+/// [`cross128_helper`] of an access at `address` with the bytes in `operand` (the XMM register of
+/// the run). `false`: the general step runs the instruction.
+fn cross128(
+    engine: &mut TurboEngine,
+    env: &mut RunEnv<'_>,
+    address: u64,
+    write: bool,
+    operand: &mut [u8; 16],
+) -> bool {
+    if env
+        .native_stop
+        .is_some_and(|stop| stop.load(Ordering::Acquire) != 0)
+    {
+        return false;
+    }
+    // Two separate RAM writes are only equivalent to the general step while the engine owns the
+    // interleaved memory turn, as for a scalar split (`cross_page_access`).
+    if write && env.ram.execution_mode() != crate::ExecutionMode::Interleaved {
+        engine.stats.tlb_fallbacks += 1;
+        engine.refuse(Refusal::CrossPage, address);
+        return false;
+    }
+    if !write {
+        // REG-PIN stage 9: the read direction is `read128` itself (the PCMPISTRI memory form
+        // reads the same 16 bytes).
+        let Some(bytes) = read128(engine, env, address) else {
+            return false;
+        };
+        *operand = bytes;
+        return true;
+    }
+    let Some((walks, lengths)) = lanes(engine, env, address, true) else {
+        return false;
+    };
+    let [Some(first), Some(last)] = walks else {
+        return false;
+    };
+    let [first_len, last_len] = lengths;
+    let parts = [(first.physical, first_len), (last.physical, last_len)];
+    {
+        // The dirty bits come after both pages validated, as the general step commits them after
+        // its two walks, and before its `store_bytes` checks the room of the generations.
+        if !apply_ad(&first, true) || !apply_ad(&last, true) {
+            engine.stats.tlb_fallbacks += 1;
+            engine.refuse(Refusal::Walk, address);
+            return false;
+        }
+        // The two spans can alias one physical page: its generation takes both parts.
+        for &(physical, _) in &parts {
+            let page = physical >> 12;
+            let bytes = parts
+                .iter()
+                .filter(|(other, _)| other >> 12 == page)
+                .map(|(_, len)| *len as u64)
+                .sum::<u64>();
+            let Ok(generation) = env
+                .ram
+                .code_page_generation(GuestPhysicalAddress::new(physical))
+            else {
+                engine.stats.tlb_fallbacks += 1;
+                engine.refuse(Refusal::NotRam, physical);
+                return false;
+            };
+            if generation.checked_add(bytes).is_none() {
+                engine.stats.tlb_fallbacks += 1;
+                engine.refuse(Refusal::Walk, address);
+                return false;
+            }
+        }
+        // A write the TLB must not make: a table frame, bytes of translated code or a table of a
+        // walk (the general step makes it, with the code cache through its journal).
+        for &(physical, len) in &parts {
+            let page = physical >> 12;
+            if engine.pt_frames.contains_key(&page)
+                || engine.overlaps_code(page, physical & 0xfff, len as u64)
+                || env
+                    .ram
+                    .code_watch_any(GuestPhysicalAddress::new(page << 12))
+                || first
+                    .tables
+                    .iter()
+                    .flatten()
+                    .chain(last.tables.iter().flatten())
+                    .any(|table| table.get() >> 12 == page)
+            {
+                engine.stats.tlb_fallbacks += 1;
+                engine.refuse(Refusal::Watched, address);
+                return false;
+            }
+        }
+        #[cfg(not(feature = "turbo-weak-order"))]
+        if engine.memory_order == MemoryOrder::Tso {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        }
+        let mut at = 0usize;
+        for &(physical, len) in &parts {
+            let range = at..at + len;
+            if env
+                .ram
+                .store_bytes(
+                    GuestPhysicalAddress::new(physical),
+                    &operand[range],
+                    &mut |_| {},
+                )
+                .is_err()
+            {
+                // After the preflight the store cannot fail; if it does, the general step
+                // repeats the whole access (a store of the same bytes is idempotent).
+                engine.stats.tlb_fallbacks += 1;
+                engine.refuse(Refusal::Walk, physical);
+                return false;
+            }
+            at += len;
+        }
+    }
+    engine.fill_fast(env, address, &first, true);
+    engine.fill_fast(env, address + first_len as u64, &last, true);
+    true
+}
+
+/// REG-PIN stage 9: the walks, the regions and the accessed bits of the two spans of a 16-byte
+/// access at `address`, in the general step's order (`access_long64_2m_ram_vector`): the first
+/// span's walk, its region, the second span's walk, its region. A walk that succeeds leaves the
+/// accessed bits of the entries it reached (the dirty bit of no leaf); `None`: the general step
+/// runs the instruction (the bits of the pages it walked stay as they are).
+fn lanes(
+    engine: &mut TurboEngine,
+    env: &mut RunEnv<'_>,
+    address: u64,
+    write: bool,
+) -> Option<([Option<FastWalk>; 2], [usize; 2])> {
+    let kind = if write {
+        WalkKind::Write
+    } else {
+        WalkKind::Read
+    };
+    let second = (address | 0xfff).wrapping_add(1);
+    // A page-aligned access does not cross: its second span is empty and has no walk.
+    let first_len = (second.wrapping_sub(address) as usize).min(16);
+    let spans = [(address, first_len), (second, 16 - first_len)];
+    let mut walks = [None, None];
+    for (slot, &(span, len)) in walks.iter_mut().zip(&spans) {
+        if len == 0 {
+            continue;
+        }
+        let Some(walk) = engine.stabilize_walk(env, span, kind) else {
+            engine.stats.tlb_fallbacks += 1;
+            engine.refuse(Refusal::Walk, span);
+            return None;
+        };
+        if !apply_ad(&walk, false) {
+            engine.stats.tlb_fallbacks += 1;
+            engine.refuse(Refusal::Walk, span);
+            return None;
+        }
+        if !matches!(
+            env.ram
+                .locate_region_kind(GuestPhysicalAddress::new(walk.physical), len as u64),
+            Ok(crate::MemoryRegionKind::Ram)
+        ) {
+            engine.stats.tlb_fallbacks += 1;
+            engine.refuse(Refusal::NotRam, span);
+            return None;
+        }
+        *slot = Some(walk);
+    }
+    Some((walks, [first_len, 16 - first_len]))
+}
+
+/// REG-PIN stage 9: the 16 bytes at the linear `address`, read as the general step's vector
+/// read (`access_long64_2m_ram_vector`): both spans' walks and regions (the accessed bits),
+/// then the bytes, the first span first (a crossing included). `None`: the general step runs
+/// the instruction (no byte of the register changed; at worst an accessed bit of a page whose
+/// walk it repeats).
+fn read128(engine: &mut TurboEngine, env: &mut RunEnv<'_>, address: u64) -> Option<[u8; 16]> {
+    let (walks, lengths) = lanes(engine, env, address, false)?;
+    let mut bytes = [0u8; 16];
+    let mut at = 0usize;
+    for (walk, len) in walks.iter().zip(lengths) {
+        let Some(walk) = walk else {
+            continue;
+        };
+        let range = at..at + len;
+        if env
+            .ram
+            .load_bytes(GuestPhysicalAddress::new(walk.physical), &mut bytes[range])
+            .is_err()
+        {
+            engine.stats.tlb_fallbacks += 1;
+            engine.refuse(Refusal::Walk, walk.physical);
+            return None;
+        }
+        at += len;
+    }
+    for (walk, span) in walks
+        .iter()
+        .zip([address, (address | 0xfff).wrapping_add(1)])
+    {
+        if let Some(walk) = walk {
+            engine.fill_fast(env, span, walk, false);
+        }
+    }
+    Some(bytes)
+}
+
 /// The end of a logical quantum the set loop offers the board for a fast transition: the
 /// instructions it retired and the CPL of the state.
 #[derive(Clone, Copy, Debug)]
@@ -5482,6 +5799,253 @@ unsafe extern "C" fn cmps_helper(
     4
 }
 
+/// REG-PIN stage 5: REPE SCAS of generated code at `rip` (`length` bytes, element width `size`,
+/// address size 32 when `address32` is 1), the iterations of `od_isa::execute`'s
+/// `rep_scas_iterations`: one width-sized read of flat `ES:[RDI]` per element (`CMP` of AL/AX/EAX/RAX
+/// against it, `SetStatusFlags`), RDI stepped by DF and the count decremented; REPE ends when the
+/// count is 0 or ZF = 0. The flags of the last compare are computed in generated code from
+/// `ctx.cmp_a` (the accumulator) and `ctx.cmp_b` (the element read) after the call, as for REPE
+/// CMPS; with a zero count every flag keeps its value.
+///
+/// The element is read through the fast walk (`cmps_helper`): the host page of the element's page
+/// is taken once per page, the accessed bit is set by the walk, and in TSO mode the reads are the
+/// audited scalar ones (`load_ram_scalar`).
+///
+/// Status: 1, the general step runs the instruction — the scheduler stop byte, DF = 1, or an element
+/// the fast walk does not take (outside RAM, a crossing element, a non-canonical address, a page the
+/// walk does not model). Nothing is written then: the general step runs the whole iteration from the
+/// entry state, as the loop would, with its own `REP_ITERATION_WORK_LIMIT` allowance. 0: the count was
+/// 0 and nothing ran (every flag keeps its value). 4: the instruction retired. 6 (2 | 4): the iteration
+/// limit ended the step, as the loop's `RepIterationBudgetExhausted`; bit 1 is the partial boundary of
+/// generated code instead of retirement and bit 2 tells it to load the flags of the last compare.
+unsafe extern "C" fn scas_helper(
+    ctx: *mut TurboCtx,
+    state: *mut LongModeState,
+    size: u64,
+    length: u64,
+    rip: u64,
+    address32: u64,
+) -> u64 {
+    // SAFETY: called only from generated code during `TurboEngine::run`, which set `env`.
+    let ctx = unsafe { &mut *ctx };
+    let env = unsafe { &mut *ctx.env };
+    let engine = unsafe { &mut *env.engine };
+    let state = unsafe { &mut *state };
+    if env
+        .native_stop
+        .is_some_and(|stop| stop.load(Ordering::Acquire) != 0)
+    {
+        return 1;
+    }
+    engine.stats.scas_calls += 1;
+    const DF: u64 = 1 << 10;
+    if state.rflags & DF != 0 {
+        engine.refusal = Some(Refusal::Rep);
+        return 1;
+    }
+    use od_isa::Register;
+    let address32 = address32 != 0;
+    let accumulator = state.gpr[Register::Rax as usize] & width_mask(size);
+    let mut count = if address32 {
+        state.gpr[Register::Rcx as usize] as u32 as u64
+    } else {
+        state.gpr[Register::Rcx as usize]
+    };
+    if count == 0 {
+        state.rip = rip.wrapping_add(length);
+        return 0;
+    }
+    let mut rdi = state.gpr[Register::Rdi as usize];
+    // The host page of the last element's page (linear page, host page, physical page).
+    let mut pages = [(u64::MAX, std::ptr::null::<u8>(), 0u64); 1];
+    let ram = env.ram;
+    let memory_order = engine.memory_order;
+    let host = |engine: &mut TurboEngine,
+                env: &mut RunEnv<'_>,
+                pages: &mut [(u64, *const u8, u64); 1],
+                address: u64,
+                size: u64| {
+        if (address & 0xfff) + size > 0x1000 {
+            return None;
+        }
+        if pages[0].0 != address >> 12 {
+            let walk = engine.stabilize_walk(env, address, WalkKind::Read)?;
+            if !apply_ad(&walk, false) {
+                return None;
+            }
+            pages[0] = (address >> 12, walk.host_page, walk.physical & !0xfff);
+        }
+        // SAFETY: inside the host page of the element's page (no crossing, checked above).
+        Some((
+            unsafe { pages[0].1.add((address & 0xfff) as usize) },
+            pages[0].2 + (address & 0xfff),
+        ))
+    };
+    let read = |(at, physical): (*const u8, u64)| -> u64 {
+        if memory_order == MemoryOrder::Tso {
+            load_ram_scalar(ram, physical, size)
+                .expect("REPE SCAS element remains in the prevalidated RAM page")
+        } else {
+            // SAFETY: `size` bytes inside one host RAM page.
+            unsafe {
+                match size {
+                    1 => u64::from(*at),
+                    2 => u64::from(at.cast::<u16>().read_unaligned()),
+                    4 => u64::from(at.cast::<u32>().read_unaligned()),
+                    _ => at.cast::<u64>().read_unaligned(),
+                }
+            }
+        }
+    };
+    let limit = od_isa::execute::REP_ITERATION_WORK_LIMIT;
+    let mut completed = 0;
+    let mut ordered = false;
+    let mut observed = 0;
+    loop {
+        if env
+            .native_stop
+            .is_some_and(|stop| stop.load(Ordering::Acquire) != 0)
+        {
+            if completed == 0 {
+                return 1;
+            }
+            break;
+        }
+        // The address of the read: the 32-bit form of `67` ignores the upper half of RDI, as the
+        // general step's `access_address_48` does.
+        let address = if address32 {
+            u64::from(rdi as u32)
+        } else {
+            rdi
+        };
+        let Some(source) = host(engine, env, &mut pages, address, size) else {
+            if ordered && memory_order == MemoryOrder::Tso {
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            }
+            engine.refusal = Some(Refusal::Rep);
+            // The general step runs the instruction from the entry state, as for REPE CMPS: its
+            // iterations then start their own `REP_ITERATION_WORK_LIMIT` allowance, so a handover
+            // of the completed progress would let one call run more iterations than the loop's
+            // budget allows (the reference returns `RepIterationBudgetExhausted`). Nothing is
+            // written here. The replay can compare memory that the walk of the refused element
+            // changed (a page that aliases its own page tables; ISSUE-826, the same exposure
+            // `cmps_helper` has).
+            return 1;
+        };
+        if !ordered && memory_order == MemoryOrder::Tso {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            ordered = true;
+        }
+        observed = read(source);
+        // DF = 0 here (the reverse case went to the general step above): forward elements only.
+        rdi = if address32 {
+            u64::from((rdi as u32).wrapping_add(size as u32))
+        } else {
+            rdi.wrapping_add(size)
+        };
+        count -= 1;
+        completed += 1;
+        if count == 0 || accumulator != observed {
+            break;
+        }
+        if completed == limit {
+            break;
+        }
+    }
+    if ordered && memory_order == MemoryOrder::Tso {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    }
+    state.gpr[Register::Rdi as usize] = rdi;
+    state.gpr[Register::Rcx as usize] = count;
+    ctx.cmp_a = accumulator;
+    ctx.cmp_b = observed;
+    if count != 0 && accumulator == observed {
+        // The limit: the registers moved, the instruction did not retire.
+        return 2 | 4;
+    }
+    state.rip = rip.wrapping_add(length);
+    4
+}
+
+/// REG-PIN stage 6: PCMPISTRI of generated code with both operands in XMM registers (`xmm` and
+/// `src`). The general step's PCMPxSTRx computation (`pcmp_string_result`, S2-56 slice B) writes
+/// ECX and the six flags: SF, ZF, CF and OF of the comparison, PF and AF cleared (`ctx.pf` is
+/// then odd so the run end clears PF, `ctx.af` has no AF). Status 1: the run has no XMM state,
+/// so the general step runs the instruction.
+unsafe extern "C" fn pcmpistri_helper(
+    ctx: *mut TurboCtx,
+    state: *mut LongModeState,
+    xmm: u64,
+    src: u64,
+    immediate: u64,
+) -> u64 {
+    // SAFETY: called only from generated code during `TurboEngine::run`, which set `env`.
+    let ctx = unsafe { &mut *ctx };
+    let state = unsafe { &mut *state };
+    if ctx.xmm == 0 {
+        return 1;
+    }
+    // SAFETY: `ctx.xmm` is the XMM array of the run's FP member (16 bytes a register).
+    let registers = ctx.xmm as *const [u8; 16];
+    let first = unsafe { *registers.add(xmm as usize) };
+    let second = unsafe { *registers.add(src as usize) };
+    pcmpistri_result(ctx, state, first, second, immediate as u8);
+    0
+}
+
+/// REG-PIN stage 9: PCMPISTRI with the second operand in memory (`xmm`, `[m128]`, imm8): the
+/// 16 bytes at the linear `address` read as the general step reads them ([`read128`]; no
+/// alignment requirement, a crossing included), then the same computation and the same ECX and
+/// flags writes as [`pcmpistri_helper`]. Status 0: the instruction retired; 1: the general step
+/// runs it (a page its read does not cover: not RAM, a fault; the register is unchanged).
+unsafe extern "C" fn pcmpistri_memory_helper(
+    ctx: *mut TurboCtx,
+    state: *mut LongModeState,
+    xmm: u64,
+    address: u64,
+    immediate: u64,
+) -> u64 {
+    // SAFETY: called only from generated code during `TurboEngine::run`, which set `env`.
+    let ctx = unsafe { &mut *ctx };
+    if ctx.xmm == 0 {
+        return 1;
+    }
+    // SAFETY: the run's environment, as in `mem_helper`.
+    let env = unsafe { &mut *ctx.env };
+    let engine = unsafe { &mut *env.engine };
+    let Some(operand) = read128(engine, env, address) else {
+        return 1;
+    };
+    let state = unsafe { &mut *state };
+    // SAFETY: `ctx.xmm` is the XMM array of the run's FP member (16 bytes a register).
+    let registers = ctx.xmm as *const [u8; 16];
+    let first = unsafe { *registers.add(xmm as usize) };
+    pcmpistri_result(ctx, state, first, operand, immediate as u8);
+    0
+}
+
+/// The computation of PCMPISTRI on `first` and `second` and its effect on the state: ECX and
+/// `ctx.cmp_a`/`ctx.pf`/`ctx.af`/`ctx.defined` (the template loads them; PF and AF cleared).
+fn pcmpistri_result(
+    ctx: &mut TurboCtx,
+    state: &mut LongModeState,
+    first: [u8; 16],
+    second: [u8; 16],
+    immediate: u8,
+) {
+    let (index, _mask, flags) = od_isa::execute::pcmp_string_result(first, second, immediate, None);
+    state.gpr[od_isa::Register::Rcx as usize] = u64::from(index);
+    // The host NZCV: C is inverted, as everywhere in the engine. The entry NZCV is in
+    // `ctx.nzcv` (saved by the template): status 1 keeps it, so the new one goes to `cmp_a`.
+    ctx.cmp_a = (u64::from(flags & SF != 0) << 31)
+        | (u64::from(flags & ZF != 0) << 30)
+        | (u64::from(flags & CF == 0) << 29)
+        | (u64::from(flags & OF != 0) << 28);
+    ctx.pf = 1;
+    ctx.af = 0;
+    ctx.defined = od_isa::ARITHMETIC_FLAGS;
+}
+
 fn width_mask(size: u64) -> u64 {
     match size {
         1 => 0xff,
@@ -5875,6 +6439,59 @@ unsafe extern "C" fn div_helper(state: *mut LongModeState, divisor: u64, params:
         }
     }
     0
+}
+
+/// REG-PIN stage 10: the byte port forms of generated code (`IN AL, DX`, `OUT DX, AL`,
+/// `IN AL, imm8`, `OUT imm8, AL`), as the general step's `commit_pio_u8` / `commit_pio_imm8`
+/// make them: one call of the set loop's port view, then AL only for a read (RAX[63:8] is kept),
+/// no flag and no other register. The view runs before any state change, so a refusal leaves RIP
+/// and RAX untouched; the answer 1 ends the run before the instruction (the loop runs it in the
+/// general step; the access reached the device once and its error is kept for the loop). The answer
+/// 2 (a retired access) leaves the boundary after the instruction to the loop
+/// (`EXIT_PORT_BOUNDARY`), as the general step's loop polls its stop conditions there: the board
+/// ends its quantum after the byte the UART holds (the loop then pumps it, see `pump_uart_bytes`).
+///
+/// `write` is 1 for `OUT` and 0 for `IN`; `port` is the immediate or DX[15:0] (the emitter
+/// extracts it); the byte of an `OUT` is AL.
+unsafe extern "C" fn port_helper(
+    ctx: *mut TurboCtx,
+    state: *mut LongModeState,
+    write: u64,
+    port: u64,
+) -> i64 {
+    // SAFETY: called only from generated code during `TurboEngine::run`.
+    let ctx = unsafe { &mut *ctx };
+    let env = unsafe { &mut *ctx.env };
+    let state = unsafe { &mut *state };
+    let Some(source) = env.port else { return 1 };
+    let port = port as u16;
+    let outcome = if write != 0 {
+        let byte = state.gpr[od_isa::Register::Rax as usize] as u8;
+        // SAFETY: the port view of the set loop, alive for the run.
+        unsafe { (*source)(port, Some(byte)) }
+    } else {
+        // SAFETY: as above.
+        unsafe { (*source)(port, None) }
+    };
+    match outcome {
+        Ok(value) => {
+            if write == 0 {
+                // IN AL, DX / IN AL, imm8: AL only.
+                state.gpr[od_isa::Register::Rax as usize] =
+                    (state.gpr[od_isa::Register::Rax as usize] & !u64::from(u8::MAX))
+                        | u64::from(value);
+            }
+            // Status 2: the access is made and the boundary after the instruction belongs to the
+            // loop (every port access of the general step is followed by the loop's boundary:
+            // the board ends its quantum after the byte it left in the UART holding register).
+            2
+        }
+        Err(error) => {
+            // SAFETY: the engine of the run (`env.engine` is set for its duration).
+            unsafe { (*env.engine).port_error = Some(error) };
+            1
+        }
+    }
 }
 
 /// The default of [`TurboEngine::poll_segment`]: `OD_TURBO_POLL_SEGMENT` (1: a poll after every instruction), 4096 by
@@ -6629,6 +7246,7 @@ mod rep_helper_tests {
             fp: None,
             fp_sse_declared: false,
             mmio: None,
+            port: None,
             cr8: None,
             native_stop,
             kick_peer: None,
@@ -6744,6 +7362,7 @@ mod rep_helper_tests {
             fp: None,
             fp_sse_declared: false,
             mmio: None,
+            port: None,
             cr8: None,
             native_stop: None,
             kick_peer: None,

@@ -62,7 +62,10 @@ fn same_argv(plan: &[String], case: &Value, name: &str) {
     );
     let reference = argv(case);
     if reference.iter().any(|a| a == "--parallel") {
-        // Where the reference has it, it stands in the same place.
+        // Where the reference has it, it stands in the same place. `--lock-memory` is a
+        // product-only flag the reference cannot have: it is not compared.
+        let plan: Vec<&String> = plan.iter().filter(|a| *a != "--lock-memory").collect();
+        let reference: Vec<&String> = reference.iter().collect();
         assert_eq!(plan, reference, "{name}");
     } else {
         let mut stripped: Vec<String> = Vec::new();
@@ -71,7 +74,7 @@ fn same_argv(plan: &[String], case: &Value, name: &str) {
             let product_only = |flag: &str| {
                 argument == flag && !reference.iter().any(|reference| reference == flag)
             };
-            if argument == "--parallel" || product_only("--xhci") {
+            if argument == "--parallel" || product_only("--xhci") || product_only("--lock-memory") {
                 continue;
             }
             if product_only("--idle-pacing") {
@@ -333,6 +336,55 @@ fn four_vcpus_are_passed_for_every_windows_launch_topology() {
                 .any(|pair| pair == ["--frame-shm-fd", "6"])
         );
     }
+}
+
+#[test]
+fn the_windows_machine_wires_its_memory_by_default() {
+    let files = RunFiles::in_dir(Path::new("/R/run"));
+    let layout = BundleLayout::new("/R/Win.odvm");
+    let options = LaunchOptions::new(100);
+    let interactive = LaunchOptions {
+        input_fd: Some(5),
+        frame_shm_fd: Some(6),
+        ..options.clone()
+    };
+    let install = plan_install(tools(), &layout.install_paths(), &files, &options).unwrap();
+    let manual = plan_manual_install(
+        tools(),
+        &ManualInstallPaths {
+            media: "/R/media.raw".into(),
+            target: "/R/target.raw".into(),
+            nvram_in: "/R/nvram.bin".into(),
+            tpm_state_in: None,
+        },
+        &files,
+        &interactive,
+    )
+    .unwrap();
+    let installed = plan_installed(
+        tools(),
+        &layout.boot_paths(Some("/R/payload.raw".into())),
+        &files,
+        &interactive,
+    )
+    .unwrap();
+    for plan in [install, manual, installed] {
+        assert_eq!(
+            plan.argv
+                .iter()
+                .filter(|arg| *arg == "--lock-memory")
+                .count(),
+            1,
+            "every Windows topology wires its memory once"
+        );
+    }
+
+    let unwired = LaunchOptions {
+        lock_memory: false,
+        ..options
+    };
+    let install = plan_install(tools(), &layout.install_paths(), &files, &unwired).unwrap();
+    assert!(!install.argv.iter().any(|arg| arg == "--lock-memory"));
 }
 
 fn tools() -> Tools<'static> {

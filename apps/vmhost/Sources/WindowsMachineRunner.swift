@@ -518,6 +518,9 @@ final class WindowsMachineRunner: WindowsInstallControlling, ConnectionRunner {
         if wantsInput { arguments += ["--input-fd", "6", "--frame-shm-fd", "7"] }
         // The limit of guest restarts belongs to the installation modes only; the installed system runs under the executor's own policy.
         if options.installMode != nil { arguments += ["--reset-restarts", "32"] }
+        // The installation writes its private prepared medium and the target: the RW medium and the target write cache took the
+        // measured first phase from 3 h 13 min to 49 min 44 s (ADR-0034). The runner re-checks that `install/` is private.
+        if options.installMode != nil { arguments += ["--fast-storage"] }
         // COM1 completion is the test source of an UNATTENDED installation only (INSTALL_MESSAGES.md 6): never for the manual mode,
         // never for the installed system.
         if configuration.com1Completion, options.installMode == .unattended { arguments += ["--completion-source", "com1"] }

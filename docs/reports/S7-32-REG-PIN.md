@@ -823,3 +823,90 @@ vCPU, оба vCPU выполняли код CPL3. COM1 и кадр совпал�
 и со 184,83 до 163,95 млрд на W20. Пиковый RSS составил около
 392 → 391 МиБ на K3200 и около 4473 МиБ на обеих сборках W20.
 Прогоны Windows с 2 vCPU использованы для проверки эквивалентности.
+
+## K3200 и W32 против `main` (2026-12-06)
+
+Сравнение ветки `perf/iretq-template` (`8623d27`; движок тот же, что у последнего
+коммита оптимизаций `f51f2c2`) с `main` (`72ab901`) на двух сценариях, стороны
+чередовались. Ветка и `main` собраны отдельно (`worktree`), у каждой стороны
+свой release runner и ROM; входы K3200 — `work/stage4/linux-7.0.0-38.38`
+(`vmlinuz-7.0.0-38-generic`, SHA-256 `9f55ef72…`), ESP `0ed612b4…`, seed
+`f7b6171c…` (одинаковы у обеих сторон), ROM разный: `ad2b6b54…` (ветка) и
+`d25369c5…` (`main`). Стороны шли cur → main по кругу.
+
+**Условия.** Приоритет −5 не выставлен: `sudo` на этой машине требует пароль
+(`sudo -n true` → `sudo: a password is required`), поэтому числа
+предварительные. Load average во время прогонов 3,8–5,3 (фоновая сборка
+только что закончилась). Машина — MacBook Pro `Mac15,11`, Apple M3 Max,
+macOS 26.7.1.
+
+**K3200** — PERF-01: `python3 tools/bench/linux_boot_perf.py record --budget
+3200000000`, wall-время прогона, по семь прогонов на сторону:
+
+| Сторона | Прогоны, с | Медиана, с |
+|---|---|---:|
+| ветка `8623d27` | 2,453 / 2,296 / 2,300 / 2,279 / 2,294 / 2,293 / 2,293 | **2,293** |
+| `main` `72ab901` | 2,905 / 2,433 / 2,424 / 2,433 / 2,432 / 2,439 / 2,487 | **2,433** |
+
+Ветка быстрее на 5,8 % (2,433 → 2,293 с); без первого, более холодного
+прогона интервалы не пересекаются: 2,279–2,300 против 2,424–2,487. Каждый
+прогон — остановка по бюджету (exit 5), 3,2 млрд инструкций; `/init` в COM1,
+прерываний 24 523 (ветка) и 24 558 (`main`), `cpl3_retired` 190 у обеих.
+`compare` прогонов 1 и 7 на каждой стороне — `GOLDEN: MATCH`; между сторонами
+NVRAM побитно совпадает, COM1 и снимок остановки отличаются (другая сборка
+прошивки), входы разные — числа сравнимы только между собой.
+
+**W32** — Windows с носителя `work/media/windows-11-26300.9457-setup.raw`
+(`boot-firmware --guest windows --cpu-loop unified --ram-mib 4096 --disk
+…,ro --nvme-pci --nvram-in sb-defaults.nv --budget 32000000000`, без
+`--tpm`: с ним число инструкций между прогонами не воспроизводится),
+по пять прогонов на сторону:
+
+| Сторона | Прогоны, с | Медиана, с | Остановка |
+|---|---|---:|---|
+| ветка `8623d27` | 11,97 / 12,29 / 12,85 / 12,72 / 12,40 | **12,40** | бюджет, 32 млрд инструкций, `cpl3_retired` 2 614 454, `cr3_changes` 52 747 |
+| `main` `72ab901` | 13,60 / 12,63 / 12,37 / 12,38 / 12,34 | **12,38** | бюджет, 32 млрд инструкций, `cpl3_retired` 2 195 688, `cr3_changes` 52 631 |
+
+Разница 0,2 %, интервалы пересекаются (11,97–12,85 против 12,34–13,60) —
+различия не подтверждено. Внутри стороны прогоны воспроизводятся побитно
+(NVRAM и снимок остановки, `cpl3_retired` и `cr3_changes` совпадают); между
+сторонами NVRAM совпадает, COM1 у гостя пуст.
+
+**Первая попытка W32 была неверной.** Прогон с `--nvme-image` (образ в
+памяти) и seed'ом Linux (`seed.nv`, без Secure Boot) не авторизовал
+`bootmgr` и кончился `Run(StopRequested)` через 0,699 млрд инструкций;
+поэтому 24 с в таблице выше — время неудавшейся загрузки, а не W32. На
+маршруте приёмки S7-32 (`--disk …,ro --nvram-in sb-defaults.nv`) `bootmgr`
+авторизован (`OD-FW S7-32 image authorized by db` ×2), но машина
+перезапускалась на 1,563 млрд инструкций: кадр — экран Windows Recovery
+«Your PC/Device needs to be repaired. There isn't enough memory available to
+create a ramdisk device. Error code: 0xc0000017». Диск исправен: это сам
+`bootmgr` прочитал носитель (5 966 команд, 9,6 МиБ) и не смог создать
+ramdisk под `boot.wim`. С `--ram-mib 4096` прогон читает 624 МиБ (`boot.wim`
+грузится) и доходит до бюджета; при 32 млрд — 12 с. Подробности —
+[ISSUE-832](../KNOWN_ISSUES.md#issue-832--решена-windows-setup-перезапускает-машину-на-07-млрд-инструкций).
+
+Повторить:
+
+```sh
+# K3200
+python3 tools/bench/linux_boot_perf.py build --stage4-dir work/stage4
+python3 tools/bench/linux_boot_perf.py record --budget 3200000000 --label <метка>
+
+# W32
+target/release/od-runner boot-firmware --image work/cpu-core-perf/inputs/firmware.bin \
+  --ram-mib 4096 --disk work/media/windows-11-26300.9457-setup.raw,ro --nvme-pci \
+  --guest windows --cpu-loop unified --nvram-in <sb-defaults.nv> --budget 32000000000 \
+  --com1-out <com1> --nvram-out <nvram> --stop-snapshot <stop.json>
+```
+
+Сырые записи K3200 и артефакты W32 — в `work/cpu-core-perf/` обеих копий,
+в Git не входят.
+
+Этапы 5 и далее — в отдельных отчётах: [этап 5 `REP SCAS`](S7-32-REP-SCAS.md),
+[этап 6 `PCMPISTRI`](S7-32-PCMPISTRI.md), [этап 7 SSE через границу](S7-32-SSE-CROSS-PAGE.md),
+[этап 8 `MOV m16, Sreg`](S7-32-MOV-M16-SREG.md),
+[этап 9 `PCMPISTRI` с памятью](S7-32-PCMPISTRI-MEMORY.md),
+[этап 10 байтовые порты](S7-32-PORTS-BYTE.md),
+[этап 11 `IRETQ` CPL0 (снят)](S7-32-IRETQ-CPL0.md) и
+[этап 12 dword-формы портов (сняты)](S7-32-PORTS-DWORD.md).

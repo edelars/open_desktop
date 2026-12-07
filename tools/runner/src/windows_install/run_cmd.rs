@@ -29,7 +29,6 @@ use od_install::plan::{
 use od_install::state::{Failure as StateFailure, FailureCode, InstallState, unix_now};
 use od_install::{CompletionSource, InstallMode, StartDecision, decide_start};
 use serde_json::{Value, json};
-use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
@@ -97,7 +96,12 @@ fn parse(args: &[String]) -> Result<Request, Failure> {
         ],
         // `--parallel` is accepted and ignored: VMHost passes it for an unattended installation, but the
         // execution mode is the plan's decision (`od_install::plan::execution_mode`), not the caller's.
-        &["--stop-on-sigterm", "--stop-on-parent-exit", "--parallel"],
+        &[
+            "--stop-on-sigterm",
+            "--stop-on-parent-exit",
+            "--parallel",
+            "--fast-storage",
+        ],
     )?;
     let layout = options.bundle()?;
     options.distinct_fds(&["--lock-fd", "--input-fd", "--frame-shm-fd"])?;
@@ -160,9 +164,7 @@ fn parse(args: &[String]) -> Result<Request, Failure> {
             .transpose()?,
         stop_on_sigterm,
         stop_on_parent_exit,
-        fast_storage: fast_storage_requested(
-            std::env::var_os("OD_WINDOWS_INSTALL_FAST_STORAGE").as_deref(),
-        ),
+        fast_storage: options.has("--fast-storage"),
     })
 }
 
@@ -326,6 +328,11 @@ fn check_arguments(request: &Request, route: &Route) -> Result<(), Failure> {
                     "--reset-restarts is only for the installation modes",
                 ));
             }
+            if request.fast_storage {
+                return Err(Failure::usage(
+                    "--fast-storage is only for the installation modes",
+                ));
+            }
         }
     }
     if request.frame_shm_fd.is_some() && request.input_fd.is_none() {
@@ -357,7 +364,7 @@ fn launch(request: &Request, route: &Route) -> Result<Launch, Failure> {
     options.vcpus = request.vcpus;
     options.input_fd = request.input_fd;
     options.frame_shm_fd = request.frame_shm_fd;
-    let fast_storage = request.fast_storage && matches!(route, Route::Install { .. });
+    let fast_storage = request.fast_storage;
     if fast_storage {
         validate_private_install_media(layout)?;
         options.install_media_write = true;
@@ -452,14 +459,10 @@ fn launch(request: &Request, route: &Route) -> Result<Launch, Failure> {
     Ok(Launch { argv: plan.argv })
 }
 
-fn fast_storage_requested(value: Option<&OsStr>) -> bool {
-    value == Some(OsStr::new("1"))
-}
-
 /// The RW install medium is safe only while it is a direct file in a private, owned install dir.
 /// The normal install-file checks below additionally prove that it is distinct from target,
-/// payload and NVRAM and has one link. Keep this strict check opt-in so the default RO route keeps
-/// its existing compatibility with prepared bundles.
+/// payload and NVRAM and has one link. VMHost passes `--fast-storage` for installation runs; a
+/// bundle whose `install/` is not private is refused rather than silently run read-only.
 fn validate_private_install_media(layout: &BundleLayout) -> Result<(), Failure> {
     let uid = unsafe { libc::geteuid() };
     let install = layout.install_dir();
@@ -1004,16 +1007,45 @@ mod tests {
     }
 
     #[test]
-    fn fast_storage_requires_exact_opt_in_value() {
-        assert!(fast_storage_requested(Some(OsStr::new("1"))));
-        for value in [
-            None,
-            Some(OsStr::new("")),
-            Some(OsStr::new("0")),
-            Some(OsStr::new("true")),
-        ] {
-            assert!(!fast_storage_requested(value));
-        }
+    fn fast_storage_is_an_explicit_flag() {
+        let scratch = Scratch::new();
+        let _layout = private_bundle(&scratch);
+        let bundle = scratch
+            .0
+            .join("machine.odvm")
+            .to_string_lossy()
+            .into_owned();
+        let request = parse(&["--bundle".into(), bundle.clone()]).unwrap();
+        assert!(!request.fast_storage, "the default stays read-only");
+        let request = parse(&["--bundle".into(), bundle, "--fast-storage".into()]).unwrap();
+        assert!(request.fast_storage);
+    }
+
+    #[test]
+    fn fast_storage_is_for_installations_only() {
+        let scratch = Scratch::new();
+        let _layout = private_bundle(&scratch);
+        let bundle = scratch
+            .0
+            .join("machine.odvm")
+            .to_string_lossy()
+            .into_owned();
+        let mut request = parse(&["--bundle".into(), bundle, "--fast-storage".into()]).unwrap();
+        let install = Route::Install {
+            state: unattended_state(),
+            resume: false,
+        };
+        check_arguments(&request, &install).unwrap();
+        let installed = Route::Installed {
+            clean_install: false,
+        };
+        let failure = check_arguments(&request, &installed).unwrap_err();
+        assert_eq!(
+            (failure.code, failure.exit),
+            ("invalid_argument", crate::windows_install::EXIT_USAGE)
+        );
+        request.fast_storage = false;
+        check_arguments(&request, &installed).unwrap();
     }
 
     #[test]

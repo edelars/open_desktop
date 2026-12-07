@@ -664,6 +664,12 @@ impl RamStorage {
         Some(unsafe { self.base().add(at) })
     }
 
+    /// Host address of the first usable byte and the usable length, for host memory management
+    /// (wiring pages in physical memory). The caller must not read or write through the address.
+    pub(crate) fn host_range(&self) -> (*mut u8, usize) {
+        (self.base(), self.len)
+    }
+
     /// Host address of region offset `offset` (alignment checks in tests).
     #[cfg(test)]
     pub(crate) fn host_address(&self, offset: usize) -> usize {

@@ -48,7 +48,7 @@ const USAGE: &str = "boot-firmware --image <bin> --com1-out <file> --budget <ste
                     [--reboot-cycles <n> [--reboot-kind cold|warm]] [--reset-restarts <n>|unlimited] \
                     [--nvram-in <file>] [--nvram-out <file>] \
                     [--acpi-out <file>] [--framebuffer-out <file>] [(--nvme-image <raw> | --disk <path>[,ro]) [--nvme-pci] [--disk-write-cache <path>] [--nvme-mdts <1..8>]] \
-                    [--cpu-loop firmware|unified [--guest linux|windows]] [--vcpus <1..4>] [--parallel] [--turbo-order tso] [--ram-mib <n>] [--mark-rip <hex>] [--sample-rip <hex> ...] [--op-histogram-out <file>] [--no-turbo] [--turbo-stats] [--turbo-profile] [--turbo-compat32] \
+                    [--cpu-loop firmware|unified [--guest linux|windows]] [--vcpus <1..4>] [--parallel] [--lock-memory] [--turbo-order tso] [--ram-mib <n>] [--mark-rip <hex>] [--sample-rip <hex> ...] [--op-histogram-out <file>] [--no-turbo] [--turbo-stats] [--turbo-profile] [--turbo-compat32] \
                     [--device-errors stop|log[:<n>]] [--cr0-log <n>] \
                     [--stop-snapshot <file> [--peek (<hex>|rip_module+<hex>)[:<bytes>] ...]] [--phase-log <file>] \
                     [--framebuffer-every <virtual seconds> --framebuffer-dir <dir> \
@@ -65,6 +65,9 @@ board is dropped, so the writer lock (LOCK_EX) is released between the two boots
 --turbo-stats prints the statistics of the engine to stderr at the end of the run; --turbo-profile \
 prints them with the profile of its slow exits (the forms the general step ran for it, why, and the \
 host time after them; it reads the clock twice per run: never for speed).\n\
+\x20\x20--lock-memory: wires the board RAM into physical memory (mlock): the host neither swaps \
+nor compresses it. A range that cannot be wired is a warning on stderr and the machine runs \
+unwired; wired pages stay wired until the process exits.\n\
 \x20\x20--nvme-pci (--cpu-loop unified, with --nvme-image or --disk): the NVMe controller is a PCI \
 function (bus 0, slot 4, BAR0 0xFC004000, INTx to GSI 16) instead of the firmware's fixed window; \
 the firmware finds it through ECAM and the report records nvme_pci: true.\n\
@@ -119,6 +122,56 @@ fn turbo_arenas(
         .ok_or(od_host::ExecutableMemoryError::AllocationFailed)?;
     Ok(od_host::JitArena::new(bytes)?.split(vcpus))
 }
+
+/// Wires every `(address, len)` into physical memory (`mlock`): the host then neither swaps nor
+/// compresses them. A failure is a warning, not a run error: the machine runs unwired as before.
+/// Returns the bytes wired and the number of ranges that could not be wired.
+///
+/// # Safety
+/// Each range must be a live mapping owned by this process for the rest of the run (the RAM
+/// backing of the board).
+unsafe fn lock_ranges(
+    what: &str,
+    ranges: impl IntoIterator<Item = (*mut u8, usize)>,
+) -> (usize, usize) {
+    let page = host_page_size();
+    let mut locked = 0usize;
+    let mut failed = 0usize;
+    let mut first = None;
+    for (address, len) in ranges {
+        if len == 0 {
+            continue;
+        }
+        // `mlock` wants page-aligned ranges: round out to the pages holding this one. The range
+        // comes from a whole allocation, so its surrounding pages are mapped.
+        let start = address as usize & !(page - 1);
+        let end = (address as usize + len).div_ceil(page) * page;
+        // SAFETY: the caller guarantees each range is a live owned mapping; rounding out stays
+        // inside the allocation's pages.
+        if unsafe { libc::mlock(start as *const libc::c_void, end - start) } == 0 {
+            locked += len;
+        } else {
+            failed += 1;
+            first.get_or_insert_with(|| std::io::Error::last_os_error());
+        }
+    }
+    if let Some(error) = first {
+        eprintln!(
+            "memory lock ({what}): {locked} bytes wired, {failed} range(s) not wired: {error}"
+        );
+    }
+    (locked, failed)
+}
+
+/// The host page size, for the page-aligned ranges of `mlock`.
+fn host_page_size() -> usize {
+    // SAFETY: `sysconf` with a constant name only reads a process-wide value.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    usize::try_from(page)
+        .ok()
+        .filter(|page| page.is_power_of_two())
+        .unwrap_or(4096)
+}
 const DUMP_USAGE: &str =
     "dump-handoff-block --out <file> [--fv-app hello|ebs|vars|rt|acpi|gop|blk|fs|tpm|reboot]";
 const PREPARE_NVRAM_USAGE: &str =
@@ -128,6 +181,9 @@ struct Options {
     image: String,
     vcpus: usize,
     parallel: bool,
+    /// `--lock-memory`: wire the board RAM into physical memory (`mlock`), so the host neither
+    /// swaps nor compresses it.
+    lock_memory: bool,
     turbo_order: od_machine::MemoryOrder,
     /// S7-32: `--guest linux|windows` (unified loop only): the CPUID profile of the run.
     guest: od_machine::UnifiedGuest,
@@ -655,6 +711,7 @@ pub fn run(args: &[String]) -> ExitCode {
         no_turbo: options.no_turbo,
         turbo_compat32: options.turbo_compat32,
         parallel: options.parallel,
+        lock_memory: options.lock_memory,
         turbo_order: options.turbo_order,
         turbo_stats: options.turbo_stats || options.turbo_profile,
         turbo_profile: options.turbo_profile,
@@ -801,7 +858,10 @@ pub fn run(args: &[String]) -> ExitCode {
         &reboot_out,
         nvme,
         &[],
-        &mut Diagnostics::default(),
+        &mut Diagnostics {
+            lock_memory: diagnostics.lock_memory,
+            ..Diagnostics::default()
+        },
         None,
         None,
         &[],
@@ -1894,6 +1954,8 @@ struct Diagnostics {
     no_turbo: bool,
     turbo_compat32: bool,
     parallel: bool,
+    /// `--lock-memory`: wire the board RAM into physical memory.
+    lock_memory: bool,
     /// M1c-2 diagnostic: generated-code order, fixed when turbo engines are created.
     turbo_order: od_machine::MemoryOrder,
     /// The statistics of the turbo engine go to stderr after the unified run (`--turbo-stats`,
@@ -2674,6 +2736,12 @@ fn boot(
     let mut parallel_quantum = None;
     let mut op_histogram_result: Option<Result<Value, String>> = None;
     let op_histogram_path = diagnostics.op_histogram_out.clone();
+    if diagnostics.lock_memory {
+        // SAFETY: the ranges are the live RAM backing of this board, which outlives the run.
+        unsafe {
+            lock_ranges("RAM", board.bus().atomic_inline_memory().ram_backings());
+        }
+    }
     let run = if let Some(guest) = unified {
         if diagnostics.parallel {
             board.set_execution_mode(od_machine::ExecutionMode::Parallel);
@@ -3510,6 +3578,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
     let mut trace_system_table: Option<u64> = None;
     let mut op_histogram_out = None;
     let mut no_turbo = false;
+    let mut lock_memory = false;
     let mut turbo_compat32 = false;
     let mut turbo_stats = false;
     let mut turbo_profile = false;
@@ -3560,6 +3629,11 @@ fn parse(args: &[String]) -> Result<Options, String> {
         }
         if name == "--no-turbo" && !no_turbo {
             no_turbo = true;
+            index += 1;
+            continue;
+        }
+        if name == "--lock-memory" && !lock_memory {
+            lock_memory = true;
             index += 1;
             continue;
         }
@@ -4191,6 +4265,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         image,
         vcpus,
         parallel,
+        lock_memory,
         turbo_order,
         guest: guest.unwrap_or_default(),
         ram_mib,
@@ -5550,6 +5625,23 @@ mod tests {
             ]))
             .is_err()
         );
+    }
+
+    #[test]
+    fn lock_memory_is_a_flag_and_is_off_by_default() {
+        let options = parse(&unified_with(&[])).unwrap();
+        assert!(!options.lock_memory);
+        let options = parse(&unified_with(&["--lock-memory"])).unwrap();
+        assert!(options.lock_memory);
+        assert!(parse(&unified_with(&["--lock-memory", "--lock-memory"])).is_err());
+    }
+
+    #[test]
+    fn lock_ranges_wires_a_live_allocation() {
+        let mut bytes = vec![0u8; 4096];
+        // SAFETY: the vector owns a live mapping of 4096 bytes.
+        let (locked, failed) = unsafe { lock_ranges("test", [(bytes.as_mut_ptr(), bytes.len())]) };
+        assert_eq!((locked, failed), (4096, 0));
     }
 
     #[test]

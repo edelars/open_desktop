@@ -73040,6 +73040,20 @@ struct PcmpString {
 ///    Tables 4-5 and 4-6): the least or most significant set bit of IntRes2, or n if it is zero, for the
 ///    index; IntRes2 as a bit mask or expanded to a byte/word mask for XMM0.
 /// 5. CF = IntRes2 != 0, ZF and SF as above, OF = IntRes2[0], AF and PF are reset.
+/// REG-PIN stage 6: the general step's PCMPxSTRx computation ([`pcmp_string`], S2-56 slice B) for
+/// generated code: `first` is the xmm1 operand, `second` the xmm2/m128 one, `imm8` the immediate
+/// and `lengths` the explicit lengths of PCMPESTRI/PCMPESTRM (`None` for PCMPISTRI/PCMPISTRM). The
+/// result is `(index, mask, flags)`: ECX, XMM0 and the RFLAGS bits of the comparison.
+pub fn pcmp_string_result(
+    first: [u8; 16],
+    second: [u8; 16],
+    imm8: u8,
+    lengths: Option<(i64, i64)>,
+) -> (u32, [u8; 16], u64) {
+    let result = pcmp_string(first, second, imm8, lengths);
+    (result.index, result.mask, result.flags)
+}
+
 fn pcmp_string(
     first: [u8; 16],
     second: [u8; 16],

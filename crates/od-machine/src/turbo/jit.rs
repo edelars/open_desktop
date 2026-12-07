@@ -2,8 +2,8 @@
 //! to AArch64. See the module documentation of `turbo` for the register convention.
 
 use super::{
-    CodeMode, EXIT_BUDGET, EXIT_SLOW, MAX_BLOCK, OP_FILL128, OP_MMIO, OP_WRITE, TLB_BITS,
-    TurboEngine,
+    CTX_PORT_HELPER, CodeMode, EXIT_BUDGET, EXIT_SLOW, MAX_BLOCK, OP_FILL128, OP_MMIO, OP_WRITE,
+    TLB_BITS, TurboEngine,
 };
 use od_isa::Register;
 use od_isa::long_decode::{
@@ -92,6 +92,19 @@ struct Plan {
     reads: u8,
     writes: u8,
     can_exit: bool,
+}
+
+/// REG-PIN stage 10: the exact byte port forms the general step runs (`commit_pio_u8` and
+/// `commit_pio_imm8`): the bare `EC`/`EE` (length 1) and the `E4 ib`/`E6 ib` (length 2), no
+/// prefix at all. Word and dword forms, any prefix and every other port operation stay the
+/// general step's.
+fn port_form(insn: &Instruction) -> bool {
+    insn.prefixes == Prefixes::default()
+        && match insn.operation {
+            Operation::InAlDx | Operation::OutDxAl => insn.length == 1,
+            Operation::InAlImm8 { .. } | Operation::OutImm8Al { .. } => insn.length == 2,
+            _ => false,
+        }
 }
 
 fn cond_reads(condition: ConditionCode) -> u8 {
@@ -191,6 +204,23 @@ fn plan(insn: &Instruction) -> Option<Plan> {
         )
     {
         return None;
+    }
+    // REG-PIN stage 6: PCMPISTRI with both operands in XMM registers through `pcmpistri_helper`:
+    // ECX and the six flags (PF and AF cleared) change, and the FP member's gate can end the run.
+    // REG-PIN stage 9: the memory form through `pcmpistri_memory_helper` (the same flags; the
+    // 16-byte operand is read with the general step's checks). The plan admits exactly the forms
+    // `sse_form` has, so an operand the emitter leaves (a 32-bit addressing memory operand) ends
+    // the block before the instruction instead of dropping the whole block as `Compiled::Slow`.
+    if matches!(
+        sse_form(insn),
+        Some(SseForm::Pcmpistri { .. } | SseForm::PcmpistriMemory { .. })
+    ) {
+        return Some(Plan {
+            role: Role::Straight,
+            reads: 0,
+            writes: F_ALL,
+            can_exit: true,
+        });
     }
     // S7-32: the SSE forms of the FP member leave when the member's gate is closed (any of them
     // can exit) and change no flag.
@@ -590,6 +620,11 @@ fn plan(insn: &Instruction) -> Option<Plan> {
         // the value of every flag, so all of them stay needed before it (the general step counts
         // the six as defined after it whatever the count: the static effects of the decode).
         Operation::RepCmps { .. } if repe_cmps_admitted(insn) => p(Role::Straight, F_ALL, 0, true),
+        // REG-PIN stage 5: REPE SCAS (all widths, 64- and 32-bit addresses) through
+        // `scas_helper`; a zero count keeps the value of every flag, so all of them stay needed
+        // before it (the general step counts the six as defined after it whatever the count: the
+        // static effects of the decode).
+        Operation::RepScas { .. } if repe_scas_admitted(insn) => p(Role::Straight, F_ALL, 0, true),
         // Long64ProbeConfig rejects CR4.CET and CR4 cannot change inside a turbo run.
         // This is only the exact CET-disabled RDSSPQ RDX encoding, with no state effects.
         Operation::Pause | Operation::Endbr64Nop | Operation::RdsspqRdxNop => {
@@ -912,6 +947,18 @@ fn plan(insn: &Instruction) -> Option<Plan> {
         Operation::Sti if insn.prefixes == Prefixes::default() && insn.length == 1 => {
             p(Role::Terminator, 0, 0, true)
         }
+        // REG-PIN stage 10: the byte port forms of the profile (`IN AL, DX`, `OUT DX, AL`,
+        // `IN AL, imm8`, `OUT imm8, AL`) through `port_helper`: one access of the set loop's
+        // port view, then AL only for a read; no flag changes. A refusal ends the run before the
+        // instruction, and the loop runs it in the general step.
+        Operation::InAlDx
+        | Operation::OutDxAl
+        | Operation::InAlImm8 { .. }
+        | Operation::OutImm8Al { .. }
+            if port_form(insn) =>
+        {
+            p(Role::Straight, 0, 0, true)
+        }
         Operation::MovSregStore {
             dst: Operand::Register(view),
             sreg,
@@ -922,6 +969,16 @@ fn plan(insn: &Instruction) -> Option<Plan> {
                 OperandSize::Dword | OperandSize::Qword | OperandSize::Word
             ) =>
         {
+            p(Role::Straight, 0, 0, true)
+        }
+        // REG-PIN stage 8: the memory form (`[REX] 8C /r`, 16 bits through the flat DS): the
+        // visible selector from the context, then the store of `store_mem`; an FS/GS prefix and
+        // a non-flat operand stay the general step's.
+        Operation::MovSregStore {
+            dst: Operand::Memory(mem),
+            sreg,
+            segment: None,
+        } if sreg <= 5 && mem.size == OperandSize::Word && mem_ok(&mem) => {
             p(Role::Straight, 0, 0, true)
         }
         Operation::LockCmpxchgMem {
@@ -1002,6 +1059,16 @@ enum SseForm {
         aligned: bool,
         xmm: u8,
         mem: MemoryOperand,
+    },
+    /// REG-PIN stage 6: PCMPISTRI with both operands in XMM registers (`xmm` and `src`), through
+    /// `pcmpistri_helper`: ECX and the six flags change (PF and AF cleared).
+    Pcmpistri { xmm: u8, src: u8, immediate: u8 },
+    /// REG-PIN stage 9: PCMPISTRI with a 16-byte memory operand (no alignment requirement, a
+    /// crossing included), through `pcmpistri_memory_helper`: the same ECX and six flags.
+    PcmpistriMemory {
+        xmm: u8,
+        mem: MemoryOperand,
+        immediate: u8,
     },
     /// XMM `dst` := XMM `src` (MOVAPS/MOVUPS/MOVAPD/MOVUPD/MOVDQA register forms).
     Copy { dst: u8, src: u8 },
@@ -1693,6 +1760,28 @@ fn sse_form(insn: &Instruction) -> Option<SseForm> {
             operand: Sse41Operand::Memory(memory),
             ..
         } => mem128(false, true, xmm, memory),
+        Operation::Sse41 {
+            kind: Sse41Kind::Pcmpistri,
+            xmm,
+            operand: Sse41Operand::Xmm(src),
+            immediate,
+        } => Some(SseForm::Pcmpistri {
+            xmm,
+            src,
+            immediate,
+        }),
+        // REG-PIN stage 9: the memory form (16 bytes, no alignment requirement; the general
+        // step's `step_sse41` reads it as one 16-byte operand).
+        Operation::Sse41 {
+            kind: Sse41Kind::Pcmpistri,
+            xmm,
+            operand: Sse41Operand::Memory(memory),
+            immediate,
+        } if mem_ok(&memory) => Some(SseForm::PcmpistriMemory {
+            xmm,
+            mem: memory,
+            immediate,
+        }),
         _ => None,
     }
 }
@@ -1857,6 +1946,12 @@ fn plan_for(insn: &Instruction, mode: CodeMode, memory_order: super::MemoryOrder
         CodeMode::User => plan(insn).filter(|_| {
             od_isa::cpl3_class(&insn.operation) == od_isa::Cpl3Class::Neutral
                 && !od_isa::execute::cpl3_rep_string_form(insn)
+                // REG-PIN stage 5: REPE SCAS is a CPL0 template only. Outside the CPL0 profile
+                // set the general step keeps an entry gate on it (RFLAGS exactly PF|ZF with the
+                // six defined, `execute.rs`), which the helper does not model: at CPL3 the
+                // instruction stays the general step's, as every other REP string of a set
+                // without `F3 48 A5`/`F3 AB` (the CPL3 template exclusions).
+                && !matches!(insn.operation, Operation::RepScas { .. })
         }),
         CodeMode::UserNoCode => None,
         CodeMode::Compatibility32 => match insn.operation {
@@ -2000,6 +2095,61 @@ fn repe_cmps_admitted(insn: &Instruction) -> bool {
                         }
             }
             _ => false,
+        }
+}
+
+/// REG-PIN stage 5: the REPE SCAS forms the general CPL0 step admits (`rep_scas_admitted` of
+/// `od_isa::execute` with the `F3` prefix): `F3 AE` with 64- or 32-bit addresses, and `F3 A7` with
+/// the size of its 66/REX.W prefixes, the `67` spellings included. The helper runs only forward
+/// (DF = 1 sends the instruction to the general step), as REPE CMPS does.
+fn repe_scas_admitted(insn: &Instruction) -> bool {
+    let Operation::RepScas { size } = insn.operation else {
+        return false;
+    };
+    let p = insn.prefixes;
+    let group1 = Some(0xf3);
+    insn.opcode.map == OpcodeMap::Primary
+        && p.group1 == group1
+        && p.segment.is_none()
+        && if insn.opcode.byte == 0xae {
+            ((insn.length == 2
+                && p == (Prefixes {
+                    group1,
+                    ..Prefixes::default()
+                })
+                && insn.address_size == OperandSize::Qword)
+                || (insn.length == 3
+                    && p == (Prefixes {
+                        group1,
+                        address_override: true,
+                        ..Prefixes::default()
+                    })
+                    && insn.address_size == OperandSize::Dword))
+                && size == OperandSize::Byte
+        } else if insn.opcode.byte == 0xaf {
+            p.rex.is_none_or(|rex| rex & 8 != 0)
+                && if insn.address_size == OperandSize::Dword {
+                    match (insn.length, p.operand_override, p.rex) {
+                        (3 | 4, false, None) => size == OperandSize::Dword,
+                        (4 | 5, true, None) => size == OperandSize::Word,
+                        (4, false, Some(0x48..=0x4f)) | (5, true, Some(0x48..=0x4f)) => {
+                            size == OperandSize::Qword
+                        }
+                        _ => false,
+                    }
+                } else {
+                    !p.address_override
+                        && size
+                            == if p.rex.is_some_and(|rex| rex & 8 != 0) {
+                                OperandSize::Qword
+                            } else if p.operand_override {
+                                OperandSize::Word
+                            } else {
+                                OperandSize::Dword
+                            }
+                }
+        } else {
+            false
         }
 }
 
@@ -3653,10 +3803,133 @@ impl<'e> Ctx<'e> {
         self.asm.cbnz_to(true, 15, exit);
     }
 
+    /// The 16 bytes of a `Move128` at the host address in x13 (the whole access on one page):
+    /// the XMM register of the context and the host memory, in the memory order of the run.
+    fn move128(&mut self, store: bool, xmm: u8) {
+        let at = |xmm: u8| 16 * i32::from(xmm);
+        self.xmm_reload();
+        if store {
+            self.asm.emit(a64::ldp(T0, T1, 16, at(xmm)));
+            if self.memory_order == super::MemoryOrder::Tso {
+                self.asm.emit(0xD503_3ABF); // DMB ISHST
+            }
+            self.asm.emit(a64::stp(T0, T1, 13, 0));
+        } else {
+            self.asm.emit(a64::ldp(T0, T1, 13, 0));
+            if self.memory_order == super::MemoryOrder::Tso {
+                self.asm.emit(0xD503_39BF); // DMB ISHLD
+            }
+            self.asm.emit(a64::stp(T0, T1, 16, at(xmm)));
+        }
+    }
+
+    /// REG-PIN stage 7: the 16 bytes of a `Move128` that crosses a page boundary, through
+    /// `cross128_helper`: the helper makes the whole access (the general step's walk of both
+    /// pages, the accessed and dirty bits, the bytes) and fills both TLB entries; status 0 means
+    /// the instruction retired, 1 that the general step runs it. The instruction changes no flag:
+    /// the entry NZCV goes through the context across the call, as for `pcmpistri_helper`.
+    fn cross128(&mut self, store: bool, xmm: u8) {
+        let exit = self.exit_before();
+        {
+            let asm = &mut self.asm;
+            asm.emit(a64::mrs_nzcv(16));
+            asm.emit(a64::str_imm(8, 16, 21, super::CTX_NZCV));
+            emit_pins(asm, self.gpr, false);
+            asm.emit(a64::mov_reg(true, 0, 21));
+            asm.mov_imm64(1, u64::from(xmm));
+            asm.mov_imm64(2, u64::from(store));
+            asm.emit(a64::mov_reg(true, 3, ADDR));
+            asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_CROSS128_HELPER));
+            asm.emit(a64::blr(16));
+            emit_pins(asm, self.gpr, true);
+            asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
+            asm.emit(a64::msr_nzcv(16));
+        }
+        self.asm.cbnz_to(true, 0, exit);
+    }
+
     fn emit_sse(&mut self, form: SseForm) -> bool {
         let at = |xmm: u8| 16 * i32::from(xmm);
         self.xmm_gate();
         match form {
+            SseForm::Pcmpistri {
+                xmm,
+                src,
+                immediate,
+            } => {
+                let exit = self.exit_before();
+                {
+                    let asm = &mut self.asm;
+                    // The entry flags survive the call through the context (the helper is a Rust
+                    // function and does not preserve NZCV): status 1 restores them, and the general
+                    // step runs the instruction with them.
+                    asm.emit(a64::mrs_nzcv(16));
+                    asm.emit(a64::str_imm(8, 16, 21, super::CTX_NZCV));
+                    emit_pins(asm, self.gpr, false);
+                    asm.emit(a64::mov_reg(true, 0, 21));
+                    asm.emit(a64::mov_reg(true, 1, 19));
+                    asm.mov_imm64(2, u64::from(xmm));
+                    asm.mov_imm64(3, u64::from(src));
+                    asm.mov_imm64(4, u64::from(immediate));
+                    asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_PCMPISTRI_HELPER));
+                    asm.emit(a64::blr(16));
+                    emit_pins(asm, self.gpr, true);
+                    asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
+                    asm.emit(a64::msr_nzcv(16));
+                    // 1: the general step (the entry flags and definedness stay as they were).
+                    asm.cbnz_to(true, 0, exit);
+                    // 0: the computation's flags of the last compare (the helper left them in
+                    // `ctx.cmp_a`; `ctx.pf` and `ctx.af` are already the new ones).
+                    asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_CMP_A));
+                    asm.emit(a64::msr_nzcv(16));
+                }
+                self.emit_defined(Defined {
+                    keep: 0,
+                    set: od_isa::ARITHMETIC_FLAGS,
+                });
+                let asm = &mut self.asm;
+                // PF and AF are cleared: a result of odd parity and no AF.
+                asm.emit(a64::movz(true, 26, 1, 0));
+                asm.emit(a64::movz(true, 27, 0, 0));
+            }
+            SseForm::PcmpistriMemory {
+                xmm,
+                mem,
+                immediate,
+            } => {
+                // REG-PIN stage 9: the same shape as the register form, with the memory operand's
+                // linear address (ADDR) instead of the second XMM register; the helper reads the
+                // 16 bytes itself (no alignment requirement, a crossing included) and refuses
+                // (status 1) where the general step's read would take another path.
+                self.address(&mem, false);
+                let exit = self.exit_before();
+                {
+                    let asm = &mut self.asm;
+                    asm.emit(a64::mrs_nzcv(16));
+                    asm.emit(a64::str_imm(8, 16, 21, super::CTX_NZCV));
+                    emit_pins(asm, self.gpr, false);
+                    asm.emit(a64::mov_reg(true, 0, 21));
+                    asm.emit(a64::mov_reg(true, 1, 19));
+                    asm.mov_imm64(2, u64::from(xmm));
+                    asm.emit(a64::mov_reg(true, 3, ADDR));
+                    asm.mov_imm64(4, u64::from(immediate));
+                    asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_PCMPISTRI_MEMORY_HELPER));
+                    asm.emit(a64::blr(16));
+                    emit_pins(asm, self.gpr, true);
+                    asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
+                    asm.emit(a64::msr_nzcv(16));
+                    asm.cbnz_to(true, 0, exit);
+                    asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_CMP_A));
+                    asm.emit(a64::msr_nzcv(16));
+                }
+                self.emit_defined(Defined {
+                    keep: 0,
+                    set: od_isa::ARITHMETIC_FLAGS,
+                });
+                let asm = &mut self.asm;
+                asm.emit(a64::movz(true, 26, 1, 0));
+                asm.emit(a64::movz(true, 27, 0, 0));
+            }
             SseForm::Move128 {
                 store,
                 aligned,
@@ -3665,22 +3938,34 @@ impl<'e> Ctx<'e> {
             } => {
                 self.address(&mem, false);
                 if aligned {
+                    // 16-byte aligned: the access stays on the page (the #GP of a misaligned
+                    // operand comes first).
                     self.aligned128();
-                }
-                self.host128(store);
-                self.xmm_reload();
-                if store {
-                    self.asm.emit(a64::ldp(T0, T1, 16, at(xmm)));
-                    if self.memory_order == super::MemoryOrder::Tso {
-                        self.asm.emit(0xD503_3ABF); // DMB ISHST
-                    }
-                    self.asm.emit(a64::stp(T0, T1, 13, 0));
+                    self.host128(store);
+                    self.move128(store, xmm);
                 } else {
-                    self.asm.emit(a64::ldp(T0, T1, 13, 0));
-                    if self.memory_order == super::MemoryOrder::Tso {
-                        self.asm.emit(0xD503_39BF); // DMB ISHLD
+                    // REG-PIN stage 7: any 16-byte offset of the page, so the access may cross
+                    // into the next one (offsets 0xff1..=0xfff): the two spans of a crossing are
+                    // made in generated code ([`Self::cross128`]) rather than leaving to the
+                    // general step. `tbnz` and `add_imm` leave the flags of the guest alone.
+                    let single = self.asm.label();
+                    let cross = self.asm.label();
+                    let done = self.asm.label();
+                    {
+                        let asm = &mut self.asm;
+                        // Bit 12 of `(ADDR & 0xfff) + 15`: the low 12 bits of ADDR are at
+                        // least 0xff1, so the 16 bytes end on the next page.
+                        asm.emit(a64::and_imm(true, 15, ADDR, 0xfff).unwrap());
+                        asm.emit(a64::add_imm(true, 15, 15, 15, false));
+                        asm.tbnz_to(15, 12, cross);
                     }
-                    self.asm.emit(a64::stp(T0, T1, 16, at(xmm)));
+                    self.asm.bind(single);
+                    self.host128(store);
+                    self.move128(store, xmm);
+                    self.asm.b_to(done);
+                    self.asm.bind(cross);
+                    self.cross128(store, xmm);
+                    self.asm.bind(done);
                 }
             }
             SseForm::Copy { dst, src } => {
@@ -5280,6 +5565,50 @@ impl<'e> Ctx<'e> {
                 asm.tbnz_to(17, 1, partial);
                 true
             }
+            // REG-PIN stage 5: REPE SCAS through `scas_helper`, the same composition as REPE CMPS
+            // (a zero count keeps every flag; the flags of the last compare come from
+            // `ctx.cmp_a`/`ctx.cmp_b`; the limit is the loop's partial boundary at this RIP).
+            Operation::RepScas { size } => {
+                let defined = self.defined;
+                self.emit_defined(defined);
+                self.defined = Defined::IDENTITY;
+                let exit = self.exit_before();
+                let partial = self.asm.label();
+                self.partials
+                    .push((partial, self.rip, self.k, Defined::IDENTITY));
+                let no_compare = self.asm.label();
+                let address32 = u64::from(matches!(insn.address_size, OperandSize::Dword));
+                let asm = &mut self.asm;
+                asm.emit(a64::mrs_nzcv(16));
+                asm.emit(a64::str_imm(8, 16, 21, super::CTX_NZCV));
+                emit_pins(asm, self.gpr, false);
+                asm.emit(a64::mov_reg(true, 0, 21));
+                asm.emit(a64::mov_reg(true, 1, 19));
+                asm.mov_imm64(2, size.bytes() as u64);
+                asm.mov_imm64(3, u64::from(insn.length));
+                asm.mov_imm64(4, self.rip);
+                asm.mov_imm64(5, address32);
+                asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_SCAS_HELPER));
+                asm.emit(a64::blr(16));
+                emit_pins(asm, self.gpr, true);
+                asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
+                asm.emit(a64::msr_nzcv(16));
+                asm.tbnz_to(0, 0, exit);
+                asm.emit(a64::mov_reg(true, 17, 0));
+                asm.tbz_to(17, 2, no_compare);
+                // The flags of the last compare (CMP of the accumulator with the element read),
+                // all six defined from here (also at a partial exit, where the general step's
+                // iterations made them so; a zero count keeps their values).
+                asm.emit(a64::ldr_imm(8, T0, 21, super::CTX_CMP_A));
+                asm.emit(a64::ldr_imm(8, T1, 21, super::CTX_CMP_B));
+                self.arith_flags(ArithmeticKind::Cmp, size, T0, T1, true, Some(T2));
+                let asm = &mut self.asm;
+                asm.mov_imm32(T2, od_isa::ARITHMETIC_FLAGS as u32);
+                asm.emit(a64::orr_reg(true, 24, 24, T2));
+                asm.bind(no_compare);
+                asm.tbnz_to(17, 1, partial);
+                true
+            }
             Operation::Leave => {
                 self.load_gpr64(ADDR, Register::Rbp);
                 match pin(Register::Rbp) {
@@ -5856,6 +6185,87 @@ impl<'e> Ctx<'e> {
                 asm.emit(a64::str_imm(8, T0, 19, rflags));
                 true
             }
+            Operation::InAlDx
+            | Operation::OutDxAl
+            | Operation::InAlImm8 { .. }
+            | Operation::OutImm8Al { .. }
+                if port_form(insn) =>
+            {
+                // REG-PIN stage 10: the port access (the helper). The port is the immediate for
+                // `E4 ib`/`E6 ib`, DX[15:0] for `EC`/`EE`; the byte of an `OUT` is AL in the
+                // state. The helper reaches the set loop's port view once and writes AL for a
+                // read. A refusal (status 1) ends the run before the instruction: the error is in
+                // the engine and the loop runs the instruction in the general step, which reaches
+                // the device only once. A retired access (status 2) leaves the boundary after the
+                // instruction to the loop (`EXIT_PORT_BOUNDARY`), as the general step's loop polls
+                // its stop conditions after every instruction.
+                let write = matches!(
+                    insn.operation,
+                    Operation::OutDxAl | Operation::OutImm8Al { .. }
+                );
+                let immediate = match insn.operation {
+                    Operation::InAlImm8 { port } | Operation::OutImm8Al { port } => {
+                        Some(u32::from(port))
+                    }
+                    _ => None,
+                };
+                let dx = self.gpr_off(Register::Rdx);
+                let defined = self.defined;
+                let here = (self.len - self.k) as u32;
+                let rip = self.rip;
+                let exit_common = self.engine.exit_common;
+                self.emit_defined(defined);
+                let asm = &mut self.asm;
+                asm.emit(a64::mrs_nzcv(16));
+                asm.emit(a64::str_imm(8, 16, 21, super::CTX_NZCV));
+                emit_pins(asm, self.gpr, false);
+                asm.emit(a64::mov_reg(true, 0, 21));
+                asm.emit(a64::mov_reg(true, 1, 19));
+                asm.emit(a64::movz(true, 2, u32::from(write), 0));
+                match immediate {
+                    Some(port) => asm.emit(a64::movz(true, 3, port, 0)),
+                    None => {
+                        // DX of the state: the port is its low 16 bits.
+                        asm.emit(a64::ldr_imm(8, 3, 19, dx));
+                        asm.emit(a64::ubfx(false, 3, 3, 0, 16));
+                    }
+                }
+                asm.emit(a64::ldr_imm(8, 16, 21, CTX_PORT_HELPER));
+                asm.emit(a64::blr(16));
+                emit_pins(asm, self.gpr, true);
+                asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
+                asm.emit(a64::msr_nzcv(16));
+                let next = self.next_rip;
+                // Status 0: nothing to do after the access, the block goes on. Status 2: the
+                // access retired and the loop owns the boundary after the instruction (x16 is
+                // free here). Anything else (status 1): the view refused it.
+                let ok = asm.label();
+                asm.cbz_to(true, 0, ok);
+                let retire = asm.label();
+                asm.emit(a64::sub_imm(true, 16, 0, 2, false));
+                asm.cbz_to(true, 16, retire);
+                // The view refused the access: the run ends before the instruction
+                // (`EXIT_SLOW`, the error kept in the engine).
+                asm.emit(a64::add_imm(true, 20, 20, here, false));
+                asm.mov_imm64(EXIT_RIP, rip);
+                asm.emit(a64::movz(true, 0, super::EXIT_SLOW as u32, 0));
+                asm.b_abs(exit_common);
+                asm.bind(retire);
+                asm.emit(a64::add_imm(
+                    true,
+                    20,
+                    20,
+                    (self.len - self.k - 1) as u32,
+                    false,
+                ));
+                asm.mov_imm64(EXIT_RIP, next);
+                asm.emit(a64::movz(true, 0, super::EXIT_PORT_BOUNDARY as u32, 0));
+                asm.b_abs(exit_common);
+                asm.bind(ok);
+                let next = self.next_rip;
+                self.goto(next);
+                true
+            }
             Operation::MovSregStore {
                 dst: Operand::Register(view),
                 sreg,
@@ -5869,6 +6279,23 @@ impl<'e> Ctx<'e> {
                 self.asm.tbz_to(T0, 16, exit);
                 self.asm.emit(a64::and_imm(false, T0, T0, 0xffff).unwrap());
                 self.store_reg(T0, view, true);
+                true
+            }
+            Operation::MovSregStore {
+                dst: Operand::Memory(mem),
+                sreg,
+                ..
+            } => {
+                // REG-PIN stage 8: the same visible selector (bit 16: modelled), then the
+                // 16-bit store through the flat DS the general step writes. Flags are not
+                // affected; the address is resolved before the store.
+                let exit = self.exit_before();
+                let slot = super::CTX_SELECTORS + 4 * u32::from(sreg);
+                self.asm.emit(a64::ldr_imm(4, T0, 21, slot));
+                self.asm.tbz_to(T0, 16, exit);
+                self.asm.emit(a64::and_imm(false, T0, T0, 0xffff).unwrap());
+                self.address(&mem, false);
+                self.store_mem(2, T0, &[]);
                 true
             }
             Operation::LockCmpxchgMem {

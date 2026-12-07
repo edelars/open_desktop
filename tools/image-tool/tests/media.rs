@@ -562,6 +562,35 @@ fn listing_of(path: &Path) -> (DiskListing, CheckedStorage<ReadLease>) {
     listing(path)
 }
 
+#[test]
+fn the_same_iso_writes_identical_media_and_another_iso_does_not() {
+    // The identity of the converted disk comes from the source ISO, so a rebuilt
+    // medium is byte-identical to the stored one (the golden check of the bench
+    // media) and two different ISOs do not share bytes.
+    let dir = Dir::new();
+    let setup = script(3);
+    let iso = dir.put("media.iso", &tiny_iso(&setup));
+    let first = dir.path("first.raw");
+    let run = tool(&[&"import-install-media", &iso, &first]);
+    assert_eq!(run.exit, Exit::Ok, "{}", run.stdout);
+    let second = dir.path("second.raw");
+    let run = tool(&[&"import-install-media", &iso, &second]);
+    assert_eq!(run.exit, Exit::Ok, "{}", run.stdout);
+    let first_bytes = std::fs::read(&first).expect("first");
+    let second_bytes = std::fs::read(&second).expect("second");
+    assert_eq!(sha256(&first_bytes), sha256(&second_bytes));
+    assert_eq!(first_bytes, second_bytes);
+    let (listing, _) = listing_of(&second);
+    assert_eq!(listing.label, "OD INSTALL");
+
+    let other_iso = dir.put("other.iso", &tiny_iso(&script(4)));
+    let other = dir.path("other.raw");
+    let run = tool(&[&"import-install-media", &other_iso, &other]);
+    assert_eq!(run.exit, Exit::Ok, "{}", run.stdout);
+    let other_bytes = std::fs::read(&other).expect("other");
+    assert_ne!(sha256(&other_bytes), sha256(&first_bytes));
+}
+
 /// Manifest with one real file at `path` (as written in the manifest) and no
 /// `spare_mib` unless `spare` is given.
 fn single_file_manifest(dir: &Dir, path: &str, spare: Option<u64>) -> PathBuf {

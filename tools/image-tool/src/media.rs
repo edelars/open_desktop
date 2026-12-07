@@ -308,6 +308,30 @@ fn hash_range<B: StorageBackend>(
     Ok(hasher.finalize().into())
 }
 
+/// The identity of a medium converted from an ISO: a digest of the whole
+/// source and a fixed label, so that the same ISO always writes the same
+/// bytes and a rebuilt medium can be compared with the stored one (the rule
+/// `make-tools-disk` follows with the digest of its manifest). Not a secret:
+/// it only has to be stable for one input and differ between inputs.
+pub(super) fn iso_identity<B: StorageBackend>(source: &CheckedStorage<B>) -> Result<u64, Refusal> {
+    let size = source.size().map_err(|_| Refusal::io())?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"OpenDesktop install media identity v1\0");
+    let mut buffer = vec![0; HASH_CHUNK];
+    let mut offset = 0;
+    while offset < size {
+        let count = buffer.len().min((size - offset) as usize);
+        source
+            .read_exact_at(offset, &mut buffer[..count])
+            .map_err(|_| Refusal::io())?;
+        hasher.update(&buffer[..count]);
+        offset += count as u64;
+    }
+    let digest: Digest32 = hasher.finalize().into();
+    let identity = u64::from_le_bytes(digest[..8].try_into().expect("digest length"));
+    Ok(if identity == 0 { 1 } else { identity })
+}
+
 fn open_input(path: &Path) -> Result<(ReadLease, u64), Refusal> {
     let lease = ReadLease::open(path).map_err(lease_refusal)?;
     let length = lease.size().map_err(|_| Refusal::io())?;

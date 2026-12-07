@@ -1,0 +1,21 @@
+{
+  "schema": "od-bench-media-spec-v1",
+  "media": [
+    {
+      "name": "windows-11-26300.9457-setup",
+      "iso": "iso/Windows11_Client_x64_en-us_26300_9457.iso",
+      "builder": "od-image-tool",
+      "output": "windows-11-26300.9457-setup.raw"
+    },
+    {
+      "name": "debian-13.7.0-amd64-netinst-esp",
+      "iso": "iso/debian-13.7.0-amd64-netinst.iso",
+      "builder": "esp-fat32",
+      "files": [
+        {"from": "install.amd/vmlinuz", "to": "BOOTX64.EFI"},
+        {"from": "install.amd/initrd.gz", "to": "INITRD.IMG"}
+      ],
+      "output": "debian-13.7.0-amd64-netinst-esp.raw"
+    }
+  ]
+}
