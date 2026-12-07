@@ -14102,12 +14102,15 @@ mod tests {
         assert_eq!(turbo.state(), board.state());
         assert_eq!(turbo.bus().device_error_log().unwrap().report(), report);
         // On a host with the engine the LAPIC accesses were first made by generated code: the
-        // device refused them there too, so it was reached once more for each of them.
+        // device refused them there too, so it was reached once more for each of them. The same
+        // for the `IN AL, DX` of the unbound port (a byte form of the set; the dword
+        // `OUT DX, EAX` forms are not): generated code reaches the port view first, the general
+        // step runs the instruction again and the log absorbs its refusal.
         let accesses = |board: &LoadedFirmwareBoard| {
             board.bus().device_access_counter().load(Ordering::Relaxed)
         };
         if turbo.turbo_engine().is_some() {
-            assert_eq!(accesses(&turbo), accesses(&board) + 2);
+            assert_eq!(accesses(&turbo), accesses(&board) + 3);
         } else {
             assert!(
                 !cfg!(all(target_os = "macos", target_arch = "aarch64")),

@@ -107,6 +107,10 @@ pub(crate) const EXIT_REP_PARTIAL: u64 = 6;
 pub(crate) const EXIT_BOUNDARY: u64 = 7;
 /// A scheduler kick stopped generated code at a lookup boundary.
 pub(crate) const EXIT_KICK: u64 = 8;
+/// REG-PIN stage 10: a byte port access retired through the set loop's port view and the
+/// boundary after the instruction belongs to the loop (as after an access to a device that is not
+/// quiet): the loop polls its stop conditions and the interrupt source there.
+pub(crate) const EXIT_PORT_BOUNDARY: u64 = 9;
 
 /// Memory helper op bits.
 pub(crate) const OP_WRITE: u64 = 0x10;
@@ -447,6 +451,9 @@ pub(crate) struct TurboCtx {
     pub cross128_helper: usize, // 304
     /// REG-PIN stage 9: PCMPISTRI with a 16-byte memory operand (`pcmpistri_memory_helper`).
     pub pcmpistri_memory_helper: usize, // 312
+    /// REG-PIN stage 10: the byte port forms (`IN AL, DX`, `OUT DX, AL`, `IN AL, imm8`,
+    /// `OUT imm8, AL`) through the set loop's port view ([`port_helper`]).
+    pub port_helper: usize, // 320
 }
 
 pub(crate) const CTX_BUDGET: u32 = 0;
@@ -481,6 +488,7 @@ pub(crate) const CTX_SCAS_HELPER: u32 = 288;
 pub(crate) const CTX_PCMPISTRI_HELPER: u32 = 296;
 pub(crate) const CTX_CROSS128_HELPER: u32 = 304;
 pub(crate) const CTX_PCMPISTRI_MEMORY_HELPER: u32 = 312;
+pub(crate) const CTX_PORT_HELPER: u32 = 320;
 // S7-32: the fields generated code reaches by these offsets are where the offsets say.
 const _: () = assert!(std::mem::offset_of!(TurboCtx, xmm) == CTX_XMM as usize);
 const _: () = assert!(std::mem::offset_of!(TurboCtx, cmps_helper) == CTX_CMPS_HELPER as usize);
@@ -498,6 +506,7 @@ const _: () = assert!(std::mem::offset_of!(TurboCtx, cr4_value) == CTX_CR4_VALUE
 const _: () = assert!(std::mem::offset_of!(TurboCtx, scas_helper) == CTX_SCAS_HELPER as usize);
 const _: () =
     assert!(std::mem::offset_of!(TurboCtx, pcmpistri_helper) == CTX_PCMPISTRI_HELPER as usize);
+const _: () = assert!(std::mem::offset_of!(TurboCtx, port_helper) == CTX_PORT_HELPER as usize);
 const _: () =
     assert!(std::mem::offset_of!(TurboCtx, cross128_helper) == CTX_CROSS128_HELPER as usize);
 const _: () = assert!(
@@ -630,6 +639,12 @@ pub(crate) struct RunEnv<'a> {
     pub fp: Option<*mut od_isa::execute::GuestFpState>,
     /// LDMXCSR additionally requires the set's CPUID SSE declaration.
     pub fp_sse_declared: bool,
+    /// REG-PIN stage 10: the port view of the set loop: `Some(byte)` writes that byte to the
+    /// port, `None` reads it (the byte, or an unused 0 for a write). An `Err` (or no view at
+    /// all) ends the run before the instruction: the loop runs it in the general step. The port
+    /// is the low 16 bits.
+    pub port:
+        Option<*mut (dyn FnMut(u16, Option<u8>) -> Result<u8, crate::BusAccessError> + 'static)>,
     /// S7-32: the MMIO dispatch of the set loop's step view (the windows and devices the general
     /// step reaches), for the `OP_MMIO` accesses.
     pub mmio: Option<*const (dyn crate::bus::SetStepMmio + 'static)>,
@@ -935,6 +950,15 @@ pub(crate) enum TurboExit {
     /// [`TurboEngine::take_device_error`] gives the error the general step's access would have
     /// returned (the device was reached once).
     DeviceError,
+    /// REG-PIN stage 10: the set loop's port view refused the access of the instruction at
+    /// `state.rip` (not retired); [`TurboEngine::take_port_error`] gives the error the general
+    /// step's access would have returned (the device was reached once).
+    PortIo,
+    /// REG-PIN stage 10: a port access retired and generated code left at the boundary after it
+    /// (`EXIT_PORT_BOUNDARY`): the loop polls its stop conditions there, as after the instruction
+    /// of the general step (a port view that keeps the byte of the board's UART holds the
+    /// register, so the next byte waits for the loop's pump).
+    PortBoundary,
     /// The scheduler stop byte was observed at a generated lookup boundary.
     Kick,
     /// A watch registration could not obtain peer revocation acknowledgements in time.
@@ -1156,6 +1180,8 @@ pub(crate) struct TurboEngine {
     refusal: Option<Refusal>,
     /// S7-32: the error of a device access of generated code (`OP_MMIO`), for the loop.
     device_error: Option<crate::page_walk::TrackedAccessError>,
+    /// REG-PIN stage 10: the error of a port access of generated code, for the loop.
+    port_error: Option<crate::BusAccessError>,
     /// A watch registration exceeded its bounded peer-wait interval.
     revocation_wait_error: Option<String>,
 }
@@ -1452,6 +1478,7 @@ impl TurboEngine {
             pcmpistri_helper: pcmpistri_helper as *const () as usize,
             cross128_helper: cross128_helper as *const () as usize,
             pcmpistri_memory_helper: pcmpistri_memory_helper as *const () as usize,
+            port_helper: port_helper as *const () as usize,
         });
         let mut engine = Box::new(Self {
             engine_index,
@@ -1528,6 +1555,7 @@ impl TurboEngine {
             profile: None,
             refusal: None,
             device_error: None,
+            port_error: None,
             revocation_wait_error: None,
         });
         engine.emit_stubs();
@@ -2976,6 +3004,12 @@ impl TurboEngine {
         self.device_error.take()
     }
 
+    /// REG-PIN stage 10: the error of the port access the last run ended with
+    /// ([`TurboExit::PortIo`]).
+    pub(crate) fn take_port_error(&mut self) -> Option<crate::BusAccessError> {
+        self.port_error.take()
+    }
+
     pub(crate) fn take_revocation_wait_error(&mut self) -> Option<String> {
         self.revocation_wait_error.take()
     }
@@ -3425,6 +3459,10 @@ impl TurboEngine {
                                     exit = TurboExit::Budget;
                                     break;
                                 }
+                                EXIT_PORT_BOUNDARY => {
+                                    exit = TurboExit::PortBoundary;
+                                    break;
+                                }
                                 EXIT_KICK => {
                                     exit = TurboExit::Kick;
                                     break;
@@ -3457,6 +3495,10 @@ impl TurboEngine {
                 }
                 EXIT_BOUNDARY => {
                     exit = TurboExit::Budget;
+                    break;
+                }
+                EXIT_PORT_BOUNDARY => {
+                    exit = TurboExit::PortBoundary;
                     break;
                 }
                 EXIT_KICK => {
@@ -3520,6 +3562,10 @@ impl TurboEngine {
         if exit == TurboExit::Slow && self.device_error.is_some() {
             // The device refused the access: the call ends as the general step's would.
             exit = TurboExit::DeviceError;
+        }
+        if exit == TurboExit::Slow && self.port_error.is_some() {
+            // The port view refused the access: the call ends as the general step's would.
+            exit = TurboExit::PortIo;
         }
         if exit == TurboExit::Slow && env.mode == CodeMode::Compatibility32 {
             self.slow_decode = None;
@@ -6381,6 +6427,59 @@ unsafe extern "C" fn div_helper(state: *mut LongModeState, divisor: u64, params:
     0
 }
 
+/// REG-PIN stage 10: the byte port forms of generated code (`IN AL, DX`, `OUT DX, AL`,
+/// `IN AL, imm8`, `OUT imm8, AL`), as the general step's `commit_pio_u8` / `commit_pio_imm8`
+/// make them: one call of the set loop's port view, then AL only for a read (RAX[63:8] is kept),
+/// no flag and no other register. The view runs before any state change, so a refusal leaves RIP
+/// and RAX untouched; the answer 1 ends the run before the instruction (the loop runs it in the
+/// general step; the access reached the device once and its error is kept for the loop). The answer
+/// 2 (a retired access) leaves the boundary after the instruction to the loop
+/// (`EXIT_PORT_BOUNDARY`), as the general step's loop polls its stop conditions there: the board
+/// ends its quantum after the byte the UART holds (the loop then pumps it, see `pump_uart_bytes`).
+///
+/// `write` is 1 for `OUT` and 0 for `IN`; `port` is the immediate or DX[15:0] (the emitter
+/// extracts it); the byte of an `OUT` is AL.
+unsafe extern "C" fn port_helper(
+    ctx: *mut TurboCtx,
+    state: *mut LongModeState,
+    write: u64,
+    port: u64,
+) -> i64 {
+    // SAFETY: called only from generated code during `TurboEngine::run`.
+    let ctx = unsafe { &mut *ctx };
+    let env = unsafe { &mut *ctx.env };
+    let state = unsafe { &mut *state };
+    let Some(source) = env.port else { return 1 };
+    let port = port as u16;
+    let outcome = if write != 0 {
+        let byte = state.gpr[od_isa::Register::Rax as usize] as u8;
+        // SAFETY: the port view of the set loop, alive for the run.
+        unsafe { (*source)(port, Some(byte)) }
+    } else {
+        // SAFETY: as above.
+        unsafe { (*source)(port, None) }
+    };
+    match outcome {
+        Ok(value) => {
+            if write == 0 {
+                // IN AL, DX / IN AL, imm8: AL only.
+                state.gpr[od_isa::Register::Rax as usize] =
+                    (state.gpr[od_isa::Register::Rax as usize] & !u64::from(u8::MAX))
+                        | u64::from(value);
+            }
+            // Status 2: the access is made and the boundary after the instruction belongs to the
+            // loop (every port access of the general step is followed by the loop's boundary:
+            // the board ends its quantum after the byte it left in the UART holding register).
+            2
+        }
+        Err(error) => {
+            // SAFETY: the engine of the run (`env.engine` is set for its duration).
+            unsafe { (*env.engine).port_error = Some(error) };
+            1
+        }
+    }
+}
+
 /// The default of [`TurboEngine::poll_segment`]: `OD_TURBO_POLL_SEGMENT` (1: a poll after every instruction), 4096 by
 /// default; never below a block unless it is 1.
 fn poll_segment() -> i64 {
@@ -7082,6 +7181,7 @@ mod rep_helper_tests {
             fp: None,
             fp_sse_declared: false,
             mmio: None,
+            port: None,
             cr8: None,
             native_stop,
             kick_peer: None,
@@ -7197,6 +7297,7 @@ mod rep_helper_tests {
             fp: None,
             fp_sse_declared: false,
             mmio: None,
+            port: None,
             cr8: None,
             native_stop: None,
             kick_peer: None,

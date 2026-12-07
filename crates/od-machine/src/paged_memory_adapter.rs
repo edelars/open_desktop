@@ -3224,6 +3224,11 @@ fn run_cpl0_set_loop_impl<
     let mut pit_write_pending = false;
     let mut pit_written = false;
     let mut port_accessed = false;
+    // REG-PIN stage 10: the port accesses of generated code (`run_cpl0_set_paged_turbo`): the
+    // engine's view is a fresh `port_io()` per access, so the notes `SetPortWatch` keeps for the
+    // general step (a retired access, a PIT write) are kept here and merged after each run.
+    let port_accessed_cell = std::cell::Cell::new(false);
+    let pit_written_cell = std::cell::Cell::new(false);
     let mut mmio_written = false;
     let mut mmio_service_written = false;
     // S7-32 slice T: the journal of MSR #GP(0) of absent MSRs, taken once per call (not per
@@ -3556,6 +3561,36 @@ fn run_cpl0_set_loop_impl<
                 // A quiet device write ends the run where this loop ends its quantum after every
                 // device write (`mmio_stop` below); elsewhere generated code goes on after it.
                 io.set_quiet_write_ends_quantum(stop_after_mmio && !parallel);
+                // REG-PIN stage 10: the byte port view of the same set-step IO, for `IN AL, DX`,
+                // `OUT DX, AL`, `IN AL, imm8` and `OUT imm8, AL` of generated code. A refusal
+                // ends the run before the instruction, and the loop reports it as the general
+                // step's failed access (the device was reached once). A retired access is noted
+                // as `SetPortWatch` notes the general step's (the report and a PIT write).
+                let mut port_access = |port: u16, write: Option<u8>| {
+                    let mut view = io.port_io();
+                    let result = match write {
+                        Some(byte) => od_isa::PortIo::write_u8(&mut view, port, byte).map(|()| 0),
+                        None => od_isa::PortIo::read_u8(&mut view, port),
+                    };
+                    if result.is_ok() {
+                        port_accessed_cell.set(true);
+                        if write.is_some() && (0x40..=0x43).contains(&port) {
+                            pit_written_cell.set(true);
+                        }
+                    }
+                    result
+                };
+                // SAFETY (the transmute): lifetime only; `run` alone uses the view, and the
+                // closure lives until after it.
+                let port_ptr = unsafe {
+                    std::mem::transmute::<
+                        &mut dyn FnMut(u16, Option<u8>) -> Result<u8, crate::BusAccessError>,
+                        *mut (
+                            dyn FnMut(u16, Option<u8>) -> Result<u8, crate::BusAccessError>
+                                + 'static
+                        ),
+                    >(&mut port_access)
+                };
                 // SAFETY (the transmute): lifetime only; `run` alone uses the view, which lives
                 // until after it.
                 let mmio_ptr = unsafe {
@@ -3605,6 +3640,7 @@ fn run_cpl0_set_loop_impl<
                     fp: set.fp_state().map(std::cell::RefCell::as_ptr),
                     fp_sse_declared: set.fp_sse_declared(),
                     mmio: Some(mmio_ptr),
+                    port: Some(port_ptr),
                     // S7-32 J1c: the CR8 member's cell (the set loop always has a control policy,
                     // so the general step admits `MOV CR8` exactly when the cell is there).
                     cr8: set.cr8_tpr().map(|cell| cell as *const std::cell::Cell<u8>),
@@ -3673,6 +3709,16 @@ fn run_cpl0_set_loop_impl<
                 mmio_written |= io.mmio_written();
                 mmio_service_written |= io.mmio_service_written();
                 drop(io);
+                // REG-PIN stage 10: the port accesses of generated code count for the report as
+                // the general step's, and a PIT write ends the quantum with the source that
+                // depends on the PIT (`pit_write_ends_quantum`, as the general step's).
+                if port_accessed_cell.get() {
+                    port_accessed = true;
+                }
+                if pit_written_cell.get() {
+                    pit_written = true;
+                    pit_write_pending |= pit_write_ends_quantum;
+                }
                 if in_shadow && outcome.retired == 1 {
                     state.sti_shadow = Some(od_isa::StiShadow::Clear);
                 }
@@ -3739,6 +3785,18 @@ fn run_cpl0_set_loop_impl<
                 }
                 match outcome.exit {
                     crate::turbo::TurboExit::Budget => continue,
+                    // REG-PIN stage 10: a port access of generated code retired and generated
+                    // code left at the boundary after it: the loop polls there what the general
+                    // step's loop polls after the instruction (its stop conditions). A stop ends
+                    // the call as the general step's would; otherwise the run goes on at the next
+                    // instruction, and the delivery of a pending IRQ at this boundary is the
+                    // loop's at the top of its next turn.
+                    crate::turbo::TurboExit::PortBoundary => {
+                        if stop() || parallel_boundary.get() {
+                            break (PagedCpl0SetExit::Run(RunExit::StopRequested), None, None);
+                        }
+                        continue;
+                    }
                     crate::turbo::TurboExit::Kick => {
                         break (PagedCpl0SetExit::Run(RunExit::StopRequested), None, None);
                     }
@@ -3795,6 +3853,25 @@ fn run_cpl0_set_loop_impl<
                             None,
                             None,
                         );
+                    }
+                    // REG-PIN stage 10: the port view refused the access of generated code:
+                    // the end of the call the general step's refused access gives, the device
+                    // reached once.
+                    crate::turbo::TurboExit::PortIo => {
+                        let error = hook
+                            .engine
+                            .take_port_error()
+                            .expect("a port error ends the run");
+                        // S7-32 diagnostic (`--device-errors log`): the general step runs the
+                        // instruction again and absorbs the refusal with the instruction's RIP,
+                        // CPL and retired count (or stops on it once the log is full), as for a
+                        // refused access of a plain load or store; the refused access committed
+                        // nothing in the device (`BusDevice`).
+                        if bus.machine().device_error_log().is_some() {
+                            turbo_force_slow = Some(state.rip);
+                            continue;
+                        }
+                        break (PagedCpl0SetExit::PortIo(error), None, None);
                     }
                     // S7-32: a device refused an access of generated code: the end of the call
                     // the general step's refused access gives, the device reached once.

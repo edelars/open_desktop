@@ -29,7 +29,8 @@ use super::TurboEngine;
 use crate::paged_memory_adapter::{PagedCpl0SetExit, PagedCpl0SetReport};
 use crate::{
     AccessWidth, BusDevice, DeviceAccess, DeviceError, GuestPhysicalAddress, GuestPhysicalRange,
-    MachineBus, MachineMemoryMap, MemoryRegionKind, MemoryRegionSpec, MmioBinding, RamLimits,
+    MachineBus, MachineMemoryMap, MemoryRegionKind, MemoryRegionSpec, MmioBinding, PortAddress,
+    PortRange, PortRegionBinding, RamLimits,
 };
 use od_isa::execute::{
     ControlRegisterPolicy, Cpl0ProfileSet, GuestFpState, MovCr3Long64V1, REP_ITERATION_WORK_LIMIT,
@@ -269,6 +270,9 @@ impl Rng {
 
 // ---- the machine ---------------------------------------------------------------------------------
 
+/// REG-PIN stage 10: the first port of the test device (`MmioDevice` behind ports; 16 of them).
+const PORT_TEST: u16 = 0x30;
+
 struct Machine {
     bus: MachineBus,
     state: LongModeState,
@@ -299,6 +303,10 @@ struct Machine {
     /// ends the quantum, the next one gets the rest of the call's budget; the reference runs the
     /// call as one quantum), see [`run_turbo`].
     fast_quantum: bool,
+    /// REG-PIN stage 10: the set has the byte port member (`with_pio_u8`): `IN AL, DX` /
+    /// `OUT DX, AL` / `IN AL, imm8` / `OUT imm8, AL` reach the bus's ports instead of being
+    /// refused by the general step.
+    pio: bool,
 }
 
 /// S7-32 J1c: the local APIC of a machine whose set has the CR8 member (the board's Windows set):
@@ -501,7 +509,12 @@ impl Machine {
                 region_start: at(MMIO_PHYS),
                 device_index: 0,
             }],
-            vec![],
+            // REG-PIN stage 10: the same test device behind a port range, so the byte port
+            // forms of generated code reach a device (they would be refused otherwise).
+            vec![PortRegionBinding {
+                range: PortRange::new(PortAddress::new(PORT_TEST), 16).unwrap(),
+                device_index: 0,
+            }],
         )
         .unwrap();
         // The set loop reaches the device, as it reaches the firmware's devices on the board.
@@ -609,6 +622,7 @@ impl Machine {
             msrs: None,
             lapic: None,
             fast_quantum: false,
+            pio: false,
         }
     }
 
@@ -784,6 +798,7 @@ fn with_set<R>(
     user: bool,
     msrs: Option<&MsrCells>,
     cr8: Option<&std::cell::Cell<u8>>,
+    pio: bool,
     f: impl FnOnce(&Cpl0ProfileSet<'_>) -> R,
 ) -> R {
     let (cli, sti, halt) = (
@@ -823,6 +838,8 @@ fn with_set<R>(
         Some(cell) => set.with_cr8_tpr(cell),
         None => set,
     };
+    // REG-PIN stage 10: the byte port member, when a case reaches a device through ports.
+    let set = if pio { set.with_pio_u8() } else { set };
     f(&set)
 }
 
@@ -887,6 +904,7 @@ fn run_reference(machine: &mut Machine, budget: u64) -> PagedCpl0SetReport {
         machine.user,
         msrs.as_ref(),
         cr8,
+        machine.pio,
         |set| {
             let mut source = || {
                 tsc += 1000;
@@ -960,6 +978,7 @@ fn run_turbo(machine: &mut Machine, engine: &mut TurboEngine, budget: u64) -> Pa
         machine.user,
         msrs.as_ref(),
         cr8,
+        machine.pio,
         |set| {
             let mut source = || {
                 tsc += 1000;
@@ -1034,6 +1053,7 @@ fn scalar_helper_env<'a>(
         fp: None,
         fp_sse_declared: false,
         mmio: None,
+        port: None,
         cr8: None,
         native_stop: None,
         kick_peer: None,
@@ -2133,6 +2153,8 @@ struct Case<'a> {
     fresh: bool,
     /// ADR-0023 slice C5a: the machines are [`Machine::user`] ones.
     user: bool,
+    /// REG-PIN stage 10: the set has the byte port member (the machines reach the bus's ports).
+    pio: bool,
     /// The code-generation memory order under test.
     memory_order: super::MemoryOrder,
 }
@@ -2149,6 +2171,7 @@ impl<'a> Case<'a> {
             between: None,
             fresh: false,
             user: false,
+            pio: false,
             memory_order: super::MemoryOrder::Relaxed,
         }
     }
@@ -2161,6 +2184,12 @@ impl<'a> Case<'a> {
     /// The case runs on [`Machine::user`] machines.
     fn user(mut self) -> Self {
         self.user = true;
+        self
+    }
+
+    /// REG-PIN stage 10: the set has the byte port member, so the port forms reach a device.
+    fn pio(mut self) -> Self {
+        self.pio = true;
         self
     }
 
@@ -2180,17 +2209,20 @@ impl<'a> Case<'a> {
             between: self.between,
             fresh: self.fresh,
             user: self.user,
+            pio: self.pio,
             memory_order: order,
         }
     }
 
     /// A machine of the case before `prepare`.
     fn machine(&self) -> Machine {
-        if self.user {
+        let mut machine = if self.user {
             Machine::user(self.seed)
         } else {
             Machine::new(self.seed)
-        }
+        };
+        machine.pio = self.pio;
+        machine
     }
 
     fn program(mut self, program: &[u8]) -> Self {
@@ -2242,6 +2274,7 @@ impl<'a> Case<'a> {
                 between: None,
                 fresh: self.fresh,
                 user: self.user,
+                pio: self.pio,
                 memory_order: self.memory_order,
             };
             match case.run_once() {
@@ -5855,6 +5888,106 @@ fn pcmpistri_the_plan_admits_only_the_forms_with_an_emitter() {
     }
 }
 
+/// REG-PIN stage 10: the plan admits exactly the byte port forms of the general step
+/// (`EC`, `EE`, `E4 ib`, `E6 ib`) at CPL0 and refuses them at CPL3, where the class is
+/// `Privileged` (the general step keeps the IOPL and the CPL3 #GP of every port form).
+#[test]
+fn byte_port_the_plan_admits_the_byte_forms_at_cpl0_only() {
+    let forms: [&[u8]; 4] = [&[0xec], &[0xee], &[0xe4, 0x30], &[0xe6, 0x30]];
+    for bytes in forms {
+        let instructions = decode_all(CODE, bytes).expect("the byte port forms decode");
+        assert!(
+            super::jit::admitted(&instructions[0], super::CodeMode::Supervisor),
+            "{bytes:x?}"
+        );
+        assert!(
+            !super::jit::admitted(&instructions[0], super::CodeMode::User),
+            "{bytes:x?} at CPL3"
+        );
+    }
+    // The decoder refuses every other form (the word `IN`/`OUT`, any prefix on the byte one),
+    // so nothing else reaches the plan: those stay the general step's without a block ending.
+    for bytes in [
+        &[0x66, 0xec][..],
+        &[0x66, 0xee][..],
+        &[0x66, 0xe4, 0x30][..],
+        &[0x2e, 0xec][..],
+    ] {
+        assert!(decode_all(CODE, bytes).is_err(), "{bytes:x?}");
+    }
+}
+
+/// REG-PIN stage 10: the four byte port forms through `port_helper` against the general step:
+/// the device at `PORT_TEST` (16 ports) is read and written, AL keeps RAX[63:8], no flag
+/// changes, and a read of an unbound port ends the call with the general step's refusal.
+#[test]
+fn byte_port_forms_match_the_general_step() {
+    let mut asm = Asm::new(CODE);
+    asm.mov_imm(RDX, u64::from(PORT_TEST));
+    asm.raw(&[0xEC]); // in al, dx
+    asm.mov_imm(RAX, 0x1234_5678_9ABC_DEFF);
+    asm.raw(&[0xE4, PORT_TEST as u8 + 1]); // in al, 0x31
+    asm.mov_imm(RAX, 0xA5);
+    asm.raw(&[0xE6, PORT_TEST as u8]); // out 0x30, al
+    asm.mov_imm(RAX, 0x5A);
+    asm.raw(&[0xEE]); // out dx, al
+    asm.raw(&[0xEC]); // in al, dx
+    asm.hlt();
+    let program = asm.bytes;
+    let prepare = |machine: &mut Machine| machine.code(CODE, &program);
+    let outcome = Case::new("byte port forms", 41, &prepare)
+        .program(&program)
+        .pio()
+        .calls(1)
+        .check();
+    // The device took both writes; the last read returned the value of the `OUT DX, AL`.
+    // The device offsets are relative to the port range: 0 for `0x30`, 1 for `0x31`. Both
+    // `OUT`s stored their byte and the last `IN` read back the value of `OUT DX, AL`.
+    let log = outcome.turbo.mmio.lock().unwrap().log.clone();
+    assert_eq!(
+        log.iter()
+            .map(|(write, offset, len, value)| (*write, *offset, *len, *value))
+            .collect::<Vec<_>>(),
+        vec![
+            (false, 0, 1, 0),
+            (false, 1, 1, 0x3B),
+            (true, 0, 1, 0xA5),
+            (true, 0, 1, 0x5A),
+            (false, 0, 1, 0x5A),
+        ],
+        "{}",
+        outcome.report.exit
+    );
+    assert_eq!(
+        outcome.state.gpr[usize::from(RAX)] & 0xff,
+        0x5A,
+        "{}",
+        outcome.report.exit
+    );
+
+    // A read of a port no device serves ends the call as the general step's failed access: the
+    // differential check compares the report and the state of both sides (the instruction did
+    // not retire and AL keeps its value).
+    let mut refused = Asm::new(CODE);
+    refused.mov_imm(RDX, 0x3f8);
+    refused.raw(&[0xEC]); // in al, dx
+    refused.hlt();
+    let program = refused.bytes;
+    let prepare = |machine: &mut Machine| machine.code(CODE, &program);
+    let outcome = Case::new("byte port read of an unbound port", 42, &prepare)
+        .program(&program)
+        .pio()
+        .calls(1)
+        .check();
+    assert!(
+        outcome.report.exit.contains("PortIo"),
+        "{}",
+        outcome.report.exit
+    );
+    // The instruction did not retire: RIP is on the `IN`, the byte before the `HLT`.
+    assert_eq!(outcome.state.rip, CODE + program.len() as u64 - 2);
+}
+
 /// REG-PIN stage 5: REPE SCAS through `scas_helper` (every width, 64- and 32-bit addresses, a
 /// match at the first element, a scan to the count and over the iteration limit).
 #[test]
@@ -8141,6 +8274,7 @@ fn rdtsc_helper_does_not_extend_a_stopped_run() {
         fp: None,
         fp_sse_declared: false,
         mmio: None,
+        port: None,
         cr8: None,
         native_stop: Some(&stop),
         kick_peer: None,

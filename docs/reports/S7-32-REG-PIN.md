@@ -901,4 +901,7 @@ target/release/od-runner boot-firmware --image work/cpu-core-perf/inputs/firmwar
 ```
 
 Сырые записи K3200 и артефакты W32 — в `work/cpu-core-perf/` обеих копий,
-в Git не входят. 
+в Git не входят.
+
+Этапы 5 и далее (шаблоны `REP SCAS`, `PCMPISTRI` и другие) — в отдельных
+отчётах, начиная с [REG-PIN этап 10: байтовые порты](S7-32-PORTS-BYTE.md).

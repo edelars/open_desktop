@@ -267,6 +267,8 @@ impl SlowProfile {
             TurboExit::DeviceError => 4,
             TurboExit::Kick => 5,
             TurboExit::RevocationTimeout => 6,
+            TurboExit::PortIo => 7,
+            TurboExit::PortBoundary => 8,
         }] += 1;
         match slow {
             Some((rip, cpl, reason, instruction)) => {

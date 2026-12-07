@@ -2,8 +2,8 @@
 //! to AArch64. See the module documentation of `turbo` for the register convention.
 
 use super::{
-    CodeMode, EXIT_BUDGET, EXIT_SLOW, MAX_BLOCK, OP_FILL128, OP_MMIO, OP_WRITE, TLB_BITS,
-    TurboEngine,
+    CTX_PORT_HELPER, CodeMode, EXIT_BUDGET, EXIT_SLOW, MAX_BLOCK, OP_FILL128, OP_MMIO, OP_WRITE,
+    TLB_BITS, TurboEngine,
 };
 use od_isa::Register;
 use od_isa::long_decode::{
@@ -92,6 +92,19 @@ struct Plan {
     reads: u8,
     writes: u8,
     can_exit: bool,
+}
+
+/// REG-PIN stage 10: the exact byte port forms the general step runs (`commit_pio_u8` and
+/// `commit_pio_imm8`): the bare `EC`/`EE` (length 1) and the `E4 ib`/`E6 ib` (length 2), no
+/// prefix at all. Word and dword forms, any prefix and every other port operation stay the
+/// general step's.
+fn port_form(insn: &Instruction) -> bool {
+    insn.prefixes == Prefixes::default()
+        && match insn.operation {
+            Operation::InAlDx | Operation::OutDxAl => insn.length == 1,
+            Operation::InAlImm8 { .. } | Operation::OutImm8Al { .. } => insn.length == 2,
+            _ => false,
+        }
 }
 
 fn cond_reads(condition: ConditionCode) -> u8 {
@@ -933,6 +946,18 @@ fn plan(insn: &Instruction) -> Option<Plan> {
         }
         Operation::Sti if insn.prefixes == Prefixes::default() && insn.length == 1 => {
             p(Role::Terminator, 0, 0, true)
+        }
+        // REG-PIN stage 10: the byte port forms of the profile (`IN AL, DX`, `OUT DX, AL`,
+        // `IN AL, imm8`, `OUT imm8, AL`) through `port_helper`: one access of the set loop's
+        // port view, then AL only for a read; no flag changes. A refusal ends the run before the
+        // instruction, and the loop runs it in the general step.
+        Operation::InAlDx
+        | Operation::OutDxAl
+        | Operation::InAlImm8 { .. }
+        | Operation::OutImm8Al { .. }
+            if port_form(insn) =>
+        {
+            p(Role::Straight, 0, 0, true)
         }
         Operation::MovSregStore {
             dst: Operand::Register(view),
@@ -6158,6 +6183,87 @@ impl<'e> Ctx<'e> {
                 asm.emit(a64::ldr_imm(8, T0, 19, rflags));
                 asm.emit(a64::and_imm(true, T0, T0, !(1u64 << 9)).unwrap());
                 asm.emit(a64::str_imm(8, T0, 19, rflags));
+                true
+            }
+            Operation::InAlDx
+            | Operation::OutDxAl
+            | Operation::InAlImm8 { .. }
+            | Operation::OutImm8Al { .. }
+                if port_form(insn) =>
+            {
+                // REG-PIN stage 10: the port access (the helper). The port is the immediate for
+                // `E4 ib`/`E6 ib`, DX[15:0] for `EC`/`EE`; the byte of an `OUT` is AL in the
+                // state. The helper reaches the set loop's port view once and writes AL for a
+                // read. A refusal (status 1) ends the run before the instruction: the error is in
+                // the engine and the loop runs the instruction in the general step, which reaches
+                // the device only once. A retired access (status 2) leaves the boundary after the
+                // instruction to the loop (`EXIT_PORT_BOUNDARY`), as the general step's loop polls
+                // its stop conditions after every instruction.
+                let write = matches!(
+                    insn.operation,
+                    Operation::OutDxAl | Operation::OutImm8Al { .. }
+                );
+                let immediate = match insn.operation {
+                    Operation::InAlImm8 { port } | Operation::OutImm8Al { port } => {
+                        Some(u32::from(port))
+                    }
+                    _ => None,
+                };
+                let dx = self.gpr_off(Register::Rdx);
+                let defined = self.defined;
+                let here = (self.len - self.k) as u32;
+                let rip = self.rip;
+                let exit_common = self.engine.exit_common;
+                self.emit_defined(defined);
+                let asm = &mut self.asm;
+                asm.emit(a64::mrs_nzcv(16));
+                asm.emit(a64::str_imm(8, 16, 21, super::CTX_NZCV));
+                emit_pins(asm, self.gpr, false);
+                asm.emit(a64::mov_reg(true, 0, 21));
+                asm.emit(a64::mov_reg(true, 1, 19));
+                asm.emit(a64::movz(true, 2, u32::from(write), 0));
+                match immediate {
+                    Some(port) => asm.emit(a64::movz(true, 3, port, 0)),
+                    None => {
+                        // DX of the state: the port is its low 16 bits.
+                        asm.emit(a64::ldr_imm(8, 3, 19, dx));
+                        asm.emit(a64::ubfx(false, 3, 3, 0, 16));
+                    }
+                }
+                asm.emit(a64::ldr_imm(8, 16, 21, CTX_PORT_HELPER));
+                asm.emit(a64::blr(16));
+                emit_pins(asm, self.gpr, true);
+                asm.emit(a64::ldr_imm(8, 16, 21, super::CTX_NZCV));
+                asm.emit(a64::msr_nzcv(16));
+                let next = self.next_rip;
+                // Status 0: nothing to do after the access, the block goes on. Status 2: the
+                // access retired and the loop owns the boundary after the instruction (x16 is
+                // free here). Anything else (status 1): the view refused it.
+                let ok = asm.label();
+                asm.cbz_to(true, 0, ok);
+                let retire = asm.label();
+                asm.emit(a64::sub_imm(true, 16, 0, 2, false));
+                asm.cbz_to(true, 16, retire);
+                // The view refused the access: the run ends before the instruction
+                // (`EXIT_SLOW`, the error kept in the engine).
+                asm.emit(a64::add_imm(true, 20, 20, here, false));
+                asm.mov_imm64(EXIT_RIP, rip);
+                asm.emit(a64::movz(true, 0, super::EXIT_SLOW as u32, 0));
+                asm.b_abs(exit_common);
+                asm.bind(retire);
+                asm.emit(a64::add_imm(
+                    true,
+                    20,
+                    20,
+                    (self.len - self.k - 1) as u32,
+                    false,
+                ));
+                asm.mov_imm64(EXIT_RIP, next);
+                asm.emit(a64::movz(true, 0, super::EXIT_PORT_BOUNDARY as u32, 0));
+                asm.b_abs(exit_common);
+                asm.bind(ok);
+                let next = self.next_rip;
+                self.goto(next);
                 true
             }
             Operation::MovSregStore {
