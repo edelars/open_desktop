@@ -338,10 +338,20 @@ fn read_chain(
         let Some(next) = cursor.next(dma)? else {
             return Ok(Ok(None));
         };
-        // An Event Data TRB is a marker of the TD, not a stage: it carries no data and does not
-        // end the chain.
+        // An Event Data TRB is a marker of the TD, not a stage: it carries no data. The TD of
+        // `usbxhci` ends at it, and further markers of the same TD follow it back to back.
         if next.trb.trb_type() == TRB_TYPE_EVENT_DATA {
             markers.push(next);
+            loop {
+                let before = (cursor.pointer, cursor.dcs, cursor.used);
+                match cursor.next(dma)? {
+                    Some(more) if more.trb.trb_type() == TRB_TYPE_EVENT_DATA => markers.push(more),
+                    _ => {
+                        (cursor.pointer, cursor.dcs, cursor.used) = before;
+                        break;
+                    }
+                }
+            }
             break;
         }
         if next.trb.trb_type() != TRB_TYPE_NORMAL
@@ -793,11 +803,13 @@ pub(super) fn execute_interrupt(
             }
             let transferred = report.len() as u32;
             let mut events = data_events(&td.data, transferred);
-            // An Event Data TRB reports the report of the TD: the bytes it moved are its length
-            // (`docs/specs/XHCI_DEVICE.md` 9.3, xHCI 4.11.5.2).
-            for marker in &td.markers {
+            // An Event Data TRB reports the bytes the TD moved since its start or the previous
+            // marker (EDTLA, `docs/specs/XHCI_DEVICE.md` 9.3, xHCI 4.11.5.2): the first marker
+            // takes the whole report, the markers behind it move nothing.
+            for (index, marker) in td.markers.iter().enumerate() {
                 if marker.trb.ioc() {
-                    events.push(PlannedEvent::marker(marker, CC_SUCCESS, transferred));
+                    let moved = if index == 0 { transferred } else { 0 };
+                    events.push(PlannedEvent::marker(marker, CC_SUCCESS, moved));
                 }
             }
             Execution {

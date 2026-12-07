@@ -804,6 +804,34 @@ fn an_interrupt_in_td_ends_at_an_event_data_trb_with_its_report() {
     assert_eq!(f.state(EP3), EndpointState::Running);
 }
 
+/// Two Event Data TRBs behind one interrupt report: the first reports the bytes the TD moved,
+/// the second the bytes moved since it (none), as the control TD's markers do (EDTLA).
+#[test]
+fn interrupt_in_markers_report_the_bytes_moved_since_the_previous_marker() {
+    let mut f = configured(1);
+    f.device.report(&[0x1F; 8]);
+    f.rig.put_ring(
+        INTERRUPT_RING,
+        &[
+            normal_trb(BUF, 8, CH),
+            event_data_trb(MARKER, IOC),
+            event_data_trb(MARKER + 8, IOC),
+        ],
+    );
+    f.ring(EP3);
+    let events = f.rig.transfer_events();
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0].parameter, MARKER);
+    assert_eq!(events[0].length(), 8, "the first marker took the report");
+    assert_eq!(events[1].parameter, MARKER + 8);
+    assert_eq!(
+        events[1].length(),
+        0,
+        "the second moved nothing since the first"
+    );
+    assert_eq!(f.state(EP3), EndpointState::Running);
+}
+
 #[test]
 fn an_interrupt_in_nak_needs_no_room_in_the_event_ring() {
     let mut f = configured(1);
@@ -1355,9 +1383,6 @@ fn an_event_data_trb_behind_a_short_data_stage_reports_the_bytes_it_received() {
         "a short packet ends the TD too"
     );
 }
-
-/// A chained Status Stage says that the TD ends at the Event Data TRB behind it, as `usbxhci`
-/// closes a control TD: the marker is part of this TD and its event is the last one.
 
 #[test]
 fn a_status_stage_with_an_interrupter_target_is_a_trb_error() {
